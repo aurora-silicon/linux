@@ -7,6 +7,7 @@
 #include <linux/cpufreq.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
+#include <linux/debug_locks.h>
 #include <linux/delay.h>
 #include <linux/devcoredump.h>
 #include <linux/device.h>
@@ -22,6 +23,7 @@
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
 #include <linux/llist.h>
+#include <linux/lockdep.h>
 #include <linux/memcontrol.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/mfd/syscon.h>
@@ -61,6 +63,7 @@
 #include <linux/timekeeping.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
+#include <drm/drm_device.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_syncobj.h>
@@ -177,6 +180,9 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns);
 void aurora_shim_hrtimer_cancel(void *timer_ctx);
 void aurora_shim_hrtimer_disable(void *timer_ctx);
 void aurora_shim_hrtimer_destroy(void *timer_ctx);
+void aurora_shim_recv_early_enter(void);
+void aurora_shim_recv_early_exit(void);
+int aurora_shim_mbox_irq_selftest(void (*fn)(void *), void *ctx);
 void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out);
 void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie);
 void aurora_shim_clean_range(const void *addr, size_t len);
@@ -1409,6 +1415,73 @@ void aurora_shim_delayed_work_destroy(void *dwork_ctx)
 	cancel_delayed_work_sync(&item->dwork);
 	kfree(item);
 }
+
+/*
+ * The mailbox passes firmware events on in its primary interrupt handler, with a
+ * raw_spinlock_t held (APPLE_RTKIT_RECV_EARLY_RAW). Handling them takes
+ * spinlock_t locks: those of the driver, and those of dma_fence, CLPC and the PMP
+ * floor. This violates lock nesting. It is not a problem without PREEMPT_RT, where
+ * a spinlock_t does not sleep. With PREEMPT_RT the driver does not set the flag,
+ * and the events come from the mailbox's interrupt thread. Therefore tell lockdep
+ * that a spinlock_t is valid here.
+ */
+#if defined(CONFIG_PROVE_RAW_LOCK_NESTING) && !defined(CONFIG_PREEMPT_RT)
+static DEFINE_WAIT_OVERRIDE_MAP(aurora_recv_early_map, LD_WAIT_CONFIG);
+
+void aurora_shim_recv_early_enter(void)
+{
+	lock_map_acquire_try(&aurora_recv_early_map);
+}
+
+void aurora_shim_recv_early_exit(void)
+{
+	lock_map_release(&aurora_recv_early_map);
+}
+#endif
+
+#if IS_BUILTIN(CONFIG_KUNIT)
+struct aurora_mbox_irq_test {
+	struct irq_work work;
+	raw_spinlock_t lock;
+	void (*fn)(void *);
+	void *ctx;
+	bool hardirq;
+};
+
+static void aurora_mbox_irq_test_work(struct irq_work *work)
+{
+	struct aurora_mbox_irq_test *t =
+		container_of(work, struct aurora_mbox_irq_test, work);
+	unsigned long flags;
+
+	t->hardirq = in_hardirq();
+	raw_spin_lock_irqsave(&t->lock, flags);
+	t->fn(t->ctx);
+	raw_spin_unlock_irqrestore(&t->lock, flags);
+}
+
+/*
+ * Call @fn as the mailbox calls its client: in hard interrupt context, with a
+ * raw_spinlock_t held. Returns -ENODEV if it did not run there, and -EDEADLK if
+ * lockdep reported a fault meanwhile (it turns itself off then).
+ */
+int aurora_shim_mbox_irq_selftest(void (*fn)(void *), void *ctx)
+{
+	struct aurora_mbox_irq_test t = {
+		.work = IRQ_WORK_INIT_HARD(aurora_mbox_irq_test_work),
+		.fn = fn,
+		.ctx = ctx,
+	};
+	int lockdep = READ_ONCE(debug_locks);
+
+	raw_spin_lock_init(&t.lock);
+	irq_work_queue(&t.work);
+	irq_work_sync(&t.work);
+	if (!t.hardirq)
+		return -ENODEV;
+	return READ_ONCE(debug_locks) == lockdep ? 0 : -EDEADLK;
+}
+#endif
 
 struct aurora_hrtimer_ctx {
 	struct hrtimer timer;
@@ -7190,6 +7263,96 @@ MODULE_PARM_DESC(classic_vertex_clustering,
 int aurora_shim_classic_vertex_clustering(void)
 {
 	return READ_ONCE(classic_vertex_clustering);
+}
+
+static unsigned int uat_cont_pte;
+module_param(uat_cont_pte, uint, 0644);
+MODULE_PARM_DESC(uat_cont_pte,
+		 "Enable 2 MiB ARM64 contiguous L3 PTE (PTE_CONT) user UAT mappings (0=off, 1=on)");
+
+static unsigned int uat_huge_shmem;
+module_param(uat_huge_shmem, uint, 0444);
+MODULE_PARM_DESC(uat_huge_shmem,
+		 "Enable huge=within_size shmem tmpfs mount for GEM BOs at probe (0=off, 1=on; also enabled when uat_cont_pte=1 at probe)");
+
+static atomic64_t uat_stats[6];
+
+static int uat_stat_get(char *buf, const struct kernel_param *kp)
+{
+	size_t idx = (size_t)(uintptr_t)kp->arg;
+
+	return sysfs_emit(buf, "%lld\n", (long long)atomic64_read(&uat_stats[idx]));
+}
+
+static const struct kernel_param_ops uat_stat_ops = {
+	.get = uat_stat_get,
+};
+
+#define UAT_STAT_PARAM(name, idx, desc)				\
+	module_param_cb(name, &uat_stat_ops, (void *)(uintptr_t)(idx), 0444); \
+	MODULE_PARM_DESC(name, desc)
+
+UAT_STAT_PARAM(uat_cont_blocks, 0, "Live 2 MiB PTE_CONT groups mapped");
+UAT_STAT_PARAM(uat_cont_splits, 1, "Total 2 MiB PTE_CONT BBM splits");
+UAT_STAT_PARAM(uat_bbm_tlbi, 2, "Total BBM ASID TLBIs issued for large mappings");
+UAT_STAT_PARAM(uat_large_miss_align, 3, "Large user writes skipped for VA misalignment");
+UAT_STAT_PARAM(uat_large_miss_pa_align, 4, "Aligned VA groups skipped for PA misalignment");
+UAT_STAT_PARAM(uat_large_miss_contig, 5, "Aligned VA+PA groups skipped for non-contiguity");
+
+bool aurora_shim_uat_cont_enabled(void);
+bool aurora_shim_uat_cont_enabled(void)
+{
+	return READ_ONCE(uat_cont_pte) != 0;
+}
+
+void aurora_shim_uat_stat_add(u32 id, s64 delta);
+void aurora_shim_uat_stat_add(u32 id, s64 delta)
+{
+	if (id < ARRAY_SIZE(uat_stats))
+		atomic64_add(delta, &uat_stats[id]);
+}
+
+#ifdef CONFIG_KUNIT
+s64 aurora_shim_uat_stat_get(u32 id);
+s64 aurora_shim_uat_stat_get(u32 id)
+{
+	if (id < ARRAY_SIZE(uat_stats))
+		return atomic64_read(&uat_stats[id]);
+	return 0;
+}
+#endif
+
+/*
+ * Must be called single-threaded during device probe before drm_dev_register().
+ * Creates a huge=within_size shmem tmpfs mount only when opted in via either
+ * uat_huge_shmem=1 or uat_cont_pte=1 at probe time.
+ */
+void aurora_shim_huge_mnt_create(struct drm_device *ddev);
+void aurora_shim_huge_mnt_create(struct drm_device *ddev)
+{
+	struct vfsmount *mnt;
+	int ret;
+
+	if (!ddev || (!READ_ONCE(uat_huge_shmem) && !READ_ONCE(uat_cont_pte)))
+		return;
+	if (drm_gem_get_huge_mnt(ddev))
+		return;
+	ret = drm_gem_huge_mnt_create(ddev, "within_size");
+	mnt = drm_gem_get_huge_mnt(ddev);
+	if (ret || IS_ERR(mnt)) {
+		if (IS_ERR(mnt))
+			ret = PTR_ERR(mnt);
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+		ddev->huge_mnt = NULL;
+#endif
+		mnt = NULL;
+	}
+	if (ret)
+		dev_warn(ddev->dev,
+			 "drm_aurora: huge shmem mount failed (%d)\n", ret);
+	else if (mnt)
+		dev_info(ddev->dev,
+			 "drm_aurora: huge shmem mount active (within_size)\n");
 }
 
 static int aurora_sysfs_register(struct device *dev, const char *name,

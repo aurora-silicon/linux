@@ -21,6 +21,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
 #include <linux/ctype.h>
@@ -129,12 +130,16 @@ struct macsmc_hwmon_fan {
 	bool manual;
 	/* The request ended, but the hardware mode is uncertain. */
 	bool release_pending;
-	/* The device tree allows a manual speed from userspace. */
+	/* The device tree says that the SMC takes a manual speed for this fan. */
 	bool manual_control;
+	/* Userspace may set it: manual_control, on a machine with guard keys. */
+	bool user_control;
 	/* Manual for a kernel thermal policy (macsmc_hwmon_fans_request()). */
 	bool kernel;
 	/* Both GPU request APIs address the same policy, with different masks. */
 	unsigned int gpu_permille;
+	/* Its step in rpm: a target that moves by less is kept, also by the watch. */
+	unsigned int gpu_step;
 	/* SMC target/speed floor captured before taking manual control. */
 	long smc_floor;
 	/* A userspace target lapses here unless it is written again. */
@@ -886,11 +891,32 @@ mode_result:
 
 /*
  * Whether userspace may set this fan's speed: only fans whose device tree
- * node has apple,fan-manual-control. On other fans fanX_target is read-only.
+ * node has apple,fan-manual-control, and only with apple,fan-guard-keys. On
+ * other fans fanX_target is read-only.
  */
 static bool macsmc_hwmon_fan_user_control(const struct macsmc_hwmon_fan *fan)
 {
-	return fan->mode.macsmc_key && fan->manual_control;
+	return fan->mode.macsmc_key && fan->user_control;
+}
+
+/*
+ * The SMC does no thermal management of a manual fan, so without guard keys
+ * nothing would raise a fan that userspace holds low on a hot machine. Kernel
+ * requests only ever add cooling and don't need the guard.
+ */
+static void macsmc_hwmon_fans_init_user_control(struct macsmc_hwmon *hwmon)
+{
+	bool refused = false;
+	u32 i;
+
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+		fan->user_control = fan->manual_control && hwmon->fan.guard_listed;
+		refused |= fan->manual_control && !fan->user_control;
+	}
+	if (refused)
+		dev_info(hwmon->dev, "no apple,fan-guard-keys: fan speeds are read-only\n");
 }
 
 /*
@@ -1113,6 +1139,19 @@ static unsigned int macsmc_hwmon_fan_demand(struct macsmc_hwmon *hwmon,
 }
 
 /*
+ * Change what the GPU policy asks of a fan. The old request counts until now: a
+ * governor holds it for longer than the ramp, and on a machine without a guard
+ * nothing calls macsmc_hwmon_fan_demand() meanwhile.
+ */
+static void macsmc_hwmon_fan_set_gpu(struct macsmc_hwmon *hwmon,
+				     struct macsmc_hwmon_fan *fan, unsigned int permille)
+{
+	if (fan->kernel)
+		macsmc_hwmon_fan_demand(hwmon, fan);
+	fan->gpu_permille = permille;
+}
+
+/*
  * Whether the watch has to go on: a fan is still on its way down, or nothing is
  * asked of it any more and the SMC has not taken it back yet.
  */
@@ -1283,7 +1322,7 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 		}
 		if (!fan->manual && !macsmc_hwmon_fan_wanted(hwmon, fan))
 			continue;
-		if (macsmc_hwmon_fan_apply(hwmon, fan, 0) < 0 ||
+		if (macsmc_hwmon_fan_apply(hwmon, fan, fan->gpu_permille ? fan->gpu_step : 0) < 0 ||
 		    macsmc_hwmon_fan_ramping(hwmon, fan))
 			retry = true;
 	}
@@ -1348,8 +1387,9 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	if (!ret)
 		ret = macsmc_hwmon_fan_manual(hwmon, fan, true);
 	if (!ret) {
-		/* Userspace takes the fan over from a kernel policy. */
+		/* Userspace takes the fan over from a kernel policy, and its ramp ends. */
 		fan->kernel = false;
+		fan->ramp_permille = 0;
 		ret = macsmc_hwmon_write_key(hwmon->smc, &fan->set, clamp(val, min, max));
 		if (ret >= 0) {
 			fan->lease_until = jiffies + macsmc_hwmon_lease_jiffies();
@@ -1380,7 +1420,7 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 	/* Even while hot: the guard hands the fans back to what is still requested. */
 	for (i = 0; !permille && i < hwmon->fan.count; i++)
 		if (!manual_only || hwmon->fan.fans[i].manual_control)
-			hwmon->fan.fans[i].gpu_permille = 0;
+			macsmc_hwmon_fan_set_gpu(hwmon, &hwmon->fan.fans[i], 0);
 
 	if (hwmon->fan.guard_hot)
 		return permille ? -ENODEV : 0;
@@ -1399,7 +1439,8 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 		if (hwmon->fan.guard_hot || (fan->manual && !fan->kernel))
 			continue;
 
-		fan->gpu_permille = permille;
+		macsmc_hwmon_fan_set_gpu(hwmon, fan, permille);
+		fan->gpu_step = min_step_rpm;
 		err = macsmc_hwmon_fan_apply(hwmon, fan, min_step_rpm);
 		if (err < 0) {
 			fan->gpu_permille = 0;
@@ -3123,14 +3164,20 @@ static void macsmc_hwmon_cpu_release(void *data)
 	int cpu;
 
 	cancel_delayed_work_sync(&hwmon->cpu_owner_work);
+	/*
+	 * cpufreq_cpu_get() finds no policy for a CPU that is offline. Look it
+	 * up without that check, and without a reference: the lock keeps it.
+	 * cpufreq frees a policy only when its cluster fails to come online,
+	 * or with its driver, which this module's use of it keeps loaded.
+	 */
+	cpus_read_lock();
 	for_each_cpu(cpu, &hwmon->cpu_owned) {
-		struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+		struct cpufreq_policy *policy = cpufreq_cpu_policy(cpu);
 
-		if (policy) {
+		if (policy)
 			apple_soc_cpufreq_set_thermal_owner(policy, false);
-			cpufreq_cpu_put(policy);
-		}
 	}
+	cpus_read_unlock();
 	cpumask_clear(&hwmon->cpu_owned);
 }
 
@@ -3590,8 +3637,10 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	}
 
 	/* Before the channels are described: the guard keys gain a tempN_crit. */
-	if (hwmon->fan.count)
+	if (hwmon->fan.count) {
 		macsmc_hwmon_parse_guard_keys(hwmon);
+		macsmc_hwmon_fans_init_user_control(hwmon);
+	}
 
 	macsmc_hwmon_parse_groups(hwmon);
 	ret = macsmc_hwmon_create_infos(hwmon);

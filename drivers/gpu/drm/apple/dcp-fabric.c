@@ -5802,17 +5802,6 @@ unsigned int dcp_typec_nr_ports(void)
 	return n;
 }
 
-struct device_node *dcp_typec_port_of_node(unsigned int idx)
-{
-	struct apple_dcp_typec_port *port;
-
-	guard(mutex)(&dcp_typec_fabric_lock);
-
-	port = dcp_typec_port_by_index(idx);
-
-	return port ? port->connector_np : NULL;
-}
-
 bool dcp_typec_port_has_candidate(unsigned int idx, struct platform_device *pdev)
 {
 	struct apple_dcp_typec_port *port;

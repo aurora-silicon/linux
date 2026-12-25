@@ -24,6 +24,8 @@ pub(crate) struct FileMem {
     purgeable: AtomicU64,
     /// Objects without a revocable private shmem mapping.
     unreclaimable: AtomicU64,
+    /// Kernel objects that grew to the size this file's commands ask for.
+    grown: AtomicU64,
     memcg: shim::MemCgroup,
     /// Opening process address space for OOM killer `MM_SHMEMPAGES` attribution.
     mm: Option<ARef<Mm>>,
@@ -38,6 +40,7 @@ impl FileMem {
             resident: AtomicU64::new(0),
             purgeable: AtomicU64::new(0),
             unreclaimable: AtomicU64::new(0),
+            grown: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
             mm,
         }
@@ -50,6 +53,7 @@ impl FileMem {
             resident: AtomicU64::new(0),
             purgeable: AtomicU64::new(0),
             unreclaimable: AtomicU64::new(0),
+            grown: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
             mm,
         }
@@ -59,6 +63,11 @@ impl FileMem {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn unreclaimable(&self) -> u64 {
         self.unreclaimable.load(Ordering::Relaxed)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn grown(&self) -> u64 {
+        self.grown.load(Ordering::Relaxed)
     }
 
     /// Run `f` charging the pages it populates to the file's memory cgroup, as its ioctls are
@@ -285,6 +294,14 @@ impl Ledger {
             || bytes.saturating_add(self.reserve()) <= available()
     }
 
+    /// As [`Self::fits`], for what the kernel grows for a client that has `held` such bytes. The
+    /// reserve is there for a small client, like the compositor, when another one fills memory:
+    /// up to the size of the reserve it only needs `bytes` to be available.
+    fn grown_fits(&self, held: u64, bytes: u64, available: impl FnOnce() -> u64) -> bool {
+        let small = held.saturating_add(bytes) <= self.reserve();
+        self.fits(bytes, || available().saturating_add(if small { self.reserve() } else { 0 }))
+    }
+
     /// Half of RAM is a pressure signal, not a refusal for pageable buffers.
     /// Coalesce scans during bursts of small allocations.
     pub(crate) fn scan_target(&self, incoming: u64) -> u64 {
@@ -349,6 +366,8 @@ enum Charge {
     Private(u64),
     /// A kernel object, never refused (stock `kernel_resident`).
     Kernel,
+    /// A kernel object of a size that `file` chose, admitted within the client limit.
+    Grown,
 }
 
 /// Bytes counted in the device's `Ledger`, given back when this is dropped.
@@ -578,6 +597,29 @@ impl MemReservation {
             counted_purgeable: AtomicU64::new(0),
         }
     }
+
+    /// A kernel object that grows to the size `file`'s commands ask for: counted as one, but
+    /// refused past the client limit, and when a large one would take the memory that is left
+    /// for the system and small clients. The file's own buffers don't count towards this limit.
+    pub(crate) fn grown(
+        ledger: &Arc<Ledger>,
+        bytes: u64,
+        file: &Arc<FileMem>,
+        available: impl FnOnce() -> u64,
+    ) -> Result<Self> {
+        if !ledger.grown_fits(file.grown.load(Ordering::Relaxed), bytes, available) {
+            let kernel = ledger.kernel.load(Ordering::Relaxed);
+            let used = ledger.device_used().saturating_sub(kernel);
+            let refusal = Refusal { bytes, used, limit: ledger.client_limit, kernel: Some(kernel) };
+            return Err(ledger.record_refusal(refusal, true));
+        }
+        try_add_within(&file.grown, bytes, ledger.client_limit, 0, None)
+            .map_err(|r| ledger.record_refusal(r, true))?;
+        let mut res = Self::kernel(ledger, bytes);
+        res.charge = Charge::Grown;
+        res.file = Some(file.clone());
+        Ok(res)
+    }
 }
 
 impl Drop for MemReservation {
@@ -588,6 +630,12 @@ impl Drop for MemReservation {
         match self.charge {
             Charge::None => {}
             Charge::Kernel => sub(&ledger.kernel, self.bytes),
+            Charge::Grown => {
+                sub(&ledger.kernel, self.bytes);
+                if let Some(file) = self.file.as_ref() {
+                    sub(&file.grown, self.bytes);
+                }
+            }
             Charge::Private(_) => {
                 self.update_held(0);
                 sub(&ledger.committed, self.bytes);

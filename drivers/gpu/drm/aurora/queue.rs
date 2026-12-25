@@ -429,16 +429,20 @@ pub(crate) fn settle_inputs(
     )
 }
 
+fn drop_signalled(fences: &mut KVec<Fence>, failed: &mut bool) {
+    fences.retain(|f| {
+        let signalled = shim::fence_is_signaled(f.raw());
+        *failed |= signalled && shim::fence_error(f.raw()) < 0;
+        !signalled
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_inputs_max(
     inputs: &mut KVec<Fence>, waits: &mut KVec<Fence>, failed: &mut bool, max_waits: usize,
     own_qid: Option<u32>, no_query_access: bool, fw_waits: &mut FwWaits, vm: u32, rgen: u64,
 ) -> Result {
-    inputs.retain(|f| {
-        let signalled = shim::fence_is_signaled(f.raw());
-        *failed |= signalled && shim::fence_error(f.raw()) < 0;
-        !signalled
-    });
+    drop_signalled(inputs, failed);
     if inputs.is_empty() { return Ok(()); }
     if max_waits > 0 {
         let before = waits.len();
@@ -685,10 +689,51 @@ pub(crate) fn classic_ta_fs_wait(
         .map(|kick| RenderMark { kick, ..own }.classic_target())
 }
 
+/// The fragment stamp a Classic render's fragment stage explicitly waits for on `CL_R_FS_RING_OFF`,
+/// if any. When `ta_prior_render == 0` and `frag_prior_render != 0`, tiling can overlap prior
+/// fragment work (`classic_ta_fs_wait` returns `None` or an older inherited stamp), so the fragment
+/// ring carries an explicit barrier on `rrefs.fw_stamp[1]` unless `fs_wait` already holds tiling at
+/// or past that render.
+pub(crate) fn classic_fs_prior_wait(
+    log: &RenderLog, cmd: &DecodedCmd, own: RenderMark, fs_wait: Option<u32>, retired: u64,
+    initbm_live: bool,
+) -> Option<u32> {
+    if cmd.render.frag_prior_render == 0 {
+        return None;
+    }
+    let newest = own.kick.saturating_sub(1);
+    let kick = if initbm_live {
+        (newest > retired).then_some(newest)
+    } else {
+        match same_pair_log_through(log, cmd.rseq, cmd.render.frag_prior_render, 0) {
+            Through::Nothing => None,
+            // A mark of an earlier pipe names no stamp this one has to reach.
+            Through::At(m) if m.initbm || m.stamp != own.stamp || m.kick >= own.kick => {
+                (newest > retired).then_some(newest)
+            }
+            Through::At(m) => (m.kick > retired).then_some(m.kick),
+            Through::Newest => (newest > retired).then_some(newest),
+        }
+    }?;
+    let target = RenderMark { kick, ..own }.classic_target();
+    if fs_wait.is_some_and(|ta| ta.wrapping_sub(target) < 0x8000_0000) {
+        return None;
+    }
+    Some(target)
+}
+
 /// The tiling stamp a clustered Classic render waits for before it reuses an earlier render's
 /// tilemap range: none when the fragment wait already covers that render.
 pub(crate) fn classic_ct_wait(owner: Option<u32>, fs_wait: Option<u32>) -> Option<u32> {
     owner.filter(|&ta| fs_wait.is_none_or(|fs| fs.wrapping_sub(ta) >= 0x8000_0000))
+}
+
+/// Whether a compute command's barrier on a Classic render also holds until firmware is done with
+/// the render's job, not only until its fragment stamp. The fragment stamp already covers what the
+/// render wrote, so only an InitBM holds, on the render waited for or on any in flight. The barrier
+/// from compute to render never holds on G15 outside an InitBM either.
+pub(crate) const fn classic_fs_compute_hold(producer_initbm: bool, initbm_live: bool) -> bool {
+    producer_initbm || initbm_live
 }
 
 /// The later of the renders the two stages of a HAL200 render name, unless it has retired.
@@ -4075,6 +4120,13 @@ impl SksmComputeGraph {
         persist_kill_ack(&self.kill_acked, self.kill_cookie, was_killed)
     }
 
+    /// Whether a deep sleep may stop firmware with this graph still in quarantine: its context is
+    /// dead there, even if the graph is not fit for reuse. Leaves `kill_ack_rgen` alone, which
+    /// only a sweep outside a recovery may set.
+    pub(crate) fn lets_firmware_stop(&self, was_killed: impl Fn(u64) -> bool) -> bool {
+        self.held_until_stop || self.observe_kill_ack(was_killed)
+    }
+
     pub(crate) fn can_reclaim(
         &self, cur_rgen: u64, stopped: bool, was_killed: impl Fn(u64) -> bool,
     ) -> bool {
@@ -5357,6 +5409,13 @@ impl SksmRenderGraph {
         persist_kill_ack(&self.kill_acked, self.kill_cookie, was_killed)
     }
 
+    /// Whether a deep sleep may stop firmware with this graph still in quarantine: its context is
+    /// dead there, even if the graph is not fit for reuse. Leaves `kill_ack_rgen` alone, which
+    /// only a sweep outside a recovery may set.
+    pub(crate) fn lets_firmware_stop(&self, was_killed: impl Fn(u64) -> bool) -> bool {
+        self.held_until_stop || self.observe_kill_ack(was_killed)
+    }
+
     pub(crate) fn can_reclaim(
         &self, cur_rgen: u64, stopped: bool, was_killed: impl Fn(u64) -> bool,
     ) -> bool {
@@ -6478,6 +6537,13 @@ pub(crate) fn vacate_open_g17p_render_pools(
     (vacated_len, next_wait_ns.map(|ns| Delta::from_nanos(ns as i64)))
 }
 
+/// Whether a queue's second render graph has to stay for now ([`Queue::reclaim_render_siblings`]).
+/// Without its bulk memory (`has_bulk`), a submit may be mapping the graph's fixed ranges, or the
+/// idle shrink unmapping them, outside the queue lock. Both hold the render claim (`claimed`).
+pub(crate) const fn render_sibling_pinned(has_bulk: bool, claimed: bool) -> bool {
+    !has_bulk && claimed
+}
+
 /// [`Queue::qid`] of a queue that holds no compute QID.
 pub(crate) const NO_QID: u32 = u32::MAX;
 
@@ -6516,6 +6582,19 @@ pub(crate) enum Park {
     Render,
     /// Its compute QID, with its compute graph if it has one.
     Qid,
+}
+
+/// Whether what `park` names can come back from a queue that keeps working: a render graph, where
+/// queues hold a second one (`pairs`).
+pub(crate) const fn second_graph_serves(park: Park, pairs: usize) -> bool {
+    matches!(park, Park::Render) && pairs > 1
+}
+
+/// The render graphs a queue starts work on: also its second one if it has it (`claimed`), unless
+/// a queue waits for its first (`awaited`). That lets the second ones run dry, so that
+/// [`Queue::reclaim_render_siblings`] finds an idle one also among queues that never rest.
+pub(crate) const fn usable_render_pairs(claimed: bool, awaited: bool) -> usize {
+    if claimed && !awaited { 2 } else { 1 }
 }
 
 /// When `q` (`g` its locked state) last used what `park` names, if it holds it and may give it
@@ -6726,6 +6805,8 @@ struct QueueInner {
     sksm_compute: Option<KBox<SksmComputeGraph>>,
     sksm_siblings: KVec<ComputeSibling>,
     sibling_backoff_until: u64,
+    /// After memory for a second render graph was refused.
+    render_sibling_backoff_until: u64,
     comp_order: [u64; COMPUTE_CHANNELS_MAX],
     comp_visibility: [ComputeVisibility; COMPUTE_CHANNELS_MAX],
     comp_seq: u64,
@@ -7109,9 +7190,62 @@ pub(crate) enum After {
     Seq(u64),
 }
 
+/// What the parts of one kept kick share.
+#[pin_data]
 pub(crate) struct KickParts {
     left: core::sync::atomic::AtomicU32,
     error: core::sync::atomic::AtomicI32,
+    #[pin]
+    waits: Mutex<KickWaits>,
+    /// The budget units of `waits`, which live as long as the last part.
+    _charge: BudgetCharge,
+}
+
+/// The fences every part of one kick waits for. One list for all parts: a kick can have thousands
+/// of both, so a copy per part would be their product.
+struct KickWaits {
+    waits: KVec<Fence>,
+    inputs: KVec<Fence>,
+    failed: bool,
+}
+
+impl KickParts {
+    pub(crate) fn new(
+        parts: usize, waits: KVec<Fence>, inputs: KVec<Fence>, budget: &Arc<QueueBudget>,
+    ) -> Result<Arc<Self>> {
+        let charge = budget.charge(waits.len() + inputs.len());
+        Arc::pin_init(
+            pin_init!(Self {
+                left: core::sync::atomic::AtomicU32::new(parts as u32),
+                error: core::sync::atomic::AtomicI32::new(0),
+                waits <- new_mutex!(KickWaits { waits, inputs, failed: false }),
+                _charge: charge,
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// The next host wait of the kick. A wait that is over is dropped for all parts, its error
+    /// kept for the parts that ask later.
+    pub(crate) fn next_wait(&self, failed: &mut bool) -> Option<Fence> {
+        let mut shared = self.waits.lock();
+        let KickWaits { waits, failed: any, .. } = &mut *shared;
+        let next = next_wait(&mut None, waits, any);
+        *failed |= *any;
+        next
+    }
+
+    /// Gives a part that is about to run its own list of the inputs still pending. It may hand
+    /// them to the firmware or turn them into host waits, which differs from part to part.
+    pub(crate) fn copy_inputs(&self, into: &mut KVec<Fence>, failed: &mut bool) -> Result {
+        let mut shared = self.waits.lock();
+        let KickWaits { inputs, failed: any, .. } = &mut *shared;
+        drop_signalled(inputs, any);
+        into.reserve(inputs.len(), GFP_KERNEL)?;
+        for f in inputs.iter() { let _ = into.push_within_capacity(f.clone()); }
+        *failed |= *any;
+        Ok(())
+    }
 }
 
 pub(crate) struct PlannedPart {
@@ -7128,13 +7262,14 @@ pub(crate) struct KeepPlan {
     open: [Option<usize>; LANES],
     newest: [Option<usize>; LANES],
     pub(crate) held: [bool; LANES],
+    kept: usize,
 }
 
 impl KeepPlan {
     pub(crate) fn new(held: [bool; LANES]) -> Self {
         Self {
             parts: KVVec::new(), classic_cmds: None, open: [None; LANES],
-            newest: [None; LANES], held,
+            newest: [None; LANES], held, kept: 0,
         }
     }
     // Both Classic engines share a single part. Reserve large kicks during the unlocked
@@ -7162,6 +7297,9 @@ impl KeepPlan {
         &mut self, lane: usize, cmd: &DecodedCmd, gate: Option<Fence>, why: (KeepReason, usize),
         after: Option<After>,
     ) -> Result {
+        // `prepare_kick_unlocked` refused larger kicks, but userspace can rewrite the ring since.
+        if self.kept >= BUDGET_COMMANDS { return Err(EINVAL); }
+        self.kept += 1;
         let open = self.open.get(lane).copied().flatten().filter(|_| after.is_none());
         let i = match open {
             Some(i) => i,
@@ -7225,6 +7363,8 @@ struct Deferred {
     nowait_retries: u8,
     ts_writes: KVec<(u32, KBox<TsDropNode>)>,
     parts: Option<Arc<KickParts>>,
+    /// The waits and inputs in `parts` still apply to this part.
+    shared_waits: bool,
     /// Per-queue pending command/fence budget units released when this deferred entry drops.
     _charge: BudgetCharge,
 }
@@ -7344,7 +7484,17 @@ impl Deferred {
     }
 
     fn pending_wait(&mut self) -> Option<Fence> {
-        next_wait(&mut self.gate, &mut self.waits, &mut self.failed)
+        let own = next_wait(&mut self.gate, &mut self.waits, &mut self.failed);
+        if own.is_some() || !self.shared_waits { return own; }
+        self.parts.as_ref()?.next_wait(&mut self.failed)
+    }
+
+    /// Call once `pending_wait` has nothing left.
+    fn take_shared_inputs(&mut self) -> Result {
+        if !self.shared_waits { return Ok(()); }
+        if let Some(p) = self.parts.as_ref() { p.copy_inputs(&mut self.inputs, &mut self.failed)?; }
+        self.shared_waits = false;
+        Ok(())
     }
 }
 
@@ -7359,7 +7509,7 @@ pub(crate) fn drain_classic_for_test(part: PlannedPart) -> Result<(usize, usize)
         waits: KVec::new(), inputs: KVec::new(), gate: part.gate, failed: false,
         no_query_access: false, cmds: part.cmds, next: 0, out: None, replay: KVec::new(),
         parked_at: 0, lane: part.lane, seq: 0, after: None, nowait_retries: 0,
-        ts_writes: KVec::new(), parts: None, _charge: budget.charge(units),
+        ts_writes: KVec::new(), parts: None, shared_waits: false, _charge: budget.charge(units),
     };
     backlog.push_back(d).map_err(|_| EINVAL)?;
     let mut head = backlog.pop_front().ok_or(EINVAL)?;
@@ -7382,6 +7532,29 @@ pub(crate) fn drain_classic_for_test(part: PlannedPart) -> Result<(usize, usize)
     drop(head);
     if budget.used() != 0 { return Err(EINVAL); }
     Ok((first, total))
+}
+
+/// A kept part of a kick with several, as the backlog worker sees it.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) struct PartForTest(Deferred);
+
+#[cfg(CONFIG_KUNIT = "y")]
+impl PartForTest {
+    pub(crate) fn new(parts: &Arc<KickParts>, budget: &Arc<QueueBudget>) -> Self {
+        Self(Deferred {
+            waits: KVec::new(), inputs: KVec::new(), gate: None, failed: false,
+            no_query_access: false, cmds: KVVec::new(), next: 0, out: None, replay: KVec::new(),
+            parked_at: 0, lane: 0, seq: 0, after: None, nowait_retries: 0, ts_writes: KVec::new(),
+            parts: Some(parts.clone()), shared_waits: true, _charge: budget.charge(0),
+        })
+    }
+    pub(crate) fn wait(&mut self) -> Option<Fence> { self.0.pending_wait() }
+    pub(crate) fn failed(&self) -> bool { self.0.failed }
+    /// Takes the shared inputs and returns how many the part holds.
+    pub(crate) fn take_inputs(&mut self) -> Result<usize> {
+        self.0.take_shared_inputs()?;
+        Ok(self.0.inputs.len())
+    }
 }
 
 pub(crate) const RENDER_LOG: usize = 128;
@@ -8305,6 +8478,7 @@ impl Queue {
                     comp_order: [0; COMPUTE_CHANNELS_MAX],
                     comp_visibility: [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX],
                     comp_seq: 0, sksm_render: None, render_sibling: None, sibling_backoff_until: 0,
+                    render_sibling_backoff_until: 0,
                     render_sibling_claimed: false, render_order: [0; RENDER_PAIRS_MAX],
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: None,
@@ -8329,7 +8503,7 @@ impl Queue {
         q.inner.lock().qid_claim = hold.keep();
         if !q.spec.is_classic_or_tier3() {
             q.fw.note_sksm_queue(true);
-            if q.render_pairs > 1 { q.reclaim_render_siblings(); }
+            if q.render_pairs > 1 { q.reclaim_render_siblings(crate::fw::SKSM_RENDER_GRAPH_SLOTS); }
         }
         crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
         crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
@@ -9121,12 +9295,12 @@ impl Queue {
         let c_head_before = pipe.head;
         let mut c_head = c_head_before;
         if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
-            let initbm = is_g15_abi || fs_had_initbm || self.fw.classic_initbm_in_flight();
+            let hold = classic_fs_compute_hold(fs_had_initbm, self.fw.classic_initbm_in_flight());
             // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
                     cwork, cb_off, cached, CL_RING_OFF, &mut c_head,
-                    fs_user_stamp_va, fs_target, fs_ev, target_stamp, initbm,
+                    fs_user_stamp_va, fs_target, fs_ev, target_stamp, hold,
                 );
             }
         }
@@ -9922,6 +10096,21 @@ impl Queue {
                 }
             }
         }
+        let fs_prior_bar = if render_in_flight && prev_submitted > 0 {
+            classic_fs_prior_wait(
+                &g.render_log, cmd, mark, fs_wait, st.stamp_slot.retired_lockless(), initbm_live,
+            )
+        } else { None };
+        if let Some(target) = fs_prior_bar {
+            // SAFETY: `fs_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; FS ring has 256 entries.
+            unsafe {
+                push_classic_barrier(
+                    rw, fs_bar_off + 0x40, rgc, CL_R_FS_RING_OFF, &mut fs_head,
+                    rrefs.fw_stamp[1], target, pipe.fs_event_id, target_stamp,
+                    acq.init_buffer || initbm_live,
+                );
+            }
+        }
         // SAFETY: `CL_R_FS_RING_OFF` lies in `rgc`; `CL_R_FS_QSTATE_OFF` lies in `rg`.
         unsafe {
             push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, acq.scene_fw + 0x340);
@@ -9959,7 +10148,10 @@ impl Queue {
             && !db.is_pending()
             && crate::fw::classic_ioctl_coalesce_eligible(
                 pending_renders, is_first_r, acq.init_buffer, false,
-                ct_wait.is_some() || ta_comp_bar.is_some() || frag_comp_bar.is_some(),
+                ct_wait.is_some()
+                    || ta_comp_bar.is_some()
+                    || frag_comp_bar.is_some()
+                    || fs_prior_bar.is_some(),
                 fw_waits.has_pending(), drained,
                 self.fw.classic_waiter_count(),
             );
@@ -10913,10 +11105,10 @@ impl Queue {
             let own_qid = if is_first_compute { g17p_own_qid } else { None };
             let no_query_access =
                 deferred_no_query_access(first.no_query_access, &first.cmds[first.next..]);
-            if settle_inputs_max(
+            if first.take_shared_inputs().and_then(|()| settle_inputs_max(
                 &mut first.inputs, &mut first.waits, &mut first.failed, max_waits, own_qid,
                 no_query_access, fw_waits, self.vm.id, self.fw.reset_generation(),
-            ).is_err() {
+            )).is_err() {
                 first.nowait_retries = first.nowait_retries.saturating_add(1);
                 if first.nowait_retries < 4 { return Ok(Err((Next::Later, None))); }
                 if backlog.is_empty() { return Err(EINVAL); }
@@ -11516,6 +11708,7 @@ impl Queue {
             nowait_retries: 0,
             ts_writes,
             parts: None,
+            shared_waits: false,
             _charge: self.budget.charge(units),
         };
         let _ = g.backlog[0].push_back(d);
@@ -11592,6 +11785,8 @@ impl Queue {
                     &mut scratch.cmd,
                 )? {
                     if !is_nop {
+                        // As in `KeepPlan::keep`: more than the first scan let through.
+                        if cmds.len() >= BUDGET_COMMANDS { return Err(EINVAL); }
                         ring::number(&mut scratch.cmd, &mut renders, &mut computes);
                         DecodedCmd::push_growing(&mut cmds, &scratch.cmd)?;
                     }
@@ -13047,7 +13242,8 @@ impl Queue {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn keep_parts(
-        &self, g: &mut QueueInner, plan: &mut KeepPlan, waits: KVec<Fence>, mut inputs: KVec<Fence>,
+        &self, g: &mut QueueInner, plan: &mut KeepPlan, mut waits: KVec<Fence>,
+        mut inputs: KVec<Fence>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, fw_waits: &mut FwWaits,
         no_query_access: bool, out: &mut OutFenceLease<'_>,
     ) -> Result<Fence> {
@@ -13063,23 +13259,12 @@ impl Queue {
             if n > 0 { b.reserve_for(n)?; }
         }
         let n = plan.parts.len();
+        let mut shared_wait = None;
         let shared = if n > 1 {
-            Some(Arc::new(
-                KickParts {
-                    left: core::sync::atomic::AtomicU32::new(n as u32),
-                    error: core::sync::atomic::AtomicI32::new(0),
-                },
-                GFP_KERNEL,
-            )?)
+            shared_wait = waits.last().or(inputs.last()).cloned();
+            let (w, i) = (core::mem::take(&mut waits), core::mem::take(&mut inputs));
+            Some(KickParts::new(n, w, i, &self.budget)?)
         } else { None };
-        let mut copies = KVVec::with_capacity(n.saturating_sub(1), GFP_KERNEL)?;
-        for _ in 1..n {
-            let mut w = KVec::with_capacity(waits.len(), GFP_KERNEL)?;
-            let mut i = KVec::with_capacity(inputs.len(), GFP_KERNEL)?;
-            for f in waits.iter() { let _ = w.push_within_capacity(f.clone()); }
-            for f in inputs.iter() { let _ = i.push_within_capacity(f.clone()); }
-            let _ = copies.push_within_capacity((w, i));
-        }
         // One part has no intra-kick edges and can take the timestamp vector directly.
         let split = if n > 1 { n } else { 0 };
         let mut seqs = KVVec::with_capacity(split, GFP_KERNEL)?;
@@ -13105,11 +13290,10 @@ impl Queue {
         }
         let was_idle: [bool; LANES] =
             core::array::from_fn(|l| g.backlog.get(l).is_none_or(Fifo::is_empty));
-        let mut last = Some((waits, inputs));
-        let mut copies = copies.into_iter();
         let mut ts_vecs = ts_vecs.into_iter();
         for p in plan.parts.drain_all() {
-            let (w, i) = copies.next().or_else(|| last.take()).ok_or(EINVAL)?;
+            // Empty if the parts share them.
+            let (w, i) = (core::mem::take(&mut waits), core::mem::take(&mut inputs));
             let mut ts_writes = ts_vecs.next().unwrap_or_else(|| core::mem::take(prepared_ts));
             let seq = g.lane_seq.get(p.lane).copied().ok_or(EINVAL)?;
             if let Some(s) = g.lane_seq.get_mut(p.lane) {
@@ -13120,7 +13304,8 @@ impl Queue {
                 After::Seq(s) => Some((LANES - 1 - p.lane, s)),
             });
             if n > 1 { let _ = seqs.push_within_capacity((p.lane, seq)); }
-            self.trace_keep(p.cmds.first(), p.why, p.gate.as_ref().or(w.last()).or(i.last()));
+            let wait = p.gate.as_ref().or(w.last()).or(i.last()).or(shared_wait.as_ref());
+            self.trace_keep(p.cmds.first(), p.why, wait);
             if !prepared_ts.is_empty() {
                 for cmd in p.cmds.iter() {
                     if cmd.has_timestamps {
@@ -13141,6 +13326,7 @@ impl Queue {
                 waits: w, inputs: i, gate: p.gate, failed: false, no_query_access, cmds: p.cmds,
                 next: 0, out: Some(fence.clone()), replay: KVec::new(), parked_at: 0, lane: p.lane,
                 seq, after, nowait_retries: 0, ts_writes, parts: shared.clone(),
+                shared_waits: shared.is_some(),
                 _charge: self.budget.charge(units),
             };
             if let Some(backlog) = g.backlog.get_mut(p.lane) { let _ = backlog.push_back(d); }
@@ -13398,6 +13584,7 @@ impl Queue {
             waits: KVec::new(), inputs: KVec::new(), gate: None, failed: false,
             no_query_access: false, cmds, next: 0, out: None, replay, parked_at: now, lane, seq,
             after: None, nowait_retries: 0, ts_writes: KVec::new(), parts: None,
+            shared_waits: false,
             _charge: self.budget.charge(n.saturating_mul(BUDGET_COMMAND_UNITS)),
         };
         let pushed = match g.backlog.get_mut(lane) { Some(b) => b.push_front(d), None => Err(d), };
@@ -13599,7 +13786,9 @@ impl Queue {
         } else if !g.render_sibling_claimed && pairs[0].0 == 0 {
             g.render_sibling_claimed = self.try_claim_render_sibling();
         }
-        let held = if g.render_sibling_claimed { 2 } else { 1 };
+        let held = usable_render_pairs(
+            g.render_sibling_claimed, self.fw.first_graph_waits().load(Ordering::Acquire) != 0,
+        );
         let spread = spread && g.render_sibling.is_some();
         let mut pair =
             render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join, spread);
@@ -13694,6 +13883,7 @@ impl Queue {
         let mut prepared_ts = core::mem::take(prepared_ts);
         prepared_ts.clear();
         decoded.begin(cons_start, prod_bytes);
+        let mut cmd_count = 0usize;
         if self.spec.is_tier3() {
             /* Tier 3 plans nothing ahead: resolve timestamps and retain the decoded batch so
              * `kick_tier3` does not re-read the ring for kicks up to `KICK_BATCH` commands. */
@@ -13706,11 +13896,12 @@ impl Queue {
                     prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
                 }
                 decoded.push(cmd);
+                cmd_count += 1;
             }
+            if cmd_count > BUDGET_COMMANDS { return Err(ENOSPC); }
             decoded.finish(cons);
             return Ok(prepared_ts);
         }
-        let mut cmd_count = 0usize;
         let mut computes = false;
         let mut channels = self.spec.compute_channels();
         let mut computes_non_scs = false;
@@ -13813,6 +14004,8 @@ impl Queue {
                 }
             }
         }
+        // Such a kick could fill the whole backlog budget on its own.
+        if cmd_count > BUDGET_COMMANDS { return Err(ENOSPC); }
         decoded.finish(cons);
         /* Claim only the engines this submit uses: an engine it leaves alone may give back its
          * idle graph, pool or QID meanwhile (`park_idle_queue`). */
@@ -14057,7 +14250,11 @@ impl Queue {
                             }
                             err
                         } else { Some(sib) }
-                    } else { Some(sib) };
+                    } else {
+                        self.inner.lock().sibling_backoff_until =
+                            shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                        Some(sib)
+                    };
                     if let Some(sib) = rejected { self.unbuild_compute_sibling(sib); }
                 } else {
                     self.inner.lock().sibling_backoff_until =
@@ -14071,9 +14268,10 @@ impl Queue {
                 g.closed == Closed::Open && !self.vm.is_faulted()
                     && g.sksm_render.is_some() && g.render_sibling.is_none()
                     && g.render_sibling_claimed
+                    && shim::timer_ns() >= g.render_sibling_backoff_until
             };
             if want_rsib {
-                if let Ok(claim) = self.quota.claim(QuotaKind::SksmRenderGraph) {
+                if let Ok(claim) = self.quota.claim(QuotaKind::SksmSecondGraph) {
                     if let Ok(mut sib) = self.build_render_sibling(ddev, claim) {
                         let sized = self.presize_new_render_sibling(
                             ddev, &mut sib.graph, &render_targets, need_m5_mesh, max_m5_rend,
@@ -14091,7 +14289,11 @@ impl Queue {
                                 self.sync_has_sibling_stamps(&g);
                                 None
                             } else { Some(sib) }
-                        } else { Some(sib) };
+                        } else {
+                            self.inner.lock().render_sibling_backoff_until =
+                                shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                            Some(sib)
+                        };
                         if let Some(mut sib) = rejected {
                             self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, false);
                         }
@@ -14698,7 +14900,8 @@ impl Queue {
         Ok(())
     }
     /// Claims both engines for a submit (`[compute, render]`);
-    /// [`Queue::prepare_kick_unlocked`] gives back the one it does not use.
+    /// [`Queue::prepare_kick_unlocked`] gives back the one it does not use. The idle shrink holds
+    /// both while it unmaps what it took ([`Queue::run_tvb_idle_shrink`]).
     fn claim_g17p_submit(&self) -> [Option<G17pCompPoolClaim<'_>>; 2] {
         [&self.g17p_comp_pool_claimed, &self.g17p_render_claimed].map(|c| {
             c.fetch_add(1, Ordering::AcqRel);
@@ -14763,19 +14966,28 @@ impl Queue {
     /// as long as a submit may wait for the GPU (`wait_timeout_ms`, at least
     /// `G17P_PRESSURE_WAIT_NS`): with more clients rendering at once than slots, they take
     /// turns instead of failing.
+    ///
+    /// Where queues hold a second render graph, an idle one of any queue goes back first.
     fn park_retry<T>(
         &self, park: Park, full: impl Fn() -> bool, mut take: impl FnMut() -> Result<T>,
     ) -> Result<T> {
         let wait_ns = (u64::from(self.wait_timeout_ms()) * 1_000_000).max(G17P_PRESSURE_WAIT_NS);
         let deadline = fence::now_ns().saturating_add(wait_ns);
+        let siblings = second_graph_serves(park, self.render_pairs);
+        let mut awaited = None;
         let mut turn = None;
         let mut not_full = 0u32;
         loop {
             let e = match take() {
-                Err(e) if e == ENOSPC && self.fw.is_g17p() => e,
+                Err(e) if e == ENOSPC && (siblings || self.fw.is_g17p()) => e,
                 res => return res,
             };
             if !self.fw.is_healthy() || self.vm.is_faulted() { return Err(e); }
+            if siblings && awaited.is_none() {
+                let waits = self.fw.first_graph_waits();
+                waits.fetch_add(1, Ordering::AcqRel);
+                awaited = Some(G17pCompPoolClaim(waits));
+            }
             if turn.is_none() { turn = self.fw.sksm_park_turn().try_lock(); }
             let parked = match park_retry_step(full(), turn.is_some(), &mut not_full) {
                 ParkStep::Retry => continue,
@@ -14784,7 +14996,10 @@ impl Queue {
                 ParkStep::Park => {
                     /* Parking releases a graph: a firmware request, never while it sleeps. */
                     let Some(_gate) = self.fw.try_enter_kick_gate() else { return Err(e); };
-                    park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
+                    /* One second graph at a time: a GPU restart waits for the gate. */
+                    if siblings { self.reclaim_render_siblings(1); }
+                    (siblings && !full())
+                        || park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
                 }
             };
             if !parked {
@@ -15194,7 +15409,7 @@ impl Queue {
         let mut discarded: [Option<KVec<GrownObj>>; RENDER_PAIRS_MAX] = [None, None];
         let mut next_ms: Option<u32> = None;
         let mut any_shrunk = false;
-        {
+        let unmap_claim = {
             let Some(mut g) = self.inner.try_lock() else {
                 if pressed {
                     self.tvb_pressure_shrink.store(true, Ordering::Release);
@@ -15396,7 +15611,10 @@ impl Queue {
             if any_shrunk {
                 inner.want_tvb_promote = false;
             }
-        }
+            // Claimed under `self.inner`, as a park checks it: a graph parked before its ranges
+            // are unmapped could go to another queue of this VM, which maps the same ranges.
+            self.claim_g17p_submit()
+        };
         // Discard reclaimed bulk objects and TVB extensions strictly outside `self.inner`
         // (while still holding `_kick_guard`) to preserve lock ordering with `self.vm.inner`.
         let mut drop_g17p_comp_claim = false;
@@ -15424,12 +15642,15 @@ impl Queue {
                 ext.discard(&self.vm);
             }
         }
+        drop(unmap_claim);
         drop(_kick_guard);
         if let Some(ms) = next_ms {
             self.arm_tvb_idle_work(ms);
         }
     }
-    fn reclaim_render_siblings(&self) {
+    /// Gives idle second render graphs back while the open queues want more graphs than there are,
+    /// at most `max` of them.
+    fn reclaim_render_siblings(&self, max: usize) {
         type Reclaimed = (RenderSibling, Arc<Vm>, Arc<Firmware>);
         let mut reclaimed: KVec<Reclaimed> =
             KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
@@ -15438,15 +15659,28 @@ impl Queue {
             let mut owners = self.fw.render_sibling_owners().lock();
             'outer: for bound in [false, true] {
                 let mut i = 0;
-                while i < owners.len() && self.fw.render_pair_demand(owners.len())
-                        > crate::fw::SKSM_RENDER_GRAPH_SLOTS {
+                while i < owners.len() && reclaimed.len() < max
+                    && self.fw.render_pair_demand(owners.len()) > crate::fw::SKSM_RENDER_GRAPH_SLOTS
+                {
                     // SAFETY: a queue in the list stays alive while it is there (`SiblingOwner`),
                     // and the list's lock is held.
                     let q = unsafe { &*owners[i].0 };
                     let taken = match q.inner.try_lock() {
                         Some(mut g)
                             if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1)
+                                && !g.render_sibling.as_ref().is_some_and(|sib| {
+                                    render_sibling_pinned(
+                                        sib.graph.bulk.is_some(), q.g17p_claimed(true),
+                                    )
+                                })
                                 && (q.spec.is_m5_family() || !g.kept_any()) => {
+                            // The firmware may still have to read an install item of a graph that
+                            // has no work yet.
+                            if g.render_sibling.as_ref().is_some_and(|s| !s.graph.items_consumed())
+                            {
+                                i += 1;
+                                continue;
+                            }
                             // Kept stamps stay in flight until take_set. It queues
                             // the replay under this same lock before releasing it.
                             g.render_sibling_claimed = false;
@@ -15678,7 +15912,7 @@ impl Queue {
         );
         sr.quarantine_rgen = fw.reset_generation();
         sr.pinned_vm = Some(vm.clone());
-        sr.quarantine_claim = claim.take();
+        sr.quarantine_claim = claim.take().map(QuotaClaim::quarantined);
         fw.quarantine_sksm_render_graph(slot_id, sr);
         true
     }
@@ -16101,6 +16335,32 @@ mod render_overlap_tests {
         assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x8132).unwrap()));
         assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x6050).unwrap()));
         assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x8142).unwrap()));
+    }
+    #[test]
+    fn test_first_graph_outranks_second_ones() {
+        /* The M5 Max waits for a second graph to come back, the M5 Pro has none. */
+        let serves = |cores_id, core_id| {
+            let pairs = crate::chip::select_t6050(cores_id, core_id).unwrap().render_pairs();
+            [Park::Render, Park::Qid].map(|park| second_graph_serves(park, pairs))
+        };
+        assert_eq!(serves(0x0b04_1100, 0x0011_040a), [true, false]);
+        assert_eq!(serves(0x0b03_1100, 0x0011_020a), [false, false]);
+        /* While a queue waits, a busy client starts nothing on its second graph, so it runs dry.
+         * It fills its first one as a queue does that never had a second. */
+        let depth = render_depth(true, 2);
+        let busy = [(depth, 5, true), (1, 6, true)];
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, false)], depth, None, true), 1);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true)], depth, None, true), 0);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true)], depth, Some(1), true), 0);
+        assert_eq!([usable_render_pairs(false, false), usable_render_pairs(false, true)], [1, 1]);
+        /* The idle shrink took a second graph's bulk memory, or a submit brings it back: the
+         * graph stays for now. With nothing being mapped it goes back, also from a queue that
+         * submits. */
+        assert_eq!(
+            [(false, true), (false, false), (true, true), (true, false)]
+                .map(|(has_bulk, claimed)| render_sibling_pinned(has_bulk, claimed)),
+            [true, false, false, false],
+        );
     }
     #[test]
     fn test_tvb_defer_ignores_eagain_race() {

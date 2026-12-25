@@ -69,9 +69,17 @@ nonzero/non-all-ones version word before accepting a retained image; a
 separately installed vendor firmware image can restore IMEM after power loss.
 No Apple firmware image is embedded in this source tree.
 
-Activation remains disabled (``.verified = false``) in match data because no
-codec implements ``struct avd_codec_frame_ops`` (``prepare``, ``pack_cmd``,
-``retire``) yet; the open queued transport remains active on T6040/T6041.
+All four stateless codecs (H.264, HEVC, VP9, AV1) implement
+``struct avd_codec_frame_ops`` (``prepare``, ``pack_cmd``, ``retire``) for the
+T6040/T6041 (``0x40010``) ``0x0b8950``-byte native frame-parameter layout and
+42-bit IOVA command packing (``avd-apple-t6040.h``).  The queue selects
+``frame_ops`` only when the Apple backend is active (or when a codec defines no
+legacy ``ops``), so the existing open-queue path on T6040/T6041 is unchanged.
+
+Activation remains disabled (``.verified = false``) in match data until
+bit-exact hardware decode and power qualification are completed on T6040/T6041
+with a separately installed vendor firmware image; the open queued transport
+remains active by default.
 
 Remaining activation ledger
 ---------------------------
@@ -79,15 +87,20 @@ Remaining activation ledger
 ==============================  ================================================
 Item                            Status and remaining requirement
 ==============================  ================================================
-Codec frame_ops packers         None of H.264, HEVC, VP9 or AV1 implement
-                                ``prepare`` / ``pack_cmd`` / ``retire`` yet
-Decode +00 bit 9                Boolean per-submission flag; left zero until
-                                codec packers establish its use
-Decode +50..+5f                 Zero-initialized before codec packing
+T6040/T6041 codec frame_ops     Implemented for H.264, HEVC, VP9 and AV1;
+                                host-tested for layout, PIO headers, 42-bit
+                                IOVA packing and validation bounds; awaits
+                                bit-exact framemd5 verification on silicon
+Borage (0x40028/0x40038)        ``0x1130d0``-byte native frame-parameter layout
+                                not yet implemented
+Decode +00 bit 9                Boolean per-submission flag; left zero for
+                                clear-stream decode
 Vendor firmware packaging       Separately installed firmware image required
                                 in vendorfw before hardware testing
-DT "apple" aperture & PM        DT resource naming and retention/clock floor
-                                qualification on target silicon
+DT "apple" aperture & PM        T6040/T6041 M3 maps existing ``code``/``sram``/``mbox``
+                                windows and programs PIODMA base registers at
+                                boot; Borage still requires a DT ``apple``
+                                aperture and retention/clock floor qualification
 ==============================  ================================================
 
 Licensed implementation references: eiln/avd (MIT), avd_emu.py, and

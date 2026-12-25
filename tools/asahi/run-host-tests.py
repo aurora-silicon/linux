@@ -699,6 +699,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-dapf-reg', 'drop-reg-names', 'wrong-reg-names',
                                    'wrong-dapf-addr', 'enable-j274', 'add-dapf-ranges'),
                     out('--output') + ['--dtc', '{dtc}']),
+    't600x-ave-dart-dapf-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-dapf-reg', 'drop-reg-names', 'wrong-reg-names',
+                                   'wrong-dapf-addr', 'add-dapf-ranges', 'drop-die1-dapf'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't8103-spmi-monitor-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('disable-monitor', 'restore-pmic1-irq',
                                    'wrong-compat', 'short-counter-reg',
@@ -718,7 +722,10 @@ ASAHI_TESTS = {
                                    'no-status-clear', 'reconfig-before-bark', 'register-after-arm',
                                    'hwrunning-after-arm', 'no-wd1-adopt',
                                    'no-t6050-wake-restore', 'wd1-hib-no-arm',
-                                   'thaw-clobbers-backstop'), out()),
+                                   'thaw-clobbers-backstop',
+                                   'no-deadline-wd1-adopt', 'deadline-sleep-keeps-wd1',
+                                   'deadline-sleep-full-stop',
+                                   'deadline-sleep-no-ping'), out()),
     # 9250adf4c15e8 recycles busnum before USB_BUS_REMOVE and notifies outside usb_bus_idr_lock.
     'usb-bus-notify-order-tests.py': [(out(), PASS),
                                       (out() + ['--old-ref', '9250adf4c15e8'], KILL)]
@@ -830,6 +837,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-quirk',), []),
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
+    'brcmf-attach-unwind-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('bands-unregister', 'events-keep-wiphy'), out()),
     'brcmf-awdl-toggle-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-create-gate', 'gate-destroy', 'readonly-param', 'boot-hide-cmd'), out()),
     'brcmf-bss-tests.py': [(out(), PASS)],
@@ -844,6 +853,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('publish-at-claim', 'reserved-is-ready', 'plain-read',
                                    'publish-before-skb', 'release-reserved',
                                    'publish-before-reserve', 'no-claim'), out()),
+    'brcmf-old-link-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('keep-old-link', 'no-mark', 'sticky-mark', 'mark-connected',
+                                   'mark-unchecked', 'untracked-cancel'), out()),
     'brcmf-pcie-dma-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('narrow-stream', 'ignore-aperture', 'revision-wide'), out('--output')),
     'brcmf-pcie-wowl-dt-tests.py': [(out(), PASS)]
@@ -876,7 +888,9 @@ ASAHI_TESTS = {
         '--mutation', (
             'drop-disconnect-carrier', 'drop-link-down-carrier',
             'drop-worker-carrier-guard',
-            'drop-disconnect-wedge', 'drop-link-down-wedge'), out()),
+            'drop-disconnect-wedge', 'drop-link-down-wedge',
+            'carrier-on-given-up', 'carrier-on-given-up-roam', 'drop-ibss-carrier',
+            'drop-awdl-carrier', 'drop-awdl-carrier-roam'), out()),
     'brcmf-suspend-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('country-gate', 'queue-reasons', 'worker-gate',
                                    'resume-order', 'tx-drain', 'lpas-resume',
@@ -938,6 +952,7 @@ ASAHI_TESTS = {
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-arena-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
+    'centauri-bt-poll-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-sco-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-recovery-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-physical-recovery-tests.py': [(out(), PASS)]
@@ -1091,7 +1106,7 @@ ASAHI_TESTS = {
                                    'poison-vm-on-deferred-fail-pub', 'no-ebusy-retry-arm',
                                    'no-ebusy-timeout', 'keep-ebusy-wait-on-withdraw',
                                    'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
-                                   'early-empty-retire'), out()),
+                                   'early-empty-retire', 'keep-pmp-floor-on-failure'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),

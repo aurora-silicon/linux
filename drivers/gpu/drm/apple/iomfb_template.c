@@ -745,18 +745,15 @@ DCP_THUNK_INOUT(dcp_set_power_state, dcpep_set_power_state,
 
 /*
  * Firmware 27 changes a fixed internal panel's picture through the swap
- * geometry; the panel iBoot lit keeps its timing.  J815 rejects
- * set_digital_out_mode for its single timing (0x8000000b) and never scans out
- * afterwards, so keep the boot mode there (appledrm.fw27_panel_boot_mode).
+ * geometry; the panel iBoot lit keeps its timing.  J815 advertises a single
+ * fixed timing and rejects set_digital_out_mode for it (0x8000000b,
+ * "create_default_fb_surface failed"); the pipe then never scans out and the
+ * panel stays black.  So keep the boot mode on a panel with one timing.
  */
 static bool __maybe_unused DCP_FW_NAME(dcp_fw27_keep_panel_mode)(struct apple_dcp *dcp)
 {
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	int policy = READ_ONCE(fw27_panel_boot_mode);
-
-	if (policy == 0 || !dcp->main_display || !dcp_has_panel(dcp))
-		return false;
-	return policy > 0 || dcp_nr_timings(dcp) == 1;
+	return dcp->main_display && dcp_has_panel(dcp) && dcp_nr_timings(dcp) == 1;
 #else
 	return false;
 #endif
@@ -1781,6 +1778,36 @@ static void dcpep_cb_unmap_piodma(struct apple_dcp *dcp,
 {
 	dcpep_unmap_piodma(dcp, request);
 }
+
+#if DCP_FW_DESKTOP_26(DCP_FW_VER) || DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+/*
+ * unmap_piodma (D202): the buffer id, the id again, the DVA (unaligned) and a
+ * trailing word, on desktop 26.x and on 27.x. The older firmware and H17P 26.x
+ * send the DVA after a virtual address.
+ */
+struct dcp_unmap_buf_req_v26_6 {
+	__le64 buffer;
+	__le32 id;
+	__le64 dva;
+	__le32 unk;
+} __packed;
+static_assert(sizeof(struct dcp_unmap_buf_req_v26_6) == 24);
+
+static bool trampoline_unmap_piodma_v26_6(struct apple_dcp *dcp, int tag,
+					  void *out, void *in)
+{
+	const struct dcp_unmap_buf_req_v26_6 *wire = in;
+	struct dcp_unmap_buf_resp request = {
+		.buffer = get_unaligned_le64(&wire->buffer),
+		.dva = get_unaligned_le64(&wire->dva),
+	};
+
+	trace_iomfb_callback(dcp, tag, "dcpep_cb_unmap_piodma");
+	dcpep_unmap_piodma(dcp, &request);
+
+	return true;
+}
+#endif
 
 /*
  * Allocate an IOVA contiguous buffer mapped to the DCP. The buffer need not be
@@ -5331,6 +5358,12 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		cookie->status = -EINVAL;
 		paired = true;
 		complete_set_digital_out_mode(dcp, NULL, cookie);
+	} else if ((ret = dcp_clear_pq_curves(dcp))) {
+		/* The PQ curves are for the mode they were set with. */
+		dev_warn(dcp->dev, "PQ output curves not cleared: %d\n", ret);
+		kref_put(&cookie->refcount, release_wait_cookie);
+		kref_put(&cookie->refcount, release_wait_cookie);
+		return ret;
 	} else
 #endif
 	if ((mode->vrr || dcp->vrr_enabled) &&
@@ -5461,21 +5494,25 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * mode and the surface tags together. H17G has no IOMFB queue for it
 	 * (-EOPNOTSUPP) and keeps the firmware's mode and the BT.2020 tag.
 	 *
-	 * The black picture was seen on the fixed HDMI output. A Type-C
-	 * DisplayPort output (native or tunnelled) showed PQ correctly in the
-	 * firmware's own mode and shows it over-exposed since A007(0) is
-	 * sent, so it keeps the firmware's mode and the BT.2020 tag.
+	 * Mode 0 clips a Type-C DisplayPort output (native or tunnelled) to
+	 * white. It keeps the firmware's mode and the BT.2020 tag, and gets
+	 * the PQ encoding as an output curve (dcp_set_pq_curves()).
 	 */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired &&
-	    !dcp_is_typec_output(dcp) &&
-	    dcp->output_pq && dcp_methods[dcpep_v27_cm_mode_a007].tag[0]) {
-		ret = dcp_v27_set_cm_mode(dcp, 0);
-		if (ret && ret != -EOPNOTSUPP) {
-			dev_warn(dcp->dev, "PQ colour manager mode 0 not set: %d\n", ret);
-			return ret;
+	    dcp->output_pq) {
+		if (dcp_is_typec_output(dcp)) {
+			ret = dcp_set_pq_curves(dcp);
+			if (ret)
+				return ret;
+		} else if (dcp_methods[dcpep_v27_cm_mode_a007].tag[0]) {
+			ret = dcp_v27_set_cm_mode(dcp, 0);
+			if (ret && ret != -EOPNOTSUPP) {
+				dev_warn(dcp->dev, "PQ colour manager mode 0 not set: %d\n", ret);
+				return ret;
+			}
+			if (!ret)
+				WRITE_ONCE(dcp->pq_cm_mode0, true);
 		}
-		if (!ret)
-			WRITE_ONCE(dcp->pq_cm_mode0, true);
 	}
 #endif
 	dcp_link_report(dcp, phys);

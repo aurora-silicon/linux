@@ -1690,36 +1690,6 @@ int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count)
 	return 0;
 }
 
-int replace_modes(struct dcp_parse_ctx *handle,
-		  struct dcp_display_mode **modes, unsigned int *count,
-		  int width_mm, int height_mm, unsigned int notch_height,
-		  bool internal)
-{
-	struct dcp_display_mode *next;
-	struct dcp_parse_ctx extent = *handle;
-	struct iterator it;
-	unsigned int next_count;
-	int ret;
-
-	ret = iterator_begin(&extent, &it, false);
-	if (ret)
-		return ret;
-
-	next = enumerate_modes(handle, &next_count, width_mm, height_mm,
-			       notch_height, internal, false);
-	if (IS_ERR(next))
-		return PTR_ERR(next);
-	if (it.len && !next_count) {
-		kfree(next);
-		return -EINVAL;
-	}
-
-	kfree(*modes);
-	*modes = next;
-	*count = next_count;
-	return 0;
-}
-
 /*
  * @bl_min and @bl_max: the backlight's luminance range in 16.16 cd/m²
  * (BacklightLuminanceMin/Max), 0 when the display does not report it.

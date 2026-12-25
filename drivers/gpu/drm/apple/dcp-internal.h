@@ -1098,8 +1098,8 @@ struct apple_dcp {
 	/*
 	 * This panel's firmware is known to blend XRGB's X byte as alpha: the
 	 * alpha-only primaries above, and panels verified to accept opaque-X
-	 * on firmware 27 (T6050 linux#4453, T8122 linux#7914). Where the
-	 * opaque-X property is sent on firmware 27.
+	 * on firmware 27 (T6050 linux#4453, T8152, T8122 linux#7914). Where
+	 * the opaque-X property is sent on firmware 27.
 	 */
 	bool xrgb_x_alpha;
 	bool external;
@@ -1481,6 +1481,12 @@ struct apple_dcp {
 	 */
 	bool panel_curve_checked;
 	/*
+	 * dcp_set_pq_curves() wrote output curves that the next mode set has
+	 * to clear.  Kept over power off, sleep and firmware restarts:
+	 * clearing an empty slot is harmless, SDR through a PQ curve is not.
+	 */
+	bool pq_curves;
+	/*
 	 * Panel refresh compensation (PRC) calibration state for firmware 27
 	 * mini-LED panels. prc_cal is loaded from firmware storage when
 	 * available and uploaded via A119 ahead of display power-on; when no
@@ -1497,6 +1503,8 @@ struct apple_dcp {
 	bool prc_cal_checked_running;
 	bool prc_cal_uploaded;
 	bool prc_disabled_in_fw;
+	/* dcp_dither_enable in debugfs switched the output's dither off. */
+	bool dither_off;
 	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in 16.16 nits it was given for, and a power off since, after
@@ -2553,7 +2561,6 @@ bool dcp_has_panel(struct apple_dcp *dcp);
 bool dcp_paced_rates(struct apple_dcp *dcp);
 bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
 		       const struct drm_display_mode *new);
-extern int fw27_panel_boot_mode;
 extern bool fw27_panel_p3_passthrough;
 extern int notify_clients_form;
 
@@ -2659,6 +2666,8 @@ void dcp_v27_prc_cal_load_work(struct work_struct *work);
 int dcp_v27_upload_prc_cal(struct apple_dcp *dcp);
 int dcp_v27_upload_prc_cal_locked(struct apple_dcp *dcp, bool during_wake);
 void iomfb_v27_prc_restarted(struct apple_dcp *dcp);
+int dcp_clear_pq_curves(struct apple_dcp *dcp);
+int dcp_set_pq_curves(struct apple_dcp *dcp);
 
 static inline bool dcp_v27_prc_cal_needed(const struct apple_dcp *dcp)
 {

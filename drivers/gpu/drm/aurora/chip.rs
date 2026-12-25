@@ -1447,12 +1447,12 @@ static J873_POLICY_WORDS: &[(usize, u32)] = &[
     (0x6520, 1), (0x6c6c, 0x4336_6667), (0x6cac, 0x44e5_c000), (0x6cec, 0x42f0_0000),
 ];
 
-/// J873 G18G Common26 Region-C overrides: idle policy 0 (managed via DevCtl), ADT tunables,
-/// detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
+/// J873 G18G Common26 Region-C overrides: ADT power/standby tunables (keeping the Common26
+/// idle power-off default 1 at +0x30 so firmware does not re-disable idle power-off on cold
+/// wakes), detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
 /// (1000 at +0x9a4, ~3.0 s vs default 250 / ~758 ms) so legitimate long compute dispatches
 /// complete while real hangs still trip the host 2 s watchdog and firmware mode-2 recovery.
-static J873_REGION_C_WORDS: [(usize, u32); 9] = [
-    (0x0030, 0),
+static J873_REGION_C_WORDS: [(usize, u32); 8] = [
     (0x0088, 0x8f16),
     (0x008c, 1300),
     (0x0090, 1300),
@@ -1719,6 +1719,17 @@ impl ChipSpec {
     #[inline]
     pub(crate) const fn is_classic_or_tier3(&self) -> bool {
         self.is_classic() || self.is_tier3()
+    }
+
+    /// Whether every fragment pass of a render command (including tiler-heap OOM partial
+    /// renders) stays ordered behind its fragment priors
+    /// (`DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS`): Classic (`submit_classic_render` with
+    /// `classic_fs_prior_wait` on `CL_R_FS_RING_OFF`, where Classic firmware serializes OOM
+    /// partial renders behind active prior GPU work) and HAL300/HAL400 SKSM firmware.
+    /// HAL200 and Tier 3 do not advertise this guarantee.
+    #[inline]
+    pub(crate) const fn ordered_partial_renders(&self) -> bool {
+        self.is_classic() || matches!(self.cmd_abi, CmdAbi::SksmHal300 | CmdAbi::SksmHal400)
     }
 
     /// Idle reclaim needs a drain check for every engine using the VM.
@@ -2821,7 +2832,10 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_DEFAULT_VERTEX_CLUSTERING | CHIP_F_IDLE_POWER_OFF,
+        CHIP_F_NO_VERTEX_CLUSTERING
+            | CHIP_F_SOFT_FAULTS_DEFAULT
+            | CHIP_F_DEFAULT_VERTEX_CLUSTERING
+            | CHIP_F_IDLE_POWER_OFF,
         1,
         2,
         0x02_9000_0000,

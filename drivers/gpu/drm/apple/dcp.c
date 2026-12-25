@@ -846,20 +846,6 @@ module_param(hdmi_audio, bool, 0644);
 MODULE_PARM_DESC(hdmi_audio, "DP/HDMI audio of external displays (default: on)");
 
 /*
- * Firmware 27 (H17G) internal panel: how the first mode set reaches the panel
- * iBoot already lit.  On J815 the firmware advertises a single fixed timing and
- * rejects set_digital_out_mode for it (0x8000000b, "create_default_fb_surface
- * failed"); the pipe then never scans out and the panel stays black.
- *   -1 auto: keep the boot mode when the panel advertises one timing (default)
- *    0 always send set_digital_out_mode (the previous behaviour)
- *    1 always keep the boot mode on the internal panel
- */
-int fw27_panel_boot_mode = -1;
-module_param(fw27_panel_boot_mode, int, 0644);
-MODULE_PARM_DESC(fw27_panel_boot_mode,
-		 "FW27 internal panel: -1 keep the boot mode for a single fixed timing (default), 0 always mode-set, 1 always keep the boot mode");
-
-/*
  * Firmware 27 (H17G) internal panel SDR colorspace override.
  * By default untagged internal SDR surfaces keep the BT.709 tag, as macOS
  * does, so the display coprocessor maps sRGB content into the panel gamut.
@@ -926,25 +912,16 @@ static int dcp_v27_ext_idle_wake(struct apple_dcp *dcp);
 
 /*
  * After a wake that finds the internal panel off by DPMS, start its firmware from the
- * resume, as macOS does about 83 ms into a wake, so that DPMS on only has to light the
- * panel. If DPMS on hasn't come this long after, the firmware stops again. 0: the
- * firmware waits for DPMS on, as before.
+ * resume, as macOS does about 83 ms into a wake. With the lid open, also power the panel,
+ * A414(0) to set_power_state(1) as macOS's power path sends them, and keep it dark until the
+ * compositor's first frame, which brings back the level from before the sleep. A closed lid
+ * leaves the display and its firmware off. If DPMS on hasn't come this long after, the panel
+ * and the firmware go off again. 0: both wait for DPMS on, as before.
  */
 static unsigned int wake_prewarm_ms = 10000;
 module_param(wake_prewarm_ms, uint, 0644);
 MODULE_PARM_DESC(wake_prewarm_ms,
-		 "Start the internal display's firmware at resume, stop it if DPMS stays off this long (ms, 0: off)");
-
-/*
- * With wake_prewarm_ms set, on a full wake with the lid open, also power the panel from
- * the resume, A414(0) to set_power_state(1) as macOS's power path sends them, and keep it
- * dark until the compositor's first frame, which brings back the level from before the
- * sleep. A closed lid leaves the display and its firmware off. 0: firmware only.
- */
-static bool wake_light = true;
-module_param(wake_light, bool, 0644);
-MODULE_PARM_DESC(wake_light,
-		 "With wake_prewarm_ms, also power the internal panel at resume if the lid is open (default 1)");
+		 "Start the internal display's firmware, and with the lid open its panel, at resume; stop them if DPMS stays off this long (ms, 0: off)");
 
 /*
  * T6050: a firmware sleep with a display on a USB-C port, and the external display
@@ -6889,6 +6866,13 @@ static void dcp_boot_scanout_adopted_released(struct apple_dcp *dcp)
 }
 
 /*
+ * Firmware 27 external DCPs can hold an HPD-low answer for up to 10 s when a
+ * sink was not reported or its pipe is already off; share the 15 s bound with
+ * dcp-v27-sleep.inc's V27_EXT_WITHDRAW_MS.
+ */
+#define DCP_V27_EXT_WITHDRAW_MS	15000
+
+/*
  * A boot stage that handed this DCP over running (dcp-live-v1) left the port's
  * display up on a link it trained. Release it, so that the next connect trains
  * the link and reads the sink again: until then the firmware only has its
@@ -6900,7 +6884,13 @@ static int dcp_release_adopted_dptx(struct apple_dcp *dcp)
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_release_adopted_dptx, dcp);
-	ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
+	if (dcp->avep)
+		av_service_disconnect(dcp);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		ret = dptxport_set_hpd_timeout(dcp->dptxport[0].service, false,
+					       DCP_V27_EXT_WITHDRAW_MS);
+	else
+		ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
 	if (!ret)
 		ret = dptxport_release_display(dcp->dptxport[0].service);
 	if (ret)
@@ -11617,8 +11607,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
  * and cyans black on the panel): their primaries offer alpha formats only
- * unless opaque-X is verified for the build. The T6050 and T8122 panels
- * blend X as alpha too while offering XRGB (K114s linux#4453, J615
+ * unless opaque-X is verified for the build. The T6050, T8152 (J804) and
+ * T8122 (J615) panels blend X as alpha too while offering XRGB (linux#4453,
  * linux#7914) and are verified to accept A352 0x4f on firmware 27.2.
  * Other chips (e.g. T8112/J493) refuse 0x4f, so fw27_xrgb_x_alpha stays
  * opt-in per verified chip.
@@ -14118,13 +14108,6 @@ static int dcp_s2r_pmc_preflight(struct apple_dcp *dcp)
 	return 0;
 }
 
-/*
- * Firmware 27 external DCPs can hold an HPD-low answer for up to 10 s when a
- * sink was not reported or its pipe is already off; share the 15 s bound with
- * dcp-v27-sleep.inc's V27_EXT_WITHDRAW_MS.
- */
-#define DCP_V27_EXT_WITHDRAW_MS	15000
-
 static int dcp_s2r_ext_withdraw_port(struct apple_dcp *dcp, u32 port)
 {
 	struct apple_epic_service *service;
@@ -15613,13 +15596,13 @@ static int dcp_s2r_restart(struct apple_dcp *dcp, bool real)
 }
 
 /*
- * A full wake that finds the panel off by DPMS. With wake_light, a lid read closed leaves
- * the display and its firmware off, as macOS keeps the internal display off with the lid
- * closed, and a lid read open lights the panel too. A lid not read only starts the firmware.
+ * A full wake that finds the panel off by DPMS. A lid read closed leaves the display and its
+ * firmware off, as macOS keeps the internal display off with the lid closed, and a lid read
+ * open lights the panel too. A lid not read only starts the firmware.
  */
 static void dcp_s2r_wake_queue(struct apple_dcp *dcp)
 {
-	int closed = READ_ONCE(wake_light) ? apple_sleep_lid_closed_at_wake() : -ENODATA;
+	int closed = apple_sleep_lid_closed_at_wake();
 
 	if (closed > 0) {
 		dev_info(dcp->dev, "wake: lid closed, display and firmware stay off\n");
@@ -15663,8 +15646,7 @@ static int dcp_s2r_resume(struct apple_dcp *dcp)
 		if (real) {
 			/* Its last frame is from before the sleep, and may not be what comes next. */
 			WRITE_ONCE(dcp->s2r_scanout_stale, true);
-			WRITE_ONCE(dcp->s2r_scanout_hold,
-				   READ_ONCE(wake_prewarm_ms) && READ_ONCE(wake_light));
+			WRITE_ONCE(dcp->s2r_scanout_hold, READ_ONCE(wake_prewarm_ms));
 		}
 		/* Its firmware starts now, alongside the devices still resuming. */
 		if (real && !pm_dark_wake() && READ_ONCE(wake_prewarm_ms))
@@ -16634,8 +16616,8 @@ static bool dcp_dpms_power_on(struct apple_dcp *dcp)
 /*
  * From the resume: the firmware up with the panel dark, the state a refused idle leaves,
  * which DPMS on, DPMS off and the next sleep all handle. macOS has DCP's HELLO 83 ms into
- * a wake and its first display call about 10 ms later. With the lid open and wake_light,
- * the panel then powers up too, still dark, as DPMS on would power it.
+ * a wake and its first display call about 10 ms later. With the lid open, the panel then
+ * powers up too, still dark, as DPMS on would power it.
  */
 static void dcp_s2r_prewarm_work(struct work_struct *work)
 {
@@ -19861,6 +19843,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8152 = {
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_V_27_0,
 	.only_120hz_modes = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
