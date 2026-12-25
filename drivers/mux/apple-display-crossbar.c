@@ -935,7 +935,7 @@ static int apple_dpxbar_t8103_link_up(struct mux_control *mux)
 	return 0;
 }
 
-int apple_dpxbar_preselect(struct mux_control *mux, int state)
+static int apple_dpxbar_preselect(struct mux_control *mux, int state)
 {
 	struct apple_dpxbar *dpxbar;
 	unsigned int index, mux_state;
@@ -1023,7 +1023,6 @@ int apple_dpxbar_preselect(struct mux_control *mux, int state)
 		apple_dpxbar_names[index], reg_val);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(apple_dpxbar_preselect);
 
 static const struct mux_control_ops apple_dpxbar_ops = {
 	.set = apple_dpxbar_set,
@@ -1046,7 +1045,7 @@ static const struct mux_control_ops apple_dpxbar_t602x_ops = {
  * is in a USB4/Thunderbolt mode, and selecting the output at link-up writes
  * the source again.
  */
-int apple_dpxbar_tunnel_select_source(struct mux_control *mux, int state)
+static int apple_dpxbar_tunnel_select_source(struct mux_control *mux, int state)
 {
 	struct apple_dpxbar *xbar;
 	unsigned long flags;
@@ -1093,7 +1092,6 @@ int apple_dpxbar_tunnel_select_source(struct mux_control *mux, int state)
 
 	return ret;
 }
-EXPORT_SYMBOL_GPL(apple_dpxbar_tunnel_select_source);
 
 /*
  * T8142 (also used by T6050) has four pixel clocks and five outputs.
@@ -1333,7 +1331,7 @@ static const struct mux_control_ops apple_dpxbar_t8142_ops = {
 };
 
 /* Caller holds the mux selection throughout configuration and activation. */
-int apple_dpxbar_link_configure(struct mux_control *mux, unsigned int pclk, bool uhbr)
+static int apple_dpxbar_link_configure(struct mux_control *mux, unsigned int pclk, bool uhbr)
 {
 	struct apple_dpxbar *xbar;
 	unsigned int index;
@@ -1362,7 +1360,6 @@ int apple_dpxbar_link_configure(struct mux_control *mux, unsigned int pclk, bool
 	spin_unlock_irqrestore(&xbar->lock, flags);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(apple_dpxbar_link_configure);
 
 static int apple_dpxbar_t8142_link(struct mux_control *mux, bool up)
 {
@@ -1629,7 +1626,7 @@ static int apple_dpxbar_t6030_link_set(struct mux_control *mux, bool up)
 	return ret;
 }
 
-int apple_dpxbar_link_up(struct mux_control *mux)
+static int apple_dpxbar_link_up(struct mux_control *mux)
 {
 	if (mux && mux->chip->ops == &apple_dpxbar_t8142_ops)
 		return apple_dpxbar_t8142_link(mux, true);
@@ -1645,7 +1642,6 @@ int apple_dpxbar_link_up(struct mux_control *mux)
 	}
 	return apple_dpxbar_t8103_link_up(mux);
 }
-EXPORT_SYMBOL_GPL(apple_dpxbar_link_up);
 
 static int apple_dpxbar_t602x_link_down(struct mux_control *mux)
 {
@@ -1680,7 +1676,7 @@ static int apple_dpxbar_t602x_link_down(struct mux_control *mux)
 	return 0;
 }
 
-int apple_dpxbar_link_down(struct mux_control *mux)
+static int apple_dpxbar_link_down(struct mux_control *mux)
 {
 	if (mux && mux->chip->ops == &apple_dpxbar_t8142_ops)
 		return apple_dpxbar_t8142_link(mux, false);
@@ -1696,7 +1692,6 @@ int apple_dpxbar_link_down(struct mux_control *mux)
 	}
 	return apple_dpxbar_t8103_link_down(mux);
 }
-EXPORT_SYMBOL_GPL(apple_dpxbar_link_down);
 
 /**
  * apple_dpxbar_clocks_on_link() - does an output run its clocks only with the link?
@@ -1708,7 +1703,7 @@ EXPORT_SYMBOL_GPL(apple_dpxbar_link_down);
  *
  * Return: true for such an output, false otherwise (including %NULL).
  */
-bool apple_dpxbar_clocks_on_link(struct mux_control *mux)
+static bool apple_dpxbar_clocks_on_link(struct mux_control *mux)
 {
 	struct apple_dpxbar *xbar;
 
@@ -1717,7 +1712,6 @@ bool apple_dpxbar_clocks_on_link(struct mux_control *mux)
 	xbar = mux_chip_priv(mux->chip);
 	return xbar->t6030_dpin;
 }
-EXPORT_SYMBOL_GPL(apple_dpxbar_clocks_on_link);
 
 /**
  * apple_dpxbar_idle_unselected() - is a never-selected output already idle?
@@ -1734,14 +1728,13 @@ EXPORT_SYMBOL_GPL(apple_dpxbar_clocks_on_link);
  *
  * Return: true for such an output, false otherwise (including %NULL).
  */
-bool apple_dpxbar_idle_unselected(struct mux_control *mux)
+static bool apple_dpxbar_idle_unselected(struct mux_control *mux)
 {
 	if (!mux)
 		return false;
 	return mux->chip->ops == &apple_dpxbar_t8142_ops ||
 	       mux->chip->ops == &apple_dpxbar_t602x_ops;
 }
-EXPORT_SYMBOL_GPL(apple_dpxbar_idle_unselected);
 
 static void apple_dpxbar_domain_release(void *data)
 {
@@ -2519,7 +2512,37 @@ static struct platform_driver apple_dpxbar_driver = {
 	},
 	.probe = apple_dpxbar_probe,
 };
-module_platform_driver(apple_dpxbar_driver);
+
+static const struct apple_dpxbar_ops apple_dpxbar_provider_ops = {
+	.link_configure = apple_dpxbar_link_configure,
+	.link_up = apple_dpxbar_link_up,
+	.link_down = apple_dpxbar_link_down,
+	.clocks_on_link = apple_dpxbar_clocks_on_link,
+	.idle_unselected = apple_dpxbar_idle_unselected,
+	.tunnel_select_source = apple_dpxbar_tunnel_select_source,
+	.preselect = apple_dpxbar_preselect,
+};
+
+static int __init apple_dpxbar_init(void)
+{
+	int ret;
+
+	ret = apple_dpxbar_register_ops(&apple_dpxbar_provider_ops);
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&apple_dpxbar_driver);
+	if (ret)
+		apple_dpxbar_unregister_ops(&apple_dpxbar_provider_ops);
+	return ret;
+}
+module_init(apple_dpxbar_init);
+
+static void __exit apple_dpxbar_exit(void)
+{
+	apple_dpxbar_unregister_ops(&apple_dpxbar_provider_ops);
+	platform_driver_unregister(&apple_dpxbar_driver);
+}
+module_exit(apple_dpxbar_exit);
 
 MODULE_DESCRIPTION("Apple Silicon display crossbar multiplexer driver");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");

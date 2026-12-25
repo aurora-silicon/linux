@@ -25,6 +25,7 @@ typedef uint64_t u64;
 #define EXPORT_SYMBOL_GPL(x)
 #define APPLE_ATCPHY_MODE_USB4 1
 #define APPLE_ATCPHY_MODE_TBT 2
+/* Revisions before the provider operations, see --callback-ref. */
 #define symbol_get(fn) (&fn)
 #define symbol_put(fn) ((void)0)
 /* REGISTER_DEFINES */
@@ -169,6 +170,44 @@ static int apple_t6050_dp_tunnel_clock(struct phy *p, unsigned clock, u8 rate)
 	t6050_clock = clock;
 	t6050_rate = rate;
 	return t6050_error;
+}
+/* The providers' operations (linux/soc/apple/dp-tunnel.h). */
+struct apple_atc_dp_ops {
+	int (*tunnel_rate)(struct phy *p, unsigned int dpin, u8 rate);
+	int (*tunnel_rate_source)(struct phy *p, unsigned int source, unsigned int dpin, u8 rate);
+};
+struct apple_t6050_dp_ops {
+	int (*tunnel_clock)(struct phy *p, unsigned int clock, u8 rate);
+};
+static int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
+					   unsigned int dpin, u8 rate);
+static int ops_held;
+static const struct apple_atc_dp_ops *apple_atc_dp_get_ops(void)
+{
+	static const struct apple_atc_dp_ops ops = {
+		.tunnel_rate = apple_atc_dp_tunnel_rate,
+		.tunnel_rate_source = apple_atc_dp_tunnel_rate_source,
+	};
+
+	ops_held++;
+	return &ops;
+}
+static void apple_atc_dp_put_ops(void)
+{
+	assert(ops_held-- == 1);
+}
+static const struct apple_t6050_dp_ops *apple_t6050_dp_get_ops(void)
+{
+	static const struct apple_t6050_dp_ops ops = {
+		.tunnel_clock = apple_t6050_dp_tunnel_clock,
+	};
+
+	ops_held++;
+	return &ops;
+}
+static void apple_t6050_dp_put_ops(void)
+{
+	assert(ops_held-- == 1);
 }
 /*
  * T6040 ATC PHY (t6040-usb2.c): one pixel clock per DP IN adapter (0 or 1),
