@@ -2703,7 +2703,7 @@ static void t6031_restore_rings_saved(struct apple_sleep *s)
 static void t6031_sleep_commit_regs(struct apple_sleep *s)
 {
 	void __iomem *gpu = s->region->base[T6031_PS_GPU];
-	bool early = s->soc->early_cpu_wfi && READ_ONCE(sleep_early_wfi);
+	bool early = s->soc->early_cpu_wfi;
 	unsigned int i;
 	int slc_ret;
 	u32 v;
