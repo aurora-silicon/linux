@@ -747,7 +747,9 @@ ASAHI_TESTS = {
                                    'mbox-nomap-not-kept', 'no-t8103-exclude',
                                    'reject-identity-dma-ranges'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
-        + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
+        + mutations('--mutation', ('m1-layout', 'cycles-fixed-only',
+                                   'pmc7-anywhere', 'expose-8-9',
+                                   'flags-in-event'), []),
     # 255761f1d55f leaves streams on a domain whose paging attach failed part way.
     'apple-dart-attach-undo-tests.py': [([], PASS),
                                         (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'],
