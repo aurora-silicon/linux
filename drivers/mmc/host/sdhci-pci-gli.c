@@ -877,6 +877,17 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
 	sdhci_enable_clk(host, clk);
 }
 
+/*
+ * Start every tuning with the Sampling Clock Select cleared, as the GL9750
+ * path and sdhci_reset_tuning() do: a retune of this controller that starts
+ * with the previous sample selected ends one step away from it each time and
+ * costs CRC errors. sdhci_start_tuning() leaves the select as it finds it.
+ */
+static void gl9755_start_tuning(struct sdhci_host *host)
+{
+	sdhci_reset_tuning(host);
+}
+
 static int gl9755_execute_tuning(struct mmc_host *mmc, u32 opcode)
 {
 	struct sdhci_host *host = mmc_priv(mmc);
@@ -886,6 +897,7 @@ static int gl9755_execute_tuning(struct mmc_host *mmc, u32 opcode)
 	if (gl9755_at_ssc_clock(host) && gl9755_priv(host)->sdr104_no_ssc)
 		sdhci_gl9755_set_clock(host, host->clock);
 
+	gl9755_start_tuning(host);
 	err = sdhci_execute_tuning(mmc, opcode);
 	if (err || !host->tuning_err || !gl9755_at_ssc_clock(host))
 		return err;
@@ -898,6 +910,7 @@ static int gl9755_execute_tuning(struct mmc_host *mmc, u32 opcode)
 	gl9755_drop_ssc_clock(host, "tuning failed");
 	sdhci_gl9755_set_clock(host, host->clock);
 
+	gl9755_start_tuning(host);
 	return sdhci_execute_tuning(mmc, opcode);
 }
 
