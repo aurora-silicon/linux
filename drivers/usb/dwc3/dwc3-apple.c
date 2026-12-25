@@ -2822,6 +2822,22 @@ static int dwc3_apple_pm_prepare(struct device *dev)
 	/* Reserve -EAGAIN for the syscore retry, not a completed worker error. */
 	if (ret)
 		return ret == -EAGAIN ? -EBUSY : ret;
+	/*
+	 * Userspace could still open a disk after the worker kept a
+	 * tunnel. Check again after freezing, before the router parks
+	 * the PIPE in suspend_noirq. An abort here leaves it running.
+	 */
+	if (READ_ONCE(appledwc->sleep_tunnel) && !dwc3_apple_t6050_can_keep(appledwc)) {
+		bool busy;
+
+		if (!mutex_trylock(&appledwc->lock))
+			return -EBUSY;
+		busy = appledwc->dwc.xhci &&
+		       dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL);
+		mutex_unlock(&appledwc->lock);
+		if (busy)
+			return -EBUSY;
+	}
 	if (!appledwc->sleep_deep) {
 		struct usb_gadget *gadget;
 
