@@ -42,6 +42,7 @@ PRELUDE = r'''
 #include <string.h>
 
 typedef uint32_t u32;
+typedef uint64_t u64;
 typedef unsigned int gfp_t;
 
 #define GFP_KERNEL 0
@@ -498,6 +499,14 @@ int main(void)
 	assert(pd_usb.refcount == 0 && pd_common.refcount == 0 && pd_aon.refcount == 0);
 	printf("ok 6 - Unlabeled first parent released cleanly when later labeled parent matches\n");
 
+	/* 7. An offset whose end wraps in 32 bits is outside the axi2af window. */
+	setup_common_phy(&atcphy, &phy_np, &ctrl_np, &dart_np, &dart_pdev, &pd_usb);
+	phy_np.axi2af_gate[2] = 0xfffffffc;
+	assert(atcphy_probe_sleep_power(&atcphy) == -EINVAL);
+	assert(!atcphy.sleep_power && !atcphy.bridge_count);
+	devm_release_all();
+	printf("ok 7 - axi2af-gate offset that wraps in 32 bits refused\n");
+
 	return 0;
 }
 '''
@@ -518,7 +527,7 @@ def check_t8140_dts():
     assert m, 'ps_atc0_common node missing from t8140-pmgr.dtsi'
     block = m.group(1)
     assert 'power-domains = <&ps_afisocni2>, <&ps_atc0_usb_aon>;' in block, block
-    print('ok 7 - t8140-pmgr.dtsi confirms ps_afisocni2 precedes ps_atc0_usb_aon on ps_atc0_common')
+    print('ok 8 - t8140-pmgr.dtsi confirms ps_afisocni2 precedes ps_atc0_usb_aon on ps_atc0_common')
 
 
 def main():
@@ -528,7 +537,7 @@ def main():
     probe_fn = extract_function(source, 'static int atcphy_probe_sleep_power(')
 
     print('TAP version 13')
-    print('1..8')
+    print('1..10')
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         res = build_and_run('\n'.join([PRELUDE, role_fn, find_fn, probe_fn, TESTS]),
@@ -549,7 +558,16 @@ def main():
         bad = build_and_run('\n'.join([PRELUDE, role_fn, find_fn, mutated_probe, TESTS]),
                             tmp, 'atc_sleep_pd_mutated')
         assert bad.returncode != 0, 'negative mutation control unexpectedly passed'
-        print('ok 8 - negative mutation control (index-0 pd_aon lookup) rejected')
+        print('ok 9 - negative mutation control (index-0 pd_aon lookup) rejected')
+
+        # Without the 64-bit widening the wrapped offset must pass, failing case 7.
+        mutated_probe = probe_fn.replace('(u64)atcphy->bridge_gate[i] + 4',
+                                         'atcphy->bridge_gate[i] + 4')
+        assert mutated_probe != probe_fn, 'mutation did not apply'
+        bad = build_and_run('\n'.join([PRELUDE, role_fn, find_fn, mutated_probe, TESTS]),
+                            tmp, 'atc_sleep_pd_wrap')
+        assert bad.returncode != 0, 'negative mutation control unexpectedly passed'
+        print('ok 10 - negative mutation control (32-bit offset check) rejected')
 
     return 0
 

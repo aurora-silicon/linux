@@ -7335,7 +7335,7 @@ static void apple_dart_parse_sleep_list(struct apple_dart *dart, const struct re
 	if (!pairs || of_property_read_u32_array(np, name, pairs, count))
 		return;
 	for (i = 0; i < count; i += 2) {
-		if (pairs[i] % 4 || pairs[i] + 4 > resource_size(res)) {
+		if (pairs[i] % 4 || (u64)pairs[i] + 4 > resource_size(res)) {
 			dev_err(dart->dev, "%s: bad offset %#x\n", name, pairs[i]);
 			return;
 		}
