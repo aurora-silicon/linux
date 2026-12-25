@@ -21856,4 +21856,130 @@ mod tests {
         );
         checks!(sksm_quarantine_releases_bound_ctx(true, prev_q.is_none()));
     }
+
+    #[test]
+    fn test_sksm_wide_pool_reinstall_and_diagnostics() {
+        /*
+         * 1. G17P render pool reinstall rewrites the complete 16 KiB `fl_ctrl` control page
+         *    (zeroing stale firmware state beyond 0x80) while preserving the monotonic submitted
+         *    counter at +0x54..+0x5c, and preserves firmware-owned `page_pool_desc` word 3
+         *    (+0x18). Compute pools zero word 3.
+         */
+        let va_old = 0x70_9a00_0000u64;
+        let va_new = 0x70_a600_0000u64;
+        let state_va = 0xffff_8000_0020_0000u64;
+        let fw_word3 = 0xdead_beef_cafe_1234u64;
+        let pages = 96u64 * 0x100;
+        let submitted = 2u64 * 42;
+
+        let mut fl_ctrl = ok!(KVVec::from_elem(0xa5u8, 0x4000, GFP_KERNEL));
+        let mut rrow = [0u8; 0x20];
+        abi::put_u64(&mut rrow, 0x18, fw_word3);
+
+        /* Initial install on VA_OLD, then vacate -> reinstall on VA_NEW. */
+        queue::encode_g17p_reinstall_ctrl(
+            &mut fl_ctrl, 129, va_old, state_va, 96, true, [0; 8],
+        );
+        fw::encode_g17p_page_pool_desc(&mut rrow, va_old, 96, true);
+        /* Simulate firmware dirtying tail bytes beyond 0x80 while active. */
+        fl_ctrl[0x80] = 0x5a;
+        fl_ctrl[0x100] = 0x7e;
+        fl_ctrl[0x2000] = 0xee;
+        fl_ctrl[0x3ff8] = 0xcc;
+        queue::encode_g17p_reinstall_ctrl(
+            &mut fl_ctrl, 129, va_new, state_va, 96, true, submitted.to_le_bytes(),
+        );
+        fw::encode_g17p_page_pool_desc(&mut rrow, va_new, 96, true);
+
+        let mut expected_hdr = [0u8; 0x80];
+        let mut expected_state = [0u8; 0x40];
+        cmd::encode_sksm_freelist_g17p(
+            &mut expected_hdr, &mut expected_state, 129, va_new,
+            va_new + queue::G17P_POOL_PAGE_LIST_BYTES as u64, state_va, 96, true,
+        );
+        expected_hdr[0x54..0x5c].copy_from_slice(&submitted.to_le_bytes());
+        eqs!(&fl_ctrl[..0x80] => &expected_hdr[..]);
+        checks!(fl_ctrl[0x80..].iter().all(|&b| b == 0));
+        check_words!(
+            rd64, &rrow;
+            0x00 => (0x4_0000u64 << 41) | (va_new >> 7),
+            0x08 => pages << 33,
+            0x10 => pages,
+            0x18 => fw_word3,
+        );
+
+        let mut crow = [0u8; 0x20];
+        abi::put_u64(&mut crow, 0x18, fw_word3);
+        fw::encode_g17p_page_pool_desc(&mut crow, va_new, 96, false);
+        check_words!(
+            rd64, &crow;
+            0x00 => (0x4_0000u64 << 41) | (va_new >> 7),
+            0x08 => pages << 33,
+            0x10 => pages,
+            0x18 => 0,
+        );
+
+        /*
+         * 2. Wide pool window fault detection + vacated-pool history ring buffer (wrap-around,
+         *    newest-first ordering, and fault-VA hit matching).
+         */
+        checks!(
+            fw::fault_va_in_g17p_wide_pool(false, 0x70_5ac7_9b40),
+            fw::fault_va_in_g17p_wide_pool(false, 0x70_9a08_9c40),
+            fw::fault_va_in_g17p_wide_pool(false, 0x70_a667_a100),
+            !fw::fault_va_in_g17p_wide_pool(false, cmd::COMPACT_USER_BASE),
+            !fw::fault_va_in_g17p_wide_pool(false, 0x70_6000_0000),
+            !fw::fault_va_in_g17p_wide_pool(false, 0x1000),
+            !fw::fault_va_in_g17p_wide_pool(true, 0x70_9a08_9c40),
+        );
+        let mut hist = fw::VacatedPoolHistory::new();
+        for i in 0u64..(fw::VACATED_POOL_HISTORY as u64 + 3) {
+            hist.push(fw::VacatedPoolRecord {
+                gva: 0x70_9a00_0000 + i * 0x0620_0000,
+                bytes: 0x0620_0000,
+                fl_gen: 10 + i,
+                at_ns: 1_000_000 * (i + 1),
+                asid: (i as u32) + 1,
+                fl_slot: 129,
+                kind: fw::VacatedPoolKind::RenderIdleVacate,
+            });
+        }
+        let mut snap = [fw::VacatedPoolRecord::default(); fw::VACATED_POOL_HISTORY];
+        let n = hist.snapshot_newest(&mut snap);
+        eqs!(
+            n => fw::VACATED_POOL_HISTORY,
+            snap[0].fl_gen => 10 + fw::VACATED_POOL_HISTORY as u64 + 2,
+            snap[n - 1].fl_gen => 13,
+        );
+        hist.push(fw::VacatedPoolRecord {
+            gva: va_old,
+            bytes: 0x0620_0000,
+            fl_gen: 99,
+            at_ns: 50_000_000,
+            asid: 7,
+            fl_slot: 129,
+            kind: fw::VacatedPoolKind::RenderBulkReclaim,
+        });
+        let n = hist.snapshot_newest(&mut snap);
+        checks!(
+            n == fw::VACATED_POOL_HISTORY,
+            snap[0].contains(0x70_9a08_9c40),
+            !snap[0].contains(va_new),
+            snap[0].kind == fw::VacatedPoolKind::RenderBulkReclaim,
+        );
+
+        /*
+         * 3. Sibling vacate requires items_consumed, drained, AND pool_settled.
+         */
+        for consumed in [false, true] {
+            for drained in [false, true] {
+                for settled in [false, true] {
+                    eqs!(
+                        queue::render_sibling_vacatable(consumed, drained, settled)
+                            => consumed && drained && settled,
+                    );
+                }
+            }
+        }
+    }
 }

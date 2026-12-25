@@ -1980,13 +1980,15 @@ fn m5_dependency_class(is_m5: bool) -> u64 {
 struct GrownPool {
     obj: GrownObj,
     blocks: usize,
+    /// Free-list generation this pool was installed or last used under.
+    fl_gen: u64,
     /// When a kick last needed a pool of this size, see [`pool_needed_ns`].
     needed_ns: u64,
 }
 
 impl GrownPool {
-    fn new(obj: GrownObj, blocks: usize) -> Self {
-        Self { obj, blocks, needed_ns: shim::coarse_now_ns() }
+    fn new(obj: GrownObj, blocks: usize, fl_gen: u64) -> Self {
+        Self { obj, blocks, fl_gen, needed_ns: shim::coarse_now_ns() }
     }
     fn note_need(&mut self, blocks: usize) {
         self.needed_ns =
@@ -3186,7 +3188,7 @@ impl SksmPoolLayout {
             }
             fl_ctrl.clean_range(0, 0x80);
             fl_state.clean_range(0, 0x40);
-            fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks);
+            fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks, self.is_render);
         }
     }
     fn reinstall_m5(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
@@ -3238,16 +3240,24 @@ impl SksmPoolLayout {
     fn reinstall_g17p_completed(
         &self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj, completed: [u8; 8],
     ) {
-        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x54 + 8` is inside its first 0x80.
+        let len = if self.is_render { fl_ctrl.size } else { 0x80 };
+        // SAFETY: `fl_ctrl` is a coherent DMA page of `fl_ctrl.size >= 0x80` bytes; render
+        // reloads rewrite the complete control page (matching stock `RenderPool::repopulate()`)
+        // while preserving `completed` at `+0x54..+0x5c`.
         unsafe {
-            let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x80);
+            let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, len);
             encode_g17p_reinstall_ctrl(
                 cs, fl_slot, self.gva, fl_state.gpu_va, self.blocks as u32, self.is_render,
                 completed,
             );
         }
-        fl_ctrl.clean_range(0, 0x80);
-        fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks);
+        if self.is_render {
+            fl_ctrl.clean_all();
+            shim::dsb_sy();
+        } else {
+            fl_ctrl.clean_range(0, 0x80);
+        }
+        fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks, self.is_render);
     }
 }
 
@@ -3255,6 +3265,9 @@ pub(crate) fn encode_g17p_reinstall_ctrl(
     ctrl: &mut [u8], fl_slot: u32, page_list_gva: u64, state_gva: u64, blocks: u32,
     is_render: bool, completed: [u8; 8],
 ) {
+    if ctrl.len() > 0x80 {
+        ctrl[0x80..].fill(0);
+    }
     let mut state = [0u8; 0x40];
     cmd::encode_sksm_freelist_g17p(
         ctrl, &mut state, fl_slot, page_list_gva, page_list_gva + G17P_POOL_PAGE_LIST_BYTES as u64,
@@ -4246,6 +4259,14 @@ impl SksmComputeGraph {
         drop(_gate);
         let bulk = self.bulk.take()?;
         let grown_pool = self.grown_pool.take();
+        if !self.is_m5 {
+            if let Some(ref p) = grown_pool {
+                self.fw.note_vacated_pool(
+                    self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes,
+                    crate::fw::VacatedPoolKind::ComputeBulkReclaim,
+                );
+            }
+        }
         self.g18_hwm = None;
         let lay = self.layout();
         self.fw.unmap_lower_ranges(&lay.bulk_lower_ranges());
@@ -4291,6 +4312,12 @@ impl SksmComputeGraph {
     pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
         vm.unmap_internal_ranges(&self.client_ranges());
         if let Some(p) = self.grown_pool.take() {
+            if !self.is_m5 {
+                self.fw.note_vacated_pool(
+                    vm.asid(), self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes,
+                    crate::fw::VacatedPoolKind::ComputeUnbind,
+                );
+            }
             vm.unmap_internal_ranges(&[(p.obj.gva, p.obj.bytes)]);
         }
         if self.mapped_vm_id == vm.id {
@@ -4762,7 +4789,7 @@ impl SksmComputeGraph {
             self.fw.sync_and_tlbi_fw();
             self.fw.log_m5_compute_pool_grown(self.qid, asid, pool.blocks, new_obj.gva);
             self.grown_pool_last_pub_ns = shim::coarse_now_ns();
-            self.grown_pool.replace(GrownPool::new(new_obj, pool.blocks))
+            self.grown_pool.replace(GrownPool::new(new_obj, pool.blocks, self.fl_gen))
         } else {
             if self.pool_blocks() < hwm.blocks { return Err(EINVAL); }
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
@@ -4797,7 +4824,16 @@ impl SksmComputeGraph {
             self.fw.sync_and_tlbi_fw();
         }
         self.grown_pool_last_pub_ns = shim::coarse_now_ns();
-        Ok(self.grown_pool.replace(GrownPool::new(obj, blocks)))
+        let old = self.grown_pool.replace(GrownPool::new(obj, blocks, self.fl_gen));
+        if !self.is_m5 {
+            if let Some(ref prev) = old {
+                self.fw.note_vacated_pool(
+                    asid, self.fl_slot, prev.fl_gen, prev.obj.gva, prev.obj.bytes,
+                    crate::fw::VacatedPoolKind::ComputeReplace,
+                );
+            }
+        }
+        Ok(old)
     }
     fn vacate_grown_pool(&mut self) -> Option<GrownPool> {
         if self.grown_pool.is_none() || self.is_m5 { return None; }
@@ -4809,7 +4845,14 @@ impl SksmComputeGraph {
             self.pool_used = false;
         }
         self.restore_default_pool();
-        self.grown_pool.take()
+        let old = self.grown_pool.take();
+        if let Some(ref p) = old {
+            self.fw.note_vacated_pool(
+                self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes,
+                crate::fw::VacatedPoolKind::ComputeVacate,
+            );
+        }
+        old
     }
     /// As [`SksmRenderGraph::settle_for_park`], for a compute graph.
     fn settle_for_park(&mut self) -> bool {
@@ -5313,6 +5356,14 @@ impl SksmRenderGraph {
         self.needs_reconfig = true;
         self.fw.clear_idle_fl_slot(self.slot_id);
         let plan_pool = self.plan_pool.take();
+        if !self.is_m5 {
+            if let Some(ref p) = plan_pool {
+                self.fw.note_vacated_pool(
+                    self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes,
+                    crate::fw::VacatedPoolKind::RenderBulkReclaim,
+                );
+            }
+        }
         let mesh_storage = self.mesh_storage.take();
         let targets = self.targets.take_all();
         let bulk = self.bulk.take()?;
@@ -5429,7 +5480,15 @@ impl SksmRenderGraph {
             self.fl_synced_rgen = self.fw.reset_generation();
             self.fw.sync_and_tlbi_fw();
         }
-        let old = self.plan_pool.replace(GrownPool::new(obj, blocks));
+        let old = self.plan_pool.replace(GrownPool::new(obj, blocks, self.fl_gen));
+        if !self.is_m5 {
+            if let Some(ref prev) = old {
+                self.fw.note_vacated_pool(
+                    asid, self.fl_slot, prev.fl_gen, prev.obj.gva, prev.obj.bytes,
+                    crate::fw::VacatedPoolKind::RenderReplace,
+                );
+            }
+        }
         self.plan_pool_used = false;
         self.plan_pool_last_pub_ns = shim::coarse_now_ns();
         Ok(old)
@@ -5460,7 +5519,7 @@ impl SksmRenderGraph {
         }
         true
     }
-    fn vacate_wide_plan_pool(&mut self) -> Option<GrownPool> {
+    fn vacate_wide_plan_pool(&mut self, idle: bool) -> Option<GrownPool> {
         if !self.holds_wide_plan_pool() || !self.is_drained() || !self.pool_settled() {
             return None;
         }
@@ -5470,7 +5529,18 @@ impl SksmRenderGraph {
             self.needs_reconfig = true;
             self.plan_pool_used = false;
         }
-        self.plan_pool.take()
+        let old = self.plan_pool.take();
+        if let Some(ref p) = old {
+            let kind = if idle {
+                crate::fw::VacatedPoolKind::RenderIdleVacate
+            } else {
+                crate::fw::VacatedPoolKind::RenderPressureVacate
+            };
+            self.fw.note_vacated_pool(
+                self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes, kind,
+            );
+        }
+        old
     }
     fn plan_pool_holds(&self, geometry: &PoolGeometry) -> bool {
         self.plan_pool.as_ref().is_some_and(|p| p.blocks >= geometry.blocks)
@@ -5519,6 +5589,12 @@ impl SksmRenderGraph {
         for ext in growth.exts { ext.discard(vm); }
         self.tvb_last_pub_ns = 0;
         if let Some(pool) = self.plan_pool.take() {
+            if !self.is_m5 {
+                self.fw.note_vacated_pool(
+                    vm.asid(), self.fl_slot, pool.fl_gen, pool.obj.gva, pool.obj.bytes,
+                    crate::fw::VacatedPoolKind::RenderUnbind,
+                );
+            }
             vm.unmap_internal_ranges(&[(pool.obj.gva, pool.obj.bytes)]);
         }
         self.plan_pool_used = false;
@@ -6857,7 +6933,8 @@ pub(crate) fn vacate_open_g17p_render_pools(
     {
         let mut owners = fw.g17p_render_pool_owners().lock();
         let mut take = |owners: &mut KVec<SiblingOwner>, i: usize, q: &Queue, g: &mut QueueInner| {
-            let Some(old) = g.sksm_render.as_deref_mut().and_then(|sr| sr.vacate_wide_plan_pool())
+            let Some(old) = g.sksm_render.as_deref_mut()
+                .and_then(|sr| sr.vacate_wide_plan_pool(require_idle))
             else { return false; };
             owners.swap_remove(i);
             if let Err(err) = vacated.push_within_capacity((old, q.vm.clone())) {
@@ -6934,11 +7011,155 @@ pub(crate) fn vacate_open_g17p_render_pools(
     (vacated_len, next_wait_ns.map(|ns| Delta::from_nanos(ns as i64)))
 }
 
+/// Logs live G17P render/sibling/compute pools, their `page_pool_desc` rows, and recent vacated
+/// pool ranges on a GPU page fault inside `G17P_WIDE_POOL_WINDOW`. Uses `try_lock()` throughout
+/// so recovery can never deadlock against a thread waiting on the kick gate.
+#[inline(never)]
+pub(crate) fn report_g17p_pools(
+    fw: &Firmware, dev: &kernel::device::Device, fault_asid: u32, fault_va: u64,
+) {
+    const MAX_LIVE: usize = 8;
+    const MAX_VACATED: usize = 8;
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn log_live_pool(
+        fw: &Firmware, dev: &kernel::device::Device, kind: &str, asid: u32, qid: u32,
+        fl_slot: u32, used: bool, pool: &GrownPool, fault_asid: u32, fault_va: u64,
+        printed: &mut usize,
+    ) {
+        let gva = pool.obj.gva;
+        let bytes = pool.obj.bytes;
+        let hit = fault_va >= gva && fault_va < gva.saturating_add(bytes);
+        if !hit && (asid != fault_asid || *printed >= MAX_LIVE) {
+            return;
+        }
+        *printed += 1;
+        let pp = fw.read_g17p_page_pool_desc(fl_slot);
+        dev_warn!(
+            dev,
+            "g17p pool {} asid={} qid={} fl_slot={} fl_gen={} used={} gva={:#x}..{:#x} blocks={} hit={} pp_desc={:x?}\n",
+            kind, asid, qid, fl_slot, pool.fl_gen, used, gva, gva.saturating_add(bytes),
+            pool.blocks, hit, pp,
+        );
+    }
+
+    let mut printed = 0usize;
+    let mut skipped_owners = 0usize;
+    let mut skipped_queues = 0usize;
+    let mut skipped_quarantine = 0usize;
+    if let Some(owners) = fw.sksm_park_owners().try_lock() {
+        for o in owners.iter() {
+            // SAFETY: a queue in `sksm_park_owners` stays alive until `Queue::drop` removes it
+            // under this same lock.
+            let q = unsafe { &*o.0 };
+            let Some(g) = q.inner.try_lock() else {
+                skipped_queues += 1;
+                continue;
+            };
+            let asid = q.vm.asid();
+            if let Some(sr) = g.sksm_render.as_deref() {
+                if let Some(p) = sr.plan_pool.as_ref() {
+                    log_live_pool(
+                        fw, dev, "render", asid, sr.fs_qid, sr.fl_slot, sr.plan_pool_used, p,
+                        fault_asid, fault_va, &mut printed,
+                    );
+                }
+            }
+            if let Some(sib) = g.render_sibling.as_ref() {
+                if let Some(p) = sib.graph.plan_pool.as_ref() {
+                    log_live_pool(
+                        fw, dev, "render_sib", asid, sib.graph.fs_qid, sib.graph.fl_slot,
+                        sib.graph.plan_pool_used, p, fault_asid, fault_va, &mut printed,
+                    );
+                }
+            }
+            if let Some(sc) = g.sksm_compute.as_deref() {
+                if let Some(p) = sc.grown_pool.as_ref() {
+                    log_live_pool(
+                        fw, dev, "compute", asid, sc.qid, sc.fl_slot, sc.pool_used, p,
+                        fault_asid, fault_va, &mut printed,
+                    );
+                }
+            }
+            for sib in g.sksm_siblings.iter() {
+                if let Some(p) = sib.graph.grown_pool.as_ref() {
+                    log_live_pool(
+                        fw, dev, "comp_sib", asid, sib.graph.qid, sib.graph.fl_slot,
+                        sib.graph.pool_used, p, fault_asid, fault_va, &mut printed,
+                    );
+                }
+            }
+        }
+    } else {
+        skipped_owners += 1;
+    }
+    if let Some(q) = fw.quarantined_sksm_render().try_lock() {
+        for sr in q.iter().flatten() {
+            if let Some(p) = sr.plan_pool.as_ref() {
+                log_live_pool(
+                    fw, dev, "q_render", sr.mapped_asid, sr.fs_qid, sr.fl_slot, sr.plan_pool_used,
+                    p, fault_asid, fault_va, &mut printed,
+                );
+            }
+        }
+    } else {
+        skipped_quarantine += 1;
+    }
+    if let Some(q) = fw.quarantined_sksm_comp().try_lock() {
+        for sc in q.iter().flatten() {
+            if let Some(p) = sc.grown_pool.as_ref() {
+                log_live_pool(
+                    fw, dev, "q_compute", sc.mapped_asid, sc.qid, sc.fl_slot, sc.pool_used, p,
+                    fault_asid, fault_va, &mut printed,
+                );
+            }
+        }
+    } else {
+        skipped_quarantine += 1;
+    }
+    if skipped_owners != 0 || skipped_queues != 0 || skipped_quarantine != 0 {
+        dev_warn!(
+            dev,
+            "g17p pool scan skipped busy locks: owners={} queues={} quarantine={}\n",
+            skipped_owners, skipped_queues, skipped_quarantine,
+        );
+    }
+    let mut vacated = [crate::fw::VacatedPoolRecord::default(); crate::fw::VACATED_POOL_HISTORY];
+    let n = fw.copy_vacated_pools(&mut vacated);
+    let now = shim::timer_ns();
+    let mut shown = 0usize;
+    for rec in &vacated[..n] {
+        let hit = rec.contains(fault_va);
+        if !hit && (rec.asid != fault_asid || shown >= MAX_VACATED) {
+            continue;
+        }
+        shown += 1;
+        let age_us = now.saturating_sub(rec.at_ns) / 1_000;
+        let pp = fw.read_g17p_page_pool_desc(u32::from(rec.fl_slot));
+        dev_warn!(
+            dev,
+            "g17p pool vacated {} {} us ago asid={} fl_slot={} fl_gen={} gva={:#x}..{:#x} hit={} pp_desc={:x?}\n",
+            rec.kind.label(), age_us, rec.asid, rec.fl_slot, rec.fl_gen, rec.gva,
+            rec.gva.saturating_add(rec.bytes), hit, pp,
+        );
+    }
+}
+
 /// Whether a queue's second render graph has to stay for now ([`Queue::reclaim_render_siblings`]).
 /// Without its bulk memory (`has_bulk`), a submit may be mapping the graph's fixed ranges, or the
 /// idle shrink unmapping them, outside the queue lock. Both hold the render claim (`claimed`).
 pub(crate) const fn render_sibling_pinned(has_bulk: bool, claimed: bool) -> bool {
     !has_bulk && claimed
+}
+
+/// Whether an idle second render graph may be reclaimed by [`Queue::reclaim_render_siblings`].
+/// Requires item rings consumed, stamps drained, and free-list pool counters settled so a sibling
+/// graph is not vacated while normal-operation pool work is still settling.
+#[inline]
+pub(crate) const fn render_sibling_vacatable(
+    items_consumed: bool, drained: bool, pool_settled: bool,
+) -> bool {
+    items_consumed && drained && pool_settled
 }
 
 /// [`Queue::qid`] of a queue that holds no compute QID.
@@ -10073,6 +10294,7 @@ impl Queue {
         let parent_pipelined = parent_ts == 0 || parent_retired;
         sc.submitted = sc.submitted.wrapping_add(1);
         sc.pool_used = true;
+        if let Some(p) = sc.grown_pool.as_mut() { p.fl_gen = sc.fl_gen; }
         let pub_now = shim::coarse_now_ns();
         sc.comp_last_pub_ns = pub_now;
         self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
@@ -10986,6 +11208,7 @@ impl Queue {
         let pass_seq = (kick_ts & 0xff) as u8;
         sr.submitted = sr.submitted.wrapping_add(1);
         sr.plan_pool_used = true;
+        if let Some(p) = sr.plan_pool.as_mut() { p.fl_gen = sr.fl_gen; }
         sr.plan_pool_last_pub_ns = pub_now;
         let wn_off = 0x4000 + wn_idx * 0x100;
         let kick_record_va = sr.ctx.va() + wn_off as u64;
@@ -16287,10 +16510,15 @@ impl Queue {
                                     )
                                 })
                                 && (q.spec.is_m5_family() || !g.kept_any()) => {
-                            // The firmware may still have to read an install item of a graph that
-                            // has no work yet.
-                            if g.render_sibling.as_ref().is_some_and(|s| !s.graph.items_consumed())
-                            {
+                            // The firmware may still have to read an install item or settle
+                            // stamps / free-list counters on a sibling graph.
+                            if g.render_sibling.as_ref().is_some_and(|s| {
+                                !render_sibling_vacatable(
+                                    s.graph.items_consumed(),
+                                    s.graph.is_drained(),
+                                    s.graph.pool_settled(),
+                                )
+                            }) {
                                 i += 1;
                                 continue;
                             }

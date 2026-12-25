@@ -88,6 +88,120 @@ pub(crate) const fn ksm_slot_descriptor_matches(expected: u64, readback: u64) ->
     (readback & !KSM_SLOT_STATE_MASK) == expected
 }
 
+/// Encodes a 0x20-byte G17P `page_pool_desc` row.
+///
+/// For render pools (`preserve_word3 = true`), writes only words 0..2 so firmware-owned word 3
+/// (`+0x18`) survives every reload across all G17P chips (T8140, T6040, T6041; matching stock
+/// `asahi/g17/runtime/render/pools.rs` and `sksm_install_page_pool_m5()` on G17P silicon).
+/// For compute pools (`preserve_word3 = false`), zeroes word 3 as stock compute pool init does.
+#[inline]
+pub(crate) fn encode_g17p_page_pool_desc(
+    row: &mut [u8], page_list_gva: u64, blocks: usize, preserve_word3: bool,
+) {
+    let pages = (blocks as u64) * 0x100;
+    put_u64(row, 0x00, (0x4_0000u64 << 41) | (page_list_gva >> 7));
+    put_u64(row, 0x08, pages << 33);
+    put_u64(row, 0x10, pages);
+    if !preserve_word3 {
+        put_u64(row, 0x18, 0);
+    }
+}
+
+/// Whether a valid GPU fault address (`finfo & 1 != 0`) lies in the shared G17P wide pool window
+/// (render pools, grown compute pools, and second-graph pools on non-M5 SKSM silicon).
+#[inline]
+pub(crate) fn fault_va_in_g17p_wide_pool(is_m5: bool, fault_va: u64) -> bool {
+    !is_m5 && crate::target::G17P_WIDE_POOL_WINDOW.iter().any(|r| r.contains(&fault_va))
+}
+
+pub(crate) const VACATED_POOL_HISTORY: usize = 12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum VacatedPoolKind {
+    #[default]
+    RenderIdleVacate = 0,
+    RenderPressureVacate = 1,
+    RenderBulkReclaim = 2,
+    RenderReplace = 3,
+    RenderUnbind = 4,
+    ComputeVacate = 5,
+    ComputeBulkReclaim = 6,
+    ComputeReplace = 7,
+    ComputeUnbind = 8,
+}
+
+impl VacatedPoolKind {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::RenderIdleVacate => "rend_idle_vacate",
+            Self::RenderPressureVacate => "rend_press_vacate",
+            Self::RenderBulkReclaim => "rend_bulk_reclaim",
+            Self::RenderReplace => "rend_replace",
+            Self::RenderUnbind => "rend_unbind",
+            Self::ComputeVacate => "comp_vacate",
+            Self::ComputeBulkReclaim => "comp_bulk_reclaim",
+            Self::ComputeReplace => "comp_replace",
+            Self::ComputeUnbind => "comp_unbind",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VacatedPoolRecord {
+    pub(crate) gva: u64,
+    pub(crate) bytes: u64,
+    pub(crate) fl_gen: u64,
+    pub(crate) at_ns: u64,
+    pub(crate) asid: u32,
+    pub(crate) fl_slot: u16,
+    pub(crate) kind: VacatedPoolKind,
+}
+
+impl VacatedPoolRecord {
+    #[inline]
+    pub(crate) const fn contains(&self, va: u64) -> bool {
+        va >= self.gva && va < self.gva.saturating_add(self.bytes)
+    }
+}
+
+pub(crate) struct VacatedPoolHistory {
+    entries: [VacatedPoolRecord; VACATED_POOL_HISTORY],
+    head: usize,
+    len: usize,
+}
+
+impl VacatedPoolHistory {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: [VacatedPoolRecord {
+                gva: 0, bytes: 0, fl_gen: 0, at_ns: 0, asid: 0, fl_slot: 0,
+                kind: VacatedPoolKind::RenderIdleVacate,
+            }; VACATED_POOL_HISTORY],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, rec: VacatedPoolRecord) {
+        self.entries[self.head] = rec;
+        self.head = (self.head + 1) % VACATED_POOL_HISTORY;
+        if self.len < VACATED_POOL_HISTORY {
+            self.len += 1;
+        }
+    }
+
+    /// Copies up to `out.len()` recorded entries, newest first.
+    pub(crate) fn snapshot_newest(&self, out: &mut [VacatedPoolRecord]) -> usize {
+        let n = self.len.min(out.len());
+        for (i, dst) in out.iter_mut().take(n).enumerate() {
+            let idx = (self.head + VACATED_POOL_HISTORY - 1 - i) % VACATED_POOL_HISTORY;
+            *dst = self.entries[idx];
+        }
+        n
+    }
+}
+
 /// Programs a KSM queue slot descriptor through the mailbox with direct fallback.
 /// Returns `Ok(())` once `KSM_SLOT_DESCRIPTOR` matches on `[63:5]`, or
 /// `Err(readback)` if neither path accepted the descriptor.
@@ -5991,6 +6105,8 @@ pub(crate) struct Firmware {
     #[pin]
     sksm_tvb_queue: SpinLockIrq<KBox<TvbGrowQueue>>,
     #[pin]
+    vacated_pools: SpinLockIrq<KBox<VacatedPoolHistory>>,
+    #[pin]
     classic_tx: SpinLockIrq<KBox<ClassicTxState>>,
     #[pin]
     classic_devctl_prod: Mutex<u32>,
@@ -6492,6 +6608,7 @@ impl Firmware {
             GFP_KERNEL,
         )?;
         let slots_init = KBox::init(pin_init::init_array_from_fn(|_| None), GFP_KERNEL)?;
+        let vacated_pools_init = KBox::new(VacatedPoolHistory::new(), GFP_KERNEL)?;
         let stage_a_init = KBox::new(crate::sleep::StageAController::new(), GFP_KERNEL)?;
         let m5_thermal_init = KBox::new(M5ThermalState::new(), GFP_KERNEL)?;
         let agx_stats_init = KBox::new(
@@ -6697,6 +6814,7 @@ impl Firmware {
                     render_pool_start, render_pool_end,
                 )),
                 sksm_tvb_queue <- new_spinlock_irq!(sksm_tvb_queue_init),
+                vacated_pools <- new_spinlock_irq!(vacated_pools_init),
                 classic_tx <- new_spinlock_irq!(classic_tx_init),
                 classic_devctl_prod <- new_mutex!(1u32),
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
@@ -10646,21 +10764,53 @@ impl Firmware {
         let _ = self.sksm_compute_active.swap(true, Ordering::AcqRel);
     }
 
-    pub(crate) fn sksm_install_page_pool_g17p(&self, slot: u32, page_list_gva: u64, blocks: usize) {
+    pub(crate) fn sksm_install_page_pool_g17p(
+        &self, slot: u32, page_list_gva: u64, blocks: usize, preserve_word3: bool,
+    ) {
         let pp_cpu = load_ptr::<u8>(&self.sksm_pp_cpu);
         let off = (slot as usize) * 0x20;
         if pp_cpu.is_null() || off + 0x20 > PAGE_SIZE { return; }
-        let pages = (blocks as u64) * 0x100;
         // SAFETY: `off + 0x20 <= PAGE_SIZE` inside `page_pool_desc`.
         unsafe {
             let p = core::slice::from_raw_parts_mut(pp_cpu.add(off), 0x20);
-            put_u64(p, 0x00, (0x4_0000u64 << 41) | (page_list_gva >> 7));
-            put_u64(p, 0x08, pages << 33);
-            put_u64(p, 0x10, pages);
-            put_u64(p, 0x18, 0);
+            encode_g17p_page_pool_desc(p, page_list_gva, blocks, preserve_word3);
         }
         // SAFETY: aligned cache clean.
         unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
+    }
+
+    pub(crate) fn read_g17p_page_pool_desc(&self, slot: u32) -> Option<[u64; 4]> {
+        let pp_cpu = load_ptr::<u8>(&self.sksm_pp_cpu);
+        let off = (slot as usize) * 0x20;
+        if pp_cpu.is_null() || off + 0x20 > PAGE_SIZE { return None; }
+        // SAFETY: `off + 0x20 <= PAGE_SIZE` inside `page_pool_desc`; aligned 64-byte invalidate.
+        unsafe {
+            shim::flush_inval_range(pp_cpu.add(off & !63), 64);
+            let p = pp_cpu.add(off);
+            Some([
+                rd_u64(p), rd_u64(p.add(0x08)), rd_u64(p.add(0x10)), rd_u64(p.add(0x18)),
+            ])
+        }
+    }
+
+    pub(crate) fn note_vacated_pool(
+        &self, asid: u32, fl_slot: u32, fl_gen: u64, gva: u64, bytes: u64, kind: VacatedPoolKind,
+    ) {
+        if self.spec.is_m5_family() || bytes == 0 { return; }
+        let rec = VacatedPoolRecord {
+            gva,
+            bytes,
+            fl_gen,
+            at_ns: shim::timer_ns(),
+            asid,
+            fl_slot: fl_slot.min(u32::from(u16::MAX)) as u16,
+            kind,
+        };
+        self.vacated_pools.lock().push(rec);
+    }
+
+    pub(crate) fn copy_vacated_pools(&self, out: &mut [VacatedPoolRecord]) -> usize {
+        self.vacated_pools.lock().snapshot_newest(out)
     }
 
     pub(crate) fn sksm_install_page_pool_m5(&self, slot: u32, row: &[u8; 0x40]) {
@@ -12711,6 +12861,9 @@ impl Firmware {
                     if finfo & 1 != 0 && heaps.contains(&fault_va) {
                         self.report_heaps(dev, fault_asid);
                     }
+                    if finfo & 1 != 0 && fault_va_in_g17p_wide_pool(is_m5, fault_va) {
+                        crate::queue::report_g17p_pools(self, dev, fault_asid, fault_va);
+                    }
                 }
                 let verdict = (!is_classic && !is_m5).then(|| {
                     self.g17p_restart_verdict(fw_gen, blamed_qid, blamed_gen, fault_asid, fault_gen)
@@ -13668,6 +13821,18 @@ impl Firmware {
 
     pub(crate) fn sksm_park_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
         &self.sksm_park_owners
+    }
+
+    pub(crate) fn quarantined_sksm_comp(
+        &self,
+    ) -> &Mutex<KBox<[Option<KBox<crate::queue::SksmComputeGraph>>; SKSM_COMP_GRAPH_SLOTS]>> {
+        &self.quarantined_sksm_comp
+    }
+
+    pub(crate) fn quarantined_sksm_render(
+        &self,
+    ) -> &Mutex<KBox<[Option<KBox<crate::queue::SksmRenderGraph>>; SKSM_RENDER_GRAPH_SLOTS]>> {
+        &self.quarantined_sksm_render
     }
 
     pub(crate) fn sksm_park_turn(&self) -> &Mutex<()> { &self.sksm_park_turn }
