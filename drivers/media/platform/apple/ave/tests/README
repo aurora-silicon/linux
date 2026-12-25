@@ -128,8 +128,10 @@ Hardware procedure (requires a qualified firmware/SoC and an approved lane)
    the oldest attempt expires, a new session must recover successfully.
 7. In a separate approved sleep test, check normal encode/sleep/resume and a
    halt-failure suspend refusal. A failed suspend must restart the m2m scheduler
-   (#651); system sleep must never treat the forced runtime stop as a successful
-   firmware Halt. Preserve logs from failed sleep attempts as well as retries.
+   (#651). Then inject a fault, wait for the recovery stop log and sleep before
+   the next encode: the machine must sleep, and the encode after the wake must
+   log the confirmed power cycle and give valid output. Preserve logs from
+   failed sleep attempts as well as retries.
 
 Run this procedure on each target requiring qualification, including both
 J616s and Neo. Repeat the recovery with a genuine firmware timeout/DART fault

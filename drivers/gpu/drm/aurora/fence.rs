@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::bindings;
-use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
+use kernel::dma_fence::{Fence, FenceContexts, FenceMemory, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
@@ -57,8 +57,8 @@ impl TsVmap {
     }
 
     #[inline]
-    pub(crate) fn bo_raw(&self) -> *mut bindings::drm_gem_object {
-        self.bo.as_raw()
+    pub(crate) fn is_purged(&self) -> bool {
+        self.bo.is_purged()
     }
 }
 
@@ -164,21 +164,64 @@ impl Drop for TsDropList {
     }
 }
 
-/// Frees retired timestamp mappings from a work item, for memory reclaim. Unmapping one and
-/// dropping the last reference to its object both take the object's reservation, which the task in
-/// reclaim, or one waiting for memory, may hold.
+pub(crate) const REAPER_BO_SLOTS: usize = 64;
+
+struct ReaperState {
+    retired: TsDropList,
+    bos: KVec<ARef<AuroraBo>>,
+    reserved_bos: usize,
+}
+
+/// Reserved slot in [`TsReaper`]'s preallocated BO drop queue so direct reclaim can
+/// guarantee an infallible, zero-allocation deferred BO release before dropping VM locks.
+pub(crate) struct BoDropSlot<'a> {
+    reaper: &'a TsReaper,
+    armed: bool,
+}
+
+impl BoDropSlot<'_> {
+    /// Hands `bo` to the reaper work item without allocating or dropping it in caller context.
+    pub(crate) fn defer(mut self, bo: ARef<AuroraBo>) {
+        self.armed = false;
+        {
+            let mut st = self.reaper.state.lock();
+            st.reserved_bos = st.reserved_bos.saturating_sub(1);
+            let _ = st.bos.push_within_capacity(bo);
+        }
+        shim::work_queue(self.reaper.work.load(Ordering::Acquire));
+    }
+}
+
+impl Drop for BoDropSlot<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = self.reaper.state.lock();
+            st.reserved_bos = st.reserved_bos.saturating_sub(1);
+        }
+    }
+}
+
+/// Frees retired timestamp mappings and purged BO references from a work item, for memory
+/// reclaim. Unmapping one and dropping the last reference to an object both take locks
+/// (`dma_resv`, `vma_offset_manager`), which the task in reclaim, or one waiting for memory,
+/// may hold.
 #[pin_data(PinnedDrop)]
 pub(crate) struct TsReaper {
     #[pin]
-    retired: SpinLockIrq<TsDropList>,
+    state: SpinLockIrq<ReaperState>,
     work: AtomicPtr<shim::WorkCtx>,
 }
 
 impl TsReaper {
     pub(crate) fn new() -> Result<Pin<KBox<Self>>> {
+        let bos = KVec::with_capacity(REAPER_BO_SLOTS, GFP_KERNEL)?;
         let reaper = KBox::pin_init(
             pin_init!(Self {
-                retired <- new_spinlock_irq!(TsDropList::new()),
+                state <- new_spinlock_irq!(ReaperState {
+                    retired: TsDropList::new(),
+                    bos,
+                    reserved_bos: 0,
+                }),
                 work: AtomicPtr::new(core::ptr::null_mut()),
             }),
             GFP_KERNEL,
@@ -197,22 +240,37 @@ impl TsReaper {
         if retired.head.is_none() {
             return;
         }
-        self.retired.lock().append(retired);
+        self.state.lock().retired.append(retired);
         shim::work_queue(self.work.load(Ordering::Acquire));
     }
 
-    /// Waits for the work item and returns the number of mappings it left.
+    /// Reserve one preallocated slot for deferring an `ARef<AuroraBo>` drop out of reclaim.
+    /// Neither sleeps nor allocates.
+    pub(crate) fn try_reserve_bo(&self) -> Option<BoDropSlot<'_>> {
+        let mut st = self.state.lock();
+        if st.bos.len().saturating_add(st.reserved_bos) >= st.bos.capacity() {
+            return None;
+        }
+        st.reserved_bos += 1;
+        Some(BoDropSlot {
+            reaper: self,
+            armed: true,
+        })
+    }
+
+    /// Waits for the work item and returns the number of items it left.
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn flush(&self) -> usize {
         shim::work_flush(self.work.load(Ordering::Acquire));
-        self.retired.lock().len()
+        let st = self.state.lock();
+        st.retired.len() + st.bos.len()
     }
 }
 
 #[pinned_drop]
 impl PinnedDrop for TsReaper {
     fn drop(self: Pin<&mut Self>) {
-        /* Waits for a running pass. Mappings still queued are freed with `retired`. */
+        /* Waits for a running pass. Mappings and BOs still queued are freed with `state`. */
         shim::work_destroy(self.work.load(Ordering::Acquire));
     }
 }
@@ -221,8 +279,25 @@ extern "C" fn ts_reaper_cb(ctx: *mut core::ffi::c_void) {
     // SAFETY: `ctx` is the pinned `TsReaper` that owns this work item and destroys it, waiting for
     // this callback, before it goes away.
     let reaper = unsafe { &*ctx.cast::<TsReaper>() };
-    let retired = reaper.retired.lock().take_all();
-    drop(retired);
+    loop {
+        let mut bos: [Option<ARef<AuroraBo>>; 16] = [const { None }; 16];
+        let mut n = 0usize;
+        let retired = {
+            let mut st = reaper.state.lock();
+            while n < bos.len() {
+                let Some(bo) = st.bos.pop() else { break };
+                bos[n] = Some(bo);
+                n += 1;
+            }
+            st.retired.take_all()
+        };
+        let done = n == 0 && retired.head.is_none();
+        drop(retired);
+        drop(bos);
+        if done {
+            break;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -423,6 +498,9 @@ pub(crate) struct AuroraFenceData {
     pub(crate) is_compute: bool,
     source: [AtomicU64; 3],
 }
+
+/// Memory for the fence of one command.
+pub(crate) type StampMemory = FenceMemory<AuroraFenceData>;
 
 static AURORA_FENCE_OPS: AtomicPtr<bindings::dma_fence_ops> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -1140,8 +1218,25 @@ impl StampSlot {
         is_compute: bool,
         flags: kernel::alloc::Flags,
     ) -> Result<StampPrep> {
-        let fobj =
-            self.fence_ctx.new_fence_with_flags(0, AuroraFenceData::new(is_compute), flags)?;
+        self.prepare_in(is_compute, StampMemory::new(flags)?)
+    }
+
+    /// Prepares a stamp in memory from `reserve`. Callers hold the queue mutex, so once the
+    /// reserve is empty this allocates without reclaim and can fail.
+    #[inline(never)]
+    pub(crate) fn prepare_reserved(
+        &self,
+        is_compute: bool,
+        reserve: &mut KVVec<StampMemory>,
+    ) -> Result<StampPrep> {
+        match reserve.pop() {
+            Some(memory) => self.prepare_in(is_compute, memory),
+            None => self.prepare_with_flags(is_compute, GFP_NOWAIT),
+        }
+    }
+
+    fn prepare_in(&self, is_compute: bool, memory: StampMemory) -> Result<StampPrep> {
+        let fobj = self.fence_ctx.new_fence_in(0, AuroraFenceData::new(is_compute), memory)?;
         // SAFETY: `fobj` is a live, initialized fence.
         let ops = unsafe { (*fobj.raw()).ops };
         AURORA_FENCE_OPS.store(ops.cast_mut(), Ordering::Relaxed);

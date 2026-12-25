@@ -154,7 +154,21 @@ static int brcmf_cfg80211_request_if_internal(struct brcmf_if *ifp, u32 version,
 	switch (version) {
 	case BRCMF_INTERFACE_CREATE_VER_1: {
 		struct brcmf_interface_create_v1 iface_v1 = {};
-		u32 flags = if_type;
+		u32 flags;
+
+		switch (if_type) {
+		case BRCMF_INTERFACE_TYPE_STA:
+			flags = BRCMF_INTERFACE_CREATE_STA;
+			break;
+		case BRCMF_INTERFACE_TYPE_AP:
+			flags = BRCMF_INTERFACE_CREATE_AP;
+			break;
+		default:
+			bphy_err(ifp->drvr,
+				 "Unsupported interface type %u for version 1\n",
+				 if_type);
+			return -EINVAL;
+		}
 
 		iface_v1.ver = cpu_to_le16(BRCMF_INTERFACE_CREATE_VER_1);
 		if (macaddr) {
@@ -213,13 +227,14 @@ static int brcmf_cfg80211_request_if_internal(struct brcmf_if *ifp, u32 version,
 				brcmf_set_vif_sta_macaddr(ifp,
 							  iface_v3.mac_addr);
 			iface_v3.if_index = BRCMF_AWDL_IF_INDEX;
-			if (mac_pton(brcmf_awdl_bssid, iface_v3.bssid)) {
+			if (brcmf_awdl_bssid &&
+			    mac_pton(brcmf_awdl_bssid, iface_v3.bssid)) {
 				brcmf_info("awdl interface_create: flags 0x%x, if_index %u, bssid %pM, mac %pM\n",
 					   flags, iface_v3.if_index,
 					   iface_v3.bssid, iface_v3.mac_addr);
 			} else {
 				bphy_err(ifp->drvr, "bad awdl_bssid \"%s\"\n",
-					 brcmf_awdl_bssid);
+					 brcmf_awdl_bssid ? brcmf_awdl_bssid : "(null)");
 				return -EINVAL;
 			}
 		}
@@ -269,14 +284,16 @@ static int brcmf_cfg80211_request_if(struct brcmf_if *ifp,
 		return err;
 	}
 	/* Either version one or version two */
-	err = brcmf_cfg80211_request_if_internal(
-		ifp, if_type, BRCMF_INTERFACE_CREATE_VER_2, macaddr);
+	err = brcmf_cfg80211_request_if_internal(ifp,
+						 BRCMF_INTERFACE_CREATE_VER_2,
+						 if_type, macaddr);
 	if (!err) {
 		brcmf_info("interface created (version 2)\n");
 		return 0;
 	}
-	err = brcmf_cfg80211_request_if_internal(
-		ifp, if_type, BRCMF_INTERFACE_CREATE_VER_1, macaddr);
+	err = brcmf_cfg80211_request_if_internal(ifp,
+						 BRCMF_INTERFACE_CREATE_VER_1,
+						 if_type, macaddr);
 	if (!err) {
 		brcmf_info("interface created (version 1)\n");
 		return 0;
@@ -314,8 +331,9 @@ int brcmf_cfg80211_request_ap_if(struct brcmf_if *ifp)
 			return bsscfgidx;
 
 		mbss_ssid_le.bsscfgidx = cpu_to_le32(bsscfgidx);
-		mbss_ssid_le.SSID_len = cpu_to_le32(5);
-		sprintf(mbss_ssid_le.SSID, "ssid%d", bsscfgidx);
+		mbss_ssid_le.SSID_len = cpu_to_le32(scnprintf((char *)mbss_ssid_le.SSID,
+							      sizeof(mbss_ssid_le.SSID),
+							      "ssid%d", bsscfgidx));
 
 		err = brcmf_fil_bsscfg_data_set(ifp, "bsscfg:ssid",
 						&mbss_ssid_le,
@@ -326,3 +344,354 @@ int brcmf_cfg80211_request_ap_if(struct brcmf_if *ifp)
 	}
 	return err;
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/test.h>
+
+struct brcmf_ifcreate_kunit_rec {
+	u16 ver;
+	u8 iftype;
+	u8 if_index;
+	u32 flags;
+	u8 mac_addr[ETH_ALEN];
+	u8 bssid[ETH_ALEN];
+};
+
+struct brcmf_ifcreate_kunit_state {
+	int ver_query_err;
+	u32 ver_query_val;
+	int create_err[BRCMF_INTERFACE_CREATE_VER_MAX + 1];
+	unsigned int query_calls;
+	unsigned int create_calls;
+	struct brcmf_ifcreate_kunit_rec recs[4];
+	unsigned int set_calls;
+	struct brcmf_mbss_ssid_le last_mbss;
+};
+
+static const struct brcmf_bus_ops brcmf_ifcreate_kunit_bus_ops = {};
+
+static int brcmf_ifcreate_kunit_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+					   uint cmd, void *buf, uint len,
+					   int *fwerr)
+{
+	struct brcmf_ifcreate_kunit_state *st = drvr->proto->pd;
+	const char *name = buf;
+	size_t namelen;
+	const u8 *payload;
+	size_t payload_len;
+
+	if (fwerr)
+		*fwerr = 0;
+
+	st->query_calls++;
+	if (cmd != BRCMF_C_GET_VAR || !len)
+		return -EINVAL;
+
+	namelen = strnlen(name, len);
+	if (namelen >= len || strcmp(name, "interface_create") != 0)
+		return -EINVAL;
+
+	payload = (const u8 *)buf + namelen + 1;
+	payload_len = len - namelen - 1;
+
+	if (payload_len == sizeof(__le32)) {
+		if (st->ver_query_err)
+			return st->ver_query_err;
+		*(__le32 *)buf = cpu_to_le32(st->ver_query_val);
+		return 0;
+	}
+
+	if (payload_len >= sizeof(__le16)) {
+		u16 ver = le16_to_cpu(*(__le16 *)payload);
+		struct brcmf_ifcreate_kunit_rec *rec = NULL;
+
+		if (st->create_calls < ARRAY_SIZE(st->recs))
+			rec = &st->recs[st->create_calls];
+		st->create_calls++;
+
+		if (rec) {
+			memset(rec, 0, sizeof(*rec));
+			rec->ver = ver;
+			if (ver == BRCMF_INTERFACE_CREATE_VER_1 &&
+			    payload_len == sizeof(struct brcmf_interface_create_v1)) {
+				const struct brcmf_interface_create_v1 *v1 =
+					(const struct brcmf_interface_create_v1 *)payload;
+
+				rec->flags = le32_to_cpu(v1->flags);
+				memcpy(rec->mac_addr, v1->mac_addr, ETH_ALEN);
+			} else if (ver == BRCMF_INTERFACE_CREATE_VER_2 &&
+				   payload_len == sizeof(struct brcmf_interface_create_v2)) {
+				const struct brcmf_interface_create_v2 *v2 =
+					(const struct brcmf_interface_create_v2 *)payload;
+
+				rec->iftype = v2->iftype;
+				rec->flags = le32_to_cpu(v2->flags);
+				memcpy(rec->mac_addr, v2->mac_addr, ETH_ALEN);
+			} else if (ver == BRCMF_INTERFACE_CREATE_VER_3 &&
+				   payload_len == sizeof(struct brcmf_interface_create_v3)) {
+				const struct brcmf_interface_create_v3 *v3 =
+					(const struct brcmf_interface_create_v3 *)payload;
+
+				rec->iftype = v3->iftype;
+				rec->if_index = v3->if_index;
+				rec->flags = le32_to_cpu(v3->flags);
+				memcpy(rec->mac_addr, v3->mac_addr, ETH_ALEN);
+				memcpy(rec->bssid, v3->bssid, ETH_ALEN);
+			}
+		}
+
+		if (ver <= BRCMF_INTERFACE_CREATE_VER_MAX)
+			return st->create_err[ver];
+	}
+
+	return -EINVAL;
+}
+
+static int brcmf_ifcreate_kunit_set_dcmd(struct brcmf_pub *drvr, int ifidx,
+					 uint cmd, void *buf, uint len,
+					 int *fwerr)
+{
+	struct brcmf_ifcreate_kunit_state *st = drvr->proto->pd;
+	const char *name = buf;
+	size_t namelen;
+	const u8 *payload;
+	size_t payload_len;
+
+	if (fwerr)
+		*fwerr = 0;
+
+	st->set_calls++;
+	if (cmd != BRCMF_C_SET_VAR || !len)
+		return -EINVAL;
+
+	namelen = strnlen(name, len);
+	if (namelen >= len || strcmp(name, "bsscfg:ssid") != 0)
+		return -EINVAL;
+
+	payload = (const u8 *)buf + namelen + 1;
+	payload_len = len - namelen - 1;
+	if (payload_len != sizeof(st->last_mbss))
+		return -EINVAL;
+
+	memcpy(&st->last_mbss, payload, sizeof(st->last_mbss));
+	return 0;
+}
+
+static struct brcmf_if *
+brcmf_ifcreate_kunit_init(struct kunit *test,
+			  struct brcmf_ifcreate_kunit_state *st)
+{
+	struct wiphy *wiphy;
+	struct brcmf_pub *drvr;
+	struct brcmf_bus *bus;
+	struct brcmf_proto *proto;
+	struct brcmf_if *ifp;
+	static const u8 base_mac[ETH_ALEN] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+
+	drvr = wiphy_priv(wiphy);
+	mutex_init(&drvr->proto_block);
+	proto->pd = st;
+	proto->query_dcmd = brcmf_ifcreate_kunit_query_dcmd;
+	proto->set_dcmd = brcmf_ifcreate_kunit_set_dcmd;
+	drvr->proto = proto;
+	drvr->bus_if = bus;
+	drvr->wiphy = wiphy;
+	drvr->iflist[0] = ifp;
+	bus->drvr = drvr;
+	bus->ops = &brcmf_ifcreate_kunit_bus_ops;
+	bus->state = BRCMF_BUS_UP;
+
+	ifp->drvr = drvr;
+	ifp->bsscfgidx = 0;
+	ifp->ifidx = 0;
+	memcpy(ifp->mac_addr, base_mac, ETH_ALEN);
+	return ifp;
+}
+
+static void brcmf_ifcreate_fallback_arg_order_test(struct kunit *test)
+{
+	struct brcmf_ifcreate_kunit_state st = {};
+	struct brcmf_if *ifp = brcmf_ifcreate_kunit_init(test, &st);
+	u8 req_mac[ETH_ALEN] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+
+	/* Query fails; STA fallback must try v2 then v1 with correct argument order. */
+	st.ver_query_err = -EOPNOTSUPP;
+	st.create_err[BRCMF_INTERFACE_CREATE_VER_2] = -EOPNOTSUPP;
+	st.create_err[BRCMF_INTERFACE_CREATE_VER_1] = 0;
+
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_request_sta_if(ifp, req_mac), 0);
+	KUNIT_ASSERT_EQ(test, st.create_calls, 2U);
+	KUNIT_EXPECT_EQ(test, st.recs[0].ver, BRCMF_INTERFACE_CREATE_VER_2);
+	KUNIT_EXPECT_EQ(test, st.recs[0].iftype, BRCMF_INTERFACE_TYPE_STA);
+	KUNIT_EXPECT_EQ(test, st.recs[0].flags, BRCMF_INTERFACE_MAC_USE);
+	KUNIT_EXPECT_MEMEQ(test, st.recs[0].mac_addr, req_mac, ETH_ALEN);
+	KUNIT_EXPECT_EQ(test, st.recs[1].ver, BRCMF_INTERFACE_CREATE_VER_1);
+	KUNIT_EXPECT_EQ(test, st.recs[1].flags,
+			BRCMF_INTERFACE_CREATE_STA | BRCMF_INTERFACE_MAC_USE);
+	KUNIT_EXPECT_MEMEQ(test, st.recs[1].mac_addr, req_mac, ETH_ALEN);
+
+	/* AP fallback must pass version=2, iftype=AP, then version=1, flags=AP. */
+	memset(&st, 0, sizeof(st));
+	st.ver_query_err = -EOPNOTSUPP;
+	st.create_err[BRCMF_INTERFACE_CREATE_VER_2] = -EOPNOTSUPP;
+	st.create_err[BRCMF_INTERFACE_CREATE_VER_1] = 0;
+
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_request_ap_if(ifp), 0);
+	KUNIT_ASSERT_EQ(test, st.create_calls, 2U);
+	KUNIT_EXPECT_EQ(test, st.recs[0].ver, BRCMF_INTERFACE_CREATE_VER_2);
+	KUNIT_EXPECT_EQ(test, st.recs[0].iftype, BRCMF_INTERFACE_TYPE_AP);
+	KUNIT_EXPECT_EQ(test, st.recs[0].flags, 0U);
+	KUNIT_EXPECT_EQ(test, st.recs[1].ver, BRCMF_INTERFACE_CREATE_VER_1);
+	KUNIT_EXPECT_EQ(test, st.recs[1].flags, BRCMF_INTERFACE_CREATE_AP);
+}
+
+static void brcmf_ifcreate_v1_iftype_validation_test(struct kunit *test)
+{
+	struct brcmf_ifcreate_kunit_state st = {};
+	struct brcmf_if *ifp = brcmf_ifcreate_kunit_init(test, &st);
+	static const enum brcmf_interface_type bad_types[] = {
+		BRCMF_INTERFACE_TYPE_AWDL,
+		BRCMF_INTERFACE_TYPE_NAN,
+		BRCMF_INTERFACE_TYPE_P2P_GO,
+		BRCMF_INTERFACE_TYPE_P2P_GC,
+		BRCMF_INTERFACE_TYPE_P2P_DISC,
+		BRCMF_INTERFACE_TYPE_IBSS,
+		BRCMF_INTERFACE_TYPE_MESH,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bad_types); i++) {
+		KUNIT_EXPECT_EQ(test,
+				brcmf_cfg80211_request_if_internal(ifp,
+								   BRCMF_INTERFACE_CREATE_VER_1,
+								   bad_types[i],
+								   NULL),
+				-EINVAL);
+	}
+	KUNIT_EXPECT_EQ(test, st.query_calls, 0U);
+
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_request_if_internal(ifp,
+							   BRCMF_INTERFACE_CREATE_VER_1,
+							   BRCMF_INTERFACE_TYPE_STA,
+							   NULL),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_request_if_internal(ifp,
+							   BRCMF_INTERFACE_CREATE_VER_1,
+							   BRCMF_INTERFACE_TYPE_AP,
+							   NULL),
+			0);
+	KUNIT_ASSERT_EQ(test, st.create_calls, 2U);
+	KUNIT_EXPECT_EQ(test, st.recs[0].flags, BRCMF_INTERFACE_CREATE_STA);
+	KUNIT_EXPECT_EQ(test, st.recs[1].flags, BRCMF_INTERFACE_CREATE_AP);
+}
+
+static void brcmf_ifcreate_v3_awdl_bssid_test(struct kunit *test)
+{
+	struct brcmf_ifcreate_kunit_state st = {};
+	struct brcmf_if *ifp = brcmf_ifcreate_kunit_init(test, &st);
+	char *saved_bssid = brcmf_awdl_bssid;
+	static const u8 want_bssid[ETH_ALEN] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
+	int err;
+
+	st.ver_query_val = BRCMF_INTERFACE_CREATE_VER_3;
+
+	/* NULL awdl_bssid must fail cleanly with -EINVAL without crashing. */
+	brcmf_awdl_bssid = NULL;
+	err = brcmf_cfg80211_request_awdl_if(ifp, NULL);
+	brcmf_awdl_bssid = saved_bssid;
+	KUNIT_EXPECT_EQ(test, err, -EINVAL);
+	KUNIT_EXPECT_EQ(test, st.create_calls, 0U);
+
+	/* Malformed awdl_bssid must fail with -EINVAL. */
+	brcmf_awdl_bssid = "not-a-bssid";
+	err = brcmf_cfg80211_request_awdl_if(ifp, NULL);
+	brcmf_awdl_bssid = saved_bssid;
+	KUNIT_EXPECT_EQ(test, err, -EINVAL);
+	KUNIT_EXPECT_EQ(test, st.create_calls, 0U);
+
+	/* Valid awdl_bssid with v3 firmware succeeds with expected flags and BSSID. */
+	brcmf_awdl_bssid = "00:25:00:ff:94:73";
+	err = brcmf_cfg80211_request_awdl_if(ifp, NULL);
+	brcmf_awdl_bssid = saved_bssid;
+	KUNIT_EXPECT_EQ(test, err, 0);
+	KUNIT_ASSERT_EQ(test, st.create_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.recs[0].ver, BRCMF_INTERFACE_CREATE_VER_3);
+	KUNIT_EXPECT_EQ(test, st.recs[0].iftype, BRCMF_INTERFACE_TYPE_AWDL);
+	KUNIT_EXPECT_EQ(test, st.recs[0].if_index, BRCMF_AWDL_IF_INDEX);
+	KUNIT_EXPECT_EQ(test, st.recs[0].flags, BRCMF_AWDL_CREATE_FLAGS);
+	KUNIT_EXPECT_MEMEQ(test, st.recs[0].bssid, want_bssid, ETH_ALEN);
+	KUNIT_EXPECT_FALSE(test, is_zero_ether_addr(st.recs[0].mac_addr));
+	KUNIT_EXPECT_NE(test, st.recs[0].mac_addr[0] & 0x02, 0);
+}
+
+static void brcmf_ifcreate_ap_mbss_ssid_len_test(struct kunit *test)
+{
+	struct brcmf_ifcreate_kunit_state st = {};
+	struct brcmf_if *ifp = brcmf_ifcreate_kunit_init(test, &st);
+	struct brcmf_pub *drvr = ifp->drvr;
+	static const int targets[] = { 0, 2, 9, 10, 15 };
+	unsigned int t;
+	int i;
+
+	st.ver_query_err = -EOPNOTSUPP;
+	st.create_err[BRCMF_INTERFACE_CREATE_VER_1] = -EOPNOTSUPP;
+	st.create_err[BRCMF_INTERFACE_CREATE_VER_2] = -EOPNOTSUPP;
+
+	for (t = 0; t < ARRAY_SIZE(targets); t++) {
+		int idx = targets[t];
+		char expected[16];
+		size_t expected_len;
+
+		for (i = 0; i < BRCMF_MAX_IFS; i++)
+			drvr->iflist[i] = (i < idx) ? ifp : NULL;
+		drvr->iflist[1] = NULL;
+
+		st.set_calls = 0;
+		memset(&st.last_mbss, 0, sizeof(st.last_mbss));
+
+		KUNIT_EXPECT_EQ(test, brcmf_cfg80211_request_ap_if(ifp), 0);
+		KUNIT_ASSERT_EQ(test, st.set_calls, 1U);
+
+		expected_len = scnprintf(expected, sizeof(expected), "ssid%d", idx);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(st.last_mbss.bsscfgidx), (u32)idx);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(st.last_mbss.SSID_len),
+				(u32)expected_len);
+		KUNIT_EXPECT_MEMEQ(test, st.last_mbss.SSID, expected, expected_len + 1);
+	}
+
+	/* All non-P2P slots occupied -> -ENOMEM without sending bsscfg:ssid. */
+	for (i = 0; i < BRCMF_MAX_IFS; i++)
+		drvr->iflist[i] = ifp;
+	drvr->iflist[1] = NULL;
+	st.set_calls = 0;
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_request_ap_if(ifp), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, st.set_calls, 0U);
+}
+
+static struct kunit_case brcmf_ifcreate_kunit_cases[] = {
+	KUNIT_CASE(brcmf_ifcreate_fallback_arg_order_test),
+	KUNIT_CASE(brcmf_ifcreate_v1_iftype_validation_test),
+	KUNIT_CASE(brcmf_ifcreate_v3_awdl_bssid_test),
+	KUNIT_CASE(brcmf_ifcreate_ap_mbss_ssid_len_test),
+	{}
+};
+
+static struct kunit_suite brcmf_ifcreate_kunit_suite = {
+	.name = "brcmfmac-interface-create",
+	.test_cases = brcmf_ifcreate_kunit_cases,
+};
+
+kunit_test_suite(brcmf_ifcreate_kunit_suite);
+#endif /* IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && !MODULE */

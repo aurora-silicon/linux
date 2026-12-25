@@ -1294,6 +1294,34 @@ static int apple_s5l_serial_startup(struct uart_port *port)
 	return ret;
 }
 
+static inline bool s3c24xx_port_configured(u32 ucon)
+{
+	/* consider the serial port configured if the tx/rx mode set */
+	return (ucon & 0xf) != 0;
+}
+
+/* s3c24xx_serial_resetport
+ *
+ * reset the fifos and other the settings.
+ */
+
+static void s3c24xx_serial_resetport(struct uart_port *port,
+				     const struct s3c2410_uartcfg *cfg)
+{
+	const struct s3c24xx_uart_info *info = s3c24xx_port_to_info(port);
+	u32 ucon = rd_regl(port, S3C2410_UCON);
+
+	ucon &= (info->clksel_mask | info->ucon_mask);
+	wr_regl(port, S3C2410_UCON, ucon | cfg->ucon);
+
+	/* reset both fifos */
+	wr_regl(port, S3C2410_UFCON, cfg->ufcon | S3C2410_UFCON_RESETBOTH);
+	wr_regl(port, S3C2410_UFCON, cfg->ufcon);
+
+	/* some delay is required after fifo reset */
+	udelay(1);
+}
+
 static int __maybe_unused s3c24xx_serial_runtime_suspend(struct device *dev)
 {
 	struct uart_port *port = dev_get_drvdata(dev);
@@ -1308,19 +1336,45 @@ static int __maybe_unused s3c24xx_serial_runtime_suspend(struct device *dev)
 
 	clk_disable_unprepare(ourport->clk);
 	return 0;
-};
+}
 
 static int __maybe_unused s3c24xx_serial_runtime_resume(struct device *dev)
 {
 	struct uart_port *port = dev_get_drvdata(dev);
 	struct s3c24xx_uart_port *ourport = to_ourport(port);
+	unsigned long flags;
+	int ret;
 
-	clk_prepare_enable(ourport->clk);
+	ret = clk_prepare_enable(ourport->clk);
+	if (ret)
+		return ret;
 
-	if (!IS_ERR(ourport->baudclk))
-		clk_prepare_enable(ourport->baudclk);
+	if (!IS_ERR(ourport->baudclk)) {
+		ret = clk_prepare_enable(ourport->baudclk);
+		if (ret) {
+			clk_disable_unprepare(ourport->clk);
+			return ret;
+		}
+	}
+
+	/*
+	 * Powering off the UART domain across runtime suspend or a skipped
+	 * system sleep (for example on Apple S5L UARTs) loses UCON/UFCON
+	 * register state. Restore port defaults before startup(), while
+	 * leaving an already-configured console port untouched.
+	 */
+	uart_port_lock_irqsave(port, &flags);
+	if (!uart_console(port) ||
+	    !s3c24xx_port_configured(rd_regl(port, S3C2410_UCON))) {
+		if (ourport->info->type == TYPE_APPLE_S5L)
+			wr_regl(port, S3C2410_UTRSTAT,
+				APPLE_S5L_UTRSTAT_ALL_FLAGS);
+		s3c24xx_serial_resetport(port, s3c24xx_port_to_cfg(port));
+	}
+	uart_port_unlock_irqrestore(port, flags);
+
 	return 0;
-};
+}
 
 static void s3c24xx_serial_pm(struct uart_port *port, unsigned int level,
 			      unsigned int old)
@@ -1766,28 +1820,6 @@ static void s3c24xx_serial_init_port_default(int index)
 	port->fifosize = 16;
 	port->flags = UPF_BOOT_AUTOCONF;
 	port->line = index;
-}
-
-/* s3c24xx_serial_resetport
- *
- * reset the fifos and other the settings.
- */
-
-static void s3c24xx_serial_resetport(struct uart_port *port,
-				     const struct s3c2410_uartcfg *cfg)
-{
-	const struct s3c24xx_uart_info *info = s3c24xx_port_to_info(port);
-	u32 ucon = rd_regl(port, S3C2410_UCON);
-
-	ucon &= (info->clksel_mask | info->ucon_mask);
-	wr_regl(port, S3C2410_UCON, ucon | cfg->ucon);
-
-	/* reset both fifos */
-	wr_regl(port, S3C2410_UFCON, cfg->ufcon | S3C2410_UFCON_RESETBOTH);
-	wr_regl(port, S3C2410_UFCON, cfg->ufcon);
-
-	/* some delay is required after fifo reset */
-	udelay(1);
 }
 
 static int s3c24xx_serial_enable_baudclk(struct s3c24xx_uart_port *ourport)
@@ -2278,13 +2310,6 @@ s3c24xx_serial_console_txrdy(struct uart_port *port, u32 ufcon)
 
 	utrstat = rd_regl(port, S3C2410_UTRSTAT);
 	return utrstat & S3C2410_UTRSTAT_TXE;
-}
-
-static bool
-s3c24xx_port_configured(u32 ucon)
-{
-	/* consider the serial port configured if the tx/rx mode set */
-	return (ucon & 0xf) != 0;
 }
 
 #ifdef CONFIG_CONSOLE_POLL

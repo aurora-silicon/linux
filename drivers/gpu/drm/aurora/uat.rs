@@ -347,6 +347,119 @@ pub(crate) const CONST_SCRATCH: usize = 1;
 /// unmapping a range again allocates, zeroes and cleans no table.
 const SPARE_TABLES: usize = 32;
 
+/// Page-table resources a batch needs to allocate before entering a lock-held update.
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub(crate) struct PtAllocNeed {
+    pub(crate) pages: usize,
+    pub(crate) l2_indices: usize,
+    pub(crate) freed_pt: usize,
+}
+
+type L2Index = (KVec<*mut u64>, KVec<u16>);
+
+/// Preallocated page-table pages, L2 index vectors, and `freed_pt` capacity prepared outside
+/// `Vm::inner` so `GFP_KERNEL`/`GFP_KERNEL_ACCOUNT` allocations and initial zero-page cache
+/// cleans never run while holding the VM lock.
+pub(crate) struct PtPrealloc {
+    dev: *mut bindings::device,
+    accounted: bool,
+    clean_tables: bool,
+    pages: KVec<(*mut u8, u64)>,
+    l2_indices: KVec<L2Index>,
+    pub(crate) freed_pt: KVec<(*mut u8, u64)>,
+}
+
+impl PtPrealloc {
+    pub(crate) fn new(dev: *mut bindings::device, accounted: bool, clean_tables: bool) -> Self {
+        Self {
+            dev,
+            accounted,
+            clean_tables,
+            pages: KVec::new(),
+            l2_indices: KVec::new(),
+            freed_pt: KVec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pages_len(&self) -> usize {
+        self.pages.len()
+    }
+
+    #[inline]
+    pub(crate) fn l2_indices_len(&self) -> usize {
+        self.l2_indices.len()
+    }
+
+    #[inline]
+    pub(crate) fn freed_pt_capacity(&self) -> usize {
+        self.freed_pt.capacity()
+    }
+
+    /// Top up this preallocation pool outside the VM lock to cover `need`.
+    pub(crate) fn reserve(&mut self, need: PtAllocNeed) -> Result {
+        let gfp = if self.accounted {
+            GFP_KERNEL_ACCOUNT
+        } else {
+            GFP_KERNEL
+        };
+        if self.pages.len() < need.pages {
+            self.pages.reserve(need.pages - self.pages.len(), gfp)?;
+            while self.pages.len() < need.pages {
+                if shim::cond_resched_or_fatal() {
+                    return Err(EINTR);
+                }
+                let (cpu, dma) = if self.accounted {
+                    shim::pt_alloc(self.dev).ok_or(ENOMEM)?
+                } else {
+                    shim::dma_alloc(self.dev, PAGE_SIZE).ok_or(ENOMEM)?
+                };
+                if self.clean_tables {
+                    shim::clean_range(cpu, PAGE_SIZE);
+                }
+                if let Err(PushError((cpu, dma))) = self.pages.push_within_capacity((cpu, dma)) {
+                    shim::dma_free(self.dev, PAGE_SIZE, cpu, dma);
+                    return Err(ENOMEM);
+                }
+            }
+        }
+        if self.l2_indices.len() < need.l2_indices {
+            self.l2_indices
+                .reserve(need.l2_indices - self.l2_indices.len(), gfp)?;
+            while self.l2_indices.len() < need.l2_indices {
+                if shim::cond_resched_or_fatal() {
+                    return Err(EINTR);
+                }
+                let mut l3_cpu = KVec::new();
+                let mut l3_mapped = KVec::new();
+                l3_cpu.resize(PT_ENTRIES, core::ptr::null_mut(), gfp)?;
+                l3_mapped.resize(PT_ENTRIES, 0, gfp)?;
+                let _ = self.l2_indices.push_within_capacity((l3_cpu, l3_mapped));
+            }
+        }
+        if self.freed_pt.capacity() < need.freed_pt {
+            self.freed_pt
+                .reserve(need.freed_pt - self.freed_pt.len(), gfp)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PtPrealloc {
+    fn drop(&mut self) {
+        while let Some((cpu, dma)) = self.pages.pop() {
+            if !cpu.is_null() {
+                shim::dma_free(self.dev, PAGE_SIZE, cpu, dma);
+            }
+        }
+    }
+}
+
+enum PtSource<'a> {
+    Alloc,
+    Prealloc(&'a mut PtPrealloc),
+}
+
 // SAFETY: `PgTable` is always accessed exclusively under its owning VM or kernel-PT mutex.
 unsafe impl Send for PgTable {}
 
@@ -518,8 +631,12 @@ impl PgTable {
     }
 
     /// A table page whose every entry is `pte`, written back to memory.
-    fn alloc_filled_pt_page(&mut self, pte: u64) -> Result<(*mut u8, u64)> {
-        let (cpu, dma) = self.alloc_pt_page()?;
+    fn alloc_filled_pt_page_with(
+        &mut self,
+        pte: u64,
+        src: &mut PtSource<'_>,
+    ) -> Result<(*mut u8, u64)> {
+        let (cpu, dma) = self.alloc_pt_page_with(src)?;
         let tbl = cpu.cast::<u64>();
         for j in 0..PT_ENTRIES {
             // SAFETY: `j < PT_ENTRIES` and `tbl` is a valid L3 page.
@@ -529,24 +646,55 @@ impl PgTable {
         Ok((cpu, dma))
     }
 
-    /// A zeroed table page, written back to memory: a spare one, or a new one.
-    fn alloc_pt_page(&mut self) -> Result<(*mut u8, u64)> {
+    /// A zeroed table page, written back to memory: a spare one, a preallocated one, or a new one.
+    fn alloc_pt_page_with(&mut self, src: &mut PtSource<'_>) -> Result<(*mut u8, u64)> {
         let pair = match self.spare.pop() {
             Some(pair) => pair,
-            None => {
-                let (cpu, dma) = if self.accounted {
-                    shim::pt_alloc(self.dev).ok_or(ENOMEM)?
-                } else {
-                    shim::dma_alloc(self.dev, PAGE_SIZE).ok_or(ENOMEM)?
-                };
-                if self.clean_tables {
-                    shim::clean_range(cpu, PAGE_SIZE);
+            None => match src {
+                PtSource::Prealloc(pre) => pre.pages.pop().ok_or(ENOMEM)?,
+                PtSource::Alloc => {
+                    let (cpu, dma) = if self.accounted {
+                        shim::pt_alloc(self.dev).ok_or(ENOMEM)?
+                    } else {
+                        shim::dma_alloc(self.dev, PAGE_SIZE).ok_or(ENOMEM)?
+                    };
+                    if self.clean_tables {
+                        shim::clean_range(cpu, PAGE_SIZE);
+                    }
+                    (cpu, dma)
                 }
-                (cpu, dma)
-            }
+            },
         };
         self.pt_pages += 1;
         Ok(pair)
+    }
+
+    /// Absorb leftover clean preallocated pages into `spare` up to `SPARE_TABLES`. Never allocates.
+    pub(crate) fn absorb_prealloc_spare(&mut self, prealloc: &mut PtPrealloc) {
+        if !self.accounted {
+            return;
+        }
+        while self.spare.len() < SPARE_TABLES {
+            let Some(pair) = prealloc.pages.pop() else {
+                break;
+            };
+            if let Err(PushError(pair)) = self.spare.push_within_capacity(pair) {
+                let _ = prealloc.pages.push_within_capacity(pair);
+                break;
+            }
+        }
+    }
+
+    /// Attach a pre-reserved empty `freed_pt` buffer if it has more capacity than `self.freed_pt`.
+    pub(crate) fn attach_freed_pt_buf(&mut self, buf: &mut KVec<(*mut u8, u64)>) {
+        if self.freed_pt.is_empty() && buf.is_empty() && buf.capacity() > self.freed_pt.capacity() {
+            core::mem::swap(&mut self.freed_pt, buf);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn freed_pt_capacity(&self) -> usize {
+        self.freed_pt.capacity()
     }
 
     /// Keep emptied tables from `freed` (`take_freed_pt`) for reuse, once the caller invalidated
@@ -576,6 +724,12 @@ impl PgTable {
         self.spare.len()
     }
 
+    /// Pop one cached spare page-table page so the caller can `dma_free` it outside the VM lock.
+    #[inline]
+    pub(crate) fn pop_spare(&mut self) -> Option<(*mut u8, u64)> {
+        self.spare.pop()
+    }
+
     /// Free all cached spare page-table pages back to the allocator while keeping the
     /// preallocated `spare` vector capacity so subsequent `keep_spare()` calls never allocate.
     /// Every spare page was already unlinked and TLB-invalidated before entering `spare`.
@@ -603,13 +757,20 @@ impl PgTable {
 
     /// The per-L2 index of its L3 tables (CPU pointers and mapped-entry counts).
     /// L3 DMA addresses are read directly from the hardware L2 page table (`L2Entry::l3_dma`).
-    fn alloc_l3_index(&self) -> Result<(KVec<*mut u64>, KVec<u16>)> {
+    fn alloc_l3_index(&self) -> Result<L2Index> {
         let gfp = self.gfp();
         let mut l3_cpu = KVec::new();
         let mut l3_mapped = KVec::new();
         l3_cpu.resize(PT_ENTRIES, core::ptr::null_mut(), gfp)?;
         l3_mapped.resize(PT_ENTRIES, 0, gfp)?;
         Ok((l3_cpu, l3_mapped))
+    }
+
+    fn alloc_l3_index_with(&self, src: &mut PtSource<'_>) -> Result<L2Index> {
+        match src {
+            PtSource::Prealloc(pre) => pre.l2_indices.pop().ok_or(ENOMEM),
+            PtSource::Alloc => self.alloc_l3_index(),
+        }
     }
 
     /// Take deferred empty page-table pages (L3 and L2) to free strictly AFTER TLBI completes.
@@ -682,7 +843,7 @@ impl PgTable {
         Ok(())
     }
 
-    fn ensure_l2(&mut self, idx: usize, pinned: bool) -> Result<u64> {
+    fn ensure_l2_with(&mut self, idx: usize, pinned: bool, src: &mut PtSource<'_>) -> Result<u64> {
         if idx >= self.l1_count {
             return Err(EINVAL);
         }
@@ -692,8 +853,8 @@ impl PgTable {
             }
             return Ok(e.dma);
         }
-        let (l3_cpu, l3_mapped) = self.alloc_l3_index()?;
-        let (cpu, dma) = self.alloc_pt_page()?;
+        let (l3_cpu, l3_mapped) = self.alloc_l3_index_with(src)?;
+        let (cpu, dma) = self.alloc_pt_page_with(src)?;
         let pte = (dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
         // SAFETY: `idx < self.l1_count` and `l1_cpu` is a valid L1 table.
         unsafe { core::ptr::write_volatile(self.l1_cpu.add(idx), pte) };
@@ -714,10 +875,16 @@ impl PgTable {
     }
 
     pub(crate) fn prealloc_l2(&mut self, idx: usize) -> Result<u64> {
-        self.ensure_l2(idx, true)
+        self.ensure_l2_with(idx, true, &mut PtSource::Alloc)
     }
 
-    fn get_l3(&mut self, l1: usize, l2_idx: usize, create: bool) -> Result<*mut u64> {
+    fn get_l3_with(
+        &mut self,
+        l1: usize,
+        l2_idx: usize,
+        create: bool,
+        src: &mut PtSource<'_>,
+    ) -> Result<*mut u64> {
         if l1 >= self.l1_count || l2_idx >= PT_ENTRIES {
             return Err(EINVAL);
         }
@@ -725,7 +892,7 @@ impl PgTable {
             if !create {
                 return Ok(core::ptr::null_mut());
             }
-            self.ensure_l2(l1, false)?;
+            self.ensure_l2_with(l1, false, src)?;
         }
         let entry = self.l2[l1].as_ref().ok_or(ENOMEM)?;
         if entry.l3_cpu[l2_idx].is_null() {
@@ -740,8 +907,8 @@ impl PgTable {
                 entry.l3_dma(l2_idx),
             );
             let (cpu, dma) = match shared {
-                Some(c) => self.alloc_filled_pt_page(c.pte)?,
-                None => self.alloc_pt_page()?,
+                Some(c) => self.alloc_filled_pt_page_with(c.pte, src)?,
+                None => self.alloc_pt_page_with(src)?,
             };
             let entry = self.l2[l1].as_mut().ok_or(ENOMEM)?;
             let pte = (dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
@@ -764,17 +931,171 @@ impl PgTable {
         Ok(self.l2[l1].as_ref().ok_or(ENOMEM)?.l3_cpu[l2_idx])
     }
 
+    /// Count an upper bound on the L2 indices and page-table pages `prepare_slots` will consume
+    /// for `[va, va + size)` without allocating or modifying page tables.
+    pub(crate) fn inspect_prepare(
+        &self,
+        va: u64,
+        size: u64,
+        whole: bool,
+        seen_l1: &mut u64,
+        need: &mut PtAllocNeed,
+    ) -> Result {
+        let mask = (PAGE_SIZE as u64) - 1;
+        let end = va.checked_add(size).ok_or(EINVAL)?;
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
+            return Err(EINVAL);
+        }
+        let slot = 1u64 << L2_SHIFT;
+        let mut cur = va;
+        while cur < end {
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let start = cur & !(slot - 1);
+            let l2_missing = self.l2[l1].is_none();
+            if l2_missing && (*seen_l1 & (1u64 << l1)) == 0 {
+                *seen_l1 |= 1u64 << l1;
+                need.l2_indices = need.l2_indices.saturating_add(1);
+                need.pages = need.pages.saturating_add(1);
+            }
+            if whole || start < va || end - start < slot {
+                let l3_missing =
+                    l2_missing || self.l2[l1].as_ref().is_some_and(|e| e.l3_cpu[l2].is_null());
+                if l3_missing {
+                    need.pages = need.pages.saturating_add(1);
+                }
+            }
+            let Some(next) = start.checked_add(slot) else {
+                break;
+            };
+            cur = next;
+        }
+        Ok(())
+    }
+
+    /// Count an upper bound on allocations `prepare_const` will consume without allocating.
+    pub(crate) fn inspect_prepare_const(
+        &self,
+        va: u64,
+        size: u64,
+        kind: usize,
+        pte: u64,
+        seen_l1: &mut u64,
+        seen_const: &mut [bool; 2],
+        need: &mut PtAllocNeed,
+    ) -> Result {
+        if (pte & PTE_VALID) == 0 {
+            return Err(EINVAL);
+        }
+        let pte = self.store_pte(pte);
+        match self.const_l3.get(kind).ok_or(EINVAL)? {
+            Some(c) if c.pte != pte => return Err(EINVAL),
+            Some(_) => {}
+            None => {
+                if !seen_const[kind] {
+                    seen_const[kind] = true;
+                    need.pages = need.pages.saturating_add(1);
+                }
+            }
+        }
+        self.inspect_prepare(va, size, false, seen_l1, need)
+    }
+
+    /// Count an upper bound on allocations `prepare_clear` will consume without allocating.
+    pub(crate) fn inspect_prepare_clear(
+        &self,
+        va: u64,
+        size: u64,
+        own_empty: bool,
+        seen_l1: &mut u64,
+        need: &mut PtAllocNeed,
+    ) -> Result {
+        let mask = (PAGE_SIZE as u64) - 1;
+        let end = va.checked_add(size).ok_or(EINVAL)?;
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
+            return Err(EINVAL);
+        }
+        let slot = 1u64 << L2_SHIFT;
+        let first = va & !(slot - 1);
+        let last = (end - 1) & !(slot - 1);
+        let count = if last == first { 1 } else { 2 };
+        for start in [first, last].into_iter().take(count) {
+            if start >= va && end - start >= slot {
+                continue;
+            }
+            let l1 = ((start >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((start >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let (l2_missing, needs) = match self.l2[l1].as_ref() {
+                None => (true, own_empty),
+                Some(e) => (
+                    false,
+                    e.l3_cpu[l2].is_null()
+                        && (own_empty
+                            || Self::const_of(&self.const_l3, e.l3_cpu[l2], e.l3_dma(l2))
+                                .is_some()),
+                ),
+            };
+            if needs {
+                if l2_missing && (*seen_l1 & (1u64 << l1)) == 0 {
+                    *seen_l1 |= 1u64 << l1;
+                    need.l2_indices = need.l2_indices.saturating_add(1);
+                    need.pages = need.pages.saturating_add(1);
+                }
+                need.pages = need.pages.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Count an upper bound on existing owned L3/L2 tables `reclaim_empty(va, size)` could unlink.
+    pub(crate) fn inspect_reclaim(&self, va: u64, size: u64, need: &mut PtAllocNeed) {
+        let Some(end) = va.checked_add(size) else {
+            return;
+        };
+        let mut cur = va;
+        while cur < end {
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l1_end = end.min((cur | ((1u64 << L1_SHIFT) - 1)).saturating_add(1));
+            let Some(entry) = self.l2[l1].as_ref() else {
+                cur = l1_end;
+                continue;
+            };
+            while cur < l1_end {
+                let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+                cur = (cur | ((1u64 << L2_SHIFT) - 1)).saturating_add(1);
+                if !entry.l3_cpu[l2].is_null() {
+                    need.freed_pt = need.freed_pt.saturating_add(1);
+                }
+            }
+            if !entry.borrowed && !entry.pinned {
+                need.freed_pt = need.freed_pt.saturating_add(1);
+            }
+            cur = l1_end;
+        }
+    }
+
     /// Allocate every L2/L3 table `[va, va + size)` needs, so that a following `write_user`
     /// over that range cannot fail. Stops with `EINTR` when a fatal signal is pending. Writes
     /// no leaf entry: on error, tables allocated so far stay linked and empty until
     /// `reclaim_empty` frees them.
     pub(crate) fn prepare(&mut self, va: u64, size: u64) -> Result {
-        self.prepare_slots(va, size, true)
+        self.prepare_slots_with(va, size, true, &mut PtSource::Alloc)
+    }
+
+    /// Zero-allocation [`Self::prepare`] drawing pages and L2 indices from `spare` / `prealloc`.
+    pub(crate) fn prepare_from(&mut self, va: u64, size: u64, prealloc: &mut PtPrealloc) -> Result {
+        self.prepare_slots_with(va, size, true, &mut PtSource::Prealloc(prealloc))
     }
 
     /// `prepare`, giving the 32 MiB slots `[va, va + size)` covers whole an L3 table only with
     /// `whole`.
-    fn prepare_slots(&mut self, va: u64, size: u64, whole: bool) -> Result {
+    fn prepare_slots_with(
+        &mut self,
+        va: u64,
+        size: u64,
+        whole: bool,
+        src: &mut PtSource<'_>,
+    ) -> Result {
         let mask = (PAGE_SIZE as u64) - 1;
         let end = va.checked_add(size).ok_or(EINVAL)?;
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
@@ -790,11 +1111,14 @@ impl PgTable {
             let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
             let start = cur & !(slot - 1);
             if whole || start < va || end - start < slot {
-                self.get_l3(l1, l2, true)?;
+                self.get_l3_with(l1, l2, true, src)?;
             } else {
-                self.ensure_l2(l1, false)?;
+                self.ensure_l2_with(l1, false, src)?;
             }
-            cur = start + slot;
+            let Some(next) = start.checked_add(slot) else {
+                break;
+            };
+            cur = next;
         }
         Ok(())
     }
@@ -811,7 +1135,31 @@ impl PgTable {
     /// `prepare` for a `MAP_ZERO` or `MAP_SCRATCH` op, whose every leaf is `pte` (`write_const`):
     /// constant table `kind` (made and filled on first use), the L2 tables of the range, and an
     /// L3 table of its own for each slot the range covers only in part. A whole slot needs none.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn prepare_const(&mut self, va: u64, size: u64, kind: usize, pte: u64) -> Result {
+        self.prepare_const_with(va, size, kind, pte, &mut PtSource::Alloc)
+    }
+
+    /// Zero-allocation [`Self::prepare_const`] backed by `prealloc`.
+    pub(crate) fn prepare_const_from(
+        &mut self,
+        va: u64,
+        size: u64,
+        kind: usize,
+        pte: u64,
+        prealloc: &mut PtPrealloc,
+    ) -> Result {
+        self.prepare_const_with(va, size, kind, pte, &mut PtSource::Prealloc(prealloc))
+    }
+
+    fn prepare_const_with(
+        &mut self,
+        va: u64,
+        size: u64,
+        kind: usize,
+        pte: u64,
+        src: &mut PtSource<'_>,
+    ) -> Result {
         if (pte & PTE_VALID) == 0 {
             return Err(EINVAL);
         }
@@ -821,19 +1169,41 @@ impl PgTable {
             Some(c) if c.pte != pte => return Err(EINVAL),
             Some(_) => {}
             None => {
-                let (cpu, dma) = self.alloc_filled_pt_page(pte)?;
+                let (cpu, dma) = self.alloc_filled_pt_page_with(pte, src)?;
                 let cpu = cpu.cast::<u64>();
                 self.const_l3[kind] = Some(ConstL3 { cpu, dma, pte });
             }
         }
-        self.prepare_slots(va, size, false)
+        self.prepare_slots_with(va, size, false, src)
     }
 
     /// Before a `VM_BIND` batch clears `[va, va + size)` (`clear_range`, which clears part of a
     /// slot only in a table of the slot's own): each slot the range covers only in part gets a
     /// table of its own if it links a constant table, or, with `own_empty`, if it has none (an
     /// earlier op of the batch may link one there). At most two slots; whole ones need nothing.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn prepare_clear(&mut self, va: u64, size: u64, own_empty: bool) -> Result {
+        self.prepare_clear_with(va, size, own_empty, &mut PtSource::Alloc)
+    }
+
+    /// Zero-allocation [`Self::prepare_clear`] backed by `prealloc`.
+    pub(crate) fn prepare_clear_from(
+        &mut self,
+        va: u64,
+        size: u64,
+        own_empty: bool,
+        prealloc: &mut PtPrealloc,
+    ) -> Result {
+        self.prepare_clear_with(va, size, own_empty, &mut PtSource::Prealloc(prealloc))
+    }
+
+    fn prepare_clear_with(
+        &mut self,
+        va: u64,
+        size: u64,
+        own_empty: bool,
+        src: &mut PtSource<'_>,
+    ) -> Result {
         let mask = (PAGE_SIZE as u64) - 1;
         let end = va.checked_add(size).ok_or(EINVAL)?;
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
@@ -854,11 +1224,12 @@ impl PgTable {
                 Some(e) => {
                     e.l3_cpu[l2].is_null()
                         && (own_empty
-                            || Self::const_of(&self.const_l3, e.l3_cpu[l2], e.l3_dma(l2)).is_some())
+                            || Self::const_of(&self.const_l3, e.l3_cpu[l2], e.l3_dma(l2))
+                                .is_some())
                 }
             };
             if needs {
-                self.get_l3(l1, l2, true)?;
+                self.get_l3_with(l1, l2, true, src)?;
             }
         }
         Ok(())
@@ -1226,6 +1597,31 @@ impl PgTable {
     /// tables left empty are queued on `freed_pt`.
     pub(crate) fn map_fw_pages(&mut self, va: u64, pages: &[u64], attrs: u64) -> Result {
         self.map_fw_pages_with(va, pages, |_| attrs)
+    }
+
+    /// Zero-allocation [`Self::map_fw_pages`] drawing all page tables from `spare` / `prealloc`.
+    pub(crate) fn map_fw_pages_from(
+        &mut self,
+        va: u64,
+        pages: &[u64],
+        attrs: u64,
+        prealloc: &mut PtPrealloc,
+    ) -> Result {
+        let mask = (PAGE_SIZE as u64) - 1;
+        if pages.is_empty() || (va & mask) != 0 {
+            return Err(EINVAL);
+        }
+        let size = (pages.len() as u64)
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(EINVAL)?;
+        if let Err(e) = self.prepare_from(va, size, prealloc) {
+            let _ = self.reclaim_empty_noalloc(va, size);
+            return Err(e);
+        }
+        let attrs = self.store_pte(attrs);
+        self.write_leaves(va, size, None, false, |i| encode_fw_pte(pages[i], attrs));
+        shim::dsb_sy();
+        Ok(())
     }
 
     /// Map page list `pages` at `va` with per-page attributes from `attr_for(page_index)`.
@@ -1723,6 +2119,15 @@ impl PgTable {
     /// ASID so no intermediate walk-cache entry can still reference the freed L2 page. A table
     /// stays linked if `freed_pt` cannot grow.
     pub(crate) fn reclaim_empty(&mut self, va: u64, size: u64) -> bool {
+        self.reclaim_empty_inner(va, size, true)
+    }
+
+    /// Zero-allocation [`Self::reclaim_empty`], pushing only into pre-reserved `freed_pt` capacity.
+    pub(crate) fn reclaim_empty_noalloc(&mut self, va: u64, size: u64) -> bool {
+        self.reclaim_empty_inner(va, size, false)
+    }
+
+    fn reclaim_empty_inner(&mut self, va: u64, size: u64, allow_alloc: bool) -> bool {
         let Some(end) = va.checked_add(size) else {
             return false;
         };
@@ -1744,7 +2149,16 @@ impl PgTable {
                     continue;
                 }
                 let l3_dma = entry.l3_dma(l2);
-                if self.freed_pt.push((tbl.cast::<u8>(), l3_dma), gfp).is_err() {
+                let pushed = if self.freed_pt.len() < self.freed_pt.capacity() {
+                    self.freed_pt
+                        .push_within_capacity((tbl.cast::<u8>(), l3_dma))
+                        .is_ok()
+                } else if allow_alloc {
+                    self.freed_pt.push((tbl.cast::<u8>(), l3_dma), gfp).is_ok()
+                } else {
+                    false
+                };
+                if !pushed {
                     continue;
                 }
                 // SAFETY: `l2 < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
@@ -1760,7 +2174,16 @@ impl PgTable {
             if !entry.borrowed && !entry.pinned && entry.active_l3 == 0 {
                 let l2_cpu = entry.cpu.cast::<u8>();
                 let l2_dma = entry.dma;
-                if self.freed_pt.push((l2_cpu, l2_dma), gfp).is_ok() {
+                let pushed = if self.freed_pt.len() < self.freed_pt.capacity() {
+                    self.freed_pt
+                        .push_within_capacity((l2_cpu, l2_dma))
+                        .is_ok()
+                } else if allow_alloc {
+                    self.freed_pt.push((l2_cpu, l2_dma), gfp).is_ok()
+                } else {
+                    false
+                };
+                if pushed {
                     // SAFETY: `l1 < self.l1_count` and `l1_cpu` is a valid L1 page.
                     unsafe { core::ptr::write_volatile(self.l1_cpu.add(l1), 0) };
                     if self.clean_tables {

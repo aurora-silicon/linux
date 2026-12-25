@@ -4485,8 +4485,8 @@ static void aurora_clpc_clear_busy(struct aurora_clpc_ctx *ctx, bool put_pmgr)
 {
 	lockdep_assert_held(&ctx->lock);
 	if (ctx->gpu) {
-		apple_clpc_gpu_clear_busy(ctx->gpu);
 		apple_clpc_gpu_set_active(ctx->gpu, false);
+		apple_clpc_gpu_clear_busy(ctx->gpu);
 	}
 	if (put_pmgr)
 		apple_pmgr_gpu_busy_put();
@@ -4903,8 +4903,8 @@ void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
 	aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0);
 	WRITE_ONCE(ctx->effort_ptr, NULL);
 	if (ctx->gpu) {
-		apple_clpc_gpu_clear_busy(ctx->gpu);
 		apple_clpc_gpu_set_active(ctx->gpu, false);
+		apple_clpc_gpu_clear_busy(ctx->gpu);
 		apple_clpc_gpu_put(ctx->gpu);
 	}
 	if (READ_ONCE(ctx->pmgr_busy)) {

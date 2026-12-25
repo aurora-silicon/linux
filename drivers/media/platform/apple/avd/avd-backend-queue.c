@@ -386,8 +386,10 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 	writel_relaxed(kick, d + D_KICK);
 	writel_relaxed(0, d + D_STATUS);
 	writel_relaxed(0, d + D_CTAG);
-	writel_relaxed(AVDQ_FLAG_SRAM | (q->vp_done && ctx->coded_fmt_desc->ops->vp_done ?
-				AVDQ_FLAG_VP_DONE : 0), d + D_FLAGS);
+	writel_relaxed(AVDQ_FLAG_SRAM |
+		       (q->vp_done && ctx->coded_fmt_desc->ops->vp_done &&
+			!f->skip_vp_done ? AVDQ_FLAG_VP_DONE : 0),
+		       d + D_FLAGS);
 	writel_relaxed(extra, d + D_PP_EXTRA);
 	writel_relaxed(extra ? cont : 0, d + D_PP_CONT);
 	writel_relaxed(0, d + D_RSVD0);
@@ -535,3 +537,45 @@ void avd_qfw_select(struct avd_dev *avd)
 		dev_info(avd->dev, "using %s transport (%u frames in flight)\n",
 			 avd->backend->name, avd->backend->max_inflight(avd));
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVD_KUNIT_TEST)
+int avd_qfw_kunit_submit_flags(struct avd_dev *avd, struct avd_frame *f,
+			       bool qfw_vp_done, u32 *flags_out)
+{
+	struct avd_qfw *q;
+	void *sram, *mbox;
+	int ret;
+
+	sram = kzalloc(0x10000, GFP_KERNEL);
+	mbox = kzalloc(0x100, GFP_KERNEL);
+	q = kzalloc_obj(*q, GFP_KERNEL);
+	if (!sram || !mbox || !q) {
+		kfree(q);
+		kfree(mbox);
+		kfree(sram);
+		return -ENOMEM;
+	}
+	q->sram = (__force void __iomem *)sram;
+	q->sram_size = 0x10000;
+	q->aperture = 0x01090000;
+	q->ring_off = 0;
+	q->ring_words = 0x1800;
+	q->fifo_slots = 15;
+	q->vp_done = qfw_vp_done;
+	q->usable = true;
+	writel(AVDQ_MBOX_STATUS_EMPTY, (__force void __iomem *)mbox + AVD_REG_MBOX0_STATUS);
+	avd->qfw = q;
+	avd->mbox = (__force void __iomem *)mbox;
+
+	ret = avd_qfw_submit(avd, f);
+	if (!ret && flags_out)
+		*flags_out = readl(avd_qfw_desc(q, f->idx) + D_FLAGS);
+
+	avd->qfw = NULL;
+	avd->mbox = NULL;
+	kfree(q);
+	kfree(mbox);
+	kfree(sram);
+	return ret;
+}
+#endif

@@ -872,6 +872,147 @@ static void avd_apple_complete_reply_skips_null_ctx(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, avd_apple_complete_reply(avd, &reply));
 }
 
+static void avd_test_qfw_configure_stream(struct avd_dev *avd, dma_addr_t addr,
+					  u8 fifo_idx, u32 vp_slot)
+{
+}
+
+static unsigned int avd_test_qfw_vp_done_calls;
+
+static void avd_test_qfw_vp_done_cb(struct avd_ctx *ctx,
+				    struct vb2_v4l2_buffer *dst)
+{
+	avd_test_qfw_vp_done_calls++;
+}
+
+static void avd_qfw_vp_done_flag_test(struct kunit *test)
+{
+	static const struct avd_coded_fmt_ops ops = {
+		.vp_done = avd_test_qfw_vp_done_cb,
+	};
+	static const struct avd_codec_frame_ops frame_ops = {};
+	static const struct avd_coded_fmt_desc desc = {
+		.ops = &ops,
+	};
+	static const struct avd_coded_fmt_desc frame_ops_desc = {
+		.frame_ops = &frame_ops,
+	};
+	static const struct avd_variant variant = {
+		.revision = 4,
+		.fifo_slots = 15,
+		.vp_slots = { 4, 4, 1, 3 },
+		.configure_stream = avd_test_qfw_configure_stream,
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_frame *f;
+	struct avd_buf *prog;
+	unsigned long lock_flags;
+	u32 *words;
+	u32 flags = 0;
+	unsigned int hold = 0;
+	unsigned int i;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	prog = kunit_kzalloc(test, sizeof(*prog), GFP_KERNEL);
+	words = kunit_kcalloc(test, 4, sizeof(*words), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, prog);
+	KUNIT_ASSERT_NOT_NULL(test, words);
+
+	spin_lock_init(&avd->queue_lock);
+	avd->variant = &variant;
+	avd->capabilities = BIT(AVD_CODEC_VP9) | BIT(AVD_CODEC_AV1);
+	ctx->dev = avd;
+	ctx->coded_fmt_desc = &desc;
+	prog->cpu = words;
+	prog->size = 4 * sizeof(*words);
+	f = &avd->frames[0];
+	f->idx = 0;
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(f, ctx, 1), 0);
+	f->prog = prog;
+	f->prog_words = 1;
+	f->fifo_iova = 0x200000000ULL;
+	f->cmd[0] = AVD_CODEC_VP9;
+
+	/* Single-frame solo submit omits AVDQ_FLAG_VP_DONE (BIT(1)). */
+	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 1, 1, &hold);
+	KUNIT_EXPECT_TRUE(test, f->skip_vp_done);
+	KUNIT_EXPECT_EQ(test, hold, 0U);
+	KUNIT_ASSERT_EQ(test, avd_qfw_kunit_submit_flags(avd, f, true, &flags), 0);
+	KUNIT_EXPECT_EQ(test, flags, (u32)BIT(0));
+
+	/*
+	 * Single-frame PP completion without AVDQ_VP_NOTIFY still runs ops->vp_done()
+	 * once before retirement, skips duplicate calls, and skips error completions.
+	 */
+	avd_test_qfw_vp_done_calls = 0;
+	f->state = AVD_FRAME_DONE;
+	f->vp_done = false;
+	f->vp_retired = false;
+	f->status = 0;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
+
+	f->state = AVD_FRAME_SUBMITTED;
+	f->vp_done = false;
+	f->vp_retired = false;
+	f->status = 0;
+	spin_lock_irqsave(&avd->queue_lock, lock_flags);
+	KUNIT_EXPECT_TRUE(test, avd_slot_complete(f, f->tag, -EIO));
+	spin_unlock_irqrestore(&avd->queue_lock, lock_flags);
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+
+	/* frame_ops codecs have no legacy ops->vp_done and must not dereference ops. */
+	ctx->coded_fmt_desc = &frame_ops_desc;
+	f->state = AVD_FRAME_DONE;
+	f->vp_done = false;
+	f->vp_retired = false;
+	f->status = 0;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+	ctx->coded_fmt_desc = &desc;
+
+	/* Pipelined 2-frame queued submit keeps AVDQ_FLAG_VP_DONE and arms hold. */
+	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 1, 2, &hold);
+	KUNIT_EXPECT_FALSE(test, f->skip_vp_done);
+	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
+	KUNIT_ASSERT_EQ(test, avd_qfw_kunit_submit_flags(avd, f, true, &flags), 0);
+	KUNIT_EXPECT_EQ(test, flags, (u32)(BIT(0) | BIT(1)));
+
+	/* Hold drains cleanly over AVD_VP_OVERLAP_HOLD solo frames before skipping again. */
+	for (i = 0; i < AVD_VP_OVERLAP_HOLD; i++)
+		KUNIT_EXPECT_FALSE(test, avd_slot_should_skip_vp_done(true, 1, 1, &hold));
+	KUNIT_EXPECT_EQ(test, hold, 0U);
+	KUNIT_EXPECT_TRUE(test, avd_slot_should_skip_vp_done(true, 1, 1, &hold));
+
+	/*
+	 * Contrasting 2-frame async pipeline: frame 2 arrives while frame 1 is in
+	 * flight; retire sees ready_src_bufs > 0 and arms hold so frame 2 enables
+	 * AVDQ_FLAG_VP_DONE and restores VP/PP overlap immediately.
+	 */
+	avd_slot_note_retire_queue(1, &hold);
+	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
+	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 1, 1, &hold);
+	KUNIT_EXPECT_FALSE(test, f->skip_vp_done);
+	KUNIT_ASSERT_EQ(test, avd_qfw_kunit_submit_flags(avd, f, true, &flags), 0);
+	KUNIT_EXPECT_EQ(test, flags, (u32)(BIT(0) | BIT(1)));
+
+	/* Multi-stream (inflight > 1) also keeps AVDQ_FLAG_VP_DONE armed. */
+	hold = 0;
+	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 2, 1, &hold);
+	KUNIT_EXPECT_FALSE(test, f->skip_vp_done);
+	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
 	KUNIT_CASE(avd_tag_wrap),
@@ -890,6 +1031,7 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_cleanup_serializes_retiring_frame),
 	KUNIT_CASE(avd_apple_submit_validates_fp),
 	KUNIT_CASE(avd_apple_complete_reply_skips_null_ctx),
+	KUNIT_CASE(avd_qfw_vp_done_flag_test),
 	{}
 };
 
