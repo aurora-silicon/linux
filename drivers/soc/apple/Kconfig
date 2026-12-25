@@ -163,6 +163,7 @@ config APPLE_MCC_KUNIT_TEST
 config APPLE_PMGR_MISC
 	tristate "Apple SoC PMGR miscellaneous support"
 	depends on PM
+	select APPLE_DISPLAY_OPS
 	select INTERCONNECT
 	help
 	  The PMGR block in Apple SoCs provides high-level power state
@@ -328,6 +329,23 @@ config APPLE_SART_KUNIT_TEST
 	  not whole pages and of the bootloader's entries, and what a
 	  firmware-driven sleep saves, restores and refuses. The tests touch
 	  no hardware.
+
+	  If unsure, say N.
+
+config APPLE_DISPLAY_OPS
+	tristate
+
+config APPLE_DISPLAY_OPS_KUNIT_TEST
+	bool "KUnit tests for the Apple display provider operations" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y
+	depends on APPLE_DISPLAY_OPS=y
+	default KUNIT_ALL_TESTS
+	help
+	  Test how the Apple display driver finds the operations of the
+	  display crossbar, the DP PHYs and the PMGR fabric control: without
+	  a provider, with one, and while a provider's module unloads during
+	  a call. Also check that the built-in providers registered. The
+	  tests touch no hardware.
 
 	  If unsure, say N.
 
