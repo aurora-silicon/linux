@@ -124,7 +124,7 @@ pub(crate) struct RenderLimits {
     /// write table (`DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS`, up to 16 ranges).
     pub(crate) compute_attachments: bool,
     /// Render packets count back to an exact render (`DRM_AURORA_FEAT_EXACT_RENDER_PRIOR`). The
-    /// kernel may wait for later renders too. From HAL300 on, one render pair takes 0 and 1 only.
+    /// kernel may wait for later renders too.
     pub(crate) render_prior: bool,
     /// The command set compute packets' `DRM_AURORA_SUB_RAY_QUERY` is checked for
     /// (`DRM_AURORA_FEAT_COMPUTE_RAY_QUERY`); [`rt::Tier::None`] refuses it.
@@ -193,7 +193,7 @@ impl RenderLimits {
             compute_flags,
             attachments: spec.has_flag(crate::chip::CHIP_F_RENDER_ATTACHMENTS),
             compute_attachments: spec.has_flag(crate::chip::CHIP_F_COMPUTE_MCACHE),
-            render_prior: spec.m5.is_none() || spec.render_pairs() > 1,
+            render_prior: true,
             ray: rt_tier(spec),
             render_ray: render_ray(spec),
             g18_compute_uscs: if spec.is_hal400() {
