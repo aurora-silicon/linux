@@ -406,6 +406,12 @@ struct apple_dart {
 	/* J613 MTP keeps issuing DMA in the boot loader identity domain. */
 	bool live_mtp;
 	bool live_mtp_sleep;
+	/*
+	 * Set by apple_dart_retain_reset_hold() when a PCIe host fails to restore
+	 * a powered-down port during unbind/unload: keeps the DART active and
+	 * intentionally refuses suspend with -EBUSY until the link recovers.
+	 */
+	bool port_reset_held;
 	/* Self-started live consumer (e.g., T8112 MTP) kept running across hibernation restore. */
 	bool hib_live_consumer;
 	bool hib_sink_parked;
