@@ -570,6 +570,19 @@ pub(crate) fn sksm_clpc_schedule(
     }
 }
 
+/// Steady-state deadline for the lockless SKSM/Tier-3 CLPC busy-share publish fast path.
+///
+/// Returns `0` (slow path required) unless `ClpcBusyShare::steady_until()` is active and
+/// the periodic service timer is armed so window close is guaranteed to run.
+#[inline]
+pub(crate) fn sksm_clpc_steady_until(steady: Option<u64>, armed: bool) -> u64 {
+    if armed {
+        steady.unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// Per-window Classic GPU busy-share tracker (0..=1000 permille) driving CLPC's
 /// GPU memory/fabric ladder on publication, periodic service, drain, and fail-stop.
 pub(crate) struct ClpcBusyShare {
