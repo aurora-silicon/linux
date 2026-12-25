@@ -121,7 +121,7 @@ static int centauri_request_firmware(struct device *dev,
 static int centauri_rom_boot(struct centauri *c)
 {
 	const struct firmware *fw;
-	const struct centauri_board *board = centauri_board();
+	const struct centauri_board *board = c->board;
 	struct device *dev = &c->pdev->dev;
 	const char *fw_name = NULL, *reason = NULL;
 	u32 stage;
@@ -268,7 +268,7 @@ static int centauri_recover(struct centauri *c)
 	c->boot_attempted = false;
 	c->image_response = 0;
 	c->link_ready = false;
-	ret = centauri_port_cycle(c->pdev, &reset_ret);
+	ret = centauri_port_cycle(c, &reset_ret);
 	if (ret) {
 		dev_err(dev, "recovery: reset port cycle failed: %d\n", ret);
 		return ret;
@@ -289,7 +289,7 @@ static int centauri_recover(struct centauri *c)
 		return ret;
 	}
 	c->link_ready = false;
-	ret = centauri_port_cycle(c->pdev, NULL);
+	ret = centauri_port_cycle(c, NULL);
 	if (ret) {
 		dev_err(dev, "recovery: boot port cycle failed: %d\n", ret);
 		return ret;
@@ -652,7 +652,7 @@ static int centauri_boot_step(struct centauri *c, u32 value)
 		ret = -EBUSY;
 	} else {
 		c->link_ready = false;
-		ret = centauri_port_cycle(c->pdev, NULL);
+		ret = centauri_port_cycle(c, NULL);
 		if (!ret) {
 			c->link_ready = true;
 			dev_info(&c->pdev->dev, "post-reset execution stage=%#x\n",
@@ -700,15 +700,15 @@ static bool centauri_stage_needs_warm_reset(u32 stage)
 }
 
 /*
- * The N1's bring-up is three debugfs writes unless it is driven automatically:
+ * The N1's bring-up is three steps, which debugfs can also run one by one:
  * ROM boot (load the FTAB image), a port cycle (stage 4 -> 1), then the IPC
  * start that enumerates functions 1 and 2 and registers the Wi-Fi netdev.
  * Run that sequence once from probe so the radio comes up without a
- * user-space helper. If the chip is already past ROM/boot stage (e.g. stage 2
- * after a module reload or a stopped firmware) and warm reset is available,
- * cycle back to ROM via centauri_recover() instead of failing with -EBUSY.
- * Failures leave the debugfs steps usable, as before, and the status file
- * keeps reporting the firmware state the Wi-Fi code reads.
+ * user-space helper or debugfs. If the chip is already past ROM/boot stage
+ * (e.g. stage 2 after a module reload or a stopped firmware) and warm reset
+ * is available, cycle back to ROM via centauri_recover() instead of failing
+ * with -EBUSY. With debugfs, a failure leaves its steps usable and its status
+ * file reports the firmware state the Wi-Fi code reads.
  */
 static void centauri_boot_worker(struct work_struct *work)
 {
@@ -765,7 +765,7 @@ static void centauri_boot_worker(struct work_struct *work)
 	stage = readl(c->bar + 0x8000);
 	if (stage != 1) {
 		c->link_ready = false;
-		ret = centauri_port_cycle(c->pdev, NULL);
+		ret = centauri_port_cycle(c, NULL);
 		if (ret) {
 			dev_err(dev, "autoboot: boot port cycle failed: %d\n", ret);
 			goto out;
@@ -842,7 +842,8 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	INIT_DELAYED_WORK(&c->recover_work, centauri_recover_worker);
 	INIT_DELAYED_WORK(&c->boot_work, centauri_boot_worker);
 	INIT_LIST_HEAD(&c->owner_node);
-	c->warm_reset = centauri_warm_reset_described(pdev);
+	c->board = centauri_board_lookup();
+	c->warm_reset = centauri_warm_reset_described(c);
 	c->stage_offset = id->driver_data;
 	ret = pcim_enable_device(pdev);
 	if (ret)

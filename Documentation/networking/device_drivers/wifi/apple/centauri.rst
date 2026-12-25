@@ -236,6 +236,9 @@ Firmware images are external board-specific FTAB binaries placed under
 ``j815-ftab.bin``, ``j873-ftab.bin``, ``j804-ftab.bin`` on T8142/T8152,
 or the firmware path named by device tree on T6050).
 
+Both control drivers start the firmware when they probe. Neither needs
+``CONFIG_DEBUG_FS``; the debugfs files named above exist only with it.
+
 Testing
 =======
 
