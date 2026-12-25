@@ -24,6 +24,7 @@ struct apple_epic_service_ops;
 struct device;
 struct device_node;
 struct gpio_desc;
+struct t8152_atc_port;
 struct t8152_display;
 struct t8152_hdmi;
 struct t8152_typec;
@@ -120,6 +121,28 @@ int t8152_atc_boot_link(struct device *dev);
 int t8152_atc_init(struct t8152_display *disp);
 bool t8152_atc_boot_sink_unknown(struct t8152_display *disp);
 bool t8152_atc_release(struct t8152_display *disp);
+int t8152_atc_port_boot_source(struct device_node *np);
+struct t8152_atc_port *t8152_atc_hdmi_init(struct t8152_display *disp,
+					   struct device_node *hdmi_np,
+					   struct device_node *port_np,
+					   bool adopt);
+u32 t8152_atc_port_dfp(const struct t8152_atc_port *port);
+void t8152_atc_port_reset(struct t8152_atc_port *port);
+int t8152_atc_port_activate(struct t8152_display *disp,
+			    struct t8152_atc_port *port);
+int t8152_atc_port_deactivate(struct t8152_display *disp,
+			      struct t8152_atc_port *port);
+int t8152_atc_port_set_link_rate(struct t8152_display *disp,
+				 struct t8152_atc_port *port, u32 rate);
+int t8152_atc_port_set_route(struct t8152_display *disp,
+			     struct t8152_atc_port *port, bool enable);
+int t8152_atc_port_set_drive(struct t8152_display *disp,
+			     struct t8152_atc_port *port,
+			     const struct t8152_drive_settings *settings,
+			     u32 count);
+int t8152_atc_port_read_edid(struct t8152_display *disp,
+			     struct t8152_atc_port *port, u8 *buf,
+			     size_t size);
 
 /* t8152_hdmi.c */
 struct device_node *t8152_hdmi_node(void);
