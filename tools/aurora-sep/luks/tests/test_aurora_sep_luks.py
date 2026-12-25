@@ -197,7 +197,7 @@ class Format(Case):
             with self.subTest(op=op, error=error):
                 self.inject(op, error)
                 out = self.format(want=status)
-                self.assertEqual("no Mac has shown" in out, op == "create")
+                self.assertEqual("Experimental:" in out, op == "create")
                 self.assertEqual(self.read("disk").count(0), 64 * MIB)
 
     def test_says_when_the_enclave_is_full(self):
@@ -208,7 +208,7 @@ class Format(Case):
         """xart_guard's refusal is the kernel's, and a new key is from no other Mac."""
         file = self.path("probe")
         for error, status, says in [(errno.ECANCELED, 1, "xart_guard, not the Secure Enclave"),
-                                    (errno.EPERM, 1, "needs root, and xart_guard=1"),
+                                    (errno.EPERM, 1, "needs root, and xart_guard must not block writes"),
                                     (errno.EKEYREJECTED, 4, "the Secure Enclave refused")]:
             for args in (["format", "--experimental", "--yes", "--key-file", self.path("pass"),
                           self.disk], ["probe", "create", file]):
@@ -353,7 +353,7 @@ class Format(Case):
         out = self.run_tool(*args, want=1, stdin=b"yes\n")
         self.assertIn("nothing changed", out)
         # Whoever is asked has been told.
-        self.assertLess(out.index("no Mac has shown"), out.index("Type YES"))
+        self.assertLess(out.index("Experimental:"), out.index("Type YES"))
         self.assertLess(out.index("only this Mac can open it"), out.index("Type YES"))
         self.assertEqual(self.calls(), ["info"])
         self.run_tool(*args, stdin=b"YES\n")
@@ -424,6 +424,14 @@ class Open(Case):
         os.unlink(os.path.join(self.mock, "uid"))
         self.assertIn("refused", self.open(want=4))
         self.assertEqual(self.maps(), [])
+
+    def test_guard_refusal_on_open(self):
+        self.inject("load", errno.ECANCELED)
+        self.assertIn("xart_guard, not the Secure Enclave", self.open(want=1))
+        self.assertEqual(self.maps(), [])
+        self.inject("verify", errno.ECANCELED)
+        out = self.run_tool("open", "--test", "--key-file", self.path("pass"), self.disk, want=1)
+        self.assertIn("xart_guard, not the Secure Enclave", out)
 
     def test_nothing_left_behind(self):
         for op, error in [("load", errno.EIO), ("load", errno.ENXIO), ("resume", errno.EINVAL)]:
