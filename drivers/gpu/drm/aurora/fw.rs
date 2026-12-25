@@ -14696,9 +14696,25 @@ impl Firmware {
                 }
                 return stopped;
             }
+            let flags = crate::sleep::policy_flags(self.spec);
+            if let Some(sram) = self.spec.sleep_sram {
+                if self.sgx_base.is_null() {
+                    return Err(ENODEV);
+                }
+                // As in drm/asahi, confirm ps_gfx is on before touching the SRAM window.
+                if flags & crate::sleep::SLEEP_F_COMMIT_SRAM != 0 {
+                    shim::sleep_sram_ready(self.raw_dev)?;
+                }
+                let snap = crate::sleep::SramSnapshot::save(self.sgx_size, sram, |off| {
+                    // SAFETY: SramSnapshot::save verified offset + save_len <= sgx_size.
+                    unsafe { shim::readq(self.sgx_base.add(off)) }
+                })?;
+                *self.stage_a_sram.lock() = Some(snap);
+            }
             let runtime = if self.spec.is_tier3() {
                 let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
                 if let Err(e) = rt.sleep_prepare(&self.crashed) {
+                    *self.stage_a_sram.lock() = None;
                     if !rt.healthy.load(Ordering::Acquire) {
                         self.fail_stop("Tier 3 sleep preparation lost device health");
                     }
@@ -14706,10 +14722,9 @@ impl Firmware {
                 }
                 Some(rt)
             } else { None };
-            let result = shim::sleep_commit_prepare(
-                self.raw_dev, crate::sleep::policy_flags(self.spec), peers, null, null,
-            );
+            let result = shim::sleep_commit_prepare(self.raw_dev, flags, peers, null, null);
             if result.is_err() {
+                *self.stage_a_sram.lock() = None;
                 if let Some(rt) = runtime {
                     if rt.sleep_complete(false, &self.crashed).is_err() {
                         self.fail_stop("Tier 3 sleep rollback failed");
@@ -15252,6 +15267,7 @@ impl Firmware {
             crate::sleep::CompleteAction::DeferDarkWake => {}
             crate::sleep::CompleteAction::ParkRefused => self.stage_a_park_refused(),
             crate::sleep::CompleteAction::AbortedBeforeStop => {
+                *self.stage_a_sram.lock() = None;
                 if self.spec.is_tier3() {
                     let rt = self.tier3.lock().clone();
                     let res = rt.ok_or(ENODEV).and_then(|r| r.sleep_complete(false, &self.crashed));
@@ -15268,6 +15284,7 @@ impl Firmware {
                 }
             }
             crate::sleep::CompleteAction::PinFailed { reason } => {
+                *self.stage_a_sram.lock() = None;
                 if let Some(dev) = self.dev() {
                     dev_err!(
                         dev, "Stage A S2R restart pinned closed ({}): keeping module pinned\n",
@@ -15380,18 +15397,18 @@ impl Firmware {
         // SAFETY: the bound device keeps this checked ASC mapping live.
         let cpu = unsafe { self.asc_base.add(regs::ASC_CPU_CONTROL) };
         self.pool.reset_cached_released();
-        if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
+        if let Some(sram) = self.spec.sleep_sram {
             shim::sleep_pmp_restore(self.raw_dev, false)?;
-            if let Some(sram) = self.spec.sleep_sram {
-                if self.sgx_base.is_null() {
-                    return Err(ENODEV);
-                }
-                let snap = self.stage_a_sram.lock().take().ok_or(ENODATA)?;
-                snap.restore(self.sgx_size, sram, |off, val| {
-                    // SAFETY: SramSnapshot::restore verified offset + save_len <= sgx_size.
-                    unsafe { shim::writeq(val, self.sgx_base.add(off)) }
-                })?;
+            if self.sgx_base.is_null() {
+                return Err(ENODEV);
             }
+            let snap = self.stage_a_sram.lock().take().ok_or(ENODATA)?;
+            snap.restore(self.sgx_size, sram, |off, val| {
+                // SAFETY: SramSnapshot::restore verified offset + save_len <= sgx_size.
+                unsafe { shim::writeq(val, self.sgx_base.add(off)) }
+            })?;
+        }
+        if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
             shim::rtkit_prepare_restart(rtk, cpu)?;
         } else {
             shim::rtkit_sleep_return(rtk, cpu)?;
