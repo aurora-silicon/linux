@@ -235,6 +235,14 @@ int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device 
 bool apple_sleep_driver_vetoes_deep(struct device *dev);
 
 /*
+ * For the sleep drivers: the Mac has an internal panel whose display was not handed over, so a
+ * deep sleep would wake with it dark. Asked before each deep sleep, as the handoff can come late.
+ */
+bool apple_sleep_panel_not_handed_over(void);
+/* At probe, after suspend_set_ops(): s2idle is the default there, not a deep sleep. */
+void apple_sleep_panel_default(struct device *dev);
+
+/*
  * For a registered coprocessor: the last of its stop that may still refuse the sleep, run
  * with interrupts off before any coprocessor's @last_stop. A negative return refuses, and the
  * coprocessor must still be able to carry on.
@@ -371,6 +379,14 @@ bool apple_sleep_debug_link_up(void);
  */
 void apple_sleep_lid_closed_wake(unsigned int irq);
 void apple_sleep_port_wake(bool lid_closed, unsigned int irq);
+
+/*
+ * From the SMC's driver, in its noirq resume: the SMC woke the AP for USB-C_plug alone, with the
+ * lid not closed. The wake is dark unless a port controller's driver calls
+ * apple_sleep_plug_changed() in its resume, because a cable came or went or it can't tell.
+ */
+void apple_sleep_plug_wake(unsigned int irq);
+void apple_sleep_plug_changed(struct device *dev);
 
 /*
  * From the SMC's driver, in its noirq resume: the lid as it reads now, after every
@@ -763,6 +779,14 @@ static inline void apple_sleep_lid_closed_wake(unsigned int irq)
 }
 
 static inline void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
+{
+}
+
+static inline void apple_sleep_plug_wake(unsigned int irq)
+{
+}
+
+static inline void apple_sleep_plug_changed(struct device *dev)
 {
 }
 

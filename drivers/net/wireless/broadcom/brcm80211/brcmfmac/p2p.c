@@ -19,6 +19,7 @@
 #include "p2p.h"
 #include "cfg80211.h"
 #include "feature.h"
+#include "proto.h"
 
 /* parameters used for p2p escan */
 #define P2PAPI_SCAN_NPROBES 1
@@ -566,8 +567,10 @@ static s32 brcmf_p2p_set_discover_state(struct brcmf_if *ifp, u8 state,
 {
 	struct brcmf_p2p_disc_st_le discover_state;
 	s32 ret = 0;
+
 	brcmf_dbg(TRACE, "enter\n");
 
+	memset(&discover_state, 0, sizeof(discover_state));
 	discover_state.state = state;
 	discover_state.chspec = cpu_to_le16(chanspec);
 	discover_state.dwell = cpu_to_le16(listen_ms);
@@ -591,11 +594,14 @@ static s32 brcmf_p2p_deinit_discovery(struct brcmf_p2p_info *p2p)
 
 	/* Set the discovery state to SCAN */
 	vif = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif;
-	(void)brcmf_p2p_set_discover_state(vif->ifp, WL_P2P_DISC_ST_SCAN, 0, 0);
+	if (vif && vif->ifp)
+		(void)brcmf_p2p_set_discover_state(vif->ifp,
+						   WL_P2P_DISC_ST_SCAN, 0, 0);
 
 	/* Disable P2P discovery in the firmware */
 	vif = p2p->bss_idx[P2PAPI_BSSCFG_PRIMARY].vif;
-	(void)brcmf_fil_iovar_int_set(vif->ifp, "p2p_disc", 0);
+	if (vif && vif->ifp)
+		(void)brcmf_fil_iovar_int_set(vif->ifp, "p2p_disc", 0);
 
 	return 0;
 }
@@ -975,7 +981,7 @@ brcmf_p2p_discover_listen(struct brcmf_p2p_info *p2p, u16 channel, u32 duration)
 	s32 err = 0;
 
 	vif = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif;
-	if (!vif) {
+	if (!vif || !vif->ifp) {
 		bphy_err(drvr, "Discovery is not set, so we have nothing to do\n");
 		err = -EPERM;
 		goto exit;
@@ -987,13 +993,17 @@ brcmf_p2p_discover_listen(struct brcmf_p2p_info *p2p, u16 channel, u32 duration)
 		goto exit;
 	}
 
+	if (duration > U16_MAX)
+		duration = U16_MAX;
+
 	ch.chnum = channel;
 	ch.bw = BRCMU_CHAN_BW_20;
 	p2p->cfg->d11inf.encchspec(&ch);
+	set_bit(BRCMF_P2P_STATUS_DISCOVER_LISTEN, &p2p->status);
 	err = brcmf_p2p_set_discover_state(vif->ifp, WL_P2P_DISC_ST_LISTEN,
 					   ch.chspec, (u16)duration);
-	if (!err)
-		set_bit(BRCMF_P2P_STATUS_DISCOVER_LISTEN, &p2p->status);
+	if (err)
+		clear_bit(BRCMF_P2P_STATUS_DISCOVER_LISTEN, &p2p->status);
 exit:
 	return err;
 }
@@ -1016,6 +1026,8 @@ int brcmf_p2p_remain_on_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct brcmf_p2p_info *p2p = &cfg->p2p;
+	struct ieee80211_channel prev_chan;
+	u32 prev_cookie;
 	s32 err;
 	u16 channel_nr;
 
@@ -1026,12 +1038,19 @@ int brcmf_p2p_remain_on_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
 	err = brcmf_p2p_enable_discovery(p2p);
 	if (err)
 		goto exit;
-	err = brcmf_p2p_discover_listen(p2p, channel_nr, duration);
-	if (err)
-		goto exit;
 
+	prev_chan = p2p->remain_on_channel;
+	prev_cookie = p2p->remain_on_channel_cookie;
 	memcpy(&p2p->remain_on_channel, channel, sizeof(*channel));
 	p2p->remain_on_channel_cookie = cookie;
+
+	err = brcmf_p2p_discover_listen(p2p, channel_nr, duration);
+	if (err) {
+		p2p->remain_on_channel = prev_chan;
+		p2p->remain_on_channel_cookie = prev_cookie;
+		goto exit;
+	}
+
 	cfg80211_ready_on_channel(wdev, cookie, channel, duration, GFP_KERNEL);
 
 exit:
@@ -1065,10 +1084,11 @@ int brcmf_p2p_notify_listen_complete(struct brcmf_if *ifp,
 			complete(&p2p->wait_next_af);
 		}
 
-		cfg80211_remain_on_channel_expired(&ifp->vif->wdev,
-						   p2p->remain_on_channel_cookie,
-						   &p2p->remain_on_channel,
-						   GFP_KERNEL);
+		if (ifp->vif)
+			cfg80211_remain_on_channel_expired(&ifp->vif->wdev,
+							   p2p->remain_on_channel_cookie,
+							   &p2p->remain_on_channel,
+							   GFP_KERNEL);
 	}
 	return 0;
 }
@@ -1157,11 +1177,13 @@ static void brcmf_p2p_afx_handler(struct work_struct *work)
 	struct brcmf_p2p_info *p2p = container_of(afx_hdl,
 						  struct brcmf_p2p_info,
 						  afx_hdl);
-	struct brcmf_pub *drvr = p2p->cfg->pub;
+	struct brcmf_pub *drvr;
 	s32 err;
 
-	if (!afx_hdl->is_active)
+	if (!READ_ONCE(afx_hdl->is_active))
 		return;
+
+	drvr = p2p->cfg->pub;
 
 	if (afx_hdl->is_listen && afx_hdl->my_listen_chan)
 		/* 100ms ~ 300ms */
@@ -1175,6 +1197,16 @@ static void brcmf_p2p_afx_handler(struct work_struct *work)
 		if (test_bit(BRCMF_P2P_STATUS_FINDING_COMMON_CHANNEL,
 			     &p2p->status))
 			complete(&afx_hdl->act_frm_scan);
+	}
+}
+
+static void brcmf_p2p_stop_afx(struct brcmf_p2p_info *p2p)
+{
+	WRITE_ONCE(p2p->afx_hdl.is_active, false);
+	clear_bit(BRCMF_P2P_STATUS_FINDING_COMMON_CHANNEL, &p2p->status);
+	if (p2p->afx_hdl.afx_work.func) {
+		complete_all(&p2p->afx_hdl.act_frm_scan);
+		cancel_work_sync(&p2p->afx_hdl.afx_work);
 	}
 }
 
@@ -1197,7 +1229,7 @@ static s32 brcmf_p2p_af_searching_channel(struct brcmf_p2p_info *p2p)
 
 	reinit_completion(&afx_hdl->act_frm_scan);
 	set_bit(BRCMF_P2P_STATUS_FINDING_COMMON_CHANNEL, &p2p->status);
-	afx_hdl->is_active = true;
+	WRITE_ONCE(afx_hdl->is_active, true);
 	afx_hdl->peer_chan = P2P_INVALID_CHANNEL;
 
 	/* Loop to wait until we find a peer's channel or the
@@ -1243,9 +1275,9 @@ static s32 brcmf_p2p_af_searching_channel(struct brcmf_p2p_info *p2p)
 
 	brcmf_dbg(TRACE, "Completed search/listen peer_chan=%d\n",
 		  afx_hdl->peer_chan);
-	afx_hdl->is_active = false;
-
+	WRITE_ONCE(afx_hdl->is_active, false);
 	clear_bit(BRCMF_P2P_STATUS_FINDING_COMMON_CHANNEL, &p2p->status);
+	cancel_work_sync(&afx_hdl->afx_work);
 
 	return afx_hdl->peer_chan;
 }
@@ -1333,6 +1365,8 @@ static s32 brcmf_p2p_abort_action_frame(struct brcmf_cfg80211_info *cfg)
 	vif = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif;
 	if (!vif)
 		vif = p2p->bss_idx[P2PAPI_BSSCFG_PRIMARY].vif;
+	if (!vif || !vif->ifp)
+		return -ENODEV;
 
 	err = brcmf_fil_bsscfg_data_set(vif->ifp, "actframe_abort", &int_val,
 					sizeof(s32));
@@ -1352,8 +1386,13 @@ static void
 brcmf_p2p_stop_wait_next_action_frame(struct brcmf_cfg80211_info *cfg)
 {
 	struct brcmf_p2p_info *p2p = &cfg->p2p;
-	struct brcmf_if *ifp = p2p->bss_idx[P2PAPI_BSSCFG_PRIMARY].vif->ifp;
+	struct brcmf_cfg80211_vif *vif = p2p->bss_idx[P2PAPI_BSSCFG_PRIMARY].vif;
+	struct brcmf_if *ifp;
 	s32 err;
+
+	if (!vif || !vif->ifp)
+		return;
+	ifp = vif->ifp;
 
 	if (test_bit(BRCMF_P2P_STATUS_SENDING_ACT_FRAME, &p2p->status) &&
 	    (test_bit(BRCMF_P2P_STATUS_ACTION_TX_COMPLETED, &p2p->status) ||
@@ -1390,6 +1429,7 @@ static bool
 brcmf_p2p_gon_req_collision(struct brcmf_p2p_info *p2p, u8 *mac)
 {
 	struct brcmf_cfg80211_info *cfg = p2p->cfg;
+	struct brcmf_cfg80211_vif *vif;
 	struct brcmf_if *ifp;
 
 	brcmf_dbg(TRACE, "Enter\n");
@@ -1404,7 +1444,10 @@ brcmf_p2p_gon_req_collision(struct brcmf_p2p_info *p2p, u8 *mac)
 	 * if not (sa addr > da addr),
 	 * this device will process gon request and drop gon req of peer.
 	 */
-	ifp = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif->ifp;
+	vif = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif;
+	if (!vif || !vif->ifp)
+		return false;
+	ifp = vif->ifp;
 	if (memcmp(mac, ifp->mac_addr, ETH_ALEN) < 0) {
 		brcmf_dbg(INFO, "Block transmit gon req !!!\n");
 		p2p->block_gon_req_tx = true;
@@ -1459,6 +1502,9 @@ int brcmf_p2p_notify_action_frame_rx(struct brcmf_if *ifp,
 		brcmf_dbg(SCAN, "Event data too small. Ignore\n");
 		return 0;
 	}
+
+	if (!ifp->vif)
+		return 0;
 
 	ch.chspec = be16_to_cpu(rxframe->chanspec);
 	cfg->d11inf.decchspec(&ch);
@@ -1605,13 +1651,6 @@ static s32 brcmf_p2p_tx_action_frame(struct brcmf_if *ifp,
 	clear_bit(BRCMF_P2P_STATUS_ACTION_TX_COMPLETED, &p2p->status);
 	clear_bit(BRCMF_P2P_STATUS_ACTION_TX_NOACK, &p2p->status);
 
-	err = brcmf_fil_bsscfg_data_set(ifp, "actframe", af_params,
-					sizeof(*af_params));
-	if (err) {
-		bphy_err(drvr, " sending action frame has failed\n");
-		goto exit;
-	}
-
 	p2p->af_sent_channel = le32_to_cpu(af_params->channel);
 	p2p->af_tx_sent_jiffies = jiffies;
 
@@ -1621,6 +1660,14 @@ static s32 brcmf_p2p_tx_action_frame(struct brcmf_if *ifp,
 		p2p->wait_for_offchan_complete = false;
 	else
 		p2p->wait_for_offchan_complete = true;
+
+	err = brcmf_fil_bsscfg_data_set(ifp, "actframe", af_params,
+					sizeof(*af_params));
+	if (err) {
+		bphy_err(drvr, " sending action frame has failed\n");
+		p2p->af_sent_channel = 0;
+		goto exit;
+	}
 
 	brcmf_dbg(TRACE, "Waiting for %s tx completion event\n",
 		  (p2p->wait_for_offchan_complete) ?
@@ -1937,6 +1984,7 @@ exit:
 		else
 			extra_listen_time = 0;
 		if (extra_listen_time > 50) {
+			reinit_completion(&p2p->wait_next_af);
 			set_bit(BRCMF_P2P_STATUS_WAITING_NEXT_AF_LISTEN,
 				&p2p->status);
 			brcmf_dbg(INFO, "Wait more time! actual af time:%d, calculated extra listen:%d\n",
@@ -2004,6 +2052,9 @@ s32 brcmf_p2p_notify_rx_mgmt_p2p_probereq(struct brcmf_if *ifp,
 		return 0;
 	}
 
+	if (!ifp->vif)
+		return 0;
+
 	ch.chspec = be16_to_cpu(rxframe->chanspec);
 	cfg->d11inf.decchspec(&ch);
 
@@ -2025,6 +2076,9 @@ s32 brcmf_p2p_notify_rx_mgmt_p2p_probereq(struct brcmf_if *ifp,
 		brcmf_dbg(INFO, "Filtering P2P probe_req in GO-NEG phase\n");
 		return 0;
 	}
+
+	if (!vif)
+		return 0;
 
 	/* Check if wpa_supplicant has registered for this frame */
 	brcmf_dbg(INFO, "vif->mgmt_rx_reg %04x\n", vif->mgmt_rx_reg);
@@ -2057,16 +2111,18 @@ s32 brcmf_p2p_notify_rx_mgmt_p2p_probereq(struct brcmf_if *ifp,
 static void brcmf_p2p_get_current_chanspec(struct brcmf_p2p_info *p2p,
 					   u16 *chanspec)
 {
+	struct brcmf_cfg80211_vif *vif;
 	struct brcmf_if *ifp;
-	u8 mac_addr[ETH_ALEN];
+	u8 mac_addr[ETH_ALEN] = {};
 	struct brcmu_chan ch;
 	struct brcmf_bss_info_le *bi;
 	u8 *buf;
 
-	ifp = p2p->bss_idx[P2PAPI_BSSCFG_PRIMARY].vif->ifp;
+	vif = p2p->bss_idx[P2PAPI_BSSCFG_PRIMARY].vif;
+	ifp = vif ? vif->ifp : NULL;
 
-	if (brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_BSSID, mac_addr,
-				   ETH_ALEN) == 0) {
+	if (ifp && brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_BSSID, mac_addr,
+					  ETH_ALEN) == 0) {
 		buf = kzalloc(WL_BSS_INFO_MAX, GFP_KERNEL);
 		if (buf != NULL) {
 			*(__le32 *)buf = cpu_to_le32(WL_BSS_INFO_MAX);
@@ -2099,7 +2155,7 @@ int brcmf_p2p_ifchange(struct brcmf_cfg80211_info *cfg,
 	struct brcmf_p2p_info *p2p = &cfg->p2p;
 	struct brcmf_pub *drvr = cfg->pub;
 	struct brcmf_cfg80211_vif *vif;
-	struct brcmf_fil_p2p_if_le if_request;
+	struct brcmf_fil_p2p_if_le if_request = {};
 	s32 err;
 	u16 chanspec;
 
@@ -2153,7 +2209,7 @@ static int brcmf_p2p_request_p2p_if(struct brcmf_p2p_info *p2p,
 				    struct brcmf_if *ifp, u8 ea[ETH_ALEN],
 				    enum brcmf_fil_p2p_if_types iftype)
 {
-	struct brcmf_fil_p2p_if_le if_request;
+	struct brcmf_fil_p2p_if_le if_request = {};
 	int err;
 	u16 chanspec;
 
@@ -2176,7 +2232,11 @@ static int brcmf_p2p_disable_p2p_if(struct brcmf_cfg80211_vif *vif)
 	struct brcmf_cfg80211_info *cfg = wdev_to_cfg(&vif->wdev);
 	struct net_device *pri_ndev = cfg_to_ndev(cfg);
 	struct brcmf_if *ifp = netdev_priv(pri_ndev);
-	const u8 *addr = vif->wdev.netdev->dev_addr;
+	const u8 *addr;
+
+	if (!vif->wdev.netdev)
+		return -ENODEV;
+	addr = vif->wdev.netdev->dev_addr;
 
 	return brcmf_fil_iovar_data_set(ifp, "p2p_ifdis", addr, ETH_ALEN);
 }
@@ -2186,7 +2246,11 @@ static int brcmf_p2p_release_p2p_if(struct brcmf_cfg80211_vif *vif)
 	struct brcmf_cfg80211_info *cfg = wdev_to_cfg(&vif->wdev);
 	struct net_device *pri_ndev = cfg_to_ndev(cfg);
 	struct brcmf_if *ifp = netdev_priv(pri_ndev);
-	const u8 *addr = vif->wdev.netdev->dev_addr;
+	const u8 *addr;
+
+	if (!vif->wdev.netdev)
+		return -ENODEV;
+	addr = vif->wdev.netdev->dev_addr;
 
 	return brcmf_fil_iovar_data_set(ifp, "p2p_ifdel", addr, ETH_ALEN);
 }
@@ -2207,7 +2271,7 @@ static struct wireless_dev *brcmf_p2p_create_p2pdev(struct brcmf_p2p_info *p2p,
 	struct brcmf_if *p2p_ifp;
 	struct brcmf_if *pri_ifp;
 	int err;
-	u32 bsscfgidx;
+	u32 bsscfgidx = 0;
 
 	if (p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif)
 		return ERR_PTR(-ENOSPC);
@@ -2247,15 +2311,21 @@ static struct wireless_dev *brcmf_p2p_create_p2pdev(struct brcmf_p2p_info *p2p,
 					    BRCMF_VIF_EVENT_TIMEOUT);
 	brcmf_cfg80211_arm_vif_event(p2p->cfg, NULL);
 	brcmf_fweh_p2pdev_setup(pri_ifp, false);
+	p2p_ifp = p2p_vif->ifp;
 	if (!err) {
 		bphy_err(drvr, "timeout occurred\n");
 		err = -EIO;
+		if (p2p_ifp)
+			goto fail_remove;
 		goto fail;
 	}
 
 	/* discovery interface created */
-	p2p_ifp = p2p_vif->ifp;
-	p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif = p2p_vif;
+	if (!p2p_ifp) {
+		bphy_err(drvr, "no if pointer provided\n");
+		err = -ENOENT;
+		goto fail;
+	}
 	memcpy(p2p_ifp->mac_addr, p2p->dev_addr, ETH_ALEN);
 	memcpy(&p2p_vif->wdev.address, p2p->dev_addr, sizeof(p2p->dev_addr));
 
@@ -2263,16 +2333,30 @@ static struct wireless_dev *brcmf_p2p_create_p2pdev(struct brcmf_p2p_info *p2p,
 	err = brcmf_fil_iovar_int_get(pri_ifp, "p2p_dev", &bsscfgidx);
 	if (err < 0) {
 		bphy_err(drvr, "retrieving discover bsscfg index failed\n");
-		goto fail;
+		goto fail_remove;
 	}
 
 	WARN_ON(p2p_ifp->bsscfgidx != bsscfgidx);
 
-	INIT_WORK(&p2p->afx_hdl.afx_work, brcmf_p2p_afx_handler);
-	init_completion(&p2p->afx_hdl.act_frm_scan);
-	init_completion(&p2p->wait_next_af);
+	reinit_completion(&p2p->afx_hdl.act_frm_scan);
+	reinit_completion(&p2p->wait_next_af);
+	p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif = p2p_vif;
 
 	return &p2p_vif->wdev;
+
+fail_remove:
+	brcmf_cfg80211_arm_vif_event(p2p->cfg, p2p_vif);
+	if (!brcmf_fil_iovar_int_set(pri_ifp, "p2p_disc", 0))
+		brcmf_cfg80211_wait_vif_event(p2p->cfg, BRCMF_E_IF_DEL,
+					      BRCMF_VIF_EVENT_TIMEOUT);
+	if (p2p_ifp->drvr && p2p_ifp->bsscfgidx >= 0 &&
+	    p2p_ifp->bsscfgidx < BRCMF_MAX_IFS &&
+	    p2p_ifp->drvr->iflist[p2p_ifp->bsscfgidx] == p2p_ifp)
+		brcmf_remove_interface(p2p_ifp, !!wiphy);
+	else
+		brcmf_free_vif(p2p_vif);
+	brcmf_cfg80211_arm_vif_event(p2p->cfg, NULL);
+	return ERR_PTR(err);
 
 fail:
 	brcmf_free_vif(p2p_vif);
@@ -2315,7 +2399,8 @@ struct wireless_dev *brcmf_p2p_add_vif(struct wiphy *wiphy, const char *name,
 				       struct vif_params *params)
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
-	struct brcmf_if *ifp = netdev_priv(cfg_to_ndev(cfg));
+	struct brcmf_if *pri_ifp = netdev_priv(cfg_to_ndev(cfg));
+	struct brcmf_if *ifp;
 	struct brcmf_pub *drvr = cfg->pub;
 	struct brcmf_cfg80211_vif *vif;
 	enum brcmf_fil_p2p_if_types iftype;
@@ -2357,8 +2442,8 @@ struct wireless_dev *brcmf_p2p_add_vif(struct wiphy *wiphy, const char *name,
 		err = -EINVAL;
 
 	if (!err)
-		err =  brcmf_p2p_request_p2p_if(&cfg->p2p, ifp,
-						p2p_intf_addr, iftype);
+		err = brcmf_p2p_request_p2p_if(&cfg->p2p, pri_ifp,
+					       p2p_intf_addr, iftype);
 
 	if (err) {
 		brcmf_err("request p2p interface failed\n");
@@ -2370,18 +2455,26 @@ struct wireless_dev *brcmf_p2p_add_vif(struct wiphy *wiphy, const char *name,
 	err = brcmf_cfg80211_wait_vif_event(cfg, BRCMF_E_IF_ADD,
 					    BRCMF_VIF_EVENT_TIMEOUT);
 	brcmf_cfg80211_arm_vif_event(cfg, NULL);
+	ifp = vif->ifp;
 	if (!err) {
 		bphy_err(drvr, "timeout occurred\n");
 		err = -EIO;
+		if (ifp)
+			goto fail_remove;
 		goto fail;
 	}
 
 	/* interface created in firmware */
-	ifp = vif->ifp;
 	if (!ifp) {
 		bphy_err(drvr, "no if pointer provided\n");
 		err = -ENOENT;
 		goto fail;
+	}
+
+	if (!ifp->ndev) {
+		bphy_err(drvr, "no netdev for P2P interface\n");
+		err = -ENODEV;
+		goto fail_remove;
 	}
 
 	strscpy(ifp->ndev->name, name, sizeof(ifp->ndev->name));
@@ -2389,6 +2482,12 @@ struct wireless_dev *brcmf_p2p_add_vif(struct wiphy *wiphy, const char *name,
 	err = brcmf_net_attach(ifp, true);
 	if (err) {
 		bphy_err(drvr, "Registering netdevice failed\n");
+		if (vif->wdev.netdev)
+			brcmf_p2p_release_p2p_if(vif);
+		else
+			brcmf_fil_iovar_data_set(pri_ifp, "p2p_ifdel",
+						 p2p_intf_addr, ETH_ALEN);
+		brcmf_proto_del_if(drvr, ifp);
 		free_netdev(ifp->ndev);
 		goto fail;
 	}
@@ -2402,6 +2501,32 @@ struct wireless_dev *brcmf_p2p_add_vif(struct wiphy *wiphy, const char *name,
 				      BRCMF_SCB_TIMEOUT_VALUE);
 	}
 	return &ifp->vif->wdev;
+
+fail_remove:
+	brcmf_cfg80211_arm_vif_event(cfg, vif);
+	if (!brcmf_fil_iovar_data_set(pri_ifp, "p2p_ifdel",
+				      p2p_intf_addr, ETH_ALEN))
+		brcmf_cfg80211_wait_vif_event(cfg, BRCMF_E_IF_DEL,
+					      BRCMF_VIF_EVENT_TIMEOUT);
+	if (ifp->ndev && ifp->drvr && ifp->bsscfgidx >= 0 &&
+	    ifp->bsscfgidx < BRCMF_MAX_IFS &&
+	    ifp->drvr->iflist[ifp->bsscfgidx] == ifp) {
+		brcmf_remove_interface(ifp, true);
+	} else {
+		if (!ifp->ndev && ifp->drvr && ifp->bsscfgidx >= 0 &&
+		    ifp->bsscfgidx < BRCMF_MAX_IFS &&
+		    ifp->drvr->iflist[ifp->bsscfgidx] == ifp) {
+			brcmf_proto_del_if(drvr, ifp);
+			ifp->drvr->iflist[ifp->bsscfgidx] = NULL;
+			if (ifp->ifidx >= 0 && ifp->ifidx < BRCMF_MAX_IFS &&
+			    ifp->drvr->if2bss[ifp->ifidx] == ifp->bsscfgidx)
+				ifp->drvr->if2bss[ifp->ifidx] = -1;
+			kfree(ifp);
+		}
+		brcmf_free_vif(vif);
+	}
+	brcmf_cfg80211_arm_vif_event(cfg, NULL);
+	return ERR_PTR(err);
 
 fail:
 	brcmf_free_vif(vif);
@@ -2427,6 +2552,20 @@ int brcmf_p2p_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev)
 	vif = container_of(wdev, struct brcmf_cfg80211_vif, wdev);
 
 	iftype = vif->wdev.iftype;
+	switch (iftype) {
+	case NL80211_IFTYPE_P2P_CLIENT:
+	case NL80211_IFTYPE_P2P_GO:
+		break;
+
+	case NL80211_IFTYPE_P2P_DEVICE:
+		if (!p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif)
+			return 0;
+		break;
+
+	default:
+		return -EOPNOTSUPP;
+	}
+
 	brcmf_cfg80211_arm_vif_event(cfg, vif);
 	switch (iftype) {
 	case NL80211_IFTYPE_P2P_CLIENT:
@@ -2440,14 +2579,14 @@ int brcmf_p2p_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev)
 		break;
 
 	case NL80211_IFTYPE_P2P_DEVICE:
-		if (!p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif)
-			return 0;
+		brcmf_p2p_stop_afx(p2p);
 		brcmf_p2p_cancel_remain_on_channel(vif->ifp);
 		brcmf_p2p_deinit_discovery(p2p);
 		break;
 
 	default:
-		return -ENOTSUPP;
+		brcmf_cfg80211_arm_vif_event(cfg, NULL);
+		return -EOPNOTSUPP;
 	}
 
 	clear_bit(BRCMF_P2P_STATUS_GO_NEG_PHASE, &p2p->status);
@@ -2493,14 +2632,17 @@ void brcmf_p2p_ifp_removed(struct brcmf_if *ifp, bool locked)
 	vif = ifp->vif;
 	cfg = wdev_to_cfg(&vif->wdev);
 	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = NULL;
-	if (!locked) {
-		rtnl_lock();
-		wiphy_lock(cfg->wiphy);
-		cfg80211_unregister_wdev(&vif->wdev);
-		wiphy_unlock(cfg->wiphy);
-		rtnl_unlock();
-	} else {
-		cfg80211_unregister_wdev(&vif->wdev);
+	brcmf_p2p_stop_afx(&cfg->p2p);
+	if (vif->wdev.registered) {
+		if (!locked) {
+			rtnl_lock();
+			wiphy_lock(cfg->wiphy);
+			cfg80211_unregister_wdev(&vif->wdev);
+			wiphy_unlock(cfg->wiphy);
+			rtnl_unlock();
+		} else {
+			cfg80211_unregister_wdev(&vif->wdev);
+		}
 	}
 	brcmf_free_vif(vif);
 }
@@ -2563,6 +2705,9 @@ s32 brcmf_p2p_attach(struct brcmf_cfg80211_info *cfg, bool p2pdev_forced)
 	pri_ifp = brcmf_get_ifp(cfg->pub, 0);
 	p2p->bss_idx[P2PAPI_BSSCFG_PRIMARY].vif = pri_ifp->vif;
 
+	INIT_WORK(&p2p->afx_hdl.afx_work, brcmf_p2p_afx_handler);
+	init_completion(&p2p->afx_hdl.act_frm_scan);
+	init_completion(&p2p->wait_next_af);
 	init_completion(&p2p->send_af_done);
 
 	if (p2pdev_forced) {
@@ -2586,12 +2731,14 @@ void brcmf_p2p_detach(struct brcmf_p2p_info *p2p)
 {
 	struct brcmf_cfg80211_vif *vif;
 
+	brcmf_p2p_stop_afx(p2p);
 	vif = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif;
 	if (vif != NULL) {
 		brcmf_p2p_cancel_remain_on_channel(vif->ifp);
 		brcmf_p2p_deinit_discovery(p2p);
 		brcmf_remove_interface(vif->ifp, false);
 	}
+	brcmf_p2p_stop_afx(p2p);
 	/* just set it all to zero */
 	memset(p2p, 0, sizeof(*p2p));
 }
@@ -2600,16 +2747,80 @@ void brcmf_p2p_detach(struct brcmf_p2p_info *p2p)
 	!defined(MODULE)
 #include <kunit/test.h>
 #include "bus.h"
-#include "proto.h"
 
 struct brcmf_p2p_kunit_ctx {
 	u32 p2p_scan_calls;
 	u32 last_channel_num;
 	u16 last_chanspecs[8];
 	u32 last_chanspec_cnt;
+	bool simulate_p2pdev_add;
+	bool simulate_p2pdev_null_ifp;
+	bool simulate_p2pdev_timeout_raced_ifp;
+	int p2p_dev_get_err;
+	u32 p2p_disc_disable_calls;
+	bool hold_afx_in_scan;
+	struct completion afx_entered;
+	bool afx_finished;
+	u8 last_disc_st_bytes[sizeof(struct brcmf_p2p_disc_st_le)];
+	u16 last_disc_dwell;
+	bool saw_disc_st;
+	bool saw_listen_bit_in_state;
+	u32 saw_roc_cookie_in_state;
+	u32 saw_roc_freq_in_state;
+	bool saw_wait_next_af_done_in_state;
+	bool complete_wait_next_af_in_state;
+	int p2p_state_err;
+	bool saw_get_bssid;
+	u8 last_get_bssid_in[ETH_ALEN];
+	bool saw_p2p_dev_get;
+	u8 last_p2p_dev_in[sizeof(u32)];
+	bool saw_actframe;
+	u32 saw_af_sent_channel_in_actframe;
+	bool saw_wait_offchan_in_actframe;
+	bool fire_tx_complete_in_actframe;
+	bool simulate_p2p_ifadd_no_ndev;
+	bool simulate_p2p_ifadd_with_ndev;
+	bool simulate_p2p_ifadd_timeout_raced;
+	u32 p2p_ifdel_calls;
+	u32 proto_del_if_calls;
 };
 
 static struct brcmf_p2p_kunit_ctx brcmf_p2p_kunit_state;
+static const struct brcmf_bus_ops brcmf_p2p_kunit_bus_ops = {};
+
+static void brcmf_p2p_kunit_proto_del_if(struct brcmf_if *ifp)
+{
+	brcmf_p2p_kunit_state.proto_del_if_calls++;
+}
+
+static int brcmf_p2p_kunit_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+				      uint cmd, void *buf, uint len, int *fwerr)
+{
+	char *name = buf;
+
+	if (fwerr)
+		*fwerr = 0;
+
+	if (cmd == BRCMF_C_GET_BSSID && len >= ETH_ALEN) {
+		brcmf_p2p_kunit_state.saw_get_bssid = true;
+		memcpy(brcmf_p2p_kunit_state.last_get_bssid_in, buf, ETH_ALEN);
+		return -ENOTCONN;
+	}
+
+	if (cmd == BRCMF_C_GET_VAR && len && !strcmp(name, "p2p_dev")) {
+		size_t namelen = strnlen(name, len);
+
+		if (namelen + 1 + sizeof(u32) <= len) {
+			brcmf_p2p_kunit_state.saw_p2p_dev_get = true;
+			memcpy(brcmf_p2p_kunit_state.last_p2p_dev_in,
+			       (u8 *)buf + namelen + 1, sizeof(u32));
+		}
+		brcmf_p2p_kunit_state.p2p_disc_disable_calls = 0;
+		return brcmf_p2p_kunit_state.p2p_dev_get_err;
+	}
+
+	return 0;
+}
 
 static int brcmf_p2p_kunit_set_dcmd(struct brcmf_pub *drvr, int ifidx,
 				    uint cmd, void *buf, uint len, int *fwerr)
@@ -2632,12 +2843,177 @@ static int brcmf_p2p_kunit_set_dcmd(struct brcmf_pub *drvr, int ifidx,
 	payload = (u8 *)buf + namelen + 1;
 	payload_len = len - namelen - 1;
 
-	if (!strcmp(name, "p2p_scan")) {
+	if (!strcmp(name, "p2p_state") || !strcmp(name, "bsscfg:p2p_state")) {
+		size_t off = !strcmp(name, "bsscfg:p2p_state") ?
+			     sizeof(__le32) : 0;
+
+		if (payload_len >= off + sizeof(struct brcmf_p2p_disc_st_le)) {
+			const struct brcmf_p2p_disc_st_le *st =
+				(const struct brcmf_p2p_disc_st_le *)(payload +
+								      off);
+			struct brcmf_p2p_info *p2p = &drvr->config->p2p;
+
+			brcmf_p2p_kunit_state.saw_disc_st = true;
+			memcpy(brcmf_p2p_kunit_state.last_disc_st_bytes, st,
+			       sizeof(*st));
+			brcmf_p2p_kunit_state.last_disc_dwell =
+				le16_to_cpu(st->dwell);
+			brcmf_p2p_kunit_state.saw_listen_bit_in_state =
+				test_bit(BRCMF_P2P_STATUS_DISCOVER_LISTEN,
+					 &p2p->status);
+			brcmf_p2p_kunit_state.saw_roc_cookie_in_state =
+				p2p->remain_on_channel_cookie;
+			brcmf_p2p_kunit_state.saw_roc_freq_in_state =
+				p2p->remain_on_channel.center_freq;
+			brcmf_p2p_kunit_state.saw_wait_next_af_done_in_state =
+				completion_done(&p2p->wait_next_af);
+			if (brcmf_p2p_kunit_state.complete_wait_next_af_in_state)
+				complete(&p2p->wait_next_af);
+		}
+		return brcmf_p2p_kunit_state.p2p_state_err;
+	}
+
+	if (!strcmp(name, "actframe") || !strcmp(name, "bsscfg:actframe")) {
+		struct brcmf_p2p_info *p2p = &drvr->config->p2p;
+
+		brcmf_p2p_kunit_state.saw_actframe = true;
+		brcmf_p2p_kunit_state.saw_af_sent_channel_in_actframe =
+			p2p->af_sent_channel;
+		brcmf_p2p_kunit_state.saw_wait_offchan_in_actframe =
+			p2p->wait_for_offchan_complete;
+		if (brcmf_p2p_kunit_state.fire_tx_complete_in_actframe) {
+			struct brcmf_event_msg ev = {
+				.event_code = BRCMF_E_ACTION_FRAME_COMPLETE,
+				.status = BRCMF_E_STATUS_SUCCESS,
+			};
+
+			brcmf_p2p_notify_action_tx_complete(drvr->iflist[0],
+							    &ev, NULL);
+			if (p2p->wait_for_offchan_complete) {
+				ev.event_code =
+					BRCMF_E_ACTION_FRAME_OFF_CHAN_COMPLETE;
+				brcmf_p2p_notify_action_tx_complete(drvr->iflist[0],
+								    &ev, NULL);
+			}
+		}
+		return 0;
+	}
+
+	if (!strcmp(name, "p2p_ifadd")) {
+		struct brcmf_cfg80211_info *cfg = drvr->config;
+		struct brcmf_cfg80211_vif *vif;
+
+		spin_lock(&cfg->vif_event.vif_event_lock);
+		vif = cfg->vif_event.vif;
+		if (vif && brcmf_p2p_kunit_state.simulate_p2p_ifadd_no_ndev) {
+			struct brcmf_if *p2p_ifp;
+
+			p2p_ifp = kzalloc_obj(*p2p_ifp, GFP_ATOMIC);
+			if (p2p_ifp) {
+				p2p_ifp->drvr = drvr;
+				p2p_ifp->bsscfgidx = 1;
+				p2p_ifp->ifidx = 1;
+				p2p_ifp->vif = vif;
+				vif->ifp = p2p_ifp;
+				drvr->iflist[1] = p2p_ifp;
+				drvr->if2bss[1] = 1;
+			}
+			cfg->vif_event.action = BRCMF_E_IF_ADD;
+		} else if (vif &&
+			   (brcmf_p2p_kunit_state.simulate_p2p_ifadd_with_ndev ||
+			    brcmf_p2p_kunit_state.simulate_p2p_ifadd_timeout_raced)) {
+			struct net_device *ndev;
+
+			ndev = alloc_netdev(sizeof(struct brcmf_if), "p2p%d",
+					    NET_NAME_UNKNOWN, ether_setup);
+			if (ndev) {
+				struct brcmf_if *p2p_ifp = netdev_priv(ndev);
+
+				p2p_ifp->ndev = ndev;
+				p2p_ifp->drvr = drvr;
+				p2p_ifp->bsscfgidx = 1;
+				p2p_ifp->ifidx = 1;
+				p2p_ifp->vif = vif;
+				eth_random_addr(p2p_ifp->mac_addr);
+				vif->ifp = p2p_ifp;
+				vif->wdev.netdev = ndev;
+				ndev->ieee80211_ptr = &vif->wdev;
+				drvr->iflist[1] = p2p_ifp;
+				drvr->if2bss[1] = 1;
+			}
+			if (brcmf_p2p_kunit_state.simulate_p2p_ifadd_with_ndev)
+				cfg->vif_event.action = BRCMF_E_IF_ADD;
+		}
+		spin_unlock(&cfg->vif_event.vif_event_lock);
+		if (brcmf_p2p_kunit_state.simulate_p2p_ifadd_no_ndev ||
+		    brcmf_p2p_kunit_state.simulate_p2p_ifadd_with_ndev)
+			wake_up(&cfg->vif_event.vif_wq);
+		return 0;
+	}
+
+	if (!strcmp(name, "p2p_ifdel")) {
+		struct brcmf_cfg80211_info *cfg = drvr->config;
+
+		brcmf_p2p_kunit_state.p2p_ifdel_calls++;
+		spin_lock(&cfg->vif_event.vif_event_lock);
+		cfg->vif_event.action = BRCMF_E_IF_DEL;
+		spin_unlock(&cfg->vif_event.vif_event_lock);
+		wake_up(&cfg->vif_event.vif_wq);
+		return 0;
+	}
+
+	if (!strcmp(name, "p2p_disc") && payload_len >= sizeof(__le32)) {
+		u32 val = le32_to_cpu(*(__le32 *)payload);
+		struct brcmf_cfg80211_info *cfg = drvr->config;
+
+		if (val == 1 && (brcmf_p2p_kunit_state.simulate_p2pdev_add ||
+				 brcmf_p2p_kunit_state.simulate_p2pdev_timeout_raced_ifp)) {
+			struct brcmf_cfg80211_vif *vif;
+
+			brcmf_p2p_kunit_state.p2p_disc_disable_calls = 0;
+
+			spin_lock(&cfg->vif_event.vif_event_lock);
+			vif = cfg->vif_event.vif;
+			if (vif &&
+			    !brcmf_p2p_kunit_state.simulate_p2pdev_null_ifp) {
+				struct brcmf_if *p2p_ifp;
+
+				p2p_ifp = kzalloc_obj(*p2p_ifp, GFP_ATOMIC);
+				if (p2p_ifp) {
+					p2p_ifp->drvr = drvr;
+					p2p_ifp->bsscfgidx = 1;
+					p2p_ifp->ifidx = 1;
+					p2p_ifp->vif = vif;
+					vif->ifp = p2p_ifp;
+					drvr->iflist[1] = p2p_ifp;
+				}
+			}
+			if (brcmf_p2p_kunit_state.simulate_p2pdev_add)
+				cfg->vif_event.action = BRCMF_E_IF_ADD;
+			spin_unlock(&cfg->vif_event.vif_event_lock);
+			if (brcmf_p2p_kunit_state.simulate_p2pdev_add)
+				wake_up(&cfg->vif_event.vif_wq);
+		} else if (val == 0) {
+			brcmf_p2p_kunit_state.p2p_disc_disable_calls++;
+			spin_lock(&cfg->vif_event.vif_event_lock);
+			cfg->vif_event.action = BRCMF_E_IF_DEL;
+			spin_unlock(&cfg->vif_event.vif_event_lock);
+			wake_up(&cfg->vif_event.vif_wq);
+		}
+		return 0;
+	}
+
+	if (!strcmp(name, "p2p_scan") || !strcmp(name, "bsscfg:p2p_scan")) {
 		size_t hdr_len = offsetof(struct brcmf_p2p_scan_le,
 					  eparams.params_le.channel_list);
 
 		brcmf_p2p_kunit_state.p2p_scan_calls++;
-		if (payload_len >= hdr_len) {
+		if (brcmf_p2p_kunit_state.hold_afx_in_scan) {
+			complete(&brcmf_p2p_kunit_state.afx_entered);
+			msleep(20);
+			WRITE_ONCE(brcmf_p2p_kunit_state.afx_finished, true);
+		}
+		if (!strcmp(name, "p2p_scan") && payload_len >= hdr_len) {
 			struct brcmf_p2p_scan_le *scan =
 				(struct brcmf_p2p_scan_le *)payload;
 			u32 n = le32_to_cpu(scan->eparams.params_le.channel_num) &
@@ -2667,46 +3043,62 @@ static void brcmf_p2p_kunit_init_env(struct kunit *test,
 	struct wiphy *wiphy;
 	struct brcmf_bus *bus;
 	struct brcmf_proto *proto;
+	struct brcmf_fweh_info *fweh;
 	struct brcmf_cfg80211_vif *vif;
 	struct brcmf_if *ifp;
 
 	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
-	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
-	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
 	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
 	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	fweh = kunit_kzalloc(test, sizeof(*fweh), GFP_KERNEL);
 	vif = kunit_kzalloc(test, sizeof(*vif), GFP_KERNEL);
 	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cfg);
-	KUNIT_ASSERT_NOT_NULL(test, drvr);
 	KUNIT_ASSERT_NOT_NULL(test, wiphy);
 	KUNIT_ASSERT_NOT_NULL(test, bus);
 	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, fweh);
 	KUNIT_ASSERT_NOT_NULL(test, vif);
 	KUNIT_ASSERT_NOT_NULL(test, ifp);
 
+	drvr = wiphy_priv(wiphy);
 	mutex_init(&drvr->proto_block);
 	proto->set_dcmd = brcmf_p2p_kunit_set_dcmd;
+	proto->query_dcmd = brcmf_p2p_kunit_query_dcmd;
+	proto->del_if = brcmf_p2p_kunit_proto_del_if;
 	drvr->proto = proto;
 	drvr->bus_if = bus;
+	drvr->fweh = fweh;
 	drvr->config = cfg;
 	drvr->wiphy = wiphy;
+	drvr->iflist[0] = ifp;
 	bus->drvr = drvr;
+	bus->ops = &brcmf_p2p_kunit_bus_ops;
 	bus->state = BRCMF_BUS_UP;
 
 	cfg->pub = drvr;
+	cfg->wiphy = wiphy;
 	cfg->p2p.cfg = cfg;
 	cfg->d11inf.io_type = BRCMU_D11AC_IOTYPE;
 	brcmu_d11_attach(&cfg->d11inf);
 	INIT_LIST_HEAD(&cfg->vif_list);
+	spin_lock_init(&cfg->vif_event.vif_event_lock);
+	init_waitqueue_head(&cfg->vif_event.vif_wq);
+	INIT_WORK(&cfg->p2p.afx_hdl.afx_work, brcmf_p2p_afx_handler);
+	init_completion(&cfg->p2p.afx_hdl.act_frm_scan);
+	init_completion(&cfg->p2p.wait_next_af);
+	init_completion(&cfg->p2p.send_af_done);
 
 	vif->ifp = ifp;
+	vif->wdev.wiphy = wiphy;
 	ifp->drvr = drvr;
 	ifp->vif = vif;
 	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = vif;
 	cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif = vif;
 
 	memset(&brcmf_p2p_kunit_state, 0, sizeof(brcmf_p2p_kunit_state));
+	init_completion(&brcmf_p2p_kunit_state.afx_entered);
 
 	*cfg_out = cfg;
 	*ifp_out = ifp;
@@ -2894,11 +3286,442 @@ static void brcmf_p2p_escan_and_af_len_bounds_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(af_params->dwell_time), 0x12345678U);
 }
 
+static void brcmf_p2p_del_vif_early_exit_disarms_vif_event_test(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+	struct brcmf_cfg80211_vif *vif;
+	int err;
+
+	brcmf_p2p_kunit_init_env(test, &cfg, &ifp);
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = NULL;
+
+	vif = kzalloc_obj(*vif);
+	KUNIT_ASSERT_NOT_NULL(test, vif);
+	vif->wdev.wiphy = cfg->wiphy;
+
+	/* Early exit when P2P_DEVICE vif is already absent must not arm vif_event. */
+	vif->wdev.iftype = NL80211_IFTYPE_P2P_DEVICE;
+	err = brcmf_p2p_del_vif(cfg->wiphy, &vif->wdev);
+	KUNIT_EXPECT_EQ(test, err, 0);
+	KUNIT_EXPECT_FALSE(test, brcmf_cfg80211_vif_event_armed(cfg));
+	KUNIT_EXPECT_NULL(test, cfg->vif_event.vif);
+
+	/* Unsupported iftype early exit must not arm vif_event either. */
+	vif->wdev.iftype = NL80211_IFTYPE_STATION;
+	err = brcmf_p2p_del_vif(cfg->wiphy, &vif->wdev);
+	KUNIT_EXPECT_EQ(test, err, -EOPNOTSUPP);
+	KUNIT_EXPECT_FALSE(test, brcmf_cfg80211_vif_event_armed(cfg));
+	KUNIT_EXPECT_NULL(test, cfg->vif_event.vif);
+
+	kfree(vif);
+	KUNIT_EXPECT_FALSE(test, brcmf_cfg80211_vif_event_armed(cfg));
+}
+
+static void brcmf_p2p_create_p2pdev_error_cleanup_test(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *pri_ifp;
+	struct wireless_dev *wdev;
+
+	brcmf_p2p_kunit_init_env(test, &cfg, &pri_ifp);
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = NULL;
+	eth_random_addr(pri_ifp->mac_addr);
+
+	/* Missing ifp after BRCMF_E_IF_ADD must fail cleanly with -ENOENT. */
+	brcmf_p2p_kunit_state.simulate_p2pdev_add = true;
+	brcmf_p2p_kunit_state.simulate_p2pdev_null_ifp = true;
+	wdev = brcmf_p2p_create_p2pdev(&cfg->p2p, cfg->wiphy, NULL);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(wdev));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(wdev), -ENOENT);
+	KUNIT_EXPECT_NULL(test, cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif);
+	KUNIT_EXPECT_FALSE(test, brcmf_cfg80211_vif_event_armed(cfg));
+	KUNIT_EXPECT_TRUE(test, list_empty(&cfg->vif_list));
+
+	/*
+	 * Failing p2p_dev iovar must roll back p2p_ifp and p2p_vif without
+	 * leaving a dangling bss_idx[P2PAPI_BSSCFG_DEVICE].vif pointer.
+	 */
+	brcmf_p2p_kunit_state.simulate_p2pdev_null_ifp = false;
+	brcmf_p2p_kunit_state.p2p_dev_get_err = -EIO;
+	brcmf_p2p_kunit_state.p2p_disc_disable_calls = 0;
+	wdev = brcmf_p2p_create_p2pdev(&cfg->p2p, cfg->wiphy, NULL);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(wdev));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(wdev), -EIO);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.p2p_disc_disable_calls, 1U);
+	KUNIT_EXPECT_NULL(test, cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif);
+	KUNIT_EXPECT_NULL(test, cfg->pub->iflist[1]);
+	KUNIT_EXPECT_FALSE(test, brcmf_cfg80211_vif_event_armed(cfg));
+	KUNIT_EXPECT_TRUE(test, list_empty(&cfg->vif_list));
+
+	brcmf_p2p_detach(&cfg->p2p);
+}
+
+static void brcmf_p2p_attach_detach_cancels_afx_work_test(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_pub *drvr;
+	struct wiphy *wiphy;
+	struct brcmf_bus *bus;
+	struct brcmf_proto *proto;
+	struct brcmf_cfg80211_vif *pri_vif;
+	struct brcmf_cfg80211_vif *dev_vif;
+	struct brcmf_if *pri_ifp;
+	struct brcmf_if *dev_ifp;
+	unsigned long rem;
+	s32 err;
+
+	/*
+	 * Allocate cfg via kzalloc (not kunit_kzalloc) so kfree(cfg) runs
+	 * right after brcmf_p2p_detach() and KASAN/DEBUG_OBJECTS_WORK catch
+	 * any uncanceled afx_work or UAF immediately.
+	 */
+	cfg = kzalloc_obj(*cfg);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	pri_vif = kunit_kzalloc(test, sizeof(*pri_vif), GFP_KERNEL);
+	pri_ifp = kunit_kzalloc(test, sizeof(*pri_ifp), GFP_KERNEL);
+	dev_ifp = kzalloc_obj(*dev_ifp);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, pri_vif);
+	KUNIT_ASSERT_NOT_NULL(test, pri_ifp);
+	KUNIT_ASSERT_NOT_NULL(test, dev_ifp);
+
+	drvr = wiphy_priv(wiphy);
+	mutex_init(&drvr->proto_block);
+	proto->set_dcmd = brcmf_p2p_kunit_set_dcmd;
+	proto->query_dcmd = brcmf_p2p_kunit_query_dcmd;
+	proto->del_if = brcmf_p2p_kunit_proto_del_if;
+	drvr->proto = proto;
+	drvr->bus_if = bus;
+	drvr->config = cfg;
+	drvr->wiphy = wiphy;
+	drvr->iflist[0] = pri_ifp;
+	bus->drvr = drvr;
+	bus->ops = &brcmf_p2p_kunit_bus_ops;
+	bus->state = BRCMF_BUS_UP;
+
+	cfg->pub = drvr;
+	cfg->wiphy = wiphy;
+	cfg->d11inf.io_type = BRCMU_D11AC_IOTYPE;
+	brcmu_d11_attach(&cfg->d11inf);
+	INIT_LIST_HEAD(&cfg->vif_list);
+	spin_lock_init(&cfg->vif_event.vif_event_lock);
+	init_waitqueue_head(&cfg->vif_event.vif_wq);
+
+	pri_vif->ifp = pri_ifp;
+	pri_vif->wdev.wiphy = wiphy;
+	pri_ifp->drvr = drvr;
+	pri_ifp->vif = pri_vif;
+
+	memset(&brcmf_p2p_kunit_state, 0, sizeof(brcmf_p2p_kunit_state));
+	init_completion(&brcmf_p2p_kunit_state.afx_entered);
+	brcmf_p2p_kunit_state.hold_afx_in_scan = true;
+
+	err = brcmf_p2p_attach(cfg, false);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_EXPECT_PTR_EQ(test, cfg->p2p.afx_hdl.afx_work.func,
+			    &brcmf_p2p_afx_handler);
+
+	dev_vif = brcmf_alloc_vif(cfg, NL80211_IFTYPE_P2P_DEVICE);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dev_vif));
+	dev_vif->ifp = dev_ifp;
+	dev_ifp->drvr = drvr;
+	dev_ifp->bsscfgidx = 1;
+	dev_ifp->ifidx = 1;
+	dev_ifp->vif = dev_vif;
+	drvr->iflist[1] = dev_ifp;
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = dev_vif;
+
+	WRITE_ONCE(cfg->p2p.afx_hdl.is_active, true);
+	set_bit(BRCMF_P2P_STATUS_FINDING_COMMON_CHANNEL, &cfg->p2p.status);
+	schedule_work(&cfg->p2p.afx_hdl.afx_work);
+
+	rem = wait_for_completion_timeout(&brcmf_p2p_kunit_state.afx_entered,
+					  HZ);
+	KUNIT_ASSERT_GT(test, rem, 0UL);
+
+	brcmf_p2p_detach(&cfg->p2p);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(brcmf_p2p_kunit_state.afx_finished));
+	KUNIT_EXPECT_NULL(test, drvr->iflist[1]);
+	drvr->config = NULL;
+	kfree(cfg);
+}
+
+static noinline void brcmf_p2p_kunit_poison_stack(void)
+{
+	u8 junk[128];
+
+	memset(junk, 0xaa, sizeof(junk));
+	barrier_data(junk);
+}
+
+static void brcmf_p2p_zero_init_firmware_buffers_test(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *pri_ifp;
+	struct wireless_dev *wdev;
+	u16 chanspec = 0;
+	int i;
+
+	brcmf_p2p_kunit_init_env(test, &cfg, &pri_ifp);
+	eth_random_addr(pri_ifp->mac_addr);
+
+	brcmf_p2p_kunit_poison_stack();
+	KUNIT_EXPECT_EQ(test,
+			brcmf_p2p_set_discover_state(pri_ifp,
+						     WL_P2P_DISC_ST_LISTEN,
+						     0x1006, 200),
+			0);
+	KUNIT_ASSERT_TRUE(test, brcmf_p2p_kunit_state.saw_disc_st);
+	/* Padding byte between u8 state and __le16 chspec must be zeroed. */
+	if (offsetof(struct brcmf_p2p_disc_st_le, chspec) > 1)
+		KUNIT_EXPECT_EQ(test,
+				brcmf_p2p_kunit_state.last_disc_st_bytes[1],
+				(u8)0);
+
+	brcmf_p2p_kunit_poison_stack();
+	brcmf_p2p_get_current_chanspec(&cfg->p2p, &chanspec);
+	KUNIT_ASSERT_TRUE(test, brcmf_p2p_kunit_state.saw_get_bssid);
+	for (i = 0; i < ETH_ALEN; i++)
+		KUNIT_EXPECT_EQ(test,
+				brcmf_p2p_kunit_state.last_get_bssid_in[i],
+				(u8)0);
+
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = NULL;
+	brcmf_p2p_kunit_state.simulate_p2pdev_add = true;
+	brcmf_p2p_kunit_state.p2p_dev_get_err = -EIO;
+	brcmf_p2p_kunit_poison_stack();
+	wdev = brcmf_p2p_create_p2pdev(&cfg->p2p, cfg->wiphy, NULL);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(wdev));
+	KUNIT_ASSERT_TRUE(test, brcmf_p2p_kunit_state.saw_p2p_dev_get);
+	for (i = 0; i < sizeof(u32); i++)
+		KUNIT_EXPECT_EQ(test,
+				brcmf_p2p_kunit_state.last_p2p_dev_in[i],
+				(u8)0);
+}
+
+static void brcmf_p2p_null_vif_guards_test(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+	struct brcmf_event_msg e = {
+		.datalen = sizeof(struct brcmf_rx_mgmt_data),
+		.bsscfgidx = 1,
+	};
+	struct brcmf_rx_mgmt_data rx = {};
+	u8 mac[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+
+	brcmf_p2p_kunit_init_env(test, &cfg, &ifp);
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = NULL;
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif = NULL;
+
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_abort_action_frame(cfg), -ENODEV);
+
+	set_bit(BRCMF_P2P_STATUS_WAITING_NEXT_ACT_FRAME, &cfg->p2p.status);
+	cfg->p2p.gon_req_action = true;
+	KUNIT_EXPECT_FALSE(test, brcmf_p2p_gon_req_collision(&cfg->p2p, mac));
+
+	ifp->vif = NULL;
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_notify_action_frame_rx(ifp, &e, &rx),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_p2p_notify_rx_mgmt_p2p_probereq(ifp, &e, &rx), 0);
+}
+
+static void brcmf_p2p_action_frame_and_listen_order_test(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+	struct ieee80211_channel ch6 = {
+		.band = NL80211_BAND_2GHZ,
+		.center_freq = 2437,
+		.hw_value = 6,
+	};
+	struct brcmf_fil_af_params_le *af_params;
+	struct brcmf_p2p_pub_act_frame *paf;
+
+	brcmf_p2p_kunit_init_env(test, &cfg, &ifp);
+
+	/* Duration above U16_MAX must clamp to U16_MAX, and status bit set pre-fw. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_p2p_discover_listen(&cfg->p2p, 6, U16_MAX + 500),
+			0);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.last_disc_dwell,
+			(u16)U16_MAX);
+	KUNIT_EXPECT_TRUE(test, brcmf_p2p_kunit_state.saw_listen_bit_in_state);
+	clear_bit(BRCMF_P2P_STATUS_DISCOVER_LISTEN, &cfg->p2p.status);
+
+	/* remain_on_channel must publish channel/cookie before firmware listen. */
+	set_bit(BRCMF_P2P_STATUS_ENABLED, &cfg->p2p.status);
+	cfg->p2p.remain_on_channel_cookie = 0x1111;
+	cfg->p2p.remain_on_channel.center_freq = 2412;
+	brcmf_p2p_kunit_state.p2p_state_err = -EIO;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_p2p_remain_on_channel(cfg->wiphy,
+						    &ifp->vif->wdev, &ch6,
+						    100, 0x2222, NULL),
+			-EIO);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.saw_roc_cookie_in_state,
+			0x2222U);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.saw_roc_freq_in_state,
+			2437U);
+	KUNIT_EXPECT_EQ(test, cfg->p2p.remain_on_channel_cookie, 0x1111U);
+	KUNIT_EXPECT_EQ(test, cfg->p2p.remain_on_channel.center_freq, 2412U);
+	KUNIT_EXPECT_FALSE(test,
+			   test_bit(BRCMF_P2P_STATUS_DISCOVER_LISTEN,
+				    &cfg->p2p.status));
+
+	/* tx_action_frame must publish af_sent_channel/wait_offchan pre-actframe. */
+	brcmf_p2p_kunit_state.p2p_state_err = 0;
+	cfg->p2p.remain_on_channel = ch6;
+	set_bit(BRCMF_P2P_STATUS_DISCOVER_LISTEN, &cfg->p2p.status);
+	set_bit(BRCMF_P2P_STATUS_SENDING_ACT_FRAME, &cfg->p2p.status);
+	cfg->p2p.wait_for_offchan_complete = true;
+	cfg->p2p.af_sent_channel = 0;
+	brcmf_p2p_kunit_state.fire_tx_complete_in_actframe = true;
+
+	af_params = kunit_kzalloc(test, sizeof(*af_params), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, af_params);
+	af_params->channel = cpu_to_le32(6);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_tx_action_frame(ifp, &cfg->p2p,
+							af_params),
+			0);
+	KUNIT_ASSERT_TRUE(test, brcmf_p2p_kunit_state.saw_actframe);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_p2p_kunit_state.saw_af_sent_channel_in_actframe,
+			6U);
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_p2p_kunit_state.saw_wait_offchan_in_actframe);
+
+	/* send_action_frame must reinit wait_next_af before extra listen. */
+	clear_bit(BRCMF_P2P_STATUS_DISCOVER_LISTEN, &cfg->p2p.status);
+	clear_bit(BRCMF_P2P_STATUS_SENDING_ACT_FRAME, &cfg->p2p.status);
+	cfg->p2p.afx_hdl.my_listen_chan = 6;
+	complete(&cfg->p2p.wait_next_af);
+	KUNIT_ASSERT_TRUE(test, completion_done(&cfg->p2p.wait_next_af));
+	brcmf_p2p_kunit_state.saw_disc_st = false;
+	brcmf_p2p_kunit_state.saw_wait_next_af_done_in_state = true;
+	brcmf_p2p_kunit_state.complete_wait_next_af_in_state = true;
+
+	memset(af_params, 0, sizeof(*af_params));
+	af_params->channel = cpu_to_le32(6);
+	af_params->action_frame.len = cpu_to_le16(sizeof(*paf));
+	paf = (struct brcmf_p2p_pub_act_frame *)af_params->action_frame.data;
+	paf->category = WLAN_CATEGORY_PUBLIC;
+	paf->action = WLAN_PUB_ACTION_VENDOR_SPECIFIC;
+	memcpy(paf->oui, P2P_OUI, P2P_OUI_LEN);
+	paf->oui_type = WLAN_OUI_TYPE_WFA_P2P;
+	paf->subtype = P2P_PAF_GON_RSP;
+
+	KUNIT_EXPECT_TRUE(test, brcmf_p2p_send_action_frame(ifp, af_params));
+	KUNIT_EXPECT_TRUE(test, brcmf_p2p_kunit_state.saw_disc_st);
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_p2p_kunit_state.saw_wait_next_af_done_in_state);
+}
+
+static void brcmf_p2p_add_vif_and_timeout_cleanup_test(struct kunit *test)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *pri_ifp;
+	struct net_device *pri_ndev;
+	struct brcmf_cfg80211_vif *dev_vif_sentinel;
+	struct vif_params params = {};
+	struct wireless_dev *wdev;
+
+	brcmf_p2p_kunit_init_env(test, &cfg, &pri_ifp);
+	mutex_init(&cfg->wiphy->mtx);
+	wiphy_net_set(cfg->wiphy, &init_net);
+
+	pri_ndev = alloc_netdev(sizeof(struct brcmf_if), "wlan%d",
+				NET_NAME_UNKNOWN, ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, pri_ndev);
+	pri_ifp = netdev_priv(pri_ndev);
+	pri_ifp->ndev = pri_ndev;
+	pri_ifp->drvr = cfg->pub;
+	pri_ifp->vif = cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif;
+	eth_random_addr(pri_ifp->mac_addr);
+	cfg->pub->iflist[0] = pri_ifp;
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif->ifp = pri_ifp;
+	dev_vif_sentinel = cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif;
+
+	/* 1. add_vif with NULL ifp->ndev must fail cleanly without touching DEVICE. */
+	brcmf_p2p_kunit_state.simulate_p2p_ifadd_no_ndev = true;
+	wdev = brcmf_p2p_add_vif(cfg->wiphy, "p2p0", NET_NAME_USER,
+				 NL80211_IFTYPE_P2P_GO, &params);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(wdev));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(wdev), -ENODEV);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.p2p_ifdel_calls, 1U);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.proto_del_if_calls, 1U);
+	KUNIT_EXPECT_NULL(test, cfg->pub->iflist[1]);
+	KUNIT_EXPECT_EQ(test, cfg->pub->if2bss[1], -1);
+	KUNIT_EXPECT_PTR_EQ(test, cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif,
+			    dev_vif_sentinel);
+	KUNIT_EXPECT_TRUE(test, list_empty(&cfg->vif_list));
+
+	/* 2. add_vif net_attach failure must release firmware BSS and proto state. */
+	brcmf_p2p_kunit_state.simulate_p2p_ifadd_no_ndev = false;
+	brcmf_p2p_kunit_state.simulate_p2p_ifadd_with_ndev = true;
+	brcmf_p2p_kunit_state.p2p_ifdel_calls = 0;
+	brcmf_p2p_kunit_state.proto_del_if_calls = 0;
+	rtnl_lock();
+	wiphy_lock(cfg->wiphy);
+	wdev = brcmf_p2p_add_vif(cfg->wiphy, "bad/name", NET_NAME_USER,
+				 NL80211_IFTYPE_P2P_CLIENT, &params);
+	wiphy_unlock(cfg->wiphy);
+	rtnl_unlock();
+	KUNIT_EXPECT_TRUE(test, IS_ERR(wdev));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(wdev), -EBADE);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.p2p_ifdel_calls, 1U);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.proto_del_if_calls, 1U);
+	KUNIT_EXPECT_NULL(test, cfg->pub->iflist[1]);
+	KUNIT_EXPECT_EQ(test, cfg->pub->if2bss[1], -1);
+	KUNIT_EXPECT_TRUE(test, list_empty(&cfg->vif_list));
+
+	/* 3. add_vif timeout with raced IF_ADD must remove raced ifp/vif safely. */
+	brcmf_p2p_kunit_state.simulate_p2p_ifadd_with_ndev = false;
+	brcmf_p2p_kunit_state.simulate_p2p_ifadd_timeout_raced = true;
+	brcmf_p2p_kunit_state.p2p_ifdel_calls = 0;
+	brcmf_p2p_kunit_state.proto_del_if_calls = 0;
+	wdev = brcmf_p2p_add_vif(cfg->wiphy, "p2p0", NET_NAME_USER,
+				 NL80211_IFTYPE_P2P_CLIENT, &params);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(wdev));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(wdev), -EIO);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.p2p_ifdel_calls, 1U);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.proto_del_if_calls, 1U);
+	KUNIT_EXPECT_NULL(test, cfg->pub->iflist[1]);
+	KUNIT_EXPECT_TRUE(test, list_empty(&cfg->vif_list));
+
+	/* 4. create_p2pdev timeout with raced IF_ADD must tear down raced ifp/vif. */
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = NULL;
+	brcmf_p2p_kunit_state.simulate_p2pdev_timeout_raced_ifp = true;
+	brcmf_p2p_kunit_state.p2p_disc_disable_calls = 0;
+	wdev = brcmf_p2p_create_p2pdev(&cfg->p2p, cfg->wiphy, NULL);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(wdev));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(wdev), -EIO);
+	KUNIT_EXPECT_EQ(test, brcmf_p2p_kunit_state.p2p_disc_disable_calls, 1U);
+	KUNIT_EXPECT_NULL(test, cfg->pub->iflist[1]);
+	KUNIT_EXPECT_TRUE(test, list_empty(&cfg->vif_list));
+
+	free_netdev(pri_ndev);
+}
+
 static struct kunit_case brcmf_p2p_kunit_cases[] = {
 	KUNIT_CASE(brcmf_p2p_run_escan_packs_nodfs_test),
 	KUNIT_CASE(brcmf_p2p_find_listen_channel_short_attr_test),
 	KUNIT_CASE(brcmf_p2p_scan_common_channel_bounds_test),
 	KUNIT_CASE(brcmf_p2p_escan_and_af_len_bounds_test),
+	KUNIT_CASE(brcmf_p2p_del_vif_early_exit_disarms_vif_event_test),
+	KUNIT_CASE(brcmf_p2p_create_p2pdev_error_cleanup_test),
+	KUNIT_CASE(brcmf_p2p_attach_detach_cancels_afx_work_test),
+	KUNIT_CASE(brcmf_p2p_zero_init_firmware_buffers_test),
+	KUNIT_CASE(brcmf_p2p_null_vif_guards_test),
+	KUNIT_CASE(brcmf_p2p_action_frame_and_listen_order_test),
+	KUNIT_CASE_SLOW(brcmf_p2p_add_vif_and_timeout_cleanup_test),
 	{}
 };
 

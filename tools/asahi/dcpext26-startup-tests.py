@@ -138,7 +138,7 @@ identity+=parser[parser.index('#define DCP_PARSE_HEADER'):parser.index('static i
 # Drop the audio-only helper region from the extracted prefix.
 identity=re.sub(r'#if IS_ENABLED\(CONFIG_DRM_APPLE_AUDIO\).*?#endif','',identity,flags=re.S)
 identity+=block(parser,'struct iterator {')+'\n'+fn(parser,'iterator_begin')+'\n'+fn(parser,'parse')+'\n'+fn(parser,'parse_epic_service_init')+'\n'
-for name in ['afk_service_reclaimable','afk_service_reinit','afk_service_discard','afk_service_publish','afk_service_matches','afk_service_supersede','afk_service_held']:
+for name in ['afk_service_reclaimable','afk_service_reinit','afk_service_discard','afk_service_publish','afk_service_matches','afk_service_replaced_locked','afk_service_supersede','afk_service_held']:
     identity+=fn(h,name)+'\n'
 identity+=fn(dptx,'dptx_native_controllers_ready')+'\n'+fn(dptx,'dptx_native_controller_prepare')+'\n'+fn(dptx,'dptx_controller_service_init')+'\n'
 # No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP.

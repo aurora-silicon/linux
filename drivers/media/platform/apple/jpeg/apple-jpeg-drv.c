@@ -635,10 +635,11 @@ static void aj_fill_colorimetry(struct v4l2_pix_format_mplane *pix)
 }
 
 /* Raw input: Y rows then interleaved CbCr rows in one buffer. */
-static void aj_fill_raw(const struct apple_jpeg *jpeg, struct v4l2_pix_format_mplane *pix)
+VISIBLE_IF_KUNIT void aj_fill_raw(const struct apple_jpeg *jpeg,
+				  struct v4l2_pix_format_mplane *pix)
 {
 	enum apple_jpeg_subsampling ss = aj_subsampling(jpeg, pix->pixelformat);
-	u32 w = clamp_t(u32, ALIGN(pix->width, 2), AJ_MIN_SIZE, AJ_MAX_SIZE);
+	u32 w = ALIGN(clamp_t(u32, pix->width, AJ_MIN_SIZE, AJ_MAX_SIZE), 2);
 	u32 h = clamp_t(u32, pix->height, AJ_MIN_SIZE, AJ_MAX_SIZE);
 	struct apple_jpeg_layout layout;
 
@@ -656,6 +657,7 @@ static void aj_fill_raw(const struct apple_jpeg *jpeg, struct v4l2_pix_format_mp
 	pix->plane_fmt[0].sizeimage = layout.sizeimage;
 	aj_fill_colorimetry(pix);
 }
+EXPORT_SYMBOL_IF_KUNIT(aj_fill_raw);
 
 /*
  * The coded format follows the raw one. @keep is a JPEG buffer size already
@@ -1360,6 +1362,11 @@ static int aj_init_queue(struct apple_jpeg_ctx *ctx, struct vb2_queue *q, u32 ty
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	q->lock = &ctx->jpeg->lock;
 	q->dev = ctx->jpeg->dev;
+	/*
+	 * The decoder also reads from the picture it writes. An imported DMA-BUF
+	 * is mapped for the queue direction only, and the DART faults the read.
+	 */
+	q->bidirectional = ctx->dec && V4L2_TYPE_IS_CAPTURE(type);
 	return vb2_queue_init(q);
 }
 
@@ -1942,6 +1949,14 @@ void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
 	spin_unlock_irqrestore(&ctx->drain_lock, flags);
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_get_dec_state);
+
+int aj_kunit_queue_init(struct apple_jpeg_ctx *ctx, bool dec,
+			struct vb2_queue *src, struct vb2_queue *dst)
+{
+	ctx->dec = dec;
+	return aj_queue_init(ctx, src, dst);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_queue_init);
 
 int aj_kunit_dec_selection(struct apple_jpeg_ctx *ctx, u32 width, u32 height,
 			   struct v4l2_selection *s)

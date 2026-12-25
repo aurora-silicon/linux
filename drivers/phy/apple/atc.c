@@ -10486,15 +10486,6 @@ static void atcphy_sleep_finish(struct apple_atcphy *atcphy, bool kept)
 	atcphy_sleep_ss_up(atcphy);
 }
 
-void apple_atcphy_sleep_finish(struct phy *usb2_phy, bool kept)
-{
-	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
-
-	if (atcphy)
-		atcphy_sleep_finish(atcphy, kept);
-}
-EXPORT_SYMBOL_GPL(apple_atcphy_sleep_finish);
-
 static void atcphy_sleep_finish_work(struct work_struct *work)
 {
 	struct apple_atcphy *atcphy = container_of(work, struct apple_atcphy, sleep_finish_work);
@@ -10804,8 +10795,18 @@ static int atcphy_suspend(struct device *dev)
 
 	guard(mutex)(&atcphy->lock);
 	atcphy->pd_hold_sleep = false;
-	/* An incomplete common epoch has no qualified sleep handoff. */
-	if (atcphy->mode_dirty)
+	/*
+	 * An incomplete common epoch has no qualified sleep handoff. A cable's
+	 * orientation alone also marks the mode dirty, for the mode change that
+	 * follows. None follows a cable without data, such as a charger's:
+	 * nothing is powered then, and nothing is left to finish.
+	 */
+	if (atcphy->mode_dirty &&
+	    (atcphy->mode != APPLE_ATCPHY_MODE_OFF ||
+	     atcphy->typec_mode != APPLE_ATCPHY_MODE_OFF ||
+	     atcphy->t8132_common_owned || atcphy->t8132_failed ||
+	     atcphy->pipe_dirty || atcphy->pipe_pending ||
+	     atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY))
 		return -EBUSY;
 	if (atcphy->cio_sleep.prepared) {
 		atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
@@ -11158,7 +11159,33 @@ static struct platform_driver atcphy_driver = {
 	.probe = atcphy_probe,
 	.shutdown = atcphy_shutdown,
 };
-module_platform_driver(atcphy_driver);
+
+static const struct apple_atc_dp_ops atcphy_dp_ops = {
+	.tunnel_open = apple_atc_dp_tunnel_open,
+	.tunnel_rate = apple_atc_dp_tunnel_rate,
+	.tunnel_rate_source = apple_atc_dp_tunnel_rate_source,
+};
+
+static int __init atcphy_init(void)
+{
+	int ret;
+
+	ret = apple_atc_dp_register_ops(&atcphy_dp_ops);
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&atcphy_driver);
+	if (ret)
+		apple_atc_dp_unregister_ops(&atcphy_dp_ops);
+	return ret;
+}
+module_init(atcphy_init);
+
+static void __exit atcphy_exit(void)
+{
+	apple_atc_dp_unregister_ops(&atcphy_dp_ops);
+	platform_driver_unregister(&atcphy_driver);
+}
+module_exit(atcphy_exit);
 
 MODULE_AUTHOR("Sven Peter <sven@kernel.org>");
 MODULE_DESCRIPTION("Apple Type-C PHY driver");

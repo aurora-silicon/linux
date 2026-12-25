@@ -3,6 +3,7 @@
  * Copyright (c) 2014 Broadcom Corporation
  */
 
+#include <linux/lockdep.h>
 #include <linux/types.h>
 #include <linux/netdevice.h>
 
@@ -40,12 +41,14 @@ void brcmf_commonring_config(struct brcmf_commonring *commonring, u16 depth,
 	}
 	commonring->was_full = false;
 	commonring->r_ptr = 0;
-	if (commonring->cr_write_rptr)
-		commonring->cr_write_rptr(commonring->cr_ctx);
 	commonring->w_ptr = 0;
-	if (commonring->cr_write_wptr)
-		commonring->cr_write_wptr(commonring->cr_ctx);
 	commonring->f_ptr = 0;
+	if (buf_addr && depth) {
+		if (commonring->cr_write_rptr)
+			commonring->cr_write_rptr(commonring->cr_ctx);
+		if (commonring->cr_write_wptr)
+			commonring->cr_write_wptr(commonring->cr_ctx);
+	}
 }
 
 static bool brcmf_commonring_valid(const struct brcmf_commonring *commonring)
@@ -113,6 +116,8 @@ bool brcmf_commonring_write_available(struct brcmf_commonring *commonring)
 {
 	u16 available;
 	bool retry = true;
+
+	lockdep_assert_held(&commonring->lock);
 
 again:
 	if (!brcmf_commonring_valid(commonring))
@@ -384,6 +389,16 @@ static void brcmf_cr_kunit_init(struct brcmf_commonring *ring,
 	ctx->write_wptr_calls = 0;
 }
 
+static bool brcmf_cr_kunit_write_available(struct brcmf_commonring *ring)
+{
+	bool avail;
+
+	brcmf_commonring_lock(ring);
+	avail = brcmf_commonring_write_available(ring);
+	brcmf_commonring_unlock(ring);
+	return avail;
+}
+
 static void brcmf_commonring_invalid_state_rejected_test(struct kunit *test)
 {
 	struct brcmf_commonring ring;
@@ -395,7 +410,7 @@ static void brcmf_commonring_invalid_state_rejected_test(struct kunit *test)
 	brcmf_cr_kunit_init(&ring, &ctx, 0, 16, buf);
 	alloced = 0xdead;
 	n_items = 0xdead;
-	KUNIT_EXPECT_FALSE(test, brcmf_commonring_write_available(&ring));
+	KUNIT_EXPECT_FALSE(test, brcmf_cr_kunit_write_available(&ring));
 	KUNIT_EXPECT_NULL(test, brcmf_commonring_reserve_for_write(&ring));
 	KUNIT_EXPECT_NULL(test,
 			  brcmf_commonring_reserve_for_write_multiple(&ring, 2,
@@ -419,7 +434,7 @@ static void brcmf_commonring_invalid_state_rejected_test(struct kunit *test)
 	ring.w_ptr = 4;
 	alloced = 0xbeef;
 	n_items = 0xbeef;
-	KUNIT_EXPECT_FALSE(test, brcmf_commonring_write_available(&ring));
+	KUNIT_EXPECT_FALSE(test, brcmf_cr_kunit_write_available(&ring));
 	KUNIT_EXPECT_NULL(test, brcmf_commonring_reserve_for_write(&ring));
 	KUNIT_EXPECT_NULL(test,
 			  brcmf_commonring_reserve_for_write_multiple(&ring, 2,
@@ -437,7 +452,7 @@ static void brcmf_commonring_invalid_state_rejected_test(struct kunit *test)
 	ring.w_ptr = 2;
 	alloced = 1;
 	n_items = 1;
-	KUNIT_EXPECT_FALSE(test, brcmf_commonring_write_available(&ring));
+	KUNIT_EXPECT_FALSE(test, brcmf_cr_kunit_write_available(&ring));
 	KUNIT_EXPECT_NULL(test, brcmf_commonring_reserve_for_write(&ring));
 	KUNIT_EXPECT_NULL(test,
 			  brcmf_commonring_reserve_for_write_multiple(&ring, 2,
@@ -454,7 +469,7 @@ static void brcmf_commonring_invalid_state_rejected_test(struct kunit *test)
 	ring.w_ptr = 12;
 	alloced = 1;
 	n_items = 1;
-	KUNIT_EXPECT_FALSE(test, brcmf_commonring_write_available(&ring));
+	KUNIT_EXPECT_FALSE(test, brcmf_cr_kunit_write_available(&ring));
 	KUNIT_EXPECT_NULL(test, brcmf_commonring_reserve_for_write(&ring));
 	KUNIT_EXPECT_NULL(test,
 			  brcmf_commonring_reserve_for_write_multiple(&ring, 2,
@@ -483,7 +498,7 @@ static void brcmf_commonring_update_cb_errors_and_oob_test(struct kunit *test)
 	ctx.update_rptr_ret = -EIO;
 	ctx.set_rptr = true;
 	ctx.next_rptr = 3;
-	KUNIT_EXPECT_FALSE(test, brcmf_commonring_write_available(&ring));
+	KUNIT_EXPECT_FALSE(test, brcmf_cr_kunit_write_available(&ring));
 	KUNIT_EXPECT_EQ(test, ring.r_ptr, (u16)0);
 	KUNIT_EXPECT_NULL(test, brcmf_commonring_reserve_for_write(&ring));
 	KUNIT_EXPECT_EQ(test, ring.r_ptr, (u16)0);
@@ -497,7 +512,7 @@ static void brcmf_commonring_update_cb_errors_and_oob_test(struct kunit *test)
 	/* cr_update_rptr returning 0 with OOB r_ptr must fail and restore r_ptr. */
 	ctx.update_rptr_ret = 0;
 	ctx.next_rptr = 8;
-	KUNIT_EXPECT_FALSE(test, brcmf_commonring_write_available(&ring));
+	KUNIT_EXPECT_FALSE(test, brcmf_cr_kunit_write_available(&ring));
 	KUNIT_EXPECT_EQ(test, ring.r_ptr, (u16)0);
 	ctx.next_rptr = U16_MAX;
 	KUNIT_EXPECT_NULL(test, brcmf_commonring_reserve_for_write(&ring));
@@ -516,7 +531,7 @@ static void brcmf_commonring_update_cb_errors_and_oob_test(struct kunit *test)
 	ctx.update_rptr_ret = -EIO;
 	ctx.set_rptr = true;
 	ctx.next_rptr = 10;
-	KUNIT_EXPECT_FALSE(test, brcmf_commonring_write_available(&ring));
+	KUNIT_EXPECT_FALSE(test, brcmf_cr_kunit_write_available(&ring));
 	KUNIT_EXPECT_EQ(test, ring.r_ptr, (u16)2);
 	KUNIT_EXPECT_TRUE(test, ring.was_full);
 
@@ -692,7 +707,7 @@ static void brcmf_commonring_normal_write_read_wrap_test(struct kunit *test)
 	/* Firmware consumes 4 items; write_available recovers and clears was_full. */
 	ctx.set_rptr = true;
 	ctx.next_rptr = 4;
-	KUNIT_EXPECT_TRUE(test, brcmf_commonring_write_available(&ring));
+	KUNIT_EXPECT_TRUE(test, brcmf_cr_kunit_write_available(&ring));
 	KUNIT_EXPECT_FALSE(test, ring.was_full);
 
 	/* Single reserve wraps w_ptr from 7 to 0, then writes slots 0 and 1. */
@@ -725,7 +740,7 @@ static void brcmf_commonring_normal_write_read_wrap_test(struct kunit *test)
 	ring.r_ptr = 0;
 	ring.w_ptr = 7;
 	ring.was_full = false;
-	KUNIT_EXPECT_FALSE(test, brcmf_commonring_write_available(&ring));
+	KUNIT_EXPECT_FALSE(test, brcmf_cr_kunit_write_available(&ring));
 	KUNIT_EXPECT_TRUE(test, ring.was_full);
 	KUNIT_EXPECT_NULL(test, brcmf_commonring_reserve_for_write(&ring));
 	ptr = brcmf_commonring_get_read_ptr(&ring, &n_items);
@@ -736,12 +751,55 @@ static void brcmf_commonring_normal_write_read_wrap_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, brcmf_commonring_write_complete(&ring), -EIO);
 }
 
+static void brcmf_commonring_config_lock_init_and_reconfig_test(struct kunit *test)
+{
+	struct brcmf_commonring ring = {};
+	struct brcmf_cr_kunit_ctx ctx = {};
+	u8 buf[8 * 16];
+
+	ctx.ring = &ring;
+	brcmf_commonring_register_cb(&ring,
+				     brcmf_cr_kunit_ring_bell,
+				     brcmf_cr_kunit_update_rptr,
+				     brcmf_cr_kunit_update_wptr,
+				     brcmf_cr_kunit_write_rptr,
+				     brcmf_cr_kunit_write_wptr,
+				     &ctx);
+
+	/*
+	 * Pre-initializing an empty flowring sets up commonring->lock once
+	 * without pushing indices to the device.
+	 */
+	brcmf_commonring_config(&ring, 0, 0, NULL);
+	KUNIT_EXPECT_TRUE(test, ring.inited);
+	KUNIT_EXPECT_NULL(test, ring.buf_addr);
+	KUNIT_EXPECT_EQ(test, ring.depth, (u16)0);
+	KUNIT_EXPECT_EQ(test, ctx.write_rptr_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.write_wptr_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, brcmf_cr_kunit_write_available(&ring));
+
+	/*
+	 * Reconfiguring under commonring->lock must preserve the held lock,
+	 * publish the buffer, and reset device indices once.
+	 */
+	brcmf_commonring_lock(&ring);
+	brcmf_commonring_config(&ring, 8, 16, buf);
+	KUNIT_EXPECT_TRUE(test, brcmf_commonring_write_available(&ring));
+	brcmf_commonring_unlock(&ring);
+
+	KUNIT_EXPECT_PTR_EQ(test, ring.buf_addr, &buf[0]);
+	KUNIT_EXPECT_EQ(test, ring.depth, (u16)8);
+	KUNIT_EXPECT_EQ(test, ctx.write_rptr_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.write_wptr_calls, 1U);
+}
+
 static struct kunit_case brcmf_commonring_cases[] = {
 	KUNIT_CASE(brcmf_commonring_invalid_state_rejected_test),
 	KUNIT_CASE(brcmf_commonring_update_cb_errors_and_oob_test),
 	KUNIT_CASE(brcmf_commonring_write_cancel_wrap_test),
 	KUNIT_CASE(brcmf_commonring_read_complete_bounds_test),
 	KUNIT_CASE(brcmf_commonring_normal_write_read_wrap_test),
+	KUNIT_CASE(brcmf_commonring_config_lock_init_and_reconfig_test),
 	{}
 };
 

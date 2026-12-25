@@ -27,13 +27,16 @@ apple-sleep-y = sleep.o sleep-perf-step.o
 obj-$(CONFIG_APPLE_SOC_SLEEP) += t6041-sleep.o
 
 obj-$(CONFIG_APPLE_RTKIT) += apple-rtkit.o
-apple-rtkit-y = rtkit.o rtkit-crashlog.o rtkit-hib-handoff.o
+apple-rtkit-y = rtkit.o rtkit-crashlog.o rtkit-hib-handoff.o rtkit-v27-late.o
 
 obj-$(CONFIG_APPLE_RTKIT_HELPER) += apple-rtkit-helper.o
 apple-rtkit-helper-y = rtkit-helper.o
 
 obj-$(CONFIG_APPLE_SART) += apple-sart.o
 apple-sart-y = sart.o
+
+obj-$(CONFIG_APPLE_DISPLAY_OPS) += apple-display-ops.o
+apple-display-ops-y := display-ops.o
 
 obj-$(CONFIG_APPLE_DISPLAY_GATE) += apple-display-gate.o
 apple-display-gate-y := display-gate.o t6030-pmp.dtbo.o

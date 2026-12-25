@@ -14,6 +14,10 @@ def _read_dcp_unit(self, *args, **kwargs):
     fabric = self.with_name('dcp-fabric.c')
     if self.name == 'dcp.c' and self.parent.name == 'apple' and fabric.exists():
         text += '\n' + _read_text(fabric, *args, **kwargs)
+    # Likewise the CD321x/SN201202x variants, split from tipd/core.c to apple.c.
+    apple = self.with_name('apple.c')
+    if self.name == 'core.c' and self.parent.name == 'tipd' and apple.exists():
+        text += '\n' + _read_text(apple, *args, **kwargs)
     return text
 
 

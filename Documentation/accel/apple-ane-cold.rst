@@ -23,8 +23,8 @@ ExclaveCore or other ANE owner and left the engine untouched. This is boot
 evidence, not an operator opt-in, and no DTS supplies it. A loader that cannot
 know this must omit it. kexec copies it, see Start_.
 
-``t8140.dtsi``, ``t6050-ane.dtsi``, ``t6050-j775c.dts`` and
-``t8152-j873-ane.dtsi`` carry two disabled ``/reserved-memory`` placeholders,
+``t8140.dtsi``, ``t6050-ane.dtsi`` and ``t8152-j873-ane.dtsi`` carry two
+disabled ``/reserved-memory`` placeholders,
 ``ane_fw_text: ane-firmware-text@0`` and ``ane_fw_data: ane-firmware-data@0``
 (``compatible = "apple,asc-mem"``, ``reg = <0 0 0 0>``, ``no-map``), which the
 ANE node already references by ``memory-region`` with the names
@@ -74,9 +74,11 @@ The platform device's ``firmware_stage`` attribute reports ``unverified``,
 ``probe``, ``map``, ``boot``, ``startup``, ``program`` or ``quarantined``. The
 driver goes through them by itself.
 
-Root can also write a stage, but only while there is no accel node. Once there
-is one, the driver refuses every write with ``-EBUSY``, because the first
-request starts the firmware from ``probe``.
+Root can also write a stage, but only while there is no accel node, for example
+because ``probe`` or the registration of the node failed. Without a valid
+hand-off the attribute does not exist. Once there is a node, the driver refuses
+every write with ``-EBUSY``, because the first request starts the firmware from
+``probe``.
 
 The engine block and its DARTs sit behind ANE_SYS, and an access to them while
 it is off stalls the bus. ANE_SYS is no cold marker: it can read on while genpd
