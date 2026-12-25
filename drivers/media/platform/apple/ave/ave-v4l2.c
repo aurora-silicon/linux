@@ -25,14 +25,17 @@
 #define AVE_NAME		"apple-ave"
 
 /*
- * Frame size limits and input stride alignment: 320x240 up to 4096x4096,
- * bounded by each codec's sample-area limit so landscape and portrait 4K
- * (4096x2304, 2160x3840) are both accepted.
+ * Frame size limits and input stride alignment: 320x240 up to 4096x4096
+ * (bounded by each codec's sample-area limit so landscape and portrait 4K
+ * are both accepted), and up to 8192x4352 (HEVC Level 6.2) on variants with
+ * hevc_8k enabled while H.264 stays clamped to 4096x4096.
  */
 #define AVE_MIN_W		320
 #define AVE_MIN_H		240
 #define AVE_MAX_W		4096
 #define AVE_MAX_H		4096
+#define AVE_HEVC_8K_MAX_W	8192
+#define AVE_HEVC_8K_MAX_H	4352
 #define AVE_STEP		16
 #define AVE_STRIDE_ALIGN	64
 #define AVE_DEFAULT_W		1920
@@ -118,21 +121,37 @@ static bool ave_raw_fmt_ok(const struct ave_dev *ave, u32 coded, u32 fourcc)
 }
 
 /*
- * HEVC Main tier levels 5 to 5.2 allow at most 8,912,896 luma samples, and
- * H.264 Level 5.2 allows at most 36,864 macroblocks (9,437,184 luma samples).
+ * HEVC Main tier levels 5 to 5.2 allow at most 8,912,896 luma samples,
+ * levels 6 to 6.2 allow at most 35,651,584 luma samples (on hevc_8k variants),
+ * and H.264 Level 5.2 allows at most 36,864 macroblocks (9,437,184 samples).
  */
 #define AVE_HEVC_MAX_SAMPLES	8912896
+#define AVE_HEVC_L6_MAX_SAMPLES	35651584
 #define AVE_H264_MAX_SAMPLES	(36864U * 256U)
 
-/* @coded is the coded format the size is for: cap the picture area. */
-static void ave_clamp_size(u32 coded, u32 *w, u32 *h)
+static u32 ave_max_w(const struct ave_dev *ave, u32 coded)
 {
-	u32 max_samples = coded == V4L2_PIX_FMT_HEVC ? AVE_HEVC_MAX_SAMPLES :
-						       AVE_H264_MAX_SAMPLES;
+	return (coded == V4L2_PIX_FMT_HEVC && ave_hevc_8k_supported(ave)) ?
+		AVE_HEVC_8K_MAX_W : AVE_MAX_W;
+}
+
+static u32 ave_max_h(const struct ave_dev *ave, u32 coded)
+{
+	return (coded == V4L2_PIX_FMT_HEVC && ave_hevc_8k_supported(ave)) ?
+		AVE_HEVC_8K_MAX_H : AVE_MAX_H;
+}
+
+/* @coded is the coded format the size is for: cap the picture area. */
+static void ave_clamp_size(const struct ave_dev *ave, u32 coded, u32 *w, u32 *h)
+{
+	bool hevc_8k = coded == V4L2_PIX_FMT_HEVC && ave_hevc_8k_supported(ave);
+	u32 max_samples = coded == V4L2_PIX_FMT_HEVC ?
+		(hevc_8k ? AVE_HEVC_L6_MAX_SAMPLES : AVE_HEVC_MAX_SAMPLES) :
+		AVE_H264_MAX_SAMPLES;
 	u32 cw;
 
-	*w = ALIGN(clamp_t(u32, *w, AVE_MIN_W, AVE_MAX_W), 2);
-	*h = ALIGN(clamp_t(u32, *h, AVE_MIN_H, AVE_MAX_H), 2);
+	*w = ALIGN(clamp_t(u32, *w, AVE_MIN_W, ave_max_w(ave, coded)), 2);
+	*h = ALIGN(clamp_t(u32, *h, AVE_MIN_H, ave_max_h(ave, coded)), 2);
 	cw = ALIGN(*w, 16);
 	if ((u64)cw * ALIGN(*h, 16) > max_samples)
 		*h = rounddown(max_samples / cw, 16);
@@ -148,21 +167,22 @@ static void ave_clamp_size(u32 coded, u32 *w, u32 *h)
 static void ave_fill_raw(const struct ave_dev *ave,
 			 struct v4l2_pix_format_mplane *f, u32 coded)
 {
-	u32 y_stride, uv_stride, height, bytes;
+	u32 y_stride, uv_stride, height, bytes, max_w;
 
 	if (!ave_raw_fmt_ok(ave, coded, f->pixelformat))
 		f->pixelformat = V4L2_PIX_FMT_NV12;
 	bytes = ave_fmt_is_10bit(f->pixelformat) ? 2 : 1;
-	ave_clamp_size(coded, &f->width, &f->height);
+	ave_clamp_size(ave, coded, &f->width, &f->height);
+	max_w = ave_max_w(ave, coded);
 	/* Keep a client's stride, within reason, rounded to 64 bytes. */
 	y_stride = ALIGN(clamp_t(u32, f->plane_fmt[0].bytesperline, f->width * bytes,
-				 2 * AVE_MAX_W * bytes),
+				 2 * max_w * bytes),
 			 AVE_STRIDE_ALIGN);
 	height = ALIGN(f->height, AVE_STEP);
 	if (ave_fmt_is_mplane(f->pixelformat)) {
 		uv_stride = f->plane_fmt[1].bytesperline ?
 			    ALIGN(clamp_t(u32, f->plane_fmt[1].bytesperline,
-					  f->width * bytes, 2 * AVE_MAX_W * bytes),
+					  f->width * bytes, 2 * max_w * bytes),
 				  AVE_STRIDE_ALIGN) :
 			    y_stride;
 		f->num_planes = 2;
@@ -182,18 +202,20 @@ static void ave_fill_raw(const struct ave_dev *ave,
 	memset(f->reserved, 0, sizeof(f->reserved));
 }
 
-static void ave_fill_coded(struct v4l2_pix_format_mplane *f)
+static void ave_fill_coded(const struct ave_dev *ave,
+			   struct v4l2_pix_format_mplane *f)
 {
 	u32 min;
 
 	if (!ave_fmt_listed(ave_coded_fmts, ARRAY_SIZE(ave_coded_fmts), f->pixelformat))
 		f->pixelformat = ave_coded_fmts[0];
-	ave_clamp_size(f->pixelformat, &f->width, &f->height);
+	ave_clamp_size(ave, f->pixelformat, &f->width, &f->height);
 	/* The firmware's coded-data capacity plus parameter sets and headers. */
 	min = ALIGN(3 * ALIGN(f->width, 32) * ALIGN(f->height, 16) / 2, SZ_16K) + SZ_64K;
 	f->num_planes = 1;
 	f->plane_fmt[0].bytesperline = 0;
-	f->plane_fmt[0].sizeimage = clamp_t(u32, f->plane_fmt[0].sizeimage, min, SZ_32M);
+	f->plane_fmt[0].sizeimage = clamp_t(u32, f->plane_fmt[0].sizeimage, min,
+					    max_t(u32, min, SZ_32M));
 	f->field = V4L2_FIELD_NONE;
 	memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
 	memset(f->reserved, 0, sizeof(f->reserved));
@@ -222,7 +244,7 @@ static void ave_reset_fmts(struct ave_ctx *ctx)
 							     V4L2_PIX_FMT_H264;
 	dst->width = AVE_DEFAULT_W;
 	dst->height = AVE_DEFAULT_H;
-	ave_fill_coded(dst);
+	ave_fill_coded(ctx->ave, dst);
 
 	memset(src, 0, sizeof(*src));
 	src->width = dst->width;
@@ -276,14 +298,19 @@ static int ave_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *
 static int ave_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
 {
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
+	bool coded_fmt = ave_fmt_listed(ave_coded_fmts, ARRAY_SIZE(ave_coded_fmts),
+					fs->pixel_format);
+	u32 coded;
 
 	if (fs->index ||
-	    (!ave_fmt_listed(ave_coded_fmts, ARRAY_SIZE(ave_coded_fmts), fs->pixel_format) &&
+	    (!coded_fmt &&
 	     !ave_raw_fmt_ok(ctx->ave, ctx->dst_fmt.pixelformat, fs->pixel_format)))
 		return -EINVAL;
+	coded = coded_fmt ? fs->pixel_format : ctx->dst_fmt.pixelformat;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise = (struct v4l2_frmsize_stepwise){
-		AVE_MIN_W, AVE_MAX_W, 2, AVE_MIN_H, AVE_MAX_H, 2,
+		AVE_MIN_W, ave_max_w(ctx->ave, coded), 2,
+		AVE_MIN_H, ave_max_h(ctx->ave, coded), 2,
 	};
 	return 0;
 }
@@ -308,7 +335,7 @@ static int ave_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	/* CAPTURE dimensions are read-only. The encoder uses the whole frame. */
 	dst->width = ctx->src_fmt.width;
 	dst->height = ctx->src_fmt.height;
-	ave_fill_coded(dst);
+	ave_fill_coded(ctx->ave, dst);
 	ave_copy_colorimetry(dst, &ctx->src_fmt);
 	return 0;
 }
@@ -402,7 +429,7 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	/* The coded size follows the raw size (crop is the whole frame). */
 	dst.width = src->width;
 	dst.height = src->height;
-	ave_fill_coded(&dst);
+	ave_fill_coded(ctx->ave, &dst);
 	/* TRY_FMT can hide a 10-bit request incompatible with the allocated codec. */
 	if (vb2_is_busy(v4l2_m2m_get_dst_vq(m2m)) &&
 	    (!ave_same_layout(&dst, &ctx->dst_fmt) ||
@@ -739,7 +766,9 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 					       ~BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN),
 					       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
 	v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
-			       V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 0,
+			       ave_hevc_8k_supported(ctx->ave) ?
+				       V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2 :
+				       V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 0,
 			       V4L2_MPEG_VIDEO_HEVC_LEVEL_1);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, 0, 51, 1, 0);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, 0, 51, 1, 51);
@@ -2504,16 +2533,68 @@ static void ave_fmt_oversized_test(struct kunit *test)
 	for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
 		u32 w = sizes[i], h = AVE_MIN_H;
 
-		ave_clamp_size(V4L2_PIX_FMT_H264, &w, &h);
+		ave_clamp_size(NULL, V4L2_PIX_FMT_H264, &w, &h);
 		KUNIT_EXPECT_EQ(test, w, AVE_MAX_W);
 		KUNIT_EXPECT_EQ(test, h, AVE_MIN_H);
 
 		w = AVE_MIN_W;
 		h = sizes[i];
-		ave_clamp_size(V4L2_PIX_FMT_H264, &w, &h);
+		ave_clamp_size(NULL, V4L2_PIX_FMT_H264, &w, &h);
 		KUNIT_EXPECT_EQ(test, w, AVE_MIN_W);
 		KUNIT_EXPECT_EQ(test, h, AVE_MAX_H);
 	}
+}
+
+static void ave_fmt_hevc_8k_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_frmsizeenum fs = {
+		.index = 0,
+		.pixel_format = V4L2_PIX_FMT_HEVC,
+	};
+	struct v4l2_format out, cap;
+	struct v4l2_ctrl *hevc_level;
+
+	t->ave.variant = &ave_t8132;
+	v4l2_ctrl_handler_free(&t->ctx.hdl);
+	KUNIT_ASSERT_EQ(test, ave_init_ctrls(&t->ctx), 0);
+	t->bitrate = v4l2_ctrl_find(&t->ctx.hdl, V4L2_CID_MPEG_VIDEO_BITRATE);
+	t->h264 = v4l2_ctrl_find(&t->ctx.hdl, V4L2_CID_MPEG_VIDEO_H264_PROFILE);
+	KUNIT_ASSERT_NOT_NULL(test, t->bitrate);
+	KUNIT_ASSERT_NOT_NULL(test, t->h264);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(t->bitrate, 8000000), 0);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(t->h264, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH), 0);
+
+	hevc_level = v4l2_ctrl_find(&t->ctx.hdl, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL);
+	KUNIT_ASSERT_NOT_NULL(test, hevc_level);
+	KUNIT_EXPECT_EQ(test, hevc_level->maximum, (s64)V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2);
+
+	/* T8132 enumerates 8192x4352 for HEVC while clamping H.264 to 4096x4096. */
+	KUNIT_ASSERT_EQ(test, ave_enum_framesizes(&t->file, &t->ctx.fh, &fs), 0);
+	KUNIT_EXPECT_EQ(test, fs.stepwise.max_width, 8192U);
+	KUNIT_EXPECT_EQ(test, fs.stepwise.max_height, 4352U);
+
+	fs.pixel_format = V4L2_PIX_FMT_H264;
+	KUNIT_ASSERT_EQ(test, ave_enum_framesizes(&t->file, &t->ctx.fh, &fs), 0);
+	KUNIT_EXPECT_EQ(test, fs.stepwise.max_width, 4096U);
+	KUNIT_EXPECT_EQ(test, fs.stepwise.max_height, 4096U);
+
+	/* 8K HEVC negotiates cleanly with coded sizeimage above SZ_32M. */
+	out = ave_fmt_request(V4L2_PIX_FMT_NV12, 8192, 4352);
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_EXPECT_EQ(test, out.fmt.pix_mp.width, 8192U);
+	KUNIT_EXPECT_EQ(test, out.fmt.pix_mp.height, 4352U);
+	KUNIT_EXPECT_EQ(test, t->ctx.dst_fmt.width, 8192U);
+	KUNIT_EXPECT_EQ(test, t->ctx.dst_fmt.height, 4352U);
+	KUNIT_EXPECT_GT(test, t->ctx.dst_fmt.plane_fmt[0].sizeimage, (u32)SZ_32M);
+
+	/* Switching to H.264 clamps both queues back within 4096x4096 / Level 5.2. */
+	cap = ave_fmt_request(V4L2_PIX_FMT_H264, 0, 0);
+	ave_fmt_negotiate(test, &cap, 0);
+	KUNIT_EXPECT_EQ(test, cap.fmt.pix_mp.width, 4096U);
+	KUNIT_EXPECT_EQ(test, cap.fmt.pix_mp.height, 2304U);
+	KUNIT_EXPECT_EQ(test, t->ctx.src_fmt.width, 4096U);
+	KUNIT_EXPECT_EQ(test, t->ctx.src_fmt.height, 2304U);
 }
 
 static void ave_fmt_codec_limit_test(struct kunit *test)
@@ -2632,6 +2713,7 @@ static struct kunit_case ave_fmt_cases[] = {
 	KUNIT_CASE(ave_fmt_compatible_test),
 	KUNIT_CASE(ave_fmt_capture_size_test),
 	KUNIT_CASE(ave_fmt_oversized_test),
+	KUNIT_CASE(ave_fmt_hevc_8k_test),
 	KUNIT_CASE(ave_fmt_codec_limit_test),
 	KUNIT_CASE(ave_fmt_colorimetry_test),
 	{}
