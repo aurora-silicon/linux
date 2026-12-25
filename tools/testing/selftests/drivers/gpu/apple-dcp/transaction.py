@@ -93,6 +93,9 @@ def controls(ROOT):
     static struct mux_control *tunnel_source_reset_mux;
     static int dcp_dpxbar_tunnel_select_source(struct mux_control *m,int s) { if (s == -1) { tunnel_source_resets++; tunnel_source_reset_mux = m; } return 0; }
     static int __attribute__((unused)) apple_atc_dp_tunnel_rate(void *p,unsigned n,unsigned rate) { (void)p;(void)n;(void)rate;return 0; }
+    struct apple_atc_dp_ops { int (*tunnel_rate)(void *p,unsigned n,unsigned rate); };
+    static const struct apple_atc_dp_ops * __attribute__((unused)) apple_atc_dp_get_ops(void) { static const struct apple_atc_dp_ops ops={ .tunnel_rate=apple_atc_dp_tunnel_rate };return &ops; }
+    static void __attribute__((unused)) apple_atc_dp_put_ops(void) { }
     static int xbar_error __attribute__((unused)),xbar_calls;
 static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar_calls++;return xbar_error; }
     static int mux_control_select(struct mux_control *m,unsigned n) { (void)m;(void)n;return 0; }

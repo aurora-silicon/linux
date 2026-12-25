@@ -736,7 +736,7 @@ static const struct phy_ops t6050_dp_ops = {
 	.owner = THIS_MODULE,
 };
 
-int apple_dp_phy_link_config(struct phy *phy, unsigned int *pclk, bool *uhbr)
+static int apple_dp_phy_link_config(struct phy *phy, unsigned int *pclk, bool *uhbr)
 {
 	struct t6050_dp *dp;
 
@@ -754,7 +754,6 @@ int apple_dp_phy_link_config(struct phy *phy, unsigned int *pclk, bool *uhbr)
 	*uhbr = false;
 	return 0;
 }
-EXPORT_SYMBOL_GPL(apple_dp_phy_link_config);
 
 /*
  * A tunnel clock has one rate while its display uses it, the one its link
@@ -862,7 +861,7 @@ static void atc_s2idle_clock_cancel(void *data)
 	cancel_work_sync(&dp->s2idle_clock_work);
 }
 
-int apple_t6050_dp_tunnel_clock(struct phy *phy, unsigned int clock, u8 rate)
+static int apple_t6050_dp_tunnel_clock(struct phy *phy, unsigned int clock, u8 rate)
 {
 	struct t6050_dp *dp;
 	unsigned int stop;
@@ -899,7 +898,6 @@ int apple_t6050_dp_tunnel_clock(struct phy *phy, unsigned int clock, u8 rate)
 	}
 	return atc_dp_tunnel_clock_locked(dp, clock, rate, src);
 }
-EXPORT_SYMBOL_GPL(apple_t6050_dp_tunnel_clock);
 
 /* The connector sets orientation before changing the alternate-mode mux. */
 static int t6050_set_orientation(struct t6050_dp *dp,
@@ -1846,7 +1844,33 @@ static struct platform_driver t6050_dp_driver = {
 		.pm = &t6050_dp_pm_ops,
 	},
 };
-module_platform_driver(t6050_dp_driver);
+
+static const struct apple_t6050_dp_ops t6050_dp_provider_ops = {
+	.link_config = apple_dp_phy_link_config,
+	.tunnel_clock = apple_t6050_dp_tunnel_clock,
+};
+
+static int __init t6050_dp_init(void)
+{
+	int ret;
+
+	ret = apple_t6050_dp_register_ops(&t6050_dp_provider_ops);
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&t6050_dp_driver);
+	if (ret)
+		apple_t6050_dp_unregister_ops(&t6050_dp_provider_ops);
+	return ret;
+}
+module_init(t6050_dp_init);
+
+static void __exit t6050_dp_exit(void)
+{
+	apple_t6050_dp_unregister_ops(&t6050_dp_provider_ops);
+	platform_driver_unregister(&t6050_dp_driver);
+}
+module_exit(t6050_dp_exit);
+
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Apple T6050 DisplayPort and Type-C USB combo PHY");
 

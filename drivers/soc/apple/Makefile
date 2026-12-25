@@ -35,6 +35,9 @@ apple-rtkit-helper-y = rtkit-helper.o
 obj-$(CONFIG_APPLE_SART) += apple-sart.o
 apple-sart-y = sart.o
 
+obj-$(CONFIG_APPLE_DISPLAY_OPS) += apple-display-ops.o
+apple-display-ops-y := display-ops.o
+
 obj-$(CONFIG_APPLE_DISPLAY_GATE) += apple-display-gate.o
 apple-display-gate-y := display-gate.o t6030-pmp.dtbo.o
 apple-display-gate-$(CONFIG_APPLE_DISPLAY_GATE_KUNIT_TEST) += t6031-gate-test.dtbo.o \

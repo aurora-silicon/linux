@@ -37,6 +37,7 @@ SUITES = [
      ['drivers/soc/apple/panel-notch*', 'include/linux/soc/apple/panel-notch.h', 'drivers/hid/hid-apple-mtp-kiwi.c'], []),
     ('display-gate', 'drivers/soc/apple/display-gate.kunitconfig', False,
      ['drivers/soc/apple/display-gate*', 'drivers/soc/apple/*-gate-test.dtso', 'drivers/soc/apple/*pmp.dtso'], []),
+    ('display-ops', 'drivers/soc/apple/display-ops.kunitconfig', False, ['drivers/soc/apple/display-ops*'], []),
     ('ane-pm', 'tools/testing/selftests/drivers/ane/pm.kunitconfig', False,
      ['drivers/accel/ane/', 'tools/testing/selftests/drivers/ane/'], []),
     ('ane-drv', 'drivers/accel/ane/drv.kunitconfig', False,
