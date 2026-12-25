@@ -929,7 +929,7 @@ int main(void)
     struct dcp_panel_safe_bands b;
 
     /* K114s full-panel (62x4 corners, 96-px pill band). */
-    dcp_panel_compute_safe_bands(&g_k114, &k114, 96, 0, &b);
+    dcp_panel_compute_safe_bands(&g_k114, &k114, 96, 0, false, &b);
     assert(b.top_left_inset == 62 && b.top_right_inset == 62);
     assert(b.bottom_left_inset == 62 && b.bottom_right_inset == 62);
     assert(b.top_left.x == 62 && b.top_left.y == 0 &&
@@ -938,13 +938,26 @@ int main(void)
            b.top_right.width == 1391 && b.top_right.height == 96);
 
     /* K114s notch-hidden (scanout_y = 96): top clear, bottom still 62. */
-    dcp_panel_compute_safe_bands(&g_k114, &k114, 96, 96, &b);
+    dcp_panel_compute_safe_bands(&g_k114, &k114, 96, 96, false, &b);
     assert(b.top_left_inset == 0 && b.top_right_inset == 0);
     assert(b.bottom_left_inset == 62 && b.bottom_right_inset == 62);
     assert(b.top_left.width == 0 && b.top_right.width == 0);
 
+    /* K114s bottom-hidden: bottom clear; top keeps its 62/96 band if shown. */
+    dcp_panel_compute_safe_bands(&g_k114, &k114, 96, 0, true, &b);
+    assert(b.top_left_inset == 62 && b.top_right_inset == 62);
+    assert(b.bottom_left_inset == 0 && b.bottom_right_inset == 0);
+    assert(b.top_left.width == 1391 && b.top_right.width == 1391);
+    dcp_panel_compute_safe_bands(&g_k114, &k114, 96, 96, true, &b);
+    assert(b.top_left_inset == 0 && b.top_right_inset == 0 &&
+           b.bottom_left_inset == 0 && b.bottom_right_inset == 0 &&
+           b.top_left.width == 0 && b.top_right.width == 0);
+    assert(dcp_panel_bottom_rows(&g_k114.corners, 96) == 54);
+    assert(dcp_panel_bottom_rows(&g_air13.corners, 64) == 0);
+    assert(dcp_panel_bottom_rows(&g_flat.corners, 0) == 0);
+
     /* J713 Air 13 full-panel (34 top corners, 9-px concave notch joins). */
-    dcp_panel_compute_safe_bands(&g_air13, &air13, 64, 0, &b);
+    dcp_panel_compute_safe_bands(&g_air13, &air13, 64, 0, false, &b);
     assert(b.top_left_inset == 34 && b.top_right_inset == 34);
     assert(b.bottom_left_inset == 0 && b.bottom_right_inset == 0);
     assert(b.top_left.x == 34 && b.top_left.y == 0 &&
@@ -953,19 +966,19 @@ int main(void)
            b.top_right.width == 1082 && b.top_right.height == 64);
 
     /* J713 notch-hidden (scanout_y = 64): all zero. */
-    dcp_panel_compute_safe_bands(&g_air13, &air13, 64, 64, &b);
+    dcp_panel_compute_safe_bands(&g_air13, &air13, 64, 64, false, &b);
     assert(b.top_left_inset == 0 && b.top_right_inset == 0 &&
            b.bottom_left_inset == 0 && b.bottom_right_inset == 0 &&
            b.top_left.width == 0 && b.top_right.width == 0);
 
     /* J616s MBP 16 full-panel (39 top corners, 10-px concave notch joins). */
-    dcp_panel_compute_safe_bands(&g_mbp16, &mbp16, 74, 0, &b);
+    dcp_panel_compute_safe_bands(&g_mbp16, &mbp16, 74, 0, false, &b);
     assert(b.top_left_inset == 39 && b.top_right_inset == 39);
     assert(b.top_left.x == 39 && b.top_left.width == 1495 && b.top_left.height == 74);
     assert(b.top_right.x == 1922 && b.top_right.width == 1495 && b.top_right.height == 74);
 
     /* Neo J700 (no cutout, 34-px top corners): single continuous top strip. */
-    dcp_panel_compute_safe_bands(&g_neo, &none, 0, 0, &b);
+    dcp_panel_compute_safe_bands(&g_neo, &none, 0, 0, false, &b);
     assert(b.top_left_inset == 34 && b.top_right_inset == 34);
     assert(b.bottom_left_inset == 0 && b.bottom_right_inset == 0);
     assert(b.top_left.x == 34 && b.top_left.y == 0 &&
@@ -973,7 +986,7 @@ int main(void)
     assert(b.top_right.width == 0 && b.top_right.height == 0);
 
     /* Asymmetric corners + partial scanout_y inside top corners. */
-    dcp_panel_compute_safe_bands(&g_asym, &none, 0, 10, &b);
+    dcp_panel_compute_safe_bands(&g_asym, &none, 0, 10, false, &b);
     assert(b.top_left_inset == dcp_panel_corner_x_inset(40, 10));
     assert(b.top_right_inset == dcp_panel_corner_x_inset(30, 10));
     assert(b.bottom_left_inset == 20 && b.bottom_right_inset == 10);
@@ -983,7 +996,7 @@ int main(void)
     assert(b.top_right.width == 0);
 
     /* Sharp rectangular display (M1 Air / iMac): all insets & bands zero. */
-    dcp_panel_compute_safe_bands(&g_flat, &none, 0, 0, &b);
+    dcp_panel_compute_safe_bands(&g_flat, &none, 0, 0, false, &b);
     assert(b.top_left_inset == 0 && b.top_right_inset == 0 &&
            b.bottom_left_inset == 0 && b.bottom_right_inset == 0 &&
            b.top_left.width == 0 && b.top_right.width == 0);
@@ -1019,12 +1032,20 @@ def notch(root):
 
 def notch_console(root):
     """Who re-probes the console when a DRM master drops (apple_drv.c): only
-    the first drop after a console probe that a master's full-panel offer
-    left with full modes (a boot splash with the notch shown).  Other
-    handoffs (greeter to session, user switch) must not make the fbdev
-    client re-probe and commit in the gap."""
+    the first drop after a console probe that a master's offer left with
+    modes taller than the console's own geometry (a boot splash with the notch
+    or bottom corners shown).  Other handoffs (greeter to session, user switch)
+    must not make the fbdev client re-probe and commit in the gap."""
     drv = (root / 'drivers/gpu/drm/apple/apple_drv.c').read_text()
+    notch_h = (root / 'drivers/gpu/drm/apple/dcp-notch.h').read_text().replace(
+        'static inline ', 'static inline __attribute__((unused)) ')
+    internal = (root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
+    edges = (block(internal, 'static inline struct dcp_edges dcp_edges(') + '\n' +
+             block(internal, 'static inline u32 dcp_hideable(')).replace(
+                 'static inline ', 'static inline __attribute__((unused)) ')
     return (NOTCH_CONSOLE_PREFIX +
+            '#define DCP_NOTCH_HOST\n' + notch_h + '\n' +
+            edges + '\n' +
             block(drv, 'static int apple_drm_fbdev_probe(') + '\n' +
             block(drv, 'static void apple_drm_notch_owner(') + '\n' +
             block(drv, 'static void apple_drm_master_set(') + '\n' +
@@ -1038,13 +1059,19 @@ NOTCH_CONSOLE_PREFIX = r'''
 #include <stdint.h>
 #include <stdio.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
+struct drm_display_mode {
+    int clock, hdisplay, hsync_start, hsync_end, htotal;
+    int vdisplay, vsync_start, vsync_end, vtotal;
+    unsigned int flags;
+};
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define xchg(p, v) __atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
 #define min(a, b) ((a) < (b) ? (a) : (b))
 enum { DCP_FIRMWARE_V_14_7, DCP_FIRMWARE_V_26_6, DCP_FIRMWARE_V_27_0,
        DCP_FIRMWARE_H17P, DCP_FIRMWARE_V_13_5 };
-struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; bool m4; };
+struct apple_dcp { int fw_compat; u32 notch_rows, bottom_rows, notch_panel_rows; bool notch_owned; bool m4; };
 struct drm_crtc { struct apple_dcp *dcp; bool ext; };
 struct drm_file { int unused; };
 struct work_struct { int scheduled; };
@@ -1082,7 +1109,7 @@ static int drm_fbdev_dma_driver_fbdev_probe(struct drm_fb_helper *h,
 '''
 
 NOTCH_CONSOLE_MAIN = r'''
-static struct apple_dcp panel = { DCP_FIRMWARE_V_13_5, 64, 1864, false };
+static struct apple_dcp panel = { DCP_FIRMWARE_V_13_5, 64, 0, 1864, false };
 static struct drm_crtc crtcs[2];
 static struct drm_file file;
 
@@ -1156,6 +1183,19 @@ int main(void)
         s.surface_depth = 24;
         assert(!apple_drm_fbdev_probe(&h, &s) && s.surface_bpp == 32 && s.surface_depth == 32);
     }
+    /* Rounded bottom corners too (K114s): console clamps out both edges. */
+    panel.fw_compat = DCP_FIRMWARE_V_27_0; panel.m4 = false;
+    panel.notch_rows = 96; panel.bottom_rows = 54; panel.notch_panel_rows = 1986;
+    apple.notch_console_stale = false;
+    assert(first_probe(1836) == 1836 && !apple.notch_console_stale);
+    assert(first_probe(1986) == 1836 && apple.notch_console_stale);
+    apple.notch_console_stale = false;
+    assert(first_probe(1932) == 1836 && apple.notch_console_stale);
+    apple.notch_console_stale = false;
+    assert(first_probe(1890) == 1836 && apple.notch_console_stale);
+    apple_drm_master_drop(&apple.drm, &file);
+    assert(kicks == 2 && !apple.notch_console_stale);
+
     puts("PASS: notch console re-probe only after a stale first probe");
     return 0;
 }
@@ -1168,7 +1208,8 @@ int main(void)
     struct dcp_display_mode *m, *hidden;
     unsigned n = 0, nh = 0;
     u32 panel = 0;
-    bool pref;
+    const struct dcp_edges top64 = { .rows = { [DCP_EDGE_TOP] = 64 } };
+    const struct dcp_edges none = {};
 
     /* What the boot-time hidden notch produced. */
     assert(!parse(j615, sizeof(j615), &c));
@@ -1179,13 +1220,14 @@ int main(void)
     m = enumerate_modes(&c, &n, 327, 212, 0, true, false);
     assert(!IS_ERR(m) && n == 1 && m[0].mode.vdisplay == 1864);
     assert(m[0].mode.vsync_start == 1911 && m[0].mode.vsync_end == 1919 && m[0].mode.vtotal == 1961);
-    assert(!dcp_notch_add_twins(&m, &n, 64, &panel));
+    assert(!dcp_notch_add_twins(&m, &n, &top64, &panel));
     assert(n == 2 && panel == 1864 && dcp_notch_twin_count(m, n) == 1);
-    assert(!m[0].notch_free && m[1].notch_free && m[0].notch_twin && !m[1].notch_twin);
+    assert(!m[0].hidden && m[1].hidden == (1U << DCP_EDGE_TOP) && m[0].notch_twin && !m[1].notch_twin);
     /* get_modes() gives the twin its physical height: adj-height-mm, else scaled by rows. */
     assert(m[0].mode.height_mm == 212 && m[1].mode.height_mm == 212);
-    assert(dcp_notch_free_mm(m[1].mode.height_mm, 0, 1864, m[1].mode.vdisplay) == 205);
-    assert(dcp_notch_free_mm(212, 199, 1864, 1800) == 199 && dcp_notch_free_mm(212, 0, 0, 1800) == 212);
+    assert(dcp_notch_free_mm(m[1].mode.height_mm, 0, 1864, &top64, 1U << DCP_EDGE_TOP) == 205);
+    assert(dcp_notch_free_mm(212, 199, 1864, &top64, 1U << DCP_EDGE_TOP) == 199 &&
+           dcp_notch_free_mm(212, 0, 0, &top64, 1U << DCP_EDGE_TOP) == 212);
     /* The twin is that same mode: one timing, the notch rows folded into the sync. */
     assert(m[1].mode.vdisplay == hidden[0].mode.vdisplay &&
            m[1].mode.vsync_start == hidden[0].mode.vsync_start &&
@@ -1199,70 +1241,86 @@ int main(void)
     assert(m[1].mode.vdisplay == 1800 && m[1].mode.vsync_start == 1847);
     assert(m[1].timing_mode_id == m[0].timing_mode_id && m[1].color_mode_id == m[0].color_mode_id);
     assert((m[1].mode.type & DRM_MODE_TYPE_PREFERRED) == (m[0].mode.type & DRM_MODE_TYPE_PREFERRED));
-    assert(dcp_notch_twin_of(&m[0].mode, &m[1].mode, 64));
-    assert(!dcp_notch_twin_of(&m[1].mode, &m[0].mode, 64));
-    assert(dcp_notch_twins(&m[0].mode, &m[1].mode, 64) && dcp_notch_twins(&m[1].mode, &m[0].mode, 64));
-    assert(!dcp_notch_twins(&m[0].mode, &m[1].mode, 63) && !dcp_notch_twins(&m[0].mode, &m[0].mode, 64));
+    assert(dcp_notch_twin_of(&m[0].mode, &m[1].mode, &top64) == (1U << DCP_EDGE_TOP));
+    assert(!dcp_notch_twin_of(&m[1].mode, &m[0].mode, &top64));
+    assert(dcp_notch_twins(&m[0].mode, &m[1].mode, &top64) && dcp_notch_twins(&m[1].mode, &m[0].mode, &top64));
     {
+        const struct dcp_edges top63 = { .rows = { [DCP_EDGE_TOP] = 63 } };
         struct drm_display_mode other = m[1].mode;
 
+        assert(!dcp_notch_twins(&m[0].mode, &m[1].mode, &top63) &&
+               !dcp_notch_twins(&m[0].mode, &m[0].mode, &top64));
         other.clock++;
-        assert(!dcp_notch_twins(&m[0].mode, &other, 64));
+        assert(!dcp_notch_twins(&m[0].mode, &other, &top64));
     }
     /* Scan-out offset: below the notch for the twin only. */
-    assert(dcp_notch_offset(&m[1].mode, panel, 64) == 64);
-    assert(dcp_notch_offset(&m[0].mode, panel, 64) == 0);
-    assert(dcp_notch_offset(&m[1].mode, panel, 0) == 0 && dcp_notch_offset(&m[1].mode, 0, 64) == 0);
+    assert(dcp_notch_offset(&m[1].mode, panel, &top64) == 64);
+    assert(dcp_notch_offset(&m[0].mode, panel, &top64) == 0);
+    assert(dcp_notch_offset(&m[1].mode, panel, &none) == 0 && dcp_notch_offset(&m[1].mode, 0, &top64) == 0);
     /* A twin gets no twin of its own. */
-    assert(!dcp_notch_add_twins(&m, &n, 64, &panel) && n == 3 && dcp_notch_twin_count(m, n) == 2);
-    assert(m[2].notch_free && m[2].mode.vdisplay == 1800);
+    assert(!dcp_notch_add_twins(&m, &n, &top64, &panel) && n == 3 && dcp_notch_twin_count(m, n) == 2);
+    assert(m[2].hidden == (1U << DCP_EDGE_TOP) && m[2].mode.vdisplay == 1800);
     /* A timing too short for the rows gets no twin and stays unmarked (offered as is). */
     {
         unsigned k = 1;
+        const struct dcp_edges huge = { .rows = { [DCP_EDGE_TOP] = 1800 } };
         struct dcp_display_mode *one = calloc(1, sizeof(*one));
 
         one[0] = hidden[0];
-        assert(!dcp_notch_add_twins(&one, &k, 1800, &panel) && k == 1 && !one[0].notch_twin);
+        assert(!dcp_notch_add_twins(&one, &k, &huge, &panel) && k == 1 && !one[0].notch_twin);
         free(one);
     }
-    /* Nobody owns the display: the console gets the notch-free geometry. */
-    assert(dcp_notch_effective(DCP_NOTCH_SHOWN, false) == DCP_NOTCH_HIDDEN);
-    assert(dcp_notch_effective(DCP_NOTCH_HIDDEN, false) == DCP_NOTCH_HIDDEN);
-    assert(dcp_notch_effective(DCP_NOTCH_SHOWN, true) == DCP_NOTCH_SHOWN);
-    assert(dcp_notch_effective(DCP_NOTCH_HIDDEN, true) == DCP_NOTCH_HIDDEN);
-    /* Offered: the effective geometry only, so a compositor follows the policy... */
-    pref = true; assert(dcp_notch_offer(false, DCP_NOTCH_SHOWN, true, &pref) && pref);
-    pref = true; assert(!dcp_notch_offer(true, DCP_NOTCH_SHOWN, true, &pref) && !pref);
-    pref = true; assert(!dcp_notch_offer(false, DCP_NOTCH_HIDDEN, true, &pref) && !pref);
-    pref = true; assert(dcp_notch_offer(true, DCP_NOTCH_HIDDEN, true, &pref) && pref);
-    pref = false; assert(dcp_notch_offer(true, DCP_NOTCH_HIDDEN, true, &pref) && !pref);
-    /* ...and the notch-free one to the console re-probing within its surface. */
-    pref = true; assert(dcp_notch_offer(true, DCP_NOTCH_SHOWN, false, &pref) && pref);
-    pref = true; assert(!dcp_notch_offer(false, DCP_NOTCH_SHOWN, false, &pref));
-    pref = true; assert(dcp_notch_offer(true, DCP_NOTCH_HIDDEN, false, &pref) && pref);
-    assert(dcp_notch_full_fits(0, 1864) && dcp_notch_full_fits(1864, 1864));
-    assert(!dcp_notch_full_fits(1800, 1864) && dcp_notch_full_fits(1800, 0));
-    /*
-     * The reported physical height is the notch-free one exactly when the
-     * probe offers only the notch-free geometry, so the console's bounded
-     * re-probe keeps the size of its first probe whatever the policy.
-     */
-    for (int e = DCP_NOTCH_HIDDEN; e <= DCP_NOTCH_SHOWN; e++)
-        for (int ff = 0; ff <= 1; ff++) {
-            bool pf = true, pu = true;
-            bool f_off = dcp_notch_offer(true, e, ff, &pf);
-            bool u_off = dcp_notch_offer(false, e, ff, &pu);
+    /* Nobody owns the display: the console hides every hideable edge. */
+    assert(dcp_notch_effective(&top64, 0, false, 0, 1864) == (1U << DCP_EDGE_TOP));
+    assert(dcp_notch_effective(&top64, 1U << DCP_EDGE_TOP, false, 0, 1864) == (1U << DCP_EDGE_TOP));
+    assert(dcp_notch_effective(&top64, 0, true, 0, 1864) == 0);
+    assert(dcp_notch_effective(&top64, 1U << DCP_EDGE_TOP, true, 0, 1864) == (1U << DCP_EDGE_TOP));
+    /* Console re-probe bounded by its surface keeps its geometry even when owned. */
+    assert(dcp_notch_effective(&top64, 0, true, 1800, 1864) == (1U << DCP_EDGE_TOP));
+    assert(dcp_notch_effective(&top64, 0, true, 1864, 1864) == 0);
+    /* Both top and bottom edges (K114s-like): four geometries of one timing. */
+    {
+        const struct dcp_edges both = { .rows = { [DCP_EDGE_TOP] = 96, [DCP_EDGE_BOTTOM] = 54 } };
+        const u32 all = (1U << DCP_EDGE_TOP) | (1U << DCP_EDGE_BOTTOM);
+        unsigned k = 1;
+        u32 p2 = 0;
+        struct dcp_display_mode *km = calloc(1, sizeof(*km));
 
-            assert(dcp_notch_free_only(e, ff) == (f_off && !u_off));
+        km[0] = m[0];
+        km[0].notch_twin = false;
+        km[0].mode.vdisplay = 1986;
+        km[0].mode.vsync_start = 2000;
+        km[0].mode.vsync_end = 2008;
+        km[0].mode.vtotal = 2050;
+        assert(!dcp_notch_add_twins(&km, &k, &both, &p2) && k == 4 && p2 == 1986);
+        assert(dcp_notch_twin_count(km, k) == 3 && km[0].notch_twin);
+        /* Top hidden (1): 1890, vsync_start shifts by 96. */
+        assert(km[1].hidden == (1U << DCP_EDGE_TOP) && km[1].mode.vdisplay == 1890 &&
+               km[1].mode.vsync_start == 1904 && dcp_notch_offset(&km[1].mode, p2, &both) == 96);
+        /* Bottom hidden (2): 1932, vsync_start unchanged (into front porch), offset 0. */
+        assert(km[2].hidden == (1U << DCP_EDGE_BOTTOM) && km[2].mode.vdisplay == 1932 &&
+               km[2].mode.vsync_start == 2000 && dcp_notch_offset(&km[2].mode, p2, &both) == 0);
+        /* Both hidden (3): 1836, vsync_start shifts by 96, offset 96. */
+        assert(km[3].hidden == all && km[3].mode.vdisplay == 1836 &&
+               km[3].mode.vsync_start == 1904 && dcp_notch_offset(&km[3].mode, p2, &both) == 96);
+        for (unsigned i = 0; i < 4; i++) {
+            assert(dcp_notch_hidden(&km[i].mode, p2, &both) == km[i].hidden);
+            if (i > 0)
+                assert(dcp_notch_twin_of(&km[0].mode, &km[i].mode, &both) == km[i].hidden);
+            for (unsigned j = i + 1; j < 4; j++)
+                assert(dcp_notch_twins(&km[i].mode, &km[j].mode, &both));
         }
-    assert(dcp_notch_free_only(DCP_NOTCH_SHOWN, false));
-    assert(!dcp_notch_free_only(DCP_NOTCH_SHOWN, true));
-    /* No notch rows: no twins. */
+        assert(dcp_notch_effective(&both, 0, false, 0, p2) == all);
+        assert(dcp_notch_effective(&both, 1U << DCP_EDGE_BOTTOM, true, 0, p2) == (1U << DCP_EDGE_BOTTOM));
+        assert(dcp_notch_effective(&both, 1U << DCP_EDGE_BOTTOM, true, 1836, p2) == all);
+        free(km);
+    }
+    /* No hideable edges: no twins. */
     {
         unsigned k = 1;
         u32 rows = 7;
 
-        assert(!dcp_notch_add_twins(&hidden, &k, 0, &rows) && k == 1 && rows == 0);
+        assert(!dcp_notch_add_twins(&hidden, &k, &none, &rows) && k == 1 && rows == 0);
     }
     free(hidden);
     free(m);

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* Included by apple_drv.c: how long a client's "notch" choice lasts, and the commit tail. */
+/*
+ * Included by apple_drv.c: the panel's geometries (dcp-notch.h), how long a
+ * client's choice of one lasts, and the commit tail.
+ */
 
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
@@ -7,6 +10,9 @@
 #include <linux/platform_device.h>
 
 #include <drm/drm_kunit_helpers.h>
+
+#define TOP	BIT(DCP_EDGE_TOP)
+#define BOTTOM	BIT(DCP_EDGE_BOTTOM)
 
 struct notch_client_test {
 	struct apple_drm_private *apple;
@@ -40,9 +46,12 @@ static struct notch_client_test *notch_client_test_new(struct kunit *test)
 	t->apple->drm.mode_config.helper_private = &apple_mode_config_helpers;
 	INIT_WORK(&t->apple->notch_hotplug, notch_client_test_noop);
 
-	/* A notched panel; its default is notch-free. */
+	/* A notched panel with rounded bottom corners; it starts notch-free. */
 	t->dcp.fw_compat = DCP_FIRMWARE_V_27_0;
-	t->dcp.notch_rows = 64;
+	t->dcp.notch_rows = 96;
+	t->dcp.bottom_rows = 54;
+	t->dcp.hidden_policy = TOP;
+	t->dcp.hidden_default = TOP;
 	platform_set_drvdata(&t->pdev, &t->dcp);
 
 	/* Freed by appledrm_connector_cleanup(). */
@@ -82,10 +91,10 @@ static void notch_client_test_drop(struct notch_client_test *t, struct drm_file 
 
 /* What the client that has the device is offered, and reads back. */
 static void notch_client_test_expect(struct kunit *test, struct notch_client_test *t,
-				     enum dcp_notch_policy notch, const char *when)
+				     u8 hidden, const char *when)
 {
-	KUNIT_EXPECT_EQ_MSG(test, t->dcp.notch_policy, notch, "%s", when);
-	KUNIT_EXPECT_EQ_MSG(test, to_apple_connector_state(t->conn->state)->notch, notch,
+	KUNIT_EXPECT_EQ_MSG(test, t->dcp.hidden_policy, hidden, "%s", when);
+	KUNIT_EXPECT_EQ_MSG(test, to_apple_connector_state(t->conn->state)->hidden, hidden,
 			    "%s", when);
 }
 
@@ -99,12 +108,12 @@ static void notch_choice_ends_with_client(struct kunit *test)
 	struct notch_client_test *t = notch_client_test_new(test);
 
 	notch_client_test_set(t, &t->a, true);
-	KUNIT_ASSERT_EQ(test, apple_connector_commit_notch(t->conn, DCP_NOTCH_SHOWN), 0);
-	notch_client_test_expect(test, t, DCP_NOTCH_SHOWN, "chosen");
+	KUNIT_ASSERT_EQ(test, apple_connector_commit_hidden(t->conn, TOP, 0), 0);
+	notch_client_test_expect(test, t, 0, "chosen");
 	notch_client_test_drop(t, &t->a);
 
 	notch_client_test_set(t, &t->b, true);
-	notch_client_test_expect(test, t, DCP_NOTCH_HIDDEN, "next client");
+	notch_client_test_expect(test, t, TOP, "next client");
 }
 
 /* A VT switch, to a text console and to another user's session. */
@@ -113,20 +122,20 @@ static void notch_choice_kept_over_vt_switch(struct kunit *test)
 	struct notch_client_test *t = notch_client_test_new(test);
 
 	notch_client_test_set(t, &t->a, true);
-	KUNIT_ASSERT_EQ(test, apple_connector_commit_notch(t->conn, DCP_NOTCH_SHOWN), 0);
+	KUNIT_ASSERT_EQ(test, apple_connector_commit_hidden(t->conn, TOP, 0), 0);
 	notch_client_test_drop(t, &t->a);
 	notch_client_test_set(t, &t->a, false);
-	notch_client_test_expect(test, t, DCP_NOTCH_SHOWN, "back from the console");
+	notch_client_test_expect(test, t, 0, "back from the console");
 
 	notch_client_test_drop(t, &t->a);
 	notch_client_test_set(t, &t->b, true);
-	notch_client_test_expect(test, t, DCP_NOTCH_HIDDEN, "other session");
+	notch_client_test_expect(test, t, TOP, "other session");
 	notch_client_test_drop(t, &t->b);
 	notch_client_test_set(t, &t->a, false);
-	notch_client_test_expect(test, t, DCP_NOTCH_SHOWN, "back from the other session");
+	notch_client_test_expect(test, t, 0, "back from the other session");
 	notch_client_test_drop(t, &t->a);
 	notch_client_test_set(t, &t->b, false);
-	notch_client_test_expect(test, t, DCP_NOTCH_HIDDEN, "other session again");
+	notch_client_test_expect(test, t, TOP, "other session again");
 }
 
 /* A client can drop master before the tail of its last commit has run. */
@@ -136,15 +145,15 @@ static void notch_choice_kept_before_commit_tail(struct kunit *test)
 
 	notch_client_test_set(t, &t->a, true);
 	/* What a nonblocking commit leaves until then: the new state, the old policy. */
-	to_apple_connector_state(t->conn->state)->notch = DCP_NOTCH_SHOWN;
+	to_apple_connector_state(t->conn->state)->hidden = 0;
 	notch_client_test_drop(t, &t->a);
-	t->dcp.notch_policy = DCP_NOTCH_SHOWN;
+	t->dcp.hidden_policy = 0;
 
 	notch_client_test_set(t, &t->b, true);
-	notch_client_test_expect(test, t, DCP_NOTCH_HIDDEN, "other session");
+	notch_client_test_expect(test, t, TOP, "other session");
 	notch_client_test_drop(t, &t->b);
 	notch_client_test_set(t, &t->a, false);
-	notch_client_test_expect(test, t, DCP_NOTCH_SHOWN, "back from the other session");
+	notch_client_test_expect(test, t, 0, "back from the other session");
 }
 
 /* A sysfs write is the user's choice, not a client's: it stays, either way. */
@@ -154,23 +163,236 @@ static void notch_sysfs_choice_outlives_client(struct kunit *test)
 
 	notch_client_test_set(t, &t->a, true);
 	KUNIT_ASSERT_EQ(test, notch_store(t->kdev, NULL, "shown", 5), 5);
-	notch_client_test_expect(test, t, DCP_NOTCH_SHOWN, "written");
+	notch_client_test_expect(test, t, 0, "written");
 	notch_client_test_drop(t, &t->a);
 	notch_client_test_set(t, &t->b, true);
-	notch_client_test_expect(test, t, DCP_NOTCH_SHOWN, "next client");
+	notch_client_test_expect(test, t, 0, "next client");
 
 	/* Over the choice of the client that has the device, too. */
 	KUNIT_ASSERT_EQ(test, notch_store(t->kdev, NULL, "hidden", 6), 6);
 	notch_client_test_drop(t, &t->b);
 	notch_client_test_set(t, &t->a, false);
-	notch_client_test_expect(test, t, DCP_NOTCH_HIDDEN, "after hidden");
+	notch_client_test_expect(test, t, TOP, "after hidden");
 
 	/* A client's choice that the user then writes becomes the default. */
-	KUNIT_ASSERT_EQ(test, apple_connector_commit_notch(t->conn, DCP_NOTCH_SHOWN), 0);
+	KUNIT_ASSERT_EQ(test, apple_connector_commit_hidden(t->conn, TOP, 0), 0);
 	KUNIT_ASSERT_EQ(test, notch_store(t->kdev, NULL, "1", 1), 1);
 	notch_client_test_drop(t, &t->a);
 	notch_client_test_set(t, &t->b, false);
-	notch_client_test_expect(test, t, DCP_NOTCH_SHOWN, "after the same value");
+	notch_client_test_expect(test, t, 0, "after the same value");
+}
+
+/* Both files, in every order: each write changes its own edge, live and for later. */
+static void notch_sysfs_edges_independent(struct kunit *test)
+{
+	struct notch_client_test *t = notch_client_test_new(test);
+	char *buf = (char *)get_zeroed_page(GFP_KERNEL);
+
+	/* sysfs_emit() wants a page. */
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	bottom_corners_show(t->kdev, NULL, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "shown\n");
+	notch_show(t->kdev, NULL, buf);
+	KUNIT_EXPECT_STREQ(test, buf, "hidden\n");
+	free_page((unsigned long)buf);
+
+	notch_client_test_set(t, &t->a, true);
+
+	KUNIT_ASSERT_EQ(test, bottom_corners_store(t->kdev, NULL, "hidden", 6), 6);
+	notch_client_test_expect(test, t, TOP | BOTTOM, "rectangle");
+	KUNIT_ASSERT_EQ(test, notch_store(t->kdev, NULL, "shown", 5), 5);
+	notch_client_test_expect(test, t, BOTTOM, "bottom only");
+	KUNIT_ASSERT_EQ(test, bottom_corners_store(t->kdev, NULL, "on", 2), 2);
+	notch_client_test_expect(test, t, 0, "full");
+	KUNIT_ASSERT_EQ(test, notch_store(t->kdev, NULL, "0", 1), 1);
+	notch_client_test_expect(test, t, TOP, "top only");
+	KUNIT_ASSERT_EQ(test, bottom_corners_store(t->kdev, NULL, "n", 1), 1);
+	notch_client_test_expect(test, t, TOP | BOTTOM, "rectangle again");
+	KUNIT_EXPECT_EQ(test, bottom_corners_store(t->kdev, NULL, "maybe", 5), -EINVAL);
+	notch_client_test_expect(test, t, TOP | BOTTOM, "after a bad word");
+
+	notch_client_test_drop(t, &t->a);
+	notch_client_test_set(t, &t->b, true);
+	notch_client_test_expect(test, t, TOP | BOTTOM, "next client");
+}
+
+/*
+ * A client keeps only what it chose itself: the other edge follows a sysfs
+ * write made while the client was away.
+ */
+static void notch_client_choice_is_per_edge(struct kunit *test)
+{
+	struct notch_client_test *t = notch_client_test_new(test);
+
+	notch_client_test_set(t, &t->a, true);
+	KUNIT_ASSERT_EQ(test, apple_connector_commit_hidden(t->conn, TOP, 0), 0);
+	notch_client_test_drop(t, &t->a);
+	KUNIT_ASSERT_EQ(test, bottom_corners_store(t->kdev, NULL, "hidden", 6), 6);
+	notch_client_test_set(t, &t->a, false);
+	notch_client_test_expect(test, t, BOTTOM, "own notch, new bottom");
+	notch_client_test_drop(t, &t->a);
+	notch_client_test_set(t, &t->b, true);
+	notch_client_test_expect(test, t, TOP | BOTTOM, "other client");
+}
+
+/* The connector properties, as a compositor's atomic commit sets and reads them. */
+static void notch_edge_properties(struct kunit *test)
+{
+	struct notch_client_test *t = notch_client_test_new(test);
+	struct apple_connector_state *s;
+	int geometry, edge, ret;
+	u64 val;
+
+	KUNIT_ASSERT_EQ(test, apple_connector_attach_edges(t->conn), 0);
+	s = to_apple_connector_state(t->conn->state);
+	for (geometry = 0; geometry < DCP_NR_GEOMETRIES; geometry++) {
+		for (edge = 0; edge < DCP_NR_EDGES; edge++) {
+			struct drm_property *prop = t->apple->edge_prop[edge];
+			u64 want = geometry & BIT(edge) ? DCP_NOTCH_HIDDEN : DCP_NOTCH_SHOWN;
+
+			KUNIT_ASSERT_NOT_NULL(test, prop);
+			ret = apple_connector_atomic_set_property(t->conn, &s->base, prop, want);
+			KUNIT_EXPECT_EQ(test, ret, 0);
+			ret = apple_connector_atomic_get_property(t->conn, &s->base, prop, &val);
+			KUNIT_EXPECT_EQ(test, ret, 0);
+			KUNIT_EXPECT_EQ(test, val, want);
+			ret = apple_connector_atomic_set_property(t->conn, &s->base, prop, 2);
+			KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+		}
+		KUNIT_EXPECT_EQ(test, s->hidden, geometry);
+	}
+}
+
+/* No bottom property on a panel with square bottom corners, nor any on other pipes. */
+static void notch_edges_follow_panel(struct kunit *test)
+{
+	struct notch_client_test *t = notch_client_test_new(test);
+
+	t->dcp.bottom_rows = 0;
+	KUNIT_ASSERT_EQ(test, apple_connector_attach_edges(t->conn), 0);
+	KUNIT_EXPECT_NOT_NULL(test, t->apple->edge_prop[DCP_EDGE_TOP]);
+	KUNIT_EXPECT_NULL(test, t->apple->edge_prop[DCP_EDGE_BOTTOM]);
+	t->dcp.bottom_rows = 54;
+	t->dcp.notch_rows = 0;
+	KUNIT_EXPECT_EQ(test, dcp_hideable(&t->dcp), BOTTOM);
+	t->dcp.fw_compat = DCP_FIRMWARE_V_14_7;
+	KUNIT_EXPECT_EQ(test, dcp_hideable(&t->dcp), 0);
+}
+
+static void notch_bottom_rows(struct kunit *test)
+{
+	static const struct { u32 left, right, notch, rows; } cases[] = {
+		{ 0, 0, 96, 0 },
+		{ 62, 62, 96, 54 },	/* K114, K116 */
+		{ 62, 0, 96, 54 },
+		{ 0, 62, 0, 54 },
+		{ 62, 62, 54, 56 },	/* not to be told apart from the notch */
+		{ 1, 1, 0, 0 },		/* under half a pixel as it is */
+		{ DCP_PANEL_MAX_CORNER_RADIUS + 1, 0, 0, 0 },
+	};
+	struct dcp_panel_corner_radius c = { .valid = true };
+	u32 i, r;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		c.bottom_left = cases[i].left;
+		c.bottom_right = cases[i].right;
+		KUNIT_EXPECT_EQ_MSG(test, dcp_panel_bottom_rows(&c, cases[i].notch),
+				    cases[i].rows, "case %u", i);
+	}
+	for (r = 1; r <= DCP_PANEL_MAX_CORNER_RADIUS; r++) {
+		u32 rows;
+
+		c.bottom_left = r;
+		c.bottom_right = r;
+		rows = dcp_panel_bottom_rows(&c, 0);
+		KUNIT_EXPECT_EQ(test, rows % 2, 0);
+		KUNIT_EXPECT_LE(test, rows, r + 1);
+	}
+	c.valid = false;
+	KUNIT_EXPECT_EQ(test, dcp_panel_bottom_rows(&c, 0), 0);
+}
+
+/* K114s and K116s: every geometry of the panel's timing, and every pair of them. */
+static void notch_geometries(struct kunit *test)
+{
+	static const struct { int w, h; } panels[] = { { 3024, 1986 }, { 3472, 2266 } };
+	const struct dcp_edges edges = { .rows = { 96, 54 } };
+	const struct dcp_edges square = { .rows = { 96, 0 } };
+	u32 i, a, b;
+
+	for (i = 0; i < ARRAY_SIZE(panels); i++) {
+		struct drm_display_mode m[DCP_NR_GEOMETRIES] = { };
+		struct drm_display_mode other;
+		int h = panels[i].h;
+
+		m[0] = (struct drm_display_mode){
+			.clock = 800000, .hdisplay = panels[i].w,
+			.hsync_start = panels[i].w + 8, .hsync_end = panels[i].w + 40,
+			.htotal = panels[i].w + 80, .vdisplay = h, .vsync_start = h + 8,
+			.vsync_end = h + 16, .vtotal = h + 60,
+		};
+		for (a = 1; a < DCP_NR_GEOMETRIES; a++) {
+			m[a] = m[0];
+			KUNIT_ASSERT_TRUE(test, dcp_notch_free_mode(&m[a], &edges, a));
+			KUNIT_EXPECT_EQ(test, m[a].vdisplay,
+					h - (a & TOP ? 96 : 0) - (a & BOTTOM ? 54 : 0));
+			KUNIT_EXPECT_EQ(test, m[a].vdisplay % 2, 0);
+			KUNIT_EXPECT_EQ(test, m[a].vtotal, m[0].vtotal);
+			KUNIT_EXPECT_EQ(test, m[a].vsync_end, m[0].vsync_end);
+			KUNIT_EXPECT_GE(test, m[a].vsync_start, m[a].vdisplay);
+			KUNIT_EXPECT_EQ(test, dcp_notch_twin_of(&m[0], &m[a], &edges), a);
+		}
+		for (a = 0; a < DCP_NR_GEOMETRIES; a++) {
+			KUNIT_EXPECT_EQ(test, dcp_notch_hidden(&m[a], h, &edges), a);
+			KUNIT_EXPECT_EQ(test, dcp_notch_offset(&m[a], h, &edges),
+					a & TOP ? 96 : 0);
+			for (b = 0; b < DCP_NR_GEOMETRIES; b++)
+				KUNIT_EXPECT_EQ_MSG(test,
+						    dcp_notch_twins(&m[a], &m[b], &edges),
+						    a != b, "%u and %u", a, b);
+			/* Another rate is a mode set. */
+			other = m[a];
+			other.clock /= 2;
+			KUNIT_EXPECT_FALSE(test, dcp_notch_twins(&m[0], &other, &edges));
+			KUNIT_EXPECT_EQ(test, dcp_notch_twin_of(&m[0], &other, &edges), 0);
+		}
+		/* No room, or nothing there to hide. */
+		other = m[0];
+		other.vdisplay = 150;
+		KUNIT_EXPECT_FALSE(test, dcp_notch_free_mode(&other, &edges, TOP | BOTTOM));
+		KUNIT_EXPECT_EQ(test, other.vdisplay, 150);
+		other = m[0];
+		KUNIT_EXPECT_FALSE(test, dcp_notch_free_mode(&other, &square, BOTTOM));
+	}
+}
+
+/* What a compositor and the console are offered under each policy. */
+static void notch_offer(struct kunit *test)
+{
+	const struct dcp_edges edges = { .rows = { 96, 54 } };
+	const u32 all = TOP | BOTTOM, rows = 1986;
+	u32 p;
+
+	for (p = 0; p < DCP_NR_GEOMETRIES; p++) {
+		/* A client, unbounded or by what its geometry needs. */
+		KUNIT_EXPECT_EQ(test, dcp_notch_effective(&edges, p, true, 0, rows), p);
+		KUNIT_EXPECT_EQ(test, dcp_notch_effective(&edges, p, true, rows, rows), p);
+		/* The console: without a client, and re-probing beside one. */
+		KUNIT_EXPECT_EQ(test, dcp_notch_effective(&edges, p, false, 0, rows), all);
+		KUNIT_EXPECT_EQ(test, dcp_notch_effective(&edges, p, true, rows - 150, rows),
+				all);
+	}
+	/* Only what the panel has. */
+	KUNIT_EXPECT_EQ(test, dcp_notch_effective(&(struct dcp_edges){ .rows = { 74, 0 } },
+						  all, true, 0, 1964), TOP);
+	KUNIT_EXPECT_EQ(test, dcp_notch_effective(&(struct dcp_edges){ }, all, false, 0, 1964), 0);
+
+	/* The physical height follows; adj-height-mm is the notch-free one's. */
+	KUNIT_EXPECT_EQ(test, dcp_notch_free_mm(199, 0, rows, &edges, 0), 199);
+	KUNIT_EXPECT_EQ(test, dcp_notch_free_mm(199, 0, rows, &edges, TOP), 189);
+	KUNIT_EXPECT_EQ(test, dcp_notch_free_mm(199, 188, rows, &edges, TOP), 188);
+	KUNIT_EXPECT_EQ(test, dcp_notch_free_mm(199, 188, rows, &edges, BOTTOM), 194);
+	KUNIT_EXPECT_EQ(test, dcp_notch_free_mm(199, 188, rows, &edges, all), 184);
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
@@ -217,6 +439,13 @@ static struct kunit_case notch_client_test_cases[] = {
 	KUNIT_CASE(notch_choice_kept_over_vt_switch),
 	KUNIT_CASE(notch_choice_kept_before_commit_tail),
 	KUNIT_CASE(notch_sysfs_choice_outlives_client),
+	KUNIT_CASE(notch_sysfs_edges_independent),
+	KUNIT_CASE(notch_client_choice_is_per_edge),
+	KUNIT_CASE(notch_edge_properties),
+	KUNIT_CASE(notch_edges_follow_panel),
+	KUNIT_CASE(notch_bottom_rows),
+	KUNIT_CASE(notch_geometries),
+	KUNIT_CASE(notch_offer),
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 	KUNIT_CASE(commit_tail_hdcp_before_hw_done),
 #endif

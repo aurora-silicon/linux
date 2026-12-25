@@ -12,12 +12,12 @@
 #include "dcp-m4-frame.h"
 
 /*
- * A frame of the @width x @height mode: the panel's, or its notch-free twin
- * (dcp-notch.h), which dcp_crtc_atomic_check() admits and which starts its
- * notch rows down the panel.
+ * A frame of the @width x @height mode, one of the panel's geometries
+ * (dcp-notch.h), which dcp_crtc_atomic_check() admits and which starts
+ * @dst_y rows down the panel.
  */
 static inline int iomfb_m4_plane_frame(const struct drm_plane_state *state,
-				       u32 width, u32 height,
+				       u32 width, u32 height, u32 dst_y,
 				       struct dcp_m4_frame *frame)
 {
 	struct drm_framebuffer *fb = state->fb;
@@ -36,9 +36,7 @@ static inline int iomfb_m4_plane_frame(const struct drm_plane_state *state,
 		return -EINVAL;
 	return dcp_m4_direct_frame_fmt_at_mod(frame, obj->dma_addr, obj->base.size,
 					      fb->width, fb->height, fb->pitches[0],
-					      format, fb->modifier,
-					      height < DCP_M4_PANEL_HEIGHT ?
-					      DCP_M4_PANEL_HEIGHT - height : 0);
+					      format, fb->modifier, dst_y);
 }
 
 #endif

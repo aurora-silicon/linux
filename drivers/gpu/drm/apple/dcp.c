@@ -2114,12 +2114,13 @@ void dcp_update_connector_dimensions(struct apple_dcp *dcp,
 		width_mm = dcp->panel.width_mm;
 		height_mm = dcp->panel.height_mm;
 	}
-	/* The notch-free geometry is physically shorter (dcp-notch.h). */
-	if (READ_ONCE(dcp->notch_free_offered)) {
-		u32 rows = READ_ONCE(dcp->notch_panel_rows);
+	/* A geometry with hidden rows is physically shorter (dcp-notch.h). */
+	if (READ_ONCE(dcp->offered_hidden)) {
+		struct dcp_edges edges = dcp_edges(dcp);
 
 		height_mm = dcp_notch_free_mm(height_mm, dcp->panel.adj_height_mm,
-					      rows, rows - dcp->notch_rows);
+					      READ_ONCE(dcp->notch_panel_rows), &edges,
+					      READ_ONCE(dcp->offered_hidden));
 	}
 	connector->display_info.width_mm = width_mm;
 	connector->display_info.height_mm = height_mm;
@@ -2935,7 +2936,7 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 		ret = iomfb_m4_get_mode(dcp, &mode);
 		if (ret)
 			return ret;
-		/* The panel's timing, full or notch-free (dcp-notch.h). */
+		/* The panel's timing, in any geometry (dcp-notch.h). */
 		return dcp_notch_mode_known(dcp, &crtc_state->mode) ? 0 : -EINVAL;
 	}
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6)
@@ -10065,6 +10066,8 @@ static u32 dcp_coproc_assert_run(struct apple_dcp *dcp)
 /*
  * The notch rows are a fact of the panel; whether they are drawn on is the
  * boot loader's choice first, then the user's, at run time (see dcp-notch.h).
+ * So are the rows its rounded bottom corners cut into, shown until the user
+ * hides them.
  */
 static void dcp_read_notch(struct apple_dcp *dcp)
 {
@@ -10199,14 +10202,15 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 		/* Preserve standalone corner radii even without panel size. */
 		dcp->panel_geom.corners = geo.corners;
 	}
-	dcp->notch_policy = boot_show_notch() ? DCP_NOTCH_SHOWN : DCP_NOTCH_HIDDEN;
-	dcp->notch_default = dcp->notch_policy;
-	if (!dcp_notch_dynamic(dcp) && dcp->notch_policy == DCP_NOTCH_HIDDEN)
+	dcp->bottom_rows = dcp_panel_bottom_rows(&dcp->panel_geom.corners, dcp->notch_rows);
+	dcp->hidden_policy = dcp->notch_rows && !boot_show_notch() ? BIT(DCP_EDGE_TOP) : 0;
+	dcp->hidden_default = dcp->hidden_policy;
+	if (!dcp_notch_dynamic(dcp) && dcp->hidden_policy)
 		dcp->notch_height = dcp->notch_rows;
 	if (dcp->notch_rows)
 		dev_info(dcp->dev, "Detected display with notch of %u pixel (%s%s)\n",
 			 dcp->notch_rows,
-			 dcp->notch_policy == DCP_NOTCH_SHOWN ? "shown" : "hidden",
+			 dcp->hidden_policy ? "hidden" : "shown",
 			 dcp_notch_dynamic(dcp) ? "" : " for this boot");
 }
 
@@ -10711,8 +10715,8 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	dcp_hdmi_off_hold_stop(dcp);
 	dcp_ext272_unbind_native(dcp);
 	/* The touch screen goes back to the whole panel (panel-notch.h). */
-	if (dcp->notch_rows)
-		apple_panel_notch_publish(0, 0);
+	if (dcp_hideable(dcp))
+		apple_panel_notch_publish(0, 0, 0);
 	/*
 	 * During system shutdown, component_del() on the first DCP unbinds every
 	 * other DCP before its own platform shutdown runs. Match

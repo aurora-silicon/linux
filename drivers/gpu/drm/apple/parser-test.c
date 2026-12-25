@@ -3345,7 +3345,7 @@ static void parser_resolve_phys_mode_policy(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, phys.vdisplay, 1440);
 	}
 
-	/* Internal notched panel: pending atomic notch policy overrides stale dcp->notch_policy. */
+	/* Internal notched panel: a pending atomic policy overrides a stale dcp->hidden_policy. */
 	int_modes[0].mode = (struct drm_display_mode){
 		.clock = 264440, .hdisplay = 2560, .hsync_start = 2568,
 		.hsync_end = 2576, .htotal = 2600, .vdisplay = 1664,
@@ -3356,28 +3356,28 @@ static void parser_resolve_phys_mode_policy(struct kunit *test)
 	int_modes[1].mode = int_modes[0].mode;
 	int_modes[1].mode.vdisplay = 1600;
 	int_modes[1].mode.type = DRM_MODE_TYPE_DRIVER;
-	int_modes[1].notch_free = true;
-	int_modes[1].notch_twin = true;
+	int_modes[1].hidden = BIT(DCP_EDGE_TOP);
+	int_modes[1].notch_twin = false;
 	dcp->modes = int_modes;
 	dcp->nr_modes = 2;
 	dcp->panel.width_mm = 290;
 	dcp->notch_rows = 64;
 	dcp->notch_owned = true;
-	dcp->notch_policy = DCP_NOTCH_HIDDEN;
+	dcp->hidden_policy = BIT(DCP_EDGE_TOP);
 
 	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&synth, &int_modes[0].mode, 2944, 1912));
-	/* Stale dcp->notch_policy is HIDDEN, but pending atomic state asks for SHOWN. */
+	/* The stale policy hides the notch, but pending atomic state asks for SHOWN. */
 	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode_for_notch(dcp, &synth,
 								DRM_MODE_SCALE_ASPECT,
-								DCP_NOTCH_SHOWN, &phys));
+								0, &phys));
 	KUNIT_EXPECT_EQ(test, phys.hdisplay, 2560);
 	KUNIT_EXPECT_EQ(test, phys.vdisplay, 1664);
 
-	/* Conversely, stale dcp->notch_policy is SHOWN, pending asks for HIDDEN. */
-	dcp->notch_policy = DCP_NOTCH_SHOWN;
+	/* Conversely, the stale policy shows it, pending asks for HIDDEN. */
+	dcp->hidden_policy = 0;
 	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode_for_notch(dcp, &synth,
 								DRM_MODE_SCALE_ASPECT,
-								DCP_NOTCH_HIDDEN, &phys));
+								BIT(DCP_EDGE_TOP), &phys));
 	KUNIT_EXPECT_EQ(test, phys.hdisplay, 2560);
 	KUNIT_EXPECT_EQ(test, phys.vdisplay, 1600);
 

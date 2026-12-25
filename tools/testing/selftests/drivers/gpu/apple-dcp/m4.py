@@ -385,7 +385,12 @@ struct drm_framebuffer {
     u32 offsets[4], pitches[4], width, height;
     struct drm_gem_dma_object *dma;
 };
-struct drm_crtc {};
+struct apple_dcp { u32 scanout_y; };
+struct drm_crtc { struct apple_dcp *dcp; };
+static struct drm_crtc *to_apple_crtc(struct drm_crtc *c) { return c; }
+static struct apple_dcp *platform_get_drvdata(struct apple_dcp *d) { return d; }
+static u32 dcp_m4_scanout_y(const struct apple_dcp *dcp, const void *m)
+{ (void)m; return dcp ? dcp->scanout_y : 0; }
 struct drm_plane_state {
     struct drm_framebuffer *fb;
     struct drm_crtc *crtc;
@@ -424,7 +429,8 @@ int main(void)
     struct drm_gem_dma_object obj={.dma_addr=0x10000100000ULL,.base={.size=0x2000000}};
     struct drm_framebuffer fb={.format=&format,.width=2560,.height=1664,
         .pitches={10240},.modifier=DRM_FORMAT_MOD_LINEAR,.dma=&obj};
-    struct drm_crtc crtc;
+    struct apple_dcp dcp = { .scanout_y = 0 };
+    struct drm_crtc crtc = { .dcp = &dcp };
     struct drm_plane plane;
     struct drm_plane_state ps={.fb=&fb,.crtc=&crtc,.src_w=2560U<<16,.src_h=1664U<<16,
         .crtc_w=2560,.crtc_h=1664,.visible=true};
@@ -433,13 +439,30 @@ int main(void)
     struct dcp_m4_frame frame;
     assert(!apple_plane_atomic_check_v26_6(&plane,&state));
     assert(checks==1);
-    assert(!iomfb_m4_plane_frame(&ps,2560,1664,&frame));
+    assert(!iomfb_m4_plane_frame(&ps,2560,1664,0,&frame));
     assert(frame.dva==obj.dma_addr && frame.backing_size==obj.base.size);
     assert(frame.width==2560 && frame.height==1664 && frame.stride==10240);
-    assert(frame.format==DCP_M4_XRGB8888);
+    assert(frame.format==DCP_M4_XRGB8888 && frame.dst_y==0);
+    assert(iomfb_m4_plane_frame(&ps,2560,1664,64,&frame)<0);
+    {
+        struct drm_framebuffer fb_nf = fb;
+        struct drm_plane_state ps_nf = ps;
+        struct drm_crtc_state cs_nf = cs;
+        struct drm_atomic_commit st_nf = {.plane=&ps_nf,.crtc=&cs_nf};
+
+        fb_nf.height = 1600;
+        ps_nf.fb = &fb_nf;
+        ps_nf.src_h = 1600U << 16;
+        ps_nf.crtc_h = 1600;
+        cs_nf.mode.vdisplay = 1600;
+        dcp.scanout_y = 64;
+        assert(!apple_plane_atomic_check_v26_6(&plane,&st_nf));
+        assert(!iomfb_m4_plane_frame(&ps_nf,2560,1600,64,&frame) && frame.dst_y==64);
+        dcp.scanout_y = 0;
+    }
     format.format=DRM_FORMAT_ARGB8888;
     assert(!apple_plane_atomic_check_v26_6(&plane,&state));
-    assert(!iomfb_m4_plane_frame(&ps,2560,1664,&frame) && frame.format==DCP_M4_ARGB8888);
+    assert(!iomfb_m4_plane_frame(&ps,2560,1664,0,&frame) && frame.format==DCP_M4_ARGB8888);
     format.format=DRM_FORMAT_XRGB8888;
     #define REJECT(change,restore) do { change; assert(apple_plane_atomic_check_v26_6(&plane,&state)<0); restore; } while(0)
     REJECT(ps.fb=NULL,ps.fb=&fb);

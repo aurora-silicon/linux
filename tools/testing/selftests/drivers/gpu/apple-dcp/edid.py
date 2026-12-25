@@ -1037,7 +1037,7 @@ struct apple_dcp {
     u64 typec_generation; bool typec_cable_connected;
     struct { size_t length; void *data; u64 av_service_epoch, automatic_connection_sequence; bool automatic_service_pending; struct test_mode_ticket mode_ticket; } chunks;
     int width_mm,height_mm; struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;
-    bool notch_free_offered; unsigned notch_rows,notch_panel_rows;
+    u8 offered_hidden; u32 notch_rows,bottom_rows,notch_panel_rows;
     unsigned int nr_modes; struct { struct { int width_mm,height_mm; } mode; } modes[1];
     struct apple_connector *connector;
     struct apple_dcp_afkep *dcpavservep,*dptxep,*avep,*systemep,*ibootep,*dptx_controller_ep;
@@ -1098,7 +1098,15 @@ rx_unused(apple_rtkit_oslog_rx)
     if 'void dcp_update_connector_dimensions(' in dcp:
         notch = (root / 'drivers/gpu/drm/apple/dcp-notch.h').read_text()
         if 'dcp_notch_free_mm(' in notch:
-            parts.append(function(notch,'static inline int dcp_notch_free_mm('))
+            parts.append(
+                'struct drm_display_mode { int clock, hdisplay, hsync_start, hsync_end, htotal, '
+                'vdisplay, vsync_start, vsync_end, vtotal; unsigned int flags; };\n'
+                '#define DCP_NOTCH_HOST\n' +
+                notch.replace('static inline ', 'static inline __attribute__((unused)) ') + '\n'
+                '#define dcp_notch_dynamic(d) ((void)(d), true)\n' +
+                function((root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text(),
+                         'static inline struct dcp_edges dcp_edges(').replace(
+                    'static inline ', 'static inline __attribute__((unused)) '))
         parts.append(function(dcp,'void dcp_update_connector_dimensions('))
     else:
         parts.append('static void dcp_update_connector_dimensions(struct apple_dcp *d, struct drm_connector *c) { (void)d; (void)c; }')
@@ -1179,8 +1187,8 @@ int main(void)
     if owned:
         prefix=prefix.replace('struct apple_connector { struct drm_connector base; struct work_struct hotplug_wq; };',
             'struct apple_connector { struct drm_connector base; struct work_struct hotplug_wq,bl_sync_wq; };',1)
-        prefix=prefix.replace('    int width_mm,height_mm; struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;\n    bool notch_free_offered; unsigned notch_rows,notch_panel_rows;',
-            '    int width_mm,height_mm; struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;\n    bool notch_free_offered; unsigned notch_rows,notch_panel_rows;\n'
+        prefix=prefix.replace('    int width_mm,height_mm; struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;\n    u8 offered_hidden; u32 notch_rows,bottom_rows,notch_panel_rows;',
+            '    int width_mm,height_mm; struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;\n    u8 offered_hidden; u32 notch_rows,bottom_rows,notch_panel_rows;\n'
             '    struct mutex modes_lock; u64 modes_generation,dimensions_generation; struct work_struct dimensions_wq; bool ext_backlight; u32 ext_bl_min,ext_bl_max;',1)
         prefix=prefix.replace('struct { size_t length; void *data;','struct { size_t length; void *data; u64 modes_generation;',1)
         prefix=prefix.replace('static void schedule_work(struct work_struct *w) { queue_work(&dimensions_queue,w); }','''

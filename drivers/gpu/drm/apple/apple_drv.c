@@ -86,19 +86,19 @@ struct apple_drm_private {
 	bool s2r_skipped;
 	/* A dark wake left the outputs as the suspend did, for the next resume. */
 	bool dark_held;
-	/* The "notch" connector property, on panels with notch rows (dcp-notch.h). */
-	struct drm_property *notch_prop;
+	/* "notch" and "bottom corners", on panels with such rows (dcp-notch.h). */
+	struct drm_property *edge_prop[DCP_NR_EDGES];
 	/* "underscan" and its borders, on external outputs. */
 	struct drm_property *underscan_prop;
 	struct drm_property *underscan_hborder_prop;
 	struct drm_property *underscan_vborder_prop;
-	/* Re-probe after a "notch" change: userspace and the console. */
+	/* Re-probe after a change of them: userspace and the console. */
 	struct work_struct notch_hotplug;
-	/* The console took the display back: it re-probes its notch-free modes. */
+	/* The console took the display back: it re-probes its own modes. */
 	struct work_struct notch_console;
 	/*
 	 * The console's first probe ran while a DRM master was offered the
-	 * full panel: its modes are not its notch-free surface's until it
+	 * full panel: its modes are not its smaller surface's until it
 	 * re-probes, which the next master drop asks for, once.
 	 */
 	bool notch_console_stale;
@@ -120,10 +120,10 @@ enum apple_underscan {
 	APPLE_UNDERSCAN_AUTO,	/* off: an overscanning sink is not detected */
 };
 
-/* A connector state with the "notch" and "underscan" properties. */
+/* A connector state with the edge and "underscan" properties. */
 struct apple_connector_state {
 	struct drm_connector_state base;
-	u8 notch;	/* enum dcp_notch_policy */
+	u8 hidden;	/* BIT(enum dcp_edge): edges with DCP_NOTCH_HIDDEN */
 	u8 underscan;	/* enum apple_underscan */
 	u8 underscan_hborder;
 	u8 underscan_vborder;
@@ -137,7 +137,7 @@ to_apple_connector_state(const struct drm_connector_state *state)
 
 static const struct drm_connector_funcs apple_connector_funcs;
 static const struct drm_connector_helper_funcs apple_connector_helper_funcs;
-static int apple_connector_commit_notch(struct drm_connector *connector, u8 notch);
+static int apple_connector_commit_hidden(struct drm_connector *connector, u8 edges, u8 hidden);
 
 /* The internal panel pipeline behind @connector, if present. */
 static struct apple_dcp *apple_connector_panel_dcp(struct drm_connector *connector)
@@ -153,12 +153,12 @@ static struct apple_dcp *apple_connector_panel_dcp(struct drm_connector *connect
 	return connector->connector_type == DRM_MODE_CONNECTOR_eDP ? dcp : NULL;
 }
 
-/* Only the runtime notch controls require dynamic notch support. */
+/* The panel pipeline if it has rows to hide at run time: notch, bottom or both. */
 static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
 
-	return dcp && dcp->notch_rows && dcp_notch_dynamic(dcp) ? dcp : NULL;
+	return dcp && dcp_hideable(dcp) ? dcp : NULL;
 }
 
 static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, void *data);
@@ -358,24 +358,28 @@ static int apple_drm_fbdev_probe(struct drm_fb_helper *helper,
 	}
 
 	/*
-	 * The console never draws under a panel's notch: its surface is the
-	 * notch-free geometry, so every later probe of the fbdev client, which
-	 * is bounded by its surface, picks the notch-free modes.  Its first probe
+	 * The console never draws under a panel's notch or into its rounded
+	 * bottom corners: its surface is the geometry without either, so every
+	 * later probe of the fbdev client, which is bounded by its surface,
+	 * picks the modes of that geometry.  Its first probe
 	 * normally ran with no DRM master and picked them already; this covers
 	 * a boot splash that held master then.
 	 */
 	drm_for_each_crtc(crtc, helper->dev) {
+		struct dcp_edges edges;
 		struct apple_dcp *dcp;
-		u32 rows;
+		u32 rows, own;
 
 		if (t8132_ext_crtc(crtc))
 			continue;
 		dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
 		rows = READ_ONCE(dcp->notch_panel_rows);
-		if (!dcp->notch_rows || !dcp_notch_dynamic(dcp) || !rows ||
-		    sizes->surface_height != rows)
+		edges = dcp_edges(dcp);
+		own = dcp_edges_rows(&edges, dcp_edges_all(&edges));
+		if (!own || rows <= own || sizes->surface_height <= rows - own ||
+		    sizes->surface_height > rows)
 			continue;
-		sizes->surface_height -= dcp->notch_rows;
+		sizes->surface_height = rows - own;
 		sizes->fb_height = min(sizes->fb_height, sizes->surface_height);
 		WRITE_ONCE(to_apple_drm(helper->dev)->notch_console_stale, true);
 		break;
@@ -386,15 +390,15 @@ static int apple_drm_fbdev_probe(struct drm_fb_helper *helper,
 #endif
 
 /*
- * Who owns the display decides the notch geometry offered (dcp-notch.h): a
- * DRM master gets the policy, the console gets notch-free modes.  Every
- * probe of the console after its first is bounded by its notch-free surface
- * and so picks notch-free modes whoever owns the device; only a first probe
+ * Who owns the display decides the geometry offered (dcp-notch.h): a DRM
+ * master gets the policy, the console gets modes with every edge hidden.
+ * Every probe of the console after its first is bounded by its surface of
+ * that size and so picks those modes whoever owns the device; only a first probe
  * under a master offered the full panel (a boot splash) leaves it with full
  * modes, and the first master drop after that has it re-probe.  Other drops
  * (greeter to session, user switch) leave the console alone.  When a master
  * comes back, it is offered the policy's geometry at its next probe, and its
- * own mode, full or notch-free, is a fast switch either way.
+ * own mode, in any geometry, is a fast switch either way.
  */
 static void apple_drm_notch_owner(struct drm_device *drm, bool owned)
 {
@@ -407,7 +411,7 @@ static void apple_drm_notch_owner(struct drm_device *drm, bool owned)
 		if (t8132_ext_crtc(crtc))
 			continue;
 		dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
-		if (!dcp || !dcp->notch_rows || !dcp_notch_dynamic(dcp))
+		if (!dcp || !dcp_hideable(dcp))
 			continue;
 		WRITE_ONCE(dcp->notch_owned, owned);
 		notch = true;
@@ -419,12 +423,27 @@ static void apple_drm_notch_owner(struct drm_device *drm, bool owned)
 }
 
 /*
- * "notch" is the choice of the client that set it, but connector properties
- * outlive their client, and the next one may not know about the notch.  So a
- * new master starts from the default, and one that had only dropped master
- * (a VT switch) gets back what it had chosen: file->driver_priv keeps that,
- * NULL if it was the default.
+ * "notch" and "bottom corners" are the choice of the client that set them, but
+ * connector properties outlive their client, and the next one may not know
+ * about them.  So a new master starts from the default, and one that had only
+ * dropped master (a VT switch) gets back what it had chosen: file->driver_priv
+ * keeps the edges it hides and, above them, the edges it chose for; NULL if
+ * everything was the default.
  */
+static void *apple_drm_choice_pack(u8 chosen, u8 hidden)
+{
+	return chosen ? xa_mk_value(chosen << DCP_NR_EDGES | (hidden & chosen)) : NULL;
+}
+
+/* The edges to hide for a client with @choice, on top of @def. */
+static u8 apple_drm_choice_apply(const void *choice, u8 def)
+{
+	unsigned long v = choice ? xa_to_value(choice) : 0;
+	u8 chosen = v >> DCP_NR_EDGES;
+
+	return (def & ~chosen) | (v & chosen);
+}
+
 static void apple_drm_notch_take(struct drm_device *drm, struct drm_file *file)
 {
 	struct drm_connector_list_iter iter;
@@ -436,14 +455,15 @@ static void apple_drm_notch_take(struct drm_device *drm, struct drm_file *file)
 	drm_connector_list_iter_begin(drm, &iter);
 	drm_for_each_connector_iter(conn, &iter) {
 		struct apple_dcp *dcp = apple_connector_notch_dcp(conn);
+		u8 hidden;
 
 		if (!dcp)
 			continue;
-		ret = apple_connector_commit_notch(conn, file->driver_priv ?
-						   xa_to_value(file->driver_priv) :
-						   READ_ONCE(dcp->notch_default));
+		hidden = apple_drm_choice_apply(file->driver_priv,
+						READ_ONCE(dcp->hidden_default));
+		ret = apple_connector_commit_hidden(conn, dcp_hideable(dcp), hidden);
 		if (ret)
-			drm_warn(drm, "notch choice kept after the DRM master changed (%d)\n",
+			drm_warn(drm, "notch and corner choice kept after the DRM master changed (%d)\n",
 				 ret);
 	}
 	drm_connector_list_iter_end(&iter);
@@ -455,18 +475,18 @@ static void apple_drm_notch_leave(struct drm_device *drm, struct drm_file *file)
 	struct drm_connector_list_iter iter;
 	struct drm_connector *conn;
 
-	/* notch_policy can lag behind: the tail of a nonblocking commit sets it. */
+	/* hidden_policy can lag behind: the tail of a nonblocking commit sets it. */
 	drm_modeset_lock(&drm->mode_config.connection_mutex, NULL);
 	drm_connector_list_iter_begin(drm, &iter);
 	drm_for_each_connector_iter(conn, &iter) {
 		struct apple_dcp *dcp = apple_connector_notch_dcp(conn);
-		u8 notch;
+		u8 hidden;
 
 		if (!dcp)
 			continue;
-		notch = to_apple_connector_state(conn->state)->notch;
-		file->driver_priv = notch != READ_ONCE(dcp->notch_default) ?
-				    xa_mk_value(notch) : NULL;
+		hidden = to_apple_connector_state(conn->state)->hidden;
+		file->driver_priv = apple_drm_choice_pack(hidden ^ READ_ONCE(dcp->hidden_default),
+							  hidden);
 	}
 	drm_connector_list_iter_end(&iter);
 	drm_modeset_unlock(&drm->mode_config.connection_mutex);
@@ -1684,7 +1704,7 @@ static const struct drm_mode_config_funcs apple_mode_config_funcs = {
  * Publish the committed policy before completing the commit dependencies.
  * Hotplug work runs after the hardware completion notification.
  */
-static bool apple_commit_notch(struct drm_atomic_commit *state)
+static bool apple_commit_hidden(struct drm_atomic_commit *state)
 {
 	struct drm_connector_state *old, *new;
 	struct drm_connector *conn;
@@ -1693,14 +1713,14 @@ static bool apple_commit_notch(struct drm_atomic_commit *state)
 
 	for_each_oldnew_connector_in_state(state, conn, old, new, i) {
 		struct apple_dcp *dcp = apple_connector_notch_dcp(conn);
-		u8 notch;
+		u8 hidden;
 
 		if (!dcp)
 			continue;
-		notch = to_apple_connector_state(new)->notch;
-		if (notch == to_apple_connector_state(old)->notch)
+		hidden = to_apple_connector_state(new)->hidden;
+		if (hidden == to_apple_connector_state(old)->hidden)
 			continue;
-		WRITE_ONCE(dcp->notch_policy, notch);
+		WRITE_ONCE(dcp->hidden_policy, hidden);
 		changed = true;
 	}
 	return changed;
@@ -1724,7 +1744,7 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_plane *plane;
 	struct drm_plane_state *old, *new;
-	bool notch_changed, scaling_changed;
+	bool edges_changed, scaling_changed;
 	int i;
 
 	/* Retain displaced scanout even when the CRTC stays inactive. */
@@ -1751,10 +1771,10 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 					DRM_PLANE_COMMIT_ACTIVE_ONLY);
 	/* What a CRTC's flush did not take for its present */
 	dcp_release_scanouts(state);
-	notch_changed = apple_commit_notch(state);
+	edges_changed = apple_commit_hidden(state);
 	scaling_changed = apple_scaling_mode_changed(state);
 	drm_atomic_helper_fake_vblank(state);
-	if (notch_changed || scaling_changed)
+	if (edges_changed || scaling_changed)
 		schedule_work(&to_apple_drm(state->dev)->notch_hotplug);
 	/*
 	 * Content Protection requests go to the display processors' queues.
@@ -1791,7 +1811,7 @@ static void appledrm_connector_cleanup(struct drm_connector *connector)
 	kfree(apple_connector);
 }
 
-/* Probe with the client's size limit at hand (see dcp_notch_offer()). */
+/* Probe with the client's size limit at hand (see dcp_notch_effective()). */
 static int apple_connector_fill_modes(struct drm_connector *connector,
 				      u32 max_x, u32 max_y)
 {
@@ -1824,7 +1844,7 @@ static void apple_connector_reset(struct drm_connector *connector)
 		state->base.scaling_mode = def;
 		WRITE_ONCE(to_apple_connector(connector)->scaling_mode, def);
 	}
-	state->notch = dcp ? READ_ONCE(dcp->notch_policy) : DCP_NOTCH_HIDDEN;
+	state->hidden = dcp ? READ_ONCE(dcp->hidden_policy) : 0;
 }
 
 static struct drm_connector_state *
@@ -1855,10 +1875,19 @@ static int apple_connector_atomic_set_property(struct drm_connector *connector,
 {
 	struct apple_drm_private *apple = to_apple_drm(connector->dev);
 	struct apple_connector_state *s = to_apple_connector_state(state);
+	int edge;
 
-	if (property == apple->notch_prop && val <= DCP_NOTCH_SHOWN)
-		s->notch = val;
-	else if (property == apple->underscan_prop && val <= APPLE_UNDERSCAN_AUTO)
+	for (edge = 0; edge < DCP_NR_EDGES; edge++) {
+		if (property != apple->edge_prop[edge])
+			continue;
+		if (val > DCP_NOTCH_SHOWN)
+			return -EINVAL;
+		s->hidden &= ~BIT(edge);
+		if (val == DCP_NOTCH_HIDDEN)
+			s->hidden |= BIT(edge);
+		return 0;
+	}
+	if (property == apple->underscan_prop && val <= APPLE_UNDERSCAN_AUTO)
 		s->underscan = val;
 	else if (property == apple->underscan_hborder_prop &&
 		 val <= DCP_UNDERSCAN_MAX_BORDER)
@@ -1877,10 +1906,15 @@ static int apple_connector_atomic_get_property(struct drm_connector *connector,
 {
 	struct apple_drm_private *apple = to_apple_drm(connector->dev);
 	const struct apple_connector_state *s = to_apple_connector_state(state);
+	int edge;
 
-	if (property == apple->notch_prop)
-		*val = s->notch;
-	else if (property == apple->underscan_prop)
+	for (edge = 0; edge < DCP_NR_EDGES; edge++) {
+		if (property != apple->edge_prop[edge])
+			continue;
+		*val = s->hidden & BIT(edge) ? DCP_NOTCH_HIDDEN : DCP_NOTCH_SHOWN;
+		return 0;
+	}
+	if (property == apple->underscan_prop)
 		*val = s->underscan;
 	else if (property == apple->underscan_hborder_prop)
 		*val = s->underscan_hborder;
@@ -1905,8 +1939,11 @@ static const struct drm_prop_enum_list apple_notch_names[] = {
 /* The sysfs words, indexed by enum dcp_notch_policy. */
 static const char * const apple_notch_words[] = { "hidden", "shown" };
 
-/* Commit @notch for @connector, as a compositor setting "notch" would. */
-static int apple_connector_commit_notch(struct drm_connector *connector, u8 notch)
+/*
+ * Hide those of @edges (BIT(enum dcp_edge)) of @connector that are in @hidden
+ * and show the rest of them, as a compositor setting the properties would.
+ */
+static int apple_connector_commit_hidden(struct drm_connector *connector, u8 edges, u8 hidden)
 {
 	struct drm_modeset_acquire_ctx ctx;
 	struct drm_connector_state *cs;
@@ -1921,8 +1958,10 @@ static int apple_connector_commit_notch(struct drm_connector *connector, u8 notc
 retry:
 	cs = drm_atomic_get_connector_state(state, connector);
 	ret = PTR_ERR_OR_ZERO(cs);
-	if (!ret && to_apple_connector_state(cs)->notch != notch) {
-		to_apple_connector_state(cs)->notch = notch;
+	if (!ret && (to_apple_connector_state(cs)->hidden ^ hidden) & edges) {
+		struct apple_connector_state *s = to_apple_connector_state(cs);
+
+		s->hidden = (s->hidden & ~edges) | (hidden & edges);
 		ret = drm_atomic_commit(state);
 	}
 	if (ret == -EDEADLK) {
@@ -1938,29 +1977,30 @@ out_ctx:
 }
 
 /*
- * /sys/class/drm/cardN-eDP-1/notch: "shown" or "hidden", the same policy as
- * the "notch" connector property, for scripts.  Unlike a client's choice, a
- * write is also the default for the clients that come later.
+ * /sys/class/drm/cardN-eDP-1/notch and bottom_corners: "shown" or "hidden", the
+ * same policy as the connector property of that edge, for scripts.  Unlike a
+ * client's choice, a write is also the default for the clients that come later.
  */
-static ssize_t notch_show(struct device *kdev, struct device_attribute *attr,
-			  char *buf)
+static ssize_t apple_edge_show(struct device *kdev, enum dcp_edge edge, char *buf)
 {
 	struct drm_connector *connector = dev_get_drvdata(kdev);
 	struct apple_dcp *dcp = apple_connector_notch_dcp(connector);
 
 	if (!dcp)
 		return -ENODEV;
-	return sysfs_emit(buf, "%s\n", apple_notch_words[READ_ONCE(dcp->notch_policy) ==
-							   DCP_NOTCH_SHOWN]);
+	return sysfs_emit(buf, "%s\n",
+			  apple_notch_words[READ_ONCE(dcp->hidden_policy) & BIT(edge) ?
+					    DCP_NOTCH_HIDDEN : DCP_NOTCH_SHOWN]);
 }
 
-static ssize_t notch_store(struct device *kdev, struct device_attribute *attr,
-			   const char *buf, size_t len)
+static ssize_t apple_edge_store(struct device *kdev, enum dcp_edge edge,
+				const char *buf, size_t len)
 {
 	struct drm_connector *connector = dev_get_drvdata(kdev);
 	int ret = sysfs_match_string(apple_notch_words, buf);
 	struct apple_dcp *dcp;
-	int idx, notch;
+	bool hidden;
+	int idx;
 
 	if (ret < 0) {
 		bool on;
@@ -1969,19 +2009,81 @@ static ssize_t notch_store(struct device *kdev, struct device_attribute *attr,
 			return -EINVAL;
 		ret = on ? DCP_NOTCH_SHOWN : DCP_NOTCH_HIDDEN;
 	}
-	notch = ret;
+	hidden = ret == DCP_NOTCH_HIDDEN;
 	dcp = apple_connector_notch_dcp(connector);
 	if (!dcp)
 		return -ENODEV;
 	if (!drm_dev_enter(connector->dev, &idx))
 		return -ENODEV;
-	ret = apple_connector_commit_notch(connector, notch);
+	ret = apple_connector_commit_hidden(connector, BIT(edge), hidden ? BIT(edge) : 0);
+	/* Atomic: the other edge's file has its own lock. */
 	if (!ret)
-		WRITE_ONCE(dcp->notch_default, notch);
+		assign_bit(edge, &dcp->hidden_default, hidden);
 	drm_dev_exit(idx);
 	return ret ? ret : len;
 }
+
+static ssize_t notch_show(struct device *kdev, struct device_attribute *attr,
+			  char *buf)
+{
+	return apple_edge_show(kdev, DCP_EDGE_TOP, buf);
+}
+
+static ssize_t notch_store(struct device *kdev, struct device_attribute *attr,
+			   const char *buf, size_t len)
+{
+	return apple_edge_store(kdev, DCP_EDGE_TOP, buf, len);
+}
 static DEVICE_ATTR_RW(notch);
+
+static ssize_t bottom_corners_show(struct device *kdev, struct device_attribute *attr,
+				   char *buf)
+{
+	return apple_edge_show(kdev, DCP_EDGE_BOTTOM, buf);
+}
+
+static ssize_t bottom_corners_store(struct device *kdev, struct device_attribute *attr,
+				    const char *buf, size_t len)
+{
+	return apple_edge_store(kdev, DCP_EDGE_BOTTOM, buf, len);
+}
+static DEVICE_ATTR_RW(bottom_corners);
+
+/* The property and the sysfs file of each edge. */
+static const struct {
+	const char *prop;
+	const struct device_attribute *attr;
+} apple_edges[DCP_NR_EDGES] = {
+	[DCP_EDGE_TOP] = { "notch", &dev_attr_notch },
+	[DCP_EDGE_BOTTOM] = { "bottom corners", &dev_attr_bottom_corners },
+};
+
+static void apple_edge_files_remove(struct drm_connector *connector)
+{
+	int edge;
+
+	/* Nothing if they were never created. */
+	for (edge = 0; edge < DCP_NR_EDGES; edge++)
+		device_remove_file(connector->kdev, apple_edges[edge].attr);
+}
+
+/* A file for each edge the panel can hide at run time, and for no other. */
+static int apple_edge_files_create(struct drm_connector *connector)
+{
+	struct apple_dcp *dcp = apple_connector_notch_dcp(connector);
+	int edge, ret;
+
+	for (edge = 0; dcp && edge < DCP_NR_EDGES; edge++) {
+		if (!(dcp_hideable(dcp) & BIT(edge)))
+			continue;
+		ret = device_create_file(connector->kdev, apple_edges[edge].attr);
+		if (ret) {
+			apple_edge_files_remove(connector);
+			return ret;
+		}
+	}
+	return 0;
+}
 
 static ssize_t cutout_geometry_show(struct device *kdev, struct device_attribute *attr,
 				    char *buf)
@@ -2024,24 +2126,30 @@ static ssize_t panel_geometry_show(struct device *kdev, struct device_attribute 
 	const struct dcp_panel_cutout *c;
 	struct dcp_panel_safe_bands bands;
 	int width_mm, height_mm, adj_mm;
-	u32 ppi, safe_w, safe_h, scanout_y;
+	struct dcp_edges notch, edges;
+	u32 ppi, safe_w, safe_h, scanout_y, scanout_bottom;
 
 	if (!dcp || !dcp->panel_geom.valid)
 		return -ENODEV;
 	g = &dcp->panel_geom;
 	c = &dcp->cutout;
+	notch = (struct dcp_edges){ .rows = { [DCP_EDGE_TOP] = dcp->notch_rows } };
+	edges = dcp_edges(dcp);
 	width_mm = dcp->panel.width_mm > 0 ? dcp->panel.width_mm : 0;
 	height_mm = dcp->panel.full_height_mm > 0 ? dcp->panel.full_height_mm :
 		    (dcp->panel.height_mm > 0 ? dcp->panel.height_mm : 0);
 	adj_mm = (dcp->notch_rows && height_mm) ?
 		 dcp_notch_free_mm(height_mm, dcp->panel.adj_height_mm,
-				   g->panel_height, g->panel_height - dcp->notch_rows) :
+				   g->panel_height, &notch, BIT(DCP_EDGE_TOP)) :
 		 0;
 	ppi = dcp_panel_ppi(g->panel_width, width_mm);
 	safe_w = g->panel_width - g->safe_left - g->safe_right;
 	safe_h = g->panel_height - g->safe_top - g->safe_bottom;
-	scanout_y = dcp->notch_height ?: READ_ONCE(dcp->notch_scanout_y);
-	dcp_panel_compute_safe_bands(g, c, dcp->notch_rows, scanout_y, &bands);
+	scanout_y = dcp->notch_height ?:
+		    dcp_edges_top(&edges, READ_ONCE(dcp->scanout_hidden));
+	scanout_bottom = dcp_edges_bottom(&edges, READ_ONCE(dcp->scanout_hidden));
+	dcp_panel_compute_safe_bands(g, c, dcp->notch_rows, scanout_y, scanout_bottom,
+				     &bands);
 	return sysfs_emit(buf,
 			  "panel_width %u\n"
 			  "panel_height %u\n"
@@ -2059,7 +2167,9 @@ static ssize_t panel_geometry_show(struct device *kdev, struct device_attribute 
 			  "safe_area_top_right %u %u %u %u\n"
 			  "cutout %u %u %u %u %u %u %u %u\n"
 			  "camera_above_active_area %u\n"
-			  "scanout_offset_y %u\n",
+			  "scanout_offset_y %u\n"
+			  "bottom_corner_rows %u\n"
+			  "scanout_bottom_rows %u\n",
 			  g->panel_width, g->panel_height,
 			  width_mm, height_mm, adj_mm, ppi,
 			  g->corners.valid ? g->corners.top_left : 0,
@@ -2082,7 +2192,7 @@ static ssize_t panel_geometry_show(struct device *kdev, struct device_attribute 
 			  c->width ? g->cutout_join_left : 0,
 			  c->width ? g->cutout_join_right : 0,
 			  dcp->camera_above_active_area ? 1U : 0U,
-			  scanout_y);
+			  scanout_y, edges.rows[DCP_EDGE_BOTTOM], scanout_bottom);
 }
 static DEVICE_ATTR_RO(panel_geometry);
 
@@ -2173,15 +2283,13 @@ static int apple_connector_late_register(struct drm_connector *connector)
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
 	int ret;
 
-	if (apple_connector_notch_dcp(connector)) {
-		ret = device_create_file(connector->kdev, &dev_attr_notch);
-		if (ret)
-			return ret;
-	}
+	ret = apple_edge_files_create(connector);
+	if (ret)
+		return ret;
 	if (dcp && dcp->cutout.width) {
 		ret = device_create_file(connector->kdev, &dev_attr_cutout_geometry);
 		if (ret)
-			goto remove_notch;
+			goto remove_edges;
 	}
 	if (dcp && dcp->panel_geom.corners.valid) {
 		ret = device_create_file(connector->kdev, &dev_attr_corner_radius);
@@ -2226,8 +2334,8 @@ remove_corner_radius:
 	device_remove_file(connector->kdev, &dev_attr_corner_radius);
 remove_cutout:
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
-remove_notch:
-	device_remove_file(connector->kdev, &dev_attr_notch);
+remove_edges:
+	apple_edge_files_remove(connector);
 	return ret;
 }
 
@@ -2245,7 +2353,7 @@ static void apple_connector_early_unregister(struct drm_connector *connector)
 	device_remove_file(connector->kdev, &dev_attr_panel_geometry);
 	device_remove_file(connector->kdev, &dev_attr_corner_radius);
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
-	device_remove_file(connector->kdev, &dev_attr_notch);
+	apple_edge_files_remove(connector);
 }
 
 static const struct drm_connector_funcs apple_connector_funcs = {
@@ -2344,21 +2452,21 @@ static bool apple_same_phys_mode(struct apple_dcp *dcp,
 				 const struct drm_display_mode *a,
 				 const struct drm_display_mode *b)
 {
+	struct dcp_edges edges = dcp_edges(dcp);
+
 	return drm_mode_match(a, b, DRM_MODE_MATCH_TIMINGS |
 				    DRM_MODE_MATCH_CLOCK) ||
-	       (dcp->notch_rows && dcp_notch_twins(a, b, dcp->notch_rows)) ||
+	       dcp_notch_twins(a, b, &edges) ||
 	       dcp_paced_fastset(dcp, a, b);
 }
 
-static enum dcp_notch_policy
-apple_connector_pending_notch(struct drm_connector *conn,
-			      const struct drm_connector_state *conn_state,
-			      const struct apple_dcp *dcp)
+static u32 apple_connector_pending_hidden(struct drm_connector *conn,
+					  const struct drm_connector_state *conn_state,
+					  const struct apple_dcp *dcp)
 {
 	if (apple_connector_notch_dcp(conn))
-		return (enum dcp_notch_policy)
-			to_apple_connector_state(conn_state)->notch;
-	return READ_ONCE(dcp->notch_policy);
+		return to_apple_connector_state(conn_state)->hidden;
+	return READ_ONCE(dcp->hidden_policy);
 }
 
 /*
@@ -2400,8 +2508,10 @@ static int apple_connector_mode_fastset(struct drm_connector *conn,
 		return 0;
 
 	if (!dcp_scaling_supported(dcp)) {
+		struct dcp_edges edges = dcp_edges(dcp);
+
 		if (!apple_connector_notch_dcp(conn) ||
-		    !dcp_notch_twins(&old_cs->mode, &new_cs->mode, dcp->notch_rows) ||
+		    !dcp_notch_twins(&old_cs->mode, &new_cs->mode, &edges) ||
 		    !dcp_notch_mode_known(dcp, &new_cs->mode))
 			return 0;
 		new_cs->mode_changed = false;
@@ -2418,7 +2528,7 @@ static int apple_connector_mode_fastset(struct drm_connector *conn,
 	scaling_mode = conn->scaling_mode_property ?
 		       new->scaling_mode : READ_ONCE(dcp->scaling_mode);
 	if (!dcp_resolve_phys_mode_for_notch(dcp, &new_cs->mode, scaling_mode,
-					     apple_connector_pending_notch(conn, new, dcp),
+					     apple_connector_pending_hidden(conn, new, dcp),
 					     &new_phys))
 		return 0;
 
@@ -2483,12 +2593,12 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 		dcp = apple_connector_scaling_dcp(conn, new->crtc);
 		if (dcp && dcp_scaling_supported(dcp) && crtc_state->enable &&
 		    crtc_state->mode.hdisplay && crtc_state->mode.vdisplay) {
-			enum dcp_notch_policy notch =
-				apple_connector_pending_notch(conn, new, dcp);
+			u32 hidden =
+				apple_connector_pending_hidden(conn, new, dcp);
 
 			if (!dcp_resolve_phys_mode_for_notch(dcp, &crtc_state->mode,
 							     new->scaling_mode,
-							     notch, &new_phys))
+							     hidden, &new_phys))
 				return -EINVAL;
 			if (!drm_atomic_crtc_needs_modeset(crtc_state) &&
 			    old->crtc == new->crtc &&
@@ -2620,7 +2730,7 @@ static int apple_encoder_atomic_check(struct drm_encoder *encoder,
 	scaling_mode = conn->scaling_mode_property ?
 		       conn_state->scaling_mode : READ_ONCE(dcp->scaling_mode);
 	if (!dcp_resolve_phys_mode_for_notch(dcp, &crtc_state->mode, scaling_mode,
-					     apple_connector_pending_notch(conn, conn_state, dcp),
+					     apple_connector_pending_hidden(conn, conn_state, dcp),
 					     &phys))
 		return -EINVAL;
 
@@ -2753,29 +2863,38 @@ static const struct drm_crtc_helper_funcs apple_crtc_helper_funcs = {
 };
 
 /*
- * "notch" (enum: hidden, shown) on a panel with notch rows: whether a
- * compositor is offered the full panel height (dcp-notch.h).  The modes
- * follow a change; the mode a commit carries decides what is scanned out.
+ * "notch" (enum: hidden, shown) on a panel with notch rows and "bottom corners"
+ * (the same) on one with rounded bottom corners: whether a compositor is
+ * offered the rows of that edge (dcp-notch.h).  The modes follow a change; the
+ * mode a commit carries decides what is scanned out.
  */
-static int apple_connector_attach_notch(struct drm_connector *connector)
+static int apple_connector_attach_edges(struct drm_connector *connector)
 {
 	struct apple_drm_private *apple = to_apple_drm(connector->dev);
 	struct apple_dcp *dcp = apple_connector_notch_dcp(connector);
+	u32 hidden;
+	int edge;
 
 	if (!dcp)
 		return 0;
-	if (!apple->notch_prop) {
-		apple->notch_prop = drm_property_create_enum(connector->dev, 0, "notch",
-							     apple_notch_names,
-							     ARRAY_SIZE(apple_notch_names));
-		if (!apple->notch_prop)
+	hidden = READ_ONCE(dcp->hidden_policy);
+	for (edge = 0; edge < DCP_NR_EDGES; edge++) {
+		if (!(dcp_hideable(dcp) & BIT(edge)))
+			continue;
+		if (!apple->edge_prop[edge])
+			apple->edge_prop[edge] =
+				drm_property_create_enum(connector->dev, 0,
+							 apple_edges[edge].prop,
+							 apple_notch_names,
+							 ARRAY_SIZE(apple_notch_names));
+		if (!apple->edge_prop[edge])
 			return -ENOMEM;
+		drm_object_attach_property(&connector->base, apple->edge_prop[edge],
+					   hidden & BIT(edge) ? DCP_NOTCH_HIDDEN :
+								DCP_NOTCH_SHOWN);
 	}
-	drm_object_attach_property(&connector->base, apple->notch_prop,
-				   READ_ONCE(dcp->notch_policy));
 	if (connector->state)
-		to_apple_connector_state(connector->state)->notch =
-			READ_ONCE(dcp->notch_policy);
+		to_apple_connector_state(connector->state)->hidden = hidden;
 	return 0;
 }
 
@@ -2889,7 +3008,7 @@ static int apple_connector_create(struct drm_device *drm,
 	connector->base.polled = DRM_CONNECTOR_POLL_HPD;
 	connector->connected = false;
 	apple_connector_set_pipeline(connector, dcp);
-	ret = apple_connector_attach_notch(&connector->base);
+	ret = apple_connector_attach_edges(&connector->base);
 	if (ret)
 		goto err_cleanup;
 

@@ -187,7 +187,7 @@ bool dcp_has_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode);
 bool dcp_resolve_phys_mode_for_notch(struct apple_dcp *dcp,
 				     const struct drm_display_mode *mode,
 				     unsigned int scaling_mode,
-				     enum dcp_notch_policy notch_policy,
+				     u32 hidden_policy,
 				     struct drm_display_mode *out_phys);
 bool dcp_resolve_phys_mode(struct apple_dcp *dcp,
 			   const struct drm_display_mode *mode,
@@ -327,6 +327,7 @@ void dcp_peer_release_26_6(struct apple_dcp *dcp);
 void dcp_peer_bound_26_6(struct apple_dcp *dcp);
 void dcp_peer_drop(struct apple_dcp *dcp);
 
+u32 dcp_m4_scanout_y(struct apple_dcp *dcp, const struct drm_display_mode *mode);
 bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode);
 
 struct seq_file;

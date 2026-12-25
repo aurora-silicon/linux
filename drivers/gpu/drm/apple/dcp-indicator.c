@@ -281,15 +281,20 @@ static struct dcp_ind_geometry dcp_indicator_geometry(const struct apple_dcp *dc
 {
 	const struct drm_display_mode *phys = dcp_crtc_phys_mode(cs);
 	u32 panel_rows = READ_ONCE(dcp->notch_panel_rows);
+	struct dcp_edges edges = dcp_edges(dcp);
 	u32 scanout_y = dcp->notch_height;
+	u32 hidden = 0;
 
-	if (!scanout_y)
-		scanout_y = dcp_notch_offset(phys, panel_rows ?: dcp->cutout.panel_height,
-					     dcp->notch_rows);
+	if (!scanout_y) {
+		hidden = dcp_notch_hidden(phys, panel_rows ?: dcp->cutout.panel_height,
+					  &edges);
+		scanout_y = dcp_edges_top(&edges, hidden);
+	}
 	return (struct dcp_ind_geometry){
 		.mode_width = phys->hdisplay,
 		.mode_height = phys->vdisplay,
 		.scanout_y = scanout_y,
+		.hidden_bottom = dcp_edges_bottom(&edges, hidden),
 		/* The H17P swap surface has no is_premultiplied flag. */
 		.premultiplied = dcp->fw_compat != DCP_FIRMWARE_H17P,
 	};
@@ -346,7 +351,7 @@ static void dcp_indicator_bounds_meta(const struct apple_dcp *dcp,
 	*corners = (struct dcp_privacy_corners){};
 
 	if (dt->width && dt->panel_width == geo.mode_width &&
-	    dt->panel_height == geo.mode_height + geo.scanout_y) {
+	    dt->panel_height == geo.mode_height + geo.scanout_y + geo.hidden_bottom) {
 		*aperture = (struct dcp_privacy_rect){
 			.x = dt->x, .y = dt->y,
 			.width = dt->width, .height = dt->height,
@@ -355,15 +360,16 @@ static void dcp_indicator_bounds_meta(const struct apple_dcp *dcp,
 		*cutout_out = aperture;
 	}
 	if (pg->valid && pg->panel_width == geo.mode_width &&
-	    pg->panel_height == geo.mode_height + geo.scanout_y) {
+	    pg->panel_height == geo.mode_height + geo.scanout_y + geo.hidden_bottom) {
 		*join_left = pg->cutout_join_left;
 		*join_right = pg->cutout_join_right;
 		if (pg->corners.valid) {
 			*corners = (struct dcp_privacy_corners){
 				.top_left = pg->corners.top_left,
 				.top_right = pg->corners.top_right,
-				.bottom_right = pg->corners.bottom_right,
-				.bottom_left = pg->corners.bottom_left,
+				/* Hidden below the picture, whose corners are square. */
+				.bottom_right = geo.hidden_bottom ? 0 : pg->corners.bottom_right,
+				.bottom_left = geo.hidden_bottom ? 0 : pg->corners.bottom_left,
 				.valid = true,
 			};
 		}
@@ -1969,6 +1975,54 @@ static void dcp_indicator_bind_replays_lit_and_serializes_events_test(struct kun
 	capture_privacy_theme_put(theme);
 }
 
+/* The dot stays where it is on the glass when the bottom rows are hidden. */
+static void dcp_indicator_bottom_hidden_test(struct kunit *test)
+{
+	struct dcp_ind_presentation shown = {
+		.mask = DCP_IND_MASK_CAMERA, .shape = DCP_IND_SHAPE_DOT,
+	};
+	struct dcp_ind_render_plan full, plan;
+	struct drm_crtc_state cs = { };
+	struct dcp_ind_geometry geo;
+	struct apple_dcp *dcp;
+	int top;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	/* The K114s panel: a pill, and all four corners rounded. */
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->panel.width_mm = 302;
+	dcp->notch_rows = 96;
+	dcp->bottom_rows = 54;
+	dcp->notch_panel_rows = 1986;
+	dcp->cutout = (struct dcp_panel_cutout){
+		.panel_width = 3024, .panel_height = 1986, .x = 1453, .y = 16,
+		.width = 118, .height = 64, .top_radius = 32, .bottom_radius = 32,
+	};
+	dcp->panel_geom = (struct dcp_panel_geometry){
+		.panel_width = 3024, .panel_height = 1986,
+		.corners = { 62, 62, 62, 62, true }, .valid = true,
+	};
+	for (top = 0; top <= 96; top += 96) {
+		cs.mode.hdisplay = 3024;
+		cs.mode.vdisplay = 1986 - top;
+		geo = dcp_indicator_geometry(dcp, &cs);
+		KUNIT_EXPECT_EQ(test, geo.scanout_y, top);
+		KUNIT_EXPECT_EQ(test, geo.hidden_bottom, 0);
+		KUNIT_ASSERT_TRUE(test, dcp_indicator_plan_default(dcp, shown, geo, &full));
+
+		cs.mode.vdisplay -= 54;
+		geo = dcp_indicator_geometry(dcp, &cs);
+		KUNIT_EXPECT_EQ(test, geo.scanout_y, top);
+		KUNIT_EXPECT_EQ(test, geo.hidden_bottom, 54);
+		KUNIT_ASSERT_TRUE(test, dcp_indicator_plan_default(dcp, shown, geo, &plan));
+		KUNIT_EXPECT_EQ(test, plan.left, full.left);
+		KUNIT_EXPECT_EQ(test, plan.top, full.top);
+		KUNIT_EXPECT_EQ(test, plan.width, full.width);
+		KUNIT_EXPECT_EQ(test, plan.height, full.height);
+	}
+}
+
 static struct kunit_case dcp_indicator_release_test_cases[] = {
 	KUNIT_CASE(dcp_indicator_release_blocks_late_work_test),
 	KUNIT_CASE(dcp_indicator_v3_validate_and_release_test),
@@ -1976,6 +2030,7 @@ static struct kunit_case dcp_indicator_release_test_cases[] = {
 	KUNIT_CASE(dcp_indicator_v3_retry_colour_check_test),
 	KUNIT_CASE(dcp_indicator_bind_failure_rolls_back_bound_test),
 	KUNIT_CASE(dcp_indicator_bind_replays_lit_and_serializes_events_test),
+	KUNIT_CASE(dcp_indicator_bottom_hidden_test),
 	{}
 };
 

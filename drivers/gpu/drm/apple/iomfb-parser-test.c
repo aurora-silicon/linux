@@ -407,6 +407,45 @@ static void iomfb_stale_ack_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&dcp->pending_acks), 0);
 }
 
+/* A catalogue gets one twin per geometry the panel can hide, after the full timings. */
+static void iomfb_catalogue_geometries(struct kunit *test)
+{
+	static const struct dcp_edges panels[] = {
+		{ .rows = { 0, 0 } }, { .rows = { 96, 0 } },
+		{ .rows = { 0, 54 } }, { .rows = { 96, 54 } },
+	};
+	unsigned int p, i;
+
+	for (p = 0; p < ARRAY_SIZE(panels); p++) {
+		u32 all = dcp_edges_all(&panels[p]), twins = all ? (all == 3 ? 3 : 1) : 0;
+		struct dcp_display_mode *modes = kzalloc_objs(*modes, 2);
+		unsigned int count = 2, seen = 0;
+		u32 rows;
+
+		KUNIT_ASSERT_NOT_NULL(test, modes);
+		for (i = 0; i < 2; i++)
+			modes[i].mode = (struct drm_display_mode){
+				.clock = 400000 * (i + 1), .hdisplay = 3024, .hsync_start = 3032,
+				.hsync_end = 3064, .htotal = 3104, .vdisplay = 1986,
+				.vsync_start = 1994, .vsync_end = 2002, .vtotal = 2046,
+			};
+		KUNIT_EXPECT_EQ(test, dcp_notch_add_twins(&modes, &count, &panels[p], &rows), 0);
+		KUNIT_EXPECT_EQ(test, rows, all ? 1986 : 0);
+		KUNIT_ASSERT_EQ(test, count, 2 + 2 * twins);
+		KUNIT_EXPECT_EQ(test, dcp_notch_twin_count(modes, count), 2 * twins);
+		for (i = 0; i < count; i++) {
+			KUNIT_EXPECT_EQ(test, modes[i].hidden != 0, i >= 2);
+			KUNIT_EXPECT_EQ(test, modes[i].notch_twin, i < 2 && twins);
+			KUNIT_EXPECT_EQ(test, modes[i].hidden & ~all, 0);
+			KUNIT_EXPECT_EQ(test, dcp_notch_hidden(&modes[i].mode, 1986, &panels[p]),
+					modes[i].hidden);
+			seen |= BIT(modes[i].hidden);
+		}
+		KUNIT_EXPECT_EQ(test, hweight32(seen), 1 + twins);
+		kfree(modes);
+	}
+}
+
 static struct kunit_case iomfb_parser_cases[] = {
 	KUNIT_CASE(iomfb_tag_test),
 	KUNIT_CASE(iomfb_short_callback_test),
@@ -419,6 +458,7 @@ static struct kunit_case iomfb_parser_cases[] = {
 	KUNIT_CASE(iomfb_callback_tail_test),
 	KUNIT_CASE(iomfb_nested_deferred_reply_test),
 	KUNIT_CASE(iomfb_stale_ack_test),
+	KUNIT_CASE(iomfb_catalogue_geometries),
 	{}
 };
 
