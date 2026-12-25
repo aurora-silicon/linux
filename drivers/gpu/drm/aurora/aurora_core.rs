@@ -12699,6 +12699,221 @@ mod tests {
     }
 
     #[test]
+    fn test_clpc_busy_next_check_and_sksm_schedule() {
+        use power::{
+            sksm_clpc_schedule, ClassicPowerSchedule as S, ClpcBusyAction as A, ClpcBusyShare,
+            CLPC_BUSY_IDLE_RESET_NS as IDLE_RST, CLPC_BUSY_LONG_NS as LONG_NS,
+            CLPC_BUSY_WINDOW_NS as WIN,
+        };
+        const T0: u64 = 4_000_000_000;
+        const MS: u64 = 1_000_000;
+
+        // 1. Light 60 Hz paced workload (2 ms busy every 16 ms) while below_top:
+        //    next_check() must NOT collapse to 1 ms during [LONG_NS, WIN).
+        let mut s = ClpcBusyShare::new();
+        eqs!(s.on_publish(T0) => None);
+        eqs!(s.on_drain(T0 + 2 * MS) => None);
+        eqs!(s.on_publish(T0 + 100 * MS) => None);
+        eqs!(s.on_drain(T0 + 102 * MS) => None);
+        eqs!(s.on_publish(T0 + 180 * MS) => None);
+        eqs!(s.on_drain(T0 + 182 * MS) => None);
+        eqs!(s.on_service(T0 + WIN, false) => Some(A::Set(30)));
+        // Now below_top == true in new window starting at T0 + WIN.
+        let w1 = T0 + WIN;
+        let mut wakeups = 0u32;
+        let mut t = w1 + 16 * MS;
+        for _ in 0..10 {
+            eqs!(s.on_publish(t) => None);
+            let nxt = s.next_check(t).unwrap();
+            let win_rem = (w1 + WIN).saturating_sub(t).max(MS);
+            // Must equal min(win_rem, LONG_NS) — never a spurious 1 ms spin-poll.
+            eqs!(nxt => win_rem.min(LONG_NS));
+            checks!(nxt >= 20 * MS || win_rem < 20 * MS);
+            eqs!(s.on_drain(t + 2 * MS) => None);
+            wakeups += 1;
+            t += 16 * MS;
+        }
+        eqs!(wakeups => 10);
+
+        // 2. Exact high_duty earliest-lift math boundaries:
+        //    (a) elapsed = 50 ms, busy = 35 ms (70%): exact lift dt = 25 ms -> at 75 ms, 60/75 = 800 permille.
+        let mut s_hd = ClpcBusyShare::new();
+        eqs!(s_hd.on_publish(T0) => None);
+        eqs!(s_hd.on_drain(T0 + 10 * MS) => None);
+        eqs!(s_hd.on_publish(T0 + 105 * MS) => None);
+        eqs!(s_hd.on_drain(T0 + 110 * MS) => None);
+        eqs!(s_hd.on_service(T0 + WIN, false) => Some(A::Set(75)));
+        let w = T0 + WIN;
+        eqs!(s_hd.on_publish(w) => None);
+        eqs!(s_hd.on_drain(w + 35 * MS) => None);
+        eqs!(s_hd.on_publish(w + 50 * MS) => None);
+        eqs!(s_hd.next_check(w + 50 * MS) => Some(25 * MS));
+        // 1 ns before exact lift: must NOT lift yet.
+        eqs!(s_hd.on_service(w + 75 * MS - 1, true) => None);
+        // At exact lift timestamp: lifts immediately to 1000.
+        eqs!(s_hd.on_service(w + 75 * MS, true) => Some(A::Set(1000)));
+
+        //    (b) elapsed = 40 ms, busy = 35 ms (87.5%): duty already >= 800, waits only 10 ms to reach LONG_NS.
+        let mut s_early = ClpcBusyShare::new();
+        eqs!(s_early.on_publish(T0) => None);
+        eqs!(s_early.on_drain(T0 + 10 * MS) => None);
+        eqs!(s_early.on_publish(T0 + 105 * MS) => None);
+        eqs!(s_early.on_drain(T0 + 110 * MS) => None);
+        eqs!(s_early.on_service(T0 + WIN, false) => Some(A::Set(75)));
+        eqs!(s_early.on_publish(w) => None);
+        eqs!(s_early.on_drain(w + 35 * MS) => None);
+        eqs!(s_early.on_publish(w + 40 * MS) => None);
+        eqs!(s_early.next_check(w + 40 * MS) => Some(10 * MS));
+        eqs!(s_early.on_service(w + 50 * MS, true) => Some(A::Set(1000)));
+
+        //    (c) Overflow/saturation safety near u64::MAX: at elapsed = 10 ms, busy = 0,
+        //    high_duty reaches 800 permille after exactly 40 ms (40 / 50 = 800) < LONG_NS (50 ms).
+        let mut s_max = ClpcBusyShare::new();
+        let big = u64::MAX - 300 * MS;
+        eqs!(s_max.on_publish(big) => None);
+        eqs!(s_max.on_drain(big + 5 * MS) => None);
+        eqs!(s_max.on_publish(big + 100 * MS) => None);
+        eqs!(s_max.on_drain(big + 105 * MS) => None);
+        eqs!(s_max.on_publish(big + 180 * MS) => None);
+        eqs!(s_max.on_drain(big + 185 * MS) => None);
+        eqs!(s_max.on_service(big + WIN, false) => Some(A::Set(75)));
+        eqs!(s_max.on_publish(big + WIN + 10 * MS) => None);
+        eqs!(s_max.next_check(big + WIN + 10 * MS) => Some(40 * MS));
+        //    When elapsed >= WIN (both at the exact boundary and at u64::MAX), next_check()
+        //    short-circuits to 1 ms cleanly without overflow.
+        let mut s_over = ClpcBusyShare::new();
+        eqs!(s_over.on_publish(T0) => None);
+        eqs!(s_over.on_drain(T0 + 5 * MS) => None);
+        eqs!(s_over.on_publish(T0 + 100 * MS) => None);
+        eqs!(s_over.on_drain(T0 + 105 * MS) => None);
+        eqs!(s_over.on_publish(T0 + 180 * MS) => None);
+        eqs!(s_over.on_drain(T0 + 185 * MS) => None);
+        eqs!(s_over.on_service(T0 + WIN, false) => Some(A::Set(75)));
+        eqs!(s_over.on_publish(w + 10 * MS) => None);
+        eqs!(s_over.next_check(w + WIN) => Some(MS));
+        eqs!(s_over.next_check(u64::MAX) => Some(MS));
+
+        // 3. sksm_clpc_schedule() stale-deadline pull-forward and steady-state non-thrashing:
+        //    (a) Cold idle -> first arm.
+        eqs!(sksm_clpc_schedule(None, T0, Some(WIN), false) => (S::ArmMs(200), Some(T0 + WIN)));
+        //    (b) Drain wants IDLE_RST (100 ms) while 200 ms window timer is pending -> ModMs(100).
+        eqs!(
+            sksm_clpc_schedule(Some(T0 + WIN), T0 + 10 * MS, Some(IDLE_RST), false)
+                => (S::ModMs(100), Some(T0 + 110 * MS))
+        );
+        //    (c) Heavy burst publishes while below_top with 100 ms idle timer pending -> ModMs(50).
+        eqs!(
+            sksm_clpc_schedule(Some(T0 + 110 * MS), T0 + 20 * MS, Some(LONG_NS), false)
+                => (S::ModMs(50), Some(T0 + 70 * MS))
+        );
+        //    (d) Steady-state follow-up submit whose deadline is >= pending future timer -> None.
+        eqs!(
+            sksm_clpc_schedule(Some(T0 + 70 * MS), T0 + 25 * MS, Some(LONG_NS), false)
+                => (S::None, Some(T0 + 70 * MS))
+        );
+        //    (e) Deadline already reached/passed (now >= cur) -> ArmMs guarantees fresh backing.
+        eqs!(
+            sksm_clpc_schedule(Some(T0 + 70 * MS), T0 + 70 * MS, Some(WIN), false)
+                => (S::ArmMs(200), Some(T0 + 270 * MS))
+        );
+        //    (f) Service firing 1 ms early (jiffy slack: cur > now) MUST still re-arm, never None.
+        eqs!(
+            sksm_clpc_schedule(Some(T0 + 70 * MS), T0 + 69 * MS, Some(MS), true)
+                => (S::ArmMs(1), Some(T0 + 70 * MS))
+        );
+        //    (g) Service seeing genuine idle clear (next = None) clears tracked deadline.
+        eqs!(sksm_clpc_schedule(Some(T0 + 70 * MS), T0 + 70 * MS, None, true) => (S::None, None));
+
+        // 4. Contrasting adversarial stress: 1000 rapid back-to-back submits in steady state
+        //    must produce zero ModMs churn and still lift in <= LONG_NS after a light window.
+        let mut s_adv = ClpcBusyShare::new();
+        let mut armed: Option<u64> = None;
+        let mut mod_count = 0u32;
+        let mut arm_count = 0u32;
+        // Put s_adv into below_top with an armed 100 ms idle timer.
+        eqs!(s_adv.on_publish(T0) => None);
+        eqs!(s_adv.on_drain(T0 + 5 * MS) => None);
+        eqs!(s_adv.on_publish(T0 + 100 * MS) => None);
+        eqs!(s_adv.on_drain(T0 + 105 * MS) => None);
+        eqs!(s_adv.on_service(T0 + WIN, false) => Some(A::Set(50)));
+        let (sc0, d0) = sksm_clpc_schedule(armed, T0 + WIN, s_adv.next_check(T0 + WIN), true);
+        eqs!(sc0 => S::ArmMs(5)); // 105 + 100 - 200 = 5 ms to idle reset
+        armed = d0;
+        // Sudden heavy gaming burst starts 1 ms later: 1000 rapid submits over 50 ms (every 50 us).
+        let burst_t0 = T0 + WIN + MS;
+        let mut lifted_at = None;
+        for i in 0..1000u64 {
+            let now = burst_t0 + i * 50_000;
+            if let Some(A::Set(1000)) = s_adv.on_publish(now) {
+                lifted_at = Some(now);
+            }
+            let (sc, nd) = sksm_clpc_schedule(armed, now, s_adv.next_check(now), false);
+            match sc {
+                S::ModMs(_) => mod_count += 1,
+                S::ArmMs(_) => arm_count += 1,
+                S::None => {}
+            }
+            armed = nd;
+        }
+        // Exactly at burst_t0 + LONG_NS, on_publish or service lifts with 0 ms added latency.
+        let lift_end = burst_t0 + LONG_NS;
+        let final_act = lifted_at.map(|_| A::Set(1000)).or_else(|| s_adv.on_service(lift_end, true));
+        eqs!(final_act => Some(A::Set(1000)));
+        // Zero ModMs thrashing during the 1000-submit burst (deadline already earlier than 50 ms).
+        eqs!(mod_count => 0);
+        checks!(arm_count <= 2);
+
+        // 5. Sub-millisecond phase-wobble adversarial test: rapid 50 us submits starting at an
+        //    unaligned 50 us phase while armed is already set to the same window-close / lift
+        //    deadline must produce ZERO redundant ModMs calls.
+        let mut s_phase = ClpcBusyShare::new();
+        let p0 = T0 + 50_000; // 0.05 ms phase past integer ms
+        eqs!(s_phase.on_publish(p0) => None);
+        let (sc_init, mut armed_p) = sksm_clpc_schedule(None, p0, s_phase.next_check(p0), false);
+        eqs!(sc_init => S::ArmMs(200));
+        let mut wobble_mods = 0u32;
+        let mut wobble_arms = 0u32;
+        for i in 1..1000u64 {
+            let now = p0 + i * 50_000;
+            let _ = s_phase.on_publish(now);
+            let (sc, nd) = sksm_clpc_schedule(armed_p, now, s_phase.next_check(now), false);
+            match sc {
+                S::ModMs(_) => wobble_mods += 1,
+                S::ArmMs(_) => wobble_arms += 1,
+                S::None => {}
+            }
+            armed_p = nd;
+        }
+        eqs!(wobble_mods => 0);
+        eqs!(wobble_arms => 0);
+
+        // Same phase-wobble check while below_top on a lift deadline (50 ms).
+        let mut s_lift_phase = ClpcBusyShare::new();
+        eqs!(s_lift_phase.on_publish(p0) => None);
+        eqs!(s_lift_phase.on_drain(p0 + 5 * MS) => None);
+        eqs!(s_lift_phase.on_publish(p0 + 100 * MS) => None);
+        eqs!(s_lift_phase.on_drain(p0 + 105 * MS) => None);
+        eqs!(s_lift_phase.on_service(p0 + WIN, false) => Some(A::Set(50)));
+        let lp0 = p0 + WIN + 50_000;
+        eqs!(s_lift_phase.on_publish(lp0) => None);
+        let (sc_l0, mut armed_l) =
+            sksm_clpc_schedule(Some(lp0 + IDLE_RST), lp0, s_lift_phase.next_check(lp0), false);
+        eqs!(sc_l0 => S::ModMs(50)); // Exactly ONE ModMs pulls 100 ms idle timer forward to 50 ms.
+        let mut lift_wobble_mods = 0u32;
+        for i in 1..900u64 {
+            let now = lp0 + i * 50_000; // 45 ms span at 50 us spacing
+            let _ = s_lift_phase.on_publish(now);
+            let (sc, nd) =
+                sksm_clpc_schedule(armed_l, now, s_lift_phase.next_check(now), false);
+            if matches!(sc, S::ModMs(_)) {
+                lift_wobble_mods += 1;
+            }
+            armed_l = nd;
+        }
+        eqs!(lift_wobble_mods => 0);
+    }
+
+    #[test]
     fn test_footprint_same_vm_aliases_and_overflow() {
         let att = |start: u64, end: u64| {
             let mut a = ring::Attachments { ranges: [(0, 0); ring::MAX_ATTACHMENTS], count: 1 };

@@ -478,6 +478,45 @@ pub(crate) const fn classic_next_check(
     }
 }
 
+/// How `sksm_clpc_schedule` should schedule `classic_power_work`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ClassicPowerSchedule {
+    None,
+    ArmMs(u32),
+    ModMs(u32),
+}
+
+/// Decide how the SKSM CLPC busy-share path should schedule `classic_power_work` and what pending
+/// deadline to record.
+///
+/// Unlike plain `queue_delayed_work()` (which silently ignores shorter deadlines whenever a later
+/// window-close or idle-reset timer is already pending), this pulls an already-pending timer
+/// forward via `ModMs` whenever the unrounded deadline `now + next_ns` is at least 1 ms earlier
+/// than the tracked deadline (matching `mod_delayed_work()`'s millisecond resolution and avoiding
+/// sub-millisecond `div_ceil` phase-wobble churn). Steady-state submissions whose desired deadline
+/// is not meaningfully earlier than an already-pending future deadline return `None`.
+pub(crate) fn sksm_clpc_schedule(
+    armed_deadline_ns: Option<u64>,
+    now: u64,
+    next_ns: Option<u64>,
+    from_service: bool,
+) -> (ClassicPowerSchedule, Option<u64>) {
+    let Some(ns) = next_ns else {
+        return (
+            ClassicPowerSchedule::None,
+            if from_service { None } else { armed_deadline_ns },
+        );
+    };
+    let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
+    let want = now.saturating_add(ns);
+    match armed_deadline_ns {
+        Some(cur) if want.saturating_add(1_000_000) <= cur => {
+            (ClassicPowerSchedule::ModMs(delay_ms), Some(want))
+        }
+        Some(cur) if !from_service && now < cur => (ClassicPowerSchedule::None, Some(cur)),
+        _ => (ClassicPowerSchedule::ArmMs(delay_ms), Some(want)),
+    }
+}
 /// Per-window Classic GPU busy-share tracker (0..=1000 permille) driving CLPC's
 /// GPU memory/fabric ladder on publication, periodic service, drain, and fail-stop.
 pub(crate) struct ClpcBusyShare {
@@ -625,14 +664,38 @@ impl ClpcBusyShare {
     pub(crate) fn next_check(&self, now: u64) -> Option<u64> {
         if self.busy_since.is_some() {
             let start = self.window_start?;
-            let win_rem = CLPC_BUSY_WINDOW_NS
-                .saturating_sub(now.saturating_sub(start))
-                .max(1_000_000);
+            let elapsed = now.saturating_sub(start);
+            let win_rem = CLPC_BUSY_WINDOW_NS.saturating_sub(elapsed).max(1_000_000);
             if self.below_top {
-                let ref_start = self.continuous_since.unwrap_or(start).min(start);
-                let lift_rem = CLPC_BUSY_LONG_NS
-                    .saturating_sub(now.saturating_sub(ref_start))
-                    .max(1_000_000);
+                // If the window has already elapsed, `win_rem` is 1 ms (the floor), which
+                // dominates `win_rem.min(lift_rem)`. Short-circuiting here also guarantees
+                // `elapsed < CLPC_BUSY_WINDOW_NS` (200 ms), keeping the `high_duty` math
+                // strictly in `u64` without overflow or emitting `__udivti3` on ARM64.
+                if elapsed >= CLPC_BUSY_WINDOW_NS {
+                    return Some(win_rem);
+                }
+                // Early lift triggers in `sample()` when either:
+                // 1) `long_run`: continuous busy run reaches `CLPC_BUSY_LONG_NS`, or
+                // 2) `high_duty`: `elapsed + dt >= CLPC_BUSY_LONG_NS` AND
+                //    `(actual_busy + dt) * 1000 / (elapsed + dt) >= CLPC_BUSY_LIFT_PERMILLE`.
+                // Compute the exact earliest `dt` where either can become true so light paced
+                // workloads during `[CLPC_BUSY_LONG_NS, CLPC_BUSY_WINDOW_NS)` do not spin-poll
+                // at 1 ms (1000 Hz) when neither lift threshold can be reached soon.
+                let long_rem = CLPC_BUSY_LONG_NS.saturating_sub(
+                    now.saturating_sub(self.continuous_since.unwrap_or(now)),
+                );
+                let in_flight = self.busy_since.map_or(0, |s| now.saturating_sub(s));
+                let actual_busy = self.busy_ns.saturating_add(in_flight);
+                let lift_p = u64::from(CLPC_BUSY_LIFT_PERMILLE);
+                let target = lift_p * elapsed;
+                let current = actual_busy.saturating_mul(1000);
+                let duty_dt = if current >= target {
+                    0
+                } else {
+                    (target - current).div_ceil(1000 - lift_p)
+                };
+                let high_duty_rem = CLPC_BUSY_LONG_NS.saturating_sub(elapsed).max(duty_dt);
+                let lift_rem = long_rem.min(high_duty_rem).max(1_000_000);
                 return Some(win_rem.min(lift_rem));
             }
             return Some(win_rem);
