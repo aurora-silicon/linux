@@ -928,6 +928,15 @@ static unsigned int cen_next_poll_delay_ms(struct cen_bt *bt, bool active,
 	return cen_poll_delay_ms(bt->idle_polls, has_conns);
 }
 
+static void cen_queue_fault_locked(struct cen_bt *bt)
+{
+	bt->running = false;
+	if (!bt->removing && !bt->faulted) {
+		bt->faulted = true;
+		queue_delayed_work(system_freezable_wq, &bt->fault_work, 2 * HZ);
+	}
+}
+
 static void cen_poll(struct work_struct *work)
 {
 	struct cen_bt *bt = container_of(to_delayed_work(work), struct cen_bt, poll);
@@ -1114,11 +1123,8 @@ protocol_error:
 	 * handles. A firmware that left execution state 2 never recovers on
 	 * its own, so wait 2 s, drop links, and ask function 0 to warm-reset.
 	 */
-	if (exec != 2 && !bt->removing && !bt->faulted &&
-	    !READ_ONCE(bt->transport_paused)) {
-		bt->faulted = true;
-		queue_delayed_work(system_freezable_wq, &bt->fault_work, 2 * HZ);
-	}
+	if (exec != 2 && !READ_ONCE(bt->transport_paused))
+		cen_queue_fault_locked(bt);
 unlock:
 	mutex_unlock(&bt->lock);
 }
@@ -1129,7 +1135,12 @@ static void cen_fault_work(struct work_struct *work)
 					 fault_work);
 
 	mutex_lock(&bt->lock);
-	if (bt->removing || READ_ONCE(bt->transport_paused)) {
+	if (bt->removing) {
+		mutex_unlock(&bt->lock);
+		return;
+	}
+	if (READ_ONCE(bt->transport_paused)) {
+		queue_delayed_work(system_freezable_wq, &bt->fault_work, 2 * HZ);
 		mutex_unlock(&bt->lock);
 		return;
 	}
@@ -1781,10 +1792,22 @@ static int cen_resume(struct device *dev)
 	int ret;
 
 	if (bt->transport_sleep_sent) {
-		ret = cen_transport_state(bt, false);
-		if (ret)
-			return ret;
 		bt->transport_sleep_sent = false;
+		ret = cen_transport_state(bt, false);
+		if (ret) {
+			u32 exec = readl(bt->bar + 0x18);
+			u32 ipc = readl(bt->bar);
+
+			dev_err(dev, "Beta wake failed (ret=%d exec=%u ipc=%u)\n",
+				ret, exec, ipc);
+			mutex_lock(&bt->lock);
+			WRITE_ONCE(bt->transport_paused, false);
+			bt->running = false;
+			if (exec != 2)
+				cen_queue_fault_locked(bt);
+			mutex_unlock(&bt->lock);
+			return ret;
+		}
 	}
 	mutex_lock(&bt->lock);
 	WRITE_ONCE(bt->transport_paused, false);
