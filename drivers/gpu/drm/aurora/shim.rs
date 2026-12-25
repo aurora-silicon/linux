@@ -454,8 +454,24 @@ shim_pass!(
     fn pm_dark_wake => aurora_shim_pm_dark_wake() -> bool;
     fn sleep_resume_count => aurora_shim_sleep_resume_count() -> u64;
     fn clpc_quiesce => aurora_shim_clpc_quiesce(ctx: *mut ClpcCtx);
-    fn clpc_set_busy => aurora_shim_clpc_set_busy(ctx: *mut ClpcCtx, permille: u32);
+    fn clpc_set_in_flight_cb => aurora_shim_clpc_set_in_flight_cb(
+        ctx: *mut ClpcCtx,
+        cb: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+        arg: *mut c_void,
+    );
+    fn clpc_set_light_effort => aurora_shim_clpc_set_light_effort(
+        ctx: *mut ClpcCtx, light_effort: u32, ultra_light_effort: u32,
+    );
+    fn clpc_set_force_full => aurora_shim_clpc_set_force_full(
+        ctx: *mut ClpcCtx, force_full: bool, boost_busy: bool,
+    );
+    fn clpc_set_busy_exec => aurora_shim_clpc_set_busy_exec(
+        ctx: *mut ClpcCtx, permille: u32, exec_permille: u32, max_run_us: u32,
+    );
+    fn clpc_idle_reset => aurora_shim_clpc_idle_reset(ctx: *mut ClpcCtx);
     fn clpc_clear_busy => aurora_shim_clpc_clear_busy(ctx: *mut ClpcCtx);
+    fn clpc_poke_seq => aurora_shim_clpc_poke_seq(ctx: *const ClpcCtx) -> u64;
+    fn clpc_drained => aurora_shim_clpc_drained(ctx: *mut ClpcCtx, poke_seq: u64);
     fn stage_a_sysfs_unregister => aurora_shim_stage_a_sysfs_unregister(
         dev: *mut bindings::device,
     );
@@ -568,7 +584,7 @@ shim_result!(
 shim_nonnull!(
     fn mem_unmap => aurora_shim_mem_unmap(cpu: *mut u8, is_wb: bool);
     fn clpc_set_effort => aurora_shim_clpc_set_effort(
-        ctx: *mut ClpcCtx, effort_ptr: *mut u8, demand_effort: bool,
+        ctx: *mut ClpcCtx, effort_ptr: *mut u8, demand_effort: bool, split_effort: bool,
     );
     fn fw_free => aurora_shim_fw_free(handle: *mut FwMemHandle);
     fn rt_worker_destroy => aurora_shim_rt_worker_destroy(rt_worker: *mut RtWorkerCtx);
@@ -582,6 +598,7 @@ shim_nonnull!(
     fn clpc_poke_effort => aurora_shim_clpc_poke_effort(
         ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
     );
+    fn clpc_repoke_effort => aurora_shim_clpc_repoke_effort(ctx: *mut ClpcCtx);
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
 shim_nonnull!(

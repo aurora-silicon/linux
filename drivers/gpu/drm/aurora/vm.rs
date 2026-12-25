@@ -2082,6 +2082,7 @@ pub(crate) struct Vm {
     ledger: Arc<gem::Ledger>,
     file_mem: Arc<gem::FileMem>,
     quarantined: AtomicBool,
+    has_render: AtomicBool,
     asid_fence: AtomicU64,
     user_released: AtomicBool,
     #[pin]
@@ -2232,6 +2233,7 @@ impl Vm {
                 ledger: ledger.clone(),
                 file_mem: file_mem.clone(),
                 quarantined: AtomicBool::new(false),
+                has_render: AtomicBool::new(false),
                 asid_fence: AtomicU64::new(0),
                 user_released: AtomicBool::new(false),
                 sksm_wn <- new_spinlock!(WnTable::new()),
@@ -2324,6 +2326,18 @@ impl Vm {
     #[inline]
     pub(crate) fn mark_binding_published(&self) {
         self.uat.mark_binding_published(self.asid());
+    }
+
+    #[inline]
+    pub(crate) fn note_render(&self) {
+        if !self.has_render.load(Ordering::Relaxed) {
+            self.has_render.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_render(&self) -> bool {
+        self.has_render.load(Ordering::Acquire)
     }
 
     #[inline]
