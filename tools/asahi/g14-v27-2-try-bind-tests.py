@@ -118,6 +118,7 @@ def build_harness(mutation=None):
         extract_item(pmgr_src, 'fn pmgr_gpu_tracking_stop() {'),
         extract_item(pmgr_src, 'fn pmgr_gpu_busy_get() -> Result {'),
         extract_item(pmgr_src, 'fn pmgr_gpu_busy_put() {'),
+        'fn pmp_floor_gpu_activity(_: bool) {}',
     ])
     fw_wait = '\n'.join([
         extract_item(g14_src, 'struct FirmwareWait {'),

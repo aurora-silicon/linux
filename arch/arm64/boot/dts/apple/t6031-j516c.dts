@@ -14,7 +14,9 @@
 #include "t6031-dpaudio.dtsi"
 #include "t603x-j514-j516.dtsi"
 #include "qspi-nvram.dtsi"
+#include "t6031-spi1-nvram.dtsi"
 #include "t6031-j514c-j516c.dtsi"
+#include "t6031-hdmi.dtsi"
 
 / {
 	compatible = "apple,j516c", "apple,t6031", "apple,arm-platform";
@@ -116,14 +118,11 @@
 };
 
 
+#include "t603x-t604x-laptop-wake-reasons.dtsi"
+
 &smc {
 	apple,sleep-wake-type;
 	apple,sleep-low-pins = <25>;
-	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
-	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
-				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
-				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
-	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
 };
 
 &jack_codec {
@@ -217,7 +216,9 @@
 };
 
 &smc_gpio {
-	apple,output-templates = <0xe 0x00800000>, <19 0x00800000>;
+	/* NFC (0xe), WLAN (19) and the HDMI converter's two power lines (t6031-hdmi.dtsi). */
+	apple,output-templates = <0xe 0x00800000>, <0xf 0x00800000>,
+				 <19 0x00800000>, <0x1a 0>;
 };
 
 &nub_spmi {

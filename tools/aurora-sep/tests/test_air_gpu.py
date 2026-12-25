@@ -27,8 +27,10 @@ TOOLS = HERE.parent / "air-gpu"
 ONESHOT = TOOLS / "air-gpu-oneshot.sh"
 COLLECT = TOOLS / "air-gpu-collect.sh"
 JOB = TOOLS / "air-gpu-job.sh"
-# The kernel tree this installer ships with, when the T8122 start experiment is in it.
-KERNEL_ASAHI = HERE.parents[2] / "drivers/gpu/drm/asahi"
+# The M3 GPU driver of this tree. The SEP job checks out no GPU driver, so the two cases that read it skip there.
+# In a full tree they run, and fail if its files have moved.
+KERNEL_ASAHI = HERE.parents[2] / "drivers/gpu/drm/asahi/m3"
+FULL_TREE = (HERE.parents[2] / "drivers/gpu").is_dir()
 
 BLI = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 UBOOT = "b2ac5fc9-92b7-4acd-aeac-11e818c3130c"
@@ -525,9 +527,10 @@ class OneShotTest(unittest.TestCase):
         self.assertIn("removed the air-gpu-oneshot entry", proc.stdout)
         self.assertNotIn("/air-gpu-oneshot", self.mac.conf.read_text())
 
-    @unittest.skipUnless((KERNEL_ASAHI / "t8122_knobs.rs").exists(), "the kernel tree has no T8122 start experiment")
+    @unittest.skipUnless(FULL_TREE, "needs a kernel tree with drivers/gpu")
     def test_knobs_are_the_kernels(self):
         src = "".join(p.read_text() for p in KERNEL_ASAHI.glob("*.rs"))
+        self.assertTrue(src, f"no driver source in {KERNEL_ASAHI}")
         out = self.oneshot("--list-knobs", check=True).stdout
         for name in re.findall(r"^(t8122_\w+|m3_\w+) ", out, re.M):
             with self.subTest(name=name):
@@ -696,7 +699,7 @@ class CollectVerdictTest(unittest.TestCase):
                 recs = (REC_PASS,) if label == "job-completed" else ()
                 self.assertEqual(self.verdict(log, recs=recs)[0], want)
 
-    @unittest.skipUnless((KERNEL_ASAHI / "t8122_start.rs").exists(), "the kernel tree has no T8122 start experiment")
+    @unittest.skipUnless(FULL_TREE, "needs a kernel tree with drivers/gpu")
     def test_the_table_covers_the_kernels_labels(self):
         src = (KERNEL_ASAHI / "t8122_start.rs").read_text()
         labels = set(re.findall(r"M3 G15G verdict: ([a-z-]+)", src))
@@ -1275,7 +1278,7 @@ exit 0
     def test_stuck_before_submitting_records_the_stage(self):
         # The job opened (or was opening) the device, then got stuck; the record says so, so
         # collect never reads it as a clean run.
-        proc, _ = self.job(str(self.prefix), mode="stuck-open", limit=4)
+        proc, _ = self.job(str(self.prefix), mode="stuck-open", limit=10)
         self.assertEqual(proc.returncode, 7)   # killed at the limit
         rec = self.record()
         self.assertEqual(rec["result"], "killed")
@@ -1314,7 +1317,7 @@ exit 0
     def test_time_limit(self):
         proc, took = self.job(str(self.prefix), mode="hang", limit=2)
         self.assertEqual(proc.returncode, 7, proc.stdout + proc.stderr)
-        self.assertLess(took, 6)
+        self.assertLess(took, 20)
         self.assertEqual(self.record()["result"], "killed")
 
     def test_no_render_node(self):

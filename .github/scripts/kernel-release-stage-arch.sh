@@ -17,26 +17,11 @@ mkdir -p "$stage/lib/modules"
 mv "$stage/$member" "$stage/lib/modules/"
 runtime="$stage/lib/modules/$release"
 mv "$runtime/dtb" "$stage/dtb"
-python3 - "$runtime/vmlinuz" <<'PY' | gzip -n > "$output/Image-$release.gz"
-import gzip
-from pathlib import Path
-import struct
-import subprocess
-import sys
-
-image = Path(sys.argv[1]).read_bytes()
-if image.startswith(b"\x1f\x8b"):
-    image = gzip.decompress(image)
-elif image[:2] == b"MZ" and image[4:8] == b"zimg":
-    offset, length = struct.unpack_from("<II", image, 8)
-    if (image[24:32].rstrip(b"\0") != b"zstd"
-            or not (32 <= offset < len(image) and 0 < length <= len(image) - offset)):
-        sys.exit("Invalid ARM64 EFI zboot payload")
-    image = subprocess.check_output(["zstd", "-dq"], input=image[offset:offset + length])
-if image[56:60] != b"ARM\x64":
-    sys.exit("The Arch runtime package did not contain an ARM64 Linux Image")
-sys.stdout.buffer.write(image)
-PY
+if ! cmp -s -i 56:0 -n 4 "$runtime/vmlinuz" <(printf 'ARM\x64'); then
+	echo "::error::vmlinuz in the Arch package is not a plain arm64 Image"
+	exit 1
+fi
+gzip -nc "$runtime/vmlinuz" > "$output/Image-$release.gz"
 rm -f "$runtime/vmlinuz" "$runtime/pkgbase"
 depmod -b "$stage" -F "$system_map" "$release"
 TAR=(tar --sort=name --mtime="$KBUILD_BUILD_TIMESTAMP" --owner=0 --group=0 --numeric-owner)
