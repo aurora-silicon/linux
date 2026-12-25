@@ -632,9 +632,9 @@
 &{/soc} {
 	/*
 	 * ATC power domains for the three exposed Type-C ports (usb-drd0,
-	 * usb-drd1, usb-drd3) and their PHYs (atc-phy0, atc-phy1, atc-phy3).
-	 * ATCn_USB_AON and ATCn_USB stay on to preserve the loader's USB2 host
-	 * PHY setup.
+	 * usb-drd1, usb-drd3; atc-phy0, atc-phy1, atc-phy3) and the dedicated
+	 * HDMI DisplayPort PHY (atc-phy2). ATC0/1/3 USB_AON and USB stay on
+	 * to preserve the loader's USB2 host PHY setup.
 	 */
 	pmgr_atc: power-management@308290000 {
 		compatible = "apple,t8152-pmgr", "apple,t8103-pmgr",
@@ -680,6 +680,26 @@
 			#power-domain-cells = <0>;
 			#reset-cells = <0>;
 			label = "atc1_common_dp_1";
+			apple,no-auto-pm;
+		};
+
+		ps_atc2_common_dp_0: power-controller@80 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x80 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc2_common_dp_0";
+			apple,no-auto-pm;
+		};
+
+		ps_atc2_common_dp_1: power-controller@a0 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0xa0 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc2_common_dp_1";
 			apple,no-auto-pm;
 		};
 
@@ -749,6 +769,16 @@
 			apple,always-on;
 		};
 
+		ps_atc2_usb_aon: power-controller@180 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x180 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc2_usb_aon";
+			apple,no-auto-pm;
+		};
+
 		ps_atc3_usb_aon: power-controller@1c0 {
 			compatible = "apple,t8152-pmgr-pwrstate",
 				     "apple,t8103-pmgr-pwrstate";
@@ -774,8 +804,8 @@
 	};
 
 	/*
-	 * ATC common PSD domains for the three Type-C ports: PSD services 55,
-	 * 56 and 58 (ADT atc-phy0/1/3 clock-gates).
+	 * ATC common PSD domains for the Type-C ports and the HDMI ATC PHY:
+	 * PSD services 55, 56, 57 and 58 (ADT atc-phy0/1/2/3 clock-gates).
 	 */
 	ps_atc0_common: power-controller@303a13700 {
 		compatible = "apple,t8152-psd";
@@ -791,11 +821,32 @@
 		label = "atc1_common";
 	};
 
+	ps_atc2_common: power-controller@303a13900 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a13900 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "atc2_common";
+	};
+
 	ps_atc3_common: power-controller@303a13a00 {
 		compatible = "apple,t8152-psd";
 		reg = <0x3 0x03a13a00 0x0 0x100>;
 		#power-domain-cells = <0>;
 		label = "atc3_common";
+	};
+
+	/*
+	 * HDMI port (PS190): ADT atc-phy2 in DisplayPort-only mode (no USB
+	 * controller, no Type-C mux). The display driver powers its domains
+	 * through the DP PHY and programs its DisplayPort lanes and crossbar.
+	 */
+	atc2_phy: phy@383000000 {
+		compatible = "apple,t8152-atcphy";
+		reg = <0x3 0x83000000 0x0 0x84000>;
+		reg-names = "core";
+		#phy-cells = <1>;
+		power-domains = <&ps_atc2_usb_aon>, <&ps_atc2_common>,
+				<&ps_atc2_common_dp_0>, <&ps_atc2_common_dp_1>;
 	};
 
 	atc0_phy: phy@403000000 {
@@ -1288,7 +1339,8 @@
 
 	/*
 	 * ADT aop-gpio (77 pins). Used by USB4 LSTX lines (19, 21, 25) and
-	 * HDMI HPD; its interrupts belong to the AOP.
+	 * HDMI HPD. Interrupt groups 3 to 6 are the AP's
+	 * (supported-int-groups), the others the AOP's.
 	 */
 	pinctrl_aop: pinctrl@310824000 {
 		compatible = "apple,t8152-pinctrl", "apple,t8103-pinctrl";
@@ -1297,6 +1349,14 @@
 		#gpio-cells = <2>;
 		gpio-ranges = <&pinctrl_aop 0 0 77>;
 		apple,npins = <77>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 576 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 578 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 579 IRQ_TYPE_LEVEL_HIGH>;
+		apple,irq-group-base = <3>;
 	};
 };
 
