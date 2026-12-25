@@ -226,7 +226,17 @@ static u32 dwc3_readl(struct dwc3 *d, int reg) { (void)d; (void)reg; assert(!hw.
 static void dwc3_writel(struct dwc3 *d, int reg, u32 v) { (void)d; (void)reg; assert(!hw.core_reset); hw.guid = v; }
 static void dwc3_enable_susphy(struct dwc3 *d, bool on) { (void)d; (void)on; assert(!hw.core_reset); }
 static bool dwc3_apple_xhci_suspended(struct dwc3_apple *a) { (void)a; return true; }
-static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a) { (void)a; return false; }
+static bool router_present;
+static unsigned tunnel_requests;
+static bool apple_t6050_sleep_described(void) { return router_present; }
+static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a)
+{
+    if (!router_present)
+        return false;
+    assert(a == &A);
+    tunnel_requests++;
+    return true;
+}
 static bool native_supported;
 static unsigned native_prepares;
 static bool of_machine_is_compatible(const char *name)
@@ -568,7 +578,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..20");
+    puts("TAP version 13\n1..21");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -937,6 +947,35 @@ int main(void)
         }
     }
     result(20, "a failed second wake cannot inherit the first wake's success");
+    /* A parked USB4 tunnel can restart the host even on a refused sleep. */
+    router_present = true;
+    for (int opened = 0; opened < 3; opened++) {
+        plug_hub(false);
+        A.hw = &ss;
+        A.role_sw = true;
+        A.usb2_phy = &native;
+        if (dwc3_apple_vetoes_deep(&glue_dev))
+            failed = true;
+        if (opened == 1)
+            block_disk.openers = 1;
+        if (opened == 2)
+            other_disk.openers = 1;
+        A.sleep_deep = true;
+        tunnel_requests = 0;
+        int ret = dwc3_apple_sleep_prepare_work(&A);
+        if (ret != (opened ? -EBUSY : 0) || tunnel_requests != !opened ||
+            A.sleep_stopped || lost || A.dwc.xhci != &xhci) {
+            printf("# tunnel: open %d, prepare %d, requests %u\n", opened, ret, tunnel_requests);
+            failed = true;
+        }
+        if (opened) {
+            if (!dwc3_apple_vetoes_deep(&glue_dev))
+                failed = true;
+            else
+                check("tunnel retry", mac_sleep(false), LIGHT, 0);
+        }
+    }
+    result(21, "a late disk opener blocks a USB4 tunnel request before the PHY takes it");
     return any_failed;
 }
 '''
@@ -1035,6 +1074,8 @@ def main():
         "ignore-stop-option": ("!READ_ONCE(s2idle_stop)", "false", "not ok 12 "),
         "unknown-host-empty": ("bool attached = true;", "bool attached = false;", "not ok 12 "),
         "empty-host-kept": ("attached = false;", "attached = true;", "not ok 12 "),
+        "late-tunnel-unchecked": ("if (!dwc3_apple_t6050_can_keep(appledwc) && appledwc->dwc.xhci &&",
+                                  "if (false &&", "not ok 21 "),
         "late-disk-unchecked": ("if (appledwc->state == DWC3_APPLE_HOST && appledwc->dwc.xhci &&",
                                 "if (false &&", "not ok 10 "),
         # The veto asks whether the PHY could go down now, with the monitor still on.
