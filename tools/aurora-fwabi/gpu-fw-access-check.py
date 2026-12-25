@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check driver offsets that only the GPU firmware uses against drivers/gpu/drm/asahi/gpu-fw-accesses.json.
+"""Check driver offsets that only the GPU firmware uses against tools/aurora-fwabi/facts/asahi/gpu-fw-accesses.json.
 
 The facts list, per macOS build and GPU firmware image, the firmware's own loads and stores in the object that holds
 its recovery state and at the end of the hardware data. The macOS driver does not touch these words, or not all of
@@ -27,7 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = ROOT / 'drivers/gpu/drm/asahi'
-FACTS = DRIVER / 'gpu-fw-accesses.json'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/asahi/gpu-fw-accesses.json'
 M5, G18, G14 = 'g17/fw/m5/initdata.rs', 'g18/fw/initdata.rs', 'g14_v27_2_abi.rs'
 M5_IMAGES = ['26A428 g17g', '26A428 g17x', '26B123 g17g', '26B123 g17x', '26C5035 g17g', '26C5035 g17x']
 G18_IMAGES = ['26A428 g18g', '26B123 g18g']

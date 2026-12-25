@@ -4,7 +4,7 @@
 
 Control: every driver method table (dcp_method_entry in drivers/gpu/drm/apple) is bound to
 a firmware interface in dcp-fw-gen.py BINDINGS, every IOMFB_METHOD tag of it
-is a method of that interface in drivers/gpu/drm/apple/dcp-fw-facts.json, and
+is a method of that interface in tools/aurora-fwabi/facts/dcp/dcp-fw-facts.json, and
 the generated 27.2 shape table parses back to the facts. Mutations prove the
 check reads the tags: dropping a method a driver table calls, or renumbering
 every method by one, must fail. A renumbered table (SHAPE_BASES) must give
@@ -74,7 +74,7 @@ def main():
     ap.add_argument('--work')
     ap.add_argument('--mutation', choices=sorted(MUTATIONS) + list(LABEL_MUTATIONS))
     a = ap.parse_args()
-    facts = json.loads((gen.DCP / 'dcp-fw-facts.json').read_text())
+    facts = json.loads(gen.FACTS.read_text())
     nlabels = check_labels(facts, a.mutation)
     if a.mutation in LABEL_MUTATIONS:
         return 0
@@ -97,9 +97,9 @@ def main():
         gen.check(methods, (gen.DCP / source).read_text(), table)
         if (source, table) in gen.SHAPE_BASES:
             base_table, base_interface = gen.SHAPE_BASES[(source, table)]
-            gen.check_shapes(methods, gen.load(gen.DCP / 'dcp-fw-facts.json', base_interface),
+            gen.check_shapes(methods, gen.load(gen.FACTS, base_interface),
                              (gen.DCP / source).read_text(), table, base_table)
-    methods = gen.load(gen.DCP / 'dcp-fw-facts.json', '27.2')
+    methods = gen.load(gen.FACTS, '27.2')
     text = gen.emit(methods, '27.2')
     back = {t: (int(i, 16), int(o, 16)) for t, i, o in re.findall(r'\{ "(A\d{3})", (0x[0-9a-f]+), (0x[0-9a-f]+) \}', text)}
     assert back == methods, 'generated shape table does not parse back to the facts'
