@@ -166,16 +166,6 @@ config APPLE_PMGR_FABRIC_KUNIT_TEST
 	  registers and a test device tree fragment. No hardware is accessed;
 	  only useful for kernel developers.
 
-config APPLE_CLUSTER_PWRGATE
-	bool "Apple SoC CPU cluster power gates"
-	depends on OF
-	default ARCH_APPLE
-	help
-	  Sets the power-gate enable of each CPU cluster the device tree
-	  lists, early in boot. Without it, a core that the boot loader
-	  started and PMGR never powered on, such as the boot CPU, only
-	  clock-gates in WFI.
-
 config APPLE_SOC_SLEEP
 	bool "Apple SoC system sleep at EL2"
 	default APPLE_T8140_SLEEP
