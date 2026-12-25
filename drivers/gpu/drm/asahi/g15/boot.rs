@@ -353,6 +353,7 @@ static RTKIT_OPS: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
     shmem_setup_ep: None,
     shmem_destroy: Some(rtkit_shmem_destroy),
     syslog_is_debug: None,
+    syslog_rx: None,
 };
 
 /// The GPU's RTKit client. Never freed: the firmware session lasts until reboot.
