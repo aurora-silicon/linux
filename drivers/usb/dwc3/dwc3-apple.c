@@ -1933,6 +1933,8 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	}
 	/* J714s: kept suspended for a router's sleep: applied once the sleep is over. */
 	if (appledwc->sleep_tunnel) {
+		/* Supersede any request deferred before the worker kept the tunnel. */
+		appledwc->sleep_role_pending = false;
 		appledwc->sleep_tunnel_role = role;
 		return 0;
 	}
@@ -2020,6 +2022,9 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
 
 	guard(mutex)(&appledwc->lock);
+
+	if (appledwc->sleep_tunnel && !appledwc->sleep_role_pending)
+		return appledwc->sleep_tunnel_role;
 
 	switch (appledwc->sleep_role_pending ? appledwc->sleep_role :
 		appledwc->sleep_stopped ? appledwc->sleep_state : appledwc->state) {

@@ -162,7 +162,8 @@ struct dwc3_apple {
     struct device *dev;
     struct phy *usb2_phy;
     const struct { bool usb2_no_susphy, ss_port; } *hw;
-    bool role_sw;
+    bool role_sw, host_only, sleep_phy_pending, sleep_phy_wait;
+    bool core_active, core_exit_pending;
     enum dwc3_apple_state state, sleep_state, sleep_role;
     int lock;
     bool fixed_hub, shutting_down, sleep_dead, sleep_stay_stopped, sleep_hibernate, sleep_deep;
@@ -231,7 +232,7 @@ static void dwc3_writel(struct dwc3 *d, int reg, u32 v) { (void)d; (void)reg; as
 static void dwc3_enable_susphy(struct dwc3 *d, bool on) { (void)d; (void)on; assert(!hw.core_reset); }
 static bool dwc3_apple_xhci_suspended(struct dwc3_apple *a) { (void)a; return true; }
 /* Exercise the post-freezer prepare callback after a completed host worker. */
-enum { DWC3_APPLE_SLEEP_PREPARING, DWC3_APPLE_SLEEP_PREPARED };
+enum { DWC3_APPLE_SLEEP_PREPARING, DWC3_APPLE_SLEEP_PREPARED, DWC3_APPLE_SLEEP_IDLE };
 #define wait_for_completion_timeout(c,t) true
 #define spin_lock_irqsave(l,f) ((f) = 0)
 #define spin_unlock_irqrestore(l,f) ((void)(f))
@@ -246,10 +247,13 @@ static bool mutex_trylock(int *lock)
     return true;
 }
 static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
+struct usb_role_switch { struct dwc3_apple *data; };
+#define usb_role_switch_get_drvdata(sw) ((sw)->data)
+#define dwc3_apple_init(a, s) (assert(0), -EINVAL)
 static bool router_present;
 static unsigned tunnel_requests;
 static bool apple_t6050_sleep_described(void) { return router_present; }
-enum { USB_ROLE_NONE, USB_ROLE_HOST, USB_ROLE_DEVICE };
+enum usb_role { USB_ROLE_NONE, USB_ROLE_HOST, USB_ROLE_DEVICE };
 enum { APPLE_T6050_CIO_USB_KEEP, APPLE_T6050_CIO_USB_RESULT };
 enum { APPLE_T6050_CIO_USB_KEPT, APPLE_T6050_CIO_USB_PARKED,
        APPLE_T6050_CIO_USB_LOST, DWC3_APPLE_TUNNEL_REINIT };
@@ -617,7 +621,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..23");
+    puts("TAP version 13\n1..24");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -1080,6 +1084,34 @@ int main(void)
             failed = true;
     }
     result(23, "a USB4 disk opened before freeze stops device prepare before router park");
+    /* A later port request supersedes the one deferred before tunnel keep. */
+    struct usb_role_switch sw = { .data = &A };
+    for (int first = USB_ROLE_NONE; first <= USB_ROLE_DEVICE; first++) {
+        for (int last = USB_ROLE_NONE; last <= USB_ROLE_DEVICE; last++) {
+            plug_hub(false);
+            A.hw = &ss;
+            A.usb2_phy = &native;
+            A.role_sw = A.sleep_deep = A.core_active = true;
+            A.sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
+            restarts = 0;
+            if (dwc3_usb_role_switch_set(&sw, first) || !A.sleep_role_pending ||
+                dwc3_apple_sleep_prepare_work(&A) || !A.sleep_tunnel ||
+                dwc3_usb_role_switch_get(&sw) != first ||
+                dwc3_usb_role_switch_set(&sw, last) ||
+                dwc3_usb_role_switch_get(&sw) != last)
+                failed = true;
+            tunnel_result = APPLE_T6050_CIO_USB_KEPT;
+            scoped_guard(mutex, &A.lock) {
+                dwc3_apple_tunnel_done(&A);
+                if (dwc3_apple_sleep_role(&A))
+                    failed = true;
+            }
+            if (lost || A.sleep_role_pending || A.sleep_tunnel_role != last ||
+                restarts != (last != USB_ROLE_HOST))
+                failed = true;
+        }
+    }
+    result(24, "the latest USB4 role supersedes a request before tunnel keep");
     return any_failed;
 }
 '''
@@ -1134,7 +1166,10 @@ def main():
     for kind in ("device", "config", "bos"):
         start = ch9.index("struct usb_" + kind + "_descriptor {")
         program += ch9[start:ch9.index(";", ch9.index("}", start)) + 1] + "\n"
-    program += block(states, "enum dwc3_apple_state {") + USB_MOCKS + GLUE_MOCKS + functions(glue, [
+    program += block(states, "enum dwc3_apple_state {") + USB_MOCKS + GLUE_MOCKS
+    program += functions(states, ["dwc3_apple_state_for_role"])
+    program += functions(glue, [
+        "dwc3_usb_role_switch_set", "dwc3_usb_role_switch_get", "dwc3_apple_sleep_role",
         "dwc3_apple_tunnel_keep", "dwc3_apple_tunnel_resume", "dwc3_apple_tunnel_done",
         "dwc3_apple_t6050_can_keep", "dwc3_apple_t6050_prepare",
         "dwc3_apple_host_has_devices", "dwc3_apple_disk_in_use",
@@ -1155,6 +1190,10 @@ def main():
     program += TESTS
 
     mutants = {
+        "stale-admission-role": ("appledwc->sleep_role_pending = false;\n\t\tappledwc->sleep_tunnel_role = role;",
+                                 "appledwc->sleep_tunnel_role = role;", "not ok 24 "),
+        "hide-tunnel-role": ("return appledwc->sleep_tunnel_role;", "return USB_ROLE_HOST;",
+                             "not ok 24 "),
         "leave-wakeup-off": ("device_set_wakeup_enable(&xhci->dev, true);",
                              "device_set_wakeup_enable(&xhci->dev, false);", "not ok 16 "),
         "forget-wakeup-state": ("xhci && appledwc->sleep_xhci_wakeup)",
