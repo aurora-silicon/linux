@@ -976,7 +976,8 @@ bool dcp_t6041_ext_enabled(void)
 static bool dcp_lid_is_closed(void);
 /* The firmware 27 pair shares dcp_peer_lock and dcp_peer_forget() above. */
 #include "dcp-peer-v27.inc"
-#include "dcp-peer-probe-v27.inc"
+#include "dcp-peer-video-probe-v27.inc"
+#include "dcp-peer-runtime-v27.inc"
 
 /*
  * The backlight maximum of a desktop 26.x panel whose node has no
@@ -18394,7 +18395,6 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 
 	/* Start over as from probe: clear the surfaces on the first swap. */
 	dcp->surfaces_cleared = false;
-	dcp->have_swap_complete = false;
 	dcp->last_swap_id = 0;
 	if (dcp_hib_is_13_5(dcp)) {
 		WRITE_ONCE(dcp->pipe_off, false);
@@ -19948,7 +19948,6 @@ static struct platform_driver apple_platform_driver = {
 	.shutdown	= dcp_platform_shutdown,
 	.driver	= {
 		.name = "apple-dcp",
-		.dev_groups = dcp_peer_probe_groups,
 		.of_match_table	= of_match,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm = pm_sleep_ptr(&dcp_platform_pm_ops),

@@ -213,6 +213,4 @@ void dcp_ext_idle_kick(struct apple_dcp *dcp);
 bool dcp_is_external_h17p(const struct apple_dcp *dcp);
 bool dcp_is_retained_external(struct apple_dcp *dcp);
 
-int dcp_typec_test_link(struct platform_device *pdev, bool enabled);
-
 #endif /* __APPLE_DCP_FABRIC_H__ */
