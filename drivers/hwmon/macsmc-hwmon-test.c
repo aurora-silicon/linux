@@ -1025,6 +1025,16 @@ static void fan_test_key(struct macsmc_hwmon_sensor *sensor, const char *key, u3
 	sensor->info.flags = APPLE_SMC_READABLE | APPLE_SMC_WRITABLE;
 }
 
+/*
+ * The SMC model only answers in the test's own thread, so the watch must not run by itself,
+ * however long the test is stalled. Stay armed instead, as before the timer expired; the
+ * tests call macsmc_hwmon_fans_watch() directly.
+ */
+static void fan_test_watch_expired(struct work_struct *work)
+{
+	schedule_delayed_work(to_delayed_work(work), msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
+}
+
 static int macsmc_fan_test_init(struct kunit *test)
 {
 	static const char *const keys[2][5] = {
@@ -1059,7 +1069,7 @@ static int macsmc_fan_test_init(struct kunit *test)
 	t->hwmon.fan.unlock_readable = true;
 	mutex_init(&t->hwmon.fan.lock);
 	mutex_init(&t->hwmon.die_lock);
-	INIT_DELAYED_WORK(&t->hwmon.fan.watch, macsmc_hwmon_fans_watch);
+	INIT_DELAYED_WORK(&t->hwmon.fan.watch, fan_test_watch_expired);
 	fan_test_key(&t->temps[0], "TCMb", flt);
 	fan_test_key(&t->temps[1], "TVD0", flt);
 	t->hwmon.temp.sensors = t->temps;
@@ -1080,7 +1090,6 @@ static void macsmc_fan_test_exit(struct kunit *test)
 	if (!t)
 		return;
 
-	/* The SMC model only answers inside the test, so the watch never runs by itself. */
 	cancel_delayed_work_sync(&t->hwmon.fan.watch);
 	fan_lease_s = 120;
 	fan_guard_c = 0;
@@ -3148,7 +3157,7 @@ static void fan_test_run_retry(struct macsmc_fan_test *t)
 	struct delayed_work *watch = &t->hwmon.fan.watch;
 
 	KUNIT_ASSERT_TRUE(t->test, cancel_delayed_work_sync(watch));
-	watch->work.func(&watch->work);
+	macsmc_hwmon_fans_watch(&watch->work);
 }
 
 static void macsmc_fan_test_suspend_watch(struct kunit *test)

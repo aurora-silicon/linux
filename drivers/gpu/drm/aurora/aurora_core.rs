@@ -844,16 +844,25 @@ mod tests {
         let mut brk = vm::BindBreaks::default();
         let (pg, va) = (0x4000, 0x200_0000 - 0x4000);
         ok!(pt.prepare(va, 3 * pg));
-        eqs!(brk.clear(&mut pt, va, 3 * pg, false) => None);
+        let run_one = |brk: &mut vm::BindBreaks, pt: &mut uat::PgTable, va, sz, unmap| {
+            let mut make = vm::TlbiSpans::new();
+            let mut flush = false;
+            brk.break_op(pt, va, sz, unmap, &mut make, &mut flush);
+            brk.finish_break_run(&mut make, flush);
+            make
+        };
+        checks!(run_one(&mut brk, &mut pt, va, 3 * pg, false).is_empty());
         pt.write_user(va, 3 * pg, VM_RO, |_| 0x4000_0000);
-        eqs!(brk.clear(&mut pt, va, 2 * pg, false) => Some((va, 2 * pg)),
+        let make = run_one(&mut brk, &mut pt, va, 2 * pg, false);
+        eqs!(make.as_slice() => &[(va, va + 2 * pg)],
             pt.lookup(va) => 0, pt.lookup(va + pg) => 0);
         checks!(pt.lookup(va + 2 * pg) != 0);
         pt.write_user(va, 2 * pg, VM_RO, |_| 0x5000_0000);
-        eqs!(pt.lookup(va) & uat::PTE_ADDR_MASK => 0x5000_0000,
-            brk.clear(&mut pt, va, pg, true) => None,
-            brk.clear(&mut pt, va, pg, false) => Some((va, pg)),
-            brk.clear(&mut pt, va, pg, false) => None);
+        eqs!(pt.lookup(va) & uat::PTE_ADDR_MASK => 0x5000_0000);
+        checks!(run_one(&mut brk, &mut pt, va, pg, true).is_empty(), brk.has_pending());
+        let make = run_one(&mut brk, &mut pt, va, pg, false);
+        eqs!(make.as_slice() => &[(va, va + pg)]);
+        checks!(!brk.has_pending(), run_one(&mut brk, &mut pt, va, pg, false).is_empty());
     }
 
     #[test]
@@ -13554,7 +13563,10 @@ mod tests {
         checks!(spec.is_sksm_v26b123(), spec.has_sksm_gtp_slices(), !spec.is_m5_family(),
                 !spec.is_classic(), spec.has_flag(chip::CHIP_F_CLEAN_TABLES),
                 spec.has_flag(chip::CHIP_F_PAGE_TLBI),
-                spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS));
+                spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS),
+                spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS),
+                spec.firmware_render_cross_waits(),
+                spec.firmware_cross_waits());
         let rw = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RW);
         let ro = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RO);
         eqs!(spec.max_tile_buffer_bytes => 49152, spec.max_mesh_workgroups => 256,
@@ -13920,7 +13932,7 @@ mod tests {
         assert!(e.note_waiters(t1 + EFFORT_IDLE_HOLD_NS, (0, 2)));
         assert_eq!(m5_submission_effort(true, &e), 0);
 
-        // Pure-compute waiter lifts M5 effort independently and decays after 16 ms.
+        // Pure-compute waiter lifts M5 effort independently and decays after EFFORT_IDLE_HOLD_NS.
         let t2 = t1 + 50_000_000;
         assert!(e.note_compute_waiters(t2, (1, 1)));
         assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
@@ -13955,7 +13967,7 @@ mod tests {
         // Host waiter boost mid-pass lifts and latches FULL_EFFORT for subsequent keepalives.
         e.note_waiters(t3 + 25_000_000, (0, 4));
         assert_eq!(e.keepalive_effort(), FULL_EFFORT);
-        e.note_waiters(t3 + 50_000_000, (0, 4));
+        e.note_waiters(t3 + 25_000_000 + EFFORT_IDLE_HOLD_NS, (0, 4));
         assert_eq!(m5_submission_effort(true, &e), 0);
         assert_eq!(e.keepalive_effort(), FULL_EFFORT);
         // Bound pass keeps FULL_EFFORT on keepalive after FeedDetector linger drops.
@@ -13989,6 +14001,92 @@ mod tests {
         for id in [0x6040, 0x6041, 0x8132] {
             assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
         }
+    }
+
+    #[test]
+    fn test_m5_demand_effort_sustained_and_sub60_hold() {
+        use power::{m5_submission_effort, M5Effort, EFFORT_IDLE_HOLD_NS, FULL_EFFORT};
+
+        const HZ: u64 = 24_000_000;
+        const US: u64 = HZ / 1_000_000;
+
+        // Hold window bridges 30 FPS (33.3 ms) and 60 FPS (16.7 ms) once-per-frame waits
+        // without exceeding AURORA_CLPC_IDLE_MS (50 ms).
+        assert!(EFFORT_IDLE_HOLD_NS >= 33_333_334);
+        assert!(EFFORT_IDLE_HOLD_NS < 50_000_000);
+
+        let mut e = M5Effort::new();
+        let t0 = 1_000_000_000u64;
+        assert!(e.note_waiters(t0, (1, 1)));
+        assert!(!e.note_waiters(t0 + 33_333_333, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_waiters(t0 + EFFORT_IDLE_HOLD_NS, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Sustained single-context stream in the turnaround/refill-exposed regime sets
+        // wanted() while skipping bound_until; sustained() must still keep M5 at FULL_EFFORT.
+        let exposed = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 2_000_000_000u64;
+        for _ in 0..16 {
+            exposed.note(3, t, t + 400 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(exposed.wanted(last_now));
+        assert!(!exposed.bound(last_now));
+        assert!(exposed.sustained(last_now));
+        assert!(e.note_bound(exposed.sustained(last_now)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
+        assert!(!exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS));
+        assert!(e.note_bound(exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Sustained GPU-bound stream sets bound() while leaving wanted() false.
+        let bound = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 3_000_000_000u64;
+        for _ in 0..16 {
+            bound.note(5, t, t + 950 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(!bound.wanted(last_now));
+        assert!(bound.bound(last_now));
+        assert!(bound.sustained(last_now));
+        assert!(e.note_bound(bound.sustained(last_now)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_bound(false));
+
+        // Paced 60 Hz desktop compositing (gap >= 2 ms) leaves sustained() false -> effort 0.
+        let paced = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 4_000_000_000u64;
+        for _ in 0..16 {
+            paced.note(1, t, t + 500 * US, now);
+            t += 16_667 * US;
+            now += 16_667_000;
+        }
+        let last_now = now - 16_667_000;
+        assert!(!paced.sustained(last_now));
+        assert!(!e.note_bound(paced.sustained(last_now)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Short single-context burst (< 8 ms min run) leaves sustained() false -> effort 0.
+        let burst = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 5_000_000_000u64;
+        for _ in 0..8 {
+            burst.note(2, t, t + 200 * US, now);
+            t += 400 * US;
+            now += 400_000;
+        }
+        let last_now = now - 400_000;
+        assert!(!burst.sustained(last_now));
+        assert_eq!(m5_submission_effort(true, &e), 0);
     }
 
     #[test]
@@ -15606,6 +15704,48 @@ mod tests {
                 true,
             ) => (S::None, None)
         );
+    }
+
+    #[test]
+    fn test_sksm_clpc_steady_until_fast_path() {
+        use power::{
+            sksm_clpc_schedule, sksm_clpc_steady_until, ClpcBusyAction as A, ClpcBusyShare,
+            CLPC_BUSY_WINDOW_NS as WIN,
+        };
+        const T0: u64 = 10_000_000_000;
+        const MS: u64 = 1_000_000;
+
+        let mut s = ClpcBusyShare::new();
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // Initial publish starts a busy window at top; steady fast path arms only once the
+        // periodic service timer is armed.
+        eqs!(s.on_publish(T0) => None);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), false) => 0);
+        let (_, armed) = sksm_clpc_schedule(None, T0, s.next_check(T0), false);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), armed.is_some()) => T0 + WIN);
+
+        // Window close at 100% busy (active) advances the steady deadline by another window;
+        // an inactive service tick must not arm the fast path.
+        eqs!(s.on_service(T0 + WIN, true) => Some(A::Set(1000)));
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => T0 + 2 * WIN);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), false) => 0);
+
+        // Drain clears busy_since -> steady_until() drops to None -> 0. Keep the idle tail
+        // below `CLPC_BUSY_IDLE_RESET_NS` (100 ms) so the window closes below top (55% busy)
+        // instead of clearing on idle.
+        eqs!(s.on_drain(T0 + WIN + 110 * MS) => None);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // A below-top window (55% busy) keeps steady_until() at None -> 0 so early-lift checks
+        // still take the slow path until lifted back to top.
+        eqs!(s.on_service(T0 + 2 * WIN, false) => Some(A::Set(550)));
+        eqs!(s.on_publish(T0 + 2 * WIN + MS) => None);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // Clear drops steady back to 0.
+        s.clear_active();
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
     }
 
     #[test]

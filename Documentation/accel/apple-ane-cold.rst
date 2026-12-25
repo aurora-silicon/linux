@@ -23,8 +23,8 @@ ExclaveCore or other ANE owner and left the engine untouched. This is boot
 evidence, not an operator opt-in, and no DTS supplies it. A loader that cannot
 know this must omit it. kexec copies it, see Start_.
 
-``t8140.dtsi``, ``t6050-ane.dtsi``, ``t6050-j775c.dts`` and
-``t8152-j873-ane.dtsi`` carry two disabled ``/reserved-memory`` placeholders,
+``t8140.dtsi``, ``t6050-ane.dtsi`` and ``t8152-j873-ane.dtsi`` carry two
+disabled ``/reserved-memory`` placeholders,
 ``ane_fw_text: ane-firmware-text@0`` and ``ane_fw_data: ane-firmware-data@0``
 (``compatible = "apple,asc-mem"``, ``reg = <0 0 0 0>``, ``no-map``), which the
 ANE node already references by ``memory-region`` with the names

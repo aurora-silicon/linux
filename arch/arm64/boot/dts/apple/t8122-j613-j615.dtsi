@@ -11,6 +11,7 @@
 
 #include "t8122-usbpd-spmi.dtsi"
 #include "t8122-jxxx.dtsi"
+#include "t8122-jxxx-aurora.dtsi"
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/thermal/thermal.h>
 
@@ -547,7 +548,7 @@
 /*
  * ADT /arm-io/aop-spmi1/stockholm-spmi (USID 9): Stockholm NFC controller.
  * Interrupts 224-230 sit on aop-spmi1 (error 227, host-wake 229,
- * data-ready 230) and VEN is SMC GPIO gP0f (template 0x00800000 in t8122.dtsi).
+ * data-ready 230) and VEN is SMC GPIO gP0f (template 0x00800000 in t8122-aurora.dtsi).
  */
 &aop_spmi1 {
 	status = "okay";

@@ -162,10 +162,14 @@ struct apple_router_sleep {
 struct tb_cm_ops {
 	int unused;
 };
+static const struct tb_cm_ops tb_cm_ops;
 struct tb_nhi;
 struct tb_nhi_ops {
 	int (*router_sleep)(struct tb_nhi *nhi);
 	int (*router_wake)(struct tb_nhi *nhi);
+	int (*router_sleep_save)(struct tb_nhi *nhi);
+	int (*router_sleep_restore)(struct tb_nhi *nhi);
+	void (*router_sleep_discard)(struct tb_nhi *nhi);
 };
 struct tb_nhi {
 	const struct tb_nhi_ops *ops;
@@ -181,14 +185,15 @@ struct tb {
 };
 struct tb_cm {
 	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept,
-		cio_wake_aborted, hotplug_active, stopping, resume_cleanup_pending;
+		cio_router_saved, cio_wake_aborted, hotplug_active, stopping,
+		resume_cleanup_pending;
 	unsigned long cio_bw_pending;
-	struct apple_router_sleep cio_router;
 	u64 cio_host_uid;
 	bool cio_dp_released, dp_tunnel_pending;
 	struct tb_tunnel *tunnel_list;
 	struct group groups[2];
 };
+static struct apple_router_sleep saved_router;
 static struct tb tb;
 static struct tb_cm cm;
 static struct tb_switch root, child;
@@ -522,25 +527,31 @@ static int router_wake(struct tb_nhi *n)
 	router_wakes++;
 	return 0;
 }
-static int apple_router_save_sleep(struct tb_switch *s,
-				   struct apple_router_sleep *r)
+static int router_sleep_save(struct tb_nhi *n)
 {
-	assert(ctl && !r->valid);
+	(void)n;
+	assert(ctl && !saved_router.valid);
 	saves++;
 	if (fail(7))
 		return -EIO;
-	r->valid = true;
-	r->data[0] = 0xcafe;
+	saved_router.valid = true;
+	saved_router.data[0] = 0xcafe;
 	return 0;
 }
-static int apple_router_restore_sleep(struct tb_switch *s,
-				      struct apple_router_sleep *r)
+static int router_sleep_restore(struct tb_nhi *n)
 {
-	assert(physical && ctl && r->valid && r->data[0] == 0xcafe && enumerated);
+	(void)n;
+	assert(physical && ctl && saved_router.valid &&
+	       saved_router.data[0] == 0xcafe && enumerated);
 	if (fail(12))
 		return -EIO;
-	r->valid = false;
+	saved_router.valid = false;
 	return 0;
+}
+static void router_sleep_discard(struct tb_nhi *n)
+{
+	(void)n;
+	saved_router.valid = false;
 }
 /* The links' PM roles and CL-state cycle at prepare, before anything is released. */
 static int tb_switch_cio_pm_roles(struct tb_switch *s)
@@ -771,12 +782,18 @@ static int activate(struct tb_tunnel *t, bool on)
 	adapters++;
 	return fail(10) ? -EIO : 0;
 }
-static const struct tb_nhi_ops nhi_ops = { .router_sleep = router_sleep,
-					  .router_wake = router_wake };
+static const struct tb_nhi_ops nhi_ops = {
+	.router_sleep = router_sleep,
+	.router_wake = router_wake,
+	.router_sleep_save = router_sleep_save,
+	.router_sleep_restore = router_sleep_restore,
+	.router_sleep_discard = router_sleep_discard,
+};
 static void setup(void)
 {
 	assert(!allocated);
 	memset(&cm, 0, sizeof(cm));
+	memset(&saved_router, 0, sizeof(saved_router));
 	memset(paths, 0, sizeof(paths));
 	memset(tunnels, 0, sizeof(tunnels));
 	memset(ports, 0, sizeof(ports));
@@ -889,8 +906,8 @@ static void poweroff(void)
 }
 static void check_restored(void)
 {
-	assert(!cm.cio_changed && !cm.cio_ctl_stopped && !cm.cio_router.valid &&
-	       ctl);
+	assert(!cm.cio_changed && !cm.cio_ctl_stopped && !cm.cio_router_saved &&
+	       !saved_router.valid && ctl);
 	for (int i = 0; i < 4; i++) {
 		assert(!memcmp(&ports[i].hw, &ports[i].expected, 8));
 		assert(ports[i].credits == 39);
@@ -1002,7 +1019,7 @@ int main(void)
 	clients_awake = false;
 	inject(7, 1);
 	assert(!tb_cio_sleep(&tb));
-	assert(cm.cio_changed && !cm.cio_router.valid);
+	assert(cm.cio_changed && !cm.cio_router_saved && !saved_router.valid);
 	poweroff();
 	physical = true;
 	assert(!tb_cio_wake(&tb, NULL));
@@ -1024,7 +1041,8 @@ int main(void)
 		tunnels[0].pci = !n;
 		assert(!tb_cio_wake(&tb, &pci_lost));
 		assert(pci_lost == !n && child.is_unplugged && router_wakes == 1);
-		assert(!cm.cio_changed && !cm.cio_ctl_stopped && !cm.cio_router.valid && ctl);
+		assert(!cm.cio_changed && !cm.cio_ctl_stopped &&
+		       !cm.cio_router_saved && !saved_router.valid && ctl);
 		for (int i = 0; i < 2; i++)
 			assert(tunnels[i].sleep_changed && !adapters);
 		complete();
@@ -1061,7 +1079,8 @@ int main(void)
 		} else {
 			assert(!tb_cio_wake(&tb, &pci_lost));
 			assert(pci_lost == !test->non_pci && child.is_unplugged && resumes == 1);
-			assert(!cm.cio_changed && !cm.cio_ctl_stopped && !cm.cio_router.valid);
+			assert(!cm.cio_changed && !cm.cio_ctl_stopped &&
+			       !cm.cio_router_saved && !saved_router.valid);
 			assert(tunnels[0].sleep_changed == !test->second_tunnel &&
 			       tunnels[1].sleep_changed);
 			assert(adapters == test->second_tunnel);
@@ -1110,7 +1129,8 @@ int main(void)
 	nhi.quirks = QUIRK_CIO_NO_ROUTER_STATE;
 	assert(!tb_cio_sleep_prepare(&tb) && pm_roles == 1);
 	clients_awake = false;
-	assert(!tb_cio_sleep(&tb) && !saves && !cm.cio_router.valid);
+	assert(!tb_cio_sleep(&tb) && !saves && !cm.cio_router_saved &&
+	       !saved_router.valid);
 	poweroff();
 	physical = true;
 	assert(!tb_cio_wake(&tb, NULL) && enumerated == 1 && router_wakes == 1);
@@ -1126,13 +1146,14 @@ int main(void)
 		nhi.quirks = n ? QUIRK_CIO_WAKE_GIVES_UP : 0;
 		assert(!tb_cio_sleep_prepare(&tb));
 		clients_awake = false;
-		assert(!tb_cio_sleep(&tb) && saves == 1 && cm.cio_router.valid);
+		assert(!tb_cio_sleep(&tb) && saves == 1 &&
+		       cm.cio_router_saved && saved_router.valid);
 		poweroff();
 		physical = true;
 		inject(12, 1);
 		if (!n)
 			assert(tb_cio_wake(&tb, NULL) == -EIO && cm.cio_changed &&
-			       cm.cio_router.valid);
+			       cm.cio_router_saved && saved_router.valid);
 		assert(!tb_cio_wake(&tb, NULL));
 		check_restored();
 		complete();
@@ -1344,12 +1365,12 @@ int main(void)
 	physical = true;
 	inject(12, 1);
 	assert(tb_cio_wake(&tb, NULL) < 0);
-	assert(cm.cio_changed && cm.cio_host_slept && cm.cio_router.valid &&
-	       !child.is_unplugged);
+	assert(cm.cio_changed && cm.cio_host_slept && cm.cio_router_saved &&
+	       saved_router.valid && !child.is_unplugged);
 	tb_cio_wake_abort_to_lost(&tb);
 	assert(ctl && !cm.cio_ctl_stopped && child.is_unplugged &&
-	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed &&
-	       cm.cio_wake_aborted && tb_cio_wake_aborted(&tb));
+	       !cm.cio_router_saved && !saved_router.valid && !cm.cio_host_slept &&
+	       !cm.cio_changed && cm.cio_wake_aborted && tb_cio_wake_aborted(&tb));
 	clients_awake = true;
 	tb_cio_sleep_complete(&tb);
 	assert(!allocated && !cm.cio_prepared && !cm.hotplug_active &&
@@ -1371,8 +1392,8 @@ int main(void)
 	child.is_unplugged = true;
 	tb_cio_wake_abort_to_lost(&tb);
 	assert(ctl && !cm.cio_ctl_stopped && child.is_unplugged &&
-	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed &&
-	       cm.cio_wake_aborted && tb_cio_wake_aborted(&tb));
+	       !cm.cio_router_saved && !saved_router.valid && !cm.cio_host_slept &&
+	       !cm.cio_changed && cm.cio_wake_aborted && tb_cio_wake_aborted(&tb));
 	clients_awake = true;
 	tb_cio_sleep_complete(&tb);
 	assert(!allocated && !cm.cio_prepared && !cm.hotplug_active &&
@@ -1391,8 +1412,8 @@ int main(void)
 	nhi.going_away = true;
 	tb_cio_wake_abort_to_lost(&tb);
 	assert(!ctl && !cm.cio_ctl_stopped && child.is_unplugged &&
-	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed &&
-	       cm.cio_wake_aborted);
+	       !cm.cio_router_saved && !saved_router.valid && !cm.cio_host_slept &&
+	       !cm.cio_changed && cm.cio_wake_aborted);
 	clients_awake = true;
 	tb_cio_sleep_complete(&tb);
 	assert(!allocated && !cm.cio_prepared && !cm.hotplug_active);

@@ -4421,6 +4421,14 @@ impl FeedDetector {
         !self.stopping.load(Ordering::Acquire) && now_ns < self.bound_until.load(Ordering::Acquire)
     }
 
+    /// True while a sustained GPU workload is active, whether GPU-bound (`bound`) or
+    /// refill/turnaround-exposed (`wanted`). Paced desktop compositing and short bursts
+    /// leave both false.
+    #[inline]
+    pub(crate) fn sustained(&self, now_ns: u64) -> bool {
+        self.bound(now_ns) || self.wanted(now_ns)
+    }
+
     #[inline]
     pub(crate) fn gpu_bound(&self, now_ns: u64) -> bool {
         self.bound(now_ns) && !self.wanted(now_ns)
@@ -7401,6 +7409,7 @@ impl Firmware {
         if mask == 0 {
             return Ok(());
         }
+        self.sksm_clpc_busy_publish();
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         let res = rt.ring_doorbells(mask);
         shim::hrtimer_arm(
@@ -10964,6 +10973,13 @@ impl Firmware {
 
     fn sksm_clpc_busy_publish(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
+        /* Pair with `sksm_clpc_busy_drained()`: order the caller's slot activation before
+         * testing `classic_power_steady` so a concurrent drain cannot mark CLPC busy-share
+         * idle while this doorbell takes the steady fast path. */
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.power_now() < self.classic_power_steady.load(Ordering::Acquire) {
+            return;
+        }
         let action = {
             let mut p = self.classic_power.lock();
             let now = self.power_now();
@@ -10972,6 +10988,11 @@ impl Firmware {
             let action = p.clpc_busy.on_publish(now);
             let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), true);
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, false);
+            let steady = power::sksm_clpc_steady_until(
+                p.clpc_busy.steady_until(),
+                p.sksm_clpc_deadline_ns.is_some(),
+            );
+            self.classic_power_steady.store(steady, Ordering::Release);
             action
         };
         self.apply_classic_clpc_busy(action);
@@ -10981,6 +11002,11 @@ impl Firmware {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         let action = {
             let mut p = self.classic_power.lock();
+            /* Dekker pair with `sksm_clpc_busy_publish()`: clear `classic_power_steady`
+             * before re-checking `any_work_in_flight()` so a concurrent doorbell cannot
+             * both take the steady fast path and be overwritten as idle here. */
+            self.classic_power_steady.store(0, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
             if self.any_work_in_flight() { return; }
             let now = self.power_now();
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
@@ -10997,6 +11023,12 @@ impl Firmware {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         let (active, action) = {
             let mut p = self.classic_power.lock();
+            /* Dekker pair with `sksm_clpc_busy_publish()`: clear `classic_power_steady`
+             * before sampling `any_work_in_flight()` so an early service tick cannot
+             * observe `active == false` while a concurrent doorbell skips the lock via
+             * the steady fast path. */
+            self.classic_power_steady.store(0, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
             let now = self.power_now();
             let active = self.is_healthy() && self.any_work_in_flight();
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
@@ -11004,6 +11036,11 @@ impl Firmware {
             let action = p.clpc_busy.on_service(now, active);
             let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), active);
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, true);
+            let steady = power::sksm_clpc_steady_until(
+                p.clpc_busy.steady_until(),
+                active && p.sksm_clpc_deadline_ns.is_some(),
+            );
+            self.classic_power_steady.store(steady, Ordering::Release);
             (active, action)
         };
         if active {
@@ -11020,6 +11057,7 @@ impl Firmware {
             let _ = self.feed.take_clpc_exec();
             p.clpc_busy.clear_active();
             p.sksm_clpc_deadline_ns = None;
+            self.classic_power_steady.store(0, Ordering::Release);
         }
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
     }
@@ -11029,7 +11067,7 @@ impl Firmware {
             return (power::FULL_EFFORT, 0);
         }
         let now = crate::fence::now_ns();
-        let bound = self.feed.bound(now);
+        let bound = self.feed.sustained(now);
         let waiters = shim::out_waiters();
         let compute_waiters = shim::out_compute_waiters();
         let mut st = self.m5_effort.lock();
@@ -11061,7 +11099,6 @@ impl Firmware {
 
     #[inline]
     pub(crate) fn poke_clpc(&self) {
-        self.sksm_clpc_busy_publish();
         if self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
