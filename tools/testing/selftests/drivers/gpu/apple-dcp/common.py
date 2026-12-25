@@ -4,8 +4,9 @@
 from pathlib import Path
 import hashlib, json, os, re, shlex, subprocess
 
-# The Type-C display fabric moved from dcp.c to dcp-fabric.c; extract from
-# them as one unit so a function is found whichever file holds it.
+# The Type-C display fabric moved from dcp.c to dcp-fabric.c, and the ATC PHY's
+# types and register helpers from atc.c to atc-internal.h; extract from each pair
+# as one unit so a definition is found whichever file holds it.
 _read_text = Path.read_text
 
 
@@ -18,6 +19,9 @@ def _read_dcp_unit(self, *args, **kwargs):
     apple = self.with_name('apple.c')
     if self.name == 'core.c' and self.parent.name == 'tipd' and apple.exists():
         text += '\n' + _read_text(apple, *args, **kwargs)
+    internal = self.with_name('atc-internal.h')
+    if self.name == 'atc.c' and self.parent.name == 'apple' and internal.exists():
+        text = _read_text(internal, *args, **kwargs) + '\n' + text
     return text
 
 
@@ -172,7 +176,7 @@ def atc_function(source, name):
     The fixed-hub SuperSpeed handover splits helpers out of the functions that the
     fixtures extract; older sources keep that code inline.
     """
-    marker = re.search(r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M)
+    marker = re.search(r'^[a-z][^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M)
     return block(source, marker.start()) + '\n' if marker else ''
 
 

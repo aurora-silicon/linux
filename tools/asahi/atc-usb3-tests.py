@@ -24,6 +24,12 @@ import subprocess
 import tempfile
 
 
+def driver_source(path):
+    """atc.c with the shared types of atc-internal.h; older trees have only atc.c."""
+    internal = path.with_name("atc-internal.h")
+    return (internal.read_text() if internal.exists() else "") + path.read_text()
+
+
 def block(source, marker):
     if marker.startswith("static"):
         # Skip a forward declaration; the next opening brace after a prototype
@@ -1205,7 +1211,7 @@ def main():
     parser.add_argument("--mutations", action="store_true")
     parser.add_argument("--out", type=Path, help="retain generated C, binaries and receipt")
     args = parser.parse_args()
-    code = harness(args.source.read_text())
+    code = harness(driver_source(args.source))
     results = {}
     context = tempfile.TemporaryDirectory(prefix="atc-usb3-tests-") if args.out is None else None
     directory = Path(context.name) if context else args.out
@@ -1239,10 +1245,10 @@ def main():
     (directory/"restored-control.stderr").write_text(after.stderr)
     if after.returncode:
         raise RuntimeError("post-mutation control failed: " + after.stderr)
-    receipt = {"source_sha256": hashlib.sha256(args.source.read_bytes()).hexdigest(),
+    receipt = {"source_sha256": hashlib.sha256(driver_source(args.source).encode()).hexdigest(),
                "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                "generated_sha256": hashlib.sha256(code.encode()).hexdigest(),
-               "generation_scope": generation_scope(args.source.read_text(),Path(__file__).resolve().parents[2]),
+               "generation_scope": generation_scope(driver_source(args.source),Path(__file__).resolve().parents[2]),
                "control_stdout": (directory/"actual.stdout").read_text(),
                "after_control_stdout": after.stdout,
                "mutations": results,

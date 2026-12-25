@@ -1,19 +1,18 @@
-/* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
-#ifndef _APPLE_ATC_TUNNEL_H
-#define _APPLE_ATC_TUNNEL_H
+// SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
+/* Which T602X Type-C PHYs may run a DisplayPort tunnel clock */
 
 #include <linux/errno.h>
 #include <linux/of.h>
 #include <linux/types.h>
 
-#define ACIOPHY_DP_PCLK_STAT 0x7044
+#include "atc-internal.h"
 
-static inline bool apple_atc_t602x_phy(const struct device_node *np)
+bool atcphy_t602x_phy(const struct device_node *np)
 {
 	return of_device_is_compatible(np, "apple,t6020-atcphy");
 }
 
-static inline int apple_atc_t602x_gate(bool own_wiring, u64 base, u64 size)
+int atcphy_t602x_gate(bool own_wiring, u64 base, u64 size)
 {
 	if (!own_wiring)
 		return -EOPNOTSUPP;
@@ -29,5 +28,3 @@ static inline int apple_atc_t602x_gate(bool own_wiring, u64 base, u64 size)
 
 	return 0;
 }
-
-#endif
