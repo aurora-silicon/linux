@@ -11,6 +11,7 @@ compile_error!("apple_sep requires CONFIG_OF_DYNAMIC: the SEP and DART nodes shi
 
 #[macro_use]
 mod ratelimit;
+#[cfg(CONFIG_APPLE_SEP_XART_APFS)]
 mod apfs_read;
 mod attach;
 mod attest;
@@ -52,7 +53,9 @@ mod rxring;
 mod sbio;
 mod scrd;
 mod sensor;
+#[cfg(CONFIG_APPLE_SEP_XART_APFS)]
 mod sensor_factory;
+mod sep_apfs;
 mod shim;
 mod shmem;
 mod skdl;
@@ -66,9 +69,16 @@ mod trusted;
 mod userbag;
 mod xarm;
 mod xars;
+#[cfg(CONFIG_APPLE_SEP_XART_APFS)]
 mod xart_apfs;
 mod xart_guard;
 mod xart_store;
+
+#[cfg(not(CONFIG_APPLE_SEP_XART_APFS))]
+use sep_apfs::apfs_read_stub as apfs_read;
+#[cfg(not(CONFIG_APPLE_SEP_XART_APFS))]
+use sep_apfs::sensor_factory_stub as sensor_factory;
+pub(crate) use sep_apfs::{copy_record, read_factory_records, FactoryRecords, SensorRecord};
 
 use ready::Bringup as _;
 
@@ -471,68 +481,6 @@ const BRINGUP_ESTABLISHED: u32 = registration::ESTABLISHED;
 pub(crate) struct PatchLoaded(());
 
 pub(crate) struct ParametersApplied(());
-
-/// A per-device sensor record (the calibration or the signed root key): the
-/// packaged file, or this Mac's own factory record.
-pub(crate) enum SensorRecord {
-    Packaged(kernel::firmware::Firmware),
-    Factory(KVVec<u8>),
-}
-
-impl SensorRecord {
-    pub(crate) fn bytes(&self) -> &[u8] {
-        match self {
-            SensorRecord::Packaged(fw) => fw.data(),
-            SensorRecord::Factory(bytes) => bytes,
-        }
-    }
-}
-
-/// This Mac's factory sensor records, or why they cannot be used.
-type FactoryRecords = core::result::Result<sensor_factory::Records<KVVec<u8>>, apfs_read::Refusal>;
-
-/// The iBoot System Container's block device, opened read-only.
-struct FactoryDisk(shim::StoreFile);
-
-impl apfs_read::Media for FactoryDisk {
-    type Buf = KVVec<u8>;
-
-    fn size(&self) -> apfs_read::Read<u64> {
-        self.0.size().map_err(|_| apfs_read::Refusal::Io)
-    }
-
-    fn buffer(&self, len: usize) -> apfs_read::Read<KVVec<u8>> {
-        let mut buf = KVVec::new();
-        buf.resize(len, 0, GFP_KERNEL)
-            .map_err(|_| apfs_read::Refusal::NoMemory)?;
-        Ok(buf)
-    }
-
-    fn read(&self, offset: u64, buf: &mut [u8]) -> apfs_read::Read<()> {
-        self.0
-            .read_exact(offset, buf)
-            .map_err(|_| apfs_read::Refusal::Io)
-    }
-}
-
-/// A kernel-owned copy of one factory record, for a single sensor request.
-fn copy_record(bytes: &[u8]) -> apfs_read::Read<KVVec<u8>> {
-    let mut copy = KVVec::new();
-    copy.extend_from_slice(bytes, GFP_KERNEL)
-        .map_err(|_| apfs_read::Refusal::NoMemory)?;
-    Ok(copy)
-}
-
-/// Reads this Mac's factory sensor records from the container the xART
-/// store also uses, never writing to it. The container must hold this
-/// boot's volume group; `root_key` adds the signed root key.
-fn read_factory_records(root_key: bool) -> FactoryRecords {
-    let group = dt::preboot_uuid().ok_or(apfs_read::Refusal::Unbound)?;
-    let file = shim::StoreFile::open_internal_block(xart_store::OWNER_LABEL, false)
-        .map_err(|_| apfs_read::Refusal::Unavailable)?;
-    let sha256 = |bytes: &[u8]| image::sha256(bytes).map_err(|_| apfs_read::Refusal::NoMemory);
-    sensor_factory::read(&FactoryDisk(file), &group, root_key, &sha256)
-}
 
 struct EnrolMaterial {
     special: crate::sks::SpecialHandle,

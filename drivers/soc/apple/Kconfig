@@ -461,6 +461,22 @@ config APPLE_SEP
 
 	  Say Y here if you have an Apple silicon Mac.
 
+config APPLE_SEP_XART_APFS
+	bool "In-kernel APFS extent resolution for Apple SEP"
+	depends on APPLE_SEP
+	default y
+	help
+	  Locate the xART gigalocker (.gl) extent and factory Touch ID sensor
+	  records directly from the iBoot System Container using the driver's
+	  narrow, read-only APFS metadata parser.
+
+	  When disabled, in-kernel APFS parsing is omitted and opening the xART
+	  store fails closed with -EOPNOTSUPP. Because the driver has no
+	  external xART extent source yet, disabling this option causes
+	  apple_sep probe to fail (disabling Touch ID, hwrng, and trusted keys).
+
+	  Say Y here on Apple silicon Macs.
+
 config APPLE_SEP_KUNIT_TEST
 	bool "KUnit tests for the Apple SEP driver" if !KUNIT_ALL_TESTS
 	depends on APPLE_SEP && KUNIT
