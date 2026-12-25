@@ -5,9 +5,10 @@
  * reset, initializes the common PHY and applies the inactive DART's tunables.
  * Linux owns port training and the three function-specific DMA streams.
  *
- * Boards override &n1_control with their firmware-name (and optional
- * wakeup-source), and boards with port 2 extend &pcie with port2/phy2
- * resources, interrupts, iommu-map, bus-range and the port02 child node.
+ * Boards override &n1_control with their firmware-name and
+ * apple,centauri-platform-id (and optional wakeup-source), and boards with
+ * port 2 extend &pcie with port2/phy2 resources, interrupts, iommu-map,
+ * bus-range and the port02 child node.
  */
 #include <dt-bindings/gpio/gpio.h>
 

@@ -39,6 +39,9 @@
 #include "t8152-pcie-n1.dtsi"
 
 &n1_control {
-	firmware-name = "apple/centauri/j873g-ftab.bin";
+	/* The installer writes the second name. */
+	firmware-name = "apple/centauri/j873g-ftab.bin",
+			"apple/centauri/j873-ftab.bin";
+	apple,centauri-platform-id = <0x00248152>;
 	wakeup-source;
 };

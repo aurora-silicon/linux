@@ -230,6 +230,7 @@
 
 &n1_control {
 	firmware-name = "apple/centauri/j833ct-ftab.bin";
+	apple,centauri-platform-id = <0x00268152>;
 };
 
 /*

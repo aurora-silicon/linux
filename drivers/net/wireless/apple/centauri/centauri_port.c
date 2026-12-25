@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Preboot -> boot port cycle, transcribed from the J813 measured proxy
  * alpha_wifi_scan.py pcie_cycle/apple_teardown/apple_bringup sequence.
- * Apertures and the PERST pad come from the per-machine table in centauri.h; those were
- * verified from the live ADT. The J873 row reuses the J813 sequence with T8152 addresses and
+ * Apertures and the PERST pad come from the per-SoC table in centauri.h; those were
+ * verified from the live ADT. The T8152 row reuses the J813 sequence with T8152 addresses and
  * config +0x130 = 0x208: the reset table and the lane window bits equal the T8152 bring-up that
  * links port 0 in m1n1, but the cycle itself (link down, retrain with firmware running) has not
  * been run on a J873. This temporary board helper belongs in the host-controller driver.
@@ -43,6 +43,18 @@ static int warm_reset_parse(struct pci_dev *pdev, struct apple_smc_warm_reset *w
 	return apple_smc_warm_reset_parse(pci_device_to_OF_node(bridge), wr);
 }
 
+/* The SoC's port data, or NULL if the N1 at @pdev is not behind the port that it describes. */
+static const struct centauri_soc *port_soc(struct pci_dev *pdev)
+{
+	const struct centauri_soc *soc = centauri_soc();
+	struct pci_dev *bridge = pdev->bus->self;
+
+	if (!soc || !bridge || bridge->vendor != PCI_VENDOR_ID_APPLE ||
+	    PCI_SLOT(bridge->devfn) || (soc->bridge_id && bridge->device != soc->bridge_id))
+		return NULL;
+	return soc;
+}
+
 /*
  * The root port describes a warm reset, and centauri_port_cycle() can cycle this port: only
  * then does the driver restart a stopped N1, so a restart never tears the functions down on a
@@ -50,12 +62,9 @@ static int warm_reset_parse(struct pci_dev *pdev, struct apple_smc_warm_reset *w
  */
 bool centauri_warm_reset_described(struct pci_dev *pdev)
 {
-	const struct centauri_board *board = centauri_board();
-	struct pci_dev *bridge = pdev->bus->self;
 	struct apple_smc_warm_reset wr;
 
-	if (!board || !board->port || !bridge || bridge->vendor != PCI_VENDOR_ID_APPLE ||
-	    (board->bridge_id && bridge->device != board->bridge_id))
+	if (!port_soc(pdev))
 		return false;
 	if (warm_reset_parse(pdev, &wr))
 		return false;
@@ -98,7 +107,7 @@ int centauri_port_cycle(struct pci_dev *pdev, int *reset_ret)
 		{0x130, 0}, {0x140, 0x10}, {0x144, 0x00253770},
 		{0x21c, 0}, {0x834, 0}, {0x83c, 0},
 	};
-	const struct centauri_board *board = centauri_board();
+	const struct centauri_soc *soc = port_soc(pdev);
 	struct pci_dev *bridge = pdev->bus->self;
 	void __iomem *port, *phy, *pad;
 	u32 value, gpio, identity;
@@ -109,13 +118,12 @@ int centauri_port_cycle(struct pci_dev *pdev, int *reset_ret)
 	u32 rid2sid[16], msimap[256], msicfg = 0, msiaddr = 0, valid = 0;
 	bool saved = false;
 
-	if (!board || !board->port || !bridge || bridge->vendor != PCI_VENDOR_ID_APPLE ||
-	    (board->bridge_id && bridge->device != board->bridge_id))
+	if (!soc)
 		return -ENODEV;
-	tune[0][1] = board->tune_130;
-	port = ioremap(board->port, 0x4000);
-	phy = ioremap(board->phy, 0x1000);
-	pad = ioremap(board->pad, sizeof(u32));
+	tune[0][1] = soc->tune_130;
+	port = ioremap(soc->port, 0x4000);
+	phy = ioremap(soc->phy, 0x1000);
+	pad = ioremap(soc->pad, sizeof(u32));
 	if (!port || !phy || !pad) {
 		ret = -ENOMEM;
 		goto out;
@@ -131,7 +139,7 @@ int centauri_port_cycle(struct pci_dev *pdev, int *reset_ret)
 	ret = pci_save_state(pdev);
 	if (ret)
 		goto out;
-	if (board->keep_port_tables)
+	if (soc->keep_port_tables)
 		for (i = 0; i < ARRAY_SIZE(rid2sid); i++)
 			rid2sid[i] = readl(port + 0x3000 + 4 * i);
 	/* The reset below also clears an MSI controller's setup (pcie-apple, pcie-apple-msi). */
@@ -260,7 +268,7 @@ timed_out:
 	ret = -ETIMEDOUT;
 out:
 	if (saved) {
-		if (board->keep_port_tables)
+		if (soc->keep_port_tables)
 			for (i = 0; i < ARRAY_SIZE(rid2sid); i++) {
 				writel(rid2sid[i], port + 0x3000 + 4 * i);
 				valid += !!(rid2sid[i] & BIT(31));
