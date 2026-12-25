@@ -1776,7 +1776,12 @@ static void t6041_sleep_wake(void)
 		return;
 	s->returned = false;
 
-	apple_sleep_set_smc_woke_alone(t6041_smc_woke_alone(s));
+	/*
+	 * A wake for a USB-C event alone goes back to sleep at once. No M4 Max
+	 * has done that yet, so every wake is a full one there.
+	 */
+	if (!of_machine_is_compatible("apple,t6041"))
+		apple_sleep_set_smc_woke_alone(t6041_smc_woke_alone(s));
 
 	for (w = 0; w < WAKE_WORDS; w++) {
 		unsigned long bits = s->wake_status[w] & s->wake_armed[w];
