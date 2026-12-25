@@ -1380,6 +1380,29 @@ static int avd_hevc_alloc_work_buf(struct avd_dev *avd, struct avd_buf *buf,
 	return avd_buf_alloc(avd, buf, size);
 }
 
+/*
+ * Sizes of the scratch buffers that depend on the tile layout. tile_height is
+ * that of the tallest tile, in luma samples of whole CTBs.
+ *
+ * sw_left holds samples and grows with the bit depth. lf_left and az_above are
+ * taken to do the same, as lf_left does for VP9 and AV1 and az_above does for a
+ * picture without tiles. lf_left_info is the same at every depth, like
+ * lf_above_info.
+ */
+VISIBLE_IF_KUNIT void
+avd_hevc_tile_scratch_sizes(u32 width, u32 cols, u32 tile_height, u32 bit_depth,
+			    struct avd_hevc_tile_scratch *size)
+{
+	/* one block of 16 rows more than the tile has */
+	size->lf_left = (tile_height / 16 + 1) * 18 * bit_depth;
+	size->lf_left_info = (tile_height / 4) * 9;
+	/* not sure if its cols or rows */
+	size->az_above = DIV_ROUND_UP(width, 64) * 18 * bit_depth +
+			 (cols - 1) * 128;
+	size->sw_left = (tile_height / 4) * 27 * bit_depth;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_tile_scratch_sizes);
+
 static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
 {
 	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
@@ -1437,25 +1460,27 @@ static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
 		return ret;
 
 	if (pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) {
+		struct avd_hevc_tile_scratch size;
+
+		avd_hevc_tile_scratch_sizes(w, cols, max_row * max_cu_width,
+					    bit_depth, &size);
+
 		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_left,
-					      ((max_row * max_cu_width) / 4) * 36 +
-						      144 /* why? */);
+					      size.lf_left);
 		if (ret)
 			return ret;
 		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_left_info,
-					      ((max_row * max_cu_width) / 4) * 9);
+					      size.lf_left_info);
 		if (ret)
 			return ret;
 
 		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.az_above,
-					      /* not sure if its cols or rows */
-					      DIV_ROUND_UP(w, 64) * 144 +
-						      (cols - 1) * 128);
+					      size.az_above);
 		if (ret)
 			return ret;
 
 		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.sw_left,
-					      ((max_row * max_cu_width) / 4) * 216);
+					      size.sw_left);
 		if (ret)
 			return ret;
 	} else {
