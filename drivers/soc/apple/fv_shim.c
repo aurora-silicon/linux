@@ -492,10 +492,10 @@ static int call_new_sealed_volume_key(const struct sep_fv_ops *ops,
  *
  * Return: 0, or a negative errno with both records zeroed. Before the enclave
  * starts: -EROFS while its storage is read-only and always in the initramfs,
- * -EPERM unless xart_guard is 1, has its list and has refused nothing yet,
- * -ENOSPC when the storage is nearly full. -ECANCELED if the guard refused one
- * of the enclave's writes meanwhile; what it wrote before that stays. -EACCES
- * if the enclave itself refuses.
+ * -EPERM when an active xart_guard blocks creation (level 2, unloaded list, or
+ * a prior refusal), -ENOSPC when the storage is nearly full. -ECANCELED if an
+ * active xart_guard refused one of the enclave's writes meanwhile; what it
+ * wrote before that stays. -EACCES if the enclave itself refuses.
  */
 int apple_sep_fv_new_sealed_volume_key(const u8 binding[16], const u8 *secret,
 				       size_t secret_len, u8 *unlock_record,

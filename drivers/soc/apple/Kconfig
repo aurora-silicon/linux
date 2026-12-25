@@ -525,9 +525,9 @@ config APPLE_SEP_ANS_VOLUME
 	  and the kernel hands it to dm-inlinecrypt. Userspace drives this
 	  through /dev/apple-sep-ans; see tools/aurora-sep/luks.
 
-	  No Mac has shown yet that it opens such a key after a restart. If it
-	  does not, a volume is lost at the first one. Each key also leaves
-	  records in storage that the enclave shares with macOS.
+	  Verified across cold reboot on MacBook Neo (J700, T8140); other Mac
+	  models and suspend survival remain experimental. Each new key writes
+	  records into xART storage that the enclave shares with macOS.
 
 	  To compile this as a module, choose M here: the module will be
 	  called apple-sep-ans.

@@ -448,18 +448,20 @@ struct SealedKeyStore {
 /// The initrd phase is refused whatever the store says: with
 /// `keystore_only=2` and no guard the store is writable there, for user bags.
 ///
-/// On J700 NEW_KEK also rewrites a session record from before Linux, which
-/// macOS may use. Only the guard notices that, so there is no key without it.
-/// Nor is there one after a refusal: that write would fail as well, and each
-/// attempt leaves a record behind.
+/// With `xart_guard=0` (the default on M1 Macs and the MacBook Neo), the
+/// enclave's normal `NEW_KEK`/`NEW_VEK` writes (including the +71 B kind-4
+/// update observed on J700) go through in one step. When the opt-in
+/// `xart_guard` is active, refuse up front what it is known to reject:
+/// level 2 refuses the shared roots, an unloaded list refuses every new
+/// record, and a prior refusal means writes are already blocked.
 fn sealed_key_allowed(initrd: bool, store: Option<SealedKeyStore>) -> Result<()> {
     let store = store
         .filter(|store| store.writable && !initrd)
         .ok_or(EROFS)?;
-    // Level 2 refuses the shared roots; without its list the guard refuses
-    // every new record.
-    if store.guard != Some((1, true)) || store.refusals != 0 {
-        return Err(EPERM);
+    if let Some((level, list_loaded)) = store.guard {
+        if level >= 2 || !list_loaded || store.refusals != 0 {
+            return Err(EPERM);
+        }
     }
     if store.free_slots < SEALED_KEY_FREE_SLOTS {
         return Err(ENOSPC);
@@ -509,24 +511,26 @@ mod sealed_key_tests {
         assert_eq!(allowed(true, true, None, 100), Err(EROFS));
         assert_eq!(allowed(true, true, GUARDED, 100), Err(EROFS));
         assert_eq!(allowed(true, false, GUARDED, 100), Err(EROFS));
+        assert_eq!(allowed(false, true, None, 100), Ok(()));
         assert_eq!(allowed(false, true, GUARDED, 100), Ok(()));
     }
 
     #[test]
     fn a_store_that_takes_no_records_makes_no_key() {
         assert_eq!(sealed_key_allowed(false, None), Err(EROFS));
+        assert_eq!(allowed(false, false, None, 100), Err(EROFS));
         assert_eq!(allowed(false, false, GUARDED, 100), Err(EROFS));
         assert_eq!(allowed(false, true, Some((2, true)), 100), Err(EPERM));
         assert_eq!(allowed(false, true, Some((1, false)), 100), Err(EPERM));
     }
 
     #[test]
-    fn no_key_is_made_without_the_guard() {
-        assert_eq!(allowed(false, true, None, 100), Err(EPERM));
+    fn key_is_made_without_the_guard() {
+        assert_eq!(allowed(false, true, None, 100), Ok(()));
     }
 
     #[test]
-    fn no_key_is_made_after_a_refusal() {
+    fn no_key_is_made_after_a_guard_refusal() {
         let store = SealedKeyStore {
             writable: true,
             guard: GUARDED,
@@ -543,13 +547,17 @@ mod sealed_key_tests {
         assert_eq!(sealed_key_answer::<()>(Err(EACCES), 0, 1), Err(ECANCELED));
         // The enclave went on without its write: still no key.
         assert_eq!(sealed_key_answer(Ok(1), 0, 1), Err(ECANCELED));
+        // A refusal between NEW_KEK and NEW_VEK is caught against the baseline.
+        assert_eq!(sealed_key_answer(Ok(1), 0, 2), Err(ECANCELED));
     }
 
     #[test]
     fn a_nearly_full_store_makes_no_key() {
-        assert_eq!(allowed(false, true, GUARDED, SEALED_KEY_FREE_SLOTS), Ok(()));
-        for free in 0..SEALED_KEY_FREE_SLOTS {
-            assert_eq!(allowed(false, true, GUARDED, free), Err(ENOSPC));
+        for guard in [None, GUARDED] {
+            assert_eq!(allowed(false, true, guard, SEALED_KEY_FREE_SLOTS), Ok(()));
+            for free in 0..SEALED_KEY_FREE_SLOTS {
+                assert_eq!(allowed(false, true, guard, free), Err(ENOSPC));
+            }
         }
     }
 }
@@ -1143,32 +1151,48 @@ impl SepData {
         })
     }
 
+    fn guard_refusals(&self) -> usize {
+        self.with_store(|store| store.guard_refusals()).unwrap_or(0)
+    }
+
     fn unwrap_vek(&self, secret: &[u8], kek: &[u8], vek: &[u8]) -> Result<VolumeKey> {
         self.fv_ready()?;
-        let out = self
-            .sks_send(self.sks_req_unwrap_vek(secret, kek, vek))
-            .ok_or(EIO)?;
-        if out.reply.status != 0 {
-            let status: i32 = out.reply.status.into();
-            dev_err_ratelimited!(self.dev, "fv: UNWRAP_VEK failed with status {}\n", status);
-            return Err(EACCES);
-        }
-        let body = self
-            .sks_report_response(crate::sks::SKS_UNWRAP_VEK_NAME, &out)
-            .ok_or(EMSGSIZE)?;
-        let mut fields = proto::FieldCursor::new(body);
-        if fields.i32() != Some(FV_UNWRAP_VERSION as i32) {
-            return Err(EMSGSIZE);
-        }
-        let key = fields.blob().ok_or(EMSGSIZE)?;
-        let flags = fields.i32().ok_or(EMSGSIZE)?;
-        if key.len() != OPAQUE_KEY_LEN || flags & VOLUME_KEY_FLAG == 0 {
-            return Err(EMSGSIZE);
-        }
+        let before = self.guard_refusals();
+        let answer = (|| {
+            let out = self
+                .sks_send(self.sks_req_unwrap_vek(secret, kek, vek))
+                .ok_or(EIO)?;
+            if out.reply.status != 0 {
+                let status: i32 = out.reply.status.into();
+                dev_err_ratelimited!(self.dev, "fv: UNWRAP_VEK failed with status {}\n", status);
+                return Err(EACCES);
+            }
+            let body = self
+                .sks_report_response(crate::sks::SKS_UNWRAP_VEK_NAME, &out)
+                .ok_or(EMSGSIZE)?;
+            let mut fields = proto::FieldCursor::new(body);
+            if fields.i32() != Some(FV_UNWRAP_VERSION as i32) {
+                return Err(EMSGSIZE);
+            }
+            let key = fields.blob().ok_or(EMSGSIZE)?;
+            let flags = fields.i32().ok_or(EMSGSIZE)?;
+            if key.len() != OPAQUE_KEY_LEN || flags & VOLUME_KEY_FLAG == 0 {
+                return Err(EMSGSIZE);
+            }
 
-        let mut opaque = [0; OPAQUE_KEY_LEN];
-        opaque.copy_from_slice(key);
-        Ok(VolumeKey { opaque })
+            let mut opaque = [0; OPAQUE_KEY_LEN];
+            opaque.copy_from_slice(key);
+            Ok(VolumeKey { opaque })
+        })();
+        sealed_key_answer(answer, before, self.guard_refusals()).inspect_err(|e| {
+            if *e == ECANCELED {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "fv: unwrap failed: the xART guard refused a write that {} needs\n",
+                    crate::sks::SKS_UNWRAP_VEK_NAME
+                );
+            }
+        })
     }
 
     fn sks_req_new_kek(&self, secret: &[u8], binding: &[u8; 16]) -> Result<SksRequest> {
@@ -1381,8 +1405,8 @@ impl SepData {
     /// This is the pair the Touch ID re-arm makes, with the caller's binding.
     /// Unlike [`Self::new_volume_key`] it is not registered with
     /// `SET_PROTECTION`, which has only been seen for a key without a secret.
-    /// Whether the pair still opens after a restart is not known yet:
-    /// `aurora-sep-luks probe` finds out.
+    /// On MacBook Neo (J700, T8140), the pair has been verified to unwrap
+    /// across a real cold reboot with zero xART writes.
     pub(crate) fn new_sealed_volume_key(
         &self,
         secret: &[u8],
@@ -1395,32 +1419,42 @@ impl SepData {
             refusals: store.guard_refusals(),
             free_slots: store.free_slots(),
         });
+        let baseline = store.as_ref().map_or(0, |store| store.refusals);
         sealed_key_allowed(self.keystore_only.load(Relaxed), store)?;
         let kek = self.sealed_key_exchange(
             crate::sks::SKS_NEW_KEK_NAME,
             self.sks_req_new_kek(secret, binding),
+            baseline,
         )?;
         let vek = self.sealed_key_exchange(
             crate::sks::SKS_NEW_VEK_NAME,
             self.sks_req_new_vek(secret, &kek, binding),
+            baseline,
         )?;
-        Ok((kek, vek))
+        sealed_key_answer(Ok((kek, vek)), baseline, self.guard_refusals()).inspect_err(|e| {
+            if *e == ECANCELED {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "fv: no key: the xART guard refused a write during sealed key creation\n"
+                );
+            }
+        })
     }
 
-    /// Sends `req` and returns the record in its answer. ECANCELED means the
-    /// xART guard refused a write meanwhile, whatever the enclave answered.
+    /// Sends `req` and returns the record in its answer. ECANCELED means an
+    /// active xART guard refused a write since `baseline`, whatever the
+    /// enclave answered.
     fn sealed_key_exchange(
         &self,
         name: &'static CStr,
         req: Result<SksRequest>,
+        baseline: usize,
     ) -> Result<KVec<u8>> {
-        let refusals = || self.with_store(|store| store.guard_refusals()).unwrap_or(0);
-        let before = refusals();
         let answer = self
             .sks_send(req)
             .ok_or(EIO)
             .and_then(|out| self.fv_record_from_reply(name, out));
-        sealed_key_answer(answer, before, refusals()).inspect_err(|e| {
+        sealed_key_answer(answer, baseline, self.guard_refusals()).inspect_err(|e| {
             if *e == ECANCELED {
                 dev_err_ratelimited!(
                     self.dev,
