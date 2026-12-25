@@ -365,6 +365,51 @@ static void dcp_s2r_t8122_park(struct kunit *test)
 			NOTIFY_DONE);
 }
 
+/* A second lost wake must still leave a route through the next deep suspend. */
+static void dcp_s2r_t8122_repeated_park(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_t8122(test);
+	struct apple_dcp *dcp = ctx->dcp;
+	unsigned int i;
+	int ret;
+
+	mutex_init(&dcp->iomfb.lock);
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_s2r_test_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_put_darts);
+
+	for (i = 0; i < 2; i++) {
+		ctx->nops = 0;
+		ctx->restore_failures = 2;
+		ret = dcp_s2r_ext_start(dcp, false);
+		KUNIT_ASSERT_EQ(test, ret, -EIO);
+		KUNIT_EXPECT_EQ(test, ctx->nops, 9U);
+		dcp_s2r_restart_done(dcp, ret);
+		KUNIT_ASSERT_TRUE(test, dcp->s2r_dart_parked);
+		KUNIT_ASSERT_TRUE(test, dcp->s2r_fw_down);
+		KUNIT_ASSERT_TRUE(test, dcp->crashed);
+		KUNIT_EXPECT_PTR_EQ(test, dcp->s2r_disp_dart, NULL);
+		KUNIT_EXPECT_PTR_EQ(test, dcp->s2r_dcp_dart, NULL);
+		ret = dcp_s2r_pm_notify(&dcp->s2r_pm_nb, PM_SUSPEND_PREPARE, NULL);
+		KUNIT_ASSERT_EQ(test, ret, NOTIFY_DONE);
+		KUNIT_ASSERT_EQ(test, dcp_s2r_ext_suspend(dcp), 0);
+		KUNIT_EXPECT_EQ(test, ctx->drained, 6U * (i + 1));
+		KUNIT_EXPECT_TRUE(test, dcp->s2r_stopped);
+		/* The resume callback clears this before calling the restart path. */
+		dcp->s2r_stopped = false;
+	}
+
+	ctx->nops = 0;
+	ret = dcp_s2r_ext_start(dcp, false);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_S2R_TEST_EXT_RTKIT_SLEEP);
+	dcp_s2r_restart_done(dcp, ret);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_dart_parked);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_FALSE(test, dcp->crashed);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 3U);
+}
+
 static void dcp_s2r_t8122_failed_drain(struct kunit *test)
 {
 	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_t8122(test);
@@ -1649,6 +1694,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_missing_dcp_dart),
 	KUNIT_CASE(dcp_s2r_t8122_retry),
 	KUNIT_CASE(dcp_s2r_t8122_park),
+	KUNIT_CASE(dcp_s2r_t8122_repeated_park),
 	KUNIT_CASE(dcp_s2r_t8122_failed_drain),
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
