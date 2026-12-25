@@ -3,12 +3,12 @@
 LUKS2 volumes that the Mac's storage controller (ANS) encrypts inline, with a
 key that never leaves the Secure Enclave.
 
-**Experimental: not yet tried on a Mac.** What is proven, and what the first Mac
-has to show, is under [Hardware status](#hardware-status). If a Mac does not open
-its key again after a restart, a volume is lost at the first one. So `format`
-needs `--experimental` until one has, and the kernel driver,
-`CONFIG_APPLE_SEP_ANS_VOLUME`, is off unless a configuration asks for it. Use
-disposable partitions only.
+**Experimental: verified across cold reboot on MacBook Neo (J700, T8140).**
+What is proven, and what remains untested on other Mac models, is under
+[Hardware status](#hardware-status). `format` still requires `--experimental`,
+and the kernel driver (`CONFIG_APPLE_SEP_ANS_VOLUME`) stays off in default
+distribution configs until suspend survival and additional Mac models are
+validated. Use disposable partitions and keep off-device backups.
 
 ## How it works
 
@@ -76,17 +76,18 @@ Know before use:
   key, make a new volume. Changing a passphrase does not change the secret.
 - As with every XTS volume, the data is encrypted but not authenticated.
 - Each new key makes the enclave write records to its xART storage, which macOS
-  shares. How to remove them is not known. On the one Mac where it was watched, a
-  MacBook Neo, it also wants to change a record from before Linux, and
-  `apple_sep.xart_guard=1` refuses that: **no key can be made there for now**. See
+  shares. How to remove them is not known. On MacBook Neo (J700), `NEW_KEK`
+  writes the shared roots, a new kind-3 record, and appends 71 bytes to one
+  kind-4 policy record, while `NEW_VEK` touches zero pre-Linux records and
+  post-cold-reboot `UNWRAP_VEK` performs zero xART writes. With `xart_guard=0`
+  (the default on M1 Macs and MacBook Neo), key creation runs in one step. See
   [Making a volume key](../XART-SAFETY.md#making-a-volume-key-rewrites-a-pre-linux-record-2026-12).
 - The kernel refuses to make a key, before the enclave starts:
-  - in the initramfs, always, also with `apple_sep.keystore_only=2` and no guard;
-  - unless `xart_guard` is 1 and could load its list. On the M1 Macs and the
-    MacBook Neo the guard is off by default, and the enclave would change that
-    record without anyone noticing;
-  - after the guard has refused anything since the start;
-  - with fewer than 16 free slots left in the storage.
+  - while xART storage is read-only, and always in the initramfs (even with
+    `apple_sep.keystore_only=2` and no guard);
+  - with fewer than 16 free slots left in the storage;
+  - when an opt-in or platform-enabled `xart_guard` is active at level 2, could
+    not load its list, or has already refused a write since boot.
 
   `format` asks for the key when everything else that can fail has been tried.
 
@@ -94,8 +95,8 @@ Know before use:
 
 | The tool says | What happened |
 | --- | --- |
-| not allowed; needs root, and xart_guard=1 that has refused nothing yet | The kernel did not ask the enclave. Nothing was written. |
-| xart_guard, not the Secure Enclave, refused | The enclave began, then wanted to change a record that this Linux did not make. The kernel log names it: "refused to rewrite kind-4 record". `xart_guard_refusals` and `xarm_failures` in the driver's `diag` directory count it. The record is unchanged, but what the enclave wrote before stays, and each further attempt adds to it. |
+| not allowed; needs root, and xart_guard must not block writes | The kernel did not ask the enclave. Nothing was written. (Usually non-root, `xart_guard=2`, an unloaded guard list, or a prior guard refusal.) |
+| xart_guard, not the Secure Enclave, refused | An active `xart_guard=1` stopped the enclave from updating a pre-Linux kind-4 record. The kernel log names it: "refused to rewrite kind-4 record". `xart_guard_refusals` and `xarm_failures` in the driver's `diag` directory count it. The record is unchanged, but what the enclave wrote before stays, and each further attempt under `xart_guard=1` adds to it. |
 | the Secure Enclave refused; see the kernel log | The enclave answered with an error, and the guard refused nothing. |
 
 "Made on another Mac, or before a restore?" is only about opening a key that
@@ -150,25 +151,25 @@ The enclave operations are the driver's existing ones: `NEW_KEK` (0x42) and
 
 | | Seen on a Mac | Not seen yet |
 | --- | --- | --- |
-| Make a pair from a secret, and open it | MacBook Neo (J700), once, in one boot, without `xart_guard` | with `xart_guard=1`; any other Mac |
-| 64-byte wrapped key used for disk I/O | yes, reading FileVault volumes with their own keys | with a key of such a pair |
-| Open the pair after a restart | no | **all**; a volume is lost at the first restart if this fails |
-| Refuse a wrong secret, a changed record | no | all |
-| What the enclave writes to its xART storage | MacBook Neo (J700), for `NEW_KEK`: both shared roots, a new record, and a record from before Linux, which `xart_guard=1` refused | for `NEW_VEK` and for opening |
+| Make a pair from a secret, and open it | MacBook Neo (J700), one step with default `xart_guard=0` | any other Mac |
+| 64-byte wrapped key used for disk I/O | MacBook Neo (J700) with sealed LUKS2 + Btrfs + `dm-inlinecrypt` (and FileVault volumes) | any other Mac |
+| Open the pair after a restart | MacBook Neo (J700), real cold reboot with recovery key and 0 xART writes | any other Mac |
+| Refuse a wrong secret, a changed record | MacBook Neo (J700) wrong-passphrase LUKS2 refusal and kernel HMAC check | enclave-side altered-record probe on other Macs |
+| What the enclave writes to its xART storage | MacBook Neo (J700): `NEW_KEK` writes shared roots, one new kind-3 record, and +71 B to one kind-4 record; `NEW_VEK` writes only shared roots and a new kind-3 record (0 pre-Linux records touched); cold-reboot `UNWRAP_VEK` performs 0 xART writes (2 read-only reads, 100% CRC valid) | any other Mac |
 | Mapping survives suspend | no | all |
 
 ## Trying the enclave
 
-`probe` answers the questions about the enclave without touching a disk. But the
-enclave is the Mac's only one, and macOS needs it. These steps are for the
-MacBook Neo (J700), which goes first.
+`probe` answers the questions about the enclave without touching a disk. On
+MacBook Neo (J700), one-step creation, real ANS I/O, and cold-reboot unlock have
+already been verified under the default `xart_guard=0`. The guarded procedure
+below is an **opt-in forensic trace** for qualifying a new or untested Mac model
+before allowing the enclave's writes there.
 
-**On the Neo they end at step 5 for now.** The first `probe create` there was
-refused by the guard, as described in
-[Making a volume key](../XART-SAFETY.md#making-a-volume-key-rewrites-a-pre-linux-record-2026-12).
-Expect the same each time, so do not repeat it before it is decided whether the
-enclave may change that record. The steps are right as they are for another
-Mac.
+See [Making a volume key](../XART-SAFETY.md#making-a-volume-key-rewrites-a-pre-linux-record-2026-12)
+for the verified J700 xART trace. Under opt-in `apple_sep.xart_guard=1`, step 5
+will intentionally refuse `NEW_KEK`'s `+71 B` kind-4 record update so you can
+inspect the exact record and diff before deciding to proceed.
 
 Before anything else:
 
@@ -235,13 +236,16 @@ write the copy of the gigalocker back; the enclave may not accept an old one.
    list $isc > 5-after
    dmesg | grep -E 'xarm|xART' > 5-dmesg
    diff 5-before 5-after
-   aurora-sep-luks probe check key
    ```
 
    Each record is a line: slot, kind, length, revision, checksum good. New ones
    may appear, and the two shared roots, kinds 1 and 2, may move to another slot
-   with a new revision. If a line of kind 3 or 4 is gone, that is another
-   system's record: stop before the `check`.
+   with a new revision. If an unexpected line of kind 3 or 4 is gone, stop
+   before running `check`:
+
+   ```sh
+   aurora-sep-luks probe check key
+   ```
 
    `FAIL create` with "xart_guard, not the Secure Enclave, refused" means the
    guard did its work. `5-after` then has the new roots and perhaps a new record

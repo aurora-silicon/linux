@@ -52,7 +52,7 @@ static const char usage_text[] =
 "usage: aurora-sep-luks COMMAND\n"
 "\n"
 "  format DEVICE            make a volume; destroys what the partition DEVICE holds\n"
-"      --experimental       needed until a Mac has reopened a volume after a restart\n"
+"      --experimental       acknowledge experimental status (verified on MacBook Neo)\n"
 "      --key-file FILE      take the passphrase from FILE, or - for stdin\n"
 "      --wipe               overwrite another file system or volume\n"
 "      --yes                do not ask for confirmation\n"
@@ -118,6 +118,8 @@ static const char *why(int error)
 		return "not allowed; needs root";
 	case -ENOSPC:
 		return "the Secure Enclave's storage, which macOS shares, is nearly full";
+	case -ECANCELED:
+		return "xart_guard, not the Secure Enclave, refused a storage write";
 	case -ENOTTY:
 		return "the kernel's apple-sep-ans is too old";
 	default:
@@ -132,7 +134,7 @@ static const char *why_no_key(int error)
 	case -EKEYREJECTED:
 		return "the Secure Enclave refused; see the kernel log";
 	case -EPERM:
-		return "not allowed; needs root, and xart_guard=1 that has refused nothing yet";
+		return "not allowed; needs root, and xart_guard must not block writes";
 	case -ECANCELED:
 		return "xart_guard, not the Secure Enclave, refused; do not try again (README.md)";
 	default:
@@ -686,8 +688,8 @@ static int cmd_format(const struct format_options *options)
 	}
 	if (!may_overwrite(options->device, fd, &disk, options->wipe) || check_driver())
 		goto out;
-	fputs("Experimental: no Mac has shown yet that it opens such a volume after a restart.\n"
-	      "If this one does not, everything on the volume is lost at the first restart.\n"
+	fputs("Experimental: cold-reboot unlock is verified on MacBook Neo (J700),\n"
+	      "while other Mac models and suspend survival remain untested.\n"
 	      "And only this Mac can open it. Keep a backup of its data elsewhere.\n"
 	      "Its key takes room for good in storage that macOS needs, too.\n", stderr);
 	if (!options->yes && !confirm(options->device)) {
@@ -1147,7 +1149,7 @@ static int main_format(int argc, char **argv)
 		return EXIT_USAGE;
 	}
 	if (!options.experimental) {
-		complain("format needs --experimental: a restart may lose the volume for good");
+		complain("format needs --experimental: only J700 is verified across reboot");
 		return EXIT_USAGE;
 	}
 	options.device = argv[optind];
