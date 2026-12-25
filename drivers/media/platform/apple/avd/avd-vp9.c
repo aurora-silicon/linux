@@ -21,6 +21,7 @@
 #include <media/videobuf2-dma-contig.h>
 
 #include "avd.h"
+#include "avd-apple-t6040.h"
 #include "avd-inst.h"
 
 #define VP9_Q_IDX(v)	FIELD_PREP(GENMASK(31, 15), v)
@@ -1058,16 +1059,12 @@ static struct avd_vp9_bank *avd_vp9_find_free_bank(struct avd_vp9_ctx *vp9_ctx)
 	return NULL;
 }
 
-static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
+static int avd_vp9_validate_run(struct avd_ctx *ctx, struct avd_vp9_run *run)
 {
 	struct v4l2_ctrl *ctrl, *hdr;
 	const struct v4l2_ctrl_vp9_frame *dec_params;
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
 	int ret;
-
-	avd_run_preamble(ctx, &run->base);
-	if (run->base.setup_err)
-		return run->base.setup_err;
 
 	hdr = v4l2_ctrl_find(&ctx->ctrl_hdl,
 			     V4L2_CID_STATELESS_VP9_COMPRESSED_HDR);
@@ -1112,6 +1109,15 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 		return -EBUSY;
 
 	return 0;
+}
+
+static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
+{
+	avd_run_preamble(ctx, &run->base);
+	if (run->base.setup_err)
+		return run->base.setup_err;
+
+	return avd_vp9_validate_run(ctx, run);
 }
 
 /*
@@ -1595,6 +1601,231 @@ static void avd_vp9_submit(struct avd_ctx *ctx)
 			       AVD_OP_EXEC_FIFO_MASK(avd->variant->fifo_slots),
 		       avd->ctrl + avd->variant->submit_offset);
 }
+
+static int avd_vp9_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
+{
+	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
+	struct avd_vp9_run run = {};
+	const struct v4l2_ctrl_vp9_compressed_hdr *prob_updates;
+	const struct v4l2_ctrl_vp9_frame *frame;
+	struct avd_decoded_buffer *dst, *ref_buf[3];
+	const u8 *src_data;
+	u8 *fp, *dim, *hdr, *bufs;
+	u32 num_cols, num_rows, num_tiles, sb_cols, sb_rows;
+	u32 bytesperline, payload, offset, tile_size, dims;
+	bool intra_only;
+	unsigned int i, row, col, tile_idx = 0;
+	int ret;
+
+	if (!f->fp || !f->fp->cpu || f->fp->size < AVD_T6040_VP9_END)
+		return -EOPNOTSUPP;
+
+	avd_frame_run_init(ctx, f, &run.base);
+	if (run.base.setup_err)
+		return run.base.setup_err;
+
+	ret = avd_vp9_validate_run(ctx, &run);
+	if (ret)
+		return ret;
+
+	frame = run.decode_params;
+	prob_updates = run.prob_updates;
+	num_cols = 1U << frame->tile_cols_log2;
+	num_rows = 1U << frame->tile_rows_log2;
+	num_tiles = num_cols * num_rows;
+	if (num_tiles > AVD_T6040_VP9_MAX_TILES)
+		return -EINVAL;
+
+	avd_vp9_prepare_state(ctx, &run);
+	init_probs(ctx, &run);
+
+	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
+	update_dec_buf_info(dst, frame);
+	update_ctx_cur_info(vp9_ctx, dst, frame);
+
+	fp = f->fp->cpu;
+	memset(fp, 0, AVD_T6040_VP9_WORKS_OFF +
+	       num_tiles * AVD_T6040_VP9_WORK_STRIDE);
+
+	avd_t6040_put_le32(fp, AVD_T6040_FP_CODEC, AVD_T6040_CODEC_VP9);
+	avd_t6040_put_le32(fp, AVD_T6040_FP_FRAME_NUM, f->frame_num);
+	avd_t6040_put_le16(fp, AVD_T6040_VP9_NUM_WORKS, num_tiles);
+	avd_t6040_put_le32(fp, AVD_T6040_VP9_WORK_OFF, AVD_T6040_VP9_WORKS_OFF);
+
+	dims = AVD_HDR_HEIGHT(frame->frame_height_minus_1) |
+	       AVD_HDR_WIDTH(frame->frame_width_minus_1);
+	intra_only = !!(frame->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
+					V4L2_VP9_FRAME_FLAG_INTRA_ONLY));
+
+	dim = fp + AVD_T6040_VP9_DIM_OFF;
+	avd_t6040_put_le32(dim, 0x00, dims);
+	avd_t6040_put_le32(dim, 0x04,
+			   AVD_HDR_COMMON_CHROMA_FORMAT(1) |
+			   AVD_HDR_COMMON_BIT_DEPTH_C(frame->profile) |
+			   AVD_HDR_COMMON_BIT_DEPTH_L(frame->bit_depth - 8) |
+			   AVD_HDR_COMMON_LUMA_CBS(3) |
+			   AVD_HDR_COMMON_LUMA_TBS(min(prob_updates->tx_mode, 3)) |
+			   AVD_HDR_COMMON_FLAG0(prob_updates->tx_mode &
+						V4L2_VP9_TX_MODE_SELECT));
+
+	hdr = fp + AVD_T6040_VP9_HDR_OFF;
+	avd_t6040_put_le32(hdr, 0x00,
+			   AVD_OP_HDR | AVD_OP_HDR_FLAG_DECOMP(ctx->decomp) |
+			   AVD_OP_HDR_FLAG_INTRA(intra_only) |
+			   AVD_OP_HDR_CONST | AVD_OP_HDR_FLAG_PIPE_STATE(1));
+	avd_t6040_put_le32(hdr, 0x04, AVD_HDR_CODEC_MODE(AVD_CODEC_VP9));
+	avd_t6040_put_le32(hdr, 0x08, dims);
+	avd_t6040_put_le32(hdr, 0x10, make_flags1(ctx, &run));
+	avd_t6040_put_le32(hdr, 0x14,
+			   VP9_LF_SHARPNESS(frame->lf.sharpness) |
+			   (frame->lf.flags & V4L2_VP9_LOOP_FILTER_FLAG_DELTA_ENABLED ?
+			    VP9_LF_REF0(frame->lf.ref_deltas[0]) |
+			    VP9_LF_REF1(frame->lf.ref_deltas[1]) |
+			    VP9_LF_REF2(frame->lf.ref_deltas[2]) |
+			    VP9_LF_REF3(frame->lf.ref_deltas[3]) : 0));
+	avd_t6040_put_le32(hdr, 0x18,
+			   VP9_LF_LV(frame->lf.level) |
+			   (frame->lf.flags & V4L2_VP9_LOOP_FILTER_FLAG_DELTA_ENABLED ?
+			    VP9_LF_MODE0(frame->lf.mode_deltas[0]) |
+			    VP9_LF_MODE1(frame->lf.mode_deltas[1]) : 0));
+	avd_t6040_put_le32(hdr, 0x1c,
+			   VP9_Q_IDX(frame->quant.base_q_idx) |
+			   VP9_Q_DC_Y(frame->quant.delta_q_y_dc) |
+			   VP9_Q_DC_UV(frame->quant.delta_q_uv_dc) |
+			   VP9_Q_AC_UV(frame->quant.delta_q_uv_ac));
+	for (i = 0; i < 8; i++)
+		avd_t6040_put_le32(hdr, 0x20 + i * 4,
+				   seg_features(ctx, &run, i));
+	avd_t6040_put_le32(hdr, 0x64, dims);
+	avd_t6040_put_le32(hdr, 0x68, AVD_HDR_FEAT_VP9);
+
+	bufs = fp + AVD_T6040_VP9_BUFS_OFF;
+	for (i = 0; i < AVD_T6040_FIFO_SLOTS; i++)
+		avd_t6040_put_iova_split(bufs, i * 4, 0x110 + i * 4,
+					 vp9_ctx->b->bufs.inst.addr);
+
+	avd_t6040_put_iova_split(bufs, 0x78, 0x14c, vp9_ctx->b->bufs.counts.addr);
+	avd_t6040_put_iova_split(bufs, 0x7c, 0x150, vp9_ctx->b->bufs.pipe_state.addr);
+	avd_t6040_put_iova_split(bufs, 0x80, 0x154, vp9_ctx->b->bufs.ip_above.addr);
+	avd_t6040_put_iova_split(bufs, 0x84, 0x158, vp9_ctx->b->bufs.lf_above.addr);
+	avd_t6040_put_iova_split(bufs, 0x8c, 0x160, vp9_ctx->b->bufs.lf_left.addr);
+	avd_t6040_put_iova_split(bufs, 0x90, 0x164, vp9_ctx->b->bufs.lf_left_info.addr);
+	avd_t6040_put_iova_split(bufs, 0x98, 0x16c, vp9_ctx->b->bufs.az_left.addr);
+	avd_t6040_put_iova_split(bufs, 0x9c, 0x170, vp9_ctx->b->bufs.probs.addr);
+	avd_t6040_put_iova_split(bufs, 0xa0, 0x174, vp9_ctx->seg_buf[vp9_ctx->seg_cur].addr);
+	avd_t6040_put_iova_split(bufs, 0xa4, 0x178, vp9_ctx->seg_buf[vp9_ctx->seg_cur].addr);
+	avd_t6040_put_iova_split(bufs, 0xa8, 0x17c, vp9_ctx->b->bufs.color.addr);
+	avd_t6040_put_iova_split(bufs, 0xac, 0x180,
+				 avd_vp9_uses_prev_mv(frame, &vp9_ctx->last) ?
+				 vp9_ctx->last.color : vp9_ctx->b->bufs.color.addr);
+	avd_t6040_put_iova_split(bufs, 0xb0, 0x184, vp9_ctx->b->bufs.above_info.addr);
+
+	for (i = 0; i < 4; i++)
+		avd_t6040_put_iova_split(bufs, 0xb4 + i * 4, 0x188 + i * 4,
+					 run.base.comp_out + ctx->comp.offsets[i]);
+
+	bytesperline = ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+	avd_t6040_put_iova_split(bufs, 0x100, 0x1c8, run.base.y_out);
+	avd_t6040_put_iova_split(bufs, 0x104, 0x1cc, run.base.uv_out);
+	avd_t6040_put_le32(bufs, 0x108, bytesperline);
+	avd_t6040_put_le32(bufs, 0x10c, bytesperline);
+
+	if (!intra_only) {
+		ref_buf[0] = avd_get_ref_buf(ctx, &dst->base.vb, frame->last_frame_ts);
+		ref_buf[1] = avd_get_ref_buf(ctx, &dst->base.vb, frame->golden_frame_ts);
+		ref_buf[2] = avd_get_ref_buf(ctx, &dst->base.vb, frame->alt_frame_ts);
+
+		for (i = 0; i < 3; i++) {
+			struct vb2_buffer *ref_vb = &ref_buf[i]->base.vb.vb2_buf;
+			dma_addr_t addr = vb2_dma_contig_plane_dma_addr(ref_vb, 0) +
+					  ref_buf[i]->comp.start_offset;
+			u32 xscale = (ref_buf[i]->vp9.width << VP9_REF_SCALE_SHIFT) /
+				     dst->vp9.width;
+			u32 yscale = (ref_buf[i]->vp9.height << VP9_REF_SCALE_SHIFT) /
+				     dst->vp9.height;
+
+			avd_t6040_put_le32(hdr, 0x6c + i * 4, AVD_REF_FLAG_CONST);
+			avd_t6040_put_le32(hdr, 0x40 + i * 4,
+					   AVD_HDR_HEIGHT(ref_buf[i]->vp9.height - 1) |
+					   AVD_HDR_WIDTH(ref_buf[i]->vp9.width - 1));
+			avd_t6040_put_le32(hdr, 0x4c + i * 4,
+					   AVD_HDR_HEIGHT(yscale) |
+					   AVD_HDR_WIDTH(xscale));
+			avd_t6040_put_iova_split(bufs, 0xd0 + i * 4, 0x198 + i * 4,
+						 addr + ref_buf[i]->comp.offsets[0]);
+			avd_t6040_put_iova_split(bufs, 0xdc + i * 4, 0x1a4 + i * 4,
+						 addr + ref_buf[i]->comp.offsets[1]);
+			avd_t6040_put_iova_split(bufs, 0xe8 + i * 4, 0x1b0 + i * 4,
+						 addr + ref_buf[i]->comp.offsets[2]);
+			avd_t6040_put_iova_split(bufs, 0xf4 + i * 4, 0x1bc + i * 4,
+						 addr + ref_buf[i]->comp.offsets[3]);
+		}
+	}
+
+	avd_t6040_put_le16(fp, AVD_T6040_VP9_TILE_INFO_OFF, num_cols);
+	avd_t6040_put_le16(fp, AVD_T6040_VP9_TILE_INFO_OFF + 2, num_rows);
+
+	src_data = vb2_plane_vaddr(&f->src->vb2_buf, 0);
+	payload = vb2_get_plane_payload(&f->src->vb2_buf, 0);
+	offset = frame->uncompressed_header_size + frame->compressed_header_size;
+	sb_cols = (((frame->frame_width_minus_1 + 8) >> 3) + 7) >> 3;
+	sb_rows = (((frame->frame_height_minus_1 + 8) >> 3) + 7) >> 3;
+
+	for (row = 0; row < num_rows; row++) {
+		for (col = 0; col < num_cols; col++) {
+			u8 *w = fp + AVD_T6040_VP9_WORKS_OFF +
+				tile_idx * AVD_T6040_VP9_WORK_STRIDE;
+			dma_addr_t coded;
+
+			ret = avd_vp9_next_tile(src_data, payload,
+						row == num_rows - 1 &&
+						col == num_cols - 1,
+						&offset, &tile_size);
+			if (ret)
+				return ret;
+
+			coded = run.base.coded_in + offset;
+			avd_t6040_put_le16(w, 0x04, tile_idx);
+			avd_t6040_put_le16(w, 0x0a, tile_idx);
+			avd_t6040_put_le16(w, 0x0c, 0x0004);
+			avd_t6040_put_le16(w, 0x12, avd_t6040_hi10(coded));
+			avd_t6040_put_le32(w, 0x14, (u32)coded);
+			avd_t6040_put_le32(w, 0x18, tile_size);
+			avd_t6040_put_le16(w, 0x1c, (col * sb_cols) / num_cols);
+			avd_t6040_put_le16(w, 0x1e, (row * sb_rows) / num_rows);
+			avd_t6040_put_le16(w, 0x20,
+					   ((col + 1) * sb_cols) / num_cols - 1);
+			avd_t6040_put_le16(w, 0x22,
+					   ((row + 1) * sb_rows) / num_rows - 1);
+
+			offset += tile_size;
+			tile_idx++;
+		}
+	}
+
+	f->dep = AVD_DEP_PREV_DONE;
+	return 0;
+}
+
+static int avd_vp9_frame_pack_cmd(struct avd_ctx *ctx, struct avd_frame *f)
+{
+	u32 work_seq = (f->cmd[1] >> 16) & 0x3fU;
+
+	return avd_t6040_pack_vp9_cmd(f->fp->cpu, f->fp->size, f->fp->addr,
+				      work_seq, f->cmd);
+}
+
+static void avd_vp9_frame_retire(struct avd_ctx *ctx, struct avd_frame *f,
+				 enum vb2_buffer_state result)
+{
+	avd_vp9_done(ctx, f->src, f->dst, result);
+}
+
+const struct avd_codec_frame_ops avd_vp9_frame_ops = {
+	.prepare = avd_vp9_frame_prepare,
+	.pack_cmd = avd_vp9_frame_pack_cmd,
+	.retire = avd_vp9_frame_retire,
+};
 
 const struct avd_coded_fmt_ops avd_vp9_fmt_ops = {
 	.start = avd_vp9_start,

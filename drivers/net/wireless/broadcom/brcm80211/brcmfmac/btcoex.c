@@ -2,11 +2,13 @@
 /*
  * Copyright (c) 2013 Broadcom Corporation
  */
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/netdevice.h>
 #include <net/cfg80211.h>
 #if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
 	!defined(MODULE)
+#include <linux/completion.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
 #endif
@@ -15,6 +17,7 @@
 #include <brcmu_utils.h>
 #include <defs.h>
 #include "core.h"
+#include "bus.h"
 #include "debug.h"
 #include "fwil.h"
 #include "fwil_types.h"
@@ -57,10 +60,12 @@ enum brcmf_btcoex_state {
 
 /**
  * struct brcmf_btcoex_info - BT coex related information
+ * @lock: serializes state machine, firmware register save/restore, and teardown
+ * @stopping: set during detach to prevent re-arming timer or work
  * @vif: interface for which request was done.
  * @timer: timer for DHCP state machine
  * @timeout: configured timeout.
- * @timer_on:  DHCP timer active
+ * @timer_on: DHCP timer active (protected by @lock)
  * @dhcp_done: DHCP finished before T1/T2 timer expiration
  * @bt_state: DHCP state machine state
  * @work: DHCP state machine work
@@ -79,6 +84,8 @@ enum brcmf_btcoex_state {
  *	have been saved
  */
 struct brcmf_btcoex_info {
+	struct mutex lock; /* serializes state machine and teardown */
+	bool stopping;
 	struct brcmf_cfg80211_vif *vif;
 	struct timer_list timer;
 	unsigned long timeout;
@@ -98,6 +105,12 @@ struct brcmf_btcoex_info {
 	u32 reg71;
 	bool saved_regs_part2;
 };
+
+static bool brcmf_btcoex_can_access_fw(struct brcmf_if *ifp)
+{
+	return !ifp->drvr || !ifp->drvr->bus_if ||
+	       ifp->drvr->bus_if->state == BRCMF_BUS_UP;
+}
 
 /**
  * brcmf_btcoex_params_write() - write btc_params firmware variable
@@ -164,7 +177,7 @@ static void brcmf_btcoex_boost_wifi(struct brcmf_btcoex_info *btci,
 	struct brcmf_if *ifp = btci->cfg && btci->cfg->pub ?
 			       brcmf_get_ifp(btci->cfg->pub, 0) : NULL;
 
-	if (!ifp) {
+	if (!ifp || !brcmf_btcoex_can_access_fw(ifp)) {
 		if (!trump_sco)
 			btci->saved_regs_part2 = false;
 		return;
@@ -308,7 +321,8 @@ static void brcmf_btcoex_restore_part1(struct brcmf_btcoex_info *btci)
 
 	if (btci->saved_regs_part1) {
 		btci->saved_regs_part1 = false;
-		if (!btci->vif || !btci->vif->ifp)
+		if (!btci->vif || !btci->vif->ifp ||
+		    !brcmf_btcoex_can_access_fw(btci->vif->ifp))
 			return;
 		ifp = btci->vif->ifp;
 		brcmf_btcoex_params_write(ifp, 66, btci->reg66);
@@ -322,6 +336,28 @@ static void brcmf_btcoex_restore_part1(struct brcmf_btcoex_info *btci)
 }
 
 /*
+ * brcmf_btcoex_reset_idle_locked() - stop timer, restore firmware parameters,
+ * and return the state machine to IDLE while holding btci->lock.
+ */
+static void brcmf_btcoex_reset_idle_locked(struct brcmf_btcoex_info *btci,
+					   bool notify)
+{
+	lockdep_assert_held(&btci->lock);
+
+	if (btci->timer_on) {
+		btci->timer_on = false;
+		timer_delete_sync(&btci->timer);
+	}
+	brcmf_btcoex_boost_wifi(btci, false);
+	if (notify && btci->vif)
+		brcmf_btcoex_notify_stopped(btci->vif);
+	brcmf_btcoex_restore_part1(btci);
+	btci->vif = NULL;
+	btci->dhcp_done = false;
+	btci->bt_state = BRCMF_BT_DHCP_IDLE;
+}
+
+/*
  * brcmf_btcoex_timerfunc() - BT coex timer callback
  */
 static void brcmf_btcoex_timerfunc(struct timer_list *t)
@@ -330,7 +366,6 @@ static void brcmf_btcoex_timerfunc(struct timer_list *t)
 								timer);
 	brcmf_dbg(TRACE, "enter\n");
 
-	bt_local->timer_on = false;
 	schedule_work(&bt_local->work);
 }
 
@@ -341,7 +376,13 @@ static void brcmf_btcoex_timerfunc(struct timer_list *t)
 static void brcmf_btcoex_handler(struct work_struct *work)
 {
 	struct brcmf_btcoex_info *btci;
+
 	btci = container_of(work, struct brcmf_btcoex_info, work);
+
+	mutex_lock(&btci->lock);
+	if (btci->stopping || btci->bt_state == BRCMF_BT_DHCP_IDLE)
+		goto out;
+
 	if (btci->timer_on) {
 		btci->timer_on = false;
 		timer_delete_sync(&btci->timer);
@@ -354,8 +395,8 @@ static void brcmf_btcoex_handler(struct work_struct *work)
 			goto idle;
 		}
 		/* DHCP started provide OPPORTUNITY window
-		   to get DHCP address
-		*/
+		 * to get DHCP address
+		 */
 		brcmf_dbg(INFO, "DHCP started\n");
 		btci->bt_state = BRCMF_BT_DHCP_OPPR_WIN;
 		if (btci->timeout < BRCMF_BTCOEX_OPPR_WIN_TIME) {
@@ -399,16 +440,13 @@ static void brcmf_btcoex_handler(struct work_struct *work)
 		goto idle;
 	}
 
+out:
+	mutex_unlock(&btci->lock);
 	return;
 
 idle:
-	btci->bt_state = BRCMF_BT_DHCP_IDLE;
-	btci->timer_on = false;
-	brcmf_btcoex_boost_wifi(btci, false);
-	if (btci->vif)
-		brcmf_btcoex_notify_stopped(btci->vif);
-	brcmf_btcoex_restore_part1(btci);
-	btci->vif = NULL;
+	brcmf_btcoex_reset_idle_locked(btci, true);
+	mutex_unlock(&btci->lock);
 }
 
 /**
@@ -427,6 +465,8 @@ int brcmf_btcoex_attach(struct brcmf_cfg80211_info *cfg)
 	if (!btci)
 		return -ENOMEM;
 
+	mutex_init(&btci->lock);
+	btci->stopping = false;
 	btci->bt_state = BRCMF_BT_DHCP_IDLE;
 
 	/* Set up timer for BT  */
@@ -444,31 +484,80 @@ int brcmf_btcoex_attach(struct brcmf_cfg80211_info *cfg)
 }
 
 /**
+ * brcmf_btcoex_stop() - quiesce BT coex before interface teardown
+ * @cfg: driver private cfg80211 data
+ *
+ * Permanently prevents new sessions, shuts down the timer and work item, and
+ * clears saved state and btci->vif before interfaces are freed.
+ */
+void brcmf_btcoex_stop(struct brcmf_cfg80211_info *cfg)
+{
+	struct brcmf_btcoex_info *btci;
+
+	brcmf_dbg(TRACE, "enter\n");
+
+	if (!cfg || !cfg->btcoex)
+		return;
+	btci = cfg->btcoex;
+
+	mutex_lock(&btci->lock);
+	btci->stopping = true;
+	mutex_unlock(&btci->lock);
+
+	timer_shutdown_sync(&btci->timer);
+	cancel_work_sync(&btci->work);
+
+	mutex_lock(&btci->lock);
+	brcmf_btcoex_reset_idle_locked(btci, false);
+	mutex_unlock(&btci->lock);
+}
+
+/**
+ * brcmf_btcoex_vif_removed() - detach BT coex state from a removed vif
+ * @cfg: driver private cfg80211 data
+ * @vif: virtual interface about to be freed
+ */
+void brcmf_btcoex_vif_removed(struct brcmf_cfg80211_info *cfg,
+			      struct brcmf_cfg80211_vif *vif)
+{
+	struct brcmf_btcoex_info *btci;
+
+	if (!cfg || !cfg->btcoex || !vif)
+		return;
+	btci = cfg->btcoex;
+
+	mutex_lock(&btci->lock);
+	if (btci->vif == vif)
+		brcmf_btcoex_reset_idle_locked(btci, true);
+	mutex_unlock(&btci->lock);
+}
+
+/**
  * brcmf_btcoex_detach - clean BT coex data
  * @cfg: driver private cfg80211 data
  */
 void brcmf_btcoex_detach(struct brcmf_cfg80211_info *cfg)
 {
+	struct brcmf_btcoex_info *btci;
+
 	brcmf_dbg(TRACE, "enter\n");
 
-	if (!cfg->btcoex)
+	if (!cfg || !cfg->btcoex)
 		return;
 
-	timer_shutdown_sync(&cfg->btcoex->timer);
-	cfg->btcoex->timer_on = false;
+	brcmf_btcoex_stop(cfg);
 
-	cancel_work_sync(&cfg->btcoex->work);
-
-	brcmf_btcoex_boost_wifi(cfg->btcoex, false);
-	brcmf_btcoex_restore_part1(cfg->btcoex);
-
-	kfree(cfg->btcoex);
+	btci = cfg->btcoex;
 	cfg->btcoex = NULL;
+	mutex_destroy(&btci->lock);
+	kfree(btci);
 }
 
 static void brcmf_btcoex_dhcp_start(struct brcmf_btcoex_info *btci)
 {
 	struct brcmf_if *ifp;
+
+	lockdep_assert_held(&btci->lock);
 
 	if (!btci->vif || !btci->vif->ifp)
 		return;
@@ -488,23 +577,11 @@ static void brcmf_btcoex_dhcp_start(struct brcmf_btcoex_info *btci)
 
 static void brcmf_btcoex_dhcp_end(struct brcmf_btcoex_info *btci)
 {
-	/* Stop any bt timer because DHCP session is done */
-	btci->dhcp_done = true;
-	if (btci->timer_on) {
-		brcmf_dbg(INFO, "disable BT DHCP Timer\n");
-		btci->timer_on = false;
-		timer_delete_sync(&btci->timer);
+	lockdep_assert_held(&btci->lock);
 
-		/* schedule worker if transition to IDLE is needed */
-		if (btci->bt_state != BRCMF_BT_DHCP_IDLE) {
-			brcmf_dbg(INFO, "bt_state:%d\n",
-				  btci->bt_state);
-			schedule_work(&btci->work);
-		}
-	} else {
-		/* Restore original values */
-		brcmf_btcoex_restore_part1(btci);
-	}
+	/* Stop any bt timer and restore defaults because DHCP is done */
+	btci->dhcp_done = true;
+	brcmf_btcoex_reset_idle_locked(btci, true);
 }
 
 /*
@@ -519,20 +596,34 @@ int brcmf_btcoex_set_mode(struct brcmf_cfg80211_vif *vif,
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(vif->wdev.wiphy);
 	struct brcmf_btcoex_info *btci = cfg->btcoex;
 	struct brcmf_if *ifp;
+	int err = 0;
 
 	if (!btci || !cfg->pub)
 		return -ENODEV;
+
+	mutex_lock(&btci->lock);
+	if (btci->stopping) {
+		err = -ENODEV;
+		goto out;
+	}
+
 	ifp = brcmf_get_ifp(cfg->pub, 0);
-	if (!ifp)
-		return -ENODEV;
+	if (!ifp) {
+		err = -ENODEV;
+		goto out;
+	}
 
 	switch (mode) {
 	case BRCMF_BTCOEX_DISABLED:
 		brcmf_dbg(INFO, "DHCP session starts\n");
-		if (!vif->ifp)
-			return -ENODEV;
-		if (btci->bt_state != BRCMF_BT_DHCP_IDLE)
-			return -EBUSY;
+		if (!vif->ifp) {
+			err = -ENODEV;
+			goto out;
+		}
+		if (btci->bt_state != BRCMF_BT_DHCP_IDLE) {
+			err = -EBUSY;
+			goto out;
+		}
 		/* Start BT timer only for SCO connection */
 		if (brcmf_btcoex_is_sco_active(ifp)) {
 			btci->timeout = msecs_to_jiffies(duration);
@@ -551,7 +642,10 @@ int brcmf_btcoex_set_mode(struct brcmf_cfg80211_vif *vif,
 	default:
 		brcmf_dbg(INFO, "Unknown mode, ignored\n");
 	}
-	return 0;
+
+out:
+	mutex_unlock(&btci->lock);
+	return err;
 }
 
 #if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
@@ -562,17 +656,24 @@ struct brcmf_btcoex_test_reg_write {
 };
 
 struct brcmf_btcoex_test_ctx {
-	struct brcmf_pub pub;
+	struct wiphy *wiphy;
+	struct brcmf_pub *pub;
 	struct brcmf_cfg80211_info cfg;
 	struct brcmf_cfg80211_vif vif;
 	struct brcmf_if ifp;
 	struct brcmf_btcoex_info btci;
+	bool work_disabled;
 	bool fail_reads;
+	bool check_idle_ordering;
+	bool saw_premature_idle;
+	bool saw_unlocked_callback;
 	unsigned int read_calls;
 	unsigned int write_calls;
 	unsigned int stopped_calls;
 	struct brcmf_btcoex_test_reg_write writes[32];
 };
+
+static const struct cfg80211_ops brcmf_btcoex_test_cfg_ops;
 
 static s32 brcmf_btcoex_test_params_read(struct brcmf_if *ifp, u32 addr,
 					 u32 *data)
@@ -593,6 +694,14 @@ static s32 brcmf_btcoex_test_params_write(struct brcmf_if *ifp, u32 addr,
 	struct kunit *test = kunit_get_current_test();
 	struct brcmf_btcoex_test_ctx *ctx = test->priv;
 
+	if (ctx->check_idle_ordering) {
+		struct brcmf_btcoex_info *btci = ctx->cfg.btcoex;
+
+		if (btci->bt_state == BRCMF_BT_DHCP_IDLE || !btci->vif)
+			ctx->saw_premature_idle = true;
+		if (!mutex_is_locked(&btci->lock))
+			ctx->saw_unlocked_callback = true;
+	}
 	if (ctx->write_calls < ARRAY_SIZE(ctx->writes)) {
 		ctx->writes[ctx->write_calls].addr = addr;
 		ctx->writes[ctx->write_calls].data = data;
@@ -606,16 +715,34 @@ static void brcmf_btcoex_test_notify_stopped(struct brcmf_cfg80211_vif *vif)
 	struct kunit *test = kunit_get_current_test();
 	struct brcmf_btcoex_test_ctx *ctx = test->priv;
 
+	if (ctx->check_idle_ordering) {
+		struct brcmf_btcoex_info *btci = ctx->cfg.btcoex;
+
+		if (btci->bt_state == BRCMF_BT_DHCP_IDLE || !btci->vif)
+			ctx->saw_premature_idle = true;
+		if (!mutex_is_locked(&btci->lock))
+			ctx->saw_unlocked_callback = true;
+	}
 	ctx->stopped_calls++;
+}
+
+static void brcmf_btcoex_test_cleanup_wiphy(void *data)
+{
+	wiphy_free(data);
 }
 
 static void brcmf_btcoex_test_cleanup_timer(void *data)
 {
-	struct brcmf_btcoex_info *btci = data;
+	struct brcmf_btcoex_test_ctx *ctx = data;
+	struct brcmf_btcoex_info *btci = &ctx->btci;
 
 	timer_shutdown_sync(&btci->timer);
-	enable_work(&btci->work);
+	if (ctx->work_disabled) {
+		enable_work(&btci->work);
+		ctx->work_disabled = false;
+	}
 	cancel_work_sync(&btci->work);
+	mutex_destroy(&btci->lock);
 }
 
 static struct brcmf_btcoex_test_ctx *brcmf_btcoex_test_setup(struct kunit *test)
@@ -625,23 +752,41 @@ static struct brcmf_btcoex_test_ctx *brcmf_btcoex_test_setup(struct kunit *test)
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
 
-	ctx->pub.if2bss[0] = 0;
-	ctx->pub.iflist[0] = &ctx->ifp;
-	ctx->ifp.drvr = &ctx->pub;
-	ctx->cfg.pub = &ctx->pub;
+	ctx->wiphy = wiphy_new_nm(&brcmf_btcoex_test_cfg_ops,
+				  sizeof(*ctx->pub), "btcoex-test");
+	KUNIT_ASSERT_NOT_NULL(test, ctx->wiphy);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  brcmf_btcoex_test_cleanup_wiphy,
+						  ctx->wiphy),
+			0);
+
+	ctx->pub = wiphy_priv(ctx->wiphy);
+	ctx->pub->wiphy = ctx->wiphy;
+	ctx->pub->config = &ctx->cfg;
+	ctx->pub->if2bss[0] = 0;
+	ctx->pub->iflist[0] = &ctx->ifp;
+	ctx->ifp.drvr = ctx->pub;
+	ctx->ifp.vif = &ctx->vif;
+	ctx->cfg.wiphy = ctx->wiphy;
+	ctx->cfg.pub = ctx->pub;
 	ctx->cfg.btcoex = &ctx->btci;
 	ctx->vif.ifp = &ctx->ifp;
+	ctx->vif.wdev.wiphy = ctx->wiphy;
 
+	mutex_init(&ctx->btci.lock);
+	ctx->btci.stopping = false;
 	ctx->btci.cfg = &ctx->cfg;
 	ctx->btci.bt_state = BRCMF_BT_DHCP_IDLE;
 	timer_setup(&ctx->btci.timer, brcmf_btcoex_timerfunc, 0);
 	INIT_WORK(&ctx->btci.work, brcmf_btcoex_handler);
 	disable_work(&ctx->btci.work);
+	ctx->work_disabled = true;
 
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test,
 						  brcmf_btcoex_test_cleanup_timer,
-						  &ctx->btci),
+						  ctx),
 			0);
 
 	test->priv = ctx;
@@ -694,12 +839,15 @@ static void brcmf_btcoex_dhcp_end_race_test(struct kunit *test)
 	struct brcmf_btcoex_test_ctx *ctx = brcmf_btcoex_test_setup(test);
 	struct brcmf_btcoex_info *btci = &ctx->btci;
 
+	mutex_lock(&btci->lock);
 	btci->vif = &ctx->vif;
 	btci->timeout = BRCMF_BTCOEX_OPPR_WIN_TIME * 2;
 	brcmf_btcoex_dhcp_start(btci);
 
 	/* DHCP ends before the queued worker has run (timer_on is still false). */
 	brcmf_btcoex_dhcp_end(btci);
+	mutex_unlock(&btci->lock);
+
 	brcmf_btcoex_handler(&btci->work);
 
 	KUNIT_EXPECT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_IDLE);
@@ -758,12 +906,282 @@ static void brcmf_btcoex_timeout_width_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, (unsigned long)btci->timeout, large_jiffies);
 }
 
+static void brcmf_btcoex_detach_after_vif_free_no_uaf_test(struct kunit *test)
+{
+	struct brcmf_btcoex_test_ctx *ctx = brcmf_btcoex_test_setup(test);
+	struct brcmf_cfg80211_vif *dyn_vif;
+	struct brcmf_if *dyn_ifp;
+	struct brcmf_btcoex_info *btci;
+	unsigned int writes_after_stop;
+
+	/* Use real kmalloc allocations so KASAN / SLUB_DEBUG trap any UAF. */
+	dyn_vif = kzalloc_obj(*dyn_vif);
+	KUNIT_ASSERT_NOT_NULL(test, dyn_vif);
+	dyn_ifp = kzalloc_obj(*dyn_ifp);
+	KUNIT_ASSERT_NOT_NULL(test, dyn_ifp);
+
+	dyn_ifp->drvr = ctx->pub;
+	dyn_ifp->vif = dyn_vif;
+	dyn_vif->ifp = dyn_ifp;
+	dyn_vif->wdev.wiphy = ctx->wiphy;
+	ctx->pub->iflist[0] = dyn_ifp;
+
+	/* Attach a real heap-allocated btcoex instance for detach testing. */
+	ctx->cfg.btcoex = NULL;
+	KUNIT_ASSERT_EQ(test, brcmf_btcoex_attach(&ctx->cfg), 0);
+	btci = ctx->cfg.btcoex;
+	disable_work(&btci->work);
+
+	KUNIT_ASSERT_EQ(test,
+			brcmf_btcoex_set_mode(dyn_vif, BRCMF_BTCOEX_DISABLED,
+					      5000),
+			0);
+	brcmf_btcoex_handler(&btci->work);
+	brcmf_btcoex_handler(&btci->work);
+	KUNIT_ASSERT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_FLAG_FORCE_TIMEOUT);
+	KUNIT_ASSERT_TRUE(test, btci->saved_regs_part1);
+	KUNIT_ASSERT_TRUE(test, btci->saved_regs_part2);
+	KUNIT_ASSERT_PTR_EQ(test, btci->vif, dyn_vif);
+
+	/* Re-enable work before stop so cancel_work_sync exercises real drain. */
+	enable_work(&btci->work);
+	brcmf_btcoex_stop(&ctx->cfg);
+
+	KUNIT_EXPECT_TRUE(test, btci->stopping);
+	KUNIT_EXPECT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_IDLE);
+	KUNIT_EXPECT_FALSE(test, btci->timer_on);
+	KUNIT_EXPECT_FALSE(test, btci->saved_regs_part1);
+	KUNIT_EXPECT_FALSE(test, btci->saved_regs_part2);
+	KUNIT_EXPECT_NULL(test, btci->vif);
+	writes_after_stop = ctx->write_calls;
+
+	/* set_mode() during detach must refuse re-arming. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_btcoex_set_mode(dyn_vif, BRCMF_BTCOEX_DISABLED,
+					      5000),
+			-ENODEV);
+	KUNIT_EXPECT_NULL(test, btci->vif);
+
+	/* Free vif and ifp before brcmf_btcoex_detach() as brcmf_detach() does. */
+	ctx->pub->iflist[0] = NULL;
+	kfree(dyn_vif);
+	kfree(dyn_ifp);
+
+	brcmf_btcoex_detach(&ctx->cfg);
+	KUNIT_EXPECT_NULL(test, ctx->cfg.btcoex);
+	KUNIT_EXPECT_EQ(test, ctx->write_calls, writes_after_stop);
+}
+
+static void brcmf_btcoex_vif_removed_no_uaf_test(struct kunit *test)
+{
+	struct brcmf_btcoex_test_ctx *ctx = brcmf_btcoex_test_setup(test);
+	struct brcmf_btcoex_info *btci = &ctx->btci;
+	struct brcmf_cfg80211_vif *sec_vif;
+	struct brcmf_if *sec_ifp;
+	unsigned int writes_after_remove;
+
+	sec_vif = kzalloc_obj(*sec_vif);
+	KUNIT_ASSERT_NOT_NULL(test, sec_vif);
+	sec_ifp = kzalloc_obj(*sec_ifp);
+	KUNIT_ASSERT_NOT_NULL(test, sec_ifp);
+
+	sec_ifp->drvr = ctx->pub;
+	sec_ifp->ifidx = 1;
+	sec_ifp->bsscfgidx = 1;
+	sec_ifp->vif = sec_vif;
+	sec_vif->ifp = sec_ifp;
+	sec_vif->wdev.wiphy = ctx->wiphy;
+	ctx->pub->iflist[1] = sec_ifp;
+
+	KUNIT_ASSERT_EQ(test,
+			brcmf_btcoex_set_mode(sec_vif, BRCMF_BTCOEX_DISABLED,
+					      5000),
+			0);
+	brcmf_btcoex_handler(&btci->work);
+	brcmf_btcoex_handler(&btci->work);
+	KUNIT_ASSERT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_FLAG_FORCE_TIMEOUT);
+	KUNIT_ASSERT_PTR_EQ(test, btci->vif, sec_vif);
+
+	/* Removing an unrelated vif must leave the active session intact. */
+	brcmf_btcoex_vif_removed(&ctx->cfg, &ctx->vif);
+	KUNIT_EXPECT_PTR_EQ(test, btci->vif, sec_vif);
+	KUNIT_EXPECT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_FLAG_FORCE_TIMEOUT);
+
+	/* Removing the active secondary vif must restore regs and clear vif. */
+	brcmf_btcoex_vif_removed(&ctx->cfg, sec_vif);
+	KUNIT_EXPECT_NULL(test, btci->vif);
+	KUNIT_EXPECT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_IDLE);
+	KUNIT_EXPECT_FALSE(test, btci->timer_on);
+	KUNIT_EXPECT_FALSE(test, btci->saved_regs_part1);
+	KUNIT_EXPECT_FALSE(test, btci->saved_regs_part2);
+	KUNIT_EXPECT_EQ(test, ctx->stopped_calls, 1U);
+	writes_after_remove = ctx->write_calls;
+
+	/* Free secondary vif/ifp, then run a late handler; must not UAF. */
+	ctx->pub->iflist[1] = NULL;
+	kfree(sec_vif);
+	kfree(sec_ifp);
+
+	brcmf_btcoex_handler(&btci->work);
+	KUNIT_EXPECT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_IDLE);
+	KUNIT_EXPECT_NULL(test, btci->vif);
+	KUNIT_EXPECT_EQ(test, ctx->stopped_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->write_calls, writes_after_remove);
+
+	/* Subsequent session on primary vif must still work cleanly. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_btcoex_set_mode(&ctx->vif, BRCMF_BTCOEX_DISABLED,
+					      5000),
+			0);
+	KUNIT_EXPECT_PTR_EQ(test, btci->vif, &ctx->vif);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_btcoex_set_mode(&ctx->vif, BRCMF_BTCOEX_ENABLED,
+					      0),
+			0);
+	KUNIT_EXPECT_NULL(test, btci->vif);
+	KUNIT_EXPECT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_IDLE);
+}
+
+static void brcmf_btcoex_stop_bus_down_skips_fw_writes_test(struct kunit *test)
+{
+	struct brcmf_btcoex_test_ctx *ctx = brcmf_btcoex_test_setup(test);
+	struct brcmf_btcoex_info *btci = &ctx->btci;
+	struct brcmf_bus bus = { .state = BRCMF_BUS_DOWN };
+
+	btci->vif = &ctx->vif;
+	btci->bt_state = BRCMF_BT_DHCP_FLAG_FORCE_TIMEOUT;
+	btci->saved_regs_part1 = true;
+	btci->saved_regs_part2 = true;
+	ctx->pub->bus_if = &bus;
+
+	brcmf_btcoex_stop(&ctx->cfg);
+
+	KUNIT_EXPECT_TRUE(test, btci->stopping);
+	KUNIT_EXPECT_NULL(test, btci->vif);
+	KUNIT_EXPECT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_IDLE);
+	KUNIT_EXPECT_FALSE(test, btci->saved_regs_part1);
+	KUNIT_EXPECT_FALSE(test, btci->saved_regs_part2);
+	KUNIT_EXPECT_EQ(test, ctx->write_calls, 0U);
+	ctx->pub->bus_if = NULL;
+}
+
+static void brcmf_btcoex_handler_holds_state_until_restore_test(struct kunit *test)
+{
+	struct brcmf_btcoex_test_ctx *ctx = brcmf_btcoex_test_setup(test);
+	struct brcmf_btcoex_info *btci = &ctx->btci;
+
+	KUNIT_ASSERT_EQ(test,
+			brcmf_btcoex_set_mode(&ctx->vif, BRCMF_BTCOEX_DISABLED,
+					      5000),
+			0);
+	brcmf_btcoex_handler(&btci->work);
+	brcmf_btcoex_handler(&btci->work);
+	KUNIT_ASSERT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_FLAG_FORCE_TIMEOUT);
+
+	ctx->check_idle_ordering = true;
+	brcmf_btcoex_handler(&btci->work);
+	ctx->check_idle_ordering = false;
+
+	KUNIT_EXPECT_FALSE(test, ctx->saw_premature_idle);
+	KUNIT_EXPECT_FALSE(test, ctx->saw_unlocked_callback);
+	KUNIT_EXPECT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_IDLE);
+	KUNIT_EXPECT_NULL(test, btci->vif);
+	KUNIT_EXPECT_FALSE(test, btci->saved_regs_part1);
+	KUNIT_EXPECT_FALSE(test, btci->saved_regs_part2);
+}
+
+struct brcmf_btcoex_stress_work {
+	struct work_struct work;
+	struct kunit *test;
+	struct brcmf_btcoex_test_ctx *ctx;
+	struct completion done;
+	int iterations;
+};
+
+static void brcmf_btcoex_stress_worker(struct work_struct *w)
+{
+	struct brcmf_btcoex_stress_work *sw =
+		container_of(w, struct brcmf_btcoex_stress_work, work);
+	struct kunit *saved = current->kunit_test;
+	struct brcmf_btcoex_test_ctx *ctx = sw->ctx;
+	struct brcmf_btcoex_info *btci = &ctx->btci;
+	int i;
+
+	current->kunit_test = sw->test;
+	for (i = 0; i < sw->iterations; i++) {
+		brcmf_btcoex_handler(&btci->work);
+		brcmf_btcoex_set_mode(&ctx->vif, BRCMF_BTCOEX_ENABLED, 0);
+	}
+	current->kunit_test = saved;
+	complete(&sw->done);
+}
+
+static void brcmf_btcoex_concurrent_set_mode_handler_test(struct kunit *test)
+{
+	struct brcmf_btcoex_test_ctx *ctx = brcmf_btcoex_test_setup(test);
+	struct brcmf_btcoex_info *btci = &ctx->btci;
+	struct brcmf_btcoex_stress_work sw;
+	struct brcmf_bus bus = { .state = BRCMF_BUS_DOWN };
+	int i;
+
+	/* Part 1: race set_mode(DISABLED/ENABLED) against handler under lock. */
+	INIT_WORK_ONSTACK(&sw.work, brcmf_btcoex_stress_worker);
+	sw.test = test;
+	sw.ctx = ctx;
+	init_completion(&sw.done);
+	sw.iterations = 200;
+
+	schedule_work(&sw.work);
+	for (i = 0; i < 200; i++) {
+		brcmf_btcoex_set_mode(&ctx->vif, BRCMF_BTCOEX_DISABLED, 100);
+		brcmf_btcoex_handler(&btci->work);
+		brcmf_btcoex_set_mode(&ctx->vif, BRCMF_BTCOEX_ENABLED, 0);
+	}
+	wait_for_completion(&sw.done);
+	flush_work(&sw.work);
+	destroy_work_on_stack(&sw.work);
+
+	brcmf_btcoex_vif_removed(&ctx->cfg, &ctx->vif);
+	KUNIT_EXPECT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_IDLE);
+	KUNIT_EXPECT_NULL(test, btci->vif);
+	KUNIT_EXPECT_FALSE(test, btci->saved_regs_part1);
+	KUNIT_EXPECT_FALSE(test, btci->saved_regs_part2);
+	KUNIT_EXPECT_FALSE(test, btci->timer_on);
+
+	/*
+	 * Part 2: exercise real timerfunc -> system_wq scheduling racing with
+	 * brcmf_btcoex_stop() under DEBUG_OBJECTS_WORK and PROVE_LOCKING.
+	 */
+	ctx->pub->bus_if = &bus;
+	enable_work(&btci->work);
+	ctx->work_disabled = false;
+	mutex_lock(&btci->lock);
+	btci->vif = &ctx->vif;
+	btci->bt_state = BRCMF_BT_DHCP_START;
+	btci->timeout = 1;
+	mutex_unlock(&btci->lock);
+
+	brcmf_btcoex_timerfunc(&btci->timer);
+	brcmf_btcoex_stop(&ctx->cfg);
+
+	KUNIT_EXPECT_TRUE(test, btci->stopping);
+	KUNIT_EXPECT_EQ(test, btci->bt_state, BRCMF_BT_DHCP_IDLE);
+	KUNIT_EXPECT_NULL(test, btci->vif);
+	KUNIT_EXPECT_FALSE(test, btci->timer_on);
+	ctx->pub->bus_if = NULL;
+}
+
 static struct kunit_case brcmf_btcoex_test_cases[] = {
 	KUNIT_CASE(brcmf_btcoex_short_timeout_test),
 	KUNIT_CASE(brcmf_btcoex_dhcp_end_race_test),
 	KUNIT_CASE(brcmf_btcoex_read_error_no_corrupt_test),
 	KUNIT_CASE(brcmf_btcoex_boost_idempotent_test),
 	KUNIT_CASE(brcmf_btcoex_timeout_width_test),
+	KUNIT_CASE(brcmf_btcoex_detach_after_vif_free_no_uaf_test),
+	KUNIT_CASE(brcmf_btcoex_vif_removed_no_uaf_test),
+	KUNIT_CASE(brcmf_btcoex_stop_bus_down_skips_fw_writes_test),
+	KUNIT_CASE(brcmf_btcoex_handler_holds_state_until_restore_test),
+	KUNIT_CASE(brcmf_btcoex_concurrent_set_mode_handler_test),
 	{}
 };
 

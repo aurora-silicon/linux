@@ -10,10 +10,7 @@
  *
  * Not enabled here:
  * - ave1, the second encoder, which only the M5 Max has: t6050-max-media.dtsi.
- * - apr1, the M5 Max's second ProRes engine. The driver's T6050 variant
- *   needs the first engine's named core, wrapper, aux and ctrl windows and
- *   its SCODEC rows; the second engine sits in the PRORES power state with a
- *   different window layout, which the driver does not describe.
+ * - apr1, the second ProRes engine, also only in the M5 Max and in the same file.
  */
 
 #ifndef T6050_J775D

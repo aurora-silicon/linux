@@ -373,6 +373,7 @@
 
 #include "t6050-j716c-sleep.dtsi"
 #include "t6050-j716c-sleep-full.dtsi"
+#include "t6050-laptop-wake-reasons.dtsi"
 
 /* The port controllers follow the sleep's command rules and use SPMI event/sleep/wake IRQs. */
 &hpm0 {
@@ -492,6 +493,7 @@
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
 	apple,low-power-gpu-cap;
+	apple,power-key-id = "PHPC";
 };
 
 &aop_accel {

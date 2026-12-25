@@ -340,7 +340,11 @@ int t8152_dptx_sink_irq(struct t8152_display *disp, unsigned int port)
 	return status ? -EIO : 0;
 }
 
-/* Release the display (group 8, command 7), then HPD low. */
+/*
+ * HPD low, then release the display (group 8, command 7), as dcp.c does. Released
+ * first, the firmware takes the HDMI converter's link configuration down with the
+ * sink still reported as there, and the converter trains no FRL link afterwards.
+ */
 int t8152_dptx_disconnect(struct t8152_display *disp, unsigned int port)
 {
 	struct apple_epic_service *service = t8152_dptx_service(disp, port);
@@ -350,9 +354,12 @@ int t8152_dptx_disconnect(struct t8152_display *disp, unsigned int port)
 
 	if (!service)
 		return -ENODEV;
+	ret = t8152_dptx_set_hpd(disp, port, false);
+	if (ret)
+		return ret;
 	ret = afk_service_call_len(service, 8, 7, NULL, 0, 16, &status,
 				   sizeof(status), 12, &received);
-	if (ret || status)
-		return ret ?: -EIO;
-	return t8152_dptx_set_hpd(disp, port, false);
+	if (ret)
+		return ret;
+	return status ? -EIO : 0;
 }

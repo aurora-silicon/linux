@@ -2329,6 +2329,11 @@ static void apple_nvme_quarantine_legacy(struct apple_nvme *anv)
 
 /* The effective timeout cannot distinguish an explicit 5 s from core's default. */
 #define APPLE_NVME_CORE_SHUTDOWN_DEFAULT_SECS	5
+/*
+ * The part of the poweroff budget kept for the CC.EN clear. CAP.TO is only an
+ * upper bound for it, and T6050's 120 s is more than the whole budget.
+ */
+#define APPLE_NVME_POWEROFF_STOP_MAX_SECS	5
 
 static unsigned int apple_nvme_shn_timeout_ms(struct apple_nvme *anv, bool shutdown,
 					      enum system_states state, ktime_t now)
@@ -2346,10 +2351,11 @@ static unsigned int apple_nvme_shn_timeout_ms(struct apple_nvme *anv, bool shutd
 
 	/*
 	 * Only suspend owns a WD2 deadline. Charge time spent draining and
-	 * reserve the same whole seconds as apple_nvme_stop_ctrl() for CC.EN.
+	 * reserve the whole seconds of CAP.TO for CC.EN, up to the limit above.
 	 */
 	left -= ktime_ms_delta(now, start);
-	left -= DIV_ROUND_UP(NVME_CAP_TIMEOUT(anv->ctrl.cap), 2) * MSEC_PER_SEC;
+	left -= min_t(s64, DIV_ROUND_UP(NVME_CAP_TIMEOUT(anv->ctrl.cap), 2),
+		      APPLE_NVME_POWEROFF_STOP_MAX_SECS) * MSEC_PER_SEC;
 	if (left <= 0)
 		return 0;
 
@@ -3386,7 +3392,11 @@ rtkit_ready:
 		}
 		nvme_wait_freeze(&anv->ctrl);
 	}
-	blk_mq_update_nr_hw_queues(&anv->tagset, anv->tagset.nr_hw_queues);
+	/*
+	 * The tagset queue count and map are fixed at probe (one default and
+	 * one poll context); skip blk_mq_update_nr_hw_queues() so resume/reset
+	 * does not tear down the I/O scheduler and reset queue/nr_requests.
+	 */
 	if (!READ_ONCE(anv->m5.rebuild_active)) {
 		nvme_unfreeze(&anv->ctrl);
 		if (anv->hw->m5_sleep)
