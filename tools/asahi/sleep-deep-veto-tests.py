@@ -24,6 +24,8 @@ MUTATIONS = {
     "enclave-missing-ignored": ("sleep_enclave_missing_for", "!bound", "false"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
+    # An enclave that no longer answers is told to sleep all the same.
+    "enclave-silent-ignored": ("sep_pm_deep_vetoed", "sep_pm_silent()", "false"),
     # A port whose PCIe functions can't be removed doesn't say so.
     "acio-silent": ("apple_cio_deep_vetoed", "return ret;", "return false;"),
 }
@@ -60,6 +62,9 @@ functions |= {
         "sep_pm_notify",
         "sep_pm_register",
         "sep_pm_unregister",
+        "sep_pm_deep_vetoed",
+        "sep_pm_veto_register",
+        "sep_pm_veto_unregister",
     )
 }
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")

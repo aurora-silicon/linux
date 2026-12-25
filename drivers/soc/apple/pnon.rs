@@ -561,6 +561,7 @@ impl SepData {
             }
             if remaining == 0 {
                 guard.abandon();
+                self.left_unanswered.store(true, Relaxed);
                 return Ok((Outcome::NoReply, KVec::new()));
             }
             // Uninterruptible, as the other reply waits.
