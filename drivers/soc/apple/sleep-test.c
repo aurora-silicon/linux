@@ -1056,9 +1056,9 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 }
 
 /*
- * T8103 supports 13.5.0 DCP S2R (gated on apple,display-power) and legacy GPU
- * commit-stop S2R, while older (< 13.5) T8103 stubs and T8112 13.5 remain
- * demoted to s2idle.
+ * T8103 and T8112 both support 13.5.0 DCP S2R (gated on apple,display-power)
+ * and legacy GPU commit-stop S2R, while older (< 13.5) stubs remain demoted
+ * to s2idle.
  */
 static void apple_sleep_test_t8103_legacy_fw_policy(struct kunit *test)
 {
@@ -1070,9 +1070,12 @@ static void apple_sleep_test_t8103_legacy_fw_policy(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_power_dt);
 	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_legacy_no_wake);
 	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_13_5_wake);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep_soc.display_13_5_ext_untested);
 
+	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_power_dt);
 	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_legacy_no_wake);
-	KUNIT_EXPECT_FALSE(test, t8112_sleep_soc.display_13_5_wake);
+	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_13_5_wake);
+	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_13_5_ext_untested);
 
 	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_legacy_no_wake);
 	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_13_5_wake);
@@ -3945,6 +3948,99 @@ static void apple_sleep_test_t6040_require_enclave(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, true));
 }
 
+/* The PMU's RTC as the entry reads it. */
+struct apple_sleep_test_rtc {
+	u8 control, mask;
+	u32 compare, counter;
+	unsigned int writes;
+};
+
+static int apple_sleep_test_rtc_xfer(struct apple_sleep *s, u32 mask, u8 opcode, u16 address,
+				     const u8 *wr, u8 *rd, unsigned int len)
+{
+	struct apple_sleep_test_rtc *rtc = kunit_get_current_test()->priv;
+	u8 ticks[8];
+
+	if (wr) {
+		rtc->writes++;
+		return 0;
+	}
+	switch (address) {
+	case T6050_RTC_CTL:
+		*rd = rtc->control;
+		return 0;
+	case T6050_RTC_MASK:
+		*rd = rtc->mask;
+		return 0;
+	case T6050_RTC_COMPARE:
+		put_unaligned_le32(rtc->compare, rd);
+		return 0;
+	case T6050_RTC_COUNTER:
+		put_unaligned_le64((u64)rtc->counter << 16, ticks);
+		memcpy(rd, ticks, len);
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/* T8142/T8152: only an alarm that is armed and still ahead is armed again after the timer. */
+static void apple_sleep_test_t8142_alarm(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		u8 control, mask;
+		u32 compare;
+		bool ok;
+	} cases[] = {
+		{ "armed", 0x41, 0, 2000, true },
+		{ "cancelled", 0x01, 1, 2000, false },
+		{ "disabled, not masked", 0x01, 0, 2000, false },
+		{ "enabled, masked", 0x41, 1, 2000, false },
+		{ "already passed", 0x41, 0, 1000, false },
+	};
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct apple_sleep_soc *soc = kunit_kzalloc(test, sizeof(*soc), GFP_KERNEL);
+	struct apple_sleep_test_rtc rtc = { .counter = 1000 };
+	void *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	bool saved_ok = t8142_alarm_ok, saved_param = sleep_pmu_alarm;
+	u64 saved_counter = t8142_alarm_counter;
+	int saved_ret = t8142_post_ret;
+	u8 saved_alarm[4];
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, soc);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	memcpy(saved_alarm, t8142_alarm, sizeof(saved_alarm));
+	s->soc = soc;
+	s->spmi = (void __iomem *)regs;
+	writel(M5_SPMI_RX_EMPTY, s->spmi + M5_SPMI_STATUS);
+	test->priv = &rtc;
+	sleep_pmu_alarm = true;
+	kunit_activate_static_stub(test, t8142_pmu, apple_sleep_test_rtc_xfer);
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		rtc.control = cases[i].control;
+		rtc.mask = cases[i].mask;
+		rtc.compare = cases[i].compare;
+		t8142_alarm_prepare(s);
+		KUNIT_EXPECT_EQ_MSG(test, t8142_alarm_ok, cases[i].ok, "%s", cases[i].name);
+		if (!cases[i].ok) {
+			rtc.writes = 0;
+			t8142_post_timer(s);
+			KUNIT_EXPECT_EQ_MSG(test, rtc.writes, 0U, "%s", cases[i].name);
+		}
+	}
+
+	kunit_deactivate_static_stub(test, t8142_pmu);
+	test->priv = NULL;
+	sleep_pmu_alarm = saved_param;
+	t8142_alarm_ok = saved_ok;
+	t8142_alarm_counter = saved_counter;
+	t8142_post_ret = saved_ret;
+	memcpy(t8142_alarm, saved_alarm, sizeof(saved_alarm));
+}
+
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
 /* A Mac's display in the device tree, and a sleep driver that has probed on it. */
 struct apple_sleep_test_mac {
@@ -4227,6 +4323,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
 	KUNIT_CASE(apple_sleep_test_driver_veto),
 	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
+	KUNIT_CASE(apple_sleep_test_t8142_alarm),
 	{}
 };
 

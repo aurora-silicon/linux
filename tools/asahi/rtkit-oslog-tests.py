@@ -11,6 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = 'drivers/soc/apple/rtkit.c'
+INTERNAL = 'drivers/soc/apple/rtkit-internal.h'
 
 
 def function(source, name):
@@ -183,9 +184,15 @@ def main():
     parser.add_argument('--out', type=Path)
     parser.add_argument('--mutate', choices=['owed', 'policy', 'counter', 'reset', 'buffer'])
     args = parser.parse_args()
-    source = subprocess.check_output(['git', 'show', args.ref + ':' + DRIVER], cwd=ROOT, text=True) if args.ref else (ROOT / DRIVER).read_text()
+
+    def read(path):
+        if args.ref:
+            return subprocess.check_output(['git', 'show', args.ref + ':' + path], cwd=ROOT, text=True)
+        return (ROOT / path).read_text()
+
+    source = read(DRIVER)
     constants = '\n'.join(re.findall(r'^#define APPLE_RTKIT_OSLOG_.*$', source, re.M))
-    constants += '\n' + '\n'.join(re.findall(r'enum \{.*?\n\};', source, re.S)[:2])
+    constants += '\n' + '\n'.join(re.findall(r'enum \{.*?\n\};', read(INTERNAL) + source, re.S)[:2])
     # Older receivers have no LOG constant or inherited field writes.
     if not re.search(r'#define APPLE_RTKIT_OSLOG_LOG\s', constants):
         constants += '\n#define APPLE_RTKIT_OSLOG_LOG 2\n'

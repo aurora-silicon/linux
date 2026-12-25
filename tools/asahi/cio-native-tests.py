@@ -25,7 +25,7 @@ def main():
     args = parser.parse_args()
     paths = ['drivers/pci/controller/pcie-apple-cio.c',
              'drivers/thunderbolt/apple-cio-sleep.c',
-             'drivers/pci/controller/pcie-apple.c', 'drivers/thunderbolt/apple.c']
+             'drivers/pci/controller/pcie-apple.c', 'drivers/thunderbolt/apple-cio.h']
     sources = {p: (ROOT / p).read_text() for p in paths}
     names = ['apple_nhi_cio_phy',
              'apple_nhi_cio_prepare', 'apple_nhi_cio_start_cpu', 'apple_nhi_cio_power_on',
