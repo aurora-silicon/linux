@@ -631,13 +631,18 @@ static struct page *drm_gem_shmem_cpu_page_locked(struct drm_gem_shmem_object *s
 {
 	struct drm_gem_object *obj = &shmem->base;
 	struct address_space *mapping = file_inode(obj->filp)->i_mapping;
+	unsigned long npages = obj->size >> PAGE_SHIFT;
+	unsigned int compact_order = obj->dev ?
+		drm_gem_get_huge_compact_order(obj->dev) : 0;
+	unsigned int req_order = 0;
+	struct folio *folio;
 	struct page *page;
 
 	dma_resv_assert_held(obj->resv);
 
 	if (!shmem->cpu_pages) {
-		shmem->cpu_pages = kvcalloc(obj->size >> PAGE_SHIFT,
-					    sizeof(*shmem->cpu_pages), GFP_KERNEL);
+		shmem->cpu_pages = kvcalloc(npages, sizeof(*shmem->cpu_pages),
+					    GFP_KERNEL);
 		if (!shmem->cpu_pages)
 			return ERR_PTR(-ENOMEM);
 	}
@@ -651,9 +656,30 @@ static struct page *drm_gem_shmem_cpu_page_locked(struct drm_gem_shmem_object *s
 	 * for the device array; the flag is cleared when the last holder goes.
 	 */
 	mapping_set_unevictable(mapping);
-	page = shmem_read_mapping_page(mapping, index);
-	if (IS_ERR(page))
-		return page;
+	if (compact_order && shmem->huge_compact_misses < 2) {
+		unsigned long nr = 1UL << compact_order;
+		pgoff_t base = round_down(index, nr);
+
+		if (base <= npages && npages - base >= nr &&
+		    !shmem->cpu_pages[base])
+			req_order = compact_order;
+	}
+	folio = shmem_read_folio_gfp_order(mapping, index,
+					   mapping_gfp_mask(mapping),
+					   req_order);
+	if (IS_ERR(folio))
+		return ERR_CAST(folio);
+	if (req_order) {
+		if (folio_order(folio) >= req_order)
+			shmem->huge_compact_misses = 0;
+		else
+			shmem->huge_compact_misses++;
+	}
+	page = folio_file_page(folio, index);
+	if (PageHWPoison(page)) {
+		folio_put(folio);
+		return ERR_PTR(-EIO);
+	}
 	drm_gem_shmem_sync_wc_page(shmem, page);
 	shmem->cpu_pages[index] = page;
 	shmem->cpu_pages_count++;
@@ -697,6 +723,7 @@ static void drm_gem_shmem_put_cpu_pages_locked(struct drm_gem_shmem_object *shme
 	}
 	kvfree(shmem->cpu_pages);
 	shmem->cpu_pages = NULL;
+	shmem->huge_compact_misses = 0;
 	drm_gem_shmem_pages_changed(shmem);
 }
 
