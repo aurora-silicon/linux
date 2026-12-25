@@ -602,9 +602,11 @@ void aic_sleep_mask_all(void)
 		aic_v1_save_globals(ic, ic->sleep_globals, ic->sleep_cpu_ids);
 }
 
-void aic_sleep_restore(void)
+static void aic_resume_boot_cpu(void);
+static bool aic_sleep_fw_suspend(void);
+
+static void __aic_sleep_restore(struct aic_irq_chip *ic, bool fw_suspend)
 {
-	struct aic_irq_chip *ic = aic_irqc;
 	u32 words = BITS_TO_U32(ic->nr_irq), off = 0, i;
 	u32 *saved = ic->sleep_masks;
 	u32 *targets = ic->sleep_targets;
@@ -626,6 +628,19 @@ void aic_sleep_restore(void)
 			aic_ic_write(ic, ic->info.mask_clr + off + i * 4, ~*saved);
 		}
 	}
+
+	/*
+	 * Controllers without fw_suspend skip aic_syscore_resume(), so restore
+	 * the boot CPU's per-CPU FIQ, timer, and PMU sysregs here once AICv1
+	 * globals and CPU IDs are back.
+	 */
+	if (!fw_suspend)
+		aic_resume_boot_cpu();
+}
+
+void aic_sleep_restore(void)
+{
+	__aic_sleep_restore(aic_irqc, aic_sleep_fw_suspend());
 }
 
 /* Takes the next event, which also masks its line. */
@@ -1443,6 +1458,11 @@ static struct {
 	bool hibernation;
 } aic_sleep;
 
+static bool aic_sleep_fw_suspend(void)
+{
+	return aic_sleep.fw_suspend;
+}
+
 static int aic_syscore_suspend(void *data)
 {
 	struct aic_irq_chip *ic = aic_irqc;
@@ -1638,6 +1658,8 @@ struct aic_sleep_test_ctx {
 	bool fw_resume;
 	int cold_restore;
 	unsigned int boot_cpu_resumes;
+	void __iomem *check_base;
+	u32 cpu0_id_at_resume;
 	struct aic_irq_chip *orig_irqc;
 	typeof(aic_sleep) orig_sleep;
 };
@@ -1663,6 +1685,8 @@ static void aic_test_resume_boot_cpu(void)
 	struct kunit *test = kunit_get_current_test();
 	struct aic_sleep_test_ctx *ctx = test->priv;
 
+	if (ctx->check_base)
+		ctx->cpu0_id_at_resume = readl_relaxed(ctx->check_base + AIC_CPU_BLOCK(0));
 	ctx->boot_cpu_resumes++;
 }
 
@@ -1875,9 +1899,97 @@ static void aic_v1_syscore_hibernation_test(struct kunit *test)
 	aic_pm_notify(&aic_pm_nb, PM_POST_HIBERNATION, NULL);
 }
 
+static void aic_sleep_restore_boot_cpu_test(struct kunit *test)
+{
+	struct aic_sleep_test_ctx *ctx;
+	struct aic_irq_chip *ic;
+	u32 *saved_targets;
+	void *regs;
+	u32 i;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	regs = kunit_kzalloc(test, 0x6000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	ic->base = (void __iomem *)regs;
+	ic->info.version = 1;
+	ic->info.target_cpu = AIC_TARGET_CPU;
+	ic->info.mask_set = 0x4100;
+	ic->info.mask_clr = 0x4180;
+	ic->info.die_stride = 0x200;
+	ic->nr_die = 1;
+	ic->nr_irq = 32;
+
+	ic->sleep_masks = kunit_kcalloc(test, 1, sizeof(*ic->sleep_masks), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic->sleep_masks);
+	saved_targets = kunit_kcalloc(test, ic->nr_irq, sizeof(*saved_targets), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved_targets);
+	ic->sleep_targets = saved_targets;
+
+	for (i = 0; i < AIC_GLOBAL_CFG_WORDS; i++)
+		ic->sleep_globals[i] = 0x10000000U + i;
+	ic->sleep_cpu_ids[0] = 0x00000007U;
+	ic->sleep_targets[0] = BIT(0);
+	ic->sleep_targets[31] = BIT(3);
+	ic->sleep_masks[0] = 0x5a5a5a5aU;
+
+	ctx->check_base = ic->base;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, aic_resume_boot_cpu,
+				   aic_test_resume_boot_cpu);
+
+	/*
+	 * 1. Controllers without fw_suspend (such as T8103 AICv1) restore
+	 * AICv1 globals, CPU IDs, targets, and masks, then resume the boot CPU
+	 * so per-CPU FIQ, timer, and PMU sysregs are re-initialized.
+	 */
+	__aic_sleep_restore(ic, false);
+	for (i = 0; i < AIC_GLOBAL_CFG_WORDS; i++)
+		KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CONFIG + i * 4),
+				0x10000000U + i);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CPU_BLOCK(0)), 0x00000007U);
+	KUNIT_EXPECT_EQ(test, ctx->cpu0_id_at_resume, 0x00000007U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 31 * 4), BIT(3));
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + ic->info.mask_set), 0x5a5a5a5aU);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + ic->info.mask_clr), ~0x5a5a5a5aU);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+
+	/*
+	 * 2. Controllers with fw_suspend (AICv2/v3) defer boot CPU resume to
+	 * aic_syscore_resume(), so __aic_sleep_restore() must not invoke it.
+	 */
+	ctx->check_base = NULL;
+	ic->info.version = 2;
+	ic->sleep_targets = NULL;
+	ic->sleep_masks[0] = 0xa5a5a5a5U;
+	memset(regs, 0, 0x6000);
+	__aic_sleep_restore(ic, true);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + ic->info.mask_set), 0xa5a5a5a5U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + ic->info.mask_clr), ~0xa5a5a5a5U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+
+	/* 3. Non-fw_suspend controller without AICv1 targets still resumes boot CPU. */
+	__aic_sleep_restore(ic, false);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 2U);
+
+	/* 4. fw_suspend gating suppresses boot CPU resume even when targets are set. */
+	ic->info.version = 1;
+	ic->sleep_targets = saved_targets;
+	memset(regs, 0, 0x6000);
+	__aic_sleep_restore(ic, true);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CONFIG), 0x10000000U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 2U);
+}
+
 static struct kunit_case apple_aic_sleep_test_cases[] = {
 	KUNIT_CASE(aic_syscore_cold_restore_scope_test),
 	KUNIT_CASE(aic_v1_syscore_hibernation_test),
+	KUNIT_CASE(aic_sleep_restore_boot_cpu_test),
 	{}
 };
 
@@ -2264,6 +2376,15 @@ kunit_test_suites(&apple_aic_sleep_test_suite,
 		  &apple_aic_irq_test_suite);
 #endif
 #else
+static bool aic_sleep_fw_suspend(void)
+{
+	return false;
+}
+
+static void aic_resume_boot_cpu(void)
+{
+}
+
 static void __init aic_sleep_init(struct aic_irq_chip *irqc)
 {
 }

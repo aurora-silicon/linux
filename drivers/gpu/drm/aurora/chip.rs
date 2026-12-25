@@ -1721,6 +1721,23 @@ impl ChipSpec {
         self.is_classic() || self.is_tier3()
     }
 
+    /// Whether every fragment pass of a render command (including tiler-heap OOM partial
+    /// renders) stays ordered behind its fragment priors
+    /// (`DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS`): Classic (`submit_classic_render` with
+    /// `classic_fs_prior_wait` on `CL_R_FS_RING_OFF`, where Classic firmware serializes OOM
+    /// partial renders behind active prior GPU work), HAL300/HAL400 SKSM firmware, and HAL200
+    /// firmware that honors the TA `fragment_busy` interlock (`!is_sksm_v26b123()`).
+    /// `V26B123` HAL200 firmware (where `ta[0x7a4]` must remain 0) and Tier 3 do not advertise
+    /// this guarantee.
+    #[inline]
+    pub(crate) const fn ordered_partial_renders(&self) -> bool {
+        match self.cmd_abi {
+            CmdAbi::Classic => self.is_classic(),
+            CmdAbi::SksmHal200 => !self.is_sksm_v26b123(),
+            CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => true,
+        }
+    }
+
     /// Idle reclaim needs a drain check for every engine using the VM.
     #[inline]
     pub(crate) const fn private_heap(&self) -> bool {
@@ -3658,11 +3675,7 @@ impl T6040Calibration {
             }
             _ => return Err(EINVAL),
         };
-        for (c, &cm) in topo.core_masks.iter().enumerate().take(clusters) {
-            if cm != ((core_mask >> (c * 10)) & 0x3ff) {
-                return Err(EINVAL);
-            }
-        }
+        v::v26b123_check_cores(core_mask, &topo.core_masks[..clusters])?;
         let [max_power_mw] = read(dev, c"apple,max-power-mw")?;
         if !(1..=max_power_ceiling).contains(&max_power_mw)
             || read(dev, c"apple,perf-base-pstate")? != [1]
@@ -3754,31 +3767,10 @@ impl T6040Calibration {
                 cal.opp_volt_mv[i][lane] = main.core_uv[i][lane] / 1000;
             }
         }
-        for sel in [&cal.states_a, &cal.states_b] {
-            let mut prev = 0u64;
-            for &idx in &sel[1..] {
-                let i = usize::from(idx);
-                let mhz = main.hz[i] / 1_000_000;
-                if mhz <= prev
-                    || main.core_uv[i][..clusters]
-                        .iter()
-                        .any(|uv| !(400_000..=1_300_000).contains(uv))
-                {
-                    return Err(EINVAL);
-                }
-                prev = mhz;
-            }
+        for map in [&cal.states_a, &cal.states_b] {
+            v::v26b123_check_states(map, &main.hz, &main.core_uv, clusters)?;
         }
-        let freq = |idx: u8| u64::from(cal.opp_freq_mhz[usize::from(idx)]);
-        let (base, top) = (freq(cal.states_a[1]), freq(cal.states_a[10]));
-        if top <= base {
-            return Err(EINVAL);
-        }
-        for (&idx, &relative) in cal.states_a[1..].iter().zip(&cal.relative_b[1..]) {
-            if u64::from(relative) != 100 * (freq(idx) - base) / (top - base) {
-                return Err(EINVAL);
-            }
-        }
+        v::v26b123_check_relative(&cal.states_a, &cal.relative_b, &cal.opp_freq_mhz)?;
 
         let (cs_count, cs_freq_mhz, cs_volt_mv) = Self::read_aux_domain(dev, c"apple,cs-opp")?;
         let (afr_count, afr_freq_mhz, afr_volt_mv) = Self::read_aux_domain(dev, c"apple,afr-opp")?;

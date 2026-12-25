@@ -677,8 +677,10 @@ ASAHI_TESTS = {
     'aop-voicetrigger-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
-                             (['--old-ref', '24dc422773c9beb9e99ee9e1ab713e9d6abb1e7b'], PASS)]
-        + mutations('--mutation', ('no-work-release', 'no-slot-release', 'no-register-release'), [], PASS),
+                             (['--old-ref', '24dc422773c9beb9e99ee9e1ab713e9d6abb1e7b'], PASS),
+                             (['--old-ref', 'fca688be34254fd3c6c9699c4564ec125b4c4c1c'], PASS)]
+        + mutations('--mutation', ('no-work-release', 'no-slot-release', 'no-register-release',
+                                   'als-always-off'), [], PASS),
     'mtp-pm-tests.py': [(out(), PASS),
                          (out() + ['--old-transport', '4db3a5a22c43'], PASS),
                          (out() + ['--old-mouse', '62d2045d8928'], PASS)],
@@ -698,6 +700,10 @@ ASAHI_TESTS = {
     't8103-isp-dart-dapf-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-dapf-reg', 'drop-reg-names', 'wrong-reg-names',
                                    'wrong-dapf-addr', 'enable-j274', 'add-dapf-ranges'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't600x-ave-dart-dapf-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-dapf-reg', 'drop-reg-names', 'wrong-reg-names',
+                                   'wrong-dapf-addr', 'add-dapf-ranges', 'drop-die1-dapf'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8103-spmi-monitor-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('disable-monitor', 'restore-pmic1-irq',
@@ -742,7 +748,9 @@ ASAHI_TESTS = {
                                    'mbox-nomap-not-kept', 'no-t8103-exclude',
                                    'reject-identity-dma-ranges'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
-        + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
+        + mutations('--mutation', ('m1-layout', 'cycles-fixed-only',
+                                   'pmc7-anywhere', 'expose-8-9',
+                                   'flags-in-event'), []),
     # 255761f1d55f leaves streams on a domain whose paging attach failed part way.
     'apple-dart-attach-undo-tests.py': [([], PASS),
                                         (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'],
@@ -889,7 +897,9 @@ ASAHI_TESTS = {
         '--mutation', (
             'drop-disconnect-carrier', 'drop-link-down-carrier',
             'drop-worker-carrier-guard',
-            'drop-disconnect-wedge', 'drop-link-down-wedge'), out()),
+            'drop-disconnect-wedge', 'drop-link-down-wedge',
+            'carrier-on-given-up', 'carrier-on-given-up-roam', 'drop-ibss-carrier',
+            'drop-awdl-carrier', 'drop-awdl-carrier-roam'), out()),
     'brcmf-suspend-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('country-gate', 'queue-reasons', 'worker-gate',
                                    'resume-order', 'tx-drain', 'lpas-resume',
@@ -909,6 +919,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
     'brcmfmac-sleep-lifetime-tests.py': [([], PASS)],
+    'bt-mgmt-le-coded-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ignore-broken-le-coded',), out()),
     'macsmc-session-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('stale-generation', 'skip-rail-check', 'keep-lane'), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
@@ -1108,7 +1120,8 @@ ASAHI_TESTS = {
                                    'poison-vm-on-deferred-fail-pub', 'no-ebusy-retry-arm',
                                    'no-ebusy-timeout', 'keep-ebusy-wait-on-withdraw',
                                    'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
-                                   'early-empty-retire'), out()),
+                                   'early-empty-retire', 'no-compute-recheck',
+                                   'keep-recheck-on-stop', 'keep-pmp-floor-on-failure'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),

@@ -7,6 +7,8 @@
 
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/unaligned.h>
 
 /* Every address filter window must lie inside a window the firmware is mapped. */
@@ -419,6 +421,7 @@ static void isp_test_pm_refused_sleep(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, isp);
 	isp->hw = &hw;
+	mutex_init(&isp->video_lock);
 	apple_isp_firmware_init(isp);
 	kunit_activate_static_stub(test, apple_isp_pm_restart, isp_test_pm_restart);
 	for (unsigned int r = 0; r < ARRAY_SIZE(runs); r++) {
@@ -517,6 +520,48 @@ static void isp_test_pm_hibernation(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, isp->pm_post_armed);
 }
 
+struct isp_test_pm_start {
+	struct apple_isp isp;
+	struct work_struct work;
+	struct completion locked;
+};
+
+/* A stream start as far as the PM notifier sees it: it takes the ANE late. */
+static void isp_test_pm_start_work(struct work_struct *work)
+{
+	struct isp_test_pm_start *s = container_of(work, struct isp_test_pm_start, work);
+
+	mutex_lock(&s->isp.video_lock);
+	complete(&s->locked);
+	msleep(50);
+	/* Only compared with NULL. */
+	WRITE_ONCE(s->isp.ane, (struct apple_ane *)s);
+	mutex_unlock(&s->isp.video_lock);
+}
+
+/* A sleep that finds the first stream still starting stops it, too. */
+static void isp_test_pm_starting_stream(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {};
+	struct isp_test_pm_start *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->isp.hw = &hw;
+	mutex_init(&s->isp.video_lock);
+	apple_isp_firmware_init(&s->isp);
+	init_completion(&s->locked);
+	INIT_WORK(&s->work, isp_test_pm_start_work);
+	kunit_activate_static_stub(test, apple_isp_pm_suspend_stream,
+				   isp_test_pm_suspend_stream);
+
+	isp_test_suspends = 0;
+	schedule_work(&s->work);
+	wait_for_completion(&s->locked);
+	apple_isp_pm_notify(&s->isp.pm_nb, PM_SUSPEND_PREPARE, NULL);
+	flush_work(&s->work);
+	KUNIT_EXPECT_EQ(test, isp_test_suspends, 1);
+}
+
 static void isp_test_t8122_peer_doorbell(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8122.peer_doorbell, 0x2a5468000ULL);
@@ -596,6 +641,7 @@ static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_sensor_sysfs),
 	KUNIT_CASE(isp_test_pm_refused_sleep),
 	KUNIT_CASE(isp_test_pm_hibernation),
+	KUNIT_CASE(isp_test_pm_starting_stream),
 	KUNIT_CASE(isp_test_t8122_peer_doorbell),
 	KUNIT_CASE(isp_test_t6030_peer_doorbell),
 	KUNIT_CASE(isp_test_t8140_peer_doorbell),

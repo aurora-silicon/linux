@@ -1826,13 +1826,18 @@ static void dchid_handle_ready(struct dockchannel_hid *dchid, void *data, size_t
 
 	/* When STM is ready, grab global device info */
 	if (!strcmp(iface->name, "stm")) {
-		ret = dchid_get_report_cmd(iface, STM_REPORT_ID, &dchid->device_id,
-					   sizeof(dchid->device_id));
-		if (ret < sizeof(dchid->device_id)) {
+		struct dchid_stm_id id;
+
+		ret = dchid_get_report_cmd(iface, STM_REPORT_ID, &id, sizeof(id));
+		if (ret >= (int)sizeof(id)) {
+			dchid->device_id = id;
+		} else {
 			dev_warn(iface->dchid->dev, "Failed to get device ID from STM!\n");
 			/* Fake it and keep going. Things might still work... */
-			memset(&dchid->device_id, 0, sizeof(dchid->device_id));
-			dchid->device_id.vendor_id = HOST_VENDOR_ID_APPLE;
+			if (!dchid->id_ready) {
+				memset(&dchid->device_id, 0, sizeof(dchid->device_id));
+				dchid->device_id.vendor_id = HOST_VENDOR_ID_APPLE;
+			}
 		}
 		ret = dchid_get_report_cmd(iface, STM_REPORT_SERIAL, dchid->serial,
 					   sizeof(dchid->serial) - 1);

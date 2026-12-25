@@ -923,6 +923,235 @@ static void pasemi_irq_timeout_sync_and_late_isolation_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->sync_calls, 2U);
 }
 
+static void pasemi_waitready_poll_error_flags_test(struct kunit *test)
+{
+	static const struct {
+		u32 flag;
+		int expected;
+	} cases[] = {
+		{ SMSTA_MTN, -ENXIO },
+		{ SMSTA_MTA, -EBUSY },
+		{ SMSTA_TOM, -EIO },
+		{ SMSTA_MTO, -ETIME },
+	};
+	struct pasemi_pm_test *ctx = test->priv;
+	int i;
+
+	pasemi_test_mmio(test, SMSTA_MTE);
+	ctx->smbus.use_irq = 0;
+
+	/* Polling mode must wake immediately on every bus error without XEN. */
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		iowrite32(cases[i].flag | SMSTA_MTE,
+			  ctx->smbus.ioaddr + REG_SMSTA);
+		KUNIT_EXPECT_EQ(test, pasemi_smb_waitready(&ctx->smbus),
+				cases[i].expected);
+	}
+}
+
+struct pasemi_irq_err_worker {
+	struct pasemi_smbus *smbus;
+	struct task_struct *task;
+	struct completion started;
+	u32 status_flag;
+	u32 observed_imask;
+	irqreturn_t irq_ret;
+};
+
+static int pasemi_irq_err_fn(void *data)
+{
+	struct pasemi_irq_err_worker *w = data;
+	unsigned long deadline = jiffies + pasemi_test_race_timeout();
+	u32 mask = 0;
+
+	complete(&w->started);
+	while (!kthread_should_stop()) {
+		mask = ioread32(w->smbus->ioaddr + REG_IMASK);
+		if (mask)
+			break;
+		if (time_after(jiffies, deadline))
+			break;
+		usleep_range(100, 200);
+	}
+
+	w->observed_imask = mask;
+	if (mask && !kthread_should_stop()) {
+		iowrite32(w->status_flag | SMSTA_MTE,
+			  w->smbus->ioaddr + REG_SMSTA);
+		w->irq_ret = pasemi_irq_handler(0, w->smbus);
+	}
+
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (!kthread_should_stop())
+			schedule();
+		__set_current_state(TASK_RUNNING);
+	}
+	return 0;
+}
+
+static void pasemi_irq_err_cleanup(void *data)
+{
+	struct pasemi_irq_err_worker *w = data;
+
+	kthread_stop(w->task);
+	put_task_struct(w->task);
+}
+
+static void pasemi_waitready_irq_error_flags_test(struct kunit *test)
+{
+	static const struct {
+		u32 flag;
+		int expected;
+	} cases[] = {
+		{ SMSTA_TOM, -EIO },
+		{ SMSTA_MTO, -ETIME },
+		{ SMSTA_MTA, -EBUSY },
+		{ SMSTA_MTN, -ENXIO },
+	};
+	struct pasemi_pm_test *ctx = test->priv;
+	int i;
+
+	pasemi_test_mmio(test, SMSTA_MTE);
+	ctx->smbus.use_irq = 1;
+
+	/* IRQ mode unmasks all error flags and wakes immediately on each. */
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct pasemi_irq_err_worker *w;
+
+		w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, w);
+		w->smbus = &ctx->smbus;
+		w->status_flag = cases[i].flag;
+		w->irq_ret = IRQ_NONE;
+		init_completion(&w->started);
+		w->task = kthread_create(pasemi_irq_err_fn, w,
+					 "pasemi-irq-err");
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, w->task);
+		get_task_struct(w->task);
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test,
+							  pasemi_irq_err_cleanup,
+							  w),
+				0);
+		wake_up_process(w->task);
+		KUNIT_ASSERT_NE(test,
+				wait_for_completion_timeout(&w->started,
+							    pasemi_test_race_timeout()),
+				0UL);
+
+		iowrite32(SMSTA_MTE, ctx->smbus.ioaddr + REG_SMSTA);
+		kunit_activate_static_stub(test, pasemi_irq_timeout,
+					   pasemi_test_race_timeout);
+		KUNIT_EXPECT_EQ(test, pasemi_smb_waitready(&ctx->smbus),
+				cases[i].expected);
+		kunit_deactivate_static_stub(test, pasemi_irq_timeout);
+		kunit_release_action(test, pasemi_irq_err_cleanup, w);
+		KUNIT_EXPECT_EQ(test, w->observed_imask, (u32)SMSTA_WAIT_MASK);
+		KUNIT_EXPECT_EQ(test, w->irq_ret, IRQ_HANDLED);
+		KUNIT_EXPECT_EQ(test, ioread32(ctx->smbus.ioaddr + REG_IMASK),
+				0U);
+	}
+
+	/* Delayed-IRQ timeout path also preserves TOM/MTA error codes. */
+	iowrite32(SMSTA_TOM | SMSTA_MTE, ctx->smbus.ioaddr + REG_SMSTA);
+	KUNIT_EXPECT_EQ(test, pasemi_smb_waitready(&ctx->smbus), -EIO);
+
+	iowrite32(SMSTA_MTA | SMSTA_MTE, ctx->smbus.ioaddr + REG_SMSTA);
+	KUNIT_EXPECT_EQ(test, pasemi_smb_waitready(&ctx->smbus), -EBUSY);
+}
+
+static void pasemi_i2c_repeated_start_read_test(struct kunit *test)
+{
+	struct pasemi_pm_test *ctx = test->priv;
+	struct pasemi_fifo_model *f = pasemi_test_fifo_setup(test, ctx);
+	u8 rx0[2] = {};
+	u8 rx1[2] = {};
+	u8 tx1 = 0x55;
+	struct i2c_msg rd_rd[2] = {
+		{ .addr = 0x10, .flags = I2C_M_RD, .len = 2, .buf = rx0 },
+		{ .addr = 0x10, .flags = I2C_M_RD, .len = 2, .buf = rx1 },
+	};
+	struct i2c_msg rd_wr[2] = {
+		{ .addr = 0x10, .flags = I2C_M_RD, .len = 2, .buf = rx0 },
+		{ .addr = 0x10, .flags = 0, .len = 1, .buf = &tx1 },
+	};
+
+	/* Repeated-START read followed by final read: no STOP on first msg. */
+	f->len_read_status = SMSTA_MRNE;
+	f->rx_queue[0] = 0x11;
+	f->rx_queue[1] = 0x22;
+	f->rx_queue[2] = 0x33;
+	f->rx_queue[3] = 0x44;
+	f->rx_len = 4;
+	f->rx_pos = 0;
+	f->tx_count = 0;
+	f->resets = 0;
+	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, rd_rd, 2),
+			2);
+	KUNIT_ASSERT_EQ(test, f->tx_count, 4U);
+	KUNIT_EXPECT_EQ(test, f->tx_log[0], (u32)(MTXFIFO_START | 0x21));
+	KUNIT_EXPECT_EQ(test, f->tx_log[1], (u32)(2 | MTXFIFO_READ));
+	KUNIT_EXPECT_EQ(test, f->tx_log[2], (u32)(MTXFIFO_START | 0x21));
+	KUNIT_EXPECT_EQ(test, f->tx_log[3],
+			(u32)(2 | MTXFIFO_READ | MTXFIFO_STOP));
+	KUNIT_EXPECT_EQ(test, f->resets, 0U);
+	KUNIT_EXPECT_EQ(test, rx0[0], 0x11);
+	KUNIT_EXPECT_EQ(test, rx0[1], 0x22);
+	KUNIT_EXPECT_EQ(test, rx1[0], 0x33);
+	KUNIT_EXPECT_EQ(test, rx1[1], 0x44);
+
+	/* Repeated-START read followed by final write. */
+	memset(rx0, 0, sizeof(rx0));
+	f->rx_queue[0] = 0xaa;
+	f->rx_queue[1] = 0xbb;
+	f->rx_len = 2;
+	f->rx_pos = 0;
+	f->tx_count = 0;
+	f->resets = 0;
+	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, rd_wr, 2),
+			2);
+	KUNIT_ASSERT_EQ(test, f->tx_count, 4U);
+	KUNIT_EXPECT_EQ(test, f->tx_log[0], (u32)(MTXFIFO_START | 0x21));
+	KUNIT_EXPECT_EQ(test, f->tx_log[1], (u32)(2 | MTXFIFO_READ));
+	KUNIT_EXPECT_EQ(test, f->tx_log[2], (u32)(MTXFIFO_START | 0x20));
+	KUNIT_EXPECT_EQ(test, f->tx_log[3], (u32)(0x55 | MTXFIFO_STOP));
+	KUNIT_EXPECT_EQ(test, f->resets, 0U);
+	KUNIT_EXPECT_EQ(test, rx0[0], 0xaa);
+	KUNIT_EXPECT_EQ(test, rx0[1], 0xbb);
+
+	/* Bus error during repeated-START read aborts before second msg. */
+	f->len_read_status = SMSTA_MTN;
+	f->rx_len = 0;
+	f->rx_pos = 0;
+	f->tx_count = 0;
+	f->resets = 0;
+	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, rd_rd, 2),
+			-ENXIO);
+	KUNIT_EXPECT_EQ(test, f->tx_count, 2U);
+	KUNIT_EXPECT_GT(test, f->resets, 0U);
+
+	f->len_read_status = SMSTA_MTA;
+	f->tx_count = 0;
+	f->resets = 0;
+	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, rd_rd, 2),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, f->tx_count, 2U);
+	KUNIT_EXPECT_GT(test, f->resets, 0U);
+
+	/* Short RX (only 1 of 2 bytes arrives) times out and resets. */
+	f->len_read_status = SMSTA_MRNE;
+	f->rx_queue[0] = 0xcc;
+	f->rx_len = 1;
+	f->rx_pos = 0;
+	f->tx_count = 0;
+	f->resets = 0;
+	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, rd_rd, 2),
+			-ETIME);
+	KUNIT_EXPECT_EQ(test, f->tx_count, 2U);
+	KUNIT_EXPECT_GT(test, f->resets, 0U);
+}
+
 static struct kunit_case pasemi_pm_test_cases[] = {
 	KUNIT_CASE(pasemi_i2c_resume_failure_test),
 	KUNIT_CASE(pasemi_smb_resume_failure_test),
@@ -938,6 +1167,9 @@ static struct kunit_case pasemi_pm_test_cases[] = {
 	KUNIT_CASE(pasemi_irq_concurrent_spurious_waitready_test),
 	KUNIT_CASE(pasemi_irq_timeout_completed_status_test),
 	KUNIT_CASE(pasemi_irq_timeout_sync_and_late_isolation_test),
+	KUNIT_CASE(pasemi_waitready_poll_error_flags_test),
+	KUNIT_CASE(pasemi_waitready_irq_error_flags_test),
+	KUNIT_CASE(pasemi_i2c_repeated_start_read_test),
 	KUNIT_CASE(pasemi_smb_block_write_zero_len_test),
 	KUNIT_CASE(pasemi_smb_block_read_empty_fifo_test),
 	KUNIT_CASE(pasemi_smb_block_read_invalid_and_valid_len_test),
