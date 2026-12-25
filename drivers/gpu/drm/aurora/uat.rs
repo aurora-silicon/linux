@@ -1251,15 +1251,32 @@ impl PgTable {
     /// gives the physical address of page `i`, asked for in increasing order. Never fails and
     /// never stops on a signal, so a range is either written completely or, if `prepare` failed,
     /// not at all.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn write_user(
         &mut self,
         va: u64,
         size: u64,
         prot: u32,
+        phys: impl FnMut(usize) -> u64,
+    ) {
+        self.write_user_with_cont(va, size, prot, true, phys);
+    }
+
+    /// Write user leaf entries over `[va, va + size)`, which `prepare` has covered, with explicit
+    /// control over whether aligned 2 MiB contiguous runs may form `PTE_CONT` groups. Callers
+    /// whose mappings may undergo live partial sub-range rebinds (such as `VM_BIND` sparse
+    /// resources) pass `allow_cont = false` so 16 KiB leaves are emitted and partial tile
+    /// rebinds never trigger a live `PTE_CONT` BBM split.
+    pub(crate) fn write_user_with_cont(
+        &mut self,
+        va: u64,
+        size: u64,
+        prot: u32,
+        allow_cont: bool,
         mut phys: impl FnMut(usize) -> u64,
     ) {
         let leaf_template = self.store_pte(encode_user_pte(0, prot));
-        self.write_leaves(va, size, None, true, |i| {
+        self.write_leaves(va, size, None, allow_cont, |i| {
             (phys(i) & PTE_ADDR_MASK) | leaf_template
         });
     }
@@ -1639,9 +1656,11 @@ impl PgTable {
     /// set) over `[va, va + size)`, which `prepare` has covered: each L3 table's run of entries
     /// at once, cleaned once without a barrier (the caller's barrier and TLB invalidation follow).
     /// With `link`, a whole slot without a table of its own links that constant table instead, its
-    /// L2 entries cleaned once per L2 table. Only `write_user` passes `allow_cont = true` so
-    /// firmware and constant mappings never take the `PTE_CONT` path. Never fails and never stops
-    /// on a signal.
+    /// L2 entries cleaned once per L2 table. Callers pass `allow_cont = true` only for whole-BO
+    /// mappings (`BIND_ON_CREATE`) that do not undergo live partial sub-range rebinds; `VM_BIND`,
+    /// constant, and firmware writes pass `allow_cont = false` so they never form new `PTE_CONT`
+    /// groups while accounted user tables still run BBM when overwriting pre-existing `PTE_CONT`
+    /// entries. Never fails and never stops on a signal.
     fn write_leaves(
         &mut self,
         va: u64,
@@ -1698,11 +1717,11 @@ impl PgTable {
                 continue;
             }
             /* Fast 2 MiB PTE_CONT path for accounted user VMs (leaves kernel FW tables on 16 KiB).
-             * Skip the outlined path for `< 2 MiB` writes into empty L3s (or when no `PTE_CONT`
-             * blocks exist), which cannot form or split a contiguous group. */
-            if allow_cont
-                && link.is_none()
-                && ((cont_en && run >= CONT_PAGES) || (self.cont_blocks != 0 && prev_mapped != 0))
+             * Skip the outlined path for `< 2 MiB` / non-cont writes into empty L3s (or when no
+             * `PTE_CONT` blocks exist), while still entering it with `cont_en = false` if an
+             * accounted user write overlaps pre-existing `PTE_CONT` entries that require BBM. */
+            if (cont_en && run >= CONT_PAGES)
+                || (self.accounted && self.cont_blocks != 0 && prev_mapped != 0)
             {
                 self.write_leaves_cont(tbl, l1, l2, l3, run, prev_mapped, idx, cont_en, &mut pte);
                 idx += run;
@@ -4403,6 +4422,99 @@ mod tests {
             crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS),
             base_blocks
         );
+        free_pt(&mut pt);
+    }
+
+    #[test]
+    fn test_cont_pte_allow_cont_policy() {
+        use super::{
+            CONT_PAGES, CONT_SIZE, PTE_ADDR_MASK, PTE_CONT, UAT_STAT_BBM_TLBI,
+            UAT_STAT_CONT_BLOCKS, UAT_STAT_CONT_SPLITS, UAT_STAT_MISS_ALIGN, UAT_STAT_MISS_CONTIG,
+            UAT_STAT_MISS_PA_ALIGN,
+        };
+        let base_blocks = crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS);
+        let mut pt = PgTable::new_user(core::ptr::null_mut()).unwrap();
+        pt.native_gpu = true;
+        pt.live_asid = 3;
+
+        let va = 0x24_0000_0000u64;
+        let pa = 0x8_0000_0000u64;
+        let pa2 = 0x9_0000_0000u64;
+        let scratch = 0xa_0000_4000u64;
+        pt.prepare(va, 2 * CONT_SIZE).unwrap();
+
+        /* 1. Sparse / VM_BIND path (`allow_cont = false`) never forms PTE_CONT even on
+         *    2 MiB-aligned contiguous physical memory, and never increments miss counters. */
+        let miss_pa0 = crate::shim::uat_stat_get(UAT_STAT_MISS_PA_ALIGN);
+        let miss_cg0 = crate::shim::uat_stat_get(UAT_STAT_MISS_CONTIG);
+        let miss_al0 = crate::shim::uat_stat_get(UAT_STAT_MISS_ALIGN);
+        let tlbi0 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        let splits0 = crate::shim::uat_stat_get(UAT_STAT_CONT_SPLITS);
+        pt.write_user_with_cont(va, 2 * CONT_SIZE, VM_RW | VM_CA, false, |i| {
+            pa + (i as u64) * PG
+        });
+        assert_eq!(pt.cont_blocks, 0);
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, pa);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS), base_blocks);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_PA_ALIGN), miss_pa0);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_CONTIG), miss_cg0);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_ALIGN), miss_al0);
+
+        /* Partial 64 KiB (4-page) tile rebind inside that 2 MiB sparse mapping touches zero
+         * neighbour entries and issues zero BBM splits / TLBIs. */
+        assert_eq!(pt.clear_range(va + 4 * PG, 4 * PG), 4);
+        pt.write_user_with_cont(va + 4 * PG, 4 * PG, VM_RW | VM_CA, false, |i| {
+            pa2 + (i as u64) * PG
+        });
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_CONT_SPLITS), splits0);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, pa);
+        assert_eq!(pt.lookup(va + 3 * PG) & PTE_ADDR_MASK, pa + 3 * PG);
+        assert_eq!(pt.lookup(va + 4 * PG) & PTE_ADDR_MASK, pa2);
+        assert_eq!(pt.lookup(va + 8 * PG) & PTE_ADDR_MASK, pa + 8 * PG);
+        assert_eq!(pt.clear_range(va, 2 * CONT_SIZE), 2 * CONT_PAGES as u64);
+
+        /* 2. Whole-BO BIND_ON_CREATE (`allow_cont = true`) forms 2 MiB PTE_CONT groups, and an
+         *    `allow_cont = false` overwrite (e.g. evict_user_mappings_to_scratch on an uncached
+         *    mapping) still runs batched BBM before replacing them with 16 KiB scratch leaves. */
+        pt.write_user_with_cont(va, 2 * CONT_SIZE, VM_RW, true, |i| pa + (i as u64) * PG);
+        assert_eq!(pt.cont_blocks, 2);
+        assert_ne!(pt.lookup(va) & PTE_CONT, 0);
+        assert_ne!(pt.lookup(va + CONT_SIZE) & PTE_CONT, 0);
+
+        let tlbi1 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        let miss_pa1 = crate::shim::uat_stat_get(UAT_STAT_MISS_PA_ALIGN);
+        pt.write_user_with_cont(va, 2 * CONT_SIZE, VM_RW, false, |_| scratch);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi1 + 1);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_PA_ALIGN), miss_pa1);
+        assert_eq!(pt.cont_blocks, 0);
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, scratch);
+        assert_eq!(pt.lookup(va + CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + CONT_SIZE) & PTE_ADDR_MASK, scratch);
+
+        /* 3. Partial `allow_cont = false` overwrite of a live PTE_CONT group still splits via BBM
+         *    and leaves neighbours valid on 16 KiB entries. */
+        assert_eq!(pt.clear_range(va, 2 * CONT_SIZE), 2 * CONT_PAGES as u64);
+        pt.write_user_with_cont(va, CONT_SIZE, VM_RW, true, |i| pa + (i as u64) * PG);
+        assert_eq!(pt.cont_blocks, 1);
+        let tlbi2 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        let splits2 = crate::shim::uat_stat_get(UAT_STAT_CONT_SPLITS);
+        pt.write_user_with_cont(va + 4 * PG, 4 * PG, VM_RW, false, |i| {
+            pa2 + (i as u64) * PG
+        });
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_CONT_SPLITS), splits2 + 1);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi2 + 1);
+        assert_eq!(pt.cont_blocks, 0);
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, pa);
+        assert_eq!(pt.lookup(va + 4 * PG) & PTE_ADDR_MASK, pa2);
+        assert_eq!(pt.lookup(va + 8 * PG) & PTE_ADDR_MASK, pa + 8 * PG);
+
+        assert_eq!(pt.unmap_range(va, 2 * CONT_SIZE), CONT_PAGES as u64);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS), base_blocks);
         free_pt(&mut pt);
     }
 }

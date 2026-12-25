@@ -932,7 +932,8 @@ mod tests {
         for (start, pgs, prot) in [(0, 4, c_rw), (6, 2, VM_RW), (10, 2, c_ro)] {
             pt.write_user(base + start * PG, pgs * PG, prot, |i| phys(start + i as u64));
             maps.insert(base + start * PG, vm::VmMapping {
-                size: pgs * PG, bo_offset: 0, prot, single_page: false, evicted: false, _bo: None,
+                size: pgs * PG, bo_offset: 0, prot, single_page: false, allow_cont: false,
+                evicted: false, _bo: None,
             });
         }
         eqs!(maps.count_overlapping_cached(base + 5 * PG, 4 * PG) => (1, false),
@@ -1160,7 +1161,8 @@ mod tests {
     fn test_vm_mapping_trim_and_split() {
         const PG: u64 = 0x4000;
         let mk = |size, bo_offset, single_page| vm::VmMapping {
-            size, bo_offset, prot: VM_RW, single_page, evicted: false, _bo: None,
+            size, bo_offset, prot: VM_RW, single_page, allow_cont: false, evicted: false,
+            _bo: None,
         };
         let span = |m: Option<(u64, &vm::VmMapping)>| m.map(|(s, m)| (s, m.size, m.bo_offset));
         let mut maps = vm::Mappings::new();
@@ -1211,7 +1213,8 @@ mod tests {
             if xorshift64(&mut seed, 3) != 0 {
                 let bo_offset = xorshift64(&mut seed, 64) * PG;
                 maps.insert(va, vm::VmMapping {
-                    size, bo_offset, prot: id, single_page: false, evicted: false, _bo: None,
+                    size, bo_offset, prot: id, single_page: false, allow_cont: false,
+                    evicted: false, _bo: None,
                 });
                 for p in first..first + len {
                     *ok!(model.get_mut(p as usize)) = Some((id, bo_offset + (p - first) * PG));
@@ -5123,7 +5126,8 @@ mod tests {
             let va = base + n * PG;
             pt.write_user(va, PG, prot, |_| data);
             maps.insert(va, vm::VmMapping {
-                size: PG, bo_offset: n * PG, prot, single_page: false, evicted: false, _bo: None,
+                size: PG, bo_offset: n * PG, prot, single_page: false, allow_cont: false,
+                evicted: false, _bo: None,
             });
         }
         let flushes = core::cell::Cell::new(0);
