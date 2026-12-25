@@ -125,6 +125,88 @@ use kernel::{
 };
 
 const SETTLE_MS: time::Msecs = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettleAction {
+    Advance,
+    Wait(time::Msecs),
+}
+
+/// Decide whether `PHASE_ATTACH` has been quiet long enough to advance or how
+/// many milliseconds remain.
+///
+/// Waits up to `first_response_ms` from `phase_start_ns` for the first
+/// endpoint to be advertised (boot acks count as RX traffic, not endpoints),
+/// then waits until `quiet_ms` of mailbox silence has elapsed since the most
+/// recent RX message (or phase start if none arrived).
+fn attach_settle_action(
+    phase_start_ns: u64,
+    last_rx_ns: u64,
+    now_ns: u64,
+    has_endpoint: bool,
+    quiet_ms: time::Msecs,
+    first_response_ms: time::Msecs,
+) -> SettleAction {
+    let start_ns = if phase_start_ns == 0 {
+        now_ns
+    } else {
+        phase_start_ns
+    };
+    let quiet_ref = last_rx_ns.max(start_ns);
+    let quiet_elapsed_ms = now_ns.saturating_sub(quiet_ref) / 1_000_000;
+
+    if !has_endpoint {
+        let wait_elapsed_ms = now_ns.saturating_sub(start_ns) / 1_000_000;
+        if wait_elapsed_ms < u64::from(first_response_ms) {
+            let rem = u64::from(first_response_ms) - wait_elapsed_ms;
+            let delay = rem.min(u64::from(quiet_ms)).max(1) as time::Msecs;
+            return SettleAction::Wait(delay);
+        }
+    }
+
+    if quiet_elapsed_ms >= u64::from(quiet_ms) {
+        SettleAction::Advance
+    } else {
+        let rem = (u64::from(quiet_ms) - quiet_elapsed_ms).max(1) as time::Msecs;
+        SettleAction::Wait(rem)
+    }
+}
+
+/// Decide whether `PHASE_EXCHANGE` has been quiet long enough to advance or
+/// how many milliseconds remain.
+///
+/// Waits for `quiet_ms` of mailbox silence since the most recent RX message
+/// (or phase start), and while `EP_SKS` has not yet been advertised keeps
+/// waiting until mailbox quiet time reaches `exchange_timeout_ms`.
+fn exchange_settle_action(
+    phase_start_ns: u64,
+    last_rx_ns: u64,
+    now_ns: u64,
+    has_sks: bool,
+    quiet_ms: time::Msecs,
+    exchange_timeout_ms: time::Msecs,
+) -> SettleAction {
+    let start_ns = if phase_start_ns == 0 {
+        now_ns
+    } else {
+        phase_start_ns
+    };
+    let quiet_ref = last_rx_ns.max(start_ns);
+    let quiet_elapsed_ms = now_ns.saturating_sub(quiet_ref) / 1_000_000;
+
+    if quiet_elapsed_ms < u64::from(quiet_ms) {
+        let rem = (u64::from(quiet_ms) - quiet_elapsed_ms).max(1) as time::Msecs;
+        return SettleAction::Wait(rem);
+    }
+
+    if !has_sks && quiet_elapsed_ms < u64::from(exchange_timeout_ms) {
+        let rem = u64::from(exchange_timeout_ms) - quiet_elapsed_ms;
+        let delay = rem.min(u64::from(quiet_ms)).max(1) as time::Msecs;
+        return SettleAction::Wait(delay);
+    }
+
+    SettleAction::Advance
+}
 /// Messages on an endpoint without a handler are logged this many times per
 /// boot; diag/unhandled_messages counts them all.
 const UNHANDLED_LOG_LIMIT: u32 = 4;
@@ -1295,8 +1377,8 @@ struct SepData {
     rx: rxring::RxRing,
 
     rx_count: Atomic<u64>,
-    settle_mark: Atomic<u64>,
-    settle_idle_ticks: Atomic<u64>,
+    last_rx_ns: Atomic<u64>,
+    settle_start_ns: Atomic<u64>,
 
     registered: Atomic<bool>,
 
@@ -1708,8 +1790,8 @@ impl SepData {
                 rng_survey_attempts: Atomic::new(0),
                 rx: rxring::RxRing::new(),
                 rx_count: Atomic::new(0),
-                settle_mark: Atomic::new(0),
-                settle_idle_ticks: Atomic::new(0),
+                last_rx_ns: Atomic::new(0),
+                settle_start_ns: Atomic::new(shim::monotonic_ns()),
                 registered: Atomic::new(false),
                 shutting_down: Atomic::new(false),
                 capture_epoch: Atomic::new(0),
@@ -1828,6 +1910,7 @@ impl SepData {
                     self.dev,
                     "boot: IMG4 acknowledged; the SEP owns the shared-memory table\n"
                 );
+                self.settle_start_ns.store(shim::monotonic_ns(), Release);
                 self.registered.store(true, Relaxed);
             }
             _ => {
@@ -3667,6 +3750,9 @@ impl SepData {
     fn drain(&self) -> u32 {
         let mut n: u32 = 0;
         while let Some(msg) = self.rx.pop() {
+            // Stamp before dispatch so a settle tick that observes an endpoint
+            // registered by `dispatch` cannot pair it with a stale `last_rx_ns`.
+            self.last_rx_ns.store(shim::monotonic_ns(), Release);
             self.dispatch(msg);
             n += 1;
         }
@@ -3678,14 +3764,17 @@ impl SepData {
         n
     }
 
-
-    fn arm_settle(this: &Arc<SepData>) {
+    fn arm_settle_after(this: &Arc<SepData>, delay_ms: time::Msecs) {
         if this.shutting_down.load(Relaxed) {
             return;
         }
-        let delay = time::msecs_to_jiffies(SETTLE_MS);
+        let delay = time::msecs_to_jiffies(delay_ms).max(1);
         let _ = workqueue::system_dfl()
             .enqueue_delayed::<Arc<SepData>, SETTLE_WORK_ID>(this.clone(), delay);
+    }
+
+    fn arm_settle(this: &Arc<SepData>) {
+        Self::arm_settle_after(this, SETTLE_MS);
     }
 
     fn settle_tick(this: &Arc<SepData>) {
@@ -3698,28 +3787,29 @@ impl SepData {
     }
 
     fn tick_attach(this: &Arc<SepData>) {
-        let now = this.rx_count.load(Relaxed);
+        let phase_start_ns = this.settle_start_ns.load(Acquire);
+        let has_endpoint = this.endpoint_count() > 0;
+        let last_rx_ns = this.last_rx_ns.load(Acquire);
+        let now_ns = shim::monotonic_ns();
 
         // HW: the SEP takes ~265 ms to answer a warm registration, and on the
         // cold-boot path J316s starts discovery ~370 ms after the IMG4 ack.
         // The boot acks count as traffic, so wait for the first endpoint, not
         // the first message, or a quiet gap after IMG4 ends the attach early.
-        if this.endpoint_count() == 0 {
-            let ticks = this.settle_idle_ticks.load(Relaxed).wrapping_add(1);
-            this.settle_idle_ticks.store(ticks, Relaxed);
-            if ticks.saturating_mul(u64::from(SETTLE_MS)) < u64::from(FIRST_RESPONSE_MS) {
-                Self::arm_settle(this);
-                return;
-            }
-        }
-
-        if now != this.settle_mark.load(Relaxed) {
-            this.settle_mark.store(now, Relaxed);
-            Self::arm_settle(this);
+        if let SettleAction::Wait(delay_ms) = attach_settle_action(
+            phase_start_ns,
+            last_rx_ns,
+            now_ns,
+            has_endpoint,
+            SETTLE_MS,
+            FIRST_RESPONSE_MS,
+        ) {
+            Self::arm_settle_after(this, delay_ms);
             return;
         }
 
-        if this.endpoint_count() == 0 {
+        let now = this.rx_count.load(Relaxed);
+        if !has_endpoint {
             dev_err_ratelimited!(
                 this.dev,
                 "attach: {} messages received but no endpoint advertised; xART and key store cannot run\n",
@@ -3753,22 +3843,17 @@ impl SepData {
             return;
         }
 
+        this.settle_start_ns.store(shim::monotonic_ns(), Release);
         this.phase.store(PHASE_EXCHANGE, Relaxed);
-        this.settle_mark.store(this.rx_count.load(Relaxed), Relaxed);
-        this.settle_idle_ticks.store(0, Relaxed);
         this.release_deferred_query();
         Self::arm_settle(this);
     }
 
     fn tick_exchange(this: &Arc<SepData>) {
-        let now = this.rx_count.load(Relaxed);
-
-        if now != this.settle_mark.load(Relaxed) {
-            this.settle_mark.store(now, Relaxed);
-            this.settle_idle_ticks.store(0, Relaxed);
-            Self::arm_settle(this);
-            return;
-        }
+        let phase_start_ns = this.settle_start_ns.load(Acquire);
+        let has_sks = this.endpoint_present(proto::EP_SKS);
+        let last_rx_ns = this.last_rx_ns.load(Acquire);
+        let now_ns = shim::monotonic_ns();
 
         // The endpoint ladder climbs 7 -> 11 (sbio, scrd) -> 12 (the key
         // store, EP 0x12). The SEP can advertise the key store a beat after it
@@ -3779,13 +3864,16 @@ impl SepData {
         // EXCHANGE_TIMEOUT_MS. A boot that already has it exits immediately, so
         // healthy boots are unaffected; this also drops the hardcoded endpoint
         // count, which is not portable across SoCs.
-        if !this.endpoint_present(proto::EP_SKS) {
-            let ticks = this.settle_idle_ticks.load(Relaxed).wrapping_add(1);
-            this.settle_idle_ticks.store(ticks, Relaxed);
-            if ticks.saturating_mul(u64::from(SETTLE_MS)) < u64::from(EXCHANGE_TIMEOUT_MS) {
-                Self::arm_settle(this);
-                return;
-            }
+        if let SettleAction::Wait(delay_ms) = exchange_settle_action(
+            phase_start_ns,
+            last_rx_ns,
+            now_ns,
+            has_sks,
+            SETTLE_MS,
+            EXCHANGE_TIMEOUT_MS,
+        ) {
+            Self::arm_settle_after(this, delay_ms);
+            return;
         }
 
         let keystore_only = this.keystore_only.load(Relaxed);
@@ -4574,6 +4662,7 @@ impl platform::Driver for SepDriver {
         }
 
         if data.registered.load(Relaxed) {
+            data.settle_start_ns.store(shim::monotonic_ns(), Release);
             SepData::arm_settle(&data);
         }
 
@@ -5058,5 +5147,69 @@ mod teardown_tests {
         live.remove();
         drop(live);
         assert_eq!(drops_ok.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn settle_attach_schedules_only_remaining_quiet_time() {
+        const MS: u64 = 1_000_000;
+        let start = 1_000 * MS;
+
+        // No endpoints yet at +200 ms: keep waiting up to FIRST_RESPONSE_MS.
+        assert_eq!(
+            attach_settle_action(start, 0, start + 200 * MS, false, 200, 3000),
+            SettleAction::Wait(200)
+        );
+
+        // Discovery burst ended at +20 ms; at +200 ms only 20 ms of quiet remain.
+        assert_eq!(
+            attach_settle_action(start, start + 20 * MS, start + 200 * MS, true, 200, 3000),
+            SettleAction::Wait(20)
+        );
+
+        // At +220 ms the full 200 ms quiet window has elapsed: advance immediately.
+        assert_eq!(
+            attach_settle_action(start, start + 20 * MS, start + 220 * MS, true, 200, 3000),
+            SettleAction::Advance
+        );
+
+        // First-response timeout with no endpoints advances once quiet.
+        assert_eq!(
+            attach_settle_action(start, 0, start + 3000 * MS, false, 200, 3000),
+            SettleAction::Advance
+        );
+    }
+
+    #[test]
+    fn settle_exchange_waits_for_quiet_and_sks() {
+        const MS: u64 = 1_000_000;
+        let start = 5_000 * MS;
+
+        // Earlier RX from PHASE_ATTACH must not shorten PHASE_EXCHANGE's quiet window.
+        assert_eq!(
+            exchange_settle_action(start, start - 500 * MS, start + 100 * MS, true, 200, 15000),
+            SettleAction::Wait(100)
+        );
+
+        // Exchange burst ended at +10 ms; at +200 ms only 10 ms remain.
+        assert_eq!(
+            exchange_settle_action(start, start + 10 * MS, start + 200 * MS, true, 200, 15000),
+            SettleAction::Wait(10)
+        );
+
+        // At +210 ms with EP_SKS present, advance immediately.
+        assert_eq!(
+            exchange_settle_action(start, start + 10 * MS, start + 210 * MS, true, 200, 15000),
+            SettleAction::Advance
+        );
+
+        // Without EP_SKS, keep waiting until EXCHANGE_TIMEOUT_MS of quiet time.
+        assert_eq!(
+            exchange_settle_action(start, start + 10 * MS, start + 210 * MS, false, 200, 15000),
+            SettleAction::Wait(200)
+        );
+        assert_eq!(
+            exchange_settle_action(start, start + 10 * MS, start + 15_010 * MS, false, 200, 15000),
+            SettleAction::Advance
+        );
     }
 }
