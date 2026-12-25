@@ -68,6 +68,10 @@ int secret_from_passphrase(struct crypt_device *cd, const struct passphrase *pas
 int get_secret(struct crypt_device *cd, const char *key_file, uint8_t *secret);
 int get_volume_key(struct crypt_device *cd, const char *key_file,
 		   uint8_t *vk, size_t *vk_len, struct passphrase *used_pass);
+int get_volume_key_opts(struct crypt_device *cd, const char *key_file,
+			const char *pin_file, bool no_fallback,
+			uint8_t *vk, size_t *vk_len,
+			struct passphrase *used_pass);
 
 struct fd_path fd_path(int fd);
 int claim_disk(const char *path, int mode, struct disk *disk);

@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <libcryptsetup.h>
 #include <libdevmapper.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -20,14 +21,15 @@
 #include "kernel.h"
 
 #define ANS_NODE	"/dev/apple-sep-ans"
+#define ATTEST_NODE	"/dev/sep-attest"
 
 struct map_io {
 	int fd;
 };
 
-static void load_module(void)
+static void load_module_named(const char *modname)
 {
-	char *const argv[] = { "modprobe", "-q", "apple-sep-ans", NULL };
+	char *const argv[] = { "modprobe", "-q", (char *)modname, NULL };
 	char *const envp[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
 	static const char *const paths[] = { "/usr/sbin/modprobe", "/sbin/modprobe",
 					     "/usr/bin/modprobe" };
@@ -42,26 +44,42 @@ static void load_module(void)
 	}
 }
 
-static int ans_ioctl(unsigned long request, void *arg)
+static int node_ioctl(int *fd_cache, const char *node, const char *modname,
+		      unsigned long request, void *arg)
 {
-	static int fd = -1;
+	int fd = *fd_cache;
 
 	if (fd < 0)
-		fd = open(ANS_NODE, O_RDWR | O_CLOEXEC);
+		fd = open(node, O_RDWR | O_CLOEXEC);
 	if (fd < 0 && errno == ENOENT) {
-		load_module();
+		load_module_named(modname);
 		/* devtmpfs makes the node before modprobe returns; udev may lag. */
 		for (int i = 0; i < 50 && fd < 0; i++) {
 			if (i)
 				nanosleep(&(struct timespec){ .tv_nsec = 20000000 }, NULL);
-			fd = open(ANS_NODE, O_RDWR | O_CLOEXEC);
+			fd = open(node, O_RDWR | O_CLOEXEC);
 			if (fd < 0 && errno != ENOENT)
 				break;
 		}
 	}
 	if (fd < 0)
 		return -errno;
+	*fd_cache = fd;
 	return ioctl(fd, request, arg) ? -errno : 0;
+}
+
+static int ans_ioctl(unsigned long request, void *arg)
+{
+	static int fd = -1;
+
+	return node_ioctl(&fd, ANS_NODE, "apple-sep-ans", request, arg);
+}
+
+static int attest_ioctl(unsigned long request, void *arg)
+{
+	static int fd = -1;
+
+	return node_ioctl(&fd, ATTEST_NODE, "apple-sep", request, arg);
 }
 
 int ans_info(struct apple_sep_ans_info *info)
@@ -82,6 +100,65 @@ int ans_verify(const struct apple_sep_ans_key *key)
 int ans_load(const struct apple_sep_ans_load *load)
 {
 	return ans_ioctl(APPLE_SEP_ANS_LOAD, (void *)load);
+}
+
+int sep_attest_info(struct sep_attest_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	return attest_ioctl(ATTEST_INFO_CMD, info);
+}
+
+int sep_attest_mbl_read(uint8_t *buf, size_t cap, size_t *out_len)
+{
+	size_t off = 0;
+
+	*out_len = 0;
+	while (off < cap) {
+		struct sep_attest_read rd = {
+			.data = (uintptr_t)(buf + off),
+			.len = (uint32_t)(cap - off),
+			.op_or_offset = (uint32_t)off,
+		};
+		int ret = attest_ioctl(ATTEST_MBL_READ_CMD, &rd);
+
+		if (ret)
+			return ret;
+		if (!rd.len)
+			break;
+		if (rd.len > cap - off)
+			return -EIO;
+		off += rd.len;
+	}
+	*out_len = off;
+	return 0;
+}
+
+int sep_policy_info(struct sep_attest_policy_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	return attest_ioctl(ATTEST_POLICY_INFO_CMD, info);
+}
+
+int sep_policy_seal(struct sep_attest_policy_seal *req)
+{
+	return attest_ioctl(ATTEST_POLICY_SEAL_CMD, req);
+}
+
+int sep_policy_unseal(struct sep_attest_policy_unseal *req)
+{
+	return attest_ioctl(ATTEST_POLICY_UNSEAL_CMD, req);
+}
+
+int sw_map_activate(struct crypt_device *cd, const char *name,
+		    const uint8_t *vk, size_t vk_len,
+		    bool readonly, bool discards)
+{
+	uint32_t flags = (readonly ? CRYPT_ACTIVATE_READONLY : 0) |
+			 (discards ? CRYPT_ACTIVATE_ALLOW_DISCARDS : 0);
+	int ret = crypt_activate_by_volume_key(cd, name, (const char *)vk,
+					       vk_len, flags);
+
+	return ret < 0 ? ret : 0;
 }
 
 int disk_get(int fd, struct disk *disk)

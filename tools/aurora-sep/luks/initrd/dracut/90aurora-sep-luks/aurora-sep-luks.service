@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 [Unit]
-Description=Aurora FileVault SEP ANS Root Unlock and Staged Migration
+Description=Aurora SEP Verified-Boot / FileVault ANS Root Unlock and Staged Migration
 DefaultDependencies=no
 After=systemd-udev-settle.service aurora-sep-initrd.service
 Before=cryptsetup.target initrd-root-device.target sysroot.mount
