@@ -107,7 +107,8 @@ static int atomic_cmpxchg(int *value,int expected,int desired) {
 int iomfb_configure_backlight_h17p(struct apple_dcp *,u32,bool,u32,bool,u32);
 '''
 functions = [
-    ('iomfb_h17p.c', 'iomfb_nits_binary64_h17p'),
+    ('dcp-edr.h', 'dcp_binary64_ratio'),
+    ('dcp-edr.h', 'dcp_nits_binary64'),
     ('iomfb_h17p.c', 'iomfb_encode_backlight_h17p'),
     ('iomfb.c', 'iomfb_uses_queue'),
     ('dcp_backlight.c', 'dcp_backlight_active'),

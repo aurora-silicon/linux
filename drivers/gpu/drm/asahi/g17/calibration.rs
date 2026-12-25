@@ -129,9 +129,9 @@ impl Calibration {
     pub(super) fn read_opt(dev: &AsahiDrmDevice, clusters: u32) -> Result<Option<Self>> {
         let node = dev.as_ref().as_ref().of_node().ok_or(EIO)?;
         let clusters = usize::try_from(clusters)?;
-        let (version_prop, max_power_ceiling) = match clusters {
-            2 => (c_str!("apple,t6040-handoff-version"), 200_000u32),
-            4 => (c_str!("apple,t6041-handoff-version"), 250_000u32),
+        let (version_prop, max_power_ceiling, allow_variable_base) = match clusters {
+            2 => (c_str!("apple,t6040-handoff-version"), 200_000u32, false),
+            4 => (c_str!("apple,t6041-handoff-version"), 250_000u32, true),
             _ => return Err(EINVAL),
         };
         let Some(version) = node.get_opt_property::<u32>(version_prop)? else {
@@ -161,7 +161,12 @@ impl Calibration {
         };
         let max_power_mw: u32 = node.get_property(c_str!("apple,max-power-mw"))?;
         let base = node.get_property::<u32>(c_str!("apple,perf-base-pstate"))? as usize;
-        if !(1..=max_power_ceiling).contains(&max_power_mw) || base != 1 {
+        let base_ok = if allow_variable_base {
+            (1..PERF_STATES).contains(&base)
+        } else {
+            base == 1
+        };
+        if !(1..=max_power_ceiling).contains(&max_power_mw) || !base_ok {
             return Err(EINVAL);
         }
         let perf = PerfConfig {

@@ -92,7 +92,7 @@ struct avd_qfw;
 struct avd_buf { void *cpu; dma_addr_t addr; size_t size; };
 struct avd_frame { unsigned int idx; struct avd_buf *prog; size_t prog_words;
                    dma_addr_t fifo_iova; u32 cmd[24], tag; unsigned long deadline; int state,status;
-                   struct avd_ctx *ctx; };
+                   bool skip_vp_done; struct avd_ctx *ctx; };
 struct avd_segment { u32 instructions[AVD_MAX_INST]; size_t num; };
 struct avd_job { struct avd_segment *segments; unsigned int num, codec; size_t max, cap; bool overflow; };
 struct avd_dev;

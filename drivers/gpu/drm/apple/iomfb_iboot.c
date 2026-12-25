@@ -8,9 +8,10 @@
  * loaded and waiting for an RTKit wake (apple,rtkit-wake). This adopts or
  * wakes that session, stops the AFK endpoints the bootloader left running
  * and starts the iBoot (disp0-service or dispext-service), DPAV and DPTX
- * port endpoints, reconnects the DPTX port and asserts HPD, then registers
- * a DRM device whose flips are iBoot SET_SURFACE calls (iboot_drm.c), in
- * the order the bootloader brings the display up.
+ * port endpoints, connects the DPTX port and asserts HPD unless the firmware
+ * still has the bootloader's sink, then registers a DRM device whose flips
+ * are iBoot SET_SURFACE calls (iboot_drm.c), in the order the bootloader
+ * brings the display up.
  */
 
 #include <kunit/static_stub.h>
@@ -50,7 +51,6 @@
 #include "iomfb_iboot.h"
 #include "t8152_display.h"
 
-#define DCP_IBOOT_HPD_TIMEOUT_MS	10000
 /* RTKit's oslog system endpoint */
 #define DCP_IBOOT_RTKIT_EP_OSLOG	8
 /* The coprocessor's CPU control (bit 4: run) and status registers */
@@ -254,7 +254,8 @@ static int dcp_iboot_boot(struct dcp_iboot *ib)
 	struct apple_rtkit *rtk;
 	int ret;
 
-	if ((!ib->disp.hdmi && wake) || dcp_iboot_handoff_quiesced(ib)) {
+	if ((!ib->disp.hdmi && wake) || ib->untouched ||
+	    dcp_iboot_handoff_quiesced(ib)) {
 		if (wake) {
 			ret = dcp_iboot_check_wake(dcp);
 			if (ret)
@@ -588,29 +589,52 @@ int dcp_iboot_get_modes(struct dcp_iboot *ib)
 }
 
 /*
- * Wait until the firmware reports a sink with modes, as the bootloader does.
- * Nothing on the iBoot interface announces the sink, so GET_HPD is asked
- * every 100 ms; the J873g ports took 268 to 328 ms after power on.
+ * Look whether the firmware reports a sink with modes, as the bootloader does:
+ * 0, or -EAGAIN until ib->sink_deadline. Nothing on the iBoot interface
+ * announces the sink, so GET_HPD is asked every DCP_IBOOT_HPD_POLL_MS, with
+ * @again from the second time on; the J873g ports took 268 to 328 ms after
+ * power on.
+ *
+ * The HDMI converter needs the firmware's help while it trains an FRL link to
+ * the sink (HDMI 2.1). Its requests do not show on the HPD line, so pass one on
+ * each time once the DP link runs at HBR3, as dcp-hdmi.c does: without them
+ * every training fails, and the modes come only after 6 s, for TMDS.
  */
-int dcp_iboot_wait_hpd(struct dcp_iboot *ib)
+int dcp_iboot_poll_hpd(struct dcp_iboot *ib, bool again)
 {
-	unsigned long timeout = jiffies + msecs_to_jiffies(DCP_IBOOT_HPD_TIMEOUT_MS);
+	struct t8152_display *disp = &ib->disp;
 	u32 timings = 0, colors = 0;
 	int hpd;
 
-	do {
-		hpd = ibootep_get_hpd(ib->dcp, &timings, &colors);
-		if (hpd > 0 && timings && colors) {
-			dev_info(ib->dcp->dev, "sink: %u timing, %u color modes\n",
-				 timings, colors);
-			return 0;
-		}
-		msleep(100);
-	} while (time_before(jiffies, timeout));
+	if (again && (disp->hdmi || disp->on_hdmi) &&
+	    READ_ONCE(disp->port[0].link_rate) == LINK_RATE_HBR3)
+		t8152_dptx_sink_irq(disp, 0);
+	hpd = ibootep_get_hpd(ib->dcp, &timings, &colors);
+	if (hpd > 0 && timings && colors) {
+		dev_info(ib->dcp->dev, "sink: %u timing, %u color modes\n",
+			 timings, colors);
+		return 0;
+	}
+	if (time_before(jiffies, ib->sink_deadline))
+		return -EAGAIN;
 
 	dev_err(ib->dcp->dev, "no sink (hpd %d, %u timing, %u color modes)\n", hpd,
 		timings, colors);
 	return hpd < 0 ? hpd : -ENODEV;
+}
+
+/* The same until there is a sink or the time is up. */
+int dcp_iboot_wait_hpd(struct dcp_iboot *ib)
+{
+	bool again = false;
+	int ret;
+
+	ib->sink_deadline = jiffies + msecs_to_jiffies(DCP_IBOOT_HPD_TIMEOUT_MS);
+	while ((ret = dcp_iboot_poll_hpd(ib, again)) == -EAGAIN) {
+		msleep(DCP_IBOOT_HPD_POLL_MS);
+		again = true;
+	}
+	return ret;
 }
 
 static void dcp_iboot_av_work(struct work_struct *work)
@@ -928,12 +952,27 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 	if (disp->usbc)
 		sink = false;
 	if (sink) {
-		ret = t8152_dptx_connect(disp, 0);
-		if (ret)
-			return dev_err_probe(dev, ret, "DPTX connect failed\n");
-		ret = t8152_dptx_set_hpd(disp, 0, true);
-		if (ret)
-			return dev_err_probe(dev, ret, "DPTX hotplug failed\n");
+		u32 timings = 0, colors = 0;
+		bool kept;
+
+		/*
+		 * The bootloader stops its endpoints but leaves the port
+		 * connected, and the firmware keeps the sink. Connecting the
+		 * port again makes it bring the sink up anew while it still
+		 * reports the old one, and SET_MODE fails until that is done:
+		 * 6.2 s with a TV on a J873g, longer than it is retried. So
+		 * connect only without a sink.
+		 */
+		kept = ibootep_get_hpd(dcp, &timings, &colors) > 0 && timings &&
+		       colors;
+		if (!kept) {
+			ret = t8152_dptx_connect(disp, 0);
+			if (ret)
+				return dev_err_probe(dev, ret, "DPTX connect failed\n");
+			ret = t8152_dptx_set_hpd(disp, 0, true);
+			if (ret)
+				return dev_err_probe(dev, ret, "DPTX hotplug failed\n");
+		}
 		ret = dcp_iboot_wait_hpd(ib);
 		if (ret)
 			return ret;
@@ -1018,9 +1057,22 @@ register_kms:
 }
 
 /*
- * A main DCP that iBoot left running without a display cannot power one, so
- * the DCPEXTs own all outputs. Keep it bound without a DRM device and adopt
- * its live RTKit session so deep sleep can stop it and drop its PSD votes.
+ * When iBoot lit nothing, it leaves the main DCP quiesced like the DCPEXTs.
+ * The loader reports a state only if it started that DCP. Without a report
+ * it has to be woken: until then it answers, but never completes SET_POWER.
+ */
+static bool dcp_iboot_main_untouched(struct apple_dcp *dcp)
+{
+	struct device_node *chosen __free(device_node) = of_find_node_by_path("/chosen");
+
+	return chosen && !of_property_present(chosen, "apple,dcp-rtkit-running") &&
+	       !dcp_iboot_check_wake(dcp);
+}
+
+/*
+ * A main DCP that the loader started, but left running without a display: the
+ * DCPEXTs own all outputs. Keep it bound without a DRM device and adopt its
+ * live RTKit session so deep sleep can stop it and drop its PSD votes.
  */
 static int dcp_iboot_probe_dormant(struct apple_dcp *dcp)
 {
@@ -1032,7 +1084,6 @@ static int dcp_iboot_probe_dormant(struct apple_dcp *dcp)
 	u32 live = 0;
 	int ret;
 
-	dcp_iboot_drop_boot_fbs();
 	ret = of_property_read_u32(dev->of_node, "apple,afk-active-endpoints", &live);
 	if (ret || (live & ~GENMASK(15, 0)))
 		live = 0;
@@ -1096,6 +1147,78 @@ static int dcp_iboot_probe_dormant(struct apple_dcp *dcp)
 }
 
 /*
+ * dcp_iboot_start() switches the bootloader's picture off, and the link comes
+ * back once the port driver has reported the monitor, 0.8 s after it started
+ * on a J873g. Meanwhile the port has no known monitor, so this DCP gives it up
+ * and any DCP may take it. Leave the picture on until the report instead, but
+ * for no longer than this: the monitor may be gone, or the port driver absent.
+ */
+#define DCP_IBOOT_SINK_WAIT_MS	2000
+/* The port driver may report a port in several steps, see dcp_iboot_hpd_event() */
+#define DCP_IBOOT_SINK_SETTLE_MS	100
+
+static void dcp_iboot_typec_changed(struct t8152_display *disp)
+{
+	struct dcp_iboot *ib = container_of(disp, struct dcp_iboot, disp);
+
+	if (READ_ONCE(ib->start_pending))
+		mod_delayed_work(system_percpu_wq, &ib->start_work,
+				 msecs_to_jiffies(DCP_IBOOT_SINK_SETTLE_MS));
+	else
+		dcp_iboot_hpd_event(ib);
+}
+
+/*
+ * Gate RX before draining endpoint work; keep RTKit available until every
+ * sender has stopped. Do not reclaim firmware-visible storage or let the
+ * driver core retry a partially started session.
+ */
+static void dcp_iboot_start_failed(struct dcp_iboot *ib, int ret)
+{
+	struct device *dev = ib->dcp->dev;
+
+	dcp_iboot_detach(ib);
+	dev_err(dev, "initialization failed (%d); live DMA resources retained until reboot\n",
+		ret);
+}
+
+/*
+ * Not in the probe: loading a module waits for all probes that run in the
+ * background, the port driver's module included.
+ */
+static void dcp_iboot_start_work(struct work_struct *work)
+{
+	struct dcp_iboot *ib = container_of(to_delayed_work(work), struct dcp_iboot,
+					    start_work);
+	unsigned long deadline = READ_ONCE(ib->start_deadline), now = jiffies;
+	int ret;
+
+	if (!READ_ONCE(ib->start_pending))
+		return;
+	if (time_before(now, deadline) && t8152_atc_boot_sink_unknown(&ib->disp)) {
+		/* Unless a change of the ports has queued it already */
+		queue_delayed_work(system_percpu_wq, &ib->start_work, deadline - now);
+		return;
+	}
+	WRITE_ONCE(ib->start_pending, false);
+	ret = dcp_iboot_start(ib);
+	if (ret)
+		dcp_iboot_start_failed(ib, ret);
+}
+
+/* A sleep does not wait for the monitor, only for a start that runs. */
+static void dcp_iboot_start_now(struct dcp_iboot *ib)
+{
+	/* 0: the probe has started the display */
+	if (!ib->start_deadline)
+		return;
+	do {
+		WRITE_ONCE(ib->start_deadline, jiffies);
+		flush_delayed_work(&ib->start_work);
+	} while (READ_ONCE(ib->start_pending));
+}
+
+/*
  * hdmi_np: DCPEXT0's node, which describes the HDMI PHY; its source select
  * names the DCP driving HDMI (0 the main DCP, 1 DCPEXT0). On the J873g,
  * iBoot lights only a monitor on the back-right port, through the main DCP,
@@ -1112,7 +1235,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	struct t8152_display *disp;
 	struct dcp_iboot *ib;
 	u32 dp_source = 0;
-	bool main_dcp;
+	bool main_dcp, untouched = false;
 	u32 live;
 	int ret;
 
@@ -1128,17 +1251,21 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 		return ret;
 
 	/*
-	 * A main DCP that the bootloader left without a display cannot power
-	 * one: its SET_POWER never completes, on HDMI or USB-C. It has one
-	 * when it drives HDMI or the bootloader's link on a USB-C port; none
-	 * when iBoot found no monitor on back-right, with HDMI alone too. Then
-	 * leave its outputs to the DCPEXTs, which start cold, and the shared
-	 * HDMI port with them. If the ports could not be read, bind as before.
+	 * The main DCP has a display when it drives HDMI or the bootloader's
+	 * link on a USB-C port; none when iBoot found no monitor on back-right,
+	 * with HDMI alone too. Without one, it is woken like a DCPEXT if nobody
+	 * started it. If the loader did, leave its outputs to the DCPEXTs, and
+	 * the shared HDMI port with them. If the ports could not be read, bind
+	 * as before.
 	 */
 	of_property_read_u32(dev->of_node, "apple,dp-source", &dp_source);
 	main_dcp = dev->of_node != hdmi_np && !dp_source;
-	if (main_dcp && source != 0 && boot_link == 0)
-		return dcp_iboot_probe_dormant(dcp);
+	if (main_dcp && source != 0 && boot_link == 0) {
+		dcp_iboot_drop_boot_fbs();
+		untouched = dcp_iboot_main_untouched(dcp);
+		if (!untouched)
+			return dcp_iboot_probe_dormant(dcp);
+	}
 
 	/*
 	 * The bootloader's AFK endpoint hand-off: without it there is no
@@ -1158,6 +1285,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	if (IS_ERR(ib))
 		return PTR_ERR(ib);
 	ib->dcp = dcp;
+	ib->untouched = untouched;
 	disp = &ib->disp;
 	disp->dcp = dcp;
 	disp->dev = dev;
@@ -1169,11 +1297,12 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	dcp->afk_live_endpoints = live;
 	mutex_init(&ib->lock);
 	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
+	INIT_DELAYED_WORK(&ib->start_work, dcp_iboot_start_work);
 
 	disp->hdmi = source >= 0 && source == disp->dp_source;
 	if (disp->hdmi && dev->of_node != hdmi_np)
 		dev_info(dev, "HDMI from the main DCP (no USB-C display at boot)\n");
-	/* Read only: the pin belongs to a controller the AOP runs. */
+	/* An input already; iboot_request_hpd_irq() sets up its interrupt. */
 	disp->hpd_gpio = NULL;
 	if (disp->hdmi)
 		disp->hpd_gpio = devm_fwnode_gpiod_get(dev, of_fwnode_handle(hdmi_np),
@@ -1226,23 +1355,28 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->retain_dma, true);
 	}
 	/* The device stays bound from here on: follow the USB-C ports. */
-	if (t8152_typec_init(disp))
+	if (t8152_typec_init(disp, dcp_iboot_typec_changed))
 		dev_err(dev, "USB-C ports not followed, no USB-C display\n");
-	if (ret)
+	if (ret) {
 		dev_err(dev, "cannot adopt the DCP: %d\n", ret);
-	else
-		ret = dcp_iboot_start(ib);
-	if (!ret)
-		return 0;
+	} else if (t8152_atc_boot_sink_unknown(disp)) {
+		unsigned long wait = msecs_to_jiffies(DCP_IBOOT_SINK_WAIT_MS);
 
-	/*
-	 * Gate RX before draining endpoint work; keep RTKit available until
-	 * every sender has stopped. Do not reclaim firmware-visible storage
-	 * or let the driver core retry a partially started session.
-	 */
-	dcp_iboot_detach(ib);
-	dev_err(dev, "initialization failed (%d); live DMA resources retained until reboot\n",
-		ret);
+		dev_info(dev, "keeping the boot picture until the USB-C port is reported\n");
+		WRITE_ONCE(ib->start_deadline, jiffies + wait);
+		WRITE_ONCE(ib->start_pending, true);
+		/* A report from before start_pending was set has not queued it. */
+		if (t8152_atc_boot_sink_unknown(disp))
+			queue_delayed_work(system_percpu_wq, &ib->start_work, wait);
+		else
+			queue_delayed_work(system_percpu_wq, &ib->start_work,
+					   msecs_to_jiffies(DCP_IBOOT_SINK_SETTLE_MS));
+		return 0;
+	} else {
+		ret = dcp_iboot_start(ib);
+	}
+	if (ret)
+		dcp_iboot_start_failed(ib, ret);
 	return 0;
 }
 
@@ -1262,6 +1396,7 @@ void dcp_iboot_remove(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->rtk, NULL);
 		return;
 	}
+	disable_delayed_work_sync(&ib->start_work);
 	registered = READ_ONCE(ib->ready);
 	if (ib->drm.mode_config.poll_enabled)
 		drm_kms_helper_poll_disable(&ib->drm);
@@ -1446,6 +1581,9 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 		ib->s2r_stopped = true;
 		return 0;
 	}
+
+	if (ib)
+		dcp_iboot_start_now(ib);
 
 	if (!dcp_iboot_s2r_suspend_via_firmware() || !ib || !ib->coproc ||
 	    IS_ERR_OR_NULL(dcp->rtk)) {

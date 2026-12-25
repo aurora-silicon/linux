@@ -1644,6 +1644,9 @@ ane_t6021_sec_copy_alloc(struct ane_rtclient *ane, u64 size)
 		atomic64_sub(alloc, &ane_t6021_bo_total_bytes);
 		return ERR_PTR(-ENOSPC);
 	}
+	/* As for a BO: one BO can back every section, so this is new memory. */
+	if (!ane_mem_has_headroom(alloc))
+		goto err_account;
 	c = kzalloc_obj(*c);
 	if (!c)
 		goto err_account;
@@ -1655,7 +1658,8 @@ ane_t6021_sec_copy_alloc(struct ane_rtclient *ane, u64 size)
 		goto err_free;
 	/* Zeroed: the device reads the tail past the section too. */
 	for (i = 0; i < c->npages; i++) {
-		c->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		c->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO |
+					 __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 		if (!c->pages[i])
 			goto err_pages;
 	}
@@ -5465,6 +5469,28 @@ static void ane_t6021_prog_load_copies_before_lock_test(struct kunit *test)
 			-EFAULT);
 }
 
+/*
+ * A section copy as large as all memory must be refused, as a BO of that size
+ * is, and not send the system into an OOM kill.
+ */
+static void ane_t6021_sec_copy_headroom_test(struct kunit *test)
+{
+	u64 size = (u64)totalram_pages() << PAGE_SHIFT;
+	struct ane_t6021_sec_copy *c;
+	struct ane_rtclient *ane;
+	s64 before;
+
+	if (size > ANE_T6021_BO_MAX)
+		kunit_skip(test, "no section can be as large as this memory");
+	ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+
+	before = atomic64_read(&ane_t6021_bo_total_bytes);
+	c = ane_t6021_sec_copy_alloc(ane, size);
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(c), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&ane_t6021_bo_total_bytes), before);
+}
+
 static struct kunit_case ane_t6021_rtclient_test_cases[] = {
 	KUNIT_CASE(ane_t6021_perf_mode_rereads_under_lock_test),
 	KUNIT_CASE(ane_t6021_remove_serializes_perf_test),
@@ -5473,6 +5499,7 @@ static struct kunit_case ane_t6021_rtclient_test_cases[] = {
 	KUNIT_CASE(ane_t6021_bo_pool_dma_size_test),
 	KUNIT_CASE(ane_t6021_remove_clears_active_and_sleep_restart_test),
 	KUNIT_CASE(ane_t6021_prog_load_copies_before_lock_test),
+	KUNIT_CASE(ane_t6021_sec_copy_headroom_test),
 	{}
 };
 

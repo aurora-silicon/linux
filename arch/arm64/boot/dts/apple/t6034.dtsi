@@ -324,3 +324,23 @@
 	             <AIC_IRQ 0 234 IRQ_TYPE_LEVEL_HIGH>,
 	             <AIC_IRQ 0 235 IRQ_TYPE_LEVEL_HIGH>;
 };
+
+/*
+ * Both T6034 boards (J514m and J516m) expose the same H15 Neural Engine
+ * and three DARTs as T6031 in the 27.3 ADT (/arm-io/ane0, dart-ane0).
+ */
+&ane0_dart0 {
+	status = "okay";
+};
+
+&ane0_dart1 {
+	status = "okay";
+};
+
+&ane0_dart2 {
+	status = "okay";
+};
+
+&ane0 {
+	status = "okay";
+};

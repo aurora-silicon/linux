@@ -151,6 +151,20 @@ static void pm_dark_wake_preserves_unrelated_irq_before_smc_test(struct kunit *t
 	KUNIT_EXPECT_TRUE(test, pm_wakeup_pending());
 }
 
+/* A device that finds something for user space as it resumes ends the dark wake. */
+static void pm_dark_wake_ended_by_resume_test(struct kunit *test)
+{
+	pm_set_dark_wake_irq(38);
+	pm_end_dark_wake();
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 38U);
+
+	pm_system_wakeup();
+	pm_end_dark_wake();
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 0U);
+}
+
 static struct kunit_case pm_wakeup_test_cases[] = {
 	KUNIT_CASE(pm_wakeup_consume_single_irq_test),
 	KUNIT_CASE(pm_wakeup_consume_preserves_second_irq_test),
@@ -162,6 +176,7 @@ static struct kunit_case pm_wakeup_test_cases[] = {
 	KUNIT_CASE(pm_dark_wake_consumes_smc_preserves_second_irq_test),
 	KUNIT_CASE(pm_dark_wake_preserves_sole_unrelated_irq_test),
 	KUNIT_CASE(pm_dark_wake_preserves_unrelated_irq_before_smc_test),
+	KUNIT_CASE(pm_dark_wake_ended_by_resume_test),
 	{},
 };
 

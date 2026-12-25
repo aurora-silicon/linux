@@ -211,14 +211,10 @@
 	status = "okay";
 };
 
+#include "t603x-t604x-laptop-wake-reasons.dtsi"
+
 &smc {
 	apple,sleep-wake-type;
-	/* The SMC PMU's event names (J516s ADT, smc-pmu event_name-bitN) */
-	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
-	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
-				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
-				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
-	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
 };
 
 &smc_gpio {

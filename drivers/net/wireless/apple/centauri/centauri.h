@@ -10,6 +10,7 @@
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
+#define CEN_ALPHA_WINDOW_SIZE SZ_32M
 #define CEN_ALPHA_SCRATCH_OFFSET SZ_8M
 #define CEN_ALPHA_SCRATCH_SIZE (5 * SZ_1M)
 
@@ -102,6 +103,9 @@ static inline const struct centauri_board *centauri_board(void)
 		  0x388028000ULL, 0x38f010000ULL, 0x31a00000cULL, 0x208, 0, true,
 		  386, true, 5 },
 		{ "apple,j804", "apple/centauri/j804-ftab.bin", 0x00228152,
+		  0x388028000ULL, 0x38f010000ULL, 0x31a00000cULL, 0x208, 0, true,
+		  386, true, 5 },
+		{ "apple,j833ct", "apple/centauri/j833ct-ftab.bin", 0x00268152,
 		  0x388028000ULL, 0x38f010000ULL, 0x31a00000cULL, 0x208, 0, true,
 		  386, true, 5 },
 	};

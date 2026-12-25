@@ -315,7 +315,6 @@ static void apple_cio_lstx_hold(struct apple_cio *acio, bool h)
 	lstx_hold_calls++;
 	lstx_hold_last_high = h;
 }
-static void apple_cio_test_log_guards(struct apple_cio *acio) { (void)acio; }
 static void apple_cio_power_down(struct apple_cio *acio) { (void)acio; }
 static void apple_t6040_cio_router_stopped(void *p) { (void)p; }
 static bool apple_cio_sleep_tears_down(struct apple_cio *acio) { (void)acio; return tears_down_flag; }

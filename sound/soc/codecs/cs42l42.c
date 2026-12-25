@@ -665,11 +665,13 @@ static const struct cs42l42_pll_params pll_ratio_table[] = {
 	{ 24576000, 1, 0x03, 0x40, 0x000000, 0x03, 0x10, 12288000, 128, 1}
 };
 
-int cs42l42_pll_config(struct snd_soc_component *component, unsigned int clk,
-		       unsigned int sample_rate)
+static int cs42l42_pll_config_locked(struct snd_soc_component *component,
+				     unsigned int clk, unsigned int sample_rate)
 {
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
 	int i;
+
+	lockdep_assert_held(&cs42l42->stream_lock);
 
 	/* Don't reconfigure if there is an audio stream running */
 	if (cs42l42->stream_use) {
@@ -752,12 +754,25 @@ int cs42l42_pll_config(struct snd_soc_component *component, unsigned int clk,
 
 	return -EINVAL;
 }
+
+int cs42l42_pll_config(struct snd_soc_component *component, unsigned int clk,
+		       unsigned int sample_rate)
+{
+	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&cs42l42->stream_lock);
+
+	return cs42l42_pll_config_locked(component, clk, sample_rate);
+}
 EXPORT_SYMBOL_NS_GPL(cs42l42_pll_config, "SND_SOC_CS42L42_CORE");
 
-void cs42l42_src_config(struct snd_soc_component *component, unsigned int sample_rate)
+static void cs42l42_src_config_locked(struct snd_soc_component *component,
+				      unsigned int sample_rate)
 {
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
 	unsigned int fs;
+
+	lockdep_assert_held(&cs42l42->stream_lock);
 
 	/* Don't reconfigure if there is an audio stream running */
 	if (cs42l42->stream_use)
@@ -786,6 +801,15 @@ void cs42l42_src_config(struct snd_soc_component *component, unsigned int sample
 				      CS42L42_CLK_OASRC_SEL_MASK,
 				      fs << CS42L42_CLK_OASRC_SEL_SHIFT);
 }
+
+void cs42l42_src_config(struct snd_soc_component *component, unsigned int sample_rate)
+{
+	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&cs42l42->stream_lock);
+
+	cs42l42_src_config_locked(component, sample_rate);
+}
 EXPORT_SYMBOL_NS_GPL(cs42l42_src_config, "SND_SOC_CS42L42_CORE");
 
 static int cs42l42_asp_config(struct snd_soc_component *component,
@@ -793,6 +817,8 @@ static int cs42l42_asp_config(struct snd_soc_component *component,
 {
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
 	u32 fsync = sclk / sample_rate;
+
+	lockdep_assert_held(&cs42l42->stream_lock);
 
 	/*
 	 * Set up the LRCLK. A 50/50 duty cycle needs an even number of
@@ -1038,7 +1064,9 @@ static int cs42l42_pcm_hw_params(struct snd_pcm_substream *substream,
 		break;
 	}
 
-	ret = cs42l42_pll_config(component, bclk, sample_rate);
+	guard(mutex)(&cs42l42->stream_lock);
+
+	ret = cs42l42_pll_config_locked(component, bclk, sample_rate);
 	if (ret)
 		return ret;
 
@@ -1046,7 +1074,7 @@ static int cs42l42_pcm_hw_params(struct snd_pcm_substream *substream,
 	if (ret)
 		return ret;
 
-	cs42l42_src_config(component, sample_rate);
+	cs42l42_src_config_locked(component, sample_rate);
 
 	return 0;
 }
