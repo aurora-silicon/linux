@@ -285,6 +285,7 @@ void avd_av1_dec_get_shear_params(const s32 *params, s64 *alpha, s64 *beta,
 int avd_av1_get_dist(const struct v4l2_ctrl_av1_sequence *seq, int a, int b);
 u32 avd_av1_hdr_common(const struct v4l2_ctrl_av1_sequence *seq,
 		       const struct v4l2_ctrl_av1_frame *frame);
+u32 avd_av1_lf_update(const struct v4l2_av1_loop_filter *lf);
 #endif
 #endif
 
