@@ -383,6 +383,7 @@ mod tests {
                 bo_offset: 0,
                 prot: cached,
                 single_page: false,
+                allow_cont: false,
                 evicted: false,
                 _bo: None,
             },
@@ -394,6 +395,7 @@ mod tests {
                 bo_offset: 0,
                 prot: cached,
                 single_page: false,
+                allow_cont: false,
                 evicted: false,
                 _bo: None,
             },
@@ -892,6 +894,7 @@ mod tests {
                     bo_offset: 0x4000,
                     prot: vm_cached,
                     single_page: false,
+                    allow_cont: false,
                     evicted: false,
                     _bo: None,
                 },
@@ -908,6 +911,7 @@ mod tests {
                     bo_offset: 0x8000,
                     prot: VM_RW,
                     single_page: false,
+                    allow_cont: false,
                     evicted: false,
                     _bo: None,
                 },
@@ -923,6 +927,7 @@ mod tests {
                 bo_offset: 0,
                 prot: VM_RW,
                 single_page: false,
+                allow_cont: false,
                 evicted: false,
                 _bo: None,
             },
@@ -972,6 +977,113 @@ mod tests {
         assert!(mappings.find(untouched_va).is_some_and(|(_, m)| !m.evicted));
 
         let _ = pt.unmap_range(base, 64 * PG);
+        PgTable::free_pt_pages(p, pt.take_freed_pt());
+        Ok(())
+    }
+
+    #[test]
+    fn test_vm_mapping_allow_cont_split_and_displace() -> Result {
+        use crate::uat::{CONT_SIZE, PTE_CONT};
+
+        let p = core::ptr::null_mut();
+        let mut pt = PgTable::new_user(p)?;
+        let mut maps = Mappings::with_spare_capacity(16, GFP_KERNEL)?;
+        maps.reserve(8, GFP_KERNEL)?;
+
+        let va_whole = 0x20_0000_0000u64;
+        let va_sparse = va_whole + 2 * CONT_SIZE;
+        let va_split = va_whole + 4 * CONT_SIZE;
+        let pa_whole = 0x8_0000_0000u64;
+        let pa_sparse = 0x9_0000_0000u64;
+        let scratch = 0xa_0000_4000u64;
+
+        /* 1. BIND_ON_CREATE mapping (`allow_cont = true`) forms PTE_CONT, while VM_BIND sparse
+         *    mapping (`allow_cont = false`) stays on 16 KiB PTEs. */
+        pt.prepare(va_whole, CONT_SIZE)?;
+        pt.prepare(va_sparse, CONT_SIZE)?;
+        pt.write_user_with_cont(va_whole, CONT_SIZE, VM_RW, true, |i| {
+            pa_whole + (i as u64) * PG
+        });
+        pt.write_user_with_cont(va_sparse, CONT_SIZE, VM_RW, false, |i| {
+            pa_sparse + (i as u64) * PG
+        });
+        assert_ne!(pt.lookup(va_whole) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va_sparse) & PTE_CONT, 0);
+
+        maps.insert(
+            va_whole,
+            VmMapping {
+                size: CONT_SIZE,
+                bo_offset: 0,
+                prot: VM_RW,
+                single_page: false,
+                allow_cont: true,
+                evicted: false,
+                _bo: None,
+            },
+        );
+        maps.insert(
+            va_sparse,
+            VmMapping {
+                size: CONT_SIZE,
+                bo_offset: 0,
+                prot: VM_RW,
+                single_page: false,
+                allow_cont: false,
+                evicted: false,
+                _bo: None,
+            },
+        );
+
+        /* 2. Displacing to scratch preserves `allow_cont` for restore while writing 16 KiB
+         *    scratch PTEs. Restoring with `m.allow_cont` (matching `enter_gpu`) restores PTE_CONT
+         *    only for the whole BIND_ON_CREATE mapping, never promoting the sparse mapping. */
+        maps.displace(&mut pt, scratch, |_| true, || {});
+        assert_eq!(pt.lookup(va_whole) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va_whole) & PTE_ADDR_MASK, scratch);
+        assert_eq!(pt.lookup(va_sparse) & PTE_ADDR_MASK, scratch);
+        assert!(maps.find(va_whole).is_some_and(|(_, m)| m.evicted && m.allow_cont));
+        assert!(maps.find(va_sparse).is_some_and(|(_, m)| m.evicted && !m.allow_cont));
+
+        for (va, pa) in [(va_whole, pa_whole), (va_sparse, pa_sparse)] {
+            let (_, m) = maps.find(va).ok_or(EINVAL)?;
+            let (sz, prot, allow_cont) = (m.size, m.prot, m.allow_cont);
+            pt.clear_range(va, sz);
+            pt.write_user_with_cont(va, sz, prot, allow_cont, |i| pa + (i as u64) * PG);
+        }
+        assert_ne!(pt.lookup(va_whole) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va_sparse) & PTE_CONT, 0);
+
+        /* 3. Partially trimming or splitting an `allow_cont = true` mapping clears `allow_cont` on
+         *    both head and tail fragments so later restores keep them on 16 KiB PTEs. */
+        let mut dead: KVVec<kernel::sync::aref::ARef<crate::gem::AuroraBo>> = KVVec::new();
+        maps.insert(
+            va_split,
+            VmMapping {
+                size: 3 * CONT_SIZE,
+                bo_offset: 0,
+                prot: VM_RW,
+                single_page: false,
+                allow_cont: true,
+                evicted: false,
+                _bo: None,
+            },
+        );
+        /* Interior punch splits into head + tail; both lose `allow_cont`. */
+        assert!(maps.clear(va_split + CONT_SIZE, 4 * PG, &mut dead));
+        assert!(maps.find(va_split).is_some_and(|(_, m)| !m.allow_cont));
+        assert!(maps
+            .find(va_split + CONT_SIZE + 4 * PG)
+            .is_some_and(|(_, m)| !m.allow_cont));
+
+        /* Front trim of an intact `allow_cont = true` mapping also clears `allow_cont` on tail. */
+        assert!(maps.clear(va_whole, 4 * PG, &mut dead));
+        assert!(maps
+            .find(va_whole + 4 * PG)
+            .is_some_and(|(_, m)| !m.allow_cont));
+
+        let _ = pt.unmap_range(va_whole, CONT_SIZE);
+        let _ = pt.unmap_range(va_sparse, CONT_SIZE);
         PgTable::free_pt_pages(p, pt.take_freed_pt());
         Ok(())
     }
