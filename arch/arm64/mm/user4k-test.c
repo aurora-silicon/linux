@@ -12698,7 +12698,7 @@ static void user64k_shmem_cold_promoted_test(struct kunit *test)
 	test_coarse_cold_shmem(test, true);
 }
 
-#if defined(CONFIG_FAILSLAB) && defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
+#if defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
 static void test_coarse_injection_off(void *unused)
 {
 	test_swap_control("--coarse-injection-off");
@@ -12708,20 +12708,24 @@ static void test_coarse_injection_off(void *unused)
 
 static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 {
-#if defined(CONFIG_FAILSLAB) && defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
+#if defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
 	unsigned int mode;
 
 	if (!test_coarse_swap_enabled(test))
 		return;
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, test_coarse_injection_off, NULL), 0);
-	for (mode = 0; mode < 3; mode++) {
+	/*
+	 * Sub-PMD shmem promotion no longer slab-allocates a collapse_control;
+	 * cover page-allocation failure (mode 0) and memcg charge failure (mode 1).
+	 */
+	for (mode = 0; mode < 2; mode++) {
 		struct file *file = test_cache_file(test, SZ_64K, false);
 		struct vm_area_struct *vma;
 		struct folio *folio;
 		phys_addr_t original[SZ_64K / PAGE_SIZE];
 		unsigned char *buffer;
 		loff_t pos = 0;
-		unsigned int i, pending = 0;
+		unsigned int i;
 		vm_fault_t result;
 		bool prior_fail;
 		char operation[80];
@@ -12729,7 +12733,7 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
 		/* Make the zero-limit charge case nonblocking and avoid an OOM kill. */
-		if (mode == 2)
+		if (mode == 1)
 			mapping_set_gfp_mask(file->f_mapping,
 				mapping_gfp_mask(file->f_mapping) & ~__GFP_DIRECT_RECLAIM);
 		buffer = kunit_kmalloc(test, SZ_64K, GFP_KERNEL);
@@ -12745,9 +12749,8 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 			original[i] = page_to_phys(&folio->page);
 			folio_put(folio);
 		}
-		if (mode < 2) {
-			KUNIT_ASSERT_EQ(test, test_swap_control(mode ? "--coarse-page-on" :
-								"--coarse-slab-on"), 0);
+		if (mode == 0) {
+			KUNIT_ASSERT_EQ(test, test_swap_control("--coarse-page-on"), 0);
 		} else {
 			snprintf(operation, sizeof(operation), "--coarse-memcg-enter=%d",
 				 task_pid_nr(current));
@@ -12760,13 +12763,9 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 
 			mmap_read_lock(vma->vm_mm);
 			prior_fail = current->make_it_fail;
-			if (!mode)
-				WRITE_ONCE(current->fail_nth, 1);
-			else if (mode == 1)
+			if (mode == 0)
 				current->make_it_fail = true;
 			result = vma->vm_ops->fault(&vmf);
-			pending = READ_ONCE(current->fail_nth);
-			WRITE_ONCE(current->fail_nth, 0);
 			current->make_it_fail = prior_fail;
 			mmap_read_unlock(vma->vm_mm);
 			/* Keep unexpected success safe for test cleanup. */
@@ -12778,7 +12777,7 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 		} else {
 			result = 0;
 		}
-		if (mode == 2) {
+		if (mode == 1) {
 			snprintf(operation, sizeof(operation), "--coarse-memcg-leave=%d",
 				 task_pid_nr(current));
 			leave = test_swap_control(operation);
@@ -12787,7 +12786,6 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 		}
 		KUNIT_ASSERT_EQ(test, enter, 0);
 		KUNIT_ASSERT_EQ(test, leave, 0);
-		KUNIT_EXPECT_EQ(test, pending, 0U);
 		KUNIT_ASSERT_TRUE(test, result & VM_FAULT_OOM);
 		for (i = 0; i < SZ_64K / PAGE_SIZE; i++) {
 			folio = filemap_get_folio(file->f_mapping, i);
@@ -12810,7 +12808,7 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 		kunit_info(test, "coarse allocation failure mode %u preserved data and recovered", mode);
 	}
 #else
-	kunit_skip(test, "requires slab/page fault injection and memcg");
+	kunit_skip(test, "requires page fault injection and memcg");
 #endif
 }
 
