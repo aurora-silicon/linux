@@ -1524,7 +1524,7 @@ impl StampSlot {
                 }
             }
         }
-        self.retire_to(None, shim::timer_counter(), &mut |_, _| {});
+        self.retire_to(None, shim::timer_counter(), &mut |_, _, _| {});
     }
 
     pub(crate) fn take_set(&self, out: &mut KVec<Parked>) {
@@ -1826,7 +1826,7 @@ impl StampSlot {
                 }
             }
         }
-        self.retire_to(None, shim::timer_counter(), &mut |_, _| {});
+        self.retire_to(None, shim::timer_counter(), &mut |_, _, _| {});
     }
 
     pub(crate) fn note_collateral(&self) {
@@ -1979,11 +1979,11 @@ impl StampSlot {
     }
 
     pub(crate) fn retire_hardirq(&self, hw_stamp: u64, gpu_ts: u64) -> u32 {
-        self.retire_to(Some(hw_stamp), gpu_ts, &mut |_, _| {})
+        self.retire_to(Some(hw_stamp), gpu_ts, &mut |_, _, _| {})
     }
 
     pub(crate) fn retire_hardirq_with_feed(
-        &self, hw_stamp: u64, gpu_ts: u64, mut on_pass: impl FnMut(u64, u64),
+        &self, hw_stamp: u64, gpu_ts: u64, mut on_pass: impl FnMut(u64, u64, bool),
     ) -> u32 {
         self.retire_to(Some(hw_stamp), gpu_ts, &mut on_pass)
     }
@@ -2031,12 +2031,12 @@ impl StampSlot {
                 i = i.wrapping_add(1);
             }
         }
-        self.retire_to(None, 0, &mut |_, _| {});
+        self.retire_to(None, 0, &mut |_, _, _| {});
         true
     }
 
     fn retire_to(
-        &self, hw_stamp: Option<u64>, gpu_ts: u64, on_pass: &mut dyn FnMut(u64, u64),
+        &self, hw_stamp: Option<u64>, gpu_ts: u64, on_pass: &mut dyn FnMut(u64, u64, bool),
     ) -> u32 {
         const RETIRE_BATCH: usize = 8;
         let trace_on = shim::trace_complete_enabled();
@@ -2148,19 +2148,30 @@ impl StampSlot {
                             0
                         };
                         if let Some((start, end)) = pass {
-                            on_pass(start, end);
-                        } else if gpu_ts != 0 {
-                            let started = inner.ring[idx].published_ns.max(prev_retired_ns);
-                            if started != 0 {
-                                let dur_ns = cur_now_ns.saturating_sub(started).max(1);
-                                let delta_ticks =
-                                    shim::ns_to_counter(dur_ns, COMMAND_TIMESTAMP_HZ).max(1);
-                                /* `on_pass` takes firmware ticks, `gpu_ts` is the host counter. */
-                                let end = crate::qos::firmware_time(gpu_ts, shim::timer_freq());
-                                let start = end.saturating_sub(delta_ticks);
-                                if start != 0 && end > start {
-                                    on_pass(start, end);
+                            on_pass(start, end, true);
+                        } else {
+                            let mut synthetic = None;
+                            if gpu_ts != 0 {
+                                let started = inner.ring[idx].published_ns.max(prev_retired_ns);
+                                if started != 0 {
+                                    let dur_ns = cur_now_ns.saturating_sub(started).max(1);
+                                    let delta_ticks =
+                                        shim::ns_to_counter(dur_ns, COMMAND_TIMESTAMP_HZ).max(1);
+                                    /*
+                                     * `on_pass` takes firmware ticks; `gpu_ts` is the host
+                                     * counter.
+                                     */
+                                    let end = crate::qos::firmware_time(gpu_ts, shim::timer_freq());
+                                    let start = end.saturating_sub(delta_ticks);
+                                    if start != 0 && end > start {
+                                        synthetic = Some((start, end));
+                                    }
                                 }
+                            }
+                            if let Some((start, end)) = synthetic {
+                                on_pass(start, end, false);
+                            } else {
+                                on_pass(0, 0, false);
                             }
                         }
                         let owner = inner.ring[idx].owner.as_ref().filter(|_| is_compute);
@@ -2187,6 +2198,8 @@ impl StampSlot {
                                 owner.note_duration_us(dur_us);
                             }
                         }
+                    } else {
+                        on_pass(0, 0, false);
                     }
                     if failed.is_none()
                         && inner.ring[idx].kick != 0

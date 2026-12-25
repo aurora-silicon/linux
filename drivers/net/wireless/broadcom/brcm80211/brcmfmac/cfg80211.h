@@ -173,6 +173,8 @@ enum brcmf_mgmt_tx_status {
  */
 struct brcmf_cfg80211_profile {
 	u8 bssid[ETH_ALEN];
+	u8 ssid[IEEE80211_MAX_SSID_LEN];
+	u32 ssid_len;
 	struct brcmf_cfg80211_security sec;
 	struct brcmf_wsec_key key[BRCMF_MAX_DEFAULT_KEYS];
 	enum brcmf_profile_fwsup use_fwsup;
@@ -194,6 +196,8 @@ struct brcmf_cfg80211_profile {
  * @BRCMF_VIF_STATUS_AP_CREATED: AP operation started.
  * @BRCMF_VIF_STATUS_EAP_SUCCESS: EAPOL handshake successful.
  * @BRCMF_VIF_STATUS_ASSOC_SUCCESS: successful SET_SSID received.
+ * @BRCMF_VIF_STATUS_FW_LINK: link is up in the firmware.
+ * @BRCMF_VIF_STATUS_OLD_LINK: firmware still has the link from before this join.
  */
 enum brcmf_vif_status {
 	BRCMF_VIF_STATUS_READY,
@@ -203,6 +207,8 @@ enum brcmf_vif_status {
 	BRCMF_VIF_STATUS_AP_CREATED,
 	BRCMF_VIF_STATUS_EAP_SUCCESS,
 	BRCMF_VIF_STATUS_ASSOC_SUCCESS,
+	BRCMF_VIF_STATUS_FW_LINK,
+	BRCMF_VIF_STATUS_OLD_LINK,
 };
 
 /**

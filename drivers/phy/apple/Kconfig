@@ -4,6 +4,7 @@ config PHY_APPLE_ATC
 	depends on (ARM64 && ARCH_APPLE) || (COMPILE_TEST && !GENERIC_ATOMIC64)
 	depends on TYPEC
 	depends on USB || !USB
+	depends on USB_DWC3 || !USB_DWC3
 	select GENERIC_PHY
 	select APPLE_TUNABLE
 	help
