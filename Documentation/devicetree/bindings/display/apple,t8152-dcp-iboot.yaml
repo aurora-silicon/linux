@@ -307,6 +307,43 @@ patternProperties:
       - reg-names
       - apple,dfp-endpoint
 
+  "^hdmi@[0-9a-f]+$":
+    type: object
+    additionalProperties: false
+    description:
+      An ATC PHY wired directly to a board's HDMI converter (such as ATC2 on
+      J804) instead of the dedicated dptx-phy. Shared by the DCPs that can
+      drive the HDMI port, using the parent node's hpd-gpios and
+      apple,pcon-power, and the shared dp-clock and aux0 controller.
+    properties:
+      reg:
+        maxItems: 3
+      reg-names:
+        items:
+          - const: atc
+          - const: atc-ps
+          - const: atc-psd
+        description:
+          ATC DisplayPort PHY, the PMGR power states it depends on (DP_0,
+          DP_1 and USB_AON) and its common power domain (PSD)
+      apple,dfp-endpoint:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: The ATC's display-crossbar0 DFP endpoint (ATC instance).
+      apple,tunable-pre:
+        $ref: /schemas/types.yaml#/definitions/uint32-matrix
+        description: As the node's apple,tunable-pre, for this port's PHY.
+      apple,tunable-post:
+        $ref: /schemas/types.yaml#/definitions/uint32-matrix
+        description: As the node's apple,tunable-post, for this port's PHY.
+      phys:
+        maxItems: 1
+        description:
+          The port's ATC PHY in DisplayPort use (PHY_TYPE_DP).
+    required:
+      - reg
+      - reg-names
+      - apple,dfp-endpoint
+
 required:
   - compatible
   - reg
