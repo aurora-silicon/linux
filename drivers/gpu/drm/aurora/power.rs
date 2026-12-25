@@ -524,6 +524,20 @@ pub(crate) fn classic_power_schedule(
     (sched, false)
 }
 
+/// Maximum interval between active-work CLPC keepalive refreshes on SKSM (25 ms), half of
+/// `AURORA_CLPC_IDLE_MS` (50 ms) so long-running GPU passes never trip `aurora_clpc_idle_fn`
+/// and lose CLPC active state or `RegionC` performance effort mid-frame.
+pub(crate) const SKSM_CLPC_KEEPALIVE_NS: u64 = 25_000_000;
+
+/// Combine `ClpcBusyShare::next_check` with the active-work CLPC keepalive cadence on SKSM.
+pub(crate) fn sksm_clpc_next_check(clpc_next: Option<u64>, active: bool) -> Option<u64> {
+    if active {
+        Some(clpc_next.map_or(SKSM_CLPC_KEEPALIVE_NS, |ns| ns.min(SKSM_CLPC_KEEPALIVE_NS)))
+    } else {
+        clpc_next
+    }
+}
+
 /// Decide how the SKSM CLPC busy-share path should schedule `classic_power_work` and what pending
 /// deadline to record.
 ///
@@ -828,6 +842,7 @@ pub(crate) struct M5Effort {
     seen_compute_waits: u64,
     last_compute_wait_ns: u64,
     bound: bool,
+    run_full: bool,
 }
 
 impl M5Effort {
@@ -840,6 +855,7 @@ impl M5Effort {
             seen_compute_waits: 0,
             last_compute_wait_ns: 0,
             bound: false,
+            run_full: false,
         }
     }
 
@@ -849,6 +865,7 @@ impl M5Effort {
         self.compute_waited = false;
         self.last_compute_wait_ns = 0;
         self.bound = false;
+        self.run_full = false;
     }
 
     pub(crate) fn note_waiters(&mut self, now_ns: u64, (waiters, waits): (u32, u64)) -> bool {
@@ -887,6 +904,25 @@ impl M5Effort {
 
     pub(crate) fn desired_effort(&self) -> u32 {
         if self.waited || self.bound || self.compute_waited {
+            FULL_EFFORT
+        } else {
+            0
+        }
+    }
+
+    /// Record the effort published for the current submission so periodic active-work keepalives
+    /// preserve `FULL_EFFORT` while a heavy pass stays continuously in flight past the linger
+    /// windows, without lifting light unwaited passes.
+    pub(crate) fn note_published(&mut self, effort: u32) {
+        self.run_full = effort == FULL_EFFORT;
+    }
+
+    /// Effort to publish on an active-work SKSM CLPC keepalive tick while work remains in flight.
+    pub(crate) fn keepalive_effort(&mut self) -> u32 {
+        if self.desired_effort() == FULL_EFFORT {
+            self.run_full = true;
+        }
+        if self.run_full {
             FULL_EFFORT
         } else {
             0
