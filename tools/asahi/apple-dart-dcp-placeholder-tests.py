@@ -34,6 +34,7 @@ parser.add_argument('--keep-placeholders', action='store_true',
 args = parser.parse_args()
 
 source = (ROOT / 'drivers/iommu/apple-dart-dcp.h').read_text()
+frontend = definition(source, 'static struct device_node *apple_dart_frontend_node(')
 region = definition(source, 'static int apple_dart_dcp_region(')
 leaf = definition(source, 'static int apple_dart_dcp_leaf_regions(')
 validate = definition(source, 'static int apple_dart_dcp_validate(')
@@ -101,7 +102,7 @@ static struct reserved_mem *of_reserved_mem_lookup(struct device_node *n)
     rmem.size = n->size;
     return &rmem;
 }
-''' + region + '\n' + leaf + r'''
+''' + frontend + '\n' + region + '\n' + leaf + r'''
 static const struct dcp_instance ext0 = { "dcpext0" };
 static struct apple_dart dart = { false, &ext0 };
 static int run(struct apple_dart_dcp *d, unsigned int sid, bool dispext)
