@@ -963,6 +963,7 @@ void apple_gl2_ptmon_read_kstats(struct apple_gl2_ptmon_kstats *total)
 		total->total_calls += READ_ONCE(s->total_calls);
 		total->total_errors += READ_ONCE(s->total_errors);
 		total->dma_eagain_retries += READ_ONCE(s->dma_eagain_retries);
+		total->cmpxchg_eagain_retries += READ_ONCE(s->cmpxchg_eagain_retries);
 	}
 }
 
@@ -1049,9 +1050,10 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 		     op == GL2_PT_OP_DART_WRITE_RANGE ||
 		     op == GL2_PT_OP_DART_WRITE_MMIO32)) {
 			raw_cpu_inc(ptmon_kstats.dma_eagain_retries);
-		} else if (!(op == GL2_PT_OP_CMPXCHG_ENTRY &&
-			     ret.rc == -EAGAIN) &&
-			   !((op == GL2_PT_OP_DART_REGISTER_MMIO ||
+		} else if (op == GL2_PT_OP_CMPXCHG_ENTRY &&
+			   ret.rc == -EAGAIN) {
+			raw_cpu_inc(ptmon_kstats.cmpxchg_eagain_retries);
+		} else if (!((op == GL2_PT_OP_DART_REGISTER_MMIO ||
 			      op == GL2_PT_OP_SART_REGISTER_MMIO) &&
 			     ret.rc == -EOPNOTSUPP)) {
 			if (slot < GL2_PT_DIAG_OP_SLOTS)
@@ -3390,7 +3392,8 @@ static ssize_t mon_errs_show(struct kobject *kobj, struct kobj_attribute *attr,
 			     char *buf)
 {
 	const struct gl2_pt_diag_view *dv;
-	u64 total_errors = 0;
+	u64 dv_total = 0;
+	u64 total_errors;
 	u32 max_cpus, cpu;
 
 	if (!apple_gl2_ptmon_active())
@@ -3402,7 +3405,19 @@ static ssize_t mon_errs_show(struct kobject *kobj, struct kobj_attribute *attr,
 
 	max_cpus = min_t(u32, READ_ONCE(dv->max_cpus), GL2_PT_MAX_CPUS);
 	for (cpu = 0; cpu < max_cpus; cpu++)
-		total_errors += READ_ONCE(dv->cpus[cpu].last_err_seq);
+		dv_total += READ_ONCE(dv->cpus[cpu].last_err_seq);
+
+	if (apple_gl2_ptmon_features() & GL2_PT_FEAT_DIAG_NO_EAGAIN) {
+		total_errors = dv_total;
+	} else {
+		struct apple_gl2_ptmon_kstats ks;
+		u64 benign;
+
+		apple_gl2_ptmon_read_kstats(&ks);
+		benign = ks.dma_eagain_retries + ks.cmpxchg_eagain_retries;
+		total_errors = max_t(u64, ks.total_errors,
+				     dv_total > benign ? dv_total - benign : 0);
+	}
 
 	return sysfs_emit(buf, "%llu\n", total_errors);
 }

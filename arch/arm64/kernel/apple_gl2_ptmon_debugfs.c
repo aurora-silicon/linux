@@ -309,6 +309,7 @@ static int ptmon_kernel_stats_show(struct seq_file *m, void *v)
 	seq_printf(m, "total_calls: %llu\n", total.total_calls);
 	seq_printf(m, "total_errors: %llu\n", total.total_errors);
 	seq_printf(m, "dma_eagain_retries: %llu\n", total.dma_eagain_retries);
+	seq_printf(m, "cmpxchg_eagain_retries: %llu\n", total.cmpxchg_eagain_retries);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	seq_printf(m, "cntfrq_hz: %u\n", freq);
 	seq_printf(m, "total_time_us: %llu\n",
