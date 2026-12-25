@@ -1352,6 +1352,317 @@ static void centauri_link_poll_delay_test(struct kunit *test)
 			LINK_MSI_WATCHDOG_INTERVAL);
 }
 
+/* The bytes each machine's firmware is sent where the protocols differ. */
+struct centauri_wire_case {
+	const char *compatible;
+	u8 link_tlv[2];
+	u8 join_mode;
+};
+
+static const struct centauri_wire_case centauri_wire_cases[] = {
+	{ "apple,j813", { 0x81, 0x01 }, 0 },
+	{ "apple,j815", { 0x82, 0x01 }, 5 },
+	{ "apple,j873g", { 0x82, 0x01 }, 5 },
+	{ "apple,j804", { 0x82, 0x01 }, 5 },
+	{ "apple,j833ct", { 0x82, 0x01 }, 5 },
+};
+
+KUNIT_ARRAY_PARAM_DESC(centauri_wire, centauri_wire_cases, compatible);
+
+/* Answers every command with success, and a scan with its completion event. */
+struct centauri_test_fw {
+	struct work_struct work;
+	struct centauri_wifi *wifi;
+	bool stop;
+};
+
+static void centauri_test_fw_post(struct centauri_wifi *wifi, unsigned int ring,
+				  u16 slot, u16 sequence, u32 command)
+{
+	u8 *descriptor = wifi->a.window + TR_BASE + (ring - 1) * RING_SPAN + slot * 16;
+	u8 *packet = wifi->a.window + rx_buffer[ring] + slot * BUFFER_SIZE;
+
+	put_unaligned_le16(24, packet + 0x10);
+	put_unaligned_le16(sequence, packet + 0x12);
+	put_unaligned_le32(command, packet + 0x14);
+	dma_wmb();
+	WRITE_ONCE(descriptor[15], 4);
+}
+
+static void centauri_test_fw_worker(struct work_struct *work)
+{
+	struct centauri_test_fw *fw = container_of(work, struct centauri_test_fw, work);
+	struct centauri_wifi *wifi = fw->wifi;
+	u16 commands = 0, scans = 0;
+
+	while (!READ_ONCE(fw->stop)) {
+		while (commands != index_read(wifi, 3, 1)) {
+			u8 *packet = wifi->a.window + TX_BUFFER + commands * BUFFER_SIZE;
+			u32 command;
+
+			dma_rmb();
+			command = get_unaligned_le32(packet + 0x14);
+			if (command == 65551)
+				centauri_test_fw_post(wifi, 3, scans++, 0, 0x80000005);
+			centauri_test_fw_post(wifi, 2, commands++,
+					      get_unaligned_le16(packet + 0x12), command);
+		}
+		usleep_range(100, 200);
+	}
+}
+
+static struct centauri_test_fw *centauri_test_fw_alloc(struct kunit *test,
+						       const struct centauri_proto_caps *proto)
+{
+	struct centauri_test_fw *fw = kunit_kzalloc(test, sizeof(*fw), GFP_KERNEL);
+	struct centauri_wifi *wifi = centauri_test_data_alloc(test);
+	struct pci_dev *pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	unsigned int ring;
+
+	KUNIT_ASSERT_NOT_NULL(test, fw);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	/* The driver names its device when a command fails. */
+	pdev->dev.init_name = "centauri-test";
+	wifi->control->pdev = pdev;
+	wifi->proto = *proto;
+	writel(2, wifi->a.bar + 8);
+	for (ring = 2; ring <= 4; ring++)
+		wifi->rx_head[ring] = ring_size[ring] - 1;
+	fw->wifi = wifi;
+	INIT_WORK(&fw->work, centauri_test_fw_worker);
+	return fw;
+}
+
+/* The test may not return between these two: the worker uses its memory. */
+static void centauri_test_fw_start(struct centauri_test_fw *fw)
+{
+	WRITE_ONCE(fw->stop, false);
+	queue_work(system_dfl_wq, &fw->work);
+}
+
+static void centauri_test_fw_stop(struct centauri_test_fw *fw)
+{
+	WRITE_ONCE(fw->stop, true);
+	flush_work(&fw->work);
+}
+
+/* Command @slot sent since the start was @id with exactly @payload. */
+static void centauri_test_expect_command(struct kunit *test, struct centauri_wifi *wifi,
+					 u16 slot, u32 id, const u8 *payload, size_t size)
+{
+	const u8 *packet = wifi->a.window + TX_BUFFER + slot * BUFFER_SIZE;
+
+	KUNIT_ASSERT_GT(test, wifi->command_head, slot);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(packet + 0x14), id);
+	KUNIT_ASSERT_EQ(test, get_unaligned_le16(packet + 0x10), 24 + size);
+	KUNIT_EXPECT_MEMEQ(test, packet + 24, payload, size);
+}
+
+static const struct centauri_proto_caps *centauri_test_proto(struct kunit *test)
+{
+	const struct centauri_wire_case *wire = test->param_value;
+	const struct centauri_board *board = centauri_boards;
+
+	while (board->compatible && strcmp(board->compatible, wire->compatible))
+		board++;
+	KUNIT_ASSERT_NOT_NULL(test, board->compatible);
+	return board->proto;
+}
+
+/* Every machine in the table has its bytes checked below. */
+static void centauri_wire_coverage_test(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(centauri_wire_cases); i++)
+		KUNIT_EXPECT_STREQ(test, centauri_boards[i].compatible,
+				   centauri_wire_cases[i].compatible);
+	KUNIT_EXPECT_NULL(test, centauri_boards[i].compatible);
+}
+
+static void centauri_wire_start_test(struct kunit *test)
+{
+	static const u8 address[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	const struct centauri_wire_case *wire = test->param_value;
+	struct centauri_test_fw *fw = centauri_test_fw_alloc(test, centauri_test_proto(test));
+	const bool saved = station_link_addresses;
+	const u8 start[] = {
+		0x00, 0x0b, 0x00, 0x00, 0x00,
+		wire->link_tlv[0], wire->link_tlv[1], 0x12, 0x00,
+		0x02, 0x11, 0x22, 0x33, 0x44, 0x55,
+		0x02, 0x11, 0x22, 0x33, 0x44, 0x55,
+		0x02, 0x11, 0x22, 0x33, 0x44, 0x55,
+	};
+	int plain, linked;
+
+	centauri_test_fw_start(fw);
+	station_link_addresses = false;
+	plain = station_configure(fw->wifi, address);
+	station_link_addresses = true;
+	linked = station_configure(fw->wifi, address);
+	station_link_addresses = saved;
+	centauri_test_fw_stop(fw);
+
+	KUNIT_EXPECT_EQ(test, plain, 0);
+	KUNIT_EXPECT_EQ(test, linked, 0);
+	KUNIT_EXPECT_EQ(test, fw->wifi->command_head, 4);
+	centauri_test_expect_command(test, fw->wifi, 0, 1, address, ETH_ALEN);
+	centauri_test_expect_command(test, fw->wifi, 1, 2, start, 5);
+	centauri_test_expect_command(test, fw->wifi, 2, 1, address, ETH_ALEN);
+	centauri_test_expect_command(test, fw->wifi, 3, 2, start, sizeof(start));
+}
+
+static void centauri_wire_scan_test(struct kunit *test)
+{
+	static const u8 scan[] = {
+		0x01, 0x00, 0x01, 0x80, 0x00, 0x02, 0x00, 0x10,
+		0x28, 0x00, 0x6e, 0x00, 0x6e, 0x00,
+		/* 260: channels 1, and 36 as passive and radar */
+		0x04, 0x01, 0x09, 0x00, 0x02,
+		0x01, 0x00, 0x00, 0x00, 0x24, 0x51, 0x00, 0x00,
+		/* 357: options */
+		0x65, 0x01, 0x05, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+		/* 258: a named and the wildcard SSID */
+		0x02, 0x01, 0x06, 0x00, 0x05, 0x04, 't', 'e', 's', 't',
+		0x02, 0x01, 0x02, 0x00, 0x04, 0x00,
+	};
+	struct ieee80211_channel channels[] = {
+		{ .band = NL80211_BAND_2GHZ, .center_freq = 2412 },
+		{ .band = NL80211_BAND_5GHZ, .center_freq = 5180,
+		  .flags = IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR },
+	};
+	struct cfg80211_ssid ssids[] = {
+		{ .ssid = "test", .ssid_len = 4 },
+		{ .ssid_len = 0 },
+	};
+	struct centauri_test_fw *fw = centauri_test_fw_alloc(test, centauri_test_proto(test));
+	struct cfg80211_scan_request *request;
+	int ret;
+
+	request = kunit_kzalloc(test, struct_size(request, channels, ARRAY_SIZE(channels)),
+				GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, request);
+	request->n_channels = ARRAY_SIZE(channels);
+	request->channels[0] = &channels[0];
+	request->channels[1] = &channels[1];
+	request->ssids = ssids;
+	request->n_ssids = ARRAY_SIZE(ssids);
+
+	centauri_test_fw_start(fw);
+	mutex_lock(&fw->wifi->lock);
+	ret = run_scan(fw->wifi, request);
+	mutex_unlock(&fw->wifi->lock);
+	centauri_test_fw_stop(fw);
+
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, fw->wifi->command_head, 1);
+	centauri_test_expect_command(test, fw->wifi, 0, 65551, scan, sizeof(scan));
+}
+
+/* Without scan_tlvs a scan is three fixed 14-byte commands. */
+static void centauri_wire_legacy_scan_test(struct kunit *test)
+{
+	static const struct centauri_proto_caps legacy = { .link_tlv = 385 };
+	u8 scan[] = {
+		0x01, 0x00, 0x00, 0x80, 0x00, 0x02, 0x00, 0x10,
+		0x6e, 0x00, 0x6e, 0x00, 0x6e, 0x00,
+	};
+	struct centauri_test_fw *fw = centauri_test_fw_alloc(test, &legacy);
+	int ret;
+
+	centauri_test_fw_start(fw);
+	mutex_lock(&fw->wifi->lock);
+	ret = run_scan(fw->wifi, NULL);
+	mutex_unlock(&fw->wifi->lock);
+	centauri_test_fw_stop(fw);
+
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, fw->wifi->command_head, 3);
+	for (; scan[0] <= 3; scan[0]++)
+		centauri_test_expect_command(test, fw->wifi, scan[0] - 1, 65551,
+					     scan, sizeof(scan));
+}
+
+static void centauri_test_connect_worker(struct work_struct *work)
+{
+}
+
+static void centauri_wire_join_test(struct kunit *test)
+{
+	static const u8 bssid[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+	const struct centauri_wire_case *wire = test->param_value;
+	const u8 fixed[] = { 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x24, 0x01 };
+	const u8 tlvs[] = {
+		/* 304: join mode */
+		0x30, 0x01, 0x01, 0x00, wire->join_mode,
+		/* 63763: connection timeouts */
+		0x13, 0xf9, 0x14, 0x00,
+		0x04, 0x01, 0x00, 0x00, 0x70, 0x17, 0x00, 0x00,
+		0xd0, 0x07, 0x00, 0x00, 0x98, 0x3a, 0x00, 0x00,
+		0x2c, 0x01, 0x00, 0x00,
+		/* 342: SSID */
+		0x56, 0x01, 0x07, 0x00, 0x01, 0x04, 0x04, 't', 'e', 's', 't',
+		/* 376: multi-link defaults */
+		0x78, 0x01, 0x0e, 0x00,
+		0x01, 0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0x03, 0x00, 0x00,
+	};
+	struct ieee80211_channel channel = {
+		.band = NL80211_BAND_5GHZ, .center_freq = 5180,
+	};
+	struct cfg80211_connect_params params = {
+		.ssid = "test",
+		.ssid_len = 4,
+		.bssid = bssid,
+		.channel = &channel,
+		.auth_type = NL80211_AUTHTYPE_OPEN_SYSTEM,
+	};
+	struct centauri_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	struct wiphy *wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(wifi), GFP_KERNEL);
+	u8 *expected = kunit_kzalloc(test, sizeof(wifi->connect_payload), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, expected);
+	mutex_init(&wifi->lock);
+	INIT_WORK(&wifi->connect_work, centauri_test_connect_worker);
+	*(struct centauri_wifi **)wiphy_priv(wiphy) = wifi;
+	wifi->proto = *centauri_test_proto(test);
+	wifi->configured = true;
+
+	memcpy(expected, fixed, sizeof(fixed));
+	expected[0x46] = CONNECT_AUTH_OPEN;
+	expected[0x47] = CONNECT_AKM_NONE;
+	put_unaligned_le16(CONNECT_CIPHER_NONE, expected + 0x48);
+	memcpy(expected + 130, tlvs, sizeof(tlvs));
+
+	KUNIT_EXPECT_EQ(test, wifi_connect(wiphy, NULL, &params), 0);
+	flush_work(&wifi->connect_work);
+	KUNIT_EXPECT_EQ(test, wifi->connect_size, 130 + sizeof(tlvs));
+	KUNIT_EXPECT_MEMEQ(test, wifi->connect_payload, expected,
+			   sizeof(wifi->connect_payload));
+}
+
+static void centauri_proto_null_default_test(struct kunit *test)
+{
+	static const struct centauri_proto_caps custom = {
+		.link_tlv = 407,
+		.scan_tlvs = true,
+		.join_mode = 2,
+	};
+	struct centauri_proto_caps got;
+
+	got = centauri_proto_or_default(NULL);
+	KUNIT_EXPECT_EQ(test, got.link_tlv, 385);
+	KUNIT_EXPECT_FALSE(test, got.scan_tlvs);
+	KUNIT_EXPECT_EQ(test, got.join_mode, 0);
+
+	got = centauri_proto_or_default(&custom);
+	KUNIT_EXPECT_EQ(test, got.link_tlv, 407);
+	KUNIT_EXPECT_TRUE(test, got.scan_tlvs);
+	KUNIT_EXPECT_EQ(test, got.join_mode, 2);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -1386,6 +1697,12 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_tx_inflight_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
 	KUNIT_CASE(centauri_link_poll_delay_test),
+	KUNIT_CASE(centauri_wire_coverage_test),
+	KUNIT_CASE_PARAM(centauri_wire_start_test, centauri_wire_gen_params),
+	KUNIT_CASE_PARAM(centauri_wire_scan_test, centauri_wire_gen_params),
+	KUNIT_CASE(centauri_wire_legacy_scan_test),
+	KUNIT_CASE_PARAM(centauri_wire_join_test, centauri_wire_gen_params),
+	KUNIT_CASE(centauri_proto_null_default_test),
 	{}
 };
 
