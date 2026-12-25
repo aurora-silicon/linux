@@ -2924,9 +2924,9 @@ static void ave_t6031_rejects_and_guards(struct kunit *test)
 		AVE_FW_TEXT_CRC_T6031_14_7_RAW,
 		AVE_FW_TEXT_CRC_T6031_14_7_CANONICAL,
 		AVE_FW_TEXT_CRC_T6031_25G83,
-		0xf8a96367U, /* T6034 (H15M) 26B123 */
 		0x869e8274U, /* T6032 (H15D) 26B123 */
 		AVE_FW_TEXT_CRC_T6031_26B123 ^ 1U,
+		AVE_FW_TEXT_CRC_T6034_26B123 ^ 1U,
 	};
 	static const phys_addr_t ave0_darts[2] = {
 		AVE_T6031_AVE0_DART0_BASE, AVE_T6031_AVE0_DART1_BASE,
@@ -2966,13 +2966,14 @@ static void ave_t6031_rejects_and_guards(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, ave_fw_check_build(ave), -EOPNOTSUPP);
 
-	/* 14.7, 25G83, T6034, T6032 and unknown same-size CRCs stay rejected. */
+	/* 14.7, 25G83, T6032 and unknown same-size CRCs stay rejected. */
 	for (unsigned int i = 0; i < ARRAY_SIZE(rejected_crcs); i++) {
 		KUNIT_EXPECT_FALSE_MSG(test, ave_fw_known_crc(rejected_crcs[i]),
 				       "crc %#x", rejected_crcs[i]);
 		KUNIT_EXPECT_NULL_MSG(test, ave_layout_for_crc(rejected_crcs[i]),
 				      "crc %#x", rejected_crcs[i]);
 		KUNIT_EXPECT_NE(test, rejected_crcs[i], ave_t6031.text_crc);
+		KUNIT_EXPECT_NE(test, rejected_crcs[i], ave_t6034.text_crc);
 	}
 
 	/* 14.7 link-cell normalization check at +0x4234. */
@@ -2987,11 +2988,11 @@ static void ave_t6031_rejects_and_guards(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_fw_text_id_crc(text, size, off,
 						 0x10000154000ULL, &id_crc), -ENODEV);
 
-	/* T6034 and non-T6031 machines are forced onto probe-only ave_m3. */
+	/* T6034 selects ave_t6034; ambiguous or other machines stay probe-only ave_m3. */
 	KUNIT_EXPECT_PTR_EQ(test, ave_fw_guard_variant(&ave_t6031, true, true, false),
 			    &ave_t6031);
 	KUNIT_EXPECT_PTR_EQ(test, ave_fw_guard_variant(&ave_t6031, true, false, true),
-			    &ave_m3);
+			    &ave_t6034);
 	KUNIT_EXPECT_PTR_EQ(test, ave_fw_guard_variant(&ave_t6031, true, true, true),
 			    &ave_m3);
 	KUNIT_EXPECT_PTR_EQ(test, ave_fw_guard_variant(&ave_t6031, true, false, false),
@@ -3017,6 +3018,38 @@ static void ave_t6031_rejects_and_guards(struct kunit *test)
 							1, ave0_darts, false), -EINVAL);
 	KUNIT_EXPECT_EQ(test, ave_t6031_check_resources(AVE_T6031_AVE0_CODEC_BASE,
 							2, ave0_darts, true), -EINVAL);
+}
+
+static void ave_t6034_26b123_build(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6034, 0x154000, 0x134000),
+			    &ave_t6034);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6034, 0x104000, 0x134000),
+			    &ave_t6031_probe_only);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6034, 0x148000, 0x134000),
+			    &ave_t6031_probe_only);
+	KUNIT_EXPECT_TRUE(test, ave_t6034.boot_qualified);
+	KUNIT_EXPECT_EQ(test, ave_t6034.boot_device_id, 21U);
+	KUNIT_EXPECT_EQ(test, ave_t6034.device_type, 21U);
+	KUNIT_EXPECT_EQ(test, ave_t6034.text_crc, AVE_FW_TEXT_CRC_T6034_26B123);
+	KUNIT_EXPECT_NE(test, ave_t6034.text_crc, ave_t6031.text_crc);
+	KUNIT_EXPECT_EQ(test, ave_t6034.mbox_idle, 0x38U);
+	KUNIT_EXPECT_TRUE(test, ave_t6034.restore_data_first);
+	KUNIT_EXPECT_EQ(test, ave_t6034.expected_darts, 2U);
+	KUNIT_EXPECT_TRUE(test, ave_t6034.require_local_crc);
+	KUNIT_EXPECT_TRUE(test, ave_t6034.strict_reply);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6034_26B123));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6034_26B123),
+			    &ave_layout_26b123);
+
+	ave->variant = &ave_t6034;
+	ave->text_crc = AVE_FW_TEXT_CRC_T6034_26B123;
+	ave->layout = ave_layout_for_crc(ave->text_crc);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), 0);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_build(ave), 0);
 }
 
 static void ave_6070_hevc_main10(struct kunit *test)
@@ -3445,6 +3478,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_fw_dt_crc_lookup),
 	KUNIT_CASE(ave_t6031_26b123_build),
 	KUNIT_CASE(ave_t6031_rejects_and_guards),
+	KUNIT_CASE(ave_t6034_26b123_build),
 	KUNIT_CASE(ave_26b123_layout),
 	KUNIT_CASE(ave_26b123_process_dyn_rc),
 	KUNIT_CASE(ave_t8112_26b123_build),

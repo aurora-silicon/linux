@@ -297,6 +297,12 @@ enum ave_opcode {
  * DATA 0x134000.
  */
 #define AVE_FW_TEXT_CRC_T6031_26B123 0xd9f7ebdf
+/*
+ * The 14-core M3 Max (T6034, J514m/J516m) build preloaded by the macOS 27.2
+ * (26B123; 27.2.1 26B131 ships it unchanged) stub: same TEXT 0x154000 and
+ * DATA 0x134000 sizes and command layout as T6031, device ID 21.
+ */
+#define AVE_FW_TEXT_CRC_T6034_26B123 0xf8a96367
 
 /* Validated T6031 encoder MMIO and DART bases for engine identity checks. */
 #define AVE_T6031_AVE0_CODEC_BASE	0x285100000ULL
@@ -803,8 +809,8 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 }
 
 extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6031,
-	ave_t6031_probe_only, ave_t6041, ave_t6050, ave_t8103, ave_t8112,
-	ave_t8122, ave_t8132, ave_t8140, ave_m3;
+	ave_t6031_probe_only, ave_t6034, ave_t6041, ave_t6050, ave_t8103,
+	ave_t8112, ave_t8122, ave_t8132, ave_t8140, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);

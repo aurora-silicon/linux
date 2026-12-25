@@ -683,6 +683,35 @@ const struct ave_variant ave_t6031 = {
 };
 
 /*
+ * The 14-core M3 Max (T6034, J514m/J516m) dual encoders with the macOS 27.2
+ * (26B123; 27.2.1 26B131 ships it unchanged) stub: TEXT 0x154000, DATA
+ * 0x134000, raw TEXT CRC f8a96367. Shares T6031's ave0/ave1 MMIO and DART
+ * layout, 6070 coprocessor registers, mailbox idle +0x38, DATA restore before
+ * every start, and 26B123 command layout, with device 21 / handshake type 21.
+ * Pre-27.2 builds chain to ave_t6031_probe_only.
+ */
+const struct ave_variant ave_t6034 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0x154000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 21,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = GENMASK_ULL(41, 11),
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 21,
+	.lfs_ref_scale = 2,
+	.text_crc = AVE_FW_TEXT_CRC_T6034_26B123,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+	.expected_darts = 2,
+	.require_local_crc = true,
+	.strict_reply = true,
+	.boot_qualified = true,
+	.next_build = &ave_t6031_probe_only,
+};
+
+/*
  * The M3 Pro (T6030) with the macOS 27.2 (26B123) stub: TEXT 0x154000 (CRC
  * be797089, constant across boots) and DATA 0x12c000. Uses the 6070
  * coprocessor register layout, device 18 (handshake type 18), and the
