@@ -2559,7 +2559,7 @@ APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 
                'bcm4377-radio-sids.py', 'bcm4377-rti-address.py', 'bcm4377-state-wait.py',
                'centauri-t6050-probe.py', 'dart-s2idle-retention.py', 'dwc3-initial-role.py',
                'dwc3-sleep-gadget.py', 'macsmc-j713.py', 'pci-resume.py', 'pinctrl-apple-gpio.py',
-               'pmgr-inherited.py', 'sn201202x-transport.py']
+               'pmgr-inherited.py', 'sn201202x-transport.py', 't6040-usb-sleep.py']
 APPLE_HARDWARE = ['j616s-parity.py', 'sep-ioctl-fuzz.py']
 
 
