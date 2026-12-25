@@ -200,11 +200,17 @@ sudo aurora-sep-luks enroll --require-enforcing --recovery-key /dev/nvme0n1p7
 # Safe non-quote TPM2 PCR aliases (0, 2, 4, 7, 9, 12) + optional PIN factor
 sudo aurora-sep-luks enroll --pcrs 0+2+4+7+9+12 --pin /dev/nvme0n1p7
 
-# Pre-seal before rebooting into a kernel/initramfs upgrade, then prune stale tokens
+# Only on a direct Linux boot measuring both files, pre-seal the upgrade
 sudo aurora-sep-luks reseal --predict-kernel /boot/vmlinuz-new \
     --predict-initramfs /boot/initramfs-new.img /dev/nvme0n1p7
 sudo aurora-sep-luks reseal --prune-stale /dev/nvme0n1p7
 ```
+
+Inspect the measured events first. On a U-Boot handoff the `kernel` event
+may cover U-Boot alone. Later Linux, initramfs and command-line changes
+can leave this log unchanged. Explicit banks must be present. Defaults
+warn about omissions. A PIN-protected `reseal` requires the current PIN
+unless you explicitly add a PIN-free slot with `--drop-pin`.
 
 See [VERIFIED-BOOT.md](VERIFIED-BOOT.md) for the complete architecture,
 safe non-quote TPM2-to-SEP translation matrix, explicit non-quote exclusions,

@@ -73,7 +73,8 @@ static const char usage_text[] =
 "      --predict-{kernel,initramfs,dtb,uki} PATH|sha384:HEX\n"
 "      --predict-cmdline STR|sha384:HEX\n"
 "                           pre-seal against a future boot component before reboot\n"
-"  reseal DEVICE            add a new SEP policy token (inherits banks/enforcing if omitted)\n"
+"  reseal DEVICE            inherit banks, enforcement and PIN from the latest policy\n"
+"      --drop-pin           explicitly create the new policy without a PIN\n"
 "      --prune-stale        remove older SEP tokens that do not match the live boot\n"
 "      (accepts all enroll options, including --predict-* for kernel upgrades)\n"
 "  unenroll DEVICE          remove SEP policy token(s) and their bound keyslot(s)\n"
@@ -411,8 +412,6 @@ int get_volume_key_opts(struct crypt_device *cd, const char *key_file,
 {
 	struct passphrase pass = {};
 	size_t cap = *vk_len;
-	bool sep_attempted = false;
-	int sep_err = -ENOENT;
 	int ret = -EPERM;
 
 	if (used_pass)
@@ -430,12 +429,11 @@ int get_volume_key_opts(struct crypt_device *cd, const char *key_file,
 	}
 	if (policy_has_verified_tokens(cd)) {
 		*vk_len = cap;
-		ret = policy_try_unlock_volume_key(cd, pin_file, vk, vk_len,
-						   &sep_attempted, &sep_err);
+		ret = policy_try_unlock_volume_key(cd, pin_file, vk, vk_len);
 		if (!ret)
 			return 0;
 		if (no_fallback)
-			return sep_err;
+			return ret;
 		fputs("aurora-sep-luks: SEP verified-boot unlock unavailable; falling back to passphrase/recovery\n",
 		      stderr);
 	} else if (no_fallback) {
@@ -1538,12 +1536,14 @@ static int main_enroll(int argc, char **argv, bool reseal)
 		OPT_PRED_DTB,
 		OPT_PRED_UKI,
 		OPT_PRED_CMDLINE,
+		OPT_DROP_PIN,
 	};
 	static const struct option long_options[] = {
 		{ "banks", required_argument, NULL, 'b' },
 		{ "pcrs", required_argument, NULL, 'P' },
 		{ "require-enforcing", no_argument, NULL, 'E' },
 		{ "pin", no_argument, NULL, 'p' },
+		{ "drop-pin", no_argument, NULL, OPT_DROP_PIN },
 		{ "pin-file", required_argument, NULL, 'f' },
 		{ "key-file", required_argument, NULL, 'k' },
 		{ "recovery-key", no_argument, NULL, 'R' },
@@ -1568,6 +1568,8 @@ static int main_enroll(int argc, char **argv, bool reseal)
 			options.require_enforcing = true;
 		else if (c == 'p')
 			options.pin_prompt = true;
+		else if (c == OPT_DROP_PIN)
+			options.drop_pin = true;
 		else if (c == 'f')
 			options.pin_file = optarg;
 		else if (c == 'k')
@@ -1591,6 +1593,10 @@ static int main_enroll(int argc, char **argv, bool reseal)
 	}
 	if (argc - optind != 1)
 		return usage();
+	if (options.drop_pin && (!reseal || options.pin_prompt || options.pin_file)) {
+		complain("--drop-pin requires reseal and conflicts with --pin and --pin-file");
+		return EXIT_USAGE;
+	}
 	if (options.prune_stale && !reseal) {
 		complain("--prune-stale is only valid with reseal");
 		return EXIT_USAGE;

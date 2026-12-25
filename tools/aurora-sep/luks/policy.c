@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,7 @@
 #include <json-c/json.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 
 #include "common.h"
 #include "header.h"
@@ -60,6 +62,7 @@ struct parsed_policy_token {
 	uint32_t pin_iterations;
 	bool require_enforcing;
 	bool has_pin;
+	bool legacy_pin;
 	uint8_t pin_salt[POLICY_PIN_SALT_LEN];
 	uint8_t policy_digest[SEP_POLICY_DIGEST_LEN];
 	bool has_digest;
@@ -318,6 +321,10 @@ int policy_compute_digest(uint32_t bank_mask,
 				if (parsed[i].type == bit)
 					count++;
 			}
+			if (!count) {
+				ret = -EINVAL;
+				goto out;
+			}
 			le = htole32(count);
 			if (EVP_DigestUpdate(ctx, &le, 4) != 1) {
 				ret = -EIO;
@@ -461,7 +468,7 @@ static void format_bank_mask(uint32_t mask, char *buf, size_t cap)
 		snprintf(buf, cap, "(none)");
 }
 
-static bool parse_bank_list(const char *spec, uint32_t *mask_out)
+static bool parse_bank_list(const char *spec, uint32_t *mask_out, uint32_t *defaults)
 {
 	char *copy, *tok, *save = NULL;
 	uint32_t mask = 0;
@@ -477,7 +484,7 @@ static bool parse_bank_list(const char *spec, uint32_t *mask_out)
 		bool matched = false;
 
 		if (!strcmp(tok, "default")) {
-			mask |= SEP_POLICY_BANK_DEFAULT;
+			*defaults |= SEP_POLICY_BANK_DEFAULT;
 			matched = true;
 		} else if (!strcmp(tok, "boot") || !strcmp(tok, "boot-chain")) {
 			mask |= SEP_POLICY_BANK_BOOT_CHAIN;
@@ -509,7 +516,7 @@ static bool parse_bank_list(const char *spec, uint32_t *mask_out)
 		}
 	}
 	free(copy);
-	if (!mask) {
+	if (!mask && !*defaults) {
 		complain("empty --banks list");
 		return false;
 	}
@@ -646,17 +653,48 @@ static bool read_pin_file(const char *path, struct passphrase *out)
 	return true;
 }
 
-static bool derive_pin_auth(const struct passphrase *pin,
-			    const uint8_t salt[POLICY_PIN_SALT_LEN],
-			    uint32_t iterations,
-			    uint8_t out[SEP_POLICY_PIN_AUTH_LEN])
+/* Keep the keyslot key out of the ioctl. Only send a separate PIN authenticator. */
+static bool derive_pin_keys(const struct passphrase *pin, const uint8_t *salt,
+			    uint32_t iterations, uint8_t *pin_key, uint8_t *auth)
 {
-	if (!pin || !pin->bytes || !pin->len || iterations < 1000)
+	static const uint8_t domain[] = "AURORA-SEP-LUKS-PIN-AUTH-V2";
+
+	if (!pin || !pin->bytes || !pin->len || iterations < 1000 || iterations > INT_MAX)
 		return false;
-	return PKCS5_PBKDF2_HMAC(pin->bytes, (int)pin->len,
-				 salt, POLICY_PIN_SALT_LEN,
-				 (int)iterations, EVP_sha256(),
-				 SEP_POLICY_PIN_AUTH_LEN, out) == 1;
+	if (PKCS5_PBKDF2_HMAC(pin->bytes, (int)pin->len, salt, POLICY_PIN_SALT_LEN,
+			      (int)iterations, EVP_sha256(), SEP_POLICY_PIN_AUTH_LEN,
+			      pin_key) != 1)
+		return false;
+	return HMAC(EVP_sha256(), pin_key, SEP_POLICY_PIN_AUTH_LEN,
+		    domain, sizeof(domain), auth, NULL) != NULL;
+}
+
+/* Both enrollment and unlock use this exact passphrase construction. */
+static char *slot_passphrase(const uint8_t *secret, const uint8_t *pin_key)
+{
+	static const uint8_t domain[] = "AURORA-SEP-LUKS-KEYSLOT-V2";
+	uint8_t msg[sizeof(domain) + POLICY_SECRET_BYTES];
+	uint8_t derived[POLICY_SECRET_BYTES];
+	char *hex = crypt_safe_alloc(POLICY_SECRET_BYTES * 2 + 1);
+
+	if (!hex)
+		return NULL;
+	if (!pin_key) {
+		bytes_to_hex(secret, POLICY_SECRET_BYTES, hex);
+		return hex;
+	}
+	memcpy(msg, domain, sizeof(domain));
+	memcpy(msg + sizeof(domain), secret, POLICY_SECRET_BYTES);
+	if (HMAC(EVP_sha256(), pin_key, SEP_POLICY_PIN_AUTH_LEN,
+		 msg, sizeof(msg), derived, NULL)) {
+		bytes_to_hex(derived, sizeof(derived), hex);
+	} else {
+		crypt_safe_free(hex);
+		hex = NULL;
+	}
+	OPENSSL_cleanse(derived, sizeof(derived));
+	OPENSSL_cleanse(msg, sizeof(msg));
+	return hex;
 }
 
 /* ----------------------------------------------------- JSON token helpers */
@@ -713,8 +751,7 @@ static bool parse_verified_token_json(int token_id, const char *json_str,
 	jver = jmember(root, "version", json_type_int);
 	jmask = jmember(root, "bank_mask", json_type_int);
 	jsealed = jmember(root, "sealed", json_type_string);
-	if (!jver || json_object_get_int(jver) != POLICY_TOKEN_VERSION ||
-	    !jmask || !jsealed || !parse_first_keyslot(root, &out->keyslot))
+	if (!jver || !jmask || !jsealed || !parse_first_keyslot(root, &out->keyslot))
 		goto fail;
 	out->bank_mask = (uint32_t)json_object_get_int64(jmask);
 	if (!out->bank_mask || (out->bank_mask & ~SEP_POLICY_BANK_ALL))
@@ -728,7 +765,13 @@ static bool parse_verified_token_json(int token_id, const char *json_str,
 	out->require_enforcing = jflag && json_object_get_boolean(jflag);
 
 	jflag = jmember(root, "pin", json_type_boolean);
-	out->has_pin = jflag && json_object_get_boolean(jflag);
+	if (!jflag)
+		goto fail;
+	out->has_pin = json_object_get_boolean(jflag);
+	if (json_object_get_int(jver) == POLICY_TOKEN_VERSION)
+		out->legacy_pin = out->has_pin;
+	else if (json_object_get_int(jver) != POLICY_PIN_VERSION || !out->has_pin)
+		goto fail;
 	if (out->has_pin) {
 		struct json_object *jsalt = jmember(root, "pin_salt", json_type_string);
 		struct json_object *jiter = jmember(root, "pin_iterations", json_type_int);
@@ -739,9 +782,9 @@ static bool parse_verified_token_json(int token_id, const char *json_str,
 				sizeof(out->pin_salt), &slen) ||
 		    slen != POLICY_PIN_SALT_LEN)
 			goto fail;
-		out->pin_iterations = (uint32_t)json_object_get_int64(jiter);
-		if (out->pin_iterations < 1000)
+		if (json_object_get_int64(jiter) < 1000 || json_object_get_int64(jiter) > INT_MAX)
 			goto fail;
+		out->pin_iterations = (uint32_t)json_object_get_int64(jiter);
 	}
 
 	jdig = jmember(root, "policy_digest", json_type_string);
@@ -826,141 +869,109 @@ static bool keyslot_referenced_by_other_token(struct crypt_device *cd,
 
 /* ------------------------------------------- verified-boot token unlock */
 
-static int unlock_slot_with_secret(struct crypt_device *cd, int slot,
-				   const uint8_t secret[POLICY_SECRET_BYTES],
-				   uint8_t *vk, size_t *vk_len)
+static int unlock_policy_token(struct crypt_device *cd, const struct parsed_policy_token *tok,
+			       const struct passphrase *pin, uint8_t *vk, size_t *vk_len)
 {
-	char *hex = crypt_safe_alloc(POLICY_SECRET_BYTES * 2 + 1);
+	struct sep_attest_policy_unseal *req;
 	struct crypt_keyslot_context *ctx = NULL;
-	int ret;
+	uint8_t pin_key[SEP_POLICY_PIN_AUTH_LEN] = {};
+	char *hex = NULL;
+	int ret = -EIO;
 
-	if (!hex)
+	if (tok->legacy_pin) {
+		complain("old PIN token %d needs reenrollment with a recovery key or passphrase",
+			 tok->token_id);
+		return -EOPNOTSUPP;
+	}
+	req = crypt_safe_alloc(sizeof(*req));
+	if (!req)
 		return -ENOMEM;
-	bytes_to_hex(secret, POLICY_SECRET_BYTES, hex);
+	memset(req, 0, sizeof(*req));
+	req->sealed_len = (uint32_t)tok->sealed_len;
+	memcpy(req->sealed, tok->sealed, tok->sealed_len);
+	if (tok->has_pin && pin) {
+		req->flags = SEP_POLICY_FLAG_PIN_AUTH;
+		if (!derive_pin_keys(pin, tok->pin_salt, tok->pin_iterations,
+				     pin_key, req->pin_auth))
+			goto out;
+	}
+	ret = ask_policy_unseal(req);
+	if (ret)
+		goto out;
+	if (req->secret_len != POLICY_SECRET_BYTES || req->bank_mask != tok->bank_mask ||
+	    !!(req->policy_flags & SEP_POLICY_FLAG_REQUIRE_ENFORCING) != tok->require_enforcing ||
+	    !!(req->policy_flags & SEP_POLICY_FLAG_PIN_AUTH) != tok->has_pin) {
+		ret = -EBADMSG;
+		goto out;
+	}
+	if (tok->has_pin && !pin) {
+		ret = -ENOANO;
+		goto out;
+	}
+	hex = slot_passphrase(req->secret, tok->has_pin ? pin_key : NULL);
+	if (!hex) {
+		ret = -EIO;
+		goto out;
+	}
 	ret = crypt_keyslot_context_init_by_passphrase(cd, hex, POLICY_SECRET_BYTES * 2, &ctx);
 	if (!ret) {
-		ret = crypt_volume_key_get_by_keyslot_context(cd, slot, (char *)vk, vk_len, ctx);
+		ret = crypt_volume_key_get_by_keyslot_context(cd, tok->keyslot, (char *)vk,
+							      vk_len, ctx);
 		crypt_keyslot_context_free(ctx);
 		if (ret >= 0)
 			ret = 0;
 	}
+out:
+	OPENSSL_cleanse(pin_key, sizeof(pin_key));
 	crypt_safe_free(hex);
+	crypt_safe_free(req);
 	return ret;
 }
 
 int policy_try_unlock_volume_key(struct crypt_device *cd, const char *pin_file,
-				 uint8_t *vk, size_t *vk_len,
-				 bool *attempted, int *last_err)
+				 uint8_t *vk, size_t *vk_len)
 {
 	int max_tok = crypt_token_max(CRYPT_LUKS2);
-	struct sep_attest_policy_unseal *req = NULL;
 	struct passphrase pin = {};
-	bool have_pin_file = false;
 	size_t cap = *vk_len;
-	int best_err = -ENOENT;
 	int ret = -ENOENT;
 
-	if (attempted)
-		*attempted = false;
-	if (last_err)
-		*last_err = -ENOENT;
-
-	if (!policy_has_verified_tokens(cd))
-		return -ENOENT;
-
-	if (attempted)
-		*attempted = true;
-
-	req = crypt_safe_alloc(sizeof(*req));
-	if (!req) {
-		best_err = -ENOMEM;
-		goto out;
-	}
-	if (pin_file) {
-		if (!read_pin_file(pin_file, &pin)) {
-			best_err = -EACCES;
-			goto out;
-		}
-		have_pin_file = true;
-	}
+	if (pin_file && !read_pin_file(pin_file, &pin))
+		return -EACCES;
 
 	for (int id = 0; id < max_tok; id++) {
 		const char *json = NULL;
 		struct parsed_policy_token tok;
-		int unseal_ret;
 
-		if (crypt_token_json_get(cd, id, &json) < 0 || !json)
+		if (crypt_token_json_get(cd, id, &json) < 0 || !json ||
+		    !parse_verified_token_json(id, json, &tok) ||
+		    crypt_keyslot_status(cd, tok.keyslot) < CRYPT_SLOT_ACTIVE)
 			continue;
-		if (!parse_verified_token_json(id, json, &tok))
-			continue;
-		if (crypt_keyslot_status(cd, tok.keyslot) < CRYPT_SLOT_ACTIVE)
-			continue;
-
-		memset(req, 0, sizeof(*req));
-		req->sealed_len = (uint32_t)tok.sealed_len;
-		memcpy(req->sealed, tok.sealed, tok.sealed_len);
-		if (tok.has_pin && have_pin_file) {
-			req->flags = SEP_POLICY_FLAG_PIN_AUTH;
-			if (!derive_pin_auth(&pin, tok.pin_salt, tok.pin_iterations,
-					     req->pin_auth)) {
-				best_err = -EIO;
-				continue;
-			}
-		}
-
-		unseal_ret = ask_policy_unseal(req);
-		/*
-		 * If the boot chain matches and the enclave demands a PIN, ask
-		 * interactively (unless --pin-file was supplied).
-		 */
-		if (unseal_ret == -ENOANO && tok.has_pin && !have_pin_file) {
-			for (int tries = 0; tries < 3 && unseal_ret; tries++) {
+		*vk_len = cap;
+		ret = unlock_policy_token(cd, &tok, pin_file ? &pin : NULL, vk, vk_len);
+		/* Only prompt after the kernel has checked the boot policy. */
+		if (ret == -ENOANO && tok.has_pin && !pin_file) {
+			for (int tries = 0; tries < 3; tries++) {
 				struct passphrase entered = {};
 
 				if (!prompt_passphrase("SEP Policy PIN: ", PIN_MAX, &entered)) {
 					crypt_safe_free(entered.bytes);
-					unseal_ret = -ENOANO;
 					break;
 				}
-				memset(req, 0, sizeof(*req));
-				req->flags = SEP_POLICY_FLAG_PIN_AUTH;
-				req->sealed_len = (uint32_t)tok.sealed_len;
-				memcpy(req->sealed, tok.sealed, tok.sealed_len);
-				if (!derive_pin_auth(&entered, tok.pin_salt,
-						     tok.pin_iterations, req->pin_auth)) {
-					crypt_safe_free(entered.bytes);
-					unseal_ret = -EIO;
-					break;
-				}
+				*vk_len = cap;
+				ret = unlock_policy_token(cd, &tok, &entered, vk, vk_len);
 				crypt_safe_free(entered.bytes);
-				unseal_ret = ask_policy_unseal(req);
-				if (unseal_ret == -EACCES)
-					complain("wrong SEP policy PIN");
+				if (ret != -EACCES)
+					break;
+				complain("wrong SEP policy PIN");
 			}
 		}
-
-		if (unseal_ret) {
-			best_err = unseal_ret;
-			continue;
-		}
-		if (req->secret_len != POLICY_SECRET_BYTES) {
-			best_err = -EBADMSG;
-			continue;
-		}
-		*vk_len = cap;
-		ret = unlock_slot_with_secret(cd, tok.keyslot, req->secret, vk, vk_len);
 		if (!ret)
-			goto out;
-		best_err = ret;
+			break;
 	}
-
-	ret = best_err;
-	complain("SEP verified-boot policy unlock refused: %s", policy_why(ret));
-out:
-	if (last_err)
-		*last_err = ret;
 	crypt_safe_free(pin.bytes);
-	crypt_safe_free(req);
+	if (ret)
+		complain("SEP verified-boot policy unlock refused: %s", policy_why(ret));
 	return ret;
 }
 
@@ -1021,47 +1032,97 @@ static bool sha384_file_or_hex(const char *arg, bool is_string,
 	return true;
 }
 
-static bool mbl_override_event(uint8_t *mbl, size_t *mbl_len, size_t cap,
-			       uint32_t event_type, const char *default_name,
-			       const uint8_t digest[SEP_POLICY_DIGEST_LEN])
+/* Stage 2 can call a payload "kernel" even when that payload is U-Boot. */
+static bool measured_linux(const uint8_t *mbl, size_t len)
 {
-	size_t n = (*mbl_len - MBL_HEADER_LEN) / MBL_ENTRY_LEN;
-	ssize_t found = -1;
-	uint8_t *e;
-	uint32_t v;
+	bool found = false;
 
-	for (size_t i = 0; i < n; i++) {
-		uint32_t ty;
+	for (size_t off = MBL_HEADER_LEN; off + MBL_ENTRY_LEN <= len; off += MBL_ENTRY_LEN) {
+		const char *name = (const char *)mbl + off + 64;
+		uint32_t type;
 
-		memcpy(&ty, mbl + MBL_HEADER_LEN + i * MBL_ENTRY_LEN + 4, 4);
-		if (le32toh(ty) == event_type)
-			found = (ssize_t)i;
+		memcpy(&type, mbl + off + 4, sizeof(type));
+		if (le32toh(type) != 5)
+			continue;
+		if (found || (strncmp(name, "esp-kernel", 64) && strncmp(name, "linux", 64) &&
+			      strncmp(name, "vmlinuz", 64) && strncmp(name, "vmlinuz-", 8)))
+			return false;
+		found = true;
 	}
-	if (found >= 0) {
-		e = mbl + MBL_HEADER_LEN + (size_t)found * MBL_ENTRY_LEN;
-		memcpy(e + 16, digest, SEP_POLICY_DIGEST_LEN);
-		return true;
+	return found;
+}
+
+static int predict_policy(const struct policy_enroll_options *options,
+			  const struct sep_attest_policy_info *info,
+			  const uint8_t *mbl, size_t mbl_len,
+			  struct sep_attest_policy_seal *seal)
+{
+	const struct {
+		const char *arg;
+		uint32_t type;
+		const char *name;
+	} overrides[] = {
+		{ options->predict_dtb,       4, "dtb" },
+		{ options->predict_kernel,    5, "kernel" },
+		{ options->predict_initramfs, 6, "initramfs" },
+		{ options->predict_cmdline,   7, "cmdline" },
+		{ options->predict_uki,       9, "uki" },
+	};
+	uint8_t csr[SEP_POLICY_DIGEST_LEN];
+	uint8_t *pred = malloc(mbl_len);
+	int ret = -EINVAL;
+
+	if (!pred)
+		return -ENOMEM;
+	memcpy(pred, mbl, mbl_len);
+	for (size_t i = 0; i < sizeof(overrides) / sizeof(*overrides); i++) {
+		uint32_t bit = 1U << overrides[i].type;
+		const char *name = overrides[i].name;
+		uint8_t *entry = NULL;
+
+		if (!overrides[i].arg)
+			continue;
+		if (!(info->available_banks & bit)) {
+			complain("--predict-%s: this boot did not measure %s", name, name);
+			goto out;
+		}
+		if (!(seal->bank_mask & (bit | SEP_POLICY_BANK_CSR_FINAL))) {
+			complain("--predict-%s: policy does not cover %s", name, name);
+			goto out;
+		}
+		if ((info->available_banks & SEP_POLICY_BANK_KERNEL) &&
+		    !measured_linux(mbl, mbl_len) && bit != SEP_POLICY_BANK_UKI) {
+			complain("--predict-%s: cannot identify Linux, payload may be U-Boot",
+				 name);
+			goto out;
+		}
+		/* A prediction replaces exactly one measured digest, never adds an event. */
+		for (size_t off = MBL_HEADER_LEN; off + MBL_ENTRY_LEN <= mbl_len;
+		     off += MBL_ENTRY_LEN) {
+			uint32_t type;
+
+			memcpy(&type, pred + off + 4, sizeof(type));
+			if (le32toh(type) != overrides[i].type)
+				continue;
+			if (entry) {
+				complain("--predict-%s: multiple matching events", name);
+				goto out;
+			}
+			entry = pred + off;
+		}
+		if (!entry || !sha384_file_or_hex(overrides[i].arg, bit == SEP_POLICY_BANK_CMDLINE,
+						  entry + 16))
+			goto out;
 	}
-	if (*mbl_len + MBL_ENTRY_LEN > cap) {
-		complain("measured boot log full; cannot append predicted event");
-		return false;
-	}
-	e = mbl + *mbl_len;
-	memset(e, 0, MBL_ENTRY_LEN);
-	v = htole32((uint32_t)n);
-	memcpy(e, &v, 4);
-	v = htole32(event_type);
-	memcpy(e + 4, &v, 4);
-	v = htole32(1);
-	memcpy(e + 8, &v, 4);
-	memcpy(e + 16, digest, SEP_POLICY_DIGEST_LEN);
-	snprintf((char *)e + 64, 64, "%s", default_name);
-	*mbl_len += MBL_ENTRY_LEN;
-	v = htole32((uint32_t)(n + 1));
-	memcpy(mbl + 12, &v, 4);
-	v = htole32((uint32_t)(*mbl_len));
-	memcpy(mbl + 20, &v, 4);
-	return true;
+	ret = policy_mbl_recompute_csr(pred, mbl_len, csr);
+	if (!ret)
+		ret = policy_compute_digest(seal->bank_mask, csr, pred, mbl_len,
+					    info->has_pnon_digest ? info->pnon_digest : NULL,
+					    info->has_os_uuid ? info->os_uuid : NULL,
+					    seal->policy_digest);
+out:
+	free(pred);
+	return ret;
 }
 
 static bool has_predictions(const struct policy_enroll_options *o)
@@ -1212,25 +1273,16 @@ out:
 
 /* ------------------------------------------- enroll / reseal */
 
-static bool find_latest_policy(struct crypt_device *cd, uint32_t *bank_mask_out,
-			       bool *enforcing_out)
+static bool find_latest_policy(struct crypt_device *cd, struct parsed_policy_token *latest)
 {
-	int max_tok = crypt_token_max(CRYPT_LUKS2);
-	bool found = false;
-
-	for (int id = 0; id < max_tok; id++) {
+	for (int id = crypt_token_max(CRYPT_LUKS2) - 1; id >= 0; id--) {
 		const char *json = NULL;
-		struct parsed_policy_token tok;
 
-		if (crypt_token_json_get(cd, id, &json) < 0 || !json)
-			continue;
-		if (parse_verified_token_json(id, json, &tok)) {
-			*bank_mask_out = tok.bank_mask;
-			*enforcing_out = tok.require_enforcing;
-			found = true;
-		}
+		if (crypt_token_json_get(cd, id, &json) >= 0 && json &&
+		    parse_verified_token_json(id, json, latest))
+			return true;
 	}
-	return found;
+	return false;
 }
 
 static bool token_matches_live(const struct parsed_policy_token *tok,
@@ -1243,6 +1295,14 @@ static bool token_matches_live(const struct parsed_policy_token *tok,
 
 	if (!info->handoff_locked) {
 		snprintf(reason, reason_cap, "CSR unlocked or handoff inactive");
+		return false;
+	}
+	if (tok->legacy_pin) {
+		snprintf(reason, reason_cap, "old PIN token needs reenrollment");
+		return false;
+	}
+	if (tok->bank_mask & ~info->available_banks) {
+		snprintf(reason, reason_cap, "required banks not measured by this boot");
 		return false;
 	}
 	if (tok->require_enforcing && !info->enforcing_chain) {
@@ -1316,6 +1376,7 @@ static int build_and_store_verified_token(struct crypt_device *cd, int slot,
 	struct json_object *banks = json_object_new_array();
 	char *sealed_b64 = b64_encode(seal->sealed, seal->sealed_len);
 	char *salt_b64 = has_pin ? b64_encode(pin_salt, POLICY_PIN_SALT_LEN) : NULL;
+	int version = has_pin ? POLICY_PIN_VERSION : POLICY_TOKEN_VERSION;
 	char digest_hex[SEP_POLICY_DIGEST_LEN * 2 + 1];
 	char slot_buf[16];
 	const char *json;
@@ -1334,7 +1395,7 @@ static int build_and_store_verified_token(struct crypt_device *cd, int slot,
 	json_object_object_add(token, "type", json_object_new_string(POLICY_TOKEN));
 	json_object_object_add(token, "keyslots", ks);
 	ks = NULL;
-	json_object_object_add(token, "version", json_object_new_int(POLICY_TOKEN_VERSION));
+	json_object_object_add(token, "version", json_object_new_int(version));
 	json_object_object_add(token, "bank_mask", json_object_new_int64(seal->bank_mask));
 	json_object_object_add(token, "banks", banks);
 	banks = NULL;
@@ -1372,8 +1433,11 @@ int cmd_enroll(const struct policy_enroll_options *options)
 	char *hex_pass = NULL;
 	struct passphrase pin = {};
 	uint8_t pin_salt[POLICY_PIN_SALT_LEN] = {};
+	uint8_t pin_key[SEP_POLICY_PIN_AUTH_LEN] = {};
+	struct parsed_policy_token inherited = {};
 	size_t vk_size = 0, vk_len = 0, mbl_len = 0;
-	uint32_t bank_mask = 0;
+	uint32_t bank_mask = 0, defaults = 0;
+	bool preserve_pin;
 	bool is_ans = false, require_enforcing = options->require_enforcing;
 	bool want_pin = options->pin_prompt || options->pin_file;
 	bool predicted = has_predictions(options);
@@ -1395,7 +1459,7 @@ int cmd_enroll(const struct policy_enroll_options *options)
 		status = EXIT_ENCLAVE;
 		goto out;
 	}
-	if (predicted || (options->reseal && options->prune_stale)) {
+	if (predicted || options->prune_stale || (info.available_banks & SEP_POLICY_BANK_KERNEL)) {
 		mbl = malloc(MBL_MAX_LEN);
 		if (!mbl)
 			goto out;
@@ -1411,44 +1475,82 @@ int cmd_enroll(const struct policy_enroll_options *options)
 	if (ret)
 		goto out;
 
+	if (options->reseal && !find_latest_policy(cd, &inherited)) {
+		complain("no SEP policy to inherit; use enroll");
+		goto out;
+	}
+	require_enforcing |= inherited.require_enforcing;
+	preserve_pin = inherited.has_pin && !options->drop_pin;
+	want_pin |= preserve_pin;
+
 	if (!options->banks_spec && !options->pcrs_spec) {
-		uint32_t inherited_mask = 0;
-		bool inherited_enf = false;
-
-		if (options->reseal && find_latest_policy(cd, &inherited_mask, &inherited_enf)) {
-			bank_mask = inherited_mask;
-			if (!options->require_enforcing)
-				require_enforcing = inherited_enf;
-		} else {
-			bank_mask = SEP_POLICY_BANK_DEFAULT;
-			if (info.has_pnon_digest)
-				bank_mask |= SEP_POLICY_BANK_LOCAL_POLICY;
-		}
+		if (options->reseal)
+			bank_mask = inherited.bank_mask;
+		else
+			defaults = SEP_POLICY_BANK_DEFAULT | SEP_POLICY_BANK_LOCAL_POLICY;
 	} else {
-		if (options->banks_spec) {
-			uint32_t m = 0;
+		uint32_t pcr_mask = 0;
 
-			if (!parse_bank_list(options->banks_spec, &m)) {
-				status = EXIT_USAGE;
-				goto out;
-			}
-			bank_mask |= m;
+		if (options->banks_spec &&
+		    !parse_bank_list(options->banks_spec, &bank_mask, &defaults)) {
+			status = EXIT_USAGE;
+			goto out;
 		}
-		if (options->pcrs_spec) {
-			uint32_t m = 0;
+		if (options->pcrs_spec &&
+		    !parse_pcr_list(options->pcrs_spec, info.has_pnon_digest, &pcr_mask)) {
+			status = EXIT_USAGE;
+			goto out;
+		}
+		bank_mask |= pcr_mask;
+	}
 
-			if (!parse_pcr_list(options->pcrs_spec, info.has_pnon_digest != 0, &m)) {
-				status = EXIT_USAGE;
-				goto out;
-			}
-			bank_mask |= m;
+	/* Explicit requests and inherited policies must never be weakened. */
+	if (bank_mask & ~info.available_banks) {
+		format_bank_mask(bank_mask & ~info.available_banks, bank_str, sizeof(bank_str));
+		complain("required banks not measured by this boot: %s", bank_str);
+		status = EXIT_ENCLAVE;
+		goto out;
+	}
+	if (defaults & ~info.available_banks) {
+		format_bank_mask(defaults & ~info.available_banks, bank_str, sizeof(bank_str));
+		complain("warning: not measured by this boot and not protected: %s", bank_str);
+	}
+	bank_mask |= defaults & info.available_banks;
+	if (!bank_mask) {
+		complain("no selected policy banks are available");
+		status = EXIT_ENCLAVE;
+		goto out;
+	}
+	if ((bank_mask & SEP_POLICY_BANK_KERNEL) && !measured_linux(mbl, mbl_len))
+		complain("warning: kernel may measure U-Boot only, leaving Linux unprotected");
+
+	seal->bank_mask = bank_mask;
+	seal->secret_len = POLICY_SECRET_BYTES;
+	seal->flags = SEP_POLICY_FLAG_GEN_RANDOM;
+	if (require_enforcing)
+		seal->flags |= SEP_POLICY_FLAG_REQUIRE_ENFORCING;
+	if (want_pin)
+		seal->flags |= SEP_POLICY_FLAG_PIN_AUTH;
+	if (predicted) {
+		ret = predict_policy(options, &info, mbl, mbl_len, seal);
+		if (ret) {
+			complain("cannot compute predicted SEP policy digest: %s", policy_why(ret));
+			status = EXIT_ENCLAVE;
+			goto out;
 		}
+		seal->flags |= SEP_POLICY_FLAG_EXPLICIT_DIGEST;
 	}
 
 	if (want_pin) {
 		if (options->pin_file) {
 			if (!read_pin_file(options->pin_file, &pin))
 				goto out;
+		} else if (preserve_pin) {
+			if (!prompt_passphrase("SEP Policy PIN: ", PIN_MAX, &pin)) {
+				complain("PIN required for reseal, use --pin-file or --drop-pin");
+				status = EXIT_ENCLAVE;
+				goto out;
+			}
 		} else {
 			struct passphrase again = {};
 			bool same;
@@ -1465,7 +1567,8 @@ int cmd_enroll(const struct policy_enroll_options *options)
 			}
 		}
 		if (getrandom(pin_salt, sizeof(pin_salt), 0) != sizeof(pin_salt) ||
-		    !derive_pin_auth(&pin, pin_salt, POLICY_PIN_ITERATIONS, seal->pin_auth)) {
+		    !derive_pin_keys(&pin, pin_salt, POLICY_PIN_ITERATIONS,
+				     pin_key, seal->pin_auth)) {
 			complain("cannot derive SEP policy PIN key");
 			goto out;
 		}
@@ -1475,66 +1578,22 @@ int cmd_enroll(const struct policy_enroll_options *options)
 	if (!vk)
 		goto out;
 	vk_len = vk_size;
-	ret = get_volume_key_opts(cd, options->key_file, NULL, false, vk, &vk_len, NULL);
+	/* A recovery key or an older PIN-less token must not substitute for the PIN. */
+	if (preserve_pin) {
+		ret = unlock_policy_token(cd, &inherited, &pin, vk, &vk_len);
+		if (ret || vk_len != vk_size) {
+			complain("cannot verify inherited PIN policy: %s",
+				 policy_why(ret ? ret : -EBADMSG));
+			status = EXIT_ENCLAVE;
+			goto out;
+		}
+	}
+	if (!preserve_pin || options->key_file)
+		ret = get_volume_key_opts(cd, options->key_file, NULL, false, vk, &vk_len, NULL);
 	if (ret || vk_len != vk_size) {
 		complain("%s: cannot unlock volume to add SEP policy keyslot", options->device);
 		status = EXIT_PASSPHRASE;
 		goto out;
-	}
-
-	seal->bank_mask = bank_mask;
-	seal->secret_len = POLICY_SECRET_BYTES;
-	seal->flags = SEP_POLICY_FLAG_GEN_RANDOM;
-	if (require_enforcing)
-		seal->flags |= SEP_POLICY_FLAG_REQUIRE_ENFORCING;
-	if (want_pin)
-		seal->flags |= SEP_POLICY_FLAG_PIN_AUTH;
-
-	if (predicted) {
-		struct {
-			const char *arg;
-			uint32_t type;
-			const char *name;
-			bool is_string;
-		} overrides[] = {
-			{ options->predict_dtb,       4, "dtb",       false },
-			{ options->predict_kernel,    5, "vmlinuz",   false },
-			{ options->predict_initramfs, 6, "initramfs", false },
-			{ options->predict_cmdline,   7, "cmdline",   true  },
-			{ options->predict_uki,       9, "uki",       false },
-		};
-		uint8_t *pred_mbl = malloc(MBL_MAX_LEN);
-		uint8_t pred_csr[SEP_POLICY_DIGEST_LEN];
-		size_t pred_len = mbl_len;
-
-		if (!pred_mbl)
-			goto out;
-		memcpy(pred_mbl, mbl, mbl_len);
-		for (size_t i = 0; i < sizeof(overrides) / sizeof(*overrides); i++) {
-			uint8_t h[SEP_POLICY_DIGEST_LEN];
-
-			if (!overrides[i].arg)
-				continue;
-			if (!sha384_file_or_hex(overrides[i].arg, overrides[i].is_string, h) ||
-			    !mbl_override_event(pred_mbl, &pred_len, MBL_MAX_LEN,
-						overrides[i].type, overrides[i].name, h)) {
-				free(pred_mbl);
-				goto out;
-			}
-		}
-		ret = policy_mbl_recompute_csr(pred_mbl, pred_len, pred_csr);
-		if (!ret)
-			ret = policy_compute_digest(bank_mask, pred_csr, pred_mbl, pred_len,
-						    info.has_pnon_digest ? info.pnon_digest : NULL,
-						    info.has_os_uuid ? info.os_uuid : NULL,
-						    seal->policy_digest);
-		free(pred_mbl);
-		if (ret) {
-			complain("cannot compute predicted SEP policy digest: %s", policy_why(ret));
-			status = EXIT_ENCLAVE;
-			goto out;
-		}
-		seal->flags |= SEP_POLICY_FLAG_EXPLICIT_DIGEST;
 	}
 
 	ret = ask_policy_seal(seal);
@@ -1544,10 +1603,9 @@ int cmd_enroll(const struct policy_enroll_options *options)
 		goto out;
 	}
 
-	hex_pass = crypt_safe_alloc(POLICY_SECRET_BYTES * 2 + 1);
+	hex_pass = slot_passphrase(seal->secret, want_pin ? pin_key : NULL);
 	if (!hex_pass)
 		goto out;
-	bytes_to_hex(seal->secret, POLICY_SECRET_BYTES, hex_pass);
 	OPENSSL_cleanse(seal->secret, sizeof(seal->secret));
 
 	{
@@ -1613,6 +1671,7 @@ int cmd_enroll(const struct policy_enroll_options *options)
 	}
 	status = EXIT_SUCCESS;
 out:
+	OPENSSL_cleanse(pin_key, sizeof(pin_key));
 	free(mbl);
 	crypt_safe_free(hex_pass);
 	crypt_safe_free(pin.bytes);

@@ -17,6 +17,7 @@
 #define POLICY_TOKEN		"aurora-sep-verified"
 #define RECOVERY_TOKEN		"aurora-sep-recovery"
 #define POLICY_TOKEN_VERSION	1
+#define POLICY_PIN_VERSION	2
 #define POLICY_PIN_ITERATIONS	100000U
 #define POLICY_SECRET_BYTES	32U
 
@@ -38,6 +39,7 @@ struct policy_enroll_options {
 	uint32_t pbkdf2_iterations;
 	bool require_enforcing;
 	bool pin_prompt;
+	bool drop_pin;
 	bool recovery_key;
 	bool prune_stale;
 	bool reseal;
@@ -78,15 +80,9 @@ const char *policy_why(int error);
 int policy_token_count(struct crypt_device *cd);
 bool policy_has_verified_tokens(struct crypt_device *cd);
 
-/*
- * Attempt fail-closed verified-boot unlock across all "aurora-sep-verified"
- * tokens on @cd. Sets @attempted to true if at least one verified token was
- * present, and records the most specific negative errno in @last_err on
- * failure. Returns 0 on success with @vk populated and @vk_len updated.
- */
+/* Try verified-boot tokens only. Returns a negative errno on failure. */
 int policy_try_unlock_volume_key(struct crypt_device *cd, const char *pin_file,
-				 uint8_t *vk, size_t *vk_len,
-				 bool *attempted, int *last_err);
+				 uint8_t *vk, size_t *vk_len);
 
 int cmd_enroll(const struct policy_enroll_options *options);
 int cmd_unenroll(const struct policy_unenroll_options *options);

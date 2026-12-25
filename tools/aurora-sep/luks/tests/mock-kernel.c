@@ -784,6 +784,15 @@ int sep_policy_seal(struct sep_attest_policy_seal *req)
 		goto out;
 	}
 	if (req->flags & SEP_POLICY_FLAG_EXPLICIT_DIGEST) {
+		struct sep_attest_policy_info info;
+
+		ret = sep_policy_info(&info);
+		if (ret)
+			goto out;
+		if (req->bank_mask & ~info.available_banks) {
+			ret = -EINVAL;
+			goto out;
+		}
 		memcpy(digest, req->policy_digest, sizeof(digest));
 	} else {
 		if ((req->flags & SEP_POLICY_FLAG_REQUIRE_ENFORCING) && !enforcing) {
@@ -929,6 +938,10 @@ int sep_policy_unseal(struct sep_attest_policy_unseal *req)
 		ret = -EKEYREJECTED;
 		goto out;
 	}
+
+	/* Opt-in fixture for testing the LUKS keyslot independently of the tag check. */
+	if (!access(at("capture-policy-payload"), F_OK))
+		write_file("capture-policy-payload", "wb", payload, plen);
 
 	if (plen < MOCK_POLICY_HDR_LEN + SEP_POLICY_SECRET_MIN ||
 	    memcmp(payload, MOCK_POLICY_MAGIC, 8)) {
