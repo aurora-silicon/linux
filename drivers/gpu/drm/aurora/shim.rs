@@ -415,8 +415,10 @@ shim_pass!(
     #[cfg(CONFIG_KUNIT = "y")] fn memcg_active => aurora_shim_memcg_active() -> *mut c_void;
     fn tlbi_vmalle1os => aurora_shim_tlbi_vmalle1os();
     fn tlbi_aside1os => aurora_shim_tlbi_aside1os(asid: u32);
-    fn tlbi_rvae1os_range => aurora_shim_tlbi_rvae1os_range(asid: u32, va: u64, size: u64);
-    fn tlbi_pages => aurora_shim_tlbi_pages(asid: u32, va: u64, size: u64);
+    fn tlbi_rvae1os_range_nodsb => aurora_shim_tlbi_rvae1os_range_nodsb(
+        asid: u32, va: u64, size: u64,
+    );
+    fn tlbi_pages_nodsb => aurora_shim_tlbi_pages_nodsb(asid: u32, va: u64, size: u64);
     fn uat_cont_enabled => aurora_shim_uat_cont_enabled() -> bool;
     fn uat_stat_add => aurora_shim_uat_stat_add(id: u32, delta: i64);
     #[cfg(CONFIG_KUNIT = "y")] fn uat_stat_get => aurora_shim_uat_stat_get(id: u32) -> i64;

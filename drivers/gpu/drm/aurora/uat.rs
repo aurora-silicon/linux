@@ -2475,6 +2475,8 @@ pub(crate) struct Uat {
     #[pin]
     hib_snap: Mutex<Option<KBox<UatHibSnapshot>>>,
     pub(crate) tlbi_count: AtomicU64,
+    pub(crate) tlbi_asid_count: AtomicU64,
+    pub(crate) tlbi_barrier_count: AtomicU64,
     /// One bit per ASID: a command naming its root's current incarnation went to firmware
     /// (`mark_binding_published`; stock `binding_published`).
     binding_published: AtomicU64,
@@ -2857,6 +2859,8 @@ impl Uat {
                 kernel_lower_pt <- new_mutex!(klpt),
                 hib_snap <- new_mutex!(None),
                 tlbi_count: AtomicU64::new(0),
+                tlbi_asid_count: AtomicU64::new(0),
+                tlbi_barrier_count: AtomicU64::new(0),
                 binding_published: AtomicU64::new(0),
                 live_vms: AtomicU32::new(0),
                 address_space_leaked: AtomicBool::new(false),
@@ -3752,35 +3756,77 @@ impl Uat {
     #[inline]
     pub(crate) fn tlbi_all(&self) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
+        self.tlbi_barrier_count.fetch_add(1, Ordering::Relaxed);
         shim::tlbi_vmalle1os();
     }
 
     #[inline]
     pub(crate) fn tlbi_asid(&self, asid: u32) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
+        self.tlbi_asid_count.fetch_add(1, Ordering::Relaxed);
+        self.tlbi_barrier_count.fetch_add(1, Ordering::Relaxed);
         shim::tlbi_aside1os(asid);
     }
 
-    pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
-        self.tlbi_count.fetch_add(1, Ordering::Relaxed);
-        if self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI) {
-            /* One `tlbi vae1os` per page, the whole ASID past 2048 pages (stock mem.rs
-             * `tlbi_pages`, `PAGE_TLBI_MAX_PAGES`). */
-            let first = va >> PAGE_SHIFT;
-            let end = (va + size + (PAGE_SIZE as u64 - 1)) >> PAGE_SHIFT;
-            if end - first > 2048 {
-                shim::tlbi_aside1os(asid);
-            } else {
-                shim::tlbi_pages(asid, va, size);
+    /// Invalidate a slice of half-open `[start, end)` VA spans for `asid` under a single
+    /// leading/trailing `dsb sy` barrier pair, falling back to an ASID flush if the combined
+    /// page count reaches the chip's range-TLBI limit.
+    pub(crate) fn tlbi_ranges(&self, asid: u32, spans: &[(u64, u64)]) {
+        if spans.is_empty() {
+            return;
+        }
+        let page_tlbi = self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI);
+        let mut total_pages = 0u64;
+        let mut non_empty = 0u64;
+        for &(start, end) in spans {
+            if end <= start {
+                continue;
             }
+            non_empty += 1;
+            let pages = if page_tlbi {
+                /* One `tlbi vae1os` per page, the whole ASID past 2048 pages (stock mem.rs
+                 * `tlbi_pages`, `PAGE_TLBI_MAX_PAGES`). */
+                let first = start >> PAGE_SHIFT;
+                let last = (end - 1) >> PAGE_SHIFT;
+                last.saturating_sub(first).saturating_add(1)
+            } else {
+                (end - start) >> PAGE_SHIFT
+            };
+            total_pages = total_pages.saturating_add(pages);
+            if (page_tlbi && total_pages > 2048) || (!page_tlbi && total_pages >= 2048) {
+                self.tlbi_asid(asid);
+                return;
+            }
+        }
+        if non_empty == 0 {
             return;
         }
-        let pages = size >> PAGE_SHIFT;
-        if pages >= 2048 {
-            shim::tlbi_aside1os(asid);
+        self.tlbi_count.fetch_add(non_empty, Ordering::Relaxed);
+        self.tlbi_barrier_count.fetch_add(1, Ordering::Relaxed);
+        shim::dsb_sy();
+        for &(start, end) in spans {
+            if end <= start {
+                continue;
+            }
+            let size = end - start;
+            if page_tlbi {
+                shim::tlbi_pages_nodsb(asid, start, size);
+            } else {
+                shim::tlbi_rvae1os_range_nodsb(asid, start, size);
+            }
+        }
+        shim::dsb_sy();
+    }
+
+    pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
+        if size == 0 {
             return;
         }
-        shim::tlbi_rvae1os_range(asid, va, size);
+        let end = va.saturating_add(size);
+        if end <= va {
+            return;
+        }
+        self.tlbi_ranges(asid, &[(va, end)]);
     }
 }
 
