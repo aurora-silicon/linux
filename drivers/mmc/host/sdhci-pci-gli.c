@@ -2110,6 +2110,15 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 			skip ? "skipped" : "requested");
 		return -ENODEV;
 	}
+	/*
+	 * A failed D0 readback can leave the PCI core in D3hot and
+	 * skip BAR restoration even if the next config read succeeds.
+	 */
+	if (t6050 && !skip && chip->pdev->pm_cap &&
+	    chip->pdev->current_state != PCI_D0) {
+		pci_err(chip->pdev, "GL9755 D0 not confirmed by PCI core after resume setup\n");
+		return -ENODEV;
+	}
 	gl9755_vendor_init(host);
 	if (t6050 && !pci_device_is_present(chip->pdev)) {
 		pci_err(chip->pdev, "GL9755 inaccessible after vendor init\n");
