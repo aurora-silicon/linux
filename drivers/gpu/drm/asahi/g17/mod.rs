@@ -63,6 +63,7 @@ mod replay;
 mod reports;
 mod runtime;
 mod sleep;
+mod slc;
 pub(crate) use sleep::power_for_probe;
 pub(crate) mod stats;
 pub(crate) mod status;

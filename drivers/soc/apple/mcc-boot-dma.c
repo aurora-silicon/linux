@@ -5,6 +5,7 @@
  * while it tracks that boot scanout and marks it once a displayed swap of
  * its own has retired it.
  */
+#include <linux/atomic.h>
 #include <linux/bug.h>
 #include <linux/device.h>
 #include <linux/errno.h>
@@ -85,6 +86,31 @@ out_unlock:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_mcc_boot_scanout_reserve);
+
+/* Cache controllers that have system level cache allocation turned on. */
+static atomic_t slc_enabled_controllers = ATOMIC_INIT(0);
+
+/* A cache controller turned its allocation on or off. */
+void apple_mcc_slc_allocation_changed(bool enabled)
+{
+	if (enabled)
+		atomic_inc(&slc_enabled_controllers);
+	else
+		atomic_dec(&slc_enabled_controllers);
+}
+EXPORT_SYMBOL_GPL(apple_mcc_slc_allocation_changed);
+
+/*
+ * Whether a cache controller has system level cache allocation on now. It
+ * stays off until the devices that took over DMA from the boot loader are
+ * bound, and is off across a deep sleep and after a boot DMA node detaches.
+ * A consumer that fixes a mapping from it gets the state at that moment.
+ */
+bool apple_mcc_slc_enabled(void)
+{
+	return atomic_read(&slc_enabled_controllers) > 0;
+}
+EXPORT_SYMBOL_GPL(apple_mcc_slc_enabled);
 
 /*
  * Held across a cache controller's final check of its nodes and its
