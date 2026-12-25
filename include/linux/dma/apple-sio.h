@@ -61,13 +61,25 @@ struct apple_sio_idle {
  * Return: 0, or -EBUSY if the channel still holds transfers the firmware may
  * read.
  */
+/**
+ * apple_sio_owns_chan() - whether a channel is an SIO's
+ * @chan: the channel
+ *
+ * For a client whose channel may be another DMA controller's.
+ */
 #if IS_ENABLED(CONFIG_APPLE_SIO)
 int apple_sio_synchronize_bounded(struct dma_chan *chan);
+bool apple_sio_owns_chan(struct dma_chan *chan);
 #else
 static inline int apple_sio_synchronize_bounded(struct dma_chan *chan)
 {
 	dmaengine_synchronize(chan);
 	return 0;
+}
+
+static inline bool apple_sio_owns_chan(struct dma_chan *chan)
+{
+	return false;
 }
 #endif
 
