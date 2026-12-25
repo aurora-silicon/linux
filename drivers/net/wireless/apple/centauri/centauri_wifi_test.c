@@ -1529,6 +1529,26 @@ static void centauri_wire_join_test(struct kunit *test)
 			   sizeof(wifi->connect_payload));
 }
 
+static void centauri_proto_null_default_test(struct kunit *test)
+{
+	static const struct centauri_proto_caps custom = {
+		.link_tlv = 407,
+		.scan_tlvs = true,
+		.join_mode = 2,
+	};
+	struct centauri_proto_caps got;
+
+	got = centauri_proto_or_default(NULL);
+	KUNIT_EXPECT_EQ(test, got.link_tlv, 385);
+	KUNIT_EXPECT_FALSE(test, got.scan_tlvs);
+	KUNIT_EXPECT_EQ(test, got.join_mode, 0);
+
+	got = centauri_proto_or_default(&custom);
+	KUNIT_EXPECT_EQ(test, got.link_tlv, 407);
+	KUNIT_EXPECT_TRUE(test, got.scan_tlvs);
+	KUNIT_EXPECT_EQ(test, got.join_mode, 2);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -1565,6 +1585,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE_PARAM(centauri_wire_scan_test, centauri_wire_gen_params),
 	KUNIT_CASE(centauri_wire_legacy_scan_test),
 	KUNIT_CASE_PARAM(centauri_wire_join_test, centauri_wire_gen_params),
+	KUNIT_CASE(centauri_proto_null_default_test),
 	{}
 };
 

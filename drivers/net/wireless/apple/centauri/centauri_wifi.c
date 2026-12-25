@@ -5685,6 +5685,18 @@ static void wifi_hint_country(struct centauri_wifi *wifi)
 		regulatory_hint(wifi->wiphy, alpha2);
 }
 
+static struct centauri_proto_caps
+centauri_proto_or_default(const struct centauri_proto_caps *proto)
+{
+	static const struct centauri_proto_caps defaults = {
+		.link_tlv = 385,
+		.scan_tlvs = false,
+		.join_mode = 0,
+	};
+
+	return proto ? *proto : defaults;
+}
+
 int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps *proto)
 {
 	struct centauri_wifi *wifi;
@@ -5694,7 +5706,7 @@ int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps 
 	if (!wifi)
 		return -ENOMEM;
 	wifi->control = c;
-	wifi->proto = *proto;
+	wifi->proto = centauri_proto_or_default(proto);
 	mutex_init(&wifi->lock);
 	mutex_init(&wifi->fwlog_lock);
 	skb_queue_head_init(&wifi->data_tx_queue);
