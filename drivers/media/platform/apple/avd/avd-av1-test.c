@@ -779,6 +779,29 @@ static void avd_av1_ref_scale_valid_test(struct kunit *test)
 							 U32_MAX, 1080));
 }
 
+static void avd_av1_lf_update_test(struct kunit *test)
+{
+	struct v4l2_av1_loop_filter lf = {
+		.level = { 0x3f, 0, 0, 0 },
+	};
+
+	/* The three sharpness bits sit right above level[0]. */
+	for (u8 sharpness = 0; sharpness <= 7; sharpness++) {
+		lf.sharpness = sharpness;
+		KUNIT_EXPECT_EQ(test, avd_av1_lf_update(&lf),
+				0x3f << 18 | (u32)sharpness << 24);
+	}
+
+	/* It must not reach the delta fields above it, nor they the sharpness. */
+	lf.flags = V4L2_AV1_LOOP_FILTER_FLAG_DELTA_ENABLED;
+	KUNIT_EXPECT_EQ(test, avd_av1_lf_update(&lf), 0x0ffc0000);
+	lf.sharpness = 0;
+	lf.flags |= V4L2_AV1_LOOP_FILTER_FLAG_DELTA_LF_PRESENT |
+		    V4L2_AV1_LOOP_FILTER_FLAG_DELTA_LF_MULTI;
+	lf.delta_lf_res = 3;
+	KUNIT_EXPECT_EQ(test, avd_av1_lf_update(&lf), 0xf8fc0000);
+}
+
 static void avd_av1_preamble_ref_scale_test(struct kunit *test)
 {
 	/* Undecoded 0x0 reference on an inter frame must be refused. */
@@ -899,6 +922,7 @@ static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_adjust_decoded_fmt_tail_test),
 	KUNIT_CASE(avd_av1_ref_scale_valid_test),
 	KUNIT_CASE(avd_av1_preamble_ref_scale_test),
+	KUNIT_CASE(avd_av1_lf_update_test),
 	{}
 };
 

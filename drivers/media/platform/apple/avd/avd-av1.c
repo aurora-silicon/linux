@@ -155,8 +155,8 @@
 #define AV1_LF_LV2(v)		FIELD_PREP(GENMASK(11, 6), v)
 #define AV1_LF_LV1(v)		FIELD_PREP(GENMASK(17, 12), v)
 #define AV1_LF_LV0(v)		FIELD_PREP(GENMASK(23, 18), v)
+#define AV1_LF_SHARPNESS(v)	FIELD_PREP(GENMASK(26, 24), v)
 
-#define AV1_LF_SHARPNESS(v)	FIELD_PREP(GENMASK(31, 28), v)
 #define AV1_LF_REF0(v)		FIELD_PREP(GENMASK(27, 21), v)
 #define AV1_LF_REF1(v)		FIELD_PREP(GENMASK(20, 14), v)
 #define AV1_LF_REF2(v)		FIELD_PREP(GENMASK(13, 7), v)
@@ -912,6 +912,24 @@ avd_av1_hdr_common(const struct v4l2_ctrl_av1_sequence *seq,
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_av1_hdr_common);
 
+VISIBLE_IF_KUNIT u32
+avd_av1_lf_update(const struct v4l2_av1_loop_filter *lf)
+{
+	return AV1_LF_DELTA_ENABLED(lf->flags &
+				    V4L2_AV1_LOOP_FILTER_FLAG_DELTA_ENABLED) |
+	       AV1_LF_DELTA_PRESENT(lf->flags &
+				    V4L2_AV1_LOOP_FILTER_FLAG_DELTA_LF_PRESENT) |
+	       AV1_LF_DELTA_MULTI(lf->flags &
+				  V4L2_AV1_LOOP_FILTER_FLAG_DELTA_LF_MULTI) |
+	       AV1_LF_DELTA_RES(lf->delta_lf_res) |
+	       AV1_LF_SHARPNESS(lf->sharpness) |
+	       AV1_LF_LV0(lf->level[0]) |
+	       AV1_LF_LV1(lf->level[1]) |
+	       AV1_LF_LV2(lf->level[2]) |
+	       AV1_LF_LV3(lf->level[3]);
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_lf_update);
+
 static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	struct avd_av1_ctx *av1_ctx = ctx->priv;
@@ -1112,21 +1130,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 		     AV1_QP_QM_V(frame->quantization.qm_v),
 	     "qp_qm");
 
-	push(AV1_LF_DELTA_ENABLED(frame->loop_filter.flags &
-				  V4L2_AV1_LOOP_FILTER_FLAG_DELTA_ENABLED) |
-		     AV1_LF_DELTA_PRESENT(
-			     frame->loop_filter.flags &
-			     V4L2_AV1_LOOP_FILTER_FLAG_DELTA_LF_PRESENT) |
-		     AV1_LF_DELTA_MULTI(
-			     frame->loop_filter.flags &
-			     V4L2_AV1_LOOP_FILTER_FLAG_DELTA_LF_MULTI) |
-		     AV1_LF_DELTA_RES(frame->loop_filter.delta_lf_res) |
-		     AV1_LF_SHARPNESS(frame->loop_filter.sharpness) |
-		     AV1_LF_LV0(frame->loop_filter.level[0]) |
-		     AV1_LF_LV1(frame->loop_filter.level[1]) |
-		     AV1_LF_LV2(frame->loop_filter.level[2]) |
-		     AV1_LF_LV3(frame->loop_filter.level[3]),
-	     "lf_update");
+	push(avd_av1_lf_update(&frame->loop_filter), "lf_update");
 
 	push(AV1_LF_REF0(frame->loop_filter.ref_deltas[0]) |
 		     AV1_LF_REF1(frame->loop_filter.ref_deltas[1]) |
@@ -2648,19 +2652,7 @@ static int avd_av1_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
 			   AV1_QP_QM_Y(frame->quantization.qm_y) |
 			   AV1_QP_QM_U(frame->quantization.qm_u) |
 			   AV1_QP_QM_V(frame->quantization.qm_v));
-	avd_t6040_put_le32(hdr, 0x7c,
-			   AV1_LF_DELTA_ENABLED(frame->loop_filter.flags &
-						V4L2_AV1_LOOP_FILTER_FLAG_DELTA_ENABLED) |
-			   AV1_LF_DELTA_PRESENT(frame->loop_filter.flags &
-						V4L2_AV1_LOOP_FILTER_FLAG_DELTA_LF_PRESENT) |
-			   AV1_LF_DELTA_MULTI(frame->loop_filter.flags &
-					      V4L2_AV1_LOOP_FILTER_FLAG_DELTA_LF_MULTI) |
-			   AV1_LF_DELTA_RES(frame->loop_filter.delta_lf_res) |
-			   AV1_LF_SHARPNESS(frame->loop_filter.sharpness) |
-			   AV1_LF_LV0(frame->loop_filter.level[0]) |
-			   AV1_LF_LV1(frame->loop_filter.level[1]) |
-			   AV1_LF_LV2(frame->loop_filter.level[2]) |
-			   AV1_LF_LV3(frame->loop_filter.level[3]));
+	avd_t6040_put_le32(hdr, 0x7c, avd_av1_lf_update(&frame->loop_filter));
 	avd_t6040_put_le32(hdr, 0x80,
 			   AV1_LF_REF0(frame->loop_filter.ref_deltas[0]) |
 			   AV1_LF_REF1(frame->loop_filter.ref_deltas[1]) |
