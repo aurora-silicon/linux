@@ -674,6 +674,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-dapf-reg', 'drop-reg-names', 'wrong-reg-names',
                                    'wrong-dapf-addr', 'enable-j274', 'add-dapf-ranges'),
                     out('--output') + ['--dtc', '{dtc}']),
+    't600x-ave-dart-dapf-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-dapf-reg', 'drop-reg-names', 'wrong-reg-names',
+                                   'wrong-dapf-addr', 'add-dapf-ranges', 'drop-die1-dapf'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't8103-spmi-monitor-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('disable-monitor', 'restore-pmic1-irq',
                                    'wrong-compat', 'short-counter-reg',
