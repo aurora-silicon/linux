@@ -2034,11 +2034,9 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	}
 }
 
-static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
+static enum usb_role dwc3_apple_role_locked(struct dwc3_apple *appledwc)
 {
-	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
-
-	guard(mutex)(&appledwc->lock);
+	lockdep_assert_held(&appledwc->lock);
 
 	if ((appledwc->sleep_tunnel || appledwc->sleep_tunnel_pending) &&
 	    !appledwc->sleep_role_pending)
@@ -2058,6 +2056,15 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 		dev_err(appledwc->dev, "Invalid internal state: %d\n", appledwc->state);
 		return USB_ROLE_NONE;
 	}
+}
+
+static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
+{
+	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
+
+	guard(mutex)(&appledwc->lock);
+
+	return dwc3_apple_role_locked(appledwc);
 }
 
 static int dwc3_apple_setup_role_switch(struct dwc3_apple *appledwc)
@@ -2196,6 +2203,15 @@ static bool dwc3_apple_tunnel_host_live(struct dwc3_apple *appledwc)
 static void dwc3_apple_tunnel_done(struct dwc3_apple *appledwc)
 {
 	lockdep_assert_held(&appledwc->lock);
+	/*
+	 * A request deferred before tunnel keep still belongs to this tunnel.
+	 * Let the worker recover a lost core before xHCI teardown, just as for
+	 * a request received during keep. Do not replay it in sleep_role().
+	 */
+	if (appledwc->sleep_role_pending) {
+		appledwc->sleep_tunnel_role = dwc3_apple_role_locked(appledwc);
+		appledwc->sleep_role_pending = false;
+	}
 	appledwc->sleep_tunnel = false;
 	if (!appledwc->sleep_tunnel_taken) {
 		appledwc->sleep_tunnel_taken = true;
