@@ -10,6 +10,7 @@ import tempfile
 PRELUDE = r"""
 
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,12 +31,14 @@ struct pci_dev {
 };
 struct apple_pcie_port {
   int idx;
-  bool cold_rp_state;
+  bool cold_rp_state, powered, cold_dart;
 };
 struct apple_pcie {
   struct apple_pcie_port *t6050_port;
   bool t6050_woke, t6050_warm_done, t6050_keep_alive, t6050_lost, t6050_down;
-  unsigned long t6050_cold_lost, t6050_keep;
+  unsigned long t6050_cold_lost, t6050_keep, t6050_parked;
+  bool t6050_keep_early;
+  unsigned long t6050_cold_noirq, t6050_rescan;
   unsigned int t6050_retired_fns, t6050_reset_slot;
 };
 struct pci_host_bridge {
@@ -45,6 +48,39 @@ struct pci_host_bridge {
 static struct apple_pcie_port ports[] = {{0, false}, {1, true}};
 static struct apple_pcie host;
 static struct pci_host_bridge bridge;
+#define list_for_each_entry(p, head, field) for (p = ports; p < ports + 2; p++)
+#define dev_warn(...) ((void)0)
+enum apple_pcie_t6050_wake_phase { T6050_WAKE_NOIRQ, T6050_WAKE_EARLY, T6050_WAKE_LATE };
+static int wakes, failures, restores, irqs;
+static bool dark, fail_link;
+typedef unsigned int u32;
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define pm_dark_wake() dark
+#define ktime_t int
+#define ktime_get() 0
+#define dev_info(...) ((void)start)
+#define dev_err(...) ((void)0)
+#define mutex_lock(x) ((void)0)
+#define mutex_unlock(x) ((void)0)
+#define msleep(ms) assert((ms) == 100)
+#define apple_dart_quiesce_commands(x) assert(0)
+#define apple_pcie_t6050_port_park(x, y) assert(0)
+static int apple_pcie_t6050_cold_up(struct apple_pcie_port *port, u32 *status) {
+  assert(port->idx == 1);
+  wakes++;
+  return fail_link ? -ENOLINK : 0;
+}
+static void apple_pcie_t6050_restore_cold_root(struct apple_pcie *p, struct apple_pcie_port *port) {
+  assert(port->idx == 1 && !p->t6050_cold_lost && !irqs);
+  restores++;
+}
+static void apple_pcie_port_enable_irq(struct apple_pcie_port *port) {
+  assert(port->idx == 1 && !host.t6050_cold_lost);
+  irqs++;
+}
+static void apple_pcie_t6050_kept_failed(struct apple_pcie *p, struct apple_pcie_port *port) {
+  failures++;
+}
 static struct pci_host_bridge *pci_find_host_bridge(struct pci_bus *bus) {
   return &bridge;
 }
@@ -74,6 +110,80 @@ int main(void) {
   pm_suspend_target_state = 0;
   assert(!pci_pm_config_unavailable(&sd));
   pm_suspend_target_state = PM_SUSPEND_MEM;
+  struct pci_dev reader = {&card, 0};
+  ports[1].cold_rp_state = false;
+  host.t6050_keep = 2;
+  /* Modes 3 and 4: noirq may be skipped entirely on suspend abort. */
+  unsigned kept_cases = 0;
+  for (int mode = 3; mode <= 4; mode++) {
+    /* Eight combinations of radio and link state, plus absent noirq. */
+    for (int first = 0; first <= 8; first++) {
+      for (int second = 0; second < 8; second++) {
+        host.t6050_keep_early = mode == 4;
+        host.t6050_parked = host.t6050_cold_lost = 2;
+        wakes = failures = restores = irqs = 0;
+        int attempts = 0;
+        bool up = false;
+        for (int early = 0; early <= 1; early++) {
+          int state = early ? second : first;
+          host.t6050_down = !!(state & 1);
+          host.t6050_lost = !!(state & 2);
+          fail_link = !!(state & 4);
+          if (state != 8) {
+            if (!up && (early || mode == 3) && !(state & 3)) {
+              attempts++;
+              up = !fail_link;
+            }
+            apple_pcie_t6050_unpark_kept(&host, early ? T6050_WAKE_EARLY :
+                                                        T6050_WAKE_NOIRQ);
+          }
+          assert(wakes == attempts && failures == (early && !up));
+          assert(irqs == up && !restores && !host.t6050_rescan);
+          assert(host.t6050_parked == (up ? 0 : 2));
+          assert(host.t6050_cold_lost == (up ? 0 : 2));
+          assert(pci_pm_config_unavailable(&sd) == !up);
+          assert(pci_pm_config_unavailable(&reader) == !up);
+          assert(!pci_pm_config_unavailable(&fn));
+          assert(!pci_pm_config_unavailable(&other));
+        }
+        kept_cases++;
+      }
+    }
+  }
+  printf("PASS %u kept-port resume sequences\n", kept_cases);
+  host.t6050_keep = 0;
+  ports[1].cold_rp_state = true;
+  /* Mode 5: the link can train in noirq, but the root image and IRQ wait. */
+  for (unsigned v = 0; v < 1024; v++) {
+    host.t6050_woke = !(v & 1);
+    host.t6050_down = !!(v & 2);
+    host.t6050_lost = !!(v & 4);
+    dark = !!(v & 8);
+    host.t6050_keep = v & 16 ? 2 : 0;
+    host.t6050_parked = v & 32 ? 0 : 2;
+    host.t6050_cold_lost = v & 512 ? 0 : 2;
+    host.t6050_cold_noirq = v & 64 ? 0 : 2;
+    ports[1].cold_rp_state = !(v & 128);
+    fail_link = !!(v & 256);
+    host.t6050_rescan = 0;
+    wakes = restores = irqs = 0;
+    apple_pcie_t6050_train_removed(&host);
+    assert(wakes == !(v & ~256U) && !restores && !irqs);
+    assert(host.t6050_rescan == (v ? 0 : 2));
+    assert(host.t6050_parked == (v && !(v & 32) ? 2 : 0));
+    if (!(v & (512 | 128)))
+      assert(pci_pm_config_unavailable(&sd));
+    apple_pcie_t6050_finish_removed(&host);
+    apple_pcie_t6050_finish_removed(&host);
+    assert(restores == !v && irqs == !v);
+    if (!v)
+      assert(!pci_pm_config_unavailable(&sd));
+    if (v == 256)
+      assert(pci_pm_config_unavailable(&sd));
+  }
+  ports[1].cold_rp_state = true;
+  host.t6050_keep = 0;
+  puts("PASS 1024 removed-port wake combinations");
   unsigned checked = 0, matched = 0;
   for (int v = 0; v < 128; v++) {
     host.t6050_woke = !!(v & 1);
@@ -138,6 +248,10 @@ def main():
     host = function(source, "static bool apple_pcie_t6050_config_unavailable(")
     if "apple_pcie_t6050_kept_unreachable(" in host:
         host = function(source, "static bool apple_pcie_t6050_kept_unreachable(") + host
+    host += function(source, "static int apple_pcie_t6050_cold_wake(")
+    host += function(source, "static void apple_pcie_t6050_train_removed(")
+    host += function(source, "static void apple_pcie_t6050_finish_removed(")
+    host += function(source, "static void apple_pcie_t6050_unpark_kept(")
     core = function(pci / "pci-driver.c", "static bool pci_pm_config_unavailable(")
     with tempfile.TemporaryDirectory() as directory:
         binary = Path(directory) / "resume"
