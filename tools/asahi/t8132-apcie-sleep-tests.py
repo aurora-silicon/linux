@@ -63,6 +63,13 @@ suspend = function(src, "apple_pcie_suspend_noirq")
 assert "\n\tif (pcie->t8132_sleep && pm_suspend_via_firmware())\n" in suspend
 
 fixture = Path(__file__).with_suffix(".c").read_text()
+gpio = (root / "drivers/pinctrl/pinctrl-apple-gpio.c").read_text()
+pins = re.findall(r"^#define PIN_.*$", sleep, re.M)
+pins.extend(function(sleep, name) for name in (
+    "sleep_apcie_perst_index", "apple_sleep_apcie_owns_perst", "apple_sleep_restore_pins",
+))
+pins.append(function(gpio, "apple_gpio_pinctrl_resume_noirq"))
+fixture = fixture.replace("/* PIN_FUNCTIONS */", "\n".join(pins))
 with tempfile.TemporaryDirectory(prefix="t8132-apcie-") as tmp:
     c, exe = Path(tmp) / "test.c", Path(tmp) / "test"
     c.write_text(fixture.replace("/* ACTUAL_FUNCTIONS */", "\n".join(actual)))

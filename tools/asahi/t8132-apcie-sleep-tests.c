@@ -75,7 +75,12 @@ struct apple_pcie_reset_reg {
 	u32 value;
 };
 
+struct device_node {
+	int id;
+};
+
 struct device {
+	struct device_node *of_node;
 	bool awake_path, gated, fails;
 	int resumed;
 };
@@ -367,6 +372,15 @@ static void sleep_apcie_port_stop(void *s, void *port, void *phy, int pin, bool 
 }
 
 static struct apple_sleep {
+	struct sleep_soc {
+		bool apcie_ports_host;
+	} *soc;
+	struct device_node *pins_np;
+	bool apcie_ports_unowned, pins_lost;
+	void *pins, *dev;
+	unsigned int npins, pin_irq_groups;
+	u32 pins_saved[4];
+	unsigned long pins_skip;
 	bool apcie_port_stopped;
 	unsigned int napcie_ports;
 	int radio_perst;
@@ -456,7 +470,8 @@ static void msleep(unsigned int ms)
 #define apple_radio_terminal() assert(0)
 #define dev_dbg(...) ((void)0)
 #define for_each_set_bit(i, map, size) \
-	for ((i) = 0; (i) < (size) && ((map) & BIT(i)); (i)++)
+	for ((i) = 0; (i) < (size); (i)++) \
+		if ((map) & BIT(i))
 #define bitmap_release_region(map, i, order) ((void)(order), (map) &= ~BIT(i))
 
 static struct apple_pcie_port *apple_pcie_get_port(struct pci_dev *dev)
@@ -476,6 +491,43 @@ struct irq_data {
 #define mock_guard(lock) ((void)(lock))
 
 /* ACTUAL_FUNCTIONS */
+
+/* Two modelled reset lines on pins 1 and 3, with an unrelated pin between. */
+struct apple_gpio_pinctrl {
+	struct {
+		unsigned int npins;
+	} pinctrl_desc;
+	unsigned long saved_valid;
+	u32 *saved;
+};
+
+static struct apple_gpio_pinctrl controller;
+static struct device_node bank, other;
+static struct sleep_soc soc = { .apcie_ports_host = true };
+static u32 pins[1024];
+
+#define dev_get_drvdata(...) (&controller)
+#define clear_bit(i, bits) ((bits) &= ~BIT(i))
+#define test_bit(i, bits) ((bits) & BIT(i))
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define U32_MAX UINT32_MAX
+#define bitmap_weight(...) 0U
+#define apple_sleep_pcie_pwren_hold_perst(...) false
+#define apple_sleep_pcie_wake_hold_perst(...) false
+#define readl(p) (*(u32 *)(p))
+#define writel(v, p) (*(u32 *)(p) = (v))
+
+static void apple_gpio_pinctrl_put_back(struct device *dev, struct apple_gpio_pinctrl *ctl)
+{
+	for (int i = 0; i < 4; i++)
+		if (test_bit(i, ctl->saved_valid))
+			pins[i] = ctl->saved[i];
+	ctl->saved_valid = 0;
+}
+
+/* PIN_FUNCTIONS */
+#undef readl
+#undef writel
 
 static void check_disable(int i, bool available)
 {
@@ -690,6 +742,53 @@ static void check_link_irq_after_raise(int i, bool failed)
 	wake.pcie_ans_on_ret = 0;
 }
 
+static void check_pin_replay(unsigned int failed, bool shared)
+{
+	struct device gpio = { .of_node = &bank };
+	u32 saved[] = { 0, 3, 5, 3 };
+	unsigned int i;
+
+	boot();
+	wake.soc = &soc;
+	wake.pcie_ans_stopped = true;
+	wake.pcie_ans_on_ret = shared ? -ETIMEDOUT : 0;
+	wake.pins_np = &bank;
+	wake.pins = pins;
+	wake.npins = ARRAY_SIZE(saved);
+	wake.apcie_ports_unowned = true;
+	for (i = 0; i < PORTS; i++) {
+		wake.apcie_ports[i].perst = 1 + 2 * i;
+		wake.apcie_ports[i].perst_low = true;
+		darts[i].fails = !shared && (failed & BIT(i));
+	}
+	sleep_and_wake();
+	wake.pins_lost = true;
+	memcpy(wake.pins_saved, saved, sizeof(saved));
+	controller.pinctrl_desc.npins = ARRAY_SIZE(saved);
+	controller.saved = saved;
+	controller.saved_valid = GENMASK(3, 1);
+	assert(!apple_sleep_apcie_owns_perst(&other, 1));
+	wake.apcie_ports[0].enabled = false;
+	assert(!apple_sleep_apcie_owns_perst(&bank, 1));
+	wake.apcie_ports[0].enabled = true;
+	wake.apcie_ports_unowned = false;
+	assert(!apple_sleep_apcie_owns_perst(&bank, 1));
+	wake.apcie_ports_unowned = true;
+	/* Pinctrl can run while even a healthy port is still in reset. */
+	pins[1] = pins[3] = 2;
+	pins[2] = 0;
+	assert(!apple_gpio_pinctrl_resume_noirq(&gpio));
+	assert(pins[1] == 2 && pins[2] == 5 && pins[3] == 2);
+	for (i = 0; i < PORTS; i++) {
+		assert(perst[i].asserted == !!(failed & BIT(i)));
+		pins[1 + 2 * i] = perst[i].asserted ? 2 : 3;
+	}
+	apple_sleep_restore_pins();
+	for (i = 0; i < PORTS; i++)
+		assert(pins[1 + 2 * i] == ((failed & BIT(i)) ? 2 : 3));
+	assert(!apple_sleep_apcie_owns_perst(&bank, 1));
+}
+
 int main(void)
 {
 	unsigned int before;
@@ -846,6 +945,10 @@ int main(void)
 		check_link_irq_after_raise(i, false);
 		check_link_irq_after_raise(i, true);
 	}
+
+	for (unsigned int failed = 0; failed < 4; failed++)
+		check_pin_replay(failed, false);
+	check_pin_replay(3, true);
 
 	puts("PASS: T8132 APCIe deep sleep, failed restores and the sleep after them");
 	return 0;

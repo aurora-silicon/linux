@@ -1847,6 +1847,7 @@ EXPORT_SYMBOL_GPL(apple_sleep_radio_port_up);
 #define PIN_DATA		BIT(0)
 #define PIN_MODE		GENMASK(3, 1)
 #define PIN_MODE_HI		BIT(4)
+#define PIN_PERIPH		GENMASK(6, 5)
 #define PIN_MODE_OUT		1
 #define PIN_LOCK		BIT(21)
 #define PIN_CTL			0xc48
@@ -2212,6 +2213,29 @@ static bool apple_sleep_pcie_wake_hold_perst(struct apple_sleep *s,
 	return false;
 }
 
+/* Only the multi-port host takes over these lines across a real sleep. */
+static int sleep_apcie_perst_index(const struct apple_sleep *s, unsigned int pin)
+{
+	unsigned int i;
+
+	if (!s->soc->apcie_ports_host || !s->apcie_ports_unowned ||
+	    !READ_ONCE(apcie_ports_host_owned))
+		return -1;
+	for (i = 0; i < s->napcie_ports; i++)
+		if (s->apcie_ports[i].enabled && s->apcie_ports[i].perst == (int)pin)
+			return i;
+	return -1;
+}
+
+bool apple_sleep_apcie_owns_perst(const struct device_node *np, unsigned int pin)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	return s && np && np == s->pins_np && s->pins_lost &&
+	       sleep_apcie_perst_index(s, pin) >= 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_apcie_owns_perst);
+
 /* Before any device suspends, with the pins' domain on. Skipped pins aren't read. */
 static void sleep_pins_save(struct apple_sleep *s)
 {
@@ -2251,14 +2275,24 @@ void apple_sleep_restore_pins(void)
 		void __iomem *reg = s->pins + PIN_REG(pin);
 		u32 want = s->pins_saved[pin], cur;
 		bool perst_high;
+		int port;
 
 		if (test_bit(pin, s->pins_skip))
 			continue;
-		if (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high) ||
-		    apple_sleep_pcie_wake_hold_perst(s, pin, &perst_high))
+		/* PCI noirq already trained the live ports and held failed ones in reset. */
+		port = sleep_apcie_perst_index(s, pin);
+		if (port >= 0) {
+			perst_high = READ_ONCE(s->apcie_ports[port].down) !=
+				     s->apcie_ports[port].perst_low;
+			want = (want & ~(PIN_PERIPH | PIN_MODE_HI | PIN_MODE | PIN_DATA)) |
+			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
+			       (perst_high ? PIN_DATA : 0);
+		} else if (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high) ||
+			   apple_sleep_pcie_wake_hold_perst(s, pin, &perst_high)) {
 			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
 			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
 			       (perst_high ? PIN_DATA : 0);
+		}
 		cur = readl(reg);
 		changed += cur != want;
 		writel(cur, reg);

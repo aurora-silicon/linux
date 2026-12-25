@@ -27,6 +27,7 @@
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/soc/apple/sleep.h>
 
 #include <linux/pinctrl/pinctrl.h>
 #include <linux/pinctrl/pinmux.h>
@@ -766,10 +767,15 @@ static int apple_gpio_pinctrl_suspend_noirq(struct device *dev)
 static int apple_gpio_pinctrl_resume_noirq(struct device *dev)
 {
 	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+	unsigned int i;
 
 	if (!pctl->saved || !pm_resume_via_firmware())
 		return 0;
 
+	/* The host may still be timing reset. Do not replay a saved release. */
+	for_each_set_bit(i, pctl->saved_valid, pctl->pinctrl_desc.npins)
+		if (apple_sleep_apcie_owns_perst(dev->of_node, i))
+			clear_bit(i, pctl->saved_valid);
 	apple_gpio_pinctrl_put_back(dev, pctl);
 	return 0;
 }
