@@ -2955,6 +2955,41 @@ static void v27_cursor_plane_opaque_x_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 0));
 }
 
+/* The flip is reported before the scanout, by what the firmware needs to take a swap. */
+static void v27_flip_latch_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+	const ktime_t sent = ms_to_ktime(1000);
+	struct dcp_flip_clock swap = { .mono = sent, .period_ns = 16666667 };
+	ktime_t shown = ktime_add_us(sent, 5000);
+
+	/* A built-in panel: a fixed 2 ms, at any rate and from the first frame on. */
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), ktime_sub_us(shown, 2000));
+	swap.period_ns = 8333333;
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), ktime_sub_us(shown, 2000));
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, NULL, shown), ktime_sub_us(shown, 2000));
+	KUNIT_EXPECT_EQ(test, dcp->flip_latch.missed_ns, 0);
+
+	/* Not with adaptive sync, and not without a scanout time. */
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, KTIME_MIN), KTIME_MIN);
+	dcp->vrr_enabled = true;
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), shown);
+	dcp->vrr_enabled = false;
+
+	/* An external display still learns its lead from the swaps it missed. */
+	dcp->panel.width_mm = 0;
+	swap.period_ns = 16666667;
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), shown);
+	shown = ktime_add_ns(sent, 16666667 + 2100000);
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), ktime_sub_us(shown, 2100));
+	shown = ktime_add_us(sent, 5000);
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), ktime_sub_us(shown, 2100));
+
+	/* A desktop's own HDMI output keeps the scanout time. */
+	dcp->main_display = true;
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), shown);
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -3002,6 +3037,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_prc_cal_parse_test),
 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
 	KUNIT_CASE(v27_cursor_plane_opaque_x_test),
+	KUNIT_CASE(v27_flip_latch_test),
 	{}
 };
 
