@@ -31,3 +31,10 @@ Description:
 		Aliases, partial unmaps and rebindings can make these
 		cumulative counts differ. Releasing DMA backing preserves
 		contents and need not immediately free physical RAM.
+
+		waiting_for_jobs counts bytes that lost a GPU-cached mapping
+		or were purged while jobs of their VM were running. They are
+		kept at least until those jobs are off the GPU. An object can
+		count once per mapping, and counts only with the part that was
+		mapped, so this can differ from the memory that is kept.
+		waiting_for_jobs_peak is its highest value since probe.

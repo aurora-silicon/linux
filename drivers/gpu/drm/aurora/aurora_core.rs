@@ -14,6 +14,7 @@ mod fw;
 mod fw_compat;
 mod hal400;
 mod gem;
+mod hold;
 mod initdata;
 mod power;
 mod qos;
@@ -3522,7 +3523,7 @@ mod tests {
         slot.take_set(&mut parked);
         let p = ok!(parked.first());
         eqs!(p.fence.raw() => hang.raw(), p.watch => Some(acc));
-        let mut prep = slot.prepare_replay(&p.fence, true, p.replays + 1, p.watch);
+        let mut prep = slot.prepare_replay(&p.fence, true, p.replays + 1, p.watch, None);
         ok!(slot.push_full(&mut prep, None, fence::FwTimes::G17pCompute([0; 2])));
         eqs!(slot.take_head_carry() => Some(acc), slot.take_head_carry() => None);
         let mut kept = watch(at(29_611), Some(acc), POLL);
@@ -3876,7 +3877,7 @@ mod tests {
             (g17p_vec(fence::STAMP_RING_SIZE), g17p_vec::<Parked>(fence::STAMP_RING_SIZE));
         let (unrun, mut first) = ([0u64; 2], [0u64; 2]);
         let replay = |p: &Parked, rep, buf: &[u64; 2]| {
-            let mut pr = slot.prepare_replay(&p.fence, false, rep, p.watch);
+            let mut pr = slot.prepare_replay(&p.fence, false, rep, p.watch, None);
             Value::value(slot.push_full(&mut pr, None, FwTimes::G17pRender(buf.as_ptr())))
         };
         let (f1, _) = ok!(g17p_push_r(&slot, &first));
@@ -8946,7 +8947,7 @@ mod tests {
         let (f, mut stamp) = ok!(slot.push(true));
         let mut last = seqno(&f);
         for left in [2usize, 1, 0] {
-            let mut prep = ok!(slot.prepare_reserved(true, &mut plan.fences));
+            let mut prep = ok!(slot.prepare_reserved(true, None, &mut plan.fences));
             eqs!(plan.fences.len() => left);
             let (f, s) = ok!(slot.push_full(&mut prep, None, fence::FwTimes::None));
             checks!(seqno(&f) > last);
@@ -17837,8 +17838,8 @@ mod tests {
             );
             // Same-slot later stamp deduplicates away the earlier stamp even when
             // dma_fence seqnos are inverted relative to stamp order (prepare before lock).
-            let mut prep_lo = ok!(slot_a.prepare_with_flags(true, GFP_KERNEL));
-            let mut prep_hi = ok!(slot_a.prepare_with_flags(true, GFP_KERNEL));
+            let mut prep_lo = ok!(slot_a.prepare_with_flags(true, None, GFP_KERNEL));
+            let mut prep_hi = ok!(slot_a.prepare_with_flags(true, None, GFP_KERNEL));
             let (fa_early, st_early) =
                 ok!(slot_a.push_full(&mut prep_hi, None, fence::FwTimes::None));
             fence::export_source(

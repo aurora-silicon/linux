@@ -24,6 +24,10 @@ pub(crate) struct FileMem {
     purgeable: AtomicU64,
     /// Objects without a revocable private shmem mapping.
     unreclaimable: AtomicU64,
+    /// Memory the client gave back that waits for its own running jobs (`crate::hold`).
+    waiting: AtomicU64,
+    /// When an unmap may next wait for `waiting` to fall, in `now_ns` time.
+    pub(crate) next_wait: AtomicU64,
     /// Kernel objects that grew to the size this file's commands ask for.
     grown: AtomicU64,
     memcg: shim::MemCgroup,
@@ -40,6 +44,8 @@ impl FileMem {
             resident: AtomicU64::new(0),
             purgeable: AtomicU64::new(0),
             unreclaimable: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
+            next_wait: AtomicU64::new(0),
             grown: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
             mm,
@@ -53,6 +59,8 @@ impl FileMem {
             resident: AtomicU64::new(0),
             purgeable: AtomicU64::new(0),
             unreclaimable: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
+            next_wait: AtomicU64::new(0),
             grown: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
             mm,
@@ -63,6 +71,18 @@ impl FileMem {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn unreclaimable(&self) -> u64 {
         self.unreclaimable.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn waiting(&self) -> u64 {
+        self.waiting.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_waiting(&self, bytes: u64) {
+        self.waiting.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    pub(crate) fn note_freed(&self, bytes: u64) {
+        sub(&self.waiting, bytes);
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -197,6 +217,9 @@ pub(crate) struct Ledger {
     kernel: AtomicU64,
     /// Reservations refused by a client or device limit.
     refused: AtomicU64,
+    /// What `FileMem::waiting` counts, of all clients, and the most there was of it.
+    waiting: AtomicU64,
+    waiting_peak: AtomicU64,
     /// The device's limit on `user`.
     device_limit: u64,
     /// Each client's limit on its user objects (`FileMem::unreclaimable`).
@@ -215,6 +238,8 @@ impl Ledger {
             user: AtomicU64::new(0),
             kernel: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
+            waiting_peak: AtomicU64::new(0),
             device_limit,
             client_limit,
         }
@@ -282,16 +307,60 @@ impl Ledger {
         writeln!(w, "kernel_resident {}", read(&self.kernel))?;
         writeln!(w, "private_held {}", read(&self.held))?;
         writeln!(w, "idle_reclaimed {}", read(&self.reclaimed))?;
-        writeln!(w, "idle_restored {}", read(&self.restored))
+        writeln!(w, "idle_restored {}", read(&self.restored))?;
+        writeln!(w, "waiting_for_jobs {}", read(&self.waiting))?;
+        writeln!(w, "waiting_for_jobs_peak {}", read(&self.waiting_peak))
+    }
+
+    pub(crate) fn waiting(&self) -> u64 {
+        self.waiting.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_waiting(&self, bytes: u64) {
+        let now = self.waiting.fetch_add(bytes, Ordering::AcqRel).saturating_add(bytes);
+        self.waiting_peak.fetch_max(now, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_freed(&self, bytes: u64) {
+        sub(&self.waiting, bytes);
     }
 
     /// The aggregate limit is a ceiling, not a promise that applications
     /// outside DRM left those bytes free. Refuse a large extension before
     /// pinning its first page if it would exhaust the remaining OS reserve.
     pub(crate) fn fits(&self, bytes: u64, available: impl FnOnce() -> u64) -> bool {
-        self.capacity == 0 || bytes < LARGE_BO_BYTES as u64
-            || self.device_used().saturating_add(bytes) <= self.client_limit
-            || bytes.saturating_add(self.reserve()) <= available()
+        self.shortfall(bytes, available) == 0
+    }
+
+    /// How many bytes have to be freed before `bytes` fit.
+    pub(crate) fn shortfall(&self, bytes: u64, available: impl FnOnce() -> u64) -> u64 {
+        if self.capacity == 0 || bytes < LARGE_BO_BYTES as u64 {
+            return 0;
+        }
+        let over = self.device_used().saturating_add(bytes).saturating_sub(self.client_limit);
+        if over == 0 {
+            return 0;
+        }
+        over.min(bytes.saturating_add(self.reserve()).saturating_sub(available()))
+    }
+
+    /// Whether an object of `bytes` for `file`, private to a VM or not, is over a limit now, but no
+    /// longer once the memory that waits for jobs is free: that of `file` for its own limits, that
+    /// of all clients for the device's.
+    pub(crate) fn fits_after_jobs(&self, file: &FileMem, bytes: u64, private: bool) -> bool {
+        /* In this order: what is freed in between is no longer missing. */
+        let (own, all) = (file.waiting(), self.waiting());
+        let over = |used: &AtomicU64, limit: u64| match limit {
+            0 => 0,
+            _ => used.load(Ordering::Relaxed).saturating_add(bytes).saturating_sub(limit),
+        };
+        let mut client = over(&file.total, self.client_capacity());
+        let mut device = over(&self.committed, self.capacity);
+        if !private {
+            client = client.max(over(&file.unreclaimable, self.client_limit));
+            device = device.max(over(&self.user, self.device_limit));
+        }
+        (client != 0 || device != 0) && client <= own && device <= all
     }
 
     /// As [`Self::fits`], for what the kernel grows for a client that has `held` such bytes. The
@@ -825,12 +894,15 @@ pub(crate) fn madvise(bo: &AuroraBo, dontneed: bool) -> Result<u32> {
         // SAFETY: Acquired above.
         unsafe { bindings::dma_resv_unlock(resv) };
     }
-    Ok(u32::from(retained))
+    /* An object whose purge waits for running jobs has lost its contents already. */
+    Ok(u32::from(retained && !bo.is_purged()))
 }
 
 pub(crate) enum PurgeOutcome {
     Busy,
     DisplacedNotPurged,
+    /// Marked purged. [`finish_purge`] frees that many bytes once the running jobs retired.
+    Held(u64),
 }
 
 struct ResvLockGuard(*mut bindings::dma_resv);
@@ -892,9 +964,10 @@ impl PurgeHold {
 
     /// Finish purging `bo` after all GPU aliases have been displaced to scratch and TLB-flushed,
     /// and the owning VM lock has been released. Holding `dma_resv` serializes against
-    /// `GEM_MADVISE(WILLNEED)` and concurrent page-table restores. If purging fails after
-    /// displacement, `on_not_purged` runs before releasing `dma_resv` so the caller can mark
-    /// the VM's residency closed before `WILLNEED` can report the BO retained.
+    /// `GEM_MADVISE(WILLNEED)` and concurrent page-table restores. If `hold` returns true, the
+    /// object counts as purged from here on, while its pages stay until [`finish_purge`]. If
+    /// purging fails after displacement, `on_not_purged` runs before releasing `dma_resv` so the
+    /// caller can mark the VM's residency closed before `WILLNEED` can report the BO retained.
     /// Returns the owned `ARef<AuroraBo>` after unlocking `dma_resv` so direct reclaim can
     /// hand it to [`crate::fence::TsReaper`] without dropping it in reclaim context.
     ///
@@ -903,9 +976,15 @@ impl PurgeHold {
     /// Every GPU alias of `bo` has been displaced and TLB-invalidated before calling this.
     pub(crate) unsafe fn finish(
         self,
+        hold: impl FnOnce() -> bool,
         on_not_purged: impl FnOnce(),
     ) -> (ARef<AuroraBo>, core::result::Result<u64, PurgeOutcome>) {
         let Self { _resv, bo, bytes } = self;
+        if hold() {
+            bo.reservation.set_madv_locked(-1);
+            drop(_resv);
+            return (bo, Err(PurgeOutcome::Held(bytes)));
+        }
         bo.sg_backing_gen.fetch_add(1, Ordering::Release);
         // SAFETY: Reservation lock is held by `_resv`, all GPU aliases were invalidated, and
         // `purge_locked()` re-checks `is_purgeable`, `idle_pages_releasable_locked`, and
@@ -923,6 +1002,26 @@ impl PurgeHold {
         drop(_resv);
         (bo, outcome)
     }
+}
+
+/// Frees the pages of an object that [`PurgeHold::finish`] marked purged and left to running jobs,
+/// which have retired since. If the CPU uses them, or a bind that is about to fail leases them at
+/// this moment, they stay until the object goes away.
+pub(crate) fn finish_purge(bo: &AuroraBo) {
+    /* A later WILLNEED, answered with "not retained", took the advice back. */
+    let _ = bo.madvise(1);
+    // SAFETY: The referenced GEM object owns this reservation for its full lifetime.
+    let resv = unsafe { (*bo.as_raw()).resv };
+    // SAFETY: No other reservation is held.
+    if unsafe { bindings::dma_resv_lock(resv, core::ptr::null_mut()) } != 0 {
+        return;
+    }
+    bo.sg_backing_gen.fetch_add(1, Ordering::Release);
+    // SAFETY: Reservation lock is held. `purge_advised` invalidated every GPU mapping, and
+    // `bo_pages` and `Vm::enter_gpu` make no new one of an object that is marked purged.
+    let _ = unsafe { bo.purge_locked() };
+    // SAFETY: Acquired above.
+    unsafe { bindings::dma_resv_unlock(resv) };
 }
 
 /// Non-blocking check that `bo`'s pages can be released (no active SG lease, vmap, or pin).
@@ -1211,6 +1310,10 @@ pub(crate) fn bo_pages<'a>(
     // A restore can use its own populated shmem, which MemAvailable does
     // not include. Only check new commitments, in create_user_bo.
     let sgt = bo.sg_table(bound_dev)?;
+    /* `purge_advised` marks no object with a lease, but may have come before this one. */
+    if bo.is_purged() {
+        return Err(EINVAL);
+    }
     /* Private objects track all holders in pages_changed instead. */
     bo.reservation.note_resident();
     /* `scatterlist::SGTable` is a transparent `struct sg_table`, leased while `sgt` lives. */
