@@ -6,6 +6,7 @@
 
 #include <kunit/test.h>
 #include <linux/prandom.h>
+#include <linux/scatterlist.h>
 #include <linux/string.h>
 #include <asm/apple_wkdm.h>
 #include <crypto/acompress.h>
@@ -156,6 +157,78 @@ static void wkdm_test_incompressible(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, memchr_inv(t->comp + PAGE_SIZE, GUARD, PAGE_SIZE));
 }
 
+/* zsmalloc hands out 2-entry scatterlists when an object spans two pages. */
+static void wkdm_test_split_sg(struct kunit *test)
+{
+	struct wkdm_test *t = test->priv;
+	struct scatterlist ssg[2], dsg[2];
+	struct rnd_state rnd;
+	unsigned int splits[5];
+	unsigned int len, i;
+	int ret;
+
+	prandom_seed_state(&rnd, 0x574b646d);
+	wkdm_fill(t, &rnd, 6);
+
+	/* Compress via 1-entry SG direct fast path first. */
+	memset(t->comp, GUARD, 2 * PAGE_SIZE);
+	sg_init_one(ssg, t->page, PAGE_SIZE);
+	sg_init_one(dsg, t->comp, PAGE_SIZE);
+	acomp_request_set_callback(t->req, CRYPTO_TFM_REQ_MAY_SLEEP,
+				   crypto_req_done, &t->wait);
+	acomp_request_set_params(t->req, ssg, dsg, PAGE_SIZE, PAGE_SIZE);
+	ret = crypto_wait_req(crypto_acomp_compress(t->req), &t->wait);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	len = t->req->dlen;
+	KUNIT_ASSERT_GT(test, len, APPLE_WKDM_ALIGN);
+	KUNIT_ASSERT_LT(test, len, PAGE_SIZE);
+
+	splits[0] = 1;
+	splits[1] = 7;
+	splits[2] = APPLE_WKDM_ALIGN;
+	splits[3] = len / 2;
+	splits[4] = len - 1;
+
+	for (i = 0; i < ARRAY_SIZE(splits); i++) {
+		unsigned int first = splits[i];
+		unsigned int second = len - first;
+		u8 *head = t->comp + PAGE_SIZE - first;
+		u8 *tail = t->comp + PAGE_SIZE + 8;
+
+		/* Compress into a 2-entry split SG destination. */
+		memset(t->comp, GUARD, 2 * PAGE_SIZE);
+		sg_init_one(ssg, t->page, PAGE_SIZE);
+		sg_init_table(dsg, 2);
+		sg_set_buf(&dsg[0], head, first);
+		sg_set_buf(&dsg[1], tail, second);
+		acomp_request_set_callback(t->req, CRYPTO_TFM_REQ_MAY_SLEEP,
+					   crypto_req_done, &t->wait);
+		acomp_request_set_params(t->req, ssg, dsg, PAGE_SIZE, len);
+		ret = crypto_wait_req(crypto_acomp_compress(t->req), &t->wait);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_ASSERT_EQ(test, t->req->dlen, len);
+		KUNIT_EXPECT_NULL(test, memchr_inv(t->comp, GUARD,
+						   PAGE_SIZE - first));
+		KUNIT_EXPECT_NULL(test, memchr_inv(t->comp + PAGE_SIZE, GUARD, 8));
+		KUNIT_EXPECT_NULL(test, memchr_inv(tail + second, GUARD,
+						   PAGE_SIZE - 8 - second));
+
+		/* Decompress from the 2-entry split SG source into a folio-like SG. */
+		memset(t->out, GUARD, PAGE_SIZE);
+		sg_init_table(ssg, 2);
+		sg_set_buf(&ssg[0], head, first);
+		sg_set_buf(&ssg[1], tail, second);
+		sg_init_one(dsg, t->out, PAGE_SIZE);
+		acomp_request_set_callback(t->req, CRYPTO_TFM_REQ_MAY_SLEEP,
+					   crypto_req_done, &t->wait);
+		acomp_request_set_params(t->req, ssg, dsg, len, PAGE_SIZE);
+		ret = crypto_wait_req(crypto_acomp_decompress(t->req), &t->wait);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_ASSERT_EQ(test, t->req->dlen, PAGE_SIZE);
+		KUNIT_EXPECT_MEMEQ(test, t->out, t->page, PAGE_SIZE);
+	}
+}
+
 static int wkdm_test_init(struct kunit *test)
 {
 	struct wkdm_test *t;
@@ -198,6 +271,7 @@ static struct kunit_case wkdm_test_cases[] = {
 	KUNIT_CASE(wkdm_test_unaligned),
 	KUNIT_CASE(wkdm_test_no_room),
 	KUNIT_CASE(wkdm_test_incompressible),
+	KUNIT_CASE(wkdm_test_split_sg),
 	{}
 };
 
