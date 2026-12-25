@@ -3,9 +3,10 @@
 """Host tests for btcentauri sleep/resume fault recovery.
 
 Compiles the actual cen_queue_fault_locked(), cen_fault_work(), cen_hci_open(),
-cen_suspend(), and cen_resume() helpers from drivers/bluetooth/btcentauri.c with
-lightweight kernel stubs and verifies recovery when Beta's firmware leaves
-execution state 2 across system sleep or while paused.
+cen_suspend(), cen_resume(), and cen_restore() helpers from
+drivers/bluetooth/btcentauri.c with lightweight kernel stubs and verifies
+recovery when Beta's firmware leaves execution state 2 across system sleep or
+while paused, and that a cold hibernation restore stops the transport.
 """
 import argparse
 import os
@@ -86,7 +87,7 @@ struct cen_bt {
 	struct delayed_work poll;
 	struct delayed_work fault_work;
 	bool ipc_requested, running, removing, faulted;
-	bool transport_paused, transport_sleep_sent;
+	bool transport_paused, transport_sleep_sent, cold_restored;
 	unsigned int idle_polls;
 	struct cen_sleep_msi sleep_msi;
 };
@@ -99,6 +100,7 @@ static unsigned int bar_exec, bar_ipc;
 static int transport_sleep_ret, transport_wake_ret;
 static int transport_sleep_calls, transport_wake_calls;
 static int pci_save_ret;
+static bool restored_cold;
 static int hci_reset_calls, beta_fault_calls;
 static int poll_cancel_calls, poll_mod_calls, fault_queue_calls;
 
@@ -117,8 +119,11 @@ static struct delayed_work *to_delayed_work(struct work_struct *work)
 	return container_of(work, struct delayed_work, work);
 }
 
+static int bar_reads;
+
 static unsigned int cen_mock_readl(void *addr)
 {
+	bar_reads++;
 	return (char *)addr - (char *)active->bar == 0x18 ? bar_exec : bar_ipc;
 }
 #define readl cen_mock_readl
@@ -167,6 +172,7 @@ static int pci_read_config_dword(struct pci_dev *pdev, int where, u32 *val)
 {
 	(void)pdev; (void)where; *val = 0; return 0;
 }
+static bool pm_hibernate_restored_cold(void) { return restored_cold; }
 static void device_set_awake_path(struct device *dev) { (void)dev; }
 static int pci_save_state(struct pci_dev *pdev) { (void)pdev; return pci_save_ret; }
 
@@ -208,6 +214,7 @@ static void reset_env(struct cen_bt *bt, struct pci_dev *pdev, struct hci_dev *h
 	transport_sleep_calls = 0;
 	transport_wake_calls = 0;
 	pci_save_ret = 0;
+	restored_cold = false;
 	hci_reset_calls = 0;
 	beta_fault_calls = 0;
 	poll_cancel_calls = 0;
@@ -300,7 +307,41 @@ int main(void)
 	cen_fault_work(&bt.fault_work.work);
 	assert(hci_reset_calls == 0 && beta_fault_calls == 0);
 
-	printf("centauri-bt-pm-tests: PASS (6 cases)\n");
+	/* 7. A cold hibernation restore leaves no firmware to answer: the
+	 * transport stops, so cen_hci_send() refuses commands, and it cannot be
+	 * opened again. The dead chip is not touched and no fault is reported.
+	 */
+	reset_env(&bt, &pdev, &hdev, bar);
+	assert(cen_suspend(&pdev.dev) == 0);
+	restored_cold = true;
+	bar_exec = 0xffffffff;
+	bar_ipc = 0xffffffff;
+	assert(cen_restore(&pdev.dev) == 0);
+	assert(bt.cold_restored && bt.transport_paused);
+	assert(!bt.running);
+	assert(cen_hci_open(&hdev) == -ENETDOWN);
+	assert(!bt.transport_sleep_sent && transport_wake_calls == 0);
+	assert(!bt.faulted && fault_queue_calls == 0 && poll_mod_calls == 0);
+
+	/* Another sleep before the N1 was booted again: function 2 is still
+	 * missing, so its BAR is not read and the transport stays paused.
+	 */
+	bar_reads = 0;
+	assert(cen_suspend(&pdev.dev) == 0);
+	assert(cen_resume(&pdev.dev) == 0);
+	assert(bar_reads == 0);
+	assert(bt.transport_paused && transport_wake_calls == 0);
+	assert(!bt.faulted && fault_queue_calls == 0 && poll_mod_calls == 0);
+
+	/* 8. A restore that kept the firmware running resumes as after a sleep. */
+	reset_env(&bt, &pdev, &hdev, bar);
+	assert(cen_suspend(&pdev.dev) == 0);
+	assert(cen_restore(&pdev.dev) == 0);
+	assert(!bt.cold_restored && !bt.transport_paused && bt.running);
+	assert(transport_wake_calls == 1 && poll_mod_calls == 1);
+	assert(cen_hci_open(&hdev) == 0);
+
+	printf("centauri-bt-pm-tests: PASS (8 cases)\n");
 	return 0;
 }
 '''
@@ -317,7 +358,7 @@ def main():
     # before cen_fault_work/cen_resume.
     helpers = "\n".join(function(source, name) for name in (
         "cen_queue_fault_locked", "cen_fault_work", "cen_hci_open",
-        "cen_suspend", "cen_resume"))
+        "cen_suspend", "cen_resume", "cen_restore"))
     with tempfile.TemporaryDirectory(prefix="centauri-bt-pm-test-") as tmp:
         out = args.out or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)
@@ -380,6 +421,30 @@ def main():
                     "\t\treturn;\n"
                     "\t}",
                     "fault_queue_calls == 1 && bt.fault_work.queued == 1",
+                ),
+                "cold-restore-keeps-running": (
+                    "\tbt->transport_sleep_sent = false;\n"
+                    "\tbt->running = false;\n",
+                    "\tbt->transport_sleep_sent = false;\n",
+                    "!bt.running",
+                ),
+                "cold-restore-allows-open": (
+                    "bt->faulted || READ_ONCE(bt->cold_restored)",
+                    "bt->faulted",
+                    "cen_hci_open(&hdev) == -ENETDOWN",
+                ),
+                "sleep-after-cold-restore-reads-bar": (
+                    "\tif (bt->cold_restored) {\n"
+                    "\t\tdevice_set_awake_path(dev);\n",
+                    "\tif (0) {\n"
+                    "\t\tdevice_set_awake_path(dev);\n",
+                    "bar_reads == 0",
+                ),
+                "sleep-after-cold-restore-unpauses": (
+                    "\tif (bt->cold_restored)\n\t\treturn 0;\n"
+                    "\tif (bt->transport_sleep_sent) {\n",
+                    "\tif (bt->transport_sleep_sent) {\n",
+                    "bt.transport_paused && transport_wake_calls == 0",
                 ),
             }
             for name, (old, new, expected_assert) in controls.items():
