@@ -355,6 +355,11 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	 * hardware capture passes on J516c.
 	 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6031_26B123, 0, false),
+	/*
+	 * M3 Ultra (T6032), macOS 27.2 (26B123): stream 0 like T6031,
+	 * unqualified until a 27.2 hardware capture passes on J575d.
+	 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6032_26B123, 0, false),
 	/* M4 Max (T6041), macOS 27.2 (26B123/26B131): captured at 1080p, stream 12 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6041_26B123, 12, true),
 	/*

@@ -706,7 +706,36 @@ const struct ave_variant ave_t6030 = {
 	.boot_qualified = true,
 };
 
-/* Both T6032 dies remain probe-only until their firmware is qualified. */
+/*
+ * The M3 Ultra (T6032, J575d) quad encoders (ave0/ave1 on die 0, ave2/ave3 on
+ * die 1) with the macOS 27.2 (26B123; 27.2.1 26B131 ships it unchanged) stub:
+ * TEXT 0x154000, DATA 0x134000, raw TEXT CRC 869e8274. Shares T6031's 6070
+ * coprocessor registers, mailbox idle +0x38, DATA restore before every start,
+ * and 26B123 command layout, with device 20 / handshake type 20. Pre-27.2
+ * builds chain to ave_t6031_probe_only.
+ */
+const struct ave_variant ave_t6032 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0x154000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 20,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = GENMASK_ULL(41, 11),
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 20,
+	.lfs_ref_scale = 2,
+	.text_crc = AVE_FW_TEXT_CRC_T6032_26B123,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+	.expected_darts = 2,
+	.require_local_crc = true,
+	.strict_reply = true,
+	.boot_qualified = true,
+	.next_build = &ave_t6031_probe_only,
+};
+
+/* Fallback probe-only variant for unqualified M3-family roots. */
 const struct ave_variant ave_m3 = {
 	.lfs_ref_scale = 1,
 };
@@ -1305,7 +1334,7 @@ static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t6022-ave", .data = &ave_t6022 },
 	{ .compatible = "apple,t6030-ave", .data = &ave_t6030 },
 	{ .compatible = "apple,t6031-ave", .data = &ave_t6031 },
-	{ .compatible = "apple,t6032-ave", .data = &ave_m3 },
+	{ .compatible = "apple,t6032-ave", .data = &ave_t6032 },
 	{ .compatible = "apple,t6041-ave", .data = &ave_t6041 },
 	{ .compatible = "apple,t6050-ave", .data = &ave_t6050 },
 	{ .compatible = "apple,t8103-ave", .data = &ave_t8103 },
