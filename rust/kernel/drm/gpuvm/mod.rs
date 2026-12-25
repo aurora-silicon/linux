@@ -71,8 +71,8 @@ unsafe fn exec_lock_vm_raw(vm_exec: &mut bindings::drm_gpuvm_exec) -> core::ffi:
     // SAFETY: Per the safety requirements, `exec` belongs to a valid `drm_gpuvm_exec`.
     unsafe { bindings::drm_exec_init(exec, vm_exec.flags, 0) };
     let mut ret = 0;
-    // SAFETY: `exec` was initialized above; `drm_exec_cleanup()` drops contended locks and drives
-    // the retry loop, matching `drm_exec_until_all_locked()`.
+    // SAFETY: `exec` was initialized above; `drm_exec_cleanup()` drops all held locks on
+    // contention and drives the retry loop, matching `drm_exec_until_all_locked()`.
     while unsafe { bindings::drm_exec_cleanup(exec) } {
         // SAFETY: `vm_exec.vm` is a valid `drm_gpuvm` and `exec` is an active `drm_exec` context.
         ret = unsafe { bindings::drm_gpuvm_prepare_vm(vm_exec.vm, exec, vm_exec.num_fences) };

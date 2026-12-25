@@ -131,8 +131,10 @@ impl<T: DriverFile> File<T> {
         // `postclose_callback()`.
         let driver_priv = KBox::into_raw(unsafe { Pin::into_inner_unchecked(inner) });
 
-        // SAFETY: `raw_file` is a valid, newly allocated `struct drm_file` owned exclusively by
-        // `drm_file_alloc()` until `open_callback()` returns.
+        // SAFETY: `raw_file` is a valid `struct drm_file` allocated by `drm_file_alloc()`.
+        // Although `drm_debugfs_clients_add()` has already published `raw_file` to debugfs
+        // readers, those readers do not access `driver_priv`, so no concurrent access to
+        // `driver_priv` occurs before `open_callback()` returns.
         unsafe { (*raw_file).driver_priv = driver_priv.cast() };
 
         0

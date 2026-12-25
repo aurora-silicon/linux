@@ -342,10 +342,9 @@ pub struct ArmedJob<'a, T: JobImpl>(KBox<Job<T>>, PhantomData<&'a T>);
 impl<'a, T: JobImpl> ArmedJob<'a, T> {
     /// Returns the job fences
     pub fn fences(&mut self) -> JobFences<'_> {
-        // SAFETY: `drm_sched_job_init()` allocated `s_fence`, `drm_sched_job_arm()` initialized
-        // its fences, and the job has not yet been pushed to the scheduler, so `&mut self` grants
-        // exclusive access to `s_fence`.
-        JobFences(unsafe { &mut *self.0.job.s_fence })
+        // INVARIANT: `drm_sched_job_init()` allocated `s_fence`, `drm_sched_job_arm()`
+        // initialized its fences, and `self` holds a reference until `push()` or `Drop`.
+        JobFences(self.0.job.s_fence, PhantomData)
     }
 
     /// Push the job for execution into the scheduler
@@ -376,21 +375,27 @@ impl<'a, T: JobImpl> DerefMut for ArmedJob<'a, T> {
 }
 
 /// Reference to the bundle of fences attached to a DRM scheduler job
-pub struct JobFences<'a>(&'a mut bindings::drm_sched_fence);
+///
+/// # Invariants
+///
+/// `self.0` points to a valid, armed `struct drm_sched_fence` live for `'a`.
+pub struct JobFences<'a>(*mut bindings::drm_sched_fence, PhantomData<&'a mut ()>);
 
 impl<'a> JobFences<'a> {
     /// Returns a new reference to the job scheduled fence.
     pub fn scheduled(&mut self) -> Fence {
-        // SAFETY: `self.0` is an armed job's initialized `drm_sched_fence`, so `scheduled` is a
-        // valid initialized `dma_fence` with a non-zero refcount; `Fence::get_raw` takes a new ref.
-        unsafe { Fence::get_raw(&mut self.0.scheduled) }
+        // SAFETY: Per the type invariant, `self.0` points to an armed job's initialized
+        // `drm_sched_fence`, so `scheduled` is a valid `dma_fence` with a non-zero refcount;
+        // `Fence::get_raw` takes a new reference without requiring exclusive access.
+        unsafe { Fence::get_raw(addr_of_mut!((*self.0).scheduled)) }
     }
 
     /// Returns a new reference to the job finished fence.
     pub fn finished(&mut self) -> Fence {
-        // SAFETY: `self.0` is an armed job's initialized `drm_sched_fence`, so `finished` is a
-        // valid initialized `dma_fence` with a non-zero refcount; `Fence::get_raw` takes a new ref.
-        unsafe { Fence::get_raw(&mut self.0.finished) }
+        // SAFETY: Per the type invariant, `self.0` points to an armed job's initialized
+        // `drm_sched_fence`, so `finished` is a valid `dma_fence` with a non-zero refcount;
+        // `Fence::get_raw` takes a new reference without requiring exclusive access.
+        unsafe { Fence::get_raw(addr_of_mut!((*self.0).finished)) }
     }
 
     /// Marks the job's finished fence with `DRM_SCHED_FENCE_DONT_PIPELINE`.
@@ -400,12 +405,12 @@ impl<'a> JobFences<'a> {
     /// until it is handed to `run_job`. Same-entity dependencies still
     /// pipeline.
     pub fn set_dont_pipeline(&mut self) {
-        // SAFETY: `self.0` is an armed job's valid `drm_sched_fence` and
-        // `finished.flags` is atomically updated by `set_bit()`.
+        // SAFETY: Per the type invariant, `self.0` points to an armed job's valid
+        // `drm_sched_fence` and `finished.flags` is atomically updated by `set_bit()`.
         unsafe {
             bindings::set_bit(
                 bindings::DRM_SCHED_FENCE_DONT_PIPELINE as usize,
-                addr_of_mut!(self.0.finished.flags),
+                addr_of_mut!((*self.0).finished.flags),
             );
         }
     }
@@ -432,7 +437,9 @@ impl<T: JobImpl> Drop for EntityInner<T> {
 unsafe impl<T: JobImpl> Sync for EntityInner<T> {}
 // SAFETY: `struct drm_sched_entity` and its `atomic_t` guilty flag have no thread-affine state;
 // operations are serialized by `&mut Entity<T>` or internal scheduler locks, and
-// `drm_sched_entity_destroy()` may run on any thread.
+// `drm_sched_entity_destroy()` may run on any thread. Queued `T` jobs are executed and dropped on
+// scheduler workqueue threads (so `JobImpl` implementations must be safe to move across threads;
+// `JobImpl` currently does not enforce a `Send` bound).
 unsafe impl<T: JobImpl> Send for EntityInner<T> {}
 
 /// A DRM scheduler entity.
@@ -541,11 +548,15 @@ impl<T: JobImpl> Drop for SchedulerOwner<T> {
 }
 
 // SAFETY: `struct drm_gpu_scheduler` synchronizes concurrent entity creation, job submission, and
-// workqueue execution internally; Rust code does not mutate `sched` directly after
-// `drm_sched_init()`.
+// workqueue execution internally. The only direct Rust mutations to `sched` after
+// `drm_sched_init()` are atomic decrements (`atomic_sub`) to `credit_count` and `score` in
+// `cancel_job_cb()`.
 unsafe impl<T: JobImpl> Sync for SchedulerInner<T> {}
-// SAFETY: `struct drm_gpu_scheduler` has no thread-affine state and may be finalized and freed from
-// any thread once all owners and deferred job callbacks have dropped their references.
+// SAFETY: `struct drm_gpu_scheduler` has no thread-affine state: `drm_sched_fini()` may run from
+// any thread when `SchedulerOwner` drops, and freeing `SchedulerInner` waits until all owners and
+// deferred entity-kill job callbacks have dropped their `Arc` references. Queued `T` jobs and
+// `T::TimeoutData` move to scheduler workqueue threads (`JobImpl` currently does not enforce a
+// `Send` bound).
 unsafe impl<T: JobImpl> Send for SchedulerInner<T> {}
 
 /// A DRM Scheduler

@@ -56,9 +56,10 @@ pub struct NodeData<A: AllocInner<T>, T> {
     inner: T,
 }
 
-// SAFETY: `drm_mm_node` has no thread-affine state; allocator operations take `self.mm`'s mutex,
-// node field mutations require exclusive `Pin<&mut Self>`, and `A: Send` + `T: Send` permit
-// dropping `self` (and invoking `AllocInner::drop_object`) on another thread.
+// SAFETY: `drm_mm_node` has no thread-affine state; allocator operations (including list-link
+// updates on neighboring nodes) take `self.mm`'s mutex, `node.{start,size,color}` mutations
+// require exclusive `Pin<&mut Self>`, and `A: Send` + `T: Send` permit dropping `self` (and
+// invoking `AllocInner::drop_object`) on another thread.
 unsafe impl<A: Send + AllocInner<T>, T: Send> Send for NodeData<A, T> {}
 // SAFETY: Shared `&self` access only reads `node.{start,size,color}` (mutated only under exclusive
 // `Pin<&mut Self>`), locks `self.mm` (protected by `Mutex` with `A: Send`), and borrows `inner`

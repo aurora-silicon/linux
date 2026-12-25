@@ -206,9 +206,10 @@ impl<T: DriverObject> Object<T> {
 
     /// Returns the `Device` that owns this GEM object.
     pub fn dev(&self) -> &Device<T::Driver> {
-        // SAFETY: `struct drm_gem_object.dev` is initialized at object creation
-        // (`drm_gem_shmem_init()` or `drm_gem_private_object_init()`) and remains valid with a
-        // non-zero refcount for the lifetime of the GEM object.
+        // SAFETY: `struct drm_gem_object.dev` is set once at object creation
+        // (`drm_gem_shmem_init()` or `drm_gem_private_object_init()`) and never mutated.
+        // Note: C does not take a `drm_dev_get()` reference on the object's behalf, so the
+        // owning `Device` must outlive this `Object`.
         unsafe { Device::from_raw((*self.as_raw()).dev) }
     }
 
@@ -759,11 +760,10 @@ impl<T: DriverObject> Object<T> {
             return Err(EBUSY);
         }
         // SAFETY: The caller holds this object's DMA reservation lock.
-        let is_purgeable = unsafe { bindings::drm_gem_shmem_is_purgeable(self.as_raw_shmem()) };
-        // SAFETY: The caller holds this object's DMA reservation lock.
-        let is_releasable =
-            unsafe { bindings::drm_gem_shmem_idle_pages_releasable_locked(self.as_raw_shmem()) };
-        if !is_purgeable || !is_releasable {
+        if !unsafe { bindings::drm_gem_shmem_is_purgeable(self.as_raw_shmem()) }
+            // SAFETY: The caller holds this object's DMA reservation lock.
+            || !unsafe { bindings::drm_gem_shmem_idle_pages_releasable_locked(self.as_raw_shmem()) }
+        {
             return Err(EBUSY);
         }
         self.sgt_access

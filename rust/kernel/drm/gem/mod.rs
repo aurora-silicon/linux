@@ -312,14 +312,14 @@ impl<T: IntoGEMObject> BaseObject for T {}
 )]
 pub(crate) trait BaseObjectPrivate: IntoGEMObject {
     /// Return a pointer to this object's dma_resv.
-    #[cfg_attr(not(CONFIG_RUST_DRM_GEM_SHMEM_HELPER), expect(unused))]
+    #[cfg_attr(not(CONFIG_RUST_DRM_GEM_SHMEM_HELPER), allow(unused))]
     fn raw_dma_resv(&self) -> *mut bindings::dma_resv {
         // SAFETY: `self.as_raw()` always returns a valid pointer to the base DRM GEM object.
         unsafe { (*self.as_raw()).resv }
     }
 
     /// Lock this object's `gpuva.lock` mutex, returning an RAII guard.
-    #[cfg_attr(not(CONFIG_RUST_DRM_GPUVM), expect(unused))]
+    #[cfg_attr(not(CONFIG_RUST_DRM_GPUVM), allow(unused))]
     fn lock_gpuva(&self) -> crate::sync::MutexGuard<'_, ()> {
         // SAFETY: `self.as_raw()` is a valid initialized `struct drm_gem_object` whose
         // `gpuva.lock` mutex was initialized by `drm_gem_private_object_init()`.
