@@ -870,6 +870,12 @@ struct apple_pcie_port {
 	unsigned long		adopted_slots;	/* adopt_link: RID2SID slots routed (slot == SID) */
 	bool			supports_clkreq; /* adopt_link: CLKREQ# wired and muxed */
 	struct gpio_desc	*pwren;		/* adopt_link: endpoint power, if Linux trained */
+	u32			pwren_off_ms;	/* cold train: power-off discharge wait */
+	u32			pwren_on_ms;	/* cold train / wake: power-on Tpvperl wait */
+	u8			cold_bus;	/* cold train: target secondary bus */
+	bool			cold_boot;	/* phased init: brought up cold at boot */
+	bool			cold_link_up;	/* phased init: link trained */
+	unsigned long		cold_link_at;	/* phased init: jiffies when link rose */
 	bool			powered;	/* cold train: pwren raised, port not parked yet */
 	struct device		*cold_dart;	/* a parked port's DART: gated while the port is parked */
 	struct pci_dev		*cold_pm_hold;	/* runtime PM disabled until the port returns */
@@ -2873,8 +2879,8 @@ static int apple_pcie_t6050_port_restart(struct apple_pcie_port *port)
 	       apple_pcie_t6050_port_configure(port);
 }
 
-/* Lane clocks, PERST# released, then the LTSSM to link up */
-static int apple_pcie_t6050_port_link(struct apple_pcie_port *port)
+/* Lane clocks, PERST# released, then start the LTSSM */
+static int apple_pcie_t6050_port_link_start(struct apple_pcie_port *port)
 {
 	void __iomem *lane = port->phy + PHY_LANE_CFG;
 	int ret;
@@ -2900,10 +2906,19 @@ static int apple_pcie_t6050_port_link(struct apple_pcie_port *port)
 	if (ret)
 		return ret;
 	apple_pcie_t6050_rmw(port->base + PORT_LTSSMCTL, 0, PORT_LTSSMCTL_START);
+	return 0;
+}
+
+/* Lane clocks, PERST# released, then the LTSSM to link up */
+static int apple_pcie_t6050_port_link(struct apple_pcie_port *port)
+{
+	int ret = apple_pcie_t6050_port_link_start(port);
+
+	if (ret)
+		return ret;
 	/* Up to 1 s: what m1n1 allows the J716s N1 after its power-up */
-	ret = apple_pcie_t6050_wait(port, port->base, PORT_LINKSTS, PORT_LINKSTS_UP,
-				    PORT_LINKSTS_UP, 1000000);
-	return ret;
+	return apple_pcie_t6050_wait(port, port->base, PORT_LINKSTS, PORT_LINKSTS_UP,
+				     PORT_LINKSTS_UP, 1000000);
 }
 
 /* The same, and the wait after the link is up */
@@ -3105,16 +3120,41 @@ static void apple_pcie_dart_available(struct apple_pcie_port *port)
 	of_node_put(iommu.np);
 }
 
-static int apple_pcie_t6050_cold_train(struct apple_pcie_port *port)
+#define T6050_COLD_PWREN_OFF_DEFAULT_MS	250
+#define T6050_COLD_PWREN_ON_DEFAULT_MS	150
+
+static void apple_pcie_t6050_resolve_timings(bool has_off, u32 dt_off_ms,
+					     bool has_on, u32 dt_on_ms,
+					     u32 *off_ms, u32 *on_ms)
+{
+	*off_ms = has_off ? dt_off_ms : T6050_COLD_PWREN_OFF_DEFAULT_MS;
+	/* Always enforce PCIe CEM r5.0 Tpvperl (100 ms) after power-on. */
+	*on_ms = has_on ? max_t(u32, dt_on_ms, PCIE_T_PVPERL_MS)
+			: T6050_COLD_PWREN_ON_DEFAULT_MS;
+}
+
+static void apple_pcie_t6050_cold_timings(struct device_node *np,
+					  u32 *off_ms, u32 *on_ms)
+{
+	u32 dt_off = 0, dt_on = 0;
+	bool has_off, has_on;
+
+	has_off = !of_property_read_u32(np, "apple,pwren-off-ms", &dt_off);
+	has_on = !of_property_read_u32(np, "apple,pwren-on-ms", &dt_on);
+	apple_pcie_t6050_resolve_timings(has_off, dt_off, has_on, dt_on,
+					 off_ms, on_ms);
+}
+
+static int apple_pcie_t6050_cold_prepare(struct apple_pcie_port *port,
+					 struct list_head *cold_ports)
 {
 	struct apple_pcie *pcie = port->pcie;
 	struct platform_device *pdev = to_platform_device(pcie->dev);
 	struct apple_pcie_port *other;
 	struct gpio_desc *pwren;
-	void __iomem *dbi;
 	char name[16];
 	u32 range[2];
-	u32 v, bus;
+	u32 v, bus, off_ms, on_ms;
 	int ret;
 
 	if (of_property_present(port->np, "bus-range")) {
@@ -3131,14 +3171,22 @@ static int apple_pcie_t6050_cold_train(struct apple_pcie_port *port)
 	list_for_each_entry(other, &pcie->ports, entry)
 		if (other->adopted_bus == bus)
 			return -EBUSY;
+	list_for_each_entry(other, cold_ports, entry)
+		if (other->cold_bus == bus)
+			return -EBUSY;
+
+	apple_pcie_t6050_cold_timings(port->np, &off_ms, &on_ms);
 
 	/*
 	 * Both lines before the first register write: a line that is not there yet (the SMC
-	 * GPIO bank probes late) defers the probe with the hardware untouched. The endpoint
-	 * is held off from here. A restart resets the SoC but not the endpoint: after one
-	 * without a shutdown that powered it off, the J716s N1 still runs its firmware, and
-	 * only a power cycle of 250 ms (what m1n1 measured for a warm N1) brings it back in
-	 * its ROM personality.
+	 * GPIO bank probes late) defers the probe with the hardware untouched. When a
+	 * discharge hold is requested (off_ms > 0), drive PWREN low immediately so the
+	 * endpoint discharges across the hold window. A restart resets the SoC but not the
+	 * endpoint: after one without a shutdown that powered it off, the J716s N1 still
+	 * runs its firmware, and only a power cycle of 250 ms (what m1n1 measured for a
+	 * warm N1) brings it back in its ROM personality. When off_ms == 0, leave PWREN
+	 * untouched here and assert it high directly after PERST# is held so a warm restart
+	 * does not momentarily dip endpoint power.
 	 */
 	if (!port->perst)
 		port->perst = devm_fwnode_gpiod_get(pcie->dev, of_fwnode_handle(port->np),
@@ -3146,10 +3194,13 @@ static int apple_pcie_t6050_cold_train(struct apple_pcie_port *port)
 	if (IS_ERR(port->perst))
 		return PTR_ERR(port->perst);
 	pwren = devm_fwnode_gpiod_get(pcie->dev, of_fwnode_handle(port->np), "pwren",
-				      GPIOD_OUT_LOW, "PWREN");
+				      off_ms ? GPIOD_OUT_LOW : GPIOD_ASIS, "PWREN");
 	if (IS_ERR(pwren))
 		return PTR_ERR(pwren);
 	port->pwren = pwren;
+	port->pwren_off_ms = off_ms;
+	port->pwren_on_ms = on_ms;
+	port->cold_bus = bus;
 
 	ret = apple_pcie_t6050_shared_phy_on(pcie);
 	if (ret)
@@ -3168,31 +3219,19 @@ static int apple_pcie_t6050_cold_train(struct apple_pcie_port *port)
 		port->intr2axi = devm_platform_ioremap_resource_byname(pdev, name);
 	if (IS_ERR(port->intr2axi))
 		return PTR_ERR(port->intr2axi);
-	ret = apple_pcie_t6050_perst(port, true);
-	if (ret)
-		return ret;
+	return apple_pcie_t6050_perst(port, true);
+}
 
-	/* The endpoint held, then powered: the boot loader leaves it off */
-	msleep(250);
-	/* From here the endpoint may be on, and a failure has to park the port */
-	port->powered = true;
-	ret = gpiod_set_value_cansleep(pwren, 1);
-	if (ret)
-		return ret;
-	msleep(150);
-
-	ret = apple_pcie_t6050_port_enable(port) ?:
-	      apple_pcie_t6050_port_configure(port) ?:
-	      apple_pcie_t6050_port_train(port);
-	if (ret)
-		return ret;
+static void apple_pcie_t6050_cold_finish_bus(struct apple_pcie_port *port)
+{
+	void __iomem *dbi = apple_pcie_t6050_dbi(port);
+	u32 v = readl(dbi + PCI_PRIMARY_BUS) & 0xff000000;
 
 	/* Primary bus 0, the port's secondary and subordinate bus, as a boot loader leaves them */
-	dbi = apple_pcie_t6050_dbi(port);
-	v = readl(dbi + PCI_PRIMARY_BUS) & 0xff000000;
-	writel(v | (bus << 8) | (bus << 16), dbi + PCI_PRIMARY_BUS);
-	dev_info(pcie->dev, "port %d: trained by Linux, the boot loader left it down\n", port->idx);
-	return 0;
+	writel(v | ((u32)port->cold_bus << 8) | ((u32)port->cold_bus << 16),
+	       dbi + PCI_PRIMARY_BUS);
+	dev_info(port->pcie->dev, "port %d: trained by Linux, the boot loader left it down\n",
+		 port->idx);
 }
 
 /*
@@ -3250,7 +3289,8 @@ static void apple_pcie_t6050_port_park(struct apple_pcie_port *port, bool link_u
  * endpoint is powered, and nothing else will stop them (the shutdown hook walks
  * pcie->ports, which no longer holds this port). Called after apple_pcie_port_teardown(),
  * which still needs the port's registers clocked. A failure before the endpoint was
- * powered left nothing running: pwren was requested low and no port register was written.
+ * powered left nothing running: pwren was requested low (or untouched when pwren_off_ms
+ * is 0) and no port register was written.
  */
 static void apple_pcie_t6050_cold_unwind(struct apple_pcie_port *port)
 {
@@ -3259,7 +3299,7 @@ static void apple_pcie_t6050_cold_unwind(struct apple_pcie_port *port)
 	if (!port->powered)
 		return;
 	link_up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
-	/* The bus numbers cold_train wrote, as the shutdown hook clears them */
+	/* The bus numbers cold_finish_bus wrote, as the shutdown hook clears them */
 	if (link_up) {
 		void __iomem *dbi = apple_pcie_t6050_dbi(port);
 
@@ -3866,31 +3906,31 @@ static void apple_pcie_parse_hib_warm_reset(struct apple_pcie *pcie,
 				 &port->hib_warm_reset);
 }
 
-static int apple_pcie_setup_port(struct apple_pcie *pcie,
-				 struct device_node *np)
+static struct apple_pcie_port *apple_pcie_alloc_port(struct apple_pcie *pcie,
+						     struct device_node *np)
 {
 	struct platform_device *platform = to_platform_device(pcie->dev);
 	struct apple_pcie_port *port;
 	struct resource *res;
 	char name[16];
-	u32 link_stat, preinit_status, stat, idx;
-	int ret, i;
+	u32 idx;
+	int ret;
 
 	port = devm_kzalloc(pcie->dev, sizeof(*port), GFP_KERNEL);
 	if (!port)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 
 	port->sid_map = devm_bitmap_zalloc(pcie->dev, pcie->hw->max_rid2sid, GFP_KERNEL);
 	if (!port->sid_map)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	port->saved_rid2sid = devm_kcalloc(pcie->dev, pcie->hw->max_rid2sid,
-					 sizeof(*port->saved_rid2sid), GFP_KERNEL);
+					   sizeof(*port->saved_rid2sid), GFP_KERNEL);
 	if (!port->saved_rid2sid)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 
 	ret = of_property_read_u32_index(np, "reg", 0, &idx);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 
 	/* Use the first reg entry to work out the port index */
 	port->idx = idx >> 11;
@@ -3963,108 +4003,27 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 			goto err_teardown;
 		}
 	}
-	if (pcie->hw->tunneled) {
-		bool preinit_ok;
 
-		/*
-		 * m1n1 owns PCIe-C cold initialization on T6020. Replaying the
-		 * port reset against that live handoff raises an asynchronous
-		 * SError. t8103 boots with ATC_PCIE off and no handoff, so
-		 * apple,pciec-kernel-init selects the in-kernel sequence on each
-		 * supported generation.
-		 */
-		ret = of_property_read_u32(pcie->dev->of_node,
-					   "apple,pciec-preinit-status",
-					   &preinit_status);
-		preinit_ok = !ret && preinit_status == 1;
-		if ((pcie->kernel_init || pcie->tunnel_cold_init) && !preinit_ok) {
-			stat = apple_pcie_port_readl(port, PORT_STATUS);
-			if (stat & PORT_STATUS_READY) {
-				dev_info(pcie->dev,
-					 "port %pOF already clocked, status %#x\n",
-					 np, stat);
-			} else {
-				ret = apple_pcie_tunnel_cold_init(port);
-				if (ret)
-					goto err_teardown;
-			}
-		} else if (!preinit_ok) {
-			dev_err(pcie->dev,
-				"PCIe-C requires a firmware handoff or apple,pciec-kernel-init\n");
-			ret = -ENODEV;
-			goto err_teardown;
-		} else {
-			ret = read_poll_timeout_atomic(apple_pcie_port_readl, stat,
-						       stat & PORT_STATUS_READY,
-						       100, 250000, false, port,
-						       PORT_STATUS);
-			if (ret < 0) {
-				dev_info(pcie->dev,
-					 "port %pOF stopped; replaying PCIe-C hardware initialization\n",
-					 np);
-				ret = apple_pcie_tunnel_reinitialize(port);
-				if (ret)
-					goto err_teardown;
-			}
-		}
-	} else if (pcie->hw->adopt_link) {
-		port->supports_clkreq = of_property_read_bool(np, "supports-clkreq");
-		ret = apple_pcie_adopt_link(port);
-		/* A port left down that names its endpoint's power line is trained here */
-		if (ret == -ENOLINK && of_property_present(np, "pwren-gpios")) {
-			ret = apple_pcie_t6050_cold_train(port);
-			if (!ret)
-				ret = apple_pcie_adopt_link(port);
-		}
-		if (ret)
-			goto err_teardown;
-		apple_pcie_dart_available(port);
-	} else {
-		if (pcie->hw->retain_clocks)
-			rmw_set(PORT_APPCLK_EN, port->base + PORT_APPCLK);
-		if (pcie->hw->retain_clocks &&
-		    !(apple_pcie_port_readl(port, PORT_STATUS) & PORT_STATUS_READY)) {
-			ret = dev_err_probe(pcie->dev, -ENODEV,
-					    "port %pOF requires bootloader initialization\n",
-					    np);
-			goto err_teardown;
-		}
-		/* U-Boot may already have brought up a conventional root port. */
-		link_stat = apple_pcie_port_readl(port, PORT_LINKSTS);
-		if (!(link_stat & PORT_LINKSTS_UP)) {
-			if (port->managed) {
-				ret = apple_pcie_radio_check_cold(port);
-				if (ret)
-					goto err_teardown;
-			}
-			ret = apple_pcie_get_port_gpios(pcie, port, np,
-							GPIOD_OUT_HIGH);
-			if (ret)
-				goto err_teardown;
-			ret = apple_pcie_setup_link(pcie, port, np);
-			if (ret)
-				goto err_teardown;
-		} else {
-			ret = apple_pcie_get_port_gpios(pcie, port, np,
-							GPIOD_ASIS);
-			if (ret)
-				goto err_teardown;
-		}
-		if (apple_pcie_s2r_reinit(pcie)) {
-			apple_pcie_parse_commit_pwren(port, np);
-			if (pcie->hw->pipe_rst)
-				apple_pcie_parse_hib_warm_reset(pcie, port, np);
-			/* Before the training below, whose retries reset the root port */
-			if (pcie->hw->s2r_rc_setup)
-				apple_pcie_s2r_keep_rc_setup(port);
-		}
-	}
+	return port;
+
+err_teardown:
+	apple_pcie_port_teardown(port);
+	return ERR_PTR(ret);
+}
+
+static int apple_pcie_finish_port(struct apple_pcie *pcie,
+				  struct apple_pcie_port *port,
+				  bool wait_link)
+{
+	struct device_node *np = port->np;
+	u32 link_stat;
+	int ret, i;
 
 	apple_pcie_port_enable_cg(pcie, port);
 
 	ret = apple_pcie_port_setup_irq(port);
 	if (ret)
-		goto err_teardown;
+		return ret;
 
 	if (port->managed || pcie->hw->adopt_link)
 		goto rid2sid_ready;
@@ -4081,21 +4040,23 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 	port->sid_map_sz = i;
 rid2sid_ready:
 	list_add_tail(&port->entry, &pcie->ports);
-	init_completion(&pcie->event);
+	if (wait_link)
+		init_completion(&pcie->event);
 
 	ret = apple_pcie_port_register_irqs(port);
 	if (ret)
-		goto err_teardown;
+		return ret;
+
+	if (!wait_link)
+		return 0;
 
 	link_stat = apple_pcie_port_readl(port, PORT_LINKSTS);
 	if (!(link_stat & PORT_LINKSTS_UP)) {
 		unsigned long timeout, left = 0;
 		int attempt, attempts = 1;
 
-		if (pcie->hw->adopt_link) {
-			ret = -ENOLINK;
-			goto err_teardown;
-		}
+		if (pcie->hw->adopt_link)
+			return -ENOLINK;
 		if (pcie->hw->tunneled) {
 			if (pcie->kernel_init) {
 				apple_pcie_tunnel_apply_tunable(port->base,
@@ -4108,7 +4069,7 @@ rid2sid_ready:
 			}
 			ret = apple_pcie_tunnel_release_reset(port);
 			if (ret)
-				goto err_teardown;
+				return ret;
 		}
 
 		/*
@@ -4155,10 +4116,8 @@ rid2sid_ready:
 		if (left)
 			dev_dbg(pcie->dev, "%pOF link up after %ldms\n", np,
 				 (timeout - left) * 1000 / HZ);
-		else if (port->managed) {
-			ret = -ETIMEDOUT;
-			goto err_teardown;
-		}
+		else if (port->managed)
+			return -ETIMEDOUT;
 	}
 	if (pcie->hw->tunneled &&
 	    (apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP))
@@ -4172,10 +4131,485 @@ rid2sid_ready:
 			pcie->piodma_supplier ? "waits for the bootstrap" : "blocked");
 
 	return 0;
+}
+
+static int apple_pcie_setup_port(struct apple_pcie *pcie,
+				 struct device_node *np)
+{
+	struct apple_pcie_port *port;
+	u32 link_stat, preinit_status, stat;
+	int ret;
+
+	port = apple_pcie_alloc_port(pcie, np);
+	if (IS_ERR(port))
+		return PTR_ERR(port);
+
+	if (pcie->hw->tunneled) {
+		bool preinit_ok;
+
+		/*
+		 * m1n1 owns PCIe-C cold initialization on T6020. Replaying the
+		 * port reset against that live handoff raises an asynchronous
+		 * SError. t8103 boots with ATC_PCIE off and no handoff, so
+		 * apple,pciec-kernel-init selects the in-kernel sequence on each
+		 * supported generation.
+		 */
+		ret = of_property_read_u32(pcie->dev->of_node,
+					   "apple,pciec-preinit-status",
+					   &preinit_status);
+		preinit_ok = !ret && preinit_status == 1;
+		if ((pcie->kernel_init || pcie->tunnel_cold_init) && !preinit_ok) {
+			stat = apple_pcie_port_readl(port, PORT_STATUS);
+			if (stat & PORT_STATUS_READY) {
+				dev_info(pcie->dev,
+					 "port %pOF already clocked, status %#x\n",
+					 np, stat);
+			} else {
+				ret = apple_pcie_tunnel_cold_init(port);
+				if (ret)
+					goto err_teardown;
+			}
+		} else if (!preinit_ok) {
+			dev_err(pcie->dev,
+				"PCIe-C requires a firmware handoff or apple,pciec-kernel-init\n");
+			ret = -ENODEV;
+			goto err_teardown;
+		} else {
+			ret = read_poll_timeout_atomic(apple_pcie_port_readl, stat,
+						       stat & PORT_STATUS_READY,
+						       100, 250000, false, port,
+						       PORT_STATUS);
+			if (ret < 0) {
+				dev_info(pcie->dev,
+					 "port %pOF stopped; replaying PCIe-C hardware initialization\n",
+					 np);
+				ret = apple_pcie_tunnel_reinitialize(port);
+				if (ret)
+					goto err_teardown;
+			}
+		}
+	} else {
+		if (pcie->hw->retain_clocks)
+			rmw_set(PORT_APPCLK_EN, port->base + PORT_APPCLK);
+		if (pcie->hw->retain_clocks &&
+		    !(apple_pcie_port_readl(port, PORT_STATUS) & PORT_STATUS_READY)) {
+			ret = dev_err_probe(pcie->dev, -ENODEV,
+					    "port %pOF requires bootloader initialization\n",
+					    np);
+			goto err_teardown;
+		}
+		/* U-Boot may already have brought up a conventional root port. */
+		link_stat = apple_pcie_port_readl(port, PORT_LINKSTS);
+		if (!(link_stat & PORT_LINKSTS_UP)) {
+			if (port->managed) {
+				ret = apple_pcie_radio_check_cold(port);
+				if (ret)
+					goto err_teardown;
+			}
+			ret = apple_pcie_get_port_gpios(pcie, port, np,
+							GPIOD_OUT_HIGH);
+			if (ret)
+				goto err_teardown;
+			ret = apple_pcie_setup_link(pcie, port, np);
+			if (ret)
+				goto err_teardown;
+		} else {
+			ret = apple_pcie_get_port_gpios(pcie, port, np,
+							GPIOD_ASIS);
+			if (ret)
+				goto err_teardown;
+		}
+		if (apple_pcie_s2r_reinit(pcie)) {
+			apple_pcie_parse_commit_pwren(port, np);
+			if (pcie->hw->pipe_rst)
+				apple_pcie_parse_hib_warm_reset(pcie, port, np);
+			/* Before the training below, whose retries reset the root port */
+			if (pcie->hw->s2r_rc_setup)
+				apple_pcie_s2r_keep_rc_setup(port);
+		}
+	}
+
+	ret = apple_pcie_finish_port(pcie, port, true);
+	if (ret)
+		goto err_teardown;
+
+	return 0;
 
 err_teardown:
 	apple_pcie_port_teardown(port);
 	apple_pcie_t6050_cold_unwind(port);
+	return ret;
+}
+
+/*
+ * Adopted T6050 ports with phased cold training: already-trained ports adopt
+ * immediately, while down ports that name pwren-gpios overlap their power-off,
+ * Tpvperl power-on, link training, and post-training settle waits so multi-port
+ * cold bring-up pays each wait once instead of once per port.
+ */
+static void apple_pcie_init_adopt_phased(struct apple_pcie *pcie)
+{
+	struct device *dev = pcie->dev;
+	struct apple_pcie_port *port, *tmp;
+	LIST_HEAD(cold_ports);
+	u32 max_off_ms = 0, max_on_ms = 0;
+	unsigned long deadline;
+	int ret;
+
+	for_each_available_child_of_node_scoped(dev->of_node, of_port) {
+		port = apple_pcie_alloc_port(pcie, of_port);
+		if (IS_ERR(port)) {
+			dev_err(dev, "Port %pOF setup fail: %ld\n", of_port, PTR_ERR(port));
+			continue;
+		}
+		port->supports_clkreq = of_property_read_bool(of_port, "supports-clkreq");
+		ret = apple_pcie_adopt_link(port);
+		if (!ret) {
+			apple_pcie_dart_available(port);
+			ret = apple_pcie_finish_port(pcie, port, true);
+			if (ret) {
+				dev_err(dev, "Port %pOF setup fail: %d\n", of_port, ret);
+				apple_pcie_port_teardown(port);
+			}
+			continue;
+		}
+		if (ret == -ENOLINK && of_property_present(of_port, "pwren-gpios")) {
+			ret = apple_pcie_t6050_cold_prepare(port, &cold_ports);
+			if (!ret) {
+				max_off_ms = max(max_off_ms, port->pwren_off_ms);
+				list_add_tail(&port->entry, &cold_ports);
+				continue;
+			}
+		}
+		dev_err(dev, "Port %pOF setup fail: %d\n", of_port, ret);
+		apple_pcie_port_teardown(port);
+		apple_pcie_t6050_cold_unwind(port);
+	}
+
+	if (list_empty(&cold_ports))
+		return;
+
+	if (max_off_ms)
+		msleep(max_off_ms);
+
+	list_for_each_entry_safe(port, tmp, &cold_ports, entry) {
+		/* From here the endpoint may be on, and a failure has to park the port */
+		port->powered = true;
+		ret = gpiod_direction_output(port->pwren, 1);
+		if (ret) {
+			dev_err(dev, "Port %pOF setup fail: %d\n", port->np, ret);
+			apple_pcie_port_teardown(port);
+			apple_pcie_t6050_cold_unwind(port);
+			continue;
+		}
+		max_on_ms = max(max_on_ms, port->pwren_on_ms);
+	}
+
+	if (list_empty(&cold_ports))
+		return;
+
+	if (max_on_ms)
+		msleep(max_on_ms);
+
+	list_for_each_entry_safe(port, tmp, &cold_ports, entry) {
+		ret = apple_pcie_t6050_port_enable(port) ?:
+		      apple_pcie_t6050_port_configure(port) ?:
+		      apple_pcie_t6050_port_link_start(port);
+		if (ret) {
+			dev_err(dev, "Port %pOF setup fail: %d\n", port->np, ret);
+			apple_pcie_port_teardown(port);
+			apple_pcie_t6050_cold_unwind(port);
+		}
+	}
+
+	if (list_empty(&cold_ports))
+		return;
+
+	/* Up to 1 s: what m1n1 allows the J716s N1 after its power-up */
+	deadline = jiffies + msecs_to_jiffies(1000);
+	for (;;) {
+		bool pending = false;
+
+		list_for_each_entry(port, &cold_ports, entry) {
+			if (port->cold_link_up)
+				continue;
+			if (readl(port->base + PORT_LINKSTS) & PORT_LINKSTS_UP) {
+				port->cold_link_up = true;
+				port->cold_link_at = jiffies;
+			} else {
+				pending = true;
+			}
+		}
+		if (!pending || time_after_eq(jiffies, deadline))
+			break;
+		usleep_range(200, 500);
+	}
+
+	list_for_each_entry_safe(port, tmp, &cold_ports, entry) {
+		if (!port->cold_link_up &&
+		    (readl(port->base + PORT_LINKSTS) & PORT_LINKSTS_UP)) {
+			port->cold_link_up = true;
+			port->cold_link_at = jiffies;
+		}
+		if (!port->cold_link_up) {
+			dev_err(dev, "port %d: %#x = %#x, waiting for %#x/%#x\n",
+				port->idx, PORT_LINKSTS,
+				readl(port->base + PORT_LINKSTS),
+				(u32)PORT_LINKSTS_UP, (u32)PORT_LINKSTS_UP);
+			dev_err(dev, "Port %pOF setup fail: %d\n", port->np, -ETIMEDOUT);
+			apple_pcie_port_teardown(port);
+			apple_pcie_t6050_cold_unwind(port);
+		}
+	}
+
+	list_for_each_entry_safe(port, tmp, &cold_ports, entry) {
+		/* Wait at least 100 ms after the link trains (PCIe r5.0, 6.6.1) */
+		unsigned long ready_at = port->cold_link_at +
+					 msecs_to_jiffies(PCIE_RESET_CONFIG_WAIT_MS) + 1;
+
+		if (time_before(jiffies, ready_at))
+			msleep(jiffies_to_msecs(ready_at - jiffies) + 1);
+		apple_pcie_t6050_cold_finish_bus(port);
+		list_del_init(&port->entry);
+		ret = apple_pcie_adopt_link(port);
+		if (!ret) {
+			apple_pcie_dart_available(port);
+			ret = apple_pcie_finish_port(pcie, port, true);
+		}
+		if (ret) {
+			dev_err(dev, "Port %pOF setup fail: %d\n", port->np, ret);
+			apple_pcie_port_teardown(port);
+			apple_pcie_t6050_cold_unwind(port);
+		}
+	}
+}
+
+/*
+ * Multi-port conventional boot bring-up in phases: overlaps Tpvperl (100 ms),
+ * post-PERST# settle (100 ms, PCIe r5.0 6.6.1), initial link training, and the
+ * post-training config wait across cold ports while keeping each port's
+ * hardware sequence identical to apple_pcie_setup_link().
+ */
+static int apple_pcie_init_conv_phased(struct apple_pcie *pcie)
+{
+	struct device *dev = pcie->dev;
+	struct apple_pcie_port *port, *tmp;
+	LIST_HEAD(cold_ports);
+	bool any_pwren = false;
+	bool any_link_up = false;
+	unsigned long deadline, timeout, last_link_at = 0;
+	u32 stat;
+	int ret = 0;
+
+	init_completion(&pcie->event);
+
+	for_each_available_child_of_node_scoped(dev->of_node, of_port) {
+		u32 link_stat;
+
+		port = apple_pcie_alloc_port(pcie, of_port);
+		if (IS_ERR(port)) {
+			ret = PTR_ERR(port);
+			dev_err(dev, "Port %pOF setup fail: %d\n", of_port, ret);
+			goto err_cold;
+		}
+		link_stat = apple_pcie_port_readl(port, PORT_LINKSTS);
+		if (link_stat & PORT_LINKSTS_UP) {
+			ret = apple_pcie_get_port_gpios(pcie, port, of_port, GPIOD_ASIS);
+			if (ret)
+				goto err_port;
+			if (apple_pcie_s2r_reinit(pcie)) {
+				apple_pcie_parse_commit_pwren(port, of_port);
+				if (pcie->hw->s2r_rc_setup)
+					apple_pcie_s2r_keep_rc_setup(port);
+			}
+			ret = apple_pcie_finish_port(pcie, port, false);
+			if (ret)
+				goto err_port;
+			continue;
+		}
+
+		if (port->managed) {
+			ret = apple_pcie_radio_check_cold(port);
+			if (ret)
+				goto err_port;
+		}
+		ret = apple_pcie_get_port_gpios(pcie, port, of_port, GPIOD_OUT_HIGH);
+		if (ret)
+			goto err_port;
+		if (!port->perst_gpio) {
+			ret = -ENOENT;
+			goto err_port;
+		}
+		rmw_set(PORT_APPCLK_EN, port->base + PORT_APPCLK);
+		ret = gpiod_direction_output(port->perst_gpio, 1);
+		if (ret)
+			goto err_port;
+		for (u32 idx = 0; idx < port->num_aux_resets; idx++) {
+			ret = gpiod_direction_output(port->aux_reset_gpios[idx], 1);
+			if (ret)
+				goto err_port;
+		}
+		if (port->pwren_gpio) {
+			ret = gpiod_set_value_cansleep(port->pwren_gpio, 1);
+			if (ret)
+				goto err_port;
+			any_pwren = true;
+		}
+		ret = apple_pcie_setup_refclk(pcie, port);
+		if (ret < 0)
+			goto err_port;
+
+		list_add_tail(&port->entry, &cold_ports);
+		continue;
+
+err_port:
+		dev_err(dev, "Port %pOF setup fail: %d\n", of_port, ret);
+		apple_pcie_port_teardown(port);
+		goto err_cold;
+	}
+
+	if (list_empty(&cold_ports))
+		return 0;
+
+	/* Minimal Tpvperl is 100 ms when powering up, Tperst-clk 100 us otherwise */
+	if (any_pwren)
+		msleep(pcie->hw->pwren_on_ms ?: 100);
+	else
+		usleep_range(100, 200);
+
+	list_for_each_entry(port, &cold_ports, entry) {
+		rmw_set(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
+		ret = gpiod_set_value_cansleep(port->perst_gpio, 0);
+		if (ret) {
+			dev_err(dev, "Port %pOF setup fail: %d\n", port->np, ret);
+			goto err_cold;
+		}
+		for (u32 idx = 0; idx < port->num_aux_resets; idx++) {
+			ret = gpiod_set_value_cansleep(port->aux_reset_gpios[idx], 0);
+			if (ret) {
+				dev_err(dev, "Port %pOF setup fail: %d\n", port->np, ret);
+				goto err_cold;
+			}
+		}
+	}
+
+	/* Wait for 100 ms after PERST# deassertion (PCIe r5.0, 6.6.1) */
+	msleep(100);
+
+	list_for_each_entry_safe(port, tmp, &cold_ports, entry) {
+		ret = readl_relaxed_poll_timeout(port->base + PORT_STATUS, stat,
+						 stat & PORT_STATUS_READY, 100, 250000);
+		if (ret < 0) {
+			dev_err(dev, "port %pOF ready wait timeout\n", port->np);
+			dev_err(dev, "Port %pOF setup fail: %d\n", port->np, ret);
+			goto err_cold;
+		}
+		if (apple_pcie_s2r_reinit(pcie)) {
+			apple_pcie_parse_commit_pwren(port, port->np);
+			if (pcie->hw->s2r_rc_setup)
+				apple_pcie_s2r_keep_rc_setup(port);
+		}
+		list_del_init(&port->entry);
+		ret = apple_pcie_finish_port(pcie, port, false);
+		if (ret) {
+			dev_err(dev, "Port %pOF setup fail: %d\n", port->np, ret);
+			apple_pcie_port_teardown(port);
+			goto err_cold;
+		}
+		port->cold_boot = true;
+		port->cold_link_up = false;
+		apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+	}
+
+	timeout = msecs_to_jiffies(link_up_timeout);
+	deadline = jiffies + timeout;
+	for (;;) {
+		bool pending = false;
+
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (!port->cold_boot || port->cold_link_up)
+				continue;
+			if (apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP) {
+				port->cold_link_up = true;
+				last_link_at = jiffies;
+				any_link_up = true;
+			} else {
+				pending = true;
+			}
+		}
+		if (!pending || time_after_eq(jiffies, deadline))
+			break;
+		usleep_range(500, 1000);
+	}
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (!port->cold_boot)
+			continue;
+		port->cold_boot = false;
+		if (!port->cold_link_up &&
+		    (apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP)) {
+			port->cold_link_up = true;
+			last_link_at = jiffies;
+			any_link_up = true;
+		}
+		if (port->cold_link_up)
+			continue;
+
+		for (int attempt = 0; port->perst && attempt < LINK_RESET_RETRIES; attempt++) {
+			unsigned long retry_deadline;
+
+			dev_info(dev,
+				 "%pOF link down after %dms (LTSSM %#x), resetting the endpoint\n",
+				 port->np, link_up_timeout, apple_pcie_port_ltssm(pcie, port));
+			ret = apple_pcie_port_reset_endpoint(pcie, port);
+			if (ret) {
+				dev_warn(dev, "%pOF endpoint reset failed: %d\n",
+					 port->np, ret);
+				break;
+			}
+			apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+			/* Poll this port's own status; pcie->event is shared across ports. */
+			retry_deadline = jiffies + timeout;
+			for (;;) {
+				if (apple_pcie_port_readl(port, PORT_LINKSTS) &
+				    PORT_LINKSTS_UP) {
+					port->cold_link_up = true;
+					last_link_at = jiffies;
+					any_link_up = true;
+					break;
+				}
+				if (time_after_eq(jiffies, retry_deadline))
+					break;
+				usleep_range(500, 1000);
+			}
+			if (port->cold_link_up)
+				break;
+		}
+		if (!port->cold_link_up) {
+			dev_warn(dev, "%pOF link didn't come up (LTSSM %#x)\n",
+				 port->np, apple_pcie_port_ltssm(pcie, port));
+			if (port->managed) {
+				dev_err(dev, "Port %pOF setup fail: %d\n",
+					port->np, -ETIMEDOUT);
+				return -ETIMEDOUT;
+			}
+		}
+	}
+
+	if (any_link_up) {
+		/* Wait at least 100 ms after links train before scanning (PCIe r5.0, 6.6.1) */
+		unsigned long ready_at = last_link_at +
+					 msecs_to_jiffies(PCIE_RESET_CONFIG_WAIT_MS) + 1;
+
+		if (time_before(jiffies, ready_at))
+			msleep(jiffies_to_msecs(ready_at - jiffies) + 1);
+	}
+
+	return 0;
+
+err_cold:
+	list_for_each_entry_safe(port, tmp, &cold_ports, entry)
+		apple_pcie_port_teardown(port);
 	return ret;
 }
 
@@ -4930,17 +5364,25 @@ static int apple_pcie_init(struct pci_config_window *cfg)
 	pcie->cfg = cfg;
 	pcie->t8122_native = of_device_is_compatible(dev->of_node, "apple,t8122-pcie");
 
-	for_each_available_child_of_node_scoped(dev->of_node, of_port) {
-		ret = apple_pcie_setup_port(pcie, of_port);
-		if (ret) {
-			dev_err(dev, "Port %pOF setup fail: %d\n", of_port, ret);
-			/* Adopted ports are independent: one refused leaves the others. */
-			if (!pcie->hw->adopt_link)
+	if (pcie->hw->adopt_link) {
+		apple_pcie_init_adopt_phased(pcie);
+		if (list_empty(&pcie->ports))
+			return -ENODEV;
+	} else if (!pcie->hw->tunneled && !pcie->hw->pwren_off_ms &&
+		   !pcie->hw->pipe_rst && !pcie->hw->retain_clocks &&
+		   of_get_available_child_count(dev->of_node) > 1) {
+		ret = apple_pcie_init_conv_phased(pcie);
+		if (ret)
+			return ret;
+	} else {
+		for_each_available_child_of_node_scoped(dev->of_node, of_port) {
+			ret = apple_pcie_setup_port(pcie, of_port);
+			if (ret) {
+				dev_err(dev, "Port %pOF setup fail: %d\n", of_port, ret);
 				return ret;
+			}
 		}
 	}
-	if (pcie->hw->adopt_link && list_empty(&pcie->ports))
-		return -ENODEV;
 
 	/* The bus scan follows this callback. */
 	apple_pcie_tunnel_wait_ready(pcie);
@@ -6913,7 +7355,7 @@ static int apple_pcie_t6050_cold_up(struct apple_pcie_port *port, u32 *status)
 	 * abandoned): the setup is then not started, and the caller parks the port again.
 	 */
 	mutex_unlock(&pcie->lock);
-	msleep(150);
+	msleep(port->pwren_on_ms ?: T6050_COLD_PWREN_ON_DEFAULT_MS);
 	mutex_lock(&pcie->lock);
 	if (READ_ONCE(pcie->t6050_down) || pcie->t6050_lost ||
 	    !(readl(pcie->base + CORE_RC_CTL) & CORE_RC_CTL_RUN) ||
