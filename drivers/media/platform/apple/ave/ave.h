@@ -176,6 +176,9 @@ enum ave_opcode {
 #define V4L2_CID_APPLE_AVE_BASE (V4L2_CTRL_CLASS_CODEC | 0x1200)
 #define V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED (V4L2_CID_APPLE_AVE_BASE + 0)
 
+/* H.264 stays within 4096x4096 on Apple AVE hardware. */
+#define AVE_H264_MAX_DIM 4096
+
 /* The firmware build whose command layouts the driver generates */
 #define AVE_FW_TEXT_CRC_9003_78_0 0x69c54454
 /* The M4 Pro (T6040) build of the same 25G83 firmware. */
@@ -418,6 +421,8 @@ struct ave_variant {
 	bool boot_qualified;
 	/* 6070 Config carries a 64 KiB shared area (T6022). */
 	bool config_shared;
+	/* HEVC Main/Main10 supports up to 8192x4352 (Level 6.2). */
+	bool hevc_8k;
 };
 
 /* Start surfaces of an MCTF session, aliases included */
@@ -918,6 +923,11 @@ struct ave_vb2_mem *ave_vb2_get_plane(struct vb2_buffer *vb,
 				      unsigned int plane);
 struct ave_vb2_mem *ave_vb2_get(struct vb2_buffer *vb);
 void ave_vb2_put(void *buf_priv);
+
+static inline bool ave_hevc_8k_supported(const struct ave_dev *ave)
+{
+	return ave && ave->variant && ave->variant->hevc_8k;
+}
 
 /* ave-sess.c */
 u32 ave_cq_initial_qp(u32 quality);
