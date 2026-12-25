@@ -52,17 +52,6 @@ struct apple_crtc {
 
 #define to_apple_crtc(x) container_of(x, struct apple_crtc, base)
 
-/*
- * The pmgr-misc fabric hold (linux/soc/apple/pmgr-misc.h, 010-soc). Declared
- * here until that header is in this tree; apple_drv.c resolves both with
- * symbol_get() and behaves as their !CONFIG_APPLE_PMGR_MISC stubs without a
- * provider.
- */
-#ifndef __LINUX_SOC_APPLE_PMGR_MISC_H
-int apple_pmgr_fabric_hold(void);
-void apple_pmgr_fabric_release(void);
-#endif
-
 struct apple_encoder {
 	struct drm_encoder base;
 };

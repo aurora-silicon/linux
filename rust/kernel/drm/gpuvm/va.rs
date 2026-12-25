@@ -102,8 +102,11 @@ impl<T: DriverGpuVm> GpuVa<T> {
         unsafe { (*self.as_raw()).gem.offset }
     }
 
-    /// Returns the GpuVa flags of this mapping.
+    /// Returns the [`GpuVaFlags`] of this mapping.
+    #[inline]
     pub fn flags(&self) -> GpuVaFlags {
+        // SAFETY: By the type invariants, `self.as_raw()` points to a valid `drm_gpuva`, and all
+        // mutations of `flags` are serialized with borrows of `Self` by the VM lock.
         GpuVaFlags(unsafe { (*self.as_raw()).flags })
     }
 
@@ -115,8 +118,7 @@ impl<T: DriverGpuVm> GpuVa<T> {
         unsafe { <T::Object as IntoGEMObject>::from_raw((*self.as_raw()).gem.obj) }
     }
 
-    /// HACK: added for the asahi downstream driver. Driver metadata retained independently of
-    /// the resident page tables.
+    /// Returns the driver metadata associated with this [`GpuVa`].
     #[inline]
     pub fn data(&self) -> &T::VaData {
         &self.data

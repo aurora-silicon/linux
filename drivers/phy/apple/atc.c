@@ -11159,7 +11159,33 @@ static struct platform_driver atcphy_driver = {
 	.probe = atcphy_probe,
 	.shutdown = atcphy_shutdown,
 };
-module_platform_driver(atcphy_driver);
+
+static const struct apple_atc_dp_ops atcphy_dp_ops = {
+	.tunnel_open = apple_atc_dp_tunnel_open,
+	.tunnel_rate = apple_atc_dp_tunnel_rate,
+	.tunnel_rate_source = apple_atc_dp_tunnel_rate_source,
+};
+
+static int __init atcphy_init(void)
+{
+	int ret;
+
+	ret = apple_atc_dp_register_ops(&atcphy_dp_ops);
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&atcphy_driver);
+	if (ret)
+		apple_atc_dp_unregister_ops(&atcphy_dp_ops);
+	return ret;
+}
+module_init(atcphy_init);
+
+static void __exit atcphy_exit(void)
+{
+	apple_atc_dp_unregister_ops(&atcphy_dp_ops);
+	platform_driver_unregister(&atcphy_driver);
+}
+module_exit(atcphy_exit);
 
 MODULE_AUTHOR("Sven Peter <sven@kernel.org>");
 MODULE_DESCRIPTION("Apple Type-C PHY driver");
