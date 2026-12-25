@@ -302,7 +302,7 @@ make_sample_from_array(const int *forces, size_t n)
 	size_t i;
 
 	for (i = 0; i < n; i++)
-		magicmouse_force_sample_add(&s, forces[i]);
+		magicmouse_force_sample_add(&s, i, forces[i]);
 
 	return s;
 }
@@ -317,10 +317,10 @@ static void test_force_filter_and_tap_rejection(struct kunit *test)
 
 	/* Negative pressure drifts clamp to zero and track top two contacts cleanly. */
 	memset(&s, 0, sizeof(s));
-	magicmouse_force_sample_add(&s, -40);
-	magicmouse_force_sample_add(&s, 60);
-	magicmouse_force_sample_add(&s, 110);
-	magicmouse_force_sample_add(&s, 110);
+	magicmouse_force_sample_add(&s, 0, -40);
+	magicmouse_force_sample_add(&s, 1, 60);
+	magicmouse_force_sample_add(&s, 2, 110);
+	magicmouse_force_sample_add(&s, 3, 110);
 	KUNIT_EXPECT_EQ(test, s.active_fingers, 4);
 	KUNIT_EXPECT_EQ(test, s.max_pressure, 110U);
 	KUNIT_EXPECT_EQ(test, s.second_pressure, 110U);
@@ -495,7 +495,7 @@ static void check_palm_flicker(struct kunit *test, u32 first, u32 second, bool d
 
 	/* The first finger is excluded for one report. */
 	if (second)
-		magicmouse_force_sample_add(&s, second);
+		magicmouse_force_sample_add(&s, 1, second);
 	KUNIT_ASSERT_EQ(test, magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
 			MAGICMOUSE_CLICK_NONE);
 	KUNIT_EXPECT_TRUE(test, st.deferred_release);
@@ -503,7 +503,7 @@ static void check_palm_flicker(struct kunit *test, u32 first, u32 second, bool d
 	KUNIT_EXPECT_EQ(test, st.filt_top2, first + second);
 
 	s.palm_pending = false;
-	magicmouse_force_sample_add(&s, first);
+	magicmouse_force_sample_add(&s, 0, first);
 	KUNIT_EXPECT_EQ(test, magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
 			MAGICMOUSE_CLICK_NONE);
 	KUNIT_EXPECT_TRUE(test, st.button_down);
@@ -533,7 +533,7 @@ static void test_force_palm_confirmation(struct kunit *test)
 
 	/* The palm is confirmed. Only a light neighbouring finger contributes. */
 	s.palm_pending = false;
-	magicmouse_force_sample_add(&s, 50);
+	magicmouse_force_sample_add(&s, 1, 50);
 	KUNIT_EXPECT_EQ(test, magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
 			MAGICMOUSE_CLICK_RELEASE);
 	KUNIT_EXPECT_FALSE(test, st.button_down);
@@ -801,7 +801,8 @@ motion_click_step(struct magicmouse_haptic_motion *motion,
 	unsigned int i;
 
 	for (i = 0; i < count; i++)
-		magicmouse_force_sample_add(&sample, contacts[i].pressure);
+		magicmouse_force_sample_add(&sample, contacts[i].slot,
+					    contacts[i].pressure);
 
 	/* 100 units/mm, 10 ms per frame. */
 	magicmouse_haptic_update_motion(motion, contacts, count, 100, 100,

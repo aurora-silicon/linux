@@ -84,6 +84,16 @@ pub(crate) const PAGES_PER_BLOCK: usize = 4;
 /// Size of a buffer block.
 pub(crate) const BLOCK_SIZE: usize = PAGE_SIZE * PAGES_PER_BLOCK;
 
+/// The most blocks that a block list of `records` records can hold.
+///
+/// The firmware reads the list as a ring: its read index returns to 0 after the last record, and
+/// it takes blocks until that index equals `BlockControl::wptr`. If every record were in use,
+/// `wptr` would be `records`, which the index never reaches. The firmware would then keep adding
+/// blocks to the page list, past its end, until it faults. So one record always stays unused.
+const fn max_listed_blocks(records: usize) -> usize {
+    records - 1
+}
+
 /// Metadata about the tiling configuration for a scene. This is computed in the `render` module.
 /// based on dimensions, tile size, and other info.
 pub(crate) struct TileInfo {
@@ -702,7 +712,8 @@ impl Buffer::ver {
         let max_size: usize = 862_322_688; // bytes
         let max_size_nomemless = max_size / 3;
 
-        let max_blocks = max_size / BLOCK_SIZE;
+        let block_records = max_size / BLOCK_SIZE;
+        let max_blocks = max_listed_blocks(block_records);
         let max_blocks_nomemless = max_size_nomemless / BLOCK_SIZE;
         let max_pages = max_blocks * PAGES_PER_BLOCK;
         let max_pages_nomemless = max_blocks_nomemless * PAGES_PER_BLOCK;
@@ -734,7 +745,7 @@ impl Buffer::ver {
             };
             (
                 lists.array_empty_tagged(max_pages, b"PLST")?,
-                lists.array_empty_tagged(max_blocks * 2, b"BLST")?,
+                lists.array_empty_tagged(block_records * 2, b"BLST")?,
             )
         };
         let block_ctl = alloc.shared.new_default::<buffer::BlockControl>()?;
@@ -773,7 +784,7 @@ impl Buffer::ver {
                     page_list: inner.page_list.gpu_pointer(),
                     page_list_size: (4 * max_pages).try_into()?,
                     page_count: AtomicU32::new(0),
-                    max_blocks: max_blocks.try_into()?,
+                    max_blocks: block_records.try_into()?,
                     block_count: AtomicU32::new(0),
                     unk_38: 0x0,
                     block_list: inner.block_list.gpu_pointer(),
@@ -1258,7 +1269,7 @@ impl Clone for BufferManager::ver {
 
 #[kunit_tests(asahi_buffer_counter)]
 mod tests {
-    use super::increment_counter_raw;
+    use super::{increment_counter_raw, max_listed_blocks};
     use core::sync::atomic::{AtomicU32, Ordering};
     use kernel::new_spinlock;
     use kernel::prelude::*;
@@ -1294,5 +1305,27 @@ mod tests {
         increment_counter_raw(&count, 2);
         assert_eq!(count.load(Ordering::Relaxed), 12);
         Ok(())
+    }
+
+    /// Blocks a ring reader takes from `read` up to `wptr`, or `None` if it never gets there.
+    fn blocks_taken(records: usize, mut read: usize, wptr: usize) -> Option<usize> {
+        for taken in 0..=records {
+            if read == wptr {
+                return Some(taken);
+            }
+            read = (read + 1) % records;
+        }
+        None
+    }
+
+    #[test]
+    fn full_block_list_has_an_end() {
+        for records in [2, 64, 6579] {
+            let max = max_listed_blocks(records);
+            assert_eq!(blocks_taken(records, 0, max), Some(max));
+            assert_eq!(blocks_taken(records, max - 1, max), Some(1));
+            // One more block and the reader goes round for ever.
+            assert_eq!(blocks_taken(records, max, max + 1), None);
+        }
     }
 }

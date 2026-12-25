@@ -113,7 +113,7 @@ pub(crate) const CHIP_F_ADT_OPPS: u32 = 1 << 26;
 pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
 /// Allow depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
-/// Renders participate in cross-queue firmware waits (`T6041` and M5).
+/// Renders participate in cross-queue firmware waits (`T6040`, `T6041`, and M5).
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
 pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
@@ -191,7 +191,8 @@ impl SleepSram {
 pub(crate) enum SleepStop {
     /// Stop firmware atomically at sleep commit (G16G / G17P).
     Commit,
-    /// Stop firmware during `.prepare()` before display sleep (G15S / T6030).
+    /// Stop firmware during `.prepare()` before display sleep (G15S / T6030). A sleep refused
+    /// after that leaves the firmware stopped: only a real wake restarts it.
     Prepare,
 }
 
@@ -1446,12 +1447,12 @@ static J873_POLICY_WORDS: &[(usize, u32)] = &[
     (0x6520, 1), (0x6c6c, 0x4336_6667), (0x6cac, 0x44e5_c000), (0x6cec, 0x42f0_0000),
 ];
 
-/// J873 G18G Common26 Region-C overrides: idle policy 0 (managed via DevCtl), ADT tunables,
-/// detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
+/// J873 G18G Common26 Region-C overrides: ADT power/standby tunables (keeping the Common26
+/// idle power-off default 1 at +0x30 so firmware does not re-disable idle power-off on cold
+/// wakes), detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
 /// (1000 at +0x9a4, ~3.0 s vs default 250 / ~758 ms) so legitimate long compute dispatches
 /// complete while real hangs still trip the host 2 s watchdog and firmware mode-2 recovery.
-static J873_REGION_C_WORDS: [(usize, u32); 9] = [
-    (0x0030, 0),
+static J873_REGION_C_WORDS: [(usize, u32); 8] = [
     (0x0088, 0x8f16),
     (0x008c, 1300),
     (0x0090, 1300),
@@ -1718,6 +1719,23 @@ impl ChipSpec {
     #[inline]
     pub(crate) const fn is_classic_or_tier3(&self) -> bool {
         self.is_classic() || self.is_tier3()
+    }
+
+    /// Whether every fragment pass of a render command (including tiler-heap OOM partial
+    /// renders) stays ordered behind its fragment priors
+    /// (`DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS`): Classic (`submit_classic_render` with
+    /// `classic_fs_prior_wait` on `CL_R_FS_RING_OFF`, where Classic firmware serializes OOM
+    /// partial renders behind active prior GPU work), HAL300/HAL400 SKSM firmware, and HAL200
+    /// firmware that honors the TA `fragment_busy` interlock (`!is_sksm_v26b123()`).
+    /// `V26B123` HAL200 firmware (where `ta[0x7a4]` must remain 0) and Tier 3 do not advertise
+    /// this guarantee.
+    #[inline]
+    pub(crate) const fn ordered_partial_renders(&self) -> bool {
+        match self.cmd_abi {
+            CmdAbi::Classic => self.is_classic(),
+            CmdAbi::SksmHal200 => !self.is_sksm_v26b123(),
+            CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => true,
+        }
     }
 
     /// Idle reclaim needs a drain check for every engine using the VM.
@@ -2820,7 +2838,10 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_DEFAULT_VERTEX_CLUSTERING | CHIP_F_IDLE_POWER_OFF,
+        CHIP_F_NO_VERTEX_CLUSTERING
+            | CHIP_F_SOFT_FAULTS_DEFAULT
+            | CHIP_F_DEFAULT_VERTEX_CLUSTERING
+            | CHIP_F_IDLE_POWER_OFF,
         1,
         2,
         0x02_9000_0000,
@@ -2921,7 +2942,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_NATIVE_GPU_PERMS
             | CHIP_F_SKSM_V26B123
             | CHIP_F_UAT_MERGED_ROOTS
-            | CHIP_F_T6040_CAL,
+            | CHIP_F_T6040_CAL
+            | CHIP_F_RENDER_CROSS_WAITS,
         100,
         None,
         &KLPT_PREALLOC_MERGED,
@@ -3654,11 +3676,7 @@ impl T6040Calibration {
             }
             _ => return Err(EINVAL),
         };
-        for (c, &cm) in topo.core_masks.iter().enumerate().take(clusters) {
-            if cm != ((core_mask >> (c * 10)) & 0x3ff) {
-                return Err(EINVAL);
-            }
-        }
+        v::v26b123_check_cores(core_mask, &topo.core_masks[..clusters])?;
         let [max_power_mw] = read(dev, c"apple,max-power-mw")?;
         if !(1..=max_power_ceiling).contains(&max_power_mw)
             || read(dev, c"apple,perf-base-pstate")? != [1]
@@ -3750,31 +3768,10 @@ impl T6040Calibration {
                 cal.opp_volt_mv[i][lane] = main.core_uv[i][lane] / 1000;
             }
         }
-        for sel in [&cal.states_a, &cal.states_b] {
-            let mut prev = 0u64;
-            for &idx in &sel[1..] {
-                let i = usize::from(idx);
-                let mhz = main.hz[i] / 1_000_000;
-                if mhz <= prev
-                    || main.core_uv[i][..clusters]
-                        .iter()
-                        .any(|uv| !(400_000..=1_300_000).contains(uv))
-                {
-                    return Err(EINVAL);
-                }
-                prev = mhz;
-            }
+        for map in [&cal.states_a, &cal.states_b] {
+            v::v26b123_check_states(map, &main.hz, &main.core_uv, clusters)?;
         }
-        let freq = |idx: u8| u64::from(cal.opp_freq_mhz[usize::from(idx)]);
-        let (base, top) = (freq(cal.states_a[1]), freq(cal.states_a[10]));
-        if top <= base {
-            return Err(EINVAL);
-        }
-        for (&idx, &relative) in cal.states_a[1..].iter().zip(&cal.relative_b[1..]) {
-            if u64::from(relative) != 100 * (freq(idx) - base) / (top - base) {
-                return Err(EINVAL);
-            }
-        }
+        v::v26b123_check_relative(&cal.states_a, &cal.relative_b, &cal.opp_freq_mhz)?;
 
         let (cs_count, cs_freq_mhz, cs_volt_mv) = Self::read_aux_domain(dev, c"apple,cs-opp")?;
         let (afr_count, afr_freq_mhz, afr_volt_mv) = Self::read_aux_domain(dev, c"apple,afr-opp")?;

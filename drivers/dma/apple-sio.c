@@ -2101,6 +2101,13 @@ int apple_sio_synchronize_bounded(struct dma_chan *chan)
 }
 EXPORT_SYMBOL_GPL(apple_sio_synchronize_bounded);
 
+/* See include/linux/dma/apple-sio.h */
+bool apple_sio_owns_chan(struct dma_chan *chan)
+{
+	return chan->device->device_synchronize == sio_synchronize;
+}
+EXPORT_SYMBOL_GPL(apple_sio_owns_chan);
+
 /*
  * A system sleep's prepare runs with tasks frozen, and the SIO's before that
  * of its DMA clients, which its device links order after it: a client that

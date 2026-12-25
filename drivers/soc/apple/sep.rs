@@ -26,6 +26,7 @@ mod handoff;
 mod hdcp;
 mod hibe;
 mod hwrng;
+mod identity_create;
 mod image;
 mod key;
 mod key_command;
@@ -872,6 +873,9 @@ struct SepData {
     // The 13.5 endpoint init (0x4d, set_env) completed.
     sks_initialized: Atomic<bool>,
 
+    // xARM requests that asked for a record to be changed, or that failed.
+    xart_touches: Atomic<u32>,
+
     // u32, not u8: the kernel's Rust atomics have no u8 AtomicType
     phase: Atomic<u32>,
 
@@ -1551,6 +1555,7 @@ impl SepData {
                 sks_seq: Atomic::new(sks_seq),
                 sks_header_version: Atomic::new(1),
                 sks_initialized: Atomic::new(false),
+                xart_touches: Atomic::new(0),
                 sks_wedged: Atomic::new(0),
                 bringup: Atomic::new(BRINGUP_FRESH),
                 sensor_held: Atomic::new(false),
@@ -3004,6 +3009,9 @@ impl SepData {
             );
         }
 
+        if done.reply.status == xarm::STATUS_OK && xarm::is_write(req.opcode) {
+            self.xart_touches.fetch_add(1, Relaxed);
+        }
         if done.reply.status == xarm::STATUS_OK
             && xarm::is_write(req.opcode)
             && self.xars_is_closing()
@@ -3126,6 +3134,9 @@ impl SepData {
     }
 
     fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) -> Result {
+        if reply.status != xarm::STATUS_OK {
+            self.xart_touches.fetch_add(1, Relaxed);
+        }
         // Each of these used to fail the enclave's request without a trace.
         // Count them all and log the first, so a refusal is never silent.
         if reply.status == xarm::STATUS_FAILED && diag::xarm_failed() == 1 {

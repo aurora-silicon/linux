@@ -339,7 +339,7 @@ def main():
                          'iomfb_v27_tag() maps them to --table); default: --table itself')
     ap.add_argument('--only', metavar='GLOB',
                     help='compare only the call sites in files matching GLOB (e.g. dcp-peer-v26_6.inc)')
-    ap.add_argument('--facts', default=str(DCP / 'dcp-fw-facts.json'))
+    ap.add_argument('--facts', default=str(ROOT / 'tools/aurora-fwabi/facts/dcp/dcp-fw-facts.json'))
     ap.add_argument('--work')
     a = ap.parse_args()
     facts = json.loads(Path(a.facts).read_text())
