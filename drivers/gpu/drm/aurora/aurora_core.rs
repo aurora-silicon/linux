@@ -1939,14 +1939,15 @@ mod tests {
             let one = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(id)), 1);
             checks!(dr(&older, &one).is_ok());
         }
-        /* The M5 command set takes exact counts only on two render pairs. */
+        /* HAL300 and HAL400 accept exact render counts on one render pair too. */
         let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
         let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
-        for spec in [ok!(chip::lookup_by_id(0x8142)), m5_pro, a18] {
+        let m6 = ok!(chip::lookup_by_id(0x8152));
+        for spec in [ok!(chip::lookup_by_id(0x8142)), m5_pro, m6, a18] {
             eqs!(spec.render_pairs() => 1);
             let one = ring::RenderLimits::for_queue(spec, 1);
-            checks!(spec.m5.is_some(), dr(&prior, &one).is_ok());
-            eqs!(dr(&older, &one).err() => Some(EINVAL));
+            checks!(spec.m5.is_some(), one.render_prior, dr(&prior, &one).is_ok(),
+                dr(&older, &one).is_ok());
         }
         for bad in [
             Pkt { ta_prior_render: 1 << 32, ..good }, Pkt { ta_prior_compute: 1 << 32, ..good },
@@ -6304,12 +6305,11 @@ mod tests {
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
             rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
         checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
-            !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
-        /* Every other command set takes exact counts, M5's and later only on two pairs. */
+            ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
+        /* Every command set takes exact render counts, including one-pair HAL300/HAL400. */
         for spec in &chip::CHIPS {
-            let m5 = matches!(spec.cmd_abi, chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400);
             let lim = ring::RenderLimits::for_queue(spec, spec.render_pairs());
-            eqs!(lim.render_prior => !m5 || spec.render_pairs() > 1);
+            eqs!(lim.render_prior => true);
         }
     }
     #[test]
@@ -9526,6 +9526,33 @@ mod tests {
             queue::same_pair_log_through(&log, 11, 20, 0) => nw,
             queue::same_pair_log_through(&log, 11, 1, 0) => nw,
         );
+        /* Multi-pass gap on a 1-pair HAL300/HAL400 queue (e.g. ta=19, frag=1): TA resolves to the
+         * exact older same-pair kick while fragment ordering remains class 1 + 0x0a741=0. */
+        let mut wide_log = ok!(queue::RenderLog::new());
+        let target = RenderMark { seq: 11, kick: 210, stamp: 11, pair: 0, initbm: false };
+        for seq in 1..=29 {
+            wide_log.note(RenderMark {
+                seq, kick: 100 + seq * 10, stamp: seq, pair: 0, initbm: false,
+            });
+        }
+        let ta_through = queue::same_pair_log_through(&wide_log, 30, 19, 0);
+        let frag_through = queue::same_pair_log_through(&wide_log, 30, 1, 0);
+        eqs!(
+            ta_through => Through::At(target),
+            m5_same_pair_order(29, 390, true, 19, 1, false, ta_through, frag_through)
+                => ord(Some(210), true, 1, 0),
+        );
+        let a18_27_2 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
+        let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+        for spec in [
+            ok!(chip::lookup_by_id(0x8142)), m5_pro, ok!(chip::lookup_by_id(0x8152)), a18_27_2,
+        ] {
+            checks!(
+                spec.is_m5_family(),
+                spec.render_pairs() == 1,
+                ring::RenderLimits::for_queue(spec, 1).render_prior,
+            );
+        }
     }
     #[test]
     fn test_m5_27_2_g17d_policy_words() {
