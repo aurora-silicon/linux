@@ -1581,18 +1581,28 @@ static void present_complete_refreshes_last_frame_test(struct kunit *test)
 	WRITE_ONCE(dcp->backlight.last_frame, stale);
 	t->present[0].transaction.presentation = true;
 	dropped_test_present(test, t, 0, &t->fb[1]);
-	KUNIT_ASSERT_TRUE(test, dropped_test_complete(t, t->present[0].swap_id));
+	KUNIT_ASSERT_EQ(test, iomfb_queue_callback(dcp, stalled_late_deliver_cb,
+						   &t->present[0].swap_id,
+						   sizeof(t->present[0].swap_id),
+						   NULL), 0);
+	flush_work(&dcp->iomfb.callback_work);
 	after_frame = READ_ONCE(dcp->backlight.last_frame);
 	KUNIT_EXPECT_GT(test, ktime_to_ns(after_frame), ktime_to_ns(stale));
+	KUNIT_EXPECT_TRUE(test, t->present[0].released);
 
 	/* Brightness-only swaps must not keep frames_flow alive on a still screen. */
 	WRITE_ONCE(dcp->backlight.last_frame, stale);
 	t->present[1].transaction.presentation = true;
 	t->present[1].transaction.brightness_only = true;
 	dropped_test_present(test, t, 1, &t->fb[2]);
-	KUNIT_ASSERT_TRUE(test, dropped_test_complete(t, t->present[1].swap_id));
+	KUNIT_ASSERT_EQ(test, iomfb_queue_callback(dcp, stalled_late_deliver_cb,
+						   &t->present[1].swap_id,
+						   sizeof(t->present[1].swap_id),
+						   NULL), 0);
+	flush_work(&dcp->iomfb.callback_work);
 	KUNIT_EXPECT_EQ(test, ktime_to_ns(READ_ONCE(dcp->backlight.last_frame)),
 			ktime_to_ns(stale));
+	KUNIT_EXPECT_TRUE(test, t->present[1].released);
 }
 
 static struct kunit_case dropped_swap_cases[] = {
