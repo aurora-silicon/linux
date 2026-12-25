@@ -879,10 +879,10 @@ static int fan_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 	}
 	if (key == t->fail_read_key)
 		return -EIO;
-	if (key == SMC_KEY(TCMb) || key == SMC_KEY(TVD0)) {
+	if (key == t->temps[0].macsmc_key || key == t->temps[1].macsmc_key) {
 		if (t->temp_fails)
 			return -EIO;
-		value = t->temp[key == SMC_KEY(TVD0)];
+		value = t->temp[key == t->temps[1].macsmc_key];
 		memcpy(buf, &value, size);
 		return size;
 	}
@@ -2249,6 +2249,63 @@ static void macsmc_fan_test_posted_auto_reheat(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
 }
 
+/* A placeholder cannot authorize manual control or end an active guard hold. */
+static void macsmc_fan_test_t8122_guard_loss(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	const u32 off = 0xc0365604; /* -2.849f */
+
+	fan_test_guard(t);
+	t->temps[0].macsmc_key = SMC_KEY(Tg0D);
+	t->temps[1].macsmc_key = SMC_KEY(Tg0v);
+	macsmc_hwmon_t8122_gpu_floor(&t->hwmon);
+	t->temp[0] = t->temp[1] = off;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -ENODATA);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
+	fan_test_released(test, t);
+
+	t->temp[1] = FAN_TEST_T60;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	t->temp[1] = off;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp[0] = FAN_TEST_T95;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp[0] = FAN_TEST_T79;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+}
+
+/* A missing GPU does not mask a valid CPU guard or a later GPU trip. */
+static void macsmc_fan_test_t8122_guard_mixed(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+
+	fan_test_guard(t);
+	t->temps[0].macsmc_key = SMC_KEY(Tg0X);
+	t->temps[1].macsmc_key = SMC_KEY(Te05);
+	macsmc_hwmon_t8122_gpu_floor(&t->hwmon);
+	t->temp[0] = 0xc0365604;
+	t->temp[1] = FAN_TEST_T95;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	fan_test_held(test, t);
+	t->temp[1] = FAN_TEST_T79;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	t->temp[0] = FAN_TEST_T95;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp[0] = FAN_TEST_T60;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+}
+
 /* Hot at the request: the target is refused with -EAGAIN and every fan runs at its maximum. */
 static void macsmc_fan_test_guard_hot_refuses(struct kunit *test)
 {
@@ -3536,6 +3593,8 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_manual_only_request),
 	KUNIT_CASE(macsmc_fan_test_no_limit_refuses),
 	KUNIT_CASE(macsmc_fan_test_guard_cool),
+	KUNIT_CASE(macsmc_fan_test_t8122_guard_loss),
+	KUNIT_CASE(macsmc_fan_test_t8122_guard_mixed),
 	KUNIT_CASE(macsmc_fan_test_guard_hot_refuses),
 	KUNIT_CASE(macsmc_fan_test_guard_boundary),
 	KUNIT_CASE(macsmc_fan_test_guard_trips),
