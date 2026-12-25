@@ -68,6 +68,7 @@
 #define T6000_ACC_DVFS_BUSY		BIT_ULL(7)
 #define T6000_ACC_DVFS_RELOCK		0x100101ULL
 #define T6000_ACC_DVFS_APSC		0x40000500101ULL
+#define T6000_ACC_APSC_SNOOZE		0x000f8
 #define T6000_ACC_PERF_CTL		0x00660
 #define T6000_ACC_PERF_EN		0x15ULL
 #define T6000_ACC_LLC_THRTL		0x20240
@@ -293,6 +294,7 @@ enum {
 	T6000_ACCR_AMX,
 	T6000_ACCR_LLC,
 	T6000_ACCR_PPT,
+	T6000_ACCR_SNOOZE,
 	T6000_ACCR_DVFS,
 	T6000_ACCR_N,
 };
@@ -303,16 +305,18 @@ static const u32 t6000_acc_regs[T6000_ACCR_N] = {
 	[T6000_ACCR_AMX]    = T6000_ACC_AMX_THRTL,
 	[T6000_ACCR_LLC]    = T6000_ACC_LLC_THRTL,
 	[T6000_ACCR_PPT]    = T6000_ACC_PPT_THRTL,
+	[T6000_ACCR_SNOOZE] = T6000_ACC_APSC_SNOOZE,
 	[T6000_ACCR_DVFS]   = T6000_ACC_DVFS_CMD,
 };
 
-/* What the quiesce clears in each of the first five */
+/* Enable bits cleared before sleep (0 = save and restore only) */
 static const u64 t6000_acc_enable[T6000_ACCR_DVFS] = {
 	[T6000_ACCR_PERF]   = T6000_ACC_PERF_EN,
 	[T6000_ACCR_ENERGY] = T6000_ACC_ENERGY_EN,
 	[T6000_ACCR_AMX]    = T6000_ACC_THRTL_EN,
 	[T6000_ACCR_LLC]    = T6000_ACC_THRTL_EN,
 	[T6000_ACCR_PPT]    = T6000_ACC_THRTL_EN,
+	[T6000_ACCR_SNOOZE] = 0,
 };
 
 /* In "clkgen": muxes parked onto refclk before PLL0 off, late sleep muxes, and off muxes */
@@ -1875,6 +1879,7 @@ static int t6000_sleep_display_off(struct apple_sleep *s)
 
 	/* Every PMGR domain as the drivers left it, before the steps below lower any */
 	t6000_domains_save(false);
+	t->afr_saved = readl(s->ps + T6000_PS_AFR);
 
 	/* The internal display's coprocessor, if its driver left it powered: its CPU off */
 	if (s->display[0].asc &&
@@ -2549,7 +2554,6 @@ static void t6000_sleep_commit_regs(struct apple_sleep *s)
 	} else {
 		t->incomplete |= T6000_INCOMPLETE_DCS_KEPT;
 	}
-	t->afr_saved = readl(s->ps + T6000_PS_AFR);
 	t->afr_done = true;
 	writel(0, s->ps + T6000_PS_AFR);
 	readl_poll_timeout_atomic(s->ps + T6000_PS_AFR, val, !(val & PS_ACTUAL), 1, 8000);
@@ -2840,10 +2844,14 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 	t->disp2_cluster_valid = false;
 
 	if (t->afr_done) {
-		writel(t->afr_saved, s->ps + T6000_PS_AFR);
-		readl_poll_timeout_atomic(s->ps + T6000_PS_AFR, val,
-					  FIELD_GET(PS_ACTUAL, val) == FIELD_GET(PS_TARGET, val),
-					  1, 8000);
+		val = t->afr_saved & ~(T6000_PS_LATCHES | PS_ACTUAL);
+		writel(val, s->ps + T6000_PS_AFR);
+		/* Under AUTO_ENABLE, idle AFR stays gated so PS_ACTUAL reads 0. */
+		if (!(val & PS_AUTO_ENABLE))
+			readl_poll_timeout_atomic(s->ps + T6000_PS_AFR, val,
+						  FIELD_GET(PS_ACTUAL, val) ==
+						  FIELD_GET(PS_TARGET, val),
+						  1, 8000);
 		t->afr_done = false;
 	}
 	if (t->dcs_done) {
@@ -2917,8 +2925,10 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 		val = readl(sep_ps);
 		writel((val & ~(T6000_PS_AUTO | PS_DEV_DISABLE | PS_FLAGS)) |
 		       FIELD_PREP(T6000_PS_AUTO, 0xf) | T6000_PS_WAS_CLKGATED | PS_TARGET, sep_ps);
-		readl_poll_timeout_atomic(sep_ps, val, FIELD_GET(PS_ACTUAL, val) == 0xf,
-					  10, 50000);
+		/* Under AUTO_ENABLE, idle SEP stays gated so PS_ACTUAL reads 0. */
+		if (!(val & PS_AUTO_ENABLE))
+			readl_poll_timeout_atomic(sep_ps, val, FIELD_GET(PS_ACTUAL, val) == 0xf,
+						  10, 50000);
 	}
 
 	/* SIO, then GPIO, on before the AP pin state is put back */
