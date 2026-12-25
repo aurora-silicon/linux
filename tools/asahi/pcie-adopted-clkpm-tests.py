@@ -58,7 +58,7 @@ struct platform_device { int unused; };
 struct hw_info { bool adopt_link; bool tunneled; };
 struct apple_pcie_port { struct list_head entry; int idx; bool supports_clkreq; };
 struct apple_pcie { struct hw_info *hw; struct list_head ports; int lock; };
-struct pci_host_bridge { struct pci_bus *bus; struct apple_pcie *priv; bool no_reassign_bus; };
+struct pci_host_bridge { struct pci_bus *bus; struct apple_pcie *priv; bool no_reassign_bus; bool mps_performance; };
 static int reads, disables, enables, sleep_disables, cg_enables, locks, warnings, infos, walks, ltr_calls;
 static int common_ret, disable_ret, read_ret, last_enable_mask, last_sleep_mask;
 static u32 cap;
@@ -126,32 +126,33 @@ int main(void)
 
 	/* Non-adopted, non-tunneled: walks bus for default LTR */
 	reset(); assert(apple_pcie_host_init(&platform, &bridge) == 0);
-	assert(walks == 1 && ltr_calls == 1 && !disables && !enables && !sleep_disables);
+	assert(walks == 1 && ltr_calls == 1 && !disables && !enables && !sleep_disables && !bridge.mps_performance);
 
-	/* Tunneled: neither walk nor adopted config */
+	/* Tunneled: sets mps_performance; neither walk nor adopted config */
 	reset(); hw.tunneled = true; assert(apple_pcie_host_init(&platform, &bridge) == 0);
-	assert(!walks && !ltr_calls && !disables && !enables); hw.tunneled = false;
+	assert(bridge.mps_performance && !walks && !ltr_calls && !disables && !enables);
+	hw.tunneled = false; bridge.mps_performance = false;
 
 	/* Adopted without supports-clkreq: disables Clock PM, no ASPM/CG */
 	reset(); hw.adopt_link = true; port.supports_clkreq = false;
 	assert(apple_pcie_host_init(&platform, &bridge) == 0);
-	assert(!walks && !ltr_calls && disables == 1 && !locks && !enables && !cg_enables);
+	assert(!walks && !ltr_calls && disables == 1 && !locks && !enables && !cg_enables && !bridge.mps_performance);
 
 	/* Adopted with supports-clkreq, non-N1 endpoint: LTR + CG + L1/L1SS/ClockPM */
 	reset(); port.supports_clkreq = true; ep.vendor = 0x17a0; ep.device = 0x9755;
 	assert(apple_pcie_host_init(&platform, &bridge) == 0);
-	assert(ltr_calls == 1 && cg_enables == 1 && enables == 1 && !sleep_disables && !disables);
+	assert(ltr_calls == 1 && cg_enables == 1 && enables == 1 && !sleep_disables && !disables && !bridge.mps_performance);
 	assert(last_enable_mask == (APPLE_PCIE_T6050_ASPM_L1_STATES | PCIE_LINK_STATE_CLKPM));
 
 	/* Adopted with supports-clkreq, N1 ROM control endpoint: LTR + sleep_disable hold, no CG/enable */
 	reset(); ep.vendor = PCI_VENDOR_ID_APPLE; ep.device = 0x1900;
 	assert(apple_pcie_host_init(&platform, &bridge) == 0);
-	assert(ltr_calls == 1 && sleep_disables == 1 && !enables && !cg_enables && !disables);
+	assert(ltr_calls == 1 && sleep_disables == 1 && !enables && !cg_enables && !disables && !bridge.mps_performance);
 	assert(last_sleep_mask == (PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1));
 
 	/* Host init error: nothing touched */
 	reset(); common_ret = -EIO; assert(apple_pcie_host_init(&platform, &bridge) == -EIO);
-	assert(!walks && !ltr_calls && !disables && !enables && !sleep_disables);
+	assert(!walks && !ltr_calls && !disables && !enables && !sleep_disables && !bridge.mps_performance);
 	return 0;
 }
 '''
