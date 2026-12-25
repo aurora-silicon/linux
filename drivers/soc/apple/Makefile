@@ -23,7 +23,7 @@ apple-sleep-y = sleep.o sleep-perf-step.o
 obj-$(CONFIG_APPLE_SOC_SLEEP) += t6041-sleep.o
 
 obj-$(CONFIG_APPLE_RTKIT) += apple-rtkit.o
-apple-rtkit-y = rtkit.o rtkit-crashlog.o rtkit-hib-handoff.o
+apple-rtkit-y = rtkit.o rtkit-crashlog.o rtkit-hib-handoff.o rtkit-v27-late.o
 
 obj-$(CONFIG_APPLE_RTKIT_HELPER) += apple-rtkit-helper.o
 apple-rtkit-helper-y = rtkit-helper.o

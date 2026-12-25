@@ -554,6 +554,18 @@ config APPLE_AURA_HIBERNATE
 	  running boot loader. The refusal is part of the hibernation
 	  support of these machines, so the option cannot be turned off.
 
+config APPLE_AURA_HIBERNATE_KUNIT_TEST
+	bool "KUnit tests for the ranges kept out of a hibernation image" if !KUNIT_ALL_TESTS
+	depends on APPLE_AURA_HIBERNATE && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Tests which reserved memory ranges are kept out of the hibernation
+	  image on Apple SoCs under aura: ranges a device or the hypervisor
+	  owns stay out, ranges the kernel uses as ordinary memory go in.
+	  The tests need no Apple hardware.
+
+	  If unsure, say N.
+
 config APPLE_DISPLAY_GATE
 	bool "Apple internal display enable gate"
 	depends on ARCH_APPLE || (COMPILE_TEST && KUNIT)

@@ -2551,7 +2551,8 @@ struct folio *shmem_alloc_collapse_folio(struct mm_struct *mm, struct inode *ino
 }
 
 static struct folio *shmem_alloc_and_add_folio(struct vm_fault *vmf,
-		gfp_t gfp, struct inode *inode, pgoff_t index,
+		gfp_t gfp, unsigned int compact_order, gfp_t compact_gfp,
+		struct inode *inode, pgoff_t index,
 		struct mm_struct *fault_mm, unsigned long orders)
 {
 	struct address_space *mapping = inode->i_mapping;
@@ -2571,11 +2572,15 @@ static struct folio *shmem_alloc_and_add_folio(struct vm_fault *vmf,
 
 		order = highest_order(suitable_orders);
 		while (suitable_orders) {
+			gfp_t alloc_gfp = (compact_order && order == compact_order) ?
+					  compact_gfp : gfp;
+
 			pages = 1UL << order;
 			aligned_index = round_down(index, pages);
-			folio = shmem_alloc_folio(gfp, order, info, aligned_index);
+			folio = shmem_alloc_folio(alloc_gfp, order, info, aligned_index);
 			if (folio) {
 				index = aligned_index;
+				gfp = alloc_gfp;
 				goto allocated;
 			}
 
@@ -3056,7 +3061,8 @@ failed_nolock:
  */
 static int shmem_get_folio_gfp(struct inode *inode, pgoff_t index,
 		loff_t write_end, struct folio **foliop, enum sgp_type sgp,
-		gfp_t gfp, struct vm_fault *vmf, vm_fault_t *fault_type)
+		gfp_t gfp, struct vm_fault *vmf, vm_fault_t *fault_type,
+		unsigned int compact_order)
 {
 	struct vm_area_struct *vma = vmf ? vmf->vma : NULL;
 	struct mm_struct *fault_mm;
@@ -3176,10 +3182,16 @@ repeat:
 	orders = shmem_allowable_huge_orders(inode, vma, index, write_end, false);
 	if (orders > 0) {
 		gfp_t huge_gfp;
+		gfp_t compact_gfp = 0;
 
 		huge_gfp = vma_thp_gfp_mask(vma);
 		huge_gfp = thp_shmem_limit_gfp_mask(huge_gfp, gfp);
+		if (compact_order)
+			compact_gfp = thp_shmem_limit_gfp_mask(
+					GFP_TRANSHUGE | __GFP_KSWAPD_RECLAIM,
+					gfp);
 		folio = shmem_alloc_and_add_folio(vmf, huge_gfp,
+				compact_order, compact_gfp,
 				inode, index, fault_mm, orders);
 		if (!IS_ERR(folio)) {
 			if (folio_test_pmd_mappable(folio))
@@ -3191,7 +3203,7 @@ repeat:
 			goto repeat;
 	}
 
-	folio = shmem_alloc_and_add_folio(vmf, gfp, inode, index, fault_mm, 0);
+	folio = shmem_alloc_and_add_folio(vmf, gfp, 0, 0, inode, index, fault_mm, 0);
 	if (IS_ERR(folio)) {
 		error = PTR_ERR(folio);
 		if (error == -EEXIST)
@@ -3291,7 +3303,7 @@ int shmem_get_folio(struct inode *inode, pgoff_t index, loff_t write_end,
 		    struct folio **foliop, enum sgp_type sgp)
 {
 	return shmem_get_folio_gfp(inode, index, write_end, foliop, sgp,
-			mapping_gfp_mask(inode->i_mapping), NULL, NULL);
+			mapping_gfp_mask(inode->i_mapping), NULL, NULL, 0);
 }
 EXPORT_SYMBOL_GPL(shmem_get_folio);
 
@@ -3404,7 +3416,7 @@ retry:
 
 	WARN_ON_ONCE(vmf->page != NULL);
 	err = shmem_get_folio_gfp(inode, vmf->pgoff, 0, &folio, SGP_CACHE,
-				  gfp, vmf, &ret);
+				  gfp, vmf, &ret, 0);
 	if (err)
 		return vmf_error(err);
 	if (folio) {
@@ -6758,6 +6770,49 @@ int shmem_zero_setup_desc(struct vm_area_desc *desc)
 }
 
 /**
+ * shmem_read_folio_gfp_order - read into page cache with optional huge-order compaction.
+ * @mapping:		the folio's address_space
+ * @index:		the folio index
+ * @gfp:		the page allocator flags to use if allocating
+ * @compact_order:	optional huge folio order (0 to keep default light THP
+ *			policy) for which bounded GFP_TRANSHUGE compaction and
+ *			kswapd wakeup are permitted when allocating with no VMA
+ *
+ * Kernel callers without a VMA cannot pass MADV_HUGEPAGE, so
+ * vma_thp_gfp_mask(NULL) falls back to GFP_TRANSHUGE_LIGHT under defrag=madvise
+ * (and adds __GFP_NORETRY under defrag=always, which strips direct reclaim for
+ * costly orders). When @compact_order is non-zero, only that order is allowed
+ * bounded GFP_TRANSHUGE | __GFP_KSWAPD_RECLAIM (still constrained by @gfp via
+ * thp_shmem_limit_gfp_mask()), while all other orders keep GFP_TRANSHUGE_LIGHT.
+ */
+struct folio *shmem_read_folio_gfp_order(struct address_space *mapping,
+		pgoff_t index, gfp_t gfp, unsigned int compact_order)
+{
+#ifdef CONFIG_SHMEM
+	struct inode *inode = mapping->host;
+	struct folio *folio;
+	int error;
+
+	error = shmem_get_folio_gfp(inode, index, i_size_read(inode),
+				    &folio, SGP_CACHE, gfp, NULL, NULL,
+				    compact_order);
+	if (error)
+		return ERR_PTR(error);
+
+	/* A kernel caller receives and may modify the complete native folio. */
+	shmem_uffd_mark_mapped(folio, 0, folio_size(folio));
+	folio_unlock(folio);
+	return folio;
+#else
+	/*
+	 * The tiny !SHMEM case uses ramfs without swap
+	 */
+	return mapping_read_folio_gfp(mapping, index, gfp);
+#endif
+}
+EXPORT_SYMBOL_GPL(shmem_read_folio_gfp_order);
+
+/**
  * shmem_read_folio_gfp - read into page cache, using specified page allocation flags.
  * @mapping:	the folio's address_space
  * @index:	the folio index
@@ -6775,26 +6830,7 @@ int shmem_zero_setup_desc(struct vm_area_desc *desc)
 struct folio *shmem_read_folio_gfp(struct address_space *mapping,
 		pgoff_t index, gfp_t gfp)
 {
-#ifdef CONFIG_SHMEM
-	struct inode *inode = mapping->host;
-	struct folio *folio;
-	int error;
-
-	error = shmem_get_folio_gfp(inode, index, i_size_read(inode),
-				    &folio, SGP_CACHE, gfp, NULL, NULL);
-	if (error)
-		return ERR_PTR(error);
-
-	/* A kernel caller receives and may modify the complete native folio. */
-	shmem_uffd_mark_mapped(folio, 0, folio_size(folio));
-	folio_unlock(folio);
-	return folio;
-#else
-	/*
-	 * The tiny !SHMEM case uses ramfs without swap
-	 */
-	return mapping_read_folio_gfp(mapping, index, gfp);
-#endif
+	return shmem_read_folio_gfp_order(mapping, index, gfp, 0);
 }
 EXPORT_SYMBOL_GPL(shmem_read_folio_gfp);
 
