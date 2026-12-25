@@ -1177,6 +1177,8 @@ static void dcp_ext_idle_kick(struct apple_dcp *d)
  idle_kicks++;
 }
 static int gpiod_get_value_cansleep(void *gpio) { return *(int *)gpio; }
+static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *d)
+{ return gpiod_get_value_cansleep(d->hdmi_hpd); }
 static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
 /* The CRTC turned off, under hpd_mutex, for a display still attached. */
 static void dcp_typec_crtc_turned_off(struct apple_dcp *d)
@@ -1251,7 +1253,9 @@ int main(void)
  dcp_poweroff(&pdev);
  assert(dpms_offs == 1 && poweroffs == 1);
  /* An HDMI unplug can precede CRTC shutdown. Rearm idle only after
-  * releasing DPTX, with a confirmed low HPD and runtime idle enabled. */
+  * releasing DPTX, with a confirmed low HPD and runtime idle enabled.
+  * When HPD is confirmed high on an unborrowed fixed HDMI port, route
+  * through dcp_dpms_power_off() so capable external DCPs power down. */
  for (int enabled = 0; enabled <= 1; enabled++) {
   for (int hpd = -1; hpd <= 1; hpd++) {
    init(0, 0);
@@ -1261,7 +1265,18 @@ int main(void)
    dcp_poweroff(&pdev);
    assert(poweroffs == 1 && disconnects == (hpd == 0));
    assert(idle_kicks == (enabled && hpd == 0));
+   assert(dpms_offs == (hpd > 0));
   }
+ }
+ /* A hybrid pipeline currently borrowed by a Type-C route skips HDMI DPMS power-off. */
+ {
+  int hpd = 1;
+  init(0, 0);
+  dcp.typec_output = false;
+  dcp.hdmi_hpd = &hpd;
+  dcp.active_typec_route = (void *)1;
+  dcp_poweroff(&pdev);
+  assert(poweroffs == 1 && disconnects == 0 && dpms_offs == 0);
  }
  puts("stale CRTC power-off ownership passed");
  return 0;

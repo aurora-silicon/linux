@@ -1673,9 +1673,13 @@ struct apple_dcp {
 	bool sleep_v27_unhandled;
 	bool s2r_active;
 	bool s2r_stopped;
+	/* External DCP was already DPMS-powered-off when s2idle suspended it. */
+	bool s2r_dpms_s2idle;
 	bool s2r_hdmi_irq_disabled;
 	/* DPMS off stopped the firmware and lowered the domains; DPMS on brings them back. */
 	bool dpms_powered_off;
+	/* Fixed HDMI DPTX link was withdrawn for external DPMS power-off; DPMS on reconnects it. */
+	bool hdmi_dpms_disconnected;
 	/* Firmware-27 internal panel soft-powered off on DPMS off via plain A484(0). */
 	bool v27_dpms_soft_off;
 	/* Firmware-27 DPMS off timed out: firmware state uncertain until A484(1) recovers it. */

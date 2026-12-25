@@ -106,6 +106,7 @@ FUNCTIONS = [
     ('dcp', 'dcp_typec_crtc_turned_off'), ('dcp', 'dcp_typec_resume_locked'),
     ('dcp', 'dcp_t8132_port_work'),
     ('dcp', 'dcp_typec_attach_repeated'), ('dcp', 'dcp_sink_metadata'),
+    ('dcp', 'dcp_disable_typec_work_opts'),
     ('dcp', 'dcp_disable_typec_work'), ('dcp', 'dcp_enable_typec_work'),
     ('afk', 'afk_compact_fragment_enqueue'), ('afk', 'afk_send_compact'),
 ]
@@ -393,6 +394,7 @@ static void disable_work_sync(struct work_struct *w) { w->disabled++; w->queued 
 static void enable_work(struct work_struct *w) { assert(w->disabled); w->disabled--; }
 static void cancel_work_sync(struct work_struct *w) { w->queued = 0; }
 struct delayed_work { struct work_struct work; bool pending; unsigned int queued; };
+static void disable_delayed_work(struct delayed_work *w) { disable_work_sync(&w->work); w->pending = false; }
 static void disable_delayed_work_sync(struct delayed_work *w) { disable_work_sync(&w->work); w->pending = false; }
 static void enable_delayed_work(struct delayed_work *w) { enable_work(&w->work); }
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)

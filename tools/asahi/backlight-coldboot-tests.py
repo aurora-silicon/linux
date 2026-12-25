@@ -42,6 +42,7 @@ typedef uint32_t u32; typedef uint64_t u64;
 #define DCP_BL_NIT (1U << 16)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
+#define xchg(p,v) ({ __typeof__(*(p)) __o = *(p); *(p) = (v); __o; })
 #define min(a,b) ((a)<(b)?(a):(b))
 #define spin_lock_irqsave(lock,flags) do { (void)(lock);(flags)=0; } while(0)
 #define spin_unlock_irqrestore(lock,flags) do { (void)(lock);(void)(flags); } while(0)
@@ -77,12 +78,12 @@ struct apple_dcp {
  struct { struct dcp_backlight_state state; int lock; } backlight;
  struct { bool update; u32 maximum; } brightness;
  bool panel,m4,v14,external,typec,pipe_enabled_h17p,crashed,quiescing,ext_relinking,ext272_pipe_off;
- bool typec_crtc_off,typec_cable_connected,typec_follow_start,typec_poweron_hpd,hdmi_yielded;
+ bool typec_crtc_off,typec_cable_connected,typec_follow_start,typec_poweron_hpd,hdmi_yielded,hdmi_dpms_disconnected;
  unsigned crtc_unplugs,typec_unplugs,typec_generation,typec_reconnect_tries,external_generation,external_crtc_generation;
  int external_lock,hpd_mutex,relink_lock,relink,typec_iomfb_hpd_ready;
  struct delayed_work typec_reconnect_wq,placeholder_edid_wq,external_stop_retry_wq,bl_fallback_wq;
  struct work_struct external_stop_work,ext26_blank_work;
- void *dev,*hdmi_hpd,*avep;
+ void *dev,*hdmi_hpd,*avep,*connector;
 };
 struct platform_device { struct apple_dcp *data; };
 static unsigned dpms_calls,kicks,fallbacks,warnings,errors,infos,powers;
@@ -136,13 +137,22 @@ static void dcp_relink_wake(int *r,unsigned g,unsigned long j) { (void)r;(void)g
 static void dcp_relink_link_up(int *r,unsigned g,unsigned long j) { (void)r;(void)g;(void)j; }
 static int dcp_dptx_connect(struct apple_dcp *p,int n) { (void)p;(void)n;return 0; }
 static void dcp_typec_claim(struct apple_dcp *p) { (void)p; }
+static int dcp_ext_dpms_wake(struct apple_dcp *p,bool reinit_hdmi,bool enable_irq)
+{ (void)p;(void)reinit_hdmi;(void)enable_irq;return 0; }
 static int dcp_ext_idle_wake(struct apple_dcp *p) { (void)p;return 0; }
+static void dcp_s2r_hdmi_irq_enable(struct apple_dcp *p) { (void)p; }
 static void dcp_hdmi_powered_on(struct apple_dcp *p) { (void)p; }
 static void dcp_queue_typec_reconnect(struct apple_dcp *p,int n) { (void)p;(void)n; }
 static void dcp_hdcp_link_changed(struct apple_dcp *p) { (void)p; }
 static unsigned long wait_for_completion_timeout(int *p,unsigned long n) { (void)p;return n; }
+static unsigned long dcp_wait_hdmi_hpd_ready(struct apple_dcp *p) { (void)p;return 1; }
+static int dcp_wait_hdmi_wake_hpd(struct apple_dcp *p,int hpd) { (void)p;return hpd; }
+static void dcp_hdmi_dpms_refresh_connector(struct apple_dcp *p) { (void)p; }
 static unsigned long msecs_to_jiffies(unsigned long n) { return n; }
 static bool gpiod_get_value_cansleep(void *p) { return p!=NULL; }
+static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *p) { return gpiod_get_value_cansleep(p->hdmi_hpd); }
+static void disconnected_hpd_event(void *c) { (void)c; }
+static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *p) { (void)p; }
 static void queue_delayed_work(unsigned long q,struct delayed_work *w,unsigned delay)
 { (void)q;(void)w;assert(delay==DCP_BL_FALLBACK_DELAY);fallbacks++; }
 '''

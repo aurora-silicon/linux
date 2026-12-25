@@ -4061,11 +4061,20 @@ void apple_connector_release_crtc(struct work_struct *work)
 enum dcp_hotplug_reason {
 	DCP_HOTPLUG_READY = BIT(0),
 	DCP_HOTPLUG_ROUTE_FAILURE = BIT(1),
+	DCP_HOTPLUG_REFRESH = BIT(2),
 };
 
 void dcp_queue_hotplug(struct apple_connector *connector)
 {
 	atomic_or(DCP_HOTPLUG_READY, &connector->hotplug_reasons);
+	schedule_work(&connector->hotplug_wq);
+}
+
+void dcp_queue_hotplug_refresh(struct apple_connector *connector)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_queue_hotplug_refresh, connector);
+	/* Refresh EDID/modes and notify userspace without marking the link bad. */
+	atomic_or(DCP_HOTPLUG_REFRESH, &connector->hotplug_reasons);
 	schedule_work(&connector->hotplug_wq);
 }
 
@@ -4185,7 +4194,7 @@ void dcp_hotplug(struct work_struct *work)
 
 	connector = container_of(work, struct apple_connector, hotplug_wq);
 	reasons = atomic_xchg(&connector->hotplug_reasons, 0);
-	notify_only = (reasons & DCP_HOTPLUG_ROUTE_FAILURE) &&
+	notify_only = (reasons & (DCP_HOTPLUG_ROUTE_FAILURE | DCP_HOTPLUG_REFRESH)) &&
 		      !(reasons & DCP_HOTPLUG_READY);
 	scoped_guard(mutex, &connector->base.dev->mode_config.mutex)
 		dcp_consume_edid_invalidation(connector);

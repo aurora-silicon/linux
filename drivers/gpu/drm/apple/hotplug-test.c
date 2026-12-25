@@ -267,6 +267,46 @@ static void hotplug_without_hpd(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, fixture->notification_locked);
 }
 
+static void hotplug_refresh_notify(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	unsigned int order;
+
+	fixture->connector.base.status = connector_status_connected;
+	fixture->connector.connected = true;
+	WRITE_ONCE(fixture->dcp.mode_state.valid, false);
+	apple_connector_invalidate_edid(&fixture->connector);
+	dcp_queue_hotplug_refresh(&fixture->connector);
+	flush_work(&fixture->connector.hotplug_wq);
+	hotplug_expect_notification(test, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status,
+			(u64)DRM_MODE_LINK_STATUS_GOOD);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(fixture->connector.edid_invalidation_pending));
+	KUNIT_EXPECT_EQ(test, atomic_read(&fixture->connector.hotplug_reasons), 0);
+	KUNIT_EXPECT_FALSE(test, work_pending(&fixture->connector.hotplug_wq));
+
+	/* Real readiness still wins coalescing with a notify-only refresh. */
+	for (order = 0; order < 2; order++) {
+		disable_work_sync(&fixture->connector.hotplug_wq);
+		if (order) {
+			dcp_queue_hotplug(&fixture->connector);
+			dcp_queue_hotplug_refresh(&fixture->connector);
+		} else {
+			dcp_queue_hotplug_refresh(&fixture->connector);
+			dcp_queue_hotplug(&fixture->connector);
+		}
+		fixture->connector.base.state->link_status = DRM_MODE_LINK_STATUS_GOOD;
+		enable_work(&fixture->connector.hotplug_wq);
+		schedule_work(&fixture->connector.hotplug_wq);
+		flush_work(&fixture->connector.hotplug_wq);
+		KUNIT_EXPECT_EQ(test, fixture->observed_link_status,
+				(u64)DRM_MODE_LINK_STATUS_BAD);
+		KUNIT_EXPECT_EQ(test, atomic_read(&fixture->connector.hotplug_reasons), 0);
+		KUNIT_EXPECT_FALSE(test, work_pending(&fixture->connector.hotplug_wq));
+	}
+	KUNIT_EXPECT_EQ(test, fixture->notifications, 3U);
+}
+
 static void hotplug_route_failure_notify(struct kunit *test)
 {
 	struct hotplug_fixture *fixture = test->priv;
@@ -459,6 +499,7 @@ static void hotplug_timeout_panel_recovers_after_restart(struct kunit *test)
 }
 
 static struct kunit_case hotplug_test_cases[] = {
+	KUNIT_CASE(hotplug_refresh_notify),
 	KUNIT_CASE(hotplug_route_failure_notify),
 	KUNIT_CASE(hotplug_coalesced_ready),
 	KUNIT_CASE(hotplug_connected),
