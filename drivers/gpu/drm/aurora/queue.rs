@@ -3283,9 +3283,11 @@ pub(crate) struct SksmComputeGraph {
     desc_item_end: [Option<u32>; SKSM_COMP_DESC_SLOTS],
     last_target_stamp: Option<u32>,
     submitted: u64,
+    binding_start: u64,
     wn_since: Option<u64>,
     room_since: Option<u64>,
     m5_installed: bool,
+    m5_cfg_published: bool,
     m5_install_end: Option<(u32, u64, u64)>,
     consume_since: Option<u64>,
     policy: SksmPolicy,
@@ -3975,7 +3977,34 @@ unsafe fn seed_sksm_ctx_state_wc(ctx_cpu: *mut u8, ctx_gpu_va: u64) {
     }
 }
 
+pub(crate) const fn sksm_owner_published(
+    submitted: u64, binding_start: u64, m5_cfg_published: bool,
+) -> bool {
+    submitted != binding_start || m5_cfg_published
+}
+
+pub(crate) const fn sksm_quarantine_releases_bound_ctx(
+    published: bool, previous_queues_none: bool,
+) -> bool {
+    published && previous_queues_none
+}
+
+pub(crate) fn rebind_sksm_render_queue_records(
+    queues: &mut [u8], is_m5: bool, qids: [u32; 2], work_head_va: u64, scheduler_va: u64,
+) {
+    let stride = if is_m5 { 0x80 } else { 0xc0 };
+    for qid in qids {
+        let off = qid as usize * stride;
+        if let Some(rec) = queues.get_mut(off..off + stride) {
+            cmd::put_sksm_queue_record_new_owner(rec, is_m5, work_head_va, scheduler_va);
+        }
+    }
+}
+
 impl SksmComputeGraph {
+    fn owner_published(&self) -> bool {
+        sksm_owner_published(self.submitted, self.binding_start, self.m5_cfg_published)
+    }
     #[inline]
     fn layout(&self) -> SksmComputeLayout { self.lay }
     fn client_ranges(&self) -> [(u64, u64); SKSM_COMPUTE_MAPS.len()] {
@@ -4206,6 +4235,8 @@ impl SksmComputeGraph {
             sc.set_policy(policy);
             sc.set_owner(owner_pid);
             sc.set_context(ctx);
+            sc.binding_start = sc.submitted;
+            sc.m5_cfg_published = false;
             stamp_slot.set_base(sc.stamp_base);
             fw.register_slot(
                 qid, stamp_slot.clone(), (sc.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
@@ -4358,8 +4389,9 @@ impl SksmComputeGraph {
                 fl_slot, fl_gen: 1, pool_used: false, item_prod: 0, desc_slots: lay.desc_slots(),
                 rec_item_end <- pin_init::init_array_from_fn(|_| None),
                 desc_item_end <- pin_init::init_array_from_fn(|_| None),
-                last_target_stamp: None, submitted: 0, wn_since: None, room_since: None,
-                m5_installed: false, m5_install_end: None, consume_since: None, policy: *policy,
+                last_target_stamp: None, submitted: 0, binding_start: 0, wn_since: None,
+                room_since: None, m5_installed: false, m5_cfg_published: false,
+                m5_install_end: None, consume_since: None, policy: *policy,
                 owner_pid, started: 0, kick_parent: KickParent::none(), kill_cookie: 0,
                 kill_acked: AtomicBool::new(false), kill_ack_rgen: AtomicU64::new(0),
                 quarantine_rgen: 0, pinned_vm: None, quarantine_claim: None,
@@ -4566,6 +4598,11 @@ impl SksmComputeGraph {
         self.pool_used = false;
         self.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
         self.desc_item_end = [None; SKSM_COMP_DESC_SLOTS];
+        self.last_target_stamp = None;
+        self.m5_cfg_published = false;
+        if self.m5_install_end.take().is_some_and(|(_, at, _)| at == self.fw.reset_generation()) {
+            self.m5_installed = true;
+        }
         self.needs_reconfig = true;
         self.restore_default_pool();
     }
@@ -4580,7 +4617,8 @@ impl SksmComputeGraph {
             }
             QuarantineExit::Keep => fw.quarantine_sksm_comp_graph(g),
             QuarantineExit::Recycle => {
-                if g.pool_used && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
+                let published = g.owner_published();
+                if published && g.pool_used && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
                     g.held_until_stop = true;
                     fw.quarantine_sksm_comp_graph(g);
                     return;
@@ -4593,15 +4631,19 @@ impl SksmComputeGraph {
                 g.kill_acked.store(false, Ordering::Release);
                 g.kill_ack_rgen.store(0, Ordering::Release);
                 drop(g.quarantine_claim.take());
-                drop(g.ctx.consumed());
+                if published {
+                    drop(g.ctx.consumed());
+                }
                 fw.return_sksm_comp_graph(g);
-                fw.release_killed_sched_page(qid);
+                if published {
+                    fw.release_killed_sched_page(qid);
+                }
                 fw.free_qid(qid);
             }
         }
     }
     fn is_drained(&self) -> bool {
-        if self.submitted == 0 { return true; }
+        if !self.owner_published() { return true; }
         if !self.items_consumed() { return false; }
         let Some(target) = self.last_target_stamp else { return true; };
         target_stamp_drained(self.stored_stamp(), Some(target), self.is_m5)
@@ -4778,6 +4820,7 @@ pub(crate) struct SksmRenderGraph {
     room_since: Option<u64>,
     obj_pred: u32,
     m5_installed: bool,
+    m5_cfg_published: bool,
     m5_install_end: Option<((u32, u32), u64, u64)>,
     consume_since: Option<u64>,
     policy: SksmPolicy,
@@ -5581,6 +5624,8 @@ impl SksmRenderGraph {
                 sr.set_policy(policy);
                 sr.set_owner(owner_pid);
                 sr.set_context(ctx);
+                sr.binding_start = sr.submitted;
+                sr.m5_cfg_published = false;
             } else if let Err(e) = sr.rebind_g17p_queues(spec, policy, owner_pid, ctx) {
                 sr.unbind_vm(vm);
                 fw.return_sksm_render_graph(slot_id, Some(sr));
@@ -5603,6 +5648,9 @@ impl SksmRenderGraph {
         }
     }
     fn queues_published(&self) -> bool { self.submitted != self.binding_start }
+    fn owner_published(&self) -> bool {
+        sksm_owner_published(self.submitted, self.binding_start, self.m5_cfg_published)
+    }
     fn rebind_g17p_queues(
         &mut self, spec: &ChipSpec, policy: &SksmPolicy, owner_pid: u32, ctx: &Arc<SksmContext>,
     ) -> Result {
@@ -5668,14 +5716,15 @@ impl SksmRenderGraph {
         ctx.note_qid(self.fs_qid);
         if Arc::ptr_eq(self.ctx.current(), ctx) { return; }
         let stride = if self.is_m5 { 0x80 } else { 0xc0 };
+        // SAFETY: `queues` is 0x1c000 bytes and every QID's record ends below 0x9000.
+        let qs = unsafe {
+            core::slice::from_raw_parts_mut(self.queues.cpu, crate::fw::SKSM_RENDER_QUEUE_SIZE)
+        };
+        rebind_sksm_render_queue_records(
+            qs, self.is_m5, [self.ta_qid, self.fs_qid], ctx.work_head_va(), ctx.scheduler_va(),
+        );
         for qid in [self.ta_qid, self.fs_qid] {
-            let off = qid as usize * stride;
-            // SAFETY: `queues` is 0x1c000 bytes and every QID's record ends below 0x9000.
-            let rec = unsafe { core::slice::from_raw_parts_mut(self.queues.cpu.add(off), stride) };
-            cmd::put_sksm_queue_record_context(
-                rec, self.is_m5, ctx.work_head_va(), ctx.scheduler_va(),
-            );
-            self.queues.clean_range(off, stride);
+            self.queues.clean_range(qid as usize * stride, stride);
         }
         drop(self.ctx.rebind(ctx.clone()));
         self.needs_reconfig = true;
@@ -5843,7 +5892,8 @@ impl SksmRenderGraph {
                 last_target_stamp: None,
                 submitted: 0, tiling: TilingWaits::default(), wn_since: None, room_since: None,
                 obj_pred, cluster_affinity: 0,
-                m5_installed: false, m5_install_end: None, consume_since: None,
+                m5_installed: false, m5_cfg_published: false, m5_install_end: None,
+                consume_since: None,
                 policy: *policy, owner_pid, started: 0, registered: None,
                 registered_sleep_epoch,
                 aux_fb_dirty <- pin_init::init_array_from_fn(|_| true),
@@ -6013,8 +6063,14 @@ impl SksmRenderGraph {
         }
         self.pb_token = fw.next_pb_token();
         self.fl_gen = next_freelist_gen(self.fl_gen);
+        self.plan_pool_used = false;
         self.ta_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
         self.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
+        self.last_target_stamp = None;
+        self.m5_cfg_published = false;
+        if self.m5_install_end.take().is_some_and(|(_, at, _)| at == fw.reset_generation()) {
+            self.m5_installed = true;
+        }
         self.pb_initialized = false;
         self.needs_reconfig = true;
         fw.clear_idle_fl_slot(self.slot_id);
@@ -6099,7 +6155,8 @@ impl SksmRenderGraph {
             }
             QuarantineExit::Keep => fw.quarantine_sksm_render_graph(slot_id, g),
             QuarantineExit::Recycle => {
-                if g.queues_published() && g.plan_pool_used && !g.release_freelist_if_needed() {
+                let published = g.owner_published();
+                if published && g.plan_pool_used && !g.release_freelist_if_needed() {
                     g.held_until_stop = true;
                     fw.quarantine_sksm_render_graph(slot_id, g);
                     return;
@@ -6112,7 +6169,8 @@ impl SksmRenderGraph {
                 g.kill_acked.store(false, Ordering::Release);
                 g.kill_ack_rgen.store(0, Ordering::Release);
                 drop(g.quarantine_claim.take());
-                let rebound = g.previous_queues.is_none();
+                let rebound =
+                    sksm_quarantine_releases_bound_ctx(published, g.previous_queues.is_none());
                 if rebound { drop(g.ctx.consumed()); }
                 let qids = g.qids();
                 fw.return_sksm_render_graph(slot_id, Some(g));
@@ -6143,7 +6201,7 @@ impl SksmRenderGraph {
         }
     }
     fn is_drained(&self) -> bool {
-        if !self.queues_published() { return true; }
+        if !self.owner_published() { return true; }
         if !self.items_consumed() { return false; }
         let Some(target) = self.last_target_stamp else { return true; };
         self.ta_support.sync_for_cpu(SKSM_SUPPORT_STAMP_OFF, 64);
@@ -8800,6 +8858,7 @@ impl Queue {
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "M5 compute install doorbell refused",
             );
+            sc.m5_cfg_published = true;
             sc.needs_reconfig = false;
             sc.m5_install_end = Some((sc.item_prod, rgen, shim::timer_ns()));
         }
@@ -8854,6 +8913,7 @@ impl Queue {
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "M5 render install doorbell refused",
             );
+            sr.m5_cfg_published = true;
             sr.needs_reconfig = false;
             sr.m5_install_end = Some(((sr.ta_item_prod, sr.fs_item_prod), rgen, shim::timer_ns()));
         }
@@ -15846,7 +15906,7 @@ impl Queue {
             !sc.is_m5 && slot.traversal_running(),
         );
         let quarantine = match route {
-            GraphRelease::Release if sc.submitted == 0 => {
+            GraphRelease::Release if !sc.owner_published() => {
                 self.fw.finish_slot(qid);
                 sc.restore_default_pool();
                 sc.unbind_vm(&self.vm);
@@ -15909,7 +15969,7 @@ impl Queue {
             sr.ctx.killed(), failed, false,
         );
         let quarantine = match route {
-            GraphRelease::Release if !sr.queues_published() => {
+            GraphRelease::Release if !sr.owner_published() => {
                 fw.clear_idle_fl_slot(slot_id);
                 fw.finish_slot(sr.fs_qid);
                 sr.unbind_vm(vm);
@@ -16021,7 +16081,7 @@ impl Queue {
                 let rends =
                     || Iterator::chain(rend_sib.iter().map(|s| &*s.graph), sksm_rend.as_deref());
                 self.release_context(
-                    comps().any(|g| g.submitted > 0) || rends().any(|g| g.queues_published()),
+                    comps().any(|g| g.owner_published()) || rends().any(|g| g.owner_published()),
                     failed,
                     || comps().all(|g| g.is_drained() && g.pool_settled())
                         && rends().all(|g| g.is_drained()),
