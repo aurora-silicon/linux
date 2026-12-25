@@ -923,21 +923,23 @@ impl Footprint {
     }
 
     #[inline(never)]
+    pub(crate) fn new_scratch() -> Result<KBox<Self>> {
+        Ok(KBox::new(Self::empty(), GFP_KERNEL)?)
+    }
+
+    #[inline(never)]
+    pub(crate) fn fill_empty(&mut self, ranges: ring::Attachments) {
+        self.ranges = ranges;
+        self.whole = false;
+        self.objects = crate::vm::ObjectSpans::empty();
+    }
+
+    #[inline(never)]
     pub(crate) fn fill_in_vm(&mut self, cmd: &ring::DecodedCmd, vm: &Vm) {
         self.ranges = cmd.attachments;
         self.whole = cmd.render.render_flags
             & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0;
         self.objects = vm.attachment_objects(&cmd.attachments.ranges[..cmd.attachments.count]);
-    }
-
-    #[inline(never)]
-    pub(crate) fn of_in_vm(cmd: &ring::DecodedCmd, vm: &Vm) -> Option<Self> {
-        (cmd.attachments.count != 0).then(|| Self {
-            ranges: cmd.attachments,
-            whole: cmd.render.render_flags
-                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0,
-            objects: vm.attachment_objects(&cmd.attachments.ranges[..cmd.attachments.count]),
-        })
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -6845,6 +6847,8 @@ struct QueueInner {
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
     render_live: Option<KVVec<Option<LiveRender>>>,
+    render_scratch_fp: Option<KBox<Footprint>>,
+    render_scratch_fp_valid: bool,
     render_live_seq: u64,
     pending_render_ts: bool,
     pending_comp_ts: bool,
@@ -8380,14 +8384,14 @@ impl Queue {
             core::ptr::write_bytes(prog_ptr.cast::<u8>(), 0, PAGE_SIZE);
         }
         let render_pairs = spec.queue_render_pairs(num_clusters, num_cores);
-        let render_live = if spec.is_m5_family() || render_pairs > 1 {
+        let (render_live, render_scratch_fp) = if spec.is_m5_family() || render_pairs > 1 {
             let mut live = KVVec::new();
             live.resize(
                 render_pairs * render_depth(spec.is_m5_family(), render_pairs),
                 None, GFP_KERNEL,
             )?;
-            Some(live)
-        } else { None };
+            (Some(live), Some(Footprint::new_scratch()?))
+        } else { (None, None) };
         // SAFETY: `prog_ptr` is pinned by `progress_vmap` for the lifetime of `Queue`, and
         // `progress_timeline.detach()` runs in `PinnedDrop::drop` before `progress_vmap` drops.
         let progress_timeline =
@@ -8496,7 +8500,8 @@ impl Queue {
                     tier3_comp_fence: None, tier3_comp_qi: None, tier3_render_fence: None,
                     tier3_comp_ts_fence: None, tier3_render_ts_fence: None,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
-                    last_fs_kick: [None; RENDER_PAIRS_MAX], render_live, render_live_seq: 0,
+                    last_fs_kick: [None; RENDER_PAIRS_MAX], render_live,
+                    render_scratch_fp, render_scratch_fp_valid: false, render_live_seq: 0,
                     pending_render_ts: false, pending_comp_ts: false,
                     foreign_ts_writers: ForeignTsWriters::new(), kept_seq: 0,
                     last_sksm_reset_gen: 0, classic_room_since: None, classic_slot_since: None,
@@ -10275,52 +10280,71 @@ impl Queue {
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         fn resolve_render_hazards(
-            q: &Queue, g: &QueueInner, cmd: &DecodedCmd, rend_pair: usize, other_pair: usize,
+            q: &Queue, g: &mut QueueInner, cmd: &DecodedCmd, rend_pair: usize, other_pair: usize,
             other_busy: bool, paired_hal200: bool, retired: u64, stamp_val: u64,
             other_fs_kick: &mut Option<(u32, u64)>, other_stamp: &mut Option<u64>,
         ) -> [Option<(u32, u64)>; RENDER_PAIRS_MAX] {
             let mut hazards = [None; RENDER_PAIRS_MAX];
-            let Some(live) = g.render_live.as_ref() else { return hazards; };
-            let Some(f) = Footprint::of_in_vm(cmd, &q.vm).or_else(|| paired_hal200.then(|| {
-                Footprint {
-                    ranges: cmd.attachments, whole: false, objects: crate::vm::ObjectSpans::empty(),
-                }
-            })) else { return hazards; };
-            if paired_hal200 {
-                let prefix = render_prefix_target(cmd);
-                let retired_pairs = q.render_retired(g);
-                let depth = render_depth(false, q.render_pairs);
-                for (p, pair) in live.chunks_exact(depth).enumerate() {
-                    if let Some((kick, stamp)) =
-                        hal200_fragment_wait(pair, retired_pairs[p], prefix, &f) {
-                        hazards[p] = Some(kick);
-                        if p == other_pair { *other_stamp = Some(stamp); }
+            if g.render_live.is_none() {
+                g.render_scratch_fp_valid = false;
+                return hazards;
+            }
+            let Some(mut fp) = g.render_scratch_fp.take() else {
+                return hazards;
+            };
+            let has_fp = if g.render_scratch_fp_valid {
+                true
+            } else if cmd.attachments.count != 0 {
+                fp.fill_in_vm(cmd, &q.vm);
+                true
+            } else if paired_hal200 {
+                fp.fill_empty(cmd.attachments);
+                true
+            } else {
+                false
+            };
+            g.render_scratch_fp_valid = has_fp;
+            if has_fp {
+                if let Some(live) = g.render_live.as_ref() {
+                    if paired_hal200 {
+                        let prefix = render_prefix_target(cmd);
+                        let retired_pairs = q.render_retired(g);
+                        let depth = render_depth(false, q.render_pairs);
+                        for (p, pair) in live.chunks_exact(depth).enumerate() {
+                            if let Some((kick, stamp)) =
+                                hal200_fragment_wait(pair, retired_pairs[p], prefix, &fp)
+                            {
+                                hazards[p] = Some(kick);
+                                if p == other_pair { *other_stamp = Some(stamp); }
+                            }
+                        }
+                    } else if !render_covered(cmd) {
+                        let depth = render_depth(true, q.render_pairs);
+                        let start = rend_pair * depth;
+                        hazards[rend_pair] = prior_fragment(
+                            &live[start..start + depth], &fp, retired, stamp_val,
+                            q.render_pairs == 1,
+                        );
+                        if other_busy {
+                            hazards[other_pair] = q.render_overlap(g, &fp, Some(other_pair), 0)
+                                .map(|(_, kick, _)| kick);
+                        }
+                    } else if let Some(target) = cross_pair_prior(cmd, true) {
+                        if q.spec.is_m5_family() {
+                            hazards[rend_pair] = q.render_overlap(g, &fp, Some(rend_pair), target)
+                                .map(|(_, kick, _)| kick);
+                        }
+                        if other_busy {
+                            let overlap = q.render_overlap(g, &fp, Some(other_pair), target)
+                                .map(|(_, kick, _)| kick);
+                            *other_fs_kick = g.render_log.render_wait(
+                                target, other_pair, *other_fs_kick, overlap,
+                            );
+                        }
                     }
                 }
-            } else if !render_covered(cmd) {
-                let depth = render_depth(true, q.render_pairs);
-                let start = rend_pair * depth;
-                hazards[rend_pair] = prior_fragment(
-                    &live[start..start + depth], &f, retired, stamp_val,
-                    q.render_pairs == 1,
-                );
-                if other_busy {
-                    hazards[other_pair] = q.render_overlap(g, &f, Some(other_pair), 0)
-                        .map(|(_, kick, _)| kick);
-                }
-            } else if let Some(target) = cross_pair_prior(cmd, true) {
-                if q.spec.is_m5_family() {
-                    hazards[rend_pair] = q.render_overlap(g, &f, Some(rend_pair), target)
-                        .map(|(_, kick, _)| kick);
-                }
-                if other_busy {
-                    let overlap = q.render_overlap(g, &f, Some(other_pair), target)
-                        .map(|(_, kick, _)| kick);
-                    *other_fs_kick = g.render_log.render_wait(
-                        target, other_pair, *other_fs_kick, overlap,
-                    );
-                }
             }
+            g.render_scratch_fp = Some(fp);
             hazards
         }
         let mut other_stamp = None;
@@ -11027,29 +11051,32 @@ impl Queue {
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         fn record_sksm_render_live(
-            spec: &ChipSpec, vm: &Vm, render_pairs: usize, paired_hal200: bool,
-            g: &mut QueueInner, cmd: &DecodedCmd, rend_pair: usize, stamp_val: u64,
-            fs_qid_rec: u32, kick_ts: u64,
+            spec: &ChipSpec, render_pairs: usize, g: &mut QueueInner, cmd: &DecodedCmd,
+            rend_pair: usize, stamp_val: u64, fs_qid_rec: u32, kick_ts: u64,
         ) {
             g.render_live_seq = g.render_live_seq.wrapping_add(1);
             let seq = g.render_live_seq;
+            let has_fp = core::mem::take(&mut g.render_scratch_fp_valid);
             if let Some(live) = g.render_live.as_mut() {
                 let per_pair = render_depth(spec.is_m5_family(), render_pairs);
-                live[rend_pair * per_pair + (stamp_val as usize) % per_pair] =
-                    Footprint::of_in_vm(cmd, vm)
-                        .or_else(|| paired_hal200.then(|| Footprint {
-                            ranges: cmd.attachments, whole: false,
-                            objects: crate::vm::ObjectSpans::empty(),
-                        }))
-                        .map(|footprint| LiveRender {
-                            stamp: stamp_val, seq, ord: cmd.rseq,
-                            fs_kick: (fs_qid_rec, kick_ts), footprint,
+                let slot = &mut live[rend_pair * per_pair + (stamp_val as usize) % per_pair];
+                if has_fp {
+                    if let Some(fp) = g.render_scratch_fp.as_ref() {
+                        *slot = Some(LiveRender {
+                            stamp: stamp_val,
+                            seq,
+                            ord: cmd.rseq,
+                            fs_kick: (fs_qid_rec, kick_ts),
+                            footprint: **fp,
                         });
+                        return;
+                    }
+                }
+                *slot = None;
             }
         }
         record_sksm_render_live(
-            self.spec, &self.vm, self.render_pairs, paired_hal200, g, cmd, rend_pair,
-            stamp_val, fs_qid_rec, kick_ts,
+            self.spec, self.render_pairs, g, cmd, rend_pair, stamp_val, fs_qid_rec, kick_ts,
         );
         if self.spec.firmware_render_cross_waits() && fw_waits.has_host_ts() {
             g.foreign_ts_writers.record(fw_waits);
@@ -11185,14 +11212,17 @@ impl Queue {
         self.finish_deferred(KBox::into_inner(h), err);
     }
     #[inline(never)]
-    fn find_sksm_render_join(&self, g: &QueueInner, cmd: &DecodedCmd) -> Option<usize> {
+    fn find_sksm_render_join(&self, g: &mut QueueInner, cmd: &DecodedCmd) -> Option<usize> {
         if g.render_live.is_none() || cmd.attachments.count == 0 {
             return None;
         }
         let after = cross_pair_prior(cmd, true)?;
-        let mut footprint = Footprint::empty();
-        footprint.fill_in_vm(cmd, &self.vm);
-        self.render_overlap(g, &footprint, None, after).map(|(pair, _, _)| pair)
+        let mut fp = g.render_scratch_fp.take()?;
+        fp.fill_in_vm(cmd, &self.vm);
+        let pair = self.render_overlap(g, &fp, None, after).map(|(pair, _, _)| pair);
+        g.render_scratch_fp = Some(fp);
+        g.render_scratch_fp_valid = true;
+        pair
     }
     #[inline(never)]
     fn choose_sksm_render_pair(
@@ -12322,6 +12352,7 @@ impl Queue {
                     } else if !is_compute {
                         let layout = self.sksm_target_layout(cmd);
                         if g.sksm_render.is_none() { return Err(ENOMEM); }
+                        g.render_scratch_fp_valid = false;
                         // Replay bypasses placement only. submit_sksm_render rebuilds
                         // waits from the current generation's live fragment stamps.
                         if let Some(r) = head.as_ref().and_then(|h| h.replay.get(h.next)) {

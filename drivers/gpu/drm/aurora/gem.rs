@@ -833,51 +833,96 @@ pub(crate) enum PurgeOutcome {
     DisplacedNotPurged,
 }
 
-/// Purge a VM-private DONTNEED object while holding its DMA reservation lock
-/// across both GPU PTE displacement and `purge_locked()`, serializing against
-/// concurrent `GEM_MADVISE(WILLNEED)`.
-///
-/// # Safety
-///
-/// The caller holds the owning VM's lock so no other task can bind or restore
-/// this private object, and `displace` invalidates every GPU alias of `bo`.
-pub(crate) unsafe fn purge_advised(
-    bo: &AuroraBo,
-    displace: impl FnOnce(),
-) -> core::result::Result<u64, PurgeOutcome> {
-    // SAFETY: The referenced GEM object owns this reservation for its full lifetime.
-    let resv = unsafe { (*bo.as_raw()).resv };
-    // SAFETY: Non-blocking trylock; VM lock -> dma_resv is the canonical lock order.
-    if !unsafe { bindings::dma_resv_trylock(resv) } {
-        return Err(PurgeOutcome::Busy);
+struct ResvLockGuard(*mut bindings::dma_resv);
+
+impl Drop for ResvLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was acquired in `PurgeHold::try_begin`.
+        unsafe { bindings::dma_resv_unlock(self.0) };
     }
-    // SAFETY: Reservation lock is held above.
-    let madv = unsafe { bo.madv_locked() };
-    let bytes = bo.reservation.resident.load(Ordering::Relaxed);
-    // SAFETY: Reservation lock is held above.
-    let releasable = unsafe { bo.unleased_pages_releasable_locked() };
-    if madv <= 0 || bytes == 0 || !releasable {
-        bo.reservation.set_madv_locked(madv);
-        // SAFETY: Acquired above.
-        unsafe { bindings::dma_resv_unlock(resv) };
-        return Err(PurgeOutcome::Busy);
+}
+
+/// Holds a VM-private DONTNEED object's DMA reservation lock from validation through
+/// GPU PTE displacement (under the VM lock) and `purge_locked()` (which runs after the
+/// VM lock has been dropped so `drm_vma_node_unmap`, `dma_unmap_sgtable`, and
+/// `shmem_truncate_range` never stall concurrent VM binds or kicks).
+/// Field order matters: `_resv` drops before `bo` if a `PurgeHold` is dropped directly.
+pub(crate) struct PurgeHold {
+    _resv: ResvLockGuard,
+    bo: ARef<AuroraBo>,
+    bytes: u64,
+}
+
+impl PurgeHold {
+    /// Non-blocking trylock of `bo`'s reservation and eligibility check.
+    /// Canonical lock order: VM lock -> `dma_resv`.
+    /// On failure, returns `bo` so the caller can drop the temporary reference while still
+    /// holding the VM lock (keeping refcount >= 1 in direct reclaim).
+    pub(crate) fn try_begin(
+        bo: ARef<AuroraBo>,
+    ) -> core::result::Result<Self, (ARef<AuroraBo>, PurgeOutcome)> {
+        // SAFETY: The referenced GEM object owns this reservation for its full lifetime.
+        let resv = unsafe { (*bo.as_raw()).resv };
+        // SAFETY: Non-blocking trylock; VM lock -> dma_resv is the canonical lock order.
+        if !unsafe { bindings::dma_resv_trylock(resv) } {
+            return Err((bo, PurgeOutcome::Busy));
+        }
+        let guard = ResvLockGuard(resv);
+        // SAFETY: Reservation lock is held by `guard`.
+        let madv = unsafe { bo.madv_locked() };
+        let bytes = bo.reservation.resident.load(Ordering::Relaxed);
+        // SAFETY: Reservation lock is held by `guard`.
+        let releasable = unsafe { bo.unleased_pages_releasable_locked() };
+        if madv <= 0 || bytes == 0 || !releasable {
+            bo.reservation.set_madv_locked(madv);
+            drop(guard);
+            return Err((bo, PurgeOutcome::Busy));
+        }
+        Ok(Self {
+            _resv: guard,
+            bo,
+            bytes,
+        })
     }
-    displace();
-    bo.sg_backing_gen.fetch_add(1, Ordering::Release);
-    // SAFETY: Reservation lock is held, all GPU aliases were invalidated by `displace`,
-    // and the owning VM lock excludes new bindings or restores.
-    let res = unsafe { bo.purge_locked() };
-    let outcome = if res.is_ok() {
-        bo.reservation.set_madv_locked(-1);
-        Ok(bytes)
-    } else {
-        // SAFETY: Reservation lock is held above.
-        bo.reservation.set_madv_locked(unsafe { bo.madv_locked() });
-        Err(PurgeOutcome::DisplacedNotPurged)
-    };
-    // SAFETY: Acquired above.
-    unsafe { bindings::dma_resv_unlock(resv) };
-    outcome
+
+    #[inline]
+    pub(crate) fn bo(&self) -> &AuroraBo {
+        &self.bo
+    }
+
+    /// Finish purging `bo` after all GPU aliases have been displaced to scratch and TLB-flushed,
+    /// and the owning VM lock has been released. Holding `dma_resv` serializes against
+    /// `GEM_MADVISE(WILLNEED)` and concurrent page-table restores. If purging fails after
+    /// displacement, `on_not_purged` runs before releasing `dma_resv` so the caller can mark
+    /// the VM's residency closed before `WILLNEED` can report the BO retained.
+    /// Returns the owned `ARef<AuroraBo>` after unlocking `dma_resv` so direct reclaim can
+    /// hand it to [`crate::fence::TsReaper`] without dropping it in reclaim context.
+    ///
+    /// # Safety
+    ///
+    /// Every GPU alias of `bo` has been displaced and TLB-invalidated before calling this.
+    pub(crate) unsafe fn finish(
+        self,
+        on_not_purged: impl FnOnce(),
+    ) -> (ARef<AuroraBo>, core::result::Result<u64, PurgeOutcome>) {
+        let Self { _resv, bo, bytes } = self;
+        bo.sg_backing_gen.fetch_add(1, Ordering::Release);
+        // SAFETY: Reservation lock is held by `_resv`, all GPU aliases were invalidated, and
+        // `purge_locked()` re-checks `is_purgeable`, `idle_pages_releasable_locked`, and
+        // `sgt_access == 0` before clearing the shmem backing.
+        let res = unsafe { bo.purge_locked() };
+        let outcome = if res.is_ok() {
+            bo.reservation.set_madv_locked(-1);
+            Ok(bytes)
+        } else {
+            // SAFETY: Reservation lock is held by `_resv`.
+            bo.reservation.set_madv_locked(unsafe { bo.madv_locked() });
+            on_not_purged();
+            Err(PurgeOutcome::DisplacedNotPurged)
+        };
+        drop(_resv);
+        (bo, outcome)
+    }
 }
 
 /// Non-blocking check that `bo`'s pages can be released (no active SG lease, vmap, or pin).
