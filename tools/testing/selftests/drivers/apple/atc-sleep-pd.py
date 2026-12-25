@@ -18,6 +18,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[5]
 ATC_C = ROOT / 'drivers/phy/apple/atc.c'
 T8140_PMGR = ROOT / 'arch/arm64/boot/dts/apple/t8140-pmgr.dtsi'
+T8140_PMGR_AURORA = ROOT / 'arch/arm64/boot/dts/apple/t8140-pmgr-aurora.dtsi'
 
 
 def extract_function(source, signature):
@@ -513,12 +514,15 @@ def build_and_run(code, tmpdir, name):
 
 
 def check_t8140_dts():
-    dts = T8140_PMGR.read_text()
-    m = re.search(r'ps_atc0_common:\s*power-controller@3e8\s*\{([^}]*)\}', dts)
-    assert m, 'ps_atc0_common node missing from t8140-pmgr.dtsi'
+    base = T8140_PMGR.read_text()
+    assert re.search(r'ps_atc0_common:\s*power-controller@3e8\s*\{', base), \
+        'ps_atc0_common node missing from t8140-pmgr.dtsi'
+    overlay = T8140_PMGR_AURORA.read_text()
+    m = re.search(r'&ps_atc0_common\s*\{([^}]*)\}', overlay)
+    assert m, '&ps_atc0_common override missing from t8140-pmgr-aurora.dtsi'
     block = m.group(1)
     assert 'power-domains = <&ps_afisocni2>, <&ps_atc0_usb_aon>;' in block, block
-    print('ok 7 - t8140-pmgr.dtsi confirms ps_afisocni2 precedes ps_atc0_usb_aon on ps_atc0_common')
+    print('ok 7 - t8140-pmgr-aurora.dtsi confirms ps_afisocni2 precedes ps_atc0_usb_aon on ps_atc0_common')
 
 
 def main():

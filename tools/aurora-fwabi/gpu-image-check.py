@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Check the GPU firmware loaded-image sizes in drivers/gpu/drm/asahi against
-drivers/gpu/drm/asahi/gpu-fw-images.json.
+tools/aurora-fwabi/facts/asahi/gpu-fw-images.json.
 
 A GPU firmware image (one role of one GPU, per silicon revision member) is a
 list of segments: offset from the first segment and size. The driver's view
@@ -36,6 +36,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ASAHI = ROOT / 'drivers/gpu/drm/asahi'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/asahi/gpu-fw-images.json'
 UPPER = 0xfffffc0000000000
 
 # (file under drivers/gpu/drm/asahi, block, build, ((image, role, member), ...)).
@@ -322,7 +323,7 @@ def sites(root):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--facts', default=ASAHI / 'gpu-fw-images.json')
+    ap.add_argument('--facts', default=FACTS)
     ap.add_argument('--check', metavar='DIR')
     ap.add_argument('--list', metavar='DIR')
     a = ap.parse_args()

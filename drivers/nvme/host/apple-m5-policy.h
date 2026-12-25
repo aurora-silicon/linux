@@ -11,22 +11,8 @@ struct apple_nvme_m5_policy {
 	unsigned int drain_ms, flush_ms, shn_ms, shn_max_ms, wd2_margin_ms, rebuild_ms;
 };
 
-/* T6050's ANS2 in a system sleep: the namespace flushed, the controller's shutdown, the bounds. */
-static const struct apple_nvme_m5_policy apple_nvme_t6050_sleep_policy = {
-	.flush_nsid = 1,
-	.shn = NVME_CC_SHN_MASK,
-	.drain_ms = 1000,
-	.flush_ms = 10000,
-	/*
-	 * As long as macOS waits for it, from its device suspend: the controller saves its
-	 * context first, which can take seconds (1.7 s in one macOS sleep). Capped well
-	 * inside T6050's 120 s WD2 sleep watchdog (WDT_SUSPEND_SECS) with rollback margin.
-	 */
-	.shn_ms = 35000,
-	.shn_max_ms = 60000,
-	.wd2_margin_ms = 20000,
-	.rebuild_ms = 10000,
-};
+/* One object: apple_nvme_m5_sleep() compares its address. */
+extern const struct apple_nvme_m5_policy apple_nvme_t6050_sleep_policy;
 
 enum apple_nvme_m5_phase {
 	APPLE_M5_ANS_LIVE,
