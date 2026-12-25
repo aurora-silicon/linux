@@ -1,6 +1,26 @@
 #!/usr/bin/ash
 # SPDX-License-Identifier: GPL-2.0-only
-# mkinitcpio runtime hook for FileVault SEP ANS root unlock and staged migration.
+# mkinitcpio runtime hook for SEP verified-boot LUKS2 / FileVault ANS root unlock and staged migration.
+
+_aurora_sep_unlock() {
+	local vol_uuid="$1" vol_name="$2" allow_discards="$3"
+	local dev="/dev/disk/by-uuid/$vol_uuid" i=0
+
+	while [ ! -b "$dev" ] && [ "$i" -lt 60 ]; do
+		sleep 0.5
+		i=$((i + 1))
+	done
+	if [ ! -b "$dev" ]; then
+		echo "aurora-sep-luks: timed out waiting for $dev" >&2
+		return 1
+	fi
+	if [ ! -b "/dev/mapper/$vol_name" ]; then
+		# Tries native SEP verified-boot policy first, falling back to
+		# passphrase or recovery key if the boot chain changed.
+		# shellcheck disable=SC2086
+		aurora-sep-luks open $allow_discards "$dev" "$vol_name"
+	fi
+}
 
 _aurora_stage_failed() {
 	# mkinitcpio ignores run_hook's return value. Replace init with the shell.
@@ -22,20 +42,25 @@ _aurora_execute_stage() {
 }
 
 run_hook() {
-	local ans_uuid="" ans_name="root" boot_spec="" allow_discards=""
+	local ans_uuid="" ans_name="root" luks_uuid="" luks_name="root"
+	local boot_spec="" allow_discards=""
 	local arg mnt="/run/aurora-sep-boot" dev="" cand=""
 
 	for arg in $(cat /proc/cmdline); do
 		case "$arg" in
 		aurora.sep.ans.uuid=*) ans_uuid="${arg#aurora.sep.ans.uuid=}" ;;
 		aurora.sep.ans.name=*) ans_name="${arg#aurora.sep.ans.name=}" ;;
+		aurora.sep.luks.uuid=*) luks_uuid="${arg#aurora.sep.luks.uuid=}" ;;
+		aurora.sep.luks.name=*) luks_name="${arg#aurora.sep.luks.name=}" ;;
 		aurora.sep.boot=*) boot_spec="${arg#aurora.sep.boot=}" ;;
 		rd.luks.options=*discard*) allow_discards="--allow-discards" ;;
 		esac
 	done
 
+	modprobe -q apple_sep 2>/dev/null || true
 	modprobe -q apple_sep_ans 2>/dev/null || true
 	modprobe -q dm_inlinecrypt 2>/dev/null || true
+	modprobe -q dm_crypt 2>/dev/null || true
 
 	mkdir -p "$mnt" || _aurora_stage_failed
 	if [ -f /boot/aurora-sep-luks/stage.conf ]; then
@@ -64,19 +89,9 @@ run_hook() {
 	rmdir "$mnt" 2>/dev/null || true
 
 	if [ -n "$ans_uuid" ]; then
-		dev="/dev/disk/by-uuid/$ans_uuid"
-		local i=0
-		while [ ! -b "$dev" ] && [ "$i" -lt 60 ]; do
-			sleep 0.5
-			i=$((i + 1))
-		done
-		if [ ! -b "$dev" ]; then
-			echo "aurora-sep-luks: timed out waiting for $dev" >&2
-			return 1
-		fi
-		if [ ! -b "/dev/mapper/$ans_name" ]; then
-			# shellcheck disable=SC2086
-			aurora-sep-luks open $allow_discards "$dev" "$ans_name"
-		fi
+		_aurora_sep_unlock "$ans_uuid" "$ans_name" "$allow_discards" || return 1
+	fi
+	if [ -n "$luks_uuid" ]; then
+		_aurora_sep_unlock "$luks_uuid" "$luks_name" "$allow_discards" || return 1
 	fi
 }

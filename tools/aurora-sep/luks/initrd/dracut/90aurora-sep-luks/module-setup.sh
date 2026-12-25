@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Dracut module for FileVault SEP ANS root unlock and staged root encryption/migration.
+# Dracut module for SEP verified-boot LUKS2 / FileVault ANS root unlock and staged migration.
 
 check() {
 	require_binaries aurora-sep-luks || return 1
@@ -13,7 +13,7 @@ depends() {
 }
 
 installkernel() {
-	instmods apple-sep apple_sep apple-sep-ans apple_sep_ans dm-inlinecrypt dm_inlinecrypt btrfs
+	instmods apple-sep apple_sep apple-sep-ans apple_sep_ans dm-inlinecrypt dm_inlinecrypt dm-crypt dm_crypt btrfs
 }
 
 install() {
