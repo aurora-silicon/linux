@@ -238,6 +238,8 @@ struct dwc3_apple {
 	bool usb3_host_owed;
 	int usb3_host_ret;
 	struct notifier_block pm_nb;
+	/* Refuses a hibernation before any notifier stops a port, see dwc3_apple_pm_check() */
+	struct notifier_block pm_check_nb;
 	/* Kept through a deep sleep, with the PHY's hibernation, and the GUID it had. */
 	bool sleep_in_place;
 	u32 sleep_guid;
@@ -2395,6 +2397,15 @@ static int dwc3_apple_disk_in_use(struct device *dev, void *data)
 	return device_for_each_child(dev, NULL, dwc3_apple_disk_in_use);
 }
 
+/* Whether this port is a host with a disk in use somewhere behind it. */
+static bool dwc3_apple_host_disk_in_use(struct dwc3_apple *appledwc)
+{
+	lockdep_assert_held(&appledwc->lock);
+	return !appledwc->shutting_down && appledwc->state == DWC3_APPLE_HOST &&
+	       appledwc->dwc.xhci &&
+	       dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL);
+}
+
 /*
  * Asked before a deep sleep starts. If dwc3_apple_sleep_prepare_work() would stop the host,
  * a disk in use on it is gone for good, and what was still being written to it is lost.
@@ -2411,9 +2422,7 @@ static bool dwc3_apple_vetoes_deep(struct device *dev)
 		return false;
 	appledwc = to_dwc3_apple(dwc);
 	scoped_guard(mutex, &appledwc->lock) {
-		if (appledwc->shutting_down || appledwc->state != DWC3_APPLE_HOST ||
-		    !appledwc->dwc.xhci ||
-		    !dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))
+		if (!dwc3_apple_host_disk_in_use(appledwc))
 			return false;
 	}
 
@@ -2763,6 +2772,47 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	return NOTIFY_DONE;
 }
 
+/*
+ * A hibernation stops every host (see dwc3_apple_pm_notify()), and the file systems are only
+ * synced after the notifiers: a disk in use would be gone with what was still to be written to
+ * it. There is no lighter sleep to fall back to, so refuse. This runs ahead of the notifiers
+ * that stop this port, the others and their USB4 routers, so a refusal leaves them all running.
+ * A restore is not refused: the image replaces this kernel, disks and all.
+ */
+static int dwc3_apple_pm_check(struct notifier_block *nb, unsigned long action, void *unused)
+{
+	struct dwc3_apple *appledwc = container_of(nb, struct dwc3_apple, pm_check_nb);
+	bool in_use;
+
+	if (action != PM_HIBERNATION_PREPARE)
+		return NOTIFY_DONE;
+	/* Never wait here: a teardown that holds the lock may wait for this notifier chain. */
+	if (!mutex_trylock(&appledwc->lock))
+		return notifier_from_errno(-EBUSY);
+	in_use = dwc3_apple_host_disk_in_use(appledwc);
+	mutex_unlock(&appledwc->lock);
+	if (!in_use)
+		return NOTIFY_DONE;
+
+	dev_err(appledwc->dev,
+		"a disk on this port is in use and would be lost: refusing hibernation\n");
+	return notifier_from_errno(-EBUSY);
+}
+
+static void dwc3_apple_pm_check_init(struct dwc3_apple *appledwc)
+{
+	appledwc->pm_check_nb.notifier_call = dwc3_apple_pm_check;
+	/* Ahead of the USB4 ports (40): powering one off takes the disks behind it too. */
+	appledwc->pm_check_nb.priority = 120;
+}
+
+static void dwc3_apple_pm_check_remove(void *data)
+{
+	struct dwc3_apple *appledwc = data;
+
+	unregister_pm_notifier(&appledwc->pm_check_nb);
+}
+
 static void dwc3_apple_pm_notifier_remove(void *data)
 {
 	struct dwc3_apple *appledwc = data;
@@ -3067,6 +3117,13 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, dwc3_apple_pm_notifier_remove, appledwc);
 	if (ret)
 		return ret;
+	dwc3_apple_pm_check_init(appledwc);
+	ret = register_pm_notifier(&appledwc->pm_check_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, dwc3_apple_pm_check_remove, appledwc);
+	if (ret)
+		return ret;
 	ret = devm_apple_sleep_deep_veto(dev, dwc3_apple_vetoes_deep);
 	if (ret)
 		return ret;
@@ -3264,7 +3321,7 @@ static void dwc3_apple_pm_test_hub_check(struct work_struct *work)
 }
 
 static struct dwc3_apple_pm_test_ctx *
-dwc3_apple_pm_test_alloc(struct kunit *test)
+dwc3_apple_pm_test_alloc_named(struct kunit *test, const char *name)
 {
 	struct dwc3_apple_pm_test_ctx *ctx;
 	struct dwc3_apple *appledwc;
@@ -3272,7 +3329,7 @@ dwc3_apple_pm_test_alloc(struct kunit *test)
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
-	dev = kunit_device_register(test, "dwc3-apple-pm-test");
+	dev = kunit_device_register(test, name);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 
 	appledwc = &ctx->appledwc;
@@ -3286,11 +3343,17 @@ dwc3_apple_pm_test_alloc(struct kunit *test)
 			  dwc3_apple_pm_test_start_work);
 	INIT_DELAYED_WORK(&appledwc->hub_check, dwc3_apple_pm_test_hub_check);
 	appledwc->pm_nb.notifier_call = dwc3_apple_pm_notify;
+	dwc3_apple_pm_check_init(appledwc);
 	appledwc->sleep_phase = DWC3_APPLE_SLEEP_IDLE;
 	appledwc->sleep_pm_online = true;
 	device_enable_async_suspend(dev);
 
 	return ctx;
+}
+
+static struct dwc3_apple_pm_test_ctx *dwc3_apple_pm_test_alloc(struct kunit *test)
+{
+	return dwc3_apple_pm_test_alloc_named(test, "dwc3-apple-pm-test");
 }
 
 static void dwc3_apple_pm_restore_prepare_and_post_test(struct kunit *test)
@@ -3397,14 +3460,10 @@ static void dwc3_apple_disk_test_remove(void *data)
 	put_disk(disk);
 }
 
-/* A disk below the port turns a deep sleep into a light one only while something uses it. */
-static void dwc3_apple_disk_in_use_veto_test(struct kunit *test)
+/* Makes the port a host, with an xHCI that has nothing behind it. */
+static void dwc3_apple_disk_test_host(struct kunit *test, struct dwc3_apple *appledwc)
 {
-	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
-	struct dwc3_apple *appledwc = &ctx->appledwc;
 	struct platform_device *xhci;
-	struct gendisk *disk;
-	struct file *file;
 
 	dev_set_drvdata(appledwc->dev, &appledwc->dwc);
 	xhci = kunit_platform_device_alloc(test, "dwc3-apple-disk-test", PLATFORM_DEVID_AUTO);
@@ -3412,31 +3471,148 @@ static void dwc3_apple_disk_in_use_veto_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, xhci), 0);
 	appledwc->dwc.xhci = xhci;
 	appledwc->state = DWC3_APPLE_HOST;
-	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+}
+
+static struct gendisk *dwc3_apple_disk_test_add(struct kunit *test, struct dwc3_apple *appledwc)
+{
+	struct gendisk *disk;
 
 	disk = blk_alloc_disk(NULL, NUMA_NO_NODE);
 	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(disk));
 	disk->fops = &dwc3_apple_disk_test_fops;
 	strscpy(disk->disk_name, "dwc3appletest", DISK_NAME_LEN);
-	if (device_add_disk(&xhci->dev, disk, NULL)) {
+	if (device_add_disk(&appledwc->dwc.xhci->dev, disk, NULL)) {
 		put_disk(disk);
 		KUNIT_FAIL_AND_ABORT(test, "no test disk");
 	}
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dwc3_apple_disk_test_remove, disk),
 			0);
+	return disk;
+}
+
+static struct file *dwc3_apple_disk_test_open(struct kunit *test, struct gendisk *disk)
+{
+	struct file *file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
+
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	return file;
+}
+
+static void dwc3_apple_disk_test_close(struct file *file)
+{
+	bdev_fput(file);
+	/* A kernel thread's last fput is deferred. */
+	flush_delayed_fput();
+}
+
+/* A disk below the port turns a deep sleep into a light one only while something uses it. */
+static void dwc3_apple_disk_in_use_veto_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
+	struct dwc3_apple *appledwc = &ctx->appledwc;
+	struct gendisk *disk;
+	struct file *file;
+
+	dwc3_apple_disk_test_host(test, appledwc);
 	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
 
-	file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
-	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	disk = dwc3_apple_disk_test_add(test, appledwc);
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+
+	file = dwc3_apple_disk_test_open(test, disk);
 	KUNIT_EXPECT_TRUE(test, dwc3_apple_vetoes_deep(appledwc->dev));
 	/* Not a host any more: nothing of it to lose */
 	appledwc->state = DWC3_APPLE_NO_CABLE;
 	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
 	appledwc->state = DWC3_APPLE_HOST;
-	bdev_fput(file);
-	/* A kernel thread's last fput is deferred. */
-	flush_delayed_fput();
+	dwc3_apple_disk_test_close(file);
 	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+}
+
+/* One PREPARE as the PM core sends it: POST rolls back what ran before a refusal. */
+static int dwc3_apple_disk_test_prepare(struct blocking_notifier_head *chain,
+					unsigned long prepare, unsigned long post)
+{
+	return notifier_to_errno(blocking_notifier_call_chain_robust(chain, prepare, post, NULL));
+}
+
+/* The works of the test do not end the epoch as the driver's do. */
+static void dwc3_apple_disk_test_idle(struct dwc3_apple *appledwc)
+{
+	flush_work(&appledwc->sleep_stop_work);
+	flush_delayed_work(&appledwc->sleep_start_work);
+	appledwc->sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+}
+
+/*
+ * Two ports, the disk on the one asked last: a disk in use refuses the hibernation before
+ * either host is stopped, one that is only attached does not, and other transitions go on.
+ */
+static void dwc3_apple_disk_in_use_hibernation_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx[2];
+	struct blocking_notifier_head *chain;
+	struct gendisk *disk;
+	struct file *file;
+	int i;
+
+	chain = kunit_kzalloc(test, sizeof(*chain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, chain);
+	BLOCKING_INIT_NOTIFIER_HEAD(chain);
+	for (i = 0; i < 2; i++) {
+		ctx[i] = dwc3_apple_pm_test_alloc_named(test, i ? "dwc3-apple-pm-test1" :
+								  "dwc3-apple-pm-test0");
+		dwc3_apple_disk_test_host(test, &ctx[i]->appledwc);
+		blocking_notifier_chain_register(chain, &ctx[i]->appledwc.pm_nb);
+		blocking_notifier_chain_register(chain, &ctx[i]->appledwc.pm_check_nb);
+	}
+	disk = dwc3_apple_disk_test_add(test, &ctx[1]->appledwc);
+
+	file = dwc3_apple_disk_test_open(test, disk);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_disk_test_prepare(chain, PM_HIBERNATION_PREPARE,
+							   PM_POST_HIBERNATION), -EBUSY);
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, ctx[i]->appledwc.sleep_phase, DWC3_APPLE_SLEEP_IDLE);
+		KUNIT_EXPECT_FALSE(test, ctx[i]->appledwc.sleep_hibernate);
+		if (IS_ENABLED(CONFIG_PM_SLEEP))
+			KUNIT_EXPECT_TRUE(test,
+					  device_async_suspend_enabled(ctx[i]->appledwc.dev));
+		dwc3_apple_disk_test_idle(&ctx[i]->appledwc);
+		KUNIT_EXPECT_EQ(test, atomic_read(&ctx[i]->stop_runs), 0);
+		KUNIT_EXPECT_EQ(test, atomic_read(&ctx[i]->start_runs), 0);
+	}
+
+	/* A sleep has its own answer to the disk, and a restore replaces this kernel. */
+	KUNIT_EXPECT_EQ(test, dwc3_apple_disk_test_prepare(chain, PM_SUSPEND_PREPARE,
+							   PM_POST_SUSPEND), 0);
+	blocking_notifier_call_chain(chain, PM_POST_SUSPEND, NULL);
+	for (i = 0; i < 2; i++)
+		dwc3_apple_disk_test_idle(&ctx[i]->appledwc);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_disk_test_prepare(chain, PM_RESTORE_PREPARE,
+							   PM_POST_RESTORE), 0);
+	blocking_notifier_call_chain(chain, PM_POST_RESTORE, NULL);
+	for (i = 0; i < 2; i++) {
+		dwc3_apple_disk_test_idle(&ctx[i]->appledwc);
+		KUNIT_EXPECT_EQ(test, atomic_read(&ctx[i]->stop_runs), 2);
+	}
+
+	/* A port that is busy is refused without waiting for it. */
+	mutex_lock(&ctx[1]->appledwc.lock);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_pm_check(&ctx[1]->appledwc.pm_check_nb,
+						  PM_HIBERNATION_PREPARE, NULL),
+			notifier_from_errno(-EBUSY));
+	mutex_unlock(&ctx[1]->appledwc.lock);
+
+	dwc3_apple_disk_test_close(file);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_disk_test_prepare(chain, PM_HIBERNATION_PREPARE,
+							   PM_POST_HIBERNATION), 0);
+	blocking_notifier_call_chain(chain, PM_POST_HIBERNATION, NULL);
+	for (i = 0; i < 2; i++) {
+		dwc3_apple_disk_test_idle(&ctx[i]->appledwc);
+		KUNIT_EXPECT_EQ(test, atomic_read(&ctx[i]->stop_runs), 3);
+		cancel_delayed_work_sync(&ctx[i]->appledwc.sleep_start_work);
+		cancel_work_sync(&ctx[i]->appledwc.sleep_stop_work);
+	}
 }
 #endif
 
@@ -3445,6 +3621,7 @@ static struct kunit_case dwc3_apple_pm_test_cases[] = {
 	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(dwc3_apple_disk_in_use_veto_test),
+	KUNIT_CASE(dwc3_apple_disk_in_use_hibernation_test),
 #endif
 	{}
 };
