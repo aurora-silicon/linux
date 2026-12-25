@@ -2490,6 +2490,8 @@ static void ptmon_hib_restore_user_mm(void)
 	}
 }
 
+static int ptmon_hibernate_cpu_disable(int sleep_cpu);
+
 static int ptmon_hibernate_snapshot_begin(void)
 {
 	struct mm_struct *mm = current->active_mm;
@@ -2506,6 +2508,10 @@ static int ptmon_hibernate_snapshot_begin(void)
 		pr_err("hibernate: pre-allocated snapshot buffers unavailable\n");
 		return -ENOMEM;
 	}
+
+	rc = ptmon_hibernate_cpu_disable(raw_smp_processor_id());
+	if (rc)
+		return rc;
 
 	/*
 	 * Detach CPU 0 to reserved_pg_dir with native 16 KiB TG0 before
