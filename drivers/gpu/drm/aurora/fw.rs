@@ -826,9 +826,14 @@ impl QuarantineWaiting {
     }
 
     /// A graph in quarantine stays there until firmware stops for good.
-    pub(crate) fn hold(&self, held_until_stop: &mut bool) {
-        self.left(*held_until_stop);
+    /// Returns `true` when this call newly transitioned the graph into the held state.
+    pub(crate) fn hold(&self, held_until_stop: &mut bool) -> bool {
+        if *held_until_stop {
+            return false;
+        }
+        self.left(false);
         *held_until_stop = true;
+        true
     }
 
     pub(crate) fn sweep_due(&self) -> bool { self.0.load(Ordering::Relaxed) != 0 }
@@ -3032,6 +3037,8 @@ impl kernel::debugfs::Writer for CachedPoolView {
             ("queue_parked_qid", s.queue_parked_qid),
             ("queue_park_timeout", s.queue_park_timeout),
             ("render_pool_pressure_timeout", s.render_pool_pressure_timeout),
+            ("quarantine_held_comp", u64::from(self.0.quarantine_held_comp.load(Ordering::Relaxed))),
+            ("quarantine_held_render", u64::from(self.0.quarantine_held_render.load(Ordering::Relaxed))),
         ] {
             writeln!(f, "{}={}", k, v)?;
         }
@@ -3362,6 +3369,8 @@ pub(crate) struct FwPool {
     dev: *mut bindings::device,
     spec: &'static ChipSpec,
     uat: Arc<Uat>,
+    quarantine_held_comp: AtomicU32,
+    quarantine_held_render: AtomicU32,
     #[pin]
     inner: Mutex<FwPoolInner>,
 }
@@ -3384,12 +3393,29 @@ impl FwPool {
         Arc::pin_init(
             pin_init!(Self {
                 dev, spec, uat,
+                quarantine_held_comp: AtomicU32::new(0),
+                quarantine_held_render: AtomicU32::new(0),
                 inner <- new_mutex!(FwPoolInner {
                     cursor_va: start, ..Default::default()
                 }),
             }),
             GFP_KERNEL,
         )
+    }
+
+    fn note_quarantine_held(&self, render: bool) {
+        let slot = if render { &self.quarantine_held_render } else { &self.quarantine_held_comp };
+        slot.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_quarantine_unheld(&self, render: bool) {
+        let slot = if render { &self.quarantine_held_render } else { &self.quarantine_held_comp };
+        let _ = slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
+
+    fn clear_quarantine_held(&self) {
+        self.quarantine_held_comp.store(0, Ordering::Relaxed);
+        self.quarantine_held_render.store(0, Ordering::Relaxed);
     }
 
     fn recycle(&self, gpu_va: u64, size: usize) {
@@ -12549,6 +12575,21 @@ impl Firmware {
         }
     }
 
+    pub(crate) fn note_quarantine_held(&self, render: bool) {
+        self.pool.note_quarantine_held(render);
+    }
+
+    fn log_sksm_quarantine_hold(
+        &self, kind: &str, qid: u32, asid: u32, submitted: u64, prod: u32, done: u32,
+    ) {
+        if let Some(dev) = self.dev() {
+            dev_warn!(dev,
+                "holding quarantined v26b123 SKSM {} qid={} asid={} submitted={} prod={} done={} until final firmware stop\n",
+                kind, qid, asid, submitted, prod, done,
+            );
+        }
+    }
+
     fn publish_sksm_recovery_targets(&self) -> u32 {
         if self.spec.is_sksm_v26b123() { return 0; }
         let mut updated = 0u32;
@@ -13479,12 +13520,89 @@ impl Firmware {
         }
     }
 
+    #[inline(never)]
+    fn escalate_unkilled_v26b123_quarantine(&self, cur_rgen: u64) {
+        let mut next_comp = 0usize;
+        loop {
+            let picked = {
+                let mut q = self.quarantined_sksm_comp.lock();
+                let mut found = None;
+                for (i, slot) in q.iter_mut().enumerate().skip(next_comp) {
+                    if let Some(g) = slot.as_mut() {
+                        if let Some((ctx, seed)) = g.begin_v26b123_kill_escalation(cur_rgen) {
+                            found = Some((i, ctx, seed));
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            let Some((i, ctx, seed)) = picked else { break; };
+            next_comp = i + 1;
+            let actual = ctx.kill(seed, true, false);
+            if actual != seed {
+                let mut q = self.quarantined_sksm_comp.lock();
+                if let Some(g) = q[i].as_mut() {
+                    g.finish_v26b123_kill_escalation(&ctx, seed, actual);
+                }
+            }
+        }
+        let mut next_rend = 0usize;
+        loop {
+            let picked = {
+                let mut q = self.quarantined_sksm_render.lock();
+                let mut found = None;
+                for (i, slot) in q.iter_mut().enumerate().skip(next_rend) {
+                    if let Some(g) = slot.as_mut() {
+                        if let Some((ctx, seed)) = g.begin_v26b123_kill_escalation(cur_rgen) {
+                            found = Some((i, ctx, seed));
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            let Some((i, ctx, seed)) = picked else { break; };
+            next_rend = i + 1;
+            let actual = ctx.kill(seed, true, false);
+            if actual != seed {
+                let mut q = self.quarantined_sksm_render.lock();
+                if let Some(g) = q[i].as_mut() {
+                    g.finish_v26b123_kill_escalation(&ctx, seed, actual);
+                }
+            }
+        }
+    }
+
     pub(crate) fn reclaim_quarantined_sksm(&self) {
         self.post_held_kills();
         let cur_rgen = self.reset_generation();
         let stopped = self.stopped();
         if !self.is_healthy() && !self.stopped() { return; }
         if !stopped && self.is_classic_recovering() { return; }
+        if !stopped && self.spec.is_sksm_v26b123() {
+            self.escalate_unkilled_v26b123_quarantine(cur_rgen);
+            for g in self.quarantined_sksm_comp.lock().iter_mut().flatten() {
+                let pending = self.channel_ack_pending(&[g.qid], false);
+                if g.should_hold_until_stop(pending, |c| self.was_cookie_killed(c))
+                    && self.sksm_quarantine_waiting.hold(&mut g.held_until_stop)
+                {
+                    self.note_quarantine_held(false);
+                    let (qid, asid, submitted, prod, done) = g.hold_log_info();
+                    self.log_sksm_quarantine_hold("compute", qid, asid, submitted, prod, done);
+                }
+            }
+            for g in self.quarantined_sksm_render.lock().iter_mut().flatten() {
+                let pending = self.channel_ack_pending(&g.qids(), false);
+                if g.should_hold_until_stop(pending, |c| self.was_cookie_killed(c))
+                    && self.sksm_quarantine_waiting.hold(&mut g.held_until_stop)
+                {
+                    self.note_quarantine_held(true);
+                    let (qid, asid, submitted, prod, done) = g.hold_log_info();
+                    self.log_sksm_quarantine_hold("render", qid, asid, submitted, prod, done);
+                }
+            }
+        }
         reclaim_ready(
             &self.quarantined_sksm_comp,
             |g| {
@@ -13492,6 +13610,7 @@ impl Firmware {
                     && !self.channel_ack_pending(&[g.qid], false)
             },
             |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(false); }
                 self.sksm_quarantine_waiting.left(g.held_until_stop);
                 crate::queue::SksmComputeGraph::leave_quarantine(g, self, stopped)
             },
@@ -13503,6 +13622,7 @@ impl Firmware {
                     && !self.channel_ack_pending(&g.qids(), false)
             },
             |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(true); }
                 self.sksm_quarantine_waiting.left(g.held_until_stop);
                 crate::queue::SksmRenderGraph::leave_quarantine(g, self, stopped)
             },
@@ -14647,10 +14767,14 @@ impl Firmware {
     fn stage_a_hold_quarantine(&self) {
         let waiting = &self.sksm_quarantine_waiting;
         for g in self.quarantined_sksm_comp.lock().iter_mut().flatten() {
-            waiting.hold(&mut g.held_until_stop);
+            if waiting.hold(&mut g.held_until_stop) {
+                self.note_quarantine_held(false);
+            }
         }
         for g in self.quarantined_sksm_render.lock().iter_mut().flatten() {
-            waiting.hold(&mut g.held_until_stop);
+            if waiting.hold(&mut g.held_until_stop) {
+                self.note_quarantine_held(true);
+            }
         }
     }
 
@@ -15638,6 +15762,7 @@ impl Firmware {
             if next.is_none() { break; }
         }
         self.sksm_quarantine_waiting.clear();
+        self.pool.clear_quarantine_held();
         drop(core::mem::take(&mut *self.held_kills.lock()));
         loop {
             let next = self.quarantined_classic_comp.lock().iter_mut().find_map(Option::take);
