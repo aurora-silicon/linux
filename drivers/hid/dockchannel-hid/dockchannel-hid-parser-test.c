@@ -837,19 +837,26 @@ static void dchid_handle_packet_restore_resync_test(struct kunit *test)
 static void dchid_open_rejects_rebuilding_iface_test(struct kunit *test)
 {
 	struct dchid_iface *iface = test->priv;
-	struct hid_device stale_hdev = { .driver_data = iface };
-	struct hid_device other_hdev = { .driver_data = iface };
+	struct hid_device *stale_hdev, *other_hdev;
 
-	iface->hid = &stale_hdev;
+	/* Too large for the stack. */
+	stale_hdev = kunit_kzalloc(test, sizeof(*stale_hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, stale_hdev);
+	other_hdev = kunit_kzalloc(test, sizeof(*other_hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, other_hdev);
+	stale_hdev->driver_data = iface;
+	other_hdev->driver_data = iface;
+
+	iface->hid = stale_hdev;
 	iface->rebuild = true;
-	KUNIT_EXPECT_EQ(test, dchid_open(&stale_hdev), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dchid_open(stale_hdev), -ENODEV);
 
 	iface->rebuild = false;
-	KUNIT_EXPECT_EQ(test, dchid_open(&other_hdev), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dchid_open(other_hdev), -ENODEV);
 
 	init_completion(&iface->ready);
 	complete_all(&iface->ready);
-	KUNIT_EXPECT_EQ(test, dchid_open(&stale_hdev), 0);
+	KUNIT_EXPECT_EQ(test, dchid_open(stale_hdev), 0);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(iface->open));
 }
 
