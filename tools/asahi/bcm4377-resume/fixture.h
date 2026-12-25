@@ -31,6 +31,13 @@ static unsigned int warnings;
 #define HCI_UP 32
 #define HCI_RFKILLED 64
 #define HCI_POWERING_DOWN 128
+#define HCI_PSCAN 8
+#define HCI_LE_SCAN (1U << 9)
+enum {
+	BT_SUSPEND_NONE = 0,
+	BT_SUSPEND_DISCONNECT = 1,
+	BT_SUSPEND_CONFIGURE_WAKE = 2,
+};
 #define GFP_KERNEL 0
 #define lockdep_assert_held(p) assert(req_locked)
 #define BCM4377_BAR0_SLEEP_CONTROL 0
@@ -62,7 +69,20 @@ static void bacpy(bdaddr_t *a,const bdaddr_t *b) { *a=*b; }
 static int bacmp(const bdaddr_t *a,const bdaddr_t *b) { return memcmp(a,b,6); }
 struct bcm4377_data;
 struct firmware { const unsigned char *data; int size; };
-struct hci_dev { struct bcm4377_data *data; unsigned int flags; unsigned short acl_mtu,le_mtu; void *req_workqueue,*workqueue; struct work_struct power_on,cmd_sync_work,cmd_work; struct delayed_work cmd_timer,ncmd_timer,power_off; int req_lock,cmd_cnt,suspend_state,wake_reason,wake_addr_type; bdaddr_t wake_addr; int *req_skb; void (*reset)(struct hci_dev*); bdaddr_t setup_addr,public_addr,bdaddr; };
+struct hci_dev {
+	struct bcm4377_data *data;
+	unsigned int flags;
+	unsigned short acl_mtu, le_mtu;
+	void *req_workqueue, *workqueue;
+	struct work_struct power_on, cmd_sync_work, cmd_work;
+	struct delayed_work cmd_timer, ncmd_timer, power_off;
+	int req_lock, cmd_cnt, suspend_state, wake_reason, wake_addr_type;
+	bool suspended;
+	bdaddr_t wake_addr;
+	int *req_skb;
+	void (*reset)(struct hci_dev *hdev);
+	bdaddr_t setup_addr, public_addr, bdaddr;
+};
 struct bcm4377_transfer_ring {
 	bool enabled;
 	pthread_mutex_t lock;
@@ -70,8 +90,11 @@ struct bcm4377_transfer_ring {
 struct ring { bool enabled; };
 struct pci_dev;
 struct device { struct pci_dev *pci; };
+#define PCI_D0 0
+#define PCI_D3hot 3
 struct pci_dev {
 	bool state_saved;
+	int current_state;
 	int irq;
 	struct device dev;
 	void *data;
@@ -253,6 +276,7 @@ static void iowrite32(int val, void *addr)
 	}
 }
 static bool fixture_wakeup;
+static bool fixture_wake_peer = true;
 static bool device_may_wakeup(struct device *d) { return fixture_wakeup; }
 /* Not a J713 sleep: the radio sleep hooks do nothing, as on every other board. */
 static bool apple_radio_sleep_owned(struct device *d) { return false; }
@@ -267,12 +291,32 @@ static void apple_radio_sleep_endpoint_resumed(struct device *d, int result) {}
 static int wake_irq_error, pci_save_error;
 static unsigned int wake_irq_disarms;
 static unsigned int wake_irq_calls, pci_save_calls;
+static unsigned int pci_wake_disable_calls, pci_d3hot_calls;
+static bool pci_pme_enabled;
 static int pci_save_state(struct pci_dev *p)
 {
 	pci_save_calls++;
 	/* PCI marks the state saved before saving extended capabilities. */
 	p->state_saved = true;
 	return pci_save_error;
+}
+
+static int pci_enable_wake(struct pci_dev *p, int state, bool enable)
+{
+	(void)p;
+	(void)state;
+	pci_pme_enabled = enable;
+	if (!enable)
+		pci_wake_disable_calls++;
+	return 0;
+}
+
+static int pci_set_power_state(struct pci_dev *p, int state)
+{
+	p->current_state = state;
+	if (state == PCI_D3hot)
+		pci_d3hot_calls++;
+	return 0;
 }
 static int enable_irq_wake(int irq) { wake_irq_calls++; return wake_irq_error; }
 static void disable_irq_wake(int irq)
@@ -374,7 +418,20 @@ static int hci_skb_opcode(int *p) {return *p;}
 static bool mgmt_powering_down(struct hci_dev *h) {return h->flags&HCI_POWERING_DOWN;}
 static void hci_req_sync_lock(struct hci_dev *h) {assert(!req_locked);req_locked=true;}
 static void hci_req_sync_unlock(struct hci_dev *h) {assert(req_locked);req_locked=false;}
-static int hci_suspend_sync(struct hci_dev *h) {return suspend_error;}
+static int hci_suspend_sync(struct hci_dev *h)
+{
+	if (suspend_error)
+		return suspend_error;
+	h->suspended = true;
+	if (fixture_wakeup) {
+		h->suspend_state = BT_SUSPEND_CONFIGURE_WAKE;
+		if (fixture_wake_peer)
+			h->flags |= (1U << HCI_PSCAN);
+	} else {
+		h->suspend_state = BT_SUSPEND_DISCONNECT;
+	}
+	return 0;
+}
 static int hci_resume_sync(struct hci_dev *h);
 static void hci_clear_wake_reason(struct hci_dev *h) {}
 static void mgmt_suspending(struct hci_dev *h,int state) {}

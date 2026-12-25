@@ -572,6 +572,7 @@ struct bcm4377_hw {
 	unsigned long recover_resume_timeout : 1;
 	unsigned long broken_codecs_v2_layout : 1;
 	unsigned long supports_periph_sleep : 1;
+	unsigned long s2idle_d3hot_open_rings : 1;
 
 	int (*send_calibration)(struct bcm4377_data *bcm4377);
 	int (*send_ptb)(struct bcm4377_data *bcm4377,
@@ -3437,14 +3438,33 @@ static void bcm4377_hci_free_dev(void *data)
 /*
  * Remote wakeup keeps the controller running in D0 and wakes the host with an
  * in-band PCIe MSI. That works only while the PCIe link stays up in
- * suspend-to-idle; firmware-driven sleep (S2R) and hibernation power down the
- * link, so quiesce the controller cleanly instead of failing enable_irq_wake()
- * with -EOPNOTSUPP and aborting system sleep.
+ * suspend-to-idle. When Bluetooth is powered off (rings closed), quiesce the
+ * controller, disable PME, and place the function into D3hot on all chips.
+ * When Bluetooth is powered on with open rings, only quiesce to D3hot without
+ * an armed wake scan on chips verified to survive D3hot -> D0 with open rings
+ * (BCM4388); BCM4378 drops to bootstage 3 and times out on resume after
+ * QUIESCE + D3hot with open rings.
  */
 static bool bcm4377_may_wakeup(struct device *dev)
 {
-	return device_may_wakeup(dev) && !pm_suspend_via_firmware() &&
-	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+	struct hci_dev *hdev = bcm4377->hdev;
+
+	if (!device_may_wakeup(dev) || pm_suspend_via_firmware() ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return false;
+
+	if (!hdev || !hdev_is_powered(hdev))
+		return false;
+
+	if (!bcm4377->hw || !bcm4377->hw->s2idle_d3hot_open_rings)
+		return true;
+
+	if (!hdev->suspended || hdev->suspend_state != BT_SUSPEND_CONFIGURE_WAKE)
+		return false;
+
+	return test_bit(HCI_PSCAN, &hdev->flags) ||
+	       hci_dev_test_flag(hdev, HCI_LE_SCAN);
 }
 
 /*
@@ -4027,9 +4047,30 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 	hci_req_sync_unlock(bcm4377->hdev);
 	/* This records the command/readflush, not a firmware idle acknowledgment. */
 	ret = apple_radio_sleep_endpoint_suspended(dev);
-	if (ret)
+	if (ret) {
 		bcm4377_resume(dev);
-	return ret;
+		return ret;
+	}
+
+	if (wake && !apple_radio_sleep_owned(dev) &&
+	    !pm_suspend_via_firmware() &&
+	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		/*
+		 * device_may_wakeup() can remain true even when no Bluetooth
+		 * wake source is armed. Save PCI state, disable PME, and enter
+		 * D3hot here so pci_prepare_to_sleep() neither arms PME nor
+		 * refuses D3hot based on pme_support.
+		 */
+		ret = pci_save_state(pdev);
+		if (ret) {
+			pdev->state_saved = false;
+			dev_err(dev, "Failed to save Bluetooth PCI state: %d\n", ret);
+			goto undo_wake;
+		}
+		pci_enable_wake(pdev, PCI_D3hot, false);
+		pci_set_power_state(pdev, PCI_D3hot);
+	}
+	return 0;
 
 undo_wake:
 	/* The PM core will not resume a device that failed suspend. */
@@ -4552,6 +4593,8 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.broken_le_ext_adv_report_phy = true,
 		.broken_codecs_v2_layout = true,
 		.supports_periph_sleep = true,
+		/* Verified on BCM4388: D3hot -> D0 resumes cleanly with open HCI rings. */
+		.s2idle_d3hot_open_rings = true,
 		.send_calibration = bcm4388_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},

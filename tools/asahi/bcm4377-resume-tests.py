@@ -38,7 +38,7 @@ mutations={
  'high-window-live-keep':('bcm4377_resume','if (ready) {','if (true) {',60),
  'high-window-rom-irq-guard':('bcm4377_check_sleep_rom','if (!ret)\n\t\tWRITE_ONCE(bcm4377->irq_blocked, false);','',59),
  'unquiesce-pending':('bcm4377_hci_open','WRITE_ONCE(bcm4377->unquiesce_pending, true);','',66),
- 'deep-sleep-msi-wake':('bcm4377_may_wakeup',' && !pm_suspend_via_firmware() &&\n\t       pm_suspend_target_state == PM_SUSPEND_TO_IDLE','',67),
+ 'deep-sleep-msi-wake':('bcm4377_may_wakeup',' || pm_suspend_via_firmware() ||\n\t    pm_suspend_target_state != PM_SUSPEND_TO_IDLE','',67),
 }
 if a.mutation:
  n,old,new,case=mutations[a.mutation];assert old in bodies[n];bodies[n]=bodies[n].replace(old,new,1)
@@ -79,7 +79,7 @@ c=subprocess.run(['cc','-std=gnu11','-pthread','-Wall','-Wextra','-Wno-unused-fu
 (o/'compile.log').write_text(c.stdout+c.stderr);assert not c.returncode,c.stderr
 def no_core():resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 results=[]
-for n in ([mutations[a.mutation][3]] if a.mutation else [0,1,2,28] if a.old_ref else range(72)):
+for n in ([mutations[a.mutation][3]] if a.mutation else [0,1,2,28] if a.old_ref else range(73)):
  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})
 expected=-6 if a.old_ref or a.mutation else 0
