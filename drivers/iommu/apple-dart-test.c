@@ -3633,6 +3633,52 @@ static void apple_dart_test_t6000_locked_display_streams(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams) & streams, 0U);
 }
 
+static void apple_dart_test_t8122_powered_stop(struct kunit *test)
+{
+	const u32 streams = BIT(0) | BIT(4);
+	const u32 root = DART_T8110_TTBR_VALID | 0x4200;
+	struct apple_dart_test_t8020_ctx ctx = {};
+	struct apple_dart_hw hw = apple_dart_hw_t8110;
+	struct apple_dart *dart = apple_dart_test_tunnel(test);
+
+	dart->tunneled = false;
+	dart->num_streams = 16;
+	dart->hw = &hw;
+	hw.invalidate_tlb = apple_dart_test_t8020_record_inv;
+	test->priv = &ctx;
+	writel(hw.lock_bit, dart->regs + hw.lock);
+	writel(hw.tcr_enabled, dart->regs + DART_TCR(dart, 0));
+	writel(root, dart->regs + DART_TTBR(dart, 0, 0));
+	writel(streams, dart->regs + hw.enable_streams);
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams_saved(dart->dev, streams,
+							       false, true), 0);
+
+	/* Model a wake with the streams enabled and a protected root gone. */
+	writel(0, dart->regs + DART_TTBR(dart, 0, 0));
+	writel(0, dart->regs + DART_T8110_DISABLE_STREAMS);
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams_saved(dart->dev, streams,
+							       true, false), -EIO);
+	KUNIT_ASSERT_TRUE(test, dart->host_off);
+	KUNIT_ASSERT_TRUE(test, dart->display_dark);
+
+	/* Memory-backed registers leave ENABLE set until the test clears it. */
+	KUNIT_EXPECT_EQ(test, apple_dart_display_stop_powered(dart->dev, streams), -EBUSY);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_DISABLE_STREAMS), (u32)BIT(4));
+	KUNIT_EXPECT_EQ(test, ctx.count, 2U);
+	writel(0, dart->regs + hw.enable_streams);
+	KUNIT_ASSERT_EQ(test, apple_dart_display_stop_powered(dart->dev, streams), 0);
+	KUNIT_EXPECT_EQ(test, ctx.count, 3U);
+	KUNIT_EXPECT_EQ(test, dart->save_ttbr[0][0], root);
+	KUNIT_EXPECT_EQ(test, dart->display_enable, streams);
+
+	writel(root, dart->regs + DART_TTBR(dart, 0, 0));
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams_saved(dart->dev, streams,
+							       true, false), 0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + hw.enable_streams), streams);
+	KUNIT_EXPECT_FALSE(test, dart->host_off);
+	KUNIT_EXPECT_FALSE(test, dart->display_dark);
+}
+
 /* A locked four-level stream with one firmware page, as a T6050 boot loader hands it over. */
 struct apple_dart_test_four {
 	struct apple_dart_master_cfg master;
@@ -5616,6 +5662,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_t8020_display_streams_dark_order),
 	KUNIT_CASE(apple_dart_test_t6000_display_streams_restore),
 	KUNIT_CASE(apple_dart_test_t6000_locked_display_streams),
+	KUNIT_CASE(apple_dart_test_t8122_powered_stop),
 	KUNIT_CASE(apple_dart_test_streams_translated),
 	KUNIT_CASE(apple_dart_test_cold_sep_handoff),
 	KUNIT_CASE(apple_dart_test_retained_mtp_translated_ias),
