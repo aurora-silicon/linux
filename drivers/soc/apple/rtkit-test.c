@@ -11,6 +11,7 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/soc/apple/dcp-v27-sleep.h>
 
 #define RTK_TEST_MAX_SENT 32
 #define RTK_TEST_IOVA_BASE 0x10000000
