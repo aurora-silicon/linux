@@ -2465,9 +2465,19 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 			return ret;
 		}
 		in_place = appledwc->fixed_hub && appledwc->state == DWC3_APPLE_HOST;
-		/* A J714s host on a USB4 router's USB3 tunnel stays up for its router's sleep. */
-		if (!in_place && appledwc->state == DWC3_APPLE_HOST && dwc3_apple_tunnel_keep(appledwc))
-			return 0;
+		if (!in_place && appledwc->state == DWC3_APPLE_HOST &&
+		    apple_t6050_sleep_described()) {
+			/*
+			 * A parked tunnel restarts xHCI even after a refused
+			 * sleep. Repeat the default disk veto before asking
+			 * the PHY to keep the tunnel, while we can still abort.
+			 */
+			if (!dwc3_apple_t6050_can_keep(appledwc) && appledwc->dwc.xhci &&
+			    dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))
+				return -EBUSY;
+			if (dwc3_apple_tunnel_keep(appledwc))
+				return 0;
+		}
 		restart = !in_place && appledwc->state == DWC3_APPLE_HOST;
 	}
 	/* This only records a PHY sleep token; its hardware work runs at noirq. */
