@@ -98,6 +98,16 @@ static void deferred_probe_work_func(struct work_struct *work)
 	 */
 	mutex_lock(&deferred_probe_mutex);
 	while (!list_empty(&deferred_probe_active_list)) {
+		if (READ_ONCE(defer_all_probes)) {
+			/*
+			 * Probing is blocked during system PM; do not mutate
+			 * dpm_list via device_pm_move_to_tail() while devices
+			 * sit on dpm_prepared_list / dpm_suspended_list.
+			 */
+			list_splice_tail_init(&deferred_probe_active_list,
+					      &deferred_probe_pending_list);
+			break;
+		}
 		private = list_first_entry(&deferred_probe_active_list,
 					typeof(*dev->p), deferred_probe);
 		dev = private->device;
@@ -176,7 +186,7 @@ static bool driver_deferred_probe_enable;
  */
 void driver_deferred_probe_trigger(void)
 {
-	if (!driver_deferred_probe_enable)
+	if (!driver_deferred_probe_enable || READ_ONCE(defer_all_probes))
 		return;
 
 	/*
@@ -204,7 +214,7 @@ void driver_deferred_probe_trigger(void)
  */
 void device_block_probing(void)
 {
-	defer_all_probes = true;
+	WRITE_ONCE(defer_all_probes, true);
 	/* sync with probes to avoid races. */
 	wait_for_device_probe();
 }
@@ -217,7 +227,7 @@ void device_block_probing(void)
  */
 void device_unblock_probing(void)
 {
-	defer_all_probes = false;
+	WRITE_ONCE(defer_all_probes, false);
 	driver_deferred_probe_trigger();
 }
 
@@ -302,6 +312,16 @@ EXPORT_SYMBOL_GPL(driver_deferred_probe_check_state);
 static void deferred_probe_timeout_work_func(struct work_struct *work)
 {
 	struct device_private *p;
+
+	if (READ_ONCE(defer_all_probes)) {
+		/*
+		 * Defer timeout processing while device probing is blocked
+		 * during system suspend/hibernation.
+		 */
+		queue_delayed_work(system_percpu_wq, to_delayed_work(work),
+				   secs_to_jiffies(1));
+		return;
+	}
 
 	fw_devlink_drivers_done();
 

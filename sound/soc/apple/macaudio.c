@@ -5449,6 +5449,18 @@ static struct macaudio_platform_cfg macaudio_j616_jack_cfg = {
 	.route_only_fes = BIT(1),
 };
 
+/*
+ * J804, J833ct (T8152) and J873s (T6050): the J873g's and J775c's jack on a
+ * card without speakers. The speakers are not described there and the second
+ * front-end only satisfies the fixed routes, so the card has the jack's PCM
+ * device and no other.
+ */
+static struct macaudio_platform_cfg macaudio_j873_jack_cfg = {
+	.fe_dai_names = { "j873-pcm-0", "j873-pcm-1", "j873-pcm-2" },
+	.dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_IB_NF,
+	.route_only_fes = BIT(1),
+};
+
 static struct macaudio_platform_cfg macaudio_fallback_cfg = {
 	false,	AMP_NONE,	SPKR_NONE,	false,	0,
 };
@@ -5553,6 +5565,10 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	{ .compatible = "apple,j773g-macaudio", .data = &macaudio_j773g_cfg },
 	/* j873    AID48   sn012776    15      1x 1W    (AOP-fed, no V/I sense) */
 	{ .compatible = "apple,j873-macaudio", .data = &macaudio_j873_cfg },
+	/* j873s, j804, j833ct - cs42l84  -       the jack only (AOP-fed) */
+	{ .compatible = "apple,j873s-macaudio-jack", .data = &macaudio_j873_jack_cfg },
+	{ .compatible = "apple,j804-macaudio-jack", .data = &macaudio_j873_jack_cfg },
+	{ .compatible = "apple,j833ct-macaudio-jack", .data = &macaudio_j873_jack_cfg },
 	/* j775c   -       sn012776    -       1x 1W    (AOP-fed, no sense: speaker off) */
 	{ .compatible = "apple,j775c-macaudio", .data = &macaudio_j775_cfg },
 	/* j775d   -       sn012776    -       1x 1W    (AOP-fed, no sense: speaker off) */

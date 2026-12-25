@@ -436,6 +436,13 @@ static void *to_platform_device(void *dev) { return dev; }
 static void dcp_tb_events_retire(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_ext_idle_wake(struct apple_dcp *dcp) { (void)dcp; return 0; }
 static void dcp_ext_idle_kick(struct apple_dcp *dcp) { (void)dcp; }
+/* Whether the pipeline is free of the display it helps, if any. */
+static bool peer_claim_refused;
+static unsigned int peer_claim_calls, peer_claim_done_calls;
+static bool dcp_peer_claim_v27(struct apple_dcp *dcp)
+{ (void)dcp; peer_claim_calls++; return !peer_claim_refused; }
+static void dcp_peer_claim_done_v27(struct apple_dcp *dcp)
+{ (void)dcp; peer_claim_done_calls++; }
 static inline int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { (void)d; (void)why; return 0; }
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static void dcp_clamshell_attached(struct apple_dcp *dcp, struct device_node *np) { (void)dcp; (void)np; }
@@ -760,6 +767,8 @@ static void setup(struct fixture *f, unsigned int mux_index, bool fixed_selected
 	last_rate_val = 99;
 	fixed_select_calls = fixed_deselect_calls = 0;
 	connect_oob_calls = queue_reconnect_calls = 0;
+	peer_claim_refused = false;
+	peer_claim_calls = peer_claim_done_calls = 0;
 }
 
 static struct dcp_tb_attach_context make_tb_ctx(struct fixture *f)
@@ -1206,6 +1215,15 @@ int main(void)
 	ret = dcp_typec_route_activate(&f.route, f.route.xbar);
 	CHECK(ret == 0 && !preselect_calls && !phy_open_calls && !source_select_calls);
 	CHECK(f.route.selected && !f.route.tunnel && f.route.xbar_up);
+	CHECK(peer_claim_calls == 1 && peer_claim_done_calls == 1);
+
+	/* 13. A pipeline that still helps another display is left alone. */
+	case_name = "lent-pipeline-refused";
+	setup(&f, 2, false);
+	peer_claim_refused = true;
+	ret = dcp_typec_route_activate(&f.route, f.route.xbar);
+	CHECK(ret == -EBUSY && !f.route.selected && !f.dcp.active_typec_route);
+	CHECK(!trace_n && !fixed_deselect_calls && !peer_claim_done_calls);
 
 	if (failures)
 		return 1;
@@ -1233,6 +1251,7 @@ def main():
         function(session, 'dcp_fabric_callback_valid'),
         function(session, 'dcp_fabric_clock_refused'),
         function(effects, 'dcp_fabric_run_attach'),
+        function(fabric, 'dcp_typec_route_take'),
         function(fabric, 'dcp_typec_route_activate'),
         function(fabric, 'dcp_tunnel_prepare'),
         function(fabric, 'dcp_tunnel_set_rate'),

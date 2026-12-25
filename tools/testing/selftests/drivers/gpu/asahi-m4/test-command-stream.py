@@ -592,11 +592,11 @@ fn historical_priors_enforce_entry_bounds() {
 fn geometry_capacity_boundary_uses_the_real_encoder() {
     let mut r=render(); r.width_px=16384; r.height_px=16384;
     r.utile_width_px=16; r.utile_height_px=16;
-    let g=encode::Geometry::new(&r,0);
+    let g=encode::Geometry::new_for(&r,0,1,16);
     assert_eq!((g.tpc_bytes,g.tilemap_bytes),(8<<20,5<<20));
     assert!(check_stream(&entry(CMD_RENDER,&data(&r)[..256],[NONE;2])).is_ok());
     r.layers=2;
-    let g=encode::Geometry::new(&r,0);
+    let g=encode::Geometry::new_for(&r,0,1,16);
     assert_eq!((g.tpc_bytes,g.tilemap_bytes),(16<<20,10<<20));
     assert_eq!(check_stream(&entry(CMD_RENDER,&data(&r)[..256],[NONE;2])),Err(E2BIG));
     let mut g=encode::Geometry::default();

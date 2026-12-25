@@ -62,6 +62,8 @@ struct avd_pm {
 	bool hw_on;
 	unsigned int irq_gen;
 	void __iomem *piodma;
+	phys_addr_t piodma_phys;
+	resource_size_t piodma_size;
 	phys_addr_t sram_phys;
 	wait_queue_head_t idle_wait;
 	/* Protected by queue_lock; counts drain operations, not stopped streams. */
@@ -96,6 +98,7 @@ void avd_pm_perf_suspend(struct avd_dev *avd);
 void avd_pm_enable(struct avd_dev *avd);
 int avd_pm_map_piodma(struct avd_dev *avd);
 void avd_pm_prepare_piodma(struct avd_dev *avd);
+void avd_pm_prepare_piodma_apple(struct avd_dev *avd);
 /* After queue cleanup: release deferred DMA mappings before the final off. */
 void avd_pm_disable(struct avd_dev *avd);
 /* Called in process context, after the last frame has retired its mapping. */

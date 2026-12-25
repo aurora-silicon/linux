@@ -210,6 +210,13 @@ extern "C" {
     fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
 }
 
+/// Reports an idle/busy edge of the GPU to the PMP memory-floor governor
+/// (`apple,cpu-memory-floor`), a no-op on a machine without one.
+fn pmp_floor_gpu_activity(busy: bool) {
+    // SAFETY: Callable in any context but NMI; takes no GPU state.
+    unsafe { kernel::bindings::apple_pmp_floor_gpu_activity(busy) };
+}
+
 /// The DT-selected CLPC's low-power GPU cap (`apple,clpc`), when the GPU node names one and it
 /// offers the cap (`apple,low-power-gpu-cap` with a Low Power mode ceiling). The runtime reports
 /// when work is in flight, which is when the cap may step down, and holds the firmware's
@@ -1064,6 +1071,7 @@ impl State {
         if !self.gpu_busy_held {
             pmgr_gpu_busy_get()?;
             self.gpu_busy_held = true;
+            pmp_floor_gpu_activity(true);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(true);
             }
@@ -1075,6 +1083,7 @@ impl State {
         if !self.running() && self.gpu_busy_held {
             pmgr_gpu_busy_put();
             self.gpu_busy_held = false;
+            pmp_floor_gpu_activity(false);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(false);
             }
@@ -1307,6 +1316,8 @@ impl Runtime {
             if let Some(status) = f.packet.vm.status() { status.record(error); }
             f.packet.finish(Err(error));
         }
+        // That work never retires, so it must not hold the memory floor either.
+        pmp_floor_gpu_activity(false);
     }
 
     /// Advances the cursors of retired slots that were waiting for the firmware's record.

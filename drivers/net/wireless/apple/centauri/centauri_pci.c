@@ -952,6 +952,7 @@ MODULE_FIRMWARE("apple/centauri/j815-ftab.bin");
 MODULE_FIRMWARE("apple/centauri/j873g-ftab.bin");
 MODULE_FIRMWARE("apple/centauri/j873-ftab.bin");
 MODULE_FIRMWARE("apple/centauri/j804-ftab.bin");
+MODULE_FIRMWARE("apple/centauri/j833ct-ftab.bin");
 
 #if IS_ENABLED(CONFIG_APPLE_CENTAURI_KUNIT_TEST)
 #include "centauri_pci_test.c"
