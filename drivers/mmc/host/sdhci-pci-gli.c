@@ -810,6 +810,7 @@ static void gl9755_set_ssc_pll_50mhz(struct pci_dev *pdev)
 struct gl9755_host {
 	unsigned int	sdr104_ssc_errs;	/* failed transfers in a row at 205 MHz */
 	bool		sdr104_no_ssc;		/* run SDR104 at 200 MHz flat */
+	bool		sdr104_ssc_unsupported;	/* slot property: no 205 MHz SSC PLL for SDR104 */
 };
 
 static struct gl9755_host *gl9755_priv(struct sdhci_host *host)
@@ -853,8 +854,13 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
 
 	clk = sdhci_calc_clk(host, clock, &host->mmc->actual_clock);
 	if (clock == 200000000 && ios->timing == MMC_TIMING_UHS_SDR104) {
-		/* Without the PLL setup the base clock gives 200 MHz flat */
-		if (!gl9755->sdr104_no_ssc) {
+		/*
+		 * Without the PLL setup the base clock gives 200 MHz flat:
+		 * 50 MHz base clock times the clock multiplier through the
+		 * SDR104 preset. A slot whose firmware description says the
+		 * 205 MHz spread-spectrum PLL clock fails there stays on it.
+		 */
+		if (!gl9755->sdr104_no_ssc && !gl9755->sdr104_ssc_unsupported) {
 			host->mmc->actual_clock = GL9755_SDR104_SSC_CLOCK;
 			gl9755_set_ssc_pll_205mhz(pdev);
 		}
@@ -1722,6 +1728,10 @@ static int gli_probe_slot_gl9750(struct sdhci_pci_slot *slot)
 static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 {
 	struct sdhci_host *host = slot->host;
+	struct gl9755_host *gl9755 = gl9755_priv(host);
+
+	gl9755->sdr104_ssc_unsupported =
+		device_property_read_bool(&slot->chip->pdev->dev, "genesys,sdr104-ssc-unsupported");
 
 	gl9755_hw_setting(slot);
 	gli_pcie_enable_msi(slot);
