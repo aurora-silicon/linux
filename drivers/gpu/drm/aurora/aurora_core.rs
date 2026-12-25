@@ -13357,6 +13357,52 @@ mod tests {
         eqs!(v::v26b123_register_slot(25) => None, v::v26b123_register_slot(43) => Some(48));
     }
 
+    /// The rules the probe holds the loader's core mask and operating points to.
+    #[test]
+    fn test_v26b123_loader_calibration_rules() {
+        checks!(
+            v::v26b123_check_cores(0xfffff, &[0x3ff, 0x3ff]).is_ok(),
+            v::v26b123_check_cores(0xfffff, &[0x3ff, 0x1ff]).is_err(),
+            v::v26b123_check_cores(0xf6_fdbf_6fdb, &[0x3db; 4]).is_ok(),
+            v::v26b123_check_cores(0x3_fdbf_6fdb, &[0x3db; 4]).is_err()
+        );
+
+        /* Operating point `i` runs at `i` * 100 MHz. The map leaves out 5, 7, 9, 11 and 13. */
+        let map = [0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15];
+        let mut hz: [u64; v::V26B123_RAW_OPPS] = core::array::from_fn(|i| i as u64 * 100_000_000);
+        let mut uv: [[u32; chip::M5_PERF_TABLES]; v::V26B123_RAW_OPPS] =
+            core::array::from_fn(|i| [600_000 + i as u32 * 25_000; chip::M5_PERF_TABLES]);
+        checks!(v::v26b123_check_states(&map, &hz, &uv, 2).is_ok());
+        /* Only selected points count, and only the clusters that exist. */
+        hz[5] = 0;
+        uv[5] = [0; chip::M5_PERF_TABLES];
+        uv[1][2] = 0;
+        checks!(
+            v::v26b123_check_states(&map, &hz, &uv, 2).is_ok(),
+            v::v26b123_check_states(&map, &hz, &uv, 4).is_err()
+        );
+        uv[1][0] = 400_000;
+        uv[15][1] = 1_300_000;
+        checks!(v::v26b123_check_states(&map, &hz, &uv, 2).is_ok());
+        uv[1][0] = 399_999;
+        checks!(v::v26b123_check_states(&map, &hz, &uv, 2).is_err());
+        uv[1][0] = 400_000;
+        uv[15][1] = 1_300_001;
+        checks!(v::v26b123_check_states(&map, &hz, &uv, 2).is_err());
+        uv[15][1] = 1_300_000;
+        hz[6] = hz[4];
+        checks!(v::v26b123_check_states(&map, &hz, &uv, 2).is_err());
+
+        let mut relative = [0, 0, 7, 14, 21, 35, 50, 64, 78, 92, 100];
+        let mhz: [u32; v::V26B123_RAW_OPPS] = core::array::from_fn(|i| i as u32 * 100);
+        checks!(
+            v::v26b123_check_relative(&map, &relative, &mhz).is_ok(),
+            v::v26b123_check_relative(&map, &relative, &[100; v::V26B123_RAW_OPPS]).is_err()
+        );
+        relative[5] = 36;
+        checks!(v::v26b123_check_relative(&map, &relative, &mhz).is_err());
+    }
+
     #[test]
     fn test_v26b123_hwdata_and_power_config() {
         let pm = |m: &[u32; 16]| ok!(v::v26b123_parse_perf_map(m));
@@ -13371,7 +13417,6 @@ mod tests {
             states_a, states_b, relative_a: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
             relative_b: [0, 0, 7, 14, 21, 35, 50, 64, 78, 92, 100], sram_min_mv: 810, leakage,
             max_power_mw: 70_000, active_mcc_mask: None, aon_table: None, clusters: 2,
-            core_mask: 0xfffff, base_pstate: 1,
         };
         let mut opps = ok!(KVVec::from_elem(v::V26b123Opp::default(), 16, GFP_KERNEL));
         for (i, o) in opps.iter_mut().enumerate() {
@@ -13381,8 +13426,6 @@ mod tests {
                 o.volt_uv[1] = 605_000 + i as u32 * 25_000;
             }
         }
-        checks!(cal.check_opps(&opps).is_ok(), cal.check_cores(&[0x3ff, 0x3ff]).is_ok(),
-                cal.check_cores(&[0x3ff, 0x1ff]).is_err());
         let mut aux_opps = ok!(KVVec::from_elem(v::V26b123Opp::default(), 4, GFP_KERNEL));
         for (i, o) in aux_opps.iter_mut().enumerate() {
             o.cells = 1; o.freq_hz = (i as u64 + 1) * 300_000_000;
@@ -17663,7 +17706,7 @@ mod tests {
         eqs!(prof.aon_sensors.len() => 5, prof.power_overlay.len() => 4);
         let mut wins = *prof.windows;
         eqs!(wins[1].instances => 8, wins[2].va => v::V26B123_MMIO_APERTURE + 0x2c_c000);
-        let mut cal = v::V26b123Calibration {
+        let cal = v::V26b123Calibration {
             states_a: [0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15],
             states_b: [0, 1, 2, 3, 4, 6, 7, 9, 11, 13, 15],
             relative_a: [0, 10, 18, 25, 31, 40, 50, 62, 70, 78, 100],
@@ -17674,14 +17717,9 @@ mod tests {
             active_mcc_mask: Some(0x3f),
             aon_table: None,
             clusters: 4,
-            core_mask: 0xf6_fdbf_6fdb,
-            base_pstate: 1,
         };
         ok!(cal.apply_mcc(&mut wins, v::T6040_DEFAULT_SGX_PHYS));
         eqs!(wins[1].instances => 6, wins[2].va => v::V26B123_MMIO_APERTURE + 0x29_c000);
-        ok!(cal.check_cores(&[0x3db, 0x3db, 0x3db, 0x3db]));
-        cal.core_mask = 0;
-        checks!(cal.check_cores(&[0x3db, 0x3db, 0x3db, 0x3db]).is_err());
 
         let mut aon_tbl = [0u32; 15];
         for (i, &k) in v::T6041_AON_KEYS.iter().enumerate() {
