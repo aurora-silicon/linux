@@ -18,7 +18,10 @@ static void external_hdr_hints_sdr(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hints[1].value, 1u << 16);
 }
 
-/* PQ (HDR) colour mode: parameter 3 stays 1.0, parameter 6 rises to 2.0. */
+/*
+ * PQ (HDR) colour mode: both parameters stay at 1.0 so the display pipeline
+ * does not double linear luminance on absolute-nit PQ buffers.
+ */
 static void external_hdr_hints_pq(struct kunit *test)
 {
 	struct iomfb_property hints[2];
@@ -27,7 +30,7 @@ static void external_hdr_hints_pq(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hints[0].id, 3u);
 	KUNIT_EXPECT_EQ(test, hints[0].value, 1u << 16);
 	KUNIT_EXPECT_EQ(test, hints[1].id, 6u);
-	KUNIT_EXPECT_EQ(test, hints[1].value, 2u << 16);
+	KUNIT_EXPECT_EQ(test, hints[1].value, 1u << 16);
 }
 
 static struct kunit_case external_hdr_hints_cases[] = {
