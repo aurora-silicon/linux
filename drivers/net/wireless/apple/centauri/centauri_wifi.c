@@ -773,6 +773,8 @@ static void drain_data_rx(struct centauri_wifi *wifi)
 	 */
 	if (processed >= DATA_RX_BUDGET)
 		centauri_wifi_kick(wifi->control);
+	/* Only now: this runs the stack, and the firmware waits for buffers. */
+	centauri_awdl_rx_flush(wifi->awdl);
 	if (!skb_queue_empty(&frames)) {
 		spin_lock_bh(&wifi->rx_gro_queue.lock);
 		skb_queue_splice_tail_init(&frames, &wifi->rx_gro_queue);
