@@ -5820,8 +5820,12 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 		scoped_guard(mutex, &dcp->hpd_mutex) {
 			WRITE_ONCE(dcp->typec_cable_connected, false);
 			dcp->typec_generation++;
-			if (unplugged)
+			if (unplugged) {
 				dcp->missing_edid_retries = 0;
+				/* The next sink may reuse the same AV service. */
+				scoped_guard(mutex, &dcp->dcpavserv.lock)
+					dcpavserv_edid_retry_reset(dcp);
+			}
 			dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
 			/* Presents begun before this are the going display's. */
 			WRITE_ONCE(dcp->typec_unplugs, dcp->typec_unplugs + 1);
@@ -7780,6 +7784,9 @@ int dcp_poweron(struct platform_device *pdev)
 	if (dcp_t6041_dpms_capable(dcp) && dcp_dpms_power_on(dcp))
 		return 0;
 
+	if (READ_ONCE(dcp->crashed))
+		return -EIO;
+
 	if (dcp_is_typec_output(dcp)) {
 		/* This CRTC now owns the current Type-C display session. */
 		dcp_typec_claim(dcp);
@@ -7844,6 +7851,9 @@ int dcp_poweron(struct platform_device *pdev)
 			dcp_dptx_connect(dcp, 0);
 		}
 	}
+
+	if (READ_ONCE(dcp->crashed))
+		return -EIO;
 
 	_dcp_poweron(dcp);
 	if (dcp->avep)
@@ -14789,11 +14799,12 @@ out:
  * transaction the old one left unanswered, and let the new one's messages through. A failed
  * start marks it crashed again.
  */
-static void dcp_s2r_forget_crash(struct apple_dcp *dcp)
+VISIBLE_IF_KUNIT void dcp_s2r_forget_crash(struct apple_dcp *dcp)
 {
 	if (!READ_ONCE(dcp->crashed))
 		return;
 	iomfb_reset_transport(dcp);
+	dcp->s2r_crash_forgotten = true;
 	WRITE_ONCE(dcp->crashed, false);
 }
 
@@ -15223,9 +15234,10 @@ static int dcp_s2r_refused_domains_off(struct apple_dcp *dcp)
 	return ret ?: dcp_s2r_domains_off(dcp);
 }
 
-static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
+VISIBLE_IF_KUNIT void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 {
 	bool ext = dcp_s2r_ext_capable(dcp);
+	bool was_crashed = READ_ONCE(dcp->crashed) || dcp->s2r_crash_forgotten;
 
 	dcp_s2r_put_darts(dcp);
 	/* An attached display's crossbar output; its link reconnects from the Type-C work. */
@@ -15239,8 +15251,18 @@ static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 	}
 	/* Back from a full restart, even after a failed start had marked it crashed. */
 	WRITE_ONCE(dcp->crashed, false);
+	dcp->s2r_crash_forgotten = false;
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	iomfb_pause_presentation(dcp, false);
+	if (was_crashed) {
+		struct apple_connector *con = READ_ONCE(dcp->connector);
+
+		if (con) {
+			if (dcp->main_display)
+				WRITE_ONCE(con->connected, true);
+			dcp_queue_hotplug(con);
+		}
+	}
 	if (ext && !READ_ONCE(dcp->typec_work_enabled))
 		dcp_enable_typec_work(dcp);
 	if (ext && !dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&

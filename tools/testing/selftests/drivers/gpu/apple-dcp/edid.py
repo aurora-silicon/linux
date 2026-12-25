@@ -108,7 +108,7 @@ struct apple_dcp {
     bool dptx_tunnel;
     void *dev;int fw_compat;struct apple_dcp_afkep *dcpavservep,*dptxep;struct apple_connector *connector;
     void *desktop;
-    bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
+    bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
     struct { int iomfb_method_profile,firmware_compat; bool fw_14_7_endpoints,afk_announced_names,afk_name_fallback; unsigned int num_dptx_ports; unsigned char dptx_endpoint; } hw; bool ext_dead,external_native;
     struct { bool lock,enabled;u64 epoch;int enable_completion;struct apple_epic_service *service,*opened;
              u64 opened_epoch,close_gen,terminated_epoch,close_epoch;bool opening,late_notify;struct work_struct close_wq; } dcpavserv;
@@ -1462,6 +1462,8 @@ def missing_edid_hpd_retry(root):
     production = '\n'.join(defines + [
         block(av_c, 'bool dcpavserv_edid_retry('),
         block(av_c, 'void dcpavserv_edid_retry_reset('),
+        block(av_c, 'bool dcpavserv_edid_failed('),
+        block(av_c, 'void dcpavserv_edid_record_failure('),
         block(dcp_c, 'void dcp_retry_missing_edid('),
         block(dcp_c, 'static void dcp_placeholder_edid_work('),
         attach_block,
@@ -1571,6 +1573,8 @@ struct dcpavserv {
     struct delayed_work edid_retry_wq;
     u64 edid_retry_epoch;
     unsigned int edid_retries;
+    u64 edid_fail_epoch;
+    unsigned int edid_failures;
 };
 struct dcp_announce { bool stopped; };
 struct dcp_desktop { bool ext_pipe_off; };
@@ -1785,6 +1789,29 @@ int main(void)
     struct apple_dcp dcp;
     struct platform_device pdev = { .dcp = &dcp };
     int panel_con = 0, typec_con = 0;
+
+    /* A replacement sink can arrive on the same AV service. */
+    init_dcp(&dcp, &svc);
+    mutex_lock(&dcp.dcpavserv.lock);
+    for (unsigned int i = 0; i < DCPAVSERV_EDID_RETRIES; i++) {
+        assert(dcpavserv_edid_retry(&dcp, 1));
+        dcpavserv_edid_record_failure(&dcp, 1);
+    }
+    assert(dcpavserv_edid_failed(&dcp, 1));
+    assert(!dcpavserv_edid_failed(&dcp, 2));
+    mutex_unlock(&dcp.dcpavserv.lock);
+    assert(!dcp_dptx_disconnect_oob(&pdev, 0));
+    reattach_link(&dcp);
+    mutex_lock(&dcp.dcpavserv.lock);
+    assert(dcpavserv_edid_failed(&dcp, 1));
+    assert(!dcpavserv_edid_retry(&dcp, 1));
+    mutex_unlock(&dcp.dcpavserv.lock);
+    assert(!dcp_dptx_unplug_oob(&pdev, 0));
+    reattach_link(&dcp);
+    mutex_lock(&dcp.dcpavserv.lock);
+    assert(!dcpavserv_edid_failed(&dcp, 1));
+    assert(dcpavserv_edid_retry(&dcp, 1));
+    mutex_unlock(&dcp.dcpavserv.lock);
 
     /* (a) Passive retries run first; HPD pulse triggers only after exhaustion. */
     init_dcp(&dcp, &svc);
