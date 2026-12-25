@@ -506,7 +506,11 @@ impl StageAController {
         self.holds_genpd_noirq_for(via_firmware, false)
     }
 
-    /// True while firmware remains live past `suspend_noirq` and its genpd must be held on.
+    /// True while firmware remains live past `suspend_noirq` and its genpd must be held on,
+    /// or while a commit-stop GPU is parked across a dark-wake re-entry: its PMP request
+    /// stays withdrawn while `.prepare()` lowers `ps_gfx`, so letting genpd power off the
+    /// PMP entry at `suspend_noirq` would make `genpd_resume_noirq` re-set the request in
+    /// the report shadow on a refused sleep while `ps_gfx` is still power-gated off.
     /// Devices that stop firmware in `.prepare()` already lowered GFX and do not hold genpd.
     #[inline]
     pub(crate) const fn holds_genpd_noirq_for(
@@ -517,7 +521,11 @@ impl StageAController {
         if !via_firmware {
             return true;
         }
-        !stop_in_prepare && matches!(self.state, StageAState::Quiesced { .. })
+        !stop_in_prepare
+            && matches!(
+                self.state,
+                StageAState::Quiesced { .. } | StageAState::Stopped { .. }
+            )
     }
 
     pub(crate) fn can_restart(&self, spec: &ChipSpec) -> bool {
