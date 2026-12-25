@@ -1351,10 +1351,54 @@ static void macsmc_write_noirq_polled_refcount_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 0U);
 }
 
+struct macsmc_thermal_test_sub {
+	struct notifier_block nb;
+	unsigned int calls;
+	unsigned long last_event;
+};
+
+static int macsmc_thermal_test_cb(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct macsmc_thermal_test_sub *sub =
+		container_of(nb, struct macsmc_thermal_test_sub, nb);
+
+	sub->calls++;
+	sub->last_event = event;
+	return NOTIFY_OK;
+}
+
+static void macsmc_thermal_sleep_syslog_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct macsmc_thermal_test_sub sub = {
+		.nb.notifier_call = macsmc_thermal_test_cb,
+	};
+
+	KUNIT_ASSERT_EQ(test, apple_smc_register_thermal_notifier(&sub.nb), 0);
+
+	/* Unrelated SMC syslog messages must not trigger thermal pressure cut. */
+	apple_smc_rtkit_syslog_rx(&ctx->smc, "power.cpp:42", "charger connected");
+	KUNIT_EXPECT_EQ(test, sub.calls, 0U);
+
+	/* Both the truncated ThermalPressureCC line and systemctl sleep OS (1) notify. */
+	apple_smc_rtkit_syslog_rx(&ctx->smc, "ermalPressureCC.cpp:102",
+				  "SMC Thermal pressure initiated Sleep");
+	KUNIT_EXPECT_EQ(test, sub.calls, 1U);
+	KUNIT_EXPECT_EQ(test, sub.last_event, APPLE_SMC_THERMAL_SLEEP_DEMAND);
+
+	apple_smc_rtkit_syslog_rx(&ctx->smc, "systemctl.cpp:128",
+				  "systemctl: sleep OS (1)");
+	KUNIT_EXPECT_EQ(test, sub.calls, 2U);
+	KUNIT_EXPECT_EQ(test, sub.last_event, APPLE_SMC_THERMAL_SLEEP_DEMAND);
+
+	KUNIT_EXPECT_EQ(test, apple_smc_unregister_thermal_notifier(&sub.nb), 0);
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
 	KUNIT_CASE(macsmc_write_noirq_polled_refcount_test),
+	KUNIT_CASE(macsmc_thermal_sleep_syslog_test),
 	KUNIT_CASE(macsmc_key_index_test),
 	KUNIT_CASE(macsmc_key_error_test),
 	KUNIT_CASE(macsmc_short_value_test),
