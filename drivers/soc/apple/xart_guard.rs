@@ -71,6 +71,34 @@
 //! still writing could.
 //! An unfinished create is sent again only if Linux's list shows it left no
 //! record behind ([`may_retry_create`]).
+//!
+//! A Mac that cold-boots its enclave (the M1 family) cannot stay inside the
+//! one-boot windows alone: subsequent boots rewrite the same pre-Linux
+//! SEP-xART lockers (kind 4) that the enclave reads at every attach. On a
+//! MacBook Air M1 (J313), the first Touch ID setup rewrites three (two at
+//! `COPY_KEYBAG` after the create and one during the first activation, after
+//! its `LOAD_KEYBAG`); on a 14" or 16" M1 Pro/Max (J314s/J316s/J314c/J316c),
+//! provisioning rewrites one. Without persistent pins those lockers would be
+//! refused on later boots, which is why the M1 profiles default to no guard.
+//! With `xart_guard=1 xart_guard_pins=1` the owner accepts only the measured
+//! board-bounded allowance instead ([`Setup::PinOne`], [`Setup::PinJ313`], or
+//! [`Setup::ExistingPins`] for J293; unqualified cold-boot boards stay
+//! [`Setup::Refuse`]). A board with a nonzero provisioning allowance gets one
+//! first-setup window, recorded in the list as spent (`cold setup spent`)
+//! before it opens, closed as soon as `COPY_KEYBAG` returns (or on any failed
+//! step / absent sensor), and followed on J313 only by a single-pin activation
+//! window for that committed keybag UUID. Each existing locker the enclave
+//! rewrites in it, provided the enclave read it since the store opened
+//! (including reads replayed across `finish_attach`), is pinned in the list,
+//! up to the board's limit (and never above [`MAX_PINS`]), once its previous
+//! value is saved ([`PREVIOUS_PATH`]). On a later boot with the parameter set,
+//! the enclave may rewrite a pinned locker once it has read it. A pinned
+//! locker is never deleted and never listed as Linux's. On cold-boot boards
+//! (`Setup != Windows`), upstream's per-boot `KeybagCreate` and `KeybagSetup`
+//! windows never bypass the board-bounded pin rules, while `PolicyChange`,
+//! `BootPolicy`, and explicit one-time allowances continue to apply. Without
+//! `xart_guard_pins=1` (or on an unqualified board), a cold-boot Mac gets
+//! [`Setup::Refuse`] and saved pins are not honoured.
 
 use crate::shim::StoreFile;
 use crate::xart_store::{crc32_ieee, Key};
@@ -100,6 +128,9 @@ pub(crate) enum Rewrite {
     BootPolicy = 3,
     /// First-time identity keybag setup (COPY_KEYBAG and initial activation).
     KeybagSetup = 4,
+    /// A cold-boot Mac's first Touch ID setup under `xart_guard_pins`, which
+    /// pins the record.
+    FirstSetupPin = 5,
 }
 
 impl Rewrite {
@@ -109,6 +140,7 @@ impl Rewrite {
             2 => Some(Rewrite::KeybagCreate),
             3 => Some(Rewrite::BootPolicy),
             4 => Some(Rewrite::KeybagSetup),
+            5 => Some(Rewrite::FirstSetupPin),
             _ => None,
         }
     }
@@ -120,6 +152,7 @@ impl Rewrite {
             Rewrite::KeybagCreate => "while Linux's identity keybag was created",
             Rewrite::BootPolicy => "for a boot-policy request from root",
             Rewrite::KeybagSetup => "during first-time Touch ID identity keybag setup",
+            Rewrite::FirstSetupPin => "for this install's first Touch ID setup",
         }
     }
 }
@@ -320,6 +353,90 @@ const ALLOW_MAGIC: &[u8; 4] = b"AXGA";
 const MAX_ENTRIES: usize = 4096;
 /// Refusals are logged individually up to this count, then only counted.
 const LOGGED_REFUSALS: usize = 8;
+/// Marks a list entry as a pinned locker's. It sits in the first of the three
+/// bytes an owned entry keeps zero, so a kernel without pinning reads the
+/// entry as unreadable and lists nothing by it.
+const ENTRY_PINNED: u8 = 1;
+/// A completion entry identifying the committed guarded keybag by UUID.
+const ENTRY_SETUP_UUID: u8 = 2;
+/// Maximum pins supported by the list format. Admission is board- and
+/// operation-specific, and can be lower or zero.
+const MAX_PINS: usize = 3;
+
+/// What a platform's first Touch ID setup may do to SEP-xART lockers from
+/// before Linux, beyond the per-boot windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Setup {
+    /// Warm-attach Mac: uses the per-boot windows, never persistent pins.
+    Windows,
+    /// Cold-boot Mac without an opt-in board policy: no pin allowance.
+    Refuse,
+    /// J314s, J316s, J314c and J316c: one observed provisioning locker.
+    PinOne,
+    /// J313: two observed provisioning lockers and one in the first activation.
+    PinJ313,
+    /// J293 has a successful run but no measured count. Preserve existing
+    /// pins under opt-in without enrolling any more.
+    ExistingPins,
+}
+
+impl Setup {
+    fn pin_limit(self) -> usize {
+        match self {
+            Self::PinOne => 1,
+            Self::PinJ313 | Self::ExistingPins => MAX_PINS,
+            Self::Windows | Self::Refuse => 0,
+        }
+    }
+
+    fn provisioning_pins(self) -> usize {
+        match self {
+            Self::PinOne => 1,
+            Self::PinJ313 => 2,
+            _ => 0,
+        }
+    }
+}
+
+/// Select by the board in the root compatible list, not its shared SoC
+/// profile. Unknown boards and other parameter values get no exception.
+pub(crate) fn setup(cold: bool, pin: u8, machine_has: impl Fn(&[u8]) -> bool) -> Setup {
+    if !cold {
+        Setup::Windows
+    } else if pin != 1 {
+        Setup::Refuse
+    } else if machine_has(b"apple,j313") {
+        Setup::PinJ313
+    } else if machine_has(b"apple,j314s")
+        || machine_has(b"apple,j316s")
+        || machine_has(b"apple,j314c")
+        || machine_has(b"apple,j316c")
+    {
+        Setup::PinOne
+    } else if machine_has(b"apple,j293") {
+        Setup::ExistingPins
+    } else {
+        Setup::Refuse
+    }
+}
+
+/// The only states that admit new shared lockers are Open and Activating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstSetup {
+    /// Not open this boot, or shut.
+    Closed,
+    /// The creation/provisioning operation is running.
+    Open,
+    /// Provisioning has already used its allowance.
+    Used,
+    /// COPY_KEYBAG returned. Only a successful host keybag commit can arm activation.
+    Copied,
+    /// J313 completed provisioning this boot. No new locker may be pinned
+    /// while waiting for someone to open the biometric device.
+    AwaitingActivation,
+    /// The driver is recovering and activating the provisioned J313 keybag.
+    Activating,
+}
 
 /// What the guard does with one enclave write or delete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,13 +481,27 @@ pub(crate) fn level(param: i8, platform: u8) -> Option<u8> {
 /// as the driver can tell. The values are `SEP_DIAG_MATCHING_*` in `shim.h`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Matching {
-    /// xART writes are enabled and no guard runs.
+    /// Unguarded writes are enabled, or a legacy guarded match succeeded this boot.
     Usable = 1,
     /// A guard runs and nothing says it refuses a match, but nothing says it
     /// allows one either.
     Unverified = 2,
     /// A match's write is refused, or known to be.
     Blocked = 3,
+    /// A validated keybag and a prior driver's pins exist. A live match
+    /// must establish this boot's ability to save the result.
+    Legacy = 4,
+}
+
+/// Evidence about the identity bag committed on the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum KeybagEvidence {
+    #[default]
+    Unknown,
+    /// The prior driver recorded pins without identifying the created bag.
+    Legacy,
+    /// The guarded commit and the persisted bag have the same UUID.
+    Committed,
 }
 
 /// What [`Matching`] is derived from.
@@ -378,23 +509,31 @@ pub(crate) enum Matching {
 pub(crate) struct MatchFacts {
     /// The store opened with writes enabled.
     pub(crate) xart_writable: bool,
+    /// The platform cold-boots its enclave.
+    pub(crate) cold: bool,
+    /// What the list establishes about the validated, persisted identity bag.
+    pub(crate) keybag: KeybagEvidence,
     /// The guard's effective level and whether its list loaded, or `None`
     /// when no guard runs.
     pub(crate) guard: Option<(u8, bool)>,
-    /// The guard's refusals since probe.
-    pub(crate) refusals: u32,
 }
 
 impl MatchFacts {
-    /// A match rewrites existing session records, so it is blocked when
-    /// xART is read-only, after a refusal, or without a list. Otherwise a
-    /// guard leaves it unverified: not even an empty list proves the setup
-    /// ran unguarded.
+    /// A match may rewrite existing session records. On a cold-boot Mac the
+    /// initial diagnostic needs evidence for the persisted identity. A
+    /// successful guarded commit establishes its origin. A legacy pin list
+    /// can instead qualify for an actual verification of restored fingers.
+    /// The sysfs read gives any later refusal precedence over this base state.
     pub(crate) fn matching(&self) -> Matching {
         match self.guard {
-            _ if !self.xart_writable || self.refusals != 0 => Matching::Blocked,
+            _ if !self.xart_writable => Matching::Blocked,
             None => Matching::Usable,
             Some((_, false)) => Matching::Blocked,
+            Some(_) if self.cold => match self.keybag {
+                KeybagEvidence::Committed => Matching::Unverified,
+                KeybagEvidence::Legacy => Matching::Legacy,
+                KeybagEvidence::Unknown => Matching::Blocked,
+            },
             Some(_) => Matching::Unverified,
         }
     }
@@ -421,16 +560,82 @@ pub(crate) fn decode(entry: &[u8]) -> Option<Key> {
 }
 
 fn decode_with(magic: &[u8; 4], entry: &[u8]) -> Option<Key> {
-    if entry.len() != ENTRY_SIZE || &entry[..4] != magic || entry[5..8] != [0; 3] {
+    match parse(magic, entry)? {
+        (kind @ 3..=4, [0, 0, 0], uuid) => Some(Key::new(kind, uuid)),
+        _ => None,
+    }
+}
+
+/// The kind, the three bytes after it and the session id of a whole entry
+/// with `magic`, canonical zero padding and a good CRC; `None` for a torn or
+/// foreign one.
+fn parse(magic: &[u8; 4], entry: &[u8]) -> Option<(u8, [u8; 3], [u8; 16])> {
+    if entry.len() != ENTRY_SIZE || &entry[..4] != magic || entry[28..] != [0; 4] {
         return None;
     }
     let crc = u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]);
-    if crc != crc32_ieee(&entry[..24]) || !(3..=4).contains(&entry[4]) {
+    if crc != crc32_ieee(&entry[..24]) {
         return None;
     }
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&entry[8..24]);
-    Some(Key::new(entry[4], uuid))
+    Some((entry[4], [entry[5], entry[6], entry[7]], uuid))
+}
+
+fn with_flag(mut entry: [u8; ENTRY_SIZE], flag: u8) -> [u8; ENTRY_SIZE] {
+    entry[5] = flag;
+    let crc = crc32_ieee(&entry[..24]);
+    entry[24..28].copy_from_slice(&crc.to_le_bytes());
+    entry
+}
+
+fn entry_bytes(kind: u8, uuid: &[u8; 16]) -> [u8; ENTRY_SIZE] {
+    let mut entry = [0u8; ENTRY_SIZE];
+    entry[..4].copy_from_slice(ENTRY_MAGIC);
+    entry[4] = kind;
+    entry[8..24].copy_from_slice(uuid);
+    let crc = crc32_ieee(&entry[..24]);
+    entry[24..28].copy_from_slice(&crc.to_le_bytes());
+    entry
+}
+
+/// A tagged entry is never decoded as Linux ownership, including by older drivers.
+fn tagged_entry(kind: u8, role: u8, uuid: &[u8; 16]) -> [u8; ENTRY_SIZE] {
+    with_flag(entry_bytes(kind, uuid), role)
+}
+
+/// The entry that records an earlier driver's first-setup window as used.
+pub(crate) fn setup_consumed() -> [u8; ENTRY_SIZE] {
+    entry_bytes(0, b"first setup used")
+}
+
+/// Distinguish a new cold provisioning attempt from the previous driver's
+/// spent marker. An interrupted new attempt must never be mistaken for a
+/// legacy installation, even if provisioning had already pinned a locker.
+fn cold_setup_consumed() -> [u8; ENTRY_SIZE] {
+    entry_bytes(0, b"cold setup spent")
+}
+
+/// Encodes the entry that pins `key`, a SEP-xART locker from before Linux.
+/// [`decode`] reads it as no record, so it lists nothing as Linux's.
+pub(crate) fn encode_pin(key: &Key) -> [u8; ENTRY_SIZE] {
+    tagged_entry(key.kind, ENTRY_PINNED, &key.uuid)
+}
+
+/// Appended after the guarded keybag is committed on disk. Older drivers
+/// still see a nonempty list and skip this entry.
+fn committed_keybag(uuid: &[u8; 16]) -> [u8; ENTRY_SIZE] {
+    tagged_entry(0, ENTRY_SETUP_UUID, uuid)
+}
+
+/// Decodes a pin entry; `None` for anything else, a pin of a record that is
+/// not a SEP-xART locker included.
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+fn decode_pin(entry: &[u8]) -> Option<Key> {
+    match parse(ENTRY_MAGIC, entry)? {
+        (POLICY_KIND, [ENTRY_PINNED, 0, 0], uuid) => Some(Key::new(POLICY_KIND, uuid)),
+        _ => None,
+    }
 }
 
 /// A session id, printed the way `aurora-sep-policy-change` takes it.
@@ -584,12 +789,43 @@ impl DeliveredReads {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
     pub(crate) fn as_slice(&self) -> &[Key] {
         &self.keys
     }
 
     pub(crate) fn take(&mut self) -> DeliveredReads {
         core::mem::replace(self, DeliveredReads::new())
+    }
+
+    /// Keeps only keys matching `keep` in place (zero allocation).
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Key) -> bool) {
+        self.keys.retain(|key| keep(key));
+    }
+
+    /// Appends unique keys from `other` into `self`, reserving the needed
+    /// capacity first so allocation failure leaves both `self` and `other`
+    /// intact. When `self` is empty, callers move `other` directly without
+    /// allocating.
+    pub(crate) fn try_extend_from(&mut self, other: &DeliveredReads) -> Result<()> {
+        let extra = other
+            .keys
+            .iter()
+            .filter(|key| !self.keys.contains(key))
+            .count();
+        if extra == 0 {
+            return Ok(());
+        }
+        self.keys.reserve(extra, GFP_KERNEL)?;
+        for key in other.as_slice() {
+            if !self.keys.contains(key) {
+                let _ = self.keys.push_within_capacity(*key);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -625,18 +861,36 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     boot_policy: fn() -> bool,
     /// Rewrites boot-policy windows let through so far.
     boot_policy_rewrites: u32,
+    /// What the install's first Touch ID setup may do on this platform.
+    setup: Setup,
+    first_setup: FirstSetup,
+    /// UUID saved after the guarded keybag commit. A spent marker alone
+    /// establishes no identity.
+    setup_uuid: Option<[u8; 16]>,
+    /// A complete older list starts with the original spent marker.
+    legacy_setup: bool,
+    /// Remember old pins even when their use is disabled, so an absent
+    /// pinned locker cannot be adopted as a new Linux record.
+    pinned: [Option<Key>; MAX_PINS],
+    /// Rewrites of pinned lockers let through since probe.
+    pinned_writes: usize,
+    /// The locker the write just allowed pins, once its previous value is
+    /// saved ([`Guard::commit_pin`]).
+    pending_pin: Option<Key>,
 }
 
 impl Guard {
     /// Opens Linux's list in the host file and records which keys `existing`
     /// holds now, and takes this boot's one-time allowance if there is one.
-    /// Never fails: a list that cannot be read protects every existing record.
-    pub(crate) fn open(level: u8, existing: KVec<Key>) -> Guard {
-        let mut guard = Guard::with_file(
+    /// `setup` is the platform's first-setup rule. Never fails: a list that
+    /// cannot be read protects every existing record.
+    pub(crate) fn open(level: u8, existing: KVec<Key>, setup: Setup) -> Guard {
+        let mut guard = Guard::with_setup_file(
             level,
             existing,
             // Only to create the list if absent; the handle closes here.
             StoreFile::open_host(OWNED_PATH).map(|_| HostListFile),
+            setup,
         );
         guard.allowance = take_allowance();
         guard.report = true;
@@ -645,8 +899,18 @@ impl Guard {
 }
 
 impl<F: ListFile> Guard<F> {
-    /// As [`Guard::open`], with the list in `file`.
+    /// As [`Guard::open`], with the list in `file` and default [`Setup::Windows`].
+    #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
     pub(crate) fn with_file(level: u8, existing: KVec<Key>, file: Result<F>) -> Guard<F> {
+        Guard::with_setup_file(level, existing, file, Setup::Windows)
+    }
+
+    fn with_setup_file(
+        level: u8,
+        existing: KVec<Key>,
+        file: Result<F>,
+        setup: Setup,
+    ) -> Guard<F> {
         let mut guard = Guard {
             level,
             file: None,
@@ -664,6 +928,13 @@ impl<F: ListFile> Guard<F> {
             window: open_window,
             boot_policy: boot_policy_open,
             boot_policy_rewrites: 0,
+            setup,
+            first_setup: FirstSetup::Closed,
+            setup_uuid: None,
+            legacy_setup: false,
+            pinned: [None; MAX_PINS],
+            pinned_writes: 0,
+            pending_pin: None,
         };
         // A list created this boot (or by a crashed one) is only safe to adopt
         // into once its name is durable: fsync() of the file alone does not
@@ -673,6 +944,14 @@ impl<F: ListFile> Guard<F> {
         match file {
             Ok(file) => {
                 if let Err(e) = guard.load(&file) {
+                    // Nothing a partial read parsed counts: no owned record,
+                    // no pin and no used window from an unreadable list.
+                    guard.owned = KVec::new();
+                    guard.pinned = [None; MAX_PINS];
+                    guard.setup_uuid = None;
+                    guard.legacy_setup = false;
+                    guard.end = 0;
+                    guard.loaded_entries = 0;
                     pr_warn_ratelimited!(
                         "xART guard: the list of Linux's records is unreadable ({:?}); every existing session record is protected and none can be adopted\n",
                         e
@@ -705,6 +984,7 @@ impl<F: ListFile> Guard<F> {
             sessions - own,
             roots
         );
+        guard.announce_pin();
         guard
     }
 
@@ -714,6 +994,7 @@ impl<F: ListFile> Guard<F> {
         if whole > MAX_ENTRIES {
             return Err(EFBIG);
         }
+        let mut consumed = false;
         let mut torn = 0usize;
         let mut entry = [0u8; ENTRY_SIZE];
         for i in 0..whole {
@@ -721,17 +1002,48 @@ impl<F: ListFile> Guard<F> {
             match decode(&entry) {
                 Some(key) if !self.owned.contains(&key) => self.owned.push(key, GFP_KERNEL)?,
                 Some(_) => {}
-                None => torn += 1,
+                // Warm-attach Macs never use persistent pins; ignore unreadable
+                // entries per-entry so one damaged entry does not drop Linux's
+                // rest of the list. It still counts towards MAX_ENTRIES and
+                // `loaded_entries`, so may_retry_create sees the list as it is.
+                None if self.setup == Setup::Windows => torn += 1,
+                None if i == 0 && entry == setup_consumed() => self.legacy_setup = true,
+                None if i == 0 && entry == cold_setup_consumed() => consumed = true,
+                None => match parse(ENTRY_MAGIC, &entry) {
+                    Some((0, [ENTRY_SETUP_UUID, 0, 0], uuid)) if consumed => {
+                        if self.setup_uuid.replace(uuid).is_some() {
+                            return Err(EINVAL);
+                        }
+                    }
+                    Some((POLICY_KIND, [ENTRY_PINNED, 0, 0], uuid)) => {
+                        let key = Key::new(POLICY_KIND, uuid);
+                        if !self.is_pinned(&key) {
+                            // An omitted pin could be adopted if absent at probe.
+                            if self.pin_count() == MAX_PINS {
+                                return Err(EINVAL);
+                            }
+                            self.add_pin(key);
+                        }
+                    }
+                    // A damaged complete entry could hide a pin on a cold-boot
+                    // Mac. Trust neither later commits nor ownership without it.
+                    _ => return Err(EINVAL),
+                },
             }
         }
-        // Fail-closed: an entry that does not decode lists nothing as
-        // Linux's, so a record it may have named stays protected if it
-        // existed at open. It still counts towards MAX_ENTRIES and
-        // `loaded_entries`, so may_retry_create sees the list as it is.
         if torn != 0 {
             pr_warn_ratelimited!("xART guard: ignored {} unreadable list entries\n", torn);
         }
-        // A torn tail entry is overwritten by the next adoption.
+        if size % ENTRY_SIZE as u64 != 0 {
+            self.legacy_setup = false;
+        }
+        // Pin entries take precedence over owned entries in either order: if
+        // an older/unpinned kernel also adopted a pinned UUID, drop it from
+        // `owned` so it is never deleted, adopted, or rewritten unread.
+        let pinned = self.pinned;
+        self.owned
+            .retain(|k| !pinned.iter().any(|pin| *pin == Some(*k)));
+        // A short tail entry is overwritten by the next adoption.
         self.end = (whole * ENTRY_SIZE) as u64;
         self.loaded_entries = whole as u64;
         Ok(())
@@ -757,32 +1069,233 @@ impl<F: ListFile> Guard<F> {
         self.file.as_ref().map(|_| self.loaded_entries)
     }
 
-    fn adopt(&mut self, key: &Key) -> Result<()> {
+    /// Whether the list loaded and holds no entry, torn ones included: what
+    /// the first-setup window needs.
+    fn list_empty(&self) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|file| file.size().is_ok_and(|size| size == 0))
+    }
+
+    /// Says what `xart_guard_pins` and the pinned lockers come to on this boot.
+    fn announce_pin(&self) {
+        if self.pins_enabled() {
+            for key in self.pinned.iter().flatten() {
+                pr_info_ratelimited!(
+                    "xART guard: existing SEP-xART pin ({}) permits rewrites after a read this boot\n",
+                    Id(&key.uuid)
+                );
+            }
+            if self.list_empty() && self.setup.provisioning_pins() != 0 {
+                pr_info_ratelimited!(
+                    "xART guard: first provisioning may pin up to {} observed SEP-xART lockers on this board\n",
+                    self.setup.provisioning_pins()
+                );
+            }
+        } else if self.pinned[0].is_some() {
+            pr_info_ratelimited!("xART guard: stored SEP-xART pins are protected on this boot\n");
+        }
+    }
+
+    /// What a loader can rely on from the running guard. On J293 the opt-in
+    /// only preserves a previously populated pin list.
+    pub(crate) fn pins_enabled(&self) -> bool {
+        self.level == 1
+            && self.file.is_some()
+            && self.setup.pin_limit() != 0
+            && (self.setup != Setup::ExistingPins || self.pinned[0].is_some())
+            && self.pin_count() <= self.setup.pin_limit()
+    }
+
+    /// Stop admitting new pins before the host validates or writes the bag.
+    pub(crate) fn end_copy(&mut self) {
+        if matches!(self.first_setup, FirstSetup::Open | FirstSetup::Used) {
+            self.first_setup = FirstSetup::Copied;
+        }
+    }
+
+    /// Called only after the host committed the keybag. A crash before this
+    /// entry leaves the window spent and the diagnostic pessimistic.
+    pub(crate) fn commit_keybag(&mut self, uuid: &[u8; 16], arm_activation: bool) -> Result<bool> {
+        if self.first_setup != FirstSetup::Copied || !self.pins_enabled() {
+            return Ok(false);
+        }
+        self.close_first_setup();
+        self.append(&committed_keybag(uuid))?;
+        self.setup_uuid = Some(*uuid);
+        if arm_activation
+            && self.setup == Setup::PinJ313
+            && self.pin_count() == self.setup.provisioning_pins()
+        {
+            self.first_setup = FirstSetup::AwaitingActivation;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn begin_activation(&mut self, uuid: &[u8; 16]) {
+        self.first_setup = if self.first_setup == FirstSetup::AwaitingActivation
+            && self.keybag_evidence(uuid) == KeybagEvidence::Committed
+        {
+            FirstSetup::Activating
+        } else {
+            FirstSetup::Closed
+        };
+    }
+
+    /// A caller must supply the UUID of a validated, committed host keybag.
+    pub(crate) fn keybag_evidence(&self, uuid: &[u8; 16]) -> KeybagEvidence {
+        if !self.pins_enabled() {
+            KeybagEvidence::Unknown
+        } else if self.setup_uuid.as_ref() == Some(uuid) {
+            KeybagEvidence::Committed
+        } else if self.legacy_setup && self.pinned[0].is_some() {
+            KeybagEvidence::Legacy
+        } else {
+            KeybagEvidence::Unknown
+        }
+    }
+
+    /// Opens the first-setup window, only on a qualified cold-boot board at
+    /// level 1 with an empty loaded list. Recorded durably before opening so
+    /// it opens at most once for this list whatever becomes of the keybag.
+    pub(crate) fn open_first_setup(&mut self) -> Result<bool> {
+        if self.level != 1 || self.setup.provisioning_pins() == 0 {
+            return Ok(false);
+        }
+        let Some(file) = self.file.as_ref() else {
+            return Ok(false);
+        };
+        // The file's length, not `end`: a torn first entry rounds `end` down
+        // to 0 but is still an earlier setup. Propagate a size error so
+        // provisioning aborts instead of proceeding without the pin window.
+        if self.end != 0 || file.size()? != 0 {
+            return Ok(false);
+        }
+        self.append(&cold_setup_consumed())?;
+        self.first_setup = FirstSetup::Open;
+        pr_info_ratelimited!(
+            "xART guard: first provisioning window open (up to {} observed SEP-xART lockers)\n",
+            self.setup.provisioning_pins()
+        );
+        Ok(true)
+    }
+
+    /// Closes the first-setup window, used or not.
+    pub(crate) fn close_first_setup(&mut self) {
+        self.first_setup = FirstSetup::Closed;
+    }
+
+    fn is_pinned(&self, key: &Key) -> bool {
+        self.pinned.iter().any(|pin| *pin == Some(*key))
+    }
+
+    fn pin_count(&self) -> usize {
+        self.pinned.iter().flatten().count()
+    }
+
+    fn add_pin(&mut self, key: Key) {
+        if let Some(slot) = self.pinned.iter_mut().find(|pin| pin.is_none()) {
+            *slot = Some(key);
+        }
+    }
+
+    /// Whether a request the guard would refuse passes as the enclave's
+    /// rewrite of one of this install's pinned lockers: under an active board
+    /// pin policy at level 1, a rewrite (not a delete) of a locker the list
+    /// pins, once the enclave has read it since the store opened.
+    fn pinned_allows(&self, key: &Key, write: bool) -> bool {
+        self.pins_enabled() && write && self.is_pinned(key) && self.was_read(key)
+    }
+
+    /// Whether the first-setup window pins a request the guard would refuse:
+    /// a rewrite of a SEP-xART locker the enclave read since the store
+    /// opened, during provisioning (`Open`) or J313 first activation
+    /// (`Activating`), within the operation's pin allowance.
+    fn first_setup_pins(&self, key: &Key, write: bool) -> bool {
+        let limit = match self.first_setup {
+            FirstSetup::Open => self.setup.provisioning_pins(),
+            FirstSetup::Activating => self.setup.pin_limit(),
+            _ => return false,
+        };
+        self.pins_enabled()
+            && write
+            && key.kind == POLICY_KIND
+            && self.was_read(key)
+            && !self.is_pinned(key)
+            && self.pin_count() < limit
+    }
+
+    /// Advance the cursor only after the entry is durable. A failed write or
+    /// sync is retried in the same slot; the file never exceeds the read limit.
+    fn append(&mut self, entry: &[u8; ENTRY_SIZE]) -> Result<()> {
         let file = self.file.as_ref().ok_or(ENOENT)?;
-        // The file's length, not the number of distinct keys: a torn or
-        // repeated entry still counts against what load() accepts.
-        if usize::try_from(self.end).map_or(true, |end| end / ENTRY_SIZE >= MAX_ENTRIES) {
+        if self.end / ENTRY_SIZE as u64 >= MAX_ENTRIES as u64 {
             return Err(ENOSPC);
         }
-        // Reserve room for the in-memory key before writing, so an entry made
-        // durable is always listed in memory as well: no allocation can fail
-        // after a record is written.
-        self.owned.reserve(1, GFP_KERNEL)?;
-        file.write_all(self.end, &encode(key))?;
+        file.write_all(self.end, entry)?;
         file.sync()?;
-        // Only now that the entry is written and flushed: list it (into the
-        // reserved slot, which cannot fail) and then advance the end. A failed
-        // write or flush above leaves the end unchanged, so the next adoption
-        // overwrites this slot, which holds no record the enclave kept.
-        self.owned.push_within_capacity(*key).map_err(|_| ENOMEM)?;
         self.end += ENTRY_SIZE as u64;
         Ok(())
     }
 
-    /// Records that the enclave read `key` after probe. Only pre-Linux keys
-    /// are remembered, so the list is bounded by `self.existed.len()`.
+    /// Records `key` as one of this install's pinned lockers, durably.
+    fn pin(&mut self, key: &Key) -> Result<()> {
+        if self.pin_count() >= self.setup.pin_limit() {
+            return Err(ENOSPC);
+        }
+        self.append(&encode_pin(key))?;
+        self.add_pin(*key);
+        Ok(())
+    }
+
+    /// The write [`Guard::check`] just allowed has its previous value saved:
+    /// pins the locker if the first-setup window allowed it, before the
+    /// write lands. An error refuses the write.
+    pub(crate) fn commit_pin(&mut self, key: &Key) -> Result<()> {
+        if self.pending_pin.take() != Some(*key) {
+            return Ok(());
+        }
+        if let Err(e) = self.pin(key) {
+            self.report_refusal();
+            self.refused += 1;
+            pr_warn_ratelimited!(
+                "xART guard: could not record SEP-xART locker {} as pinned ({:?}); refusing to rewrite it\n",
+                Id(&key.uuid),
+                e
+            );
+            return Err(EPERM);
+        }
+        if self.first_setup == FirstSetup::Activating {
+            self.close_first_setup();
+        } else if self.pin_count() >= self.setup.provisioning_pins() {
+            self.first_setup = FirstSetup::Used;
+        }
+        pr_info_ratelimited!(
+            "xART guard: pinned the existing SEP-xART locker {} the enclave rewrote during this install's first Touch ID setup ({} of {})\n",
+            Id(&key.uuid),
+            self.pin_count(),
+            self.setup.pin_limit()
+        );
+        Ok(())
+    }
+
+    fn adopt(&mut self, key: &Key) -> Result<()> {
+        // Reserve room for the in-memory key before writing, so an entry made
+        // durable is always listed in memory as well: no allocation can fail
+        // after a record is written.
+        self.owned.reserve(1, GFP_KERNEL)?;
+        self.append(&encode(key))?;
+        self.owned.push_within_capacity(*key).map_err(|_| ENOMEM)
+    }
+
+    /// Records that the enclave read `key` after probe. Pre-Linux keys are
+    /// bounded by `self.existed.len()`; under an active pin policy, saved
+    /// pinned kind-4 lockers (even if absent at probe) are also remembered
+    /// (bounded by [`MAX_PINS`]).
     pub(crate) fn note_read(&mut self, key: &Key) {
-        if self.existed.contains(key) && !self.read_keys.contains(key) {
+        let track_pinned =
+            self.pins_enabled() && key.kind == POLICY_KIND && self.is_pinned(key);
+        if (self.existed.contains(key) || track_pinned) && !self.read_keys.contains(key) {
             let _ = self.read_keys.push(*key, GFP_KERNEL);
         }
     }
@@ -804,7 +1317,16 @@ impl<F: ListFile> Guard<F> {
     pub(crate) fn check(&mut self, key: &Key, write: bool) -> Result<()> {
         let existed = self.existed.contains(key);
         let owned = self.owned.contains(key);
-        match decide(self.level, key, existed, owned) {
+        self.pending_pin = None;
+        // A pinned locker is never treated as Linux-owned (never adopted,
+        // never deleted, never rewritten unread), even when absent at probe or
+        // when an unpinned kernel also wrote an owned entry for the same UUID.
+        let verdict = if self.is_pinned(key) {
+            Verdict::Refuse
+        } else {
+            decide(self.level, key, existed, owned)
+        };
+        match verdict {
             Verdict::Allow => Ok(()),
             Verdict::Adopt if !write => Ok(()),
             Verdict::Adopt => self.adopt(key).inspect_err(|e| {
@@ -815,6 +1337,24 @@ impl<F: ListFile> Guard<F> {
                     e
                 )
             }),
+            Verdict::Refuse if self.pinned_allows(key, write) => {
+                self.pinned_writes += 1;
+                if self.pinned_writes == 1 {
+                    pr_info_ratelimited!(
+                        "xART guard: allowed the enclave to rewrite this install's pinned SEP-xART locker {}\n",
+                        Id(&key.uuid)
+                    );
+                }
+                Ok(())
+            }
+            // Under xart_guard_pins the window passes only a locker the
+            // enclave read since the store opened. The store saves its
+            // previous value, then commit_pin() pins it, before the write.
+            Verdict::Refuse if self.first_setup_pins(key, write) => {
+                self.save_previous = Some(Rewrite::FirstSetupPin);
+                self.pending_pin = Some(*key);
+                Ok(())
+            }
             Verdict::Refuse if write => match self.take_allowance_for(key) {
                 Some(why) => {
                     self.save_previous = Some(why);
@@ -843,8 +1383,22 @@ impl<F: ListFile> Guard<F> {
                 key.kind,
                 Id(&key.uuid)
             );
+            self.explain_pin_refusal(key, write);
         }
         EPERM
+    }
+
+    /// Under an active pin policy, says whether a refused locker was read.
+    fn explain_pin_refusal(&self, key: &Key, _write: bool) {
+        if !self.pins_enabled() || key.kind != POLICY_KIND {
+            return;
+        }
+        let read = self.was_read(key);
+        pr_info_ratelimited!(
+            "xART guard: the enclave {} locker {} since the store opened\n",
+            if read { "read" } else { "had not read" },
+            Id(&key.uuid)
+        );
     }
 
     /// Uses up the allowance if it covers `key`, else this boot's window
@@ -867,23 +1421,39 @@ impl<F: ListFile> Guard<F> {
         }
         let why = (self.window)()?;
         match why {
-            Rewrite::PolicyChange | Rewrite::KeybagCreate => {
+            Rewrite::PolicyChange => {
                 if self.window_used || self.setup_rewrites >= MAX_KEYBAG_SETUP_REWRITES {
                     return None;
                 }
                 self.window_used = true;
                 self.setup_rewrites += 1;
-                Some(why)
+                Some(Rewrite::PolicyChange)
+            }
+            Rewrite::KeybagCreate => {
+                // Cold-boot boards use board-bounded pins rather than the
+                // warm-attach per-boot create/setup windows.
+                if self.setup != Setup::Windows
+                    || self.window_used
+                    || self.setup_rewrites >= MAX_KEYBAG_SETUP_REWRITES
+                {
+                    return None;
+                }
+                self.window_used = true;
+                self.setup_rewrites += 1;
+                Some(Rewrite::KeybagCreate)
             }
             Rewrite::KeybagSetup => {
-                if self.setup_rewrites >= MAX_KEYBAG_SETUP_REWRITES || !self.was_read(key) {
+                if self.setup != Setup::Windows
+                    || self.setup_rewrites >= MAX_KEYBAG_SETUP_REWRITES
+                    || !self.was_read(key)
+                {
                     return None;
                 }
                 self.window_used = true;
                 self.setup_rewrites += 1;
                 Some(Rewrite::KeybagSetup)
             }
-            Rewrite::BootPolicy => None,
+            Rewrite::BootPolicy | Rewrite::FirstSetupPin => None,
         }
     }
 
@@ -895,6 +1465,7 @@ impl<F: ListFile> Guard<F> {
     /// The previous value could not be saved: the rewrite is refused after
     /// all.
     pub(crate) fn refuse_unsaved(&mut self, key: &Key, why: Rewrite, e: Error) {
+        self.pending_pin = None;
         self.report_refusal();
         self.refused += 1;
         pr_warn_ratelimited!(
@@ -913,40 +1484,73 @@ mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
 
+    const BAG: [u8; 16] = [0x42; 16];
+
     fn session(byte: u8) -> Key {
         Key::new(4, [byte; 16])
     }
 
-    fn facts(xart_writable: bool, guard: Option<(u8, bool)>, refusals: u32) -> Matching {
+    fn facts(xart_writable: bool, cold: bool, guard: Option<(u8, bool)>) -> Matching {
         MatchFacts {
             xart_writable,
+            cold,
+            keybag: KeybagEvidence::Unknown,
             guard,
-            refusals,
+        }
+        .matching()
+    }
+
+    fn facts_after_setup(xart_writable: bool, cold: bool, guard: Option<(u8, bool)>) -> Matching {
+        MatchFacts {
+            xart_writable,
+            cold,
+            keybag: KeybagEvidence::Committed,
+            guard,
         }
         .matching()
     }
 
     #[test]
     fn matching_without_a_guard_is_usable() {
-        assert_eq!(facts(true, None, 0), Matching::Usable);
+        assert_eq!(facts(true, false, None), Matching::Usable);
+        assert_eq!(facts(true, true, None), Matching::Usable);
     }
 
     #[test]
     fn matching_under_a_listed_guard_is_unverified() {
         // An empty list is still "loaded", and does not make the setup
         // unguarded.
-        assert_eq!(facts(true, Some((1, true)), 0), Matching::Unverified);
-        assert_eq!(facts(true, Some((2, true)), 0), Matching::Unverified);
+        assert_eq!(facts(true, false, Some((1, true))), Matching::Unverified);
+        assert_eq!(facts(true, false, Some((2, true))), Matching::Unverified);
+    }
+
+    #[test]
+    fn matching_on_a_cold_boot_mac_follows_its_setup() {
+        assert_eq!(
+            facts_after_setup(true, true, Some((1, true))),
+            Matching::Unverified
+        );
+        assert_eq!(
+            facts_after_setup(true, false, Some((1, true))),
+            Matching::Unverified
+        );
+        assert_eq!(facts_after_setup(true, true, None), Matching::Usable);
+        assert_eq!(
+            facts_after_setup(true, true, Some((1, false))),
+            Matching::Blocked
+        );
+        assert_eq!(facts_after_setup(false, true, None), Matching::Blocked);
     }
 
     #[test]
     fn matching_is_blocked_where_it_is_known_to_be() {
+        // Cold-boot Mac without guarded commit or legacy evidence.
+        assert_eq!(facts(true, true, Some((1, true))), Matching::Blocked);
         // No list: nothing that existed at probe is Linux's.
-        assert_eq!(facts(true, Some((1, false)), 0), Matching::Blocked);
-        // A refusal seen.
-        assert_eq!(facts(true, Some((1, true)), 1), Matching::Blocked);
+        assert_eq!(facts(true, false, Some((1, false))), Matching::Blocked);
         // xART read-only: no guard runs, and no write can land.
-        assert_eq!(facts(false, None, 0), Matching::Blocked);
+        assert_eq!(facts(false, false, None), Matching::Blocked);
+        assert_eq!(facts(false, true, None), Matching::Blocked);
     }
 
     #[test]
@@ -1005,6 +1609,10 @@ mod tests {
         sync: Cell<bool>,
         /// The directory entry cannot be flushed.
         parent: Cell<bool>,
+        /// Reads at or past this offset fail.
+        read_from: Cell<Option<u64>>,
+        /// Querying the list's size fails.
+        size: Cell<bool>,
     }
 
     /// A list file in memory, kept across the guards of successive boots, with
@@ -1027,10 +1635,19 @@ mod tests {
 
     impl ListFile for MemFile<'_> {
         fn size(&self) -> Result<u64> {
+            if self.fails(|f| &f.size) {
+                return Err(EIO);
+            }
             Ok(self.0.borrow().len() as u64)
         }
 
         fn read_exact(&self, off: u64, buf: &mut [u8]) -> Result<()> {
+            if self
+                .1
+                .is_some_and(|faults| faults.read_from.get().is_some_and(|from| off >= from))
+            {
+                return Err(EIO);
+            }
             let bytes = self.0.borrow();
             let off = usize::try_from(off).map_err(|_| EINVAL)?;
             let end = off.checked_add(buf.len()).ok_or(EINVAL)?;
@@ -1754,6 +2371,747 @@ mod tests {
         }
         assert_eq!(guard.check(&d, true), Err(EPERM));
         assert!(listed(&bytes).is_empty());
+        Ok(())
+    }
+
+    /// A cold-boot guard under `xart_guard_pins`, with the per-boot windows
+    /// shut so that only the pins decide.
+    fn pinning<'a>(
+        level: u8,
+        existing: &[Key],
+        bytes: &'a RefCell<KVec<u8>>,
+        setup: Setup,
+    ) -> Result<Guard<MemFile<'a>>> {
+        let mut guard = Guard::with_setup_file(level, keys(existing)?, Ok(mem(bytes)), setup);
+        guard.window = || None;
+        Ok(guard)
+    }
+
+    /// One enclave write as the store makes it: the guard's check, the
+    /// previous value saved (here: assumed saved), then the pin.
+    fn write<F: ListFile>(guard: &mut Guard<F>, key: &Key) -> Result<()> {
+        guard.check(key, true)?;
+        let _ = guard.take_save_previous();
+        guard.commit_pin(key)
+    }
+
+    /// The lockers the list in `bytes` pins, entry by entry.
+    fn pins(bytes: &RefCell<KVec<u8>>) -> KVec<Option<Key>> {
+        let mut entries = KVec::new();
+        for entry in bytes.borrow().chunks(ENTRY_SIZE) {
+            if entries.push(decode_pin(entry), GFP_KERNEL).is_err() {
+                break;
+            }
+        }
+        entries
+    }
+
+    #[test]
+    fn the_setup_rule_requires_a_qualified_board_and_explicit_opt_in() {
+        let select = |cold, pin, board: &[u8]| setup(cold, pin, |compatible| compatible == board);
+        assert_eq!(select(false, 0, b"apple,j313"), Setup::Windows);
+        assert_eq!(select(false, 1, b"apple,j313"), Setup::Windows);
+        assert_eq!(select(true, 0, b"apple,j313"), Setup::Refuse);
+        assert_eq!(select(true, 2, b"apple,j313"), Setup::Refuse);
+        assert_eq!(select(true, 1, b"apple,j313"), Setup::PinJ313);
+        for board in [b"apple,j314s", b"apple,j316s", b"apple,j314c", b"apple,j316c"] {
+            assert_eq!(select(true, 1, board), Setup::PinOne);
+        }
+        assert_eq!(select(true, 1, b"apple,j293"), Setup::ExistingPins);
+        assert_eq!(select(true, 1, b"apple,t6001"), Setup::Refuse);
+    }
+
+    #[test]
+    fn pin_entries_round_trip_and_list_no_record() {
+        let locker = session(7);
+        let pin = encode_pin(&locker);
+        assert_eq!(decode_pin(&pin), Some(locker));
+        // To the list of Linux's records, and to a kernel without pinning,
+        // a pin is no entry at all, and neither are the window markers or
+        // committed-keybag entry.
+        assert_eq!(decode(&pin), None);
+        assert_eq!(decode(&setup_consumed()), None);
+        assert_eq!(decode(&cold_setup_consumed()), None);
+        assert_eq!(decode(&committed_keybag(&BAG)), None);
+        // Nor is any of them an allowance.
+        assert_eq!(Allowance::decode(&pin), None);
+        // An owned entry and the markers pin nothing.
+        assert_eq!(decode_pin(&encode(&locker)), None);
+        assert_eq!(decode_pin(&setup_consumed()), None);
+        assert_eq!(decode_pin(&cold_setup_consumed()), None);
+        // Nor does a damaged pin, a short one, or one of a USER-xART locker.
+        let mut damaged = pin;
+        damaged[9] ^= 1;
+        assert_eq!(decode_pin(&damaged), None);
+        assert_eq!(decode_pin(&pin[..31]), None);
+        assert_eq!(decode_pin(&encode_pin(&Key::new(3, [7; 16]))), None);
+    }
+
+    #[test]
+    fn a_cold_boot_mac_gets_no_first_setup_window_by_default() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let locker = session(1);
+        let mut guard = pinning(1, &[locker], &bytes, Setup::Refuse)?;
+        guard.note_read(&locker);
+        assert!(!guard.pins_enabled());
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        assert_eq!(bytes.borrow().len(), 0);
+        assert_eq!(write(&mut guard, &locker), Err(EPERM));
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pinning_first_setup_pins_up_to_three_lockers_on_j313() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let shared = session(1);
+        let unread = session(2);
+        let other = session(4);
+        let third = session(5);
+        let fourth = session(6);
+        let user = Key::new(3, [3; 16]);
+        let mut guard = pinning(
+            1,
+            &[shared, unread, other, third, fourth, user],
+            &bytes,
+            Setup::PinJ313,
+        )?;
+        guard.note_read(&shared);
+        guard.note_read(&other);
+        guard.note_read(&third);
+        guard.note_read(&fourth);
+        guard.note_read(&user);
+        assert!(guard.pins_enabled());
+        // Reading a locker allows nothing by itself.
+        assert_eq!(write(&mut guard, &shared), Err(EPERM));
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        // A locker the enclave never read, a delete and a USER-xART locker
+        // stay refused and do not use the window.
+        assert_eq!(write(&mut guard, &unread), Err(EPERM));
+        assert_eq!(guard.check(&shared, false), Err(EPERM));
+        assert_eq!(write(&mut guard, &user), Err(EPERM));
+        assert_eq!(pins(&bytes)[..], [None]);
+        // Provisioning admits at most two lockers on J313; the third stays
+        // refused until commit + activation.
+        assert_eq!(write(&mut guard, &shared), Ok(()));
+        assert_eq!(write(&mut guard, &other), Ok(()));
+        assert_eq!(write(&mut guard, &third), Err(EPERM));
+        guard.end_copy();
+        assert_eq!(guard.commit_keybag(&BAG, true), Ok(true));
+        // No userspace open yet: other requests still cannot pin anything.
+        assert_eq!(write(&mut guard, &third), Err(EPERM));
+        guard.begin_activation(&BAG);
+        assert_eq!(write(&mut guard, &third), Ok(()));
+        assert_eq!(
+            pins(&bytes)[..],
+            [None, Some(shared), Some(other), None, Some(third)]
+        );
+        assert_eq!(listed(&bytes)[..], [None, None, None, None, None]);
+        // A fourth read locker stays refused.
+        assert_eq!(write(&mut guard, &fourth), Err(EPERM));
+        // A record the setup adds is listed, as on any Mac.
+        let created = session(9);
+        assert_eq!(write(&mut guard, &created), Ok(()));
+        assert_eq!(
+            listed(&bytes)[..],
+            [None, None, None, None, None, Some(created)]
+        );
+        guard.close_first_setup();
+        // After the setup the pinned lockers stay writable, for a match's
+        // rewrite, and are still never deleted.
+        assert_eq!(write(&mut guard, &shared), Ok(()));
+        assert_eq!(write(&mut guard, &shared), Ok(()));
+        assert_eq!(guard.pinned_writes, 2);
+        assert_eq!(guard.check(&shared, false), Err(EPERM));
+        assert_eq!(write(&mut guard, &other), Ok(()));
+        assert_eq!(write(&mut guard, &third), Ok(()));
+        assert_eq!(write(&mut guard, &fourth), Err(EPERM));
+        assert_eq!(write(&mut guard, &created), Ok(()));
+        assert_eq!(guard.refused, 9);
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Committed);
+        // None of that added to the list.
+        assert_eq!(pins(&bytes).len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pin_is_written_only_after_the_previous_value_is_saved() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let locker = session(1);
+        let mut guard = pinning(1, &[locker], &bytes, Setup::PinOne)?;
+        guard.note_read(&locker);
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        assert_eq!(guard.check(&locker, true), Ok(()));
+        // The store is told to save the previous value; nothing is pinned yet.
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::FirstSetupPin));
+        assert_eq!(pins(&bytes)[..], [None]);
+        // Saving it failed: the rewrite is refused and nothing is pinned.
+        guard.refuse_unsaved(&locker, Rewrite::FirstSetupPin, EIO);
+        assert_eq!(guard.commit_pin(&locker), Ok(()));
+        assert_eq!(pins(&bytes)[..], [None]);
+        // Next time it is saved, then pinned.
+        assert_eq!(write(&mut guard, &locker), Ok(()));
+        assert_eq!(pins(&bytes)[..], [None, Some(locker)]);
+        // A pinned locker's later rewrites save nothing.
+        assert_eq!(guard.check(&locker, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pinning_window_passes_a_locker_only_once_it_is_read() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let locker = session(1);
+        let mut guard = pinning(1, &[locker], &bytes, Setup::PinOne)?;
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        assert_eq!(write(&mut guard, &locker), Err(EPERM));
+        // Read during the create, it passes: the refusal left the window open.
+        guard.note_read(&locker);
+        assert_eq!(write(&mut guard, &locker), Ok(()));
+        assert_eq!(guard.pinned[0], Some(locker));
+        Ok(())
+    }
+
+    #[test]
+    fn the_pin_survives_a_reboot_and_needs_the_parameter() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let shared = session(1);
+        let other = session(2);
+        let mut guard = pinning(1, &[shared, other], &bytes, Setup::PinOne)?;
+        guard.note_read(&shared);
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        assert_eq!(write(&mut guard, &shared), Ok(()));
+        guard.end_copy();
+        assert_eq!(guard.commit_keybag(&BAG, true), Ok(true));
+        guard.close_first_setup();
+        drop(guard);
+
+        // The next boot, with the parameter: the pin holds once the enclave
+        // has read the locker, and the window does not open again.
+        let mut guard = pinning(1, &[shared, other], &bytes, Setup::PinOne)?;
+        assert_eq!(guard.pinned[0], Some(shared));
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Committed);
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        assert_eq!(write(&mut guard, &shared), Err(EPERM));
+        guard.note_read(&shared);
+        guard.note_read(&other);
+        assert_eq!(write(&mut guard, &shared), Ok(()));
+        assert_eq!(write(&mut guard, &other), Err(EPERM));
+        drop(guard);
+
+        // Without the parameter the pin is not honoured, even once read.
+        let mut guard = pinning(1, &[shared, other], &bytes, Setup::Refuse)?;
+        guard.note_read(&shared);
+        assert_eq!(write(&mut guard, &shared), Err(EPERM));
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+        drop(guard);
+
+        // Nor at level 2, which refuses the shared roots as well.
+        let mut guard = pinning(2, &[shared, other], &bytes, Setup::PinOne)?;
+        guard.note_read(&shared);
+        assert_eq!(write(&mut guard, &shared), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pin_that_cannot_be_recorded_refuses_the_rewrite() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let faults = Faults::default();
+        let locker = session(1);
+        let mut guard =
+            Guard::with_setup_file(1, keys(&[locker])?, Ok(faulty(&bytes, &faults)), Setup::PinOne);
+        guard.window = || None;
+        guard.note_read(&locker);
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        faults.sync.set(true);
+        // The flush fails: the rewrite is refused and nothing is pinned.
+        assert_eq!(write(&mut guard, &locker), Err(EPERM));
+        assert_eq!(guard.pinned[0], None);
+        faults.sync.set(false);
+        // The window is still open, and the same slot takes the pin.
+        assert_eq!(write(&mut guard, &locker), Ok(()));
+        assert_eq!(pins(&bytes)[..], [None, Some(locker)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_shut_first_setup_window_pins_nothing() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (locker, other) = (session(1), session(2));
+        let mut guard = pinning(1, &[locker, other], &bytes, Setup::PinJ313)?;
+        guard.note_read(&locker);
+        guard.note_read(&other);
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        assert_eq!(write(&mut guard, &locker), Ok(()));
+        // A failed provisioning step, or the first activation's return.
+        guard.close_first_setup();
+        assert_eq!(write(&mut guard, &other), Err(EPERM));
+        assert_eq!(pins(&bytes)[..], [None, Some(locker)]);
+        // The window opens once per install, not once per boot.
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_setup_window_needs_level_1_and_an_empty_loaded_list() -> Result<()> {
+        // Level 2.
+        let bytes = RefCell::new(KVec::new());
+        let mut guard = pinning(2, &[], &bytes, Setup::PinOne)?;
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        assert!(bytes.borrow().is_empty());
+        // A list holding anything, a torn entry included.
+        let torn = RefCell::new(KVec::new());
+        torn.borrow_mut()
+            .extend_from_slice(&encode(&session(3))[..10], GFP_KERNEL)?;
+        let mut guard = pinning(1, &[], &torn, Setup::PinOne)?;
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        let owned = RefCell::new(list_of(&[session(3)])?);
+        let mut guard = pinning(1, &[session(3)], &owned, Setup::PinOne)?;
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        // No list.
+        let mut guard =
+            Guard::<MemFile<'_>>::with_setup_file(1, KVec::new(), Err(ENOENT), Setup::PinOne);
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        // A marker that cannot be made durable keeps it shut.
+        let unsynced = RefCell::new(KVec::new());
+        let faults = Faults::default();
+        let mut guard =
+            Guard::with_setup_file(1, KVec::new(), Ok(faulty(&unsynced, &faults)), Setup::PinOne);
+        faults.sync.set(true);
+        assert_eq!(guard.open_first_setup(), Err(EIO));
+        assert_eq!(guard.first_setup, FirstSetup::Closed);
+        // A list-size error after load propagates instead of returning Ok(false).
+        faults.sync.set(false);
+        faults.size.set(true);
+        assert_eq!(guard.open_first_setup(), Err(EIO));
+        assert_eq!(guard.first_setup, FirstSetup::Closed);
+        Ok(())
+    }
+
+    #[test]
+    fn keybag_create_and_setup_windows_do_not_bypass_board_pin_cap() -> Result<()> {
+        // On a PinOne board (J314s/J316s/J314c/J316c), neither KeybagCreate
+        // nor KeybagSetup lets unread or over-budget lockers through.
+        let bytes = RefCell::new(KVec::new());
+        let (a, b, unread) = (session(1), session(2), session(3));
+        let mut guard = pinning(1, &[a, b, unread], &bytes, Setup::PinOne)?;
+        guard.note_read(&a);
+        guard.note_read(&b);
+        guard.window = || Some(Rewrite::KeybagCreate);
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        // Unread stays refused even while KeybagCreate is open.
+        assert_eq!(write(&mut guard, &unread), Err(EPERM));
+        // First read locker pins cleanly.
+        assert_eq!(guard.check(&a, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::FirstSetupPin));
+        assert_eq!(guard.commit_pin(&a), Ok(()));
+        // Second read locker is refused under both KeybagCreate and KeybagSetup.
+        assert_eq!(write(&mut guard, &b), Err(EPERM));
+        guard.window = || Some(Rewrite::KeybagSetup);
+        assert_eq!(write(&mut guard, &b), Err(EPERM));
+        assert_eq!(pins(&bytes)[..], [None, Some(a)]);
+        drop(guard);
+
+        // On a later boot with a spent pinning window, KeybagSetup still does
+        // not bypass the closed pinning window.
+        let mut partial = KVec::new();
+        partial.extend_from_slice(&cold_setup_consumed(), GFP_KERNEL)?;
+        partial.extend_from_slice(&encode_pin(&a), GFP_KERNEL)?;
+        let partial_bytes = RefCell::new(partial);
+        let mut guard = pinning(1, &[a, b], &partial_bytes, Setup::PinJ313)?;
+        guard.window = || Some(Rewrite::KeybagSetup);
+        guard.note_read(&a);
+        guard.note_read(&b);
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        assert_eq!(write(&mut guard, &a), Ok(()));
+        assert_eq!(write(&mut guard, &b), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn a_list_that_fails_partway_counts_for_nothing() -> Result<()> {
+        let pinned = session(1);
+        let owned = session(2);
+        let other = session(3);
+        let mut list = KVec::new();
+        list.extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
+        list.extend_from_slice(&encode_pin(&pinned), GFP_KERNEL)?;
+        list.extend_from_slice(&encode(&owned), GFP_KERNEL)?;
+        list.extend_from_slice(&encode(&other), GFP_KERNEL)?;
+        let bytes = RefCell::new(list);
+        let faults = Faults::default();
+        faults.read_from.set(Some((3 * ENTRY_SIZE) as u64));
+        let mut guard = Guard::with_setup_file(
+            1,
+            keys(&[pinned, owned, other])?,
+            Ok(faulty(&bytes, &faults)),
+            Setup::PinOne,
+        );
+        guard.window = || None;
+        guard.note_read(&pinned);
+        assert!(!guard.list_loaded());
+        assert_eq!(write(&mut guard, &pinned), Err(EPERM));
+        assert_eq!(write(&mut guard, &owned), Err(EPERM));
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+        assert_eq!(guard.listed_at_load(), None);
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_pin_invalidates_the_following_keybag_commit() -> Result<()> {
+        let locker = session(1);
+        for offset in [24usize, 28, 31] {
+            let mut pin = encode_pin(&locker);
+            pin[offset] ^= 1;
+            let mut list = KVec::new();
+            list.extend_from_slice(&cold_setup_consumed(), GFP_KERNEL)?;
+            list.extend_from_slice(&pin, GFP_KERNEL)?;
+            list.extend_from_slice(&committed_keybag(&BAG), GFP_KERNEL)?;
+            let bytes = RefCell::new(list);
+            let mut guard = pinning(1, &[], &bytes, Setup::PinOne)?;
+            assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+            assert!(!guard.list_loaded());
+            assert!(guard.check(&locker, true).is_err());
+            assert_eq!(bytes.borrow().len(), 3 * ENTRY_SIZE);
+        }
+        // Damaged CRC or non-zero reserved padding in owned or completion entries also fails closed.
+        for bad_entry in [encode(&session(2)), committed_keybag(&BAG)] {
+            for offset in [24usize, 28, 31] {
+                let mut bad = bad_entry;
+                bad[offset] ^= 1;
+                let mut list = KVec::new();
+                list.extend_from_slice(&cold_setup_consumed(), GFP_KERNEL)?;
+                list.extend_from_slice(&bad, GFP_KERNEL)?;
+                let bytes = RefCell::new(list);
+                let guard = pinning(1, &[], &bytes, Setup::PinOne)?;
+                assert!(!guard.list_loaded());
+                assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_pin_absent_at_probe_is_never_adopted() -> Result<()> {
+        let pinned = session(1);
+        let mut list = KVec::new();
+        list.extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
+        list.extend_from_slice(&encode_pin(&pinned), GFP_KERNEL)?;
+        let bytes = RefCell::new(list);
+        let mut guard = pinning(1, &[], &bytes, Setup::PinOne)?;
+        assert_eq!(write(&mut guard, &pinned), Err(EPERM));
+        assert_eq!(guard.check(&pinned, false), Err(EPERM));
+        assert!(guard.owned.is_empty());
+        assert_eq!(listed(&bytes)[..], [None, None]);
+        // Recreated and read, it may be rewritten as the pinned locker, but it
+        // is still never listed as Linux's or deleted.
+        guard.note_read(&pinned);
+        assert_eq!(write(&mut guard, &pinned), Ok(()));
+        assert_eq!(guard.check(&pinned, false), Err(EPERM));
+        assert!(guard.owned.is_empty());
+        assert_eq!(listed(&bytes)[..], [None, None]);
+        // A new record that is not pinned is still adopted.
+        let created = session(9);
+        assert_eq!(write(&mut guard, &created), Ok(()));
+        assert_eq!(listed(&bytes)[..], [None, None, Some(created)]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unrepresentable_pin_list_fails_closed_even_for_absent_records() -> Result<()> {
+        let mut list = KVec::new();
+        list.extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
+        for byte in 1..=4 {
+            list.extend_from_slice(&encode_pin(&session(byte)), GFP_KERNEL)?;
+        }
+        let bytes = RefCell::new(list);
+        let mut guard = pinning(1, &[], &bytes, Setup::PinJ313)?;
+        assert!(!guard.list_loaded());
+        assert!(!guard.pins_enabled());
+        assert!(guard.check(&session(4), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_j293_pins_survive_without_a_new_admission_window() -> Result<()> {
+        let empty = RefCell::new(KVec::new());
+        let mut fresh = pinning(1, &[], &empty, Setup::ExistingPins)?;
+        assert_eq!(fresh.open_first_setup(), Ok(false));
+        assert!(!fresh.pins_enabled());
+        let pinned = session(1);
+        let other = session(2);
+        let mut list = KVec::new();
+        list.extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
+        list.extend_from_slice(&encode_pin(&pinned), GFP_KERNEL)?;
+        let bytes = RefCell::new(list);
+        let mut guard = pinning(1, &[pinned, other], &bytes, Setup::ExistingPins)?;
+        assert!(guard.pins_enabled());
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Legacy);
+        assert_eq!(
+            MatchFacts {
+                xart_writable: true,
+                cold: true,
+                keybag: guard.keybag_evidence(&BAG),
+                guard: Some((1, true)),
+            }
+            .matching(),
+            Matching::Legacy
+        );
+        guard.note_read(&pinned);
+        guard.note_read(&other);
+        assert_eq!(write(&mut guard, &pinned), Ok(()));
+        assert_eq!(guard.check(&pinned, false), Err(EPERM));
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        assert_eq!(write(&mut guard, &other), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn a_spent_legacy_marker_alone_or_a_damaged_list_is_not_legacy_evidence() -> Result<()> {
+        let mut list = KVec::new();
+        list.extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
+        let bytes = RefCell::new(list);
+        let guard = pinning(1, &[], &bytes, Setup::PinOne)?;
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+        drop(guard);
+        bytes
+            .borrow_mut()
+            .extend_from_slice(&encode_pin(&session(1)), GFP_KERNEL)?;
+        bytes.borrow_mut().push(0xab, GFP_KERNEL)?;
+        let guard = pinning(1, &[], &bytes, Setup::PinOne)?;
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn a_one_locker_board_never_honours_an_over_budget_legacy_set() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        {
+            let mut old = pinning(1, &[session(1), session(2)], &bytes, Setup::PinJ313)?;
+            assert_eq!(old.open_first_setup(), Ok(true));
+            for i in 1..=2 {
+                old.note_read(&session(i));
+                assert_eq!(write(&mut old, &session(i)), Ok(()));
+            }
+        }
+        let mut guard = pinning(1, &[session(1), session(2)], &bytes, Setup::PinOne)?;
+        assert!(!guard.pins_enabled());
+        for i in 1..=2 {
+            guard.note_read(&session(i));
+            assert_eq!(write(&mut guard, &session(i)), Err(EPERM));
+            assert_eq!(guard.check(&session(i), false), Err(EPERM));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn matching_needs_a_committed_bag_with_the_recorded_uuid() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        {
+            let mut guard = pinning(1, &[], &bytes, Setup::PinOne)?;
+            assert_eq!(guard.open_first_setup(), Ok(true));
+            // A failed or interrupted create leaves only a spent window.
+            assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+            assert_eq!(guard.commit_keybag(&BAG, true), Ok(false));
+            guard.end_copy();
+            assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+            assert_eq!(guard.commit_keybag(&BAG, true), Ok(true));
+        }
+        let guard = pinning(1, &[], &bytes, Setup::PinOne)?;
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Committed);
+        // A later unguarded bag does not inherit the earlier bag's evidence.
+        assert_eq!(guard.keybag_evidence(&[0x99; 16]), KeybagEvidence::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_keybag_completion_cannot_arm_activation() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let faults = Faults::default();
+        let mut guard = Guard::with_setup_file(
+            1,
+            keys(&[session(1), session(2), session(3)])?,
+            Ok(faulty(&bytes, &faults)),
+            Setup::PinJ313,
+        );
+        guard.window = || None;
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        for i in 1..=2 {
+            guard.note_read(&session(i));
+            assert_eq!(write(&mut guard, &session(i)), Ok(()));
+        }
+        guard.end_copy();
+        faults.write.set(true);
+        assert_eq!(guard.commit_keybag(&BAG, true), Err(EIO));
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+        guard.begin_activation(&BAG);
+        guard.note_read(&session(3));
+        assert_eq!(write(&mut guard, &session(3)), Err(EPERM));
+        drop(guard);
+        let guard = pinning(1, &[], &bytes, Setup::PinJ313)?;
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn activation_only_accepts_the_same_bag_in_the_provisioning_boot() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let mut guard = pinning(
+            1,
+            &[session(1), session(2), session(3)],
+            &bytes,
+            Setup::PinJ313,
+        )?;
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        for i in 1..=2 {
+            guard.note_read(&session(i));
+            assert_eq!(write(&mut guard, &session(i)), Ok(()));
+        }
+        guard.end_copy();
+        assert_eq!(guard.commit_keybag(&BAG, true), Ok(true));
+        guard.note_read(&session(3));
+        guard.begin_activation(&[0x99; 16]);
+        assert_eq!(write(&mut guard, &session(3)), Err(EPERM));
+        guard.begin_activation(&BAG);
+        assert_eq!(write(&mut guard, &session(3)), Err(EPERM));
+        drop(guard);
+        let mut guard = pinning(1, &[session(3)], &bytes, Setup::PinJ313)?;
+        guard.note_read(&session(3));
+        guard.begin_activation(&BAG);
+        assert_eq!(write(&mut guard, &session(3)), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pin_takes_precedence_over_an_owned_entry_in_either_order() -> Result<()> {
+        let locker = session(1);
+        for pin_first in [true, false] {
+            let mut list = KVec::new();
+            list.extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
+            if pin_first {
+                list.extend_from_slice(&encode_pin(&locker), GFP_KERNEL)?;
+                list.extend_from_slice(&encode(&locker), GFP_KERNEL)?;
+            } else {
+                list.extend_from_slice(&encode(&locker), GFP_KERNEL)?;
+                list.extend_from_slice(&encode_pin(&locker), GFP_KERNEL)?;
+            }
+            let bytes = RefCell::new(list);
+
+            // Under Setup::PinOne at level 1: owned entry does not override the
+            // pin — unread writes and deletes are refused, only a read rewrite
+            // succeeds.
+            let mut guard = pinning(1, &[locker], &bytes, Setup::PinOne)?;
+            assert!(!guard.owned.contains(&locker));
+            assert_eq!(write(&mut guard, &locker), Err(EPERM));
+            assert_eq!(guard.check(&locker, false), Err(EPERM));
+            guard.note_read(&locker);
+            assert_eq!(guard.check(&locker, false), Err(EPERM));
+            assert_eq!(write(&mut guard, &locker), Ok(()));
+            drop(guard);
+
+            // Under Setup::Refuse (pins off): owned entry still does not
+            // override the pin — deletes and rewrites stay refused.
+            let mut guard = pinning(1, &[locker], &bytes, Setup::Refuse)?;
+            assert!(!guard.owned.contains(&locker));
+            guard.note_read(&locker);
+            assert_eq!(guard.check(&locker, false), Err(EPERM));
+            assert_eq!(write(&mut guard, &locker), Err(EPERM));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn initrd_replayed_reads_allow_pinned_lockers_after_reopen() -> Result<()> {
+        let pinned = session(1);
+        let other = session(2);
+        let mut list = KVec::new();
+        list.extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
+        list.extend_from_slice(&encode_pin(&pinned), GFP_KERNEL)?;
+        let bytes = RefCell::new(list);
+
+        let mut initrd_reads = DeliveredReads::new();
+        initrd_reads.record(&pinned, true);
+        initrd_reads.record(&other, true);
+
+        // Simulate a failed finish_attach() storing reads in retained_reads,
+        // an in-flight read delivered while store is None, and a subsequent
+        // retry merging with deduplication and in-place live filtering.
+        let mut retained = initrd_reads.take();
+        assert!(initrd_reads.is_empty());
+        let late = session(3);
+        let gone = session(4);
+        retained.record(&late, true);
+        retained.record(&gone, true);
+
+        let mut from_ro = DeliveredReads::new();
+        from_ro.record(&pinned, true);
+        from_ro.record(&other, true);
+        retained.try_extend_from(&from_ro)?;
+        assert_eq!(retained.as_slice(), &[pinned, other, late, gone]);
+
+        let live = [pinned, other, late];
+        retained.retain(|k| live.contains(k));
+        assert_eq!(retained.as_slice(), &[pinned, other, late]);
+
+        let mut guard = pinning(1, &[pinned, other, late], &bytes, Setup::PinOne)?;
+        guard.note_reads(retained.as_slice());
+        assert_eq!(write(&mut guard, &pinned), Ok(()));
+        assert_eq!(write(&mut guard, &other), Err(EPERM));
+        assert_eq!(write(&mut guard, &late), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_middle_entry_ignored_under_windows() -> Result<()> {
+        let first = session(1);
+        let damaged_key = session(2);
+        let second = session(3);
+        let created = session(4);
+
+        let mut flipped = encode(&damaged_key);
+        flipped[9] ^= 1;
+        let zeroed = [0u8; ENTRY_SIZE];
+
+        for bad in [flipped, zeroed] {
+            let mut list = KVec::new();
+            list.extend_from_slice(&encode(&first), GFP_KERNEL)?;
+            list.extend_from_slice(&bad, GFP_KERNEL)?;
+            list.extend_from_slice(&encode(&second), GFP_KERNEL)?;
+            let bytes = RefCell::new(list);
+
+            // Cold-boot setups fail the entire list on any damaged complete
+            // entry because it could hide a pin.
+            for cold_setup in [Setup::PinOne, Setup::Refuse] {
+                let mut guard =
+                    pinning(1, &[first, damaged_key, second], &bytes, cold_setup)?;
+                assert!(!guard.list_loaded());
+                assert_eq!(guard.listed_at_load(), None);
+                assert_eq!(guard.check(&first, true), Err(EPERM));
+                assert_eq!(guard.check(&second, true), Err(EPERM));
+                assert_eq!(guard.check(&created, true), Err(ENOENT));
+            }
+
+            // Warm-attach default (Setup::Windows): ignore only the damaged
+            // middle entry; intact owned records stay writable and new records
+            // can still be adopted.
+            let mut guard = Guard::with_file(
+                1,
+                keys(&[first, damaged_key, second])?,
+                Ok(mem(&bytes)),
+            );
+            assert!(guard.list_loaded());
+            assert_eq!(guard.listed_at_load(), Some(3));
+            assert_eq!(guard.check(&first, true), Ok(()));
+            assert_eq!(guard.check(&second, true), Ok(()));
+            assert_eq!(guard.check(&damaged_key, true), Err(EPERM));
+            assert_eq!(guard.check(&created, true), Ok(()));
+            assert_eq!(guard.listed_now(), Some(4));
+            assert_eq!(
+                listed(&bytes).as_slice(),
+                &[Some(first), None, Some(second), Some(created)]
+            );
+        }
         Ok(())
     }
 }

@@ -20,15 +20,18 @@ impl<'a> KeybagCreateIntent<'a> {
         slot: keybag::Slot,
         unfinished: crate::xart_guard::Unfinished,
     ) -> Option<Self> {
+        // On a failed pre-send write or directory sync the drop guard can
+        // still mark the attempt refused: no create was sent.
+        let intent = Self {
+            dev,
+            slot,
+            sent: false,
+        };
         if let Err(e) = keybag::write_intent(slot, unfinished) {
             dev_err_ratelimited!(dev, "sks: cannot persist keybag-create intent: {:?}\n", e);
             return None;
         }
-        Some(Self {
-            dev,
-            slot,
-            sent: false,
-        })
+        Some(intent)
     }
 
     fn sending(&mut self) {
@@ -46,6 +49,56 @@ impl Drop for KeybagCreateIntent<'_> {
                     e
                 );
             }
+        }
+    }
+}
+
+/// The xART guard's first-setup window while provisioning holds it (see
+/// [`crate::xart_guard`]): closed on drop, so every failed exit shuts it. A
+/// provisioned keybag hands it to the first activation, which closes it when
+/// it returns (`activate_touchid`).
+pub(crate) struct SetupWindow<'a> {
+    sep: &'a SepData,
+    open: bool,
+}
+
+impl<'a> SetupWindow<'a> {
+    /// Discard the one-shot activation allowance on every return, including
+    /// failures before the keybag is loaded.
+    pub(crate) fn for_activation(sep: &'a SepData) -> Self {
+        SetupWindow { sep, open: true }
+    }
+
+    /// Stop admitting provisioning pins as soon as COPY_KEYBAG returns.
+    fn end_copy(&self) {
+        if self.open {
+            self.sep.with_store(|store| store.end_copy());
+        }
+    }
+
+    /// The keybag has been committed. Record its UUID in the guard list and
+    /// keep J313's dormant allowance for activation of that same bag when
+    /// `arm_activation` holds. All other boards have finished.
+    fn provisioned(mut self, uuid: &[u8; 16], arm_activation: bool) -> Result<()> {
+        if self.open {
+            if self
+                .sep
+                .with_store(|store| store.commit_keybag(uuid, arm_activation))
+                .transpose()?
+                == Some(true)
+            {
+                crate::diag::xart_guard_keybag_committed();
+            }
+            self.open = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SetupWindow<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.sep.with_store(|store| store.close_first_setup());
         }
     }
 }
@@ -768,16 +821,6 @@ impl SepData {
             }
         };
         let slot = proof.slot();
-        // A later boot compares this with Linux's list to tell whether the
-        // create left anything.
-        let unfinished = match self.with_store(|store| store.guard_listed_now()).flatten() {
-            Some(entries) => crate::xart_guard::Unfinished::Guarded(entries),
-            None => crate::xart_guard::Unfinished::Unguarded,
-        };
-        let mut intent = match KeybagCreateIntent::new(&self.dev, slot, unfinished) {
-            Some(intent) => intent,
-            None => return false,
-        };
         let mut secret_bytes = KVec::new();
         if secret_bytes.resize(SKS_SECRET_LEN, 0, GFP_KERNEL).is_err()
             || shim::random_bytes(&mut secret_bytes).is_err()
@@ -802,6 +845,37 @@ impl SepData {
                 );
                 return false;
             }
+        };
+        // A cold-boot Mac's first setup rewrites pre-Linux lockers after the
+        // create (XART-SAFETY.md). Under xart_guard_pins the guard gives the
+        // install's first setup a window that pins them; it is recorded in
+        // the list here, before the intent counts the list.
+        let first_setup = match self.with_store(|store| store.open_first_setup()) {
+            Some(Ok(open)) => open,
+            None => false,
+            // Nothing is sent and no intent is written.
+            Some(Err(e)) => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sks: cannot record the xART guard's first-setup window ({:?}); not creating the keybag this boot\n",
+                    e
+                );
+                return false;
+            }
+        };
+        let pin_window = SetupWindow {
+            sep: self,
+            open: first_setup,
+        };
+        // A later boot compares this with Linux's list to tell whether the
+        // create left anything.
+        let unfinished = match self.with_store(|store| store.guard_listed_now()).flatten() {
+            Some(entries) => crate::xart_guard::Unfinished::Guarded(entries),
+            None => crate::xart_guard::Unfinished::Unguarded,
+        };
+        let mut intent = match KeybagCreateIntent::new(&self.dev, slot, unfinished) {
+            Some(intent) => intent,
+            None => return false,
         };
         intent.sending();
         // The window's host writes and flushes land inside this exchange, so
@@ -898,6 +972,7 @@ impl SepData {
             dev_err_ratelimited!(self.dev, "sks: COPY_KEYBAG of the new identity keybag got no reply\n");
             return false;
         };
+        pin_window.end_copy();
         let Some(wrapped) = self.wrapped_from_copy_reply(&out, c"new identity keybag") else {
             dev_err_ratelimited!(
                 self.dev,
@@ -915,9 +990,25 @@ impl SepData {
             dev_err_ratelimited!(self.dev, "sks: cannot commit identity keybag: {:?}\n", e);
             return false;
         }
-        let _ = self.sks_send(self.sks_req_unload_keybag(handle));
+        let unloaded = self
+            .sks_send(self.sks_req_unload_keybag(handle))
+            .is_some_and(|out| out.reply.status == 0);
         if let Some(window) = setup_window.as_mut() {
             window.arm_first_activation();
+        }
+        if !unloaded {
+            dev_warn_ratelimited!(
+                self.dev,
+                "sks: UNLOAD_KEYBAG of the new identity keybag did not succeed; not arming the first-activation pin window\n"
+            );
+        }
+        if let Err(e) = pin_window.provisioned(bag_uuid.as_ref().unwrap_or(&uuid), unloaded) {
+            dev_err_ratelimited!(
+                self.dev,
+                "sks: could not record guarded keybag commit ({:?})\n",
+                e
+            );
+            return false;
         }
         dev_info_ratelimited!(self.dev, "sks: identity keybag provisioned\n");
         true

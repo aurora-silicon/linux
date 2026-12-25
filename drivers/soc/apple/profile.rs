@@ -247,8 +247,10 @@ pub(crate) const T8103: PlatformProfile = PlatformProfile {
     persistent_enrol: true,
     designate_unanswered: false,
     nonce_session: false,
-    // Off: Touch ID setup on a cold-boot SEP rewrites a session record that
-    // predates Linux, so the guard would only block it.
+    // Off: Touch ID setup on a cold-boot SEP rewrites session records that
+    // predate Linux, so the guard would only block it. On a J313,
+    // xart_guard=1 xart_guard_pins=1 keeps it on and pins those records
+    // (three SEP-xART lockers) instead.
     xart_guard: 0,
 };
 
@@ -289,8 +291,9 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
     persistent_enrol: true,
     designate_unanswered: false,
     nonce_session: false,
-    // As T8103. On J316s, creating the identity keybag also rewrites a
-    // session record that predates Linux.
+    // As T8103. On J314s/J316s/J314c/J316c, creating the identity keybag
+    // rewrites one session record that predates Linux; xart_guard_pins=1
+    // gives each qualified board its measured pin allowance (XART-SAFETY.md).
     xart_guard: 0,
 };
 

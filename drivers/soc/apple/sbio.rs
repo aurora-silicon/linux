@@ -2755,6 +2755,8 @@ impl SepData {
                 bio::DEVICE_NAME
             );
             diag::touchid_absent();
+            // No activation can follow, so a pinning first-setup window ends.
+            self.with_store(|store| store.close_first_setup());
         } else if let Err(e) = self.register_bio() {
             dev_err_ratelimited!(
                 self.dev,
@@ -2762,6 +2764,8 @@ impl SepData {
                 bio::DEVICE_NAME,
                 e
             );
+            // No activation can follow, so a pinning first-setup window ends.
+            self.with_store(|store| store.close_first_setup());
         }
         if let Err(e) = self.register_rearm() {
             dev_err_ratelimited!(
@@ -2796,6 +2800,9 @@ impl SepData {
         if self.touchid_failed.load(Relaxed) {
             return Err(EIO);
         }
+
+        // Every exit consumes any same-boot J313 activation allowance.
+        let _window = crate::sks::SetupWindow::for_activation(self);
 
         let mut store = store::Store::open().inspect_err(|e| {
             dev_err_ratelimited!(
@@ -2846,6 +2853,9 @@ impl SepData {
             );
             return Err(ENODEV);
         }
+        // J313 rewrites its third locker after LOAD_KEYBAG. Admit that one
+        // only during this activation of the identity saved by provisioning.
+        self.with_store(|store| store.begin_activation(stored.uuid()));
         let (handle, uuid) = self.sks_recover(&stored).ok_or_else(|| {
             dev_err_ratelimited!(
                 self.dev,
@@ -3440,13 +3450,14 @@ impl SepData {
         // The worker still completes both below, and the next verify waits for
         // it; a failure sets persistence_owed so it precedes the next capture.
         // /dev/sep-key results stay with their job: its signature is not done.
+        let mut early_filed = false;
         if !key_mode && matches!(outcome, bio::VerifyOutcome::Matched(_)) {
             dev_info_ratelimited!(
                 self.dev,
                 "verify: the match is reported before the post-result state is persisted\n"
             );
             reported_early = true;
-            self.finish_verify(outcome.clone(), token_bytes);
+            early_filed = self.finish_verify(outcome.clone(), token_bytes);
         }
         // macOS saves the enclave's lockout record once after every answered
         // result (SAVE_LOCKOUT, kept on disk for the boot's LOAD_LOCKOUT),
@@ -3463,6 +3474,7 @@ impl SepData {
                 dev_warn_ratelimited!(self.dev, "verify: the lockout record was not saved after the result\n");
             }
         }
+        let mut bg_persisted = true;
         if matches!(
             outcome,
             bio::VerifyOutcome::Matched(_) | bio::VerifyOutcome::NoMatch | bio::VerifyOutcome::Failed(ENROL_STATUS_LOCKOUT)
@@ -3479,6 +3491,7 @@ impl SepData {
                         "verify: the background result after the reported match was not handled; the next verify persists it before the capture\n"
                     );
                     self.persistence_owed.store(true, Relaxed);
+                    bg_persisted = false;
                 } else {
                     dev_err_ratelimited!(self.dev, "verify: the background result was not handled; not reporting this verify as a match\n");
                     outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
@@ -3596,8 +3609,13 @@ impl SepData {
                 outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
             }
         }
-        if !reported_early {
-            self.finish_verify(outcome, token_bytes);
+        let matched = matches!(&outcome, bio::VerifyOutcome::Matched(_));
+        if reported_early {
+            if early_filed && matched && bg_persisted {
+                diag::verified_match();
+            }
+        } else if self.finish_verify(outcome, token_bytes) && matched {
+            diag::verified_match();
         }
     }
 
@@ -5960,14 +5978,15 @@ impl SepData {
         }
     }
 
-    fn finish_verify(&self, outcome: bio::VerifyOutcome, token_bytes: [u8; bio::TOKEN_LEN]) {
+    fn finish_verify(&self, outcome: bio::VerifyOutcome, token_bytes: [u8; bio::TOKEN_LEN]) -> bool {
         // A touch-gated /dev/sep-key signature owns this verify: its result
         // goes to that ioctl, never to /dev/sep-bio's session.
         if self.key_touch_active.load(Relaxed) {
             if let Some(job) = &mut *self.key_touch.lock() {
                 job.set_outcome(&outcome);
+                return true;
             }
-            return;
+            return false;
         }
         let filed = bio::verify_finish(
             &mut self.bio_session.lock(), self.capture_epoch.load(Relaxed), outcome, token_bytes,
@@ -5975,6 +5994,7 @@ impl SepData {
         if filed {
             self.bio_wake();
         }
+        filed
     }
 
     /// MATCH_RESULT, with the lockout told apart from any other refusal.

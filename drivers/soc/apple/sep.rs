@@ -1262,6 +1262,11 @@ struct SepData {
     #[pin]
     store: Mutex<Option<xart_store::Store>>,
 
+    /// Delivered initrd reads preserved across a failed `finish_attach()`
+    /// attempt where both writable reopen and read-only fallback fail.
+    #[pin]
+    retained_reads: Mutex<xart_guard::DeliveredReads>,
+
     #[pin]
     host_store: Mutex<Option<store::Store>>,
 
@@ -1471,10 +1476,17 @@ impl SepData {
                 return Err(EINVAL);
             }
         }
+        let xart_setup = xart_guard::setup(
+            profile.bootstrap == profile::Bootstrap::Boot,
+            module_parameters::xart_guard_pins.value(),
+            profile::machine_has,
+        );
         let store = match xart_store::Store::open_owner(xart_writes, xart_start) {
             Ok(mut store) => {
                 match xart_guard {
-                    Some(level) if store.writes_enabled() => store.set_guard(level)?,
+                    Some(level) if store.writes_enabled() => {
+                        store.set_guard(level, xart_setup)?
+                    }
                     None if store.writes_enabled() => dev_info_ratelimited!(
                         dev,
                         "xART guard off: the enclave may rewrite any session record\n"
@@ -1691,6 +1703,7 @@ impl SepData {
                 bio_lock_state_seq: Atomic::new(0),
                 bio_lock_logged: [Atomic::new(0), Atomic::new(0), Atomic::new(0), Atomic::new(0)],
                 store <- new_mutex!(store),
+                retained_reads <- new_mutex!(xart_guard::DeliveredReads::new()),
                 host_store <- new_mutex!(host_store),
                 xarm <- new_mutex!(XarmState::new()),
                 rng <- new_mutex!(None),
@@ -2867,6 +2880,19 @@ impl SepData {
         store.as_mut().map(f)
     }
 
+    /// Credits a delivered `OP_SESSION_READ` reply under `self.store` so a
+    /// reply sent while a failed `finish_attach()` left `*store == None` is
+    /// still captured in `self.retained_reads` for the next attach retry.
+    fn note_read_delivered(&self, key: &xart_store::Key) {
+        let mut guard = self.store.lock();
+        let store: &mut Option<xart_store::Store> = &mut guard;
+        if let Some(store) = store.as_mut() {
+            store.note_read_delivered(key);
+        } else {
+            self.retained_reads.lock().record(key, true);
+        }
+    }
+
     /// Whether the enclave's xART writes reach the store.
     pub(crate) fn xart_writable(&self) -> bool {
         self.with_store(|store| store.writes_enabled())
@@ -3023,7 +3049,7 @@ impl SepData {
 
         if self.send_xarm_reply(&done.reply).is_ok() {
             if let Some(key) = done.read_key {
-                self.with_store(|store| store.note_read_delivered(&key));
+                self.note_read_delivered(&key);
             }
         }
     }
@@ -3835,11 +3861,26 @@ impl SepData {
         // Drop the read-only block handle before reopening the owner writable,
         // preserving enclave-delivered reads so xart_guard's setup window still
         // sees pre-Linux lockers read during initrd bring-up. Failure leaves a
-        // usable read-only store when it can be reopened.
-        let prior_reads = match store.take() {
-            Some(mut existing) => existing.take_delivered_reads(),
-            None => xart_guard::DeliveredReads::new(),
+        // usable read-only store when it can be reopened, or keeps the reads
+        // in `retained_reads` if both reopens fail so a retry still sees them.
+        // Fast paths move the vector without allocating; when both `retained`
+        // and an existing store hold reads, capacity is reserved before either
+        // side is mutated so ENOMEM leaves both intact.
+        let prior_reads = {
+            let mut retained = self.retained_reads.lock();
+            let existing_opt: &mut Option<xart_store::Store> = &mut store;
+            match (retained.is_empty(), existing_opt.as_mut()) {
+                (true, Some(existing)) => existing.take_delivered_reads(),
+                (true, None) => xart_guard::DeliveredReads::new(),
+                (false, None) => retained.take(),
+                (false, Some(existing)) => {
+                    retained.try_extend_from(existing.delivered_reads())?;
+                    let _ = existing.take_delivered_reads();
+                    retained.take()
+                }
+            }
         };
+        let _ = store.take();
         let reopened = (|| {
             let mut new = xart_store::Store::open_owner(
                 true,
@@ -3850,7 +3891,14 @@ impl SepData {
                     module_parameters::xart_guard.value(),
                     self.profile.xart_guard,
                 ) {
-                    new.set_guard(level)?;
+                    new.set_guard(
+                        level,
+                        xart_guard::setup(
+                            self.profile.bootstrap == profile::Bootstrap::Boot,
+                            module_parameters::xart_guard_pins.value(),
+                            profile::machine_has,
+                        ),
+                    )?;
                 }
             }
             new.replay_delivered_reads(&prior_reads);
@@ -3865,25 +3913,35 @@ impl SepData {
                 )
                 .ok();
                 if let Some(ro_store) = ro.as_mut() {
-                    ro_store.replay_delivered_reads(&prior_reads);
+                    ro_store.restore_delivered_reads(prior_reads);
+                } else {
+                    *self.retained_reads.lock() = prior_reads;
                 }
                 *store = ro;
                 // xars_attach() reads the store under its lock: release it first.
                 drop(store);
                 // diag/xart must not keep reading "enabled" (keystore_only=2
                 // without a guard opened the store writable at probe).
-                diag::xart_state(false, None);
+                diag::xart_state(false, None, xart_guard::KeybagEvidence::Unknown);
                 self.xars_attach();
                 return Err(e);
             }
         };
         let writable = new.writes_enabled();
         let guard = new.guard_state();
+        let keybag = if matches!(guard, Some((_, _, true))) {
+            match keybag::read(keybag::Slot::Identity) {
+                Ok(keybag::State::Present(bag)) => new.keybag_evidence(bag.uuid()),
+                _ => xart_guard::KeybagEvidence::Unknown,
+            }
+        } else {
+            xart_guard::KeybagEvidence::Unknown
+        };
         *store = Some(new);
+        diag::xart_state(writable, guard, keybag);
         drop(store);
         *self.host_store.lock() = Some(host);
         *self.bio_index.lock() = index;
-        diag::xart_state(writable, guard);
         self.xars_attach();
         self.keystore_only.store(false, Relaxed);
         *cached = None;
@@ -4510,6 +4568,17 @@ impl platform::Driver for SepDriver {
         // As soon as the fixed facts are known, so a tool can watch the attach
         // from "pending" on. Diagnostics are not worth failing the probe for.
         let guard = data.with_store(|store| store.guard_state()).flatten();
+        let keybag = if matches!(guard, Some((_, _, true))) {
+            match keybag::read(keybag::Slot::Identity) {
+                Ok(keybag::State::Present(bag)) => {
+                    data.with_store(|store| store.keybag_evidence(bag.uuid()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+        .unwrap_or_default();
         let policy = diag::Policy {
             trusted_keys: module_parameters::trusted_keys.value() != 0,
             filevault_api: module_parameters::filevault_api.value() != 0,
@@ -4518,7 +4587,14 @@ impl platform::Driver for SepDriver {
             identity_override: module_parameters::os_uuid_hi.value() != 0
                 || module_parameters::os_uuid_lo.value() != 0,
         };
-        if let Err(e) = diag::register(dev, data.profile, data.xart_writable(), guard, policy) {
+        if let Err(e) = diag::register(
+            dev,
+            data.profile,
+            data.xart_writable(),
+            guard,
+            keybag,
+            policy,
+        ) {
             dev_warn_ratelimited!(dev, "diag: could not add the sysfs attributes ({:?})\n", e);
         }
 
@@ -4647,6 +4723,13 @@ module! {
         xart_guard: i8 {
             default: -1,
             description: "-1: the platform's level, 1 on M2 and M3 Macs and 0 on M1 Macs and the MacBook Neo; 0: off; 1: refuse the enclave's writes and deletes of xART session records this Linux install did not create; 2: also refuse writes to the shared root records",
+        },
+        xart_guard_pins: u8 {
+            default: 0,
+            description: "At xart_guard=1, allow rewrites of previously read SEP-xART lockers \
+                          pinned by this install. J314s/J316s/J314c/J316c may pin one during \
+                          provisioning. J313 may pin two during provisioning and one during its \
+                          first activation. J293 may reuse existing pins. 0 disables pins.",
         },
         os_uuid_hi: u64 {
             default: 0,
