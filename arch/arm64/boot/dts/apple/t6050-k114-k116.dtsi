@@ -238,6 +238,9 @@
 		bus-range = <2 2>;
 		/* Down at boot: the kernel trains it, powering the reader first */
 		apple,link-trained-by-bootloader;
+		/* GL9755 needs no warm-firmware power-off hold and uses PCIe CEM Tpvperl */
+		apple,pwren-off-ms = <0>;
+		apple,pwren-on-ms = <100>;
 		/* ADT pcie-sdreader function-sd_pwr_en: SMC pcIO output 3 below */
 		pwren-gpios = <&smc_pcio 3 GPIO_ACTIVE_HIGH>;
 		/* PERST#: ADT pci-bridge1 function-perst, GPIO 81 */

@@ -6039,6 +6039,8 @@
 			reg = <0x800 0x00 0x00 0x00 0x00>;
 			bus-range = <0x04 0x04>;
 			apple,link-trained-by-bootloader;
+			apple,pwren-off-ms = <0>;
+			apple,pwren-on-ms = <100>;
 			pwren-gpios = <&smc_pcio 0x02 0x00>;
 			reset-gpios = <&pinctrl_ap 0x51 0x01>;
 			apple,apcie-config-tunables = <0x140 0x04 0x01 0x01>,
