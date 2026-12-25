@@ -319,6 +319,7 @@ impl SepData {
                 )
             };
             let Some(m) = found else {
+                self.left_unanswered.store(true, Relaxed);
                 dev_err_ratelimited!(
                     self.dev,
                     "sks: {} got no reply after {} ms\n",

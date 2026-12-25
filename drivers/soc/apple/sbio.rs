@@ -5577,6 +5577,7 @@ impl SepData {
                 guard.abort();
                 let _ = guard.take_done();
                 drop(guard);
+                self.left_unanswered.store(true, Relaxed);
                 return Err(ETIMEDOUT);
             }
             // A reply wait sleeps uninterruptibly: with a signal pending an
@@ -5677,6 +5678,7 @@ impl SepData {
             }
             if remaining == 0 {
                 drop(guard);
+                self.left_unanswered.store(true, Relaxed);
                 return Err(ETIMEDOUT);
             }
             // A reply wait sleeps uninterruptibly: with a signal pending an

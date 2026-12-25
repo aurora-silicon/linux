@@ -59,6 +59,8 @@ int sep_pm_register(void *dev, void (*event)(bool entering),
 		    void (*wake)(void), bool (*told)(void),
 		    void (*shutdown)(void));
 void sep_pm_unregister(void);
+int sep_pm_veto_register(void *dev, bool (*silent)(void));
+void sep_pm_veto_unregister(void);
 int sep_pm_keep_domains(void *dev);
 int sep_pm_wait_gated(void *dev, unsigned int timeout_ms);
 int sep_pm_clear_dev_disable(void *dev);
