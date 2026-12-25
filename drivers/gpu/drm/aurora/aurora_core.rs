@@ -20871,6 +20871,36 @@ mod tests {
         checks!(!st.fans_active);
     }
 
+    /// J704 describes a low-power cap but no passive trip: the cap applies while the GPU is
+    /// busy, no temperature engages the PI controller, and idle restores the maximum.
+    #[test]
+    fn test_m5_cap_without_passive_trip() {
+        use fw::{M5PowerProfile::{Balanced, LowPower}, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        let max = ok!(chip::select_t8142_for_opp_count(14)).max_power_budget;
+        let mut st = M5ThermalState::new();
+        let mut step = |live, cap, profile, idle, now| {
+            let (budget, fans) = st.step(
+                None, live, max, 0, false, cap, profile, None, idle, now * T,
+            );
+            checks!(fans.is_none());
+            budget
+        };
+        eqs!(
+            step(max, 0, Balanced, false, 1) => None,
+            step(max, 25_000, LowPower, false, 2) => Some(25_000),
+            step(25_000, 25_000, LowPower, false, 3) => None,
+            step(max, 25_000, LowPower, false, 4) => Some(25_000),
+            step(25_000, 25_000, LowPower, true, 5) => Some(max),
+            step(max, 25_000, LowPower, false, 6) => Some(25_000),
+            step(25_000, 0, Balanced, false, 7) => Some(max),
+            step(max, 0, Balanced, false, 8) => None,
+            step(max, 7_875, LowPower, false, 9) => Some(7_750),
+            step(7_750, 2_250, LowPower, false, 10) => Some(2_250),
+        );
+    }
+
     #[test]
     fn test_m5_thermal_t8142_capability_and_budget_control() {
         use fw::{M5PowerProfile, M5ThermalState};
