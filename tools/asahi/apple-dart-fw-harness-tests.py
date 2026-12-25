@@ -8,6 +8,10 @@ import sys
 import tempfile
 import unittest
 
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
+
 
 HARNESS = Path(__file__).with_name('apple-dart-fw-tests.py')
 ROOT = HARNESS.resolve().parents[2]
@@ -16,7 +20,7 @@ ROOT = HARNESS.resolve().parents[2]
 class SourceValidationTests(unittest.TestCase):
     def test_missing_function(self):
         harness = runpy.run_path(str(HARNESS))
-        source = (ROOT / 'drivers/iommu/apple-dart.c').read_text()
+        source = dart_source()
         name = 'apple_dart_fw_handoff_enabled'
         body = harness['function'](source, name)
         self.assertIsNotNone(body)
