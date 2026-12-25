@@ -827,7 +827,8 @@ static void apple_sleep_test_t6040_gp_port_stop(struct kunit *test)
 						 SLEEP_PCIE_PORT_LINKSTS_L2;
 	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
 	port[APCIE_PORT_PERST / sizeof(u32)] = 1;
-	*phy = APCIE_PORT_PHY_REFCLKCGEN | APCIE_PORT_PHY_EN0 | APCIE_PORT_PHY_EN1;
+	*phy = APCIE_PHY_CTRL_CLK0REQ | APCIE_PORT_PHY_REFCLKCGEN |
+	       APCIE_PORT_PHY_EN0 | APCIE_PORT_PHY_EN1;
 	gp_pins[4] = orig_pin;
 	pins_saved[4] = orig_pin;
 
@@ -841,15 +842,18 @@ static void apple_sleep_test_t6040_gp_port_stop(struct kunit *test)
 	/* 2. Active link without L2 status triggers the L2 poll timeout. */
 	ts->poll_timeouts = 0;
 	port[APCIE_PORT_LINKSTS / sizeof(u32)] = APCIE_PORT_LINKSTS_UP;
+	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
 	gp_pins[4] = orig_pin;
 	pins_saved[4] = orig_pin;
-	*phy = APCIE_PORT_PHY_REFCLKCGEN;
+	*phy = APCIE_PHY_CTRL_CLK0REQ | APCIE_PORT_PHY_REFCLKCGEN;
 	t6040_gp_port_stop(ts, 0);
 	KUNIT_EXPECT_EQ(test, ts->poll_timeouts, 2U);
 
 	/* 3. Non-AP pinctrl or skipped pin must not overwrite core->pins_saved. */
 	ts->gp_perst_on_ap = false;
 	port[APCIE_PORT_LINKSTS / sizeof(u32)] = 0;
+	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
+	*phy = APCIE_PHY_CTRL_CLK0REQ;
 	gp_pins[4] = orig_pin;
 	pins_saved[4] = orig_pin;
 	t6040_gp_port_stop(ts, 0);
@@ -858,6 +862,8 @@ static void apple_sleep_test_t6040_gp_port_stop(struct kunit *test)
 
 	ts->gp_perst_on_ap = true;
 	set_bit(4, pins_skip);
+	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
+	*phy = APCIE_PHY_CTRL_CLK0REQ;
 	gp_pins[4] = orig_pin;
 	pins_saved[4] = orig_pin;
 	t6040_gp_port_stop(ts, 0);
