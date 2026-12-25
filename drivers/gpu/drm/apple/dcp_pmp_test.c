@@ -77,6 +77,7 @@ static struct dcp_pmp_dcp_test_ctx *dcp_pmp_dcp_init(struct kunit *test,
 	mutex_init(&ctx->dcp.hpd_mutex);
 	mutex_init(&ctx->dcp.iomfb.lock);
 	spin_lock_init(&ctx->dcp.mode_state.lock);
+	spin_lock_init(&ctx->dcp.hdr.lock);
 	INIT_WORK(&ctx->dcp.s2r_prewarm_work, dcp_pmp_dcp_noop_work);
 	INIT_DELAYED_WORK(&ctx->dcp.s2r_prewarm_off_wq, dcp_pmp_dcp_noop_work);
 	INIT_DELAYED_WORK(&ctx->dcp.swap_watchdog_wq, dcp_pmp_dcp_noop_work);

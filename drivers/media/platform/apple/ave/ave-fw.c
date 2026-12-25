@@ -1701,6 +1701,9 @@ void ave_fw_halt(struct ave_dev *ave)
  * been halted already. A firmware that stopped answering keeps its power:
  * system sleep must not silently force-stop a potentially live DMA engine.
  * Runtime recovery is separate and only runs after all owners have gone.
+ * Once it has run (AVE_FW_RECOVERING), the core has read back stopped and
+ * runtime PM may cut its power at any time: a sleep has nothing left to stop.
+ * The next start still asks for proof of the power loss.
  */
 int ave_fw_shutdown(struct ave_dev *ave)
 {
@@ -1713,8 +1716,6 @@ int ave_fw_shutdown(struct ave_dev *ave)
 		/* 6070: a hung firmware with no session left is stopped and power cycled. */
 		if (ave->layout && ave->layout->abi->transport->scratch_halt)
 			return ave_fw_stop_hung(ave);
-		return -EBUSY;
-	case AVE_FW_RECOVERING:
 		return -EBUSY;
 	default:
 		return 0;
@@ -1874,6 +1875,7 @@ void ave_fw_lost(struct ave_dev *ave)
 {
 	lockdep_assert_held(&ave->hw_lock);
 	ave->fw_state = AVE_FW_OFF;
+	ave_usage_cancel_all(&ave->usage);
 	memset(ave->ring, 0, sizeof(ave->ring));
 	ave->ipc_fw_base = 0;
 }

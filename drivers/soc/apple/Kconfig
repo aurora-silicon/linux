@@ -591,6 +591,18 @@ config APPLE_AURA_HIBERNATE
 	  running boot loader. The refusal is part of the hibernation
 	  support of these machines, so the option cannot be turned off.
 
+config APPLE_AURA_HIBERNATE_KUNIT_TEST
+	bool "KUnit tests for the ranges kept out of a hibernation image" if !KUNIT_ALL_TESTS
+	depends on APPLE_AURA_HIBERNATE && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Tests which reserved memory ranges are kept out of the hibernation
+	  image on Apple SoCs under aura: ranges a device or the hypervisor
+	  owns stay out, ranges the kernel uses as ordinary memory go in.
+	  The tests need no Apple hardware.
+
+	  If unsure, say N.
+
 config APPLE_DISPLAY_GATE
 	bool "Apple internal display enable gate"
 	depends on ARCH_APPLE || (COMPILE_TEST && KUNIT)
@@ -624,6 +636,9 @@ config APPLE_DISPLAY_GATE
 	  driver starts its firmware only after this native display is up, so
 	  a native display that is not handed over or does not come up also
 	  keeps the GPU off for that boot.
+
+	  T6034 (M3 Max with 14 CPU cores) is served the same way, for the
+	  internal display on 27.2 firmware only.
 
 	  On T6041 (M4 Pro) device trees it enables the internal display nodes
 	  only when the boot loader has handed the running display coprocessor

@@ -28,10 +28,16 @@ pub(crate) fn qualify(dev: &device::Device, adt: &GpuAdt) -> Result<Performance>
     for i in 0..performance.count {
         dev_info!(
             dev,
-            "GPU ADT DVFS S{}: main={} MHz auxiliary={} MHz core={} mV SRAM={} mV\n",
+            "GPU ADT DVFS S{}: main={} MHz auxiliary={} MHz\n",
             i,
             performance.frequency[i],
-            performance.auxiliary[i],
+            performance.auxiliary[i]
+        );
+        // The voltages are this chip's own calibration: debug only.
+        dev_dbg!(
+            dev,
+            "GPU ADT DVFS S{}: core={} mV SRAM={} mV\n",
+            i,
             performance.voltage[i],
             performance.sram[i]
         );
@@ -39,7 +45,7 @@ pub(crate) fn qualify(dev: &device::Device, adt: &GpuAdt) -> Result<Performance>
             .iter()
             .enumerate()
         {
-            dev_info!(
+            dev_dbg!(
                 dev,
                 "GPU ADT DVFS S{}: cluster {} core={} mV SRAM={} mV\n",
                 i,

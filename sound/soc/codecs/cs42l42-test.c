@@ -11,21 +11,26 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/bits.h>
+#include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <linux/kthread.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/regmap.h>
+#include <linux/sched/task.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <sound/core.h>
 #include <sound/cs42l42.h>
 #include <sound/pcm.h>
+#include <sound/pcm_params.h>
 #include <sound/soc.h>
 
+#include "../soc-internal.h"
 #include "cs42l42.h"
 
 #define CS42L42_TEST_MAX_WRITES		64
@@ -78,6 +83,15 @@ struct cs42l42_test_priv {
 	unsigned int comp_remove_seq;
 	unsigned int pwr_ctl1_seq;
 	unsigned int fail_read_reg;
+
+	/*
+	 * Park resume_unmute_work inside the CS42L42_PLL_LOCK_STATUS poll so
+	 * concurrent hw_params()/pll_config()/src_config() races can be tested
+	 * deterministically.
+	 */
+	struct completion pll_poll_entered;
+	struct completion pll_poll_release;
+	bool park_on_pll_poll;
 };
 
 static void cs42l42_test_host_stop(struct cs42l42_test_priv *priv, unsigned int reg)
@@ -142,6 +156,12 @@ static int cs42l42_test_reg_read(void *context, unsigned int reg, unsigned int *
 
 	if (reg == CS42L42_PLL_LOCK_STATUS) {
 		priv->num_lock_reads++;
+		if (priv->park_on_pll_poll) {
+			priv->park_on_pll_poll = false;
+			complete(&priv->pll_poll_entered);
+			wait_for_completion_timeout(&priv->pll_poll_release,
+						    msecs_to_jiffies(2000));
+		}
 		*val = priv->pll_locks ? CS42L42_TEST_PLL_LOCKED : 0;
 		if (*val)
 			cs42l42_test_host_stop(priv, reg);
@@ -413,6 +433,7 @@ static struct cs42l42_test_pcm *cs42l42_test_pcm_init(struct kunit *test)
 	struct cs42l42_test_pcm *pcm;
 	struct snd_pcm_substream *substream;
 	struct snd_card *card;
+	int ret;
 
 	pcm = kunit_kzalloc(test, sizeof(*pcm), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, pcm);
@@ -440,7 +461,11 @@ static struct cs42l42_test_pcm *cs42l42_test_pcm_init(struct kunit *test)
 	pcm->cpu.component = &priv->component;
 	pcm->dais[0] = &pcm->cpu;
 	pcm->dais[1] = &priv->dai;
-	KUNIT_ASSERT_EQ(test, soc_new_pcm(&pcm->rtd), 0);
+	/* As when a card is bound */
+	mutex_lock(&client_mutex);
+	ret = soc_new_pcm(&pcm->rtd);
+	mutex_unlock(&client_mutex);
+	KUNIT_ASSERT_EQ(test, ret, 0);
 	pcm->rtd.ops.prepare = cs42l42_test_pcm_prepare;
 	pcm->rtd.ops.ioctl = cs42l42_test_pcm_ioctl;
 	substream = pcm->rtd.pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
@@ -975,6 +1000,7 @@ static int cs42l42_test_case_init(struct kunit *test)
 
 	priv->component.dev = dev;
 	priv->component.card = &priv->soc_card;
+	mutex_init(&priv->component.io_mutex);
 	snd_soc_component_init_regmap(&priv->component, regmap);
 	snd_soc_component_set_drvdata(&priv->component, &priv->cs42l42);
 
@@ -993,6 +1019,8 @@ static int cs42l42_test_case_init(struct kunit *test)
 	/* Idle codec: on the oscillator, PLL stopped, headphone muted */
 	priv->regs[CS42L42_HP_CTL] = CS42L42_TEST_HP_MUTE_MASK;
 	priv->pll_locks = true;
+	init_completion(&priv->pll_poll_entered);
+	init_completion(&priv->pll_poll_release);
 
 	return 0;
 }
@@ -1001,6 +1029,7 @@ static void cs42l42_test_case_exit(struct kunit *test)
 {
 	struct cs42l42_test_priv *priv = test->priv;
 
+	complete_all(&priv->pll_poll_release);
 	cancel_work_sync(&priv->cs42l42.resume_unmute_work);
 }
 
@@ -1398,6 +1427,238 @@ static void cs42l42_test_i2c_init_error_unwinds_without_component(struct kunit *
 	KUNIT_EXPECT_NULL(test, snd_soc_lookup_component(cs42l42->dev, NULL));
 }
 
+struct cs42l42_test_pll_race {
+	struct cs42l42_test_priv *priv;
+	struct snd_pcm_substream *substream;
+	struct snd_pcm_hw_params *params;
+	struct task_struct *worker;
+	struct completion started;
+	struct completion done;
+	unsigned int sclk;
+	unsigned int rate;
+	int op; /* 0: pll_config, 1: src_config, 2: pcm_hw_params */
+	int ret;
+};
+
+static int cs42l42_test_pll_race_fn(void *data)
+{
+	struct cs42l42_test_pll_race *race = data;
+	struct cs42l42_test_priv *priv = race->priv;
+
+	complete(&race->started);
+	if (race->op == 0) {
+		race->ret = cs42l42_pll_config(&priv->component, race->sclk, race->rate);
+	} else if (race->op == 1) {
+		cs42l42_src_config(&priv->component, race->rate);
+		race->ret = 0;
+	} else {
+		race->ret = priv->dai.driver->ops->hw_params(race->substream,
+							     race->params, &priv->dai);
+	}
+	complete_all(&race->done);
+
+	while (!kthread_should_stop())
+		schedule_timeout_interruptible(msecs_to_jiffies(10));
+	return 0;
+}
+
+static void cs42l42_test_pll_race_stop(void *data)
+{
+	struct cs42l42_test_pll_race *race = data;
+
+	complete_all(&race->priv->pll_poll_release);
+	if (race->worker) {
+		kthread_stop(race->worker);
+		put_task_struct(race->worker);
+		race->worker = NULL;
+	}
+}
+
+static struct cs42l42_test_pll_race *
+cs42l42_test_start_pll_race_worker(struct kunit *test, struct cs42l42_test_priv *priv,
+				   int op, unsigned int sclk, unsigned int rate,
+				   struct snd_pcm_substream *substream,
+				   struct snd_pcm_hw_params *params)
+{
+	struct cs42l42_test_pll_race *race;
+
+	race = kunit_kzalloc(test, sizeof(*race), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, race);
+	race->priv = priv;
+	race->substream = substream;
+	race->params = params;
+	race->sclk = sclk;
+	race->rate = rate;
+	race->op = op;
+	race->ret = -EIO;
+	init_completion(&race->started);
+	init_completion(&race->done);
+
+	race->worker = kthread_create(cs42l42_test_pll_race_fn, race, "cs42l42-pll-race");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(race->worker));
+	get_task_struct(race->worker);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, cs42l42_test_pll_race_stop, race),
+			0);
+	wake_up_process(race->worker);
+	KUNIT_ASSERT_GT(test,
+			wait_for_completion_timeout(&race->started, msecs_to_jiffies(2000)),
+			0UL);
+	return race;
+}
+
+/*
+ * Park resume_unmute_work inside the CS42L42_PLL_LOCK_STATUS poll (while
+ * stream_use is still 0) and invoke cs42l42_pll_config() concurrently with a
+ * bypass clock (12.288 MHz, mclk_src_sel == 0). stream_lock must serialize
+ * pll_config() until the resume switch finishes and sets stream_use, so it
+ * cannot overwrite pll_config or stop the PLL with PLL_CTL1=0 mid-switch.
+ */
+static void cs42l42_test_resume_unmute_serializes_pll_config(struct kunit *test)
+{
+	const struct cs42l42_test_clk_param *clk = &cs42l42_test_pll_clks[0];
+	struct cs42l42_test_priv *priv = test->priv;
+	struct cs42l42_test_pll_race *race;
+	struct cs42l42_test_pcm *pcm;
+	int orig_pll_cfg;
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "card power state needs CONFIG_PM");
+	pcm = cs42l42_test_suspend_resume(test);
+	orig_pll_cfg = priv->cs42l42.pll_config;
+
+	reinit_completion(&priv->pll_poll_entered);
+	reinit_completion(&priv->pll_poll_release);
+	priv->park_on_pll_poll = true;
+
+	KUNIT_ASSERT_EQ(test, cs42l42_test_pcm_command(pcm, SNDRV_PCM_IOCTL_RESUME), 0);
+	KUNIT_ASSERT_GT(test,
+			wait_for_completion_timeout(&priv->pll_poll_entered,
+						    msecs_to_jiffies(2000)),
+			0UL);
+
+	/* stream_use is still 0 while resume_unmute_work waits for PLL lock. */
+	KUNIT_ASSERT_EQ(test, priv->cs42l42.stream_use, 0);
+
+	race = cs42l42_test_start_pll_race_worker(test, priv, 0, 12288000, 48000,
+						  NULL, NULL);
+
+	/* Must stay blocked on stream_lock without mutating pll_config. */
+	KUNIT_EXPECT_EQ(test,
+			wait_for_completion_timeout(&race->done, msecs_to_jiffies(20)),
+			0UL);
+	KUNIT_EXPECT_EQ(test, priv->cs42l42.pll_config, orig_pll_cfg);
+
+	complete(&priv->pll_poll_release);
+	flush_work(&priv->cs42l42.resume_unmute_work);
+	KUNIT_ASSERT_GT(test,
+			wait_for_completion_timeout(&race->done, msecs_to_jiffies(2000)),
+			0UL);
+
+	KUNIT_EXPECT_EQ(test, race->ret, -EBUSY);
+	KUNIT_EXPECT_EQ(test, priv->cs42l42.pll_config, orig_pll_cfg);
+	KUNIT_EXPECT_EQ(test, priv->cs42l42.stream_use, BIT(SNDRV_PCM_STREAM_PLAYBACK));
+	KUNIT_EXPECT_TRUE(test, priv->regs[CS42L42_PLL_CTL1] & CS42L42_PLL_START_MASK);
+	KUNIT_EXPECT_EQ(test, cs42l42_test_count_writes(priv, CS42L42_PLL_DIV_INT), 0U);
+	cs42l42_test_expect_switch_to_pll(test, clk, false);
+}
+
+/*
+ * Park resume_unmute_work inside the CS42L42_PLL_LOCK_STATUS poll and invoke
+ * cs42l42_pcm_hw_params() for capture at 96 kHz (SCLK 6.144 MHz) and
+ * cs42l42_src_config() concurrently. Under stream_lock, hw_params must wait
+ * until resume_unmute_work finishes switching to SCLK, then observe stream_use
+ * non-zero and return -EBUSY without rewriting PLL dividers, FSYNC, or SRC.
+ */
+static void cs42l42_test_resume_unmute_serializes_hw_params_and_src(struct kunit *test)
+{
+	const struct cs42l42_test_clk_param *clk = &cs42l42_test_pll_clks[0];
+	struct cs42l42_test_priv *priv = test->priv;
+	struct cs42l42_test_pll_race *hw_race, *src_race;
+	struct snd_pcm_substream *capture;
+	struct snd_pcm_hw_params *params;
+	struct cs42l42_test_pcm *pcm;
+	int orig_pll_cfg;
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "card power state needs CONFIG_PM");
+	pcm = cs42l42_test_suspend_resume(test);
+	orig_pll_cfg = priv->cs42l42.pll_config;
+
+	/* Seed 48 kHz SRC setting before racing with a 96 kHz reconfiguration. */
+	cs42l42_src_config(&priv->component, 48000);
+	cs42l42_test_clear_log(priv);
+
+	capture = pcm->rtd.pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
+	params = kunit_kzalloc(test, sizeof(*params), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, params);
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE)->min = 96000;
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE)->max = 96000;
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS)->min = 2;
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS)->max = 2;
+	snd_mask_set_format(hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT),
+			    SNDRV_PCM_FORMAT_S32_LE);
+
+	reinit_completion(&priv->pll_poll_entered);
+	reinit_completion(&priv->pll_poll_release);
+	priv->park_on_pll_poll = true;
+
+	KUNIT_ASSERT_EQ(test, cs42l42_test_pcm_command(pcm, SNDRV_PCM_IOCTL_RESUME), 0);
+	KUNIT_ASSERT_GT(test,
+			wait_for_completion_timeout(&priv->pll_poll_entered,
+						    msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_ASSERT_EQ(test, priv->cs42l42.stream_use, 0);
+
+	hw_race = cs42l42_test_start_pll_race_worker(test, priv, 2, 0, 96000,
+						     capture, params);
+	src_race = cs42l42_test_start_pll_race_worker(test, priv, 1, 0, 96000,
+						      NULL, NULL);
+
+	KUNIT_EXPECT_EQ(test,
+			wait_for_completion_timeout(&hw_race->done, msecs_to_jiffies(20)),
+			0UL);
+	KUNIT_EXPECT_EQ(test,
+			wait_for_completion_timeout(&src_race->done, msecs_to_jiffies(20)),
+			0UL);
+	KUNIT_EXPECT_EQ(test, priv->cs42l42.pll_config, orig_pll_cfg);
+
+	complete(&priv->pll_poll_release);
+	flush_work(&priv->cs42l42.resume_unmute_work);
+	KUNIT_ASSERT_GT(test,
+			wait_for_completion_timeout(&hw_race->done, msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_ASSERT_GT(test,
+			wait_for_completion_timeout(&src_race->done, msecs_to_jiffies(2000)),
+			0UL);
+
+	KUNIT_EXPECT_EQ(test, hw_race->ret, -EBUSY);
+	KUNIT_EXPECT_EQ(test, src_race->ret, 0);
+	KUNIT_EXPECT_EQ(test, priv->cs42l42.pll_config, orig_pll_cfg);
+	KUNIT_EXPECT_EQ(test, priv->cs42l42.stream_use, BIT(SNDRV_PCM_STREAM_PLAYBACK));
+	KUNIT_EXPECT_EQ(test, cs42l42_test_count_writes(priv, CS42L42_PLL_DIV_INT), 0U);
+	KUNIT_EXPECT_EQ(test, cs42l42_test_count_writes(priv, CS42L42_FSYNC_P_LOWER), 0U);
+	KUNIT_EXPECT_EQ(test, cs42l42_test_count_writes(priv, CS42L42_IN_ASRC_CLK), 0U);
+	KUNIT_EXPECT_EQ(test, cs42l42_test_count_writes(priv, CS42L42_OUT_ASRC_CLK), 0U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_IN_ASRC_CLK] & CS42L42_CLK_IASRC_SEL_MASK,
+			CS42L42_CLK_IASRC_SEL_6 << CS42L42_CLK_IASRC_SEL_SHIFT);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_OUT_ASRC_CLK] & CS42L42_CLK_OASRC_SEL_MASK,
+			CS42L42_CLK_IASRC_SEL_6 << CS42L42_CLK_OASRC_SEL_SHIFT);
+	cs42l42_test_expect_switch_to_pll(test, clk, false);
+
+	/*
+	 * Once the stream is muted back to the oscillator (stream_use == 0),
+	 * the same 96 kHz hw_params succeeds and updates PLL, FSYNC, and SRC.
+	 */
+	KUNIT_ASSERT_EQ(test, cs42l42_mute_stream(&priv->dai, 1, SNDRV_PCM_STREAM_PLAYBACK), 0);
+	KUNIT_EXPECT_EQ(test, priv->dai.driver->ops->hw_params(capture, params, &priv->dai), 0);
+	KUNIT_EXPECT_NE(test, priv->cs42l42.pll_config, orig_pll_cfg);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_IN_ASRC_CLK] & CS42L42_CLK_IASRC_SEL_MASK,
+			CS42L42_CLK_IASRC_SEL_12 << CS42L42_CLK_IASRC_SEL_SHIFT);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_OUT_ASRC_CLK] & CS42L42_CLK_OASRC_SEL_MASK,
+			CS42L42_CLK_IASRC_SEL_12 << CS42L42_CLK_OASRC_SEL_SHIFT);
+}
+
 static struct kunit_case cs42l42_test_cases[] = {
 	KUNIT_CASE_PARAM(cs42l42_test_unmute_below_d0_does_nothing,
 			 cs42l42_test_low_power_gen_params),
@@ -1421,6 +1682,8 @@ static struct kunit_case cs42l42_test_cases[] = {
 	KUNIT_CASE(cs42l42_test_set_jack_before_init_unplugged),
 	KUNIT_CASE(cs42l42_test_i2c_probe_inits_before_register),
 	KUNIT_CASE(cs42l42_test_i2c_init_error_unwinds_without_component),
+	KUNIT_CASE(cs42l42_test_resume_unmute_serializes_pll_config),
+	KUNIT_CASE(cs42l42_test_resume_unmute_serializes_hw_params_and_src),
 	{ } /* terminator */
 };
 

@@ -132,3 +132,14 @@
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 };
+
+/*
+ * With the PMP managing DCS and fabric, CPU-only load stays at the idle memory
+ * state; the CPU clients' floor raises it while the CPUs are busy: request
+ * class 0x21 (fabric) at 3 and class 0x25 (DCS) at 3, the top of the four
+ * fabric and four DCS states that every T6020 and T6021 ADT lists.
+ */
+&pmp_report {
+	apple,pmp-tables = <&pmp>;
+	apple,cpu-memory-floor = <0x21 3 0x25 3>;
+};

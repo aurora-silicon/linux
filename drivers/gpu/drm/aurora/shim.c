@@ -7,6 +7,7 @@
 #include <linux/cpufreq.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
+#include <linux/debug_locks.h>
 #include <linux/delay.h>
 #include <linux/devcoredump.h>
 #include <linux/device.h>
@@ -22,6 +23,7 @@
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
 #include <linux/llist.h>
+#include <linux/lockdep.h>
 #include <linux/memcontrol.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/mfd/syscon.h>
@@ -61,6 +63,7 @@
 #include <linux/timekeeping.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
+#include <drm/drm_device.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_syncobj.h>
@@ -177,6 +180,9 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns);
 void aurora_shim_hrtimer_cancel(void *timer_ctx);
 void aurora_shim_hrtimer_disable(void *timer_ctx);
 void aurora_shim_hrtimer_destroy(void *timer_ctx);
+void aurora_shim_recv_early_enter(void);
+void aurora_shim_recv_early_exit(void);
+int aurora_shim_mbox_irq_selftest(void (*fn)(void *), void *ctx);
 void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out);
 void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie);
 void aurora_shim_clean_range(const void *addr, size_t len);
@@ -209,8 +215,6 @@ void *aurora_shim_timeline_alloc(u64 *completed_ptr);
 void aurora_shim_timeline_detach(void *timeline);
 void *aurora_shim_timeline_node_alloc(void);
 void aurora_shim_timeline_node_free(void *node);
-void aurora_shim_timeline_arm(void *timeline, void *node,
-			      struct dma_fence *fence, u64 point);
 void aurora_shim_timeline_arm_syncobj(void *timeline, void *node,
 				      struct drm_syncobj *syncobj,
 				      struct dma_fence *chain_fence,
@@ -1412,6 +1416,73 @@ void aurora_shim_delayed_work_destroy(void *dwork_ctx)
 	kfree(item);
 }
 
+/*
+ * The mailbox passes firmware events on in its primary interrupt handler, with a
+ * raw_spinlock_t held (APPLE_RTKIT_RECV_EARLY_RAW). Handling them takes
+ * spinlock_t locks: those of the driver, and those of dma_fence, CLPC and the PMP
+ * floor. This violates lock nesting. It is not a problem without PREEMPT_RT, where
+ * a spinlock_t does not sleep. With PREEMPT_RT the driver does not set the flag,
+ * and the events come from the mailbox's interrupt thread. Therefore tell lockdep
+ * that a spinlock_t is valid here.
+ */
+#if defined(CONFIG_PROVE_RAW_LOCK_NESTING) && !defined(CONFIG_PREEMPT_RT)
+static DEFINE_WAIT_OVERRIDE_MAP(aurora_recv_early_map, LD_WAIT_CONFIG);
+
+void aurora_shim_recv_early_enter(void)
+{
+	lock_map_acquire_try(&aurora_recv_early_map);
+}
+
+void aurora_shim_recv_early_exit(void)
+{
+	lock_map_release(&aurora_recv_early_map);
+}
+#endif
+
+#if IS_BUILTIN(CONFIG_KUNIT)
+struct aurora_mbox_irq_test {
+	struct irq_work work;
+	raw_spinlock_t lock;
+	void (*fn)(void *);
+	void *ctx;
+	bool hardirq;
+};
+
+static void aurora_mbox_irq_test_work(struct irq_work *work)
+{
+	struct aurora_mbox_irq_test *t =
+		container_of(work, struct aurora_mbox_irq_test, work);
+	unsigned long flags;
+
+	t->hardirq = in_hardirq();
+	raw_spin_lock_irqsave(&t->lock, flags);
+	t->fn(t->ctx);
+	raw_spin_unlock_irqrestore(&t->lock, flags);
+}
+
+/*
+ * Call @fn as the mailbox calls its client: in hard interrupt context, with a
+ * raw_spinlock_t held. Returns -ENODEV if it did not run there, and -EDEADLK if
+ * lockdep reported a fault meanwhile (it turns itself off then).
+ */
+int aurora_shim_mbox_irq_selftest(void (*fn)(void *), void *ctx)
+{
+	struct aurora_mbox_irq_test t = {
+		.work = IRQ_WORK_INIT_HARD(aurora_mbox_irq_test_work),
+		.fn = fn,
+		.ctx = ctx,
+	};
+	int lockdep = READ_ONCE(debug_locks);
+
+	raw_spin_lock_init(&t.lock);
+	irq_work_queue(&t.work);
+	irq_work_sync(&t.work);
+	if (!t.hardirq)
+		return -ENODEV;
+	return READ_ONCE(debug_locks) == lockdep ? 0 : -EDEADLK;
+}
+#endif
+
 struct aurora_hrtimer_ctx {
 	struct hrtimer timer;
 	spinlock_t lock;
@@ -1464,7 +1535,7 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 		 */
 		if (hrtimer_is_queued(t)) {
 			if (ktime_compare(hrtimer_expires_remaining(t), rel) > 0)
-				hrtimer_start(t, rel, HRTIMER_MODE_REL_HARD);
+				hrtimer_start(t, rel, HRTIMER_MODE_REL);
 			spin_unlock_irqrestore(&item->lock, flags);
 			return HRTIMER_NORESTART;
 		}
@@ -1484,8 +1555,9 @@ void *aurora_shim_hrtimer_alloc(u64 (*fn)(void *), void *ctx)
 	if (!item)
 		return NULL;
 	spin_lock_init(&item->lock);
+	/* Not _HARD: @fn and the trampoline take spinlock_t locks. */
 	hrtimer_setup(&item->timer, aurora_hrtimer_trampoline, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_REL_HARD);
+		      HRTIMER_MODE_REL);
 	item->fn = fn;
 	item->ctx = ctx;
 	return item;
@@ -1505,12 +1577,12 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 
 		if (!hrtimer_active(&item->timer)) {
 			item->rearm_ns = 0;
-			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL);
 		} else if (hrtimer_is_queued(&item->timer)) {
 			if (ktime_compare(hrtimer_expires_remaining(&item->timer), rel) > 0) {
 				if (hrtimer_try_to_cancel(&item->timer) >= 0) {
 					item->rearm_ns = 0;
-					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL);
 				} else if (item->in_cb) {
 					/* Callback started racing with cancel: latch rearm_ns. */
 					item->rearm_ns = item->rearm_ns ?
@@ -1520,7 +1592,7 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 					 * start directly so a NORESTART return cannot drop us.
 					 */
 					item->rearm_ns = 0;
-					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL);
 				}
 			}
 			/* Else: already queued to fire within <= rel, strictly after the
@@ -1540,7 +1612,7 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 			 * rearm_ns may already have been consumed, so start directly.
 			 */
 			item->rearm_ns = 0;
-			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL);
 		}
 		armed = true;
 	}
@@ -1807,16 +1879,32 @@ static const struct dma_fence_ops aurora_out_published_ops = {
 	.release = aurora_out_published_release,
 };
 
-/* Signal @out, whose children all ended, and put the reference completing it held. */
+/*
+ * Signal @out, whose children all ended, and put the reference completing it held.
+ *
+ * A signalled output fence needs its children no more. Put them here and not when it is
+ * released: a child can be an output fence too, and releasing one inside the release of
+ * another nests on the stack. Each output fence completes after its children, so none of
+ * them has children of its own left here.
+ */
 static void aurora_out_complete(struct aurora_out *out)
 {
+	struct dma_fence *children[AURORA_OUT_CHILDREN];
 	unsigned long flags;
+	unsigned int i;
 
 	cmpxchg(&out->base.error, AURORA_OUT_NO_ERROR, 0);
 	dma_fence_signal(&out->base);
+	/* aurora_out_expand() takes its references under the lock. */
 	spin_lock_irqsave(&out->lock, flags);
 	aurora_out_unwait_locked(out);
+	for (i = 0; i < ARRAY_SIZE(children); i++) {
+		children[i] = out->children[i];
+		out->children[i] = NULL;
+	}
 	spin_unlock_irqrestore(&out->lock, flags);
+	for (i = 0; i < ARRAY_SIZE(children); i++)
+		dma_fence_put(children[i]);
 	dma_fence_put(&out->base);
 }
 
@@ -2334,12 +2422,6 @@ static void aurora_timeline_arm_inner(struct aurora_timeline *tl,
 		aurora_timeline_part_done(node);
 }
 
-void aurora_shim_timeline_arm(void *p, void *prealloc,
-			      struct dma_fence *fence, u64 point)
-{
-	aurora_timeline_arm_inner(p, prealloc, fence, NULL, NULL, point);
-}
-
 void aurora_shim_timeline_arm_syncobj(void *p, void *prealloc,
 				      struct drm_syncobj *syncobj,
 				      struct dma_fence *chain_fence,
@@ -2596,8 +2678,12 @@ bool aurora_shim_backlog_arm(void *backlog, u32 slot, struct dma_fence *fence)
 		if (!atomic_read_acquire(&w->fired)) {
 			if (w->fence == fence)
 				return true;
-			if (!dma_fence_remove_callback(w->fence, &w->cb))
-				return true;
+			/*
+			 * If the fence signalled, its callback has returned:
+			 * the signaller holds the fence lock across it. The
+			 * pass it queued may be this one, so arm @fence too.
+			 */
+			dma_fence_remove_callback(w->fence, &w->cb);
 		}
 		dma_fence_put(w->fence);
 		w->fence = NULL;
@@ -2659,6 +2745,75 @@ void aurora_shim_backlog_free(void *backlog)
 	kfree(backlog);
 }
 
+#if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
+static const char *aurora_backlog_test_name(struct dma_fence *fence)
+{
+	return "aurora-backlog-test";
+}
+
+static const struct dma_fence_ops aurora_backlog_test_ops = {
+	.get_driver_name = aurora_backlog_test_name,
+	.get_timeline_name = aurora_backlog_test_name,
+};
+
+static DEFINE_SPINLOCK(aurora_backlog_test_lock);
+
+static struct dma_fence *aurora_backlog_test_fence(struct kunit *test, u64 seqno)
+{
+	struct dma_fence *fence = kzalloc(sizeof(*fence), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, fence);
+	dma_fence_init(fence, &aurora_backlog_test_ops,
+		       &aurora_backlog_test_lock, 1, seqno);
+	return fence;
+}
+
+static void aurora_backlog_test_fn(void *ctx)
+{
+	complete(ctx);
+}
+
+static void aurora_backlog_arm_signalled_test(struct kunit *test)
+{
+	DECLARE_COMPLETION_ONSTACK(ran);
+	struct dma_fence *first = aurora_backlog_test_fence(test, 1);
+	struct dma_fence *second = aurora_backlog_test_fence(test, 2);
+	struct aurora_backlog *b;
+
+	b = aurora_shim_backlog_alloc(aurora_backlog_test_fn, &ran, 0);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+
+	KUNIT_EXPECT_TRUE(test, aurora_shim_backlog_arm(b, 0, first));
+	dma_fence_signal(first);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ran, HZ), 0);
+	reinit_completion(&ran);
+
+	/* The pass runs before the callback that queued it stores this. */
+	atomic_set(&b->wait[0].fired, 0);
+	KUNIT_EXPECT_TRUE(test, aurora_shim_backlog_arm(b, 0, second));
+	KUNIT_EXPECT_PTR_EQ(test, b->wait[0].fence, second);
+	dma_fence_signal(second);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ran, HZ), 0);
+
+	aurora_shim_backlog_stop(b);
+	aurora_shim_backlog_free(b);
+	dma_fence_put(second);
+	dma_fence_put(first);
+}
+
+static struct kunit_case aurora_backlog_cases[] = {
+	KUNIT_CASE(aurora_backlog_arm_signalled_test),
+	{}
+};
+
+static struct kunit_suite aurora_backlog_suite = {
+	.name = "aurora_backlog",
+	.test_cases = aurora_backlog_cases,
+};
+
+kunit_test_suite(aurora_backlog_suite);
+#endif
+
 struct aurora_progress {
 	spinlock_t lock;
 	/* The fence the next pass signals, with a reference; NULL without waiters. */
@@ -2715,8 +2870,9 @@ void *aurora_shim_progress_alloc(void)
 	if (p) {
 		spin_lock_init(&p->lock);
 		p->context = dma_fence_context_alloc(1);
+		/* Not _HARD: the callback signals a fence under spinlock_t locks. */
 		hrtimer_setup(&p->timer, aurora_progress_timer, CLOCK_MONOTONIC,
-			      HRTIMER_MODE_REL_HARD);
+			      HRTIMER_MODE_REL);
 	}
 	return p;
 }
@@ -2753,7 +2909,7 @@ int aurora_shim_progress_wait(void *progress, u64 observed, u64 slice_ns,
 			WRITE_ONCE(p->fence, fence);
 			nf = NULL;
 			hrtimer_start(&p->timer, ns_to_ktime(slice_ns),
-				      HRTIMER_MODE_REL_HARD);
+				      HRTIMER_MODE_REL);
 		}
 		if (fence)
 			dma_fence_get(fence);
@@ -2916,7 +3072,7 @@ static unsigned int aurora_out_expand(struct dma_fence *fence,
 	*seq = 0;
 	if (rcu_access_pointer(fence->ops) != &aurora_out_ops)
 		return 0;
-	/* Set once (aurora_shim_out_resolve), put only at its release. */
+	/* Set once (aurora_shim_out_resolve), cleared once it signalled (aurora_out_complete). */
 	out = container_of(fence, struct aurora_out, base);
 	spin_lock_irqsave(&out->lock, flags);
 	for (i = 0; i < ARRAY_SIZE(out->children); i++)
@@ -4325,13 +4481,16 @@ static void aurora_clpc_wake_fn(struct work_struct *work)
 	mutex_unlock(&ctx->lock);
 }
 
-static void aurora_clpc_clear_busy(struct aurora_clpc_ctx *ctx, bool put_pmgr)
+/*
+ * Leave the busy share alone: power::ClpcBusyShare owns it and keeps it across
+ * gaps shorter than CLPC_BUSY_IDLE_RESET_NS, which is longer than
+ * AURORA_CLPC_IDLE_MS.
+ */
+static void aurora_clpc_clear_active(struct aurora_clpc_ctx *ctx, bool put_pmgr)
 {
 	lockdep_assert_held(&ctx->lock);
-	if (ctx->gpu) {
-		apple_clpc_gpu_clear_busy(ctx->gpu);
+	if (ctx->gpu)
 		apple_clpc_gpu_set_active(ctx->gpu, false);
-	}
 	if (put_pmgr)
 		apple_pmgr_gpu_busy_put();
 }
@@ -4354,7 +4513,9 @@ void aurora_shim_clpc_quiesce(struct aurora_clpc_ctx *ctx)
 	put_pmgr = ctx->pmgr_busy;
 	WRITE_ONCE(ctx->pmgr_busy, false);
 	spin_unlock_irqrestore(&ctx->state_lock, flags);
-	aurora_clpc_clear_busy(ctx, put_pmgr);
+	aurora_clpc_clear_active(ctx, put_pmgr);
+	if (ctx->gpu)
+		apple_clpc_gpu_clear_busy(ctx->gpu);
 	mutex_unlock(&ctx->lock);
 }
 
@@ -4414,7 +4575,7 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 	put_pmgr = ctx->pmgr_busy;
 	WRITE_ONCE(ctx->pmgr_busy, false);
 	spin_unlock_irqrestore(&ctx->state_lock, flags);
-	aurora_clpc_clear_busy(ctx, put_pmgr);
+	aurora_clpc_clear_active(ctx, put_pmgr);
 	mutex_unlock(&ctx->lock);
 }
 
@@ -4562,7 +4723,7 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 	 * DCS, and display rails synchronously before ringing the GPU doorbell
 	 * and retry on the next poke if a prior call raced suspend (-EAGAIN).
 	 * Checking need_wake || !smp_load_acquire(&ctx->pmgr_busy) serializes
-	 * behind any in-progress idle/quiesce clear_busy() under ctx->lock.
+	 * behind any in-progress idle/quiesce clear_active() under ctx->lock.
 	 */
 	if (ctx->pmgr_tracked &&
 	    unlikely(need_wake || !smp_load_acquire(&ctx->pmgr_busy))) {
@@ -4747,8 +4908,8 @@ void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
 	aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0);
 	WRITE_ONCE(ctx->effort_ptr, NULL);
 	if (ctx->gpu) {
-		apple_clpc_gpu_clear_busy(ctx->gpu);
 		apple_clpc_gpu_set_active(ctx->gpu, false);
+		apple_clpc_gpu_clear_busy(ctx->gpu);
 		apple_clpc_gpu_put(ctx->gpu);
 	}
 	if (READ_ONCE(ctx->pmgr_busy)) {
@@ -6069,6 +6230,56 @@ bool aurora_shim_pm_resume_via_firmware(void)
 	return pm_resume_via_firmware();
 }
 
+struct aurora_pm_post {
+	struct notifier_block nb;
+	void (*post_suspend)(void *data);
+	void *data;
+};
+
+/*
+ * PM_POST_SUSPEND, once per system suspend and after user space is thawed. A dark wake leaves the
+ * GPU stopped for the sleep that follows it. When that sleep fails before the PM core reaches the
+ * GPU's .prepare, its .complete does not run either, and only this tells the driver that no
+ * further resume is coming.
+ */
+static int aurora_pm_post_cb(struct notifier_block *nb, unsigned long action, void *unused)
+{
+	struct aurora_pm_post *post = container_of(nb, struct aurora_pm_post, nb);
+
+	if (action == PM_POST_SUSPEND)
+		post->post_suspend(post->data);
+	return NOTIFY_DONE;
+}
+
+void *aurora_shim_pm_post_register(void (*post_suspend)(void *data), void *data);
+void *aurora_shim_pm_post_register(void (*post_suspend)(void *data), void *data)
+{
+	struct aurora_pm_post *post = kzalloc(sizeof(*post), GFP_KERNEL);
+	int ret;
+
+	if (!post)
+		return ERR_PTR(-ENOMEM);
+	post->nb.notifier_call = aurora_pm_post_cb;
+	post->post_suspend = post_suspend;
+	post->data = data;
+	ret = register_pm_notifier(&post->nb);
+	if (ret) {
+		kfree(post);
+		return ERR_PTR(ret);
+	}
+	return post;
+}
+
+/* Returns once no callback runs any more. */
+void aurora_shim_pm_post_unregister(void *ptr);
+void aurora_shim_pm_post_unregister(void *ptr)
+{
+	struct aurora_pm_post *post = ptr;
+
+	unregister_pm_notifier(&post->nb);
+	kfree(post);
+}
+
 bool aurora_shim_pm_dark_wake(void)
 {
 	return pm_dark_wake();
@@ -6298,7 +6509,11 @@ int aurora_shim_sleep_power_auto_on(struct device *dev, u32 saved)
 
 int aurora_shim_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu)
 {
-	return apple_rtkit_sleep_return(rtk, cpu);
+	/*
+	 * Only reached with the wake proven by the resume counter. pm_resume_via_firmware() may
+	 * be clear by now: a failed sleep after a dark wake resets it.
+	 */
+	return apple_rtkit_slept_return(rtk, cpu);
 }
 
 int aurora_shim_rtkit_prepare_restart(struct apple_rtkit *rtk, void __iomem *cpu)
@@ -7055,6 +7270,99 @@ MODULE_PARM_DESC(classic_vertex_clustering,
 int aurora_shim_classic_vertex_clustering(void)
 {
 	return READ_ONCE(classic_vertex_clustering);
+}
+
+static unsigned int uat_cont_pte;
+module_param(uat_cont_pte, uint, 0644);
+MODULE_PARM_DESC(uat_cont_pte,
+		 "Enable 2 MiB ARM64 contiguous L3 PTE (PTE_CONT) user UAT mappings (0=off, 1=on)");
+
+static unsigned int uat_huge_shmem;
+module_param(uat_huge_shmem, uint, 0444);
+MODULE_PARM_DESC(uat_huge_shmem,
+		 "Enable huge=within_size shmem tmpfs mount for GEM BOs at probe (0=off, 1=on; also enabled when uat_cont_pte=1 at probe)");
+
+static atomic64_t uat_stats[6];
+
+static int uat_stat_get(char *buf, const struct kernel_param *kp)
+{
+	size_t idx = (size_t)(uintptr_t)kp->arg;
+
+	return sysfs_emit(buf, "%lld\n", (long long)atomic64_read(&uat_stats[idx]));
+}
+
+static const struct kernel_param_ops uat_stat_ops = {
+	.get = uat_stat_get,
+};
+
+#define UAT_STAT_PARAM(name, idx, desc)				\
+	module_param_cb(name, &uat_stat_ops, (void *)(uintptr_t)(idx), 0444); \
+	MODULE_PARM_DESC(name, desc)
+
+UAT_STAT_PARAM(uat_cont_blocks, 0, "Live 2 MiB PTE_CONT groups mapped");
+UAT_STAT_PARAM(uat_cont_splits, 1, "Total 2 MiB PTE_CONT BBM splits");
+UAT_STAT_PARAM(uat_bbm_tlbi, 2, "Total BBM ASID TLBIs issued for large mappings");
+UAT_STAT_PARAM(uat_large_miss_align, 3, "Large user writes skipped for VA misalignment");
+UAT_STAT_PARAM(uat_large_miss_pa_align, 4, "Aligned VA groups skipped for PA misalignment");
+UAT_STAT_PARAM(uat_large_miss_contig, 5, "Aligned VA+PA groups skipped for non-contiguity");
+
+bool aurora_shim_uat_cont_enabled(void);
+bool aurora_shim_uat_cont_enabled(void)
+{
+	return READ_ONCE(uat_cont_pte) != 0;
+}
+
+void aurora_shim_uat_stat_add(u32 id, s64 delta);
+void aurora_shim_uat_stat_add(u32 id, s64 delta)
+{
+	if (id < ARRAY_SIZE(uat_stats))
+		atomic64_add(delta, &uat_stats[id]);
+}
+
+#ifdef CONFIG_KUNIT
+s64 aurora_shim_uat_stat_get(u32 id);
+s64 aurora_shim_uat_stat_get(u32 id)
+{
+	if (id < ARRAY_SIZE(uat_stats))
+		return atomic64_read(&uat_stats[id]);
+	return 0;
+}
+#endif
+
+/*
+ * Must be called single-threaded during device probe before drm_dev_register().
+ * Creates a huge=within_size shmem tmpfs mount only when opted in via either
+ * uat_huge_shmem=1 or uat_cont_pte=1 at probe time.
+ */
+void aurora_shim_huge_mnt_create(struct drm_device *ddev);
+void aurora_shim_huge_mnt_create(struct drm_device *ddev)
+{
+	struct vfsmount *mnt;
+	int ret;
+
+	if (!ddev || (!READ_ONCE(uat_huge_shmem) && !READ_ONCE(uat_cont_pte)))
+		return;
+	if (drm_gem_get_huge_mnt(ddev))
+		return;
+	ret = drm_gem_huge_mnt_create(ddev, "within_size");
+	mnt = drm_gem_get_huge_mnt(ddev);
+	if (ret || IS_ERR(mnt)) {
+		if (IS_ERR(mnt))
+			ret = PTR_ERR(mnt);
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+		ddev->huge_mnt = NULL;
+#endif
+		mnt = NULL;
+	}
+	if (ret)
+		dev_warn(ddev->dev,
+			 "drm_aurora: huge shmem mount failed (%d)\n", ret);
+	else if (mnt) {
+		drm_gem_huge_mnt_set_compact_order(ddev, get_order(SZ_2M));
+		dev_info(ddev->dev,
+			 "drm_aurora: huge shmem mount active (within_size, compact_order=%u)\n",
+			 drm_gem_get_huge_compact_order(ddev));
+	}
 }
 
 static int aurora_sysfs_register(struct device *dev, const char *name,

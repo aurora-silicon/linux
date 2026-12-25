@@ -47,6 +47,7 @@
 #include <linux/suspend.h>
 #include <linux/types.h>
 #include <linux/usb.h>
+#include <linux/usb/dwc3-pipe.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb/pd.h>
 #include <linux/usb/typec.h>
@@ -907,6 +908,13 @@ struct atcphy_cio_sleep {
  * @display_owned: The display driver drives a @cio_only PHY and holds @cio_pds
  *                 through the DP PHY, or the bootloader left it driving a
  *                 display, which the display driver takes over
+ * @usb2_follows_mux: The port has a Type-C mux: the USB2 side of a @cio_only PHY
+ *                    is let go only once the mux has routed the lanes
+ * @usb2_partner: The Type-C mux last had a partner with a data connection
+ * @usb2_need_reset: The USB2 side is isolated: reset it when the mux is done with
+ *                   the next partner
+ * @usb2_before_lanes: The USB2 side was let go although the lanes could not be
+ *                     routed: reset it once they are
  * @typec_mode: Mode the Type-C mux last asked for, or the mode of fixed
  *              SuperSpeed lanes; a fixed-hub port returns to it when the PHY is
  *              brought back up after a power-off
@@ -1103,6 +1111,9 @@ struct apple_atcphy {
 	bool t8103_usb3_retry;
 	bool t8103_usb3_workaround;
 	bool usb2_need_reset;
+	bool usb2_before_lanes;
+	bool usb2_partner;
+	bool usb2_follows_mux;
 
 	struct notifier_block pd_nb;
 	bool pd_was_off;
@@ -3344,7 +3355,7 @@ static void atcphy_usb2_power_off(struct apple_atcphy *atcphy)
  * repeater out-of-band on CC detach/attach, which leaves the SoC eUSB2 PHY
  * stuck in HOSTDISCONNECT until the PHY is power-cycled back into host mode.
  */
-static void atcphy_t8152_usb2_reset(struct apple_atcphy *atcphy)
+static void atcphy_t8152_usb2_reset(struct apple_atcphy *atcphy, bool run)
 {
 	u32 sig_host = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
 		       USB2PHY_SIG_VBUSDET_FORCE_EN;
@@ -3375,9 +3386,77 @@ static void atcphy_t8152_usb2_reset(struct apple_atcphy *atcphy)
 	if (!readl(atcphy->regs.usb2evt + USB2EVT_UTMI_CNT))
 		dev_warn(atcphy->dev, "eUSB2 PHY reset: no UTMI clock events\n");
 	fsleep(5000);
-	mask32(atcphy->regs.usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE,
-	       USB2PHY_USBCTL_RUN);
-	dev_dbg(atcphy->dev, "eUSB2 PHY reset for host hotplug\n");
+	if (run)
+		mask32(atcphy->regs.usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE,
+		       USB2PHY_USBCTL_RUN);
+	dev_dbg(atcphy->dev, "eUSB2 PHY reset, %s\n", run ? "running" : "isolated");
+}
+
+/*
+ * The USB2 side of a T8152 Type-C port follows the port's mux. A USB3 device
+ * that finds no SuperSpeed host connects on USB2 and looks for SuperSpeed again
+ * only when it is reset there, which the hub driver does right after a connect
+ * and not again. So the host must not see the partner on USB2 before the mux
+ * has routed the lanes, or the device stays on USB2.
+ *
+ * dwc3 powers the PHY on before xHCI is reset and started. Without a partner,
+ * keep the USB2 lines isolated then: the PHY's clock runs, which the controller
+ * needs, and the root port reports no connection.
+ *
+ * With a partner the lanes are routed before the host starts, and the PHY is
+ * reset for the new host. On a J873g, a host controller reset with a low-speed
+ * keyboard attached that the previous host had enumerated left the eUSB2 lines
+ * reading J, the idle state of a full-speed device, and the enumeration failed
+ * with -EPROTO.
+ */
+static void atcphy_cio_usb2_host_start(struct apple_atcphy *atcphy)
+{
+	bool run = atcphy->usb2_partner || !atcphy->usb2_follows_mux;
+
+	lockdep_assert_held(&atcphy->lock);
+	atcphy_t8152_usb2_reset(atcphy, run);
+	atcphy->usb2_need_reset = !run;
+}
+
+/*
+ * The port is empty: keep the next partner off USB2 until its lanes are routed,
+ * as for a host that starts without one. The mux does not do that. The port
+ * driver sets it once more after a monitor was unplugged, to release the
+ * display, and the reset for the lost connection lets USB2 go again.
+ */
+static void atcphy_cio_usb2_unplugged(struct apple_atcphy *atcphy)
+{
+	lockdep_assert_held(&atcphy->lock);
+	if (!atcphy->regs.usb2phy || !atcphy->regs.usb2evt)
+		return;
+	if (!atcphy->usb2_need_reset && !atcphy->cio_sleep.prepared)
+		atcphy_t8152_usb2_reset(atcphy, false);
+	atcphy->usb2_need_reset = true;
+}
+
+/*
+ * The mux is done with the lanes, and USB2 may connect now. It works without
+ * the lanes, so do not hold it back when they could not be routed. The port
+ * driver tries again after a timeout, through SAFE: a partner that has connected
+ * on USB2 by then needs one more reset to look for SuperSpeed.
+ */
+static void atcphy_cio_usb2_mux_done(struct apple_atcphy *atcphy, bool partner,
+				     bool routed)
+{
+	guard(mutex)(&atcphy->lock);
+
+	atcphy->usb2_partner = partner;
+	if (!partner || atcphy->cio_sleep.prepared ||
+	    !atcphy->regs.usb2phy || !atcphy->regs.usb2evt)
+		return;
+	if (atcphy->usb2_need_reset || (atcphy->usb2_before_lanes && routed) ||
+	    (readl(atcphy->regs.usb2phy + USB2PHY_SIG) & USB2PHY_SIG_HOSTDISCONNECT)) {
+		atcphy_t8152_usb2_reset(atcphy, true);
+		atcphy->usb2_need_reset = false;
+		atcphy->usb2_before_lanes = false;
+	}
+	if (!routed)
+		atcphy->usb2_before_lanes = true;
 }
 
 static int atcphy_power_off(struct apple_atcphy *atcphy)
@@ -6734,6 +6813,7 @@ static int atcphy_cio_usb3_power_on(struct phy *phy)
 	guard(mutex)(&atcphy->lock);
 	atcphy->host_active = true;
 	atcphy->usb3_port_off = false;
+	atcphy_cio_usb2_host_start(atcphy);
 	return atcphy_cio_usb3_route_locked(atcphy);
 }
 
@@ -7024,8 +7104,8 @@ static int atcphy_set_orientation(struct apple_atcphy *atcphy, enum typec_orient
 
 	switch (orientation) {
 	case TYPEC_ORIENTATION_NONE:
-		if (atcphy->cio_only && atcphy->regs.usb2phy && atcphy->regs.usb2evt)
-			atcphy->usb2_need_reset = true;
+		if (atcphy->cio_only)
+			atcphy_cio_usb2_unplugged(atcphy);
 		return 0;
 	case TYPEC_ORIENTATION_NORMAL:
 		swap_lanes = false;
@@ -7043,12 +7123,6 @@ static int atcphy_set_orientation(struct apple_atcphy *atcphy, enum typec_orient
 		atcphy->swap_lanes = swap_lanes;
 		atcphy->mode_dirty = true;
 		atcphy->pipe_dirty = false;
-	}
-	if (atcphy->cio_only && atcphy->regs.usb2phy && atcphy->regs.usb2evt &&
-	    (atcphy->usb2_need_reset ||
-	     (readl(atcphy->regs.usb2phy + USB2PHY_SIG) & USB2PHY_SIG_HOSTDISCONNECT))) {
-		atcphy_t8152_usb2_reset(atcphy);
-		atcphy->usb2_need_reset = false;
 	}
 	dev_dbg(atcphy->dev, "orientation=%u mode=%u dirty=%u pipe=%u host=%u\n",
 		orientation, atcphy->mode, atcphy->mode_dirty,
@@ -8033,6 +8107,29 @@ static void atcphy_cio_dp_usb3_lane_down(struct apple_atcphy *atcphy, unsigned i
 	udelay(1);
 }
 
+/*
+ * The controller of a T8152 Type-C port runs on while its PIPE goes to the
+ * dummy PHY. From then on it ignores writes to the port registers of both its
+ * root ports, USB2 included: a partner that uses USB2 without USB3 next, like
+ * a monitor with DisplayPort on all four lanes, is not enumerated. Resetting
+ * the controller's PIPE side ends that. The dummy PHY that the loader selects
+ * gets this reset from the controller's own start.
+ *
+ * Called with the locks of atcphy_usb3_pm_get(), the SuperSpeed port off.
+ */
+static void atcphy_cio_pipe_parked(struct apple_atcphy *atcphy, struct atcphy_usb3_pm *pm)
+{
+	KUNIT_STATIC_STUB_REDIRECT(atcphy_cio_pipe_parked, atcphy, pm);
+
+	if (!pm->controller)
+		return;
+	scoped_guard(mutex, &atcphy->lock) {
+		if (atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY)
+			return;
+	}
+	dwc3_reset_usb3_pipe(&pm->controller->dev);
+}
+
 static bool atcphy_cio_dp_usb3_needs_pipe(const struct apple_atcphy *atcphy)
 {
 	return atcphy->host_active &&
@@ -8140,6 +8237,7 @@ unlock:
 				ret = err;
 		}
 	}
+	atcphy_cio_pipe_parked(atcphy, &pm);
 	if (need_pm)
 		atcphy_usb3_pm_put(&pm);
 
@@ -8192,6 +8290,7 @@ static int atcphy_cio_dp_usb3_stop(struct apple_atcphy *atcphy)
 		}
 	}
 
+	atcphy_cio_pipe_parked(atcphy, &pm);
 	if (need_pm)
 		atcphy_usb3_pm_put(&pm);
 
@@ -8244,9 +8343,8 @@ static bool atcphy_cio_in_mode(const struct apple_atcphy *atcphy, enum atcphy_mo
 	       atcphy->pipe_state == atcphy_pipe_state_for(atcphy, mode);
 }
 
-static int atcphy_cio_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
+static int atcphy_cio_mux_route(struct apple_atcphy *atcphy, struct typec_mux_state *state)
 {
-	struct apple_atcphy *atcphy = typec_mux_get_drvdata(mux);
 	enum atcphy_mode mode = atcphy_cio_target_mode(state);
 	bool dp_usb3 = state->alt && state->alt->svid == USB_TYPEC_DP_SID &&
 		       (state->mode == TYPEC_DP_STATE_B ||
@@ -8322,6 +8420,7 @@ unlock:
 		port_on = pm.root && atcphy->usb3_port_off && atcphy_usb3_port_ready(atcphy);
 	}
 
+	atcphy_cio_pipe_parked(atcphy, &pm);
 	if (port_on) {
 		int err = atcphy_usb3_port_on(atcphy, &pm);
 
@@ -8350,6 +8449,15 @@ dp_usb3_only:
 		if (ret == -EAGAIN)
 			ret = -ETIMEDOUT;
 	}
+	return ret;
+}
+
+static int atcphy_cio_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
+{
+	struct apple_atcphy *atcphy = typec_mux_get_drvdata(mux);
+	int ret = atcphy_cio_mux_route(atcphy, state);
+
+	atcphy_cio_usb2_mux_done(atcphy, state->mode != TYPEC_STATE_SAFE, !ret);
 	return ret;
 }
 
@@ -9624,6 +9732,8 @@ static int atcphy_probe(struct platform_device *pdev)
 			       of_property_read_bool(dev->of_node, "apple,dp-alt-mode");
 	atcphy->fixed_usb3 = of_property_read_bool(dev->of_node, "apple,fixed-usb3");
 	atcphy->cio_only = atcphy->hw->typec_cio_only && !atcphy->fixed_usb3;
+	atcphy->usb2_follows_mux = atcphy->cio_only &&
+				   of_property_read_bool(dev->of_node, "mode-switch");
 	apple_atc_tunnel_wiring(atcphy);
 	mutex_init(&atcphy->lock);
 	platform_set_drvdata(pdev, atcphy);
@@ -10297,6 +10407,18 @@ static void atcphy_sleep_in_place_misses(const struct apple_atcphy *atcphy, char
 #undef ATCPHY_MISS
 }
 
+bool apple_atcphy_can_sleep_in_place(struct phy *usb2_phy)
+{
+	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
+
+	if (!atcphy)
+		return false;
+
+	guard(mutex)(&atcphy->lock);
+	return atcphy_can_sleep_in_place(atcphy);
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_can_sleep_in_place);
+
 int apple_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
 	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
@@ -10363,15 +10485,6 @@ static void atcphy_sleep_finish(struct apple_atcphy *atcphy, bool kept)
 	}
 	atcphy_sleep_ss_up(atcphy);
 }
-
-void apple_atcphy_sleep_finish(struct phy *usb2_phy, bool kept)
-{
-	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
-
-	if (atcphy)
-		atcphy_sleep_finish(atcphy, kept);
-}
-EXPORT_SYMBOL_GPL(apple_atcphy_sleep_finish);
 
 static void atcphy_sleep_finish_work(struct work_struct *work)
 {
@@ -10682,8 +10795,18 @@ static int atcphy_suspend(struct device *dev)
 
 	guard(mutex)(&atcphy->lock);
 	atcphy->pd_hold_sleep = false;
-	/* An incomplete common epoch has no qualified sleep handoff. */
-	if (atcphy->mode_dirty)
+	/*
+	 * An incomplete common epoch has no qualified sleep handoff. A cable's
+	 * orientation alone also marks the mode dirty, for the mode change that
+	 * follows. None follows a cable without data, such as a charger's:
+	 * nothing is powered then, and nothing is left to finish.
+	 */
+	if (atcphy->mode_dirty &&
+	    (atcphy->mode != APPLE_ATCPHY_MODE_OFF ||
+	     atcphy->typec_mode != APPLE_ATCPHY_MODE_OFF ||
+	     atcphy->t8132_common_owned || atcphy->t8132_failed ||
+	     atcphy->pipe_dirty || atcphy->pipe_pending ||
+	     atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY))
 		return -EBUSY;
 	if (atcphy->cio_sleep.prepared) {
 		atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
@@ -10746,7 +10869,7 @@ static bool atcphy_t8152_resume_fw(struct apple_atcphy *atcphy)
 	      PIPEHANDLER_AON_GEN_DWC3_RESET_N)) {
 		atcphy_setup_pipehandler(atcphy);
 		if (atcphy->regs.usb2phy && atcphy->regs.usb2evt)
-			atcphy_t8152_usb2_reset(atcphy);
+			atcphy_t8152_usb2_reset(atcphy, true);
 		clear32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
 			PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
 		set32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
