@@ -476,6 +476,7 @@
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
+#include "t6050-hwmon-cells.dtsi"
 
 &smc_hwmon {
 	/delete-node/ temperature-th0x;
