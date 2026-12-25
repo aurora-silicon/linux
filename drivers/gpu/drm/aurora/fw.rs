@@ -11003,6 +11003,12 @@ impl Firmware {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         let (active, action) = {
             let mut p = self.classic_power.lock();
+            /* Dekker pair with `sksm_clpc_busy_publish()`: clear `classic_power_steady`
+             * before sampling `any_work_in_flight()` so an early service tick cannot
+             * observe `active == false` while a concurrent doorbell skips the lock via
+             * the steady fast path. */
+            self.classic_power_steady.store(0, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
             let now = self.power_now();
             let active = self.is_healthy() && self.any_work_in_flight();
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();

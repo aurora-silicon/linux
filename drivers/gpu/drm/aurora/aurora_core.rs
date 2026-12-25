@@ -15633,13 +15633,15 @@ mod tests {
         eqs!(sksm_clpc_steady_until(s.steady_until(), true) => T0 + 2 * WIN);
         eqs!(sksm_clpc_steady_until(s.steady_until(), false) => 0);
 
-        // Drain clears busy_since -> steady_until() drops to None -> 0.
-        eqs!(s.on_drain(T0 + WIN + 10 * MS) => None);
+        // Drain clears busy_since -> steady_until() drops to None -> 0. Keep the idle tail
+        // below `CLPC_BUSY_IDLE_RESET_NS` (100 ms) so the window closes below top (55% busy)
+        // instead of clearing on idle.
+        eqs!(s.on_drain(T0 + WIN + 110 * MS) => None);
         eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
 
-        // A below-top window (5% busy) keeps steady_until() at None -> 0 so early-lift checks
+        // A below-top window (55% busy) keeps steady_until() at None -> 0 so early-lift checks
         // still take the slow path until lifted back to top.
-        eqs!(s.on_service(T0 + 2 * WIN, false) => Some(A::Set(50)));
+        eqs!(s.on_service(T0 + 2 * WIN, false) => Some(A::Set(550)));
         eqs!(s.on_publish(T0 + 2 * WIN + MS) => None);
         eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
 
