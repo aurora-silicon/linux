@@ -127,13 +127,20 @@ three root-only ioctls in :file:`include/uapi/linux/apple_sep_attest.h`:
   ``LOCAL_POLICY``, and ``OS_UUID``), optional enforcing-chain requirement, and
   optional HMAC-SHA256 PIN tag, ECIES-encrypted under the Mac's SEP machine
   reference key (``oecd``). Supports ``SEP_POLICY_FLAG_EXPLICIT_DIGEST`` for
-  pre-sealing predicted kernel/initramfs upgrades.
+  pre-sealing predicted upgrades. All requested banks must be present on
+  this boot, including when supplying a predicted digest. A kernel event
+  identifies the payload measured by Stage 2, which can be U-Boot.
 * ``ATTEST_POLICY_UNSEAL_CMD``: decrypts the ``AURSEPP1`` envelope inside the
   SEP silicon (works read-only in early initrd with ``keystore_only=1|2`` and
   zero xART writes) and fails closed unless the Aura CSR handoff is active and
   locked, the live canonical policy digest matches in constant time, any
   sealed enforcing-chain and OS UUID requirements hold, and any sealed PIN
-  authentication tag matches in constant time.
+  authentication tag matches in constant time. An absent event bank
+  fails with ``-EINVAL`` even if a token was sealed against an older log.
+
+The kernel checks the tag in software. Callers that require a PIN as an
+independent factor must also derive the keyslot passphrase from the PIN
+and the unsealed secret, as ``aurora-sep-luks`` does.
 
 No ``TPM2_Quote``, ``TPM2_Certify``, EK/AIK quote commands, or emulated TPM
 device nodes exist on ``/dev/sep-attest``. Remote hardware attestation uses

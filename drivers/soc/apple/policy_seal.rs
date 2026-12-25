@@ -143,9 +143,7 @@ pub(crate) fn available_banks(
     if handoff_locked {
         mask |= BANK_CSR_FINAL;
         if let Some(log) = mbl {
-            if log.len() >= handoff::HEADER
-                && (log.len() - handoff::HEADER) % handoff::ENTRY == 0
-            {
+            if log.len() >= handoff::HEADER && (log.len() - handoff::HEADER) % handoff::ENTRY == 0 {
                 for entry in log[handoff::HEADER..].chunks_exact(handoff::ENTRY) {
                     let ty = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
                     if (1..=9).contains(&ty) {
@@ -162,6 +160,16 @@ pub(crate) fn available_banks(
         mask |= BANK_OS_UUID;
     }
     mask
+}
+
+// Explicit digests predict new values for existing banks. They must satisfy
+// the same availability requirement as a digest computed from the live log.
+fn check_predicted_banks(bank_mask: u32, mbl: &[u8], has_pnon: bool, has_os_uuid: bool) -> Result {
+    let available = available_banks(true, Some(mbl), has_pnon, has_os_uuid);
+    if bank_mask == 0 || bank_mask & !available != 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
 }
 
 /// Computes the canonical 48-byte SHA-384 policy digest for `bank_mask`.
@@ -204,8 +212,7 @@ pub(crate) fn compute_policy_digest(
         parsed.push(handoff::mbl_event_hash(entry, i as u32)?, GFP_KERNEL)?;
     }
 
-    let mut buf: KVec<u8> =
-        KVec::with_capacity(64 + n_entries * DIGEST_LEN + 256, GFP_KERNEL)?;
+    let mut buf: KVec<u8> = KVec::with_capacity(64 + n_entries * DIGEST_LEN + 256, GFP_KERNEL)?;
     buf.extend_from_slice(POLICY_DIGEST_DOMAIN, GFP_KERNEL)?;
     buf.extend_from_slice(&bank_mask.to_le_bytes(), GFP_KERNEL)?;
 
@@ -225,6 +232,9 @@ pub(crate) fn compute_policy_digest(
                     if ty == bit {
                         count += 1;
                     }
+                }
+                if count == 0 {
+                    return Err(EINVAL);
                 }
                 buf.extend_from_slice(&count.to_le_bytes(), GFP_KERNEL)?;
                 for &(ty, ref digest) in parsed.iter() {
@@ -532,7 +542,18 @@ impl SepData {
                 [0u8; 16]
             };
 
+            let pnon = if bank_mask & BANK_LOCAL_POLICY != 0 {
+                self.cached_pnon_digest()
+            } else {
+                None
+            };
             let digest = if (flags & FLAG_EXPLICIT_DIGEST) != 0 {
+                check_predicted_banks(
+                    bank_mask,
+                    &h.measured_boot_log,
+                    pnon.is_some(),
+                    os_uuid.is_some(),
+                )?;
                 let mut d = [0u8; DIGEST_LEN];
                 d.copy_from_slice(&buf[16..64]);
                 d
@@ -540,11 +561,6 @@ impl SepData {
                 if (flags & FLAG_REQUIRE_ENFORCING) != 0 && !boot_security_enforcing() {
                     return Err(EACCES);
                 }
-                let pnon = if (bank_mask & BANK_LOCAL_POLICY) != 0 {
-                    Some(self.cached_pnon_digest().ok_or(ENODATA)?)
-                } else {
-                    None
-                };
                 compute_policy_digest(
                     bank_mask,
                     &h.csr_digest,
@@ -630,8 +646,10 @@ impl SepData {
             self.wait_for_trusted_ready()?;
 
             let sealed = &buf[168..168 + sealed_len];
-            let plaintext =
-                Secret(self.refkey_unseal_trusted(sealed).map_err(|_| EKEYREJECTED)?);
+            let plaintext = Secret(
+                self.refkey_unseal_trusted(sealed)
+                    .map_err(|_| EKEYREJECTED)?,
+            );
 
             let pnon = self.cached_pnon_digest();
             let os_uuid = self.xarm.lock().os_uuid;
@@ -801,6 +819,58 @@ mod tests {
     }
 
     #[test]
+    fn missing_banks_refuse_live_and_predicted_policies() -> Result {
+        let events = full_events();
+        let (log, csr) = build_mbl(&events[..5])?;
+        let kernel = 1 << 5;
+        let missing = kernel | (1 << 6);
+        let live = LivePolicyState {
+            handoff_present: true,
+            handoff_locked: true,
+            enforcing_chain: true,
+            csr_digest: &csr,
+            mbl: &log,
+            pnon_digest: None,
+            os_uuid: None,
+        };
+
+        check_predicted_banks(kernel, &log, false, false)?;
+        for mask in [missing, 1 << 7, BANK_LOCAL_POLICY, BANK_OS_UUID] {
+            assert_eq!(check_predicted_banks(mask, &log, false, false), Err(EINVAL));
+        }
+        assert_eq!(
+            compute_policy_digest(missing, &csr, &log, None, None),
+            Err(EINVAL)
+        );
+
+        // A previously sealed token cannot match by hashing an empty bank.
+        let (full, full_csr) = build_mbl(&events)?;
+        let digest = compute_policy_digest(missing, &full_csr, &full, None, None)?;
+        let payload = encode_payload(0, missing, &digest, &[0; 16], &[0; 16], None, &[1; 32])?;
+        assert_eq!(
+            verify_and_extract_payload(&payload, &live, 0, None).err(),
+            Some(EINVAL)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pin_tag_is_bound_to_policy_and_does_not_store_pin_auth() -> Result {
+        let pin = [0x29; PIN_AUTH_LEN];
+        let salt = [0x45; PIN_SALT_LEN];
+        let digest = [0x37; DIGEST_LEN];
+        let mask = BANK_CSR_FINAL;
+        let flags = FLAG_PIN_AUTH;
+        let payload = encode_payload(flags, mask, &digest, &[0; 16], &salt, Some(&pin), &[1; 32])?;
+        let tag = pin_tag(&salt, &pin, mask, flags, &digest)?;
+        assert_eq!(&payload[100..132], &tag);
+        assert!(!payload.windows(PIN_AUTH_LEN).any(|w| w == pin));
+        assert_ne!(tag, pin_tag(&salt, &pin, mask, flags, &[0; DIGEST_LEN])?);
+        assert_ne!(tag, pin_tag(&salt, &pin, 1 << 5, flags, &digest)?);
+        Ok(())
+    }
+
+    #[test]
     fn payload_roundtrip_and_fail_closed_unseal() -> Result {
         let events = full_events();
         let (log, csr) = build_mbl(&events)?;
@@ -836,7 +906,10 @@ mod tests {
         // 1. Happy path with matching measurements, enforcing chain, OS UUID, and PIN.
         let unsealed = verify_and_extract_payload(&payload, &live, FLAG_PIN_AUTH, Some(&pin))?;
         assert_eq!(unsealed.bank_mask, mask);
-        assert_eq!(unsealed.policy_flags, FLAG_REQUIRE_ENFORCING | FLAG_PIN_AUTH);
+        assert_eq!(
+            unsealed.policy_flags,
+            FLAG_REQUIRE_ENFORCING | FLAG_PIN_AUTH
+        );
         assert_eq!(unsealed.policy_digest, digest);
         assert_eq!(&*unsealed.secret, &secret);
 
@@ -893,9 +966,9 @@ mod tests {
         let mut v2_events = events;
         v2_events[4].3 = [0xee; 48]; // upgraded kernel image
         let (v2_log, v2_csr) = build_mbl(&v2_events)?;
-        let v2_mask = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | BANK_OS_UUID;
-        let v2_digest =
-            compute_policy_digest(v2_mask, &v2_csr, &v2_log, Some(&pnon), Some(&uuid))?;
+        let v2_mask =
+            (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | BANK_OS_UUID;
+        let v2_digest = compute_policy_digest(v2_mask, &v2_csr, &v2_log, Some(&pnon), Some(&uuid))?;
         let presealed = encode_payload(0, v2_mask, &v2_digest, &uuid, &[0; 16], None, &secret)?;
 
         assert_eq!(
@@ -912,8 +985,13 @@ mod tests {
 
         // 7. Corrupted / truncated payload frames fail closed with EBADMSG.
         assert_eq!(
-            verify_and_extract_payload(&payload[..PAYLOAD_HEADER_LEN], &live, FLAG_PIN_AUTH, Some(&pin))
-                .err(),
+            verify_and_extract_payload(
+                &payload[..PAYLOAD_HEADER_LEN],
+                &live,
+                FLAG_PIN_AUTH,
+                Some(&pin)
+            )
+            .err(),
             Some(EBADMSG)
         );
         let mut bad_magic = KVec::new();
