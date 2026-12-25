@@ -2918,10 +2918,12 @@ F:	drivers/i2c/busses/i2c-pasemi-core.c
 F:	drivers/i2c/busses/i2c-pasemi-platform.c
 F:	drivers/input/misc/macsmc-input.c
 F:	drivers/input/touchscreen/apple_z2.c
+F:	drivers/iommu/apple-dart-cio*
+F:	drivers/iommu/apple-dart-core.c
+F:	drivers/iommu/apple-dart-internal.h
 F:	drivers/iommu/apple-dart-power.h
 F:	drivers/iommu/apple-dart-sleep.c
 F:	drivers/iommu/apple-dart-test.c
-F:	drivers/iommu/apple-dart.c
 F:	drivers/iommu/apple-dart.kunitconfig
 F:	drivers/iommu/apple_dart_ave_text_test.dtso
 F:	drivers/iommu/apple_dart_clients_test.dtso

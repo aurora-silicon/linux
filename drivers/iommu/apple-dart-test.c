@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Included by apple-dart.c to exercise domain and command lifecycles. */
+/* Included by apple-dart-core.c to exercise domain and command lifecycles. */
 #include <kunit/device.h>
 #include <kunit/of.h>
 #include <kunit/static_stub.h>

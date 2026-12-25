@@ -21,7 +21,7 @@ def function(text, name):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--source', type=Path,
-                        default=Path(__file__).resolve().parents[2] / 'drivers/iommu/apple-dart.c')
+                        default=Path(__file__).resolve().parents[2] / 'drivers/iommu/apple-dart-core.c')
     args = parser.parse_args()
     text = args.source.read_text()
     production = '\n'.join(function(text, name) for name in (

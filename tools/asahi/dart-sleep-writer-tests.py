@@ -5,14 +5,15 @@ import subprocess, tempfile, re
 
 root = Path(__file__).resolve().parents[2]
 source = (root / "drivers/iommu/apple-dart-sleep.c").read_text()
+driver = (root / "drivers/iommu/apple-dart-core.c").read_text()
 actual = []
-for name in (
-    "apple_dart_sleep_writer_get",
-    "apple_dart_sleep_writer_put",
-    "apple_dart_sleep_close",
+for name, text in (
+    ("apple_dart_sleep_writer_get", driver),
+    ("apple_dart_sleep_writer_put", driver),
+    ("apple_dart_sleep_close", source),
 ):
     m = re.search(
-        r"^static (?:int|void) " + name + r"\([^;]+?\{.*?\n\}", source, re.M | re.S
+        r"^(?:static )?(?:int|void) " + name + r"\([^;]+?\{.*?\n\}", text, re.M | re.S
     )
     assert m, name
     actual.append(m.group())
@@ -43,12 +44,13 @@ def closed_branches_put(text):
         body = text[m.end():m.end() + exit_.start()]
         if not re.search(r"\bapple_dart_(?:sleep|flush)_writer_put\(", body):
             line = text.count("\n", 0, m.start()) + 1
-            raise AssertionError(f"apple-dart.c:{line}: CLOSED branch exits without a put")
+            raise AssertionError(f"apple-dart-core.c:{line}: CLOSED branch exits without a put")
         found += 1
     return found
 
 
-driver = (root / "drivers/iommu/apple-dart.c").read_text()
+# The put itself tells the two admissions apart: only its callers are checked.
+driver = driver.replace(actual[1], "", 1)
 branches = closed_branches_put(driver)
 assert branches == 6, branches
 # Negative control: a branch that leaks its reference is caught.

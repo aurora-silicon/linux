@@ -24,7 +24,8 @@ def definition(source, name):
 def main():
     root = Path(__file__).resolve().parents[5]
     pci = (root / 'drivers/pci/controller/pcie-apple.c').read_text()
-    dart = (root / 'drivers/iommu/apple-dart.c').read_text()
+    dart = ''.join((root / 'drivers/iommu' / name).read_text()
+                   for name in ('apple-dart-internal.h', 'apple-dart-core.c'))
     code = r'''
 #include <assert.h>
 #include <errno.h>
