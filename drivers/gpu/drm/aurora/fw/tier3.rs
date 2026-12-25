@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Tier 3 (G13/G14 v27.2) queue accounting, boot, submission, retirement, and watchdog.
+
+use super::*;
+
+pub(crate) fn tier3_queue_try_inc(count: &AtomicU32, limit: u32) -> Result {
+    let mut cur = count.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return Err(ENOSPC);
+        }
+        match count.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(()),
+            Err(next) => cur = next,
+        }
+    }
+}
+
+impl Firmware {
+    #[inline(never)]
+    pub(super) fn boot_tier3(&self, topo: &Topology, asc: &IoRegion, sgx: &IoRegion) -> Result {
+        let rtk = self.init_rtkit_instance(0, false, true)?;
+        let rt = crate::v27_2_rt::Tier3Runtime::boot(
+            self.raw_dev,
+            self.spec,
+            topo,
+            self.uat.clone(),
+            self.pool.clone(),
+            sgx,
+            asc,
+            rtk,
+            &self.shmem_ready,
+            &self.crashed,
+        )?;
+        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
+            self.register_slot(
+                crate::v27_2_rt::COMP_EVENT_SLOTS[qi],
+                rt.comp_slot(qi),
+                rt.compute_user_stamp_cpu(qi),
+                0,
+                u32::MAX,
+                None,
+            );
+        }
+        /* Register the single logical render StampSlot on FS_EVENT_SLOT for active_slots,
+         * PMP busy tracking, and shutdown cleanup; Tier 3 hardirq retires render stamps
+         * across all FS_QUEUES via `rt.completed_render_stamp()`, never `read_user_stamp()`. */
+        self.register_slot(
+            crate::v27_2_rt::FS_EVENT_SLOT,
+            rt.render_slot(),
+            rt.fs_fw_stamp_cpu(),
+            0,
+            u32::MAX,
+            None,
+        );
+        *self.tier3.lock() = Some(rt);
+        Ok(())
+    }
+
+    pub(crate) fn try_take_tier3_queue(&self) -> Result {
+        tier3_queue_try_inc(&self.tier3_open_queues, crate::chip::TIER3_QUEUE_LIMIT)
+    }
+
+    pub(crate) fn release_tier3_queue(&self) {
+        self.tier3_open_queues.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn tier3_source_gen(&self) -> Option<u64> {
+        self.tier3.lock().as_ref().map(|rt| rt.source_gen())
+    }
+
+    /// See `Tier3Runtime::render_waits_on_cpu`.
+    pub(crate) fn tier3_render_waits_on_cpu(&self) -> bool {
+        self.tier3.lock().as_ref().is_some_and(|rt| rt.render_waits_on_cpu())
+    }
+
+    pub(crate) fn submit_tier3_compute(
+        &self,
+        queue_id: u32,
+        sticky_qi: &mut Option<usize>,
+        vm: &Arc<crate::vm::Vm>,
+        usc_exec_base: u64,
+        decoded: &crate::ring::DecodedCmd,
+        ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
+        pending_db: &mut u8,
+        hw_waits: &crate::v27_2_rt::Tier3HwWaits,
+    ) -> Result<crate::v27_2_rt::Tier3Submit> {
+        let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+        let _ = self.retire_tier3_slots_hardirq(&rt);
+        let qi = rt.pick_comp_queue(queue_id, *sticky_qi);
+        let ev = crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
+        /* Mark the event slot and PMP memory-floor busy before publishing so a fast
+         * IRQ can neither miss active_slots nor race ahead of the busy edge. */
+        self.note_slot_active(ev);
+        self.note_pmp_gpu_busy();
+        let res = rt.submit_compute(qi, vm, usc_exec_base, decoded, ts_node, pending_db, hw_waits);
+        if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
+            *sticky_qi = Some(qi);
+            self.note_slot_active(ev);
+        } else {
+            self.clear_slot_if_idle(ev, &rt.comp_slot(qi));
+            self.maybe_clear_pmp_gpu_busy();
+        }
+        res
+    }
+
+    pub(crate) fn submit_tier3_render(
+        &self,
+        vm: &Arc<crate::vm::Vm>,
+        usc_exec_base: u64,
+        decoded: &crate::ring::DecodedCmd,
+        ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
+        pending_db: &mut u8,
+        allow_expand: bool,
+        ta_waits: &crate::v27_2_rt::Tier3HwWaits,
+        fs_waits: &crate::v27_2_rt::Tier3HwWaits,
+    ) -> Result<crate::v27_2_rt::Tier3Submit> {
+        let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+        let _ = self.retire_tier3_slots_hardirq(&rt);
+        self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
+        self.note_pmp_gpu_busy();
+        let res = rt.submit_render(
+            vm,
+            usc_exec_base,
+            decoded,
+            ts_node,
+            pending_db,
+            allow_expand,
+            ta_waits,
+            fs_waits,
+        );
+        if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
+            self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
+        } else {
+            self.clear_slot_if_idle(crate::v27_2_rt::FS_EVENT_SLOT, &rt.render_slot());
+            self.maybe_clear_pmp_gpu_busy();
+        }
+        res
+    }
+
+    pub(crate) fn ring_tier3_doorbells(&self, mask: u8) -> Result {
+        if mask == 0 {
+            return Ok(());
+        }
+        self.sksm_clpc_busy_publish();
+        let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+        let res = rt.ring_doorbells(mask);
+        shim::hrtimer_arm(
+            load_ptr(&self.tier3_recheck_timer),
+            crate::v27_2_rt::TIER3_SUBMIT_RECHECK_NS,
+        );
+        res
+    }
+
+    pub(crate) fn drain_tier3_vm(&self, vm_uid: u64) -> bool {
+        let rt = self.tier3.lock().clone();
+        let Some(rt) = rt else {
+            return true;
+        };
+        rt.drain_vm(vm_uid, |cs, rs| self.retire_tier3_slots_values(cs, rs))
+    }
+
+    pub(crate) fn tier3_vm_idle_trylock(&self, vm_uid: u64) -> bool {
+        if !self.is_healthy() || self.stopped() {
+            return false;
+        }
+        let Some(rt) = self.tier3.try_lock().and_then(|g| g.clone()) else {
+            return false;
+        };
+        rt.vm_idle_trylock(vm_uid)
+    }
+
+    pub(crate) fn take_tier3_timestamps_trylock(&self, into: &mut crate::fence::TsDropList) {
+        let rt = self.tier3.try_lock().and_then(|g| g.clone());
+        if let Some(rt) = rt {
+            rt.take_retired_ts(into);
+        }
+    }
+
+    pub(super) fn retire_tier3_slots_values(
+        &self,
+        cs: [u64; crate::v27_2_rt::COMP_QUEUES],
+        rs: u64,
+    ) -> u32 {
+        let gpu_ts = shim::timer_counter();
+        let mut total = 0u32;
+        let slots = self.slots.lock();
+        let now_ns = crate::fence::now_ns();
+        let mut retire_one = |ev: u32, hw_stamp: u64| {
+            if ev >= MAX_QIDS {
+                return;
+            }
+            if let Some(ent) = slots[ev as usize].as_ref() {
+                if ent.slot.in_flight() == 0 {
+                    self.clear_slot_if_idle(ev, &ent.slot);
+                    return;
+                }
+                let asid = ent.asid;
+                let retired = ent.slot.retire_hardirq_with_feed(
+                    hw_stamp, gpu_ts, |start, end, measured| {
+                        self.feed.note_pass(asid, start, end, now_ns, measured);
+                    },
+                );
+                if ent.slot.in_flight() == 0 {
+                    self.clear_slot_if_idle(ev, &ent.slot);
+                }
+                total = total.saturating_add(retired);
+            }
+        };
+        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
+            retire_one(crate::v27_2_rt::COMP_EVENT_SLOTS[qi], cs[qi]);
+        }
+        retire_one(crate::v27_2_rt::FS_EVENT_SLOT, rs);
+        let drained = total != 0 && !self.any_active_in_flight_locked(&slots);
+        drop(slots);
+        if total != 0 {
+            self.progress.notify();
+            if drained {
+                self.maybe_clear_pmp_gpu_busy();
+            }
+        }
+        total
+    }
+
+    fn retire_tier3_slots_hardirq(&self, rt: &crate::v27_2_rt::Tier3Runtime) -> u32 {
+        let (cs, _) = rt.completed_compute_stamps();
+        let (rs, _) = rt.completed_render_stamp();
+        self.retire_tier3_slots_values(cs, rs)
+    }
+
+    /// Hang-detection watchdog for Tier 3: logs a diagnostic snapshot if an in-flight
+    /// compute or render stamp makes no progress past `hang_timeout_ms`, and queues
+    /// `tier3_event_work` if firmware opened recovery phase 1, a recheck is due, or
+    /// telemetry rings need draining. Strictly diagnostic: never retires fences directly.
+    pub(super) fn check_tier3_progress(&self) {
+        let rt = self.tier3.lock().clone();
+        let Some(rt) = rt else { return; };
+        if !rt.healthy.load(Ordering::Acquire) {
+            return;
+        }
+        let now = crate::fence::now_ns();
+        let timeout_ms = crate::module_parameters::hang_timeout_ms.value().max(1);
+        let timeout_ns = u64::from(timeout_ms) * 1_000_000;
+        let mut next: Option<u64> = None;
+        let mut stalled = false;
+        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
+            let slot = rt.comp_slot(qi);
+            let Some(since) = slot.progress_since() else {
+                continue;
+            };
+            let deadline = since.saturating_add(timeout_ns);
+            if now > deadline {
+                stalled = true;
+            } else {
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
+        }
+        if let Some(since) = rt.render_slot().progress_since() {
+            let deadline = since.saturating_add(timeout_ns);
+            if now > deadline {
+                stalled = true;
+            } else {
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
+        }
+        let w = load_ptr::<shim::DelayedWorkCtx>(&self.progress_watchdog);
+        if stalled {
+            if let Some(dev) = self.dev() {
+                rt.log_stall_diagnostics(dev, timeout_ms);
+            }
+            if rt.recovery_phase_open() || rt.recheck_due() || rt.telemetry_rings_need_drain() {
+                queue_work(&self.tier3_event_work);
+            }
+            shim::delayed_work_arm(w, timeout_ms);
+            return;
+        }
+        if let Some(deadline) = next {
+            let ms = deadline.saturating_sub(now).div_ceil(1_000_000).max(1);
+            shim::delayed_work_arm(w, u32::try_from(ms).unwrap_or(u32::MAX));
+        }
+    }
+}
