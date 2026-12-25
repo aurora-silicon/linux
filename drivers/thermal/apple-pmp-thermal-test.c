@@ -13,14 +13,22 @@
 #include <linux/platform_device.h>
 #include <linux/soc/apple/pmp-telemetry.h>
 
+static u64 pmp_test_gpu_epoch_val;
+static unsigned int pmp_test_gpu_pub_level;
+static u64 pmp_test_gpu_pub_ns;
+static unsigned int pmp_test_gpu_pub_calls;
+
 static u64 pmp_test_gpu_epoch(const struct apple_pmp_sensor_data *data)
 {
-	return 0;
+	return pmp_test_gpu_epoch_val;
 }
 
 static void pmp_test_gpu_publish(const struct apple_pmp_sensor_data *data, u64 epoch,
 				 unsigned int level, u64 sample_ns)
 {
+	pmp_test_gpu_pub_level = level;
+	pmp_test_gpu_pub_ns = sample_ns;
+	pmp_test_gpu_pub_calls++;
 }
 
 /* The PMP driver needs Rust, which these tests do not. */
@@ -86,11 +94,17 @@ static int pmp_test_init(struct kunit *test)
 	init_completion(&t->sampled);
 
 	/* As apple_pmp_thermal_probe() and apple_pmp_thermal_setup() do. */
+	pmp_test_gpu_epoch_val = 0;
+	pmp_test_gpu_pub_level = 0;
+	pmp_test_gpu_pub_ns = 0;
+	pmp_test_gpu_pub_calls = 0;
 	pmp_thermal.sensors = &t->sensors;
 	pmp_thermal.critical = (struct apple_pmp_confirmation) {};
 	pmp_thermal.critical_dumped = false;
+	pmp_thermal.gpu_epoch = 0;
+	pmp_thermal.gpu_published = false;
 	apple_pmp_power_init(&pmp_thermal.power);
-	apple_pmp_cooling_init(&pmp_thermal.cooling);
+	apple_pmp_cooling_init_limits(&pmp_thermal.cooling, apple_pmp_board_limits());
 	pmp_thermal.enabled = true;
 	return 0;
 }
@@ -199,10 +213,96 @@ static void pmp_test_hotplug_busy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t->cpus_idle);
 }
 
+/* Fanless boards must throttle well below the fan-cooled 106-115 C envelope. */
+static void pmp_test_fanless_lower_limits(struct kunit *test)
+{
+	struct cpufreq_policy *p_cluster = pmp_test_cluster(test, 0);
+	struct cpufreq_policy *e_cluster = pmp_test_cluster(test, 1);
+	struct pmp_test *t = test->priv;
+	u64 now = ktime_get_ns();
+
+	KUNIT_ASSERT_FALSE(test, pmp_thermal.power.unbudgeted);
+
+	/* Keep power telemetry fresh and exit startup recovery cleanly. */
+	pmp_thermal.power.last_ns = now;
+	pmp_thermal.power.level[0] = 0;
+	pmp_thermal.power.level[1] = 0;
+	pmp_thermal.power.fault = false;
+	pmp_thermal.cooling.hard = false;
+	pmp_thermal.cooling.level = 0;
+	t->mc = 50000;
+	KUNIT_EXPECT_EQ(test, apple_pmp_sample(false), 0);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.guard_level, 0U);
+	KUNIT_EXPECT_EQ(test, pmp_test_max(p_cluster), PMP_TEST_MAX_KHZ);
+	KUNIT_EXPECT_EQ(test, pmp_test_max(e_cluster), PMP_TEST_MAX_KHZ);
+
+	/* At 100 C a fanless board must already engage die backstop cooling. */
+	pmp_thermal.power.last_ns = ktime_get_ns();
+	t->mc = 100000;
+	KUNIT_EXPECT_EQ(test, apple_pmp_sample(false), 0);
+	KUNIT_EXPECT_GT(test, pmp_thermal.guard_level, 0U);
+	KUNIT_EXPECT_LT(test, pmp_test_max(p_cluster), PMP_TEST_MAX_KHZ);
+
+	/* At 105 C a fanless board must reach full protection (min freq). */
+	pmp_thermal.power.last_ns = ktime_get_ns();
+	t->mc = 105000;
+	KUNIT_EXPECT_EQ(test, apple_pmp_sample(false), 0);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.guard_level, 8U);
+	KUNIT_EXPECT_EQ(test, pmp_test_max(p_cluster), PMP_TEST_MIN_KHZ);
+	KUNIT_EXPECT_EQ(test, pmp_test_max(e_cluster), PMP_TEST_MIN_KHZ);
+}
+
+/* SMC thermal-pressure sleep demand must cut CPU and GPU power immediately,
+ * even when die temperature is below the passive trip (e.g. 94 C).
+ */
+static void pmp_test_smc_thermal_sleep_cuts_power(struct kunit *test)
+{
+	struct cpufreq_policy *p_cluster = pmp_test_cluster(test, 0);
+	struct cpufreq_policy *e_cluster = pmp_test_cluster(test, 1);
+	struct pmp_test *t = test->priv;
+	u64 now = ktime_get_ns();
+	int ret;
+
+	pmp_test_gpu_epoch_val = 7;
+	pmp_thermal.gpu_epoch = 7;
+	pmp_thermal.power.active = 7;
+	pmp_thermal.power.last_ns = now;
+	pmp_thermal.power.level[0] = 0;
+	pmp_thermal.power.level[1] = 0;
+	pmp_thermal.power.level[2] = 0;
+	pmp_thermal.power.credit_mj = APPLE_PMP_BURST_MJ;
+	pmp_thermal.power.sustainable_mw = 12000;
+	pmp_thermal.power.fault = false;
+	pmp_thermal.cooling.hard = false;
+	pmp_thermal.cooling.level = 0;
+	t->mc = 94000;
+	KUNIT_EXPECT_EQ(test, apple_pmp_sample(false), 0);
+	KUNIT_EXPECT_EQ(test, pmp_test_max(p_cluster), PMP_TEST_MAX_KHZ);
+	KUNIT_EXPECT_EQ(test, pmp_test_max(e_cluster), PMP_TEST_MAX_KHZ);
+
+	/* Fire SMC thermal-pressure sleep notifier. */
+	ret = apple_pmp_smc_thermal_notify(&apple_pmp_smc_thermal_nb,
+					   APPLE_SMC_THERMAL_SLEEP_DEMAND, NULL);
+	KUNIT_EXPECT_EQ(test, ret, NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.power.level[0], 8U);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.power.level[1], 8U);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.power.level[2], 8U);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.power.credit_mj, 0LL);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.power.sustainable_mw, APPLE_PMP_SUSTAINABLE_MIN_MW);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.power.smc_pressure_events, 1U);
+	KUNIT_EXPECT_EQ(test, pmp_test_max(p_cluster), PMP_TEST_MIN_KHZ);
+	KUNIT_EXPECT_EQ(test, pmp_test_max(e_cluster), PMP_TEST_MIN_KHZ);
+	KUNIT_EXPECT_GT(test, pmp_test_gpu_pub_calls, 0U);
+	KUNIT_EXPECT_EQ(test, pmp_test_gpu_pub_level, 8U);
+	KUNIT_EXPECT_NE(test, pmp_test_gpu_pub_ns, 0ULL);
+}
+
 static struct kunit_case pmp_test_cases[] = {
 	KUNIT_CASE(pmp_test_policy_removed),
 	KUNIT_CASE(pmp_test_cpu_without_policy),
 	KUNIT_CASE(pmp_test_hotplug_busy),
+	KUNIT_CASE(pmp_test_fanless_lower_limits),
+	KUNIT_CASE(pmp_test_smc_thermal_sleep_cuts_power),
 	{}
 };
 
