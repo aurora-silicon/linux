@@ -1831,6 +1831,64 @@ static void dcp_firmware_27_h17p_variant(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_h17p_external_v27(&fx->node));
 }
 
+/*
+ * The H17P pin is for 26.x firmware only: the 0.0.0 the boot loader writes for
+ * a release it does not know, a malformed and a missing version are refused.
+ */
+static void dcp_firmware_h17p_pin_needs_26(struct kunit *test)
+{
+	static const char * const compatibles[] = {
+		"apple,t8140-dcp", "apple,t8140-dcpext", "apple,t8142-dcp",
+	};
+	__be32 fw_26_6[] = { cpu_to_be32(26), cpu_to_be32(6), cpu_to_be32(2) };
+	__be32 fw_unknown[] = { 0, 0, 0 };
+	struct {
+		struct property props[3];
+		struct device_node node;
+		struct device dev;
+	} *fx;
+	unsigned int i;
+
+	fx = kunit_kzalloc(test, sizeof(*fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx);
+	fx->props[0].name = "compatible";
+	fx->props[0].next = &fx->props[1];
+	fx->props[1].name = "apple,firmware-version";
+	fx->props[1].next = &fx->props[2];
+	fx->props[2].name = "apple,firmware-compat";
+	fx->node.properties = fx->props;
+	fx->dev.init_name = "dcp-firmware-test";
+	fx->dev.of_node = &fx->node;
+	fx->dev.driver = &apple_platform_driver.driver;
+
+	for (i = 0; i < ARRAY_SIZE(compatibles); i++) {
+		fx->props[0].value = (void *)compatibles[i];
+		fx->props[0].length = strlen(compatibles[i]) + 1;
+		fx->props[1].value = fw_26_6;
+		fx->props[1].length = sizeof(fw_26_6);
+		fx->props[2].value = fw_26_6;
+		fx->props[2].length = sizeof(fw_26_6);
+		fx->props[1].next = &fx->props[2];
+		KUNIT_EXPECT_EQ_MSG(test, dcp_check_firmware_version(&fx->dev),
+				    DCP_FIRMWARE_H17P, "%s 26.6.2", compatibles[i]);
+
+		/* Two cells are no version. */
+		fx->props[2].length = 2 * sizeof(__be32);
+		KUNIT_EXPECT_EQ_MSG(test, dcp_check_firmware_version(&fx->dev),
+				    DCP_FIRMWARE_UNKNOWN, "%s malformed", compatibles[i]);
+
+		fx->props[1].value = fw_unknown;
+		fx->props[2].value = fw_unknown;
+		fx->props[2].length = sizeof(fw_unknown);
+		KUNIT_EXPECT_EQ_MSG(test, dcp_check_firmware_version(&fx->dev),
+				    DCP_FIRMWARE_UNKNOWN, "%s 0.0.0", compatibles[i]);
+
+		fx->props[1].next = NULL;
+		KUNIT_EXPECT_EQ_MSG(test, dcp_check_firmware_version(&fx->dev),
+				    DCP_FIRMWARE_UNKNOWN, "%s missing", compatibles[i]);
+	}
+}
+
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 /*
  * Unbinding a native T6030 27.2 external DCP releases dcp->rtk while the
@@ -2185,6 +2243,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
 	KUNIT_CASE(dcp_firmware_27_h17p_variant),
+	KUNIT_CASE(dcp_firmware_h17p_pin_needs_26),
 	KUNIT_CASE(dcp_firmware_27_t8140_external_profile),
 	KUNIT_CASE(dcp_firmware_clock_disp_bases),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
