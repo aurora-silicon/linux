@@ -5180,6 +5180,7 @@ pub(crate) struct SksmWatch {
 }
 
 struct KilledCookies {
+    serial: u64,
     ring: [u64; 64],
     head: usize,
 }
@@ -6320,6 +6321,7 @@ impl Firmware {
         )?;
         let killed_cookies_init = KBox::init(
             init!(KilledCookies {
+                serial: 0,
                 ring <- pin_init::init_array_from_fn(|_| 0u64),
                 head: 0,
             }),
@@ -8323,7 +8325,9 @@ impl Firmware {
         ))
     }
 
-    fn sweep_quarantine_soon(&self) {
+    // Also sweep after first insertion: ContextKilled may predate the graph.
+    // A failed sweep reinserts directly and waits for the next event.
+    pub(crate) fn sweep_quarantine_soon(&self) {
         if self.sksm_quarantine_waiting.sweep_due() { queue_work(&self.sksm_event_work); }
         if self.classic_quarantine_waiting.sweep_due() { queue_work(&self.classic_reclaim_work); }
     }
@@ -9085,6 +9089,48 @@ impl Firmware {
             }
         }
         false
+    }
+
+    // A reused QID and the same watchdog delay can otherwise match an earlier
+    // ContextKilled still in the history. All M5 kill paths share this sequence.
+    pub(crate) fn kill_token(&self, fallback: u64) -> u64 {
+        if !self.spec.is_m5_family() { return fallback; }
+        let mut kc = self.killed_cookies.lock();
+        kc.serial = kc.serial.wrapping_add(1);
+        (1 << 63) | kc.serial
+    }
+
+    // The killed graph is exclusively owned by the sweep. A work slot on any
+    // priority can still name its old item end. Wait for both ring consumers
+    // before sampling the item cursors, without sleeping under sksm_tx.
+    pub(crate) fn killed_queue_gate(&self, qids: &[u32], gen: u64) -> Option<KickGateGuard<'_>> {
+        let gate = self.try_enter_kick_gate()?;
+        if !self.is_healthy() || self.reset_generation() != gen
+            || self.channel_ack_pending(qids, false)
+        {
+            return None;
+        }
+        let tx = self.sksm_tx.lock();
+        shim::dsb_ld();
+        for (st, prod) in tx.work_states.iter().copied().zip(tx.work_prod) {
+            Self::ring_idle(st, prod).ok()?;
+        }
+        shim::dsb_ld();
+        Some(gate)
+    }
+
+    fn ring_idle(st: *mut FwRingState, prod: u32) -> Result {
+        if st.is_null() { return Err(ENODEV); }
+        // SAFETY: init_store owns these WC states throughout the warm session.
+        let (cons, done, published) = unsafe {
+            (
+                u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
+                u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
+                u32::from_le(core::ptr::read_volatile(&raw const (*st).producer)),
+            )
+        };
+        if cons != published || done != published || published != prod { return Err(EBUSY); }
+        Ok(())
     }
 
     fn was_cookie_killed(&self, cookie: u64) -> bool {
@@ -12341,11 +12387,21 @@ impl Firmware {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn log_sksm_quarantine(
         &self, kind: &str, qid: u32, asid: u32, drained: bool, submitted: u64, prod: u32, done: u32,
+        read: u32,
     ) {
         if let Some(dev) = self.dev() {
             dev_warn!(dev,
-                "quarantining SKSM {} qid={} asid={} drained={} submitted={} prod={} done={}\n",
-                kind, qid, asid, drained, submitted, prod, done,
+                "quarantining SKSM {} qid={} asid={} drained={} submitted={} prod={} done={} read={}\n",
+                kind, qid, asid, drained, submitted, prod, done, read,
+            );
+        }
+    }
+
+    pub(crate) fn log_sksm_retracted(&self, qid: u32, old: &[u32], end: &[u32]) {
+        if let Some(dev) = self.dev() {
+            dev_info!(dev,
+                "SKSM ContextKilled qid={} retracted unread items prod={:?} read=done={:?}\n",
+                qid, old, end,
             );
         }
     }
@@ -14222,7 +14278,9 @@ impl Firmware {
             );
         }
         let Some(ref ctx) = t.kill_ctx else { return };
-        let cookie = SKSM_WATCHDOG_KILL | (u64::from(t.ev) + 1) | (t.at_head_ms << 8);
+        let cookie = self.kill_token(
+            SKSM_WATCHDOG_KILL | (u64::from(t.ev) + 1) | (t.at_head_ms << 8),
+        );
         let Some(killed) = ctx.watchdog_kill(cookie) else { return };
         if let Some(dev) = dev {
             let st = if killed { "posted" } else { "not consumed, left to the queue's teardown" };
@@ -14610,16 +14668,7 @@ impl Firmware {
         let ctrl_count = if dual { 2 } else { 1 };
         let control = [(primary, tx.devctl_prod), (secondary, 1)].into_iter().take(ctrl_count);
         for (st, prod) in Iterator::chain(control, work) {
-            if st.is_null() { return Err(ENODEV); }
-            // SAFETY: init_store owns these WC states throughout the warm session.
-            let (cons, done, published) = unsafe {
-                (
-                    u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
-                    u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
-                    u32::from_le(core::ptr::read_volatile(&raw const (*st).producer)),
-                )
-            };
-            if cons != published || done != published || published != prod { return Err(EBUSY); }
+            Self::ring_idle(st, prod)?;
         }
         drop(tx);
         let q = self.stage_a_quiescence();

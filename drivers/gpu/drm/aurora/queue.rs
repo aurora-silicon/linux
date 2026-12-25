@@ -3549,6 +3549,7 @@ impl SksmContext {
         self.poison();
         let held = self.kill_cookie.load(Ordering::Acquire);
         if held != 0 || !post { return held; }
+        let cookie = self.fw.kill_token(cookie);
         self.kill_cookie.store(cookie, Ordering::Release);
         self.fw.kill_or_hold(self, cookie, failed);
         cookie
@@ -3572,6 +3573,7 @@ impl SksmContext {
             self.mark.note_released(self.fw.sksm_control_witnessed());
         } else {
             self.poison();
+            let fallback_cookie = self.fw.kill_token(fallback_cookie);
             self.kill_cookie.store(fallback_cookie, Ordering::Release);
             self.fw.kill_or_hold(self, fallback_cookie, false);
         }
@@ -4597,7 +4599,7 @@ impl SksmComputeGraph {
     }
     pub(crate) fn leave_quarantine(mut g: KBox<Self>, fw: &Firmware, stopped: bool) {
         let qid = g.qid;
-        match quarantine_exit(stopped, || g.items_consumed()) {
+        match quarantine_exit(stopped, || g.items_consumed() || g.retract_unread(fw)) {
             QuarantineExit::Free => {
                 fw.finish_slot(qid);
                 g.unbind_pinned_vm();
@@ -4666,6 +4668,36 @@ impl SksmComputeGraph {
         self.is_m5 || !self.pool_used || self.freelist_counters_settled()
     }
     fn items_consumed(&self) -> bool {
+        let (done, read) = self.item_cursors();
+        done == [self.item_prod] && read == done
+    }
+
+    fn retract_unread(&mut self, fw: &Firmware) -> bool {
+        if !self.m5_installed || self.m5_install_end.is_some() || self.ctx.bound.is_some()
+            || self.kill_cookie == 0
+        {
+            return false;
+        }
+        let Some(_gate) = fw.killed_queue_gate(&[self.qid], self.quarantine_rgen) else {
+            return false;
+        };
+        let old = [self.item_prod];
+        let (done, read) = self.item_cursors();
+        let Some(tail) = killed_item_tail(
+            self.kill_acked.load(Ordering::Acquire), !fw.is_classic_recovering(), old, done, read,
+        ) else { return false };
+        [self.item_prod] = tail;
+        self.publish_item_prod();
+        self.kick_parent.clear();
+        shim::dsb_sy();
+        self.started = 0;
+        self.registered = None;
+        self.consume_since = None;
+        fw.log_sksm_retracted(self.qid, &old, &tail);
+        true
+    }
+
+    fn item_cursors(&self) -> ([u32; 1], [u32; 1]) {
         self.graph.sync_for_cpu(SKSM_GRAPH_CURSORS_OFF, 0x80);
         // SAFETY: `SKSM_GRAPH_CURSORS_OFF + 0x80 <= 0xc000`.
         unsafe {
@@ -4675,7 +4707,7 @@ impl SksmComputeGraph {
             let read = u32::from_le(core::ptr::read_volatile(
                 self.graph .cpu .add(SKSM_GRAPH_CURSORS_OFF + 0x30) .cast::<u32>(),
             ));
-            done == self.item_prod && read == self.item_prod
+            ([done], [read])
         }
     }
     fn stored_stamp(&self) -> u32 {
@@ -6110,7 +6142,7 @@ impl SksmRenderGraph {
     }
     pub(crate) fn leave_quarantine(mut g: KBox<Self>, fw: &Firmware, stopped: bool) {
         let slot_id = g.slot_id;
-        match quarantine_exit(stopped, || g.items_consumed()) {
+        match quarantine_exit(stopped, || g.items_consumed() || g.retract_unread(fw)) {
             QuarantineExit::Free => {
                 fw.clear_idle_fl_slot(slot_id);
                 fw.finish_slot(g.fs_qid);
@@ -6144,6 +6176,35 @@ impl SksmRenderGraph {
         }
     }
     fn items_consumed(&self) -> bool {
+        let (done, read) = self.item_cursors();
+        done == [self.ta_item_prod, self.fs_item_prod] && read == done
+    }
+
+    fn retract_unread(&mut self, fw: &Firmware) -> bool {
+        if !self.m5_installed || self.m5_install_end.is_some() || self.ctx.bound.is_some()
+            || self.kill_cookie == 0
+        {
+            return false;
+        }
+        let Some(_gate) = fw.killed_queue_gate(&self.qids(), self.quarantine_rgen) else {
+            return false;
+        };
+        let old = [self.ta_item_prod, self.fs_item_prod];
+        let (done, read) = self.item_cursors();
+        let Some(tail) = killed_item_tail(
+            self.kill_acked.load(Ordering::Acquire), !fw.is_classic_recovering(), old, done, read,
+        ) else { return false };
+        [self.ta_item_prod, self.fs_item_prod] = tail;
+        self.publish_item_prods();
+        shim::dsb_sy();
+        // Keep the last KSM priority for invalidation on a different priority.
+        self.started = 0;
+        self.consume_since = None;
+        fw.log_sksm_retracted(self.fs_qid, &old, &tail);
+        true
+    }
+
+    fn item_cursors(&self) -> ([u32; 2], [u32; 2]) {
         self.queues.sync_for_cpu(0x9000, 0x100);
         // SAFETY: `0x9000..0x9100` lies inside `queues`.
         unsafe {
@@ -6159,8 +6220,7 @@ impl SksmRenderGraph {
             let r_fs = u32::from_le(core::ptr::read_volatile(
                 self.queues.cpu.add(0x90b0).cast::<u32>(),
             ));
-            d_ta == self.ta_item_prod && r_ta == self.ta_item_prod
-                && d_fs == self.fs_item_prod && r_fs == self.fs_item_prod
+            ([d_ta, d_fs], [r_ta, r_fs])
         }
     }
     fn is_drained(&self) -> bool {
@@ -8042,6 +8102,18 @@ pub(crate) enum QuarantineExit {
     Recycle,
     Keep,
     Free,
+}
+
+pub(crate) fn killed_item_tail<const N: usize>(
+    confirmed: bool, idle: bool, prod: [u32; N], done: [u32; N], read: [u32; N],
+) -> Option<[u32; N]> {
+    // Never advance a firmware cursor. Only retract the host producer across
+    // unread items, and require both halves of a render pair to be safe.
+    (confirmed && idle && done == read && prod != done
+        && prod.iter().zip(done).all(|(&p, d)| {
+            let count = SKSM_ITEM_RING_ENTRIES;
+            p < count && d < count && (p + count - d) % count <= (4 * SKSM_COMP_WINDOW) as u32
+        })).then_some(done)
 }
 
 pub(crate) fn quarantine_exit(stopped: bool, consumed: impl FnOnce() -> bool) -> QuarantineExit {
@@ -15896,14 +15968,16 @@ impl Queue {
         );
         sc.kill_acked.store(false, Ordering::Release);
         sc.kill_ack_rgen.store(0, Ordering::Release);
+        let ([done], [read]) = sc.item_cursors();
         self.fw.log_sksm_quarantine(
             "compute", qid, self.vm.asid(), log_drained, sc.submitted,
-            sc.item_prod, sc.read_item_done(),
+            sc.item_prod, done, read,
         );
         sc.quarantine_rgen = self.fw.reset_generation();
         sc.pinned_vm = Some(self.vm.clone());
         sc.quarantine_claim = claim.take();
         self.fw.quarantine_sksm_comp_graph(sc);
+        self.fw.sweep_quarantine_soon();
         true
     }
     fn release_sksm_render(
@@ -15972,16 +16046,17 @@ impl Queue {
         );
         sr.kill_acked.store(false, Ordering::Release);
         sr.kill_ack_rgen.store(0, Ordering::Release);
-        let (d_ta, d_fs) = sr.read_pair_done();
+        let ([d_ta, d_fs], [r_ta, r_fs]) = sr.item_cursors();
         fw.log_sksm_quarantine(
             "render", sr.fs_qid, vm.asid(), log_drained, sr.submitted,
             (sr.ta_item_prod << 16) | (sr.fs_item_prod & 0xffff),
-            (d_ta << 16) | (d_fs & 0xffff),
+            (d_ta << 16) | (d_fs & 0xffff), (r_ta << 16) | (r_fs & 0xffff),
         );
         sr.quarantine_rgen = fw.reset_generation();
         sr.pinned_vm = Some(vm.clone());
         sr.quarantine_claim = claim.take().map(QuotaClaim::quarantined);
         fw.quarantine_sksm_render_graph(slot_id, sr);
+        fw.sweep_quarantine_soon();
         true
     }
     pub(crate) fn destroy(&self) {

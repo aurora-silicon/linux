@@ -3963,6 +3963,27 @@ mod tests {
         ] { eqs!(quarantine_settled(k, ack, || dr, r, st) => exp); }
     }
 
+    #[test]
+    fn test_m5_quarantine_unread_tail() {
+        use queue::{killed_item_tail, quarantine_exit, QuarantineExit as E};
+
+        // The render diagnostic packs TA above FS. Each ring has 0x500 entries.
+        let (prod, done) = (2_228_258u32, 2_031_647u32);
+        let pair = |v| [v >> 16, v & 0xffff];
+        let recycle = |ack, idle, read| quarantine_exit(false, || {
+            killed_item_tail(ack, idle, pair(prod), pair(done), read).is_some()
+        });
+        eqs!(pair(prod) => [34, 34], pair(done) => [31, 31],
+            recycle(false, true, [31, 31]) => E::Keep,
+            recycle(true, false, [31, 31]) => E::Keep,
+            recycle(true, true, [32, 31]) => E::Keep,
+            recycle(true, true, [31, 32]) => E::Keep,
+            recycle(true, true, [31, 31]) => E::Recycle,
+            killed_item_tail(true, true, [283], [259], [259]) => Some([259]),
+            killed_item_tail(true, true, [1], [1279], [1279]) => Some([1279]),
+            killed_item_tail(true, true, [1], [1280], [1280]) => None);
+    }
+
     #[test] fn test_quarantine_never_frees_while_firmware_runs() {
         use queue::{quarantine_exit, quarantine_settled, QuarantineExit as E};
         let (prod, done, rprod, rdone) = (25u32, 25u32, 8_061_051u32, 8_061_051u32);
