@@ -24,6 +24,7 @@
 #include <linux/shmem_fs.h>
 #include <linux/sysctl.h>
 #include <linux/swap_ops.h>
+#include <linux/zswap.h>
 #include "internal.h"
 #include "swap_table.h"
 #include "swap.h"
@@ -906,6 +907,9 @@ struct folio *swap_cluster_readahead(swp_entry_t entry, gfp_t gfp_mask,
 	struct blk_plug plug;
 	swp_entry_t ra_entry;
 
+	if (zswap_entry_present(entry))
+		goto skip;
+
 	mask = swapin_nr_pages(offset) - 1;
 	if (!mask)
 		goto skip;
@@ -922,6 +926,8 @@ struct folio *swap_cluster_readahead(swp_entry_t entry, gfp_t gfp_mask,
 	for (offset = start_offset; offset <= end_offset ; offset++) {
 		/* Ok, do the async read-ahead now */
 		ra_entry = swp_entry(swp_type(entry), offset);
+		if (offset != entry_offset && zswap_entry_present(ra_entry))
+			continue;
 		folio = swap_cache_read_folio(&ctx, ra_entry, gfp_mask, mpol,
 				ilx, offset != entry_offset);
 		if (!folio)
@@ -1031,6 +1037,11 @@ static struct folio *swap_vma_readahead(swp_entry_t targ_entry, gfp_t gfp_mask,
 			if (IS_ERR_OR_NULL(si))
 				continue;
 		}
+		if (addr != vmf->address && zswap_entry_present(entry)) {
+			if (si)
+				put_swap_device(si);
+			continue;
+		}
 		folio = swap_cache_read_folio(&ctx, entry, gfp_mask, mpol, ilx,
 					      addr != vmf->address);
 		if (si)
@@ -1068,9 +1079,13 @@ struct folio *swapin_readahead(swp_entry_t entry, gfp_t gfp_mask,
 	struct folio *folio;
 
 	mpol = get_vma_policy(vmf->vma, vmf->address, 0, &ilx);
-	folio = swap_use_vma_readahead() && mm_page_size(vmf->vma->vm_mm) == PAGE_SIZE ?
-		swap_vma_readahead(entry, gfp_mask, mpol, ilx, vmf) :
-		swap_cluster_readahead(entry, gfp_mask, mpol, ilx);
+	if (zswap_entry_present(entry))
+		folio = swap_cache_read_folio_sync(entry, gfp_mask, mpol, ilx);
+	else if (swap_use_vma_readahead() &&
+		 mm_page_size(vmf->vma->vm_mm) == PAGE_SIZE)
+		folio = swap_vma_readahead(entry, gfp_mask, mpol, ilx, vmf);
+	else
+		folio = swap_cluster_readahead(entry, gfp_mask, mpol, ilx);
 	mpol_cond_put(mpol);
 
 	return folio;

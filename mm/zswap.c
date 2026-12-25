@@ -1637,6 +1637,37 @@ check_old:
 }
 
 /**
+ * zswap_entry_present() - check whether a swap entry is currently in zswap
+ * @swp: swap entry to test
+ *
+ * Lockless hint used to skip speculative swap-in readahead when an entry is
+ * already cached in RAM. The result may race with concurrent invalidation or
+ * writeback, so callers must only use it as a non-authoritative hint.
+ *
+ * Context: Caller must keep the swap device pinned (e.g. via get_swap_device()).
+ * Return: true if an entry is present in the zswap tree for @swp.
+ */
+bool zswap_entry_present(swp_entry_t swp)
+{
+	unsigned int type = swp_type(swp);
+	pgoff_t offset = swp_offset(swp);
+	unsigned int idx = offset >> ZSWAP_ADDRESS_SPACE_SHIFT;
+	struct xarray *trees;
+
+	if (zswap_never_enabled())
+		return false;
+
+	if (unlikely(type >= MAX_SWAPFILES))
+		return false;
+
+	trees = READ_ONCE(zswap_trees[type]);
+	if (unlikely(!trees || idx >= READ_ONCE(nr_zswap_trees[type])))
+		return false;
+
+	return xa_load(&trees[idx], offset);
+}
+
+/**
  * zswap_is_present() - is any slot in [entry, entry + nr) in zswap?
  * @entry: base swap entry of the range
  * @nr: number of contiguous slots to check
