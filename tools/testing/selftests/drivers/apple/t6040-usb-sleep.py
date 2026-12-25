@@ -170,6 +170,8 @@ struct dwc3_apple {
     bool sleep_stopped, sleep_wakeup, sleep_xhci_wakeup, sleep_role_pending, ss_retry, ss_diag_only;
     bool dt_dis_u2_susphy, dt_dis_u3_susphy;
     u32 sleep_guid;
+    int sleep_phase, sleep_stop_ret;
+    bool sleep_syscore;
     bool sleep_tunnel, sleep_tunnel_taken;
     int sleep_tunnel_role, sleep_tunnel_result;
     struct work_struct sleep_tunnel_work;
@@ -228,6 +230,22 @@ static u32 dwc3_readl(struct dwc3 *d, int reg) { (void)d; (void)reg; assert(!hw.
 static void dwc3_writel(struct dwc3 *d, int reg, u32 v) { (void)d; (void)reg; assert(!hw.core_reset); hw.guid = v; }
 static void dwc3_enable_susphy(struct dwc3 *d, bool on) { (void)d; (void)on; assert(!hw.core_reset); }
 static bool dwc3_apple_xhci_suspended(struct dwc3_apple *a) { (void)a; return true; }
+/* Exercise the post-freezer prepare callback after a completed host worker. */
+enum { DWC3_APPLE_SLEEP_PREPARING, DWC3_APPLE_SLEEP_PREPARED };
+#define wait_for_completion_timeout(c,t) true
+#define spin_lock_irqsave(l,f) ((f) = 0)
+#define spin_unlock_irqrestore(l,f) ((void)(f))
+#define dev_pm_syscore_device(d,v) assert(0)
+#define dwc3_apple_sleep_gadget(a) NULL
+#define dwc3_apple_sleep_gadget_off(a,g) (-EINVAL)
+static bool mutex_trylock(int *lock)
+{
+    if (*lock)
+        return false;
+    *lock = 1;
+    return true;
+}
+static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
 static bool router_present;
 static unsigned tunnel_requests;
 static bool apple_t6050_sleep_described(void) { return router_present; }
@@ -599,7 +617,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..22");
+    puts("TAP version 13\n1..23");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -1031,6 +1049,37 @@ int main(void)
         }
     }
     result(22, "a dark router wake preserves the requested USB role");
+    /* A userspace open after the worker but before the freezer. */
+    for (int scenario = 0; scenario < 6; scenario++) {
+        plug_hub(false);
+        A.hw = &ss;
+        A.usb2_phy = &native;
+        A.role_sw = A.sleep_deep = true;
+        A.sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
+        refuse_keep = false;
+        restarts = tunnel_reads = 0;
+        if (dwc3_apple_sleep_prepare_work(&A) || !A.sleep_tunnel)
+            failed = true;
+        block_disk.openers = scenario == 1 || scenario == 4;
+        other_disk.openers = scenario == 2;
+        A.lock = scenario == 3;
+        t6050_sleep_keep = scenario == 4;
+        A.sleep_stop_ret = scenario == 5 ? -EIO : 0;
+        int want = scenario == 5 ? -EIO : scenario >= 1 && scenario <= 3 ? -EBUSY : 0;
+        int ret = dwc3_apple_pm_prepare(&glue_dev);
+        if (ret != want || A.lock != (scenario == 3) ||
+            A.sleep_phase != (want ? DWC3_APPLE_SLEEP_PREPARING : DWC3_APPLE_SLEEP_PREPARED))
+            failed = true;
+        A.lock = 0;
+        t6050_sleep_keep = false;
+        /* On abort the router did not park. Finish consumes the PHY token. */
+        tunnel_result = APPLE_T6050_CIO_USB_KEPT;
+        scoped_guard(mutex, &A.lock)
+            dwc3_apple_tunnel_done(&A);
+        if (A.sleep_tunnel || tunnel_reads != 1 || restarts || lost || A.dwc.xhci != &xhci)
+            failed = true;
+    }
+    result(23, "a USB4 disk opened before freeze stops device prepare before router park");
     return any_failed;
 }
 '''
@@ -1092,7 +1141,7 @@ def main():
         "dwc3_apple_restart_result", "dwc3_apple_restart_resume", "dwc3_apple_sleep_stop",
         "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_sleep_kept",
         "dwc3_apple_restart_begin", "dwc3_apple_sleep_finish", "dwc3_apple_vetoes_deep",
-        "dwc3_apple_sleep_prepare_work", "dwc3_apple_suspend",
+        "dwc3_apple_sleep_prepare_work", "dwc3_apple_pm_prepare", "dwc3_apple_suspend",
     ])
     program += DISPLAY_MOCKS
     program += functions(fabric, ["dcp_typec_route_phy_on", "dcp_typec_route_phy_off",
@@ -1131,6 +1180,8 @@ def main():
         "empty-host-kept": ("attached = false;", "attached = true;", "not ok 12 "),
         "lost-tunnel-role": ("if (!appledwc->sleep_tunnel)\n\t\tappledwc->sleep_tunnel_role = USB_ROLE_HOST;",
                              "appledwc->sleep_tunnel_role = USB_ROLE_HOST;", "not ok 22 "),
+        "post-freeze-unchecked": ("if (READ_ONCE(appledwc->sleep_tunnel) && !dwc3_apple_t6050_can_keep(appledwc))",
+                                  "if (false)", "not ok 23 "),
         "late-tunnel-unchecked": ("if (!dwc3_apple_t6050_can_keep(appledwc) && appledwc->dwc.xhci &&",
                                   "if (false &&", "not ok 21 "),
         "late-disk-unchecked": ("if (appledwc->state == DWC3_APPLE_HOST && appledwc->dwc.xhci &&",
