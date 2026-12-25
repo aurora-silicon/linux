@@ -470,6 +470,45 @@ static void centauri_beta_fault_routes_to_owner_test(struct kunit *test)
 			NOTIFY_DONE);
 }
 
+/* A wrong address here is a write to another block: every value is spelled out. */
+static void centauri_board_table_test(struct kunit *test)
+{
+	static const struct centauri_wiring t8142 = {
+		0x488028000ULL, 0x48f010000ULL, 0x39a000300ULL, 0x03020000, 0x100c, false,
+	};
+	static const struct centauri_wiring t8152 = {
+		0x388028000ULL, 0x38f010000ULL, 0x31a00000cULL, 0x208, 0, true,
+	};
+	static const struct {
+		const char *compatible, *firmware;
+		u32 board_word;
+		const struct centauri_wiring *wiring;
+	} want[] = {
+		{ "apple,j813", "apple/centauri/j813-ftab.bin", 0x00248142, &t8142 },
+		{ "apple,j815", "apple/centauri/j815-ftab.bin", 0x00268142, &t8142 },
+		{ "apple,j873g", "apple/centauri/j873-ftab.bin", 0x00248152, &t8152 },
+		{ "apple,j804", "apple/centauri/j804-ftab.bin", 0x00228152, &t8152 },
+		{ "apple,j833ct", "apple/centauri/j833ct-ftab.bin", 0x00268152, &t8152 },
+	};
+	const struct centauri_board *board = centauri_boards;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(want); i++, board++) {
+		KUNIT_ASSERT_NOT_NULL(test, board->compatible);
+		KUNIT_EXPECT_STREQ(test, board->compatible, want[i].compatible);
+		KUNIT_EXPECT_STREQ(test, board->firmware, want[i].firmware);
+		KUNIT_EXPECT_EQ(test, board->board_word, want[i].board_word);
+		KUNIT_EXPECT_EQ(test, board->wiring->port, want[i].wiring->port);
+		KUNIT_EXPECT_EQ(test, board->wiring->phy, want[i].wiring->phy);
+		KUNIT_EXPECT_EQ(test, board->wiring->pad, want[i].wiring->pad);
+		KUNIT_EXPECT_EQ(test, board->wiring->tune_130, want[i].wiring->tune_130);
+		KUNIT_EXPECT_EQ(test, board->wiring->bridge_id, want[i].wiring->bridge_id);
+		KUNIT_EXPECT_EQ(test, board->wiring->keep_port_tables,
+				want[i].wiring->keep_port_tables);
+	}
+	KUNIT_EXPECT_NULL(test, board->compatible);
+}
+
 static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_pm_prepare_refuses_active_recovery_test),
 	KUNIT_CASE(centauri_pm_defers_and_requeues_recovery_test),
@@ -483,6 +522,7 @@ static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_aspm_sync_null_pdev_test),
 	KUNIT_CASE(centauri_boot_stage_needs_warm_reset_test),
 	KUNIT_CASE(centauri_beta_fault_routes_to_owner_test),
+	KUNIT_CASE(centauri_board_table_test),
 	{}
 };
 
