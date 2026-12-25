@@ -17136,6 +17136,84 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_thermal_t8142_capability_and_budget_control() {
+        use fw::{M5PowerProfile, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const TARGET: Option<i32> = Some(100_000);
+
+        let j813 = ok!(chip::select_t8142_for_opp_count(13));
+        let j704 = ok!(chip::select_t8142_for_opp_count(14));
+        let m5_pro = ok!(chip::lookup_by_id(0x6050));
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        let g17p_26 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [16, 4, 0]);
+        checks!(
+            j813.has_m5_thermal_governor(),
+            j704.has_m5_thermal_governor(),
+            m5_pro.has_m5_thermal_governor(),
+            g18.has_m5_thermal_governor(),
+            !g17p_26.has_m5_thermal_governor(),
+            !j813.has_m5_policy_gpu_power(),
+            !j704.has_m5_policy_gpu_power(),
+            !g18.has_m5_policy_gpu_power(),
+            m5_pro.has_m5_policy_gpu_power(),
+        );
+
+        /* T8142 passes power_mw = 0 (common26 policy omits 0xad4); ceiling clamps cleanly to
+         * the board's live Region C budget (24,240 mW J813/J815, 38,110 mW J704). */
+        for max_mw in [j813.max_power_budget, j704.max_power_budget] {
+            let mut st = M5ThermalState::new();
+            let mut live = max_mw;
+
+            /* Below engage (target - 4 C = 96 C): Region C stays untouched. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(95_000), false, T,
+            );
+            eqs!(pub_mw => None);
+
+            /* At engage (96 C): PI engages below max_mw in 250 mW steps. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(96_000), false,
+                2 * T,
+            );
+            let engaged = ok!(pub_mw);
+            checks!(engaged >= 10_000 && engaged < max_mw && engaged % 250 == 0);
+            live = engaged;
+
+            /* Sustained heat above target drives budget further down, never below 10 W floor. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(103_000), false,
+                3 * T,
+            );
+            let hot = ok!(pub_mw);
+            checks!(hot >= 10_000 && hot < engaged && hot % 250 == 0);
+            live = hot;
+
+            /* Firmware emergency clamp holds the live budget steady without releasing. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, true, 0, M5PowerProfile::Balanced, Some(101_000), false,
+                4 * T,
+            );
+            eqs!(pub_mw => None);
+
+            /* CLPC low-power cap below current budget clamps further. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 11_000, M5PowerProfile::LowPower, Some(92_000),
+                false, 5 * T,
+            );
+            let capped = ok!(pub_mw);
+            checks!(capped <= 11_000 && capped % 250 == 0);
+            live = capped;
+
+            /* Idle restores exact calibrated maximum budget. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, None, true, 6 * T,
+            );
+            eqs!(pub_mw => Some(max_mw));
+        }
+    }
+
+    #[test]
     fn test_hal400_compute_pool_scrub_rebuilds_uma_block_list() {
         for (uscs, dir_lanes, qid, want_list_off) in [
             (12u32, 22u32, 34u32, 0x1d9_4000usize),
