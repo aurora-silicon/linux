@@ -634,7 +634,7 @@ int centauri_start_ipc(struct centauri *c)
 	if (ret)
 		goto failed;
 	dev_info(&c->pdev->dev, "Alpha Wi-Fi firmware running; IPC handshake complete\n");
-	return centauri_wifi_register(c);
+	return centauri_wifi_register(c, c->board->proto);
 failed:
 	dev_err(&c->pdev->dev, "IPC bootstrap failed: %d (Control stage=%#x)\n",
 		ret, readl(c->bar + 0x8000));

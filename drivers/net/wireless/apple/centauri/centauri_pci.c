@@ -118,7 +118,7 @@ static int centauri_request_firmware(struct device *dev,
 static int centauri_rom_boot(struct centauri *c)
 {
 	const struct firmware *fw;
-	const struct centauri_board *board = centauri_board();
+	const struct centauri_board *board = c->board;
 	struct device *dev = &c->pdev->dev;
 	const char *fw_name = NULL, *reason = NULL;
 	u32 stage;
@@ -263,7 +263,7 @@ static int centauri_recover(struct centauri *c)
 	c->boot_attempted = false;
 	c->image_response = 0;
 	c->link_ready = false;
-	ret = centauri_port_cycle(c->pdev, &reset_ret);
+	ret = centauri_port_cycle(c, &reset_ret);
 	if (ret) {
 		dev_err(dev, "recovery: reset port cycle failed: %d\n", ret);
 		return ret;
@@ -284,7 +284,7 @@ static int centauri_recover(struct centauri *c)
 		return ret;
 	}
 	c->link_ready = false;
-	ret = centauri_port_cycle(c->pdev, NULL);
+	ret = centauri_port_cycle(c, NULL);
 	if (ret) {
 		dev_err(dev, "recovery: boot port cycle failed: %d\n", ret);
 		return ret;
@@ -608,7 +608,7 @@ static int centauri_boot_step(struct centauri *c, u32 value)
 		ret = -EBUSY;
 	} else {
 		c->link_ready = false;
-		ret = centauri_port_cycle(c->pdev, NULL);
+		ret = centauri_port_cycle(c, NULL);
 		if (!ret) {
 			c->link_ready = true;
 			dev_info(&c->pdev->dev, "post-reset execution stage=%#x\n",
@@ -696,7 +696,7 @@ static void centauri_boot_worker(struct work_struct *work)
 	stage = readl(c->bar + 0x8000);
 	if (stage != 1) {
 		c->link_ready = false;
-		ret = centauri_port_cycle(c->pdev, NULL);
+		ret = centauri_port_cycle(c, NULL);
 		if (ret) {
 			dev_err(dev, "autoboot: boot port cycle failed: %d\n", ret);
 			goto out;
@@ -771,7 +771,8 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	spin_lock_init(&c->recover_lock);
 	INIT_DELAYED_WORK(&c->recover_work, centauri_recover_worker);
 	INIT_DELAYED_WORK(&c->boot_work, centauri_boot_worker);
-	c->warm_reset = centauri_warm_reset_described(pdev);
+	c->board = centauri_board_lookup();
+	c->warm_reset = centauri_warm_reset_described(c);
 	c->stage_offset = id->driver_data;
 	ret = pcim_enable_device(pdev);
 	if (ret)
