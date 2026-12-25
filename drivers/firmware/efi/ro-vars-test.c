@@ -192,11 +192,32 @@ static void ro_vars_test_truncated_refused(struct kunit *test)
 			-E2BIG);
 	KUNIT_EXPECT_NULL(test, index);
 
+	/* Firmware GetVariable()/GetNextVariableName() read error is refused */
+	builder_finish(&b, LINUX_EFI_RO_VARS_FLAG_READ_ERROR);
+	KUNIT_EXPECT_EQ(test,
+			efi_ro_vars_parse_snapshot(b.buf, b.pos, &index, &count),
+			-EIO);
+	KUNIT_EXPECT_NULL(test, index);
+
 	/* Unknown non-zero flags are also refused */
 	builder_finish(&b, BIT(7));
 	KUNIT_EXPECT_EQ(test,
 			efi_ro_vars_parse_snapshot(b.buf, b.pos, &index, &count),
 			-EINVAL);
+	KUNIT_EXPECT_NULL(test, index);
+
+	/* Error flags still report -EIO/-E2BIG even when the first variable fails */
+	builder_init(test, &b, 4096);
+	builder_finish(&b, LINUX_EFI_RO_VARS_FLAG_READ_ERROR);
+	KUNIT_EXPECT_EQ(test,
+			efi_ro_vars_parse_snapshot(b.buf, b.pos, &index, &count),
+			-EIO);
+	KUNIT_EXPECT_NULL(test, index);
+
+	builder_finish(&b, LINUX_EFI_RO_VARS_FLAG_TRUNCATED);
+	KUNIT_EXPECT_EQ(test,
+			efi_ro_vars_parse_snapshot(b.buf, b.pos, &index, &count),
+			-E2BIG);
 	KUNIT_EXPECT_NULL(test, index);
 }
 

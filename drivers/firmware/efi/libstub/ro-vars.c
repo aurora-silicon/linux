@@ -203,8 +203,10 @@ void efi_capture_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx)
 			flags |= LINUX_EFI_RO_VARS_FLAG_TRUNCATED;
 			break;
 		}
-		if (status != EFI_SUCCESS)
-			return;
+		if (status != EFI_SUCCESS) {
+			flags |= LINUX_EFI_RO_VARS_FLAG_READ_ERROR;
+			break;
+		}
 
 		name_chars = ucs2_strnlen(name_buf, LINUX_EFI_RO_VARS_NAME_LEN);
 		if (name_chars == 0 || name_chars >= LINUX_EFI_RO_VARS_NAME_LEN)
@@ -229,8 +231,10 @@ void efi_capture_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx)
 			flags |= LINUX_EFI_RO_VARS_FLAG_TRUNCATED;
 			break;
 		}
-		if (status != EFI_SUCCESS)
-			continue;
+		if (status != EFI_SUCCESS) {
+			flags |= LINUX_EFI_RO_VARS_FLAG_READ_ERROR;
+			break;
+		}
 		if (data_size > remaining) {
 			flags |= LINUX_EFI_RO_VARS_FLAG_TRUNCATED;
 			break;

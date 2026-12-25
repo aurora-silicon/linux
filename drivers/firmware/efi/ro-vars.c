@@ -83,7 +83,7 @@ void __init efi_ro_vars_reserve(void)
 	    hdr.used_size < sizeof(hdr) ||
 	    hdr.used_size > hdr.total_size ||
 	    hdr.used_size > md_end - efi.ro_vars ||
-	    hdr.nr_vars == 0 ||
+	    (hdr.nr_vars == 0 && hdr.flags == 0) ||
 	    hdr.nr_vars > LINUX_EFI_RO_VARS_MAX_COUNT) {
 		efi.ro_vars = EFI_INVALID_TABLE_ADDR;
 		return;
@@ -282,17 +282,20 @@ int efi_ro_vars_parse_snapshot(const void *buf, size_t len,
 	    hdr->used_size != len ||
 	    hdr->used_size > hdr->total_size ||
 	    hdr->total_size > LINUX_EFI_RO_VARS_MAX_SIZE ||
-	    hdr->nr_vars == 0 ||
 	    hdr->nr_vars > LINUX_EFI_RO_VARS_MAX_COUNT)
 		return -EINVAL;
 
 	/*
-	 * Refuse truncated snapshots: missing security variables such as dbx
+	 * Refuse incomplete snapshots: missing security variables such as dbx
 	 * or SecureBoot must not appear as empty or absent.
 	 */
 	if (hdr->flags & LINUX_EFI_RO_VARS_FLAG_TRUNCATED)
 		return -E2BIG;
+	if (hdr->flags & LINUX_EFI_RO_VARS_FLAG_READ_ERROR)
+		return -EIO;
 	if (hdr->flags != 0)
+		return -EINVAL;
+	if (hdr->nr_vars == 0)
 		return -EINVAL;
 
 	index = kcalloc(hdr->nr_vars, sizeof(*index), GFP_KERNEL);
@@ -379,6 +382,8 @@ int __init efi_ro_vars_activate(void)
 	if (ret) {
 		if (ret == -E2BIG)
 			pr_err("refusing truncated ro-vars snapshot (security variables such as dbx/SecureBoot may be incomplete)\n");
+		else if (ret == -EIO)
+			pr_err("refusing incomplete ro-vars snapshot after firmware variable read error (security variables such as dbx/SecureBoot may be missing)\n");
 		else
 			pr_warn("ignoring invalid ro-vars snapshot (%d)\n", ret);
 		kvfree(copy);
