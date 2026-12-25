@@ -21,5 +21,5 @@ thunderbolt_stream-${CONFIG_USB4_STREAM} += stream.o
 obj-$(CONFIG_USB4_STREAM) += thunderbolt_stream.o
 
 obj-$(CONFIG_USB4_APPLE_SOC) += thunderbolt_apple.o
-thunderbolt_apple-y := apple.o apple-dpin-state.o apple-router-sleep.o
+thunderbolt_apple-y := apple.o apple-cio-sleep.o apple-dpin-state.o apple-router-sleep.o
 thunderbolt_apple-$(CONFIG_USB4_APPLE_DPIN_KUNIT_TEST) += apple-dpin-test.o
