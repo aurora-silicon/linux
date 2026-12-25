@@ -488,6 +488,27 @@ static inline int macsmc_hwmon_hotspot_assist_policy(struct device *dev,
 }
 #endif
 
+/*
+ * Thermal pressure events forwarded from SMC RTKit syslog.
+ * Notifier callers receive APPLE_SMC_THERMAL_SLEEP_DEMAND when the SMC
+ * requests an OS thermal-pressure sleep before pulling power.
+ */
+#define APPLE_SMC_THERMAL_SLEEP_DEMAND	1UL
+
+#if IS_REACHABLE(CONFIG_MFD_MACSMC)
+int apple_smc_register_thermal_notifier(struct notifier_block *nb);
+int apple_smc_unregister_thermal_notifier(struct notifier_block *nb);
+#else
+static inline int apple_smc_register_thermal_notifier(struct notifier_block *nb)
+{
+	return -ENODEV;
+}
+static inline int apple_smc_unregister_thermal_notifier(struct notifier_block *nb)
+{
+	return 0;
+}
+#endif
+
 static inline int apple_smc_read_flag(struct apple_smc *smc, smc_key key, bool *flag)
 {
 	u8 val;

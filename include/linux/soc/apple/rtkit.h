@@ -123,6 +123,9 @@ struct apple_rtkit_inherited_buffer {
  *                 Return true to log at debug instead of info. Called in
  *                 process context; strings are borrowed until return. Records
  *                 are acknowledged regardless of the chosen log level.
+ * @syslog_rx:     Optional callback for a decoded, NUL-terminated syslog
+ *                 record, called in process context right after logging.
+ *                 Strings are borrowed until return.
  * @protocol_version: Optional exact protocol version required by the client.
  *                 Zero retains normal highest-supported-version negotiation.
  */
@@ -136,6 +139,7 @@ struct apple_rtkit_ops {
 	int (*shmem_setup_ep)(void *cookie, u8 endpoint, struct apple_rtkit_shmem *bfr);
 	void (*shmem_destroy)(void *cookie, struct apple_rtkit_shmem *bfr);
 	bool (*syslog_is_debug)(void *cookie, const char *context, const char *message);
+	void (*syslog_rx)(void *cookie, const char *context, const char *message);
 	u16 protocol_version;
 };
 
