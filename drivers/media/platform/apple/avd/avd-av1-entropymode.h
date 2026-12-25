@@ -279,6 +279,7 @@ struct avd_av1_left_sizes {
 	unsigned int lf;
 	unsigned int sr;
 	unsigned int rf;
+	unsigned int superres;
 };
 
 #ifdef __KERNEL__
@@ -292,8 +293,10 @@ int avd_av1_get_dist(const struct v4l2_ctrl_av1_sequence *seq, int a, int b);
 u32 avd_av1_hdr_common(const struct v4l2_ctrl_av1_sequence *seq,
 		       const struct v4l2_ctrl_av1_frame *frame);
 u32 avd_av1_lf_update(const struct v4l2_av1_loop_filter *lf);
+u32 avd_av1_stored_size(u32 upscaled_width, u32 height);
+u32 avd_av1_ref_scale(u32 ref_w, u32 ref_h, u32 frame_w, u32 frame_h);
 void avd_av1_left_buf_sizes(unsigned int sb_rows, unsigned int bit_depth,
-			    struct avd_av1_left_sizes *sizes);
+			    bool superres, struct avd_av1_left_sizes *sizes);
 #endif
 #endif
 

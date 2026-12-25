@@ -900,18 +900,42 @@ static void avd_av1_preamble_ref_scale_test(struct kunit *test)
 			0);
 }
 
+static void avd_av1_superres_ref_test(struct kunit *test)
+{
+	/* 1:1 without superres: both halves are the same */
+	KUNIT_EXPECT_EQ(test, avd_av1_ref_scale(1920, 1080, 1920, 1080),
+			0x40004000);
+	/* A frame coded at half the width reads a reference of twice its width */
+	KUNIT_EXPECT_EQ(test, avd_av1_ref_scale(1920, 1080, 960, 1080),
+			0x40008000);
+	/* The height goes into the upper half */
+	KUNIT_EXPECT_EQ(test, avd_av1_ref_scale(1920, 540, 1920, 1080),
+			0x20004000);
+
+	KUNIT_EXPECT_EQ(test, avd_av1_stored_size(1920, 1080),
+			1079 << 16 | 1919);
+}
+
 /* The most the decoder wrote for a tile row of this height */
 static const struct {
 	unsigned int sb_rows;
 	unsigned int bit_depth;
+	bool superres;
 	struct avd_av1_left_sizes used;
 } avd_av1_left_buf_cases[] = {
-	{ 1, 8, { .lf = 1296, .sr = 976, .rf = 2592 } },
-	{ 1, 10, { .lf = 1624, .sr = 1232, .rf = 3456 } },
-	{ 4, 8, { .lf = 4752, .sr = 3496, .rf = 9504 } },
-	{ 4, 10, { .lf = 5944, .sr = 4400, .rf = 12672 } },
-	{ 27, 10, { .lf = 39064, .sr = 28528, .rf = 82944 } },
-	{ 31, 10, { .lf = 44824, .sr = 32752, .rf = 95232 } },
+	{ 1, 8, false, { .lf = 1296, .sr = 976, .rf = 2592 } },
+	{ 1, 10, false, { .lf = 1624, .sr = 1232, .rf = 3456 } },
+	{ 4, 8, false, { .lf = 4752, .sr = 3496, .rf = 9504 } },
+	{ 4, 10, false, { .lf = 5944, .sr = 4400, .rf = 12672 } },
+	{ 27, 10, false, { .lf = 39064, .sr = 28528, .rf = 82944 } },
+	{ 31, 10, false, { .lf = 44824, .sr = 32752, .rf = 95232 } },
+	{ 1, 8, true, { .lf = 1296, .sr = 976, .rf = 3456, .superres = 1760 } },
+	{ 1, 10, true, { .lf = 1624, .sr = 1232, .rf = 4608, .superres = 2544 } },
+	{ 4, 8, true, { .lf = 4752, .sr = 3496, .rf = 12672, .superres = 7288 } },
+	{ 4, 10, true, { .lf = 5944, .sr = 4400, .rf = 16896, .superres = 9120 } },
+	{ 8, 10, true, { .lf = 11704, .sr = 8624, .rf = 33280, .superres = 17888 } },
+	{ 34, 8, true, { .rf = 103680, .superres = 59024 } },
+	{ 34, 10, true, { .rf = 138240, .superres = 73840 } },
 };
 
 static void avd_av1_left_buf_sizes_test(struct kunit *test)
@@ -924,10 +948,13 @@ static void avd_av1_left_buf_sizes_test(struct kunit *test)
 
 		avd_av1_left_buf_sizes(avd_av1_left_buf_cases[i].sb_rows,
 				       avd_av1_left_buf_cases[i].bit_depth,
+				       avd_av1_left_buf_cases[i].superres,
 				       &sizes);
 		KUNIT_EXPECT_GE_MSG(test, sizes.lf, used->lf, "case %u", i);
 		KUNIT_EXPECT_GE_MSG(test, sizes.sr, used->sr, "case %u", i);
 		KUNIT_EXPECT_GE_MSG(test, sizes.rf, used->rf, "case %u", i);
+		KUNIT_EXPECT_GE_MSG(test, sizes.superres, used->superres,
+				    "case %u", i);
 	}
 }
 
@@ -954,6 +981,7 @@ static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_ref_scale_valid_test),
 	KUNIT_CASE(avd_av1_preamble_ref_scale_test),
 	KUNIT_CASE(avd_av1_lf_update_test),
+	KUNIT_CASE(avd_av1_superres_ref_test),
 	KUNIT_CASE(avd_av1_left_buf_sizes_test),
 	{}
 };
