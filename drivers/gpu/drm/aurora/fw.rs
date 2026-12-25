@@ -10476,7 +10476,7 @@ impl Firmware {
             let mut p = self.classic_power.lock();
             let now = self.power_now();
             let action = p.clpc_busy.on_publish(now);
-            let next = p.clpc_busy.next_check(now);
+            let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), true);
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, false);
             action
         };
@@ -10499,15 +10499,18 @@ impl Firmware {
 
     fn sksm_clpc_busy_service(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
-        let action = {
+        let (active, action) = {
             let mut p = self.classic_power.lock();
             let now = self.power_now();
-            let active = self.any_work_in_flight();
+            let active = self.is_healthy() && self.any_work_in_flight();
             let action = p.clpc_busy.on_service(now, active);
-            let next = p.clpc_busy.next_check(now);
+            let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), active);
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, true);
-            action
+            (active, action)
         };
+        if active {
+            self.refresh_sksm_clpc_active();
+        }
         self.apply_classic_clpc_busy(action);
     }
 
@@ -10522,7 +10525,7 @@ impl Firmware {
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
     }
 
-    fn m5_desired_effort(&self) -> (u32, u64) {
+    fn m5_desired_effort(&self, keepalive: bool) -> (u32, u64) {
         if !self.spec.has_demand_effort() {
             return (power::FULL_EFFORT, 0);
         }
@@ -10534,7 +10537,27 @@ impl Firmware {
         st.note_bound(bound);
         st.note_waiters(now, waiters);
         st.note_compute_waiters(now, compute_waiters);
-        (power::m5_submission_effort(true, &st), waiters.1)
+        let effort = if keepalive {
+            st.keepalive_effort()
+        } else {
+            let eff = power::m5_submission_effort(true, &st);
+            st.note_published(eff);
+            eff
+        };
+        (effort, waiters.1)
+    }
+
+    fn refresh_sksm_clpc_active(&self) {
+        if self.clpc_raw.load(Ordering::Relaxed) != 0 {
+            self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+            let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+            if !raw.is_null() {
+                let (effort, seen_waits) = self.m5_desired_effort(true);
+                shim::clpc_poke_effort(raw, effort, seen_waits);
+            }
+            self.clpc_poking.fetch_sub(1, Ordering::Release);
+        }
+        self.note_m5_thermal_activity();
     }
 
     #[inline]
@@ -10544,7 +10567,7 @@ impl Firmware {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
             if !raw.is_null() {
-                let (effort, seen_waits) = self.m5_desired_effort();
+                let (effort, seen_waits) = self.m5_desired_effort(false);
                 shim::clpc_poke_effort(raw, effort, seen_waits);
             }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
