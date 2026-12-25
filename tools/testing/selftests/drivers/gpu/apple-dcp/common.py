@@ -17,6 +17,10 @@ def _read_dcp_unit(self, *args, **kwargs):
         for unit in map(self.with_name, DCP_UNITS):
             if unit.exists():
                 text += '\n' + _read_text(unit, *args, **kwargs)
+    # Likewise the CD321x/SN201202x variants, split from tipd/core.c to apple.c.
+    apple = self.with_name('apple.c')
+    if self.name == 'core.c' and self.parent.name == 'tipd' and apple.exists():
+        text += '\n' + _read_text(apple, *args, **kwargs)
     return text
 
 

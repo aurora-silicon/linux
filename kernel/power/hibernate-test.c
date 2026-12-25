@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * KUnit tests for hibernation restore-state lifetime across PM transitions.
+ * KUnit tests for hibernation restore-state lifetime across PM transitions,
+ * and for the platform's check that refuses images.
  */
 
 #include <kunit/test.h>
@@ -162,6 +163,44 @@ static void hibernate_test_restore_prepare_clears_restored(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, pm_hibernate_is_loading());
 }
 
+static int hibernate_accept_restore(struct notifier_block *nb, unsigned long action, void *unused)
+{
+	return action == PM_RESTORE_PREPARE ? NOTIFY_OK : NOTIFY_DONE;
+}
+
+static int hibernate_reject_restore(struct notifier_block *nb, unsigned long action, void *unused)
+{
+	return action == PM_RESTORE_PREPARE ? notifier_from_errno(-EBUSY) : NOTIFY_DONE;
+}
+
+/* The chain returns its last notifier's answer: an OK there must not end the loading state. */
+static void hibernate_test_loading_follows_the_last_answer(struct kunit *test)
+{
+	struct notifier_block *last;
+
+	last = kunit_kzalloc(test, sizeof(*last), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, last);
+	last->notifier_call = hibernate_accept_restore;
+	last->priority = INT_MIN;
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, hibernate_test_reset_state, NULL), 0);
+	KUNIT_ASSERT_EQ(test, register_pm_notifier(last), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, hibernate_test_unregister_notifier, last),
+			0);
+
+	KUNIT_EXPECT_EQ(test, 0,
+			pm_notifier_call_chain_robust(PM_RESTORE_PREPARE, PM_POST_RESTORE));
+	KUNIT_EXPECT_TRUE(test, pm_hibernate_is_loading());
+	pm_notifier_call_chain(PM_POST_RESTORE);
+	KUNIT_EXPECT_FALSE(test, pm_hibernate_is_loading());
+
+	WRITE_ONCE(last->notifier_call, hibernate_reject_restore);
+	KUNIT_EXPECT_EQ(test, pm_notifier_call_chain_robust(PM_RESTORE_PREPARE, PM_POST_RESTORE),
+			-EBUSY);
+	KUNIT_EXPECT_FALSE(test, pm_hibernate_is_loading());
+}
+
 static void hibernate_test_suspend_prepare_clears_restored(struct kunit *test)
 {
 	struct hibernate_pm_observer *obs;
@@ -182,10 +221,92 @@ static void hibernate_test_suspend_prepare_clears_restored(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pm_hibernate_restored_cold(), 0);
 }
 
+struct hibernate_saved_check {
+	bool (*blocked)(void);
+	const char *reason;
+};
+
+static bool hibernate_test_blocked;
+
+static bool hibernate_test_platform_blocked(void)
+{
+	return hibernate_test_blocked;
+}
+
+static bool hibernate_test_other_check(void)
+{
+	return false;
+}
+
+static void hibernate_test_restore_check(void *data)
+{
+	struct hibernate_saved_check *saved = data;
+
+	hibernation_platform_blocked_fn = saved->blocked;
+	hibernation_platform_blocked_reason = saved->reason;
+}
+
+/* Starts a test without a platform check, and puts the machine's own back after it. */
+static void hibernate_test_drop_check(struct kunit *test)
+{
+	struct hibernate_saved_check *saved;
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved->blocked = hibernation_platform_blocked_fn;
+	saved->reason = hibernation_platform_blocked_reason;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, hibernate_test_restore_check, saved),
+			0);
+	hibernation_platform_blocked_fn = NULL;
+	hibernation_platform_blocked_reason = NULL;
+}
+
+static void hibernate_test_no_platform_check(struct kunit *test)
+{
+	hibernate_test_drop_check(test);
+
+	KUNIT_EXPECT_FALSE(test, hibernation_platform_blocked());
+	KUNIT_EXPECT_EQ(test, hibernation_available(), hibernation_generic_available());
+}
+
+static void hibernate_test_platform_check_lifts(struct kunit *test)
+{
+	hibernate_test_drop_check(test);
+
+	/* Refused from the registration on, until the platform is ready. */
+	hibernate_test_blocked = true;
+	hibernation_set_platform_check(hibernate_test_platform_blocked, "test");
+	KUNIT_EXPECT_STREQ(test, hibernation_platform_blocked_reason, "test");
+	KUNIT_EXPECT_TRUE(test, hibernation_platform_blocked());
+	KUNIT_EXPECT_FALSE(test, hibernation_available());
+
+	hibernate_test_blocked = false;
+	KUNIT_EXPECT_FALSE(test, hibernation_platform_blocked());
+	KUNIT_EXPECT_EQ(test, hibernation_available(), hibernation_generic_available());
+}
+
+static void hibernate_test_second_check_refused(struct kunit *test)
+{
+	hibernate_test_drop_check(test);
+
+	hibernate_test_blocked = true;
+	hibernation_set_platform_check(hibernate_test_platform_blocked, "first");
+	kunit_warning_suppress(test) {
+		hibernation_set_platform_check(hibernate_test_other_check, "second");
+	}
+	KUNIT_EXPECT_TRUE(test, hibernation_platform_blocked());
+	KUNIT_EXPECT_STREQ(test, hibernation_platform_blocked_reason, "first");
+}
+
 static struct kunit_case hibernate_test_cases[] = {
+	KUNIT_CASE(hibernate_test_no_platform_check),
+	KUNIT_CASE(hibernate_test_platform_check_lifts),
+	KUNIT_CASE(hibernate_test_second_check_refused),
 	KUNIT_CASE(hibernate_test_aborted_prepare_clears_restored),
 	KUNIT_CASE(hibernate_test_post_hibernate_abort_clears_restored),
 	KUNIT_CASE(hibernate_test_restore_prepare_clears_restored),
+	KUNIT_CASE(hibernate_test_loading_follows_the_last_answer),
 	KUNIT_CASE(hibernate_test_suspend_prepare_clears_restored),
 	{}
 };

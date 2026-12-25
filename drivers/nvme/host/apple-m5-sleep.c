@@ -1,11 +1,54 @@
-/* SPDX-License-Identifier: GPL-2.0 */
-/* T6050's ANS2 sleep provider: the sleep makes ANS's final stop. Included after the common ANS
- * owner helpers. No raw PMGR, PCIe or physical-address writes.
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * T6050's ANS2 sleep provider: the sleep makes ANS's final stop. No raw PMGR, PCIe or
+ * physical-address writes.
  */
-#ifndef _APPLE_NVME_M5_SLEEP_H_
-#define _APPLE_NVME_M5_SLEEP_H_
 
-static void apple_nvme_m5_fail_locked(struct apple_nvme *anv, int error)
+#include <linux/blk-mq.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/hrtimer.h>
+#include <linux/io.h>
+#include <linux/ioport.h>
+#include <linux/iopoll.h>
+#include <linux/jiffies.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/part_stat.h>
+#include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
+#include <linux/soc/apple/rtkit.h>
+#include <linux/soc/apple/sart.h>
+#include <linux/soc/apple/sleep-ans.h>
+#include <linux/soc/apple/sleep.h>
+#include <linux/srcu.h>
+#include <linux/suspend.h>
+
+#include "nvme.h"
+#include "apple-internal.h"
+
+/* T6050's ANS2 in a system sleep: the namespace flushed, the controller's shutdown, the bounds. */
+const struct apple_nvme_m5_policy apple_nvme_t6050_sleep_policy = {
+	.flush_nsid = 1,
+	.shn = NVME_CC_SHN_MASK,
+	.drain_ms = 1000,
+	.flush_ms = 10000,
+	/*
+	 * As long as macOS waits for it, from its device suspend: the controller saves its
+	 * context first, which can take seconds (1.7 s in one macOS sleep). Capped well
+	 * inside T6050's 120 s WD2 sleep watchdog (WDT_SUSPEND_SECS) with rollback margin.
+	 */
+	.shn_ms = 35000,
+	.shn_max_ms = 60000,
+	.wd2_margin_ms = 20000,
+	.rebuild_ms = 10000,
+};
+
+void apple_nvme_m5_fail_locked(struct apple_nvme *anv, int error)
 {
 	lockdep_assert_held(&anv->disable_lock);
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_FAILED);
@@ -133,7 +176,7 @@ static int apple_nvme_m5_pre_shn_check(struct apple_nvme *anv)
  * quiesced and disabled since .suspend. This refusal, and every later one, comes back
  * through the controller reset that apple_nvme_m5_resume() runs for PREPARED.
  */
-static int apple_nvme_m5_suspend_late(struct apple_nvme *anv)
+int apple_nvme_m5_suspend_late(struct apple_nvme *anv)
 {
 	const struct apple_nvme_m5_policy *p = anv->hw->m5_sleep;
 	u64 desired_ms = clamp_t(u64,
@@ -276,7 +319,7 @@ static int apple_nvme_m5_resources(struct apple_nvme *anv)
 	if (!anv->hw->has_separate_nvmmu || !anv->lsq_in_nvmmu ||
 	    !anv->hw->needs_ioq_registers || anv->hw->max_queue_depth != 64 ||
 	    anv->hw->cold_reset || !anv->sart ||
-	    !(anv->ctrl.quirks & NVME_QUIRK_BROKEN_FUA))
+	    !(anv->ctrl.quirks & NVME_QUIRK_NO_FUA))
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(required); i++) {
 		struct resource *r = platform_get_resource_byname(pdev,
@@ -565,7 +608,7 @@ static enum rq_end_io_ret apple_nvme_m5_flush_done(struct request *rq,
 	return RQ_END_IO_FREE;
 }
 
-static int apple_nvme_m5_prepare(struct apple_nvme *anv)
+int apple_nvme_m5_prepare(struct apple_nvme *anv)
 {
 	const struct apple_nvme_m5_policy *p = anv->hw->m5_sleep;
 	struct request *flush;
@@ -694,7 +737,7 @@ undo:
 	}
 }
 
-static int apple_nvme_m5_resume_early(struct apple_nvme *anv)
+int apple_nvme_m5_resume_early(struct apple_nvme *anv)
 {
 	int ret;
 
@@ -734,7 +777,7 @@ failed:
 	return ret;
 }
 
-static int apple_nvme_m5_resume(struct apple_nvme *anv)
+int apple_nvme_m5_resume(struct apple_nvme *anv)
 {
 	int ret;
 
@@ -760,4 +803,3 @@ failed:
 	mutex_unlock(&anv->disable_lock);
 	return ret;
 }
-#endif
