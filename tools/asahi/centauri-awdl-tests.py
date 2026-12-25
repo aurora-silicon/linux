@@ -76,7 +76,10 @@ typedef uint32_t __le32;
 #define CEN_AWDL_OTA_TLV_IE_CONTAINER 0x11U
 #define CEN_AWDL_VHT_IE_MAX 16U
 #define CEN_AWDL_TLV_VHT_IE 0x00bfU
+#define WLAN_EID_HT_CAPABILITY 45
 #define WLAN_EID_VHT_CAPABILITY 191
+#define IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK 0x0000000C
+#define IEEE80211_VHT_MCS_NOT_SUPPORTED 3
 #define CEN_AWDL_SVC_TLVS_MAX 220U
 #define BIT(n) (1U << (n))
 #undef static_assert
@@ -190,11 +193,7 @@ struct cen_awdl_chanseq {
 	__le16 reserved;
 } __packed;
 
-struct cen_awdl_peer_add_req {
-	u8 mac[ETH_ALEN];
-	struct cen_awdl_chanseq chanseq;
-	u8 flags[26];
-} __packed;
+@PEER_ADD_REQ@
 
 struct cen_awdl_tx_clientdata {
 	u8 version;
@@ -289,7 +288,7 @@ int main(void)
 	assert(sizeof(struct cen_awdl_election_params) == 20);
 	assert(sizeof(struct cen_awdl_mif_sync_params) == 20);
 	assert(sizeof(struct cen_awdl_chanseq) == 40);
-	assert(sizeof(struct cen_awdl_peer_add_req) == 72);
+	assert(sizeof(struct cen_awdl_peer_add_req) == 90);
 	assert(sizeof(struct cen_awdl_tx_clientdata) == 10);
 
 	/* 2. RX footer interface ID demux (bits 10:8). */
@@ -623,9 +622,25 @@ int main(void)
 	assert(get_unaligned_le16(close_msg + 2) == 26);
 
 	/* 7. Peer cache add payload. */
-	cen_awdl_build_peer_add(&peer_req, peer_mac, &awdl.chanseq);
+	static const u8 peer_ht_tlv[9] = {
+		0x00, 0x00, 0x6f, 0x00, 0x1f, 0xff, 0xff, 0x00, 0x00,
+	};
+	static const u8 peer_vht_tlv[14] = {
+		0xbf, 0x0c, 0x32, 0x00, 0x80, 0x03, 0xfa, 0xff, 0x00, 0x00,
+		0xfa, 0xff, 0x00, 0x00,
+	};
+	/* Capabilities not known yet: the base request with a zero HT element. */
+	assert(cen_awdl_build_peer_add(&peer_req, peer_mac, &awdl.chanseq,
+				       NULL, NULL) == 72);
 	assert(memcmp(peer_req.mac, peer_mac, ETH_ALEN) == 0);
-	assert(peer_req.chanseq.count_minus_1 == 15);
+	assert(memcmp(peer_req.chanseq, &awdl.chanseq, 38) == 0);
+	assert(peer_req.chanseq[0] == 15);
+	for (size_t i = 44; i < sizeof(peer_req); i++)
+		assert(((const u8 *)&peer_req)[i] == 0);
+	/* A VHT element alone is not sent: a VHT peer has HT capabilities too. */
+	assert(cen_awdl_build_peer_add(&peer_req, peer_mac, &awdl.chanseq,
+				       NULL, peer_vht_tlv) == 72);
+	assert(peer_req.vht_hdr.tag == 0);
 
 	/* 8. Received AWDL Action Frame (PSF/MIF) parser and election comparison. */
 	u8 af[256];
@@ -732,10 +747,103 @@ int main(void)
 	assert(le16_to_cpu(pinfo.chanseq.channels[0]) == (149 | 0x80 << 8));
 	assert(le16_to_cpu(pinfo.chanseq.channels[3]) == 0);
 	assert(le16_to_cpu(pinfo.chanseq.channels[8]) == (6 | 0x51 << 8));
+	assert(!pinfo.has_ht && !pinfo.has_vht);
 	assert(pinfo.has_election);
 	assert(pinfo.distance_from_top == 2);
 	assert(pinfo.top_master_metric == 521 && pinfo.self_metric == 300);
 	assert(memcmp(pinfo.top_master, peer_mac, ETH_ALEN) == 0);
+
+	/*
+	 * 8c. The capabilities peers put in every sync and master indication
+	 * frame, and the request they end up in.
+	 */
+	{
+		size_t cap_len = cen_awdl_append_ota_tlv(af, sizeof(af), af_len,
+							 CEN_AWDL_OTA_TLV_HT_CAPS,
+							 peer_ht_tlv,
+							 sizeof(peer_ht_tlv));
+		/* another element in front of the VHT one */
+		u8 ies[3 + sizeof(peer_vht_tlv)] = { 0x7f, 0x01, 0x00 };
+		const u8 *raw = (const u8 *)&peer_req;
+		size_t len;
+
+		memcpy(ies + 3, peer_vht_tlv, sizeof(peer_vht_tlv));
+		cap_len = cen_awdl_append_ota_tlv(af, sizeof(af), cap_len,
+						  CEN_AWDL_OTA_TLV_IE_CONTAINER,
+						  ies, sizeof(ies));
+		assert(cen_awdl_parse_action_frame(af, cap_len, &pinfo));
+		assert(pinfo.has_ht && pinfo.has_vht);
+		assert(memcmp(pinfo.ht, peer_ht_tlv + 2, 7) == 0);
+		for (size_t i = 7; i < sizeof(pinfo.ht); i++)
+			assert(pinfo.ht[i] == 0);
+		assert(memcmp(pinfo.vht, peer_vht_tlv, 14) == 0);
+
+		len = cen_awdl_build_peer_add(&peer_req, peer_mac, &pinfo.chanseq,
+					      pinfo.ht, pinfo.vht);
+		assert(len == 90);
+		assert(raw[44] == 0x2d && raw[45] == 26);
+		assert(memcmp(raw + 46, peer_ht_tlv + 2, 7) == 0);
+		assert(raw[53] == 0 && raw[71] == 0);
+		assert(get_unaligned_le16(raw + 72) == 0xff11);
+		assert(get_unaligned_le16(raw + 74) == 14);
+		assert(memcmp(raw + 76, peer_vht_tlv, 14) == 0);
+		/* An HT-only peer: no VHT TLV. */
+		assert(cen_awdl_build_peer_add(&peer_req, peer_mac,
+					       &pinfo.chanseq, pinfo.ht,
+					       NULL) == 72);
+		assert(raw[44] == 0x2d && raw[72] == 0);
+
+		/* Cut short, and elements that run past their TLV. */
+		static const u8 ht_cut[5] = { 0x00, 0x00, 0x6f, 0x00, 0x1f };
+		u8 vht_bad[14];
+
+		memcpy(vht_bad, peer_vht_tlv, sizeof(vht_bad));
+		vht_bad[1] = 0x0d;
+		cap_len = cen_awdl_append_ota_tlv(af, sizeof(af), af_len,
+						  CEN_AWDL_OTA_TLV_HT_CAPS,
+						  ht_cut, sizeof(ht_cut));
+		cap_len = cen_awdl_append_ota_tlv(af, sizeof(af), cap_len,
+						  CEN_AWDL_OTA_TLV_IE_CONTAINER,
+						  vht_bad, sizeof(vht_bad));
+		assert(cen_awdl_parse_action_frame(af, cap_len, &pinfo));
+		assert(!pinfo.has_ht && !pinfo.has_vht);
+		/*
+		 * Fields the firmware is not to get: no rates for one stream,
+		 * and the reserved channel width.
+		 */
+		static const u8 ht_none[7] = { 0x00, 0x00, 0x6f, 0x00, 0x1f, 0x00, 0xff };
+
+		cap_len = cen_awdl_append_ota_tlv(af, sizeof(af), af_len,
+						  CEN_AWDL_OTA_TLV_HT_CAPS,
+						  ht_none, sizeof(ht_none));
+		cap_len = cen_awdl_append_ota_tlv(af, sizeof(af), cap_len,
+						  CEN_AWDL_OTA_TLV_IE_CONTAINER,
+						  peer_vht_tlv, sizeof(peer_vht_tlv));
+		assert(cen_awdl_parse_action_frame(af, cap_len, &pinfo));
+		assert(!pinfo.has_ht && pinfo.has_vht);
+		for (size_t i = 0; i < 3; i++) {
+			memcpy(vht_bad, peer_vht_tlv, sizeof(vht_bad));
+			vht_bad[(const u8[]){ 2, 6, 10 }[i]] |= i ? 0x03 : 0x0c;
+			cap_len = cen_awdl_append_ota_tlv(af, sizeof(af), af_len,
+							  CEN_AWDL_OTA_TLV_HT_CAPS,
+							  peer_ht_tlv,
+							  sizeof(peer_ht_tlv));
+			cap_len = cen_awdl_append_ota_tlv(af, sizeof(af), cap_len,
+							  CEN_AWDL_OTA_TLV_IE_CONTAINER,
+							  vht_bad, sizeof(vht_bad));
+			assert(cen_awdl_parse_action_frame(af, cap_len, &pinfo));
+			assert(pinfo.has_ht && !pinfo.has_vht);
+		}
+		/* A longer HT field than the element has is cut to it. */
+		u8 ht_long[2 + 30];
+
+		memset(ht_long, 0x11, sizeof(ht_long));
+		cap_len = cen_awdl_append_ota_tlv(af, sizeof(af), af_len,
+						  CEN_AWDL_OTA_TLV_HT_CAPS,
+						  ht_long, sizeof(ht_long));
+		assert(cen_awdl_parse_action_frame(af, cap_len, &pinfo));
+		assert(pinfo.has_ht && pinfo.ht[25] == 0x11 && !pinfo.has_vht);
+	}
 
 	/*
 	 * 9. Radiotap walk: two presence words, TSFT, flags, channel, signal,
@@ -911,27 +1019,31 @@ int main(void)
 		unsigned int k;
 
 		memset(recent, 0, sizeof(recent));
-		assert(!cen_awdl_peer_added_lately(recent, a, t0));
-		assert(cen_awdl_peer_added_lately(recent, a, t0 + 1));
-		assert(!cen_awdl_peer_added_lately(recent, b, t0 + 2));
+		assert(!cen_awdl_peer_added_lately(recent, a, 0, t0));
+		assert(cen_awdl_peer_added_lately(recent, a, 0, t0 + 1));
+		assert(!cen_awdl_peer_added_lately(recent, b, 0, t0 + 2));
 		/* 4 s later the counter has wrapped, a is still held */
-		assert(cen_awdl_peer_added_lately(recent, a, t0 + 4 * HZ));
-		assert(!cen_awdl_peer_added_lately(recent, a,
+		assert(cen_awdl_peer_added_lately(recent, a, 0, t0 + 4 * HZ));
+		assert(!cen_awdl_peer_added_lately(recent, a, 0,
 						   t0 + CEN_AWDL_PEER_RETRY));
-		assert(cen_awdl_peer_added_lately(recent, a,
+		assert(cen_awdl_peer_added_lately(recent, a, 0,
 						  t0 + CEN_AWDL_PEER_RETRY + 1));
+		/* Capabilities heard since are news; fewer of them are not */
+		assert(!cen_awdl_peer_added_lately(recent, b, 2, t0 + 3));
+		assert(cen_awdl_peer_added_lately(recent, b, 2, t0 + 4));
+		assert(cen_awdl_peer_added_lately(recent, b, 0, t0 + 5));
 		/* A full table gives the oldest entry to a new peer */
 		memset(recent, 0, sizeof(recent));
 		for (k = 0; k <= CEN_AWDL_RECENT_PEERS; k++) {
 			m[5] = k;
-			assert(!cen_awdl_peer_added_lately(recent, m, t0 + k));
+			assert(!cen_awdl_peer_added_lately(recent, m, 0, t0 + k));
 		}
 		m[5] = 1;
-		assert(cen_awdl_peer_added_lately(recent, m, t0 + 20));
+		assert(cen_awdl_peer_added_lately(recent, m, 0, t0 + 20));
 		m[5] = CEN_AWDL_RECENT_PEERS;
-		assert(cen_awdl_peer_added_lately(recent, m, t0 + 21));
+		assert(cen_awdl_peer_added_lately(recent, m, 0, t0 + 21));
 		m[5] = 0;
-		assert(!cen_awdl_peer_added_lately(recent, m, t0 + 22));
+		assert(!cen_awdl_peer_added_lately(recent, m, 0, t0 + 22));
 	}
 
 	{
@@ -1058,6 +1170,9 @@ def main():
             extract_fn(c_src, "cen_awdl_build_tx_clientdata"),
             extract_fn(c_src, "cen_awdl_chanseq_entry_valid"),
             extract_fn(c_src, "cen_awdl_parse_peer_chanseq"),
+            extract_fn(c_src, "cen_awdl_parse_peer_ht"),
+            extract_fn(c_src, "cen_awdl_vht_valid"),
+            extract_fn(c_src, "cen_awdl_parse_peer_vht"),
             extract_fn(c_src, "cen_awdl_parse_action_frame"),
             extract_fn(c_src, "cen_awdl_peer_wins_election"),
             re.search(r"^static const u8 cen_awdl_rtap_fields\[\]\[2\] = \{.*?^\};", c_src, re.S | re.M).group(0),
@@ -1082,8 +1197,13 @@ def main():
     if not m:
         raise RuntimeError("struct cen_awdl_election_params not found")
     prelude = PRELUDE.replace("@ELECTION_PARAMS@", m.group(0))
+    m = re.search(r"^struct cen_awdl_peer_add_req \{.*?\} __packed;", hdr_src, re.S | re.M)
+    if not m:
+        raise RuntimeError("struct cen_awdl_peer_add_req not found")
+    prelude = prelude.replace("@PEER_ADD_REQ@", m.group(0))
     defines = re.findall(r"^#define CEN_AWDL_(?:SYNC_ROLE|XEL|AW_EXT)_\w+.*$", hdr_src, re.M)
     defines += re.findall(r"^#define CEN_AWDL_(?:RECENT_PEERS|PEER_RETRY|DATA_PEERS|PEER_IDLE)\b.*$", hdr_src, re.M)
+    defines += re.findall(r"^#define CEN_AWDL_(?:PEER_HT_LEN|PEER_VHT_LEN|PEER_ADD_BASE_LEN|TLV_PEER_VHT)\b.*$", hdr_src, re.M)
     defines += re.findall(r"^#define CEN_AWDL_(?:RTAP_MAX|RX_HDR_LEN|EL_TX_LEN|XEL_TX_LEN|CS_TX_LEN|SYNC_HDR_LEN|SYNC_REF_LEN)\b.*$", c_src, re.M)
     structs = []
     for name in ("cen_awdl_rx_peer_info", "cen_awdl_rtap_info", "cen_awdl_parent",
@@ -1109,6 +1229,30 @@ def main():
                 "\tif (!ent)\n\t\treturn true;\t/* an idle slot */\n",
                 "",
                 "pinfo.has_chanseq",
+            ),
+            (
+                "peer-ht-element-id",
+                "\treq->ht_eid = WLAN_EID_HT_CAPABILITY;\n",
+                "",
+                "raw[44] == 0x2d",
+            ),
+            (
+                "peer-ht-reserved-bytes-kept",
+                "\tmemcpy(info->ht, val + 2,\n",
+                "\tmemcpy(info->ht, val,\n",
+                "memcmp(pinfo.ht, peer_ht_tlv + 2, 7) == 0",
+            ),
+            (
+                "peer-vht-first-element-only",
+                "\t\tpos += 2 + val[pos + 1];\n\t}\n",
+                "\t\tbreak;\n\t}\n",
+                "pinfo.has_ht && pinfo.has_vht",
+            ),
+            (
+                "peer-vht-tlv-missing",
+                "\treq->vht_hdr.tag = cpu_to_le16(CEN_AWDL_TLV_PEER_VHT);\n",
+                "",
+                "get_unaligned_le16(raw + 72) == 0xff11",
             ),
             (
                 "wrong-rx-ifid-shift",
@@ -1304,15 +1448,33 @@ def main():
             ),
             (
                 "peer-hold-ignores-time",
-                "\t\t\tif (time_before(now, r->added + CEN_AWDL_PEER_RETRY))\n\t\t\t\treturn true;\n",
-                "\t\t\treturn true;\n",
-                "cen_awdl_peer_added_lately(recent, a,",
+                "\t\t\tif (caps <= r->caps &&\n\t\t\t    time_before(now, r->added + CEN_AWDL_PEER_RETRY))\n\t\t\t\treturn true;\n",
+                "\t\t\tif (caps <= r->caps)\n\t\t\t\treturn true;\n",
+                "cen_awdl_peer_added_lately(recent, a, 0,",
+            ),
+            (
+                "peer-hold-ignores-new-caps",
+                "\t\t\tif (caps <= r->caps &&\n\t\t\t    time_before(",
+                "\t\t\tif (true &&\n\t\t\t    time_before(",
+                "cen_awdl_peer_added_lately(recent, b, 2, t0 + 3)",
+            ),
+            (
+                "peer-ht-no-rates-taken",
+                "\tif (tlen < 6 || !val[5])\n",
+                "\tif (tlen < 6)\n",
+                "!pinfo.has_ht && pinfo.has_vht",
+            ),
+            (
+                "peer-vht-reserved-width-taken",
+                "\treturn (get_unaligned_le32(vht + 2) &\n\t\tIEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK) !=\n\t\t\tIEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK &&\n\t       ",
+                "\treturn ",
+                "pinfo.has_ht && !pinfo.has_vht",
             ),
             (
                 "peer-hold-evicts-newest",
                 "\t\tif (time_before(r->added, slot->added))\n",
                 "\t\tif (time_before(slot->added, r->added))\n",
-                "cen_awdl_peer_added_lately(recent, m,",
+                "cen_awdl_peer_added_lately(recent, m, 0,",
             ),
             (
                 "idle-peer-due-every-poll",
