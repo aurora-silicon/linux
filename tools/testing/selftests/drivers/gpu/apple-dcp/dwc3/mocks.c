@@ -226,12 +226,12 @@ static void core_clear32(struct apple_atcphy *p, u32 o, u32 v)
 	})
 #define readl_poll_timeout_atomic readl_poll_timeout
 /* These dependencies are outside the cross-layer test; no DP ownership is seeded. */
-static int j700_dp_stop(struct apple_atcphy *p)
+static int atcphy_j700_dp_stop(struct apple_atcphy *p)
 {
 	assert(!p->dp_owned_pmas);
 	return 0;
 }
-static int j700_dp_idle_pending(struct apple_atcphy *p)
+static int atcphy_j700_dp_idle_pending(struct apple_atcphy *p)
 {
 	(void)p;
 	return 0;
