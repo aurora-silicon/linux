@@ -5047,14 +5047,26 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
 		return LRU_GEN_ANON;
 	/*
 	 * Compare the sum of all tiers of anon with that of file to determine
-	 * which type to scan.
+	 * which type to scan. When swappiness > MAX_SWAPPINESS / 2, make anon
+	 * the process variable so cold start (fewer than MIN_LRU_BATCH
+	 * refaults) scans anon first instead of evicting clean file cache
+	 * before anon has been tried.
 	 */
+	if (swappiness > MAX_SWAPPINESS / 2) {
+		read_ctrl_pos(lruvec, LRU_GEN_FILE, LRU_TIER_MIN, LRU_TIER_MAX,
+			      MAX_SWAPPINESS - swappiness, &sp);
+		read_ctrl_pos(lruvec, LRU_GEN_ANON, LRU_TIER_MIN, LRU_TIER_MAX,
+			      swappiness, &pv);
+
+		return positive_ctrl_err(&sp, &pv) ? LRU_GEN_ANON : LRU_GEN_FILE;
+	}
+
 	read_ctrl_pos(lruvec, LRU_GEN_ANON, LRU_TIER_MIN, LRU_TIER_MAX,
 		      swappiness, &sp);
 	read_ctrl_pos(lruvec, LRU_GEN_FILE, LRU_TIER_MIN, LRU_TIER_MAX,
 		      MAX_SWAPPINESS - swappiness, &pv);
 
-	return positive_ctrl_err(&sp, &pv);
+	return positive_ctrl_err(&sp, &pv) ? LRU_GEN_FILE : LRU_GEN_ANON;
 }
 
 static inline bool is_single_type_reclaim(int swappiness)
