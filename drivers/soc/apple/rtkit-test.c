@@ -1194,6 +1194,7 @@ static void rtk_test_crashlog_retained_reinit_then_crash(struct kunit *test)
 
 	mutex_init(&mbox.lifecycle_lock);
 	spin_lock_init(&mbox.rx_lock);
+	raw_spin_lock_init(&mbox.rx_hw_lock);
 	rtk->mbox = &mbox;
 
 	/* Initial boot allocates and replies with the crashlog buffer. */
@@ -1258,6 +1259,7 @@ static void rtk_test_crashlog_retained_cleared_on_iop_on(struct kunit *test)
 
 	mutex_init(&mbox.lifecycle_lock);
 	spin_lock_init(&mbox.rx_lock);
+	raw_spin_lock_init(&mbox.rx_hw_lock);
 	rtk->mbox = &mbox;
 
 	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
@@ -1955,6 +1957,39 @@ static void rtk_test_polled_echo_waits_for_room(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rtk->polled_echo_err, 0);
 }
 
+static void rtk_test_send_after_echo(struct rtk_test_ctx *ctx, u8 ep, u64 message)
+{
+	KUNIT_EXPECT_NE(ctx->test, ctx->tx_room, 0);
+	KUNIT_EXPECT_EQ(ctx->test, ctx->n_tx, 1U);
+	KUNIT_EXPECT_TRUE(ctx->test, kfifo_is_empty(&ctx->rtk->polled_echoes));
+}
+
+/* A request without a reply must still wait for room and outstanding echoes. */
+static void rtk_test_polled_send_waits_for_room(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 note = FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE, APPLE_RTKIT_IOREPORT_UNKNOWN1) | 9;
+	unsigned long flags;
+	int ret;
+
+	rtk_test_polled_setup(test, 0);
+	rtk_test_i2a(ctx, 1, APPLE_RTKIT_EP_IOREPORT, note);
+	ctx->tx_open_at = 4;
+	ctx->on_send = rtk_test_send_after_echo;
+
+	local_irq_save(flags);
+	apple_rtkit_polled_begin(rtk);
+	ret = apple_rtkit_polled_send(rtk, 0x20, 0x1234);
+	apple_rtkit_polled_end(rtk);
+	local_irq_restore(flags);
+
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	rtk_test_expect_tx(test, 0, APPLE_RTKIT_EP_IOREPORT, note);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, 0x20, 0x1234);
+}
+
 /*
  * Echoes queued across a full FIFO go in the order they were owed, including
  * one that arrives just as room opens, and then the acknowledged IOP IDLE.
@@ -2217,6 +2252,30 @@ static void rtk_test_quiesce_cancels_crashlog_late(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, ctx->mbox.rx);
 }
 
+/* A dark wake, then a sleep that failed early: the flag is clear, yet the power was lost. */
+static void rtk_test_slept_return_without_flag(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u32 *cpu_control = kunit_kzalloc(test, sizeof(*cpu_control), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, cpu_control);
+	mutex_init(&ctx->mbox.lifecycle_lock);
+	spin_lock_init(&ctx->mbox.rx_lock);
+	raw_spin_lock_init(&ctx->mbox.rx_hw_lock);
+	ctx->mbox.cookie = rtk;
+	ctx->mbox.removing = true;
+	rtk->mbox = &ctx->mbox;
+
+	pm_suspend_clear_flags();
+	/* Refused without touching the session. */
+	KUNIT_EXPECT_EQ(test, apple_rtkit_sleep_return(rtk, (void __iomem *)cpu_control),
+			-EAGAIN);
+	/* Goes on to the restart, which this mailbox on its way out refuses. */
+	KUNIT_EXPECT_EQ(test, apple_rtkit_slept_return(rtk, (void __iomem *)cpu_control),
+			-ENODEV);
+}
+
 struct rtk_test_sync_ack_hold_state {
 	struct completion started;
 	struct completion release;
@@ -2377,6 +2436,64 @@ static void rtk_test_readopt_balances_saved_jobs_on_cancel(struct kunit *test)
 	rtk_test_sync_ack_state = NULL;
 }
 
+/* An OSLOG counter a refused sleep took from the mailbox is echoed when the sleep hands it back. */
+static void rtk_test_late_disarm_echoes_oslog(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 counter = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x10;
+	struct apple_mbox_msg msg = { .msg0 = counter, .msg1 = APPLE_RTKIT_EP_OSLOG };
+	struct apple_rtkit_v27_scope *s = kzalloc_obj(*s);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	mutex_init(&ctx->mbox.lifecycle_lock);
+	ctx->mbox.dev = get_device(rtk->dev);
+	ctx->mbox.irq_recv_not_empty = -1;
+	rtk->mbox = &ctx->mbox;
+	rtk->oslog_echo = true;
+
+	/* As apple_rtkit_v27_arm() leaves it, with one message kept. */
+	mutex_lock(&ctx->mbox.lifecycle_lock);
+	s->rtk = rtk;
+	s->held = true;
+	INIT_KFIFO(s->deferred);
+	kfifo_put(&s->deferred, msg);
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_v27_disarm(s, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_OSLOG, counter);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, 0ULL);
+}
+
+/*
+ * The same for the saved scope, whose receive is live again as its work runs: a newer counter
+ * that is owed already keeps its place, and its own echo answers both.
+ */
+static void rtk_test_saved_work_echoes_oslog(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 counter = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x10;
+	struct apple_mbox_msg msg = { .msg0 = counter, .msg1 = APPLE_RTKIT_EP_OSLOG };
+
+	rtk->oslog_echo = true;
+	atomic_set(&rtk->v27_jobs, 2);
+
+	kfifo_put(&rtk->m5_saved.deferred, msg);
+	apple_rtkit_m5_saved_work(&rtk->m5_saved.work);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_OSLOG, counter);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, 0ULL);
+
+	rtk->oslog_owed = counter + 1;
+	kfifo_put(&rtk->m5_saved.deferred, msg);
+	apple_rtkit_m5_saved_work(&rtk->m5_saved.work);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, counter + 1);
+	rtk->oslog_owed = 0;
+	atomic_set(&rtk->v27_jobs, 0);
+}
+
 static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_hello_accepts_supported),
 	KUNIT_CASE(rtk_test_hello_rejects_unsupported),
@@ -2423,6 +2540,7 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_crashlog_no_mapping),
 	KUNIT_CASE(rtk_test_crashlog_header_valid),
 	KUNIT_CASE(rtk_test_quiesce_cancels_crashlog_late),
+	KUNIT_CASE(rtk_test_slept_return_without_flag),
 	KUNIT_CASE(rtk_test_ioreport_snapshot_ok),
 	KUNIT_CASE(rtk_test_ioreport_late_reply_rejected_until_drained),
 	KUNIT_CASE(rtk_test_ioreport_unsolicited_reply_and_send_error),
@@ -2430,6 +2548,7 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_ioreport_publish_serialized_with_lock),
 	KUNIT_CASE(rtk_test_ioreport_placed_buffer_published),
 	KUNIT_CASE(rtk_test_polled_echo_waits_for_room),
+	KUNIT_CASE(rtk_test_polled_send_waits_for_room),
 	KUNIT_CASE(rtk_test_polled_echo_fifo_order),
 	KUNIT_CASE(rtk_test_polled_echo_overflow),
 	KUNIT_CASE(rtk_test_polled_echo_tx_stuck),
@@ -2438,6 +2557,8 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_polled_end_hands_off),
 	KUNIT_CASE(rtk_test_hold_rx_flushes_sync_ack_without_sync_syslog_ack),
 	KUNIT_CASE(rtk_test_readopt_balances_saved_jobs_on_cancel),
+	KUNIT_CASE(rtk_test_late_disarm_echoes_oslog),
+	KUNIT_CASE(rtk_test_saved_work_echoes_oslog),
 	{}
 };
 

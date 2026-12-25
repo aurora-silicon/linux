@@ -1010,31 +1010,6 @@
 	};
 };
 
-/*
- * DisplayPort out through ATC2: die 0's dcpext0 route (crossbar index 0, typec-dptx-phys 2).
- * The board links the route to its connector.
- */
-&dcpext0 {
-	apple,connector-type = "USB-C";
-	apple,dptx-die = <0>;
-	apple,typec-dptx-phys = <2>;
-	apple,typec-mux-indices = <0>;
-	phys = <&atc2_phy 6>;
-	phy-names = "typec0";
-	mux-controls = <&atc2_xbar 0>;
-	mux-control-names = "typec0";
-
-	typec-routes {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		route@0 {
-			reg = <0>;
-			mode-switch;
-		};
-	};
-};
-
 / {
 	/*
 	 * The internal PCIe host (apcie). The boot loader powers and trains the links of the

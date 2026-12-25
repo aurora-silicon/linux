@@ -9,6 +9,7 @@
 #include <linux/cpu.h>
 #include <linux/cpu_cooling.h>
 #include <linux/cpufreq.h>
+#include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
 #include <linux/hwmon.h>
 #include <linux/hrtimer.h>
@@ -19,6 +20,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/percpu.h>
@@ -50,7 +52,7 @@
 #define APPLE_PMP_POWER_POLL_MS		500
 
 struct apple_pmp_cluster {
-	struct cpufreq_policy *policy;
+	struct cpufreq_policy *policy; /* NULL once cpufreq gave the cluster up */
 	struct thermal_cooling_device *cdev;
 	struct freq_qos_request guard;
 };
@@ -80,6 +82,7 @@ static struct {
 	int cached_error;
 	/* Gated-sensor hold state, CPU idle tracker, and zone-notify state. */
 	struct apple_pmp_gated_hold hold;
+	u64 first_by_ns; /* see apple_pmp_first_pending() */
 	struct apple_pmp_idle_tracker idle;
 	struct apple_pmp_zone_notify zone_notify;
 	bool fault_disabled;
@@ -95,6 +98,7 @@ static struct {
 	bool fast_timer_armed;
 	bool fast_poll;
 	bool owner; /* apple-soc-cpufreq's unmanaged cap is released */
+	bool cpuhp; /* apple_pmp_cpu_online() is installed */
 	bool critical_dumped;
 	bool ready;
 	bool sleep_paused;
@@ -424,11 +428,13 @@ static int apple_pmp_guard(unsigned int level)
 
 	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++) {
 		struct apple_pmp_cluster *c = &pmp_thermal.clusters[i];
-
-		unsigned int low = c->policy->cpuinfo.min_freq;
-		unsigned int high = c->policy->cpuinfo.max_freq;
 		unsigned int power_level = pmp_thermal.power.level[i];
-		unsigned int effective;
+		unsigned int low, high, effective;
+
+		if (!c->policy)
+			continue;
+		low = c->policy->cpuinfo.min_freq;
+		high = c->policy->cpuinfo.max_freq;
 
 		if (!pmp_thermal.power.last_ns || ktime_get_ns() -
 		    pmp_thermal.power.last_ns > APPLE_PMP_POWER_STALE_NS)
@@ -454,7 +460,7 @@ static DEFINE_PER_CPU(struct apple_pmp_cpu_sample, apple_pmp_cpu_samples);
 /*
  * Integrate per-CPU idle accounting over at least APPLE_PMP_IDLE_WINDOW_NS so
  * brief wakeups do not look like sustained load. Runs outside pmp_thermal.lock
- * on the serialized poll_work thread so cpus_read_lock() never nests with it.
+ * on the serialized poll_work thread so the CPU hotplug lock never nests in it.
  */
 static bool apple_pmp_cpus_idle(u64 now)
 {
@@ -464,8 +470,15 @@ static bool apple_pmp_cpus_idle(u64 now)
 	if (!apple_pmp_idle_window_due(&pmp_thermal.idle, now))
 		return pmp_thermal.idle.cpus_idle;
 
+	/*
+	 * Never wait for CPU hotplug: the sample and the critical check come
+	 * after this. Count the CPUs as busy meanwhile, and look again at the
+	 * next poll.
+	 */
+	if (!cpus_read_trylock())
+		return false;
+
 	apple_pmp_idle_begin(&acc, pmp_thermal.idle.window_ns != 0);
-	cpus_read_lock();
 	for_each_possible_cpu(cpu) {
 		u64 wall = 0, idle = 0;
 		bool online = cpu_online(cpu);
@@ -486,7 +499,7 @@ static int apple_pmp_sample(bool cpus_idle)
 	struct apple_pmp_snapshot snapshot;
 	struct apple_pmp_cooling *cooling = &pmp_thermal.cooling;
 	long value = 0;
-	bool was_confirmed, die_idle;
+	bool was_confirmed, die_idle, first_pending;
 	unsigned int old_level, level, i;
 	int old_reason, channel = -1, raw_ret, ret, guard_ret;
 	u64 dark_ns;
@@ -496,6 +509,8 @@ static int apple_pmp_sample(bool cpus_idle)
 	old_level = pmp_thermal.guard_level;
 	old_reason = cooling->reason;
 	raw_ret = apple_pmp_sample_all(&snapshot, &value);
+	first_pending = apple_pmp_first_pending(&pmp_thermal.first_by_ns, raw_ret,
+						snapshot.finished_ns);
 	die_idle = apple_pmp_die_idle(cpus_idle, pmp_thermal.power_error,
 				      pmp_thermal.rail_mw[2]);
 	dark_ns = pmp_thermal.hold.dark_ns;
@@ -566,8 +581,9 @@ static int apple_pmp_sample(bool cpus_idle)
 	pmp_thermal.cached_mc = value;
 	pmp_thermal.cached_error = ret ?: guard_ret;
 	if (ret) {
-		pr_warn_ratelimited("apple-pmp-thermal: sensor error %d; CPU minimum caps retained\n",
-				    ret);
+		if (!first_pending)
+			pr_warn_ratelimited("apple-pmp-thermal: sensor error %d; CPU minimum caps retained\n",
+					    ret);
 		return ret;
 	}
 	ret = guard_ret;
@@ -587,7 +603,9 @@ static int apple_pmp_sample(bool cpus_idle)
 static int apple_pmp_get_temp(struct thermal_zone_device *zone, int *temp)
 {
 	guard(mutex)(&pmp_thermal.lock);
+	/* No sample or no reading yet, or a stale one: the core asks again in 250 ms. */
 	if (!pmp_thermal.cooling.last_ns ||
+	    pmp_thermal.cooling.last_ns < pmp_thermal.first_by_ns ||
 	    ktime_get_ns() - pmp_thermal.cooling.last_ns > 500000000ULL)
 		return -EAGAIN;
 	if (pmp_thermal.cached_error) {
@@ -818,6 +836,69 @@ static int apple_pmp_check_bindings(struct thermal_trip *trip, void *data)
 	return 0;
 }
 
+/*
+ * cpufreq waits for the last reference to a policy before it frees it, so leave
+ * nothing on the policy. The CPU hotplug lock, which hotplug itself holds when
+ * cpufreq calls, keeps this apart from setup and cleanup.
+ */
+static void apple_pmp_drop_cluster(struct apple_pmp_cluster *c)
+{
+	struct thermal_cooling_device *cdev;
+	struct cpufreq_policy *policy;
+
+	lockdep_assert_cpus_held();
+	scoped_guard(mutex, &pmp_thermal.lock) {
+		cdev = c->cdev;
+		policy = c->policy;
+		c->cdev = NULL;
+		c->policy = NULL;
+		if (freq_qos_request_active(&c->guard))
+			freq_qos_remove_request(&c->guard);
+	}
+	/* The thermal core takes pmp_thermal.lock inside its own locks. */
+	cpufreq_cooling_unregister(cdev);
+	if (policy)
+		cpufreq_cpu_put(policy);
+}
+
+/*
+ * cpufreq gives a cluster up when it fails to come online. Let go of it, and go
+ * on sampling and protecting the other one.
+ */
+static int apple_pmp_policy_notify(struct notifier_block *nb, unsigned long event,
+				   void *data)
+{
+	struct cpufreq_policy *policy = data;
+	unsigned int i;
+
+	if (event != CPUFREQ_REMOVE_POLICY)
+		return NOTIFY_DONE;
+
+	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++) {
+		if (pmp_thermal.clusters[i].policy != policy)
+			continue;
+		apple_pmp_drop_cluster(&pmp_thermal.clusters[i]);
+		pr_err("apple-pmp-thermal: cpufreq gave up the cluster of CPU%u; its CPUs stay offline until cpufreq takes them, and then slow until this driver is bound again\n",
+		       policy->cpu);
+		return NOTIFY_OK;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block apple_pmp_policy_nb = {
+	.notifier_call = apple_pmp_policy_notify,
+};
+
+/*
+ * Without a policy nothing limits the speed of a cluster, so its CPUs must not
+ * run. cpufreq tries again whenever one of them is switched on, and holds a new
+ * policy at its unmanaged cap.
+ */
+static int apple_pmp_cpu_online(unsigned int cpu)
+{
+	return cpufreq_cpu_policy(cpu) ? 0 : -ENODEV;
+}
+
 /* Leaves every field reset, so a deferred setup can be attempted again. */
 static void apple_pmp_thermal_cleanup(void)
 {
@@ -826,9 +907,12 @@ static void apple_pmp_thermal_cleanup(void)
 	apple_pmp_gpu_publish(pmp_thermal.sensors, 0, 8, 0);
 	/* Restore the cpufreq cap before this policy's own guard goes away. */
 	if (pmp_thermal.owner) {
+		cpus_read_lock();
 		for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++)
-			apple_soc_cpufreq_set_thermal_owner(pmp_thermal.clusters[i].policy,
-							    false);
+			if (pmp_thermal.clusters[i].policy)
+				apple_soc_cpufreq_set_thermal_owner(pmp_thermal.clusters[i].policy,
+								    false);
+		cpus_read_unlock();
 		pmp_thermal.owner = false;
 	}
 	if (pmp_thermal.power_polling) {
@@ -853,17 +937,13 @@ static void apple_pmp_thermal_cleanup(void)
 		thermal_zone_device_unregister(pmp_thermal.zone);
 		pmp_thermal.zone = NULL;
 	}
-	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++) {
-		struct apple_pmp_cluster *c = &pmp_thermal.clusters[i];
-
-		cpufreq_cooling_unregister(c->cdev);
-		c->cdev = NULL;
-		if (freq_qos_request_active(&c->guard))
-			freq_qos_remove_request(&c->guard);
-		if (c->policy)
-			cpufreq_cpu_put(c->policy);
-		c->policy = NULL;
-	}
+	cpus_read_lock();
+	if (pmp_thermal.cpuhp)
+		cpuhp_remove_state_nocalls_cpuslocked(CPUHP_AP_ONLINE_DYN_END);
+	pmp_thermal.cpuhp = false;
+	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++)
+		apple_pmp_drop_cluster(&pmp_thermal.clusters[i]);
+	cpus_read_unlock();
 
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
 	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
@@ -1049,9 +1129,13 @@ static int apple_pmp_thermal_setup(void)
 	unsigned int i;
 	int ret;
 
+	/* cpufreq cannot give a cluster up while this takes it over. */
+	cpus_read_lock();
 	ret = apple_pmp_discover_clusters(policies);
-	if (ret)
+	if (ret) {
+		cpus_read_unlock();
 		return ret;
+	}
 	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++)
 		pmp_thermal.clusters[i].policy = policies[i];
 	if (apple_pmp_unbudgeted())
@@ -1098,6 +1182,16 @@ static int apple_pmp_thermal_setup(void)
 		ret = -ENOMEM;
 		goto fail;
 	}
+	/*
+	 * The last dynamic state always comes after the one cpufreq got, so its
+	 * callback sees whether cpufreq took the CPU.
+	 */
+	ret = cpuhp_setup_state_nocalls_cpuslocked(CPUHP_AP_ONLINE_DYN_END,
+						   "thermal/apple-pmp:online",
+						   apple_pmp_cpu_online, NULL);
+	if (ret)
+		goto fail;
+	pmp_thermal.cpuhp = true;
 	/* Both guards start at the minimum frequency: hand over the cpufreq cap
 	 * before publishing live polling so a handoff failure never races with
 	 * PM suspend/resume.
@@ -1122,8 +1216,10 @@ static int apple_pmp_thermal_setup(void)
 		"no power budget (fan cooled; rail faults still restrict)" :
 		"shared measured-rail power budget");
 	pmp_thermal.ready = true;
+	cpus_read_unlock();
 	return 0;
 fail:
+	cpus_read_unlock();
 	apple_pmp_thermal_cleanup();
 	return ret;
 }
@@ -1148,6 +1244,7 @@ static void apple_pmp_thermal_setup_work(struct work_struct *work)
 static int apple_pmp_thermal_probe(struct platform_device *pdev)
 {
 	const struct apple_pmp_sensor_data *sensors = dev_get_platdata(&pdev->dev);
+	int ret;
 
 	if (!sensors || !sensors->read || !sensors->dev)
 		return -EINVAL;
@@ -1160,6 +1257,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	pmp_thermal.cached_error = -EAGAIN;
 	pmp_thermal.power_error = -EAGAIN;
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
+	pmp_thermal.first_by_ns = 0;
 	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
 	apple_pmp_zone_notify_reset(&pmp_thermal.zone_notify);
 	WRITE_ONCE(pmp_thermal.fault_disabled, false);
@@ -1172,6 +1270,9 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&pmp_thermal.poll_work, apple_pmp_poll_work);
 	hrtimer_setup(&pmp_thermal.poll_timer, apple_pmp_poll_timer,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	ret = cpufreq_register_notifier(&apple_pmp_policy_nb, CPUFREQ_POLICY_NOTIFIER);
+	if (ret)
+		return ret;
 	device_enable_async_suspend(&pdev->dev);
 	schedule_delayed_work(&pmp_thermal.setup_work, 0);
 	return 0;
@@ -1248,6 +1349,8 @@ static void apple_pmp_thermal_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&pmp_thermal.setup_work);
 	guard(mutex)(&pmp_thermal.lifecycle_lock);
 	apple_pmp_thermal_cleanup();
+	/* Only now: cpufreq waits for the references that the cleanup drops. */
+	cpufreq_unregister_notifier(&apple_pmp_policy_nb, CPUFREQ_POLICY_NOTIFIER);
 }
 
 /*

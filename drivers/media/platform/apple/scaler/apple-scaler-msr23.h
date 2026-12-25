@@ -11,6 +11,7 @@
 #define _APPLE_SCALER_MSR23_H_
 
 #include <linux/types.h>
+#include <linux/v4l2-controls.h>
 #include <linux/videodev2.h>
 
 /* The image: every block of a job lives in it. */
@@ -62,6 +63,9 @@ struct msr23_block {
 #define MSR23_NBLOCKS		10
 extern const struct msr23_block msr23_blocks[MSR23_NBLOCKS];
 
+/* AV1 gaussian_sequence (AV1 specification, section 7.18.3.3) */
+extern const s16 msr23_av1_gaussian_seq[2048];
+
 /**
  * struct msr23_pic - one side of a job
  * @fourcc: V4L2 pixel format
@@ -88,6 +92,9 @@ struct msr23_pic {
  * @vflip: mirror the result top to bottom, after the rotation
  * @enc: Y'CbCr encoding of the Y'CbCr side (both sides: the same)
  * @full: that side is full range
+ * @film_grain_en: @film_grain was set (a stateless AV1 decode feeds it)
+ * @film_grain: AV1 film grain parameters of the source frame, synthesised
+ *	and added by block 4 when V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN is set
  *
  * The rectangles are in pixels, with even origins and sizes.
  */
@@ -98,6 +105,8 @@ struct msr23_job {
 	bool hflip, vflip;
 	enum v4l2_ycbcr_encoding enc;
 	bool full;
+	bool film_grain_en;
+	struct v4l2_ctrl_av1_film_grain film_grain;
 };
 
 /**
@@ -114,8 +123,68 @@ struct msr23_built {
 	u32 dst_off[2];
 };
 
+/* AV1 7.18.3.3: film grain template dimensions and synthesis block sizes. */
+#define MSR23_FG_TPL_DIM	64
+#define MSR23_FG_TPL_WORDS	(MSR23_FG_TPL_DIM * MSR23_FG_TPL_DIM / 2)
+#define MSR23_FG_LUT_WORDS	(256 / 4)
+#define AV1_GRAIN_Y_H		73
+#define AV1_GRAIN_Y_W		82
+#define AV1_GRAIN_C_H		38	/* 4:2:0 */
+#define AV1_GRAIN_C_W		44
+
+/* Reusable scratchpad for AV1 film grain template synthesis. */
+struct msr23_fg_scratch {
+	s16 y[AV1_GRAIN_Y_H][AV1_GRAIN_Y_W];
+	s16 cb[AV1_GRAIN_C_H][AV1_GRAIN_C_W];
+	s16 cr[AV1_GRAIN_C_H][AV1_GRAIN_C_W];
+};
+
+/* Parameters determining the three 256-entry AV1 scaling LUTs. */
+struct msr23_fg_lut_key {
+	u8 bd;
+	u8 c_from_y;
+	u8 num_y_points;
+	u8 num_cb_points;
+	u8 num_cr_points;
+	u8 point_y_value[V4L2_AV1_MAX_NUM_Y_POINTS];
+	u8 point_y_scaling[V4L2_AV1_MAX_NUM_Y_POINTS];
+	u8 point_cb_value[V4L2_AV1_MAX_NUM_CB_POINTS];
+	u8 point_cb_scaling[V4L2_AV1_MAX_NUM_CB_POINTS];
+	u8 point_cr_value[V4L2_AV1_MAX_NUM_CR_POINTS];
+	u8 point_cr_scaling[V4L2_AV1_MAX_NUM_CR_POINTS];
+};
+
+/* Parameters determining the three 64x64 AV1 grain templates. */
+struct msr23_fg_tpl_key {
+	u16 grain_seed;
+	u8 bd;
+	u8 y_en;
+	u8 cb_en;
+	u8 cr_en;
+	u8 grain_scale_shift;
+	u8 ar_coeff_lag;
+	u8 ar_coeff_shift_minus_6;
+	u8 ar_coeffs_y_plus_128[V4L2_AV1_AR_COEFFS_SIZE];
+	u8 ar_coeffs_cb_plus_128[V4L2_AV1_AR_COEFFS_SIZE];
+	u8 ar_coeffs_cr_plus_128[V4L2_AV1_AR_COEFFS_SIZE];
+};
+
+/* Per-context cache of packed AV1 film grain scaling LUTs and templates. */
+struct msr23_fg_cache {
+	bool lut_valid;
+	bool tpl_valid;
+	struct msr23_fg_lut_key lut_key;
+	struct msr23_fg_tpl_key tpl_key;
+	u32 lut[3][MSR23_FG_LUT_WORDS];
+	u32 tpl[3][MSR23_FG_TPL_WORDS];
+};
+
 bool msr23_format_ok(u32 fourcc);
+int msr23_check_film_grain(const struct v4l2_ctrl_av1_film_grain *fg);
 int msr23_check(const struct msr23_job *job);
 int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out);
+int msr23_build_cached(const struct msr23_job *job, u32 *img, struct msr23_built *out,
+		       struct msr23_fg_cache *fg_cache,
+		       struct msr23_fg_scratch *fg_scratch);
 
 #endif

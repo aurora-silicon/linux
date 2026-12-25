@@ -151,6 +151,8 @@ struct drm_atomic_commit { struct { void *dev; } *dev; };
 '''
     if 'struct apple_plane_layout {' in plane_header:
         prefix += block(plane_header, 'struct apple_plane_layout {') + ';\n'
+    if has_scaling and 'struct dcp_scale_viewport' in plane_header:
+        prefix += block(scale_header, 'struct dcp_scale_viewport {') + ';\n'
     prefix += block(plane_header, 'struct apple_plane_state {') + ';\n'
     prefix += block(plane_header, 'struct apple_plane {') + ';\n'
     # Older drivers made the capture indicator a plane of its own.
@@ -161,7 +163,7 @@ struct drm_atomic_commit { struct { void *dev; } *dev; };
 #define DRM_PLANE_TYPE_PRIMARY 1
 #define DRM_MODE_ROTATE_0 1
 struct platform_device { int unused; };
-struct apple_dcp { bool external_h17p; };
+struct apple_dcp { bool external_h17p; struct { bool single_full_frame; } hw; };
 struct apple_crtc { struct platform_device *dcp; };
 static struct platform_device host_dcp_pdev;
 static struct apple_dcp host_dcp_inst;
@@ -279,7 +281,11 @@ static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct 
         prefix += '#define DCP_SCALE_HOST 1\n#define HAS_HW_SCALING 1\n'
         # The indicator's inset is its own crtc_y (dcp_ind_geometry()); the cases use 12.
         prefix += '#define IND_INSET 12\n'
-        prefix += scale_header + '\n'
+        if 'struct dcp_scale_viewport' in plane_header:
+            prefix += scale_header.replace(
+                block(scale_header, 'struct dcp_scale_viewport {') + ';', '', 1) + '\n'
+        else:
+            prefix += scale_header + '\n'
         prefix += r'''
 static const struct drm_display_mode *dcp_crtc_phys_mode(const struct drm_crtc_state *cs) {
  return cs->adjusted_mode.hdisplay ? &cs->adjusted_mode : &cs->mode;
@@ -322,8 +328,20 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
     if 'apple_plane_scanout_fb(' in plane:
         prefix += 'static struct drm_framebuffer *apple_plane_scanout_fb(struct drm_plane_state *state) { return state->fb; }\n'
     if 'apple_cursor_update_rects(' in plane:
-        prefix += 'static bool apple_cursor_update_rects(struct apple_plane_state *as, const struct drm_display_mode *mode) { (void)as; (void)mode; return true; }\n'
+        prefix += 'static bool apple_cursor_update_rects(struct apple_plane_state *as, const struct drm_crtc_state *crtc_state) { (void)as; (void)crtc_state; return true; }\n'
     prefix += block(plane, 'static void apple_plane_atomic_update(') + '\n'
+    if 'bool apple_crtc_overlays_xrgb8888(' in plane:
+        prefix += r'''
+#define HAS_OVERLAY_XRGB 1
+#define DRM_PLANE_TYPE_OVERLAY 0
+#define DRM_PLANE_TYPE_CURSOR 2
+/* The planes on the CRTC, as the new CRTC state's plane mask gives them. */
+static struct drm_plane host_crtc_plane[2];
+static struct drm_plane_state host_crtc_plane_state[2];
+#define drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, crtc_state) \
+ for (int _i = 0; (void)(crtc_state), _i < 2 && (plane = &host_crtc_plane[_i], plane_state = &host_crtc_plane_state[_i], true); _i++)
+'''
+        prefix += block(plane, 'bool apple_crtc_overlays_xrgb8888(') + '\n'
     # A historical --ref must reproduce a layout failure on its own.
     if ref and 'dcp_is_external_h17p(target)' not in plane:
         prefix += '#define LEGACY_H17P_REF 1\n'
@@ -513,6 +531,31 @@ int main(int argc,char **argv) {
 #endif
   return 0;
  }
+ if(!strcmp(test,"overlay-xrgb")) {
+#ifdef HAS_OVERLAY_XRGB
+  static const struct { u32 format; bool blends_x; } formats[]={
+   {DRM_FORMAT_XRGB8888,true},{DRM_FORMAT_XBGR8888,true},{DRM_FORMAT_ARGB8888,false},
+   {DRM_FORMAT_ABGR8888,false},{DRM_FORMAT_XRGB2101010,false},{DRM_FORMAT_NV12,false}};
+  static const int types[]={DRM_PLANE_TYPE_OVERLAY,DRM_PLANE_TYPE_CURSOR};
+  struct drm_format_info primary={0},over={.format=DRM_FORMAT_ARGB8888};
+  struct drm_framebuffer primary_fb={.format=&primary},over_fb={.format=&over};
+  for(u32 f=0;f<sizeof(formats)/sizeof(*formats);f++) for(int t=0;t<2;t++) for(int shown=0;shown<4;shown++)
+  for(int first=0;first<2;first++) {
+   primary.format=formats[f].format;
+   /* The mask's order is not the blend order: the primary may come last. */
+   host_crtc_plane[first].type=DRM_PLANE_TYPE_PRIMARY;
+   host_crtc_plane_state[first]=(struct drm_plane_state){.visible=shown&1,.fb=&primary_fb};
+   host_crtc_plane[!first].type=types[t];
+   host_crtc_plane_state[!first]=(struct drm_plane_state){.visible=shown&2,.fb=&over_fb};
+   assert(apple_crtc_overlays_xrgb8888(&crtc_state)==
+          (formats[f].blends_x&&types[t]==DRM_PLANE_TYPE_OVERLAY&&shown==3));
+  }
+  puts("PASS overlay over a primary whose X byte would blend");
+#else
+  puts("SKIP historical reference without the overlay check");
+#endif
+  return 0;
+ }
  if(!strcmp(test,"h17p-external")) {
 #ifdef LEGACY_H17P_REF
   puts("SKIP historical reference without H17P external policy");
@@ -530,6 +573,14 @@ int main(int argc,char **argv) {
   assert(check()==0 && !last_can_position);
   plane.type=0; /* non-primary */
   assert(check()==0 && last_can_position);
+  /* Firmware 27 on the same pipe: marked by the hardware data instead. */
+  host_dcp_inst.external_h17p=false;
+  host_dcp_inst.hw.single_full_frame=true;
+  plane.type=DRM_PLANE_TYPE_PRIMARY;
+  assert(check()==0 && !last_can_position);
+  state.base.src=(struct drm_rect){0,0,2477<<16,1394<<16};
+  assert(check()==-ERANGE);
+  assert(last_min_scale==DRM_PLANE_NO_SCALING && last_max_scale==DRM_PLANE_NO_SCALING);
   puts("PASS H17P external scale bounds and primary positioning policy");
 #endif
   return 0;
@@ -711,7 +762,7 @@ CASES = ('matrix', 'format-advertisement', 'linear-only-framework', 'gem-short',
          'linear-short', 'p030-avd-128x64', 'p030-avd-4k', 'p030-avd-8k', 'p030-extent',
          'p030-no-element-geometry', 'p030-misaligned-plane', 'p030-misaligned-offset',
          'p030-misaligned-dma', 'p230-interchange', 'nonvisible-fractional',
-         'nonvisible-valid', 'invisible-disable', 'h17p-external', 'scale-bounds', 'scaled-plane')
+         'nonvisible-valid', 'invisible-disable', 'overlay-xrgb', 'h17p-external', 'scale-bounds', 'scaled-plane')
 MUTATIONS = {
     'callback-ignores-plane-modifiers': ('if (i == plane->modifier_count)', 'if (i == plane->modifier_count && false)'),
     'fractional-allowed': ('bits % block_pixels)', 'false)'),
@@ -729,7 +780,12 @@ MUTATIONS = {
     'p030-offset-align-removed': ('!IS_ALIGNED(offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-dma-align-removed': ('!IS_ALIGNED(first->dma_addr + fb->offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-pitch-as-stride': ('return planes[0].stride;', 'return fb->pitches[0];'),
-    'h17p-external-scale-allowed': ('if (target && dcp_is_external_h17p(target))', 'if (false)'),
+    'overlay-over-xbgr-allowed': ('state->fb->format->format == DRM_FORMAT_XBGR8888;', 'false;'),
+    'overlay-over-argb-refused': ('xrgb = state->fb->format->format == DRM_FORMAT_XRGB8888 ||', 'xrgb = true ||'),
+    'hidden-overlay-refused': ('if (!state->visible || !state->fb) continue;', 'if (!state->fb) continue;'),
+    'cursor-counted-as-overlay': ('else if (plane->type == DRM_PLANE_TYPE_OVERLAY)', 'else'),
+    'h17p-external-scale-allowed': ('if (target && (dcp_is_external_h17p(target) || target->hw.single_full_frame))', 'if (false)'),
+    'single-full-frame-ignored': (' || target->hw.single_full_frame', ''),
     'h17p-primary-position-allowed': ('plane->type != DRM_PLANE_TYPE_PRIMARY,', 'true,'),
     'inverted-scale-bounds': ('scaled ? 1 : FRAC_16_16(1, 4),\n\t\t\t\t\t\t  scaled ? INT_MAX : FRAC_16_16(2, 1),',
                               'scaled ? 1 : FRAC_16_16(1, 2),\n\t\t\t\t\t\t  scaled ? INT_MAX : FRAC_16_16(4, 1),'),

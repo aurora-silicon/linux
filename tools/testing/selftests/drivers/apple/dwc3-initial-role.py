@@ -105,7 +105,7 @@ struct dwc3 {
     u32 current_dr_role, gctl, dctl;
     unsigned num_usb2_ports, num_usb3_ports;
 };
-struct properties { bool xhci_run_in_s2idle; };
+struct properties { bool xhci_run_in_s2idle, usb3_hub_no_u1; };
 struct dwc3_probe_data {
     struct dwc3 *dwc;
     void *res;

@@ -34,21 +34,47 @@
 #define REPLY_SIZE (BUFFER_SIZE - 24)
 /* The band plan: 2.4 GHz 1-14, 5 GHz 36-64, 100-144 and 149-177, 6 GHz 1-233. */
 #define CEN_CHANNELS (14 + 28 + 59)
-#define DATA_TX_BUFFER 0xd00000
-#define DATA_RX_BUFFER 0xe00000
-#define DATA_TX_SLOTS 128
-#define DATA_TX_QUEUE_LIMIT 64
-#define DATA_TX_INFLIGHT_MAX 64
+/*
+ * The firmware holds received frames in these buffers while it waits for a
+ * missing one to restore their order. It needs a free buffer to receive that
+ * frame, so an exhausted pool stops reception until the reorder timeout. An
+ * EHT block ack window is 1024 MPDUs, each of which can carry several MSDUs in
+ * a buffer of their own: use the next ring size up, as the T6050 driver does.
+ */
+#define DATA_RX_BUFFER SZ_16M
+#define DATA_RX_SLOTS 2048
+/* Frames taken from the RX rings before wifi->lock is dropped once. */
+#define DATA_RX_BUDGET 256
+/*
+ * Frames copied out of the ring that rx_poll() has not taken yet: one ring's
+ * worth being delivered and one that arrived meanwhile. The buffers go back to
+ * the firmware as soon as they are copied, so the ring itself does not bound
+ * this queue when the stack falls behind.
+ */
+#define DATA_RX_QUEUE_LIMIT (2 * DATA_RX_SLOTS)
+#define DATA_TX_BUFFER (SZ_16M + SZ_8M)
+#define DATA_TX_SLOTS 2048
+/*
+ * Frames waiting for a ring slot, and frames the firmware holds until it
+ * reports them sent. Too few in flight leave the radio idle between bursts;
+ * more than keep it busy only add delay, because every flow shares this queue.
+ * The values are the T6050 driver's.
+ */
+#define DATA_TX_QUEUE_LIMIT 128
+#define DATA_TX_INFLIGHT_MAX 512
 #define DATA_TX_PACING_SHIFT 7
 
 #define CEN_CMD_GET_WAKE_REASON 39
 
 /* The firmware owns window +8 MiB through +13 MiB as scratch memory. */
 static_assert(DATA_TX_BUFFER >= CEN_ALPHA_SCRATCH_OFFSET + CEN_ALPHA_SCRATCH_SIZE);
-static_assert(DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE <= CEN_AWDL_TX_BUF_BASE);
+static_assert(DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE <= CEN_ALPHA_WINDOW_SIZE);
+static_assert(0x540000 + DATA_TX_SLOTS * 32 <= CEN_AWDL_TR_BASE);
 static_assert(CEN_AWDL_TX_BUF_BASE +
 	      CEN_AWDL_TOTAL_TX_RINGS * CEN_AWDL_TX_RING_BUF_SPAN <=
 	      DATA_RX_BUFFER);
+static_assert(DATA_RX_BUFFER + DATA_RX_SLOTS * 4096 <= DATA_TX_BUFFER);
+static_assert(DATA_RX_SLOTS * 32 <= RING_SPAN);
 static_assert(CEN_AWDL_TR_BASE + CEN_AWDL_TOTAL_TX_RINGS * CEN_AWDL_TR_STRIDE <= TX_BUFFER);
 
 static bool auto_rings = true;
@@ -538,19 +564,19 @@ static bool drain_rx_ring(struct centauri_wifi *wifi, u16 vec, u32 off,
 
 	head = index_read(wifi, 0, vec);
 	tail = index_read(wifi, 2, vec);
-	if (head >= 128 || tail >= 128) {
+	if (head >= DATA_RX_SLOTS || tail >= DATA_RX_SLOTS) {
 		wifi->data_rx_bad++;
 		return false;
 	}
 	dma_rmb();
-	while (tail != head && processed < 127) {
+	while (tail != head && processed < DATA_RX_BUDGET) {
 		u8 *completion = wifi->a.window + off + tail * 32;
 		u32 header = get_unaligned_le32(completion);
 		u32 info = get_unaligned_le32(completion + 4);
 		u32 status = get_unaligned_le32(completion + 8);
 		u16 cookie = info & 0xffff, length = info >> 16;
-		u16 next = (post + 1) % 128;
-		bool valid_cookie = cookie >= 1 && cookie <= 127;
+		u16 next = (post + 1) % DATA_RX_SLOTS;
+		bool valid_cookie = cookie >= 1 && cookie < DATA_RX_SLOTS;
 		u32 count = le32_to_cpu(wifi->rx_snapshot.count);
 		u8 *packet, *descriptor;
 		u32 buffer;
@@ -578,7 +604,7 @@ static bool drain_rx_ring(struct centauri_wifi *wifi, u16 vec, u32 off,
 				post = next;
 				reposted = true;
 			}
-			tail = (tail + 1) % 128;
+			tail = (tail + 1) % DATA_RX_SLOTS;
 			consumed = true;
 			processed++;
 			continue;
@@ -610,6 +636,13 @@ static bool drain_rx_ring(struct centauri_wifi *wifi, u16 vec, u32 off,
 				centauri_awdl_rx_frame(wifi->awdl,
 						       packet + offset,
 						       frame_length);
+			} else if (skb_queue_len_lockless(&wifi->rx_gro_queue) +
+				   skb_queue_len(frames) >= DATA_RX_QUEUE_LIMIT) {
+				/*
+				 * Drop the frame, not the buffer: the firmware
+				 * needs a free one to receive a missing frame.
+				 */
+				wifi->netdev->stats.rx_dropped++;
 			} else if (wifi->connected && netif_running(wifi->netdev)) {
 				struct sk_buff *skb =
 					netdev_alloc_skb_ip_align(wifi->netdev,
@@ -635,7 +668,7 @@ static bool drain_rx_ring(struct centauri_wifi *wifi, u16 vec, u32 off,
 		put_unaligned_le64(wifi->a.window_dma + buffer, descriptor + 4);
 		put_unaligned_le32(cookie, descriptor + 12);
 		wifi->data_rx_reposted++;
-		tail = (tail + 1) % 128;
+		tail = (tail + 1) % DATA_RX_SLOTS;
 		post = next;
 		consumed = true;
 		reposted = true;
@@ -713,7 +746,7 @@ static void drain_data_rx(struct centauri_wifi *wifi)
 	    !(wifi->data_probe_done & BIT(4)) || readl(wifi->a.bar + 8) != 2)
 		return;
 	post = index_read(wifi, 3, 12);
-	if (post >= 128) {
+	if (post >= DATA_RX_SLOTS) {
 		wifi->data_rx_bad++;
 		return;
 	}
@@ -734,6 +767,12 @@ static void drain_data_rx(struct centauri_wifi *wifi)
 		dma_wmb();
 		writel(1, wifi->a.bar + 0x1050);
 	}
+	/*
+	 * Completions left behind raise no new interrupt, and the caller may be
+	 * a command that polls for its reply: have link_work take the rest.
+	 */
+	if (processed >= DATA_RX_BUDGET)
+		centauri_wifi_kick(wifi->control);
 	if (!skb_queue_empty(&frames)) {
 		spin_lock_bh(&wifi->rx_gro_queue.lock);
 		skb_queue_splice_tail_init(&frames, &wifi->rx_gro_queue);
@@ -771,7 +810,7 @@ static bool data_tx_completion_span(u16 cookie, u16 wire_count, u8 flags,
 static void drain_data_tx(struct centauri_wifi *wifi)
 {
 	u16 head, tail, post = 0;
-	unsigned int budget = 256;
+	unsigned int budget = DATA_TX_SLOTS;
 	bool posted = false, completed = false;
 	bool sta_ring = !!(wifi->data_probe_done & BIT(5));
 	bool awdl_active = centauri_awdl_is_active(wifi->awdl);
@@ -2902,7 +2941,7 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	u8 rsn_body[255], target[255], ssid[35];
 	u8 *payload = wifi->connect_payload;
 	size_t size = 130, rsn_size = 0, rsn_prefix, rsn_tail;
-	u8 join_mode = (board && board->scan_tlvs) ? 5 : 0;
+	u8 join_mode = board ? board->join_mode : 0;
 	u8 roaming = 0;
 	u8 password[2 + SAE_PASSWORD_MAX_LEN];
 	int ret = 0, offset, band, fw_cipher = CONNECT_CIPHER_NONE;
@@ -4877,7 +4916,7 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 	} else if (id == 15) {
 		vector = 207;
 		offset = 0x240000;
-		size = 128;
+		size = DATA_RX_SLOTS;
 		bit = 2;
 		doorbell = 11;
 		irq = 8;
@@ -4885,7 +4924,7 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 		/* Interface 1 (AWDL) receive completions, same buffer ring. */
 		vector = 210;
 		offset = 0x260000;
-		size = 128;
+		size = DATA_RX_SLOTS;
 		bit = 6;
 		doorbell = 11;
 		irq = 8;
@@ -4901,7 +4940,7 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 		transfer = true;
 		vector = id;
 		offset = id == 12 ? 0x520000 : id == 24 ? 0x500000 : 0x540000;
-		size = 128;
+		size = id == 12 ? DATA_RX_SLOTS : id == 25 ? DATA_TX_SLOTS : 128;
 		bit = id == 12 ? 4 : id == 24 ? 3 : 5;
 		doorbell = id == 12 ? 11 : 18;
 		irq = id == 12 ? 8 : 3;

@@ -88,7 +88,7 @@ struct apple_clpc {
     struct apple_clpc_gpu *gpu;
     struct apple_clpc_ane *ane;
     struct mutex sample_lock, qos_lock, idle_lock;
-    struct delayed_work work, idle_work;
+    struct delayed_work work, idle_work, slow_work;
     struct apple_clpc_idle_timer *idle_timers;
     struct hlist_node cpuhp_node;
     atomic_t idle_armed;
@@ -153,9 +153,18 @@ static void cancel_delayed_work_sync(struct delayed_work *w) {
     }
     w->pending = false; cancels++;
 }
+static void __attribute__((unused)) apple_clpc_cancel_slow_work_sync(struct apple_clpc *c) {
+    assert(active->stopped && debug_removed && !active->sample_lock.held);
+    if (notifier_removed)
+        assert(!active->qos_lock.held);
+    c->slow_work.pending = false;
+}
 static void apple_pmc_floor_update(void *p, unsigned a, unsigned mask, unsigned saved) {
     (void)p; (void)a; (void)mask; (void)saved;
     assert(cancels >= 4 && !active->work.pending && !active->idle_work.pending);
+#ifdef SLOW_WORK
+    assert(!active->slow_work.pending);
+#endif
     floor_restored = true;
 }
 static int freq_qos_update_request(struct freq_qos_request *q, int value) {
@@ -226,6 +235,9 @@ static void reset(void) {
     active = &c; dev.data = &c; c.dev = &dev; c.smc = &smc; c.has_pmc = true;
     c.gpu = &gpu; c.ane = &ane; gpu.wake = &c.work; ane.wake = &c.work;
     c.work.pending = c.idle_work.pending = true;
+#ifdef SLOW_WORK
+    c.slow_work.pending = true;
+#endif
     c.policy_nb_added = c.ane_qos.active = true;
     c.nr_clusters = 2; c.clusters[0].max_qos.active = c.clusters[1].max_qos.active = true;
     c.ane_qos_khz = 1000; c.vote[0].state = c.vote[1].state = 3;
@@ -320,6 +332,21 @@ int main(void) {
     assert(!c.low_power_sent && c.high_power_sent && smc_writes == 2); record2(false, true, 2);
     assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER)); record2(true, false, 3);
     stop(); assert(smc_writes == 4 && !c.low_power_sent); record(false, 4);
+    /* Without High Power, low power to performance only clears the Low Power notice. */
+    reset(); c.high_power = false; c.low_power_notice = true; c.low_power_khz = 2220000;
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER));
+    assert(c.low_power_sent && !c.high_power_sent && c.low_power); record2(true, false, 1);
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE));
+    assert(!c.low_power_sent && !c.high_power_sent && !c.low_power);
+    assert(c.profile == PLATFORM_PROFILE_PERFORMANCE && smc_writes == 2); record2(false, false, 2);
+    stop(); assert(smc_writes == 2);
+    /* A failed off-notice on low power to performance without High Power still succeeds. */
+    reset(); c.high_power = false; c.low_power_notice = true; c.low_power_khz = 2220000;
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER)); smc_result = -EIO;
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE));
+    assert(!c.low_power && c.profile == PLATFORM_PROFILE_PERFORMANCE && c.low_power_sent &&
+           !c.high_power_sent && warnings == 1);
+    smc_result = 0; stop(); assert(smc_writes == 3 && !c.low_power_sent); record(false, 3);
     /* A failed notice still applies the profile and leaves nothing to withdraw. */
     reset(); c.low_power_notice = true; c.low_power_khz = 2220000; smc_result = -EIO;
     assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER));
@@ -374,6 +401,8 @@ def main():
         defines += '\n#define GPU_PROFILE 1'
     if 'Withdraw all QoS requests while policy_nb' in source:
         defines += '\n#define QOS_LOCKED_WITHDRAW 1'
+    if 'apple_clpc_cancel_slow_work_sync(' in source:
+        defines += '\n#define SLOW_WORK 1'
     # Older sources (--old-ref) have no apple_clpc_power_limited(); newer profile_set calls it.
     names = (['apple_clpc_power_limited'] if 'static bool apple_clpc_power_limited(' in source else []) + [
         'apple_clpc_send_mode' if notice else 'apple_clpc_send_high_power',

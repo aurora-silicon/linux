@@ -1290,7 +1290,8 @@ struct iomfb_v27_sleep_rpc {
 	struct dcp_method_entry method;
 	u8 data[16];
 	u32 input, output, status, power_state;
-	bool oob, flags_form, any_reply, status_u32, inout, a442;
+	bool flags_form, any_reply, status_u32, inout;
+	bool a442;	/* the display's power-on: A442 rides this call, with key 0x41 */
 	u8 a442_key;	/* an external processor's A442 rides this call, with this key */
 };
 
@@ -1337,10 +1338,14 @@ static void iomfb_v27_sleep_start(struct apple_dcp *dcp,
 
 	if (rpc->inout)
 		dcp->push_out_prefill = rpc->data;
-	dcp_push(dcp, rpc->oob, &rpc->method, rpc->input, rpc->output,
+	/*
+	 * macOS sends every A484 of a V27 sleep and wake, both forms, on the command context, and
+	 * its power-on callbacks come back on the callback context. Its A442 goes out-of-band.
+	 */
+	dcp_push(dcp, false, &rpc->method, rpc->input, rpc->output,
 		 rpc->data, iomfb_v27_sleep_done, rpc);
 	dcp->push_out_prefill = NULL;
-	if ((rpc->a442 || rpc->a442_key) && !rpc->oob) {
+	if (rpc->a442 || rpc->a442_key) {
 		struct dcp_method_entry a442 = { .name = "v27_a442" };
 		u8 in[92];
 
@@ -1407,19 +1412,6 @@ bool iomfb_v27_display_described(struct apple_dcp *dcp)
 	return !iomfb_v27_display_args(dcp, false, args) &&
 	       !iomfb_v27_display_args(dcp, true, args);
 }
-
-/*
- * macOS sends every A484 of a V27 sleep and wake, both forms, on the command context, and its
- * power-on callbacks come back on the callback context.
- */
-static bool v27_sleep_power_oob;
-module_param(v27_sleep_power_oob, bool, 0644);
-MODULE_PARM_DESC(v27_sleep_power_oob, "V27 sleep: the power state calls on the out-of-band context (0, default: the command context)");
-
-/* macOS's A442 (key 0x41) on the out-of-band context alongside the display's power-on. */
-static bool v27_a442 = true;
-module_param(v27_a442, bool, 0644);
-MODULE_PARM_DESC(v27_a442, "Firmware 27 wake: macOS's out-of-band A442 alongside the plain A484(1)");
 
 static int iomfb_v27_call_status(struct apple_dcp *dcp, const char *tag,
 				 const void *in, u32 in_len, u32 out_len,
@@ -1509,9 +1501,8 @@ static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags)
 	} else {
 		rpc->input = 16;
 		rpc->output = sizeof(struct dcp_set_power_state_resp);
-		rpc->oob = READ_ONCE(v27_sleep_power_oob);
 		rpc->power_state = on;
-		rpc->a442 = on && !flags && READ_ONCE(v27_a442);
+		rpc->a442 = on && !flags;
 		put_unaligned_le64(on, rpc->data);
 		/*
 		 * The firmware keeps a hard and a soft power state, and the flags move the hard one,
@@ -1775,9 +1766,14 @@ bool iomfb_v27_idle_cache_modes_eligible(const struct drm_display_mode *mode,
 		return false;
 	if (!phys->hdisplay || !phys->vdisplay)
 		return false;
+	/*
+	 * The surface must fill the mode. For a smaller one the firmware writes
+	 * outside the cache surface, takes a DART fault and crashes.
+	 */
 	return mode->hdisplay == phys->hdisplay &&
 	       mode->vdisplay == phys->vdisplay &&
-	       src_rect->w && src_rect->h &&
+	       dst_rect->w == mode->hdisplay &&
+	       dst_rect->h == mode->vdisplay &&
 	       src_rect->w == dst_rect->w &&
 	       src_rect->h == dst_rect->h;
 }
@@ -3051,10 +3047,50 @@ static int iomfb_v27_status_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(iomfb_v27_status);
 
+/* The value sent last; the firmware starts with the dither on. */
+static int iomfb_v27_dither_get(void *data, u64 *val)
+{
+	struct apple_dcp *dcp = data;
+
+	*val = !READ_ONCE(dcp->dither_off);
+	return 0;
+}
+
+/* Takes effect with the next picture. */
+static int iomfb_v27_dither_set(void *data, u64 val)
+{
+	struct apple_dcp *dcp = data;
+	struct dcp_apply_property_h17p prop = {
+		.property = iomfb_v27_dither_property(dcp->v27_methods),
+		.value = val,
+	};
+	int ret;
+
+	if (val > 1)
+		return -EINVAL;
+
+	guard(mutex)(&dcp->s2r_prewarm_lock);
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->pipe_off) ||
+	    READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->quiescing) ||
+	    dcp->dpms_powered_off || READ_ONCE(dcp->v27_dpms_soft_off))
+		return -EAGAIN;
+
+	ret = iomfb_v27_call_status(dcp, "A352", &prop, sizeof(prop),
+				    sizeof(u32), false, 0, true);
+	if (!ret)
+		WRITE_ONCE(dcp->dither_off, !val);
+	return ret;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(iomfb_v27_dither_fops, iomfb_v27_dither_get,
+			 iomfb_v27_dither_set, "%llu\n");
+
 void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root)
 {
 	if (!dcp || !root)
 		return;
+	if (dcp_has_panel(dcp) && iomfb_v27_dither_property(dcp->v27_methods))
+		debugfs_create_file_unsafe("dcp_dither_enable", 0600, root, dcp,
+					   &iomfb_v27_dither_fops);
 	debugfs_create_file("dcp_ioreport", 0400, root, dcp,
 			    &iomfb_v27_ioreport_fops);
 
@@ -3774,6 +3810,9 @@ bool dcp_connector_connected(struct apple_connector *connector)
 	 * displays as well.
 	 */
 	if (dcp && READ_ONCE(dcp->crashed))
+		return false;
+	/* Gone for the desktop only, see dcp_peer_replug_run_v27(). */
+	if (dcp && READ_ONCE(dcp->peer_replug))
 		return false;
 
 	if (!dcp || !dcp_announce_gated(dcp, connector)) {
@@ -6083,6 +6122,14 @@ bool dcp_edr_live(struct platform_device *pdev)
 #define DCP_IOMFB_BLOCK_COLOR_CURVE	0x34U
 #define DCP_IOMFB_COLOR_CURVE_SIZE	0x290U
 #define DCP_IOMFB_COLOR_CURVE_VERSION	1U
+#define DCP_COLOR_CURVE_NONE		0U
+#define DCP_COLOR_CURVE_PARAMETRIC	4U
+#define DCP_COLOR_CURVE_PQ_ENCODE	6U
+#define DCP_COLOR_CURVE_PARAMS		5U
+/* Curve slots. */
+#define DCP_COLOR_STAGE_LAYER		0U
+#define DCP_COLOR_STAGE_BLEND		0xcU
+#define DCP_COLOR_STAGE_OUTPUT		0xfU
 
 struct dcp_iomfb_get_block_req {
 	struct dcp_iomfb_block_args args;
@@ -6316,6 +6363,7 @@ void iomfb_v27_prc_restarted(struct apple_dcp *dcp)
 {
 	WRITE_ONCE(dcp->prc_cal_uploaded, false);
 	WRITE_ONCE(dcp->prc_disabled_in_fw, false);
+	WRITE_ONCE(dcp->dither_off, false);
 }
 
 /*
@@ -6408,16 +6456,19 @@ int dcp_v27_upload_prc_cal(struct apple_dcp *dcp)
 	return dcp_v27_upload_prc_cal_locked(dcp, false);
 }
 
-/* Layer 0, slot 0 of the colour curve block, for the channels in @mask. */
-static void dcp_layer0_curve_args(struct dcp_iomfb_block_args *args, u64 mask)
+/* Slot @stage of the colour curve block, on layer 0, for the channels in @mask. */
+static void dcp_color_curve_args(struct dcp_iomfb_block_args *args, u32 stage,
+				 u64 mask)
 {
 	args->block_type = cpu_to_le32(DCP_IOMFB_BLOCK_COLOR_CURVE);
+	args->params[1] = cpu_to_le64(stage);
 	args->params[2] = cpu_to_le64(mask);
 	args->param_count = cpu_to_le32(4);
 }
 
-/* Write an empty curve, its version word alone, to the channels in @mask. */
-static int dcp_set_layer0_curve(struct apple_dcp *dcp, u64 mask)
+/* @params: DCP_COLOR_CURVE_PARAMS words, or NULL for a curve without any. */
+static int dcp_set_color_curve(struct apple_dcp *dcp, u32 stage, u64 mask,
+			       u32 type, const u32 *params)
 {
 	struct dcp_iomfb_set_block_req *req __free(kfree) = kzalloc_obj(*req);
 	__le32 status;
@@ -6425,8 +6476,11 @@ static int dcp_set_layer0_curve(struct apple_dcp *dcp, u64 mask)
 
 	if (!req)
 		return -ENOMEM;
-	dcp_layer0_curve_args(&req->args, mask);
+	dcp_color_curve_args(&req->args, stage, mask);
 	put_unaligned_le32(DCP_IOMFB_COLOR_CURVE_VERSION, req->data);
+	put_unaligned_le32(type, req->data + 8);
+	for (u32 i = 0; params && i < DCP_COLOR_CURVE_PARAMS; i++)
+		put_unaligned_le32(params[i], req->data + 0xc + i * sizeof(u32));
 	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
 	ret = dcp_block_call(dcp, dcpep_v27_set_block_a119, req, sizeof(*req),
 			     &status, sizeof(status));
@@ -6436,15 +6490,81 @@ static int dcp_set_layer0_curve(struct apple_dcp *dcp, u64 mask)
 }
 
 /*
+ * Write an empty curve, its version word alone, to all three channels
+ * (mask 7) and then to the first alone (mask 1).  The firmware then treats
+ * the slot as having no curve.
+ */
+static int dcp_clear_color_curve(struct apple_dcp *dcp, u32 stage)
+{
+	return dcp_set_color_curve(dcp, stage, 7, DCP_COLOR_CURVE_NONE, NULL) ?:
+	       dcp_set_color_curve(dcp, stage, 1, DCP_COLOR_CURVE_NONE, NULL);
+}
+
+/*
+ * The inverse of the sRGB curve, x < d ? c * x : (a * x + b)^g, as the
+ * single precision words g, a, b, c, d.
+ */
+static const u32 dcp_srgb_decode[DCP_COLOR_CURVE_PARAMS] = {
+	0x4019999a,	/* 2.4 */
+	0x3f72a76e,	/* 1 / 1.055 */
+	0x3d558919,	/* 0.055 / 1.055 */
+	0x3d9e8391,	/* 1 / 12.92 */
+	0x3d25aee6,	/* 0.04045 */
+};
+
+/* Remove what dcp_set_pq_curves() wrote. */
+int dcp_clear_pq_curves(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!dcp->pq_curves)
+		return 0;
+	ret = dcp_clear_color_curve(dcp, DCP_COLOR_STAGE_OUTPUT) ?:
+	      dcp_clear_color_curve(dcp, DCP_COLOR_STAGE_BLEND);
+	if (!ret)
+		dcp->pq_curves = false;
+	return ret;
+}
+
+/*
+ * Give an external output in a PQ mode the PQ encoding it ends with.  In its
+ * own colour manager mode the firmware may send linear light instead, which
+ * the display shows as black.
+ *
+ * That alone garbles the picture: layers are blended in sRGB encoding, so the
+ * blend slot has to turn them back into linear light first.
+ *
+ * Curves the firmware refuses are removed again, and the output keeps the
+ * firmware's own mode.  Fails only if curves may be left behind.
+ */
+int dcp_set_pq_curves(struct apple_dcp *dcp)
+{
+	int ret;
+
+	/* Only queue pipes serialise the calls against swaps. */
+	if (!iomfb_uses_queue(dcp) || !dcp->v27_methods ||
+	    !dcp->v27_methods[dcpep_v27_set_block_a119].tag[0])
+		return 0;
+
+	dcp->pq_curves = true;
+	ret = dcp_set_color_curve(dcp, DCP_COLOR_STAGE_BLEND, 7,
+				  DCP_COLOR_CURVE_PARAMETRIC, dcp_srgb_decode) ?:
+	      dcp_set_color_curve(dcp, DCP_COLOR_STAGE_OUTPUT, 7,
+				  DCP_COLOR_CURVE_PQ_ENCODE, NULL);
+	if (!ret)
+		return 0;
+	dev_warn(dcp->dev, "PQ output curves not set: %d\n", ret);
+	return dcp_clear_pq_curves(dcp);
+}
+
+/*
  * A built-in panel with EDR headroom can come up with a colour curve on
  * layer 0, restored from persistent display settings.  While it is active
  * the firmware runs PQ surfaces through that SDR curve scaled by 100
  * instead of its own PQ EOTF, and HDR output above about 10 nits clips to
  * white.  Read layer 0 slot 0 of the curve block; if it holds an active
- * curve (version 1, non-zero type), write an empty curve to all three
- * channels (mask 7) and then to the first alone (mask 1).  The firmware
- * then treats the layer as having no curve and uses the surface's own
- * EOTF; the panel's calibration is left alone.
+ * curve (version 1, non-zero type), clear it.  The firmware then uses the
+ * surface's own EOTF; the panel's calibration is left alone.
  *
  * Done once per firmware session (dcp->panel_curve_checked), so a failing
  * call is not repeated on every frame.  Only queue pipes serialise the
@@ -6468,7 +6588,7 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 	resp = kzalloc_obj(*resp);
 	if (!req || !resp)
 		return -ENOMEM;
-	dcp_layer0_curve_args(&req->args, 7);
+	dcp_color_curve_args(&req->args, DCP_COLOR_STAGE_LAYER, 7);
 	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
 	ret = dcp_block_call(dcp, dcpep_v27_get_block_a120, req, sizeof(*req),
 			     resp, sizeof(*resp));
@@ -6481,7 +6601,7 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 	if (get_unaligned_le32(resp->data) != DCP_IOMFB_COLOR_CURVE_VERSION ||
 	    !curve_type)
 		return 0;
-	ret = dcp_set_layer0_curve(dcp, 7) ?: dcp_set_layer0_curve(dcp, 1);
+	ret = dcp_clear_color_curve(dcp, DCP_COLOR_STAGE_LAYER);
 	if (ret)
 		goto fail;
 	dev_info(dcp->dev,
@@ -7056,21 +7176,21 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 }
 
 /*
- * A T6050 external engine leaves a mode black when its firmware compresses it
- * with DSC: on the J716s (firmware 27.3) a USB-C display at 2560x1600@240 and
- * @260, which the firmware lists as DSC required for every color element,
- * while the same display runs uncompressed up to 180 Hz. Why is not known
- * (#5409). It is not the missing provider clock alone: the T6041 external
- * engines have no clock-ids either (in the ADT and here, num_firmware_clocks
- * 0), and a J616s runs a USB-C display at 2560x1440@280 with DSC. So the
- * check stays on the T6050 external engine, where the black picture was seen,
- * until the cause is found. Such an engine never selects a color element the
- * firmware lists in DSCRequiredColorElementIDs, the list it sends with each
- * timing of the connected display (dcp_color_request.no_dsc), and offers a
- * timing only when one of its SDR elements is not on it. Over HDMI at
- * 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB needs
- * DSC; no link rate or lane count is assumed. The fixed HDMI port is left
- * out (dcp_unclocked_refuses_dsc()).
+ * A T6050 external engine leaves a DisplayPort alt mode display black when its
+ * firmware compresses the mode with DSC: on the J716s (firmware 27.3) a USB-C
+ * display at 2560x1600@240 and @260, which the firmware lists as DSC required
+ * for every color element, while the same display runs uncompressed up to 180
+ * Hz. Why is not known (#5409). It is not the missing provider clock alone:
+ * the T6041 external engines have no clock-ids either (in the ADT and here,
+ * num_firmware_clocks 0), and a J616s runs a USB-C display at 2560x1440@280
+ * with DSC. So the check stays on the T6050 external engine, where the black
+ * picture was seen, until the cause is found. Such an engine never selects a
+ * color element the firmware lists in DSCRequiredColorElementIDs, the list it
+ * sends with each timing of the connected display (dcp_color_request.no_dsc),
+ * and offers a timing only when one of its SDR elements is not on it. Over
+ * HDMI at 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB
+ * needs DSC; no link rate or lane count is assumed. A Thunderbolt DP tunnel
+ * and the fixed HDMI port are left out (dcp_unclocked_refuses_dsc()).
  */
 static bool dcp_ext_unclocked(struct apple_dcp *dcp)
 {
@@ -7080,7 +7200,8 @@ static bool dcp_ext_unclocked(struct apple_dcp *dcp)
 								 "apple,t6050-dcpext"),
 					 dcp->fixed_connector_type ==
 						DRM_MODE_CONNECTOR_HDMIA,
-					 dcp->active_typec_route);
+					 dcp->active_typec_route,
+					 READ_ONCE(dcp->dptx_tunnel));
 }
 
 static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
@@ -8931,8 +9052,8 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 		transaction->backlight = present;
 		transaction->backlight_reserved = true;
 	}
-	dcp->edr_present_sdr = present.nits;
-	iomfb_encode_backlight_h17p(wire, present.nits,
+	dcp->edr_present_sdr = present.nits_q16;
+	iomfb_encode_backlight_h17p(wire, present.nits_q16,
 				    dcp->brightness.maximum, !ret);
 	return true;
 }
@@ -9003,9 +9124,9 @@ bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
 		transaction->backlight = present;
 		transaction->backlight_reserved = true;
 		*brightness_update = 1;
-		*brightness_nits = iomfb_nits_binary64_h17p(present.nits);
+		*brightness_nits = dcp_nits_binary64(present.nits_q16);
 	}
-	dcp->edr_present_sdr = present.nits;
+	dcp->edr_present_sdr = present.nits_q16;
 	return true;
 }
 
@@ -10226,6 +10347,9 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		return;
 	}
 
+	if (!to_apple_atomic_state(commit)->brightness_only)
+		WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
+
 	/* Before the present is queued, in the order of the commit tails. */
 	cursor_seq = iomfb_cursor_seq_h17p(dcp, crtc, commit, &cursor_off);
 
@@ -10424,6 +10548,7 @@ void iomfb_recv_msg(struct apple_dcp *dcp, u64 message)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
+#if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
 void iomfb_ext26_start(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp->iomfb.lock);
@@ -10432,6 +10557,7 @@ void iomfb_ext26_start(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->iomfb.owner, NULL);
 	iomfb_queue_advance(dcp);
 }
+#endif
 
 /*
  * Resume from disk: the image restore wrote the arena's pages through the
@@ -10618,6 +10744,7 @@ static u64 ext26_scanout_bytes(struct iomfb_scanout_h17p *scanout)
 	return bytes;
 }
 
+#if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
 /* A release/transport boundary is not a backing-retirement witness. */
 int iomfb_ext26_retain_epoch(struct apple_dcp *dcp)
 {
@@ -10667,6 +10794,7 @@ bool iomfb_ext26_backing_fresh(struct apple_dcp *dcp, struct drm_framebuffer *fb
 				return false;
 	return true;
 }
+#endif
 
 /*
  * Release one allocated firmware memory descriptor slot. Tear down any

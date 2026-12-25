@@ -12,6 +12,7 @@
 
 #include <linux/types.h>
 
+#include "dcp-scale.h"
 #include "iomfb_plane.h"
 
 struct apple_plane {
@@ -68,6 +69,9 @@ struct apple_plane_state {
 	struct drm_framebuffer *shadow;
 	struct drm_framebuffer *shadow_src;
 	struct drm_rect shadow_rect;
+	/* Cursor only: viewport cached at atomic_check() for scaled/underscanned commits. */
+	struct dcp_scale_viewport cursor_vp;
+	bool cursor_scaled;
 	/* Cursor only: the shadow was ready when this state was committed. */
 	bool shadow_live;
 	/* Cursor only: DCP scans out the fb itself, no shadow needed. */
@@ -95,6 +99,7 @@ int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
 			   enum drm_color_encoding encoding, enum drm_color_range range,
 			   u32 surface_id, bool element_geometry,
 			   struct dcp_surface *surf, u64 *iova);
+bool apple_crtc_overlays_xrgb8888(const struct drm_crtc_state *crtc_state);
 struct drm_framebuffer *apple_plane_scanout_fb(struct drm_plane_state *state);
 struct drm_framebuffer *apple_plane_reserve_fb(struct drm_plane_state *state);
 void apple_cursor_queue_job(struct drm_plane *plane,

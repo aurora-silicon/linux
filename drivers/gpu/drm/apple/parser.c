@@ -1524,7 +1524,7 @@ static bool dcp_mode_same_size(const struct dcp_display_mode *a,
  * so a timing with only unsafe SDR elements is the default only when the
  * firmware prefers no usable timing of the native resolution.  With one, the
  * unsafe timings are left out and the usable ones rank among themselves.
- * When @dsc_default is set (clocked DSC-capable external pipes), safe
+ * When @dsc_default is set (DSC-capable external pipes), safe
  * DSC-required SDR timings count as usable so native high-refresh timings
  * such as 3840x2160@120 Hz rank ahead of 60 Hz.
  */
@@ -1687,36 +1687,6 @@ int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count)
 	if (ret)
 		return ret;
 	*count = it.len;
-	return 0;
-}
-
-int replace_modes(struct dcp_parse_ctx *handle,
-		  struct dcp_display_mode **modes, unsigned int *count,
-		  int width_mm, int height_mm, unsigned int notch_height,
-		  bool internal)
-{
-	struct dcp_display_mode *next;
-	struct dcp_parse_ctx extent = *handle;
-	struct iterator it;
-	unsigned int next_count;
-	int ret;
-
-	ret = iterator_begin(&extent, &it, false);
-	if (ret)
-		return ret;
-
-	next = enumerate_modes(handle, &next_count, width_mm, height_mm,
-			       notch_height, internal, false);
-	if (IS_ERR(next))
-		return PTR_ERR(next);
-	if (it.len && !next_count) {
-		kfree(next);
-		return -EINVAL;
-	}
-
-	kfree(*modes);
-	*modes = next;
-	*count = next_count;
 	return 0;
 }
 
