@@ -4,17 +4,20 @@
 from pathlib import Path
 import hashlib, json, os, re, shlex, subprocess
 
-# The Type-C display fabric moved from dcp.c to dcp-fabric.c, and the ATC PHY's
-# types and register helpers from atc.c to atc-internal.h; extract from each pair
-# as one unit so a definition is found whichever file holds it.
+# The Type-C display fabric moved from dcp.c to dcp-fabric.c, the external
+# link to dcp-ext-link.c, and the ATC PHY's types and register helpers from
+# atc.c to atc-internal.h; extract from each group as one unit so a definition
+# is found whichever file holds it.
+DCP_UNITS = ('dcp-fabric.c', 'dcp-ext-link.c')
 _read_text = Path.read_text
 
 
 def _read_dcp_unit(self, *args, **kwargs):
     text = _read_text(self, *args, **kwargs)
-    fabric = self.with_name('dcp-fabric.c')
-    if self.name == 'dcp.c' and self.parent.name == 'apple' and fabric.exists():
-        text += '\n' + _read_text(fabric, *args, **kwargs)
+    if self.name == 'dcp.c' and self.parent.name == 'apple':
+        for unit in map(self.with_name, DCP_UNITS):
+            if unit.exists():
+                text += '\n' + _read_text(unit, *args, **kwargs)
     # Likewise the CD321x/SN201202x variants, split from tipd/core.c to apple.c.
     apple = self.with_name('apple.c')
     if self.name == 'core.c' and self.parent.name == 'tipd' and apple.exists():
@@ -28,6 +31,13 @@ def _read_dcp_unit(self, *args, **kwargs):
 Path.read_text = _read_dcp_unit
 
 def block(source, marker):
+    # A function that another unit of the driver calls too is not static.
+    if isinstance(marker, str) and marker.startswith('static ') and marker not in source:
+        for prefix in ('\nVISIBLE_IF_KUNIT ', '\n'):
+            at = source.find(prefix + marker[len('static '):])
+            if at >= 0:
+                marker = at + len(prefix)
+                break
     start = source.index(marker) if isinstance(marker, str) else marker
     opening = source.index('{', start)
     if isinstance(marker, str) and marker.startswith('static ') and '(' in marker:
