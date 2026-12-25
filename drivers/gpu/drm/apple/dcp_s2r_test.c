@@ -321,6 +321,12 @@ static int dcp_s2r_test_stop_powered(struct device *dev, u32 streams)
 	return dcp_s2r_test_saved_streams(ctx->dcp, dev, streams, false, true);
 }
 
+/* Exercise the deep-sleep veto even on a guest that defaults to s2idle. */
+static bool dcp_s2r_test_platform_sleep(void)
+{
+	return true;
+}
+
 static struct dcp_s2r_test_ctx *dcp_s2r_test_t8122(struct kunit *test)
 {
 	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8122_dcpext);
@@ -330,10 +336,44 @@ static struct dcp_s2r_test_ctx *dcp_s2r_test_t8122(struct kunit *test)
 	ctx->dcp->s2r_fw_down = true;
 	ctx->dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
 	ctx->restore_failures = 1;
+	kunit_activate_static_stub(test, dcp_s2r_platform_sleep, dcp_s2r_test_platform_sleep);
 	kunit_activate_static_stub(test, dcp_s2r_stop_powered, dcp_s2r_test_stop_powered);
 	kunit_activate_static_stub(test, dcp_s2r_dart_streams, dcp_s2r_test_saved_streams);
 	kunit_activate_static_stub(test, dcp_s2r_domains_off, dcp_s2r_test_domains_off);
 	return ctx;
+}
+
+static void dcp_s2r_t8122_live_cpu(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_t8122(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN, dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_start(dcp, false), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->drained, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->nops, 4U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_dart_parked);
+}
+
+static void dcp_s2r_t8122_deep_veto(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_t8122(test);
+	struct apple_dcp *dcp = ctx->dcp;
+	unsigned int i;
+
+	dcp->crashed = true;
+	for (i = 0; i < 8; i++) {
+		int ret;
+
+		dcp->s2r_dart_parked = !!(i & BIT(0));
+		dcp->s2r_fw_down = !!(i & BIT(1));
+		dcp->s2r_start_stuck = !!(i & BIT(2));
+		ret = dcp_s2r_pm_notify(&dcp->s2r_pm_nb, PM_SUSPEND_PREPARE, NULL);
+		if (i == (BIT(0) | BIT(1)))
+			KUNIT_EXPECT_EQ(test, ret, NOTIFY_DONE);
+		else
+			KUNIT_EXPECT_EQ_MSG(test, notifier_to_errno(ret), -EBUSY, "flags=%u", i);
+	}
 }
 
 static void dcp_s2r_t8122_retry(struct kunit *test)
@@ -1692,6 +1732,8 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_dart_fail),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_suspend_missing_dcp_dart),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_missing_dcp_dart),
+	KUNIT_CASE(dcp_s2r_t8122_live_cpu),
+	KUNIT_CASE(dcp_s2r_t8122_deep_veto),
 	KUNIT_CASE(dcp_s2r_t8122_retry),
 	KUNIT_CASE(dcp_s2r_t8122_park),
 	KUNIT_CASE(dcp_s2r_t8122_repeated_park),
