@@ -170,6 +170,8 @@ struct dwc3_apple {
     bool sleep_stopped, sleep_wakeup, sleep_xhci_wakeup, sleep_role_pending, ss_retry, ss_diag_only;
     bool dt_dis_u2_susphy, dt_dis_u3_susphy;
     u32 sleep_guid;
+    bool sleep_tunnel, sleep_tunnel_taken;
+    int sleep_tunnel_role, sleep_tunnel_result;
     struct work_struct sleep_tunnel_work;
 };
 #define DWC3_GUID 0
@@ -229,13 +231,31 @@ static bool dwc3_apple_xhci_suspended(struct dwc3_apple *a) { (void)a; return tr
 static bool router_present;
 static unsigned tunnel_requests;
 static bool apple_t6050_sleep_described(void) { return router_present; }
-static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a)
+enum { USB_ROLE_NONE, USB_ROLE_HOST, USB_ROLE_DEVICE };
+enum { APPLE_T6050_CIO_USB_KEEP, APPLE_T6050_CIO_USB_RESULT };
+enum { APPLE_T6050_CIO_USB_KEPT, APPLE_T6050_CIO_USB_PARKED,
+       APPLE_T6050_CIO_USB_LOST, DWC3_APPLE_TUNNEL_REINIT };
+static bool dark, refuse_keep;
+static int tunnel_result;
+static unsigned tunnel_reads, restarts;
+#undef dev_info
+static void tunnel_log(void *dev, const char *fmt, ...) { }
+#define dev_info(d, ...) tunnel_log(d, __VA_ARGS__)
+#define pm_resume_via_firmware() true
+#define pm_dark_wake() dark
+#define reset_control_deassert(r) 0
+#define queue_work(q,w) do { assert((w) == &A.sleep_tunnel_work); restarts++; } while (0)
+static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a);
+static int dwc3_apple_tunnel_phy(struct dwc3_apple *a, int op)
 {
-    if (!router_present)
-        return false;
-    assert(a == &A);
-    tunnel_requests++;
-    return true;
+    assert(a == &A && a->lock);
+    if (op == APPLE_T6050_CIO_USB_KEEP) {
+        tunnel_requests++;
+        return refuse_keep ? -EBUSY : 0;
+    }
+    assert(op == APPLE_T6050_CIO_USB_RESULT);
+    tunnel_reads++;
+    return tunnel_result;
 }
 static bool native_supported;
 static unsigned native_prepares;
@@ -285,6 +305,8 @@ static int dwc3_apple_core_reinit(struct dwc3_apple *a, bool phy_down)
 {
     int ret;
 
+    if (!phy_down && a->sleep_tunnel)
+        return 0;
     assert(phy_down && !hw.core_reset);
     ret = apple_t6040_atcphy_sleep_power_up(a->usb2_phy);
     if (!ret)
@@ -578,7 +600,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..21");
+    puts("TAP version 13\n1..22");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -976,6 +998,40 @@ int main(void)
         }
     }
     result(21, "a late disk opener blocks a USB4 tunnel request before the PHY takes it");
+    /* A role request during the first suspend must survive a dark rearm. */
+    for (int role = USB_ROLE_NONE; role <= USB_ROLE_DEVICE; role++) {
+        for (int refuse = 0; refuse < 2; refuse++) {
+            plug_hub(false);
+            A.hw = &ss;
+            A.usb2_phy = &native;
+            A.role_sw = A.sleep_deep = true;
+            tunnel_reads = restarts = tunnel_requests = 0;
+            refuse_keep = false;
+            if (dwc3_apple_sleep_prepare_work(&A) || !A.sleep_tunnel ||
+                A.sleep_tunnel_role != USB_ROLE_HOST) {
+                failed = true;
+                continue;
+            }
+            /* Model dwc3_usb_role_switch_set while sleep_tunnel is set. */
+            A.sleep_tunnel_role = role;
+            tunnel_result = APPLE_T6050_CIO_USB_LOST;
+            dark = true;
+            refuse_keep = refuse;
+            if (dwc3_apple_tunnel_resume(&A) != 1 || tunnel_requests != 2 ||
+                A.sleep_tunnel_role != role || A.sleep_tunnel_taken != refuse)
+                failed = true;
+            dark = false;
+            tunnel_result = APPLE_T6050_CIO_USB_KEPT;
+            if (!refuse && dwc3_apple_tunnel_resume(&A))
+                failed = true;
+            scoped_guard(mutex, &A.lock)
+                dwc3_apple_tunnel_done(&A);
+            if (A.sleep_tunnel || restarts != (role != USB_ROLE_HOST) ||
+                tunnel_reads != 2 - refuse)
+                failed = true;
+        }
+    }
+    result(22, "a dark router wake preserves the requested USB role");
     return any_failed;
 }
 '''
@@ -1031,6 +1087,7 @@ def main():
         start = ch9.index("struct usb_" + kind + "_descriptor {")
         program += ch9[start:ch9.index(";", ch9.index("}", start)) + 1] + "\n"
     program += block(states, "enum dwc3_apple_state {") + USB_MOCKS + GLUE_MOCKS + functions(glue, [
+        "dwc3_apple_tunnel_keep", "dwc3_apple_tunnel_resume", "dwc3_apple_tunnel_done",
         "dwc3_apple_t6050_can_keep", "dwc3_apple_t6050_prepare",
         "dwc3_apple_host_has_devices", "dwc3_apple_disk_in_use",
         "dwc3_apple_restart_result", "dwc3_apple_restart_resume", "dwc3_apple_sleep_stop",
@@ -1074,6 +1131,8 @@ def main():
         "ignore-stop-option": ("!READ_ONCE(s2idle_stop)", "false", "not ok 12 "),
         "unknown-host-empty": ("bool attached = true;", "bool attached = false;", "not ok 12 "),
         "empty-host-kept": ("attached = false;", "attached = true;", "not ok 12 "),
+        "lost-tunnel-role": ("if (!appledwc->sleep_tunnel)\n\t\tappledwc->sleep_tunnel_role = USB_ROLE_HOST;",
+                             "appledwc->sleep_tunnel_role = USB_ROLE_HOST;", "not ok 22 "),
         "late-tunnel-unchecked": ("if (!dwc3_apple_t6050_can_keep(appledwc) && appledwc->dwc.xhci &&",
                                   "if (false &&", "not ok 21 "),
         "late-disk-unchecked": ("if (appledwc->state == DWC3_APPLE_HOST && appledwc->dwc.xhci &&",
