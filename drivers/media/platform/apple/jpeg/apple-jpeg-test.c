@@ -2507,6 +2507,34 @@ static void apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test(st
 #endif
 }
 
+/* A size above the maximum gets the maximum, up to the largest value. */
+static void apple_jpeg_oversized_format_test(struct kunit *test)
+{
+	static const u32 sizes[] = { 16384, 16385, U32_MAX - 1, U32_MAX };
+	struct device *dev = kunit_device_register(test, "apple-jpeg-fmt-test");
+	struct apple_jpeg *jpeg;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	jpeg = aj_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg),
+			0);
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6000);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
+		struct v4l2_pix_format_mplane pix = {
+			.width = sizes[i],
+			.height = sizes[i],
+			.pixelformat = V4L2_PIX_FMT_NV12,
+		};
+
+		aj_fill_raw(jpeg, &pix);
+		KUNIT_EXPECT_EQ(test, pix.width, 16384U);
+		KUNIT_EXPECT_EQ(test, pix.height, 16384U);
+	}
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -2544,6 +2572,7 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test),
 	KUNIT_CASE(apple_jpeg_queue_dma_dir_test),
 	KUNIT_CASE(apple_jpeg_dec_selection_test),
+	KUNIT_CASE(apple_jpeg_oversized_format_test),
 	KUNIT_CASE(apple_jpeg_low_quality_quant_job_test),
 	KUNIT_CASE(apple_jpeg_decode_chroma_stride_tile_bound_test),
 	KUNIT_CASE(apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test),

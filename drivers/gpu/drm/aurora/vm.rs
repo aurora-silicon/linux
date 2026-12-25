@@ -88,16 +88,20 @@ use self::classic_render::{
     R_PASS_BASE_GVA, RenderPairClaim,
 };
 #[cfg(CONFIG_KUNIT = "y")]
-pub(crate) use self::mappings::{MAX_FOOTPRINT_OBJECTS, coalesce_va_ranges};
 pub(crate) use self::mappings::{
-    ObjectSpans, VmMapping, Mappings, BindBreaks, downgrade_cached_range,
+    MAX_FOOTPRINT_OBJECTS, coalesce_va_ranges, downgrade_cached_range,
+};
+pub(crate) use self::mappings::{
+    ObjectSpans, VmMapping, Mappings, TlbiSpans, BindBreaks, downgrade_cached_range_spans,
 };
 use self::mappings::{
-    MapNode, SPARE_MAP_NODES, reserve_map_nodes, reclaim_bind_batch_pt_noalloc, tlbi_bind_batch,
-    unmap_ranges, MAX_TS_VMAPS, TsVmapCache,
+    MapNode, SPARE_MAP_NODES, reserve_map_nodes, next_disjoint_run, reclaim_bind_batch_pt_noalloc,
+    tlbi_bind_batch, unmap_ranges, MAX_TS_VMAPS, TsVmapCache,
 };
 #[cfg(CONFIG_KUNIT = "y")]
-use self::mappings::{MAX_COALESCED_TLBI_RANGES, reclaim_bind_batch_pt, TsVmapEntry};
+use self::mappings::{
+    MAX_COALESCED_TLBI_RANGES, DISJOINT_RUN_UNORDERED_CAP, reclaim_bind_batch_pt, TsVmapEntry,
+};
 pub(crate) use self::residency::Residency;
 use self::tier3::VmTier3RenderScratch;
 #[cfg(CONFIG_KUNIT = "y")]

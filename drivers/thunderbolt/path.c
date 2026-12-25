@@ -10,8 +10,31 @@
 #include <linux/errno.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
+#include <kunit/static_stub.h>
 
 #include "tb.h"
+
+static int tb_path_port_read(struct tb_port *port, void *buffer,
+			     enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_path_port_read, port, buffer, space,
+				   offset, length);
+	return tb_port_read(port, buffer, space, offset, length);
+}
+
+static int tb_path_port_write(struct tb_port *port, const void *buffer,
+			      enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_path_port_write, port, buffer, space,
+				   offset, length);
+	return tb_port_write(port, buffer, space, offset, length);
+}
+
+static int tb_path_add_nfc_credits(struct tb_port *port, int credits)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_path_add_nfc_credits, port, credits);
+	return tb_port_add_nfc_credits(port, credits);
+}
 
 static void tb_dump_hop(const struct tb_path_hop *hop, const struct tb_regs_hop *regs)
 {
@@ -61,7 +84,7 @@ static struct tb_port *tb_path_find_dst_port(struct tb_port *src, int src_hopid,
 	port = src;
 
 	for (i = 0; port && i < TB_PATH_MAX_HOPS; i++) {
-		ret = tb_port_read(port, &hop, TB_CFG_HOPS, 2 * hopid, 2);
+		ret = tb_path_port_read(port, &hop, TB_CFG_HOPS, 2 * hopid, 2);
 		if (ret) {
 			tb_port_warn(port, "failed to read path at %d\n", hopid);
 			return NULL;
@@ -140,13 +163,15 @@ struct tb_path *tb_path_discover(struct tb_port *src, int src_hopid,
 		if (!src_hopid)
 			return NULL;
 	}
+	if (src_hopid < 0)
+		return NULL;
 
 	p = src;
 	h = src_hopid;
 	num_hops = 0;
 
 	for (i = 0; p && i < TB_PATH_MAX_HOPS; i++) {
-		ret = tb_port_read(p, &hop, TB_CFG_HOPS, 2 * h, 2);
+		ret = tb_path_port_read(p, &hop, TB_CFG_HOPS, 2 * h, 2);
 		if (ret) {
 			tb_port_warn(p, "failed to read path at %d\n", h);
 			return NULL;
@@ -166,6 +191,8 @@ struct tb_path *tb_path_discover(struct tb_port *src, int src_hopid,
 		p = out_port->remote;
 		num_hops++;
 	}
+	if (!num_hops)
+		return NULL;
 
 	path = kzalloc_flex(*path, hops, num_hops);
 	if (!path)
@@ -191,7 +218,7 @@ struct tb_path *tb_path_discover(struct tb_port *src, int src_hopid,
 		if (!p)
 			goto err;
 
-		ret = tb_port_read(p, &hop, TB_CFG_HOPS, 2 * h, 2);
+		ret = tb_path_port_read(p, &hop, TB_CFG_HOPS, 2 * h, 2);
 		if (ret) {
 			tb_port_warn(p, "failed to read path at %d\n", h);
 			goto err;
@@ -282,6 +309,8 @@ struct tb_path *tb_path_alloc(struct tb *tb, struct tb_port *src, int src_hopid,
 
 	/* Each hop takes two ports */
 	num_hops = i / 2;
+	if (!num_hops)
+		return NULL;
 
 	path = kzalloc_flex(*path, hops, num_hops);
 	if (!path)
@@ -307,6 +336,14 @@ struct tb_path *tb_path_alloc(struct tb *tb, struct tb_port *src, int src_hopid,
 		if (ret < 0)
 			goto err;
 		in_hopid = ret;
+
+		/*
+		 * Record ingress HopID ownership immediately so tb_path_free()
+		 * releases it if out_port lookup or egress allocation fails.
+		 */
+		path->hops[i].in_port = in_port;
+		path->hops[i].in_hop_index = in_hopid;
+		path->hops[i].in_counter_index = -1;
 
 		out_port = tb_next_port_on_path(src, dst, in_port);
 		if (!out_port)
@@ -344,9 +381,6 @@ struct tb_path *tb_path_alloc(struct tb *tb, struct tb_port *src, int src_hopid,
 			goto err;
 		out_hopid = ret;
 
-		path->hops[i].in_hop_index = in_hopid;
-		path->hops[i].in_port = in_port;
-		path->hops[i].in_counter_index = -1;
 		path->hops[i].out_port = out_port;
 		path->hops[i].next_hop_index = out_hopid;
 
@@ -394,7 +428,7 @@ static void __tb_path_deallocate_nfc(struct tb_path *path, int first_hop)
 {
 	int i, res;
 	for (i = first_hop; i < path->path_length; i++) {
-		res = tb_port_add_nfc_credits(path->hops[i].in_port,
+		res = tb_path_add_nfc_credits(path->hops[i].in_port,
 					      -path->hops[i].nfc_credits);
 		if (res)
 			tb_port_warn(path->hops[i].in_port,
@@ -403,15 +437,15 @@ static void __tb_path_deallocate_nfc(struct tb_path *path, int first_hop)
 	}
 }
 
-static int __tb_path_deactivate_hop(struct tb_port *port, int hop_index,
-				    bool clear_fc)
+int __tb_path_deactivate_hop(struct tb_port *port, int hop_index,
+			     bool clear_fc)
 {
 	struct tb_regs_hop hop;
 	ktime_t timeout;
 	int ret;
 
 	/* Disable the path */
-	ret = tb_port_read(port, &hop, TB_CFG_HOPS, 2 * hop_index, 2);
+	ret = tb_path_port_read(port, &hop, TB_CFG_HOPS, 2 * hop_index, 2);
 	if (ret)
 		return ret;
 
@@ -421,14 +455,14 @@ static int __tb_path_deactivate_hop(struct tb_port *port, int hop_index,
 
 	hop.enable = 0;
 
-	ret = tb_port_write(port, &hop, TB_CFG_HOPS, 2 * hop_index, 2);
+	ret = tb_path_port_write(port, &hop, TB_CFG_HOPS, 2 * hop_index, 2);
 	if (ret)
 		return ret;
 
 	/* Wait until it is drained */
 	timeout = ktime_add_ms(ktime_get(), port->pp_timeout_msec);
 	do {
-		ret = tb_port_read(port, &hop, TB_CFG_HOPS, 2 * hop_index, 2);
+		ret = tb_path_port_read(port, &hop, TB_CFG_HOPS, 2 * hop_index, 2);
 		if (ret)
 			return ret;
 
@@ -448,7 +482,7 @@ static int __tb_path_deactivate_hop(struct tb_port *port, int hop_index,
 				hop.egress_fc = 0;
 				hop.egress_shared_buffer = 0;
 
-				return tb_port_write(port, &hop, TB_CFG_HOPS,
+				return tb_path_port_write(port, &hop, TB_CFG_HOPS,
 						     2 * hop_index, 2);
 			}
 
@@ -493,6 +527,10 @@ static void __tb_path_deactivate_hops(struct tb_path *path, int first_hop)
 
 void tb_path_deactivate(struct tb_path *path)
 {
+	if (!path->path_length) {
+		path->activated = false;
+		return;
+	}
 	if (!path->activated) {
 		tb_WARN(path->tb, "trying to deactivate an inactive path\n");
 		return;
@@ -508,8 +546,6 @@ void tb_path_deactivate(struct tb_path *path)
 	path->activated = false;
 }
 
-#include "path-sleep.c"
-
 /**
  * tb_path_activate() - activate a path
  * @path: Path to activate
@@ -523,6 +559,9 @@ int tb_path_activate(struct tb_path *path)
 {
 	int i, res;
 	enum tb_path_port out_mask, in_mask;
+
+	if (!path->path_length)
+		return -EINVAL;
 	if (path->activated) {
 		tb_WARN(path->tb, "trying to activate already activated path\n");
 		return -EINVAL;
@@ -547,7 +586,7 @@ int tb_path_activate(struct tb_path *path)
 
 	/* Add non flow controlled credits. */
 	for (i = path->path_length - 1; i >= 0; i--) {
-		res = tb_port_add_nfc_credits(path->hops[i].in_port,
+		res = tb_path_add_nfc_credits(path->hops[i].in_port,
 					      path->hops[i].nfc_credits);
 		if (res) {
 			__tb_path_deallocate_nfc(path, i);
@@ -564,10 +603,10 @@ int tb_path_activate(struct tb_path *path)
 				path->hops[i].in_hop_index, path->clear_fc);
 
 		/* Needed for USB4 routers, read path config space before write */
-		res = tb_port_read(path->hops[i].in_port, &hop, TB_CFG_HOPS,
-				   2 * path->hops[i].in_hop_index, 2);
+		res = tb_path_port_read(path->hops[i].in_port, &hop, TB_CFG_HOPS,
+					2 * path->hops[i].in_hop_index, 2);
 		if (res)
-			goto err;
+			goto err_deactivate;
 
 		hop.next_hop = path->hops[i].next_hop_index;
 		hop.out_port = path->hops[i].out_port->port;
@@ -603,17 +642,17 @@ int tb_path_activate(struct tb_path *path)
 
 		tb_port_dbg(path->hops[i].in_port, "Writing hop %d\n", i);
 		tb_dump_hop(&path->hops[i], &hop);
-		res = tb_port_write(path->hops[i].in_port, &hop, TB_CFG_HOPS,
-				    2 * path->hops[i].in_hop_index, 2);
-		if (res) {
-			__tb_path_deactivate_hops(path, 0);
-			__tb_path_deallocate_nfc(path, 0);
-			goto err;
-		}
+		res = tb_path_port_write(path->hops[i].in_port, &hop, TB_CFG_HOPS,
+					 2 * path->hops[i].in_hop_index, 2);
+		if (res)
+			goto err_deactivate;
 	}
 	path->activated = true;
 	tb_dbg(path->tb, "%s path activation complete\n", path->name);
 	return 0;
+err_deactivate:
+	__tb_path_deactivate_hops(path, 0);
+	__tb_path_deallocate_nfc(path, 0);
 err:
 	tb_warn(path->tb, "%s path activation failed: %d\n", path->name, res);
 	return res;
@@ -659,3 +698,283 @@ bool tb_path_port_on_path(const struct tb_path *path, const struct tb_port *port
 
 	return false;
 }
+
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct tb_path_test_state {
+	struct tb_port *hop_ports[2];
+	struct tb_regs_hop regs[2];
+	int nfc_credits[2];
+	unsigned int read_calls;
+	unsigned int write_calls;
+	unsigned int hop1_reads;
+	bool fail_hop1_read;
+	bool hop1_read_failed;
+};
+
+static struct tb_path_test_state *tb_path_test_ctx;
+
+static int tb_path_test_port_idx(const struct tb_port *port)
+{
+	if (port == tb_path_test_ctx->hop_ports[0])
+		return 0;
+	if (port == tb_path_test_ctx->hop_ports[1])
+		return 1;
+	return -1;
+}
+
+static int tb_path_test_port_read_stub(struct tb_port *port, void *buffer,
+				       enum tb_cfg_space space, u32 offset,
+				       u32 length)
+{
+	int idx = tb_path_test_port_idx(port);
+
+	tb_path_test_ctx->read_calls++;
+	if (idx < 0 || space != TB_CFG_HOPS || length != 2)
+		return -EINVAL;
+
+	/*
+	 * Fail hop 1's activation read (the second read on hop 1, right after
+	 * __tb_path_deactivate_hop() confirmed hop 1 was inactive).
+	 */
+	if (idx == 1 && tb_path_test_ctx->fail_hop1_read &&
+	    !tb_path_test_ctx->hop1_read_failed &&
+	    tb_path_test_ctx->regs[0].enable) {
+		tb_path_test_ctx->hop1_reads++;
+		if (tb_path_test_ctx->hop1_reads == 2) {
+			tb_path_test_ctx->hop1_read_failed = true;
+			return -EIO;
+		}
+	}
+
+	memcpy(buffer, &tb_path_test_ctx->regs[idx], sizeof(struct tb_regs_hop));
+	return 0;
+}
+
+static int tb_path_test_port_write_stub(struct tb_port *port, const void *buffer,
+					enum tb_cfg_space space, u32 offset,
+					u32 length)
+{
+	int idx = tb_path_test_port_idx(port);
+
+	tb_path_test_ctx->write_calls++;
+	if (idx < 0 || space != TB_CFG_HOPS || length != 2)
+		return -EINVAL;
+
+	memcpy(&tb_path_test_ctx->regs[idx], buffer, sizeof(struct tb_regs_hop));
+	return 0;
+}
+
+static int tb_path_test_add_nfc_stub(struct tb_port *port, int credits)
+{
+	int idx = tb_path_test_port_idx(port);
+
+	if (idx < 0)
+		return -EINVAL;
+	tb_path_test_ctx->nfc_credits[idx] += credits;
+	return 0;
+}
+
+static void tb_path_test_destroy_ida(void *data)
+{
+	ida_destroy(data);
+}
+
+static void tb_path_test_sw_release(struct device *dev)
+{
+	/* Memory is owned by KUnit. */
+}
+
+static void tb_path_test_sw_put(void *data)
+{
+	struct tb_switch *sw = data;
+
+	put_device(&sw->dev);
+}
+
+static struct tb_switch *tb_path_test_alloc_switch(struct kunit *test,
+						   struct tb *tb, u64 route)
+{
+	struct tb_switch *sw;
+	int i, ret;
+
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	device_initialize(&sw->dev);
+	sw->dev.release = tb_path_test_sw_release;
+	ret = kunit_add_action_or_reset(test, tb_path_test_sw_put, sw);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	sw->tb = tb;
+	sw->config.route_lo = lower_32_bits(route);
+	sw->config.route_hi = upper_32_bits(route);
+	sw->config.max_port_number = 2;
+	sw->ports = kunit_kcalloc(test, 3, sizeof(*sw->ports), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw->ports);
+
+	for (i = 0; i <= 2; i++) {
+		sw->ports[i].sw = sw;
+		sw->ports[i].port = i;
+		sw->ports[i].config.max_in_hop_id = 8;
+		sw->ports[i].config.max_out_hop_id = 8;
+		sw->ports[i].pp_timeout_msec = 50;
+		ida_init(&sw->ports[i].in_hopids);
+		ret = kunit_add_action_or_reset(test, tb_path_test_destroy_ida,
+						&sw->ports[i].in_hopids);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		ida_init(&sw->ports[i].out_hopids);
+		ret = kunit_add_action_or_reset(test, tb_path_test_destroy_ida,
+						&sw->ports[i].out_hopids);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+	}
+
+	sw->ports[1].config.type = TB_TYPE_DP_HDMI_IN;
+	sw->ports[2].config.type = TB_TYPE_PORT;
+	return sw;
+}
+
+static void tb_path_test_activate_read_failure_rolls_back(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "tb_path_act_test");
+	struct tb_path_test_state st = {};
+	struct tb_nhi *nhi;
+	struct tb *tb;
+	struct tb_switch *sw0, *sw1;
+	struct tb_path *path;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	nhi->dev = dev;
+	tb->nhi = nhi;
+
+	sw0 = tb_path_test_alloc_switch(test, tb, 0);
+	sw1 = tb_path_test_alloc_switch(test, tb, 1);
+
+	path = kunit_kzalloc(test, struct_size(path, hops, 2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, path);
+	path->tb = tb;
+	path->name = "test-rollback";
+	path->path_length = 2;
+	path->hops[0].in_port = &sw0->ports[1];
+	path->hops[0].out_port = &sw0->ports[2];
+	path->hops[0].in_hop_index = 8;
+	path->hops[0].next_hop_index = 8;
+	path->hops[0].in_counter_index = -1;
+	path->hops[0].nfc_credits = 5;
+	path->hops[1].in_port = &sw1->ports[2];
+	path->hops[1].out_port = &sw1->ports[1];
+	path->hops[1].in_hop_index = 8;
+	path->hops[1].next_hop_index = 8;
+	path->hops[1].in_counter_index = -1;
+	path->hops[1].nfc_credits = 18;
+
+	st.hop_ports[0] = &sw0->ports[1];
+	st.hop_ports[1] = &sw1->ports[2];
+	st.fail_hop1_read = true;
+	tb_path_test_ctx = &st;
+
+	kunit_activate_static_stub(test, tb_path_port_read,
+				   tb_path_test_port_read_stub);
+	kunit_activate_static_stub(test, tb_path_port_write,
+				   tb_path_test_port_write_stub);
+	kunit_activate_static_stub(test, tb_path_add_nfc_credits,
+				   tb_path_test_add_nfc_stub);
+
+	KUNIT_EXPECT_EQ(test, tb_path_activate(path), -EIO);
+	KUNIT_EXPECT_TRUE(test, st.hop1_read_failed);
+	KUNIT_EXPECT_FALSE(test, path->activated);
+	/* Hop 0 was activated then rolled back on hop 1 read error. */
+	KUNIT_EXPECT_FALSE(test, st.regs[0].enable);
+	KUNIT_EXPECT_EQ(test, st.nfc_credits[0], 0);
+	KUNIT_EXPECT_EQ(test, st.nfc_credits[1], 0);
+
+	tb_path_test_ctx = NULL;
+}
+
+static void tb_path_test_alloc_releases_in_hopid_on_out_failure(struct kunit *test)
+{
+	struct tb_switch *sw = tb_path_test_alloc_switch(test, NULL, 0);
+	struct tb_port *in_port = &sw->ports[1];
+	struct tb_port *out_port = &sw->ports[2];
+	struct tb_path *path;
+	int hop;
+
+	/* Occupy dst_hopid=8 on out_port so tb_port_alloc_out_hopid() fails. */
+	hop = tb_port_alloc_out_hopid(out_port, 8, 8);
+	KUNIT_ASSERT_EQ(test, hop, 8);
+
+	path = tb_path_alloc(NULL, in_port, 8, out_port, 8, 0, "fail-out");
+	KUNIT_EXPECT_NULL(test, path);
+
+	/* in_hopid=8 must have been released on error (re-alloc succeeds). */
+	hop = tb_port_alloc_in_hopid(in_port, 8, 8);
+	KUNIT_EXPECT_EQ(test, hop, 8);
+	if (hop >= 0)
+		tb_port_release_in_hopid(in_port, hop);
+	tb_port_release_out_hopid(out_port, 8);
+}
+
+static void tb_path_test_rejects_zero_hop_paths(struct kunit *test)
+{
+	struct tb_switch *sw = tb_path_test_alloc_switch(test, NULL, 0);
+	struct tb_path empty = {
+		.name = "empty",
+		.path_length = 0,
+		.activated = true,
+	};
+
+	KUNIT_EXPECT_NULL(test, tb_path_alloc(NULL, &sw->ports[1], 8,
+					      &sw->ports[1], 8, 0, "self"));
+
+	KUNIT_EXPECT_EQ(test, tb_path_activate(&empty), -EINVAL);
+	tb_path_deactivate(&empty);
+	KUNIT_EXPECT_FALSE(test, empty.activated);
+}
+
+static void tb_path_test_discover_guards_neg_hopid_and_zero_hops(struct kunit *test)
+{
+	struct tb_path_test_state st = {};
+	struct tb_switch *sw = tb_path_test_alloc_switch(test, NULL, 0);
+	struct tb_port *sentinel = &sw->ports[2];
+	struct tb_port *last = sentinel;
+
+	st.hop_ports[0] = &sw->ports[1];
+	tb_path_test_ctx = &st;
+	kunit_activate_static_stub(test, tb_path_port_read,
+				   tb_path_test_port_read_stub);
+
+	/* Negative src_hopid with NULL dst must fail without config reads. */
+	KUNIT_EXPECT_NULL(test, tb_path_discover(&sw->ports[1], -1, NULL, -1,
+						 &last, "neg", false));
+	KUNIT_EXPECT_EQ(test, st.read_calls, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, last, sentinel);
+
+	/* First hop disabled (num_hops == 0) must return NULL, leaving last untouched. */
+	st.regs[0].enable = 0;
+	KUNIT_EXPECT_NULL(test, tb_path_discover(&sw->ports[1], 8, NULL, -1,
+						 &last, "disabled", false));
+	KUNIT_EXPECT_EQ(test, st.read_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, last, sentinel);
+
+	tb_path_test_ctx = NULL;
+}
+
+static struct kunit_case tb_path_test_cases[] = {
+	KUNIT_CASE(tb_path_test_activate_read_failure_rolls_back),
+	KUNIT_CASE(tb_path_test_alloc_releases_in_hopid_on_out_failure),
+	KUNIT_CASE(tb_path_test_rejects_zero_hop_paths),
+	KUNIT_CASE(tb_path_test_discover_guards_neg_hopid_and_zero_hops),
+	{ }
+};
+
+static struct kunit_suite tb_path_test_suite = {
+	.name = "thunderbolt_path",
+	.test_cases = tb_path_test_cases,
+};
+
+kunit_test_suite(tb_path_test_suite);
+#endif

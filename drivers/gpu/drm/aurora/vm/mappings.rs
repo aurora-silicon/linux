@@ -391,11 +391,143 @@ impl Mappings {
     }
 }
 
-/// Maximum batch size for per-range TLB invalidation before falling back to an ASID flush.
-pub(super) const MAX_COALESCED_TLBI_RANGES: usize = 16;
+/// Maximum disjoint spans tracked for range TLB invalidation before falling back to an ASID flush.
+pub(super) const MAX_COALESCED_TLBI_RANGES: usize = 32;
+
+/// Maximum op count scanned when a batch contains out-of-order (non-monotone) VAs, bounding the
+/// pairwise overlap check in `next_disjoint_run` to O(1) work per op.
+pub(super) const DISJOINT_RUN_UNORDERED_CAP: usize = 64;
+
+/// Fixed-capacity sorted set of disjoint half-open `[start, end)` VA spans with online coalescing.
+///
+/// Adjacent or overlapping ranges merge immediately on insertion, so multi-op sparse binds with
+/// hundreds of contiguous tiles collapse into a handful of spans without prematurely falling back
+/// to an ASID flush. If inserting a disjoint span would exceed capacity, `overflowed` latches
+/// fail-closed so callers fall back to `tlbi_asid`.
+#[derive(Clone, Copy)]
+pub(crate) struct TlbiSpans {
+    spans: [(u64, u64); MAX_COALESCED_TLBI_RANGES],
+    len: usize,
+    overflowed: bool,
+}
+
+impl Default for TlbiSpans {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TlbiSpans {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            spans: [(0, 0); MAX_COALESCED_TLBI_RANGES],
+            len: 0,
+            overflowed: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.overflowed = false;
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0 && !self.overflowed
+    }
+
+    #[inline]
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[(u64, u64)] {
+        &self.spans[..self.len]
+    }
+
+    /// Insert `[va, va + size)`, merging immediately with any overlapping or adjacent spans.
+    pub(crate) fn insert(&mut self, va: u64, size: u64) {
+        if size == 0 || self.overflowed {
+            return;
+        }
+        let end = va.saturating_add(size);
+        if end <= va {
+            return;
+        }
+        let mut lo = 0usize;
+        while lo < self.len && self.spans[lo].1 < va {
+            lo += 1;
+        }
+        let mut hi = lo;
+        while hi < self.len && self.spans[hi].0 <= end {
+            hi += 1;
+        }
+        if lo < hi {
+            let merged_start = va.min(self.spans[lo].0);
+            let merged_end = end.max(self.spans[hi - 1].1);
+            self.spans[lo] = (merged_start, merged_end);
+            let drop = hi - lo - 1;
+            if drop != 0 {
+                self.spans.copy_within(hi..self.len, lo + 1);
+                self.len -= drop;
+            }
+            return;
+        }
+        if self.len == MAX_COALESCED_TLBI_RANGES {
+            self.overflowed = true;
+            return;
+        }
+        if lo < self.len {
+            self.spans.copy_within(lo..self.len, lo + 1);
+        }
+        self.spans[lo] = (va, end);
+        self.len += 1;
+    }
+
+    /// Whether `[va, va + size)` overlaps any tracked span (fail-closed `true` on overflow).
+    pub(crate) fn overlaps(&self, va: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        if self.overflowed {
+            return true;
+        }
+        let end = va.saturating_add(size);
+        if end <= va {
+            return false;
+        }
+        for &(s, e) in self.as_slice() {
+            if s >= end {
+                break;
+            }
+            if e > va {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Merge all spans (or overflow state) from `other` into `self`.
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        if other.overflowed {
+            self.overflowed = true;
+            return;
+        }
+        for &(s, e) in other.as_slice() {
+            self.insert(s, e - s);
+            if self.overflowed {
+                return;
+            }
+        }
+    }
+}
 
 /// Sort and merge overlapping or adjacent `(va, size)` ranges into disjoint half-open `[start, end)`
 /// spans in `out`, skipping empty ranges. Returns the number of merged spans written to `out`.
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn coalesce_va_ranges(
     ranges: impl IntoIterator<Item = (u64, u64)>,
     out: &mut [(u64, u64)],
@@ -405,37 +537,96 @@ pub(crate) fn coalesce_va_ranges(
         if size == 0 {
             continue;
         }
-        if len == out.len() {
-            break;
-        }
         let end = va.saturating_add(size);
         if end <= va {
             continue;
         }
-        let mut i = len;
-        while i > 0 && out[i - 1].0 > va {
-            out[i] = out[i - 1];
-            i -= 1;
+        let mut lo = 0usize;
+        while lo < len && out[lo].1 < va {
+            lo += 1;
         }
-        out[i] = (va, end);
-        len += 1;
-    }
-    if len <= 1 {
-        return len;
-    }
-    let mut w = 0usize;
-    for r in 1..len {
-        let (start, end) = out[r];
-        if start <= out[w].1 {
-            if end > out[w].1 {
-                out[w].1 = end;
+        let mut hi = lo;
+        while hi < len && out[hi].0 <= end {
+            hi += 1;
+        }
+        if lo < hi {
+            out[lo] = (va.min(out[lo].0), end.max(out[hi - 1].1));
+            let drop = hi - lo - 1;
+            if drop != 0 {
+                out.copy_within(hi..len, lo + 1);
+                len -= drop;
             }
-        } else {
-            w += 1;
-            out[w] = (start, end);
+        } else if len < out.len() {
+            if lo < len {
+                out.copy_within(lo..len, lo + 1);
+            }
+            out[lo] = (va, end);
+            len += 1;
         }
     }
-    w + 1
+    len
+}
+
+/// Return `run_end > start` such that every pair of ops in `ops[start..run_end]` covers strictly
+/// disjoint VA ranges. Monotone increasing or decreasing VA sequences are verified in O(1) per op;
+/// out-of-order sequences scan up to `DISJOINT_RUN_UNORDERED_CAP` ops so partitioning stays O(N).
+pub(super) fn next_disjoint_run(
+    ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+    start: usize,
+) -> usize {
+    if start >= ops.len() {
+        return start;
+    }
+    let mut min_va = u64::MAX;
+    let mut max_end = 0u64;
+    let first = &ops[start].0;
+    if first.size != 0 {
+        let first_end = first.va.saturating_add(first.size);
+        if first_end > first.va {
+            min_va = first.va;
+            max_end = first_end;
+        }
+    }
+    let mut end = start + 1;
+    while end < ops.len() {
+        let op = &ops[end].0;
+        let op_va = op.va;
+        let op_end = op_va.saturating_add(op.size);
+        if op.size == 0 || op_end <= op_va {
+            end += 1;
+            continue;
+        }
+        if min_va > max_end {
+            min_va = op_va;
+            max_end = op_end;
+            end += 1;
+            continue;
+        }
+        if op_va >= max_end {
+            max_end = op_end;
+            end += 1;
+            continue;
+        }
+        if op_end <= min_va {
+            min_va = op_va;
+            end += 1;
+            continue;
+        }
+        if end - start >= DISJOINT_RUN_UNORDERED_CAP {
+            break;
+        }
+        let overlaps = ops[start..end].iter().any(|(prev, _)| {
+            let prev_end = prev.va.saturating_add(prev.size);
+            prev.size != 0 && prev_end > prev.va && op_va < prev_end && op_end > prev.va
+        });
+        if overlaps {
+            break;
+        }
+        min_va = min_va.min(op_va);
+        max_end = max_end.max(op_end);
+        end += 1;
+    }
+    end
 }
 
 /// Reclaim emptied L3/L2 tables after `apply_batch`. On success, non-`UNMAP` ops always leave
@@ -478,7 +669,8 @@ fn reclaim_bind_batch_pt_inner(
 }
 
 /// Issue post-batch TLB invalidations for `asid`, coalescing overlapping or adjacent VA ranges
-/// into disjoint spans so multi-op sparse binds issue one range TLBI per contiguous span.
+/// online into disjoint spans so multi-op sparse binds issue range TLBIs under one `dsb sy`
+/// barrier pair instead of falling back to an ASID flush based on raw op count.
 #[inline(never)]
 pub(super) fn tlbi_bind_batch(
     uat: &Uat,
@@ -490,15 +682,19 @@ pub(super) fn tlbi_bind_batch(
     if asid == 0 {
         return;
     }
-    if reclaimed_l2 || ops.len() > MAX_COALESCED_TLBI_RANGES || total_pages > 2048 {
+    if reclaimed_l2 || total_pages > 2048 {
         uat.tlbi_asid(asid);
         return;
     }
-    let mut spans = [(0u64, 0u64); MAX_COALESCED_TLBI_RANGES];
-    let n = coalesce_va_ranges(ops.iter().map(|(op, _)| (op.va, op.size)), &mut spans);
-    for &(start, end) in &spans[..n] {
-        uat.tlbi_range(asid, start, end - start);
+    let mut spans = TlbiSpans::new();
+    for (op, _) in ops {
+        spans.insert(op.va, op.size);
+        if spans.overflowed() {
+            uat.tlbi_asid(asid);
+            return;
+        }
     }
+    uat.tlbi_ranges(asid, spans.as_slice());
 }
 
 /// Unmap `ranges` in two steps: rewrite GPU-cached leaves uncached and invalidate the TLB, so that
@@ -545,41 +741,70 @@ pub(super) fn unmap_ranges(
 
 #[derive(Default)]
 pub(crate) struct BindBreaks {
-    pending: Option<(u64, u64)>,
+    pending_unmaps: TlbiSpans,
 }
 
 impl BindBreaks {
     #[inline]
     pub(crate) fn has_pending(&self) -> bool {
-        self.pending.is_some()
+        !self.pending_unmaps.is_empty()
     }
 
-    pub(crate) fn clear(
-        &mut self, pt: &mut PgTable, va: u64, size: u64, unmap: bool,
-    ) -> Option<(u64, u64)> {
-        let end = va + size;
-        if pt.clear_range(va, size) != 0 {
-            self.pending = Some(match self.pending {
-                Some((lo, hi)) => (lo.min(va), hi.max(end)),
-                None => (va, end),
-            });
+    #[inline]
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending_unmaps.clear();
+    }
+
+    /// Pass 1 (Break) for one op inside a pairwise-disjoint run: clears any live PTEs in
+    /// `[va, va + size)`, deferring `UNMAP` breaks into `pending_unmaps` while recording `MAP*`
+    /// overwrites (and flagging any overlap with prior `pending_unmaps`) in `make_breaks`.
+    pub(crate) fn break_op(
+        &mut self,
+        pt: &mut PgTable,
+        va: u64,
+        size: u64,
+        unmap: bool,
+        make_breaks: &mut TlbiSpans,
+        flush_pending_unmaps: &mut bool,
+    ) {
+        let cleared = pt.clear_range(va, size) != 0;
+        if unmap {
+            if cleared {
+                self.pending_unmaps.insert(va, size);
+            }
+        } else {
+            if cleared {
+                make_breaks.insert(va, size);
+            }
+            if !*flush_pending_unmaps && self.pending_unmaps.overlaps(va, size) {
+                *flush_pending_unmaps = true;
+            }
         }
-        let (lo, hi) = self.pending?;
-        if unmap || end <= lo || va >= hi {
-            return None;
+    }
+
+    /// Finalize Pass 1 of a pairwise-disjoint run by folding any overlapped `pending_unmaps` into
+    /// `make_breaks` before the caller issues the coalesced Break-Before-Make TLBI.
+    pub(crate) fn finish_break_run(
+        &mut self,
+        make_breaks: &mut TlbiSpans,
+        flush_pending_unmaps: bool,
+    ) {
+        if flush_pending_unmaps {
+            make_breaks.merge_from(&self.pending_unmaps);
+            self.pending_unmaps.clear();
         }
-        self.pending = None;
-        Some((lo, hi - lo))
     }
 }
 
-pub(crate) fn downgrade_cached_range(
-    pt: &mut PgTable, mappings: &mut Mappings, va: u64, size: u64,
-) -> Option<(u64, u64)> {
+pub(crate) fn downgrade_cached_range_spans(
+    pt: &mut PgTable,
+    mappings: &mut Mappings,
+    va: u64,
+    size: u64,
+    spans: &mut TlbiSpans,
+) {
     let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
     let end = va.saturating_add(size);
-    let mut lo = u64::MAX;
-    let mut hi = 0u64;
     mappings.for_each_overlapping(va, size, |m_va, m| {
         if m.prot & cached == 0 {
             return;
@@ -588,11 +813,23 @@ pub(crate) fn downgrade_cached_range(
         let ov_hi = end.min(m_va.saturating_add(m.size));
         if ov_lo < ov_hi {
             pt.reprot_user(ov_lo, ov_hi - ov_lo, m.prot & !cached);
-            lo = lo.min(ov_lo);
-            hi = hi.max(ov_hi);
+            spans.insert(ov_lo, ov_hi - ov_lo);
         }
     });
-    (lo < hi).then_some((lo, hi))
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn downgrade_cached_range(
+    pt: &mut PgTable, mappings: &mut Mappings, va: u64, size: u64,
+) -> Option<(u64, u64)> {
+    let mut spans = TlbiSpans::new();
+    downgrade_cached_range_spans(pt, mappings, va, size, &mut spans);
+    let s = spans.as_slice();
+    if s.is_empty() {
+        None
+    } else {
+        Some((s[0].0, s[s.len() - 1].1))
+    }
 }
 
 pub(super) const MAX_TS_VMAPS: usize = 8;

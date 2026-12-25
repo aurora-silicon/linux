@@ -844,16 +844,25 @@ mod tests {
         let mut brk = vm::BindBreaks::default();
         let (pg, va) = (0x4000, 0x200_0000 - 0x4000);
         ok!(pt.prepare(va, 3 * pg));
-        eqs!(brk.clear(&mut pt, va, 3 * pg, false) => None);
+        let run_one = |brk: &mut vm::BindBreaks, pt: &mut uat::PgTable, va, sz, unmap| {
+            let mut make = vm::TlbiSpans::new();
+            let mut flush = false;
+            brk.break_op(pt, va, sz, unmap, &mut make, &mut flush);
+            brk.finish_break_run(&mut make, flush);
+            make
+        };
+        checks!(run_one(&mut brk, &mut pt, va, 3 * pg, false).is_empty());
         pt.write_user(va, 3 * pg, VM_RO, |_| 0x4000_0000);
-        eqs!(brk.clear(&mut pt, va, 2 * pg, false) => Some((va, 2 * pg)),
+        let make = run_one(&mut brk, &mut pt, va, 2 * pg, false);
+        eqs!(make.as_slice() => &[(va, va + 2 * pg)],
             pt.lookup(va) => 0, pt.lookup(va + pg) => 0);
         checks!(pt.lookup(va + 2 * pg) != 0);
         pt.write_user(va, 2 * pg, VM_RO, |_| 0x5000_0000);
-        eqs!(pt.lookup(va) & uat::PTE_ADDR_MASK => 0x5000_0000,
-            brk.clear(&mut pt, va, pg, true) => None,
-            brk.clear(&mut pt, va, pg, false) => Some((va, pg)),
-            brk.clear(&mut pt, va, pg, false) => None);
+        eqs!(pt.lookup(va) & uat::PTE_ADDR_MASK => 0x5000_0000);
+        checks!(run_one(&mut brk, &mut pt, va, pg, true).is_empty(), brk.has_pending());
+        let make = run_one(&mut brk, &mut pt, va, pg, false);
+        eqs!(make.as_slice() => &[(va, va + pg)]);
+        checks!(!brk.has_pending(), run_one(&mut brk, &mut pt, va, pg, false).is_empty());
     }
 
     #[test]
@@ -13554,7 +13563,10 @@ mod tests {
         checks!(spec.is_sksm_v26b123(), spec.has_sksm_gtp_slices(), !spec.is_m5_family(),
                 !spec.is_classic(), spec.has_flag(chip::CHIP_F_CLEAN_TABLES),
                 spec.has_flag(chip::CHIP_F_PAGE_TLBI),
-                spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS));
+                spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS),
+                spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS),
+                spec.firmware_render_cross_waits(),
+                spec.firmware_cross_waits());
         let rw = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RW);
         let ro = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RO);
         eqs!(spec.max_tile_buffer_bytes => 49152, spec.max_mesh_workgroups => 256,

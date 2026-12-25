@@ -382,11 +382,11 @@ impl Vm {
                             let asid = g.binding.asid();
                             let need_full = reclaimed_l2 || g.pt.take_need_full_tlbi();
                             let freed = g.pt.take_freed_pt();
-                            /* Pure-MAP / overwrite-only batches already ran break-before-make
-                             * TLBIs inside `BindBreaks::clear` and unlinked no page tables.
-                             * Publish PTEs with `dsb_sy`, drop `Vm::inner`, and run the final
-                             * post-MAP TLBI outside `Vm::inner` so concurrent binds and kicks
-                             * never wait behind TLBI. */
+                            /* Pure-MAP / overwrite-only batches already ran coalesced
+                             * break-before-make TLBIs inside `apply_disjoint_run` and unlinked no
+                             * page tables. Publish PTEs with `dsb_sy`, drop `Vm::inner`, and run
+                             * the final post-MAP TLBI outside `Vm::inner` so concurrent binds and
+                             * kicks never wait behind TLBI. */
                             let defer_tlbi = res.is_ok()
                                 && !has_unmap
                                 && !has_pending_unmap_tlbi
@@ -439,6 +439,167 @@ impl Vm {
     }
 
     #[inline(never)]
+    fn tlbi_spans_or_dsb(&self, asid: u32, spans: &TlbiSpans) {
+        if spans.is_empty() {
+            return;
+        }
+        if asid == 0 {
+            shim::dsb_sy();
+            return;
+        }
+        if spans.overflowed() {
+            self.uat.tlbi_asid(asid);
+        } else {
+            self.uat.tlbi_ranges(asid, spans.as_slice());
+        }
+    }
+
+    #[inline(never)]
+    fn downgrade_cached_ops(
+        &self,
+        g: &mut VmInner,
+        ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+        asid: u32,
+        filter: Option<(u64, u64)>,
+    ) -> bool {
+        let mut dg_spans = TlbiSpans::new();
+        for (op, _) in ops {
+            if let Some((f_lo, f_hi)) = filter {
+                let op_end = op.va.saturating_add(op.size);
+                if op.va >= f_hi || op_end <= f_lo {
+                    continue;
+                }
+            }
+            downgrade_cached_range_spans(
+                &mut g.pt,
+                &mut g.mappings,
+                op.va,
+                op.size,
+                &mut dg_spans,
+            );
+        }
+        if !dg_spans.is_empty() {
+            if g.pt.take_need_full_tlbi() || dg_spans.overflowed() {
+                if asid != 0 {
+                    self.uat.tlbi_asid(asid);
+                } else {
+                    shim::dsb_sy();
+                }
+                return true;
+            }
+            self.tlbi_spans_or_dsb(asid, &dg_spans);
+        }
+        false
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_disjoint_run(
+        &self,
+        g: &mut VmInner,
+        ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+        pages: &[Option<gem::BoPages<'_>>],
+        asid: u32,
+        cached_bit: u32,
+        batch_cached: &mut Option<(u64, u64)>,
+        breaks: &mut BindBreaks,
+        dropped: &mut KVVec<ARef<AuroraBo>>,
+        prep_nodes: &mut KVec<MapNode>,
+    ) {
+        if let Some(bc) = *batch_cached {
+            if self.downgrade_cached_ops(g, ops, asid, Some(bc)) {
+                breaks.clear_pending();
+            }
+        }
+
+        /* Pass 1 (Break): clear existing PTEs across all pairwise-disjoint ops in this run and
+         * issue one coalesced TLBI pass before writing any replacement PTEs. */
+        let mut make_breaks = TlbiSpans::new();
+        let mut flush_pending_unmaps = false;
+        for (op, _) in ops {
+            let unmap = op.op == uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP;
+            breaks.break_op(
+                &mut g.pt,
+                op.va,
+                op.size,
+                unmap,
+                &mut make_breaks,
+                &mut flush_pending_unmaps,
+            );
+        }
+        breaks.finish_break_run(&mut make_breaks, flush_pending_unmaps);
+        if !make_breaks.is_empty() {
+            if g.pt.take_need_full_tlbi() || make_breaks.overflowed() {
+                if asid != 0 {
+                    self.uat.tlbi_asid(asid);
+                } else {
+                    shim::dsb_sy();
+                }
+                breaks.clear_pending();
+            } else {
+                self.tlbi_spans_or_dsb(asid, &make_breaks);
+            }
+        }
+
+        /* Pass 2 (Make): install replacement PTEs and update the mapping tree. */
+        for ((op, bo_opt), pages) in ops.iter().zip(pages) {
+            let mapped_bo = match op.op {
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
+                    let prot = bo_opt
+                        .as_ref()
+                        .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
+                    if let Some(pages) = pages {
+                        let mut stream = pages.stream();
+                        g.pt.write_user(op.va, op.size, prot, |i| stream.page(i));
+                    }
+                    Some((prot, false))
+                }
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
+                    let prot = bo_opt
+                        .as_ref()
+                        .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
+                    if let Some(pages) = pages {
+                        let page = pages.stream().page(0);
+                        g.pt.write_user(op.va, op.size, prot, |_| page);
+                    }
+                    Some((prot, true))
+                }
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
+                    g.pt.write_const(op.va, op.size, CONST_ZERO);
+                    None
+                }
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
+                    g.pt.write_const(op.va, op.size, CONST_SCRATCH);
+                    None
+                }
+                _ => None,
+            };
+            g.mappings.clear_with(op.va, op.size, dropped, prep_nodes);
+            if let Some((prot, single_page)) = mapped_bo {
+                if prot & cached_bit != 0 {
+                    let op_end = op.va.saturating_add(op.size);
+                    *batch_cached = Some(match *batch_cached {
+                        Some((lo, hi)) => (lo.min(op.va), hi.max(op_end)),
+                        None => (op.va, op_end),
+                    });
+                }
+                g.mappings.insert_from(
+                    op.va,
+                    VmMapping {
+                        size: op.size,
+                        bo_offset: op.bo_offset,
+                        prot,
+                        single_page,
+                        evicted: false,
+                        _bo: bo_opt.clone(),
+                    },
+                    prep_nodes,
+                );
+            }
+        }
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn apply_batch(
         &self,
@@ -480,103 +641,26 @@ impl Vm {
         let cached_bit = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
         let asid = g.binding.asid();
         if any_cached {
-            let mut dg_lo = u64::MAX;
-            let mut dg_hi = 0u64;
-            for (op, _) in ops {
-                if let Some((lo, hi)) =
-                    downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
-                {
-                    dg_lo = dg_lo.min(lo);
-                    dg_hi = dg_hi.max(hi);
-                }
-            }
-            if dg_lo < dg_hi {
-                if g.pt.take_need_full_tlbi() {
-                    self.tlbi_bound(asid);
-                } else {
-                    self.tlbi_range_or_dsb(asid, dg_lo, dg_hi - dg_lo);
-                }
-            }
+            let _ = self.downgrade_cached_ops(g, ops, asid, None);
         }
 
         let mut batch_cached: Option<(u64, u64)> = None;
         let mut breaks = BindBreaks::default();
-        for ((op, bo_opt), pages) in ops.iter().zip(pages) {
-            if let Some((bc_lo, bc_hi)) = batch_cached {
-                let op_end = op.va + op.size;
-                if op.va < bc_hi && op_end > bc_lo {
-                    if let Some((lo, hi)) =
-                        downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
-                    {
-                        if g.pt.take_need_full_tlbi() {
-                            self.tlbi_bound(asid);
-                        } else {
-                            self.tlbi_range_or_dsb(asid, lo, hi - lo);
-                        }
-                    }
-                }
-            }
-            let unmap = op.op == uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP;
-            if let Some((va, size)) = breaks.clear(&mut g.pt, op.va, op.size, unmap) {
-                if g.pt.take_need_full_tlbi() {
-                    self.tlbi_bound(asid);
-                } else {
-                    self.tlbi_range_or_dsb(asid, va, size);
-                }
-            }
-            let mapped_bo = match op.op {
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
-                    let prot = bo_opt
-                        .as_ref()
-                        .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                    if let Some(pages) = pages {
-                        let mut stream = pages.stream();
-                        g.pt.write_user(op.va, op.size, prot, |i| stream.page(i));
-                    }
-                    Some((prot, false))
-                }
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
-                    let prot = bo_opt
-                        .as_ref()
-                        .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                    if let Some(pages) = pages {
-                        let page = pages.stream().page(0);
-                        g.pt.write_user(op.va, op.size, prot, |_| page);
-                    }
-                    Some((prot, true))
-                }
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
-                    g.pt.write_const(op.va, op.size, CONST_ZERO);
-                    None
-                }
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
-                    g.pt.write_const(op.va, op.size, CONST_SCRATCH);
-                    None
-                }
-                _ => None,
-            };
-            g.mappings.clear_with(op.va, op.size, dropped, prep_nodes);
-            if let Some((prot, single_page)) = mapped_bo {
-                if prot & cached_bit != 0 {
-                    let op_end = op.va + op.size;
-                    batch_cached = Some(match batch_cached {
-                        Some((lo, hi)) => (lo.min(op.va), hi.max(op_end)),
-                        None => (op.va, op_end),
-                    });
-                }
-                g.mappings.insert_from(
-                    op.va,
-                    VmMapping {
-                        size: op.size,
-                        bo_offset: op.bo_offset,
-                        prot,
-                        single_page,
-                        evicted: false,
-                        _bo: bo_opt.clone(),
-                    },
-                    prep_nodes,
-                );
-            }
+        let mut run_start = 0usize;
+        while run_start < ops.len() {
+            let run_end = next_disjoint_run(ops, run_start);
+            self.apply_disjoint_run(
+                g,
+                &ops[run_start..run_end],
+                &pages[run_start..run_end],
+                asid,
+                cached_bit,
+                &mut batch_cached,
+                &mut breaks,
+                dropped,
+                prep_nodes,
+            );
+            run_start = run_end;
         }
         stage(5, g.pt.clean_ticks, None);
         (Ok(()), breaks.has_pending())

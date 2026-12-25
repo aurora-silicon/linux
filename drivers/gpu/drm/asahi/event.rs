@@ -91,7 +91,7 @@ impl PartialOrd for EventValue {
 
 impl Ord for EventValue {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.delta(other).cmp(&0)
+        (self.0.wrapping_sub(other.0) as i32).cmp(&0)
     }
 }
 
@@ -318,21 +318,46 @@ impl EventManager {
 
     /// Resets all event stamps and owners before a cold firmware restart.
     pub(crate) fn reset_for_cold_restart(&self) {
-        self.alloc.with_inner(|inner| {
-            for slot in 0..NUM_EVENTS {
-                inner.stamps[slot as usize]
-                    .0
-                    .store(slot << 24, Ordering::Relaxed);
-                inner.fw_stamps[slot as usize].0.store(0, Ordering::Relaxed);
-                inner.owners[slot as usize] = None;
-            }
+        drain_slots_outside_lock(NUM_EVENTS as usize, |start, batch| {
+            self.alloc.with_inner(|inner| {
+                for (offset, dst) in batch.iter_mut().enumerate() {
+                    let slot = start + offset;
+                    inner.stamps[slot]
+                        .0
+                        .store((slot as u32) << 24, Ordering::Relaxed);
+                    inner.fw_stamps[slot].0.store(0, Ordering::Relaxed);
+                    *dst = inner.owners[slot].take();
+                }
+            });
         });
+    }
+}
+
+/// Moves slot owners out of a locked table in fixed-size stack batches and drops
+/// them after each lock release, preventing self-deadlock if dropping an owner
+/// releases its `slotalloc::Guard`.
+fn drain_slots_outside_lock<T>(
+    total: usize,
+    mut take_batch: impl FnMut(usize, &mut [Option<T>]),
+) {
+    const BATCH: usize = 16;
+    let mut start = 0usize;
+
+    while start < total {
+        let len = cmp::min(BATCH, total - start);
+        let mut dropped: [Option<T>; BATCH] = [const { None }; BATCH];
+        take_batch(start, &mut dropped[..len]);
+        drop(dropped);
+        start += len;
     }
 }
 
 #[kunit_tests(asahi_event_slot_owner)]
 mod tests {
-    use super::{count_live_owners, fail_all_slots, slot_owner, NUM_EVENTS};
+    use super::{
+        count_live_owners, drain_slots_outside_lock, fail_all_slots, slot_owner, EventValue,
+        NUM_EVENTS,
+    };
     use crate::slotalloc;
     use core::sync::atomic::{AtomicU32, Ordering};
     use kernel::{
@@ -511,6 +536,117 @@ mod tests {
         assert_eq!(wq0.failed.load(Ordering::Relaxed), 1);
         assert_eq!(wq1.failed.load(Ordering::Relaxed), 1);
         assert_eq!(wq2.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(alloc.with_inner(|d| count_live_owners(&d.owners)), 0);
+    }
+
+    #[test]
+    fn event_value_ord_is_antisymmetric_across_low_bits_and_wrap() {
+        let cmd = EventValue::from_raw(0x100);
+        for low in [0x001u32, 0x07f, 0x0ff] {
+            let fw = EventValue::from_raw(low);
+            assert!(fw < cmd);
+            assert!(cmd > fw);
+            assert!(!(cmd <= fw));
+            assert_ne!(cmd, fw);
+            assert_eq!(cmd.cmp(&fw), core::cmp::Ordering::Greater);
+            assert_eq!(fw.cmp(&cmd), core::cmp::Ordering::Less);
+        }
+
+        // Exact equality matches Eq.
+        assert_eq!(
+            cmd.cmp(&EventValue::from_raw(0x100)),
+            core::cmp::Ordering::Equal
+        );
+
+        // Modular wrap-around across u32::MAX preserves strict ordering.
+        let before = EventValue::from_raw(0xffff_ff00);
+        let after = EventValue::from_raw(0x0000_0100);
+        assert!(before < after);
+        assert!(after > before);
+        assert!(!(after <= before));
+    }
+
+    #[test]
+    fn cold_restart_drops_owners_outside_slot_allocator_lock() {
+        struct TestSlot;
+
+        struct TestTable {
+            owners: KVec<Option<Arc<TestWq>>>,
+        }
+
+        #[pin_data(PinnedDrop)]
+        struct TestWq {
+            dropped: Arc<AtomicU32>,
+            #[pin]
+            guard: Mutex<Option<slotalloc::Guard<TestSlot>>>,
+        }
+
+        #[pinned_drop]
+        impl PinnedDrop for TestWq {
+            fn drop(self: Pin<&mut Self>) {
+                // Dropping the guard re-acquires the SlotAllocator mutex; if
+                // drain_slots_outside_lock dropped us inside with_inner(), this
+                // would self-deadlock under PROVE_LOCKING.
+                let g = self.guard.lock().take();
+                drop(g);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        impl slotalloc::SlotItem for TestSlot {
+            type Data = TestTable;
+
+            fn release(&mut self, data: &mut Self::Data, slot: u32) {
+                data.owners[slot as usize] = None;
+            }
+        }
+
+        let mut owners = KVec::new();
+        for _ in 0..(NUM_EVENTS as usize) {
+            owners.push(None, GFP_KERNEL).unwrap();
+        }
+        let alloc = slotalloc::SlotAllocator::new(
+            NUM_EVENTS,
+            TestTable { owners },
+            |_, _| Some(TestSlot),
+            c_str!("EventManager::ColdResetTest"),
+            static_lock_class!(),
+            static_lock_class!(),
+        )
+        .unwrap();
+
+        let dropped = Arc::new(AtomicU32::new(0), GFP_KERNEL).unwrap();
+        for _ in 0..20 {
+            let dropped_ref = dropped.clone();
+            let wq = Arc::pin_init(
+                pin_init!(TestWq {
+                    dropped: dropped_ref,
+                    guard <- new_mutex!(None),
+                }),
+                GFP_KERNEL,
+            )
+            .unwrap();
+            let g = alloc
+                .get_inner(None, |data, ev| {
+                    data.owners[ev.slot() as usize] = Some(wq.clone());
+                    Ok(())
+                })
+                .unwrap();
+            *wq.guard.lock() = Some(g);
+            // Drop local Arc so the owner table holds the last reference.
+            drop(wq);
+        }
+        assert_eq!(alloc.with_inner(|d| count_live_owners(&d.owners)), 20);
+
+        drain_slots_outside_lock(NUM_EVENTS as usize, |start, batch| {
+            alloc.with_inner(|inner| {
+                for (offset, dst) in batch.iter_mut().enumerate() {
+                    *dst = inner.owners[start + offset].take();
+                }
+            });
+        });
+
+        assert_eq!(dropped.load(Ordering::Relaxed), 20);
         assert_eq!(alloc.with_inner(|d| count_live_owners(&d.owners)), 0);
     }
 }
