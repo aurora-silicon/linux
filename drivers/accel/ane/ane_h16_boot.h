@@ -2,6 +2,8 @@
 #ifndef __ANE_H16_BOOT_H__
 #define __ANE_H16_BOOT_H__
 
+#include <linux/math.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 
 #include "ane_fw_platform.h"
@@ -360,6 +362,44 @@ static inline int ane_h16_preflight(struct ane_h16_boot *b)
 	if (ret)
 		return ret;
 	return 0;
+}
+
+/*
+ * Validate DT apple,dapf-ranges: each record must stay within a single 16 KiB
+ * page and be byte-disjoint from all earlier records. Disjoint records sharing
+ * one 16 KiB page (such as T6031 PMGR registers) are allowed.
+ */
+static inline bool ane_h16_dapf_ranges_valid(const u64 (*ranges)[2],
+					     unsigned int count)
+{
+	unsigned int i, j;
+
+	if (!count || count > ANE_FW_DAPF_MAX)
+		return false;
+	for (i = 0; i < count; i++) {
+		u64 start = ranges[i][0], end = ranges[i][1];
+
+		if (!start || end < start ||
+		    round_down(start, SZ_16K) != round_down(end, SZ_16K))
+			return false;
+		for (j = 0; j < i; j++)
+			if (!(end < ranges[j][0] || start > ranges[j][1]))
+				return false;
+	}
+	return true;
+}
+
+/* An earlier DAPF record already covers record index's 16 KiB page. */
+static inline bool ane_h16_dapf_page_seen(const u64 (*ranges)[2],
+					  unsigned int index)
+{
+	u64 page = round_down(ranges[index][0], SZ_16K);
+	unsigned int j;
+
+	for (j = 0; j < index; j++)
+		if (round_down(ranges[j][0], SZ_16K) == page)
+			return true;
+	return false;
 }
 
 /*

@@ -1336,6 +1336,76 @@ static void ane_h16_dapf_five_readback_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, s->boot.ran);
 }
 
+/*
+ * Disjoint DAPF ranges inside one 16 KiB page (T6031 PMGR records 0 and 1 in
+ * page 0x292280000) are valid, deduplicated to one page map, and all five
+ * hardware DAPF records are still programmed; overlapping or cross-page
+ * ranges are rejected.
+ */
+static void ane_h16_dapf_same_page_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	static const u64 t6031[5][2] = {
+		{ 0x292280520ULL, 0x292280523ULL },
+		{ 0x2922805a0ULL, 0x2922805c3ULL },
+		{ 0x292829a9cULL, 0x292829a9fULL },
+		{ 0x38d468000ULL, 0x38d468003ULL },
+		{ 0x40a468000ULL, 0x40a468003ULL },
+	};
+	static const u64 adjacent[2][2] = {
+		{ 0x292280520ULL, 0x292280523ULL },
+		{ 0x292280524ULL, 0x292280527ULL },
+	};
+	static const u64 overlap_edge[2][2] = {
+		{ 0x292280520ULL, 0x292280523ULL },
+		{ 0x292280523ULL, 0x292280527ULL },
+	};
+	static const u64 overlap_inside[2][2] = {
+		{ 0x292280520ULL, 0x2922805ffULL },
+		{ 0x2922805a0ULL, 0x2922805c3ULL },
+	};
+	static const u64 cross_page[1][2] = {
+		{ 0x292283ffcULL, 0x292284003ULL },
+	};
+	static const u64 inverted[1][2] = {
+		{ 0x292280524ULL, 0x292280520ULL },
+	};
+	static const u64 zero_start[1][2] = {
+		{ 0ULL, 3ULL },
+	};
+	unsigned int i;
+
+	KUNIT_EXPECT_TRUE(test, ane_h16_dapf_ranges_valid(t6031, ARRAY_SIZE(t6031)));
+	KUNIT_EXPECT_FALSE(test, ane_h16_dapf_page_seen(t6031, 0));
+	KUNIT_EXPECT_TRUE(test, ane_h16_dapf_page_seen(t6031, 1));
+	KUNIT_EXPECT_FALSE(test, ane_h16_dapf_page_seen(t6031, 2));
+	KUNIT_EXPECT_FALSE(test, ane_h16_dapf_page_seen(t6031, 3));
+	KUNIT_EXPECT_FALSE(test, ane_h16_dapf_page_seen(t6031, 4));
+
+	KUNIT_EXPECT_TRUE(test, ane_h16_dapf_ranges_valid(adjacent, ARRAY_SIZE(adjacent)));
+	KUNIT_EXPECT_TRUE(test, ane_h16_dapf_page_seen(adjacent, 1));
+
+	KUNIT_EXPECT_FALSE(test, ane_h16_dapf_ranges_valid(overlap_edge,
+							   ARRAY_SIZE(overlap_edge)));
+	KUNIT_EXPECT_FALSE(test, ane_h16_dapf_ranges_valid(overlap_inside,
+							   ARRAY_SIZE(overlap_inside)));
+	KUNIT_EXPECT_FALSE(test, ane_h16_dapf_ranges_valid(cross_page,
+							   ARRAY_SIZE(cross_page)));
+	KUNIT_EXPECT_FALSE(test, ane_h16_dapf_ranges_valid(inverted,
+							   ARRAY_SIZE(inverted)));
+	KUNIT_EXPECT_FALSE(test, ane_h16_dapf_ranges_valid(zero_start,
+							   ARRAY_SIZE(zero_start)));
+	KUNIT_EXPECT_FALSE(test, ane_h16_dapf_ranges_valid(t6031, 0));
+	KUNIT_EXPECT_FALSE(test, ane_h16_dapf_ranges_valid(t6031, ANE_FW_DAPF_MAX + 1));
+
+	sim_use_t8132(s);
+	memcpy(s->boot.ranges, t6031, sizeof(t6031));
+	KUNIT_ASSERT_EQ(test, ane_h16_run(&s->boot, ANE_H16_MAP), 0);
+	KUNIT_EXPECT_EQ(test, s->dapf_writes, 25U);
+	for (i = 0; i < 5; i++)
+		KUNIT_EXPECT_TRUE(test, ane_h16_dapf_record(&s->boot, i));
+}
+
 /* A platform without the XL window skips the build's XL tunables. */
 static void ane_h16_no_xl_test(struct kunit *test)
 {
@@ -1640,6 +1710,7 @@ static struct kunit_case ane_h16_boot_cases[] = {
 	KUNIT_CASE(ane_h16_dapf_readback_test),
 	KUNIT_CASE(ane_h16_dapf_five_test),
 	KUNIT_CASE(ane_h16_dapf_five_readback_test),
+	KUNIT_CASE(ane_h16_dapf_same_page_test),
 	KUNIT_CASE(ane_h16_no_xl_test),
 	KUNIT_CASE(ane_h16_t8122_no_ce_test),
 	KUNIT_CASE(ane_h16_t8112_boot_test),
