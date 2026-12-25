@@ -580,6 +580,7 @@ mod gpu {{
         pub compute_published: Arc<AtomicUsize>,
         pub render_published: Arc<AtomicUsize>,
         pub compute_retired: Arc<AtomicU32>,
+        pub silent_tail: Option<(i64, u32)>,
         pub compute_stamp: Arc<AtomicU32>,
         pub render_done_flags: Arc<[AtomicBool; 2]>,
         pub render_stamps: Arc<[AtomicU32; 2]>,
@@ -599,6 +600,7 @@ mod gpu {{
                 compute_published: Arc::new(AtomicUsize::new(0)),
                 render_published: Arc::new(AtomicUsize::new(0)),
                 compute_retired: Arc::new(AtomicU32::new(0)),
+                silent_tail: None,
                 compute_stamp: Arc::new(AtomicU32::new(0)),
                 render_done_flags: Arc::new([AtomicBool::new(false), AtomicBool::new(false)]),
                 render_stamps: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
@@ -626,6 +628,11 @@ mod gpu {{
             )
         }}
         pub fn progress(&self) -> Result<(u32, u32)> {{
+            if let Some((at, cursor)) = self.silent_tail {{
+                if NOW_US.load(Ordering::SeqCst) >= at {{
+                    self.compute_retired.store(cursor, Ordering::SeqCst);
+                }}
+            }}
             Ok((
                 self.compute_published.load(Ordering::SeqCst) as u32,
                 self.compute_retired.load(Ordering::SeqCst),
@@ -1066,6 +1073,7 @@ impl DelayedWork {{
 {vm_failed_fn}
 
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
 {clpc_ceiling_fn}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
@@ -1460,6 +1468,29 @@ fn test_render_transient_ebusy_after_prepare_unwinds_cleanly() {{
     assert!(rt.healthy());
 }}
 
+fn test_partial_irq_wakes_service_before_retry_timer() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::compute(mmu::Vm::new(3), 2);
+    assert_eq!(rt.submit(pkt.clone()), Ok(()));
+    let start = NOW_US.load(Ordering::SeqCst);
+    {{
+        let mut guard = rt.state.lock();
+        let root = &mut guard.as_mut().unwrap().root;
+        root.compute_stamp.store(0x100, Ordering::SeqCst);
+        root.compute_retired.store(1, Ordering::SeqCst);
+        root.silent_tail = Some((start + 440, 2));
+    }}
+    let wakes = rt.notify.wakes.load(Ordering::SeqCst);
+    rt.service();
+    assert_eq!(rt.notify.wakes.load(Ordering::SeqCst), wakes + 1);
+    assert!(pkt.outcome().is_none(), "only the service may release the fence");
+    rt.service();
+    assert_eq!(pkt.outcome(), Some(Ok(())));
+    assert!(NOW_US.load(Ordering::SeqCst) - start < i64::from(RESOURCE_RETRY_MS) * 1000);
+    assert_eq!(rt.notify.wakes.load(Ordering::SeqCst), wakes + 1);
+}}
+
 fn test_compute_tail_retirement_without_another_notification() {{
     reset_clock();
     let rt = Runtime::new();
@@ -1483,10 +1514,9 @@ fn test_compute_tail_retirement_without_another_notification() {{
     rt.service();
     assert_eq!(rt.state.lock().as_ref().unwrap().inflight.len(), 1);
     assert!(pkt.outcome().is_none(), "the first command cannot release the packet");
-    assert_eq!(recheck(&rt), (Some(50), 1), "late tail needs another service pass soon");
+    assert_eq!(recheck(&rt), (Some(RETIRE_WAIT_US), 1), "timer backs up the cursor watch");
 
-    // The command goes on for 2 ms: the next look follows after a quarter of that.
-    advance_ms(2);
+    // The cursor watch already advanced the fake clock by 2 ms.
     rt.service();
     assert_eq!(recheck(&rt), (Some(500), 2));
 
@@ -2248,6 +2278,7 @@ fn main() {{
     test_clpc_cap_holds_the_performance_ceiling();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
+    test_partial_irq_wakes_service_before_retry_timer();
     test_compute_tail_retirement_without_another_notification();
     test_compute_transient_ebusy_idle_and_running();
     test_render_persistent_ebusy_timeout_leaves_vm_and_runtime_healthy();
@@ -2265,7 +2296,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 21 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 22 cases passed");
 }}
 '''
 

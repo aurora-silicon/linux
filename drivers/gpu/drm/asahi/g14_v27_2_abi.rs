@@ -11,6 +11,28 @@ pub(crate) enum QueueError {
     Full,
 }
 
+/// A single notification can cover several compute flights. Follow the next
+/// cursor change only if this pass retired a prefix of the original batch.
+/// A fresh publication has its own interrupt. The caller bounds the samples
+/// and returns None if another worker takes over or the runtime stops.
+pub(crate) fn compute_tail_ready(
+    first: u64,
+    published: u64,
+    next: u64,
+    retired: u32,
+    mut sample: impl FnMut() -> Option<u32>,
+) -> bool {
+    if next <= first || next > published {
+        return false;
+    }
+    while let Some(cursor) = sample() {
+        if cursor != retired {
+            return true;
+        }
+    }
+    false
+}
+
 /// Compute the next producer after validating the shared cursor range and available space.
 pub(crate) fn queue_head(
     capacity: u32,
@@ -3894,6 +3916,18 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn compute_prefix_wakes_on_silent_tail_retirement() {
+        // One IRQ retires command 7. Command 8 crosses the ring boundary
+        // later, with no second IRQ and no retry timer in this test.
+        let mut samples = [47, 47, 0].into_iter();
+        assert!(compute_tail_ready(7, 8, 8, 47, || samples.next()));
+        assert!(!compute_tail_ready(7, 8, 8, 47, || None));
+        // No progress, or only fresh work left after pumping.
+        assert!(!compute_tail_ready(7, 8, 7, 47, || Some(0)));
+        assert!(!compute_tail_ready(7, 8, 9, 47, || Some(0)));
     }
 
     #[test]
