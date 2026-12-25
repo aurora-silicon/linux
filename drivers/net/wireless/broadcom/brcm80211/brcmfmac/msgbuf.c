@@ -605,9 +605,12 @@ brcmf_msgbuf_alloc_tx_pktid(struct brcmf_msgbuf_pktids *pktids,
 			    dma_addr_t *physaddr, u32 *idx)
 {
 	struct brcmf_msgbuf_pktid *pktid;
-	u32 len = skb->len - data_offset;
+	u32 len;
 	u32 buf;
 
+	if (skb->len < data_offset)
+		return -EINVAL;
+	len = skb->len - data_offset;
 	if (len > pool->buf_size)
 		return -EMSGSIZE;
 	if (brcmf_msgbuf_buf_get(pool, &buf))
@@ -820,6 +823,8 @@ static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
 	void *ret_ptr;
 	int err;
 
+	u16 reqid;
+
 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
 	brcmf_commonring_lock(commonring);
 	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
@@ -829,7 +834,12 @@ static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
 		return -ENOMEM;
 	}
 
-	msgbuf->reqid++;
+	reqid = msgbuf->reqid + 1;
+	WRITE_ONCE(msgbuf->reqid, reqid);
+	/* Discard any late response from an earlier request before sending. */
+	brcmu_pkt_buf_free_skb(xchg(&msgbuf->ioctl_resp, NULL));
+	/* Pairs with smp_load_acquire() in brcmf_msgbuf_ioctl_resp_wait(). */
+	smp_store_release(&msgbuf->ctl_completed, false);
 
 	request = (struct msgbuf_ioctl_req_hdr *)ret_ptr;
 	request->msg.msgtype = MSGBUF_TYPE_IOCTLPTR_REQ;
@@ -838,7 +848,7 @@ static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
 	request->msg.request_id = cpu_to_le32(BRCMF_IOCTL_REQ_PKTID);
 	request->cmd = cpu_to_le32(cmd);
 	request->output_buf_len = cpu_to_le16(len);
-	request->trans_id = cpu_to_le16(msgbuf->reqid);
+	request->trans_id = cpu_to_le16(reqid);
 
 	buf_len = min_t(u16, len, BRCMF_TX_IOCTL_MAX_MSG_SIZE);
 	request->input_buf_len = cpu_to_le16(buf_len);
@@ -856,17 +866,24 @@ static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
 }
 
 
+static bool brcmf_msgbuf_ctl_completed(struct brcmf_msgbuf *msgbuf)
+{
+	/* Pairs with smp_store_release() in tx_ioctl() and ioctl_resp_wake(). */
+	return smp_load_acquire(&msgbuf->ctl_completed);
+}
+
 static int brcmf_msgbuf_ioctl_resp_wait(struct brcmf_msgbuf *msgbuf)
 {
 	return wait_event_timeout(msgbuf->ioctl_resp_wait,
-				  msgbuf->ctl_completed,
+				  brcmf_msgbuf_ctl_completed(msgbuf),
 				  MSGBUF_IOCTL_RESP_TIMEOUT);
 }
 
 
 static void brcmf_msgbuf_ioctl_resp_wake(struct brcmf_msgbuf *msgbuf)
 {
-	msgbuf->ctl_completed = true;
+	/* Publish ioctl_resp/status/ret_len before waking the waiter. */
+	smp_store_release(&msgbuf->ctl_completed, true);
 	wake_up(&msgbuf->ioctl_resp_wait);
 }
 
@@ -912,7 +929,8 @@ static int brcmf_msgbuf_query_dcmd_len(struct brcmf_pub *drvr, int ifidx,
 			brcmu_pkt_buf_free_skb(skb);
 			return -EBADMSG;
 		}
-		memcpy(buf, skb->data, min_t(u32, len, skb->len));
+		if (buf && len)
+			memcpy(buf, skb->data, min_t(u32, len, skb->len));
 	}
 	brcmu_pkt_buf_free_skb(skb);
 
@@ -1330,12 +1348,19 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
 			break;
 		}
 		skb_orphan(skb);
+		if (skb->len < ETH_HLEN || skb_linearize(skb)) {
+			bphy_err(drvr, "Failed to prepare TX frame of %u bytes\n",
+				 skb->len);
+			ifidx = brcmf_flowring_ifidx_get(flow, flowid);
+			brcmf_txfinalize(brcmf_get_ifp(drvr, ifidx), skb, false);
+			continue;
+		}
 		ret = brcmf_msgbuf_alloc_tx_pktid(msgbuf->tx_pktids,
 						  &msgbuf->tx_pool, skb,
 						  ETH_HLEN, &physaddr, &pktid);
-		if (ret == -EMSGSIZE) {
-			bphy_err(drvr, "Frame of %u bytes too long to send\n",
-				 skb->len);
+		if (ret == -EMSGSIZE || ret == -EINVAL) {
+			bphy_err(drvr, "Invalid TX frame length %u bytes (%d)\n",
+				 skb->len, ret);
 			ifidx = brcmf_flowring_ifidx_get(flow, flowid);
 			brcmf_txfinalize(brcmf_get_ifp(drvr, ifidx), skb, false);
 			continue;
@@ -1422,10 +1447,14 @@ static int brcmf_msgbuf_tx_queue_data(struct brcmf_pub *drvr, int ifidx,
 {
 	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
 	struct brcmf_flowring *flow = msgbuf->flow;
-	struct ethhdr *eh = (struct ethhdr *)(skb->data);
+	struct ethhdr *eh;
 	u32 flowid;
 	u32 queue_count;
 	bool force;
+
+	if (!pskb_may_pull(skb, ETH_HLEN))
+		return -EINVAL;
+	eh = (struct ethhdr *)(skb->data);
 
 	flowid = brcmf_flowring_lookup(flow, eh->h_dest, skb->priority, ifidx);
 	if (flowid == BRCMF_FLOWRING_INVALID_ID) {
@@ -1485,20 +1514,35 @@ brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 {
 	struct msgbuf_ioctl_resp_hdr *ioctl_resp;
 	struct sk_buff *skb;
+	u16 resp_len;
+	u16 trans_id;
 
 	ioctl_resp = (struct msgbuf_ioctl_resp_hdr *)buf;
+	resp_len = le16_to_cpu(ioctl_resp->resp_len);
+	trans_id = le16_to_cpu(ioctl_resp->trans_id);
 
-	msgbuf->ioctl_resp_status =
-			(s16)le16_to_cpu(ioctl_resp->compl_hdr.status);
-	msgbuf->ioctl_resp_ret_len = le16_to_cpu(ioctl_resp->resp_len);
 	/* Take the buffer back now: a waiter that timed out never will. */
 	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids,
 					le32_to_cpu(ioctl_resp->msg.request_id),
-					0, msgbuf->ioctl_resp_ret_len);
+					0, resp_len);
+
+	if (trans_id != READ_ONCE(msgbuf->reqid) ||
+	    brcmf_msgbuf_ctl_completed(msgbuf)) {
+		brcmf_dbg(MSGBUF,
+			  "Ignoring stale ioctl response trans_id=%u expected=%u\n",
+			  trans_id, READ_ONCE(msgbuf->reqid));
+		brcmu_pkt_buf_free_skb(skb);
+		goto refill;
+	}
+
+	msgbuf->ioctl_resp_status =
+			(s16)le16_to_cpu(ioctl_resp->compl_hdr.status);
+	msgbuf->ioctl_resp_ret_len = resp_len;
 	brcmu_pkt_buf_free_skb(xchg(&msgbuf->ioctl_resp, skb));
 
 	brcmf_msgbuf_ioctl_resp_wake(msgbuf);
 
+refill:
 	if (msgbuf->cur_ioctlrespbuf)
 		msgbuf->cur_ioctlrespbuf--;
 	brcmf_msgbuf_rxbuf_ioctlresp_post(msgbuf);
@@ -1669,9 +1713,16 @@ brcmf_msgbuf_rxbuf_data_fill(struct brcmf_msgbuf *msgbuf)
 static void
 brcmf_msgbuf_update_rxbufpost_count(struct brcmf_msgbuf *msgbuf, u16 rxcnt)
 {
-	msgbuf->rxbufpost -= rxcnt;
-	if (msgbuf->rxbufpost <= (msgbuf->max_rxbufpost -
-				  BRCMF_MSGBUF_RXBUFPOST_THRESHOLD))
+	if (msgbuf->rxbufpost < rxcnt) {
+		bphy_err(msgbuf->drvr,
+			 "rxbufpost underflow (rxbufpost=%u rxcnt=%u)\n",
+			 msgbuf->rxbufpost, rxcnt);
+		msgbuf->rxbufpost = 0;
+	} else {
+		msgbuf->rxbufpost -= rxcnt;
+	}
+	if (msgbuf->rxbufpost + BRCMF_MSGBUF_RXBUFPOST_THRESHOLD <=
+	    msgbuf->max_rxbufpost)
 		brcmf_msgbuf_rxbuf_data_fill(msgbuf);
 }
 
@@ -1844,10 +1895,11 @@ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids, idx,
 					data_offset ?: msgbuf->rx_dataoffset,
 					buflen);
-	/* After the copy, so that the refill can post this buffer again. */
-	brcmf_msgbuf_update_rxbufpost_count(msgbuf, 1);
 	if (!skb)
 		return;
+
+	/* After the copy, so that the refill can post this buffer again. */
+	brcmf_msgbuf_update_rxbufpost_count(msgbuf, 1);
 
 	if ((flags & BRCMF_MSGBUF_PKT_FLAGS_FRAME_MASK) ==
 	    BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_11) {
@@ -3488,6 +3540,283 @@ static void brcmf_msgbuf_detach_frees_quarantined_dma_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, env->flow_rings[1].buf_addr);
 }
 
+static void brcmf_msgbuf_tx_nonlinear_and_short_skb_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_flowring *flow = msgbuf->flow;
+	struct sk_buff *short_skb, *nl_skb, *done_skb;
+	struct msgbuf_tx_msghdr *tx_msghdr;
+	struct page *frag_page;
+	u32 dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+	dma_addr_t flow_dma = 0;
+	void *flow_buf;
+	u8 mac[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	u8 hdr_bytes[ETH_HLEN] = {
+		0x02, 0x11, 0x22, 0x33, 0x44, 0x55,
+		0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+		0x08, 0x00,
+	};
+	u8 frag_payload[64];
+	dma_addr_t phys = 0;
+	u32 pktid = 0, posted_pktid;
+	unsigned int i;
+
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_pool_init(&env->pdev->dev,
+					       &msgbuf->tx_pool,
+					       4, 256, DMA_TO_DEVICE),
+			0);
+	msgbuf->tx_pktids = brcmf_msgbuf_init_pktids(4, DMA_TO_DEVICE);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->tx_pktids);
+
+	/* alloc_tx_pktid rejects skb shorter than data_offset without underflow. */
+	short_skb = alloc_skb(4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, short_skb);
+	skb_put_zero(short_skb, 4);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_msgbuf_alloc_tx_pktid(msgbuf->tx_pktids,
+						    &msgbuf->tx_pool,
+						    short_skb, ETH_HLEN,
+						    &phys, &pktid),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, msgbuf->tx_pool.nr_free, 4U);
+
+	/* tx_queue_data rejects skb shorter than ETH_HLEN before casting ethhdr. */
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_tx_queue_data(&env->drvr, 0, short_skb),
+			-EINVAL);
+
+	/* Set up open flowring 0 and queue both a short skb and a non-linear paged skb. */
+	flow->addr_mode[0] = ADDR_DIRECT;
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac, 0, 0), 0U);
+	brcmf_flowring_open(flow, 0);
+	flow_buf = dma_alloc_coherent(&env->pdev->dev, dma_sz, &flow_dma,
+				      GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, flow_buf);
+	msgbuf->flowring_dma_handle[0] = flow_dma;
+	brcmf_commonring_config(msgbuf->flowrings[0],
+				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+				BRCMF_H2D_TXFLOWRING_ITEMSIZE, flow_buf);
+
+	/* Short skb queued directly must be dropped instead of looping forever. */
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_enqueue(flow, 0, short_skb), 1U);
+
+	/* Build non-linear skb: ETH_HLEN in linear head, 64B payload in a page frag. */
+	nl_skb = alloc_skb(ETH_HLEN, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nl_skb);
+	memcpy(skb_put(nl_skb, ETH_HLEN), hdr_bytes, ETH_HLEN);
+	frag_page = alloc_page(GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, frag_page);
+	for (i = 0; i < sizeof(frag_payload); i++)
+		frag_payload[i] = (u8)(0xa0 + i);
+	memcpy(page_address(frag_page), frag_payload, sizeof(frag_payload));
+	skb_add_rx_frag(nl_skb, 0, frag_page, 0, sizeof(frag_payload), PAGE_SIZE);
+	KUNIT_ASSERT_TRUE(test, skb_is_nonlinear(nl_skb));
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_enqueue(flow, 0, nl_skb), 2U);
+
+	brcmf_msgbuf_txflow(msgbuf, 0);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_qlen(flow, 0), 0U);
+	KUNIT_ASSERT_EQ(test, msgbuf->flowrings[0]->w_ptr, (u16)1);
+
+	tx_msghdr = (struct msgbuf_tx_msghdr *)flow_buf;
+	KUNIT_EXPECT_MEMEQ(test, tx_msghdr->txhdr, hdr_bytes, ETH_HLEN);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(tx_msghdr->data_len),
+			(u16)sizeof(frag_payload));
+
+	posted_pktid = le32_to_cpu(tx_msghdr->msg.request_id) - 1;
+	KUNIT_ASSERT_LT(test, posted_pktid, msgbuf->tx_pktids->array_size);
+	KUNIT_EXPECT_MEMEQ(test,
+			   brcmf_msgbuf_buf_cpu(&msgbuf->tx_pool,
+						msgbuf->tx_pktids->array[posted_pktid].buf),
+			   frag_payload, sizeof(frag_payload));
+
+	done_skb = brcmf_msgbuf_get_pktid(msgbuf->tx_pktids, posted_pktid);
+	KUNIT_ASSERT_PTR_EQ(test, done_skb, nl_skb);
+	brcmu_pkt_buf_free_skb(done_skb);
+
+	brcmf_msgbuf_release_pktids(msgbuf);
+	brcmf_flowring_detach(flow);
+}
+
+struct brcmf_msgbuf_ioctl_kunit_ctx {
+	struct work_struct work;
+	struct brcmf_msgbuf *msgbuf;
+	u32 resp_pktid;
+	bool fired;
+};
+
+static void brcmf_msgbuf_kunit_ioctl_complete_work(struct work_struct *work)
+{
+	struct brcmf_msgbuf_ioctl_kunit_ctx *ctx =
+		container_of(work, struct brcmf_msgbuf_ioctl_kunit_ctx, work);
+	struct msgbuf_ioctl_resp_hdr resp = {};
+
+	resp.msg.request_id = cpu_to_le32(ctx->resp_pktid);
+	resp.resp_len = cpu_to_le16(5);
+	resp.trans_id = cpu_to_le16(READ_ONCE(ctx->msgbuf->reqid));
+	resp.compl_hdr.status = 0;
+	brcmf_msgbuf_process_ioctl_complete(ctx->msgbuf, &resp);
+}
+
+static int brcmf_msgbuf_kunit_ioctl_bell(void *data)
+{
+	struct brcmf_msgbuf_ioctl_kunit_ctx *ctx = data;
+
+	if (!ctx->fired) {
+		ctx->fired = true;
+		schedule_work(&ctx->work);
+	}
+	return 0;
+}
+
+static void brcmf_msgbuf_ioctl_trans_id_and_null_buf_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_msgbuf_ioctl_kunit_ctx *bell_ctx;
+	struct msgbuf_ioctl_resp_hdr resp = {};
+	u8 ioctbuf[64] = {};
+	dma_addr_t phys = 0;
+	u32 pktid1 = 0, pktid2 = 0, pktid3 = 0, pktid4 = 0;
+	int fwerr = -1;
+
+	bell_ctx = kunit_kzalloc(test, sizeof(*bell_ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bell_ctx);
+	bell_ctx->msgbuf = msgbuf;
+
+	init_waitqueue_head(&msgbuf->ioctl_resp_wait);
+	msgbuf->ioctbuf = ioctbuf;
+	msgbuf->max_ioctlrespbuf = 4;
+	msgbuf->cur_ioctlrespbuf = 4;
+	brcmf_commonring_register_cb(&env->ctrl_ring,
+				     brcmf_msgbuf_kunit_ring_bell,
+				     NULL, NULL, NULL, NULL, env);
+
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_pool_init(&env->pdev->dev,
+					       &msgbuf->rx_ctl_pool,
+					       8, 64, DMA_FROM_DEVICE),
+			0);
+	msgbuf->rx_pktids = brcmf_msgbuf_init_pktids(8, DMA_FROM_DEVICE);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->rx_pktids);
+
+	/* Stale trans_id must be ignored without waking waiter or leaking refill. */
+	WRITE_ONCE(msgbuf->reqid, 42);
+	WRITE_ONCE(msgbuf->ctl_completed, false);
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
+						    &msgbuf->rx_ctl_pool, 0,
+						    &phys, &pktid1),
+			0);
+	memcpy(brcmf_msgbuf_buf_cpu(&msgbuf->rx_ctl_pool,
+				    msgbuf->rx_pktids->array[pktid1].buf),
+	       "STALE", 5);
+	resp.msg.request_id = cpu_to_le32(pktid1);
+	resp.resp_len = cpu_to_le16(5);
+	resp.trans_id = cpu_to_le16(41);
+	resp.compl_hdr.status = cpu_to_le16((u16)(s16)-7);
+	brcmf_msgbuf_process_ioctl_complete(msgbuf, &resp);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(msgbuf->ctl_completed));
+	KUNIT_EXPECT_NULL(test, msgbuf->ioctl_resp);
+	KUNIT_EXPECT_EQ(test, msgbuf->ioctl_resp_status, 0);
+	KUNIT_EXPECT_EQ(test, msgbuf->ioctl_resp_ret_len, 0U);
+	KUNIT_EXPECT_EQ(test, msgbuf->cur_ioctlrespbuf, 4U);
+
+	/* Matching trans_id delivers payload and sets ctl_completed with release. */
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
+						    &msgbuf->rx_ctl_pool, 0,
+						    &phys, &pktid2),
+			0);
+	memcpy(brcmf_msgbuf_buf_cpu(&msgbuf->rx_ctl_pool,
+				    msgbuf->rx_pktids->array[pktid2].buf),
+	       "GOOD!", 5);
+	resp.msg.request_id = cpu_to_le32(pktid2);
+	resp.trans_id = cpu_to_le16(42);
+	resp.compl_hdr.status = 0;
+	brcmf_msgbuf_process_ioctl_complete(msgbuf, &resp);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(msgbuf->ctl_completed));
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->ioctl_resp);
+	KUNIT_EXPECT_EQ(test, msgbuf->ioctl_resp_ret_len, 5U);
+	KUNIT_EXPECT_MEMEQ(test, msgbuf->ioctl_resp->data, "GOOD!", 5);
+	KUNIT_EXPECT_EQ(test, msgbuf->cur_ioctlrespbuf, 4U);
+
+	/* Duplicate completion while ctl_completed==true must not clobber reply. */
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
+						    &msgbuf->rx_ctl_pool, 0,
+						    &phys, &pktid3),
+			0);
+	memcpy(brcmf_msgbuf_buf_cpu(&msgbuf->rx_ctl_pool,
+				    msgbuf->rx_pktids->array[pktid3].buf),
+	       "DUP!!", 5);
+	resp.msg.request_id = cpu_to_le32(pktid3);
+	resp.trans_id = cpu_to_le16(42);
+	resp.compl_hdr.status = cpu_to_le16((u16)(s16)-9);
+	brcmf_msgbuf_process_ioctl_complete(msgbuf, &resp);
+	KUNIT_EXPECT_EQ(test, msgbuf->ioctl_resp_status, 0);
+	KUNIT_EXPECT_MEMEQ(test, msgbuf->ioctl_resp->data, "GOOD!", 5);
+
+	/* query_dcmd_len with buf=NULL, len=0 and non-zero resp_len must not crash. */
+	env->ctrl_ring.r_ptr = 0;
+	env->ctrl_ring.w_ptr = 0;
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
+						    &msgbuf->rx_ctl_pool, 0,
+						    &phys, &pktid4),
+			0);
+	memcpy(brcmf_msgbuf_buf_cpu(&msgbuf->rx_ctl_pool,
+				    msgbuf->rx_pktids->array[pktid4].buf),
+	       "HELLO", 5);
+	INIT_WORK(&bell_ctx->work, brcmf_msgbuf_kunit_ioctl_complete_work);
+	bell_ctx->resp_pktid = pktid4;
+	brcmf_commonring_register_cb(&env->ctrl_ring,
+				     brcmf_msgbuf_kunit_ioctl_bell,
+				     NULL, NULL, NULL, NULL, bell_ctx);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_msgbuf_query_dcmd_len(&env->drvr, 0, 1, NULL, 0,
+						    &fwerr, NULL),
+			0);
+	flush_work(&bell_ctx->work);
+	KUNIT_EXPECT_EQ(test, fwerr, 0);
+
+	brcmf_msgbuf_release_pktids(msgbuf);
+	brcmf_flowring_detach(msgbuf->flow);
+}
+
+static void brcmf_msgbuf_rx_complete_bad_pktid_and_underflow_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_commonring rxpost_ring = {};
+	struct brcmf_commonring *commonrings[2] = { &env->ctrl_ring, &rxpost_ring };
+	struct msgbuf_rx_complete rx_comp = {};
+
+	brcmf_commonring_config(&rxpost_ring, 0, 64, NULL);
+	msgbuf->commonrings = commonrings;
+	msgbuf->rx_pktids = brcmf_msgbuf_init_pktids(4, DMA_FROM_DEVICE);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->rx_pktids);
+	msgbuf->max_rxbufpost = 64;
+	msgbuf->rxbufpost = 64;
+
+	/* Invalid request_id returns NULL skb and must not decrement rxbufpost. */
+	rx_comp.msg.request_id = cpu_to_le32(9999);
+	rx_comp.data_len = cpu_to_le16(64);
+	brcmf_msgbuf_process_rx_complete(msgbuf, &rx_comp);
+	KUNIT_EXPECT_EQ(test, msgbuf->rxbufpost, 64U);
+
+	/* Excess rxcnt must clamp rxbufpost to 0 rather than underflowing u32. */
+	msgbuf->rxbufpost = 2;
+	brcmf_msgbuf_update_rxbufpost_count(msgbuf, 100);
+	KUNIT_EXPECT_EQ(test, msgbuf->rxbufpost, 0U);
+
+	brcmf_msgbuf_release_pktids(msgbuf);
+	brcmf_flowring_detach(msgbuf->flow);
+}
+
 static struct kunit_case brcmf_msgbuf_detach_cases[] = {
 	KUNIT_CASE(brcmf_msgbuf_detach_stops_queued_txflow_before_free_test),
 	KUNIT_CASE(brcmf_msgbuf_txflow_worker_skips_when_suspended_test),
@@ -3504,6 +3833,9 @@ static struct kunit_case brcmf_msgbuf_detach_cases[] = {
 	KUNIT_CASE(brcmf_msgbuf_create_worker_closing_and_retained_dma_test),
 	KUNIT_CASE(brcmf_msgbuf_create_worker_serializes_with_delete_test),
 	KUNIT_CASE(brcmf_msgbuf_detach_frees_quarantined_dma_test),
+	KUNIT_CASE(brcmf_msgbuf_tx_nonlinear_and_short_skb_test),
+	KUNIT_CASE(brcmf_msgbuf_ioctl_trans_id_and_null_buf_test),
+	KUNIT_CASE(brcmf_msgbuf_rx_complete_bad_pktid_and_underflow_test),
 	{}
 };
 
