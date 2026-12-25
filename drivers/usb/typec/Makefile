@@ -14,3 +14,5 @@ obj-$(CONFIG_TYPEC_WUSB3801)	+= wusb3801.o
 obj-$(CONFIG_TYPEC)		+= mux/
 obj-$(CONFIG_TYPEC_MUX_KUNIT_TEST)	+= typec-mux-test.o
 typec-mux-test-y		:= mux-test.o typec-mux-test.dtbo.o
+obj-$(CONFIG_TYPEC_IDENTITY_KUNIT_TEST)	+= typec-identity-test.o
+typec-identity-test-y	:= identity-test.o

@@ -69,11 +69,11 @@ static struct usb_pd_identity *get_pd_identity(struct device *dev)
 	if (is_typec_partner(dev)) {
 		struct typec_partner *partner = to_typec_partner(dev);
 
-		return partner->identity;
+		return partner->has_identity ? &partner->identity : NULL;
 	} else if (is_typec_cable(dev)) {
 		struct typec_cable *cable = to_typec_cable(dev);
 
-		return cable->identity;
+		return cable->has_identity ? &cable->identity : NULL;
 	}
 	return NULL;
 }
@@ -926,22 +926,24 @@ static void typec_partner_unlink_device(struct typec_partner *partner, struct de
 /**
  * typec_partner_set_identity - Report result from Discover Identity command
  * @partner: The partner updated identity values
+ * @identity: Discover Identity command data
  *
  * This routine is used to report that the result of Discover Identity USB power
- * delivery command has become available.
+ * delivery command has become available. The class copies @identity.
  */
-int typec_partner_set_identity(struct typec_partner *partner)
+int typec_partner_set_identity(struct typec_partner *partner,
+			       const struct usb_pd_identity *identity)
 {
 	u8 usb_capability = partner->usb_capability;
 	struct device *dev = &partner->dev;
-	struct usb_pd_identity *id;
 
-	id = get_pd_identity(dev);
-	if (!id)
+	if (!partner->has_identity)
 		return -EINVAL;
 
+	partner->identity = *identity;
+
 	if (to_typec_port(dev->parent)->data_role == TYPEC_HOST)  {
-		u32 devcap = PD_VDO_UFP_DEVCAP(id->vdo[0]);
+		u32 devcap = PD_VDO_UFP_DEVCAP(identity->vdo[0]);
 
 		if (devcap & (DEV_USB2_CAPABLE | DEV_USB2_BILLBOARD))
 			usb_capability |= USB_CAPABILITY_USB2;
@@ -950,7 +952,7 @@ int typec_partner_set_identity(struct typec_partner *partner)
 		if (devcap & DEV_USB4_CAPABLE)
 			usb_capability |= USB_CAPABILITY_USB4;
 	} else {
-		usb_capability = PD_VDO_DFP_HOSTCAP(id->vdo[0]);
+		usb_capability = PD_VDO_DFP_HOSTCAP(identity->vdo[0]);
 	}
 
 	if (partner->usb_capability != usb_capability) {
@@ -1140,7 +1142,8 @@ struct typec_partner *typec_register_partner(struct typec_port *port,
 		 * able to provide data to it.
 		 */
 		partner->dev.groups = usb_pd_id_groups;
-		partner->identity = desc->identity;
+		partner->identity = *desc->identity;
+		partner->has_identity = true;
 	}
 
 	partner->dev.class = &typec_class;
@@ -1466,16 +1469,16 @@ typec_cable_check_altmode_support(struct typec_cable *cable,
 	}
 
 	/* The identity is not specified */
-	if (!cable->identity)
+	if (!cable->has_identity)
 		return CABLE_SUPPORT_UNKNOWN;
 
 	/* Non-e-marked cable */
-	if (!cable->identity->id_header)
+	if (!cable->identity.id_header)
 		return CABLE_NOT_SUPPORTED;
 
-	switch (PD_IDH_PTYPE(cable->identity->id_header)) {
+	switch (PD_IDH_PTYPE(cable->identity.id_header)) {
 	case IDH_PTYPE_PCABLE:
-		speed = VDO_TYPEC_CABLE_SPEED(cable->identity->vdo[0]);
+		speed = VDO_TYPEC_CABLE_SPEED(cable->identity.vdo[0]);
 		if (speed == CABLE_USB2_ONLY)
 			return CABLE_NOT_SUPPORTED;
 		return CABLE_SUPPORTED;
@@ -1516,15 +1519,18 @@ EXPORT_SYMBOL_GPL(typec_cable_altmode_unsupported);
 /**
  * typec_cable_set_identity - Report result from Discover Identity command
  * @cable: The cable updated identity values
+ * @identity: Discover Identity command data
  *
  * This routine is used to report that the result of Discover Identity USB power
- * delivery command has become available.
+ * delivery command has become available. The class copies @identity.
  */
-int typec_cable_set_identity(struct typec_cable *cable)
+int typec_cable_set_identity(struct typec_cable *cable,
+			     const struct usb_pd_identity *identity)
 {
-	if (!cable->identity)
+	if (!cable->has_identity)
 		return -EINVAL;
 
+	cable->identity = *identity;
 	typec_report_identity(&cable->dev);
 	return 0;
 }
@@ -1560,7 +1566,8 @@ struct typec_cable *typec_register_cable(struct typec_port *port,
 		 * able to provide data to it.
 		 */
 		cable->dev.groups = usb_pd_id_groups;
-		cable->identity = desc->identity;
+		cable->identity = *desc->identity;
+		cable->has_identity = true;
 	}
 
 	cable->dev.class = &typec_class;
@@ -2310,7 +2317,7 @@ void typec_set_data_role(struct typec_port *port, enum typec_data_role role)
 	if (!partner)
 		return;
 
-	if (partner->identity)
+	if (partner->has_identity)
 		typec_product_type_notify(&partner->dev);
 
 	put_device(&partner->dev);

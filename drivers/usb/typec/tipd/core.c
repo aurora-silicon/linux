@@ -319,7 +319,7 @@ static int tps6598x_connect(struct tps6598x *tps, u32 status)
 	}
 
 	if (desc.identity)
-		typec_partner_set_identity(tps->partner);
+		typec_partner_set_identity(tps->partner, desc.identity);
 
 	power_supply_changed(tps->psy);
 
@@ -1831,11 +1831,6 @@ static void cd321x_update_work(struct work_struct *work)
 		desc.usb_pd = is_pd;
 		desc.accessory = TYPEC_ACCESSORY_NONE; /* XXX: handle accessories */
 
-		/*
-		 * typec_register_partner() stores this pointer rather than
-		 * copying what it points at, and the partner outlives this
-		 * function, so it must not point into "st" on the stack.
-		 */
 		if (desc.usb_pd) {
 			cd321x->cur_partner_identity = st.partner_identity;
 			desc.identity = &cd321x->cur_partner_identity;
@@ -1851,10 +1846,10 @@ static void cd321x_update_work(struct work_struct *work)
 		cd321x->cur_partner_is_pd = is_pd;
 
 		if (desc.identity)
-			typec_partner_set_identity(tps->partner);
+			typec_partner_set_identity(tps->partner, desc.identity);
 	} else if (identity_late && cd321x_identity_known(&st.partner_identity)) {
 		cd321x->cur_partner_identity = st.partner_identity;
-		typec_partner_set_identity(tps->partner);
+		typec_partner_set_identity(tps->partner, &cd321x->cur_partner_identity);
 	}
 
 	cd321x_sync_partner_pd(cd321x, &st, is_pd);

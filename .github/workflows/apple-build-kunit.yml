@@ -94,6 +94,8 @@ on:
       - 'drivers/usb/core/**'
       - 'drivers/usb/host/xhci*'
       - 'drivers/usb/typec/*mux*'
+      - 'drivers/usb/typec/class.*'
+      - 'drivers/usb/typec/identity-test.c'
       - 'drivers/vfio/vfio_iommu_type1*'
       - 'kernel/dma/**'
       - 'kernel/kexec*'
