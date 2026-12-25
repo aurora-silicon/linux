@@ -17246,6 +17246,108 @@ mod tests {
     }
 
     #[test]
+    fn test_g17p_render_pool_reinstall_and_settle() {
+        use queue::{
+            compute_quarantine_pool_settled, encode_g17p_reinstall_ctrl, freelist_counters_match,
+            g17p_open_compute_pool_vacate_due, sksm_idle_shrink_claimed, sksm_pool_settled,
+            sksm_render_pool_rgen_on_kick, sksm_render_pool_settled, OpenComputePoolVacateState,
+            OpenPoolVacate,
+        };
+        /* Fresh wide render pool reinstall carries submitted=0 identically to initial install. */
+        let mut fresh_ctrl = [0u8; 0x80];
+        let mut init_ctrl = [0u8; 0x80];
+        let mut init_state = [0u8; 0x40];
+        encode_g17p_reinstall_ctrl(
+            &mut fresh_ctrl, 7, 0x70_4400_0000, 0xffff_8000_0010_0000, 96, true, [0; 8],
+        );
+        cmd::encode_sksm_freelist_g17p(
+            &mut init_ctrl, &mut init_state, 7, 0x70_4400_0000,
+            0x70_4400_0000 + queue::G17P_POOL_PAGE_LIST_BYTES as u64,
+            0xffff_8000_0010_0000, 96, true,
+        );
+        eqs!(fresh_ctrl => init_ctrl);
+
+        /* Reinstall after vacate/bulk-reclaim/rebind preserves monotonic submitted counter
+         * and cleanly re-encodes all control bytes outside 0x54..0x5c. */
+        let submitted: u64 = 2 * 572_692;
+        let mut reused_ctrl = [0xffu8; 0x80];
+        let mut expected_reused = [0u8; 0x80];
+        let mut expected_state = [0u8; 0x40];
+        encode_g17p_reinstall_ctrl(
+            &mut reused_ctrl, 7, 0x70_5000_0000, 0xffff_8000_0010_0000, 96, true,
+            submitted.to_le_bytes(),
+        );
+        cmd::encode_sksm_freelist_g17p(
+            &mut expected_reused, &mut expected_state, 7, 0x70_5000_0000,
+            0x70_5000_0000 + queue::G17P_POOL_PAGE_LIST_BYTES as u64,
+            0xffff_8000_0010_0000, 96, true,
+        );
+        expected_reused[0x54..0x5c].copy_from_slice(&submitted.to_le_bytes());
+        eqs!(reused_ctrl => expected_reused);
+
+        /* Freelist counter settlement rejects lag, ahead, upper-32 mismatch, and torn reads. */
+        let s_le = submitted.to_le_bytes();
+        let lag_le = (submitted - 2).to_le_bytes();
+        let ahead_le = (submitted + 2).to_le_bytes();
+        let hi_le = (submitted ^ (1u64 << 32)).to_le_bytes();
+        let calls = core::cell::Cell::new(0u32);
+        let count_false = || { calls.set(calls.get() + 1); false };
+        checks!(
+            freelist_counters_match(submitted, s_le, s_le),
+            !freelist_counters_match(submitted, lag_le, lag_le),
+            !freelist_counters_match(submitted, ahead_le, ahead_le),
+            !freelist_counters_match(submitted, hi_le, hi_le),
+            !freelist_counters_match(submitted, s_le, lag_le),
+            !freelist_counters_match(submitted, lag_le, s_le),
+            !freelist_counters_match(submitted, s_le, hi_le),
+            /* Short-circuit paths must not invoke the DMA counter readback closure. */
+            sksm_pool_settled(false, false, count_false),
+            sksm_pool_settled(true, true, count_false),
+            sksm_render_pool_settled(false, false, 3, 3, count_false),
+            sksm_render_pool_settled(true, true, 3, 3, count_false),
+            sksm_render_pool_settled(false, true, 4, 3, count_false)
+        );
+        eqs!(calls.get() => 0);
+
+        checks!(
+            sksm_pool_settled(false, true, || true),
+            !sksm_pool_settled(false, true, || false),
+            /* Same reset generation enforces freelist counter settlement; a GPU recovery
+             * (cur_rgen != fl_synced_rgen) must not wedge surviving render graphs whose
+             * interrupted kick never advanced fl_ctrl + 0x54. */
+            !sksm_render_pool_settled(false, true, 3, 3, || false),
+            sksm_render_pool_settled(false, true, 3, 3, || true),
+            /* Surviving idle graphs resync fl_synced_rgen on their first post-recovery kick
+             * while graphs with lagged counters stay unsynced until reinstall. */
+            sksm_render_pool_rgen_on_kick(false, false, 3, 4, count_false) == 4,
+            sksm_render_pool_rgen_on_kick(true, true, 3, 4, count_false) == 3,
+            sksm_render_pool_rgen_on_kick(false, true, 3, 4, || true) == 4,
+            sksm_render_pool_rgen_on_kick(false, true, 3, 4, || false) == 3,
+            /* Killed G17P render graph must still require freelist_counters_settled or
+             * post-kill restart (cannot short-circuit via stale fl_synced_rgen). */
+            !compute_quarantine_pool_settled(false, true, || false, false, false),
+            compute_quarantine_pool_settled(false, true, || true, false, false),
+            compute_quarantine_pool_settled(false, true, || false, true, false),
+            /* Idle shrink checks render_claimed for render graphs and comp_claimed for compute. */
+            !sksm_idle_shrink_claimed(false, true, false),
+            sksm_idle_shrink_claimed(false, true, true),
+            sksm_idle_shrink_claimed(true, false, false),
+            !sksm_idle_shrink_claimed(true, false, true)
+        );
+        eqs!(calls.get() => 0);
+
+        /* Unsettled G17P render pool blocks vacate until completed == submitted. */
+        let mut vacate = OpenComputePoolVacateState {
+            has_grown_pool: true, open: true, claimed: false, has_backlog: false, drained: true,
+            pool_settled: false, killed: false, channel_ack_pending: false,
+            traversal_running: false, restart_pending: false,
+        };
+        eqs!(g17p_open_compute_pool_vacate_due(vacate, 0, 0, false) => OpenPoolVacate::Skip);
+        vacate.pool_settled = true;
+        eqs!(g17p_open_compute_pool_vacate_due(vacate, 0, 0, false) => OpenPoolVacate::VacateNow);
+    }
+
+    #[test]
     fn test_t6041_m4max_v26b123_and_4cluster_features() {
         let spec = ok!(chip::lookup_by_id(0x6041));
         eqs!(

@@ -2915,7 +2915,7 @@ pub(crate) struct SksmPoolLayout {
     pub(crate) total: usize,
 }
 
-const G17P_POOL_PAGE_LIST_BYTES: usize = 0x20_0000;
+pub(crate) const G17P_POOL_PAGE_LIST_BYTES: usize = 0x20_0000;
 const G17P_POOL_RUN_LIST_BYTES: usize = 0x1_0000;
 const G17P_POOL_BLOCK_BYTES: usize = 0x10_0000;
 
@@ -3214,22 +3214,110 @@ impl SksmPoolLayout {
         unsafe { core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(0x54), completed.as_mut_ptr(), 8); }
         self.reinstall_g17p_completed(fw, fl_slot, fl_ctrl, fl_state, completed);
     }
+    fn reinstall_g17p_submitted(
+        &self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj,
+    ) {
+        fl_state.sync_for_cpu(0, 64);
+        // SAFETY: `fl_state` is a 16 KiB coherent DMA page; the host submitted counter is at +0.
+        let submitted = unsafe {
+            u64::from_le(core::ptr::read_volatile(fl_state.cpu.cast::<u64>()))
+        }
+        .to_le_bytes();
+        self.reinstall_g17p_completed(fw, fl_slot, fl_ctrl, fl_state, submitted);
+    }
     fn reinstall_g17p_completed(
         &self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj, completed: [u8; 8],
     ) {
-        let mut state = [0u8; 0x40];
         // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x54 + 8` is inside its first 0x80.
         unsafe {
             let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x80);
-            cmd::encode_sksm_freelist_g17p(
-                cs, &mut state, fl_slot, self.gva, self.gva + G17P_POOL_PAGE_LIST_BYTES as u64,
-                fl_state.gpu_va, self.blocks as u32, self.is_render,
+            encode_g17p_reinstall_ctrl(
+                cs, fl_slot, self.gva, fl_state.gpu_va, self.blocks as u32, self.is_render,
+                completed,
             );
-            cs[0x54..0x5c].copy_from_slice(&completed);
         }
         fl_ctrl.clean_range(0, 0x80);
         fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks);
     }
+}
+
+pub(crate) fn encode_g17p_reinstall_ctrl(
+    ctrl: &mut [u8], fl_slot: u32, page_list_gva: u64, state_gva: u64, blocks: u32,
+    is_render: bool, completed: [u8; 8],
+) {
+    let mut state = [0u8; 0x40];
+    cmd::encode_sksm_freelist_g17p(
+        ctrl, &mut state, fl_slot, page_list_gva, page_list_gva + G17P_POOL_PAGE_LIST_BYTES as u64,
+        state_gva, blocks, is_render,
+    );
+    ctrl[0x54..0x5c].copy_from_slice(&completed);
+}
+
+pub(crate) fn freelist_counters_match(
+    submitted: u64, first: [u8; 8], second: [u8; 8],
+) -> bool {
+    u64::from_le_bytes(first) == submitted && second == first
+}
+
+fn sksm_freelist_counters_settled(
+    is_hal400: bool, is_m5_non_j813: bool, fl_ctrl: &FwObj, fl_state: &FwObj,
+) -> bool {
+    // HAL400 UMA pools do not expose the M5 64-bit freelist submitted/completed
+    // counters at fl_ctrl + 0x54/0x74; return true until HAL400 UMA idle
+    // readback is wired for PB-grow/S2R.
+    if is_hal400 { return true; }
+    let completed_off = if is_m5_non_j813 { 0x74 } else { 0x54 };
+    let read_completed = || -> [u8; 8] {
+        let mut bytes = [0u8; 8];
+        fl_ctrl.sync_for_cpu(0x40, 64);
+        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `completed_off + 8 <= 0x80`.
+        unsafe {
+            let ptr = fl_ctrl.cpu.add(completed_off);
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = core::ptr::read_volatile(ptr.add(i));
+            }
+        }
+        bytes
+    };
+    fl_state.sync_for_cpu(0, 64);
+    // SAFETY: `fl_state` is a 16 KiB coherent DMA page; offset 0 holds the u64 submitted count.
+    let submitted = unsafe { u64::from_le(core::ptr::read_volatile(fl_state.cpu.cast::<u64>())) };
+    core::sync::atomic::fence(Ordering::Acquire);
+    let first = read_completed();
+    core::sync::atomic::fence(Ordering::Acquire);
+    let second = read_completed();
+    core::sync::atomic::fence(Ordering::Acquire);
+    freelist_counters_match(submitted, first, second)
+}
+
+pub(crate) fn sksm_pool_settled(
+    is_m5: bool, pool_used: bool, counters_settled: impl FnOnce() -> bool,
+) -> bool {
+    is_m5 || !pool_used || counters_settled()
+}
+
+pub(crate) fn sksm_render_pool_settled(
+    is_m5: bool, pool_used: bool, cur_rgen: u64, fl_synced_rgen: u64,
+    counters_settled: impl FnOnce() -> bool,
+) -> bool {
+    is_m5 || !pool_used || cur_rgen != fl_synced_rgen || counters_settled()
+}
+
+pub(crate) fn sksm_render_pool_rgen_on_kick(
+    is_m5: bool, pool_used: bool, fl_synced_rgen: u64, prep_rgen: u64,
+    counters_settled: impl FnOnce() -> bool,
+) -> u64 {
+    if !is_m5 && (!pool_used || counters_settled()) {
+        prep_rgen
+    } else {
+        fl_synced_rgen
+    }
+}
+
+pub(crate) const fn sksm_idle_shrink_claimed(
+    comp_claimed: bool, render_claimed: bool, is_render: bool,
+) -> bool {
+    if is_render { render_claimed } else { comp_claimed }
 }
 
 pub(crate) struct SksmComputeGraph {
@@ -4607,37 +4695,13 @@ impl SksmComputeGraph {
         target_stamp_drained(self.stored_stamp(), Some(target), self.is_m5)
     }
     fn freelist_counters_settled(&self) -> bool {
-        // HAL400 UMA pools do not expose the M5 64-bit freelist submitted/completed
-        // counters at fl_ctrl + 0x54/0x74; return true until HAL400 UMA idle
-        // readback is wired for PB-grow/S2R.
-        if self.is_hal400 { return true; }
-        let completed_off = if self.is_m5 && !self.fw.spec().is_j813_forms() { 0x74 } else { 0x54 };
-        let read_completed = || -> [u8; 8] {
-            let mut bytes = [0u8; 8];
-            self.fl_ctrl.sync_for_cpu(0x40, 64);
-            // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `completed_off + 8 <= 0x80`.
-            unsafe {
-                let ptr = self.fl_ctrl.cpu.add(completed_off);
-                for (i, b) in bytes.iter_mut().enumerate() {
-                    *b = core::ptr::read_volatile(ptr.add(i));
-                }
-            }
-            bytes
-        };
-        self.fl_state.sync_for_cpu(0, 64);
-        // SAFETY: `fl_state` is a 16 KiB coherent DMA page; offset 0 holds the u64 submitted count.
-        let submitted = unsafe {
-            u64::from_le(core::ptr::read_volatile(self.fl_state.cpu.cast::<u64>()))
-        };
-        core::sync::atomic::fence(Ordering::Acquire);
-        let first = read_completed();
-        core::sync::atomic::fence(Ordering::Acquire);
-        let second = read_completed();
-        core::sync::atomic::fence(Ordering::Acquire);
-        u64::from_le_bytes(first) == submitted && second == first
+        sksm_freelist_counters_settled(
+            self.is_hal400, self.is_m5 && !self.fw.spec().is_j813_forms(), &self.fl_ctrl,
+            &self.fl_state,
+        )
     }
     fn pool_settled(&self) -> bool {
-        self.is_m5 || !self.pool_used || self.freelist_counters_settled()
+        sksm_pool_settled(self.is_m5, self.pool_used, || self.freelist_counters_settled())
     }
     fn items_consumed(&self) -> bool {
         self.graph.sync_for_cpu(SKSM_GRAPH_CURSORS_OFF, 0x80);
@@ -4720,6 +4784,8 @@ pub(crate) struct SksmRenderGraph {
     pb_token: u64,
     fl_slot: u32,
     fl_gen: u64,
+    /// Reset generation at which `fl_ctrl + 0x54` was last known synced with `fl_state + 0`.
+    fl_synced_rgen: u64,
     ta_kick_ring: FwObj,
     ta_kick_gva: u64,
     fs_kick_ring: FwObj,
@@ -5000,8 +5066,8 @@ impl SksmRenderGraph {
     }
     #[inline(never)]
     fn reclaim_open_bulk_take(&mut self) -> Option<KBox<ReclaimedRenderBulk>> {
-        if self.bulk.is_none() || !self.is_drained() || !self.fw.is_healthy()
-            || self.fw.stopped() || self.fw.is_classic_recovering()
+        if self.bulk.is_none() || !self.is_drained() || !self.pool_settled()
+            || !self.fw.is_healthy() || self.fw.stopped() || self.fw.is_classic_recovering()
             || self.fw.is_sleep_paused_or_parked()
         {
             return None;
@@ -5092,15 +5158,8 @@ impl SksmRenderGraph {
         self.clean_reset_heap();
         self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
         if let Some(pool) = lay.pool() {
-            let mut submitted = [0u8; 8];
-            self.fl_state.sync_for_cpu(0, 64);
-            // SAFETY: `fl_state` is a 16 KiB coherent DMA page; submitted count is at +0.
-            unsafe {
-                core::ptr::copy_nonoverlapping(self.fl_state.cpu, submitted.as_mut_ptr(), 8);
-            }
-            pool.reinstall_g17p_completed(
-                &self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state, submitted,
-            );
+            pool.reinstall_g17p_submitted(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fl_synced_rgen = self.fw.reset_generation();
         }
         self.bulk_scrub.fresh();
         self.bulk_scrub.mapped();
@@ -5135,7 +5194,9 @@ impl SksmRenderGraph {
             self.plan_pool.as_ref().is_some_and(|p| p.blocks >= blocks)
         } else { self.g17p_pool_blocks() >= blocks };
         if already { return Ok(None); }
-        if self.plan_pool_used && !self.is_drained() { return Err(EAGAIN); }
+        if self.plan_pool_used && (!self.is_drained() || !self.pool_settled()) {
+            return Err(EAGAIN);
+        }
         if self.plan_pool_used {
             if !self.release_freelist_if_needed() { return Err(EIO); }
             self.fl_gen = next_freelist_gen(self.fl_gen);
@@ -5159,13 +5220,14 @@ impl SksmRenderGraph {
             }
             self.fw.sync_and_tlbi_fw();
             self.fw.log_m5_render_pool_grown(self.fs_qid, asid, blocks, gva);
-        } else if self.plan_pool.is_none() && self.layout().pool().is_none() {
-            /* A wide-pool graph's first pool on this VM: nothing was installed for its freelist
-             * slot yet (`bind_vm` installs only a fixed pool), so install it afresh. */
-            pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
-            self.fw.sync_and_tlbi_fw();
         } else {
-            pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            /* Both first/re-install of a wide render pool (after vacate/bulk-reclaim/rebind)
+             * and replacing a drained G17P pool carry the monotonic host counter in `fl_state`
+             * into `fl_ctrl`'s completed field, keeping both synchronized across pool reuse
+             * and recovery (matches `pool.install()` on a brand-new graph where `fl_state`
+             * starts at 0). */
+            pool.reinstall_g17p_submitted(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fl_synced_rgen = self.fw.reset_generation();
             self.fw.sync_and_tlbi_fw();
         }
         let old = self.plan_pool.replace(GrownPool::new(obj, blocks));
@@ -5190,7 +5252,7 @@ impl SksmRenderGraph {
     /// firmware and cannot end in a quarantine that kills the still-open client's context.
     /// False, and the graph stays with its queue, when the firmware did not acknowledge.
     fn settle_for_park(&mut self) -> bool {
-        if !self.is_drained() { return false; }
+        if !self.is_drained() || !self.pool_settled() { return false; }
         if self.plan_pool_used {
             if !self.release_freelist_if_needed() { return false; }
             self.fl_gen = next_freelist_gen(self.fl_gen);
@@ -5200,7 +5262,9 @@ impl SksmRenderGraph {
         true
     }
     fn vacate_wide_plan_pool(&mut self) -> Option<GrownPool> {
-        if !self.holds_wide_plan_pool() || !self.is_drained() { return None; }
+        if !self.holds_wide_plan_pool() || !self.is_drained() || !self.pool_settled() {
+            return None;
+        }
         if self.plan_pool_used {
             if !self.release_freelist_if_needed() { return None; }
             self.fl_gen = next_freelist_gen(self.fl_gen);
@@ -5437,11 +5501,15 @@ impl SksmRenderGraph {
         if self.is_m5 && killed && !self.is_drained() {
             return stopped || (acked && restarted);
         }
-        quarantine_settled(killed, acked, || self.is_drained(), restarted, stopped)
-            && compute_quarantine_pool_settled(
-                self.is_m5, self.queues_published() && self.plan_pool_used,
-                || self.is_drained(), restarted, stopped,
-            )
+        if !quarantine_settled(
+            killed, acked, || self.is_drained() && self.pool_settled(), restarted, stopped,
+        ) {
+            return false;
+        }
+        compute_quarantine_pool_settled(
+            self.is_m5, killed && self.queues_published() && self.plan_pool_used,
+            || self.is_drained() && self.freelist_counters_settled(), restarted, stopped,
+        )
     }
     pub(crate) fn qids(&self) -> [u32; 2] { [self.ta_qid, self.fs_qid] }
     fn scrub_bulk(&self) -> Result {
@@ -5513,7 +5581,10 @@ impl SksmRenderGraph {
         );
         if !self.is_m5 {
             if let Some(pool) = self.layout().pool() {
-                pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+                pool.reinstall_g17p_submitted(
+                    &self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state,
+                );
+                self.fl_synced_rgen = self.fw.reset_generation();
             }
         }
         self.fw.sync_and_tlbi_fw();
@@ -5815,7 +5886,7 @@ impl SksmRenderGraph {
                 g17p_compact, is_v26b123, is_hal400, has_gtp, pb_initialized: false,
                 mapped_vm_id: 0, mapped_asid: vm.asid(),
                 stamp_base: 0, last_reset_gen: 0, needs_reconfig: false, ta_qid, fs_qid,
-                pb_slot, pb_token, fl_slot, fl_gen: 1, ta_kick_gva, fs_kick_gva, desc_gva,
+                pb_slot, pb_token, fl_slot, fl_gen: 1, fl_synced_rgen: 0, ta_kick_gva, fs_kick_gva, desc_gva,
                 previous_queues: None, binding_start: 0, ta_qva: 0, fs_qva: 0,
                 ctx: ContextBinding::new(ctx.clone()),
                 pb_page_list_client: lay.range(RendObj::PbPageList).0, pb_layout,
@@ -5935,6 +6006,7 @@ impl SksmRenderGraph {
         );
         g.register_queues();
         g.last_reset_gen = fw.reset_generation();
+        g.fl_synced_rgen = g.last_reset_gen;
         Ok(g)
     }
     fn append_ta_item(&mut self, item_va: u64) {
@@ -6159,6 +6231,18 @@ impl SksmRenderGraph {
             ));
             target_stamp_drained(fs_cur, Some(target), self.is_m5)
         }
+    }
+    fn freelist_counters_settled(&self) -> bool {
+        sksm_freelist_counters_settled(
+            self.is_hal400, self.is_m5 && !self.fw.spec().is_j813_forms(), &self.fl_ctrl,
+            &self.fl_state,
+        )
+    }
+    fn pool_settled(&self) -> bool {
+        sksm_render_pool_settled(
+            self.is_m5, self.plan_pool_used, self.fw.reset_generation(), self.fl_synced_rgen,
+            || self.freelist_counters_settled(),
+        )
     }
 }
 
@@ -6426,7 +6510,7 @@ fn g17p_render_pool_vacate_state(
         claimed: q.g17p_claimed(true),
         has_backlog: g.kept_any(),
         drained: sr.is_drained(),
-        pool_settled: true,
+        pool_settled: sr.pool_settled(),
         killed: sr.ctx.killed(),
         channel_ack_pending: fw.channel_ack_pending(&sr.qids(), true),
         traversal_running: q.render_stamp_slot.traversal_running(),
@@ -6624,7 +6708,10 @@ fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Park) -> Optio
         Park::Render => {
             if g.render_sibling.is_some() || g.render_sibling_claimed { return None; }
             let sr = g.sksm_render.as_deref()?;
-            (idle && sr.is_drained(), sr.ctx.killed(), fw.channel_ack_pending(&sr.qids(), true))
+            (
+                idle && sr.is_drained() && sr.pool_settled(), sr.ctx.killed(),
+                fw.channel_ack_pending(&sr.qids(), true),
+            )
         }
         Park::Qid => {
             if q.qid() == NO_QID || !g.sksm_siblings.is_empty() { return None; }
@@ -8908,12 +8995,12 @@ impl Queue {
                 && self.fw.tier3_vm_idle_trylock(self.vm.uid());
         }
         let idle = g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
-            && g.sksm_render.as_ref().is_none_or(|r| r.is_drained())
+            && g.sksm_render.as_ref().is_none_or(|r| r.is_drained() && r.pool_settled())
             && g.sksm_siblings.iter().all(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
             })
             && g.render_sibling.as_ref().is_none_or(|s| {
-                s.slot.in_flight() == 0 && s.graph.is_drained()
+                s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
             });
         if idle {
             let reclaimable = g.sksm_compute.as_ref().is_some_and(|c| c.bulk.is_some())
@@ -12736,6 +12823,10 @@ impl Queue {
                             if sr.bulk.is_none() { return Err(ENOMEM); }
                             if sr.last_reset_gen != prep_rgen {
                                 sr.last_reset_gen = prep_rgen;
+                                sr.fl_synced_rgen = sksm_render_pool_rgen_on_kick(
+                                    sr.is_m5, sr.plan_pool_used, sr.fl_synced_rgen, prep_rgen,
+                                    || sr.freelist_counters_settled(),
+                                );
                                 sr.needs_reconfig = true;
                                 sr.pb_initialized = false;
                                 sr.registered = None;
@@ -15504,7 +15595,8 @@ impl Queue {
             if !open {
                 return;
             }
-            let claimed = self.g17p_comp_pool_claimed.load(Ordering::Acquire) != 0;
+            let comp_claimed = self.g17p_claimed(false);
+            let render_claimed = self.g17p_claimed(true);
             let has_comp_backlog = !inner.backlog[LANE_COMPUTE].is_empty();
             let has_render_backlog = !inner.backlog[LANE_RENDER].is_empty();
             let comp_last_pub_ns = engine_last_pub_ns(
@@ -15530,7 +15622,7 @@ impl Queue {
                 let state = BulkReclaimState {
                     has_bulk,
                     open,
-                    claimed,
+                    claimed: sksm_idle_shrink_claimed(comp_claimed, render_claimed, false),
                     has_lane_backlog: has_comp_backlog,
                     in_flight,
                     drained,
@@ -15585,6 +15677,7 @@ impl Queue {
                 let has_bulk = sr.bulk.is_some();
                 let in_flight = slot.in_flight() != 0;
                 let drained = sr.is_drained();
+                let pool_settled = sr.pool_settled();
                 let killed = sr.ctx.killed();
                 let channel_ack_pending = self.fw.channel_ack_pending(&sr.qids(), true);
                 let restart_pending = slot.kept_since().is_some();
@@ -15592,11 +15685,11 @@ impl Queue {
                 let bulk_state = BulkReclaimState {
                     has_bulk,
                     open,
-                    claimed,
+                    claimed: sksm_idle_shrink_claimed(comp_claimed, render_claimed, true),
                     has_lane_backlog: has_render_backlog,
                     in_flight,
                     drained,
-                    pool_settled: true,
+                    pool_settled,
                     healthy,
                     killed,
                     channel_ack_pending,
@@ -15641,7 +15734,7 @@ impl Queue {
                 let state = TvbShrinkState {
                     has_grown_tvb: has_grown,
                     open,
-                    claimed,
+                    claimed: sksm_idle_shrink_claimed(comp_claimed, render_claimed, true),
                     has_render_backlog,
                     in_flight,
                     drained,
@@ -15921,7 +16014,7 @@ impl Queue {
         fw: &Arc<Firmware>, vm: &Arc<Vm>, mut sr: KBox<SksmRenderGraph>, slot: &StampSlot,
         claim: &mut Option<QuotaClaim>, failed: bool,
     ) -> bool {
-        let drained = Self::wait_graph_drained(fw, || sr.is_drained());
+        let drained = Self::wait_graph_drained(fw, || sr.is_drained() && sr.pool_settled());
         sr.unpublish_tvb();
         vm.release_sksm_wns_of(slot);
         sr.stamp_base = slot.current_stamp();
@@ -16047,7 +16140,7 @@ impl Queue {
                     comps().any(|g| g.submitted > 0) || rends().any(|g| g.queues_published()),
                     failed,
                     || comps().all(|g| g.is_drained() && g.pool_settled())
-                        && rends().all(|g| g.is_drained()),
+                        && rends().all(|g| g.is_drained() && g.pool_settled()),
                     |fw| {
                         comps().any(|g| fw.channel_ack_pending(&[g.qid], true))
                             || rends().any(|g| fw.channel_ack_pending(&g.qids(), true))
