@@ -410,6 +410,24 @@ static void centauri_boot_stage_needs_warm_reset_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, centauri_stage_needs_warm_reset(0xffffffffU));
 }
 
+static void centauri_recover_from_rom_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc(test);
+
+	/* Cold hibernation restore: the chip waits in its ROM and boots without a reset. */
+	KUNIT_EXPECT_TRUE(test, centauri_recover_from_rom(c, 0));
+
+	/* Loaded, running, stopped or unreadable firmware needs the reset. */
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 1));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 2));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 4));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 0xffffffffU));
+
+	/* The retry after a failed boot from ROM does the full reset. */
+	c->restart_failed = true;
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 0));
+}
+
 static void centauri_beta_fault_routes_to_owner_test(struct kunit *test)
 {
 	struct centauri *c = centauri_test_alloc(test);
@@ -521,6 +539,7 @@ static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_ftab_entry_test),
 	KUNIT_CASE(centauri_aspm_sync_null_pdev_test),
 	KUNIT_CASE(centauri_boot_stage_needs_warm_reset_test),
+	KUNIT_CASE(centauri_recover_from_rom_test),
 	KUNIT_CASE(centauri_beta_fault_routes_to_owner_test),
 	KUNIT_CASE(centauri_board_table_test),
 	{}

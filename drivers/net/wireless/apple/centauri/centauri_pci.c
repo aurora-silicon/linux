@@ -213,6 +213,17 @@ release:
 }
 
 /*
+ * A chip that is still in its ROM takes the image as it is, like at probe. That is its state
+ * after a cold hibernation restore, unless the boot that loaded the image started it. A reset
+ * would add nothing, and it takes the link down and needs a working SMC to bring it back. If
+ * the boot from there failed (restart_failed), the next try does the full reset.
+ */
+static bool centauri_recover_from_rom(const struct centauri *c, u32 stage)
+{
+	return stage == 0 && !c->restart_failed;
+}
+
+/*
  * Restart the N1 from a running or stopped firmware, without the bootloader: release
  * everything the firmware could write to, then a port cycle with the SMC warm reset
  * (PERST# alone leaves the firmware running), which leaves the chip in its ROM (stage 0),
@@ -227,6 +238,7 @@ static int centauri_recover(struct centauri *c)
 {
 	struct device *dev = &c->pdev->dev;
 	u32 stage = readl(c->bar + 0x8000);
+	bool from_rom = centauri_recover_from_rom(c, stage);
 	struct pci_dev *beta;
 	int ret, reset_ret, i;
 
@@ -267,6 +279,10 @@ static int centauri_recover(struct centauri *c)
 	pci_unlock_rescan_remove();
 	c->boot_attempted = false;
 	c->image_response = 0;
+	if (from_rom) {
+		dev_info(dev, "recovery: still in ROM, no warm reset needed\n");
+		goto boot;
+	}
 	c->link_ready = false;
 	ret = centauri_port_cycle(c, &reset_ret);
 	if (ret) {
@@ -282,6 +298,7 @@ static int centauri_recover(struct centauri *c)
 	dev_info(dev, "recovery: stage %#x after the warm reset\n", stage);
 	if (stage != 0)
 		return -EIO;
+boot:
 	/* Returns once the ROM reports the image loaded (stage 4), as the boot step does. */
 	ret = centauri_rom_boot(c);
 	if (ret) {
