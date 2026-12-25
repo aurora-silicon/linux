@@ -907,9 +907,9 @@ mod tests {
 
         let (failed, mut gate) = tier3(&vm)?;
         let slot = &failed.slot;
-        gate.push_render_q(failed.stamp, 2, 1, 1, 1);
+        gate.push_render_q(failed.stamp, failed.stamp, 2, 1, 1, 1);
         let next = Command::push(slot, &other_vm)?;
-        gate.push_render_q(next, 3, 1, 2, 1);
+        gate.push_render_q(next, next, 3, 1, 2, 1);
         assert_eq!(gate.mark_render_flight_failed(2, 1), Some(failed.stamp));
         assert!(slot.mark_entry_failed(failed.stamp, EIO));
         rig.unmap(&vm, VA)?;
@@ -951,9 +951,9 @@ mod tests {
 
         let (failed, mut gate) = tier3(&vm)?;
         let slot = &failed.slot;
-        gate.push_render_q(failed.stamp, 2, 1, 1, 1);
+        gate.push_render_q(failed.stamp, failed.stamp, 2, 1, 1, 1);
         let next = Command::push(slot, &other_vm)?;
-        gate.push_render_q(next, 3, 1, 2, 1);
+        gate.push_render_q(next, next, 3, 1, 2, 1);
         assert!(slot.mark_entry_failed(failed.stamp, EIO));
         rig.unmap(&vm, VA)?;
         drop(bo);
@@ -1010,7 +1010,7 @@ mod tests {
         let before = used(&client);
 
         let (render, mut gate) = tier3(&vm)?;
-        gate.push_render_q(render.stamp, 6, 1, 1, 1);
+        gate.push_render_q(render.stamp, render.stamp, 6, 1, 1, 1);
         assert_eq!(gate.mark_render_flight_failed(6, 1), Some(render.stamp));
         assert!(render.slot.mark_entry_failed(render.stamp, EIO));
         let compute = Command::start(&vm)?;
@@ -1054,7 +1054,7 @@ mod tests {
         let (first, mut gate) = tier3(&vm)?;
         let slot = &first.slot;
         let mut fail = |stamp: u64, now: u64| {
-            gate.push_render_q(stamp, 2, stamp, stamp, stamp);
+            gate.push_render_q(stamp, stamp, 2, stamp, stamp, stamp);
             assert_eq!(gate.mark_render_flight_failed(2, stamp), Some(stamp));
             assert!(slot.mark_entry_failed(stamp, EIO));
             let at = stamp as u32;
@@ -1088,9 +1088,9 @@ mod tests {
 
         let (ended, mut gate) = tier3(&vm)?;
         let slot = &ended.slot;
-        gate.push_render_q(ended.stamp, 0, 1, 1, 1);
+        gate.push_render_q(ended.stamp, ended.stamp, 0, 1, 1, 1);
         let stuck = Command::push(slot, &other_vm)?;
-        gate.push_render_q(stuck, 1, 1, 2, 1);
+        gate.push_render_q(stuck, stuck, 1, 1, 2, 1);
         for (vm, client) in [(&vm, &client), (&other_vm, &other)] {
             let bo = rig.map(vm, client, VA, CACHED)?;
             rig.unmap(vm, VA)?;
@@ -1140,7 +1140,7 @@ mod tests {
         assert!(!vm.jobs().running());
 
         let stamp = Command::push(slot, &vm)?;
-        gate.push_render_q(stamp, 0, 1, 1, 1);
+        gate.push_render_q(stamp, stamp, 0, 1, 1, 1);
         slot.abort_all(EIO);
         gate.leave_all(&slots, slot, 0, ([0; COMP_QUEUES], stamp));
         assert!(vm.jobs().running());
