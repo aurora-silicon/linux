@@ -1031,17 +1031,18 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
 		folio = __swap_cache_alloc_folio(swpentry,
 						 GFP_NOWAIT | __GFP_NOWARN,
 						 BIT(0), NULL, mpol,
-						 NO_INTERLEAVE_INDEX);
+						 NO_INTERLEAVE_INDEX, NULL);
 		if (folio == ERR_PTR(-ENOMEM)) {
 			swap_write_submit(io_ctx);
 			folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL,
 							 BIT(0), NULL, mpol,
-							 NO_INTERLEAVE_INDEX);
+							 NO_INTERLEAVE_INDEX,
+							 NULL);
 		}
 	} else {
 		folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL, BIT(0),
 						 NULL, mpol,
-						 NO_INTERLEAVE_INDEX);
+						 NO_INTERLEAVE_INDEX, NULL);
 	}
 	put_swap_device(si);
 
@@ -1665,18 +1666,19 @@ static bool zswap_is_present(swp_entry_t entry, unsigned int nr)
  * zswap_load() - load a folio from zswap
  * @folio: folio to load
  *
- * Return: 0 on success, with the folio unlocked and marked up-to-date, or one
- * of the following error codes:
+ * The folio remains locked on all return paths; the caller is responsible for
+ * unlocking it after handling refault accounting and LRU insertion.
+ *
+ * Return: 0 on success, with the folio marked up-to-date, or one of the
+ * following error codes:
  *
  *  -EIO: if the swapped out content was in zswap but could not be handed
  *  back, either because decompression failed or because a slot in a
  *  large-folio range is still in zswap and zswap cannot reconstruct a large
- *  folio from per-page entries. The folio is unlocked, but NOT marked
- *  up-to-date, so that an IO error is emitted (e.g. do_swap_page() will
- *  SIGBUS).
+ *  folio from per-page entries. The folio is NOT marked up-to-date, so that
+ *  an IO error is emitted (e.g. do_swap_page() will SIGBUS).
  *
- *  -ENOENT: if the swapped out content was not in zswap. The folio remains
- *  locked on return.
+ *  -ENOENT: if the swapped out content was not in zswap.
  */
 int zswap_load(struct folio *folio)
 {
@@ -1699,10 +1701,8 @@ int zswap_load(struct folio *folio)
 	 */
 	if (folio_test_large(folio)) {
 		if (WARN_ON_ONCE(zswap_is_present(swp,
-						  folio_nr_pages(folio)))) {
-			folio_unlock(folio);
+						  folio_nr_pages(folio))))
 			return -EIO;
-		}
 		return -ENOENT;
 	}
 
@@ -1710,10 +1710,8 @@ int zswap_load(struct folio *folio)
 	if (!entry)
 		return -ENOENT;
 
-	if (!zswap_decompress(entry, folio)) {
-		folio_unlock(folio);
+	if (!zswap_decompress(entry, folio))
 		return -EIO;
-	}
 
 	folio_mark_uptodate(folio);
 
@@ -1732,7 +1730,6 @@ int zswap_load(struct folio *folio)
 	xa_erase(tree, offset);
 	zswap_entry_free(entry);
 
-	folio_unlock(folio);
 	return 0;
 }
 
