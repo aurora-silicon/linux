@@ -314,6 +314,14 @@ static int dcp_s2r_test_saved_streams(struct apple_dcp *dcp, struct device *dev,
 	return 0;
 }
 
+static int dcp_s2r_test_stop_powered(struct device *dev, u32 streams)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	return dcp_s2r_test_saved_streams(ctx->dcp, dev, streams, false, true);
+}
+
 static struct dcp_s2r_test_ctx *dcp_s2r_test_t8122(struct kunit *test)
 {
 	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8122_dcpext);
@@ -323,6 +331,7 @@ static struct dcp_s2r_test_ctx *dcp_s2r_test_t8122(struct kunit *test)
 	ctx->dcp->s2r_fw_down = true;
 	ctx->dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
 	ctx->restore_failures = 1;
+	kunit_activate_static_stub(test, dcp_s2r_stop_powered, dcp_s2r_test_stop_powered);
 	kunit_activate_static_stub(test, dcp_s2r_dart_streams, dcp_s2r_test_saved_streams);
 	kunit_activate_static_stub(test, dcp_s2r_domains_off, dcp_s2r_test_domains_off);
 	return ctx;

@@ -15123,6 +15123,12 @@ static int dcp_s2r_wake_darts(struct apple_dcp *dcp)
 	return 0;
 }
 
+static int dcp_s2r_stop_powered(struct device *dev, u32 streams)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_stop_powered, dev, streams);
+	return apple_dart_display_stop_powered(dev, streams);
+}
+
 #define DCP_S2R_EXT_CYCLE_HOLD_MS	1000
 
 /*
@@ -15159,7 +15165,11 @@ retry:
 		 */
 		if (readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)
 			return ret;
-		ret = dcp_s2r_stop_streams(dcp);
+		ret = dcp_s2r_stop_powered(dcp->s2r_disp_dart,
+					   dcp_s2r_layout(dcp)->disp_streams);
+		if (!ret)
+			ret = dcp_s2r_stop_powered(dcp->s2r_dcp_dart,
+						   dcp_s2r_layout(dcp)->dcp_streams);
 		if (ret)
 			return ret;
 		if (cycled) {
