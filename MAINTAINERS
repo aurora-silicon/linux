@@ -2156,8 +2156,11 @@ APPLE PCIE CONTROLLER DRIVER
 M:	Marc Zyngier <maz@kernel.org>
 L:	linux-pci@vger.kernel.org
 S:	Maintained
+F:	drivers/pci/controller/pcie-apple-cio.c
+F:	drivers/pci/controller/pcie-apple-core.c
+F:	drivers/pci/controller/pcie-apple-internal.h
 F:	drivers/pci/controller/pcie-apple-radio.c
-F:	drivers/pci/controller/pcie-apple.c
+F:	drivers/pci/controller/pcie-apple-test.c
 F:	include/linux/soc/apple/radio-sleep.h
 F:	tools/asahi/radio-*-tests.*
 
