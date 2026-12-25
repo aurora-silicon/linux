@@ -92,8 +92,9 @@ jobs:
       - name: Test aurora-sep-luks
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends cryptsetup-bin e2fsprogs fdisk \
-            libblkid-dev libcryptsetup-dev libdevmapper-dev libjson-c-dev libssl-dev pkg-config
+          sudo apt-get install -y -qq --no-install-recommends btrfs-progs cryptsetup-bin \
+            e2fsprogs fdisk libblkid-dev libcryptsetup-dev libdevmapper-dev libjson-c-dev \
+            libssl-dev pkg-config
           make -C tools/aurora-sep/luks CFLAGS='-O2 -Werror' aurora-sep-luks check
       - name: Test recovery utility and package sources
         run: |

@@ -420,15 +420,18 @@ int map_io_open(const char *name, int raw_fd, uint64_t data_offset,
 
 ssize_t map_io_pread(struct map_io *io, void *buf, size_t len, uint64_t off)
 {
+	void *mem = NULL;
 	uint8_t *ct;
 	size_t done = 0;
 	int ret;
 
 	if (off > io->data_size || len > io->data_size - off)
 		return -EINVAL;
-	ct = malloc(len);
-	if (!ct)
+	if (!len)
+		return 0;
+	if (posix_memalign(&mem, APPLE_SEP_ANS_SECTOR_SIZE, len))
 		return -ENOMEM;
+	ct = mem;
 	while (done < len) {
 		ssize_t n = pread(io->raw_fd, ct + done, len - done,
 				  (off_t)(io->data_offset + off + done));
@@ -448,6 +451,7 @@ ssize_t map_io_pread(struct map_io *io, void *buf, size_t len, uint64_t off)
 
 ssize_t map_io_pwrite(struct map_io *io, const void *buf, size_t len, uint64_t off)
 {
+	void *mem = NULL;
 	uint8_t *ct;
 	size_t done = 0;
 	int ret;
@@ -456,9 +460,11 @@ ssize_t map_io_pwrite(struct map_io *io, const void *buf, size_t len, uint64_t o
 		return -EROFS;
 	if (off > io->data_size || len > io->data_size - off)
 		return -EINVAL;
-	ct = malloc(len);
-	if (!ct)
+	if (!len)
+		return 0;
+	if (posix_memalign(&mem, APPLE_SEP_ANS_SECTOR_SIZE, len))
 		return -ENOMEM;
+	ct = mem;
 	ret = mock_ans_xts(io->xts_key, true, off, buf, ct, len);
 	if (ret) {
 		free(ct);

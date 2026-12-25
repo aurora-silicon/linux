@@ -148,12 +148,15 @@ static void maybe_fault(const char *tag, uint64_t index, int raw_fd,
 	if (strcmp(spec, tag) && strcmp(spec, want))
 		return;
 	if (raw_fd >= 0 && corrupt_len) {
-		uint8_t *junk = malloc(corrupt_len);
+		size_t n = corrupt_len >= 4096 ? (corrupt_len & ~(size_t)4095) : 4096;
+		void *mem = NULL;
 
-		if (junk) {
-			for (size_t i = 0; i < corrupt_len; i++)
+		if (!posix_memalign(&mem, 4096, n)) {
+			uint8_t *junk = mem;
+
+			for (size_t i = 0; i < n; i++)
 				junk[i] = (uint8_t)(0xA5 ^ (i & 0xff));
-			(void)write_all(raw_fd, junk, corrupt_len, (off_t)corrupt_off);
+			(void)write_all(raw_fd, junk, n, (off_t)corrupt_off);
 			(void)fdatasync(raw_fd);
 			free(junk);
 		}

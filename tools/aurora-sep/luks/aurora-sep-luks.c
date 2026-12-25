@@ -835,13 +835,17 @@ static bool rehearse(struct crypt_device *cd, int fd, uint64_t bytes,
 /* The first block goes last, so that a partial header is no header. */
 bool write_header_buf(const char *path, int fd, const uint8_t *image, size_t len)
 {
-	static const uint8_t zeroes[4096];
+	void *zeroes = NULL;
+	bool ok = false;
 
-	if (len >= sizeof(zeroes) &&
-	    write_all(fd, zeroes, sizeof(zeroes), 0) && !fsync(fd) &&
-	    write_all(fd, image + sizeof(zeroes), len - sizeof(zeroes),
-		      sizeof(zeroes)) && !fsync(fd) &&
-	    write_all(fd, image, sizeof(zeroes), 0) && !fsync(fd))
+	if (len >= 4096 && !posix_memalign(&zeroes, 4096, 4096)) {
+		memset(zeroes, 0, 4096);
+		ok = write_all(fd, zeroes, 4096, 0) && !fsync(fd) &&
+		     write_all(fd, image + 4096, len - 4096, 4096) && !fsync(fd) &&
+		     write_all(fd, image, 4096, 0) && !fsync(fd);
+		free(zeroes);
+	}
+	if (ok)
 		return true;
 	complain("%s: cannot write the header: %s", path, strerror(errno));
 	return false;
