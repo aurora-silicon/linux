@@ -32,6 +32,7 @@
 #include <linux/page-flags.h>
 #include <linux/swapops.h>
 #include <linux/writeback.h>
+#include <linux/blkdev.h>
 #include <linux/pagemap.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
@@ -1003,14 +1004,14 @@ static bool zswap_decompress(struct zswap_entry *entry, struct folio *folio)
  * freed.
  */
 static int zswap_writeback_entry(struct zswap_entry *entry,
-				 swp_entry_t swpentry)
+				 swp_entry_t swpentry,
+				 struct swap_io_ctx *io_ctx)
 {
 	struct xarray *tree;
 	pgoff_t offset = swp_offset(swpentry);
 	struct folio *folio;
 	struct mempolicy *mpol;
 	struct swap_info_struct *si;
-	struct swap_io_ctx ctx = {};
 	int ret = 0;
 
 	/* try to allocate swap cache folio */
@@ -1019,8 +1020,29 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
 		return -ENOENT;
 
 	mpol = get_task_policy(current);
-	folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL, BIT(0), NULL, mpol,
-					 NO_INTERLEAVE_INDEX);
+	/*
+	 * Pending folios in @io_ctx are already marked PG_writeback and
+	 * unlocked above the block layer, so blk_schedule_flush_plug() will
+	 * not flush them if a blocking allocation enters reclaim. Try a
+	 * non-blocking allocation first and flush @io_ctx before falling
+	 * back to GFP_KERNEL.
+	 */
+	if (io_ctx->sio) {
+		folio = __swap_cache_alloc_folio(swpentry,
+						 GFP_NOWAIT | __GFP_NOWARN,
+						 BIT(0), NULL, mpol,
+						 NO_INTERLEAVE_INDEX);
+		if (folio == ERR_PTR(-ENOMEM)) {
+			swap_write_submit(io_ctx);
+			folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL,
+							 BIT(0), NULL, mpol,
+							 NO_INTERLEAVE_INDEX);
+		}
+	} else {
+		folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL, BIT(0),
+						 NULL, mpol,
+						 NO_INTERLEAVE_INDEX);
+	}
 	put_swap_device(si);
 
 	/*
@@ -1082,8 +1104,7 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
 	folio_put(folio);
 
 	/* start writeback */
-	__swap_writeout(&ctx, folio);
-	swap_write_submit(&ctx);
+	__swap_writeout(io_ctx, folio);
 
 	return 0;
 
@@ -1119,11 +1140,17 @@ err:
  *    can expect from writeback. We scale down the number of objects available
  *    for reclaim by this ratio.
  */
+struct zswap_shrink_ctx {
+	struct swap_io_ctx io_ctx;
+	bool stop_on_swapcache;
+	bool encountered_page_in_swapcache;
+};
+
 static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_one *l,
 				       void *arg)
 {
 	struct zswap_entry *entry = container_of(item, struct zswap_entry, lru);
-	bool *encountered_page_in_swapcache = (bool *)arg;
+	struct zswap_shrink_ctx *ctx = arg;
 	swp_entry_t swpentry;
 	enum lru_status ret = LRU_REMOVED_RETRY;
 	int writeback_result;
@@ -1178,7 +1205,7 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
 	 */
 	spin_unlock(&l->lock);
 
-	writeback_result = zswap_writeback_entry(entry, swpentry);
+	writeback_result = zswap_writeback_entry(entry, swpentry, &ctx->io_ctx);
 
 	if (writeback_result) {
 		zswap_reject_reclaim_fail++;
@@ -1189,9 +1216,9 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
 		 * into the warmer region. We should terminate shrinking (if we're in the dynamic
 		 * shrinker context).
 		 */
-		if (writeback_result == -EEXIST && encountered_page_in_swapcache) {
+		if (writeback_result == -EEXIST && ctx->stop_on_swapcache) {
 			ret = LRU_STOP;
-			*encountered_page_in_swapcache = true;
+			ctx->encountered_page_in_swapcache = true;
 		}
 	} else {
 		zswap_written_back_pages++;
@@ -1203,8 +1230,11 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
 static unsigned long zswap_shrinker_scan(struct shrinker *shrinker,
 		struct shrink_control *sc)
 {
+	struct zswap_shrink_ctx shrink_ctx = {
+		.stop_on_swapcache = true,
+	};
+	struct blk_plug plug;
 	unsigned long shrink_ret;
-	bool encountered_page_in_swapcache = false;
 
 	if (!zswap_shrinker_enabled ||
 			!mem_cgroup_zswap_writeback_enabled(sc->memcg)) {
@@ -1212,10 +1242,13 @@ static unsigned long zswap_shrinker_scan(struct shrinker *shrinker,
 		return SHRINK_STOP;
 	}
 
+	blk_start_plug(&plug);
 	shrink_ret = list_lru_shrink_walk(&zswap_list_lru, sc, &shrink_memcg_cb,
-		&encountered_page_in_swapcache);
+					  &shrink_ctx);
+	swap_write_submit(&shrink_ctx.io_ctx);
+	blk_finish_plug(&plug);
 
-	if (encountered_page_in_swapcache)
+	if (shrink_ctx.encountered_page_in_swapcache)
 		return SHRINK_STOP;
 
 	return shrink_ret ? shrink_ret : SHRINK_STOP;
@@ -1319,6 +1352,8 @@ static struct shrinker *zswap_alloc_shrinker(void)
  */
 static int shrink_memcg(struct mem_cgroup *memcg)
 {
+	struct zswap_shrink_ctx shrink_ctx = {};
+	struct blk_plug plug;
 	int nid, shrunk = 0, scanned = 0;
 
 	if (!mem_cgroup_zswap_writeback_enabled(memcg))
@@ -1331,13 +1366,17 @@ static int shrink_memcg(struct mem_cgroup *memcg)
 	if (memcg && !mem_cgroup_online(memcg))
 		return -ENOENT;
 
+	blk_start_plug(&plug);
 	for_each_node_state(nid, N_NORMAL_MEMORY) {
 		unsigned long nr_to_walk = SWAP_CLUSTER_MAX;
 
 		shrunk += list_lru_walk_one(&zswap_list_lru, nid, memcg,
-					    &shrink_memcg_cb, NULL, &nr_to_walk);
+					    &shrink_memcg_cb, &shrink_ctx,
+					    &nr_to_walk);
 		scanned += SWAP_CLUSTER_MAX - nr_to_walk;
 	}
+	swap_write_submit(&shrink_ctx.io_ctx);
+	blk_finish_plug(&plug);
 
 	/* Nothing was scanned: every LRU under @memcg was empty. */
 	if (!scanned)
