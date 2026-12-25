@@ -88,21 +88,32 @@ module_param(link_up_timeout, int, 0644);
 MODULE_PARM_DESC(link_up_timeout, "PCIe link training timeout in milliseconds");
 
 /*
- * A T6050 port Linux powers and trains (the J714s SD card reader's, port 1) after a firmware
- * sleep: the reader's power, the port's reset table and enable, the lane clocks, PERST#
- * released, the LTSSM, and the link is up again. macOS brings it back at every wake, after the
- * radio's port and after its display processors have started, alongside the rest of the wake.
- * 2, the default, brings it back once the resume is over, from a work, with its functions;
- * the bring-up's waits (the reader's power-up and the time after the training) then hold up
- * nothing else. 1 brings it back in this host's early resume, the first phase after the one
- * the radio's port comes back in, and looks for its functions once the resume is over: every
- * device of the resume's later phases, the display processors among them, waits for the port.
- * 0 leaves it parked, with no functions, until a restart.
+ * A T6050 port Linux powers and trains (the J714s SD card reader's, port 1) over a firmware
+ * sleep: the sleep takes the reader's power and the port's registers, and the port is set up
+ * again after the wake: the reader's power, the port's reset table and enable, the lane clocks,
+ * PERST# released, the LTSSM, and the link is up again. macOS brings it back at every wake,
+ * after the radio's port.
+ *
+ * 3, the default, keeps the port's functions: the port is parked in this host's noirq suspend,
+ * after its functions suspended, and back in its noirq resume, before they resume, so the
+ * reader stays bound and a mounted card stays mounted (the MMC core resumes the card). Should
+ * the link not come back there, the early resume tries once more; after that the functions are
+ * removed and looked for again once the resume is over, as with 2.
+ *
+ * 2 removes the functions before the freeze and brings the port back once the resume is over,
+ * from a work, with new functions: the bring-up's waits (the reader's power-up and the time
+ * after the training) then hold up nothing else, but a mounted card is lost. 1 does the same
+ * with the port back in this host's early resume. 0 leaves it parked, with no functions, until
+ * a restart.
  */
-static int t6050_sd_port_wake = 2;
+#define T6050_SD_WAKE_PARKED	0
+#define T6050_SD_WAKE_EARLY	1
+#define T6050_SD_WAKE_LATE	2
+#define T6050_SD_WAKE_KEEP	3
+static int t6050_sd_port_wake = T6050_SD_WAKE_KEEP;
 module_param(t6050_sd_port_wake, int, 0644);
 MODULE_PARM_DESC(t6050_sd_port_wake,
-		 "T6050: the SD card reader's port after a firmware sleep: back once the resume is over (2, default), back in the early resume (1), or parked until a restart (0)");
+		 "T6050: the SD card reader's port over a firmware sleep: functions kept, back in the noirq resume (3, default); functions removed and found again once the resume is over (2) or with the port back in the early resume (1); or parked until a restart (0)");
 /* T8103 (original M1) and related SoCs */
 #define CORE_RC_PHYIF_CTL		0x00024
 #define   CORE_RC_PHYIF_CTL_RUN		BIT(0)
@@ -708,7 +719,7 @@ struct apple_pcie {
 	bool			t6050_down;
 	bool			t6050_lost;
 	bool			t6050_smc_locked;
-	/* Ports Linux powers and trains, parked over a firmware sleep: their functions removed */
+	/* Ports Linux powers and trains, parked over a firmware sleep (see t6050_sd_port_wake) */
 	struct notifier_block	t6050_pm_nb;
 	/* The disk check again, just before the freeze: a disk opened after the veto */
 	struct notifier_block	disk_check_nb;
@@ -729,6 +740,8 @@ struct apple_pcie {
 	/* Endpoint kept its firmware alive for this sleep; skip the wake warm reset. */
 	bool			t6050_keep_alive;
 	unsigned long		t6050_parked;
+	/* Of those, the ports parked in the noirq suspend with their functions kept */
+	unsigned long		t6050_keep;
 	/* Parked ports whose registers a firmware sleep has taken: not even their root port answers */
 	unsigned long		t6050_cold_lost;
 	/* Ports back up whose functions are still to be looked for, and whose root port is restored */
@@ -874,6 +887,7 @@ struct apple_pcie_port {
 	struct gpio_desc	*pwren;		/* adopt_link: endpoint power, if Linux trained */
 	bool			powered;	/* cold train: pwren raised, port not parked yet */
 	struct device		*cold_dart;	/* a parked port's DART: gated while the port is parked */
+	bool			cold_ordered;	/* its DART and power switch resume first */
 	struct pci_dev		*cold_pm_hold;	/* runtime PM disabled until the port returns */
 	struct pci_saved_state	*cold_rp_state;	/* a parked port's root port, as it was before the park */
 	/* t8132_sleep: what a deep sleep takes from the port, and what sets it up again */
@@ -6795,9 +6809,12 @@ static bool apple_pcie_t8132_s2idle_ports_ok(struct apple_pcie *pcie)
  */
 /*
  * The other ports of that host, those Linux powers and trains (the J714s SD card reader): the
- * firmware sleep takes their power and their state. Before the freeze their functions are
- * removed and the port parked as a shutdown leaves it. macOS does the same to that port before
- * the radio's, and switches the reader's power off after it.
+ * firmware sleep takes their power and their state. The port is parked as a shutdown leaves
+ * it, before the radio's port, as macOS parks it, and the reader's power is switched off after
+ * it. By default (t6050_sd_port_wake=3) that is done in this host's noirq suspend, after the
+ * PCI core suspended the port's functions and saved their config space, and the functions are
+ * kept: see apple_pcie_t6050_park_kept(). Otherwise, and where the noirq callbacks can't be
+ * ordered for it, the functions are removed before the freeze and the port parked then.
  *
  * The port's DART is clocked by the port, as the radio's is: once the port is parked it does
  * not answer, and after the sleep a write to it is an external abort. So it is saved and gated
@@ -6808,9 +6825,10 @@ static bool apple_pcie_t8132_s2idle_ports_ok(struct apple_pcie *pcie)
  * The root port itself is suspended at run time first, with the port still up: idle, it would
  * be put into D3hot a moment later, through a port that no longer answers.
  *
- * After the wake the port comes back (apple_pcie_t6050_cold_wake()) once the resume is over or,
- * with t6050_sd_port_wake=1, in the early resume; with t6050_sd_port_wake=0 it stays parked,
- * with no functions, until a restart.
+ * After the wake a kept port comes back in the noirq resume, before its functions resume.
+ * A port whose functions were removed comes back (apple_pcie_t6050_cold_wake()) once the resume
+ * is over or, with t6050_sd_port_wake=1, in the early resume; with t6050_sd_port_wake=0 it stays
+ * parked, with no functions, until a restart.
  */
 static struct device *apple_pcie_t6050_cold_dart(struct apple_pcie_port *port)
 {
@@ -6838,18 +6856,132 @@ static struct device *apple_pcie_t6050_cold_dart(struct apple_pcie_port *port)
 	return &pdev->dev;
 }
 
+/*
+ * Whether a port Linux powers keeps its functions over a firmware sleep: parked in this host's
+ * noirq suspend, after they suspended, and back in its noirq resume, before they resume. That
+ * takes the default wake mode, and the noirq callbacks in order: the port's DART resumes, and
+ * gates itself, before this host sets the port up and restarts it, and the endpoint's power
+ * switch (an SMC output) resumes before this host and suspends after it. The radio's port
+ * must not be lost either: the root complex and the shared PHY come back with it. Otherwise
+ * the functions are removed before the freeze, as before.
+ */
+static bool apple_pcie_t6050_cold_keeps(int wake_mode, bool ordered, bool radio_lost)
+{
+	return wake_mode == T6050_SD_WAKE_KEEP && ordered && !radio_lost;
+}
+
+/*
+ * A kept port's root port and functions while the port is parked and a sleep took its
+ * registers: the PCI core leaves their config space to this host (resume_config_unavailable),
+ * which reads nothing there and gets the port back before their config space is restored.
+ */
+static bool apple_pcie_t6050_kept_unreachable(unsigned long keep, unsigned long lost,
+					      unsigned int idx)
+{
+	return idx < BITS_PER_LONG && (keep & lost & BIT(idx));
+}
+
+/*
+ * The noirq order a kept port needs, made once, before the first sleep that keeps it (a device
+ * link added during a suspend would reorder this host in the PM lists in the middle of it):
+ * this host a consumer of the port's DART and of the device behind the endpoint's power GPIO.
+ * That GPIO is an SMC output. The SMC polls for its replies from its late suspend to its early
+ * resume, so a write from this host's noirq callbacks completes with device interrupts off.
+ */
+static bool apple_pcie_t6050_cold_order(struct apple_pcie_port *port)
+{
+	struct apple_pcie *pcie = port->pcie;
+	struct device *gpio, *provider;
+	struct device_link *dart_link, *pwren_link;
+
+	if (port->cold_ordered)
+		return true;
+	if (!port->cold_dart)
+		port->cold_dart = apple_pcie_t6050_cold_dart(port);
+	if (!IS_ENABLED(CONFIG_GPIOLIB) || !port->cold_dart || !port->pwren)
+		return false;
+	gpio = gpio_device_to_device(gpiod_to_gpio_device(port->pwren));
+	provider = gpio->parent ?: gpio;
+
+	dart_link = device_link_add(pcie->dev, port->cold_dart, DL_FLAG_STATELESS);
+	if (!dart_link)
+		goto fail;
+	pwren_link = device_link_add(pcie->dev, provider, DL_FLAG_STATELESS);
+	if (!pwren_link) {
+		device_link_del(dart_link);
+		goto fail;
+	}
+	if (devm_add_action_or_reset(pcie->dev, apple_pcie_unlink_pwren, dart_link)) {
+		device_link_del(pwren_link);
+		goto fail;
+	}
+	if (devm_add_action_or_reset(pcie->dev, apple_pcie_unlink_pwren, pwren_link))
+		goto fail;
+	port->cold_ordered = true;
+	return true;
+
+fail:
+	dev_warn(pcie->dev,
+		 "port %d: no device link to its DART or power switch: its functions are removed over a sleep\n",
+		 port->idx);
+	return false;
+}
+
+/*
+ * The port's part of a park, with the root port and its functions already quiet: the port's
+ * interrupt off, what the reset table clears saved, the DART saved and gated, the link to L2,
+ * PERST#, the port disabled and the endpoint's power off.
+ */
+static void apple_pcie_t6050_park_port(struct apple_pcie *pcie, struct apple_pcie_port *port)
+{
+	bool link_up;
+	int slot;
+
+	mutex_lock(&pcie->lock);
+	link_up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
+	apple_pcie_port_disable_irq(port);
+	port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
+	for_each_set_bit(slot, &port->adopted_slots, BITS_PER_LONG)
+		port->saved_rid2sid[slot] = apple_pcie_port_readl(port,
+								  port_rid2sid_offset(port, slot));
+	if (port->cold_dart) {
+		apple_dart_state_save(port->cold_dart);
+		apple_dart_quiesce_commands(port->cold_dart);
+	}
+	apple_pcie_t6050_port_park(port, link_up);
+	mutex_unlock(&pcie->lock);
+	pcie->t6050_parked |= BIT(port->idx);
+}
+
+/*
+ * In this host's noirq suspend, before the radio's port goes down: the kept ports parked. The
+ * PCI core's noirq suspend of their functions and root ports, which comes first (they are this
+ * host's children), saved their config space and put them into D3hot with the link still up;
+ * the PCI core restores that in its noirq resume, after apple_pcie_t6050_unpark_kept().
+ */
+static void apple_pcie_t6050_park_kept(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (!(pcie->t6050_keep & BIT(port->idx)) || (pcie->t6050_parked & BIT(port->idx)))
+			continue;
+		apple_pcie_t6050_park_port(pcie, port);
+		dev_dbg(pcie->dev, "port %d: parked for the sleep, its functions kept\n",
+			port->idx);
+	}
+}
+
 static void apple_pcie_t6050_park_cold(struct apple_pcie *pcie)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
 	struct apple_pcie_port *port;
 	struct pci_dev *dev, *tmp;
-	int slot;
 
 	pci_lock_rescan_remove();
 	list_for_each_entry(port, &pcie->ports, entry) {
-		bool link_up;
-
-		if (port == pcie->t6050_port || !port->pwren || (pcie->t6050_parked & BIT(port->idx)))
+		if (port == pcie->t6050_port || !port->pwren ||
+		    ((pcie->t6050_parked | pcie->t6050_keep) & BIT(port->idx)))
 			continue;
 		if (!port->cold_dart)
 			port->cold_dart = apple_pcie_t6050_cold_dart(port);
@@ -6867,20 +6999,7 @@ static void apple_pcie_t6050_park_cold(struct apple_pcie *pcie)
 				port->cold_rp_state = pci_store_saved_state(dev);
 			pm_runtime_put_sync_suspend(&dev->dev);
 		}
-		mutex_lock(&pcie->lock);
-		link_up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
-		apple_pcie_port_disable_irq(port);
-		port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
-		for_each_set_bit(slot, &port->adopted_slots, BITS_PER_LONG)
-			port->saved_rid2sid[slot] = apple_pcie_port_readl(port,
-									  port_rid2sid_offset(port, slot));
-		if (port->cold_dart) {
-			apple_dart_state_save(port->cold_dart);
-			apple_dart_quiesce_commands(port->cold_dart);
-		}
-		apple_pcie_t6050_port_park(port, link_up);
-		mutex_unlock(&pcie->lock);
-		pcie->t6050_parked |= BIT(port->idx);
+		apple_pcie_t6050_park_port(pcie, port);
 		dev_info(pcie->dev, "port %d: parked for the sleep, its functions removed%s\n", port->idx,
 			 port->cold_dart ? ", its DART saved and gated" : "");
 	}
@@ -6944,16 +7063,27 @@ static int apple_pcie_t6050_cold_up(struct apple_pcie_port *port, u32 *status)
 	return 0;
 }
 
+enum apple_pcie_t6050_wake_phase {
+	T6050_WAKE_NOIRQ,	/* this host's noirq resume, before its children's */
+	T6050_WAKE_EARLY,	/* this host's early resume, before its children's */
+	T6050_WAKE_LATE,	/* from a work, once the resume is over */
+};
+
 /*
- * One parked port back up: the link, its DART, and, in the early resume, the root port's config
- * space. The PCI core's noirq resume of that root port came before this, with the port still
- * down: it found the root port out of reach and restored nothing. Its later phases, and the
- * port services' resume, find it as it was before the park.
+ * One parked port back up: the link, its DART, and, for a port whose functions were removed,
+ * in the early resume, the root port's config space. The PCI core's noirq resume of that root
+ * port came before this, with the port still down: it found the root port out of reach and
+ * restored nothing. Its later phases, and the port services' resume, find it as it was before
+ * the park. A kept port's root port and functions are the PCI core's to restore: in its noirq
+ * resume after this one, or after an early bring-up in its normal resume (their config space
+ * was left to this host until then, see apple_pcie_t6050_config_unavailable()).
  */
 static int apple_pcie_t6050_cold_wake(struct apple_pcie *pcie, struct apple_pcie_port *port,
-				      bool early)
+				      enum apple_pcie_t6050_wake_phase phase)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	bool kept = pcie->t6050_keep & BIT(port->idx);
+	bool early = phase != T6050_WAKE_LATE;
 	ktime_t start = ktime_get();
 	struct pci_dev *rp;
 	u32 status;
@@ -6971,12 +7101,14 @@ static int apple_pcie_t6050_cold_wake(struct apple_pcie *pcie, struct apple_pcie
 		/* Under the lock, as a restart's shutdown reads them: a port up is no longer parked */
 		WRITE_ONCE(pcie->t6050_cold_lost, pcie->t6050_cold_lost & ~BIT(port->idx));
 		pcie->t6050_parked &= ~BIT(port->idx);
-		pcie->t6050_rescan |= BIT(port->idx);
+		if (!kept)
+			pcie->t6050_rescan |= BIT(port->idx);
 	}
 	mutex_unlock(&pcie->lock);
 	if (ret) {
 		dev_err(pcie->dev, "port %d: not back after the sleep: %d, status %#x; %s\n",
 			port->idx, ret, status,
+			phase == T6050_WAKE_NOIRQ ? "tried once more in the early resume" :
 			early ? "tried once more when the resume is over" :
 			"it stays parked until a restart");
 		return ret;
@@ -6987,8 +7119,8 @@ static int apple_pcie_t6050_cold_wake(struct apple_pcie *pcie, struct apple_pcie
 	 * space below is the port's own.
 	 */
 	msleep(100);
-	rp = early ? pci_get_domain_bus_and_slot(pci_domain_nr(bridge->bus), 0,
-						  PCI_DEVFN(port->idx, 0)) : NULL;
+	rp = early && !kept ? pci_get_domain_bus_and_slot(pci_domain_nr(bridge->bus), 0,
+							   PCI_DEVFN(port->idx, 0)) : NULL;
 	if (rp) {
 		/* Runtime PM is off in this phase: the power state and the config space directly */
 		if (port->cold_rp_state && !pci_set_power_state(rp, PCI_D0) &&
@@ -6999,11 +7131,16 @@ static int apple_pcie_t6050_cold_wake(struct apple_pcie *pcie, struct apple_pcie
 		pci_dev_put(rp);
 	}
 	apple_pcie_port_enable_irq(port);
-	dev_info(pcie->dev, "port %d: link up again after the sleep in %lld ms, status %#x%s\n",
-		 port->idx, ktime_ms_delta(ktime_get(), start), status,
-		 !early ? "" : pcie->t6050_rp_restored & BIT(port->idx) ?
-		 ", in the early resume, its root port restored" :
-		 ", in the early resume, its root port not restored yet");
+	if (kept)
+		dev_info(pcie->dev, "port %d: link up again after the sleep in %lld ms, status %#x, in the %s resume, its functions kept\n",
+			 port->idx, ktime_ms_delta(ktime_get(), start), status,
+			 phase == T6050_WAKE_NOIRQ ? "noirq" : early ? "early" : "late");
+	else
+		dev_info(pcie->dev, "port %d: link up again after the sleep in %lld ms, status %#x%s\n",
+			 port->idx, ktime_ms_delta(ktime_get(), start), status,
+			 !early ? "" : pcie->t6050_rp_restored & BIT(port->idx) ?
+			 ", in the early resume, its root port restored" :
+			 ", in the early resume, its root port not restored yet");
 	return 0;
 }
 
@@ -7060,9 +7197,9 @@ static void apple_pcie_t6050_cold_rescan(struct apple_pcie *pcie, struct apple_p
 }
 
 /*
- * With t6050_sd_port_wake=1, this host's early resume, the first phase with interrupts on, and
- * so the first in which the SMC can switch the endpoint's power: the parked ports come back
- * here, right after the phase the radio's port came back in. Only after a sleep whose wake
+ * With t6050_sd_port_wake=1, this host's early resume, the first phase with device interrupts
+ * on: the parked ports whose functions were removed come back here, right after the phase the
+ * radio's port came back in. Only after a sleep whose wake
  * left the radio's port up for good: after a suspend that was abandoned, or a wake that could
  * not reset the radio, its driver takes that port down and up once more, and the shared PHY
  * with it. The parked ports then wait for the end of the resume.
@@ -7076,8 +7213,91 @@ static void apple_pcie_t6050_unpark_cold_early(struct apple_pcie *pcie)
 	    READ_ONCE(pcie->t6050_down) || pcie->t6050_lost)
 		return;
 	list_for_each_entry(port, &pcie->ports, entry)
-		if (pcie->t6050_parked & BIT(port->idx))
-			apple_pcie_t6050_cold_wake(pcie, port, true);
+		if (pcie->t6050_parked & ~pcie->t6050_keep & BIT(port->idx))
+			apple_pcie_t6050_cold_wake(pcie, port, T6050_WAKE_EARLY);
+}
+
+/*
+ * A kept port that did not come back in the noirq or the early resume: its functions' config
+ * space stays closed to the PCI core while the port is parked, and they are marked disconnected
+ * for their drivers. Once the resume is over they are removed and looked for again (the old
+ * behaviour), see apple_pcie_t6050_kept_recover().
+ */
+static void apple_pcie_t6050_kept_failed(struct apple_pcie *pcie, struct apple_pcie_port *port)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct pci_dev *rp;
+
+	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+	if (rp && rp->subordinate)
+		pci_walk_bus(rp->subordinate, pci_dev_set_disconnected, NULL);
+	pci_dev_put(rp);
+	dev_err(pcie->dev, "port %d: not back in the resume: its functions are disconnected, removed and looked for again once the resume is over\n",
+		port->idx);
+}
+
+/*
+ * In this host's noirq resume (and in its noirq suspend, when the radio's port could not be
+ * shut down and the sleep is abandoned), then once more in its early resume: the kept ports
+ * still parked come back, before the PCI core restores their root ports and functions. The
+ * radio's port has to be up: the root complex and the shared PHY come back with it.
+ */
+static void apple_pcie_t6050_unpark_kept(struct apple_pcie *pcie,
+					 enum apple_pcie_t6050_wake_phase phase)
+{
+	struct apple_pcie_port *port;
+	int ret;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (!(pcie->t6050_keep & pcie->t6050_parked & BIT(port->idx)))
+			continue;
+		if (READ_ONCE(pcie->t6050_down) || pcie->t6050_lost) {
+			dev_warn(pcie->dev, "port %d: not brought back in the %s resume: the radio's port is not back\n",
+				 port->idx, phase == T6050_WAKE_NOIRQ ? "noirq" : "early");
+			ret = -ENOLINK;
+		} else {
+			ret = apple_pcie_t6050_cold_wake(pcie, port, phase);
+		}
+		if (ret && phase == T6050_WAKE_EARLY)
+			apple_pcie_t6050_kept_failed(pcie, port);
+	}
+}
+
+/*
+ * Once the resume is over, a kept port that did not come back: brought back now, its old
+ * functions removed and new ones looked for, as when the functions are removed before the
+ * sleep. With the port down the functions stay disconnected until a restart. Called with the
+ * radio's recycle lock held and the radio's port up.
+ */
+static void apple_pcie_t6050_kept_recover(struct apple_pcie *pcie, struct apple_pcie_port *port)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct pci_dev *rp, *dev, *tmp;
+	bool found = false;
+
+	if (apple_pcie_t6050_cold_wake(pcie, port, T6050_WAKE_LATE))
+		return;
+	pcie->t6050_keep &= ~BIT(port->idx);
+	rp = pci_get_domain_bus_and_slot(pci_domain_nr(bridge->bus), 0, PCI_DEVFN(port->idx, 0));
+	if (!rp)
+		return;
+	pm_runtime_get_sync(&rp->dev);
+	pci_lock_rescan_remove();
+	if (rp->subordinate)
+		list_for_each_entry_safe_reverse(dev, tmp, &rp->subordinate->devices, bus_list)
+			pci_stop_and_remove_bus_device(dev);
+	/* Its config space as the PCI core saved it in the noirq suspend, never restored since */
+	pci_set_power_state(rp, PCI_D0);
+	pci_restore_state(rp);
+	if (rp->subordinate) {
+		pci_rescan_bus(rp->subordinate);
+		found = !list_empty(&rp->subordinate->devices);
+	}
+	pci_unlock_rescan_remove();
+	pm_runtime_put(&rp->dev);
+	pci_dev_put(rp);
+	dev_info(pcie->dev, "port %d: its functions %s after the sleep\n", port->idx,
+		 found ? "found again, as new devices" : "not found");
 }
 
 /*
@@ -7099,6 +7319,16 @@ static void apple_pcie_t6050_unpark_cold(struct apple_pcie *pcie)
 		}
 		if (!(pcie->t6050_parked & BIT(port->idx)))
 			continue;
+		if (pcie->t6050_keep & BIT(port->idx)) {
+			mutex_lock(&pcie->t6050_recycle_lock);
+			if (READ_ONCE(pcie->t6050_down) || pcie->t6050_lost)
+				dev_warn(pcie->dev, "port %d: stays parked, its functions disconnected: the radio's port is not back\n",
+					 port->idx);
+			else
+				apple_pcie_t6050_kept_recover(pcie, port);
+			mutex_unlock(&pcie->t6050_recycle_lock);
+			continue;
+		}
 		if (!t6050_sd_port_wake) {
 			dev_info(pcie->dev, "port %d: stays parked after the sleep (t6050_sd_port_wake=0)\n",
 				 port->idx);
@@ -7115,7 +7345,7 @@ static void apple_pcie_t6050_unpark_cold(struct apple_pcie *pcie)
 				 port->idx);
 			continue;
 		}
-		wake_ret = apple_pcie_t6050_cold_wake(pcie, port, false);
+		wake_ret = apple_pcie_t6050_cold_wake(pcie, port, T6050_WAKE_LATE);
 		mutex_unlock(&pcie->t6050_recycle_lock);
 		if (!wake_ret)
 			apple_pcie_t6050_cold_rescan(pcie, port);
@@ -7149,6 +7379,29 @@ static bool apple_pcie_t6050_ensure_dart(struct apple_pcie *pcie)
 	return ready;
 }
 
+/*
+ * Before the freeze: which ports Linux powers keep their functions over this sleep. A kept port
+ * that is still parked (it did not come back from the last sleep) stays kept: its functions are
+ * still there, disconnected.
+ */
+static void apple_pcie_t6050_plan_keep(struct apple_pcie *pcie, bool radio_lost)
+{
+	int mode = READ_ONCE(t6050_sd_port_wake);
+	struct apple_pcie_port *port;
+
+	pcie->t6050_keep &= pcie->t6050_parked;
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (port == pcie->t6050_port || !port->pwren ||
+		    (pcie->t6050_parked & BIT(port->idx)))
+			continue;
+		if (apple_pcie_t6050_cold_keeps(mode,
+						mode == T6050_SD_WAKE_KEEP &&
+						apple_pcie_t6050_cold_order(port),
+						radio_lost))
+			pcie->t6050_keep |= BIT(port->idx);
+	}
+}
+
 static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
 {
 	struct apple_pcie *pcie = container_of(nb, struct apple_pcie, t6050_pm_nb);
@@ -7169,6 +7422,8 @@ static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long a
 	WRITE_ONCE(pcie->t6050_retired_fns, 0);
 	pcie->t6050_reset_before_sleep = false;
 	pcie->t6050_keep_alive = false;
+	/* Kept by the last sleep and back: decided again below, for a deep sleep only */
+	pcie->t6050_keep &= pcie->t6050_parked;
 	/*
 	 * The DART wasn't bound when this host probed. Looked up here, before the freezer and any
 	 * device callback: a device link added in the noirq phase would reorder this host in the
@@ -7194,6 +7449,7 @@ static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long a
 					return NOTIFY_BAD;
 				}
 		}
+		apple_pcie_t6050_plan_keep(pcie, lost);
 		apple_pcie_t6050_park_cold(pcie);
 	}
 	return NOTIFY_DONE;
@@ -7504,9 +7760,21 @@ static bool apple_pcie_t6050_config_unavailable(struct pci_host_bridge *bridge,
 	 * rescan. As soon as the port is accessible, normal PM applies.
 	 */
 	if (dev->bus == bridge->bus && !PCI_FUNC(dev->devfn)) {
+		unsigned long lost = READ_ONCE(pcie->t6050_cold_lost);
+
 		port = apple_pcie_port_from_root(pcie, dev);
-		return port && port->cold_rp_state &&
-		       (READ_ONCE(pcie->t6050_cold_lost) & BIT(port->idx));
+		return port && ((port->cold_rp_state && (lost & BIT(port->idx))) ||
+				apple_pcie_t6050_kept_unreachable(pcie->t6050_keep, lost,
+								  port->idx));
+	}
+
+	/* A kept port's functions, while the port is parked */
+	if (rp && rp->bus == bridge->bus) {
+		port = apple_pcie_port_from_root(pcie, rp);
+		if (port && apple_pcie_t6050_kept_unreachable(pcie->t6050_keep,
+							      READ_ONCE(pcie->t6050_cold_lost),
+							      port->idx))
+			return true;
 	}
 
 	/*
@@ -9240,13 +9508,18 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 		if (READ_ONCE(pcie->t6050_down))
 			return 0;
 		/*
-		 * A firmware suspend. The root ports below are suspended: from here a
-		 * parked port's is not read.
+		 * A firmware suspend. The root ports below are suspended: the kept ports are
+		 * parked now, before the radio's, and from here a parked port's root port is not
+		 * read.
 		 */
+		apple_pcie_t6050_park_kept(pcie);
 		WRITE_ONCE(pcie->t6050_cold_lost, pcie->t6050_parked);
 		ret = apple_pcie_t6050_sleep_down(pcie);
 		if (!ret && pcie->t6050_reset_before_sleep)
 			ret = apple_pcie_t6050_reset_for_sleep(pcie);
+		/* Abandoned: this host's noirq resume won't run, its early resume will */
+		if (ret)
+			apple_pcie_t6050_unpark_kept(pcie, T6050_WAKE_NOIRQ);
 		return ret;
 	}
 	if (pcie->t8132_sleep && pm_suspend_via_firmware())
@@ -9750,6 +10023,7 @@ static int apple_pcie_resume_early(struct device *dev)
 		complete_all(&pcie->neo_noirq_done);
 	/* T6050: the ports parked for the sleep, now that the SMC can power their endpoints */
 	if (pcie && pcie->t6050_parked) {
+		apple_pcie_t6050_unpark_kept(pcie, T6050_WAKE_EARLY);
 		apple_pcie_t6050_unpark_cold_early(pcie);
 		apple_pcie_t6050_hold_parked_pm(pcie);
 	}
@@ -9853,13 +10127,17 @@ static int apple_pcie_resume_noirq(struct device *dev)
 			pcie->t6050_woke = !READ_ONCE(pcie->t6050_down) && !pcie->t6050_lost &&
 					   (!warm_reset || pcie->t6050_warm_done ||
 					    !pcie->t6050_warm.count);
+			/* The kept ports, before the PCI core resumes their root ports */
+			apple_pcie_t6050_unpark_kept(pcie, T6050_WAKE_NOIRQ);
 			list_for_each_entry(port, &pcie->ports, entry)
 				if (pcie->t6050_parked & BIT(port->idx))
-					dev_dbg(dev, "port %d at the wake: parked since before the sleep, power off, PERST# low, no functions, root port %s, DART %s; %s\n",
+					dev_dbg(dev, "port %d at the wake: parked since before the sleep, power off, PERST# low, root port %s, DART %s; %s\n",
 						port->idx,
 						pcie->t6050_cold_lost & BIT(port->idx) ?
 						"not read" : "readable",
 						port->cold_dart ? "gated" : "not this host's",
+						pcie->t6050_keep & BIT(port->idx) ?
+						"its functions kept, retried in the early resume" :
 						!t6050_sd_port_wake ?
 						"it stays parked (t6050_sd_port_wake=0)" :
 						pcie->t6050_lost ? "it stays parked, the radio's port is lost" :
@@ -9868,6 +10146,9 @@ static int apple_pcie_resume_noirq(struct device *dev)
 						"it comes back once the resume is over");
 			return ret;
 		}
+		/* Parked in a noirq suspend whose radio's port stayed up */
+		if (pcie->t6050_keep & pcie->t6050_parked)
+			apple_pcie_t6050_unpark_kept(pcie, T6050_WAKE_NOIRQ);
 		if (!pcie->link_kept)
 			return 0;
 		pcie->link_kept = false;

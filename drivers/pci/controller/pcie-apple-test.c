@@ -556,6 +556,148 @@ static void apple_pcie_t8103_pciec_s2idle_hold_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t8103_pciec->s2idle_hold_domain);
 }
 
+static void apple_pcie_t6050_cold_keeps_test(struct kunit *test)
+{
+	/* Kept only in the default mode, with the noirq order made and the radio's port there */
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_KEEP, true, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_KEEP, false, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_KEEP, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_LATE, true, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_EARLY, true, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_PARKED, true, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(4, true, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(-1, true, false));
+	KUNIT_EXPECT_EQ(test, t6050_sd_port_wake, T6050_SD_WAKE_KEEP);
+}
+
+static void apple_pcie_t6050_kept_unreachable_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_kept_unreachable(BIT(1), BIT(1), 1));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_kept_unreachable(BIT(1) | BIT(2), BIT(1), 1));
+	/* Kept and back up, or lost and not kept (its functions were removed) */
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_kept_unreachable(BIT(1), 0, 1));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_kept_unreachable(0, BIT(1), 1));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_kept_unreachable(BIT(1), BIT(2), 1));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_kept_unreachable(~0UL, ~0UL, BITS_PER_LONG));
+}
+
+static struct apple_pcie_port *apple_pcie_test_add_port(struct kunit *test,
+							struct apple_pcie *pcie, int idx)
+{
+	struct apple_pcie_port *port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	port->idx = idx;
+	port->pcie = pcie;
+	list_add_tail(&port->entry, &pcie->ports);
+	return port;
+}
+
+static void apple_pcie_t6050_plan_keep_test(struct kunit *test)
+{
+	int saved_mode = t6050_sd_port_wake;
+	struct apple_pcie_port *radio, *sd, *plain;
+	struct apple_pcie *pcie;
+
+	pcie = kunit_kzalloc(test, sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pcie);
+	INIT_LIST_HEAD(&pcie->ports);
+	radio = apple_pcie_test_add_port(test, pcie, 0);
+	sd = apple_pcie_test_add_port(test, pcie, 1);
+	plain = apple_pcie_test_add_port(test, pcie, 2);
+	pcie->t6050_port = radio;
+	/* Only the power switch's presence is looked at, never the line itself */
+	radio->pwren = (struct gpio_desc *)radio;
+	sd->pwren = (struct gpio_desc *)sd;
+	sd->cold_ordered = true;
+
+	t6050_sd_port_wake = T6050_SD_WAKE_KEEP;
+	apple_pcie_t6050_plan_keep(pcie, false);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_keep, BIT(1));
+
+	/* The radio's port lost: removed before the freeze, as before */
+	apple_pcie_t6050_plan_keep(pcie, true);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_keep, 0UL);
+
+	/* Another mode asked for */
+	t6050_sd_port_wake = T6050_SD_WAKE_LATE;
+	apple_pcie_t6050_plan_keep(pcie, false);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_keep, 0UL);
+
+	/* A kept port still parked from the last sleep stays kept, whatever the mode now */
+	t6050_sd_port_wake = T6050_SD_WAKE_KEEP;
+	apple_pcie_t6050_plan_keep(pcie, false);
+	pcie->t6050_parked = BIT(1);
+	t6050_sd_port_wake = T6050_SD_WAKE_LATE;
+	apple_pcie_t6050_plan_keep(pcie, false);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_keep, BIT(1));
+
+	/* A parked port that was not kept does not become kept */
+	pcie->t6050_keep = 0;
+	t6050_sd_port_wake = T6050_SD_WAKE_KEEP;
+	apple_pcie_t6050_plan_keep(pcie, false);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_keep, 0UL);
+
+	KUNIT_EXPECT_NULL(test, plain->pwren);
+	t6050_sd_port_wake = saved_mode;
+}
+
+static void apple_pcie_t6050_kept_config_test(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	suspend_state_t saved_state = pm_suspend_target_state;
+	struct pci_host_bridge *bridge;
+	struct pci_bus *root_bus, *sd_bus;
+	struct apple_pcie_port *sd;
+	struct pci_dev *rp, *fn;
+	struct apple_pcie *pcie;
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge) + sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	pcie = pci_host_bridge_priv(bridge);
+	INIT_LIST_HEAD(&pcie->ports);
+	sd = apple_pcie_test_add_port(test, pcie, 1);
+	root_bus = kunit_kzalloc(test, sizeof(*root_bus), GFP_KERNEL);
+	sd_bus = kunit_kzalloc(test, sizeof(*sd_bus), GFP_KERNEL);
+	rp = kunit_kzalloc(test, sizeof(*rp), GFP_KERNEL);
+	fn = kunit_kzalloc(test, sizeof(*fn), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, root_bus);
+	KUNIT_ASSERT_NOT_NULL(test, sd_bus);
+	KUNIT_ASSERT_NOT_NULL(test, rp);
+	KUNIT_ASSERT_NOT_NULL(test, fn);
+	bridge->bus = root_bus;
+	rp->bus = root_bus;
+	rp->devfn = PCI_DEVFN(sd->idx, 0);
+	sd_bus->self = rp;
+	fn->bus = sd_bus;
+	fn->devfn = PCI_DEVFN(0, 0);
+
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	/* Kept and parked: neither the root port nor the function is the PCI core's to restore */
+	pcie->t6050_keep = BIT(sd->idx);
+	pcie->t6050_cold_lost = BIT(sd->idx);
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_config_unavailable(bridge, rp));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_config_unavailable(bridge, fn));
+	/* Back up in the noirq resume: the PCI core restores both */
+	pcie->t6050_cold_lost = 0;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_config_unavailable(bridge, rp));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_config_unavailable(bridge, fn));
+	/* Not kept, no saved root port image: as before */
+	pcie->t6050_keep = 0;
+	pcie->t6050_cold_lost = BIT(sd->idx);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_config_unavailable(bridge, rp));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_config_unavailable(bridge, fn));
+	/* Outside a deep sleep nothing is withheld */
+	pcie->t6050_keep = BIT(sd->idx);
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_config_unavailable(bridge, rp));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_config_unavailable(bridge, fn));
+	pm_suspend_target_state = saved_state;
+#else
+	kunit_skip(test, "needs CONFIG_SUSPEND");
+#endif
+}
+
 static void apple_pcie_hib_l1ss_locking_test(struct kunit *test)
 {
 	struct pci_host_bridge *bridge;
@@ -961,6 +1103,10 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
+	KUNIT_CASE(apple_pcie_t6050_cold_keeps_test),
+	KUNIT_CASE(apple_pcie_t6050_kept_unreachable_test),
+	KUNIT_CASE(apple_pcie_t6050_plan_keep_test),
+	KUNIT_CASE(apple_pcie_t6050_kept_config_test),
 	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
 	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),
 	KUNIT_CASE(apple_pcie_s2r_rc_setup_match_test),

@@ -173,6 +173,8 @@ struct apple_smc {
 	bool sleep_warn_late;
 	/* Active noirq polled-mode callers; protected by @mutex. */
 	unsigned int polled_count;
+	/* One of them is the driver's own, from its late suspend to its early resume. */
+	bool polled_for_sleep;
 	/* MBSW at the last wake: what the SMC had woken the AP for. */
 	u64 wake_record;
 	/*
