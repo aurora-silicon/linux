@@ -189,10 +189,11 @@ EXPORT_SYMBOL_IF_KUNIT(ane_dart_alloc_scratch_page);
  * Where may a fault-drain page go? A fault is a missing PTE in one of two
  * places. In a hole of the allocator (a wild address), the drain reserves
  * a node for the page (@host stays NULL). Or in the range of a BO that is
- * not in the DART: ane_submit() takes every BO that the job does not name
- * out of the DART, so an access past the end of a job's buffer, or a
- * descriptor that points at another buffer of this or another file, lands
- * there; the ranges are packed, so this is the common case. The page then
+ * not in the DART: ane_submit() takes every BO that another client created
+ * and the job does not name out of the DART, so an access past the end of
+ * a job's buffer, or a descriptor that points at another client's buffer,
+ * can land there; the ranges are packed, so this is the common case. (An
+ * access to a mapped BO of the same client does not fault.) The page then
  * goes into that BO's range and @host is the BO's node. That BO cannot get
  * its pages back into the DART, nor its range back to the allocator, while
  * the page is there (ane_dart_scratch_in()), so no scratch PTE outlives

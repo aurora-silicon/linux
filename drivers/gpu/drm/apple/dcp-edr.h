@@ -45,7 +45,20 @@ static inline u32 dcp_edr_ceiling(u32 fixed)
 	return hm > DCP_EDR_UNITY && hm <= U32_MAX ? hm : 0;
 }
 
-/* The headroom the panel has above @sdr nits: peak / sdr, up to @ceiling. */
+/*
+ * Whether to offer HDR on a built-in panel that is @able to show it.  @mode is
+ * the panel_hdr parameter: 0 never, above 0 always, below 0 only on a Mac on
+ * which the picture was @seen to be right.
+ */
+static inline bool dcp_panel_hdr_offer(int mode, bool able, bool seen)
+{
+	return able && (mode > 0 || (mode < 0 && seen));
+}
+
+/*
+ * The headroom the panel has above SDR white at @sdr: peak / sdr, both in one
+ * unit, up to @ceiling.
+ */
 static inline u32 dcp_edr_target(u32 peak, u32 sdr, u32 ceiling)
 {
 	u32 target = DCP_EDR_UNITY;
@@ -138,6 +151,12 @@ static inline u64 dcp_binary64_ratio(u64 num, u64 den)
 		exponent++;
 	}
 	return (u64)(exponent + 1023) << 52 | (mantissa & GENMASK_ULL(51, 0));
+}
+
+/* The binary64 of a level in 16.16 nits, exactly: it has at most 32 bits. */
+static inline u64 dcp_nits_binary64(u32 nits_q16)
+{
+	return nits_q16 ? dcp_binary64_ratio(nits_q16, 1 << 16) : 0;
 }
 
 #endif /* __APPLE_DCP_EDR_H__ */

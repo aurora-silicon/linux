@@ -294,18 +294,6 @@ impl FwTimes {
         }
     }
 
-    #[cfg(CONFIG_KUNIT)]
-    fn finished(self, t: &[u64; 4]) -> bool {
-        let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
-        match self {
-            Self::None | Self::M5Compute(_) => false,
-            Self::G17pCompute(_) | Self::ClassicCompute(_) | Self::Tier3Compute(_) => {
-                stage_ok(t[0], t[1])
-            }
-            _ => stage_ok(t[2], t[3]),
-        }
-    }
-
     fn words(self) -> Option<[u64; 4]> {
         let read_pair = |p: *const u8| -> [u64; 2] {
             let mut out = [0u64; 2];
@@ -526,9 +514,43 @@ impl FenceOps for AuroraFenceData {
     }
 }
 
+/// The Classic queue a compute command came from. Queues that share a compute pipe share its
+/// stamp slot, but each keeps its own duration history and deadline.
+pub(crate) struct ComputeOwner {
+    /// EWMA of the queue's recent compute execution durations in microseconds (50% step, stock
+    /// `QueueState::compute_ewma_us`, linux#5575 / linux#5589).
+    ewma_us: AtomicU32,
+    timeout_ms: u32,
+}
+
+impl ComputeOwner {
+    pub(crate) fn new(timeout_ms: u32) -> Result<Arc<Self>> {
+        Ok(Arc::new(
+            Self {
+                ewma_us: AtomicU32::new(0),
+                timeout_ms,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    /// 0 before any completion.
+    pub(crate) fn ewma_us(&self) -> u32 {
+        self.ewma_us.load(Ordering::Relaxed)
+    }
+
+    /// Called under the stamp slot's lock.
+    fn note_duration_us(&self, us: u32) {
+        let next = note_compute_ewma_us(self.ewma_us(), us);
+        self.ewma_us.store(next, Ordering::Relaxed);
+    }
+}
+
 struct StampEntry {
     stamp_value: u64,
     fence: Option<Fence>,
+    /// Stays until the entry is reused, so retirement in hardirq never frees it.
+    owner: Option<Arc<ComputeOwner>>,
     failed: Option<Error>,
     timestamps: Option<KBox<TsDropNode>>,
     is_compute: bool,
@@ -568,6 +590,7 @@ impl StampEntry {
         Self {
             stamp_value: 0,
             fence: None,
+            owner: None,
             failed: None,
             timestamps: None,
             is_compute: false,
@@ -746,6 +769,7 @@ pub(crate) struct StampPrep {
     replays: u8,
     watch: Option<WatchAccount>,
     pub(crate) barriers: u8,
+    pub(crate) owner: Option<Arc<ComputeOwner>>,
 }
 
 struct StampSlotInner {
@@ -914,9 +938,6 @@ pub(crate) struct StampSlot {
     running_mark: AtomicU64,
     newest_executed: AtomicU64,
     heavy_run: AtomicU8,
-    /// EWMA of recent retired compute execution duration in microseconds (50% step,
-    /// stock `QueueState::compute_ewma_us`, linux#5575 / linux#5589).
-    compute_ewma_us: AtomicU32,
 }
 
 /// Update a queue's compute execution duration EWMA (microseconds) using stock's symmetric 50%
@@ -1024,13 +1045,7 @@ impl StampSlot {
             running_mark: AtomicU64::new(0),
             newest_executed: AtomicU64::new(0),
             heavy_run: AtomicU8::new(0),
-            compute_ewma_us: AtomicU32::new(0),
         })
-    }
-
-    /// Recent retired compute execution duration EWMA in microseconds (0 before any completion).
-    pub(crate) fn compute_ewma_us(&self) -> u32 {
-        self.compute_ewma_us.load(Ordering::Relaxed)
     }
 
     /// Monotonic timestamp (`now_ns`) when this slot last retired a command (0 before any).
@@ -1109,6 +1124,13 @@ impl StampSlot {
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn push_compute(&self, owner: &Arc<ComputeOwner>) -> Result<(Fence, u64)> {
+        let mut prep = self.prepare(true)?;
+        prep.owner = Some(owner.clone());
+        self.push_full(&mut prep, None, FwTimes::None)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn prepare(&self, is_compute: bool) -> Result<StampPrep> {
         self.prepare_with_flags(is_compute, GFP_KERNEL)
     }
@@ -1129,6 +1151,7 @@ impl StampSlot {
             replays: 0,
             watch: None,
             barriers: 0,
+            owner: None,
         })
     }
 
@@ -1141,6 +1164,7 @@ impl StampSlot {
             replays,
             watch,
             barriers: 0,
+            owner: None,
         }
     }
 
@@ -1167,6 +1191,7 @@ impl StampSlot {
             StampEntry {
                 stamp_value: stamp,
                 fence: Some(fence.clone()),
+                owner: prep.owner.take(),
                 failed: None,
                 timestamps,
                 is_compute,
@@ -1298,6 +1323,16 @@ impl StampSlot {
     pub(crate) fn head_long(&self) -> bool {
         let g = self.inner.lock();
         g.head != g.tail && g.ring[g.tail & STAMP_RING_MASK].long
+    }
+
+    /// The deadline of the queue whose command is at the front, which is the one running.
+    pub(crate) fn head_timeout_ms(&self) -> Option<u32> {
+        let g = self.inner.lock();
+        if g.head == g.tail {
+            return None;
+        }
+        let owner = g.ring[g.tail & STAMP_RING_MASK].owner.as_ref();
+        owner.map(|o| o.timeout_ms)
     }
 
     pub(crate) fn traversal_running(&self) -> bool {
@@ -1469,7 +1504,7 @@ impl StampSlot {
                 }
             }
         }
-        self.retire_to(None, shim::timer_counter(), &mut |_, _| {});
+        self.retire_to(None, shim::timer_counter(), &mut |_, _, _| {});
     }
 
     pub(crate) fn take_set(&self, out: &mut KVec<Parked>) {
@@ -1771,7 +1806,7 @@ impl StampSlot {
                 }
             }
         }
-        self.retire_to(None, shim::timer_counter(), &mut |_, _| {});
+        self.retire_to(None, shim::timer_counter(), &mut |_, _, _| {});
     }
 
     pub(crate) fn note_collateral(&self) {
@@ -1844,27 +1879,6 @@ impl StampSlot {
 
     pub(crate) fn sustained(&self) -> bool {
         self.heavy_run.load(Ordering::Relaxed) >= SIBLING_SUSTAINED_KICKS
-    }
-
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn front_finished(&self, hw_stamp: u64) -> bool {
-        let g = self.inner.lock();
-        if g.head == g.tail {
-            return false;
-        }
-        let e = &g.ring[g.tail & STAMP_RING_MASK];
-        if e.failed.is_some() || (e.unstarted_at_restart && !e.released && !g.worker.is_null()) {
-            return false;
-        }
-        match e.fw_times {
-            FwTimes::M5Compute(_) => {
-                let delta = (hw_stamp as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
-                delta != 0
-                    && delta < 0x0080_0000
-                    && g.retired_stamp.wrapping_add(u64::from(delta)) >= e.stamp_value
-            }
-            t => t.words().is_some_and(|w| t.finished(&w)),
-        }
     }
 
     pub(crate) fn oldest_pending(&self) -> Option<Fence> {
@@ -1945,11 +1959,11 @@ impl StampSlot {
     }
 
     pub(crate) fn retire_hardirq(&self, hw_stamp: u64, gpu_ts: u64) -> u32 {
-        self.retire_to(Some(hw_stamp), gpu_ts, &mut |_, _| {})
+        self.retire_to(Some(hw_stamp), gpu_ts, &mut |_, _, _| {})
     }
 
     pub(crate) fn retire_hardirq_with_feed(
-        &self, hw_stamp: u64, gpu_ts: u64, mut on_pass: impl FnMut(u64, u64),
+        &self, hw_stamp: u64, gpu_ts: u64, mut on_pass: impl FnMut(u64, u64, bool),
     ) -> u32 {
         self.retire_to(Some(hw_stamp), gpu_ts, &mut on_pass)
     }
@@ -1997,12 +2011,12 @@ impl StampSlot {
                 i = i.wrapping_add(1);
             }
         }
-        self.retire_to(None, 0, &mut |_, _| {});
+        self.retire_to(None, 0, &mut |_, _, _| {});
         true
     }
 
     fn retire_to(
-        &self, hw_stamp: Option<u64>, gpu_ts: u64, on_pass: &mut dyn FnMut(u64, u64),
+        &self, hw_stamp: Option<u64>, gpu_ts: u64, on_pass: &mut dyn FnMut(u64, u64, bool),
     ) -> u32 {
         const RETIRE_BATCH: usize = 8;
         let trace_on = shim::trace_complete_enabled();
@@ -2114,24 +2128,37 @@ impl StampSlot {
                             0
                         };
                         if let Some((start, end)) = pass {
-                            on_pass(start, end);
-                        } else if gpu_ts != 0 {
-                            let started = inner.ring[idx].published_ns.max(prev_retired_ns);
-                            let freq = shim::timer_freq();
-                            if started != 0 && freq != 0 {
-                                let dur_ns = cur_now_ns.saturating_sub(started).max(1);
-                                let delta_ticks = shim::ns_to_counter(dur_ns, freq).max(1);
-                                let end = gpu_ts;
-                                let start = gpu_ts.saturating_sub(delta_ticks);
-                                if start != 0 && end > start {
-                                    on_pass(start, end);
+                            on_pass(start, end, true);
+                        } else {
+                            let mut synthetic = None;
+                            if gpu_ts != 0 {
+                                let started = inner.ring[idx].published_ns.max(prev_retired_ns);
+                                if started != 0 {
+                                    let dur_ns = cur_now_ns.saturating_sub(started).max(1);
+                                    let delta_ticks =
+                                        shim::ns_to_counter(dur_ns, COMMAND_TIMESTAMP_HZ).max(1);
+                                    /*
+                                     * `on_pass` takes firmware ticks; `gpu_ts` is the host
+                                     * counter.
+                                     */
+                                    let end = crate::qos::firmware_time(gpu_ts, shim::timer_freq());
+                                    let start = end.saturating_sub(delta_ticks);
+                                    if start != 0 && end > start {
+                                        synthetic = Some((start, end));
+                                    }
                                 }
                             }
+                            if let Some((start, end)) = synthetic {
+                                on_pass(start, end, false);
+                            } else {
+                                on_pass(0, 0, false);
+                            }
                         }
-                        if is_compute {
+                        let owner = inner.ring[idx].owner.as_ref().filter(|_| is_compute);
+                        if let Some(owner) = owner {
                             let dur_us = match pass {
                                 Some((start, end)) => {
-                                    (shim::counter_to_ns(end - start, shim::timer_freq()) / 1000)
+                                    (shim::counter_to_ns(end - start, COMMAND_TIMESTAMP_HZ) / 1000)
                                         .max(1)
                                         .min(u64::from(u32::MAX)) as u32
                                 }
@@ -2148,11 +2175,11 @@ impl StampSlot {
                                 }
                             };
                             if dur_us != 0 {
-                                let prev = self.compute_ewma_us.load(Ordering::Relaxed);
-                                self.compute_ewma_us
-                                    .store(note_compute_ewma_us(prev, dur_us), Ordering::Relaxed);
+                                owner.note_duration_us(dur_us);
                             }
                         }
+                    } else {
+                        on_pass(0, 0, false);
                     }
                     if failed.is_none()
                         && inner.ring[idx].kick != 0

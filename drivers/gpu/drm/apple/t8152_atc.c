@@ -1077,6 +1077,21 @@ int t8152_atc_boot_link(struct device *dev)
 	return atc_boot_link;
 }
 
+/*
+ * The DCP drives a link the bootloader left on a USB-C port, and the port
+ * driver has not reported the monitor there yet. Taking the link down now
+ * would give the port up, as after an unplug.
+ */
+bool t8152_atc_boot_sink_unknown(struct t8152_display *disp)
+{
+	struct t8152_atc *atc = disp->phy_priv;
+	bool flipped;
+	u32 lanes;
+
+	return disp->usbc && atc->cur->active &&
+	       atc_typec_sink(disp, atc->cur->index, &flipped, &lanes) <= 0;
+}
+
 static void atc_power_off_ports(struct device *dev, struct t8152_atc *atc)
 {
 	for (unsigned int i = 0; i < atc->nports; i++) {
@@ -1502,6 +1517,38 @@ static void t8152_atc_pending_next_owner_release_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, atc1->next, atc1->cur);
 }
 
+/* A port given up before its monitor is known goes to any DCP. */
+static void t8152_atc_boot_sink_unknown_test(struct kunit *test)
+{
+	struct t8152_atc_test_ctx *ctx = atc_test_setup(test);
+	struct t8152_display disp = { .usbc = true };
+	struct t8152_atc *atc;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "t8152-atc-boot");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	atc = kunit_kzalloc(test, sizeof(*atc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, atc);
+	atc->owners = &ctx->owners;
+	atc->nports = 1;
+	atc->cur = &atc->port[0];
+	atc->next = atc->cur;
+	disp.dev = dev;
+	disp.phy_priv = atc;
+	WRITE_ONCE(ctx->owners.owner[0], dev);
+
+	/* No link from the bootloader: nothing to wait for */
+	KUNIT_EXPECT_FALSE(test, t8152_atc_boot_sink_unknown(&disp));
+	atc->port[0].active = true;
+	KUNIT_EXPECT_TRUE(test, t8152_atc_boot_sink_unknown(&disp));
+	ctx->sink[0] = 1;
+	KUNIT_EXPECT_FALSE(test, t8152_atc_boot_sink_unknown(&disp));
+
+	/* Once the monitor is known, the takeover keeps the port. */
+	KUNIT_EXPECT_EQ(test, atc_deactivate(&disp), 0);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(ctx->owners.owner[0]), dev);
+}
+
 static void t8152_atc_activate_failure_rollback_test(struct kunit *test)
 {
 	static const __be32 empty_tunable[1] = { 0 };
@@ -1563,6 +1610,7 @@ static void t8152_atc_activate_failure_rollback_test(struct kunit *test)
 static struct kunit_case t8152_atc_test_cases[] = {
 	KUNIT_CASE(t8152_atc_unbind_releases_owner_and_phy_test),
 	KUNIT_CASE(t8152_atc_pending_next_owner_release_test),
+	KUNIT_CASE(t8152_atc_boot_sink_unknown_test),
 	KUNIT_CASE(t8152_atc_activate_failure_rollback_test),
 	{}
 };

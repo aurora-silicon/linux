@@ -16,6 +16,7 @@ use kernel::mm::Mm;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, Arc, Mutex};
+use kernel::time::Delta;
 use kernel::uaccess::UserSlice;
 use kernel::uapi;
 
@@ -27,7 +28,7 @@ use crate::fence::{
 use crate::fw::Firmware;
 use crate::gem::{self, AuroraBo};
 use crate::queue::Queue;
-use crate::vm::Vm;
+use crate::vm::{OpenPairStep, Vm};
 
 const MAX_VM_BIND_OPS: usize = 1024;
 const MAX_KICK_SYNCS: usize = 4096;
@@ -35,6 +36,17 @@ const MAX_KICK_SYNCS: usize = 4096;
 const MAX_VMS_PER_FILE: usize = 64;
 /// Device-wide pool of live VM objects shared across processes (`QuotaKind::VmObject`).
 const MAX_DEVICE_VMS: u32 = 512;
+
+/// Return `DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS` when `spec`'s submission tier keeps every
+/// fragment pass (including tiler-heap OOM partial renders) ordered behind its fragment priors.
+#[inline]
+pub(crate) fn ordered_partial_renders_feat(spec: &ChipSpec) -> u64 {
+    if spec.ordered_partial_renders() {
+        u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS)
+    } else {
+        0
+    }
+}
 
 /// Allocate a non-zero u32 ID from `counter`, skipping `0` on wrap-around.
 #[inline]
@@ -52,7 +64,8 @@ pub(crate) fn alloc_nonzero_id(counter: &core::sync::atomic::AtomicU32) -> u32 {
 pub(crate) enum QuotaKind {
     /// A user ASID, held by a VM from its first queue to its last (`vm::AsidBinding`).
     Vm,
-    /// A compute QID (a Classic compute pipe or an SKSM compute graph slot), held by a queue.
+    /// A compute QID (a Classic compute pipe or an SKSM compute graph slot), held by a queue, or
+    /// by the Classic pipe that a VM's queues share once the queue that opened it is gone.
     Queue,
     /// An SKSM render graph (one `(TA, FS)` QID pair), held by a queue.
     SksmRenderGraph,
@@ -60,6 +73,9 @@ pub(crate) enum QuotaKind {
     ClassicRenderPair,
     /// A live `Vm` object created via `VM_CREATE` (bounds unqueued VM allocations).
     VmObject,
+    /// A queue's second SKSM render graph, only there for speed: it has to fit into the share
+    /// beside the first ones, but never counts against one of them.
+    SksmSecondGraph,
 }
 
 impl QuotaKind {
@@ -71,7 +87,7 @@ impl QuotaKind {
     }
 }
 
-const QUOTA_KINDS: usize = 5;
+const QUOTA_KINDS: usize = 6;
 
 /// Entries of the device's pools one process holds.
 struct ProcessShare {
@@ -80,6 +96,17 @@ struct ProcessShare {
     /// Keeps the `mm_struct`, and with it `key`, from being reused while entries count.
     _mm: Option<ARef<Mm>>,
     held: [u32; QUOTA_KINDS],
+}
+
+impl ProcessShare {
+    /// The entries that count when a process asks for one more of `kind`.
+    fn counted(&self, kind: QuotaKind) -> u32 {
+        let first = match kind {
+            QuotaKind::SksmSecondGraph => self.held[QuotaKind::SksmRenderGraph as usize],
+            _ => 0,
+        };
+        self.held[kind as usize] + first
+    }
 }
 
 /// Entries kept free for the other processes once one process holds half of a `pool`.
@@ -129,6 +156,7 @@ impl FileQuota {
                     crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
                     crate::fw::CLASSIC_RENDER_MAX_PAIRS as u32,
                     MAX_DEVICE_VMS,
+                    crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
                 ],
                 processes <- new_mutex!(KVec::new()),
             }),
@@ -157,11 +185,21 @@ impl FileQuota {
     /// refuses it. The entry is given back when the returned claim is dropped.
     pub(crate) fn claim(self: &Arc<Self>, kind: QuotaKind) -> Result<QuotaClaim> {
         let (key, mm) = current_key();
+        self.claim_as(key, mm, kind)
+    }
+
+    /// As [`FileQuota::claim`], for the process `key` names.
+    pub(crate) fn claim_as(
+        self: &Arc<Self>,
+        key: usize,
+        mm: Option<ARef<Mm>>,
+        kind: QuotaKind,
+    ) -> Result<QuotaClaim> {
         let k = kind as usize;
         let mut procs = self.processes.lock();
-        let total = procs.iter().map(|p| p.held[k]).sum::<u32>();
+        let total = procs.iter().map(|p| p.counted(kind)).sum::<u32>();
         let idx = procs.iter().position(|p| p.key == key);
-        let held = idx.map_or(0, |i| procs[i].held[k]);
+        let held = idx.map_or(0, |i| procs[i].counted(kind));
         if !may_take(held, total, self.pools[k], kind.kept()) {
             return Err(ENOSPC);
         }
@@ -195,6 +233,24 @@ pub(crate) struct QuotaClaim {
     kind: QuotaKind,
 }
 
+impl QuotaClaim {
+    /// The claim of a graph that goes into the quarantine. A second render graph cannot come back
+    /// for a first one from there, so it counts as one from now on.
+    pub(crate) fn quarantined(mut self) -> Self {
+        if self.kind == QuotaKind::SksmSecondGraph {
+            let mut procs = self.quota.processes.lock();
+            if let Some(p) = procs.iter_mut().find(|p| p.key == self.key) {
+                let second = &mut p.held[QuotaKind::SksmSecondGraph as usize];
+                *second = second.saturating_sub(1);
+                p.held[QuotaKind::SksmRenderGraph as usize] += 1;
+            }
+            drop(procs);
+            self.kind = QuotaKind::SksmRenderGraph;
+        }
+        self
+    }
+}
+
 impl Drop for QuotaClaim {
     fn drop(&mut self) {
         let gone = {
@@ -211,8 +267,8 @@ impl Drop for QuotaClaim {
     }
 }
 
-type Queues = Arc<Mutex<KVec<Arc<Queue>>>>;
-type Candidates = Arc<Mutex<KVec<(Arc<Vm>, Queues)>>>;
+pub(crate) type Queues = Arc<Mutex<KVec<Arc<Queue>>>>;
+pub(crate) type Candidates = Arc<Mutex<KVec<(Arc<Vm>, Queues)>>>;
 
 /// A scan borrows the list, but closing the file must still destroy its
 /// queues on the closing task, outside the list lock.
@@ -313,6 +369,26 @@ fn reclaim_vms(
         })
     });
     purged.saturating_add(evicted)
+}
+
+/// Frees the render pool of the first of `vms` that has submitted nothing for `idle`, or tells
+/// when to look again. Walks the list in place, as `IdleShrinker::scan` does: with a reference of
+/// its own, the work item could be left to free a VM, and with it the firmware it runs for.
+pub(crate) fn trim_idle_render_pool(
+    fw: &Firmware, vms: &Candidates, idle: Delta,
+) -> OpenPairStep {
+    let Some(list) = vms.try_lock() else { return OpenPairStep::Wait(idle) };
+    let mut next = OpenPairStep::Skip;
+    for (vm, queues) in list.iter() {
+        let step = vm.trim_idle_classic_render(idle, |attached| {
+            queues_drained(fw, vm, queues, attached)
+        });
+        if step == OpenPairStep::Trim {
+            return step;
+        }
+        next = next.earliest(step);
+    }
+    next
 }
 
 /// Device-wide OS memory shrinker reclaiming idle private GPU VMs under host/CPU pressure.
@@ -454,7 +530,11 @@ pub(crate) struct IdleVms {
 impl IdleVms {
     pub(crate) fn new(fw: Arc<Firmware>, ledger: Arc<gem::Ledger>) -> Result<Self> {
         let candidates = Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?;
+        /* Without a capacity, submits do not hold the VM's residency, which the trim relies on. */
         let shrinker = if ledger.capacity != 0 {
+            if fw.spec().is_classic() {
+                fw.set_idle_vms(candidates.clone());
+            }
             Some(IdleShrinker::new(candidates.clone(), fw, ledger)?)
         } else {
             None
@@ -647,7 +727,7 @@ impl AuroraFile {
             ) | u64::from(
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH,
             );
-            if crate::ring::rt_tier(reg.spec) != crate::rt::Tier::None {
+            if crate::ring::g18_ray_query(reg.spec, crate::ring::g18_ray_query_param()) {
                 args.feat_compat |= u64::from(
                     uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY,
                 );
@@ -688,6 +768,10 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
         }
+        if render_limits.takes_split_empty_tiles() {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES);
+        }
         /* Where kicks wait in firmware for other queues' compute, which then needs the flush. */
         if reg.spec.compute_visible_completion() {
             args.feat_compat |= u64::from(
@@ -708,11 +792,13 @@ impl AuroraFile {
         /* Every tier waits for the render a compute's prior_render names (`ring::render_target`). */
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR);
-        /* Only a queue with two render pairs can skip a later dependency. */
+        /* Tiling can start beside a later fragment pass the render does not need. */
         if render_limits.render_prior {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
         }
+        /* Every fragment pass (including OOM partial renders) stays behind its fragment priors. */
+        args.feat_compat |= ordered_partial_renders_feat(reg.spec);
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
                 | u64::from(
@@ -1236,7 +1322,8 @@ impl AuroraFile {
             args.render_scs_layout,
         )?;
         let vm = file.inner().find_vm(args.vm_id)?;
-        /* The queue holds this claim for its compute QID; a quarantine takes it over. */
+        /* The queue holds this claim for its compute QID; a quarantine, or a pipe that the VM's
+         * other queues still share, takes it over. */
         let claim = file.inner().quota.claim(QuotaKind::Queue)?;
         let queue_id = alloc_nonzero_id(&reg.next_queue_id);
         let raw_file = core::ptr::from_ref::<drm::File<Self>>(file) as *mut bindings::drm_file;

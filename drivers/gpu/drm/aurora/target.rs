@@ -697,9 +697,14 @@ impl GrownObj {
             }
             e
         };
-        /* A kernel object: counted, never refused (`gem::Ledger`). */
-        let charge =
-            ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes));
+        let charge = match place {
+            /* Blocks of a tile heap: a render can't do without them, or the caller asked
+             * `Ledger::growth_fits`. The number of graphs bounds them. */
+            Place::Blocks { .. } => {
+                ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes))
+            }
+            Place::Whole { .. } => vm.charge_grown(bytes).map_err(release)?,
+        };
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
         let mem = if cpu {
             PinnedPages::new_mapped(bound_dev.as_raw(), size)
@@ -1250,6 +1255,141 @@ pub(crate) mod tvb {
         pub(crate) growth: Arc<Mutex<Growth>>,
     }
 
+    /// The words of a heap that say how large it is and how far firmware has used it.
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub(crate) struct HeapWords {
+        pub(crate) pages: u32,
+        pub(crate) producer: u32,
+        pub(crate) consumer: u32,
+        pub(crate) last_page: u32,
+        pub(crate) total: u32,
+        pub(crate) committed: u32,
+        pub(crate) read: u32,
+        pub(crate) peak_pages: u32,
+        pub(crate) reset: u32,
+    }
+
+    fn pb_word(pb: &FwObj, off: usize) -> u32 {
+        if pb.cpu.is_null() || off % 4 != 0 || off + 4 > pb.size {
+            return 0;
+        }
+        // SAFETY: an aligned word inside the allocation, which `pb` keeps alive.
+        unsafe { u32::from_le(core::ptr::read_volatile(pb.cpu.add(off).cast())) }
+    }
+
+    impl HeapWords {
+        pub(crate) fn read(pb: &FwObj, layout: cmd::PbLayout) -> Self {
+            let control = layout.control_off();
+            if pb.cpu.is_null() || control + 0x80 > pb.size {
+                return Self::default();
+            }
+            shim::flush_inval_range(pb.cpu, 0xc0);
+            // SAFETY: the control words end inside the allocation, checked above.
+            shim::flush_inval_range(unsafe { pb.cpu.add(control) }, 0x80);
+            let w = |off| pb_word(pb, off);
+            Self {
+                pages: w(0x34),
+                producer: w(0x3c),
+                consumer: w(0x40),
+                last_page: w(0x54),
+                total: w(control),
+                committed: w(control + 4),
+                read: w(control + 8),
+                peak_pages: w(control + 0x40),
+                reset: w(control + 0x60),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub(crate) enum HeapEventKind {
+        #[default]
+        Bind,
+        FirmwareGrow,
+        IdleGrow,
+        Shrink,
+        Reclaim,
+        Close,
+    }
+
+    /// One change of a heap. `words` are read after the change, except at `Close`, where they are
+    /// what the last owner left. `added` is the number of block table slots written.
+    #[derive(Clone, Copy, Default, Debug)]
+    pub(crate) struct HeapEvent {
+        pub(crate) at_ns: u64,
+        pub(crate) took_us: u32,
+        pub(crate) pair: u8,
+        pub(crate) kind: HeapEventKind,
+        pub(crate) blocks: u16,
+        pub(crate) added: u16,
+        pub(crate) granted: bool,
+        pub(crate) words: HeapWords,
+    }
+
+    /// The last heap changes of the device, for the report of a GPU page fault.
+    pub(crate) struct HeapHistory {
+        pub(crate) events: [HeapEvent; Self::LEN],
+        pub(crate) next: usize,
+    }
+
+    impl HeapHistory {
+        pub(crate) const LEN: usize = 64;
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn new() -> Self {
+            Self {
+                events: [HeapEvent::default(); Self::LEN],
+                next: 0,
+            }
+        }
+
+        pub(crate) fn push(&mut self, event: HeapEvent) {
+            self.events[self.next % Self::LEN] = event;
+            self.next = self.next.wrapping_add(1);
+        }
+
+        /// Copies the last events of `pair` to `out`, newest first, and returns their number.
+        pub(crate) fn last(&self, pair: usize, out: &mut [HeapEvent]) -> usize {
+            let mut n = 0;
+            for back in 1..=self.next.min(Self::LEN) {
+                let event = self.events[(self.next - back) % Self::LEN];
+                if n == out.len() {
+                    break;
+                }
+                if usize::from(event.pair) == pair {
+                    out[n] = event;
+                    n += 1;
+                }
+            }
+            n
+        }
+    }
+
+    /// The parts of a heap that a page fault report prints besides `HeapWords`.
+    pub(crate) struct HeapTables {
+        /// Block table slots from two before `read`.
+        pub(crate) at_read: [u32; 8],
+        /// Block table slots from four before `total`.
+        pub(crate) at_total: [u32; 8],
+        /// The page list entries of the last block that the header counts.
+        pub(crate) last_pages: [u32; 16],
+    }
+
+    impl HeapTables {
+        pub(crate) fn read(pb: &FwObj, layout: cmd::PbLayout, words: &HeapWords) -> Self {
+            let slot = |i: usize| pb_word(pb, layout.blocks_off() + i % layout.slots * 8);
+            let from = |at: u32, back: usize| at as usize % layout.slots + layout.slots - back;
+            let list = (words.last_page as usize & !15).min(layout.page_bytes / 4 - 16);
+            Self {
+                at_read: core::array::from_fn(|i| slot(from(words.read, 2) + i)),
+                at_total: core::array::from_fn(|i| slot(from(words.total, 4) + i)),
+                last_pages: core::array::from_fn(|i| {
+                    pb_word(pb, layout.pages_off + (list + i) * 4)
+                }),
+            }
+        }
+    }
+
     /// The first two PB descriptors are reserved. Pair numbers are independent of pool slots.
     pub(crate) fn pair(slot: u32) -> Option<usize> {
         let index = slot.checked_sub(2)? as usize;
@@ -1271,6 +1411,7 @@ pub(crate) mod tvb {
     }
 
     impl Layout {
+        #[cfg(CONFIG_KUNIT = "y")]
         pub(crate) fn new(pb: cmd::PbLayout) -> Self {
             Self::new_for(pb, false)
         }
@@ -1501,6 +1642,11 @@ pub(crate) mod tvb {
     }
 
     impl Prepared<'_> {
+        /// Blocks before this growth and the number of slots it writes.
+        pub(crate) fn step(&self) -> (usize, usize) {
+            (self.blocks, self.n)
+        }
+
         /// Called only for the still registered binding, with the growth lock, kick gate
         /// and a reserved DevCtl record. Nothing after the ownership transfer can fail.
         pub(crate) fn commit(&mut self, growth: &mut Growth) -> bool {
@@ -1538,6 +1684,26 @@ pub(crate) mod tvb {
     #[kernel::macros::kunit_tests(aurora_tvb_grow_race)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn test_heap_history_keeps_the_newest_per_pair() {
+            let mut history = HeapHistory::new();
+            let mut out = [HeapEvent::default(); 4];
+            assert_eq!(history.last(0, &mut out), 0);
+            for i in 0..HeapHistory::LEN + 10 {
+                history.push(HeapEvent {
+                    at_ns: i as u64,
+                    pair: (i % 3) as u8,
+                    ..Default::default()
+                });
+            }
+            let newest = (HeapHistory::LEN + 9) as u64;
+            assert_eq!(history.last(newest as usize % 3, &mut out), 4);
+            for (i, event) in out.iter().enumerate() {
+                assert_eq!(event.at_ns, newest - 3 * i as u64);
+            }
+            assert_eq!(history.last(7, &mut out), 0);
+        }
 
         #[test]
         fn test_tvb_firmware_step_and_commit_race() {
