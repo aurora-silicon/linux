@@ -419,7 +419,14 @@ static const struct hw_info t6041_hw = {
 	.port_rid2sid		= PORT_T602X_RID2SID,
 	.port_msimap		= PORT_T602X_MSIMAP,
 	.max_rid2sid		= 512,
+	.refbuf_off		= true,
 	.s2r_noirq		= true,
+	/*
+	 * GP pcie_dart nodes on T6040/T6041 are standard (non-tunneled,
+	 * non-power_retained, non-sleep_saved, non-cold_ane), satisfying
+	 * apple_dart_set_host_resumes() at probe.
+	 */
+	.host_resumes_dart	= true,
 	.s2r_rc_setup		= true,
 };
 
@@ -7153,7 +7160,7 @@ static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long a
 	/* A suspend that never shuts the link down gives no reset: the last wake's doesn't count */
 	pcie->t6050_warm_done = false;
 	pcie->t6050_link_up = 0;
-	pcie->t6050_retired_fns = 0;
+	WRITE_ONCE(pcie->t6050_retired_fns, 0);
 	pcie->t6050_reset_before_sleep = false;
 	pcie->t6050_keep_alive = false;
 	/*
@@ -7450,7 +7457,7 @@ void apple_pcie_t6050_sleep_reset(struct pci_dev *control, u8 retired_fns)
 
 	if (pcie && pcie->t6050_warm.count) {
 		pcie->t6050_reset_slot = PCI_SLOT(control->devfn);
-		pcie->t6050_retired_fns = retired_fns;
+		WRITE_ONCE(pcie->t6050_retired_fns, retired_fns);
 		pcie->t6050_keep_alive = false;
 		pcie->t6050_reset_before_sleep = true;
 	}
@@ -7469,7 +7476,7 @@ void apple_pcie_t6050_sleep_keep_alive(struct pci_dev *bridge)
 
 	if (pcie) {
 		pcie->t6050_keep_alive = true;
-		pcie->t6050_retired_fns = 0;
+		WRITE_ONCE(pcie->t6050_retired_fns, 0);
 		pcie->t6050_reset_before_sleep = false;
 	}
 }
@@ -7505,7 +7512,7 @@ static bool apple_pcie_t6050_config_unavailable(struct pci_host_bridge *bridge,
 	       !READ_ONCE(pcie->t6050_down) && rp && rp->bus == bridge->bus &&
 	       apple_pcie_port_from_root(pcie, rp) == pcie->t6050_port &&
 	       PCI_SLOT(dev->devfn) == pcie->t6050_reset_slot &&
-	       (pcie->t6050_retired_fns & BIT(PCI_FUNC(dev->devfn)));
+	       (READ_ONCE(pcie->t6050_retired_fns) & BIT(PCI_FUNC(dev->devfn)));
 }
 
 /* In the noirq suspend, the link just shut down for the sleep. */
@@ -10025,6 +10032,29 @@ static bool apple_pcie_hib_link_present(struct pci_dev *parent,
 }
 
 /*
+ * After a T6050 deep sleep whose wake warm-reset the radio, only function 0
+ * answers in ROM until the endpoint driver removes the stale functions and
+ * rescans after thaw. Skipping L1SS restore on that link avoids reading the
+ * retired secondary functions (-EIO) and lets the fresh enumeration restore
+ * L1SS once operational firmware boots.
+ */
+static bool apple_pcie_t6050_link_warm_reset(struct apple_pcie *pcie,
+					     struct pci_dev *parent,
+					     struct pci_dev *child)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+
+	if (!pcie->t6050_port || !pcie->t6050_woke || !pcie->t6050_warm_done ||
+	    pcie->t6050_keep_alive || pcie->t6050_lost ||
+	    READ_ONCE(pcie->t6050_down) || !READ_ONCE(pcie->t6050_retired_fns))
+		return false;
+
+	return bridge && parent->bus == bridge->bus &&
+	       parent->devfn == PCI_DEVFN(pcie->t6050_port->idx, 0) &&
+	       PCI_SLOT(child->devfn) == pcie->t6050_reset_slot;
+}
+
+/*
  * Pin runtime PM on each L1SS link's upstream port and downstream functions
  * before draining in-flight transitions outside PCI locks so no runtime
  * suspend can save temporary L1SS-disabled state before apple_pcie_complete()
@@ -10508,6 +10538,9 @@ static int apple_pcie_hib_restore_l1ss_link(void *data, bool core_managed)
 	u32 id;
 	int ret;
 
+	if (apple_pcie_t6050_link_warm_reset(pcie, parent, child))
+		return -ENODEV;
+
 	if (!saved->hw_cleared)
 		return 0;
 
@@ -10894,6 +10927,22 @@ static int apple_pcie_hib_l1ss_pci_notify(struct notifier_block *nb,
 		return NOTIFY_DONE;
 
 	mutex_lock(&pcie->hib_l1ss_lock);
+	if (pcie->t6050_port && pdev->bus && pdev->bus->self) {
+		struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+		struct pci_dev *rp = pdev->bus->self;
+
+		if (bridge && rp->bus == bridge->bus &&
+		    rp->devfn == PCI_DEVFN(pcie->t6050_port->idx, 0) &&
+		    PCI_SLOT(pdev->devfn) == pcie->t6050_reset_slot) {
+			u8 retired = READ_ONCE(pcie->t6050_retired_fns);
+
+			if (!PCI_FUNC(pdev->devfn))
+				WRITE_ONCE(pcie->t6050_retired_fns, 0);
+			else if (retired & BIT(PCI_FUNC(pdev->devfn)))
+				WRITE_ONCE(pcie->t6050_retired_fns,
+					   retired & ~BIT(PCI_FUNC(pdev->devfn)));
+		}
+	}
 	list_for_each_entry_safe(saved, tmp, &pcie->hib_l1ss, entry) {
 		if (saved->parent != pdev && saved->child != pdev)
 			continue;

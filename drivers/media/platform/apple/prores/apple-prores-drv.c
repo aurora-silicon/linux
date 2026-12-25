@@ -1291,6 +1291,26 @@ static const struct apr_variant apr_t8132 = {
 	.apri = &apri_t8132,
 };
 
+/*
+ * T6050 apr1 (M5 Max), outside the SCODEC block: core and wrapper windows
+ * only, as on T6041, with its own core rows too. No built-in rows, so it runs
+ * only with its file.
+ */
+static const struct apr_variant apr_t6050_standalone = {
+	.build_desc = apr_build_desc,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper" },
+	.num_regs = 2,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T6050_STANDALONE_FIRMWARE_NAME,
+	.apri = &apri_t6050_standalone,
+};
+
 /* T6041's engine plus the SCODEC control window. */
 static const struct apr_variant apr_t6050 = {
 	.build_desc = apr_build_desc,
@@ -1313,6 +1333,7 @@ static const struct apr_variant apr_t6050 = {
 	.desc_bytes = APR_DESC_BYTES,
 	.firmware_name = APRI_T6050_FIRMWARE_NAME,
 	.apri = &apri_t6050,
+	.standalone = &apr_t6050_standalone,
 };
 
 /* T6050's engine and windows, with built-in rows (a Mac's own file replaces them). */
@@ -4555,6 +4576,7 @@ MODULE_FIRMWARE(APRI_T6031_STANDALONE_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6041_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6041_STANDALONE_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6050_FIRMWARE_NAME);
+MODULE_FIRMWARE(APRI_T6050_STANDALONE_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8132_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8142_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8152_FIRMWARE_NAME);

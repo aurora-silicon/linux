@@ -72,15 +72,12 @@ bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *dcp);
 /* The fixed HDMI output, not lent to a Type-C display, has HPD high. */
 bool dcp_hdmi_port_attached(struct apple_dcp *dcp);
 
-bool dcp_has_typec_routes(struct platform_device *pdev);
-
 /*
  * The Type-C display fabric.  Ports are enumerated in device-tree order, not
  * DCP probe order, so a given physical port keeps the same DRM connector index
  * across boots -- userspace keys its per-monitor configuration on that name.
  */
 unsigned int dcp_typec_nr_ports(void);
-struct device_node *dcp_typec_port_of_node(unsigned int idx);
 bool dcp_typec_port_has_candidate(unsigned int idx, struct platform_device *pdev);
 bool dcp_typec_port_has_alternate(unsigned int idx);
 bool dcp_typec_port_carries_stream(unsigned int idx, struct platform_device *pdev,
@@ -174,7 +171,6 @@ void dcp_fabric_sleep_done(struct apple_dcp *dcp);
 void dcp_typec_routes_disable(struct apple_dcp *dcp);
 void dcp_typec_routes_disable_dev(struct device *dev);
 const char *dcp_typec_route_supplier_disabled(struct device *dev, const char *name);
-void dcp_typec_retrain_work(struct work_struct *work);
 #define DCP_PMP_IDLE_MS 2000
 
 enum dcp_pmp_req_state {

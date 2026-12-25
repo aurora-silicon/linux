@@ -383,11 +383,18 @@ struct EPICHeaderV4 {
 
 const _: () = assert!(mem::size_of::<EPICHeaderV4>() == mem::size_of::<EPICHeader>());
 
+/// Where a sensor report's sub-header of version 2 has the time of the sample: a report has no
+/// tag, and the low half of its sample count comes first.
+const REPORT_TIME_OFFSET: usize = mem::offset_of!(EPICHeader, _unk1);
+
 /// The EPIC header fields that message dispatch needs.
 struct EPICHeaderFields {
     category: u8,
     subtype: u16,
     tag: u16,
+    /// Of a sensor report: when the sample was taken, in microseconds of the AOP's clock. Seen
+    /// on the T6050; the listener decides whether its service has it.
+    sampled_us: u64,
 }
 
 impl EPICHeaderFields {
@@ -399,15 +406,20 @@ impl EPICHeaderFields {
             return None;
         }
         let (hdr, data) = msg.split_at(mem::size_of::<EPICHeader>());
-        let tag_offset = if hdr[mem::offset_of!(EPICHeader, sub_version)] >= 4 {
-            mem::offset_of!(EPICHeaderV4, tag)
+        let (tag_offset, time_offset) = if hdr[mem::offset_of!(EPICHeader, sub_version)] >= 4 {
+            (
+                mem::offset_of!(EPICHeaderV4, tag),
+                mem::offset_of!(EPICHeaderV4, sub_timestamp),
+            )
         } else {
-            mem::offset_of!(EPICHeader, tag)
+            (mem::offset_of!(EPICHeader, tag), REPORT_TIME_OFFSET)
         };
         let fields = EPICHeaderFields {
             category: hdr[mem::offset_of!(EPICHeader, category)],
             subtype: le_u16(hdr, mem::offset_of!(EPICHeader, subtype)),
             tag: le_u16(hdr, tag_offset),
+            sampled_us: u64::from(le_u32(hdr, time_offset))
+                | u64::from(le_u32(hdr, time_offset + 4)) << 32,
         };
         Some((fields, data))
     }
@@ -869,7 +881,7 @@ impl AFKEndpoint {
                 || subtype == EPIC_SUBTYPE_GYRO_REPORT
                 || subtype == EPIC_SUBTYPE_ACCEL_REPORT
             {
-                return client.process_fakehid_report(self, qhdr.channel, data);
+                return client.process_fakehid_report(self, qhdr.channel, data, ehdr.sampled_us);
             } else if client.process_report(self, qhdr.channel, subtype, data)? {
                 return Ok(());
             }
@@ -1862,11 +1874,17 @@ impl AopData {
         Ok(false)
     }
 
-    fn process_fakehid_report(&self, ep: &AFKEndpoint, ch: u32, data: &[u8]) -> Result<()> {
+    fn process_fakehid_report(
+        &self,
+        ep: &AFKEndpoint,
+        ch: u32,
+        data: &[u8],
+        sampled_us: u64,
+    ) -> Result<()> {
         let guard = self.hid_listeners.lock();
         for entry in &*guard {
             if entry.svc.endpoint == ep.index && entry.svc.channel == ch {
-                return entry.listener.process_fakehid_report(data);
+                return entry.listener.process_timed_report(data, sampled_us);
             }
         }
         Ok(())
@@ -4247,6 +4265,25 @@ module_platform_driver! {
 #[kunit_tests(apple_aop_s2idle)]
 mod tests {
     use super::*;
+
+    /// The packet of an accelerometer report of a J714c (T6050), without the report.
+    #[test]
+    fn test_report_header() {
+        const PACKET: [u8; 40] = [
+            0x02, 0x1e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0xe6, 0xe5, 0xc5, 0x00, 0x00,
+            0x00, 0x00, 0x16, 0x00, 0x00, 0x00, 0x02, 0x00, 0xc2, 0x00, 0xa0, 0xea, 0xd0, 0xc2,
+            0xe5, 0xc5, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+
+        let Some((fields, data)) = EPICHeaderFields::decode(&PACKET) else {
+            panic!();
+        };
+        assert_eq!(fields.category, EPIC_CATEGORY_REPORT);
+        assert_eq!(fields.subtype, EPIC_SUBTYPE_ACCEL_REPORT);
+        // 9.2 ms before the packet's own time, 3320178346.
+        assert_eq!(fields.sampled_us, 3_320_169_168);
+        assert!(data.is_empty());
+    }
 
     #[test]
     fn test_should_sleep_enter() {

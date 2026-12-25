@@ -27,6 +27,7 @@ static void init(void)
 	barriers = 0;
 	completes = 0;
 	settles = 0;
+	perf_stops = 0;
 	halt_result = close_result = poll_result = 0;
 	complete_result = 0;
 	settle_result = 0;
@@ -626,7 +627,7 @@ static void unconfirmed_close(void)
 	ave_session_close(&ctx[0], false);
 	mutex_unlock(&ave.hw_lock);
 	assert(ave.fw_state == AVE_FW_BROKEN && ctx[0].sess->fw_open);
-	assert(!ave.sessions[0]);
+	assert(!ave.sessions[0] && !perf_stops);
 	free(ctx[0].sess);
 	free(ctx[1].sess);
 
@@ -899,7 +900,8 @@ static void quarantine_no_witness(void)
 		assert(quarantined() <= AVE_MAX_SESSIONS && !ave_session_count(&ave));
 	}
 	assert(started == AVE_MAX_SESSIONS && refused == 8 - started);
-	assert(ave.failed_count == AVE_MAX_SESSIONS && halts == AVE_MAX_SESSIONS);
+	assert(ave.failed_count == AVE_MAX_SESSIONS && halts == AVE_MAX_SESSIONS &&
+	       perf_stops == AVE_MAX_SESSIONS);
 
 	/* Test cleanup only: a proof this firmware never gives. */
 	ave.witness_unusable = false;

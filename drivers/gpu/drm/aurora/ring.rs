@@ -136,6 +136,9 @@ pub(crate) struct RenderLimits {
     /// live shader-core count and SMA directory lane span; 0 on non-HAL400 chips.
     pub(crate) g18_compute_uscs: u32,
     pub(crate) g18_compute_dir_lanes: u32,
+    /// HAL400 compute packets may bring ray-query scratch
+    /// (`DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY`, [`g18_ray_query`]).
+    pub(crate) g18_ray_query: bool,
 }
 
 impl RenderLimits {
@@ -203,6 +206,7 @@ impl RenderLimits {
             } else {
                 0
             },
+            g18_ray_query: g18_ray_query(spec, g18_ray_query_param()),
         }
     }
 
@@ -333,7 +337,19 @@ impl RenderLimits {
         render_ray: false,
         g18_compute_uscs: 0,
         g18_compute_dir_lanes: 0,
+        g18_ray_query: false,
     };
+}
+
+/// The `g18_ray_query` module parameter, set only while the module loads.
+pub(crate) fn g18_ray_query_param() -> bool {
+    crate::module_parameters::g18_ray_query.value() == 1
+}
+
+/// Whether `spec` is a HAL400 chip whose compute packets may bring ray-query scratch. The driver
+/// side isn't conformant yet, so it takes `param`, the `g18_ray_query` module parameter.
+pub(crate) fn g18_ray_query(spec: &crate::chip::ChipSpec, param: bool) -> bool {
+    param && spec.is_hal400() && rt_tier(spec) != rt::Tier::None
 }
 
 /// The command set `spec`'s compute ray queries are checked and encoded for: stock runs ray
@@ -968,7 +984,7 @@ pub(crate) fn decode_packet_into(
             res.policy
                 .plan(&demand, res.priority, ray.gen2.pages(), ray.auxiliary)?;
     } else if out.compute_ray.gen2.enabled() {
-        if limits.g18_compute_uscs != 0 && out.has_resources {
+        if limits.g18_ray_query && limits.g18_compute_uscs != 0 && out.has_resources {
             crate::hal400::add_compute_scs_to_plan(
                 &mut out.compute_plan,
                 out.compute_ray.gen2.pages(),
