@@ -189,6 +189,8 @@ class MigrateRootBase(unittest.TestCase):
     def make_btrfs_disk(self, name: str = "btrfs.img", disk_size: int = 64 * MIB,
                         shrunk: bool = True, mixed: bool = True) -> tuple[str, bytes, str]:
         """Create a real Btrfs filesystem image (already shrunk by 32 MiB if requested)."""
+        if not shutil.which("mkfs.btrfs") or not shutil.which("btrfs"):
+            self.skipTest("btrfs-progs (mkfs.btrfs/btrfs) not installed")
         disk = self.new_disk(name, disk_size)
         fs_size = disk_size - REDUCE_BYTES if shrunk else disk_size
         cmd = ["mkfs.btrfs", "-f", "-q"]
