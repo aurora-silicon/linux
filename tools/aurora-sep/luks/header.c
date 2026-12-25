@@ -2,6 +2,7 @@
 #include <endian.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <json-c/json.h>
@@ -77,9 +78,45 @@ static bool checksum(uint8_t *copy, uint64_t size)
 	return EVP_Digest(copy, size, copy + HDR_CSUM_AT, NULL, EVP_sha256(), NULL);
 }
 
-static bool set_segment(uint8_t *copy, uint64_t size)
+static bool has_requirement(struct json_object *root, const char *req)
 {
-	struct json_object *root, *segments, *segment, *sector;
+	struct json_object *config = member(root, "config", json_type_object);
+	struct json_object *reqs = member(config, "requirements", json_type_object);
+	struct json_object *mandatory = member(reqs, "mandatory", json_type_array);
+	size_t n;
+
+	if (!mandatory)
+		return false;
+	n = json_object_array_length(mandatory);
+	for (size_t i = 0; i < n; i++) {
+		struct json_object *item = json_object_array_get_idx(mandatory, i);
+
+		if (item && json_object_is_type(item, json_type_string) &&
+		    !strcmp(json_object_get_string(item), req))
+			return true;
+	}
+	return false;
+}
+
+bool header_is_migrating(struct crypt_device *cd)
+{
+	struct json_object *root;
+	const char *text;
+	bool migrating;
+
+	if (crypt_dump_json(cd, &text, 0))
+		return false;
+	root = json_tokener_parse(text);
+	migrating = has_requirement(root, HEADER_REQ_MIGRATING);
+	json_object_put(root);
+	return migrating;
+}
+
+static bool edit_header_copy(uint8_t *copy, uint64_t size,
+			     bool (*mutate)(struct json_object *root, void *arg),
+			     void *arg)
+{
+	struct json_object *root;
 	char *area = (char *)copy + HDR_BIN_SIZE;
 	uint8_t want[HDR_CSUM_LEN];
 	const char *text;
@@ -91,16 +128,8 @@ static bool set_segment(uint8_t *copy, uint64_t size)
 	    area[size - HDR_BIN_SIZE - 1])
 		return false;
 	root = json_tokener_parse(area);
-	segments = member(root, "segments", json_type_object);
-	segment = member(segments, "0", json_type_object);
-	sector = member(segment, "sector_size", json_type_int);
-	if (!sector || json_object_object_length(segments) != 1 ||
-	    strcmp(text_of(segment, "type"), "crypt") ||
-	    strcmp(text_of(segment, "encryption"), HEADER_CIPHER_AT_FIRST) ||
-	    json_object_get_int(sector) != APPLE_SEP_ANS_SECTOR_SIZE)
+	if (!root || !mutate(root, arg))
 		goto out;
-	json_object_object_add(segment, "encryption", json_object_new_string(HEADER_CIPHER));
-
 	text = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN |
 					      JSON_C_TO_STRING_NOSLASHESCAPE);
 	if (!text || strlen(text) >= size - HDR_BIN_SIZE)
@@ -113,7 +142,9 @@ out:
 	return done;
 }
 
-bool header_set_segment(uint8_t *image, size_t size)
+static bool edit_both_headers(uint8_t *image, size_t size,
+			      bool (*mutate)(struct json_object *root, void *arg),
+			      void *arg)
 {
 	uint64_t len;
 
@@ -125,7 +156,89 @@ bool header_set_segment(uint8_t *image, size_t size)
 	    memcmp(image + len, "SKUL\xba\xbe\0\2", 8) ||
 	    memcmp(image + HDR_SIZE_AT, image + len + HDR_SIZE_AT, sizeof(len)))
 		return false;
-	return set_segment(image, len) && set_segment(image + len, len);
+	return edit_header_copy(image, len, mutate, arg) &&
+	       edit_header_copy(image + len, len, mutate, arg);
+}
+
+static bool mutate_set_segment(struct json_object *root, void *arg)
+{
+	struct json_object *segments = member(root, "segments", json_type_object);
+	struct json_object *segment = member(segments, "0", json_type_object);
+	struct json_object *sector = member(segment, "sector_size", json_type_int);
+
+	(void)arg;
+	if (!sector || json_object_object_length(segments) != 1 ||
+	    strcmp(text_of(segment, "type"), "crypt") ||
+	    strcmp(text_of(segment, "encryption"), HEADER_CIPHER_AT_FIRST) ||
+	    json_object_get_int(sector) != APPLE_SEP_ANS_SECTOR_SIZE)
+		return false;
+	json_object_object_add(segment, "encryption", json_object_new_string(HEADER_CIPHER));
+	return true;
+}
+
+bool header_set_segment(uint8_t *image, size_t size)
+{
+	return edit_both_headers(image, size, mutate_set_segment, NULL);
+}
+
+static bool mutate_set_migrating(struct json_object *root, void *arg)
+{
+	bool mark = *(bool *)arg;
+	struct json_object *config = member(root, "config", json_type_object);
+	struct json_object *reqs, *mandatory, *next;
+
+	if (!config)
+		return false;
+	reqs = member(config, "requirements", json_type_object);
+	if (mark) {
+		if (!reqs) {
+			reqs = json_object_new_object();
+			if (!reqs)
+				return false;
+			json_object_object_add(config, "requirements", reqs);
+		}
+		mandatory = member(reqs, "mandatory", json_type_array);
+		if (!mandatory) {
+			mandatory = json_object_new_array();
+			if (!mandatory)
+				return false;
+			json_object_object_add(reqs, "mandatory", mandatory);
+		}
+		if (!has_requirement(root, HEADER_REQ_MIGRATING))
+			json_object_array_add(mandatory,
+					      json_object_new_string(HEADER_REQ_MIGRATING));
+		return true;
+	}
+	if (!reqs)
+		return true;
+	mandatory = member(reqs, "mandatory", json_type_array);
+	if (!mandatory)
+		return true;
+	next = json_object_new_array();
+	if (!next)
+		return false;
+	for (size_t i = 0; i < json_object_array_length(mandatory); i++) {
+		struct json_object *item = json_object_array_get_idx(mandatory, i);
+
+		if (item && json_object_is_type(item, json_type_string) &&
+		    !strcmp(json_object_get_string(item), HEADER_REQ_MIGRATING))
+			continue;
+		json_object_array_add(next, json_object_get(item));
+	}
+	if (json_object_array_length(next)) {
+		json_object_object_add(reqs, "mandatory", next);
+	} else {
+		json_object_put(next);
+		json_object_object_del(reqs, "mandatory");
+		if (!json_object_object_length(reqs))
+			json_object_object_del(config, "requirements");
+	}
+	return true;
+}
+
+bool header_set_migrating(uint8_t *image, size_t size, bool mark)
+{
+	return edit_both_headers(image, size, mutate_set_migrating, &mark);
 }
 
 static int read_segment(struct json_object *segments, struct volume *volume)
@@ -197,9 +310,142 @@ int header_read(struct crypt_device *cd, struct volume *volume,
 	if (ret)
 		return ret;
 	root = json_tokener_parse(text);
+	if (!root)
+		return -EBADMSG;
+	if (has_requirement(root, HEADER_REQ_MIGRATING)) {
+		json_object_put(root);
+		return -EINPROGRESS;
+	}
 	ret = read_segment(member(root, "segments", json_type_object), volume);
 	if (!ret)
 		ret = read_token(member(root, "tokens", json_type_object), key);
+	json_object_put(root);
+	return ret;
+}
+
+static int compute_bounds(struct json_object *root, uint64_t *hdr_size_out,
+			  uint64_t *keyslots_end_out)
+{
+	struct json_object *config = member(root, "config", json_type_object);
+	struct json_object *keyslots = member(root, "keyslots", json_type_object);
+	uint64_t json_size, hdr_size, max_end;
+
+	if (!config || !number_of(config, "json_size", &json_size))
+		return -EBADMSG;
+	hdr_size = HDR_BIN_SIZE + json_size;
+	max_end = 2 * hdr_size;
+	if (keyslots) {
+		json_object_object_foreach(keyslots, name, value) {
+			struct json_object *area = member(value, "area", json_type_object);
+			uint64_t off, sz;
+
+			(void)name;
+			if (!area || !number_of(area, "offset", &off) ||
+			    !number_of(area, "size", &sz))
+				return -EBADMSG;
+			if (off > UINT64_MAX - sz)
+				return -EBADMSG;
+			if (off + sz > max_end)
+				max_end = off + sz;
+		}
+	}
+	if (hdr_size_out)
+		*hdr_size_out = hdr_size;
+	if (keyslots_end_out)
+		*keyslots_end_out = max_end;
+	return 0;
+}
+
+int header_keyslots_bounds(struct crypt_device *cd, uint64_t *hdr_size_out,
+			   uint64_t *keyslots_end_out)
+{
+	struct json_object *root;
+	const char *text;
+	int ret = crypt_dump_json(cd, &text, 0);
+
+	if (ret)
+		return ret;
+	root = json_tokener_parse(text);
+	if (!root)
+		return -EBADMSG;
+	ret = compute_bounds(root, hdr_size_out, keyslots_end_out);
+	json_object_put(root);
+	return ret;
+}
+
+int header_read_sw(struct crypt_device *cd, struct sw_volume *vol)
+{
+	struct json_object *root, *segments, *segment, *sector;
+	const char *text, *enc, *uuid;
+	int vk_size, ret = -EBADMSG;
+
+	memset(vol, 0, sizeof(*vol));
+	ret = crypt_dump_json(cd, &text, 0);
+	if (ret)
+		return ret;
+	root = json_tokener_parse(text);
+	if (!root)
+		return -EBADMSG;
+	if (has_requirement(root, HEADER_REQ_MIGRATING)) {
+		ret = -EINPROGRESS;
+		goto out;
+	}
+	segments = member(root, "segments", json_type_object);
+	if (!segments) {
+		ret = -EBADMSG;
+		goto out;
+	}
+	json_object_object_foreach(segments, name, value) {
+		(void)name;
+		if (!strcmp(text_of(value, "encryption"), HEADER_CIPHER)) {
+			ret = -ENOENT;
+			goto out;
+		}
+	}
+	if (json_object_object_length(segments) != 1) {
+		ret = -EUCLEAN;
+		goto out;
+	}
+	segment = member(segments, "0", json_type_object);
+	sector = member(segment, "sector_size", json_type_int);
+	enc = text_of(segment, "encryption");
+	if (!segment || !sector ||
+	    strcmp(text_of(segment, "type"), "crypt") ||
+	    strcmp(enc, HEADER_CIPHER_AT_FIRST) ||
+	    json_object_object_get_ex(segment, "integrity", NULL) ||
+	    json_object_object_get_ex(segment, "flags", NULL)) {
+		ret = -EPROTONOSUPPORT;
+		goto out;
+	}
+	vol->sector_size = (uint32_t)json_object_get_int(sector);
+	if (vol->sector_size != 512 && vol->sector_size != 4096) {
+		ret = -EPROTONOSUPPORT;
+		goto out;
+	}
+	if (!number_of(segment, "offset", &vol->offset) || !vol->offset ||
+	    vol->offset % APPLE_SEP_ANS_SECTOR_SIZE ||
+	    !number_of(segment, "iv_tweak", &vol->iv_tweak)) {
+		ret = -EBADMSG;
+		goto out;
+	}
+	vol->size = 0;
+	if (strcmp(text_of(segment, "size"), "dynamic") &&
+	    (!number_of(segment, "size", &vol->size) || !vol->size ||
+	     vol->size % APPLE_SEP_ANS_SECTOR_SIZE)) {
+		ret = -EBADMSG;
+		goto out;
+	}
+	vk_size = crypt_get_volume_key_size(cd);
+	if (vk_size != 32 && vk_size != 64) {
+		ret = -EPROTONOSUPPORT;
+		goto out;
+	}
+	vol->key_size = (uint32_t)vk_size;
+	snprintf(vol->cipher, sizeof(vol->cipher), "%s", enc);
+	uuid = crypt_get_uuid(cd);
+	snprintf(vol->uuid, sizeof(vol->uuid), "%s", uuid ? uuid : "");
+	ret = compute_bounds(root, &vol->hdr_size, &vol->keyslots_end);
+out:
 	json_object_put(root);
 	return ret;
 }
