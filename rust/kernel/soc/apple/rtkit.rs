@@ -238,6 +238,7 @@ impl<T: Operations> RtKit<T> {
             0
         }),
         syslog_is_debug: None,
+        syslog_rx: None,
         crashed: Some(crashed_callback::<T>),
         recv_message: Some(recv_message_callback::<T>),
         recv_message_timed: None,
