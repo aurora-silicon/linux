@@ -1689,9 +1689,12 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_fake_vblank(state);
 	if (notch_changed || scaling_changed)
 		schedule_work(&to_apple_drm(state->dev)->notch_hotplug);
-	drm_atomic_helper_commit_hw_done(state);
-	/* Content Protection requests go to the display processors' queues. */
+	/*
+	 * Content Protection requests go to the display processors' queues.
+	 * Once the hardware is done, the next commit may free this state.
+	 */
 	dcp_hdcp_commit(state);
+	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_wait_for_flip_done(state->dev, state);
 	apple_fail_lost_flips(state);
 	drm_atomic_helper_cleanup_planes(state->dev, state);
