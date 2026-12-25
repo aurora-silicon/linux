@@ -41,10 +41,12 @@ def main():
                             'tb_free_unplugged_xdomains_sw',
                             'tb_cio_abort_cleanup',
                             'tb_complete'))
+    path_src = re.sub(r'^#include.*\n', '', src[paths[0]], flags=re.M)
+    cm_src = re.sub(r'^#include.*\n', '', src[paths[2]], flags=re.M)
     unit = Path(__file__).with_suffix('.c').read_text()
-    for key, value in [('REGS', regs), ('QUIRKS', quirks), ('PATH', src[paths[0]]),
+    for key, value in [('REGS', regs), ('QUIRKS', quirks), ('PATH', path_src),
                        ('TUNNEL_SET_ACTIVE', set_active), ('TUNNEL', methods),
-                       ('CM', src[paths[2]]), ('TB', tb_methods)]:
+                       ('CM', cm_src), ('TB', tb_methods)]:
         unit = unit.replace('/* ACTUAL_' + key + ' */', value)
     mutations = {
         'lose-partial-path': ('path->sleep_valid = true;', 'path->sleep_valid = false;'),

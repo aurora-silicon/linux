@@ -162,6 +162,7 @@ struct apple_router_sleep {
 struct tb_cm_ops {
 	int unused;
 };
+static const struct tb_cm_ops tb_cm_ops;
 struct tb_nhi;
 struct tb_nhi_ops {
 	int (*router_sleep)(struct tb_nhi *nhi);

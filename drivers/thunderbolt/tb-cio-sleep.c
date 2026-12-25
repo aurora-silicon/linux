@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Included by tb.c. Native CIO PM keeps tunnel allocations and host ownership. */
-static const struct tb_cm_ops tb_cm_ops;
-static void tb_restore_dp_resources(struct tb_switch *sw);
+/* Native CIO PM keeps tunnel allocations and host ownership. */
+#include <linux/delay.h>
+#include <linux/export.h>
+#include <linux/ktime.h>
+#include <linux/workqueue.h>
+
+#include "nhi.h"
+#include "tb.h"
+#include "tb-cm.h"
+#include "tunnel.h"
 
 static int tb_cio_check_topology(struct tb_switch *sw, bool wake)
 {
