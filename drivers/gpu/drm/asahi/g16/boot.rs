@@ -314,6 +314,7 @@ const RTKIT_OPS_BASE: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
     shmem_setup_ep: Some(rtkit_shmem_setup),
     shmem_destroy: Some(rtkit_shmem_destroy),
     syslog_is_debug: None,
+    syslog_rx: None,
     protocol_version: 12,
 };
 
