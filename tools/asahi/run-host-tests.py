@@ -1811,6 +1811,7 @@ ASAHI_TESTS = {
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
                                    'panel-ignored', 'sep-gate-ignored',
                                    'cold-restore-keeps-enclave', 'pmp-error-ignored',
+                                   'enclave-silent-ignored',
                                    'pmp-stopped-ignored', 'acio-silent',
                                    'gates-sep-any-node', 'gates-sep-leaks',
                                    'sep-gated-unset'), []),

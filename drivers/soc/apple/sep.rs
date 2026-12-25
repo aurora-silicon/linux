@@ -885,6 +885,11 @@ struct SepData {
     /// The enclave didn't answer a sleep request or a wake this boot: no deep sleep until a
     /// reboot, as a commit over a running enclave resets the SoC.
     sleep_unanswered: Atomic<bool>,
+    /// A key-store, Touch ID, boot-policy or control request got no answer this boot, so a deep
+    /// sleep asks first whether the enclave still answers.
+    left_unanswered: Atomic<bool>,
+    /// The enclave answered a NOP at bring-up.
+    nop_answered: Atomic<bool>,
 
     #[pin]
     ool_xarm: Mutex<Option<OolPair>>,
@@ -1590,6 +1595,8 @@ impl SepData {
                 sleep_rx_held: Atomic::new(false),
                 sleep_at_suspend: Atomic::new(false),
                 sleep_unanswered: Atomic::new(false),
+                left_unanswered: Atomic::new(false),
+                nop_answered: Atomic::new(false),
                 ool_xarm <- new_mutex!(Some(ool_xarm)),
                 ool_sbio <- new_mutex!(Some(ool_sbio)),
                 ool_sks <- new_mutex!(Some(ool_sks)),
@@ -2329,6 +2336,23 @@ impl SepData {
         Ok(())
     }
 
+    /// Before a deep sleep, with nothing suspended yet: whether the enclave stopped answering.
+    pub(crate) fn silent_before_sleep(&self) -> bool {
+        let silent = pm::silent(
+            self.left_unanswered.load(Relaxed),
+            self.nop_answered.load(Relaxed),
+            self.sleep_gate(),
+            || !pm::unanswered(&self.control_request(&proto::op_nop(0))),
+        );
+        if silent {
+            dev_warn_ratelimited!(
+                self.dev,
+                "the enclave left a request unanswered and doesn't answer now either: no deep sleep\n"
+            );
+        }
+        silent
+    }
+
     /// Whether the enclave takes messages: its receive FIFO drains within `MAILBOX_DRAIN_MS`. A
     /// FIFO that stays full means it stopped reading, and a sleep request would only time out.
     fn mailbox_drains(&self) -> bool {
@@ -2501,6 +2525,7 @@ impl SepData {
                 let retired = guard.retired_count();
                 drop(guard);
                 if op.expects_reply() {
+                    self.left_unanswered.store(true, Relaxed);
                     dev_warn_ratelimited!(
                         self.dev,
                         "control <- {}: no reply within {} ms; tag 0x{:02x} retired ({} retired in total)\n",
@@ -2553,6 +2578,7 @@ impl SepData {
                 break (Err(ECANCELED), control::EntropyEnd::Abandoned);
             }
             if remaining == 0 {
+                self.left_unanswered.store(true, Relaxed);
                 break (Err(ETIMEDOUT), control::EntropyEnd::TimedOut);
             }
             // A reply wait sleeps uninterruptibly: with a signal pending an
@@ -2662,7 +2688,10 @@ impl SepData {
 
     fn control_survey(&self) {
         for param in [0x00u8, 0x01, 0xff] {
-            let _ = self.control_request(&proto::op_nop(param));
+            let answered = matches!(self.control_request(&proto::op_nop(param)), Ok(Some(_)));
+            if param == 0 {
+                self.nop_answered.store(answered, Relaxed);
+            }
         }
 
         let _ = self.control_request(&proto::op_security_mode());
