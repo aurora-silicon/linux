@@ -65,7 +65,7 @@ print('PASS: production PMGR witness rejects missing/foreign domains, read fault
 
 # The PCIe-C slices as the J613 DT gives them, checked by the same helper PCIe-C admission uses.
 dts = (root / 'arch/arm64/boot/dts/apple/t8122-usb4.dtsi').read_text()
-internal = (root / 'arch/arm64/boot/dts/apple/t8122.dtsi').read_text()
+internal = (root / 'arch/arm64/boot/dts/apple/t8122-aurora.dtsi').read_text()
 bases = [int(x) for x in re.findall(r'apple,msi-vector-base = <(\d+)>', dts)]
 irqs = [int(x) for x in re.findall(r'msi-ranges = <&aic AIC_IRQ (\d+) IRQ_TYPE_EDGE_RISING 32>', dts)]
 window = int(re.search(r'msi-ranges = <&aic AIC_IRQ (\d+) IRQ_TYPE_EDGE_RISING 32>', internal).group(1))

@@ -865,7 +865,7 @@ def generation_scope(source, root):
             ("t600x", "t600x-dieX.dtsi", "ATCPHY_GENERATION_T8103"),
             ("t8112", "t8112.dtsi", "ATCPHY_GENERATION_T8103"),
             ("t602x", "t602x-dieX.dtsi", "ATCPHY_GENERATION_T8103"),
-            ("t8122", "t8122.dtsi", "ATCPHY_GENERATION_T8122"),
+            ("t8122", "t8122-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t6030", "t6030.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t6031", "t6031-dieX.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t8140", "t8140.dtsi", "ATCPHY_GENERATION_T8122"),
