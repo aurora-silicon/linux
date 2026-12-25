@@ -1037,6 +1037,10 @@ struct apple_atcphy {
 	 * apple_atcphy_cio_usb3_tunnel(). Only meaningful in CIO; cleared when the PHY leaves it.
 	 */
 	bool cio_usb3_tunnel;
+	/* Protects tunnel_cb and tunnel_cb_data. */
+	spinlock_t tunnel_cb_lock;
+	apple_atcphy_tunnel_cb_t tunnel_cb;
+	void *tunnel_cb_data;
 	struct {
 		void __iomem *regs;
 		struct resource *resource;
@@ -7033,6 +7037,50 @@ static void atcphy_fixed_ss_start(struct apple_atcphy *atcphy)
 			 ret);
 }
 
+/*
+ * TEST ONLY: how the PIPE of a T8132 port moves to the USB4 router when a
+ * USB3 tunnel comes up under a running controller.
+ *   0: live switch (as in #7115)
+ *   1: restart DWC3 and switch the PIPE while DWC3 is held in reset (default)
+ */
+static int t8132_usb4_pipe = 1;
+module_param(t8132_usb4_pipe, int, 0644);
+MODULE_PARM_DESC(t8132_usb4_pipe,
+		 "T8132 USB3 over USB4: 0 live switch, 1 reset-held PIPE switch (default)");
+
+static void atcphy_t8132_usb4_pipe_reset_held(struct apple_atcphy *atcphy)
+{
+	void __iomem *ph = atcphy->regs.pipehandler;
+	u32 aon;
+
+	lockdep_assert_held(&atcphy->lock);
+	if (atcphy->hw->gen != ATCPHY_GENERATION_T8132 ||
+	    READ_ONCE(t8132_usb4_pipe) != 1 ||
+	    !atcphy_mode_is_cio(atcphy->mode) || atcphy->mode_dirty ||
+	    atcphy->t8132_failed || !atcphy->cio_usb3_tunnel ||
+	    atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY)
+		return;
+
+	aon = readl(ph + PIPEHANDLER_AON_GEN);
+	clear32(ph + PIPEHANDLER_OVERRIDE_VALUES, GENMASK(3, 1));
+	set32(ph + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID);
+	mask32(ph + PIPEHANDLER_MUX_CTRL, atcphy->hw->pipe_mux_clk, 0);
+	udelay(5);
+	mask32(ph + PIPEHANDLER_MUX_CTRL, atcphy->hw->pipe_mux_data,
+	       field_prep(atcphy->hw->pipe_mux_data, PIPEHANDLER_MUX_CTRL_DATA_USB4));
+	mask32(ph + PIPEHANDLER_MUX_CTRL, atcphy->hw->pipe_mux_clk,
+	       field_prep(atcphy->hw->pipe_mux_clk, PIPEHANDLER_MUX_CTRL_CLK_USB4));
+	clear32(ph + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID);
+	clear32(ph + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXDETECT);
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB4;
+	dev_info(atcphy->dev,
+		 "T8132 USB4 reset-held PIPE switch: aon=%#x mux=%#x override=%#x/%#x nonselected=%#x\n",
+		 aon, readl(ph + PIPEHANDLER_MUX_CTRL),
+		 readl(ph + PIPEHANDLER_OVERRIDE),
+		 readl(ph + PIPEHANDLER_OVERRIDE_VALUES),
+		 readl(ph + PIPEHANDLER_NONSELECTED_OVERRIDE));
+}
+
 static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct apple_atcphy *atcphy = container_of(rcdev, struct apple_atcphy, rcdev);
@@ -7056,6 +7104,8 @@ static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsign
 
 	if (atcphy->fixed_ss)
 		atcphy_fixed_ss_start(atcphy);
+
+	atcphy_t8132_usb4_pipe_reset_held(atcphy);
 
 	clear32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
 		PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
@@ -9769,6 +9819,7 @@ static int atcphy_probe(struct platform_device *pdev)
 				   of_property_read_bool(dev->of_node, "mode-switch");
 	apple_atc_tunnel_wiring(atcphy);
 	mutex_init(&atcphy->lock);
+	spin_lock_init(&atcphy->tunnel_cb_lock);
 	platform_set_drvdata(pdev, atcphy);
 
 	ret = atcphy_map_resources(pdev, atcphy);
@@ -10919,6 +10970,32 @@ static int atcphy_usb3_tunnel_route_locked(struct apple_atcphy *atcphy)
 	return ret;
 }
 
+void apple_atcphy_set_tunnel_cb(struct phy *usb3_phy,
+				apple_atcphy_tunnel_cb_t cb, void *data)
+{
+	struct apple_atcphy *atcphy = atcphy_from_cio_phy(usb3_phy);
+	unsigned long flags;
+
+	if (!atcphy)
+		return;
+	spin_lock_irqsave(&atcphy->tunnel_cb_lock, flags);
+	atcphy->tunnel_cb = cb;
+	atcphy->tunnel_cb_data = data;
+	spin_unlock_irqrestore(&atcphy->tunnel_cb_lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_set_tunnel_cb);
+
+bool apple_atcphy_cio_usb3_tunnel_active(struct phy *usb3_phy)
+{
+	struct apple_atcphy *atcphy = atcphy_from_cio_phy(usb3_phy);
+
+	if (!atcphy)
+		return false;
+	guard(mutex)(&atcphy->lock);
+	return atcphy_mode_is_cio(atcphy->mode) && atcphy->cio_usb3_tunnel;
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_cio_usb3_tunnel_active);
+
 /*
  * The USB4 router's view of a T8132 port (@phy is the router's "cio" PHY): its USB3
  * tunnel for the port's USB controller is up (@on) or about to go. The controller's PIPE
@@ -10928,16 +11005,38 @@ static int atcphy_usb3_tunnel_route_locked(struct apple_atcphy *atcphy)
 int apple_atcphy_cio_usb3_tunnel(struct phy *phy, bool on)
 {
 	struct apple_atcphy *atcphy = atcphy_from_cio_phy(phy);
+	apple_atcphy_tunnel_cb_t cb = NULL;
+	void *cb_data = NULL;
+	int ret;
 
 	if (!atcphy)
 		return -ENODEV;
-	guard(mutex)(&atcphy->lock);
-	if (on && !atcphy_mode_is_cio(atcphy->mode))
-		return -EAGAIN;
-	if (atcphy->cio_usb3_tunnel == on)
-		return 0;
-	atcphy->cio_usb3_tunnel = on;
-	return atcphy_usb3_tunnel_route_locked(atcphy);
+	scoped_guard(mutex, &atcphy->lock) {
+		if (on && !atcphy_mode_is_cio(atcphy->mode))
+			return -EAGAIN;
+		if (atcphy->cio_usb3_tunnel == on)
+			return 0;
+		atcphy->cio_usb3_tunnel = on;
+		if (on && READ_ONCE(t8132_usb4_pipe) == 1 &&
+		    atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty &&
+		    !atcphy->t8132_failed && atcphy->host_active &&
+		    !atcphy->pipe_pending && !atcphy->cio_sleep.prepared &&
+		    atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_DUMMY) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&atcphy->tunnel_cb_lock, flags);
+			cb = atcphy->tunnel_cb;
+			cb_data = atcphy->tunnel_cb_data;
+			spin_unlock_irqrestore(&atcphy->tunnel_cb_lock, flags);
+		}
+		if (cb)
+			ret = 0;
+		else
+			ret = atcphy_usb3_tunnel_route_locked(atcphy);
+	}
+	if (cb)
+		cb(cb_data);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_atcphy_cio_usb3_tunnel);
 

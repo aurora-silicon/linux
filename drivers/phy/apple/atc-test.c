@@ -2587,6 +2587,7 @@ static struct apple_atcphy *atcphy_test_alloc_t8132_cio(struct kunit *test, stru
 	atcphy->t8132_common_owned = true;
 	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
 	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB4;
+	spin_lock_init(&atcphy->tunnel_cb_lock);
 	test->priv = calls;
 	kunit_activate_static_stub(test, atcphy_configure_pipehandler_usb4,
 				   atcphy_test_tunnel_usb4);
@@ -2754,11 +2755,69 @@ static void atcphy_test_t8132_usb3_tunnel_cable_change(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, atcphy->cio_usb3_tunnel);
 }
 
+static void atcphy_test_t8132_tunnel_cb(void *data)
+{
+	unsigned int *count = data;
+
+	(*count)++;
+}
+
+/* Reset-held mode notifies dwc3 and switches PIPE before releasing DWC3_RESET_N */
+static void atcphy_test_t8132_usb3_tunnel_reset_held(struct kunit *test)
+{
+	struct apple_atcphy *atcphy;
+	struct phy *cio;
+	struct atcphy_test_usb3_tunnel *calls;
+	u32 *pipe, *usb2;
+	void __iomem *pipe_io;
+	unsigned int cb_calls = 0;
+	int saved = READ_ONCE(t8132_usb4_pipe);
+
+	atcphy = atcphy_test_alloc_t8132_cio(test, &cio);
+	calls = test->priv;
+	pipe = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	usb2 = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pipe);
+	KUNIT_ASSERT_NOT_NULL(test, usb2);
+	pipe_io = (__force void __iomem *)pipe;
+	atcphy->regs.pipehandler = pipe_io;
+	atcphy->regs.usb2phy = (__force void __iomem *)usb2;
+	writel(field_prep(atcphy->hw->pipe_mux_clk, PIPEHANDLER_MUX_CTRL_CLK_DUMMY) |
+	       field_prep(atcphy->hw->pipe_mux_data, PIPEHANDLER_MUX_CTRL_DATA_DUMMY),
+	       pipe_io + PIPEHANDLER_MUX_CTRL);
+	writel(PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN, pipe_io + PIPEHANDLER_AON_GEN);
+
+	WRITE_ONCE(t8132_usb4_pipe, 1);
+	apple_atcphy_set_tunnel_cb(cio, atcphy_test_t8132_tunnel_cb, &cb_calls);
+	atcphy->host_active = true;
+
+	/* Live host: notify callback instead of switching PIPE live */
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, true), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->cio_usb3_tunnel);
+	KUNIT_EXPECT_TRUE(test, apple_atcphy_cio_usb3_tunnel_active(cio));
+	KUNIT_EXPECT_EQ(test, cb_calls, 1U);
+	KUNIT_EXPECT_EQ(test, calls->usb4, 0U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+
+	/* Reset deassert switches PIPE to USB4 while DWC3 is in reset, then releases reset */
+	KUNIT_EXPECT_EQ(test, atcphy_dwc3_reset_deassert(&atcphy->rcdev, 0), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB4);
+	KUNIT_EXPECT_EQ(test, readl(pipe_io + PIPEHANDLER_MUX_CTRL), 0x11U);
+	KUNIT_EXPECT_EQ(test, readl(pipe_io + PIPEHANDLER_LOCK_REQ), 0U);
+	KUNIT_EXPECT_EQ(test, readl(pipe_io + PIPEHANDLER_OVERRIDE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(pipe_io + PIPEHANDLER_AON_GEN),
+			(u32)PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+
+	apple_atcphy_set_tunnel_cb(cio, NULL, NULL);
+	WRITE_ONCE(t8132_usb4_pipe, saved);
+}
+
 static struct kunit_case atcphy_t8132_usb3_tunnel_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8132_pipe_state_for),
 	KUNIT_CASE(atcphy_test_t8132_usb3_tunnel_handles),
 	KUNIT_CASE(atcphy_test_t8132_usb3_tunnel_pipe),
 	KUNIT_CASE(atcphy_test_t8132_usb3_tunnel_cable_change),
+	KUNIT_CASE(atcphy_test_t8132_usb3_tunnel_reset_held),
 	{}
 };
 

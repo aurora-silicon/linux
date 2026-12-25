@@ -222,6 +222,7 @@ static void atcphy_fixed_ss_start(struct apple_atcphy *a) {
     fixed_ss_starts++;
     a->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
 }
+static void atcphy_t8132_usb4_pipe_reset_held(struct apple_atcphy *a) { (void)a; }
 static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode) {
     /* ACTUAL_CONFIGURE_ENTRY */
     struct apple_atcphy *a = atcphy;

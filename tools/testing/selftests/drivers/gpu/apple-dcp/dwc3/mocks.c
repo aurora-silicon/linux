@@ -274,6 +274,11 @@ static void __attribute__((unused)) atcphy_fixed_ss_start(struct apple_atcphy *p
 	(void)p;
 	assert(!"fixed SuperSpeed lanes started");
 }
+
+static void __attribute__((unused)) atcphy_t8132_usb4_pipe_reset_held(struct apple_atcphy *p)
+{
+	(void)p;
+}
 static int atcphy_configure(struct apple_atcphy *p, enum atcphy_mode mode);
 static int atcphy_mux_check(const struct apple_atcphy *p, enum atcphy_mode mode);
 

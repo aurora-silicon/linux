@@ -72,6 +72,10 @@ int apple_atcphy_cio_finish(struct phy *phy);
  * -ENODEV when @phy is not a T8132 Type-C PHY.
  */
 int apple_atcphy_cio_usb3_tunnel(struct phy *phy, bool on);
+typedef void (*apple_atcphy_tunnel_cb_t)(void *data);
+void apple_atcphy_set_tunnel_cb(struct phy *usb3_phy,
+				apple_atcphy_tunnel_cb_t cb, void *data);
+bool apple_atcphy_cio_usb3_tunnel_active(struct phy *usb3_phy);
 #else
 static inline int apple_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
@@ -143,6 +147,19 @@ static inline int apple_atcphy_cio_finish(struct phy *phy)
 static inline int apple_atcphy_cio_usb3_tunnel(struct phy *phy, bool on)
 {
 	return -ENODEV;
+}
+
+typedef void (*apple_atcphy_tunnel_cb_t)(void *data);
+
+static inline void apple_atcphy_set_tunnel_cb(struct phy *usb3_phy,
+					      apple_atcphy_tunnel_cb_t cb,
+					      void *data)
+{
+}
+
+static inline bool apple_atcphy_cio_usb3_tunnel_active(struct phy *usb3_phy)
+{
+	return false;
 }
 
 #endif

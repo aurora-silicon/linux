@@ -308,6 +308,7 @@ struct dwc3_apple {
 	int sleep_tunnel_result;
 	enum usb_role sleep_tunnel_role;
 	struct work_struct sleep_tunnel_work;
+	struct work_struct t8132_tunnel_work;
 
 	void __iomem *drd_regs[DWC3_APPLE_NR_DRD_REGS];
 	struct apple_tunable *tunables[DWC3_APPLE_NR_TUNABLES];
@@ -2887,6 +2888,61 @@ static const struct dev_pm_ops dwc3_apple_pm_ops = {
 	.suspend = pm_sleep_ptr(dwc3_apple_suspend),
 };
 
+static void dwc3_apple_t8132_tunnel_cb(void *data)
+{
+	struct dwc3_apple *appledwc = data;
+
+	schedule_work(&appledwc->t8132_tunnel_work);
+}
+
+static void dwc3_apple_t8132_tunnel_cb_clear(void *data)
+{
+	struct dwc3_apple *appledwc = data;
+
+	apple_atcphy_set_tunnel_cb(appledwc->usb3_phy, NULL, NULL);
+}
+
+/*
+ * TEST ONLY (T8132): restart the host when the USB4 router brings a USB3
+ * tunnel up so atcphy_dwc3_reset_deassert() switches the PIPE to the router
+ * while DWC3 is held in reset.
+ */
+static void dwc3_apple_t8132_tunnel_work(struct work_struct *work)
+{
+	struct dwc3_apple *appledwc = container_of(work, struct dwc3_apple, t8132_tunnel_work);
+	struct dwc3 *dwc = &appledwc->dwc;
+	u32 cfg20 = 0;
+	int ret;
+
+	guard(mutex)(&appledwc->lock);
+	if (appledwc->shutting_down || appledwc->sleep_dead || appledwc->sleep_stopped ||
+	    !appledwc->core_active || appledwc->core_exit_pending ||
+	    READ_ONCE(appledwc->sleep_phase) != DWC3_APPLE_SLEEP_IDLE ||
+	    appledwc->state != DWC3_APPLE_HOST ||
+	    !apple_atcphy_cio_usb3_tunnel_active(appledwc->usb3_phy))
+		return;
+
+	dev_info(appledwc->dev,
+		 "T8132 USB4 tunnel up: restarting host for reset-held PIPE switch\n");
+	ret = dwc3_apple_exit(appledwc);
+	if (ret) {
+		dev_err(appledwc->dev, "T8132 USB4 tunnel stop failed: %d\n", ret);
+		return;
+	}
+	appledwc->dwc.current_dr_role = 0;
+	ret = dwc3_apple_init(appledwc, DWC3_APPLE_HOST);
+	if (ret) {
+		dev_err(appledwc->dev, "T8132 USB4 tunnel restart failed: %d\n", ret);
+		return;
+	}
+	if (appledwc->drd_regs[0])
+		cfg20 = readl(appledwc->drd_regs[0] + 0x20);
+	dev_info(appledwc->dev,
+		 "T8132 USB4 tunnel restart done: ltssm=%#x lluctl=%#x pipectl=%#x cfg20=%#x\n",
+		 dwc3_readl(dwc, DWC3_GDBGLTSSM), dwc3_readl(dwc, DWC3_LLUCTL(0)),
+		 dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0)), cfg20);
+}
+
 /* Called under the device lock, but never with the glue lock held across a work drain. */
 static void dwc3_apple_pm_quiesce(struct dwc3_apple *appledwc)
 {
@@ -3060,6 +3116,18 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	ret = devm_work_autocancel(dev, &appledwc->sleep_tunnel_work, dwc3_apple_tunnel_work);
 	if (ret)
 		return ret;
+	ret = devm_work_autocancel(dev, &appledwc->t8132_tunnel_work,
+				   dwc3_apple_t8132_tunnel_work);
+	if (ret)
+		return ret;
+	if (appledwc->usb3_phy) {
+		apple_atcphy_set_tunnel_cb(appledwc->usb3_phy,
+					   dwc3_apple_t8132_tunnel_cb, appledwc);
+		ret = devm_add_action_or_reset(dev, dwc3_apple_t8132_tunnel_cb_clear,
+					       appledwc);
+		if (ret)
+			return ret;
+	}
 	appledwc->pm_nb.notifier_call = dwc3_apple_pm_notify;
 	ret = register_pm_notifier(&appledwc->pm_nb);
 	if (ret)
@@ -3118,6 +3186,8 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 	struct dwc3 *dwc = platform_get_drvdata(pdev);
 	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
 
+	apple_atcphy_set_tunnel_cb(appledwc->usb3_phy, NULL, NULL);
+	cancel_work_sync(&appledwc->t8132_tunnel_work);
 	dwc3_apple_pm_quiesce(appledwc);
 	guard(mutex)(&appledwc->lock);
 
