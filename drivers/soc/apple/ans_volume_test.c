@@ -372,7 +372,8 @@ static void ans_volume_create_errors(struct kunit *test)
 	} cases[] = {
 		{ -EACCES, 0, -EKEYREJECTED }, { -EPERM, 0, -EPERM },
 		{ -EROFS, 0, -EROFS }, { -EAGAIN, 0, -EAGAIN },
-		{ 0, -EACCES, -EKEYREJECTED }, { 0, -EIO, -EIO },
+		{ -ECANCELED, 0, -ECANCELED }, { 0, -EACCES, -EKEYREJECTED },
+		{ 0, -ECANCELED, -ECANCELED }, { 0, -EIO, -EIO },
 	};
 	struct ans_volume_ctx *ctx = test->priv;
 	struct apple_sep_ans_key *key = &ctx->scratch;

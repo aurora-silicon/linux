@@ -145,9 +145,10 @@ struct apple_sep_ans_load {
  *	ENODEV		no enclave driver
  *	EROFS, EPERM	CREATE only: the enclave may not write its storage now
  *	ENOSPC		CREATE only: its storage is nearly full
- *	ECANCELED	CREATE only: xart_guard stopped the enclave from changing
- *			a record that Linux did not make. Do not try again: each
- *			attempt leaves a record in the storage.
+ *	ECANCELED	an active xart_guard stopped the enclave from changing a
+ *			record that Linux did not make. On CREATE, do not try
+ *			again under the same guard: what the enclave wrote
+ *			before the refusal stays.
  */
 #define APPLE_SEP_ANS_LOAD	_IOW(APPLE_SEP_ANS_IOC_MAGIC, 0x53, struct apple_sep_ans_load)
 
