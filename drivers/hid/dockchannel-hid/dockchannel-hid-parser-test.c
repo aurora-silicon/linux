@@ -616,7 +616,6 @@ static void dchid_stm_id_error_test(struct kunit *test)
 
 	iface->name = "stm";
 	iface->out_report = -1;
-	mutex_init(&iface->out_mutex);
 	mutex_init(&dchid->tx_mutex);
 	init_completion(&iface->ready);
 	/* Without an RTKit instance every command fails with -ENODEV. */
