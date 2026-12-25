@@ -11,7 +11,6 @@
 #include <linux/errno.h>
 #include <linux/delay.h>
 #include <linux/export.h>
-#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/stringify.h>
 #include <linux/suspend.h>
@@ -19,10 +18,10 @@
 #include <kunit/visibility.h>
 
 #include "tb.h"
+#include "tb-cm.h"
 #include "tb_regs.h"
 #include "tunnel.h"
 #include "nhi.h"
-#include "apple-router-sleep.h"
 
 #define TB_TIMEOUT		100	/* ms */
 #define TB_RELEASE_BW_TIMEOUT	10000	/* ms */
@@ -49,86 +48,11 @@
  */
 #define TB_ASYM_THRESHOLD	45000
 
-#define MAX_GROUPS		7	/* max Group_ID is 7 */
-
 static unsigned int asym_threshold = TB_ASYM_THRESHOLD;
 module_param_named(asym_threshold, asym_threshold, uint, 0444);
 MODULE_PARM_DESC(asym_threshold,
 		"threshold (Mb/s) when to Gen 4 switch link symmetry. 0 disables. (default: "
 		__stringify(TB_ASYM_THRESHOLD) ")");
-
-/**
- * struct tb_cm - Simple Thunderbolt connection manager
- * @tunnel_list: List of active tunnels
- * @dp_resources: List of available DP resources for DP tunneling
- * @hotplug_active: tb_handle_hotplug will stop progressing plug
- *		    events and exit if this is not set (it needs to
- *		    acquire the lock one more time). Used to drain wq
- *		    after cfg has been paused.
- * @remove_work: Work used to remove any unplugged routers after
- *		 runtime resume
- * @dp_tunnel_work: Re-pair DP resources after retired DPRX work releases its paths
- * @dp_tunnel_pending: A pairing request not yet serviced, retained across sleep
- * @resume_cleanup_pending: Retire routes a native CIO wake found unplugged at complete
- * @dp_relink_work: Waits on the freezable queue until no system sleep
- *		    transition is in progress, then queues @dp_relink_run
- * @dp_relink_run: The host DP tunnel re-link work proper, on the domain
- *		   queue: after any DPRX or teardown work queued before it
- * @dp_relink_deferred: The pairing that needs a host DP tunnel's re-link
- *			waits for system sleep to end (@dp_tunnel_pending is
- *			set with it, for the resume and thaw replays)
- * @dp_relink_tries: Runtime resume failures of @dp_relink_run in a row
- * @dp_relink_due: When the host DP tunnel left alone may be re-linked at a
- *		   higher rate
- * @dp_relink_delay: The debounce before that (ms), longer while it flaps
- * @dp_relinked_at: When the last such re-link was made
- * @dp_host_hold_shared: The next host DP tunnels are set up at HBR2 at
- *			 most: one re-linked at a higher rate did not come up.
- *			 Kept until a pairing pass may set them up
- * @dp_relink_held: Pairing that needs a host DP tunnel's re-link waits for the
- *		    display of that tunnel to read its DPRX (TB_DP_RELINK_HOLD);
- *		    woken by tb_dp_relink_unhold(). Whether the re-link is
- *		    still wanted is decided from the tunnels and adapters
- *		    (tb_dp_relink_wanted()), not from this.
- * @dp_relink_up_held: As @dp_relink_held, for the re-link of the one left
- *		       alone at a higher rate
- * @dp_relink_pairing: Pairing sets up what a re-link made room for, or
- *		       what it tore down and did not set up again: it is
- *		       part of that re-link and runs admitted
- *		       (tb_dp_relink_enter())
- * @dp_relink_admitted: Nesting of tb_dp_relink_enter() holding the system
- *			sleep admission for a re-link (domain lock held)
- * @groups: Bandwidth groups used in this domain.
- */
-struct tb_cm {
-	struct list_head tunnel_list;
-	struct list_head dp_resources;
-	bool hotplug_active;
-	bool stopping;
-	bool resume_cleanup_pending;
-	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept,
-	     cio_wake_aborted;
-	unsigned long cio_bw_pending;
-	struct apple_router_sleep cio_router;
-	u64 cio_host_uid;
-	bool cio_dp_released;
-	struct delayed_work remove_work;
-	struct work_struct dp_tunnel_work;
-	bool dp_tunnel_pending;
-	struct delayed_work dp_relink_work;
-	struct work_struct dp_relink_run;
-	bool dp_relink_deferred;
-	unsigned int dp_relink_tries;
-	unsigned long dp_relink_due;
-	unsigned int dp_relink_delay;
-	unsigned long dp_relinked_at;
-	bool dp_host_hold_shared;
-	bool dp_relink_held;
-	bool dp_relink_up_held;
-	bool dp_relink_pairing;
-	unsigned int dp_relink_admitted;
-	struct tb_bandwidth_group groups[MAX_GROUPS];
-};
 
 static inline struct tb *tcm_to_tb(struct tb_cm *tcm)
 {
@@ -152,7 +76,6 @@ static void tb_queue_dp_bandwidth_request(struct tb *tb, u64 route, u8 port,
 					  int retry, unsigned long delay);
 static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data);
 static void tb_dp_tunnel_awaits(struct tb_tunnel *tunnel, void *data);
-static void tb_queue_dp_tunnels(struct tb *tb);
 static bool tb_dp_resource_listed(struct tb *tb, struct tb_port *port);
 static void tb_dp_relink_unhold(struct tb *tb);
 static void tb_dp_relink_pair_again(struct tb *tb);
@@ -521,7 +444,7 @@ static int tb_port_configure_xdomain(struct tb_port *port, struct tb_xdomain *xd
 	return tb_lc_configure_xdomain(port);
 }
 
-static void tb_port_unconfigure_xdomain(struct tb_port *port)
+void tb_port_unconfigure_xdomain(struct tb_port *port)
 {
 	if (tb_switch_is_usb4(port->sw))
 		usb4_port_unconfigure_xdomain(port);
@@ -1247,6 +1170,8 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 			    struct tb_port *dst_port, bool keep_asym)
 {
 	bool clx = false, clx_disabled = false, downstream;
+	int own_up = 0, own_down = 0;
+	struct tb_tunnel *tunnel;
 	struct tb_switch *sw;
 	struct tb_port *up;
 	int ret = 0;
@@ -1260,6 +1185,17 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 		sw = dst_port->sw;
 	else
 		sw = src_port->sw;
+
+	/*
+	 * tb_consumed_dp_bandwidth() leaves out the tunnel between @src_port
+	 * and @dst_port. If it is still there the link must carry it too.
+	 */
+	tunnel = tb_find_tunnel(tb, TB_TUNNEL_DP, src_port, dst_port);
+	if (tunnel) {
+		ret = tb_tunnel_consumed_bandwidth(tunnel, &own_up, &own_down);
+		if (ret)
+			return ret;
+	}
 
 	tb_for_each_upstream_port_on_path(src_port, dst_port, up) {
 		int consumed_up, consumed_down;
@@ -1275,6 +1211,9 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 					       &consumed_up, &consumed_down);
 		if (ret)
 			break;
+
+		consumed_up += own_up;
+		consumed_down += own_down;
 
 		if (downstream) {
 			/*
@@ -1369,7 +1308,7 @@ static void tb_configure_link(struct tb_port *down, struct tb_port *up,
 /*
  * tb_scan_switch() - scan for and initialize downstream switches
  */
-static void tb_scan_switch(struct tb_switch *sw)
+void tb_scan_switch(struct tb_switch *sw)
 {
 	struct tb_port *port;
 
@@ -3409,7 +3348,7 @@ static void tb_exit_redrive(struct tb_port *port)
 	}
 }
 
-static void tb_switch_enter_redrive(struct tb_switch *sw)
+void tb_switch_enter_redrive(struct tb_switch *sw)
 {
 	struct tb_port *port;
 
@@ -3421,7 +3360,7 @@ static void tb_switch_enter_redrive(struct tb_switch *sw)
  * Called during system and runtime suspend to forcefully exit redrive
  * mode without querying whether the resource is available.
  */
-static void tb_switch_exit_redrive(struct tb_switch *sw)
+void tb_switch_exit_redrive(struct tb_switch *sw)
 {
 	struct tb_port *port;
 
@@ -3550,7 +3489,7 @@ unlock:
 	tb_domain_put(tb);
 }
 
-static void tb_queue_dp_tunnels(struct tb *tb)
+void tb_queue_dp_tunnels(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 
@@ -3660,7 +3599,7 @@ static void tb_dp_resource_available(struct tb *tb, struct tb_port *port)
 	tb_tunnel_dp(tb);
 }
 
-static void tb_disconnect_and_release_dp(struct tb *tb)
+void tb_disconnect_and_release_dp(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 	struct tb_tunnel *tunnel, *n;
@@ -3807,9 +3746,9 @@ err_clx:
 	return ret;
 }
 
-static void __tb_disconnect_xdomain_paths(struct tb *tb, struct tb_xdomain *xd,
-					  int transmit_path, int transmit_ring,
-					  int receive_path, int receive_ring)
+void __tb_disconnect_xdomain_paths(struct tb *tb, struct tb_xdomain *xd,
+				   int transmit_path, int transmit_ring,
+				   int receive_path, int receive_ring)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 	struct tb_port *nhi_port, *dst_port;
@@ -4407,6 +4346,7 @@ static void tb_handle_event(struct tb *tb, enum tb_cfg_pkg_type type,
 	tb_queue_hotplug(tb, route, pkg->port, pkg->unplug);
 }
 
+#if IS_ENABLED(CONFIG_USB4_APPLE_SOC)
 /* Called before the freezer. Close discovery and inspect in one transaction. */
 int tb_apple_sleep_quiesce(struct tb *tb)
 {
@@ -4430,6 +4370,7 @@ int tb_apple_sleep_quiesce(struct tb *tb)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(tb_apple_sleep_quiesce);
+#endif
 
 static void tb_stop(struct tb *tb)
 {
@@ -4646,6 +4587,7 @@ static int tb_start(struct tb *tb, bool reset)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_USB4_APPLE_SOC)
 /*
  * Whether a DP tunnel from an Apple host router's DP IN adapter (an external
  * display through a dock) is up. Takes the domain lock.
@@ -4666,6 +4608,7 @@ bool tb_has_apple_host_dp_tunnel(struct tb *tb)
 	return found;
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_has_apple_host_dp_tunnel, "thunderbolt_apple");
+#endif
 
 static int tb_suspend_noirq(struct tb *tb)
 {
@@ -4686,7 +4629,7 @@ static int tb_suspend_noirq(struct tb *tb)
 	return 0;
 }
 
-static void tb_restore_children(struct tb_switch *sw)
+void tb_restore_children(struct tb_switch *sw)
 {
 	struct tb_port *port;
 
@@ -4825,7 +4768,7 @@ static void tb_cio_abort_cleanup(struct tb *tb)
 	tb_free_unplugged_xdomains_sw(tb->root_switch);
 }
 
-static void tb_resume_cleanup(struct tb *tb)
+void tb_resume_cleanup(struct tb *tb)
 {
 	tb_free_invalid_tunnels(tb);
 	tb_free_unplugged_children(tb->root_switch);
@@ -4907,8 +4850,6 @@ out:
 	return 0;
 }
 
-#include "tb-cio-sleep.c"
-
 static int tb_freeze_noirq(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
@@ -4942,7 +4883,7 @@ static bool tb_dp_resource_listed(struct tb *tb, struct tb_port *port)
 	return false;
 }
 
-static void tb_restore_dp_resources(struct tb_switch *sw)
+void tb_restore_dp_resources(struct tb_switch *sw)
 {
 	struct tb_cm *tcm = tb_priv(sw->tb);
 	struct tb_port *port;
@@ -5084,7 +5025,7 @@ static int tb_runtime_resume(struct tb *tb)
 	return 0;
 }
 
-static const struct tb_cm_ops tb_cm_ops = {
+const struct tb_cm_ops tb_cm_ops = {
 	.start = tb_start,
 	.stop = tb_stop,
 	.deinit = tb_deinit,

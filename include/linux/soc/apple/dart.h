@@ -227,6 +227,15 @@ static inline int apple_dart_retain_reset_hold(struct device *dev) { return -EOP
 static inline void apple_dart_release_reset_hold(struct device *dev) {}
 #endif
 
+#if defined(CONFIG_APPLE_DART) && defined(CONFIG_HIBERNATION)
+int apple_dart_hib_mark_live_consumer(struct device *consumer);
+#else
+static inline int apple_dart_hib_mark_live_consumer(struct device *consumer)
+{
+	return 0;
+}
+#endif
+
 #if IS_REACHABLE(CONFIG_APPLE_DART)
 /* Wait for TLB commands and per-port outstanding DMA to drain before cutting power. */
 int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us);

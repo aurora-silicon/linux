@@ -763,17 +763,23 @@ static void cec_adap_concurrent_replace_preserves_state_test(struct kunit *test)
 	dcp_cec_test_teardown(ctx);
 }
 
+/*
+ * How long the unregister test waits for the other side. A test that passes
+ * does not wait that long; it only ends one that hangs.
+ */
+#define DCP_CEC_TEST_WAIT	(10 * HZ)
+
 static void dcp_cec_pause_on_edid(struct dcp_cec_test_ctx *ctx)
 {
 	complete(&ctx->edid_entered);
-	wait_for_completion_timeout(&ctx->edid_release, msecs_to_jiffies(2000));
+	wait_for_completion_timeout(&ctx->edid_release, DCP_CEC_TEST_WAIT);
 }
 
 static int dcp_cec_release_edid_on_stop(void *data)
 {
 	struct dcp_cec_test_ctx *ctx = data;
 	struct dcp_cec *cec = ctx->dcp->cec;
-	unsigned long deadline = jiffies + msecs_to_jiffies(2000);
+	unsigned long deadline = jiffies + DCP_CEC_TEST_WAIT;
 
 	while (!READ_ONCE(cec->stopping) && time_before(jiffies, deadline))
 		usleep_range(1000, 2000);
@@ -801,7 +807,7 @@ static void cec_adap_unregister_retires_pending_terminate_test(struct kunit *tes
 			     "DCPAVCECInterface", 0);
 	KUNIT_ASSERT_TRUE(test,
 			  wait_for_completion_timeout(&ctx->edid_entered,
-						      msecs_to_jiffies(2000)));
+						      DCP_CEC_TEST_WAIT));
 
 	/* Queue Terminate while lifecycle_work is still busy in Open's EDID query. */
 	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_TERMINATE,
@@ -1325,6 +1331,41 @@ static void cec_adap_pm_sleep_local_disable_and_clear_la_test(struct kunit *test
 	dcp_cec_test_teardown(ctx);
 }
 
+/*
+ * External DCP kept idle-dark across sleep (s2r_fw_down == true) must not
+ * attempt to reopen or reconcile its stale CEC EPIC service on PM wake.
+ */
+static void cec_adap_pm_sleep_fw_down_skips_reconcile_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ctx->dcp->avep = ctx->ep;
+	ctx->ep->endpoint = AV_ENDPOINT;
+	ctx->ep->compact = false;
+	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->get_edid_calls, 1U);
+
+	/* Mark firmware down across sleep: resume must send no RPCs. */
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	WRITE_ONCE(ctx->dcp->s2r_fw_down, true);
+	ctx->edid_pa = 0x2000;
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->get_edid_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, cec->pa_reconcile_pending);
+
+	dcp_cec_test_teardown(ctx);
+}
+
 static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_pa_and_terminate_test),
 	KUNIT_CASE(cec_adap_la_mask_and_singleton_replace_test),
@@ -1346,6 +1387,7 @@ static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_pm_sleep_same_service_reconcile_test),
 	KUNIT_CASE(cec_adap_pm_sleep_terminate_without_replacement_test),
 	KUNIT_CASE(cec_adap_pm_sleep_local_disable_and_clear_la_test),
+	KUNIT_CASE(cec_adap_pm_sleep_fw_down_skips_reconcile_test),
 	{}
 };
 

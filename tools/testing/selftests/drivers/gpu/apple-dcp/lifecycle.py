@@ -394,7 +394,7 @@ struct tps6598x { void *partner, *dev, *port, *psy; int lock; u32 data_status; e
  void *partner_altmode_dp; bool no_hpd_synthesis; };
 struct cd321x { struct tps6598x tps; struct cd321x_status update_status;
  struct cd321x_pm_state pm; struct delayed_work update_work, resume_work;
- struct typec_mux_state state; bool state_valid, display_route_active, cur_partner_is_pd;
+ struct typec_mux_state state; bool state_valid, safe_due, display_route_active, cur_partner_is_pd;
  /* A wake's first port state, applied without the debounce until a retry clears it */
  bool sleep_plug, wake_apply;
  bool dp_irq_hpd, dp_sink_reported,dp_sid_valid;
@@ -460,7 +460,7 @@ static void __attribute__((unused)) typec_unregister_altmode(void *a)
 #define typec_set_orientation(...) ((void)0)
 #define typec_set_data_role(...) ((void)0)
 #define power_supply_changed(...) ((void)0)
-/* J714s only (tipd_boot_power_on()): this fixture's machine never keeps the boot power state. */
+/* J714s only (tipd_apple_boot_power_on()): this fixture's machine never keeps the boot power state. */
 static void __attribute__((unused)) tipd_boot_host_started(struct tps6598x *t, enum usb_role r)
 { (void)t; (void)r; }
 static void __attribute__((unused)) tipd_boot_order_done(struct tps6598x *t) { (void)t; }
@@ -795,7 +795,7 @@ def bounce(root):
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
          ' bool external, external_link_ready, crashed, rtkit_adopted, clamshell;\n'
-         ' bool ext_idle_paused, ext272;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
+         ' bool ext_idle_paused, ext272, dptx_tunnel;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
          ' bool hdmi_hpd;')
@@ -830,8 +830,14 @@ typedef uint8_t u8;
 #define DRM_MODE_CONNECTOR_DisplayPort 10
 #define DCP_FIRMWARE_H17P 17
 #define DCP_FIRMWARE_V_13_5 2
+#define DCP_FIRMWARE_V_27_0 9
 #define DPTX_CONNECT_TIMEOUT 2000
 #define DPTX_TUNNEL_CONNECT_TIMEOUT 8000
+#define DPTX_ALTMODE_CONNECT_TIMEOUT 8000
+/* These connects run outside the reconnect work. */
+static void *current_work(void) { return NULL; }
+/* An H17P link has no session. */
+static bool dcp_typec_sessionless(struct apple_dcp *d) { (void)d; return true; }
 static void mutex_lock(int *m) { (void)m; }
 static void mutex_unlock(int *m) { (void)m; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { (void)d; return false; }
@@ -1358,13 +1364,14 @@ struct apple_dcp {
  void *dev;
  struct gpio *dp2hdmi_pwren, *hdmi_hpd;
  int hdmi_hpd_irq, fw_compat, hdmi_converter_lock;
- bool external_native, rtkit_adopted, typec, hdmi_converter_on;
+ bool external_native, t6041_ext_idle, rtkit_adopted, typec, hdmi_converter_on;
  struct delayed_work hdmi_converter_off_wq;
  void *active_typec_route;
  struct { bool connected; } dptxport[1];
 };
 static struct workqueue_struct *system_freezable_wq;
-static int dcp_typec_fabric_lock, disconnects, disconnect_error;
+static int dcp_typec_fabric_lock, disconnects, disconnect_error, ext_idle_kicks;
+static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; ext_idle_kicks++; }
 /* The PMP request: withdrawn while no display is there (dcp_pmp_work()). */
 static int pmp_asserted, pmp_error, pmp_asserts, pmp_idles;
 static void (*during_release)(void);
@@ -1401,7 +1408,7 @@ static void init(int fw, bool adopted)
  pwren = (struct gpio){ .level = 1 }; hpd = (struct gpio){ 0 };
  dcp = (struct apple_dcp){ .dp2hdmi_pwren = &pwren, .hdmi_hpd = &hpd, .hdmi_hpd_irq = 42,
                            .fw_compat = fw, .rtkit_adopted = adopted, .hdmi_converter_on = true };
- disconnects = disconnect_error = 0;
+ disconnects = disconnect_error = ext_idle_kicks = 0;
  pmp_asserted = pmp_error = pmp_asserts = pmp_idles = 0;
  during_release = NULL;
 }
@@ -1486,15 +1493,23 @@ int main(void)
  /* A session a boot stage handed over on 13.5: managed as any 13.5. */
  init(DCP_FIRMWARE_V_13_5, true);
  dcp_fabric_hdmi_converter_idle(&dcp); run_off();
- assert(pwren.level == 0);
- /* On firmware 27 its connect raises AP HPD before a link wait it needs: powered as before. */
- init(DCP_FIRMWARE_V_27_0, true); kept();
- /* Nor is an adopted session on any firmware other than 13.5. */
+ assert(pwren.level == 0 && ext_idle_kicks == 1);
+ /* Firmware 27: managed whether adopted or booted unplugged, and kicks ext-idle. */
+ init(DCP_FIRMWARE_V_27_0, true);
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on && ext_idle_kicks == 1);
+ hpd.level = 1;
+ assert(dcp_fabric_hdmi_converter_wake(&dcp) && pwren.level == 1);
+ init(DCP_FIRMWARE_V_27_0, false);
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on && ext_idle_kicks == 1);
+ /* Opt-in T6041 ext-idle owns the rail itself. */
+ init(DCP_FIRMWARE_V_27_0, false); dcp.t6041_ext_idle = true; kept();
+ /* Nor is an adopted session on firmware 12.3. */
  init(DCP_FIRMWARE_V_12_3, true); kept();
  puts("case adopted complete");
 
  /* Firmware whose cold connect would time out: powered as before. */
- init(DCP_FIRMWARE_V_27_0, false); kept();
  init(DCP_FIRMWARE_V_12_3, false); kept();
  puts("case cold-connect-unhandled complete");
 
@@ -2623,6 +2638,12 @@ static unsigned int peer_checks;
 static int dcp_peer_check_v27(struct apple_dcp *d, struct drm_atomic_commit *s,
     struct drm_crtc_state *c)
 { (void)s; (void)c; assert(d->fw_compat == DCP_FIRMWARE_V_27_0); peer_checks++; return d->peer_check; }
+/* An overlay over an XRGB primary, refused where its X byte becomes alpha. */
+static bool opaque_x, overlays_xrgb;
+static bool iomfb_v27_opaque_x_offers_xrgb(struct apple_dcp *d)
+{ assert(d->fw_compat == DCP_FIRMWARE_V_27_0); return opaque_x; }
+static bool apple_crtc_overlays_xrgb8888(const struct drm_crtc_state *c)
+{ (void)c; return overlays_xrgb; }
 static int iomfb_m4_error(struct apple_dcp *d) { (void)d; assert(false); return -ENODEV; }
 static bool iomfb_m4_has_ctm(struct apple_dcp *d) { (void)d; assert(false); return false; }
 static int iomfb_m4_get_mode(struct apple_dcp *d,struct drm_display_mode *m)
@@ -2822,6 +2843,21 @@ FW27_VRR    dcp.crashed = true;
     dcp.vrr_enabled = false;
     dcp.vrr_failed = false;
     dcp.peer_check = 0;
+    /* An overlay over XRGB: only firmware 27 without opaque-X refuses it. */
+    state.crtc.enable = true;
+    state.crtc.vrr_enabled = false;
+    state.old_crtc.vrr_enabled = false;
+    for (unsigned int fw27 = 0; fw27 < 2; fw27++)
+    for (unsigned int opaque = 0; opaque < 2; opaque++)
+    for (unsigned int over = 0; over < 2; over++) {
+        dcp.fw_compat = fw27 ? DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_V_13_5;
+        opaque_x = opaque;
+        overlays_xrgb = over;
+        assert(dcp_crtc_atomic_check(&crtc, &state) ==
+               (fw27 && !opaque && over ? -EINVAL : 0));
+        cases++;
+    }
+    opaque_x = overlays_xrgb = false;
     dcp.fw_compat = DCP_FIRMWARE_UNKNOWN;
     /* Template-driven 12.3/13.5/14.7_tpl DCPs program VRR inside iomfb_modeset(). */
     const enum dcp_firmware_version tpl_fws[] = {

@@ -13,8 +13,9 @@ BEGIN {
 	# Seconds under emulation on GitHub's arm64 runners, slowest first. The
 	# other modules take 0.15 s on average. A wrong or missing number only
 	# makes the guests finish less evenly.
-	slow = split("tcrypt 116 raid6_kunit 104 afk-service-test 74 appledrm 72 " \
-		"cs_dsp_test 61 drm-sched-tests 51 dmabuf_kunit 35 " \
+	slow = split("iommu_pt_kunit_test 240 tcrypt 116 raid6_kunit 104 " \
+		"afk-service-test 74 appledrm 72 cs_dsp_test 61 " \
+		"drm-sched-tests 51 dmabuf_kunit 35 " \
 		"kfence_test 29 test_ratelimit 25 ane_h16_program_test 25 " \
 		"gpu_buddy_tests 25 ext4-test 15 test_rtc_lib 11 " \
 		"printk_ringbuffer_kunit_test 10 xe_display_test 9 " \

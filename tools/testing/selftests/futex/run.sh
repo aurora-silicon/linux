@@ -26,4 +26,4 @@ if [ $? -eq 0 ]; then
 fi
 export USE_COLOR
 
-(cd functional; ./run.sh)
+(cd functional && ./run.sh)

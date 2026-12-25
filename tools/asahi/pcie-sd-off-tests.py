@@ -51,7 +51,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = ROOT / "drivers/pci/controller/pcie-apple.c"
 RADIO_DRIVER = ROOT / "drivers/pci/controller/pcie-apple-radio.c"
-DART_DRIVER = ROOT / "drivers/iommu/apple-dart.c"
+DART_DRIVER = ROOT / "drivers/iommu/apple-dart-core.c"
 
 RADIO_FUNCTIONS = (
     "apple_radio_ports_save",
@@ -790,6 +790,7 @@ struct apple_dart {
 	bool live_mtp_sleep;
 	bool sleep_passthrough_failed;
 	bool restore_resume_pending;
+	bool hib_live_restored;
 	bool port_reset_held;
 	bool cio_sleep;
 	bool pmp_sleep_managed;
