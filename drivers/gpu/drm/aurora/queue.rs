@@ -28,7 +28,7 @@ use crate::cmd::{
 use crate::driver::AuroraDrmDevice;
 use crate::fence::{
     self, ComputeOwner, EngineTime, FwSource, FwTimes, Parked, ReplayDecision, SetMember,
-    StampPrep, StampSlot, TimestampWrite, TsDropNode,
+    StampMemory, StampPrep, StampSlot, TimestampWrite, TsDropNode,
 };
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
@@ -7270,6 +7270,11 @@ pub(crate) struct PlannedPart {
     why: (KeepReason, usize),
 }
 
+/// Whether a KICK has to wait for a fence, so that all of it goes to the backlog.
+fn waits_first(waits: &[Fence], inputs: &[Fence]) -> bool {
+    !waits.is_empty() || !inputs.is_empty()
+}
+
 pub(crate) struct KeepPlan {
     pub(crate) parts: KVVec<PlannedPart>,
     pub(crate) classic_cmds: Option<KVVec<DecodedCmd>>,
@@ -7277,14 +7282,29 @@ pub(crate) struct KeepPlan {
     newest: [Option<usize>; LANES],
     pub(crate) held: [bool; LANES],
     kept: usize,
+    /// Memory for the fences of the commands this kick publishes.
+    pub(crate) fences: KVVec<StampMemory>,
 }
 
 impl KeepPlan {
     pub(crate) fn new(held: [bool; LANES]) -> Self {
         Self {
             parts: KVVec::new(), classic_cmds: None, open: [None; LANES],
-            newest: [None; LANES], held, kept: 0,
+            newest: [None; LANES], held, kept: 0, fences: KVVec::new(),
         }
+    }
+    // Commands are published under the queue mutex, where reclaim could wait for an earlier
+    // fence of the same queue. Allocate during the unlocked scan, while a refusal still leaves
+    // the kick untouched. The fences are made later, in the order of publication. A queue has
+    // no more commands in flight than its stamp slots hold, so do not allocate for more.
+    #[inline(never)]
+    pub(crate) fn reserve_fences(&mut self, count: usize) -> Result {
+        let count = count.min((COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX) * fence::STAMP_RING_SIZE);
+        self.fences.reserve(count, GFP_KERNEL)?;
+        for _ in 0..count {
+            self.fences.push(StampMemory::new(GFP_KERNEL)?, GFP_KERNEL)?;
+        }
+        Ok(())
     }
     // Both Classic engines share a single part. Reserve large kicks during the unlocked
     // scan, before either a whole kick or a blocked suffix can be retained.
@@ -9084,9 +9104,10 @@ impl Queue {
         }
         let mut pool_claim = self.claim_g17p_submit();
         let mut plan = KeepPlan::new([true; LANES]);
+        let publishes = !waits_first(&waits, &inputs);
         let prepared = self.mem.charging(|| {
             self.prepare_kick_unlocked(
-                ddev, prod_bytes, scratch, &mut pool_claim, pkt_buf, &mut plan,
+                ddev, prod_bytes, scratch, &mut pool_claim, pkt_buf, &mut plan, publishes,
             )
         });
         let mut prepared_ts = match prepared {
@@ -12150,7 +12171,7 @@ impl Queue {
         let mut last_fence: Option<Fence> = None;
         let classic = self.spec.is_classic();
         if ring_prod.is_some()
-            && (!waits.is_empty() || !inputs.is_empty() || (classic && g.kept_any())) {
+            && (waits_first(&waits, &inputs) || (classic && g.kept_any())) {
             let cons = g.cons_bytes;
             let saved_renders = g.ring_renders;
             let saved_computes = g.ring_computes;
@@ -12813,11 +12834,11 @@ impl Queue {
                         slot.prepare_replay(f, is_compute, n.saturating_add(1), *w)
                     } else {
                         let prep = if is_compute {
-                            comp_slot.prepare_with_flags(true, GFP_NOWAIT)
+                            comp_slot.prepare_reserved(true, &mut plan.fences)
                         } else if self.spec.is_classic() {
                             classic_render.as_ref().and_then(|(st, _)| st.as_ref()).ok_or(ENODEV)?
-                                .stamp_slot.prepare_with_flags(false, GFP_NOWAIT)
-                        } else { rend_slot.prepare_with_flags(false, GFP_NOWAIT) };
+                                .stamp_slot.prepare_reserved(false, &mut plan.fences)
+                        } else { rend_slot.prepare_reserved(false, &mut plan.fences) };
                         match prep {
                             Ok(p) => p,
                             Err(e) => {
@@ -13899,11 +13920,12 @@ impl Queue {
         Ok(RenderSibling { graph, slot, claim: Some(claim), retained, replay_seen: 0 })
     }
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn prepare_kick_unlocked(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, prod_bytes: u32,
         scratch: &mut KickScratch,
         pool_claim: &mut [Option<G17pCompPoolClaim<'_>>; 2],
-        pkt_buf: &mut [u8], plan: &mut KeepPlan,
+        pkt_buf: &mut [u8], plan: &mut KeepPlan, publishes: bool,
     ) -> Result<KVec<(u32, KBox<TsDropNode>)>> {
         let (cons_start, ring_vmap_ptr) = {
             let g = self.inner.lock();
@@ -14064,6 +14086,7 @@ impl Queue {
         if !computes { pool_claim[0] = None; }
         if !renders { pool_claim[1] = None; }
         if classic { plan.reserve_classic(cmd_count)?; }
+        if publishes { plan.reserve_fences(cmd_count)?; }
         let min_room = cmd_count.max(1);
         for l in 0..LANES {
             let grow_cap = self.inner.lock().backlog[l].needs_grow(min_room);

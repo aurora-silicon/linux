@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::bindings;
-use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
+use kernel::dma_fence::{Fence, FenceContexts, FenceMemory, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
@@ -498,6 +498,9 @@ pub(crate) struct AuroraFenceData {
     pub(crate) is_compute: bool,
     source: [AtomicU64; 3],
 }
+
+/// Memory for the fence of one command.
+pub(crate) type StampMemory = FenceMemory<AuroraFenceData>;
 
 static AURORA_FENCE_OPS: AtomicPtr<bindings::dma_fence_ops> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -1215,8 +1218,25 @@ impl StampSlot {
         is_compute: bool,
         flags: kernel::alloc::Flags,
     ) -> Result<StampPrep> {
-        let fobj =
-            self.fence_ctx.new_fence_with_flags(0, AuroraFenceData::new(is_compute), flags)?;
+        self.prepare_in(is_compute, StampMemory::new(flags)?)
+    }
+
+    /// Prepares a stamp in memory from `reserve`. Callers hold the queue mutex, so once the
+    /// reserve is empty this allocates without reclaim and can fail.
+    #[inline(never)]
+    pub(crate) fn prepare_reserved(
+        &self,
+        is_compute: bool,
+        reserve: &mut KVVec<StampMemory>,
+    ) -> Result<StampPrep> {
+        match reserve.pop() {
+            Some(memory) => self.prepare_in(is_compute, memory),
+            None => self.prepare_with_flags(is_compute, GFP_NOWAIT),
+        }
+    }
+
+    fn prepare_in(&self, is_compute: bool, memory: StampMemory) -> Result<StampPrep> {
+        let fobj = self.fence_ctx.new_fence_in(0, AuroraFenceData::new(is_compute), memory)?;
         // SAFETY: `fobj` is a live, initialized fence.
         let ops = unsafe { (*fobj.raw()).ops };
         AURORA_FENCE_OPS.store(ops.cast_mut(), Ordering::Relaxed);

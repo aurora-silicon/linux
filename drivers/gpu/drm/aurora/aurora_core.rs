@@ -8860,6 +8860,29 @@ mod tests {
         let part = ok!(work.parts.first());
         eqs!(work.parts.len() => 1, (part.lane, part.cmds.len()) => (LANE_COMPUTE, 1));
     }
+    #[test]
+    fn test_kick_fences_reserved_unlocked() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let seqno = |f: &Fence| shim::fence_context_seqno(f.raw()).1;
+        let slot = stamp_slot!(9);
+        let mut plan = queue::KeepPlan::new([true, true]);
+        ok!(plan.reserve_fences(3));
+        eqs!(plan.fences.len() => 3);
+        // The backlog worker can publish on the same slot before the kick takes the queue mutex.
+        let (f, mut stamp) = ok!(slot.push(true));
+        let mut last = seqno(&f);
+        for left in [2usize, 1, 0] {
+            let mut prep = ok!(slot.prepare_reserved(true, &mut plan.fences));
+            eqs!(plan.fences.len() => left);
+            let (f, s) = ok!(slot.push_full(&mut prep, None, fence::FwTimes::None));
+            checks!(seqno(&f) > last);
+            (last, stamp) = (seqno(&f), s);
+        }
+        eqs!(slot.retire_hardirq(stamp, 1) => 4);
+        // Not one for each command of a ring full of small ones.
+        ok!(plan.reserve_fences(4096));
+        checks!(plan.fences.len() >= fence::STAMP_RING_SIZE, plan.fences.len() < 4096);
+    }
     #[inline(never)]
     fn mixed_kick_packet(buf: &mut [u8], render: bool) -> usize {
         if render {
