@@ -900,6 +900,37 @@ static void avd_av1_preamble_ref_scale_test(struct kunit *test)
 			0);
 }
 
+/* The most the decoder wrote for a tile row of this height */
+static const struct {
+	unsigned int sb_rows;
+	unsigned int bit_depth;
+	struct avd_av1_left_sizes used;
+} avd_av1_left_buf_cases[] = {
+	{ 1, 8, { .lf = 1296, .sr = 976, .rf = 2592 } },
+	{ 1, 10, { .lf = 1624, .sr = 1232, .rf = 3456 } },
+	{ 4, 8, { .lf = 4752, .sr = 3496, .rf = 9504 } },
+	{ 4, 10, { .lf = 5944, .sr = 4400, .rf = 12672 } },
+	{ 27, 10, { .lf = 39064, .sr = 28528, .rf = 82944 } },
+	{ 31, 10, { .lf = 44824, .sr = 32752, .rf = 95232 } },
+};
+
+static void avd_av1_left_buf_sizes_test(struct kunit *test)
+{
+	struct avd_av1_left_sizes sizes;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(avd_av1_left_buf_cases); i++) {
+		const struct avd_av1_left_sizes *used =
+			&avd_av1_left_buf_cases[i].used;
+
+		avd_av1_left_buf_sizes(avd_av1_left_buf_cases[i].sb_rows,
+				       avd_av1_left_buf_cases[i].bit_depth,
+				       &sizes);
+		KUNIT_EXPECT_GE_MSG(test, sizes.lf, used->lf, "case %u", i);
+		KUNIT_EXPECT_GE_MSG(test, sizes.sr, used->sr, "case %u", i);
+		KUNIT_EXPECT_GE_MSG(test, sizes.rf, used->rf, "case %u", i);
+	}
+}
+
 static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_tiles_valid_test),
 	KUNIT_CASE(avd_av1_tiles_count_test),
@@ -923,6 +954,7 @@ static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_ref_scale_valid_test),
 	KUNIT_CASE(avd_av1_preamble_ref_scale_test),
 	KUNIT_CASE(avd_av1_lf_update_test),
+	KUNIT_CASE(avd_av1_left_buf_sizes_test),
 	{}
 };
 

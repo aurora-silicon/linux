@@ -1916,12 +1916,36 @@ static int avd_av1_alloc_work_buf(struct avd_ctx *ctx, struct avd_buf *buf,
 	return avd_buf_alloc(ctx->dev, buf, size);
 }
 
+/*
+ * Sizes of the buffers that carry the left edge from one tile column to the
+ * next, for the tallest tile row in 64 pixel superblocks.
+ *
+ * The filters after deblocking run 8 rows behind it, so the last tile row
+ * covers 8 rows more than its superblocks. 16 leave room for the padding of
+ * the chroma rows as well. The restoration buffer holds three 10-bit samples
+ * in 32 bits.
+ */
+VISIBLE_IF_KUNIT void avd_av1_left_buf_sizes(unsigned int sb_rows,
+					     unsigned int bit_depth,
+					     struct avd_av1_left_sizes *sizes)
+{
+	unsigned int rows = sb_rows * 64 + 16;
+
+	sizes->lf = (sb_rows * 72 + 10) * 2 * bit_depth;
+	sizes->sr = DIV_ROUND_UP(rows * bit_depth * 108, 64);
+	sizes->rf = rows * (24 + 12);
+	if (bit_depth > 8)
+		sizes->rf = sizes->rf / 3 * 4;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_left_buf_sizes);
+
 static int avd_av1_alloc_work_bufs(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	struct avd_av1_ctx *av1_ctx = ctx->priv;
 	const struct v4l2_ctrl_av1_frame *frame = run->frame;
 	const struct v4l2_ctrl_av1_sequence *seq = run->seq;
 	const struct v4l2_av1_tile_info *tile_info = &frame->tile_info;
+	struct avd_av1_left_sizes left;
 	int ret, max_sb_col = 0, max_sb_row = 0, i, sb_cols1 = 0, sb_cols2 = 0,
 		 sb;
 	int sb_shift =
@@ -2003,30 +2027,17 @@ static int avd_av1_alloc_work_bufs(struct avd_ctx *ctx, struct avd_av1_run *run)
 		if (ret)
 			return ret;
 
-		/*
-		 * they all share the pattern of max_sb_row * something where
-		 * something is a block of luma and chroma aligned to
-		 * something. Depending on the height, the last
-		 * (or second last??) block has a different size from the
-		 * rest.
-		 *
-		 * I counted blocks as luma or chroma with padding until it
-		 * changes to the other
-		 */
-		ret = avd_av1_alloc_work_buf(ctx, &av1_ctx->bufs.lf_left,
-				    (max_sb_row * 72 + 1) * 2 * bit_depth);
+		avd_av1_left_buf_sizes(max_sb_row, bit_depth, &left);
+
+		ret = avd_av1_alloc_work_buf(ctx, &av1_ctx->bufs.lf_left, left.lf);
 		if (ret)
 			return ret;
 
-		ret = avd_av1_alloc_work_buf(ctx, &av1_ctx->bufs.sr_left,
-				    max_sb_row * bit_depth * (53 + 52));
+		ret = avd_av1_alloc_work_buf(ctx, &av1_ctx->bufs.sr_left, left.sr);
 		if (ret)
 			return ret;
 
-		ret = avd_av1_alloc_work_buf(
-			ctx, &av1_ctx->bufs.rf_left,
-			max_sb_row * bit_depth *
-				(192 + 96 + (bit_depth > 8 ? 12 : 0)));
+		ret = avd_av1_alloc_work_buf(ctx, &av1_ctx->bufs.rf_left, left.rf);
 		if (ret)
 			return ret;
 

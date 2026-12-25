@@ -275,6 +275,12 @@ struct avd_av1_cdfs {
 void avd_av1_set_default_cdfs(void *cdfs);
 void avd_av1_default_coeff_probs(u32 base_qindex, void *ptr);
 
+struct avd_av1_left_sizes {
+	unsigned int lf;
+	unsigned int sr;
+	unsigned int rf;
+};
+
 #ifdef __KERNEL__
 #if IS_ENABLED(CONFIG_KUNIT)
 struct v4l2_ctrl_av1_frame;
@@ -286,6 +292,8 @@ int avd_av1_get_dist(const struct v4l2_ctrl_av1_sequence *seq, int a, int b);
 u32 avd_av1_hdr_common(const struct v4l2_ctrl_av1_sequence *seq,
 		       const struct v4l2_ctrl_av1_frame *frame);
 u32 avd_av1_lf_update(const struct v4l2_av1_loop_filter *lf);
+void avd_av1_left_buf_sizes(unsigned int sb_rows, unsigned int bit_depth,
+			    struct avd_av1_left_sizes *sizes);
 #endif
 #endif
 
