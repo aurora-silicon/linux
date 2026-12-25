@@ -122,19 +122,13 @@ fn performance_source(regions: &[Range<u64>]) -> Result<(KVVec<u8>, u64)> {
     Ok((copy?, start))
 }
 
-/// Whether the boot loader selected this backend. Presence is enough to route probe;
-/// admission independently validates the property and the complete handoff.
-pub(super) fn has_handoff(dev: &device::Device, cfg: &Config) -> bool {
-    dev.of_node()
-        .is_some_and(|node| !matches!(node.get_opt_property::<u32>(cfg.handoff_property), Ok(None)))
-}
-
-/// Whether this backend owns `dev` under `cfg`: the handoff marker is present and, where `cfg`
-/// names `firmware_compat` values, the handoff also describes one of its layouts and
-/// `apple,firmware-compat` is one of those values. A compatible that another backend also
-/// serves (`needs_handoff_marker`) is probed only then.
+/// On a shared compatible, leave older handoffs to the backend that
+/// implements them. Admission still validates the complete segment layout.
 pub(crate) fn claims(dev: &device::Device, cfg: &Config) -> bool {
-    if !has_handoff(dev, cfg) {
+    let Some(version) = crate::fw_compat::classic_handoff_version(dev, cfg.handoff_property) else {
+        return false;
+    };
+    if !cfg.layouts.iter().any(|layout| layout.handoff_version == version) {
         return false;
     }
     if cfg.firmware_compat.is_empty() {
@@ -153,7 +147,8 @@ pub(crate) fn claims(dev: &device::Device, cfg: &Config) -> bool {
 /// The boot loader's handoff for the loaded firmware: its version, segment VAs and flags.
 fn handoff(dev: &device::Device, cfg: &Config) -> Result<(u32, KVec<u64>, KVec<u32>)> {
     let node = dev.of_node().ok_or(EINVAL)?;
-    let version: u32 = node.get_property(cfg.handoff_property)?;
+    let version = crate::fw_compat::classic_handoff_version(dev, cfg.handoff_property)
+        .ok_or(EINVAL)?;
     let vas: KVec<u64> = node.get_property(c_str!("apple,firmware-segment-vas"))?;
     let flags: KVec<u32> = node.get_property(c_str!("apple,firmware-segment-flags"))?;
     Ok((version, vas, flags))

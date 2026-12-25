@@ -232,6 +232,9 @@ pub(crate) trait Allocator {
     }
     /// Collect garbage for this allocator, up to the given object count. Optional.
     fn collect_garbage(&mut self, _count: usize) {}
+    /// Disable garbage stashing and release all stashed nodes immediately so
+    /// teardown breaks the `HeapAllocatorInner::garbage` self-reference cycle.
+    fn disable_garbage(&mut self) {}
 
     /// Allocate a new GpuStruct object. See [`GpuObject::new`].
     #[inline(never)]
@@ -1209,6 +1212,26 @@ impl Allocator for HeapAllocator {
             }
         }
     }
+
+    fn disable_garbage(&mut self) {
+        // Take stashed nodes out before dropping: each `mm::Node` holds an
+        // `Arc` back to `HeapAllocatorInner` and re-locks it in `Node::drop()`,
+        // so dropping inside `with_inner()` would deadlock while leaving nodes
+        // in `inner.garbage` forms a cycle that leaks the allocator and its
+        // UAT backing mappings.
+        let stashed = self.mm.with_inner(|inner| {
+            inner.total_garbage = 0;
+            inner.garbage.take()
+        });
+        drop(stashed);
+        self.garbage = None;
+    }
+}
+
+impl Drop for HeapAllocator {
+    fn drop(&mut self) {
+        self.disable_garbage();
+    }
 }
 
 impl Drop for HeapAllocatorInner {
@@ -1494,6 +1517,61 @@ mod tests {
             assert_eq!(a.dropped_objects, 1);
         });
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_disable_garbage_breaks_allocator_inner_cycle() -> Result {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use kernel::sync::Arc;
+
+        struct CycleInner {
+            dropped: Arc<AtomicBool>,
+            garbage: Option<KVec<mm::Node<CycleInner, ()>>>,
+            total_garbage: usize,
+        }
+
+        impl mm::AllocInner<()> for CycleInner {}
+
+        impl Drop for CycleInner {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let mut mm = mm::Allocator::new(
+            0,
+            0x1_0000,
+            CycleInner {
+                dropped: dropped.clone(),
+                garbage: Some(KVec::new()),
+                total_garbage: 0,
+            },
+        )?;
+
+        let node = mm.insert_node((), 0x4000)?;
+        let size = node.size() as usize;
+        let alloc = node.alloc_ref();
+        alloc.with(|a| {
+            if let Some(g) = a.garbage.as_mut() {
+                g.push(node, GFP_KERNEL).unwrap();
+                a.total_garbage += size;
+            }
+        });
+        drop(alloc);
+
+        // Taking `inner.garbage` outside the lock breaks the self-reference so
+        // dropping `mm` drops `CycleInner` immediately without deadlocking.
+        let stashed = mm.with_inner(|inner| {
+            inner.total_garbage = 0;
+            inner.garbage.take()
+        });
+        drop(stashed);
+        assert!(!dropped.load(Ordering::Acquire));
+
+        drop(mm);
+        assert!(dropped.load(Ordering::Acquire));
         Ok(())
     }
 }

@@ -34,6 +34,16 @@ impl<'a> KeybagCreateIntent<'a> {
     fn sending(&mut self) {
         self.sent = true;
     }
+
+    /// A completed create that the enclave answered with a non-zero status
+    /// created nothing, so the persisted intent must not block the next
+    /// attempt: without this, every later seal fails with EEXIST. Any other
+    /// failure (timeout, no answer) keeps the intent and stays fail-closed.
+    fn answered(&mut self, status: i8) {
+        if status != 0 {
+            self.sent = false;
+        }
+    }
 }
 
 impl Drop for KeybagCreateIntent<'_> {
@@ -42,7 +52,7 @@ impl Drop for KeybagCreateIntent<'_> {
             if let Err(e) = keybag::mark_refused(self.slot) {
                 dev_err_ratelimited!(
                     self.dev,
-                    "sks: cannot mark unsent keybag create retryable: {:?}\n",
+                    "sks: cannot mark unsent or refused keybag create retryable: {:?}\n",
                     e
                 );
             }
@@ -50,47 +60,112 @@ impl Drop for KeybagCreateIntent<'_> {
     }
 }
 
-impl SepData {
-    pub(crate) fn on_sks(&self, msg: Message) {
-        let r = crate::sks::decode_sks(&msg);
-        let mut probe = self.sks_probe.lock();
-        if probe.active {
-            if probe.captured.len() < SKS_MAX_CAPTURE {
-                let _ = probe.captured.push(msg, GFP_KERNEL);
-            }
-            drop(probe);
-            self.sks_wq.notify_all();
-        } else {
-            let matched = probe
-                .abandoned
-                .iter()
+enum SksRxAction {
+    Wake,
+    LateAnswer { abandoned: Abandoned, lifted: bool },
+    Ignored,
+}
+
+impl SksProbe {
+    fn take_abandoned(&mut self, selector: u8, seq: u8) -> Option<Abandoned> {
+        self.abandoned.iter_mut().find_map(|slot| {
+            let a = (*slot)?;
+            (a.selector == selector && a.seq == seq)
+                .then(|| slot.take())
                 .flatten()
-                .find(|a| a.selector == r.selector && a.seq == r.seq)
-                .copied();
-            drop(probe);
-            if let Some(a) = matched {
-                let _ = self.sks_zero_buffers();
-                self.sks_wedged.store(0, Relaxed);
-                dev_warn_ratelimited!(
-                    self.dev,
-                    "sks: late answer to {} after {} ms; wedge lifted\n",
-                    a.label,
-                    a.waited_ms
-                );
-            }
-        }
+        })
     }
 
-    fn sks_note_abandoned(&self, selector: u8, seq: u8, label: &'static CStr, waited_ms: u64) {
-        let mut probe = self.sks_probe.lock();
-        let slot = probe.abandoned_next;
-        probe.abandoned[slot] = Some(Abandoned {
-            selector,
-            seq,
+    fn handle_rx(
+        &mut self,
+        msg: Message,
+        wedged: &Atomic<u32>,
+        zero_buffers: impl FnOnce(),
+    ) -> SksRxAction {
+        if self.active {
+            if self.captured.len() < SKS_MAX_CAPTURE {
+                let _ = self.captured.push(msg, GFP_KERNEL);
+            }
+            return SksRxAction::Wake;
+        }
+
+        let r = crate::sks::decode_sks(&msg);
+        let Some(abandoned) = self.take_abandoned(r.selector, r.seq) else {
+            return SksRxAction::Ignored;
+        };
+
+        let lifted = if wedged.load(Acquire) != 0 {
+            zero_buffers();
+            wedged.store(0, Release);
+            true
+        } else {
+            false
+        };
+        SksRxAction::LateAnswer { abandoned, lifted }
+    }
+
+    fn disarm_or_abandon(
+        &mut self,
+        examined: usize,
+        sent: &SksReply,
+        label: &'static CStr,
+        waited_ms: u64,
+        condemn: bool,
+        wedged: &Atomic<u32>,
+    ) -> Option<Message> {
+        self.active = false;
+        let leftover = core::mem::take(&mut self.captured);
+        if let Some(m) = leftover.iter().skip(examined).copied().find(|m| {
+            let d = crate::sks::decode_sks(m);
+            d.seq == sent.seq && d.selector == sent.selector
+        }) {
+            return Some(m);
+        }
+
+        let slot = self.abandoned_next;
+        self.abandoned[slot] = Some(Abandoned {
+            selector: sent.selector,
+            seq: sent.seq,
             label,
             waited_ms,
         });
-        probe.abandoned_next = (slot + 1) % SKS_MAX_ABANDONED;
+        self.abandoned_next = (slot + 1) % SKS_MAX_ABANDONED;
+        if condemn {
+            wedged.store(1, Release);
+        }
+        None
+    }
+}
+
+impl SepData {
+    pub(crate) fn on_sks(&self, msg: Message) {
+        let action = {
+            let mut probe = self.sks_probe.lock();
+            probe.handle_rx(msg, &self.sks_wedged, || {
+                let _ = self.sks_zero_buffers();
+            })
+        };
+        match action {
+            SksRxAction::Wake => self.sks_wq.notify_all(),
+            SksRxAction::LateAnswer { abandoned, lifted } => {
+                if lifted {
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "sks: late answer to {} after {} ms; wedge lifted\n",
+                        abandoned.label,
+                        abandoned.waited_ms
+                    );
+                } else {
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "sks: late answer to {} after {} ms\n",
+                        abandoned.label,
+                        abandoned.waited_ms
+                    );
+                }
+            }
+            SksRxAction::Ignored => {}
+        }
     }
 
     fn sks_read_buffer(&self, inbound: bool, len: usize) -> Result<KVec<u8>> {
@@ -163,7 +238,7 @@ impl SepData {
             return None;
         }
 
-        if self.sks_wedged.load(Relaxed) != 0 {
+        if self.sks_wedged.load(Acquire) != 0 {
             return None;
         }
 
@@ -227,28 +302,32 @@ impl SepData {
             }
         };
 
-        let leftover = self.sks_disarm();
-        let correlating = match correlating {
-            Some(m) => Some(m),
-            None => leftover.iter().skip(examined).copied().find(|m| {
-                let d = crate::sks::decode_sks(m);
-                d.seq == sent.seq && d.selector == sent.selector
-            }),
-        };
-
-        let Some(raw) = correlating else {
+        let raw = if let Some(m) = correlating {
+            self.sks_disarm();
+            m
+        } else {
             let waited_ms = crate::shim::boottime_ns().saturating_sub(started_ns) / 1_000_000;
-            self.sks_note_abandoned(sent.selector, sent.seq, label, waited_ms);
-            if condemn {
-                self.sks_wedged.store(1, Relaxed);
-            }
-            dev_err_ratelimited!(
-                self.dev,
-                "sks: {} got no reply after {} ms\n",
-                label,
-                waited_ms
-            );
-            return None;
+            let found = {
+                let mut probe = self.sks_probe.lock();
+                probe.disarm_or_abandon(
+                    examined,
+                    &sent,
+                    label,
+                    waited_ms,
+                    condemn,
+                    &self.sks_wedged,
+                )
+            };
+            let Some(m) = found else {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sks: {} got no reply after {} ms\n",
+                    label,
+                    waited_ms
+                );
+                return None;
+            };
+            m
         };
 
         let reply = crate::sks::decode_sks(&raw);
@@ -600,33 +679,11 @@ impl SepData {
 
     fn sks_req_create_identity_keybag(
         &self,
+        form: &profile::KeybagCreate,
         secret: &[u8],
         uuid: &[u8; crate::sks::SKS_IDENTITY_UUID_LEN],
-        proof: keybag::NoStoredKeyBag,
     ) -> Result<SksRequest> {
-        if proof.slot() != keybag::Slot::Identity {
-            return Err(EINVAL);
-        }
-        // The 13.5 and variant-5 key stores encode the identity bag
-        // differently; the profile carries the field values (see
-        // profile::KeybagCreate). On 13.5 the request is: secret, an empty
-        // second blob and the 16-byte identity UUID, nothing after it, decoded
-        // as an exact-length message.
-        let enc = &self.profile.keybag_create;
-        let mut body = image::Body::new();
-        body.put_u32(enc.variant)?;
-        body.put_u64(crate::sks::SKS_CLIENT_ID)?;
-        body.put_u32(enc.bag_type)?;
-        body.put_i32(enc.arg)?;
-        body.put_blob(secret)?;
-        body.put_blob(&[])?;
-        body.put_blob(uuid)?;
-        if self.profile.key_store == profile::KeyStore::Variant5 {
-            body.put_blob(&[])?;
-            body.put_u64(0)?;
-            body.put_u64(0)?;
-            body.put_blob(&[])?;
-        }
+        let body = form.body(secret, uuid)?;
         let img = image::build_request(self.sks_ipc_version(), self.sks_timestamp_us(), &body)?;
         let len = self.sks_image_len(&img)?;
         let msg = crate::sks::encode_sks_create(self.sks_next_seq(), len).ok_or(EINVAL)?;
@@ -635,23 +692,6 @@ impl SepData {
             msg,
             img,
         })
-    }
-
-    // A completed CREATE_KEYBAG that the enclave answered with a non-zero
-    // status created nothing, so the persisted intent must not block the next
-    // attempt: without this, every later seal fails with EEXIST. Any other
-    // failure (timeout, no answer) keeps the intent and stays fail-closed.
-    fn sks_mark_create_refused(&self, slot: keybag::Slot, status: i8) {
-        if status == 0 {
-            return;
-        }
-        if let Err(e) = keybag::mark_refused(slot) {
-            dev_err_ratelimited!(
-                self.dev,
-                "sks: cannot mark refused keybag create retryable: {:?}\n",
-                e
-            );
-        }
     }
 
     /// The no-bag proof for an unfinished create, if Linux's list shows it
@@ -676,6 +716,57 @@ impl SepData {
             "sks: an earlier CREATE_KEYBAG never completed and left no record; creating the identity keybag again\n"
         );
         Some(proof)
+    }
+
+    /// Sends one identity `CREATE_KEYBAG` (see [`crate::identity_create`]).
+    fn sks_send_identity_create(
+        &self,
+        form: &profile::KeybagCreate,
+        secret: &[u8],
+        uuid: &[u8; crate::sks::SKS_IDENTITY_UUID_LEN],
+        intent: &mut KeybagCreateIntent<'_>,
+    ) -> Option<crate::identity_create::Answer> {
+        let request = match self.sks_req_create_identity_keybag(form, secret, uuid) {
+            Ok(request) => request,
+            Err(e) => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sks: cannot build identity keybag request: {:?}\n",
+                    e
+                );
+                return None;
+            }
+        };
+        if *form != self.profile.keybag_create {
+            dev_notice_ratelimited!(
+                self.dev,
+                "sks: the enclave will not keep an identity keybag; creating one Linux stores\n"
+            );
+        }
+        let touches = self.xart_touches.load(Relaxed);
+        intent.sending();
+        // The setup window's host writes and flushes land inside this
+        // exchange, so it gets the 13.5 key store's longer wait.
+        let exchanged = self.sks_exchange_patient(
+            request.name,
+            request.msg,
+            &request.img,
+            SKS_TIMEOUT_13_MS,
+            true,
+            false,
+        );
+        let Some(out) = exchanged else {
+            dev_err_ratelimited!(
+                self.dev,
+                "sks: CREATE_KEYBAG exchange did not complete (buffers unregistered, wedged, or OOL write failed)\n"
+            );
+            return None;
+        };
+        intent.answered(out.reply.status);
+        Some(crate::identity_create::Answer {
+            xart_touched: self.xart_touches.load(Relaxed) != touches,
+            out,
+        })
     }
 
     pub(crate) fn sks_provision_identity_keybag(&self) -> bool {
@@ -723,36 +814,14 @@ impl SepData {
         uuid[6] = (uuid[6] & 0x0f) | 0x40;
         uuid[8] = (uuid[8] & 0x3f) | 0x80;
 
-        let request = match self.sks_req_create_identity_keybag(&secret, &uuid, proof) {
-            Ok(request) => request,
-            Err(e) => {
-                dev_err_ratelimited!(
-                    self.dev,
-                    "sks: cannot build identity keybag request: {:?}\n",
-                    e
-                );
-                return false;
-            }
-        };
-        intent.sending();
-        // The window's host writes and flushes land inside this exchange, so
-        // it gets the 13.5 key store's longer wait. Hold the setup window
-        // across CREATE_KEYBAG and COPY_KEYBAG, and arm first activation only
-        // once the new identity keybag is persisted.
+        // Hold the setup window across CREATE_KEYBAG and COPY_KEYBAG, and arm
+        // first activation only once the new identity keybag is persisted.
         let mut setup_window = crate::xart_guard::KeybagSetupWindow::open();
-        let exchanged = self.sks_exchange_patient(
-            request.name,
-            request.msg,
-            &request.img,
-            SKS_TIMEOUT_13_MS,
-            true,
-            false,
-        );
-        let Some(out) = exchanged else {
-            dev_err_ratelimited!(
-                self.dev,
-                "sks: CREATE_KEYBAG exchange did not complete (buffers unregistered, wedged, or OOL write failed)\n"
-            );
+        let first = &self.profile.keybag_create;
+        let created = crate::identity_create::create(proof, first, |form| {
+            self.sks_send_identity_create(form, &secret, &uuid, &mut intent)
+        });
+        let Some((form, out)) = created else {
             return false;
         };
         let Some(body) = self.sks_report_response(crate::sks::SKS_CREATE_NAME, &out) else {
@@ -763,67 +832,42 @@ impl SepData {
                 out.response.len(),
                 out.reply.response_size
             );
-            self.sks_mark_create_refused(slot, out.reply.status);
             return false;
         };
-        // 13.5 replies with the struct version and the handle alone; the
-        // variant-5 reply adds a blob.
-        let reply_min = match self.profile.key_store {
-            profile::KeyStore::Sepos13 { .. } => 8,
-            profile::KeyStore::Variant5 => 12,
-        };
-        if out.reply.status != 0 || body.len() < reply_min {
+        if out.reply.status != 0 {
             dev_err_ratelimited!(
                 self.dev,
                 "sks: CREATE_KEYBAG failed: mailbox {}, body {} bytes\n",
                 out.reply.status,
                 body.len()
             );
-            self.sks_mark_create_refused(slot, out.reply.status);
             return false;
         }
-        let variant = u32::from_le_bytes(body[0..4].try_into().unwrap());
-        let raw_handle = i32::from_le_bytes(body[4..8].try_into().unwrap());
-        let end = match self.profile.key_store {
-            profile::KeyStore::Sepos13 { .. } => 8,
-            profile::KeyStore::Variant5 => {
-                let Some((_fv_data, end)) = image::read_blob(body, 8) else {
-                    dev_err_ratelimited!(
-                        self.dev,
-                        "sks: CREATE_KEYBAG reply has no fv_data blob at offset 8 (body {} bytes)\n",
-                        body.len()
-                    );
-                    return false;
-                };
-                end
-            }
-        };
-        if variant != self.profile.keybag_create.variant || raw_handle < 0 || end != body.len()
-        {
+        let Some(handle) = form.handle_from(body) else {
             dev_err_ratelimited!(
                 self.dev,
-                "sks: invalid CREATE_KEYBAG reply: variant {}, handle {}\n",
-                variant,
-                raw_handle
+                "sks: invalid CREATE_KEYBAG reply to variant {}: body {} bytes, first words {:?} {:?}\n",
+                form.variant,
+                body.len(),
+                image::operation_status(body),
+                body.get(4..).and_then(image::operation_status)
             );
             return false;
-        }
-        let handle = crate::sks::KeyBagHandle::from_create_reply(raw_handle);
+        };
         if let Some(window) = setup_window.as_mut() {
             window.enter_copy_phase();
         }
-        // An identity create reads no UUID back: 13.5 names the identity by the
-        // UUID it was created with, and saving the identity is
-        // just the copy below, then the unload.
-        let bag_uuid = match self.profile.key_store {
-            profile::KeyStore::Sepos13 { .. } => None,
-            profile::KeyStore::Variant5 => {
-                let Some(bag_uuid) = self.sks_read_uuid(handle) else {
-                    dev_err_ratelimited!(self.dev, "sks: could not read the new keybag's UUID back\n");
-                    return false;
-                };
-                Some(bag_uuid)
-            }
+        // A bag the enclave keeps is named by the UUID it was created with, so
+        // none is read back: saving the identity is just the copy below, then
+        // the unload. One the host stores is loaded from its wrapped copy.
+        let bag_uuid = if form.kept_by_enclave() {
+            None
+        } else {
+            let Some(bag_uuid) = self.sks_read_uuid(handle) else {
+                dev_err_ratelimited!(self.dev, "sks: could not read the new keybag's UUID back\n");
+                return false;
+            };
+            Some(bag_uuid)
         };
         let Some(out) = self.sks_send(self.sks_req_copy_keybag(handle)) else {
             dev_err_ratelimited!(self.dev, "sks: COPY_KEYBAG of the new identity keybag got no reply\n");
@@ -1242,10 +1286,10 @@ impl SepData {
         probe.active = true;
     }
 
-    fn sks_disarm(&self) -> KVec<Message> {
+    fn sks_disarm(&self) {
         let mut probe = self.sks_probe.lock();
         probe.active = false;
-        core::mem::take(&mut probe.captured)
+        probe.captured.clear();
     }
 
     fn sks_wait(&self, ms: time::Msecs, until: usize) {
@@ -1649,5 +1693,155 @@ pub(crate) fn decode_sks(msg: &Message) -> SksReply {
         seq: b[2],
         status: b[3] as i8,
         response_size: u16::from_le_bytes([b[6], b[7]]),
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_sks)]
+mod tests {
+    use super::*;
+
+    fn reply_msg(selector: u8, seq: Sequence) -> Message {
+        encode_sks_raw(selector | SKS_REPLY_BIT, seq.value(), 0)
+    }
+
+    #[test]
+    fn disarm_finds_late_reply_without_wedging() {
+        let mut probe = SksProbe::new();
+        let wedged = Atomic::new(0u32);
+        let seq = Sequence::from_counter(3);
+        let sent = decode_sks(&encode_sks_raw(OP_SKS_LOAD_KEYBAG, seq.value(), 0));
+        let other = reply_msg(OP_SKS_CREATE_KEYBAG, Sequence::from_counter(2));
+        let matching = reply_msg(OP_SKS_LOAD_KEYBAG, seq);
+
+        probe.active = true;
+        let mut zeroed = 0u32;
+        assert!(matches!(
+            probe.handle_rx(other, &wedged, || zeroed += 1),
+            SksRxAction::Wake
+        ));
+        assert!(matches!(
+            probe.handle_rx(matching, &wedged, || zeroed += 1),
+            SksRxAction::Wake
+        ));
+
+        let found = probe.disarm_or_abandon(1, &sent, c"LOAD_KEYBAG", 2000, true, &wedged);
+        assert!(found.is_some());
+        assert_eq!(found.unwrap().msg0, matching.msg0);
+        assert!(!probe.active);
+        assert_eq!(wedged.load(Acquire), 0);
+        assert_eq!(zeroed, 0);
+        assert!(probe.abandoned.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn abandoned_slot_is_consumed_once_and_does_not_alias_after_wrap() {
+        let mut probe = SksProbe::new();
+        let wedged = Atomic::new(0u32);
+        let seq0 = Sequence::from_counter(0);
+        let seq32 = Sequence::from_counter(32);
+        assert_eq!(seq0.value(), seq32.value());
+
+        let sent = decode_sks(&encode_sks_raw(OP_SKS_LOAD_KEYBAG, seq0.value(), 0));
+        probe.active = true;
+        assert!(probe
+            .disarm_or_abandon(0, &sent, c"LOAD_KEYBAG", 6000, true, &wedged)
+            .is_none());
+        assert!(!probe.active);
+        assert_eq!(wedged.load(Acquire), 1);
+
+        // First matching late reply removes the abandoned entry, zeroes OOL
+        // buffers while wedged, and lifts the wedge.
+        let mut zeroed = 0u32;
+        let action = probe.handle_rx(reply_msg(OP_SKS_LOAD_KEYBAG, seq0), &wedged, || {
+            assert_eq!(wedged.load(Acquire), 1);
+            zeroed += 1;
+        });
+        assert!(matches!(
+            action,
+            SksRxAction::LateAnswer { lifted: true, .. }
+        ));
+        assert_eq!(zeroed, 1);
+        assert_eq!(wedged.load(Acquire), 0);
+        assert!(probe.abandoned.iter().all(Option::is_none));
+
+        // 32 exchanges later, a message reusing the wrapped sequence while the
+        // probe is inactive must not match the consumed slot or zero live OOL.
+        let again = probe.handle_rx(reply_msg(OP_SKS_LOAD_KEYBAG, seq32), &wedged, || {
+            zeroed += 1;
+        });
+        assert!(matches!(again, SksRxAction::Ignored));
+        assert_eq!(zeroed, 1);
+    }
+
+    #[test]
+    fn non_condemned_late_answer_consumes_slot_without_zeroing() {
+        let mut probe = SksProbe::new();
+        let wedged = Atomic::new(0u32);
+        let seq = Sequence::from_counter(7);
+        let sent = decode_sks(&encode_sks_raw(OP_SKS_UNLOAD_KEYBAG, seq.value(), 0));
+
+        probe.active = true;
+        assert!(probe
+            .disarm_or_abandon(0, &sent, c"UNLOAD_KEYBAG", 1000, false, &wedged)
+            .is_none());
+        assert_eq!(wedged.load(Acquire), 0);
+
+        let mut zeroed = 0u32;
+        let action = probe.handle_rx(reply_msg(OP_SKS_UNLOAD_KEYBAG, seq), &wedged, || {
+            zeroed += 1;
+        });
+        assert!(matches!(
+            action,
+            SksRxAction::LateAnswer { lifted: false, .. }
+        ));
+        assert_eq!(zeroed, 0);
+        assert!(probe.abandoned.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn probe_to_ool_lock_order_is_clean() -> Result<()> {
+        #[pin_data]
+        struct Harness {
+            #[pin]
+            probe: Mutex<SksProbe>,
+            #[pin]
+            ool: Mutex<[u8; 16]>,
+            wedged: Atomic<u32>,
+        }
+
+        let h = KBox::pin_init(
+            try_pin_init!(Harness {
+                probe <- new_mutex!(SksProbe::new()),
+                ool <- new_mutex!([0x5a; 16]),
+                wedged: Atomic::new(0),
+            }),
+            GFP_KERNEL,
+        )?;
+
+        let seq = Sequence::from_counter(11);
+        let sent = decode_sks(&encode_sks_raw(OP_SKS_LOAD_KEYBAG, seq.value(), 0));
+        {
+            let mut probe = h.probe.lock();
+            probe.active = true;
+            assert!(probe
+                .disarm_or_abandon(0, &sent, c"LOAD_KEYBAG", 2000, true, &h.wedged)
+                .is_none());
+        }
+        assert_eq!(h.wedged.load(Acquire), 1);
+
+        {
+            let mut probe = h.probe.lock();
+            let action = probe.handle_rx(reply_msg(OP_SKS_LOAD_KEYBAG, seq), &h.wedged, || {
+                h.ool.lock().fill(0);
+            });
+            assert!(matches!(
+                action,
+                SksRxAction::LateAnswer { lifted: true, .. }
+            ));
+        }
+        assert_eq!(h.wedged.load(Acquire), 0);
+        assert_eq!(*h.ool.lock(), [0u8; 16]);
+        Ok(())
     }
 }

@@ -210,6 +210,13 @@ extern "C" {
     fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
 }
 
+/// Reports an idle/busy edge of the GPU to the PMP memory-floor governor
+/// (`apple,cpu-memory-floor`), a no-op on a machine without one.
+fn pmp_floor_gpu_activity(busy: bool) {
+    // SAFETY: Callable in any context but NMI; takes no GPU state.
+    unsafe { kernel::bindings::apple_pmp_floor_gpu_activity(busy) };
+}
+
 /// The DT-selected CLPC's low-power GPU cap (`apple,clpc`), when the GPU node names one and it
 /// offers the cap (`apple,low-power-gpu-cap` with a Low Power mode ceiling). The runtime reports
 /// when work is in flight, which is when the cap may step down, and holds the firmware's
@@ -674,7 +681,7 @@ pub(crate) fn start<'a>(
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
     let layout = family_layout(cfg)?;
-    if sgx.size() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
+    if sgx.size().into_raw() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
     let asc = AscControl::new(pdev.resource_by_name(c"asc").ok_or(EINVAL)?.start(),
                               sgx.start() + layout.fender_state as u64)?;
     let control = asc.read(ASC_CPU_CONTROL);
@@ -698,7 +705,7 @@ pub(crate) fn start<'a>(
     let copy_bytes: u32 = dev.fwnode().ok_or(ENODEV)?
         .property_read(c"apple,coredump-copy-buffer").required_by(dev)?;
     let board = gpu::BoardV27_2 {
-        sgx: sgx.start(), sgx_size: sgx.size(), copy_bytes, chip, layout,
+        sgx: sgx.start(), sgx_size: sgx.size().into_raw(), copy_bytes, chip, layout,
         id_unk18: resources.id_unk18(),
         id_clusters: resources.id_clusters(),
     };
@@ -1064,6 +1071,7 @@ impl State {
         if !self.gpu_busy_held {
             pmgr_gpu_busy_get()?;
             self.gpu_busy_held = true;
+            pmp_floor_gpu_activity(true);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(true);
             }
@@ -1075,6 +1083,7 @@ impl State {
         if !self.running() && self.gpu_busy_held {
             pmgr_gpu_busy_put();
             self.gpu_busy_held = false;
+            pmp_floor_gpu_activity(false);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(false);
             }
@@ -1307,6 +1316,8 @@ impl Runtime {
             if let Some(status) = f.packet.vm.status() { status.record(error); }
             f.packet.finish(Err(error));
         }
+        // That work never retires, so it must not hold the memory floor either.
+        pmp_floor_gpu_activity(false);
     }
 
     /// Advances the cursors of retired slots that were waiting for the firmware's record.
@@ -1327,9 +1338,16 @@ impl Runtime {
     }
 
     /// Finds unlinked slots without moving any publication cursor.
+    ///
+    /// The last free slots are taken only once every other slot has settled
+    /// (`g14_v27_2_abi::pool_admission`): otherwise the firmware's retirement scans can all run
+    /// before the other cursors advance, every slot stays linked, and with nothing left to
+    /// publish no scan ever unlinks them again.
     fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {
         let mut slots = [0; 2];
         let mut found = 0;
+        // Free slots seen: one more than needed is enough to know these are not the last.
+        let mut free = 0;
         for k in 0..POOL_SLOTS {
             let slot = (state.next_slot + k) % POOL_SLOTS;
             if (state.busy | state.unacked) & (1 << slot) != 0 { continue; }
@@ -1342,12 +1360,45 @@ impl Runtime {
                 state.skipped += 1;
                 continue;
             }
-            slots[found] = slot;
-            found += 1;
-            if found == count {
+            if found < count {
+                slots[found] = slot;
+                found += 1;
+            }
+            free += 1;
+            if free > count {
+                break;
+            }
+        }
+        let unsettled = (state.busy | state.unacked) != 0;
+        match g14_v27_2_abi::pool_admission(free, count, unsettled) {
+            g14_v27_2_abi::PoolAdmission::Take => {
                 state.waiting_unlink = None;
                 return Ok(Some(slots));
             }
+            g14_v27_2_abi::PoolAdmission::Settle if state.busy != 0 => {
+                // Running work retires and notifies; its own command timeout bounds it.
+                state.waiting_unlink = None;
+                self.notify.retry();
+                return Ok(None);
+            }
+            g14_v27_2_abi::PoolAdmission::Settle => {
+                // Only records are missing: they come with the firmware's post-processing.
+                // Kick as for an unlink wait, and if the records never come, take the slots
+                // anyway rather than fail the device.
+                match FirmwareWait::kick_due(&mut state.waiting_unlink) {
+                    Ok(_) => {
+                        self.notify.retry();
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        dev_warn!(self.dev, "GPU: command pool records late (unacked={:#x}); using the last free slots\n",
+                                  state.unacked);
+                        state.waiting_unlink = None;
+                        return Ok(Some(slots));
+                    }
+                }
+            }
+            g14_v27_2_abi::PoolAdmission::Unlink => {}
         }
         if FirmwareWait::kick_due(&mut state.waiting_unlink)? {
             state.peer.as_mut().send_message(EP_DOORBELL, gpu::COMPUTE_KICK)?;
@@ -2070,7 +2121,7 @@ impl Runtime {
                 if rounds > 0 { return Err(EPROTO); }
                 return Ok(false);
             }
-            let now = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+            let now = <Monotonic as kernel::time::ClockId>::ktime_get() as u64;
             if !recovery_logic::admit(now, &mut state.recovery_window, &mut state.recovery_count) {
                 dev_err!(self.dev, "GPU: {} recoveries in {} s; not answering more\n",
                          recovery_logic::WINDOW_LIMIT, recovery_logic::WINDOW_NS / 1_000_000_000);

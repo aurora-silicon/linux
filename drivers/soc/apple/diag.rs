@@ -54,14 +54,14 @@ extern "C" {
     fn sep_diag_set_xart_guard(level: c_uint, list_loaded: bool, matching: c_int);
     fn sep_diag_xart_guard_refused(matching: c_int);
     fn sep_diag_set_trusted(state: c_int, status: c_int);
-    #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+    #[cfg(all(CONFIG_APPLE_SEP_KUNIT_TEST, CONFIG_KUNIT = "y"))]
     fn sep_diag_set_trusted_atomic(
         word: *mut kernel::bindings::atomic_t,
         state: c_int,
         status: c_int,
     );
     fn sep_diag_clear_trusted_refusal();
-    #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+    #[cfg(all(CONFIG_APPLE_SEP_KUNIT_TEST, CONFIG_KUNIT = "y"))]
     fn sep_diag_clear_trusted_refusal_atomic(word: *mut kernel::bindings::atomic_t);
     fn sep_diag_bringup_ended();
     fn sep_diag_set_endpoint(id: u8, name: u32);
@@ -111,7 +111,9 @@ pub(crate) enum Restore {
     Empty = 2,
     /// It lists some, but the restore could not be proven.
     Unproven = 3,
-    /// The enclave refused the stored enrolment; it has to be enrolled again.
+    /// The enclave refused the stored enrolment. With an explicit OS
+    /// identity or a Stage 2 handoff this is usually an identity lane
+    /// mismatch (see `sbio::refused_enrolment_advice`), not a lost enrolment.
     Refused = 4,
 }
 
@@ -345,12 +347,12 @@ pub(crate) fn clear_trusted_refusal() {
 }
 
 /// Refusals counted since the last reset, for the tests.
-#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[cfg(all(CONFIG_APPLE_SEP_KUNIT_TEST, CONFIG_KUNIT = "y"))]
 pub(crate) fn xart_guard_refusals_for_test() -> u32 {
     REFUSALS.load(Relaxed)
 }
 
-#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[cfg(all(CONFIG_APPLE_SEP_KUNIT_TEST, CONFIG_KUNIT = "y"))]
 pub(crate) fn set_trusted_for_test(word: &Atomic<i32>, state: Trusted) {
     kernel::static_assert!(size_of::<Atomic<i32>>() == size_of::<kernel::bindings::atomic_t>());
     kernel::static_assert!(align_of::<Atomic<i32>>() == align_of::<kernel::bindings::atomic_t>());
@@ -360,7 +362,7 @@ pub(crate) fn set_trusted_for_test(word: &Atomic<i32>, state: Trusted) {
     unsafe { sep_diag_set_trusted_atomic(word.as_ptr().cast(), state, status) };
 }
 
-#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[cfg(all(CONFIG_APPLE_SEP_KUNIT_TEST, CONFIG_KUNIT = "y"))]
 pub(crate) fn clear_trusted_refusal_for_test(word: &Atomic<i32>) {
     kernel::static_assert!(size_of::<Atomic<i32>>() == size_of::<kernel::bindings::atomic_t>());
     kernel::static_assert!(align_of::<Atomic<i32>>() == align_of::<kernel::bindings::atomic_t>());

@@ -116,6 +116,13 @@ properties:
       state at this temperature. Taken from the machine's ADT. Must be above
       apple,soc-die-passive-millicelsius. The trip reports the event without
       shutting the machine down.
+  apple,pmp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the Apple PMP node supplying SoC/GPU hotspot telemetry for
+      active fan cooling on platforms where SMC GPU sensors report placeholder
+      values while Linux drives the GPU.
+
   apple,fan-guard-keys:
     $ref: /schemas/types.yaml#/definitions/string-array
     minItems: 1
@@ -262,7 +269,8 @@ patternProperties:
           The SMC firmware of this machine accepts a manual speed for this
           fan from the host and returns it to firmware control when asked,
           so the fan's target speed can be set from the OS. Requires
-          apple,fan-target and apple,fan-mode. Without it the fan is only
+          apple,fan-target and apple,fan-mode, and for a speed set by
+          userspace also apple,fan-guard-keys. Without it the fan is only
           monitored, and driven by the thermal framework where the SMC
           node is a cooling device.
 

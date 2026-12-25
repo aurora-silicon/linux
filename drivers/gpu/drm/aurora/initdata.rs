@@ -1096,8 +1096,8 @@ fn populate_m5_hwdata(
         put_u32(hw, m5_hw_reloc_for(0x25b4 + i * 4, insert), u32::MAX);
     }
 
-    let rows = opp.m5_rows.map(|r| r.states);
-    let aux_rows = opp.m5_rows.and_then(|r| r.aux);
+    let rows = opp.m5_rows.as_deref().map(|r| &r.states);
+    let aux_rows = opp.m5_rows.as_deref().and_then(|r| r.aux.as_ref());
     let has_aux = aux_rows.is_some() || opp.aux_count >= 2;
     let n_states: u32 = if board.perf_states.is_some() {
         board.perf_state_count
@@ -2218,8 +2218,8 @@ pub(crate) fn populate_classic_bundle(
     wr!(bundle;
         q rt + 0x1c0 => pva + 0x00040, q rt + 0x1c8 => pva + 0x05000,
         q rt + 0x1d0 => pva + 0x00180, q rt + 0x1d8 => pva + 0x4c000,
-        q rt + 0x1e0 => pva + 0x000c0, q rt + 0x1e8 => pva + 0x0a000,
-        q rt + 0x1f0 => pva + 0x00100, q rt + 0x1f8 => pva + 0xf4000,
+        q rt + 0x1e0 => pva + 0x00100, q rt + 0x1e8 => pva + 0xf4000,
+        q rt + 0x1f0 => pva + 0x000c0, q rt + 0x1f8 => pva + 0x0a000,
         q rt + 0x200 => pva + 0x78000,
     );
 

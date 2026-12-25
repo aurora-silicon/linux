@@ -11,8 +11,6 @@
 
 / {
 	aliases {
-		mtp = &mtp;
-		keyboard = &keyboard;
 		sio = &sio;
 	};
 
@@ -290,123 +288,9 @@
 			apple,gpu-busy-permille = <160 500 800>;
 		};
 	};
-
-	smc_mbox: mailbox@38c608000 {
-		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
-		reg = <3 0x8c608000 0 0x4000>;
-		interrupts = <AIC_IRQ 633 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 634 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 635 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 636 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "send-not-empty", "recv-empty", "recv-not-empty";
-		#mbox-cells = <0>;
-	};
-
-	smc: smc@38c600000 {
-		compatible = "apple,t8142-smc", "apple,t8103-smc";
-		reg = <3 0x8c600000 0 0x4000>, <3 0x8de00000 0 0x120000>;
-		reg-names = "smc", "sram";
-		mboxes = <&smc_mbox>;
-		/*
-		 * Told of a deep sleep after the other coprocessors stopped: ANS
-		 * fails its IDLE handshake when the SMC hears first.
-		 */
-		apple,sleep-late-notice;
-
-		smc_hwmon: hwmon {
-			compatible = "apple,smc-hwmon";
-		};
-
-		smc_gpio: gpio {
-			compatible = "apple,smc-gpio";
-			gpio-controller;
-			#gpio-cells = <2>;
-		};
-
-		smc_gpio_low: gpio-low {
-			compatible = "apple,smc-low-gpio";
-			gpio-controller;
-			#gpio-cells = <2>;
-			apple,output-templates = <0xe 0x00800000>;
-		};
-	};
-
-	mtp: mtp@394600000 {
-		compatible = "apple,t8142-mtp", "apple,t8142-rtk-helper-asc4",
-			     "apple,mtp", "apple,rtk-helper-asc4";
-		/* The second region is firmware SRAM, not the ASC control window. */
-		reg = <3 0x94600000 0 0x4000>, <3 0x94c00000 0 0x100000>;
-		reg-names = "asc", "sram";
-		mboxes = <&mtp_mbox>;
-		iommus = <&mtp_dart 0>;
-	};
-
-	mtp_mbox: mailbox@394608000 {
-		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
-		reg = <3 0x94608000 0 0x4000>;
-		interrupts = <AIC_IRQ 1299 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 1300 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 1301 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 1302 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "send-not-empty", "recv-empty", "recv-not-empty";
-		#mbox-cells = <0>;
-	};
-
-	mtp_dockchannel: fifo@394b14000 {
-		compatible = "apple,t8142-dockchannel", "apple,dockchannel";
-		reg = <3 0x94b14000 0 0x1000>;
-		reg-names = "irq";
-		interrupts = <AIC_IRQ 1277 IRQ_TYPE_LEVEL_HIGH>;
-		ranges = <0 3 0x94b28000 0x20000>;
-		nonposted-mmio;
-		#address-cells = <1>;
-		#size-cells = <1>;
-		interrupt-controller;
-		#interrupt-cells = <2>;
-
-		mtp_hid: input@8000 {
-			compatible = "apple,dockchannel-hid";
-			reg = <0x8000 0x1000>, <0xc000 0x1000>,
-			      <0x0000 0x1000>, <0x4000 0x1000>;
-			reg-names = "config", "data", "rmt-config", "rmt-data";
-			iommus = <&mtp_dart 0>;
-			interrupt-parent = <&mtp_dockchannel>;
-			interrupts = <2 IRQ_TYPE_LEVEL_HIGH>, <3 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "tx", "rx";
-			apple,fifo-size = <0x800>;
-			apple,helper-cpu = <&mtp>;
-			/*
-			 * ADT dockchannel-mtp/mtp-transport/multi-touch:
-			 * function-afe-reset = smc-pmu pKW4('gP1c'), SMC GPIO 28.
-			 * The MTP firmware cannot reach the AFE on its own ("No
-			 * HINT_L"): after macOS left it running the trackpad
-			 * worked, after a Linux warm reboot it stayed in reset.
-			 */
-			apple,afe-reset-gpios = <&smc_gpio 28 GPIO_ACTIVE_LOW>;
-
-			stm { };
-
-			/* Each board names its own trackpad firmware. */
-			multi-touch {
-				apple,power-method = <2>;
-			};
-
-			/* Layout is filled by the loader using this machine's own data. */
-			keyboard: keyboard { };
-
-			/*
-			 * The trackpad's haptic engine. The MTP firmware offers it
-			 * as interface 4 "actuator"; without this node the click
-			 * stays firmware-driven and there is no Force Touch stage.
-			 */
-			actuator { };
-
-			/* Trackpad accelerometer (MTP interface 5 "tp-accel"). */
-			tp-accel { };
-		};
-	};
 };
 
+#include "t8142-mtp-hid.dtsi"
 #include "t8142-nvme.dtsi"
 #include "t8142-j813-power.dtsi"
 

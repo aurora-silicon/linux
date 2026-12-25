@@ -1279,12 +1279,12 @@ static void dcp_v27_sleep_unpublish(struct apple_dcp *dcp)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 
+	iomfb_pause_presentation(dcp, true);
+	s->paused = true;
 	/* Set with queue admission's mutex; callbacks/replies remain deliverable. */
 	mutex_lock(&dcp->iomfb.lock);
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
 	mutex_unlock(&dcp->iomfb.lock);
-	iomfb_pause_presentation(dcp, true);
-	s->paused = true;
 	dcp_disable_typec_work(dcp, false);
 	s->workers_disabled = true;
 	/* Only H17P external DCPs have the 180 Hz retry work (dcp_180hz_init()). */
@@ -2064,10 +2064,16 @@ static int dcp_v27_sleep_restart(struct apple_dcp *dcp)
 static int dcp_v27_sleep_resume(struct apple_dcp *dcp)
 {
 	bool dark = dcp_v27_ext_dark(dcp->sleep_v27);
+	bool idle_dark = dcp->sleep_v27 && dcp->sleep_v27->ext_idle_dark;
 	int ret = dcp_v27_sleep_restart(dcp);
 
-	if (dark)
+	if (dark) {
+		if (!ret && idle_dark && !pm_dark_wake() && dcp->hdmi_hpd_irq) {
+			dcp_fabric_hdmi_resume(dcp);
+			dcp_fabric_hdmi_converter_idle(dcp);
+		}
 		return ret;
+	}
 	/* Also when the restart failed: the port can go to another pipeline. */
 	dcp_v27_ext_replug(dcp, !ret);
 	if (!ret && dcp_ext_idle_capable(dcp))
@@ -2092,15 +2098,18 @@ static void dcp_v27_dark_replug_owed(struct apple_dcp *dcp)
 
 static bool dcp_v27_ext_idle_capable(struct apple_dcp *dcp)
 {
-	return dcp_v27_external(dcp) &&
-	       dcp_v27_sleep_selected(dcp) &&
-	       iomfb_v27_sleep_described(dcp) &&
-	       v27_cycle_power &&
-	       v27_cycle_disp_rewrite &&
-	       v27_ext_cycles &&
-	       apple_sleep_m5_dispext_power_ready(dcp->dev) &&
-	       !dcp->fixed_phy && !dcp->hdmi_hpd &&
-	       dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA;
+	if (!dcp_v27_external(dcp) ||
+	    !dcp_v27_sleep_selected(dcp) ||
+	    !iomfb_v27_sleep_described(dcp) ||
+	    !v27_cycle_power ||
+	    !v27_cycle_disp_rewrite ||
+	    !v27_ext_cycles ||
+	    !apple_sleep_m5_dispext_power_ready(dcp->dev))
+		return false;
+	if (dcp->fixed_connector_type == DRM_MODE_CONNECTOR_HDMIA ||
+	    dcp->fixed_phy || dcp->hdmi_hpd)
+		return dcp->hdmi_hpd && dcp->hdmi_hpd_irq;
+	return true;
 }
 
 static int dcp_v27_ext_idle_prepare(struct apple_dcp *dcp)
@@ -3518,11 +3527,11 @@ static void dcp_v27_early_inventory(struct apple_dcp *dcp)
 static void dcp_v27_early_close(struct apple_dcp *dcp, struct dcp_v27_early *e)
 {
 	WRITE_ONCE(dcp->v27_keep_mode, false);
+	iomfb_pause_presentation(dcp, true);
 	mutex_lock(&dcp->iomfb.lock);
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
 	mutex_unlock(&dcp->iomfb.lock);
 	e->closed = true;
-	iomfb_pause_presentation(dcp, true);
 	dcp_disable_typec_work(dcp, false);
 	if (dcp->rate_retry_initialized)
 		disable_delayed_work_sync(&dcp->rate_retry_wq);

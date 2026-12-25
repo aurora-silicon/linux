@@ -8,6 +8,7 @@
  * For certain dcmd codes, the dongle interprets string data from the host.
  ******************************************************************************/
 
+#include <linux/lockdep.h>
 #include <linux/types.h>
 #include <linux/netdevice.h>
 #include <linux/pci.h>
@@ -382,34 +383,6 @@ struct brcmf_msgbuf_pktids {
 };
 
 static void brcmf_msgbuf_rxbuf_ioctlresp_post(struct brcmf_msgbuf *msgbuf);
-
-
-/*
- * BCM4378, BCM4387 and BCM4388 firmware can read buffers posted for receive.
- * Since the packet-ID direction is now honored, DMA_FROM_DEVICE makes those
- * buffers write-only on permission-enforcing IOMMUs. Keep RX data, event and
- * ioctl-response buffers readable, with the same direction used for mapping
- * and unmapping.
- */
-static enum dma_data_direction
-brcmf_msgbuf_rx_dma_direction(struct device *dev)
-{
-	struct pci_dev *pdev;
-
-	if (!dev_is_pci(dev))
-		return DMA_FROM_DEVICE;
-
-	pdev = to_pci_dev(dev);
-	if (pdev->vendor == PCI_VENDOR_ID_BROADCOM &&
-	    (pdev->device == BRCM_PCIE_4378_DEVICE_ID ||
-	     pdev->device == BRCM_PCIE_4387_DEVICE_ID ||
-	     pdev->device == BRCM_PCIE_4388_DEVICE_ID)) {
-		dev_info(dev, "using bidirectional receive DMA\n");
-		return DMA_BIDIRECTIONAL;
-	}
-
-	return DMA_FROM_DEVICE;
-}
 
 static struct brcmf_msgbuf_pktids *
 brcmf_msgbuf_init_pktids(u32 nr_array_entries,
@@ -975,6 +948,19 @@ static void brcmf_msgbuf_rxreorder(struct brcmf_if *ifp, struct sk_buff *skb)
 {
 }
 
+/*
+ * Flowring locks are taken inside CONTROL_SUBMIT's commonring->lock during
+ * flowring creation; give them a distinct lockdep class from the common
+ * control ring.
+ */
+static struct lock_class_key brcmf_flowring_lock_key;
+
+static void brcmf_msgbuf_init_flowring(struct brcmf_commonring *ring)
+{
+	brcmf_commonring_config(ring, 0, 0, NULL);
+	lockdep_set_class(&ring->lock, &brcmf_flowring_lock_key);
+}
+
 /* Free the host state of a flowring. The ring's commonring lock, which the tx
  * flow worker holds while it uses the ring, also orders this with the tx
  * status lookup in brcmf_msgbuf_flowring_ifidx(). A commonring that was never
@@ -984,15 +970,42 @@ static void brcmf_msgbuf_rxreorder(struct brcmf_if *ifp, struct sk_buff *skb)
 static void
 brcmf_msgbuf_flowring_delete(struct brcmf_msgbuf *msgbuf, u16 flowid)
 {
-	struct brcmf_commonring *commonring = msgbuf->flowrings[flowid];
+	struct brcmf_commonring *commonring;
 
+	if (flowid >= msgbuf->max_flowrings)
+		return;
+
+	commonring = msgbuf->flowrings[flowid];
 	if (!commonring->inited) {
 		brcmf_flowring_delete(msgbuf->flow, flowid);
 		return;
 	}
 
 	brcmf_commonring_lock(commonring);
-	brcmf_flowring_delete(msgbuf->flow, flowid);
+	if (!commonring->buf_addr)
+		brcmf_flowring_delete(msgbuf->flow, flowid);
+	brcmf_commonring_unlock(commonring);
+}
+
+static void
+brcmf_msgbuf_quarantine_flowring(struct brcmf_msgbuf *msgbuf, u16 flowid)
+{
+	struct brcmf_commonring *commonring;
+
+	if (flowid >= msgbuf->max_flowrings)
+		return;
+
+	commonring = msgbuf->flowrings[flowid];
+	if (!commonring->inited) {
+		brcmf_flowring_delete(msgbuf->flow, flowid);
+		return;
+	}
+
+	brcmf_commonring_lock(commonring);
+	if (commonring->buf_addr)
+		brcmf_flowring_quarantine(msgbuf->flow, flowid);
+	else
+		brcmf_flowring_delete(msgbuf->flow, flowid);
 	brcmf_commonring_unlock(commonring);
 }
 
@@ -1000,15 +1013,20 @@ brcmf_msgbuf_flowring_delete(struct brcmf_msgbuf *msgbuf, u16 flowid)
 static u8
 brcmf_msgbuf_flowring_ifidx(struct brcmf_msgbuf *msgbuf, u16 flowid)
 {
-	struct brcmf_commonring *commonring = msgbuf->flowrings[flowid];
+	struct brcmf_commonring *commonring;
 	u8 ifidx = 0;
 
+	if (flowid >= msgbuf->max_flowrings)
+		return 0;
+
+	commonring = msgbuf->flowrings[flowid];
 	if (!commonring->inited)
 		return 0;
 
 	brcmf_commonring_lock(commonring);
-	if (msgbuf->flow->rings[flowid])
-		ifidx = brcmf_flowring_ifidx_get(msgbuf->flow, flowid);
+	ifidx = brcmf_flowring_ifidx_get(msgbuf->flow, flowid);
+	if (ifidx == BRCMF_FLOWRING_INVALID_IFIDX)
+		ifidx = 0;
 	brcmf_commonring_unlock(commonring);
 
 	return ifidx;
@@ -1017,17 +1035,45 @@ brcmf_msgbuf_flowring_ifidx(struct brcmf_msgbuf *msgbuf, u16 flowid)
 static void
 brcmf_msgbuf_remove_flowring(struct brcmf_msgbuf *msgbuf, u16 flowid)
 {
+	struct brcmf_commonring *commonring;
+	dma_addr_t dma_handle = 0;
+	void *dma_buf = NULL;
 	u32 dma_sz;
-	void *dma_buf;
+
+	if (flowid >= msgbuf->max_flowrings)
+		return;
 
 	brcmf_dbg(MSGBUF, "Removing flowring %d\n", flowid);
 
-	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
-	dma_buf = msgbuf->flowrings[flowid]->buf_addr;
-	dma_free_coherent(msgbuf->drvr->bus_if->dev, dma_sz, dma_buf,
-			  msgbuf->flowring_dma_handle[flowid]);
+	commonring = msgbuf->flowrings[flowid];
+	if (commonring->inited) {
+		brcmf_commonring_lock(commonring);
+		dma_buf = commonring->buf_addr;
+		commonring->buf_addr = NULL;
+		dma_handle = msgbuf->flowring_dma_handle[flowid];
+		msgbuf->flowring_dma_handle[flowid] = 0;
+		if (msgbuf->flow) {
+			brcmf_flowring_delete(msgbuf->flow, flowid);
+			brcmf_flowring_unquarantine(msgbuf->flow, flowid);
+		}
+		brcmf_commonring_unlock(commonring);
+	} else {
+		dma_buf = commonring->buf_addr;
+		commonring->buf_addr = NULL;
+		dma_handle = msgbuf->flowring_dma_handle[flowid];
+		msgbuf->flowring_dma_handle[flowid] = 0;
+		if (msgbuf->flow) {
+			brcmf_flowring_delete(msgbuf->flow, flowid);
+			brcmf_flowring_unquarantine(msgbuf->flow, flowid);
+		}
+	}
 
-	brcmf_msgbuf_flowring_delete(msgbuf, flowid);
+	if (dma_buf) {
+		dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM *
+			 BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+		dma_free_coherent(msgbuf->drvr->bus_if->dev, dma_sz, dma_buf,
+				  dma_handle);
+	}
 }
 
 static bool brcmf_msgbuf_get_flowid(struct brcmf_msgbuf *msgbuf,
@@ -1078,15 +1124,20 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
 	struct brcmf_pub *drvr = msgbuf->drvr;
 	struct msgbuf_tx_flowring_create_req *create;
 	struct brcmf_commonring *commonring;
+	struct brcmf_commonring *flowring;
 	struct brcmf_if *ifp;
 	void *ret_ptr;
 	u32 flowid;
 	void *dma_buf;
+	dma_addr_t dma_handle = 0;
 	u32 dma_sz;
 	u64 address;
+	u8 tid;
 	int err;
 
 	flowid = work->flowid;
+	if (flowid >= msgbuf->max_flowrings)
+		return BRCMF_FLOWRING_INVALID_ID;
 	ifp = brcmf_get_ifp(drvr, work->ifidx);
 	if (!ifp || !ifp->ndev || !netif_carrier_ok(ifp->ndev)) {
 		brcmf_dbg(MSGBUF, "Drop flowring %d create on down interface %d\n",
@@ -1094,45 +1145,68 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
 		brcmf_msgbuf_flowring_delete(msgbuf, flowid);
 		return BRCMF_FLOWRING_INVALID_ID;
 	}
+	flowring = msgbuf->flowrings[flowid];
+	brcmf_commonring_lock(flowring);
+	tid = brcmf_flowring_tid(msgbuf->flow, flowid);
+	if (tid == BRCMF_FLOWRING_INVALID_TID || flowring->buf_addr) {
+		brcmf_commonring_unlock(flowring);
+		return BRCMF_FLOWRING_INVALID_ID;
+	}
+	brcmf_commonring_unlock(flowring);
 
 	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
 	dma_buf = dma_alloc_coherent(msgbuf->drvr->bus_if->dev, dma_sz,
-				     &msgbuf->flowring_dma_handle[flowid],
-				     GFP_KERNEL);
+				     &dma_handle, GFP_KERNEL);
 	if (!dma_buf) {
 		bphy_err(drvr, "dma_alloc_coherent failed\n");
 		brcmf_msgbuf_flowring_delete(msgbuf, flowid);
 		return BRCMF_FLOWRING_INVALID_ID;
 	}
 
+	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+	brcmf_commonring_lock(commonring);
+
+	brcmf_commonring_lock(flowring);
+	tid = brcmf_flowring_tid(msgbuf->flow, flowid);
+	if (tid == BRCMF_FLOWRING_INVALID_TID || flowring->buf_addr) {
+		brcmf_commonring_unlock(flowring);
+		brcmf_commonring_unlock(commonring);
+		dma_free_coherent(msgbuf->drvr->bus_if->dev, dma_sz, dma_buf,
+				  dma_handle);
+		return BRCMF_FLOWRING_INVALID_ID;
+	}
+
+	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
+	if (!ret_ptr) {
+		brcmf_commonring_unlock(flowring);
+		brcmf_commonring_unlock(commonring);
+		bphy_err(drvr, "Failed to reserve space in commonring\n");
+		dma_free_coherent(msgbuf->drvr->bus_if->dev, dma_sz, dma_buf,
+				  dma_handle);
+		brcmf_msgbuf_flowring_delete(msgbuf, flowid);
+		return BRCMF_FLOWRING_INVALID_ID;
+	}
+
+	msgbuf->flowring_dma_handle[flowid] = dma_handle;
 	/* A new ring has nothing in flight, whatever the previous ring on
 	 * this flowid left behind.
 	 */
-	atomic_set(&msgbuf->flowrings[flowid]->outstanding_tx, 0);
-	brcmf_commonring_config(msgbuf->flowrings[flowid],
+	atomic_set(&flowring->outstanding_tx, 0);
+	brcmf_commonring_config(flowring,
 				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
 				BRCMF_H2D_TXFLOWRING_ITEMSIZE, dma_buf);
-
-	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
-	brcmf_commonring_lock(commonring);
-	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
-	if (!ret_ptr) {
-		bphy_err(drvr, "Failed to reserve space in commonring\n");
-		brcmf_commonring_unlock(commonring);
-		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
-		return BRCMF_FLOWRING_INVALID_ID;
-	}
+	brcmf_commonring_unlock(flowring);
 
 	create = (struct msgbuf_tx_flowring_create_req *)ret_ptr;
 	create->msg.msgtype = MSGBUF_TYPE_FLOW_RING_CREATE;
 	create->msg.ifidx = work->ifidx;
 	create->msg.request_id = 0;
-	create->tid = brcmf_flowring_tid(msgbuf->flow, flowid);
+	create->tid = tid;
 	create->flow_ring_id = cpu_to_le16(flowid +
 					   BRCMF_H2D_MSGRING_FLOWRING_IDSTART);
 	memcpy(create->sa, work->sa, ETH_ALEN);
 	memcpy(create->da, work->da, ETH_ALEN);
-	address = (u64)msgbuf->flowring_dma_handle[flowid];
+	address = (u64)dma_handle;
 	create->flow_ring_addr.high_addr = cpu_to_le32(address >> 32);
 	create->flow_ring_addr.low_addr = cpu_to_le32(address & 0xffffffff);
 	create->max_items = cpu_to_le16(BRCMF_H2D_TXFLOWRING_MAX_ITEM);
@@ -1142,12 +1216,22 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
 		  flowid, work->da, create->tid, work->ifidx);
 
 	err = brcmf_commonring_write_complete(commonring);
-	brcmf_commonring_unlock(commonring);
 	if (err) {
+		brcmf_commonring_lock(flowring);
+		dma_buf = flowring->buf_addr;
+		flowring->buf_addr = NULL;
+		dma_handle = msgbuf->flowring_dma_handle[flowid];
+		msgbuf->flowring_dma_handle[flowid] = 0;
+		brcmf_commonring_unlock(flowring);
+		brcmf_msgbuf_flowring_delete(msgbuf, flowid);
+		brcmf_commonring_unlock(commonring);
 		bphy_err(drvr, "Failed to write commonring\n");
-		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
+		if (dma_buf)
+			dma_free_coherent(msgbuf->drvr->bus_if->dev, dma_sz,
+					  dma_buf, dma_handle);
 		return BRCMF_FLOWRING_INVALID_ID;
 	}
+	brcmf_commonring_unlock(commonring);
 
 	return flowid;
 }
@@ -1184,15 +1268,24 @@ static u32 brcmf_msgbuf_flowring_create(struct brcmf_msgbuf *msgbuf, int ifidx,
 
 	flowid = brcmf_flowring_create(msgbuf->flow, eh->h_dest,
 				       skb->priority, ifidx);
-	if (flowid == BRCMF_FLOWRING_INVALID_ID) {
+	if (flowid == BRCMF_FLOWRING_INVALID_ID ||
+	    flowid >= msgbuf->max_flowrings) {
 		kfree(create);
-		return flowid;
+		return BRCMF_FLOWRING_INVALID_ID;
 	}
 
 	create->flowid = flowid;
 	create->ifidx = ifidx;
 	memcpy(create->sa, eh->h_source, ETH_ALEN);
 	memcpy(create->da, eh->h_dest, ETH_ALEN);
+
+	/* Enqueue before scheduling flowring_work so an immediate create-worker
+	 * error path cannot free the ring out from under the initial enqueue.
+	 */
+	if (!brcmf_flowring_enqueue(msgbuf->flow, flowid, skb)) {
+		kfree(create);
+		return BRCMF_FLOWRING_INVALID_ID;
+	}
 
 	spin_lock_irqsave(&msgbuf->flowring_work_lock, flags);
 	list_add_tail(&create->queue, &msgbuf->work_queue);
@@ -1219,10 +1312,14 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
 	int ret;
 
 	commonring = msgbuf->flowrings[flowid];
-	if (!brcmf_commonring_write_available(commonring))
+	if (!commonring->inited)
 		return;
 
 	brcmf_commonring_lock(commonring);
+	if (!brcmf_commonring_write_available(commonring)) {
+		brcmf_commonring_unlock(commonring);
+		return;
+	}
 
 	count = BRCMF_MSGBUF_TX_FLUSH_CNT2 - BRCMF_MSGBUF_TX_FLUSH_CNT1;
 	while (brcmf_flowring_qlen(flow, flowid)) {
@@ -1333,15 +1430,22 @@ static int brcmf_msgbuf_tx_queue_data(struct brcmf_pub *drvr, int ifidx,
 	flowid = brcmf_flowring_lookup(flow, eh->h_dest, skb->priority, ifidx);
 	if (flowid == BRCMF_FLOWRING_INVALID_ID) {
 		flowid = brcmf_msgbuf_flowring_create(msgbuf, ifidx, skb);
-		if (flowid == BRCMF_FLOWRING_INVALID_ID) {
-			return -ENOMEM;
-		} else {
-			brcmf_flowring_enqueue(flow, flowid, skb);
+		if (flowid != BRCMF_FLOWRING_INVALID_ID &&
+		    flowid < msgbuf->max_flowrings)
 			return 0;
-		}
+
+		flowid = brcmf_flowring_lookup(flow, eh->h_dest,
+					       skb->priority, ifidx);
+		if (flowid == BRCMF_FLOWRING_INVALID_ID ||
+		    flowid >= msgbuf->max_flowrings)
+			return -ENOMEM;
 	}
+	if (flowid >= msgbuf->max_flowrings)
+		return -ENOMEM;
 	queue_count = brcmf_flowring_enqueue(flow, flowid, skb);
-	force = ((queue_count % BRCMF_MSGBUF_TRICKLE_TXWORKER_THRS) == 0);
+	if (!queue_count)
+		return -ENODEV;
+	force = (queue_count % BRCMF_MSGBUF_TRICKLE_TXWORKER_THRS) == 0;
 	brcmf_msgbuf_schedule_txdata(msgbuf, flowid, force);
 
 	return 0;
@@ -1854,8 +1958,13 @@ brcmf_msgbuf_process_flow_ring_delete_response(struct brcmf_msgbuf *msgbuf,
 		return;
 
 	if (status) {
+		/*
+		 * The firmware kept the ring, so it may still read it: drop
+		 * only the host side, leave its DMA buffer allocated, and
+		 * quarantine the flowid until a successful delete or detach.
+		 */
 		bphy_err(drvr, "Flowring deletion failed, code %d\n", status);
-		brcmf_msgbuf_flowring_delete(msgbuf, flowid);
+		brcmf_msgbuf_quarantine_flowring(msgbuf, flowid);
 		return;
 	}
 	brcmf_dbg(MSGBUF, "Flowring %d Delete response status %d\n", flowid,
@@ -1997,16 +2106,39 @@ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
 	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
 	struct msgbuf_tx_flowring_delete_req *delete;
 	struct brcmf_commonring *commonring;
-	struct brcmf_commonring *commonring_del = msgbuf->flowrings[flowid];
+	struct brcmf_commonring *commonring_del;
 	struct brcmf_flowring *flow = msgbuf->flow;
 	void *ret_ptr;
 	u8 ifidx;
 	int err;
 	int retry = BRCMF_MAX_TXSTATUS_WAIT_RETRIES;
 
+	if (flowid >= msgbuf->max_flowrings)
+		return;
+
+	commonring_del = msgbuf->flowrings[flowid];
+
+	/*
+	 * A flowring that was never configured has an uninitialized commonring
+	 * lock, no coherent DMA buffer, and no ring in firmware. Delete the
+	 * host state directly without touching the lock or firmware.
+	 */
+	if (!commonring_del->inited) {
+		brcmf_flowring_delete(flow, flowid);
+		return;
+	}
+
 	/* make sure it is not in txflow */
 	brcmf_commonring_lock(commonring_del);
-	flow->rings[flowid]->status = RING_CLOSING;
+	if (!brcmf_flowring_set_closing(flow, flowid)) {
+		brcmf_commonring_unlock(commonring_del);
+		return;
+	}
+	if (!commonring_del->buf_addr) {
+		brcmf_flowring_delete(flow, flowid);
+		brcmf_commonring_unlock(commonring_del);
+		return;
+	}
 	brcmf_commonring_unlock(commonring_del);
 
 	/* wait for commonring txflow finished */
@@ -2033,6 +2165,11 @@ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
 
 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
 	brcmf_commonring_lock(commonring);
+	ifidx = brcmf_flowring_ifidx_get(msgbuf->flow, flowid);
+	if (ifidx == BRCMF_FLOWRING_INVALID_IFIDX) {
+		brcmf_commonring_unlock(commonring);
+		return;
+	}
 	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
 	if (!ret_ptr) {
 		bphy_err(drvr, "FW unaware, flowring will be removed !!\n");
@@ -2042,8 +2179,6 @@ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
 	}
 
 	delete = (struct msgbuf_tx_flowring_delete_req *)ret_ptr;
-
-	ifidx = brcmf_flowring_ifidx_get(msgbuf->flow, flowid);
 
 	delete->msg.msgtype = MSGBUF_TYPE_FLOW_RING_DELETE;
 	delete->msg.ifidx = ifidx;
@@ -2127,29 +2262,45 @@ static int brcmf_msgbuf_stats_read(struct seq_file *seq, void *data)
 		   BRCMF_H2D_TXFLOWRING_MAX_ITEM);
 	seq_puts(seq, "Active flowrings:\n");
 	for (i = 0; i < msgbuf->flow->nrofrings; i++) {
-		if (!msgbuf->flow->rings[i])
-			continue;
+		unsigned long flags;
+		enum ring_status status;
+		u32 qlen;
+		bool blocked;
+		u8 ifidx, fifo;
+		u8 mac[ETH_ALEN];
+
+		spin_lock_irqsave(&msgbuf->flow->block_lock, flags);
 		ring = msgbuf->flow->rings[i];
+		if (!ring) {
+			spin_unlock_irqrestore(&msgbuf->flow->block_lock, flags);
+			continue;
+		}
 		hash = &msgbuf->flow->hash[ring->hash_id];
-		if (ring->status != RING_OPEN) {
+		status = ring->status;
+		qlen = skb_queue_len(&ring->skblist);
+		blocked = ring->blocked;
+		ifidx = hash->ifidx;
+		fifo = hash->fifo;
+		memcpy(mac, hash->mac, ETH_ALEN);
+		spin_unlock_irqrestore(&msgbuf->flow->block_lock, flags);
+
+		if (status != RING_OPEN) {
 			/* A ring the firmware has not acknowledged holds every
 			 * frame queued to it, invisibly, while tx_packets
 			 * advances. Show it rather than skip it.
 			 */
 			seq_printf(seq, "id %3u: status %d (not open), qlen %4u\n"
 					"        ifidx %u, fifo %u, da %pM\n",
-					i, ring->status,
-					skb_queue_len(&ring->skblist),
-					hash->ifidx, hash->fifo, hash->mac);
+					i, status, qlen, ifidx, fifo, mac);
 			continue;
 		}
 		commonring = msgbuf->flowrings[i];
 		seq_printf(seq, "id %3u: rp %4u, wp %4u, qlen %4u, blocked %u, outstanding_tx %d\n"
 				"        ifidx %u, fifo %u, da %pM\n",
 				i, commonring->r_ptr, commonring->w_ptr,
-				skb_queue_len(&ring->skblist), ring->blocked,
+				qlen, blocked,
 				atomic_read(&commonring->outstanding_tx),
-				hash->ifidx, hash->fifo, hash->mac);
+				ifidx, fifo, mac);
 	}
 
 	return 0;
@@ -2230,6 +2381,8 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 		(struct brcmf_commonring **)if_msgbuf->commonrings;
 	msgbuf->flowrings = (struct brcmf_commonring **)if_msgbuf->flowrings;
 	msgbuf->max_flowrings = if_msgbuf->max_flowrings;
+	for (count = 0; count < msgbuf->max_flowrings; count++)
+		brcmf_msgbuf_init_flowring(msgbuf->flowrings[count]);
 	msgbuf->flowring_dma_handle =
 		kzalloc_objs(*msgbuf->flowring_dma_handle,
 			     msgbuf->max_flowrings);
@@ -2246,8 +2399,14 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 						     DMA_TO_DEVICE);
 	if (!msgbuf->tx_pktids)
 		goto fail;
+	/*
+	 * Firmware can read buffers posted for receive (BCM4364, and the Apple
+	 * BCM4378/4387/4388), so DMA_FROM_DEVICE would make them write-only on
+	 * permission-enforcing IOMMUs. RX data, event and ioctl-response pools
+	 * take this direction for both mapping and unmapping.
+	 */
 	msgbuf->rx_pktids = brcmf_msgbuf_init_pktids(NR_RX_PKTIDS,
-			brcmf_msgbuf_rx_dma_direction(drvr->bus_if->dev));
+						     DMA_BIDIRECTIONAL);
 	if (!msgbuf->rx_pktids)
 		goto fail;
 	/* Every packet id can hold a frame being sent, as before. */
@@ -2364,8 +2523,25 @@ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr)
 		kfree(msgbuf->flow_map);
 		kfree(msgbuf->txstatus_done_map);
 
-		if (msgbuf->flow)
+		if (msgbuf->flow) {
 			brcmf_flowring_detach(msgbuf->flow);
+			msgbuf->flow = NULL;
+		}
+		/*
+		 * After brcmf_bus_stop(), firmware can no longer DMA from any
+		 * flowring buffer retained by a failed FLOW_RING_DELETE_CMPLT.
+		 */
+		if (msgbuf->flowrings && msgbuf->flowring_dma_handle) {
+			u32 flowid;
+
+			for (flowid = 0; flowid < msgbuf->max_flowrings;
+			     flowid++) {
+				if (msgbuf->flowrings[flowid] &&
+				    msgbuf->flowrings[flowid]->buf_addr)
+					brcmf_msgbuf_remove_flowring(msgbuf,
+								     flowid);
+			}
+		}
 		if (msgbuf->ioctbuf)
 			dma_free_coherent(drvr->bus_if->dev,
 					  BRCMF_TX_IOCTL_MAX_MSG_SIZE,
@@ -2378,8 +2554,12 @@ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr)
 }
 
 #if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && !defined(MODULE)
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <linux/dma-mapping.h>
+#include <linux/platform_device.h>
+#include <net/cfg80211.h>
 
 struct brcmf_msgbuf_kunit_blocker {
 	struct work_struct work;
@@ -2401,12 +2581,16 @@ static void brcmf_msgbuf_detach_stops_queued_txflow_before_free_test(struct kuni
 	struct brcmf_msgbuf_kunit_blocker blocker;
 	struct brcmf_msgbuf_work_item *item;
 	struct brcmf_proto proto = {};
-	struct brcmf_pub drvr = { .proto = &proto };
+	struct brcmf_pub *drvr;
 	struct brcmf_msgbuf *msgbuf;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	drvr->proto = &proto;
 
 	msgbuf = kzalloc_obj(*msgbuf, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, msgbuf);
-	msgbuf->drvr = &drvr;
+	msgbuf->drvr = drvr;
 	msgbuf->max_flowrings = 8;
 	msgbuf->flow_map = kzalloc_objs(unsigned long,
 					BITS_TO_LONGS(msgbuf->max_flowrings),
@@ -2426,6 +2610,13 @@ static void brcmf_msgbuf_detach_stops_queued_txflow_before_free_test(struct kuni
 
 	item = kzalloc_obj(*item, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, item);
+	/*
+	 * flowring_work runs via schedule_work() without a blocker, so it may start
+	 * before detach() sets tx_suspended. An out-of-range flowid keeps
+	 * brcmf_msgbuf_flowring_create_worker() from dereferencing the test's
+	 * NULL flowrings/flow pointers if it wins the race.
+	 */
+	item->flowid = msgbuf->max_flowrings;
 	list_add_tail(&item->queue, &msgbuf->work_queue);
 	set_bit(0, msgbuf->flow_map);
 	proto.pd = msgbuf;
@@ -2438,17 +2629,23 @@ static void brcmf_msgbuf_detach_stops_queued_txflow_before_free_test(struct kuni
 	 */
 	init_completion(&blocker.started);
 	init_completion(&blocker.release);
-	INIT_WORK(&blocker.work, brcmf_msgbuf_kunit_blocker_fn);
+	INIT_WORK_ONSTACK(&blocker.work, brcmf_msgbuf_kunit_blocker_fn);
 	queue_work(msgbuf->txflow_wq, &blocker.work);
 	KUNIT_ASSERT_NE(test,
 			wait_for_completion_timeout(&blocker.started,
 						    msecs_to_jiffies(1000)),
 			0UL);
 
+	/*
+	 * There are no flowrings here, so neither worker may touch them if it
+	 * runs before brcmf_proto_msgbuf_detach() sets this itself.
+	 */
+	WRITE_ONCE(msgbuf->tx_suspended, true);
 	queue_work(msgbuf->txflow_wq, &msgbuf->txflow_work);
 	schedule_work(&msgbuf->flowring_work);
 
-	brcmf_proto_msgbuf_detach(&drvr);
+	brcmf_proto_msgbuf_detach(drvr);
+	destroy_work_on_stack(&blocker.work);
 
 	KUNIT_EXPECT_NULL(test, proto.pd);
 }
@@ -2470,9 +2667,843 @@ static void brcmf_msgbuf_txflow_worker_skips_when_suspended_test(struct kunit *t
 	KUNIT_EXPECT_EQ(test, flow_map, BIT(0));
 }
 
+struct brcmf_msgbuf_flowring_kunit_env {
+	struct platform_device *pdev;
+	struct wiphy wiphy;
+	struct brcmf_bus bus_if;
+	struct brcmf_proto proto;
+	struct brcmf_pub drvr;
+	struct brcmf_msgbuf *msgbuf;
+	struct brcmf_commonring ctrl_ring;
+	struct brcmf_commonring flow_rings[4];
+	struct brcmf_commonring *commonring_ptrs[1];
+	struct brcmf_commonring *flowring_ptrs[4];
+	u8 ctrl_buf[512];
+	unsigned int ring_bell_calls;
+};
+
+static int brcmf_msgbuf_kunit_ring_bell(void *ctx)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env = ctx;
+
+	env->ring_bell_calls++;
+	return 0;
+}
+
+static struct brcmf_msgbuf_flowring_kunit_env *
+brcmf_msgbuf_flowring_kunit_setup(struct kunit *test, u16 nrofrings)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env;
+	struct brcmf_msgbuf *msgbuf;
+	u16 i;
+
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+
+	env->pdev = kunit_platform_device_alloc(test, "brcmf-msgbuf-kunit",
+						PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, env->pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, env->pdev), 0);
+	KUNIT_ASSERT_EQ(test,
+			dma_coerce_mask_and_coherent(&env->pdev->dev,
+						     DMA_BIT_MASK(64)),
+			0);
+
+	env->bus_if.dev = &env->pdev->dev;
+	env->bus_if.drvr = &env->drvr;
+	env->bus_if.state = BRCMF_BUS_DOWN;
+	env->drvr.bus_if = &env->bus_if;
+	env->drvr.proto = &env->proto;
+	env->drvr.wiphy = &env->wiphy;
+	dev_set_drvdata(&env->pdev->dev, &env->bus_if);
+
+	msgbuf = kunit_kzalloc(test, sizeof(*msgbuf), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf);
+	msgbuf->drvr = &env->drvr;
+	msgbuf->max_flowrings = nrofrings;
+	msgbuf->flowring_dma_handle = kunit_kcalloc(test, nrofrings,
+						    sizeof(*msgbuf->flowring_dma_handle),
+						    GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->flowring_dma_handle);
+
+	env->commonring_ptrs[0] = &env->ctrl_ring;
+	brcmf_commonring_config(&env->ctrl_ring, 8, 64, env->ctrl_buf);
+	msgbuf->commonrings = env->commonring_ptrs;
+
+	for (i = 0; i < nrofrings; i++) {
+		env->flowring_ptrs[i] = &env->flow_rings[i];
+		brcmf_commonring_register_cb(&env->flow_rings[i],
+					     brcmf_msgbuf_kunit_ring_bell,
+					     NULL, NULL, NULL, NULL, env);
+		brcmf_msgbuf_init_flowring(&env->flow_rings[i]);
+	}
+	msgbuf->flowrings = env->flowring_ptrs;
+
+	msgbuf->flow = brcmf_flowring_attach(&env->pdev->dev, nrofrings);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->flow);
+	INIT_WORK(&msgbuf->flowring_work, brcmf_msgbuf_flowring_worker);
+	INIT_LIST_HEAD(&msgbuf->work_queue);
+	spin_lock_init(&msgbuf->flowring_work_lock);
+
+	env->proto.pd = msgbuf;
+	env->msgbuf = msgbuf;
+	return env;
+}
+
+static void brcmf_flowring_create_full_returns_invalid_id_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_flowring *flow = env->msgbuf->flow;
+	u8 mac0[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+	u8 mac1[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x02 };
+	u8 mac2[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x03 };
+	struct sk_buff *skb;
+	struct ethhdr *eh;
+	u32 id0, id1, id2;
+
+	flow->addr_mode[0] = ADDR_DIRECT;
+	id0 = brcmf_flowring_create(flow, mac0, 0, 0);
+	id1 = brcmf_flowring_create(flow, mac1, 0, 0);
+	id2 = brcmf_flowring_create(flow, mac2, 0, 0);
+
+	KUNIT_EXPECT_EQ(test, id0, 0U);
+	KUNIT_EXPECT_EQ(test, id1, 1U);
+	KUNIT_EXPECT_EQ(test, id2, BRCMF_FLOWRING_INVALID_ID);
+
+	skb = alloc_skb(sizeof(*eh) + 16, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	eh = skb_put_zero(skb, sizeof(*eh));
+	ether_addr_copy(eh->h_dest, mac2);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_msgbuf_flowring_create(env->msgbuf, 0, skb),
+			BRCMF_FLOWRING_INVALID_ID);
+	KUNIT_EXPECT_TRUE(test, list_empty(&env->msgbuf->work_queue));
+	kfree_skb(skb);
+
+	brcmf_flowring_detach(flow);
+}
+
+static void brcmf_msgbuf_remove_flowring_idempotent_and_null_safe_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_flowring *flow = msgbuf->flow;
+	u8 mac0[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x10 };
+	u8 mac1[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x11 };
+	u32 dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+	dma_addr_t handle = 0;
+	void *buf;
+
+	flow->addr_mode[0] = ADDR_DIRECT;
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 0U);
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac1, 0, 0), 1U);
+
+	buf = dma_alloc_coherent(&env->pdev->dev, dma_sz, &handle, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	msgbuf->flowring_dma_handle[0] = handle;
+	brcmf_commonring_config(msgbuf->flowrings[0],
+				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+				BRCMF_H2D_TXFLOWRING_ITEMSIZE, buf);
+
+	/* First remove frees coherent DMA and clears pointers. */
+	brcmf_msgbuf_remove_flowring(msgbuf, 0);
+	KUNIT_EXPECT_NULL(test, msgbuf->flowrings[0]->buf_addr);
+	KUNIT_EXPECT_EQ(test, msgbuf->flowring_dma_handle[0], (dma_addr_t)0);
+	KUNIT_EXPECT_NULL(test, flow->rings[0]);
+
+	/* Repeated remove must not double-free or pass NULL to dma_free_coherent. */
+	brcmf_msgbuf_remove_flowring(msgbuf, 0);
+	KUNIT_EXPECT_NULL(test, msgbuf->flowrings[0]->buf_addr);
+
+	/* Uninitialized ring (inited == false, buf_addr == NULL) must not lock or free. */
+	msgbuf->flowrings[1]->inited = false;
+	brcmf_msgbuf_remove_flowring(msgbuf, 1);
+	KUNIT_EXPECT_NULL(test, flow->rings[1]);
+	KUNIT_EXPECT_FALSE(test, msgbuf->flowrings[1]->inited);
+
+	/* Out-of-bounds flowid is safely ignored. */
+	brcmf_msgbuf_remove_flowring(msgbuf, 99);
+
+	brcmf_flowring_detach(flow);
+}
+
+static void brcmf_msgbuf_delete_flowring_skips_uninit_and_unalloc_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 3);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_flowring *flow = msgbuf->flow;
+	u8 mac0[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x20 };
+	u8 mac1[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x21 };
+	u8 mac2[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x22 };
+	u32 dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+	dma_addr_t handle = 0;
+	void *buf;
+
+	flow->addr_mode[0] = ADDR_DIRECT;
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 0U);
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac1, 0, 0), 1U);
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac2, 0, 0), 2U);
+
+	/*
+	 * Ring 0: never configured (inited == false, buf_addr == NULL).
+	 * Must delete without touching uninitialized commonring->lock or DMA.
+	 */
+	msgbuf->flowrings[0]->inited = false;
+	env->bus_if.state = BRCMF_BUS_UP;
+	brcmf_msgbuf_delete_flowring(&env->drvr, 0);
+	KUNIT_EXPECT_NULL(test, flow->rings[0]);
+	KUNIT_EXPECT_EQ(test, env->ctrl_ring.w_ptr, (u16)0);
+
+	/*
+	 * Ring 1: previously initialized (reused flowid) but currently has
+	 * buf_addr == NULL (create worker has not run yet). Must delete host
+	 * state without sending FLOW_RING_DELETE or calling dma_free_coherent.
+	 */
+	brcmf_commonring_config(msgbuf->flowrings[1],
+				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+				BRCMF_H2D_TXFLOWRING_ITEMSIZE, NULL);
+	brcmf_msgbuf_delete_flowring(&env->drvr, 1);
+	KUNIT_EXPECT_NULL(test, flow->rings[1]);
+	KUNIT_EXPECT_EQ(test, env->ctrl_ring.w_ptr, (u16)0);
+
+	/*
+	 * Ring 2: allocated with real DMA buffer, bus DOWN -> frees DMA once
+	 * and removes host ring cleanly.
+	 */
+	buf = dma_alloc_coherent(&env->pdev->dev, dma_sz, &handle, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	msgbuf->flowring_dma_handle[2] = handle;
+	brcmf_commonring_config(msgbuf->flowrings[2],
+				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+				BRCMF_H2D_TXFLOWRING_ITEMSIZE, buf);
+	env->bus_if.state = BRCMF_BUS_DOWN;
+	brcmf_msgbuf_delete_flowring(&env->drvr, 2);
+	KUNIT_EXPECT_NULL(test, flow->rings[2]);
+	KUNIT_EXPECT_NULL(test, msgbuf->flowrings[2]->buf_addr);
+	KUNIT_EXPECT_EQ(test, msgbuf->flowring_dma_handle[2], (dma_addr_t)0);
+
+	brcmf_flowring_detach(flow);
+}
+
+static void brcmf_msgbuf_delete_resp_error_keeps_dma_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_flowring *flow = msgbuf->flow;
+	struct msgbuf_flowring_delete_resp resp = {};
+	u8 mac0[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x30 };
+	u8 mac1[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x31 };
+	u32 dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+	dma_addr_t handle = 0;
+	void *buf;
+
+	flow->addr_mode[0] = ADDR_DIRECT;
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 0U);
+	buf = dma_alloc_coherent(&env->pdev->dev, dma_sz, &handle, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	msgbuf->flowring_dma_handle[0] = handle;
+	brcmf_commonring_config(msgbuf->flowrings[0],
+				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+				BRCMF_H2D_TXFLOWRING_ITEMSIZE, buf);
+
+	resp.compl_hdr.flow_ring_id =
+		cpu_to_le16(BRCMF_H2D_MSGRING_FLOWRING_IDSTART);
+	resp.compl_hdr.status = cpu_to_le16(1);
+
+	brcmf_msgbuf_process_flow_ring_delete_response(msgbuf, &resp);
+
+	/*
+	 * The firmware refused the delete: the host ring goes, the DMA stays,
+	 * and flowid 0 is quarantined so subsequent creates cannot reuse it.
+	 */
+	KUNIT_EXPECT_NULL(test, flow->rings[0]);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, flow->quarantined));
+	KUNIT_EXPECT_PTR_EQ(test, msgbuf->flowrings[0]->buf_addr, buf);
+	KUNIT_EXPECT_EQ(test, msgbuf->flowring_dma_handle[0], handle);
+
+	/* Next create skips quarantined flowid 0 and allocates flowid 1. */
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 1U);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_create(flow, mac1, 0, 0),
+			BRCMF_FLOWRING_INVALID_ID);
+	brcmf_flowring_delete(flow, 1);
+
+	/* A late successful delete reclaims DMA and releases the quarantine. */
+	resp.compl_hdr.status = 0;
+	brcmf_msgbuf_process_flow_ring_delete_response(msgbuf, &resp);
+	KUNIT_EXPECT_NULL(test, flow->rings[0]);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, flow->quarantined));
+	KUNIT_EXPECT_NULL(test, msgbuf->flowrings[0]->buf_addr);
+	KUNIT_EXPECT_EQ(test, msgbuf->flowring_dma_handle[0], (dma_addr_t)0);
+
+	/* Once reclaimed, flowid 0 is available for allocation again. */
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 0U);
+	brcmf_flowring_delete(flow, 0);
+
+	brcmf_flowring_detach(flow);
+}
+
+static void brcmf_msgbuf_txflow_skips_uninit_and_null_buf_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+
+	/* Ring 0: uninitialized. */
+	msgbuf->flowrings[0]->inited = false;
+	brcmf_msgbuf_txflow(msgbuf, 0);
+	KUNIT_EXPECT_EQ(test, env->ring_bell_calls, 0U);
+
+	/* Ring 1: initialized with depth > 0 but buf_addr == NULL. */
+	brcmf_commonring_config(msgbuf->flowrings[1],
+				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+				BRCMF_H2D_TXFLOWRING_ITEMSIZE, NULL);
+	brcmf_msgbuf_txflow(msgbuf, 1);
+	KUNIT_EXPECT_EQ(test, env->ring_bell_calls, 0U);
+
+	brcmf_flowring_detach(msgbuf->flow);
+}
+
+static void brcmf_flowring_create_enqueues_before_worker_delete_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_flowring *flow = msgbuf->flow;
+	struct brcmf_msgbuf_work_item *work;
+	u8 mac0[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x40 };
+	struct sk_buff *skb, *skb2;
+	struct ethhdr *eh;
+
+	/* Hold flowring_work idle so we can inspect state before it runs. */
+	WRITE_ONCE(msgbuf->tx_suspended, true);
+	flow->addr_mode[0] = ADDR_DIRECT;
+
+	skb = alloc_skb(sizeof(*eh) + 16, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	eh = skb_put_zero(skb, sizeof(*eh));
+	ether_addr_copy(eh->h_dest, mac0);
+
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_tx_queue_data(&env->drvr, 0, skb), 0);
+	cancel_work_sync(&msgbuf->flowring_work);
+
+	KUNIT_ASSERT_NOT_NULL(test, flow->rings[0]);
+	KUNIT_EXPECT_EQ(test, skb_queue_len(&flow->rings[0]->skblist), 1U);
+
+	/*
+	 * Running the create worker against a down/missing interface deletes
+	 * the ring and finalizes the queued skb cleanly.
+	 */
+	work = brcmf_msgbuf_dequeue_work(msgbuf);
+	KUNIT_ASSERT_NOT_NULL(test, work);
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_flowring_create_worker(msgbuf, work),
+			BRCMF_FLOWRING_INVALID_ID);
+	kfree(work);
+	KUNIT_EXPECT_NULL(test, flow->rings[0]);
+
+	/* Late enqueue onto the deleted ring must fail safely without deref. */
+	skb2 = alloc_skb(sizeof(*eh) + 16, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb2);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_enqueue(flow, 0, skb2), 0U);
+	kfree_skb(skb2);
+
+	brcmf_flowring_detach(flow);
+}
+
+static void brcmf_flowring_closing_dedup_and_deleted_worker_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_flowring *flow = msgbuf->flow;
+	struct brcmf_msgbuf_work_item work = {};
+	struct net_device *ndev;
+	struct brcmf_if ifp = {};
+	u8 mac0[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x41 };
+	struct sk_buff *skb;
+
+	flow->addr_mode[0] = ADDR_DIRECT;
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 0U);
+	/* Duplicate create for the same key must not allocate a second slot. */
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0),
+			BRCMF_FLOWRING_INVALID_ID);
+	KUNIT_EXPECT_NULL(test, flow->rings[1]);
+
+	/* Closing rings refuse late opens and late enqueues. */
+	KUNIT_EXPECT_TRUE(test, brcmf_flowring_set_closing(flow, 0));
+	brcmf_flowring_open(flow, 0);
+	KUNIT_EXPECT_EQ(test, flow->rings[0]->status, RING_CLOSING);
+
+	skb = alloc_skb(64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_enqueue(flow, 0, skb), 0U);
+	kfree_skb(skb);
+
+	/* Delete ring and verify lookup/tid/ifidx/create_worker are NULL-safe. */
+	brcmf_flowring_delete(flow, 0);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_tid(flow, 0),
+			(u8)BRCMF_FLOWRING_INVALID_TID);
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_ifidx_get(flow, 0),
+			(u8)BRCMF_FLOWRING_INVALID_IFIDX);
+
+	ndev = alloc_netdev(0, "wlan%d", NET_NAME_ENUM, ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	netif_carrier_on(ndev);
+	ifp.ndev = ndev;
+	env->drvr.iflist[0] = &ifp;
+
+	work.flowid = 0;
+	work.ifidx = 0;
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_flowring_create_worker(msgbuf, &work),
+			BRCMF_FLOWRING_INVALID_ID);
+	KUNIT_EXPECT_EQ(test, msgbuf->flowring_dma_handle[0], (dma_addr_t)0);
+	KUNIT_EXPECT_EQ(test, env->ctrl_ring.w_ptr, (u16)0);
+
+	env->drvr.iflist[0] = NULL;
+	free_netdev(ndev);
+	brcmf_flowring_detach(flow);
+}
+
+static void brcmf_msgbuf_delete_flowring_after_ring_gone_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_flowring *flow = msgbuf->flow;
+	u8 mac0[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x42 };
+	u32 dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+	dma_addr_t handle = 0;
+	void *buf;
+
+	flow->addr_mode[0] = ADDR_DIRECT;
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 0U);
+	buf = dma_alloc_coherent(&env->pdev->dev, dma_sz, &handle, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	msgbuf->flowring_dma_handle[0] = handle;
+	brcmf_commonring_config(msgbuf->flowrings[0],
+				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+				BRCMF_H2D_TXFLOWRING_ITEMSIZE, buf);
+
+	/* Delete host ring first; subsequent delete_flowring/delete_peer must not deref NULL. */
+	brcmf_flowring_delete(flow, 0);
+	env->bus_if.state = BRCMF_BUS_UP;
+	brcmf_msgbuf_delete_flowring(&env->drvr, 0);
+	KUNIT_EXPECT_EQ(test, env->ctrl_ring.w_ptr, (u16)0);
+	brcmf_flowring_delete_peer(flow, 0, mac0);
+	brcmf_flowring_configure_addr_mode(flow, 0, ADDR_INDIRECT);
+
+	brcmf_msgbuf_remove_flowring(msgbuf, 0);
+	brcmf_flowring_detach(flow);
+}
+
+static unsigned int
+brcmf_msgbuf_kunit_count_deletes(struct brcmf_msgbuf_flowring_kunit_env *env,
+				 u16 flowid)
+{
+	unsigned int i, count = 0;
+
+	for (i = 0; i < env->ctrl_ring.w_ptr; i++) {
+		struct msgbuf_tx_flowring_delete_req *req =
+			(void *)&env->ctrl_buf[i * env->ctrl_ring.item_len];
+
+		if (req->msg.msgtype == MSGBUF_TYPE_FLOW_RING_DELETE &&
+		    le16_to_cpu(req->flow_ring_id) ==
+		    flowid + BRCMF_H2D_MSGRING_FLOWRING_IDSTART)
+			count++;
+	}
+	return count;
+}
+
+/*
+ * Open two rings of interface 0 and delete them as a link down does. @bell runs
+ * when the delete of ring 0 is submitted. It stands for what another thread did
+ * while that delete waited for outstanding frames.
+ */
+static struct brcmf_msgbuf_flowring_kunit_env *
+brcmf_msgbuf_kunit_delete_two(struct kunit *test, int (*bell)(void *ctx))
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	u32 dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_flowring *flow = msgbuf->flow;
+	u8 peer[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x50 };
+	static const u8 prio[2] = { 0, 6 };
+	void *buf;
+	u32 i;
+
+	env->bus_if.state = BRCMF_BUS_UP;
+	brcmf_commonring_register_cb(&env->ctrl_ring, bell, NULL, NULL, NULL,
+				     NULL, env);
+	flow->addr_mode[0] = ADDR_INDIRECT;
+	flow->addr_mode[1] = ADDR_DIRECT;
+	for (i = 0; i < 2; i++) {
+		KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, peer, prio[i], 0), i);
+		buf = dma_alloc_coherent(&env->pdev->dev, dma_sz,
+					 &msgbuf->flowring_dma_handle[i],
+					 GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, buf);
+		brcmf_commonring_config(msgbuf->flowrings[i],
+					BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+					BRCMF_H2D_TXFLOWRING_ITEMSIZE, buf);
+		brcmf_flowring_open(flow, i);
+	}
+
+	brcmf_flowring_delete_peer(flow, 0, peer);
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_kunit_count_deletes(env, 0), 1U);
+	return env;
+}
+
+static int brcmf_msgbuf_kunit_bell_close_ring1(void *ctx)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env = ctx;
+
+	if (!env->ring_bell_calls++)
+		brcmf_flowring_set_closing(env->msgbuf->flow, 1);
+	return 0;
+}
+
+/* A ring that another thread is deleting must not be deleted twice. */
+static void brcmf_flowring_concurrent_delete_once_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_kunit_delete_two(test,
+					      brcmf_msgbuf_kunit_bell_close_ring1);
+
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_kunit_count_deletes(env, 1), 0U);
+
+	env->bus_if.state = BRCMF_BUS_DOWN;
+	brcmf_flowring_detach(env->msgbuf->flow);
+}
+
+static int brcmf_msgbuf_kunit_bell_reuse_ring1(void *ctx)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env = ctx;
+	struct brcmf_flowring *flow = env->msgbuf->flow;
+	u8 other[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x51 };
+
+	if (!env->ring_bell_calls++) {
+		brcmf_flowring_delete(flow, 1);
+		brcmf_flowring_open(flow, brcmf_flowring_create(flow, other, 0, 1));
+	}
+	return 0;
+}
+
+/* A ring id that another interface has reused must keep its ring. */
+static void brcmf_flowring_delete_spares_reused_id_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_kunit_delete_two(test,
+					      brcmf_msgbuf_kunit_bell_reuse_ring1);
+	struct brcmf_flowring *flow = env->msgbuf->flow;
+
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_ifidx_get(flow, 1), 1);
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_kunit_count_deletes(env, 1), 0U);
+	KUNIT_ASSERT_NOT_NULL(test, flow->rings[1]);
+	KUNIT_EXPECT_EQ(test, flow->rings[1]->status, RING_OPEN);
+
+	env->bus_if.state = BRCMF_BUS_DOWN;
+	brcmf_flowring_detach(flow);
+}
+
+static void brcmf_msgbuf_create_worker_closing_and_retained_dma_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_flowring *flow = msgbuf->flow;
+	struct brcmf_msgbuf_work_item work = {};
+	struct msgbuf_flowring_delete_resp resp = {};
+	struct net_device *ndev;
+	struct brcmf_if ifp = {};
+	u8 mac0[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x60 };
+	u8 mac1[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x61 };
+	u32 dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+	dma_addr_t retained_handle = 0;
+	void *retained_buf;
+
+	ndev = alloc_netdev(0, "wlan%d", NET_NAME_ENUM, ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	netif_carrier_on(ndev);
+	ifp.ndev = ndev;
+	env->drvr.iflist[0] = &ifp;
+	flow->addr_mode[0] = ADDR_DIRECT;
+
+	/* Closing ring must be rejected by tid lookup and create worker. */
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 0U);
+	KUNIT_ASSERT_TRUE(test, brcmf_flowring_set_closing(flow, 0));
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_tid(flow, 0),
+			(u8)BRCMF_FLOWRING_INVALID_TID);
+	work.flowid = 0;
+	work.ifidx = 0;
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_flowring_create_worker(msgbuf, &work),
+			BRCMF_FLOWRING_INVALID_ID);
+	KUNIT_EXPECT_NULL(test, msgbuf->flowrings[0]->buf_addr);
+	KUNIT_EXPECT_EQ(test, msgbuf->flowring_dma_handle[0], (dma_addr_t)0);
+	KUNIT_EXPECT_EQ(test, env->ctrl_ring.w_ptr, (u16)0);
+
+	/* Spurious failed-delete without DMA must not quarantine the flowid. */
+	resp.compl_hdr.flow_ring_id =
+		cpu_to_le16(BRCMF_H2D_MSGRING_FLOWRING_IDSTART);
+	resp.compl_hdr.status = cpu_to_le16(1);
+	brcmf_msgbuf_process_flow_ring_delete_response(msgbuf, &resp);
+	KUNIT_EXPECT_NULL(test, flow->rings[0]);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, flow->quarantined));
+
+	/* Pre-existing retained DMA buffer must not be overwritten or leaked. */
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac1, 0, 0), 0U);
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 1U);
+	retained_buf = dma_alloc_coherent(&env->pdev->dev, dma_sz,
+					  &retained_handle, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, retained_buf);
+	msgbuf->flowring_dma_handle[1] = retained_handle;
+	brcmf_commonring_config(msgbuf->flowrings[1],
+				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+				BRCMF_H2D_TXFLOWRING_ITEMSIZE, retained_buf);
+
+	work.flowid = 1;
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_flowring_create_worker(msgbuf, &work),
+			BRCMF_FLOWRING_INVALID_ID);
+	KUNIT_EXPECT_PTR_EQ(test, msgbuf->flowrings[1]->buf_addr, retained_buf);
+	KUNIT_EXPECT_EQ(test, msgbuf->flowring_dma_handle[1], retained_handle);
+	KUNIT_EXPECT_EQ(test, env->ctrl_ring.w_ptr, (u16)0);
+
+	/*
+	 * Normal create configures the pre-initialized flowring under lock,
+	 * submits FLOW_RING_CREATE, and allows locked write_available in txflow.
+	 */
+	work.flowid = 0;
+	brcmf_commonring_register_cb(&env->ctrl_ring, brcmf_msgbuf_kunit_ring_bell,
+				     NULL, NULL, NULL, NULL, env);
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_flowring_create_worker(msgbuf, &work),
+			0U);
+	KUNIT_EXPECT_NOT_NULL(test, msgbuf->flowrings[0]->buf_addr);
+	KUNIT_EXPECT_EQ(test, env->ctrl_ring.w_ptr, (u16)1);
+	brcmf_flowring_open(flow, 0);
+	brcmf_msgbuf_txflow(msgbuf, 0);
+
+	brcmf_msgbuf_remove_flowring(msgbuf, 0);
+	brcmf_msgbuf_remove_flowring(msgbuf, 1);
+	env->drvr.iflist[0] = NULL;
+	free_netdev(ndev);
+	brcmf_flowring_detach(flow);
+}
+
+static int brcmf_msgbuf_kunit_ring_bell_fail(void *ctx)
+{
+	return -EIO;
+}
+
+static int brcmf_msgbuf_kunit_close_on_wptr(void *ctx)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env = ctx;
+
+	brcmf_flowring_set_closing(env->msgbuf->flow, 0);
+	return 0;
+}
+
+static void brcmf_msgbuf_create_worker_serializes_with_delete_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_flowring *flow = msgbuf->flow;
+	struct brcmf_msgbuf_work_item work = {};
+	struct msgbuf_common_hdr *hdr0, *hdr1;
+	struct net_device *ndev;
+	struct brcmf_if ifp = {};
+	u8 mac0[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x62 };
+	u8 mac1[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x63 };
+
+	ndev = alloc_netdev(0, "wlan%d", NET_NAME_ENUM, ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	netif_carrier_on(ndev);
+	ifp.ndev = ndev;
+	env->drvr.iflist[0] = &ifp;
+	env->bus_if.state = BRCMF_BUS_UP;
+	flow->addr_mode[0] = ADDR_DIRECT;
+
+	/*
+	 * Full CONTROL_SUBMIT ring: create must fail without ever publishing
+	 * flowring->buf_addr, freeing DMA and deleting the host ring cleanly.
+	 */
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 0U);
+	env->ctrl_ring.r_ptr = 0;
+	env->ctrl_ring.w_ptr = env->ctrl_ring.depth - 1;
+	work.flowid = 0;
+	work.ifidx = 0;
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_flowring_create_worker(msgbuf, &work),
+			BRCMF_FLOWRING_INVALID_ID);
+	KUNIT_EXPECT_NULL(test, flow->rings[0]);
+	KUNIT_EXPECT_NULL(test, msgbuf->flowrings[0]->buf_addr);
+	KUNIT_EXPECT_EQ(test, msgbuf->flowring_dma_handle[0], (dma_addr_t)0);
+
+	/*
+	 * Once create acquires CONTROL_SUBMIT and publishes buf_addr under
+	 * flowring->lock, FLOW_RING_CREATE is enqueued before CONTROL_SUBMIT
+	 * is released, so any concurrent delete enqueues FLOW_RING_DELETE
+	 * strictly afterwards (never an unmatched delete on a freed flowid).
+	 */
+	brcmf_commonring_config(&env->ctrl_ring, 8, 64, env->ctrl_buf);
+	brcmf_commonring_register_cb(&env->ctrl_ring,
+				     brcmf_msgbuf_kunit_ring_bell,
+				     NULL, NULL, NULL, NULL, env);
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac0, 0, 0), 0U);
+	brcmf_commonring_register_cb(msgbuf->flowrings[0],
+				     brcmf_msgbuf_kunit_ring_bell,
+				     NULL, NULL, NULL,
+				     brcmf_msgbuf_kunit_close_on_wptr, env);
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_flowring_create_worker(msgbuf, &work),
+			0U);
+	KUNIT_EXPECT_NOT_NULL(test, msgbuf->flowrings[0]->buf_addr);
+	KUNIT_ASSERT_EQ(test, env->ctrl_ring.w_ptr, (u16)1);
+
+	brcmf_msgbuf_delete_flowring(&env->drvr, 0);
+	KUNIT_ASSERT_EQ(test, env->ctrl_ring.w_ptr, (u16)2);
+	hdr0 = (void *)&env->ctrl_buf[0 * env->ctrl_ring.item_len];
+	hdr1 = (void *)&env->ctrl_buf[1 * env->ctrl_ring.item_len];
+	KUNIT_EXPECT_EQ(test, hdr0->msgtype, (u8)MSGBUF_TYPE_FLOW_RING_CREATE);
+	KUNIT_EXPECT_EQ(test, hdr1->msgtype, (u8)MSGBUF_TYPE_FLOW_RING_DELETE);
+
+	/*
+	 * Control ring write_complete failure must roll back buf_addr and the
+	 * host ring before releasing CONTROL_SUBMIT so a waiter cannot send
+	 * an unmatched FLOW_RING_DELETE.
+	 */
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, mac1, 0, 0), 1U);
+	brcmf_commonring_register_cb(&env->ctrl_ring,
+				     brcmf_msgbuf_kunit_ring_bell_fail,
+				     NULL, NULL, NULL, NULL, env);
+	work.flowid = 1;
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_flowring_create_worker(msgbuf, &work),
+			BRCMF_FLOWRING_INVALID_ID);
+	KUNIT_EXPECT_NULL(test, flow->rings[1]);
+	KUNIT_EXPECT_NULL(test, msgbuf->flowrings[1]->buf_addr);
+	KUNIT_EXPECT_EQ(test, msgbuf->flowring_dma_handle[1], (dma_addr_t)0);
+
+	brcmf_msgbuf_remove_flowring(msgbuf, 0);
+	env->drvr.iflist[0] = NULL;
+	free_netdev(ndev);
+	brcmf_flowring_detach(flow);
+}
+
+static void brcmf_msgbuf_detach_frees_quarantined_dma_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env;
+	struct msgbuf_flowring_delete_resp resp = {};
+	struct brcmf_msgbuf *msgbuf;
+	u8 mac0[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x70 };
+	u8 mac1[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x71 };
+	u32 dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+	dma_addr_t handle0 = 0, handle1 = 0;
+	void *buf0, *buf1;
+	u16 i;
+
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+	env->pdev = kunit_platform_device_alloc(test, "brcmf-msgbuf-detach-dma",
+						PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, env->pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, env->pdev), 0);
+	KUNIT_ASSERT_EQ(test,
+			dma_coerce_mask_and_coherent(&env->pdev->dev,
+						     DMA_BIT_MASK(64)),
+			0);
+
+	env->bus_if.dev = &env->pdev->dev;
+	env->bus_if.drvr = &env->drvr;
+	env->bus_if.state = BRCMF_BUS_DOWN;
+	env->drvr.bus_if = &env->bus_if;
+	env->drvr.proto = &env->proto;
+	env->drvr.wiphy = &env->wiphy;
+	dev_set_drvdata(&env->pdev->dev, &env->bus_if);
+
+	msgbuf = kzalloc_obj(*msgbuf, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf);
+	msgbuf->drvr = &env->drvr;
+	msgbuf->max_flowrings = 2;
+	msgbuf->flow_map = kzalloc_objs(unsigned long,
+					BITS_TO_LONGS(msgbuf->max_flowrings),
+					GFP_KERNEL);
+	msgbuf->txstatus_done_map = kzalloc_objs(unsigned long,
+						 BITS_TO_LONGS(msgbuf->max_flowrings),
+						 GFP_KERNEL);
+	msgbuf->flowring_dma_handle = kzalloc_objs(*msgbuf->flowring_dma_handle,
+						   msgbuf->max_flowrings,
+						   GFP_KERNEL);
+	msgbuf->txflow_wq = alloc_ordered_workqueue("brcmf_msgbuf_kunit_dma", 0);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->flow_map);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->txstatus_done_map);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->flowring_dma_handle);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->txflow_wq);
+
+	for (i = 0; i < msgbuf->max_flowrings; i++) {
+		env->flowring_ptrs[i] = &env->flow_rings[i];
+		brcmf_msgbuf_init_flowring(&env->flow_rings[i]);
+	}
+	msgbuf->flowrings = env->flowring_ptrs;
+	msgbuf->flow = brcmf_flowring_attach(&env->pdev->dev,
+					     msgbuf->max_flowrings);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->flow);
+	INIT_WORK(&msgbuf->txflow_work, brcmf_msgbuf_txflow_worker);
+	INIT_WORK(&msgbuf->flowring_work, brcmf_msgbuf_flowring_worker);
+	INIT_LIST_HEAD(&msgbuf->work_queue);
+	spin_lock_init(&msgbuf->flowring_work_lock);
+	env->proto.pd = msgbuf;
+
+	msgbuf->flow->addr_mode[0] = ADDR_DIRECT;
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(msgbuf->flow, mac0, 0, 0), 0U);
+	KUNIT_ASSERT_EQ(test, brcmf_flowring_create(msgbuf->flow, mac1, 0, 0), 1U);
+
+	buf0 = dma_alloc_coherent(&env->pdev->dev, dma_sz, &handle0, GFP_KERNEL);
+	buf1 = dma_alloc_coherent(&env->pdev->dev, dma_sz, &handle1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf0);
+	KUNIT_ASSERT_NOT_NULL(test, buf1);
+
+	msgbuf->flowring_dma_handle[0] = handle0;
+	brcmf_commonring_config(msgbuf->flowrings[0],
+				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+				BRCMF_H2D_TXFLOWRING_ITEMSIZE, buf0);
+	msgbuf->flowring_dma_handle[1] = handle1;
+	brcmf_commonring_config(msgbuf->flowrings[1],
+				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+				BRCMF_H2D_TXFLOWRING_ITEMSIZE, buf1);
+
+	/* Quarantine ring 0 via failed delete while keeping ring 1 active. */
+	resp.compl_hdr.flow_ring_id =
+		cpu_to_le16(BRCMF_H2D_MSGRING_FLOWRING_IDSTART);
+	resp.compl_hdr.status = cpu_to_le16(1);
+	brcmf_msgbuf_process_flow_ring_delete_response(msgbuf, &resp);
+	KUNIT_EXPECT_NULL(test, msgbuf->flow->rings[0]);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, msgbuf->flow->quarantined));
+	KUNIT_EXPECT_PTR_EQ(test, env->flow_rings[0].buf_addr, buf0);
+
+	/* Detach must reclaim both the active ring and the quarantined DMA. */
+	brcmf_proto_msgbuf_detach(&env->drvr);
+	KUNIT_EXPECT_NULL(test, env->proto.pd);
+	KUNIT_EXPECT_NULL(test, env->flow_rings[0].buf_addr);
+	KUNIT_EXPECT_NULL(test, env->flow_rings[1].buf_addr);
+}
+
 static struct kunit_case brcmf_msgbuf_detach_cases[] = {
 	KUNIT_CASE(brcmf_msgbuf_detach_stops_queued_txflow_before_free_test),
 	KUNIT_CASE(brcmf_msgbuf_txflow_worker_skips_when_suspended_test),
+	KUNIT_CASE(brcmf_flowring_create_full_returns_invalid_id_test),
+	KUNIT_CASE(brcmf_msgbuf_remove_flowring_idempotent_and_null_safe_test),
+	KUNIT_CASE(brcmf_msgbuf_delete_flowring_skips_uninit_and_unalloc_test),
+	KUNIT_CASE(brcmf_msgbuf_delete_resp_error_keeps_dma_test),
+	KUNIT_CASE(brcmf_msgbuf_txflow_skips_uninit_and_null_buf_test),
+	KUNIT_CASE(brcmf_flowring_create_enqueues_before_worker_delete_test),
+	KUNIT_CASE(brcmf_flowring_closing_dedup_and_deleted_worker_test),
+	KUNIT_CASE(brcmf_msgbuf_delete_flowring_after_ring_gone_test),
+	KUNIT_CASE(brcmf_flowring_concurrent_delete_once_test),
+	KUNIT_CASE(brcmf_flowring_delete_spares_reused_id_test),
+	KUNIT_CASE(brcmf_msgbuf_create_worker_closing_and_retained_dma_test),
+	KUNIT_CASE(brcmf_msgbuf_create_worker_serializes_with_delete_test),
+	KUNIT_CASE(brcmf_msgbuf_detach_frees_quarantined_dma_test),
 	{}
 };
 

@@ -214,3 +214,28 @@
 #include "t8152-j873-usb.dtsi"
 #include "t8152-j873-usb4.dtsi"
 #include "t8152-j833ct-usb4-port2.dtsi"
+#include "t8152-j873-nvme.dtsi"
+#include "t8152-j873-qspi.dtsi"
+
+/*
+ * Internal PCIe, wired as on the J873g (the same reset lines, DART streams
+ * and interrupts in the ADTs): the N1 radio on port 0 and Ethernet on port 2.
+ */
+#include "t8152-pcie-n1.dtsi"
+#include "t8152-j873-ethernet.dtsi"
+
+&pcie0_dart {
+	status = "okay";
+};
+
+&n1_control {
+	firmware-name = "apple/centauri/j833ct-ftab.bin";
+};
+
+/*
+ * The partition is the J873g's. The boot loader does not check it against
+ * the ADT of this Mac, so nothing may write there until that is done.
+ */
+&nvram {
+	read-only;
+};

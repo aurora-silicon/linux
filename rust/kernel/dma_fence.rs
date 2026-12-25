@@ -10,6 +10,7 @@ use crate::{
     sync::LockClassKey,
     types::Opaque, //
 };
+use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -269,8 +270,6 @@ pub struct FenceObject<T: FenceOps> {
 }
 
 impl<T: FenceOps> FenceObject<T> {
-    const SIZE: usize = core::mem::size_of::<Self>();
-
     const VTABLE: bindings::dma_fence_ops = bindings::dma_fence_ops {
         get_driver_name: Some(get_driver_name_cb::<T>),
         get_timeline_name: Some(get_timeline_name_cb::<T>),
@@ -401,6 +400,19 @@ unsafe impl<T: FenceOps> Sync for UserFence<T> {}
 // SAFETY: The API for these objects is thread safe
 unsafe impl<T: FenceOps> Send for UserFence<T> {}
 
+/// Memory for one fence, which has no context and no sequence number yet.
+///
+/// This lets a caller allocate where it may sleep, and create the fence later with
+/// [`FenceContexts::new_fence_in`], in the order in which the fences are published.
+pub struct FenceMemory<T: FenceOps>(KBox<MaybeUninit<FenceObject<T>>>);
+
+impl<T: FenceOps> FenceMemory<T> {
+    /// Allocate memory for one fence.
+    pub fn new(flags: crate::alloc::Flags) -> Result<Self> {
+        Ok(Self(KBox::new_uninit(flags | __GFP_ZERO)?))
+    }
+}
+
 /// An array of fence contexts, out of which fences can be created.
 pub struct FenceContexts {
     start: u64,
@@ -450,24 +462,22 @@ impl FenceContexts {
         inner: T,
         flags: crate::alloc::Flags,
     ) -> Result<UniqueFence<T>> {
+        self.new_fence_in(context, inner, FenceMemory::new(flags)?)
+    }
+
+    /// Create a fence in memory which was allocated before. The fence gets its sequence
+    /// number here, not when the memory was allocated.
+    pub fn new_fence_in<T: FenceOps>(
+        &self,
+        context: u32,
+        inner: T,
+        memory: FenceMemory<T>,
+    ) -> Result<UniqueFence<T>> {
         if context > self.count {
             return Err(EINVAL);
         }
 
-        // SAFETY: krealloc is always safe to call like this
-        let p = unsafe {
-            bindings::krealloc_node_align(
-                core::ptr::null_mut(),
-                FenceObject::<T>::SIZE,
-                1,
-                flags.as_raw() | bindings::__GFP_ZERO,
-                bindings::NUMA_NO_NODE,
-            ) as *mut FenceObject<T>
-        };
-
-        if p.is_null() {
-            return Err(ENOMEM);
-        }
+        let p = KBox::into_raw(memory.0).cast::<FenceObject<T>>();
 
         let seqno = self.seqnos[context as usize].fetch_add(1, Ordering::Relaxed);
 

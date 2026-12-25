@@ -480,6 +480,17 @@ const GLOBAL_TAB_T602X: &[u8] = &[
     0, 2, 2, 1, 1, 90, 75, 1, 1, 1, 2, 90, 75, 1, 1, 1, 2, 90, 75, 1, 1, 1, 1, 90, 75, 1, 1,
 ];
 
+impl V27_2SocParams {
+    /// Whether all compute goes through one firmware queue. On M1 Pro, with several compute
+    /// queues busy, a command can stop making progress until the firmware's compute watchdog
+    /// kills it (linux#7359). M1 Max and Ultra share the GPU design but have not been tested.
+    /// The cost: the queue runs in order, so a job waits for all compute queued before it, other
+    /// programs' too, and a render that waits for such a job is late as well.
+    pub(crate) const fn single_compute_queue(&self) -> bool {
+        self.gpu_core_id == GPU_CORE_G13S
+    }
+}
+
 pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 8] = [
     V27_2SocParams {
         chip_id: 0x8103,
@@ -1208,6 +1219,7 @@ fn put_aux_pstates(
 /// MMIO register table, optional Fender SRAM mapping, chip/revision/topology
 /// fields, per-family inline words, kick masks, core masks, operating-point
 /// tables, and optional CS/AFR auxiliary tables.
+#[inline(never)]
 pub(crate) fn populate_v27_2_hwdata(
     board: &V27_2BoardInput<'_>,
     uat: Option<&Uat>,
@@ -1706,6 +1718,7 @@ fn populate_controller_g14g(
 /// Populate the power/thermal controller buffer (`layout.controller_bytes`)
 /// in the family's layout (relocating from G14G runs, installing `dpe_ppt`,
 /// per-sensor coefficients, and second-die masks where applicable).
+#[inline(never)]
 pub(crate) fn populate_v27_2_controller(
     board: &V27_2BoardInput<'_>,
     temp_gen_va: u64,
@@ -1740,12 +1753,10 @@ pub(crate) fn populate_v27_2_controller(
     }
 
     if let Some((at, _)) = layout.dpe_ppt {
-        let mut ppt = [0u8; v27_2_abi::DPE_PPT_BYTES];
-        build_dpe_ppt(soc, board.pwr.perf_states, &mut ppt)?;
-        policy
-            .get_mut(at..at + ppt.len())
-            .ok_or(EINVAL)?
-            .copy_from_slice(&ppt);
+        let dst = policy
+            .get_mut(at..at + v27_2_abi::DPE_PPT_BYTES)
+            .ok_or(EINVAL)?;
+        build_dpe_ppt(soc, board.pwr.perf_states, dst)?;
     }
 
     if !soc.unk_coef_a.is_empty() && !soc.unk_coef_b.is_empty() {
@@ -1784,6 +1795,7 @@ pub(crate) fn populate_v27_2_controller(
 /// Populate the shared Globals buffer (`layout.globals_bytes`) including
 /// `#6047` `GLOBALS_PROGRESS` watchdog, shared power tables / G14X DPE mirror,
 /// and `fwutil_tunables`.
+#[inline(never)]
 pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8]) -> Result {
     let soc = board.soc;
     let layout = soc.layout;
@@ -1846,7 +1858,8 @@ pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8
             let _ = put_shared2(data, GLOBALS_SHARED2_OFF, soc, pwr.perf_states)?;
         }
         if let Some((_, mirror)) = layout.dpe_ppt {
-            let mut ppt = [0u8; v27_2_abi::DPE_PPT_BYTES];
+            let mut ppt: KVec<u8> = KVec::with_capacity(v27_2_abi::DPE_PPT_BYTES, GFP_KERNEL)?;
+            ppt.resize(v27_2_abi::DPE_PPT_BYTES, 0, GFP_KERNEL)?;
             build_dpe_ppt(soc, pwr.perf_states, &mut ppt)?;
             let start = v27_2_abi::DPE_PPT_SHARED1;
             data.get_mut(mirror + start..mirror + ppt.len())
@@ -1881,6 +1894,7 @@ pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8
 
 /// Populate the shared Power record (`0x6a0` bytes). On G14, mirrors thermal
 /// words from the already-populated `controller` slice.
+#[inline(never)]
 pub(crate) fn populate_v27_2_power(
     board: &V27_2BoardInput<'_>,
     controller: &[u8],
@@ -1966,6 +1980,7 @@ pub(crate) fn populate_v27_2_power(
 
 /// Populate the shared Control region (`layout.control_bytes`): installs the
 /// cache-flush ring pointers and sets `install_request = 1`.
+#[inline(never)]
 pub(crate) fn populate_v27_2_control(
     layout: &Layout,
     flush_state_va: u64,

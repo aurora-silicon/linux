@@ -21,6 +21,7 @@ enum avd_frame_state {
 	AVD_FRAME_RESERVED,	/* 1: codec is filling it on the CPU */
 	AVD_FRAME_SUBMITTED,	/* 3: owned by firmware */
 	AVD_FRAME_DONE,		/* completion seen, waiting for in-order retire */
+	AVD_FRAME_PREPARING,	/* attaching CAPTURE dma_resv fence outside queue_mutex */
 };
 
 /* Codec says what must finish before this frame may be submitted. */
@@ -60,6 +61,8 @@ struct avd_frame {
 	/* Tagged VP event and CPU codec callback, independent of PP retirement. */
 	bool vp_done;
 	bool vp_retired;
+	/* Omit AVDQ_FLAG_VP_DONE when no other frame can overlap VP with PP. */
+	bool skip_vp_done;
 	/* VP to PP instruction FIFO for this frame (open backends). */
 	dma_addr_t fifo_iova;
 	/*

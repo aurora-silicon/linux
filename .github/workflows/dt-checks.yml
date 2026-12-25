@@ -15,6 +15,7 @@ on:
       - 'scripts/dtc/**'
       - 'drivers/gpu/drm/asahi/gpu-regslot-facts.json'
       - 'tools/aurora-fwabi/gpu-regslot-check.py'
+      - 'tools/aurora-fwabi/variants*'
       - '.github/workflows/dt-checks.yml'
   push:
     branches: [main]
@@ -25,6 +26,7 @@ on:
       - 'scripts/dtc/**'
       - 'drivers/gpu/drm/asahi/gpu-regslot-facts.json'
       - 'tools/aurora-fwabi/gpu-regslot-check.py'
+      - 'tools/aurora-fwabi/variants*'
       - '.github/workflows/dt-checks.yml'
   workflow_dispatch:
 
@@ -122,6 +124,12 @@ jobs:
             --composer "$inputs/compose_stage2.py" --aura "$inputs/aura.bin" \
             --uboot "$inputs/u-boot-nodtb.bin" --commit "$(git rev-parse HEAD)"
 
+      - name: Every variant of every Mac is covered
+        if: ${{ !cancelled() && steps.dt.outputs.base != '' }}
+        run: |
+          python3 -I tools/aurora-fwabi/variants.py --check \
+            --dtb-dir "$RUNNER_TEMP/dt/out-head/arch/arm64/boot/dts/apple"
+
       - name: ADT coverage, base vs head
         if: ${{ !cancelled() && steps.dt.outputs.base != '' }}
         env:
@@ -162,6 +170,25 @@ jobs:
             --dtb-dir "$RUNNER_TEMP/dt/out-head/arch/arm64/boot/dts/apple" \
             --baseline-dtb-dir "$RUNNER_TEMP/dt/out-base/arch/arm64/boot/dts/apple" \
             2>&1 | tee "$RUNNER_TEMP/dt/sibling-drift.log"
+
+      # A part that a whole board lacks: the drift check above doesn't see it.
+      - name: Every Mac has the parts its type needs
+        if: ${{ !cancelled() && steps.dt.outputs.base != '' }}
+        run: |
+          python3 scripts/dtc/apple-board-parts-test.py
+          python3 scripts/dtc/apple-board-parts.py --report \
+            --dtb-dir "$RUNNER_TEMP/dt/out-head/arch/arm64/boot/dts/apple"
+
+      # U-Boot can't start a Mac whose chip, die or device registers are missing
+      # from its memory map (u-boot#156, u-boot#157). U-Boot's change goes first.
+      - name: U-Boot's memory map covers every Mac
+        if: ${{ !cancelled() && steps.dt.outputs.base != '' }}
+        run: |
+          git clone --quiet --depth 1 --filter=blob:none --sparse \
+            https://github.com/aurora-silicon/u-boot "$RUNNER_TEMP/u-boot"
+          git -C "$RUNNER_TEMP/u-boot" sparse-checkout set arch/arm/mach-apple drivers tools
+          python3 -I "$RUNNER_TEMP/u-boot/tools/apple_io_map_check.py" \
+            "$RUNNER_TEMP/dt/out-head/arch/arm64/boot/dts/apple"
 
       - name: Keep the warning lists
         if: always()

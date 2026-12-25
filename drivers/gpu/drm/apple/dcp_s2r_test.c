@@ -237,6 +237,7 @@ static struct dcp_s2r_test_ctx *dcp_s2r_test_setup(struct kunit *test,
 	ctx->dcp_dart.init_name = "dcp-s2r-dcp-dart";
 	ctx->disp_dart.init_name = "dcp-s2r-disp-dart";
 
+	spin_lock_init(&ctx->dcp->mode_state.lock);
 	ctx->dcp->dev = &ctx->dev;
 	ctx->dcp->hw = *hw;
 	ctx->dcp->rtk = (struct apple_rtkit *)1;
@@ -314,9 +315,11 @@ static void dcp_s2r_t8103_warm_restart_wake_order(struct kunit *test)
 	 * warm restart (iomfb_opaque_x_restarted()); this pipe keeps its state.
 	 */
 	atomic_set(&ctx->dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+	WRITE_ONCE(ctx->dcp->panel_curve_checked, true);
 	KUNIT_ASSERT_EQ(test, dcp_s2r_warm_restart(ctx->dcp), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->dcp->iomfb.opaque_x_state),
 			IOMFB_OPAQUE_X_READY);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp->panel_curve_checked));
 	KUNIT_EXPECT_EQ(test, ctx->nops, 4U);
 	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
 	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_S2R_TEST_DCP_STREAMS_ON);
@@ -1296,16 +1299,14 @@ static void dcp_hib_test_noop_work(struct work_struct *work)
 {
 }
 
-static void dcp_hib_t8103_13_5_can_restart_and_freeze(struct kunit *test)
+static void dcp_hib_13_5_test_hws(struct kunit *test,
+				  const struct apple_dcp_hw_data *const *hws,
+				  size_t count)
 {
-	static const struct apple_dcp_hw_data *const hws[] = {
-		&apple_dcp_hw_t8103,
-		&apple_dcp_hw_t8103_dcpext,
-	};
 	u32 dummy_shmem;
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+	for (i = 0; i < count; i++) {
 		struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, hws[i]);
 		struct apple_dcp *dcp = ctx->dcp;
 		struct device *dev = dcp->dev;
@@ -1371,10 +1372,7 @@ static void dcp_hib_t8103_13_5_can_restart_and_freeze(struct kunit *test)
 			if (i == 0) {
 				avep = kunit_kzalloc(test, sizeof(*avep), GFP_KERNEL);
 				KUNIT_ASSERT_NOT_NULL(test, avep);
-				spin_lock_init(&avep->lock);
-				mutex_init(&avep->tx_lock);
-				INIT_LIST_HEAD(&avep->compact_cmds);
-				init_waitqueue_head(&avep->compact_orphan_wq);
+				afk_ep_init_state(avep);
 				dcp->avep = avep;
 			}
 			WRITE_ONCE(dcp->active, true);
@@ -1397,6 +1395,26 @@ static void dcp_hib_t8103_13_5_can_restart_and_freeze(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp->ch_cmd.depth, 0);
 		KUNIT_EXPECT_EQ(test, dcp->ch_cb.depth, 0);
 	}
+}
+
+static void dcp_hib_t8103_13_5_can_restart_and_freeze(struct kunit *test)
+{
+	static const struct apple_dcp_hw_data *const hws[] = {
+		&apple_dcp_hw_t8103,
+		&apple_dcp_hw_t8103_dcpext,
+	};
+
+	dcp_hib_13_5_test_hws(test, hws, ARRAY_SIZE(hws));
+}
+
+static void dcp_hib_t8112_13_5_can_restart_and_freeze(struct kunit *test)
+{
+	static const struct apple_dcp_hw_data *const hws[] = {
+		&apple_dcp_hw_t8112,
+		&apple_dcp_hw_t8112_dcpext,
+	};
+
+	dcp_hib_13_5_test_hws(test, hws, ARRAY_SIZE(hws));
 }
 
 #define DCP_HIB_PIODMA_TEST_SLOTS	4
@@ -1578,6 +1596,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),
 	KUNIT_CASE(dcp_hib_t8103_13_5_can_restart_and_freeze),
+	KUNIT_CASE(dcp_hib_t8112_13_5_can_restart_and_freeze),
 	KUNIT_CASE(dcp_hib_release_memdescs_unmaps_piodma),
 #endif
 	{}

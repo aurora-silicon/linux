@@ -582,6 +582,7 @@ static int cs42l42_set_jack(struct snd_soc_component *component, struct snd_soc_
 			snd_soc_jack_report(jk, SND_JACK_HEADPHONE, SND_JACK_HEADPHONE);
 			break;
 		default:
+			snd_soc_jack_report(jk, 0, SND_JACK_HEADSET);
 			break;
 		}
 	}
@@ -664,11 +665,13 @@ static const struct cs42l42_pll_params pll_ratio_table[] = {
 	{ 24576000, 1, 0x03, 0x40, 0x000000, 0x03, 0x10, 12288000, 128, 1}
 };
 
-int cs42l42_pll_config(struct snd_soc_component *component, unsigned int clk,
-		       unsigned int sample_rate)
+static int cs42l42_pll_config_locked(struct snd_soc_component *component,
+				     unsigned int clk, unsigned int sample_rate)
 {
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
 	int i;
+
+	lockdep_assert_held(&cs42l42->stream_lock);
 
 	/* Don't reconfigure if there is an audio stream running */
 	if (cs42l42->stream_use) {
@@ -751,12 +754,25 @@ int cs42l42_pll_config(struct snd_soc_component *component, unsigned int clk,
 
 	return -EINVAL;
 }
+
+int cs42l42_pll_config(struct snd_soc_component *component, unsigned int clk,
+		       unsigned int sample_rate)
+{
+	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&cs42l42->stream_lock);
+
+	return cs42l42_pll_config_locked(component, clk, sample_rate);
+}
 EXPORT_SYMBOL_NS_GPL(cs42l42_pll_config, "SND_SOC_CS42L42_CORE");
 
-void cs42l42_src_config(struct snd_soc_component *component, unsigned int sample_rate)
+static void cs42l42_src_config_locked(struct snd_soc_component *component,
+				      unsigned int sample_rate)
 {
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
 	unsigned int fs;
+
+	lockdep_assert_held(&cs42l42->stream_lock);
 
 	/* Don't reconfigure if there is an audio stream running */
 	if (cs42l42->stream_use)
@@ -785,6 +801,15 @@ void cs42l42_src_config(struct snd_soc_component *component, unsigned int sample
 				      CS42L42_CLK_OASRC_SEL_MASK,
 				      fs << CS42L42_CLK_OASRC_SEL_SHIFT);
 }
+
+void cs42l42_src_config(struct snd_soc_component *component, unsigned int sample_rate)
+{
+	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&cs42l42->stream_lock);
+
+	cs42l42_src_config_locked(component, sample_rate);
+}
 EXPORT_SYMBOL_NS_GPL(cs42l42_src_config, "SND_SOC_CS42L42_CORE");
 
 static int cs42l42_asp_config(struct snd_soc_component *component,
@@ -792,6 +817,8 @@ static int cs42l42_asp_config(struct snd_soc_component *component,
 {
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
 	u32 fsync = sclk / sample_rate;
+
+	lockdep_assert_held(&cs42l42->stream_lock);
 
 	/*
 	 * Set up the LRCLK. A 50/50 duty cycle needs an even number of
@@ -917,6 +944,7 @@ static int cs42l42_dai_startup(struct snd_pcm_substream *substream, struct snd_s
 {
 	struct snd_soc_component *component = dai->component;
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
+	int ret;
 
 	/*
 	 * Sample rates < 44.1 kHz would produce an out-of-range SCLK with
@@ -927,9 +955,18 @@ static int cs42l42_dai_startup(struct snd_pcm_substream *substream, struct snd_s
 		return 0;
 
 	/* Machine driver has not set a SCLK, limit bottom end to 44.1 kHz */
-	return snd_pcm_hw_constraint_minmax(substream->runtime,
-					    SNDRV_PCM_HW_PARAM_RATE,
-					    44100, 96000);
+	ret = snd_pcm_hw_constraint_minmax(substream->runtime,
+					   SNDRV_PCM_HW_PARAM_RATE,
+					   44100, 96000);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * ASoC only marks the DAI as started when .startup() returns 0.
+	 * Since snd_pcm_hw_constraint_minmax() may return 1, explicitly
+	 * return 0 to ensure the DAI is correctly marked as started.
+	 */
+	return 0;
 }
 
 static int cs42l42_pcm_hw_params(struct snd_pcm_substream *substream,
@@ -1027,7 +1064,9 @@ static int cs42l42_pcm_hw_params(struct snd_pcm_substream *substream,
 		break;
 	}
 
-	ret = cs42l42_pll_config(component, bclk, sample_rate);
+	guard(mutex)(&cs42l42->stream_lock);
+
+	ret = cs42l42_pll_config_locked(component, bclk, sample_rate);
 	if (ret)
 		return ret;
 
@@ -1035,7 +1074,7 @@ static int cs42l42_pcm_hw_params(struct snd_pcm_substream *substream,
 	if (ret)
 		return ret;
 
-	cs42l42_src_config(component, sample_rate);
+	cs42l42_src_config_locked(component, sample_rate);
 
 	return 0;
 }
@@ -1326,6 +1365,13 @@ static int cs42l42_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 			 SNDRV_PCM_FMTBIT_S24_LE |\
 			 SNDRV_PCM_FMTBIT_S32_LE)
 
+static const u64 cs42l42_selectable_formats =
+	SND_SOC_POSSIBLE_DAIFMT_I2S	|
+	SND_SOC_POSSIBLE_DAIFMT_NB_NF	|
+	SND_SOC_POSSIBLE_DAIFMT_NB_IF	|
+	SND_SOC_POSSIBLE_DAIFMT_IB_NF	|
+	SND_SOC_POSSIBLE_DAIFMT_IB_IF;
+
 static const struct snd_soc_dai_ops cs42l42_ops = {
 	.startup	= cs42l42_dai_startup,
 	.hw_params	= cs42l42_pcm_hw_params,
@@ -1334,6 +1380,8 @@ static const struct snd_soc_dai_ops cs42l42_ops = {
 	.set_bclk_ratio	= cs42l42_set_bclk_ratio,
 	.mute_stream	= cs42l42_mute_stream,
 	.trigger	= cs42l42_dai_trigger,
+	.auto_selectable_formats	= &cs42l42_selectable_formats,
+	.num_auto_selectable_formats	= 1,
 };
 
 struct snd_soc_dai_driver cs42l42_dai = {
@@ -2417,6 +2465,7 @@ static void cs42l42_setup_hs_type_detect(struct cs42l42_private *cs42l42)
 {
 	unsigned int reg;
 
+	guard(mutex)(&cs42l42->irq_lock);
 	cs42l42->hs_type = CS42L42_PLUG_INVALID;
 
 	/*
@@ -2816,14 +2865,14 @@ void cs42l42_init_streams(struct cs42l42_private *cs42l42)
 }
 EXPORT_SYMBOL_NS_GPL(cs42l42_init_streams, "SND_SOC_CS42L42_CORE");
 
-int cs42l42_common_probe(struct cs42l42_private *cs42l42,
-			 const struct snd_soc_component_driver *component_drv,
-			 struct snd_soc_dai_driver *dai)
+int cs42l42_common_probe_hw(struct cs42l42_private *cs42l42)
 {
 	int ret, i;
 
 	dev_set_drvdata(cs42l42->dev, cs42l42);
 	mutex_init(&cs42l42->irq_lock);
+	cs42l42->hs_type = CS42L42_PLUG_INVALID;
+	cs42l42->plug_state = CS42L42_TS_UNPLUG;
 	cs42l42_init_streams(cs42l42);
 
 	BUILD_BUG_ON(ARRAY_SIZE(cs42l42_supply_names) != ARRAY_SIZE(cs42l42->supplies));
@@ -2893,16 +2942,7 @@ int cs42l42_common_probe(struct cs42l42_private *cs42l42,
 		}
 	}
 
-	/* Register codec now so it can EPROBE_DEFER */
-	ret = snd_soc_register_component(cs42l42->dev, component_drv, dai, 1);
-	if (ret < 0)
-		goto err;
-
 	return 0;
-
-err:
-	if (cs42l42->irq)
-		free_irq(cs42l42->irq, cs42l42);
 
 err_disable_noirq:
 	gpiod_set_value_cansleep(cs42l42->reset_gpio, 0);
@@ -2910,6 +2950,27 @@ err_disable_noreset:
 	regulator_bulk_disable(ARRAY_SIZE(cs42l42->supplies), cs42l42->supplies);
 
 	return ret;
+}
+EXPORT_SYMBOL_NS_GPL(cs42l42_common_probe_hw, "SND_SOC_CS42L42_CORE");
+
+int cs42l42_common_probe(struct cs42l42_private *cs42l42,
+			 const struct snd_soc_component_driver *component_drv,
+			 struct snd_soc_dai_driver *dai)
+{
+	int ret;
+
+	ret = cs42l42_common_probe_hw(cs42l42);
+	if (ret)
+		return ret;
+
+	/* Register codec now so it can EPROBE_DEFER */
+	ret = snd_soc_register_component(cs42l42->dev, component_drv, dai, 1);
+	if (ret < 0) {
+		cs42l42_common_remove(cs42l42);
+		return ret;
+	}
+
+	return 0;
 }
 EXPORT_SYMBOL_NS_GPL(cs42l42_common_probe, "SND_SOC_CS42L42_CORE");
 
@@ -2993,7 +3054,8 @@ int cs42l42_init(struct cs42l42_private *cs42l42)
 	 * Set init_done before unmasking interrupts so any triggered
 	 * immediately will be handled.
 	 */
-	cs42l42->init_done = true;
+	scoped_guard(mutex, &cs42l42->irq_lock)
+		cs42l42->init_done = true;
 
 	/* Mask/Unmask Interrupts */
 	cs42l42_set_interrupt_masks(cs42l42);

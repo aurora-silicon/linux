@@ -3,6 +3,7 @@
 """Execute production G16 inline submit retirement and EP 0x20 poll-step logic."""
 from common import kernel_root, output_dir, rustc, sha
 import json
+import re
 import subprocess
 
 production = kernel_root() / 'drivers/gpu/drm/asahi/g16/poll.rs'
@@ -139,6 +140,7 @@ struct Stats {
 }
 #[derive(Default)]
 struct Prof {
+    drain_ns: u64,
     retire_ns: u64,
     polls: u64,
     poll_ns: u64,
@@ -225,6 +227,8 @@ struct Shared {
     rearm_after_calls: Cell<u32>,
     last_rearm_us: Cell<u32>,
     poll_now_calls: Cell<u32>,
+    fail_stop_calls: Cell<u32>,
+    last_fail_stop: Cell<Option<Error>>,
 }
 impl Shared {
     fn new() -> Arc<Self> {
@@ -239,6 +243,8 @@ impl Shared {
             rearm_after_calls: Cell::new(0),
             last_rearm_us: Cell::new(0),
             poll_now_calls: Cell::new(0),
+            fail_stop_calls: Cell::new(0),
+            last_fail_stop: Cell::new(None),
         })
     }
     fn rearm_us(&self, soon: bool) -> u32 {
@@ -260,7 +266,10 @@ impl Shared {
     fn arm_idle_power_poll(&self, _firmware: &Firmware) {
         self.idle_power_polls.set(self.idle_power_polls.get() + 1);
     }
-    fn fail_stop(&self, _e: Error) {}
+    fn fail_stop(&self, e: Error) {
+        self.fail_stop_calls.set(self.fail_stop_calls.get() + 1);
+        self.last_fail_stop.set(Some(e));
+    }
     __SUBMIT_LOCKED__
 }
 
@@ -326,6 +335,7 @@ struct Firmware {
     last_aux_drain_ns: u64,
     // Test script knobs for retire_once / publish / housekeeping observation.
     retire_on_call: bool,
+    retire_fail_stop: Option<Error>,
     unfreeze_on_hang_check: bool,
     drain_stage_delta: u32,
     drain_stats_delta: u32,
@@ -379,6 +389,7 @@ impl Firmware {
             last_housekeeping_ns: 0,
             last_aux_drain_ns: 0,
             retire_on_call: false,
+            retire_fail_stop: None,
             unfreeze_on_hang_check: false,
             drain_stage_delta: 0,
             drain_stats_delta: 0,
@@ -441,6 +452,11 @@ impl Firmware {
         self.events.stats_events += self.drain_stats_delta;
         self.events.fs_events += self.drain_fs_delta;
         self.events.compute_events += self.drain_compute_delta;
+        if let Some(error) = self.retire_fail_stop.take() {
+            self.engine.flights.clear();
+            self.fail_stop(error, done);
+            return Err(error);
+        }
         if self.retire_on_call && !self.engine.flights.is_empty() {
             self.engine.flights.remove(0);
             done.push(1);
@@ -1694,14 +1710,21 @@ mod event_drain_test {
 
 mod resnap_sync_test {
     use std::sync::{
-        Arc, Barrier, Mutex,
+        Arc, Barrier, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     };
 
     const BACKUP_REARM_NS: u64 = 1_000_000;
     static CLOCK: AtomicU64 = AtomicU64::new(0);
+    static CLOCK_OWNER: Mutex<()> = Mutex::new(());
     fn now_ns() -> u64 {
         CLOCK.load(Ordering::Acquire)
+    }
+    // Tests run in parallel and share CLOCK: a test that sets it keeps the guard to its end.
+    fn own_clock(ns: u64) -> MutexGuard<'static, ()> {
+        let owner = CLOCK_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+        CLOCK.store(ns, Ordering::Release);
+        owner
     }
 
     mod params {
@@ -1794,7 +1817,7 @@ mod resnap_sync_test {
 
     #[test]
     fn idle_resnap_avoids_churn_for_short_armed_timer_while_cancelling_long_or_stale() {
-        CLOCK.store(100_000, Ordering::Release);
+        let _clock = own_clock(100_000);
         let shared = Shared::new();
         // Unarmed idle: no-op without dropping anything.
         shared.idle_resnap();
@@ -1857,7 +1880,7 @@ mod resnap_sync_test {
 
     #[test]
     fn resnap_rearm_coalesces_and_cancel_disarms_unconditionally() {
-        CLOCK.store(100_000, Ordering::Release);
+        let _clock = own_clock(100_000);
         let shared = Shared::new();
         shared.rearm(false);
         assert_eq!(shared.starts.load(Ordering::Acquire), 1);
@@ -1895,7 +1918,7 @@ mod resnap_sync_test {
 
     #[test]
     fn sleep_cancel_resnap_never_leaves_handle_armed_under_concurrent_rearm() {
-        CLOCK.store(1_000_000, Ordering::Release);
+        let _clock = own_clock(1_000_000);
         for _ in 0..200 {
             let shared = Shared::new();
             shared.rearm(false);
@@ -2031,6 +2054,136 @@ mod poll_placement_test {
         }
     }
 }
+
+mod retire_once_fail_stop_test {
+    use super::*;
+
+    const EIO: Error = Error(-5);
+
+    struct RetireHarness {
+        engine: Engine,
+        recovery: Recovery,
+        retired_queue: Vec<(usize, u32)>,
+        fail_on_retire: Option<Error>,
+    }
+    impl RetireHarness {
+        fn new(fail_on_retire: Option<Error>) -> Self {
+            Self {
+                engine: Engine {
+                    shared: None,
+                    flights: vec![Flight {
+                        computes: 1,
+                        compute_pipe: 0,
+                        renders: 0,
+                        render_pair: 0,
+                        target: 1,
+                        fs_target: 0,
+                    }],
+                    pending: vec![],
+                    target: [0; hw::sizes::COMPUTE_PIPES],
+                    fs_target: [0; hw::sizes::RENDER_PAIRS],
+                    chan_wait: false,
+                    slot_wait: false,
+                    short_repoll: false,
+                    housekeeping_owed: false,
+                    held_wait: false,
+                    coalesce_deadline_ns: 0,
+                    frozen: false,
+                    stats: Stats::default(),
+                    prof: Prof::default(),
+                },
+                recovery: Recovery::default(),
+                retired_queue: vec![(0, 1)],
+                fail_on_retire,
+            }
+        }
+        fn drain_events_and_stats(&mut self) -> Result {
+            Ok(())
+        }
+        fn recovery_pending(&self) -> Result<bool> {
+            Ok(false)
+        }
+        fn check_hangs(&mut self, _done: &mut Completions) -> Result {
+            Ok(())
+        }
+        fn retired_flight_classes(
+            &mut self,
+            _check_compute: &mut [bool; hw::sizes::COMPUTE_PIPES],
+            _check_render: &mut [bool; hw::sizes::RENDER_PAIRS],
+        ) -> Result<Option<(usize, u32)>> {
+            Ok(self.retired_queue.pop())
+        }
+        fn retire_outcome_at(&self, _index: usize, _receipt: u32) -> Result {
+            Ok(())
+        }
+        fn retire_oldest(
+            &mut self,
+            index: usize,
+            _receipt: u32,
+            _outcome: Result,
+            _done: &mut Completions,
+        ) {
+            if let Some(error) = self.fail_on_retire.take() {
+                self.engine.flights.clear();
+                self.recovery.failed = Some(error);
+                self.engine.frozen = true;
+            } else if index < self.engine.flights.len() {
+                self.engine.flights.remove(index);
+            }
+        }
+        __RETIRE_ONCE__
+    }
+
+    #[test]
+    fn retire_once_propagates_retire_oldest_fail_stop_to_poll_and_submit() {
+        let mut h = RetireHarness::new(Some(EIO));
+        let mut done = vec![];
+        assert_eq!(h.retire_once(&mut done), Err(EIO));
+        assert_eq!(h.recovery.failed(), Some(EIO));
+
+        // poll_step() returns Err(EIO) so run_poll() calls Shared::fail_stop().
+        let mut fw = Firmware::new();
+        fw.engine.flights.push(Flight {
+            computes: 1,
+            compute_pipe: 0,
+            renders: 0,
+            render_pair: 0,
+            target: 1,
+            fs_target: 0,
+        });
+        fw.retire_fail_stop = Some(EIO);
+        let (mut retry_tail, mut hk_deferred, mut done) = (false, false, vec![]);
+        CLOCK.with(|c| c.set(1_000_000));
+        assert_eq!(
+            fw.poll_step(true, 0, &mut retry_tail, &mut hk_deferred, &mut done),
+            Err(EIO)
+        );
+        assert_eq!(fw.publish_checked_calls, 0);
+
+        // submit_locked() catches Err(EIO) from retire_once() and calls Shared::fail_stop().
+        let shared = Shared::new();
+        let mut fw2 = Firmware::new();
+        fw2.engine.flights.push(Flight {
+            computes: 1,
+            compute_pipe: 0,
+            renders: 0,
+            render_pair: 0,
+            target: 1,
+            fs_target: 0,
+        });
+        fw2.retire_fail_stop = Some(EIO);
+        shared.evented.store(true, Ordering::Release);
+        let mut done2 = vec![];
+        CLOCK.with(|c| c.set(2_000_000));
+        assert_eq!(
+            shared.submit_locked(&mut fw2, Arc::new(Job { id: 99 }), &mut done2),
+            Ok(())
+        );
+        assert_eq!(shared.fail_stop_calls.get(), 1);
+        assert_eq!(shared.last_fail_stop.get(), Some(EIO));
+        assert_eq!(fw2.publish_checked_calls, 0);
+    }
+}
 '''
 
 harness = harness.replace(
@@ -2039,6 +2192,7 @@ harness = harness.replace(
 
 for token, decl in {
     '__SUBMIT_LOCKED__': 'fn submit_locked(',
+    '__RETIRE_ONCE__': 'pub(crate) fn retire_once(',
     '__RECLAIM_CLOSED_VM_SLOTS__': 'pub(crate) fn reclaim_closed_vm_slots(',
     '__POLL_STEP__': 'pub(crate) fn poll_step(',
     '__RUN_HOUSEKEEPING__': 'pub(crate) fn run_housekeeping(',
@@ -2053,6 +2207,10 @@ for token, decl in {
 }.items():
     harness = harness.replace(token, item(decl).replace('super::hw::', 'hw::'))
 harness = harness.replace('__NOTE_FLIGHT_US__', item('pub(crate) fn note_flight_us(', mod_source))
+retire_oldest_src = item('pub(crate) fn retire_oldest(')
+assert retire_oldest_src.count('self.fail_stop(') == retire_oldest_src.count('dev_err!('), (
+    'every fail_stop path in retire_oldest() must log a dev_err! diagnostic'
+)
 for token, decl in {
     '__EVENT_DRAIN__': 'pub(crate) fn drain(',
     '__EVENT_DRAIN_STATS__': 'pub(crate) fn drain_statistics(',
@@ -2072,11 +2230,12 @@ for command in [
     (output / 'poll-retire.log').write_text(log)
     if result.returncode:
         raise SystemExit(result.returncode)
+tests = int(re.search(r'test result: ok\. (\d+) passed;', log)[1])
 (output / 'poll-retire.json').write_text(
     json.dumps(
         {
             'passed': True,
-            'tests': 26,
+            'tests': tests,
             'cpu_only': True,
             'hardware_execution': False,
             'scope': 'Verbatim production submit_locked inline retirement and poll_step TA-only non-spin logic.',

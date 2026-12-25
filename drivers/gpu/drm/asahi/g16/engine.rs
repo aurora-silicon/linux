@@ -55,7 +55,7 @@ pub(crate) fn rmb() {
 
 /// `ktime_get_ns()`.
 pub(crate) fn now_ns() -> u64 {
-    <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
+    <kernel::time::Monotonic as kernel::time::ClockId>::ktime_get() as u64
 }
 
 /// Counter value carried by a native 25G83 submit-pipe record (the 24 MHz counter of the
@@ -737,8 +737,8 @@ pub(crate) struct Engine {
     /// The device's shared state, for the transport-error latch; set by the first poll or
     /// submission.
     pub(crate) shared: Option<Arc<Shared>>,
-    /// Authenticated GPU tick tuple captured by [`Firmware::retired_snapshot`] for the oldest
-    /// flight (`[start, end, 0, 0]` for compute; `[ta_start, ta_end, fs_start, fs_end]` for
+    /// Authenticated GPU tick tuple captured by [`Firmware::retired_snapshot_at`] for the
+    /// oldest flight (`[start, end, 0, 0]` for compute; `[ta_start, ta_end, fs_start, fs_end]` for
     /// render), reused by accounting without re-reading WC cells.
     pub(crate) retired_ticks: [u64; 4],
     /// Host compute ordinal, per-pipe compute ordinals, draw ordinal and per-render-pair draw
@@ -3355,11 +3355,20 @@ impl Firmware {
                 let used = prefix.c_head.wrapping_sub(c_read) % sizes::QUEUE_CAP;
                 let ring_more = (sizes::QUEUE_CAP.saturating_sub(2 + sizes::COMPUTE_PIPES as u32))
                     .saturating_sub(used) as usize;
+                let ooo_more = last_seq.map_or(usize::MAX, |seq| {
+                    let completed =
+                        job.queue.completed[super::command::COMPUTE].load(Ordering::Acquire);
+                    let remaining = completed
+                        .saturating_add(super::command::Order::COMPUTE_OOO_MAX_SPAN)
+                        .saturating_sub(seq);
+                    usize::try_from(remaining).unwrap_or(usize::MAX)
+                });
                 let mut more_slots = free_c
                     .min(params::compute_flights().saturating_sub(active_computes + 1))
                     .min(sizes::COMPUTE_SLOTS.saturating_sub(1))
                     .min(ring_more)
-                    .min(pipe_fold_cap);
+                    .min(pipe_fold_cap)
+                    .min(ooo_more);
                 let rt_head = job.resources.compute_scs() || c.is_rt();
                 let head_waited_compute = job
                     .command_order(index)

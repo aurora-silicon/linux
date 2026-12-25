@@ -58,7 +58,8 @@ struct dcp_parse_ctx {
 	bool pq_dsc;
 	/*
 	 * Safe DSC-required SDR timings may be chosen as the external default
-	 * mode (clocked DSC-capable external pipes; never unclocked engines).
+	 * mode (DSC-capable external pipes; never one that refuses DSC, see
+	 * dcp_unclocked_refuses_dsc()).
 	 */
 	bool dsc_default;
 	/*
@@ -304,11 +305,6 @@ int dcp_modes_withdraw(struct apple_dcp *dcp, u64 generation);
 
 int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count);
 
-/* Caller serializes readers against replacement. */
-int replace_modes(struct dcp_parse_ctx *handle,
-		  struct dcp_display_mode **modes, unsigned int *count,
-		  int width_mm, int height_mm, unsigned int notch_height,
-		  bool internal);
 int parse_panel_metadata(struct dcp_parse_ctx *handle, struct dcp_display_metadata *out);
 int parse_panel_product_metadata(struct dcp_parse_ctx *handle,
 				 struct dcp_display_metadata *out);
@@ -383,5 +379,9 @@ struct dcp_timing_id {
 
 int dcp_parse_timing_ids(const void *blob, size_t len, struct dcp_timing_id *out,
 			 unsigned int max);
+
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+void *dcp_parser_alloc_string(size_t size);
+#endif
 
 #endif

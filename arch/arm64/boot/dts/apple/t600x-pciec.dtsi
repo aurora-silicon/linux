@@ -182,6 +182,8 @@
 		};
 	};
 
+#if DIE_NO == 0
+	/* The M1 Ultra ADT has no acio6/7, so no tunnels 2 and 3 on die 1 */
 	DIE_NODE(usb4_2_pcie_tunnel): usb4-pcie-tunnel-2 {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -357,3 +359,4 @@
 			iommus = <&DIE_NODE(apciec3_dart) 15>;
 		};
 	};
+#endif
