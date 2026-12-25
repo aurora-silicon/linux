@@ -1725,11 +1725,17 @@ impl ChipSpec {
     /// renders) stays ordered behind its fragment priors
     /// (`DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS`): Classic (`submit_classic_render` with
     /// `classic_fs_prior_wait` on `CL_R_FS_RING_OFF`, where Classic firmware serializes OOM
-    /// partial renders behind active prior GPU work) and HAL300/HAL400 SKSM firmware.
-    /// HAL200 and Tier 3 do not advertise this guarantee.
+    /// partial renders behind active prior GPU work), HAL300/HAL400 SKSM firmware, and HAL200
+    /// firmware that honors the TA `fragment_busy` interlock (`!is_sksm_v26b123()`).
+    /// `V26B123` HAL200 firmware (where `ta[0x7a4]` must remain 0) and Tier 3 do not advertise
+    /// this guarantee.
     #[inline]
     pub(crate) const fn ordered_partial_renders(&self) -> bool {
-        self.is_classic() || matches!(self.cmd_abi, CmdAbi::SksmHal300 | CmdAbi::SksmHal400)
+        match self.cmd_abi {
+            CmdAbi::Classic => self.is_classic(),
+            CmdAbi::SksmHal200 => !self.is_sksm_v26b123(),
+            CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => true,
+        }
     }
 
     /// Idle reclaim needs a drain check for every engine using the VM.

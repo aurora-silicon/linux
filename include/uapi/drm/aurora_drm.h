@@ -152,13 +152,15 @@ enum drm_aurora_cap_flags {
  * ta_prior_render waits for the later of the renders the two counts name, and
  * with a ta_prior_render of 0 waits for the render frag_prior_render names
  * when a render with a non-zero ta_prior_render came between the two (except
- * on a HAL200 queue with two render pairs). On HAL200, a render that fills
- * the tiler heap runs fragment work (a partial render) while it still tiles,
- * so without that tiling wait a partial render can run before the render
- * frag_prior_render names has ended. On Classic, fragment-only render priors
- * emit an explicit fragment-stage barrier and partial renders stay ordered
- * behind prior fragment work (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS). On
- * HAL300 and HAL400, tiling honors its own render count on the same render
+ * on a HAL200 queue with two render pairs). On V26B123 HAL200 firmware (where
+ * the TA fragment_busy interlock must remain 0), a render that fills the tiler
+ * heap runs fragment work (a partial render) while it still tiles, so without
+ * that tiling wait a partial render can run before the render frag_prior_render
+ * names has ended. On Classic, fragment-only render priors emit an explicit
+ * fragment-stage barrier and partial renders stay ordered behind prior fragment
+ * work; HAL200 firmware that honors the TA fragment_busy interlock keeps
+ * partial renders ordered likewise (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS).
+ * On HAL300 and HAL400, tiling honors its own render count on the same render
  * pair while fragment dependencies and overlapping attachment writes remain
  * ordered on the fragment stage. On the other pair, overlapping attachment
  * writes remain ordered. From HAL300 on, a queue with one render pair does
@@ -207,7 +209,8 @@ enum drm_aurora_cap_flags {
  * on the queue and the prior renders/computes named by frag_prior_render and
  * frag_prior_compute. Userspace may therefore order fragment-stage attachment
  * loads and stores against earlier work without waiting in the tiling stage.
- * Advertised on Classic, HAL300, and HAL400; not advertised on HAL200 or
+ * Advertised on Classic, HAL300, HAL400, and HAL200 firmware that honors the
+ * TA fragment_busy interlock; not advertised on V26B123 HAL200 firmware or
  * Tier 3.
  */
 enum drm_aurora_feat_compat_flags {
