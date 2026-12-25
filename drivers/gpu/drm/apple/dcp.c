@@ -8280,12 +8280,16 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	 * below, where its own connection is left alone): a present in flight
 	 * for that display may never complete, and the power-off waits behind
 	 * it on the queue's firmware. Its watchdog retires it
-	 * (iomfb_present_lost()). Any other power-off stops the watchdog, as
-	 * the display that is still there completes its present.
+	 * (iomfb_present_lost()). The same goes for the fixed HDMI output,
+	 * where no unplug is counted but HPD is low. Any other power-off stops
+	 * the watchdog, as the display that is still there completes its
+	 * present.
 	 */
 	if (dcp_is_typec_output(dcp)) {
 		scoped_guard(mutex, &dcp->hpd_mutex)
 			display_gone = dcp->typec_unplugs != dcp->crtc_unplugs;
+	} else if (dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route)) {
+		display_gone = !dcp_fixed_hdmi_hpd_level(dcp);
 	}
 	if (display_gone)
 		iomfb_present_lost(dcp, true);
