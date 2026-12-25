@@ -108,7 +108,7 @@ struct dwc3_apple {
     bool sleep_deep, core_active, core_exit_pending, reset_pending, shutting_down, sleep_dead;
     bool sleep_role_pending, sleep_stopped, sleep_stay_stopped, sleep_tunnel, sleep_in_place, sleep_restart, fixed_hub;
     bool host_only, dt_dis_u3_susphy, dt_dis_u2_susphy, sleep_ddr, sleep_phy_pending, sleep_phy_wait, ss_retry;
-    bool sleep_gadget_off, sleep_syscore, sleep_t6050, ss_diag_only, sleep_hibernate;
+    bool sleep_gadget_off, sleep_syscore, sleep_t6050, sleep_atc, ss_diag_only, sleep_hibernate;
     unsigned sleep_guid;
     struct work_struct sleep_tunnel_work, sleep_stop_work;
     struct delayed_work sleep_start_work, hub_check;
@@ -259,10 +259,13 @@ static int dwc3_apple_sleep_kept(struct dwc3_apple *a, bool *k)
 { (void)a; *k = true; return 0; }
 static bool s2idle_stop;
 static bool dwc3_apple_host_has_devices(struct dwc3_apple *a) { (void)a; return false; }
+static bool dwc3_apple_host_died(struct dwc3_apple *a) { (void)a; return false; }
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a) { (void)a; return false; }
-#define APPLE_T6050_USB_SLEEP_RESULT 0
-static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step) { (void)a; (void)step; return 0; }
+static int dwc3_apple_restart_result(struct dwc3_apple *a) { (void)a; assert(0); return 0; }
 static bool dwc3_apple_t6050_prepare(struct dwc3_apple *a) { (void)a; return false; }
+/* No PHY here keeps a host through a deep sleep: each refuses, and the host is stopped. */
+static int dwc3_apple_atc_sleep(struct dwc3_apple *a, enum apple_atcphy_usb_sleep step)
+{ (void)a; assert(step == APPLE_ATCPHY_USB_SLEEP_CHECK); return -EOPNOTSUPP; }
 static bool dwc3_apple_ss_seen(struct dwc3_apple *a) { (void)a; return false; }
 static int apple_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
 static int apple_t6040_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
@@ -469,9 +472,11 @@ def main():
     apple = path.read_text()
     gadget = (root / "drivers/usb/dwc3/gadget.c").read_text()
     states = (root / "drivers/usb/dwc3/dwc3-apple-state.h").read_text()
+    phy = (root / "include/linux/phy/apple-atc.h").read_text()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     program = PREAMBLE + block(states, "enum dwc3_apple_state {")
     program += block(states, "enum dwc3_apple_sleep_phase {")
+    program += block(phy, "enum apple_atcphy_usb_sleep {")
     program += function(states, "dwc3_apple_state_for_role") + MOCKS
     for name in ["dwc3_gadget_pullup", "dwc3_err_recovery_work",
                  "dwc3_gadget_suspend", "dwc3_gadget_resume"]:

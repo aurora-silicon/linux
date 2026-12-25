@@ -1685,6 +1685,8 @@ struct xhci_hcd {
 	struct list_head	regset_list;
 
 	void			*dbc;
+	/* After a resume's reset of the controller, before it runs again */
+	int			(*reinit_quirk)(struct usb_hcd *hcd);
 	/* platform-specific data -- must come last */
 	unsigned long		priv[] __aligned(sizeof(s64));
 };

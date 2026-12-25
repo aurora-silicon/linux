@@ -923,6 +923,9 @@ struct atcphy_cio_sleep {
  * @dwc3_running: dwc3 is out of the reset this PHY provides, in either role; follows
  *                the reset controller's assert/deassert only, not the register (the
  *                sleep hibernation steps toggle DWC3_RESET_N within one controller run)
+ * @usb_sleep_reset: A Type-C port's controller is held in reset for a system sleep, see
+ *                   apple_atcphy_usb_sleep()
+ * @usb_sleep_ret: What kept the PHY from being set up again after @usb_sleep_reset, or 0
  * @usb3_port_off: The SuperSpeed root port of a fixed-hub controller was powered
  *                 off for a PIPE or lane change and is not powered on again yet
  * @usb3_port_work: Retries the power-on of @usb3_port_off after a USB failure
@@ -1068,6 +1071,8 @@ struct apple_atcphy {
 	enum atcphy_mode typec_mode;
 	bool host_active;
 	bool dwc3_running;
+	bool usb_sleep_reset;
+	int usb_sleep_ret;
 	/*
 	 * The controller sleeps in place for this system sleep, the SuperSpeed side is checked
 	 * against the mux after it, and the controller is in hibernation now.
@@ -10527,6 +10532,131 @@ void apple_atcphy_sleep_finish_flush(struct phy *usb2_phy)
 		flush_work(&atcphy->sleep_finish_work);
 }
 EXPORT_SYMBOL_GPL(apple_atcphy_sleep_finish_flush);
+
+/*
+ * Whether a stop and a start of the host would find a Type-C port as it is now: its controller
+ * runs, no mode or PIPE change is incomplete, and nothing but USB and DisplayPort alternate
+ * mode uses the lanes. A USB4 router has its own sleep for them. The controller behind a fixed
+ * hub is no Type-C host, see atcphy_can_sleep_in_place().
+ */
+static bool atcphy_can_sleep_in_reset(const struct apple_atcphy *atcphy)
+{
+	return atcphy->hw->restore_after_pd_off && atcphy->regs.pipehandler &&
+	       !atcphy->fixed_usb2 && !atcphy->fixed_usb3 && !atcphy->fixed_ss &&
+	       !atcphy->cio_only && !atcphy->dp_only &&
+	       atcphy->dwc3_running && !atcphy->usb2_device &&
+	       atcphy->mode != APPLE_ATCPHY_MODE_OFF && !atcphy->mode_dirty &&
+	       atcphy->typec_mode != APPLE_ATCPHY_MODE_OFF &&
+	       !atcphy_mode_is_cio(atcphy->mode) && !atcphy_mode_is_cio(atcphy->typec_mode) &&
+	       !atcphy->cio_sleep.prepared && !atcphy->tunnel_users &&
+	       !atcphy->pipe_pending && !atcphy->t8103_dummy_pending &&
+	       !atcphy->usb_off_pending && !atcphy->t8132_failed &&
+	       !READ_ONCE(atcphy->pd_was_off);
+}
+
+static int atcphy_usb_sleep_enter(struct apple_atcphy *atcphy)
+{
+	int ret = 0;
+
+	/* The order in which a stop of the host reaches the PHY */
+	if (atcphy->phys.usb3)
+		ret = atcphy_usb3_power_off(atcphy->phys.usb3);
+	if (!ret)
+		ret = atcphy_dwc3_reset_assert(&atcphy->rcdev, 0);
+
+	guard(mutex)(&atcphy->lock);
+	/* The controller stays out of reset after an error, without its PHY. */
+	atcphy->usb_sleep_ret = ret ? -EIO : 0;
+	atcphy->usb_sleep_reset = !ret;
+	return ret;
+}
+
+/*
+ * The order in which a start of the host reaches the PHY. The controller and the root hub kept
+ * their references to it, so no phy_init() comes to set it up. The host role was lost with the
+ * power domain: T8132 has to latch it with the USB2 PHY stopped, while elsewhere the root hub
+ * sets it once USB2 runs.
+ */
+static int atcphy_usb_sleep_exit(struct apple_atcphy *atcphy)
+{
+	bool latch = atcphy->hw->usb2_only;
+	struct phy *usb2 = atcphy->phys.usb2;
+	int ret = 0;
+
+	if (latch)
+		ret = atcphy_usb2_set_mode(usb2, PHY_MODE_USB_HOST, 0);
+	if (!ret)
+		ret = atcphy_dwc3_reset_deassert(&atcphy->rcdev, 0);
+	if (ret) {
+		dev_err(atcphy->dev, "USB controller still in reset after the sleep: %d\n", ret);
+		return -ENODEV;
+	}
+
+	ret = atcphy_usb2_init(usb2);
+	if (!ret && !latch)
+		ret = atcphy_usb2_set_mode(usb2, PHY_MODE_USB_HOST, 0);
+	if (ret)
+		dev_err(atcphy->dev, "PHY not set up again after the sleep: %d\n", ret);
+
+	guard(mutex)(&atcphy->lock);
+	atcphy->usb_sleep_reset = false;
+	/* -ENODEV is for a controller in reset only. */
+	atcphy->usb_sleep_ret = ret ? -EIO : 0;
+	return ret ? -EIO : APPLE_ATCPHY_SLEEP_RESET;
+}
+
+bool apple_atcphy_usb_can_sleep(struct phy *usb2_phy)
+{
+	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
+
+	if (!atcphy)
+		return false;
+
+	guard(mutex)(&atcphy->lock);
+	return !atcphy->usb_sleep_reset && atcphy_can_sleep_in_reset(atcphy);
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_usb_can_sleep);
+
+int apple_atcphy_usb_sleep(struct phy *usb2_phy, enum apple_atcphy_usb_sleep step)
+{
+	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
+	int ret;
+
+	if (!atcphy)
+		return -EOPNOTSUPP;
+
+	switch (step) {
+	case APPLE_ATCPHY_USB_SLEEP_CHECK:
+		scoped_guard(mutex, &atcphy->lock) {
+			if (atcphy->usb_sleep_reset || !atcphy_can_sleep_in_reset(atcphy))
+				return -EBUSY;
+			atcphy->usb_sleep_ret = 0;
+		}
+		return 0;
+	case APPLE_ATCPHY_USB_SLEEP_ENTER:
+		/* xHCI has been reset for it: the host has to restart unless this succeeds. */
+		scoped_guard(mutex, &atcphy->lock)
+			atcphy->usb_sleep_ret = -EIO;
+		break;
+	case APPLE_ATCPHY_USB_SLEEP_RESULT:
+		scoped_guard(mutex, &atcphy->lock) {
+			if (!atcphy->usb_sleep_reset)
+				return atcphy->usb_sleep_ret;
+		}
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	ret = atcphy_rpm_get(atcphy);
+	if (ret)
+		return step == APPLE_ATCPHY_USB_SLEEP_RESULT ? -ENODEV : ret;
+	ret = step == APPLE_ATCPHY_USB_SLEEP_ENTER ? atcphy_usb_sleep_enter(atcphy) :
+						     atcphy_usb_sleep_exit(atcphy);
+	atcphy_rpm_put(atcphy);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_usb_sleep);
 
 static struct apple_atcphy *atcphy_from_cio_phy(struct phy *phy)
 {
