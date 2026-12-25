@@ -302,6 +302,9 @@ static int apple_wdt_stop(struct watchdog_device *wdd)
 			apple_wdt_deadline_disarm(wdt);
 		if (wdt->reconfig && !wdt->hib_backstop)
 			apple_wdt_write_ap_config(wdt, 0);
+		/* No deadline is left: a later start must run WD1 again. */
+		wdt->hib_backstop = false;
+		wdt->deadline_adopted = false;
 		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 		return 0;
 	}
@@ -313,16 +316,26 @@ static int apple_wdt_stop(struct watchdog_device *wdd)
 
 /*
  * An SMC deadline that was live at probe covers the restore this boot may be
- * for. Nothing refreshes it, so without a restore it would reset a healthy
- * system. Once no resume is pending, or user space has opened the watchdog,
- * WD1 takes over. A restore that comes after all arms the deadline again.
+ * for. Left alone it would reset a healthy system, so WD1 takes over once no
+ * resume is pending.
+ *
+ * Until then the deadline stays. The restore freezes user space before it
+ * reads the image and arms the deadline again only after that, and WD1 would
+ * not last through a slow read. If user space has opened the watchdog, its
+ * pings push the deadline out, by no less than the timeout it asked for: a
+ * resume whose device never appears stays pending for good.
  */
-static void apple_wdt_deadline_hand_over(struct apple_wdt *wdt)
+static void apple_wdt_ping_adopted_deadline(struct apple_wdt *wdt)
 {
-	if (!wdt->deadline_adopted ||
-	    (pm_hibernate_resume_pending() && !watchdog_active(&wdt->wdd)) ||
-	    apple_wdt_sleep_owned(wdt->wdd.parent))
+	if (!wdt->deadline_adopted || apple_wdt_sleep_owned(wdt->wdd.parent))
 		return;
+
+	if (pm_hibernate_resume_pending()) {
+		if (watchdog_active(&wdt->wdd))
+			apple_wdt_deadline_arm(wdt, max(hibernation_restore_timeout,
+							wdt->wdd.timeout));
+		return;
+	}
 
 	wdt->deadline_adopted = false;
 	wdt->hib_backstop = false;
@@ -342,7 +355,7 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 	 * apple_wdt_suspend() stops it.
 	 */
 	if (apple_wdt_use_smc_deadline(wdt)) {
-		apple_wdt_deadline_hand_over(wdt);
+		apple_wdt_ping_adopted_deadline(wdt);
 		if (!wdt->hib_backstop) {
 			writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
 			(void)readl(wdt->regs + APPLE_WDT_WD1_CUR_TIME);

@@ -37,8 +37,8 @@ against an in-memory MMIO register model with write-order and barrier tracking.
     off and the sleep's .end starts it again; WD2, reconfig and the deadline are
     left to the sleep. Where it does not (T6041), suspend and resume drive WD1.
   - A "deadline" that is live at probe ticks on while a resume from disk is
-    pending. Once none is, or user space has opened the watchdog, the next ping
-    starts WD1 and disarms it. A later restore arms it again.
+    pending, and pings from user space push it out. Once none is, the next ping
+    starts WD1 and disarms it. stop disarms it too, and a later start runs WD1.
   - T6050 sleep commit/wake WDT helpers save wdt-aux + AON_WDT_SLEEP before
     t6050_seq(T6050_SEQ_WDT) and restore it on wake after CTL=0, W1C IRQ_STATUS
     clear, and a readl() barrier, followed by a readl() barrier before re-arming.
@@ -268,6 +268,7 @@ typedef uintptr_t resource_size_t;
 #define KUNIT_STATIC_STUB_REDIRECT(...) do {} while (0)
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
 #define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - offsetof(type, member)))
@@ -1546,7 +1547,7 @@ int main(void)
 		assert(mmio_regs[0x1c / 4] == 0);
 		teardown_pdev(&pdev);
 
-		/* 12k. Opened by user space while a resume is still pending: WD1 as well */
+		/* 12k. User space pings push it out while a resume is still pending, never less than its timeout */
 		reset_hw(true, 24000000UL, false);
 		mock_has_deadline = true;
 		mock_resume_pending = true;
@@ -1555,9 +1556,21 @@ int main(void)
 		wdd = registered_wdd;
 		wdt = to_apple_wdt(wdd);
 		set_bit(WDOG_ACTIVE, &wdd->status);
+		assert(wdd->ops->start(wdd) == 0);
+		deadline_reg = 1;
 		assert(wdd->ops->ping(wdd) == 0);
-		assert(deadline_reg == 0);
-		assert(mmio_regs[0x1c / 4] == BIT(2));
+		assert(deadline_reg == apple_wdt_smc_now_seconds() + 150u);
+		assert(wdt->hib_backstop && wdt->deadline_adopted);
+		assert(mmio_regs[0x1c / 4] == 0);
+		wdd->timeout = 170;
+		assert(wdd->ops->ping(wdd) == 0);
+		assert(deadline_reg == apple_wdt_smc_now_seconds() + 170u);
+		wdd->timeout = 30;
+		mock_sleep_active = true;
+		deadline_reg = 12345u;
+		assert(wdd->ops->ping(wdd) == 0);
+		assert(deadline_reg == 12345u);
+		mock_sleep_active = false;
 		/* The jump into an image arms it again, and no ping touches that one */
 		assert(apple_wdt_hib_arm() == 0);
 		assert(wdt->hib_backstop);
@@ -1569,6 +1582,24 @@ int main(void)
 		assert(mmio_regs[0x1c / 4] == 0);
 		apple_wdt_hib_disarm();
 		clear_bit(WDOG_ACTIVE, &wdd->status);
+		teardown_pdev(&pdev);
+
+		/* 12l. stop disarms an adopted deadline, and the next start runs WD1 */
+		reset_hw(true, 24000000UL, false);
+		mock_has_deadline = true;
+		mock_resume_pending = true;
+		deadline_reg = 12345u;
+		assert(apple_wdt_probe(&pdev) == 0);
+		wdd = registered_wdd;
+		wdt = to_apple_wdt(wdd);
+		assert(wdd->ops->stop(wdd) == 0);
+		assert(deadline_reg == 0);
+		assert(!wdt->hib_backstop && !wdt->deadline_adopted);
+		assert(wdd->ops->start(wdd) == 0);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		assert(wdd->ops->ping(wdd) == 0);
+		assert(deadline_reg == 0);
+		mock_resume_pending = false;
 		teardown_pdev(&pdev);
 	}
 #endif
