@@ -447,7 +447,7 @@ pub(crate) fn trim_idle_render_pool(
     let mut next = OpenPairStep::Skip;
     for (vm, queues) in list.iter() {
         let step = vm.trim_idle_classic_render(idle, |attached| {
-            queues_drained(fw, vm, queues, attached)
+            queues_drained(fw, vm, queues, attached, Queue::idle_for_reclaim)
         });
         if step == OpenPairStep::Trim {
             return step;
