@@ -1,7 +1,7 @@
 .. SPDX-License-Identifier: GPL-2.0-only OR MIT
 
 J713 NVRAM and boot-volume selection
-===================================
+====================================
 
 The J713 (MacBook Air M4) boot NOR is connected to the T8132 QSPIMC at
 0x3ad118000. Its NVRAM partition occupies flash offsets 0x700000..0x7fffff.
@@ -10,9 +10,10 @@ such as ``asahi-nvram`` and ``asahi-bless``. The latter selects an existing
 Apple boot volume; it does not install or sign a new boot policy.
 
 The controller starts read-only. Root can enable writes after probe through
-``/sys/module/spi_apple_qspi/parameters/read_only``. Write admission requires
-the J713 board, T8132 controller, matching aperture and NVRAM partition.
-Programs and erases remain restricted to that partition, single-wire
+``/sys/module/spi_apple_qspi/parameters/read_only``. Write admission does not
+depend on the board. It requires one writable partition with the label ``nvram``
+in the device tree, a flash part that the driver knows, and NVRAM stores in that
+partition. Programs and erases remain restricted to that partition, single-wire
 three-byte addressing, 256-byte pages and aligned 4 KiB erase blocks. The
 existing JEDEC identity and protection checks apply before every mutation.
 The driver does not change flash protection registers. Each mutation is

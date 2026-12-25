@@ -29,6 +29,80 @@ type Meta = fw::job::raw::JobMeta;
 
 const TILECTL_DISABLE_CLUSTERING: u32 = 1 << 0;
 
+/// The tiler control word of a render: `base` with clustering disabled, unless a G13 GPU with more
+/// than one cluster tiles this render on all of them, as on firmware 13.5. G14S stays on one
+/// cluster until it is tested there.
+const fn tiling_control(base: u32, gpu_gen: crate::hw::GpuGen, clusters: u32, flags: u32) -> u32 {
+    const NO_CLUSTERING: u32 =
+        kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
+    if matches!(gpu_gen, crate::hw::GpuGen::G13) && clusters > 1 && flags & NO_CLUSTERING == 0 {
+        base & !TILECTL_DISABLE_CLUSTERING
+    } else {
+        base | TILECTL_DISABLE_CLUSTERING
+    }
+}
+
+/// Addresses of a scene's cluster buffers, 0 on a GPU with one cluster.
+#[derive(Clone, Copy, Default)]
+struct ClusterVas {
+    tilemaps: u64,
+    layermeta: u64,
+    /// Meta 1 to 4.
+    meta: [u64; 4],
+}
+
+impl ClusterVas {
+    fn new(scene: &buffer::SceneG14V13_5) -> Self {
+        Self {
+            tilemaps: scene.cluster_tilemaps_pointer().map_or(0, |a| a.into()),
+            layermeta: scene
+                .tvb_cluster_layermeta_pointer()
+                .map_or(0, |a| a.into()),
+            meta: [
+                scene.meta_1_pointer().map_or(0, |a| a.into()),
+                scene.meta_2_pointer().map_or(0, |a| a.into()),
+                scene.meta_3_pointer().map_or(0, |a| a.into()),
+                scene.meta_4_pointer().map_or(0, |a| a.into()),
+            ],
+        }
+    }
+
+    /// Writes the G13 TA job parameters 1 that name the cluster buffers, with the 13.5 tag bits.
+    fn write_g13(&self, cmd: &mut [u8], meta1_layer_stride: u32) {
+        let jp1 = |field: usize| VERTEX_JOB_PARAMETERS1 + field - offset_of!(Rv13, job_params1);
+        let tagged = |va: u64, tag: u64| if va == 0 { 0 } else { va | tag };
+        let stride = u64::from(meta1_layer_stride) << 50;
+        for (at, va) in [
+            (
+                offset_of!(Rv13, job_params1.tvb_cluster_tilemaps),
+                self.tilemaps,
+            ),
+            (
+                offset_of!(Rv13, job_params1.tvb_cluster_meta1),
+                tagged(self.meta[0], stride),
+            ),
+            (
+                offset_of!(Rv13, job_params1.tvb_cluster_layermeta),
+                self.layermeta,
+            ),
+            (
+                offset_of!(Rv13, job_params1.tvb_cluster_meta2),
+                self.meta[1],
+            ),
+            (
+                offset_of!(Rv13, job_params1.tvb_cluster_meta3),
+                self.meta[2],
+            ),
+            (
+                offset_of!(Rv13, job_params1.tvb_cluster_meta4),
+                tagged(self.meta[3], 0x3000_0000_0000_0000),
+            ),
+        ] {
+            put64(cmd, jp1(at), va);
+        }
+    }
+}
+
 /// G14G scene words the driver sets: the user buffer and the statistics.
 const SCENE_USER_BUFFER: usize = 0x18;
 const SCENE_STATISTICS: usize = 0x30;
@@ -117,7 +191,7 @@ impl Prep {
 fn to_cmdbuf(r: &UapiRenderCommand) -> kernel::uapi::drm_asahi_cmd_render {
     // SAFETY: the UAPI struct is plain data; all-zero is a valid value.
     let mut c: kernel::uapi::drm_asahi_cmd_render = unsafe { core::mem::zeroed() };
-    // This path has one cluster. The shared tiler only needs dimensions and sample geometry.
+    // The shared tiler only needs dimensions and sample geometry.
     c.isp_zls_pixels = r.depth_dimensions;
     c.width_px = r.width;
     c.height_px = r.height;
@@ -258,7 +332,12 @@ impl QueueRender {
             usc,
             gpu_gen: cfg.gpu_gen,
             render,
-            tiling_control: cfg.render.tiling_control | TILECTL_DISABLE_CLUSTERING,
+            tiling_control: tiling_control(
+                cfg.render.tiling_control,
+                cfg.gpu_gen,
+                clusters,
+                r.flags,
+            ),
             core_masks,
             buffer_op,
         }))
@@ -529,6 +608,7 @@ pub(crate) fn encode_vertex(
             let mask_off = jp1(offset_of!(Rv13, job_params1.core_mask));
             put32(cmd, mask_off, p.core_masks[0]);
             put32(cmd, mask_off + 4, p.core_masks[1]);
+            ClusterVas::new(scene).write_g13(cmd, p.tile.meta1_layer_stride);
             put32(
                 cmd,
                 jp1(offset_of!(Rv13, job_params1.tiling_control)),
@@ -631,7 +711,8 @@ pub(crate) fn encode_vertex(
     put32(s, sv(0x180)?, u32::from(attachments.count()));
     put64(s, sv(0x188)?, c.sequence);
     put32(s, sv(0x190)?, q.slot);
-    put32(s, sv(0x194)?, 1); // The tiler command uses the single-cluster layout.
+    // Whether the tiler command uses the single-cluster layout.
+    put32(s, sv(0x194)?, p.tiling_control & TILECTL_DISABLE_CLUSTERING);
     let [first, wait, second, fin] = l.stream();
     timestamp_op(
         s,
@@ -1473,5 +1554,57 @@ fn encode_fragment_registers(
         Ok(())
     } else {
         Err(EINVAL)
+    }
+}
+
+#[kernel::prelude::kunit_tests(asahi_g14_v27_2_render)]
+mod tests {
+    use super::*;
+    use crate::hw::GpuGen;
+
+    const NO_CLUSTERING: u32 =
+        kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
+
+    #[test]
+    fn only_multi_cluster_g13_tiles_on_all_clusters() {
+        // M1 Pro, M1 Max and M1 Ultra.
+        for clusters in [2, 4, 8] {
+            assert_eq!(tiling_control(0xa540, GpuGen::G13, clusters, 0), 0xa540);
+            // Userspace can still ask for one cluster.
+            assert_eq!(
+                tiling_control(0xa540, GpuGen::G13, clusters, NO_CLUSTERING),
+                0xa541
+            );
+        }
+        // M1, M2 and M2 Pro.
+        assert_eq!(tiling_control(0xa041, GpuGen::G13, 1, 0), 0xa041);
+        assert_eq!(tiling_control(0xa041, GpuGen::G14, 1, 0), 0xa041);
+        assert_eq!(tiling_control(0x18_0340, GpuGen::G14, 2, 0), 0x18_0341);
+    }
+
+    #[test]
+    fn g13_job_parameters_name_every_cluster_buffer() {
+        let get = |cmd: &[u8], at: usize| {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&cmd[at..at + 8]);
+            u64::from_le_bytes(word)
+        };
+        let vas = ClusterVas {
+            tilemaps: 0x10_0000,
+            layermeta: 0x20_0000,
+            meta: [0x30_0000, 0x40_0000, 0x50_0000, 0x60_0000],
+        };
+        let mut cmd = [0u8; 0x200];
+        vas.write_g13(&mut cmd, 2);
+        assert_eq!(get(&cmd, 0x50), 0x10_0000);
+        assert_eq!(get(&cmd, 0x78), 0x30_0000 | 2 << 50);
+        assert_eq!(get(&cmd, 0x98), 0x20_0000);
+        assert_eq!(get(&cmd, 0xd0), 0x40_0000);
+        assert_eq!(get(&cmd, 0xd8), 0x50_0000);
+        assert_eq!(get(&cmd, 0x120), 0x60_0000 | 0x3000_0000_0000_0000);
+
+        // One cluster: no buffers and no tag bits.
+        ClusterVas::default().write_g13(&mut cmd, 2);
+        assert!(cmd.iter().all(|&byte| byte == 0));
     }
 }

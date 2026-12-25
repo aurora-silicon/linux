@@ -20,13 +20,14 @@ config DRM_ACCEL_ANE
 	  (T8122) and M3 Pro, Max and Ultra (T6030, T6031, T6032, T6034),
 	  M4 (T8132) and M4 Pro and Max (T6040, T6041), MacBook Neo
 	  (T8140), M5 (T8142) and M5 Pro and Max (T6050), or M6 (T8152).
-	  H16 (M4 and M4 Pro) and H17 (A18 Pro) are recognized for firmware preflight
-	  and ownership refusal by default. A bound H16 device stays idle until
-	  a bring-up stage is written to its debugfs control file. H17 has a
-	  staged cold-boot backend that requires loader ownership evidence and
-	  reserved preload memory, driven from its firmware_stage sysfs file.
-	  On both, the last stage, program, adds an ABI 3 accel node that
-	  loads original HWX programs.
+	  On M3, M4, A18 Pro, M5 and M6 the driver runs the engine firmware
+	  that iBoot left in memory. It needs a hand-off from the boot loader
+	  for that and leaves the engine alone without one. An M2 (T8112)
+	  whose boot loader handed over a known firmware works the same way.
+	  The accel node then has ABI version 3 and loads original HWX
+	  programs. The driver starts the firmware at boot on M2, M3 and M4,
+	  and with the first request to the accel node on A18 Pro, M5 and M6.
+	  Documentation/accel/apple-ane.rst describes the hand-off.
 
 	  The interface exposed to userspace is described in
 	  include/uapi/drm/ane_accel.h.

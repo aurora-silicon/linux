@@ -79,6 +79,8 @@ struct dcp_hdcp {
 	/* Service pointers and session events, also touched from teardown. */
 	spinlock_t svc_lock;
 	struct apple_epic_service *relay;
+	/* @relay is of the display the boot loader left up: it gets no information call. */
+	bool relay_adopted;
 	struct apple_epic_service *iface[DCP_HDCP_IFACES];
 	struct apple_epic_service *session;
 	/* Latest announced session per protocol version; a successor retires the old slot. */
@@ -146,6 +148,17 @@ static struct apple_epic_service *dcp_hdcp_pin(struct dcp_hdcp *h,
 	return service;
 }
 
+/*
+ * Not the service of the display the boot loader left up, which is about to be
+ * released (dcp_hdcp_relay_work()).
+ */
+struct apple_epic_service *dcp_hdcp_dp_device_get(struct apple_dcp *dcp)
+{
+	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
+
+	return h && !READ_ONCE(h->relay_adopted) ? dcp_hdcp_pin(h, &h->relay) : NULL;
+}
+
 /* The DP device service: register access. */
 
 static int dcp_hdcp_reg_read(void *ctx, u32 addr, void *buf, size_t len)
@@ -211,9 +224,11 @@ static int dcp_hdcp_plain_call(struct apple_epic_service *service, u16 group,
 			       u32 command, size_t len, u32 value)
 {
 	struct dcp_hdcp_word *w;
-	void *body = kzalloc(len, GFP_KERNEL);
+	void *body;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_plain_call, service, group, command, len, value);
+	body = kzalloc(len, GFP_KERNEL);
 	if (!body)
 		return -ENOMEM;
 	if (value && len >= sizeof(*w)) {
@@ -979,13 +994,26 @@ static void dcp_hdcp_session_teardown(struct apple_epic_service *service)
 static void dcp_hdcp_relay_work(struct work_struct *work)
 {
 	struct dcp_hdcp *h = container_of(work, struct dcp_hdcp, relay_work);
-	struct apple_epic_service *service = dcp_hdcp_pin(h, &h->relay);
+	struct apple_epic_service *service;
+	bool adopted;
 
+	scoped_guard(spinlock_irqsave, &h->svc_lock) {
+		service = afk_service_get(h->relay);
+		adopted = h->relay_adopted;
+	}
 	if (!service)
 		return;
-	/* The device service's information call, once after it is opened. */
-	dcp_hdcp_plain_call(service, DCP_HDCP_DEV_GROUP, DCP_HDCP_DEV_INFO,
-			    DCP_HDCP_DEV_INFO_LEN, 0);
+	/*
+	 * The device service's information call, once after it is opened. Not to
+	 * the one of the display the boot loader left up: that display is about
+	 * to be released, no HDCP session runs on it, and T8112's firmware 27.2
+	 * now and then asserts on the call, which leaves the port dark until a
+	 * reboot. The display connected after the release has a service of its
+	 * own, which gets the call.
+	 */
+	if (!adopted)
+		dcp_hdcp_plain_call(service, DCP_HDCP_DEV_GROUP, DCP_HDCP_DEV_INFO,
+				    DCP_HDCP_DEV_INFO_LEN, 0);
 	afk_service_put(service);
 	dcp_hdcp_sync(h);
 }
@@ -1000,6 +1028,7 @@ static void dcp_hdcp_relay_init(struct apple_epic_service *service,
 		return;
 	spin_lock_irqsave(&h->svc_lock, flags);
 	h->relay = service;
+	h->relay_adopted = READ_ONCE(h->dcp->adopted_dptx_up);
 	spin_unlock_irqrestore(&h->svc_lock, flags);
 	dev_dbg(h->dcp->dev, "HDCP: DP device service on interface %u\n",
 		service->channel);
@@ -1552,6 +1581,8 @@ void dcp_hdcp_commit(struct drm_atomic_commit *state)
 	struct drm_connector *conn;
 	int i;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_commit, state);
+
 	for_each_new_connector_in_state(state, conn, new, i) {
 		struct apple_connector *connector;
 		struct platform_device *pdev;
@@ -1577,6 +1608,8 @@ void dcp_hdcp_iboot_commit(struct drm_atomic_commit *state)
 	struct drm_connector_state *new;
 	struct drm_connector *conn;
 	int i;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_iboot_commit, state);
 
 	for_each_new_connector_in_state(state, conn, new, i) {
 		struct dcp_iboot *ib = to_dcp_iboot(conn->dev);

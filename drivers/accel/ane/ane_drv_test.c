@@ -158,6 +158,20 @@ static struct kunit_suite ane_recovery_test_suite = {
 	.test_cases = ane_recovery_test_cases,
 };
 
+/* SUBMIT: only another client's buffer that the job does not name leaves. */
+static void ane_bo_stays_mapped_test(struct kunit *test)
+{
+	static const struct ane_bo named_own = { .job_seq = 7, .client_id = 1 };
+	static const struct ane_bo named_other = { .job_seq = 7, .client_id = 2 };
+	static const struct ane_bo idle_own = { .job_seq = 6, .client_id = 1 };
+	static const struct ane_bo idle_other = { .job_seq = 6, .client_id = 2 };
+
+	KUNIT_EXPECT_TRUE(test, ane_bo_stays_mapped(&named_own, 7, 1));
+	KUNIT_EXPECT_TRUE(test, ane_bo_stays_mapped(&named_other, 7, 1));
+	KUNIT_EXPECT_TRUE(test, ane_bo_stays_mapped(&idle_own, 7, 1));
+	KUNIT_EXPECT_FALSE(test, ane_bo_stays_mapped(&idle_other, 7, 1));
+}
+
 /* BO_INIT: the reservation and the map must agree for any page count. */
 static void ane_bo_iova_size_test(struct kunit *test)
 {
@@ -746,6 +760,7 @@ static void ane_gem_mmap_success_and_munmap_test(struct kunit *test)
 }
 
 static struct kunit_case ane_bo_test_cases[] = {
+	KUNIT_CASE(ane_bo_stays_mapped_test),
 	KUNIT_CASE(ane_bo_iova_size_test),
 	KUNIT_CASE_PARAM(ane_bo_check_size_test, ane_bo_size_gen_params),
 	KUNIT_CASE(ane_dart_scratch_page_zeroed_test),

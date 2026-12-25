@@ -602,9 +602,11 @@ void aic_sleep_mask_all(void)
 		aic_v1_save_globals(ic, ic->sleep_globals, ic->sleep_cpu_ids);
 }
 
-void aic_sleep_restore(void)
+static void aic_resume_boot_cpu(void);
+static bool aic_sleep_fw_suspend(void);
+
+static void __aic_sleep_restore(struct aic_irq_chip *ic, bool fw_suspend)
 {
-	struct aic_irq_chip *ic = aic_irqc;
 	u32 words = BITS_TO_U32(ic->nr_irq), off = 0, i;
 	u32 *saved = ic->sleep_masks;
 	u32 *targets = ic->sleep_targets;
@@ -626,6 +628,19 @@ void aic_sleep_restore(void)
 			aic_ic_write(ic, ic->info.mask_clr + off + i * 4, ~*saved);
 		}
 	}
+
+	/*
+	 * Controllers without fw_suspend skip aic_syscore_resume(), so restore
+	 * the boot CPU's per-CPU FIQ, timer, and PMU sysregs here once AICv1
+	 * globals and CPU IDs are back.
+	 */
+	if (!fw_suspend)
+		aic_resume_boot_cpu();
+}
+
+void aic_sleep_restore(void)
+{
+	__aic_sleep_restore(aic_irqc, aic_sleep_fw_suspend());
 }
 
 /* Takes the next event, which also masks its line. */
@@ -789,18 +804,37 @@ static struct irq_chip aic2_chip = {
 };
 
 /*
- * AICv2 and later cannot be steered: the controller delivers each IRQ to one of
- * the CPUs that accept IRQs, whatever the requested mask. Where SIQ_CFG says
- * which CPUs those are, report them, so that threaded handlers run where the
- * hard IRQ is taken. The requested mask is accepted and kept only for
- * reporting.
+ * AICv2 and later cannot steer hard IRQs in hardware: the controller can still
+ * deliver hard IRQs to any CPU in @irq_cpus regardless of effective_affinity.
+ * Where SIQ_CFG records IRQ-accepting CPUs, intersect @mask_val with @irq_cpus
+ * when non-empty so effective_affinity reflects the requested subset for
+ * threaded IRQ handler placement, falling back to the full @irq_cpus set when
+ * disjoint (for example, CPU 0 only on T8140). When @irq_cpus is empty, report
+ * cpu_possible_mask directly without narrowing to @mask_val.
  */
+static int __aic2_routed_irq_set_affinity(struct irq_data *d,
+					  const struct cpumask *mask_val,
+					  const struct cpumask *irq_cpus)
+{
+	struct cpumask eff;
+
+	if (cpumask_empty(irq_cpus)) {
+		irq_data_update_effective_affinity(d, cpu_possible_mask);
+		return IRQ_SET_MASK_OK;
+	}
+
+	if (cpumask_and(&eff, mask_val, irq_cpus))
+		irq_data_update_effective_affinity(d, &eff);
+	else
+		irq_data_update_effective_affinity(d, irq_cpus);
+
+	return IRQ_SET_MASK_OK;
+}
+
 static int aic2_routed_irq_set_affinity(struct irq_data *d,
 					const struct cpumask *mask_val, bool force)
 {
-	irq_data_update_effective_affinity(d, cpumask_empty(&aic_irq_cpus) ?
-					   cpu_possible_mask : &aic_irq_cpus);
-	return IRQ_SET_MASK_OK;
+	return __aic2_routed_irq_set_affinity(d, mask_val, &aic_irq_cpus);
 }
 
 /* AICv2+ at EL2, where SIQ_CFG is read */
@@ -1424,6 +1458,11 @@ static struct {
 	bool hibernation;
 } aic_sleep;
 
+static bool aic_sleep_fw_suspend(void)
+{
+	return aic_sleep.fw_suspend;
+}
+
 static int aic_syscore_suspend(void *data)
 {
 	struct aic_irq_chip *ic = aic_irqc;
@@ -1619,6 +1658,8 @@ struct aic_sleep_test_ctx {
 	bool fw_resume;
 	int cold_restore;
 	unsigned int boot_cpu_resumes;
+	void __iomem *check_base;
+	u32 cpu0_id_at_resume;
 	struct aic_irq_chip *orig_irqc;
 	typeof(aic_sleep) orig_sleep;
 };
@@ -1644,6 +1685,8 @@ static void aic_test_resume_boot_cpu(void)
 	struct kunit *test = kunit_get_current_test();
 	struct aic_sleep_test_ctx *ctx = test->priv;
 
+	if (ctx->check_base)
+		ctx->cpu0_id_at_resume = readl_relaxed(ctx->check_base + AIC_CPU_BLOCK(0));
 	ctx->boot_cpu_resumes++;
 }
 
@@ -1856,9 +1899,97 @@ static void aic_v1_syscore_hibernation_test(struct kunit *test)
 	aic_pm_notify(&aic_pm_nb, PM_POST_HIBERNATION, NULL);
 }
 
+static void aic_sleep_restore_boot_cpu_test(struct kunit *test)
+{
+	struct aic_sleep_test_ctx *ctx;
+	struct aic_irq_chip *ic;
+	u32 *saved_targets;
+	void *regs;
+	u32 i;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	regs = kunit_kzalloc(test, 0x6000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	ic->base = (void __iomem *)regs;
+	ic->info.version = 1;
+	ic->info.target_cpu = AIC_TARGET_CPU;
+	ic->info.mask_set = 0x4100;
+	ic->info.mask_clr = 0x4180;
+	ic->info.die_stride = 0x200;
+	ic->nr_die = 1;
+	ic->nr_irq = 32;
+
+	ic->sleep_masks = kunit_kcalloc(test, 1, sizeof(*ic->sleep_masks), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic->sleep_masks);
+	saved_targets = kunit_kcalloc(test, ic->nr_irq, sizeof(*saved_targets), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved_targets);
+	ic->sleep_targets = saved_targets;
+
+	for (i = 0; i < AIC_GLOBAL_CFG_WORDS; i++)
+		ic->sleep_globals[i] = 0x10000000U + i;
+	ic->sleep_cpu_ids[0] = 0x00000007U;
+	ic->sleep_targets[0] = BIT(0);
+	ic->sleep_targets[31] = BIT(3);
+	ic->sleep_masks[0] = 0x5a5a5a5aU;
+
+	ctx->check_base = ic->base;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, aic_resume_boot_cpu,
+				   aic_test_resume_boot_cpu);
+
+	/*
+	 * 1. Controllers without fw_suspend (such as T8103 AICv1) restore
+	 * AICv1 globals, CPU IDs, targets, and masks, then resume the boot CPU
+	 * so per-CPU FIQ, timer, and PMU sysregs are re-initialized.
+	 */
+	__aic_sleep_restore(ic, false);
+	for (i = 0; i < AIC_GLOBAL_CFG_WORDS; i++)
+		KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CONFIG + i * 4),
+				0x10000000U + i);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CPU_BLOCK(0)), 0x00000007U);
+	KUNIT_EXPECT_EQ(test, ctx->cpu0_id_at_resume, 0x00000007U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 31 * 4), BIT(3));
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + ic->info.mask_set), 0x5a5a5a5aU);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + ic->info.mask_clr), ~0x5a5a5a5aU);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+
+	/*
+	 * 2. Controllers with fw_suspend (AICv2/v3) defer boot CPU resume to
+	 * aic_syscore_resume(), so __aic_sleep_restore() must not invoke it.
+	 */
+	ctx->check_base = NULL;
+	ic->info.version = 2;
+	ic->sleep_targets = NULL;
+	ic->sleep_masks[0] = 0xa5a5a5a5U;
+	memset(regs, 0, 0x6000);
+	__aic_sleep_restore(ic, true);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + ic->info.mask_set), 0xa5a5a5a5U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + ic->info.mask_clr), ~0xa5a5a5a5U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+
+	/* 3. Non-fw_suspend controller without AICv1 targets still resumes boot CPU. */
+	__aic_sleep_restore(ic, false);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 2U);
+
+	/* 4. fw_suspend gating suppresses boot CPU resume even when targets are set. */
+	ic->info.version = 1;
+	ic->sleep_targets = saved_targets;
+	memset(regs, 0, 0x6000);
+	__aic_sleep_restore(ic, true);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CONFIG), 0x10000000U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 2U);
+}
+
 static struct kunit_case apple_aic_sleep_test_cases[] = {
 	KUNIT_CASE(aic_syscore_cold_restore_scope_test),
 	KUNIT_CASE(aic_v1_syscore_hibernation_test),
+	KUNIT_CASE(aic_sleep_restore_boot_cpu_test),
 	{}
 };
 
@@ -2108,9 +2239,125 @@ static void aic_irq_domain_alloc_bounds_test(struct kunit *test)
 	irq_domain_free_irqs(virq, 1);
 }
 
+static void aic2_routed_irq_set_affinity_test(struct kunit *test)
+{
+	struct irq_common_data *common;
+	struct irq_data d = {};
+	struct cpumask irq_cpus, req;
+	unsigned int cpu;
+
+	cpu = cpumask_first(cpu_online_mask);
+	KUNIT_ASSERT_LT(test, cpu, nr_cpu_ids);
+
+	common = kunit_kzalloc(test, sizeof(*common), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, common);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&common->effective_affinity, GFP_KERNEL));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aic_test_free_effective_affinity,
+						  common),
+			0);
+#endif
+	d.common = common;
+
+	/* Empty irq_cpus reports cpu_possible_mask without narrowing to req. */
+	cpumask_clear(&irq_cpus);
+	cpumask_clear(&req);
+	KUNIT_EXPECT_EQ(test, __aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
+			IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+					      cpu_possible_mask));
+#endif
+
+	KUNIT_EXPECT_EQ(test,
+			__aic2_routed_irq_set_affinity(&d, cpumask_of(cpu), &irq_cpus),
+			IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+					      cpu_possible_mask));
+#endif
+
+	/* Empty request falls back to irq_cpus. */
+	cpumask_copy(&irq_cpus, cpumask_of(0));
+	KUNIT_EXPECT_EQ(test, __aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
+			IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+					      &irq_cpus));
+#endif
+
+	if (nr_cpu_ids >= 2) {
+		/* Disjoint request preserves single-CPU irq_cpus (e.g. T8140 CPU 0). */
+		cpumask_copy(&irq_cpus, cpumask_of(0));
+		cpumask_copy(&req, cpumask_of(1));
+		KUNIT_EXPECT_EQ(test,
+				__aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
+				IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+						      cpumask_of(0)));
+#endif
+
+		/* Subset of irq_cpus honours the requested mask. */
+		cpumask_clear(&irq_cpus);
+		cpumask_set_cpu(0, &irq_cpus);
+		cpumask_set_cpu(1, &irq_cpus);
+		KUNIT_EXPECT_EQ(test,
+				__aic2_routed_irq_set_affinity(&d, cpumask_of(1), &irq_cpus),
+				IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+						      cpumask_of(1)));
+#endif
+	}
+
+	if (nr_cpu_ids >= 4) {
+		/* Multi-CPU subset and partial overlap intersect cleanly. */
+		cpumask_clear(&irq_cpus);
+		cpumask_set_cpu(0, &irq_cpus);
+		cpumask_set_cpu(1, &irq_cpus);
+		cpumask_set_cpu(2, &irq_cpus);
+		cpumask_set_cpu(3, &irq_cpus);
+		cpumask_clear(&req);
+		cpumask_set_cpu(1, &req);
+		cpumask_set_cpu(2, &req);
+		KUNIT_EXPECT_EQ(test,
+				__aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
+				IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+						      &req));
+#endif
+
+		cpumask_clear(&irq_cpus);
+		cpumask_set_cpu(0, &irq_cpus);
+		cpumask_set_cpu(1, &irq_cpus);
+		cpumask_clear(&req);
+		cpumask_set_cpu(1, &req);
+		cpumask_set_cpu(2, &req);
+		cpumask_set_cpu(3, &req);
+		KUNIT_EXPECT_EQ(test,
+				__aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
+				IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+						      cpumask_of(1)));
+#endif
+	}
+
+	/* Production wrapper reads live aic_irq_cpus without mutating it. */
+	KUNIT_EXPECT_EQ(test, aic2_routed_irq_set_affinity(&d, cpumask_of(cpu), false),
+			IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_EXPECT_FALSE(test, cpumask_empty(irq_data_get_effective_affinity_mask(&d)));
+#endif
+}
+
 static struct kunit_case apple_aic_irq_test_cases[] = {
 	KUNIT_CASE(aic_irq_get_fwspec_info_bounds_test),
 	KUNIT_CASE(aic_irq_set_affinity_bounds_test),
+	KUNIT_CASE(aic2_routed_irq_set_affinity_test),
 	KUNIT_CASE(aic_irq_domain_alloc_bounds_test),
 	{}
 };
@@ -2129,6 +2376,15 @@ kunit_test_suites(&apple_aic_sleep_test_suite,
 		  &apple_aic_irq_test_suite);
 #endif
 #else
+static bool aic_sleep_fw_suspend(void)
+{
+	return false;
+}
+
+static void aic_resume_boot_cpu(void)
+{
+}
+
 static void __init aic_sleep_init(struct aic_irq_chip *irqc)
 {
 }

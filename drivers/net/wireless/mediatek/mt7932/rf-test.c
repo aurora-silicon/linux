@@ -848,6 +848,53 @@ static void mt_connect_discover_submit_failure_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(0, &m->recovery));
 }
 
+static u16 mt_scan_time_sent;
+
+static int mt_scan_time_request_stub(struct mt7932 *m, u8 cid, bool runtime, bool set,
+				     bool wait, const void *payload, size_t length)
+{
+	const u8 *body = payload;
+
+	if (cid != 3 || length < 0x33e)
+		return 0;
+	/* The two fields always carry the same time. */
+	mt_scan_time_sent = get_unaligned_le16(body + 0x9a) ==
+		get_unaligned_le16(body + 0x33c) ? get_unaligned_le16(body + 0x9a) : 0;
+	return 0;
+}
+
+/* Long enough to find a network while disconnected, short while traffic waits. */
+static void mt_scan_active_time_test(struct kunit *test)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_test_setup(test);
+	struct mt7932 *m = ctx->m;
+	struct ieee80211_channel channel = {
+		.band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1,
+	};
+	struct cfg80211_ssid ssid = {};
+	struct cfg80211_scan_request *scan;
+
+	scan = kunit_kzalloc(test, struct_size(scan, channels, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, scan);
+	scan->wdev = &m->wdev;
+	scan->wiphy = m->wiphy;
+	scan->ssids = &ssid;
+	scan->n_ssids = 1;
+	scan->n_channels = 1;
+	scan->channels[0] = &channel;
+	kunit_activate_static_stub(test, mt_request, mt_scan_time_request_stub);
+
+	KUNIT_ASSERT_EQ(test, mt_scan(m->wiphy, scan), 0);
+	KUNIT_EXPECT_EQ(test, mt_scan_time_sent, 80);
+	cancel_delayed_work_sync(&m->scan_timeout_work);
+	m->scan_request = NULL;
+	m->connected = true;
+	m->connect_channel = 6;
+	m->connect_band = NL80211_BAND_2GHZ;
+	KUNIT_ASSERT_EQ(test, mt_scan(m->wiphy, scan), 0);
+	KUNIT_EXPECT_EQ(test, mt_scan_time_sent, 20);
+}
+
 /* A pass is due: nobody has failed it, and nothing else closes RF. */
 static void mt_hold_test_pass(struct mt7932 *m)
 {
@@ -1110,7 +1157,66 @@ static void mt_held_ends_with_rf_failure_test(struct kunit *test)
 	m->connecting = false;
 }
 
+struct mt_tx_wait_test_ctx {
+	struct delayed_work work;
+	struct mt7932_ring *ring;
+	unsigned int next, step;
+};
+
+/* The firmware reads @step commands, a little later each time. */
+static void mt_tx_wait_test_read(struct work_struct *work)
+{
+	struct mt_tx_wait_test_ctx *ctx =
+		container_of(to_delayed_work(work), struct mt_tx_wait_test_ctx, work);
+	unsigned int i;
+
+	for (i = 0; i < ctx->step && ctx->next < ctx->ring->count; i++)
+		WRITE_ONCE(ctx->ring->desc[ctx->next++].control, cpu_to_le32(DONE));
+	if (ctx->next < ctx->ring->count - 1)
+		schedule_delayed_work(&ctx->work, msecs_to_jiffies(30));
+}
+
+static void mt_tx_wait_test(struct kunit *test)
+{
+	struct mt7932 *m = test->priv;
+	struct mt7932_ring ring = { .count = 24, .queued = 23 };
+	struct mt_tx_wait_test_ctx ctx = { .ring = &ring, .step = 8 };
+	unsigned long start;
+
+	ring.desc = kunit_kcalloc(test, ring.count, sizeof(*ring.desc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring.desc);
+
+	/* Firmware that reads nothing: give up after the time asked for. */
+	start = jiffies;
+	KUNIT_EXPECT_EQ(test, mt_tx_wait(m, &ring, ring.count - 2, 100), -EBUSY);
+	KUNIT_EXPECT_GE(test, jiffies - start, msecs_to_jiffies(100));
+	KUNIT_EXPECT_EQ(test, ring.queued, 23U);
+
+	/* Firmware that starts reading after 60 ms, longer than the 10 ms once
+	 * allowed: room for the next command first, then an empty ring, as the
+	 * reuse of the command buffers needs it.
+	 */
+	INIT_DELAYED_WORK_ONSTACK(&ctx.work, mt_tx_wait_test_read);
+	schedule_delayed_work(&ctx.work, msecs_to_jiffies(60));
+	KUNIT_EXPECT_EQ(test, mt_tx_wait(m, &ring, ring.count - 2, 2000), 0);
+	KUNIT_EXPECT_GT(test, ring.queued, 0U);
+	KUNIT_EXPECT_EQ(test, mt_tx_wait(m, &ring, 0, 2000), 0);
+	KUNIT_EXPECT_EQ(test, ring.queued, 0U);
+	cancel_delayed_work_sync(&ctx.work);
+	destroy_delayed_work_on_stack(&ctx.work);
+
+	/* A driver that stops doesn't wait for the firmware. */
+	memset(ring.desc, 0, ring.count * sizeof(*ring.desc));
+	ring.queued = 23;
+	m->stopping = true;
+	start = jiffies;
+	KUNIT_EXPECT_EQ(test, mt_tx_wait(m, &ring, 0, 2000), -EBUSY);
+	KUNIT_EXPECT_LT(test, jiffies - start, msecs_to_jiffies(500));
+	m->stopping = false;
+}
+
 static struct kunit_case mt_rf_test_cases[] = {
+	KUNIT_CASE(mt_tx_wait_test),
 	KUNIT_CASE(mt_invalid_association_channel_wakes_both_test),
 	KUNIT_CASE(mt_valid_repeated_association_start_test),
 	KUNIT_CASE(mt_late_association_channel_preserves_terminal_test),
@@ -1127,6 +1233,7 @@ static struct kunit_case mt_rf_test_cases[] = {
 	KUNIT_CASE(mt_scan_batch_submit_failure_test),
 	KUNIT_CASE(mt_scan_empty_abort_no_retire_test),
 	KUNIT_CASE(mt_connect_discover_submit_failure_test),
+	KUNIT_CASE(mt_scan_active_time_test),
 	KUNIT_CASE(mt_scan_held_for_pass_test),
 	KUNIT_CASE(mt_scan_repeated_after_pass_test),
 	KUNIT_CASE(mt_scan_held_ends_once_test),
