@@ -80,6 +80,16 @@
    "text_crc": "0xb6616340"
   },
   {
+   "soc": "t6020",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x13c000",
+   "data_size": "0x134000",
+   "text_crc": "0xc600702e"
+  },
+  {
    "soc": "t8112",
    "build": "26B123",
    "also": [
