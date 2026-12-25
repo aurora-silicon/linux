@@ -6143,6 +6143,7 @@ MODULE_PARM_DESC(panel_hdr,
  */
 static const char * const dcp_panel_hdr_seen[] = {
 	"apple,j516c",		/* firmware 27.2, linux#5675 */
+	"apple,j716c",		/* firmware 27.2 */
 };
 
 /* A listed Mac on firmware that the driver can take that curve from. */
