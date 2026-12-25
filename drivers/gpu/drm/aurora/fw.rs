@@ -38,8 +38,8 @@ use crate::target::{
     target_arena_end, target_arena_start, tvb, VaArena, M5_POOL_ARENA_START,
 };
 use crate::uat::{
-    Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW,
-    PTE_GPU_SHARED_RW,
+    Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_CACHED_RW,
+    PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
 use crate::vm::OpenPairStep;
 
@@ -665,8 +665,6 @@ pub(crate) trait PooledGraph {
     fn shrink(&mut self);
     fn ready(&self) -> bool { self.warm() }
     fn scrub_pending(&self) -> bool { false }
-    fn begin_scrub(&mut self) -> Option<crate::queue::BulkScrubJob> { None }
-    fn finish_scrub(&mut self, _gen: u32, _ok: bool) {}
 }
 
 impl<T: PooledGraph> PooledGraph for KBox<T> {
@@ -676,8 +674,6 @@ impl<T: PooledGraph> PooledGraph for KBox<T> {
     fn shrink(&mut self) { (**self).shrink() }
     fn ready(&self) -> bool { (**self).ready() }
     fn scrub_pending(&self) -> bool { (**self).scrub_pending() }
-    fn begin_scrub(&mut self) -> Option<crate::queue::BulkScrubJob> { (**self).begin_scrub() }
-    fn finish_scrub(&mut self, gen: u32, ok: bool) { (**self).finish_scrub(gen, ok) }
 }
 
 struct Idle<G> {
@@ -733,22 +729,6 @@ impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
             if slot.as_ref().is_some_and(|e| f(&e.graph)) { mask |= 1u64 << i; }
         }
         mask
-    }
-
-    pub(crate) fn begin_scrub(&mut self, skip: u64) -> Option<(usize, crate::queue::BulkScrubJob)> {
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if skip & (1u64 << i) != 0 { continue; }
-            if let Some(job) = slot.as_mut().and_then(|e| e.graph.begin_scrub()) {
-                return Some((i, job));
-            }
-        }
-        None
-    }
-
-    pub(crate) fn finish_scrub(&mut self, i: usize, gen: u32, ok: bool) {
-        if let Some(e) = self.slots.get_mut(i).and_then(Option::as_mut) {
-            e.graph.finish_scrub(gen, ok);
-        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -5923,6 +5903,8 @@ pub(crate) struct Firmware {
     #[pin]
     sksm_comp_graphs:
         Mutex<KBox<IdlePool<KBox<crate::queue::SksmComputeGraph>, SKSM_COMP_GRAPH_SLOTS>>>,
+    /// ASID of the compute graph popped by `take_comp_scrub`, updated under `sksm_comp_graphs`.
+    sksm_comp_scrub_asid: AtomicU32,
     #[pin]
     killed_sched_pages: Mutex<KilledSchedPages>,
     #[pin]
@@ -6649,6 +6631,7 @@ impl Firmware {
                 mesh_admission <- new_mutex!(Admission::new()),
                 mesh_busy: AtomicBool::new(false),
                 sksm_comp_graphs <- new_mutex!(sksm_comp_graphs_init),
+                sksm_comp_scrub_asid: AtomicU32::new(0),
                 killed_sched_pages <- new_mutex!(KilledSchedPages::new()),
                 sksm_render_graphs <- new_mutex!(sksm_render_graphs_init),
                 quarantined_sksm_comp <- new_mutex!(quarantined_sksm_comp_init),
@@ -9148,8 +9131,13 @@ impl Firmware {
     pub(crate) fn control_fence(&self) -> u64 { devctl_fence(self.sksm_tx.lock().devctl_posted) }
 
     pub(crate) fn asid_pick_state(&self) -> (u64, u64) {
-        let names = self.sksm_comp_graphs.lock().named_asids()
-            | self.sksm_render_graphs.lock().graphs.named_asids();
+        let comp = {
+            let pool = self.sksm_comp_graphs.lock();
+            let a = self.sksm_comp_scrub_asid.load(Ordering::Acquire);
+            let scrub_bit = if a != 0 && a < u64::BITS { 1u64 << a } else { 0 };
+            pool.named_asids() | scrub_bit
+        };
+        let names = comp | self.sksm_render_graphs.lock().graphs.named_asids();
         (self.sksm_control_witnessed(), names)
     }
 
@@ -11463,11 +11451,35 @@ impl Firmware {
     }
 
     pub(crate) fn map_lower_pages(&self, lower_gva: u64, pages: &[u64]) -> Result {
-        for (i, &pa) in pages.iter().enumerate() {
-            self.uat.map_lower_fw_range(
-                lower_gva + (i as u64) * (PAGE_SIZE as u64), pa, PAGE_SIZE as u64,
-                PTE_GPU_SHARED_RW,
-            )?;
+        if !pages.is_empty() {
+            self.uat.map_lower_fw_pages(lower_gva, pages, PTE_GPU_SHARED_RW)?;
+        }
+        self.uat.sync_and_mirror();
+        Ok(())
+    }
+
+    /// Map a contiguous SKSM USC pool backing in `kernel_lower_pt` split at `table_bytes`
+    /// (page-aligned): `[0, table_bytes)` uncached (`PTE_GPU_SHARED_RW`, CPU-seeded tables) and
+    /// `[table_bytes, len)` GPU L2 + SLC write-back cached (`PTE_GPU_CACHED_RW`, GPU-only USC
+    /// scratch and RT traversal blocks), matching the client VM's split cacheability.
+    pub(crate) fn map_lower_split_pool_pages(
+        &self, lower_gva: u64, pages: &[u64], table_bytes: usize,
+    ) -> Result {
+        if table_bytes % PAGE_SIZE != 0 {
+            return Err(EINVAL);
+        }
+        let split = table_bytes / PAGE_SIZE;
+        if split > pages.len() {
+            return Err(EINVAL);
+        }
+        if !pages.is_empty() {
+            self.uat.map_lower_fw_pages_with(lower_gva, pages, |i| {
+                if i < split {
+                    PTE_GPU_SHARED_RW
+                } else {
+                    PTE_GPU_CACHED_RW
+                }
+            })?;
         }
         self.uat.sync_and_mirror();
         Ok(())
@@ -13710,17 +13722,52 @@ impl Firmware {
         loop {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() { return; }
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
-            let begun = self.sksm_comp_graphs.lock().begin_scrub(tried);
-            if let Some((i, job)) = begun {
-                tried |= 1u64 << i;
-                let ok = job.run().is_ok();
-                self.sksm_comp_graphs.lock().finish_scrub(i, job.gen(), ok);
+            if let Some((qid, mut g)) = self.take_comp_scrub(tried) {
+                tried |= 1u64 << (qid - SKSM_COMP_QID_BASE);
+                g.scrub_given_back();
+                self.return_sksm_comp_scrub(qid, g);
                 continue;
             }
             let Some((id, mut g)) = self.take_render_scrub((tried >> 32) as u32) else { return; };
             tried |= 1u64 << (32 + id);
             g.scrub_given_back();
             self.return_sksm_render_graph(id, Some(g));
+        }
+    }
+
+    fn take_comp_scrub(&self, skip: u64) -> Option<(u32, KBox<crate::queue::SksmComputeGraph>)> {
+        const_assert!(SKSM_COMP_QID_BASE as usize + SKSM_COMP_GRAPH_SLOTS <= u64::BITS as usize);
+        let mut pool = self.sksm_comp_graphs.lock();
+        let mut q = self.qids.lock();
+        let mask = u64::MAX >> (u64::BITS as usize - SKSM_COMP_GRAPH_SLOTS);
+        let held = (q.bitmap[0] >> SKSM_COMP_QID_BASE) & mask;
+        let pick = pool.scrub_pending() & !held & !skip;
+        if pick == 0 { return None; }
+        let i = pick.trailing_zeros() as usize;
+        let g = pool.take(i)?;
+        let qid = SKSM_COMP_QID_BASE + i as u32;
+        q.bitmap[(qid / 64) as usize] |= 1u64 << (qid % 64);
+        self.sksm_comp_scrub_asid.store(g.named_asid(), Ordering::Release);
+        Some((qid, g))
+    }
+
+    fn return_sksm_comp_scrub(&self, qid: u32, g: KBox<crate::queue::SksmComputeGraph>) {
+        if let Some(idx) = qid.checked_sub(SKSM_COMP_QID_BASE) {
+            let i = idx as usize;
+            if i < SKSM_COMP_GRAPH_SLOTS {
+                let dirty = g.scrub_pending();
+                let warm = g.warm();
+                g.ctx.note_retained();
+                {
+                    let mut pool = self.sksm_comp_graphs.lock();
+                    pool.put(i, g, Instant::now());
+                    self.sksm_comp_scrub_asid.store(0, Ordering::Release);
+                    let mut q = self.qids.lock();
+                    q.bitmap[(qid / 64) as usize] &= !(1u64 << (qid % 64));
+                }
+                if warm { self.arm_sksm_idle_shrink(SKSM_GRAPH_IDLE_SHRINK); }
+                if dirty { self.arm_sksm_scrub(); }
+            }
         }
     }
 

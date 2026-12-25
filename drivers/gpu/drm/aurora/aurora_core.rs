@@ -2810,8 +2810,8 @@ mod tests {
     #[test]
     fn test_graph_range_tables_and_classic_spans() {
         use queue::{
-            ClientPerm as Cp, CompObj as Co, RendObj as Ro, SksmComputeLayout as CLay,
-            SksmRenderLayout as RLay,
+            ClientPerm as Cp, CompObj as Co, LowerMap as Lm, RendObj as Ro,
+            SksmComputeLayout as CLay, SksmRenderLayout as RLay,
         };
         let (m5, g17p) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8140)));
         let page = chip::PAGE_SIZE as u64;
@@ -2848,11 +2848,29 @@ mod tests {
             if matches!(m.obj, Co::KickRing | Co::Descriptors) {
                 for m5 in [false, true] { checks!(matches!(m.perm(m5), Cp::Ro | Cp::None)); }
             }
+            for m5 in [false, true] {
+                if m.obj == Co::Pool {
+                    eqs!(m.perm(m5) => Cp::PoolSplit, m.lower_map(m5, true) => Lm::PoolSplit,
+                        m.lower_map(m5, false) => Lm::None);
+                } else {
+                    checks!(m.perm(m5) != Cp::PoolSplit);
+                    eqs!(m.lower_map(m5, m.lower) => if m.lower { Lm::SharedRw } else { Lm::None });
+                }
+            }
         }
         for m in &queue::SKSM_RENDER_MAPS {
             checks!(m.perm(true) != Cp::FwRw);
             if matches!(m.obj, Ro::TaKickRing | Ro::FsKickRing | Ro::Descriptors) {
                 for m5 in [false, true] { eqs!(m.perm(m5) => Cp::Ro); }
+            }
+            for m5 in [false, true] {
+                if m.obj == Ro::Pool {
+                    eqs!(m.perm(m5) => Cp::PoolSplit, m.lower_map(m5, true) => Lm::PoolSplit,
+                        m.lower_map(m5, false) => Lm::None);
+                } else {
+                    checks!(m.perm(m5) != Cp::PoolSplit);
+                    eqs!(m.lower_map(m5, m.lower) => if m.lower { Lm::SharedRw } else { Lm::None });
+                }
             }
         }
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
@@ -2897,6 +2915,77 @@ mod tests {
             let written: usize = spans.iter().map(|&(_, n)| n).sum();
             eqs!(mis => 0, out => 0, l.total => l.table_bytes + l.blocks * l.blk_bytes);
             checks!(written * 8 <= l.table_bytes);
+        }
+    }
+
+    #[test]
+    fn test_sksm_pool_split_cache_attributes() {
+        const GVA: u64 = 0x70_0410_0000;
+        const PG: usize = chip::PAGE_SIZE;
+        let check_layout = |l: queue::SksmPoolLayout| {
+            checks!(l.table_bytes > 0, l.table_bytes % PG == 0,
+                l.total > l.table_bytes, l.total % PG == 0);
+            for (off, len) in l.table_spans() {
+                checks!(off.saturating_add(len) <= l.table_bytes);
+            }
+        };
+        for board in [
+            &chip::M5_J714, &chip::M5_J716C, &chip::M5_J775D, &chip::M5_J700_26B123,
+            &chip::M5_J813, &chip::M5_J704, &chip::M5_J873,
+        ] {
+            for is_render in [false, true] {
+                for blocks in [resources::DEFAULT_POOL_BLOCKS, 24] {
+                    check_layout(queue::SksmPoolLayout::m5_with_blocks(
+                        board, is_render, GVA, blocks,
+                    ));
+                }
+            }
+        }
+        for is_render in [false, true] {
+            check_layout(queue::SksmPoolLayout::new(false, is_render, GVA));
+            check_layout(queue::SksmPoolLayout::g17p_with_blocks(is_render, GVA, 32));
+        }
+        for (uscs, dir_lanes) in [(12, 12), (20, 26)] {
+            for is_render in [false, true] {
+                let l = ok!(queue::SksmPoolLayout::g18_with_blocks(
+                    is_render, GVA, hal400::DEFAULT_COMPUTE_BLOCKS, uscs, dir_lanes,
+                ));
+                let plan = ok!(hal400::UmaPlan::for_topology(uscs, dir_lanes));
+                checks!(l.table_bytes > 0, l.table_bytes % PG == 0,
+                    l.total > l.table_bytes, l.total % PG == 0,
+                    plan.block_list_off + 0x4000 <= l.table_bytes);
+            }
+        }
+        /* Verify split page-table attributes across boundary: [0, split) uncached shared,
+         * [split, len) GPU-cached, with both standard and native_gpu (T8132/G16+) PTE bits. */
+        let mut pages = [0u64; 6];
+        for (i, pa) in pages.iter_mut().enumerate() {
+            *pa = 0x9_0000_0000 + (i as u64) * (PG as u64);
+        }
+        let split = 2usize;
+        for native_gpu in [false, true] {
+            let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+            pt.native_gpu = native_gpu;
+            let xlat = |pte: u64| if native_gpu { uat::to_native_gpu_pte(pte) } else { pte };
+            ok!(pt.map_fw_pages_with(GVA, &pages, |i| {
+                if i < split { uat::PTE_GPU_SHARED_RW } else { uat::PTE_GPU_CACHED_RW }
+            }));
+            for (i, &pa) in pages.iter().enumerate() {
+                let want = if i < split {
+                    uat::PTE_GPU_SHARED_RW
+                } else {
+                    uat::PTE_GPU_CACHED_RW
+                };
+                eqs!(pt.lookup(GVA + (i as u64) * (PG as u64)) => pa | xlat(want));
+            }
+            eqs!(pt.downgrade_cached_range(GVA, (pages.len() * PG) as u64)
+                => (pages.len() - split) as u64);
+            for (i, &pa) in pages.iter().enumerate() {
+                eqs!(pt.lookup(GVA + (i as u64) * (PG as u64))
+                    => pa | xlat(uat::PTE_GPU_SHARED_RW));
+            }
+            let _ = pt.unmap_range(GVA, (pages.len() * PG) as u64);
+            uat::PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
         }
     }
 

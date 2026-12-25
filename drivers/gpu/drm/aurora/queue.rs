@@ -2237,6 +2237,14 @@ pub(crate) enum ClientPerm {
     Rw,
     Ro,
     FwRw,
+    PoolSplit,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum LowerMap {
+    None,
+    SharedRw,
+    PoolSplit,
 }
 
 #[derive(Copy, Clone)]
@@ -2258,6 +2266,16 @@ impl<O: Copy> GraphMap<O> {
     #[inline]
     pub(crate) const fn perm(&self, is_m5: bool) -> ClientPerm {
         if is_m5 { self.m5 } else { self.g17p }
+    }
+    #[inline]
+    pub(crate) const fn lower_map(&self, is_m5: bool, need_lower: bool) -> LowerMap {
+        if !need_lower {
+            LowerMap::None
+        } else if matches!(self.perm(is_m5), ClientPerm::PoolSplit) {
+            LowerMap::PoolSplit
+        } else {
+            LowerMap::SharedRw
+        }
     }
 }
 
@@ -2288,32 +2306,53 @@ fn bulk_only<O: Copy, const N: usize>(
 enum MapPages<'a> {
     None,
     Pages(&'a [u64]),
+    SplitCachedTail { pages: &'a [u64], table_bytes: usize },
     Blocks { pages: &'a [u64], n: usize, blk: usize, stride: u64 },
 }
 
 fn map_pages_at(
-    vm: &Vm, fw: &Firmware, gva: u64, pages: &[u64], perm: ClientPerm, lower: bool,
+    vm: Option<&Vm>, fw: &Firmware, gva: u64, pages: &[u64], perm: ClientPerm, lower: LowerMap,
 ) -> Result {
     match perm {
         ClientPerm::None => {}
-        ClientPerm::Rw => vm.map_internal_pages(gva, pages)?,
-        ClientPerm::Ro => vm.map_internal_ro_pages(gva, pages)?,
-        ClientPerm::FwRw => vm.map_internal_fw_pages(gva, pages)?,
+        ClientPerm::Rw => vm.ok_or(EINVAL)?.map_internal_pages(gva, pages)?,
+        ClientPerm::Ro => vm.ok_or(EINVAL)?.map_internal_ro_pages(gva, pages)?,
+        ClientPerm::FwRw => vm.ok_or(EINVAL)?.map_internal_fw_pages(gva, pages)?,
+        ClientPerm::PoolSplit => return Err(EINVAL),
     }
-    if lower { fw.map_lower_pages(gva, pages)?; }
+    match lower {
+        LowerMap::None => {}
+        LowerMap::SharedRw => fw.map_lower_pages(gva, pages)?,
+        LowerMap::PoolSplit => return Err(EINVAL),
+    }
     Ok(())
 }
 
 fn map_graph_range(
-    vm: &Vm, fw: &Firmware, (gva, bytes): (u64, u64), perm: ClientPerm, lower: bool,
+    vm: Option<&Vm>, fw: &Firmware, (gva, bytes): (u64, u64), perm: ClientPerm, lower: LowerMap,
     src: MapPages<'_>,
 ) -> Result {
-    if perm == ClientPerm::None && !lower { return Ok(()); }
+    if perm == ClientPerm::None && lower == LowerMap::None { return Ok(()); }
     match src {
         MapPages::None => Ok(()),
         MapPages::Pages(pages) => {
             if pages.is_empty() || pages_span(pages) > bytes { return Err(EINVAL); }
             map_pages_at(vm, fw, gva, pages, perm, lower)
+        }
+        MapPages::SplitCachedTail { pages, table_bytes } => {
+            if pages.is_empty() || pages_span(pages) > bytes { return Err(EINVAL); }
+            if !matches!(perm, ClientPerm::None | ClientPerm::PoolSplit)
+                || !matches!(lower, LowerMap::None | LowerMap::PoolSplit)
+            {
+                return Err(EINVAL);
+            }
+            if perm == ClientPerm::PoolSplit {
+                vm.ok_or(EINVAL)?.map_internal_split_pool_pages(gva, pages, table_bytes)?;
+            }
+            if lower == LowerMap::PoolSplit {
+                fw.map_lower_split_pool_pages(gva, pages, table_bytes)?;
+            }
+            Ok(())
         }
         MapPages::Blocks { pages, n, blk, stride } => {
             let span = (n as u64).checked_sub(1)
@@ -2348,7 +2387,7 @@ pub(crate) const SKSM_COMPUTE_MAPS: [GraphMap<CompObj>; 6] = [
     GraphMap::retained(CompObj::Preempt, ClientPerm::Rw, ClientPerm::FwRw, false),
     GraphMap::retained(CompObj::Usage, ClientPerm::Rw, ClientPerm::FwRw, false),
     GraphMap::retained(CompObj::Operand, ClientPerm::Rw, ClientPerm::FwRw, false),
-    GraphMap::bulk(CompObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::bulk(CompObj::Pool, ClientPerm::PoolSplit, ClientPerm::PoolSplit, true),
 ];
 
 #[derive(Copy, Clone)]
@@ -2471,7 +2510,7 @@ pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
     GraphMap::bulk(RendObj::Tvb, ClientPerm::Rw, ClientPerm::Rw, true),
     GraphMap::bulk(RendObj::TargetRec, ClientPerm::Rw, ClientPerm::Rw, false),
     GraphMap::bulk(RendObj::Tpc, ClientPerm::Rw, ClientPerm::Rw, true),
-    GraphMap::bulk(RendObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::bulk(RendObj::Pool, ClientPerm::PoolSplit, ClientPerm::PoolSplit, true),
 ];
 
 pub(crate) const SKSM_RENDER_COMPACT_BASE: u64 = 0x10_0200_0000;
@@ -3431,10 +3470,18 @@ fn map_compute_bulk_client(
 ) -> Result {
     for m in SKSM_COMPUTE_MAPS.iter().filter(|m| m.bulk) {
         let src = match m.obj {
-            CompObj::Pool => MapPages::Pages(bulk.pool.range(0, lay.pool().total)?),
+            CompObj::Pool => {
+                let pool = lay.pool();
+                MapPages::SplitCachedTail {
+                    pages: bulk.pool.range(0, pool.total)?,
+                    table_bytes: pool.table_bytes,
+                }
+            }
             _ => MapPages::None,
         };
-        if let Err(e) = map_graph_range(vm, fw, lay.range(m.obj), m.perm(lay.is_m5), false, src) {
+        if let Err(e) = map_graph_range(
+            Some(vm), fw, lay.range(m.obj), m.perm(lay.is_m5), LowerMap::None, src,
+        ) {
             vm.unmap_internal_ranges(&lay.bulk_client_ranges());
             return Err(e);
         }
@@ -4115,26 +4162,28 @@ impl SksmComputeGraph {
             CompObj::Preempt => MapPages::Pages(&self.preempt.pages),
             CompObj::Usage => MapPages::Pages(&self.usage.pages),
             CompObj::Operand => MapPages::Pages(&self.operand.pages),
-            CompObj::Pool => MapPages::Pages(
-                self.bulk .as_ref() .ok_or(EINVAL)? .pool .range(0, self.pool_bytes)?,
-            ),
+            CompObj::Pool => MapPages::SplitCachedTail {
+                pages: self.bulk.as_ref().ok_or(EINVAL)?.pool.range(0, self.pool_bytes)?,
+                table_bytes: self.layout().pool().table_bytes,
+            },
         })
     }
     fn map_ranges(&self, vm: &Vm, with_lower: bool) -> Result {
         let lay = self.layout();
         for m in SKSM_COMPUTE_MAPS.iter() {
             map_graph_range(
-                vm, &self.fw, lay.range(m.obj), m.perm(self.is_m5), with_lower && m.lower,
-                self.pages_of(m.obj)?,
+                Some(vm), &self.fw, lay.range(m.obj), m.perm(self.is_m5),
+                m.lower_map(self.is_m5, with_lower && m.lower), self.pages_of(m.obj)?,
             )?;
         }
         Ok(())
     }
-    fn map_bulk_lower(&self, vm: &Vm) -> Result {
+    fn map_bulk_lower(&self) -> Result {
         let lay = self.layout();
         for m in SKSM_COMPUTE_MAPS.iter().filter(|m| m.bulk && m.lower) {
             map_graph_range(
-                vm, &self.fw, lay.range(m.obj), ClientPerm::None, true, self.pages_of(m.obj)?,
+                None, &self.fw, lay.range(m.obj), ClientPerm::None,
+                m.lower_map(self.is_m5, true), self.pages_of(m.obj)?,
             )?;
         }
         Ok(())
@@ -4150,10 +4199,22 @@ impl SksmComputeGraph {
         let mem = self.bulk.as_ref()?.pool.clone();
         BulkScrubJob::begin_compute(&mut self.bulk_scrub, mem, &self.lay)
     }
-    fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm: &Vm) -> Result {
+    pub(crate) fn scrub_given_back(&mut self) {
+        let Some(job) = self.begin_bulk_scrub() else { return; };
+        let ranges = self.layout().bulk_lower_ranges();
+        self.fw.unmap_lower_ranges(&ranges);
+        let ok = job.run().is_ok() && self.map_bulk_lower().is_ok();
+        if ok {
+            self.fw.sync_and_tlbi_fw();
+        } else {
+            self.fw.unmap_lower_ranges(&ranges);
+        }
+        self.bulk_scrub.finish(job.gen(), ok);
+    }
+    fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>) -> Result {
         if self.bulk.is_some() { return Ok(()); }
         self.bulk = Some(SksmComputeBulk::new(ddev, &self.layout())?);
-        if let Err(e) = self.map_bulk_lower(vm) { self.free_bulk(); return Err(e); }
+        if let Err(e) = self.map_bulk_lower() { self.free_bulk(); return Err(e); }
         self.bulk_scrub.fresh();
         self.fw.sync_and_tlbi_fw();
         Ok(())
@@ -4198,10 +4259,10 @@ impl SksmComputeGraph {
             grown_pool,
         }))
     }
-    fn install_open_bulk(&mut self, vm: &Vm, bulk: &mut Option<SksmComputeBulk>) -> Result {
+    fn install_open_bulk(&mut self, bulk: &mut Option<SksmComputeBulk>) -> Result {
         let taken = bulk.take().ok_or(EINVAL)?;
         self.bulk = Some(taken);
-        if let Err(e) = self.map_bulk_lower(vm) {
+        if let Err(e) = self.map_bulk_lower() {
             self.fw.unmap_lower_ranges(&self.layout().bulk_lower_ranges());
             self.bulk_scrub.dropped();
             *bulk = self.bulk.take();
@@ -4322,7 +4383,7 @@ impl SksmComputeGraph {
     ) -> Result<KBox<Self>> {
         if let Some(mut sc) = fw.take_sksm_comp_graph(qid) {
             if !sc.bulk_scrub.usable() { sc.free_bulk(); }
-            if let Err(e) = sc.restore_bulk(ddev, vm) {
+            if let Err(e) = sc.restore_bulk(ddev) {
                 fw.return_sksm_comp_graph(sc);
                 return Err(e);
             }
@@ -4803,8 +4864,6 @@ impl PooledGraph for SksmComputeGraph {
     fn firmware_done(&self) -> bool { self.is_drained() }
     fn shrink(&mut self) { self.free_bulk(); }
     fn scrub_pending(&self) -> bool { self.bulk.is_some() && self.bulk_scrub.pending() }
-    fn begin_scrub(&mut self) -> Option<BulkScrubJob> { self.begin_bulk_scrub() }
-    fn finish_scrub(&mut self, gen: u32, ok: bool) { self.bulk_scrub.finish(gen, ok); }
 }
 
 impl Drop for SksmComputeGraph {
@@ -4973,13 +5032,18 @@ fn map_render_bulk_client(
             },
             RendObj::TargetRec => MapPages::Pages(&bulk.target_rec.pages),
             RendObj::Tpc => MapPages::Pages(bulk.target.range(0, target_bytes)?),
-            RendObj::Pool => match &bulk.rpool {
-                Some(mem) => MapPages::Pages(mem.range(0, rpool_bytes as usize)?),
-                None => MapPages::None,
+            RendObj::Pool => match (lay.pool(), &bulk.rpool) {
+                (Some(pool), Some(mem)) => MapPages::SplitCachedTail {
+                    pages: mem.range(0, rpool_bytes as usize)?,
+                    table_bytes: pool.table_bytes,
+                },
+                _ => MapPages::None,
             },
             _ => MapPages::None,
         };
-        if let Err(e) = map_graph_range(vm, fw, lay.range(m.obj), m.perm(lay.is_m5), false, src) {
+        if let Err(e) = map_graph_range(
+            Some(vm), fw, lay.range(m.obj), m.perm(lay.is_m5), LowerMap::None, src,
+        ) {
             vm.unmap_internal_ranges(&lay.bulk_client_ranges());
             return Err(e);
         }
@@ -5062,9 +5126,12 @@ impl SksmRenderGraph {
             },
             RendObj::TargetRec => MapPages::Pages(&bulk()?.target_rec.pages),
             RendObj::Tpc => MapPages::Pages(bulk()?.target.range(0, self.target_bytes)?),
-            RendObj::Pool => match &bulk()?.rpool {
-                Some(mem) => MapPages::Pages(mem.range(0, self.rpool_bytes)?),
-                None => MapPages::None,
+            RendObj::Pool => match (self.layout().pool(), &bulk()?.rpool) {
+                (Some(pool), Some(mem)) => MapPages::SplitCachedTail {
+                    pages: mem.range(0, self.rpool_bytes)?,
+                    table_bytes: pool.table_bytes,
+                },
+                _ => MapPages::None,
             },
         })
     }
@@ -5074,17 +5141,18 @@ impl SksmRenderGraph {
             let need_lower =
                 m.lower || (self.is_m5 && self.g17p_compact && matches!(m.obj, RendObj::Metrics));
             map_graph_range(
-                vm, &self.fw, lay.range(m.obj), m.perm(self.is_m5), with_lower && need_lower,
-                self.pages_of(m.obj)?,
+                Some(vm), &self.fw, lay.range(m.obj), m.perm(self.is_m5),
+                m.lower_map(self.is_m5, with_lower && need_lower), self.pages_of(m.obj)?,
             )?;
         }
         Ok(())
     }
-    fn map_bulk_lower(&self, vm: &Vm) -> Result {
+    fn map_bulk_lower(&self) -> Result {
         let lay = self.layout();
         for m in SKSM_RENDER_MAPS.iter().filter(|m| m.bulk && m.lower) {
             map_graph_range(
-                vm, &self.fw, lay.range(m.obj), ClientPerm::None, true, self.pages_of(m.obj)?,
+                None, &self.fw, lay.range(m.obj), ClientPerm::None,
+                m.lower_map(self.is_m5, true), self.pages_of(m.obj)?,
             )?;
         }
         Ok(())
@@ -5099,14 +5167,21 @@ impl SksmRenderGraph {
     pub(crate) fn scrub_given_back(&mut self) {
         if self.bulk.is_none() { return; }
         let Some(gen) = self.bulk_scrub.begin() else { return; };
-        let ok = self.scrub_bulk().is_ok();
+        let ranges = self.layout().bulk_lower_ranges();
+        self.fw.unmap_lower_ranges(&ranges);
+        let ok = self.scrub_bulk().is_ok() && self.map_bulk_lower().is_ok();
+        if ok {
+            self.fw.sync_and_tlbi_fw();
+        } else {
+            self.fw.unmap_lower_ranges(&ranges);
+        }
         self.bulk_scrub.finish(gen, ok);
     }
-    fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm: &Vm) -> Result {
+    fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>) -> Result {
         if self.bulk.is_some() { return Ok(()); }
         let lay = self.layout();
         self.bulk = Some(SksmRenderBulk::new(ddev, &self.fw, &lay)?);
-        if let Err(e) = self.map_bulk_lower(vm) { self.free_bulk(); return Err(e); }
+        if let Err(e) = self.map_bulk_lower() { self.free_bulk(); return Err(e); }
         self.bulk_scrub.fresh();
         if self.is_m5 {
             let (tvb_blocks, tvb_blk_bytes, _) = lay.tvb_geometry();
@@ -5184,11 +5259,11 @@ impl SksmRenderGraph {
             targets,
         }))
     }
-    fn install_open_bulk(&mut self, vm: &Vm, bulk: &mut Option<SksmRenderBulk>) -> Result {
+    fn install_open_bulk(&mut self, bulk: &mut Option<SksmRenderBulk>) -> Result {
         let lay = self.layout();
         let taken = bulk.take().ok_or(EINVAL)?;
         self.bulk = Some(taken);
-        if let Err(e) = self.map_bulk_lower(vm) {
+        if let Err(e) = self.map_bulk_lower() {
             self.fw.unmap_lower_ranges(&lay.bulk_lower_ranges());
             self.bulk_scrub.dropped();
             *bulk = self.bulk.take();
@@ -5694,7 +5769,7 @@ impl SksmRenderGraph {
         let (slot_id, existing) = fw.checkout_sksm_render_slot()?;
         if let Some(mut sr) = existing {
             if !sr.bulk_scrub.usable() { sr.free_bulk(); }
-            if let Err(e) = sr.restore_bulk(ddev, vm) {
+            if let Err(e) = sr.restore_bulk(ddev) {
                 fw.return_sksm_render_graph(slot_id, Some(sr));
                 return Err(e);
             }
@@ -14634,7 +14709,7 @@ impl Queue {
                 g.sksm_siblings.get_mut(ch - 1).map(|s| &mut *s.graph)
             };
             let r = match sc {
-                Some(sc) if sc.bulk.is_none() => sc.install_open_bulk(&self.vm, &mut pending_bulk),
+                Some(sc) if sc.bulk.is_none() => sc.install_open_bulk(&mut pending_bulk),
                 _ => Ok(()),
             };
             if pending_bulk.is_none() && r.is_ok() {
@@ -14677,7 +14752,7 @@ impl Queue {
                 g.render_sibling.as_mut().map(|s| &mut *s.graph)
             };
             let r = match sr {
-                Some(sr) if sr.bulk.is_none() => sr.install_open_bulk(&self.vm, &mut pending_bulk),
+                Some(sr) if sr.bulk.is_none() => sr.install_open_bulk(&mut pending_bulk),
                 _ => Ok(()),
             };
             if pending_bulk.is_none() && r.is_ok() {
@@ -14701,14 +14776,13 @@ impl Queue {
             let dir_lanes = self.fw.g18_dir_lanes();
             let geom = PoolGeometry::g18(hwm.blocks, self.num_cores, dir_lanes)?;
             let bytes = geom.backing_bytes()? as u64;
-            if SksmPoolLayout::g18_with_blocks(
+            let pool0 = SksmPoolLayout::g18_with_blocks(
                 false, 0, hwm.blocks, self.num_cores, dir_lanes,
-            )?.total as u64
-                != bytes
-            {
+            )?;
+            if pool0.total as u64 != bytes {
                 return Err(EINVAL);
             }
-            let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)?;
+            let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)?;
             let pool = match SksmPoolLayout::g18_with_blocks(
                 false, obj.gva, hwm.blocks, self.num_cores, dir_lanes,
             ) {
@@ -14779,14 +14853,13 @@ impl Queue {
         let (mut pending_obj, pool) = if need_alloc {
             let geom = PoolGeometry::g18(target_hwm.blocks, self.num_cores, dir_lanes)?;
             let bytes = geom.backing_bytes()? as u64;
-            if SksmPoolLayout::g18_with_blocks(
+            let pool0 = SksmPoolLayout::g18_with_blocks(
                 false, 0, target_hwm.blocks, self.num_cores, dir_lanes,
-            )?.total as u64
-                != bytes
-            {
+            )?;
+            if pool0.total as u64 != bytes {
                 return Err(EINVAL);
             }
-            let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)?;
+            let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)?;
             let pool = match SksmPoolLayout::g18_with_blocks(
                 false, obj.gva, target_hwm.blocks, self.num_cores, dir_lanes,
             ) {
@@ -14873,14 +14946,13 @@ impl Queue {
         if sc.pool_blocks() >= geom.blocks { return Ok(()); }
         let bytes = geom.backing_bytes()?;
         let dir_lanes = self.fw.g18_dir_lanes();
-        if SksmPoolLayout::for_spec(
+        let pool0 = SksmPoolLayout::for_spec(
             self.spec, false, 0, geom.blocks, self.num_cores, dir_lanes,
-        )?.total
-            != bytes
-        {
+        )?;
+        if pool0.total != bytes {
             return Err(EINVAL);
         }
-        let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes as u64)?;
+        let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes as u64, pool0.table_bytes)?;
         let pool = match SksmPoolLayout::for_spec(
             self.spec, false, obj.gva, geom.blocks, self.num_cores, dir_lanes,
         ) {
@@ -14935,15 +15007,15 @@ impl Queue {
                 m5_render_pool_fits(&geom)?;
                 let bytes = geom.backing_bytes()? as u64;
                 let dir_lanes = self.fw.g18_dir_lanes();
-                if SksmPoolLayout::for_spec(
+                let pool0 = SksmPoolLayout::for_spec(
                     self.spec, true, 0, geom.blocks, self.num_cores, dir_lanes,
-                )?.total
-                    as u64
-                    != bytes
-                {
+                )?;
+                if pool0.total as u64 != bytes {
                     return Err(EINVAL);
                 }
-                let obj = GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes)?;
+                let obj = GrownObj::new_render_pool(
+                    ddev, &self.fw, &self.vm, bytes, pool0.table_bytes,
+                )?;
                 let pool = match SksmPoolLayout::for_spec(
                     self.spec, true, obj.gva, geom.blocks, self.num_cores, dir_lanes,
                 ) {
@@ -15009,17 +15081,17 @@ impl Queue {
             if render { m5_render_pool_fits(&geom)?; }
             let bytes = geom.backing_bytes()? as u64;
             let dir_lanes = self.fw.g18_dir_lanes();
-            if SksmPoolLayout::for_spec(
+            let pool0 = SksmPoolLayout::for_spec(
                 self.spec, render, 0, geom.blocks, self.num_cores, dir_lanes,
-            )?.total
-                as u64
-                != bytes
-            {
+            )?;
+            if pool0.total as u64 != bytes {
                 return Err(EINVAL);
             }
             let obj = if render {
-                GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes)?
-            } else { GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)? };
+                GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)?
+            } else {
+                GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)?
+            };
             let pool = match SksmPoolLayout::for_spec(
                 self.spec, render, obj.gva, geom.blocks, self.num_cores, dir_lanes,
             ) {
@@ -15036,14 +15108,16 @@ impl Queue {
             (obj, pool)
         } else {
             if blocks > crate::rt::G17P_MAX_BLOCKS { return Err(EINVAL); }
-            let bytes = SksmPoolLayout::g17p_with_blocks(render, 0, blocks).total as u64;
-            let obj = match GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes) {
+            let pool0 = SksmPoolLayout::g17p_with_blocks(render, 0, blocks);
+            let bytes = pool0.total as u64;
+            let table_bytes = pool0.table_bytes;
+            let obj = match GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes, table_bytes) {
                 Ok(obj) => obj,
                 Err(e) if e == ENOSPC => {
                     let me = Some(core::ptr::from_ref(self));
                     let mut obj = Err(e);
                     if vacate_idle_open_g17p_compute_pools(&self.fw, me, false).0 > 0 {
-                        obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes);
+                        obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes, table_bytes);
                     }
                     /* Then the render pools of other open clients, least recently used first,
                      * one at a time, until this placement fits, holding the park turn so that
@@ -15079,7 +15153,7 @@ impl Queue {
                             drop(turn.take());
                             fsleep(Delta::from_micros(500));
                         }
-                        obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes);
+                        obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes, table_bytes);
                     }
                     drop(turn);
                     obj?
