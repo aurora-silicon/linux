@@ -1013,9 +1013,10 @@
 
 	/*
 	 * dart-aop: streams 0 (AOP), 3, 8 (admac-base-ns), 10 and 16 are the
-	 * AP's; 1, 9 and 11 are exclave streams, of which the host drives 1
-	 * (setup port) and 11 (admac-leap-s) on the raw boot. As on T8140, the
-	 * firmware's own mappings own the first slot, host buffers go above it.
+	 * AP's; 1, 9 and 11 are exclave streams, which the host drives on the
+	 * raw boot: 1 (setup port), 9 (the low-power microphone's ring) and 11
+	 * (admac-leap-s). As on T8140, the firmware's own mappings own the
+	 * first slot, host buffers go above it.
 	 */
 	aop: aop@390c00000 {
 		compatible = "apple,t8142-aop", "apple,t8152-aop";
