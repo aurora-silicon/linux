@@ -321,6 +321,11 @@ static void deadline(void)
     }
     dcp_m4_swap_set_deadline(bytes, 0);
     assert(!memcmp(bytes, plain, sizeof(bytes)));
+    assert(dcp_m4_swap_needs_deadline(false, 0));
+    assert(dcp_m4_swap_needs_deadline(false, DCP_M4_SWAP_INTENT_IDLE_CACHE));
+    assert(!dcp_m4_swap_needs_deadline(true, 0));
+    assert(!dcp_m4_swap_needs_deadline(true, DCP_M4_SWAP_INTENT_IDLE_CACHE));
+    assert(!dcp_m4_swap_needs_deadline(false, 1));
     puts("PASS swap deadline: timestamp types 1, 2 and 7 only");
 }
 
