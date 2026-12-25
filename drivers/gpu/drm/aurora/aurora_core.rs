@@ -15609,6 +15609,46 @@ mod tests {
     }
 
     #[test]
+    fn test_sksm_clpc_steady_until_fast_path() {
+        use power::{
+            sksm_clpc_schedule, sksm_clpc_steady_until, ClpcBusyAction as A, ClpcBusyShare,
+            CLPC_BUSY_WINDOW_NS as WIN,
+        };
+        const T0: u64 = 10_000_000_000;
+        const MS: u64 = 1_000_000;
+
+        let mut s = ClpcBusyShare::new();
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // Initial publish starts a busy window at top; steady fast path arms only once the
+        // periodic service timer is armed.
+        eqs!(s.on_publish(T0) => None);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), false) => 0);
+        let (_, armed) = sksm_clpc_schedule(None, T0, s.next_check(T0), false);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), armed.is_some()) => T0 + WIN);
+
+        // Window close at 100% busy (active) advances the steady deadline by another window;
+        // an inactive service tick must not arm the fast path.
+        eqs!(s.on_service(T0 + WIN, true) => Some(A::Set(1000)));
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => T0 + 2 * WIN);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), false) => 0);
+
+        // Drain clears busy_since -> steady_until() drops to None -> 0.
+        eqs!(s.on_drain(T0 + WIN + 10 * MS) => None);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // A below-top window (5% busy) keeps steady_until() at None -> 0 so early-lift checks
+        // still take the slow path until lifted back to top.
+        eqs!(s.on_service(T0 + 2 * WIN, false) => Some(A::Set(50)));
+        eqs!(s.on_publish(T0 + 2 * WIN + MS) => None);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // Clear drops steady back to 0.
+        s.clear_active();
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+    }
+
+    #[test]
     fn test_footprint_same_vm_aliases_and_overflow() {
         let att = |start: u64, end: u64| {
             let mut a = ring::Attachments { ranges: [(0, 0); ring::MAX_ATTACHMENTS], count: 1 };
