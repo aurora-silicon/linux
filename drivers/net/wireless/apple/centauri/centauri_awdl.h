@@ -130,14 +130,32 @@ struct centauri_awdl;
 #define CEN_AWDL_PEER_TR_BASE		32U
 #define CEN_AWDL_MAX_PEER_RINGS		4U
 #define CEN_AWDL_TOTAL_TX_RINGS		(1U + CEN_AWDL_MAX_PEER_RINGS)
-#define CEN_AWDL_TX_SLOTS		64U
-#define CEN_AWDL_TX_INFLIGHT_MAX	32U
+#define CEN_AWDL_TX_SLOTS		256U
+/*
+ * Frames the firmware holds per ring until it reports them sent. The radio
+ * serves a peer in bursts, while both are on the same channel, and a burst
+ * sends only what is already posted. All rings complete on one completion
+ * ring, which has to hold every frame in flight.
+ */
+#define CEN_AWDL_TX_INFLIGHT_MAX	128U
+/*
+ * The same for a ring that has had no completion for half a second. A ring
+ * that was closed and opened again starts at zero, while frames of its former
+ * peer may still complete: the completion ring has room for one more ring.
+ */
+#define CEN_AWDL_TX_STALLED_MAX		170U
+#define CEN_AWDL_TX_CR_SLOTS		1024U
 #define CEN_AWDL_TX_QUEUE_LIMIT		256U
+/* As for the station: let a socket queue about 8 ms of data here. */
+#define CEN_AWDL_TX_PACING_SHIFT	7
 
-/* Non-overlapping DMA offsets inside the first 16 MiB of the Alpha window. */
+/*
+ * DMA offsets inside the Alpha window: the rings below the station's buffers,
+ * the frame buffers above them, at the top of the window.
+ */
 #define CEN_AWDL_TR_BASE		0x560000U
 #define CEN_AWDL_TR_STRIDE		0x20000U
-#define CEN_AWDL_TX_BUF_BASE		0xd40000U
+#define CEN_AWDL_TX_BUF_BASE		0x1c00000U
 #define CEN_AWDL_TX_BUF_SIZE		2048U
 #define CEN_AWDL_TX_RING_BUF_SPAN	(CEN_AWDL_TX_SLOTS * CEN_AWDL_TX_BUF_SIZE)
 

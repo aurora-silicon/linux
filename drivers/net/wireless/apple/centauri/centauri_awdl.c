@@ -25,6 +25,7 @@
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 #include <net/ieee80211_radiotap.h>
+#include <net/sock.h>
 #include "centauri.h"
 #include "centauri_awdl.h"
 
@@ -2139,6 +2140,7 @@ static netdev_tx_t cen_awdl_net_xmit(struct sk_buff *skb,
 		netif_stop_queue(netdev);
 		return NETDEV_TX_BUSY;
 	}
+	sk_pacing_shift_update(skb->sk, CEN_AWDL_TX_PACING_SHIFT);
 	skb_queue_tail(&awdl->tx_queue, skb);
 	if (skb_queue_len(&awdl->tx_queue) >= CEN_AWDL_TX_QUEUE_LIMIT)
 		netif_stop_queue(netdev);
@@ -2446,8 +2448,9 @@ void centauri_awdl_drain_tx(struct centauri_awdl *awdl)
 				full_mask |= BIT(ridx);
 				continue;
 			}
-			if (r->inflight >= CEN_AWDL_TX_INFLIGHT_MAX &&
-			    time_before(jiffies, r->completed_at + HZ / 2)) {
+			if (r->inflight >= CEN_AWDL_TX_STALLED_MAX ||
+			    (r->inflight >= CEN_AWDL_TX_INFLIGHT_MAX &&
+			     time_before(jiffies, r->completed_at + HZ / 2))) {
 				full_mask |= BIT(ridx);
 				continue;
 			}

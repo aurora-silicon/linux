@@ -176,7 +176,9 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   on completion ring 76 stay with the station interface. Stopping
   ``awdl0`` or recycling a peer ring sends the 4-byte transfer-ring close
   message (opcode ``0x0003``) before ``CEN_AWDL_CMD_STOP`` or reopening
-  the ring.
+  the ring. Each AWDL TX ring has 256 slots, of which at most 128 are in
+  flight, so all five together stay below the 1024 entries of completion
+  ring 78 they share.
 
   When the firmware reports ``fw_llc_encap == 0`` the driver adds the
   16-byte LLC/SNAP + AWDL data header on TX and removes it on RX (also
