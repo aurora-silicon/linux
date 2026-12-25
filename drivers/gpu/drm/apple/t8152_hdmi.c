@@ -421,8 +421,11 @@ static int hdmi_port_activate(struct t8152_display *disp)
 	struct t8152_hdmi *hdmi = disp->phy_priv;
 	int ret;
 
-	if (hdmi->active)
+	if (hdmi->active) {
+		/* Another DCP may have had the port, and the PHY, since. */
+		hdmi_apb_update(hdmi, HDMI_SOURCE_SELECT, 0xf, disp->dp_source);
 		return 0;
+	}
 	ret = hdmi_power_up(disp, hdmi);
 	if (ret)
 		return ret;
@@ -1114,11 +1117,48 @@ static void t8152_hdmi_inherited_reset_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, hdmi->active);
 }
 
+/*
+ * The PHY stays up when the port is given back, so its source select has to
+ * follow the DCP that takes the port next, also one that started it before.
+ */
+static void t8152_hdmi_source_follows_owner_test(struct kunit *test)
+{
+	struct t8152_hdmi_test_ctx *ctx = t8152_hdmi_test_init(test);
+	struct t8152_display *disp;
+	struct t8152_hdmi *hdmi;
+	void *regs;
+
+	disp = kunit_kzalloc(test, sizeof(*disp), GFP_KERNEL);
+	hdmi = kunit_kzalloc(test, sizeof(*hdmi), GFP_KERNEL);
+	regs = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, disp);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	hdmi->apb = (__force void __iomem *)regs;
+	hdmi->port = &ctx->port;
+	hdmi->hpd = ctx->fake_hpd;
+	/* This DCP (source 1) had the port once and started the PHY. */
+	hdmi->active = true;
+	disp->hdmi_port = hdmi;
+	disp->dp_source = 1;
+	/* Since then, the DCP with source 2 had it. */
+	writel(0x120 | 2, hdmi->apb + HDMI_SOURCE_SELECT);
+
+	ctx->hpd_level = 1;
+	KUNIT_ASSERT_EQ(test, t8152_hdmi_port_poll(disp), 1);
+	KUNIT_ASSERT_TRUE(test, disp->on_hdmi);
+	KUNIT_EXPECT_EQ(test, disp->phy->activate(disp), 0);
+	/* Only the low nibble changes. */
+	KUNIT_EXPECT_EQ(test, readl(hdmi->apb + HDMI_SOURCE_SELECT), 0x121U);
+}
+
 static struct kunit_case t8152_hdmi_test_cases[] = {
 	KUNIT_CASE(t8152_hdmi_owner_unbind_releases_port_test),
 	KUNIT_CASE(t8152_hdmi_non_owner_unbind_keeps_owner_test),
 	KUNIT_CASE(t8152_hdmi_lane_count_bounds_test),
 	KUNIT_CASE(t8152_hdmi_inherited_reset_test),
+	KUNIT_CASE(t8152_hdmi_source_follows_owner_test),
 	{}
 };
 
