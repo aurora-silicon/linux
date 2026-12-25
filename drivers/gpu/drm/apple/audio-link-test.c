@@ -1008,6 +1008,177 @@ static void dcpaud_link_format_bounds(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, &selected_cookie, &sentinel, sizeof(sentinel));
 }
 
+static void dcpaud_display_admac_starts_link_before_dma(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
+
+	audio->display_admac = true;
+	audio->connected = true;
+	audio->chan = &dcpaud_link_current->channel;
+	sub->runtime->frame_bits = 64;
+	sub->runtime->buffer_size = 8192;
+	sub->runtime->period_size = 1024;
+	pm_runtime_get_noresume(audio->dev);
+
+	/* Display ADMAC: link START and DID_START must run before cyclic DMA is issued. */
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_start(sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "GPTdQ");
+	KUNIT_EXPECT_TRUE(test, audio->link_started);
+	KUNIT_EXPECT_TRUE(test, audio->stream_dma);
+	pm_runtime_put_noidle(audio->dev);
+}
+
+static void dcpaud_display_admac_start_link_failure_skips_dma(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
+
+	audio->display_admac = true;
+	audio->connected = true;
+	audio->chan = &dcpaud_link_current->channel;
+	sub->runtime->frame_bits = 64;
+	sub->runtime->buffer_size = 8192;
+	sub->runtime->period_size = 1024;
+
+	dcpaud_link_current->fail = true;
+	dcpaud_link_current->fail_op = DCP_AUDIO_LINK_START;
+	KUNIT_EXPECT_EQ(test, dcp_pcm_native_start(sub, SNDRV_PCM_TRIGGER_START), -EIO);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "GPT");
+	KUNIT_EXPECT_FALSE(test, audio->link_started);
+	KUNIT_EXPECT_FALSE(test, audio->stream_dma);
+
+	/* Reset sequence and fail DID_START: link is stopped and DMA is still not issued. */
+	dcpaud_link_current->nsequence = 0;
+	memset(dcpaud_link_current->sequence, 0, sizeof(dcpaud_link_current->sequence));
+	dcpaud_link_current->fail_op = DCP_AUDIO_LINK_DID_START;
+	KUNIT_EXPECT_EQ(test, dcp_pcm_native_start(sub, SNDRV_PCM_TRIGGER_START), -EIO);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "TdS");
+	KUNIT_EXPECT_FALSE(test, audio->link_started);
+	KUNIT_EXPECT_FALSE(test, audio->stream_dma);
+}
+
+static void dcpaud_display_admac_sync_stop_skips_silence(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
+
+	audio->display_admac = true;
+	audio->chan = &dcpaud_link_current->channel;
+	audio->link_prepared = true;
+	audio->link_started = true;
+	audio->stream_dma = true;
+	audio->dma_cleared = true;
+	pm_runtime_get_noresume(audio->dev);
+
+	/* Display ADMAC cannot hold silence: terminate, drain, and tear down link directly. */
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "XDwSC");
+	KUNIT_EXPECT_FALSE(test, audio->silence_running);
+	KUNIT_EXPECT_FALSE(test, audio->idle_set);
+	KUNIT_EXPECT_FALSE(test, audio->link_prepared);
+	KUNIT_EXPECT_FALSE(test, audio->link_started);
+	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
+}
+
+static int dcpaud_link_test_dma_get_ok(struct device *dev)
+{
+	return 0;
+}
+
+static void dcpaud_link_test_dma_put_noop(struct device *dev)
+{
+}
+
+static u64 dcpaud_link_test_instance(struct device *dev)
+{
+	return 1;
+}
+
+static int dcpaud_link_test_info_ok(struct device *dev, void *buf, size_t maxsize)
+{
+	return 0;
+}
+
+static void dcpaud_link_test_free_rules(void *data)
+{
+	struct snd_pcm_runtime *runtime = data;
+
+	kfree(runtime->hw_constraints.rules);
+}
+
+static void dcpaud_display_admac_open_sets_batch_and_period_min(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_card *card = kunit_kzalloc(test, sizeof(*card), GFP_KERNEL);
+	struct dcpaud_card *cpriv = kunit_kzalloc(test, sizeof(*cpriv), GFP_KERNEL);
+	struct snd_pcm_substream *sub = kunit_kzalloc(test, sizeof(*sub), GFP_KERNEL);
+	struct snd_pcm_runtime *runtime = kunit_kzalloc(test, sizeof(*runtime), GFP_KERNEL);
+	struct snd_pcm *pcm = kunit_kzalloc(test, sizeof(*pcm), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	KUNIT_ASSERT_NOT_NULL(test, cpriv);
+	KUNIT_ASSERT_NOT_NULL(test, sub);
+	KUNIT_ASSERT_NOT_NULL(test, runtime);
+	KUNIT_ASSERT_NOT_NULL(test, pcm);
+
+	device_initialize(&card->card_dev);
+	card->private_data = cpriv;
+	cpriv->dcpaud = audio;
+	cpriv->dcp_dev = audio->dcp_dev;
+	cpriv->substream = sub;
+	mutex_init(&cpriv->runtime_lock);
+	INIT_DELAYED_WORK(&cpriv->void_work, dcpaud_void_work);
+	pcm->card = card;
+	pcm->private_data = audio;
+	pcm->nonatomic = true;
+	sub->pcm = pcm;
+	sub->runtime = runtime;
+	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
+	sub->dma_buffer.dev.type = SNDRV_DMA_TYPE_DEV;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcpaud_link_test_free_rules, runtime),
+			0);
+
+	dma_cap_set(DMA_PRIVATE, dcpaud_link_current->dma.cap_mask);
+	dma_cap_set(DMA_SLAVE, dcpaud_link_current->dma.cap_mask);
+	dma_cap_set(DMA_CYCLIC, dcpaud_link_current->dma.cap_mask);
+	dcpaud_link_current->dma.directions = BIT(DMA_MEM_TO_DEV);
+	dcpaud_link_current->dma.dst_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
+	dcpaud_link_current->dma.residue_granularity = DMA_RESIDUE_GRANULARITY_BURST;
+
+	audio->connected = true;
+	audio->chan = &dcpaud_link_current->channel;
+	audio->silence = kunit_kzalloc(test, DCPAUD_SILENCE_BYTES, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, audio->silence);
+
+	kunit_activate_static_stub(test, dcp_audio_dma_get, dcpaud_link_test_dma_get_ok);
+	kunit_activate_static_stub(test, dcp_audio_dma_put, dcpaud_link_test_dma_put_noop);
+	kunit_activate_static_stub(test, dcp_audiosrv_instance, dcpaud_link_test_instance);
+	kunit_activate_static_stub(test, dcp_audiosrv_get_elements, dcpaud_link_test_info_ok);
+	kunit_activate_static_stub(test, dcp_audiosrv_get_product_attrs,
+				   dcpaud_link_test_info_ok);
+
+	/* Non-display-ADMAC (SIO / BURST mock): keeps 256-byte min and no forced BATCH. */
+	audio->display_admac = false;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_open(sub), 0);
+	KUNIT_EXPECT_EQ(test, runtime->hw.period_bytes_min, (size_t)256);
+	KUNIT_EXPECT_EQ(test, runtime->hw.info & SNDRV_PCM_INFO_BATCH, 0U);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_close(sub), 0);
+
+	/* Display ADMAC: requires 8 KiB min period (2x FIFO) and sets SNDRV_PCM_INFO_BATCH. */
+	audio->display_admac = true;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_open(sub), 0);
+	KUNIT_EXPECT_EQ(test, runtime->hw.period_bytes_min,
+			(size_t)DCPAUD_DISPLAY_ADMAC_PERIOD_MIN);
+	KUNIT_EXPECT_NE(test, runtime->hw.info & SNDRV_PCM_INFO_BATCH, 0U);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_close(sub), 0);
+}
+
 static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_link_release_instance),
 	KUNIT_CASE(dcpaud_disconnect_sync_completes_live_owner),
@@ -1036,6 +1207,10 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_eld_refresh_keeps_name_without_edid),
 	KUNIT_CASE(dcpaud_sieve_takes_params_only),
 	KUNIT_CASE(dcpaud_link_format_bounds),
+	KUNIT_CASE(dcpaud_display_admac_starts_link_before_dma),
+	KUNIT_CASE(dcpaud_display_admac_start_link_failure_skips_dma),
+	KUNIT_CASE(dcpaud_display_admac_sync_stop_skips_silence),
+	KUNIT_CASE(dcpaud_display_admac_open_sets_batch_and_period_min),
 	{}
 };
 

@@ -157,6 +157,7 @@ typedef unsigned long dma_addr_t;
 #define SNDRV_PCM_INFO_MMAP_VALID 2u
 #define SNDRV_PCM_INFO_INTERLEAVED 4u
 #define SNDRV_PCM_INFO_RESUME 8u
+#define SNDRV_PCM_INFO_BATCH 16u
 #define SNDRV_PCM_HW_PARAM_FORMAT 0
 #define SNDRV_PCM_HW_PARAM_CHANNELS 1
 #define SNDRV_PCM_HW_PARAM_RATE 2
@@ -168,6 +169,7 @@ typedef unsigned long dma_addr_t;
 #define DMA_MEM_TO_DEV 1
 #define DMA_SLAVE_BUSWIDTH_4_BYTES 4
 #define DCPAUD_PERIODS_MAX 64
+#define DCPAUD_DISPLAY_ADMAC_PERIOD_MIN 8192UL
 #define DCPAUD_VOID_BUFFER_MAX (32UL * 1024UL * 1024UL)
 #define UNPLUGGED_FORMATS 0x700u
 #define PLUGGED_FORMATS 0x7u
@@ -210,6 +212,7 @@ struct dma_slave_config { int direction; unsigned int dst_addr_width; };
 struct dcp_sound_cookie { int unused; };
 struct dcp_audio {
 	struct device *dev, *dcp_dev;
+	bool display_admac;
 	struct snd_card *card;
 	struct mutex data_lock;
 	bool connected;

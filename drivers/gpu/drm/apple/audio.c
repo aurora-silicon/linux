@@ -70,6 +70,15 @@
 #define DCPAUD_SILENCE_BYTES		(4 * DCPAUD_SILENCE_PERIOD)
 
 /*
+ * A display ADMAC's 4 KiB FIFO fetches ~4.2 KiB (~532 stereo 24-in-32 frames)
+ * immediately at start and posts period reports a FIFO's worth behind the
+ * fetch. Requiring at least twice the FIFO limit per period keeps one period
+ * above the initial fetch for both position tracking and PipeWire's BATCH
+ * headroom at small client quanta (e.g. 256 frames).
+ */
+#define DCPAUD_DISPLAY_ADMAC_PERIOD_MIN	SZ_8K
+
+/*
  * A stream that ends into the held link's silence leaves up to four periods
  * issued, and dmaengine_synchronize() waits 500 ms for them before it stops
  * the channel. Streams on a port that holds links keep to 50 ms periods.
@@ -84,6 +93,7 @@ struct dcp_audio {
 	struct device *dev;
 	struct device *dcp_dev;
 	struct device *dma_dev;
+	bool display_admac;
 	struct device_link *dma_link;
 	struct dma_chan *chan;
 	struct snd_card *card;
@@ -511,7 +521,7 @@ static int dcpaud_init_dma(struct dcp_audio *dcpaud)
 silence:
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	/* Without it a stopped link is not held, see dcpaud_silence_start(). */
-	if (dcpaud_native_link(dcpaud) && !dcpaud->silence)
+	if (dcpaud_native_link(dcpaud) && !dcpaud->display_admac && !dcpaud->silence)
 		dcpaud->silence = dma_alloc_coherent(dcpaud->chan->device->dev,
 						     DCPAUD_SILENCE_BYTES,
 						     &dcpaud->silence_addr, GFP_KERNEL);
@@ -701,6 +711,10 @@ refine:
 	}
 	hw.fifo_size = 16;
 	if (have_dma) {
+		if (dcpaud->display_admac) {
+			hw.period_bytes_min = DCPAUD_DISPLAY_ADMAC_PERIOD_MIN;
+			hw.info |= SNDRV_PCM_INFO_BATCH;
+		}
 		ret = snd_dmaengine_pcm_refine_runtime_hwparams(substream, &dma_data,
 								&hw, dcpaud->chan);
 		if (ret)
@@ -1571,6 +1585,32 @@ static int dcp_pcm_native_prepare(struct snd_pcm_substream *substream)
 	return dcpaud_link_prepare(cpriv, substream);
 }
 
+static int dcpaud_link_start_locked(struct dcp_audio *dcpaud)
+{
+	int ret;
+
+	lockdep_assert_held(&dcpaud->link_lock);
+	if (!dcpaud->link_prepared)
+		return -EBADFD;
+	if (!dcpaud->link_started) {
+		ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_START,
+					&dcpaud->link_cookie);
+		if (ret)
+			return ret;
+		/* As macOS: START, then the started notification with the same link data. */
+		ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_DID_START,
+					&dcpaud->link_cookie);
+		if (ret) {
+			dev_err(dcpaud->dev, "audio link did-start failed: %d\n", ret);
+			dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_STOP,
+					  &dcpaud->link_cookie);
+			return ret;
+		}
+		dcpaud->link_started = true;
+	}
+	return 0;
+}
+
 static int dcp_pcm_native_start(struct snd_pcm_substream *substream, int cmd)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
@@ -1621,29 +1661,28 @@ static int dcp_pcm_native_start(struct snd_pcm_substream *substream, int cmd)
 		dev_dbg(dcpaud->dev, "stream follows the held link's silence\n");
 	}
 
-	/* The first period descriptor is issued before the link starts. */
-	ret = snd_dmaengine_pcm_trigger(substream, cmd);
-	if (ret)
-		return ret;
-	WRITE_ONCE(dcpaud->stream_dma, true);
-
-	if (!dcpaud->link_prepared)
-		return -EBADFD;
-	if (!dcpaud->link_started) {
-		ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_START,
-					&dcpaud->link_cookie);
+	/*
+	 * On SIO the first period descriptor is issued before the link starts
+	 * so the link does not start dry. A display ADMAC runs unpaced until
+	 * the firmware starts the link (draining tens of periods during the
+	 * RTKit round-trip), so start the link before issuing DMA there.
+	 */
+	if (dcpaud->display_admac) {
+		ret = dcpaud_link_start_locked(dcpaud);
 		if (ret)
 			return ret;
-		/* As macOS: START, then the started notification with the same link data. */
-		ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_DID_START,
-					&dcpaud->link_cookie);
-		if (ret) {
-			dev_err(dcpaud->dev, "audio link did-start failed: %d\n", ret);
-			dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_STOP,
-					  &dcpaud->link_cookie);
+		ret = snd_dmaengine_pcm_trigger(substream, cmd);
+		if (ret)
 			return ret;
-		}
-		dcpaud->link_started = true;
+		WRITE_ONCE(dcpaud->stream_dma, true);
+	} else {
+		ret = snd_dmaengine_pcm_trigger(substream, cmd);
+		if (ret)
+			return ret;
+		WRITE_ONCE(dcpaud->stream_dma, true);
+		ret = dcpaud_link_start_locked(dcpaud);
+		if (ret)
+			return ret;
 	}
 	/* Firmware 27, as macOS: the link's state as the stream starts. */
 	ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_QUERY, &dcpaud->link_cookie);
@@ -1730,7 +1769,8 @@ static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 			 * have played. Bounded under the lock the display's
 			 * unplug takes.
 			 */
-			if (dcpaud->silence_running || !dcpaud->link_started ||
+			if (dcpaud->display_admac || dcpaud->silence_running ||
+			    !dcpaud->link_started ||
 			    !dcp_audiosrv_link_live(dcpaud->dcp_dev) ||
 			    dcpaud_silence_start(dcpaud)) {
 				dmaengine_terminate_async(dcpaud->chan);
@@ -1896,7 +1936,7 @@ void dcpaud_before_modeset(struct platform_device *pdev)
 	bool held;
 	int ret;
 
-	if (!dcpaud || !dcpaud->native_link)
+	if (!dcpaud || !dcpaud->native_link || dcpaud->display_admac)
 		return;
 	scoped_guard(mutex, &dcpaud->data_lock) {
 		card = dcpaud_card_get(dcpaud);
@@ -2640,6 +2680,14 @@ static int dcpaud_lookup_devices(struct device *dev, struct dcp_audio *dcpaud,
 	return 0;
 }
 
+static bool dcpaud_dma_is_display_admac(struct device *dma_dev)
+{
+	struct device_node *np = dma_dev ? dma_dev->of_node : NULL;
+
+	return of_device_is_compatible(np, "apple,t6050-display-admac") ||
+	       of_device_is_compatible(np, "apple,t8152-display-admac");
+}
+
 static int dcpaud_bind(struct device *dev)
 {
 	struct dcp_audio *dcpaud = dev_get_drvdata(dev);
@@ -2666,6 +2714,7 @@ static int dcpaud_bind(struct device *dev)
 		dcpaud->dcp_dev = &dcp_pdev->dev;
 		dcpaud->dma_dev = &dma_pdev->dev;
 	}
+	dcpaud->display_admac = dcpaud_dma_is_display_admac(dcpaud->dma_dev);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	/* Native external roles share the link lifecycle. */
