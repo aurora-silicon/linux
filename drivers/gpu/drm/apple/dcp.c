@@ -3469,7 +3469,9 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 */
 	bool dp2hdmi_13_5 = dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
 			    dcp->fw_compat == DCP_FIRMWARE_V_13_5;
-	bool dp2hdmi = dcp_dp2hdmi_link_optional(dcp);
+	bool dp2hdmi = dcp_dp2hdmi_link_optional(dcp) ||
+		       (cold_converter && !dcp_is_typec_output(dcp) &&
+			dcp->hdmi_hpd && dcp->fw_compat == DCP_FIRMWARE_V_27_0);
 	bool compact, withdrawn = false, sampled_low = false;
 	unsigned long timeout;
 	u64 generation;
@@ -7749,8 +7751,7 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 	if (dcp->hdmi_hpd_irq)
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
 	dcp_fabric_hdmi_converter_idle(dcp);
-	if (dcp->t6041_ext_idle)
-		dcp_ext_idle_kick(dcp);
+	dcp_ext_idle_kick(dcp);
 
 	return 0;
 }
@@ -15682,10 +15683,22 @@ static bool dcp_t6041_ext_idle_busy(struct apple_dcp *dcp)
 				 gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0);
 }
 
+static bool dcp_hdmi_ext_idle_busy(struct apple_dcp *dcp)
+{
+	if (!dcp->hdmi_hpd)
+		return false;
+	if (READ_ONCE(dcp->mode_state.valid) ||
+	    (dcp->fixed_connector && READ_ONCE(dcp->fixed_connector->connected)))
+		return true;
+	/* An unreadable HPD line is not evidence of an unplug. */
+	return !dcp->hdmi_hpd_irq || gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0;
+}
+
 static bool dcp_ext_idle_eligible(struct apple_dcp *dcp)
 {
 	return dcp_ext_idle_capable(dcp) &&
 	       (!dcp->t6041_ext_idle || !dcp_t6041_ext_idle_busy(dcp)) &&
+	       !dcp_hdmi_ext_idle_busy(dcp) &&
 	       !READ_ONCE(dcp->ext_idle_unsupported) &&
 	       !READ_ONCE(dcp->crashed) &&
 	       !IS_ERR_OR_NULL(dcp->rtk) &&
@@ -15882,7 +15895,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	}
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
-		if ((!dcp->typec_work_enabled && !(dcp->t6041_ext_idle && dcp->hdmi_hpd)) ||
+		if ((!dcp->typec_work_enabled && !(dcp_ext_idle_capable(dcp) && dcp->hdmi_hpd)) ||
 		    dcp->ext_idle_paused ||
 		    (dcp->t6041_ext_idle && dcp->dptxport[1].connected) ||
 		    dcp->typec_cable_connected ||
@@ -15898,6 +15911,9 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		    work_busy(&dcp->placeholder_edid_wq.work) ||
 		    work_busy(&dcp->typec_relink_wq.work) ||
 		    work_busy(&dcp->typec_dropped_wq.work) ||
+		    work_busy(&dcp->hdmi_settle_wq.work) ||
+		    work_busy(&dcp->hdmi_recheck_wq.work) ||
+		    work_busy(&dcp->hdmi_off_unplug_wq.work) ||
 		    work_busy(&dcp->tb_event_work)) {
 			defer = true;
 		} else {
