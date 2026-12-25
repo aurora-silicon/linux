@@ -21,7 +21,6 @@
 #include "tb_regs.h"
 #include "tunnel.h"
 #include "nhi.h"
-#include "apple-router-sleep.h"
 
 #define TB_TIMEOUT		100	/* ms */
 #define TB_RELEASE_BW_TIMEOUT	10000	/* ms */
@@ -106,9 +105,8 @@ struct tb_cm {
 	bool stopping;
 	bool resume_cleanup_pending;
 	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept,
-	     cio_wake_aborted;
+	     cio_router_saved, cio_wake_aborted;
 	unsigned long cio_bw_pending;
-	struct apple_router_sleep cio_router;
 	u64 cio_host_uid;
 	bool cio_dp_released;
 	struct delayed_work remove_work;

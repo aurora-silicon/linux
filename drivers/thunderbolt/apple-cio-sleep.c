@@ -68,6 +68,27 @@ static int apple_nhi_cio_router_wake(struct tb_nhi *nhi)
 	return ret;
 }
 
+static int apple_nhi_cio_router_sleep_save(struct tb_nhi *nhi)
+{
+	struct apple_nhi *anhi = nhi_to_anhi(nhi);
+
+	return apple_router_save_sleep(anhi->tb->root_switch, &anhi->cio_router);
+}
+
+static int apple_nhi_cio_router_sleep_restore(struct tb_nhi *nhi)
+{
+	struct apple_nhi *anhi = nhi_to_anhi(nhi);
+
+	return apple_router_restore_sleep(anhi->tb->root_switch, &anhi->cio_router);
+}
+
+static void apple_nhi_cio_router_sleep_discard(struct tb_nhi *nhi)
+{
+	struct apple_nhi *anhi = nhi_to_anhi(nhi);
+
+	anhi->cio_router.valid = false;
+}
+
 /*
  * A suspend-to-idle keeps a port's tunnels up, and with them whatever runs behind its PCIe
  * tunnel: nothing there is reset. That is not enough for a function whose driver put it in a
@@ -166,6 +187,9 @@ static int apple_nhi_cio_bind_owner(struct apple_nhi *anhi)
 	anhi->cio_phy = phy;
 	anhi->ops.router_sleep = apple_nhi_cio_router_sleep;
 	anhi->ops.router_wake = apple_nhi_cio_router_wake;
+	anhi->ops.router_sleep_save = apple_nhi_cio_router_sleep_save;
+	anhi->ops.router_sleep_restore = apple_nhi_cio_router_sleep_restore;
+	anhi->ops.router_sleep_discard = apple_nhi_cio_router_sleep_discard;
 	/* Planned for a suspend-to-idle by the port's notifier, see above. */
 	anhi->cio_cycles = true;
 	return 0;
@@ -494,6 +518,9 @@ static int apple_nhi_cio_bind_owner_t6050(struct apple_nhi *anhi)
 	anhi->cio_t6050 = true;
 	anhi->ops.router_sleep = apple_nhi_cio_router_sleep_t6050;
 	anhi->ops.router_wake = apple_nhi_cio_router_wake_t6050;
+	anhi->ops.router_sleep_save = apple_nhi_cio_router_sleep_save;
+	anhi->ops.router_sleep_restore = apple_nhi_cio_router_sleep_restore;
+	anhi->ops.router_sleep_discard = apple_nhi_cio_router_sleep_discard;
 	WRITE_ONCE(anhi->acio->sleep_in_place, true);
 	ret = devm_add_action(anhi->dev, apple_nhi_cio_unbind_t6050, anhi);
 	if (ret) {
@@ -504,6 +531,9 @@ static int apple_nhi_cio_bind_owner_t6050(struct apple_nhi *anhi)
 		anhi->cio_phy_dev = NULL;
 		anhi->ops.router_sleep = NULL;
 		anhi->ops.router_wake = NULL;
+		anhi->ops.router_sleep_save = NULL;
+		anhi->ops.router_sleep_restore = NULL;
+		anhi->ops.router_sleep_discard = NULL;
 		goto put;
 	}
 	apple_nhi_cio_usb_bind(anhi, true);

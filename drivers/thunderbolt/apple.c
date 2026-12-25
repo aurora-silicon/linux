@@ -126,6 +126,7 @@
 #include "apple-dpin-state.h"
 #include "apple-dpin-request.h"
 #include "apple-dpin-platform.h"
+#include "apple-router-sleep.h"
 #include "nhi.h"
 #include "tb.h"
 
@@ -1678,6 +1679,7 @@ struct apple_nhi {
 	 */
 	bool cio_s2idle;
 	struct device *cio_pcie;
+	struct apple_router_sleep cio_router;
 	u8 cio_pd_suspended;
 	bool cio_prepared, cio_rtk_off, cio_cycled, cio_aborted_sleep;
 	bool cio_restart_failed, cio_cpu_started;
