@@ -911,6 +911,7 @@ static void apple_atomic_state_clear(struct drm_atomic_commit *state)
 {
 	drm_atomic_commit_default_clear(state);
 	to_apple_atomic_state(state)->failed_routes = 0;
+	to_apple_atomic_state(state)->brightness_only = false;
 }
 
 static void apple_atomic_state_free(struct drm_atomic_commit *state)
@@ -1424,13 +1425,22 @@ static int apple_atomic_check(struct drm_device *dev,
 	}
 
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+		struct platform_device *dcp_pdev = to_apple_crtc(crtc)->dcp;
+		struct apple_dcp *dcp = dcp_pdev ? platform_get_drvdata(dcp_pdev) : NULL;
 		struct drm_plane_state *plane_state;
 
 		if (t8132_ext_crtc(crtc) || !crtc->primary)
 			continue;
 		if (!crtc_state->enable || !crtc_state->active)
 			continue;
-		if (!dcp_boot_surface_pending(to_apple_crtc(crtc)->dcp))
+		/*
+		 * A CTM-only commit would otherwise submit an empty swap
+		 * (swap_enabled == 0), skipping EDR state and leaving idle cache
+		 * without a surface re-present. Pull the primary plane in so the
+		 * matrix latches with the standing frame.
+		 */
+		if (!dcp_boot_surface_pending(dcp_pdev) &&
+		    !dcp_v27_ctm_only_commit(dcp, crtc, crtc_state))
 			continue;
 
 		plane_state = drm_atomic_get_plane_state(state, crtc->primary);
@@ -1746,9 +1756,12 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_fake_vblank(state);
 	if (notch_changed || scaling_changed)
 		schedule_work(&to_apple_drm(state->dev)->notch_hotplug);
-	drm_atomic_helper_commit_hw_done(state);
-	/* Content Protection requests go to the display processors' queues. */
+	/*
+	 * Content Protection requests go to the display processors' queues.
+	 * Once the hardware is done, the next commit may free this state.
+	 */
 	dcp_hdcp_commit(state);
+	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_wait_for_flip_done(state->dev, state);
 	apple_fail_lost_flips(state);
 	drm_atomic_helper_cleanup_planes(state->dev, state);
@@ -2534,13 +2547,25 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 	/*
 	 * A panel that shows PQ as EDR keeps its SDR link: SDR and PQ switch
 	 * with the next swap, so a compositor turning HDR on at startup does
-	 * not blank it.  Other EOTFs still go through the mode set's check.
+	 * not blank it.  Pull affected planes in when EOTF or colorspace
+	 * changes on an active CRTC so a connector-only commit re-tags the
+	 * standing surfaces and starts or winds down EDR headroom immediately.
+	 * Other EOTFs still go through the mode set's check.
 	 */
 	if (old->crtc == new->crtc && to_apple_connector(conn)->dcp &&
 	    dcp_edr_live(to_apple_connector(conn)->dcp) &&
 	    (apple_connector_eotf(new) == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
-	     apple_connector_eotf(new) == HDMI_EOTF_SMPTE_ST2084))
+	     apple_connector_eotf(new) == HDMI_EOTF_SMPTE_ST2084)) {
+		if (crtc_state->enable && crtc_state->active &&
+		    (apple_connector_eotf(old) != apple_connector_eotf(new) ||
+		     old->colorspace != new->colorspace)) {
+			ret = drm_atomic_add_affected_planes(state, new->crtc);
+			if (ret)
+				return ret;
+			crtc_state->planes_changed = true;
+		}
 		return 0;
+	}
 	crtc_state->mode_changed = true;
 	return 0;
 }

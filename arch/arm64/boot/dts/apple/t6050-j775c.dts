@@ -335,6 +335,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -342,6 +343,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -349,6 +351,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -356,6 +359,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -363,6 +367,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -370,6 +375,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -857,6 +863,7 @@
 				compatible = "apple,t6050-clpc", "apple,t6041-clpc";
 				reg = <0x01>;
 				apple,smc = <&smc>;
+				apple,power-key-id = "PHPC";
 				apple,ane-cpu-opp = <&t6050_p_opp_4188>;
 				apple,cpu-busy-floor = <6 3>;
 				/*
@@ -4643,7 +4650,6 @@
 		aic-timebase@280580000 {
 			compatible = "apple,t6050-aic-timebase", "apple,aic-timebase";
 			reg = <0x02 0x80580000 0x00 0x1000>;
-			status = "disabled";
 		};
 
 		error-handler@2220000000 {
@@ -6122,3 +6128,5 @@
 };
 
 #include "t6050-cpu-thermal.dtsi"
+
+#include "t6050-desktop-wake-reasons.dtsi"

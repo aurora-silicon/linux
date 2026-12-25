@@ -93,6 +93,11 @@ Examples::
 For the time being, the `comp_algorithm` content shows only compression
 algorithms that are supported by zram.
 
+`wkdm` uses the page compression instructions of Apple CPUs and is only shown
+on a CPU that has them, with a kernel that uses 16K pages. It is much faster than
+the other algorithms, but pages come out larger. It can be combined with a
+stronger algorithm for idle pages, see "Recompression" below.
+
 Set compression algorithm parameters: Optional
 ==============================================
 

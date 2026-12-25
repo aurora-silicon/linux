@@ -4556,7 +4556,7 @@ static void apple_dart_test_retained_mtp_translated_ias(struct kunit *test)
 	dart->version = 0x0204;
 	dart->num_streams = 16;
 	dart->supports_bypass = true;
-	/* Match t8142-j704-peripherals.dtsi apple,dma-range = <0 0x02000000 0 0x10000000>. */
+	/* The T8142 laptops' MTP DART: apple,dma-range = <0 0x02000000 0 0x10000000>. */
 	dart->dma_min = 0x02000000;
 	dart->dma_max = 0x11ffffff;
 	dart->retained_mtp_translated = true;
@@ -5475,6 +5475,74 @@ static void apple_dart_test_sleep_passthrough_failure(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dart->reset_incomplete);
 }
 
+static int apple_dart_test_fault_unlock(struct apple_dart *dart)
+{
+	return 0;
+}
+
+/* A fault message names the device behind the stream while it is there. */
+static void apple_dart_test_fault(struct kunit *test)
+{
+	static const u32 streams[] = { 3, 5, 5 };
+	static const char * const names[] = { "wifi", "bluetooth", "shared" };
+	struct iommu_fwspec fwspec = {};
+	char name[DART_CLIENT_NAME_LEN];
+	struct device *devs[ARRAY_SIZE(names)];
+	struct apple_dart *dart;
+	int i, ret;
+
+	dart = apple_dart_test_t8110(test, "apple-dart-fault");
+	dart->ias = 36;
+	dart->pgsize = SZ_16K;
+	dart->dma_max = DMA_BIT_MASK(36);
+	dart->num_streams = 16;
+
+	KUNIT_EXPECT_STREQ(test, apple_dart_client_name(dart, 3, name), "none");
+	KUNIT_EXPECT_STREQ(test, apple_dart_client_name(dart, DART_MAX_STREAMS, name), "none");
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct of_phandle_args args = { .args_count = 1, .args[0] = streams[i] };
+
+		devs[i] = kunit_device_register(test, names[i]);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, devs[i]);
+		devs[i]->iommu = kunit_kzalloc(test, sizeof(*devs[i]->iommu), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, devs[i]->iommu);
+		devs[i]->iommu->fwspec = &fwspec;
+		scoped_guard(mutex, &iommu_probe_device_lock) {
+			ret = apple_dart_configure_stream(devs[i], dart, &args);
+			KUNIT_EXPECT_EQ(test, ret, 0);
+			if (!ret)
+				KUNIT_EXPECT_PTR_EQ(test, apple_dart_probe_device(devs[i]),
+						    &dart->iommu);
+		}
+	}
+	KUNIT_EXPECT_STREQ(test, apple_dart_client_name(dart, 3, name), dev_name(devs[0]));
+	/* The first of two devices on one stream stands for both. */
+	KUNIT_EXPECT_STREQ(test, apple_dart_client_name(dart, 5, name), dev_name(devs[1]));
+	KUNIT_EXPECT_STREQ(test, apple_dart_client_name(dart, 4, name), "none");
+
+	/* Streams 3 and 5 fault, and 4, which has no device: see the log for the text. */
+	writel(BIT(3) | BIT(4) | BIT(5), dart->regs + DART_T8110_EXCEPTION(0));
+	writel(DART_T8110_ERR_SID_STATUS_WRITE | FIELD_PREP(DART_T8110_EXCEPTION_LEVEL, 3),
+	       dart->regs + DART_T8110_ERR_SID_STATUS(3));
+	writel(0xdead0000, dart->regs + DART_T8110_EXCEPTION_ADDR_LO(3));
+	kunit_activate_static_stub(test, apple_dart_t8110_v2_unlock,
+				   apple_dart_test_fault_unlock);
+	KUNIT_EXPECT_EQ(test, apple_dart_t8110_v2_irq(0, dart), IRQ_HANDLED);
+	kunit_deactivate_static_stub(test, apple_dart_t8110_v2_unlock);
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		if (dev_iommu_priv_get(devs[i]))
+			apple_dart_release_device(devs[i]);
+		devs[i]->iommu = NULL;
+	}
+	KUNIT_EXPECT_STREQ(test, apple_dart_client_name(dart, 3, name), "none");
+	KUNIT_EXPECT_STREQ(test, apple_dart_client_name(dart, 5, name), "none");
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		kunit_device_unregister(test, devs[i]);
+	pm_runtime_disable(dart->dev);
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_dcp_adt_target),
 	KUNIT_CASE(apple_dart_test_client_links),
@@ -5533,6 +5601,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_tunnel_reset_failure),
 	KUNIT_CASE(apple_dart_test_failed_host_pm),
 	KUNIT_CASE(apple_dart_test_gated_irq),
+	KUNIT_CASE(apple_dart_test_fault),
 	KUNIT_CASE(apple_dart_test_deferred_restore_irq),
 	KUNIT_CASE(apple_dart_test_resume_retained),
 	KUNIT_CASE(apple_dart_test_resume_lost),

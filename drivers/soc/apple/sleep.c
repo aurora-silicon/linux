@@ -1160,6 +1160,7 @@ struct apple_sleep {
 	void __iomem *apcie_clkgen;
 	void __iomem *apcie_phy;
 	void __iomem *apcie_rc;
+	u32 apcie_lane_cfg;	/* See sleep_apcie_lane_cfg() */
 #define APCIE_SLEEP_PORTS_MAX 4
 
 	bool apcie_port_stopped;
@@ -1708,6 +1709,73 @@ bool apple_sleep_driver_vetoes_deep(struct device *dev)
 	return false;
 }
 
+/* The internal display coprocessor and the boot framebuffer. The caller puts both. */
+static void sleep_display_nodes(struct device_node **dcp, struct device_node **fb)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sleep_display_nodes, dcp, fb);
+	*dcp = of_find_node_by_path("dcp");
+	*fb = of_get_child_by_name(of_chosen, "framebuffer");
+}
+
+/*
+ * The internal display coprocessor of a Mac with a panel, while its node is disabled: the
+ * display was not handed over, so no driver has it and the picture is the boot framebuffer's.
+ * A deep sleep powers that display down, and nothing turns it on again at the wake.
+ *
+ * The tree has the panel below the coprocessor, or only as the boot framebuffer's (J623, J624).
+ * A desktop has neither: its disabled coprocessor has nothing to light. NULL there, and once
+ * the display is handed over.
+ */
+static struct device_node *sleep_panel_orphan(void)
+{
+	struct device_node *dcp __free(device_node) = NULL;
+	struct device_node *fb __free(device_node) = NULL;
+	struct device_node *panel __free(device_node) = NULL;
+
+	sleep_display_nodes(&dcp, &fb);
+	if (!dcp || of_device_is_available(dcp))
+		return NULL;
+
+	panel = of_get_child_by_name(dcp, "panel");
+	if (!panel)
+		panel = of_parse_phandle(fb, "panel", 0);
+
+	return panel ? no_free_ptr(dcp) : NULL;
+}
+
+bool apple_sleep_panel_not_handed_over(void)
+{
+	struct device_node *dcp __free(device_node) = sleep_panel_orphan();
+
+	return dcp;
+}
+
+void apple_sleep_panel_default(struct device *dev)
+{
+	struct device_node *dcp __free(device_node) = sleep_panel_orphan();
+
+	/*
+	 * The display driver hands over a display with the 25G83 firmware, and later than this:
+	 * only the check at each sleep knows how that went.
+	 */
+	if (!dcp || of_property_present(dcp, "apple,j613-25g83-profile"))
+		return;
+	if (mem_sleep_current != PM_SUSPEND_MEM || mem_sleep_default == PM_SUSPEND_MEM)
+		return;
+
+	mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	dev_warn(dev, "the internal panel was not handed over and would stay dark after a deep sleep: s2idle is the default\n");
+}
+
+/*
+ * On an untested node a deep sleep is never the default, and whoever opts in to one may be
+ * testing it without the display.
+ */
+static bool sleep_panel_refuses(const struct apple_sleep *s)
+{
+	return !s->untested && apple_sleep_panel_not_handed_over();
+}
+
 /*
  * Asked by pm_suspend() for a deep sleep, before anything is frozen: what is known now to
  * refuse it. That sleep then goes to s2idle, which needs none of it. What is found only
@@ -1732,6 +1800,11 @@ static bool apple_sleep_deep_vetoed(void)
 	/* SEP must take a sleep request on this SoC: unbound, .enter would refuse. */
 	if (sleep_enclave_missing(s)) {
 		dev_info(s->dev, "deep sleep vetoed: apple_sep PM is not registered\n");
+		return true;
+	}
+
+	if (sleep_panel_refuses(s)) {
+		dev_info(s->dev, "deep sleep vetoed: the internal panel was not handed over\n");
 		return true;
 	}
 
@@ -5574,6 +5647,32 @@ void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_port_wake);
 
+/* This wake is dark only as long as no port controller reports a cable. */
+static bool sleep_plug_unconfirmed;
+
+/*
+ * The SMC wakes the AP for USB-C_plug also when nothing changed on any port. With the lid open,
+ * or on a Mac without one, somebody may have plugged something in: the wake starts dark, and the
+ * port controllers' resume tells which it was.
+ */
+void apple_sleep_plug_wake(unsigned int irq)
+{
+	WRITE_ONCE(sleep_plug_unconfirmed, true);
+	pm_set_dark_wake_irq(irq);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_plug_wake);
+
+void apple_sleep_plug_changed(struct device *dev)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_plug_changed, dev);
+
+	if (!pm_dark_wake() || !READ_ONCE(sleep_plug_unconfirmed))
+		return;
+	dev_info(dev, "a cable came or went during the sleep: a full wake\n");
+	pm_system_wakeup();
+}
+EXPORT_SYMBOL_GPL(apple_sleep_plug_changed);
+
 /* Read in the SMC's noirq resume. Forgotten as each sleep begins. */
 static int sleep_lid_closed = -ENODATA;
 
@@ -5609,6 +5708,7 @@ void apple_sleep_reset_wake_state(void)
 	WRITE_ONCE(sleep_lid_closed, -ENODATA);
 	WRITE_ONCE(sleep_radio_woke, -ENODATA);
 	WRITE_ONCE(sleep_smc_woke_alone, false);
+	WRITE_ONCE(sleep_plug_unconfirmed, false);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_reset_wake_state);
 
@@ -5777,6 +5877,15 @@ static void sleep_apcie_port_stop_once(struct apple_sleep *s)
 		sleep_apcie_port_stop(s, s->apcie_ports[i].port, s->apcie_ports[i].phy,
 				      s->radio_perst, s->radio_perst_low, true);
 	}
+}
+
+/*
+ * How the block's lanes are split between its ports: the board's choice, which the boot
+ * loader writes and the power loss clears. Read with the block on; else the last one stays.
+ */
+static u32 sleep_apcie_lane_cfg(void __iomem *rc, bool on, u32 last)
+{
+	return rc && on ? readl(rc + APCIE_RC_ZERO) : last;
 }
 
 static int sleep_apcie_phy_clock(void __iomem *phy)
@@ -5989,6 +6098,9 @@ static void apple_sleep_lower_apcie(struct apple_sleep *s)
 	gp_on = sleep_ps_wait_on(s, d->apcie_sys_gp, gp_val);
 	phy_val = sleep_ps_lower_start(s, d->apcie_phy_sw);
 	phy_on = sleep_ps_wait_on(s, d->apcie_phy_sw, phy_val);
+
+	s->apcie_lane_cfg = sleep_apcie_lane_cfg(s->apcie_rc, st_on && gp_on && phy_on,
+						 s->apcie_lane_cfg);
 
 	if (phy_on)
 		sleep_apcie_port_stop_once(s);
@@ -6399,7 +6511,7 @@ static int apple_sleep_raise_apcie(struct apple_sleep *s)
 	writel(readl(s->apcie_phy + APCIE_PHY_COMMON) | BIT(0), s->apcie_phy + APCIE_PHY_COMMON);
 	writel(readl(ctrl) | APCIE_PHY_CTRL_UP, ctrl);
 
-	writel(0, s->apcie_rc + APCIE_RC_ZERO);
+	writel(s->apcie_lane_cfg, s->apcie_rc + APCIE_RC_ZERO);
 	writel(0x140, s->apcie_rc + APCIE_RC_READY_CFG);
 	writel(1, s->apcie_rc + APCIE_RC_READY_START);
 
@@ -8623,6 +8735,12 @@ static int apple_sleep_begin(suspend_state_t state)
 
 	if (READ_ONCE(apple_sleep->mbox_lost))
 		return -ENODEV;
+
+	/* A sleep after a hibernation image doesn't ask .deep_vetoed. No device has suspended. */
+	if (sleep_panel_refuses(apple_sleep)) {
+		dev_err(apple_sleep->dev, "refused: the internal panel was not handed over\n");
+		return -EBUSY;
+	}
 
 	ret = apple_sleep_profile_check(apple_sleep);
 	if (ret)
@@ -11236,6 +11354,7 @@ static int apple_sleep_probe(struct platform_device *pdev)
 		mem_sleep_current = PM_SUSPEND_TO_IDLE;
 		dev_warn(dev, "deep sleep needs the parts named above: s2idle stays the default\n");
 	}
+	apple_sleep_panel_default(dev);
 
 	dev_info(dev, "deep sleep %s: boot object resumes %llu\n",
 		 s->ps_unread ? "is off" : mem_sleep_current == PM_SUSPEND_MEM ?

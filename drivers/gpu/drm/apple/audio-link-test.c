@@ -436,6 +436,84 @@ static void dcpaud_failed_start_keeps_held_link(struct kunit *test)
 	pm_runtime_put_noidle(audio->dev);
 }
 
+static void dcpaud_link_test_cancel_void(void *data)
+{
+	struct dcpaud_card *cpriv = data;
+
+	cpriv->void_running = false;
+	cancel_delayed_work_sync(&cpriv->void_work);
+}
+
+/* A stream opened without a sink; its period is too long to elapse in a test */
+static struct snd_pcm_substream *dcpaud_link_test_void(struct kunit *test,
+						       struct dcp_audio *audio)
+{
+	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
+	struct dcpaud_card *cpriv = dcpaud_substream_card(sub);
+
+	cpriv->open_unplugged = true;
+	sub->runtime->rate = 48000;
+	sub->runtime->channels = 2;
+	sub->runtime->period_size = 480000;
+	sub->runtime->buffer_size = 960000;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcpaud_link_test_cancel_void,
+							cpriv), 0);
+	return sub;
+}
+
+static void dcpaud_void_stream_runs(struct kunit *test)
+{
+	static const int stops[] = { SNDRV_PCM_TRIGGER_STOP, SNDRV_PCM_TRIGGER_SUSPEND };
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_void(test, audio);
+	struct dcpaud_card *cpriv = dcpaud_substream_card(sub);
+	unsigned int i;
+
+	/* On the clock: no DMA, no link call, no PM reference */
+	for (i = 0; i < ARRAY_SIZE(stops); i++) {
+		KUNIT_ASSERT_EQ(test, dcp_pcm_native_prepare(sub), 0);
+		KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
+		KUNIT_EXPECT_TRUE(test, cpriv->void_running);
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&cpriv->void_work));
+		KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
+
+		KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, stops[i]), 0);
+		KUNIT_EXPECT_FALSE(test, cpriv->void_running);
+		KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
+		KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&cpriv->void_work));
+	}
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "");
+}
+
+static void dcpaud_void_stream_keeps_held_link(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_void(test, audio);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
+	/* A sink attached meanwhile got its link held, see dcpaud_before_modeset() */
+	audio->connected = true;
+	audio->chan = &dcpaud_link_current->channel;
+	audio->link_prepared = true;
+	audio->link_started = true;
+	audio->silence_running = true;
+	audio->idle_set = true;
+	pm_runtime_get_noresume(audio->dev);
+
+	KUNIT_EXPECT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_EXPECT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "");
+	KUNIT_EXPECT_TRUE(test, audio->link_prepared);
+	KUNIT_EXPECT_TRUE(test, audio->link_started);
+	KUNIT_EXPECT_TRUE(test, audio->silence_running);
+	KUNIT_EXPECT_TRUE(test, audio->idle_set);
+	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 1);
+	pm_runtime_put_noidle(audio->dev);
+}
+
 static void dcpaud_close_keeps_held_silence(struct kunit *test)
 {
 	struct platform_device *pdev;
@@ -862,6 +940,15 @@ static void dcpaud_sieve_takes_params_only(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, sieve.rates, snd_pcm_rate_to_rate_bit(48000));
 	KUNIT_EXPECT_EQ(test, sieve.nchans, BIT(2));
 	KUNIT_EXPECT_EQ(test, sieve.formats, SNDRV_PCM_FMTBIT_S24_LE);
+
+	/* HW_REFINE of another parameter alone leaves the channels open. */
+	i = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
+	snd_interval_any(i);
+	dcpaud_fill_fmt_sieve(params, &sieve);
+	KUNIT_EXPECT_EQ(test, sieve.nchans, U32_MAX);
+	i->min = 32;
+	dcpaud_fill_fmt_sieve(params, &sieve);
+	KUNIT_EXPECT_EQ(test, sieve.nchans, 0U);
 }
 
 static void dcpaud_link_format_bounds(struct kunit *test)
@@ -932,6 +1019,8 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_start_replaces_held_link),
 	KUNIT_CASE(dcpaud_start_after_held_link_went),
 	KUNIT_CASE(dcpaud_failed_start_keeps_held_link),
+	KUNIT_CASE(dcpaud_void_stream_runs),
+	KUNIT_CASE(dcpaud_void_stream_keeps_held_link),
 	KUNIT_CASE(dcpaud_close_keeps_held_silence),
 	KUNIT_CASE(dcpaud_hold_link_at_connection),
 	KUNIT_CASE(dcpaud_hold_link_start_fails),
