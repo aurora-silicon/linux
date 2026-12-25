@@ -373,6 +373,7 @@
 
 #include "t6050-j716c-sleep.dtsi"
 #include "t6050-j716c-sleep-full.dtsi"
+#include "t6050-laptop-wake-reasons.dtsi"
 
 /* The port controllers follow the sleep's command rules and use SPMI event/sleep/wake IRQs. */
 &hpm0 {
@@ -492,6 +493,7 @@
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
 	apple,low-power-gpu-cap;
+	apple,power-key-id = "PHPC";
 };
 
 &aop_accel {
@@ -507,5 +509,77 @@
 #include "t6050-sdreader-power.dtsi"
 
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"
+
+/*
+ * The HDMI port (ATC3), wired as on the J716s: the J716c ADT gives it to dcpext1
+ * (dp-switch-ufp-endpoint 1, port 0: crossbar state 2), and the converter's power enables are
+ * pcIO outputs 1 (hdmi_pwr_en) and 0 (dp2hdmi_pwr_en). The USB-C ports stay with dcpext0 and
+ * dcpext2. Unlike those, dcpext1 is left disabled for the boot loader, which enables the PHY
+ * and the crossbar only for an engine it hands off itself.
+ */
+#define T6050_HDMI_DCPEXT		dcpext1
+#define T6050_HDMI_MUX_INDEX		2
+#define T6050_HDMI_PWREN_LINE		1
+#define T6050_DP2HDMI_PWREN_LINE	0
+#include "t6050-atc3-hdmi.dtsi"
+
+/*
+ * HDMI audio: dp-audio2, dcpext1's (ADT: dp-audio2 -> admac-dispext1, power gate DISPEXT1_ADMA),
+ * as on the J716s. The boot loader finds the ADMAC's control block by its alias and copies the
+ * block's ADT tunables into it.
+ */
+/ {
+	aliases {
+		admac-dispext1-control = &admac_dispext1_ced_ssw;
+	};
+
+	dpaudio2: audio-controller-2 {
+		compatible = "apple,t6050-dpaudio", "apple,dpaudio";
+		dmas = <&admac_dispext1 0>;
+		dma-names = "tx";
+		power-domains = <&ps_dispext1_adma>;
+		status = "okay";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio2_dcpext1: endpoint {
+					remote-endpoint = <&dcpext1_audio>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext1 {
+	apple,dptx-die = <0>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext1_audio: endpoint {
+				remote-endpoint = <&dpaudio2_dcpext1>;
+			};
+		};
+	};
+};
+
+&ps_dispext1_adma {
+	status = "okay";
+};
+
+&dispext1_isoc_dart {
+	status = "okay";
+};
+
+&admac_dispext1 {
+	status = "okay";
+};
 
 #include "t6050-qspi-nvram.dtsi"

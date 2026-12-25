@@ -79,6 +79,12 @@
 };
 
 &smc {
+	/* The SMC PMU's event names (J704 ADT, smc-pmu event_name-bitN) */
+	apple,wake-reasons = <0 8 9 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "charger", "ipd",
+				  "wifibt", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+
 	/* Power off (MBSE = off1) and restart (MBSE = phra). */
 	reboot {
 		compatible = "apple,smc-reboot";
@@ -129,14 +135,6 @@
 &cpu7 { capacity-dmips-mhz = <1024>; };
 &cpu8 { capacity-dmips-mhz = <1024>; };
 &cpu9 { capacity-dmips-mhz = <1024>; };
-
-/*
- * Keep PMP power domain on across s2idle while PMP firmware remains running,
- * matching t8142-j813-peripherals.dtsi.
- */
-&ps_pmp {
-	apple,always-on;
-};
 
 /*
  * SoC-invariant SIO/SEP PMGR and DART properties matching t8142-j813-j815.dtsi

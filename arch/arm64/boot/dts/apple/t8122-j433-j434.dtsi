@@ -153,3 +153,10 @@
 &pmp_report {
 	apple,cpu-memory-floor = <0x21 2 0x25 4>;
 };
+
+/* The SMC PMU's event names (J433 and J434 ADTs, smc-pmu event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 9 10 13 16 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "codec", "enet", "wifibt", "usb3",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+};

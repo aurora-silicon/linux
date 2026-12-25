@@ -80,6 +80,7 @@ hdmi_port_state(const struct t8152_hdmi *hdmi)
 #define HDMI_PSD_STATE		0x80
 #define HDMI_PSD_TARGET		0x90
 #define HDMI_POWER_TIMEOUT_US	100000
+#define HDMI_PCON_OFF_MS	50
 
 /* APB 0x10 bits 3:0: the crossbar UFP feeding the PHY */
 #define HDMI_SOURCE_SELECT	0x10
@@ -313,7 +314,8 @@ static const struct t8152_phy_ops hdmi_ops = {
  * replies (t8152_aux_read_edid()). On a port taken over, these writes find
  * the PS190 powered since probe.
  */
-static int hdmi_pcon_power(struct t8152_display *disp, struct t8152_hdmi *hdmi)
+static int hdmi_pcon_write(struct t8152_display *disp, struct t8152_hdmi *hdmi,
+			   int entries, bool on)
 {
 	struct platform_device *smc_pdev = of_find_device_by_node(hdmi->smc_np);
 	struct apple_smc *smc = smc_pdev ? platform_get_drvdata(smc_pdev) : NULL;
@@ -323,9 +325,13 @@ static int hdmi_pcon_power(struct t8152_display *disp, struct t8152_hdmi *hdmi)
 		ret = -EPROBE_DEFER;
 		goto out;
 	}
-	for (int i = 0; i + 3 <= hdmi->pcon_len; i += 3) {
+	for (int i = 0; i + 3 <= hdmi->pcon_len && i / 3 < entries; i += 3) {
 		u64 value = (u64)be32_to_cpu(hdmi->pcon[i + 1]) << 32 |
 			    be32_to_cpu(hdmi->pcon[i + 2]);
+
+		/* Bit 0 is the level of the line. */
+		if (!on)
+			value &= ~1ULL;
 
 		ret = apple_smc_write(smc, be32_to_cpu(hdmi->pcon[i]), &value,
 				      sizeof(value));
@@ -338,6 +344,27 @@ out:
 	if (smc_pdev)
 		put_device(&smc_pdev->dev);
 	return ret;
+}
+
+static int hdmi_pcon_power(struct t8152_display *disp, struct t8152_hdmi *hdmi)
+{
+	return hdmi_pcon_write(disp, hdmi, INT_MAX, true);
+}
+
+/*
+ * Start the PS190 afresh for the next sink. That clears whatever is left of the
+ * last link, also of one that failed to train, and the next FRL link is there
+ * 0.4 s after the plug instead of 0.9 s. The first entry is the PS190 itself
+ * (dp2hdmi_pwr_en); the port's 5 V, the second, stays on, as the sink may only
+ * be asking for the link anew.
+ */
+static void hdmi_port_sink_gone(struct t8152_display *disp)
+{
+	struct t8152_hdmi *hdmi = disp->phy_priv;
+
+	if (!hdmi_pcon_write(disp, hdmi, 1, false))
+		msleep(HDMI_PCON_OFF_MS);
+	hdmi_pcon_write(disp, hdmi, 1, true);
 }
 
 /* The PHY's PMGR and PSD power, then the PS190's. */
@@ -437,6 +464,7 @@ static int hdmi_port_activate(struct t8152_display *disp)
 
 static const struct t8152_phy_ops hdmi_port_ops = {
 	.activate = hdmi_port_activate,
+	.sink_gone = hdmi_port_sink_gone,
 	.deactivate = hdmi_deactivate,
 	.set_link_rate = hdmi_set_link_rate,
 	.set_lane_count = hdmi_set_lane_count,
@@ -600,6 +628,12 @@ void t8152_hdmi_port_reset(struct t8152_display *disp)
 
 		hdmi->active = false;
 	}
+}
+
+/* The HPD line of the HDMI port this DCP has or may take, or NULL. */
+struct gpio_desc *t8152_hdmi_hpd_line(struct t8152_display *disp)
+{
+	return disp->hdmi_port ? disp->hdmi_port->hpd : disp->hpd_gpio;
 }
 
 /*
