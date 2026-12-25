@@ -1657,6 +1657,15 @@ static void apple_rtkit_rx_dispatch(struct apple_rtkit *rtk, u8 ep, u64 msg,
 	}
 }
 
+/* Drop one reservation: the work ran, was cancelled, or was never queued. */
+static void apple_rtkit_saved_job_done(struct apple_rtkit *rtk)
+{
+	if (rtk->m5_saved.tracked)
+		atomic_dec_return_release(&rtk->m5_saved.jobs);
+	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		atomic_dec_return_release(&rtk->v27_jobs);
+}
+
 /* Saved-lane tracking is immutable and selected by the SMC's sleep constructor.
  * This one admission/completion path also balances the optional GPU diagnostic counter.
  * Reserve before publication; acquire-zero after RX synchronization means every
@@ -1669,20 +1678,9 @@ static void apple_rtkit_saved_queue(struct apple_rtkit *rtk,
 		atomic_inc(&rtk->m5_saved.jobs);
 	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
 		atomic_inc(&rtk->v27_jobs);
-	if (!queue_work(wq, work)) {
-		if (rtk->m5_saved.tracked)
-			atomic_dec_return_release(&rtk->m5_saved.jobs);
-		if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
-			atomic_dec_return_release(&rtk->v27_jobs);
-	}
-}
-
-static void apple_rtkit_saved_job_done(struct apple_rtkit *rtk)
-{
-	if (rtk->m5_saved.tracked)
-		atomic_dec_return_release(&rtk->m5_saved.jobs);
-	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
-		atomic_dec_return_release(&rtk->v27_jobs);
+	/* Already pending: that run covers this request and drops its own reservation. */
+	if (!queue_work(wq, work))
+		apple_rtkit_saved_job_done(rtk);
 }
 
 static void apple_rtkit_rx_work(struct work_struct *work)
