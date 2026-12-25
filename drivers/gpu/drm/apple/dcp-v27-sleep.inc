@@ -142,6 +142,8 @@ struct dcp_v27_sleep {
 	/* The released display was the fixed HDMI output's: its watch reads that connector. */
 	bool ext_hdmi;
 	unsigned int ext_polls;
+	/* Polls in a row that found the processor free for an HDMI display that waits for it. */
+	unsigned int ext_free;
 	ktime_t ext_resumed;
 	/* The sleep step's calls, each with its result and time, for one line. */
 	char steps[224];
@@ -838,17 +840,37 @@ static void dcp_v27_ext_withdraw(struct apple_dcp *dcp)
 			 dcp_v27_ext_nr(dcp), ret, ms[0], ms[1]);
 }
 
+/* The HDMI display that waited for the processor gets it, and is watched from here on. */
+static bool dcp_v27_ext_hdmi_claim(struct dcp_v27_sleep *s)
+{
+	if (!dcp_fabric_sleep_hdmi_claim(s->dcp))
+		return false;
+	s->ext_hdmi = true;
+	s->ext_polls = 0;
+	s->ext_free = 0;
+	queue_delayed_work(system_freezable_wq, &s->ext_watch, HZ);
+	return true;
+}
+
 /* Once a second after the resume, for 20 s: is the released display lit again? */
 #define V27_EXT_WATCH_POLLS	20
+/*
+ * A port that shows no display for this many polls in a row has lost it. A controller that
+ * sets up a cable that stayed in again reports the port as empty, then as USB, before the
+ * display: one poll can land in between.
+ */
+#define V27_EXT_FREE_POLLS	3
 static void dcp_v27_ext_watch(struct work_struct *work)
 {
 	struct dcp_v27_sleep *s = container_of(to_delayed_work(work), struct dcp_v27_sleep,
 					       ext_watch);
 	struct apple_dcp *dcp = s->dcp;
+	enum dcp_sleep_hdmi_state hdmi = dcp_fabric_sleep_hdmi_state(dcp);
 	struct apple_connector *con = s->ext_hdmi ? dcp->fixed_connector :
 				      READ_ONCE(dcp->typec_connector);
 	bool connected = con && READ_ONCE(con->connected);
 	char mode[24] = "";
+	bool last;
 
 	if (connected && dcp->crtc) {
 		struct drm_crtc *crtc = &dcp->crtc->base;
@@ -866,7 +888,12 @@ static void dcp_v27_ext_watch(struct work_struct *work)
 			 ktime_ms_delta(ktime_get(), s->ext_resumed));
 		return;
 	}
-	if (++s->ext_polls < V27_EXT_WATCH_POLLS) {
+	last = ++s->ext_polls >= V27_EXT_WATCH_POLLS;
+	s->ext_free = hdmi == DCP_SLEEP_HDMI_FREE ? s->ext_free + 1 : 0;
+	if (hdmi != DCP_SLEEP_HDMI_NONE && (last || s->ext_free >= V27_EXT_FREE_POLLS) &&
+	    dcp_v27_ext_hdmi_claim(s))
+		return;
+	if (!last) {
 		queue_delayed_work(system_freezable_wq, &s->ext_watch, HZ);
 		return;
 	}
@@ -875,8 +902,12 @@ static void dcp_v27_ext_watch(struct work_struct *work)
 		 connected ? "connected, no mode set" : "not connected",
 		 s->phase == V27_FAILED ? "; the processor is down, its sleep step failed" : "");
 	/* A missing HDMI display is the HPD's to report: there is no USB-C port to give up. */
-	if (!connected && s->phase == V27_LIVE && !s->ext_hdmi)
+	if (!connected && s->phase == V27_LIVE && !s->ext_hdmi) {
 		dcp_v27_ext_withdraw(dcp);
+		/* Its port is held until the next wake: a waiting HDMI display need not wait. */
+		if (dcp_fabric_sleep_hdmi_waits(dcp))
+			dcp_v27_ext_hdmi_claim(s);
+	}
 }
 
 static void dcp_v27_ext_watch_cancel(void *data)
@@ -910,7 +941,7 @@ static bool dcp_v27_hdmi_replug(struct apple_dcp *dcp, bool down)
 static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
-	bool hdmi;
+	bool hdmi, waits;
 
 	if (!dcp_v27_external(dcp))
 		return;
@@ -933,7 +964,15 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 	 */
 	if (!s || s->phase != V27_FAILED)
 		dcp_fabric_hdmi_converter_idle(dcp);
-	if (!s || !(wake ? s->ext_wake : s->ext_torn))
+	else
+		dcp_fabric_sleep_hdmi_drop(dcp);
+	/*
+	 * An HDMI display that waited for this processor: the watch gives the USB-C display
+	 * time to take it back, and connects the HDMI display if it does not. Also when this
+	 * sleep released nothing, because the next one came before that was decided.
+	 */
+	waits = dcp_fabric_sleep_hdmi_waits(dcp);
+	if (!s || !((wake ? s->ext_wake : s->ext_torn) || waits))
 		return;
 	if (wake)
 		dev_info(dcp->dev, "ext %u: wake calls sent; replug requested%s\n",
@@ -944,11 +983,14 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 	else
 		dev_info(dcp->dev, "ext %u: sleep refused, the processor is live; replug requested\n",
 			 dcp_v27_ext_nr(dcp));
-	if (s->ext_torn && s->ext_watch_ready) {
+	if ((s->ext_torn || waits) && s->ext_watch_ready) {
 		s->ext_torn = false;
 		s->ext_polls = 0;
+		s->ext_free = 0;
 		s->ext_resumed = ktime_get();
 		queue_delayed_work(system_freezable_wq, &s->ext_watch, HZ);
+	} else if (waits) {
+		dcp_fabric_sleep_hdmi_claim(dcp);
 	}
 }
 
@@ -1701,6 +1743,21 @@ static bool dcp_v27_peer_released(struct apple_dcp *dcp)
 	return !dcp->peer_reserved && !dcp->peer_owner;
 }
 
+/*
+ * After the release: is a cable in that it did not account for? The HDMI port's pin alone
+ * does not say so. It stays high for a display that was released, and for one that only
+ * waits for a processor a USB-C display had, which was never driven. A display that is
+ * driven shows as a connected DPTX port; any other high pin is a display that came in since,
+ * and its connect may be on the way.
+ */
+static bool dcp_v27_ext_cabled(struct apple_dcp *dcp)
+{
+	if (READ_ONCE(dcp->typec_cable_connected))
+		return true;
+	return dcp->hdmi_hpd && !READ_ONCE(dcp->sleep_v27_hdmi) &&
+	       !dcp_fabric_sleep_hdmi_waits(dcp) && dcp_fixed_hdmi_hpd_level(dcp) > 0;
+}
+
 static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 {
 	struct dcp_v27_sleep *s;
@@ -1807,9 +1864,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 			return dcp_v27_refuse(dcp, "a DPTX port still connected");
 	if (dcp_v27_external(dcp) && READ_ONCE(dcp->active_typec_route))
 		return dcp_v27_refuse(dcp, "a display route still active");
-	if (dcp_v27_external(dcp) && (READ_ONCE(dcp->typec_cable_connected) ||
-	    (dcp->hdmi_hpd && !READ_ONCE(dcp->sleep_v27_hdmi) &&
-	     gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)))
+	if (dcp_v27_external(dcp) && dcp_v27_ext_cabled(dcp))
 		return dcp_v27_refuse(dcp, "a cable still connected");
 	if (dcp_v27_external(dcp) && dcp->crtc) {
 		/* The saved copy is the duplicated state's new state; its old

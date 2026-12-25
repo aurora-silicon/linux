@@ -677,6 +677,246 @@ static void topology_sleep_release_tunnel_test(struct kunit *test)
 	}
 }
 
+/*
+ * A hybrid processor, dcp[0]: a fixed HDMI output, and a route to each port. An HDMI display
+ * is plugged in and waits, as port 0's display has the pipeline.
+ */
+struct topology_hdmi_wait {
+	/* First: topology_sleep_disconnect() reads it through test->priv. */
+	struct topology_sleep_release release;
+	int hpd;
+	unsigned int connects;
+};
+
+static int topology_hdmi_hpd(struct apple_dcp *dcp)
+{
+	struct topology_hdmi_wait *w = kunit_get_current_test()->priv;
+
+	return w->hpd;
+}
+
+static bool topology_hdmi_connect(void *ctx)
+{
+	struct topology_hdmi_wait *w = kunit_get_current_test()->priv;
+	struct apple_dcp *dcp = ctx;
+
+	w->connects++;
+	WRITE_ONCE(dcp->dptxport[0].connected, true);
+	return false;
+}
+
+/* Port 0's display, attached directly, has the pipeline. */
+static void topology_hdmi_lend(struct dcp_topology_test *t)
+{
+	struct apple_dcp_typec_route *route = &t->route[0][0];
+	struct apple_dcp *dcp = route->dcp;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	route->tunnel = false;
+	route->selected = true;
+	route->deactivate_xbar_done = true;
+	dcp->active_typec_route = route;
+	dcp->dptxport[0].connected = false;
+	dcp->typec_cable_connected = true;
+	t->port[0].owner = route;
+}
+
+/* What the port controller's state leaves on a port that drives no display. */
+static void topology_port_applied(struct apple_dcp_typec_port *port, unsigned long mode)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	port->applied_alt = NULL;
+	port->applied_mode = mode;
+	port->applied_valid = true;
+}
+
+static bool topology_route_available(struct apple_dcp_typec_route *route)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	return dcp_typec_route_available(route);
+}
+
+static struct dcp_topology_test *topology_hdmi_wait_init(struct kunit *test,
+							 struct topology_hdmi_wait *w)
+{
+	struct dcp_topology_test *t = topology_init(test);
+	struct apple_dcp *dcp = &t->dcp[0];
+	unsigned int p;
+
+	w->release.route = &t->route[0][0];
+	w->hpd = 1;
+	test->priv = w;
+	/* Its delayed works stay disabled, as before the pipeline starts. */
+	dcp_fabric_init(dcp);
+	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, topology_noop);
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	/* Never dereferenced: the HPD reads are stubbed, and the output has no crossbar. */
+	dcp->fixed_phy = (struct phy *)dcp;
+	dcp->hdmi_hpd = (struct gpio_desc *)dcp;
+	dcp->active = true;
+	dcp->hdmi_presence.state = DCP_FABRIC_PRESENT;
+	dcp->nr_typec_routes = 3;
+	for (p = 0; p < 3; p++)
+		dcp->typec_routes[p].port = &t->port[p];
+	kunit_activate_static_stub(test, dcp_dptx_disconnect_oob, topology_sleep_disconnect);
+	kunit_activate_static_stub(test, dcp_hdmi_hpd_value, topology_hdmi_hpd);
+	kunit_activate_static_stub(test, dcp_hdmi_connect_fixed, topology_hdmi_connect);
+	return t;
+}
+
+/* The sleep releases the USB-C display and notes that the HDMI display waits, if one does. */
+static void topology_sleep_hdmi_note_test(struct kunit *test)
+{
+	struct topology_hdmi_wait w = {};
+	struct dcp_topology_test *t = topology_hdmi_wait_init(test, &w);
+	struct apple_dcp *dcp = &t->dcp[0];
+	static const int none[] = { 0, -EIO };
+	unsigned int i;
+	s64 ms[2];
+
+	/* Nothing waits while the USB-C display has the pipeline: no sleep has released it. */
+	topology_hdmi_lend(t);
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_waits(dcp));
+
+	KUNIT_EXPECT_EQ(test, dcp_fabric_sleep_release(dcp, ms), 1);
+	KUNIT_EXPECT_EQ(test, w.release.calls, 1U);
+	KUNIT_EXPECT_TRUE(test, t->port[0].sleep_held);
+	KUNIT_EXPECT_TRUE(test, dcp_fabric_sleep_hdmi_waits(dcp));
+	/* It was never driven: there is nothing to release, and nothing to connect again. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hdmi_sleep_release(dcp, ms), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->sleep_v27_hdmi);
+	KUNIT_EXPECT_TRUE(test, dcp_fabric_sleep_hdmi_waits(dcp));
+
+	/* An HDMI display that is driven does not wait, whatever was noted. */
+	WRITE_ONCE(dcp->dptxport[0].connected, true);
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_waits(dcp));
+	WRITE_ONCE(dcp->dptxport[0].connected, false);
+
+	/* A processor that stays down after the sleep drives neither display. */
+	dcp_fabric_sleep_hdmi_drop(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_waits(dcp));
+
+	/* No HDMI display at the release, or an HPD that cannot be read: none waits. */
+	for (i = 0; i < ARRAY_SIZE(none); i++) {
+		w.hpd = none[i];
+		dcp_fabric_sleep_done(dcp);
+		topology_hdmi_lend(t);
+		KUNIT_EXPECT_EQ(test, dcp_fabric_sleep_release(dcp, ms), 1);
+		KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_waits(dcp));
+	}
+	KUNIT_EXPECT_EQ(test, w.connects, 0U);
+}
+
+/* The USB-C display stayed plugged in: it gets its pipeline back, and HDMI waits as before. */
+static void topology_sleep_hdmi_typec_returns_test(struct kunit *test)
+{
+	struct topology_hdmi_wait w = {};
+	struct dcp_topology_test *t = topology_hdmi_wait_init(test, &w);
+	struct apple_dcp *dcp = &t->dcp[0];
+	s64 ms[2];
+
+	/* The HDMI display keeps every Type-C display from its pipeline. */
+	KUNIT_EXPECT_FALSE(test, topology_route_available(&t->route[0][0]));
+
+	topology_hdmi_lend(t);
+	KUNIT_ASSERT_EQ(test, dcp_fabric_sleep_release(dcp, ms), 1);
+	dcp_fabric_sleep_done(dcp);
+	KUNIT_EXPECT_FALSE(test, t->port[0].sleep_held);
+
+	/* After the release, all but the one that had it. */
+	KUNIT_EXPECT_TRUE(test, topology_route_available(&t->route[0][0]));
+	KUNIT_EXPECT_FALSE(test, topology_route_available(&t->route[1][0]));
+	KUNIT_EXPECT_FALSE(test, topology_route_available(&t->route[2][0]));
+
+	/* The HDMI converter wakes and raises HPD before the port has spoken: no connect. */
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		dcp_hdmi_update_locked(dcp, true);
+	KUNIT_EXPECT_EQ(test, w.connects, 0U);
+	KUNIT_EXPECT_EQ(test, (int)dcp_fabric_sleep_hdmi_state(dcp), (int)DCP_SLEEP_HDMI_WAITS);
+
+	/* The port's display is routed again. */
+	topology_hdmi_lend(t);
+	KUNIT_EXPECT_EQ(test, (int)dcp_fabric_sleep_hdmi_state(dcp), (int)DCP_SLEEP_HDMI_NONE);
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_waits(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_claim(dcp));
+	KUNIT_EXPECT_EQ(test, w.connects, 0U);
+
+	/* The next sleep notes it again. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_sleep_release(dcp, ms), 1);
+	KUNIT_EXPECT_TRUE(test, dcp_fabric_sleep_hdmi_waits(dcp));
+}
+
+/* The USB-C display was unplugged in the sleep: the HDMI display gets the pipeline. */
+static void topology_sleep_hdmi_typec_gone_test(struct kunit *test)
+{
+	struct topology_hdmi_wait w = {};
+	struct dcp_topology_test *t = topology_hdmi_wait_init(test, &w);
+	struct apple_dcp *dcp = &t->dcp[0];
+	s64 ms[2];
+
+	topology_hdmi_lend(t);
+	/* From before the sleep, so it says nothing about the port after it. */
+	topology_port_applied(&t->port[0], TYPEC_STATE_SAFE);
+	KUNIT_ASSERT_EQ(test, dcp_fabric_sleep_release(dcp, ms), 1);
+	topology_port_applied(&t->port[0], TYPEC_STATE_SAFE);
+	dcp_fabric_sleep_done(dcp);
+	KUNIT_EXPECT_EQ(test, (int)dcp_fabric_sleep_hdmi_state(dcp), (int)DCP_SLEEP_HDMI_WAITS);
+
+	/* A USB4 or Thunderbolt mode may still bring a display; an empty port, or USB, not. */
+	topology_port_applied(&t->port[0], TYPEC_MODE_USB4);
+	KUNIT_EXPECT_EQ(test, (int)dcp_fabric_sleep_hdmi_state(dcp), (int)DCP_SLEEP_HDMI_WAITS);
+	topology_port_applied(&t->port[0], TYPEC_STATE_USB);
+	KUNIT_EXPECT_EQ(test, (int)dcp_fabric_sleep_hdmi_state(dcp), (int)DCP_SLEEP_HDMI_FREE);
+	topology_port_applied(&t->port[0], TYPEC_STATE_SAFE);
+	KUNIT_EXPECT_EQ(test, (int)dcp_fabric_sleep_hdmi_state(dcp), (int)DCP_SLEEP_HDMI_FREE);
+
+	/* Reading the state decides nothing; the claim connects the HDMI display, once. */
+	KUNIT_EXPECT_EQ(test, w.connects, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_fabric_sleep_hdmi_claim(dcp));
+	KUNIT_EXPECT_EQ(test, w.connects, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_waits(dcp));
+	KUNIT_EXPECT_EQ(test, (int)dcp_fabric_sleep_hdmi_state(dcp), (int)DCP_SLEEP_HDMI_NONE);
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_claim(dcp));
+	KUNIT_EXPECT_EQ(test, w.connects, 1U);
+	/* It has the pipeline now: the port that had it is refused like any other. */
+	KUNIT_EXPECT_FALSE(test, topology_route_available(&t->route[0][0]));
+}
+
+/* The USB-C display took another pipeline, the HDMI display went too, or DCP crashed. */
+static void topology_sleep_hdmi_claim_test(struct kunit *test)
+{
+	struct topology_hdmi_wait w = {};
+	struct dcp_topology_test *t = topology_hdmi_wait_init(test, &w);
+	struct apple_dcp *dcp = &t->dcp[0];
+	s64 ms[2];
+
+	topology_hdmi_lend(t);
+	KUNIT_ASSERT_EQ(test, dcp_fabric_sleep_release(dcp, ms), 1);
+	dcp_fabric_sleep_done(dcp);
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		t->port[0].owner = &t->route[0][1];
+	KUNIT_EXPECT_EQ(test, (int)dcp_fabric_sleep_hdmi_state(dcp), (int)DCP_SLEEP_HDMI_FREE);
+	/* A tunnel on the port may be one stream of a dock whose other had this pipeline. */
+	t->route[0][1].tunnel = true;
+	KUNIT_EXPECT_EQ(test, (int)dcp_fabric_sleep_hdmi_state(dcp), (int)DCP_SLEEP_HDMI_WAITS);
+	t->route[0][1].tunnel = false;
+
+	/* Unplugged as well: nothing to connect, and the pipeline is free. */
+	w.hpd = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_claim(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_waits(dcp));
+	KUNIT_EXPECT_NE(test, (int)dcp->hdmi_presence.state, (int)DCP_FABRIC_PRESENT);
+
+	/* A crashed processor connects nothing. */
+	w.hpd = 1;
+	topology_hdmi_lend(t);
+	KUNIT_ASSERT_EQ(test, dcp_fabric_sleep_release(dcp, ms), 1);
+	dcp->crashed = true;
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_claim(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_sleep_hdmi_waits(dcp));
+	KUNIT_EXPECT_EQ(test, w.connects, 0U);
+}
+
 static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
@@ -687,6 +927,10 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_route_disable_cleanup_test),
 	KUNIT_CASE(topology_rgb8_only_test),
 	KUNIT_CASE(topology_sleep_release_tunnel_test),
+	KUNIT_CASE(topology_sleep_hdmi_note_test),
+	KUNIT_CASE(topology_sleep_hdmi_typec_returns_test),
+	KUNIT_CASE(topology_sleep_hdmi_typec_gone_test),
+	KUNIT_CASE(topology_sleep_hdmi_claim_test),
 	{}
 };
 
