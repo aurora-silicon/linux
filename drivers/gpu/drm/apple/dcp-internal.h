@@ -1425,6 +1425,9 @@ struct apple_dcp {
 	bool fw27_vrr_live;
 	/* The frame's colour matrix, sent after an adaptive sync update. */
 	struct iomfb_set_matrix_req vrr_matrix;
+	/* Last CRTC colour matrix programmed via iomfb_template; restored on wake. */
+	bool ctm_active;
+	struct drm_color_ctm ctm_cached;
 	struct {
 		/* Pins the AV service and tracks HDR10 metadata for its link. */
 		spinlock_t lock;
@@ -2349,6 +2352,20 @@ static inline bool iomfb_is_m4(const struct apple_dcp *dcp)
 {
 	return IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132) &&
 	       dcp->fw_compat == DCP_FIRMWARE_M4;
+}
+
+/*
+ * Whether a firmware 27 commit changes the CRTC's colours and nothing else while its
+ * primary plane shows a frame. The matrix latches with a frame, so apple_atomic_check()
+ * takes the plane into such a commit. Other firmware takes the matrix on its own.
+ */
+static inline bool dcp_v27_ctm_only_commit(const struct apple_dcp *dcp,
+					   const struct drm_crtc *crtc,
+					   const struct drm_crtc_state *crtc_state)
+{
+	return dcp && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	       crtc_state->color_mgmt_changed && !crtc_state->planes_changed &&
+	       (crtc_state->plane_mask & drm_plane_mask(crtc->primary));
 }
 
 /* Presents carry nits; one serialized IOMFB owner. */
