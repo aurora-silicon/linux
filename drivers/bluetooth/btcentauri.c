@@ -1215,7 +1215,7 @@ static int cen_hci_open(struct hci_dev *hdev)
 	struct cen_bt *bt = hci_get_drvdata(hdev);
 
 	mutex_lock(&bt->lock);
-	if (bt->removing || bt->faulted) {
+	if (bt->removing || bt->faulted || READ_ONCE(bt->cold_restored)) {
 		mutex_unlock(&bt->lock);
 		return -ENETDOWN;
 	}
@@ -1798,6 +1798,14 @@ static int cen_suspend(struct device *dev)
 	mutex_unlock(&bt->lock);
 	cancel_delayed_work_sync(&bt->poll);
 	/*
+	 * Another sleep before the N1 was booted again: function 2 still does not
+	 * exist. Leave its BAR alone and the transport paused, for the unbind.
+	 */
+	if (bt->cold_restored) {
+		device_set_awake_path(dev);
+		return pci_save_state(pdev);
+	}
+	/*
 	 * Tell Beta's firmware the host is going to sleep on every N1 board, as
 	 * Alpha does. Only a running firmware can take the request; one that
 	 * isn't running has nothing to quiesce.
@@ -1918,6 +1926,8 @@ static int cen_resume_noirq(struct device *dev)
 	struct pci_dev *pdev = bt->pdev;
 	u32 id = 0;
 
+	if (bt->cold_restored)
+		return 0;
 	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id == ~0U)
 		return 0;
 
@@ -1933,6 +1943,8 @@ static int cen_resume(struct device *dev)
 	u32 id = 0;
 	int ret;
 
+	if (bt->cold_restored)
+		return 0;
 	if (pci_read_config_dword(bt->pdev, PCI_VENDOR_ID, &id) || id == ~0U) {
 		bt->deep_d3 = false;
 		bt->sleep_msi.saved = false;
@@ -1982,7 +1994,9 @@ static int cen_resume(struct device *dev)
  * single-function ROM personality, so function 2 does not exist yet until the
  * Control driver's recovery re-boots the chip and rescans it. Avoid touching
  * the stale BAR or MSI capability; keep transport paused until function 0
- * unbinds this instance and re-attaches Beta after IPC startup.
+ * unbinds this instance and re-attaches Beta after IPC startup. Until then
+ * nothing answers a command: refuse them, or the HCI core's resume waits for
+ * its 2 s command timeout and holds up the end of the restore and the unbind.
  */
 static int cen_restore_noirq(struct device *dev)
 {
@@ -2002,6 +2016,7 @@ static int cen_restore(struct device *dev)
 	WRITE_ONCE(bt->cold_restored, true);
 	WRITE_ONCE(bt->transport_paused, true);
 	bt->transport_sleep_sent = false;
+	bt->running = false;
 	mutex_unlock(&bt->lock);
 	dev_dbg(dev, "hibernation restore: awaiting N1 Control re-boot of Beta\n");
 	return 0;
