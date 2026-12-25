@@ -80,12 +80,12 @@ struct work_struct {int id;};struct delayed_work {struct work_struct work;};
 struct list_head {int empty;};
 struct iomfb_transaction {
  struct dcp_backlight_present backlight;
- bool backlight_reserved,backlight_failed,brightness_only,completed,shown;
+ bool backlight_reserved,backlight_failed,brightness_only,presentation,completed,shown;
  void (*release)(struct iomfb_transaction *);
 };
 struct apple_dcp {
  bool crashed,ext26_control_pending;int fw_compat;void *dev;struct work_struct bl_update_wq,vblank_wq;
- struct {int lock;struct dcp_backlight_state state;} backlight;
+ struct {int lock;struct dcp_backlight_state state;u64 last_frame;} backlight;
  struct {bool pending;} present_state_h17p;
  struct {int lock;bool stopped,backlight_queued;struct iomfb_transaction *active;
   struct delayed_work timeout,backlight_retry;struct work_struct work;
@@ -95,6 +95,7 @@ struct apple_dcp {
  } iomfb;
 };
 static unsigned delay,scheduled,released,discarded,warned;static bool idle=true;
+static u64 ktime_get(void) {return 1;}
 static void *system_dfl_wq;
 static bool dcp_is_ext26(struct apple_dcp *d) {(void)d;return false;}
 static u32 iomfb_present_slots_h17p(struct apple_dcp *d,u32 id) {(void)d;(void)id;return 0;}

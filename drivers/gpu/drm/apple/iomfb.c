@@ -603,6 +603,8 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		cancel_delayed_work(&dcp->iomfb.timeout);
 		if (transaction->brightness_only)
 			dcp->iomfb.backlight_queued = false;
+		else if (transaction->presentation && transaction->completed)
+			WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
 		/* A new level requested during a successful present stays pending. */
 		if (dcp_backlight_pending(dcp)) {
 			if (transaction->completed) {

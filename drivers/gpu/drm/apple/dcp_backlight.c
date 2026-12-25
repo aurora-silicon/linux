@@ -100,10 +100,12 @@ static u32 brightness_part2[] = {
 
 /*
  * A fade rides on the compositor's frames.  One presented alone holds up the
- * next frame for a refresh, so it waits until none has come for this long, as
- * on M4 (DCP_M4_BL_FLIP_WAIT_MS): more than the frame time at 60 Hz.
+ * next frame for a refresh, so it waits until none has been submitted or
+ * completed for this long: two 60 Hz frame periods plus headroom for a brief
+ * compositor or GPU queue stall, still faster than the legacy 42 ms delay on
+ * a still screen.
  */
-#define DCP_BL_FRAME_WAIT_US	25000
+#define DCP_BL_FRAME_WAIT_US	40000
 
 static bool dcp_backlight_presents_nits(struct apple_dcp *dcp)
 {
@@ -377,8 +379,9 @@ static void dcp_backlight_kick(struct apple_dcp *dcp)
 /* The compositor is presenting frames, which carry the level. */
 static bool dcp_backlight_frames_flow(struct apple_dcp *dcp)
 {
-	return ktime_us_delta(ktime_get(), READ_ONCE(dcp->backlight.last_frame)) <
-	       DCP_BL_FRAME_WAIT_US;
+	ktime_t last = READ_ONCE(dcp->backlight.last_frame);
+
+	return last && ktime_us_delta(ktime_get(), last) < DCP_BL_FRAME_WAIT_US;
 }
 
 static void dcp_backlight_fade_work(struct work_struct *work)
@@ -979,12 +982,31 @@ int dcp_backlight_update(struct apple_dcp *dcp)
 	if (READ_ONCE(dcp->quiescing))
 		return -ENODEV;
 	/*
-	 * dcp_backlight_fade_work() presents the level if no frame takes it,
-	 * except a refused one.
+	 * While the compositor is presenting frames, let them carry a running
+	 * fade or pending lit level instead of injecting a brightness-only
+	 * swap. Check policy state under lock rather than delayed_work_pending
+	 * (which is false while fade_work executes or after the ramp ends with
+	 * the final step still dirty), and arm fade_work so the level still
+	 * lands if the compositor stops. Blank/off transitions and refused
+	 * presents (retries > 0) still kick immediately.
 	 */
-	if (delayed_work_pending(&dcp->backlight.fade_work) && dcp_backlight_frames_flow(dcp) &&
-	    !READ_ONCE(dcp->backlight.state.retries))
-		return 0;
+	if (dcp_backlight_active(dcp) || dcp_backlight_desktop(dcp)) {
+		unsigned long flags;
+		bool defer;
+
+		spin_lock_irqsave(&dcp->backlight.lock, flags);
+		defer = dcp_bl_lit(&dcp->backlight.state) &&
+			!dcp->backlight.state.retries &&
+			(dcp->backlight.state.ramp.running ||
+			 dcp->backlight.state.dirty);
+		spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+		if (defer && dcp_backlight_frames_flow(dcp)) {
+			queue_delayed_work(system_dfl_wq,
+					   &dcp->backlight.fade_work,
+					   usecs_to_jiffies(DCP_BL_STEP_US));
+			return 0;
+		}
+	}
 	if (dcp_backlight_active(dcp)) {
 		dcp_backlight_kick(dcp);
 		return 0;
@@ -1771,11 +1793,84 @@ static void dcp_backlight_resend_power_cycle_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, state->dirty);
 }
 
+static atomic_t dcp_backlight_test_kicks;
+
+static void dcp_backlight_test_count_kick(struct apple_dcp *dcp)
+{
+	atomic_inc(&dcp_backlight_test_kicks);
+}
+
+static void dcp_backlight_update_frame_flow_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dcp_backlight_state *state;
+	u64 now = ktime_to_us(ktime_get());
+
+	atomic_set(&dcp_backlight_test_kicks, 0);
+	dcp = dcp_backlight_test_start(test, false, false);
+	INIT_DELAYED_WORK(&dcp->backlight.fade_work, dcp_backlight_test_work);
+	dcp->backlight.kick = dcp_backlight_test_count_kick;
+	state = &dcp->backlight.state;
+	state->level_known = true;
+	state->level_q16 = 300 * DCP_BL_NIT;
+	state->now = now;
+
+	/* Start a lit-to-lit fade; fade_work is deliberately not pending. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(state, 200, false, false), 0);
+	KUNIT_ASSERT_TRUE(test, state->ramp.running);
+	KUNIT_ASSERT_TRUE(test, dcp_bl_lit(state));
+
+	/* No compositor frame yet (last_frame == 0): kick immediately. */
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_backlight_test_kicks), 1);
+
+	/*
+	 * Fresh frame while fade is running and fade_work is not queued
+	 * (e.g. executing on another CPU): defer and arm fade_work.
+	 */
+	WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_backlight_test_kicks), 1);
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&dcp->backlight.fade_work));
+
+	/*
+	 * Ramp finished with final lit step still dirty and fade_work not
+	 * queued: still defer while frames flow and arm fade_work fallback.
+	 */
+	state->ramp.running = false;
+	state->dirty = true;
+	WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_backlight_test_kicks), 1);
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&dcp->backlight.fade_work));
+
+	/* Stale last_frame (still screen): kick immediately. */
+	WRITE_ONCE(dcp->backlight.last_frame,
+		   ktime_sub_us(ktime_get(), DCP_BL_FRAME_WAIT_US + 1000));
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_backlight_test_kicks), 2);
+
+	/* Refused present (retries > 0) kicks even while frames flow. */
+	state->retries = 1;
+	WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_backlight_test_kicks), 3);
+
+	/* Blank/off transition kicks immediately even while frames flow. */
+	state->retries = 0;
+	state->core_blank = true;
+	KUNIT_ASSERT_FALSE(test, dcp_bl_lit(state));
+	WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_backlight_test_kicks), 4);
+}
+
 static struct kunit_case dcp_backlight_ops_cases[] = {
 	KUNIT_CASE(dcp_backlight_select_ops_test),
 	KUNIT_CASE(dcp_backlight_v27_wake_preserves_blank_test),
 	KUNIT_CASE(dcp_backlight_off_before_registration_test),
 	KUNIT_CASE(dcp_backlight_resend_power_cycle_test),
+	KUNIT_CASE(dcp_backlight_update_frame_flow_test),
 	{}
 };
 
