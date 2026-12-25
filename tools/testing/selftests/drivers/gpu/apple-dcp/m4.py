@@ -1218,6 +1218,13 @@ _Static_assert(sizeof(struct iomfb_set_matrix_resp) == 4, "set_matrix response")
 #define HZ 1000UL
 static unsigned long jiffies = 10000UL;
 #define time_after(a, b) ((long)((b) - (a)) < 0)
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+#define DCP_M4_SHUTDOWN_MS 1000
+static void m4_dev_log(const void *dev, const char *fmt, ...) { (void)dev; (void)fmt; }
+#define dev_warn m4_dev_log
+#define dev_info m4_dev_log
+static void usleep_range(unsigned long min, unsigned long max)
+{ (void)min; (void)max; jiffies++; }
 #define spin_lock_irqsave(p,f) do { (void)(p); (f)=0; } while(0)
 #define spin_unlock_irqrestore(p,f) do { (void)(p); (void)(f); } while(0)
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
@@ -1283,7 +1290,7 @@ struct drm_framebuffer {
     u32 width,height,pitches[4],offsets[4];
     unsigned refs;
 };
-struct dcp_m4_runtime { struct iomfb_m4 *dcp; void *wq; ktime_t swap_done_ts; };
+struct dcp_m4_runtime { struct iomfb_m4 *dcp; void *wq; ktime_t swap_done_ts; unsigned long deadline; };
 struct iomfb_m4 {
     struct apple_dcp *owner;
     struct device *dev;
@@ -1306,7 +1313,8 @@ struct iomfb_m4 {
     u64 display_off_cycles;
     s64 display_off_us,display_off_us_max,display_on_us,display_on_us_max;
     bool gate_capable,gated;
-    struct delayed_work gate_work;
+	struct delayed_work gate_work;
+	struct delayed_work idle_cache;
 };
 /* The power-down after a blank: its scheduling and the power-up before ON. */
 static unsigned power_gate_ms,scheduled,cancelled,ungates,ungate_error,ons_at_ungate;
@@ -1334,6 +1342,10 @@ static bool cancel_delayed_work(struct delayed_work *dwork)
 }
 static bool queue_work(void *wq,struct work_struct *work)
 { (void)wq; (void)work; adapt_queued++; return true; }
+static bool cancel_delayed_work_sync(struct delayed_work *dwork)
+{ return cancel_delayed_work(dwork); }
+static bool mutex_trylock(int *lock)
+{ if (*lock) return false; *lock = 1; return true; }
 static void mutex_lock(int *lock) { assert(!*lock); *lock=1; }
 static void mutex_unlock(int *lock) { assert(*lock==1); *lock=0; }
 static void lockdep_assert_held(int *lock) { assert(*lock==1); }
@@ -1464,6 +1476,7 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
         'static ssize_t panel_adaptation_show(', 'static int iomfb_m4_parse_adaptation(',
         'static ssize_t panel_adaptation_store(',
         'int iomfb_m4_present_at(', 'int iomfb_m4_present(', 'int iomfb_m4_blank(',
+        'int iomfb_m4_shutdown_off(',
         'static void iomfb_m4_backlight_work(', 'static void iomfb_m4_backlight_kick(',
         'static void iomfb_m4_backlight_kick_defer('))
 
@@ -1550,6 +1563,39 @@ int main(void)
         assert(ungates==2 && power_ons==ons && dcp.error==-EIO && dcp.display_off);
         assert(fb.refs==1 && !dcp.active_fb);
         ungate_error=0; power_gate_ms=0;
+    }
+    /* Shutdown power-off: blanks & powers down an active panel with bounded waits. */
+    {
+        struct drm_format_info fmt={.format=DRM_FORMAT_XRGB8888,.num_planes=1};
+        struct drm_framebuffer fb={.format=&fmt,.width=2560,.height=1664,.pitches={10240},.refs=1};
+        struct apple_dcp owner={0};
+        struct iomfb_m4 dcp={.owner=&owner};
+        struct dcp_m4_runtime runtime={.dcp=&dcp};
+        unsigned offs_before=power_offs;
+        owner.v26_6=&dcp; dcp.runtime=&runtime;
+        assert(!dcp_bl_init(&owner.backlight.state,500,true,120,false,0));
+        assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
+        assert(fb.refs==2 && !dcp.display_off);
+        /* Open RPC deadline prevents nested call without blocking reboot. */
+        runtime.deadline=jiffies+100;
+        assert(iomfb_m4_shutdown_off(&owner)==-EBUSY);
+        assert(fb.refs==2 && !dcp.display_off && power_offs==offs_before);
+        runtime.deadline=0;
+        /* Held lock times out cleanly after DCP_M4_SHUTDOWN_MS. */
+        dcp.lock=1;
+        assert(iomfb_m4_shutdown_off(&owner)==-EBUSY);
+        assert(dcp.lock==1 && fb.refs==2 && !dcp.display_off);
+        dcp.lock=0;
+        /* Normal shutdown blanks, retires active_fb, and powers panel off once. */
+        assert(!iomfb_m4_shutdown_off(&owner));
+        assert(fb.refs==1 && !dcp.active_fb && !dcp.active_frame.dva);
+        assert(dcp.display_off && power_offs==offs_before+1 && runtime.deadline==0);
+        /* Already off: second call is a clean no-op. */
+        assert(!iomfb_m4_shutdown_off(&owner));
+        assert(power_offs==offs_before+1);
+        /* External DCP is skipped. */
+        dcp.external=true;
+        assert(iomfb_m4_shutdown_off(&owner)==-ENODEV);
     }
     assert(!matrix_calls && !adapt_queued);
     puts("PASS DPMS-off blank carries zero before delayed work and completes only after both exact receipts");

@@ -114,6 +114,8 @@ int iomfb_m4_set_ctm(struct apple_dcp *dcp, const struct drm_color_ctm *ctm,
 		     bool present, ktime_t *presented);
 int iomfb_m4_sync_edr(struct apple_dcp *dcp, ktime_t *presented);
 int iomfb_m4_suspend(struct apple_dcp *dcp);
+/* At shutdown: blank and power the internal panel down with bounded waits. */
+int iomfb_m4_shutdown_off(struct apple_dcp *dcp);
 int iomfb_m4_resume(struct apple_dcp *dcp);
 void iomfb_m4_configure_backlight(struct apple_dcp *dcp);
 void iomfb_m4_quiesce(struct apple_dcp *dcp);
@@ -237,6 +239,7 @@ static inline int iomfb_m4_sync_edr(struct apple_dcp *dcp, ktime_t *presented)
 	return -ENODEV;
 }
 static inline int iomfb_m4_suspend(struct apple_dcp *dcp) { return -ENODEV; }
+static inline int iomfb_m4_shutdown_off(struct apple_dcp *dcp) { return 0; }
 static inline int iomfb_m4_resume(struct apple_dcp *dcp) { return -ENODEV; }
 static inline void iomfb_m4_configure_backlight(struct apple_dcp *dcp) { }
 static inline void iomfb_m4_quiesce(struct apple_dcp *dcp) { }
