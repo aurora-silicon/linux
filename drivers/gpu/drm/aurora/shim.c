@@ -4939,25 +4939,84 @@ struct aurora_feed_qos {
 	atomic_t stopping;
 };
 
-static u32 aurora_feed_target_floor(u32 maximum, unsigned int floor_pct, bool enabled)
+static unsigned long aurora_feed_top_cpu_capacity(void)
 {
-	if (enabled)
+	unsigned long top = 0;
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu)
+		top = max(top, arch_scale_cpu_capacity(cpu));
+	return top;
+}
+
+static unsigned long aurora_feed_policy_capacity(struct cpufreq_policy *policy)
+{
+	const struct cpumask *cpus = NULL;
+	unsigned long cap = 0;
+	unsigned int cpu;
+
+	if (!policy)
+		return 0;
+	if (cpumask_available(policy->related_cpus) &&
+	    !cpumask_empty(policy->related_cpus))
+		cpus = policy->related_cpus;
+	else if (cpumask_available(policy->cpus) &&
+		 !cpumask_empty(policy->cpus))
+		cpus = policy->cpus;
+	if (cpus) {
+		for_each_cpu(cpu, cpus)
+			cap = max(cap, arch_scale_cpu_capacity(cpu));
+	} else if (policy->cpu < nr_cpu_ids) {
+		cap = arch_scale_cpu_capacity(policy->cpu);
+	}
+	return cap;
+}
+
+/*
+ * Floor high-capacity (P- and M-cluster) policies while skipping true
+ * efficiency (E-cluster) policies. Across Apple Silicon DTs, normalized
+ * E-cluster capacities span ~37% to ~56% of the top P-cluster (383/1024 on
+ * T604x M4 Pro/Max up to 576/1024 on T6030 M3 Pro), whereas T6050 M5 Pro/Max
+ * M-cores normalize to ~74% (754/1024, raw 794 at 4380 MHz vs P 1024 at
+ * 4608 MHz) and run overflow renderer/submit threads. A 2/3 (66.7%) cutoff
+ * keeps P- and M-clusters floored while leaving true E-clusters unfloored.
+ */
+static bool aurora_feed_policy_eligible(unsigned long policy_cap,
+					unsigned long top_cap)
+{
+	if (!top_cap || !policy_cap)
+		return true;
+	return policy_cap * 3 >= top_cap * 2;
+}
+
+static u32 aurora_feed_target_floor(u32 maximum, unsigned int floor_pct,
+				    bool enabled, unsigned long policy_cap,
+				    unsigned long top_cap)
+{
+	if (enabled && aurora_feed_policy_eligible(policy_cap, top_cap))
 		return (u32)(((u64)maximum * floor_pct) / 100ULL);
 	return FREQ_QOS_MIN_DEFAULT_VALUE;
 }
 
-static bool aurora_feed_apply_locked(struct aurora_feed_qos *q, bool enabled)
+static bool aurora_feed_apply_caps_locked(struct aurora_feed_qos *q,
+					  bool enabled,
+					  const unsigned long *caps,
+					  unsigned long top_cap)
 {
 	bool active = enabled && !atomic_read(&q->stopping);
 	bool applied_any = false;
 	int i;
 
 	for (i = 0; i < AURORA_FEED_MAX_POLICIES; i++) {
+		unsigned long policy_cap;
 		u32 value;
 
 		if (!q->policies[i])
 			continue;
-		value = aurora_feed_target_floor(q->maxima[i], q->floor_pct, active);
+		policy_cap = caps ? caps[i] :
+				    aurora_feed_policy_capacity(q->policies[i]);
+		value = aurora_feed_target_floor(q->maxima[i], q->floor_pct,
+						 active, policy_cap, top_cap);
 		if (q->applied[i] != value) {
 			if (freq_qos_update_request(&q->reqs[i], (s32)value) >= 0)
 				q->applied[i] = value;
@@ -4966,6 +5025,12 @@ static bool aurora_feed_apply_locked(struct aurora_feed_qos *q, bool enabled)
 			applied_any = true;
 	}
 	return applied_any;
+}
+
+static bool aurora_feed_apply_locked(struct aurora_feed_qos *q, bool enabled)
+{
+	return aurora_feed_apply_caps_locked(q, enabled, NULL,
+					     aurora_feed_top_cpu_capacity());
 }
 
 static void aurora_feed_add_locked(struct aurora_feed_qos *q,
@@ -5109,6 +5174,140 @@ void aurora_shim_feed_qos_destroy(void *ctx)
 	mutex_unlock(&q->lock);
 	kfree(q);
 }
+
+#if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
+static void aurora_feed_qos_eligibility_test(struct kunit *test)
+{
+	/* Asymmetric P/E topology: true E-clusters (37%-56% of P) stay unfloored. */
+	KUNIT_EXPECT_FALSE(test, aurora_feed_policy_eligible(383, 1024));
+	KUNIT_EXPECT_FALSE(test, aurora_feed_policy_eligible(576, 1024));
+	KUNIT_EXPECT_FALSE(test, aurora_feed_policy_eligible(682, 1024));
+	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(683, 1024));
+	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(1024, 1024));
+	KUNIT_EXPECT_EQ(test,
+			aurora_feed_target_floor(2592000, 100, true, 383, 1024),
+			(u32)FREQ_QOS_MIN_DEFAULT_VALUE);
+	KUNIT_EXPECT_EQ(test,
+			aurora_feed_target_floor(4512000, 100, true, 1024, 1024),
+			4512000U);
+	KUNIT_EXPECT_EQ(test,
+			aurora_feed_target_floor(4512000, 50, true, 1024, 1024),
+			2256000U);
+	KUNIT_EXPECT_EQ(test,
+			aurora_feed_target_floor(4512000, 100, false, 1024, 1024),
+			(u32)FREQ_QOS_MIN_DEFAULT_VALUE);
+
+	/* T6050 M-cores (~74% normalized, 754/1024; raw 794/1024) stay floored. */
+	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(754, 1024));
+	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(794, 1024));
+	KUNIT_EXPECT_EQ(test,
+			aurora_feed_target_floor(4380000, 100, true, 754, 1024),
+			4380000U);
+	KUNIT_EXPECT_EQ(test,
+			aurora_feed_target_floor(4380000, 100, true, 794, 1024),
+			4380000U);
+
+	/* Symmetric SMP or uninitialized capacity allows all policies. */
+	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(1024, 1024));
+	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(0, 0));
+	KUNIT_EXPECT_EQ(test,
+			aurora_feed_target_floor(3000000, 100, true, 0, 0),
+			3000000U);
+}
+
+static void aurora_feed_qos_cluster_apply_test(struct kunit *test)
+{
+	struct aurora_feed_qos *q;
+	struct cpufreq_policy *pols[3];
+	const u32 maxima[3] = { 4512000, 2592000, 4512000 };
+	unsigned long asym_caps[AURORA_FEED_MAX_POLICIES] = { 1024, 383, 1024 };
+	unsigned long sym_caps[AURORA_FEED_MAX_POLICIES] = { 1024, 1024, 1024 };
+	int i;
+
+	q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, q);
+	mutex_init(&q->lock);
+	q->floor_pct = 100;
+
+	for (i = 0; i < 3; i++) {
+		pols[i] = kunit_kzalloc(test, sizeof(*pols[i]), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, pols[i]);
+		freq_constraints_init(&pols[i]->constraints);
+		KUNIT_ASSERT_EQ(test,
+				freq_qos_add_request(&pols[i]->constraints,
+						     &q->reqs[i],
+						     FREQ_QOS_MIN,
+						     FREQ_QOS_MIN_DEFAULT_VALUE),
+				0);
+		q->policies[i] = pols[i];
+		q->maxima[i] = maxima[i];
+		q->applied[i] = FREQ_QOS_MIN_DEFAULT_VALUE;
+	}
+
+	/* Asymmetric P0/E/P1: both P-clusters floored, E-cluster stays at 0. */
+	KUNIT_EXPECT_TRUE(test,
+			  aurora_feed_apply_caps_locked(q, true, asym_caps, 1024));
+	KUNIT_EXPECT_EQ(test, q->applied[0], 4512000U);
+	KUNIT_EXPECT_EQ(test, q->applied[1], (u32)FREQ_QOS_MIN_DEFAULT_VALUE);
+	KUNIT_EXPECT_EQ(test, q->applied[2], 4512000U);
+	KUNIT_EXPECT_EQ(test,
+			freq_qos_read_value(&pols[0]->constraints, FREQ_QOS_MIN),
+			4512000);
+	KUNIT_EXPECT_EQ(test,
+			freq_qos_read_value(&pols[1]->constraints, FREQ_QOS_MIN),
+			FREQ_QOS_MIN_DEFAULT_VALUE);
+	KUNIT_EXPECT_EQ(test,
+			freq_qos_read_value(&pols[2]->constraints, FREQ_QOS_MIN),
+			4512000);
+
+	/* Disable drops both P-cluster floors cleanly. */
+	KUNIT_EXPECT_FALSE(test,
+			   aurora_feed_apply_caps_locked(q, false, asym_caps, 1024));
+	for (i = 0; i < 3; i++) {
+		KUNIT_EXPECT_EQ(test, q->applied[i],
+				(u32)FREQ_QOS_MIN_DEFAULT_VALUE);
+		KUNIT_EXPECT_EQ(test,
+				freq_qos_read_value(&pols[i]->constraints,
+						    FREQ_QOS_MIN),
+				FREQ_QOS_MIN_DEFAULT_VALUE);
+	}
+
+	/* Symmetric SMP floors every policy; subsequent asymmetric normalization drops E. */
+	KUNIT_EXPECT_TRUE(test,
+			  aurora_feed_apply_caps_locked(q, true, sym_caps, 1024));
+	KUNIT_EXPECT_EQ(test, q->applied[1], 2592000U);
+	KUNIT_EXPECT_TRUE(test,
+			  aurora_feed_apply_caps_locked(q, true, asym_caps, 1024));
+	KUNIT_EXPECT_EQ(test, q->applied[0], 4512000U);
+	KUNIT_EXPECT_EQ(test, q->applied[1], (u32)FREQ_QOS_MIN_DEFAULT_VALUE);
+	KUNIT_EXPECT_EQ(test, q->applied[2], 4512000U);
+
+	/* Stopping prevents any floor from being held. */
+	atomic_set(&q->stopping, 1);
+	KUNIT_EXPECT_FALSE(test,
+			   aurora_feed_apply_caps_locked(q, true, asym_caps, 1024));
+	for (i = 0; i < 3; i++)
+		KUNIT_EXPECT_EQ(test, q->applied[i],
+				(u32)FREQ_QOS_MIN_DEFAULT_VALUE);
+
+	for (i = 0; i < 3; i++)
+		freq_qos_remove_request(&q->reqs[i]);
+}
+
+static struct kunit_case aurora_feed_qos_cases[] = {
+	KUNIT_CASE(aurora_feed_qos_eligibility_test),
+	KUNIT_CASE(aurora_feed_qos_cluster_apply_test),
+	{}
+};
+
+static struct kunit_suite aurora_feed_qos_suite = {
+	.name = "aurora_feed_qos",
+	.test_cases = aurora_feed_qos_cases,
+};
+
+kunit_test_suite(aurora_feed_qos_suite);
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
+#endif
 #else
 void *aurora_shim_feed_qos_alloc(unsigned int floor_pct)
 {

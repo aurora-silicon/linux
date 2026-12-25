@@ -15254,6 +15254,157 @@ mod tests {
     }
 
     #[test]
+    fn test_feed_detector_turnaround_busy_share_gate() {
+        const HZ: u64 = 24_000_000;
+        const US: u64 = HZ / 1_000_000;
+
+        /*
+         * 1. Light 60 Hz scrolling/compositor bursts (~270 and ~540 permille):
+         * must stay off without falsely marking the GPU as bound.
+         */
+        let light = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..30 {
+            for _ in 0..5 {
+                light.note(6, t, t + 900 * US, now);
+                t += 1_000 * US;
+                now += 1_000_000;
+            }
+            assert!(!light.wanted(now));
+            assert!(!light.bound(now));
+            t += 11_700 * US;
+            now += 11_700_000;
+        }
+
+        let scroll = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 1_500_000_000u64;
+        for _ in 0..30 {
+            for _ in 0..10 {
+                scroll.note(7, t, t + 900 * US, now);
+                t += 1_000 * US;
+                now += 1_000_000;
+            }
+            assert!(!scroll.wanted(now));
+            assert!(!scroll.bound(now));
+            t += 6_700 * US;
+            now += 6_700_000;
+        }
+
+        /*
+         * 2. Heavy continuous turnaround-exposed workload (~900 permille):
+         * engages once busy share reaches 600 permille and holds across rollovers.
+         */
+        let heavy = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 2_000_000_000u64;
+        for step in 0..600u32 {
+            heavy.note(9, t, t + 900 * US, now);
+            if step >= 145 {
+                assert!(heavy.wanted(now));
+            }
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        let last_heavy = now - 1_000_000;
+        assert!(heavy.wanted(last_heavy));
+        assert!(!heavy.wanted(last_heavy + fw::FeedDetector::FEED_LINGER_NS));
+
+        /* After 100 ms idle, a 12 ms scroll burst must not re-trigger turnaround_exposed. */
+        t += 100_000 * US;
+        now += 100_000_000;
+        for _ in 0..12 {
+            heavy.note(9, t, t + 900 * US, now);
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        assert!(!heavy.wanted(now));
+
+        /*
+         * 3. Genuine refill_bound (50% busy, idle*4 >= busy) still engages
+         * immediately after 8 ms without waiting for a 200 ms busy window.
+         */
+        let refill = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 3_000_000_000u64;
+        for _ in 0..20 {
+            refill.note(11, t, t + 300 * US, now);
+            t += 600 * US;
+            now += 600_000;
+        }
+        assert!(refill.wanted(now - 600_000));
+
+        /*
+         * 4. Uncapped ~69 fps CPU-limited game (12 x 900 us passes at 1 ms
+         * spacing + 2.4 ms CPU gap, ~750 permille) still engages turnaround
+         * boost and lingers across the CPU gap.
+         */
+        let cpu_limited = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 4_000_000_000u64;
+        for frame in 0..25u32 {
+            for _ in 0..12 {
+                cpu_limited.note(13, t, t + 900 * US, now);
+                t += 1_000 * US;
+                now += 1_000_000;
+            }
+            let frame_end = now - 1_000_000;
+            if frame >= 15 {
+                assert!(cpu_limited.wanted(frame_end));
+                assert!(cpu_limited.wanted(frame_end + 2_400_000));
+            }
+            t += 2_400 * US;
+            now += 2_400_000;
+        }
+
+        /*
+         * 5. 25 ms shader-compile hitch at 85% duty must re-engage promptly
+         * once work resumes instead of staying off for 100-300 ms.
+         */
+        let hitch = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 5_000_000_000u64;
+        for step in 0..400u32 {
+            hitch.note(15, t, t + 850 * US, now);
+            if step >= 160 {
+                assert!(hitch.wanted(now));
+            }
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        t += 25_000 * US;
+        now += 25_000_000;
+        for _ in 0..10 {
+            hitch.note(15, t, t + 850 * US, now);
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        assert!(hitch.wanted(now - 1_000_000));
+
+        /*
+         * 6. Hysteresis around 600 permille: an active detector dipping to
+         * ~500 permille holds boost cleanly through turnaround passes without
+         * thrashing (cold ~540 permille suppression is covered in case 1).
+         */
+        let hold = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 6_000_000_000u64;
+        for _ in 0..200 {
+            hold.note(17, t, t + 500 * US, now);
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        assert!(hold.wanted(now - 1_000_000));
+        for _ in 0..100 {
+            hold.note(17, t, t + 900 * US, now);
+            assert!(hold.wanted(now));
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+    }
+
+    #[test]
     fn test_clpc_busy_share_honest_exec() {
         use fence::{FwTimes, COMMAND_TIMESTAMP_HZ as HZ};
         use power::{
