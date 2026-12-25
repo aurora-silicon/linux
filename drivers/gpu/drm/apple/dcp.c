@@ -6143,6 +6143,7 @@ MODULE_PARM_DESC(panel_hdr,
  */
 static const char * const dcp_panel_hdr_seen[] = {
 	"apple,j516c",		/* firmware 27.2, linux#5675 */
+	"apple,j714s",		/* firmware 27.2 */
 	"apple,j716c",		/* firmware 27.2 */
 };
 
@@ -12382,6 +12383,31 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		}
 	}
 
+	if (!dcp_desktop_external(dcp) && fw_compat == DCP_FIRMWARE_V_27_0 &&
+	    dcp->fixed_phy && dcp->hdmi_hpd && !dcp->fixed_phy_managed_by_typec &&
+	    of_device_is_compatible(dev_of_node(&dcp->fixed_phy->dev),
+				    "apple,t6050-dp-phy")) {
+		struct dcp_desktop_phy_hold *hold =
+			devm_kmalloc(dev, sizeof(*hold), GFP_KERNEL);
+
+		if (!hold)
+			return -ENOMEM;
+		hold->dcp = dcp;
+		hold->phy = dcp->fixed_phy;
+		ret = phy_init(dcp->fixed_phy);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to initialize fixed dp-phy\n");
+		ret = phy_power_on(dcp->fixed_phy);
+		if (ret) {
+			phy_exit(dcp->fixed_phy);
+			return dev_err_probe(dev, ret, "Failed to power on fixed dp-phy\n");
+		}
+		ret = devm_add_action_or_reset(dev, dcp_desktop_phy_off, hold);
+		if (ret)
+			return ret;
+		dcp->fixed_phy_idle_pm = true;
+	}
+
 fixed_done:
 	ret = dcp_register_typec_routes(dcp);
 	if (ret) {
@@ -15796,6 +15822,46 @@ static void dcp_ext_idle_open(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->ext_idle_paused, false);
 }
 
+/*
+ * Give back the fixed DP PHY that probe powered. As everywhere else,
+ * fixed_phy_off means both powered off and exited: dcp_desktop_phy_off()
+ * skips both at unbind.
+ */
+static void dcp_ext_idle_phy_off(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!dcp->fixed_phy_idle_pm || dcp->fixed_phy_off)
+		return;
+	ret = phy_power_off(dcp->fixed_phy);
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: fixed DP PHY power-off failed: %d\n", ret);
+		return;
+	}
+	phy_exit(dcp->fixed_phy);
+	dcp->fixed_phy_off = true;
+}
+
+static int dcp_ext_idle_phy_on(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!dcp->fixed_phy_idle_pm || !dcp->fixed_phy_off)
+		return 0;
+	ret = phy_init(dcp->fixed_phy);
+	if (!ret) {
+		ret = phy_power_on(dcp->fixed_phy);
+		if (ret)
+			phy_exit(dcp->fixed_phy);
+	}
+	if (ret) {
+		dev_err(dcp->dev, "dcpext idle: fixed DP PHY power-on failed: %d\n", ret);
+		return ret;
+	}
+	dcp->fixed_phy_off = false;
+	return 0;
+}
+
 static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 {
 	ktime_t start = ktime_get();
@@ -15803,12 +15869,19 @@ static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 
 	lockdep_assert_held(&dcp->ext_idle_lock);
 	dcp_s2r_find_darts(dcp);
-	if (dcp->t6041_ext_idle)
+	if (dcp->t6041_ext_idle) {
 		ret = dcp_t6041_ext_idle_wake(dcp);
-	else if (dcp->ext_idle_v27)
-		ret = dcp_v27_ext_idle_wake(dcp);
-	else
+	} else if (dcp->ext_idle_v27) {
+		ret = dcp_ext_idle_phy_on(dcp);
+		if (!ret) {
+			ret = dcp_v27_ext_idle_wake(dcp);
+			/* Never cut the PHY under firmware that may still run. */
+			if (ret && READ_ONCE(dcp->s2r_fw_down))
+				dcp_ext_idle_phy_off(dcp);
+		}
+	} else {
 		ret = dcp_s2r_ext_start(dcp, true);
+	}
 	dcp_s2r_put_darts(dcp);
 	if (ret) {
 		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_FAILED);
@@ -16088,6 +16161,9 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 			goto err_latch_fail;
 		}
 		dcp_s2r_put_darts(dcp);
+		dcp_ext_idle_phy_off(dcp);
+		if (dcp->fixed_route_selected && !dcp->active_typec_route)
+			release_xbar = dcp;
 		dcp->ext_idle_armed = false;
 		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_OFF);
 		dev_dbg(dcp->dev, "dcpext idle: powered off in %lld ms\n",
@@ -18625,7 +18701,7 @@ static void dcp_hib_release_ext_link(struct apple_dcp *dcp)
 
 phys:
 	route_phy = dcp_typec_phy_release(dcp);
-	if (dcp->fixed_phy && !dcp->hib_fixed_phy_off) {
+	if (dcp->fixed_phy && !dcp->hib_fixed_phy_off && !dcp->fixed_phy_off) {
 		phy_power_off(dcp->fixed_phy);
 		phy_exit(dcp->fixed_phy);
 		dcp->hib_fixed_phy_off = true;

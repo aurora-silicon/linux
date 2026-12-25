@@ -9,6 +9,10 @@ aura_hibernate_sep_layout() and aura_hibernate_layout() from
 drivers/soc/apple/aura-hibernate.c, and runs them against simulated T8103 and
 T6040 boot layouts with real KASLR shifts, EFI MEMBLOCK_NOMAP regions, a SEP
 session handed over by the boot loader, and fail-closed negative controls.
+
+Also runs aura_hibernate_block_init() with the platform check of
+kernel/power/hibernate.c: a Mac refuses images from the early initcall on, until
+the fixed layout is set up, and other machines are left alone.
 """
 from pathlib import Path
 import argparse
@@ -19,6 +23,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 ARM64_HIB = 'arch/arm64/kernel/hibernate.c'
 AURA_HIB = 'drivers/soc/apple/aura-hibernate.c'
+CORE_HIB = 'kernel/power/hibernate.c'
 
 ARM64_NAMES = (
     'arm64_hibernate_layout_mix',
@@ -32,6 +37,12 @@ AURA_NAMES = (
     'aura_hibernate_layout',
     'aura_fdt_read_cells',
     'aura_fdt_dma_ranges_identity',
+    'aura_hibernate_blocked',
+    'aura_hibernate_block_init',
+)
+CORE_NAMES = (
+    'hibernation_set_platform_check',
+    'hibernation_platform_blocked',
 )
 
 MUTATIONS = {
@@ -77,12 +88,24 @@ MUTATIONS = {
         'if (child != paddr)\n\t\t\t\treturn false;',
         'if (child != paddr || true)\n\t\t\t\treturn false;',
     ),
+    'layout-not-required': (
+        '(!aura_layout_fixed || (aura_sep_handoff && !aura_boot_dt))',
+        '(aura_sep_handoff && !aura_boot_dt)',
+    ),
+    'sep-handoff-ignored': (
+        '(!aura_layout_fixed || (aura_sep_handoff && !aura_boot_dt))',
+        '!aura_layout_fixed',
+    ),
+    'blocks-other-machines': (
+        'if (!of_machine_is_compatible("apple,arm-platform"))\n\t\treturn 0;',
+        '',
+    ),
 }
 
 
 def function(text, name):
     match = re.search(
-        r'^(?:static )?(?:bool|u64|int|void) ' + re.escape(name) + r'\(',
+        r'^(?:static )?(?:bool|u64|int|void) (?:__init )?' + re.escape(name) + r'\(',
         text, re.M)
     if not match:
         raise SystemExit(f'{name} not found')
@@ -114,6 +137,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint64_t phys_addr_t;
 
+#define __init
+#define WARN_ON_ONCE(c) (c)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define PAGE_SHIFT 14
 #define PAGE_SIZE (1ULL << PAGE_SHIFT)
@@ -185,6 +210,7 @@ static struct device_node chosen_node = { .is_chosen = true };
 static bool chosen_present;
 static bool chosen_have_layout, chosen_have_dt, chosen_have_win, chosen_have_mbox;
 static u64 chosen_layout[2], chosen_dt, chosen_win[2], chosen_mbox;
+static bool mock_apple;
 static u8 chosen_layout_be[16], chosen_dt_be[8], chosen_win_be[16];
 
 /* The session node: the buffer addresses, and what differs on every boot. */
@@ -371,6 +397,16 @@ static const void *fdt_getprop(const void *fdt, int off, const char *name, int *
 }
 
 u64 arm64_hibernate_layout_mix(u64 h, const void *p, size_t len);
+
+static bool aura_layout_fixed, aura_sep_handoff;
+static phys_addr_t aura_boot_dt;
+static bool (*hibernation_platform_blocked_fn)(void);
+static const char *hibernation_platform_blocked_reason;
+
+static bool of_machine_is_compatible(const char *compat)
+{
+	return mock_apple && !strcmp(compat, "apple,arm-platform");
+}
 '''
 
 MAIN = r'''
@@ -521,6 +557,18 @@ static void setup_t6040_boot(int64_t delta, bool shift_exec_win)
 	add_mem(end, 0x10bd0000000ULL, MEMBLOCK_NONE);
 
 	add_nosave(sep_fw, sep_fw + 0x5ac000ULL);
+}
+
+static void check_block(bool apple, bool sep_handoff)
+{
+	mock_apple = apple;
+	sep_present = sep_handoff;
+	aura_layout_fixed = false;
+	aura_sep_handoff = false;
+	aura_boot_dt = 0;
+	hibernation_platform_blocked_fn = NULL;
+	hibernation_platform_blocked_reason = NULL;
+	CHECK(aura_hibernate_block_init() == 0);
 }
 
 int main(void)
@@ -683,6 +731,28 @@ int main(void)
 		CHECK(!aura_fdt_dma_ranges_identity(&m, 2, 0x800924000ULL, 0x14000ULL));
 	}
 
+	/* Another machine gets no check and stays allowed. */
+	check_block(false, false);
+	CHECK(!hibernation_platform_blocked_fn && !hibernation_platform_blocked());
+
+	/* A Mac is refused from the early initcall on, until the layout is set up. */
+	check_block(true, false);
+	CHECK(hibernation_platform_blocked());
+	CHECK(!strcmp(hibernation_platform_blocked_reason,
+		      "coprocessor firmware state is not restored from an image"));
+	aura_layout_fixed = true;
+	CHECK(!hibernation_platform_blocked());
+
+	/* A handed-over SEP session also needs this boot's device tree, which describes it. */
+	check_block(true, true);
+	CHECK(hibernation_platform_blocked());
+	CHECK(!strcmp(hibernation_platform_blocked_reason,
+		      "the SEP session of the resuming boot cannot be found from an image"));
+	aura_layout_fixed = true;
+	CHECK(hibernation_platform_blocked());
+	aura_boot_dt = 0x10000000000ULL;
+	CHECK(!hibernation_platform_blocked());
+
 	puts("PASS hibernate layout: KASLR-invariant inside fixed layout, fail-closed outside");
 	return 0;
 }
@@ -698,7 +768,13 @@ def main():
 
     arm64_text = (ROOT / ARM64_HIB).read_text()
     aura_text = (ROOT / AURA_HIB).read_text()
-    body = (''.join(function(arm64_text, n) for n in ARM64_NAMES[:2]) +
+    core_text = (ROOT / CORE_HIB).read_text()
+    if not re.search(r'^early_initcall\(aura_hibernate_block_init\);$', aura_text, re.M):
+        raise SystemExit('aura_hibernate_block_init() must be an early_initcall')
+    if 'apple,' in core_text:
+        raise SystemExit(f'{CORE_HIB} must not check for Apple machines')
+    body = (''.join(function(core_text, n) for n in CORE_NAMES) +
+            ''.join(function(arm64_text, n) for n in ARM64_NAMES[:2]) +
             ''.join(function(aura_text, n) for n in AURA_NAMES) +
             function(arm64_text, ARM64_NAMES[2]))
 

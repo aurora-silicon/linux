@@ -665,6 +665,31 @@ static bool __init aura_reservation_is_ram(const struct device_node *np, phys_ad
 		memblock_is_map_memory(PAGE_ALIGN(start));
 }
 
+/*
+ * Refuses images from before user space can run. aura_hibernate_init() lifts the refusal later in
+ * the boot, once it has found a fixed layout and listed the ranges to keep out of the image.
+ */
+static int __init aura_hibernate_block_init(void)
+{
+	struct device_node *handoff;
+
+	if (!of_machine_is_compatible("apple,arm-platform"))
+		return 0;
+
+	/*
+	 * A restored image goes on with the SEP session of the boot that resumed it, which it
+	 * finds in that boot's device tree (aura_boot_dt). Without it, images stay refused.
+	 */
+	handoff = of_find_node_by_path(AURA_SEP_HANDOFF);
+	aura_sep_handoff = !!handoff;
+	of_node_put(handoff);
+	hibernation_set_platform_check(aura_hibernate_blocked, aura_sep_handoff ?
+			"the SEP session of the resuming boot cannot be found from an image" :
+			"coprocessor firmware state is not restored from an image");
+	return 0;
+}
+early_initcall(aura_hibernate_block_init);
+
 static void __init aura_hibernate_layout_init(void)
 {
 	unsigned long kstart = PFN_DOWN(__pa_symbol(_text)), kend = PFN_UP(__pa_symbol(_end));
@@ -754,21 +779,12 @@ static void __init aura_hibernate_layout_init(void)
 
 static int __init aura_hibernate_init(void)
 {
-	struct device_node *np;
-
 	if (!of_machine_is_compatible("apple,arm-platform"))
 		return 0;
 
 	aura_reprobe_wq = alloc_ordered_workqueue("aura_hib_reprobe", WQ_FREEZABLE);
 
-	np = of_find_node_by_path(AURA_SEP_HANDOFF);
-	aura_sep_handoff = !!np;
-	of_node_put(np);
 	aura_hibernate_layout_init();
-	hibernation_set_platform_check(aura_hibernate_blocked,
-				       aura_layout_fixed && aura_sep_handoff ?
-			"the SEP session of the resuming boot cannot be found from an image" :
-			"coprocessor firmware state is not restored from an image");
 	arm64_hibernate_set_platform(&aura_hibernate_platform);
 	return 0;
 }

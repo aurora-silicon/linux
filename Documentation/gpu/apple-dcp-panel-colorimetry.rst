@@ -111,6 +111,23 @@ No three-distro runtime parity or post-patch profile selection is established
 by the host selftests. Preserve an existing calibrated profile until native
 EDID and the effective compositor colour mode have been checked.
 
+Half-float scanout with PQ output
+---------------------------------
+
+When the internal connector advertises the immutable DRM property
+``FP16_LINEAR_IN_PQ`` with value 1, an ``ABGR16161616F`` scanout for
+BT.2020 RGB with ST 2084 metadata takes linear-light samples relative to
+``PQ_REFERENCE_LUMINANCE``. A sample of 1.0 represents reference white.
+Samples above 1.0 represent highlights. The connector retains PQ metadata
+and the compositor must preserve values above white during composition.
+Integer RGB scanout still takes PQ code values. A missing property or
+another output transfer function leaves the existing convention in use.
+
+The driver applies the reciprocal of the current gain to PQ surfaces.
+Compositors should not divide their pixel values by that gain again.
+The optional ``fp16_headroom_milli`` attribute reports the requested
+ratio for tone mapping, independently of the format convention.
+
 Read-only verification
 ----------------------
 

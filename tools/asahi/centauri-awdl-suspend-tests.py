@@ -67,7 +67,7 @@ struct centauri_wifi {
 	bool host_sleep_sent, transport_sleep_sent;
 	struct centauri_alpha a;
 	struct net_device *netdev;
-	int scan_work, connect_work, link_work;
+	int scan_work, connect_work, link_work, ps_work, ps_burst_requested;
 	struct centauri_awdl *awdl;
 };
 
@@ -83,6 +83,7 @@ static struct centauri_wifi wifi;
 static struct centauri control = { .wifi = &wifi, .pdev = &pdev };
 static unsigned int awdl_suspends, awdl_resumes, host_power_calls, resumes;
 static unsigned int scan_cancels, recoveries, radio_wakes;
+static unsigned int ps_cancels, ps_restarts;
 static int host_power_ret, resume_ret;
 static bool deep = true, busy_while_awdl_stops, scan_sticks;
 /* Alpha's stage registers at BAR + 8 and + 0xc: 2 is the running stage. */
@@ -95,7 +96,13 @@ static void mutex_lock(int *lock) { assert(!*lock); *lock = 1; }
 static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
 static void netif_tx_disable(struct net_device *n) { (void)n; }
 static void cancel_work_sync(int *w) { (void)w; assert(!wifi.lock); }
-static void cancel_delayed_work_sync(int *w) { (void)w; assert(!wifi.lock); }
+static void cancel_delayed_work_sync(int *w)
+{
+	assert(!wifi.lock);
+	if (w == &wifi.ps_work)
+		ps_cancels++;
+}
+static void atomic_set(int *v, int value) { *v = value; }
 static void dev_err(struct device *d, const char *fmt, ...) { (void)d; (void)fmt; }
 
 #define APPLE_SLEEP_RADIO_WAKE_WIFI 1
@@ -136,6 +143,13 @@ static void centauri_awdl_resume(struct centauri_awdl *a)
 	awdl_resumes++;
 }
 
+/* Puts ps_work back; AWDL is up again by then. */
+static void ps_restart(struct centauri_wifi *w)
+{
+	assert(w == &wifi && !wifi.lock && ps_cancels == 1 && awdl_resumes == 1);
+	ps_restarts++;
+}
+
 static int alpha_host_power(struct centauri_wifi *w, bool asleep, bool *posted)
 {
 	assert(w->lock && asleep && posted);
@@ -170,6 +184,7 @@ static void reset(void)
 				       .a.bar = (unsigned char *)bar_words };
 	awdl_suspends = awdl_resumes = host_power_calls = resumes = 0;
 	scan_cancels = recoveries = radio_wakes = 0;
+	ps_cancels = ps_restarts = 0;
 	host_power_ret = resume_ret = 0;
 	deep = true;
 	busy_while_awdl_stops = scan_sticks = false;
@@ -229,6 +244,8 @@ int main(void)
 	assert(wifi.transport_paused && wifi.host_sleep_sent && wifi.transport_sleep_sent);
 	/* Without WoWLAN, Wi-Fi is not registered as a wake source. */
 	assert(radio_wakes == 0 && !wifi.lock);
+	/* The power save work is stopped for the sleep, and stays so. */
+	assert(ps_cancels == 1 && ps_restarts == 0);
 
 	/* Busy by the time AWDL has stopped: refused, and AWDL comes back. */
 	reset();
@@ -236,12 +253,15 @@ int main(void)
 	assert(centauri_wifi_suspend(&control) == -EBUSY);
 	assert(awdl_suspends == 1 && awdl_resumes == 1 && host_power_calls == 0);
 	assert(!wifi.transport_paused);
+	/* Refused before the power save work was stopped. */
+	assert(ps_cancels == 0 && ps_restarts == 0);
 
 	/* The firmware refuses the sleep: the transport and AWDL come back. */
 	reset();
 	host_power_ret = -EIO;
 	assert(centauri_wifi_suspend(&control) == -EIO);
 	assert(awdl_suspends == 1 && awdl_resumes == 1 && resumes == 1);
+	assert(ps_cancels == 1 && ps_restarts == 1);
 	assert(!wifi.transport_paused && !wifi.lock && !wifi.pm_failed && recoveries == 0);
 
 	/* The unwind fails too: AWDL still comes back, later sleeps refuse, recovery asked. */
@@ -275,6 +295,9 @@ MUTATIONS = {
         "centauri_wifi_suspend(&control) == -EBUSY"),
     'no-restart-on-failure': (
         "\tif (ret)\n\t\tcentauri_awdl_resume(wifi->awdl);\n", "", "awdl_resumes == 1"),
+    'no-ps-restart-on-failure': (
+        "\tif (ret)\n\t\tps_restart(wifi);\n", "\tif (false)\n\t\tps_restart(wifi);\n",
+        "ps_restarts == 1"),
     'ignore-disconnect-pending': (
         "wifi->disconnect_pending || ", "", "centauri_wifi_suspend(&control) == -EBUSY"),
 }

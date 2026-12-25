@@ -570,6 +570,19 @@ pub(crate) fn sksm_clpc_schedule(
     }
 }
 
+/// Steady-state deadline for the lockless SKSM/Tier-3 CLPC busy-share publish fast path.
+///
+/// Returns `0` (slow path required) unless `ClpcBusyShare::steady_until()` is active and
+/// the periodic service timer is armed so window close is guaranteed to run.
+#[inline]
+pub(crate) fn sksm_clpc_steady_until(steady: Option<u64>, armed: bool) -> u64 {
+    if armed {
+        steady.unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// Per-window Classic GPU busy-share tracker (0..=1000 permille) driving CLPC's
 /// GPU memory/fabric ladder on publication, periodic service, drain, and fail-stop.
 pub(crate) struct ClpcBusyShare {
@@ -822,18 +835,21 @@ impl ClpcBusyShare {
 
 /// Full firmware performance effort (16.16 fixed point, 1.0).
 pub(crate) const FULL_EFFORT: u32 = 0x10000;
-/// Hold window after the last host waiter before M5 effort drops back to 0 (16 ms).
-pub(crate) const EFFORT_IDLE_HOLD_NS: u64 = 16_000_000;
+/// Hold window after the last host waiter before M5 effort drops back to 0 (40 ms).
+///
+/// Spans 25–60+ FPS frame intervals so once-per-frame fence waits do not drop effort
+/// mid-frame, while still decaying below `AURORA_CLPC_IDLE_MS` (50 ms) when idle.
+pub(crate) const EFFORT_IDLE_HOLD_NS: u64 = 40_000_000;
 
 /// Demand-based M5 firmware performance effort tracker.
 ///
 /// Light paced work (such as desktop compositing without a blocked host waiter or sustained
-/// GPU-bound streak) publishes effort `0`, letting the M5 firmware keep the GPU at its base
+/// GPU workload) publishes effort `0`, letting the M5 firmware keep the GPU at its base
 /// operating point instead of pinning maximum clocks between frames. Any host waiter on an
 /// exported submission fence (`waited`), any host waiter on a pure-compute submission
-/// (`compute_waited`), or sustained GPU-bound execution (`bound`, from [`crate::fw::FeedDetector`])
-/// lifts effort to [`FULL_EFFORT`], held for [`EFFORT_IDLE_HOLD_NS`] after the last waiter across
-/// submit-and-wait loop turnarounds.
+/// (`compute_waited`), or sustained GPU execution (`bound`, via
+/// [`crate::fw::FeedDetector::sustained`]) lifts effort to [`FULL_EFFORT`], held for
+/// [`EFFORT_IDLE_HOLD_NS`] after the last waiter across submit-and-wait loop turnarounds.
 pub(crate) struct M5Effort {
     waited: bool,
     seen_waits: u64,

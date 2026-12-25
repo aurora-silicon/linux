@@ -4091,13 +4091,14 @@ impl M5ThermalState {
             self.was_clamped = false;
             self.active = false;
             self.prev_temp_mc = None;
+            // Without a passive trip there is no temperature to regulate, but the low-power
+            // profile's cap still applies while the GPU is busy.
+            let cap_mw = if idle { 0 } else { cap_mw };
+            if self.max_mw != 0 || cap_mw != 0 {
+                self.note_live_budget(live_budget_mw, fallback_max_mw);
+            }
             let pub_budget = if self.max_mw != 0 {
-                if live_budget_mw != self.budget_mw { self.unpublished = true; }
-                (self.budget_mw != self.max_mw || self.unpublished).then(|| {
-                    self.budget_mw = self.max_mw;
-                    self.unpublished = false;
-                    self.max_mw
-                })
+                self.set_budget(i64::from(self.max_mw), cap_mw)
             } else { None };
             let fan_req = self.fans_active.then_some(M5FanRequest { permille: 0, immediate: true });
             return (pub_budget, fan_req);
@@ -4107,15 +4108,7 @@ impl M5ThermalState {
             self.active = false;
         }
         self.last_profile = profile;
-        if self.max_mw == 0 {
-            let init_max = if i64::from(live_budget_mw) >= Self::FLOOR_MW {
-                live_budget_mw
-            } else if i64::from(fallback_max_mw) >= Self::FLOOR_MW { fallback_max_mw } else { 0 };
-            if init_max != 0 {
-                self.max_mw = init_max;
-                self.budget_mw = init_max;
-            }
-        } else if live_budget_mw != self.budget_mw { self.unpublished = true; }
+        self.note_live_budget(live_budget_mw, fallback_max_mw);
         let dt_ms = if self.last_step_ns == 0 {
             1000
         } else { (now_ns.saturating_sub(self.last_step_ns) / 1_000_000).clamp(100, 5000) as i64 };
@@ -4197,17 +4190,35 @@ impl M5ThermalState {
                 } else { maximum }
             }
         };
+        (self.set_budget(desired, cap_mw), fan_req)
+    }
+
+    /// Latch the calibrated maximum, or note that the live word is not what was last published.
+    fn note_live_budget(&mut self, live_budget_mw: u32, fallback_max_mw: u32) {
+        if self.max_mw == 0 {
+            let init_max = if i64::from(live_budget_mw) >= Self::FLOOR_MW {
+                live_budget_mw
+            } else if i64::from(fallback_max_mw) >= Self::FLOOR_MW { fallback_max_mw } else { 0 };
+            if init_max != 0 {
+                self.max_mw = init_max;
+                self.budget_mw = init_max;
+            }
+        } else if live_budget_mw != self.budget_mw { self.unpublished = true; }
+    }
+
+    /// The budget to publish for `desired_mw` under CLPC's cap (0: none), if it has to change.
+    fn set_budget(&mut self, desired_mw: i64, cap_mw: u32) -> Option<u32> {
+        let maximum = i64::from(self.max_mw);
         let cap = if cap_mw != 0 { i64::from(cap_mw).max(Self::STEP_MW) } else { maximum };
-        let capped = desired.min(cap);
+        let capped = desired_mw.min(cap);
         let target_mw = if capped >= maximum {
             maximum as u32
         } else { (capped - capped % Self::STEP_MW) as u32 };
-        let pub_budget = (target_mw != self.budget_mw || self.unpublished).then(|| {
+        (target_mw != self.budget_mw || self.unpublished).then(|| {
             self.budget_mw = target_mw;
             self.unpublished = false;
             target_mw
-        });
-        (pub_budget, fan_req)
+        })
     }
 }
 
@@ -4408,6 +4419,14 @@ impl FeedDetector {
     #[inline]
     pub(crate) fn bound(&self, now_ns: u64) -> bool {
         !self.stopping.load(Ordering::Acquire) && now_ns < self.bound_until.load(Ordering::Acquire)
+    }
+
+    /// True while a sustained GPU workload is active, whether GPU-bound (`bound`) or
+    /// refill/turnaround-exposed (`wanted`). Paced desktop compositing and short bursts
+    /// leave both false.
+    #[inline]
+    pub(crate) fn sustained(&self, now_ns: u64) -> bool {
+        self.bound(now_ns) || self.wanted(now_ns)
     }
 
     #[inline]
@@ -7408,6 +7427,7 @@ impl Firmware {
         if mask == 0 {
             return Ok(());
         }
+        self.sksm_clpc_busy_publish();
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         let res = rt.ring_doorbells(mask);
         shim::hrtimer_arm(
@@ -9764,7 +9784,8 @@ impl Firmware {
             return;
         }
         let now_ns = crate::fence::now_ns();
-        if self.m5_thermal_active.swap(false, Ordering::AcqRel) {
+        // A long job must not look idle only because nothing was submitted since.
+        if self.m5_thermal_active.swap(false, Ordering::AcqRel) || self.any_work_in_flight() {
             self.m5_thermal_last_activity_ns.store(now_ns, Ordering::Relaxed);
         }
         let last = self.m5_thermal_last_activity_ns.load(Ordering::Relaxed);
@@ -9797,8 +9818,8 @@ impl Firmware {
         let clpc = self.clpc_ctx.lock().clone();
         let (cap_mw, profile) = if let Some(ref clpc) = clpc {
             shim::clpc_set_power_mw(clpc.raw(), if idle { 0 } else { power_mw });
-            let cap = if target_mc.is_some() { shim::clpc_power_cap(clpc.raw()) } else { 0 };
-            (cap, M5PowerProfile::from_raw(shim::clpc_profile(clpc.raw())))
+            let profile = M5PowerProfile::from_raw(shim::clpc_profile(clpc.raw()));
+            (shim::clpc_power_cap(clpc.raw()), profile)
         } else {
             (0, M5PowerProfile::Balanced)
         };
@@ -10970,6 +10991,13 @@ impl Firmware {
 
     fn sksm_clpc_busy_publish(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
+        /* Pair with `sksm_clpc_busy_drained()`: order the caller's slot activation before
+         * testing `classic_power_steady` so a concurrent drain cannot mark CLPC busy-share
+         * idle while this doorbell takes the steady fast path. */
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.power_now() < self.classic_power_steady.load(Ordering::Acquire) {
+            return;
+        }
         let action = {
             let mut p = self.classic_power.lock();
             let now = self.power_now();
@@ -10978,6 +11006,11 @@ impl Firmware {
             let action = p.clpc_busy.on_publish(now);
             let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), true);
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, false);
+            let steady = power::sksm_clpc_steady_until(
+                p.clpc_busy.steady_until(),
+                p.sksm_clpc_deadline_ns.is_some(),
+            );
+            self.classic_power_steady.store(steady, Ordering::Release);
             action
         };
         self.apply_classic_clpc_busy(action);
@@ -10987,6 +11020,11 @@ impl Firmware {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         let action = {
             let mut p = self.classic_power.lock();
+            /* Dekker pair with `sksm_clpc_busy_publish()`: clear `classic_power_steady`
+             * before re-checking `any_work_in_flight()` so a concurrent doorbell cannot
+             * both take the steady fast path and be overwritten as idle here. */
+            self.classic_power_steady.store(0, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
             if self.any_work_in_flight() { return; }
             let now = self.power_now();
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
@@ -11003,6 +11041,12 @@ impl Firmware {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         let (active, action) = {
             let mut p = self.classic_power.lock();
+            /* Dekker pair with `sksm_clpc_busy_publish()`: clear `classic_power_steady`
+             * before sampling `any_work_in_flight()` so an early service tick cannot
+             * observe `active == false` while a concurrent doorbell skips the lock via
+             * the steady fast path. */
+            self.classic_power_steady.store(0, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
             let now = self.power_now();
             let active = self.is_healthy() && self.any_work_in_flight();
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
@@ -11010,6 +11054,11 @@ impl Firmware {
             let action = p.clpc_busy.on_service(now, active);
             let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), active);
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, true);
+            let steady = power::sksm_clpc_steady_until(
+                p.clpc_busy.steady_until(),
+                active && p.sksm_clpc_deadline_ns.is_some(),
+            );
+            self.classic_power_steady.store(steady, Ordering::Release);
             (active, action)
         };
         if active {
@@ -11026,6 +11075,7 @@ impl Firmware {
             let _ = self.feed.take_clpc_exec();
             p.clpc_busy.clear_active();
             p.sksm_clpc_deadline_ns = None;
+            self.classic_power_steady.store(0, Ordering::Release);
         }
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
     }
@@ -11035,7 +11085,7 @@ impl Firmware {
             return (power::FULL_EFFORT, 0);
         }
         let now = crate::fence::now_ns();
-        let bound = self.feed.bound(now);
+        let bound = self.feed.sustained(now);
         let waiters = shim::out_waiters();
         let compute_waiters = shim::out_compute_waiters();
         let mut st = self.m5_effort.lock();
@@ -11067,7 +11117,6 @@ impl Firmware {
 
     #[inline]
     pub(crate) fn poke_clpc(&self) {
-        self.sksm_clpc_busy_publish();
         if self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;

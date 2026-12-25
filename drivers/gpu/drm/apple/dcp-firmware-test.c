@@ -2237,6 +2237,95 @@ static void dcp_firmware_t6034_ext_admission(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_ext_firmware_admitted(&node));
 }
 
+static int dcp_test_idle_phy_on_ret;
+
+static int dcp_test_idle_phy_power_on(struct phy *phy)
+{
+	return dcp_test_idle_phy_on_ret;
+}
+
+static const struct phy_ops dcp_test_idle_phy_ops = {
+	.power_on = dcp_test_idle_phy_power_on,
+};
+
+static void dcp_test_idle_phy_destroy(void *data)
+{
+	phy_destroy(data);
+}
+
+/*
+ * Idle-off, idle-wake and unbind keep the fixed PHY's init and power counts
+ * paired, also after a wake that failed.
+ */
+static void dcp_ext_idle_fixed_phy_balance(struct kunit *test)
+{
+	struct dcp_test_legacy_wake_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct device *dev = kunit_device_register(test, "dcp-idle-phy-test");
+	struct dcp_desktop_phy_hold hold;
+	struct apple_dcp *dcp;
+	struct phy *phy;
+
+	if (!IS_ENABLED(CONFIG_GENERIC_PHY))
+		kunit_skip(test, "needs CONFIG_GENERIC_PHY");
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	phy = phy_create(dev, NULL, &dcp_test_idle_phy_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, phy);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_test_idle_phy_destroy, phy), 0);
+
+	dcp_test_legacy_wake_cur = ctx;
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_test_legacy_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_test_legacy_put_darts);
+	dcp = &ctx->dcp;
+	dcp->fixed_phy = phy;
+	dcp->fixed_phy_idle_pm = true;
+	hold.dcp = dcp;
+	hold.phy = phy;
+
+	/* As probe leaves it. */
+	dcp_test_idle_phy_on_ret = 0;
+	KUNIT_ASSERT_EQ(test, phy_init(phy), 0);
+	KUNIT_ASSERT_EQ(test, phy_power_on(phy), 0);
+
+	/* Unbind while idle-off: nothing is left held, nothing is dropped twice. */
+	dcp_ext_idle_phy_off(dcp);
+	dcp_ext_idle_phy_off(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->fixed_phy_off);
+	dcp_desktop_phy_off(&hold);
+	KUNIT_EXPECT_EQ(test, phy->init_count, 0);
+	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
+
+	/* A PHY that does not power on stays off and exited. */
+	dcp_test_idle_phy_on_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_phy_on(dcp), -EIO);
+	KUNIT_EXPECT_TRUE(test, dcp->fixed_phy_off);
+	KUNIT_EXPECT_EQ(test, phy->init_count, 0);
+	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
+	dcp_test_idle_phy_on_ret = 0;
+
+	/* The firmware wake fails (no sleep state here) with the firmware down. */
+	dcp->ext_idle_v27 = true;
+	scoped_guard(mutex, &dcp->ext_idle_lock)
+		KUNIT_EXPECT_NE(test, dcp_ext_idle_wake_locked(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->fixed_phy_off);
+	KUNIT_EXPECT_EQ(test, phy->init_count, 0);
+	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
+
+	/* It fails with the firmware possibly running: the PHY stays on. */
+	dcp->s2r_fw_down = false;
+	scoped_guard(mutex, &dcp->ext_idle_lock)
+		KUNIT_EXPECT_NE(test, dcp_ext_idle_wake_locked(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->fixed_phy_off);
+	KUNIT_EXPECT_EQ(test, phy->init_count, 1);
+	KUNIT_EXPECT_EQ(test, phy->power_count, 1);
+
+	/* Unbind while on releases both. */
+	dcp_desktop_phy_off(&hold);
+	KUNIT_EXPECT_EQ(test, phy->init_count, 0);
+	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
@@ -2262,6 +2351,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_failed_suspend),
 	KUNIT_CASE(dcp_ext_idle_legacy_wake_failures),
 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
+	KUNIT_CASE(dcp_ext_idle_fixed_phy_balance),
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),

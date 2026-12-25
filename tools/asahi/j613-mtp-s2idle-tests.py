@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Actual system PM callbacks, synthetic register/PM boundaries; no device access."""
 from pathlib import Path
-import subprocess,tempfile
+import subprocess,sys,tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
 R=Path(__file__).resolve().parents[2]
 def fn(s,n):
  normalized=s.replace('static int __maybe_unused ', 'static int ').replace('static __maybe_unused int ', 'static int ');a=normalized.index('static int '+n+'(');b=normalized.index('\n}',a)+2;return normalized[a:b]
-s=(R/'drivers/iommu/apple-dart.c').read_text();h=(R/'drivers/soc/apple/rtkit-helper.c').read_text()
+s=dart_source();h=(R/'drivers/soc/apple/rtkit-helper.c').read_text()
 assert 'if (dart->live_mtp)\n\t\treturn -EBUSY;' in s
 pre=r'''
 #include <assert.h>
