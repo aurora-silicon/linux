@@ -2218,10 +2218,12 @@ static void dwc3_apple_tunnel_work(struct work_struct *work)
 		dev_err(appledwc->dev, "USB host not stopped after the router's sleep: %d\n", ret);
 		return;
 	}
-	if (appledwc->sleep_tunnel_role == USB_ROLE_HOST)
-		dwc3_apple_start_after_sleep(appledwc, DWC3_APPLE_HOST);
-	dev_info(appledwc->dev, "USB host started again after the router's sleep (%d, role %d)\n",
-		 appledwc->sleep_tunnel_result, appledwc->sleep_tunnel_role);
+	if (appledwc->sleep_tunnel_role != USB_ROLE_NONE) {
+		enum dwc3_apple_state state;
+
+		state = dwc3_apple_state_for_role(appledwc->sleep_tunnel_role);
+		dwc3_apple_start_after_sleep(appledwc, state);
+	}
 }
 
 /* Called only by finish work, after the normal device/supplier resume ordering. */
