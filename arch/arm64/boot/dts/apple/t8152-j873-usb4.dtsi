@@ -455,7 +455,13 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1610 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&cio_psd86>;
-			apple,dma-range = <0x100 0x80000000 0x0 0x7ff00000>;
+			/*
+			 * Keep the 3-level DMA window below 4 GiB (above the
+			 * 32-bit PCIe MMIO ranges and below the 0xfffff000 MSI
+			 * doorbell) so 32-bit-only tunneled endpoints can
+			 * allocate DMA buffers.
+			 */
+			apple,dma-range = <0x0 0x80000000 0x0 0x7ff00000>;
 		};
 
 		usb4_0_pcie: pcie@1c50000000 {
@@ -531,7 +537,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1681 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&cio_psd87>;
-			apple,dma-range = <0x100 0x80000000 0x0 0x7ff00000>;
+			apple,dma-range = <0x0 0x80000000 0x0 0x7ff00000>;
 		};
 
 		usb4_1_pcie: pcie@1c60000000 {
@@ -607,7 +613,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1823 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&cio_psd89>;
-			apple,dma-range = <0x100 0x80000000 0x0 0x7ff00000>;
+			apple,dma-range = <0x0 0x80000000 0x0 0x7ff00000>;
 		};
 
 		usb4_3_pcie: pcie@1c80000000 {
