@@ -1138,6 +1138,7 @@ impl DelayedWork {{
 {pmgr_hooks}
 
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
 {clpc_ceiling_fn}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
