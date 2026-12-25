@@ -1811,6 +1811,13 @@ static int t6050_usb_sleep_result(struct t6050_dp *dp)
 	return APPLE_ATCPHY_SLEEP_RESET;
 }
 
+/* TEST (J714s): the only machine a native USB3 host has been kept on through a deep sleep. */
+static bool t6050_usb_sleep_supported(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t6050_usb_sleep_supported);
+	return of_machine_is_compatible("apple,j714s");
+}
+
 int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep step)
 {
 	struct t6050_dp *dp = t6050_dp_from_dev(dev);
@@ -1818,15 +1825,19 @@ int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep ste
 	if (!dp || !dp->combo)
 		return -EOPNOTSUPP;
 	switch (step) {
+	case APPLE_T6050_USB_SLEEP_SUPPORTED:
+		return t6050_usb_sleep_supported() ? 0 : -EOPNOTSUPP;
 	case APPLE_T6050_USB_SLEEP_PREPARE: {
+		if (!t6050_usb_sleep_supported())
+			return -EOPNOTSUPP;
 		guard(mutex)(&dp->lock);
 		if (dp->usb_sleep_down || dp->usb_sleep_reset_tried)
 			return -EBUSY;
 		dp->usb_sleep = false;
-		if (!of_machine_is_compatible("apple,j714s") || dp->s2idle_frozen ||
-		    dp->faulted || dp->combo_mode != COMBO_USB || !dp->usb_prepared ||
-		    dp->enabled || dp->cio_prepared || !dp->controller_active ||
-		    dp->pipe_tunnel || dp->cio_sleep || dp->cio_usb_kept ||
+		if (dp->s2idle_frozen || dp->faulted || dp->combo_mode != COMBO_USB ||
+		    !dp->usb_prepared || dp->enabled || dp->cio_prepared ||
+		    !dp->controller_active || dp->pipe_tunnel || dp->cio_sleep ||
+		    dp->cio_usb_kept ||
 		    dp->orientation == TYPEC_ORIENTATION_NONE)
 			return -EBUSY;
 		dp->usb_sleep = true;
@@ -2118,8 +2129,49 @@ static void t6050_dp_hibernation_pm_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.start_fixed_calls, 1U);
 }
 
+static bool t6050_dp_test_usb_sleep_supported(void)
+{
+	return true;
+}
+
+/* An unsupported machine's prepare changes nothing; a refused one leaves nothing prepared. */
+static void t6050_dp_usb_sleep_prepare_test(struct kunit *test)
+{
+	struct t6050_dp *dp = t6050_dp_test_alloc(test, "apple-t6050-dp-phy", true, true);
+
+	dp->combo_mode = COMBO_USB;
+	dp->usb_prepared = true;
+	dp->controller_active = true;
+	dp->orientation = TYPEC_ORIENTATION_NORMAL;
+
+	dp->usb_sleep = true;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_SUPPORTED),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_PREPARE),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_TRUE(test, dp->usb_sleep);
+	dp->usb_sleep = false;
+
+	kunit_activate_static_stub(test, t6050_usb_sleep_supported,
+				   t6050_dp_test_usb_sleep_supported);
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_SUPPORTED),
+			0);
+	KUNIT_EXPECT_FALSE(test, dp->usb_sleep);
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_PREPARE), 0);
+	KUNIT_EXPECT_TRUE(test, dp->usb_sleep);
+
+	/* The cable went away before a second prepare. */
+	dp->orientation = TYPEC_ORIENTATION_NONE;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_PREPARE),
+			-EBUSY);
+	KUNIT_EXPECT_FALSE(test, dp->usb_sleep);
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_FINISH), 0);
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_FINISH), 0);
+}
+
 static struct kunit_case t6050_dp_pm_test_cases[] = {
 	KUNIT_CASE(t6050_dp_hibernation_pm_test),
+	KUNIT_CASE(t6050_dp_usb_sleep_prepare_test),
 	{}
 };
 

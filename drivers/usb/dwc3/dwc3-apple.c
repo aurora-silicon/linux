@@ -8,6 +8,7 @@
  *  - dwc3-of-simple.c Copyright (c) 2015 Texas Instruments Incorporated - https://www.ti.com
  */
 
+#include <kunit/static_stub.h>
 #include <linux/blkdev.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -653,6 +654,7 @@ static int dwc3_apple_t6050_sleep(struct dwc3_apple *appledwc, enum apple_t6050_
 	int (*fn)(struct device *dev, enum apple_t6050_usb_sleep step);
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_apple_t6050_sleep, appledwc, step);
 	if (!appledwc->usb3_phy || !appledwc->usb3_phy->dev.parent)
 		return -ENODEV;
 	fn = symbol_get(apple_t6050_phy_usb_sleep);
@@ -670,15 +672,22 @@ static int dwc3_apple_t6050_sleep(struct dwc3_apple *appledwc, enum apple_t6050_
  * freezer, so no USB device goes away under a mounted file system, and no driver's teardown
  * runs inside the PM notifier chain. Called without the glue lock, as the T6040 prepare is.
  */
-static bool dwc3_apple_t6050_can_keep(struct dwc3_apple *appledwc)
+static bool dwc3_apple_t6050_wants_keep(struct dwc3_apple *appledwc)
 {
 	return READ_ONCE(t6050_sleep_keep) && !appledwc->fixed_hub && appledwc->role_sw &&
-	       appledwc->hw->ss_port && of_machine_is_compatible("apple,j714s");
+	       appledwc->hw->ss_port;
+}
+
+/* Whether the PHY supports it at all: what its lanes run now is only checked by the prepare. */
+static bool dwc3_apple_t6050_can_keep(struct dwc3_apple *appledwc)
+{
+	return dwc3_apple_t6050_wants_keep(appledwc) &&
+	       !dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_SUPPORTED);
 }
 
 static bool dwc3_apple_t6050_prepare(struct dwc3_apple *appledwc)
 {
-	return dwc3_apple_t6050_can_keep(appledwc) &&
+	return dwc3_apple_t6050_wants_keep(appledwc) &&
 	       !dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_PREPARE);
 }
 
@@ -3397,6 +3406,17 @@ static void dwc3_apple_disk_test_remove(void *data)
 	put_disk(disk);
 }
 
+static int dwc3_apple_disk_test_t6050_sleep(struct dwc3_apple *appledwc,
+					    enum apple_t6050_usb_sleep step)
+{
+	return step == APPLE_T6050_USB_SLEEP_SUPPORTED ? 0 : -EINVAL;
+}
+
+static void dwc3_apple_disk_test_keep_reset(void *data)
+{
+	WRITE_ONCE(t6050_sleep_keep, false);
+}
+
 /* A disk below the port turns a deep sleep into a light one only while something uses it. */
 static void dwc3_apple_disk_in_use_veto_test(struct kunit *test)
 {
@@ -3429,6 +3449,20 @@ static void dwc3_apple_disk_in_use_veto_test(struct kunit *test)
 	file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
 	KUNIT_EXPECT_TRUE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+
+	/* Asked to keep a T6050 host: only a PHY that can do it lifts the veto. */
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dwc3_apple_disk_test_keep_reset,
+							NULL), 0);
+	WRITE_ONCE(t6050_sleep_keep, true);
+	appledwc->hw = &dwc3_apple_t6050_hw;
+	appledwc->role_sw = (struct usb_role_switch *)appledwc;
+	KUNIT_EXPECT_TRUE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+	kunit_activate_static_stub(test, dwc3_apple_t6050_sleep,
+				   dwc3_apple_disk_test_t6050_sleep);
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+	kunit_deactivate_static_stub(test, dwc3_apple_t6050_sleep);
+	WRITE_ONCE(t6050_sleep_keep, false);
+
 	/* Not a host any more: nothing of it to lose */
 	appledwc->state = DWC3_APPLE_NO_CABLE;
 	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
