@@ -236,6 +236,8 @@ int shmem_get_folio(struct inode *inode, pgoff_t index, loff_t write_end,
 		struct folio **foliop, enum sgp_type sgp);
 struct folio *shmem_read_folio_gfp(struct address_space *mapping,
 		pgoff_t index, gfp_t gfp);
+struct folio *shmem_read_folio_gfp_order(struct address_space *mapping,
+		pgoff_t index, gfp_t gfp, unsigned int compact_order);
 
 static inline struct folio *shmem_read_folio(struct address_space *mapping,
 		pgoff_t index)

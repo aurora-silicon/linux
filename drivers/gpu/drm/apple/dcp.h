@@ -23,6 +23,8 @@ struct apple_atomic_state {
 	struct drm_atomic_commit base;
 	/* Failed route transactions suppress both CRTC enables in this commit. */
 	u32 failed_routes;
+	/* Presents the standing frame at a new level (drm_crtc_set_brightness()) */
+	bool brightness_only;
 	/* Of its CRTCs whose flush has not taken them (dcp_reserve_scanout()) */
 	struct list_head reservations;
 };
@@ -49,17 +51,6 @@ struct apple_crtc {
 };
 
 #define to_apple_crtc(x) container_of(x, struct apple_crtc, base)
-
-/*
- * The pmgr-misc fabric hold (linux/soc/apple/pmgr-misc.h, 010-soc). Declared
- * here until that header is in this tree; apple_drv.c resolves both with
- * symbol_get() and behaves as their !CONFIG_APPLE_PMGR_MISC stubs without a
- * provider.
- */
-#ifndef __LINUX_SOC_APPLE_PMGR_MISC_H
-int apple_pmgr_fabric_hold(void);
-void apple_pmgr_fabric_release(void);
-#endif
 
 struct apple_encoder {
 	struct drm_encoder base;
@@ -90,6 +81,14 @@ bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz);
 bool dcp_peer_may_pair_v27(struct apple_dcp *dcp);
 u32 dcp_peer_split_width_v27(struct apple_dcp *dcp);
 void dcp_peer_limit_update_v27(struct drm_device *drm);
+#define DCP_PEER_RECALL_POLL_MS	1000
+bool dcp_peer_lent_v27(struct apple_dcp *dcp, bool *active);
+bool dcp_peer_recall_v27(struct apple_dcp *lent);
+bool dcp_peer_claim_v27(struct apple_dcp *dcp);
+void dcp_peer_claim_done_v27(struct apple_dcp *dcp);
+void dcp_peer_route_left_v27(struct apple_dcp *dcp);
+bool dcp_peer_replug_run_v27(struct apple_dcp *dcp);
+bool dcp_peer_recall_run_v27(struct apple_dcp *dcp, bool waited, bool *freed);
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state);
 int dcp_peer_color_v27(struct apple_dcp *dcp, struct iomfb_set_matrix_req *matrix);

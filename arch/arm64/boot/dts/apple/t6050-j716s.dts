@@ -86,11 +86,9 @@
  *
  * PCIe port 1: the SD card reader (t6050-sdreader.dtsi), as on J714s. From this
  * board's ADT: port1, phy1 and intr2axi1 are apcie0 reg[22], reg[24] and
- * reg[25], its interrupt 1531 (apcie0 interrupts[1]). The reader's power is
- * the SMC pcIO output of the ADT's function-sd_pwr_en, but this board's SMC
- * gpio node is the gP bank (the N1's power, below), so the kernel cannot
- * drive it and does not train the port. Port 1 and its DART stay disabled
- * until a boot loader that powers and trains the port enables both.
+ * reg[25], its interrupt 1531 (apcie0 interrupts[1]). The boot loader leaves
+ * the port down and the kernel trains it: the reader's power is the SMC pcIO
+ * output of the ADT's function-sd_pwr_en (smc_pcio, below).
  */
 &pcie0 {
 	reg = <0x1c 0xb0000000 0x0 0x10000000>,
@@ -173,13 +171,27 @@
 
 #include "t6050-sdreader.dtsi"
 
-/* Down at boot: a boot loader that powers and trains port 1 enables both */
 &port01 {
-	status = "disabled";
-};
-
-&dart_apcie1 {
-	status = "disabled";
+	/* Down at boot: the kernel trains it, powering the reader first */
+	pwren-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;
+	/* pci-bridge1's link tunables */
+	apple,apcie-config-tunables = <0x140 4 0x1 0x1>,
+		<0x144 4 0xffffff 0x253770>,
+		<0x8a8 4 0x1 0x1>,
+		<0x8ac 4 0x1 0x1>;
+	apple,pcie-rc-tunables = <0x78 4 0x7000 0x0>,
+		<0x194 4 0x2 0x2>,
+		<0xb80 4 0x7f3f3f 0x7f1e1e>,
+		<0xb88 4 0x7f3f3f 0x7f1e1e>;
+	apple,pcie-rc-gen3-shadow-tunables = <0x154 4 0xf0f0f0f 0x5050505>,
+		<0x890 4 0x3000000 0x0>,
+		<0x8a8 4 0xffff0f 0x1>;
+	apple,pcie-rc-gen4-shadow-tunables = <0x178 4 0xffff 0x5555>,
+		<0x890 4 0x3000000 0x1000000>,
+		<0x8a8 4 0xffff0f 0x1>;
+	apple,pcie-rc-gen5-shadow-tunables = <0x1ac 4 0xffff 0x5555>,
+		<0x890 4 0x3000000 0x2000000>,
+		<0x8a8 4 0xffff0f 0x1>;
 };
 
 /* It answers only once port 0's root complex is up: pcie-apple then enables it */
@@ -193,8 +205,8 @@
  * pKW8('pcIO', lo, hi) as (hi << 32) | lo, are the J716c's and the K114/K116's:
  *   0 dp2hdmi_pwr_en (0x0, 0x1a0000)     the HDMI converter's power enables
  *   1 hdmi_pwr_en    (0x800000, 0xf0000)  (t6050-atc3-hdmi.dtsi)
- *   2 afe-reset      (0x10000, 0x11c0000) left out: the AFE reset above uses gp1c
- *   3 sd_pwr_en      (0x0, 0x190000)      left out while port 1 stays disabled above
+ *   2 sd_pwr_en      (0x0, 0x190000)     the SD reader's power on PCIe port 1
+ * Left out is afe-reset (0x10000, 0x11c0000): the AFE reset uses gp1c.
  */
 /delete-node/ &smc_pcio;
 
@@ -205,7 +217,8 @@
 		compatible = "apple,smc-pcio-gpio";
 		gpio-controller;
 		#gpio-cells = <2>;
-		apple,output-commands = /bits/ 64 <0x001a000000000000 0x000f000000800000>;
+		apple,output-commands = /bits/ 64 <0x001a000000000000 0x000f000000800000
+						   0x0019000000000000>;
 	};
 };
 
@@ -505,17 +518,14 @@
 	 * are skipped.
 	 */
 	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc";
-	apple,fan-guard-millicelsius = <90000>;
+	apple,fan-guard-millicelsius = <100000>;
 	/*
-	 * At the guard every fan runs at its maximum (the SMC holds them at
-	 * their minimum under Linux) until the hottest guard key is 10 C
-	 * below the limit. Hand-chosen, like the limit: the SMC and the ADT
-	 * carry no thermal margin the driver can read. 10 C: with both fans
-	 * near their maximum the combined CPU+GPU load held TCMb at or below
-	 * 82 C, so a release at 80 C ends the hold once the load eases; at
-	 * the SMC's minimum speeds the same load took 41 s from a cool start
-	 * to 100 C, so a hold and release cycle lasts tens of seconds, not a
-	 * 2 s watch tick.
+	 * At the guard every fan runs at its maximum until the hottest guard
+	 * key is 10 C below the limit. Hand-chosen, like the limit: the SMC and
+	 * the ADT carry no thermal margin the driver can read. 10 C: with both
+	 * fans near their maximum the combined CPU+GPU load held TCMb at or
+	 * below 82 C, so a release at 90 C ends the hold also under that load,
+	 * and the driver then lowers the fans gradually.
 	 */
 	apple,fan-guard-hysteresis-millicelsius = <10000>;
 };
@@ -648,12 +658,14 @@
 #include "t6050-aop.dtsi"
 
 /*
- * Left-front port (ATC1): the USB4/Thunderbolt router and its PCIe tunnel. The J716sAP ADT's
- * /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and dart-apciec1 have the J714s's addresses,
- * interrupts, LSTX pin (AOP 79) and tunables, and the same host DROM (UID 1), so the J714s's
- * description is taken as it is.
+ * Left-front port (ATC1): the USB4/Thunderbolt router, its PCIe tunnel and its DisplayPort
+ * tunnel clocks. The J716sAP ADT's /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and
+ * dart-apciec1 have the J714s's addresses, interrupts, LSTX pin (AOP 79) and tunables, and the
+ * same host DROM (UID 1), so the J714s's description is taken as it is. Its atc-phy1 and
+ * atc1-dpin0..3 equal the K114sAP ADT's.
  */
 #include "t6050-j714s-left-usb4.dtsi"
+#include "t6050-atc1-dp-tunnel.dtsi"
 
 /*
  * The AOP GPIO controller for the router's LSTX pin. Only pin 79 of the AOP GPIO
@@ -837,10 +849,15 @@
 &clpc {
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
+	apple,power-key-id = "PHPC";
 };
 
 /* The GPU and the internal panel, for the boot loader's handoff */
 #include "t6050-j716s-gpu-panel.dtsi"
+
+/* The PMP, with its values from the boot loader */
+#include "t6050-pmp.dtsi"
+#include "t6050-pro-dram.dtsi"
 
 &aop_accel {
 	label = "accel-base";
@@ -852,3 +869,5 @@
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"
 
 #include "t6050-qspi-nvram.dtsi"
+
+#include "t6050-laptop-wake-reasons.dtsi"

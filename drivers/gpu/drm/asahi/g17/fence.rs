@@ -582,6 +582,7 @@ impl Submission {
         }
         (u64::from(qid) << 56) | published
     }
+    #[cfg(CONFIG_KUNIT = "y")]
     fn with_work(work: Option<Arc<WorkStateLease>>, firmware_source: bool) -> Result<Arc<Self>> {
         let vm_status = work.as_ref().map(|work| work.status().clone());
         Self::with_work_and_status(work, vm_status, u8::from(firmware_source), false, 0, false)
@@ -2665,6 +2666,7 @@ impl Outputs {
         )?;
         self.publish_source(source, compute_only)
     }
+    #[cfg(CONFIG_KUNIT = "y")]
     fn publish_with(
         &mut self,
         work: Option<Arc<WorkStateLease>>,
