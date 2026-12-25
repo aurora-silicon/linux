@@ -14,6 +14,7 @@ struct apple_mbox;
 #define AURORA_SLEEP_F_STRICT_RAISE_POLL	BIT(4)
 #define AURORA_SLEEP_F_BUSY_TOLERANT_LOWER	BIT(5)
 #define AURORA_SLEEP_F_PREPARE_DISABLE_AUTO	BIT(6)
+#define AURORA_SLEEP_F_COMMIT_SRAM		BIT(8)
 #define AURORA_SLEEP_F_IDLE_OFF			BIT(9)
 
 struct aurora_sleep_peer {
@@ -39,6 +40,7 @@ bool aurora_shim_pm_dark_wake(void);
 u64 aurora_shim_sleep_resume_count(void);
 int aurora_shim_g16_tvm_enable(struct device *dev);
 int aurora_shim_g16_hold_for_snapshot(struct device *dev);
+int aurora_shim_sleep_sram_ready(struct device *dev);
 int aurora_shim_sleep_power_lower(struct device *dev, u32 flags);
 int aurora_shim_sleep_power_raise(struct device *dev, u32 saved, u32 flags);
 int aurora_shim_sleep_power_auto_on(struct device *dev, u32 saved);
