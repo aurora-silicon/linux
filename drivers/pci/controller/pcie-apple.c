@@ -6884,8 +6884,10 @@ static bool apple_pcie_t6050_cold_order(struct apple_pcie_port *port)
 		device_link_del(pwren_link);
 		goto fail;
 	}
-	if (devm_add_action_or_reset(pcie->dev, apple_pcie_unlink_pwren, pwren_link))
+	if (devm_add_action_or_reset(pcie->dev, apple_pcie_unlink_pwren, pwren_link)) {
+		devm_release_action(pcie->dev, apple_pcie_unlink_pwren, dart_link);
 		goto fail;
+	}
 	port->cold_ordered = true;
 	return true;
 
