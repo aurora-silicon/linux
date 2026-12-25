@@ -10,6 +10,7 @@
 #define PS_MIN			GENMASK(19, 16)
 #define APCIE_PORT_STATUS	0x804
 #define APCIE_PORT_STATUS_READY	BIT(0)
+#define APCIE_PORT_PERST_OFF	BIT(0)
 /* Set with the rest of the port's setup by the boot loader; its function is not known. */
 #define APCIE_PORT_APPCLK_SETUP	BIT(20)
 
@@ -1483,21 +1484,43 @@ static void t6040_atc_lower(struct t6040_sleep *s)
 		}
 }
 
+/* A GP PCIe port is active if its PHY refclk and application clock are enabled. */
+static bool t6040_gp_port_active(u32 phy, u32 appclk)
+{
+	return (phy & APCIE_PHY_CTRL_CLK0REQ) && (appclk & APCIE_PORT_APPCLK_EN);
+}
+
+/*
+ * A GP PCIe port reports APCIE_PORT_STATUS_READY on wake only when controller
+ * PERST was deasserted before sleep (APCIE_PORT_PERST_OFF set). An empty card
+ * reader slot parked in controller reset by the PCIe host driver leaves its
+ * clocks enabled with PERST=0 and never asserts READY until reset is released.
+ */
+static bool t6040_gp_port_expect_ready(u32 perst)
+{
+	return !!(perst & APCIE_PORT_PERST_OFF);
+}
+
 /*
  * T8140's radio port stop, on the same t602x port block: the link into L2, the endpoint's
  * PERST# asserted, the PHY's clocks off. The endpoint keeps its power and comes back by its
- * host after the sleep.
+ * host after the sleep. Skip ports whose clocks are already off (such as an empty SD card
+ * reader slot powered down before sleep) so wake does not poll them for READY.
  */
 static void t6040_gp_port_stop(struct t6040_sleep *s, int p)
 {
 	void __iomem *port = s->gp_port[p];
 	void __iomem *phy = s->gp_phy[p];
-	u32 val;
+	u32 phy_val, app_val, val;
 
 	if (!port || !phy)
 		return;
-	s->gp_phy_saved[p] = readl(phy);
-	s->gp_appclk_saved[p] = readl(port + APCIE_PORT_APPCLK);
+	phy_val = readl(phy);
+	app_val = readl(port + APCIE_PORT_APPCLK);
+	if (!t6040_gp_port_active(phy_val, app_val))
+		return;
+	s->gp_phy_saved[p] = phy_val;
+	s->gp_appclk_saved[p] = app_val;
 	s->gp_perst_saved[p] = readl(port + APCIE_PORT_PERST);
 	for (int w = 0; w < ARRAY_SIZE(t6040_gp_port_words); w++)
 		s->gp_words_saved[p][w] = readl(port + t6040_gp_port_words[w]);
@@ -1647,14 +1670,16 @@ static void t6040_gp_pcie_clk(struct t6040_sleep *s)
 		/*
 		 * The stop also wrote the controller's PERST register 0, and without it the
 		 * port does not report ready. Put it back as it was (the endpoint's PERST# pin
-		 * stays asserted), with the guard bit set around it.
+		 * stays asserted), with the guard bit set around it. Poll READY only when
+		 * PERST_OFF was set before sleep.
 		 */
 		writel(readl(port + APCIE_PORT_PERST_GUARD) | BIT(8),
 		       port + APCIE_PORT_PERST_GUARD);
 		writel(s->gp_perst_saved[i], port + APCIE_PORT_PERST);
 		writel(readl(port + APCIE_PORT_PERST_GUARD) & ~BIT(8),
 		       port + APCIE_PORT_PERST_GUARD);
-		if (readl_poll_timeout_atomic(port + APCIE_PORT_STATUS, val,
+		if (t6040_gp_port_expect_ready(s->gp_perst_saved[i]) &&
+		    readl_poll_timeout_atomic(port + APCIE_PORT_STATUS, val,
 					      val & APCIE_PORT_STATUS_READY, 1, 50000))
 			timeouts++;
 	}
