@@ -4410,6 +4410,14 @@ impl FeedDetector {
         !self.stopping.load(Ordering::Acquire) && now_ns < self.bound_until.load(Ordering::Acquire)
     }
 
+    /// True while a sustained GPU workload is active, whether GPU-bound (`bound`) or
+    /// refill/turnaround-exposed (`wanted`). Paced desktop compositing and short bursts
+    /// leave both false.
+    #[inline]
+    pub(crate) fn sustained(&self, now_ns: u64) -> bool {
+        self.bound(now_ns) || self.wanted(now_ns)
+    }
+
     #[inline]
     pub(crate) fn gpu_bound(&self, now_ns: u64) -> bool {
         self.bound(now_ns) && !self.wanted(now_ns)
@@ -11017,7 +11025,7 @@ impl Firmware {
             return (power::FULL_EFFORT, 0);
         }
         let now = crate::fence::now_ns();
-        let bound = self.feed.bound(now);
+        let bound = self.feed.sustained(now);
         let waiters = shim::out_waiters();
         let compute_waiters = shim::out_compute_waiters();
         let mut st = self.m5_effort.lock();
