@@ -18,6 +18,10 @@ def _read_dcp_unit(self, *args, **kwargs):
     internal = self.with_name('atc-internal.h')
     if self.name == 'atc.c' and self.parent.name == 'apple' and internal.exists():
         text = _read_text(internal, *args, **kwargs) + '\n' + text
+    # Likewise the CD321x/SN201202x variants, split from tipd/core.c to apple.c.
+    apple = self.with_name('apple.c')
+    if self.name == 'core.c' and self.parent.name == 'tipd' and apple.exists():
+        text += '\n' + _read_text(apple, *args, **kwargs)
     return text
 
 

@@ -113,7 +113,7 @@ pub(crate) const CHIP_F_ADT_OPPS: u32 = 1 << 26;
 pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
 /// Allow depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
-/// Renders participate in cross-queue firmware waits (`T6041` and M5).
+/// Renders participate in cross-queue firmware waits (`T6040`, `T6041`, and M5).
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
 pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
@@ -2942,7 +2942,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_NATIVE_GPU_PERMS
             | CHIP_F_SKSM_V26B123
             | CHIP_F_UAT_MERGED_ROOTS
-            | CHIP_F_T6040_CAL,
+            | CHIP_F_T6040_CAL
+            | CHIP_F_RENDER_CROSS_WAITS,
         100,
         None,
         &KLPT_PREALLOC_MERGED,
