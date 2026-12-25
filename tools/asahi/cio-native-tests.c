@@ -47,14 +47,8 @@ typedef struct {
 	int counter;
 } atomic_t;
 #define atomic_read(v) ((v)->counter)
-/* TEST logging is still J714s-only; T6050 sleep selection follows apple,t6050-sleep. */
-static bool j714s, t6050_sleep;
-static bool of_machine_is_compatible(const char *compat)
-{
-	assert(!strcmp(compat, "apple,j714s"));
-	return j714s;
-}
-
+/* T6050 sleep selection follows apple,t6050-sleep. */
+static bool t6050_sleep;
 static bool apple_t6050_sleep_described(void)
 {
 	return t6050_sleep;
@@ -449,34 +443,6 @@ static void writel(u32 v, void *p)
 	assert(t6050_sleep);
 	*(u32 *)p = v;
 }
-struct pci_bus;
-struct pci_host_bridge {
-	struct pci_bus *bus;
-};
-struct pci_dev {
-	int current_state;
-};
-static void *dev_get_drvdata(struct device *d)
-{
-	assert(t6050_sleep);
-	return NULL;
-}
-static void pci_walk_bus(struct pci_bus *b, int (*fn)(struct pci_dev *, void *), void *data)
-{
-	assert(false);
-}
-static const char *pci_name(struct pci_dev *p)
-{
-	return "";
-}
-static const char *pci_power_name(int state)
-{
-	return "";
-}
-static int scnprintf(char *buf, size_t size, const char *fmt, ...)
-{
-	return 0;
-}
 static unsigned int dart_checks;
 static int dart_check_error;
 static int apple_dart_cio_check(struct apple_dart_cio *d, bool quiesced)
@@ -692,7 +658,22 @@ static void apple_nhi_link_lost(struct ring_nhi *n)
 	assert(n == &nhi.nhi);
 	link_lost_calls++;
 }
-/* T6050's sleep in place (J714s) is not modelled: this NHI is T8132's (cio_t6050 unset). */
+/*
+ * T6050's sleep in place (J714s) is not modelled: this NHI is T8132's (cio_t6050 unset).
+ * Only what its resume does with a result of the power-on or the router's wake is.
+ */
+static int t6050_power_on, phy_lost_calls;
+static bool t6050_restart_failed;
+static int t6050_phy_on(struct device *dev)
+{
+	return apple_atcphy_cio_on(&phy);
+}
+
+static int t6050_phy_lost(struct device *dev)
+{
+	phy_lost_calls++;
+	return 0;
+}
 static bool apple_nhi_cio_peer(struct apple_nhi *a)
 {
 	assert(false);
@@ -703,10 +684,14 @@ static int apple_nhi_cio_suspend_t6050(struct apple_nhi *a)
 	assert(false);
 	return -EINVAL;
 }
+
+static int apple_nhi_cio_power_on(struct apple_nhi *a);
 static int apple_nhi_cio_power_on_t6050(struct apple_nhi *a)
 {
-	assert(false);
-	return -EINVAL;
+	if (!t6050_power_on)
+		return apple_nhi_cio_power_on(a);
+	a->cio_restart_failed = t6050_restart_failed;
+	return t6050_power_on;
 }
 /* ACTUAL_NHI */
 static void setup(void)
@@ -728,7 +713,6 @@ static void setup(void)
 	log_state_calls = 0;
 	phy_finish_calls = 0;
 	pending_fault = expect_panic = cpu_reset = false;
-	j714s = false;
 	t6050_sleep = false;
 	dart_checks = dart_check_error = 0;
 	port_setup = aperture = true;
@@ -1063,6 +1047,43 @@ int main(void)
 	apple_nhi_cio_complete(&nhi);
 	assert(!nhi.cio_restart_failed && phy_finish_calls == 1);
 	cases++;
+	/*
+	 * T6050: a failed router wake (0) and a controller that does not restart (1) count as
+	 * an unplug too, and keep the USB host off the router's tunnel. A power-on that left
+	 * a block without power (2) still panics.
+	 */
+	for (int kind = 0; kind <= 2; kind++) {
+		struct device t6050_phy = { 0 };
+
+		setup();
+		assert(!apple_nhi_cio_prepare(&nhi));
+		assert(!apple_pcie_cio_suspend(&pc));
+		assert(!apple_nhi_cio_suspend(&nhi));
+		/* 0: the host side is brought back by the modelled power-on. */
+		if (!kind) {
+			inject(34);
+		} else {
+			t6050_power_on = -EIO;
+			t6050_restart_failed = kind == 1;
+		}
+		nhi.cio_t6050 = true;
+		nhi.cio_phy_fn[CIO_PHY_ON] = t6050_phy_on;
+		nhi.cio_phy_fn[CIO_PHY_LOST] = t6050_phy_lost;
+		nhi.cio_phy_dev = &t6050_phy;
+		phy_lost_calls = 0;
+		expect_panic = kind == 2;
+		if (!setjmp(fatal)) {
+			assert(!apple_nhi_cio_resume(&nhi));
+			assert(kind != 2);
+			assert(tb.aborts == 1 && pc.cio_lost && link_lost_calls == 1 &&
+			       phy_lost_calls == 1 && cio.wake_restart_owed &&
+			       nhi.nhi.going_away == (kind == 1));
+		} else {
+			assert(kind == 2 && !tb.aborts && !link_lost_calls);
+		}
+		t6050_power_on = 0;
+		cases++;
+	}
 	/* Unexpected DART error (-EINVAL) or PHY finish failure still panics. */
 	for (int point = 41; point <= 42; point++) {
 		setup();

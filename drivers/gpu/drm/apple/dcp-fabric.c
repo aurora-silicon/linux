@@ -420,6 +420,7 @@ static bool dcp_typec_route_available(struct apple_dcp_typec_route *route)
 					    .hybrid_first = dcp_typec_hybrid_first() };
 
 	pipeline.presence = dcp_hdmi_presence(route->dcp);
+	pipeline.lent = dcp_peer_lent_v27(route->dcp, &pipeline.lent_active);
 	return dcp_fabric_available(&pipeline, &policy);
 }
 
@@ -801,8 +802,8 @@ bool dcp_typec_phy_release(struct apple_dcp *dcp)
 	return true;
 }
 
-static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
-				    struct mux_control *xbar)
+static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
+				struct mux_control *xbar)
 {
 	struct apple_dcp *dcp = route->dcp;
 	struct apple_connector *connector =
@@ -972,6 +973,19 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	return 0;
 }
 
+/* -EBUSY while the pipeline helps another display and is still in use there. */
+static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
+				    struct mux_control *xbar)
+{
+	int ret;
+
+	if (!dcp_peer_claim_v27(route->dcp))
+		return -EBUSY;
+	ret = dcp_typec_route_take(route, xbar);
+	dcp_peer_claim_done_v27(route->dcp);
+	return ret;
+}
+
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
@@ -1071,6 +1085,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	ended_attachment = dcp_modes_end_typec(dcp, route);
 	if (dcp->active_typec_route == route)
 		WRITE_ONCE(dcp->active_typec_route, NULL);
+	dcp_peer_route_left_v27(dcp);
 	dcp_ext_idle_kick(dcp);
 
 	if (connector && connector->dcp == to_platform_device(dcp->dev)) {
@@ -1952,16 +1967,22 @@ static void dcp_hybrid_work(struct work_struct *work);
 /*
  * A converter whose power this driver holds, on a connector with its own HPD
  * line, and whose connect copes with a converter still booting: the 13.5
- * firmware line, where the converter holds HPD itself and the connect needs
- * no link configuration. Elsewhere, an adopted session on newer firmware
- * included, the connect raises AP HPD before its link wait and needs that
- * wait, so the converter stays powered there. The desktop 26.x output
- * connects through dcp_desktop_dptx_connect(), which does not power it up.
+ * firmware line (where the converter holds HPD itself and the connect needs no
+ * link configuration) and the firmware 27 line (where the converter boots
+ * within DPTX_CONNECT_TIMEOUT and a cold connect treats a missing link
+ * configuration as non-fatal). T6041 opt-in ext-idle manages the rail itself,
+ * and the desktop 26.x output connects through dcp_desktop_dptx_connect(),
+ * which does not power it up.
  */
 static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
 {
-	return dcp->dp2hdmi_pwren && dcp->hdmi_hpd_irq && !dcp->external_native &&
-	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	if (!dcp->dp2hdmi_pwren || !dcp->hdmi_hpd || !dcp->hdmi_hpd_irq ||
+	    dcp->external_native || dcp->t6041_ext_idle ||
+	    dcp_is_typec_output(dcp))
+		return false;
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		return true;
+	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
 	       dcp_dp2hdmi_link_optional(dcp);
 }
 
@@ -2083,6 +2104,41 @@ static void dcp_hdmi_converter_off_work(struct work_struct *work)
 	}
 	if (dcp_hdmi_converter_down(dcp))
 		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
+	dcp_ext_idle_kick(dcp);
+}
+
+/*
+ * A USB-C display asked for the engine that helps @dcp's display. Once the pair
+ * has stopped, hand it over; when nobody needs it any more, take it back.
+ */
+static void dcp_peer_recall_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     peer_recall_wq);
+	struct apple_dcp *lent = READ_ONCE(dcp->peer_recalled);
+	struct apple_dcp_typec_port *port;
+	struct apple_dcp_typec_route *route;
+	bool waited = false, freed, again;
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		list_for_each_entry(port, &dcp_typec_ports, link) {
+			if (port->owner || !port->dp_wanted || !port->dp_hpd ||
+			    port->typec_yielded)
+				continue;
+			list_for_each_entry(route, &port->routes, port_link)
+				waited |= route->dcp == lent;
+		}
+		again = dcp_peer_recall_run_v27(dcp, waited, &freed);
+		if (freed)
+			dcp_typec_pipeline_freed();
+	}
+	/* Not under the fabric lock: these take the modeset locks. */
+	again |= dcp_peer_replug_run_v27(dcp);
+	if (dcp->crtc)
+		dcp_peer_limit_update_v27(dcp->crtc->base.dev);
+	if (again)
+		queue_delayed_work(system_freezable_wq, &dcp->peer_recall_wq,
+				   msecs_to_jiffies(DCP_PEER_RECALL_POLL_MS));
 }
 
 void dcp_fabric_init(struct apple_dcp *dcp)
@@ -2098,10 +2154,12 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	mutex_init(&dcp->hdmi_converter_lock);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
+	INIT_DELAYED_WORK(&dcp->peer_recall_wq, dcp_peer_recall_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
 	disable_delayed_work(&dcp->hdmi_converter_off_wq);
 	disable_delayed_work(&dcp->hybrid_wq);
+	disable_delayed_work(&dcp->peer_recall_wq);
 }
 
 /* Caller enables the HPD IRQ first; a later edge invalidates this sample. */
@@ -2236,6 +2294,7 @@ static void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 		pipeline->fixed_busy = dcp_typec_route_busy(route);
 		pipeline->owned = !!dcp->active_typec_route ||
 				  dcp_typec_safe_held(dcp);
+		pipeline->lent = dcp_peer_lent_v27(dcp, &pipeline->lent_active);
 		pipeline->tunnel_held = dcp_typec_tunnel_held(dcp);
 		pipeline->presence = dcp_hdmi_presence(dcp);
 		pipeline->services_ready = tunnel ? dcp_tb_services_ready(dcp) :
@@ -2342,7 +2401,8 @@ static bool dcp_typec_port_handback(struct apple_dcp_typec_port *port)
  * best-ranked free one.  Without dual-stream docks a free Type-C-only
  * pipeline comes first even when the port last had the hybrid, which an HDMI
  * display needs, unless the route would only follow its CRTC to the hybrid
- * (see dcp_fabric_score()).
+ * (see dcp_fabric_score()).  With none free, one that only helps another
+ * display is asked back, and taken here if that display does not use it.
  */
 static struct apple_dcp_typec_route *
 dcp_typec_free_route(struct apple_dcp_typec_port *port)
@@ -2352,13 +2412,18 @@ dcp_typec_free_route(struct apple_dcp_typec_port *port)
 		.follow = dcp_typec_port_follows(port),
 		.hybrid_first = dcp_typec_hybrid_first(),
 	};
+	struct apple_dcp_typec_route *route;
 
 	/* Its display would come up before the panel does. */
 	if (dcp_typec_port_handback(port))
 		return NULL;
 	dcp_fabric_snapshot_port(port, false);
-	return dcp_fabric_real_route(dcp_fabric_free_route(&port->core,
-							   &policy));
+	route = dcp_fabric_real_route(dcp_fabric_free_route(&port->core, &policy));
+	if (route)
+		return route;
+	policy.recall = true;
+	route = dcp_fabric_real_route(dcp_fabric_free_route(&port->core, &policy));
+	return route && dcp_peer_recall_v27(route->dcp) ? route : NULL;
 }
 
 /*
@@ -4130,7 +4195,7 @@ static int dcp_tb_candidate(void *data)
 	 * dcp_typec_ordered_dual_stream()).
 	 */
 	unsigned int stream = dcp_fabric_dpin_slot(dpin);
-	bool ordered;
+	bool ordered, lent_active;
 	int ret;
 
 	/*
@@ -4148,8 +4213,11 @@ static int dcp_tb_candidate(void *data)
 	 * (DCP_TB_STICKY_MS of running time from its teardown), and waits for it to be free and
 	 * ready meanwhile, rather than take another: after a deep sleep the dock's dpin0 came back
 	 * first, took the pipeline of a DP-alt display on another port, and both displays came
-	 * back on other connectors.
+	 * back on other connectors. Not for one lent to another display meanwhile, which would
+	 * lose its fast mode while other pipelines may be free.
 	 */
+	if (port->tb_last[stream] && dcp_peer_lent_v27(port->tb_last[stream]->dcp, &lent_active))
+		port->tb_last[stream] = NULL;
 	if (!ordered && port->tb_last[stream] && time_before(jiffies, port->tb_last_until[stream])) {
 		struct dcp_fabric_policy policy = {
 			.dual_stream = dcp_typec_ordered_dual_stream(),
@@ -4198,6 +4266,19 @@ static int dcp_tb_candidate(void *data)
 						     ordered, dpin,
 						     connector_present,
 						     &ret);
+		if (!chosen && ret == -EBUSY) {
+			/* None is free: ask for one that only helps another display. */
+			policy.recall = true;
+			chosen = dcp_fabric_tunnel_candidate(&port->core, &policy,
+							     planned ? &planned->core : NULL,
+							     ordered, dpin, connector_present,
+							     &ret);
+			if (chosen &&
+			    !dcp_peer_recall_v27(dcp_fabric_real_route(chosen)->dcp)) {
+				chosen = NULL;
+				ret = -EBUSY;
+			}
+		}
 		best = dcp_fabric_real_route(chosen);
 		if (!best) {
 			/* The tunnel retries every few seconds: debug only. */
@@ -4650,8 +4731,8 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 		}
 		return ret;
 	}
-	/* T6050: the stream's pipeline, held for its tunnel's return */
-	if (of_machine_is_compatible("apple,t6050")) {
+	/* Fixed CRTCs: the stream's pipeline, held for its tunnel's return */
+	if (dcp_typec_fixed_crtcs()) {
 		port->tb_last[dcp_fabric_dpin_slot(dpin)] = *slot;
 		port->tb_last_until[dcp_fabric_dpin_slot(dpin)] = jiffies + msecs_to_jiffies(DCP_TB_STICKY_MS);
 	}
@@ -5728,17 +5809,6 @@ unsigned int dcp_typec_nr_ports(void)
 	return n;
 }
 
-struct device_node *dcp_typec_port_of_node(unsigned int idx)
-{
-	struct apple_dcp_typec_port *port;
-
-	guard(mutex)(&dcp_typec_fabric_lock);
-
-	port = dcp_typec_port_by_index(idx);
-
-	return port ? port->connector_np : NULL;
-}
-
 bool dcp_typec_port_has_candidate(unsigned int idx, struct platform_device *pdev)
 {
 	struct apple_dcp_typec_port *port;
@@ -6744,7 +6814,7 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 	else
 		dev_info(dcp->dev, "DP2HDMI HPD irq, connected:%d\n", high);
 	dcp_hdmi_hpd_observed(dcp, high, debounced);
-	if (!high && dcp->t6041_ext_idle)
+	if (!high)
 		dcp_ext_idle_kick(dcp);
 }
 
@@ -6769,12 +6839,10 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 		dcp_hdmi_connect_failed(dcp, ret);
 		return false;
 	}
-	if (dcp->t6041_ext_idle) {
-		ret = dcp_ext_idle_wake(dcp);
-		if (ret) {
-			dcp_fabric_pmp_idle(dcp);
-			return false;
-		}
+	ret = dcp_ext_idle_wake(dcp);
+	if (ret) {
+		dcp_fabric_pmp_idle(dcp);
+		return false;
 	}
 	ret = dcp_fixed_output_select(dcp);
 
@@ -6790,8 +6858,7 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 	was_connected = READ_ONCE(dcp->dptxport[0].connected);
 	if (ret) {
 		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
-		if (dcp->t6041_ext_idle)
-			dcp_ext_idle_kick(dcp);
+		dcp_ext_idle_kick(dcp);
 	} else {
 		ret = dcp_dptx_connect_report(dcp, 0, &released_low);
 	}

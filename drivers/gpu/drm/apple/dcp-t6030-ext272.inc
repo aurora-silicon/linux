@@ -23,12 +23,6 @@
  */
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 
-static bool ext272_stop = true;
-module_param(ext272_stop, bool, 0644);
-MODULE_PARM_DESC(ext272_stop, "TEST: T6030 27.2 dcpext idle-only: stop its firmware at system sleep (default Y; N leaves it running)");
-static bool ext272_rpcs = true;
-module_param(ext272_rpcs, bool, 0644);
-MODULE_PARM_DESC(ext272_rpcs, "TEST: T6030 27.2 dcpext idle stop: macOS's A539, A534, A115 and A550 before the idle (default Y)");
 /*
  * TEST (PLAN 3.60): the 27.2 external firmware maps display window 5 and asks for its realtime
  * bandwidth slot (D003) at start. macOS 27.2 on J516s gives it the ADT's dispextN reg[5], the
@@ -43,9 +37,6 @@ MODULE_PARM_DESC(ext272_rpcs, "TEST: T6030 27.2 dcpext idle stop: macOS's A539, 
 static bool ext272_win5;
 module_param(ext272_win5, bool, 0444);
 MODULE_PARM_DESC(ext272_win5, "TEST: T6030 27.2 dcpext idle-only: display window 5 and the D003 slot as macOS gives them (default N)");
-static bool ext272_power_off = true;
-module_param(ext272_power_off, bool, 0644);
-MODULE_PARM_DESC(ext272_power_off, "TEST: T6030 27.2 dcpext idle stop: the firmware DART held and CPU, FE and SYS lowered after RUN off (default Y)");
 
 #define EXT272_GATES		12
 #define EXT272_GATE_BIT		BIT(30)
@@ -659,7 +650,7 @@ static int dcp_ext272_suspend(struct apple_dcp *dcp)
 		return 0;
 	}
 	control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
-	if (!pm_suspend_via_firmware() || !READ_ONCE(ext272_stop)) {
+	if (!pm_suspend_via_firmware()) {
 		dcp_ext272_gates_log(dcp, "at suspend, firmware left running");
 		device_set_wakeup_path(dcp->dev);
 		return 0;
@@ -692,25 +683,23 @@ static int dcp_ext272_suspend(struct apple_dcp *dcp)
 	}
 
 	x->rpcs_sent = false;
-	if (READ_ONCE(ext272_rpcs)) {
-		/* 27.0's names, sent under 27.2's tags: A539, A534, A115, A550. */
-		ret = dcp_ext272_step(x, "A539", iomfb_v27_sleep_call(dcp, "A489", NULL, 0, 4));
-		if (!ret) {
-			x->rpcs_sent = true;
-			ret = dcp_ext272_step(x, "A534", iomfb_v27_sleep_rpc(dcp, false, false));
-		}
-		if (!ret)
-			ret = dcp_ext272_step(x, "A115", iomfb_v27_sleep_a115(dcp, false));
-		if (!ret)
-			ret = dcp_ext272_step(x, "A550", iomfb_v27_sleep_rpc(dcp, true, false));
-		if (ret)
-			goto cold;
-		/* What the firmware sends after A550 is answered before the idle. */
-		usleep_range(5000, 6000);
-		ret = read_poll_timeout(iomfb_channels_idle, idle, idle, 1000, 100000, false, dcp);
-		if (dcp_ext272_step(x, "channels", ret))
-			goto cold;
+	/* 27.0's names, sent under 27.2's tags: A539, A534, A115, A550. */
+	ret = dcp_ext272_step(x, "A539", iomfb_v27_sleep_call(dcp, "A489", NULL, 0, 4));
+	if (!ret) {
+		x->rpcs_sent = true;
+		ret = dcp_ext272_step(x, "A534", iomfb_v27_sleep_rpc(dcp, false, false));
 	}
+	if (!ret)
+		ret = dcp_ext272_step(x, "A115", iomfb_v27_sleep_a115(dcp, false));
+	if (!ret)
+		ret = dcp_ext272_step(x, "A550", iomfb_v27_sleep_rpc(dcp, true, false));
+	if (ret)
+		goto cold;
+	/* What the firmware sends after A550 is answered before the idle. */
+	usleep_range(5000, 6000);
+	ret = read_poll_timeout(iomfb_channels_idle, idle, idle, 1000, 100000, false, dcp);
+	if (dcp_ext272_step(x, "channels", ret))
+		goto cold;
 	busy = dcp_ext272_busy(dcp, 250);
 	if (busy)
 		dev_warn(dcp->dev, "ext272: endpoint %#x has a command unanswered; idling anyway\n",
@@ -743,7 +732,7 @@ teardown:
 	ret = readl_poll_timeout(control, run, !(run & APPLE_DCP_COPROC_CPU_CONTROL_RUN), 10,
 				 10000);
 	dcp_ext272_step(x, "run-off", ret);
-	if (!ret && READ_ONCE(ext272_power_off))
+	if (!ret)
 		dcp_ext272_power_down(dcp);
 	dcp_ext272_gates_log(dcp, "after the teardown");
 	dev_info(dcp->dev, "TEST ext272 stop%s: status %#x at the idle;%s\n",

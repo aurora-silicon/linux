@@ -202,6 +202,7 @@ struct brcmf_bus {
 	bool wowl_deep_relay;
 	bool dark_held;
 	bool removing;		/* device removal in progress; quiesce async work */
+	bool setup_running;	/* firmware load and attach in progress; no reset */
 	struct mutex bus_reset_lock;
 
 	const struct brcmf_bus_ops *ops;
@@ -213,6 +214,8 @@ struct brcmf_bus {
 void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if);
 void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if);
 void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if);
+void brcmf_bus_setup_begin(struct brcmf_bus *bus_if);
+void brcmf_bus_setup_end(struct brcmf_bus *bus_if);
 
 /*
  * callback wrappers

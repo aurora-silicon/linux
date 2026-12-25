@@ -181,15 +181,6 @@ static inline int apple_pmp_temp_sample_map(void __iomem *sram,
 	return -EAGAIN;
 }
 
-static inline int apple_pmp_temp_sample(void __iomem *sram, unsigned int index,
-					long *value)
-{
-	struct apple_pmp_temp_map map;
-
-	apple_pmp_temp_map_default(&map);
-	return apple_pmp_temp_sample_map(sram, &map, index, value);
-}
-
 static inline int apple_pmp_temp_hotspot_channel_map(void __iomem *sram,
 						     const struct apple_pmp_temp_map *map,
 						     long *value, int *channel)

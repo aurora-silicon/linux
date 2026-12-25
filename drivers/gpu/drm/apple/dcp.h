@@ -23,6 +23,8 @@ struct apple_atomic_state {
 	struct drm_atomic_commit base;
 	/* Failed route transactions suppress both CRTC enables in this commit. */
 	u32 failed_routes;
+	/* Presents the standing frame at a new level (drm_crtc_set_brightness()) */
+	bool brightness_only;
 	/* Of its CRTCs whose flush has not taken them (dcp_reserve_scanout()) */
 	struct list_head reservations;
 };
@@ -90,6 +92,14 @@ bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz);
 bool dcp_peer_may_pair_v27(struct apple_dcp *dcp);
 u32 dcp_peer_split_width_v27(struct apple_dcp *dcp);
 void dcp_peer_limit_update_v27(struct drm_device *drm);
+#define DCP_PEER_RECALL_POLL_MS	1000
+bool dcp_peer_lent_v27(struct apple_dcp *dcp, bool *active);
+bool dcp_peer_recall_v27(struct apple_dcp *lent);
+bool dcp_peer_claim_v27(struct apple_dcp *dcp);
+void dcp_peer_claim_done_v27(struct apple_dcp *dcp);
+void dcp_peer_route_left_v27(struct apple_dcp *dcp);
+bool dcp_peer_replug_run_v27(struct apple_dcp *dcp);
+bool dcp_peer_recall_run_v27(struct apple_dcp *dcp, bool waited, bool *freed);
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state);
 int dcp_peer_color_v27(struct apple_dcp *dcp, struct iomfb_set_matrix_req *matrix);
