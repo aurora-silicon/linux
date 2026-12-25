@@ -62,6 +62,8 @@ struct avd_pm {
 	bool hw_on;
 	unsigned int irq_gen;
 	void __iomem *piodma;
+	phys_addr_t piodma_phys;
+	resource_size_t piodma_size;
 	void __iomem *axi2af; /* T8132: the decoder's AXI-to-fabric bridge */
 	phys_addr_t sram_phys;
 	wait_queue_head_t idle_wait;
@@ -97,6 +99,7 @@ void avd_pm_perf_suspend(struct avd_dev *avd);
 void avd_pm_enable(struct avd_dev *avd);
 int avd_pm_map_piodma(struct avd_dev *avd);
 void avd_pm_prepare_piodma(struct avd_dev *avd);
+void avd_pm_prepare_piodma_apple(struct avd_dev *avd);
 int avd_pm_map_axi2af(struct avd_dev *avd);
 void avd_pm_apply_axi_daisy(struct avd_dev *avd);
 /* Exposed for KUnit: program @base in macOS's order, return entries that read back. */

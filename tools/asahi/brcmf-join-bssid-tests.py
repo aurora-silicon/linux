@@ -23,7 +23,8 @@ MUTATIONS = {
     'zero-named': ('\t\tif (!is_zero_ether_addr(profile->bssid))\n'
                    '\t\t\tconn_params.links[0].bssid = profile->bssid;\n',
                    '\t\tconn_params.links[0].bssid = profile->bssid;\n'),
-    'no-call': ('\tbrcmf_connect_set_target(profile, params->bssid);\n', ''),
+    'no-call': ('\tbrcmf_connect_set_target(profile, params->bssid,\n'
+                '\t\t\t\t params->ssid, params->ssid_len);\n', ''),
     'lost-bss-success': ('\t\t\t\tcompleted = false;\n', '\t\t\t\t;\n'),
 }
 
@@ -36,7 +37,9 @@ PREFIX = r'''
 #include <string.h>
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int32_t s32;
 #define ETH_ALEN 6
+#define IEEE80211_MAX_SSID_LEN 32
 #define GFP_KERNEL 0
+#define min_t(type, x, y) ((type)(x) < (type)(y) ? (type)(x) : (type)(y))
 #define brcmf_dbg(...) ((void)0)
 #define bphy_err(drvr, ...) ((void)(drvr), (void)printf(__VA_ARGS__))
 enum { WLAN_STATUS_SUCCESS = 0, WLAN_STATUS_AUTH_TIMEOUT = 16 };
@@ -47,17 +50,27 @@ enum { BRCMF_VIF_STATUS_CONNECTING, BRCMF_VIF_STATUS_CONNECTED,
 enum { BRCMF_PROFILE_FWSUP_NONE, BRCMF_PROFILE_FWSUP_PSK, BRCMF_PROFILE_FWSUP_1X,
        BRCMF_PROFILE_FWSUP_SAE, BRCMF_PROFILE_FWSUP_ROAM };
 enum { BRCMF_FEAT_FBT, BRCMF_FEAT_OKC };
-struct brcmf_cfg80211_profile { u8 bssid[ETH_ALEN]; int use_fwsup; };
+enum ieee80211_bss_type { IEEE80211_BSS_TYPE_ESS };
+enum ieee80211_privacy { IEEE80211_PRIVACY_ANY };
+struct wiphy { int unused; };
+struct cfg80211_bss { int unused; };
+struct brcmf_cfg80211_profile {
+ u8 bssid[ETH_ALEN];
+ u8 ssid[IEEE80211_MAX_SSID_LEN];
+ u32 ssid_len;
+ int use_fwsup;
+};
 struct brcmf_cfg80211_vif { struct brcmf_cfg80211_profile profile; unsigned long sme_state; };
 struct brcmf_if { struct brcmf_cfg80211_vif *vif; void *drvr; };
 struct net_device { struct brcmf_if *ifp; };
 struct brcmf_cfg80211_connect_info { u8 *req_ie, *resp_ie; u32 req_ie_len, resp_ie_len; };
-struct brcmf_cfg80211_info { struct brcmf_cfg80211_connect_info conn; };
+struct brcmf_cfg80211_info { struct wiphy wiphy; struct brcmf_cfg80211_connect_info conn; };
 struct brcmf_event_msg { u32 event_code, status; u8 addr[ETH_ALEN]; u32 reason; };
 struct cfg80211_connect_resp_params {
  int status; const u8 *req_ie, *resp_ie; size_t req_ie_len, resp_ie_len;
  struct { const u8 *bssid; } links[1];
 };
+static struct wiphy *cfg_to_wiphy(struct brcmf_cfg80211_info *c) { return &c->wiphy; }
 static struct brcmf_if *netdev_priv(struct net_device *n) { return n->ifp; }
 static struct brcmf_cfg80211_connect_info *cfg_to_conn(struct brcmf_cfg80211_info *c) { return &c->conn; }
 static void set_bit(int b, unsigned long *w) { *w |= 1UL << b; }
@@ -76,9 +89,25 @@ static void brcmf_get_assoc_ies(struct brcmf_cfg80211_info *c, struct brcmf_if *
 #define BRCMF_C_DISASSOC 52
 static s32 bss_info_err;
 static bool bss_known = true;
+static const char *known_ssid = "test-net";
+static struct cfg80211_bss cached_bss;
 static int disassocs;
 static s32 brcmf_update_bss_info(struct brcmf_cfg80211_info *c, struct brcmf_if *i) { (void)c; (void)i; return bss_info_err; }
-static bool brcmf_bss_known(struct brcmf_cfg80211_info *c, const u8 *b) { (void)c; (void)b; return bss_known; }
+static struct cfg80211_bss *cfg80211_get_bss(struct wiphy *w, void *ch, const u8 *bssid,
+					     const u8 *ssid, size_t ssid_len,
+					     enum ieee80211_bss_type t,
+					     enum ieee80211_privacy p)
+{
+ (void)w; (void)ch; (void)bssid; (void)t; (void)p;
+ if (!bss_known)
+  return NULL;
+ if (ssid && ssid_len) {
+  if (!known_ssid || strlen(known_ssid) != ssid_len || memcmp(known_ssid, ssid, ssid_len))
+   return NULL;
+ }
+ return &cached_bss;
+}
+static void cfg80211_put_bss(struct wiphy *w, struct cfg80211_bss *b) { (void)w; (void)b; }
 static s32 brcmf_fil_cmd_data_set(struct brcmf_if *i, u32 cmd, void *d, u32 l)
 { (void)i; (void)d; (void)l; if (cmd == BRCMF_C_DISASSOC) disassocs++; return 0; }
 static void cfg80211_connect_done(struct net_device *n, struct cfg80211_connect_resp_params *p, int gfp)
@@ -112,12 +141,14 @@ static struct brcmf_cfg80211_info cfg;
 /* Associated with OLD5 earlier, then a join is started for @target. */
 static void start(const u8 *target, int fwsup)
 {
+ static const u8 default_ssid[] = "test-net";
  memset(&vif, 0, sizeof(vif));
  memcpy(vif.profile.bssid, OLD5, ETH_ALEN);
  vif.profile.use_fwsup = fwsup;
  reports = authorized = 0; reported_status = -1; reported_none = false;
+ known_ssid = "test-net";
  memset(reported_bssid, 0xee, ETH_ALEN);
- brcmf_connect_set_target(&vif.profile, target);
+ brcmf_connect_set_target(&vif.profile, target, default_ssid, sizeof(default_ssid) - 1);
  set_bit(BRCMF_VIF_STATUS_CONNECTING, &vif.sme_state);
 }
 
@@ -185,6 +216,15 @@ int main(void)
  bss_info_err = 0;
  controls++;
 
+ /* cfg80211 only has a hidden entry (no matching SSID): fail join and disassoc. */
+ start(TRY24, BRCMF_PROFILE_FWSUP_PSK);
+ bss_info_err = 0; bss_known = true; known_ssid = NULL; disassocs = 0;
+ brcmf_bss_connect_done(&cfg, &ndev, &psk, true);
+ assert(reports == 1 && reported_status == WLAN_STATUS_AUTH_TIMEOUT);
+ assert(!authorized && !test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif.sme_state));
+ assert(disassocs == 1);
+ controls++;
+
  /* Only one report per join. */
  brcmf_bss_connect_done(&cfg, &ndev, &timeout, false);
  assert(reports == 1);
@@ -237,7 +277,8 @@ def main():
     # The connect handler must record its target before it asks for the join.
     connect = function(source, 'brcmf_cfg80211_connect')
     hint = connect.find('params->bssid = params->bssid_hint;')
-    record = connect.find('brcmf_connect_set_target(profile, params->bssid);')
+    record = connect.find('brcmf_connect_set_target(profile, params->bssid,\n'
+                          '\t\t\t\t params->ssid, params->ssid_len);')
     join = connect.find('"join"')
     if not (0 <= hint < record < join):
         print('Assertion failed: brcmf_cfg80211_connect() does not record the join target '
@@ -245,8 +286,8 @@ def main():
         return 1
 
     bodies = [function(source, name) for name in
-              ('brcmf_connect_set_target', 'brcmf_is_linkup', 'brcmf_fwsup_is_authorized',
-               'brcmf_bss_connect_done')]
+              ('brcmf_connect_set_target', 'brcmf_is_linkup', 'brcmf_bss_known',
+               'brcmf_fwsup_is_authorized', 'brcmf_bss_connect_done')]
     code = PREFIX.replace('/* WEDGE_ENUM */', wedge_kind()) + ''.join(bodies) + MAIN
 
     def run(out):

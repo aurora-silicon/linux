@@ -11,6 +11,28 @@ pub(crate) enum QueueError {
     Full,
 }
 
+/// A single notification can cover several compute flights. Follow the next
+/// cursor change only if this pass retired a prefix of the original batch.
+/// A fresh publication has its own interrupt. The caller bounds the samples
+/// and returns None if another worker takes over or the runtime stops.
+pub(crate) fn compute_tail_ready(
+    first: u64,
+    published: u64,
+    next: u64,
+    retired: u32,
+    mut sample: impl FnMut() -> Option<u32>,
+) -> bool {
+    if next <= first || next > published {
+        return false;
+    }
+    while let Some(cursor) = sample() {
+        if cursor != retired {
+            return true;
+        }
+    }
+    false
+}
+
 /// Compute the next producer after validating the shared cursor range and available space.
 pub(crate) fn queue_head(
     capacity: u32,
@@ -206,6 +228,14 @@ pub(crate) const fn command_timeout_action(phase: u32) -> TimeoutAction {
         1 => TimeoutAction::Recover,
         _ => TimeoutAction::FailAll,
     }
+}
+
+/// How long to wait before looking again at a compute command that has run for `elapsed` ns.
+///
+/// A quarter of the time it has run so far, so its completion is seen at most about a quarter
+/// late and a long command is not looked at often.
+pub(crate) fn compute_recheck_ns(elapsed: i64) -> i64 {
+    (elapsed / 4).clamp(50_000, 10_000_000)
 }
 
 /// A further recovery round while stopped work drains must carry a new generation; the same
@@ -1065,14 +1095,17 @@ impl AutoPmState {
         }
     }
 
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) const fn is_enabled(self) -> bool {
         matches!(self.mode, AutoPmMode::Enabled)
     }
 
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) const fn is_unsupported(self) -> bool {
         matches!(self.mode, AutoPmMode::Unsupported)
     }
 
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) const fn is_uncertain(self) -> bool {
         matches!(self.mode, AutoPmMode::Uncertain)
     }
@@ -2550,6 +2583,24 @@ mod tests {
     }
 
     #[test]
+    fn compute_rechecks_follow_the_commands_run_time() {
+        // Bounded below for short commands and above for long ones.
+        assert_eq!(compute_recheck_ns(-1), 50_000);
+        assert_eq!(compute_recheck_ns(0), 50_000);
+        assert_eq!(compute_recheck_ns(200_000), 50_000);
+        assert_eq!(compute_recheck_ns(1_000_000), 250_000);
+        assert_eq!(compute_recheck_ns(i64::MAX), 10_000_000);
+        // A 1 ms command is looked at 12 times and seen done within a quarter of its run time.
+        let (mut now, mut looks) = (0, 0);
+        while now < 1_000_000 {
+            now += compute_recheck_ns(now);
+            looks += 1;
+        }
+        assert!(now <= 1_250_000);
+        assert_eq!(looks, 12);
+    }
+
+    #[test]
     fn the_command_timeout_fails_all_only_without_a_recovery_round() {
         assert_eq!(command_timeout_action(1), TimeoutAction::Recover);
         // Silent hang: no round open.
@@ -3868,6 +3919,18 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn compute_prefix_wakes_on_silent_tail_retirement() {
+        // One IRQ retires command 7. Command 8 crosses the ring boundary
+        // later, with no second IRQ and no retry timer in this test.
+        let mut samples = [47, 47, 0].into_iter();
+        assert!(compute_tail_ready(7, 8, 8, 47, || samples.next()));
+        assert!(!compute_tail_ready(7, 8, 8, 47, || None));
+        // No progress, or only fresh work left after pumping.
+        assert!(!compute_tail_ready(7, 8, 7, 47, || Some(0)));
+        assert!(!compute_tail_ready(7, 8, 9, 47, || Some(0)));
     }
 
     #[test]

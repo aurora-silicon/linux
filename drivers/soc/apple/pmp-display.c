@@ -3,7 +3,6 @@
  * Exactly one untagged request is in flight; invalid replies fail the epoch.
  */
 #include <linux/bits.h>
-#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
@@ -210,7 +209,6 @@ struct apple_pmp_display {
 	int (*send)(const void *, u64);
 	struct mutex request;
 	spinlock_t lock;
-	struct completion reply;
 	struct pmp_power_vote vote;
 	struct device_link *link[PMP_POWER_COUNT];
 	bool agx_table_valid;
@@ -270,7 +268,6 @@ struct apple_pmp_display *apple_pmp_display_register(struct device *dev,
 	p->agx_table_valid = !j713 || j713_agx_table(table, size);
 	mutex_init(&p->request);
 	spin_lock_init(&p->lock);
-	init_completion(&p->reply);
 	/* The bridge has no teardown: keep it and the PMP until reboot. */
 	__module_get(THIS_MODULE);
 	pm_runtime_get_noresume(dev);
@@ -293,23 +290,6 @@ void apple_pmp_display_fail(struct apple_pmp_display *p, int error)
 		p->vote.provider_error = error < 0 ? error : -EIO;
 	pmp_vote_fail(&p->vote, p->vote.provider_error);
 	spin_unlock_irqrestore(&p->lock, flags);
-	complete_all(&p->reply);
-}
-
-bool apple_pmp_display_receive(struct apple_pmp_display *p, u8 endpoint, u64 word)
-{
-	unsigned long flags;
-
-	if (!p || ((word >> 48) & 0xff) != 0x21)
-		return false; /* Normal registry traffic belongs to pmp-core.rs. */
-	spin_lock_irqsave(&p->lock, flags);
-	/* The waiter arbitrates timeout under this same lock. An accepted
-	 * reply must not be overwritten by the waiter reaching its deadline.
-	 */
-	pmp_vote_reply(&p->vote, endpoint, word);
-	spin_unlock_irqrestore(&p->lock, flags);
-	complete_all(&p->reply);
-	return true; /* This is a reply; never send an ACK for it. */
 }
 
 static struct apple_pmp_display *pmp_power_consumer(struct device *consumer,
@@ -430,8 +410,6 @@ static int pmp_power_get(struct device *consumer, enum pmp_power_kind kind)
 		goto out;
 	}
 	spin_lock_irqsave(&p->lock, flags);
-	/* Reset before publishing pending: an immediate reply must not be lost. */
-	reinit_completion(&p->reply);
 	ret = pmp_vote_begin(&p->vote, kind);
 	spin_unlock_irqrestore(&p->lock, flags);
 	if (ret <= 0)
@@ -486,7 +464,6 @@ static int pmp_power_put(struct device *consumer, enum pmp_power_kind kind)
 		goto out;
 	}
 	spin_lock_irqsave(&p->lock, flags);
-	reinit_completion(&p->reply);
 	ret = pmp_vote_begin_release(&p->vote, kind);
 	spin_unlock_irqrestore(&p->lock, flags);
 	if (ret <= 0)

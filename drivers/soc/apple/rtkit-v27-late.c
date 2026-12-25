@@ -1,19 +1,14 @@
-/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
-/* Included by rtkit.c. Existing common RTKit/mailbox function bodies unchanged. */
-#include <linux/module.h>
-struct apple_rtkit_v27_scope {
-	struct apple_rtkit *rtk;
-	struct module *provider_module;
-	DECLARE_KFIFO(deferred, struct apple_mbox_msg, 64);
-	bool held, stopped, failed;
-	int error;
-	/*
-	 * Run once between the AP state's acknowledgment and the IOP request, interrupts off.
-	 * An error fails the idle.
-	 */
-	int (*after_ap)(void *data);
-	void *after_ap_data;
-};
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Apple RTKit IPC library: the late, interrupts-off stop of a display
+ * co-processor running firmware 27
+ */
+
+#include <linux/delay.h>
+#include <linux/irqflags.h>
+#include <linux/soc/apple/dcp-v27-sleep.h>
+
+#include "rtkit-internal.h"
 
 void apple_rtkit_v27_set_after_ap(struct apple_rtkit_v27_scope *s, int (*fn)(void *), void *data)
 {
@@ -51,7 +46,7 @@ int apple_rtkit_v27_disarm(struct apple_rtkit_v27_scope *s, bool stopped)
 	 * accepted packet just because precommit admission had to refuse.
 	 */
 	while (kfifo_get(&s->deferred, &msg))
-		apple_rtkit_rx_dispatch(rtk, msg.msg1, msg.msg0, false, 0);
+		apple_rtkit_replay(rtk, msg, false);
 	apple_mbox_release_rx(rtk->mbox);
 	module_put(s->provider_module);
 	put_device(rtk->mbox->dev);

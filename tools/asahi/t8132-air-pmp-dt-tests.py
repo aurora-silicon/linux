@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Build both M4 Air DTBs and check the external DCP clock requests.
+"""Build the M4 laptops' DTBs and check the external DCP clock requests.
 
-On a J713 or J715, also verify the display record indices against its
+On a J604, J713 or J715, also verify the display record indices against its
 bootloader-supplied table by passing
 --soc-device /proc/device-tree/soc/pmp@380500000/apple,tunable-soc-device
 """
@@ -86,7 +86,7 @@ def main():
     if args.soc_device:
         check_records(args.soc_device)
     with tempfile.TemporaryDirectory() as output:
-        for board in ('t8132-j713', 't8132-j715'):
+        for board in ('t8132-j604', 't8132-j713', 't8132-j715'):
             check_board(args.tree.resolve(), Path(output), board, args.dtc, args.mutation)
 
 
