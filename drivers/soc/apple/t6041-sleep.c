@@ -2799,6 +2799,13 @@ static int t6041_sleep_probe(struct platform_device *pdev)
 	static_assert(sizeof(struct t6041_s2r_mailbox) == 4 * sizeof(u64));
 	apple_sleep_set_external_resume_mailbox(s->mbox);
 	suspend_set_ops(&t6041_sleep_ops);
+	/*
+	 * drm/aurora refuses deep sleep on this SoC, where no machine has slept with it. "mem"
+	 * would then fail and leave the machine awake: it stands for s2idle, unless
+	 * mem_sleep_default=deep or a write to /sys/power/mem_sleep asks for deep.
+	 */
+	if (mem_sleep_current == PM_SUSPEND_MEM && mem_sleep_default != PM_SUSPEND_MEM)
+		mem_sleep_current = PM_SUSPEND_TO_IDLE;
 	dev_info(dev, "T6041 deep sleep at EL2 through aura's S2R mailbox\n");
 	return 0;
 }
