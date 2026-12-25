@@ -9489,9 +9489,9 @@ mod tests {
         let tt_exact = same_pair_log_through(&log, 4, 2, 0);
         let ft_prev = same_pair_log_through(&log, 4, 1, 0);
         eqs!(
-            m5_same_pair_order(3, 103, true, 1, 1, false, tt_legacy, ft_prev) =>
+            m5_same_pair_order(3, 103, true, 1, 1, false, tt_legacy, ft_prev, 0) =>
                 ord(Some(103), 1, 0),
-            m5_same_pair_order(3, 103, true, 2, 1, false, tt_exact, ft_prev) =>
+            m5_same_pair_order(3, 103, true, 2, 1, false, tt_exact, ft_prev, 0) =>
                 ord(Some(102), 1, 0),
         );
 
@@ -9501,9 +9501,9 @@ mod tests {
         let haz = check_overlap();
         checks!(haz);
         eqs!(
-            m5_same_pair_order(3, 103, true, 3, 3, false, tt_r1, tt_r1) => ord(Some(101), 1, 0),
-            m5_same_pair_order(3, 103, false, 3, 3, haz, tt_r1, tt_r1) => ord(Some(101), 1, 0),
-            m5_same_pair_order(3, 103, false, 3, 3, false, tt_r1, tt_r1) => ord(Some(101), 3, 3),
+            m5_same_pair_order(3, 103, true, 3, 3, false, tt_r1, tt_r1, 0) => ord(Some(101), 1, 0),
+            m5_same_pair_order(3, 103, false, 3, 3, haz, tt_r1, tt_r1, 0) => ord(Some(101), 1, 0),
+            m5_same_pair_order(3, 103, false, 3, 3, false, tt_r1, tt_r1, 0) => ord(Some(101), 3, 3),
         );
 
         /* Parking pair 0 clears its log entries so a replacement graph's QID never sees stale
@@ -9518,7 +9518,7 @@ mod tests {
         let post_park = same_pair_log_through(&log, high + 2, 2, 0);
         eqs!(
             post_park => Through::Newest,
-            m5_same_pair_order(1, 10, true, 2, 1, false, post_park, Through::Newest) =>
+            m5_same_pair_order(1, 10, true, 2, 1, false, post_park, Through::Newest, 0) =>
                 ord(Some(10), 1, 0),
         );
     }
