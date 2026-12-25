@@ -196,8 +196,9 @@ pub(crate) fn clear_dev_disable(dev: &kernel::device::Device) -> Result<()> {
     Ok(())
 }
 
-/// Claims the enclave for this boot; see `pm_shim.c`. Fails while the boot may
-/// still resume from hibernation. Must run before the SEP's DART is enabled.
+/// Claims the enclave for this boot; see `pm_shim.c`. Fails while a hibernation
+/// image is actively loading; otherwise records the claim so any later restore is
+/// refused. Must run before the SEP's DART is enabled.
 pub(crate) fn claim() -> Result<()> {
     // SAFETY: takes no arguments; module init may sleep.
     kernel::error::to_result(unsafe { sep_pm_claim() })

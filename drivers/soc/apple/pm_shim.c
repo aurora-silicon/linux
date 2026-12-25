@@ -706,16 +706,16 @@ void sep_pm_unregister(void)
 }
 
 /*
- * Before the module touches the enclave or its DART. A boot that may still resume from
- * hibernation leaves both to the image, unless its initramfs needs the enclave to unlock the
- * disk; the module can be loaded again once the resume is decided.
+ * Before the module touches the enclave or its DART. Refuses while a hibernation
+ * image is actively loading; otherwise records the claim so any later restore is
+ * refused rather than overwriting live DART page tables.
  */
 int sep_pm_claim(void)
 {
-	int ret = aura_hibernate_claim_sep(sep_keystore_only());
+	int ret = aura_hibernate_claim_sep();
 
 	if (ret)
-		pr_info("apple_sep: not loading: this boot may still resume from hibernation; load the module again after that\n");
+		pr_info("apple_sep: not loading: a hibernation image is being restored\n");
 	return ret;
 }
 

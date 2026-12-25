@@ -1837,9 +1837,8 @@ ASAHI_TESTS = {
                                    'panel-ignored',
                                    'cold-restore-keeps-enclave', 'restore-over-enclave',
                                    'restore-over-unloaded', 'hibernate-keystore-only',
-                                   'claim-while-pending', 'claim-while-loading',
-                                   'claim-refuses-unlock', 'claim-not-recorded',
-                                   'restore-over-claimed',
+                                   'claim-blocked-while-pending', 'claim-while-loading',
+                                   'claim-not-recorded', 'restore-over-claimed',
                                    'pmp-error-ignored',
                                    'pmp-stopped-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.

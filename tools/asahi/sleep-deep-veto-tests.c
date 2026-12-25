@@ -309,7 +309,7 @@ static bool pm_hibernate_is_loading(void)
 	return hibernate_loading;
 }
 
-static bool pm_hibernate_resume_pending(void)
+static __attribute__((unused)) bool pm_hibernate_resume_pending(void)
 {
 	assert(transition_locked);
 	return resume_pending;
@@ -552,27 +552,27 @@ int main(void)
 	sep_used = false;
 	printf("ok - a used enclave refuses the restore\n");
 
-	/* Before a resume is decided, only an initramfs that unlocks the disk gets the enclave. */
-	resume_pending = true;
-	assert(aura_hibernate_claim_sep(false) == -EBUSY && !transition_locked);
-	assert(aura_hibernate_pm_notify(NULL, PM_RESTORE_PREPARE, NULL) == NOTIFY_OK);
-	printf("ok - a pending resume keeps the enclave for the image\n");
+	/* Active image loading blocks the claim; nothing is marked claimed. */
 	hibernate_loading = true;
-	assert(aura_hibernate_claim_sep(true) == -EBUSY);
+	resume_pending = true;
+	assert(aura_hibernate_claim_sep() == -EBUSY && !aura_sep_claimed && !transition_locked);
+	assert(aura_hibernate_pm_notify(NULL, PM_RESTORE_PREPARE, NULL) == NOTIFY_OK);
 	resume_pending = false;
-	assert(aura_hibernate_claim_sep(false) == -EBUSY && !aura_sep_claimed);
+	assert(aura_hibernate_claim_sep() == -EBUSY && !aura_sep_claimed);
 	hibernate_loading = false;
 	printf("ok - nothing takes the enclave while an image loads\n");
+
+	/* Pending resume whose device never appears still lets the driver load and claim. */
 	resume_pending = true;
-	assert(aura_hibernate_claim_sep(true) == 0 && !transition_locked);
-	/* The claim alone refuses: the driver's probe may have failed after it. */
+	assert(aura_hibernate_claim_sep() == 0 && aura_sep_claimed && !transition_locked);
+	/* The claim alone refuses any later restore, even if probe failed after DART enable. */
 	assert(!sep_used && aura_hibernate_pm_notify(NULL, PM_RESTORE_PREPARE, NULL) ==
 	       notifier_from_errno(-EBUSY));
 	aura_sep_claimed = false;
 	resume_pending = false;
-	assert(aura_hibernate_claim_sep(false) == 0 && aura_sep_claimed);
+	assert(aura_hibernate_claim_sep() == 0 && aura_sep_claimed);
 	aura_sep_claimed = false;
-	printf("ok - a claimed enclave refuses the restore without a bound driver\n");
+	printf("ok - pending resume without loading lets the driver claim and refuses restore\n");
 
 	hibernate_restored_cold = true;
 	last_hib_phase = -1;

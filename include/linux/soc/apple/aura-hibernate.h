@@ -26,7 +26,7 @@ int aura_hibernate_reprobe_after_thaw(struct device *dev);
 #ifdef CONFIG_APPLE_AURA_HIBERNATE
 int aura_hibernate_boot_chosen_u64(const char *name, u64 *val);
 bool aura_hibernate_was_restored_cold(void);
-int aura_hibernate_claim_sep(bool before_resume);
+int aura_hibernate_claim_sep(void);
 int aura_hibernate_boot_chosen_subnode_visit(const char *subnode,
 					     int (*cb)(void *handle, void *ctx),
 					     void *ctx);
@@ -35,7 +35,7 @@ bool aura_hibernate_boot_reserved_mem_check(u64 pa, size_t size, bool require_no
 #else
 static inline int aura_hibernate_boot_chosen_u64(const char *name, u64 *val) { return -ENODEV; }
 static inline bool aura_hibernate_was_restored_cold(void) { return false; }
-static inline int aura_hibernate_claim_sep(bool before_resume) { return 0; }
+static inline int aura_hibernate_claim_sep(void) { return 0; }
 static inline int aura_hibernate_boot_chosen_subnode_visit(const char *subnode,
 							   int (*cb)(void *handle, void *ctx),
 							   void *ctx)

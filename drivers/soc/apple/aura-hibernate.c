@@ -117,22 +117,25 @@ static int aura_hibernate_pm_notify(struct notifier_block *nb, unsigned long act
 
 /**
  * aura_hibernate_claim_sep - Ask to take over the secure enclave in this boot.
- * @before_resume: The enclave is needed before the resume, to unlock the disk.
  *
  * To be called before anything of the enclave is touched, its DART included: that DART
  * translates for the running enclave, and an image restored later overwrites the page tables
  * this kernel gives it. The transition lock orders the claim against a restore: either the
  * restore sees the claim and is refused, or the claim waits and fails.
  *
- * Return: 0, or -EBUSY while this boot may still resume from an image (unless @before_resume)
- * or is loading one.
+ * Does not refuse on pm_hibernate_resume_pending(): if resume= names a device that never
+ * appears, that flag never clears, which would strand apple_sep for the whole boot on any
+ * distribution that loads the module normally. Recording the claim here ensures any later
+ * restore is refused cleanly instead.
+ *
+ * Return: 0, or -EBUSY while an image is actively being loaded.
  */
-int aura_hibernate_claim_sep(bool before_resume)
+int aura_hibernate_claim_sep(void)
 {
 	unsigned int flags = lock_system_sleep();
 	int ret = 0;
 
-	if (pm_hibernate_is_loading() || (pm_hibernate_resume_pending() && !before_resume))
+	if (pm_hibernate_is_loading())
 		ret = -EBUSY;
 	else
 		WRITE_ONCE(aura_sep_claimed, true);
