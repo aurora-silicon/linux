@@ -12911,6 +12911,56 @@ mod tests {
             armed_l = nd;
         }
         eqs!(lift_wobble_mods => 0);
+
+        // 6. SKSM active-work CLPC keepalive caps busy deadlines at SKSM_CLPC_KEEPALIVE_NS
+        //    (25 ms, half of AURORA_CLPC_IDLE_MS = 50 ms) while leaving idle deadlines unchanged
+        //    so idle wakeups drop to 0 Hz once drained and cleared.
+        use power::{sksm_clpc_next_check, SKSM_CLPC_KEEPALIVE_NS as KEEPALIVE_NS};
+        eqs!(
+            KEEPALIVE_NS => 25 * MS,
+            sksm_clpc_next_check(Some(WIN), true) => Some(KEEPALIVE_NS),
+            sksm_clpc_next_check(Some(10 * MS), true) => Some(10 * MS),
+            sksm_clpc_next_check(None, true) => Some(KEEPALIVE_NS),
+            sksm_clpc_next_check(Some(IDLE_RST), false) => Some(IDLE_RST),
+            sksm_clpc_next_check(None, false) => None
+        );
+        // A single 80 ms pass refreshes at 25 ms, 50 ms, 75 ms, then drains cleanly to 0 Hz.
+        let mut s_ka = ClpcBusyShare::new();
+        eqs!(s_ka.on_publish(T0) => None);
+        let (sc_k0, mut ka_armed) = sksm_clpc_schedule(
+            None, T0, sksm_clpc_next_check(s_ka.next_check(T0), true), false,
+        );
+        eqs!(sc_k0 => S::ArmMs(25), ka_armed => Some(T0 + KEEPALIVE_NS));
+        // Rapid submits within the 25 ms window must not thrash ModMs.
+        for i in 1..200u64 {
+            let now = T0 + i * 100_000;
+            let _ = s_ka.on_publish(now);
+            let (sc, nd) = sksm_clpc_schedule(
+                ka_armed, now, sksm_clpc_next_check(s_ka.next_check(now), true), false,
+            );
+            eqs!(sc => S::None);
+            ka_armed = nd;
+        }
+        // Service ticks at 25 ms, 50 ms, 75 ms keep re-arming 25 ms while active.
+        for step in 1..=3u64 {
+            let now = T0 + step * KEEPALIVE_NS;
+            let _ = s_ka.on_service(now, true);
+            let (sc, nd) = sksm_clpc_schedule(
+                ka_armed, now, sksm_clpc_next_check(s_ka.next_check(now), true), true,
+            );
+            eqs!(sc => S::ArmMs(25), nd => Some(now + KEEPALIVE_NS));
+            ka_armed = nd;
+        }
+        // Drain at 80 ms, then idle service past IDLE_RST drops to None (0 Hz).
+        eqs!(s_ka.on_drain(T0 + 80 * MS) => None);
+        let idle_clear = T0 + 80 * MS + IDLE_RST;
+        eqs!(s_ka.on_service(idle_clear, false) => Some(A::Clear));
+        eqs!(
+            sksm_clpc_schedule(
+                ka_armed, idle_clear, sksm_clpc_next_check(s_ka.next_check(idle_clear), false),
+                true,
+            ) => (S::None, None)
+        );
     }
 
     #[test]

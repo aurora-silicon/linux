@@ -486,6 +486,19 @@ pub(crate) enum ClassicPowerSchedule {
     ModMs(u32),
 }
 
+/// Maximum interval between active-work CLPC keepalive refreshes on SKSM (25 ms), half of
+/// `AURORA_CLPC_IDLE_MS` (50 ms) so long-running GPU passes never trip `aurora_clpc_idle_fn`
+/// and lose CLPC active state or `RegionC` performance effort mid-frame.
+pub(crate) const SKSM_CLPC_KEEPALIVE_NS: u64 = 25_000_000;
+
+/// Combine `ClpcBusyShare::next_check` with the active-work CLPC keepalive cadence on SKSM.
+pub(crate) fn sksm_clpc_next_check(clpc_next: Option<u64>, active: bool) -> Option<u64> {
+    if active {
+        Some(clpc_next.map_or(SKSM_CLPC_KEEPALIVE_NS, |ns| ns.min(SKSM_CLPC_KEEPALIVE_NS)))
+    } else {
+        clpc_next
+    }
+}
 /// Decide how the SKSM CLPC busy-share path should schedule `classic_power_work` and what pending
 /// deadline to record.
 ///
