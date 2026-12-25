@@ -8175,12 +8175,13 @@ impl Firmware {
                 self.clear_slot_if_idle(idx as u32, &ent.slot);
             }
         }
+        let clpc_seq = self.clpc_poke_seq();
         let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
         let queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
         drop(slots);
         if drained {
             self.maybe_clear_pmp_gpu_busy();
-            self.sksm_clpc_busy_drained();
+            self.sksm_clpc_busy_drained(clpc_seq);
         }
         if retired != 0 { self.note_m5_busy(); }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
@@ -9383,6 +9384,7 @@ impl Firmware {
             }
             (retired, left)
         });
+        let clpc_seq = self.clpc_poke_seq();
         let drained = (self.spec.is_classic_or_tier3() || retired != 0)
             && !self.any_active_in_flight_locked(&slots);
         let queue_idle_fl =
@@ -9395,7 +9397,7 @@ impl Firmware {
         if drained {
             if self.spec.is_classic() { self.classic_power_drained(); }
             self.maybe_clear_pmp_gpu_busy();
-            self.sksm_clpc_busy_drained();
+            self.sksm_clpc_busy_drained(clpc_seq);
         }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
         self.note_m5_busy();
@@ -10865,10 +10867,18 @@ impl Firmware {
         };
         if let Some(prev) = prev {
             shim::clpc_set_power_mw(prev.raw(), 0);
-            shim::clpc_set_effort(prev.raw(), core::ptr::null_mut(), false);
+            shim::clpc_set_effort(prev.raw(), core::ptr::null_mut(), false, false);
+            shim::clpc_set_in_flight_cb(prev.raw(), None, core::ptr::null_mut());
             shim::clpc_quiesce(prev.raw());
         }
         self.m5_effort.lock().reset();
+        if next_raw != 0 {
+            shim::clpc_set_in_flight_cb(
+                next_raw as usize as *mut shim::ClpcCtx,
+                Some(clpc_in_flight_cb),
+                core::ptr::from_ref(self) as *mut c_void,
+            );
+        }
         self.restore_clpc_effort();
         if next_raw != 0 { self.clpc_raw.store(next_raw, Ordering::Release); }
     }
@@ -10881,7 +10891,12 @@ impl Firmware {
                 if !pol.is_null() {
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(region_c_effort_offset(self.spec)) };
-                    shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.has_demand_effort());
+                    shim::clpc_set_effort(
+                        cur.raw(),
+                        effort_ptr,
+                        self.spec.has_demand_effort(),
+                        self.spec.has_split_effort_hold(),
+                    );
                 }
             }
         }
@@ -10998,7 +11013,19 @@ impl Firmware {
         self.apply_classic_clpc_busy(action);
     }
 
-    fn sksm_clpc_busy_drained(&self) {
+    #[inline]
+    fn clpc_poke_seq(&self) -> u64 {
+        if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *const shim::ClpcCtx;
+        let seq = if !raw.is_null() { shim::clpc_poke_seq(raw) } else { 0 };
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
+        seq
+    }
+
+    fn sksm_clpc_busy_drained(&self, poke_seq: u64) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         let action = {
             let mut p = self.classic_power.lock();
@@ -11017,6 +11044,12 @@ impl Firmware {
             action
         };
         self.apply_classic_clpc_busy(action);
+        if self.clpc_raw.load(Ordering::Relaxed) != 0 {
+            self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+            let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+            if !raw.is_null() { shim::clpc_drained(raw, poke_seq); }
+            self.clpc_poking.fetch_sub(1, Ordering::Release);
+        }
     }
 
     fn sksm_clpc_busy_service(&self) {
@@ -11109,6 +11142,16 @@ impl Firmware {
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
         self.note_m5_thermal_activity();
+    }
+
+    #[inline]
+    pub(crate) fn repoke_clpc_effort(&self) {
+        if self.clpc_raw.load(Ordering::Relaxed) != 0 {
+            self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+            let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+            if !raw.is_null() { shim::clpc_repoke_effort(raw); }
+            self.clpc_poking.fetch_sub(1, Ordering::Release);
+        }
     }
 
     pub(crate) fn note_m5_submission_history(&self, submissions: u8) {
@@ -14866,7 +14909,7 @@ impl Firmware {
         self.m5_effort.lock().reset();
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
-            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false);
+            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false, false);
         }
     }
 
@@ -15698,10 +15741,18 @@ impl Firmware {
     }
 }
 
+unsafe extern "C" fn clpc_in_flight_cb(arg: *mut c_void) -> bool {
+    // SAFETY: registered by `Firmware::set_clpc_ctx` on the pinned `Firmware`
+    // and cleared under `ctx->lock` before `Firmware` can be dropped.
+    let fw = unsafe { &*(arg as *const Firmware) };
+    fw.any_work_in_flight()
+}
+
 #[pinned_drop]
 impl PinnedDrop for Firmware {
     fn drop(self: Pin<&mut Self>) {
         self.shutdown();
+        self.set_clpc_ctx(None);
         shim::hrtimer_destroy(swap_ptr(&self.tier3_recheck_timer));
         shim::hrtimer_destroy(swap_ptr(&self.classic_coalesce_timer));
         for dw in [
