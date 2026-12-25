@@ -313,6 +313,8 @@ impl Tier3QueueCursor {
 #[derive(Copy, Clone, Debug)]
 struct Tier3RenderFlight {
     stamp: u64,
+    /// The stamp of its TA command, from the TA queue's own counter.
+    ta_stamp: u64,
     fs_qi: u8,
     failed: bool,
     q_stamp: u64,
@@ -459,12 +461,13 @@ impl Tier3CursorGate {
     }
 
     pub(crate) fn push_render(&mut self, fs_stamp: u64, ta_ordinal: u64, fs_ordinal: u64) {
-        self.push_render_q(fs_stamp, 0, fs_stamp, ta_ordinal, fs_ordinal);
+        self.push_render_q(fs_stamp, fs_stamp, 0, fs_stamp, ta_ordinal, fs_ordinal);
     }
 
     pub(crate) fn push_render_q(
         &mut self,
         fs_stamp: u64,
+        ta_stamp: u64,
         fs_qi: usize,
         q_stamp: u64,
         ta_ordinal: u64,
@@ -474,6 +477,7 @@ impl Tier3CursorGate {
             let idx = (self.render_head + self.render_len) & (RENDER_FLIGHT_RING - 1);
             self.render_flights[idx] = Tier3RenderFlight {
                 stamp: fs_stamp,
+                ta_stamp,
                 fs_qi: fs_qi as u8,
                 failed: false,
                 q_stamp,
@@ -498,6 +502,18 @@ impl Tier3CursorGate {
             i += 1;
         }
         None
+    }
+
+    /// Returns the render slot's stamp of the flight whose TA command carries `ta_stamp`.
+    ///
+    /// The two stamps differ once a submission has failed partway: it gives its render stamp
+    /// back, but not its TA stamp, because its TA command may already be in the queue. The
+    /// flight still waits for its 3D stamps, so this does not mark it `failed`.
+    pub(crate) fn render_stamp_of_ta(&self, ta_stamp: u64) -> Option<u64> {
+        (0..self.render_len)
+            .map(|i| &self.render_flights[(self.render_head + i) & (RENDER_FLIGHT_RING - 1)])
+            .find(|f| (f.ta_stamp ^ ta_stamp) & 0x00ff_ffff == 0)
+            .map(|f| f.stamp)
     }
 
     pub(crate) fn pop_back_render(&mut self) {
@@ -1096,7 +1112,11 @@ pub(crate) fn tier3_pick_comp_queue(
     queue_id: u32,
     sticky_qi: Option<usize>,
     in_flight: &[usize; COMP_QUEUES],
+    single: bool,
 ) -> usize {
+    if single {
+        return 0;
+    }
     if let Some(q) = sticky_qi {
         return q.min(COMP_QUEUES - 1);
     }
@@ -1132,7 +1152,7 @@ pub(crate) const TIER3_DB_TA: u8 = 1 << 2;
 /// Initial and maximum TVB blocks held by one Tier 3 parameter buffer.
 /// 64 blocks (8 MiB) prevents TA/FS pipelining stalls across 4 concurrent 1080p
 /// geometry scenes before overflow stats trigger proactive growth; maximum matches
-/// `PB_MAX_BLOCKS` (6579 blocks / ~822 MiB, sized by `PB_BLOCK_LIST_BYTES`).
+/// `PB_MAX_BLOCKS` (6578 blocks / ~822 MiB, one less than `PB_BLOCK_LIST_BYTES` has room for).
 const INITIAL_TVB_BLOCKS: u32 = 64;
 const MAX_TVB_BLOCKS: u32 = PB_MAX_BLOCKS as u32;
 
@@ -2126,7 +2146,7 @@ impl Tier3Runtime {
         for qi in 0..COMP_QUEUES {
             in_flight[qi] = self.comp_slots[qi].in_flight();
         }
-        tier3_pick_comp_queue(queue_id, sticky_qi, &in_flight)
+        tier3_pick_comp_queue(queue_id, sticky_qi, &in_flight, self.soc.single_compute_queue())
     }
 
     /// Decodes a Tier 3 firmware stamp word (`stamp_seq << 8`) into its `StampSlot` sequence.
@@ -3499,6 +3519,13 @@ impl Tier3Runtime {
         ])
     }
 
+    /// Whether a render that waits for compute is held back on the CPU instead of being published
+    /// with a hardware wait. With one compute queue that wait can cover other programs' long jobs,
+    /// and a published render keeps their renders out (`tier3_vm_switch_blocked`).
+    pub(crate) const fn render_waits_on_cpu(&self) -> bool {
+        self.soc.single_compute_queue()
+    }
+
     #[inline]
     pub(crate) fn source_gen(&self) -> u64 {
         TIER3_SOURCE_GEN_TAG | u64::from(self.recovery_gen.load(Ordering::Acquire))
@@ -4671,7 +4698,7 @@ impl Tier3Runtime {
                 .map_err(|_| EINVAL)?;
             }
 
-            let ta_stamp = s.ta_queue.next_stamp();
+            let (ta_stamp_val, ta_stamp_wire) = s.ta_queue.next_stamp_pair();
             let (q_stamp_val, q_stamp_wire) = s.fs_queues[bidx].next_stamp_pair();
             let mut ta_ptrs = [0u64; TIER3_MAX_EXT_BARRIERS + 2];
             let mut fs_ptrs = [0u64; TIER3_MAX_EXT_BARRIERS + 3];
@@ -4691,7 +4718,7 @@ impl Tier3Runtime {
                 tok.slot,
                 prev_fs.map(|(qi, st, _)| (qi, st)),
                 need_fs_barrier,
-                ta_stamp,
+                ta_stamp_wire,
                 q_stamp_wire,
                 &filtered_ta_waits[..n_ta_waits],
                 &filtered_fs_waits[..n_fs_waits],
@@ -4711,6 +4738,7 @@ impl Tier3Runtime {
             let (fs_head, fs_ord) = s.fs_queues[bidx].push_commands(&fs_ptrs[..fs_len])?;
             self.cursor_gate.lock().push_render_q(
                 fs_stamp_val,
+                ta_stamp_val,
                 bidx,
                 q_stamp_val,
                 ta_ord,
@@ -4959,7 +4987,11 @@ impl Tier3Runtime {
                                 }
                             }
                         } else if pipe_type == 0 {
-                            let _ = self.render_slot.mark_entry_failed(stamp_val, err);
+                            let render_stamp =
+                                self.cursor_gate.lock().render_stamp_of_ta(stamp_val);
+                            if let Some(render_stamp) = render_stamp {
+                                let _ = self.render_slot.mark_entry_failed(render_stamp, err);
+                            }
                         }
                         self.recovery_gen.fetch_add(1, Ordering::AcqRel);
                         if queue_va != 0 {

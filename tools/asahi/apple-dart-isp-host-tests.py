@@ -90,6 +90,7 @@ FUNCTIONS = (
     "apple_dart_isp_host_restore",
     "apple_dart_free_master",
     "apple_dart_consumer_link_flags",
+    "apple_dart_name_streams",
     "apple_dart_probe_device",
     "apple_dart_release_device",
 )
@@ -134,6 +135,8 @@ typedef u64 dma_addr_t;
 #define dev_err(dev, fmt, ...) ((void)(dev), errors_logged++)
 #define dev_dbg(dev, fmt, ...) ((void)(dev))
 #define dev_err_ratelimited(dev, fmt, ...) ((void)(dev))
+
+#define guard(kind) int *guarded __attribute__((cleanup(guard_exit))) = guard_enter
 
 #define DART_T8110 2
 #define DL_FLAG_STATELESS BIT(0)
@@ -199,7 +202,21 @@ struct apple_dart {
 	u8 remap_target[256];
 	void *sleep_record;
 	bool state_saved;
+	int lock;
+	struct device *sid2dev[DART_MAX_STREAMS];
 };
+
+static int *guard_enter(int *lock)
+{
+	assert(!*lock);
+	*lock = 1;
+	return lock;
+}
+
+static void guard_exit(int **lock)
+{
+	**lock = 0;
+}
 
 static int errors_logged;
 static bool sim_locked;
@@ -445,7 +462,7 @@ static void test_probe_managed_links(void)
 	struct device isp_dev = { .has_fwspec = true, .registered = true };
 	struct device d0_dev = { 0 }, d1_dev = { 0 }, d2_dev = { 0 };
 	struct apple_dart d0 = { .dev = &d0_dev, .isp_host = true };
-	struct apple_dart d1 = { .dev = &d1_dev, .isp_host = true };
+	struct apple_dart d1 = { .dev = &d1_dev, .isp_host = true, .num_streams = 16 };
 	struct apple_dart d2 = { .dev = &d2_dev, .isp_host = true };
 	struct apple_dart_master_cfg *cfg;
 
@@ -455,6 +472,7 @@ static void test_probe_managed_links(void)
 	cfg->stream_maps[0].dart = &d0;
 	cfg->stream_maps[1].dart = &d1;
 	cfg->stream_maps[2].dart = &d2;
+	__set_bit(6, cfg->stream_maps[1].sidmap);
 	isp_dev.iommu_priv = cfg;
 
 	sim_link_count = 0;
@@ -467,6 +485,7 @@ static void test_probe_managed_links(void)
 	struct iommu_device *res = apple_dart_probe_device(&isp_dev);
 	assert(IS_ERR(res) && PTR_ERR(res) == -ENODEV);
 	assert(isp_dev.iommu_priv == NULL);
+	assert(!d1.sid2dev[6]);
 	assert(sim_link_add_calls == 3);
 	assert(sim_link_del_calls == 0);
 	assert(sim_link_remove_calls == 0);
@@ -481,6 +500,7 @@ static void test_probe_managed_links(void)
 	cfg->stream_maps[0].dart = &d0;
 	cfg->stream_maps[1].dart = &d1;
 	cfg->stream_maps[2].dart = &d2;
+	__set_bit(6, cfg->stream_maps[1].sidmap);
 	isp_dev.iommu_priv = cfg;
 
 	sim_link_count = 0;
@@ -492,11 +512,13 @@ static void test_probe_managed_links(void)
 
 	res = apple_dart_probe_device(&isp_dev);
 	assert(res == &d0.iommu);
+	assert(d1.sid2dev[6] == &isp_dev);
 	assert(active_link_count() == 3);
 	for (int i = 0; i < 3; i++)
 		assert(sim_links[i].flags == DL_FLAG_PM_RUNTIME);
 
 	apple_dart_release_device(&isp_dev);
+	assert(!d1.sid2dev[6]);
 	assert(sim_link_del_calls == 0);
 	assert(sim_link_remove_calls == 0);
 	assert(active_link_count() == 3);

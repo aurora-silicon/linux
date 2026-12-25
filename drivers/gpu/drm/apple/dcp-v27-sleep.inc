@@ -2064,10 +2064,16 @@ static int dcp_v27_sleep_restart(struct apple_dcp *dcp)
 static int dcp_v27_sleep_resume(struct apple_dcp *dcp)
 {
 	bool dark = dcp_v27_ext_dark(dcp->sleep_v27);
+	bool idle_dark = dcp->sleep_v27 && dcp->sleep_v27->ext_idle_dark;
 	int ret = dcp_v27_sleep_restart(dcp);
 
-	if (dark)
+	if (dark) {
+		if (!ret && idle_dark && !pm_dark_wake() && dcp->hdmi_hpd_irq) {
+			dcp_fabric_hdmi_resume(dcp);
+			dcp_fabric_hdmi_converter_idle(dcp);
+		}
 		return ret;
+	}
 	/* Also when the restart failed: the port can go to another pipeline. */
 	dcp_v27_ext_replug(dcp, !ret);
 	if (!ret && dcp_ext_idle_capable(dcp))
@@ -2092,15 +2098,18 @@ static void dcp_v27_dark_replug_owed(struct apple_dcp *dcp)
 
 static bool dcp_v27_ext_idle_capable(struct apple_dcp *dcp)
 {
-	return dcp_v27_external(dcp) &&
-	       dcp_v27_sleep_selected(dcp) &&
-	       iomfb_v27_sleep_described(dcp) &&
-	       v27_cycle_power &&
-	       v27_cycle_disp_rewrite &&
-	       v27_ext_cycles &&
-	       apple_sleep_m5_dispext_power_ready(dcp->dev) &&
-	       !dcp->fixed_phy && !dcp->hdmi_hpd &&
-	       dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA;
+	if (!dcp_v27_external(dcp) ||
+	    !dcp_v27_sleep_selected(dcp) ||
+	    !iomfb_v27_sleep_described(dcp) ||
+	    !v27_cycle_power ||
+	    !v27_cycle_disp_rewrite ||
+	    !v27_ext_cycles ||
+	    !apple_sleep_m5_dispext_power_ready(dcp->dev))
+		return false;
+	if (dcp->fixed_connector_type == DRM_MODE_CONNECTOR_HDMIA ||
+	    dcp->fixed_phy || dcp->hdmi_hpd)
+		return dcp->hdmi_hpd && dcp->hdmi_hpd_irq;
+	return true;
 }
 
 static int dcp_v27_ext_idle_prepare(struct apple_dcp *dcp)

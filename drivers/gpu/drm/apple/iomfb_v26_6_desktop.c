@@ -158,33 +158,6 @@ static bool iomfb_check_callback_exact_v26_6_desktop(int tag, u32 in_len, u32 ou
 }
 
 /*
- * unmap_piodma (D202): the buffer id, the id again, the DVA (unaligned) and a
- * trailing word. The older firmware sends the DVA after a virtual address.
- */
-struct dcp_unmap_buf_req_v26_6 {
-	__le64 buffer;
-	__le32 id;
-	__le64 dva;
-	__le32 unk;
-} __packed;
-static_assert(sizeof(struct dcp_unmap_buf_req_v26_6) == 24);
-
-static bool trampoline_unmap_piodma_v26_6(struct apple_dcp *dcp, int tag,
-					  void *out, void *in)
-{
-	const struct dcp_unmap_buf_req_v26_6 *wire = in;
-	struct dcp_unmap_buf_resp request = {
-		.buffer = get_unaligned_le64(&wire->buffer),
-		.dva = get_unaligned_le64(&wire->dva),
-	};
-
-	trace_iomfb_callback(dcp, tag, "dcpep_cb_unmap_piodma");
-	dcpep_unmap_piodma(dcp, &request);
-
-	return true;
-}
-
-/*
  * release_mem_desc (D454): the firmware sends the 32-bit descriptor id and
  * wants a 32-bit result, where the older firmware took a byte.
  */

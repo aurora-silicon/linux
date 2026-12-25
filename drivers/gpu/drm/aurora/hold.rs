@@ -673,13 +673,13 @@ mod tests {
         let bo = rig.map(&vm, &client, VA, CACHED)?;
         assert_eq!(gem::madvise(&bo, true)?, 1);
         let command = Command::start(&vm)?;
-        assert_eq!(vm.purge_advised_pages(u64::MAX).1, SIZE);
+        assert_eq!(vm.purge_advised_pages(u64::MAX, None).1, SIZE);
         assert_eq!(bo.resident_bytes(), SIZE);
 
         /* Lost for the client from here on, whatever it does next. */
         assert_eq!(gem::madvise(&bo, false)?, 0);
         assert!(vm.bind_bo(rig.device(), &bo, VA, 0, SIZE, CACHED, false).is_err());
-        assert_eq!(vm.purge_advised_pages(u64::MAX), (0, 0));
+        assert_eq!(vm.purge_advised_pages(u64::MAX, None), (0, 0));
 
         command.retire();
         rig.reaper.flush();
@@ -690,7 +690,7 @@ mod tests {
         /* Without a job, at once. */
         let bo = rig.map(&vm, &client, VA + SIZE, CACHED)?;
         assert_eq!(gem::madvise(&bo, true)?, 1);
-        let (freed, waits) = vm.purge_advised_pages(u64::MAX);
+        let (freed, waits) = vm.purge_advised_pages(u64::MAX, None);
         assert!(freed >= SIZE);
         assert_eq!(waits, 0);
         assert_eq!(bo.resident_bytes(), 0);
@@ -709,7 +709,7 @@ mod tests {
         let command = Command::start(&vm)?;
         rig.unmap(&vm, VA)?;
         assert_eq!(gem::madvise(&bo, true)?, 1);
-        assert_eq!(vm.purge_advised_pages(u64::MAX).1, SIZE);
+        assert_eq!(vm.purge_advised_pages(u64::MAX, None).1, SIZE);
         assert_eq!(bo.resident_bytes(), SIZE);
 
         command.retire();
@@ -828,7 +828,7 @@ mod tests {
         assert_eq!(client.next_wait.load(Ordering::Relaxed), next_wait);
         /* Reclaim does not wait, and leaves the client's cached objects alone. */
         assert_eq!(gem::madvise(&kept, true)?, 1);
-        let _ = one.purge_advised_pages(u64::MAX);
+        let _ = one.purge_advised_pages(u64::MAX, None);
         assert_eq!(gem::madvise(&kept, false)?, 1);
         assert_eq!(client.waiting(), HOLD_LIMIT + 3 * SIZE);
         client.note_freed(HOLD_LIMIT);
@@ -1277,7 +1277,7 @@ mod tests {
 
         let vms = [(vm.clone(), ()), (idle_vm.clone(), ())];
         let reclaim = |count_held: bool| {
-            reclaim_vms(&vms, Some(&vm), BIG, count_held, || {}, |_, _, _| true)
+            reclaim_vms(&vms, Some(&vm), BIG, count_held, None, || {}, |_, _, _| true)
         };
         assert!(reclaim(true) >= BIG);
         assert_eq!(client.waiting(), BIG);

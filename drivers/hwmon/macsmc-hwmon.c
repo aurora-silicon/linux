@@ -21,6 +21,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
 #include <linux/ctype.h>
@@ -73,6 +74,8 @@
 #define MACSMC_FAN_LEASE_MIN_S		10U
 #define MACSMC_FAN_LEASE_MAX_S		3600U
 #define MACSMC_FAN_WATCH_MS		2000
+/* A kernel request lowers a fan from its maximum to its minimum in this time. */
+#define MACSMC_FAN_RAMP_DOWN_MS		30000
 
 static unsigned int fan_lease_s = 120;
 module_param(fan_lease_s, uint, 0644);
@@ -127,12 +130,16 @@ struct macsmc_hwmon_fan {
 	bool manual;
 	/* The request ended, but the hardware mode is uncertain. */
 	bool release_pending;
-	/* The device tree allows a manual speed from userspace. */
+	/* The device tree says that the SMC takes a manual speed for this fan. */
 	bool manual_control;
+	/* Userspace may set it: manual_control, on a machine with guard keys. */
+	bool user_control;
 	/* Manual for a kernel thermal policy (macsmc_hwmon_fans_request()). */
 	bool kernel;
 	/* Both GPU request APIs address the same policy, with different masks. */
 	unsigned int gpu_permille;
+	/* Its step in rpm: a target that moves by less is kept, also by the watch. */
+	unsigned int gpu_step;
 	/* SMC target/speed floor captured before taking manual control. */
 	long smc_floor;
 	/* A userspace target lapses here unless it is written again. */
@@ -142,6 +149,9 @@ struct macsmc_hwmon_fan {
 	/* Direct manual request has not shown manual mode yet; watch looks until then. */
 	bool late;
 	unsigned long late_until;
+	/* The kernel's demand (permille) as of ramp_jiffies; it falls from there. */
+	unsigned int ramp_permille;
+	unsigned long ramp_jiffies;
 };
 
 struct macsmc_hwmon_sensors {
@@ -203,6 +213,8 @@ struct macsmc_hwmon_fans {
 	int temp_mc;
 	/* Profile ceiling on the thermal request only, in permille. */
 	unsigned int profile_limit;
+	/* MACSMC_FAN_RAMP_DOWN_MS; 0 lowers the fans at once. */
+	unsigned int ramp_ms;
 	/* Apply thermal requests, enforce the guard and expire leases. */
 	struct delayed_work watch;
 };
@@ -241,11 +253,13 @@ struct macsmc_hwmon {
 	int die_hot_mc;
 	bool die_limits_valid;
 	/*
-	 * The device tree die zone's latest reading, and the reading its
-	 * previous trend was taken from (die_lock).
+	 * The device tree die zone's latest reading, whether a trend was
+	 * taken from it, and the reading the trend before that was taken
+	 * from (die_lock).
 	 */
 	int die_sample;
 	bool die_sample_valid;
+	bool die_sample_judged;
 	int die_trend_ref;
 	bool die_trend_ref_valid;
 	/* CPU clusters (policy->cpu) whose higher states these zones own */
@@ -541,6 +555,7 @@ static void macsmc_hwmon_fan_released(struct macsmc_hwmon *hwmon,
 	fan->kernel = false;
 	fan->guard_held = false;
 	fan->smc_floor = 0;
+	fan->ramp_permille = 0;
 	hwmon->fan.manual--;
 }
 
@@ -878,11 +893,32 @@ mode_result:
 
 /*
  * Whether userspace may set this fan's speed: only fans whose device tree
- * node has apple,fan-manual-control. On other fans fanX_target is read-only.
+ * node has apple,fan-manual-control, and only with apple,fan-guard-keys. On
+ * other fans fanX_target is read-only.
  */
 static bool macsmc_hwmon_fan_user_control(const struct macsmc_hwmon_fan *fan)
 {
-	return fan->mode.macsmc_key && fan->manual_control;
+	return fan->mode.macsmc_key && fan->user_control;
+}
+
+/*
+ * The SMC does no thermal management of a manual fan, so without guard keys
+ * nothing would raise a fan that userspace holds low on a hot machine. Kernel
+ * requests only ever add cooling and don't need the guard.
+ */
+static void macsmc_hwmon_fans_init_user_control(struct macsmc_hwmon *hwmon)
+{
+	bool refused = false;
+	u32 i;
+
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+		fan->user_control = fan->manual_control && hwmon->fan.guard_listed;
+		refused |= fan->manual_control && !fan->user_control;
+	}
+	if (refused)
+		dev_info(hwmon->dev, "no apple,fan-guard-keys: fan speeds are read-only\n");
 }
 
 /*
@@ -1071,22 +1107,91 @@ static unsigned int macsmc_fan_thermal_demand(const struct macsmc_hwmon *hwmon)
 	return fans->temp_valid ? min(demand, fans->profile_limit) : demand;
 }
 
-static unsigned int macsmc_hwmon_fan_demand(struct macsmc_hwmon *hwmon,
-					    struct macsmc_hwmon_fan *fan)
+/* What the kernel policies ask of a fan now. */
+static unsigned int macsmc_hwmon_fan_wanted(const struct macsmc_hwmon *hwmon,
+					    const struct macsmc_hwmon_fan *fan)
 {
 	unsigned int thermal = fan->manual_control ? macsmc_fan_thermal_demand(hwmon) : 0;
 
 	return max(thermal, fan->gpu_permille);
 }
 
+/*
+ * The demand to apply. It follows the policies up at once, but falls no faster
+ * than from full speed to the minimum in ramp_ms. A load that comes and goes
+ * within seconds moves the die by 10 to 20 C, and both the GPU governor and the
+ * end of the guard's hold would otherwise make the fans follow it.
+ */
+static unsigned int macsmc_hwmon_fan_demand(struct macsmc_hwmon *hwmon,
+					    struct macsmc_hwmon_fan *fan)
+{
+	unsigned int wanted = macsmc_hwmon_fan_wanted(hwmon, fan);
+	unsigned int ramp_ms = hwmon->fan.ramp_ms;
+
+	if (ramp_ms) {
+		unsigned int ms = min(jiffies_to_msecs(jiffies - fan->ramp_jiffies), ramp_ms);
+		unsigned int fallen = ms * 1000 / ramp_ms;
+
+		if (wanted + fallen < fan->ramp_permille)
+			return fan->ramp_permille - fallen;
+	}
+	fan->ramp_permille = wanted;
+	fan->ramp_jiffies = jiffies;
+	return wanted;
+}
+
+/*
+ * Change what the GPU policy asks of a fan. The old request counts until now: a
+ * governor holds it for longer than the ramp, and on a machine without a guard
+ * nothing calls macsmc_hwmon_fan_demand() meanwhile.
+ */
+static void macsmc_hwmon_fan_set_gpu(struct macsmc_hwmon *hwmon,
+				     struct macsmc_hwmon_fan *fan, unsigned int permille)
+{
+	if (fan->kernel)
+		macsmc_hwmon_fan_demand(hwmon, fan);
+	fan->gpu_permille = permille;
+}
+
+/*
+ * Whether the watch has to go on: a fan is still on its way down, or nothing is
+ * asked of it any more and the SMC has not taken it back yet.
+ */
+static bool macsmc_hwmon_fan_ramping(const struct macsmc_hwmon *hwmon,
+				     const struct macsmc_hwmon_fan *fan)
+{
+	unsigned int wanted = macsmc_hwmon_fan_wanted(hwmon, fan);
+
+	return fan->kernel && (!wanted || fan->ramp_permille > wanted);
+}
+
+/*
+ * Whether a fan is in manual mode for us, as far as the SMC tells. Firmware can
+ * reclaim one on its own, and a pending release may have ended manual mode.
+ */
+static bool macsmc_hwmon_fan_held(struct macsmc_hwmon *hwmon, struct macsmc_hwmon_fan *fan)
+{
+	u8 mode;
+
+	if (!fan->manual || fan->release_pending)
+		return false;
+	return !(fan->mode.info.flags & APPLE_SMC_READABLE) ||
+	       macsmc_hwmon_fan_read_mode(hwmon, fan, &mode) ||
+	       mode == MACSMC_FAN_MODE_MANUAL;
+}
+
 /* Called under fan.lock, only after resolving leases and guard ownership. */
 static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 				   struct macsmc_hwmon_fan *fan, unsigned int step)
 {
-	unsigned int demand = macsmc_hwmon_fan_demand(hwmon, fan);
 	long min, max, now, target, thermal;
+	unsigned int demand;
 	int ret;
 
+	/* The ramp lowers a fan that is still ours. It takes none back. */
+	if (!macsmc_hwmon_fan_wanted(hwmon, fan) && !macsmc_hwmon_fan_held(hwmon, fan))
+		fan->ramp_permille = 0;
+	demand = macsmc_hwmon_fan_demand(hwmon, fan);
 	if (!demand)
 		return macsmc_hwmon_fan_set_auto(hwmon, fan);
 
@@ -1136,6 +1241,10 @@ static void macsmc_hwmon_fans_guard_release(struct macsmc_hwmon *hwmon, long hot
 
 		if (!fan->guard_held && !fan->release_pending)
 			continue;
+		if (fan->guard_held && hwmon->fan.ramp_ms) {
+			fan->ramp_permille = 1000;
+			fan->ramp_jiffies = jiffies;
+		}
 		if (macsmc_hwmon_fan_apply(hwmon, fan, 0) < 0) {
 			dev_warn_ratelimited(hwmon->dev, "%s: cannot hand back to the SMC, retrying\n",
 					     fan->label);
@@ -1213,9 +1322,10 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 			retry = true;
 			continue;
 		}
-		if (!fan->manual && !macsmc_hwmon_fan_demand(hwmon, fan))
+		if (!fan->manual && !macsmc_hwmon_fan_wanted(hwmon, fan))
 			continue;
-		if (macsmc_hwmon_fan_apply(hwmon, fan, 0) < 0)
+		if (macsmc_hwmon_fan_apply(hwmon, fan, fan->gpu_permille ? fan->gpu_step : 0) < 0 ||
+		    macsmc_hwmon_fan_ramping(hwmon, fan))
 			retry = true;
 	}
 
@@ -1244,7 +1354,7 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	/* While the guard holds the fans at their maximum, only it hands them back. */
 	if (hwmon->fan.guard_hot)
 		return -EAGAIN;
-	if (!val && !macsmc_hwmon_fan_demand(hwmon, fan))
+	if (!val && !macsmc_hwmon_fan_wanted(hwmon, fan))
 		return macsmc_hwmon_fan_auto(hwmon, fan);
 	if (hwmon->fan.stopped)
 		return -EBUSY;
@@ -1279,8 +1389,9 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	if (!ret)
 		ret = macsmc_hwmon_fan_manual(hwmon, fan, true);
 	if (!ret) {
-		/* Userspace takes the fan over from a kernel policy. */
+		/* Userspace takes the fan over from a kernel policy, and its ramp ends. */
 		fan->kernel = false;
+		fan->ramp_permille = 0;
 		ret = macsmc_hwmon_write_key(hwmon->smc, &fan->set, clamp(val, min, max));
 		if (ret >= 0) {
 			fan->lease_until = jiffies + macsmc_hwmon_lease_jiffies();
@@ -1311,7 +1422,7 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 	/* Even while hot: the guard hands the fans back to what is still requested. */
 	for (i = 0; !permille && i < hwmon->fan.count; i++)
 		if (!manual_only || hwmon->fan.fans[i].manual_control)
-			hwmon->fan.fans[i].gpu_permille = 0;
+			macsmc_hwmon_fan_set_gpu(hwmon, &hwmon->fan.fans[i], 0);
 
 	if (hwmon->fan.guard_hot)
 		return permille ? -ENODEV : 0;
@@ -1330,18 +1441,23 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 		if (hwmon->fan.guard_hot || (fan->manual && !fan->kernel))
 			continue;
 
-		fan->gpu_permille = permille;
+		macsmc_hwmon_fan_set_gpu(hwmon, fan, permille);
+		fan->gpu_step = min_step_rpm;
 		err = macsmc_hwmon_fan_apply(hwmon, fan, min_step_rpm);
 		if (err < 0) {
 			fan->gpu_permille = 0;
 			if (!permille && err == -EBUSY)
 				macsmc_hwmon_fan_pending(fan);
-			if (fan->release_pending || hwmon->fan.cooling_state)
+			if (fan->release_pending || hwmon->fan.cooling_state ||
+			    macsmc_hwmon_fan_ramping(hwmon, fan))
 				macsmc_hwmon_fans_retry(hwmon);
 			if (!ret)
 				ret = err;
-		} else if (first < 0) {
-			first = err;
+		} else {
+			if (first < 0)
+				first = err;
+			if (macsmc_hwmon_fan_ramping(hwmon, fan))
+				macsmc_hwmon_fans_retry(hwmon);
 		}
 	}
 
@@ -1364,7 +1480,8 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
  * macsmc_hwmon_fans_request() - set the fans for a kernel thermal policy
  * @dev: the bound macsmc-hwmon device; the caller holds its device lock
  * @permille: each fan's target as a share of its minimum-to-maximum range;
- *	0 hands the fans this interface set back to the SMC
+ *	0 hands the fans this interface set back to the SMC, once they have
+ *	slowed down to their minimum (MACSMC_FAN_RAMP_DOWN_MS)
  * @min_step_rpm: a fan already set by this interface whose target is closer
  *	than this to the new one keeps its target
  *
@@ -1389,7 +1506,8 @@ EXPORT_SYMBOL_GPL(macsmc_hwmon_fans_request);
  * macsmc_hwmon_fans_request_manual() - set DT-manual fans for a kernel policy
  * @dev: the bound macsmc-hwmon device; the caller holds its device lock
  * @permille: each fan's target as a share of its minimum-to-maximum range;
- *	0 hands the fans this interface set back to the SMC
+ *	0 hands the fans this interface set back to the SMC, once they have
+ *	slowed down to their minimum (MACSMC_FAN_RAMP_DOWN_MS)
  * @min_step_rpm: minimum delta before updating an already kernel-owned target
  *
  * Like macsmc_hwmon_fans_request(), but only drives fans whose device tree
@@ -2525,9 +2643,10 @@ static const struct thermal_zone_device_ops macsmc_hwmon_die_ops = {
  *    cooling states hold.
  *
  * The reading is the one the core took for this update: the zone lock spans
- * the core's get_temp and the governor's get_trend calls, and only get_trend
- * moves the reference, so reads of the zone from user space do not change the
- * trend.
+ * the core's get_temp and the governor's get_trend calls. The governor asks
+ * once per trip, and every trip has to see the same step, so a reading becomes
+ * the reference when the next one replaces it, and only if a trend was taken
+ * from it: reads of the zone from user space do not change the trend.
  */
 #define MACSMC_DIE_TREND_URGENT_MC	5000
 #define MACSMC_DIE_TREND_ABOVE_MC	1000
@@ -2549,17 +2668,40 @@ static enum thermal_trend macsmc_hwmon_die_trend_rule(int temp, int ref, bool re
 	return THERMAL_TREND_STABLE;
 }
 
+static void macsmc_hwmon_die_store(struct macsmc_hwmon *hwmon, int ret, int temp)
+{
+	guard(mutex)(&hwmon->die_lock);
+	hwmon->die_sample_valid = !ret;
+	if (ret)
+		return;
+	if (hwmon->die_sample_judged) {
+		hwmon->die_trend_ref = hwmon->die_sample;
+		hwmon->die_trend_ref_valid = true;
+		hwmon->die_sample_judged = false;
+	}
+	hwmon->die_sample = temp;
+}
+
+static int macsmc_hwmon_die_trend(struct macsmc_hwmon *hwmon, int trip,
+				  enum thermal_trend *trend)
+{
+	guard(mutex)(&hwmon->die_lock);
+	if (!hwmon->die_sample_valid)
+		return -ENODATA;
+
+	*trend = macsmc_hwmon_die_trend_rule(hwmon->die_sample, hwmon->die_trend_ref,
+					     hwmon->die_trend_ref_valid, trip);
+	hwmon->die_sample_judged = true;
+	return 0;
+}
+
 static int macsmc_hwmon_die_of_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
 	int ret;
 
 	ret = macsmc_hwmon_die_hottest(hwmon, temp);
-
-	guard(mutex)(&hwmon->die_lock);
-	hwmon->die_sample_valid = !ret;
-	if (!ret)
-		hwmon->die_sample = *temp;
+	macsmc_hwmon_die_store(hwmon, ret, ret ? 0 : *temp);
 	return ret;
 }
 
@@ -2567,17 +2709,7 @@ static int macsmc_hwmon_die_get_trend(struct thermal_zone_device *tz,
 				      const struct thermal_trip *trip,
 				      enum thermal_trend *trend)
 {
-	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
-
-	guard(mutex)(&hwmon->die_lock);
-	if (!hwmon->die_sample_valid)
-		return -ENODATA;
-
-	*trend = macsmc_hwmon_die_trend_rule(hwmon->die_sample, hwmon->die_trend_ref,
-					     hwmon->die_trend_ref_valid, trip->temperature);
-	hwmon->die_trend_ref = hwmon->die_sample;
-	hwmon->die_trend_ref_valid = true;
-	return 0;
+	return macsmc_hwmon_die_trend(thermal_zone_device_priv(tz), trip->temperature, trend);
 }
 
 static const struct thermal_zone_device_ops macsmc_hwmon_die_of_ops = {
@@ -2591,18 +2723,18 @@ static void macsmc_hwmon_die_unregister(void *data)
 }
 
 /*
- * Keep the full step-wise curve in the highest available profile and
- * when inputs are missing. Otherwise start balanced at the GPU policy's
- * ten-degree lead. In low power reserve the last four degrees (the GPU
- * power limiter's lead) for CPU and package cooling even with an idle GPU.
- * Lift the ceiling at the earlier of the passive trip and the fan guard.
- * Neither GPU requests nor the independent guard are subject to this limit.
+ * Keep the full step-wise curve in performance mode and when inputs are
+ * missing. Start balanced at the GPU policy's ten-degree lead. In low power
+ * reserve the last four degrees (the GPU power limiter's lead) for CPU and
+ * package cooling even with an idle GPU. Lift the ceiling at the earlier of
+ * the passive trip and the fan guard. Neither GPU requests nor the independent
+ * guard are subject to this limit.
  */
 #define MACSMC_FAN_BALANCED_LEAD_MC	10000
 #define MACSMC_FAN_LOW_POWER_LEAD_MC	4000
 
 static unsigned int macsmc_fan_profile_limit(struct macsmc_hwmon *hwmon, int profile,
-					     bool high_power, int temp)
+					     int temp)
 {
 	int target, lead;
 
@@ -2611,8 +2743,6 @@ static unsigned int macsmc_fan_profile_limit(struct macsmc_hwmon *hwmon, int pro
 
 	switch (profile) {
 	case PLATFORM_PROFILE_BALANCED:
-		if (!high_power)
-			return 1000;
 		lead = MACSMC_FAN_BALANCED_LEAD_MC;
 		break;
 	case PLATFORM_PROFILE_LOW_POWER:
@@ -2635,7 +2765,6 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
 	long hottest;
-	bool high_power = false;
 	int profile = -ENODEV;
 	int ret;
 
@@ -2661,7 +2790,7 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 	}
 
 	if (hwmon->die_limits_valid)
-		profile = apple_clpc_smc_profile(hwmon->dev->parent->of_node, &high_power);
+		profile = apple_clpc_smc_profile(hwmon->dev->parent->of_node);
 
 	/*
 	 * Smooth rising readings below 95 C so brief spikes (e.g. app launches)
@@ -2676,7 +2805,7 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 		hwmon->fan.temp_mc += (*temp - hwmon->fan.temp_mc) / 3;
 	*temp = hwmon->fan.temp_mc;
 	/* The watch reapplies demand even when the trip state stays fixed. */
-	hwmon->fan.profile_limit = macsmc_fan_profile_limit(hwmon, profile, high_power, *temp);
+	hwmon->fan.profile_limit = macsmc_fan_profile_limit(hwmon, profile, *temp);
 	hwmon->fan.temp_valid = true;
 	return 0;
 }
@@ -3051,14 +3180,20 @@ static void macsmc_hwmon_cpu_release(void *data)
 	int cpu;
 
 	cancel_delayed_work_sync(&hwmon->cpu_owner_work);
+	/*
+	 * cpufreq_cpu_get() finds no policy for a CPU that is offline. Look it
+	 * up without that check, and without a reference: the lock keeps it.
+	 * cpufreq frees a policy only when its cluster fails to come online,
+	 * or with its driver, which this module's use of it keeps loaded.
+	 */
+	cpus_read_lock();
 	for_each_cpu(cpu, &hwmon->cpu_owned) {
-		struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+		struct cpufreq_policy *policy = cpufreq_cpu_policy(cpu);
 
-		if (policy) {
+		if (policy)
 			apple_soc_cpufreq_set_thermal_owner(policy, false);
-			cpufreq_cpu_put(policy);
-		}
 	}
+	cpus_read_unlock();
 	cpumask_clear(&hwmon->cpu_owned);
 }
 
@@ -3474,6 +3609,7 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(&pdev->dev, &hwmon->fan.lock);
 	if (ret)
 		return ret;
+	hwmon->fan.ramp_ms = MACSMC_FAN_RAMP_DOWN_MS;
 	INIT_DELAYED_WORK(&hwmon->fan.watch, macsmc_hwmon_fans_watch);
 
 	ret = devm_mutex_init(&pdev->dev, &hwmon->die_lock);
@@ -3517,8 +3653,10 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	}
 
 	/* Before the channels are described: the guard keys gain a tempN_crit. */
-	if (hwmon->fan.count)
+	if (hwmon->fan.count) {
 		macsmc_hwmon_parse_guard_keys(hwmon);
+		macsmc_hwmon_fans_init_user_control(hwmon);
+	}
 
 	macsmc_hwmon_parse_groups(hwmon);
 	ret = macsmc_hwmon_create_infos(hwmon);
