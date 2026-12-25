@@ -1555,6 +1555,7 @@ struct apple_dcp {
 	bool ext_idle_paused;
 	bool ext_idle_domains_off;
 	bool ext_idle_v27;
+	bool fixed_phy_idle_pm; /* dcp holds phy_init/power_on ref on fixed t6050 DP PHY */
 	bool ext_idle_disp_saved;
 	bool ext_idle_unsupported;
 	bool ext_idle_initialized;

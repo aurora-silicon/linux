@@ -12353,6 +12353,31 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		}
 	}
 
+	if (!dcp_desktop_external(dcp) && fw_compat == DCP_FIRMWARE_V_27_0 &&
+	    dcp->fixed_phy && dcp->hdmi_hpd && !dcp->fixed_phy_managed_by_typec &&
+	    of_device_is_compatible(dev_of_node(&dcp->fixed_phy->dev),
+				    "apple,t6050-dp-phy")) {
+		struct dcp_desktop_phy_hold *hold =
+			devm_kmalloc(dev, sizeof(*hold), GFP_KERNEL);
+
+		if (!hold)
+			return -ENOMEM;
+		hold->dcp = dcp;
+		hold->phy = dcp->fixed_phy;
+		ret = phy_init(dcp->fixed_phy);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to initialize fixed dp-phy\n");
+		ret = phy_power_on(dcp->fixed_phy);
+		if (ret) {
+			phy_exit(dcp->fixed_phy);
+			return dev_err_probe(dev, ret, "Failed to power on fixed dp-phy\n");
+		}
+		ret = devm_add_action_or_reset(dev, dcp_desktop_phy_off, hold);
+		if (ret)
+			return ret;
+		dcp->fixed_phy_idle_pm = true;
+	}
+
 fixed_done:
 	ret = dcp_register_typec_routes(dcp);
 	if (ret) {
@@ -15756,12 +15781,24 @@ static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 
 	lockdep_assert_held(&dcp->ext_idle_lock);
 	dcp_s2r_find_darts(dcp);
-	if (dcp->t6041_ext_idle)
+	if (dcp->t6041_ext_idle) {
 		ret = dcp_t6041_ext_idle_wake(dcp);
-	else if (dcp->ext_idle_v27)
+	} else if (dcp->ext_idle_v27) {
+		if (dcp->fixed_phy_idle_pm && dcp->fixed_phy_off) {
+			ret = phy_power_on(dcp->fixed_phy);
+			if (ret) {
+				dev_err(dcp->dev,
+					"dcpext idle: fixed DP PHY power-on failed: %d\n",
+					ret);
+				goto wake_done;
+			}
+			dcp->fixed_phy_off = false;
+		}
 		ret = dcp_v27_ext_idle_wake(dcp);
-	else
+	} else {
 		ret = dcp_s2r_ext_start(dcp, true);
+	}
+wake_done:
 	dcp_s2r_put_darts(dcp);
 	if (ret) {
 		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_FAILED);
@@ -16041,6 +16078,17 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 			goto err_latch_fail;
 		}
 		dcp_s2r_put_darts(dcp);
+		if (dcp->fixed_phy_idle_pm && !dcp->fixed_phy_off) {
+			ret = phy_power_off(dcp->fixed_phy);
+			if (ret)
+				dev_warn(dcp->dev,
+					 "dcpext idle: fixed DP PHY power-off failed: %d\n",
+					 ret);
+			else
+				dcp->fixed_phy_off = true;
+		}
+		if (dcp->fixed_route_selected && !dcp->active_typec_route)
+			release_xbar = dcp;
 		dcp->ext_idle_armed = false;
 		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_OFF);
 		dev_dbg(dcp->dev, "dcpext idle: powered off in %lld ms\n",
@@ -18527,7 +18575,7 @@ static void dcp_hib_release_ext_link(struct apple_dcp *dcp)
 
 phys:
 	route_phy = dcp_typec_phy_release(dcp);
-	if (dcp->fixed_phy && !dcp->hib_fixed_phy_off) {
+	if (dcp->fixed_phy && !dcp->hib_fixed_phy_off && !dcp->fixed_phy_off) {
 		phy_power_off(dcp->fixed_phy);
 		phy_exit(dcp->fixed_phy);
 		dcp->hib_fixed_phy_off = true;
