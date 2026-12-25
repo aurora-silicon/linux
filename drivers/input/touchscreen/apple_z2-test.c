@@ -1430,6 +1430,36 @@ static void z2_shutdown_after_failed_boot_balanced(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->reset_val, 1);
 }
 
+/*
+ * Suspend resets the controller, which then never reports the end of a touch
+ * in progress: the driver has to end it.
+ */
+static void z2_suspend_releases_touches(struct kunit *test)
+{
+	struct z2_test_ctx *ctx = z2_test_setup(test, &z2_test_cfg_plain);
+
+	z2_test_setup_hw(test, ctx);
+	z2_test_put_touch(ctx, 0, 3, APPLE_Z2_TOUCH_STARTED, 700, 300);
+	z2_test_put_touch(ctx, 1, 4, APPLE_Z2_TOUCH_MOVED, 900, 310);
+	z2_test_parse(ctx, 2, z2_test_msg_len(2));
+	KUNIT_ASSERT_EQ(test, z2_test_active_slots(ctx), 2);
+	z2_test_clear_log(ctx);
+
+	KUNIT_EXPECT_EQ(test, apple_z2_suspend(&ctx->z2.spidev->dev), 0);
+	KUNIT_EXPECT_EQ(test, z2_test_active_slots(ctx), 0);
+	KUNIT_EXPECT_EQ(test,
+			z2_test_count_events(ctx, EV_ABS, ABS_MT_TRACKING_ID),
+			2);
+	KUNIT_EXPECT_TRUE(test, z2_test_has_event(ctx, EV_KEY, BTN_TOUCH, 0));
+
+	/* With no touch in progress there is nothing to report. */
+	z2_test_clear_log(ctx);
+	KUNIT_EXPECT_EQ(test, apple_z2_suspend(&ctx->z2.spidev->dev), 0);
+	KUNIT_EXPECT_EQ(test,
+			z2_test_count_events(ctx, EV_ABS, ABS_MT_TRACKING_ID),
+			0);
+}
+
 static void z2_test_stop_race_peer(void *data)
 {
 	struct z2_test_ctx *ctx = data;
@@ -1676,6 +1706,7 @@ static struct kunit_case apple_z2_test_cases[] = {
 	KUNIT_CASE(z2_fw_spi_error),
 	KUNIT_CASE(z2_boot_timeout_cleans_up),
 	KUNIT_CASE(z2_shutdown_after_failed_boot_balanced),
+	KUNIT_CASE(z2_suspend_releases_touches),
 	KUNIT_CASE(z2_read_packet_serializes_concurrent_irq),
 	KUNIT_CASE(z2_parse_negative_orientation),
 	KUNIT_CASE(z2_fw_cal_blob_unaligned_odd),

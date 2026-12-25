@@ -490,9 +490,29 @@ static void apple_z2_shutdown(struct spi_device *spi)
 	WRITE_ONCE(z2->booted, false);
 }
 
+/*
+ * The controller forgets its fingers when it is reset, so it never reports the
+ * end of a touch that was in progress. End it here, or it is still down after resume.
+ */
+static void apple_z2_release_touches(struct apple_z2 *z2)
+{
+	struct input_dev *input = z2->input_dev;
+	int slot;
+
+	for (slot = 0; slot < input->mt->num_slots; slot++) {
+		input_mt_slot(input, slot);
+		input_mt_report_slot_inactive(input);
+	}
+	input_mt_sync_frame(input);
+	input_sync(input);
+}
+
 static int apple_z2_suspend(struct device *dev)
 {
-	apple_z2_shutdown(to_spi_device(dev));
+	struct spi_device *spi = to_spi_device(dev);
+
+	apple_z2_shutdown(spi);
+	apple_z2_release_touches(spi_get_drvdata(spi));
 
 	return 0;
 }
