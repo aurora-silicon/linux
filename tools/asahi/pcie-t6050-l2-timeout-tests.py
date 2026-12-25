@@ -7,11 +7,13 @@ from __future__ import annotations
 import argparse
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-PCIE_C = ROOT / "drivers/pci/controller/pcie-apple.c"
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 
 MUTATIONS: dict[str, tuple[str, str]] = {
     "revert-500ms": (
@@ -127,7 +129,7 @@ def main() -> int:
     parser.add_argument("--mutation", choices=sorted(MUTATIONS))
     args = parser.parse_args()
 
-    src = PCIE_C.read_text()
+    src = pcie_source()
     if args.mutation:
         old, new = MUTATIONS[args.mutation]
         assert old in src, f"mutation target missing: {args.mutation}"
