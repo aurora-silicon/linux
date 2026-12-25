@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = 'drivers/accel/ane/ane_fw_validate.h'
-FACTS = 'drivers/accel/ane/ane-legacy-facts.json'
+FACTS = 'tools/aurora-fwabi/facts/ane/ane-legacy-facts.json'
 
 INT = r'(0[xX][0-9a-fA-F]+|[1-9]\d*|0)[uU]?'
 

@@ -68,6 +68,9 @@ struct zcomp_ops {
 	int (*setup_params)(struct zcomp_params *params);
 	void (*release_params)(struct zcomp_params *params);
 
+	/* Optional, for a backend that needs hardware that may be absent */
+	bool (*available)(void);
+
 	const char *name;
 };
 

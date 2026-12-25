@@ -297,7 +297,8 @@ pub struct Device<T: drm::Driver, C: DeviceContext = Normal> {
 }
 
 impl<T: drm::Driver, C: DeviceContext> Device<T, C> {
-    pub(crate) fn as_raw(&self) -> *mut bindings::drm_device {
+    /// Returns the raw `struct drm_device` pointer.
+    pub fn as_raw(&self) -> *mut bindings::drm_device {
         self.dev.get()
     }
 
@@ -311,13 +312,14 @@ impl<T: drm::Driver, C: DeviceContext> Device<T, C> {
         let normal = unsafe { self.assume_ctx::<Normal>() };
         let _registration = normal.registration_guard().ok_or(ENODEV)?;
         let raw = self.as_raw();
-        // SAFETY: The referenced device and its registered primary node remain live under
-        // the registration guard. A probe failure has already been rejected above.
+        // SAFETY: The referenced device and its registered primary node (including `primary->kdev`)
+        // remain live under the registration guard because `drm_dev_unplug()` synchronizes SRCU
+        // before `drm_minor_unregister()`. A device still being probed was already rejected above.
         if unsafe { (*raw).primary.is_null() } {
             return Err(ENODEV);
         }
-        // SAFETY: The device/node are live, 0 asks DRM to report an unknown recovery method,
-        // and a NULL task means no userspace task is attributed as guilty.
+        // SAFETY: The device and its primary node `kdev` are live under `_registration`, 0 asks
+        // DRM to report `WEDGED=unknown`, and a NULL info pointer attributes no guilty task.
         crate::error::to_result(unsafe { bindings::drm_dev_wedged_event(raw, 0, ptr::null_mut()) })
     }
 

@@ -486,8 +486,8 @@ static size_t apri_test_fill(u8 *data, u32 soc, const u32 *counts)
 
 /*
  * The containers of the engines outside the SCODEC block: an empty system
- * block, then core and wrapper rows (T6031/T6032: 65 and 35; T6041: 80 and
- * 47). Each is accepted only by its own layout.
+ * block, then core and wrapper rows (T6031/T6032: 65 and 35; T6041 and T6050:
+ * 80 and 47). Each is accepted only by its own layout.
  */
 static void apr_test_apri_standalone(struct kunit *test)
 {
@@ -496,6 +496,9 @@ static void apr_test_apri_standalone(struct kunit *test)
 	};
 	static const u32 t6041[APRI_T6041_BLOCKS] = {
 		0, APRI_CORE_COUNT, APRI_T6041_STANDALONE_WRAPPER_COUNT,
+	};
+	static const u32 t6050[APRI_T6041_BLOCKS] = {
+		0, APRI_CORE_COUNT, APRI_T6050_STANDALONE_WRAPPER_COUNT,
 	};
 	struct apr_init_data *init = kunit_kzalloc(test, sizeof(*init), GFP_KERNEL);
 	u8 *data = kunit_kzalloc(test, APRI_T6041_STANDALONE_FIRMWARE_SIZE,
@@ -534,6 +537,17 @@ static void apr_test_apri_standalone(struct kunit *test)
 	put_unaligned_le32(0x6041, data + 8);
 	/* A system row where the layout has none. */
 	put_unaligned_le32(1, data + 16 + 4);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6041_standalone, data, pos,
+					     init), -EINVAL);
+
+	/* T6050's has T6041's counts, and only the SoC field tells them apart. */
+	pos = apri_test_fill(data, 0x6050, t6050);
+	KUNIT_ASSERT_EQ(test, pos, (size_t)APRI_T6050_STANDALONE_FIRMWARE_SIZE);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6050_standalone, data, pos,
+					     init), 0);
+	for (block = 0; block < APRI_T6041_BLOCKS; block++)
+		KUNIT_EXPECT_EQ(test, init->blocks[block].count, t6050[block]);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6050, data, pos, init), -EINVAL);
 	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6041_standalone, data, pos,
 					     init), -EINVAL);
 }

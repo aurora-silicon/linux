@@ -236,6 +236,7 @@ static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
 static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static bool dcp_is_t8132_ext(struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_typec_sessionless(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_sink_metadata(struct apple_dcp *d) { (void)d; return false; }
 static void dcp_desktop_metadata_new_sink(struct apple_dcp *d) { (void)d; }
 static void dcp_mode_invalidate(void *s) { (void)s; }
@@ -302,7 +303,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *r)
 	con.dcp = NULL;
 	return 0;
 }
-static bool of_machine_is_compatible(const char *s) { (void)s; return false; }
+static bool dcp_typec_fixed_crtcs(void) { return false; }
 static unsigned int dcp_fabric_dpin_slot(unsigned int n) { return n; }
 static void dcp_tb_clear_owner_locked(struct apple_dcp_typec_port *p, struct apple_dcp_typec_route **s)
 { (void)p; *s = NULL; }

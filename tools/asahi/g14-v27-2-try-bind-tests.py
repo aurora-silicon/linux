@@ -118,6 +118,7 @@ def build_harness(mutation=None):
         extract_item(pmgr_src, 'fn pmgr_gpu_tracking_stop() {'),
         extract_item(pmgr_src, 'fn pmgr_gpu_busy_get() -> Result {'),
         extract_item(pmgr_src, 'fn pmgr_gpu_busy_put() {'),
+        'fn pmp_floor_gpu_activity(_: bool) {}',
     ])
     fw_wait = '\n'.join([
         extract_item(g14_src, 'struct FirmwareWait {'),
@@ -325,6 +326,8 @@ pub struct Delta(i64);
 impl Delta {{
     pub fn from_millis(ms: i64) -> Self {{ Self(ms * 1000) }}
     pub fn from_micros(us: i64) -> Self {{ Self(us) }}
+    pub fn from_nanos(ns: i64) -> Self {{ Self(ns / 1000) }}
+    pub fn as_nanos(self) -> i64 {{ self.0 * 1000 }}
 }}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1136,6 +1139,7 @@ impl DelayedWork {{
 {pmgr_hooks}
 
 mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
 {clpc_ceiling_fn}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
@@ -1144,6 +1148,7 @@ mod g14_v27_2_abi {{
         FailAll,
         Recover,
     }}
+    pub fn compute_recheck_ns(elapsed: i64) -> i64 {{ elapsed }}
     pub fn command_timeout_action(phase: u32) -> TimeoutAction {{
         if phase == 1 {{ TimeoutAction::Recover }} else {{ TimeoutAction::FailAll }}
     }}
@@ -1230,7 +1235,14 @@ struct Pending {{
     entered: u64,
 }}
 
+struct Recheck;
+impl Recheck {{
+    fn arm(&mut self, _: Delta) {{}}
+    fn disarm(&mut self) {{}}
+}}
+
 struct State {{
+    recheck: Option<Recheck>,
     peer: Peer,
     root: RootV27_2,
     pool: CommandPool,
@@ -1324,6 +1336,7 @@ impl Runtime {{
                 waiting_control: None,
                 waiting_bind: None,
                 waiting_ring: None,
+                recheck: Some(Recheck),
                 published: 0,
                 late: 0,
                 busy: 0,

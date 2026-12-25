@@ -27,6 +27,7 @@ static void init(void)
 	barriers = 0;
 	completes = 0;
 	settles = 0;
+	perf_stops = 0;
 	halt_result = close_result = poll_result = 0;
 	complete_result = 0;
 	settle_result = 0;
@@ -181,6 +182,9 @@ static void buffer_failure(void)
 	assert(readl(ave.coproc + regs.boot_arg) == AVE_COPROC_BOOT_ARG_VALUE);
 	assert(ave.fw_state == AVE_FW_RECOVERING && ave.recovery_count == 1);
 	assert(!readl(ave.coproc + regs.ctrl));
+	/* Sleep is allowed now, but it frees nothing and proves no power loss. */
+	assert(!ave_suspend(&dev) && !ave_resume(&dev));
+	assert(ave.fw_state == AVE_FW_RECOVERING && !freed);
 	mutex_lock(&ave.hw_lock);
 	/* CTRL=0 alone is not proof of a power cycle. */
 	assert(ave_fw_prepare_restart(&ave) == -EAGAIN && !freed);
@@ -218,9 +222,11 @@ static void sleep_guarantees(void)
 	assert(ave.fw_state == AVE_FW_BROKEN && !ave.recovery_count);
 	assert(ave_suspend(&dev) == -EBUSY && halts == 1);
 	assert(suspends == 2 && resumes == 2);
+	/* After the runtime recovery nothing is left to stop. */
 	ave.fw_state = AVE_FW_RECOVERING;
-	assert(ave_suspend(&dev) == -EBUSY);
-	assert(resumes == 3);
+	assert(!ave_suspend(&dev));
+	assert(ave.fw_state == AVE_FW_RECOVERING && halts == 1 && resumes == 2);
+	assert(!ave_resume(&dev) && resumes == 3);
 	ave.fw_state = AVE_FW_RUNNING;
 	halt_result = 0;
 	assert(!ave_suspend(&dev));
@@ -229,7 +235,7 @@ static void sleep_guarantees(void)
 
 	/* Registered MCTF m2m device suspends, rolls back, and resumes too. */
 	ave.mctf_m2m = (void *)1;
-	ave.fw_state = AVE_FW_RECOVERING;
+	ave.fw_state = AVE_FW_BROKEN;
 	assert(ave_suspend(&dev) == -EBUSY);
 	assert(suspends == 6 && resumes == 6);
 	ave.fw_state = AVE_FW_RUNNING;
@@ -411,10 +417,6 @@ static void strict_6070_recovery(void)
  ave.fw_state = AVE_FW_BROKEN;
  *(u32 *)(ave.coproc + regs.ctrl) = AVE_COPROC_CTRL_RUN;
  assert(ave_runtime_suspend(&dev) == -EBUSY && ave.recovery_count == 3);
- assert(readl(ave.coproc + regs.ctrl) == AVE_COPROC_CTRL_RUN);
-
- ave.fw_state = AVE_FW_RECOVERING;
- assert(ave_runtime_suspend(&dev) == -EBUSY);
  assert(readl(ave.coproc + regs.ctrl) == AVE_COPROC_CTRL_RUN);
 }
 
@@ -626,7 +628,7 @@ static void unconfirmed_close(void)
 	ave_session_close(&ctx[0], false);
 	mutex_unlock(&ave.hw_lock);
 	assert(ave.fw_state == AVE_FW_BROKEN && ctx[0].sess->fw_open);
-	assert(!ave.sessions[0]);
+	assert(!ave.sessions[0] && !perf_stops);
 	free(ctx[0].sess);
 	free(ctx[1].sess);
 
@@ -899,7 +901,8 @@ static void quarantine_no_witness(void)
 		assert(quarantined() <= AVE_MAX_SESSIONS && !ave_session_count(&ave));
 	}
 	assert(started == AVE_MAX_SESSIONS && refused == 8 - started);
-	assert(ave.failed_count == AVE_MAX_SESSIONS && halts == AVE_MAX_SESSIONS);
+	assert(ave.failed_count == AVE_MAX_SESSIONS && halts == AVE_MAX_SESSIONS &&
+	       perf_stops == AVE_MAX_SESSIONS);
 
 	/* Test cleanup only: a proof this firmware never gives. */
 	ave.witness_unusable = false;

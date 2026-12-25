@@ -76,6 +76,21 @@ struct State {
     close_ranges: Option<(Range<u64>, Range<u64>)>,
     unmaps: KVec<super::bind::PreparedUserUnmap>,
     objects: KVec<ClosedObject>,
+    /// Objects that lost a GPU-cached mapping while jobs could run ([`VmLifetime::hold`]).
+    held: KVVec<ARef<gem::Object>>,
+}
+
+impl State {
+    /// Takes the held objects if no job is running that could have used them. A commit may still
+    /// be changing leaves, and a job that starts meanwhile can use those, so its owner asks again
+    /// once it is done. The caller releases the lock before it drops the objects, which may free
+    /// them.
+    fn take_idle_holds(&mut self) -> KVVec<ARef<gem::Object>> {
+        if self.active != 0 || self.commits != 0 {
+            return KVVec::new();
+        }
+        core::mem::take(&mut self.held)
+    }
 }
 
 #[pin_data]
@@ -156,6 +171,28 @@ impl VmLifetime {
         self.changed.notify_all();
     }
 
+    /// Keeps the backing of `gem`, which is about to lose a GPU-cached mapping, until the jobs
+    /// that can have used that mapping retire. Such a job may have left lines of the object dirty
+    /// in the GPU's caches. A TLB invalidation does not write them back, so without this they
+    /// could land on pages that already have another owner. An open VM keeps closed objects that
+    /// long anyway ([`Vm::drop_mappings`]), but a destroyed one no longer hears of the close.
+    ///
+    /// Called with the VM reservation and a [`MappingCommit`] held, before the leaves change. The
+    /// caller runs [`Self::release_idle_holds`] once it has released both.
+    pub(super) fn hold(&self, gem: &gem::Object) -> Result {
+        let mut state = self.state.lock();
+        if !state.held.iter().any(|held| core::ptr::eq(&**held, gem)) {
+            state.held.push(gem.into(), GFP_KERNEL)?;
+        }
+        Ok(())
+    }
+
+    /// Releases the held objects if the VM is idle. Otherwise its last job does.
+    pub(super) fn release_idle_holds(&self) {
+        let held = self.state.lock().take_idle_holds();
+        drop(held);
+    }
+
     pub(super) fn can_reclaim(&self) -> bool {
         self.state.try_lock().is_some_and(|state| {
             state.active == 0
@@ -174,7 +211,7 @@ impl VmLifetime {
                 state <- new_mutex!(State { active:0, active_vm:None, active_residency:None,
                     commits:0, blocked:false, quarantined:false, quarantine_gen:0,
                     draining:false, closed:false, cleanup_failed:false, close_ranges:None,
-                    unmaps:KVec::new(), objects:KVec::new() }, "VM job lifetime"),
+                    unmaps:KVec::new(), objects:KVec::new(), held:KVVec::new() }, "VM job lifetime"),
                 has_active: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 changed <- new_condvar!("VM mapping admission"),
@@ -705,6 +742,13 @@ impl Vm {
         }))
     }
 
+    /// See [`VmLifetime::release_idle_holds`].
+    pub(super) fn release_idle_holds(&self) {
+        if let Some(lifetime) = self.lifetime.as_ref() {
+            lifetime.release_idle_holds();
+        }
+    }
+
     /// Reserves cleanup bookkeeping before a batch starts committing leaves.
     pub(crate) fn reserve_deferred_user_unmaps(&self, count: usize) -> Result {
         if let Some(lifetime) = self.lifetime.as_ref() {
@@ -932,11 +976,14 @@ impl Vm {
 
 impl Drop for VmJobGuard {
     fn drop(&mut self) {
+        // Declared before the lock guard, so dropped after it.
+        let _held;
         let mut state = self.lifetime.state.lock();
         state.active -= 1;
         if state.active != 0 {
             return;
         }
+        _held = state.take_idle_holds();
         self.lifetime.has_active.store(false, Ordering::Release);
         // Retain the residency lease after `vm` drops, matching the previous struct order.
         let _residency = state.active_residency.take();

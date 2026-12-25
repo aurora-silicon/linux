@@ -6,6 +6,7 @@ config SND_SOC_APPLE_AOP_AUDIO
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on INPUT
 	depends on RUST
+	depends on APPLE_ADMAC
 	select APPLE_AOP
 	select CAPTURE_PRIVACY
 	select SND_DMAENGINE_PCM

@@ -779,6 +779,29 @@ static void avd_av1_ref_scale_valid_test(struct kunit *test)
 							 U32_MAX, 1080));
 }
 
+static void avd_av1_lf_update_test(struct kunit *test)
+{
+	struct v4l2_av1_loop_filter lf = {
+		.level = { 0x3f, 0, 0, 0 },
+	};
+
+	/* The three sharpness bits sit right above level[0]. */
+	for (u8 sharpness = 0; sharpness <= 7; sharpness++) {
+		lf.sharpness = sharpness;
+		KUNIT_EXPECT_EQ(test, avd_av1_lf_update(&lf),
+				0x3f << 18 | (u32)sharpness << 24);
+	}
+
+	/* It must not reach the delta fields above it, nor they the sharpness. */
+	lf.flags = V4L2_AV1_LOOP_FILTER_FLAG_DELTA_ENABLED;
+	KUNIT_EXPECT_EQ(test, avd_av1_lf_update(&lf), 0x0ffc0000);
+	lf.sharpness = 0;
+	lf.flags |= V4L2_AV1_LOOP_FILTER_FLAG_DELTA_LF_PRESENT |
+		    V4L2_AV1_LOOP_FILTER_FLAG_DELTA_LF_MULTI;
+	lf.delta_lf_res = 3;
+	KUNIT_EXPECT_EQ(test, avd_av1_lf_update(&lf), 0xf8fc0000);
+}
+
 static void avd_av1_preamble_ref_scale_test(struct kunit *test)
 {
 	/* Undecoded 0x0 reference on an inter frame must be refused. */
@@ -877,6 +900,64 @@ static void avd_av1_preamble_ref_scale_test(struct kunit *test)
 			0);
 }
 
+static void avd_av1_superres_ref_test(struct kunit *test)
+{
+	/* 1:1 without superres: both halves are the same */
+	KUNIT_EXPECT_EQ(test, avd_av1_ref_scale(1920, 1080, 1920, 1080),
+			0x40004000);
+	/* A frame coded at half the width reads a reference of twice its width */
+	KUNIT_EXPECT_EQ(test, avd_av1_ref_scale(1920, 1080, 960, 1080),
+			0x40008000);
+	/* The height goes into the upper half */
+	KUNIT_EXPECT_EQ(test, avd_av1_ref_scale(1920, 540, 1920, 1080),
+			0x20004000);
+
+	KUNIT_EXPECT_EQ(test, avd_av1_stored_size(1920, 1080),
+			1079 << 16 | 1919);
+}
+
+/* The most the decoder wrote for a tile row of this height */
+static const struct {
+	unsigned int sb_rows;
+	unsigned int bit_depth;
+	bool superres;
+	struct avd_av1_left_sizes used;
+} avd_av1_left_buf_cases[] = {
+	{ 1, 8, false, { .lf = 1296, .sr = 976, .rf = 2592 } },
+	{ 1, 10, false, { .lf = 1624, .sr = 1232, .rf = 3456 } },
+	{ 4, 8, false, { .lf = 4752, .sr = 3496, .rf = 9504 } },
+	{ 4, 10, false, { .lf = 5944, .sr = 4400, .rf = 12672 } },
+	{ 27, 10, false, { .lf = 39064, .sr = 28528, .rf = 82944 } },
+	{ 31, 10, false, { .lf = 44824, .sr = 32752, .rf = 95232 } },
+	{ 1, 8, true, { .lf = 1296, .sr = 976, .rf = 3456, .superres = 1760 } },
+	{ 1, 10, true, { .lf = 1624, .sr = 1232, .rf = 4608, .superres = 2544 } },
+	{ 4, 8, true, { .lf = 4752, .sr = 3496, .rf = 12672, .superres = 7288 } },
+	{ 4, 10, true, { .lf = 5944, .sr = 4400, .rf = 16896, .superres = 9120 } },
+	{ 8, 10, true, { .lf = 11704, .sr = 8624, .rf = 33280, .superres = 17888 } },
+	{ 34, 8, true, { .rf = 103680, .superres = 59024 } },
+	{ 34, 10, true, { .rf = 138240, .superres = 73840 } },
+};
+
+static void avd_av1_left_buf_sizes_test(struct kunit *test)
+{
+	struct avd_av1_left_sizes sizes;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(avd_av1_left_buf_cases); i++) {
+		const struct avd_av1_left_sizes *used =
+			&avd_av1_left_buf_cases[i].used;
+
+		avd_av1_left_buf_sizes(avd_av1_left_buf_cases[i].sb_rows,
+				       avd_av1_left_buf_cases[i].bit_depth,
+				       avd_av1_left_buf_cases[i].superres,
+				       &sizes);
+		KUNIT_EXPECT_GE_MSG(test, sizes.lf, used->lf, "case %u", i);
+		KUNIT_EXPECT_GE_MSG(test, sizes.sr, used->sr, "case %u", i);
+		KUNIT_EXPECT_GE_MSG(test, sizes.rf, used->rf, "case %u", i);
+		KUNIT_EXPECT_GE_MSG(test, sizes.superres, used->superres,
+				    "case %u", i);
+	}
+}
+
 static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_tiles_valid_test),
 	KUNIT_CASE(avd_av1_tiles_count_test),
@@ -899,6 +980,9 @@ static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_adjust_decoded_fmt_tail_test),
 	KUNIT_CASE(avd_av1_ref_scale_valid_test),
 	KUNIT_CASE(avd_av1_preamble_ref_scale_test),
+	KUNIT_CASE(avd_av1_lf_update_test),
+	KUNIT_CASE(avd_av1_superres_ref_test),
+	KUNIT_CASE(avd_av1_left_buf_sizes_test),
 	{}
 };
 
