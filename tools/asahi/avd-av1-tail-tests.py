@@ -316,7 +316,7 @@ def main():
     macros = src[src.index('#define AVD_CDFS_SIZE'):src.index('struct avd_av1_run {')]
     macros += re.search(r'^#define AV1_REF_SCALE_SHIFT[ \t]+\d+\n', src, re.M).group()
     macros += re.search(r'^#define AVD_AV1_MIN_FRAME[ \t]+\d+\n', src, re.M).group()
-    functions = {n: function(src, n) for n in ['avd_av1_ref_ts', 'avd_av1_default_cdf', 'avd_av1_writes_seg', 'avd_av1_ref_bank', 'avd_av1_prepare_prob', 'avd_av1_prepare_seg', 'avd_av1_seg_size', 'avd_color_size', 'avd_av1_check_tiles', 'avd_av1_check_tile_dim', 'avd_av1_check_tile_info', 'avd_av1_copy_tile_group_buf', 'avd_av1_copy_tile_group', 'avd_av1_seq_image_fmt', 'avd_av1_validate_sequence', 'avd_av1_check_frame_size', 'avd_av1_validate_frame', 'avd_av1_ref_scale_valid', 'avd_av1_check_refs', 'avd_av1_run_preamble', 'avd_av1_adjust_decoded_fmt']}
+    functions = {n: function(src, n) for n in ['avd_av1_ref_ts', 'avd_av1_default_cdf', 'avd_av1_writes_seg', 'avd_av1_ref_bank', 'avd_av1_prepare_prob', 'avd_av1_prepare_seg', 'avd_av1_seg_size', 'avd_color_size', 'avd_av1_check_tiles', 'avd_av1_check_tile_dim', 'avd_av1_check_tile_info', 'avd_av1_copy_tile_group_buf', 'avd_av1_copy_tile_group', 'avd_av1_seq_image_fmt', 'avd_av1_validate_sequence', 'avd_av1_check_frame_size', 'avd_av1_validate_frame', 'avd_av1_ref_scale_valid', 'avd_av1_check_refs', 'avd_av1_validate_run', 'avd_av1_run_preamble', 'avd_av1_adjust_decoded_fmt']}
     # Each mutation names the extracted text it rewrites; a stale one is refused, never run as a no-op.
     mutations = {
         'round-up': (None, 'ALIGN_DOWN((dst), AVD_ALIGN)', 'ALIGN((dst), AVD_ALIGN)'),
@@ -326,7 +326,7 @@ def main():
         'ref-index-upper': ('avd_av1_validate_frame', 'idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME', 'idx < 0'),
         # The upscaled width bound also covers the frame width, so drop the frame size check as a whole.
         'frame-width-unchecked': ('avd_av1_check_frame_size', 'frame->frame_width_minus_1 >= width ||\n\t    frame->frame_height_minus_1 >= height', '0'),
-        'tile-info-unchecked': ('avd_av1_run_preamble', 'ret = avd_av1_check_tile_info(ctx->dev->dev, run->seq, run->frame);', 'ret = 0;'),
+        'tile-info-unchecked': ('avd_av1_validate_run', 'ret = avd_av1_check_tile_info(ctx->dev->dev, run->seq, run->frame);', 'ret = 0;'),
         'tile-end-unchecked': ('avd_av1_check_tile_dim', 'return start == sbs ? 0 : -EINVAL;', 'return 0;'),
     }
     if args.mutation:

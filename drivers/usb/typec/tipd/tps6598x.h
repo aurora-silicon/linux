@@ -415,6 +415,8 @@ struct tipd_data {
 	int (*reset)(struct tps6598x *tps);
 	int (*connect)(struct tps6598x *tps, u32 status);
 	int (*prepare)(struct tps6598x *tps);
+	/* First in tipd_resume(), with the controller awake */
+	void (*resumed)(struct tps6598x *tps);
 	void (*complete)(struct tps6598x *tps);
 	/* Stop what sends the controller commands; tipd_shutdown() */
 	void (*shutdown)(struct tps6598x *tps);
@@ -581,6 +583,8 @@ struct cd321x {
 	/* A plug was in when the sleep began, and a wake's first port state is still to be applied */
 	bool sleep_plug;
 	bool wake_apply;
+	/* cd321x_wake_events() took a plug event, for cd321x_resumed() */
+	bool plug_moved;
 	/* J714s: macOS's USBw 0x00 after an attach is due at the next update */
 	bool macos_usbw_due;
 	/* ... and the controller is in macOS's no-partner state 0x02 since a detach */

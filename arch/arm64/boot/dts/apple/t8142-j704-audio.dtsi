@@ -34,20 +34,20 @@
 	apple,speaker-amps = <6>;
 };
 
-/* J813 has its tweeters at 0x39 and 0x3c, where the J704 has woofers. */
-/delete-node/ &speaker_left_tweeter;
-/delete-node/ &speaker_right_tweeter;
-
 /* Names as on the J714s; slots from ADT speaker-config. */
-&speaker_left_woofer {
-	sound-name-prefix = "Left Woofer 1";
-};
-
-&speaker_right_woofer {
-	sound-name-prefix = "Right Woofer 1";
-};
-
 &i2c3 {
+	speaker_left_woofer: codec@38 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x38>;
+		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer 1";
+		ti,imon-slot-no = <2>;
+		ti,vmon-slot-no = <0>;
+		ti,bclk-ratio = <250>;
+	};
+
 	speaker_left_woofer_2: codec@39 {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x39>;
@@ -59,7 +59,7 @@
 		ti,bclk-ratio = <250>;
 	};
 
-	speaker_left_tweeter_j704: codec@3a {
+	speaker_left_tweeter: codec@3a {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3a>;
 		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
@@ -67,6 +67,17 @@
 		sound-name-prefix = "Left Tweeter";
 		ti,imon-slot-no = <18>;
 		ti,vmon-slot-no = <16>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_right_woofer: codec@3b {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3b>;
+		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer 1";
+		ti,imon-slot-no = <6>;
+		ti,vmon-slot-no = <4>;
 		ti,bclk-ratio = <250>;
 	};
 
@@ -81,7 +92,7 @@
 		ti,bclk-ratio = <250>;
 	};
 
-	speaker_right_tweeter_j704: codec@3d {
+	speaker_right_tweeter: codec@3d {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3d>;
 		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
@@ -111,8 +122,7 @@
 			codec {
 				sound-dai = <&speaker_left_woofer>, <&speaker_right_woofer>,
 					    <&speaker_left_woofer_2>, <&speaker_right_woofer_2>,
-					    <&speaker_left_tweeter_j704>,
-					    <&speaker_right_tweeter_j704>;
+					    <&speaker_left_tweeter>, <&speaker_right_tweeter>;
 			};
 		};
 	};

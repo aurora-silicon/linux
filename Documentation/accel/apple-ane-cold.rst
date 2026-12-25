@@ -74,10 +74,11 @@ The platform device's ``firmware_stage`` attribute reports ``unverified``,
 ``probe``, ``map``, ``boot``, ``startup``, ``program`` or ``quarantined``. The
 driver goes through them by itself.
 
-Root can also write a stage. Do not do that while the accel node exists. Until
-the first request the attribute still reads ``probe``, and the driver then
-accepts ``map``. After that, the first request skips the first start, and a
-write of ``program`` initializes the session a second time, under the open node.
+Root can also write a stage, but only while there is no accel node, for example
+because ``probe`` or the registration of the node failed. Without a valid
+hand-off the attribute does not exist. Once there is a node, the driver refuses
+every write with ``-EBUSY``, because the first request starts the firmware from
+``probe``.
 
 The engine block and its DARTs sit behind ANE_SYS, and an access to them while
 it is off stalls the bus. ANE_SYS is no cold marker: it can read on while genpd
@@ -111,6 +112,9 @@ next boot. The exception is a ``map`` that stops before it changes anything: at
 the PMGR check, at a missing reservation or when it pins the module. The stage
 then stays ``probe``. If a request started that ``map``, every request still
 fails until the next boot.
+
+If the power-up itself fails half way, the CPU or the sub-block can stay on. The
+driver then refuses system sleep for as long as their power words read on.
 
 A hang after the start is recovered, and system sleep stops the firmware and
 boots it again, as Documentation/accel/apple-ane.rst describes.

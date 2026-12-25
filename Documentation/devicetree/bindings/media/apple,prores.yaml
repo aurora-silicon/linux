@@ -17,7 +17,9 @@ description: |
   apple/prores-t6031-init.bin (T6031 and T6032), apple/prores-t6041-init.bin
   or apple/prores-t6050-init.bin, takes the place of any rows built into the
   driver. Other supported variants have no
-  firmware.
+  firmware. An engine with only the core and wrapper windows (T6031, T6032,
+  T6041 and the M5 Max's T6050) uses its own table,
+  apple/prores-<soc>-standalone-init.bin.
   The engine's power domain also resets it.
 
 select:

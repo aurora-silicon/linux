@@ -2874,8 +2874,10 @@ int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u3
 	if (ret)
 		return ret;
 	low = get_unaligned_le64(event);
-	if (low & APPLE_CD_REG_INT_PLUG_EVENT)
+	if (low & APPLE_CD_REG_INT_PLUG_EVENT) {
 		cd321x->sleep_plug = false;
+		cd321x->plug_moved = true;
+	}
 	cd321x_check_setup(cd321x, low);
 
 	ret = tps6598x_read32(tps, TPS_REG_STATUS, status);
@@ -2891,6 +2893,30 @@ int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u3
 	return tps6598x_read32(tps, TPS_REG_DATA_STATUS, data_status);
 }
 EXPORT_SYMBOL_GPL(cd321x_wake_events);
+
+/*
+ * In a dark wake the resume work, which acknowledges the events latched while asleep, stays
+ * frozen. Tell apple-sleep here whether a cable came or went, or if the controller can't say.
+ * The events stay latched for the resume work, unless cd321x_wake_events() took them already.
+ */
+static void cd321x_resumed(struct tps6598x *tps)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	bool moved;
+	u64 event;
+
+	guard(mutex)(&tps->lock);
+	moved = cd321x->plug_moved;
+	cd321x->plug_moved = false;
+	if (!pm_dark_wake())
+		return;
+	/* The cut's reset is a plug event of its own. */
+	if (apple_sleep_debug_link_cut_peek(tps->dev))
+		return;
+	if (moved || tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event) ||
+	    (event & APPLE_CD_REG_INT_PLUG_EVENT))
+		apple_sleep_plug_changed(tps->dev);
+}
 
 /*
  * The plug event is an edge: one that never reaches the driver, or that is
@@ -5556,6 +5582,9 @@ int tipd_resume(struct tps6598x *tps)
 {
 	int ret;
 
+	if (tps->data->resumed)
+		tps->data->resumed(tps);
+
 	ret = tps6598x_check_mode(tps);
 	if (ret < 0)
 		return ret;
@@ -5650,6 +5679,7 @@ static const struct tipd_data tipd_cd321x_data = {
 	.switch_power_state = cd321x_switch_power_state,
 	.connect = cd321x_connect,
 	.prepare = cd321x_prepare,
+	.resumed = cd321x_resumed,
 	.complete = cd321x_complete,
 	.shutdown = cd321x_shutdown,
 };
@@ -5734,6 +5764,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 	.switch_power_state = cd321x_switch_power_state,
 	.connect = cd321x_connect,
 	.prepare = cd321x_prepare,
+	.resumed = cd321x_resumed,
 	.complete = cd321x_complete,
 	.shutdown = cd321x_shutdown,
 };
