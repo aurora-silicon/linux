@@ -1463,7 +1463,7 @@ def missing_edid_hpd_retry(root):
         block(av_c, 'bool dcpavserv_edid_retry('),
         block(av_c, 'void dcpavserv_edid_retry_reset('),
         block(dcp_c, 'void dcp_retry_missing_edid('),
-        block(dcp_c, 'static void dcp_placeholder_edid_work('),
+        block(dcp_c, 'VISIBLE_IF_KUNIT void dcp_placeholder_edid_work('),
         attach_block,
         block(dcp_c, 'static int dcp_dptx_drop_oob('),
         block(dcp_c, 'int dcp_dptx_disconnect_oob('),
@@ -1679,6 +1679,22 @@ static int drop_ret, assert_ret;
 static void (*during_sleep)(struct apple_dcp *dcp);
 static struct apple_dcp *active_dcp;
 
+/* The report DCP owes after a pulse: marked due, then waited for. */
+static unsigned int reports_due, reports_awaited;
+static void dcp_relink_modeless(int *relink, u64 generation)
+{
+    assert(relink == &active_dcp->relink && generation == active_dcp->typec_generation);
+    assert(active_dcp->hpd_mutex.locked && active_dcp->relink_lock.locked);
+    assert(!active_dcp->dcpavserv.lock.locked);
+    reports_due++;
+}
+static void dcp_typec_await_report_locked(struct apple_dcp *dcp)
+{
+    assert(dcp->hpd_mutex.locked && dcp->relink_lock.locked);
+    assert(hpd_asserts && reports_due == reports_awaited + 1);
+    reports_awaited++;
+}
+
 static int dptxport_set_hpd(struct apple_epic_service *svc, bool state)
 {
     assert(svc != NULL);
@@ -1779,6 +1795,7 @@ static void init_dcp(struct apple_dcp *dcp, struct apple_epic_service *svc)
     dcp->dptxport[0].service = svc;
     active_dcp = dcp;
     passive_queued = hpd_work_queued = hpd_drops = hpd_asserts = drop_hpd_lows = 0;
+    reports_due = reports_awaited = 0;
     drop_ret = assert_ret = 0;
     during_sleep = NULL;
 }
@@ -1811,6 +1828,8 @@ int main(void)
     run_hpd_work(&dcp);
     assert(hpd_drops == 1 && hpd_asserts == 1);
     assert(dcp.dcpavserv.edid_retries == 0);
+    /* DCP may stay silent after it: its report is waited for. */
+    assert(reports_awaited == 1);
 
     /*
      * (b) Internal link drop + reattach (relink / sink IRQ / link recovery)
@@ -1862,12 +1881,25 @@ int main(void)
     dcp_disable_typec_work(&dcp, true);
     assert(dcp.missing_edid_retries == 0);
 
+    /* No report is due after a pulse that failed, at either end. */
+    init_dcp(&dcp, &svc);
+    dcp_retry_missing_edid(&dcp);
+    assert_ret = -EIO;
+    run_hpd_work(&dcp);
+    assert(hpd_drops == 1 && hpd_asserts == 1 && !reports_due && !reports_awaited);
+    init_dcp(&dcp, &svc);
+    dcp_retry_missing_edid(&dcp);
+    drop_ret = -EIO;
+    run_hpd_work(&dcp);
+    assert(hpd_drops == 1 && hpd_asserts == 0 && !reports_due && !reports_awaited);
+
     /* Unplug during 1s HPD-low sleep skips HPD reassert and clears typec_hpd_held. */
     init_dcp(&dcp, &svc);
     dcp_retry_missing_edid(&dcp);
     during_sleep = sleep_unplug;
     run_hpd_work(&dcp);
     assert(hpd_drops == 1 && hpd_asserts == 0 && !dcp.typec_hpd_held);
+    assert(!reports_due && !reports_awaited);
 
     /* Generation change during 1s sleep skips HPD reassert cleanly. */
     init_dcp(&dcp, &svc);
