@@ -117,6 +117,8 @@ SUITES = [
     ('reset-apple-cio', 'drivers/reset/reset-apple-cio.kunitconfig', False, ['drivers/reset/reset-apple-cio*'], []),
     ('adt-sysfs', 'drivers/soc/apple/adt-sysfs.kunitconfig', False, ['drivers/soc/apple/adt-sysfs*'], []),
     ('apple-pmgr-misc', 'drivers/soc/apple/apple-pmgr-misc.kunitconfig', False, ['drivers/soc/apple/apple-pmgr-*'], []),
+    ('aura-hibernate', 'drivers/soc/apple/aura-hibernate.kunitconfig', False,
+     ['drivers/soc/apple/aura-hibernate*'], []),
     ('aurora-boot-security', 'drivers/soc/apple/aurora-boot-security.kunitconfig', False,
      ['drivers/soc/apple/aurora-boot-security*'], []),
     ('dbgview', 'drivers/soc/apple/dbgview.kunitconfig', False, ['drivers/soc/apple/dbgview*'], []),
