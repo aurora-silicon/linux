@@ -2952,6 +2952,112 @@ static void apple_clpc_ecluster_map_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 4u);
 }
 
+static void apple_clpc_gpu_noop_wake_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
+	struct apple_clpc_hw hw = apple_clpc_hw_t6041;
+	struct apple_clpc_ane ane = {};
+	struct apple_clpc_wake_test wake;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	kref_init(&gpu->ref);
+	spin_lock_init(&gpu->lock);
+	spin_lock_init(&ane.lock);
+	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
+	init_completion(&wake.done);
+
+	hw.gpu_busy[APPLE_CLPC_DCS][0] = 0;
+	hw.gpu_busy[APPLE_CLPC_DCS][1] = 2;
+	hw.gpu_busy[APPLE_CLPC_DCS][2] = 4;
+	hw.gpu_busy[APPLE_CLPC_DCS][3] = 5;
+	hw.gpu_busy[APPLE_CLPC_SOC][3] = 3;
+	hw.gpu_busy_mid = 160;
+	hw.gpu_busy_high = 500;
+	hw.gpu_busy_top = 800;
+
+	clpc->has_pmc = true;
+	clpc->hw = &hw;
+	clpc->gpu = gpu;
+	clpc->ane = &ane;
+	apple_clpc_gpu_wake_init(clpc);
+	gpu->wake = &wake.work;
+
+	/* Cold boot (!busy_valid) still wakes immediately. */
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+
+	/* Light paced submit (busy < mid, level == 0, ANE idle) skips no-op wake. */
+	apple_clpc_gpu_set_busy(gpu, 20);
+	gpu->level = 0;
+	apple_clpc_gpu_set_active(gpu, false);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wake.work));
+	KUNIT_EXPECT_EQ(test, wait_for_completion_timeout(&wake.done,
+							  msecs_to_jiffies(20)), 0ul);
+
+	/* Crossing busy >= mid while already active wakes the sampler at once. */
+	apple_clpc_gpu_set_busy(gpu, 200);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+
+	/* Clearing busy_valid while already active after a skipped wake also wakes. */
+	apple_clpc_gpu_set_busy(gpu, 20);
+	gpu->level = 0;
+	apple_clpc_gpu_set_active(gpu, false);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wake.work));
+	apple_clpc_gpu_clear_busy(gpu);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+
+	/* Non-zero hysteresis level still wakes on cold active edge. */
+	apple_clpc_gpu_set_busy(gpu, 20);
+	gpu->level = 1;
+	apple_clpc_gpu_set_active(gpu, false);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+
+	/* Active ANE overlap still wakes on cold active edge. */
+	gpu->level = 0;
+	apple_clpc_gpu_set_active(gpu, false);
+	apple_clpc_ane_set_active(&ane, true);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+	apple_clpc_ane_set_active(&ane, false);
+
+	/* Non-zero level-0 ladder (e.g. DCS 1) never skips cold active wake. */
+	hw.gpu_busy[APPLE_CLPC_DCS][0] = 1;
+	apple_clpc_gpu_wake_init(clpc);
+	gpu->wake = &wake.work;
+	apple_clpc_gpu_set_active(gpu, false);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+	cancel_delayed_work_sync(&wake.work);
+
+	/* Without a DT ladder, cold active wake is never skipped. */
+	clpc->hw = &apple_clpc_hw_t6041;
+	apple_clpc_gpu_wake_init(clpc);
+	gpu->wake = &wake.work;
+	apple_clpc_gpu_set_active(gpu, false);
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+
+	gpu->wake = NULL;
+	cancel_delayed_work_sync(&wake.work);
+	apple_clpc_gpu_put(gpu);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -2978,6 +3084,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_adapter_cap_policy_test),
 	KUNIT_CASE(apple_clpc_adapter_profile_limit_test),
 	KUNIT_CASE(apple_clpc_ecluster_map_test),
+	KUNIT_CASE(apple_clpc_gpu_noop_wake_test),
 	{}
 };
 
