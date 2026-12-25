@@ -809,22 +809,49 @@ impl Job::ver {
     }
 }
 
+/// Applies the outcome of sending a `RunWorkQueueMsg` to a pipe TX channel.
+///
+/// On `Ok(())`, updates `*wptr` and clears `*is_new` before running `on_publish`.
+/// On `Err(err)`, leaves `*wptr` and `*is_new` untouched and runs `on_abort` with
+/// the mapped [`WorkError`].
+fn apply_job_send_outcome(
+    send_res: Result,
+    wptr: &mut u32,
+    new_wptr: u32,
+    is_new: &mut bool,
+    order: &mut WorkQueueOrder,
+    on_publish: impl FnOnce(&mut WorkQueueOrder),
+    on_abort: impl FnOnce(&mut WorkQueueOrder, WorkError),
+) -> Result {
+    match send_res {
+        Ok(()) => {
+            *wptr = new_wptr;
+            *is_new = false;
+            on_publish(order);
+            Ok(())
+        }
+        Err(err) => {
+            let work_err = if err == ETIMEDOUT {
+                WorkError::Timeout
+            } else {
+                WorkError::NoDevice
+            };
+            on_abort(order, work_err);
+            Err(err)
+        }
+    }
+}
+
 #[versions(AGX)]
 impl<'a> JobSubmission::ver<'a> {
-    pub(crate) fn run(mut self, channel: &mut channel::PipeChannel::ver) {
+    pub(crate) fn run(mut self, channel: &mut channel::PipeChannel::ver) -> Result {
         let command_count = self.command_count;
         let mut inner = self.inner.take().expect("No inner?");
         let wptr = self.wptr;
+        let cmd_seq = self.cmd_seq;
         let end_value = self.end_value;
         let end_event_seq = self.end_event_seq;
         core::mem::forget(self);
-
-        inner
-            .info()
-            .state
-            .with(|raw, _inner| raw.cpu_wptr.store(wptr, Ordering::Release));
-
-        inner.wptr = wptr;
 
         let event_slot = inner
             .event
@@ -835,17 +862,65 @@ impl<'a> JobSubmission::ver<'a> {
         let msg = fw::channels::RunWorkQueueMsg::ver {
             pipe_type: inner.pipe_type,
             work_queue: Some(inner.info().weak_pointer()),
-            wptr: inner.wptr,
+            wptr,
             event_slot,
             is_new: inner.new,
             __pad: Default::default(),
         };
-        channel.send(&msg);
-        inner.new = false;
 
-        inner
-            .order
-            .publish(command_count as u64, end_value, end_event_seq);
+        // Publish `cpu_wptr` only once the pipe TX channel has reserved a ring
+        // slot, right before `RunWorkQueueMsg` becomes visible to firmware. If
+        // the send fails, firmware never observes `wptr` or these commands.
+        let send_res = channel.send(&msg, || {
+            inner
+                .info()
+                .state
+                .with(|raw, _inner| raw.cpu_wptr.store(wptr, Ordering::Release));
+        });
+
+        let WorkQueueInner::ver {
+            wptr: inner_wptr,
+            new: inner_new,
+            pending: inner_pending,
+            order: inner_order,
+            ..
+        } = &mut *inner;
+
+        apply_job_send_outcome(
+            send_res,
+            inner_wptr,
+            wptr,
+            inner_new,
+            inner_order,
+            |order| {
+                order.publish(command_count as u64, end_value, end_event_seq);
+            },
+            |order, work_err| {
+                let new_len = inner_pending.len() - command_count;
+                for mut cmd in inner_pending.drain(new_len..) {
+                    cmd.as_mut().inner_mut().mark_error(work_err);
+                    cmd.as_mut().inner_mut().complete();
+                    workqueue::system_dfl().enqueue(cmd);
+                }
+                order.abort_committed(cmd_seq, command_count as u64);
+            },
+        )
+    }
+
+    pub(crate) fn abort_with_error(mut self, error: WorkError) {
+        let command_count = self.command_count;
+        let cmd_seq = self.cmd_seq;
+        let mut inner = self.inner.take().expect("No inner?");
+        core::mem::forget(self);
+
+        let new_len = inner.pending.len() - command_count;
+        for mut cmd in inner.pending.drain(new_len..) {
+            cmd.as_mut().inner_mut().mark_error(error);
+            cmd.as_mut().inner_mut().complete();
+            workqueue::system_dfl().enqueue(cmd);
+        }
+
+        inner.order.abort_committed(cmd_seq, command_count as u64);
     }
 
     pub(crate) fn pipe_type(&self) -> PipeType {
@@ -1454,10 +1529,11 @@ fn ring_reaches_done(wptr: u32, count: usize, size: u32, doneptr: u32) -> bool {
 #[kunit_tests(asahi_legacy_inline_workqueue)]
 mod tests {
     use super::{
-        accept_completed_stamp, can_submit_inline, ring_reaches_done, WorkQueueOrder,
-        MAX_JOB_SLOTS,
+        accept_completed_stamp, apply_job_send_outcome, can_submit_inline, ring_reaches_done,
+        WorkError, WorkQueueOrder, MAX_JOB_SLOTS,
     };
     use crate::event::EventValue;
+    use kernel::error::code::*;
 
     const BASE: EventValue = EventValue::from_raw(20 << 24);
 
@@ -1763,5 +1839,103 @@ mod tests {
         assert!(cmds.is_empty());
         assert_eq!(pending.capacity(), cap);
         Ok(())
+    }
+
+    #[test]
+    fn failed_pipe_send_preserves_is_new_wptr_and_fails_commands() {
+        let mut q = WorkQueueOrder::default();
+        q.attach_event(BASE);
+
+        let (j1_s, j1_c, j1_e) = q.new_job();
+        let j1_end = j1_s.next();
+        assert_eq!(q.commit(j1_s, j1_end, 2, 1), Ok(()));
+
+        let mut wptr = 0u32;
+        let mut is_new = true;
+        let mut published = false;
+        let mut aborted_err = None;
+
+        // Timeout on a new queue must preserve is_new=true and wptr=0, avoid
+        // publishing commands, and report WorkError::Timeout to the abort callback.
+        let res = apply_job_send_outcome(
+            Err(ETIMEDOUT),
+            &mut wptr,
+            2,
+            &mut is_new,
+            &mut q,
+            |order| {
+                published = true;
+                order.publish(2, j1_end, j1_e + 1);
+            },
+            |order, err| {
+                aborted_err = Some(err);
+                assert!(order.abort_committed(j1_c, 2));
+            },
+        );
+        assert_eq!(res.err(), Some(ETIMEDOUT));
+        assert!(is_new);
+        assert_eq!(wptr, 0);
+        assert!(!published);
+        assert_eq!(aborted_err, Some(WorkError::Timeout));
+        assert_eq!(q.last_submitted, Some(BASE));
+        assert_eq!(q.published_event_seq, 0);
+        assert_eq!(q.submit_seq, 2);
+
+        // Out-of-range firmware rptr (EIO) maps to WorkError::NoDevice and also
+        // keeps is_new and wptr intact.
+        let (j2_s, j2_c, j2_e) = q.new_job();
+        let j2_end = j2_s.next();
+        assert_eq!(q.commit(j2_s, j2_end, 1, 1), Ok(()));
+        aborted_err = None;
+
+        let res = apply_job_send_outcome(
+            Err(EIO),
+            &mut wptr,
+            1,
+            &mut is_new,
+            &mut q,
+            |order| {
+                published = true;
+                order.publish(1, j2_end, j2_e + 1);
+            },
+            |order, err| {
+                aborted_err = Some(err);
+                assert!(order.abort_committed(j2_c, 1));
+            },
+        );
+        assert_eq!(res.err(), Some(EIO));
+        assert!(is_new);
+        assert_eq!(wptr, 0);
+        assert!(!published);
+        assert_eq!(aborted_err, Some(WorkError::NoDevice));
+        assert_eq!(q.last_submitted, Some(BASE));
+        assert_eq!(q.submit_seq, 3);
+
+        // A later successful send observes is_new=true, advances wptr, clears
+        // is_new, and publishes cleanly.
+        let (j3_s, _j3_c, j3_e) = q.new_job();
+        let j3_end = j3_s.next();
+        assert_eq!(q.commit(j3_s, j3_end, 2, 1), Ok(()));
+        aborted_err = None;
+
+        let res = apply_job_send_outcome(
+            Ok(()),
+            &mut wptr,
+            2,
+            &mut is_new,
+            &mut q,
+            |order| {
+                published = true;
+                order.publish(2, j3_end, j3_e + 1);
+            },
+            |_order, err| aborted_err = Some(err),
+        );
+        assert!(res.is_ok());
+        assert!(!is_new);
+        assert_eq!(wptr, 2);
+        assert!(published);
+        assert_eq!(aborted_err, None);
+        assert_eq!(q.last_submitted, Some(j3_end));
+        assert_eq!(q.published_event_seq, j3_e + 1);
     }
 }

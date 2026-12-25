@@ -126,6 +126,58 @@ fn tx_wait_for_slot(
     TxSlotReady::Ready(next_wptr)
 }
 
+/// Validates firmware `rptr`, waits up to `max_waits` iterations if the TX ring is full,
+/// and invokes `commit(slot, next_wptr)` and advances `*wptr` only when a slot is ready.
+#[allow(clippy::too_many_arguments)]
+fn tx_put_slot(
+    wptr: &mut u32,
+    count: u32,
+    read_rptr: impl FnMut() -> u32,
+    on_full: impl FnMut(u32, u32),
+    wait_step: impl FnMut(),
+    max_waits: usize,
+    commit: impl FnOnce(u32, u32),
+    on_invalid_rptr: impl FnOnce(u32),
+    on_timeout: impl FnOnce(u32, u32),
+) -> Result<u32> {
+    let cur_wptr = *wptr;
+    match tx_wait_for_slot(cur_wptr, count, read_rptr, on_full, wait_step, max_waits) {
+        TxSlotReady::Ready(next_wptr) => {
+            commit(cur_wptr, next_wptr);
+            *wptr = next_wptr;
+            Ok(next_wptr)
+        }
+        TxSlotReady::InvalidRptr(rptr) => {
+            on_invalid_rptr(rptr);
+            Err(EIO)
+        }
+        TxSlotReady::TimedOut(rptr) => {
+            on_timeout(cur_wptr, rptr);
+            Err(ETIMEDOUT)
+        }
+    }
+}
+
+/// Polls `read_rptr` until it matches `target_wptr` or `poll_step` returns `false`.
+fn tx_wait_for_token(
+    target_wptr: u32,
+    count: u32,
+    mut read_rptr: impl FnMut() -> u32,
+    mut poll_step: impl FnMut() -> bool,
+) -> Result {
+    if count < 2 || target_wptr >= count {
+        return Err(EINVAL);
+    }
+    loop {
+        if read_rptr() == target_wptr {
+            return Ok(());
+        }
+        if !poll_step() {
+            return Err(ETIMEDOUT);
+        }
+    }
+}
+
 /// Copies one firmware log payload out of shared DMA memory by value.
 fn copy_fwlog_payload(
     payloads: &[RawFwLogPayloadMsg],
@@ -279,15 +331,17 @@ where
         })
     }
 
-    /// Send a message to the ring, returning a cookie with the ring buffer position.
+    /// Wait for space in the TX ring, invoke `before_publish` once a slot is guaranteed,
+    /// write `msg` into the ring, and publish the updated write pointer.
     ///
-    /// This will poll/block for a bounded period if the ring is full, which we don't really expect
-    /// to happen. If firmware stalls or publishes an out-of-range read pointer, the message is
-    /// dropped and the unchanged write pointer is returned so `wait_for()` times out cleanly.
-    pub(crate) fn put(&mut self, msg: &U) -> u32 {
+    /// Returns the new write pointer token for [`Self::wait_for`], or an error if the
+    /// firmware read pointer is out of range (`EIO`) or the ring stays full past the wait
+    /// limit (`ETIMEDOUT`). On error, `before_publish` is not called, `msg` is not written,
+    /// and `self.wptr` is left unchanged.
+    pub(crate) fn put_with(&mut self, msg: &U, before_publish: impl FnOnce()) -> Result<u32> {
         self.ring.state.with(|raw, _inner| {
-            match tx_wait_for_slot(
-                self.wptr,
+            tx_put_slot(
+                &mut self.wptr,
                 self.count,
                 || T::rptr(raw),
                 |next_wptr, rptr| {
@@ -299,30 +353,37 @@ where
                 },
                 || fsleep(Delta::from_millis(8)),
                 TX_FULL_MAX_WAIT_ITERS,
-            ) {
-                TxSlotReady::Ready(next_wptr) => {
-                    self.ring.ring[self.wptr as usize] = *msg;
+                |slot, next_wptr| {
+                    before_publish();
+                    self.ring.ring[slot as usize] = *msg;
                     mem::sync();
                     T::set_wptr(raw, next_wptr);
-                    self.wptr = next_wptr;
-                }
-                TxSlotReady::InvalidRptr(rptr) => {
+                },
+                |rptr| {
                     kernel::pr_err_once!(
                         "TxChannel: firmware read pointer {} outside the {}-entry ring; dropping message\n",
                         rptr,
                         self.count
                     );
-                }
-                TxSlotReady::TimedOut(rptr) => {
+                },
+                |wptr, rptr| {
                     pr_err!(
                         "TxChannel: TX ring buffer timed out full (wptr {}, rptr {}); dropping message\n",
-                        self.wptr,
+                        wptr,
                         rptr
                     );
-                }
-            }
-        });
-        self.wptr
+                },
+            )
+        })
+    }
+
+    /// Send a message to the ring, returning a cookie with the ring buffer position.
+    ///
+    /// This will poll/block for a bounded period if the ring is full, which we don't really expect
+    /// to happen. If firmware stalls or publishes an out-of-range read pointer, returns an error
+    /// without advancing `wptr`.
+    pub(crate) fn put(&mut self, msg: &U) -> Result<u32> {
+        self.put_with(msg, || {})
     }
 
     /// Wait for a previously submitted message to be popped off of the ring by the GPU firmware.
@@ -338,20 +399,24 @@ where
         let timeout_fast = Delta::from_millis(timeout_ms.min(MAX_FAST_POLL));
         let timeout_slow = Delta::from_millis(timeout_ms);
         self.ring.state.with(|raw, _inner| {
-            while start.elapsed() < timeout_fast {
-                if T::rptr(raw) == wptr {
-                    return Ok(());
-                }
-                mem::sync();
-            }
-            while start.elapsed() < timeout_slow {
-                if T::rptr(raw) == wptr {
-                    return Ok(());
-                }
-                fsleep(Delta::from_millis(5));
-                mem::sync();
-            }
-            Err(ETIMEDOUT)
+            tx_wait_for_token(
+                wptr,
+                self.count,
+                || T::rptr(raw),
+                || {
+                    let elapsed = start.elapsed();
+                    if elapsed < timeout_fast {
+                        mem::sync();
+                        true
+                    } else if elapsed < timeout_slow {
+                        fsleep(Delta::from_millis(5));
+                        mem::sync();
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
         })
     }
 
@@ -391,7 +456,7 @@ impl DeviceControlChannel::ver {
     }
 
     /// Submits a Device Control command.
-    pub(crate) fn send(&mut self, msg: &DeviceControlMsg::ver) -> u32 {
+    pub(crate) fn send(&mut self, msg: &DeviceControlMsg::ver) -> Result<u32> {
         cls_dev_dbg!(DeviceControlCh, self.dev, "DeviceControl: {:?}\n", msg);
         self.ch.put(msg)
     }
@@ -432,10 +497,16 @@ impl PipeChannel::ver {
         self.ch.ring.to_raw()
     }
 
-    /// Submits a Pipe kick command to the firmware.
-    pub(crate) fn send(&mut self, msg: &PipeMsg::ver) {
+    /// Submits a Pipe kick command to the firmware, invoking `before_publish` once a TX
+    /// ring slot is reserved and right before making `msg` visible to firmware.
+    pub(crate) fn send(
+        &mut self,
+        msg: &PipeMsg::ver,
+        before_publish: impl FnOnce(),
+    ) -> Result {
         cls_dev_dbg!(PipeCh, self.dev, "Pipe: {:?}\n", msg);
-        self.ch.put(msg);
+        self.ch.put_with(msg, before_publish)?;
+        Ok(())
     }
 
     /// Resets channel pointers to 0 before a cold firmware restart.
@@ -467,7 +538,7 @@ impl FwCtlChannel {
     }
 
     /// Submits a Firmware Control command to the firmware.
-    pub(crate) fn send(&mut self, msg: &FwCtlMsg) -> u32 {
+    pub(crate) fn send(&mut self, msg: &FwCtlMsg) -> Result<u32> {
         cls_dev_dbg!(FwCtlCh, self.dev, "FwCtl: {:?}\n", msg);
         self.ch.put(msg)
     }
@@ -1062,7 +1133,9 @@ mod tests {
         copy_fwlog_payload,
         fwlog_cstr,
         rx_poll_budget,
+        tx_put_slot,
         tx_wait_for_slot,
+        tx_wait_for_token,
         validate_ring_count,
         PowerTransitionBatch,
         TxSlotReady, //
@@ -1206,5 +1279,117 @@ mod tests {
         assert_eq!(rx_poll_budget(0x100), 0x200);
         assert_eq!(rx_poll_budget(0x200), 0x400);
         assert!(rx_poll_budget(u32::MAX) > 0);
+    }
+
+    #[test]
+    fn tx_dropped_send_followed_by_ring_drain_does_not_succeed() {
+        // Full 4-entry TX ring: wptr = 3, rptr = 0 ((wptr + 1) % 4 == rptr).
+        let mut ring = [0u32; 4];
+        ring[0] = 0x10;
+        ring[1] = 0x20;
+        ring[2] = 0x30;
+        let mut wptr = 3u32;
+        let mut shared_wptr = 3u32;
+        let mut rptr = 0u32;
+        let mut waited_on_token = false;
+
+        // Enqueue while the ring stays full: must fail with ETIMEDOUT and leave
+        // the ring entry and write pointers unchanged.
+        let put_res = tx_put_slot(
+            &mut wptr,
+            4,
+            || rptr,
+            |_, _| {},
+            || {},
+            5,
+            |slot, next| {
+                ring[slot as usize] = 0x40;
+                shared_wptr = next;
+            },
+            |_| {},
+            |_, _| {},
+        );
+        assert_eq!(put_res.err(), Some(ETIMEDOUT));
+        assert_eq!(wptr, 3);
+        assert_eq!(shared_wptr, 3);
+        assert_eq!(ring[3], 0);
+
+        // Firmware drains all prior entries so rptr catches up to the old wptr (3).
+        rptr = 3;
+
+        // Propagating the send error must not treat draining prior entries as
+        // completion of the dropped message.
+        let wait_res = put_res.and_then(|token| {
+            waited_on_token = true;
+            tx_wait_for_token(token, 4, || rptr, || false)
+        });
+        assert_eq!(wait_res.err(), Some(ETIMEDOUT));
+        assert!(!waited_on_token);
+
+        // Out-of-range firmware rptr must fail with EIO and still not report Ok
+        // even if rptr later matches the unchanged wptr.
+        rptr = 4;
+        let oob_res = tx_put_slot(
+            &mut wptr,
+            4,
+            || rptr,
+            |_, _| {},
+            || {},
+            5,
+            |slot, next| {
+                ring[slot as usize] = 0x50;
+                shared_wptr = next;
+            },
+            |_| {},
+            |_, _| {},
+        );
+        assert_eq!(oob_res.err(), Some(EIO));
+        assert_eq!(wptr, 3);
+        assert_eq!(shared_wptr, 3);
+        assert_eq!(ring[3], 0);
+
+        rptr = 3;
+        let oob_wait = oob_res.and_then(|token| {
+            waited_on_token = true;
+            tx_wait_for_token(token, 4, || rptr, || false)
+        });
+        assert_eq!(oob_wait.err(), Some(EIO));
+        assert!(!waited_on_token);
+
+        // Out-of-range wait target is rejected immediately.
+        assert_eq!(
+            tx_wait_for_token(4, 4, || rptr, || false).err(),
+            Some(EINVAL)
+        );
+
+        // Once the drained ring actually has space (rptr == 3, wptr == 3), a new
+        // message enqueues at slot 3, advances wptr to 0, and wait succeeds only
+        // after firmware pops slot 3 and advances rptr to 0.
+        let ok_token = tx_put_slot(
+            &mut wptr,
+            4,
+            || rptr,
+            |_, _| {},
+            || {},
+            5,
+            |slot, next| {
+                ring[slot as usize] = 0x60;
+                shared_wptr = next;
+            },
+            |_| {},
+            |_, _| {},
+        )
+        .expect("drained ring has space");
+        assert_eq!(ok_token, 0);
+        assert_eq!(wptr, 0);
+        assert_eq!(shared_wptr, 0);
+        assert_eq!(ring[3], 0x60);
+
+        assert_eq!(
+            tx_wait_for_token(ok_token, 4, || rptr, || false).err(),
+            Some(ETIMEDOUT)
+        );
+        rptr = 0;
+        assert!(tx_wait_for_token(ok_token, 4, || rptr, || false).is_ok());
     }
 }
