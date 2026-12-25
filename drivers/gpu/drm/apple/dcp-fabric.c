@@ -1967,16 +1967,22 @@ static void dcp_hybrid_work(struct work_struct *work);
 /*
  * A converter whose power this driver holds, on a connector with its own HPD
  * line, and whose connect copes with a converter still booting: the 13.5
- * firmware line, where the converter holds HPD itself and the connect needs
- * no link configuration. Elsewhere, an adopted session on newer firmware
- * included, the connect raises AP HPD before its link wait and needs that
- * wait, so the converter stays powered there. The desktop 26.x output
- * connects through dcp_desktop_dptx_connect(), which does not power it up.
+ * firmware line (where the converter holds HPD itself and the connect needs no
+ * link configuration) and the firmware 27 line (where the converter boots
+ * within DPTX_CONNECT_TIMEOUT and a cold connect treats a missing link
+ * configuration as non-fatal). T6041 opt-in ext-idle manages the rail itself,
+ * and the desktop 26.x output connects through dcp_desktop_dptx_connect(),
+ * which does not power it up.
  */
 static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
 {
-	return dcp->dp2hdmi_pwren && dcp->hdmi_hpd_irq && !dcp->external_native &&
-	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	if (!dcp->dp2hdmi_pwren || !dcp->hdmi_hpd || !dcp->hdmi_hpd_irq ||
+	    dcp->external_native || dcp->t6041_ext_idle ||
+	    dcp_is_typec_output(dcp))
+		return false;
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		return true;
+	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
 	       dcp_dp2hdmi_link_optional(dcp);
 }
 
@@ -2098,6 +2104,7 @@ static void dcp_hdmi_converter_off_work(struct work_struct *work)
 	}
 	if (dcp_hdmi_converter_down(dcp))
 		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
+	dcp_ext_idle_kick(dcp);
 }
 
 /*
@@ -6807,7 +6814,7 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 	else
 		dev_info(dcp->dev, "DP2HDMI HPD irq, connected:%d\n", high);
 	dcp_hdmi_hpd_observed(dcp, high, debounced);
-	if (!high && dcp->t6041_ext_idle)
+	if (!high)
 		dcp_ext_idle_kick(dcp);
 }
 
@@ -6832,12 +6839,10 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 		dcp_hdmi_connect_failed(dcp, ret);
 		return false;
 	}
-	if (dcp->t6041_ext_idle) {
-		ret = dcp_ext_idle_wake(dcp);
-		if (ret) {
-			dcp_fabric_pmp_idle(dcp);
-			return false;
-		}
+	ret = dcp_ext_idle_wake(dcp);
+	if (ret) {
+		dcp_fabric_pmp_idle(dcp);
+		return false;
 	}
 	ret = dcp_fixed_output_select(dcp);
 
@@ -6853,8 +6858,7 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 	was_connected = READ_ONCE(dcp->dptxport[0].connected);
 	if (ret) {
 		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
-		if (dcp->t6041_ext_idle)
-			dcp_ext_idle_kick(dcp);
+		dcp_ext_idle_kick(dcp);
 	} else {
 		ret = dcp_dptx_connect_report(dcp, 0, &released_low);
 	}
