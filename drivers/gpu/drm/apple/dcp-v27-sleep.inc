@@ -4088,6 +4088,7 @@ static int dcp_v27_early_suspend(struct apple_dcp *dcp)
 	struct device_node *np[V27_EARLY_PS_N] = {};
 	u8 args[IOMFB_V27_STAGE_ARGS];
 	unsigned int busy;
+	bool recover = false;
 	bool idle;
 	int ret = 0;
 
@@ -4182,6 +4183,20 @@ static int dcp_v27_early_suspend(struct apple_dcp *dcp)
 	if (dcp->panelav_wq)
 		flush_workqueue(dcp->panelav_wq);
 	busy = dcp_v27_early_endpoints_busy(dcp, 250);
+	/*
+	 * On dark re-entry the panel services can still be opening in the
+	 * new firmware session. A late reply after A500 may make live rollback
+	 * unreliable. Give the workers one panel call timeout to finish,
+	 * then recover through the normal stop and restart before DRM or
+	 * DPMS can submit more work. Never stop with an outstanding command.
+	 */
+	if (busy && pm_dark_wake_window()) {
+		dev_info(dcp->dev, "V27 sleep: endpoint %#x busy on dark re-entry, draining again\n",
+			 busy);
+		dcp_v27_early_services_flush(dcp);
+		busy = dcp_v27_early_endpoints_busy(dcp, V27_EARLY_PANEL_CALL_MS);
+		recover = !busy;
+	}
 	if (busy) {
 		dev_warn(dcp->dev, "V27 sleep: endpoint %#x has a command unanswered\n", busy);
 		ret = dcp_v27_early_step(e, "endpoints", -EBUSY);
@@ -4209,7 +4224,7 @@ static int dcp_v27_early_suspend(struct apple_dcp *dcp)
 		ret = dcp_v27_early_step(e, "wake", apple_rtkit_wake(dcp->rtk));
 		goto undo;
 	}
-	if (ret) {
+	if (ret || recover) {
 		/* A device whose suspend fails gets no resume: back up here, the sleep refused. */
 		dcp_v27_early_restart(dcp, e);
 		return -EBUSY;
