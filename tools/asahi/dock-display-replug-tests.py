@@ -61,7 +61,8 @@ FUNCTIONS = [
     ('iomfb', 'iomfb_present_lost'), ('iomfb', 'iomfb_retire_present_locked_h17p'),
     ('iomfb', 'iomfb_retire_dropped_present_h17p'),
     ('dcp', 'dcp_swap_watchdog'), ('dcp', 'dcp_typec_keep_dptx_on_dpms'),
-    ('dcp', 'dcp_crtc_poweroff'), ('dcp', 'dcp_poweroff'),
+    ('dcp', 'dcp_fixed_hdmi_hpd_level'), ('dcp', 'dcp_crtc_poweroff'),
+    ('dcp', 'dcp_poweroff'),
 ]
 
 # name -> (source, old, new)
@@ -133,6 +134,7 @@ typedef uint64_t u64;
 typedef uint32_t u32;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define KUNIT_STATIC_STUB_REDIRECT(...) do { } while (0)
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 static unsigned int infos, warns;
 #define dev_info(dev, ...) ((void)(dev), infos++)
