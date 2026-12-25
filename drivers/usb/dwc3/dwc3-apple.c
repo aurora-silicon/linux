@@ -2147,10 +2147,12 @@ static bool dwc3_apple_tunnel_keep(struct dwc3_apple *appledwc)
 	if (appledwc->fixed_hub || !apple_t6050_sleep_described() ||
 	    !appledwc->hw->ss_port || dwc3_apple_tunnel_phy(appledwc, APPLE_T6050_CIO_USB_KEEP))
 		return false;
+	/* A dark rearm must keep any role requested since the first prepare. */
+	if (!appledwc->sleep_tunnel)
+		appledwc->sleep_tunnel_role = USB_ROLE_HOST;
 	appledwc->sleep_tunnel = true;
 	appledwc->sleep_tunnel_taken = false;
 	appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_KEPT;
-	appledwc->sleep_tunnel_role = USB_ROLE_HOST;
 	dev_info(appledwc->dev, "USB host kept for the USB4 router's sleep: xHCI suspends in place\n");
 	return true;
 }
