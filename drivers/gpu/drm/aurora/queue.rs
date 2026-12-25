@@ -4,6 +4,7 @@
 //! pre-commit refusal, shared-memory ring ingestion, syncobj wait/signal
 //! management, and direct Classic 27.2 / SKSM hardware dispatch.
 
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kernel::alloc::kvec::{InsertError, PushError};
 use kernel::bindings;
@@ -269,11 +270,15 @@ impl FwWaits {
         for f in self.fences.iter_mut() {
             if let Some(f) = f.take() { let _ = waits.push_within_capacity(f); }
         }
+        self.clear();
+        Ok(())
+    }
+    fn clear(&mut self) {
         self.srcs = [None; FW_WAITS];
+        self.fences = [const { None }; FW_WAITS];
         self.taken = [0; 2];
         self.adopted = false;
         self.has_host_ts = false;
-        Ok(())
     }
 }
 
@@ -398,6 +403,7 @@ pub(crate) fn deferred_no_query_access(kick_no_query_access: bool, cmds: &[Decod
 
 pub(crate) fn publication_waits(
     f: &Fence, vm: u32, no_query_access: bool, out: &mut KVec<Fence>,
+    flags: kernel::alloc::Flags,
 ) -> Result<bool> {
     let mut leaves: [Option<Fence>; FW_WAITS] = [const { None }; FW_WAITS];
     let Some(n) = shim::fence_leaves(f, &mut leaves) else { return Ok(false); };
@@ -412,7 +418,7 @@ pub(crate) fn publication_waits(
     }
     if published.iter().all(Option::is_none) { return Ok(false); }
     let count = published.iter().flatten().count();
-    out.reserve(count, GFP_KERNEL)?;
+    out.reserve(count, flags)?;
     for p in published.into_iter().flatten() { let _ = out.push_within_capacity(p); }
     Ok(true)
 }
@@ -422,11 +428,11 @@ pub(crate) fn publication_waits(
 pub(crate) fn settle_inputs(
     inputs: &mut KVec<Fence>, waits: &mut KVec<Fence>, failed: &mut bool, carries: bool,
     no_query_access: bool, fw_waits: &mut FwWaits, vm: u32, rgen: u64,
-) -> Result {
+) {
     settle_inputs_max(
         inputs, waits, failed, if carries { FW_WAITS } else { 0 }, None, no_query_access, fw_waits,
         vm, rgen,
-    )
+    );
 }
 
 fn drop_signalled(fences: &mut KVec<Fence>, failed: &mut bool) {
@@ -437,29 +443,33 @@ fn drop_signalled(fences: &mut KVec<Fence>, failed: &mut bool) {
     });
 }
 
+/// Decides how to wait for `inputs`: for the publication of a kept producer, in firmware
+/// (`fw_waits`), or on the host until they end (`waits`). The backlog worker runs this, and other
+/// drivers can wait for that worker inside reclaim, so it must not reclaim. Without memory to
+/// wait for a publication, it waits for the producer to end. `waits` must be empty, as the two
+/// lists may change places.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_inputs_max(
     inputs: &mut KVec<Fence>, waits: &mut KVec<Fence>, failed: &mut bool, max_waits: usize,
     own_qid: Option<u32>, no_query_access: bool, fw_waits: &mut FwWaits, vm: u32, rgen: u64,
-) -> Result {
+) {
     drop_signalled(inputs, failed);
-    if inputs.is_empty() { return Ok(()); }
+    if inputs.is_empty() { return; }
     if max_waits > 0 {
         let before = waits.len();
-        for f in inputs.iter() { publication_waits(f, vm, no_query_access, waits)?; }
-        if waits.len() > before { return Ok(()); }
+        for f in inputs.iter() {
+            let _ = publication_waits(f, vm, no_query_access, waits, GFP_NOWAIT);
+        }
+        if waits.len() > before { return; }
         let mut taken = true;
         for f in inputs.iter() { taken &= fw_waits.adopt(f, vm, no_query_access); }
         if taken && fw_waits.settled(true, 0, rgen)
             && fw_waits.live_foreign_count(own_qid) <= max_waits {
-            return Ok(());
+            return;
         }
-        let mut back = KVec::new();
-        fw_waits.drain_into(&mut back)?;
+        fw_waits.clear();
     }
-    waits.reserve(inputs.len(), GFP_KERNEL)?;
-    for f in inputs.drain_all() { let _ = waits.push_within_capacity(f); }
-    Ok(())
+    core::mem::swap(inputs, waits);
 }
 
 pub(crate) const fn g17p_fw_wait_representable(
@@ -4156,7 +4166,8 @@ impl SksmComputeGraph {
         {
             return None;
         }
-        let slot = KBox::<ReclaimedComputeBulk>::new_uninit(GFP_KERNEL).ok()?;
+        // The backlog worker may wait for the queue lock held here, so this must not reclaim.
+        let slot = KBox::<ReclaimedComputeBulk>::new_uninit(GFP_NOWAIT).ok()?;
         let fw = self.fw.clone();
         // Hold the kick gate across `release_freelist()` so `stage_c_drain()` waits
         // for completion instead of stopping firmware mid-release and poisoning the ctx.
@@ -5115,7 +5126,8 @@ impl SksmRenderGraph {
         {
             return None;
         }
-        let slot = KBox::<ReclaimedRenderBulk>::new_uninit(GFP_KERNEL).ok()?;
+        // The backlog worker may wait for the queue lock held here, so this must not reclaim.
+        let slot = KBox::<ReclaimedRenderBulk>::new_uninit(GFP_NOWAIT).ok()?;
         let fw = self.fw.clone();
         // Unpublish TVB before releasing freelist/bulk so no firmware TVB-grow worker can
         // commit an extension concurrently, and hold the kick gate across freelist release
@@ -7012,6 +7024,10 @@ struct QueueInner {
     backlog: [Fifo<Deferred>; LANES],
     lane_seq: [u64; LANES],
     lane_done: [u64; LANES],
+    /// The memory for the one part that `pop_backlog_head()` has taken out, away only while the
+    /// part is in it. It is allocated with the queue, as the worker must not reclaim. Only the
+    /// worker takes it, and `close_backlog()` once the worker has ended.
+    head_box: Option<KBox<MaybeUninit<Deferred>>>,
     worker: Option<shim::Backlog>,
     want_tvb_promote: bool,
     ring_vmap_ptr: *mut u8,
@@ -7396,14 +7412,20 @@ impl KickParts {
 
     /// Gives a part that is about to run its own list of the inputs still pending. It may hand
     /// them to the firmware or turn them into host waits, which differs from part to part.
-    pub(crate) fn copy_inputs(&self, into: &mut KVec<Fence>, failed: &mut bool) -> Result {
+    ///
+    /// Runs on the backlog worker, so it must not reclaim. Without memory for a copy, it returns
+    /// one pending input to wait for on the host instead of copying the list.
+    pub(crate) fn copy_inputs(&self, into: &mut KVec<Fence>, failed: &mut bool) -> Option<Fence> {
         let mut shared = self.waits.lock();
         let KickWaits { inputs, failed: any, .. } = &mut *shared;
         drop_signalled(inputs, any);
-        into.reserve(inputs.len(), GFP_KERNEL)?;
-        for f in inputs.iter() { let _ = into.push_within_capacity(f.clone()); }
         *failed |= *any;
-        Ok(())
+        if inputs.is_empty() { return None; }
+        if into.reserve(inputs.len(), GFP_NOWAIT).is_err() {
+            return inputs.last().cloned();
+        }
+        for f in inputs.iter() { let _ = into.push_within_capacity(f.clone()); }
+        None
     }
 }
 
@@ -7668,12 +7690,17 @@ impl Deferred {
         self.parts.as_ref()?.next_wait(&mut self.failed)
     }
 
-    /// Call once `pending_wait` has nothing left.
-    fn take_shared_inputs(&mut self) -> Result {
-        if !self.shared_waits { return Ok(()); }
-        if let Some(p) = self.parts.as_ref() { p.copy_inputs(&mut self.inputs, &mut self.failed)?; }
+    /// Call once `pending_wait` has nothing left. Returns a host wait if the shared inputs
+    /// could not be copied without reclaim.
+    fn take_shared_inputs(&mut self) -> Option<Fence> {
+        if !self.shared_waits { return None; }
+        if let Some(wait) =
+            self.parts.as_ref().and_then(|p| p.copy_inputs(&mut self.inputs, &mut self.failed))
+        {
+            return Some(wait);
+        }
         self.shared_waits = false;
-        Ok(())
+        None
     }
 }
 
@@ -7731,7 +7758,7 @@ impl PartForTest {
     pub(crate) fn failed(&self) -> bool { self.0.failed }
     /// Takes the shared inputs and returns how many the part holds.
     pub(crate) fn take_inputs(&mut self) -> Result<usize> {
-        self.0.take_shared_inputs()?;
+        if self.0.take_shared_inputs().is_some() { return Err(ENOMEM); }
         Ok(self.0.inputs.len())
     }
 }
@@ -7963,6 +7990,16 @@ pub(crate) fn next_wait(
         waits.pop();
     }
     None
+}
+
+/// Moves the value out of `b` and keeps the memory for the next one.
+pub(crate) fn unbox<T>(b: KBox<T>) -> (T, KBox<MaybeUninit<T>>) {
+    let raw = KBox::into_raw(b).cast::<MaybeUninit<T>>();
+    // SAFETY: `raw` comes from `KBox::into_raw()`, and `MaybeUninit<T>` has the layout of `T`.
+    let slot = unsafe { KBox::from_raw(raw) };
+    // SAFETY: the box held a valid value. It is read once, as `slot` does not drop it.
+    let v = unsafe { slot.assume_init_read() };
+    (v, slot)
 }
 
 pub(crate) struct Fifo<T> {
@@ -8525,6 +8562,7 @@ impl Queue {
         let kick_scratch = KickScratch::new_boxed()?;
         let sksm_siblings = KVec::with_capacity(COMPUTE_CHANNELS_MAX, GFP_KERNEL)?;
         let backlog = [Fifo::with_capacity(FIFO_KEEP)?, Fifo::with_capacity(FIFO_KEEP)?];
+        let head_box = KBox::<Deferred>::new_uninit(GFP_KERNEL)?;
         let mut retained = [KVVec::new(), KVVec::new()];
         let mut replay_members = KVec::new();
         if !spec.is_classic() && !spec.is_m5_family() {
@@ -8673,7 +8711,8 @@ impl Queue {
                     replay_seen: [0; 2],
                     destroyed: false, closed: Closed::Open, cmds_scratch, retained,
                     replay_members, mesh_ticket: [None, None], backlog, lane_seq: [1; LANES],
-                    lane_done: [0; LANES], worker: None, want_tvb_promote: false,
+                    lane_done: [0; LANES], head_box: Some(head_box), worker: None,
+                    want_tvb_promote: false,
                     ring_vmap_ptr: ring_ptr, progress_vmap_ptr: prog_ptr,
                 }),
             }),
@@ -9241,7 +9280,7 @@ impl Queue {
                 continue;
             }
             let sorted = if !signaled && firmware_cross_waits {
-                publication_waits(&f, self.vm.id, no_query_access, &mut waits)
+                publication_waits(&f, self.vm.id, no_query_access, &mut waits, GFP_KERNEL)
             } else { Ok(false) };
             let pushed = sorted.and_then(|published| {
                 let to = if published { &mut inputs } else { &mut waits };
@@ -11310,18 +11349,14 @@ impl Queue {
             let own_qid = if is_first_compute { g17p_own_qid } else { None };
             let no_query_access =
                 deferred_no_query_access(first.no_query_access, &first.cmds[first.next..]);
-            if first.take_shared_inputs().and_then(|()| settle_inputs_max(
+            if let Some(f) = first.take_shared_inputs() {
+                *wait = Some(f);
+                continue;
+            }
+            settle_inputs_max(
                 &mut first.inputs, &mut first.waits, &mut first.failed, max_waits, own_qid,
                 no_query_access, fw_waits, self.vm.id, self.fw.reset_generation(),
-            )).is_err() {
-                first.nowait_retries = first.nowait_retries.saturating_add(1);
-                if first.nowait_retries < 4 { return Ok(Err((Next::Later, None))); }
-                if backlog.is_empty() { return Err(EINVAL); }
-                let slot = KBox::<Deferred>::new_uninit(GFP_KERNEL)?;
-                let failed_part = slot.write(backlog.pop_front().ok_or(EINVAL)?);
-                g.part_ended(&failed_part);
-                return Ok(Err((Next::Done, Some((failed_part, ENOMEM)))));
-            }
+            );
             if let Some(f) = first.pending_wait() {
                 *wait = Some(f);
                 continue;
@@ -11345,7 +11380,7 @@ impl Queue {
         };
         let backlog = g.backlog.get_mut(lane).ok_or(EINVAL)?;
         if backlog.is_empty() { return Err(EINVAL); }
-        let slot = KBox::<Deferred>::new_uninit(GFP_KERNEL)?;
+        let slot = g.head_box.take().ok_or(EINVAL)?;
         let first = slot.write(backlog.pop_front().ok_or(EINVAL)?);
         if first.failed {
             g.part_ended(&first);
@@ -11369,15 +11404,21 @@ impl Queue {
         rend: [Option<Fence>; RENDER_PAIRS_MAX], foreign: [Option<Fence>; FOREIGN_TS_MAX],
         err: Option<Error>,
     ) {
-        self.resolve_deferred(KBox::into_inner(d), comp, rend, foreign, err);
+        let (d, slot) = unbox(d);
+        self.inner.lock().head_box = Some(slot);
+        self.resolve_deferred(d, comp, rend, foreign, err);
     }
     #[inline(never)]
     fn requeue_boxed(g: &mut QueueInner, h: KBox<Deferred>) {
-        Self::requeue(g, KBox::into_inner(h));
+        let (h, slot) = unbox(h);
+        g.head_box = Some(slot);
+        Self::requeue(g, h);
     }
     #[inline(never)]
     fn finish_deferred_boxed(&self, h: KBox<Deferred>, err: Option<Error>) {
-        self.finish_deferred(KBox::into_inner(h), err);
+        let (h, slot) = unbox(h);
+        self.inner.lock().head_box = Some(slot);
+        self.finish_deferred(h, err);
     }
     #[inline(never)]
     fn find_sksm_render_join(&self, g: &mut QueueInner, cmd: &DecodedCmd) -> Option<usize> {
