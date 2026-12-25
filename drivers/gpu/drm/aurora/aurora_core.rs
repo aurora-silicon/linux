@@ -13554,7 +13554,10 @@ mod tests {
         checks!(spec.is_sksm_v26b123(), spec.has_sksm_gtp_slices(), !spec.is_m5_family(),
                 !spec.is_classic(), spec.has_flag(chip::CHIP_F_CLEAN_TABLES),
                 spec.has_flag(chip::CHIP_F_PAGE_TLBI),
-                spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS));
+                spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS),
+                spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS),
+                spec.firmware_render_cross_waits(),
+                spec.firmware_cross_waits());
         let rw = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RW);
         let ro = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RO);
         eqs!(spec.max_tile_buffer_bytes => 49152, spec.max_mesh_workgroups => 256,
