@@ -13920,7 +13920,7 @@ mod tests {
         assert!(e.note_waiters(t1 + EFFORT_IDLE_HOLD_NS, (0, 2)));
         assert_eq!(m5_submission_effort(true, &e), 0);
 
-        // Pure-compute waiter lifts M5 effort independently and decays after 16 ms.
+        // Pure-compute waiter lifts M5 effort independently and decays after EFFORT_IDLE_HOLD_NS.
         let t2 = t1 + 50_000_000;
         assert!(e.note_compute_waiters(t2, (1, 1)));
         assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
@@ -13955,7 +13955,7 @@ mod tests {
         // Host waiter boost mid-pass lifts and latches FULL_EFFORT for subsequent keepalives.
         e.note_waiters(t3 + 25_000_000, (0, 4));
         assert_eq!(e.keepalive_effort(), FULL_EFFORT);
-        e.note_waiters(t3 + 50_000_000, (0, 4));
+        e.note_waiters(t3 + 25_000_000 + EFFORT_IDLE_HOLD_NS, (0, 4));
         assert_eq!(m5_submission_effort(true, &e), 0);
         assert_eq!(e.keepalive_effort(), FULL_EFFORT);
         // Bound pass keeps FULL_EFFORT on keepalive after FeedDetector linger drops.
@@ -13989,6 +13989,92 @@ mod tests {
         for id in [0x6040, 0x6041, 0x8132] {
             assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
         }
+    }
+
+    #[test]
+    fn test_m5_demand_effort_sustained_and_sub60_hold() {
+        use power::{m5_submission_effort, M5Effort, EFFORT_IDLE_HOLD_NS, FULL_EFFORT};
+
+        const HZ: u64 = 24_000_000;
+        const US: u64 = HZ / 1_000_000;
+
+        // Hold window bridges 30 FPS (33.3 ms) and 60 FPS (16.7 ms) once-per-frame waits
+        // without exceeding AURORA_CLPC_IDLE_MS (50 ms).
+        assert!(EFFORT_IDLE_HOLD_NS >= 33_333_334);
+        assert!(EFFORT_IDLE_HOLD_NS < 50_000_000);
+
+        let mut e = M5Effort::new();
+        let t0 = 1_000_000_000u64;
+        assert!(e.note_waiters(t0, (1, 1)));
+        assert!(!e.note_waiters(t0 + 33_333_333, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_waiters(t0 + EFFORT_IDLE_HOLD_NS, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Sustained single-context stream in the turnaround/refill-exposed regime sets
+        // wanted() while skipping bound_until; sustained() must still keep M5 at FULL_EFFORT.
+        let exposed = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 2_000_000_000u64;
+        for _ in 0..16 {
+            exposed.note(3, t, t + 400 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(exposed.wanted(last_now));
+        assert!(!exposed.bound(last_now));
+        assert!(exposed.sustained(last_now));
+        assert!(e.note_bound(exposed.sustained(last_now)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
+        assert!(!exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS));
+        assert!(e.note_bound(exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Sustained GPU-bound stream sets bound() while leaving wanted() false.
+        let bound = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 3_000_000_000u64;
+        for _ in 0..16 {
+            bound.note(5, t, t + 950 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(!bound.wanted(last_now));
+        assert!(bound.bound(last_now));
+        assert!(bound.sustained(last_now));
+        assert!(e.note_bound(bound.sustained(last_now)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_bound(false));
+
+        // Paced 60 Hz desktop compositing (gap >= 2 ms) leaves sustained() false -> effort 0.
+        let paced = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 4_000_000_000u64;
+        for _ in 0..16 {
+            paced.note(1, t, t + 500 * US, now);
+            t += 16_667 * US;
+            now += 16_667_000;
+        }
+        let last_now = now - 16_667_000;
+        assert!(!paced.sustained(last_now));
+        assert!(!e.note_bound(paced.sustained(last_now)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Short single-context burst (< 8 ms min run) leaves sustained() false -> effort 0.
+        let burst = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 5_000_000_000u64;
+        for _ in 0..8 {
+            burst.note(2, t, t + 200 * US, now);
+            t += 400 * US;
+            now += 400_000;
+        }
+        let last_now = now - 400_000;
+        assert!(!burst.sustained(last_now));
+        assert_eq!(m5_submission_effort(true, &e), 0);
     }
 
     #[test]
