@@ -3159,6 +3159,7 @@ err_free:
 	return NULL;
 }
 
+#if IS_ENABLED(CONFIG_USB4_APPLE_SOC)
 /*
  * No host callbacks: the PCIe and USB owners stay bound. Display tunnels
  * were released before this and are paired again after the sleep.
@@ -3236,6 +3237,7 @@ void tb_tunnel_sleep_complete(struct tb_tunnel *tunnel)
 		tb_path_sleep_complete(tunnel->paths[i]);
 	tunnel->sleep_paused = false;
 }
+#endif
 
 /**
  * tb_tunnel_is_invalid - check whether an activated path is still valid
