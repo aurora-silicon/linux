@@ -15774,6 +15774,46 @@ static void dcp_ext_idle_open(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->ext_idle_paused, false);
 }
 
+/*
+ * Give back the fixed DP PHY that probe powered. As everywhere else,
+ * fixed_phy_off means both powered off and exited: dcp_desktop_phy_off()
+ * skips both at unbind.
+ */
+static void dcp_ext_idle_phy_off(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!dcp->fixed_phy_idle_pm || dcp->fixed_phy_off)
+		return;
+	ret = phy_power_off(dcp->fixed_phy);
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: fixed DP PHY power-off failed: %d\n", ret);
+		return;
+	}
+	phy_exit(dcp->fixed_phy);
+	dcp->fixed_phy_off = true;
+}
+
+static int dcp_ext_idle_phy_on(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!dcp->fixed_phy_idle_pm || !dcp->fixed_phy_off)
+		return 0;
+	ret = phy_init(dcp->fixed_phy);
+	if (!ret) {
+		ret = phy_power_on(dcp->fixed_phy);
+		if (ret)
+			phy_exit(dcp->fixed_phy);
+	}
+	if (ret) {
+		dev_err(dcp->dev, "dcpext idle: fixed DP PHY power-on failed: %d\n", ret);
+		return ret;
+	}
+	dcp->fixed_phy_off = false;
+	return 0;
+}
+
 static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 {
 	ktime_t start = ktime_get();
@@ -15784,21 +15824,16 @@ static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 	if (dcp->t6041_ext_idle) {
 		ret = dcp_t6041_ext_idle_wake(dcp);
 	} else if (dcp->ext_idle_v27) {
-		if (dcp->fixed_phy_idle_pm && dcp->fixed_phy_off) {
-			ret = phy_power_on(dcp->fixed_phy);
-			if (ret) {
-				dev_err(dcp->dev,
-					"dcpext idle: fixed DP PHY power-on failed: %d\n",
-					ret);
-				goto wake_done;
-			}
-			dcp->fixed_phy_off = false;
+		ret = dcp_ext_idle_phy_on(dcp);
+		if (!ret) {
+			ret = dcp_v27_ext_idle_wake(dcp);
+			/* Never cut the PHY under firmware that may still run. */
+			if (ret && READ_ONCE(dcp->s2r_fw_down))
+				dcp_ext_idle_phy_off(dcp);
 		}
-		ret = dcp_v27_ext_idle_wake(dcp);
 	} else {
 		ret = dcp_s2r_ext_start(dcp, true);
 	}
-wake_done:
 	dcp_s2r_put_darts(dcp);
 	if (ret) {
 		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_FAILED);
@@ -16078,15 +16113,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 			goto err_latch_fail;
 		}
 		dcp_s2r_put_darts(dcp);
-		if (dcp->fixed_phy_idle_pm && !dcp->fixed_phy_off) {
-			ret = phy_power_off(dcp->fixed_phy);
-			if (ret)
-				dev_warn(dcp->dev,
-					 "dcpext idle: fixed DP PHY power-off failed: %d\n",
-					 ret);
-			else
-				dcp->fixed_phy_off = true;
-		}
+		dcp_ext_idle_phy_off(dcp);
 		if (dcp->fixed_route_selected && !dcp->active_typec_route)
 			release_xbar = dcp;
 		dcp->ext_idle_armed = false;
