@@ -1259,6 +1259,61 @@ mod tests {
     }
 
     #[test]
+    fn test_sksm_render_owner_change_and_unpublished_reuse() {
+        let mut g17 = wire_buf(6 * 0xc0);
+        for qid in [2usize, 3, 4] {
+            let off = qid * 0xc0;
+            abi::put_u64(&mut g17, off + 0x10, 0x1111_8100);
+            abi::put_u32(&mut g17, off + 0x38, 7);
+            abi::put_u64(&mut g17, off + 0x9c, 0x1111_0000);
+        }
+        queue::rebind_sksm_render_queue_records(&mut g17, false, [2, 3], 0x2222_8100, 0x2222_0000);
+        for qid in [2usize, 3] {
+            let off = qid * 0xc0;
+            check_words!(rd32, &g17; off + 0x38 => 0);
+            check_words!(rd64, &g17; off + 0x10 => 0x2222_8100, off + 0x9c => 0x2222_0000);
+        }
+        check_words!(rd32, &g17; 4 * 0xc0 + 0x38 => 7);
+        check_words!(rd64, &g17; 4 * 0xc0 + 0x10 => 0x1111_8100, 4 * 0xc0 + 0x9c => 0x1111_0000);
+
+        let mut m5 = wire_buf(6 * 0x80);
+        for qid in [2usize, 3, 4] {
+            let off = qid * 0x80;
+            abi::put_u64(&mut m5, off + 0x10, 0x1111_8100);
+            abi::put_u32(&mut m5, off + 0x38, 2);
+            abi::put_u64(&mut m5, off + 0x70, 0x1111_0000);
+        }
+        queue::rebind_sksm_render_queue_records(&mut m5, true, [2, 3], 0x2222_8100, 0x2222_0000);
+        for qid in [2usize, 3] {
+            let off = qid * 0x80;
+            check_words!(rd32, &m5; off + 0x38 => 2);
+            check_words!(rd64, &m5; off + 0x10 => 0x2222_8100, off + 0x70 => 0x2222_0000);
+        }
+        check_words!(rd64, &m5; 4 * 0x80 + 0x70 => 0x1111_0000);
+
+        eqs!(
+            queue::sksm_owner_published(0, 0, false) => false,
+            queue::sksm_owner_published(572_692, 572_692, false) => false,
+            queue::sksm_owner_published(572_693, 572_692, false) => true,
+            queue::sksm_owner_published(572_692, 572_692, true) => true,
+            queue::sksm_owner_published(0, u64::MAX, false) => true,
+            queue::sksm_quarantine_releases_bound_ctx(false, true) => false,
+            queue::sksm_quarantine_releases_bound_ctx(false, false) => false,
+            queue::sksm_quarantine_releases_bound_ctx(true, false) => false,
+            queue::sksm_quarantine_releases_bound_ctx(true, true) => true,
+        );
+
+        let mut bind = queue::ContextBinding::new(1u32);
+        eqs!(bind.rebind(2) => None);
+        let pub_owner2 = queue::sksm_owner_published(572_692, 572_692, false);
+        checks!(!queue::sksm_quarantine_releases_bound_ctx(pub_owner2, true));
+        eqs!(bind.rebind(3) => Some(2));
+        let pub_owner3 = queue::sksm_owner_published(572_693, 572_692, false);
+        checks!(queue::sksm_quarantine_releases_bound_ctx(pub_owner3, true));
+        eqs!(bind.consumed() => Some(1));
+    }
+
+    #[test]
     fn test_asid_bound_with_first_queue() {
         use vm::AsidBinding;
         const VMS: usize = 100;
