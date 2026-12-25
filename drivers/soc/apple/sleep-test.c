@@ -3948,6 +3948,237 @@ static void apple_sleep_test_t6040_require_enclave(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, true));
 }
 
+static int apple_sleep_test_entry_ok(struct apple_sleep *s)
+{
+	return 0;
+}
+
+/* The entry past the checks that need a real machine: other CPUs, coprocessors and SEP. */
+static void apple_sleep_test_entry_stub(struct kunit *test)
+{
+	kunit_activate_static_stub(test, apple_sleep_refuse, apple_sleep_test_entry_ok);
+	kunit_activate_static_stub(test, apple_sleep_cpus_hold, apple_sleep_test_entry_ok);
+}
+
+struct apple_sleep_test_entry {
+	struct apple_sleep s;
+	struct apple_sleep_soc soc;
+	int check_ret, stage_ret;
+	unsigned int n;
+	char log[8];
+};
+
+static void apple_sleep_test_entry_log(struct apple_sleep *s, char c)
+{
+	struct apple_sleep_test_entry *e = container_of(s, struct apple_sleep_test_entry, s);
+
+	if (e->n < sizeof(e->log) - 1)
+		e->log[e->n++] = c;
+}
+
+static int apple_sleep_test_entry_display(struct apple_sleep *s)
+{
+	apple_sleep_test_entry_log(s, 'd');
+	return 0;
+}
+
+static int apple_sleep_test_entry_check(struct apple_sleep *s)
+{
+	apple_sleep_test_entry_log(s, 'c');
+	return container_of(s, struct apple_sleep_test_entry, s)->check_ret;
+}
+
+static int apple_sleep_test_entry_stage(struct apple_sleep *s)
+{
+	apple_sleep_test_entry_log(s, 's');
+	return container_of(s, struct apple_sleep_test_entry, s)->stage_ret;
+}
+
+static void apple_sleep_test_entry_undo(struct apple_sleep *s)
+{
+	apple_sleep_test_entry_log(s, 'u');
+}
+
+/* A sleep refused at the last check never staged; a stage that fails is undone. */
+static void apple_sleep_test_check_before_stage(struct kunit *test)
+{
+	static const struct apple_sleep_ops ops = {
+		.display_off = apple_sleep_test_entry_display,
+		.final_check = apple_sleep_test_entry_check,
+		.stage = apple_sleep_test_entry_stage,
+		.undo_regs = apple_sleep_test_entry_undo,
+	};
+	struct apple_sleep_test_entry *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	apple_sleep_test_entry_stub(test);
+	e->soc.ops = &ops;
+	e->s.soc = &e->soc;
+
+	e->check_ret = -ETIME;
+	KUNIT_EXPECT_EQ(test, apple_sleep_enter_prepare(&e->s), -ETIME);
+	KUNIT_EXPECT_STREQ(test, e->log, "dc");
+
+	memset(e->log, 0, sizeof(e->log));
+	e->n = 0;
+	e->check_ret = 0;
+	e->stage_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_sleep_enter_prepare(&e->s), -EIO);
+	KUNIT_EXPECT_STREQ(test, e->log, "dcsu");
+	KUNIT_EXPECT_FALSE(test, e->s.regs_staged);
+}
+
+#define APPLE_SLEEP_TEST_PS_ON		0x0f0000ffU
+#define APPLE_SLEEP_TEST_PMC_FLOOR	2U
+
+/* The words the PMP depends on, as the boot left them */
+static void apple_sleep_test_t6050_untouched(struct kunit *test, struct apple_sleep *s)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(t6050_state4); i++)
+		KUNIT_EXPECT_EQ_MSG(test, readl(sleep_region_reg(s, t6050_state4[i].word)),
+				    APPLE_SLEEP_TEST_PS_ON, "%s", t6050_state4[i].name);
+	KUNIT_EXPECT_EQ(test, readl(s->pmc_voters + M5_PMC_STRIDE), APPLE_SLEEP_TEST_PMC_FLOOR);
+	KUNIT_EXPECT_EQ(test, readl(s->pmc_rails + T6050_PMC_CHANNELS),
+			(u32)T6050_PMC_CHANNELS_IDLE);
+	KUNIT_EXPECT_EQ(test, readl(s->region->base[T6050_PERF] + 0x18000), 1U);
+	KUNIT_EXPECT_FALSE(test, s->region->staged);
+	KUNIT_EXPECT_FALSE(test, s->region->pmc_saved);
+}
+
+static int apple_sleep_test_t6050_too_late(struct apple_sleep *s)
+{
+	apple_sleep_test_t6050_untouched(kunit_get_current_test(), s);
+	return -ETIME;
+}
+
+static void apple_sleep_test_global_restore(void *data)
+{
+	apple_sleep = data;
+}
+
+/* T6050's own entry, refused by the RTC alarm: the PMC and the power words are untouched. */
+static void apple_sleep_test_t6050_refused(struct kunit *test)
+{
+	const struct apple_sleep_region_profile *p = &t6050_region_profile;
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct apple_sleep *full = kunit_kzalloc(test, sizeof(*full), GFP_KERNEL);
+	struct apple_sleep_soc *soc = kunit_kzalloc(test, sizeof(*soc), GFP_KERNEL);
+	struct apple_sleep_ops *ops = kunit_kzalloc(test, sizeof(*ops), GFP_KERNEL);
+	struct apple_sleep_region_state *r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, full);
+	KUNIT_ASSERT_NOT_NULL(test, soc);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	for (i = 0; i < p->count; i++) {
+		r->base[i] = (void __iomem *)kunit_kzalloc(test, p->region[i].size, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, r->base[i]);
+	}
+	r->saved = kunit_kcalloc(test, p->power.count, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r->saved);
+	r->manager_down = kunit_kcalloc(test, BITS_TO_LONGS(p->power.count), sizeof(long),
+					GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r->manager_down);
+	s->pmc_voters = (void __iomem *)kunit_kzalloc(test, 5 * M5_PMC_STRIDE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->pmc_voters);
+	s->pmc_rails = (void __iomem *)kunit_kzalloc(test, 0x3000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->pmc_rails);
+	s->disp_gate = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->disp_gate);
+
+	/* Its operations, less the PMU's alarm, and no display to stop */
+	*ops = t6050_sleep_ops;
+	ops->check = NULL;
+	ops->final_check = apple_sleep_test_t6050_too_late;
+	*soc = t6050_sleep_soc;
+	soc->ops = ops;
+	soc->ndisp = 0;
+	s->soc = soc;
+	s->region = r;
+	full->soc = &t6050_sleep_soc;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_global_restore,
+							apple_sleep), 0);
+	apple_sleep = full;
+	apple_sleep_test_entry_stub(test);
+
+	for (i = 0; i < ARRAY_SIZE(t6050_state4); i++)
+		writel(APPLE_SLEEP_TEST_PS_ON, sleep_region_reg(s, t6050_state4[i].word));
+	writel(APPLE_SLEEP_TEST_PMC_FLOOR, s->pmc_voters + M5_PMC_STRIDE);
+	writel(T6050_PMC_CHANNELS_IDLE, s->pmc_rails + T6050_PMC_CHANNELS);
+	writel(T6050_PMC_CHANNELS_IDLE, s->pmc_rails + T6050_PMC_CHANNEL_IDLE);
+	writel(1, r->base[T6050_PERF] + 0x18000);
+	r->pmc_channels[0] = 2;
+	r->npmc_channels = 1;
+
+	KUNIT_EXPECT_EQ(test, apple_sleep_enter_prepare(s), -ETIME);
+	apple_sleep_test_t6050_untouched(test, s);
+	KUNIT_EXPECT_FALSE(test, s->regs_staged);
+
+	/* A sleep that goes on lowers all of them at the stage. */
+	KUNIT_EXPECT_EQ(test, t6050_sleep_stage(s), 0);
+	for (i = 0; i < ARRAY_SIZE(t6050_state4); i++) {
+		u32 word = readl(sleep_region_reg(s, t6050_state4[i].word));
+
+		KUNIT_EXPECT_EQ_MSG(test, FIELD_GET(PS_TARGET, word), T6050_STATE4, "%s",
+				    t6050_state4[i].name);
+	}
+	KUNIT_EXPECT_EQ(test, readl(s->pmc_voters + M5_PMC_STRIDE), 0U);
+	KUNIT_EXPECT_EQ(test, r->pmc154_lowered, (u32)BIT(2));
+	KUNIT_EXPECT_EQ(test, readl(r->base[T6050_PERF] + 0x18000), 0U);
+	KUNIT_EXPECT_TRUE(test, r->staged);
+}
+
+static int apple_sleep_test_busy(struct apple_sleep *s)
+{
+	return -EBUSY;
+}
+
+static void apple_sleep_test_t6040_restore(void *data)
+{
+	t6040_sleep = data;
+}
+
+/* T6040 lowers its display before the last checks: a refusal there puts it back. */
+static void apple_sleep_test_t6040_refused(struct kunit *test)
+{
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct t6040_sleep *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct apple_sleep_soc *soc = kunit_kzalloc(test, sizeof(*soc), GFP_KERNEL);
+	struct apple_sleep_ops *ops = kunit_kzalloc(test, sizeof(*ops), GFP_KERNEL);
+	u32 *voters = kunit_kcalloc(test, 2, sizeof(*voters), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, soc);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_ASSERT_NOT_NULL(test, voters);
+	*ops = t6040_sleep_ops;
+	ops->check = NULL;
+	ops->final_check = apple_sleep_test_busy;
+	*soc = t6040_sleep_soc;
+	soc->ops = ops;
+	s->soc = soc;
+	/* As t6040_disp_off() leaves them */
+	t->disp_down = true;
+	t->disp_by_driver = true;
+	t->pmc_dcp = (void __iomem *)voters;
+	t->pmc_dcp_saved[0] = 3;
+	t->pmc_dcp_saved[1] = 4;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_t6040_restore,
+							t6040_sleep), 0);
+	t6040_sleep = t;
+	apple_sleep_test_entry_stub(test);
+
+	KUNIT_EXPECT_EQ(test, apple_sleep_enter_prepare(s), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, t->disp_down);
+	KUNIT_EXPECT_EQ(test, voters[0], 3U);
+	KUNIT_EXPECT_EQ(test, voters[1], 4U);
+}
+
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
 /* A Mac's display in the device tree, and a sleep driver that has probed on it. */
 struct apple_sleep_test_mac {
@@ -4230,6 +4461,9 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
 	KUNIT_CASE(apple_sleep_test_driver_veto),
 	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
+	KUNIT_CASE(apple_sleep_test_check_before_stage),
+	KUNIT_CASE(apple_sleep_test_t6050_refused),
+	KUNIT_CASE(apple_sleep_test_t6040_refused),
 	{}
 };
 
