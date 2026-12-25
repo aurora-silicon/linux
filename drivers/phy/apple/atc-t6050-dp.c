@@ -1785,6 +1785,33 @@ static int t6050_usb_sleep_result(struct t6050_dp *dp)
 	return APPLE_ATCPHY_SLEEP_RESET;
 }
 
+/*
+ * A native USB3 host that the steps above can take through a deep sleep: USB mode, nothing else
+ * on the lanes, the controller up, and none still down from an earlier sleep. PREPARE and
+ * apple_t6050_phy_usb_can_sleep() both answer with this, so that they cannot disagree.
+ */
+static bool t6050_usb_can_sleep(const struct t6050_dp *dp)
+{
+	lockdep_assert_held(&dp->lock);
+	return of_machine_is_compatible("apple,j714s") && !dp->usb_sleep_down &&
+	       !dp->usb_sleep_reset_tried && !dp->s2idle_frozen && !dp->faulted &&
+	       dp->combo_mode == COMBO_USB && dp->usb_prepared && !dp->enabled &&
+	       !dp->cio_prepared && dp->controller_active && !dp->pipe_tunnel &&
+	       !dp->cio_sleep && !dp->cio_usb_kept &&
+	       dp->orientation != TYPEC_ORIENTATION_NONE;
+}
+
+bool apple_t6050_phy_usb_can_sleep(struct device *dev)
+{
+	struct t6050_dp *dp = t6050_dp_from_dev(dev);
+
+	if (!dp || !dp->combo)
+		return false;
+	guard(mutex)(&dp->lock);
+	return t6050_usb_can_sleep(dp);
+}
+EXPORT_SYMBOL_GPL(apple_t6050_phy_usb_can_sleep);
+
 int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep step)
 {
 	struct t6050_dp *dp = t6050_dp_from_dev(dev);
@@ -1793,18 +1820,14 @@ int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep ste
 		return -EOPNOTSUPP;
 	switch (step) {
 	case APPLE_T6050_USB_SLEEP_PREPARE: {
+		bool can;
+
 		guard(mutex)(&dp->lock);
-		if (dp->usb_sleep_down || dp->usb_sleep_reset_tried)
-			return -EBUSY;
-		dp->usb_sleep = false;
-		if (!of_machine_is_compatible("apple,j714s") || dp->s2idle_frozen ||
-		    dp->faulted || dp->combo_mode != COMBO_USB || !dp->usb_prepared ||
-		    dp->enabled || dp->cio_prepared || !dp->controller_active ||
-		    dp->pipe_tunnel || dp->cio_sleep || dp->cio_usb_kept ||
-		    dp->orientation == TYPEC_ORIENTATION_NONE)
-			return -EBUSY;
-		dp->usb_sleep = true;
-		return 0;
+		can = t6050_usb_can_sleep(dp);
+		/* A controller still down from an earlier sleep stays that sleep's, for RESULT. */
+		if (!dp->usb_sleep_down && !dp->usb_sleep_reset_tried)
+			dp->usb_sleep = can;
+		return can ? 0 : -EBUSY;
 	}
 	case APPLE_T6050_USB_SLEEP_ENTER:
 		return t6050_usb_sleep_enter(dp);

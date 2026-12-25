@@ -193,6 +193,8 @@ enum apple_t6050_usb_sleep {
 	APPLE_T6050_USB_SLEEP_FINISH,
 };
 int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep step);
+/* Whether PREPARE would return 0 now. Takes nothing on. */
+bool apple_t6050_phy_usb_can_sleep(struct device *dev);
 
 #if IS_REACHABLE(CONFIG_PHY_APPLE_T6040_USB2)
 /*
