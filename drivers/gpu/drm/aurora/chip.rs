@@ -7,7 +7,7 @@
 use crate::regs;
 use crate::shim;
 use crate::t6040_v26b123 as v;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use kernel::alloc::flags::GFP_KERNEL;
 use kernel::alloc::KBox;
 use kernel::bindings;
@@ -1622,6 +1622,14 @@ pub(crate) fn m5_operand_for(clusters: u32, g17p_regs: bool) -> M5Operand {
     }
 }
 
+/// Probe-time override for non-M5 render pairs (`drm_aurora.render_pairs`: 0=auto, 1=one).
+static G17P_RENDER_PAIRS_LIMIT: AtomicU8 = AtomicU8::new(0);
+
+/// Record `drm_aurora.render_pairs` at probe, before any queue or file exists.
+pub(crate) fn set_g17p_render_pairs_limit(limit: u8) {
+    G17P_RENDER_PAIRS_LIMIT.store(limit, Ordering::Relaxed);
+}
+
 /// Make `spec`'s board the one [`m5_board`] returns. Called once, at probe, before any queue
 /// exists.
 pub(crate) fn select_m5_board(spec: &ChipSpec) {
@@ -1962,16 +1970,31 @@ impl ChipSpec {
         self.is_sksm_v26b123() && clusters >= 4 && cores <= 32
     }
 
-    /// A physical second pair needs both the firmware wait path and attachment
-    /// tracking. Keep the capability off until the complete graph is qualified.
-    pub(crate) fn queue_render_pairs(&self, clusters: u32, cores: u32) -> usize {
-        if self.cmd_abi == CmdAbi::SksmHal200 && self.firmware_render_cross_waits()
-            && self.has_flag(CHIP_F_RENDER_ATTACHMENTS) && self.wide_pb(clusters, cores)
-            && cores == 32 && clusters == 4 {
+    /// Render pairs one command queue may hold for a GPU of `clusters` clusters and `cores`
+    /// enabled cores (`limit` 1 forces one pair, any other value keeps the default): two on the
+    /// 32-core four-cluster T6041 with 26B123 firmware, one on 40-core and other HAL200 chips.
+    pub(crate) fn queue_render_pairs_for(&self, clusters: u32, cores: u32, limit: u8) -> usize {
+        if limit != 1
+            && self.cmd_abi == CmdAbi::SksmHal200
+            && self.firmware_render_cross_waits()
+            && self.has_flag(CHIP_F_RENDER_ATTACHMENTS)
+            && self.wide_pb(clusters, cores)
+            && cores == 32
+            && clusters == 4
+        {
             2
         } else {
             self.render_pairs()
         }
+    }
+
+    /// A physical second pair needs both the firmware wait path and attachment tracking.
+    pub(crate) fn queue_render_pairs(&self, clusters: u32, cores: u32) -> usize {
+        self.queue_render_pairs_for(
+            clusters,
+            cores,
+            G17P_RENDER_PAIRS_LIMIT.load(Ordering::Relaxed),
+        )
     }
 
     /// Render pairs one command queue may run its renders on: its M5 board's
@@ -2979,6 +3002,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_SKSM_V26B123
             | CHIP_F_UAT_MERGED_ROOTS
             | CHIP_F_T6040_CAL
+            | CHIP_F_RENDER_ATTACHMENTS
             | CHIP_F_RENDER_CROSS_WAITS,
         100,
         None,

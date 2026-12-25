@@ -62,6 +62,10 @@ kernel::module_platform_driver! {
             default: 5000,
             description: "Hardware hang timeout in milliseconds",
         },
+        render_pairs: u8 {
+            default: 0,
+            description: "Render pairs per queue on the 32-core M4 Max (0=auto: two, 1=one)",
+        },
         g13_g14_support: i32 {
             default: -1,
             description: "M1/M2 (G13/G14) binding (-1=auto: off with DRM_ASAHI, 0=off, 1=on)",
@@ -2107,6 +2111,29 @@ mod tests {
             long.through(3, 0) => Through::Newest,
             long.through(4, 0) => Through::At(mk(4, 0, 1004)),
             long.through(n, 1) => Through::Newest);
+        /* Two-pair placement: the newest in-flight render of a pair, and a given-back pair. */
+        let mut two = ok!(RenderLog::new());
+        for (s, p) in [(1, 0), (2, 1), (3, 0), (4, 1)] { two.note(mk(s, p, 100 + s)); }
+        eqs!(two.newest_live(0, 0) => Some(mk(3, 0, 103)),
+            two.newest_live(1, 0) => Some(mk(4, 1, 104)), two.newest_live(0, 3) => None,
+            two.newest_live(1, 3) => Some(mk(4, 1, 104)));
+        two.clear_pair(1);
+        eqs!(two.newest_live(1, 0) => None, two.through(4, 1) => Through::Nothing,
+            two.newest_live(0, 1) => Some(mk(3, 0, 103)));
+        use crate::queue::{
+            g17p_pair_policy, g17p_partial_guard, set_g17p_pair_policy, wider_prefix,
+            G17pPairPolicy,
+        };
+        eqs!(g17p_pair_policy() => G17pPairPolicy::Gated, set_g17p_pair_policy(0).is_err() => true,
+            set_g17p_pair_policy(5).is_err() => true);
+        for (v, want, guard) in [(1, G17pPairPolicy::One, true), (3, G17pPairPolicy::Eager, true),
+            (4, G17pPairPolicy::Gated, false), (2, G17pPairPolicy::Gated, true)] {
+            eqs!(set_g17p_pair_policy(v).is_ok() => true, g17p_pair_policy() => want,
+                g17p_partial_guard() => guard);
+        }
+        eqs!(wider_prefix(0, 0, 9) => 0, wider_prefix(0, 3, 9) => 3, wider_prefix(4, 0, 9) => 4,
+            wider_prefix(4, 2, 9) => 2, wider_prefix(1, 5, 9) => 1, wider_prefix(9, 2, 9) => 9,
+            wider_prefix(3, 12, 9) => 12);
     }
 
     #[test]
@@ -6558,12 +6585,35 @@ mod tests {
             rp(&[(d, 5, false), (d, 6, false)], d, Some(0), false) => 0);
     }
     #[test]
+    fn test_g17p_sibling_claim_demand() {
+        use queue::{g17p_sibling_demand as dm, g17p_sibling_drop_backoff as bo,
+            g17p_sibling_drop_streak as st, render_depth};
+        let d = render_depth(true, 2);
+        // Prefix-1 renders join a non-full first pair: no claim, burst or not.
+        checks!(!dm((3, 5, true), d, Some(0), || true), dm((d, 5, true), d, Some(0), || false),
+            // Load placement fans out past a backlog of one while sustained.
+            !dm((0, 5, true), d, None, || false), !dm((1, 5, true), d, None, || false),
+            dm((2, 5, true), d, None, || false), !dm((2, 5, false), d, None, || false),
+            // An independent burst spreads at once.
+            dm((1, 5, true), d, None, || true), dm((0, 5, false), d, None, || true));
+        let s = 1_000_000_000u64;
+        eqs!(bo(0) => 4 * s, bo(1) => 8 * s, bo(4) => 64 * s, bo(9) => 64 * s,
+            st(0, 0) => 1, st(3, 63) => 4, st(255, 0) => 255, st(5, 64) => 0);
+    }
+    #[test]
     fn test_render_heavy_run() {
         use fence::render_heavy_run as rhr;
         let heavy = 20_000 * fence::COMMAND_TIMESTAMP_HZ / 1_000_000_000;
-        eqs!(rhr(0, 1000, 1000 + heavy - 1) => 0, rhr(0, 0, heavy * 4) => 0,
-            rhr(0, 1000, 1000 + heavy) => 1, rhr(1, 2000, 2000 + heavy) => 2,
-            rhr(2, 3000, 3000 + heavy - 1) => 0);
+        // G17P hysteresis mode: count up to 4, count down by 1 on short renders.
+        eqs!(rhr(0, 1000, 1000 + heavy - 1, true) => 0, rhr(0, 0, heavy * 4, true) => 0,
+            rhr(0, 1000, 1000 + heavy, true) => 1, rhr(1, 2000, 2000 + heavy, true) => 2,
+            rhr(2, 3000, 3000 + heavy - 1, true) => 1, rhr(4, 1000, 1000 + heavy, true) => 4,
+            rhr(4, 1000, 1000 + heavy - 1, true) => 3, rhr(3, 1000, 1000 + heavy - 1, true) => 2,
+            rhr(4, 9000, 1000, true) => 0);
+        // Default / M5 mode: any short render resets the run to 0.
+        eqs!(rhr(0, 1000, 1000 + heavy, false) => 1, rhr(1, 2000, 2000 + heavy, false) => 2,
+            rhr(2, 3000, 3000 + heavy - 1, false) => 0, rhr(4, 1000, 1000 + heavy, false) => 5,
+            rhr(4, 9000, 1000, false) => 0);
         let (slot, mut st) = (stamp_slot!(41), [0u64; 2]);
         let mut recs = [[1000, 1100, 1200, 1000 + heavy]; 2];
         for (r, s) in recs.iter_mut().zip(st.iter_mut()) {
@@ -6581,6 +6631,19 @@ mod tests {
             eqs!(got => want);
         }
         eqs!(queue::render_cluster_affinity(1, 0) => 0);
+
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        for (b, want) in [(&chip::M5_J714, [0, 1, 0, 1]), (&chip::M5_J716C, [0, 1, 2, 3])] {
+            let got: [u32; 4] =
+                core::array::from_fn(|i| queue::sksm_render_cluster_affinity(m5, i, b.clusters));
+            eqs!(got => want);
+        }
+        for (id, clusters) in [(0x6041, 4), (0x6040, 2), (0x8132, 1)] {
+            let spec = ok!(chip::lookup_by_id(id));
+            let got: [u32; 4] =
+                core::array::from_fn(|i| queue::sksm_render_cluster_affinity(spec, i, clusters));
+            eqs!(got => [0, 0, 0, 0]);
+        }
     }
     #[test]
     fn test_compute_heavy_run() {
@@ -18019,7 +18082,19 @@ mod tests {
             spec.render_pairs() => 1,
             spec.max_tile_buffer_bytes => 49152
         );
+        /* Two render pairs on the 32-core four-cluster part only; one with render_pairs=1,
+         * on the 40-core part, and on T6040. */
+        let t6040 = ok!(chip::lookup_by_id(0x6040));
+        eqs!(
+            spec.queue_render_pairs_for(4, 32, 0) => 2,
+            spec.queue_render_pairs_for(4, 32, 2) => 2,
+            spec.queue_render_pairs_for(4, 32, 1) => 1,
+            spec.queue_render_pairs_for(4, 40, 0) => 1,
+            spec.queue_render_pairs_for(2, 16, 0) => 1,
+            t6040.queue_render_pairs_for(2, 20, 0) => 1
+        );
         checks!(
+            spec.has_flag(chip::CHIP_F_RENDER_ATTACHMENTS),
             spec.is_sksm_v26b123(),
             fw::sksm_v26b123_defer_eps(spec),
             fw::sksm_v26b123_defer_eps(ok!(chip::lookup_by_id(0x6040))),
@@ -18106,6 +18181,8 @@ mod tests {
             pb4.grow_step => cmd::G17P_PB_GROW_FOUR_CLUSTERS,
             tvb4.firmware_step(48) => 32
         );
+        /* Each G17P render pair's graph has a pool of its own: no extra scratch per pair. */
+        eqs!(ok!(queue::g17p_pool_pairs(spec)) => 1);
     }
 
     #[test]
