@@ -9369,6 +9369,21 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		return version;
 
 	/*
+	 * The H17P interface is that of the 26.x firmware. The boot loader
+	 * writes 0.0.0 for a release it does not know, which may be a newer 27.x:
+	 * leave such a processor, and the boot framebuffer, alone.
+	 */
+	if (hw->firmware_compat == DCP_FIRMWARE_H17P) {
+		dcp_read_fw_version(dev, "apple,firmware-version", fw_str);
+		dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
+		if (strncmp(compat_str, "26.", 3)) {
+			dev_err(dev, "display not started: unsupported DCP firmware %s (compat %s)\n",
+				fw_str, compat_str);
+			return DCP_FIRMWARE_UNKNOWN;
+		}
+	}
+
+	/*
 	 * SoCs introduced with M4 or H17-generation firmware pin their
 	 * interface; keep explicit match-data pins ahead of the generic
 	 * firmware-27 rule below so T8132 (but for the 27.2 dcpext above) and
