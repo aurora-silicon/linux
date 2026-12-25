@@ -67,19 +67,24 @@ struct apple_pmp_cooling_limits {
 	long fast_poll_mc;
 };
 
-static const struct apple_pmp_cooling_limits apple_pmp_limits_default = {
-	.backstop_mc = APPLE_PMP_BACKSTOP_MC,
-	.full_cooling_mc = APPLE_PMP_FULL_COOLING_MC,
-	.release_mc = APPLE_PMP_RELEASE_MC,
-	.fast_poll_mc = APPLE_PMP_FAST_POLL_MC,
-};
+static inline const struct apple_pmp_cooling_limits *
+apple_pmp_cooling_limits_for(bool fanless)
+{
+	static const struct apple_pmp_cooling_limits limits_default = {
+		.backstop_mc = APPLE_PMP_BACKSTOP_MC,
+		.full_cooling_mc = APPLE_PMP_FULL_COOLING_MC,
+		.release_mc = APPLE_PMP_RELEASE_MC,
+		.fast_poll_mc = APPLE_PMP_FAST_POLL_MC,
+	};
+	static const struct apple_pmp_cooling_limits limits_fanless = {
+		.backstop_mc = APPLE_PMP_FANLESS_BACKSTOP_MC,
+		.full_cooling_mc = APPLE_PMP_FANLESS_FULL_COOLING_MC,
+		.release_mc = APPLE_PMP_FANLESS_RELEASE_MC,
+		.fast_poll_mc = APPLE_PMP_FANLESS_FAST_POLL_MC,
+	};
 
-static const struct apple_pmp_cooling_limits apple_pmp_limits_fanless = {
-	.backstop_mc = APPLE_PMP_FANLESS_BACKSTOP_MC,
-	.full_cooling_mc = APPLE_PMP_FANLESS_FULL_COOLING_MC,
-	.release_mc = APPLE_PMP_FANLESS_RELEASE_MC,
-	.fast_poll_mc = APPLE_PMP_FANLESS_FAST_POLL_MC,
-};
+	return fanless ? &limits_fanless : &limits_default;
+}
 
 struct apple_pmp_cooling {
 	struct apple_pmp_cooling_limits limits;
@@ -95,14 +100,14 @@ static inline const struct apple_pmp_cooling_limits *
 apple_pmp_cooling_get_limits(const struct apple_pmp_cooling *s)
 {
 	return s->limits.full_cooling_mc > s->limits.backstop_mc ?
-		&s->limits : &apple_pmp_limits_default;
+		&s->limits : apple_pmp_cooling_limits_for(false);
 }
 
 static inline void apple_pmp_cooling_init_limits(struct apple_pmp_cooling *s,
 						 const struct apple_pmp_cooling_limits *limits)
 {
 	*s = (struct apple_pmp_cooling) {
-		.limits = limits ? *limits : apple_pmp_limits_default,
+		.limits = limits ? *limits : *apple_pmp_cooling_limits_for(false),
 		.level = 8,
 		.hard = true,
 	};
@@ -110,7 +115,7 @@ static inline void apple_pmp_cooling_init_limits(struct apple_pmp_cooling *s,
 
 static inline void apple_pmp_cooling_init(struct apple_pmp_cooling *s)
 {
-	apple_pmp_cooling_init_limits(s, &apple_pmp_limits_default);
+	apple_pmp_cooling_init_limits(s, apple_pmp_cooling_limits_for(false));
 }
 
 static inline unsigned int apple_pmp_cooling_level(const struct apple_pmp_cooling *s)
@@ -171,7 +176,7 @@ apple_pmp_heat_level_for(long mc, const struct apple_pmp_cooling_limits *l)
 
 static inline unsigned int apple_pmp_heat_level(long mc)
 {
-	return apple_pmp_heat_level_for(mc, &apple_pmp_limits_default);
+	return apple_pmp_heat_level_for(mc, apple_pmp_cooling_limits_for(false));
 }
 
 static inline void apple_pmp_cooling_sample(struct apple_pmp_cooling *s,

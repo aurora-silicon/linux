@@ -70,6 +70,7 @@ enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
 #define U64_MAX UINT64_MAX
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define max(a, b) ((a) > (b) ? (a) : (b))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define pr_info_ratelimited(...) discard(__VA_ARGS__)

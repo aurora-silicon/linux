@@ -1107,7 +1107,7 @@ static void apple_pmp_test_fanless_cooling_limits(struct kunit *test)
 	struct apple_pmp_cooling fanless, fanned;
 	unsigned int i;
 
-	apple_pmp_cooling_init_limits(&fanless, &apple_pmp_limits_fanless);
+	apple_pmp_cooling_init_limits(&fanless, apple_pmp_cooling_limits_for(true));
 	apple_pmp_cooling_init(&fanned);
 
 	for (i = 1; i <= 10; i++) {
