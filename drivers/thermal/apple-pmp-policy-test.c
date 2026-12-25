@@ -1102,6 +1102,95 @@ static void apple_pmp_test_power_resume(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wake_ns - state.last_ns, 700000000ULL);
 }
 
+static void apple_pmp_test_fanless_cooling_limits(struct kunit *test)
+{
+	struct apple_pmp_cooling fanless, fanned;
+	unsigned int i;
+
+	apple_pmp_cooling_init_limits(&fanless, &apple_pmp_limits_fanless);
+	apple_pmp_cooling_init(&fanned);
+
+	for (i = 1; i <= 10; i++) {
+		apple_pmp_cooling_sample(&fanless, i * 20000000ULL, 50000, 0);
+		apple_pmp_cooling_sample(&fanned, i * 20000000ULL, 50000, 0);
+	}
+	for (i = 0; i < 16 && (fanless.level || fanned.level); i++) {
+		apple_pmp_cooling_sample(&fanless, 400000000ULL + i * 200000000ULL, 50000, 0);
+		apple_pmp_cooling_sample(&fanned, 400000000ULL + i * 200000000ULL, 50000, 0);
+	}
+	KUNIT_EXPECT_EQ(test, fanless.level, 0U);
+	KUNIT_EXPECT_EQ(test, fanned.level, 0U);
+
+	/* Fast poll starts at 85 C on fanless vs 95 C on fan-cooled. */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_cooling_fast(&fanless, 84999, 0));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_cooling_fast(&fanless, 85000, 0));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_cooling_fast(&fanned, 94999, 0));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_cooling_fast(&fanned, 95000, 0));
+
+	/* At 100 C fanless engages level 3 while fan-cooled stays at 0. */
+	apple_pmp_cooling_sample(&fanless, 4000000000ULL, 100000, 0);
+	apple_pmp_cooling_sample(&fanned, 4000000000ULL, 100000, 0);
+	KUNIT_EXPECT_EQ(test, fanless.level, 3U);
+	KUNIT_EXPECT_EQ(test, fanned.level, 0U);
+
+	/* At 105 C fanless reaches full protection (level 8, hard), fan-cooled still 0. */
+	apple_pmp_cooling_sample(&fanless, 4050000000ULL, 105000, 0);
+	apple_pmp_cooling_sample(&fanned, 4050000000ULL, 105000, 0);
+	KUNIT_EXPECT_EQ(test, fanless.level, 8U);
+	KUNIT_EXPECT_TRUE(test, fanless.hard);
+	KUNIT_EXPECT_EQ(test, fanned.level, 0U);
+}
+
+static void apple_pmp_test_smc_thermal_pressure_policy(struct kunit *test)
+{
+	struct apple_pmp_power_policy state;
+	const u32 light[3] = { 1000, 500, 500 };
+	u64 now = 0, pause_ns, wake_ns;
+	unsigned int i;
+
+	apple_pmp_power_init(&state);
+	apple_pmp_power_set_active(&state, 7);
+	for (i = 0; i < 60; i++)
+		apple_pmp_power_sample(&state, now += 500000000ULL, light, 65000, 0);
+	KUNIT_EXPECT_EQ(test, state.level[0], 0U);
+	KUNIT_EXPECT_EQ(test, state.level[1], 0U);
+	KUNIT_EXPECT_EQ(test, state.level[2], 0U);
+
+	/* SMC thermal-pressure sleep cuts all domains even at 65-94 C die. */
+	apple_pmp_power_smc_pressure(&state, now);
+	KUNIT_EXPECT_EQ(test, state.level[0], 8U);
+	KUNIT_EXPECT_EQ(test, state.level[1], 8U);
+	KUNIT_EXPECT_EQ(test, state.level[2], 8U);
+	KUNIT_EXPECT_EQ(test, state.credit_mj, 0LL);
+	KUNIT_EXPECT_EQ(test, state.sustainable_mw, APPLE_PMP_SUSTAINABLE_MIN_MW);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_power_smc_pressure_active(&state, now + 1000000000ULL));
+
+	/* Hold stays at level 8 for the full 30 s despite light load and cool die. */
+	for (i = 0; i < 50; i++) {
+		now += 500000000ULL;
+		apple_pmp_power_sample(&state, now, light, 65000, 0);
+		KUNIT_EXPECT_EQ(test, state.level[0], 8U);
+		KUNIT_EXPECT_EQ(test, state.level[1], 8U);
+		KUNIT_EXPECT_EQ(test, state.level[2], 8U);
+		KUNIT_EXPECT_EQ(test, state.credit_mj, 0LL);
+	}
+
+	/* Suspend/resume shifts the remaining hold window forward. */
+	pause_ns = now + 500000000ULL;
+	wake_ns = pause_ns + 20000000000ULL;
+	apple_pmp_power_resume(&state, pause_ns, wake_ns);
+	now = wake_ns;
+	KUNIT_EXPECT_TRUE(test, apple_pmp_power_smc_pressure_active(&state, now));
+
+	/* Once the 30 s awake hold expires, gradual 1 step/s release resumes. */
+	now += 6000000000ULL;
+	state.last_ns = now - 500000000ULL;
+	state.change_ns = now - 1000000000ULL;
+	apple_pmp_power_sample(&state, now, light, 65000, 0);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_power_smc_pressure_active(&state, now));
+	KUNIT_EXPECT_LT(test, state.level[0] + state.level[1] + state.level[2], 24U);
+}
+
 static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_fault_recovery),
 	KUNIT_CASE(apple_pmp_test_poll_cadence),
@@ -1124,6 +1213,8 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_unbudgeted_dark),
 	KUNIT_CASE(apple_pmp_test_unbudgeted_missing),
 	KUNIT_CASE(apple_pmp_test_power_resume),
+	KUNIT_CASE(apple_pmp_test_fanless_cooling_limits),
+	KUNIT_CASE(apple_pmp_test_smc_thermal_pressure_policy),
 	{},
 };
 

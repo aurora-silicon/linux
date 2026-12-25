@@ -21,6 +21,19 @@
 #define APPLE_PMP_FULL_COOLING_MC 115000
 #define APPLE_PMP_RELEASE_MC 106000
 /*
+ * Lower operating thresholds for fanless boards (no apple,fan-maximum in DT):
+ * passive cooling begins at 95 C, backstop ramps 98-105 C, and fast 5 ms
+ * sampling starts at 85 C so heat does not accumulate unchecked into SMC
+ * chassis thermal pressure. Emergency shutdown in pmp-emergency-policy.h is
+ * unchanged.
+ */
+#define APPLE_PMP_FANLESS_PASSIVE_MC 95000
+#define APPLE_PMP_FANLESS_TARGET_MC 100000
+#define APPLE_PMP_FANLESS_BACKSTOP_MC 98000
+#define APPLE_PMP_FANLESS_FULL_COOLING_MC 105000
+#define APPLE_PMP_FANLESS_RELEASE_MC 95000
+#define APPLE_PMP_FANLESS_FAST_POLL_MC 85000
+/*
  * The firmware publishes a die sensor only while its cluster has power, so an idle
  * machine can have none valid for a moment (0.46 s the longest measured). Go on from the
  * last reading for this long, if it was this cool. Longer or hotter is a failed sensor,
@@ -47,7 +60,29 @@ static inline bool apple_pmp_hold_nodata(unsigned long long valid_ns,
 	       now - valid_ns <= APPLE_PMP_TRANSIENT_HOLD_NS;
 }
 
+struct apple_pmp_cooling_limits {
+	long backstop_mc;
+	long full_cooling_mc;
+	long release_mc;
+	long fast_poll_mc;
+};
+
+static const struct apple_pmp_cooling_limits apple_pmp_limits_default = {
+	.backstop_mc = APPLE_PMP_BACKSTOP_MC,
+	.full_cooling_mc = APPLE_PMP_FULL_COOLING_MC,
+	.release_mc = APPLE_PMP_RELEASE_MC,
+	.fast_poll_mc = APPLE_PMP_FAST_POLL_MC,
+};
+
+static const struct apple_pmp_cooling_limits apple_pmp_limits_fanless = {
+	.backstop_mc = APPLE_PMP_FANLESS_BACKSTOP_MC,
+	.full_cooling_mc = APPLE_PMP_FANLESS_FULL_COOLING_MC,
+	.release_mc = APPLE_PMP_FANLESS_RELEASE_MC,
+	.fast_poll_mc = APPLE_PMP_FANLESS_FAST_POLL_MC,
+};
+
 struct apple_pmp_cooling {
+	struct apple_pmp_cooling_limits limits;
 	unsigned long long last_ns, good_ns, anchor_ns, release_ns;
 	unsigned long long dt_ns;
 	long anchor_mc, previous_mc, projected_mc;
@@ -56,9 +91,26 @@ struct apple_pmp_cooling {
 	int reason; /* 0 startup, 1 sensor, 2 measured heat, 3 prediction, 4 governor, 5 recovery */
 };
 
+static inline const struct apple_pmp_cooling_limits *
+apple_pmp_cooling_get_limits(const struct apple_pmp_cooling *s)
+{
+	return s->limits.full_cooling_mc > s->limits.backstop_mc ?
+		&s->limits : &apple_pmp_limits_default;
+}
+
+static inline void apple_pmp_cooling_init_limits(struct apple_pmp_cooling *s,
+						 const struct apple_pmp_cooling_limits *limits)
+{
+	*s = (struct apple_pmp_cooling) {
+		.limits = limits ? *limits : apple_pmp_limits_default,
+		.level = 8,
+		.hard = true,
+	};
+}
+
 static inline void apple_pmp_cooling_init(struct apple_pmp_cooling *s)
 {
-	*s = (struct apple_pmp_cooling) { .level = 8, .hard = true };
+	apple_pmp_cooling_init_limits(s, &apple_pmp_limits_default);
 }
 
 static inline unsigned int apple_pmp_cooling_level(const struct apple_pmp_cooling *s)
@@ -70,14 +122,18 @@ static inline unsigned int apple_pmp_cooling_level(const struct apple_pmp_coolin
 static inline bool apple_pmp_cooling_startup_pending(const struct apple_pmp_cooling *s,
 						    long mc, int error, unsigned int governor)
 {
-	return !error && mc < APPLE_PMP_RELEASE_MC && (s->hard || s->level > governor);
+	const struct apple_pmp_cooling_limits *l = apple_pmp_cooling_get_limits(s);
+
+	return !error && mc < l->release_mc && (s->hard || s->level > governor);
 }
 
 /* Sample at the fast cadence whenever a decision could depend on it. */
 static inline bool apple_pmp_cooling_fast(const struct apple_pmp_cooling *s,
 					  long mc, int error)
 {
-	return error || s->hard || s->level || mc >= APPLE_PMP_FAST_POLL_MC;
+	const struct apple_pmp_cooling_limits *l = apple_pmp_cooling_get_limits(s);
+
+	return error || s->hard || s->level || mc >= l->fast_poll_mc;
 }
 
 /* Retain a governor restriction in the release envelope. Otherwise a trip
@@ -96,25 +152,38 @@ static inline void apple_pmp_cooling_observe(struct apple_pmp_cooling *s,
 	}
 }
 
-/* A measured rise uses intermediate states: 108 C -> 1, 112 C -> 5, 115 C -> 8.
+/* A measured rise uses intermediate states across [backstop, full_cooling].
+ * For the default 108-115 C envelope: 108 C -> 1, 112 C -> 5, 115 C -> 8.
+ * For the fanless 98-105 C envelope: 98 C -> 1, 102 C -> 5, 105 C -> 8.
  * This remains effective even before the thermal governor has run.
  */
+static inline unsigned int
+apple_pmp_heat_level_for(long mc, const struct apple_pmp_cooling_limits *l)
+{
+	long span = l->full_cooling_mc - l->backstop_mc;
+
+	if (mc < l->backstop_mc)
+		return 0;
+	if (mc >= l->full_cooling_mc || span <= 0)
+		return 8;
+	return (unsigned int)((mc - l->backstop_mc) * 7 / span) + 1;
+}
+
 static inline unsigned int apple_pmp_heat_level(long mc)
 {
-	return mc < APPLE_PMP_BACKSTOP_MC ? 0 :
-		mc >= APPLE_PMP_FULL_COOLING_MC ? 8 :
-		(mc - APPLE_PMP_BACKSTOP_MC) / 1000 + 1;
+	return apple_pmp_heat_level_for(mc, &apple_pmp_limits_default);
 }
 
 static inline void apple_pmp_cooling_sample(struct apple_pmp_cooling *s,
 		unsigned long long now, long mc, int error)
 {
+	const struct apple_pmp_cooling_limits *l = apple_pmp_cooling_get_limits(s);
 	unsigned long long dt = now - s->anchor_ns;
 	unsigned int target;
 	bool trend_due = false;
 
 	s->last_ns = now;
-	if (error || mc >= APPLE_PMP_FULL_COOLING_MC) {
+	if (error || mc >= l->full_cooling_mc) {
 		s->level = 8;
 		s->hard = true;
 		s->reason = error ? 1 : 2;
@@ -132,7 +201,7 @@ static inline void apple_pmp_cooling_sample(struct apple_pmp_cooling *s,
 		/* Startup/fault recovery needs 200 ms of cool, valid observations.
 		 * Repeated sysfs or submission reads cannot count faster than time.
 		 */
-		if (mc < APPLE_PMP_BACKSTOP_MC) {
+		if (mc < l->backstop_mc) {
 			if (now - s->good_ns >= 20000000ULL) {
 				s->good_ns = now;
 				if (s->good_reads < 10)
@@ -172,13 +241,14 @@ static inline void apple_pmp_cooling_sample(struct apple_pmp_cooling *s,
 		if (rise > 2000)
 			rise = 2000;
 		s->projected_mc = mc + rise;
-		s->prediction = mc >= APPLE_PMP_BACKSTOP_MC - 3000 ? apple_pmp_heat_level(s->projected_mc) : 0;
+		s->prediction = mc >= l->backstop_mc - 3000 ?
+			apple_pmp_heat_level_for(s->projected_mc, l) : 0;
 		s->anchor_ns = now;
 		s->anchor_mc = mc;
 		trend_due = true;
 	}
 
-	target = apple_pmp_heat_level(mc);
+	target = apple_pmp_heat_level_for(mc, l);
 	if (target > s->level) {
 		s->level = target;
 		s->reason = 2;
@@ -187,13 +257,13 @@ static inline void apple_pmp_cooling_sample(struct apple_pmp_cooling *s,
 		s->level++;
 		s->reason = 3;
 		s->release_ns = now;
-	} else if (mc < APPLE_PMP_RELEASE_MC && s->prediction == 0 &&
+	} else if (mc < l->release_mc && s->prediction == 0 &&
 		   now - s->release_ns >= 200000000ULL) {
 		if (s->level)
 			s->level--;
 		s->release_ns = now;
 		s->reason = s->level ? 5 : 4;
-	} else if (mc >= APPLE_PMP_RELEASE_MC) {
+	} else if (mc >= l->release_mc) {
 		/* Require a continuous cool interval before releasing a step. */
 		s->release_ns = now;
 	}
