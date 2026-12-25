@@ -236,10 +236,25 @@ allOf:
           reg-names:
             minItems: 2
       else:
-        required:
-          - mode-switch
-          - orientation-switch
-          - ports
+        if:
+          anyOf:
+            - required:
+                - mode-switch
+            - required:
+                - orientation-switch
+            - required:
+                - ports
+        then:
+          required:
+            - mode-switch
+            - orientation-switch
+            - ports
+        else:
+          properties:
+            reg:
+              maxItems: 1
+            reg-names:
+              maxItems: 1
     else:
       properties:
         apple,fixed-usb3: false
