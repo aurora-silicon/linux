@@ -1,0 +1,81 @@
+[
+    {
+        "ArchStdEvent": "INST_RETIRED"
+    },
+    {
+        "ArchStdEvent": "OP_RETIRED"
+    },
+    {
+        "ArchStdEvent": "OP_SPEC"
+    },
+    {
+        "EventCode": "0x0186",
+        "EventName": "DECODE_UOP",
+        "BriefDescription": "Micro-ops decoded."
+    },
+    {
+        "EventCode": "0x027c",
+        "EventName": "MAP_INT_UOP",
+        "BriefDescription": "Integer micro-ops mapped."
+    },
+    {
+        "EventCode": "0x027d",
+        "EventName": "MAP_LDST_UOP",
+        "BriefDescription": "Load and store micro-ops mapped. Includes moves from general to vector registers and everything sent to the SME engine."
+    },
+    {
+        "EventCode": "0x027e",
+        "EventName": "MAP_SIMD_UOP",
+        "BriefDescription": "Advanced SIMD and floating-point micro-ops mapped."
+    },
+    {
+        "EventCode": "0x0895",
+        "EventName": "INST_INT_LD",
+        "BriefDescription": "Retired loads to general registers."
+    },
+    {
+        "EventCode": "0x0896",
+        "EventName": "INST_INT_ST",
+        "BriefDescription": "Retired stores from general registers. Does not count DC ZVA."
+    },
+    {
+        "EventCode": "0x0897",
+        "EventName": "INST_INT_ALU",
+        "BriefDescription": "Retired integer instructions other than branches, loads and stores."
+    },
+    {
+        "EventCode": "0x0898",
+        "EventName": "INST_SIMD_LD",
+        "BriefDescription": "Retired loads to Advanced SIMD and floating-point registers."
+    },
+    {
+        "EventCode": "0x0899",
+        "EventName": "INST_SIMD_ST",
+        "BriefDescription": "Retired stores from Advanced SIMD and floating-point registers."
+    },
+    {
+        "EventCode": "0x089a",
+        "EventName": "INST_SIMD_ALU",
+        "BriefDescription": "Retired Advanced SIMD and floating-point instructions other than loads and stores."
+    },
+    {
+        "EventCode": "0x089b",
+        "EventName": "INST_LDST",
+        "BriefDescription": "Retired loads and stores. Does not count DC ZVA."
+    },
+    {
+        "EventCode": "0x089c",
+        "EventName": "INST_BARRIER",
+        "BriefDescription": "Retired data barriers."
+    },
+    {
+        "EventCode": "0x089f",
+        "EventName": "INST_SIMD_ALU_VEC",
+        "BriefDescription": "Retired Advanced SIMD vector instructions other than loads and stores."
+    },
+    {
+        "EventCode": "0x08a4",
+        "EventName": "INST_MICROCODED",
+        "BriefDescription": "Retired instructions that need microcode."
+    }
+]

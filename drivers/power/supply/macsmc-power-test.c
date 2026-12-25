@@ -968,7 +968,10 @@ static void macsmc_charge_clear_stray_discharge_test(struct kunit *test)
 	}
 }
 
-/* Without CHTE/CH0C, inhibit-charge holds at the current charge and gives the limit back. */
+/*
+ * Without CHTE/CH0C, inhibit-charge holds with the lowest limit, whatever charge is reported
+ * (the SMC's own can be lower), and gives the user's limit back.
+ */
 static void macsmc_charge_hold_test(struct kunit *test)
 {
 	struct macsmc_charge_test *t = test->priv;
@@ -979,7 +982,7 @@ static void macsmc_charge_hold_test(struct kunit *test)
 	t->buic = 63;
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
-	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | 63));
+	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | CHLS_MIN_END_THRESHOLD));
 	KUNIT_EXPECT_EQ(test, charge_test_writes(t), 1U);
 	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
 	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
@@ -991,25 +994,25 @@ static void macsmc_charge_hold_test(struct kunit *test)
 	t->nops = 0;
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 					      70), 0);
-	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | 63));
+	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | CHLS_MIN_END_THRESHOLD));
 	KUNIT_EXPECT_EQ(test, charge_test_writes(t), 0U);
 
 	/* A second hold keeps the saved limit */
 	t->buic = 64;
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
-	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | 64));
+	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | CHLS_MIN_END_THRESHOLD));
 
 	/* auto ends the hold with the new limit and no drain */
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO), 0);
 	KUNIT_EXPECT_EQ(test, t->chls, 0x0046);
 
-	/* Full or nearly empty: the hold limit stays in the CHLS range */
+	/* Full or nearly empty: the same limit */
 	t->buic = 100;
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
-	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | CHLS_MAX_HOLD_LIMIT));
+	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | CHLS_MIN_END_THRESHOLD));
 	t->buic = 3;
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
@@ -1058,7 +1061,7 @@ static void macsmc_charge_inflow_off_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
 	KUNIT_EXPECT_EQ(test, t->ch0j, 0);
-	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | 50));
+	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | CHLS_MIN_END_THRESHOLD));
 
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
@@ -1096,7 +1099,7 @@ static void macsmc_charge_chie_inflow_off_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
 	KUNIT_EXPECT_EQ(test, t->chie, 0);
-	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | 50));
+	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | CHLS_MIN_END_THRESHOLD));
 
 	/* Auto clears CHIE and restores the CHLS limit */
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
@@ -1255,7 +1258,7 @@ static void macsmc_charge_inhibit_clears_inflow_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
 	KUNIT_EXPECT_EQ(test, t->chie, 0);
-	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | 60));
+	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | CHLS_MIN_END_THRESHOLD));
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
 	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
@@ -2046,7 +2049,65 @@ static void macsmc_battery_nominal_test(struct kunit *test)
 			-EIO);
 }
 
+struct macsmc_critical_test {
+	struct apple_smc smc;
+	struct macsmc_power power;
+	struct delayed_work thaw;
+	int poweroffs;
+	bool userspace;
+};
+
+static int critical_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
+{
+	if (key == SMC_KEY(BCF0) && size == sizeof(u32)) {
+		*(u32 *)buf = 1;
+		return size;
+	}
+	return -EINVAL;
+}
+
+static void critical_test_poweroff(void)
+{
+	struct macsmc_critical_test *t = kunit_get_current_test()->priv;
+
+	t->poweroffs++;
+	t->userspace = !usermodehelper_read_trylock();
+	if (t->userspace)
+		usermodehelper_read_unlock();
+}
+
+static void critical_test_thaw(struct work_struct *work)
+{
+	usermodehelper_enable();
+}
+
+/* The battery runs empty during a sleep: shut down only once helpers can run again. */
+static void macsmc_power_critical_asleep_test(struct kunit *test)
+{
+	struct macsmc_critical_test *t;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	test->priv = t;
+	t->power.smc = &t->smc;
+	/* Only tested for being there. */
+	t->power.batt = kunit_kzalloc(test, sizeof(*t->power.batt), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t->power.batt);
+	kunit_activate_static_stub(test, apple_smc_read, critical_test_read);
+	kunit_activate_static_stub(test, macsmc_power_orderly_poweroff, critical_test_poweroff);
+	INIT_DELAYED_WORK(&t->thaw, critical_test_thaw);
+
+	KUNIT_ASSERT_EQ(test, usermodehelper_disable(), 0);
+	schedule_delayed_work(&t->thaw, msecs_to_jiffies(100));
+	macsmc_power_critical_work(&t->power.critical_work);
+	flush_delayed_work(&t->thaw);
+
+	KUNIT_EXPECT_EQ(test, t->poweroffs, 1);
+	KUNIT_EXPECT_TRUE(test, t->userspace);
+}
+
 static struct kunit_case macsmc_ac_test_cases[] = {
+	KUNIT_CASE(macsmc_power_critical_asleep_test),
 	KUNIT_CASE(macsmc_ac_power_now_test),
 	KUNIT_CASE(macsmc_power_milliwatts_test),
 	KUNIT_CASE(macsmc_battery_cell_scaling_test),
@@ -2165,9 +2226,53 @@ static void macsmc_status_inhibit_reasons_test(struct kunit *test)
 			POWER_SUPPLY_STATUS_CHARGING);
 }
 
+static void macsmc_smc_quirk_test(struct kunit *test)
+{
+	struct device_node *node;
+	struct property *compat, *prop;
+
+	KUNIT_EXPECT_FALSE(test, macsmc_power_smc_quirk(NULL, "apple,b0rm-native"));
+
+	/* Standard SMC node without quirk properties */
+	node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
+	compat = kunit_kzalloc(test, sizeof(*compat), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, node);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, compat);
+	compat->name = "compatible";
+	compat->value = "apple,t8132-smc\0apple,t8103-smc";
+	compat->length = sizeof("apple,t8132-smc\0apple,t8103-smc");
+	node->properties = compat;
+
+	KUNIT_EXPECT_FALSE(test, macsmc_power_smc_quirk(node, "apple,no-battery-mfg-date"));
+	KUNIT_EXPECT_FALSE(test, macsmc_power_smc_quirk(node, "apple,b0rm-native"));
+
+	/* Explicit DT property enables only that quirk on any SMC */
+	prop = kunit_kzalloc(test, sizeof(*prop), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, prop);
+	prop->name = "apple,no-battery-mfg-date";
+	prop->next = compat;
+	node->properties = prop;
+
+	KUNIT_EXPECT_TRUE(test, macsmc_power_smc_quirk(node, "apple,no-battery-mfg-date"));
+	KUNIT_EXPECT_FALSE(test, macsmc_power_smc_quirk(node, "apple,b0rm-native"));
+
+	prop->name = "apple,b0rm-native";
+	KUNIT_EXPECT_FALSE(test, macsmc_power_smc_quirk(node, "apple,no-battery-mfg-date"));
+	KUNIT_EXPECT_TRUE(test, macsmc_power_smc_quirk(node, "apple,b0rm-native"));
+
+	/* Legacy T8140 SMC DTB without explicit properties still falls back */
+	node->properties = compat;
+	compat->value = "apple,t8140-smc\0apple,t8103-smc";
+	compat->length = sizeof("apple,t8140-smc\0apple,t8103-smc");
+
+	KUNIT_EXPECT_TRUE(test, macsmc_power_smc_quirk(node, "apple,no-battery-mfg-date"));
+	KUNIT_EXPECT_TRUE(test, macsmc_power_smc_quirk(node, "apple,b0rm-native"));
+}
+
 static struct kunit_case macsmc_status_test_cases[] = {
 	KUNIT_CASE(macsmc_status_no_charger_test),
 	KUNIT_CASE(macsmc_status_inhibit_reasons_test),
+	KUNIT_CASE(macsmc_smc_quirk_test),
 	{}
 };
 

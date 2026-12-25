@@ -147,6 +147,11 @@ def main():
     # The T8122 14.x wait (CONFIG_APPLE_T8122_GPU_PMP_LINK=0 here) precedes the dispatch; it is
     # added after the mutations are placed, so they target the T6030 path only.
     t8122 = extract.function(source, 'static int apple_pmp_report_wait_t8122_14(') + '\n'
+    match_25g83 = re.search(
+        r'static const struct of_device_id apple_pmp_t8122_25g83_report_match\[\] = \{.*?\n\};',
+        source, re.S)
+    if match_25g83:
+        t8122 += match_25g83[0] + '\n'
     dispatch = 'int apple_pmp_report_wait_supplier_ready('
     def with_t8122(text):
         return text.replace(dispatch, t8122 + dispatch, 1)

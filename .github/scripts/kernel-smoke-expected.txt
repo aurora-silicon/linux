@@ -1,7 +1,7 @@
 # Modules the QEMU smoke run does not load, or that are known not to load
 # under QEMU, and KUnit suites known to fail there. One per line:
 #   skip  <module> <reason>     never loaded
-#   fail  <module> <reason>     loading may fail or hang without failing the run
+#   fail  <module> <reason>     loading may fail without failing the run; a hang never may
 #   warn  <module> <reason>     a kernel warning while loading it does not fail the run
 #   kunit <suite>  <reason>     the suite may fail without failing the run
 # Names may be shell globs. Every entry needs a reason. Remove an entry once it
@@ -24,8 +24,6 @@ fail snd-soc-uda1342 its I2C driver name "uda1342" is already taken by the media
 fail nhc_ghc_*       6LoWPAN GHC compression claims the NHC IDs of the plain nhc_* modules loaded before it
 warn serial_ir       PC serial-port IR receiver requests a fixed legacy IRQ the virt machine does not have
 warn snd-mtpav       PC parallel-port MIDI driver requests a fixed legacy IRQ the virt machine does not have
-kunit arm-smmu-v3-kunit-test   arm_smmu_v3_invs_test trips UBSAN array-index-out-of-bounds in arm-smmu-v3.c; not yet triaged
-kunit amdv1_iommu_test         test_map_simple secondary page-table accounting mismatch; not yet triaged
 kunit amdgpu_dm_hdcp           dm_test_event_cpirq_schedules_property_validate fails; not yet triaged
 kunit amdgpu_dm_irq            dm_test_dcn10_register_irq_handlers_one_crtc fails; not yet triaged
 kunit amdgpu_dm_crtc           dm_test_crtc_enable_vblank_ips_restore{,_replay} fault (unexpected DAIF); not yet triaged

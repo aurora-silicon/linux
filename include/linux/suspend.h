@@ -212,6 +212,7 @@ static inline void pm_set_suspend_fallback_s2idle(void)
 }
 
 void pm_consume_dark_wake(void);
+void pm_end_dark_wake(void);
 bool pm_dark_wake_window(void);
 int register_pm_dark_wake_end_notifier(struct notifier_block *nb);
 int unregister_pm_dark_wake_end_notifier(struct notifier_block *nb);
@@ -287,9 +288,9 @@ static inline bool pm_suspend_no_platform(void)
  *
  * Only a wake from the sleep state can be dark. A device that had to leave out
  * part of its resume finishes it in a later resume that is not dark, or in
- * ->complete() if the next suspend fails before suspending it. If that suspend
- * fails before preparing it, neither runs: see
- * register_pm_dark_wake_end_notifier().
+ * ->complete() if the next suspend fails before suspending it or a wakeup event
+ * during this resume ends the dark wake. If that suspend fails before preparing
+ * it, neither runs: see register_pm_dark_wake_end_notifier().
  */
 static inline bool pm_dark_wake(void)
 {
@@ -361,6 +362,7 @@ static inline bool pm_suspend_no_platform(void) { return false; }
 static inline void pm_set_dark_wake_irq(unsigned int irq) {}
 static inline void pm_set_dark_wake(void) {}
 static inline void pm_consume_dark_wake(void) {}
+static inline void pm_end_dark_wake(void) {}
 static inline bool pm_dark_wake_window(void) { return false; }
 static inline int register_pm_dark_wake_end_notifier(struct notifier_block *nb) { return 0; }
 static inline int unregister_pm_dark_wake_end_notifier(struct notifier_block *nb) { return 0; }

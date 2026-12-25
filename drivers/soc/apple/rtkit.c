@@ -1694,13 +1694,32 @@ static void apple_rtkit_rx_work(struct work_struct *work)
 	kfree(w);
 }
 
+/* An OSLOG counter this firmware waits to see echoed. */
+static bool apple_rtkit_oslog_owed_msg(struct apple_rtkit *rtk, u8 ep, u64 msg)
+{
+	return ep == APPLE_RTKIT_EP_OSLOG &&
+	       FIELD_GET(APPLE_RTKIT_OSLOG_TYPE, msg) == APPLE_RTKIT_OSLOG_LOG && rtk->oslog_echo;
+}
+
+/*
+ * A message a sleep's polling took and kept for the ordinary handler. That one echoes an OSLOG
+ * counter only if it is owed, which the receive callback these messages went past marks. A
+ * newer counter that is owed already stays: its echo acknowledges this one too.
+ */
+static void apple_rtkit_replay(struct apple_rtkit *rtk, struct apple_mbox_msg msg, bool atomic)
+{
+	if (apple_rtkit_oslog_owed_msg(rtk, msg.msg1, msg.msg0))
+		cmpxchg(&rtk->oslog_owed, 0, msg.msg0);
+	apple_rtkit_rx_dispatch(rtk, msg.msg1, msg.msg0, atomic, 0);
+}
+
 static void apple_rtkit_m5_saved_work(struct work_struct *work)
 {
 	struct apple_rtkit *rtk = container_of(work, struct apple_rtkit, m5_saved.work);
 	struct apple_mbox_msg msg;
 
 	while (kfifo_get(&rtk->m5_saved.deferred, &msg))
-		apple_rtkit_rx_dispatch(rtk, msg.msg1, msg.msg0, true, 0);
+		apple_rtkit_replay(rtk, msg, true);
 	apple_rtkit_saved_job_done(rtk);
 }
 
@@ -1723,13 +1742,6 @@ static bool apple_rtkit_m5_saved_ap_ack(struct apple_rtkit *rtk,
 	rtk->ap_power_state = state;
 	smp_store_release(&rtk->m5_saved.ap_pending, false);
 	return true;
-}
-
-/* An OSLOG counter this firmware waits to see echoed. */
-static bool apple_rtkit_oslog_owed_msg(struct apple_rtkit *rtk, u8 ep, u64 msg)
-{
-	return ep == APPLE_RTKIT_EP_OSLOG &&
-	       FIELD_GET(APPLE_RTKIT_OSLOG_TYPE, msg) == APPLE_RTKIT_OSLOG_LOG && rtk->oslog_echo;
 }
 
 static bool apple_rtkit_notification_msg(u8 ep, u64 msg)
@@ -4203,6 +4215,19 @@ void apple_rtkit_polled_end(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_end);
 
+int apple_rtkit_polled_send(struct apple_rtkit *rtk, u8 ep, u64 msg)
+{
+	int ret;
+
+	/* The atomic sender waits for TX space without servicing the receive FIFO. */
+	ret = apple_rtkit_polled_room(rtk);
+	if (ret)
+		return ret;
+
+	return apple_rtkit_send_message(rtk, ep, msg, NULL, true);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_polled_send);
+
 int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mask, u64 want)
 {
 	struct apple_mbox_msg m = { .msg0 = msg, .msg1 = ep };
@@ -4410,25 +4435,9 @@ int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void __iomem *cpu_control)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_sleep_stop);
 
-int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control)
+int apple_rtkit_slept_return(struct apple_rtkit *rtk, void __iomem *cpu_control)
 {
 	int ret;
-
-	/*
-	 * No real sleep: a firmware that idled doesn't come back from that with its power kept,
-	 * and stays down until the next sleep restarts it. One whose idle failed still runs.
-	 */
-	if (!pm_resume_via_firmware()) {
-		if (apple_rtkit_private(rtk)->rx_held)
-			apple_rtkit_resume_rx(rtk);
-		if ((cpu_control && !(readl(cpu_control) & APPLE_ASC_CPU_CONTROL_RUN)) ||
-		    (rtk->iop_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON)
-			return -EAGAIN;
-		/* Its AP idle took and its IOP idle didn't: endpoints stay shut until AP on. */
-		if ((rtk->ap_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON)
-			return apple_rtkit_ap_power(rtk, true);
-		return 0;
-	}
 
 	ret = apple_rtkit_warm_restart(rtk);
 	if (apple_rtkit_private(rtk)->rx_held)
@@ -4451,6 +4460,28 @@ int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control)
 	}
 
 	return apple_rtkit_boot(rtk);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_slept_return);
+
+int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control)
+{
+	/*
+	 * No real sleep: a firmware that idled doesn't come back from that with its power kept,
+	 * and stays down until the next sleep restarts it. One whose idle failed still runs.
+	 */
+	if (!pm_resume_via_firmware()) {
+		if (apple_rtkit_private(rtk)->rx_held)
+			apple_rtkit_resume_rx(rtk);
+		if ((cpu_control && !(readl(cpu_control) & APPLE_ASC_CPU_CONTROL_RUN)) ||
+		    (rtk->iop_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON)
+			return -EAGAIN;
+		/* Its AP idle took and its IOP idle didn't: endpoints stay shut until AP on. */
+		if ((rtk->ap_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON)
+			return apple_rtkit_ap_power(rtk, true);
+		return 0;
+	}
+
+	return apple_rtkit_slept_return(rtk, cpu_control);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_sleep_return);
 

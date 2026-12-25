@@ -13,6 +13,7 @@
 #include <linux/regmap.h>
 #include <linux/rtc.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 #if IS_ENABLED(CONFIG_RTC_DRV_APPLE_PMU_KUNIT_TEST)
@@ -39,6 +40,11 @@
 #define APPLE_PMU_RTC_SENTINEL_MIN	(U32_MAX - APPLE_PMU_RTC_MAX_DELAY)
 #define APPLE_PMU_RTC_WALL_SENTINEL_MIN	((s64)U32_MAX - 86400 - APPLE_PMU_RTC_MAX_DELAY)
 #define APPLE_PMU_RTC_WALL_SENTINEL_MAX	((s64)U32_MAX + APPLE_PMU_RTC_MAX_DELAY)
+/*
+ * How long a firmware sleep's entry may take besides the SMC's waits: about 1 s was measured on
+ * a T6020. alarmtimer_suspend() leaves the same 2 s before its own timers.
+ */
+#define APPLE_PMU_RTC_ENTRY_MS	2000
 
 /*
  * Register offsets within the PMIC's SPMI RTC block, plus the historical
@@ -559,8 +565,54 @@ static int apple_pmu_rtc_prepare(struct device *dev)
 	return 0;
 }
 
+static int apple_pmu_rtc_check_due(struct apple_pmu_rtc *rtc, unsigned int smc_ms)
+{
+	unsigned int control, mask;
+	__le32 comparator;
+	u64 counter, due, limit;
+	int error;
+
+	guard(mutex)(&rtc->transaction);
+	error = regmap_read(rtc->map, apple_pmu_rtc_reg(rtc, rtc->hw->control), &control);
+	if (!error)
+		error = regmap_read(rtc->map, apple_pmu_rtc_reg(rtc, rtc->hw->mask), &mask);
+	if (!error)
+		error = regmap_bulk_read(rtc->map, apple_pmu_rtc_reg(rtc, rtc->hw->compare),
+					 &comparator, sizeof(comparator));
+	if (!error)
+		error = apple_pmu_rtc_counter(rtc, &counter);
+	if (error)
+		return error;
+	if (!(control & APPLE_PMU_RTC_ARM) || (mask & APPLE_PMU_RTC_ALARM))
+		return 0;
+	due = (u64)le32_to_cpu(comparator) << APPLE_PMU_RTC_HZ_SHIFT;
+	limit = ((u64)(APPLE_PMU_RTC_ENTRY_MS + smc_ms) << APPLE_PMU_RTC_HZ_SHIFT) / MSEC_PER_SEC;
+	/* An alarm whose time has come already is the interrupt's. */
+	return due > counter && due - counter < limit ? -EBUSY : 0;
+}
+
+/*
+ * The end of a firmware sleep's entry runs with interrupts off, and its commit clears what the
+ * PMU raised meanwhile, so an alarm that fires there never wakes the system. Refuse the sleep
+ * if that can happen. Not in suspend_late: T6020's PMP stops there and stays stopped if the
+ * sleep is refused after that. The alarmtimer device is a child of the RTC's, so an alarm it
+ * sets for this sleep is set by now.
+ */
+static int apple_pmu_rtc_suspend(struct device *dev)
+{
+	int error;
+
+	if (!pm_suspend_via_firmware() || !device_may_wakeup(dev))
+		return 0;
+	error = apple_pmu_rtc_check_due(dev_get_drvdata(dev), apple_sleep_smc_entry_ms());
+	if (error == -EBUSY)
+		dev_info(dev, "sleep refused: the alarm may be due before it is entered\n");
+	return error;
+}
+
 static const struct dev_pm_ops apple_pmu_rtc_pm = {
 	.prepare = apple_pmu_rtc_prepare,
+	.suspend = apple_pmu_rtc_suspend,
 };
 
 static void apple_pmu_rtc_irq_enable(int irq)
@@ -749,6 +801,8 @@ disable_wakeup:
 }
 
 static const struct of_device_id apple_pmu_rtc_match[] = {
+	{ .compatible = "apple,t8140-pmu-rtc", .data = &apple_pmu_rtc_baku },
+	/* Older device trees have only this name */
 	{ .compatible = "apple,j700-pmu-rtc", .data = &apple_pmu_rtc_baku },
 	{ .compatible = "apple,t6041-pmu-rtc", .data = &apple_pmu_rtc_abbey },
 	{ .compatible = "apple,t8103-pmu-rtc", .data = &apple_pmu_rtc_sera },
@@ -1103,12 +1157,62 @@ static void apple_pmu_rtc_test_no_irq_lifecycle(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, device_may_wakeup(ctx->dev));
 }
 
+static void apple_pmu_rtc_test_set_alarm(struct apple_pmu_rtc_test_ctx *ctx, u32 seconds)
+{
+	put_unaligned_le32(seconds, &ctx->regs[ctx->rtc->hw->compare]);
+}
+
+static void apple_pmu_rtc_test_suspend_alarm_due(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
+	const struct apple_pmu_rtc_hw *hw = ctx->rtc->hw;
+
+	/* The counter is at 1000.5 s, and the alarm armed and unmasked. */
+	put_unaligned_le64((1000ULL << APPLE_PMU_RTC_HZ_SHIFT) + 0x8000, &ctx->regs[hw->counter]);
+
+	pm_set_suspend_via_firmware();
+	apple_pmu_rtc_test_set_alarm(ctx, 1001);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), -EBUSY);
+	apple_pmu_rtc_test_set_alarm(ctx, 1002);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), -EBUSY);
+	/* Longer than the sleep entry of every Mac this can run on. */
+	apple_pmu_rtc_test_set_alarm(ctx, 1010);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), 0);
+
+	/* The SMC's waits come on top. */
+	apple_pmu_rtc_test_set_alarm(ctx, 1003);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_check_due(ctx->rtc, 500), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_check_due(ctx->rtc, 501), -EBUSY);
+
+	/* No alarm to lose: past, masked, disarmed, not a wake source, suspend-to-idle. */
+	apple_pmu_rtc_test_set_alarm(ctx, 1000);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), 0);
+	apple_pmu_rtc_test_set_alarm(ctx, 1001);
+	ctx->regs[hw->mask] = APPLE_PMU_RTC_ALARM;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), 0);
+	ctx->regs[hw->mask] = 0;
+	ctx->regs[hw->control] = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), 0);
+	ctx->regs[hw->control] = APPLE_PMU_RTC_ARM;
+	device_set_wakeup_enable(ctx->dev, false);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), 0);
+	device_set_wakeup_enable(ctx->dev, true);
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), 0);
+
+	pm_set_suspend_via_firmware();
+	ctx->reg_error = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), -EIO);
+	pm_suspend_clear_flags();
+}
+
 static struct kunit_case apple_pmu_rtc_test_cases[] = {
 	KUNIT_CASE(apple_pmu_rtc_test_lifo_teardown),
 	KUNIT_CASE(apple_pmu_rtc_test_register_fail_no_disable),
 	KUNIT_CASE(apple_pmu_rtc_test_spmi_error_then_release),
 	KUNIT_CASE(apple_pmu_rtc_test_release_irq_race),
 	KUNIT_CASE(apple_pmu_rtc_test_no_irq_lifecycle),
+	KUNIT_CASE(apple_pmu_rtc_test_suspend_alarm_due),
 	{}
 };
 

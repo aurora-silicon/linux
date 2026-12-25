@@ -1645,9 +1645,9 @@ int main(void)
 			ARRAY_SIZE(sve_test_defs);
 		tests *= sve_vl_count * sve_vl_count;
 	} else {
-		/* Only run the FPSIMD tests */
+		/* Only run the FPSIMD tests; with SME, they run for each of its VLs */
 		sve_vl_count = 1;
-		tests = ARRAY_SIZE(base_test_defs);
+		tests = sme_supported() ? 0 : ARRAY_SIZE(base_test_defs);
 	}
 
 	if (sme_supported()) {

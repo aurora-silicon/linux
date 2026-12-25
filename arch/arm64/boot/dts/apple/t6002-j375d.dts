@@ -11,6 +11,7 @@
 
 #include "t6002.dtsi"
 #include "t600x-j375.dtsi"
+#include "mac-studio-sd.dtsi"
 
 / {
 	compatible = "apple,j375d", "apple,t6002", "apple,arm-platform";
@@ -18,8 +19,10 @@
 	aliases {
 		atcphy4 = &atcphy0_die1;
 		atcphy5 = &atcphy1_die1;
+		dcp = &dcp;
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
+		sio = &sio;
 		usb4-4-acio = &usb4_0_acio_die1;
 		usb4-4-nhi = &usb4_0_nhi_die1;
 		usb4-5-acio = &usb4_1_acio_die1;
@@ -139,39 +142,6 @@
 /* USB controllers on die 1 */
 /* Type-C PHYs */
 /* USB4 on die 1 */
-/* delete unused USB nodes on die 1 */
-
-/delete-node/ &usb4_2_acio_die1;
-/delete-node/ &usb4_2_mbox_die1;
-
-/delete-node/ &usb4_3_acio_die1;
-/delete-node/ &usb4_3_mbox_die1;
-/* No ADT acio6/7 either: no die-1 PCIe tunnels 2 and 3 */
-/delete-node/ &usb4_2_pcie_tunnel_die1;
-/delete-node/ &usb4_3_pcie_tunnel_die1;
-
-/delete-node/ &dwc3_2_dart_0_die1;
-/delete-node/ &dwc3_2_dart_1_die1;
-/delete-node/ &dwc3_2_die1;
-/delete-node/ &atcphy2_die1;
-/delete-node/ &atcphy2_xbar_die1;
-
-/delete-node/ &dwc3_3_dart_0_die1;
-/delete-node/ &dwc3_3_dart_1_die1;
-/delete-node/ &dwc3_3_die1;
-/delete-node/ &atcphy3_die1;
-/delete-node/ &atcphy3_xbar_die1;
-
-/* delete unused always-on power-domains on die 1 */
-
-/delete-node/ &ps_atc2_usb_aon_die1;
-/delete-node/ &ps_atc2_usb_die1;
-
-/delete-node/ &ps_atc3_usb_aon_die1;
-/delete-node/ &ps_atc3_usb_die1;
-
-/delete-node/ &ps_disp0_cpu0_die1;
-/delete-node/ &ps_disp0_fe_die1;
 
 &gpu {
 	apple,avg-power-ki-only = <0.6375>;

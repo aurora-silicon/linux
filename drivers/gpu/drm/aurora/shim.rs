@@ -120,6 +120,10 @@ extern "C" {
     fn aurora_shim_sleep_commit_finish(
         ptr: *mut c_void, saved: *mut u32, ok_out: *mut bool,
     ) -> bool;
+    fn aurora_shim_pm_post_register(
+        post_suspend: unsafe extern "C" fn(*mut c_void), data: *mut c_void,
+    ) -> *mut c_void;
+    fn aurora_shim_pm_post_unregister(ptr: *mut c_void);
     fn aurora_shim_classic_vertex_clustering() -> i32;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
@@ -197,10 +201,6 @@ extern "C" {
     fn aurora_shim_timeline_detach(timeline: *mut c_void);
     fn aurora_shim_timeline_node_alloc() -> *mut c_void;
     fn aurora_shim_timeline_node_free(node: *mut c_void);
-    #[cfg(CONFIG_KUNIT)]
-    fn aurora_shim_timeline_arm(
-        timeline: *mut c_void, node: *mut c_void, fence: *mut bindings::dma_fence, point: u64,
-    );
     fn aurora_shim_timeline_arm_syncobj(
         timeline: *mut c_void, node: *mut c_void, syncobj: *mut bindings::drm_syncobj,
         chain_fence: *mut bindings::dma_fence, cb_fence: *mut bindings::dma_fence, point: u64,
@@ -222,6 +222,14 @@ extern "C" {
     fn aurora_shim_backlog_selftest(
         cpus: *mut c_int, policy: *mut c_int, prio: *mut c_int, online: *mut c_int,
     ) -> c_int;
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_mbox_irq_selftest(
+        fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
+    ) -> c_int;
+    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
+    fn aurora_shim_recv_early_enter();
+    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
+    fn aurora_shim_recv_early_exit();
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_max_cap_selftest(
         caps: *const core::ffi::c_ulong,
@@ -393,6 +401,9 @@ shim_pass!(
     fn clean_range_nodsb => aurora_shim_clean_range_nodsb(addr: *const u8, len: usize);
     fn flush_inval_range => aurora_shim_flush_inval_range(addr: *const u8, len: usize);
     fn memremap => aurora_shim_memremap(phys: u64, size: usize, is_wb: bool) -> *mut u8;
+    fn save_crash_log => aurora_shim_save_crash_log(
+        dev: *mut bindings::device, log: *const c_void, size: usize,
+    );
     fn cond_resched_or_fatal => aurora_shim_cond_resched_or_fatal() -> bool;
     #[cfg(CONFIG_KUNIT = "y")] fn mem_live => aurora_shim_mem_live() -> core::ffi::c_long;
     fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
@@ -406,6 +417,10 @@ shim_pass!(
     fn tlbi_aside1os => aurora_shim_tlbi_aside1os(asid: u32);
     fn tlbi_rvae1os_range => aurora_shim_tlbi_rvae1os_range(asid: u32, va: u64, size: u64);
     fn tlbi_pages => aurora_shim_tlbi_pages(asid: u32, va: u64, size: u64);
+    fn uat_cont_enabled => aurora_shim_uat_cont_enabled() -> bool;
+    fn uat_stat_add => aurora_shim_uat_stat_add(id: u32, delta: i64);
+    #[cfg(CONFIG_KUNIT = "y")] fn uat_stat_get => aurora_shim_uat_stat_get(id: u32) -> i64;
+    fn huge_mnt_create => aurora_shim_huge_mnt_create(ddev: *mut bindings::drm_device);
     fn mbox_get => aurora_shim_mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox;
     fn mbox_stop_cpu => aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
     fn available_bytes => aurora_shim_available_bytes() -> u64;
@@ -514,6 +529,10 @@ shim_result!(
         dev: *mut bindings::device, compat: *const c_char,
     ): c_int;
     fn sleep_pd_init => aurora_shim_sleep_pd_init(dev: *mut bindings::device): i32;
+    fn sleep_deep_veto => aurora_shim_sleep_deep_veto(
+        dev: *mut bindings::device,
+        vetoes: unsafe extern "C" fn(*mut bindings::device) -> bool,
+    ): i32;
     fn g16_tvm_enable => aurora_shim_g16_tvm_enable(dev: *mut bindings::device): i32;
     fn g16_hold_for_snapshot => aurora_shim_g16_hold_for_snapshot(
         dev: *mut bindings::device,
@@ -825,12 +844,12 @@ pub(crate) fn mem_alloc(
     dev: *mut bindings::device,
     size: usize,
     opts: MemOpts,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let nr_pages = size.div_ceil(crate::chip::PAGE_SIZE);
     if nr_pages == 0 {
         return None;
     }
-    let mut pages = KVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
+    let mut pages = KVVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
     for _ in 0..nr_pages {
         pages.push(0, GFP_KERNEL).ok()?;
     }
@@ -863,7 +882,7 @@ pub(crate) fn mem_alloc(
 pub(crate) fn fw_alloc(
     dev: *mut bindings::device,
     size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let opts = MemOpts {
         map: MemMap::WriteBack,
         max_order: 0,
@@ -875,7 +894,7 @@ pub(crate) fn fw_alloc(
 pub(crate) fn fw_alloc_wc(
     dev: *mut bindings::device,
     size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let opts = MemOpts {
         map: MemMap::WriteCombined,
         max_order: 0,
@@ -888,7 +907,7 @@ pub(crate) const MEM_CHUNK_MAX_ORDER: u32 = 6;
 
 pub(crate) struct PinnedPages {
     handle: *mut FwMemHandle,
-    pages: KVec<u64>,
+    pages: KVVec<u64>,
     cpu: *mut u8,
 }
 
@@ -1212,25 +1231,6 @@ impl ProgressTimeline {
         (!p.is_null()).then(|| Self(core::sync::atomic::AtomicPtr::new(p)))
     }
 
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn arm(&self, node: TimelineNode, fence: &kernel::dma_fence::Fence, point: u64) {
-        let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
-        if tl.is_null() {
-            return;
-        }
-        let raw_node = node.0.as_ptr();
-        core::mem::forget(node);
-        // SAFETY: `tl` is live until `detach()`; `raw_node` moves ownership; `fence` is live.
-        unsafe {
-            aurora_shim_timeline_arm(
-                tl,
-                raw_node,
-                kernel::dma_fence::RawDmaFence::raw(fence),
-                point,
-            )
-        };
-    }
-
     pub(crate) fn arm_syncobj(
         &self, node: TimelineNode, obj: &kernel::drm::syncobj::SyncObj,
         chain_fence: &kernel::dma_fence::Fence, cb_fence: &kernel::dma_fence::Fence, point: u64,
@@ -1369,6 +1369,33 @@ pub(crate) fn backlog_selftest() -> Result<(i32, i32, i32, i32)> {
         return Err(Error::from_errno(ret));
     }
     Ok((cpus, policy, prio, online))
+}
+
+/// Runs `f`, which handles a message in the mailbox's interrupt handler, and tells lockdep that the
+/// `spinlock_t` locks it takes are valid there. Just calls `f` in a kernel without that check.
+#[inline]
+pub(crate) fn allow_spinlocks<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
+    // SAFETY: no preconditions; the exit below pairs with it.
+    unsafe { aurora_shim_recv_early_enter() };
+    let r = f();
+    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
+    // SAFETY: pairs with the enter above, in the same context.
+    unsafe { aurora_shim_recv_early_exit() };
+    r
+}
+
+/// Calls `fn_cb` as the mailbox calls its client: in hard interrupt context, with a
+/// `raw_spinlock_t` held. Fails if lockdep reported a fault meanwhile.
+///
+/// # Safety
+/// `fn_cb` may be called with `ctx`, and neither sleeps.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) unsafe fn mbox_irq_selftest(
+    fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
+) -> Result {
+    // SAFETY: as this function's. The callback has returned when the call does.
+    to_result(unsafe { aurora_shim_mbox_irq_selftest(fn_cb, ctx) })
 }
 
 #[cfg(CONFIG_KUNIT = "y")]
@@ -2358,6 +2385,24 @@ pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, b
     // SAFETY: `ptr` came from `sleep_commit_prepare` and is finished at most once.
     let stopped = unsafe { aurora_shim_sleep_commit_finish(ptr, saved, &mut ok) };
     (stopped, ok)
+}
+
+/// # Safety
+///
+/// `data` must stay valid for `post_suspend` until `pm_post_unregister` has returned.
+pub(crate) unsafe fn pm_post_register(
+    post_suspend: unsafe extern "C" fn(*mut c_void), data: *mut c_void,
+) -> Result<*mut c_void> {
+    // SAFETY: the caller keeps `data` valid for as long as the notifier is registered.
+    kernel::error::from_err_ptr(unsafe { aurora_shim_pm_post_register(post_suspend, data) })
+}
+
+/// # Safety
+///
+/// `ptr` must come from `pm_post_register` and be unregistered once.
+pub(crate) unsafe fn pm_post_unregister(ptr: *mut c_void) {
+    // SAFETY: as above.
+    unsafe { aurora_shim_pm_post_unregister(ptr) }
 }
 
 #[inline]
