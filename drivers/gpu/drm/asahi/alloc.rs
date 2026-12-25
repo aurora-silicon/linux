@@ -232,6 +232,9 @@ pub(crate) trait Allocator {
     }
     /// Collect garbage for this allocator, up to the given object count. Optional.
     fn collect_garbage(&mut self, _count: usize) {}
+    /// Disable garbage stashing and release all stashed nodes immediately so
+    /// teardown breaks the `HeapAllocatorInner::garbage` self-reference cycle.
+    fn disable_garbage(&mut self) {}
 
     /// Allocate a new GpuStruct object. See [`GpuObject::new`].
     #[inline(never)]
@@ -280,66 +283,66 @@ pub(crate) trait Allocator {
         align: usize,
         tag: Option<u32>,
     ) -> Result<GenericAlloc<T, Self::Raw>> {
-        let padding = if debug_enabled(DebugFlags::DetectOverflows) {
-            size
-        } else {
-            0
-        };
+        let debug_alloc = self.cpu_maps() && debug_enabled(debug::DebugFlags::DebugAllocations);
+        let detect_overflows = debug_enabled(DebugFlags::DetectOverflows);
+        let (total_size, debug_offset, padding) = generic_alloc_layout(
+            size,
+            align,
+            self.min_align(),
+            debug_alloc,
+            detect_overflows,
+        )?;
 
-        let ret: GenericAlloc<T, Self::Raw> =
-            if self.cpu_maps() && debug_enabled(debug::DebugFlags::DebugAllocations) {
-                let debug_align = self.min_align().max(align);
-                let debug_len = mem::size_of::<AllocDebugData>();
-                let debug_offset = (debug_len * 2 + debug_align - 1) & !(debug_align - 1);
+        let ret: GenericAlloc<T, Self::Raw> = if debug_alloc {
+            let debug_len = mem::size_of::<AllocDebugData>();
+            let alloc = self.alloc(total_size, align)?;
 
-                let alloc = self.alloc(size + debug_offset + padding, align)?;
-
-                let mut debug = AllocDebugData {
-                    state: STATE_LIVE,
-                    tag: tag.unwrap_or(0),
-                    size: size as u64,
-                    base_gpuva: alloc.gpu_ptr(),
-                    obj_gpuva: alloc.gpu_ptr() + debug_offset as u64,
-                    name: [0; 0x20],
-                };
-
-                let name = core::any::type_name::<T>().as_bytes();
-                let len = name.len().min(debug.name.len() - 1);
-                debug.name[..len].copy_from_slice(&name[..len]);
-
-                if let Some(p) = alloc.ptr() {
-                    // SAFETY: Per the size calculations above, this pointer math and the
-                    // writes never exceed the allocation size.
-                    unsafe {
-                        let p = p.as_ptr();
-                        p.write_bytes(0x42, debug_offset - 2 * debug_len);
-                        let cur = p.add(debug_offset - debug_len).cast::<AllocDebugData>();
-                        let prev = p.add(debug_offset - 2 * debug_len).cast::<AllocDebugData>();
-                        prev.copy_from(cur, 1);
-                        cur.copy_from(&debug, 1);
-                    };
-                }
-
-                GenericAlloc {
-                    alloc,
-                    alloc_size: size,
-                    debug_offset,
-                    tag: tag.unwrap_or(0),
-                    pad_word: tag.unwrap_or(GUARD_MARKER) | 0x81818181,
-                    padding,
-                    _p: PhantomData,
-                }
-            } else {
-                GenericAlloc {
-                    alloc: self.alloc(size + padding, align)?,
-                    alloc_size: size,
-                    debug_offset: 0,
-                    tag: tag.unwrap_or(0),
-                    pad_word: tag.unwrap_or(GUARD_MARKER) | 0x81818181,
-                    padding,
-                    _p: PhantomData,
-                }
+            let mut debug = AllocDebugData {
+                state: STATE_LIVE,
+                tag: tag.unwrap_or(0),
+                size: size as u64,
+                base_gpuva: alloc.gpu_ptr(),
+                obj_gpuva: alloc.gpu_ptr() + debug_offset as u64,
+                name: [0; 0x20],
             };
+
+            let name = core::any::type_name::<T>().as_bytes();
+            let len = name.len().min(debug.name.len() - 1);
+            debug.name[..len].copy_from_slice(&name[..len]);
+
+            if let Some(p) = alloc.ptr() {
+                // SAFETY: Per the size calculations above, this pointer math and the
+                // writes never exceed the allocation size.
+                unsafe {
+                    let p = p.as_ptr();
+                    p.write_bytes(0x42, debug_offset - 2 * debug_len);
+                    let cur = p.add(debug_offset - debug_len).cast::<AllocDebugData>();
+                    let prev = p.add(debug_offset - 2 * debug_len).cast::<AllocDebugData>();
+                    prev.copy_from(cur, 1);
+                    cur.copy_from(&debug, 1);
+                };
+            }
+
+            GenericAlloc {
+                alloc,
+                alloc_size: size,
+                debug_offset,
+                tag: tag.unwrap_or(0),
+                pad_word: tag.unwrap_or(GUARD_MARKER) | 0x81818181,
+                padding,
+                _p: PhantomData,
+            }
+        } else {
+            GenericAlloc {
+                alloc: self.alloc(total_size, align)?,
+                alloc_size: size,
+                debug_offset: 0,
+                tag: tag.unwrap_or(0),
+                pad_word: tag.unwrap_or(GUARD_MARKER) | 0x81818181,
+                padding,
+                _p: PhantomData,
+            }
+        };
 
         if debug_enabled(DebugFlags::FillAllocations) {
             if let Some(p) = ret.ptr() {
@@ -384,7 +387,7 @@ pub(crate) trait Allocator {
         &mut self,
         count: usize,
     ) -> Result<GpuArray<T, GenericAlloc<T, Self::Raw>>> {
-        let size = mem::size_of::<T>() * count;
+        let size = array_byte_size::<T>(count)?;
         let align = mem::align_of::<T>();
 
         let alloc = self.alloc_generic(size, align, None)?;
@@ -397,7 +400,7 @@ pub(crate) trait Allocator {
         count: usize,
         tag: &[u8; 4],
     ) -> Result<GpuArray<T, GenericAlloc<T, Self::Raw>>> {
-        let size = mem::size_of::<T>() * count;
+        let size = array_byte_size::<T>(count)?;
         let align = mem::align_of::<T>();
 
         let alloc = self.alloc_generic(size, align, Some(u32::from_le_bytes(*tag)))?;
@@ -409,7 +412,7 @@ pub(crate) trait Allocator {
         &mut self,
         count: usize,
     ) -> Result<GpuOnlyArray<T, GenericAlloc<T, Self::Raw>>> {
-        let size = mem::size_of::<T>() * count;
+        let size = array_byte_size::<T>(count)?;
         let align = mem::align_of::<T>();
 
         let alloc = self.alloc_generic(size, align, None)?;
@@ -531,9 +534,7 @@ impl Allocator for SimpleAllocator {
 
     #[inline(never)]
     fn alloc(&mut self, size: usize, align: usize) -> Result<SimpleAllocation> {
-        let size_aligned = (size + mmu::UAT_PGSZ - 1) & !mmu::UAT_PGMSK;
-        let align = self.min_align.max(align);
-        let offset = (size_aligned - size) & !(align - 1);
+        let (size_aligned, offset, align) = simple_alloc_layout(size, align, self.min_align)?;
 
         mod_dev_dbg!(
             &self.dev,
@@ -613,6 +614,92 @@ unsafe impl Sync for HeapAllocationInner {}
 /// # Invariants
 /// The `Option` must always be `Some(...)` while this object is alive.
 pub(crate) struct HeapAllocation(Option<mm::Node<HeapAllocatorInner, HeapAllocationInner>>);
+
+/// Rounds `size` up to the power-of-two `align` without integer overflow.
+fn align_up_checked(size: usize, align: usize) -> Result<usize> {
+    if !align.is_power_of_two() {
+        return Err(EINVAL);
+    }
+    let mask = align - 1;
+    Ok(size.checked_add(mask).ok_or(EOVERFLOW)? & !mask)
+}
+
+/// Computes `(size_aligned, effective_align)` for `HeapAllocator::alloc_inner`.
+fn aligned_alloc_size(size: usize, align: usize, min_align: usize) -> Result<(usize, usize)> {
+    if size == 0 || (align != 0 && !align.is_power_of_two()) || !min_align.is_power_of_two() {
+        return Err(EINVAL);
+    }
+    let eff_align = min_align.max(align);
+    let size_aligned = align_up_checked(size, eff_align)?;
+    Ok((size_aligned, eff_align))
+}
+
+/// Computes `(size_aligned, offset, effective_align)` for `SimpleAllocator::alloc`.
+fn simple_alloc_layout(
+    size: usize,
+    align: usize,
+    min_align: usize,
+) -> Result<(usize, usize, usize)> {
+    if size == 0 || (align != 0 && !align.is_power_of_two()) || !min_align.is_power_of_two() {
+        return Err(EINVAL);
+    }
+    let size_aligned = align_up_checked(size, mmu::UAT_PGSZ)?;
+    let eff_align = min_align.max(align);
+    let offset = (size_aligned - size) & !(eff_align - 1);
+    Ok((size_aligned, offset, eff_align))
+}
+
+/// Computes `(total_size, debug_offset, padding)` for `Allocator::alloc_generic`.
+fn generic_alloc_layout(
+    size: usize,
+    align: usize,
+    min_align: usize,
+    debug_alloc: bool,
+    detect_overflows: bool,
+) -> Result<(usize, usize, usize)> {
+    if align != 0 && !align.is_power_of_two() {
+        return Err(EINVAL);
+    }
+    let padding = if detect_overflows { size } else { 0 };
+    let debug_offset = if debug_alloc {
+        let debug_align = min_align.max(align);
+        let header_bytes = mem::size_of::<AllocDebugData>()
+            .checked_mul(2)
+            .ok_or(EOVERFLOW)?;
+        align_up_checked(header_bytes, debug_align)?
+    } else {
+        0
+    };
+    let total = size
+        .checked_add(debug_offset)
+        .and_then(|s| s.checked_add(padding))
+        .ok_or(EOVERFLOW)?;
+    Ok((total, debug_offset, padding))
+}
+
+/// Computes `size_of::<T>() * count` without integer overflow.
+fn array_byte_size<T>(count: usize) -> Result<usize> {
+    mem::size_of::<T>().checked_mul(count).ok_or(EOVERFLOW)
+}
+
+/// Moves up to `count.min(dst.capacity()).min(src.len())` stashed garbage nodes
+/// from `src` into empty scratch buffer `dst` so they can be dropped after
+/// releasing the `drm_mm` lock.
+fn drain_garbage_batch<T>(
+    src: &mut KVec<T>,
+    dst: &mut KVec<T>,
+    total_garbage: &mut usize,
+    count: usize,
+    node_size: impl Fn(&T) -> usize,
+) -> usize {
+    let take = count.min(dst.capacity()).min(src.len());
+    for node in src.drain(0..take) {
+        *total_garbage = total_garbage.saturating_sub(node_size(&node));
+        let res = dst.push_within_capacity(node);
+        debug_assert!(res.is_ok());
+    }
+    take
+}
 
 /// Stashes a freed node into `garbage`, returning `Some(node)` on allocation
 /// failure so the caller can drop it after releasing the `drm_mm` lock.
@@ -974,8 +1061,8 @@ impl HeapAllocator {
                             self.dev.as_ref(),
                             "HeapAllocator[{}]::add_block: Failed to reserve guard node {:#x}:{:#x}: {:?}\n",
                             &*self.name,
-                            guard,
                             new_top,
+                            guard,
                             a
                         );
                         return Err(EIO);
@@ -1034,11 +1121,7 @@ impl HeapAllocator {
     }
 
     fn alloc_inner(&mut self, size: usize, align: usize) -> Result<HeapAllocation> {
-        if align != 0 && !align.is_power_of_two() {
-            return Err(EINVAL);
-        }
-        let align = self.min_align.max(align);
-        let size_aligned = (size + align - 1) & !(align - 1);
+        let (size_aligned, align) = aligned_alloc_size(size, align, self.min_align)?;
 
         mod_dev_dbg!(
             self.dev.as_ref(),
@@ -1187,27 +1270,46 @@ impl Allocator for HeapAllocator {
         if let Some(garbage) = self.garbage.as_mut() {
             garbage.clear();
 
-            while count > 0 {
-                let block = count.min(garbage.capacity());
-                assert!(block > 0);
-
+            while count > 0 && garbage.capacity() > 0 {
                 // Take the garbage out of the inner block, so we can safely drop it without deadlocking
-                self.mm.with_inner(|inner| {
+                let taken = self.mm.with_inner(|inner| {
                     if let Some(g) = inner.garbage.as_mut() {
-                        for node in g.drain(0..block) {
-                            inner.total_garbage -= node.size() as usize;
-                            garbage
-                                .push(node, GFP_KERNEL)
-                                .expect("push() failed after reserve()");
-                        }
+                        drain_garbage_batch(g, garbage, &mut inner.total_garbage, count, |node| {
+                            node.size() as usize
+                        })
+                    } else {
+                        0
                     }
                 });
 
-                count -= block;
+                if taken == 0 {
+                    break;
+                }
+                count -= taken;
                 // Now drop it
                 garbage.clear();
             }
         }
+    }
+
+    fn disable_garbage(&mut self) {
+        // Take stashed nodes out before dropping: each `mm::Node` holds an
+        // `Arc` back to `HeapAllocatorInner` and re-locks it in `Node::drop()`,
+        // so dropping inside `with_inner()` would deadlock while leaving nodes
+        // in `inner.garbage` forms a cycle that leaks the allocator and its
+        // UAT backing mappings.
+        let stashed = self.mm.with_inner(|inner| {
+            inner.total_garbage = 0;
+            inner.garbage.take()
+        });
+        drop(stashed);
+        self.garbage = None;
+    }
+}
+
+impl Drop for HeapAllocator {
+    fn drop(&mut self) {
+        self.disable_garbage();
     }
 }
 
@@ -1495,5 +1597,153 @@ mod tests {
         });
 
         Ok(())
+    }
+
+    #[test]
+    fn test_disable_garbage_breaks_allocator_inner_cycle() -> Result {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use kernel::sync::Arc;
+
+        struct CycleInner {
+            dropped: Arc<AtomicBool>,
+            garbage: Option<KVec<mm::Node<CycleInner, ()>>>,
+            total_garbage: usize,
+        }
+
+        impl mm::AllocInner<()> for CycleInner {}
+
+        impl Drop for CycleInner {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let mut mm = mm::Allocator::new(
+            0,
+            0x1_0000,
+            CycleInner {
+                dropped: dropped.clone(),
+                garbage: Some(KVec::new()),
+                total_garbage: 0,
+            },
+        )?;
+
+        let node = mm.insert_node((), 0x4000)?;
+        let size = node.size() as usize;
+        let alloc = node.alloc_ref();
+        alloc.with(|a| {
+            if let Some(g) = a.garbage.as_mut() {
+                g.push(node, GFP_KERNEL).unwrap();
+                a.total_garbage += size;
+            }
+        });
+        drop(alloc);
+
+        // Taking `inner.garbage` outside the lock breaks the self-reference so
+        // dropping `mm` drops `CycleInner` immediately without deadlocking.
+        let stashed = mm.with_inner(|inner| {
+            inner.total_garbage = 0;
+            inner.garbage.take()
+        });
+        drop(stashed);
+        assert!(!dropped.load(Ordering::Acquire));
+
+        drop(mm);
+        assert!(dropped.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[test]
+    fn test_drain_garbage_batch_clamps_count_and_drops_outside_lock() -> Result {
+        let in_lock = Cell::new(false);
+        let dropped_in_lock = Cell::new(0);
+        let dropped_outside_lock = Cell::new(0);
+        let mut src: KVec<DropProbe<'_>> = KVec::new();
+        let mut dst: KVec<DropProbe<'_>> = KVec::new();
+        dst.reserve(2, GFP_KERNEL)?;
+
+        for _ in 0..3 {
+            src.push(
+                DropProbe {
+                    in_lock: &in_lock,
+                    dropped_in_lock: &dropped_in_lock,
+                    dropped_outside_lock: &dropped_outside_lock,
+                },
+                GFP_KERNEL,
+            )?;
+        }
+        let mut total = 3 * 0x1000usize;
+
+        // Requesting more nodes than exist must drain in bounded chunks and stop cleanly.
+        let mut remaining = 10usize;
+        let mut drained = 0usize;
+        while remaining > 0 {
+            in_lock.set(true);
+            let taken = drain_garbage_batch(&mut src, &mut dst, &mut total, remaining, |_| 0x1000);
+            in_lock.set(false);
+            if taken == 0 {
+                break;
+            }
+            drained += taken;
+            remaining -= taken;
+            dst.clear();
+        }
+
+        assert_eq!(drained, 3);
+        assert!(src.is_empty());
+        assert_eq!(total, 0);
+        assert_eq!(dropped_in_lock.get(), 0);
+        assert_eq!(dropped_outside_lock.get(), 3);
+
+        // Draining an already-empty vector with non-zero count is a no-op (no panic).
+        assert_eq!(
+            drain_garbage_batch(&mut src, &mut dst, &mut total, 5, |_| 0x1000),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_alloc_sizing_checked_arithmetic_and_validation() {
+        // Heap allocator sizing: zero, non-power-of-two align, and overflow rejected.
+        assert_eq!(aligned_alloc_size(0, 0x40, 0x40), Err(EINVAL));
+        assert_eq!(aligned_alloc_size(0x40, 3, 0x40), Err(EINVAL));
+        assert_eq!(aligned_alloc_size(usize::MAX, 0x40, 0x40), Err(EOVERFLOW));
+        assert_eq!(aligned_alloc_size(0x41, 0, 0x40), Ok((0x80, 0x40)));
+        assert_eq!(aligned_alloc_size(0x41, 0x100, 0x40), Ok((0x100, 0x100)));
+
+        // SimpleAllocator sizing: zero, non-power-of-two align, and overflow rejected.
+        assert_eq!(simple_alloc_layout(0, 0x40, 0x40), Err(EINVAL));
+        assert_eq!(simple_alloc_layout(0x40, 6, 0x40), Err(EINVAL));
+        assert_eq!(simple_alloc_layout(usize::MAX, 0x40, 0x40), Err(EOVERFLOW));
+        assert_eq!(
+            simple_alloc_layout(0x100, 0x40, 0x40),
+            Ok((mmu::UAT_PGSZ, mmu::UAT_PGSZ - 0x100, 0x40))
+        );
+
+        // alloc_generic layout: overflow in size + debug_offset + padding rejected.
+        assert_eq!(
+            generic_alloc_layout(0x40, 5, 0x40, true, false),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            generic_alloc_layout(usize::MAX, 0x40, 0x40, true, false),
+            Err(EOVERFLOW)
+        );
+        assert_eq!(
+            generic_alloc_layout((usize::MAX / 2) + 1, 0x40, 0x40, false, true),
+            Err(EOVERFLOW)
+        );
+        let (total, dbg_off, pad) =
+            generic_alloc_layout(0x100, 0x40, 0x40, true, true).unwrap();
+        assert!(dbg_off >= 2 * mem::size_of::<AllocDebugData>());
+        assert_eq!(dbg_off % 0x40, 0);
+        assert_eq!(pad, 0x100);
+        assert_eq!(total, 0x100 + dbg_off + pad);
+
+        // array_byte_size rejects count * size_of::<T>() overflow.
+        assert_eq!(array_byte_size::<u64>((usize::MAX / 8) + 1), Err(EOVERFLOW));
+        assert_eq!(array_byte_size::<u64>(16), Ok(128));
     }
 }

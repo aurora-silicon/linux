@@ -29,6 +29,7 @@
 #define AVD_PERF_HOLD_NS (AVD_PERF_HOLD_MS * NSEC_PER_MSEC)
 #define AVD_DRAIN_TIMEOUT_MS 5000
 #define AVD_PIODMA_SRAM_BASE 0x24
+#define AVD_PIODMA_BASE_HI 0xf0
 
 void avd_pm_enable_irq(struct avd_dev *avd)
 {
@@ -233,8 +234,6 @@ static void avd_pm_perf_reset_demand(struct avd_pm *pm)
 	pm->perf_idle = false;
 	pm->perf_rate_high = false;
 	pm->perf_window_valid = false;
-	pm->perf_window_multi = false;
-	pm->perf_window_stream = NULL;
 	pm->perf_window_start_ns = 0;
 	pm->perf_window_pixels = 0;
 	pm->perf_hold_until_ns = 0;
@@ -286,13 +285,12 @@ int avd_pm_attach_perf(struct avd_dev *avd, unsigned int index)
 
 /*
  * Engage the optional "perf" floor only when active decode demand requires it:
- * frames larger than 4K, multiple concurrent active streams, queue backlog,
- * or sustained high pixel throughput with Schmitt-trigger hysteresis and a
- * hold-down window to prevent floor thrashing.
+ * frames larger than 4K, queue backlog, or sustained high aggregate pixel
+ * throughput (across one or more concurrent streams) with Schmitt-trigger
+ * hysteresis and a hold-down window to prevent floor thrashing.
  */
-void avd_pm_perf_frame_start(struct avd_dev *avd, const void *stream_id,
-			     u32 width, u32 height, unsigned int inflight,
-			     unsigned int concurrent_streams)
+void avd_pm_perf_frame_start(struct avd_dev *avd, u32 width, u32 height,
+			     unsigned int inflight)
 {
 	const struct avd_pm_perf_ops *ops;
 	struct avd_pm *pm = &avd->pm;
@@ -316,8 +314,6 @@ void avd_pm_perf_frame_start(struct avd_dev *avd, const void *stream_id,
 		pm->perf_window_valid = true;
 		pm->perf_window_start_ns = now_ns;
 		pm->perf_window_pixels = frame_pixels;
-		pm->perf_window_stream = stream_id;
-		pm->perf_window_multi = false;
 		pm->perf_rate_high = false;
 		pm->perf_hold_until_ns = 0;
 	} else {
@@ -327,8 +323,6 @@ void avd_pm_perf_frame_start(struct avd_dev *avd, const void *stream_id,
 			pm->perf_rate_high = false;
 			pm->perf_window_start_ns = now_ns;
 			pm->perf_window_pixels = frame_pixels;
-			pm->perf_window_stream = stream_id;
-			pm->perf_window_multi = false;
 		} else if (dt_ns >= AVD_PERF_WINDOW_NS) {
 			u64 dt_ms = div_u64(dt_ns, NSEC_PER_MSEC);
 			u64 px_per_ms = div_u64(pm->perf_window_pixels, dt_ms);
@@ -340,23 +334,14 @@ void avd_pm_perf_frame_start(struct avd_dev *avd, const void *stream_id,
 
 			pm->perf_window_start_ns = now_ns;
 			pm->perf_window_pixels = frame_pixels;
-			pm->perf_window_stream = stream_id;
-			pm->perf_window_multi = false;
 		} else {
 			pm->perf_window_pixels += frame_pixels;
-			if (pm->perf_window_stream && stream_id &&
-			    pm->perf_window_stream != stream_id)
-				pm->perf_window_multi = true;
-			else if (!pm->perf_window_stream)
-				pm->perf_window_stream = stream_id;
 			if (pm->perf_window_pixels >= AVD_PERF_WINDOW_ENTER_PIXELS)
 				pm->perf_rate_high = true;
 		}
 	}
 
 	high_demand = frame_pixels > AVD_PERF_FRAME_PIXELS ||
-		      concurrent_streams > 1 ||
-		      pm->perf_window_multi ||
 		      inflight >= AVD_PERF_INFLIGHT_HIGH ||
 		      pm->perf_rate_high;
 
@@ -513,12 +498,15 @@ int avd_pm_map_piodma(struct avd_dev *avd)
 		return 0;
 	sram = platform_get_resource_byname(avd->pdev, IORESOURCE_MEM, "sram");
 	if (!sram || !IS_ALIGNED(sram->start, 16) ||
+	    !IS_ALIGNED(piodma->start, 16) ||
 	    (sram->start >> 4) > U32_MAX ||
 	    resource_size(piodma) < AVD_PIODMA_SRAM_BASE + sizeof(u32))
 		return -EINVAL;
 	avd->pm.piodma = devm_ioremap_resource(avd->dev, piodma);
 	if (IS_ERR(avd->pm.piodma))
 		return PTR_ERR(avd->pm.piodma);
+	avd->pm.piodma_phys = piodma->start;
+	avd->pm.piodma_size = resource_size(piodma);
 	avd->pm.sram_phys = sram->start;
 	if (of_count_phandle_with_args(avd->dev->of_node, "iommus", "#iommu-cells") < 2)
 		dev_warn(avd->dev, "PIODMA transport requires decode and DMA IOMMU streams\n");
@@ -531,6 +519,18 @@ void avd_pm_prepare_piodma(struct avd_dev *avd)
 	if (avd->pm.piodma)
 		writel((u32)(avd->pm.sram_phys >> 4),
 		       avd->pm.piodma + AVD_PIODMA_SRAM_BASE);
+}
+
+void avd_pm_prepare_piodma_apple(struct avd_dev *avd)
+{
+	/* Native M3 PIO headers address DMEM relative to the PIODMA aperture. */
+	if (!avd->pm.piodma)
+		return;
+	writel((u32)(avd->pm.piodma_phys >> 4),
+	       avd->pm.piodma + AVD_PIODMA_SRAM_BASE);
+	if (avd->pm.piodma_size >= AVD_PIODMA_BASE_HI + sizeof(u32))
+		writel((u32)((u64)avd->pm.piodma_phys >> 36),
+		       avd->pm.piodma + AVD_PIODMA_BASE_HI);
 }
 
 /* pm.lock held; release records own their storage and may free themselves. */

@@ -108,11 +108,16 @@ pub(crate) struct SensorProfile {
 /// newer system firmware takes variant 5. Kept per profile so the T8103 path
 /// is correct without disturbing the proven T6020 encoding (hardware-verified
 /// for enrol, match, and reboot).
+///
+/// This is the first create sent; after a refusal [`crate::identity_create`]
+/// sends variant 5 once. If a 13.5 enclave only accepts versions 0-2, it
+/// refuses that one too and provisioning fails as it did before.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KeybagCreate {
     /// First word: struct version (request variant), echoed back in the reply.
     pub(crate) variant: u32,
-    /// Third word: bag type. Identity is `0x400000` on 13.5; `0` on variant
-    /// 5, which distinguishes the bag by the variant word instead.
+    /// Third word: bag type. `0x400000` asks the enclave to keep the bag, as
+    /// macOS 13.5 does for an identity; `0` asks for one the host stores.
     pub(crate) bag_type: u32,
     /// Fourth word: create argument / parent handle.
     pub(crate) arg: i32,
@@ -790,11 +795,13 @@ fn select(
         return Ok(t6020());
     }
     // t6020.dtsi is defined as a cut-down t6021: it includes t6021.dtsi and
-    // disables the parts the smaller die lacks. Both pull in t602x-die0.dtsi,
-    // so the SEP, its DART and the SPI controller sit at the same addresses
-    // with the same interrupts on either part, and the T6020 constants apply
-    // to the M2 Max unchanged.
-    if has(b"apple,t6021") {
+    // disables the parts the smaller die lacks, while t6022.dtsi joins two
+    // t6021 dies. All three pull in t602x-die0.dtsi, so the SEP, its mailbox,
+    // its DART and the SPI controller sit at the same die-0 addresses with the
+    // same interrupts on every part, and the T6020 constants apply to the M2
+    // Max and M2 Ultra unchanged. Boards that omit the sep alias (J180d) leave
+    // the SEP without boot manifests and do not attach.
+    if has(b"apple,t6021") || has(b"apple,t6022") {
         return Ok(t6020());
     }
     if has(b"apple,t6000") {
@@ -1020,6 +1027,11 @@ mod tests {
         assert_eq!(picked(&[b"apple,j804", b"apple,t8152"]), Some(T8152.name));
         assert_eq!(picked(&[b"apple,t8152"]), Some(T8152.name));
         assert_eq!(picked(&[b"apple,j316s", b"apple,t6000"]), Some(T6000.name));
+        assert_eq!(picked(&[b"apple,j414s", b"apple,t6020"]), Some(T6020.name));
+        assert_eq!(picked(&[b"apple,j414c", b"apple,t6021"]), Some(T6020.name));
+        assert_eq!(picked(&[b"apple,j475d", b"apple,t6022"]), Some(T6020.name));
+        assert_eq!(picked(&[b"apple,j180d", b"apple,t6022"]), Some(T6020.name));
+        assert_eq!(picked(&[b"apple,t6022"]), Some(T6020.name));
         assert_eq!(picked(&[b"apple,j413", b"apple,t8112"]), Some(T8112.name));
         assert_eq!(picked(&[b"apple,j713"]), None);
         assert_eq!(picked(&[b"apple,t6002"]), None);

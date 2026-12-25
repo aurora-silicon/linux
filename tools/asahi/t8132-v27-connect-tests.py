@@ -131,8 +131,14 @@ MUTATIONS = {
     'no-recheck-after-wait': ('dcp', '\tif (!dcp_connect_admitted(dcp, session, cable, recovery))\n\t\treturn -ESTALE;\n\tif (dcp->external) {',
                               '\tif (!dcp_connect_session_valid(dcp, session, cable, recovery))\n\t\treturn -ESTALE;\n\tif (dcp->external) {'),
     # The detach leaves the link wait to run out.
-    'detach-no-link-wake': ('dcp', '\t\tif (dcp->dptx_tunnel)\n\t\t\tcomplete(&dcp->dptxport[0].linkcfg_completion);\n',
+    'detach-no-link-wake': ('dcp', '\t\tif (dcp->dptx_tunnel || !dcp_typec_sessionless(dcp))\n'
+                            '\t\t\tcomplete(&dcp->dptxport[0].linkcfg_completion);\n',
                             ''),
+    # The detach ends the link wait of a tunnel only.
+    'detach-no-altmode-link-wake': ('dcp', '\t\tif (dcp->dptx_tunnel || !dcp_typec_sessionless(dcp))\n',
+                                    '\t\tif (dcp->dptx_tunnel)\n'),
+    # A DP Alt Mode connect from the reconnect work keeps the short link wait.
+    'altmode-short-link-wait': ('dcp', '\t\ttimeout = DPTX_ALTMODE_CONNECT_TIMEOUT;', '\t\ttimeout = DPTX_CONNECT_TIMEOUT;'),
     # The deferred connect may wake a CRTC turned off.
     'deferred-wakes-off-crtc': ('dcp', '\t */\n\tdcp->typec_reconnect_recovery = true;\n\tdcp_queue_typec_reconnect_locked(dcp, 0);',
                                 '\t */\n\tdcp_queue_typec_reconnect_locked(dcp, 0);'),
@@ -216,6 +222,22 @@ MUTATIONS = {
     # The late link reports of the old release reach the new connect.
     'late-reports-acted-on': ('fabric', '\treturn dcp_t8132_ext_hw(dcp) && dcp_t8132_late_release(dcp, what);',
                               '\treturn false;'),
+    # A timed-out release sets release_timed_out even when a ticket or release_owed follows it.
+    'timed-out-release-ignores-ticket': ('dcp',
+                                         '\t\tdcp->dptxport[port].release_timed_out =\n'
+                                         '\t\t\tret == -ETIMEDOUT && !ticket && !owed;',
+                                         '\t\tdcp->dptxport[port].release_timed_out = ret == -ETIMEDOUT;'),
+    # A timed-out release sets release_timed_out even when release_owed already follows it.
+    'timed-out-release-ignores-owed': ('dcp',
+                                       '\t\tdcp->dptxport[port].release_timed_out =\n'
+                                       '\t\t\tret == -ETIMEDOUT && !ticket && !owed;',
+                                       '\t\tdcp->dptxport[port].release_timed_out =\n'
+                                       '\t\t\tret == -ETIMEDOUT && !ticket;'),
+    # A connect with release_owed set runs the release_timed_out path too and sends a second release.
+    'timed-out-release-ignores-owed-connect': ('dcp',
+                                               '\t\tif (!dcp->dptxport[port].release_timed_out ||\n'
+                                               '\t\t    dcp->dptxport[port].release_owed)\n',
+                                               '\t\tif (!dcp->dptxport[port].release_timed_out)\n'),
 }
 
 
@@ -376,6 +398,9 @@ static void enable_delayed_work(struct delayed_work *w) { enable_work(&w->work);
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
 static void *system_freezable_wq;
 static bool delayed_work_pending(struct delayed_work *w) { return w->pending; }
+/* The work this thread runs, as the workqueue tracks it. */
+static struct work_struct *running_work;
+static struct work_struct *current_work(void) { return running_work; }
 static bool mod_delayed_work(void *wq, struct delayed_work *w, unsigned long delay)
 {
 	(void)wq; (void)delay; w->pending = true; w->queued++; return false;
@@ -400,7 +425,7 @@ struct apple_epic_service { struct apple_dcp_afkep *ep; };
 struct dcp_fabric_session { u64 generation; u64 cookie; };
 struct dptx_port {
 	struct apple_epic_service *service;
-	bool connected, release_owed, closed, tile_hint;
+	bool connected, release_owed, release_timed_out, closed, tile_hint;
 	u32 tunnel_drive_count;
 	u32 link_rate, pending_link_rate;
 	void *atcphy;
@@ -410,7 +435,7 @@ struct apple_connector { struct platform_device *dcp; struct work_struct hotplug
 struct apple_dcp {
 	struct device *dev;
 	int fw_compat;
-	struct { u32 num_dptx_ports; u8 dptx_endpoint; bool sink_metadata_edid; } hw;
+	struct { u32 num_dptx_ports; u8 dptx_endpoint; bool sink_metadata_edid, external_processor; } hw;
 	struct mutex hpd_mutex, tb_lock, dptx_gate_lock;
 	struct task_struct *dptx_gate_task;
 	u64 dptx_gate_cookie;
@@ -421,6 +446,7 @@ struct apple_dcp {
 	     typec_follow_retiring, typec_work_enabled, crashed, t8132_release_late,
 	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted,
 	     ext_idle_paused;
+	unsigned char missing_edid_retries;
 	bool desktop_external, ext272_pipe_off;
 	struct dcp_ext272 *ext272;
 	struct apple_dcp_typec_route *active_typec_route;
@@ -440,7 +466,8 @@ struct apple_dcp {
 	/* What dcp_disable_typec_work() and dcp_enable_typec_work() also stop and start */
 	struct { bool stopped; } announce;
 	struct delayed_work typec_relink_wq, announce_wq, external_stop_retry_wq, hdmi_settle_wq,
-			    hdmi_recheck_wq, link_recovery_wq, hotplug_retrain_retry_wq, hybrid_wq;
+			    hdmi_recheck_wq, link_recovery_wq, hotplug_retrain_retry_wq, hybrid_wq,
+			    hdmi_converter_off_wq, peer_recall_wq;
 	struct work_struct external_stop_work, tb_event_work;
 	struct mutex tb_event_lock;
 	unsigned int tb_events;
@@ -471,6 +498,8 @@ static inline int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { 
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static inline void dcp_fabric_pmp_stop(struct apple_dcp *d, const char *why) { (void)d; (void)why; }
 static inline void dcp_fabric_pmp_start(struct apple_dcp *d) { (void)d; }
+static inline void dcp_boot_scanout_clear_unplugged(struct apple_dcp *d) { (void)d; }
+static void dcp_peer_recall_resume(struct apple_dcp *d) { (void)d; }
 
 /* The DPTX calls, in order, and the firmware behind them. */
 static char rpcs[64][24];
@@ -589,8 +618,10 @@ static int dptxport_set_hpd(struct apple_epic_service *s, bool on)
 	if (!on && set_hpd_low_ret)
 		return set_hpd_low_ret;
 	hpd_high = on;
-	if (on && link_comes)
+	if (on && link_comes) {
 		complete(&the_dcp->dptxport[0].linkcfg_completion);
+		complete(&the_dcp->dptxport[1].linkcfg_completion);
+	}
 	return 0;
 }
 static int dptxport_set_hpd_timeout(struct apple_epic_service *s, bool on, unsigned int ms)
@@ -686,6 +717,7 @@ static void afk_late_replies_wake(struct apple_dcp_afkep *ep) { (void)ep; late_w
 static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->dptx_tunnel; }
 static bool dcp_ext_dptx_607(struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_dp2hdmi_link_optional(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { (void)d; return false; }
 /* A Type-C output: dcp_assert_hpd_before_link_wait() never reads a fixed HDMI HPD here. */
 static int gpiod_get_value_cansleep(void *gpio) { (void)gpio; assert(!"fixed HDMI HPD on a Type-C output"); return 0; }
@@ -704,9 +736,9 @@ static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void dcp_relink_link_up(void *r, u64 g, unsigned long j) { (void)r; (void)g; (void)j; }
 static void dcp_relink_attach(void *r, u64 g) { (void)r; (void)g; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool c) { (void)d; (void)g; (void)c; }
-static bool dcp_j714s_ext(struct apple_dcp *d) { (void)d; return false; }
 static void dcp_announce_kick(struct apple_dcp *d) { (void)d; }
 static void dcp_180hz_notify(struct apple_dcp *d) { (void)d; }
+static void dcp_hdr_metadata_replay(struct apple_dcp *d) { (void)d; }
 static int dcp_dptx_connect(struct apple_dcp *d, u32 port) { (void)d; (void)port; abort(); }
 static int dcp_dptx_connect_tile(struct apple_dcp *d) { (void)d; return 0; }
 static void dcp_t8132_dptx_teardown_log(struct apple_dcp *d, u32 port, const char *what, int ret)
@@ -821,7 +853,9 @@ static void run_work(void)
 {
 	assert(!dcp->hpd_mutex.held && !dcp->tb_lock.held);
 	dcp->typec_reconnect_wq.pending = false;
+	running_work = &dcp->typec_reconnect_wq.work;
 	dcp_typec_reconnect_work(&dcp->typec_reconnect_wq.work);
+	running_work = NULL;
 	assert(!dcp->hpd_mutex.held && !dcp->tb_lock.held);
 }
 
@@ -875,7 +909,7 @@ static void connect_cases(void)
 	at_link_wait = revoke;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, true, NULL) == -ESTALE);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, true, false, NULL) == -ESTALE);
 	puts("ok connect: revoked during the link wait: not reported connected");
 
 	/* Revoked before the work starts: no DPTX call at all. */
@@ -912,6 +946,24 @@ static void connect_cases(void)
 	assert(!dcp->dptxport[0].connected && rpc_seen("release"));
 	assert(!dcp->typec_reconnect_wq.pending && presents_lost == 1);
 	puts("ok connect: revoked during the link wait: the detach does not wait it out");
+
+	/* DP Alt Mode: the work waits longer for the link, and the detach ends that wait too. */
+	setup(&j713_27);
+	dcp->dptx_tunnel = false;
+	dcp_typec_attach_deferred(dcp);
+	link_comes = false;
+	run_work();
+	assert(link_waits == 1 && link_wait_spent == DPTX_ALTMODE_CONNECT_TIMEOUT);
+	assert(!dcp->dptxport[0].connected);
+	setup(&j713_27);
+	dcp->dptx_tunnel = false;
+	dcp_typec_attach_deferred(dcp);
+	link_comes = false;
+	at_link_wait = detach;
+	run_work();
+	assert(link_wait_spent == 0);
+	assert(!dcp->dptxport[0].connected && !dcp->typec_reconnect_wq.pending);
+	puts("ok connect: DP Alt Mode: a longer link wait in the work, ended at once by the detach");
 
 	/* DPMS off before the work starts, between calls, during the wait. */
 	setup(&j713_27);
@@ -1250,7 +1302,7 @@ static void fence_cases(void)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	nrpcs = 0;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -EBUSY);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == -EBUSY);
 	assert(dcp->t8132_release_late && nrpcs == 0);
 	puts("ok fence: only the answer frees a held port, never a connect");
 
@@ -1260,7 +1312,7 @@ static void fence_cases(void)
 	dcp->typec_cable_connected = true;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == 0);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == 0);
 	assert(orphans_dropped == 1 && hpd_high);
 	/* A new attachment revokes the session and ends its wait at once. */
 	setup(&j713_26);
@@ -1269,7 +1321,7 @@ static void fence_cases(void)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	at_fence_wait = m4_reattach;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -ESTALE);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == -ESTALE);
 	assert(fence_wait_spent == 0 && !hpd_high);
 	/* So does the CRTC's power-off, for a connect that must not wake it. */
 	setup(&j713_26);
@@ -1278,7 +1330,7 @@ static void fence_cases(void)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	at_fence_wait = dpms_off;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, true, NULL) == -ESTALE);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, true, false, NULL) == -ESTALE);
 	assert(fence_wait_spent == 0 && !hpd_high);
 	puts("ok fence: the M4 backend's wait, ended by its answers, a revocation or DPMS");
 }
@@ -1409,10 +1461,79 @@ static void owed_retry_cases(void)
 
 	/* A display still connected on a live or fixed link: its release's timeout, as before. */
 	assert(release(true, true, -ETIMEDOUT, &j713_27) == -ETIMEDOUT && !dcp->t8132_release_late);
-	assert(dcp->dptxport[0].connected);
+	assert(dcp->dptxport[0].connected && !dcp->dptxport[0].release_timed_out);
+	assert(late_pending);
+	/* The next connect must not resend a release while the ticketed call is still unanswered. */
+	dcp->typec_cable_connected = true;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp->typec_reconnect_session = dcp_session_locked(dcp);
+	nrpcs = 0; release_ret = 0;
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == 0);
+	assert(nrpcs == 0 && dcp->dptxport[0].connected);
 	late_pending = false;
 	assert(release(true, false, -ETIMEDOUT, &j713_27) == -ETIMEDOUT && !dcp->t8132_release_late);
+	assert(dcp->dptxport[0].connected && !dcp->dptxport[0].release_timed_out);
+	late_pending = false;
 	puts("ok owed retry: a connected display's release on a live or fixed link fails as before");
+
+	/*
+	 * On another processor without a firmware-27 ticket, a timed-out
+	 * release marks the port so the next connect releases it once and
+	 * connects anew (e.g. once the firmware finished the earlier release
+	 * late).
+	 */
+	assert(release(true, true, -ETIMEDOUT, &other_27) == -ETIMEDOUT);
+	assert(dcp->dptxport[0].connected && dcp->dptxport[0].release_timed_out);
+	assert(!dcp->dptxport[0].release_owed);
+	late_pending = false;
+	dcp->typec_cable_connected = true;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp->typec_reconnect_session = dcp_session_locked(dcp);
+	nrpcs = 0; release_ret = 0;
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == 0);
+	assert(rpc_count("release") == 1 && !strcmp(rpcs[0], "release") && !strcmp(rpcs[1], "validate"));
+	assert(hpd_high && dcp->dptxport[0].connected && !dcp->dptxport[0].release_timed_out);
+	puts("ok owed retry: a non-T8132 timed-out release is retried once by the next connect");
+
+	/*
+	 * T8132 without a firmware-27 ticket (port 1) with release_owed set
+	 * and release_ret = -ETIMEDOUT: release_timed_out is not set, and the
+	 * next connect sends the owed release once, never twice.
+	 */
+	setup(&j713_27);
+	dcp->dptxport[1].service = &service;
+	dcp->typec_cable_connected = true;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp->typec_reconnect_session = dcp_session_locked(dcp);
+	set_hpd_high_ret = -EIO; release_ret = -ETIMEDOUT;
+	assert(dcp_dptx_connect_raw(dcp, 1, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == -EIO);
+	assert(!dcp->dptxport[1].connected && dcp->dptxport[1].release_owed);
+	assert(!dcp->dptxport[1].release_timed_out);
+	late_pending = false;
+	nrpcs = 0; set_hpd_high_ret = 0; release_ret = 0;
+	assert(dcp_dptx_connect_raw(dcp, 1, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == 0);
+	assert(rpc_count("release") == 1 && !strcmp(rpcs[0], "release") && !strcmp(rpcs[1], "validate"));
+	assert(hpd_high && dcp->dptxport[1].connected && !dcp->dptxport[1].release_owed);
+
+	/* Even if connected and release_owed are both set on a timed-out release, never send two releases. */
+	setup(&j713_27);
+	dcp->dptxport[1].service = &service;
+	dcp->dptxport[1].connected = true;
+	dcp->dptxport[1].release_owed = true;
+	dcp->typec_cable_connected = true;
+	release_ret = -ETIMEDOUT;
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		assert(dcp_dptx_release_locked(dcp, 1) == -ETIMEDOUT);
+		dcp->typec_reconnect_session = dcp_session_locked(dcp);
+	}
+	assert(!dcp->dptxport[1].release_timed_out);
+	late_pending = false;
+	/* Also check the connect-side guard directly: both flags set must not fire both release paths. */
+	dcp->dptxport[1].release_timed_out = true;
+	nrpcs = 0; release_ret = 0;
+	assert(dcp_dptx_connect_raw(dcp, 1, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == 0);
+	assert(rpc_count("release") <= 1);
+	puts("ok owed retry: -ETIMEDOUT with release_owed does not fire both release paths");
 }
 
 /* A connect that fails once its display is requested releases it as a detach does. */
@@ -1462,7 +1583,7 @@ static void failed_connect_cases(void)
 	nrpcs = 0; release_ret = 0; set_hpd_high_ret = 0;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == 0);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == 0);
 	assert(!strcmp(rpcs[0], "release") && !strcmp(rpcs[1], "validate") && hpd_high);
 	assert(!dcp->dptxport[0].release_owed);
 	/* A release owed and refused again: no connect. */
@@ -1474,7 +1595,7 @@ static void failed_connect_cases(void)
 	nrpcs = 0; set_hpd_high_ret = 0;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -EIO);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == -EIO);
 	assert(nrpcs == 1 && dcp->dptxport[0].release_owed && !hpd_high);
 	puts("ok failed connect: a release refused is owed to the next release or connect");
 
@@ -1489,12 +1610,12 @@ static void failed_connect_cases(void)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	set_hpd_high_ret = -EIO; release_ret = -EIO;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -EIO);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == -EIO);
 	assert(rpc_count("release") == 1);
 	assert(!dcp->dptxport[0].connected && !dcp->dptxport[0].release_owed);
 	assert(!dcp->external_link_ready);
 	nrpcs = 0; set_hpd_high_ret = 0;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == 0);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == 0);
 	assert(!rpc_seen("release") && hpd_high && dcp->dptxport[0].connected);
 	assert(dcp->external_link_ready);
 	release_ret = 0;
@@ -1505,7 +1626,7 @@ static void failed_connect_cases(void)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	set_hpd_high_ret = -EIO; release_ret = -EIO;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -EIO);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == -EIO);
 	nrpcs = 0;
 	assert(dcp_dptx_disconnect_oob(&pdev, 0) == 0 && !rpc_seen("release"));
 	puts("ok failed connect: another processor's refused release keeps nothing");
@@ -1605,7 +1726,7 @@ static void compact_cases(void)
 		scoped_guard(mutex, &dcp->hpd_mutex)
 			dcp->typec_reconnect_session = dcp_session_locked(dcp);
 		revoke_after_checks = i;
-		dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL);
+		dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL);
 		if (revoked_at < 0)
 			continue;
 		revoked++;
@@ -1624,7 +1745,7 @@ static void compact_cases(void)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	ring_full = 1;
 	at_sleep = revoke;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == -ESTALE);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == -ESTALE);
 	assert(nrpcs == 0 && space_waits == 1 && !desyncs && !hpd_high);
 	puts("ok compact: revoked while its call waits for ring space: refused at the next try");
 
@@ -1635,7 +1756,7 @@ static void compact_cases(void)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);
 	ring_full = 2;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, NULL) == 0);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == 0);
 	assert(hpd_high && gated_calls == 5 && rpc_seen("connect") && rpc_seen("request"));
 	assert(space_waits == 1 && !desyncs && !dcp->tb_lock.held);
 	puts("ok compact: a live binding's calls go out, waiting for ring space outside the admission");
@@ -1661,6 +1782,7 @@ def build(tmp, name, sources):
     unit = PRE.replace('/* AFK_TICKET */', TICKET) + define(sources['dcp'], 'DCP_T8132_ORPHAN_WAIT')
     unit += define(sources['dcp'], 'DPTX_CONNECT_TIMEOUT')
     unit += define(sources['dcp'], 'DPTX_TUNNEL_CONNECT_TIMEOUT')
+    unit += define(sources['dcp'], 'DPTX_ALTMODE_CONNECT_TIMEOUT')
     unit += define(sources['dcp'], 'DPTX_RECONNECT_DELAY')
     unit += define(sources['dcp'], 'DPTX_RECONNECT_RETRIES')
     unit += define(sources['dcp'], 'DCP_LINKCFG_POLL_MS')

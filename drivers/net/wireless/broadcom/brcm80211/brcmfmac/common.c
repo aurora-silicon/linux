@@ -57,12 +57,14 @@ module_param_named(p2pon, brcmf_p2p_enable, int, 0);
 MODULE_PARM_DESC(p2pon, "Enable legacy p2p management functionality");
 
 /* AWDL interface creation through the vendor command is on by default.
- * awdl=0 at module load turns it off: the AWDL vendor command is then not
- * registered, and nothing in the driver creates or drives an AWDL interface.
+ * awdl=0 turns creation off (BRCMF_VNDR_AWDL_OP_CREATE returns -EOPNOTSUPP),
+ * while teardown (BRCMF_VNDR_AWDL_OP_DESTROY) remains allowed. Writable at
+ * runtime so systems booted with awdl=0 can enable AWDL on demand without
+ * reloading the module.
  */
-static int brcmf_awdl_enable = 1;
-module_param_named(awdl, brcmf_awdl_enable, int, 0444);
-MODULE_PARM_DESC(awdl, "AWDL interface creation through the vendor command (default 1, 0 turns it off)");
+int brcmf_awdl_enable = 1;
+module_param_named(awdl, brcmf_awdl_enable, int, 0644);
+MODULE_PARM_DESC(awdl, "AWDL interface creation through the vendor command (default 1, 0 turns it off, writable at runtime)");
 
 static int brcmf_feature_disable;
 module_param_named(feature_disable, brcmf_feature_disable, int, 0);
@@ -196,7 +198,7 @@ static int brcmf_c_download_blob(struct brcmf_if *ifp,
 	return err;
 }
 
-static int brcmf_c_process_clm_blob(struct brcmf_if *ifp)
+static int brcmf_c_process_clm_blob(struct brcmf_if *ifp, bool *loaded)
 {
 	struct brcmf_pub *drvr = ifp->drvr;
 	struct brcmf_bus *bus = drvr->bus_if;
@@ -205,6 +207,7 @@ static int brcmf_c_process_clm_blob(struct brcmf_if *ifp)
 
 	brcmf_dbg(TRACE, "Enter\n");
 
+	*loaded = false;
 	err = brcmf_bus_get_blob(bus, &fw, BRCMF_BLOB_CLM);
 	if (err || !fw) {
 		brcmf_info("no clm_blob available (err=%d), device may have limited channels available\n",
@@ -214,6 +217,7 @@ static int brcmf_c_process_clm_blob(struct brcmf_if *ifp)
 
 	err = brcmf_c_download_blob(ifp, fw->data, fw->size,
 				    "clmload", "clmload_status");
+	*loaded = !err;
 
 	release_firmware(fw);
 	return err;
@@ -284,6 +288,27 @@ static int brcmf_c_process_cal_blob(struct brcmf_if *ifp)
 	return err;
 }
 
+/* On BCM4387, 5 GHz channel 52 (DFS) joins get no ACK until the radio has
+ * been cycled UP and DOWN once after a CLM download.
+ */
+static void brcmf_c_cycle_radio(struct brcmf_if *ifp)
+{
+	int err;
+
+	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+	if (err) {
+		bphy_err(ifp->drvr, "BRCMF_C_UP after CLM download failed, %d\n",
+			 err);
+		return;
+	}
+
+	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
+	if (err)
+		bphy_err(ifp->drvr,
+			 "BRCMF_C_DOWN after CLM download failed, radio left up, %d\n",
+			 err);
+}
+
 int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 {
 	struct brcmf_pub *drvr = ifp->drvr;
@@ -291,6 +316,7 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 	struct brcmf_bus *bus;
 	struct brcmf_rev_info_le revinfo;
 	struct brcmf_rev_info *ri;
+	bool clm_loaded;
 	char *clmver;
 	char *ptr;
 	s32 err;
@@ -360,7 +386,7 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 				ri->chipname, sizeof(ri->chipname));
 
 	/* Do any CLM downloading */
-	err = brcmf_c_process_clm_blob(ifp);
+	err = brcmf_c_process_clm_blob(ifp, &clm_loaded);
 	if (err < 0) {
 		bphy_err(drvr, "download CLM blob file failed, %d\n", err);
 		goto done;
@@ -379,6 +405,10 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 		bphy_err(drvr, "download calibration blob file failed, %d\n", err);
 		goto done;
 	}
+
+	/* Cycle after TxCap and cal load so the radio never comes up without them */
+	if (clm_loaded)
+		brcmf_c_cycle_radio(ifp);
 
 	/* query for 'ver' to get version info from firmware */
 	memset(buf, 0, sizeof(buf));
@@ -526,7 +556,6 @@ struct brcmf_mp_device *brcmf_get_module_param(struct device *dev,
 
 	/* start by using the module parameters */
 	settings->p2p_enable = !!brcmf_p2p_enable;
-	settings->awdl_enable = !!brcmf_awdl_enable;
 	settings->feature_disable = brcmf_feature_disable;
 	settings->fcmode = brcmf_fcmode;
 	settings->roamoff = !!brcmf_roamoff;

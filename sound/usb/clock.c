@@ -292,9 +292,12 @@ static bool uac_clock_source_is_valid(struct snd_usb_audio *chip,
 		return uac_clock_source_is_valid_quirk(chip, fmt, source_id);
 }
 
+#define MAX_CLOCK_DEPTH	16
+
 static int __uac_clock_find_source(struct snd_usb_audio *chip,
 				   const struct audioformat *fmt, int entity_id,
-				   unsigned long *visited, bool validate)
+				   unsigned long *visited, bool validate,
+				   int depth)
 {
 	union uac23_clock_source_desc *source;
 	union uac23_clock_selector_desc *selector;
@@ -306,6 +309,13 @@ static int __uac_clock_find_source(struct snd_usb_audio *chip,
 	u32 bmControls;
 
 	entity_id &= 0xff;
+
+	if (depth >= MAX_CLOCK_DEPTH) {
+		usb_audio_warn(chip,
+			 "%s(): clock topology is too deep, id %d.\n",
+			 __func__, entity_id);
+		return -EINVAL;
+	}
 
 	if (test_and_set_bit(entity_id, visited)) {
 		usb_audio_warn(chip,
@@ -381,7 +391,7 @@ static int __uac_clock_find_source(struct snd_usb_audio *chip,
 		cur = ret;
 		ret = __uac_clock_find_source(chip, fmt,
 					      sources[ret - 1],
-					      visited, validate);
+					      visited, validate, depth + 1);
 		if (ret > 0) {
 			/* Skip setting clock selector again for some devices */
 			if (chip->quirk_flags & QUIRK_FLAG_SKIP_CLOCK_SELECTOR ||
@@ -414,7 +424,7 @@ static int __uac_clock_find_source(struct snd_usb_audio *chip,
 
 			ret = __uac_clock_find_source(chip, fmt,
 						      sources[i - 1],
-						      visited, true);
+						      visited, true, depth + 1);
 			if (ret < 0)
 				continue;
 
@@ -436,7 +446,7 @@ static int __uac_clock_find_source(struct snd_usb_audio *chip,
 	if (multiplier)
 		return __uac_clock_find_source(chip, fmt,
 					       GET_VAL(multiplier, proto, bCSourceID),
-					       visited, validate);
+					       visited, validate, depth + 1);
 
 	return -EINVAL;
 }
@@ -462,7 +472,7 @@ int snd_usb_clock_find_source(struct snd_usb_audio *chip,
 	case UAC_VERSION_2:
 	case UAC_VERSION_3:
 		return __uac_clock_find_source(chip, fmt, fmt->clock, visited,
-					       validate);
+					       validate, 0);
 	default:
 		return -EINVAL;
 	}
@@ -550,6 +560,30 @@ static int get_sample_rate_v2v3(struct snd_usb_audio *chip, int iface,
 }
 
 /*
+ * Return the partner rate in the other base-rate family.
+ * See QUIRK_FLAG_SWAP_RATES.
+ */
+static unsigned int swap_base_rate(unsigned int rate)
+{
+	switch (rate) {
+	case 44100:
+		return 48000;
+	case 48000:
+		return 44100;
+	case 88200:
+		return 96000;
+	case 96000:
+		return 88200;
+	case 176400:
+		return 192000;
+	case 192000:
+		return 176400;
+	default:
+		return rate;
+	}
+}
+
+/*
  * Try to set the given sample rate:
  *
  * Return 0 if the clock source is read-only, the actual rate on success,
@@ -584,6 +618,9 @@ int snd_usb_set_sample_rate_v2v3(struct snd_usb_audio *chip,
 						  UAC2_CS_CONTROL_SAM_FREQ);
 	if (!writeable)
 		return 0;
+
+	if (chip->quirk_flags & QUIRK_FLAG_SWAP_RATES)
+		rate = swap_base_rate(rate);
 
 	data = cpu_to_le32(rate);
 	err = snd_usb_ctl_msg(chip->dev, usb_sndctrlpipe(chip->dev, 0), UAC2_CS_CUR,

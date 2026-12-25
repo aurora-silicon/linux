@@ -274,6 +274,10 @@ bool iomfb_v27_sleep_methods_complete(const struct dcp_method_entry *methods);
 u32 iomfb_v27_opaque_x_property(const struct dcp_method_entry *methods);
 /* Whether that id is verified on hardware for the build: XRGB is offered on its strength. */
 bool iomfb_v27_opaque_x_verified(const struct dcp_method_entry *methods);
+/* The A352 property id for panel refresh compensation on a 27.x build, 0 if unknown. */
+u32 iomfb_v27_prc_property(const struct dcp_method_entry *methods);
+/* The A352 property id for the dither of the panel's output on a 27.x build, 0 if unknown. */
+u32 iomfb_v27_dither_property(const struct dcp_method_entry *methods);
 const struct dcp_method_entry *iomfb_v27_methods_j714s(struct device *dev,
 						       const struct dcp_method_entry *methods);
 /* The first method of a firmware 27.x table that has no ID, NULL if none. */

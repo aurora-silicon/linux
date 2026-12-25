@@ -9,9 +9,9 @@ The driver exposes one V4L2 memory-to-memory encoder per JPEG engine, plus a
 second V4L2 memory-to-memory decoder node on engines whose decode layout is
 enabled.
 
-The encoder takes full-range single-buffer NV12 (4:2:0) or NV16 (4:2:2) input
-and produces baseline JPEG with the standard Huffman tables. Quality and
-restart interval are V4L2 controls.
+The encoder takes full-range single-buffer NV12 (4:2:0), NV16 (4:2:2), NV24
+(4:4:4), or GREY (greyscale) input and produces baseline JPEG with the standard
+Huffman tables. Quality and restart interval are V4L2 controls.
 
 The decoder accepts baseline (SOF0) 8-bit single-interleaved-scan YCbCr
 4:2:0 (``2x2 / 1x1 / 1x1``), horizontal 4:2:2 (``2x1 / 1x1 / 1x1``), 4:4:4
@@ -40,7 +40,7 @@ apple,t8132-jpeg      wide64     0x100008                  yes
 apple,t8140-jpeg      wide64     0x110000                  yes
 apple,t6050-jpeg      wide64     0x110010                  yes
 apple,t8142-jpeg      wide64     0x110010                  yes
-apple,t8152-jpeg      wide64     0x120008                  no
+apple,t8152-jpeg      wide64     0x120008                  yes
 ===================  =========  ========================  ========
 
 On the wide64 engines the HWREV readback equals the hardware description's
@@ -53,8 +53,7 @@ sequence, write for write. T6050 and T8142 decode jobs use the T6050 job
 layout, programming output dimensions at ``0x360``/``0x364`` instead of the
 removed ``0x064``/``0x068``/``0x078``/``0x07c`` plane-size registers, keeping
 the reset/DMA-ID pipe limits intact, and setting ``AJ_IO_FLAGS_T6050``. T8152
-shares the T6050 layout and remains encode-only until its hardware decode row
-is qualified. T8103 binds the T6000
+shares the T6050 layout and decodes with it too. T8103 binds the T6000
 ``legacy32`` variant; engines whose hardware reports an unexpected HWREV
 (including the legacy selector ``0x0a0103``) are refused at probe.
 
@@ -81,10 +80,10 @@ KUnit
 -----
 
 ``VIDEO_APPLE_JPEG_KUNIT_TEST`` checks layout sharing, register offsets,
-HWREV admission, quantisation tables, 4:2:0 and 4:2:2 encode job programming,
-decode header parsing and job programming (legacy32 and wide64), and
-address/capacity rejection. No JPEG hardware is needed. An arm64 QEMU run can
-use the configuration fragment next to the driver::
+HWREV admission, quantisation tables, 4:2:0, 4:2:2, 4:4:4 and greyscale encode
+job programming, decode header parsing and job programming (legacy32 and
+wide64), and address/capacity rejection. No JPEG hardware is needed. An arm64
+QEMU run can use the configuration fragment next to the driver::
 
   tools/testing/kunit/kunit.py run --arch=arm64 --make_options LLVM=1 \
     --kunitconfig=drivers/media/platform/apple/jpeg/.kunitconfig \
@@ -108,9 +107,9 @@ example, with a GStreamer V4L2 JPEG encoder element available::
     v4l2jpegenc device=/dev/videoN ! filesink location=encoded.jpg
   ffmpeg -v error -i encoded.jpg -frames:v 1 -f null -
 
-Repeat with both supported sampling formats, 1920x1080, non-MCU-aligned
+Repeat with every supported sampling format, 1920x1080, non-MCU-aligned
 heights, consecutive jobs, quality/restart controls and undersized capture
 buffers. Record negotiated range/caps. Verify that failed reset polls and
-watchdog timeouts stop DMA authority before returning buffers. The current
-watchdog's stop-and-defer-reset behavior still needs a reset/power-cycle
-recovery implementation before new production enablement.
+watchdog timeouts stop DMA authority before returning buffers. After a timeout
+the driver stops and resets the engine. If the reset fails, it powers the engine
+off and checks that it is off. If it is not, the job keeps its buffers.

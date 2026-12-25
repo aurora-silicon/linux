@@ -19,10 +19,6 @@
 
 #include "rtkit-internal.h"
 
-/* The RTKit power states the helper's checks look at (rtkit.c). */
-#define RTKH_TEST_PWR_IDLE	0x201
-#define RTKH_TEST_PWR_ON	0x20
-
 /* An SRAM region well inside the 44 bit DMA mask. */
 #define RTKH_TEST_SRAM_START	0x210000000ULL
 #define RTKH_TEST_SRAM_SIZE	0x10000
@@ -92,6 +88,27 @@ static void rtkh_stub_free_retaining(struct apple_rtkit *rtk)
 	ctx->free_calls++;
 }
 
+static void rtkh_stub_hold_rx(struct apple_rtkit *rtk)
+{
+	struct kunit *test = kunit_get_current_test();
+
+	KUNIT_ASSERT_NOT_NULL(test, rtk);
+}
+
+static void rtkh_stub_flush_rx(struct apple_rtkit *rtk)
+{
+	struct kunit *test = kunit_get_current_test();
+
+	KUNIT_ASSERT_NOT_NULL(test, rtk);
+}
+
+static void rtkh_stub_resume_rx(struct apple_rtkit *rtk)
+{
+	struct kunit *test = kunit_get_current_test();
+
+	KUNIT_ASSERT_NOT_NULL(test, rtk);
+}
+
 static int rtkh_stub_quiesce(struct apple_rtkit_helper *helper)
 {
 	struct kunit *test = kunit_get_current_test();
@@ -100,8 +117,8 @@ static int rtkh_stub_quiesce(struct apple_rtkit_helper *helper)
 	KUNIT_ASSERT_PTR_EQ(test, helper, &ctx->helper);
 	ctx->pm_registered_at_quiesce = helper->pm_registered;
 	ctx->quiesce_calls++;
-	ctx->rtk.iop_power_state = RTKH_TEST_PWR_IDLE;
-	ctx->rtk.ap_power_state = RTKH_TEST_PWR_IDLE;
+	ctx->rtk.iop_power_state = APPLE_RTKIT_PWR_STATE_IDLE;
+	ctx->rtk.ap_power_state = APPLE_RTKIT_PWR_STATE_IDLE;
 	return 0;
 }
 
@@ -118,7 +135,8 @@ static int rtkh_stub_send_ap_power(struct apple_rtkit_helper *helper, bool on)
 	ret = ctx->ret[i];
 	/* An answered notice moves RTKit's AP state, as its ACK handler does. */
 	if (!ret)
-		ctx->rtk.ap_power_state = on ? RTKH_TEST_PWR_ON : RTKH_TEST_PWR_IDLE;
+		ctx->rtk.ap_power_state = on ? APPLE_RTKIT_PWR_STATE_ON :
+					       APPLE_RTKIT_PWR_STATE_IDLE;
 	return ret;
 }
 
@@ -152,8 +170,8 @@ static int rtkh_test_init(struct kunit *test)
 					 RTKH_TEST_SRAM_SIZE, "sram");
 
 	ctx->rtk.dev = dev;
-	ctx->rtk.iop_power_state = RTKH_TEST_PWR_ON;
-	ctx->rtk.ap_power_state = RTKH_TEST_PWR_ON;
+	ctx->rtk.iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	ctx->rtk.ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
 
 	ctx->helper.dev = dev;
 	ctx->helper.rtk = &ctx->rtk;
@@ -175,6 +193,12 @@ static int rtkh_test_init(struct kunit *test)
 				   rtkh_stub_init_adopted);
 	kunit_activate_static_stub(test, apple_rtkit_helper_free_retaining,
 				   rtkh_stub_free_retaining);
+	kunit_activate_static_stub(test, apple_rtkit_helper_hold_rx,
+				   rtkh_stub_hold_rx);
+	kunit_activate_static_stub(test, apple_rtkit_helper_flush_rx,
+				   rtkh_stub_flush_rx);
+	kunit_activate_static_stub(test, apple_rtkit_helper_resume_rx,
+				   rtkh_stub_resume_rx);
 	return 0;
 }
 
@@ -809,12 +833,12 @@ static void rtkh_pm_unanswered_late_answer(struct kunit *test)
 	pm_set_suspend_via_firmware();
 	ctx->ret[0] = -ETIMEDOUT;
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_prepare(dev), -ETIMEDOUT);
-	ctx->rtk.ap_power_state = RTKH_TEST_PWR_IDLE;
+	ctx->rtk.ap_power_state = APPLE_RTKIT_PWR_STATE_IDLE;
 
 	apple_rtkit_helper_pm_notify(&ctx->helper.pm_nb, PM_POST_SUSPEND, NULL);
 	KUNIT_EXPECT_FALSE(test, ctx->helper.idle_pending);
 	KUNIT_EXPECT_FALSE(test, ctx->helper.ap_idle);
-	KUNIT_EXPECT_EQ(test, ctx->rtk.ap_power_state, RTKH_TEST_PWR_ON);
+	KUNIT_EXPECT_EQ(test, ctx->rtk.ap_power_state, APPLE_RTKIT_PWR_STATE_ON);
 
 	/* The next sleep starts clean. */
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_prepare(dev), 0);
@@ -855,7 +879,7 @@ static void rtkh_pm_pending_answered_later(struct kunit *test)
 	apple_rtkit_helper_pm_notify(&ctx->helper.pm_nb, PM_POST_SUSPEND, NULL);
 	KUNIT_ASSERT_TRUE(test, ctx->helper.idle_pending);
 
-	ctx->rtk.ap_power_state = RTKH_TEST_PWR_IDLE;
+	ctx->rtk.ap_power_state = APPLE_RTKIT_PWR_STATE_IDLE;
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_prepare(dev), 0);
 	KUNIT_EXPECT_FALSE(test, ctx->helper.idle_pending);
 	KUNIT_EXPECT_TRUE(test, ctx->helper.ap_idle);
@@ -874,7 +898,7 @@ static void rtkh_pm_pending_ap_on_fails(struct kunit *test)
 	ctx->ret[1] = -EIO;
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_prepare(dev), -ETIMEDOUT);
 	apple_rtkit_helper_pm_notify(&ctx->helper.pm_nb, PM_POST_SUSPEND, NULL);
-	ctx->rtk.ap_power_state = RTKH_TEST_PWR_IDLE;
+	ctx->rtk.ap_power_state = APPLE_RTKIT_PWR_STATE_IDLE;
 
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_prepare(dev), -EBUSY);
 	KUNIT_EXPECT_TRUE(test, ctx->helper.idle_pending);
@@ -894,7 +918,7 @@ static void rtkh_pm_complete_then_notify(struct kunit *test)
 	ctx->ret[0] = -ETIMEDOUT;
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_prepare(dev), 0);
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_suspend_late(dev), -ETIMEDOUT);
-	ctx->rtk.ap_power_state = RTKH_TEST_PWR_IDLE;
+	ctx->rtk.ap_power_state = APPLE_RTKIT_PWR_STATE_IDLE;
 	apple_rtkit_helper_complete(dev);
 	apple_rtkit_helper_pm_notify(&ctx->helper.pm_nb, PM_POST_SUSPEND, NULL);
 	apple_rtkit_helper_complete(dev);
@@ -1148,6 +1172,47 @@ static void rtkh_teardown_halted_underneath_skips_quiesce(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->asc[APPLE_ASC_CPU_CONTROL / 4], 0);
 }
 
+static void rtkh_syslog_policy(struct kunit *test)
+{
+	static const struct {
+		const char *context;
+		const char *message;
+	} routine[] = {
+		{ "main.c:199", "MTP Says Hello" },
+		{ "main.c:199", "Version: AppleMTPFirmwareMac-6310.85.7~38" },
+		{ "kb_transport.c:270", "IPD HIDSPI attached" },
+		{ "touch_pwr_mgr.c:208",
+		  "[TPM] Mac Power Manager State Machine Initialized ret(0) status(0)" },
+		{ "comm.c:200", "Initializing comm interface <2- \"keyboard\">" },
+		{ "stm.c:75", "ST IF complete enumeration: SENT (0x0)" },
+		{ "keyboard.c:77", "Keyboard ready" },
+		{ "actuator_cr.c:133", "Intercepted 0x21 click handoff: 00" },
+	};
+	static const struct {
+		const char *context;
+		const char *message;
+	} keep_info[] = {
+		{ "touch_pwr_mgr.c:208",
+		  "[TPM] Mac Power Manager State Machine Initialized ret(-1) status(1)" },
+		{ "stm.c:75", "ST IF complete enumeration: SENT (0x1)" },
+		{ "other.c:199", "MTP Says Hello" },
+		{ "comm.c:200", "Initializing comm interface <2> failed" },
+		{ "keyboard.c:77", "Keyboard fault" },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(routine); i++)
+		KUNIT_EXPECT_TRUE(test,
+				  apple_rtkit_helper_syslog_is_debug(NULL,
+								     routine[i].context,
+								     routine[i].message));
+	for (i = 0; i < ARRAY_SIZE(keep_info); i++)
+		KUNIT_EXPECT_FALSE(test,
+				   apple_rtkit_helper_syslog_is_debug(NULL,
+								      keep_info[i].context,
+								      keep_info[i].message));
+}
+
 static struct kunit_case apple_rtkit_helper_test_cases[] = {
 	KUNIT_CASE(rtkh_ops),
 	KUNIT_CASE(rtkh_shmem_dma_alloc),
@@ -1192,6 +1257,7 @@ static struct kunit_case apple_rtkit_helper_test_cases[] = {
 	KUNIT_CASE(rtkh_teardown_unregisters_pm_before_quiesce),
 	KUNIT_CASE(rtkh_teardown_adopted_unregisters_pm_without_quiesce),
 	KUNIT_CASE(rtkh_teardown_halted_underneath_skips_quiesce),
+	KUNIT_CASE(rtkh_syslog_policy),
 	{}
 };
 

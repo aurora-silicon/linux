@@ -10,6 +10,8 @@
 #include <linux/types.h>
 #include <linux/unaligned.h>
 
+#include "dcp-edr.h"
+
 #define DCP_V14_SWAP_SIZE		0x1b58
 #define DCP_V14_SURFACE_SIZE		0x22c
 
@@ -46,7 +48,7 @@
 #define DCP_V14_SWAP_BL_LIMIT		0x36c
 #define DCP_V14_SWAP_EDR_SCALE		0x374
 #define DCP_V14_SWAP_EDR_HEADROOM	0x3dc
-/* The nits field takes integral levels up to the panel SDR maximum. */
+/* The nits field takes levels up to the panel SDR maximum. */
 #define DCP_V14_NITS_MAX		500
 /*
  * The level userspace is shown before Linux has set one. It is never
@@ -78,15 +80,15 @@ static inline u64 dcp_v14_nits_binary64(u32 nits)
 }
 
 /*
- * The level block of an encoded swap: @nits when @change, else none. A level
- * above the wire bound leaves the record untouched.
+ * The level block of an encoded swap: @nits_q16 (16.16 nits) when @change, else
+ * none. A level above the wire bound leaves the record untouched.
  */
-static inline int dcp_v14_encode_nits(u8 *swap, bool change, u32 nits)
+static inline int dcp_v14_encode_nits(u8 *swap, bool change, u32 nits_q16)
 {
-	if (change && nits > DCP_V14_NITS_MAX)
+	if (change && nits_q16 > DCP_V14_NITS_MAX << 16)
 		return -EINVAL;
 	swap[DCP_V14_SWAP_NITS_PRESENT] = change;
-	put_unaligned_le64(change ? dcp_v14_nits_binary64(nits) : 0,
+	put_unaligned_le64(change ? dcp_nits_binary64(nits_q16) : 0,
 			   swap + DCP_V14_SWAP_NITS);
 	return 0;
 }

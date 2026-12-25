@@ -11,6 +11,28 @@ pub(crate) enum QueueError {
     Full,
 }
 
+/// A single notification can cover several compute flights. Follow the next
+/// cursor change only if this pass retired a prefix of the original batch.
+/// A fresh publication has its own interrupt. The caller bounds the samples
+/// and returns None if another worker takes over or the runtime stops.
+pub(crate) fn compute_tail_ready(
+    first: u64,
+    published: u64,
+    next: u64,
+    retired: u32,
+    mut sample: impl FnMut() -> Option<u32>,
+) -> bool {
+    if next <= first || next > published {
+        return false;
+    }
+    while let Some(cursor) = sample() {
+        if cursor != retired {
+            return true;
+        }
+    }
+    false
+}
+
 /// Compute the next producer after validating the shared cursor range and available space.
 pub(crate) fn queue_head(
     capacity: u32,
@@ -206,6 +228,14 @@ pub(crate) const fn command_timeout_action(phase: u32) -> TimeoutAction {
         1 => TimeoutAction::Recover,
         _ => TimeoutAction::FailAll,
     }
+}
+
+/// How long to wait before looking again at a compute command that has run for `elapsed` ns.
+///
+/// A quarter of the time it has run so far, so its completion is seen at most about a quarter
+/// late and a long command is not looked at often.
+pub(crate) fn compute_recheck_ns(elapsed: i64) -> i64 {
+    (elapsed / 4).clamp(50_000, 10_000_000)
 }
 
 /// A further recovery round while stopped work drains must carry a new generation; the same
@@ -952,6 +982,45 @@ pub(crate) fn published_buffer(published: u64, slot: usize) -> bool {
     published & (1 << slot) != 0
 }
 
+/// What the host may do with the command pool for a command that needs `count` slots, given
+/// how many slots are `free` (not busy, cursor advanced, and unlinked by the firmware) and
+/// whether any other slot is `unsettled` (published and not retired yet, or retired with its
+/// cursor still waiting for the firmware's record).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PoolAdmission {
+    /// Publish into the free slots.
+    Take,
+    /// Leave the last free slots alone until every other slot has settled.
+    Settle,
+    /// Too few free slots: only a firmware retirement scan can unlink more.
+    Unlink,
+}
+
+/// Decides whether a command may take the pool's last free slots.
+///
+/// The firmware unlinks a retired slot (tracking +0x94) only in a retirement scan, which runs
+/// while it processes queued work: a doorbell with nothing new queued does not run one. A slot
+/// is unlinked by a scan only if the host has already advanced its cursor to the record count,
+/// and the host can do that only after the firmware's post-processing has written the count,
+/// i.e. after that command's own scan. A burst of completions therefore leaves its slots linked
+/// until a later command runs.
+///
+/// If the host fills the last free slots while other slots are still running or waiting for
+/// their record, the scans of that last work can run before those cursors advance. Every slot
+/// then ends up linked with cursor == records, nothing is left to publish into, no further
+/// scan runs, and the pool is wedged for good (linux#7122: 48/48 linked, busy = unacked =
+/// inflight = 0). So the last free slots are taken only once every other slot has settled:
+/// the scan of that work then unlinks all of them.
+pub(crate) const fn pool_admission(free: usize, count: usize, unsettled: bool) -> PoolAdmission {
+    if free < count {
+        PoolAdmission::Unlink
+    } else if free > count || !unsettled {
+        PoolAdmission::Take
+    } else {
+        PoolAdmission::Settle
+    }
+}
+
 /// Outcome of attempting to enable optional runtime idle power-off after `keep-powered` and
 /// the boot job already succeeded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1026,14 +1095,17 @@ impl AutoPmState {
         }
     }
 
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) const fn is_enabled(self) -> bool {
         matches!(self.mode, AutoPmMode::Enabled)
     }
 
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) const fn is_unsupported(self) -> bool {
         matches!(self.mode, AutoPmMode::Unsupported)
     }
 
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) const fn is_uncertain(self) -> bool {
         matches!(self.mode, AutoPmMode::Uncertain)
     }
@@ -2511,6 +2583,24 @@ mod tests {
     }
 
     #[test]
+    fn compute_rechecks_follow_the_commands_run_time() {
+        // Bounded below for short commands and above for long ones.
+        assert_eq!(compute_recheck_ns(-1), 50_000);
+        assert_eq!(compute_recheck_ns(0), 50_000);
+        assert_eq!(compute_recheck_ns(200_000), 50_000);
+        assert_eq!(compute_recheck_ns(1_000_000), 250_000);
+        assert_eq!(compute_recheck_ns(i64::MAX), 10_000_000);
+        // A 1 ms command is looked at 12 times and seen done within a quarter of its run time.
+        let (mut now, mut looks) = (0, 0);
+        while now < 1_000_000 {
+            now += compute_recheck_ns(now);
+            looks += 1;
+        }
+        assert!(now <= 1_250_000);
+        assert_eq!(looks, 12);
+    }
+
+    #[test]
     fn the_command_timeout_fails_all_only_without_a_recovery_round() {
         assert_eq!(command_timeout_action(1), TimeoutAction::Recover);
         // Silent hang: no round open.
@@ -3708,5 +3798,166 @@ mod tests {
         assert_eq!(register_window_layout(0x2_8e47_8000, 0x4000, 0x1000, PAGE_MASK), None);
         assert_eq!(register_window_layout(u64::MAX - 0x3fff, 0x4000, 0x20_0000_0000, PAGE_MASK), None);
         assert_eq!(register_window_layout(0x2_8e47_8000, 0, 0, PAGE_MASK), None);
+    }
+
+    /// A model of one compute queue on the pool: the firmware runs published commands in
+    /// order; finishing one writes its record count after its retirement scan, and the scan
+    /// unlinks every other linked slot whose cursor the host has already advanced. The host
+    /// notices completions, advances cursors once the record is there, and publishes while
+    /// work is pending, at most `slots - 1` commands in flight like `Runtime::pump`.
+    struct PoolModel {
+        slots: usize,
+        linked: u64,
+        busy: u64,
+        /// Finished by the firmware, not yet seen by the host.
+        finished: u64,
+        /// Record count written by the firmware's post-processing.
+        recorded: u64,
+        /// Retired by the host with the cursor still behind the record (`State::unacked`).
+        unacked: u64,
+        order: [usize; 64],
+        head: usize,
+        tail: usize,
+        next_slot: usize,
+    }
+
+    impl PoolModel {
+        fn new(slots: usize) -> Self {
+            Self { slots, linked: 0, busy: 0, finished: 0, recorded: 0, unacked: 0,
+                   order: [0; 64], head: 0, tail: 0, next_slot: 0 }
+        }
+
+        fn inflight(&self) -> usize { self.tail - self.head }
+
+        /// The firmware finishes the front command and scans the queue's tracking list.
+        fn fw_finish(&mut self) -> bool {
+            if self.head == self.tail { return false; }
+            let slot = self.order[self.head % 64];
+            self.head += 1;
+            // Retirement scan: cursor advanced (linked, retired by the host, acked).
+            let settled = self.linked & !self.busy & !self.unacked & !self.finished;
+            self.linked &= !(settled & !(1 << slot));
+            self.finished |= 1 << slot;
+            true
+        }
+
+        /// The firmware's post-processing records a finished command's count.
+        fn fw_record(&mut self, pick: usize) -> bool {
+            let waiting = (self.finished | self.unacked) & !self.recorded & self.linked;
+            if waiting == 0 { return false; }
+            let mut bits = waiting;
+            for _ in 0..pick % waiting.count_ones() as usize { bits &= bits - 1; }
+            self.recorded |= 1 << bits.trailing_zeros();
+            true
+        }
+
+        fn ack(&mut self, slot: usize) -> bool { self.recorded & (1 << slot) != 0 }
+
+        /// `Runtime::service`: retire what finished, acknowledge, publish.
+        fn host_service(&mut self, fixed: bool) {
+            let mut done = self.finished;
+            while done != 0 {
+                let slot = done.trailing_zeros() as usize;
+                done &= done - 1;
+                self.busy &= !(1 << slot);
+                if !self.ack(slot) { self.unacked |= 1 << slot; }
+            }
+            self.finished = 0;
+            let mut unacked = self.unacked;
+            while unacked != 0 {
+                let slot = unacked.trailing_zeros() as usize;
+                unacked &= unacked - 1;
+                if self.ack(slot) { self.unacked &= !(1 << slot); }
+            }
+            while self.inflight() < self.slots - 1 {
+                let taken = self.busy | self.unacked | self.linked;
+                let free = (0..self.slots).filter(|s| taken & (1 << s) == 0).count();
+                let admission = pool_admission(free, 1, (self.busy | self.unacked) != 0);
+                let take = if fixed { admission == PoolAdmission::Take }
+                           else { admission != PoolAdmission::Unlink };
+                if !take { return; }
+                let slot = (0..self.slots).map(|k| (self.next_slot + k) % self.slots)
+                    .find(|s| taken & (1 << s) == 0).unwrap();
+                self.linked |= 1 << slot;
+                self.busy |= 1 << slot;
+                self.recorded &= !(1 << slot);
+                self.order[self.tail % 64] = slot;
+                self.tail += 1;
+                self.next_slot = (slot + 1) % self.slots;
+            }
+        }
+
+        /// Wedged: nothing running or waiting for a record, work pending, every slot linked.
+        fn wedged(&self) -> bool {
+            self.busy == 0 && self.unacked == 0 && self.finished == 0
+                && self.linked.count_ones() as usize == self.slots
+        }
+    }
+
+    /// Runs one pseudo-random interleaving; returns the step at which the pool wedged.
+    fn pool_run(seed: u64, fixed: bool, steps: usize) -> Option<usize> {
+        let mut model = PoolModel::new(48);
+        let mut x = seed | 1;
+        for step in 0..steps {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            match x % 8 {
+                // Completions come in bursts the host sees late, as on a busy queue.
+                0..=3 => { model.fw_finish(); }
+                4 | 5 => { model.fw_record((x >> 8) as usize); }
+                _ => model.host_service(fixed),
+            }
+            if model.wedged() {
+                // Let the firmware finish its post-processing and the host settle: if
+                // nothing can be published, no scan will ever run again.
+                while model.fw_record(0) {}
+                model.host_service(fixed);
+                if model.wedged() && model.inflight() == 0 {
+                    return Some(step);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn compute_prefix_wakes_on_silent_tail_retirement() {
+        // One IRQ retires command 7. Command 8 crosses the ring boundary
+        // later, with no second IRQ and no retry timer in this test.
+        let mut samples = [47, 47, 0].into_iter();
+        assert!(compute_tail_ready(7, 8, 8, 47, || samples.next()));
+        assert!(!compute_tail_ready(7, 8, 8, 47, || None));
+        // No progress, or only fresh work left after pumping.
+        assert!(!compute_tail_ready(7, 8, 7, 47, || Some(0)));
+        assert!(!compute_tail_ready(7, 8, 9, 47, || Some(0)));
+    }
+
+    #[test]
+    fn pool_admission_keeps_the_last_slots_until_the_rest_settle() {
+        assert_eq!(pool_admission(0, 1, false), PoolAdmission::Unlink);
+        assert_eq!(pool_admission(1, 2, false), PoolAdmission::Unlink);
+        assert_eq!(pool_admission(2, 1, true), PoolAdmission::Take);
+        assert_eq!(pool_admission(3, 2, true), PoolAdmission::Take);
+        // The last free slots: only once nothing else is running or waiting for its record.
+        assert_eq!(pool_admission(1, 1, true), PoolAdmission::Settle);
+        assert_eq!(pool_admission(2, 2, true), PoolAdmission::Settle);
+        assert_eq!(pool_admission(1, 1, false), PoolAdmission::Take);
+        assert_eq!(pool_admission(2, 2, false), PoolAdmission::Take);
+    }
+
+    /// linux#7122: one client keeping the 48-slot pool full wedged it with every slot linked
+    /// and cursor == records. Taking the last free slot while others were unsettled is what
+    /// let that happen; the admission rule never reaches that state.
+    #[test]
+    fn pool_admission_never_wedges_a_full_pool() {
+        let wedged_before = (1..=64u64)
+            .filter(|seed| pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), false, 20_000).is_some())
+            .count();
+        // The model must reproduce the linux#7122 wedge under the old admission.
+        assert!(wedged_before > 0);
+        for seed in 1..=64u64 {
+            assert!(pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, 20_000).is_none());
+        }
     }
 }

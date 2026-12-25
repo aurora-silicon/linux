@@ -17,23 +17,22 @@ static ktime_t ktime_get(void)
 }
 #define ktime_ms_delta(a, b) ((s64)((a) - (b)))
 #define ktime_us_delta(a, b) ((s64)((a) - (b)))
-/* Only J714s reports its sleep against macOS's; these hooks stay off here. */
-static bool of_machine_is_compatible(const char *compat)
-{
-	assert(!strcmp(compat, "apple,j714s"));
-	return false;
-}
 #define BIT(n) (1UL << (n))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define GFP_KERNEL 0
 #define TB_PATH_MAX_HOPS 16
 #define TB_CFG_HOPS 1
 #define TB_CFG_PORT 2
+#define TB_CFG_SWITCH 3
 #define ADP_CS_4 4
 #define ADP_USB3_CS_0 0
 #define ADP_USB3_CS_0_PE BIT(31)
 #define ADP_USB3_CS_4 4
 /* ACTUAL_QUIRKS */
+#define QUIRK_NO_SYSTEM_SLEEP BIT(30)
+#define container_of(p, t, m) ((t *)((char *)(p) - __builtin_offsetof(t, m)))
 static inline void tb_err(void *tb, const char *fmt, ...)
 {
 	(void)tb;
@@ -52,6 +51,9 @@ static inline void tb_warn(void *tb, const char *fmt, ...)
 #define tb_tunnel_info(t, ...) ((void)(t))
 struct tb_port;
 static bool dock_lost;
+/* Gone since the router resume: the dock, and the host router itself. */
+static bool host_gone;
+static int peer_read_error;
 static int link_waits, enumerated;
 enum { TB_PORT_CONNECTING = 1, TB_PORT_UP = 2, TB_PORT_UNPLUGGED = 7 };
 /* Rounds the lost peer's adapter trains for, after @trains_after that see no peer. */
@@ -80,9 +82,12 @@ static void msleep(unsigned int ms)
 /* ACTUAL_REGS */
 struct tb_switch;
 struct tb_xdomain;
+struct device {
+	int unused;
+};
 struct tb_port {
 	struct tb_switch *sw;
-	struct tb_port *remote, *next;
+	struct tb_port *remote, *dual_link_port, *next;
 	struct tb_xdomain *xdomain;
 	int port;
 	bool null, host_dp;
@@ -98,6 +103,7 @@ struct tb_switch {
 	bool is_unplugged, usb4;
 	u64 uid;
 	struct tb_port *ports;
+	struct device dev;
 };
 struct tb_path_hop {
 	struct tb_port *in_port, *out_port;
@@ -112,9 +118,26 @@ struct tb_path {
 	struct tb_path_hop hops[2];
 };
 struct tb;
+enum tb_tunnel_state {
+	TB_TUNNEL_INACTIVE,
+	TB_TUNNEL_ACTIVE,
+};
+
+enum tb_tunnel_type {
+	TB_TUNNEL_PCI,
+	TB_TUNNEL_USB3,
+	TB_TUNNEL_DP,
+};
+
+enum tb_tunnel_event {
+	TB_TUNNEL_ACTIVATED,
+	TB_TUNNEL_DEACTIVATED,
+};
 struct tb_tunnel {
 	struct tb *tb;
 	struct tb_port *src_port, *dst_port;
+	enum tb_tunnel_state state;
+	enum tb_tunnel_type type;
 	bool active, dp, dma, pci, usb3;
 	bool sleep_paused, sleep_dprx, sleep_replay, sleep_changed,
 		dprx_started, dprx_canceled, sleep_lost;
@@ -124,6 +147,7 @@ struct tb_tunnel {
 	int (*pre_activate)(struct tb_tunnel *tunnel);
 	int (*activate)(struct tb_tunnel *tunnel, bool activate);
 	struct tb_tunnel *next;
+	int list;
 };
 struct work {
 	bool pending;
@@ -146,6 +170,7 @@ struct tb_nhi_ops {
 struct tb_nhi {
 	const struct tb_nhi_ops *ops;
 	unsigned int quirks;
+	bool going_away;
 };
 struct tb {
 	int lock;
@@ -156,7 +181,7 @@ struct tb {
 };
 struct tb_cm {
 	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept,
-		hotplug_active, stopping, resume_cleanup_pending;
+		cio_wake_aborted, hotplug_active, stopping, resume_cleanup_pending;
 	unsigned long cio_bw_pending;
 	struct apple_router_sleep cio_router;
 	u64 cio_host_uid;
@@ -175,6 +200,23 @@ static int fault, nth, ops, writes, hop_writes, drained, adapters, resumes, read
 	allocated, pm_roles, saves;
 static bool ctl, physical, clients_awake, uid_wrong;
 #define list_for_each_entry(t, h, m) for ((t) = *(h), (void)sizeof(#m); (t); (t) = (t)->next)
+#define list_for_each_entry_safe(t, n, h, m) \
+	for ((t) = *(h), (n) = (t) ? (t)->next : NULL, (void)sizeof(#m); \
+	     (t); (t) = (n), (n) = (t) ? (t)->next : NULL)
+static void list_del_tunnel(struct tb_tunnel **head, struct tb_tunnel *target)
+{
+	while (*head) {
+		if (*head == target) {
+			*head = target->next;
+			target->next = NULL;
+			return;
+		}
+		head = &(*head)->next;
+	}
+	assert(false);
+}
+
+#define list_del(p) list_del_tunnel(&cm.tunnel_list, container_of(p, struct tb_tunnel, list))
 #define tb_switch_for_each_port(s, p) for ((p) = (s)->ports; (p); (p) = (p)->next)
 static void mutex_lock(int *l)
 {
@@ -340,7 +382,7 @@ static struct tb_cm *tb_priv(struct tb *t)
 }
 static bool tb_port_has_remote(struct tb_port *p)
 {
-	return p == &link[0] && p->remote;
+	return p != &link[1] && p->remote;
 }
 static bool cancel_delayed_work_sync(struct work *w)
 {
@@ -349,11 +391,14 @@ static bool cancel_delayed_work_sync(struct work *w)
 	w->pending = false;
 	return pending;
 }
+
+static int bw_requeued;
 static void *system_percpu_wq;
 static void mod_delayed_work(void *q, struct work *w, int delay)
 {
 	assert(clients_awake);
 	w->pending = true;
+	bw_requeued++;
 }
 static void flush_workqueue(void *q)
 {
@@ -411,6 +456,19 @@ static unsigned long tb_route(struct tb_switch *s)
 {
 	return s != &root;
 }
+static void tb_sw_set_unplugged(struct tb_switch *s)
+{
+	struct tb_port *p;
+
+	assert(tb.lock && s != &root && !s->is_unplugged);
+	s->is_unplugged = true;
+	tb_switch_for_each_port(s, p) {
+		if (tb_port_has_remote(p))
+			tb_sw_set_unplugged(p->remote->sw);
+	}
+}
+
+static struct tb_switch *resume_unplug;
 /* As the real one: a peer that did not come back is marked unplugged. */
 static int tb_switch_resume(struct tb_switch *s, bool runtime)
 {
@@ -419,8 +477,21 @@ static int tb_switch_resume(struct tb_switch *s, bool runtime)
 	if (fail(8))
 		return -EIO;
 	child.is_unplugged = dock_lost;
+	if (resume_unplug)
+		resume_unplug->is_unplugged = true;
 	return 0;
 }
+
+static int tb_sw_read(struct tb_switch *s, void *value, int space, int off, int count)
+{
+	assert(physical && ctl && tb.lock && !s->is_unplugged);
+	assert(space == TB_CFG_SWITCH && !off && count == 1);
+	*(u32 *)value = 0;
+	if (s == &root)
+		return host_gone ? -ETIMEDOUT : 0;
+	return peer_read_error;
+}
+
 static void tb_restore_children(struct tb_switch *s)
 {
 	assert(physical && ctl);
@@ -478,25 +549,6 @@ static int tb_switch_cio_pm_roles(struct tb_switch *s)
 	pm_roles++;
 	return fail(11) ? -EIO : 0;
 }
-/* The J714s reports against macOS's frames; never reached here. */
-static int usb4_pci_port_ltssm_state(struct tb_port *p)
-{
-	assert(false);
-	return -EIO;
-}
-static void tb_switch_cio_test_dock(u64 *route, ktime_t *bit, ktime_t *ready, int *ret)
-{
-	assert(false);
-}
-static void tb_switch_cio_test_host(struct tb *t, bool slept)
-{
-	assert(false);
-}
-static int tb_ctl_frames_sleep_check(void *c, char *buf, size_t size)
-{
-	assert(false);
-	return 0;
-}
 void tb_cio_sleep_complete(struct tb *t);
 /*
  * XDomain peers (another host at the end of a link), as the bus keeps them: found by the
@@ -513,6 +565,7 @@ static struct tb_port xports[2];
 static int xd_unconfigured;
 #define tb_port_dbg(p, ...) ((void)(p))
 #define tb_port_info(p, ...) ((void)(p))
+#define tb_port_warn(p, ...) ((void)(p))
 static bool tb_is_upstream_port(struct tb_port *p)
 {
 	return p == &link[1];
@@ -551,13 +604,18 @@ static void tb_port_unconfigure_xdomain(struct tb_port *p)
 	xd_unconfigured_port = p;
 }
 /* Its services unbind and give back their rings: never under the domain lock. */
-static void tb_domain_unregister_unplugged_xdomains(struct tb *t)
+static bool tb_domain_unregister_unplugged_xdomains(struct tb *t)
 {
+	bool any = false;
+
 	assert(!tb.lock);
 	for (int i = 0; i < 2; i++)
 		if (xds[i].present && xds[i].is_unplugged && xds[i].removed &&
-		    !xds[i].unregistered)
+		    !xds[i].unregistered) {
 			xds[i].unregistered++;
+			any = true;
+		}
+	return any;
 }
 /* A peer on the root router (index 0) or on the device router behind it (index 1). */
 static void add_xdomain(int i)
@@ -614,7 +672,94 @@ static void check_untouched(int i)
 	assert(!xds[i].is_unplugged && !xds[i].removed && !xds[i].paths &&
 	       !xds[i].unregistered && !xds[i].refs && xports[i].xdomain == &xds[i]);
 }
+
+static int dp_cancel_calls, dp_notify_off, dp_host_off, dp_bw_detach,
+	pm_last_busy, pm_put_auto, usb3_host_off, pci_host_off, tunnel_puts,
+	tunnel_events_deact, retimers_removed, dp_res_removed, sw_removed,
+	dp_relink_replays;
+
+static void tb_dp_tunnel_cancel_dprx(struct tb_tunnel *t)
+{
+	t->dprx_canceled = true;
+	dp_cancel_calls++;
+}
+
+static void tb_dp_tunnel_notify(struct tb_tunnel *t, bool active)
+{
+	assert(!active);
+	dp_notify_off++;
+}
+
+static void tb_dp_tunnel_deactivate_host(struct tb_tunnel *t)
+{
+	dp_host_off++;
+}
+
+static void tb_detach_bandwidth_group(struct tb_port *p)
+{
+	dp_bw_detach++;
+}
+
+static void pm_runtime_mark_last_busy(struct device *d)
+{
+	pm_last_busy++;
+}
+
+static void pm_runtime_put_autosuspend(struct device *d)
+{
+	pm_put_auto++;
+}
+
+static void tb_usb3_tunnel_deactivate_host(struct tb_tunnel *t)
+{
+	usb3_host_off++;
+}
+
+static void tb_pci_tunnel_deactivate_host(struct tb_tunnel *t)
+{
+	pci_host_off++;
+}
+
+static void tb_tunnel_event(struct tb *t, enum tb_tunnel_event ev,
+			    enum tb_tunnel_type type,
+			    const struct tb_port *src,
+			    const struct tb_port *dst)
+{
+	assert(ev == TB_TUNNEL_DEACTIVATED);
+	tunnel_events_deact++;
+}
+
+/* ACTUAL_TUNNEL_SET_ACTIVE */
+static void tb_tunnel_put(struct tb_tunnel *t)
+{
+	tunnel_puts++;
+}
+
+static void tb_retimer_remove_all(struct tb_port *p)
+{
+	assert(tb.lock);
+	retimers_removed++;
+}
+
+static void tb_remove_dp_resources(struct tb_switch *s)
+{
+	assert(tb.lock && s->is_unplugged);
+	dp_res_removed++;
+}
+
+static void tb_switch_remove(struct tb_switch *s)
+{
+	assert(tb.lock && s->is_unplugged);
+	sw_removed++;
+}
+
+static void tb_dp_relink_replay(struct tb *t)
+{
+	assert(tb.lock);
+	dp_relink_replays++;
+}
 /* ACTUAL_CM */
+/* ACTUAL_TB */
 static int pre_activate(struct tb_tunnel *t)
 {
 	assert(t->sleep_replay);
@@ -646,6 +791,21 @@ static void setup(void)
 	dp_restores = 0;
 	dp_tunnel_sync = 0;
 	dp_tunnel_queued = 0;
+	bw_requeued = 0;
+	dp_cancel_calls = 0;
+	dp_notify_off = 0;
+	dp_host_off = 0;
+	dp_bw_detach = 0;
+	pm_last_busy = 0;
+	pm_put_auto = 0;
+	usb3_host_off = 0;
+	pci_host_off = 0;
+	tunnel_puts = 0;
+	tunnel_events_deact = 0;
+	retimers_removed = 0;
+	dp_res_removed = 0;
+	sw_removed = 0;
+	dp_relink_replays = 0;
 	link[1].sw = &child;
 	memset(xds, 0, sizeof(xds));
 	memset(xports, 0, sizeof(xports));
@@ -653,6 +813,7 @@ static void setup(void)
 	xd_unconfigured_port = NULL;
 	nhi.ops = &nhi_ops;
 	nhi.quirks = 0;
+	nhi.going_away = false;
 	tb = (struct tb){ .cm_ops = &tb_cm_ops,
 			  .nhi = &nhi,
 			  .root_switch = &root };
@@ -703,6 +864,9 @@ static void setup(void)
 	nth = 1;
 	physical = ctl = clients_awake = true;
 	uid_wrong = dock_lost = false;
+	resume_unplug = NULL;
+	peer_read_error = 0;
+	host_gone = false;
 	link_waits = router_wakes = enumerated = 0;
 	trains_after = 0;
 	trains = 0;
@@ -744,6 +908,25 @@ static void complete(void)
 	for (int i = 0; i < 2; i++)
 		assert(!paths[i].sleep_hops && !tunnels[i].sleep_paused);
 }
+static const struct replay_case {
+	int peer_error;
+	bool dead_host;
+	bool unwind;
+	bool second_tunnel;
+	bool non_pci;
+	bool retire;
+} replay_cases[] = {
+	{ .peer_error = -ENOTCONN, .retire = true },
+	{ .peer_error = -ETIMEDOUT, .second_tunnel = true, .retire = true },
+	{ .peer_error = -ENOTCONN, .non_pci = true, .retire = true },
+	{ .peer_error = -ENOTCONN, .dead_host = true },
+	{ .peer_error = -ENOTCONN, .unwind = true },
+	{ .peer_error = 0 },
+	{ .peer_error = -ENOMEM },
+	{ .peer_error = -EACCES },
+	{ .peer_error = -EIO },
+};
+
 int main(void)
 {
 	unsigned int cases = 0;
@@ -846,6 +1029,44 @@ int main(void)
 			assert(tunnels[i].sleep_changed && !adapters);
 		complete();
 		assert(cm.resume_cleanup_pending);
+		cases++;
+	}
+	/*
+	 * A dock that leaves during the replay, before its first tunnel or after it, is an
+	 * unplug as well. A replay that fails with the dock or the host router in any other
+	 * state, or in the suspend's unwind, fails the wake.
+	 */
+	for (size_t n = 0; n < ARRAY_SIZE(replay_cases); n++) {
+		const struct replay_case *test = &replay_cases[n];
+		bool pci_lost = false;
+
+		setup();
+		assert(!tb_cio_sleep_prepare(&tb));
+		clients_awake = false;
+		assert(!tb_cio_sleep(&tb));
+		poweroff();
+		physical = true;
+		peer_read_error = test->peer_error;
+		host_gone = test->dead_host;
+		tunnels[0].pci = !test->non_pci;
+		/* Fail the first adapter write on the selected tunnel. */
+		inject(4, test->second_tunnel ? 6 : 1);
+		if (!test->retire) {
+			assert(tb_cio_wake(&tb, test->unwind ? NULL : &pci_lost) == -EIO);
+			assert(cm.cio_changed && !child.is_unplugged && !pci_lost);
+			peer_read_error = 0;
+			host_gone = false;
+			assert(!tb_cio_wake(&tb, &pci_lost) && !pci_lost);
+			check_restored();
+		} else {
+			assert(!tb_cio_wake(&tb, &pci_lost));
+			assert(pci_lost == !test->non_pci && child.is_unplugged && resumes == 1);
+			assert(!cm.cio_changed && !cm.cio_ctl_stopped && !cm.cio_router.valid);
+			assert(tunnels[0].sleep_changed == !test->second_tunnel &&
+			       tunnels[1].sleep_changed);
+			assert(adapters == test->second_tunnel);
+		}
+		complete();
 		cases++;
 	}
 	/* Before the sleep a lost router refuses it. */
@@ -1105,6 +1326,195 @@ int main(void)
 	tb_cio_sleep_refused(&tb);
 	assert(!cm.cio_dp_released && cm.dp_tunnel_pending && dp_restores == 1);
 	assert(rescans == 1 && dp_tunnel_queued == 1 && !dp_tunnel_sync);
+	cases++;
+	/*
+	 * After a failed tb_cio_wake(), tb_cio_wake_abort_to_lost() retires
+	 * downstream routers, clears the CIO transaction, and marks the wake
+	 * aborted so tb_cio_sleep_complete() does not touch the dead router
+	 * (no DP resource restore, no hotplug re-enable, no DP pairing queued,
+	 * no bandwidth release work), while still freeing tunnel sleep state.
+	 */
+	setup();
+	assert(cm.groups[0].release_work.pending);
+	assert(!tb_cio_sleep_prepare(&tb));
+	assert(cm.cio_bw_pending == BIT(0) && !cm.groups[0].release_work.pending);
+	clients_awake = false;
+	assert(!tb_cio_sleep(&tb));
+	poweroff();
+	physical = true;
+	inject(12, 1);
+	assert(tb_cio_wake(&tb, NULL) < 0);
+	assert(cm.cio_changed && cm.cio_host_slept && cm.cio_router.valid &&
+	       !child.is_unplugged);
+	tb_cio_wake_abort_to_lost(&tb);
+	assert(ctl && !cm.cio_ctl_stopped && child.is_unplugged &&
+	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed &&
+	       cm.cio_wake_aborted && tb_cio_wake_aborted(&tb));
+	clients_awake = true;
+	tb_cio_sleep_complete(&tb);
+	assert(!allocated && !cm.cio_prepared && !cm.hotplug_active &&
+	       cm.resume_cleanup_pending && !cm.cio_dp_released &&
+	       !cm.dp_tunnel_pending && !dp_restores && !cm.cio_bw_pending &&
+	       !cm.groups[0].release_work.pending && !bw_requeued);
+	for (int i = 0; i < 2; i++)
+		assert(!paths[i].sleep_hops && !tunnels[i].sleep_paused);
+	assert(tb_cio_sleep_prepare(&tb) == -EBUSY);
+	cases++;
+	/* Abort path when tb_ctl is still stopped and child is already unplugged. */
+	setup();
+	assert(cm.groups[0].release_work.pending);
+	assert(!tb_cio_sleep_prepare(&tb));
+	assert(cm.cio_bw_pending == BIT(0) && !cm.groups[0].release_work.pending);
+	clients_awake = false;
+	assert(!tb_cio_sleep(&tb));
+	assert(!ctl && cm.cio_ctl_stopped);
+	child.is_unplugged = true;
+	tb_cio_wake_abort_to_lost(&tb);
+	assert(ctl && !cm.cio_ctl_stopped && child.is_unplugged &&
+	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed &&
+	       cm.cio_wake_aborted && tb_cio_wake_aborted(&tb));
+	clients_awake = true;
+	tb_cio_sleep_complete(&tb);
+	assert(!allocated && !cm.cio_prepared && !cm.hotplug_active &&
+	       cm.resume_cleanup_pending && !cm.cio_dp_released &&
+	       !cm.dp_tunnel_pending && !dp_restores && !cm.cio_bw_pending &&
+	       !cm.groups[0].release_work.pending && !bw_requeued);
+	for (int i = 0; i < 2; i++)
+		assert(!paths[i].sleep_hops && !tunnels[i].sleep_paused);
+	cases++;
+	/* Abort path when NHI is going_away keeps tb_ctl stopped. */
+	setup();
+	assert(!tb_cio_sleep_prepare(&tb));
+	clients_awake = false;
+	assert(!tb_cio_sleep(&tb));
+	assert(!ctl && cm.cio_ctl_stopped);
+	nhi.going_away = true;
+	tb_cio_wake_abort_to_lost(&tb);
+	assert(!ctl && !cm.cio_ctl_stopped && child.is_unplugged &&
+	       !cm.cio_router.valid && !cm.cio_host_slept && !cm.cio_changed &&
+	       cm.cio_wake_aborted);
+	clients_awake = true;
+	tb_cio_sleep_complete(&tb);
+	assert(!allocated && !cm.cio_prepared && !cm.hotplug_active);
+	cases++;
+	/*
+	 * Nested already-unplugged router: tb_cio_mark_unplugged() marks the
+	 * direct child unplugged without recursing-and-warning on a grandchild
+	 * that was already marked unplugged earlier in the same wake, while
+	 * still marking a still-plugged sibling grandchild unplugged.
+	 */
+	setup();
+	struct tb_switch gc_gone = { .usb4 = true, .uid = 3 };
+	struct tb_switch gc_live = { .usb4 = true, .uid = 4 };
+	struct tb_port gc_up_gone = { .sw = &gc_gone, .null = true };
+	struct tb_port gc_up_live = { .sw = &gc_live, .null = true };
+	struct tb_port c_down_gone = { .sw = &child, .remote = &gc_up_gone, .null = true };
+	struct tb_port c_down_live = { .sw = &child, .remote = &gc_up_live, .null = true,
+				       .next = &c_down_gone };
+	child.ports = &c_down_live;
+	assert(!tb_cio_sleep_prepare(&tb));
+	clients_awake = false;
+	assert(!tb_cio_sleep(&tb));
+	gc_gone.is_unplugged = true;
+	tb_cio_wake_abort_to_lost(&tb);
+	assert(child.is_unplugged && gc_gone.is_unplugged && gc_live.is_unplugged);
+	clients_awake = true;
+	tb_cio_sleep_complete(&tb);
+	assert(!allocated && !cm.cio_prepared && !cm.hotplug_active);
+	cases++;
+	/*
+	 * Nested already-unplugged router during replay: tb_switch_resume()
+	 * marks a hub behind the dock unplugged, then the dock itself drops
+	 * during tunnel replay so tb_cio_retire_gone() retires it without
+	 * warning on the already-unplugged hub.
+	 */
+	setup();
+	{
+		struct tb_switch rg_gone = { .usb4 = true, .uid = 5 };
+		struct tb_switch rg_live = { .usb4 = true, .uid = 6 };
+		struct tb_port rg_up_gone = { .sw = &rg_gone, .null = true };
+		struct tb_port rg_up_live = { .sw = &rg_live, .null = true };
+		struct tb_port rc_down_gone = { .sw = &child, .remote = &rg_up_gone, .null = true };
+		struct tb_port rc_down_live = { .sw = &child, .remote = &rg_up_live, .null = true,
+						.next = &rc_down_gone };
+		bool pci_lost = false;
+
+		child.ports = &rc_down_live;
+		assert(!tb_cio_sleep_prepare(&tb));
+		clients_awake = false;
+		assert(!tb_cio_sleep(&tb));
+		poweroff();
+		physical = true;
+		resume_unplug = &rg_gone;
+		peer_read_error = -ENOTCONN;
+		inject(4, 1);
+		assert(!tb_cio_wake(&tb, &pci_lost));
+		assert(pci_lost && child.is_unplugged && rg_gone.is_unplugged &&
+		       rg_live.is_unplugged);
+		complete();
+	}
+	cases++;
+	/*
+	 * tb_complete() after an aborted CIO wake runs software-only cleanup:
+	 * no config-space I/O, no rescan, no DP relink, while notifying host
+	 * PCIe/USB3/DP glue and emitting TB_TUNNEL_DEACTIVATED for each retired
+	 * tunnel, and clearing unplugged child/xdomain state.
+	 */
+	setup();
+	struct tb_port dual_lane = { .sw = &root, .remote = &link[1], .null = true };
+	struct tb_path dp_path = { .tb = &tb, .activated = true, .path_length = 2,
+				   .hops = { { .in_port = &ports[0] },
+					     { .in_port = &ports[1] } } };
+	struct tb_tunnel dp_tun = { .tb = &tb, .src_port = &ports[0],
+				    .dst_port = &ports[1], .state = TB_TUNNEL_ACTIVE,
+				    .type = TB_TUNNEL_DP, .active = true, .dp = true,
+				    .npaths = 1, .paths = { &dp_path } };
+	link[0].dual_link_port = &dual_lane;
+	tunnels[0].dst_port = &ports[1];
+	tunnels[0].state = TB_TUNNEL_ACTIVE;
+	tunnels[0].type = TB_TUNNEL_PCI;
+	tunnels[1].dst_port = &ports[3];
+	tunnels[1].state = TB_TUNNEL_ACTIVE;
+	tunnels[1].type = TB_TUNNEL_USB3;
+	tunnels[1].usb3 = true;
+	tunnels[1].next = &dp_tun;
+	add_xdomain(0);
+	xds[0].is_unplugged = true;
+	child.is_unplugged = true;
+	cm.cio_wake_aborted = true;
+	cm.resume_cleanup_pending = true;
+	cm.hotplug_active = false;
+	physical = false;
+	ctl = false;
+	reads = 0;
+	writes = 0;
+	hop_writes = 0;
+	tb_complete(&tb);
+	assert(!cm.resume_cleanup_pending && !cm.hotplug_active);
+	assert(!cm.tunnel_list && !cleanups && !rescans && !dp_relink_replays);
+	assert(!dp_restores && !dp_tunnel_sync && !dp_tunnel_queued);
+	assert(!reads && !writes && !hop_writes);
+	assert(pci_host_off == 1 && usb3_host_off == 1);
+	assert(dp_cancel_calls == 1 && dp_notify_off == 1 && dp_host_off == 1 &&
+	       dp_bw_detach == 1 && pm_last_busy == 2 && pm_put_auto == 2);
+	assert(tunnel_events_deact == 3 && tunnel_puts == 3);
+	assert(tunnels[0].state == TB_TUNNEL_INACTIVE &&
+	       tunnels[1].state == TB_TUNNEL_INACTIVE &&
+	       dp_tun.state == TB_TUNNEL_INACTIVE);
+	assert(!paths[0].activated && !paths[1].activated && !dp_path.activated);
+	assert(!link[0].remote && !dual_lane.remote && sw_removed == 1 &&
+	       dp_res_removed == 1 && retimers_removed == 2);
+	assert(!xports[0].xdomain && xds[0].removed == 1 && xds[0].unregistered == 1);
+	cases++;
+	/*
+	 * A later sleep that the connection manager accepts starts clean: the
+	 * aborted mark of an earlier wake does not reach its complete.
+	 */
+	setup();
+	cm.cio_wake_aborted = true;
+	assert(!tb_cio_sleep_prepare(&tb) && !cm.cio_wake_aborted);
+	tb_cio_sleep_refused(&tb);
+	assert(!allocated && cm.hotplug_active);
 	cases++;
 	printf("PASS %u native tunnel replay cases\n", cases);
 }

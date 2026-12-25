@@ -3,6 +3,7 @@
 //! Common code for AOP endpoint drivers
 
 use kernel::{
+    bindings,
     device::{Bound, Device},
     dma::Coherent,
     io::PhysAddr,
@@ -38,6 +39,39 @@ pub struct EPICService {
 pub trait FakehidListener: Send + Sync {
     /// Process the event.
     fn process_fakehid_report(&self, data: &[u8]) -> Result<()>;
+
+    /// Process the event together with the time its packet gives for the sample, in microseconds
+    /// of the AOP's clock ([`age_ns`]). Only a listener that stamps its samples needs this.
+    fn process_timed_report(&self, data: &[u8], _sampled_us: u64) -> Result<()> {
+        self.process_fakehid_report(data)
+    }
+}
+
+/// The longest a report can take from the sample to its listener. A packet time further back, or
+/// ahead, is not a time of the AOP's clock.
+const MAX_REPORT_AGE_NS: u64 = 1_000_000_000;
+
+/// How long before the system counter showed `counter`, at `rate` Hz, the AOP's clock showed
+/// `then_us`.
+///
+/// The AOP reads the same counter and reports it in microseconds.
+fn age_at(counter: u64, rate: u32, then_us: u64) -> Option<i64> {
+    let rate = u64::from(rate);
+    // In two parts, so that nothing overflows: the rate fits in 32 bits.
+    let seconds = counter.checked_div(rate)?;
+    let now = seconds
+        .checked_mul(1_000_000_000)?
+        .checked_add((counter % rate) * 1_000_000_000 / rate)?;
+    let age = now.checked_sub(then_us.checked_mul(1_000)?)?;
+    (age <= MAX_REPORT_AGE_NS).then_some(age as i64)
+}
+
+/// How long ago the AOP's clock showed `then_us`, in nanoseconds, or `None` when that is not a
+/// plausible time for a report that has just arrived.
+pub fn age_ns(then_us: u64) -> Option<i64> {
+    // SAFETY: Both helpers read the architected timer and take no arguments.
+    let (counter, rate) = unsafe { (bindings::arch_timer_counter(), bindings::arch_timer_rate()) };
+    age_at(counter, rate, then_us)
 }
 
 /// Listener for the EPIC reports of a service other than the fake-HID ones, such as the producer
@@ -58,14 +92,17 @@ pub trait ReportListener: Send + Sync {
 /// 0x2000000000000009), so the AOP core owns the allocation and hands the same ring to every
 /// probe of the audio driver.
 pub struct SourceRing {
-    buf: Coherent<[u8]>,
+    buf: Coherent<'static, [u8]>,
     /// The IOVA the firmware produces into.
     pub iova: u64,
 }
 
 impl SourceRing {
     /// Wraps a coherent allocation as the source ring.
-    pub fn new(buf: Coherent<[u8]>) -> Self {
+    ///
+    /// The creator of the `'static` allocation guarantees that every reference to the ring is
+    /// dropped before the device it was allocated for unbinds.
+    pub fn new(buf: Coherent<'static, [u8]>) -> Self {
         let iova = buf.dma_address();
         Self { buf, iova }
     }
@@ -259,8 +296,13 @@ pub trait AOP: Send + Sync {
     }
     /// A buffer holding `contents`, mapped through the AOP's own IOMMU stream so that the
     /// firmware can read it at its DMA address. The caller keeps it for as long as the firmware
-    /// may use it, and drops it before its own device unbinds.
-    fn shared_buffer(&self, _contents: &[u8]) -> Result<Coherent<[u8]>> {
+    /// may use it.
+    ///
+    /// # Safety
+    ///
+    /// The caller must drop the buffer before the AOP device unbinds; a child of the AOP does so
+    /// by dropping it before its own device unbinds.
+    unsafe fn shared_buffer(&self, _contents: &[u8]) -> Result<Coherent<'static, [u8]>> {
         Err(EOPNOTSUPP)
     }
     /// The service the firmware announced as `name`, when it has a device.
@@ -350,4 +392,34 @@ impl Drop for FakehidRegistration {
 /// Converts a text representation of a FourCC to u32
 pub const fn from_fourcc(b: &[u8]) -> u32 {
     b[3] as u32 | (b[2] as u32) << 8 | (b[1] as u32) << 16 | (b[0] as u32) << 24
+}
+
+#[macros::kunit_tests(rust_apple_aop)]
+mod tests {
+    use super::*;
+
+    /// A report of a T6050's accelerometer: the counter when it arrived and its packet's time.
+    #[test]
+    fn report_age() {
+        const COUNTER: u64 = 3_320_178_395_078;
+        const SAMPLED_US: u64 = 3_320_169_168;
+
+        assert_eq!(age_at(COUNTER, 1_000_000_000, SAMPLED_US), Some(9_227_078));
+        // The same moment on a 24 MHz counter, a tick being 41.7 ns.
+        let age = age_at(COUNTER / 1000 * 24, 24_000_000, SAMPLED_US);
+        assert!(age.is_some_and(|age| (9_226_000..=9_227_078).contains(&age)));
+        // Years of uptime do not overflow.
+        assert_eq!(age_at(u64::MAX, 1_000_000_000, u64::MAX / 1_000), Some(615));
+    }
+
+    #[test]
+    fn report_age_implausible() {
+        const RATE: u32 = 1_000_000_000;
+
+        assert_eq!(age_at(5_000_000_000, RATE, 5_000_001), None);
+        assert_eq!(age_at(5_000_000_000, RATE, 3_999_999), None);
+        assert_eq!(age_at(5_000_000_000, RATE, 0), None);
+        assert_eq!(age_at(5_000_000_000, RATE, u64::MAX), None);
+        assert_eq!(age_at(5_000_000_000, 0, 5_000_000), None);
+    }
 }

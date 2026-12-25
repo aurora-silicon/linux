@@ -1191,10 +1191,11 @@ enum drm_asahi_bind_flags {
 	 * must be populated by the GPU (or before its first GPU read), and never
 	 * written by the CPU again while bound.
 	 *
-	 * Only firmware that qualifies a cache teardown accepts the flag
-	 * (G17 PublishedRoots and G18/T8152 is_no_peer: the PTEs are downgraded
-	 * to uncached and TLB-invalidated before unmap). Elsewhere the bind
-	 * fails with -EOPNOTSUPP.
+	 * The kernel accepts the flag where it can make the PTEs uncached and
+	 * invalidate them in every GPU context of the VM before it unmaps them:
+	 * on G16, G17 and G18, and on G15 depending on the firmware. Elsewhere
+	 * the bind fails with -EOPNOTSUPP. There is no feature bit; userspace
+	 * finds out by trying a bind.
 	 *
 	 * Where the flag is accepted, binding a userptr object
 	 * (DRM_IOCTL_ASAHI_GEM_USERPTR) or a PRIME-imported dma-buf with it
@@ -2446,10 +2447,11 @@ struct drm_asahi_cmd_compute {
 	struct drm_asahi_timestamp ts_end_copies[8];
 
 	/**
-	 * @scs_layout: Packed shader-context scratch layout on G17P (Gen1) and
-	 * M5, or zero. Bits 0:15 contain stack depth, 16:23 levels, 24:31
-	 * cliques, 32:47 user bytes and 48:63 driver bytes. Other GPUs require
-	 * zero.
+	 * @scs_layout: Packed shader-context scratch layout, or zero. Bits 0:15
+	 * contain stack depth, 16:23 levels, 24:31 cliques, 32:47 user bytes and
+	 * 48:63 driver bytes. G17P and the G15-and-later GPUs that report
+	 * DRM_ASAHI_FEATURE_RENDER_RAY_QUERY (G16G among them) take the Gen1
+	 * layout, and M5 takes the Gen2 layout. Other GPUs require zero.
 	 */
 	__u64 scs_layout;
 
@@ -2481,7 +2483,10 @@ struct drm_asahi_cmd_compute {
 	__u32 cdm_auxiliary_allocation;
 	/** @reserved: MBZ. */
 	__u32 reserved;
-	/** @intersection_pool: 16-KiB aligned G17P intersection-table address. */
+	/**
+	 * @intersection_pool: 16-KiB aligned intersection-table address, or zero.
+	 * Accepted on the GPUs that accept @scs_layout; other GPUs require zero.
+	 */
 	__u64 intersection_pool;
 	/** @intersection_pool_bytes: Mapped pool size in bytes, a multiple of 16 KiB. */
 	__u64 intersection_pool_bytes;
@@ -2489,9 +2494,9 @@ struct drm_asahi_cmd_compute {
 	__u32 intersection_first;
 	/** @intersection_count: Number of 128-byte entries, less than 2^18. */
 	__u32 intersection_count;
-	/** @intersection_default_program: Encoded default G17P program address. */
+	/** @intersection_default_program: Encoded default intersection program address. */
 	__u64 intersection_default_program;
-	/** @intersection_default_control: Default G17P program control word. */
+	/** @intersection_default_control: Default intersection program control word. */
 	__u64 intersection_default_control;
 };
 

@@ -72,17 +72,13 @@ static inline void chan_read_msg_index(struct apple_isp *isp,
 				       struct isp_channel *chan,
 				       struct isp_message *msg, u32 index)
 {
-	if (isp_is_p010(isp)) {
-		u64 *slot = chan_msg_virt(chan, index);
-		u64 arg0 = READ_ONCE(*slot);
+	u64 *slot = chan_msg_virt(chan, index);
+	u64 arg0 = READ_ONCE(*slot);
 
-		/* Acquire validity before consuming the firmware-owned payload. */
-		dma_rmb();
-		memcpy(msg, slot, sizeof(*msg));
-		msg->arg0 = arg0;
-	} else {
-		memcpy(msg, chan_msg_virt(chan, index), sizeof(*msg));
-	}
+	/* Acquire validity before consuming the firmware-owned payload. */
+	dma_rmb();
+	msg->arg0 = arg0;
+	memcpy(&msg->payload, slot + 1, sizeof(msg->payload));
 }
 
 static inline void chan_read_msg(struct apple_isp *isp,
@@ -102,7 +98,7 @@ static inline void chan_write_msg_index(struct apple_isp *isp,
 	/* Make sure we write arg0 last, since that indicates message validity. */
 
 	dma_wmb();
-	*p0 = msg->arg0;
+	WRITE_ONCE(*p0, msg->arg0);
 	dma_wmb();
 }
 
@@ -189,7 +185,6 @@ static inline bool chan_tx_done(struct apple_isp *isp, struct isp_channel *chan)
 	if (isp_is_p010(isp) && chan->deadline_active &&
 	    time_after_eq(jiffies, chan->deadline))
 		return false;
-	dma_rmb();
 
 	chan_read_msg(isp, chan, &chan->rsp);
 	if (isp_fw_iova(isp, chan->rsp.arg0) ==
@@ -216,6 +211,7 @@ static inline bool chan_tx_done(struct apple_isp *isp, struct isp_channel *chan)
 int isp_ipc_resync(struct apple_isp *isp)
 {
 	struct isp_channel *chan = isp->ipc_stale;
+	int err;
 
 	if (isp->ipc_failed)
 		return -EIO;
@@ -224,10 +220,32 @@ int isp_ipc_resync(struct apple_isp *isp)
 
 	isp->ipc_stale = NULL;
 	chan->deadline_active = false;
+	err = READ_ONCE(isp->ipc_error);
+	if (err) {
+		isp->ipc_failed = true;
+		dev_err(isp->dev,
+			"%s: IPC error %d before resync of timed-out request\n",
+			chan->name, err);
+		return err;
+	}
+
 	if (!chan_tx_done(isp, chan)) {
+		long t;
+
 		isp_mbox2_write32(isp, ISP_MBOX2_IRQ_DOORBELL, chan->doorbell);
-		if (!wait_event_timeout(isp->wait, chan_tx_done(isp, chan),
-					ISP_IPC_RESYNC_TIMEOUT)) {
+		t = wait_event_timeout(isp->wait,
+				       READ_ONCE(isp->ipc_error) ||
+				       chan_tx_done(isp, chan),
+				       ISP_IPC_RESYNC_TIMEOUT);
+		err = READ_ONCE(isp->ipc_error);
+		if (err) {
+			isp->ipc_failed = true;
+			dev_err(isp->dev,
+				"%s: IPC error %d while waiting for timed-out request\n",
+				chan->name, err);
+			return err;
+		}
+		if (!t) {
 			isp->ipc_failed = true;
 			dev_err(isp->dev,
 				"%s: no answer to the timed-out request, sending no more commands\n",
@@ -362,6 +380,30 @@ static void ipc_sm_release(struct apple_isp *isp, dma_addr_t iova)
 		&found->iova, found->size);
 }
 
+static struct isp_surf *ipc_sm_alloc_surface(struct apple_isp *isp, u64 size)
+{
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(ipc_sm_alloc_surface, isp, size);
+#endif
+	return isp_alloc_surface_gc(isp, size);
+}
+
+static int ipc_sm_vmap_surface(struct apple_isp *isp, struct isp_surf *surf)
+{
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(ipc_sm_vmap_surface, isp, surf);
+#endif
+	return isp_surf_vmap(isp, surf);
+}
+
+static void ipc_sm_free_surface(struct apple_isp *isp, struct isp_surf *surf)
+{
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(ipc_sm_free_surface, isp, surf);
+#endif
+	isp_free_surface(isp, surf);
+}
+
 int ipc_sm_handle(struct apple_isp *isp, struct isp_channel *chan)
 {
 	struct isp_message *req = &chan->req, *rsp = &chan->rsp;
@@ -370,14 +412,27 @@ int ipc_sm_handle(struct apple_isp *isp, struct isp_channel *chan)
 	if (req->arg0 == 0x0) {
 		struct isp_surf *surf;
 
-		surf = isp_alloc_surface_gc(isp, req->arg1);
+		surf = ipc_sm_alloc_surface(isp, req->arg1);
 		if (!surf) {
 			dev_err_ratelimited(isp->dev,
 					    "failed to alloc requested size 0x%llx\n",
 					    req->arg1);
+			memset(rsp, 0, sizeof(*rsp));
 			return -ENOMEM;
 		}
 		surf->type = req->arg2;
+
+		if (surf->type == 0x4c4f47 || surf->type == 0x4d495343) {
+			err = ipc_sm_vmap_surface(isp, surf);
+			if (err < 0) {
+				isp_err(isp,
+					"failed to vmap iova=%pad size=0x%llx\n",
+					&surf->iova, surf->size);
+				ipc_sm_free_surface(isp, surf);
+				memset(rsp, 0, sizeof(*rsp));
+				return err;
+			}
+		}
 
 		/*
 		 * macOS gives each surface an ID here. The firmware names
@@ -390,10 +445,6 @@ int ipc_sm_handle(struct apple_isp *isp, struct isp_channel *chan)
 			mutex_unlock(&isp->gc_lock);
 		}
 
-		rsp->arg0 = surf->iova | ISP_IPC_FLAG_ACK;
-		rsp->arg1 = 0x0;
-		rsp->arg2 = surf->id;
-
 		switch (surf->type) {
 		case 0x4c4f47: /* "LOG" */
 			isp->log_surf = surf;
@@ -404,15 +455,12 @@ int ipc_sm_handle(struct apple_isp *isp, struct isp_channel *chan)
 				isp->bt_surf = surf;
 			break;
 		default:
-			// skip vmap
-			return 0;
+			break;
 		}
 
-		err = isp_surf_vmap(isp, surf);
-		if (err < 0) {
-			isp_err(isp, "failed to vmap iova=0x%llx size=0x%llx\n",
-				surf->iova, surf->size);
-		}
+		rsp->arg0 = surf->iova | ISP_IPC_FLAG_ACK;
+		rsp->arg1 = 0x0;
+		rsp->arg2 = surf->id;
 	} else {
 		ipc_sm_release(isp, isp_fw_iova(isp, req->arg0));
 

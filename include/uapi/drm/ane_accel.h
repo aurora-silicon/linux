@@ -21,9 +21,11 @@ extern "C" {
  * - ane_t6021 (H14 family: T6020, T6021, T6022, T8112) implements ABI
  *   version %DRM_ANE_ABI_V2: GET_CAPS, BO_INIT, BO_FREE, PROG_LOAD,
  *   PROC_CREATE and EXEC.
- * - ane_t6021 on H16 (T6041) and H17 (T8140) implements ABI version
- *   %DRM_ANE_ABI_V3: GET_CAPS, H16_LOAD and H16_EXEC. The node exists only
- *   after the staged opt-in reached its program stage. DRM_IOCTL_VERSION
+ * - ane_t6021 on H15 (T8122, T6030, T6031, T6034), H16 (T8132, T6040,
+ *   T6041), H17 (T8140, T8142, T6050) and H18 (T8152), and on a T8112 whose
+ *   boot loader handed over a firmware with a known layout, implements ABI
+ *   version %DRM_ANE_ABI_V3: GET_CAPS, H16_LOAD and H16_EXEC. The node exists
+ *   only with a boot loader hand-off the driver accepts. DRM_IOCTL_VERSION
  *   minor 1 adds surface mappings (%DRM_ANE_H16_MMAP_OFFSET) and
  *   %DRM_ANE_H16_EXEC_IN_PLACE. Minor 2 adds dma-buf surface export
  *   (%DRM_IOCTL_ANE_H16_EXPORT_DMABUF) and asynchronous fenced execution
@@ -34,12 +36,17 @@ extern "C" {
  *   Minor 4 adds multi-bank surface sets (&drm_ane_h16_load.bank_count,
  *   &drm_ane_h16_export_dmabuf.bank_idx, &drm_ane_h16_exec_sync.bank_idx)
  *   and persistent drm_syncobj timeline semaphore execution
- *   (%DRM_IOCTL_ANE_H16_EXEC_TIMELINE).
+ *   (%DRM_IOCTL_ANE_H16_EXEC_TIMELINE). Further extensions on minor 4 are
+ *   discovered via &drm_ane_get_caps.cap_flags:
+ *   %DRM_ANE_CAP_H16_EXTERNAL_SURFACES advertises session-scoped surface
+ *   allocation (%DRM_IOCTL_ANE_H16_SURFACE_CREATE) and binding external
+ *   dma-buf surfaces in %DRM_IOCTL_ANE_H16_LOAD via
+ *   %DRM_ANE_H16_LOAD_EXTERNAL_SURFACES.
  *
  * The DRM_IOCTL_VERSION major and &drm_ane_get_caps.abi_version both give
- * the ABI version. The two versions share the ioctl numbers and the
+ * the ABI version. The versions share the ioctl numbers and the
  * structures, and a number is never given to a second ioctl. A driver
- * rejects the ioctls of the other version. A structure grows only at its
+ * rejects the ioctls of the other versions. A structure grows only at its
  * end; &drm_ane_get_caps.size tells which fields the driver filled in.
  *
  * Every pad and reserved field, and every flags field with no flags
@@ -79,6 +86,7 @@ extern "C" {
 #define DRM_ANE_H16_EXPORT_DMABUF	0x09
 #define DRM_ANE_H16_EXEC_SYNC	0x0a
 #define DRM_ANE_H16_EXEC_TIMELINE	0x0b
+#define DRM_ANE_H16_SURFACE_CREATE	0x0c
 
 /* ABI version 3: host-built program sections that H16_LOAD places */
 #define DRM_ANE_H16_SECTION_GENERIC		1
@@ -117,8 +125,27 @@ extern "C" {
  * surface and output limits
  */
 #define DRM_ANE_H16_LOAD_SURFACES		(1 << 0)
+/*
+ * ABI version 3: &drm_ane_h16_load.flags bit to bind caller-supplied
+ * session-scoped dma-buf surfaces (see %DRM_ANE_CAP_H16_EXTERNAL_SURFACES).
+ */
+#define DRM_ANE_H16_LOAD_EXTERNAL_SURFACES	(1 << 1)
 /* ABI version 3, minor 4: most surface banks of one program */
 #define DRM_ANE_H16_MAX_BANKS			8
+
+/* &drm_ane_get_caps.cap_flags bits */
+/*
+ * H16_LOAD releases its imported HWX snapshot before returning; cold replay
+ * preserves read-only __TEXT and __KERN_0 mappings in place and zeroes
+ * writable scratch and non-exported surfaces.
+ */
+#define DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT	(1ULL << 0)
+/*
+ * Driver supports %DRM_IOCTL_ANE_H16_SURFACE_CREATE and binding external
+ * session-scoped dma-buf surfaces in %DRM_IOCTL_ANE_H16_LOAD via
+ * %DRM_ANE_H16_LOAD_EXTERNAL_SURFACES.
+ */
+#define DRM_ANE_CAP_H16_EXTERNAL_SURFACES	(1ULL << 1)
 
 /**
  * struct drm_ane_get_caps - DRM_IOCTL_ANE_GET_CAPS argument
@@ -139,10 +166,13 @@ extern "C" {
  *	versions 1 and 2.
  * @h16_max_outputs: Out, ABI version 3 minor 3. Most outputs of such a
  *	program. 0 for ABI versions 1 and 2.
+ * @cap_flags: Out, ABI version 3. Bitmask of %DRM_ANE_CAP_* flags describing
+ *	driver capabilities. 0 for ABI versions 1 and 2.
  *
- * A caller that reads @h16_max_surfaces and @h16_max_outputs zeroes them
- * first and uses them only when @size covers them. An ABI version 3 driver
- * that does not fill them in accepts %DRM_IOCTL_ANE_H16_LOAD only without
+ * A caller that reads @h16_max_surfaces, @h16_max_outputs or @cap_flags
+ * zeroes them first and uses each field only when @size covers it. An ABI
+ * version 3 driver that does not fill in @h16_max_surfaces and
+ * @h16_max_outputs accepts %DRM_IOCTL_ANE_H16_LOAD only without
  * %DRM_ANE_H16_LOAD_SURFACES.
  */
 struct drm_ane_get_caps {
@@ -156,6 +186,7 @@ struct drm_ane_get_caps {
 	__u32 pad;
 	__u32 h16_max_surfaces;
 	__u32 h16_max_outputs;
+	__u64 cap_flags;
 };
 
 /**
@@ -342,7 +373,8 @@ struct drm_ane_h16_section {
  * @hwx_size: In. Size of the HWX file in bytes.
  * @sections_ptr: In. Pointer to struct drm_ane_h16_section[@section_count].
  * @section_count: In. Exactly %DRM_ANE_H16_SECTIONS.
- * @flags: In. 0 or %DRM_ANE_H16_LOAD_SURFACES.
+ * @flags: In. Bitmask of %DRM_ANE_H16_LOAD_SURFACES and
+ *	%DRM_ANE_H16_LOAD_EXTERNAL_SURFACES.
  * @surface_count: Out. Surfaces of the program, inputs and outputs in the
  *	HWX segment order that H16_EXEC uses. A program's __DATA scratch is
  *	kernel-owned and not a surface.
@@ -358,6 +390,14 @@ struct drm_ane_h16_section {
  *	@surface_size.
  * @ext_surface_direction: Out, minor 3. Directions of surfaces 4 to 15, as
  *	@surface_direction.
+ * @external_surfaces_ptr: In. Pointer to __s32[@external_surface_count] in
+ *	bank-major order (bank * surface_count + surface_index) when
+ *	%DRM_ANE_H16_LOAD_EXTERNAL_SURFACES is set; -1 selects a kernel-allocated
+ *	slot, and a non-negative fd binds a session-scoped ANE dma-buf surface.
+ *	Must be zero when %DRM_ANE_H16_LOAD_EXTERNAL_SURFACES is not set.
+ * @external_surface_count: In. Must equal effective_banks * surface_count when
+ *	%DRM_ANE_H16_LOAD_EXTERNAL_SURFACES is set, and zero otherwise.
+ * @external_pad: In. Must be zero.
  *
  * Without %DRM_ANE_H16_LOAD_SURFACES a program has at most
  * %DRM_ANE_H16_SURFACES surfaces and exactly one output; any other program
@@ -369,10 +409,12 @@ struct drm_ane_h16_section {
  * The kernel validates the HWX, places every section in its own private
  * mapping, then loads the program and creates its process. The program
  * belongs to this file and is unloaded when the file closes. The HWX must
- * be compiled for the engine that GET_CAPS reports. On H17 a firmware boot
- * accepts any number of programs, one per file. On H16 a firmware boot
- * accepts one program: a second H16_LOAD fails with -EBUSY, also after the
- * first program closed, and a reboot starts a new firmware boot.
+ * be compiled for the engine that GET_CAPS reports. A file holds one
+ * program: a second H16_LOAD fails with -EBUSY, unless the first program was
+ * lost in a restart of the engine. Other files can load programs of their own
+ * until the firmware has no room, which fails with -ENOSPC. On a T8112 the
+ * driver does not refuse the program of a second file either, but it is not
+ * known to work there.
  */
 struct drm_ane_h16_load {
 	__u64 hwx_ptr;
@@ -387,6 +429,9 @@ struct drm_ane_h16_load {
 	__u32 surface_direction[DRM_ANE_H16_SURFACES];
 	__u64 ext_surface_size[DRM_ANE_H16_SURFACES_EXT];
 	__u32 ext_surface_direction[DRM_ANE_H16_SURFACES_EXT];
+	__u64 external_surfaces_ptr;
+	__u32 external_surface_count;
+	__u32 external_pad;
 };
 
 /**
@@ -549,6 +594,23 @@ struct drm_ane_h16_exec_timeline {
 	__u8 reserved[7];
 };
 
+/**
+ * struct drm_ane_h16_surface_create - DRM_IOCTL_ANE_H16_SURFACE_CREATE argument
+ *	(ABI version 3; gated by %DRM_ANE_CAP_H16_EXTERNAL_SURFACES)
+ * @size: In/Out. Requested surface size in bytes (> 0, rounded up to 16 KiB,
+ *	bounded by the driver's maximum surface size). On return, set to the
+ *	actual 16 KiB-aligned allocated size in bytes.
+ * @flags: In. %DRM_CLOEXEC and/or %DRM_RDWR. %DRM_RDWR grants both device
+ *	write permission in the engine DART (required to bind the surface as a
+ *	program output) and O_RDWR dma-buf file access.
+ * @fd: Out. Session-scoped DART-mapped dma-buf file descriptor.
+ */
+struct drm_ane_h16_surface_create {
+	__u64 size;
+	__u32 flags;
+	__s32 fd;
+};
+
 #define DRM_IOCTL_ANE_GET_CAPS \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_GET_CAPS, struct drm_ane_get_caps)
 #define DRM_IOCTL_ANE_BO_INIT \
@@ -576,6 +638,9 @@ struct drm_ane_h16_exec_timeline {
 #define DRM_IOCTL_ANE_H16_EXEC_TIMELINE \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_ANE_H16_EXEC_TIMELINE, \
 		struct drm_ane_h16_exec_timeline)
+#define DRM_IOCTL_ANE_H16_SURFACE_CREATE \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_H16_SURFACE_CREATE, \
+		 struct drm_ane_h16_surface_create)
 
 #if defined(__cplusplus)
 }

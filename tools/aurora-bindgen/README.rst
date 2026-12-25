@@ -22,7 +22,8 @@ Prepare the default generator once before configuring or building the kernel::
     make LLVM=1 ...
 
 Python 3.12 or newer, Cargo/Rust, Clang/libclang and patch are required. Cargo's
-locked dependency graph is used, with at most two build jobs. The script builds
+locked dependency graph is used, defaulting to the available CPU count (override
+with ``--jobs``). The script builds
 in ``tools/aurora-bindgen/build/`` and publishes ``build/bin/bindgen`` only after
 its compile-only checks pass. The top-level Makefile selects that entry point
 automatically for both in-tree and ``O=`` builds. No make variable or environment

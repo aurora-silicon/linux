@@ -10,7 +10,7 @@ from common import (block, source_defines, atc_mux_without_pm, atc_set_mode_prot
 def parking(root):
 
     atc = (root / 'drivers/phy/apple/atc.c').read_text()
-    dp = (root / 'drivers/phy/apple/atc-j700-dp.h').read_text()
+    dp = (root / 'drivers/phy/apple/atc-t8140-dp.h').read_text()
 
 
     def function(source, name):
@@ -146,7 +146,7 @@ static void clear32(void *p, u32 v) { mask32(p, v, 0); }
 #define readl_poll_timeout readl_poll_timeout_atomic
 /* Observation is read-only and separately tested; retain production caller control flow. */
 static void atcphy_usb2_power_on(struct apple_atcphy *p) { (void)p; usb2_on++; }
-static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p) { (void)p; }
+static void __attribute__((unused)) atcphy_cio_usb2_unplugged(struct apple_atcphy *p) { (void)p; }
 /* Calibration writes are leaves; the profile test checks their dispatch. */
 static unsigned int dp_bank_writes __attribute__((unused));
 static void apple_tunable_apply(void *base, void *tunable)
@@ -1977,7 +1977,7 @@ static void record_debug(const char *format, ...)
 def pipe(root):
 
     source = (root / 'drivers/phy/apple/atc.c').read_text()
-    dp = (root / 'drivers/phy/apple/atc-j700-dp.h').read_text()
+    dp = (root / 'drivers/phy/apple/atc-t8140-dp.h').read_text()
 
 
     def block(marker):
@@ -2402,7 +2402,7 @@ int main(int argc, char **argv)
 def unwind(root):
 
     atc = (root / 'drivers/phy/apple/atc.c').read_text()
-    dp = (root / 'drivers/phy/apple/atc-j700-dp.h').read_text()
+    dp = (root / 'drivers/phy/apple/atc-t8140-dp.h').read_text()
 
 
     def function(source, name):
@@ -2497,7 +2497,7 @@ static void clear32(void *p, u32 v) { mask32(p, v, 0); }
        polls == fail_poll || !(condition) ? -ETIMEDOUT : 0; })
 #define readl_poll_timeout readl_poll_timeout_atomic
 static void atcphy_usb2_power_on(struct apple_atcphy *p) { (void)p; usb2_on++; }
-static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p) { (void)p; }
+static void __attribute__((unused)) atcphy_cio_usb2_unplugged(struct apple_atcphy *p) { (void)p; }
 /* These ownership fixtures have no T8142 DP calibration banks. */
 static void apple_tunable_apply(void *base, void *tunable)
 { (void)base; (void)tunable; assert(!"unexpected banked DP calibration"); }

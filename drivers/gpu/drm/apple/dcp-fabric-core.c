@@ -120,6 +120,7 @@ bool dcp_fabric_available(const struct dcp_fabric_pipeline *pipeline,
 			  const struct dcp_fabric_policy *policy)
 {
 	return !pipeline->owned && !pipeline->fixed_busy &&
+		(!pipeline->lent || policy->recall) &&
 		(policy->dual_stream || pipeline->presence == DCP_FABRIC_ABSENT);
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_available);
@@ -137,7 +138,9 @@ unsigned int dcp_fabric_score(const struct dcp_fabric_pipeline *pipeline,
 	 */
 	return pipeline->crtc_index +
 	       (!policy->dual_stream && !policy->follow && !policy->hybrid_first &&
-		pipeline->has_fixed ? 100 : 0);
+		pipeline->has_fixed ? 100 : 0) +
+	       /* Asking for this one back costs a display its fast mode. */
+	       (pipeline->lent_active ? 200 : 0);
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_score);
 
@@ -425,6 +428,28 @@ static bool dcp_fabric_tunnel_keeps_direct(const struct dcp_fabric_port *port)
 	return tunnel_only && owned;
 }
 
+/*
+ * Where routes follow their CRTC, a dock's first stream ranks pipelines by
+ * CRTC, as a compositor pairs it, while its second stream keeps another.
+ */
+static bool dcp_fabric_first_spares(const struct dcp_fabric_port *port,
+				    const struct dcp_fabric_pipeline *pipeline,
+				    const struct dcp_fabric_policy *policy)
+{
+	const struct dcp_fabric_route *route;
+
+	if (!policy->follow)
+		return false;
+	if (port->owner[1])
+		return true;
+	for (route = port->routes; route; route = route->next)
+		if (route->pipeline != pipeline && route->pipeline->bound &&
+		    (port->candidate_crtcs[1] & BIT(route->pipeline->crtc_index)) &&
+		    dcp_fabric_available(route->pipeline, policy))
+			return true;
+	return false;
+}
+
 struct dcp_fabric_route *
 dcp_fabric_tunnel_candidate(const struct dcp_fabric_port *port,
 			    const struct dcp_fabric_policy *policy,
@@ -470,6 +495,7 @@ dcp_fabric_tunnel_candidate(const struct dcp_fabric_port *port,
 		score = dcp_fabric_score(pipeline, policy);
 		if (policy->dual_stream && !dcp_fabric_dpin_slot(dpin) &&
 		    !pipeline->has_fixed &&
+		    !dcp_fabric_first_spares(port, pipeline, policy) &&
 		    score < UINT_MAX - 100)
 			score += 100;
 		/* A second stream before its first: the first's pipeline last. */

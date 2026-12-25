@@ -117,7 +117,7 @@ config STARFIVE_STARLINK_PMU
 
 config ANDES_CUSTOM_PMU
 	bool "Andes custom PMU support"
-	depends on ARCH_RENESAS && RISCV_ALTERNATIVE && RISCV_PMU_SBI
+	depends on ARCH_RENESAS && RISCV_PMU_SBI
 	default y
 	help
 	  The Andes cores implement the PMU overflow extension very
@@ -275,6 +275,31 @@ config APPLE_M1_CPU_PMU_KUNIT_TEST
 	  filter bits, the PMUv3 event map used by KVM and the sysfs event
 	  strings. No counter is programmed and no PMU is registered, so
 	  the tests need no Apple hardware.
+
+config APPLE_MCC_PMU
+	tristate "Apple memory controller DRAM traffic PMU"
+	depends on OF && (ARCH_APPLE || (COMPILE_TEST && 64BIT))
+	default ARCH_APPLE
+	help
+	  Count the bytes read from and written to DRAM on Apple SoCs with
+	  the counters of the memory controller, as a system PMU named
+	  apple_mcc. The counts are estimates scaled up from one DRAM
+	  channel, or from one controller plane per die.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called apple_mcc_pmu.
+
+config APPLE_MCC_PMU_KUNIT_TEST
+	bool "KUnit tests for the Apple memory controller PMU" if !KUNIT_ALL_TESTS
+	depends on APPLE_MCC_PMU && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests for the Apple memory controller PMU: how it claims,
+	  checks and releases the DRAM counters, what it does when something
+	  else has them, how counts become bytes, sleep, and the perf event
+	  callbacks. The tests use a buffer in place of the registers and
+	  register no PMU, so with the driver built in they need no Apple
+	  hardware.
 
 config ALIBABA_UNCORE_DRW_PMU
 	tristate "Alibaba T-Head Yitian 710 DDR Sub-system Driveway PMU driver"

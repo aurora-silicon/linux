@@ -16,7 +16,9 @@
 #define pr_fmt(fmt) "capture_privacy: " fmt
 
 #include <linux/capture_privacy.h>
+#include <linux/compat.h>
 #include <linux/device.h>
+#include <linux/fs.h>
 #include <linux/fwnode.h>
 #include <linux/property.h>
 #include <linux/init.h>
@@ -25,12 +27,15 @@
 #include <linux/kref.h>
 #include <linux/kstrtox.h>
 #include <linux/list.h>
+#include <linux/miscdevice.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
+#include <linux/overflow.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
+#include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -38,16 +43,23 @@
 #include <video/nomodeset.h>
 
 #include "capture_privacy_sm.h"
+#include "capture_privacy_theme.h"
 
 static_assert((int)CP_STYLE_AUTO == (int)CAPTURE_PRIVACY_STYLE_AUTO);
 static_assert((int)CP_STYLE_OUTLINE == (int)CAPTURE_PRIVACY_STYLE_OUTLINE);
 static_assert((int)CP_STYLE_DOT == (int)CAPTURE_PRIVACY_STYLE_DOT);
+static_assert(CAPTURE_PRIVACY_THEME_STYLE_AUTO - 1 == CAPTURE_PRIVACY_STYLE_AUTO);
+static_assert(CAPTURE_PRIVACY_THEME_STYLE_OUTLINE - 1 == CAPTURE_PRIVACY_STYLE_OUTLINE);
+static_assert(CAPTURE_PRIVACY_THEME_STYLE_DOT - 1 == CAPTURE_PRIVACY_STYLE_DOT);
 static_assert((int)CP_COVER_NONE == (int)CAPTURE_PRIVACY_COVER_NONE);
 static_assert((int)CP_COVER_KERNEL == (int)CAPTURE_PRIVACY_COVER_KERNEL);
 static_assert((int)CP_COVER_DESKTOP == (int)CAPTURE_PRIVACY_COVER_DESKTOP);
 
 static DEFINE_MUTEX(cp_lock);
+static DEFINE_SPINLOCK(cp_theme_lock);
 static LIST_HEAD(cp_panels);
+static struct capture_privacy_theme *cp_theme;
+static u64 cp_theme_seq;
 
 static int cp_mode = CONFIG_CAPTURE_PRIVACY_DEFAULT_MODE;
 static int cp_style = IS_ENABLED(CONFIG_CAPTURE_PRIVACY_STYLE_DOT) ? CP_STYLE_DOT :
@@ -78,6 +90,7 @@ struct cp_panel {
 	spinlock_t lock;
 	wait_queue_head_t wq;
 	struct cp_sm sm;
+	/* Updated under ctl + lock (WRITE_ONCE); read under ctl, lock, or READ_ONCE. */
 	struct capture_privacy_provider *provider;
 	struct list_head handles;
 	/* Provider events, under lock; handled by event under ctl. */
@@ -109,13 +122,85 @@ static enum cp_mode cp_mode_now(void)
 	return READ_ONCE(cp_mode);
 }
 
-static struct capture_privacy_look cp_look_now(void)
+static void cp_sprite_release(struct kref *ref)
 {
-	return (struct capture_privacy_look){
-		.style = READ_ONCE(cp_style),
+	struct capture_privacy_sprite *sprite =
+		container_of(ref, struct capture_privacy_sprite, ref);
+
+	kvfree(sprite);
+}
+
+static struct capture_privacy_sprite *
+cp_sprite_get(struct capture_privacy_sprite *sprite)
+{
+	if (sprite)
+		kref_get(&sprite->ref);
+	return sprite;
+}
+
+static void cp_sprite_put(struct capture_privacy_sprite *sprite)
+{
+	if (sprite)
+		kref_put(&sprite->ref, cp_sprite_release);
+}
+
+static void cp_theme_release(struct kref *ref)
+{
+	struct capture_privacy_theme *theme =
+		container_of(ref, struct capture_privacy_theme, ref);
+	unsigned int i;
+
+	for (i = 0; i < CAPTURE_PRIVACY_SLOT_MAX; i++)
+		cp_sprite_put(theme->sprites[i]);
+	kfree(theme);
+}
+
+struct capture_privacy_theme *
+capture_privacy_theme_get(struct capture_privacy_theme *theme)
+{
+	if (theme)
+		kref_get(&theme->ref);
+	return theme;
+}
+EXPORT_SYMBOL_GPL(capture_privacy_theme_get);
+
+void capture_privacy_theme_put(struct capture_privacy_theme *theme)
+{
+	if (theme)
+		kref_put(&theme->ref, cp_theme_release);
+}
+EXPORT_SYMBOL_GPL(capture_privacy_theme_put);
+
+static enum capture_privacy_style
+cp_effective_style(const struct capture_privacy_theme *theme,
+		   enum capture_privacy_style base_style)
+{
+	if (theme && theme->style != CAPTURE_PRIVACY_THEME_STYLE_KEEP)
+		return (enum capture_privacy_style)(theme->style - 1);
+	return base_style;
+}
+
+static void cp_look_get(struct capture_privacy_look *look)
+{
+	struct capture_privacy_theme *theme;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cp_theme_lock, flags);
+	theme = capture_privacy_theme_get(cp_theme);
+	spin_unlock_irqrestore(&cp_theme_lock, flags);
+
+	*look = (struct capture_privacy_look){
+		.style = cp_effective_style(theme, READ_ONCE(cp_style)),
 		.dx_pt = READ_ONCE(cp_dx_pt),
 		.dy_pt = READ_ONCE(cp_dy_pt),
+		.theme = theme,
 	};
+}
+
+static void cp_look_put(struct capture_privacy_look *look)
+{
+	capture_privacy_theme_put(look->theme);
+	look->theme = NULL;
 }
 
 /* Panel-off policy revoke: only meaningful while the kernel gates capture. */
@@ -249,8 +334,9 @@ static int cp_show(struct cp_panel *panel, u64 *genp)
 	/* The mode is never lowered at runtime: in mode off nothing was ever shown. */
 	if (cp_mode_now() == CP_MODE_OFF)
 		return 0;
-	look = cp_look_now();
+	cp_look_get(&look);
 	ret = p->ops->show(p, mask, gen, &look);
+	cp_look_put(&look);
 	if (ret == -ENODEV) {
 		spin_lock_irqsave(&panel->lock, flags);
 		if (panel->sm.gen == gen)
@@ -438,11 +524,12 @@ static void cp_event(struct work_struct *work)
 			spin_lock_irqsave(&panel->lock, flags);
 		}
 	}
-	if (raise != panel->raise_done) {
+	/* Defer a mode raise until any in-flight admission settles in cp_finish(). */
+	if (raise != panel->raise_done && !panel->sm.pending) {
 		panel->raise_done = raise;
 		raised = true;
 		/* Only captures admitted while the mode was off need a confirmation now. */
-		if (panel->sm.uncovered && cp_sm_want(&panel->sm) == panel->sm.active)
+		if (panel->sm.uncovered)
 			rearm |= cp_sm_mode_raised(&panel->sm);
 	}
 	if (ready != panel->ready_done && lit) {
@@ -543,10 +630,10 @@ int capture_privacy_provider_register(struct capture_privacy_provider *p)
 		kref_put(&panel->ref, cp_panel_release);
 		return -EBUSY;
 	}
-	panel->provider = p;
 	/* Dark until the provider says its panel is lit. */
 	spin_lock_irqsave(&panel->lock, flags);
-	panel->lit = false;
+	WRITE_ONCE(panel->provider, p);
+	WRITE_ONCE(panel->lit, false);
 	spin_unlock_irqrestore(&panel->lock, flags);
 	spin_lock_irqsave(&cp_prov_lock, flags);
 	p->priv = panel;
@@ -575,12 +662,14 @@ void capture_privacy_provider_unregister(struct capture_privacy_provider *p)
 		return;
 	scoped_guard(mutex, &panel->ctl) {
 		spin_lock_irqsave(&panel->lock, flags);
-		panel->lit = false;
+		WRITE_ONCE(panel->lit, false);
 		revoked = cp_sm_lost(&panel->sm, cp_revoke_blank());
 		spin_unlock_irqrestore(&panel->lock, flags);
 		cp_revoke(panel, revoked);
 		cp_dark(panel, true);
-		panel->provider = NULL;
+		spin_lock_irqsave(&panel->lock, flags);
+		WRITE_ONCE(panel->provider, NULL);
+		spin_unlock_irqrestore(&panel->lock, flags);
 		panel->rearming = false;
 		/* Admissions waiting on this provider give up now. */
 		wake_up_all(&panel->wq);
@@ -629,7 +718,7 @@ void capture_privacy_output_lost(struct capture_privacy_provider *p)
 	panel = p->priv;
 	if (panel) {
 		spin_lock(&panel->lock);
-		panel->lit = false;
+		WRITE_ONCE(panel->lit, false);
 		panel->lost_seq++;
 		spin_unlock(&panel->lock);
 		wake_up_all(&panel->wq);
@@ -677,7 +766,7 @@ void capture_privacy_output_ready(struct capture_privacy_provider *p)
 	panel = p->priv;
 	if (panel) {
 		spin_lock(&panel->lock);
-		panel->lit = true;
+		WRITE_ONCE(panel->lit, true);
 		panel->ready_seq++;
 		spin_unlock(&panel->lock);
 		cp_queue_event(panel);
@@ -693,7 +782,7 @@ static bool cp_admission_settled(struct cp_panel *panel)
 
 	spin_lock_irqsave(&panel->lock, flags);
 	done = cp_sm_confirmed(&panel->sm) || panel->sm.state == CP_SM_LOST ||
-	       panel->sm.state == CP_SM_OFF || !panel->provider;
+	       panel->sm.state == CP_SM_OFF || !READ_ONCE(panel->provider);
 	spin_unlock_irqrestore(&panel->lock, flags);
 	return done;
 }
@@ -703,19 +792,24 @@ static int cp_finish(struct cp_panel *panel, struct capture_privacy_handle *h, b
 		     enum capture_privacy_cover cover, int err)
 {
 	unsigned long flags;
-	bool admitted;
+	bool admitted, raise_pending;
 
 	spin_lock_irqsave(&panel->lock, flags);
 	admitted = cp_sm_finish(&panel->sm, ok, (enum cp_cover)cover);
+	raise_pending = panel->raise_done != panel->raise_seq;
 	spin_unlock_irqrestore(&panel->lock, flags);
 	if (admitted) {
 		h->cover = cover;
 		list_add_tail(&h->node, &panel->handles);
+		if (raise_pending)
+			cp_queue_event(panel);
 		return 0;
 	}
 	/* Back to what the running captures need (or nothing). */
 	if (panel->provider)
 		cp_show(panel, NULL);
+	if (raise_pending)
+		cp_queue_event(panel);
 	return err ?: -ETIMEDOUT;
 }
 
@@ -985,8 +1079,9 @@ static int cp_restyle(struct cp_panel *panel)
 	spin_unlock_irqrestore(&panel->lock, flags);
 	if (!mask)
 		return 0;
-	look = cp_look_now();
+	cp_look_get(&look);
 	ret = p->ops->show(p, mask, gen, &look);
+	cp_look_put(&look);
 	/* A panel that went dark meanwhile: the lost event handles it. */
 	if (ret == -ENODEV)
 		return 0;
@@ -1195,6 +1290,341 @@ static const struct kernel_param_ops cp_uncovered_ops = {
 };
 module_param_cb(uncovered, &cp_uncovered_ops, NULL, 0444);
 MODULE_PARM_DESC(uncovered, "frames a lit display presented without a needed indicator");
+
+/* ---- v3 validated theming & custom sprite UAPI (/dev/capture-privacy) ---- */
+
+static bool cp_theme_is_default(const struct capture_privacy_theme *t)
+{
+	unsigned int i;
+
+	if (!t)
+		return true;
+	if (t->style != CAPTURE_PRIVACY_THEME_STYLE_KEEP ||
+	    t->placement != CAPTURE_PRIVACY_PLACE_DEFAULT ||
+	    t->pos_x || t->pos_y || t->dot_size_pt ||
+	    t->camera_rgb || t->mic_rgb || t->mic_raw_rgb)
+		return false;
+	for (i = 0; i < CAPTURE_PRIVACY_SLOT_MAX; i++)
+		if (t->sprites[i])
+			return false;
+	return true;
+}
+
+static struct capture_privacy_theme *
+cp_theme_clone_locked(const struct capture_privacy_theme *cur)
+{
+	struct capture_privacy_theme *next;
+	unsigned int i;
+
+	lockdep_assert_held(&cp_lock);
+	next = kzalloc_obj(*next);
+	if (!next)
+		return NULL;
+	kref_init(&next->ref);
+	if (cur) {
+		next->style = cur->style;
+		next->placement = cur->placement;
+		next->pos_x = cur->pos_x;
+		next->pos_y = cur->pos_y;
+		next->dot_size_pt = cur->dot_size_pt;
+		next->camera_rgb = cur->camera_rgb;
+		next->mic_rgb = cur->mic_rgb;
+		next->mic_raw_rgb = cur->mic_raw_rgb;
+		for (i = 0; i < CAPTURE_PRIVACY_SLOT_MAX; i++)
+			next->sprites[i] = cp_sprite_get(cur->sprites[i]);
+	}
+	return next;
+}
+
+/*
+ * cp_lock held. Validate @next against every registered provider before
+ * committing it atomically, then restyle every active panel in place.
+ * Takes ownership of @next on success; caller drops @next on error.
+ */
+static int cp_theme_commit_locked(struct capture_privacy_theme *next)
+{
+	struct capture_privacy_theme *old;
+	struct capture_privacy_look candidate;
+	struct cp_panel *panel;
+	unsigned long flags;
+	int ret;
+
+	lockdep_assert_held(&cp_lock);
+	if (next && cp_theme_is_default(next)) {
+		capture_privacy_theme_put(next);
+		next = NULL;
+	}
+
+	if (next) {
+		candidate = (struct capture_privacy_look){
+			.style = cp_effective_style(next, READ_ONCE(cp_style)),
+			.dx_pt = READ_ONCE(cp_dx_pt),
+			.dy_pt = READ_ONCE(cp_dy_pt),
+			.theme = next,
+		};
+		list_for_each_entry(panel, &cp_panels, node) {
+			guard(mutex)(&panel->ctl);
+			if (!panel->provider || !panel->provider->ops->validate_look)
+				continue;
+			ret = panel->provider->ops->validate_look(panel->provider,
+								  &candidate);
+			if (ret)
+				return ret;
+		}
+		next->seq = ++cp_theme_seq;
+	}
+
+	spin_lock_irqsave(&cp_theme_lock, flags);
+	old = cp_theme;
+	cp_theme = next;
+	spin_unlock_irqrestore(&cp_theme_lock, flags);
+
+	list_for_each_entry(panel, &cp_panels, node)
+		cp_restyle(panel);
+	capture_privacy_theme_put(old);
+	return 0;
+}
+
+static int cp_apply_theme_cfg(const struct capture_privacy_theme_cfg *cfg)
+{
+	struct capture_privacy_theme *next;
+	int ret;
+
+	ret = cp_theme_cfg_validate(cfg);
+	if (ret)
+		return ret;
+	guard(mutex)(&cp_lock);
+	next = cp_theme_clone_locked(cp_theme);
+	if (!next)
+		return -ENOMEM;
+	next->style = cfg->style;
+	next->placement = cfg->placement;
+	next->pos_x = cfg->pos_x;
+	next->pos_y = cfg->pos_y;
+	next->dot_size_pt = cfg->dot_size_pt;
+	next->camera_rgb = cfg->camera_rgb;
+	next->mic_rgb = cfg->mic_rgb;
+	next->mic_raw_rgb = cfg->mic_raw_rgb;
+	ret = cp_theme_commit_locked(next);
+	if (ret)
+		capture_privacy_theme_put(next);
+	return ret;
+}
+
+static int cp_commit_sprite(u32 slot, struct capture_privacy_sprite *sprite)
+{
+	struct capture_privacy_theme *next;
+	int ret;
+
+	if (slot >= CAPTURE_PRIVACY_SLOT_MAX) {
+		cp_sprite_put(sprite);
+		return -EINVAL;
+	}
+	guard(mutex)(&cp_lock);
+	next = cp_theme_clone_locked(cp_theme);
+	if (!next) {
+		cp_sprite_put(sprite);
+		return -ENOMEM;
+	}
+	cp_sprite_put(next->sprites[slot]);
+	next->sprites[slot] = sprite;
+	ret = cp_theme_commit_locked(next);
+	if (ret)
+		capture_privacy_theme_put(next);
+	return ret;
+}
+
+static int cp_reset_theme(void)
+{
+	guard(mutex)(&cp_lock);
+	return cp_theme_commit_locked(NULL);
+}
+
+static void cp_fill_caps(struct capture_privacy_caps *caps)
+{
+	struct cp_panel *panel;
+	u32 width = 0, height = 0, scale = 0;
+
+	*caps = (struct capture_privacy_caps){
+		.version = CAPTURE_PRIVACY_UAPI_VERSION,
+		.min_dot_pt = CAPTURE_PRIVACY_MIN_DOT_PT,
+		.max_dot_pt = CAPTURE_PRIVACY_MAX_DOT_PT,
+		.min_sprite_dim = CAPTURE_PRIVACY_MIN_SPRITE_DIM,
+		.max_sprite_width = CAPTURE_PRIVACY_MAX_SPRITE_WIDTH,
+		.max_sprite_height = CAPTURE_PRIVACY_MAX_SPRITE_HEIGHT,
+		.max_sprite_pixels = CAPTURE_PRIVACY_MAX_SPRITE_PIXELS,
+		.min_alpha = CAPTURE_PRIVACY_MIN_ALPHA,
+		.min_solid_pixels = CAPTURE_PRIVACY_MIN_SOLID_PIXELS,
+		.min_coverage_pct = CAPTURE_PRIVACY_MIN_COVERAGE_PCT,
+		.min_luma = CAPTURE_PRIVACY_MIN_LUMA,
+		.max_luma = CAPTURE_PRIVACY_MAX_LUMA,
+		.min_chroma = CAPTURE_PRIVACY_MIN_CHROMA,
+	};
+
+	guard(mutex)(&cp_lock);
+	list_for_each_entry(panel, &cp_panels, node) {
+		guard(mutex)(&panel->ctl);
+		if (!panel->provider || !panel->provider->ops->get_geometry)
+			continue;
+		panel->provider->ops->get_geometry(panel->provider, &width, &height, &scale);
+		if (width && height) {
+			caps->panel_width = width;
+			caps->panel_height = height;
+			caps->panel_scale = scale;
+			break;
+		}
+	}
+}
+
+static void cp_fill_theme_cfg(struct capture_privacy_theme_cfg *cfg)
+{
+	struct capture_privacy_theme *t;
+	unsigned long flags;
+	unsigned int i;
+
+	*cfg = (struct capture_privacy_theme_cfg){
+		.version = CAPTURE_PRIVACY_UAPI_VERSION,
+	};
+
+	spin_lock_irqsave(&cp_theme_lock, flags);
+	t = cp_theme;
+	if (t) {
+		cfg->style = t->style;
+		cfg->placement = t->placement;
+		cfg->pos_x = t->pos_x;
+		cfg->pos_y = t->pos_y;
+		cfg->dot_size_pt = t->dot_size_pt;
+		cfg->camera_rgb = t->camera_rgb;
+		cfg->mic_rgb = t->mic_rgb;
+		cfg->mic_raw_rgb = t->mic_raw_rgb;
+		for (i = 0; i < CAPTURE_PRIVACY_SLOT_MAX; i++)
+			if (t->sprites[i])
+				cfg->sprite_mask |= BIT(i);
+	}
+	spin_unlock_irqrestore(&cp_theme_lock, flags);
+}
+
+static int cp_ioctl_set_sprite(struct capture_privacy_sprite_upload __user *argp)
+{
+	struct capture_privacy_sprite_upload u;
+	struct capture_privacy_sprite *sprite;
+	struct cp_sprite_metrics metrics;
+	const char __user *src;
+	u32 stride, pixel_count, row_bytes, y;
+	int ret;
+
+	if (copy_from_user(&u, argp, sizeof(u)))
+		return -EFAULT;
+	ret = cp_sprite_upload_header_valid(&u);
+	if (ret)
+		return ret;
+	if (cp_sprite_upload_is_clear(&u))
+		return cp_commit_sprite(u.slot, NULL);
+
+	row_bytes = u.width * sizeof(u32);
+	stride = u.stride ?: row_bytes;
+	pixel_count = u.width * u.height;
+	sprite = kvzalloc(struct_size(sprite, pixels, pixel_count), GFP_KERNEL);
+	if (!sprite)
+		return -ENOMEM;
+	sprite->pixel_count = pixel_count;
+
+	src = u64_to_user_ptr(u.pixels);
+	if (stride == row_bytes) {
+		if (copy_from_user(sprite->pixels, src, (size_t)pixel_count * sizeof(u32))) {
+			kvfree(sprite);
+			return -EFAULT;
+		}
+	} else {
+		for (y = 0; y < u.height; y++) {
+			if (copy_from_user(&sprite->pixels[(size_t)y * u.width],
+					   src + (size_t)y * stride, row_bytes)) {
+				kvfree(sprite);
+				return -EFAULT;
+			}
+		}
+	}
+
+	ret = cp_sprite_validate(u.width, u.height, sprite->pixels, &metrics);
+	if (ret) {
+		kvfree(sprite);
+		return ret;
+	}
+
+	kref_init(&sprite->ref);
+	sprite->width = (u16)u.width;
+	sprite->height = (u16)u.height;
+	sprite->vis_x = metrics.vis_x;
+	sprite->vis_y = metrics.vis_y;
+	sprite->vis_w = metrics.vis_w;
+	sprite->vis_h = metrics.vis_h;
+	sprite->solid_pixels = metrics.solid_pixels;
+	sprite->has_internal_contrast = metrics.has_internal_contrast;
+	sprite->has_chromatic_vis = metrics.has_chromatic_vis;
+	return cp_commit_sprite(u.slot, sprite);
+}
+
+static long cp_dev_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	void __user *argp = (void __user *)arg;
+
+	switch (cmd) {
+	case CAPTURE_PRIVACY_IOC_GET_CAPS: {
+		struct capture_privacy_caps caps;
+
+		cp_fill_caps(&caps);
+		return copy_to_user(argp, &caps, sizeof(caps)) ? -EFAULT : 0;
+	}
+	case CAPTURE_PRIVACY_IOC_GET_THEME: {
+		struct capture_privacy_theme_cfg cfg;
+
+		cp_fill_theme_cfg(&cfg);
+		return copy_to_user(argp, &cfg, sizeof(cfg)) ? -EFAULT : 0;
+	}
+	case CAPTURE_PRIVACY_IOC_SET_THEME: {
+		struct capture_privacy_theme_cfg cfg;
+
+		if (!(file->f_mode & FMODE_WRITE))
+			return -EPERM;
+		if (copy_from_user(&cfg, argp, sizeof(cfg)))
+			return -EFAULT;
+		return cp_apply_theme_cfg(&cfg);
+	}
+	case CAPTURE_PRIVACY_IOC_SET_SPRITE:
+		if (!(file->f_mode & FMODE_WRITE))
+			return -EPERM;
+		return cp_ioctl_set_sprite(argp);
+	case CAPTURE_PRIVACY_IOC_RESET_THEME:
+		if (!(file->f_mode & FMODE_WRITE))
+			return -EPERM;
+		return cp_reset_theme();
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations cp_dev_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = cp_dev_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static struct miscdevice cp_miscdev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "capture-privacy",
+	.fops = &cp_dev_fops,
+	.mode = 0644,
+};
+
+static int __init capture_privacy_dev_init(void)
+{
+	int ret = misc_register(&cp_miscdev);
+
+	if (ret)
+		pr_warn("failed to register /dev/capture-privacy: %d\n", ret);
+	return ret;
+}
+device_initcall(capture_privacy_dev_init);
 
 /* Deprecated alias for one release: the lab bypass of the first indicator series. */
 static int __init cp_legacy_bypass_setup(char *arg)

@@ -11,6 +11,7 @@
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 #include "centauri.h"
+#include "centauri_ftab.h"
 
 struct cen_buffer {
 	struct list_head list;
@@ -73,33 +74,6 @@ static struct cen_buffer *buffer_alloc(struct centauri *c, unsigned int function
 	return buffer;
 }
 
-static int ftab_entry(const void *image, size_t size, const char tag[4],
-		     u32 *offset, u32 *length, bool sparse)
-{
-	u32 count, i, off, len;
-	const u8 *table = image;
-
-	if (size < 0x30 || memcmp(table + 0x24, "ftab", 4))
-		return -EINVAL;
-	count = get_unaligned_le32(table + 0x28);
-	if (!count || count > 256 || 0x30 + count * 16 > size)
-		return -EINVAL;
-	for (i = 0; i < count; i++) {
-		const u8 *entry = table + 0x30 + 16 * i;
-
-		if (memcmp(entry, tag, 4))
-			continue;
-		off = get_unaligned_le32(entry + 4);
-		len = get_unaligned_le32(entry + 8);
-		if (off < 0x30 + count * 16 || !len || (u64)off + len > (sparse ? SZ_64M : size))
-			return -EINVAL;
-		*offset = off;
-		*length = len;
-		return 0;
-	}
-	return -ENOENT;
-}
-
 /* The native secondary FTAB reserves a bounded "cras" region. Capture it
  * after a firmware abort; these private diagnostics may contain device data.
  */
@@ -117,7 +91,7 @@ static ssize_t firmware_crash_read(struct file *file, char __user *buffer,
 		goto unlock;
 	}
 	secondary = c->ipc->secondary;
-	ret = ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false);
+	ret = centauri_ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false);
 	if (ret)
 		goto unlock;
 	dma_rmb();
@@ -165,7 +139,7 @@ void centauri_save_crash(struct centauri *c)
 		return;
 	secondary = c->ipc->secondary;
 	if (secondary &&
-	    !ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false) &&
+	    !centauri_ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false) &&
 	    centauri_keep(&c->crash_saved, &c->crash_saved_len, secondary->cpu + offset, length))
 		dev_info(&c->pdev->dev, "recovery: kept the firmware crash region (%u bytes%s)\n",
 			 length, memchr_inv(c->crash_saved, 0, length) ? "" : ", all zero");
@@ -227,7 +201,7 @@ static int secondary_init(struct centauri *c)
 	const u8 *seed;
 	int ret;
 
-	ret = ftab_entry(c->firmware, c->firmware_size, "2ftb", &offset, &length, false);
+	ret = centauri_ftab_entry(c->firmware, c->firmware_size, "2ftb", &offset, &length, false);
 	if (ret)
 		return ret;
 	seed = c->firmware + offset;
@@ -428,7 +402,7 @@ static int memswap_handoff(struct centauri *c, unsigned int function, const char
 	u32 offset, size;
 	int ret;
 
-	ret = ftab_entry(secondary->cpu, secondary->size, tag, &offset, &size, false);
+	ret = centauri_ftab_entry(secondary->cpu, secondary->size, tag, &offset, &size, false);
 	if (ret)
 		return ret;
 	working = buffer_alloc(c, function, size);
@@ -643,7 +617,7 @@ int centauri_start_ipc(struct centauri *c)
 		ret = ret ?: -EIO;
 		goto failed;
 	}
-	ipc->window = buffer_alloc(c, 1, SZ_16M);
+	ipc->window = buffer_alloc(c, 1, CEN_ALPHA_WINDOW_SIZE);
 	if (!ipc->window) {
 		ret = -ENOMEM;
 		goto failed;
@@ -655,7 +629,7 @@ int centauri_start_ipc(struct centauri *c)
 		goto failed;
 	writel(lower_32_bits(ipc->window->dma), ipc->bar[1] + 0x18);
 	writel(upper_32_bits(ipc->window->dma), ipc->bar[1] + 0x1c);
-	writel(SZ_16M, ipc->bar[1] + 0x20);
+	writel(CEN_ALPHA_WINDOW_SIZE, ipc->bar[1] + 0x20);
 	ret = handshake(ipc->bar[1], &ipc->alpha, 0xc, 0x10, 0x1028);
 	if (ret)
 		goto failed;

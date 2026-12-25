@@ -2749,8 +2749,7 @@ static struct sk_buff *igc_construct_skb_zc(struct igc_ring *ring,
 	if (unlikely(!skb))
 		return NULL;
 
-	memcpy(__skb_put(skb, totalsize), xdp->data_meta,
-	       ALIGN(totalsize, sizeof(long)));
+	memcpy(__skb_put(skb, totalsize), xdp->data_meta, totalsize);
 
 	if (metasize) {
 		skb_metadata_set(skb, metasize);
@@ -7395,6 +7394,7 @@ static void igc_remove(struct pci_dev *pdev)
 {
 	struct net_device *netdev = pci_get_drvdata(pdev);
 	struct igc_adapter *adapter = netdev_priv(netdev);
+	bool disable_dev;
 
 	pm_runtime_get_noresume(&pdev->dev);
 
@@ -7427,9 +7427,11 @@ static void igc_remove(struct pci_dev *pdev)
 	pci_iounmap(pdev, adapter->io_addr);
 	pci_release_mem_regions(pdev);
 
+	disable_dev = !test_and_set_bit(__IGC_DISABLED, &adapter->state);
 	free_netdev(netdev);
 
-	pci_disable_device(pdev);
+	if (disable_dev)
+		pci_disable_device(pdev);
 }
 
 static int __igc_shutdown(struct pci_dev *pdev, bool *enable_wake,
@@ -7496,7 +7498,8 @@ static int __igc_shutdown(struct pci_dev *pdev, bool *enable_wake,
 	 */
 	igc_release_hw_control(adapter);
 
-	pci_disable_device(pdev);
+	if (!test_and_set_bit(__IGC_DISABLED, &adapter->state))
+		pci_disable_device(pdev);
 
 	return 0;
 }
@@ -7554,6 +7557,9 @@ static int __igc_resume(struct device *dev, bool rpm)
 		netdev_err(netdev, "Cannot enable PCI device from suspend\n");
 		return err;
 	}
+	/* Ensure PCI enable completes before clearing the disabled flag */
+	smp_mb__before_atomic();
+	clear_bit(__IGC_DISABLED, &adapter->state);
 	pci_set_master(pdev);
 
 	pci_enable_wake(pdev, PCI_D3hot, 0);
@@ -7657,7 +7663,8 @@ static pci_ers_result_t igc_io_error_detected(struct pci_dev *pdev,
 
 	if (netif_running(netdev))
 		igc_down(adapter);
-	pci_disable_device(pdev);
+	if (!test_and_set_bit(__IGC_DISABLED, &adapter->state))
+		pci_disable_device(pdev);
 	rtnl_unlock();
 
 	/* Request a slot reset. */
@@ -7682,6 +7689,9 @@ static pci_ers_result_t igc_io_slot_reset(struct pci_dev *pdev)
 		netdev_err(netdev, "Could not re-enable PCI device after reset\n");
 		result = PCI_ERS_RESULT_DISCONNECT;
 	} else {
+		/* Ensure PCI enable completes before clearing the disabled flag */
+		smp_mb__before_atomic();
+		clear_bit(__IGC_DISABLED, &adapter->state);
 		pci_set_master(pdev);
 		pci_restore_state(pdev);
 

@@ -454,7 +454,8 @@
 		reg = <0x3 0xa5000000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 1351 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&jpeg_dart 0>;
-		power-domains = <&ps_jpg0>;
+		power-domains = <&ps_jpg0>, <&pmp_report_jpg>;
+		power-domain-names = "core", "perf";
 		status = "disabled";
 	};
 
@@ -463,7 +464,8 @@
 		reg = <0x3 0xa5060000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 1354 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&jpeg_dart 1>;
-		power-domains = <&ps_jpg1>;
+		power-domains = <&ps_jpg1>, <&pmp_report_jpg>;
+		power-domain-names = "core", "perf";
 		status = "disabled";
 	};
 
@@ -524,7 +526,8 @@
 		interrupts = <AIC_IRQ 1279 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 1273 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 1272 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_ave>;
+		power-domains = <&ps_ave>, <&pmp_report_ave>;
+		power-domain-names = "core", "perf";
 		iommus = <&ave_dart 0>, <&ave_dart 1>, <&ave_dart 2>, <&ave_dart 3>,
 			 <&ave_dart 4>, <&ave_dart 5>, <&ave_dart 6>, <&ave_dart 7>,
 			 <&ave_dart 8>, <&ave_dart 9>, <&ave_dart 10>, <&ave_dart 11>,
@@ -586,7 +589,8 @@
 		      <0x4 0x850c0000 0x0 0x4000>,
 		      <0x4 0x85070000 0x0 0x4000>;
 		reg-names = "code", "mbox", "ctrl", "wrap", "dma";
-		power-domains = <&ps_avd>;
+		power-domains = <&ps_avd>, <&pmp_report_avd>;
+		power-domain-names = "core", "perf";
 		iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
 		dma-coherent;
 		status = "disabled";
@@ -649,7 +653,8 @@
 		interrupts = <AIC_IRQ 1514 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 1551 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&apr_dart 1>;
-		power-domains = <&ps_scodec>;
+		power-domains = <&ps_scodec>, <&pmp_report_prores>;
+		power-domain-names = "core", "perf";
 		status = "disabled";
 	};
 
@@ -676,7 +681,7 @@
 	aic_timebase: aic-timebase@501180000 {
 		compatible = "apple,t8152-aic-timebase", "apple,aic-timebase";
 		reg = <0x5 0x1180000 0x0 0x1000>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	error_handler: error-handler@288d80000 {
@@ -967,6 +972,69 @@
 		             <AIC_IRQ 453 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1212 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1233 IRQ_TYPE_LEVEL_HIGH>;
+		/*
+		 * ADT /arm-io/event-log-handler event-logs: <line reg offset>.
+		 * Entry 6 in the ADT references reg 6 (0x30075e000 + 0x1000)
+		 * + 0x18000 = 0x300776000; express it within reg 5 (0x300700000
+		 * + 0xd0000) at +0x76000, matching t8112/t8132/t8140/t6030.
+		 */
+		apple,event-logs = <6 0 0x22000>,
+				   <5 1 0x3c26c>,
+				   <3 2 0x1bfd0>,
+				   <7 3 0x1c58d4>,
+				   <4 4 0x32004>,
+				   <3 5 0x3808c>,
+				   <3 5 0x76000>,
+				   <3 7 0x3fe0>,
+				   <3 8 0x3fe0>,
+				   <2 9 0x42c>,
+				   <2 10 0xcc>,
+				   <2 11 0x24>,
+				   <2 12 0x10>,
+				   <2 13 0x24>,
+				   <2 14 0xcc>,
+				   <2 15 0x24>,
+				   <2 16 0x10>,
+				   <2 17 0x24>,
+				   <2 18 0xcc>,
+				   <2 19 0x24>,
+				   <2 20 0x10>,
+				   <2 21 0x24>,
+				   <2 22 0xcc>,
+				   <2 23 0x24>,
+				   <2 24 0x10>,
+				   <2 25 0x24>,
+				   <2 26 0xcc>,
+				   <2 27 0x24>,
+				   <2 28 0x10>,
+				   <2 29 0x24>,
+				   <2 30 0xcc>,
+				   <2 31 0x24>,
+				   <2 32 0x10>,
+				   <2 33 0x24>,
+				   <2 34 0xcc>,
+				   <2 35 0x24>,
+				   <2 36 0x10>,
+				   <2 37 0xcc>,
+				   <2 38 0x24>,
+				   <2 39 0x10>,
+				   <2 40 0x24>,
+				   <2 41 0xcc>,
+				   <2 42 0x24>,
+				   <2 43 0x10>,
+				   <2 44 0xcc>,
+				   <2 45 0x24>,
+				   <2 46 0x10>,
+				   <2 47 0x24>,
+				   <2 48 0x5c>,
+				   <2 49 0x5c>,
+				   <2 50 0x5c>,
+				   <2 51 0x5c>,
+				   <2 52 0x5c>,
+				   <2 53 0x5c>,
+				   <2 54 0x5c>,
+				   <2 55 0x5c>,
+				   <0 56 0x3f04>;
 	};
 
 	esm: esm@4ca710000 {
@@ -1249,7 +1317,8 @@
 		             <AIC_IRQ 269 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 309 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 229 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_msr>, <&ps_msr_ase_core>;
+		power-domains = <&ps_msr>, <&ps_msr_ase_core>, <&pmp_report_msr>;
+		power-domain-names = "msr", "ase", "perf";
 		iommus = <&scaler0_dart 0>, <&scaler0_dart 1>;
 	};
 
@@ -1286,7 +1355,10 @@
 
 	/*
 	 * PMP report aperture (ADT /arm-io/pmp reg[4] ptd-update at 0x3003d0000,
-	 * read window at 0x3003c0000). Boards enable it where apple_pmp runs.
+	 * read window at 0x3003c0000). Shared across T8152 boards (J804, J833ct,
+	 * J873g carry byte-identical pmp reg, fast-die-ctrl-ce-map, and
+	 * soc-device tables). Media engine entries whose parent power domains
+	 * stay disabled by default are enabled by the matching board fragment.
 	 */
 	pmp_report: pmp-report@3003c0000 {
 		compatible = "apple,t8152-pmp-v2-report";
@@ -1294,7 +1366,79 @@
 		apple,pmp = <&pmp>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
+
+		/*
+		 * AVE is soc-device record 19 (0x13), DVFS ordinal 9 ->
+		 * SOC-DEV-DVFS entry 0x40 (0x37 + 9).
+		 */
+		pmp_report_ave: report@13 {
+			compatible = "apple,t8152-pmp-v2-report-entry",
+				     "apple,t8140-pmp-v2-report-entry";
+			reg = <0x13>;
+			label = "pmp-ave";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_ave>;
+			apple,dvfs = <0x40 2>;
+			status = "disabled";
+		};
+
+		/*
+		 * AVD is soc-device record 20 (0x14), DVFS ordinal 10 ->
+		 * SOC-DEV-DVFS entry 0x41 (0x37 + 10).
+		 */
+		pmp_report_avd: report@14 {
+			compatible = "apple,t8152-pmp-v2-report-entry",
+				     "apple,t8140-pmp-v2-report-entry";
+			reg = <0x14>;
+			label = "pmp-avd";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_avd>;
+			apple,dvfs = <0x41 2>;
+			status = "disabled";
+		};
+
+		/*
+		 * MSR (scaler0) is soc-device record 21 (0x15), DVFS ordinal 11
+		 * -> SOC-DEV-DVFS entry 0x42 (0x37 + 11).
+		 */
+		pmp_report_msr: report@15 {
+			compatible = "apple,t8152-pmp-v2-report-entry",
+				     "apple,t8140-pmp-v2-report-entry";
+			reg = <0x15>;
+			label = "pmp-msr";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_msr>;
+			apple,dvfs = <0x42 2>;
+		};
+
+		/*
+		 * Both JPEG engines share soc-device record 22 (0x16), DVFS
+		 * ordinal 12 -> SOC-DEV-DVFS entry 0x43 (0x37 + 12).
+		 */
+		pmp_report_jpg: report@16 {
+			compatible = "apple,t8152-pmp-v2-report-entry",
+				     "apple,t8140-pmp-v2-report-entry";
+			reg = <0x16>;
+			label = "pmp-jpg";
+			#power-domain-cells = <0>;
+			apple,dvfs = <0x43 2>;
+			status = "disabled";
+		};
+
+		/*
+		 * ProRes (SCODEC) is soc-device record 23 (0x17), DVFS ordinal
+		 * 13 -> SOC-DEV-DVFS entry 0x44 (0x37 + 13).
+		 */
+		pmp_report_prores: report@17 {
+			compatible = "apple,t8152-pmp-v2-report-entry",
+				     "apple,t8140-pmp-v2-report-entry";
+			reg = <0x17>;
+			label = "pmp-prores";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_scodec>;
+			apple,dvfs = <0x44 2>;
+			status = "disabled";
+		};
 	};
 
 	/*

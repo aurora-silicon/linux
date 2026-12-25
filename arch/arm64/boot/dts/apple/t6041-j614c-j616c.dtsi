@@ -1031,7 +1031,7 @@
 			polling-delay = <5000>;
 			critical-samples = <3>;
 			sustainable-power = <48000>;
-			thermal-sensors = <&smc_hwmon 23>;	/* Tg05 */
+			thermal-sensors = <&smc_hwmon 19>;	/* Tg05 */
 
 			trips {
 				gpu0_switch_on: trip-switch-on {
@@ -1092,7 +1092,7 @@
 			polling-delay = <5000>;
 			critical-samples = <3>;
 			sustainable-power = <48000>;
-			thermal-sensors = <&smc_hwmon 39>;	/* Tg1V */
+			thermal-sensors = <&smc_hwmon 35>;	/* Tg1V */
 
 			trips {
 				gpu1_switch_on: trip-switch-on {
@@ -1153,7 +1153,7 @@
 			polling-delay = <5000>;
 			critical-samples = <3>;
 			sustainable-power = <48000>;
-			thermal-sensors = <&smc_hwmon 46>;	/* Tg2Q */
+			thermal-sensors = <&smc_hwmon 42>;	/* Tg2Q */
 
 			trips {
 				gpu2_switch_on: trip-switch-on {
@@ -1214,7 +1214,7 @@
 			polling-delay = <5000>;
 			critical-samples = <3>;
 			sustainable-power = <48000>;
-			thermal-sensors = <&smc_hwmon 54>;	/* Tg3q */
+			thermal-sensors = <&smc_hwmon 50>;	/* Tg3q */
 
 			trips {
 				gpu3_switch_on: trip-switch-on {
@@ -1280,17 +1280,12 @@
 	timeout-sec = <140>;
 };
 
+#include "t603x-t604x-laptop-wake-reasons.dtsi"
+
 &smc {
 	apple,sleep-wake-type;
 	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
 	apple,sleep-pmvc = <0x101>;
-	/* The SMC PMU's event names (J616c ADT, smc-pmu event_name-bitN) */
-	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
-	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
-				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
-				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
-	/* Woken for one of these alone, the system sleeps again without user space */
-	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
 	status = "okay";
 };
 
@@ -1395,26 +1390,6 @@
 	temperature-Tex3 {
 		apple,key-id = "Tex3";
 		label = "CPU Tex3";
-	};
-
-	temperature-th0x {
-		apple,key-id = "TH0x";
-		label = "NAND Flash Temperature";
-	};
-
-	temperature-tb0t {
-		apple,key-id = "TB0T";
-		label = "Battery Hotspot";
-	};
-
-	temperature-tchp {
-		apple,key-id = "TCHP";
-		label = "Charge Regulator Temp";
-	};
-
-	temperature-tw0p {
-		apple,key-id = "TW0P";
-		label = "WiFi/BT Module Temp";
 	};
 
 	/*
@@ -1621,36 +1596,6 @@
 		label = "GPU Tg3q";
 		apple,no-data-below-millicelsius = <10000>;
 	};
-
-	power-pstr {
-		apple,key-id = "PSTR";
-		label = "Total System Power";
-	};
-
-	power-phpc {
-		apple,key-id = "PHPC";
-		label = "Heatpipe Power";
-	};
-
-	power-pdtr {
-		apple,key-id = "PDTR";
-		label = "AC Input Power";
-	};
-
-	voltage-vd0r {
-		apple,key-id = "VD0R";
-		label = "AC Input Voltage";
-	};
-
-	voltage-sbav {
-		apple,key-id = "SBAV";
-		label = "Battery Voltage";
-	};
-
-	current-id0r {
-		apple,key-id = "ID0R";
-		label = "AC Input Current";
-	};
 };
 
 &pinctrl {
@@ -1667,9 +1612,6 @@
 
 &pinctrl_nub {
 	status = "okay";
-	/delete-property/ interrupt-controller;
-	/delete-property/ #interrupt-cells;
-	/delete-property/ interrupts;
 };
 
 &mtp {
@@ -1689,7 +1631,6 @@
 };
 
 &mtp_hid {
-	compatible = "apple,dockchannel-hid";
 	apple,afe-reset-gpios = <&smc_gpio_low 25 GPIO_ACTIVE_LOW>;
 	apple,stm-reset-gpios = <&smc_gpio_low 26 GPIO_ACTIVE_LOW>;
 
@@ -1940,7 +1881,6 @@
 };
 
 &dcp {
-	apple,sleep-host-stop;
 	apple,fw27-vrr-live;
 	apple,display-power = <&dcp_power>;
 	apple,camera-indicator-surface = <3>;
@@ -2019,6 +1959,7 @@
 			     <71 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		apple,no-liquid-detection;
 		apple,sleep-ssps;
 	};
 
@@ -2124,7 +2065,6 @@
 		apple,afr-opp = <&gpu_afr_opp>;
 		/* Avoid a core power cycle between interactive submissions, then release. */
 		apple,idle-off-delay-ms = <16>;
-		apple,firmware-version = <26 5 2>;
 };
 
 / {
@@ -2363,9 +2303,13 @@
 	status = "okay";
 };
 
+#include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
+#include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
+	apple,thermal-pressure-key = "mTPL";
+
 	fan-f0ac {
 		apple,fan-manual-control;
 	};
@@ -2376,6 +2320,7 @@
 };
 
 #include "t604x-extdisp.dtsi"
+#include "t604x-atc3-dp.dtsi"
 
 #include "t6041-j616c-hdmi.dtsi"
 #include "t6041-j616c-usbc.dtsi"
@@ -2396,6 +2341,9 @@
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 35 % duty */
+			max-duty-cycle-bp = <3500>;
+			default-state = "keep";
 		};
 	};
 };
@@ -2539,6 +2487,16 @@
 			nvram: partition@700000 {
 				label = "nvram";
 				reg = <0x700000 0x100000>;
+			};
+
+			/*
+			 * iBoot firmware and the syscfg factory data. Listed
+			 * after nvram so the nvram MTD index stays the same.
+			 */
+			partition@0 {
+				label = "firmware";
+				reg = <0x0 0x700000>;
+				read-only;
 			};
 		};
 	};
@@ -2721,6 +2679,7 @@
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
 	apple,low-power-gpu-cap;
+	apple,power-key-id = "PHPC";
 };
 
 /*

@@ -136,7 +136,9 @@
  * cost-wise, yet way more sensitive and accurate than periodic
  * sampling of the aggregate task states would be.
  */
+#include <linux/cpu.h>
 #include <linux/sched/clock.h>
+#include <linux/sched/isolation.h>
 #include <linux/workqueue.h>
 #include <linux/psi.h>
 #include "sched.h"
@@ -706,8 +708,6 @@ static void init_rtpoll_triggers(struct psi_group *group, u64 now)
 static void psi_schedule_rtpoll_work(struct psi_group *group, unsigned long delay,
 				   bool force)
 {
-	struct task_struct *task;
-
 	/*
 	 * atomic_xchg should be called even when !force to provide a
 	 * full memory barrier (see the comment inside psi_rtpoll_work).
@@ -715,19 +715,16 @@ static void psi_schedule_rtpoll_work(struct psi_group *group, unsigned long dela
 	if (atomic_xchg(&group->rtpoll_scheduled, 1) && !force)
 		return;
 
-	rcu_read_lock();
-
-	task = rcu_dereference(group->rtpoll_task);
 	/*
-	 * kworker might be NULL in case psi_trigger_destroy races with
-	 * psi_task_change (hotpath) which can't use locks
+	 * Only test whether a worker is installed; do not dereference the task.
+	 * A racing trigger destruction may leave the timer armed.
+	 * psi_cgroup_free() shuts it down before freeing the group.
+	 * The system PSI group is static.
 	 */
-	if (likely(task))
+	if (likely(rcu_access_pointer(group->rtpoll_task)))
 		mod_timer(&group->rtpoll_timer, jiffies + delay);
 	else
 		atomic_set(&group->rtpoll_scheduled, 0);
-
-	rcu_read_unlock();
 }
 
 static void psi_rtpoll_work(struct psi_group *group)
@@ -819,7 +816,24 @@ static int psi_rtpoll_worker(void *data)
 {
 	struct psi_group *group = (struct psi_group *)data;
 
-	sched_set_fifo_low(current);
+	if (IS_ENABLED(CONFIG_UCLAMP_TASK)) {
+		struct sched_attr attr = {
+			.sched_policy	= SCHED_FIFO,
+			.sched_priority	= 1,
+			.sched_flags	= SCHED_FLAG_UTIL_CLAMP_MIN,
+			.sched_util_min	= 0,
+		};
+
+		/*
+		 * Keep RT preemption over SCHED_NORMAL tasks under pressure
+		 * without taking the RT default uclamp_min (1024), which
+		 * forces psimon onto max-capacity cores and ramps them to max
+		 * frequency on every idle poll on asymmetric SoCs.
+		 */
+		WARN_ON_ONCE(sched_setattr_nocheck(current, &attr) != 0);
+	} else {
+		sched_set_fifo_low(current);
+	}
 
 	while (true) {
 		wait_event_interruptible(group->rtpoll_wait,
@@ -1379,6 +1393,46 @@ int psi_show(struct seq_file *m, struct psi_group *group, enum psi_res res)
 	return 0;
 }
 
+static void psi_rtpoll_set_affinity(struct task_struct *task)
+{
+	unsigned long min_cap = ULONG_MAX, max_cap = 0;
+	const struct cpumask *hk_mask;
+	cpumask_var_t mask;
+	int cpu;
+
+	if (!sched_asym_cpucap_active())
+		return;
+
+	if (!alloc_cpumask_var(&mask, GFP_KERNEL))
+		return;
+
+	cpumask_clear(mask);
+	hk_mask = housekeeping_cpumask(HK_TYPE_KTHREAD);
+
+	for_each_cpu_and(cpu, cpu_possible_mask, hk_mask) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (!cap)
+			continue;
+		if (cap < min_cap)
+			min_cap = cap;
+		if (cap > max_cap)
+			max_cap = cap;
+	}
+
+	if (min_cap < max_cap) {
+		for_each_cpu_and(cpu, cpu_possible_mask, hk_mask) {
+			if (arch_scale_cpu_capacity(cpu) == min_cap)
+				cpumask_set_cpu(cpu, mask);
+		}
+	}
+
+	if (!cpumask_empty(mask))
+		kthread_affine_preferred(task, mask);
+
+	free_cpumask_var(mask);
+}
+
 /*
  * Create @group's rtpoll worker after psi_trigger_create() reported the need
  * for one. kthread creation depends on the whole fork path and we don't want
@@ -1393,6 +1447,8 @@ int psi_trigger_create_rtpoll_worker(struct psi_group *group)
 	task = kthread_create(psi_rtpoll_worker, group, "psimon");
 	if (IS_ERR(task))
 		return PTR_ERR(task);
+
+	psi_rtpoll_set_affinity(task);
 
 	scoped_guard(mutex, &group->rtpoll_trigger_lock) {
 		if (!rcu_access_pointer(group->rtpoll_task)) {
@@ -1570,21 +1626,11 @@ void psi_trigger_destroy(struct psi_trigger *t)
 	}
 
 	/*
-	 * Wait for psi_schedule_rtpoll_work RCU to complete its read-side
-	 * critical section before destroying the trigger and optionally the
-	 * rtpoll_task.
-	 */
-	synchronize_rcu();
-	/*
 	 * Stop kthread 'psimon' after releasing rtpoll_trigger_lock to prevent
 	 * a deadlock while waiting for psi_rtpoll_work to acquire
 	 * rtpoll_trigger_lock
 	 */
 	if (task_to_destroy) {
-		/*
-		 * After the RCU grace period has expired, the worker
-		 * can no longer be found through group->rtpoll_task.
-		 */
 		kthread_stop(task_to_destroy);
 		atomic_set(&group->rtpoll_scheduled, 0);
 	}

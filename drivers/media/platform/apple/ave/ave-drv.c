@@ -22,6 +22,7 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
+#include <linux/sysfs.h>
 #include <linux/vmalloc.h>
 
 #include "ave.h"
@@ -241,6 +242,38 @@ const struct ave_variant ave_t6022 = {
 };
 
 /*
+ * The M1 (T8103) with the macOS 13.5 (22G74) stub, as on the MacBook Air
+ * (J313): the bootloader preloads TEXT 0xcc000 and DATA 0x128000 of
+ * AppleAVE2FW 6070.11.1, filling the 64-bit link cell at TEXT 0x423c with
+ * the firmware's alias of DATA (0xf000cc000 on J313, low 32 bits matching
+ * DATA's DART address 0xcc000); with that cell (and any per-boot word at
+ * 0x4224) zeroed the TEXT CRC is a82dae1d. It starts like the M1 Pro's
+ * 6070.11.1 build with M1's physical TEXT code base (checked against the
+ * CPU DART filter), MHz timebase, SVE idle clear at mailbox +0x38, and
+ * reg[3] ("pmgr") mapped as extra0 for pipe clock gating.
+ */
+static const struct ave_fw_build ave_t8103_22g74_builds[] = {
+	{ "22G74", 0xcc000, 0x128000, AVE_FW_TEXT_CRC_T8103_22G74, 0x4224 },
+};
+
+static const struct ave_variant ave_t8103_22g74 = {
+	.regs = &ave_coproc_6070,
+	.builds = ave_t8103_22g74_builds,
+	.build_count = ARRAY_SIZE(ave_t8103_22g74_builds),
+	.boot_device_id = 10,
+	.device_type = 7,
+	.lfs_ref_scale = 1,
+	.boot_arg_value = 0x400,
+	.timebase_multiplier = 1000000,
+	.vcbar_text_phys = true,
+	.text_link_cell = 0x423c,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+	.extra0_size = 0x24,
+	.boot_qualified = true,
+};
+
+/*
  * The M1 (T8103) with the macOS 27.2 stub, as on the MacBook Air (J313) and
  * Mac mini (J274): the bootloader preloads TEXT 0x114000 and DATA 0x128000
  * and, as it does for the M1 Pro's and M2's 6070 builds, fills the 64-bit
@@ -277,6 +310,7 @@ const struct ave_variant ave_t8103 = {
 	.mbox_idle = 0x38,
 	.restore_data_first = true,
 	.boot_qualified = true,
+	.next_build = &ave_t8103_22g74,
 };
 
 /*
@@ -597,16 +631,57 @@ static const struct ave_variant ave_t8152 = {
 };
 
 /*
- * The M3 generation (T8122, T6030, T6031, and both dies of T6032) has the
- * T8112 encoder's register windows, interrupt order and power states, but
- * iBoot preloads a firmware build of its own: on a J615 under macOS 27.2 the
- * ADT segment-ranges give TEXT 0x134000 and DATA 0x128000, which is none of
- * the builds above. Its boot sequence, device numbers and command layout are
- * not known yet, so the encoder is probe-only: the driver checks the
- * bootloader's firmware handoff and reports the build's CRCs, and refuses to
- * start the coprocessor or encode. No segment sizes are pinned, as the M3
- * Pro, Max and Ultra builds have not been seen.
+ * The M3 Max (T6031) pre-27.2 firmware builds: 14.7 (7060.21.0, TEXT 0x104000,
+ * DATA 0x134000, raw CRC 4cd62f12 / canonical 2e18ad5d with link cell at +0x4234)
+ * and 25G83 (TEXT 0x148000, DATA 0x134000, CRC e7254c17). Both stay strictly
+ * probe-only: handoff and node-local CRCs are verified for diagnostics, while
+ * coprocessor boot and encoding are refused.
  */
+static const struct ave_fw_build ave_t6031_probe_builds[] = {
+	{ "14.7", 0x104000, 0x134000, 0 },
+	{ "25G83", 0x148000, 0x134000, 0 },
+};
+
+const struct ave_variant ave_t6031_probe_only = {
+	.regs = &ave_coproc_6070,
+	.builds = ave_t6031_probe_builds,
+	.build_count = ARRAY_SIZE(ave_t6031_probe_builds),
+	.lfs_ref_scale = 2,
+	.expected_darts = 2,
+	.require_local_crc = true,
+	.strict_reply = true,
+};
+
+/*
+ * The M3 Max (T6031, J514c/J516c) dual encoders with the macOS 27.2 (26B123;
+ * 27.2.1 26B131 ships it unchanged) stub: TEXT 0x154000, DATA 0x134000, raw
+ * TEXT CRC d9f7ebdf (no link-cell or boot-word normalization). Both ave0
+ * (0x285100000) and ave1 (0x3c5100000) bind independently with device 19,
+ * handshake type 19, 6070 coprocessor registers, mailbox idle +0x38, DATA
+ * restore before every start, and the 26B123 command layout. Pre-27.2 builds
+ * chain to ave_t6031_probe_only.
+ */
+const struct ave_variant ave_t6031 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0x154000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 19,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = GENMASK_ULL(41, 11),
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 19,
+	.lfs_ref_scale = 2,
+	.text_crc = AVE_FW_TEXT_CRC_T6031_26B123,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+	.expected_darts = 2,
+	.require_local_crc = true,
+	.strict_reply = true,
+	.boot_qualified = true,
+	.next_build = &ave_t6031_probe_only,
+};
+
 /*
  * The M3 Pro (T6030) with the macOS 27.2 (26B123) stub: TEXT 0x154000 (CRC
  * be797089, constant across boots) and DATA 0x12c000. Uses the 6070
@@ -631,6 +706,7 @@ const struct ave_variant ave_t6030 = {
 	.boot_qualified = true,
 };
 
+/* Both T6032 dies remain probe-only until their firmware is qualified. */
 const struct ave_variant ave_m3 = {
 	.lfs_ref_scale = 1,
 };
@@ -775,9 +851,14 @@ static int ave_dart_audit_show(struct seq_file *m, void *unused)
 	if (ret)
 		return ret;
 	mutex_lock(&ave->hw_lock);
-	ret = ave_dart_audit(ave, "debugfs");
-	seq_printf(m, "audit of %u DARTs: %s\n", ave->n_darts,
-		   !ave->n_darts ? "NONE MAPPED" : ret ? "UNSAFE streams" : "all streams safe");
+	ret = ave_dart_audit_debugfs(ave);
+	seq_printf(m, "audit of %u DARTs: ", ave->n_darts);
+	if (!ave->n_darts)
+		seq_puts(m, "NONE MAPPED\n");
+	else if (ret == -ENODATA)
+		seq_puts(m, "incomplete (IPC buffer not allocated yet)\n");
+	else
+		seq_puts(m, ret ? "UNSAFE streams\n" : "all streams safe\n");
 	ave_dart_dump(ave, m);
 	mutex_unlock(&ave->hw_lock);
 	pm_runtime_mark_last_busy(ave->dev);
@@ -841,15 +922,10 @@ static void ave_debugfs_init(struct ave_dev *ave)
 	ave_debugfs_mctf(ave);
 }
 
-/*
- * The encoder pipes, the DMA block and the motion engines, then optionally
- * "perf": a performance floor the encoder needs to run at full speed, such
- * as the SoC rail floor on the M4 Pro. It is held while the encoder is
- * powered, like the other domains, so it ends with the last session.
- */
+/* Power domains required whenever the encoder is active. */
 static const char *const ave_pd_names[] = { "dma", "pipe4", "pipe5", "me0",
-					    "me1", "perf" };
-static const char *const ave_core_pd_names[] = { "core", "perf" };
+					    "me1" };
+static const char *const ave_core_pd_names[] = { "core" };
 
 /*
  * Map the address filter a DART of the encoder names ("dapf"), read-only,
@@ -890,6 +966,10 @@ static int ave_map_darts(struct ave_dev *ave)
 	struct device_node *np = ave->dev->of_node;
 	int n = of_count_phandle_with_args(np, "iommus", "#iommu-cells");
 
+	if (n <= 0) {
+		ave->dart_map_err = true;
+		return 0;
+	}
 	for (int i = 0; i < n; i++) {
 		struct of_phandle_args args;
 		struct resource res;
@@ -897,8 +977,10 @@ static int ave_map_darts(struct ave_dev *ave)
 		unsigned int d;
 		int ret;
 
-		if (of_parse_phandle_with_args(np, "iommus", "#iommu-cells", i, &args))
+		if (of_parse_phandle_with_args(np, "iommus", "#iommu-cells", i, &args)) {
+			ave->dart_map_err = true;
 			break;
+		}
 		ret = ave_map_dapf(ave, args.np);
 		if (ret) {
 			of_node_put(args.np);
@@ -908,6 +990,7 @@ static int ave_map_darts(struct ave_dev *ave)
 		     !of_device_is_compatible(args.np, "apple,t8152-ave-dart")) ||
 		    args.args_count != 1 || args.args[0] >= 32 ||
 		    of_address_to_resource(args.np, 0, &res)) {
+			ave->dart_map_err = true;
 			of_node_put(args.np);
 			continue;
 		}
@@ -920,11 +1003,15 @@ static int ave_map_darts(struct ave_dev *ave)
 			ave->dart_sid_mask[d] |= BIT(args.args[0]);
 			continue;
 		}
-		if (ave->n_darts == ARRAY_SIZE(ave->dart_regs))
+		if (ave->n_darts == ARRAY_SIZE(ave->dart_regs)) {
+			ave->dart_map_err = true;
 			continue;
+		}
 		r = devm_ioremap(ave->dev, res.start, resource_size(&res));
-		if (!r)
+		if (!r) {
+			ave->dart_map_err = true;
 			continue;
+		}
 		ave->dart_regs[ave->n_darts] = r;
 		ave->dart_phys[ave->n_darts] = res.start;
 		ave->dart_sid[ave->n_darts] = args.args[0];
@@ -981,18 +1068,39 @@ static int ave_attach_dma_faults(struct ave_dev *ave)
 					ave->dma_faults);
 }
 
+static void ave_detach_perf(void *perf_dev)
+{
+	pm_runtime_dont_use_autosuspend(perf_dev);
+	dev_pm_domain_detach(perf_dev, false);
+}
+
+/*
+ * Attach the optional "perf" domain independently rather than as a supplier,
+ * so the performance floor is only raised under heavy load instead of burning
+ * power whenever the encoder is open.
+ */
+static int ave_attach_perf(struct ave_dev *ave)
+{
+	struct device *perf_dev = dev_pm_domain_attach_by_name(ave->dev, "perf");
+
+	if (IS_ERR_OR_NULL(perf_dev))
+		return PTR_ERR_OR_ZERO(perf_dev);
+	pm_runtime_set_autosuspend_delay(perf_dev, AVE_PERF_WINDOW_MS);
+	pm_runtime_use_autosuspend(perf_dev);
+	ave->perf_dev = perf_dev;
+	return devm_add_action_or_reset(ave->dev, ave_detach_perf, perf_dev);
+}
+
 static int ave_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	bool core_pd = of_property_match_string(dev->of_node,
 						"power-domain-names",
 						"core") >= 0;
-	bool perf = of_property_match_string(dev->of_node, "power-domain-names",
-					     "perf") >= 0;
 	const struct dev_pm_domain_attach_data pd_data = {
 		.pd_names = core_pd ? ave_core_pd_names : ave_pd_names,
-		.num_pd_names = (core_pd ? ARRAY_SIZE(ave_core_pd_names) :
-				 ARRAY_SIZE(ave_pd_names)) - !perf,
+		.num_pd_names = core_pd ? ARRAY_SIZE(ave_core_pd_names) :
+				ARRAY_SIZE(ave_pd_names),
 		.pd_flags = PD_FLAG_DEV_LINK_ON,
 	};
 	struct ave_dev *ave;
@@ -1006,6 +1114,7 @@ static int ave_probe(struct platform_device *pdev)
 	if (!ave->variant)
 		return -ENODEV;
 	mutex_init(&ave->hw_lock);
+	ave_usage_init(&ave->usage);
 	platform_set_drvdata(pdev, ave);
 
 	ave->codec = devm_platform_ioremap_resource_byname(pdev, "codec");
@@ -1033,6 +1142,10 @@ static int ave_probe(struct platform_device *pdev)
 		if (ret < 0)
 			return dev_err_probe(dev, ret,
 					     "cannot attach power domains\n");
+		ret = ave_attach_perf(ave);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "cannot attach the perf domain\n");
 	}
 
 	ret = ave_attach_dma_faults(ave);
@@ -1191,7 +1304,7 @@ static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t6021-ave", .data = &ave_t6021 },
 	{ .compatible = "apple,t6022-ave", .data = &ave_t6022 },
 	{ .compatible = "apple,t6030-ave", .data = &ave_t6030 },
-	{ .compatible = "apple,t6031-ave", .data = &ave_m3 },
+	{ .compatible = "apple,t6031-ave", .data = &ave_t6031 },
 	{ .compatible = "apple,t6032-ave", .data = &ave_m3 },
 	{ .compatible = "apple,t6041-ave", .data = &ave_t6041 },
 	{ .compatible = "apple,t6050-ave", .data = &ave_t6050 },
@@ -1206,6 +1319,41 @@ static const struct of_device_id ave_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, ave_of_match);
 
+static ssize_t busy_ns_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct ave_dev *ave = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%llu\n", ave_usage_busy_ns(&ave->usage));
+}
+static DEVICE_ATTR_RO(busy_ns);
+
+static ssize_t active_sessions_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct ave_dev *ave = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", ave_usage_active_sessions(&ave->usage));
+}
+static DEVICE_ATTR_RO(active_sessions);
+
+static ssize_t frames_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct ave_dev *ave = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%llu\n", ave_usage_frames(&ave->usage));
+}
+static DEVICE_ATTR_RO(frames);
+
+static struct attribute *ave_attrs[] = {
+	&dev_attr_busy_ns.attr,
+	&dev_attr_active_sessions.attr,
+	&dev_attr_frames.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(ave);
+
 static struct platform_driver ave_driver = {
 	.probe = ave_probe,
 	.remove = ave_remove,
@@ -1213,6 +1361,7 @@ static struct platform_driver ave_driver = {
 		.name = "apple-ave",
 		.of_match_table = ave_of_match,
 		.pm = pm_ptr(&ave_pm_ops),
+		.dev_groups = ave_groups,
 		/* A started coprocessor keeps its memory; do not unbind at will. */
 		.suppress_bind_attrs = true,
 	},
@@ -1413,7 +1562,7 @@ static void ave_suspend_failure_resumes_mctf_test(struct kunit *test)
 {
 	struct ave_suspend_test_ctx *t = ave_suspend_test_setup(test, true);
 
-	t->ave.fw_state = AVE_FW_RECOVERING;
+	t->ave.fw_state = AVE_FW_BROKEN;
 	KUNIT_ASSERT_EQ(test, ave_suspend(t->dev), -EBUSY);
 
 	t->enc_ready = true;
@@ -1437,10 +1586,28 @@ static void ave_suspend_without_mctf_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
 }
 
+/* Runtime recovery has stopped the firmware: sleep must work before the next encode. */
+static void ave_suspend_after_recovery_test(struct kunit *test)
+{
+	struct ave_suspend_test_ctx *t = ave_suspend_test_setup(test, false);
+
+	t->ave.fw_state = AVE_FW_RECOVERING;
+	KUNIT_ASSERT_EQ(test, ave_suspend(t->dev), 0);
+	t->enc_ready = true;
+	v4l2_m2m_try_schedule(t->enc_ctx);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 0U);
+
+	KUNIT_ASSERT_EQ(test, ave_resume(t->dev), 0);
+	/* The next start still has to confirm the power cycle. */
+	KUNIT_EXPECT_EQ(test, t->ave.fw_state, AVE_FW_RECOVERING);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
+}
+
 static struct kunit_case ave_suspend_test_cases[] = {
 	KUNIT_CASE(ave_suspend_pauses_and_resumes_mctf_test),
 	KUNIT_CASE(ave_suspend_failure_resumes_mctf_test),
 	KUNIT_CASE(ave_suspend_without_mctf_test),
+	KUNIT_CASE(ave_suspend_after_recovery_test),
 	{}
 };
 

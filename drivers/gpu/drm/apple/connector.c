@@ -15,6 +15,7 @@
 
 #include <drm/drm_managed.h>
 
+#include "dcp-dp-link.h"
 #include "dcp-internal.h"
 #include "iomfb_m4.h"
 #include "iomfb_v27.h"
@@ -327,6 +328,10 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
 	case DRM_MODE_CONNECTOR_DisplayPort:
 	case DRM_MODE_CONNECTOR_HDMIA:
 		dcp_afk_debugfs_root(READ_ONCE(apple_con->dcp), AV_ENDPOINT, root);
+		dcp_dp_link_debugfs_init(apple_con, root);
+		break;
+	case DRM_MODE_CONNECTOR_eDP:
+		dcp_dp_link_debugfs_init(apple_con, root);
 		break;
 	default:
 		break;

@@ -18,6 +18,15 @@
 
 #include <linux/types.h>
 
+struct device;
+
+int sep_copy_mbl(u64 pa, u8 *out, size_t size);
+int sep_check_dma(struct device *dev, u64 pa, u64 iova, size_t size);
+u8 *sep_map_ool(struct device *dev, u64 pa, size_t size);
+void sep_unmap_ool(u8 *ptr);
+int sep_handoff_publish(struct device *dev, const u8 *log, size_t size);
+void sep_handoff_unpublish(struct device *dev);
+
 /* -- application-key files and waits ------------------------------------ */
 
 void *sep_key_register(const char *name, u16 mode, void *ctx,
@@ -40,8 +49,8 @@ void sep_context_file_put(void *file);
 struct apple_sep_fv_new_file_key;
 struct dev_pm_ops;
 
-void sep_cancel_work_sync(void *work);
-void sep_cancel_delayed_work_sync(void *work);
+bool sep_cancel_work_sync(void *work);
+bool sep_cancel_delayed_work_sync(void *work);
 
 /* -- pm_shim.c ---------------------------------------------------------- */
 
@@ -183,7 +192,6 @@ int sep_sensor_xfer2(const void *tx, size_t tx_len, void *rx, size_t rx_len);
  * wake the capture loop the instant a frame is ready instead of polling.
  */
 int sep_sensor_irq_setup(void);
-void sep_sensor_irq_teardown(void);
 int sep_sensor_irq_available(void);
 void sep_sensor_irq_arm(void);
 int sep_sensor_irq_wait(unsigned int timeout_ms);

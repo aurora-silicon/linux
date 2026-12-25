@@ -37,6 +37,7 @@ struct pci_controller;
 #define DRM_WEDGE_RECOVERY_REBIND	BIT(1)	/* unbind + bind driver */
 #define DRM_WEDGE_RECOVERY_BUS_RESET	BIT(2)	/* unbind + reset bus device + bind */
 #define DRM_WEDGE_RECOVERY_VENDOR	BIT(3)	/* vendor specific recovery method */
+#define DRM_WEDGE_RECOVERY_COLD_RESET	BIT(4)	/* remove device + slot power cycle + rescan */
 
 /**
  * struct drm_wedge_task_info - information about the guilty task of a wedge dev
@@ -181,6 +182,17 @@ struct drm_device {
 	 * used if NULL.
 	 */
 	struct vfsmount *huge_mnt;
+
+	/**
+	 * @huge_compact_order:
+	 *
+	 * Optional target huge folio order (0 = disabled) configured via
+	 * drm_gem_huge_mnt_set_compact_order(). When set alongside @huge_mnt,
+	 * drm_gem_get_pages() permits bounded direct compaction at aligned
+	 * spans of this order instead of silently failing under
+	 * GFP_TRANSHUGE_LIGHT.
+	 */
+	unsigned int huge_compact_order;
 #endif
 
 	/**

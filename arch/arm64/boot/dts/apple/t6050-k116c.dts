@@ -17,6 +17,7 @@
 #define T6050_K_N1_FIRMWARE	"apple/centauri/k116c-ftab.bin"
 #define T6050_K_BOARD_ID	0x06
 #include "t6050-k114-k116.dtsi"
+#include <dt-bindings/pinctrl/apple.h>
 
 / {
 	compatible = "apple,k116c", "apple,t6050", "apple,arm-platform";
@@ -41,8 +42,51 @@
 /* The GPU, handed over by the boot loader */
 #include "t6050-k114-k116-gpu.dtsi"
 
+/* The PMP, with its values from the boot loader */
+#include "t6050-pmp.dtsi"
+
 /* The internal panel, handed over by the boot loader */
 #include "t6050-k116-display.dtsi"
+
+/*
+ * ADT mtp-transport/kiwi: dedicated power and reset on nub-gpio0,
+ * with the 24 MHz clock and display sync muxed by the MTP transport.
+ * The touch range covers the full panel, including the notch rows.
+ */
+&ps_nub_gpio {
+	status = "okay";
+};
+
+&nub_gpio0 {
+	status = "okay";
+
+	kiwi_clk24_pins: kiwi-clk24-pins {
+		pinmux = <APPLE_PINMUX(22, 1)>;
+	};
+};
+
+&pinctrl_ap {
+	kiwi_dsync_pins: kiwi-dsync-pins {
+		pinmux = <APPLE_PINMUX(11, 1)>;
+	};
+};
+
+&mtp_hid {
+	pinctrl-0 = <&kiwi_clk24_pins>, <&kiwi_dsync_pins>;
+	pinctrl-names = "default";
+};
+
+&kiwi {
+	firmware-name = "apple/tpkiwifw-k116c.bin";
+	apple,power-method = <2>;
+	apple,reset-gpios = <&nub_gpio0 25 GPIO_ACTIVE_LOW>;
+	apple,power-gpios = <&nub_gpio0 26 GPIO_ACTIVE_HIGH>;
+	touchscreen-size-x = <3472>;
+	touchscreen-size-y = <2266>;
+	touchscreen-x-mm = <345>;
+	touchscreen-y-mm = <223>;
+	status = "okay";
+};
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-k116c.bin", "apple/msrk-k116c.bin"
@@ -59,9 +103,14 @@
 #include "t6050-k114-usb.dtsi"
 
 /*
- * The 16-inch boards' left-front CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy1
- * tunable_LN0/LN1_RX_TOP_CIO_DFLT, not the 14-inch boards' 0x200.
+ * The left ports' CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy0 and atc-phy1
+ * tunable_LN0/LN1_RX_TOP_CIO_DFLT (as J716c's ports), not the 14-inch boards' 0x200.
  */
+&atc0_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
+};
+
 &atc1_phy {
 	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
 	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
@@ -110,3 +159,8 @@
 };
 
 #include "t6050-sn012776-speakers.dtsi"
+
+#include "t6050-laptop-wake-reasons.dtsi"
+
+/* Deep sleep, last: it changes nodes defined above */
+#include "t6050-k116c-sleep.dtsi"

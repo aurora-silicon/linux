@@ -36,6 +36,75 @@ use kernel::{
     sync::{aref::ARef, Arc},
 };
 
+/// Selects the placement for a VM's base render UMA allocators (`local` `0..BASE_PB_SLOTS`)
+/// from the GPU's configured `render_seeds` and render-SCS capability.
+///
+/// Standard 32 MiB pools (`BASE_RENDER_SEEDS`) stay in the shrinkable `Placement::Base` slots.
+/// Larger base pools (such as `T6031_RENDER_SEEDS` = 128 MiB on T6031, where
+/// `supports_render_scs` is false) occupy the standard render SCS windows
+/// (`[0x70d0000000, 0x70e0000000)` and `[0x70e0000000, 0x70f0000000)`) with a 4 MiB freelist
+/// ring and no idle shrink. Refuses larger base seeds whenever `supports_render_scs` or
+/// `wide_render_scs` is set so base allocators can never collide with runtime SCS allocators.
+pub(crate) const fn base_render_placement(
+    render_seeds: u32,
+    supports_render_scs: bool,
+    wide_render_scs: bool,
+) -> Result<Placement> {
+    if render_seeds == sizes::BASE_RENDER_SEEDS {
+        return Ok(Placement::Base);
+    }
+    if render_seeds < sizes::BASE_RENDER_SEEDS
+        || supports_render_scs
+        || wide_render_scs
+        || render_seeds % super::rt::SEEDS_PER_ROW != 0
+        || render_seeds > super::rt::MAX_SCS_SEEDS
+        || render_seeds > super::rt::MAX_RENDER_SEEDS
+        || super::rt::window_bytes(render_seeds) > client::SCS_POOL_WINDOW
+    {
+        return Err(EINVAL);
+    }
+    Ok(Placement::Scs {
+        seeds: render_seeds,
+    })
+}
+
+const _: () = {
+    use super::{fw::graph::pools::row_words, rt};
+    assert!(sizes::BASE_RENDER_SEEDS == rt::BASE_SEEDS);
+    assert!(sizes::T6031_RENDER_SEEDS == 32768);
+    assert!(sizes::T6031_RENDER_SEEDS as u64 * rt::SEED_BYTES == 128 << 20);
+    assert!(rt::freelist_records(sizes::T6031_RENDER_SEEDS) == rt::SCS_FREELIST_RECORDS);
+    assert!(rt::freelist_bytes(sizes::T6031_RENDER_SEEDS) == 4 << 20);
+    assert!(rt::window_bytes(sizes::T6031_RENDER_SEEDS) == 0x0840_0000);
+    assert!(rt::window_bytes(sizes::T6031_RENDER_SEEDS) <= client::SCS_POOL_WINDOW);
+    assert!(client::render_scs_pool(0, false) == 0x70d0000000);
+    assert!(
+        client::render_scs_pool(0, false) + rt::window_bytes(sizes::T6031_RENDER_SEEDS)
+            == 0x70d8400000
+    );
+    assert!(client::render_scs_pool(1, false) == 0x70e0000000);
+    assert!(
+        client::render_scs_pool(1, false) + rt::window_bytes(sizes::T6031_RENDER_SEEDS)
+            == 0x70e8400000
+    );
+    assert!(
+        client::render_scs_pool(1, false) + rt::window_bytes(sizes::T6031_RENDER_SEEDS)
+            <= client::CT
+    );
+    assert!(row_words(sizes::BASE_RENDER_SEEDS) == 128);
+    assert!(row_words(sizes::T6031_RENDER_SEEDS) == 512);
+    assert!(
+        (sizes::T6031_RENDER_SEEDS / rt::SEEDS_PER_ROW) as usize
+            * buffer::uma_pools::POOL_TABLE_STRIDE
+            == 0x1000
+    );
+    assert!(
+        (sizes::T6031_RENDER_SEEDS / rt::SEEDS_PER_ROW) as usize
+            * buffer::uma_pools::POOL_TABLE_STRIDE
+            <= 0x4000
+    );
+};
+
 /// Start-full + 5 s idle-shrink render UMA counters.
 pub(crate) struct UmaShrinkStats {
     /// Shrinkable base render pools built (started full at 8192 = 2048 + 6x1024).
@@ -129,7 +198,6 @@ pub(crate) struct AllocatorRefs {
     pub(crate) uma_gpu: u64,
     pub(crate) pb_mgr: u64,
     pub(crate) mgr_misc: u64,
-    pub(crate) init_blocks: u32,
     pub(crate) parameter_id: u32,
     #[allow(dead_code)]
     pub(crate) submitted_fw: u64,
@@ -241,6 +309,7 @@ fn write_records<const N: usize>(
 }
 impl Allocator {
     /// Render allocator at per-VM VA index `k` and matching device-wide hardware slot `k`.
+    #[cfg(test)]
     pub(crate) fn new(
         o: &mut Objects,
         fw_factory: &Factory,
@@ -418,7 +487,6 @@ impl Allocator {
             uma_gpu: gva(&self.auxiliary)?,
             pb_mgr: 0,
             mgr_misc: 0,
-            init_blocks: buffer::MAX_BLOCKS,
             parameter_id: self.id,
             submitted_fw: self.submitted.va,
             counter_completed_fw: self.descriptor.va + 0x54,
@@ -726,6 +794,11 @@ impl Allocator {
         Ok(())
     }
 }
+/// Client leaf of the PB heap and its extension chunks. The tiler writes the heap and the fragment
+/// stage reads it back. The CPU has no mapping of it and the firmware is never given its upper
+/// address, so the GPU may cache it, as on G15 (`g15/vm.rs`).
+const HEAP_LEAF: u64 = pte::LEAF_CACHED;
+
 /// Maps one contiguous PB heap extension chunk (`start_block..start_block + blocks`) inside the
 /// VM's 256 MiB [`client::PB_HEAP_SIZE`] window so demand-grown heaps extend seamlessly after the
 /// base [`PoolSet`] allocation without unmapping any in-flight base range.
@@ -747,18 +820,19 @@ pub(crate) fn alloc_pb_heap_chunk(
         o,
         blocks as usize * buffer::BLOCK_BYTES as usize,
         Class::Shared,
-        Some((gva, pte::LEAF_NC)),
+        Some((gva, HEAP_LEAF)),
         false,
     )
 }
 
 impl PoolSet {
+    #[cfg(test)]
     pub(crate) fn new(o: &mut Objects, fw_factory: &Factory) -> Result<Self> {
         Self::new_with_slots(o, fw_factory, [0, 1])
     }
     /// Base render allocator units mapped at per-VM local VA indices `0..BASE_PB_SLOTS` and
     /// bound to device-wide physical PB/UMA slots `slots`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn new_with_slots(
         o: &mut Objects,
         fw_factory: &Factory,
@@ -782,6 +856,11 @@ impl PoolSet {
         shrink_vm: Option<&crate::mmu::Vm>,
         slots: [usize; sizes::BASE_PB_SLOTS],
     ) -> Result<Self> {
+        let placement = base_render_placement(
+            fw_factory.render_seeds,
+            fw_factory.supports_render_scs,
+            fw_factory.wide_render_scs,
+        )?;
         // The firmware copes with a full PB without the host (its overflow counters move and
         // the scene completes), so the heap is sized well below the 256 MiB window.
         let heap_blocks = super::params::pb_heap_blocks().min(buffer::MAX_BLOCKS);
@@ -789,29 +868,28 @@ impl PoolSet {
             o,
             heap_blocks as usize * buffer::BLOCK_BYTES as usize,
             Class::Shared,
-            Some((client::pb_heap(0), pte::LEAF_NC)),
+            Some((client::pb_heap(0), HEAP_LEAF)),
             false,
         )?;
         let mut units = KVec::with_capacity(sizes::BASE_PB_SLOTS, GFP_KERNEL)?;
         for (local, &hw_slot) in slots.iter().enumerate() {
-            let unit = if let Some(vm) = shrink_vm {
-                Allocator::new_at_shrinkable(
+            let unit = match (placement, shrink_vm) {
+                (Placement::Base, Some(vm)) => Allocator::new_at_shrinkable(
                     o,
                     fw_factory,
                     vm,
                     local as u64,
                     hw_slot as u32,
                     &heap,
-                )?
-            } else {
-                Allocator::new_at(
+                )?,
+                (placement, _) => Allocator::new_at(
                     o,
                     fw_factory,
                     local as u64,
                     hw_slot as u32,
                     &heap,
-                    Placement::Base,
-                )?
+                    placement,
+                )?,
             };
             units.push(unit, GFP_KERNEL)?;
         }
@@ -819,7 +897,7 @@ impl PoolSet {
             units,
             heap,
             heap_blocks,
-            seeds: Placement::Base.seeds(),
+            seeds: placement.seeds(),
         })
     }
     /// The SCS-capable allocators of this set's VM (ray-query scratch): one per base PB slot,
@@ -2079,5 +2157,85 @@ impl Firmware {
             return Err(super::boot::eproto());
         }
         Ok(())
+    }
+}
+
+#[cfg_attr(not(test), kernel::macros::kunit_tests(asahi_g16_render_uma))]
+#[cfg(any(test, CONFIG_KUNIT))]
+mod render_uma_tests {
+    use super::*;
+
+    #[test]
+    fn base_render_placement_rules() {
+        assert_eq!(
+            base_render_placement(sizes::BASE_RENDER_SEEDS, true, false),
+            Ok(Placement::Base)
+        );
+        assert_eq!(
+            base_render_placement(sizes::BASE_RENDER_SEEDS, true, true),
+            Ok(Placement::Base)
+        );
+        assert_eq!(
+            base_render_placement(sizes::BASE_RENDER_SEEDS, false, false),
+            Ok(Placement::Base)
+        );
+        assert_eq!(
+            base_render_placement(sizes::T6031_RENDER_SEEDS, false, false),
+            Ok(Placement::Scs {
+                seeds: sizes::T6031_RENDER_SEEDS,
+            })
+        );
+        // Never overlap runtime SCS windows or accept unaligned / out-of-range seeds.
+        assert_eq!(
+            base_render_placement(sizes::T6031_RENDER_SEEDS, true, false),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            base_render_placement(sizes::T6031_RENDER_SEEDS, false, true),
+            Err(EINVAL)
+        );
+        assert_eq!(base_render_placement(0, false, false), Err(EINVAL));
+        assert_eq!(base_render_placement(4096, false, false), Err(EINVAL));
+        assert_eq!(
+            base_render_placement(sizes::T6031_RENDER_SEEDS + 1, false, false),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            base_render_placement(super::super::rt::MAX_SCS_SEEDS + 512, false, false),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn t6031_render_uma_descriptor_and_windows() {
+        let placement = base_render_placement(sizes::T6031_RENDER_SEEDS, false, false).unwrap();
+        assert_eq!(placement.pool_bytes(), 128 << 20);
+        assert_eq!(placement.freelist_bytes(), 4 << 20);
+
+        let image = buffer::uma_manager_image(
+            0xfffffc2001000000,
+            engine::RENDER_UMA_SLOT,
+            0x70d8000000,
+            client::scs_render_records(0) + client::RENDER_LIST_OFF,
+            0xfffffc2001004000,
+            placement.seeds(),
+            super::super::rt::freelist_records(placement.seeds()),
+        );
+        let r32 = |off: usize| u32::from_le_bytes(image[off..off + 4].try_into().unwrap());
+        assert_eq!(r32(0x1c), super::super::rt::SCS_FREELIST_RECORDS);
+        assert_eq!(r32(0x24), sizes::T6031_RENDER_SEEDS);
+        assert_eq!(r32(0x2c), sizes::T6031_RENDER_SEEDS);
+        assert_eq!(r32(0x48), 512);
+
+        // Per-VM delta for 2 base allocators: 264 MiB vs 64.25 MiB full (+199.75 MiB) and
+        // vs 16.25 MiB shrunk (+247.75 MiB).
+        let t6031_vm = (placement.pool_bytes() + placement.freelist_bytes()) * sizes::BASE_PB_SLOTS;
+        let base_full = (Placement::Base.pool_bytes() + Placement::Base.freelist_bytes())
+            * sizes::BASE_PB_SLOTS;
+        let base_shrunk =
+            (uma_shrink::BASE_BYTES + Placement::Base.freelist_bytes()) * sizes::BASE_PB_SLOTS;
+        assert_eq!(t6031_vm, 264 << 20);
+        assert_eq!(t6031_vm - base_full, 209_453_056);
+        assert_eq!(t6031_vm - base_shrunk, 259_784_704);
     }
 }
