@@ -666,17 +666,20 @@ brcmf_msgbuf_unclaim_tx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx)
  * Take a completed receive buffer back from the device. Copy len bytes from
  * offset into the data as posted to a new skb, and return the buffer to its
  * pool. A range outside the buffer is cut at its end; one that starts past it
- * drops the buffer.
+ * drops the buffer. *taken, if given, tells whether idx named a posted buffer:
+ * that one is back in its pool even when there is no skb for its data.
  */
 static struct sk_buff *
 brcmf_msgbuf_get_rx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx,
-			  u32 offset, u32 len)
+			  u32 offset, u32 len, bool *taken)
 {
 	struct brcmf_msgbuf_pktid *pktid;
 	struct brcmf_msgbuf_pool *pool;
 	struct sk_buff *skb = NULL;
 	u32 size;
 
+	if (taken)
+		*taken = false;
 	if (idx >= pktids->array_size) {
 		brcmf_err("Invalid packet id %d (max %d)\n", idx,
 			  pktids->array_size);
@@ -700,6 +703,8 @@ brcmf_msgbuf_get_rx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx,
 		return NULL;
 	}
 
+	if (taken)
+		*taken = true;
 	pool = pktid->pool;
 	size = pool->buf_size - pktid->data_offset;
 	if (offset > size) {
@@ -1524,7 +1529,7 @@ brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 	/* Take the buffer back now: a waiter that timed out never will. */
 	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids,
 					le32_to_cpu(ioctl_resp->msg.request_id),
-					0, resp_len);
+					0, resp_len, NULL);
 
 	if (trans_id != READ_ONCE(msgbuf->reqid) ||
 	    brcmf_msgbuf_ctl_completed(msgbuf)) {
@@ -1847,7 +1852,7 @@ static void brcmf_msgbuf_process_event(struct brcmf_msgbuf *msgbuf, void *buf)
 	buflen = le16_to_cpu(event->event_data_len);
 
 	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids, idx,
-					msgbuf->rx_dataoffset, buflen);
+					msgbuf->rx_dataoffset, buflen, NULL);
 
 	if (msgbuf->cur_eventbuf)
 		msgbuf->cur_eventbuf--;
@@ -1884,6 +1889,7 @@ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 	u16 buflen;
 	u16 flags;
 	u32 idx;
+	bool taken;
 	struct brcmf_if *ifp;
 
 	rx_complete = (struct msgbuf_rx_complete *)buf;
@@ -1894,12 +1900,15 @@ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 
 	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids, idx,
 					data_offset ?: msgbuf->rx_dataoffset,
-					buflen);
+					buflen, &taken);
+	/*
+	 * After the copy, so that the refill can post this buffer again. Also
+	 * when the copy failed: the firmware no longer has the buffer.
+	 */
+	if (taken)
+		brcmf_msgbuf_update_rxbufpost_count(msgbuf, 1);
 	if (!skb)
 		return;
-
-	/* After the copy, so that the refill can post this buffer again. */
-	brcmf_msgbuf_update_rxbufpost_count(msgbuf, 1);
 
 	if ((flags & BRCMF_MSGBUF_PKT_FLAGS_FRAME_MASK) ==
 	    BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_11) {
@@ -3817,6 +3826,65 @@ static void brcmf_msgbuf_rx_complete_bad_pktid_and_underflow_test(struct kunit *
 	brcmf_flowring_detach(msgbuf->flow);
 }
 
+/* A buffer whose frame is dropped for want of an skb must be posted again. */
+static void brcmf_msgbuf_rx_complete_no_skb_reposts_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	const u32 nr = BRCMF_MSGBUF_RXBUFPOST_THRESHOLD;
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_commonring rxpost_ring = {};
+	struct brcmf_commonring *commonrings[2] = { &env->ctrl_ring, &rxpost_ring };
+	struct msgbuf_rx_complete rx_comp = {};
+	void *ring_buf;
+	u32 i;
+
+	/* Nothing reads the ring: room for two fills and the empty slot. */
+	ring_buf = kunit_kcalloc(test, 3 * nr, sizeof(struct msgbuf_rx_bufpost),
+				 GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring_buf);
+	brcmf_commonring_register_cb(&rxpost_ring, brcmf_msgbuf_kunit_ring_bell,
+				     NULL, NULL, NULL, NULL, env);
+	brcmf_commonring_config(&rxpost_ring, 3 * nr,
+				sizeof(struct msgbuf_rx_bufpost), ring_buf);
+	msgbuf->commonrings = commonrings;
+	msgbuf->rx_pktids = brcmf_msgbuf_init_pktids(nr, DMA_FROM_DEVICE);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->rx_pktids);
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_pool_init(&env->pdev->dev,
+					       &msgbuf->rx_data_pool, nr,
+					       BRCMF_MSGBUF_MAX_PKT_SIZE,
+					       DMA_FROM_DEVICE),
+			0);
+	msgbuf->max_rxbufpost = nr;
+	brcmf_msgbuf_rxbuf_data_fill(msgbuf);
+	KUNIT_ASSERT_EQ(test, msgbuf->rxbufpost, nr);
+	KUNIT_ASSERT_EQ(test, msgbuf->rx_data_pool.nr_free, 0U);
+
+	/* An offset past the buffer gives no skb, like a failed allocation. */
+	rx_comp.data_offset = cpu_to_le16(BRCMF_MSGBUF_MAX_PKT_SIZE + 1);
+	rx_comp.data_len = cpu_to_le16(64);
+	for (i = 0; i < nr - 1; i++) {
+		rx_comp.msg.request_id = cpu_to_le32(i);
+		brcmf_msgbuf_process_rx_complete(msgbuf, &rx_comp);
+	}
+	KUNIT_EXPECT_EQ(test, msgbuf->rxbufpost, 1U);
+	KUNIT_EXPECT_EQ(test, msgbuf->rx_data_pool.nr_free, nr - 1);
+
+	/* The same completion again names no posted buffer. */
+	brcmf_msgbuf_process_rx_complete(msgbuf, &rx_comp);
+	KUNIT_EXPECT_EQ(test, msgbuf->rxbufpost, 1U);
+
+	/* The last one reaches the threshold and refills the ring. */
+	rx_comp.msg.request_id = cpu_to_le32(nr - 1);
+	brcmf_msgbuf_process_rx_complete(msgbuf, &rx_comp);
+	KUNIT_EXPECT_EQ(test, msgbuf->rxbufpost, nr);
+	KUNIT_EXPECT_EQ(test, msgbuf->rx_data_pool.nr_free, 0U);
+
+	brcmf_msgbuf_release_pktids(msgbuf);
+	brcmf_flowring_detach(msgbuf->flow);
+}
+
 static struct kunit_case brcmf_msgbuf_detach_cases[] = {
 	KUNIT_CASE(brcmf_msgbuf_detach_stops_queued_txflow_before_free_test),
 	KUNIT_CASE(brcmf_msgbuf_txflow_worker_skips_when_suspended_test),
@@ -3836,6 +3904,7 @@ static struct kunit_case brcmf_msgbuf_detach_cases[] = {
 	KUNIT_CASE(brcmf_msgbuf_tx_nonlinear_and_short_skb_test),
 	KUNIT_CASE(brcmf_msgbuf_ioctl_trans_id_and_null_buf_test),
 	KUNIT_CASE(brcmf_msgbuf_rx_complete_bad_pktid_and_underflow_test),
+	KUNIT_CASE(brcmf_msgbuf_rx_complete_no_skb_reposts_test),
 	{}
 };
 
