@@ -15,6 +15,7 @@
 #include <linux/swap.h>
 #include <linux/dax.h>
 #include <linux/fs.h>
+#include <kunit/visibility.h>
 #include <linux/mm.h>
 #include "swap_table.h"
 #include "internal.h"
@@ -298,8 +299,8 @@ static bool lru_gen_test_recent(void *shadow, struct lruvec **lruvec,
  */
 #define WORKINGSET_IN_RAM_REFAULT_SHIFT	4
 
-static long lru_gen_in_ram_refault_credit(struct lru_gen_folio *lrugen,
-					  long delta)
+VISIBLE_IF_KUNIT long lru_gen_in_ram_refault_credit(struct lru_gen_folio *lrugen,
+						    long delta)
 {
 	unsigned long mask = BIT(WORKINGSET_IN_RAM_REFAULT_SHIFT) - 1;
 	unsigned long prev;
@@ -308,6 +309,7 @@ static long lru_gen_in_ram_refault_credit(struct lru_gen_folio *lrugen,
 							    &lrugen->in_ram_refaults);
 	return ((prev & mask) + delta) >> WORKINGSET_IN_RAM_REFAULT_SHIFT;
 }
+EXPORT_SYMBOL_IF_KUNIT(lru_gen_in_ram_refault_credit);
 
 static void lru_gen_refault(struct folio *folio, void *shadow, bool in_ram)
 {

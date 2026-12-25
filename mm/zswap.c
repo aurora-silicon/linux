@@ -38,6 +38,7 @@
 #include <linux/xarray.h>
 #include <linux/list_lru.h>
 #include <linux/zsmalloc.h>
+#include <kunit/visibility.h>
 
 #include "swap.h"
 #include "internal.h"
@@ -1666,6 +1667,7 @@ bool zswap_entry_present(swp_entry_t swp)
 
 	return xa_load(&trees[idx], offset);
 }
+EXPORT_SYMBOL_IF_KUNIT(zswap_entry_present);
 
 /**
  * zswap_is_present() - is any slot in [entry, entry + nr) in zswap?

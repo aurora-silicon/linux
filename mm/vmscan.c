@@ -50,6 +50,7 @@
 #include <linux/printk.h>
 #include <linux/dax.h>
 #include <linux/psi.h>
+#include <kunit/visibility.h>
 #include <linux/pagewalk.h>
 #include <linux/shmem_fs.h>
 #include <linux/ctype.h>
@@ -5036,7 +5037,7 @@ static int get_tier_idx(struct lruvec *lruvec, int type)
 	return tier - 1;
 }
 
-static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
+VISIBLE_IF_KUNIT int get_type_to_scan(struct lruvec *lruvec, int swappiness)
 {
 	struct ctrl_pos sp, pv;
 
@@ -5068,6 +5069,7 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
 
 	return positive_ctrl_err(&sp, &pv) ? LRU_GEN_FILE : LRU_GEN_ANON;
 }
+EXPORT_SYMBOL_IF_KUNIT(get_type_to_scan);
 
 static inline bool is_single_type_reclaim(int swappiness)
 {
