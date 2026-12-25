@@ -2337,9 +2337,40 @@ impl Runtime {
     fn service(&self) {
         let mut guard = self.state.lock();
         let Some(state) = Option::as_mut(&mut *guard) else { return; };
+        let first = state.inflight.first().map(|flight| flight.ordinal);
+        let published = state.published;
         self.service_locked(state);
         if !state.running() && (state.pending.is_empty() || self.asleep.load(Ordering::Acquire)) {
             self.idle.notify_all();
+        }
+
+        // A partial completion may be the last interrupt for this batch.
+        // Watch the firmware's retired cursor, never a stamp alone. Leave
+        // the delayed retry armed for slow commands and missing updates.
+        let (Some(first), Some(front)) = (first, state.inflight.first()) else { return; };
+        let next = front.ordinal;
+        let retired = state.retired_raw;
+        drop(guard);
+
+        // Do not hold up submissions or suspend while waiting. A concurrent
+        // service can retire this flight. Revalidate under the lock before
+        // touching firmware memory and leave all retirement to service_locked.
+        let start = Instant::<Monotonic>::now();
+        if g14_v27_2_abi::compute_tail_ready(first, published, next, retired, || {
+            if start.elapsed() >= Delta::from_micros(RETIRE_WAIT_US) {
+                return None;
+            }
+            fsleep(Delta::from_micros(20));
+            let guard = self.state.lock();
+            let state = guard.as_ref()?;
+            if !self.healthy() || self.deep_sleeping.load(Ordering::Acquire)
+                || state.inflight.first()?.ordinal != next
+            {
+                return None;
+            }
+            Some(state.root.progress().ok()?.1)
+        }) {
+            self.notify.wake();
         }
     }
 
@@ -2438,6 +2469,7 @@ impl Runtime {
         }
         if let Err(err) = self.retire_render(state) { self.fail_all(state, err); return; }
         if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
+        let mut retired_prefix = false;
         while !state.inflight.is_empty() {
             let front = &state.inflight[0];
             let (ordinal, started, stamp) = (front.ordinal, front.started, front.stamp);
@@ -2458,6 +2490,7 @@ impl Runtime {
             }
             if state.retired_total >= ordinal {
                 if let Ok(done) = state.inflight.remove(0) {
+                    retired_prefix = true;
                     // The next command only starts running now: compute commands run in
                     // queue order, so a backlog of slow commands is progress, not a hang.
                     if let Some(next) = state.inflight.first_mut() {
@@ -2510,7 +2543,13 @@ impl Runtime {
             // drains or the command times out. Arm here, before pump publishes fresh work,
             // to keep normal submissions and fully retired batches interrupt driven.
             if let Some(recheck) = &mut state.recheck {
-                let delay = g14_v27_2_abi::compute_recheck_ns(started.elapsed().as_nanos());
+                // After partial retirement service watches the cursor itself.
+                // Only ask the timer for help if that window expires.
+                let delay = if retired_prefix {
+                    Delta::from_micros(RETIRE_WAIT_US).as_nanos()
+                } else {
+                    g14_v27_2_abi::compute_recheck_ns(started.elapsed().as_nanos())
+                };
                 recheck.arm(Delta::from_nanos(delay));
             }
             break;
