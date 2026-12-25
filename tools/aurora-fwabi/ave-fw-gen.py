@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Generate the AVE firmware build keys from drivers/media/platform/apple/ave/ave-fw-facts.json.
+"""Generate the AVE firmware build keys from tools/aurora-fwabi/facts/ave/ave-fw-facts.json.
 
 Each fact entry (SoC, macOS build) gives the TEXT and DATA sizes iBoot
 preloads and the TEXT CRC-32 that identifies the build. The generator
@@ -27,6 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 AVE = ROOT / 'drivers/media/platform/apple/ave'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/ave/ave-fw-facts.json'
 
 
 def load(path):
@@ -109,7 +110,7 @@ def check(builds, header, source, *, emitted=False):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--facts', default=str(AVE / 'ave-fw-facts.json'))
+    ap.add_argument('--facts', default=str(FACTS))
     ap.add_argument('--check', metavar='DIR')
     a = ap.parse_args()
     builds = load(a.facts)

@@ -8983,6 +8983,22 @@ bool iomfb_present_has_surface_h17p(const struct dcp_swap_submit_req_h17p *reque
 	return false;
 }
 
+/*
+ * The fade waits for compositor frames that can carry a new level. A
+ * partial swap retaining a PQ plane skips preparation, and a replay must
+ * not hold off the next step of its own fade.
+ */
+static int iomfb_prepare_backlight(struct apple_dcp *dcp, bool have_surface,
+				   struct dcp_backlight_present *present)
+{
+	int ret = dcp_backlight_prepare(dcp, have_surface, present);
+
+	if (have_surface && (!ret || ret == -EALREADY) &&
+	    !iomfb_present_brightness_only_h17p(dcp))
+		WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
+	return ret;
+}
+
 bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 				const struct dcp_swap_submit_req_h17p *request,
 				struct dcp_present_h17p *wire)
@@ -9042,7 +9058,7 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 		iomfb_encode_backlight_h17p(wire, 0, dcp->brightness.maximum, false);
 		return true;
 	}
-	ret = dcp_backlight_prepare(dcp, have_surface, &present);
+	ret = iomfb_prepare_backlight(dcp, have_surface, &present);
 	if (ret && ret != -EALREADY) {
 		dev_warn_ratelimited(dcp->dev,
 				     "present dropped: backlight prepare %d\n", ret);
@@ -9108,13 +9124,14 @@ bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
 	/*
 	 * Firmware 27 takes a swap with no surface of its own (a plane removed
 	 * alone, every plane off) with the brightness block idle, as macOS sends
-	 * its cursor and clear swaps. The level waits for a present of a surface.
+	 * its cursor and clear swaps. A partial update also waits: a retained
+	 * PQ surface still carries the ratio for the previous headroom.
 	 */
-	if (!have_surface && dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+	if (!have_surface || iomfb_v27_retains_pq(dcp, request->swap.swap_enabled)) {
 		dcp->edr_present_sdr = 0;
 		return true;
 	}
-	ret = dcp_backlight_prepare(dcp, have_surface, &present);
+	ret = iomfb_prepare_backlight(dcp, have_surface, &present);
 	if (ret && ret != -EALREADY) {
 		dev_warn_ratelimited(dcp->dev,
 				     "present dropped: backlight prepare %d\n", ret);
@@ -10347,7 +10364,9 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		return;
 	}
 
-	if (!to_apple_atomic_state(commit)->brightness_only)
+	/* Queued panel presents can only tell at submission which planes are retained. */
+	if (!to_apple_atomic_state(commit)->brightness_only &&
+	    !(iomfb_uses_queue(dcp) && dcp_backlight_active(dcp)))
 		WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
 
 	/* Before the present is queued, in the order of the commit tails. */

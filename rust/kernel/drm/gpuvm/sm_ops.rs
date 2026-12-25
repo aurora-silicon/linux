@@ -367,20 +367,27 @@ impl<T: DriverGpuVm> UniqueRefGpuVm<T> {
             user_context: context,
         };
         // SAFETY:
-        // * raw_request() creates a valid request.
-        // * The private data is a valid SmData.
+        // * `gpuvm` is a valid immediate-mode `drm_gpuvm` with exclusive access via `&mut self`.
+        // * The private data pointer points to a valid `SmData`.
         to_result(unsafe { bindings::drm_gpuvm_sm_unmap(gpuvm, (&raw mut p).cast(), addr, length) })
     }
 
-    /// Remove all mappings from the given bo.
+    /// Remove all mappings from the given BO in this VM.
     pub fn bo_unmap(&mut self, context: &mut T::SmContext<'_>, bo: &GpuVmBo<T>) -> Result {
+        if bo.gpuvm() != &**self {
+            return Err(EINVAL);
+        }
+
         let mut p = SmData {
             gpuvm: self,
             user_context: context,
         };
         // SAFETY:
-        // * GpuVmExec implies the right locks are held.
-        // * The private data is a valid SmData.
+        // * `bo` belongs to `self` (checked above), and `&mut self` grants exclusive access to
+        //   the VM's interval tree and `T` data.
+        // * `self` is an immediate-mode `drm_gpuvm`, so `drm_gpuvm_bo_unmap()` acquires
+        //   `bo->obj->gpuva.lock` internally before walking the BO's GPUVA list.
+        // * The private data pointer points to a valid `SmData`.
         to_result(unsafe { bindings::drm_gpuvm_bo_unmap(bo.as_raw(), (&raw mut p).cast()) })
     }
 }
@@ -413,7 +420,8 @@ impl<T: DriverGpuVm> GpuVm<T> {
     }
 
     /// # Safety
-    /// Must be called from `sm_map` or `sm_unmap` with a pointer to `SmMapData` or `SmData`.
+    /// Must be called from `sm_map`, `sm_unmap`, or `bo_unmap` with a pointer to `SmMapData` or
+    /// `SmData`.
     pub(super) unsafe extern "C" fn sm_step_unmap(
         op: *mut bindings::drm_gpuva_op,
         p: *mut c_void,

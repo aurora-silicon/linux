@@ -869,6 +869,34 @@ static void sn201202x_sleep_mask_entry_reset_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t->sn.cd.tps.sleep_masked);
 }
 
+/* A reset during the entry loses a wet port's mitigation: no sleep before it is set again. */
+static void sn201202x_sleep_mask_wet_reset_test(struct kunit *test)
+{
+	static const struct tipd_contaminant_ops ops = {
+		.refresh = sn201202x_test_refresh,
+	};
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	tps->contaminant_ops = &ops;
+	tps->contaminant = TYPEC_CONTAMINANT_LIQUID;
+	t->sn.ldcm_mitigated = true;
+	t->sn.cd.sleep_plug = false;
+
+	/* Wet and mitigated: it may sleep */
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+
+	t->mask = 0;
+	t->event = cpu_to_le64(BIT_ULL(63));
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 1);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	tps->contaminant_ops = NULL;
+}
+
 /* The mask is put back after a failed suspend, and after a wake that failed it is set up again. */
 static void sn201202x_sleep_mask_failure_test(struct kunit *test)
 {
@@ -2393,6 +2421,7 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_mask_liquid_test),
 	KUNIT_CASE(sn201202x_sleep_mask_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_entry_reset_test),
+	KUNIT_CASE(sn201202x_sleep_mask_wet_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_failure_test),
 	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
 	KUNIT_CASE(sn201202x_select_irq_test),

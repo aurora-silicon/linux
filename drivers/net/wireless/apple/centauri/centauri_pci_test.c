@@ -11,6 +11,7 @@ static struct centauri *centauri_test_alloc(struct kunit *test)
 	spin_lock_init(&c->recover_lock);
 	INIT_DELAYED_WORK(&c->recover_work, centauri_recover_worker);
 	INIT_DELAYED_WORK(&c->boot_work, centauri_boot_worker);
+	INIT_LIST_HEAD(&c->owner_node);
 	c->warm_reset = true;
 	return c;
 }
@@ -396,6 +397,79 @@ static void centauri_aspm_sync_null_pdev_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, c->pdev);
 }
 
+static void centauri_boot_stage_needs_warm_reset_test(struct kunit *test)
+{
+	/* ROM (0), boot image loaded (4), and stage 1 proceed via normal boot. */
+	KUNIT_EXPECT_FALSE(test, centauri_stage_needs_warm_reset(0));
+	KUNIT_EXPECT_FALSE(test, centauri_stage_needs_warm_reset(1));
+	KUNIT_EXPECT_FALSE(test, centauri_stage_needs_warm_reset(4));
+
+	/* Already-running OS stage (2) or faulted stages require warm reset. */
+	KUNIT_EXPECT_TRUE(test, centauri_stage_needs_warm_reset(2));
+	KUNIT_EXPECT_TRUE(test, centauri_stage_needs_warm_reset(3));
+	KUNIT_EXPECT_TRUE(test, centauri_stage_needs_warm_reset(0xffffffffU));
+}
+
+static void centauri_beta_fault_routes_to_owner_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc(test);
+	struct pci_bus *bus_a = kunit_kzalloc(test, sizeof(*bus_a), GFP_KERNEL);
+	struct pci_bus *bus_b = kunit_kzalloc(test, sizeof(*bus_b), GFP_KERNEL);
+	struct pci_dev *fn0 = kunit_kzalloc(test, sizeof(*fn0), GFP_KERNEL);
+	struct pci_dev *fn2_match = kunit_kzalloc(test, sizeof(*fn2_match), GFP_KERNEL);
+	struct pci_dev *fn2_other_slot = kunit_kzalloc(test, sizeof(*fn2_other_slot), GFP_KERNEL);
+	struct pci_dev *fn2_other_bus = kunit_kzalloc(test, sizeof(*fn2_other_bus), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, bus_a);
+	KUNIT_ASSERT_NOT_NULL(test, bus_b);
+	KUNIT_ASSERT_NOT_NULL(test, fn0);
+	KUNIT_ASSERT_NOT_NULL(test, fn2_match);
+	KUNIT_ASSERT_NOT_NULL(test, fn2_other_slot);
+	KUNIT_ASSERT_NOT_NULL(test, fn2_other_bus);
+
+	fn0->bus = bus_a;
+	fn0->devfn = PCI_DEVFN(0, 0);
+	fn2_match->bus = bus_a;
+	fn2_match->devfn = PCI_DEVFN(0, 2);
+	fn2_other_slot->bus = bus_a;
+	fn2_other_slot->devfn = PCI_DEVFN(1, 2);
+	fn2_other_bus->bus = bus_b;
+	fn2_other_bus->devfn = PCI_DEVFN(0, 2);
+
+	c->pdev = fn0;
+	/* Keep sleep active so queuing records a deferred 0-delay recovery without running HW. */
+	KUNIT_EXPECT_EQ(test,
+			centauri_pm_notify(&c->pm_nb, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+
+	mutex_lock(&centauri_owners_lock);
+	list_add_tail(&c->owner_node, &centauri_owners);
+	c->owner_registered = true;
+	mutex_unlock(&centauri_owners_lock);
+
+	/* Mismatched bus or slot must be ignored. */
+	apple_centauri_n1_beta_fault(fn2_other_slot, "kunit-other-slot");
+	apple_centauri_n1_beta_fault(fn2_other_bus, "kunit-other-bus");
+	KUNIT_EXPECT_FALSE(test, c->beta_fault);
+	KUNIT_EXPECT_FALSE(test, c->recover_deferred);
+
+	/* Matching function 2 sets beta_fault and queues immediate (0-delay) recovery. */
+	apple_centauri_n1_beta_fault(fn2_match, "kunit-beta");
+	KUNIT_EXPECT_TRUE(test, c->beta_fault);
+	KUNIT_EXPECT_TRUE(test, c->recover_deferred);
+	KUNIT_EXPECT_EQ(test, c->recover_deferred_delay, 0UL);
+
+	/* Clean up before leaving sleep so no work runs on synthetic state. */
+	WRITE_ONCE(c->removing, true);
+	mutex_lock(&centauri_owners_lock);
+	list_del_init(&c->owner_node);
+	c->owner_registered = false;
+	mutex_unlock(&centauri_owners_lock);
+	KUNIT_EXPECT_EQ(test,
+			centauri_pm_notify(&c->pm_nb, PM_POST_SUSPEND, NULL),
+			NOTIFY_DONE);
+}
+
 static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_pm_prepare_refuses_active_recovery_test),
 	KUNIT_CASE(centauri_pm_defers_and_requeues_recovery_test),
@@ -407,6 +481,8 @@ static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_ftab_validate_test),
 	KUNIT_CASE(centauri_ftab_entry_test),
 	KUNIT_CASE(centauri_aspm_sync_null_pdev_test),
+	KUNIT_CASE(centauri_boot_stage_needs_warm_reset_test),
+	KUNIT_CASE(centauri_beta_fault_routes_to_owner_test),
 	{}
 };
 

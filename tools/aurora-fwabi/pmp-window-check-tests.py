@@ -41,9 +41,10 @@ def main():
         trees['t6040.dtsi'] += '\n&pmp { apple,sram-keep = <0x61000 0x7d000>; };\n'
     elif arg == 'dt-order':
         old = '"apple,t8132-pmp-v2", "apple,t6000-pmp-v2"'
-        if trees['t8132.dtsi'].count(old) != 1:
+        if trees['t8132-aurora.dtsi'].count(old) != 1:
             raise SystemExit('DT mutation did not apply')
-        trees['t8132.dtsi'] = trees['t8132.dtsi'].replace(old, '"apple,t6000-pmp-v2", "apple,t8132-pmp-v2"')
+        trees['t8132-aurora.dtsi'] = trees['t8132-aurora.dtsi'].replace(
+            old, '"apple,t6000-pmp-v2", "apple,t8132-pmp-v2"')
     elif arg == 'update':
         facts['builds']['26B131']['t8132'][1] = '0x67000'
     elif arg == 'fixed-move':

@@ -678,7 +678,8 @@ pub(crate) fn add_compute_scs_to_plan(
     Ok(())
 }
 
-const G18_RENDER_SCRATCH_MAX_TILE_BYTES: u32 = 8192;
+const G18_RENDER_SCRATCH_MAX_TILE_BYTES: u32 = 131072;
+const G18_RENDER_SCRATCH_MAX_MSAA_TILE_BYTES: u32 = 98304;
 
 #[derive(Clone, Copy)]
 struct GraphicsProgram {
@@ -725,20 +726,23 @@ fn size_render_stage(
     desc: &[u32; 23],
     minimum: bool,
     uscs: u32,
+    floor_word: u64,
 ) -> Result<RenderStageSizing> {
     let d = desc.map(u64::from);
     let h = &d[8..16];
-    let header = h.iter().sum::<u64>()
+    let header = (h.iter().sum::<u64>()
         + d[16]
         + ((h[1] + 131) >> 7)
         + ((h[2] + h[3] + 127) >> 7)
         + ((h[4] + h[5] + 127) >> 7)
-        + ((h[6] + h[2] + h[7] + d[16] + 127) >> 7);
+        + ((h[6] + h[2] + h[7] + d[16] + 127) >> 7))
+        .max(floor_word >> 16);
     let (first, counter) = if minimum {
         (d[1], d[0] + d[19])
     } else {
         (d[5], d[4] + d[1] + d[19])
     };
+    let first = first.max(floor_word & 0xffff);
     let uscs64 = u64::from(uscs);
     let max_chunks = (UMA_MAX_BYTES / 0x1_0000 / uscs64) * 64;
     let chunks = (counter + header + 3 + 63) & !63;
@@ -774,8 +778,8 @@ fn render_scratch_descriptors(
             *a = (*a).max(*b);
         }
     }
-    let kib = (tile_bytes + 1023) / 1024;
-    let pages = (tile_bytes + 8191) / 8192;
+    let kib = tile_bytes.div_ceil(1024);
+    let pages = tile_bytes.div_ceil(8192);
     let mut passed = main;
     passed[0x44 / 4] = passed[0x44 / 4].checked_add(kib)?;
     passed[0x84 / 4] = passed[0x84 / 4].checked_add(kib.checked_mul(11)?)?;
@@ -803,19 +807,30 @@ pub(crate) fn plan_render_scratch_uapi(
     if uscs == 0 || uscs > UMA_MAX_USCS {
         return Err(EINVAL);
     }
-    if pkt.samples != 1
-        || pkt.layers != 1
-        || pkt.utile_width_px != 32
-        || pkt.utile_height_px != 32
+    if !matches!(pkt.samples, 1 | 2 | 4)
+        || pkt.layers == 0
+        || !matches!(
+            (pkt.utile_width_px, pkt.utile_height_px),
+            (16, 16) | (32, 16) | (32, 32)
+        )
     {
-        return Err(EOPNOTSUPP);
+        return Err(EINVAL);
     }
-    let tile_bytes = 32u32 * 32u32 * u32::from(pkt.sample_size_bytes);
+    let tile_bytes = u32::from(pkt.utile_width_px)
+        .checked_mul(u32::from(pkt.utile_height_px))
+        .and_then(|v| v.checked_mul(u32::from(pkt.samples)))
+        .and_then(|v| v.checked_mul(u32::from(pkt.sample_size_bytes)))
+        .ok_or(EINVAL)?;
+    let max_tile_bytes = if pkt.samples > 1 {
+        G18_RENDER_SCRATCH_MAX_MSAA_TILE_BYTES
+    } else {
+        G18_RENDER_SCRATCH_MAX_TILE_BYTES
+    };
     if raw.version != 1
         || raw.flags != 3
         || raw.reserved != [0; 4]
         || tile_bytes == 0
-        || tile_bytes > G18_RENDER_SCRATCH_MAX_TILE_BYTES
+        || tile_bytes > max_tile_bytes
     {
         return Err(EINVAL);
     }
@@ -854,13 +869,23 @@ pub(crate) fn plan_render_scratch_uapi(
     }
     let (ta_desc, d3_desc) =
         render_scratch_descriptors(vertex, fragment, &tiles, tile_bytes).ok_or(EINVAL)?;
+    /*
+     * Multisampled renders require at least the native MSAA4 fragment size
+     * class/count floor (`MSAA4_FRAGMENT_RESOURCE_WORD`); below it small
+     * 8B/16B MSAA passes fault into firmware recovery.
+     */
+    let fs_floor = if pkt.samples > 1 {
+        MSAA4_FRAGMENT_RESOURCE_WORD
+    } else {
+        0
+    };
     let ideal = [
-        size_render_stage(&ta_desc, false, uscs)?,
-        size_render_stage(&d3_desc, false, uscs)?,
+        size_render_stage(&ta_desc, false, uscs, 0)?,
+        size_render_stage(&d3_desc, false, uscs, fs_floor)?,
     ];
     let minimum = [
-        size_render_stage(&ta_desc, true, uscs)?,
-        size_render_stage(&d3_desc, true, uscs)?,
+        size_render_stage(&ta_desc, true, uscs, 0)?,
+        size_render_stage(&d3_desc, true, uscs, fs_floor)?,
     ];
     let owned_bytes = (DEFAULT_RENDER_BLOCKS as u64) * (UMA_BLOCK_BYTES as u64);
     let owned_chunks = RENDER_CHUNK_COUNTERS[1];

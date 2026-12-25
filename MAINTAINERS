@@ -2134,6 +2134,7 @@ L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 T:	git git://anongit.freedesktop.org/drm/drm-misc
 F:	Documentation/ABI/testing/sysfs-class-drm-apple-cutout
+F:	Documentation/ABI/testing/sysfs-class-drm-apple-fp16-headroom
 F:	Documentation/ABI/testing/sysfs-driver-apple-dcp
 F:	Documentation/devicetree/bindings/display/apple,dcp-typec-routes.yaml
 F:	Documentation/gpu/apple-dcp-*.rst
@@ -2918,10 +2919,12 @@ F:	drivers/i2c/busses/i2c-pasemi-core.c
 F:	drivers/i2c/busses/i2c-pasemi-platform.c
 F:	drivers/input/misc/macsmc-input.c
 F:	drivers/input/touchscreen/apple_z2.c
+F:	drivers/iommu/apple-dart-cio*
+F:	drivers/iommu/apple-dart-core.c
+F:	drivers/iommu/apple-dart-internal.h
 F:	drivers/iommu/apple-dart-power.h
 F:	drivers/iommu/apple-dart-sleep.c
 F:	drivers/iommu/apple-dart-test.c
-F:	drivers/iommu/apple-dart.c
 F:	drivers/iommu/apple-dart.kunitconfig
 F:	drivers/iommu/apple_dart_ave_text_test.dtso
 F:	drivers/iommu/apple_dart_clients_test.dtso
@@ -2931,9 +2934,7 @@ F:	drivers/irqchip/irq-apple-aic.c
 F:	drivers/mfd/macsmc*.c
 F:	drivers/nfc/.kunitconfig
 F:	drivers/nfc/apple-stockholm*.c
-F:	drivers/nvme/host/apple-kunit.c
-F:	drivers/nvme/host/apple.c
-F:	drivers/nvme/host/apple.kunitconfig
+F:	drivers/nvme/host/apple*
 F:	drivers/nvmem/apple-efuses.c
 F:	drivers/nvmem/apple-spmi-nvmem-test.c
 F:	drivers/nvmem/apple-spmi-nvmem.c
@@ -2965,12 +2966,15 @@ F:	tools/spi/apple-spi-clock-test.py
 F:	drivers/spmi/spmi-apple-controller.c
 F:	drivers/thermal/apple-pmp*
 F:	drivers/thunderbolt/.kunitconfig.apple-dpin
+F:	drivers/thunderbolt/apple-cio*
 F:	drivers/thunderbolt/apple-dpin*
+F:	drivers/thunderbolt/apple-router-sleep.*
 F:	drivers/thunderbolt/apple.c
 F:	tools/asahi/tb-ctl-match-tests.py
 F:	drivers/usb/dwc3/dwc3-apple-state-test.c
 F:	drivers/usb/dwc3/dwc3-apple-state.h
 F:	drivers/usb/dwc3/dwc3-apple.c
+F:	drivers/usb/typec/tipd/apple.*
 F:	drivers/usb/typec/tipd/spmi.c
 F:	drivers/video/backlight/apple_dwi_bl.c
 F:	drivers/watchdog/apple_wdt.c
