@@ -2971,6 +2971,7 @@ F:	tools/asahi/tb-ctl-match-tests.py
 F:	drivers/usb/dwc3/dwc3-apple-state-test.c
 F:	drivers/usb/dwc3/dwc3-apple-state.h
 F:	drivers/usb/dwc3/dwc3-apple.c
+F:	drivers/usb/typec/tipd/apple.*
 F:	drivers/usb/typec/tipd/spmi.c
 F:	drivers/video/backlight/apple_dwi_bl.c
 F:	drivers/watchdog/apple_wdt.c
