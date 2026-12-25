@@ -723,8 +723,7 @@ static enum hrtimer_restart apple_pmp_poll_timer(struct hrtimer *timer)
 
 static const struct apple_pmp_cooling_limits *apple_pmp_board_limits(void)
 {
-	return pmp_thermal.power.unbudgeted ?
-		&apple_pmp_limits_default : &apple_pmp_limits_fanless;
+	return apple_pmp_cooling_limits_for(!pmp_thermal.power.unbudgeted);
 }
 
 static int apple_pmp_smc_thermal_notify(struct notifier_block *nb,
