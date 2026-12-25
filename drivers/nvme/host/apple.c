@@ -518,18 +518,43 @@ static void apple_nvme_put_resource_owner(void *data)
 		kref_put(&anv->ref, apple_nvme_release);
 }
 
-static bool apple_nvme_can_adopt_rtkit(struct apple_nvme *anv)
+/* What a running ANS and its NVMe controller look like to a kernel that didn't start them. */
+enum apple_nvme_readiness {
+	/* The coprocessor is stopped, or its firmware hasn't booted. */
+	APPLE_NVME_NOT_BOOTED,
+	/* The controller reports a fatal status. */
+	APPLE_NVME_FATAL,
+	/* CC.EN and CSTS.RDY disagree: the controller is starting or stopping. */
+	APPLE_NVME_CHANGING,
+	APPLE_NVME_DISABLED,
+	APPLE_NVME_ENABLED,
+};
+
+/* Only reads registers. What each state means for an adoption is up to the caller. */
+static enum apple_nvme_readiness apple_nvme_readiness(struct apple_nvme *anv)
 {
+	bool enabled, ready;
 	u32 cc, csts;
 
-	if (!anv->hw->needs_ioq_registers ||
-	    !(readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL) &
+	if (!(readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL) &
 	      APPLE_ANS_COPROC_CPU_CONTROL_RUN) ||
 	    readl(anv->mmio_nvme + APPLE_ANS_BOOT_STATUS) != APPLE_ANS_BOOT_STATUS_OK)
-		return false;
+		return APPLE_NVME_NOT_BOOTED;
 	cc = readl(anv->mmio_nvme + NVME_REG_CC);
 	csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
 	if (csts & NVME_CSTS_CFS)
+		return APPLE_NVME_FATAL;
+
+	enabled = cc & NVME_CC_ENABLE;
+	ready = csts & NVME_CSTS_RDY;
+	if (enabled != ready)
+		return APPLE_NVME_CHANGING;
+	return enabled ? APPLE_NVME_ENABLED : APPLE_NVME_DISABLED;
+}
+
+static bool apple_nvme_can_adopt_rtkit(struct apple_nvme *anv)
+{
+	if (!anv->hw->needs_ioq_registers)
 		return false;
 
 	/*
@@ -537,9 +562,8 @@ static bool apple_nvme_can_adopt_rtkit(struct apple_nvme *anv)
 	 * controller requires the producer's explicit live-session contract.
 	 * Borrowed buffers still require reserved RAM and protected SART ranges.
 	 */
-	if (anv->handoff_disabled)
-		return !(cc & NVME_CC_ENABLE) && !(csts & NVME_CSTS_RDY);
-	return (cc & NVME_CC_ENABLE) && (csts & NVME_CSTS_RDY);
+	return apple_nvme_readiness(anv) ==
+	       (anv->handoff_disabled ? APPLE_NVME_DISABLED : APPLE_NVME_ENABLED);
 }
 
 static int apple_nvme_read_handoff(struct apple_nvme *anv)
@@ -4827,17 +4851,7 @@ static int apple_nvme_suspend_late(struct device *dev)
  */
 static bool apple_nvme_can_adopt_restored_rtkit(struct apple_nvme *anv)
 {
-	u32 csts;
-
-	if (!(readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL) &
-	      APPLE_ANS_COPROC_CPU_CONTROL_RUN) ||
-	    readl(anv->mmio_nvme + APPLE_ANS_BOOT_STATUS) != APPLE_ANS_BOOT_STATUS_OK)
-		return false;
-	csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
-	if (csts & NVME_CSTS_CFS)
-		return false;
-	return !(readl(anv->mmio_nvme + NVME_REG_CC) & NVME_CC_ENABLE) &&
-	       !(csts & NVME_CSTS_RDY);
+	return apple_nvme_readiness(anv) == APPLE_NVME_DISABLED;
 }
 
 static int apple_nvme_restore_post_m4(struct apple_nvme *anv)
