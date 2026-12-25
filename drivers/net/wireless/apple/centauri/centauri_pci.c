@@ -651,12 +651,12 @@ static const struct file_operations centauri_boot_fops = {
 };
 
 /*
- * The N1's bring-up is three debugfs writes unless it is driven automatically:
+ * The N1's bring-up is three steps, which debugfs can also run one by one:
  * ROM boot (load the FTAB image), a port cycle (stage 4 -> 1), then the IPC
  * start that enumerates functions 1 and 2 and registers the Wi-Fi netdev.
  * Run that sequence once from probe so the radio comes up without a
- * user-space helper. Failures leave the debugfs steps usable, as before, and
- * the status file keeps reporting the firmware state the Wi-Fi code reads.
+ * user-space helper or debugfs. With debugfs, a failure leaves its steps usable
+ * and its status file reports the firmware state the Wi-Fi code reads.
  */
 static void centauri_boot_worker(struct work_struct *work)
 {
