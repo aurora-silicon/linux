@@ -26,6 +26,7 @@ u8 *sep_map_ool(struct device *dev, u64 pa, size_t size);
 void sep_unmap_ool(u8 *ptr);
 int sep_handoff_publish(struct device *dev, const u8 *log, size_t size);
 void sep_handoff_unpublish(struct device *dev);
+bool sep_boot_security_enforcing(void);
 
 /* -- application-key files and waits ------------------------------------ */
 

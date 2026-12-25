@@ -43,6 +43,7 @@ mod os_identity;
 mod pm;
 mod pnon;
 mod pnon_dev;
+mod policy_seal;
 mod profile;
 mod proto;
 mod ready;
@@ -635,6 +636,10 @@ struct SepData {
     pnon_named: Atomic<bool>,
     pnon_layout: Atomic<u32>,
     pnon_done: Atomic<bool>,
+    #[pin]
+    pnon_init_lock: Mutex<()>,
+    #[pin]
+    pnon_digest: Mutex<Option<[u8; pnon::DIGEST_LEN]>>,
     /// One request at a time on the endpoint (see `pnon::pnon_call`).
     #[pin]
     pnon_serial: Mutex<()>,
@@ -1169,6 +1174,8 @@ impl SepData {
                 pnon_named: Atomic::new(false),
                 pnon_layout: Atomic::new(0),
                 pnon_done: Atomic::new(false),
+                pnon_init_lock <- new_mutex!(()),
+                pnon_digest <- new_mutex!(None),
                 pnon_serial <- new_mutex!(()),
                 pnon_dev <- new_mutex!(None),
                 attest_dev <- new_mutex!(None),

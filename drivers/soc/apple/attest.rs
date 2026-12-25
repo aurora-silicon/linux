@@ -2,7 +2,7 @@
 //! Read-only machine attestation. See include/uapi/linux/apple_sep_attest.h.
 //! Userspace supplies a challenge, never a key, request frame or DER.
 
-use crate::{pnon, refkey, shim, SepData};
+use crate::{pnon, policy_seal, refkey, shim, Secret, SepData};
 use kernel::{
     ffi::{c_int, c_long, c_uint, c_ulong, c_void},
     ioctl::{_IOR, _IOWR},
@@ -15,12 +15,21 @@ const ATTEST_INFO_CMD: u32 = _IOR::<[u8; 96]>(b'A' as u32, 0);
 const ATTEST_OSKA_DAK_CMD: u32 = _IOWR::<[u8; 64]>(b'A' as u32, 1);
 const ATTEST_PNON_RO_CMD: u32 = _IOWR::<[u8; 16]>(b'A' as u32, 2);
 const ATTEST_MBL_READ_CMD: u32 = _IOWR::<[u8; 16]>(b'A' as u32, 3);
+const ATTEST_POLICY_INFO_CMD: u32 =
+    _IOR::<[u8; policy_seal::POLICY_INFO_SIZE]>(b'A' as u32, 4);
+const ATTEST_POLICY_SEAL_CMD: u32 =
+    _IOWR::<[u8; policy_seal::POLICY_SEAL_SIZE]>(b'A' as u32, 5);
+const ATTEST_POLICY_UNSEAL_CMD: u32 =
+    _IOWR::<[u8; policy_seal::POLICY_UNSEAL_SIZE]>(b'A' as u32, 6);
 
 fn argument_size(cmd: u32) -> Result<usize> {
     match cmd {
         ATTEST_INFO_CMD => Ok(96),
         ATTEST_OSKA_DAK_CMD => Ok(64),
         ATTEST_PNON_RO_CMD | ATTEST_MBL_READ_CMD => Ok(16),
+        ATTEST_POLICY_INFO_CMD => Ok(policy_seal::POLICY_INFO_SIZE),
+        ATTEST_POLICY_SEAL_CMD => Ok(policy_seal::POLICY_SEAL_SIZE),
+        ATTEST_POLICY_UNSEAL_CMD => Ok(policy_seal::POLICY_UNSEAL_SIZE),
         _ => Err(ENOTTY),
     }
 }
@@ -112,6 +121,25 @@ impl SepData {
             return UserSlice::new(UserPtr::from_addr(arg), size)
                 .writer()
                 .write_slice(&self.attest_info());
+        }
+        if cmd == ATTEST_POLICY_INFO_CMD {
+            return UserSlice::new(UserPtr::from_addr(arg), size)
+                .writer()
+                .write_slice(&self.attest_policy_info());
+        }
+        if cmd == ATTEST_POLICY_SEAL_CMD || cmd == ATTEST_POLICY_UNSEAL_CMD {
+            let mut req = Secret(KVec::from_elem(0u8, size, GFP_KERNEL)?);
+            UserSlice::new(UserPtr::from_addr(arg), size)
+                .reader()
+                .read_slice(&mut req.0)?;
+            if cmd == ATTEST_POLICY_SEAL_CMD {
+                self.attest_policy_seal(&mut req.0)?;
+            } else {
+                self.attest_policy_unseal(&mut req.0)?;
+            }
+            return UserSlice::new(UserPtr::from_addr(arg), size)
+                .writer()
+                .write_slice(&req.0);
         }
         let mut a = [0; 64];
         UserSlice::new(UserPtr::from_addr(arg), size)
@@ -209,16 +237,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_four_commands_and_three_policy_reads() {
+    fn only_seven_commands_and_three_policy_reads() {
         assert_eq!(argument_size(0x8060_4100), Ok(96));
         assert_eq!(argument_size(0xc040_4101), Ok(64));
         assert_eq!(argument_size(0xc010_4102), Ok(16));
         assert_eq!(argument_size(0xc010_4103), Ok(16));
+        assert_eq!(argument_size(0x8090_4104), Ok(144));
+        assert_eq!(argument_size(0xc220_4105), Ok(544));
+        assert_eq!(argument_size(0xc228_4106), Ok(552));
         for cmd in [
             0,
             0xc060_4100,
             0xc010_4101,
             0xc010_4104,
+            0xc220_4107,
             0xc020_5001,
             u32::MAX,
         ] {
