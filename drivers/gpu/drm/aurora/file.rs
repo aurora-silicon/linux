@@ -766,8 +766,8 @@ impl AuroraFile {
                     );
         }
         /* Split passes can depend on attachments even on a single M5 render pair. */
-        let pairs = reg.spec.queue_render_pairs(reg.topo.num_clusters_total, reg.topo.num_cores_total);
-        let render_limits = crate::ring::RenderLimits::for_queue(reg.spec, pairs);
+        let render_limits =
+            crate::ring::RenderLimits::for_queue(reg.spec, reg.spec.render_pairs());
         if render_limits.attachments {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_ATTACHMENTS);

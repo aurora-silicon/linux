@@ -521,6 +521,97 @@ pub(crate) const fn sksm_idle_render_freelist_release(spec: &ChipSpec) -> bool {
     spec.is_j813_forms() && !spec.is_hal400()
 }
 
+/// Maximum distinct active render-pair fragment QIDs tracked per VM on Common26 (`j813_forms`)
+/// SKSM firmware before transitive folding.
+pub(crate) const J813_LAST_FRAG_MAX: usize = 8;
+
+/// Cross-VM render fragment serialization state for Common26 (`j813_forms`) SKSM firmware.
+///
+/// On Common26 firmware, ISP parameter fetch (requestor `0x9a`) faults when one VM's tiling
+/// runs concurrently with a different VM's fragment pass (different UAT VM slot / ASID).
+/// Render pairs belonging to the same VM share one UAT address space and may overlap freely;
+/// tracking every fragment QID published by the active VM ensures that when another VM next
+/// submits a render, its tiling waits in class 2 on all of the previous VM's last fragment
+/// kicks across every active pair.
+pub(crate) struct J813LastFragment {
+    reset_gen: u64,
+    vm_id: u32,
+    kicks: [(u32, u64); J813_LAST_FRAG_MAX],
+    len: usize,
+}
+
+impl J813LastFragment {
+    pub(crate) const fn new() -> Self {
+        Self { reset_gen: 0, vm_id: 0, kicks: [(0, 0); J813_LAST_FRAG_MAX], len: 0 }
+    }
+
+    /// Collects the `(fs_qid, kick_ts)` fragment kicks that a tiling kick of `vm_id` on
+    /// `(ta_qid, fs_qid)` must wait for in class 2.
+    ///
+    /// - Same VM: returns `0` waits so same-VM render pairs overlap freely, unless the active
+    ///   VM already tracks `J813_LAST_FRAG_MAX` distinct fragment QIDs and introduces a new one
+    ///   (in which case it waits on the oldest slot so [`Self::record`] can fold it out
+    ///   transitively).
+    /// - Different VM: returns every tracked fragment kick of the previous VM.
+    /// - Different `reset_gen`: pre-reset kicks are stale and return `0`.
+    pub(crate) fn waits_for(
+        &self,
+        reset_gen: u64,
+        vm_id: u32,
+        ta_qid: u32,
+        fs_qid: u32,
+        out: &mut [(u32, u64); J813_LAST_FRAG_MAX],
+    ) -> usize {
+        if self.len == 0 || self.reset_gen != reset_gen {
+            return 0;
+        }
+        if self.vm_id == vm_id {
+            if self.len < J813_LAST_FRAG_MAX
+                || self.kicks[..self.len].iter().any(|&(q, _)| q == fs_qid)
+            {
+                return 0;
+            }
+            let (q, ts) = self.kicks[0];
+            if q != fs_qid && q != ta_qid {
+                out[0] = (q, ts);
+                return 1;
+            }
+            return 0;
+        }
+        let mut n = 0usize;
+        for &(q, ts) in &self.kicks[..self.len] {
+            if q != fs_qid && q != ta_qid {
+                out[n] = (q, ts);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Records the newly published fragment kick `(fs_qid, kick_ts)` for `vm_id` in `reset_gen`.
+    pub(crate) fn record(&mut self, reset_gen: u64, vm_id: u32, fs_qid: u32, kick_ts: u64) {
+        let ts = kick_ts & ((1u64 << 40) - 1);
+        if self.len == 0 || self.reset_gen != reset_gen || self.vm_id != vm_id {
+            self.reset_gen = reset_gen;
+            self.vm_id = vm_id;
+            self.kicks[0] = (fs_qid, ts);
+            self.len = 1;
+            return;
+        }
+        if let Some(slot) = self.kicks[..self.len].iter_mut().find(|(q, _)| *q == fs_qid) {
+            slot.1 = ts;
+            return;
+        }
+        if self.len < J813_LAST_FRAG_MAX {
+            self.kicks[self.len] = (fs_qid, ts);
+            self.len += 1;
+            return;
+        }
+        self.kicks.copy_within(1.., 0);
+        self.kicks[J813_LAST_FRAG_MAX - 1] = (fs_qid, ts);
+    }
+}
+
 #[inline]
 pub(crate) const fn is_sksm_render_qid(qid: u32) -> bool {
     qid < SKSM_COMP_QID_BASE
@@ -5954,11 +6045,11 @@ pub(crate) struct Firmware {
     classic_initbm_live: Arc<AtomicU32>,
     #[pin]
     sksm_tx: Mutex<KBox<SksmTxState>>,
-    /// Last fragment kick `(fs_qid << 40) | (kick_ts & 0xff_ffff_ffff)` published on a J813/J704
-    /// board: every cross-pair TA kick waits on it with class 2 (stock `CrossPairOrder::All`).
-    /// Taken before `sksm_tx`.
+    /// Active VM's last fragment kicks on Common26 (`j813_forms`) SKSM firmware: cross-VM TA
+    /// kicks wait on every recorded fragment kick of the previous VM in class 2, while same-VM
+    /// render pairs overlap freely. Taken before `sksm_tx`.
     #[pin]
-    pub(crate) j813_last_fragment: Mutex<u64>,
+    pub(crate) j813_last_fragment: Mutex<J813LastFragment>,
     #[pin]
     qids: SpinLockIrq<QidPool>,
     qid_ts: KBox<[AtomicU64; MAX_QIDS as usize]>,
@@ -6657,7 +6748,7 @@ impl Firmware {
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
-                j813_last_fragment <- new_mutex!(0),
+                j813_last_fragment <- new_mutex!(J813LastFragment::new()),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
                 }),
