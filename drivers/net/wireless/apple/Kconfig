@@ -7,20 +7,23 @@ config WLAN_VENDOR_APPLE
 
 if WLAN_VENDOR_APPLE
 config APPLE_CENTAURI
-	tristate "Apple N1 Centauri experimental J813 Wi-Fi"
+	tristate "Apple N1 Centauri Wi-Fi on T8142 and T8152 (experimental)"
 	depends on ARCH_APPLE || COMPILE_TEST
-	depends on PCI && CFG80211 && DEBUG_FS
+	depends on PCI && CFG80211
 	depends on MFD_MACSMC
 	select FW_LOADER
 	help
-	  Experimental Apple N1 PCIe and ACIPC Wi-Fi support for the J813
-	  MacBook Air. Firmware boot, ring setup and connection setup currently
-	  use debugfs and the tools/aurora/j813 workbench. The tested single-link
-	  WPA2 setup completes DHCP and bidirectional traffic. Suspend/resume,
-	  roaming and automatic startup are not yet qualified.
+	  Experimental Wi-Fi support for the Apple N1 in Macs with a T8142 or
+	  T8152 (J813, J815, J873g, J804 and J833ct). The driver starts the N1's
+	  firmware when it probes, then registers a cfg80211 station interface.
 
-	  The firmware and per-device calibration are private external inputs.
-	  This driver does not include Bluetooth HCI support.
+	  The firmware image, which includes the per-device calibration, is not
+	  part of the kernel: it is loaded from apple/centauri/ in the firmware
+	  directory. Bluetooth is a separate driver, BT_CENTAURI, which needs
+	  this one to start the firmware.
+
+	  With DEBUG_FS the driver also provides files to repeat the startup
+	  steps by hand, read its counters and keep the firmware's crash data.
 
 	  To build as a module, choose M; the module is apple_centauri.
 

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-obj-$(CONFIG_APPLE_MCC_BOOT_DMA) += mcc-boot-dma.o
-
 obj-$(CONFIG_APPLE_J613_DISPLAY_SYNC) += j613-display.o
 
 obj-$(CONFIG_APPLE_PANEL_NOTCH) += panel-notch.o
@@ -18,8 +16,6 @@ obj-$(CONFIG_APPLE_MAILBOX) += apple-mailbox.o
 apple-mailbox-y = mailbox.o
 
 obj-$(CONFIG_APPLE_PMGR_MISC)	+= apple-pmgr-misc.o
-
-obj-$(CONFIG_APPLE_CLUSTER_PWRGATE) += apple-cluster-pwrgate.o
 
 obj-$(CONFIG_APPLE_SOC_SLEEP) += apple-sleep.o
 obj-$(CONFIG_APPLE_SOC_SLEEP) += t6050-aop.o
@@ -81,9 +77,6 @@ apple-pmp-y := pmp.o pmp-export.o pmp-display.o pmp-telemetry.o
 obj-$(CONFIG_APPLE_PMP_T8103) += pmp-t8103.o
 obj-$(CONFIG_APPLE_T8132_PLATFORM_HANDOFF) += t8132-platform-handoff.o t8132-platform-data.dtb.o
 obj-$(CONFIG_APPLE_T8132_PLATFORM_KUNIT_TEST) += t8132-platform-test.o
-
-obj-$(CONFIG_APPLE_MCC) += apple-mcc.o
-apple-mcc-y := mcc.o
 
 obj-$(CONFIG_APPLE_CLPC) += clpc.o
 

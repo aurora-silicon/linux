@@ -473,6 +473,12 @@ struct apple_pcie_port {
 	unsigned long		adopted_slots;	/* adopt_link: RID2SID slots routed (slot == SID) */
 	bool			supports_clkreq; /* adopt_link: CLKREQ# wired and muxed */
 	struct gpio_desc	*pwren;		/* adopt_link: endpoint power, if Linux trained */
+	u32			pwren_off_ms;	/* cold train: power-off discharge wait */
+	u32			pwren_on_ms;	/* cold train / wake: power-on Tpvperl wait */
+	u8			cold_bus;	/* cold train: target secondary bus */
+	bool			cold_boot;	/* phased init: brought up cold at boot */
+	bool			cold_link_up;	/* phased init: link trained */
+	unsigned long		cold_link_at;	/* phased init: jiffies when link rose */
 	bool			powered;	/* cold train: pwren raised, port not parked yet */
 	struct device		*cold_dart;	/* a parked port's DART: gated while the port is parked */
 	struct pci_dev		*cold_pm_hold;	/* runtime PM disabled until the port returns */
