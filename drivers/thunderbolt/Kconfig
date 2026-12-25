@@ -81,6 +81,7 @@ config USB4_APPLE_SOC
 	depends on OF && APPLE_RTKIT
 	depends on TYPEC
 	depends on PCIE_APPLE
+	depends on USB || !USB
 	select APPLE_TUNABLE
 	help
 	  Say Y here to add support for the USB4 and Thunderbolt host
@@ -99,5 +100,16 @@ config USB4_APPLE_DPIN_KUNIT_TEST
 	  the pre-extraction driver, and the DP IN policy a router description
 	  and its connector wiring select.
 	  The tests use no live Apple devices or hardware register access.
+
+config USB4_APPLE_LINK_LOST_KUNIT_TEST
+	tristate "Apple link-lost port restart tests" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Test when the Apple Silicon USB4/Thunderbolt driver may restart a
+	  port whose peer link went away with the cable attached: not while
+	  the cable partner is a USB device on the port itself, and only once
+	  such a device has been gone for a while.
+	  The tests use no hardware and run on any architecture.
 
 endif # USB4
