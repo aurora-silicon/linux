@@ -67,13 +67,16 @@ Know before use:
 - Whether a volume survives suspend is not known.
 - Keep a header backup too, for this Mac:
   `cryptsetup luksHeaderBackup /dev/nvme0n1p7 --header-backup-file FILE`.
-- `cryptsetup open` and `/etc/crypttab` fail on these volumes, because dm-crypt
-  does not have the cipher. There is no initramfs hook yet.
-- Do not run `cryptsetup reencrypt` on them. It cannot read the data and leaves
-  it as it is, but with `--cipher` it first marks the header, and with
-  `--decrypt` it overwrites it. The volume then does not open until
-  `cryptsetup luksHeaderRestore` puts the backup back. To change the volume's
-  key, make a new volume. Changing a passphrase does not change the secret.
+- `cryptsetup open` fails on FileVault SEP ANS volumes because dm-crypt does
+  not have the `aurora_sep_ans-xts-plain64` cipher. For root volumes, install
+  the included dracut or mkinitcpio hook (`make install-initrd`) and pass
+  `aurora.sep.ans.uuid=<UUID> aurora.sep.ans.name=<NAME>` (configured
+  automatically by `enable-root`).
+- Do not run `cryptsetup reencrypt` directly on ANS volumes. It cannot read
+  the data and leaves it as it is, but with `--cipher` it first marks the
+  header, and with `--decrypt` it overwrites it. Use `aurora-sep-luks migrate`
+  and `aurora-sep-luks disable-root` instead. Changing a passphrase does not
+  change the secret.
 - As with every XTS volume, the data is encrypted but not authenticated.
 - Each new key makes the enclave write records to its xART storage, which macOS
   shares. How to remove them is not known. On MacBook Neo (J700), `NEW_KEK`
@@ -102,6 +105,63 @@ Know before use:
 "Made on another Mac, or before a restore?" is only about opening a key that
 exists already. If neither is so, look in the kernel log for a refusal by the
 guard; the enclave may want to write then, too.
+
+## Live / crash-safe migration and root encryption toggle
+
+### Migrating between Software LUKS2 and FileVault SEP ANS
+
+```sh
+# Software LUKS2 (aes-xts-plain64) -> FileVault SEP ANS (inline NVMe hardware)
+sudo aurora-sep-luks migrate --to-ans --experimental /dev/nvme0n1p7
+
+# FileVault SEP ANS -> Software LUKS2 (portable across machines)
+sudo aurora-sep-luks migrate --to-sw /dev/nvme0n1p7
+
+# Inspect preconditions and journal layout without writing
+sudo aurora-sep-luks migrate --to-ans --dry-run /dev/nvme0n1p7
+
+# Resume after a power cut or interruption
+sudo aurora-sep-luks migrate --resume /dev/nvme0n1p7
+```
+
+In-place migration uses ping-pong double-buffered 4 KiB SHA-256 checkpoints and
+a ciphertext-only hotzone backup inside unused LUKS2 keyslot slack before
+modifying each chunk in place. No plaintext volume key ever touches disk (the
+target key is AES-256-GCM wrapped under the source key inside the checkpoint).
+While migration is running, the header carries the mandatory requirement
+`"aurora-migrate-in-progress"`, preventing accidental activation until
+`migrate --resume` completes.
+
+### Enabling or disabling encryption on an existing Btrfs root
+
+```sh
+# Encrypt an existing Btrfs root in FileVault SEP ANS mode (or --mode sw):
+# On a live mounted root, shrinks Btrfs by -32M, pre-mints the SEP ANS header
+# (while xART is writable), stages /boot/aurora-sep-luks/stage.conf, updates
+# /etc/{crypttab,fstab,default/grub.d,kernel/cmdline}, and rebuilds initramfs.
+sudo aurora-sep-luks enable-root --mode ans --experimental /dev/nvme0n1p7
+
+# Offline execution on an unmounted Btrfs root partition:
+sudo aurora-sep-luks enable-root --mode sw --offline /dev/nvme0n1p7
+
+# Decrypt either an ANS or SW LUKS2 root back to plaintext Btrfs (with a
+# persistent detached header on /boot for power-cut recovery) and resize max:
+sudo aurora-sep-luks disable-root /dev/nvme0n1p7
+```
+
+Because `APPLE_SEP_ANS_CREATE` is refused inside the initramfs, live-staged
+`enable-root --mode ans` mints the SEP volume key on the running OS and saves
+the passphrase-protected LUKS2 header (`0600`) to `/boot/aurora-sep-luks/`.
+During early boot, the dracut (`initrd/dracut/90aurora-sep-luks/`) or
+mkinitcpio (`initrd/mkinitcpio/`) hook runs `aurora-sep-luks stage-exec`
+before mounting `/sysroot`, automatically resuming if a previous boot was
+interrupted by power loss.
+
+Install the initramfs hooks with:
+
+```sh
+sudo make install install-initrd
+```
 
 ## On-disk format
 

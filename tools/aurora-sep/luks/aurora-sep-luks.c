@@ -29,24 +29,16 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "common.h"
 #include "header.h"
 #include "kernel.h"
+#include "migrate.h"
 #include "record.h"
-
-#define HEADER_BYTES	(16U << 20)
-#define UUID_PREFIX	"AURORA-SEP-ANS-"
-#define PASSPHRASE_MAX	512
-#define PIN_MAX		128
+#include "root.h"
 
 /* How long to wait for the enclave after boot. */
 #define WAIT_STEPS	120
 #define WAIT_STEP_MS	500
-
-enum {
-	EXIT_USAGE = 2,
-	EXIT_PASSPHRASE = 3,	/* no keyslot opens */
-	EXIT_ENCLAVE = 4,	/* the enclave refused, or the record is damaged */
-};
 
 static const char usage_text[] =
 "usage: aurora-sep-luks COMMAND\n"
@@ -65,6 +57,49 @@ static const char usage_text[] =
 "  close NAME               remove a mapping and the key the kernel holds\n"
 "  status [NAME | DEVICE]   describe the driver, a mapping or a volume\n"
 "\n"
+"  migrate --to-ans|--to-sw|--resume DEVICE\n"
+"                           crash-safe in-place migration between Software LUKS2 and SEP ANS\n"
+"      --experimental       required for --to-ans\n"
+"      --key-file FILE      passphrase file, or - for stdin\n"
+"      --header-file FILE   detached header file for ANS -> plaintext --resume\n"
+"      --prepared-header F  pre-minted ANS header (for initramfs execution)\n"
+"      --dry-run            verify preconditions and print plan without writing\n"
+"      --yes                do not ask for confirmation\n"
+"      --pbkdf2-iterations N  use PBKDF2 instead of Argon2id for new header\n"
+"\n"
+"  enable-root DEVICE       encrypt a Btrfs root partition (shrinks -32M, updates boot config)\n"
+"      --mode ans|sw        encryption mode (default: ans)\n"
+"      --name NAME          dm-crypt/ANS mapping name (default: root)\n"
+"      --root-dir DIR       target root directory for /etc updates (default: /)\n"
+"      --boot-dir DIR       persistent /boot directory for initramfs staging (default: /boot)\n"
+"      --offline            execute immediately on an unmounted partition\n"
+"      --stage              stage for initramfs execution on next boot\n"
+"      --no-initramfs       skip rebuilding initramfs and bootloader config\n"
+"      --prepared-header F  pre-minted ANS header (for initramfs execution)\n"
+"      --experimental       required for --mode ans\n"
+"      --key-file FILE      passphrase file, or - for stdin\n"
+"      --dry-run            verify preconditions and print plan without writing\n"
+"      --yes                do not ask for confirmation\n"
+"      --pbkdf2-iterations N  use PBKDF2 instead of Argon2id\n"
+"\n"
+"  disable-root DEVICE      decrypt a LUKS2 (ANS or SW) root back to plaintext Btrfs\n"
+"      --name NAME          mapping name to remove from /etc/crypttab (default: root)\n"
+"      --header-file FILE   persistent detached header path for crash recovery\n"
+"      --root-dir DIR       target root directory for /etc updates (default: /)\n"
+"      --boot-dir DIR       persistent /boot directory (default: /boot)\n"
+"      --offline            execute immediately on an unmounted partition\n"
+"      --stage              stage for initramfs execution on next boot\n"
+"      --no-initramfs       skip rebuilding initramfs and bootloader config\n"
+"      --key-file FILE      passphrase file, or - for stdin\n"
+"      --dry-run            verify preconditions and print plan without writing\n"
+"      --yes                do not ask for confirmation\n"
+"\n"
+"  stage-exec               execute staged root encryption/decryption/migration (initramfs)\n"
+"      --boot-dir DIR       boot directory containing aurora-sep-luks/stage.conf\n"
+"      --root-dir DIR       optional root directory for /etc updates\n"
+"      --key-file FILE      passphrase file, or - for stdin\n"
+"      --no-initramfs       skip initramfs rebuild\n"
+"\n"
 "  probe create FILE        have the enclave make a key; its secret goes to FILE\n"
 "  probe check FILE         have it open the key again\n"
 "  probe refuse FILE        show it one wrong secret, which it must refuse\n"
@@ -79,7 +114,7 @@ static const char usage_text[] =
 "passphrase or token opens the volume, 4 the enclave refused.\n";
 
 [[gnu::format(printf, 1, 2)]]
-static void complain(const char *format, ...)
+void complain(const char *format, ...)
 {
 	va_list args;
 
@@ -90,7 +125,7 @@ static void complain(const char *format, ...)
 	fputc('\n', stderr);
 }
 
-static int usage(void)
+int usage(void)
 {
 	fputs(usage_text, stderr);
 	return EXIT_USAGE;
@@ -98,7 +133,7 @@ static int usage(void)
 
 /* --------------------------------------------------------------- the enclave */
 
-static const char *why(int error)
+const char *why(int error)
 {
 	switch (error) {
 	case -EBADMSG:
@@ -128,7 +163,7 @@ static const char *why(int error)
 }
 
 /* The same for CREATE, where there is no record yet that could be wrong. */
-static const char *why_no_key(int error)
+const char *why_no_key(int error)
 {
 	switch (error) {
 	case -EKEYREJECTED:
@@ -142,12 +177,12 @@ static const char *why_no_key(int error)
 	}
 }
 
-static int exit_for(int error)
+int exit_for(int error)
 {
 	return error == -EBADMSG || error == -EKEYREJECTED ? EXIT_ENCLAVE : EXIT_FAILURE;
 }
 
-static int check_driver(void)
+int check_driver(void)
 {
 	struct apple_sep_ans_info info;
 	int ret = ans_info(&info);
@@ -160,10 +195,8 @@ static int check_driver(void)
 	return ret;
 }
 
-enum request { CREATE, VERIFY, LOAD };
-
 /* One request, repeated while the enclave is starting. */
-static int ask(enum request request, void *arg)
+int ask_enclave(enum enclave_request request, void *arg)
 {
 	int ret = -EAGAIN;
 
@@ -173,13 +206,13 @@ static int ask(enum request request, void *arg)
 		if (i)
 			nanosleep(&(struct timespec){
 				.tv_nsec = WAIT_STEP_MS * 1000000L }, NULL);
-		ret = request == CREATE ? ans_create(arg) :
-		      request == VERIFY ? ans_verify(arg) : ans_load(arg);
+		ret = request == ENCLAVE_CREATE ? ans_create(arg) :
+		      request == ENCLAVE_VERIFY ? ans_verify(arg) : ans_load(arg);
 	}
 	return ret;
 }
 
-static bool new_secret(struct apple_sep_ans_key *key)
+bool new_secret(struct apple_sep_ans_key *key)
 {
 	memset(key, 0, sizeof(*key));
 	if (getrandom(key->secret, sizeof(key->secret), 0) == sizeof(key->secret))
@@ -192,7 +225,7 @@ static bool new_secret(struct apple_sep_ans_key *key)
  * Have the enclave make a key for the secret in @key. It keeps something for
  * each one that nothing can remove yet, so whatever else may fail goes first.
  */
-static int new_record(struct apple_sep_ans_key *key)
+int new_record(struct apple_sep_ans_key *key)
 {
 	uint8_t *secret = crypt_safe_alloc(sizeof(key->secret));
 	int ret = -ENOMEM;
@@ -202,7 +235,7 @@ static int new_record(struct apple_sep_ans_key *key)
 	memcpy(secret, key->secret, sizeof(key->secret));
 	memset(key->record, 0, sizeof(key->record));
 	key->record_len = 0;
-	ret = ask(CREATE, key);
+	ret = ask_enclave(ENCLAVE_CREATE, key);
 	/* The kernel hands the record back without the secret. */
 	memcpy(key->secret, secret, sizeof(key->secret));
 	crypt_safe_free(secret);
@@ -210,11 +243,6 @@ static int new_record(struct apple_sep_ans_key *key)
 }
 
 /* --------------------------------------------------------------- passphrases */
-
-struct passphrase {
-	char *bytes;		/* crypt_safe_free() */
-	size_t len;
-};
 
 static struct termios terminal_before;
 static int terminal;
@@ -226,7 +254,7 @@ static void interrupted(int number)
 	_exit(128 + number);
 }
 
-static bool prompt(const char *question, size_t max, struct passphrase *out)
+bool prompt_passphrase(const char *question, size_t max, struct passphrase *out)
 {
 	const struct sigaction catch = { .sa_handler = interrupted };
 	struct sigaction before[2];
@@ -268,7 +296,7 @@ out:
 	return good;
 }
 
-static bool read_key_file(struct crypt_device *cd, const char *path, struct passphrase *out)
+bool read_key_file(struct crypt_device *cd, const char *path, struct passphrase *out)
 {
 	if (!strcmp(path, "-"))
 		path = "/dev/stdin";
@@ -279,17 +307,17 @@ static bool read_key_file(struct crypt_device *cd, const char *path, struct pass
 	return true;
 }
 
-static bool new_passphrase(struct crypt_device *cd, const char *key_file,
-			   struct passphrase *out)
+bool new_passphrase(struct crypt_device *cd, const char *key_file,
+		    struct passphrase *out)
 {
 	struct passphrase again = {};
 	bool same;
 
 	if (key_file)
 		return read_key_file(cd, key_file, out);
-	if (!prompt("New passphrase: ", PASSPHRASE_MAX, out))
+	if (!prompt_passphrase("New passphrase: ", PASSPHRASE_MAX, out))
 		return false;
-	same = prompt("Again: ", PASSPHRASE_MAX, &again) && again.len == out->len &&
+	same = prompt_passphrase("Again: ", PASSPHRASE_MAX, &again) && again.len == out->len &&
 	       !memcmp(again.bytes, out->bytes, out->len);
 	crypt_safe_free(again.bytes);
 	if (!same)
@@ -297,22 +325,31 @@ static bool new_passphrase(struct crypt_device *cd, const char *key_file,
 	return same;
 }
 
+/* Have a keyslot give up a key of arbitrary length. Takes over @context. */
+static int volume_key_from(struct crypt_device *cd, struct crypt_keyslot_context *context,
+			   uint8_t *vk, size_t *vk_len)
+{
+	int ret = crypt_volume_key_get_by_keyslot_context(cd, CRYPT_ANY_SLOT, (char *)vk,
+							  vk_len, context);
+
+	crypt_keyslot_context_free(context);
+	return ret < 0 ? ret : 0;
+}
+
 /* Have a keyslot give up the secret. Takes over @context. */
 static int secret_from(struct crypt_device *cd, struct crypt_keyslot_context *context,
 		       uint8_t *secret)
 {
 	size_t len = APPLE_SEP_ANS_SECRET_SIZE;
-	int ret = crypt_volume_key_get_by_keyslot_context(cd, CRYPT_ANY_SLOT, (char *)secret,
-							  &len, context);
+	int ret = volume_key_from(cd, context, secret, &len);
 
-	crypt_keyslot_context_free(context);
-	if (ret >= 0 && len != APPLE_SEP_ANS_SECRET_SIZE)
+	if (!ret && len != APPLE_SEP_ANS_SECRET_SIZE)
 		ret = -EBADMSG;
-	return ret < 0 ? ret : 0;
+	return ret;
 }
 
-static int secret_from_passphrase(struct crypt_device *cd, const struct passphrase *pass,
-				  uint8_t *secret)
+int secret_from_passphrase(struct crypt_device *cd, const struct passphrase *pass,
+			   uint8_t *secret)
 {
 	struct crypt_keyslot_context *context;
 	int ret = crypt_keyslot_context_init_by_passphrase(cd, pass->bytes, pass->len, &context);
@@ -320,44 +357,70 @@ static int secret_from_passphrase(struct crypt_device *cd, const struct passphra
 	return ret ? ret : secret_from(cd, context, secret);
 }
 
-static int secret_from_tokens(struct crypt_device *cd, const struct passphrase *pin,
-			      uint8_t *secret)
+static int volume_key_from_passphrase(struct crypt_device *cd, const struct passphrase *pass,
+				      uint8_t *vk, size_t *vk_len)
+{
+	struct crypt_keyslot_context *context;
+	int ret = crypt_keyslot_context_init_by_passphrase(cd, pass->bytes, pass->len, &context);
+
+	return ret ? ret : volume_key_from(cd, context, vk, vk_len);
+}
+
+static int volume_key_from_tokens(struct crypt_device *cd, const struct passphrase *pin,
+				  uint8_t *vk, size_t *vk_len)
 {
 	struct crypt_keyslot_context *context;
 	int ret = crypt_keyslot_context_init_by_token(cd, CRYPT_ANY_TOKEN, NULL, pin->bytes,
 						      pin->len, NULL, &context);
 
-	return ret ? ret : secret_from(cd, context, secret);
+	return ret ? ret : volume_key_from(cd, context, vk, vk_len);
 }
 
 /* From a key file, or from tokens and then from someone at the terminal. */
-static int get_secret(struct crypt_device *cd, const char *key_file, uint8_t *secret)
+int get_volume_key(struct crypt_device *cd, const char *key_file,
+		   uint8_t *vk, size_t *vk_len, struct passphrase *used_pass)
 {
 	struct passphrase pass = {};
+	size_t cap = *vk_len;
 	int ret = -EPERM;
 
+	if (used_pass)
+		*used_pass = (struct passphrase){};
 	if (key_file) {
-		if (read_key_file(cd, key_file, &pass))
-			ret = secret_from_passphrase(cd, &pass, secret);
-		crypt_safe_free(pass.bytes);
+		if (read_key_file(cd, key_file, &pass)) {
+			*vk_len = cap;
+			ret = volume_key_from_passphrase(cd, &pass, vk, vk_len);
+		}
+		if (!ret && used_pass)
+			*used_pass = pass;
+		else
+			crypt_safe_free(pass.bytes);
 		return ret;
 	}
-	ret = secret_from_tokens(cd, &pass, secret);
+	*vk_len = cap;
+	ret = volume_key_from_tokens(cd, &pass, vk, vk_len);
 	/* -ENOANO: a token wants a PIN. */
 	for (int i = 0; i < 3 && ret == -ENOANO; i++) {
-		if (!prompt("Token PIN: ", PIN_MAX, &pass))
+		if (!prompt_passphrase("Token PIN: ", PIN_MAX, &pass)) {
 			i = 3;
-		else
-			ret = secret_from_tokens(cd, &pass, secret);
+		} else {
+			*vk_len = cap;
+			ret = volume_key_from_tokens(cd, &pass, vk, vk_len);
+		}
 		crypt_safe_free(pass.bytes);
 		pass = (struct passphrase){};
 	}
 	for (int i = 0; i < 3 && ret; i++) {
-		if (!prompt("Passphrase: ", PASSPHRASE_MAX, &pass)) {
+		if (!prompt_passphrase("Passphrase: ", PASSPHRASE_MAX, &pass)) {
 			crypt_safe_free(pass.bytes);
 			return -EPERM;
 		}
-		ret = secret_from_passphrase(cd, &pass, secret);
+		*vk_len = cap;
+		ret = volume_key_from_passphrase(cd, &pass, vk, vk_len);
+		if (!ret && used_pass) {
+			*used_pass = pass;
+			return 0;
+		}
 		if (ret)
 			complain("no keyslot opens with that");
 		crypt_safe_free(pass.bytes);
@@ -366,17 +429,19 @@ static int get_secret(struct crypt_device *cd, const char *key_file, uint8_t *se
 	return ret;
 }
 
+int get_secret(struct crypt_device *cd, const char *key_file, uint8_t *secret)
+{
+	size_t len = APPLE_SEP_ANS_SECRET_SIZE;
+	int ret = get_volume_key(cd, key_file, secret, &len, NULL);
+
+	if (!ret && len != APPLE_SEP_ANS_SECRET_SIZE)
+		ret = -EBADMSG;
+	return ret;
+}
+
 /* --------------------------------------------------------------------- disks */
 
-/*
- * A name for what is open at @fd. The path the user gave may lead to another
- * device by now.
- */
-struct fd_path {
-	char text[32];
-};
-
-static struct fd_path fd_path(int fd)
+struct fd_path fd_path(int fd)
 {
 	struct fd_path path;
 
@@ -385,7 +450,7 @@ static struct fd_path fd_path(int fd)
 }
 
 /* The disk, held so that nothing else mounts or maps it. */
-static int claim_disk(const char *path, int mode, struct disk *disk)
+int claim_disk(const char *path, int mode, struct disk *disk)
 {
 	int fd = open(path, mode | O_EXCL | O_CLOEXEC), ret;
 
@@ -402,7 +467,7 @@ static int claim_disk(const char *path, int mode, struct disk *disk)
 	return fd;
 }
 
-static bool check_disk(const char *path, const struct disk *disk)
+bool check_disk(const char *path, const struct disk *disk)
 {
 	if (!disk_takes_enclave_keys(disk))
 		return true;
@@ -414,7 +479,7 @@ static bool check_disk(const char *path, const struct disk *disk)
  * Only a partition, and one whose type is known not to be Apple's. All of
  * those end alike: APFS, the iBoot system container, recoveryOS.
  */
-static bool check_partition(const char *path, int fd, const struct disk *disk)
+bool check_partition(const char *path, int fd, const struct disk *disk)
 {
 	static const char apple[] = "-11aa-aa11-00306543ecac";
 	char type[PART_TYPE_LEN + 1];
@@ -435,7 +500,7 @@ static bool check_partition(const char *path, int fd, const struct disk *disk)
  * Whether an APFS container begins here. libblkid knows one only while its
  * checksum is right; a damaged one may still be somebody's to repair.
  */
-static bool check_apfs(const char *path, int fd)
+bool check_apfs(const char *path, int fd)
 {
 	char magic[4];
 
@@ -504,7 +569,23 @@ static bool wipe_signatures(const char *path, int fd)
 	return good;
 }
 
-static bool write_all(int fd, const uint8_t *bytes, size_t len, off_t at)
+bool read_all(int fd, uint8_t *bytes, size_t len, off_t at)
+{
+	while (len) {
+		ssize_t done = pread(fd, bytes, len, at);
+
+		if (done < 0 && errno == EINTR)
+			continue;
+		if (done <= 0)
+			return false;
+		bytes += done;
+		len -= done;
+		at += done;
+	}
+	return true;
+}
+
+bool write_all(int fd, const uint8_t *bytes, size_t len, off_t at)
 {
 	while (len) {
 		ssize_t done = pwrite(fd, bytes, len, at);
@@ -521,7 +602,7 @@ static bool write_all(int fd, const uint8_t *bytes, size_t len, off_t at)
 }
 
 /* Write what the header will replace back in place, to see that it can be. */
-static bool check_writable(const char *path, int fd)
+bool check_writable(const char *path, int fd)
 {
 	uint8_t *bytes = malloc(HEADER_BYTES);
 	size_t len = 0;
@@ -549,7 +630,7 @@ struct format_options {
 };
 
 /* A file in memory that looks as large as the disk. */
-static int memory_file(uint64_t bytes)
+int memory_file(uint64_t bytes)
 {
 	int fd = memfd_create("aurora-sep-luks", MFD_CLOEXEC);
 
@@ -607,7 +688,7 @@ static uint8_t *finish_header(struct crypt_device *cd, int fd,
 }
 
 /* Get the secret and the record from the header at @fd, as the next boot will. */
-static int read_volume(int fd, const struct passphrase *pass, struct apple_sep_ans_key *key,
+int read_ans_volume_fd(int fd, const struct passphrase *pass, struct apple_sep_ans_key *key,
 		       char uuid[static 40])
 {
 	struct crypt_device *cd = NULL;
@@ -626,6 +707,110 @@ static int read_volume(int fd, const struct passphrase *pass, struct apple_sep_a
 	return ret;
 }
 
+int build_ans_header_image(uint64_t disk_bytes, uint64_t data_offset,
+			   const char *uuid, uint32_t pbkdf2_iterations,
+			   const struct passphrase *pass,
+			   const struct apple_sep_ans_key *key,
+			   uint8_t **image_out, size_t *image_len_out,
+			   char uuid_out[static 40])
+{
+	const struct crypt_pbkdf_type pbkdf2 = {
+		.type = CRYPT_KDF_PBKDF2, .hash = "sha256",
+		.iterations = pbkdf2_iterations, .flags = CRYPT_PBKDF_NO_BENCHMARK,
+	};
+	struct crypt_params_luks2 luks2 = { .sector_size = APPLE_SEP_ANS_SECTOR_SIZE };
+	struct crypt_device *cd = NULL;
+	int mfd = memory_file(disk_bytes);
+	uint64_t hdr_size = 0, ks_end = 0;
+	uint8_t *img = NULL;
+	size_t img_len = 0;
+	int ret = -EIO;
+
+	*image_out = NULL;
+	*image_len_out = 0;
+	if (mfd < 0)
+		return -ENOMEM;
+	if (!crypt_init(&cd, fd_path(mfd).text) &&
+	    !crypt_set_data_offset(cd, data_offset / 512ULL) &&
+	    (!pbkdf2_iterations || !crypt_set_pbkdf_type(cd, &pbkdf2)) &&
+	    !crypt_format(cd, CRYPT_LUKS2, "aes", "xts-plain64", uuid,
+			  (const char *)key->secret, APPLE_SEP_ANS_SECRET_SIZE, &luks2) &&
+	    !crypt_keyslot_set_encryption(cd, "aes-xts-plain64", 64) &&
+	    crypt_keyslot_add_by_volume_key(cd, CRYPT_ANY_SLOT, (const char *)key->secret,
+					    APPLE_SEP_ANS_SECRET_SIZE, pass->bytes,
+					    pass->len) >= 0 &&
+	    !header_set_record(cd, key) &&
+	    !header_keyslots_bounds(cd, &hdr_size, &ks_end)) {
+		img_len = (size_t)((ks_end + 4095ULL) & ~4095ULL);
+		if (img_len < hdr_size * 2)
+			img_len = (size_t)(hdr_size * 2);
+		if (img_len <= data_offset && posix_memalign((void **)&img, 4096, img_len) == 0 &&
+		    read_all(mfd, img, img_len, 0) &&
+		    header_set_segment(img, img_len)) {
+			snprintf(uuid_out, 40, "%s", crypt_get_uuid(cd));
+			*image_out = img;
+			*image_len_out = img_len;
+			img = NULL;
+			ret = 0;
+		}
+	}
+	free(img);
+	crypt_free(cd);
+	close(mfd);
+	return ret;
+}
+
+int build_sw_header_image(uint64_t disk_bytes, uint64_t data_offset,
+			  const char *uuid, uint32_t pbkdf2_iterations,
+			  const struct passphrase *pass,
+			  const uint8_t *vk, size_t vk_len,
+			  uint32_t sector_size,
+			  uint8_t **image_out, size_t *image_len_out,
+			  char uuid_out[static 40])
+{
+	const struct crypt_pbkdf_type pbkdf2 = {
+		.type = CRYPT_KDF_PBKDF2, .hash = "sha256",
+		.iterations = pbkdf2_iterations, .flags = CRYPT_PBKDF_NO_BENCHMARK,
+	};
+	struct crypt_params_luks2 luks2 = { .sector_size = sector_size };
+	struct crypt_device *cd = NULL;
+	int mfd = memory_file(disk_bytes);
+	uint64_t hdr_size = 0, ks_end = 0;
+	uint8_t *img = NULL;
+	size_t img_len = 0;
+	int ret = -EIO;
+
+	*image_out = NULL;
+	*image_len_out = 0;
+	if (mfd < 0)
+		return -ENOMEM;
+	if (!crypt_init(&cd, fd_path(mfd).text) &&
+	    !crypt_set_data_offset(cd, data_offset / 512ULL) &&
+	    (!pbkdf2_iterations || !crypt_set_pbkdf_type(cd, &pbkdf2)) &&
+	    !crypt_format(cd, CRYPT_LUKS2, "aes", "xts-plain64", uuid,
+			  (const char *)vk, vk_len, &luks2) &&
+	    !crypt_keyslot_set_encryption(cd, "aes-xts-plain64", 64) &&
+	    crypt_keyslot_add_by_volume_key(cd, CRYPT_ANY_SLOT, (const char *)vk,
+					    vk_len, pass->bytes, pass->len) >= 0 &&
+	    !header_keyslots_bounds(cd, &hdr_size, &ks_end)) {
+		img_len = (size_t)((ks_end + 4095ULL) & ~4095ULL);
+		if (img_len < hdr_size * 2)
+			img_len = (size_t)(hdr_size * 2);
+		if (img_len <= data_offset && posix_memalign((void **)&img, 4096, img_len) == 0 &&
+		    read_all(mfd, img, img_len, 0)) {
+			snprintf(uuid_out, 40, "%s", crypt_get_uuid(cd));
+			*image_out = img;
+			*image_len_out = img_len;
+			img = NULL;
+			ret = 0;
+		}
+	}
+	free(img);
+	crypt_free(cd);
+	close(mfd);
+	return ret;
+}
+
 /* Try the header with the longest record there is, before the enclave makes the real one. */
 static bool rehearse(struct crypt_device *cd, int fd, uint64_t bytes,
 		     const struct passphrase *pass, struct apple_sep_ans_key *key)
@@ -635,7 +820,7 @@ static bool rehearse(struct crypt_device *cd, int fd, uint64_t bytes,
 	int copy = memory_file(bytes);
 	char uuid[40];
 	bool good = back && image && copy >= 0 && write_all(copy, image, HEADER_BYTES, 0) &&
-		    !read_volume(copy, pass, back, uuid) && back->record_len == key->record_len &&
+		    !read_ans_volume_fd(copy, pass, back, uuid) && back->record_len == key->record_len &&
 		    !memcmp(back->record, key->record, key->record_len) &&
 		    !memcmp(back->secret, key->secret, sizeof(key->secret));
 
@@ -648,17 +833,23 @@ static bool rehearse(struct crypt_device *cd, int fd, uint64_t bytes,
 }
 
 /* The first block goes last, so that a partial header is no header. */
-static bool write_header(const char *path, int fd, const uint8_t *image)
+bool write_header_buf(const char *path, int fd, const uint8_t *image, size_t len)
 {
 	static const uint8_t zeroes[4096];
 
-	if (write_all(fd, zeroes, sizeof(zeroes), 0) && !fsync(fd) &&
-	    write_all(fd, image + sizeof(zeroes), HEADER_BYTES - sizeof(zeroes),
+	if (len >= sizeof(zeroes) &&
+	    write_all(fd, zeroes, sizeof(zeroes), 0) && !fsync(fd) &&
+	    write_all(fd, image + sizeof(zeroes), len - sizeof(zeroes),
 		      sizeof(zeroes)) && !fsync(fd) &&
 	    write_all(fd, image, sizeof(zeroes), 0) && !fsync(fd))
 		return true;
 	complain("%s: cannot write the header: %s", path, strerror(errno));
 	return false;
+}
+
+static bool write_header(const char *path, int fd, const uint8_t *image)
+{
+	return write_header_buf(path, fd, image, HEADER_BYTES);
 }
 
 static bool confirm(const char *device)
@@ -722,9 +913,9 @@ static int cmd_format(const struct format_options *options)
 	    !write_header(options->device, fd, image))
 		goto out;
 
-	ret = read_volume(fd, &pass, key, uuid);
+	ret = read_ans_volume_fd(fd, &pass, key, uuid);
 	if (!ret)
-		ret = ask(VERIFY, key);
+		ret = ask_enclave(ENCLAVE_VERIFY, key);
 	if (ret) {
 		complain("%s: the new volume does not open: %s", options->device, why(ret));
 		status = exit_for(ret);
@@ -753,10 +944,11 @@ struct open_options {
 };
 
 /* Say what header_read() found wrong. */
-static void complain_header(const char *device, int error)
+void complain_header(const char *device, int error)
 {
 	complain("%s: %s", device,
 		 error == -ENOENT ? "not a Secure Enclave volume; use cryptsetup" :
+		 error == -EINPROGRESS ? "migration in progress; run aurora-sep-luks migrate --resume" :
 		 error == -EPROTONOSUPPORT ? "made by a newer version" :
 		 error == -EUCLEAN ? "cryptsetup reencrypt changed the header; restore its backup" :
 		 "its Secure Enclave record is missing or damaged");
@@ -778,7 +970,7 @@ static int map_volume(const struct open_options *options, const char *uuid,
 	}
 	load->dm_major = map.major;
 	load->dm_minor = map.minor;
-	ret = ask(LOAD, load);
+	ret = ask_enclave(ENCLAVE_LOAD, load);
 	if (ret) {
 		complain("%s: cannot open the volume: %s", options->device, why(ret));
 	} else {
@@ -838,7 +1030,7 @@ static int cmd_open(const struct open_options *options)
 		goto out;
 	}
 	if (options->test) {
-		ret = ask(VERIFY, &load->key);
+		ret = ask_enclave(ENCLAVE_VERIFY, &load->key);
 		if (ret)
 			complain("%s: cannot open the volume: %s", options->device, why(ret));
 		status = ret ? exit_for(ret) : EXIT_SUCCESS;
@@ -1027,7 +1219,7 @@ static struct apple_sep_ans_key *probe_read(const char *path)
 
 static bool probe_expect(const char *what, const struct apple_sep_ans_key *key, int want)
 {
-	int ret = ask(VERIFY, (void *)key);
+	int ret = ask_enclave(ENCLAVE_VERIFY, (void *)key);
 	bool good = ret == want;
 
 	printf("%s %s: %s", good ? "PASS" : "FAIL", what, ret ? strerror(-ret) : "opened");
@@ -1096,7 +1288,7 @@ out:
 
 /* --------------------------------------------------------------------- main */
 
-static bool parse_iterations(const char *text, uint32_t *value)
+bool parse_iterations(const char *text, uint32_t *value)
 {
 	unsigned long parsed;
 	char *end;
@@ -1109,7 +1301,7 @@ static bool parse_iterations(const char *text, uint32_t *value)
 }
 
 /* A mapping's name is a file name, and dmsetup must be able to say it. */
-static bool good_name(const char *name)
+bool good_name(const char *name)
 {
 	return *name && *name != '.' && strlen(name) < 128 &&
 	       strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") ==
@@ -1191,6 +1383,226 @@ static int main_open(int argc, char **argv)
 	return cmd_open(&options);
 }
 
+static int main_migrate(int argc, char **argv)
+{
+	static const struct option long_options[] = {
+		{ "to-ans", no_argument, NULL, 'a' },
+		{ "to-sw", no_argument, NULL, 's' },
+		{ "resume", no_argument, NULL, 'r' },
+		{ "experimental", no_argument, NULL, 'e' },
+		{ "key-file", required_argument, NULL, 'k' },
+		{ "header-file", required_argument, NULL, 'H' },
+		{ "prepared-header", required_argument, NULL, 'P' },
+		{ "yes", no_argument, NULL, 'y' },
+		{ "dry-run", no_argument, NULL, 'n' },
+		{ "pbkdf2-iterations", required_argument, NULL, 'i' },
+		{}
+	};
+	struct migrate_options options = {};
+	int c;
+
+	while ((c = getopt_long(argc, argv, "", long_options, NULL)) != -1) {
+		if (c == 'a') {
+			if (options.action)
+				return usage();
+			options.action = MIGRATE_ACTION_TO_ANS;
+		} else if (c == 's') {
+			if (options.action)
+				return usage();
+			options.action = MIGRATE_ACTION_TO_SW;
+		} else if (c == 'r') {
+			if (options.action)
+				return usage();
+			options.action = MIGRATE_ACTION_RESUME;
+		} else if (c == 'e') {
+			options.experimental = true;
+		} else if (c == 'k') {
+			options.key_file = optarg;
+		} else if (c == 'H') {
+			options.header_file = optarg;
+		} else if (c == 'P') {
+			options.prepared_header = optarg;
+		} else if (c == 'y') {
+			options.yes = true;
+		} else if (c == 'n') {
+			options.dry_run = true;
+		} else if (c != 'i' || !parse_iterations(optarg, &options.pbkdf2_iterations)) {
+			return usage();
+		}
+	}
+	if (!options.action || argc - optind != 1)
+		return usage();
+	if (options.key_file && !strcmp(options.key_file, "-") && !options.yes && !options.dry_run &&
+	    options.action != MIGRATE_ACTION_RESUME) {
+		complain("--key-file - needs --yes");
+		return EXIT_USAGE;
+	}
+	options.device = argv[optind];
+	return cmd_migrate(&options);
+}
+
+static int main_enable_root(int argc, char **argv)
+{
+	static const struct option long_options[] = {
+		{ "mode", required_argument, NULL, 'm' },
+		{ "name", required_argument, NULL, 'N' },
+		{ "key-file", required_argument, NULL, 'k' },
+		{ "root-dir", required_argument, NULL, 'R' },
+		{ "boot-dir", required_argument, NULL, 'B' },
+		{ "prepared-header", required_argument, NULL, 'P' },
+		{ "experimental", no_argument, NULL, 'e' },
+		{ "offline", no_argument, NULL, 'o' },
+		{ "stage", no_argument, NULL, 'S' },
+		{ "no-initramfs", no_argument, NULL, 'I' },
+		{ "dry-run", no_argument, NULL, 'n' },
+		{ "yes", no_argument, NULL, 'y' },
+		{ "pbkdf2-iterations", required_argument, NULL, 'i' },
+		{}
+	};
+	struct root_options options = { .mode = ROOT_MODE_ANS };
+	int c;
+
+	while ((c = getopt_long(argc, argv, "", long_options, NULL)) != -1) {
+		if (c == 'm') {
+			if (!strcmp(optarg, "ans"))
+				options.mode = ROOT_MODE_ANS;
+			else if (!strcmp(optarg, "sw"))
+				options.mode = ROOT_MODE_SW;
+			else
+				return usage();
+		} else if (c == 'N') {
+			options.name = optarg;
+		} else if (c == 'k') {
+			options.key_file = optarg;
+		} else if (c == 'R') {
+			options.root_dir = optarg;
+		} else if (c == 'B') {
+			options.boot_dir = optarg;
+		} else if (c == 'P') {
+			options.prepared_header = optarg;
+		} else if (c == 'e') {
+			options.experimental = true;
+		} else if (c == 'o') {
+			options.offline = true;
+		} else if (c == 'S') {
+			options.stage_only = true;
+		} else if (c == 'I') {
+			options.no_initramfs = true;
+		} else if (c == 'n') {
+			options.dry_run = true;
+		} else if (c == 'y') {
+			options.yes = true;
+		} else if (c != 'i' || !parse_iterations(optarg, &options.pbkdf2_iterations)) {
+			return usage();
+		}
+	}
+	if (argc - optind != 1)
+		return usage();
+	if (options.offline && options.stage_only) {
+		complain("--offline and --stage cannot be used together");
+		return EXIT_USAGE;
+	}
+	if (options.name && !good_name(options.name)) {
+		complain("%s: not a good name for a mapping", options.name);
+		return EXIT_USAGE;
+	}
+	if (options.key_file && !strcmp(options.key_file, "-") && !options.yes && !options.dry_run) {
+		complain("--key-file - needs --yes");
+		return EXIT_USAGE;
+	}
+	options.device = argv[optind];
+	return cmd_enable_root(&options);
+}
+
+static int main_disable_root(int argc, char **argv)
+{
+	static const struct option long_options[] = {
+		{ "name", required_argument, NULL, 'N' },
+		{ "key-file", required_argument, NULL, 'k' },
+		{ "header-file", required_argument, NULL, 'H' },
+		{ "root-dir", required_argument, NULL, 'R' },
+		{ "boot-dir", required_argument, NULL, 'B' },
+		{ "offline", no_argument, NULL, 'o' },
+		{ "stage", no_argument, NULL, 'S' },
+		{ "no-initramfs", no_argument, NULL, 'I' },
+		{ "dry-run", no_argument, NULL, 'n' },
+		{ "yes", no_argument, NULL, 'y' },
+		{}
+	};
+	struct root_options options = {};
+	int c;
+
+	while ((c = getopt_long(argc, argv, "", long_options, NULL)) != -1) {
+		if (c == 'N')
+			options.name = optarg;
+		else if (c == 'k')
+			options.key_file = optarg;
+		else if (c == 'H')
+			options.header_file = optarg;
+		else if (c == 'R')
+			options.root_dir = optarg;
+		else if (c == 'B')
+			options.boot_dir = optarg;
+		else if (c == 'o')
+			options.offline = true;
+		else if (c == 'S')
+			options.stage_only = true;
+		else if (c == 'I')
+			options.no_initramfs = true;
+		else if (c == 'n')
+			options.dry_run = true;
+		else if (c == 'y')
+			options.yes = true;
+		else
+			return usage();
+	}
+	if (argc - optind != 1)
+		return usage();
+	if (options.offline && options.stage_only) {
+		complain("--offline and --stage cannot be used together");
+		return EXIT_USAGE;
+	}
+	if (options.name && !good_name(options.name)) {
+		complain("%s: not a good name for a mapping", options.name);
+		return EXIT_USAGE;
+	}
+	if (options.key_file && !strcmp(options.key_file, "-") && !options.yes && !options.dry_run) {
+		complain("--key-file - needs --yes");
+		return EXIT_USAGE;
+	}
+	options.device = argv[optind];
+	return cmd_disable_root(&options);
+}
+
+static int main_stage_exec(int argc, char **argv)
+{
+	static const struct option long_options[] = {
+		{ "boot-dir", required_argument, NULL, 'B' },
+		{ "root-dir", required_argument, NULL, 'R' },
+		{ "key-file", required_argument, NULL, 'k' },
+		{ "no-initramfs", no_argument, NULL, 'I' },
+		{}
+	};
+	struct stage_options options = {};
+	int c;
+
+	while ((c = getopt_long(argc, argv, "", long_options, NULL)) != -1) {
+		if (c == 'B')
+			options.boot_dir = optarg;
+		else if (c == 'R')
+			options.root_dir = optarg;
+		else if (c == 'k')
+			options.key_file = optarg;
+		else if (c == 'I')
+			options.no_initramfs = true;
+		else
+			return usage();
+	}
+	if (argc != optind)
+		return usage();
+	return cmd_stage_exec(&options);
+}
+
 int main(int argc, char **argv)
 {
 	const char *command = argc > 1 ? argv[1] : "";
@@ -1205,6 +1617,14 @@ int main(int argc, char **argv)
 		return cmd_close(argv[2]);
 	if (!strcmp(command, "status") && argc <= 3)
 		return cmd_status(argv[2]);
+	if (!strcmp(command, "migrate"))
+		return main_migrate(argc - 1, argv + 1);
+	if (!strcmp(command, "enable-root"))
+		return main_enable_root(argc - 1, argv + 1);
+	if (!strcmp(command, "disable-root"))
+		return main_disable_root(argc - 1, argv + 1);
+	if (!strcmp(command, "stage-exec"))
+		return main_stage_exec(argc - 1, argv + 1);
 	if (!strcmp(command, "probe") && argc == 4) {
 		if (!strcmp(argv[2], "create"))
 			return probe_create(argv[3]);

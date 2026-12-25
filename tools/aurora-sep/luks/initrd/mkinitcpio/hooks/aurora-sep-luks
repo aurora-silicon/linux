@@ -1,0 +1,65 @@
+#!/usr/bin/ash
+# SPDX-License-Identifier: GPL-2.0-only
+# mkinitcpio runtime hook for FileVault SEP ANS root unlock and staged migration.
+
+run_hook() {
+	local ans_uuid="" ans_name="root" boot_spec="" allow_discards=""
+	local arg mnt="/run/aurora-sep-boot" dev="" cand=""
+
+	for arg in $(cat /proc/cmdline); do
+		case "$arg" in
+		aurora.sep.ans.uuid=*) ans_uuid="${arg#aurora.sep.ans.uuid=}" ;;
+		aurora.sep.ans.name=*) ans_name="${arg#aurora.sep.ans.name=}" ;;
+		aurora.sep.boot=*) boot_spec="${arg#aurora.sep.boot=}" ;;
+		rd.luks.options=*discard*) allow_discards="--allow-discards" ;;
+		esac
+	done
+
+	modprobe -q apple_sep_ans 2>/dev/null || true
+	modprobe -q dm_inlinecrypt 2>/dev/null || true
+
+	mkdir -p "$mnt"
+	if [ -n "$boot_spec" ]; then
+		dev="$(findfs "$boot_spec" 2>/dev/null || true)"
+		if [ -n "$dev" ] && [ -b "$dev" ] && mount "$dev" "$mnt" 2>/dev/null; then
+			if [ -f "$mnt/aurora-sep-luks/stage.conf" ]; then
+				aurora-sep-luks stage-exec --boot-dir "$mnt" --no-initramfs
+			fi
+			umount "$mnt" || true
+		fi
+	else
+		for cand in $(blkid -o device -t TYPE=ext4 2>/dev/null) \
+			    $(blkid -o device -t TYPE=vfat 2>/dev/null); do
+			[ -b "$cand" ] || continue
+			if mount -o ro "$cand" "$mnt" 2>/dev/null; then
+				if [ -f "$mnt/aurora-sep-luks/stage.conf" ]; then
+					umount "$mnt" || true
+					if mount -o rw "$cand" "$mnt" 2>/dev/null; then
+						aurora-sep-luks stage-exec --boot-dir "$mnt" --no-initramfs
+						umount "$mnt" || true
+					fi
+					break
+				fi
+				umount "$mnt" || true
+			fi
+		done
+	fi
+	rmdir "$mnt" 2>/dev/null || true
+
+	if [ -n "$ans_uuid" ]; then
+		dev="/dev/disk/by-uuid/$ans_uuid"
+		local i=0
+		while [ ! -b "$dev" ] && [ "$i" -lt 60 ]; do
+			sleep 0.5
+			i=$((i + 1))
+		done
+		if [ ! -b "$dev" ]; then
+			echo "aurora-sep-luks: timed out waiting for $dev" >&2
+			return 1
+		fi
+		if [ ! -b "/dev/mapper/$ans_name" ]; then
+			# shellcheck disable=SC2086
+			aurora-sep-luks open $allow_discards "$dev" "$ans_name"
+		fi
+	fi
+}

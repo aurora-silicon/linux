@@ -14,8 +14,8 @@ UAPI := ../../../include/uapi/linux/apple-sep-ans.h
 # Only this one header is the kernel's; the rest of its UAPI is the system's.
 all_cflags = -std=gnu11 -Wall -Wextra -Wshadow -Wstrict-prototypes -D_GNU_SOURCE \
 	-D_FORTIFY_SOURCE=2 -fstack-protector-strong -Iinclude $(CFLAGS) $(CPPFLAGS)
-tool := aurora-sep-luks.c header.c record.c
-headers := header.h kernel.h record.h include/linux/apple-sep-ans.h
+tool := aurora-sep-luks.c header.c record.c migrate.c root.c
+headers := common.h header.h kernel.h migrate.h record.h root.h include/linux/apple-sep-ans.h
 
 all: aurora-sep-luks
 
@@ -28,7 +28,7 @@ aurora-sep-luks: $(tool) kernel.c $(headers)
 		$(tool) kernel.c $(LDFLAGS) $(shell $(PKG_CONFIG) --libs $(PKGS) devmapper)
 
 tests/aurora-sep-luks-mock: $(tool) tests/mock-kernel.c $(headers)
-	$(CC) $(all_cflags) -I. $(shell $(PKG_CONFIG) --cflags $(PKGS)) -o $@ \
+	$(CC) $(all_cflags) -DAURORA_SEP_LUKS_MOCK -I. $(shell $(PKG_CONFIG) --cflags $(PKGS)) -o $@ \
 		$(tool) tests/mock-kernel.c $(LDFLAGS) $(shell $(PKG_CONFIG) --libs $(PKGS))
 
 check: tests/aurora-sep-luks-mock
@@ -37,7 +37,19 @@ check: tests/aurora-sep-luks-mock
 install: aurora-sep-luks
 	install -Dm755 aurora-sep-luks $(DESTDIR)$(sbindir)/aurora-sep-luks
 
+install-initrd:
+	install -Dm755 initrd/dracut/90aurora-sep-luks/module-setup.sh \
+		$(DESTDIR)$(prefix)/lib/dracut/modules.d/90aurora-sep-luks/module-setup.sh
+	install -Dm755 initrd/dracut/90aurora-sep-luks/aurora-sep-luks-open.sh \
+		$(DESTDIR)$(prefix)/lib/dracut/modules.d/90aurora-sep-luks/aurora-sep-luks-open.sh
+	install -Dm644 initrd/dracut/90aurora-sep-luks/aurora-sep-luks.service \
+		$(DESTDIR)$(prefix)/lib/dracut/modules.d/90aurora-sep-luks/aurora-sep-luks.service
+	install -Dm644 initrd/mkinitcpio/install/aurora-sep-luks \
+		$(DESTDIR)$(prefix)/lib/initcpio/install/aurora-sep-luks
+	install -Dm644 initrd/mkinitcpio/hooks/aurora-sep-luks \
+		$(DESTDIR)$(prefix)/lib/initcpio/hooks/aurora-sep-luks
+
 clean:
 	rm -rf aurora-sep-luks tests/aurora-sep-luks-mock tests/__pycache__ include
 
-.PHONY: all check clean install
+.PHONY: all check clean install install-initrd
