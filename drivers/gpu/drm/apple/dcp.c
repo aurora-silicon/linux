@@ -15983,10 +15983,10 @@ static void dcp_s2r_dark_finish(struct apple_dcp *dcp)
 	dcp_s2r_restart_done(dcp, ret);
 }
 
-static bool dcp_s2r_platform_sleep(void)
+static bool dcp_s2r_deep_selected(void)
 {
-	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_platform_sleep);
-	return !pm_suspend_default_s2idle() && !pm_suspend_no_platform();
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_deep_selected);
+	return !pm_suspend_default_s2idle();
 }
 
 static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
@@ -16016,7 +16016,7 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 	 * streams stopped. The fw_down suspend path can handle it again.
 	 */
 	if (action == PM_SUSPEND_PREPARE && dcp->hw.external_processor &&
-	    dcp_s2r_platform_sleep() &&
+	    dcp_s2r_deep_selected() && !pm_suspend_no_platform() &&
 	    READ_ONCE(dcp->crashed) && !dcp_ext_idle_failed_dark(dcp) &&
 	    !(READ_ONCE(dcp->s2r_dart_parked) && READ_ONCE(dcp->s2r_fw_down) &&
 	      !dcp->s2r_start_stuck)) {
