@@ -48,6 +48,7 @@
 #include <kunit/static_stub.h>
 #include <linux/bits.h>
 #include <linux/bitfield.h>
+#include <linux/cleanup.h>
 #include <linux/cpuhotplug.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -56,7 +57,9 @@
 #include <linux/irqdomain.h>
 #include <linux/jump_label.h>
 #include <linux/limits.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
+#include <linux/smp.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
@@ -285,6 +288,8 @@ struct aic_info {
 	bool fw_suspend;
 	/* If set, fw_suspend holds only where this says the sleep is described */
 	bool (*fw_suspend_described)(void);
+	/* Route AIC device IRQs via SIQ_CFG to cluster 0 (E-cluster) at EL2. */
+	bool siq_ecluster_route;
 };
 
 static const struct aic_info aic1_info __initconst = {
@@ -410,6 +415,7 @@ static const struct aic_info aic3_t8132_info __initconst = {
 	.local_fast_ipi = true,
 	.vm_timer_fiq_readonly = true,
 	.fw_suspend = true,
+	.siq_ecluster_route = true,
 };
 
 static const struct aic_info aic3_t8142_info __initconst = {
@@ -532,6 +538,20 @@ static DEFINE_PER_CPU(u32, aic_cpu_hwid);
 
 /* CPUs that accept hardware IRQs, read from SIQ_CFG on AICv2+ at EL2 */
 static struct cpumask aic_irq_cpus;
+
+/*
+ * T8132: the boot chain leaves CPUs in both clusters (including P-cores)
+ * accepting AIC IRQs, so device interrupts wake the P-cluster at idle.
+ * Route device IRQ delivery via SIQ_CFG to cluster 0 (the E-cluster,
+ * MPIDR Aff1 == 0) while at least one E-core is online, and hand delivery
+ * back to the boot-accepting CPUs before the last E-core goes offline.
+ */
+#define AIC_ECLUSTER_ID		0
+
+static struct cpumask aic_route_boot_cpus;	/* CPUs accepting IRQs at boot */
+static struct cpumask aic_route_cpus;		/* Online E-cores accepting IRQs */
+static DEFINE_MUTEX(aic_route_lock);
+static bool aic_route_ready;
 
 static void aic_handle_ipi(struct pt_regs *regs);
 
@@ -1338,6 +1358,13 @@ static int aic_init_cpu(unsigned int cpu)
 		}
 	}
 
+	/* Record boot-time IRQ-accepting CPUs before E-cluster routing starts. */
+	if (aic_irqc->info.siq_ecluster_route && !READ_ONCE(aic_route_ready) &&
+	    is_kernel_in_hyp_mode() &&
+	    FIELD_GET(SIQ_CFG_ROUTE, read_sysreg_s(SYS_IMP_APL_SIQ_CFG_EL1)) !=
+	    SIQ_CFG_ROUTE_NONE)
+		cpumask_set_cpu(cpu, &aic_route_boot_cpus);
+
 	/* Initialize the local mask state */
 	__this_cpu_write(aic_fiq_unmasked, 0);
 
@@ -1385,6 +1412,140 @@ static int aic_irq_cpu_online(unsigned int cpu)
 static int aic_irq_cpu_offline(unsigned int cpu)
 {
 	aic_irq_cpus_update(cpu, false);
+	return 0;
+}
+
+/*
+ * Pure state-transition helpers for E-cluster SIQ_CFG routing. Callers
+ * serialize updates to @route_cpus under aic_route_lock and apply the
+ * returned per-CPU SIQ_CFG and aic_irq_cpus actions without nesting
+ * irq_desc locks under aic_route_lock.
+ */
+struct aic_route_step {
+	bool enable_self;
+	bool disable_self;
+	struct cpumask disable_cpus;
+	struct cpumask enable_cpus;
+};
+
+static void aic_route_plan_online(unsigned int cpu, bool in_ecluster,
+				  const struct cpumask *online_cpus,
+				  const struct cpumask *ecluster_cpus,
+				  const struct cpumask *boot_cpus,
+				  struct cpumask *route_cpus,
+				  struct aic_route_step *step)
+{
+	unsigned int b;
+
+	memset(step, 0, sizeof(*step));
+	if (in_ecluster) {
+		bool first = cpumask_empty(route_cpus);
+
+		step->enable_self = true;
+		cpumask_set_cpu(cpu, route_cpus);
+		if (first) {
+			for_each_cpu(b, boot_cpus)
+				if (cpumask_test_cpu(b, online_cpus) &&
+				    !cpumask_test_cpu(b, ecluster_cpus))
+					cpumask_set_cpu(b, &step->disable_cpus);
+		}
+	} else if (!cpumask_empty(route_cpus)) {
+		/* Non-E CPU coming online (e.g. post-sleep P-core): keep quiet. */
+		step->disable_self = true;
+	}
+}
+
+static void aic_route_plan_offline(unsigned int cpu, bool in_ecluster,
+				   const struct cpumask *online_cpus,
+				   const struct cpumask *boot_cpus,
+				   struct cpumask *route_cpus,
+				   struct aic_route_step *step)
+{
+	unsigned int b;
+
+	memset(step, 0, sizeof(*step));
+	if (!in_ecluster)
+		return;
+	cpumask_clear_cpu(cpu, route_cpus);
+	if (cpumask_empty(route_cpus)) {
+		for_each_cpu(b, boot_cpus)
+			if (cpumask_test_cpu(b, online_cpus) && b != cpu)
+				cpumask_set_cpu(b, &step->enable_cpus);
+	}
+	if (!cpumask_test_cpu(cpu, boot_cpus) || !cpumask_empty(route_cpus))
+		step->disable_self = true;
+}
+
+/* Runs on the CPU whose SIQ_CFG it sets: accept AIC IRQs (route 0) or none. */
+static void aic_siq_route(void *accept)
+{
+	sysreg_clear_set_s(SYS_IMP_APL_SIQ_CFG_EL1, SIQ_CFG_ROUTE,
+			   FIELD_PREP(SIQ_CFG_ROUTE, accept ? 0 : SIQ_CFG_ROUTE_NONE));
+	isb();
+}
+
+static bool aic_route_in_ecluster(unsigned int cpu)
+{
+	return MPIDR_CLUSTER(cpu_logical_map(cpu)) == AIC_ECLUSTER_ID;
+}
+
+static int aic_route_online(unsigned int cpu)
+{
+	struct cpumask ecluster_cpus;
+	struct aic_route_step step;
+	unsigned int b;
+
+	cpumask_clear(&ecluster_cpus);
+	for_each_possible_cpu(b)
+		if (aic_route_in_ecluster(b))
+			cpumask_set_cpu(b, &ecluster_cpus);
+
+	scoped_guard(mutex, &aic_route_lock) {
+		aic_route_plan_online(cpu, aic_route_in_ecluster(cpu),
+				      cpu_online_mask, &ecluster_cpus,
+				      &aic_route_boot_cpus, &aic_route_cpus,
+				      &step);
+		if (step.enable_self)
+			aic_siq_route((void *)1);
+		for_each_cpu(b, &step.disable_cpus)
+			smp_call_function_single(b, aic_siq_route, NULL, 1);
+		if (step.disable_self)
+			aic_siq_route(NULL);
+	}
+
+	/* Update effective affinity outside aic_route_lock; add before removing. */
+	if (step.enable_self)
+		aic_irq_cpus_update(cpu, true);
+	for_each_cpu(b, &step.disable_cpus)
+		aic_irq_cpus_update(b, false);
+	if (step.disable_self)
+		aic_irq_cpus_update(cpu, false);
+	return 0;
+}
+
+static int aic_route_offline(unsigned int cpu)
+{
+	struct aic_route_step step;
+	unsigned int b;
+
+	if (!aic_route_in_ecluster(cpu))
+		return 0;
+
+	scoped_guard(mutex, &aic_route_lock) {
+		aic_route_plan_offline(cpu, true, cpu_online_mask,
+				       &aic_route_boot_cpus, &aic_route_cpus,
+				       &step);
+		for_each_cpu(b, &step.enable_cpus)
+			smp_call_function_single(b, aic_siq_route, (void *)1, 1);
+		if (step.disable_self)
+			aic_siq_route(NULL);
+	}
+
+	/* Restore boot CPUs in aic_irq_cpus before clearing the departing E-core. */
+	for_each_cpu(b, &step.enable_cpus)
+		aic_irq_cpus_update(b, true);
+	if (step.disable_self)
+		aic_irq_cpus_update(cpu, false);
 	return 0;
 }
 
@@ -2354,10 +2515,104 @@ static void aic2_routed_irq_set_affinity_test(struct kunit *test)
 #endif
 }
 
+static void aic_ecluster_route_transition_test(struct kunit *test)
+{
+	struct cpumask online, ecluster, boot, route;
+	struct aic_route_step step;
+
+	/* Single-CPU sanity: E-core boot CPU stays accepting when last offline. */
+	cpumask_clear(&online);
+	cpumask_clear(&ecluster);
+	cpumask_clear(&boot);
+	cpumask_clear(&route);
+	cpumask_set_cpu(0, &online);
+	cpumask_set_cpu(0, &ecluster);
+	cpumask_set_cpu(0, &boot);
+
+	aic_route_plan_online(0, true, &online, &ecluster, &boot, &route, &step);
+	KUNIT_EXPECT_TRUE(test, step.enable_self);
+	KUNIT_EXPECT_FALSE(test, step.disable_self);
+	KUNIT_EXPECT_TRUE(test, cpumask_empty(&step.disable_cpus));
+	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(0, &route));
+
+	aic_route_plan_offline(0, true, &online, &boot, &route, &step);
+	KUNIT_EXPECT_FALSE(test, step.disable_self);
+	KUNIT_EXPECT_TRUE(test, cpumask_empty(&step.enable_cpus));
+	KUNIT_EXPECT_TRUE(test, cpumask_empty(&route));
+
+	if (nr_cpu_ids < 4)
+		return;
+
+	/*
+	 * T8132 layout: CPU 0 (boot P-core) + CPU 3 (secondary P-core),
+	 * CPUs 1-2 (E-cluster). Boot leaves all 4 CPUs accepting IRQs.
+	 */
+	cpumask_clear(&online);
+	cpumask_clear(&ecluster);
+	cpumask_clear(&boot);
+	cpumask_clear(&route);
+	cpumask_set_cpu(0, &online);
+	cpumask_set_cpu(1, &online);
+	cpumask_set_cpu(2, &online);
+	cpumask_set_cpu(3, &online);
+	cpumask_set_cpu(1, &ecluster);
+	cpumask_set_cpu(2, &ecluster);
+	cpumask_copy(&boot, &online);
+
+	/* Boot P-core online before any E-core: stays accepting. */
+	aic_route_plan_online(0, false, &online, &ecluster, &boot, &route, &step);
+	KUNIT_EXPECT_FALSE(test, step.enable_self);
+	KUNIT_EXPECT_FALSE(test, step.disable_self);
+	KUNIT_EXPECT_TRUE(test, cpumask_empty(&step.disable_cpus));
+
+	/* First E-core online: enables self and displaces P-cores 0 and 3. */
+	aic_route_plan_online(1, true, &online, &ecluster, &boot, &route, &step);
+	KUNIT_EXPECT_TRUE(test, step.enable_self);
+	KUNIT_EXPECT_FALSE(test, step.disable_self);
+	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(0, &step.disable_cpus));
+	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(3, &step.disable_cpus));
+	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(1, &step.disable_cpus));
+	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(2, &step.disable_cpus));
+
+	/* Second E-core online: enables self without re-displacing P-cores. */
+	aic_route_plan_online(2, true, &online, &ecluster, &boot, &route, &step);
+	KUNIT_EXPECT_TRUE(test, step.enable_self);
+	KUNIT_EXPECT_TRUE(test, cpumask_empty(&step.disable_cpus));
+
+	/* Secondary P-core coming back online after sleep: silenced locally. */
+	aic_route_plan_online(3, false, &online, &ecluster, &boot, &route, &step);
+	KUNIT_EXPECT_FALSE(test, step.enable_self);
+	KUNIT_EXPECT_TRUE(test, step.disable_self);
+	KUNIT_EXPECT_TRUE(test, cpumask_empty(&step.disable_cpus));
+
+	/* Non-last E-core offline: disables self, does not restore P-cores. */
+	aic_route_plan_offline(2, true, &online, &boot, &route, &step);
+	KUNIT_EXPECT_TRUE(test, step.disable_self);
+	KUNIT_EXPECT_TRUE(test, cpumask_empty(&step.enable_cpus));
+
+	/* Last E-core offline (only CPU 0 + CPU 1 online): restores CPU 0. */
+	cpumask_clear_cpu(2, &online);
+	cpumask_clear_cpu(3, &online);
+	aic_route_plan_offline(1, true, &online, &boot, &route, &step);
+	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(0, &step.enable_cpus));
+	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(1, &step.enable_cpus));
+	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(3, &step.enable_cpus));
+	KUNIT_EXPECT_FALSE(test, step.disable_self);
+
+	/* Boot-CPU-only fallback: departing non-boot last E-core silences itself. */
+	cpumask_clear(&boot);
+	cpumask_set_cpu(0, &boot);
+	cpumask_set_cpu(1, &route);
+	aic_route_plan_offline(1, true, &online, &boot, &route, &step);
+	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(0, &step.enable_cpus));
+	KUNIT_EXPECT_TRUE(test, step.disable_self);
+}
+
 static struct kunit_case apple_aic_irq_test_cases[] = {
 	KUNIT_CASE(aic_irq_get_fwspec_info_bounds_test),
 	KUNIT_CASE(aic_irq_set_affinity_bounds_test),
 	KUNIT_CASE(aic2_routed_irq_set_affinity_test),
+	KUNIT_CASE(aic_ecluster_route_transition_test),
 	KUNIT_CASE(aic_irq_domain_alloc_bounds_test),
 	{}
 };
@@ -2596,3 +2851,26 @@ err_unmap:
 IRQCHIP_DECLARE(apple_aic, "apple,aic", aic_of_ic_init);
 IRQCHIP_DECLARE(apple_aic2, "apple,aic2", aic_of_ic_init);
 IRQCHIP_DECLARE(apple_aic3, "apple,t8122-aic3", aic_of_ic_init);
+
+static int __init aic_route_init(void)
+{
+	int ret;
+
+	if (!aic_irqc || !aic_irqc->info.siq_ecluster_route)
+		return 0;
+	if (!is_kernel_in_hyp_mode() || cpumask_empty(&aic_route_boot_cpus))
+		return 0;
+
+	WRITE_ONCE(aic_route_ready, true);
+	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "irqchip/apple-aic/route:online",
+				aic_route_online, aic_route_offline);
+	if (ret < 0) {
+		pr_err("E-cluster IRQ routing hotplug state failed (%d)\n", ret);
+		return ret;
+	}
+	pr_info("IRQs routed to cluster %d: CPUs %*pbl accept (boot CPUs were %*pbl)\n",
+		AIC_ECLUSTER_ID, cpumask_pr_args(&aic_route_cpus),
+		cpumask_pr_args(&aic_route_boot_cpus));
+	return 0;
+}
+late_initcall(aic_route_init);
