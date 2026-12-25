@@ -484,64 +484,6 @@ module_param(t6050_sleep_pcie, int, 0644);
 MODULE_PARM_DESC(t6050_sleep_pcie,
 		 "T6050: PCIe devices tunnelled through a dock at a firmware sleep: 0 keep the port up (sleep refused), 1 remove unused NVMe storage in order (default), 2 also storage in use");
 
-/*
- * TEST, from a macOS sleep and wake with a dock on the right port (two tunnelled displays, a
- * PCIe and a USB tunnel). Two things macOS has that the port's power-off above did not:
- * the router's LSTX line is low across the sleep (it logs the level it leaves, 0), where the
- * stop keeps the level the router last drove while the cable is in; and the router is
- * started again at once after the wake (its processor is up 0.21 s after it), where the
- * restart waited for the port controller's own revalidation and otherwise ten seconds.
- */
-/*
- * sv6r3, the first sleep and wake with this (Y): the router started from cold after the wake
- * and its lane initialisation got no answer from the retimer ("Timeout for at_rt command
- * response", register 12, every 100 ms; at the boot the same read is answered at once), and
- * the dock never came back. macOS's low LSTX follows its router's own sleep (lane
- * initialisation action 4, "ACIO SLEEP process completed"), and its wake is that firmware's
- * (action 5, "Waking up from sleep!"), not a cold start; the port's power-off here has
- * neither, so a low line for the whole sleep is a pulled cable to the retimer and the dock.
- * Default N again: the level the router last drove, as every other stop of a port with its
- * cable in. The router's sleep in place is where the low line belongs.
- */
-static bool t6050_sleep_lstx_low;
-module_param(t6050_sleep_lstx_low, bool, 0644);
-MODULE_PARM_DESC(t6050_sleep_lstx_low,
-		 "T6050: hold LSTX low while a port is powered off for a firmware sleep (default N: the level the router last drove; Y lost the dock after the wake, sv6r3)");
-
-static unsigned int t6050_sleep_restart_ms;
-module_param(t6050_sleep_restart_ms, uint, 0644);
-MODULE_PARM_DESC(t6050_sleep_restart_ms,
-		 "T6050: delay from the end of a firmware sleep's resume to the restart of a port powered off for it (default 0, as macOS; 10000 was the fallback)");
-
-/*
- * TEST, macOS's order in the same trace: the processors of the dock's displays are idle 0.23 s
- * before the router's paths for those displays are destroyed and the router is put to sleep.
- * The port's power-off took the router's domain down first, and the displays were released
- * from its teardown, while their paths went. With this the displays behind the port are
- * released first, by the request a tunnel's own end makes, and the router goes once the
- * display side has answered. A release that does not end in time leaves the port up and
- * refuses the sleep.
- */
-static bool t6050_sleep_dp_first = true;
-module_param(t6050_sleep_dp_first, bool, 0644);
-MODULE_PARM_DESC(t6050_sleep_dp_first,
-		 "T6050: release the displays behind a port before its router is powered off for a firmware sleep, as macOS does (default Y; N: from the router's teardown)");
-
-/*
- * TEST, the same order across ports: macOS has every display processor idle before the first
- * port loses anything (the dock's displays and the one on the other port alike). The release
- * above ran from each port's own power-off, so a display behind a second dock went after the
- * first port was off. With this every port releases its displays from a notifier that runs
- * before all the power-offs (and before the USB hosts' stops and the PCIe ports' parks), and
- * no tunnel offered from then on is handed to a display processor until the sleep is over or
- * given up. A sleep given up with displays released and the port still up restarts the port,
- * which brings them back as after a sleep.
- */
-static bool t6050_sleep_dp_all_first = true;
-module_param(t6050_sleep_dp_all_first, bool, 0644);
-MODULE_PARM_DESC(t6050_sleep_dp_all_first,
-		 "T6050: release the displays behind every port before any port is powered off for a firmware sleep, and hand no new tunnel to a display until it is over (default Y; N: each port's displays at its own power-off)");
-
 #define APPLE_CIO_START_RETRIES 5
 #define APPLE_CIO_START_RETRY_DELAY_MS 100
 
@@ -1694,7 +1636,6 @@ struct apple_nhi {
 	/* DP IN analog/AUX: poll adapter CS after the tunnel is up. */
 	struct delayed_work dp_aux_work;
 	u8 dp_in_port;
-	u32 analog_base;
 	u32 dp_in_cs[14];
 	bool dp_aux_armed;
 	unsigned int dp_aux_polls;
@@ -2402,23 +2343,13 @@ static void apple_cio_reopen_pcie_tunnel(struct apple_cio *acio, bool requested)
 #define APPLE_CIO_DPIN0_ANALOG		0x4000
 #define APPLE_CIO_DPIN1_ANALOG		0x8000
 #define APPLE_CIO_DPIN_ANALOG_SIZE	0x80
-#define APPLE_CIO_DPIN_ANALOG_FSM	0x18
-#define APPLE_CIO_DPIN_ANALOG_HOLE	0x20
-#define APPLE_CIO_DPIN_ANALOG_EMPTY	0x80000000
-#define APPLE_CIO_DPIN_ANALOG_HOLE_VAL	0x40
 
 /*
  * Analog MMIO writes are closed: +0x00 / +0x18 / +0x20 do not stick.
- * +0x18 is first-read status 0x1017 (read-to-clear).
- *
- * 0 = do not touch analog at tunnel-up; dump it only after DPRX timeout
- *     (default). Tests whether consuming +0x18 aborted a handshake.
- * 1 = old pulse +0x00 / fill +0x20 (rollback)
+ * +0x18 is first-read status 0x1017 (read-to-clear), 0x80000000 when empty.
+ * So nothing touches the analog block at tunnel-up: reading +0x18 there may
+ * abort a handshake. It is dumped once, after DPRX is done or timed out.
  */
-static bool apple_dpin_aux;
-module_param_named(dpin_aux, apple_dpin_aux, bool, 0644);
-MODULE_PARM_DESC(dpin_aux,
-		 "Apple DP IN analog: pulse +0x00 at the next tunnel activation (default: false)");
 
 static void apple_dp_dump_hop(struct tb_port *port, unsigned int hopid)
 {
@@ -2558,67 +2489,6 @@ static void apple_dp_dump_analog(struct apple_cio *acio, const char *tag)
 			      APPLE_CIO_DPIN_ANALOG_SIZE, "dpin1 analog", false);
 }
 
-static u32 apple_dp_in_analog_base(struct apple_nhi *anhi, struct tb_port *in)
-{
-	unsigned int idx = 0;
-	struct tb_port *port;
-
-	if (!anhi->tb || !anhi->tb->root_switch)
-		return APPLE_CIO_DPIN0_ANALOG;
-
-	tb_switch_for_each_port(anhi->tb->root_switch, port) {
-		if (!tb_port_is_dpin(port))
-			continue;
-		if (port == in)
-			return idx ? APPLE_CIO_DPIN1_ANALOG :
-				     APPLE_CIO_DPIN0_ANALOG;
-		idx++;
-	}
-	return APPLE_CIO_DPIN0_ANALOG;
-}
-
-static void apple_dp_start_analog(struct apple_nhi *anhi, bool pulse)
-{
-	struct apple_cio *acio;
-	u32 block, ctrl, hole, fsm;
-
-	if (!anhi || !anhi->acio || !anhi->acio->rc_base)
-		return;
-	acio = anhi->acio;
-	block = anhi->analog_base ?: APPLE_CIO_DPIN0_ANALOG;
-	if (block + APPLE_CIO_DPIN_ANALOG_HOLE + 4 > resource_size(acio->rc_res))
-		return;
-
-	ctrl = readl(acio->rc_base + block);
-	hole = readl(acio->rc_base + block + APPLE_CIO_DPIN_ANALOG_HOLE);
-	fsm = readl(acio->rc_base + block + APPLE_CIO_DPIN_ANALOG_FSM);
-	dev_info(acio->dev,
-		 "DP IN analog +0x00=%08x +0x18=%08x +0x20=%08x pulse=%d\n",
-		 ctrl, fsm, hole, pulse);
-
-	if (!pulse)
-		return;
-
-	/* +0x00 readback is empty status; still pulse start like PCIe-C. */
-	writel(ctrl | BIT(0), acio->rc_base + block);
-	mb();
-	ctrl = readl(acio->rc_base + block);
-
-	if (hole == 0) {
-		writel(APPLE_CIO_DPIN_ANALOG_HOLE_VAL,
-		       acio->rc_base + block + APPLE_CIO_DPIN_ANALOG_HOLE);
-		mb();
-		hole = readl(acio->rc_base + block + APPLE_CIO_DPIN_ANALOG_HOLE);
-	}
-
-	fsm = readl(acio->rc_base + block + APPLE_CIO_DPIN_ANALOG_FSM);
-	dev_info(acio->dev,
-		 "DP IN analog after start +0x00=%08x +0x18=%08x +0x20=%08x\n",
-		 ctrl, fsm, hole);
-	apple_dp_dump_rc_range(acio, block, APPLE_CIO_DPIN_ANALOG_SIZE,
-			      "dpin analog after start", false);
-}
-
 static int apple_dp_dptx_discover(struct tb_port *in)
 {
 	u32 cs0 = 0;
@@ -2678,16 +2548,13 @@ static void apple_dp_aux_work(struct work_struct *work)
 	/*
 	 * Deliberately not dumping or reading the analog block on every
 	 * poll here. +0x18 is an ordinary one-shot, read-to-clear status
-	 * register -- already documented above (APPLE_CIO_DPIN_ANALOG_EMPTY,
-	 * and the comment a few lines up: "+0x18 is first-read status
-	 * 0x1017 (read-to-clear)"), not a stuck error FSM, so polling it
-	 * repeatedly has no diagnostic value and risks consuming a status
-	 * this project's own dpin_aux default-off comment already warns
-	 * could abort a handshake if read too early. A write-1-to-clear
-	 * ack against it has no effect either: 0x80000000 is the
-	 * register's own idle/empty sentinel, not a latched error that
-	 * needs acknowledging. Stick to a single post-mortem dump below,
-	 * after the fact, once polling ends.
+	 * register (see APPLE_CIO_DPIN0_ANALOG above), not a stuck error
+	 * FSM, so polling it repeatedly has no diagnostic value and risks
+	 * consuming a status that could abort a handshake if read too
+	 * early. A write-1-to-clear ack against it has no effect either:
+	 * 0x80000000 is the register's own idle/empty sentinel, not a
+	 * latched error that needs acknowledging. Stick to a single
+	 * post-mortem dump below, after the fact, once polling ends.
 	 */
 	if (!dprx && anhi->dp_aux_polls < APPLE_DP_AUX_POLL_MAX) {
 		mod_delayed_work(system_dfl_wq, &anhi->dp_aux_work,
@@ -2704,8 +2571,8 @@ out_unlock:
 
 /*
  * Which DP IN adapter (0..3) on the host router this port is -- same
- * counting order as apple_dp_in_analog_base() above and the port-to-dpin
- * mapping in apple_nhi_dp_tunnel_changed().
+ * counting order as the port-to-dpin mapping in
+ * apple_nhi_dp_tunnel_changed().
  */
 static int apple_dpin_index_for_port(struct apple_nhi *anhi, struct tb_port *in)
 {
@@ -2766,12 +2633,8 @@ static int apple_nhi_dp_tunnel_post_activate(struct tb_nhi *nhi,
 		 out ? out->port : 0);
 
 	anhi->dp_in_port = in->port;
-	anhi->analog_base = apple_dp_in_analog_base(anhi, in);
 	anhi->dp_aux_polls = 0;
 	anhi->dp_aux_armed = true;
-	/* The domain lock keeps this optional MMIO access ahead of teardown. */
-	if (READ_ONCE(apple_dpin_aux))
-		apple_dp_start_analog(anhi, true);
 
 	apple_dp_dump_rc(anhi->acio);
 	apple_dp_dump_vse(in->sw);
@@ -5159,8 +5022,14 @@ static int apple_cio_sleep_teardown(struct apple_cio *acio, bool hibernation)
 	if (acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
 		return 0;
 
-	if (acio->hw->sleep_displays_first ||
-	    (apple_cio_t6050_sleep(acio) && READ_ONCE(t6050_sleep_dp_first))) {
+	/*
+	 * T6050, from a macOS sleep with a dock (two tunnelled displays): the processors of the
+	 * dock's displays are idle 0.23 s before the router's paths for them are destroyed and
+	 * the router is put to sleep. So the displays go first, by the request a tunnel's own
+	 * end makes, and the router once the display side has answered. A release that does not
+	 * end in time leaves the port up and refuses the sleep.
+	 */
+	if (acio->hw->sleep_displays_first || apple_cio_t6050_sleep(acio)) {
 		released = apple_cio_sleep_release_displays(acio, false);
 		if (released < 0)
 			return released;
@@ -5251,14 +5120,15 @@ static int apple_cio_sleep_teardown(struct apple_cio *acio, bool hibernation)
 	acio->sleep_dp_released = 0;
 	if (!t6050)
 		return 0;
-	/* The stop left the pin at the router's last level, held by the AP. */
-	if (READ_ONCE(t6050_sleep_lstx_low) && acio->lstx_gpio && acio->lstx_high) {
-		gpiod_set_value_cansleep(acio->lstx_gpio, 0);
-		acio->lstx_high = false;
-		lstx = "lowered";
-	} else if (acio->lstx_gpio) {
+	/*
+	 * The stop left the pin at the router's last level, held by the AP. macOS's LSTX is low
+	 * across the sleep, but that follows its router's own sleep (lane initialisation action
+	 * 4), and its wake is that firmware's (action 5), not a cold start. With this power-off a
+	 * low line is a pulled cable to the retimer: the router then got no answer from it after
+	 * the wake ("Timeout for at_rt command response"), and the dock never came back.
+	 */
+	if (acio->lstx_gpio)
 		lstx = acio->lstx_high ? "left high" : "low";
-	}
 	acio->sleep_t6050 = true;
 	dev_info(acio->dev, "T6050 sleep: port off: PCIe functions %lld ms, tunnels, router and domains %lld ms, LSTX %s\n",
 		 ktime_ms_delta(stop, start), ktime_ms_delta(ktime_get(), stop), lstx);
@@ -5493,13 +5363,16 @@ static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long event,
 			early = acio->sleep_aborted_early;
 			if (acio->hw->restart_on_wake)
 				delay = 0;
-			/* TEST: macOS starts the router again straight after the wake. */
+			/*
+			 * macOS starts the router again straight after the wake: its processor is
+			 * up 0.21 s after it.
+			 */
 			if (acio->sleep_t6050) {
 				acio->sleep_t6050 = false;
-				delay = READ_ONCE(t6050_sleep_restart_ms);
+				delay = 0;
 				if (owed)
-					dev_info(acio->dev, "T6050 sleep: port restart asked %u ms after the resume%s\n",
-						 early ? 0 : delay, early ? " (the suspend was given up early)" : "");
+					dev_info(acio->dev, "T6050 sleep: port restart asked after the resume%s\n",
+						 early ? " (the suspend was given up early)" : "");
 			}
 		}
 		/* Start from a worker: probing children inside this chain can deadlock. */
@@ -5635,8 +5508,7 @@ static int apple_cio_sleep_dp_entry(struct apple_cio *acio, bool *paused)
 		return -EBUSY;
 	acio->sleep_dp_undo = false;
 	acio->sleep_dp_released = 0;
-	if (!READ_ONCE(t6050_sleep_dp_all_first) || !READ_ONCE(t6050_sleep_dp_first) ||
-	    !apple_cio_t6050_sleep(acio) || pm_suspend_no_platform() ||
+	if (!apple_cio_t6050_sleep(acio) || pm_suspend_no_platform() ||
 	    acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
 		return 0;
 	if (!apple_cio_sleep_tears_down(acio)) {
@@ -5680,7 +5552,8 @@ static bool apple_cio_sleep_dp_exit(struct apple_cio *acio, bool *paused)
 /*
  * Ahead of every other step of a T6050 firmware sleep's entry (the USB hosts' stops, the
  * PCIe ports' parks, the ports' power-offs, all at the default priority): the displays
- * behind this port are released and the DP IN admission closed. Refuses the sleep if the
+ * behind this port are released and the DP IN admission closed. As on macOS, which has every
+ * display processor idle before the first port loses anything. Refuses the sleep if the
  * display side does not answer in time.
  */
 static int apple_cio_dp_pm_notify(struct notifier_block *nb, unsigned long event,

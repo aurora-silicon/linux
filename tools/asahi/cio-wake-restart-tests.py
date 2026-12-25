@@ -247,7 +247,7 @@ static u32 readl(const void *p) { (void)p; readl_calls++; return 0; }
 static int system_freezable_wq, system_dfl_wq;
 static bool s2idle_teardown, router_sleep, resume_recovery, ratelimit_allow, peer_present, tears_down_flag;
 static bool pcie_present, expect_unlocked_on_mod, domain_aborted;
-static int t6050_sleep_restart_ms, fault_notifies, restore_notifies;
+static int fault_notifies, restore_notifies;
 static int domain_suspend_calls, domain_resume_calls;
 static struct platform_device pcie_pdev;
 
