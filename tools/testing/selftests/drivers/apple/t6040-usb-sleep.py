@@ -623,7 +623,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..26");
+    puts("TAP version 13\n1..27");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -1172,6 +1172,28 @@ int main(void)
         }
     }
     result(26, "a host request before tunnel work keeps a live host and restarts a parked one");
+    /* No second request: only the tunnel worker may stop xHCI on a lost core. */
+    for (int role = USB_ROLE_NONE; role <= USB_ROLE_DEVICE; role++) {
+        plug_hub(false);
+        A.hw = &ss;
+        A.usb2_phy = &native;
+        A.role_sw = A.sleep_deep = A.core_active = true;
+        A.sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
+        restarts = 0;
+        if (dwc3_usb_role_switch_set(&sw, role) || !A.sleep_role_pending ||
+            dwc3_apple_sleep_prepare_work(&A) || !A.sleep_tunnel)
+            failed = true;
+        tunnel_result = APPLE_T6050_CIO_USB_LOST;
+        scoped_guard(mutex, &A.lock) {
+            dwc3_apple_tunnel_done(&A);
+            if (dwc3_apple_sleep_role(&A))
+                failed = true;
+        }
+        if (lost || A.dwc.xhci != &xhci || A.sleep_role_pending ||
+            restarts != 1 || !A.sleep_tunnel_pending || A.sleep_tunnel_role != role)
+            failed = true;
+    }
+    result(27, "a role accepted before tunnel keep waits for lost-core recovery");
     return any_failed;
 }
 '''
@@ -1229,7 +1251,8 @@ def main():
     program += block(states, "enum dwc3_apple_state {") + USB_MOCKS + GLUE_MOCKS
     program += functions(states, ["dwc3_apple_state_for_role"])
     program += functions(glue, [
-        "dwc3_usb_role_switch_set", "dwc3_usb_role_switch_get", "dwc3_apple_sleep_role",
+        "dwc3_usb_role_switch_set", "dwc3_apple_role_locked", "dwc3_usb_role_switch_get",
+        "dwc3_apple_sleep_role",
         "dwc3_apple_tunnel_keep", "dwc3_apple_tunnel_resume",
         "dwc3_apple_tunnel_host_live", "dwc3_apple_tunnel_done",
         "dwc3_apple_tunnel_work",
@@ -1252,6 +1275,8 @@ def main():
     program += TESTS
 
     mutants = {
+        "drop-early-role": ("appledwc->sleep_tunnel_role = dwc3_apple_role_locked(appledwc);",
+                            "appledwc->sleep_tunnel_role = USB_ROLE_HOST;", "not ok 27 "),
         "forget-queued-role": ("appledwc->sleep_tunnel_pending = true;", "", "not ok 26 "),
         "stale-queued-role": ("if (appledwc->sleep_tunnel || appledwc->sleep_tunnel_pending)",
                               "if (appledwc->sleep_tunnel)", "not ok 26 "),
