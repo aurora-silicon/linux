@@ -703,6 +703,12 @@ int main(void)
 	check_next_stop();
 	apcie_ports_host_owned = true;
 
+	/* Other hosts can recover links and still release their RID slots. */
+	boot();
+	pcie.t8132_sleep = false;
+	ports[0].link_failed = true;
+	check_disable(0, true);
+
 	/* Three good cycles */
 	boot();
 	for (unsigned int n = 1; n <= 3; n++) {
@@ -752,6 +758,9 @@ int main(void)
 			assert(darts[bad].resumed == (poll == 5));
 			assert(!!dbi_writes[bad] == (poll == 5));
 
+			/* Final disable must leave the disconnected function alone. */
+			check_disable(bad, false);
+
 			/* The next sleep keeps the good copy and leaves the lost port alone. */
 			memcpy(rid2sid, ports[bad].saved_rid2sid, sizeof(rid2sid));
 			memcpy(msimap, ports[bad].saved_msimap, sizeof(msimap));
@@ -760,6 +769,8 @@ int main(void)
 			sleep_and_wake();
 			check_lost(bad);
 			check_up(!bad);
+			check_disable(bad, false);
+			check_disable(!bad, true);
 			assert(!writes[bad] && !dbi_writes[bad] && !ups[bad] && ups[!bad] == 2);
 			assert(!memcmp(rid2sid, ports[bad].saved_rid2sid, sizeof(rid2sid)));
 			assert(!memcmp(msimap, ports[bad].saved_msimap, sizeof(msimap)));
@@ -773,6 +784,7 @@ int main(void)
 	check_lost(0);
 	check_up(1);
 	assert(perst[0].asserted && darts[0].gated);
+	check_disable(0, false);
 
 	/* PERST# that can't be driven */
 	boot();
@@ -780,6 +792,7 @@ int main(void)
 	sleep_and_wake();
 	check_lost(1);
 	check_up(0);
+	check_disable(1, false);
 
 	/* Deep wake failed before the shared block was ready for port MMIO. */
 	boot();

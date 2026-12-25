@@ -1122,9 +1122,10 @@ static const struct irq_domain_ops apple_msi_domain_ops = {
 /*
  * Disabling the chained parent does not stop the IRQ core from unmasking
  * a child on resume. A T8132 port lost during noirq restore stays down
- * until restart and its registers may no longer be accessible.
+ * until restart and its registers may no longer be accessible. The
+ * host bridge callbacks can still run for a disconnected function.
  */
-static bool apple_port_irq_lost(struct apple_pcie_port *port)
+static bool apple_pcie_t8132_link_failed(struct apple_pcie_port *port)
 {
 	return READ_ONCE(port->link_failed) && port->pcie->t8132_sleep;
 }
@@ -1133,7 +1134,7 @@ static void apple_port_irq_mask(struct irq_data *data)
 {
 	struct apple_pcie_port *port = irq_data_get_irq_chip_data(data);
 
-	if (apple_port_irq_lost(port))
+	if (apple_pcie_t8132_link_failed(port))
 		return;
 	guard(raw_spinlock_irqsave)(&port->lock);
 	apple_pcie_port_rmw_set(port, BIT(data->hwirq), PORT_INTMSK);
@@ -1143,7 +1144,7 @@ static void apple_port_irq_unmask(struct irq_data *data)
 {
 	struct apple_pcie_port *port = irq_data_get_irq_chip_data(data);
 
-	if (apple_port_irq_lost(port))
+	if (apple_pcie_t8132_link_failed(port))
 		return;
 	guard(raw_spinlock_irqsave)(&port->lock);
 	apple_pcie_port_rmw_clear(port, BIT(data->hwirq), PORT_INTMSK);
@@ -1158,7 +1159,7 @@ static void apple_port_irq_ack(struct irq_data *data)
 {
 	struct apple_pcie_port *port = irq_data_get_irq_chip_data(data);
 
-	if (!hwirq_is_intx(data->hwirq) && !apple_port_irq_lost(port))
+	if (!hwirq_is_intx(data->hwirq) && !apple_pcie_t8132_link_failed(port))
 		apple_pcie_port_writel(port, BIT(data->hwirq), PORT_INTSTAT);
 }
 
@@ -4792,7 +4793,7 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 	port = apple_pcie_get_port(pdev);
 	if (!port)
 		return 0;
-	if (port->sleep_clock_failed)
+	if (port->sleep_clock_failed || apple_pcie_t8132_link_failed(port))
 		return -ENODEV;
 
 	if (!pcie->hw->adopt_link && !pcie->hw->tunneled)
@@ -4904,7 +4905,8 @@ static void apple_pcie_disable_device(struct pci_host_bridge *bridge, struct pci
 	int idx;
 
 	port = apple_pcie_get_port(pdev);
-	if (!port || port->pcie->hw->adopt_link || port->sleep_clock_failed)
+	if (!port || port->pcie->hw->adopt_link || port->sleep_clock_failed ||
+	    apple_pcie_t8132_link_failed(port))
 		return;
 
 	mutex_lock(&port->pcie->lock);
