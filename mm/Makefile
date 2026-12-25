@@ -151,7 +151,8 @@ obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
 obj-$(CONFIG_LAZY_MMU_MODE_KUNIT_TEST) += tests/lazy_mmu_mode_kunit.o
 obj-$(CONFIG_MEM_ALLOC_PROFILING) += alloc_tag.o
 ifdef CONFIG_MM_SUBPAGE
-obj-y += user-subpage.o
+obj-y += user-subpage.o user-subpage-rmap.o
+obj-$(CONFIG_USERFAULTFD) += user-subpage-uffd.o
 obj-$(CONFIG_SHMEM) += user-subpage-shmem.o
 obj-$(CONFIG_SWAP) += user-subpage-swap.o
 obj-$(CONFIG_TRANSPARENT_HUGEPAGE) += user-subpage-khugepaged.o

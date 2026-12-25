@@ -196,7 +196,7 @@ def main():
                                           'static inline bool dcp_fail_stop(')
                 if name == 'ordered-rx':
                     import re
-                    rtkit = (root / 'drivers/soc/apple/rtkit.c').read_text()
+                    rtkit = (root / 'drivers/soc/apple/rtkit-internal.h').read_text()
                     endpoint = re.search(r'APPLE_RTKIT_EP_COREANALYTICS\s*=\s*(\d+)', rtkit).group(1)
                     prefix += ('#define APPLE_RTKIT_EP_COREANALYTICS ' + endpoint + '\n'
                                '#define apple_rtkit_coreanalytics_rx(...) '

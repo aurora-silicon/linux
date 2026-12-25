@@ -40,6 +40,26 @@ const DEBUG_CLASS: DebugFlags = DebugFlags::Render;
 /// cluster.
 const TILECTL_DISABLE_CLUSTERING: u32 = 1u32 << 0;
 
+/// Converts an MSAA sample count to its log2 encoding, rejecting unsupported values.
+fn samples_to_log2(samples: u32) -> Result<u32> {
+    match samples {
+        1 => Ok(0),
+        2 => Ok(1),
+        4 => Ok(2),
+        _ => {
+            cls_pr_debug!(Errors, "Invalid sample count {}\n", samples);
+            Err(EINVAL)
+        }
+    }
+}
+
+/// Accounts a render command on the job fence only after `add_cb` succeeds.
+fn enqueue_command(add_cb: impl FnOnce() -> Result, add_command: impl FnOnce()) -> Result {
+    add_cb()?;
+    add_command();
+    Ok(())
+}
+
 #[versions(AGX)]
 impl super::QueueInner::ver {
     /// Get the appropriate tiling parameters for a given userspace command buffer.
@@ -85,6 +105,8 @@ impl super::QueueInner::ver {
             cls_pr_debug!(Errors, "Layer count invalid ({})\n", layers);
             return Err(EINVAL);
         }
+
+        samples_to_log2(u32::from(cmdbuf.samples))?;
 
         // This is overflow safe: all these calculations are done in u32.
         // At 64Kx64K max dimensions above, this is 2**32 pixels max.
@@ -386,15 +408,7 @@ impl super::QueueInner::ver {
             tile_config |= 0x10000;
         }
 
-        let samples_log2 = match cmdbuf.samples {
-            1 => 0,
-            2 => 1,
-            4 => 2,
-            _ => {
-                cls_pr_debug!(Errors, "Invalid sample count {}\n", cmdbuf.samples);
-                return Err(EINVAL);
-            }
-        };
+        let samples_log2 = samples_to_log2(u32::from(cmdbuf.samples))?;
 
         let utile_config = ((tile_info.utile_width / 16) << 12)
             | ((tile_info.utile_height / 16) << 14)
@@ -934,29 +948,34 @@ impl super::QueueInner::ver {
         )?;
 
         mod_dev_dbg!(self.dev, "[Submission {}] Add Frag\n", id);
-        fence.add_command();
 
+        let cb_fence = fence.clone();
         let usage = self.usage.clone();
         let usage_timestamps = timestamps.clone();
         let timestamp_hz = gpu.get_cfg().base_clock_hz;
-        frag_job.add_cb(frag, vm_bind.slot(), move |error| {
-            if let Some(err) = error {
-                fence.set_error(err.into());
-            } else {
-                aux_fb_done.completed();
-                frag_scratch_done.completed();
-                usage_timestamps.with(|raw, _| {
-                    usage.add(
-                        crate::usage::Engine::Fragment,
-                        raw.frag.start.load(Ordering::Relaxed),
-                        raw.frag.end.load(Ordering::Relaxed),
-                        timestamp_hz,
-                    );
-                });
-            }
+        enqueue_command(
+            || {
+                frag_job.add_cb(frag, vm_bind.slot(), move |error| {
+                    if let Some(err) = error {
+                        cb_fence.set_error(err.into());
+                    } else {
+                        aux_fb_done.completed();
+                        frag_scratch_done.completed();
+                        usage_timestamps.with(|raw, _| {
+                            usage.add(
+                                crate::usage::Engine::Fragment,
+                                raw.frag.start.load(Ordering::Relaxed),
+                                raw.frag.end.load(Ordering::Relaxed),
+                                timestamp_hz,
+                            );
+                        });
+                    }
 
-            fence.command_complete();
-        })?;
+                    cb_fence.command_complete();
+                })
+            },
+            || fence.add_command(),
+        )?;
 
         let fence = job.fence.clone();
         let vtx_job = job.get_vtx()?;
@@ -1384,26 +1403,31 @@ impl super::QueueInner::ver {
         core::mem::drop(alloc);
 
         mod_dev_dbg!(self.dev, "[Submission {}] Add Vertex\n", id);
-        fence.add_command();
+        let cb_fence = fence.clone();
         let usage = self.usage.clone();
         let usage_timestamps = timestamps.clone();
-        vtx_job.add_cb(vtx, vm_bind.slot(), move |error| {
-            if let Some(err) = error {
-                fence.set_error(err.into())
-            } else {
-                vtx_scratch_done.completed();
-                usage_timestamps.with(|raw, _| {
-                    usage.add(
-                        crate::usage::Engine::Vertex,
-                        raw.vtx.start.load(Ordering::Relaxed),
-                        raw.vtx.end.load(Ordering::Relaxed),
-                        timestamp_hz,
-                    );
-                });
-            }
+        enqueue_command(
+            || {
+                vtx_job.add_cb(vtx, vm_bind.slot(), move |error| {
+                    if let Some(err) = error {
+                        cb_fence.set_error(err.into())
+                    } else {
+                        vtx_scratch_done.completed();
+                        usage_timestamps.with(|raw, _| {
+                            usage.add(
+                                crate::usage::Engine::Vertex,
+                                raw.vtx.start.load(Ordering::Relaxed),
+                                raw.vtx.end.load(Ordering::Relaxed),
+                                timestamp_hz,
+                            );
+                        });
+                    }
 
-            fence.command_complete();
-        })?;
+                    cb_fence.command_complete();
+                })
+            },
+            || fence.add_command(),
+        )?;
 
         job.get_vtx()?.next_seq();
         job.get_frag()?.next_seq();
@@ -1415,6 +1439,14 @@ impl super::QueueInner::ver {
 #[kunit_tests(asahi_render_tiling_params)]
 mod tests {
     use super::super::QueueInnerG13V12_3 as Inner;
+    use super::{
+        enqueue_command,
+        samples_to_log2, //
+    };
+    use core::sync::atomic::{
+        AtomicUsize,
+        Ordering, //
+    };
     use kernel::prelude::*;
     use kernel::uapi;
 
@@ -1423,6 +1455,7 @@ mod tests {
             width_px: width,
             height_px: height,
             layers,
+            samples: 1,
             utile_width_px: 32,
             utile_height_px: 32,
             ..Default::default()
@@ -1466,5 +1499,54 @@ mod tests {
         assert_eq!(clustered.min_tvb_blocks, 7 + 2 * 16);
         let single = Inner::get_tiling_params(&render(64, 64, 16), 1).expect("valid");
         assert_eq!(single.min_tvb_blocks, 8);
+    }
+
+    #[test]
+    fn invalid_sample_counts_are_einval() {
+        for samples in [0u8, 3, 5, 6, 8, 16, u8::MAX] {
+            let mut cmd = render(64, 64, 1);
+            cmd.samples = samples;
+            assert_eq!(samples_to_log2(u32::from(samples)).err(), Some(EINVAL));
+            assert_eq!(Inner::get_tiling_params(&cmd, 1).err(), Some(EINVAL));
+            assert_eq!(Inner::get_tiling_params(&cmd, 2).err(), Some(EINVAL));
+        }
+
+        for (samples, log2) in [(1u8, 0u32), (2, 1), (4, 2)] {
+            let mut cmd = render(64, 64, 1);
+            cmd.samples = samples;
+            assert_eq!(samples_to_log2(u32::from(samples)).ok(), Some(log2));
+            assert!(Inner::get_tiling_params(&cmd, 1).is_ok());
+        }
+    }
+
+    #[test]
+    fn enqueue_command_accounts_fence_only_after_add_cb_succeeds() {
+        let pending = AtomicUsize::new(0);
+        let err = enqueue_command(
+            || Err(ENOMEM),
+            || {
+                pending.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(err, Err(ENOMEM));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+
+        let seq = AtomicUsize::new(0);
+        let add_cb_step = AtomicUsize::new(0);
+        let add_cmd_step = AtomicUsize::new(0);
+        let res = enqueue_command(
+            || {
+                add_cb_step.store(seq.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                Ok(())
+            },
+            || {
+                add_cmd_step.store(seq.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                pending.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(pending.load(Ordering::Relaxed), 1);
+        assert_eq!(add_cb_step.load(Ordering::Relaxed), 1);
+        assert_eq!(add_cmd_step.load(Ordering::Relaxed), 2);
     }
 }
