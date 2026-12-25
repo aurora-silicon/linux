@@ -1425,13 +1425,22 @@ static int apple_atomic_check(struct drm_device *dev,
 	}
 
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+		struct platform_device *dcp_pdev = to_apple_crtc(crtc)->dcp;
+		struct apple_dcp *dcp = dcp_pdev ? platform_get_drvdata(dcp_pdev) : NULL;
 		struct drm_plane_state *plane_state;
 
 		if (t8132_ext_crtc(crtc) || !crtc->primary)
 			continue;
 		if (!crtc_state->enable || !crtc_state->active)
 			continue;
-		if (!dcp_boot_surface_pending(to_apple_crtc(crtc)->dcp))
+		/*
+		 * A CTM-only commit would otherwise submit an empty swap
+		 * (swap_enabled == 0), skipping EDR state and leaving idle cache
+		 * without a surface re-present. Pull the primary plane in so the
+		 * matrix latches with the standing frame.
+		 */
+		if (!dcp_boot_surface_pending(dcp_pdev) &&
+		    !dcp_v27_ctm_only_commit(dcp, crtc, crtc_state))
 			continue;
 
 		plane_state = drm_atomic_get_plane_state(state, crtc->primary);
