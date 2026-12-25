@@ -29,7 +29,6 @@ use crate::{
 };
 use core::sync::atomic::Ordering;
 use kernel::{
-    c_str,
     prelude::*,
     sync::{
         Arc,
@@ -64,6 +63,90 @@ impl PowerTransitionBatch {
     }
 }
 
+/// Maximum sub-channels supported by [`RxChannel`]'s fixed `rptr` array.
+const MAX_RX_SUB_CHANNELS: usize = 6;
+
+/// Maximum 8 ms wait iterations (~1 s) while waiting for space in a full TX ring.
+const TX_FULL_MAX_WAIT_ITERS: usize = 125;
+
+/// Validates ring entry count (`>= 2` and fits in `u32`) and computes `sub_channels * count`.
+fn validate_ring_count(count: usize, sub_channels: usize) -> Result<(u32, usize)> {
+    if count < 2 || sub_channels == 0 {
+        return Err(EINVAL);
+    }
+    let count_u32 = u32::try_from(count).map_err(|_| EINVAL)?;
+    let total = sub_channels.checked_mul(count).ok_or(EINVAL)?;
+    Ok((count_u32, total))
+}
+
+/// Computes a bounded per-`poll()` message drain budget for a ring of `count` entries.
+const fn rx_poll_budget(count: u32) -> usize {
+    (count as usize).saturating_mul(2)
+}
+
+/// Outcome of checking whether a TX ring slot is available for enqueueing.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum TxSlotReady {
+    Ready(u32),
+    InvalidRptr(u32),
+    TimedOut(u32),
+}
+
+/// Checks firmware `rptr` and waits up to `max_waits` iterations if the TX ring is full.
+fn tx_wait_for_slot(
+    wptr: u32,
+    count: u32,
+    mut read_rptr: impl FnMut() -> u32,
+    mut on_full: impl FnMut(u32, u32),
+    mut wait_step: impl FnMut(),
+    max_waits: usize,
+) -> TxSlotReady {
+    if count < 2 || wptr >= count {
+        return TxSlotReady::InvalidRptr(read_rptr());
+    }
+    let next_wptr = (wptr + 1) % count;
+    let mut rptr = read_rptr();
+    if rptr >= count {
+        return TxSlotReady::InvalidRptr(rptr);
+    }
+    if next_wptr == rptr {
+        on_full(next_wptr, rptr);
+        for _ in 0..max_waits {
+            wait_step();
+            rptr = read_rptr();
+            if rptr >= count {
+                return TxSlotReady::InvalidRptr(rptr);
+            }
+            if next_wptr != rptr {
+                return TxSlotReady::Ready(next_wptr);
+            }
+        }
+        return TxSlotReady::TimedOut(rptr);
+    }
+    TxSlotReady::Ready(next_wptr)
+}
+
+/// Copies one firmware log payload out of shared DMA memory by value.
+fn copy_fwlog_payload(
+    payloads: &[RawFwLogPayloadMsg],
+    subchannel: usize,
+    msg_index: u64,
+    buf_size: usize,
+) -> Option<RawFwLogPayloadMsg> {
+    let msg_index = usize::try_from(msg_index).ok()?;
+    if msg_index >= buf_size {
+        return None;
+    }
+    let index = subchannel.checked_mul(buf_size)?.checked_add(msg_index)?;
+    payloads.get(index).copied()
+}
+
+/// Extracts a NUL-terminated [`CStr`] from an owned local copy of a firmware log buffer.
+fn fwlog_cstr(msg: &[u8]) -> Option<&CStr> {
+    let end = msg.iter().position(|&r| r == 0)?;
+    CStr::from_bytes_with_nul(&msg[..end + 1]).ok()
+}
+
 /// A receive (FW->driver) channel.
 pub(crate) struct RxChannel<T: RxChannelState, U: Copy + Default>
 where
@@ -72,7 +155,7 @@ where
     ring: ChannelRing<T, U>,
     // FIXME: needs feature(generic_const_exprs)
     //rptr: [u32; T::SUB_CHANNELS],
-    rptr: [u32; 6],
+    rptr: [u32; MAX_RX_SUB_CHANNELS],
     count: u32,
 }
 
@@ -82,13 +165,17 @@ where
 {
     /// Allocates a new receive channel with a given message count.
     pub(crate) fn new(alloc: &mut gpu::KernelAllocators, count: usize) -> Result<RxChannel<T, U>> {
+        if T::SUB_CHANNELS > MAX_RX_SUB_CHANNELS {
+            return Err(EINVAL);
+        }
+        let (count_u32, total) = validate_ring_count(count, T::SUB_CHANNELS)?;
         Ok(RxChannel {
             ring: ChannelRing {
                 state: alloc.shared.new_default()?,
-                ring: alloc.shared.array_empty(T::SUB_CHANNELS * count)?,
+                ring: alloc.shared.array_empty(total)?,
             },
             rptr: Default::default(),
-            count: count as u32,
+            count: count_u32,
         })
     }
 
@@ -97,6 +184,9 @@ where
     ///
     /// Returns None if the channel is empty.
     fn get_or_peek(&mut self, index: usize, peek: bool) -> Option<U> {
+        if index >= T::SUB_CHANNELS || index >= self.rptr.len() {
+            return None;
+        }
         self.ring.state.with(|raw, _inner| {
             let wptr = T::wptr(raw, index);
             let rptr = &mut self.rptr[index];
@@ -162,13 +252,14 @@ where
 {
     /// Allocates a new cached transmit channel with a given message count.
     pub(crate) fn new(alloc: &mut gpu::KernelAllocators, count: usize) -> Result<TxChannel<T, U>> {
+        let (count_u32, total) = validate_ring_count(count, 1)?;
         Ok(TxChannel {
             ring: ChannelRing {
                 state: alloc.shared.new_default()?,
-                ring: alloc.private.array_empty(count)?,
+                ring: alloc.private.array_empty(total)?,
             },
             wptr: 0,
-            count: count as u32,
+            count: count_u32,
         })
     }
 
@@ -177,39 +268,59 @@ where
         alloc: &mut gpu::KernelAllocators,
         count: usize,
     ) -> Result<TxChannel<T, U>> {
+        let (count_u32, total) = validate_ring_count(count, 1)?;
         Ok(TxChannel {
             ring: ChannelRing {
                 state: alloc.shared.new_default()?,
-                ring: alloc.shared.array_empty(count)?,
+                ring: alloc.shared.array_empty(total)?,
             },
             wptr: 0,
-            count: count as u32,
+            count: count_u32,
         })
     }
 
     /// Send a message to the ring, returning a cookie with the ring buffer position.
     ///
-    /// This will poll/block if the ring is full, which we don't really expect to happen.
+    /// This will poll/block for a bounded period if the ring is full, which we don't really expect
+    /// to happen. If firmware stalls or publishes an out-of-range read pointer, the message is
+    /// dropped and the unchanged write pointer is returned so `wait_for()` times out cleanly.
     pub(crate) fn put(&mut self, msg: &U) -> u32 {
         self.ring.state.with(|raw, _inner| {
-            let next_wptr = (self.wptr + 1) % self.count;
-            let mut rptr = T::rptr(raw);
-            if next_wptr == rptr {
-                pr_err!(
-                    "TX ring buffer is full! Waiting... ({}, {})\n",
-                    next_wptr,
-                    rptr
-                );
-                // TODO: block properly on incoming messages?
-                while next_wptr == rptr {
-                    fsleep(Delta::from_millis(8));
-                    rptr = T::rptr(raw);
+            match tx_wait_for_slot(
+                self.wptr,
+                self.count,
+                || T::rptr(raw),
+                |next_wptr, rptr| {
+                    pr_err!(
+                        "TX ring buffer is full! Waiting... ({}, {})\n",
+                        next_wptr,
+                        rptr
+                    );
+                },
+                || fsleep(Delta::from_millis(8)),
+                TX_FULL_MAX_WAIT_ITERS,
+            ) {
+                TxSlotReady::Ready(next_wptr) => {
+                    self.ring.ring[self.wptr as usize] = *msg;
+                    mem::sync();
+                    T::set_wptr(raw, next_wptr);
+                    self.wptr = next_wptr;
+                }
+                TxSlotReady::InvalidRptr(rptr) => {
+                    kernel::pr_err_once!(
+                        "TxChannel: firmware read pointer {} outside the {}-entry ring; dropping message\n",
+                        rptr,
+                        self.count
+                    );
+                }
+                TxSlotReady::TimedOut(rptr) => {
+                    pr_err!(
+                        "TxChannel: TX ring buffer timed out full (wptr {}, rptr {}); dropping message\n",
+                        self.wptr,
+                        rptr
+                    );
                 }
             }
-            self.ring.ring[self.wptr as usize] = *msg;
-            mem::sync();
-            T::set_wptr(raw, next_wptr);
-            self.wptr = next_wptr;
         });
         self.wptr
     }
@@ -418,7 +529,14 @@ impl EventChannel::ver {
 
     /// Polls for new Event messages on this ring.
     pub(crate) fn poll(&mut self) {
-        while let Some(msg) = self.ch.get(0) {
+        let budget = rx_poll_budget(self.ch.count);
+        let mut drained = 0usize;
+
+        while drained < budget {
+            let Some(msg) = self.ch.get(0) else {
+                break;
+            };
+            drained += 1;
             // SAFETY: The raw view is always valid for all bit patterns.
             let tag = unsafe { msg.raw.0 };
             match tag {
@@ -517,6 +635,9 @@ impl EventChannel::ver {
                 }
             }
         }
+        if drained == budget && self.ch.peek(0).is_some() {
+            kernel::pr_warn_once!("EventChannel: poll hit {}-message budget\n", budget);
+        }
     }
 
     /// Resets channel pointers to 0 before a cold firmware restart.
@@ -561,15 +682,27 @@ impl FwLogChannel {
 
     /// Polls for new log messages on all sub-rings.
     pub(crate) fn poll(&mut self) {
-        for i in 0..=FwLogChannelState::SUB_CHANNELS - 1 {
-            while let Some(msg) = self.ch.peek(i) {
+        let budget = rx_poll_budget(self.ch.count);
+
+        for i in 0..FwLogChannelState::SUB_CHANNELS {
+            let mut drained = 0usize;
+            while drained < budget {
+                let Some(msg) = self.ch.peek(i) else {
+                    break;
+                };
+                drained += 1;
                 cls_dev_dbg!(FwLogCh, self.dev, "FwLog{}: {:?}\n", i, msg);
                 if msg.msg_type != 2 {
                     dev_warn!(self.dev.as_ref(), "Unknown FWLog{} message: {:?}\n", i, msg);
                     self.ch.get(i);
                     continue;
                 }
-                if msg.msg_index.0 as usize >= Self::BUF_SIZE {
+                let Some(payload) = copy_fwlog_payload(
+                    self.payload_buf.as_slice(),
+                    i,
+                    msg.msg_index.0,
+                    Self::BUF_SIZE,
+                ) else {
                     dev_warn!(
                         self.dev.as_ref(),
                         "FWLog{} message index out of bounds: {:?}\n",
@@ -578,9 +711,7 @@ impl FwLogChannel {
                     );
                     self.ch.get(i);
                     continue;
-                }
-                let index = Self::BUF_SIZE * i + msg.msg_index.0 as usize;
-                let payload = &self.payload_buf.as_slice()[index];
+                };
                 if payload.msg_type != 3 {
                     dev_warn!(
                         self.dev.as_ref(),
@@ -591,10 +722,7 @@ impl FwLogChannel {
                     self.ch.get(i);
                     continue;
                 }
-                let msg = if let Some(end) = payload.msg.iter().position(|&r| r == 0) {
-                    CStr::from_bytes_with_nul(&(*payload.msg)[..end + 1])
-                        .unwrap_or(c_str!("cstr_err"))
-                } else {
+                let Some(msg) = fwlog_cstr(&*payload.msg) else {
                     dev_warn!(
                         self.dev.as_ref(),
                         "FWLog{} payload not NUL-terminated: {:?}\n",
@@ -614,6 +742,13 @@ impl FwLogChannel {
                     _ => (),
                 };
                 self.ch.get(i);
+            }
+            if drained == budget && self.ch.peek(i).is_some() {
+                kernel::pr_warn_once!(
+                    "FwLogChannel: sub-channel {} hit {}-message poll budget\n",
+                    i,
+                    budget
+                );
             }
         }
     }
@@ -650,8 +785,18 @@ impl KTraceChannel {
 
     /// Polls for new KTrace messages on this ring.
     pub(crate) fn poll(&mut self) {
-        while let Some(msg) = self.ch.get(0) {
+        let budget = rx_poll_budget(self.ch.count);
+        let mut drained = 0usize;
+
+        while drained < budget {
+            let Some(msg) = self.ch.get(0) else {
+                break;
+            };
+            drained += 1;
             cls_dev_dbg!(KTraceCh, self.dev, "KTrace: {:?}\n", msg);
+        }
+        if drained == budget && self.ch.peek(0).is_some() {
+            kernel::pr_warn_once!("KTraceChannel: poll hit {}-message budget\n", budget);
         }
     }
 
@@ -719,8 +864,14 @@ impl StatsChannel::ver {
     /// Polls for new statistics messages on this ring.
     pub(crate) fn poll(&mut self) {
         let mut power = PowerTransitionBatch::default();
+        let budget = rx_poll_budget(self.ch.count);
+        let mut drained = 0usize;
 
-        while let Some(msg) = self.ch.get(0) {
+        while drained < budget {
+            let Some(msg) = self.ch.get(0) else {
+                break;
+            };
+            drained += 1;
             // SAFETY: The raw view is always valid for all bit patterns.
             let tag = unsafe { msg.raw.0 };
             match tag {
@@ -804,6 +955,9 @@ impl StatsChannel::ver {
                     pr_warn!("Unknown stats message: {:?}\n", unsafe { msg.raw });
                 }
             }
+        }
+        if drained == budget && self.ch.peek(0).is_some() {
+            kernel::pr_warn_once!("StatsChannel: poll hit {}-message budget\n", budget);
         }
 
         // Only the final transition in this batch is a release boundary. In
@@ -904,7 +1058,17 @@ impl StatsChannel::ver {
 
 #[kunit_tests(asahi_agx_context_release)]
 mod tests {
-    use super::PowerTransitionBatch;
+    use super::{
+        copy_fwlog_payload,
+        fwlog_cstr,
+        rx_poll_budget,
+        tx_wait_for_slot,
+        validate_ring_count,
+        PowerTransitionBatch,
+        TxSlotReady, //
+    };
+    use crate::fw::channels::RawFwLogPayloadMsg;
+    use kernel::prelude::*;
 
     #[test]
     fn power_off_is_release_boundary() {
@@ -927,5 +1091,120 @@ mod tests {
         batch.power_on();
         batch.power_off();
         assert!(batch.ends_powered_off());
+    }
+
+    #[test]
+    fn validate_ring_count_rejects_zero_one_and_overflow() {
+        assert_eq!(validate_ring_count(0, 1).err(), Some(EINVAL));
+        assert_eq!(validate_ring_count(1, 1).err(), Some(EINVAL));
+        assert_eq!(validate_ring_count(0x100, 0).err(), Some(EINVAL));
+        assert_eq!(validate_ring_count(u32::MAX as usize + 1, 1).err(), Some(EINVAL));
+        assert_eq!(validate_ring_count(usize::MAX, 2).err(), Some(EINVAL));
+        assert_eq!(validate_ring_count(2, 1).ok(), Some((2, 2)));
+        assert_eq!(validate_ring_count(0x100, 6).ok(), Some((0x100, 0x600)));
+    }
+
+    #[test]
+    fn fwlog_payload_snapshot_is_isolated_and_bounds_checked() {
+        let mut backing = [RawFwLogPayloadMsg::default(); 4];
+        backing[2].msg_type = 3;
+        (*backing[2].msg)[..5].copy_from_slice(b"hello");
+        backing[2].msg[5] = 0;
+
+        // Out-of-bounds index or subchannel must fail cleanly.
+        assert!(copy_fwlog_payload(&backing, 0, 2, 2).is_none());
+        assert!(copy_fwlog_payload(&backing, 2, 0, 2).is_none());
+        assert!(copy_fwlog_payload(&backing, 0, u64::MAX, 2).is_none());
+
+        // Copy by value out of DMA backing, then overwrite DMA NUL terminator.
+        let snap = copy_fwlog_payload(&backing, 1, 0, 2).expect("valid slot");
+        (*backing[2].msg)[..16].fill(b'X');
+
+        assert_eq!(snap.msg_type, 3);
+        let parsed = fwlog_cstr(&*snap.msg).expect("NUL-terminated copy");
+        assert_eq!(parsed.to_bytes(), b"hello");
+
+        // Unterminated payload must return None instead of reading out of bounds.
+        let unterminated = [b'A'; 8];
+        assert!(fwlog_cstr(&unterminated).is_none());
+    }
+
+    #[test]
+    fn tx_wait_for_slot_guards_rptr_and_bounds_full_wait() {
+        // Immediate available slot advances wptr modulo count.
+        let mut waits = 0usize;
+        assert_eq!(
+            tx_wait_for_slot(3, 4, || 1, |_, _| {}, || waits += 1, 10),
+            TxSlotReady::Ready(0)
+        );
+        assert_eq!(waits, 0);
+
+        // Out-of-range firmware rptr fails immediately without waiting.
+        assert_eq!(
+            tx_wait_for_slot(1, 4, || 4, |_, _| {}, || waits += 1, 10),
+            TxSlotReady::InvalidRptr(4)
+        );
+        assert_eq!(waits, 0);
+
+        // Permanently full ring stops after max_waits iterations.
+        let mut full_notified = 0usize;
+        assert_eq!(
+            tx_wait_for_slot(
+                3,
+                4,
+                || 0,
+                |_, _| full_notified += 1,
+                || waits += 1,
+                5
+            ),
+            TxSlotReady::TimedOut(0)
+        );
+        assert_eq!(full_notified, 1);
+        assert_eq!(waits, 5);
+
+        // Ring that frees up on wait 3 succeeds cleanly.
+        let mut polls = 0usize;
+        waits = 0;
+        assert_eq!(
+            tx_wait_for_slot(
+                3,
+                4,
+                || {
+                    polls += 1;
+                    if polls < 4 { 0 } else { 1 }
+                },
+                |_, _| {},
+                || waits += 1,
+                10
+            ),
+            TxSlotReady::Ready(0)
+        );
+        assert_eq!(waits, 3);
+
+        // Firmware corrupting rptr mid-wait aborts with InvalidRptr.
+        polls = 0;
+        waits = 0;
+        assert_eq!(
+            tx_wait_for_slot(
+                3,
+                4,
+                || {
+                    polls += 1;
+                    if polls < 3 { 0 } else { 99 }
+                },
+                |_, _| {},
+                || waits += 1,
+                10
+            ),
+            TxSlotReady::InvalidRptr(99)
+        );
+        assert_eq!(waits, 2);
+    }
+
+    #[test]
+    fn rx_poll_budget_bounds_drain_loop() {
+        assert_eq!(rx_poll_budget(0x100), 0x200);
+        assert_eq!(rx_poll_budget(0x200), 0x400);
+        assert!(rx_poll_budget(u32::MAX) > 0);
     }
 }
