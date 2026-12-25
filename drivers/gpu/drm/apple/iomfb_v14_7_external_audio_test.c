@@ -115,7 +115,7 @@ static void v14_ext_audio_no_retry_left(struct kunit *test)
 	struct drm_crtc_state *state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, state);
-	/* Past any retry budget (DCP_EXTERNAL_RETRIES in dcp.c). */
+	/* Past any retry budget (DCP_EXTERNAL_RETRIES in dcp-ext-link.c). */
 	atomic_set(&s->dcp->external_retries, 100);
 	KUNIT_EXPECT_EQ(test, dcp_v14_external_modeset(s->dcp, state), -EINVAL);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&s->dcp->external_retry_wq));

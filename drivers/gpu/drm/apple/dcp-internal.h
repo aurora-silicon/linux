@@ -3055,4 +3055,28 @@ dcp_scale_limits_for_mode(const struct apple_dcp *dcp,
 
 int dcpext_verify_memory(struct apple_dcp *dcp);
 
+/* How long a sent swap may stay without its completion (dcp_swap_watchdog()). */
+#define DCP_SWAP_WATCHDOG_MS		1000
+
+/* The external display link (dcp-ext-link.c); *_locked() take external_lock held. */
+void dcp_external_publish_generation(struct apple_dcp *dcp);
+int dcp_external_link_locked(struct apple_dcp *dcp);
+int dcp_external_start_locked(struct apple_dcp *dcp);
+int dcp_external_stop_locked(struct apple_dcp *dcp, u64 generation);
+int dcp_external_disconnect(struct apple_dcp *dcp, bool physical);
+void dcp_external_stop_retry(struct work_struct *work);
+void dcp_external_stop_work(struct work_struct *work);
+void dcp_link_recovery_work(struct work_struct *work);
+#if IS_ENABLED(CONFIG_KUNIT)
+void dcp_external_report_disconnected(struct apple_dcp *dcp);
+int dcp_external_withdraw_dptx_locked(struct apple_dcp *dcp);
+#endif
+
+/* The DPTX link and the Type-C reconnect worker (dcp.c); *_locked() take hpd_mutex held. */
+int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
+			 const struct dcp_fabric_session *session, bool cable,
+			 bool recovery, bool cold_converter, bool *released_low);
+int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port);
+void dcp_queue_typec_reconnect_locked(struct apple_dcp *dcp, unsigned long delay);
+
 #endif /* __APPLE_DCP_INTERNAL_H__ */
