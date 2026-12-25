@@ -1238,6 +1238,17 @@ struct apple_sleep {
 	/* An untested SoC's sleep that stops before the commit, as .begin found the switch. */
 	bool dry_run;
 	u64 smc_idle_sent, smc_idle_ack, timer_at;
+	/* The SMC's commit notice had to read an event: nothing is left to wake the SoC for it. */
+	bool smc_event_taken;
+	/*
+	 * The PMU's RTC as this entry read it: its counter in 1/65536 s, the arch counter just
+	 * before, and the alarm's registers. @ours: this sleep has an alarm of its own in them.
+	 */
+	struct {
+		u64 ticks, at;
+		u8 ctl, mask, compare[4];
+		bool read, ours;
+	} rtc;
 	struct {
 		struct device *dev;
 		const struct apple_sleep_smc_saved_ops *saved_ops;
@@ -3015,6 +3026,30 @@ void apple_sleep_smc_unregister(struct device *dev)
 	}
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_unregister);
+
+/* Set and cleared by the SMC driver's noirq callbacks, read with one CPU up. */
+static void (*sleep_smc_look)(void *data);
+static void *sleep_smc_look_data;
+
+void apple_sleep_set_smc_look(void (*look)(void *data), void *data)
+{
+	sleep_smc_look = look;
+	sleep_smc_look_data = data;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_set_smc_look);
+
+/*
+ * With interrupts off, the PM core no longer hears of an event the SMC posts. The mailbox's
+ * own interrupt can't be asked instead: the coprocessors' mailboxes keep theirs on in a
+ * sleep, so a pending one says only that some firmware wrote something, a log word for one.
+ */
+bool apple_sleep_wakeup_pending(void)
+{
+	if (sleep_smc_look)
+		sleep_smc_look(sleep_smc_look_data);
+	return pm_wakeup_pending();
+}
+EXPORT_SYMBOL_GPL(apple_sleep_wakeup_pending);
 
 static const struct of_device_id apple_sleep_of_match[];
 
@@ -8083,11 +8118,16 @@ static int apple_sleep_smc_pmvc(struct apple_sleep *s)
 
 static int apple_sleep_smc_commit_notice(struct apple_sleep *s)
 {
+	int ret;
+
+	s->smc_event_taken = false;
 	if (!s->smc.dev || !s->smc.held || !s->smc.saved_ops ||
 	    !s->smc.saved_ops->commit_notice)
 		return -ENODEV;
-	return s->smc.saved_ops->commit_notice(s->smc.data,
+	ret = s->smc.saved_ops->commit_notice(s->smc.data,
 		&s->smc_idle_sent, &s->smc_idle_ack);
+	s->smc_event_taken = ret > 0;
+	return min(ret, 0);
 }
 
 static void apple_sleep_smc_until_before_slpa(struct apple_sleep *s, u32 us)
@@ -8622,7 +8662,7 @@ static int apple_sleep_enter(suspend_state_t state)
 		ret = apple_sleep_coprocs_check(s);
 	}
 	/* Cover the platform's own preparation, after the PM core's early check. */
-	if (!ret && pm_wakeup_pending())
+	if (!ret && apple_sleep_wakeup_pending())
 		ret = -EBUSY;
 	/* As on macOS, the display goes off before the GPU. */
 	if (!ret) {
