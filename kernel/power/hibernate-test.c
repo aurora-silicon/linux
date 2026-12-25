@@ -163,6 +163,44 @@ static void hibernate_test_restore_prepare_clears_restored(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, pm_hibernate_is_loading());
 }
 
+static int hibernate_accept_restore(struct notifier_block *nb, unsigned long action, void *unused)
+{
+	return action == PM_RESTORE_PREPARE ? NOTIFY_OK : NOTIFY_DONE;
+}
+
+static int hibernate_reject_restore(struct notifier_block *nb, unsigned long action, void *unused)
+{
+	return action == PM_RESTORE_PREPARE ? notifier_from_errno(-EBUSY) : NOTIFY_DONE;
+}
+
+/* The chain returns its last notifier's answer: an OK there must not end the loading state. */
+static void hibernate_test_loading_follows_the_last_answer(struct kunit *test)
+{
+	struct notifier_block *last;
+
+	last = kunit_kzalloc(test, sizeof(*last), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, last);
+	last->notifier_call = hibernate_accept_restore;
+	last->priority = INT_MIN;
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, hibernate_test_reset_state, NULL), 0);
+	KUNIT_ASSERT_EQ(test, register_pm_notifier(last), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, hibernate_test_unregister_notifier, last),
+			0);
+
+	KUNIT_EXPECT_EQ(test, 0,
+			pm_notifier_call_chain_robust(PM_RESTORE_PREPARE, PM_POST_RESTORE));
+	KUNIT_EXPECT_TRUE(test, pm_hibernate_is_loading());
+	pm_notifier_call_chain(PM_POST_RESTORE);
+	KUNIT_EXPECT_FALSE(test, pm_hibernate_is_loading());
+
+	WRITE_ONCE(last->notifier_call, hibernate_reject_restore);
+	KUNIT_EXPECT_EQ(test, pm_notifier_call_chain_robust(PM_RESTORE_PREPARE, PM_POST_RESTORE),
+			-EBUSY);
+	KUNIT_EXPECT_FALSE(test, pm_hibernate_is_loading());
+}
+
 static void hibernate_test_suspend_prepare_clears_restored(struct kunit *test)
 {
 	struct hibernate_pm_observer *obs;
@@ -268,6 +306,7 @@ static struct kunit_case hibernate_test_cases[] = {
 	KUNIT_CASE(hibernate_test_aborted_prepare_clears_restored),
 	KUNIT_CASE(hibernate_test_post_hibernate_abort_clears_restored),
 	KUNIT_CASE(hibernate_test_restore_prepare_clears_restored),
+	KUNIT_CASE(hibernate_test_loading_follows_the_last_answer),
 	KUNIT_CASE(hibernate_test_suspend_prepare_clears_restored),
 	{}
 };

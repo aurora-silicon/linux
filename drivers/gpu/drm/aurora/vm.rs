@@ -4620,11 +4620,9 @@ impl Vm {
                 }
             }
         }
-        if !is_g15_abi {
-            let eff_slots = target.max(old_len);
-            let want_tier = classic_pb_target_tier(in_flight, eff_slots);
-            self.grow_classic_pb_heap_mapped(ddev, fw, want_tier, pb_mapped);
-        }
+        let eff_slots = target.max(old_len);
+        let want_tier = classic_pb_target_tier(in_flight, eff_slots);
+        self.grow_classic_pb_heap_mapped(ddev, fw, want_tier, pb_mapped);
     }
 
     fn grow_classic_pb_heap_mapped(
@@ -4710,7 +4708,13 @@ impl Vm {
             }
             let map_res: Result<u32> = (|| {
                 let mut g = self.inner.lock();
-                Self::map_within(&mut g.pt, range, range.0, pages.pages())?;
+                Self::map_within_attr(
+                    &mut g.pt,
+                    range,
+                    range.0,
+                    pages.pages(),
+                    classic_gpu_only_pte(rp.is_g15_abi),
+                )?;
                 Ok(g.binding.asid())
             })();
             match map_res {
@@ -4770,7 +4774,13 @@ impl Vm {
             }
             for (ext, &range) in rp.pb_heap_ext.iter().zip(PB_HEAP_EXT_RANGES.iter()) {
                 if let Some(pages) = ext.as_ref() {
-                    Self::map_within(&mut g.pt, range, range.0, pages.pages())?;
+                    Self::map_within_attr(
+                        &mut g.pt,
+                        range,
+                        range.0,
+                        pages.pages(),
+                        classic_gpu_only_pte(rp.is_g15_abi),
+                    )?;
                 }
             }
             for (sl, &span) in rp

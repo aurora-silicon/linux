@@ -1574,6 +1574,71 @@ impl ClassicEngineTrack {
         })
     }
 
+    /// Whether a Classic render claim of `vm_id` must yield to a conflicting waiting queue:
+    /// - Yields to any conflicting waiter holding active woken grace (`gate.is_none()`) unless
+    ///   `turn.queue` itself was just woken (subsuming `has_woken_conflict`).
+    /// - While contended (`is_contended(now)`), yields to any conflicting peer-VM waiter
+    ///   (`Compute`, `LongCompute`, `Mesh`, `InitBM`, or any peer waiter when this render is
+    ///   `mesh || initbm`) with strictly higher effective priority, or equal effective priority
+    ///   ahead of `turn.queue` (or any such waiter when `turn.queue` is not yet in `waiting`),
+    ///   preventing a continuous render stream from starving peer-VM commands for
+    ///   `CLASSIC_AGE_TURNS` render publications while preserving concurrent non-mesh renders.
+    /// - When `self.sep_long` separates same-VM renders from long compute and the tracker is
+    ///   contended, yields to a same-VM `LongCompute` waiter with strictly higher effective
+    ///   priority, or one that has aged by at least `CLASSIC_AGE_TURNS` publications to equal
+    ///   effective priority ahead of `turn.queue`, bounding same-VM render-to-long starvation.
+    pub(crate) fn render_yields_to_waiter(
+        &self,
+        turn: ClassicTurn,
+        vm_id: u32,
+        mesh: bool,
+        initbm: bool,
+        now: u64,
+    ) -> bool {
+        if self.waiting.is_empty() {
+            return false;
+        }
+        let kind = ClassicWaitKind::Render { mesh, initbm };
+        if self.has_woken_conflict(turn.queue, kind, now) {
+            return true;
+        }
+        if !self.is_contended(now) {
+            return false;
+        }
+        let me = self.waiting.iter().find(|w| w.queue == turn.queue);
+        if me.is_some_and(|m| m.gate.is_none()) {
+            return false;
+        }
+        let my_waited = me.map_or(0, |m| self.pub_turn.saturating_sub(m.since_turn));
+        let my_eff = classic_effective_prio(turn.prio, my_waited);
+        self.waiting.iter().any(|w| {
+            if w.queue == turn.queue || w.gate.is_none() {
+                return false;
+            }
+            if w.kind.concurrent_render() && kind.concurrent_render() {
+                return false;
+            }
+            let w_waited = self.pub_turn.saturating_sub(w.since_turn);
+            let w_eff = classic_effective_prio(w.prio, w_waited);
+            let same_vm_long = self.sep_long
+                && w.vm_id == vm_id
+                && matches!(w.kind, ClassicWaitKind::LongCompute { .. });
+            if w.vm_id == vm_id && !same_vm_long {
+                return false;
+            }
+            if same_vm_long {
+                return w_eff < my_eff
+                    || (w_eff == my_eff
+                        && w_waited >= CLASSIC_AGE_TURNS
+                        && me.is_none_or(|m| w.seq < m.seq));
+            }
+            if w_eff < my_eff {
+                return true;
+            }
+            w_eff == my_eff && me.is_none_or(|m| w.seq < m.seq)
+        })
+    }
+
     pub(crate) fn drain_holder(&mut self, queue: u32, now: u64) -> bool {
         self.prune_drain(now);
         self.drain_for.as_ref().is_some_and(|d| d.queue != queue)
@@ -1816,6 +1881,17 @@ impl ClassicEngineTrack {
                                 && self
                                     .same_vm_long_compute(w.vm_id, crate::fence::now_ns())
                                     .is_some())))
+                {
+                    return true;
+                }
+                if !self.is_drain_owner(w.queue)
+                    && self.render_yields_to_waiter(
+                        ClassicTurn { queue: w.queue, prio: w.prio },
+                        w.vm_id,
+                        mesh,
+                        initbm,
+                        now,
+                    )
                 {
                     return true;
                 }
@@ -2441,6 +2517,7 @@ impl Drop for RingRoom<'_> {
 pub(crate) struct ClassicPower {
     gov: Governor,
     clpc_busy: power::ClpcBusyShare,
+    sksm_clpc_deadline_ns: Option<u64>,
     effective: u32,
     ready: bool,
 }
@@ -6392,6 +6469,7 @@ impl Firmware {
             ClassicPower {
                 gov: Governor::new(power::FLOOR),
                 clpc_busy: power::ClpcBusyShare::new(),
+                sksm_clpc_deadline_ns: None,
                 effective: 1,
                 ready: false,
             },
@@ -6781,7 +6859,6 @@ impl Firmware {
                     sram_min_mv: cal_chip.sram_min_mv, leakage: cal_chip.leakage,
                     max_power_mw: cal_chip.max_power_mw, active_mcc_mask: cal_chip.active_mcc_mask,
                     aon_table: cal_chip.aon_table, clusters: cal_chip.clusters,
-                    core_mask: cal_chip.core_mask, base_pstate: 1,
                 },
                 opps: [v26::V26b123Opp::default(); v26::V26B123_RAW_OPPS],
                 cs_opps: [v26::V26b123Opp::default(); v26::V26B123_AUX_PERF_STATES],
@@ -10842,24 +10919,55 @@ impl Firmware {
         }
     }
 
+    /// Schedule `classic_power_work` for the SKSM CLPC busy-share path under `classic_power.lock()`,
+    /// pulling an already-pending timer forward with `delayed_work_mod` whenever a shorter lift or
+    /// idle-clear deadline supersedes an earlier window-close / idle-reset timer.
+    fn schedule_sksm_clpc_power(
+        &self,
+        armed_deadline_ns: &mut Option<u64>,
+        now: u64,
+        next: Option<u64>,
+        from_service: bool,
+    ) {
+        let (sched, new_deadline) =
+            power::sksm_clpc_schedule(*armed_deadline_ns, now, next, from_service);
+        match sched {
+            power::ClassicPowerSchedule::None => {
+                *armed_deadline_ns = new_deadline;
+            }
+            power::ClassicPowerSchedule::ArmMs(delay_ms) => {
+                if shim::delayed_work_arm(self.classic_power_work(), delay_ms) {
+                    *armed_deadline_ns = new_deadline;
+                }
+            }
+            power::ClassicPowerSchedule::ModMs(delay_ms) => {
+                let work = self.classic_power_work();
+                if !work.is_null() {
+                    shim::delayed_work_mod(work, delay_ms);
+                    *armed_deadline_ns = new_deadline;
+                }
+            }
+        }
+    }
+
     fn sksm_clpc_busy_publish(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
-        let (action, next) = {
+        let action = {
             let mut p = self.classic_power.lock();
             let now = self.power_now();
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
             p.clpc_busy.record_exec(exec_ns, unmeasured);
             let action = p.clpc_busy.on_publish(now);
-            let next = p.clpc_busy.next_check(now);
-            (action, next)
+            let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), true);
+            self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, false);
+            action
         };
         self.apply_classic_clpc_busy(action);
-        self.arm_classic_power(next);
     }
 
     fn sksm_clpc_busy_drained(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
-        let (action, next) = {
+        let action = {
             let mut p = self.classic_power.lock();
             if self.any_work_in_flight() { return; }
             let now = self.power_now();
@@ -10867,39 +10975,44 @@ impl Firmware {
             p.clpc_busy.record_exec(exec_ns, unmeasured);
             let action = p.clpc_busy.on_drain(now);
             let next = p.clpc_busy.next_check(now);
-            (action, next)
+            self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, false);
+            action
         };
         self.apply_classic_clpc_busy(action);
-        self.arm_classic_power(next);
     }
 
     fn sksm_clpc_busy_service(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
-        let (action, next) = {
+        let (active, action) = {
             let mut p = self.classic_power.lock();
             let now = self.power_now();
-            let active = self.any_work_in_flight();
+            let active = self.is_healthy() && self.any_work_in_flight();
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
             p.clpc_busy.record_exec(exec_ns, unmeasured);
             let action = p.clpc_busy.on_service(now, active);
-            let next = p.clpc_busy.next_check(now);
-            (action, next)
+            let next = power::sksm_clpc_next_check(p.clpc_busy.next_check(now), active);
+            self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, true);
+            (active, action)
         };
+        if active {
+            self.refresh_sksm_clpc_active();
+        }
         self.apply_classic_clpc_busy(action);
-        self.arm_classic_power(next);
     }
 
     fn sksm_clpc_busy_clear(&self) {
         if self.spec.is_classic() { return; }
+        shim::delayed_work_cancel(self.classic_power_work());
         {
             let mut p = self.classic_power.lock();
             let _ = self.feed.take_clpc_exec();
             p.clpc_busy.clear_active();
+            p.sksm_clpc_deadline_ns = None;
         }
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
     }
 
-    fn m5_desired_effort(&self) -> (u32, u64) {
+    fn m5_desired_effort(&self, keepalive: bool) -> (u32, u64) {
         if !self.spec.has_demand_effort() {
             return (power::FULL_EFFORT, 0);
         }
@@ -10911,7 +11024,27 @@ impl Firmware {
         st.note_bound(bound);
         st.note_waiters(now, waiters);
         st.note_compute_waiters(now, compute_waiters);
-        (power::m5_submission_effort(true, &st), waiters.1)
+        let effort = if keepalive {
+            st.keepalive_effort()
+        } else {
+            let eff = power::m5_submission_effort(true, &st);
+            st.note_published(eff);
+            eff
+        };
+        (effort, waiters.1)
+    }
+
+    fn refresh_sksm_clpc_active(&self) {
+        if self.clpc_raw.load(Ordering::Relaxed) != 0 {
+            self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+            let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+            if !raw.is_null() {
+                let (effort, seen_waits) = self.m5_desired_effort(true);
+                shim::clpc_poke_effort(raw, effort, seen_waits);
+            }
+            self.clpc_poking.fetch_sub(1, Ordering::Release);
+        }
+        self.note_m5_thermal_activity();
     }
 
     #[inline]
@@ -10921,7 +11054,7 @@ impl Firmware {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
             if !raw.is_null() {
-                let (effort, seen_waits) = self.m5_desired_effort();
+                let (effort, seen_waits) = self.m5_desired_effort(false);
                 shim::clpc_poke_effort(raw, effort, seen_waits);
             }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
@@ -12165,7 +12298,7 @@ impl Firmware {
                     } else if peer
                         || (!tr.is_drain_owner(turn.queue)
                             && (tr.outranked(turn, vm_id)
-                                || tr.has_woken_conflict(turn.queue, kind, now)))
+                                || tr.render_yields_to_waiter(turn, vm_id, mesh, initbm, now)))
                     {
                         if peer {
                             tr.note_contention(now);
@@ -15039,6 +15172,7 @@ impl Firmware {
                     self.s2idle_paused.store(true, Ordering::Release);
                 }
                 shim::delayed_work_cancel(self.classic_power_work());
+                self.classic_power.lock().sksm_clpc_deadline_ns = None;
                 let ctx = self.clpc_ctx.lock().clone();
                 if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
                 Ok(())
