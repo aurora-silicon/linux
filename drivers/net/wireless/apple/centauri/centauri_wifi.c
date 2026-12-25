@@ -582,10 +582,15 @@ static int rx_poll(struct napi_struct *napi, int budget)
  * (ps_worker()) as soon as one direction carries PS_BUSY_FRAMES in a
  * PS_WINDOW, and give it back after PS_IDLE_TIME below PS_IDLE_FRAMES a
  * second. Nothing is held off while cfg80211 has power save off.
+ *
+ * A desktop with a few open connections has some 40 to 70 frames a second at
+ * rest, both directions together. PS_IDLE_FRAMES is above that, or one burst
+ * could keep power save off for long after it, and at half of the rate that
+ * starts a hold, so that the two don't alternate.
  */
 #define PS_WINDOW (HZ / 4)
 #define PS_BUSY_FRAMES 64
-#define PS_IDLE_FRAMES 32
+#define PS_IDLE_FRAMES 128
 #define PS_IDLE_TIME (2 * HZ)
 #define PS_SAMPLE (HZ / 2)
 
