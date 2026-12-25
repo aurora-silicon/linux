@@ -22,7 +22,10 @@ actual = [
     for name in (
         "sleep_apcie_ports_orphaned",
         "apple_sleep_apcie_ports_owned",
+        "sleep_enclave_missing_for",
+        "sleep_enclave_missing",
         "apple_sleep_reset_wake_state",
+        "sleep_panel_refuses",
         "apple_sleep_begin",
         "apple_sleep_end",
     )

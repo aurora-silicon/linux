@@ -31,11 +31,16 @@ For kernel release `<krel>` (also in the `kernel.release` asset):
 - `zboot-<krel>.efi` is the unsigned EFI wrapper for the same kernel when built
   with EFI zboot and Zstandard. A UKI builder can use it as the kernel input
   and sign the complete UKI. The normal boot path still uses the existing image.
+  Do not use `zboot-<krel>.efi` in a UKI for an M5: the kernel unpacks itself to
+  a place from which the M5 cannot start its other CPUs, and a MacBook Pro
+  (J704) came up with one CPU of ten. Other Macs since the M3 can have the same
+  limit. Unpack `Image-<krel>.gz` and use that there.
 - `modules-<krel>.tar.zst`: the `lib/modules/<krel>` tree, modules signed
 - `dtbs-<krel>.tar.zst`: all device trees built by the configuration
 - `config-<krel>`, `System.map-<krel>`
 - `module-signing-cert-<krel>.der`: the certificate the modules are signed with
-- `linux-aurora*-bin-*.pkg.tar.zst`: Arch Linux packages from `make pacman-pkg`
+- `linux-aurora*-bin-*.pkg.tar.zst`: Arch Linux packages from `make pacman-pkg`,
+  with the plain `Image` as `vmlinuz`
 - `source.commit`, `SHA256SUMS`
 
 The configuration is the fleet configuration: `make aurora_defconfig asahi.config`
@@ -56,9 +61,9 @@ the channel name and uses the source commit time for its package release.
 
 Fedora, Arch, Debian, Ubuntu and NixOS package a kernel that
 `kernel-dist.yml` builds once per commit, with their shared configuration.
-It is published as a `dist-<release>` prerelease, which is an input for
-packages and not a channel. The release is `<version>-aurora<N>`, where `N`
-counts the published builds of a version. See
+It is published as a `dist-<release>` prerelease (`dist-release-<release>` from
+a `release/` branch), which is an input for packages and not a channel. The
+release is `<version>-aurora<N>`, where `N` counts the published builds of a version. See
 [aurora-dist-kernel.rst](Documentation/arch/arm64/aurora-dist-kernel.rst).
 
 ## Cutting a stable release

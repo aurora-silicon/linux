@@ -26,6 +26,7 @@ mod handoff;
 mod hdcp;
 mod hibe;
 mod hwrng;
+mod identity_create;
 mod image;
 mod key;
 mod key_command;
@@ -872,6 +873,9 @@ struct SepData {
     // The 13.5 endpoint init (0x4d, set_env) completed.
     sks_initialized: Atomic<bool>,
 
+    // xARM requests that asked for a record to be changed, or that failed.
+    xart_touches: Atomic<u32>,
+
     // u32, not u8: the kernel's Rust atomics have no u8 AtomicType
     phase: Atomic<u32>,
 
@@ -1551,6 +1555,7 @@ impl SepData {
                 sks_seq: Atomic::new(sks_seq),
                 sks_header_version: Atomic::new(1),
                 sks_initialized: Atomic::new(false),
+                xart_touches: Atomic::new(0),
                 sks_wedged: Atomic::new(0),
                 bringup: Atomic::new(BRINGUP_FRESH),
                 sensor_held: Atomic::new(false),
@@ -2058,6 +2063,13 @@ impl SepData {
     /// Prepare a firmware-driven suspend without sending SLEEP. The platform
     /// owns the irreversible request, after every returnable refusal.
     pub(crate) fn sleep_enter(&self) -> Result<()> {
+        if self.shutting_down.load(Relaxed) || !self.registered.load(Relaxed) {
+            dev_warn_ratelimited!(
+                self.dev,
+                "sleep refused: the enclave session is no longer active\n"
+            );
+            return Err(ENODEV);
+        }
         // T6041: its sleep driver has no sleep core commit, so the enclave is told now.
         if !pm::platform_commit() {
             return self.sleep_enter_at_suspend();
@@ -2997,6 +3009,9 @@ impl SepData {
             );
         }
 
+        if done.reply.status == xarm::STATUS_OK && xarm::is_write(req.opcode) {
+            self.xart_touches.fetch_add(1, Relaxed);
+        }
         if done.reply.status == xarm::STATUS_OK
             && xarm::is_write(req.opcode)
             && self.xars_is_closing()
@@ -3119,6 +3134,9 @@ impl SepData {
     }
 
     fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) -> Result {
+        if reply.status != xarm::STATUS_OK {
+            self.xart_touches.fetch_add(1, Relaxed);
+        }
         // Each of these used to fail the enclave's request without a trace.
         // Count them all and log the first, so a refusal is never silent.
         if reply.status == xarm::STATUS_FAILED && diag::xarm_failed() == 1 {
@@ -3783,10 +3801,9 @@ impl SepData {
         // state `finish_bringup()` sets, so it follows the store.
         ready::publish(&**this, keystore_open, keystore_only, || {});
         diag::log_summary(&this.dev);
-        // As macOS does once the enclave is up.
+        // As macOS does once the enclave is up. The boot-policy digest read
+        // follows when it is done, see the work item.
         Self::queue_stac_online(this.clone());
-        // The enclave's account of the LocalPolicy that admitted this boot.
-        Self::queue_pnon_digest(this.clone());
         // Record xars availability; OOL is registered lazily at shutdown.
         this.xars_attach();
         Self::arm_settle(this);
@@ -4412,6 +4429,12 @@ impl WorkItem<STAC_WORK_ID> for SepData {
 
     fn run(this: Arc<SepData>) {
         this.run_stac_online();
+        // The enclave's account of the LocalPolicy that admitted this boot,
+        // read once. Not at the same time as the report above: both register
+        // their buffers and send their first request right after the bring-up,
+        // and the digest read went unanswered at some starts
+        // (https://github.com/aurora-silicon/linux/issues/7193).
+        SepData::queue_pnon_digest(this);
     }
 }
 

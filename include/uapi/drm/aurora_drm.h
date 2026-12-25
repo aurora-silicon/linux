@@ -119,6 +119,18 @@ enum drm_aurora_cap_flags {
  * and QUEUE_CREATE accepts render_scs_layout. Only reported with
  * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY (stock's DRM_ASAHI_FEATURE_RENDER_RAY_QUERY).
  *
+ * DRM_AURORA_FEAT_RAY_QUERY_RESOURCES: HAL300 firmware on a GPU with Gen1 ray
+ * query registers (A18 Pro on 27.2): compute and render packets run Gen1 ray
+ * queries whose scratch the kernel sizes from the packet's own program list, as
+ * stock's DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES. DRM_AURORA_PKT_RENDER packets
+ * accept the two-entry DRM_AURORA_SUB_RAY_QUERY sub-block of
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY beside a DRM_AURORA_SUB_RESOURCES or
+ * DRM_AURORA_SUB_RENDER_PROGRAMS_V2 one. QUEUE_CREATE takes no reservation:
+ * render_scs_layout must be zero. Only reported with
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, DRM_AURORA_FEAT_COMPUTE_RESOURCES and
+ * DRM_AURORA_FEAT_RENDER_RESOURCES_V2, and never with
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY.
+ *
  * DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH: firmware on a HAL100 device
  * accepts the HAL200 direct compute launch layout, including the
  * thread-invariant spill reservation in word 1.
@@ -134,12 +146,25 @@ enum drm_aurora_cap_flags {
  * on earlier dispatches must be explicit, including for end timestamps.
  *
  * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
- * earlier render on this queue, as a compute packet does. On HAL200, tiling
- * still waits for the previous fragment on its own pair. On HAL300, tiling
- * honors its own render count on the same render pair while fragment
- * dependencies and overlapping attachment writes remain ordered on the
- * fragment stage. On the other pair, overlapping attachment writes remain
- * ordered.
+ * earlier render on this queue, as a compute packet does: the stage waits for
+ * that render and those before it, and can start while later ones still run.
+ * The kernel may wait for more. On Classic and HAL200, tiling with a non-zero
+ * ta_prior_render waits for the later of the renders the two counts name, and
+ * with a ta_prior_render of 0 waits for the render frag_prior_render names
+ * when a render with a non-zero ta_prior_render came between the two (except
+ * on a HAL200 queue with two render pairs). On HAL200, a render that fills
+ * the tiler heap runs fragment work (a partial render) while it still tiles,
+ * so without that tiling wait a partial render can run before the render
+ * frag_prior_render names has ended. On Classic, fragment-only render priors
+ * emit an explicit fragment-stage barrier and partial renders stay ordered
+ * behind prior fragment work (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS). On
+ * HAL300 and HAL400, tiling honors its own render count on the same render
+ * pair while fragment dependencies and overlapping attachment writes remain
+ * ordered on the fragment stage. On the other pair, overlapping attachment
+ * writes remain ordered. From HAL300 on, a queue with one render pair does
+ * not report this bit. On Tier 3, tiling waits for the previous render when
+ * ta_prior_render is not 0, whatever the count, and for no render when it is
+ * 0.
  *
  * DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS: HAL200: DRM_AURORA_PKT_COMPUTE packets
  * accept one DRM_AURORA_SUB_ATTACHMENTS sub-block (up to 16 write ranges)
@@ -166,11 +191,24 @@ enum drm_aurora_cap_flags {
  * holds the highest completed cumulative timeline point on this queue, stored
  * with release semantics after retirement timestamps and VM status updates.
  *
- * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY: Classic G16G render packets accept ZLS_CTRL
+ * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY: Classic G15/G16 render packets accept ZLS_CTRL
  * bit 0 for single-sample depth loads and/or stores with no colour or stencil
  * attachment and zero tilebuffer bytes per sample. This mode can suppress
  * colour output; userspace must exclude logical colour attachments and shader
  * memory writes. On Classic leave bit 0 clear unless advertised.
+ *
+ * DRM_AURORA_FEAT_SPLIT_EMPTY_TILES: render packets accept
+ * DRM_AURORA_RENDER_SPLIT_EMPTY_TILES. Without this bit the flag is refused
+ * with EINVAL.
+ *
+ * DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS: every fragment pass of a render
+ * command, including partial renders the firmware runs when the tiler heap
+ * overflows, stays ordered behind its fragment priors: earlier fragment work
+ * on the queue and the prior renders/computes named by frag_prior_render and
+ * frag_prior_compute. Userspace may therefore order fragment-stage attachment
+ * loads and stores against earlier work without waiting in the tiling stage.
+ * Advertised on Classic, HAL300, and HAL400; not advertised on HAL200 or
+ * Tier 3.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -222,6 +260,10 @@ enum drm_aurora_feat_compat_flags {
 	 * this bit, such packets are refused with EINVAL.
 	 */
 	DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY		= 1ULL << 26,
+	/* Bit 27 is reserved for DRM_AURORA_FEAT_IDLE_VM_RECLAIM. */
+	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
+	DRM_AURORA_FEAT_SPLIT_EMPTY_TILES		= 1ULL << 29,
+	DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS		= 1ULL << 30,
 };
 
 enum drm_aurora_sched_tier {
@@ -361,6 +403,11 @@ enum drm_aurora_sync_type {
 	DRM_AURORA_SYNC_TIMELINE_CUMULATIVE	= 2,
 };
 
+/*
+ * An in-sync names work that was already submitted: a syncobj without a fence,
+ * or a timeline point beyond the last one submitted, is refused with EINVAL.
+ * Point 0 of a timeline is always reached and waits for nothing.
+ */
 struct drm_aurora_sync {
 	__u32 sync_type;		/* enum drm_aurora_sync_type */
 	__u32 handle;			/* drm_syncobj handle */
@@ -505,7 +552,9 @@ struct drm_aurora_queue_destroy {
  *   really hangs ends in EIO.
  * - ENOMEM, ENOSPC: a refusal. No packet of the submission was committed
  *   and no out_sync was changed; userspace may report the error and submit
- *   again. Once anything was committed, these are reported as EIO.
+ *   again. Once anything was committed, these are reported as EIO. A
+ *   submission of more than 2048 render and compute packets is always
+ *   refused with ENOSPC: split it.
  * - Any other error: unless the syncs themselves were refused, every
  *   out_sync gets a fence that signals once the work committed before the
  *   error has completed, with an error status, never plain success.
@@ -592,8 +641,30 @@ struct drm_aurora_usc_stage {
  * - PROCESS_EMPTY_TILES, DBIAS_IS_INT, FEW_PRIMITIVES and MESH_OUTPUT: every tier;
  * - SHADER_WRITES and WHOLE_ATTACHMENTS: HAL300;
  * - NO_VERTEX_CLUSTERING: Classic GPUs of generation 15 (M3 Pro), whose renders run
- *   vertex work on one cluster anyway.
+ *   vertex work on one cluster anyway;
+ * - SPLIT_EMPTY_TILES: tiers that report DRM_AURORA_FEAT_SPLIT_EMPTY_TILES.
  * VERTEX_SCRATCH requires DRM_AURORA_FEAT_SCRATCH_HELPERS and a vertex helper.
+ *
+ * SPLIT_EMPTY_TILES: if the tiler heap runs out, the hardware renders in segments.
+ * Every segment but the last stores all attachments, and every one but the first
+ * loads them. With this flag the first one also processes tiles that have no
+ * geometry yet, so that what the render clears is in memory for them too. A render
+ * that isn't split ignores the flag.
+ * - Set it if the render clears an attachment and that clear may still be needed in
+ *   such a tile after a split, by a later draw or because the render stores it.
+ *   That goes for renders with PROCESS_EMPTY_TILES too, which doesn't reach the
+ *   first segment of every split render.
+ * - With more than one layer, set PROCESS_EMPTY_TILES as well. SPLIT_EMPTY_TILES
+ *   alone doesn't promise to process a layer that has no geometry at all.
+ * - The first segment can then store every attachment in any tile of width_px x
+ *   height_px, in any layer; scissors don't limit that. Any depth_base or
+ *   stencil_base that isn't 0 counts, even if no draw uses it or draws only read
+ *   it. So the render has to load or clear each attachment, unless its old
+ *   contents don't matter.
+ * - On A18 Pro and on every M3 and M4 variant, neither loading nor clearing is
+ *   enough for multisampled colours of more than 8 bytes a sample in total: a tile
+ *   without geometry can lose what lies beyond. Don't set the flag if that would
+ *   damage an attachment.
  *
  * On Classic, a MESH_OUTPUT render never runs on the GPU beside a render of another VM. On
  * HAL200, MESH_OUTPUT renders run for one VM at a time, and another VM's compute waits for
@@ -608,6 +679,7 @@ enum drm_aurora_render_flags {
 	DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING	= 1U << 5,
 	DRM_AURORA_RENDER_WHOLE_ATTACHMENTS	= 1U << 6, /* The render area is whole attachments */
 	DRM_AURORA_RENDER_MESH_OUTPUT		= 1U << 7, /* The render contains mesh shading */
+	DRM_AURORA_RENDER_SPLIT_EMPTY_TILES	= 1U << 8, /* Empty tiles only if split */
 };
 
 /**
@@ -865,10 +937,14 @@ struct drm_aurora_attachment {
  * sub-block header's count long: 1 on a DRM_AURORA_PKT_COMPUTE packet of a
  * device reporting DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, 2 (vertex, then
  * fragment) on a DRM_AURORA_PKT_RENDER packet of a device reporting
- * DRM_AURORA_FEAT_RENDER_RAY_QUERY. At most one per packet; it describes that
- * packet only. An all-zero entry runs no ray queries. Malformed values are
- * refused with EINVAL; the sub-block on any other packet type or device is
- * refused with EOPNOTSUPP.
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY or DRM_AURORA_FEAT_RAY_QUERY_RESOURCES. At
+ * most one per packet; it describes that packet only. An all-zero entry runs no
+ * ray queries. Malformed values are refused with EINVAL; the sub-block on any
+ * other packet type or device is refused with EOPNOTSUPP.
+ *
+ * With DRM_AURORA_FEAT_RAY_QUERY_RESOURCES, scratch on a packet without a
+ * program list is refused with EINVAL, as are a nonzero auxiliary and a
+ * scs_layout with cliques but neither user nor driver bytes.
  */
 
 /**
@@ -884,7 +960,8 @@ struct drm_aurora_ray_query {
 	__u64 scs_layout;
 	/* HAL300 compute: per-USC pages of the scratch's auxiliary storage, 0 or
 	 * 8..32. Render stage: the intersection table's auxiliary word, 0 or 8..32.
-	 * Zero otherwise. */
+	 * Zero otherwise, and with DRM_AURORA_FEAT_RAY_QUERY_RESOURCES.
+	 */
 	__u32 auxiliary;
 	__u32 pad;			/* MBZ */
 	__u64 intersection_pool;	/* 16 KiB aligned GPU VA of the table pool, 0 = none */

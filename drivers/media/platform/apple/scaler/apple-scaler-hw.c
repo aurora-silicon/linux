@@ -92,6 +92,16 @@ static const struct asc_format asc_formats[] = {
 		.fourcc = V4L2_PIX_FMT_APPLE_L8V0, .layout = 0xc, .code = 0x78,
 		.sampling = 0x46, .swizzle = ASC_SWIZZLE_CBCR, .planes = 2,
 		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true, .lossless = true,
+	}, {
+		/* Apple Interchange 8-bit 4:2:0 (MSR23). */
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12, .layout = 0xc, .code = 0x78,
+		.planes = 2, .bpp = { 1, 2 }, .hsub = 2, .vsub = 2,
+		.yuv = true, .msr23_only = true, .interchange = true,
+	}, {
+		/* Apple Interchange 10-bit 4:2:0 dense (MSR23). */
+		.fourcc = V4L2_PIX_FMT_APPLE_AX03, .layout = 0xc, .code = 0x7c,
+		.planes = 2, .bpp = { 2, 4 }, .hsub = 2, .vsub = 2,
+		.yuv = true, .wide = true, .msr23_only = true, .interchange = true,
 	},
 };
 
@@ -111,6 +121,32 @@ void asc_lossless_geom(u32 width, u32 height, struct asc_lossless_geom *g)
 	g->bytes = g->c_meta + grid * grid * 8;
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_lossless_geom);
+
+void asc_interchange_geom(u32 width, u32 height, bool tenbit,
+			  struct asc_interchange_geom *g)
+{
+	u32 y_tx = DIV_ROUND_UP(width, 32);
+	u32 y_ty = DIV_ROUND_UP(height, 32);
+	u32 c_tx = DIV_ROUND_UP(DIV_ROUND_UP(width, 2), 16);
+	u32 c_ty = DIV_ROUND_UP(DIV_ROUND_UP(height, 2), 16);
+	u32 y_tb = tenbit ? 1280 : 1024;
+	u32 c_tb = tenbit ? 640 : 512;
+	u32 y_data, y_meta_sz, c_data, c_meta_sz;
+
+	if (!g)
+		return;
+	g->y_pitch = y_tx * y_tb;
+	y_data = ALIGN(y_tx * y_ty * y_tb, 128);
+	y_meta_sz = ALIGN(roundup_pow_of_two(y_tx) * roundup_pow_of_two(y_ty) * 32, 128);
+	g->y_meta = y_data;
+	g->c = g->y_meta + y_meta_sz;
+	g->c_pitch = c_tx * c_tb;
+	c_data = ALIGN(c_tx * c_ty * c_tb, 128);
+	c_meta_sz = ALIGN(roundup_pow_of_two(c_tx) * roundup_pow_of_two(c_ty) * 8, 128);
+	g->c_meta = g->c + c_data;
+	g->bytes = g->c_meta + c_meta_sz;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_interchange_geom);
 
 const struct asc_format *asc_format_by_index(unsigned int index)
 {
@@ -363,13 +399,17 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 	}
 }
 
-/* Per-plane memory request words, as the engine is driven on macOS. */
+/*
+ * Per-plane memory request words, as the engine is driven on macOS. Bit 1 of
+ * the 0x13810 (read) and 0x13c10 (write) words marks 16-bit samples: macOS
+ * sets it for a P010 source, and the write words have the same layout.
+ */
 static void asc_emit_memory(struct asc_emit *e, const struct asc_job *job)
 {
 	const struct asc_format *s = job->src.fmt, *d = job->dst.fmt;
 	u32 rdma_base = job->msr10 ? 0x1e0 : 0x204;
 	u32 wdma_base = job->msr10 ? 0x2cc : 0x2e4;
-	u32 wide = s->wide ? BIT(1) : 0;
+	u32 rwide = s->wide ? BIT(1) : 0, wwide = d->wide ? BIT(1) : 0;
 	unsigned int i;
 
 	for (i = 0; i < 4; i++) {
@@ -387,14 +427,14 @@ static void asc_emit_memory(struct asc_emit *e, const struct asc_job *job)
 
 	for (i = 0; i < 4; i++)
 		asc_emit(e, 0x13800 + 4 * i, 0);
-	asc_emit(e, 0x13810, 0x8 | wide);
-	asc_emit(e, 0x13814, (s->yuv ? 0x28 : 0x8) | wide);
-	asc_emit(e, 0x13818, (s->yuv ? 0x28 : 0x8) | wide);
+	asc_emit(e, 0x13810, 0x8 | rwide);
+	asc_emit(e, 0x13814, (s->yuv ? 0x28 : 0x8) | rwide);
+	asc_emit(e, 0x13818, (s->yuv ? 0x28 : 0x8) | rwide);
 	asc_emit(e, 0x1381c, s->yuv ? 0x20 : 0x8);
 	asc_emit(e, 0x13c04, 0);
-	asc_emit(e, 0x13c10, 0x8);
-	asc_emit(e, 0x13c14, d->yuv ? 0x28 : 0x8);
-	asc_emit(e, 0x13c18, d->yuv ? 0x28 : 0x8);
+	asc_emit(e, 0x13c10, 0x8 | wwide);
+	asc_emit(e, 0x13c14, (d->yuv ? 0x28 : 0x8) | wwide);
+	asc_emit(e, 0x13c18, (d->yuv ? 0x28 : 0x8) | wwide);
 	asc_emit(e, 0x13c1c, d->yuv ? 0x20 : 0x8);
 	asc_emit(e, 0x13c00, 1);
 }

@@ -335,6 +335,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -342,6 +343,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -349,6 +351,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -356,6 +359,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -363,6 +367,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -370,6 +375,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -457,239 +463,11 @@
 			};
 		};
 	};
+};
 
-	mcluster_opp: opp-table-mcluster {
-		compatible = "operating-points-v2";
-		opp-shared;
+#include "t6050-cpu-opp.dtsi"
 
-		opp01 {
-			opp-hz = /bits/ 64 <0x11e1a300>;
-			opp-level = <0x01>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp02 {
-			opp-hz = /bits/ 64 <0x501bd000>;
-			opp-level = <0x02>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp03 {
-			opp-hz = /bits/ 64 <0x61fd7300>;
-			opp-level = <0x03>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp04 {
-			opp-hz = /bits/ 64 <0x76bb8200>;
-			opp-level = <0x04>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp05 {
-			opp-hz = /bits/ 64 <0x89544000>;
-			opp-level = <0x05>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp06 {
-			opp-hz = /bits/ 64 <0x9e124f00>;
-			opp-level = <0x06>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp07 {
-			opp-hz = /bits/ 64 <0xb0ab0d00>;
-			opp-level = <0x07>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp08 {
-			opp-hz = /bits/ 64 <0xc11e7a00>;
-			opp-level = <0x08>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp09 {
-			opp-hz = /bits/ 64 <0xd0dacc00>;
-			opp-level = <0x09>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp10 {
-			opp-hz = /bits/ 64 <0xdc4c7c00>;
-			opp-level = <0x0a>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp11 {
-			opp-hz = /bits/ 64 <0xe7071100>;
-			opp-level = <0x0b>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp12 {
-			opp-hz = /bits/ 64 <0xf10a8b00>;
-			opp-level = <0x0c>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp13 {
-			opp-hz = /bits/ 64 <0xf8e8b400>;
-			opp-level = <0x0d>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp14 {
-			opp-hz = /bits/ 64 <0xff58a700>;
-			opp-level = <0x0e>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp15 {
-			opp-hz = /bits/ 64 <0x100c6dd00>;
-			opp-level = <0x0f>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp16 {
-			opp-hz = /bits/ 64 <0x105117f00>;
-			opp-level = <0x10>;
-			clock-latency-ns = <120000>;
-		};
-	};
-
-	pcluster_opp: opp-table-pcluster {
-		compatible = "operating-points-v2";
-		opp-shared;
-
-		opp01 {
-			opp-hz = /bits/ 64 <0x11e1a300>;
-			opp-level = <0x01>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp02 {
-			opp-hz = /bits/ 64 <0x4df67f00>;
-			opp-level = <0x02>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp03 {
-			opp-hz = /bits/ 64 <0x608f3d00>;
-			opp-level = <0x03>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp04 {
-			opp-hz = /bits/ 64 <0x76046700>;
-			opp-level = <0x04>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp05 {
-			opp-hz = /bits/ 64 <0x889d2500>;
-			opp-level = <0x05>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp06 {
-			opp-hz = /bits/ 64 <0x99c7ad00>;
-			opp-level = <0x06>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp07 {
-			opp-hz = /bits/ 64 <0xaba95000>;
-			opp-level = <0x07>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp08 {
-			opp-hz = /bits/ 64 <0xbd8af300>;
-			opp-level = <0x08>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp09 {
-			opp-hz = /bits/ 64 <0xcc902a00>;
-			opp-level = <0x09>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp10 {
-			opp-hz = /bits/ 64 <0xd9701000>;
-			opp-level = <0x0a>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp11 {
-			opp-hz = /bits/ 64 <0xe42aa500>;
-			opp-level = <0x0b>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp12 {
-			opp-hz = /bits/ 64 <0xed770400>;
-			opp-level = <0x0c>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp13 {
-			opp-hz = /bits/ 64 <0xf49e1200>;
-			opp-level = <0x0d>;
-			clock-latency-ns = <120000>;
-		};
-
-		t6050_p_opp_4188: opp14 {
-			opp-hz = /bits/ 64 <0xf99fcf00>;
-			opp-level = <0x0e>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp15 {
-			opp-hz = /bits/ 64 <0xfc7c3b00>;
-			opp-level = <0x0f>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp16 {
-			opp-hz = /bits/ 64 <0xff58a700>;
-			opp-level = <0x10>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp17 {
-			opp-hz = /bits/ 64 <0x100c6dd00>;
-			opp-level = <0x11>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp18 {
-			opp-hz = /bits/ 64 <0x102351300>;
-			opp-level = <0x12>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp19 {
-			opp-hz = /bits/ 64 <0x107edeb00>;
-			opp-level = <0x13>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp20 {
-			opp-hz = /bits/ 64 <0x10cefa800>;
-			opp-level = <0x14>;
-			clock-latency-ns = <120000>;
-		};
-
-		opp21 {
-			opp-hz = /bits/ 64 <0x112a88000>;
-			opp-level = <0x15>;
-			clock-latency-ns = <120000>;
-		};
-	};
-
+/ {
 	clkref: clock-ref {
 		compatible = "fixed-clock";
 		#clock-cells = <0x00>;
@@ -1085,6 +863,7 @@
 				compatible = "apple,t6050-clpc", "apple,t6041-clpc";
 				reg = <0x01>;
 				apple,smc = <&smc>;
+				apple,power-key-id = "PHPC";
 				apple,ane-cpu-opp = <&t6050_p_opp_4188>;
 				apple,cpu-busy-floor = <6 3>;
 				/*
@@ -4871,7 +4650,6 @@
 		aic-timebase@280580000 {
 			compatible = "apple,t6050-aic-timebase", "apple,aic-timebase";
 			reg = <0x02 0x80580000 0x00 0x1000>;
-			status = "disabled";
 		};
 
 		error-handler@2220000000 {
@@ -5673,95 +5451,11 @@
 			interrupts = <0x00 0x00 0x6aa 0x04>;
 		};
 	};
+};
 
-	gpu_opp: opp-table-gpu {
-		compatible = "operating-points-v2";
+#include "t6050-g17c-gpu-opp.dtsi"
 
-		opp00 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp01 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp02 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp03 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp04 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp05 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp06 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp07 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp08 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp09 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp10 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp11 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp12 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-
-		opp13 {
-			opp-hz = /bits/ 64 <0x00>;
-			opp-microvolt = <0x00 0x00 0x00 0x00>;
-			opp-microvolt-sram = <0x00 0x00 0x00 0x00>;
-		};
-	};
-
+/ {
 	display: display-subsystem {
 		compatible = "apple,display-subsystem";
 		iommus = <&dart_dispext0 0x00 &dart_dispext1 0x00>;
@@ -6422,155 +6116,9 @@
 			};
 		};
 	};
-
-	opp-table-gpuafr {
-		compatible = "operating-points-v2";
-
-		opp00 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp01 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp02 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp03 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp04 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp05 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp06 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp07 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp08 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp09 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp10 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp11 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp12 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp13 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-	};
-
-	opp-table-gpucs {
-		compatible = "operating-points-v2";
-
-		opp00 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp01 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp02 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp03 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp04 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp05 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp06 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp07 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp08 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp09 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp10 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp11 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp12 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-
-		opp13 {
-			opp-hz = <0x00 0x00>;
-			opp-microvolt = <0x00>;
-		};
-	};
 };
+
+#include "t6050-g17c-gpu-aux-opp.dtsi"
 
 #include "t6050-studio-audio.dtsi"
 
@@ -6580,3 +6128,5 @@
 };
 
 #include "t6050-cpu-thermal.dtsi"
+
+#include "t6050-desktop-wake-reasons.dtsi"

@@ -1,0 +1,5 @@
+CONFIG_KUNIT=y
+# UML can suspend only without SMP.
+# CONFIG_SMP is not set
+CONFIG_SUSPEND=y
+CONFIG_PM_WAKEUP_KUNIT_TEST=y

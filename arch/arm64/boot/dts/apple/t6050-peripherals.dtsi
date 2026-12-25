@@ -1574,17 +1574,6 @@
 	};
 #endif
 
-	acio_phy_cpu0: phy-coproc@2a3148000 {
-		compatible = "apple,t6050-phy-coproc", "apple,phy-coproc";
-		reg = <0x2 0xa3148000 0x0 0x4000>,
-		      <0x2 0xa3140000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 842 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 841 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 844 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 843 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
 	atc0_dpxbar: mux@2a324c000 {
 		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
 		reg = <0x2 0xa324c000 0x0 0x4000>;
@@ -3267,6 +3256,8 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x23 0xa30a0000 0x0 0xc000>,
 		      <0x23 0xa30b0000 0x0 0x4000>;
+		/* No apple,dapf-ranges: the driver leaves the DAPF page alone. */
+		reg-names = "dart", "dapf";
 		interrupts = <AIC_IRQ 0 2440 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;
 		#iommu-cells = <1>;
@@ -3278,6 +3269,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x23 0xa3080000 0x0 0xc000>,
 		      <0x23 0xa3094000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 2440 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;
 		#iommu-cells = <1>;
@@ -3314,9 +3306,10 @@
 	/*
 	 * The second ProRes engine (ADT apr1, "apr,n1"). The ADT has it only in the children for
 	 * the M5 Max and Ultra die variants (:sotra_h17c, h17cr1, h17cr2, h17d), not for the M5
-	 * Pro (h17s); its DART, dart-apr1, is described above for every T6050 the same way. The
-	 * node stays disabled: unlike apr0 it has no SCODEC windows (aux, ctrl), which the T6050
-	 * ProRes variant needs.
+	 * Pro (h17s); its DART, dart-apr1, is described for every T6050 the same way. It is
+	 * outside the SCODEC block: engine and wrapper windows only, and the PRORES power domain,
+	 * which also resets it. The driver runs it only with its per-machine
+	 * apple/prores-t6050-standalone-init.bin. t6050-max-media.dtsi enables it.
 	 */
 	apr1: prores@230b000000 {
 		compatible = "apple,t6050-prores", "apple,prores";
@@ -3327,16 +3320,17 @@
 			     <AIC_IRQ 0 1762 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&apr1_dart 0>;
 		power-domains = <&ps_prores>;
+		resets = <&ps_prores>;
 		status = "disabled";
 	};
 
 	apr1_dart: iommu@230b020000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x23 0xb020000 0x0 0xc000>,
-		      <0x2 0x74000000 0x0 0x4000>;
+		reg = <0x23 0xb020000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1760 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_prores>;
 		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
 		status = "disabled";
 	};
 
@@ -3770,7 +3764,8 @@
  * cluster in its FAST-DIE-CE range (pmp0_report, three lanes), in the order of the ADT's
  * fast-die-ctrl-ce-map: MACC0, MACC1 and PACC_ANE (the P cluster). The ADT's CLPC node lists
  * the same range among its ptd-ranges. The firmware does not lower the clusters' states itself
- * (see the CPU OPP tables in t6050-base.dtsi): the OS enforces the effort as a frequency limit.
+ * (see the CPU OPP tables in t6050-cpu-opp.dtsi): the OS enforces the effort as a frequency
+ * limit.
  * The lanes are the SoC's, not a board's, so every T6050 board carries them. Die 1's clusters
  * on a two-die part have no lane in this range and stay unmapped.
  *

@@ -435,6 +435,24 @@ static u32 spihid_hid_desc_len(const struct spihid_interface *iface)
 	return smp_load_acquire(&iface->hid_desc_len);
 }
 
+static u32 spihid_vendor_id(const struct spihid_apple *spihid)
+{
+	/* Pairs with smp_store_release() in spihid_process_device_info(). */
+	return smp_load_acquire(&spihid->vendor_id);
+}
+
+static u32 spihid_iface_max_input_len(const struct spihid_interface *iface)
+{
+	/* Pairs with smp_store_release() in spihid_process_iface_info(). */
+	return smp_load_acquire(&iface->max_input_report_len);
+}
+
+static bool spihid_status_booted(const struct spihid_apple *spihid)
+{
+	/* Pairs with smp_store_release() in spihid_process_read(). */
+	return smp_load_acquire(&spihid->status_booted);
+}
+
 static int apple_ll_open(struct hid_device *hdev)
 {
 	struct spihid_apple *spihid;
@@ -692,12 +710,12 @@ static bool spihid_process_device_info(struct spihid_apple *spihid, u32 iface,
 	if (iface != SPIHID_DEVICE_ID_INFO)
 		return false;
 
-	if (spihid->vendor_id == 0 &&
+	if (READ_ONCE(spihid->vendor_id) == 0 &&
 	    len >= sizeof(struct spihid_device_info)) {
 		struct spihid_device_info *info =
 			(struct spihid_device_info *)payload;
 		u16 voff, vlen, poff, plen, soff, slen;
-		u32 num_devices;
+		u32 num_devices, vendor_id;
 
 		num_devices = __le16_to_cpu(info->num_devices);
 
@@ -707,6 +725,10 @@ static bool spihid_process_device_info(struct spihid_apple *spihid, u32 iface,
 				num_devices, SPIHID_MIN_DEVICES);
 			return false;
 		}
+		vendor_id = __le16_to_cpu(info->vendor_id);
+		if (!vendor_id)
+			return false;
+
 		spihid->num_devices = num_devices;
 
 		if (spihid->num_devices > SPIHID_MAX_DEVICES) {
@@ -715,7 +737,6 @@ static bool spihid_process_device_info(struct spihid_apple *spihid, u32 iface,
 			spihid->num_devices = SPIHID_MAX_DEVICES;
 		}
 
-		spihid->vendor_id = __le16_to_cpu(info->vendor_id);
 		spihid->product_id = __le16_to_cpu(info->product_id);
 		spihid->version_number = __le16_to_cpu(info->version_number);
 
@@ -746,6 +767,8 @@ static bool spihid_process_device_info(struct spihid_apple *spihid, u32 iface,
 			spihid->serial[slen] = '\0';
 		}
 
+		/* Pairs with smp_load_acquire() in spihid_vendor_id(). */
+		smp_store_release(&spihid->vendor_id, vendor_id);
 		wake_up_interruptible(&spihid->wait);
 	}
 	return true;
@@ -775,14 +798,17 @@ static bool spihid_process_iface_info(struct spihid_apple *spihid, u32 num,
 	if (!iface)
 		return false;
 
-	if (!iface->max_input_report_len) {
+	if (!READ_ONCE(iface->max_input_report_len)) {
+		u32 max_input_report_len;
+
 		if (len < sizeof(*info))
 			return false;
 
 		info = (struct spihid_iface_info *)payload;
+		max_input_report_len = le16_to_cpu(info->max_input_report_len);
+		if (!max_input_report_len)
+			return false;
 
-		iface->max_input_report_len =
-			le16_to_cpu(info->max_input_report_len);
 		iface->max_output_report_len =
 			le16_to_cpu(info->max_output_report_len);
 		iface->max_control_report_len =
@@ -798,10 +824,14 @@ static bool spihid_process_iface_info(struct spihid_apple *spihid, u32 num,
 			iface->name[name_len] = '\0';
 		}
 
+		/* Pairs with smp_load_acquire() in spihid_iface_max_input_len(). */
+		smp_store_release(&iface->max_input_report_len,
+				  max_input_report_len);
+
 		dev_dbg(&spihid->spidev->dev,
 			"iface %u: name '%s', country 0x%x, in %u out %u ctrl %u",
 			num, iface->name, iface->country,
-			iface->max_input_report_len,
+			max_input_report_len,
 			iface->max_output_report_len,
 			iface->max_control_report_len);
 
@@ -1054,8 +1084,12 @@ static void spihid_process_read(struct spihid_apple *spihid)
 			if (length == sizeof(spi_hid_apple_booted) &&
 			    !memcmp(pkt->data, spi_hid_apple_booted, length)) {
 				spihid_reset_report(&spihid->report);
-				if (!spihid->status_booted) {
-					spihid->status_booted = true;
+				if (!READ_ONCE(spihid->status_booted)) {
+					/*
+					 * Pairs with smp_load_acquire() in
+					 * spihid_status_booted().
+					 */
+					smp_store_release(&spihid->status_booted, true);
 					wake_up_interruptible(&spihid->wait);
 				}
 			} else {
@@ -1186,7 +1220,7 @@ static int spihid_register_hid_device(struct spihid_apple *spihid,
 
 	hid->ll_driver = &apple_hid_ll;
 	hid->bus = BUS_SPI;
-	hid->vendor = spihid->vendor_id;
+	hid->vendor = spihid_vendor_id(spihid);
 	hid->product = spihid->product_id;
 	hid->version = spihid->version_number;
 
@@ -1308,7 +1342,7 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 
 	// wait for boot message
 	err = wait_event_interruptible_timeout(spihid->wait,
-					       spihid->status_booted,
+					       spihid_status_booted(spihid),
 					       msecs_to_jiffies(1000));
 	if (err == 0)
 		err = -ENODEV;
@@ -1334,7 +1368,8 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 	err = spihid_apple_request(spihid, 0xd0, 0x20, 0x01, 0xd0, 0, NULL, 0, NULL);
 	if (err < 0)
 		goto err_stop;
-	err = wait_event_interruptible_timeout(spihid->wait, spihid->vendor_id,
+	err = wait_event_interruptible_timeout(spihid->wait,
+					       spihid_vendor_id(spihid),
 					       SPIHID_DEF_WAIT);
 	if (err == 0)
 		err = -ENODEV;
@@ -1355,7 +1390,7 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 		if (err < 0)
 			goto err_stop;
 		err = wait_event_interruptible_timeout(spihid->wait,
-						       iface->max_input_report_len,
+						       spihid_iface_max_input_len(iface),
 						       SPIHID_DEF_WAIT);
 		if (err == 0)
 			err = -ETIMEDOUT;
@@ -1533,14 +1568,15 @@ static int spihid_wake_controller(struct spihid_apple *spihid)
 	 * so drop the flag before the reset and enable the irq after.
 	 */
 	spihid_set_power(spihid, SPIHID_PWR_BOOT);
-	spihid->status_booted = false;
+	/* Pairs with READ_ONCE()/smp_store_release() in spihid_process_read(). */
+	smp_store_release(&spihid->status_booted, false);
 
 	err = spihid_start_controller(spihid, true);
 	if (err)
 		return err;
 
 	err = wait_event_interruptible_timeout(spihid->wait,
-					       spihid->status_booted,
+					       spihid_status_booted(spihid),
 					       msecs_to_jiffies(1000));
 	if (err == 0)
 		err = -ETIMEDOUT;

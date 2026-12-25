@@ -25,6 +25,7 @@
 #include <linux/irqflags.h>
 #include <linux/kernfs.h>
 #include <linux/kthread.h>
+#include <linux/sched/clock.h>
 #include <trace/events/power.h>
 
 #define CFT_REGS_SIZE	0x100
@@ -77,6 +78,19 @@ static void cft_priv_init(struct apple_cpu_priv *priv, u8 *regs,
 	priv->waited = true;
 	priv->expected_pstate = pstate;
 	cft_set_cmd(regs, pstate);
+}
+
+/*
+ * The T6050 for the tests that leave a request busy: a virtual CPU may stall
+ * for longer than the real timeout. A test that waits it out sets that again.
+ */
+static struct apple_soc_cpufreq_info cft_long_info;
+
+static void cft_use_long_timeout(struct apple_cpu_priv *priv)
+{
+	cft_long_info = soc_t6050_info;
+	cft_long_info.transition_timeout_us = 60 * USEC_PER_SEC;
+	priv->info = &cft_long_info;
 }
 
 /* A cluster of @info that idles in @pstate, with the cft_table states. */
@@ -1568,7 +1582,7 @@ static void cft_test_fast_die_suspend_resume(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, wq);
 	init_completion(&blocker.started);
 	init_completion(&blocker.release);
-	INIT_WORK(&blocker.work, cft_wq_blocker_fn);
+	INIT_WORK_ONSTACK(&blocker.work, cft_wq_blocker_fn);
 	queue_work(wq, &blocker.work);
 	wait_for_completion(&blocker.started);
 
@@ -1583,6 +1597,7 @@ static void cft_test_fast_die_suspend_resume(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_suspend(ctx->policy), 0);
 	complete(&blocker.release);
 	destroy_workqueue(wq);
+	destroy_work_on_stack(&blocker.work);
 
 	spin_lock_bh(&fd->lock);
 	KUNIT_EXPECT_EQ(test, fd->limit, 0U);
@@ -1610,6 +1625,20 @@ static void cft_test_fast_die_suspend_resume(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&fd->poll));
 	spin_unlock_bh(&fd->lock);
 
+	/* Offline pauses the limit as well, and online starts it again. */
+	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_offline(ctx->policy), 0);
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_TRUE(test, fd->suspended);
+	KUNIT_EXPECT_FALSE(test, fd->polling);
+	KUNIT_EXPECT_FALSE(test, hrtimer_is_queued(&fd->poll));
+	spin_unlock_bh(&fd->lock);
+	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_online(ctx->policy), 0);
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_FALSE(test, fd->suspended);
+	KUNIT_EXPECT_TRUE(test, fd->polling);
+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&fd->poll));
+	spin_unlock_bh(&fd->lock);
+
 	/* Failed suspend must restore fast-die polling instead of leaving it paused. */
 	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 4);
 	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_suspend(ctx->policy), -EIO);
@@ -1620,6 +1649,62 @@ static void cft_test_fast_die_suspend_resume(struct kunit *test)
 
 	apple_fast_die_exit(ctx->priv);
 	KUNIT_EXPECT_NULL(test, ctx->priv->fast_die);
+}
+
+/*
+ * The core neither suspends nor resumes a cluster that is offline. Offline must
+ * leave nothing pending for it, and online must take requests again from the
+ * state in which a deep sleep left it.
+ */
+static void cft_test_offline_online(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8132_info, 4);
+	struct apple_cpu_priv *priv = ctx->priv;
+	bool queued, active;
+	unsigned long flags;
+	unsigned int freq;
+	int ret;
+
+	/* A request that waits for a busy cluster is dropped, with its timer. */
+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 4);
+	local_irq_save(flags);
+	apple_soc_cpufreq_lazy_request(ctx->policy, 4);
+	queued = hrtimer_is_queued(&priv->verify_timer);
+	ret = apple_soc_cpufreq_offline(ctx->policy);
+	active = hrtimer_active(&priv->verify_timer);
+	local_irq_restore(flags);
+	KUNIT_EXPECT_TRUE(test, queued);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, active);
+	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 4U);
+
+	/* The register changed while the cluster was offline. */
+	cft_set_cmd(ctx->regs, 10);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_online(ctx->policy), 0);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 10U);
+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 4, &freq));
+	KUNIT_EXPECT_EQ(test, freq, 3000000U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), 15ULL);
+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
+
+	/* Requests that had stopped start again. */
+	priv->transition_failed = true;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_offline(ctx->policy), 0);
+	cft_set_cmd(ctx->regs, 7);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_online(ctx->policy), 0);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 7U);
+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
+
+	/* A cluster that stays busy comes online, but its state is not guessed. */
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_offline(ctx->policy), 0);
+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 10);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_online(ctx->policy), 0);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 7U);
+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 4, &freq));
+	cft_set_cmd(ctx->regs, 10);
+	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
+	KUNIT_EXPECT_TRUE(test, priv->transition_failed);
 }
 
 /*
@@ -2621,6 +2706,7 @@ static void cft_test_park_busy(struct kunit *test)
 	struct apple_cpu_priv *priv = ctx->priv;
 	unsigned int freq;
 
+	cft_use_long_timeout(priv);
 	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
 	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
 	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
@@ -2676,6 +2762,7 @@ static void cft_test_park_timeout(struct kunit *test)
 	struct apple_cpu_priv *priv = ctx->priv;
 	unsigned int freq;
 
+	cft_use_long_timeout(priv);
 	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
 	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
 	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
@@ -2684,7 +2771,7 @@ static void cft_test_park_timeout(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000);
 
 	priv->park_time = ktime_sub_us(ktime_get(),
-				       soc_t6050_info.transition_timeout_us + 1);
+				       priv->info->transition_timeout_us + 1);
 	cft_verify(ctx);
 	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
 	KUNIT_EXPECT_TRUE(test, priv->park_failed);
@@ -3270,6 +3357,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_fast_die_init_described),
 	KUNIT_CASE(cft_test_fast_die_init_invalid),
 	KUNIT_CASE(cft_test_fast_die_suspend_resume),
+	KUNIT_CASE(cft_test_offline_online),
 	KUNIT_CASE(cft_test_exit_opp_cpus),
 	{}
 };
@@ -3462,6 +3550,9 @@ static void cft_test_get_parked(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, policy);
 	prev_fast_switch = policy->fast_switch_enabled;
+	/* A governor's fast switch would end the park and write a request. */
+	scoped_guard(cpufreq_policy_write, policy)
+		cpufreq_stop_governor(policy);
 	policy->fast_switch_enabled = true;
 
 	cft_live_priv->expected_pstate = 10;
@@ -3475,6 +3566,8 @@ static void cft_test_get_parked(struct kunit *test)
 	}
 
 	policy->fast_switch_enabled = prev_fast_switch;
+	scoped_guard(cpufreq_policy_write, policy)
+		cpufreq_start_governor(policy);
 	cpufreq_cpu_put(policy);
 }
 
@@ -3519,6 +3612,79 @@ static void cft_test_thermal_owner(struct kunit *test)
 			1200000);
 
 	freq_qos_remove_request(&priv->unmanaged_cap);
+out:
+	priv->thermal_owned = false;
+	cpufreq_cpu_put(policy);
+}
+
+/*
+ * What the cpufreq core does when the last CPU of @policy goes offline: the
+ * policy stays and has no CPU. @cpus keeps them for cft_live_online().
+ */
+static void cft_live_offline(struct cpufreq_policy *policy, struct cpumask *cpus)
+{
+	guard(cpufreq_policy_write)(policy);
+	cpufreq_stop_governor(policy);
+	cpumask_copy(cpus, policy->cpus);
+	cpumask_clear(policy->cpus);
+	apple_soc_cpufreq_offline(policy);
+}
+
+static void cft_live_online(struct cpufreq_policy *policy, const struct cpumask *cpus)
+{
+	guard(cpufreq_policy_write)(policy);
+	cpumask_copy(policy->cpus, cpus);
+	apple_soc_cpufreq_online(policy);
+	cpufreq_start_governor(policy);
+	refresh_frequency_limits(policy);
+}
+
+/*
+ * The ownership of a T8152 cluster outlasts a time with all its CPUs offline.
+ * If the thermal driver gives it back in that time, the cluster is held back
+ * when it comes online.
+ */
+static void cft_test_thermal_owner_offline(struct kunit *test)
+{
+	const struct apple_soc_cpufreq_info *info = cft_match("apple,t8152-cluster-cpufreq");
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+	struct apple_cpu_priv *priv = cft_live_priv;
+	struct cpufreq_policy *policy;
+	struct cpumask cpus;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, info);
+	KUNIT_ASSERT_TRUE(test, info->needs_thermal_owner);
+	policy = cpufreq_cpu_get(cpu);
+	KUNIT_ASSERT_NOT_NULL(test, policy);
+	priv->info = info;
+
+	/* As apple_soc_cpufreq_init() holds it back. */
+	mutex_lock(&apple_soc_thermal_owner_lock);
+	ret = freq_qos_add_request(&policy->constraints, &priv->unmanaged_cap,
+				   FREQ_QOS_MAX, apple_soc_cpufreq_owner_cap(policy));
+	mutex_unlock(&apple_soc_thermal_owner_lock);
+	KUNIT_EXPECT_GE(test, ret, 0);
+	if (ret < 0)
+		goto out;
+
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_set_thermal_owner(policy, true), 0);
+	cft_live_offline(policy, &cpus);
+	cft_live_online(policy, &cpus);
+	KUNIT_EXPECT_TRUE(test, priv->thermal_owned);
+	KUNIT_EXPECT_EQ(test, policy->max, 3000000U);
+
+	/* macsmc-hwmon looks the policy up by CPU: only the second way finds it. */
+	cft_live_offline(policy, &cpus);
+	KUNIT_EXPECT_NULL(test, cpufreq_cpu_get_raw(cpu));
+	KUNIT_EXPECT_PTR_EQ(test, cpufreq_cpu_policy(cpu), policy);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_set_thermal_owner(policy, false), 0);
+	cft_live_online(policy, &cpus);
+	KUNIT_EXPECT_FALSE(test, priv->thermal_owned);
+	KUNIT_EXPECT_EQ(test, policy->max, 600000U);
+
+	freq_qos_remove_request(&priv->unmanaged_cap);
+	flush_work(&policy->update);
 out:
 	priv->thermal_owned = false;
 	cpufreq_cpu_put(policy);
@@ -3610,7 +3776,8 @@ static void cft_live_reset_t6050(struct cpufreq_policy *policy)
 	unsigned long max_freq = arch_scale_freq_ref(policy->cpu) ?:
 				 policy->cpuinfo.max_freq;
 
-	priv->info = &soc_t6050_info;
+	cft_use_long_timeout(priv);
+	priv->verify_deadline = 0;
 	priv->policy = policy;
 	priv->policy_bounds_valid = false;
 	priv->cap_pstate = soc_t6050_info.max_pstate;
@@ -4118,6 +4285,20 @@ static u64 cft_stats_time_in_state(struct kunit *test,
 	return 0;
 }
 
+/*
+ * Sleeps for more than two of the 10 ms ticks of time_in_state, on the clock
+ * that counts them: jiffies catch up in one go after a stall, and msleep()
+ * then returns early.
+ */
+static void cft_stats_sleep(void)
+{
+	u64 start = local_clock();
+
+	do {
+		msleep(25);
+	} while (local_clock() - start < 25 * NSEC_PER_MSEC);
+}
+
 static void cft_expect_freq_scale(struct kunit *test,
 				  struct cpufreq_policy *policy,
 				  unsigned int freq)
@@ -4186,7 +4367,7 @@ static void cft_test_stats_clamp_and_race(struct kunit *test)
 
 	t3000_before = cft_stats_time_in_state(test, policy, 3000000);
 	t1200_before = cft_stats_time_in_state(test, policy, 1200000);
-	msleep(25);
+	cft_stats_sleep();
 	t3000_after = cft_stats_time_in_state(test, policy, 3000000);
 	t1200_after = cft_stats_time_in_state(test, policy, 1200000);
 	KUNIT_EXPECT_EQ(test, t3000_after, t3000_before);
@@ -4286,7 +4467,7 @@ static void cft_test_stats_clamp_and_race(struct kunit *test)
 
 	t3000_before = cft_stats_time_in_state(test, policy, 3000000);
 	t1200_before = cft_stats_time_in_state(test, policy, 1200000);
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_time_in_state(test, policy, 3000000),
 			t3000_before);
 	KUNIT_EXPECT_GT(test, cft_stats_time_in_state(test, policy, 1200000),
@@ -4391,7 +4572,7 @@ static void cft_test_stats_busy_then_discard(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, policy->cur, 1200000U);
 	cft_expect_freq_scale(test, policy, 1200000);
 
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_total_trans(test, policy), total);
 	KUNIT_EXPECT_EQ(test, cft_stats_trans_count(test, policy, 1200000, 3000000),
 			c_1200_3000);
@@ -4442,7 +4623,7 @@ static void cft_test_stats_busy_then_discard(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, policy->cur, 1200000U);
 	cft_expect_freq_scale(test, policy, 1200000);
 
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_total_trans(test, policy), total);
 	KUNIT_EXPECT_EQ(test, cft_stats_trans_count(test, policy, 1200000, 600000),
 			c_1200_600);
@@ -4482,7 +4663,7 @@ static void cft_test_stats_busy_then_discard(struct kunit *test)
 
 	t1200_before = cft_stats_time_in_state(test, policy, 1200000);
 	t3000_before = cft_stats_time_in_state(test, policy, 3000000);
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_time_in_state(test, policy, 1200000),
 			t1200_before);
 	KUNIT_EXPECT_GT(test, cft_stats_time_in_state(test, policy, 3000000),
@@ -4590,7 +4771,9 @@ static void cft_test_stats_busy_suspend_fail(struct kunit *test)
 	trace_ctx->count = 0;
 	trace_ctx->last_freq = 0;
 	policy->suspend_freq = 600000;
+	cft_long_info.transition_timeout_us = soc_t6050_info.transition_timeout_us;
 	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_suspend(policy), -EIO);
+	cft_long_info.transition_timeout_us = 60 * USEC_PER_SEC;
 	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
 	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 4U);
 	KUNIT_EXPECT_EQ(test, policy->cur, 1200000U);
@@ -4598,7 +4781,7 @@ static void cft_test_stats_busy_suspend_fail(struct kunit *test)
 	if (IS_ENABLED(CONFIG_TRACEPOINTS))
 		KUNIT_EXPECT_EQ(test, trace_ctx->count, 0U);
 
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_total_trans(test, policy), total);
 	KUNIT_EXPECT_EQ(test, cft_stats_trans_count(test, policy, 1200000, 3000000),
 			c_1200_3000);
@@ -4724,7 +4907,7 @@ static void cft_test_stats_idle_mismatch_discard(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, policy->cur, 1200000U);
 	cft_expect_freq_scale(test, policy, 1200000);
 
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_total_trans(test, policy), total);
 	KUNIT_EXPECT_EQ(test, cft_stats_trans_count(test, policy, 1200000, 3000000),
 			c_1200_3000);
@@ -4790,6 +4973,7 @@ static struct kunit_case apple_soc_cpufreq_policy_test_cases[] = {
 	KUNIT_CASE_PARAM(cft_test_get, cft_get_gen_params),
 	KUNIT_CASE(cft_test_get_parked),
 	KUNIT_CASE(cft_test_thermal_owner),
+	KUNIT_CASE(cft_test_thermal_owner_offline),
 	KUNIT_CASE(cft_test_verify_policy_ceiling_drop),
 	KUNIT_CASE(cft_test_verify_policy_cap_lift),
 	KUNIT_CASE(cft_test_fast_switch_reconcile_race),

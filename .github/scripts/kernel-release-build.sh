@@ -120,8 +120,12 @@ echo "::group::pacman-pkg"
 rm -f "$O"/*.pkg.tar.*
 # make pacman-pkg takes pkgrel from scripts/build-version (.version + 1).
 echo $((REVISION - 1)) > "$O/.version"
+# With CONFIG_EFI_ZBOOT, pacman-pkg would install vmlinuz.efi as vmlinuz. Limine
+# cannot load that, and in a UKI it can unpack itself outside the memory window
+# in which an M5 can start its other CPUs. Install the plain Image.
 # Debian/Ubuntu's makepkg.conf defaults to .pkg.tar.gz.
 PKGEXT=.pkg.tar.zst mk PACMAN_PKGBASE="$PKGBASE" PACMAN_EXTRAPACKAGES=headers \
+	KBUILD_IMAGE=arch/arm64/boot/Image \
 	MAKEPKGOPTS="--nodeps --noconfirm" pacman-pkg
 runtimes=("$O"/"$PKGBASE"-[0-9]*.pkg.tar.zst)
 headers=("$O"/"$PKGBASE"-headers-[0-9]*.pkg.tar.zst)
