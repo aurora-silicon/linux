@@ -4097,13 +4097,14 @@ impl M5ThermalState {
             self.was_clamped = false;
             self.active = false;
             self.prev_temp_mc = None;
+            // Without a passive trip there is no temperature to regulate, but the low-power
+            // profile's cap still applies while the GPU is busy.
+            let cap_mw = if idle { 0 } else { cap_mw };
+            if self.max_mw != 0 || cap_mw != 0 {
+                self.note_live_budget(live_budget_mw, fallback_max_mw);
+            }
             let pub_budget = if self.max_mw != 0 {
-                if live_budget_mw != self.budget_mw { self.unpublished = true; }
-                (self.budget_mw != self.max_mw || self.unpublished).then(|| {
-                    self.budget_mw = self.max_mw;
-                    self.unpublished = false;
-                    self.max_mw
-                })
+                self.set_budget(i64::from(self.max_mw), cap_mw)
             } else { None };
             let fan_req = self.fans_active.then_some(M5FanRequest { permille: 0, immediate: true });
             return (pub_budget, fan_req);
@@ -4113,15 +4114,7 @@ impl M5ThermalState {
             self.active = false;
         }
         self.last_profile = profile;
-        if self.max_mw == 0 {
-            let init_max = if i64::from(live_budget_mw) >= Self::FLOOR_MW {
-                live_budget_mw
-            } else if i64::from(fallback_max_mw) >= Self::FLOOR_MW { fallback_max_mw } else { 0 };
-            if init_max != 0 {
-                self.max_mw = init_max;
-                self.budget_mw = init_max;
-            }
-        } else if live_budget_mw != self.budget_mw { self.unpublished = true; }
+        self.note_live_budget(live_budget_mw, fallback_max_mw);
         let dt_ms = if self.last_step_ns == 0 {
             1000
         } else { (now_ns.saturating_sub(self.last_step_ns) / 1_000_000).clamp(100, 5000) as i64 };
@@ -4203,17 +4196,35 @@ impl M5ThermalState {
                 } else { maximum }
             }
         };
+        (self.set_budget(desired, cap_mw), fan_req)
+    }
+
+    /// Latch the calibrated maximum, or note that the live word is not what was last published.
+    fn note_live_budget(&mut self, live_budget_mw: u32, fallback_max_mw: u32) {
+        if self.max_mw == 0 {
+            let init_max = if i64::from(live_budget_mw) >= Self::FLOOR_MW {
+                live_budget_mw
+            } else if i64::from(fallback_max_mw) >= Self::FLOOR_MW { fallback_max_mw } else { 0 };
+            if init_max != 0 {
+                self.max_mw = init_max;
+                self.budget_mw = init_max;
+            }
+        } else if live_budget_mw != self.budget_mw { self.unpublished = true; }
+    }
+
+    /// The budget to publish for `desired_mw` under CLPC's cap (0: none), if it has to change.
+    fn set_budget(&mut self, desired_mw: i64, cap_mw: u32) -> Option<u32> {
+        let maximum = i64::from(self.max_mw);
         let cap = if cap_mw != 0 { i64::from(cap_mw).max(Self::STEP_MW) } else { maximum };
-        let capped = desired.min(cap);
+        let capped = desired_mw.min(cap);
         let target_mw = if capped >= maximum {
             maximum as u32
         } else { (capped - capped % Self::STEP_MW) as u32 };
-        let pub_budget = (target_mw != self.budget_mw || self.unpublished).then(|| {
+        (target_mw != self.budget_mw || self.unpublished).then(|| {
             self.budget_mw = target_mw;
             self.unpublished = false;
             target_mw
-        });
-        (pub_budget, fan_req)
+        })
     }
 }
 
@@ -9747,7 +9758,8 @@ impl Firmware {
             return;
         }
         let now_ns = crate::fence::now_ns();
-        if self.m5_thermal_active.swap(false, Ordering::AcqRel) {
+        // A long job must not look idle only because nothing was submitted since.
+        if self.m5_thermal_active.swap(false, Ordering::AcqRel) || self.any_work_in_flight() {
             self.m5_thermal_last_activity_ns.store(now_ns, Ordering::Relaxed);
         }
         let last = self.m5_thermal_last_activity_ns.load(Ordering::Relaxed);
@@ -9780,8 +9792,8 @@ impl Firmware {
         let clpc = self.clpc_ctx.lock().clone();
         let (cap_mw, profile) = if let Some(ref clpc) = clpc {
             shim::clpc_set_power_mw(clpc.raw(), if idle { 0 } else { power_mw });
-            let cap = if target_mc.is_some() { shim::clpc_power_cap(clpc.raw()) } else { 0 };
-            (cap, M5PowerProfile::from_raw(shim::clpc_profile(clpc.raw())))
+            let profile = M5PowerProfile::from_raw(shim::clpc_profile(clpc.raw()));
+            (shim::clpc_power_cap(clpc.raw()), profile)
         } else {
             (0, M5PowerProfile::Balanced)
         };
