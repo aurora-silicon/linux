@@ -96,11 +96,49 @@ bool pte_range_none(pte_t *pte, int nr_pages);
 
 #ifdef CONFIG_MM_SUBPAGE
 /* Fork. */
-int copy_present_anon_subpages(struct vm_area_struct *dst_vma,
+int copy_present_subpage_batch(struct vm_area_struct *dst_vma,
 		struct vm_area_struct *src_vma, struct folio *folio,
-		pte_t *dst_pte, pte_t *src_pte, pte_t *ptentp,
-		unsigned long addr, int max_nr, int *rss,
-		struct mm_subpage **prealloc);
+		pte_t *src_pte, pte_t *ptentp, unsigned long addr, int max_nr,
+		int *rss);
+int copy_present_anon_subpage_slow(struct vm_area_struct *dst_vma,
+		pte_t *dst_pte, pte_t ptent, unsigned long addr, int *rss,
+		struct mm_subpage *slot, struct mm_subpage **prealloc, int err);
+
+/*
+ * Share the anonymous slot mapped by *@ptentp, and any batchable neighbours,
+ * with the child. Keep the common unpinned single-PTE path inline in
+ * copy_present_ptes() so 4K fork avoids a cross-TU call per PTE; only large-
+ * folio batching and error/pinned-copy handling go out of line.
+ */
+static __always_inline int copy_present_anon_subpages(
+		struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+		struct folio *folio, pte_t *dst_pte, pte_t *src_pte,
+		pte_t *ptentp, unsigned long addr, int max_nr, int *rss,
+		struct mm_subpage **prealloc)
+{
+	struct mm_subpage *slot;
+	int err;
+
+	if (unlikely(!*prealloc && folio_test_large(folio) && max_nr > 1)) {
+		int nr = copy_present_subpage_batch(dst_vma, src_vma, folio,
+						    src_pte, ptentp, addr,
+						    max_nr, rss);
+		if (nr > 0)
+			return nr;
+	}
+	slot = mm_subpage_get_from_phys(pte_phys_mm(src_vma->vm_mm, *ptentp));
+	if (WARN_ON_ONCE(!slot))
+		return -EINVAL;
+	err = mm_subpage_dup_anon_rmap(slot, dst_vma, src_vma, addr);
+	if (unlikely(err))
+		return copy_present_anon_subpage_slow(dst_vma, dst_pte, *ptentp,
+						      addr, rss, slot, prealloc,
+						      err);
+	/* The lookup reference becomes the child's PTE reference. */
+	rss[MM_ANONPAGES]++;
+	return 1;
+}
+
 struct mm_subpage *fork_subpage_prealloc(struct vm_area_struct *dst_vma,
 		struct mm_struct *src_mm, unsigned long addr);
 

@@ -91,7 +91,7 @@ static int copy_pinned_subpage(struct vm_area_struct *dst_vma, pte_t *dst_pte,
 
 #define SUBPAGE_PTE_BATCH_MAX 16
 
-static int copy_present_subpage_batch(struct vm_area_struct *dst_vma,
+int copy_present_subpage_batch(struct vm_area_struct *dst_vma,
 		struct vm_area_struct *src_vma, struct folio *folio,
 		pte_t *src_pte, pte_t *ptentp, unsigned long addr, int max_nr,
 		int *rss)
@@ -144,44 +144,18 @@ static int copy_present_subpage_batch(struct vm_area_struct *dst_vma,
 }
 
 /*
- * Share the anonymous slot mapped by *@ptentp, and any batchable neighbours,
- * with the child. Returns the number of PTEs the caller must still publish
- * with __copy_present_ptes(), using the possibly updated *@ptentp. Returns 0
- * if a pinned slot was copied and its child PTE is already in place. Returns
- * -EAGAIN if @prealloc must be filled first, or another negative error.
+ * Out-of-line slow path for copy_present_anon_subpages(): handles pinned-slot
+ * copy (-EBUSY) and drops the lookup reference on any rmap error.
  */
-int copy_present_anon_subpages(struct vm_area_struct *dst_vma,
-		struct vm_area_struct *src_vma, struct folio *folio,
-		pte_t *dst_pte, pte_t *src_pte, pte_t *ptentp,
-		unsigned long addr, int max_nr, int *rss,
-		struct mm_subpage **prealloc)
+int copy_present_anon_subpage_slow(struct vm_area_struct *dst_vma,
+		pte_t *dst_pte, pte_t ptent, unsigned long addr, int *rss,
+		struct mm_subpage *slot, struct mm_subpage **prealloc, int err)
 {
-	struct mm_subpage *slot;
-	int err, nr;
-
-	if (unlikely(!*prealloc && folio_test_large(folio) && max_nr > 1)) {
-		nr = copy_present_subpage_batch(dst_vma, src_vma, folio, src_pte,
-						ptentp, addr, max_nr, rss);
-		if (nr > 0)
-			return nr;
-	}
-	slot = mm_subpage_get_from_phys(pte_phys_mm(src_vma->vm_mm, *ptentp));
-	if (WARN_ON_ONCE(!slot))
-		return -EINVAL;
-	err = mm_subpage_dup_anon_rmap(slot, dst_vma, src_vma, addr);
-	if (err == -EBUSY) {
-		err = copy_pinned_subpage(dst_vma, dst_pte, *ptentp, addr, rss,
+	if (err == -EBUSY)
+		err = copy_pinned_subpage(dst_vma, dst_pte, ptent, addr, rss,
 					  slot, prealloc);
-		mm_subpage_put(slot);
-		return err;
-	}
-	if (err) {
-		mm_subpage_put(slot);
-		return err;
-	}
-	/* The lookup reference becomes the child's PTE reference. */
-	rss[MM_ANONPAGES]++;
-	return 1;
+	mm_subpage_put(slot);
+	return err;
 }
 
 /* Skipping a busy owner must not trigger an avoidable global or memcg OOM. */
