@@ -572,6 +572,7 @@ struct bcm4377_hw {
 	unsigned long recover_resume_timeout : 1;
 	unsigned long broken_codecs_v2_layout : 1;
 	unsigned long supports_periph_sleep : 1;
+	unsigned long wideband_speech : 1;
 
 	int (*send_calibration)(struct bcm4377_data *bcm4377);
 	int (*send_ptb)(struct bcm4377_data *bcm4377,
@@ -3823,6 +3824,8 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LE_CODED);
 	if (bcm4377->hw->broken_le_ext_adv_report_phy)
 		hci_set_quirk(hdev, HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY);
+	if (bcm4377->hw->wideband_speech)
+		hci_set_quirk(hdev, HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED);
 	/* System sleep suspends and resumes HCI from bcm4377_suspend()/resume(). */
 	hci_set_quirk(hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
 
@@ -4552,6 +4555,7 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.broken_le_ext_adv_report_phy = true,
 		.broken_codecs_v2_layout = true,
 		.supports_periph_sleep = true,
+		.wideband_speech = true,
 		.send_calibration = bcm4388_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},
