@@ -255,6 +255,12 @@
 &smc {
 	apple,notifications;
 
+	/* The SMC PMU's event names (J804 ADT, smc-pmu event_name-bitN) */
+	apple,wake-reasons = <0 8 9 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "charger", "ipd",
+				  "wifibt", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+
 	/* Power off (MBSE = off1) and restart (MBSE = phra). */
 	smc_reboot: reboot {
 		compatible = "apple,smc-reboot";
@@ -572,20 +578,24 @@
 	status = "okay";
 };
 
-/* The headphone jack. */
-#include "t8152-jack.dtsi"
+/* The headphone jack codec. */
+&i2c1 {
+	power-domains = <&ps_i2c1>;
+	resets = <&ps_i2c1>;
+	status = "okay";
 
-&sound_jack {
-	compatible = "apple,j804-macaudio-jack", "apple,macaudio";
-	model = "MacBook Pro J804 Jack";
-};
-
-/*
- * The microphone array is not described yet. Once it is, it only records
- * with the built-in panel's indicator on, as on the other laptops.
- */
-&aop_audio {
-	apple,hpai-indicator = <&dcp>;
+	/*
+	 * Disabled until a sound card can use it: the AOP's services, which
+	 * carry its audio, do not answer on this board yet.
+	 */
+	jack_codec: codec@4b {
+		compatible = "cirrus,cs42l84";
+		reg = <0x4b>;
+		reset-gpios = <&pinctrl_ap 204 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 203 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		status = "disabled";
+	};
 };
 
 /* The speaker amplifiers, described with the audio support. */
@@ -890,6 +900,8 @@
 		compatible = "apple,t8152-dwc3";
 		reg = <0x4 0x02430000 0x0 0xcd00>;
 		interrupts = <AIC_IRQ 1621 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "host";
 		phys = <&atc0_phy PHY_TYPE_USB3>;
 		phy-names = "usb3-phy";
@@ -911,6 +923,8 @@
 		compatible = "apple,t8152-dwc3";
 		reg = <0x4 0x0a430000 0x0 0xcd00>;
 		interrupts = <AIC_IRQ 1692 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "host";
 		phys = <&atc1_phy PHY_TYPE_USB3>;
 		phy-names = "usb3-phy";
@@ -932,6 +946,8 @@
 		compatible = "apple,t8152-dwc3";
 		reg = <0x4 0x12430000 0x0 0xcd00>;
 		interrupts = <AIC_IRQ 1834 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "host";
 		phys = <&atc3_phy PHY_TYPE_USB3>;
 		phy-names = "usb3-phy";

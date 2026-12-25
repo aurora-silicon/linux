@@ -849,6 +849,33 @@ static void dcp_ext_idle_s2r_disp_dart_gate(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
 }
 
+static void dcp_ext_idle_hdmi_busy_guards(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	struct gpio_desc *sentinel = (struct gpio_desc *)0x1000UL;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+
+	/* No fixed HDMI HPD line: guard never blocks Type-C pipes. */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_ext_idle_busy(dcp));
+
+	/* Fixed HDMI without an active HPD IRQ must never idle off. */
+	dcp->hdmi_hpd = sentinel;
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_ext_idle_busy(dcp));
+
+	/* Active mode or connected fixed connector also blocks idle. */
+	dcp->hdmi_hpd_irq = 42;
+	dcp->mode_state.valid = true;
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_ext_idle_busy(dcp));
+
+	dcp->mode_state.valid = false;
+	dcp->fixed_connector = con;
+	con->connected = true;
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_ext_idle_busy(dcp));
+}
+
 static void dcp_ext_idle_audio_domains(struct kunit *test)
 {
 	struct device_node *root __free(device_node) = NULL;
@@ -1713,6 +1740,9 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		/* T6050: XRGB offered, property sent on 27.2. */
 		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.2.0", false, true, 0x4f },
 		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.0.0", false, true, 0 },
+		/* T8152: as T6050. */
+		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.2.0", false, true, 0x4f },
+		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.0.0", false, true, 0 },
 		/* Other 27.2 panels: untouched. */
 		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.2.0", false, false, 0 },
 		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0 },
@@ -2211,6 +2241,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_fixed_phy_disabled_probe),
 	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
+	KUNIT_CASE(dcp_ext_idle_hdmi_busy_guards),
 	KUNIT_CASE(dcp_ext_idle_audio_domains),
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
 	KUNIT_CASE(dcp_v27_ext_wake_transport_errors),

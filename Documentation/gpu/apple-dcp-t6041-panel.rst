@@ -5,7 +5,8 @@ T6041 internal panel
 
 Desktop 26.6 firmware uses its own IOMFB instance. Panel brightness is in
 integer nits from zero to the panel ceiling, with the same 250 ms fade used
-by the H17P panel. The backlight interface reports the requested target and
+by the H17P panel (see :doc:`apple-dcp-backlight`).
+The backlight interface reports the requested target and
 ``actual_brightness`` follows accepted, completed presents. A registration
 default does not change the brightness inherited from the boot loader.
 Until a loader hint or a completed user request supplies a known level,
