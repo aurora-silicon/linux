@@ -2611,6 +2611,52 @@ static void v27_surface_formats_test(struct kunit *test)
 	}
 }
 
+static void v27_fp16_headroom_test(struct kunit *test)
+{
+	static const u32 ramp[] = { 1066, 2035, 4000, 11594, 16000, 2395 };
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+	struct dcp_swap_submit_req_h17p *src;
+	struct dcp_swap_submit_req_v27 *wire;
+	unsigned int i;
+
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	wire = kunit_kzalloc(test, sizeof(*wire), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, wire);
+	v27_surface_fixture(dcp, src);
+	src->surf[0].base.format = DCP_FORMAT_AhGR;
+	dcp->edr_sdr = 43 * DCP_BL_NIT;
+	for (i = 0; i < ARRAY_SIZE(ramp); i++) {
+		dcp->edr_hm = ramp[i];
+		iomfb_serialize_present_v27(wire, src);
+		KUNIT_ASSERT_TRUE(test, iomfb_v27_scale_pq(dcp, wire));
+		apple_panel_publish_headroom(dcp, true);
+		KUNIT_EXPECT_EQ(test, dcp->fp16_hm, (u32)wire->surf[0].base.unk_num);
+		KUNIT_EXPECT_EQ(test, dcp->fp16_hm, ramp[i]);
+		apple_panel_publish_headroom(dcp, false);
+		KUNIT_EXPECT_EQ(test, dcp->fp16_hm, ramp[i]);
+	}
+	iomfb_serialize_present_v27(wire, src);
+	dcp->edr_bl_off = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_scale_pq(dcp, wire));
+	dcp->edr_bl_off = false;
+	dcp->edr_restart = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_scale_pq(dcp, wire));
+	apple_panel_publish_headroom(dcp, false);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_hm, 1000U);
+	dcp->edr_restart = false;
+	apple_panel_publish_headroom(dcp, true);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_hm, 2395U);
+	dcp->output_edr = false;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_scale_pq(dcp, wire));
+	apple_panel_publish_headroom(dcp, false);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_hm, 1000U);
+	dcp->output_edr = true;
+	dcp->external = true;
+	apple_panel_publish_headroom(dcp, true);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_hm, 1000U);
+}
+
 static void v27_linear_fp16_scope_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = v27_edr_test_dcp(test);
@@ -4025,6 +4071,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_edr_reference_test),
 	KUNIT_CASE(v27_surface_sweep_test),
 	KUNIT_CASE(v27_surface_formats_test),
+	KUNIT_CASE(v27_fp16_headroom_test),
 	KUNIT_CASE(v27_linear_fp16_scope_test),
 	KUNIT_CASE(v27_panel_curve_clear_active_test),
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),

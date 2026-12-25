@@ -682,12 +682,14 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 		dcp_external_stamp_submit(dcp, &dcp->present_v27.swap);
 		if (dcp_has_panel(dcp) && iomfb_present_has_surface_h17p(request)) {
 			struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+			bool scaled;
 
 			/* A partial update keeps the standing frame's headroom. */
 			if (dcp->edr_present_sdr)
 				dcp_edr_prepare_v27(dcp, &wire->swap, brightness_update,
 						    dcp->edr_present_sdr);
-			iomfb_v27_scale_pq(dcp, wire);
+			scaled = iomfb_v27_scale_pq(dcp, wire);
+			apple_panel_publish_headroom(dcp, scaled);
 		}
 		dcp_flip_clock_start(dcp, request->swap.swap_id);
 		data = &dcp->present_v27;

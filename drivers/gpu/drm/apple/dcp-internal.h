@@ -1512,6 +1512,9 @@ struct apple_dcp {
 	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()), once
 	 * the firmware reports the backlight on again (edr_bl_off cleared).
 	 */
+	/* Last requested surface ratio and registered notification target. */
+	u32 fp16_hm;
+	struct device *fp16_kdev;
 	u32 edr_hm;
 	u32 edr_sdr;
 	bool edr_restart;
