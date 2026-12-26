@@ -386,11 +386,6 @@
 	apple,rtkit-keep-running;
 };
 
-/* No NVRAM write entry exists for this board yet: keep it read-only. */
-&nvram_qspi {
-	read-only;
-};
-
 &ane_dart0 {
 	status = "okay";
 };
