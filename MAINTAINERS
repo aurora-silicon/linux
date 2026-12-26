@@ -2895,6 +2895,7 @@ F:	Documentation/devicetree/bindings/usb/apple,sn201202x.yaml
 F:	Documentation/devicetree/bindings/watchdog/apple,wdt.yaml
 F:	Documentation/hwmon/apple-aon-ptd-hwmon.rst
 F:	Documentation/hwmon/macsmc-hwmon.rst
+F:	Documentation/leds/leds-macsmc.rst
 F:	Documentation/power/apple-s2idle.rst
 F:	arch/arm64/boot/dts/apple/
 F:	drivers/bluetooth/hci_bcm4377.c
@@ -2934,6 +2935,7 @@ F:	drivers/iommu/apple_dart_clients_test.dtso
 F:	drivers/iommu/apple_dart_crash_display_test.dtso
 F:	drivers/iommu/io-pgtable-dart.c
 F:	drivers/irqchip/irq-apple-aic.c
+F:	drivers/leds/leds-macsmc*
 F:	drivers/memory/apple/
 F:	drivers/mfd/macsmc*.c
 F:	drivers/nfc/.kunitconfig
