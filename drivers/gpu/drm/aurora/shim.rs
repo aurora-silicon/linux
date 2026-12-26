@@ -8,6 +8,14 @@ use kernel::error::{from_err_ptr, to_result, Result};
 use kernel::mm::{Mm, RssCounter};
 use kernel::prelude::*;
 
+mod clpc;
+pub(crate) use clpc::{
+    clpc_clear_busy, clpc_poke_effort, clpc_power_cap, clpc_power_cap_level, clpc_profile,
+    clpc_quiesce, clpc_set_busy, clpc_set_effort, clpc_set_power_mw, fans_request, feed_qos_alloc,
+    feed_qos_apply, feed_qos_begin_stop, feed_qos_destroy, zone_passive, zone_temp, ClpcCtx,
+    ClpcGuard, FeedQosCtx,
+};
+
 macro_rules! opaque_types {
     ($($name:ident),* $(,)?) => {
         $(#[repr(C)] pub(crate) struct $name { _opaque: [u8; 0] })*
@@ -94,7 +102,7 @@ macro_rules! shim_nonnull {
 }
 
 opaque_types!(
-    PmCtx, AppleMbox, ClpcCtx, CoolingCtx, FeedQosCtx, FwMemHandle,
+    PmCtx, AppleMbox, CoolingCtx, FwMemHandle,
     RtWorkerCtx, WorkCtx, DelayedWorkCtx, HrtimerCtx, GemVmapCookie,
 );
 
@@ -317,17 +325,6 @@ extern "C" {
         freq_mhz: *mut u32, aux_freq_mhz: *mut u32, volt_mv: *mut u32, sram_mv: *mut u32,
         max_count: usize,
     ) -> c_int;
-    fn aurora_shim_clpc_get(dev: *mut bindings::device, out: *mut *mut ClpcCtx) -> c_int;
-    fn aurora_shim_clpc_has_gpu(ctx: *const ClpcCtx) -> bool;
-    fn aurora_shim_clpc_power_cap_level(ctx: *const ClpcCtx, max_level: *mut u32) -> u32;
-    fn aurora_shim_clpc_power_cap(ctx: *mut ClpcCtx) -> u32;
-    fn aurora_shim_clpc_profile(ctx: *const ClpcCtx) -> u32;
-    fn aurora_shim_zone_temp(name: *const c_char, temp: *mut c_int) -> c_int;
-    fn aurora_shim_zone_passive(name: *const c_char, temp: *mut c_int) -> c_int;
-    fn aurora_shim_fans_request(
-        dev: *mut bindings::device, permille: c_uint, min_step_rpm: c_uint,
-    ) -> c_int;
-    fn aurora_shim_clpc_put(ctx: *mut ClpcCtx);
     fn aurora_cooling_register(dev: *mut bindings::device, out: *mut *mut CoolingCtx) -> c_int;
     fn aurora_cooling_bind_cdev(cooling: *mut CoolingCtx, dev: *mut bindings::device) -> c_int;
     fn aurora_cooling_unregister(cooling: *mut CoolingCtx);
@@ -435,10 +432,6 @@ shim_pass!(
     fn timer_freq => aurora_shim_timer_freq() -> u64;
     fn timer_counter => aurora_shim_timer_counter() -> u64;
     fn coarse_now_ns => aurora_shim_coarse_now_ns() -> u64;
-    fn feed_qos_alloc => aurora_shim_feed_qos_alloc(floor_pct: u32) -> *mut FeedQosCtx;
-    fn feed_qos_apply => aurora_shim_feed_qos_apply(ctx: *mut FeedQosCtx, enabled: bool) -> bool;
-    fn feed_qos_begin_stop => aurora_shim_feed_qos_begin_stop(ctx: *mut FeedQosCtx);
-    fn feed_qos_destroy => aurora_shim_feed_qos_destroy(ctx: *mut FeedQosCtx);
     fn gem_set_ro_mmap => aurora_shim_gem_set_ro_mmap(obj: *mut bindings::drm_gem_object);
     fn vma_revoke => aurora_shim_vma_revoke(
         obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file,
@@ -460,9 +453,6 @@ shim_pass!(
     fn pm_resume_via_firmware => aurora_shim_pm_resume_via_firmware() -> bool;
     fn pm_dark_wake => aurora_shim_pm_dark_wake() -> bool;
     fn sleep_resume_count => aurora_shim_sleep_resume_count() -> u64;
-    fn clpc_quiesce => aurora_shim_clpc_quiesce(ctx: *mut ClpcCtx);
-    fn clpc_set_busy => aurora_shim_clpc_set_busy(ctx: *mut ClpcCtx, permille: u32);
-    fn clpc_clear_busy => aurora_shim_clpc_clear_busy(ctx: *mut ClpcCtx);
     fn stage_a_sysfs_unregister => aurora_shim_stage_a_sysfs_unregister(
         dev: *mut bindings::device,
     );
@@ -574,9 +564,6 @@ shim_result!(
 );
 shim_nonnull!(
     fn mem_unmap => aurora_shim_mem_unmap(cpu: *mut u8, is_wb: bool);
-    fn clpc_set_effort => aurora_shim_clpc_set_effort(
-        ctx: *mut ClpcCtx, effort_ptr: *mut u8, demand_effort: bool,
-    );
     fn fw_free => aurora_shim_fw_free(handle: *mut FwMemHandle);
     fn rt_worker_destroy => aurora_shim_rt_worker_destroy(rt_worker: *mut RtWorkerCtx);
     fn work_disable => aurora_shim_work_disable(work_ctx: *mut WorkCtx);
@@ -586,10 +573,6 @@ shim_nonnull!(
     fn hrtimer_cancel => aurora_shim_hrtimer_cancel(timer_ctx: *mut HrtimerCtx);
     fn hrtimer_disable => aurora_shim_hrtimer_disable(timer_ctx: *mut HrtimerCtx);
     fn hrtimer_destroy => aurora_shim_hrtimer_destroy(timer_ctx: *mut HrtimerCtx);
-    fn clpc_poke_effort => aurora_shim_clpc_poke_effort(
-        ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
-    );
-    fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
 shim_nonnull!(
     fn work_queue => aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
@@ -606,7 +589,7 @@ shim_nonnull!(
 );
 unsafe_send_sync!(
     PmGuard, ReservedRegion, IoRegion, PinnedPages, ProgressTimeline,
-    Backlog, Progress, MemCgroup, ClpcGuard, CoolingGuard, UserptrPin,
+    Backlog, Progress, MemCgroup, CoolingGuard, UserptrPin,
 );
 
 pub(crate) fn psd_set(dev: *mut bindings::device, name: &CStr, target: u32) -> Result {
@@ -1873,64 +1856,6 @@ pub(crate) fn adt_read_gpu_opps(
     }
 }
 
-pub(crate) struct ClpcGuard(*mut ClpcCtx);
-
-impl ClpcGuard {
-    pub(crate) fn get(dev: *mut bindings::device) -> Result<Self> {
-        let mut ctx = core::ptr::null_mut();
-        // SAFETY: `dev` is a valid platform device pointer during probe.
-        to_result(unsafe { aurora_shim_clpc_get(dev, &mut ctx) })?;
-        Ok(Self(ctx))
-    }
-
-    #[inline]
-    pub(crate) fn raw(&self) -> *mut ClpcCtx {
-        self.0
-    }
-
-    #[inline]
-    pub(crate) fn is_present(&self) -> bool {
-        // SAFETY: `self.0` is null or a live `ClpcCtx` owned by `self`.
-        unsafe { aurora_shim_clpc_has_gpu(self.0) }
-    }
-}
-
-impl Drop for ClpcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was returned by `aurora_shim_clpc_get`.
-            unsafe { aurora_shim_clpc_put(self.0) };
-            self.0 = core::ptr::null_mut();
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn clpc_power_cap(ctx: *mut ClpcCtx) -> u32 {
-    if ctx.is_null() {
-        return 0;
-    }
-    // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
-    unsafe { aurora_shim_clpc_power_cap(ctx) }
-}
-
-#[inline]
-pub(crate) fn clpc_profile(ctx: *const ClpcCtx) -> u32 {
-    if ctx.is_null() {
-        return 0;
-    }
-    // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
-    unsafe { aurora_shim_clpc_profile(ctx) }
-}
-
-#[inline]
-pub(crate) fn clpc_power_cap_level(ctx: *const ClpcCtx) -> (u32, u32) {
-    let mut max_level = 0u32;
-    // SAFETY: `ctx` is null or a live `ClpcCtx`; `aurora_shim_clpc_power_cap_level` is lockless.
-    let level = unsafe { aurora_shim_clpc_power_cap_level(ctx, &mut max_level) };
-    (level, max_level)
-}
-
 pub(crate) struct CoolingSample {
     pub(crate) err: i32,
     pub(crate) temperature: i64,
@@ -2021,25 +1946,6 @@ pub(crate) fn cooling_sample(ctx: *mut CoolingCtx, now: u64, idle: bool) -> Cool
         err, temperature, governor, power, backstop, zone_seq,
         release_mc, hot_mc, critical_mc, limits_valid, zone_reconfirm,
     }
-}
-
-pub(crate) fn zone_temp(name: &CStr) -> Option<i32> {
-    let mut temp: c_int = 0;
-    // SAFETY: `name` is NUL-terminated and `temp` is a valid destination.
-    let ret = unsafe { aurora_shim_zone_temp(name.as_char_ptr(), &mut temp) };
-    (ret == 0 && (0..=125_000).contains(&temp)).then_some(temp)
-}
-
-pub(crate) fn zone_passive(name: &CStr) -> Option<i32> {
-    let mut temp: c_int = 0;
-    // SAFETY: `name` is NUL-terminated and `temp` is a valid destination.
-    let ret = unsafe { aurora_shim_zone_passive(name.as_char_ptr(), &mut temp) };
-    (ret == 0 && (1..=125_000).contains(&temp)).then_some(temp)
-}
-
-pub(crate) fn fans_request(dev: *mut bindings::device, permille: u32, min_step_rpm: u32) -> i32 {
-    // SAFETY: `dev` is NULL (shim locks `macsmc-hwmon` internally) or a locked bound hwmon device.
-    unsafe { aurora_shim_fans_request(dev, permille, min_step_rpm) }
 }
 
 pub(crate) fn rtkit_set_rx_util_min(rtk: *mut bindings::apple_rtkit, util_min: i32) -> i32 {
