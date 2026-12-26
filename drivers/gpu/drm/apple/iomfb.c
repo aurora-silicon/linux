@@ -583,6 +583,8 @@ static void iomfb_discard_pending(struct apple_dcp *dcp)
 	}
 }
 
+static bool panel_trc_recover(struct apple_dcp *dcp);
+
 static void iomfb_queue_advance(struct apple_dcp *dcp)
 {
 	struct iomfb_transaction *transaction = dcp->iomfb.active;
@@ -599,6 +601,9 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		return;
 
 	if (transaction) {
+		/* Finish a failed colour handoff after ACK, before releasing its owner. */
+		if (dcp->panel_trc && panel_trc_recover(dcp))
+			return;
 		dcp->iomfb.active = NULL;
 		cancel_delayed_work(&dcp->iomfb.timeout);
 		if (transaction->brightness_only)

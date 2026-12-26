@@ -87,6 +87,7 @@ struct dcp_panel_trc {
 	bool edr_pending;
 	bool sent_primary;
 	bool wait_primary;
+	bool restore_pending;
 };
 
 static const u32 *panel_input_matrix(u32 space)
@@ -249,9 +250,52 @@ static void panel_trc_retire(struct apple_dcp *dcp, bool shown)
 		}
 	} else if (t->wait_primary) {
 		t->rearm = true;
+		/* Local send errors already own a repair and an open reservation. */
+		if (!shown && t->sent_primary && !t->reserved && !t->failure)
+			t->restore_pending = true;
 	}
 	t->edr_pending = false;
 	t->sent_primary = false;
+}
+
+/*
+ * A119 may survive the failure of its swap. Reconcile the owned slots
+ * once, against the last primary displayed in this epoch. A local error
+ * still owns its reservation. After A458, panel_trc_apply() must reserve
+ * a new ID for any writes. Neither path submits the failed pixels.
+ */
+static bool panel_trc_restore(struct apple_dcp *dcp, int failure)
+{
+	struct dcp_panel_trc *t = dcp->panel_trc;
+
+	if (!t->managed || !t->shown_space || t->shown_epoch != t->epoch ||
+	    !dcp_panel_trc_can_submit(dcp))
+		return false;
+
+	t->failure = failure;
+	t->failed_space = t->target;
+	t->target = t->shown_space;
+	t->slot = 0;
+	t->verify = 0;
+	t->rearm = false;
+	panel_trc_read(dcp, false);
+	return true;
+}
+
+/* The completion callback and the command channel must both be idle. */
+static bool panel_trc_recover(struct apple_dcp *dcp)
+{
+	struct dcp_panel_trc *t = dcp->panel_trc;
+
+	if (!t->restore_pending)
+		return false;
+	t->restore_pending = false;
+	if (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused ||
+	    READ_ONCE(dcp->sleep_v27_closed))
+		return false;
+
+	/* A synchronous send failure leaves no command for the queue to await. */
+	return panel_trc_restore(dcp, -ECANCELED) && !iomfb_channels_idle(dcp);
 }
 
 static void panel_trc_finish(struct apple_dcp *dcp, int ret)
@@ -274,30 +318,24 @@ static void panel_trc_finish(struct apple_dcp *dcp, int ret)
 		return;
 	}
 
-	/*
-	 * A colour block can take effect even if its reply was lost.
-	 * Reconcile the three owned slots once against the last displayed
-	 * primary. Never infer the old space from a rejected frame. The
-	 * recovery uses the still-open swap and cannot submit its pixels.
-	 */
 	if (!t->failure) {
+		if (id && (ret == -EIO || ret == -EREMOTEIO || ret == -ETIMEDOUT ||
+			   ret == -EAGAIN) && panel_trc_restore(dcp, ret))
+			return;
 		t->failure = ret;
 		t->failed_space = t->target;
-		if (id && t->managed && t->shown_space && t->shown_epoch == t->epoch &&
-		    (ret == -EIO || ret == -EREMOTEIO || ret == -ETIMEDOUT ||
-		     ret == -EAGAIN)) {
-			t->target = t->shown_space;
-			t->slot = 0;
-			t->verify = 0;
-			t->rearm = false;
-			panel_trc_read(dcp, false);
-			return;
-		}
+	} else if (!ret) {
+		/* The retained pixels match again. A fresh primary must still rearm. */
+		t->wait_primary = false;
+		t->recheck = false;
+		t->rearm = true;
+		panel_trc_cancel(dcp);
+		return;
 	}
 
 	t->target = t->failed_space;
 	/* A cancelled program must be armed again, even on a cache hit. */
-	if (id && t->managed)
+	if (t->managed && (id || t->wait_primary))
 		t->rearm = true;
 	t->recheck = true;
 	t->checked = 0;

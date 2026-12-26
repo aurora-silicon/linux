@@ -3492,6 +3492,10 @@ static void v27_trc_wire_accept_test(struct kunit *test)
 	}
 	w->drop = true;
 	v27_trc_present(test, w, true, 0);
+	/* Rollback has its own ID. The submitted ID can no longer be cancelled. */
+	KUNIT_EXPECT_EQ(test, w->submitted, 0x80000005U);
+	KUNIT_EXPECT_EQ(test, w->cancelled, 0x80000006U);
+	KUNIT_EXPECT_EQ(test, w->last_write, w->cancelled);
 	KUNIT_EXPECT_EQ(test, w->first_verify, 2U);
 	w->drop = false;
 	v27_trc_present(test, w, true, 0);
@@ -3499,9 +3503,9 @@ static void v27_trc_wire_accept_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->completed, w->last_write);
 	v27_trc_present(test, w, true, 0);
 	KUNIT_EXPECT_EQ(test, w->writes, 0U);
-	KUNIT_EXPECT_EQ(test, w->completed, 0x80000007U);
-	KUNIT_EXPECT_EQ(test, w->starts, 7U);
-	KUNIT_EXPECT_EQ(test, w->cancels, 0U);
+	KUNIT_EXPECT_EQ(test, w->completed, 0x80000008U);
+	KUNIT_EXPECT_EQ(test, w->starts, 8U);
+	KUNIT_EXPECT_EQ(test, w->cancels, 1U);
 }
 
 static void v27_trc_local_abort_test(struct kunit *test)
@@ -3530,6 +3534,33 @@ static void v27_trc_local_abort_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->submitted, 0x80000002U);
 	KUNIT_EXPECT_EQ(test, w->first_verify, 3U);
 	KUNIT_EXPECT_EQ(test, w->cancels, 1U);
+}
+
+static void v27_trc_dropped_handoff_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	u8 matrix[2][64], curve[sizeof(w->slot)];
+
+	w->tx.brightness_only = true;
+	w->submit_wire = true;
+	for (int i = 0; i < 2; i++) {
+		bool pq = !i;
+
+		w->accept_wire = true;
+		w->drop = false;
+		v27_trc_present(test, w, pq, 0);
+		memcpy(matrix, w->matrix, sizeof(matrix));
+		memcpy(curve, w->slot, sizeof(curve));
+
+		/* Rejection and accepted-but-dropped both leave the old pixels. */
+		w->accept_wire = i;
+		w->drop = i;
+		v27_trc_present(test, w, !pq, 0);
+		KUNIT_EXPECT_MEMEQ(test, w->matrix, matrix, sizeof(matrix));
+		KUNIT_EXPECT_MEMEQ(test, w->slot, curve, sizeof(curve));
+		KUNIT_EXPECT_EQ(test, w->reservation, 0U);
+		KUNIT_EXPECT_FALSE(test, w->dcp.present_state_h17p.pending);
+	}
 }
 
 static void v27_trc_first_timeout_test(struct kunit *test)
@@ -5451,6 +5482,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_trc_cancel_failed_test),
 	KUNIT_CASE(v27_trc_wire_reject_test),
 	KUNIT_CASE(v27_trc_wire_accept_test),
+	KUNIT_CASE(v27_trc_dropped_handoff_test),
 	KUNIT_CASE(v27_trc_local_abort_test),
 	KUNIT_CASE(v27_trc_first_timeout_test),
 	KUNIT_CASE(v27_trc_block_timeout_test),
