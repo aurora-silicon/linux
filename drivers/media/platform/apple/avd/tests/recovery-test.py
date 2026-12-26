@@ -25,7 +25,9 @@ PRELUDE = r'''
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
+#define AVD_POWER_CYCLE_REST 1000
 #define AVD_QUIRK_NO_RECOVERY_RESET (1U << 5)
+#define READ_ONCE(a) (a)
 #define msecs_to_jiffies(x) (x)
 #define jiffies_to_msecs(x) ((unsigned int)(x))
 #define time_before(a,b) ((long)((a)-(b))<0)
@@ -59,7 +61,7 @@ struct avd_dev {
  const struct avd_backend_ops *backend;
  const struct avd_variant *variant;
  struct {
-  bool dart_active,dma_parked,irq_enabled,hw_on;
+  bool dart_active,dma_parked,irq_enabled,hw_on,power_nb_registered,power_cycled;
   int irq,hw_lock,lock;unsigned int irq_gen;
   const struct queue *queue;
  } pm;
@@ -164,6 +166,36 @@ static void test_suspend_irq_gate(void)
 	assert(!irq_opens && !irq_closes && !d.pm.irq_gen && shutdowns == 1);
 }
 
+/* No reset: the first call parks, the one after a power-off restores DMA. */
+static void test_power_cycle(void)
+{
+	init();
+	d.variant = &no_recovery_reset;
+	d.pm.power_nb_registered = true;
+	d.pm.power_cycled = true; /* An off from before the timeout. */
+	avd_reset_queue(&d, -ETIMEDOUT);
+	assert(!d.faulted && d.rest_until == jiffies + AVD_POWER_CYCLE_REST);
+	assert(d.pm.dma_parked && attached == d.empty_domain && !d.pm.power_cycled);
+	assert(!resets && !boots && !detaches && d.storm_count == 1);
+
+	/* Still on: DMA stays blocked. */
+	assert(avd_pm_recover(&d) == -EAGAIN);
+	assert(!boots && !detaches && attaches == 1 && d.pm.dma_parked);
+
+	assert(!avd_pm_power_off(&d));
+	d.pm.power_cycled = true;
+	assert(!avd_pm_power_on(&d) && !boots && !resubmits && !d.pm.irq_enabled);
+	assert(!avd_pm_recover(&d));
+	assert(!resets && boots == 1 && detaches == 1 && attaches == 1);
+	assert(!d.pm.dma_parked && attached == d.domain);
+
+	/* The next timeout needs a power-off of its own. */
+	d.rest_until = 0;
+	avd_reset_queue(&d, -ETIMEDOUT);
+	assert(d.rest_until && !d.faulted && d.pm.dma_parked && boots == 1);
+	assert(d.storm_count == 2 && !resets);
+}
+
 int main(void) {
  test_suspend_irq_gate();
  init();assert(!avd_pm_recover(&d));assert(resets==1&&boots==1&&attaches==1&&detaches==1&&perf_suspends==1);
@@ -174,6 +206,7 @@ int main(void) {
  assert(avd_pm_recover(&d) == -EIO);
  assert(attaches == 1 && !resets && !boots && !detaches && perf_suspends == 1);
  assert(d.pm.dma_parked && !d.pm.irq_enabled && attached == d.empty_domain);
+ test_power_cycle();
  init();reset_error=-EIO;
  d.frames[0].state=AVD_FRAME_SUBMITTED;
  d.frames[1]=(struct avd_frame){.state=AVD_FRAME_DONE,.scheduler_held=true};

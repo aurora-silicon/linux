@@ -4,6 +4,7 @@
 
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -49,6 +50,13 @@ struct avd_pm {
 	bool dart_active;
 	/* Empty DART domain remains attached while resting or retired. */
 	bool dma_parked;
+	/*
+	 * With AVD_QUIRK_NO_RECOVERY_RESET, recovery waits for the decoder's
+	 * power domain to have been off since DMA was parked.
+	 */
+	struct notifier_block power_nb;
+	bool power_nb_registered;
+	bool power_cycled;
 	int irq;
 	bool irq_enabled;
 	/*
@@ -95,6 +103,7 @@ void avd_pm_perf_frame_start(struct avd_dev *avd, u32 width, u32 height,
 			     unsigned int inflight);
 void avd_pm_perf_idle(struct avd_dev *avd);
 void avd_pm_perf_suspend(struct avd_dev *avd);
+int avd_pm_watch_power(struct avd_dev *avd);
 void avd_pm_enable(struct avd_dev *avd);
 int avd_pm_map_piodma(struct avd_dev *avd);
 void avd_pm_prepare_piodma(struct avd_dev *avd);
@@ -105,7 +114,10 @@ void avd_pm_disable(struct avd_dev *avd);
 void avd_pm_unmap(struct avd_dev *avd, struct avd_deferred_unmap *unmap);
 int avd_pm_power_on(struct avd_dev *avd);
 int avd_pm_power_off(struct avd_dev *avd);
-/* Caller holds a PM reference and queue_mutex; leaves the host IRQ closed. */
+/*
+ * Caller holds a PM reference and queue_mutex; leaves the host IRQ closed.
+ * -EAGAIN: parked, call again once the decoder has runtime-suspended.
+ */
 int avd_pm_recover(struct avd_dev *avd);
 /* Stop firmware and leave DMA blocked; same caller/IRQ contract as recover. */
 int avd_pm_park(struct avd_dev *avd);
