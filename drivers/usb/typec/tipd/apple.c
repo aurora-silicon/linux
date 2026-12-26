@@ -1493,7 +1493,11 @@ static int cd321x_ack_events(struct tps6598x *tps)
 	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
 		cd321x->wake_apply = false;
 
-	return tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+	ret = tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+	/* The cable snapshot does not read the detector. */
+	if (!ret && (event & SN201202X_INT_LDCM_UPDATE) && tps->contaminant_ops)
+		tps->contaminant_ops->refresh(tps);
+	return ret;
 }
 
 /* Recover events that an interrupt could not read, acknowledge or apply. */
@@ -1851,19 +1855,21 @@ static void cd321x_complete(struct tps6598x *tps)
 		ktime_t start = ktime_get();
 		int ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
 
-		/* After a sleep or a refused one: never waited for in silence, and never longer */
-		if (!tipd_apple_sleep_ssps_rules(tps) && ret)
-			dev_warn(tps->dev,
-				 "didn't take system power state S0: %d; set up again by its next event\n",
-				 ret);
-		else if (!tipd_apple_sleep_ssps_rules(tps))
-			dev_dbg(tps->dev, "system power state S0\n");
-		else if (ret)
+		/* An intact interrupt mask below cannot rule out a port still in S3. */
+		if (!tipd_apple_sleep_ssps_rules(tps)) {
+			if (ret)
+				dev_warn_ratelimited(tps->dev,
+						     "S0 failed: %d, scheduling setup recovery\n",
+						     ret);
+			else
+				dev_dbg(tps->dev, "system power state S0\n");
+		} else if (ret) {
 			dev_warn(tps->dev, "didn't take system power state S0: %d after %lld ms; set up again by its next event\n",
 				 ret, ktime_ms_delta(ktime_get(), start));
-		else
+		} else {
 			dev_info(tps->dev, "system power state S0 in %lld ms\n",
 				 ktime_ms_delta(ktime_get(), start));
+		}
 		if (ret)
 			cd321x->pm.setup_pending = true;
 	}
@@ -1912,8 +1918,12 @@ static int cd321x_setup_read_state(void *ctx, u8 *state)
 static int cd321x_setup_read_mask(void *ctx, u64 *mask)
 {
 	struct cd321x *cd321x = ctx;
+	int ret;
 
-	return tps6598x_read64(&cd321x->tps, TPS_REG_INT_MASK1, mask);
+	ret = tps6598x_read64(&cd321x->tps, TPS_REG_INT_MASK1, mask);
+	if (!ret)
+		cd321x->setup_mask_changed = *mask != tipd_apple_irq_mask(&cd321x->tps);
+	return ret;
 }
 
 static int cd321x_setup_set_s0(void *ctx)
@@ -1942,29 +1952,48 @@ static const struct cd321x_setup_ops cd321x_setup_ops = {
 static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 {
 	struct tps6598x *tps = &cd321x->tps;
+	unsigned long now = jiffies;
 	int ret;
 
 	lockdep_assert_held(&tps->lock);
 	if (cd321x->pm.phase == CD321X_PM_REMOVED ||
 	    (!cd321x->pm.setup_pending && !(event & ~tipd_apple_irq_mask(tps))))
 		return 0;
+	/*
+	 * A timed-out command may still be running. A plug IRQ can enter
+	 * here directly and a router notification can advance resume_work.
+	 * Neither should spend a retry before the busy controller had its
+	 * debounce interval. A fresh setup always gets its first try now.
+	 */
+	if (cd321x->pm.setup_pending && cd321x->pm.setup_attempts_left &&
+	    cd321x->pm.setup_attempts_left < CD321X_RESUME_ATTEMPTS &&
+	    time_before(now, cd321x->setup_retry_at)) {
+		mod_delayed_work(system_freezable_wq, &cd321x->resume_work,
+				 cd321x->setup_retry_at - now);
+		return -EAGAIN;
+	}
+	cd321x->setup_mask_changed = false;
 	ret = cd321x_setup_run(&cd321x->pm, event, tipd_apple_irq_mask(tps),
 			       &cd321x_setup_ops, cd321x);
 	/*
-	 * A controller that had to be restored was reset, which also removed
-	 * its contaminant mitigation. An intact controller kept it.
+	 * A reset clears the interrupt mask and removes the contaminant
+	 * mitigation. With the mask intact, only S0 was recovered or a command
+	 * failed: the controller kept its mitigation and its liquid result.
 	 */
-	if (ret && tps->contaminant_ops)
+	if (ret && cd321x->setup_mask_changed && tps->contaminant_ops)
 		tps->contaminant_ops->invalidate(tps);
 	if (cd321x->pm.phase == CD321X_PM_PREPARED ||
 	    cd321x->pm.phase == CD321X_PM_INITIALIZING)
 		return 0;
 	if (ret < 0) {
-		if (cd321x->pm.setup_attempts_left)
-			mod_delayed_work(system_freezable_wq, &cd321x->resume_work,
-					 msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
-		else
+		if (cd321x->pm.setup_attempts_left) {
+			unsigned long retry = msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS);
+
+			cd321x->setup_retry_at = jiffies + (ret == -EBUSY ? retry : 0);
+			mod_delayed_work(system_freezable_wq, &cd321x->resume_work, retry);
+		} else {
 			dev_err(tps->dev, "controller setup recovery exhausted: %d\n", ret);
+		}
 		return ret;
 	}
 	if (ret && cd321x->reset_by_cut)
@@ -2284,11 +2313,12 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 		dev_err(tps->dev, "%s: failed to clear events\n", __func__);
 		goto err_lost;
 	}
-	if (cd321x_check_setup(container_of(tps, struct cd321x, tps), event) < 0)
-		goto err_unlock;
-	/* Read the new detector result before the cable state is applied. */
-	if (event & SN201202X_INT_LDCM_UPDATE && tps->contaminant_ops)
+	ret = cd321x_check_setup(cd321x, event);
+	/* Even a failed setup cannot replay the detector event just cleared. */
+	if ((event & SN201202X_INT_LDCM_UPDATE) && tps->contaminant_ops)
 		tps->contaminant_ops->refresh(tps);
+	if (ret < 0)
+		goto err_unlock;
 
 	if (!tps6598x_read_status(tps, &status))
 		goto err_lost;
