@@ -7,6 +7,7 @@
  *        tasks which are handled in sched/fair.c )
  */
 #include <linux/cpuidle.h>
+#include <linux/soc/apple/cpuidle.h>
 #include <linux/suspend.h>
 #include <linux/livepatch.h>
 #include "sched.h"
@@ -366,6 +367,7 @@ static void do_idle(void)
 	 * an IPI to fold the state for us.
 	 */
 	preempt_set_need_resched();
+	apple_cpuidle_idle_exit();
 	tick_nohz_idle_exit();
 	__current_clr_polling();
 

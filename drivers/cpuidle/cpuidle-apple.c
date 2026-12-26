@@ -8,11 +8,15 @@
 #include <linux/init.h>
 #include <linux/cpuidle.h>
 #include <linux/cpu_pm.h>
+#include <linux/irqflags.h>
+#include <linux/jump_label.h>
 #include <linux/mutex.h>
+#include <linux/percpu.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
 #include <linux/smp.h>
 #include <linux/soc/apple/cpuidle.h>
+#include <linux/tick.h>
 #include <asm/cpuidle.h>
 
 enum idle_state {
@@ -80,13 +84,15 @@ static __cpuidle int apple_enter_wfi_rcu(struct cpuidle_device *dev,
 
 /*
  * Cluster parking hooks, see <linux/soc/apple/cpuidle.h>. They belong to the
- * cpufreq driver, which may be a module. A CPU runs @enter, its WFI and @exit
- * with interrupts off from start to end, so a CPU that takes an interrupt is
- * outside the hooks, and reads anything stored before it was sent the next
- * time it idles: apple_cpuidle_park_sync() waits for that.
+ * cpufreq driver, which may be a module. A CPU runs @enter, its WFI and @exit,
+ * as well as @unpark on idle-loop exit, with interrupts off, so a CPU that
+ * takes an interrupt is outside every hook and reads anything stored before
+ * the interrupt was sent: apple_cpuidle_park_sync() waits for that.
  */
 static const struct apple_cpuidle_park_ops *apple_park_ops;
 static DEFINE_MUTEX(apple_park_lock);
+DEFINE_STATIC_KEY_FALSE(apple_cpuidle_park_active);
+static DEFINE_PER_CPU(bool, apple_park_pending);
 
 /* WFI, calling the parking hooks around it. */
 static __cpuidle int apple_enter_wfi_park(struct cpuidle_device *dev,
@@ -98,21 +104,64 @@ static __cpuidle int apple_enter_wfi_park(struct cpuidle_device *dev,
 	instrumentation_begin();
 	/* Pairs with the release in apple_cpuidle_set_park_ops(). */
 	ops = smp_load_acquire(&apple_park_ops);
-	if (ops)
-		cookie = ops->enter(dev->cpu, READ_ONCE(dev->next_hrtimer),
-				    cpuidle_governor_latency_req(dev->cpu));
+	if (ops) {
+		if (!dev->states_usage[STATE_PWRDOWN].disable) {
+			cookie = ops->enter(dev->cpu, READ_ONCE(dev->next_hrtimer),
+					    cpuidle_governor_latency_req(dev->cpu));
+		} else if (__this_cpu_read(apple_park_pending)) {
+			__this_cpu_write(apple_park_pending, false);
+			if (ops->unpark)
+				ops->unpark(dev->cpu);
+		}
+	}
+	if (cookie)
+		__this_cpu_write(apple_park_pending, false);
 	instrumentation_end();
 
 	apple_enter_wfi_rcu(dev, drv, index);
 
 	if (cookie) {
 		instrumentation_begin();
-		ops->exit(cookie);
+		if (ops->exit(cookie))
+			__this_cpu_write(apple_park_pending, true);
 		instrumentation_end();
 	}
 
 	return index;
 }
+
+/*
+ * Called from do_idle() once the idle loop exits for runnable work (after
+ * interrupts were enabled and the wake-up interrupt set need_resched()), or
+ * from handle_softirqs() when a softirq burst restarts for another pass.
+ * Runs with preemption (or interrupts) disabled and disables interrupts around
+ * @unpark so apple_cpuidle_park_sync() serialises policy/module teardown
+ * against it.
+ */
+void __apple_cpuidle_idle_exit(void)
+{
+	const struct apple_cpuidle_park_ops *ops;
+	unsigned long flags;
+
+	if (!__this_cpu_read(apple_park_pending))
+		return;
+
+	local_irq_save(flags);
+	__this_cpu_write(apple_park_pending, false);
+	/* Pairs with the release in apple_cpuidle_set_park_ops(). */
+	ops = smp_load_acquire(&apple_park_ops);
+	if (ops && ops->unpark)
+		ops->unpark(smp_processor_id());
+	local_irq_restore(flags);
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+void apple_cpuidle_kunit_set_park_pending(bool pending)
+{
+	__this_cpu_write(apple_park_pending, pending);
+}
+EXPORT_SYMBOL_GPL(apple_cpuidle_kunit_set_park_pending);
+#endif
 
 /**
  * apple_cpuidle_set_park_ops - set the cluster parking hooks
@@ -125,7 +174,8 @@ int apple_cpuidle_set_park_ops(const struct apple_cpuidle_park_ops *ops)
 	guard(mutex)(&apple_park_lock);
 	if (apple_park_ops)
 		return -EBUSY;
-	/* Pairs with the acquire in apple_enter_wfi_park(). */
+	static_branch_enable(&apple_cpuidle_park_active);
+	/* Pairs with the acquire in apple_enter_wfi_park() and idle exit. */
 	smp_store_release(&apple_park_ops, ops);
 	return 0;
 }
@@ -140,10 +190,10 @@ static void apple_cpuidle_park_nop(void *info)
  * @cpus: the CPUs to wait for
  *
  * Interrupts each online CPU of @cpus and returns once it has taken the
- * interrupt. A CPU between the hooks takes it only once it has called @exit,
- * and the next time it idles, its @enter reads what the caller stored before
- * the call. A CPU in WFI wakes for it, so the wait is bounded. Offline CPUs
- * are outside the hooks; the caller keeps them from coming online, or stores
+ * interrupt. A CPU inside @enter/@exit or @unpark takes it only once it has
+ * left the hook, and the next call reads what the caller stored before the
+ * sync. A CPU in WFI wakes for it, so the wait is bounded. Offline CPUs are
+ * outside the hooks; the caller keeps them from coming online, or stores
  * before they do.
  */
 void apple_cpuidle_park_sync(const struct cpumask *cpus)
@@ -153,20 +203,32 @@ void apple_cpuidle_park_sync(const struct cpumask *cpus)
 EXPORT_SYMBOL_GPL(apple_cpuidle_park_sync);
 
 /**
+ * apple_cpuidle_next_hrtimer - return the local CPU's next timer expiry
+ *
+ * Called with interrupts disabled from the cluster parking enter hook after
+ * cancelling a local hrtimer so the hook can observe the reprogrammed
+ * clockevent expiry.
+ */
+ktime_t apple_cpuidle_next_hrtimer(void)
+{
+	return tick_nohz_get_next_hrtimer();
+}
+EXPORT_SYMBOL_GPL(apple_cpuidle_next_hrtimer);
+
+/**
  * apple_cpuidle_clear_park_ops - clear the cluster parking hooks
  * @ops: the hooks given to apple_cpuidle_set_park_ops()
  *
- * Returns once no CPU is between the two hooks of @ops, and none calls them
- * again.
+ * Returns once no CPU is inside any hook of @ops, and none calls them again.
  */
 void apple_cpuidle_clear_park_ops(const struct apple_cpuidle_park_ops *ops)
 {
-	scoped_guard(mutex, &apple_park_lock) {
-		if (apple_park_ops != ops)
-			return;
-		WRITE_ONCE(apple_park_ops, NULL);
-	}
+	guard(mutex)(&apple_park_lock);
+	if (apple_park_ops != ops)
+		return;
+	WRITE_ONCE(apple_park_ops, NULL);
 	apple_cpuidle_park_sync(cpu_possible_mask);
+	static_branch_disable(&apple_cpuidle_park_active);
 }
 EXPORT_SYMBOL_GPL(apple_cpuidle_clear_park_ops);
 
@@ -260,18 +322,22 @@ static int apple_cpuidle_probe(struct platform_device *pdev)
 	 * the generic s2idle selector skips fallback index 0, otherwise
 	 * tick_freeze() and timekeeping suspension are never reached.
 	 *
-	 * Index 1 calls the cluster parking hooks, which need RCU watching:
-	 * it leaves RCU itself. Its numbers stay those of WFI, so the governors
-	 * and the s2idle selector pick what they did, and its s2idle entry is
-	 * plain WFI.
+	 * Both states call the cluster parking hooks (gated on state 1 being
+	 * enabled), which need RCU watching, so they leave RCU themselves.
+	 * Both keep WFI's 1 us exit latency and target residency so the
+	 * governors and s2idle selector keep their existing behaviour while a
+	 * single core picking state 0 does not block sibling cores from
+	 * parking the cluster; s2idle stays plain WFI.
 	 */
 	if (!of_machine_compatible_match(apple_cyc_ovrd_machines)) {
-		struct cpuidle_state *state = &apple_idle_driver.states[STATE_PWRDOWN];
+		struct cpuidle_state *wfi = &apple_idle_driver.states[STATE_WFI];
+		struct cpuidle_state *park = &apple_idle_driver.states[STATE_PWRDOWN];
 
-		*state = apple_idle_driver.states[STATE_WFI];
-		state->enter = apple_enter_wfi_park;
-		state->enter_s2idle = apple_enter_wfi_rcu;
-		state->flags = CPUIDLE_FLAG_RCU_IDLE;
+		wfi->enter = apple_enter_wfi_park;
+		wfi->enter_s2idle = apple_enter_wfi_rcu;
+		wfi->flags = CPUIDLE_FLAG_RCU_IDLE;
+
+		*park = *wfi;
 	}
 
 	return cpuidle_register(&apple_idle_driver, NULL);

@@ -109,13 +109,19 @@ static int cpuidle_register_device(struct cpuidle_device *dev){if(dev->cpu==reg_
 static void cpuidle_unregister(struct cpuidle_driver *drv){(void)drv;memset(registered,0,sizeof(registered));unregistered++;}
 #define READ_ONCE(x) (x)
 #define smp_load_acquire(p) (*(p))
+#define __this_cpu_read(v) (v[current])
+#define __this_cpu_write(v, x) (v[current] = (x))
+#define local_irq_save(f) do { (f) = irq[current]; irq[current] = 1; } while (0)
+#define local_irq_restore(f) do { irq[current] = (f); } while (0)
+#define smp_processor_id() current
 typedef void (*smp_call_func_t)(void *info);
 static const struct cpumask *sync_mask; static int sync_calls, sync_wait;
 static void on_each_cpu_mask(const struct cpumask *mask, smp_call_func_t func, void *info, bool wait){sync_mask=mask;sync_wait=wait;func(info);sync_calls++;}
-struct apple_cpuidle_park_ops {void *(*enter)(unsigned int cpu, ktime_t next_wake, s64 latency_limit_ns); void (*exit)(void *cookie);};
+struct apple_cpuidle_park_ops {void *(*enter)(unsigned int cpu, ktime_t next_wake, s64 latency_limit_ns); bool (*exit)(void *cookie); void (*unpark)(unsigned int cpu);};
 static const struct apple_cpuidle_park_ops *apple_park_ops;
-static int park_enter, park_exit, park_cookie, wfi_rcu, wfi_irq;
-static bool park_take=true;
+static bool apple_park_pending[6];
+static int park_enter, park_exit, park_unpark, park_cookie, wfi_rcu, wfi_irq;
+static bool park_take=true, park_was_parked;
 static s64 cpuidle_governor_latency_req(unsigned int cpu){(void)cpu;return 123000;}
 '''
 MAIN = r'''
@@ -131,16 +137,17 @@ static struct cpuidle_driver original;
 static void *mock_park_enter(unsigned int cpu, ktime_t next_wake, s64 latency){
     check(irq[current]&&rcu[current]==0&&cpu==(unsigned)current&&next_wake==777&&latency==123000);
     park_enter++;return park_take?&park_cookie:NULL;}
-static void mock_park_exit(void *cookie){check(irq[current]&&rcu[current]==0&&cookie==&park_cookie);park_exit++;}
-static const struct apple_cpuidle_park_ops mock_park_ops={mock_park_enter,mock_park_exit};
+static bool mock_park_exit(void *cookie){check(irq[current]&&rcu[current]==0&&cookie==&park_cookie);park_exit++;return park_was_parked;}
+static void mock_park_unpark(unsigned int cpu){check(irq[current]&&cpu==(unsigned)current);park_unpark++;}
+static const struct apple_cpuidle_park_ops mock_park_ops={mock_park_enter,mock_park_exit,mock_park_unpark};
 static void reset(const char *m){
     apple_idle_driver=original;machine=m; current=0;
     memset(cpuidle_dev,0,sizeof(cpuidle_dev)); memset(registered,0,sizeof(registered));
-    for(int i=0;i<6;i++){irq[i]=1;rcu[i]=stopped[i]=0;}
+    for(int i=0;i<6;i++){irq[i]=1;rcu[i]=stopped[i]=0;apple_park_pending[i]=false;}
     wfi=deep=pm=pm_fail=warnings=unregistered=0;reg_fail=-1;drv_fail=0;
     tick_freeze_depth=frozen=tk_suspend=tk_resume=local_suspend=local_resume=sched_suspend=sched_resume=0;
     fanout=faulty_irq=0;
-    apple_park_ops=NULL;park_enter=park_exit=wfi_rcu=wfi_irq=0;park_take=true;
+    apple_park_ops=NULL;park_enter=park_exit=park_unpark=wfi_rcu=wfi_irq=0;park_take=true;park_was_parked=false;
     sync_mask=NULL;sync_calls=sync_wait=0;
 }
 int main(void){
@@ -155,33 +162,60 @@ int main(void){
     check(tick_freeze_depth==0&&!frozen&&system_state==SYSTEM_RUNNING);check(deep==0&&pm==0);
     check(local_suspend==expected&&local_resume==expected);
     if(EXPECT_FIXED){
+        check(apple_idle_driver.states[0].enter==apple_enter_wfi_park);
+        check(apple_idle_driver.states[0].enter_s2idle==apple_enter_wfi_rcu);
+        check(apple_idle_driver.states[0].flags==CPUIDLE_FLAG_RCU_IDLE);
+        check(apple_idle_driver.states[0].exit_latency==1);
+        check(apple_idle_driver.states[0].target_residency==1);
         check(apple_idle_driver.states[1].enter==apple_enter_wfi_park);
         check(apple_idle_driver.states[1].enter_s2idle==apple_enter_wfi_rcu);
         check(apple_idle_driver.states[1].flags==CPUIDLE_FLAG_RCU_IDLE);
         check(apple_idle_driver.states[1].exit_latency==apple_idle_driver.states[0].exit_latency);
         check(apple_idle_driver.states[1].target_residency==apple_idle_driver.states[0].target_residency);
-        /* The parking hooks run around the WFI of index 1, never in s2idle. */
+        /* The parking hooks run around WFI (gated on state 1 enabled), never in s2idle. */
         reset("apple,t8140");apple_cpuidle_probe(&pdev);apple_park_ops=&mock_park_ops;
         cpuidle_dev[0].next_hrtimer=777;
         check(apple_idle_driver.states[1].enter(&cpuidle_dev[0],&apple_idle_driver,1)==1);
-        check(park_enter==1&&park_exit==1&&wfi==1&&rcu[0]==0);
+        check(park_enter==1&&park_exit==1&&park_unpark==0&&!apple_park_pending[0]&&wfi==1&&rcu[0]==0);
         check(wfi_rcu==1&&wfi_irq==1);
+        irq[0]=0;__apple_cpuidle_idle_exit();check(park_unpark==0&&irq[0]==0);irq[0]=1;
+        /* Deferred unpark: IRQ-only wake stays parked until idle-loop exit. */
+        park_was_parked=true;
+        check(apple_idle_driver.states[1].enter(&cpuidle_dev[0],&apple_idle_driver,1)==1);
+        check(park_enter==2&&park_exit==2&&park_unpark==0&&apple_park_pending[0]);
+        /* Re-entering idle clears pending and leaves unpark uncalled. */
+        park_was_parked=false;
+        check(apple_idle_driver.states[1].enter(&cpuidle_dev[0],&apple_idle_driver,1)==1);
+        check(park_enter==3&&park_exit==3&&park_unpark==0&&!apple_park_pending[0]);
+        /* Real task wake triggers @unpark with IRQs disabled on idle-loop exit. */
+        park_was_parked=true;
+        check(apple_idle_driver.states[1].enter(&cpuidle_dev[0],&apple_idle_driver,1)==1);
+        check(apple_park_pending[0]&&park_unpark==0);
+        irq[0]=0;__apple_cpuidle_idle_exit();
+        check(park_unpark==1&&!apple_park_pending[0]&&irq[0]==0);
+        __apple_cpuidle_idle_exit();check(park_unpark==1);
+        irq[0]=1;park_was_parked=false;
         park_take=false;
         check(apple_idle_driver.states[1].enter(&cpuidle_dev[0],&apple_idle_driver,1)==1);
-        check(park_enter==2&&park_exit==1&&wfi==2);
+        check(park_enter==5&&park_exit==4&&wfi==5);
         check(wfi_rcu==1&&wfi_irq==1);
         apple_park_ops=NULL;
         check(apple_idle_driver.states[1].enter(&cpuidle_dev[0],&apple_idle_driver,1)==1);
-        check(park_enter==2&&park_exit==1&&wfi==3&&rcu[0]==0);
+        check(park_enter==5&&park_exit==4&&wfi==6&&rcu[0]==0);
         check(wfi_rcu==1);
         /* Waiting for a cluster to leave the hooks interrupts its CPUs alone, and waits. */
         {struct cpumask cluster={2};apple_cpuidle_park_sync(&cluster);
          check(sync_calls==1&&sync_mask==&cluster&&sync_wait==1);}
-        apple_park_ops=&mock_park_ops;
+        /* State 0 participates in parking while state 1 is enabled, and skips/flushes when disabled. */
+        apple_park_ops=&mock_park_ops;park_take=true;park_was_parked=true;
         check(apple_idle_driver.states[0].enter(&cpuidle_dev[0],&apple_idle_driver,0)==0);
-        check(park_enter==2&&wfi==4);
+        check(park_enter==6&&park_exit==5&&apple_park_pending[0]&&wfi==7);
+        cpuidle_dev[0].states_usage[1].disable=1;
+        check(apple_idle_driver.states[0].enter(&cpuidle_dev[0],&apple_idle_driver,0)==0);
+        check(park_enter==6&&park_exit==5&&park_unpark==2&&!apple_park_pending[0]&&wfi==8);
+        cpuidle_dev[0].states_usage[1].disable=0;park_was_parked=false;
         check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==1);
-        check(park_enter==2&&park_exit==1&&wfi==5&&rcu[0]==0&&tick_freeze_depth==0);
+        check(park_enter==6&&park_exit==5&&wfi==9&&rcu[0]==0&&tick_freeze_depth==0);
         check(wfi_rcu==1);
         check(apple_idle_driver.states[1].exit_latency_ns==1000);
         check(apple_idle_driver.states[1].target_residency_ns==1000);
@@ -273,7 +307,7 @@ def s2idle(root):
     text += '\n' + function(driver, '__cpuidle_driver_init') + function(core, 'cpuidle_register')
     text += apple[apple.index('enum idle_state {'):apple.index('asm(')]
     text += function(apple, 'apple_enter_wfi') + function(apple, 'apple_enter_wfi_rcu')
-    text += function(apple, 'apple_enter_wfi_park') + function(apple, 'apple_enter_idle')
+    text += function(apple, 'apple_enter_wfi_park') + function(apple, '__apple_cpuidle_idle_exit') + function(apple, 'apple_enter_idle')
     text += function(apple, 'apple_cpuidle_park_nop') + function(apple, 'apple_cpuidle_park_sync')
     text += apple[apple.index('static struct cpuidle_driver apple_idle_driver ='):apple.index('static int apple_cpuidle_probe')]
     text += function(apple, 'apple_cpuidle_probe')
