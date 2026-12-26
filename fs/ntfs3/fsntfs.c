@@ -1601,10 +1601,14 @@ int ntfs_bio_write_pages(struct ntfs_sb_info *sbi, const struct runs_tree *run,
 			 struct page **pages, u64 vbo, u32 bytes)
 {
 	struct block_device *bdev = sbi->sb->s_bdev;
-	u32 pos = 0;
+	u32 pos = 0, end = bytes;
 	int err = 0;
 
-	bytes = ALIGN(bytes, bdev_logical_block_size(bdev));
+	/* Only whole sectors can be written. Fill the last one with zeros. */
+	bytes = ALIGN(end, bdev_logical_block_size(bdev));
+	if (bytes > end)
+		memzero_page(pages[end >> PAGE_SHIFT], offset_in_page(end),
+			     bytes - end);
 
 	while (pos < bytes && !err) {
 		u32 nr = DIV_ROUND_UP(bytes, PAGE_SIZE) - (pos >> PAGE_SHIFT);
