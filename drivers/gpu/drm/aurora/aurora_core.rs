@@ -4900,6 +4900,91 @@ mod tests {
         eqs!(slot.in_flight() => 1); slot.retire_hardirq(c, 0);
     }
 
+    #[test] fn test_m5_comp_visibility_barrier_when_cost_zero() {
+        use queue::{ComputeChannelPick, ComputeVisibility, COMPUTE_CHANNELS_MAX};
+
+        let m5_max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
+        let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+        let m5_j813 = ok!(chip::select_t8142_for_opp_count(13));
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        for spec in [m5_max, m5_j813, g18] {
+            eqs!(spec.compute_channels() => 1);
+            checks!(spec.compute_visible_completion());
+        }
+        eqs!(m5_pro.compute_channels() => 3);
+        checks!(m5_pro.compute_visible_completion(), !g17p.compute_visible_completion());
+
+        let sib = stamp_slot!(32);
+        let (_, s1) = ok!(sib.push(true));
+        let mut vis = [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX];
+        vis[1].publish(s1, false);
+
+        /* Dependent compute with cost == 0 on a compute_channels() == 1 M5/M6 chip
+         * must still hit the sibling visibility barrier without invoking channel pick. */
+        let mut cmd = ring::DecodedCmd::zeroed();
+        cmd.compute.prior_compute = 1;
+        eqs!(cmd.compute.compute_flags & ring::COST_MASK => 0);
+        for spec in [m5_max, m5_j813, g18] {
+            let mut picked = false;
+            let res = queue::select_sksm_compute_channel(
+                spec, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+                || { picked = true; 1 },
+            );
+            checks!(matches!(res, ComputeChannelPick::VisibilityBarrier(_)), !picked);
+        }
+
+        /* Single-channel fast path (no siblings): no barrier and no channel pick. */
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &cmd, false, &vis, |_| None,
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+
+        /* Independent compute (prior_compute == 0) with cost == 0: no barrier and stays on ch 0
+         * when compute_channels() == 1, while compute_channels() > 1 invokes channel pick. */
+        let mut indep = ring::DecodedCmd::zeroed();
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_pro, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(1)), picked);
+
+        /* Independent heavy compute (cost != 0) invokes channel pick to fan out. */
+        indep.compute.compute_flags = ring::COST_HEAVY;
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(1)), picked);
+
+        /* Non-visible-completion chip (G17P) does not trigger the M5 visibility barrier. */
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            g17p, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+
+        /* Once the sibling retires, dependent cost == 0 compute proceeds on ch 0 without pick. */
+        sib.retire_hardirq(s1, 0);
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+    }
+
     #[test] fn test_compute_channel() {
         use queue::compute_channel as pick;
         eqs!(pick(false, &[(5, 1), (0, 0)], true) => Some(0),
@@ -20619,9 +20704,57 @@ mod tests {
             tbl.slot(4) => IdleFlSlot::Inactive,
         );
 
+        /* clear_non_posting clears Armed/Queued/Posted while preserving Posting exclusion. */
+        let e5 = entry(10, 11, 15, 7, 9, 9);
+        let e6 = entry(12, 13, 17, 8, 12, 12);
+        let e7 = entry(14, 15, 19, 9, 15, 15);
+        let e8 = entry(16, 17, 21, 10, 18, 18);
+        tbl.arm(5, e5);
+        tbl.arm(6, e6);
+        tbl.arm(7, e7);
+        tbl.arm(8, e8);
+        checks!(tbl.queue_armed_if(|q| q == 11 || q == 13 || q == 15));
+        eqs!(
+            tbl.begin_next_queued() => Some((5, e5)),
+            tbl.begin_next_queued() => Some((6, e6)),
+        );
+        tbl.finish_posting(5, Some(77));
+        /* Slot 5: Posted, Slot 6: Posting, Slot 7: Queued, Slot 8: Armed. */
+        tbl.clear_non_posting();
+        eqs!(
+            tbl.slot(5) => IdleFlSlot::Inactive,
+            tbl.slot(6) => IdleFlSlot::Posting,
+            tbl.slot(7) => IdleFlSlot::Inactive,
+            tbl.slot(8) => IdleFlSlot::Inactive,
+            tbl.begin_next_queued() => None,
+            tbl.claim_fast(6) => IdleFlClaim::WaitPosting,
+            tbl.slot(6) => IdleFlSlot::Posting,
+        );
+        checks!(tbl.has_pending());
+        tbl.finish_posting(6, None);
+        checks!(!tbl.has_pending());
+        eqs!(
+            tbl.slot(6) => IdleFlSlot::Inactive,
+            tbl.claim_fast(6) => IdleFlClaim::StillActive,
+        );
+
+        /* Posting that published before fail-stop still clears cleanly via clear_slot. */
+        tbl.arm(6, e6);
+        checks!(tbl.queue_armed_if(|q| q == 13));
+        eqs!(tbl.begin_next_queued() => Some((6, e6)));
+        tbl.clear_non_posting();
+        eqs!(tbl.claim_fast(6) => IdleFlClaim::WaitPosting);
+        tbl.finish_posting(6, Some(99));
+        eqs!(tbl.slot(6) => IdleFlSlot::Posted { posted_seq: 99 });
+        tbl.clear_slot(6);
+        eqs!(
+            tbl.slot(6) => IdleFlSlot::Inactive,
+            tbl.claim_fast(6) => IdleFlClaim::StillActive,
+        );
+
         /* clear_slot and clear_all reset slots cleanly. */
         tbl.arm(1, entry(2, 3, 2, 1, 3, 3));
-        tbl.arm(5, entry(10, 11, 15, 7, 9, 9));
+        tbl.arm(5, e5);
         tbl.clear_slot(1);
         eqs!(tbl.slot(1) => IdleFlSlot::Inactive);
         tbl.clear_all();

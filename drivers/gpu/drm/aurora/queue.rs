@@ -565,7 +565,7 @@ pub(crate) const fn sksm_comp_cfg_at(is_m5: bool, rslot: usize) -> CompCfgAt {
     } else { CompCfgAt::Records(rslot * SKSM_COMP_REC_STRIDE) }
 }
 
-const COMPUTE_CHANNELS_MAX: usize = 3;
+pub(crate) const COMPUTE_CHANNELS_MAX: usize = 3;
 const RENDER_PAIRS_MAX: usize = 2;
 const OUT_LEAVES: usize = COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX + FOREIGN_TS_MAX;
 const _: () = assert!(OUT_LEAVES == 8);
@@ -573,6 +573,37 @@ const SIBLING_MIN_IN_FLIGHT: usize = 2;
 const SIBLING_HEADROOM_BACKOFF_NS: u64 = 10_000_000;
 pub(crate) fn compute_kick_count(is_m5: bool, shared: u64, local: u64) -> u32 {
     (if is_m5 { shared } else { local }) as u32
+}
+
+pub(crate) enum ComputeChannelPick {
+    Channel(usize),
+    VisibilityBarrier(Fence),
+}
+
+#[inline]
+pub(crate) fn select_sksm_compute_channel<'a>(
+    spec: &ChipSpec, cmd: &DecodedCmd, has_siblings: bool,
+    vis: &[ComputeVisibility; COMPUTE_CHANNELS_MAX],
+    mut sibling_slot: impl FnMut(usize) -> Option<&'a StampSlot>,
+    pick: impl FnOnce() -> usize,
+) -> ComputeChannelPick {
+    if spec.is_classic() || !has_siblings {
+        return ComputeChannelPick::Channel(0);
+    }
+    if cmd.compute.prior_compute != 0 && spec.compute_visible_completion() {
+        for i in 0..COMPUTE_CHANNELS_MAX - 1 {
+            let Some(slot) = sibling_slot(i) else { break; };
+            if let Some(f) = vis[i + 1].pending(slot) {
+                return ComputeChannelPick::VisibilityBarrier(f);
+            }
+        }
+    }
+    let cost = cmd.compute.compute_flags & ring::COST_MASK;
+    if cost != 0 || spec.compute_channels() > 1 {
+        ComputeChannelPick::Channel(pick())
+    } else {
+        ComputeChannelPick::Channel(0)
+    }
 }
 
 pub(crate) fn pick_compute_channel(
@@ -13334,32 +13365,31 @@ impl Queue {
                     if is_compute && !self.spec.is_classic() && g.sksm_compute.is_none() {
                         return Err(ENOMEM);
                     }
-                    let mut comp_ch = 0usize;
-                    let cost = cmd.compute.compute_flags & ring::COST_MASK;
-                    if is_compute && !self.spec.is_classic()
-                        && (cost != 0 || self.spec.compute_channels() > 1)
-                        && !g.sksm_siblings.is_empty() {
-                        if cmd.compute.prior_compute != 0 && self.spec.compute_visible_completion()
-                        {
-                            let wait = g.sksm_siblings.iter().enumerate().find_map(|(i, sib)| {
-                                g.comp_visibility[i + 1].pending(&sib.slot)
-                            });
-                            if let Some(f) = wait {
+                    let comp_ch = if is_compute {
+                        match select_sksm_compute_channel(
+                            self.spec, cmd, !g.sksm_siblings.is_empty(), &g.comp_visibility,
+                            |i| g.sksm_siblings.get(i).map(|sib| &*sib.slot),
+                            || {
+                                let bound = 1 + g.sksm_siblings.len();
+                                let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
+                                chans[0] = (self.stamp_slot.in_flight(), g.comp_order[0]);
+                                for (i, sib) in g.sksm_siblings.iter().enumerate() {
+                                    chans[i + 1] = (sib.slot.in_flight(), g.comp_order[i + 1]);
+                                }
+                                pick_compute_channel(
+                                    cmd, fw_waits.primary_pending(prep_rgen),
+                                    self.stamp_slot.sustained(), &chans[..bound],
+                                    ring_prod.is_some(), false,
+                                ).unwrap_or(0)
+                            },
+                        ) {
+                            ComputeChannelPick::Channel(ch) => ch,
+                            ComputeChannelPick::VisibilityBarrier(f) => {
                                 blocked = Some((ci, tmp_cons, Some(f), KeepReason::Barrier));
                                 continue 'cmds;
                             }
                         }
-                        let bound = 1 + g.sksm_siblings.len();
-                        let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
-                        chans[0] = (self.stamp_slot.in_flight(), g.comp_order[0]);
-                        for (i, sib) in g.sksm_siblings.iter().enumerate() {
-                            chans[i + 1] = (sib.slot.in_flight(), g.comp_order[i + 1]);
-                        }
-                        comp_ch = pick_compute_channel(
-                            cmd, fw_waits.primary_pending(prep_rgen), self.stamp_slot.sustained(),
-                            &chans[..bound], ring_prod.is_some(), false,
-                        ).unwrap_or(0);
-                    }
+                    } else { 0 };
                     let (comp_slot, comp_qid) = match comp_ch {
                         0 => (
                             self.stamp_slot.clone(),
