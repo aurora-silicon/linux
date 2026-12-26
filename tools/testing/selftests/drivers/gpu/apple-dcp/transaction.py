@@ -177,6 +177,8 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         available='''#define atomic_read(p) (*(p))
     #define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
     #define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))
+    #define raw_spin_lock_irqsave(l,f) spin_lock_irqsave(l,f)
+    #define raw_spin_unlock_irqrestore(l,f) spin_unlock_irqrestore(l,f)
     static int dcp_ordered_dual_stream_routes, dcp_pinned_dual_stream_routes;
     '''+available
     actual=actual.replace(block(actual,'static bool dcp_typec_route_available('), 'static bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *r) { (void)r;return false; }\n'+available+block(dcp,'static bool dcp_typec_route_available('),1)

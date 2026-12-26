@@ -2176,8 +2176,11 @@ struct apple_dcp {
 		 */
 		struct iomfb_atomic_input flush_input;
 	} iomfb;
-	/* Hardirq, resume and expiry share one generation under this lock. */
-	spinlock_t hdmi_presence_lock;
+	/*
+	 * Hardirq, resume and expiry share one generation under this lock.
+	 * Raw: the primary handler of an IRQF_ONESHOT interrupt takes it.
+	 */
+	raw_spinlock_t hdmi_presence_lock;
 	struct dcp_fabric_presence hdmi_presence;
 	/* The state before the current series of HPD edges began. */
 	enum dcp_fabric_presence_state hdmi_presence_prev;
