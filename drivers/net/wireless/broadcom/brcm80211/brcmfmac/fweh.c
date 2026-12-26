@@ -137,6 +137,9 @@ static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
 	struct brcmf_if *ifp;
 	bool is_p2pdev;
 	bool armed = false;
+	bool has_handler = false;
+	s32 prev_if2bss = -1;
+	int err;
 
 	if (emsg->datalen < sizeof(*ifevent)) {
 		bphy_err(drvr, "short IF event: %u\n", emsg->datalen);
@@ -175,15 +178,16 @@ static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
 	if (ifevent->action == BRCMF_E_IF_ADD) {
 		brcmf_dbg(EVENT, "adding %s (%pM)\n", emsg->ifname,
 			  emsg->addr);
+		has_handler = fwcode < drvr->fweh->num_event_codes &&
+			      drvr->fweh->evt_handler[fwcode];
+		prev_if2bss = drvr->if2bss[ifevent->ifidx];
 		ifp = brcmf_add_if(drvr, ifevent->bsscfgidx, ifevent->ifidx,
 				   is_p2pdev, emsg->ifname, emsg->addr);
 		if (IS_ERR(ifp))
 			return;
 		if (!is_p2pdev)
 			brcmf_proto_add_if(drvr, ifp);
-		if (ifp->ndev &&
-		    (drvr->fweh->num_event_codes <= fwcode ||
-		     !drvr->fweh->evt_handler[fwcode])) {
+		if (ifp->ndev && !has_handler) {
 			if (brcmf_net_attach(ifp, false) < 0) {
 				if (!is_p2pdev)
 					brcmf_proto_del_if(drvr, ifp);
@@ -202,7 +206,25 @@ static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
 	if (ifp && ifevent->action == BRCMF_E_IF_DEL && drvr->config)
 		armed = brcmf_cfg80211_vif_event_armed(drvr->config);
 
-	brcmf_fweh_call_event_handler(drvr, ifp, fwcode, emsg, data);
+	err = brcmf_fweh_call_event_handler(drvr, ifp, fwcode, emsg, data);
+
+	if (ifp && ifevent->action == BRCMF_E_IF_ADD && has_handler &&
+	    err < 0) {
+		brcmf_dbg(EVENT, "rolling back failed IF_ADD for %s (err=%d)\n",
+			  emsg->ifname, err);
+		if (!is_p2pdev)
+			brcmf_proto_del_if(drvr, ifp);
+		if (drvr->iflist[ifevent->bsscfgidx] == ifp)
+			drvr->iflist[ifevent->bsscfgidx] = NULL;
+		if (prev_if2bss < 0 &&
+		    drvr->if2bss[ifevent->ifidx] == ifevent->bsscfgidx)
+			drvr->if2bss[ifevent->ifidx] = prev_if2bss;
+		if (ifp->ndev)
+			free_netdev(ifp->ndev);
+		else
+			kfree(ifp);
+		return;
+	}
 
 	/* The handler above establishes the vif <-> ifp linkage. Only then can
 	 * the AWDL netdev be registered, and only from here: this worker holds
@@ -1254,6 +1276,101 @@ static void brcmf_fweh_mapped_if_and_tdls_dispatch_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ctx->saw_if_bit);
 }
 
+static int brcmf_fweh_test_fail_handler(struct brcmf_if *ifp,
+					const struct brcmf_event_msg *evtmsg,
+					void *data)
+{
+	if (brcmf_fweh_test_cur) {
+		brcmf_fweh_test_cur->handler_calls++;
+		brcmf_fweh_test_cur->last_event_code = evtmsg->event_code;
+		brcmf_fweh_test_cur->last_ifp = ifp;
+	}
+	return -EBADF;
+}
+
+static void brcmf_fweh_if_add_handler_fail_rollback_test(struct kunit *test)
+{
+	struct brcmf_fweh_test_ctx *ctx =
+		brcmf_fweh_test_setup(test, BRCMF_FWEH_TEST_NUM_CODES, 0);
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_mp_device *settings;
+	struct brcmf_proto *proto;
+	struct brcmf_event_msg emsg = {
+		.event_code = BRCMF_E_IF,
+		.datalen = sizeof(struct brcmf_if_event),
+		.ifname = "p2p0",
+	};
+	struct brcmf_if_event ifev = {
+		.ifidx = 1,
+		.bsscfgidx = 2,
+		.action = BRCMF_E_IF_ADD,
+	};
+
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	settings = kunit_kzalloc(test, sizeof(*settings), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, settings);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+
+	wiphy_net_set(&ctx->wiphy, &init_net);
+	cfg->wiphy = &ctx->wiphy;
+	proto->add_if = brcmf_fweh_test_proto_add_if;
+	proto->del_if = brcmf_fweh_test_proto_del_if;
+	ctx->drvr.config = cfg;
+	ctx->drvr.settings = settings;
+	ctx->drvr.proto = proto;
+	eth_random_addr(emsg.addr);
+
+	KUNIT_ASSERT_EQ(test,
+			brcmf_fweh_register(&ctx->drvr, BRCMF_E_IF,
+					    brcmf_fweh_test_fail_handler),
+			0);
+
+	/* 1. Netdev IF_ADD with failing handler rolls back proto, iflist, if2bss, ndev. */
+	ctx->drvr.if2bss[1] = -1;
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->add_if_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 1U);
+	KUNIT_EXPECT_NULL(test, ctx->drvr.iflist[2]);
+	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[1], -1);
+
+	/* 2. Existing if2bss mapping on shared ifidx must not be clobbered on rollback. */
+	ctx->drvr.if2bss[1] = 0;
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->add_if_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 2U);
+	KUNIT_EXPECT_NULL(test, ctx->drvr.iflist[2]);
+	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[1], 0);
+
+	/* 3. Non-netdev P2P_DEVICE IF_ADD rollback skips proto del_if and frees ifp. */
+	ifev.ifidx = 2;
+	ifev.bsscfgidx = 3;
+	ifev.flags = BRCMF_E_IF_FLAG_NOIF;
+	ifev.role = BRCMF_E_IF_ROLE_P2P_CLIENT;
+	ctx->drvr.if2bss[2] = -1;
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->add_if_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 2U);
+	KUNIT_EXPECT_NULL(test, ctx->drvr.iflist[3]);
+	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[2], -1);
+
+	/* 4. Succeeding handler keeps the newly added interface installed. */
+	brcmf_fweh_unregister(&ctx->drvr, BRCMF_E_IF);
+	KUNIT_ASSERT_EQ(test,
+			brcmf_fweh_register(&ctx->drvr, BRCMF_E_IF,
+					    brcmf_fweh_test_handler),
+			0);
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 4U);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->drvr.iflist[3]);
+	kfree(ctx->drvr.iflist[3]);
+	ctx->drvr.iflist[3] = NULL;
+}
+
 static struct kunit_case brcmf_fweh_test_cases[] = {
 	KUNIT_CASE(brcmf_fweh_short_if_event_rejected_test),
 	KUNIT_CASE(brcmf_fweh_register_oob_test),
@@ -1263,6 +1380,7 @@ static struct kunit_case brcmf_fweh_test_cases[] = {
 	KUNIT_CASE(brcmf_fweh_if_del_armed_race_and_null_cfg_test),
 	KUNIT_CASE(brcmf_fweh_ifname_nul_terminated_test),
 	KUNIT_CASE(brcmf_fweh_if_add_net_attach_fail_cleanup_test),
+	KUNIT_CASE(brcmf_fweh_if_add_handler_fail_rollback_test),
 	KUNIT_CASE(brcmf_fweh_mapped_if_and_tdls_dispatch_test),
 	{}
 };
