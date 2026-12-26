@@ -311,19 +311,18 @@ void tb_cfg_request_put(struct tb_cfg_request *req)
 	mutex_unlock(&tb_cfg_request_lock);
 }
 
-static int tb_cfg_request_enqueue(struct tb_ctl *ctl,
-				  struct tb_cfg_request *req)
+static int tb_cfg_request_enqueue_locked(struct tb_ctl *ctl,
+					 struct tb_cfg_request *req)
 {
-	tb_cfg_request_get(req);
+	lockdep_assert_held(&ctl->request_queue_lock);
 
 	WARN_ON(test_bit(TB_CFG_REQUEST_ACTIVE, &req->flags));
 	WARN_ON(req->ctl);
 
-	guard(mutex)(&ctl->request_queue_lock);
-	if (!ctl->running) {
-		tb_cfg_request_put(req);
+	if (!ctl->running)
 		return -ENOTCONN;
-	}
+
+	tb_cfg_request_get(req);
 	req->ctl = ctl;
 	list_add_tail(&req->list, &ctl->request_queue);
 	set_bit(TB_CFG_REQUEST_ACTIVE, &req->flags);
@@ -340,11 +339,10 @@ static bool tb_cfg_request_is_canceled(struct tb_cfg_request *req)
 	return test_bit(TB_CFG_REQUEST_CANCELED, &req->flags);
 }
 
-static void tb_cfg_request_dequeue(struct tb_cfg_request *req)
+static void tb_cfg_request_dequeue_locked(struct tb_cfg_request *req)
 {
-	struct tb_ctl *ctl = req->ctl;
+	lockdep_assert_held(&req->ctl->request_queue_lock);
 
-	guard(mutex)(&ctl->request_queue_lock);
 	if (tb_cfg_request_is_active(req)) {
 		list_del_init(&req->list);
 		clear_bit(TB_CFG_REQUEST_ACTIVE, &req->flags);
@@ -353,22 +351,22 @@ static void tb_cfg_request_dequeue(struct tb_cfg_request *req)
 }
 
 static struct tb_cfg_request *
-tb_cfg_request_find(struct tb_ctl *ctl, struct ctl_pkg *pkg)
+tb_cfg_request_find_locked(struct tb_ctl *ctl, struct ctl_pkg *pkg)
 {
-	struct tb_cfg_request *req = NULL, *iter;
+	struct tb_cfg_request *iter;
 
-	mutex_lock(&pkg->ctl->request_queue_lock);
-	list_for_each_entry(iter, &pkg->ctl->request_queue, list) {
-		tb_cfg_request_get(iter);
-		if (!tb_cfg_request_is_canceled(iter) && iter->match(iter, pkg)) {
-			req = iter;
-			break;
-		}
-		tb_cfg_request_put(iter);
+	lockdep_assert_held(&ctl->request_queue_lock);
+
+	list_for_each_entry(iter, &ctl->request_queue, list) {
+		if (!iter->response || !iter->match || !iter->copy ||
+		    !tb_cfg_request_is_active(iter) ||
+		    tb_cfg_request_is_canceled(iter))
+			continue;
+		if (iter->match(iter, pkg))
+			return iter;
 	}
-	mutex_unlock(&pkg->ctl->request_queue_lock);
 
-	return req;
+	return NULL;
 }
 
 /* utility functions */
@@ -559,6 +557,9 @@ static int tb_ctl_tx(struct tb_ctl *ctl, const void *data, size_t len,
 {
 	int res;
 	struct ctl_pkg *pkg;
+
+	KUNIT_STATIC_STUB_REDIRECT(tb_ctl_tx, ctl, data, len, type);
+
 	if (len % 4 != 0) { /* required for le->be conversion */
 		tb_ctl_WARN(ctl, "TX: invalid size: %zu\n", len);
 		return -EINVAL;
@@ -715,18 +716,21 @@ static void tb_ctl_rx_callback(struct tb_ring *ring, struct ring_frame *frame,
 	 * prevents packets such as replies coming after timeout has
 	 * triggered from messing with the active requests.
 	 */
-	req = tb_cfg_request_find(pkg->ctl, pkg);
+	scoped_guard(mutex, &pkg->ctl->request_queue_lock) {
+		req = tb_cfg_request_find_locked(pkg->ctl, pkg);
 
-	trace_tb_rx(pkg->ctl->index, frame->eof, pkg->buffer, frame->size, !req);
-	tb_cfr_add(pkg->ctl, TB_CFR_RX, frame->eof, pkg->buffer, frame->size);
+		trace_tb_rx(pkg->ctl->index, frame->eof, pkg->buffer,
+			    frame->size, !req);
+		tb_cfr_add(pkg->ctl, TB_CFR_RX, frame->eof, pkg->buffer,
+			   frame->size);
 
-	if (req) {
-		scoped_guard(mutex, &pkg->ctl->request_queue_lock) {
-			if (!tb_cfg_request_is_canceled(req) &&
-			    req->copy(req, pkg))
-				schedule_work(&req->work);
+		if (req && req->copy(req, pkg)) {
+			list_del_init(&req->list);
+			clear_bit(TB_CFG_REQUEST_ACTIVE, &req->flags);
+			/* Transfer the queue's reference to req->work. */
+			if (!schedule_work(&req->work))
+				tb_cfg_request_put(req);
 		}
-		tb_cfg_request_put(req);
 	}
 
 rx:
@@ -740,7 +744,7 @@ static void tb_cfg_request_work(struct work_struct *work)
 	if (!tb_cfg_request_is_canceled(req))
 		req->callback(req->callback_data);
 
-	tb_cfg_request_dequeue(req);
+	tb_cfg_request_put(req);
 }
 
 /**
@@ -766,23 +770,23 @@ int tb_cfg_request(struct tb_ctl *ctl, struct tb_cfg_request *req,
 	INIT_WORK(&req->work, tb_cfg_request_work);
 	INIT_LIST_HEAD(&req->list);
 
-	ret = tb_cfg_request_enqueue(ctl, req);
-	if (ret)
-		return ret;
+	guard(mutex)(&ctl->request_queue_lock);
+	if (!ctl->running)
+		return -ENOTCONN;
 
 	ret = tb_ctl_tx(ctl, req->request, req->request_size,
 			req->request_type);
 	if (ret)
-		goto err_dequeue;
+		return ret;
 
-	if (!req->response)
-		schedule_work(&req->work);
+	if (!req->response) {
+		tb_cfg_request_get(req);
+		if (!schedule_work(&req->work))
+			tb_cfg_request_put(req);
+		return 0;
+	}
 
-	return 0;
-
-err_dequeue:
-	tb_cfg_request_dequeue(req);
-	return ret;
+	return tb_cfg_request_enqueue_locked(ctl, req);
 }
 
 /**
@@ -795,10 +799,17 @@ err_dequeue:
  */
 void tb_cfg_request_cancel(struct tb_cfg_request *req, int err)
 {
-	scoped_guard(mutex, &req->ctl->request_queue_lock)
+	if (req->ctl) {
+		scoped_guard(mutex, &req->ctl->request_queue_lock) {
+			set_bit(TB_CFG_REQUEST_CANCELED, &req->flags);
+			tb_cfg_request_dequeue_locked(req);
+		}
+	} else {
 		set_bit(TB_CFG_REQUEST_CANCELED, &req->flags);
-	cancel_work_sync(&req->work);
-	tb_cfg_request_dequeue(req);
+	}
+
+	if (cancel_work_sync(&req->work))
+		tb_cfg_request_put(req);
 	req->result.err = err;
 }
 
@@ -1676,8 +1687,10 @@ static void tb_ctl_test_drain_requests_clears_active_and_krefs(struct kunit *tes
 	KUNIT_ASSERT_NOT_NULL(test, r1);
 	KUNIT_ASSERT_NOT_NULL(test, r2);
 
-	KUNIT_ASSERT_EQ(test, tb_cfg_request_enqueue(ctl, r1), 0);
-	KUNIT_ASSERT_EQ(test, tb_cfg_request_enqueue(ctl, r2), 0);
+	scoped_guard(mutex, &ctl->request_queue_lock) {
+		KUNIT_ASSERT_EQ(test, tb_cfg_request_enqueue_locked(ctl, r1), 0);
+		KUNIT_ASSERT_EQ(test, tb_cfg_request_enqueue_locked(ctl, r2), 0);
+	}
 	KUNIT_EXPECT_EQ(test, kref_read(&r1->kref), 2U);
 	KUNIT_EXPECT_EQ(test, kref_read(&r2->kref), 2U);
 
@@ -1691,8 +1704,10 @@ static void tb_ctl_test_drain_requests_clears_active_and_krefs(struct kunit *tes
 	KUNIT_EXPECT_EQ(test, kref_read(&r2->kref), 1U);
 
 	/* Subsequent dequeue on drained requests must be a safe no-op. */
-	tb_cfg_request_dequeue(r1);
-	tb_cfg_request_dequeue(r2);
+	scoped_guard(mutex, &ctl->request_queue_lock) {
+		tb_cfg_request_dequeue_locked(r1);
+		tb_cfg_request_dequeue_locked(r2);
+	}
 	KUNIT_EXPECT_EQ(test, kref_read(&r1->kref), 1U);
 	KUNIT_EXPECT_EQ(test, kref_read(&r2->kref), 1U);
 
@@ -1700,11 +1715,338 @@ static void tb_ctl_test_drain_requests_clears_active_and_krefs(struct kunit *tes
 	tb_cfg_request_put(r2);
 }
 
+struct tb_ctl_test_req_ctx {
+	unsigned int match_calls;
+	unsigned int copy_calls;
+	unsigned int copy_complete_on;
+	unsigned int callback_calls;
+	struct completion done;
+	struct tb_cfg_request *put_in_cb;
+	int tx_ret;
+};
+
+static int tb_ctl_test_tx_stub(struct tb_ctl *ctl, const void *data,
+			       size_t len, enum tb_cfg_pkg_type type)
+{
+	struct tb_ctl_test_req_ctx *ctx = kunit_get_current_test()->priv;
+
+	return ctx->tx_ret;
+}
+
+static bool tb_ctl_test_req_match(const struct tb_cfg_request *req,
+				  const struct ctl_pkg *pkg)
+{
+	struct tb_ctl_test_req_ctx *ctx = req->response;
+
+	ctx->match_calls++;
+	return true;
+}
+
+static bool tb_ctl_test_req_copy(struct tb_cfg_request *req,
+				 const struct ctl_pkg *pkg)
+{
+	struct tb_ctl_test_req_ctx *ctx = req->response;
+
+	ctx->copy_calls++;
+	return ctx->copy_calls >= ctx->copy_complete_on;
+}
+
+static void tb_ctl_test_req_cb(void *data)
+{
+	struct tb_ctl_test_req_ctx *ctx = data;
+
+	ctx->callback_calls++;
+	if (ctx->put_in_cb)
+		tb_cfg_request_put(ctx->put_in_cb);
+	complete(&ctx->done);
+}
+
+static void tb_ctl_test_deliver_rx_read(struct tb_ring *rx,
+					struct ctl_pkg *pkg, u8 *buf)
+{
+	struct cfg_read_pkg read_pkg = {
+		.header = tb_cfg_make_header(0),
+	};
+
+	memset(buf, 0, TB_FRAME_SIZE);
+	cpu_to_be32_array((__be32 *)buf, (const u32 *)&read_pkg,
+			  sizeof(read_pkg) / 4);
+	*(__be32 *)(buf + sizeof(read_pkg)) = tb_crc(buf, sizeof(read_pkg));
+	pkg->frame.eof = TB_CFG_PKG_READ;
+	pkg->frame.size = sizeof(read_pkg) + 4;
+	tb_ctl_rx_callback(rx, &pkg->frame, false);
+}
+
+static struct tb_ctl *tb_ctl_test_alloc_ctl(struct kunit *test,
+					    const char *name,
+					    struct tb_ring **rx_out,
+					    struct ctl_pkg **pkg_out,
+					    u8 **buf_out)
+{
+	struct device *dev = kunit_device_register(test, name);
+	struct tb_nhi *nhi;
+	struct tb_ring *rx;
+	struct tb_ctl *ctl;
+	struct ctl_pkg *pkg;
+	u8 *buf;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	rx = kunit_kzalloc(test, sizeof(*rx), GFP_KERNEL);
+	ctl = kunit_kzalloc(test, sizeof(*ctl), GFP_KERNEL);
+	pkg = kunit_kzalloc(test, sizeof(*pkg), GFP_KERNEL);
+	buf = kunit_kzalloc(test, TB_FRAME_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	KUNIT_ASSERT_NOT_NULL(test, rx);
+	KUNIT_ASSERT_NOT_NULL(test, ctl);
+	KUNIT_ASSERT_NOT_NULL(test, pkg);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+
+	nhi->dev = dev;
+	spin_lock_init(&rx->lock);
+	rx->running = false;
+	ctl->nhi = nhi;
+	ctl->rx = rx;
+	ctl->running = true;
+	mutex_init(&ctl->request_queue_lock);
+	INIT_LIST_HEAD(&ctl->request_queue);
+
+	pkg->ctl = ctl;
+	pkg->buffer = buf;
+
+	*rx_out = rx;
+	*pkg_out = pkg;
+	*buf_out = buf;
+	return ctl;
+}
+
+static void tb_ctl_test_rx_callback_single_completion(struct kunit *test)
+{
+	struct tb_ctl_test_req_ctx *ctx;
+	struct tb_cfg_request *req;
+	struct tb_ring *rx;
+	struct ctl_pkg *pkg;
+	struct tb_ctl *ctl;
+	u8 *buf;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	init_completion(&ctx->done);
+	ctx->copy_complete_on = 1;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, tb_ctl_tx, tb_ctl_test_tx_stub);
+
+	ctl = tb_ctl_test_alloc_ctl(test, "tb_ctl_dup_rx", &rx, &pkg, &buf);
+	req = tb_cfg_request_alloc();
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	req->match = tb_ctl_test_req_match;
+	req->copy = tb_ctl_test_req_copy;
+	req->response = ctx;
+
+	KUNIT_ASSERT_EQ(test, tb_cfg_request(ctl, req, tb_ctl_test_req_cb, ctx), 0);
+	KUNIT_EXPECT_TRUE(test, tb_cfg_request_is_active(req));
+	KUNIT_EXPECT_EQ(test, kref_read(&req->kref), 2U);
+
+	/* First RX completes and atomically unlinks req before work runs. */
+	tb_ctl_test_deliver_rx_read(rx, pkg, buf);
+	KUNIT_EXPECT_EQ(test, ctx->copy_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, tb_cfg_request_is_active(req));
+	KUNIT_EXPECT_TRUE(test, list_empty(&req->list));
+
+	/* Duplicate RX before flush_work must not re-enter match/copy. */
+	tb_ctl_test_deliver_rx_read(rx, pkg, buf);
+	KUNIT_EXPECT_EQ(test, ctx->match_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->copy_calls, 1U);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->done, HZ), 0UL);
+	flush_work(&req->work);
+	KUNIT_EXPECT_EQ(test, ctx->callback_calls, 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&req->kref), 1U);
+
+	/* Duplicate RX after completion/stack pop must be ignored safely. */
+	req->request = NULL;
+	req->response = NULL;
+	tb_ctl_test_deliver_rx_read(rx, pkg, buf);
+	KUNIT_EXPECT_EQ(test, ctx->match_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->copy_calls, 1U);
+
+	tb_cfg_request_put(req);
+}
+
+static void tb_ctl_test_rx_callback_multipacket(struct kunit *test)
+{
+	struct tb_ctl_test_req_ctx *ctx;
+	struct tb_cfg_request *req;
+	struct tb_ring *rx;
+	struct ctl_pkg *pkg;
+	struct tb_ctl *ctl;
+	u8 *buf;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	init_completion(&ctx->done);
+	ctx->copy_complete_on = 2;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, tb_ctl_tx, tb_ctl_test_tx_stub);
+
+	ctl = tb_ctl_test_alloc_ctl(test, "tb_ctl_multi_rx", &rx, &pkg, &buf);
+	req = tb_cfg_request_alloc();
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	req->match = tb_ctl_test_req_match;
+	req->copy = tb_ctl_test_req_copy;
+	req->response = ctx;
+
+	KUNIT_ASSERT_EQ(test, tb_cfg_request(ctl, req, tb_ctl_test_req_cb, ctx), 0);
+
+	/* Packet 1 keeps request active on queue. */
+	tb_ctl_test_deliver_rx_read(rx, pkg, buf);
+	KUNIT_EXPECT_EQ(test, ctx->copy_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, tb_cfg_request_is_active(req));
+	KUNIT_EXPECT_FALSE(test, list_empty(&req->list));
+
+	/* Packet 2 completes and dequeues request; packet 3 is ignored. */
+	tb_ctl_test_deliver_rx_read(rx, pkg, buf);
+	KUNIT_EXPECT_EQ(test, ctx->copy_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, tb_cfg_request_is_active(req));
+	KUNIT_EXPECT_TRUE(test, list_empty(&req->list));
+
+	tb_ctl_test_deliver_rx_read(rx, pkg, buf);
+	KUNIT_EXPECT_EQ(test, ctx->copy_calls, 2U);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->done, HZ), 0UL);
+	flush_work(&req->work);
+	KUNIT_EXPECT_EQ(test, ctx->callback_calls, 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&req->kref), 1U);
+
+	tb_cfg_request_put(req);
+}
+
+static void tb_ctl_test_tx_failure_and_no_response(struct kunit *test)
+{
+	struct tb_ctl_test_req_ctx *ctx;
+	struct tb_cfg_request *req;
+	struct tb_ring *rx;
+	struct ctl_pkg *pkg;
+	struct tb_ctl *ctl;
+	u8 *buf;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	init_completion(&ctx->done);
+	ctx->copy_complete_on = 1;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, tb_ctl_tx, tb_ctl_test_tx_stub);
+
+	ctl = tb_ctl_test_alloc_ctl(test, "tb_ctl_tx_noresp", &rx, &pkg, &buf);
+
+	/* TX failure never exposes req on request_queue or schedules work. */
+	ctx->tx_ret = -ENOMEM;
+	req = tb_cfg_request_alloc();
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	req->match = tb_ctl_test_req_match;
+	req->copy = tb_ctl_test_req_copy;
+	req->response = ctx;
+
+	KUNIT_EXPECT_EQ(test, tb_cfg_request(ctl, req, tb_ctl_test_req_cb, ctx),
+			-ENOMEM);
+	KUNIT_EXPECT_FALSE(test, tb_cfg_request_is_active(req));
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctl->request_queue));
+	KUNIT_EXPECT_NULL(test, req->ctl);
+	KUNIT_EXPECT_EQ(test, kref_read(&req->kref), 1U);
+	tb_cfg_request_put(req);
+
+	/*
+	 * No-response request (like __tb_xdomain_response) is not queued on
+	 * request_queue, cannot be matched by RX frames, and survives callback
+	 * dropping the caller reference while work drops its own reference.
+	 */
+	ctx->tx_ret = 0;
+	req = tb_cfg_request_alloc();
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	req->match = tb_ctl_test_req_match;
+	req->copy = tb_ctl_test_req_copy;
+	req->response = NULL;
+	ctx->put_in_cb = req;
+	/* Extra test reference so we can flush_work() and inspect kref. */
+	tb_cfg_request_get(req);
+
+	KUNIT_ASSERT_EQ(test, tb_cfg_request(ctl, req, tb_ctl_test_req_cb, ctx), 0);
+	KUNIT_EXPECT_FALSE(test, tb_cfg_request_is_active(req));
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctl->request_queue));
+	KUNIT_EXPECT_NULL(test, req->ctl);
+
+	tb_ctl_test_deliver_rx_read(rx, pkg, buf);
+	KUNIT_EXPECT_EQ(test, ctx->match_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->copy_calls, 0U);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->done, HZ), 0UL);
+	flush_work(&req->work);
+	KUNIT_EXPECT_EQ(test, ctx->callback_calls, 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&req->kref), 1U);
+
+	tb_cfg_request_put(req);
+}
+
+static void tb_ctl_test_cancel_balances_kref(struct kunit *test)
+{
+	struct tb_ctl_test_req_ctx *ctx;
+	struct tb_cfg_request *req;
+	struct tb_ring *rx;
+	struct ctl_pkg *pkg;
+	struct tb_ctl *ctl;
+	u8 *buf;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	init_completion(&ctx->done);
+	ctx->copy_complete_on = 1;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, tb_ctl_tx, tb_ctl_test_tx_stub);
+
+	ctl = tb_ctl_test_alloc_ctl(test, "tb_ctl_cancel", &rx, &pkg, &buf);
+
+	/* Cancel while active on request_queue drops the queue ref cleanly. */
+	req = tb_cfg_request_alloc();
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	req->match = tb_ctl_test_req_match;
+	req->copy = tb_ctl_test_req_copy;
+	req->response = ctx;
+
+	KUNIT_ASSERT_EQ(test, tb_cfg_request(ctl, req, tb_ctl_test_req_cb, ctx), 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&req->kref), 2U);
+	tb_cfg_request_cancel(req, -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, tb_cfg_request_is_active(req));
+	KUNIT_EXPECT_TRUE(test, tb_cfg_request_is_canceled(req));
+	KUNIT_EXPECT_EQ(test, req->result.err, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, kref_read(&req->kref), 1U);
+	tb_cfg_request_put(req);
+
+	/* Cancel racing with RX completion balances the transferred work ref. */
+	req = tb_cfg_request_alloc();
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	req->match = tb_ctl_test_req_match;
+	req->copy = tb_ctl_test_req_copy;
+	req->response = ctx;
+
+	KUNIT_ASSERT_EQ(test, tb_cfg_request(ctl, req, tb_ctl_test_req_cb, ctx), 0);
+	tb_ctl_test_deliver_rx_read(rx, pkg, buf);
+	tb_cfg_request_cancel(req, -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, tb_cfg_request_is_active(req));
+	KUNIT_EXPECT_TRUE(test, tb_cfg_request_is_canceled(req));
+	KUNIT_EXPECT_EQ(test, req->result.err, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, kref_read(&req->kref), 1U);
+	tb_cfg_request_put(req);
+}
+
 static struct kunit_case tb_ctl_test_cases[] = {
 	KUNIT_CASE(tb_ctl_test_cfg_rw_length_bounds),
 	KUNIT_CASE(tb_ctl_test_short_rx_frames),
 	KUNIT_CASE(tb_ctl_test_rx_callback_drops_invalid_sizes),
 	KUNIT_CASE(tb_ctl_test_drain_requests_clears_active_and_krefs),
+	KUNIT_CASE(tb_ctl_test_rx_callback_single_completion),
+	KUNIT_CASE(tb_ctl_test_rx_callback_multipacket),
+	KUNIT_CASE(tb_ctl_test_tx_failure_and_no_response),
+	KUNIT_CASE(tb_ctl_test_cancel_balances_kref),
 	{}
 };
 
