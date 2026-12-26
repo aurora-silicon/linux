@@ -1090,8 +1090,9 @@ struct apple_dcp {
 	const struct dcp_method_entry *v27_methods;
 	/*
 	 * The primary plane offers only formats with alpha: the firmware blends
-	 * XRGB's X byte as alpha (H17G, and T8142/T6041 on firmware 27), unless
-	 * the opaque-X property is sent (iomfb_v27_opaque_x_id()).
+	 * XRGB's X byte as alpha (H17G, and T8140/T8142/T6041 on firmware 27),
+	 * unless the opaque-X property is sent and verified for the build
+	 * (iomfb_v27_opaque_x_offers_xrgb()).
 	 */
 	bool xrgb_alpha_only;
 	/*

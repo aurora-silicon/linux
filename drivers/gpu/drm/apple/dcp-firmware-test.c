@@ -1667,8 +1667,9 @@ static void dcp_ext_idle_legacy_domains_off(struct kunit *test)
 
 /*
  * The probe flags behind the opaque-X property: which primaries offer only
- * alpha formats and which panels send it, per SoC and firmware, and the id
- * that follows from them (0x4f on 27.2, none on 27.0).
+ * alpha formats and which panels send it, per SoC and firmware, the id
+ * that follows from them (0x4f on 27.2, none on 27.0), and whether XRGB is
+ * offered on the strength of a verified build.
  */
 static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 {
@@ -1680,29 +1681,41 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		const char *table;
 		bool alpha_only, x_alpha;
 		u32 id;
+		bool offers_xrgb;
 	} rows[] = {
 #define DEF DCP_IOMFB_METHODS_DEFAULT
 #define V27 DCP_FIRMWARE_V_27_0
 		/* T8142 on firmware 27 runs the default profile. */
-		{ "t8142", &apple_dcp_hw_t8142, DEF, V27, "27.2.0", true, true, 0x4f },
-		{ "t8142", &apple_dcp_hw_t8142, DEF, V27, "27.0.0", true, true, 0 },
+		{ "t8142", &apple_dcp_hw_t8142, DEF, V27, "27.2.0", true, true, 0x4f, true },
+		{ "t8142", &apple_dcp_hw_t8142, DEF, V27, "27.0.0", true, true, 0, false },
 		/* T8142 on its H17P 26.x firmware: H17G, alpha only, no property. */
 		{ "t8142", &apple_dcp_hw_t8142, DCP_IOMFB_METHODS_H17G,
-		  DCP_FIRMWARE_H17P, NULL, true, true, 0 },
-		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.2.0", true, true, 0x4f },
-		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.0.0", true, true, 0 },
+		  DCP_FIRMWARE_H17P, NULL, true, true, 0, false },
+		/*
+		 * T8140 on firmware 27.2 (H17P table): sends 0x4f, stays
+		 * alpha-only until verified.
+		 */
+		{ "t8140", &apple_dcp_hw_t8140, DEF, V27, "27.2.0", true, true, 0x4f, false },
+		/* T8140 on 26.x H17P firmware: keeps H17P's own opaque-X path. */
+		{ "t8140", &apple_dcp_hw_t8140, DEF, DCP_FIRMWARE_H17P, NULL,
+		  false, false, 0, false },
+		/* T8140 external on 27.2: untouched. */
+		{ "t8140-ext", &apple_dcp_hw_t8140_dcpext_v27, DEF, V27, "27.2.0",
+		  false, false, 0, false },
+		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.2.0", true, true, 0x4f, true },
+		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.0.0", true, true, 0, false },
 		/* T6041 on its desktop 26.x firmware: neither. */
 		{ "t6041", &apple_dcp_hw_t6041, DEF, DCP_FIRMWARE_V_26_6_DESKTOP, NULL,
-		  false, false, 0 },
+		  false, false, 0, false },
 		/* T6050: XRGB offered, property sent on 27.2. */
-		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.2.0", false, true, 0x4f },
-		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.0.0", false, true, 0 },
+		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.2.0", false, true, 0x4f, true },
+		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.0.0", false, true, 0, false },
 		/* T8152: as T6050. */
-		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.2.0", false, true, 0x4f },
-		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.0.0", false, true, 0 },
+		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.2.0", false, true, 0x4f, true },
+		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.0.0", false, true, 0, false },
 		/* Other 27.2 panels: untouched. */
-		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.2.0", false, false, 0 },
-		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0 },
+		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.2.0", false, false, 0, false },
+		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0, false },
 #undef V27
 #undef DEF
 	};
@@ -1715,7 +1728,9 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		dcp->hw = *rows[i].hw;
 		dcp->hw.iomfb_method_profile = rows[i].profile;
 		dcp->fw_compat = rows[i].fw;
-		dcp->v27_methods = rows[i].table ? iomfb_v27_methods(rows[i].table) : NULL;
+		dcp->v27_methods = rows[i].table ?
+			iomfb_v27_variant_methods(rows[i].table, rows[i].hw->v27_variant) :
+			NULL;
 		dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity),
 						    GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
@@ -1726,9 +1741,9 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 				    "%s row %u", rows[i].name, i);
 		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_id(dcp), rows[i].id,
 				    "%s row %u", rows[i].name, i);
-		/* XRGB is offered where the id is known; only 27.2 has one, verified. */
+		/* XRGB is offered only when the id is verified for the build table. */
 		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_offers_xrgb(dcp),
-				    rows[i].id != 0, "%s row %u", rows[i].name, i);
+				    rows[i].offers_xrgb, "%s row %u", rows[i].name, i);
 		/* The panel is what sends it. */
 		dcp->panel_identity = NULL;
 		KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
