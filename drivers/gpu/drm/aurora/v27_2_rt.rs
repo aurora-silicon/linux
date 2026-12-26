@@ -307,6 +307,13 @@ impl Tier3QueueCursor {
 }
 
 #[derive(Copy, Clone, Debug)]
+struct Tier3CompFlight {
+    stamp: u64,
+    ord: u64,
+    failed: bool,
+}
+
+#[derive(Copy, Clone, Debug)]
 struct Tier3RenderFlight {
     stamp: u64,
     /// The stamp of its TA command, from the TA queue's own counter.
@@ -332,7 +339,7 @@ pub(crate) struct Tier3CursorGate {
     comp_cursor: [Tier3QueueCursor; COMP_QUEUES],
     ta_cursor: Tier3QueueCursor,
     fs_cursors: [Tier3QueueCursor; FS_QUEUES],
-    comp_flights: [[(u64, u64); COMP_FLIGHT_RING]; COMP_QUEUES],
+    comp_flights: [[Tier3CompFlight; COMP_FLIGHT_RING]; COMP_QUEUES],
     comp_head: [usize; COMP_QUEUES],
     comp_len: [usize; COMP_QUEUES],
     comp_retired_stamp: [u64; COMP_QUEUES],
@@ -381,9 +388,34 @@ impl Tier3CursorGate {
     pub(crate) fn push_compute(&mut self, qi: usize, stamp: u64, comp_ordinal: u64) {
         if self.comp_len[qi] < COMP_FLIGHT_RING {
             let idx = (self.comp_head[qi] + self.comp_len[qi]) & (COMP_FLIGHT_RING - 1);
-            self.comp_flights[qi][idx] = (stamp, comp_ordinal);
+            self.comp_flights[qi][idx] = Tier3CompFlight {
+                stamp,
+                ord: comp_ordinal,
+                failed: false,
+            };
             self.comp_len[qi] += 1;
         }
+    }
+
+    pub(crate) fn mark_compute_flight_failed(
+        &mut self,
+        qi: usize,
+        stamp_val: u64,
+    ) -> Option<u64> {
+        if qi >= COMP_QUEUES {
+            return None;
+        }
+        let mut i = 0;
+        while i < self.comp_len[qi] {
+            let idx = (self.comp_head[qi] + i) & (COMP_FLIGHT_RING - 1);
+            let f = &mut self.comp_flights[qi][idx];
+            if ((f.stamp as u32) & 0x00ff_ffff) == ((stamp_val as u32) & 0x00ff_ffff) {
+                f.failed = true;
+                return Some(f.stamp);
+            }
+            i += 1;
+        }
+        None
     }
 
     pub(crate) fn pop_back_compute(&mut self, qi: usize) {
@@ -472,6 +504,8 @@ impl Tier3CursorGate {
     }
 
     /// Returns `(completed_stamp, epilogue_pending)` for compute DM queue `qi`.
+    /// Flights marked failed by `ChannelError` recovery may retire on cursor advance even if
+    /// firmware skips `fw_stamp`.
     pub(crate) fn completed_compute_q(
         &mut self,
         qi: usize,
@@ -480,12 +514,12 @@ impl Tier3CursorGate {
     ) -> (u64, bool) {
         let retired_ord = self.comp_cursor[qi].advance_raw(raw_pos, QUEUE_CAPACITY);
         while self.comp_len[qi] != 0 {
-            let (stamp, ord) = self.comp_flights[qi][self.comp_head[qi]];
-            let covered = Self::covers(fw_stamp, stamp);
-            if !covered || ord > retired_ord {
-                return (self.comp_retired_stamp[qi], covered);
+            let f = self.comp_flights[qi][self.comp_head[qi]];
+            let covered = Self::covers(fw_stamp, f.stamp);
+            if (!f.failed && !covered) || f.ord > retired_ord {
+                return (self.comp_retired_stamp[qi], covered || f.failed);
             }
-            self.comp_retired_stamp[qi] = self.comp_retired_stamp[qi].max(stamp);
+            self.comp_retired_stamp[qi] = self.comp_retired_stamp[qi].max(f.stamp);
             self.comp_head[qi] = (self.comp_head[qi] + 1) & (COMP_FLIGHT_RING - 1);
             self.comp_len[qi] -= 1;
         }
@@ -4841,10 +4875,10 @@ impl Tier3Runtime {
                             blocked = true;
                             break;
                         }
-                        let comp_qi = COMP_EVENT_SLOTS
+                        let comp_qi_opt = COMP_EVENT_SLOTS
                             .iter()
-                            .position(|&es| es == event_slot)
-                            .unwrap_or(0);
+                            .position(|&es| es == event_slot);
+                        let comp_qi = comp_qi_opt.unwrap_or(0);
                         let fs_qi_opt = tier3_fs_queue_for_slot(event_slot);
                         let fs_qi_log = fs_qi_opt.unwrap_or(0);
                         let queue_va = {
@@ -4852,7 +4886,7 @@ impl Tier3Runtime {
                             match pipe_type {
                                 0 => s.ta_queue.queue.gpu_va,
                                 1 => fs_qi_opt.map_or(0, |qi| s.fs_queues[qi].queue.gpu_va),
-                                2 => s.compute_queues[comp_qi].queue.gpu_va,
+                                2 => comp_qi_opt.map_or(0, |qi| s.compute_queues[qi].queue.gpu_va),
                                 _ => 0,
                             }
                         };
@@ -4914,14 +4948,21 @@ impl Tier3Runtime {
                         let err = if error_type == 1 { ETIMEDOUT } else { EIO };
                         let stamp_val = u64::from(event_value >> 8);
                         if pipe_type == 2 {
-                            let _ = self.comp_slots[comp_qi].mark_entry_failed(stamp_val, err);
-                        } else if pipe_type == 1 {
-                            if let Some(fs_qi) = fs_qi_opt {
-                                if let Some(global_stamp) = self
+                            if let Some(comp_qi) = comp_qi_opt {
+                                let target = self
                                     .cursor_gate
                                     .lock()
-                                    .mark_render_flight_failed(fs_qi, stamp_val)
-                                {
+                                    .mark_compute_flight_failed(comp_qi, stamp_val)
+                                    .unwrap_or(stamp_val);
+                                let _ = self.comp_slots[comp_qi].mark_entry_failed(target, err);
+                            }
+                        } else if pipe_type == 1 {
+                            if let Some(fs_qi) = fs_qi_opt {
+                                let global_stamp = self
+                                    .cursor_gate
+                                    .lock()
+                                    .mark_render_flight_failed(fs_qi, stamp_val);
+                                if let Some(global_stamp) = global_stamp {
                                     let _ = self.render_slot.mark_entry_failed(global_stamp, err);
                                 }
                             }

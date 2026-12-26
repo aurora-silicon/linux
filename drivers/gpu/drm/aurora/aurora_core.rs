@@ -17913,6 +17913,7 @@ mod tests {
 
     #[test]
     fn test_tier3_tiling_error_after_failed_submit() {
+        use kernel::dma_fence::RawDmaFence;
         let slot = stamp_slot!(v27_2_rt::FS_EVENT_SLOT);
         let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
 
@@ -17947,13 +17948,21 @@ mod tests {
         // A TA command of a failed submission belongs to no render.
         eqs!(g.render_stamp_of_ta(2) => None, g.render_stamp_of_ta(3) => None);
 
-        // The flight of the failed render still waits for its 3D stamp.
+        // The flight of the failed render still waits for its 3D stamp, and retiring s1
+        // must not retire s2 before firmware advances its cursor.
         let mut fs = [(1u32, 1u64, 1u64); 4];
         fs[1].0 = 2;
         eqs!(g.completed_render_q(5, |qi| fs[qi], |_, _| {}) => (s1, false));
+        eqs!(slot.retire_hardirq(s1, 1) => 1);
+        checks!(
+            shim::fence_is_signaled(f1.raw()),
+            !shim::fence_is_signaled(f2.raw()),
+            !shim::fence_is_signaled(f3.raw()),
+            !shim::fence_is_signaled(f4.raw())
+        );
         fs[1] = (2, 2, 2);
         eqs!(g.completed_render_q(5, |qi| fs[qi], |_, _| {}) => (s4, false));
-        eqs!(slot.retire_hardirq(s4, 1) => 4);
+        eqs!(slot.retire_hardirq(s4, 1) => 3);
         eqs!(
             c4_fence_err(&f1) => 0,
             c4_fence_err(&f2) => EIO.to_errno(),
@@ -17972,6 +17981,68 @@ mod tests {
             g.render_stamp_of_ta(0) => None,
             g.render_stamp_of_ta(1) => Some(6)
         );
+    }
+
+    #[test]
+    fn test_mark_entry_failed_waits_for_hw_retire() {
+        use kernel::dma_fence::RawDmaFence;
+        use shim::fence_is_signaled as is_sig;
+        let slot = stamp_slot!(v27_2_rt::COMP_EVENT_SLOTS[0], 0);
+        let ((f1, s1), (f2, s2), (f3, s3)) =
+            (ok!(slot.push(true)), ok!(slot.push(true)), ok!(slot.push(true)));
+
+        // Marking the head entry failed via mark_entry_failed must NOT retire early.
+        checks!(slot.mark_entry_failed(s1, EIO));
+        eqs!(slot.retire_hardirq(0, 1) => 0, slot.in_flight() => 3, slot.retired_lockless() => 0);
+        checks!(!is_sig(f1.raw()), !is_sig(f2.raw()), !is_sig(f3.raw()));
+
+        // Marking s2 with a distinct error still waits for s2 to retire in hardware.
+        checks!(slot.mark_entry_failed(s2, ETIMEDOUT));
+        eqs!(slot.retire_hardirq(s1, 1) => 1, slot.in_flight() => 2, slot.retired_lockless() => s1);
+        checks!(is_sig(f1.raw()), !is_sig(f2.raw()), !is_sig(f3.raw()));
+        eqs!(c4_fence_err(&f1) => EIO.to_errno());
+
+        // Contrast with fail_entry: once s2 retires in hardware, s3 (fail_entry) retires too.
+        checks!(slot.fail_entry(s3, EIO));
+        checks!(!is_sig(f2.raw()), !is_sig(f3.raw()));
+        eqs!(slot.retire_hardirq(s2, 1) => 2, slot.in_flight() => 0);
+        checks!(is_sig(f2.raw()), is_sig(f3.raw()));
+        eqs!(c4_fence_err(&f2) => ETIMEDOUT.to_errno(), c4_fence_err(&f3) => EIO.to_errno());
+
+        // Full abort preserves the more specific pending error set by mark_entry_failed.
+        let (f4, s4) = ok!(slot.push(true));
+        checks!(slot.mark_entry_failed(s4, ETIMEDOUT));
+        eqs!(slot.retire_hardirq(s3, 1) => 0);
+        checks!(!is_sig(f4.raw()));
+        slot.abort_all(EIO);
+        checks!(is_sig(f4.raw()));
+        eqs!(c4_fence_err(&f4) => ETIMEDOUT.to_errno(), slot.in_flight() => 0);
+    }
+
+    #[test]
+    fn test_tier3_compute_flight_failed_retires_on_cursor() {
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
+        g.push_compute(1, 1, 1);
+        g.push_compute(1, 2, 2);
+        eqs!(g.mark_compute_flight_failed(1, 1) => Some(1));
+        eqs!(g.mark_compute_flight_failed(1, 99) => None);
+
+        // Before the DM retired cursor advances, the failed flight stays pending with epilogue set.
+        eqs!(g.completed_compute_q(1, 0, 0) => (0, true));
+        checks!(g.compute_outstanding());
+
+        // Once the DM cursor advances past the failed flight, it retires even if fw_stamp stayed 0.
+        eqs!(g.completed_compute_q(1, 1, 0) => (1, false));
+        // The following non-failed flight still waits for both fw_stamp and cursor.
+        eqs!(g.completed_compute_q(1, 2, 0) => (1, false));
+        eqs!(g.completed_compute_q(1, 2, 2) => (2, false));
+        checks!(!g.compute_outstanding());
+
+        // 24-bit wire wrap matching.
+        let wrap = 1u64 << 24;
+        g.push_compute(1, wrap + 2, 3);
+        eqs!(g.mark_compute_flight_failed(1, 2) => Some(wrap + 2));
+        eqs!(g.completed_compute_q(1, 3, 0) => (wrap + 2, false));
     }
 
     #[test]
