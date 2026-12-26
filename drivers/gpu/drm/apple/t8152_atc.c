@@ -514,15 +514,11 @@ static int atc_power_down_common(struct t8152_display *disp,
 }
 
 /* Cold start: the PHY's power, the common block and AUX, then the lanes at HBR. */
-static int atc_activate(struct t8152_display *disp)
+int t8152_atc_port_activate(struct t8152_display *disp,
+			    struct t8152_atc_port *atc)
 {
-	struct t8152_atc *ctrl = disp->phy_priv;
-	struct t8152_atc_owners *owners = atc_get_owners(ctrl);
-	struct t8152_atc_port *atc = ctrl->cur;
 	int ret;
 
-	if (READ_ONCE(owners->owner[atc->index]) != disp->dev)
-		return -EBUSY;
 	if (atc->active)
 		return 0;
 	if (!atc->tunable[0] || !atc->tunable[1])
@@ -602,12 +598,21 @@ fail:
 	return -EIO;
 }
 
-/* Power the PHY down, its power included. */
-static int atc_deactivate(struct t8152_display *disp)
+static int atc_activate(struct t8152_display *disp)
 {
 	struct t8152_atc *ctrl = disp->phy_priv;
 	struct t8152_atc_owners *owners = atc_get_owners(ctrl);
 	struct t8152_atc_port *atc = ctrl->cur;
+
+	if (READ_ONCE(owners->owner[atc->index]) != disp->dev)
+		return -EBUSY;
+	return t8152_atc_port_activate(disp, atc);
+}
+
+/* Power the PHY down, its power included. */
+int t8152_atc_port_deactivate(struct t8152_display *disp,
+			      struct t8152_atc_port *atc)
+{
 	int ret;
 
 	if (!atc->active)
@@ -622,6 +627,22 @@ static int atc_deactivate(struct t8152_display *disp)
 	ret = atc_power_down_common(disp, atc);
 	if (atc->active)
 		return ret;
+	dev_info(disp->dev, "ATC%u: powered down: %d\n", atc->index, ret);
+	return ret;
+}
+
+static int atc_deactivate(struct t8152_display *disp)
+{
+	struct t8152_atc *ctrl = disp->phy_priv;
+	struct t8152_atc_owners *owners = atc_get_owners(ctrl);
+	struct t8152_atc_port *atc = ctrl->cur;
+	int ret;
+
+	if (!atc->active)
+		return 0;
+	ret = t8152_atc_port_deactivate(disp, atc);
+	if (atc->active)
+		return ret;
 	/* Release ownership immediately once the sink is actually unplugged. */
 	{
 		bool flipped;
@@ -633,13 +654,12 @@ static int atc_deactivate(struct t8152_display *disp)
 				WRITE_ONCE(owners->owner[atc->index], NULL);
 		}
 	}
-	dev_info(disp->dev, "ATC%u: powered down: %d\n", atc->index, ret);
 	return ret;
 }
 
-static int atc_set_link_rate(struct t8152_display *disp, u32 rate)
+int t8152_atc_port_set_link_rate(struct t8152_display *disp,
+				 struct t8152_atc_port *atc, u32 rate)
 {
-	struct t8152_atc_port *atc = atc_cur(disp);
 	u32 r;
 	int ret;
 
@@ -665,10 +685,14 @@ static int atc_set_link_rate(struct t8152_display *disp, u32 rate)
 	return atc_dp_start(disp, atc, r);
 }
 
-static int atc_set_route(struct t8152_display *disp, bool enable)
+static int atc_set_link_rate(struct t8152_display *disp, u32 rate)
 {
-	struct t8152_atc_port *atc = atc_cur(disp);
+	return t8152_atc_port_set_link_rate(disp, atc_cur(disp), rate);
+}
 
+int t8152_atc_port_set_route(struct t8152_display *disp,
+			     struct t8152_atc_port *atc, bool enable)
+{
 	if (!enable)
 		return atc_route_stop(disp, atc);
 	if (!atc->active)
@@ -677,6 +701,11 @@ static int atc_set_route(struct t8152_display *disp, bool enable)
 		return -EIO;
 	mdelay(5);
 	return 0;
+}
+
+static int atc_set_route(struct t8152_display *disp, bool enable)
+{
+	return t8152_atc_port_set_route(disp, atc_cur(disp), enable);
 }
 
 /*
@@ -688,10 +717,11 @@ static const u32 atc_drive_presets[16] = {
 	0x011, 0x38f, 0x025, 0x025, 0x000, 0x025, 0x025, 0x025,
 };
 
-static int atc_set_drive(struct t8152_display *disp,
-			 const struct t8152_drive_settings *settings, u32 count)
+int t8152_atc_port_set_drive(struct t8152_display *disp,
+			     struct t8152_atc_port *atc,
+			     const struct t8152_drive_settings *settings,
+			     u32 count)
 {
-	struct t8152_atc_port *atc = atc_cur(disp);
 	u32 presets[4];
 
 	if (!count)
@@ -721,6 +751,12 @@ static int atc_set_drive(struct t8152_display *disp,
 	return 0;
 }
 
+static int atc_set_drive(struct t8152_display *disp,
+			 const struct t8152_drive_settings *settings, u32 count)
+{
+	return t8152_atc_port_set_drive(disp, atc_cur(disp), settings, count);
+}
+
 static void atc_set_orientation(struct t8152_display *disp, bool flipped)
 {
 	struct t8152_atc_port *atc = atc_cur(disp);
@@ -744,9 +780,9 @@ static u32 atc_max_lane_count(struct t8152_display *disp)
  * the read, so this runs while the firmware does no AUX itself (display
  * off, HPD not asserted yet).
  */
-static int atc_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
+int t8152_atc_port_read_edid(struct t8152_display *disp,
+			     struct t8152_atc_port *atc, u8 *buf, size_t size)
 {
-	struct t8152_atc_port *atc = atc_cur(disp);
 	bool was_started = atc->route_started;
 	int ret;
 
@@ -774,6 +810,11 @@ static int atc_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
 out:
 	mutex_unlock(&atc_aux_lock);
 	return ret;
+}
+
+static int atc_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
+{
+	return t8152_atc_port_read_edid(disp, atc_cur(disp), buf, size);
 }
 
 static void atc_release_pending_next_locked(struct t8152_display *disp,
@@ -938,46 +979,17 @@ static bool atc_link_up(u32 cfg)
 	return (cfg & 0x1f) == 0x1b;
 }
 
-static int atc_port_init(struct t8152_display *disp, struct t8152_atc *atc,
-			 struct device_node *np, void __iomem *dp_clock)
+static void atc_port_adopt_boot(struct t8152_display *disp,
+				struct t8152_atc_port *port)
 {
-	struct t8152_atc_port *port = &atc->port[atc->nports];
 	u32 cfg, r;
-
-	port->base = atc_map(disp, np, "atc");
-	port->ps = atc_map(disp, np, "atc-ps");
-	port->psd = atc_map(disp, np, "atc-psd");
-	if (!port->base || !port->ps || !port->psd)
-		return -ENOMEM;
-	port->phy = devm_of_phy_optional_get(disp->dev, np, NULL);
-	if (IS_ERR(port->phy))
-		return dev_err_probe(disp->dev, PTR_ERR(port->phy), "%pOF: no PHY\n", np);
-	/* The node without ports is ATC3's (J873g back-right). */
-	port->dfp = 3;
-	of_property_read_u32(np, "apple,dfp-endpoint", &port->dfp);
-	port->index = port->dfp;
-	port->lanes = 4;
-	port->next_lanes = 4;
-	if (port->index >= 4)
-		return -EINVAL;
-	port->dp_clock = dp_clock + port->index * 8;
-	port->aux = &atc->aux;
-	port->tunable[0] = of_get_property(np, "apple,tunable-pre",
-					   &port->tunable_len[0]);
-	port->tunable[1] = of_get_property(np, "apple,tunable-post",
-					   &port->tunable_len[1]);
-	port->tunable_len[0] /= sizeof(__be32);
-	port->tunable_len[1] /= sizeof(__be32);
-	atc->nports++;
 
 	if (!atc_powered(port->ps, port->psd)) {
 		dev_info(disp->dev, "ATC%u: powered down\n", port->index);
-		return 0;
+		return;
 	}
-	/* A different DCP may already be driving this port. */
-	if (atc_get_owners(atc)->owner[port->index] ||
-	    !atc_routed(port->base, disp->dp_source))
-		return 0;
+	if (!atc_routed(port->base, disp->dp_source))
+		return;
 	cfg = readl(port->base + ATC_CFG);
 	port->active = atc_link_up(cfg);
 	/*
@@ -987,7 +999,7 @@ static int atc_port_init(struct t8152_display *disp, struct t8152_atc *atc,
 	if (port->active && phy_power_on(port->phy)) {
 		dev_info(disp->dev, "ATC%u: runs USB4\n", port->index);
 		port->active = false;
-		return 0;
+		return;
 	}
 	if ((readl(port->base + 0x4c) & 0x1f) == 0x10 ||
 	    (readl(port->base + 0x4c) & 0x1f) == 0x11) {
@@ -1013,6 +1025,55 @@ static int atc_port_init(struct t8152_display *disp, struct t8152_atc *atc,
 		 "ATC%u: inherited state: active %d, rate %#x, route %d, reversed %d (cfg %#x)\n",
 		 port->index, port->active, port->link_rate, port->route_started,
 		 port->swap, cfg);
+}
+
+static int atc_port_setup(struct t8152_display *disp,
+			  struct t8152_atc_port *port, struct device_node *np,
+			  void __iomem *dp_clock, struct t8152_aux *aux,
+			  u32 default_dfp)
+{
+	port->base = atc_map(disp, np, "atc");
+	port->ps = atc_map(disp, np, "atc-ps");
+	port->psd = atc_map(disp, np, "atc-psd");
+	if (!port->base || !port->ps || !port->psd)
+		return -ENOMEM;
+	port->phy = devm_of_phy_optional_get(disp->dev, np, NULL);
+	if (IS_ERR(port->phy))
+		return dev_err_probe(disp->dev, PTR_ERR(port->phy), "%pOF: no PHY\n", np);
+	port->dfp = default_dfp;
+	of_property_read_u32(np, "apple,dfp-endpoint", &port->dfp);
+	port->index = port->dfp;
+	port->lanes = 4;
+	port->next_lanes = 4;
+	if (port->index >= 4)
+		return -EINVAL;
+	port->dp_clock = dp_clock + port->index * 8;
+	port->aux = aux;
+	port->tunable[0] = of_get_property(np, "apple,tunable-pre",
+					   &port->tunable_len[0]);
+	port->tunable[1] = of_get_property(np, "apple,tunable-post",
+					   &port->tunable_len[1]);
+	port->tunable_len[0] /= sizeof(__be32);
+	port->tunable_len[1] /= sizeof(__be32);
+	return 0;
+}
+
+static int atc_port_init(struct t8152_display *disp, struct t8152_atc *atc,
+			 struct device_node *np, void __iomem *dp_clock)
+{
+	struct t8152_atc_port *port = &atc->port[atc->nports];
+	int ret;
+
+	/* The node without ports is ATC3's (J873g back-right). */
+	ret = atc_port_setup(disp, port, np, dp_clock, &atc->aux, 3);
+	if (ret)
+		return ret;
+	atc->nports++;
+
+	/* A different DCP may already be driving this port. */
+	if (atc_get_owners(atc)->owner[port->index])
+		return 0;
+	atc_port_adopt_boot(disp, port);
 	return 0;
 }
 
@@ -1021,6 +1082,34 @@ static void __iomem *atc_iomap(struct device_node *np, const char *name)
 	int i = of_property_match_string(np, "reg-names", name);
 
 	return i < 0 ? NULL : of_iomap(np, i);
+}
+
+/*
+ * The DCP the bootloader routed to an ATC port (0 main DCP, 1 DCPEXT0,
+ * 2 DCPEXT1), or -ENODEV if the PHY is powered down, idle, or not routed
+ * from a DCP.
+ */
+int t8152_atc_port_boot_source(struct device_node *np)
+{
+	void __iomem *base = atc_iomap(np, "atc");
+	void __iomem *ps = atc_iomap(np, "atc-ps");
+	void __iomem *psd = atc_iomap(np, "atc-psd");
+	int ret = -ENODEV;
+
+	if (base && ps && psd && atc_powered(ps, psd) &&
+	    atc_link_up(readl(base + ATC_CFG))) {
+		u32 sel = (readl(base + ATC_XBAR + 0x44) >> 20) & 0xf;
+
+		if (!(sel & 1) && (sel >> 1) <= 2)
+			ret = sel >> 1;
+	}
+	if (psd)
+		iounmap(psd);
+	if (ps)
+		iounmap(ps);
+	if (base)
+		iounmap(base);
+	return ret;
 }
 
 /* 1 with a bootloader link from this dp-source, 0 without, or an error. */
@@ -1092,27 +1181,115 @@ bool t8152_atc_boot_sink_unknown(struct t8152_display *disp)
 	       atc_typec_sink(disp, atc->cur->index, &flipped, &lanes) <= 0;
 }
 
+static void atc_power_off_port(struct device *dev, struct t8152_atc_port *port)
+{
+	int mode_ret, power_ret;
+
+	if (!port->active)
+		return;
+	mode_ret = atc_phy_set_mode_ext(port->phy, PHY_MODE_INVALID, 0);
+	if (!mode_ret || mode_ret == -EOPNOTSUPP) {
+		power_ret = atc_phy_power_off(port->phy);
+		if (power_ret)
+			dev_err(dev,
+				"ATC%u: release PHY power off failed: %d\n",
+				port->index, power_ret);
+	} else {
+		dev_err(dev, "ATC%u: release USB3 park failed: %d\n",
+			port->index, mode_ret);
+	}
+	port->active = false;
+}
+
 static void atc_power_off_ports(struct device *dev, struct t8152_atc *atc)
 {
-	for (unsigned int i = 0; i < atc->nports; i++) {
-		struct t8152_atc_port *port = &atc->port[i];
-		int mode_ret, power_ret;
+	for (unsigned int i = 0; i < atc->nports; i++)
+		atc_power_off_port(dev, &atc->port[i]);
+}
 
-		if (!port->active)
-			continue;
-		mode_ret = atc_phy_set_mode_ext(port->phy, PHY_MODE_INVALID, 0);
-		if (!mode_ret || mode_ret == -EOPNOTSUPP) {
-			power_ret = atc_phy_power_off(port->phy);
-			if (power_ret)
-				dev_err(dev,
-					"ATC%u: release PHY power off failed: %d\n",
-					port->index, power_ret);
-		} else {
-			dev_err(dev, "ATC%u: release USB3 park failed: %d\n",
-				port->index, mode_ret);
-		}
-		port->active = false;
-	}
+struct t8152_atc_hdmi {
+	struct device *dev;
+	struct t8152_aux aux;
+	struct t8152_atc_port port;
+};
+
+static void atc_hdmi_devm_release(void *data)
+{
+	struct t8152_atc_hdmi *hdmi = data;
+
+	atc_power_off_port(hdmi->dev, &hdmi->port);
+}
+
+static void __iomem *atc_map_dp_clock(struct t8152_display *disp,
+				      struct device_node *np)
+{
+	struct resource clock_res;
+	int ret;
+
+	ret = of_property_match_string(np, "reg-names", "dp-clock");
+	if (ret < 0 || of_address_to_resource(np, ret, &clock_res))
+		return ERR_PTR(-EINVAL);
+	/* Older J873 DTs describe ATC3's divider alone; each ATC has its own. */
+	if (resource_size(&clock_res) == 4 && clock_res.start == 0x30002005cULL)
+		clock_res.start -= 3 * 8;
+	if (resource_size(&clock_res) < 28)
+		return ERR_PTR(-EINVAL);
+	return devm_ioremap(disp->dev, clock_res.start, resource_size(&clock_res)) ?:
+		ERR_PTR(-ENOMEM);
+}
+
+/*
+ * Initialize an ATC PHY wired directly to an HDMI converter (e.g. ATC2 on
+ * J804). Shared dp-clock and aux0 come from hdmi_np's apple,usb-c-ports node
+ * (or hdmi_np itself).
+ */
+struct t8152_atc_port *t8152_atc_hdmi_init(struct t8152_display *disp,
+					   struct device_node *hdmi_np,
+					   struct device_node *port_np,
+					   bool adopt)
+{
+	struct device_node *ports __free(device_node) =
+		of_parse_phandle(hdmi_np, "apple,usb-c-ports", 0);
+	struct device_node *shared_np = ports ?: hdmi_np;
+	struct t8152_atc_hdmi *hdmi;
+	void __iomem *dp_clock;
+	int ret;
+
+	hdmi = devm_kzalloc(disp->dev, sizeof(*hdmi), GFP_KERNEL);
+	if (!hdmi)
+		return ERR_PTR(-ENOMEM);
+	hdmi->dev = disp->dev;
+
+	dp_clock = atc_map_dp_clock(disp, shared_np);
+	if (IS_ERR(dp_clock))
+		return ERR_CAST(dp_clock);
+	hdmi->aux.regs = atc_map(disp, shared_np, "aux");
+	hdmi->aux.ps = atc_map(disp, shared_np, "aux-ps");
+	if (!hdmi->aux.ps)
+		hdmi->aux.regs = NULL;
+
+	ret = atc_port_setup(disp, &hdmi->port, port_np, dp_clock, &hdmi->aux, 4);
+	if (ret)
+		return ERR_PTR(ret);
+	if (adopt)
+		atc_port_adopt_boot(disp, &hdmi->port);
+
+	ret = devm_add_action_or_reset(disp->dev, atc_hdmi_devm_release, hdmi);
+	if (ret)
+		return ERR_PTR(ret);
+	return &hdmi->port;
+}
+
+u32 t8152_atc_port_dfp(const struct t8152_atc_port *port)
+{
+	return port->dfp;
+}
+
+void t8152_atc_port_reset(struct t8152_atc_port *port)
+{
+	port->active = false;
+	port->link_rate = 0;
+	port->route_started = false;
 }
 
 static void atc_devm_release(void *data)
@@ -1170,7 +1347,6 @@ int t8152_atc_init(struct t8152_display *disp)
 	struct device_node *ports __free(device_node) =
 		of_parse_phandle(disp->dev->of_node, "apple,usb-c-ports", 0);
 	struct device_node *np = ports ?: disp->dev->of_node;
-	struct resource clock_res;
 	void __iomem *dp_clock;
 	struct t8152_atc *atc;
 	int ret;
@@ -1178,17 +1354,9 @@ int t8152_atc_init(struct t8152_display *disp)
 	atc = devm_kzalloc(disp->dev, sizeof(*atc), GFP_KERNEL);
 	if (!atc)
 		return -ENOMEM;
-	ret = of_property_match_string(np, "reg-names", "dp-clock");
-	if (ret < 0 || of_address_to_resource(np, ret, &clock_res))
-		return -EINVAL;
-	/* Older J873 DTs describe ATC3's divider alone; each ATC has its own. */
-	if (resource_size(&clock_res) == 4 && clock_res.start == 0x30002005cULL)
-		clock_res.start -= 3 * 8;
-	if (resource_size(&clock_res) < 28)
-		return -EINVAL;
-	dp_clock = devm_ioremap(disp->dev, clock_res.start, resource_size(&clock_res));
-	if (!dp_clock)
-		return -ENOMEM;
+	dp_clock = atc_map_dp_clock(disp, np);
+	if (IS_ERR(dp_clock))
+		return PTR_ERR(dp_clock);
 	/* Shared AUX0 is serialized by atc_aux_lock. */
 	atc->aux.regs = atc_map(disp, np, "aux");
 	atc->aux.ps = atc_map(disp, np, "aux-ps");
@@ -1607,11 +1775,62 @@ static void t8152_atc_activate_failure_rollback_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 3);
 }
 
+static void t8152_atc_hdmi_port_lifecycle_test(struct kunit *test)
+{
+	static const __be32 empty_tunable[1] = { 0 };
+	struct t8152_atc_test_ctx *ctx = atc_test_setup(test);
+	struct device *dev;
+	struct t8152_display disp = { .dp_source = 2 };
+	struct t8152_atc_port *port;
+
+	dev = kunit_device_register(test, "t8152-atc-hdmi");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+
+	port->dfp = 2;
+	port->index = 2;
+	port->lanes = 4;
+	port->next_lanes = 4;
+	port->tunable[0] = empty_tunable;
+	port->tunable[1] = empty_tunable;
+	disp.dev = dev;
+
+	KUNIT_EXPECT_EQ(test, t8152_atc_port_dfp(port), 2U);
+
+	/* Activate without Type-C owner or sink state (HDMI owns via HPD). */
+	KUNIT_EXPECT_EQ(test, t8152_atc_port_activate(&disp, port), 0);
+	KUNIT_EXPECT_TRUE(test, port->active);
+	KUNIT_EXPECT_EQ(test, port->link_rate, (u32)LINK_RATE_HBR);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_on_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->dp_start_calls, 1);
+
+	/* Deactivate tears down and releases PHY power so replug can cold-start. */
+	KUNIT_EXPECT_EQ(test, t8152_atc_port_deactivate(&disp, port), 0);
+	KUNIT_EXPECT_FALSE(test, port->active);
+	KUNIT_EXPECT_EQ(test, port->link_rate, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 1);
+
+	/* Re-activate cleanly on the next plug (e.g. from another DCP source). */
+	disp.dp_source = 1;
+	KUNIT_EXPECT_EQ(test, t8152_atc_port_activate(&disp, port), 0);
+	KUNIT_EXPECT_TRUE(test, port->active);
+	KUNIT_EXPECT_EQ(test, ctx->phy_power_on_calls, 2);
+
+	/* Deep-sleep reset clears active/link/route state for cold restart. */
+	port->route_started = true;
+	t8152_atc_port_reset(port);
+	KUNIT_EXPECT_FALSE(test, port->active);
+	KUNIT_EXPECT_EQ(test, port->link_rate, 0U);
+	KUNIT_EXPECT_FALSE(test, port->route_started);
+}
+
 static struct kunit_case t8152_atc_test_cases[] = {
 	KUNIT_CASE(t8152_atc_unbind_releases_owner_and_phy_test),
 	KUNIT_CASE(t8152_atc_pending_next_owner_release_test),
 	KUNIT_CASE(t8152_atc_boot_sink_unknown_test),
 	KUNIT_CASE(t8152_atc_activate_failure_rollback_test),
+	KUNIT_CASE(t8152_atc_hdmi_port_lifecycle_test),
 	{}
 };
 
