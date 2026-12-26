@@ -45,8 +45,9 @@ struct ave_mctf_layout;
 #define AVE_RC_VBR 4
 
 #define AVE_MAX_SLOTS 7
-/* Sessions one firmware boot serves at once (macOS was seen running two). */
-#define AVE_MAX_SESSIONS 2
+/* Storage capacity, independent of per-device admission and quarantine. */
+#define AVE_MAX_SESSIONS 3
+#define AVE_STOPPED_LIMIT 2
 
 /*
  * Coprocessor memory every firmware boot uses, all inside one allocation.
@@ -354,6 +355,7 @@ struct ave_variant {
 	 */
 	const struct ave_fw_build *builds;
 	unsigned int build_count;
+	u8 max_sessions; /* default two, subject to the firmware limit */
 	u32 boot_device_id;
 	u32 device_type;
 	u32 lfs_ref_scale;
@@ -492,7 +494,7 @@ struct ave_dev {
 		u32 first, units;
 	} smalloc[AVE_SMALLOC_MAX];
 	u32 next_client;
-	u32 unacked;
+	u64 unacked;
 	u8 want[AVE_OP_COUNT];
 	int reply_err;
 	struct ave_reply last_reply; /* for the debug state dump */
