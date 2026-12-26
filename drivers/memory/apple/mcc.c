@@ -506,8 +506,10 @@ static void apple_mcc_turn_off(struct apple_mcc *mcc)
 	mcc->dcs_pg_sleep_restored = false;
 	/* Without this driver nothing writes T8132's cache back before a deep sleep. */
 	if (mcc->retained) {
-		apple_mcc_disable_t8132(mcc);
-		mcc->enabled = false;
+		if (mcc->enabled) {
+			apple_mcc_disable_t8132(mcc);
+			mcc->enabled = false;
+		}
 		return;
 	}
 	apple_mcc_quiesce(mcc);
@@ -524,6 +526,7 @@ static void apple_mcc_boot_dma_lost(struct apple_mcc_boot_dma_consumer *consumer
 	dev_warn(mcc->dev, "boot DMA node detached: system level cache allocation off\n");
 	apple_mcc_turn_off(mcc);
 	/* Nor does a wake turn it back on. */
+	mcc->s2idle_disabled = false;
 	mcc->sleep_disabled = false;
 }
 
@@ -552,13 +555,22 @@ static void apple_mcc_t8103_enable_lp(struct apple_mcc *mcc, bool save)
 static void apple_mcc_t8103_restore_lp(struct apple_mcc *mcc)
 {
 	unsigned int ch;
+	u32 cur, next;
 
 	for (ch = 0; ch < T8103_DCS_NCHAN; ch++) {
 		void __iomem *reg = mcc->dcs + ch * mcc->dcs_stride + T8103_DCS_CTL;
 
-		writel(mcc->dcs_ctl_saved[ch], reg);
+		cur = readl(reg);
+		next = (cur & ~T8103_DCS_CTL_LP) |
+		       (mcc->dcs_ctl_saved[ch] & T8103_DCS_CTL_LP);
+		if (next != cur)
+			writel(next, reg);
 	}
-	writel(mcc->bcast_lp_saved, mcc->bcast + T8103_MCC_BCAST_LP);
+	cur = readl(mcc->bcast + T8103_MCC_BCAST_LP);
+	next = (cur & ~T8103_MCC_BCAST_LP_EN) |
+	       (mcc->bcast_lp_saved & T8103_MCC_BCAST_LP_EN);
+	if (next != cur)
+		writel(next, mcc->bcast + T8103_MCC_BCAST_LP);
 	/* Ensure restored DCS and broadcast control writes complete before unbind/shutdown. */
 	wmb();
 }
@@ -857,6 +869,21 @@ static int apple_mcc_resume_noirq(struct device *dev)
 	return ret;
 }
 
+static int apple_mcc_poweroff_noirq(struct device *dev)
+{
+	struct apple_mcc *mcc = dev_get_drvdata(dev);
+
+	apple_mcc_boot_dma_lock();
+	if (mcc->dcs_lp) {
+		apple_mcc_t8103_restore_lp(mcc);
+	} else {
+		apple_mcc_dcs_pg_restore(mcc);
+		apple_mcc_quiesce(mcc);
+	}
+	apple_mcc_boot_dma_unlock();
+	return 0;
+}
+
 #ifdef CONFIG_HIBERNATION
 static int apple_mcc_restored_cold(void)
 {
@@ -903,7 +930,7 @@ static const struct dev_pm_ops apple_mcc_pm_ops = {
 	.resume_noirq = pm_sleep_ptr(apple_mcc_resume_noirq),
 	.freeze_noirq = pm_sleep_ptr(apple_mcc_suspend_noirq),
 	.thaw_noirq = pm_sleep_ptr(apple_mcc_resume_noirq),
-	.poweroff_noirq = pm_sleep_ptr(apple_mcc_suspend_noirq),
+	.poweroff_noirq = pm_sleep_ptr(apple_mcc_poweroff_noirq),
 #ifdef CONFIG_HIBERNATION
 	.restore_noirq = apple_mcc_restore_noirq,
 #else

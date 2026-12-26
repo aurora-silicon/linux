@@ -546,6 +546,140 @@ static void apple_mcc_test_t8132_hibernation_restore(struct kunit *test)
 #endif
 }
 
+static void apple_mcc_test_t8103_rmw_and_poweroff(struct kunit *test)
+{
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+#ifdef CONFIG_SUSPEND
+	suspend_state_t saved_target = pm_suspend_target_state;
+#endif
+	void *bcast, *dcs;
+	unsigned int ch;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-t8103-poweroff-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	dev_set_drvdata(mcc->dev, mcc);
+
+	bcast = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	dcs = kunit_kzalloc(test, T8103_DCS_NCHAN * 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bcast);
+	KUNIT_ASSERT_NOT_NULL(test, dcs);
+
+	mcc->bcast = (__force void __iomem *)bcast;
+	mcc->dcs = (__force void __iomem *)dcs;
+	mcc->dcs_stride = 0x100;
+	mcc->dcs_lp = true;
+
+	writel(0x00c8000aU, mcc->bcast + T8103_MCC_BCAST_LP);
+	for (ch = 0; ch < T8103_DCS_NCHAN; ch++)
+		writel(0x070a0100U + ch, mcc->dcs + ch * mcc->dcs_stride + T8103_DCS_CTL);
+
+	apple_mcc_t8103_enable_lp(mcc, true);
+
+	/* Unrelated bits modified after probe must survive restore and poweroff. */
+	writel(readl(mcc->bcast + T8103_MCC_BCAST_LP) | BIT(4),
+	       mcc->bcast + T8103_MCC_BCAST_LP);
+	for (ch = 0; ch < T8103_DCS_NCHAN; ch++) {
+		void __iomem *reg = mcc->dcs + ch * mcc->dcs_stride + T8103_DCS_CTL;
+
+		writel(readl(reg) | BIT(16), reg);
+	}
+
+#ifdef CONFIG_SUSPEND
+	pm_suspend_target_state = PM_SUSPEND_ON;
+#endif
+	KUNIT_EXPECT_EQ(test, apple_mcc_poweroff_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(mcc->bcast + T8103_MCC_BCAST_LP),
+			0x00c8000aU | BIT(4));
+	for (ch = 0; ch < T8103_DCS_NCHAN; ch++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->dcs + ch * mcc->dcs_stride + T8103_DCS_CTL),
+				(0x070a0100U + ch) | BIT(16));
+#ifdef CONFIG_SUSPEND
+	pm_suspend_target_state = saved_target;
+#endif
+}
+
+static void apple_mcc_test_poweroff_quiesce_and_dcs_pg(struct kunit *test)
+{
+	struct apple_mcc_test *ctx = apple_mcc_test_alloc(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+#ifdef CONFIG_SUSPEND
+	suspend_state_t saved_target = pm_suspend_target_state;
+#endif
+	unsigned int ch;
+
+	dev_set_drvdata(mcc->dev, mcc);
+	mcc->nr_dcs_ctl = 4;
+	for (ch = 0; ch < 4; ch++)
+		ctx->dcs_ctl_val[ch] = 0x07070100U;
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
+				   apple_mcc_test_dcs_ctl_read);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
+				   apple_mcc_test_dcs_ctl_write);
+
+	KUNIT_ASSERT_EQ(test, apple_mcc_enable(mcc), 0);
+	mcc->enabled = true;
+	apple_mcc_dcs_pg_enable(mcc, true);
+	KUNIT_ASSERT_TRUE(test, mcc->dcs_pg_active);
+
+#ifdef CONFIG_SUSPEND
+	pm_suspend_target_state = PM_SUSPEND_ON;
+#endif
+	KUNIT_EXPECT_EQ(test, apple_mcc_poweroff_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->disabled, BIT(0) | BIT(1) | BIT(2));
+	KUNIT_EXPECT_EQ(test, ctx->flushed, BIT(0) | BIT(1) | BIT(2));
+	for (ch = 0; ch < 4; ch++)
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x07070100U);
+#ifdef CONFIG_SUSPEND
+	pm_suspend_target_state = saved_target;
+#endif
+}
+
+static void apple_mcc_test_turn_off_and_boot_dma_lost(struct kunit *test)
+{
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-turnoff-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	mcc->retained = apple_mcc_t8132_hw.retained;
+	mcc->s2idle_slc_off = apple_mcc_t8132_hw.s2idle_slc_off;
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, apple_mcc_disable_t8132,
+				   apple_mcc_test_disable_t8132);
+
+	/* Unenabled retained controller must not call disable on turn_off(). */
+	mcc->enabled = false;
+	apple_mcc_turn_off(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 0U);
+
+	/* Enabled retained controller disables once, then ignores a repeat call. */
+	mcc->enabled = true;
+	apple_mcc_turn_off(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	apple_mcc_turn_off(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 1U);
+
+	/* Detach in s2idle clears sleep_disabled and s2idle_disabled without disabling. */
+	mcc->enabled = false;
+	mcc->sleep_disabled = true;
+	mcc->s2idle_disabled = true;
+	apple_mcc_boot_dma_lost(&mcc->boot_dma);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
@@ -556,6 +690,9 @@ static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_t8132_hibernation_restore),
 	KUNIT_CASE(apple_mcc_test_t6030_planes),
 	KUNIT_CASE(apple_mcc_test_t6031_planes),
+	KUNIT_CASE(apple_mcc_test_t8103_rmw_and_poweroff),
+	KUNIT_CASE(apple_mcc_test_poweroff_quiesce_and_dcs_pg),
+	KUNIT_CASE(apple_mcc_test_turn_off_and_boot_dma_lost),
 	{}
 };
 
