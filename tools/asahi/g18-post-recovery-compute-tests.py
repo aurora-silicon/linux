@@ -138,8 +138,7 @@ impl ComputeRuntime {
 struct ApplicationCompute {
     guard: Option<u32>,
     aliases: Vec<u32>,
-    aliases_vm_id: Option<u64>,
-    aliases_pool_gen: u64,
+    alias_cache: Option<(u64, u64, u32)>,
     driver_preempt: Option<u32>,
     previous_pool: Option<u32>,
     previous_binding: Option<u32>,
@@ -164,8 +163,7 @@ fn make_mem(gen: u32, bound_ctx: u32, prev_pool: bool) -> G18FirmwareMemory {
         application_compute: Some(Box::new(ApplicationCompute {
             guard: Some(1),
             aliases: vec![1, 2, 3],
-            aliases_vm_id: Some(7),
-            aliases_pool_gen: 2,
+            alias_cache: Some((7, 2, 1)),
             driver_preempt: Some(9),
             previous_pool: prev_pool.then_some(42),
             previous_binding: prev_pool.then_some(43),
@@ -194,8 +192,7 @@ fn main() {
     assert!(job.previous_binding.is_none());
     assert!(job.aliases.is_empty());
     assert!(job.driver_preempt.is_none());
-    assert!(job.aliases_vm_id.is_none());
-    assert_eq!(job.aliases_pool_gen, 0);
+    assert!(job.alias_cache.is_none());
     assert!(job.guard.is_none());
     assert_eq!(mem.compute.recovered_calls, 1);
 
@@ -223,6 +220,7 @@ fn main() {
     assert_eq!(job.previous_binding, Some(43));
     assert!(job.aliases.is_empty());
     assert!(job.driver_preempt.is_none());
+    assert!(job.alias_cache.is_none());
     assert!(job.guard.is_none());
 
     // Case 4: mismatched generation or already-retired owner returns EINVAL.

@@ -170,14 +170,56 @@ impl kernel::fmt::Display for ApplicationComputeKnobs {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AliasCacheKey {
+    vm_id: u64,
+    pool_gen: u64,
+    preempt_mode: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PoolReplacement {
+    primary: crate::g18::uapi::compute_plan::G18ComputePlan,
+    fallback: Option<crate::g18::uapi::compute_plan::G18ComputePlan>,
+}
+
+fn select_pool_replacement(
+    current: Option<crate::g18::uapi::compute_plan::G18ComputePlan>,
+    plan: crate::g18::uapi::compute_plan::G18ComputePlan,
+    fastpath_active: bool,
+) -> Option<PoolReplacement> {
+    if fastpath_active {
+        match current {
+            Some(cur) if cur.covers(&plan) => None,
+            Some(cur) => match cur.union(&plan) {
+                Some(union_plan) if union_plan != plan => Some(PoolReplacement {
+                    primary: union_plan,
+                    fallback: Some(plan),
+                }),
+                _ => Some(PoolReplacement {
+                    primary: plan,
+                    fallback: None,
+                }),
+            },
+            None => Some(PoolReplacement {
+                primary: plan,
+                fallback: None,
+            }),
+        }
+    } else {
+        (current != Some(plan)).then_some(PoolReplacement {
+            primary: plan,
+            fallback: None,
+        })
+    }
+}
+
 pub(super) struct ApplicationCompute {
     guard: Option<mmu::T8140VmJobGuard>,
     aliases: KVec<mmu::KernelMapping>,
     // Cache identity for retained `aliases` and `driver_preempt` across retired
     // jobs on the same client VM, pool binding generation and preempt mode.
-    aliases_vm_id: Option<u64>,
-    aliases_pool_gen: u64,
-    aliases_preempt_mode: u32,
+    alias_cache: Option<AliasCacheKey>,
     // g18_app_preempt_mode=1 object, mapped only in the submitting job VM.
     // Replaced on VM/mode/pool change or recovery; zeroed in place on reuse.
     driver_preempt: Option<MappedObject>,
@@ -245,8 +287,8 @@ impl G18FirmwareMemory {
                 0x70_5000_0000..0x70_5100_0000, 0x4000, 0x4000,
                 mmu::PROT_GPU_FW_SHARED_RW)?;
             let mut owner = KBox::new(ApplicationCompute {
-                guard: None, aliases: KVec::new(), aliases_vm_id: None, aliases_pool_gen: 0,
-                aliases_preempt_mode: 0, driver_preempt: None, pool, binding,
+                guard: None, aliases: KVec::new(), alias_cache: None,
+                driver_preempt: None, pool, binding,
                 previous_pool: None, previous_binding: None, bound_context: 0,
                 successful_retirement: true,
                 metadata_pool: metadata_plan.is_some(),
@@ -288,34 +330,14 @@ impl G18FirmwareMemory {
         knobs.fastpath_active = diagnostic == 0 && pool_test == 0;
         let replacement = if let Some(plan) = metadata_plan {
             let job = self.application_compute.as_ref().ok_or(EIO)?;
-            if knobs.fastpath_active {
-                match job.pool.shared_compute_plan() {
-                    Some(cur) if cur.covers(&plan) => None,
-                    Some(cur) => Some(cur.union(&plan).unwrap_or(plan)),
-                    None => Some(plan),
-                }
-            } else {
-                (job.pool.shared_compute_plan() != Some(plan)).then_some(plan)
-            }
+            select_pool_replacement(job.pool.shared_compute_plan(), plan, knobs.fastpath_active)
         } else if pool_test > 1 {
-            pool_plan
+            pool_plan.map(|primary| PoolReplacement { primary, fallback: None })
         } else {
             None
         };
-        // A monotonic union replacement asks for a fresh backing where the
-        // command's exact plan would still reuse the retired scratch objects.
-        // If that allocation fails and nothing was published, retry once with
-        // the exact plan rather than refuse a dispatch the base driver admits.
-        let prepared = match self.prepare_application_compute_attempt(dev, vm,
-            command, knobs, 0, replacement) {
-            Err(error) if (error == ENOMEM || error == ENOSPC) && knobs.fastpath_active
-                && replacement.is_some() && replacement != metadata_plan
-                && self.application_compute_unpublished() => {
-                self.prepare_application_compute_attempt(dev, vm, command, knobs, 0,
-                    metadata_plan)?
-            }
-            result => result?,
-        };
+        let prepared = self.prepare_application_compute_attempt(dev, vm,
+            command, knobs, 0, replacement)?;
         if pool_test != 0 && pool_test < 4 {
             let _ = knob_pool_test::VALUE.compare_exchange(0, pool_test + 1,
                 Ordering::Relaxed, Ordering::Relaxed);
@@ -333,7 +355,7 @@ impl G18FirmwareMemory {
     fn prepare_application_compute_attempt(&mut self, dev: &AsahiDrmDevice,
         vm: &mmu::Vm, command: &TranslatedComputeCommand,
         mut knobs: ApplicationComputeKnobs, fail_checkpoint: u32,
-        replacement: Option<crate::g18::uapi::compute_plan::G18ComputePlan>)
+        replacement: Option<PoolReplacement>)
         -> Result<(G18PreparedComputeCommand, G18UmaPoolBinding, u32, ApplicationComputeKnobs)> {
         let job = &mut **self.application_compute.as_mut().ok_or(EIO)?;
         if !job.retired || job.guard.is_some() || !self.compute.unpublished_idle()
@@ -345,14 +367,25 @@ impl G18FirmwareMemory {
             || previous.linked != 0 { return Err(EBUSY); }
         // The pool is sized once for its plan pair; a larger pair would name
         // backing that does not exist. The slot must not reach the SMA half.
-        let mut candidate = if let Some(plan) = replacement {
+        let mut candidate = if let Some(req) = replacement {
             if !job.successful_retirement || job.generation == 0 { return Err(EBUSY); }
-            let mut pool = job.pool.replacement_shared_compute(dev, &self.uat,
-                va::DYNAMIC_HIGH_START..va::DYNAMIC_HIGH_END, plan)?;
-            let mut binding = pool.prepare_binding()?;
-            binding.generation = job.binding.generation.checked_add(1).ok_or(EOVERFLOW)?;
-            if binding.generation == u64::MAX { return Err(EOVERFLOW); }
-            Some((pool, binding))
+            let next_generation = job.binding.generation.checked_add(1).ok_or(EOVERFLOW)?;
+            if next_generation == u64::MAX { return Err(EOVERFLOW); }
+            let build_replacement = |plan| -> Result<(G18UmaPoolMemory, G18UmaPoolBinding)> {
+                let mut pool = job.pool.replacement_shared_compute(dev, &self.uat,
+                    va::DYNAMIC_HIGH_START..va::DYNAMIC_HIGH_END, plan)?;
+                let mut binding = pool.prepare_binding()?;
+                binding.generation = next_generation;
+                Ok((pool, binding))
+            };
+            let built = match build_replacement(req.primary) {
+                Ok(built) => built,
+                Err(error) => match req.fallback {
+                    Some(exact) => build_replacement(exact)?,
+                    None => return Err(error),
+                },
+            };
+            Some(built)
         } else { None };
         let (pool, binding) = match candidate.as_mut() {
             Some((pool, binding)) => (pool, *binding),
@@ -410,7 +443,11 @@ impl G18FirmwareMemory {
                 reserved.start, reserved.end, driver_range.start, driver_range.end);
             return Err(EINVAL);
         }
-        let vm_id = vm.id();
+        let cache_key = AliasCacheKey {
+            vm_id: vm.id(),
+            pool_gen: binding.generation,
+            preempt_mode: knobs.preempt_mode,
+        };
         let driver_preempt_ok = knobs.preempt_mode == 0
             || job.driver_preempt.as_ref().is_some_and(|dp| {
                 dp.iova() == driver && dp.logical_size == driver_bytes as usize
@@ -419,9 +456,7 @@ impl G18FirmwareMemory {
             && fail_checkpoint == 0
             && replacement.is_none()
             && job.successful_retirement
-            && job.aliases_vm_id == Some(vm_id)
-            && job.aliases_pool_gen == binding.generation
-            && job.aliases_preempt_mode == knobs.preempt_mode
+            && job.alias_cache == Some(cache_key)
             && !job.aliases.is_empty()
             && driver_preempt_ok;
 
@@ -429,8 +464,7 @@ impl G18FirmwareMemory {
         if !reuse_vm_cache {
             job.aliases.clear();
             job.driver_preempt = None;
-            job.aliases_vm_id = None;
-            job.aliases_pool_gen = 0;
+            job.alias_cache = None;
         }
         let attempt = (|| {
             if fail_checkpoint == 1 { return Err(ENOMEM); }
@@ -515,8 +549,7 @@ impl G18FirmwareMemory {
                 if reuse_vm_cache {
                     job.aliases.clear();
                     job.driver_preempt = None;
-                    job.aliases_vm_id = None;
-                    job.aliases_pool_gen = 0;
+                    job.alias_cache = None;
                 }
                 self.compute.abort_unpublished_process()?;
                 return Err(error);
@@ -526,9 +559,7 @@ impl G18FirmwareMemory {
         if let Some(aliases) = new_aliases {
             job.aliases = aliases;
             job.driver_preempt = new_driver_preempt;
-            job.aliases_vm_id = Some(vm_id);
-            job.aliases_pool_gen = binding.generation;
-            job.aliases_preempt_mode = knobs.preempt_mode;
+            job.alias_cache = Some(cache_key);
         }
         job.retired = false;
         job.generation = generation;
@@ -632,8 +663,7 @@ impl G18FirmwareMemory {
         job.retired = true;
         job.aliases.clear();
         job.driver_preempt = None;
-        job.aliases_vm_id = None;
-        job.aliases_pool_gen = 0;
+        job.alias_cache = None;
         job.guard = None;
         Ok(())
     }
@@ -641,8 +671,7 @@ impl G18FirmwareMemory {
     pub(crate) fn quarantine_application_compute(&mut self) {
         if let Some(job) = &mut self.application_compute {
             if let Some(guard) = &job.guard { guard.quarantine(); }
-            job.aliases_vm_id = None;
-            job.aliases_pool_gen = 0;
+            job.alias_cache = None;
         }
     }
 }
