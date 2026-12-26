@@ -579,7 +579,12 @@ class Damage(Case):
     def test_stock_volume(self):
         disk = self.new_disk("stock")
         self.cryptsetup("luksFormat", "-q", "--type", "luks2", *PBKDF, disk, self.path("pass"))
-        self.assertIn("use cryptsetup", self.open(disk=disk, want=1))
+        self.assertIn("use cryptsetup", self.run_tool("status", disk, want=1))
+        self.assertIn("no SEP verified-boot policy tokens enrolled",
+                      self.run_tool("open", "--no-fallback", disk, "vol", want=4))
+        # Plain SW LUKS2 still opens via passphrase fallback (e.g. after unenroll --all).
+        self.open(disk=disk)
+        self.assertIn("not a Secure Enclave volume", self.run_tool("close", "vol", want=1))
         self.assertIn("not a LUKS2", self.open(disk=self.new_disk("empty"), want=1))
 
 

@@ -40,6 +40,16 @@ modprobe -q dm_inlinecrypt || true
 modprobe -q dm_crypt || true
 udevadm settle --timeout=15 || true
 
+unseal_latched=""
+lock_unseal() {
+	if [ "$unseal_latched" = yes ]; then
+		return 0
+	fi
+	unseal_latched=yes
+	aurora-sep-luks lock-unseal || true
+}
+trap lock_unseal EXIT
+
 # Run any staged offline root encryption, decryption, or SW <-> ANS migration.
 execute_stage() {
 	local boot="$1" line decrypt=""
@@ -51,6 +61,7 @@ execute_stage() {
 	# A successful decrypt removed the volume named on this boot's cmdline.
 	if [ "$decrypt" = yes ]; then
 		ans_uuid=""
+		luks_uuid=""
 	fi
 }
 
@@ -149,3 +160,5 @@ fi
 if [ -n "$luks_uuid" ]; then
 	unlock_volume "$luks_uuid" "$luks_name" "SEP Verified-Boot LUKS2"
 fi
+
+lock_unseal

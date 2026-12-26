@@ -58,6 +58,7 @@ static const struct bank_desc bank_table[] = {
 struct parsed_policy_token {
 	int token_id;
 	int keyslot;
+	uint64_t generation;
 	uint32_t bank_mask;
 	uint32_t pin_iterations;
 	bool require_enforcing;
@@ -85,6 +86,8 @@ const char *policy_why(int error)
 		return "OS installation UUID unavailable from SEP";
 	case -EKEYREJECTED:
 		return "boot measurement mismatch or sealed on another Mac";
+	case -EKEYREVOKED:
+		return "SEP policy unseal is latched locked until reboot";
 	case -ENOANO:
 		return "SEP policy PIN required";
 	case -EBADMSG:
@@ -793,6 +796,20 @@ static bool parse_verified_token_json(int token_id, const char *json_str,
 		if (hex_to_bytes(s, out->policy_digest, SEP_POLICY_DIGEST_LEN))
 			out->has_digest = true;
 	}
+	{
+		struct json_object *jgen = NULL;
+
+		if (json_object_object_get_ex(root, "generation", &jgen)) {
+			int64_t gen;
+
+			if (!json_object_is_type(jgen, json_type_int))
+				goto fail;
+			gen = json_object_get_int64(jgen);
+			if (gen < 0)
+				goto fail;
+			out->generation = (uint64_t)gen;
+		}
+	}
 	json_object_put(root);
 	return true;
 fail:
@@ -966,7 +983,7 @@ int policy_try_unlock_volume_key(struct crypt_device *cd, const char *pin_file,
 				complain("wrong SEP policy PIN");
 			}
 		}
-		if (!ret)
+		if (!ret || ret == -EKEYREVOKED)
 			break;
 	}
 	crypt_safe_free(pin.bytes);
@@ -1151,7 +1168,7 @@ static int open_luks_device(const char *device, int mode, int *fd_out,
 
 	if (!ans_key)
 		return -ENOMEM;
-	fd = claim_disk(device, mode, &disk);
+	fd = open_disk_shared(device, mode, &disk);
 	if (fd < 0) {
 		ret = -EIO;
 		goto out;
@@ -1275,14 +1292,40 @@ out:
 
 static bool find_latest_policy(struct crypt_device *cd, struct parsed_policy_token *latest)
 {
-	for (int id = crypt_token_max(CRYPT_LUKS2) - 1; id >= 0; id--) {
-		const char *json = NULL;
+	int max_tok = crypt_token_max(CRYPT_LUKS2);
+	bool found = false;
 
-		if (crypt_token_json_get(cd, id, &json) >= 0 && json &&
-		    parse_verified_token_json(id, json, latest))
-			return true;
+	for (int id = 0; id < max_tok; id++) {
+		const char *json = NULL;
+		struct parsed_policy_token tok;
+
+		if (crypt_token_json_get(cd, id, &json) < 0 || !json ||
+		    !parse_verified_token_json(id, json, &tok))
+			continue;
+		if (!found || tok.generation > latest->generation ||
+		    (tok.generation == latest->generation && tok.token_id > latest->token_id)) {
+			*latest = tok;
+			found = true;
+		}
 	}
-	return false;
+	return found;
+}
+
+static uint64_t next_policy_generation(struct crypt_device *cd)
+{
+	int max_tok = crypt_token_max(CRYPT_LUKS2);
+	uint64_t best = 0;
+
+	for (int id = 0; id < max_tok; id++) {
+		const char *json = NULL;
+		struct parsed_policy_token tok;
+
+		if (crypt_token_json_get(cd, id, &json) < 0 || !json)
+			continue;
+		if (parse_verified_token_json(id, json, &tok) && tok.generation > best)
+			best = tok.generation;
+	}
+	return best < (uint64_t)INT64_MAX ? best + 1 : (uint64_t)INT64_MAX;
 }
 
 static bool token_matches_live(const struct parsed_policy_token *tok,
@@ -1376,6 +1419,7 @@ static int build_and_store_verified_token(struct crypt_device *cd, int slot,
 	struct json_object *banks = json_object_new_array();
 	char *sealed_b64 = b64_encode(seal->sealed, seal->sealed_len);
 	char *salt_b64 = has_pin ? b64_encode(pin_salt, POLICY_PIN_SALT_LEN) : NULL;
+	uint64_t generation = next_policy_generation(cd);
 	int version = has_pin ? POLICY_PIN_VERSION : POLICY_TOKEN_VERSION;
 	char digest_hex[SEP_POLICY_DIGEST_LEN * 2 + 1];
 	char slot_buf[16];
@@ -1396,6 +1440,7 @@ static int build_and_store_verified_token(struct crypt_device *cd, int slot,
 	json_object_object_add(token, "keyslots", ks);
 	ks = NULL;
 	json_object_object_add(token, "version", json_object_new_int(version));
+	json_object_object_add(token, "generation", json_object_new_int64((int64_t)generation));
 	json_object_object_add(token, "bank_mask", json_object_new_int64(seal->bank_mask));
 	json_object_object_add(token, "banks", banks);
 	banks = NULL;
@@ -1437,7 +1482,7 @@ int cmd_enroll(const struct policy_enroll_options *options)
 	struct parsed_policy_token inherited = {};
 	size_t vk_size = 0, vk_len = 0, mbl_len = 0;
 	uint32_t bank_mask = 0, defaults = 0;
-	bool preserve_pin;
+	bool preserve_pin, unseal_locked = false;
 	bool is_ans = false, require_enforcing = options->require_enforcing;
 	bool want_pin = options->pin_prompt || options->pin_file;
 	bool predicted = has_predictions(options);
@@ -1541,11 +1586,14 @@ int cmd_enroll(const struct policy_enroll_options *options)
 		seal->flags |= SEP_POLICY_FLAG_EXPLICIT_DIGEST;
 	}
 
+	if (sep_policy_unseal_locked(&unseal_locked))
+		unseal_locked = false;
+
 	if (want_pin) {
 		if (options->pin_file) {
 			if (!read_pin_file(options->pin_file, &pin))
 				goto out;
-		} else if (preserve_pin) {
+		} else if (preserve_pin && !unseal_locked) {
 			if (!prompt_passphrase("SEP Policy PIN: ", PIN_MAX, &pin)) {
 				complain("PIN required for reseal, use --pin-file or --drop-pin");
 				status = EXIT_ENCLAVE;
@@ -1555,8 +1603,13 @@ int cmd_enroll(const struct policy_enroll_options *options)
 			struct passphrase again = {};
 			bool same;
 
-			if (!prompt_passphrase("New SEP Policy PIN: ", PIN_MAX, &pin))
+			if (!prompt_passphrase("New SEP Policy PIN: ", PIN_MAX, &pin)) {
+				if (preserve_pin) {
+					complain("PIN required for reseal, use --pin-file or --drop-pin");
+					status = EXIT_ENCLAVE;
+				}
 				goto out;
+			}
 			same = prompt_passphrase("Again: ", PIN_MAX, &again) &&
 			       again.len == pin.len &&
 			       !memcmp(again.bytes, pin.bytes, pin.len);
@@ -1578,18 +1631,26 @@ int cmd_enroll(const struct policy_enroll_options *options)
 	if (!vk)
 		goto out;
 	vk_len = vk_size;
-	/* A recovery key or an older PIN-less token must not substitute for the PIN. */
-	if (preserve_pin) {
+	/*
+	 * While unseal is still open, verify the inherited PIN against the
+	 * inherited slot so a recovery key or PIN-less token cannot bypass it.
+	 * Once the per-boot unseal latch is engaged on a running system, reseal
+	 * requires LUKS passphrase / recovery-key / --key-file authorization.
+	 */
+	if (preserve_pin && !unseal_locked) {
 		ret = unlock_policy_token(cd, &inherited, &pin, vk, &vk_len);
-		if (ret || vk_len != vk_size) {
+		if (ret == -EKEYREVOKED) {
+			unseal_locked = true;
+		} else if (ret || vk_len != vk_size) {
 			complain("cannot verify inherited PIN policy: %s",
 				 policy_why(ret ? ret : -EBADMSG));
 			status = EXIT_ENCLAVE;
 			goto out;
 		}
 	}
-	if (!preserve_pin || options->key_file)
-		ret = get_volume_key_opts(cd, options->key_file, NULL, false, vk, &vk_len, NULL);
+	if (!preserve_pin || unseal_locked || options->key_file)
+		ret = get_volume_key_opts(cd, options->key_file, NULL, !unseal_locked,
+					  false, vk, &vk_len, NULL);
 	if (ret || vk_len != vk_size) {
 		complain("%s: cannot unlock volume to add SEP policy keyslot", options->device);
 		status = EXIT_PASSPHRASE;
@@ -1657,7 +1718,10 @@ int cmd_enroll(const struct policy_enroll_options *options)
 			OPENSSL_cleanse(rk, sizeof(rk));
 			goto out;
 		}
-		printf("%s\n", rk);
+		fputs(rk, stdout);
+		if (isatty(STDOUT_FILENO))
+			putchar('\n');
+		fflush(stdout);
 		fprintf(stderr,
 			"aurora-sep-luks: enrolled recovery key (token %d, keyslot %d); store it safely offline\n",
 			rk_tid, rk_slot);
@@ -1818,7 +1882,7 @@ int cmd_recovery_key(const struct policy_recovery_options *options)
 	if (!vk)
 		goto out;
 	vk_len = vk_size;
-	ret = get_volume_key_opts(cd, options->key_file, NULL, false, vk, &vk_len, NULL);
+	ret = get_volume_key_opts(cd, options->key_file, NULL, false, false, vk, &vk_len, NULL);
 	if (ret || vk_len != vk_size) {
 		complain("%s: cannot unlock volume to add recovery key", options->device);
 		status = EXIT_PASSPHRASE;
@@ -1828,7 +1892,10 @@ int cmd_recovery_key(const struct policy_recovery_options *options)
 				    &slot, &tid, rk);
 	if (ret)
 		goto out;
-	printf("%s\n", rk);
+	fputs(rk, stdout);
+	if (isatty(STDOUT_FILENO))
+		putchar('\n');
+	fflush(stdout);
 	fprintf(stderr,
 		"aurora-sep-luks: enrolled recovery key (token %d, keyslot %d); store it safely offline\n",
 		tid, slot);
@@ -1859,17 +1926,22 @@ int cmd_policy_status(const char *device)
 	uint8_t *mbl = NULL;
 	size_t mbl_len = 0;
 	char banks_buf[256], hex[SEP_POLICY_DIGEST_LEN * 2 + 1], uuid_str[37];
-	int ret, status = EXIT_FAILURE;
+	bool unseal_locked = false;
+	int ret, latch_ret, status = EXIT_FAILURE;
 
 	ret = ask_policy_info(&info);
 	if (ret) {
 		complain("cannot query /dev/sep-attest policy info: %s", policy_why(ret));
 		return EXIT_ENCLAVE;
 	}
+	latch_ret = sep_policy_unseal_locked(&unseal_locked);
 	format_bank_mask(info.available_banks, banks_buf, sizeof(banks_buf));
 	printf("sep-policy:  abi v%u\n", info.version);
 	printf("handoff:     %s\n",
 	       info.handoff_locked ? "active, CSR locked" : "inactive or unlocked");
+	if (!latch_ret)
+		printf("unseal:      %s\n",
+		       unseal_locked ? "latched locked until reboot" : "open");
 	printf("enforcing:   %s\n", info.enforcing_chain ? "yes" : "no");
 	printf("sks/refkey:  sks=%s refkey=%s\n",
 	       info.sks_ready ? "ready" : "not ready",
@@ -1968,4 +2040,15 @@ int cmd_policy_status(const char *device)
 out:
 	free(mbl);
 	return status;
+}
+
+int cmd_lock_unseal(void)
+{
+	int ret = sep_policy_lock_unseal();
+
+	if (ret) {
+		complain("cannot latch SEP policy unseal: %s", policy_why(ret));
+		return EXIT_ENCLAVE;
+	}
+	return EXIT_SUCCESS;
 }

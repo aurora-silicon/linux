@@ -88,5 +88,6 @@ int cmd_enroll(const struct policy_enroll_options *options);
 int cmd_unenroll(const struct policy_unenroll_options *options);
 int cmd_recovery_key(const struct policy_recovery_options *options);
 int cmd_policy_status(const char *device);
+int cmd_lock_unseal(void);
 
 #endif

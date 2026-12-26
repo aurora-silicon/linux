@@ -196,9 +196,11 @@ class VerifiedBootTest(unittest.TestCase):
         disk = self.new_disk("sw.img")
         self.format_sw(disk)
 
-        # Plain stock SW LUKS2 without SEP tokens must remain refused.
-        refused = self.run_tool("open", "--test", "--key-file", self.pass_file, disk, want=1)
-        self.assertIn("not a Secure Enclave volume; use cryptsetup", refused.stderr.decode())
+        # Plain stock SW LUKS2 without SEP tokens refuses --no-fallback,
+        # while passphrase fallback via --key-file succeeds.
+        refused = self.run_tool("open", "--no-fallback", "--test", disk, want=4)
+        self.assertIn("no SEP verified-boot policy tokens enrolled", refused.stderr.decode())
+        self.run_tool("open", "--test", "--key-file", self.pass_file, disk)
 
         # Enroll native SEP verified-boot policy onto SW LUKS2.
         res = self.run_tool("enroll", "--banks", "default", "--key-file", self.pass_file, disk)
@@ -668,8 +670,11 @@ class VerifiedBootTest(unittest.TestCase):
         # Volume still unlocks!
         self.run_tool("open", "--no-fallback", "--test", disk)
 
-        # Add a recovery key back, then unenroll --all succeeds!
-        self.run_tool("recovery-key", "--pbkdf2-iterations", "1000", disk)
+        # Standalone recovery-key must not auto-unlock via policy token alone.
+        self.run_tool("recovery-key", "--pbkdf2-iterations", "1000", disk, want=3)
+        # Add a recovery key via enroll --recovery-key, then unenroll --all succeeds!
+        self.run_tool("enroll", "--banks", "default", "--recovery-key",
+                      "--pbkdf2-iterations", "1000", disk)
         self.run_tool("unenroll", "--all", disk)
         meta = self.dump_luks_json(disk)
         ver_after = [v for v in meta["tokens"].values() if v.get("type") == "aurora-sep-verified"]
@@ -770,6 +775,287 @@ class VerifiedBootTest(unittest.TestCase):
             "usr/lib/initcpio/hooks/aurora-sep-luks",
         ):
             self.assertTrue(os.path.exists(os.path.join(destdir, rel)), rel)
+
+    def test_conversions_and_recovery_key_never_use_policy_tokens(self):
+        for fmt, action in ((self.format_ans, "--to-sw"), (self.format_sw, "--to-ans")):
+            with self.subTest(action=action):
+                disk = self.new_disk("conv-" + action.strip("-"))
+                fmt(disk)
+                self.run_tool("enroll", "--banks", "default",
+                              "--key-file", self.pass_file, disk)
+                self.run_tool("open", "--no-fallback", "--test", disk)
+
+                before = self.read_bytes(disk)
+                self.remove_mock("calls")
+                extra = ["--experimental"] if action == "--to-ans" else []
+                self.run_tool("migrate", action, *extra, "--yes", disk, want=3)
+                self.assertEqual(self.read_bytes(disk), before)
+                self.run_tool("recovery-key", "--pbkdf2-iterations", "1000", disk, want=3)
+                self.assertEqual(self.read_bytes(disk), before)
+                if os.path.exists(self.mock_path("calls")):
+                    self.assertNotIn(b"policy-unseal", self.read_bytes(self.mock_path("calls")))
+
+    def test_one_way_unseal_latch_cli_reseal_and_hooks(self):
+        disk = self.new_disk("latch-plain.img")
+        self.format_ans(disk)
+        self.run_tool("enroll", "--banks", "default", "--key-file", self.pass_file, disk)
+
+        pin_disk = self.new_disk("latch-pin.img")
+        self.format_sw(pin_disk)
+        pin_file = self.write("latch_pin", b"246810\n")
+        self.run_tool("enroll", "--banks", "default", "--pin-file", pin_file,
+                      "--key-file", self.pass_file, pin_disk)
+
+        # Open before latching.
+        self.assertIn("unseal:      open", self.run_tool("policy-status", disk).stdout.decode())
+        self.run_tool("open", "--no-fallback", "--test", disk)
+        self.run_tool("open", "--no-fallback", "--pin-file", pin_file, "--test", pin_disk)
+
+        # Engage the one-way latch (and verify idempotency).
+        self.run_tool("lock-unseal")
+        self.run_tool("lock-unseal")
+        self.assertIn("unseal:      latched locked until reboot",
+                      self.run_tool("policy-status", disk).stdout.decode())
+
+        # Subsequent policy unseals fail closed with exit 4 (cannot be unset).
+        fail1 = self.run_tool("open", "--no-fallback", "--test", disk, want=4)
+        self.assertIn("latched locked until reboot", fail1.stderr.decode())
+        fail2 = self.run_tool("open", "--no-fallback", "--pin-file", pin_file,
+                              "--test", pin_disk, want=4)
+        self.assertIn("latched locked until reboot", fail2.stderr.decode())
+
+        # Passphrase open and reseal with --key-file still work once latched!
+        self.run_tool("open", "--test", "--key-file", self.pass_file, disk)
+        self.run_tool("reseal", disk, want=3)
+        self.run_tool("reseal", "--key-file", self.pass_file, disk)
+
+        # PIN-protected reseal when latched still requires PIN and passphrase (--key-file).
+        self.run_tool("reseal", "--key-file", self.pass_file, pin_disk, want=4)
+        self.run_tool("reseal", "--pin-file", pin_file, pin_disk, want=3)
+        res = self.run_tool("reseal", "--pin-file", pin_file,
+                            "--key-file", self.pass_file, pin_disk)
+        self.assertIn("pin=yes", res.stderr.decode())
+
+        # Verify BOTH dracut and mkinitcpio hooks latch on:
+        # (a) successful unlock, (b) passphrase fallback, (c) failing unlock, (d) no uuid.
+        dracut = os.path.join(LUKS_DIR, "initrd/dracut/90aurora-sep-luks/aurora-sep-luks-open.sh")
+        mkinit = os.path.join(LUKS_DIR, "initrd/mkinitcpio/hooks/aurora-sep-luks")
+        dev_dir = self.path("by-uuid")
+        os.makedirs(dev_dir, exist_ok=True)
+        fake_dev = os.path.join(dev_dir, "test-uuid")
+        self.write("by-uuid/test-uuid", b"")
+
+        for hook_path, is_mk in ((dracut, False), (mkinit, True)):
+            base_script = self.read_bytes(hook_path).decode()
+            base_script = base_script.replace("/dev/disk/by-uuid/", dev_dir + "/").replace(
+                '-b "$dev"', '-f "$dev"').replace("/run/aurora-sep-boot", self.path("run-boot"))
+            base_script = base_script.replace("/boot", self.path("empty-boot"))
+            for case, cmdline_txt, open_behavior, want_rc in (
+                ("success", "aurora.sep.luks.uuid=test-uuid aurora.sep.luks.name=root\n",
+                 "return 0", 0),
+                ("fallback", "aurora.sep.luks.uuid=test-uuid aurora.sep.luks.name=root\n",
+                 'if [ "$2" = "--no-fallback" ]; then return 4; fi; return 0', 0),
+                ("fail_unlock", "aurora.sep.luks.uuid=test-uuid aurora.sep.luks.name=root\n",
+                 "return 4", 1),
+                ("no_uuid", "root=UUID=plain\n", "return 0", 0),
+            ):
+                with self.subTest(hook=os.path.basename(hook_path), case=case):
+                    cf = self.write(f"cmdline-{is_mk}-{case}", cmdline_txt.encode())
+                    script = base_script.replace("/proc/cmdline", cf)
+                    if not is_mk and case in ("fallback", "fail_unlock"):
+                        # Exercise dracut headless fallback path with systemd-ask-password.
+                        script = script.replace("[ -c /dev/tty ]", "false")
+                    prelude = f"""
+modprobe() {{ :; }}
+udevadm() {{ :; }}
+blkid() {{ :; }}
+systemd-ask-password() {{ echo "pw"; }}
+aurora-sep-luks() {{
+    echo "call:$*"
+    case "$1" in
+    open) {open_behavior} ;;
+    lock-unseal) return 0 ;;
+    esac
+    return 0
+}}
+"""
+                    run = subprocess.run(
+                        ["bash", "-c", prelude + script + ("\nrun_hook" if is_mk else "")],
+                        capture_output=True, timeout=15,
+                    )
+                    if want_rc == 0:
+                        self.assertEqual(run.returncode, 0, run.stdout.decode() + run.stderr.decode())
+                    else:
+                        self.assertNotEqual(run.returncode, 0, run.stdout.decode())
+                    self.assertIn("call:lock-unseal", run.stdout.decode().splitlines())
+        self.assertTrue(os.path.exists(fake_dev))
+
+    def test_busy_live_root_allowed_for_policy_ops_and_open_test(self):
+        for fmt in (self.format_ans, self.format_sw):
+            with self.subTest(fmt=fmt.__name__):
+                disk = self.new_disk("busy-" + fmt.__name__)
+                fmt(disk)
+                self.touch_mock("busy-disk")
+                # Live mapped root (O_EXCL -> EBUSY) must allow all non-mapping policy ops and open --test.
+                self.run_tool("enroll", "--banks", "default", "--key-file", self.pass_file, disk)
+                self.run_tool("policy-status", disk)
+                self.run_tool("open", "--no-fallback", "--test", disk)
+                self.run_tool("open", "--test", "--key-file", self.pass_file, disk)
+                self.run_tool("reseal", disk)
+                rk_out = self.run_tool("recovery-key", "--pbkdf2-iterations", "1000",
+                                       "--key-file", self.pass_file, disk)
+                rk_file = self.write("busy-rk-" + fmt.__name__, rk_out.stdout)
+                self.run_tool("open", "--test", "--key-file", rk_file, disk)
+                meta = self.dump_luks_json(disk)
+                ver_ids = [int(k) for k, v in meta["tokens"].items()
+                           if v.get("type") == "aurora-sep-verified"]
+                self.run_tool("unenroll", "--token", str(ver_ids[0]), disk)
+                # Exclusive mapping / formatting / migration MUST still refuse busy disks.
+                busy_open = self.run_tool("open", "--key-file", self.pass_file,
+                                          disk, "busyvol", want=1)
+                self.assertIn("in use", busy_open.stderr.decode())
+                busy_fmt = self.run_tool("format", "--experimental", "--yes", "--wipe",
+                                         "--pbkdf2-iterations", "1000",
+                                         "--key-file", self.pass_file, disk, want=1)
+                self.assertIn("in use", busy_fmt.stderr.decode())
+                self.remove_mock("busy-disk")
+
+    def test_find_latest_policy_generation_prevents_pin_downgrade(self):
+        disk = self.new_disk("gen.img")
+        self.format_sw(disk)
+        pin = self.write("gen_pin", b"135790\n")
+
+        # Token 0 (gen 1, v1 boot, PIN-free)
+        self.run_tool("enroll", "--banks", "kernel", "--key-file", self.pass_file, disk)
+        orig_mbl = self.read_mbl()
+        # Reboot to v2; enroll token 1 (gen 2, v2 boot, PIN-free)
+        mbl_v2 = tamper_mbl_event(orig_mbl, 5)
+        self.write_mbl(mbl_v2)
+        self.run_tool("enroll", "--banks", "kernel", "--key-file", self.pass_file, disk)
+        # Prune stale token 0 (e.g. via reseal --prune-stale or unenroll) so token slot 0 is free.
+        self.run_tool("unenroll", "--token", "0", disk)
+        # Enroll a newer PIN-protected token; CRYPT_ANY_TOKEN allocates lower token ID 0!
+        self.run_tool("enroll", "--banks", "kernel", "--pin-file", pin,
+                      "--key-file", self.pass_file, disk)
+
+        meta = self.dump_luks_json(disk)
+        ver = {int(k): v for k, v in meta["tokens"].items()
+               if v.get("type") == "aurora-sep-verified"}
+        pin_ids = [tid for tid, t in ver.items() if t["pin"]]
+        nopin_ids = [tid for tid, t in ver.items() if not t["pin"]]
+        self.assertEqual(len(pin_ids), 1)
+        self.assertEqual(len(nopin_ids), 1)
+        self.assertLess(pin_ids[0], nopin_ids[0], ver)
+        self.assertGreater(ver[pin_ids[0]]["generation"], ver[nopin_ids[0]]["generation"])
+
+        # reseal MUST inherit the newer lower-ID PIN token (not downgrade to higher-ID PIN-free)!
+        self.run_tool("reseal", "--key-file", self.pass_file, disk, want=4)
+        res = self.run_tool("reseal", "--pin-file", pin, disk)
+        self.assertIn("pin=yes", res.stderr.decode())
+
+        # Also test --prune-stale path end-to-end: v1 stale token 0 gets pruned, next PIN enroll
+        # reuses freed lower ID 0 and reseal still preserves PIN.
+        disk2 = self.new_disk("gen-prune.img")
+        self.format_sw(disk2)
+        self.write_mbl(orig_mbl)
+        self.run_tool("enroll", "--banks", "kernel", "--key-file", self.pass_file, disk2)
+        self.write_mbl(mbl_v2)
+        self.run_tool("reseal", "--prune-stale", "--key-file", self.pass_file, disk2)
+        self.run_tool("enroll", "--banks", "kernel", "--pin-file", pin,
+                      "--key-file", self.pass_file, disk2)
+        meta2 = self.dump_luks_json(disk2)
+        ver2 = {int(k): v for k, v in meta2["tokens"].items()
+                if v.get("type") == "aurora-sep-verified"}
+        pin_id2 = [tid for tid, t in ver2.items() if t["pin"]][0]
+        nopin_id2 = [tid for tid, t in ver2.items() if not t["pin"]][0]
+        self.assertLess(pin_id2, nopin_id2, ver2)
+        self.run_tool("reseal", "--key-file", self.pass_file, disk2, want=4)
+        self.assertIn("pin=yes", self.run_tool("reseal", "--pin-file", pin, disk2).stderr.decode())
+
+    def test_sw_unenroll_all_still_opens_with_passphrase(self):
+        disk = self.new_disk("sw-unenroll.img")
+        self.format_sw(disk)
+        self.run_tool("enroll", "--banks", "default", "--key-file", self.pass_file, disk)
+        self.run_tool("open", "--no-fallback", "--test", disk)
+
+        self.run_tool("unenroll", "--all", disk)
+        self.assertEqual(self.policies(disk), [])
+
+        # Strict --no-fallback fails cleanly with exit 4.
+        fail = self.run_tool("open", "--no-fallback", "--test", disk, want=4)
+        self.assertIn("no SEP verified-boot policy tokens enrolled", fail.stderr.decode())
+
+        # Key-file open and real mapping succeed!
+        self.run_tool("open", "--test", "--key-file", self.pass_file, disk)
+        self.run_tool("open", "--key-file", self.pass_file, disk, "swafter")
+        self.assertTrue(os.path.exists(self.mock_path("map-swafter")))
+        self.remove_mock("map-swafter")
+
+        # Interactive TTY passphrase fallback succeeds (boot hook path after unenroll --all).
+        pid, tty = self.at_a_terminal("open", "--test", disk)
+        buf = b""
+        while b"Passphrase: " not in buf:
+            r, _, _ = select.select([tty], [], [], 10)
+            self.assertTrue(r, buf)
+            buf += os.read(tty, 4096)
+        os.write(tty, b"correct horse battery staple\n")
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0, buf)
+
+    def test_recovery_key_no_trailing_newline_when_redirected(self):
+        disk = self.new_disk("rk-newline.img")
+        self.format_sw(disk)
+
+        # Non-tty redirection (like `recovery-key DEVICE > key.txt`) emits exact 71 bytes, no \n.
+        rk_file = self.path("redirected.key")
+        with open(rk_file, "wb") as out:
+            run = subprocess.run(
+                [TOOL, "recovery-key", "--pbkdf2-iterations", "1000",
+                 "--key-file", self.pass_file, disk],
+                stdout=out, stderr=subprocess.PIPE, timeout=60,
+                env={**os.environ, "MOCK_DIR": self.mock},
+            )
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        raw = self.read_bytes(rk_file)
+        self.assertEqual(len(raw), 71, raw)
+        self.assertFalse(raw.endswith(b"\n"), raw)
+        self.assertRegex(raw.decode(), r"^([0-9a-f]{8}-){7}[0-9a-f]{8}$")
+        # Must open directly with --key-file without manual trimming!
+        self.run_tool("open", "--test", "--key-file", rk_file, disk)
+
+        # Same for `enroll --recovery-key` redirected to a file.
+        rk_file2 = self.path("enroll-redirected.key")
+        with open(rk_file2, "wb") as out:
+            run2 = subprocess.run(
+                [TOOL, "enroll", "--banks", "default", "--recovery-key",
+                 "--pbkdf2-iterations", "1000", "--key-file", self.pass_file, disk],
+                stdout=out, stderr=subprocess.PIPE, timeout=60,
+                env={**os.environ, "MOCK_DIR": self.mock},
+            )
+        self.assertEqual(run2.returncode, 0, run2.stderr.decode())
+        raw2 = self.read_bytes(rk_file2)
+        self.assertEqual(len(raw2), 71, raw2)
+        self.assertFalse(raw2.endswith(b"\n"), raw2)
+        self.run_tool("open", "--test", "--key-file", rk_file2, disk)
+
+        # On a TTY (isatty == 1), a trailing newline IS printed for interactive readability.
+        pid, tty = self.at_a_terminal("recovery-key", "--pbkdf2-iterations", "1000",
+                                      "--key-file", self.pass_file, disk)
+        data = b""
+        while True:
+            r, _, _ = select.select([tty], [], [], 10)
+            self.assertTrue(r, data)
+            try:
+                chunk = os.read(tty, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            data += chunk
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0, data)
+        # PTY translates \n -> \r\n; first line must be the 71-byte key followed by newline.
+        self.assertRegex(data.decode(), r"^([0-9a-f]{8}-){7}[0-9a-f]{8}\r?\n")
 
 
 if __name__ == "__main__":

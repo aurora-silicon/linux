@@ -149,6 +149,21 @@ int sep_policy_unseal(struct sep_attest_policy_unseal *req)
 	return attest_ioctl(ATTEST_POLICY_UNSEAL_CMD, req);
 }
 
+int sep_policy_lock_unseal(void)
+{
+	return attest_ioctl(ATTEST_POLICY_LOCK_UNSEAL_CMD, NULL);
+}
+
+int sep_policy_unseal_locked(bool *locked)
+{
+	uint32_t state = 0;
+	int ret = attest_ioctl(ATTEST_POLICY_UNSEAL_STATE_CMD, &state);
+
+	if (!ret)
+		*locked = state != 0;
+	return ret;
+}
+
 int sw_map_activate(struct crypt_device *cd, const char *name,
 		    const uint8_t *vk, size_t vk_len,
 		    bool readonly, bool discards)
@@ -159,6 +174,21 @@ int sw_map_activate(struct crypt_device *cd, const char *name,
 					       vk_len, flags);
 
 	return ret < 0 ? ret : 0;
+}
+
+int disk_open(const char *path, int mode, bool exclusive, struct disk *disk)
+{
+	int fd = open(path, mode | (exclusive ? O_EXCL : 0) | O_CLOEXEC);
+	int ret;
+
+	if (fd < 0)
+		return -errno;
+	ret = disk_get(fd, disk);
+	if (ret) {
+		close(fd);
+		return ret;
+	}
+	return fd;
 }
 
 int disk_get(int fd, struct disk *disk)

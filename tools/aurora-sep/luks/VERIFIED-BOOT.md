@@ -19,7 +19,7 @@ Apple SEP Silicon (apple_sep.ko, read-only in initrd, 0 xART writes)   |
   +--> LocalPolicy nonce digest (pnon) & OS install UUID (os_uuid)     |
                                                                        v
                           /dev/sep-attest (ABI v1)
-               ATTEST_POLICY_{INFO,SEAL,UNSEAL}_CMD (ioctls 4..6)
+         ATTEST_POLICY_{INFO,SEAL,UNSEAL,LOCK_UNSEAL,UNSEAL_STATE}_CMD (ioctls 4..8)
                                     |
                                     v
                        aurora-sep-luks (LUKS2 header)
@@ -53,6 +53,8 @@ Apple SEP Silicon (apple_sep.ko, read-only in initrd, 0 xART writes)   |
      (`keystore_only=1|2`) with **zero xART writes**.
    - Before releasing the 32-byte secret, the kernel checks every sealed
      invariant and fails closed on any mismatch:
+     - The one-way per-boot unseal latch is still open (`-EKEYREVOKED` once
+       latched).
      - Aura SEP handoff is active and its CSR is **locked** (`-ENODATA` / `-EACCES`).
      - If `SEP_POLICY_FLAG_REQUIRE_ENFORCING` was sealed, the boot chain must
        be verified & enforcing (`-EACCES`).
@@ -69,6 +71,18 @@ Apple SEP Silicon (apple_sep.ko, read-only in initrd, 0 xART writes)   |
    - If any check fails, `aurora-sep-luks open` prints the exact reason and
      falls back cleanly to passphrase / recovery-key entry (or exits with code
      `4` when `--no-fallback` is passed).
+   - Immediately after unlocking the root volume (or falling back to
+     passphrase), and before any interactive emergency shell or failing exit,
+     both initramfs hooks call `aurora-sep-luks lock-unseal`
+     (`ATTEST_POLICY_LOCK_UNSEAL_CMD`). Once engaged, the kernel refuses all
+     further `ATTEST_POLICY_UNSEAL_CMD` requests (`-EKEYREVOKED`) until the
+     next reboot; neither an initramfs shell nor any later userspace process
+     can unseal the disk secret again.
+   - Automatic policy-token unlock is restricted strictly to `open`, `enroll`,
+     and `reseal` (while the per-boot latch is open). Conversions (`migrate`,
+     `enable-root`, `disable-root`, `stage-exec`) and `recovery-key` never
+     auto-unlock via SEP policy tokens and always require a passphrase,
+     recovery key, or `--key-file`.
 
 ## What Stage 2 measured
 
@@ -201,18 +215,30 @@ sudo aurora-sep-luks enroll --banks default,local-policy --pin /dev/nvme0n1p7
 # Automatic verified-boot unlock (falls back to passphrase/recovery key on mismatch):
 sudo aurora-sep-luks open /dev/nvme0n1p7 root
 
-# Strict fail-closed check (exit code 4 if boot measurements do not match):
+# Strict fail-closed check (exit code 4 if boot measurements do not match or latch is locked):
 sudo aurora-sep-luks open --no-fallback --test /dev/nvme0n1p7
+
+# Latch policy unseal off for the rest of this boot (called automatically by initrd hooks):
+sudo aurora-sep-luks lock-unseal
 ```
+
+`enroll`, `reseal`, `unenroll`, `recovery-key`, `policy-status DEVICE`, and
+`open --test` open the block device without `O_EXCL` so they work directly on
+a live mapped root partition.
 
 ### Kernel / initramfs upgrade workflow (`reseal`)
 
-`reseal` adds a token and inherits the previous policy's PIN requirement
-and enforcement even when changing the bank list. For a PIN token it
-verifies the current PIN against the inherited slot. Supply `--pin-file FILE`
-(or `--pin-file -` for stdin) or answer the terminal prompt. A recovery
-passphrase alone cannot replace that check. If the inherited token no longer
-matches, use `enroll --pin` with a recovery credential to make a new policy.
+`reseal` adds a token (with a monotonic `generation` counter so slot reuse
+after `--prune-stale` never reverts to an older token) and inherits the
+previous policy's PIN requirement and enforcement even when changing the bank
+list. On a booted system where the initramfs has already engaged the one-way
+unseal latch (`aurora-sep-luks lock-unseal`), `reseal` prompts for a LUKS
+passphrase, recovery key, or `--key-file` (and still requires a PIN via
+`--pin-file` or terminal prompt unless `--drop-pin` is passed). While the
+latch is still open, `reseal` on a PIN token verifies the current PIN against
+the inherited slot and refuses recovery-passphrase substitution. If the
+inherited token no longer matches, use `enroll --pin` with a recovery
+credential to make a new policy.
 
 To intentionally add a PIN-free slot, use
 `reseal --drop-pin --key-file FILE DEVICE` with a current LUKS passphrase.
@@ -238,9 +264,10 @@ sudo aurora-sep-luks reseal \
   /dev/nvme0n1p7
 ```
 
-The original token remains available on the old boot. After rebooting,
-check the new token with `policy-status` and `open --no-fallback --test`
-before pruning stale tokens.
+The original token remains available on the old boot. After rebooting, check
+the new token with `policy-status /dev/nvme0n1p7` (`status=MATCH`) before
+pruning stale tokens (pass `--key-file` or answer the passphrase prompt once
+the boot unseal latch is engaged).
 
 ```sh
 sudo aurora-sep-luks reseal --prune-stale /dev/nvme0n1p7
@@ -251,11 +278,17 @@ sudo aurora-sep-luks reseal --prune-stale /dev/nvme0n1p7
 ```sh
 # Generate a standalone 256-bit recovery key (works at Passphrase: prompt or --key-file):
 sudo aurora-sep-luks recovery-key /dev/nvme0n1p7
+# Redirecting stdout omits the trailing newline so --key-file works directly:
+sudo aurora-sep-luks recovery-key /dev/nvme0n1p7 > recovery.key
 
 # Remove a single token or all SEP verified-boot tokens (never removes the last keyslot):
 sudo aurora-sep-luks unenroll --token 1 /dev/nvme0n1p7
 sudo aurora-sep-luks unenroll --all /dev/nvme0n1p7
 ```
+
+After `unenroll --all`, `aurora-sep-luks open` (including initramfs hooks with
+`aurora.sep.luks.uuid=`) still opens a software LUKS2 root via passphrase or
+recovery-key fallback.
 
 ### Initramfs root autounlock
 
@@ -266,7 +299,9 @@ pass on the kernel command line:
 - **Software LUKS2 root with SEP verified-boot unlock:** `aurora.sep.luks.uuid=<UUID> aurora.sep.luks.name=root`
 
 Both hooks run the installed `aurora-sep-luks open` for ANS and software
-LUKS2. They share the same PIN prompt and key derivation. Rebuild the
+LUKS2, and call `aurora-sep-luks lock-unseal` right after unlocking (or
+falling back to passphrase) and before any emergency shell or failing exit.
+They share the same PIN prompt and key derivation. Rebuild the
 initramfs after upgrading the tool. Keep the PIN out of the image and the
 kernel command line. Use a terminal for PIN entry and retain a passphrase
 or recovery key for fallback.

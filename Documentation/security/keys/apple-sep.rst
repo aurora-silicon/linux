@@ -114,7 +114,7 @@ Native SEP Measured-Boot Policy Sealing (``/dev/sep-attest``)
 In addition to the kernel ``trusted`` keyring source, :file:`/dev/sep-attest`
 provides native Apple SEP measured-boot policy sealing for userspace full-disk
 encryption tools (such as :file:`tools/aurora-sep/luks/aurora-sep-luks`) via
-three root-only ioctls in :file:`include/uapi/linux/apple_sep_attest.h`:
+root-only ioctls in :file:`include/uapi/linux/apple_sep_attest.h`:
 
 * ``ATTEST_POLICY_INFO_CMD``: reports policy ABI version, available measurement
   banks, locked Aura SEP CSR handoff state, enforcing verified-boot chain
@@ -132,11 +132,23 @@ three root-only ioctls in :file:`include/uapi/linux/apple_sep_attest.h`:
   identifies the payload measured by Stage 2, which can be U-Boot.
 * ``ATTEST_POLICY_UNSEAL_CMD``: decrypts the ``AURSEPP1`` envelope inside the
   SEP silicon (works read-only in early initrd with ``keystore_only=1|2`` and
-  zero xART writes) and fails closed unless the Aura CSR handoff is active and
+  zero xART writes) and fails closed unless the per-boot unseal latch is still
+  open (``-EKEYREVOKED`` once latched), the Aura CSR handoff is active and
   locked, the live canonical policy digest matches in constant time, any
   sealed enforcing-chain and OS UUID requirements hold, and any sealed PIN
   authentication tag matches in constant time. An absent event bank
   fails with ``-EINVAL`` even if a token was sealed against an older log.
+* ``ATTEST_POLICY_LOCK_UNSEAL_CMD``: engages a one-way per-boot latch that
+  disables ``ATTEST_POLICY_UNSEAL_CMD`` (returning ``-EKEYREVOKED`` before
+  invoking the SEP) until the kernel restarts. Initramfs hooks call this
+  immediately after unlocking the root volume (or falling back to passphrase),
+  and before any emergency shell or failing exit, so an interactive initramfs
+  shell or any later userspace cannot unseal the root secret without a
+  passphrase or recovery key. ``ATTEST_POLICY_SEAL_CMD`` remains available so
+  ``enroll`` and ``reseal`` still work on a running system with passphrase or
+  recovery-key authorization.
+* ``ATTEST_POLICY_UNSEAL_STATE_CMD``: reads a ``__u32`` indicating whether the
+  one-way unseal latch is currently open (``0``) or locked until reboot (``1``).
 
 The kernel checks the tag in software. Callers that require a PIN as an
 independent factor must also derive the keyslot passphrase from the PIN
