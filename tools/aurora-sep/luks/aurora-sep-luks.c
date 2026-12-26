@@ -54,6 +54,7 @@ static const char usage_text[] =
 "      --key-file FILE      as above; without it SEP policy & tokens are tried first\n"
 "      --pin-file FILE      SEP policy PIN file (or - for stdin) for PIN-gated tokens\n"
 "      --no-fallback        fail closed if SEP verified-boot policy unlock fails\n"
+"      --no-prompt          never prompt on /dev/tty (for Plymouth/scripted unlock)\n"
 "      --readonly           map it read-only\n"
 "      --allow-discards     pass TRIM on; shows which blocks are unused\n"
 "      --test               only check that it opens; needs no NAME\n"
@@ -408,7 +409,8 @@ static int volume_key_from_tokens(struct crypt_device *cd, const struct passphra
 /* From a key file, or (when @allow_policy) SEP policy & other tokens, then terminal. */
 int get_volume_key_opts(struct crypt_device *cd, const char *key_file,
 			const char *pin_file, bool allow_policy,
-			bool no_fallback, uint8_t *vk, size_t *vk_len,
+			bool no_fallback, bool no_prompt,
+			uint8_t *vk, size_t *vk_len,
 			struct passphrase *used_pass)
 {
 	struct passphrase pass = {};
@@ -431,7 +433,7 @@ int get_volume_key_opts(struct crypt_device *cd, const char *key_file,
 	if (allow_policy) {
 		if (policy_has_verified_tokens(cd)) {
 			*vk_len = cap;
-			ret = policy_try_unlock_volume_key(cd, pin_file, vk, vk_len);
+			ret = policy_try_unlock_volume_key(cd, pin_file, no_prompt, vk, vk_len);
 			if (!ret)
 				return 0;
 			if (no_fallback)
@@ -445,7 +447,7 @@ int get_volume_key_opts(struct crypt_device *cd, const char *key_file,
 		*vk_len = cap;
 		ret = volume_key_from_tokens(cd, &pass, vk, vk_len);
 		/* -ENOANO: a token wants a PIN. */
-		for (int i = 0; i < 3 && ret == -ENOANO; i++) {
+		for (int i = 0; i < 3 && ret == -ENOANO && !no_prompt; i++) {
 			if (!prompt_passphrase("Token PIN: ", PIN_MAX, &pass)) {
 				i = 3;
 			} else {
@@ -456,6 +458,8 @@ int get_volume_key_opts(struct crypt_device *cd, const char *key_file,
 			pass = (struct passphrase){};
 		}
 	}
+	if (no_prompt)
+		return ret;
 	for (int i = 0; i < 3 && ret; i++) {
 		if (!prompt_passphrase("Passphrase: ", PASSPHRASE_MAX, &pass)) {
 			crypt_safe_free(pass.bytes);
@@ -478,7 +482,8 @@ int get_volume_key_opts(struct crypt_device *cd, const char *key_file,
 int get_volume_key(struct crypt_device *cd, const char *key_file,
 		   uint8_t *vk, size_t *vk_len, struct passphrase *used_pass)
 {
-	return get_volume_key_opts(cd, key_file, NULL, false, false, vk, vk_len, used_pass);
+	return get_volume_key_opts(cd, key_file, NULL, false, false, false,
+				   vk, vk_len, used_pass);
 }
 
 int get_secret(struct crypt_device *cd, const char *key_file, uint8_t *secret)
@@ -1001,7 +1006,7 @@ out:
 
 struct open_options {
 	const char *device, *name, *key_file, *pin_file;
-	bool readonly, discards, test, no_fallback;
+	bool readonly, discards, test, no_fallback, no_prompt;
 };
 
 /* Say what header_read() found wrong. */
@@ -1070,7 +1075,8 @@ static int open_sw_verified(const struct open_options *options, struct crypt_dev
 		return EXIT_FAILURE;
 	vk_len = sw_vol.key_size;
 	ret = get_volume_key_opts(*cdp, options->key_file, options->pin_file,
-				  true, options->no_fallback, vk, &vk_len, NULL);
+				  true, options->no_fallback, options->no_prompt,
+				  vk, &vk_len, NULL);
 	if (ret || vk_len != sw_vol.key_size) {
 		complain("%s: nothing opens it", options->device);
 		status = options->no_fallback ? EXIT_ENCLAVE : EXIT_PASSPHRASE;
@@ -1155,7 +1161,8 @@ static int cmd_open(const struct open_options *options)
 		}
 	}
 	ret = get_volume_key_opts(cd, options->key_file, options->pin_file,
-				  true, options->no_fallback, load->key.secret, &secret_len, NULL);
+				  true, options->no_fallback, options->no_prompt,
+				  load->key.secret, &secret_len, NULL);
 	if (ret || secret_len != APPLE_SEP_ANS_SECRET_SIZE) {
 		complain("%s: nothing opens it", options->device);
 		status = options->no_fallback ? EXIT_ENCLAVE : EXIT_PASSPHRASE;
@@ -1502,6 +1509,7 @@ static int main_open(int argc, char **argv)
 		{ "key-file", required_argument, NULL, 'k' },
 		{ "pin-file", required_argument, NULL, 'p' },
 		{ "no-fallback", no_argument, NULL, 'F' },
+		{ "no-prompt", no_argument, NULL, 'N' },
 		{ "readonly", no_argument, NULL, 'r' },
 		{ "allow-discards", no_argument, NULL, 'd' },
 		{ "test", no_argument, NULL, 't' },
@@ -1517,6 +1525,8 @@ static int main_open(int argc, char **argv)
 			options.pin_file = optarg;
 		else if (c == 'F')
 			options.no_fallback = true;
+		else if (c == 'N')
+			options.no_prompt = true;
 		else if (c == 'r')
 			options.readonly = true;
 		else if (c == 'd')

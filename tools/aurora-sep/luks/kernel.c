@@ -27,9 +27,19 @@ struct map_io {
 	int fd;
 };
 
-static void load_module_named(const char *modname)
+static bool in_initramfs(void)
 {
-	char *const argv[] = { "modprobe", "-q", (char *)modname, NULL };
+	return access("/etc/initrd-release", F_OK) == 0;
+}
+
+static bool sep_module_loaded(void)
+{
+	return access("/sys/module/apple_sep", F_OK) == 0;
+}
+
+static void load_module_named(const char *modname, const char *param)
+{
+	char *const argv[] = { "modprobe", "-q", (char *)modname, (char *)param, NULL };
 	char *const envp[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
 	static const char *const paths[] = { "/usr/sbin/modprobe", "/sbin/modprobe",
 					     "/usr/bin/modprobe" };
@@ -45,14 +55,16 @@ static void load_module_named(const char *modname)
 }
 
 static int node_ioctl(int *fd_cache, const char *node, const char *modname,
+		      const char *modparam, bool auto_load, bool wait_if_loaded,
 		      unsigned long request, void *arg)
 {
 	int fd = *fd_cache;
 
 	if (fd < 0)
 		fd = open(node, O_RDWR | O_CLOEXEC);
-	if (fd < 0 && errno == ENOENT) {
-		load_module_named(modname);
+	if (fd < 0 && errno == ENOENT && (auto_load || wait_if_loaded)) {
+		if (auto_load)
+			load_module_named(modname, modparam);
 		/* devtmpfs makes the node before modprobe returns; udev may lag. */
 		for (int i = 0; i < 50 && fd < 0; i++) {
 			if (i)
@@ -71,15 +83,31 @@ static int node_ioctl(int *fd_cache, const char *node, const char *modname,
 static int ans_ioctl(unsigned long request, void *arg)
 {
 	static int fd = -1;
+	bool auto_load = true;
 
-	return node_ioctl(&fd, ANS_NODE, "apple-sep-ans", request, arg);
+	/*
+	 * apple-sep-ans depends on apple_sep. In the initramfs, never let
+	 * modprobe apple-sep-ans implicitly pull in apple_sep without
+	 * keystore_only=1.
+	 */
+	if (fd < 0 && in_initramfs()) {
+		if (!sep_module_loaded())
+			load_module_named("apple_sep", "keystore_only=1");
+		auto_load = sep_module_loaded();
+	}
+	return node_ioctl(&fd, ANS_NODE, "apple-sep-ans", NULL, auto_load,
+			  false, request, arg);
 }
 
-static int attest_ioctl(unsigned long request, void *arg)
+static int attest_ioctl(unsigned long request, void *arg, bool auto_load)
 {
 	static int fd = -1;
+	bool initrd = in_initramfs();
 
-	return node_ioctl(&fd, ATTEST_NODE, "apple-sep", request, arg);
+	return node_ioctl(&fd, ATTEST_NODE, "apple_sep",
+			  initrd ? "keystore_only=1" : NULL,
+			  auto_load, initrd && sep_module_loaded(),
+			  request, arg);
 }
 
 int ans_info(struct apple_sep_ans_info *info)
@@ -105,7 +133,7 @@ int ans_load(const struct apple_sep_ans_load *load)
 int sep_attest_info(struct sep_attest_info *info)
 {
 	memset(info, 0, sizeof(*info));
-	return attest_ioctl(ATTEST_INFO_CMD, info);
+	return attest_ioctl(ATTEST_INFO_CMD, info, true);
 }
 
 int sep_attest_mbl_read(uint8_t *buf, size_t cap, size_t *out_len)
@@ -119,7 +147,7 @@ int sep_attest_mbl_read(uint8_t *buf, size_t cap, size_t *out_len)
 			.len = (uint32_t)(cap - off),
 			.op_or_offset = (uint32_t)off,
 		};
-		int ret = attest_ioctl(ATTEST_MBL_READ_CMD, &rd);
+		int ret = attest_ioctl(ATTEST_MBL_READ_CMD, &rd, true);
 
 		if (ret)
 			return ret;
@@ -136,28 +164,33 @@ int sep_attest_mbl_read(uint8_t *buf, size_t cap, size_t *out_len)
 int sep_policy_info(struct sep_attest_policy_info *info)
 {
 	memset(info, 0, sizeof(*info));
-	return attest_ioctl(ATTEST_POLICY_INFO_CMD, info);
+	return attest_ioctl(ATTEST_POLICY_INFO_CMD, info, true);
 }
 
 int sep_policy_seal(struct sep_attest_policy_seal *req)
 {
-	return attest_ioctl(ATTEST_POLICY_SEAL_CMD, req);
+	return attest_ioctl(ATTEST_POLICY_SEAL_CMD, req, true);
 }
 
 int sep_policy_unseal(struct sep_attest_policy_unseal *req)
 {
-	return attest_ioctl(ATTEST_POLICY_UNSEAL_CMD, req);
+	return attest_ioctl(ATTEST_POLICY_UNSEAL_CMD, req, true);
 }
 
 int sep_policy_lock_unseal(void)
 {
-	return attest_ioctl(ATTEST_POLICY_LOCK_UNSEAL_CMD, NULL);
+	/*
+	 * In the initramfs, do not auto-probe apple_sep on plaintext roots
+	 * where it was never loaded; if it is already loaded, wait briefly
+	 * for /dev/sep-attest and latch it closed.
+	 */
+	return attest_ioctl(ATTEST_POLICY_LOCK_UNSEAL_CMD, NULL, !in_initramfs());
 }
 
 int sep_policy_unseal_locked(bool *locked)
 {
 	uint32_t state = 0;
-	int ret = attest_ioctl(ATTEST_POLICY_UNSEAL_STATE_CMD, &state);
+	int ret = attest_ioctl(ATTEST_POLICY_UNSEAL_STATE_CMD, &state, !in_initramfs());
 
 	if (!ret)
 		*locked = state != 0;

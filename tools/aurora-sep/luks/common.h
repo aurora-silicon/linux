@@ -70,7 +70,8 @@ int get_volume_key(struct crypt_device *cd, const char *key_file,
 		   uint8_t *vk, size_t *vk_len, struct passphrase *used_pass);
 int get_volume_key_opts(struct crypt_device *cd, const char *key_file,
 			const char *pin_file, bool allow_policy,
-			bool no_fallback, uint8_t *vk, size_t *vk_len,
+			bool no_fallback, bool no_prompt,
+			uint8_t *vk, size_t *vk_len,
 			struct passphrase *used_pass);
 
 struct fd_path fd_path(int fd);

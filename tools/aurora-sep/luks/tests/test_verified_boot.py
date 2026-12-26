@@ -727,6 +727,7 @@ class VerifiedBootTest(unittest.TestCase):
                     start = script.index(function + "() {")
                     body = script[start:script.index("\n}", start) + 2]
                     body = body.replace("/dev/disk/by-uuid/", "$mockroot/")
+                    body = body.replace("/dev/mapper/", "$mockroot/mapper/")
                     body = body.replace('-b "$dev"', '-f "$dev"')
                     name = function.strip("_") + fmt.__name__
                     cmd = 'mockroot=$1; PATH=$mockroot:$PATH; allow_discards=""\n' + body
@@ -754,11 +755,29 @@ class VerifiedBootTest(unittest.TestCase):
         self.assertIn("aurora.sep.ans.uuid=", dracut_open)
         self.assertIn("aurora.sep.luks.uuid=", dracut_open)
         self.assertIn("--no-fallback", dracut_open)
+        self.assertIn("--no-prompt", dracut_open)
+        self.assertIn("keystore_only=1", dracut_open)
+        self.assertIn("/dev/disk/by-id/aurora-sep-store", dracut_open)
+
+        dracut_mod = self.read_bytes(bash_scripts[0]).decode()
+        self.assertIn("omit_drivers=''", dracut_mod)
+        self.assertIn("keystore_only:", dracut_mod)
+        self.assertIn("64-aurora-sep-store.rules", dracut_mod)
+
+        svc = self.read_bytes(
+            os.path.join(LUKS_DIR, "initrd/dracut/90aurora-sep-luks/aurora-sep-luks.service")
+        ).decode()
+        self.assertIn("Before=dracut-initqueue.service", svc)
+        self.assertIn("TimeoutStartSec=infinity", svc)
+        self.assertIn("KeyringMode=shared", svc)
+        self.assertIn("plymouth-start.service", svc)
+        self.assertIn("systemd-vconsole-setup.service", svc)
 
         mk_text = self.read_bytes(mk_hook).decode()
         self.assertIn("aurora.sep.ans.uuid=", mk_text)
         self.assertIn("aurora.sep.luks.uuid=", mk_text)
-        self.assertIn("modprobe -q apple_sep", mk_text)
+        self.assertIn("modprobe -q apple_sep keystore_only=1", mk_text)
+        self.assertIn("/dev/disk/by-id/aurora-sep-store", mk_text)
 
         destdir = os.path.join(self.dir, "dest")
         run = subprocess.run(
@@ -771,6 +790,8 @@ class VerifiedBootTest(unittest.TestCase):
             "usr/lib/dracut/modules.d/90aurora-sep-luks/module-setup.sh",
             "usr/lib/dracut/modules.d/90aurora-sep-luks/aurora-sep-luks-open.sh",
             "usr/lib/dracut/modules.d/90aurora-sep-luks/aurora-sep-luks.service",
+            "usr/lib/dracut/modules.d/90aurora-sep-luks/64-aurora-sep-store.rules",
+            "usr/lib/aurora-sep-luks/64-aurora-sep-store.rules",
             "usr/lib/initcpio/install/aurora-sep-luks",
             "usr/lib/initcpio/hooks/aurora-sep-luks",
         ):
@@ -848,6 +869,7 @@ class VerifiedBootTest(unittest.TestCase):
         for hook_path, is_mk in ((dracut, False), (mkinit, True)):
             base_script = self.read_bytes(hook_path).decode()
             base_script = base_script.replace("/dev/disk/by-uuid/", dev_dir + "/").replace(
+                "/dev/mapper/", self.path("mapper") + "/").replace(
                 '-b "$dev"', '-f "$dev"').replace("/run/aurora-sep-boot", self.path("run-boot"))
             base_script = base_script.replace("/boot", self.path("empty-boot"))
             for case, cmdline_txt, open_behavior, want_rc in (
@@ -1056,6 +1078,351 @@ aurora-sep-luks() {{
         self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0, data)
         # PTY translates \n -> \r\n; first line must be the 71-byte key followed by newline.
         self.assertRegex(data.decode(), r"^([0-9a-f]{8}-){7}[0-9a-f]{8}\r?\n")
+
+    def test_open_no_prompt_never_blocks_on_tty_for_pin(self):
+        pin = self.write("noprompt_pin", b"246810\n")
+        for fmt in (self.format_ans, self.format_sw):
+            with self.subTest(fmt=fmt.__name__):
+                disk = self.new_disk("noprompt-" + fmt.__name__)
+                fmt(disk)
+                self.run_tool("enroll", "--banks", "default", "--key-file", self.pass_file,
+                              "--pin-file", pin, disk)
+
+                # Even inside a real controlling PTY, --no-fallback --no-prompt must
+                # fail closed immediately without printing "SEP Policy PIN: " or hanging.
+                pid, tty = self.at_a_terminal("open", "--no-fallback", "--no-prompt",
+                                              "--test", disk)
+                data = b""
+                while True:
+                    r, _, _ = select.select([tty], [], [], 5)
+                    self.assertTrue(r, data)
+                    try:
+                        chunk = os.read(tty, 4096)
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:
+                            raise
+                        break
+                    if not chunk:
+                        break
+                    data += chunk
+                _, status = os.waitpid(pid, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 4, data)
+                text = data.decode()
+                self.assertIn("SEP policy PIN required", text)
+                self.assertNotIn("SEP Policy PIN: ", text)
+                self.assertNotIn("Passphrase: ", text)
+
+                # Supplying --pin-file with --no-fallback --no-prompt still unlocks cleanly.
+                self.run_tool("open", "--no-fallback", "--no-prompt",
+                              "--pin-file", pin, "--test", disk)
+
+    def test_dracut_plymouth_pin_unlock_and_passphrase_fallback(self):
+        dracut = os.path.join(LUKS_DIR, "initrd/dracut/90aurora-sep-luks/aurora-sep-luks-open.sh")
+        os.symlink(TOOL, self.path("aurora-sep-luks"))
+        pin = self.write("ply_pin", b"246810\n")
+        disk = self.new_disk("plymouth-sw.img")
+        self.format_sw(disk)
+        self.run_tool("enroll", "--banks", "default", "--key-file", self.pass_file,
+                      "--pin-file", pin, disk)
+
+        raw = self.read_bytes(dracut).decode()
+        start = raw.index("unlock_volume() {")
+        body = raw[start:raw.index("\n}", start) + 2]
+        body = body.replace("/dev/disk/by-uuid/", "$mockroot/").replace(
+            "/dev/mapper/", "$mockroot/mapper/").replace('-b "$dev"', '-f "$dev"')
+
+        # Case 1: Plymouth active + user supplies the right SEP Policy PIN -> opens via PIN.
+        script_ok = (
+            'set -euo pipefail\n'
+            'mockroot=$1; PATH=$mockroot:$PATH; allow_discards=""\n'
+            'plymouth() { [ "${1:-}" = "--ping" ] && return 0; return 0; }\n'
+            'systemd-ask-password() {\n'
+            '    local nl="\\n" arg\n'
+            '    echo "ask:$*" >>"$mockroot/prompts.log"\n'
+            '    for arg in "$@"; do [ "$arg" = "-n" ] && nl=""; done\n'
+            '    printf "246810%b" "$nl"\n'
+            '}\n'
+            + body + '\nunlock_volume "plymouth-sw.img" "plypin" "SEP Verified-Boot LUKS2"\n'
+        )
+        run_ok = subprocess.run(
+            ["bash", "-c", script_ok, "hook", self.dir],
+            capture_output=True, timeout=15,
+            env={**os.environ, "MOCK_DIR": self.mock},
+        )
+        self.assertEqual(run_ok.returncode, 0, run_ok.stdout.decode() + run_ok.stderr.decode())
+        self.assertTrue(os.path.exists(self.mock_path("map-plypin")))
+        self.remove_mock("map-plypin")
+        prompts = self.read_bytes(self.path("prompts.log")).decode().splitlines()
+        self.assertEqual(len(prompts), 1, prompts)
+        self.assertIn("Enter SEP Policy PIN", prompts[0])
+
+        # Case 2: 3 wrong PINs fall back to passphrase via systemd-ask-password -n.
+        # Real systemd-ask-password appends a trailing newline unless -n is passed,
+        # which would break --key-file - if -n were ever omitted.
+        os.unlink(self.path("prompts.log"))
+        script_fb = (
+            'set -euo pipefail\n'
+            'mockroot=$1; PATH=$mockroot:$PATH; allow_discards=""\n'
+            'plymouth() { [ "${1:-}" = "--ping" ] && return 0; return 0; }\n'
+            'systemd-ask-password() {\n'
+            '    local nl="\\n" arg\n'
+            '    echo "ask:$*" >>"$mockroot/prompts.log"\n'
+            '    for arg in "$@"; do [ "$arg" = "-n" ] && nl=""; done\n'
+            '    case "$*" in\n'
+            '    *"SEP Policy PIN"*) printf "000000%b" "$nl" ;;\n'
+            '    *) printf "correct horse battery staple%b" "$nl" ;;\n'
+            '    esac\n'
+            '}\n'
+            + body + '\nunlock_volume "plymouth-sw.img" "plyfb" "SEP Verified-Boot LUKS2"\n'
+        )
+        run_fb = subprocess.run(
+            ["bash", "-c", script_fb, "hook", self.dir],
+            capture_output=True, timeout=15,
+            env={**os.environ, "MOCK_DIR": self.mock},
+        )
+        self.assertEqual(run_fb.returncode, 0, run_fb.stdout.decode() + run_fb.stderr.decode())
+        self.assertTrue(os.path.exists(self.mock_path("map-plyfb")))
+        self.remove_mock("map-plyfb")
+        fb_prompts = self.read_bytes(self.path("prompts.log")).decode().splitlines()
+        self.assertEqual(len(fb_prompts), 4, fb_prompts)
+        self.assertTrue(all("SEP Policy PIN" in p for p in fb_prompts[:3]), fb_prompts)
+        self.assertIn("passphrase or recovery key", fb_prompts[3])
+
+    def test_initrd_builders_keystore_and_omit_drivers(self):
+        destdir = self.path("staged-install")
+        inst = subprocess.run(
+            ["make", "-C", LUKS_DIR, f"DESTDIR={destdir}", "install-initrd"],
+            capture_output=True, timeout=60,
+        )
+        self.assertEqual(inst.returncode, 0, inst.stdout.decode() + inst.stderr.decode())
+        dracut_mod = os.path.join(
+            destdir, "usr/lib/dracut/modules.d/90aurora-sep-luks/module-setup.sh")
+        mk_install = os.path.join(destdir, "usr/lib/initcpio/install/aurora-sep-luks")
+        initrd_dir = os.path.join(destdir, "usr/lib/aurora-sep-luks")
+
+        sysroot = self.path("sysroot")
+        os.makedirs(os.path.join(sysroot, "var/lib"), exist_ok=True)
+        self.write("sysroot/var/lib/aurora-sep-keybag.bin", b"keybag-bytes")
+        self.write("sysroot/var/lib/aurora-sep-refkey.bin", b"refkey-bytes")
+
+        # Test dracut module-setup.sh with and without keystore_only support.
+        for has_ks in (True, False):
+            with self.subTest(builder="dracut", keystore_only=has_ks):
+                initdir = self.path(f"dracut-initdir-{has_ks}")
+                os.makedirs(initdir, exist_ok=True)
+                log_file = self.path(f"dracut-log-{has_ks}")
+                parms = "keystore_only:load keystore only (int)" if has_ks else "debug:enable debug"
+                harness = f"""
+set -euo pipefail
+kernel="6.19-test"
+moddir="{os.path.dirname(dracut_mod)}"
+initdir="{initdir}"
+dracutsysrootdir="{sysroot}"
+systemdsystemunitdir="/usr/lib/systemd/system"
+omit_drivers="apple_sep"
+hostonly=1
+modinfo() {{ printf '%s\\n' "{parms}"; }}
+instmods() {{ echo "instmods omit=${{omit_drivers}} hostonly=${{hostonly}} $*" >>"{log_file}"; }}
+inst_multiple() {{ echo "inst_multiple $*" >>"{log_file}"; }}
+inst_script() {{ mkdir -p "$initdir/$(dirname "$2")"; cp "$1" "$initdir/$2"; echo "inst_script $2" >>"{log_file}"; }}
+inst_simple() {{
+    local src="$1" dst="${{2:-$1}}"
+    [[ -e "$src" ]] || src="$dracutsysrootdir$src"
+    mkdir -p "$initdir/$(dirname "$dst")"
+    cp "$src" "$initdir/$dst"
+    echo "inst_simple $dst" >>"{log_file}"
+}}
+ln_r() {{ echo "ln_r $1 -> $2" >>"{log_file}"; }}
+dwarning() {{ echo "dwarning $*" >>"{log_file}"; }}
+source "{dracut_mod}"
+echo "depends=$(depends)" >>"{log_file}"
+installkernel
+install
+"""
+                run = subprocess.run(["bash", "-c", harness], capture_output=True, timeout=15)
+                self.assertEqual(run.returncode, 0, run.stdout.decode() + run.stderr.decode())
+                log = self.read_bytes(log_file).decode()
+                self.assertIn("depends=dm crypt systemd", log)
+                self.assertTrue(os.path.exists(
+                    os.path.join(initdir, "usr/lib/udev/rules.d/64-aurora-sep-store.rules")))
+                if has_ks:
+                    self.assertIn("instmods omit= hostonly= apple_sep apple-sep-ans apple_sep_ans", log)
+                    kb = os.path.join(initdir, "var/lib/aurora-sep-keybag.bin")
+                    rk = os.path.join(initdir, "var/lib/aurora-sep-refkey.bin")
+                    self.assertTrue(os.path.exists(kb))
+                    self.assertTrue(os.path.exists(rk))
+                    self.assertEqual(os.stat(kb).st_mode & 0o777, 0o600)
+                    self.assertEqual(os.stat(rk).st_mode & 0o777, 0o600)
+                    sums = self.read_bytes(
+                        os.path.join(initdir, "usr/lib/aurora-sep/initrd-keystore.sha256")).decode()
+                    self.assertIn("/var/lib/aurora-sep-keybag.bin", sums)
+                    self.assertIn("/var/lib/aurora-sep-refkey.bin", sums)
+                    self.assertIn("blacklist apple_sep", self.read_bytes(
+                        os.path.join(initdir, "etc/modprobe.d/aurora-sep-luks.conf")).decode())
+                else:
+                    inst_mods = [m for l in log.splitlines() if l.startswith("instmods ")
+                                 for m in l.split()[3:]]
+                    self.assertNotIn("apple_sep", inst_mods)
+                    self.assertNotIn("apple_sep_ans", inst_mods)
+                    self.assertNotIn("apple-sep-ans", inst_mods)
+                    self.assertIn("dwarning", log)
+                    self.assertFalse(os.path.exists(
+                        os.path.join(initdir, "var/lib/aurora-sep-keybag.bin")))
+
+        # Test mkinitcpio install hook with and without keystore_only support.
+        for has_ks in (True, False):
+            with self.subTest(builder="mkinitcpio", keystore_only=has_ks):
+                buildroot = self.path(f"mk-buildroot-{has_ks}")
+                os.makedirs(buildroot, exist_ok=True)
+                log_file = self.path(f"mk-log-{has_ks}")
+                parms = "keystore_only:load keystore only (int)" if has_ks else "debug:enable debug"
+                harness = f"""
+set -euo pipefail
+KERNELVERSION="6.19-test"
+BUILDROOT="{buildroot}"
+AURORA_SEP_LUKS_INITRD_DIR="{initrd_dir}"
+AURORA_SEP_SYSROOT="{sysroot}"
+modinfo() {{ printf '%s\\n' "{parms}"; }}
+add_module() {{ echo "add_module $*" >>"{log_file}"; }}
+add_binary() {{ echo "add_binary $*" >>"{log_file}"; }}
+add_file() {{
+    local src="$1" dst="${{2:-$1}}" mode="${{3:-}}"
+    mkdir -p "$BUILDROOT/$(dirname "$dst")"
+    cp "$src" "$BUILDROOT/$dst"
+    [[ -n $mode ]] && chmod "$mode" "$BUILDROOT/$dst"
+    echo "add_file $dst $mode" >>"{log_file}"
+}}
+add_runscript() {{ echo "add_runscript" >>"{log_file}"; }}
+warning() {{ echo "warning $*" >>"{log_file}"; }}
+source "{mk_install}"
+build
+"""
+                run = subprocess.run(["bash", "-c", harness], capture_output=True, timeout=15)
+                self.assertEqual(run.returncode, 0, run.stdout.decode() + run.stderr.decode())
+                log = self.read_bytes(log_file).decode()
+                self.assertIn("add_binary udevadm", log)
+                self.assertIn("add_binary modinfo", log)
+                self.assertIn("add_file /usr/lib/udev/rules.d/64-aurora-sep-store.rules", log)
+                if has_ks:
+                    self.assertIn("add_module apple_sep", log)
+                    self.assertIn("add_module apple_sep_ans?", log)
+                    self.assertIn("add_file /var/lib/aurora-sep-keybag.bin 0600", log)
+                    self.assertIn("add_file /var/lib/aurora-sep-refkey.bin 0600", log)
+                    self.assertTrue(os.path.exists(
+                        os.path.join(buildroot, "usr/lib/aurora-sep/initrd-keystore.sha256")))
+                    self.assertIn("blacklist apple_sep", self.read_bytes(
+                        os.path.join(buildroot, "etc/modprobe.d/aurora-sep-luks.conf")).decode())
+                else:
+                    self.assertNotIn("add_module apple_sep", log)
+                    self.assertIn("warning", log)
+
+    def test_initrd_runtime_sep_loading_safety(self):
+        dracut = os.path.join(LUKS_DIR, "initrd/dracut/90aurora-sep-luks/aurora-sep-luks-open.sh")
+        mkinit = os.path.join(LUKS_DIR, "initrd/mkinitcpio/hooks/aurora-sep-luks")
+        dev_dir = self.path("rt-by-uuid")
+        os.makedirs(dev_dir, exist_ok=True)
+        self.write("rt-by-uuid/enc-uuid", b"")
+
+        for hook_path, is_mk in ((dracut, False), (mkinit, True)):
+            base = self.read_bytes(hook_path).decode()
+            base = base.replace("/dev/disk/by-uuid/", dev_dir + "/").replace(
+                "/dev/mapper/", self.path("rt-mapper") + "/").replace(
+                '-b "$dev"', '-f "$dev"').replace(
+                "/run/aurora-sep-boot", self.path("rt-run-boot")).replace(
+                "/boot", self.path("rt-empty-boot")).replace(
+                "/sys/module/apple_sep", self.path("rt-sys-sep")).replace(
+                "/usr/lib/aurora-sep", self.path("rt-usr-sep")).replace(
+                "/run/aurora-sep", self.path("rt-run-sep"))
+
+            # 1. Plain unencrypted boot must NEVER modprobe apple_sep or apple_sep_ans.
+            with self.subTest(hook=os.path.basename(hook_path), case="plain_no_sep_load"):
+                cf = self.write(f"rt-cmd-plain-{is_mk}", b"root=UUID=plain\n")
+                script = base.replace("/proc/cmdline", cf)
+                prelude = """
+modinfo() { echo "keystore_only:load keystore only"; }
+modprobe() { echo "modprobe:$*"; }
+udevadm() { echo "udevadm:$*"; }
+blkid() { :; }
+aurora-sep-luks() { echo "luks:$*"; return 0; }
+"""
+                run = subprocess.run(
+                    ["bash", "-c", prelude + script + ("\nrun_hook" if is_mk else "")],
+                    capture_output=True, timeout=15,
+                )
+                self.assertEqual(run.returncode, 0, run.stdout.decode() + run.stderr.decode())
+                out = run.stdout.decode()
+                self.assertNotIn("modprobe:-q apple_sep", out)
+
+            # 2. Encrypted boot with keystore_only waits for store, loads keystore_only=1,
+            #    publishes initrd-keystore.sha256, and only then loads apple_sep_ans.
+            with self.subTest(hook=os.path.basename(hook_path), case="encrypted_keystore_only"):
+                sys_sep = self.path("rt-sys-sep")
+                if os.path.exists(sys_sep):
+                    os.unlink(sys_sep)
+                usr_sep = self.path("rt-usr-sep")
+                run_sep = self.path("rt-run-sep")
+                os.makedirs(usr_sep, exist_ok=True)
+                self.write("rt-usr-sep/initrd-keystore.sha256",
+                           b"deadbeef  /var/lib/aurora-sep-keybag.bin\n")
+                if os.path.exists(os.path.join(run_sep, "initrd-keystore.sha256")):
+                    os.unlink(os.path.join(run_sep, "initrd-keystore.sha256"))
+                cf = self.write(f"rt-cmd-enc-{is_mk}",
+                                b"aurora.sep.ans.uuid=enc-uuid aurora.sep.ans.name=root\n")
+                script = base.replace("/proc/cmdline", cf)
+                prelude = f"""
+modinfo() {{ echo "keystore_only:load keystore only"; }}
+modprobe() {{
+    echo "modprobe:$*"
+    if [ "$2" = "apple_sep" ] && [ "${{3:-}}" = "keystore_only=1" ]; then
+        : > "{sys_sep}"
+    fi
+}}
+udevadm() {{ echo "udevadm:$*"; }}
+blkid() {{ :; }}
+aurora-sep-luks() {{ echo "luks:$*"; return 0; }}
+"""
+                run = subprocess.run(
+                    ["bash", "-c", prelude + script + ("\nrun_hook" if is_mk else "")],
+                    capture_output=True, timeout=15,
+                )
+                self.assertEqual(run.returncode, 0, run.stdout.decode() + run.stderr.decode())
+                lines = run.stdout.decode().splitlines()
+                self.assertIn("udevadm:wait --timeout=10 /dev/disk/by-id/aurora-sep-store", lines)
+                self.assertIn("modprobe:-q apple_sep keystore_only=1", lines)
+                self.assertIn("modprobe:-q apple_sep_ans", lines)
+                self.assertLess(
+                    lines.index("udevadm:wait --timeout=10 /dev/disk/by-id/aurora-sep-store"),
+                    lines.index("modprobe:-q apple_sep keystore_only=1"),
+                )
+                self.assertLess(
+                    lines.index("modprobe:-q apple_sep keystore_only=1"),
+                    lines.index("modprobe:-q apple_sep_ans"),
+                )
+                self.assertIn("deadbeef", self.read_bytes(
+                    os.path.join(run_sep, "initrd-keystore.sha256")).decode())
+                if os.path.exists(sys_sep):
+                    os.unlink(sys_sep)
+
+            # 3. Encrypted boot when kernel lacks keystore_only skips both apple_sep and apple_sep_ans.
+            with self.subTest(hook=os.path.basename(hook_path), case="no_keystore_only_param"):
+                cf = self.write(f"rt-cmd-oldk-{is_mk}",
+                                b"aurora.sep.luks.uuid=enc-uuid aurora.sep.luks.name=root\n")
+                script = base.replace("/proc/cmdline", cf)
+                prelude = """
+modinfo() { echo "debug:enable debug"; }
+modprobe() { echo "modprobe:$*"; }
+udevadm() { echo "udevadm:$*"; }
+blkid() { :; }
+aurora-sep-luks() { echo "luks:$*"; return 0; }
+"""
+                run = subprocess.run(
+                    ["bash", "-c", prelude + script + ("\nrun_hook" if is_mk else "")],
+                    capture_output=True, timeout=15,
+                )
+                self.assertEqual(run.returncode, 0, run.stdout.decode() + run.stderr.decode())
+                out = run.stdout.decode()
+                self.assertNotIn("modprobe:-q apple_sep", out)
+                self.assertIn("modprobe:-q dm_crypt", out)
 
 
 if __name__ == "__main__":

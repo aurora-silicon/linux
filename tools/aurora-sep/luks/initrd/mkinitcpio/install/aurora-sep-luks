@@ -2,12 +2,18 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # mkinitcpio install hook for SEP verified-boot LUKS2 / FileVault ANS root unlock and staged migration.
 
+: "${AURORA_SEP_LUKS_INITRD_DIR:=/usr/lib/aurora-sep-luks}"
+
+_aurora_sep_kernel_ok() {
+	modinfo -k "$KERNELVERSION" -F parm apple_sep 2>/dev/null | grep -q '^keystore_only:'
+}
+
 build() {
-	add_module apple_sep
-	add_module apple_sep_ans
-	add_module dm_inlinecrypt
-	add_module dm_crypt
-	add_module btrfs
+	local f sums=""
+
+	add_module 'dm_inlinecrypt?'
+	add_module 'dm_crypt?'
+	add_module 'btrfs?'
 
 	add_binary aurora-sep-luks
 	add_binary cryptsetup
@@ -16,6 +22,42 @@ build() {
 	add_binary findfs
 	add_binary mount
 	add_binary umount
+	add_binary udevadm
+	add_binary modprobe
+	add_binary modinfo
+	add_binary mkdir
+
+	if [[ -r $AURORA_SEP_LUKS_INITRD_DIR/64-aurora-sep-store.rules ]]; then
+		add_file "$AURORA_SEP_LUKS_INITRD_DIR/64-aurora-sep-store.rules" \
+			/usr/lib/udev/rules.d/64-aurora-sep-store.rules
+	fi
+
+	if _aurora_sep_kernel_ok; then
+		add_module apple_sep
+		add_module 'apple_sep_ans?'
+
+		# Prevent udev coldplug from auto-loading apple_sep without keystore_only=1.
+		mkdir -p "$BUILDROOT/etc/modprobe.d"
+		printf '# Managed by aurora-sep-luks: load apple_sep only with keystore_only=1 in initrd.\nblacklist apple_sep\n' \
+			>"$BUILDROOT/etc/modprobe.d/aurora-sep-luks.conf"
+
+		for f in /var/lib/aurora-sep-keybag.bin /var/lib/aurora-sep-refkey.bin \
+			 /var/lib/aurora-sep-refkey-v2.bin; do
+			[[ -s ${AURORA_SEP_SYSROOT:-}$f ]] || continue
+			add_file "${AURORA_SEP_SYSROOT:-}$f" "$f" 0600
+			sums+="$(sha256sum <"${AURORA_SEP_SYSROOT:-}$f" | cut -d' ' -f1)  $f"$'\n'
+		done
+		if [[ -n $sums ]]; then
+			mkdir -p "$BUILDROOT/usr/lib/aurora-sep"
+			if [[ ! -s $BUILDROOT/usr/lib/aurora-sep/initrd-keystore.sha256 ]]; then
+				printf '%s' "$sums" >"$BUILDROOT/usr/lib/aurora-sep/initrd-keystore.sha256"
+			fi
+		else
+			warning "aurora-sep-luks: no Secure Enclave key store found in /var/lib; SEP verified-boot and ANS unlock will fall back to passphrase in initrd"
+		fi
+	else
+		warning "aurora-sep-luks: apple_sep in $KERNELVERSION has no keystore_only phase; SEP verified-boot and ANS unlock will be unavailable in initrd"
+	fi
 
 	add_runscript
 }
