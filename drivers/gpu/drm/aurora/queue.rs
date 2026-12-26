@@ -1985,13 +1985,15 @@ fn m5_dependency_class(is_m5: bool) -> u64 {
 struct GrownPool {
     obj: GrownObj,
     blocks: usize,
+    /// Free-list generation this pool was installed or last used under.
+    fl_gen: u64,
     /// When a kick last needed a pool of this size, see [`pool_needed_ns`].
     needed_ns: u64,
 }
 
 impl GrownPool {
-    fn new(obj: GrownObj, blocks: usize) -> Self {
-        Self { obj, blocks, needed_ns: shim::coarse_now_ns() }
+    fn new(obj: GrownObj, blocks: usize, fl_gen: u64) -> Self {
+        Self { obj, blocks, fl_gen, needed_ns: shim::coarse_now_ns() }
     }
     fn note_need(&mut self, blocks: usize) {
         self.needed_ns =
@@ -3191,7 +3193,7 @@ impl SksmPoolLayout {
             }
             fl_ctrl.clean_range(0, 0x80);
             fl_state.clean_range(0, 0x40);
-            fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks);
+            fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks, self.is_render);
         }
     }
     fn reinstall_m5(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
@@ -3236,16 +3238,24 @@ impl SksmPoolLayout {
     fn reinstall_g17p_completed(
         &self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj, completed: [u8; 8],
     ) {
-        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x54 + 8` is inside its first 0x80.
+        let len = if self.is_render { fl_ctrl.size } else { 0x80 };
+        // SAFETY: `fl_ctrl` is a coherent DMA page of `fl_ctrl.size >= 0x80` bytes; render
+        // reloads rewrite the complete control page (matching stock `RenderPool::repopulate()`)
+        // while preserving `completed` at `+0x54..+0x5c`.
         unsafe {
-            let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x80);
+            let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, len);
             encode_g17p_reinstall_ctrl(
                 cs, fl_slot, self.gva, fl_state.gpu_va, self.blocks as u32, self.is_render,
                 completed,
             );
         }
-        fl_ctrl.clean_range(0, 0x80);
-        fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks);
+        if self.is_render {
+            fl_ctrl.clean_all();
+            shim::dsb_sy();
+        } else {
+            fl_ctrl.clean_range(0, 0x80);
+        }
+        fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks, self.is_render);
     }
 }
 
@@ -3253,6 +3263,9 @@ pub(crate) fn encode_g17p_reinstall_ctrl(
     ctrl: &mut [u8], fl_slot: u32, page_list_gva: u64, state_gva: u64, blocks: u32,
     is_render: bool, completed: [u8; 8],
 ) {
+    if ctrl.len() > 0x80 {
+        ctrl[0x80..].fill(0);
+    }
     let mut state = [0u8; 0x40];
     cmd::encode_sksm_freelist_g17p(
         ctrl, &mut state, fl_slot, page_list_gva, page_list_gva + G17P_POOL_PAGE_LIST_BYTES as u64,
@@ -3399,6 +3412,7 @@ pub(crate) struct SksmComputeGraph {
     /// Reset generation (+1) at which `ContextKilled` was first observed settled.
     kill_ack_rgen: AtomicU64,
     quarantine_rgen: u64,
+    quarantined_undrained: bool,
     pinned_vm: Option<Arc<Vm>>,
     quarantine_claim: Option<QuotaClaim>,
     pub(crate) held_until_stop: bool,
@@ -3612,7 +3626,7 @@ impl SksmContext {
         u128::from(self.qids[0].load(Ordering::Relaxed))
             | (u128::from(self.qids[1].load(Ordering::Relaxed)) << 64)
     }
-    fn kill(self: &Arc<Self>, cookie: u64, post: bool, failed: bool) -> u64 {
+    pub(crate) fn kill(self: &Arc<Self>, cookie: u64, post: bool, failed: bool) -> u64 {
         let _guard = self.kill_lock.lock();
         if self.released.load(Ordering::Acquire) { return 0; }
         self.poison();
@@ -3648,7 +3662,8 @@ impl SksmContext {
     fn note_published(&self) { self.mark.expose(); self.published.store(true, Ordering::Relaxed); }
     pub(crate) fn poison(&self) { self.poisoned.store(true, Ordering::Release); }
     fn poisoned(&self) -> bool { self.poisoned.load(Ordering::Acquire) }
-    fn killed(&self) -> bool { self.kill_cookie.load(Ordering::Acquire) != 0 }
+    fn kill_cookie(&self) -> u64 { self.kill_cookie.load(Ordering::Acquire) }
+    fn killed(&self) -> bool { self.kill_cookie() != 0 }
 }
 
 #[pinned_drop]
@@ -4088,6 +4103,64 @@ pub(crate) const fn sksm_quarantine_releases_bound_ctx(
     published && previous_queues_none
 }
 
+/// Queue-object lifecycle action taken by `SksmRenderGraph::rebind_g17p_queues`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RebindQueuesAction {
+    /// Same owner, policy, and context: keep the current `queues` object and `binding_start`.
+    KeepCurrent,
+    /// Binding changed after the current `queues` object published: install fresh queues and retain
+    /// the previous firmware-installed object until the new binding publishes.
+    RetainOld,
+    /// Binding changed before the current `queues` object ever published: install fresh queues and
+    /// retire the unused current object immediately.
+    RetireOld,
+}
+
+#[inline]
+pub(crate) const fn sksm_rebind_queues_action(
+    same_binding: bool, submitted: u64, binding_start: u64,
+) -> RebindQueuesAction {
+    if same_binding {
+        RebindQueuesAction::KeepCurrent
+    } else if submitted != binding_start {
+        RebindQueuesAction::RetainOld
+    } else {
+        RebindQueuesAction::RetireOld
+    }
+}
+
+/// Applies `action` to `previous` when replacing an installed `queues` object (`old`), returning
+/// any object that should be retired immediately via `retire_queues()`.
+#[inline]
+pub(crate) fn sksm_replace_queues_slot<T>(
+    action: RebindQueuesAction, previous: &mut Option<T>, old: T,
+) -> Option<T> {
+    match action {
+        RebindQueuesAction::RetainOld => previous.replace(old),
+        RebindQueuesAction::RetireOld => Some(old),
+        RebindQueuesAction::KeepCurrent => None,
+    }
+}
+
+/// Takes any retained `previous_queues` object to retire on `reset_for_pool()` once the current
+/// binding has published at least one kick.
+#[inline]
+pub(crate) fn sksm_take_retired_previous_queues<T>(
+    queues_published: bool, previous: &mut Option<T>,
+) -> Option<T> {
+    if queues_published { previous.take() } else { None }
+}
+
+/// Whether a recycled SKSM render graph allocates a fresh seeded `queues` object
+/// (`rebind_g17p_queues`) when owner/policy/context changes instead of mutating `QueueRecord`s
+/// in place. Only M5/M6 rebinds in place; all G17P/HAL200 chips (including T6040/T6041 `v26b123`)
+/// allocate fresh seeded queue objects so firmware-mutated/cached `0xc0` records and job lists
+/// are never rewritten under a live firmware instance.
+#[inline]
+pub(crate) const fn sksm_render_rebinds_fresh_queues(spec: &ChipSpec) -> bool {
+    !spec.is_m5_family()
+}
+
 pub(crate) fn rebind_sksm_render_queue_records(
     queues: &mut [u8], is_m5: bool, qids: [u32; 2], work_head_va: u64, scheduler_va: u64,
 ) {
@@ -4187,6 +4260,14 @@ impl SksmComputeGraph {
         drop(_gate);
         let bulk = self.bulk.take()?;
         let grown_pool = self.grown_pool.take();
+        if !self.is_m5 {
+            if let Some(ref p) = grown_pool {
+                self.fw.note_vacated_pool(
+                    self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes,
+                    crate::fw::VacatedPoolKind::ComputeBulkReclaim,
+                );
+            }
+        }
         self.g18_hwm = None;
         let lay = self.layout();
         self.fw.unmap_lower_ranges(&lay.bulk_lower_ranges());
@@ -4225,6 +4306,12 @@ impl SksmComputeGraph {
     pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
         vm.unmap_internal_ranges(&self.client_ranges());
         if let Some(p) = self.grown_pool.take() {
+            if !self.is_m5 {
+                self.fw.note_vacated_pool(
+                    vm.asid(), self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes,
+                    crate::fw::VacatedPoolKind::ComputeUnbind,
+                );
+            }
             vm.unmap_internal_ranges(&[(p.obj.gva, p.obj.bytes)]);
         }
         if self.mapped_vm_id == vm.id {
@@ -4251,26 +4338,105 @@ impl SksmComputeGraph {
         self.held_until_stop || self.observe_kill_ack(was_killed)
     }
 
+    fn v26_counters_settled(&self) -> bool {
+        !self.pool_used || self.freelist_counters_settled()
+    }
+
+    fn kill_cookie_seed(&self) -> u64 {
+        (u64::from(self.qid) + 1) | (self.submitted.wrapping_add(1) << 16)
+    }
+
+    pub(crate) fn hold_log_info(&self) -> (u32, u32, u64, u32, u32) {
+        (self.qid, self.mapped_asid, self.submitted, self.item_prod, self.read_item_done())
+    }
+
+    /// Under the quarantine lock, checks whether an unkilled `v26b123` graph needs kill
+    /// escalation (either because a sibling killed the shared `SksmContext`, or because it is
+    /// still undrained/unsettled after a recovery restart). If `ctx` already carries a kill
+    /// cookie, attaches it immediately under the lock; otherwise reserves `seed` on
+    /// `self.kill_cookie` so no concurrent sweep can recycle or re-pick the graph while
+    /// `ctx.kill(seed, true, false)` runs outside the quarantine lock.
+    pub(crate) fn begin_v26b123_kill_escalation(
+        &mut self, cur_rgen: u64,
+    ) -> Option<(Arc<SksmContext>, u64)> {
+        if !self.is_v26b123 || self.held_until_stop || self.kill_cookie != 0 {
+            return None;
+        }
+        let existing = self.ctx.kill_cookie();
+        let ctx_killed = existing != 0;
+        if !ctx_killed && cur_rgen <= self.quarantine_rgen {
+            return None;
+        }
+        let drained = !ctx_killed && self.is_drained();
+        let counters_settled = !ctx_killed && self.v26_counters_settled();
+        if !sksm_v26b123_needs_kill_escalation(
+            self.is_v26b123, self.held_until_stop, false, ctx_killed, drained, counters_settled,
+            cur_rgen, self.quarantine_rgen,
+        ) {
+            return None;
+        }
+        if existing != 0 {
+            self.kill_cookie = existing;
+            self.kill_acked.store(false, Ordering::Release);
+            self.kill_ack_rgen.store(0, Ordering::Release);
+            return None;
+        }
+        let seed = self.kill_cookie_seed();
+        self.kill_cookie = seed;
+        self.kill_acked.store(false, Ordering::Release);
+        self.kill_ack_rgen.store(0, Ordering::Release);
+        Some((self.ctx.current().clone(), seed))
+    }
+
+    pub(crate) fn finish_v26b123_kill_escalation(
+        &mut self, ctx: &Arc<SksmContext>, seed: u64, actual: u64,
+    ) {
+        if Arc::ptr_eq(self.ctx.current(), ctx) {
+            sksm_finish_kill_escalation(
+                &mut self.kill_cookie, &self.kill_acked, &self.kill_ack_rgen, seed, actual,
+            );
+        }
+    }
+
+    /// Whether an acked undrained `v26b123` graph should be moved to `held_until_stop` so
+    /// quarantine sweeps and sleep settle stop polling it while keeping its slot held until
+    /// firmware stops for good (`stopped() == crashed || halted`).
+    pub(crate) fn should_hold_until_stop(
+        &self, channel_ack_pending: bool, was_killed: impl Fn(u64) -> bool,
+    ) -> bool {
+        if !self.is_v26b123 || self.held_until_stop || self.kill_cookie == 0 {
+            return false;
+        }
+        let acked = self.observe_kill_ack(was_killed);
+        let v26_settled =
+            !self.quarantined_undrained && self.is_drained() && self.v26_counters_settled();
+        sksm_v26b123_hold_until_stop(
+            self.is_v26b123, self.held_until_stop, true, v26_settled, acked, channel_ack_pending,
+        )
+    }
+
     pub(crate) fn can_reclaim(
         &self, cur_rgen: u64, stopped: bool, was_killed: impl Fn(u64) -> bool,
     ) -> bool {
-        if self.held_until_stop { return stopped; }
-        let killed = self.kill_cookie != 0;
-        let acked = killed && self.observe_kill_ack(was_killed);
-        let restarted = quarantine_restarted_since_kill(
-            killed, acked, cur_rgen, self.quarantine_rgen, &self.kill_ack_rgen,
-        );
-        // On M5 and M6 a confirmed kill does not mean that the GPU has stopped the job. Keep the slot
-        // and its memory until the GPU was restarted after the kill.
-        if self.is_m5 && killed && !self.is_drained() {
-            return stopped || (acked && restarted);
-        }
-        quarantine_settled(
-            killed, acked,
-            || self.is_drained() && self.pool_settled(), restarted, stopped,
-        ) && compute_quarantine_pool_settled(
-            self.is_m5, self.pool_used, || self.is_drained() && self.freelist_counters_settled(),
-            restarted, stopped,
+        sksm_graph_can_reclaim(
+            self.is_m5,
+            self.is_v26b123,
+            false,
+            self.held_until_stop,
+            self.quarantined_undrained,
+            self.kill_cookie,
+            self.ctx.killed(),
+            &self.kill_acked,
+            &self.kill_ack_rgen,
+            self.quarantine_rgen,
+            cur_rgen,
+            stopped,
+            self.pool_used,
+            false,
+            || self.is_drained(),
+            || self.pool_settled(),
+            || self.freelist_counters_settled(),
+            was_killed,
         )
     }
     fn scrub_client_state(&self) {
@@ -4482,8 +4648,8 @@ impl SksmComputeGraph {
                 m5_install_end: None, consume_since: None, policy: *policy,
                 owner_pid, started: 0, kick_parent: KickParent::none(), kill_cookie: 0,
                 kill_acked: AtomicBool::new(false), kill_ack_rgen: AtomicU64::new(0),
-                quarantine_rgen: 0, pinned_vm: None, quarantine_claim: None,
-                held_until_stop: false,
+                quarantine_rgen: 0, quarantined_undrained: false, pinned_vm: None,
+                quarantine_claim: None, held_until_stop: false,
             }? Error),
             GFP_KERNEL,
         )
@@ -4613,7 +4779,7 @@ impl SksmComputeGraph {
             self.fw.sync_and_tlbi_fw();
             self.fw.log_m5_compute_pool_grown(self.qid, asid, pool.blocks, new_obj.gva);
             self.grown_pool_last_pub_ns = shim::coarse_now_ns();
-            self.grown_pool.replace(GrownPool::new(new_obj, pool.blocks))
+            self.grown_pool.replace(GrownPool::new(new_obj, pool.blocks, self.fl_gen))
         } else {
             if self.pool_blocks() < hwm.blocks { return Err(EINVAL); }
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
@@ -4649,7 +4815,16 @@ impl SksmComputeGraph {
             self.fw.sync_and_tlbi_fw();
         }
         self.grown_pool_last_pub_ns = shim::coarse_now_ns();
-        Ok(self.grown_pool.replace(GrownPool::new(obj, blocks)))
+        let old = self.grown_pool.replace(GrownPool::new(obj, blocks, self.fl_gen));
+        if !self.is_m5 {
+            if let Some(ref prev) = old {
+                self.fw.note_vacated_pool(
+                    asid, self.fl_slot, prev.fl_gen, prev.obj.gva, prev.obj.bytes,
+                    crate::fw::VacatedPoolKind::ComputeReplace,
+                );
+            }
+        }
+        Ok(old)
     }
     fn vacate_grown_pool(&mut self) -> Option<GrownPool> {
         if self.grown_pool.is_none() || self.is_m5 { return None; }
@@ -4661,7 +4836,14 @@ impl SksmComputeGraph {
             self.pool_used = false;
         }
         self.restore_default_pool();
-        self.grown_pool.take()
+        let old = self.grown_pool.take();
+        if let Some(ref p) = old {
+            self.fw.note_vacated_pool(
+                self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes,
+                crate::fw::VacatedPoolKind::ComputeVacate,
+            );
+        }
+        old
     }
     /// As [`SksmRenderGraph::settle_for_park`], for a compute graph.
     fn settle_for_park(&mut self) -> bool {
@@ -4712,7 +4894,10 @@ impl SksmComputeGraph {
             QuarantineExit::Recycle => {
                 let published = g.owner_published();
                 if published && g.pool_used && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
-                    g.held_until_stop = true;
+                    if !g.held_until_stop {
+                        g.held_until_stop = true;
+                        fw.note_quarantine_held(false);
+                    }
                     fw.quarantine_sksm_comp_graph(g);
                     return;
                 }
@@ -4721,6 +4906,7 @@ impl SksmComputeGraph {
                 g.unbind_pinned_vm();
                 g.last_target_stamp = None;
                 g.kill_cookie = 0;
+                g.quarantined_undrained = false;
                 g.kill_acked.store(false, Ordering::Release);
                 g.kill_ack_rgen.store(0, Ordering::Release);
                 drop(g.quarantine_claim.take());
@@ -4914,6 +5100,7 @@ pub(crate) struct SksmRenderGraph {
     /// Reset generation (+1) at which `ContextKilled` was first observed settled.
     kill_ack_rgen: AtomicU64,
     quarantine_rgen: u64,
+    quarantined_undrained: bool,
     pinned_vm: Option<Arc<Vm>>,
     quarantine_claim: Option<QuotaClaim>,
     pub(crate) held_until_stop: bool,
@@ -5170,6 +5357,14 @@ impl SksmRenderGraph {
         self.needs_reconfig = true;
         self.fw.clear_idle_fl_slot(self.slot_id);
         let plan_pool = self.plan_pool.take();
+        if !self.is_m5 {
+            if let Some(ref p) = plan_pool {
+                self.fw.note_vacated_pool(
+                    self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes,
+                    crate::fw::VacatedPoolKind::RenderBulkReclaim,
+                );
+            }
+        }
         let mesh_storage = self.mesh_storage.take();
         let targets = self.targets.take_all();
         let bulk = self.bulk.take()?;
@@ -5286,7 +5481,15 @@ impl SksmRenderGraph {
             self.fl_synced_rgen = self.fw.reset_generation();
             self.fw.sync_and_tlbi_fw();
         }
-        let old = self.plan_pool.replace(GrownPool::new(obj, blocks));
+        let old = self.plan_pool.replace(GrownPool::new(obj, blocks, self.fl_gen));
+        if !self.is_m5 {
+            if let Some(ref prev) = old {
+                self.fw.note_vacated_pool(
+                    asid, self.fl_slot, prev.fl_gen, prev.obj.gva, prev.obj.bytes,
+                    crate::fw::VacatedPoolKind::RenderReplace,
+                );
+            }
+        }
         self.plan_pool_used = false;
         self.plan_pool_last_pub_ns = shim::coarse_now_ns();
         Ok(old)
@@ -5317,7 +5520,7 @@ impl SksmRenderGraph {
         }
         true
     }
-    fn vacate_wide_plan_pool(&mut self) -> Option<GrownPool> {
+    fn vacate_wide_plan_pool(&mut self, idle: bool) -> Option<GrownPool> {
         if !self.holds_wide_plan_pool() || !self.is_drained() || !self.pool_settled() {
             return None;
         }
@@ -5327,7 +5530,18 @@ impl SksmRenderGraph {
             self.needs_reconfig = true;
             self.plan_pool_used = false;
         }
-        self.plan_pool.take()
+        let old = self.plan_pool.take();
+        if let Some(ref p) = old {
+            let kind = if idle {
+                crate::fw::VacatedPoolKind::RenderIdleVacate
+            } else {
+                crate::fw::VacatedPoolKind::RenderPressureVacate
+            };
+            self.fw.note_vacated_pool(
+                self.mapped_asid, self.fl_slot, p.fl_gen, p.obj.gva, p.obj.bytes, kind,
+            );
+        }
+        old
     }
     fn plan_pool_holds(&self, geometry: &PoolGeometry) -> bool {
         self.plan_pool.as_ref().is_some_and(|p| p.blocks >= geometry.blocks)
@@ -5376,6 +5590,12 @@ impl SksmRenderGraph {
         for ext in growth.exts { ext.discard(vm); }
         self.tvb_last_pub_ns = 0;
         if let Some(pool) = self.plan_pool.take() {
+            if !self.is_m5 {
+                self.fw.note_vacated_pool(
+                    vm.asid(), self.fl_slot, pool.fl_gen, pool.obj.gva, pool.obj.bytes,
+                    crate::fw::VacatedPoolKind::RenderUnbind,
+                );
+            }
             vm.unmap_internal_ranges(&[(pool.obj.gva, pool.obj.bytes)]);
         }
         self.plan_pool_used = false;
@@ -5543,28 +5763,107 @@ impl SksmRenderGraph {
         self.held_until_stop || self.observe_kill_ack(was_killed)
     }
 
+    fn v26_counters_settled(&self) -> bool {
+        !self.plan_pool_used || self.freelist_counters_settled()
+    }
+
+    fn kill_cookie_seed(&self) -> u64 {
+        (u64::from(self.fs_qid) + 1) | (self.submitted.wrapping_add(1) << 16) | (1u64 << 63)
+    }
+
+    pub(crate) fn hold_log_info(&self) -> (u32, u32, u64, u32, u32) {
+        let (d_ta, d_fs) = self.read_pair_done();
+        (
+            self.fs_qid,
+            self.mapped_asid,
+            self.submitted,
+            (self.ta_item_prod << 16) | (self.fs_item_prod & 0xffff),
+            (d_ta << 16) | (d_fs & 0xffff),
+        )
+    }
+
+    /// As [`SksmComputeGraph::begin_v26b123_kill_escalation`], for a render graph.
+    pub(crate) fn begin_v26b123_kill_escalation(
+        &mut self, cur_rgen: u64,
+    ) -> Option<(Arc<SksmContext>, u64)> {
+        if !self.is_v26b123 || self.held_until_stop || self.kill_cookie != 0 {
+            return None;
+        }
+        let existing = self.ctx.kill_cookie();
+        let ctx_killed = existing != 0;
+        if !ctx_killed && cur_rgen <= self.quarantine_rgen {
+            return None;
+        }
+        let drained = !ctx_killed && self.is_drained();
+        let counters_settled = !ctx_killed && self.v26_counters_settled();
+        if !sksm_v26b123_needs_kill_escalation(
+            self.is_v26b123, self.held_until_stop, false, ctx_killed, drained, counters_settled,
+            cur_rgen, self.quarantine_rgen,
+        ) {
+            return None;
+        }
+        if existing != 0 {
+            self.kill_cookie = existing;
+            self.kill_acked.store(false, Ordering::Release);
+            self.kill_ack_rgen.store(0, Ordering::Release);
+            return None;
+        }
+        let seed = self.kill_cookie_seed();
+        self.kill_cookie = seed;
+        self.kill_acked.store(false, Ordering::Release);
+        self.kill_ack_rgen.store(0, Ordering::Release);
+        Some((self.ctx.current().clone(), seed))
+    }
+
+    pub(crate) fn finish_v26b123_kill_escalation(
+        &mut self, ctx: &Arc<SksmContext>, seed: u64, actual: u64,
+    ) {
+        if Arc::ptr_eq(self.ctx.current(), ctx) {
+            sksm_finish_kill_escalation(
+                &mut self.kill_cookie, &self.kill_acked, &self.kill_ack_rgen, seed, actual,
+            );
+        }
+    }
+
+    /// Whether an acked undrained `v26b123` graph should be moved to `held_until_stop` so
+    /// quarantine sweeps and sleep settle stop polling it while keeping its slot held until
+    /// firmware stops for good (`stopped() == crashed || halted`).
+    pub(crate) fn should_hold_until_stop(
+        &self, channel_ack_pending: bool, was_killed: impl Fn(u64) -> bool,
+    ) -> bool {
+        if !self.is_v26b123 || self.held_until_stop || self.kill_cookie == 0 {
+            return false;
+        }
+        let acked = self.observe_kill_ack(was_killed);
+        let v26_settled =
+            !self.quarantined_undrained && self.is_drained() && self.v26_counters_settled();
+        sksm_v26b123_hold_until_stop(
+            self.is_v26b123, self.held_until_stop, true, v26_settled, acked, channel_ack_pending,
+        )
+    }
+
     pub(crate) fn can_reclaim(
         &self, cur_rgen: u64, stopped: bool, was_killed: impl Fn(u64) -> bool,
     ) -> bool {
-        if self.held_until_stop { return stopped; }
-        let killed = self.kill_cookie != 0;
-        let acked = killed && self.observe_kill_ack(was_killed);
-        let restarted = quarantine_restarted_since_kill(
-            killed, acked, cur_rgen, self.quarantine_rgen, &self.kill_ack_rgen,
-        );
-        // On M5 and M6 a confirmed kill does not mean that the GPU has stopped the job. Keep the slot
-        // and its memory until the GPU was restarted after the kill.
-        if self.is_m5 && killed && !self.is_drained() {
-            return stopped || (acked && restarted);
-        }
-        if !quarantine_settled(
-            killed, acked, || self.is_drained() && self.pool_settled(), restarted, stopped,
-        ) {
-            return false;
-        }
-        compute_quarantine_pool_settled(
-            self.is_m5, killed && self.queues_published() && self.plan_pool_used,
-            || self.is_drained() && self.freelist_counters_settled(), restarted, stopped,
+        sksm_graph_can_reclaim(
+            self.is_m5,
+            self.is_v26b123,
+            true,
+            self.held_until_stop,
+            self.quarantined_undrained,
+            self.kill_cookie,
+            self.ctx.killed(),
+            &self.kill_acked,
+            &self.kill_ack_rgen,
+            self.quarantine_rgen,
+            cur_rgen,
+            stopped,
+            self.plan_pool_used,
+            self.queues_published(),
+            || self.is_drained(),
+            || self.pool_settled(),
+            || self.freelist_counters_settled(),
+            was_killed,
         )
     }
     pub(crate) fn qids(&self) -> [u32; 2] { [self.ta_qid, self.fs_qid] }
@@ -5704,7 +6003,7 @@ impl SksmRenderGraph {
                 fw.return_sksm_render_graph(slot_id, Some(sr));
                 return Err(e);
             }
-            if sr.is_m5 || sr.is_v26b123 {
+            if !sksm_render_rebinds_fresh_queues(spec) {
                 sr.set_policy(policy);
                 sr.set_owner(owner_pid);
                 sr.set_context(ctx);
@@ -5739,7 +6038,9 @@ impl SksmRenderGraph {
         &mut self, spec: &ChipSpec, policy: &SksmPolicy, owner_pid: u32, ctx: &Arc<SksmContext>,
     ) -> Result {
         let context_changed = !Arc::ptr_eq(self.ctx.current(), ctx);
-        if self.policy == *policy && self.owner_pid == owner_pid && !context_changed {
+        let same_binding = self.policy == *policy && self.owner_pid == owner_pid && !context_changed;
+        let action = sksm_rebind_queues_action(same_binding, self.submitted, self.binding_start);
+        if action == RebindQueuesAction::KeepCurrent {
             return Ok(());
         }
         let queues = self.fw.alloc_render_queues_nosync()?;
@@ -5752,9 +6053,9 @@ impl SksmRenderGraph {
         self.register_queues();
         drop(gate);
         if self.ctx.poisoned() { old.set_cached_return(0, true); }
-        if self.queues_published() {
-            self.previous_queues = Some(old);
-        } else { self.retire_queues(old); }
+        if let Some(retire) = sksm_replace_queues_slot(action, &mut self.previous_queues, old) {
+            self.retire_queues(retire);
+        }
         self.ta_item_prod = 0;
         self.fs_item_prod = 0;
         self.ta_rec_item_end.fill(None);
@@ -5983,8 +6284,8 @@ impl SksmRenderGraph {
                 aux_fb_dirty <- pin_init::init_array_from_fn(|_| true),
                 kill_cookie: 0, kill_acked: AtomicBool::new(false),
                 kill_ack_rgen: AtomicU64::new(0),
-                quarantine_rgen: 0, pinned_vm: None, quarantine_claim: None,
-                held_until_stop: false,
+                quarantine_rgen: 0, quarantined_undrained: false, pinned_vm: None,
+                quarantine_claim: None, held_until_stop: false,
                 _qids: RenderQids { fw: fw_qids, ta: *ta_qid, fs: *fs_qid },
             }? Error),
             GFP_KERNEL,
@@ -6123,8 +6424,10 @@ impl SksmRenderGraph {
     }
     fn reset_for_pool(&mut self, fw: &Firmware) {
         self.unpublish_tvb();
-        if self.queues_published() {
-            if let Some(old) = self.previous_queues.take() { self.retire_queues(old); }
+        if let Some(old) = sksm_take_retired_previous_queues(
+            self.queues_published(), &mut self.previous_queues,
+        ) {
+            self.retire_queues(old);
         }
         let grown = self.tvb_growth.lock().grown;
         self.note_heap(
@@ -6242,7 +6545,10 @@ impl SksmRenderGraph {
             QuarantineExit::Recycle => {
                 let published = g.owner_published();
                 if published && g.plan_pool_used && !g.release_freelist_if_needed() {
-                    g.held_until_stop = true;
+                    if !g.held_until_stop {
+                        g.held_until_stop = true;
+                        fw.note_quarantine_held(true);
+                    }
                     fw.quarantine_sksm_render_graph(slot_id, g);
                     return;
                 }
@@ -6251,6 +6557,7 @@ impl SksmRenderGraph {
                 g.unbind_pinned_vm();
                 g.last_target_stamp = None;
                 g.kill_cookie = 0;
+                g.quarantined_undrained = false;
                 g.kill_acked.store(false, Ordering::Release);
                 g.kill_ack_rgen.store(0, Ordering::Release);
                 drop(g.quarantine_claim.take());
@@ -6631,7 +6938,8 @@ pub(crate) fn vacate_open_g17p_render_pools(
     {
         let mut owners = fw.g17p_render_pool_owners().lock();
         let mut take = |owners: &mut KVec<SiblingOwner>, i: usize, q: &Queue, g: &mut QueueInner| {
-            let Some(old) = g.sksm_render.as_deref_mut().and_then(|sr| sr.vacate_wide_plan_pool())
+            let Some(old) = g.sksm_render.as_deref_mut()
+                .and_then(|sr| sr.vacate_wide_plan_pool(require_idle))
             else { return false; };
             owners.swap_remove(i);
             if let Err(err) = vacated.push_within_capacity((old, q.vm.clone())) {
@@ -6708,11 +7016,155 @@ pub(crate) fn vacate_open_g17p_render_pools(
     (vacated_len, next_wait_ns.map(|ns| Delta::from_nanos(ns as i64)))
 }
 
+/// Logs live G17P render/sibling/compute pools, their `page_pool_desc` rows, and recent vacated
+/// pool ranges on a GPU page fault inside `G17P_WIDE_POOL_WINDOW`. Uses `try_lock()` throughout
+/// so recovery can never deadlock against a thread waiting on the kick gate.
+#[inline(never)]
+pub(crate) fn report_g17p_pools(
+    fw: &Firmware, dev: &kernel::device::Device, fault_asid: u32, fault_va: u64,
+) {
+    const MAX_LIVE: usize = 8;
+    const MAX_VACATED: usize = 8;
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn log_live_pool(
+        fw: &Firmware, dev: &kernel::device::Device, kind: &str, asid: u32, qid: u32,
+        fl_slot: u32, used: bool, pool: &GrownPool, fault_asid: u32, fault_va: u64,
+        printed: &mut usize,
+    ) {
+        let gva = pool.obj.gva;
+        let bytes = pool.obj.bytes;
+        let hit = fault_va >= gva && fault_va < gva.saturating_add(bytes);
+        if !hit && (asid != fault_asid || *printed >= MAX_LIVE) {
+            return;
+        }
+        *printed += 1;
+        let pp = fw.read_g17p_page_pool_desc(fl_slot);
+        dev_warn!(
+            dev,
+            "g17p pool {} asid={} qid={} fl_slot={} fl_gen={} used={} gva={:#x}..{:#x} blocks={} hit={} pp_desc={:x?}\n",
+            kind, asid, qid, fl_slot, pool.fl_gen, used, gva, gva.saturating_add(bytes),
+            pool.blocks, hit, pp,
+        );
+    }
+
+    let mut printed = 0usize;
+    let mut skipped_owners = 0usize;
+    let mut skipped_queues = 0usize;
+    let mut skipped_quarantine = 0usize;
+    if let Some(owners) = fw.sksm_park_owners().try_lock() {
+        for o in owners.iter() {
+            // SAFETY: a queue in `sksm_park_owners` stays alive until `Queue::drop` removes it
+            // under this same lock.
+            let q = unsafe { &*o.0 };
+            let Some(g) = q.inner.try_lock() else {
+                skipped_queues += 1;
+                continue;
+            };
+            let asid = q.vm.asid();
+            if let Some(sr) = g.sksm_render.as_deref() {
+                if let Some(p) = sr.plan_pool.as_ref() {
+                    log_live_pool(
+                        fw, dev, "render", asid, sr.fs_qid, sr.fl_slot, sr.plan_pool_used, p,
+                        fault_asid, fault_va, &mut printed,
+                    );
+                }
+            }
+            if let Some(sib) = g.render_sibling.as_ref() {
+                if let Some(p) = sib.graph.plan_pool.as_ref() {
+                    log_live_pool(
+                        fw, dev, "render_sib", asid, sib.graph.fs_qid, sib.graph.fl_slot,
+                        sib.graph.plan_pool_used, p, fault_asid, fault_va, &mut printed,
+                    );
+                }
+            }
+            if let Some(sc) = g.sksm_compute.as_deref() {
+                if let Some(p) = sc.grown_pool.as_ref() {
+                    log_live_pool(
+                        fw, dev, "compute", asid, sc.qid, sc.fl_slot, sc.pool_used, p,
+                        fault_asid, fault_va, &mut printed,
+                    );
+                }
+            }
+            for sib in g.sksm_siblings.iter() {
+                if let Some(p) = sib.graph.grown_pool.as_ref() {
+                    log_live_pool(
+                        fw, dev, "comp_sib", asid, sib.graph.qid, sib.graph.fl_slot,
+                        sib.graph.pool_used, p, fault_asid, fault_va, &mut printed,
+                    );
+                }
+            }
+        }
+    } else {
+        skipped_owners += 1;
+    }
+    if let Some(q) = fw.quarantined_sksm_render().try_lock() {
+        for sr in q.iter().flatten() {
+            if let Some(p) = sr.plan_pool.as_ref() {
+                log_live_pool(
+                    fw, dev, "q_render", sr.mapped_asid, sr.fs_qid, sr.fl_slot, sr.plan_pool_used,
+                    p, fault_asid, fault_va, &mut printed,
+                );
+            }
+        }
+    } else {
+        skipped_quarantine += 1;
+    }
+    if let Some(q) = fw.quarantined_sksm_comp().try_lock() {
+        for sc in q.iter().flatten() {
+            if let Some(p) = sc.grown_pool.as_ref() {
+                log_live_pool(
+                    fw, dev, "q_compute", sc.mapped_asid, sc.qid, sc.fl_slot, sc.pool_used, p,
+                    fault_asid, fault_va, &mut printed,
+                );
+            }
+        }
+    } else {
+        skipped_quarantine += 1;
+    }
+    if skipped_owners != 0 || skipped_queues != 0 || skipped_quarantine != 0 {
+        dev_warn!(
+            dev,
+            "g17p pool scan skipped busy locks: owners={} queues={} quarantine={}\n",
+            skipped_owners, skipped_queues, skipped_quarantine,
+        );
+    }
+    let mut vacated = [crate::fw::VacatedPoolRecord::default(); crate::fw::VACATED_POOL_HISTORY];
+    let n = fw.copy_vacated_pools(&mut vacated);
+    let now = shim::timer_ns();
+    let mut shown = 0usize;
+    for rec in &vacated[..n] {
+        let hit = rec.contains(fault_va);
+        if !hit && (rec.asid != fault_asid || shown >= MAX_VACATED) {
+            continue;
+        }
+        shown += 1;
+        let age_us = now.saturating_sub(rec.at_ns) / 1_000;
+        let pp = fw.read_g17p_page_pool_desc(u32::from(rec.fl_slot));
+        dev_warn!(
+            dev,
+            "g17p pool vacated {} {} us ago asid={} fl_slot={} fl_gen={} gva={:#x}..{:#x} hit={} pp_desc={:x?}\n",
+            rec.kind.label(), age_us, rec.asid, rec.fl_slot, rec.fl_gen, rec.gva,
+            rec.gva.saturating_add(rec.bytes), hit, pp,
+        );
+    }
+}
+
 /// Whether a queue's second render graph has to stay for now ([`Queue::reclaim_render_siblings`]).
 /// Without its bulk memory (`has_bulk`), a submit may be mapping the graph's fixed ranges, or the
 /// idle shrink unmapping them, outside the queue lock. Both hold the render claim (`claimed`).
 pub(crate) const fn render_sibling_pinned(has_bulk: bool, claimed: bool) -> bool {
     !has_bulk && claimed
+}
+
+/// Whether an idle second render graph may be reclaimed by [`Queue::reclaim_render_siblings`].
+/// Requires item rings consumed, stamps drained, and free-list pool counters settled so a sibling
+/// graph is not vacated while normal-operation pool work is still settling.
+#[inline]
+pub(crate) const fn render_sibling_vacatable(
+    items_consumed: bool, drained: bool, pool_settled: bool,
+) -> bool {
+    items_consumed && drained && pool_settled
 }
 
 /// [`Queue::qid`] of a queue that holds no compute QID.
@@ -8270,6 +8722,119 @@ pub(crate) const fn failed_open_owner(
 pub(crate) const fn next_freelist_gen(gen: u64) -> u64 {
     let next = gen.wrapping_add(1);
     if next == 0 { 1 } else { next }
+}
+
+/// Whether a quarantined SKSM graph that was undrained (or had unsettled free-list counters on
+/// `v26b123`) may leave quarantine.
+/// - M5/M6: a confirmed kill does not mean the GPU has stopped the job; keep the slot and its
+///   memory until firmware stops or completes a recovery restart after the kill ack.
+/// - T6040/T6041 `v26b123`:
+///   - Killed and `!v26_settled`: keep the graph out of service until firmware stops for good
+///     (`stopped() == crashed || halted`) so `leave_quarantine` frees rather than recycles it.
+///   - Unkilled and `!v26_settled` (e.g. close during active compute ray traversal): never
+///     recycle on `restarted` alone; allow reclaim only once it genuinely drains with settled
+///     free-list counters or firmware stops for good.
+/// - Other G17P: `None` (caller falls through to normal `quarantine_settled` checks).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn sksm_undrained_quarantine_reclaim(
+    is_m5: bool, is_v26b123: bool, killed: bool, drained: bool, v26_settled: bool,
+    counters_settled: bool, acked: bool, restarted: bool, stopped: bool,
+) -> Option<bool> {
+    if is_m5 {
+        if killed && !drained { Some(stopped || (acked && restarted)) } else { None }
+    } else if is_v26b123 {
+        if killed {
+            if v26_settled { None } else { Some(stopped) }
+        } else if v26_settled {
+            None
+        } else {
+            Some(stopped || (drained && counters_settled))
+        }
+    } else {
+        None
+    }
+}
+
+/// Whether an unkilled `v26b123` quarantined graph needs kill escalation: either a sibling graph
+/// sharing the same `SksmContext` has already killed the context (at any reset generation), or an
+/// undrained/unsettled graph survived past a recovery restart (`cur_rgen > quarantine_rgen`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn sksm_v26b123_needs_kill_escalation(
+    is_v26b123: bool, held_until_stop: bool, killed: bool, ctx_killed: bool, drained: bool,
+    counters_settled: bool, cur_rgen: u64, quarantine_rgen: u64,
+) -> bool {
+    if !is_v26b123 || held_until_stop || killed {
+        return false;
+    }
+    ctx_killed || ((!drained || !counters_settled) && cur_rgen > quarantine_rgen)
+}
+
+/// Reconciles a graph's tentatively reserved kill cookie `seed` with the actual cookie returned
+/// by `SksmContext::kill()` after reacquiring the quarantine lock.
+#[inline]
+pub(crate) fn sksm_finish_kill_escalation(
+    kill_cookie: &mut u64, kill_acked: &AtomicBool, kill_ack_rgen: &AtomicU64, seed: u64,
+    actual: u64,
+) {
+    if *kill_cookie == seed && actual != seed {
+        *kill_cookie = actual;
+        kill_acked.store(false, Ordering::Release);
+        kill_ack_rgen.store(0, Ordering::Release);
+    }
+}
+
+/// Shared quarantine reclaim decision used by both [`SksmComputeGraph::can_reclaim`] and
+/// [`SksmRenderGraph::can_reclaim`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sksm_graph_can_reclaim(
+    is_m5: bool, is_v26b123: bool, is_render: bool, held_until_stop: bool,
+    quarantined_undrained: bool, kill_cookie: u64, ctx_killed: bool, kill_acked: &AtomicBool,
+    kill_ack_rgen: &AtomicU64, quarantine_rgen: u64, cur_rgen: u64, stopped: bool, pool_used: bool,
+    queues_published: bool, drained: impl Fn() -> bool, pool_settled: impl Fn() -> bool,
+    freelist_counters_settled: impl Fn() -> bool, was_killed: impl Fn(u64) -> bool,
+) -> bool {
+    if held_until_stop {
+        return stopped;
+    }
+    if is_v26b123 && kill_cookie == 0 && ctx_killed {
+        return stopped;
+    }
+    let killed = kill_cookie != 0;
+    let acked = killed && persist_kill_ack(kill_acked, kill_cookie, was_killed);
+    let restarted = quarantine_restarted_since_kill(
+        killed, acked, cur_rgen, quarantine_rgen, kill_ack_rgen,
+    );
+    if is_m5 || is_v26b123 {
+        let is_drained = drained();
+        let counters_settled = !is_v26b123 || !pool_used || freelist_counters_settled();
+        let v26_settled = !is_v26b123 || (!quarantined_undrained && is_drained && counters_settled);
+        if let Some(reclaim) = sksm_undrained_quarantine_reclaim(
+            is_m5, is_v26b123, killed, is_drained, v26_settled, counters_settled, acked, restarted,
+            stopped,
+        ) {
+            return reclaim;
+        }
+    }
+    if !quarantine_settled(killed, acked, || drained() && pool_settled(), restarted, stopped) {
+        return false;
+    }
+    let check_pool = if is_render { killed && queues_published && pool_used } else { pool_used };
+    compute_quarantine_pool_settled(
+        is_m5, check_pool, || drained() && freelist_counters_settled(), restarted, stopped,
+    )
+}
+
+/// Whether an acked killed undrained/unsettled `v26b123` graph should be moved to
+/// `held_until_stop` (decrementing `sksm_quarantine_waiting` so sweeps and deep-sleep settle stop
+/// polling it while the slot stays held until final firmware stop).
+#[inline]
+pub(crate) const fn sksm_v26b123_hold_until_stop(
+    is_v26b123: bool, held_until_stop: bool, killed: bool, v26_settled: bool, acked: bool,
+    channel_ack_pending: bool,
+) -> bool {
+    is_v26b123 && !held_until_stop && killed && !v26_settled && acked && !channel_ack_pending
 }
 
 pub(crate) fn quarantine_settled(
@@ -9830,6 +10395,7 @@ impl Queue {
         let parent_pipelined = parent_ts == 0 || parent_retired;
         sc.submitted = sc.submitted.wrapping_add(1);
         sc.pool_used = true;
+        if let Some(p) = sc.grown_pool.as_mut() { p.fl_gen = sc.fl_gen; }
         let pub_now = shim::coarse_now_ns();
         sc.comp_last_pub_ns = pub_now;
         self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
@@ -10744,6 +11310,7 @@ impl Queue {
         let pass_seq = (kick_ts & 0xff) as u8;
         sr.submitted = sr.submitted.wrapping_add(1);
         sr.plan_pool_used = true;
+        if let Some(p) = sr.plan_pool.as_mut() { p.fl_gen = sr.fl_gen; }
         sr.plan_pool_last_pub_ns = pub_now;
         let wn_off = 0x4000 + wn_idx * 0x100;
         let kick_record_va = sr.ctx.va() + wn_off as u64;
@@ -16227,10 +16794,15 @@ impl Queue {
                                     )
                                 })
                                 && (q.spec.is_m5_family() || !g.kept_any()) => {
-                            // The firmware may still have to read an install item of a graph that
-                            // has no work yet.
-                            if g.render_sibling.as_ref().is_some_and(|s| !s.graph.items_consumed())
-                            {
+                            // The firmware may still have to read an install item or settle
+                            // stamps / free-list counters on a sibling graph.
+                            if g.render_sibling.as_ref().is_some_and(|s| {
+                                !render_sibling_vacatable(
+                                    s.graph.items_consumed(),
+                                    s.graph.is_drained(),
+                                    s.graph.pool_settled(),
+                                )
+                            }) {
                                 i += 1;
                                 continue;
                             }
@@ -16376,9 +16948,10 @@ impl Queue {
             }
         };
         let (kill, log_drained) = quarantine;
-        sc.kill_cookie = sc.ctx.kill(
-            (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16), kill, failed,
-        );
+        sc.quarantined_undrained = !log_drained
+            || (sc.is_v26b123 && !sc.v26_counters_settled())
+            || matches!(route, GraphRelease::Release);
+        sc.kill_cookie = sc.ctx.kill(sc.kill_cookie_seed(), kill, failed);
         sc.kill_acked.store(false, Ordering::Release);
         sc.kill_ack_rgen.store(0, Ordering::Release);
         self.fw.log_sksm_quarantine(
@@ -16451,10 +17024,10 @@ impl Queue {
             }
         };
         let (kill, log_drained) = quarantine;
-        sr.kill_cookie = sr.ctx.kill(
-            (u64::from(sr.fs_qid) + 1) | (sr.submitted.wrapping_add(1) << 16) | (1u64 << 63), kill,
-            failed,
-        );
+        sr.quarantined_undrained = !log_drained
+            || (sr.is_v26b123 && !sr.v26_counters_settled())
+            || matches!(route, GraphRelease::Release);
+        sr.kill_cookie = sr.ctx.kill(sr.kill_cookie_seed(), kill, failed);
         sr.kill_acked.store(false, Ordering::Release);
         sr.kill_ack_rgen.store(0, Ordering::Release);
         let (d_ta, d_fs) = sr.read_pair_done();
