@@ -5,7 +5,7 @@
 
 use core::cell::UnsafeCell;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use kernel::bindings;
 use kernel::error::{to_result, Result};
 use kernel::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
@@ -14,7 +14,7 @@ use kernel::prelude::*;
 #[cfg(target_arch = "aarch64")]
 use core::sync::atomic::AtomicUsize;
 
-use super::GemVmapCookie;
+use super::{FwMemHandle, GemVmapCookie, SgCursor, SgSeekCache};
 
 /// Cached data-cache minimum line size in bytes (`4 << CTR_EL0.DminLine`).
 ///
@@ -145,7 +145,6 @@ pub(crate) fn clean_range(addr: *const u8, len: usize) {
 
 /// Cleans and invalidates `[addr, addr + len)` to the Point of Coherency without a trailing `dsb`.
 #[inline(always)]
-#[allow(dead_code)]
 pub(crate) fn flush_inval_range_nodsb(addr: *const u8, len: usize) {
     #[cfg(target_arch = "aarch64")]
     {
@@ -332,6 +331,11 @@ extern "C" {
     fn aurora_page_address(page: *mut bindings::page) -> *mut c_void;
     fn aurora_virt_to_page(cpu: *const c_void) -> *mut bindings::page;
     fn aurora_virt_to_phys(cpu: *const c_void) -> u64;
+    fn aurora_vmap_pages(pages: *mut *mut bindings::page, nr_pages: c_uint, wc: bool)
+        -> *mut c_void;
+    fn aurora_page_is_file_lru(page: *mut bindings::page) -> bool;
+    #[cfg(CONFIG_MM_SUBPAGE)]
+    fn aurora_mm_page_size(mm: *const bindings::mm_struct) -> c_ulong;
     fn aurora_memcg_put(memcg: *mut c_void);
     fn aurora_memcg_enter(memcg: *mut c_void) -> *mut c_void;
     fn aurora_memcg_leave(old: *mut c_void);
@@ -341,10 +345,24 @@ extern "C" {
 
 #[allow(improper_ctypes)]
 extern "C" {
+    fn vunmap(addr: *const c_void);
     fn memset_io(addr: *mut c_void, val: c_int, count: usize);
     static param_ops_uint: bindings::kernel_param_ops;
     #[cfg(CONFIG_MEMCG)]
     fn get_mem_cgroup_from_mm(mm: *mut bindings::mm_struct) -> *mut c_void;
+    #[cfg(CONFIG_SHMEM)]
+    fn shmem_mapping(mapping: *const bindings::address_space) -> bool;
+    #[cfg(CONFIG_MM_SUBPAGE)]
+    fn pin_user_fragments_remote(
+        mm: *mut bindings::mm_struct,
+        start: c_ulong,
+        length: c_ulong,
+        gup_flags: c_uint,
+        fragments: *mut UserPageFragment,
+        capacity: c_ulong,
+    ) -> c_long;
+    #[cfg(CONFIG_MM_SUBPAGE)]
+    fn release_user_fragments(fragments: *mut UserPageFragment, count: c_ulong, dirty: bool);
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,4 +1141,1520 @@ pub(crate) fn huge_mnt_create(ddev: *mut bindings::drm_device) {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Page-table page allocator and multi-order firmware memory pool
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub(crate) fn pt_alloc(dev: *mut bindings::device) -> Option<(*mut u8, u64)> {
+    let mut dma = 0u64;
+    let cpu = alloc_mapped_page(
+        dev,
+        bindings::GFP_KERNEL_ACCOUNT | bindings::__GFP_ZERO,
+        &mut dma,
+    );
+    (!cpu.is_null()).then_some((cpu, dma))
+}
+
+const AURORA_MEM_WC: c_uint = 1 << 0;
+const AURORA_MEM_VMAP: c_uint = 1 << 1;
+const AURORA_MEM_ACCOUNT: c_uint = 1 << 2;
+
+const GFP_DIRECT_RECLAIM: bindings::gfp_t = 1 << bindings::___GFP_DIRECT_RECLAIM_BIT;
+#[cfg(CONFIG_KUNIT = "y")]
+const GFP_KSWAPD_RECLAIM: bindings::gfp_t = 1 << bindings::___GFP_KSWAPD_RECLAIM_BIT;
+#[cfg(CONFIG_KUNIT = "y")]
+const GFP_ZERO_BIT: bindings::gfp_t = 1 << bindings::___GFP_ZERO_BIT;
+const GFP_ACCOUNT_BIT: bindings::gfp_t = 1 << bindings::___GFP_ACCOUNT_BIT;
+const GFP_NORETRY_BIT: bindings::gfp_t = 1 << bindings::___GFP_NORETRY_BIT;
+const GFP_NOWARN_BIT: bindings::gfp_t = 1 << bindings::___GFP_NOWARN_BIT;
+const GFP_NOMEMALLOC_BIT: bindings::gfp_t = 1 << bindings::___GFP_NOMEMALLOC_BIT;
+
+struct MemChunk {
+    page: *mut bindings::page,
+    dma: bindings::dma_addr_t,
+    order: c_uint,
+}
+
+struct FwMem {
+    dev: *mut bindings::device,
+    /// Every page of the object in order, for vmap and CPU writes.
+    pages: KVVec<*mut bindings::page>,
+    /// The chunks the pages came in, each freed as allocated.
+    chunks: KVVec<MemChunk>,
+    cpu: *mut c_void,
+    nr_pages: usize,
+    filled: usize,
+    flags: c_uint,
+    vmapped: bool,
+}
+
+/// Objects allocated and not yet freed, for the KUnit cases.
+static AURORA_MEM_LIVE: AtomicIsize = AtomicIsize::new(0);
+
+#[inline]
+fn mem_chunk_gfp_flags(order: c_uint, account: bool) -> bindings::gfp_t {
+    let mut gfp = bindings::GFP_KERNEL | bindings::__GFP_ZERO;
+    if account {
+        gfp |= GFP_ACCOUNT_BIT;
+    }
+    if order != 0 {
+        gfp = (gfp & !GFP_DIRECT_RECLAIM) | GFP_NORETRY_BIT | GFP_NOWARN_BIT | GFP_NOMEMALLOC_BIT;
+    }
+    gfp
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn mem_chunk_gfp_bits(order: c_uint, account: bool) -> c_uint {
+    let gfp = mem_chunk_gfp_flags(order, account);
+    let mut bits: c_uint = 0;
+    if (gfp & GFP_DIRECT_RECLAIM) != 0 {
+        bits |= 1 << 0;
+    }
+    if (gfp & GFP_KSWAPD_RECLAIM) != 0 {
+        bits |= 1 << 1;
+    }
+    if (gfp & GFP_ZERO_BIT) != 0 {
+        bits |= 1 << 2;
+    }
+    if (gfp & GFP_ACCOUNT_BIT) != 0 {
+        bits |= 1 << 3;
+    }
+    if (gfp & GFP_NORETRY_BIT) != 0 {
+        bits |= 1 << 4;
+    }
+    bits
+}
+
+pub(crate) fn mem_new(
+    dev: *mut bindings::device,
+    nr_pages: usize,
+    flags: c_uint,
+) -> *mut FwMemHandle {
+    if nr_pages == 0 {
+        return core::ptr::null_mut();
+    }
+    let Ok(pages) = KVVec::with_capacity(nr_pages, GFP_KERNEL) else {
+        return core::ptr::null_mut();
+    };
+    let Ok(chunks) = KVVec::with_capacity(nr_pages, GFP_KERNEL) else {
+        return core::ptr::null_mut();
+    };
+    let Ok(fw) = KBox::new(
+        FwMem {
+            dev,
+            pages,
+            chunks,
+            cpu: core::ptr::null_mut(),
+            nr_pages,
+            filled: 0,
+            flags,
+            vmapped: false,
+        },
+        GFP_KERNEL,
+    ) else {
+        return core::ptr::null_mut();
+    };
+    AURORA_MEM_LIVE.fetch_add(1, Ordering::Relaxed);
+    KBox::into_raw(fw).cast::<FwMemHandle>()
+}
+
+pub(crate) fn mem_add_chunk(handle: *mut FwMemHandle, order: c_uint) -> c_int {
+    if handle.is_null() || order > bindings::MAX_PAGE_ORDER {
+        return -(bindings::EINVAL as c_int);
+    }
+    // SAFETY: `handle` is an exclusive live `FwMem` created by `mem_new`.
+    let m = unsafe { &mut *handle.cast::<FwMem>() };
+    let n = 1usize << order;
+    if n > m.nr_pages - m.filled {
+        return -(bindings::EINVAL as c_int);
+    }
+    let gfp = mem_chunk_gfp_flags(order, (m.flags & AURORA_MEM_ACCOUNT) != 0);
+    // SAFETY: allocates `2^order` contiguous pages with validated `order <= MAX_PAGE_ORDER`.
+    let page = unsafe { bindings::alloc_pages(gfp, order) };
+    if page.is_null() {
+        return -(bindings::ENOMEM as c_int);
+    }
+    if (m.flags & AURORA_MEM_WC) != 0 {
+        // SAFETY: `page` is a valid lowmem allocation of `PAGE_SIZE << order` bytes.
+        let addr = unsafe { aurora_page_address(page) }.cast::<u8>();
+        flush_inval_range_nodsb(addr, bindings::PAGE_SIZE << order);
+    }
+    let dma = if !m.dev.is_null() {
+        let attrs = if (m.flags & AURORA_MEM_WC) != 0 {
+            bindings::DMA_ATTR_SKIP_CPU_SYNC as c_ulong
+        } else {
+            0
+        };
+        // SAFETY: `m.dev` is live and `page` is a valid `order`-sized allocation.
+        let dma = unsafe {
+            bindings::dma_map_page_attrs(
+                m.dev,
+                page,
+                0,
+                bindings::PAGE_SIZE << order,
+                bindings::dma_data_direction::DMA_BIDIRECTIONAL,
+                attrs,
+            )
+        };
+        // SAFETY: checks whether `dma` failed mapping on `m.dev`.
+        if unsafe { bindings::dma_mapping_error(m.dev, dma) } != 0 {
+            // SAFETY: frees the `order`-sized page allocation just obtained above.
+            unsafe { bindings::__free_pages(page, order) };
+            return -(bindings::ENOMEM as c_int);
+        }
+        dma
+    } else {
+        // SAFETY: `page` is a valid allocated page (KUnit null-device fallback).
+        unsafe { bindings::page_to_phys(page) }
+    };
+
+    // Capacity was pre-allocated to `nr_pages` in `mem_new`, so pushes never reallocate.
+    if m.chunks.push_within_capacity(MemChunk { page, dma, order }).is_err() {
+        if !m.dev.is_null() {
+            // SAFETY: unmaps the chunk just mapped above.
+            unsafe {
+                bindings::dma_unmap_page_attrs(
+                    m.dev,
+                    dma,
+                    bindings::PAGE_SIZE << order,
+                    bindings::dma_data_direction::DMA_BIDIRECTIONAL,
+                    0,
+                )
+            };
+        }
+        // SAFETY: frees the chunk just allocated above.
+        unsafe { bindings::__free_pages(page, order) };
+        return -(bindings::ENOMEM as c_int);
+    }
+    for i in 0..n {
+        // SAFETY: `page` is a contiguous `2^order` page block; `i < n` stays in bounds.
+        let sub = unsafe { page.add(i) };
+        let _ = m.pages.push_within_capacity(sub);
+    }
+    m.filled += n;
+    0
+}
+
+pub(crate) fn mem_finish(
+    handle: *mut FwMemHandle,
+    pages_out: *mut u64,
+    max_pages: usize,
+    cpu_out: *mut *mut c_void,
+) -> c_int {
+    if handle.is_null() || pages_out.is_null() || cpu_out.is_null() {
+        return -(bindings::EINVAL as c_int);
+    }
+    // SAFETY: `handle` is an exclusive live `FwMem` created by `mem_new`.
+    let m = unsafe { &mut *handle.cast::<FwMem>() };
+    if m.filled != m.nr_pages || m.nr_pages > max_pages {
+        return -(bindings::EINVAL as c_int);
+    }
+
+    let mut out_idx = 0usize;
+    for c in m.chunks.iter() {
+        let n = 1usize << c.order;
+        for j in 0..n {
+            // SAFETY: `out_idx < m.nr_pages <= max_pages`, within caller's `pages_out` buffer.
+            unsafe {
+                *pages_out.add(out_idx) = c.dma + (j * bindings::PAGE_SIZE) as u64;
+            }
+            out_idx += 1;
+        }
+    }
+    if (m.flags & AURORA_MEM_WC) != 0 {
+        dsb_sy();
+    }
+    // SAFETY: `cpu_out` was checked non-null above.
+    unsafe { *cpu_out = core::ptr::null_mut() };
+    if (m.flags & AURORA_MEM_VMAP) == 0 {
+        return 0;
+    }
+
+    if (m.flags & AURORA_MEM_WC) != 0 {
+        // SAFETY: `m.pages` holds `m.nr_pages` valid page pointers.
+        m.cpu = unsafe { aurora_vmap_pages(m.pages.as_mut_ptr(), m.nr_pages as c_uint, true) };
+        m.vmapped = true;
+    } else if m.nr_pages == 1 {
+        // SAFETY: `m.pages[0]` is a valid lowmem page.
+        m.cpu = unsafe { aurora_page_address(m.pages[0]) };
+        m.vmapped = false;
+    } else {
+        // SAFETY: `m.pages` holds `m.nr_pages` valid page pointers.
+        m.cpu = unsafe { aurora_vmap_pages(m.pages.as_mut_ptr(), m.nr_pages as c_uint, false) };
+        m.vmapped = true;
+    }
+    if m.cpu.is_null() {
+        return -(bindings::ENOMEM as c_int);
+    }
+    // SAFETY: `cpu_out` is a valid writable out-pointer.
+    unsafe { *cpu_out = m.cpu };
+    0
+}
+
+fn pages_write(pages: &[*mut bindings::page], mut off: usize, mut src: *const u8, len: usize) {
+    let end = off + len;
+    let page_mask = bindings::PAGE_SIZE - 1;
+    while off < end {
+        let in_page = off & page_mask;
+        let n = (bindings::PAGE_SIZE - in_page).min(end - off);
+        let page = pages[off >> bindings::PAGE_SHIFT];
+        // SAFETY: `page` is a valid page owned by the `FwMem` object.
+        let va = unsafe { bindings::kmap_local_page(page) }.cast::<u8>();
+        // SAFETY: `in_page + n <= PAGE_SIZE`; `src` is either null or valid for `n` bytes.
+        unsafe {
+            let dst = va.add(in_page);
+            if !src.is_null() {
+                core::ptr::copy_nonoverlapping(src, dst, n);
+                src = src.add(n);
+            } else {
+                core::ptr::write_bytes(dst, 0, n);
+            }
+            clean_range_nodsb(dst, n);
+            bindings::kunmap_local(va.cast::<c_void>());
+        }
+        off += n;
+        #[cfg(not(CONFIG_PREEMPTION))]
+        // SAFETY: voluntary preemption point in sleepable context, matching `cond_resched()`.
+        unsafe {
+            bindings::__cond_resched();
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    dsb_sy();
+}
+
+pub(crate) fn mem_write(
+    handle: *mut FwMemHandle,
+    off: usize,
+    src: *const c_void,
+    len: usize,
+) -> c_int {
+    if handle.is_null() {
+        return -(bindings::EINVAL as c_int);
+    }
+    // SAFETY: `handle` is a live complete `FwMem` object.
+    let m = unsafe { &*handle.cast::<FwMem>() };
+    if m.filled != m.nr_pages {
+        return -(bindings::EINVAL as c_int);
+    }
+    if len == 0 {
+        return 0;
+    }
+    let Some(end) = off.checked_add(len) else {
+        return -(bindings::EINVAL as c_int);
+    };
+    if end > m.nr_pages * bindings::PAGE_SIZE {
+        return -(bindings::EINVAL as c_int);
+    }
+    pages_write(&m.pages, off, src.cast::<u8>(), len);
+    0
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+#[inline]
+pub(crate) fn mem_live() -> core::ffi::c_long {
+    AURORA_MEM_LIVE.load(Ordering::Relaxed) as core::ffi::c_long
+}
+
+pub(crate) fn fw_free(handle: *mut FwMemHandle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: `handle` was created by `mem_new` via `KBox::into_raw` and is freed once.
+    let m = unsafe { KBox::from_raw(handle.cast::<FwMem>()) };
+    if m.vmapped && !m.cpu.is_null() {
+        // SAFETY: `m.cpu` came from `aurora_vmap_pages`.
+        unsafe { vunmap(m.cpu) };
+    }
+    for c in m.chunks.iter() {
+        if !m.dev.is_null() {
+            // SAFETY: unmaps the DMA chunk mapped in `mem_add_chunk`.
+            unsafe {
+                bindings::dma_unmap_page_attrs(
+                    m.dev,
+                    c.dma,
+                    bindings::PAGE_SIZE << c.order,
+                    bindings::dma_data_direction::DMA_BIDIRECTIONAL,
+                    0,
+                )
+            };
+        }
+        // SAFETY: frees the `c.order`-order page block allocated in `mem_add_chunk`.
+        unsafe { bindings::__free_pages(c.page, c.order) };
+    }
+    drop(m);
+    AURORA_MEM_LIVE.fetch_sub(1, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Scatter-gather cursor and lazy O(log n) seek cache
+// ---------------------------------------------------------------------------
+
+pub(crate) fn sg_cursor_init(
+    c: &mut SgCursor,
+    sgt: *mut bindings::sg_table,
+    start: usize,
+    count: usize,
+) -> c_int {
+    if sgt.is_null() || count == 0 {
+        return -(bindings::EINVAL as c_int);
+    }
+    let page_sz = bindings::PAGE_SIZE as u64;
+    let skip = (start as u64).wrapping_mul(page_sz);
+    let need = (start.wrapping_add(count) as u64).wrapping_mul(page_sz);
+    let mut seen = 0u64;
+    c.sg = core::ptr::null_mut();
+
+    // SAFETY: `sgt` is a live DMA-mapped `sg_table` with `(*sgt).nents` entries starting at `sgl`.
+    let (mut sg, nents) = unsafe { ((*sgt).sgl, (*sgt).nents) };
+    for i in 0..nents {
+        if sg.is_null() {
+            break;
+        }
+        // SAFETY: `sg` is a valid entry within `sgt`.
+        let len = u64::from(unsafe { bindings::sg_dma_len(sg) });
+        if c.sg.is_null() && skip < seen.wrapping_add(len) {
+            c.sg = sg;
+            c.left = nents - i;
+            c.off = skip - seen;
+        }
+        seen = seen.wrapping_add(len);
+        if seen >= need {
+            return 0;
+        }
+        // SAFETY: advances to the next entry in the scatterlist chain.
+        sg = unsafe { bindings::sg_next(sg) };
+    }
+    -(bindings::EINVAL as c_int)
+}
+
+/// Fills `out` with the DMA addresses of the next `out.len()` pages from `c`, which init counted.
+#[inline]
+pub(crate) fn sg_cursor_fill(c: &mut SgCursor, out: &mut [u64]) {
+    let page_sz = bindings::PAGE_SIZE as u64;
+    for dst in out.iter_mut() {
+        // SAFETY: `c.sg` is valid and covers at least `out.len()` remaining pages per `init`.
+        let (addr, len) = unsafe {
+            (
+                bindings::sg_dma_address(c.sg),
+                u64::from(bindings::sg_dma_len(c.sg)),
+            )
+        };
+        *dst = addr + c.off;
+        c.off += page_sz;
+        if c.off >= len && c.left > 1 {
+            // SAFETY: `c.left > 1` guarantees a following scatterlist entry exists.
+            c.sg = unsafe { bindings::sg_next(c.sg) };
+            c.left -= 1;
+            c.off = 0;
+        }
+    }
+}
+
+pub(crate) fn sg_seek_cache_free(cache: &mut SgSeekCache) {
+    if !cache.sgs.is_null() {
+        // SAFETY: `cache.sgs` was allocated with `kvrealloc_node_align` in `sg_seek_build`.
+        unsafe { bindings::kvfree(cache.sgs.cast::<c_void>()) };
+    }
+    if !cache.ends.is_null() {
+        // SAFETY: `cache.ends` was allocated with `kvrealloc_node_align` in `sg_seek_build`.
+        unsafe { bindings::kvfree(cache.ends.cast::<c_void>()) };
+    }
+    // Reset fields in place rather than `*cache = SgSeekCache::new()` to avoid invoking
+    // `Drop::drop` recursively when called from `<SgSeekCache as Drop>::drop`.
+    cache.sgt = core::ptr::null_mut();
+    cache.sgs = core::ptr::null_mut();
+    cache.ends = core::ptr::null_mut();
+    cache.nents = 0;
+    cache.indexed = 0;
+    cache.prefix_bytes = 0;
+    cache.total_bytes = 0;
+    cache.nonzero_seeks = 0;
+    cache.backing_gen = 0;
+}
+
+fn sg_seek_build(cache: &mut SgSeekCache, sgt: *mut bindings::sg_table) {
+    if sgt.is_null() {
+        return;
+    }
+    // SAFETY: `sgt` is a live `sg_table`.
+    let (mut sg, nents) = unsafe { ((*sgt).sgl, (*sgt).nents) };
+    if nents <= 1 {
+        return;
+    }
+    let n = nents as usize;
+    let sgs_bytes = match n.checked_mul(core::mem::size_of::<*mut bindings::scatterlist>()) {
+        Some(b) => b,
+        None => return,
+    };
+    let ends_bytes = match n.checked_mul(core::mem::size_of::<u64>()) {
+        Some(b) => b,
+        None => return,
+    };
+    let gfp = bindings::GFP_KERNEL_ACCOUNT | bindings::__GFP_ZERO;
+    // SAFETY: zeroed kvcalloc equivalent; freed by `kvfree` in `sg_seek_cache_free`.
+    let sgs = unsafe {
+        bindings::kvrealloc_node_align(
+            core::ptr::null(),
+            sgs_bytes,
+            core::mem::align_of::<*mut bindings::scatterlist>(),
+            gfp,
+            bindings::NUMA_NO_NODE,
+        )
+    }
+    .cast::<*mut bindings::scatterlist>();
+    if sgs.is_null() {
+        return;
+    }
+    // SAFETY: zeroed kvcalloc equivalent; freed by `kvfree` in `sg_seek_cache_free`.
+    let ends = unsafe {
+        bindings::kvrealloc_node_align(
+            core::ptr::null(),
+            ends_bytes,
+            core::mem::align_of::<u64>(),
+            gfp,
+            bindings::NUMA_NO_NODE,
+        )
+    }
+    .cast::<u64>();
+    if ends.is_null() {
+        // SAFETY: frees `sgs` allocated above.
+        unsafe { bindings::kvfree(sgs.cast::<c_void>()) };
+        return;
+    }
+
+    let page_mask = (bindings::PAGE_SIZE as u64) - 1;
+    let mut indexed = 0u32;
+    let mut seen = 0u64;
+    let mut prefix = 0u64;
+    let mut valid_prefix = true;
+
+    for _ in 0..nents {
+        if sg.is_null() {
+            break;
+        }
+        // SAFETY: `sg` is a valid scatterlist entry within `sgt`.
+        let len = u64::from(unsafe { bindings::sg_dma_len(sg) });
+        if valid_prefix && (len == 0 || (len & page_mask) != 0 || len > u64::MAX - seen) {
+            valid_prefix = false;
+        }
+        seen = seen.saturating_add(len);
+        if valid_prefix {
+            let idx = indexed as usize;
+            // SAFETY: `idx < nents`, within both `sgs` and `ends` allocations.
+            unsafe {
+                *sgs.add(idx) = sg;
+                *ends.add(idx) = seen;
+            }
+            indexed += 1;
+            prefix = seen;
+        }
+        // SAFETY: advances along `sgt`'s scatterlist chain.
+        sg = unsafe { bindings::sg_next(sg) };
+    }
+
+    cache.sgt = sgt;
+    cache.sgs = sgs;
+    cache.ends = ends;
+    cache.nents = nents;
+    cache.indexed = indexed;
+    cache.prefix_bytes = prefix;
+    cache.total_bytes = seen;
+}
+
+pub(crate) fn sg_cursor_init_indexed(
+    c: &mut SgCursor,
+    cache: &mut SgSeekCache,
+    sgt: *mut bindings::sg_table,
+    backing_gen: u64,
+    start: usize,
+    count: usize,
+) -> c_int {
+    if sgt.is_null() || count == 0 {
+        return -(bindings::EINVAL as c_int);
+    }
+    // SAFETY: `sgt` is a live `sg_table`.
+    let nents = unsafe { (*sgt).nents };
+
+    // Fast paths: zero-offset or single-segment stay allocation-free.
+    if start == 0 || nents <= 1 {
+        return sg_cursor_init(c, sgt, start, count);
+    }
+
+    // A released shmem table is kfree()d and a later rebuild may reuse its address and entry
+    // count, so the table pointer alone cannot tell a stale index apart: the owner bumps
+    // `backing_gen` before each release.
+    if cache.sgt != sgt || cache.nents != nents || cache.backing_gen != backing_gen {
+        sg_seek_cache_free(cache);
+        cache.sgt = sgt;
+        cache.nents = nents;
+        cache.backing_gen = backing_gen;
+    }
+
+    // Keep the first nonzero seek linear without index allocation.
+    if cache.ends.is_null() {
+        if cache.nonzero_seeks == 0 {
+            cache.nonzero_seeks = 1;
+            return sg_cursor_init(c, sgt, start, count);
+        }
+        sg_seek_build(cache, sgt);
+        if cache.ends.is_null() {
+            return sg_cursor_init(c, sgt, start, count);
+        }
+    }
+
+    let max_pages = (u64::MAX >> bindings::PAGE_SHIFT) as usize;
+    if start > max_pages || count > max_pages - start {
+        return -(bindings::EINVAL as c_int);
+    }
+    let page_sz = bindings::PAGE_SIZE as u64;
+    let skip = (start as u64) * page_sz;
+    let need = ((start + count) as u64) * page_sz;
+    if need > cache.total_bytes {
+        return -(bindings::EINVAL as c_int);
+    }
+
+    if cache.indexed > 0 && skip < cache.prefix_bytes {
+        let mut lo = 0u32;
+        let mut hi = cache.indexed;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            // SAFETY: `mid < cache.indexed <= cache.nents`.
+            if unsafe { *cache.ends.add(mid as usize) } <= skip {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        // SAFETY: `lo < cache.indexed <= cache.nents`.
+        c.sg = unsafe { *cache.sgs.add(lo as usize) };
+        c.left = cache.nents - lo;
+        let prev_end = if lo > 0 {
+            // SAFETY: `lo > 0` and `lo < cache.indexed <= cache.nents`, so `lo - 1` is in bounds.
+            unsafe { *cache.ends.add((lo - 1) as usize) }
+        } else {
+            0
+        };
+        c.off = skip - prev_end;
+        return 0;
+    }
+
+    // Past the valid prefix: fall back to linear scan for identical error semantics.
+    sg_cursor_init(c, sgt, start, count)
+}
+
+/// # Safety
+///
+/// `sg` must point to a valid, writable `struct scatterlist` entry in a test table.
+#[cfg(CONFIG_KUNIT = "y")]
+#[inline]
+unsafe fn sg_set_dma(sg: *mut bindings::scatterlist, addr: u64, len: u32) {
+    // SAFETY: caller passes a valid scatterlist entry in a test table.
+    unsafe {
+        (*sg).dma_address = addr;
+        #[cfg(CONFIG_NEED_SG_DMA_LENGTH)]
+        {
+            (*sg).dma_length = len;
+        }
+        #[cfg(not(CONFIG_NEED_SG_DMA_LENGTH))]
+        {
+            (*sg).length = len;
+        }
+    }
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn sg_cursor_selftest() -> c_int {
+    const SZ_1G: u64 = 1u64 << 30;
+    let page_sz = bindings::PAGE_SIZE as u64;
+    let base: [u64; 3] = [SZ_1G, 2 * SZ_1G, 3 * SZ_1G];
+    let pages: [u32; 3] = [2, 1, 3];
+    let want: [u64; 4] = [SZ_1G + page_sz, 2 * SZ_1G, 3 * SZ_1G, 3 * SZ_1G + page_sz];
+    let mut c = SgCursor {
+        sg: core::ptr::null_mut(),
+        left: 0,
+        off: 0,
+    };
+    let mut sgt = core::mem::MaybeUninit::<bindings::sg_table>::zeroed();
+    // SAFETY: allocates a 3-entry scatterlist table freed before return.
+    if unsafe { bindings::sg_alloc_table(sgt.as_mut_ptr(), 3, bindings::GFP_KERNEL) } != 0 {
+        return -(bindings::ENOMEM as c_int);
+    }
+    // SAFETY: initialized by `sg_alloc_table`.
+    let mut sgt = unsafe { sgt.assume_init() };
+    let mut sg = sgt.sgl;
+    for i in 0..3 {
+        // SAFETY: `sgt` has 3 valid entries.
+        unsafe {
+            sg_set_dma(sg, base[i], pages[i] * bindings::PAGE_SIZE as u32);
+            sg = bindings::sg_next(sg);
+        }
+    }
+
+    let mut out = [0u64; 4];
+    let mut ret: c_int = 0;
+    if sg_cursor_init(&mut c, &mut sgt, 1, 4) != 0 {
+        ret = 1;
+    } else {
+        sg_cursor_fill(&mut c, &mut out[0..1]);
+        sg_cursor_fill(&mut c, &mut out[1..4]);
+        for i in 0..4 {
+            if ret == 0 && out[i] != want[i] {
+                ret = 2 + i as c_int;
+            }
+        }
+    }
+    if ret == 0 && sg_cursor_init(&mut c, &mut sgt, 5, 1) != 0 {
+        ret = 6;
+    }
+    if ret == 0 {
+        sg_cursor_fill(&mut c, &mut out[0..1]);
+        if out[0] != 3 * SZ_1G + 2 * page_sz {
+            ret = 7;
+        }
+    }
+    if ret == 0 && sg_cursor_init(&mut c, &mut sgt, 0, 7) != -(bindings::EINVAL as c_int) {
+        ret = 8;
+    }
+    // SAFETY: frees the test table allocated above.
+    unsafe { bindings::sg_free_table(&mut sgt) };
+    ret
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn sg_seek_index_selftest() -> c_int {
+    const SZ_1G: u64 = 1u64 << 30;
+    const SEGS: u32 = 32;
+    let mut sgt = core::mem::MaybeUninit::<bindings::sg_table>::zeroed();
+    // SAFETY: allocates a 32-entry scatterlist table freed before return.
+    if unsafe { bindings::sg_alloc_table(sgt.as_mut_ptr(), SEGS, bindings::GFP_KERNEL) } != 0 {
+        return -(bindings::ENOMEM as c_int);
+    }
+    // SAFETY: initialized by `sg_alloc_table`.
+    let mut sgt = unsafe { sgt.assume_init() };
+    let mut cache = SgSeekCache::new();
+    let mut c_idx = SgCursor {
+        sg: core::ptr::null_mut(),
+        left: 0,
+        off: 0,
+    };
+    let mut c_lin = c_idx;
+    let mut total_pages = 0usize;
+
+    let mut sg = sgt.sgl;
+    for i in 0..SEGS {
+        let np = (i % 4) + 1;
+        // SAFETY: `sgt` has `SEGS` entries.
+        unsafe {
+            sg_set_dma(sg, u64::from(i + 1) * SZ_1G, np * bindings::PAGE_SIZE as u32);
+            sg = bindings::sg_next(sg);
+        }
+        total_pages += np as usize;
+    }
+    sgt.nents = SEGS;
+
+    let mut ret: c_int = 0;
+    'check: {
+        // Zero-offset seek must NOT allocate index.
+        if sg_cursor_init_indexed(&mut c_idx, &mut cache, &mut sgt, 0, 0, 1) != 0
+            || !cache.ends.is_null()
+        {
+            ret = 1;
+            break 'check;
+        }
+        // First nonzero seek must stay linear (no index yet).
+        if sg_cursor_init_indexed(&mut c_idx, &mut cache, &mut sgt, 0, 1, 1) != 0
+            || !cache.ends.is_null()
+        {
+            ret = 2;
+            break 'check;
+        }
+        // Second nonzero seek lazily builds the index covering all 32 segments.
+        if sg_cursor_init_indexed(&mut c_idx, &mut cache, &mut sgt, 0, 2, 1) != 0
+            || cache.ends.is_null()
+            || cache.indexed != SEGS
+        {
+            ret = 3;
+            break 'check;
+        }
+        // Verify exact equivalence with linear cursor across every single page offset.
+        for i in 0..total_pages {
+            if sg_cursor_init_indexed(&mut c_idx, &mut cache, &mut sgt, 0, i, 1) != 0
+                || sg_cursor_init(&mut c_lin, &mut sgt, i, 1) != 0
+            {
+                ret = 10 + i as c_int;
+                break 'check;
+            }
+            let (mut a_idx, mut a_lin) = ([0u64; 1], [0u64; 1]);
+            sg_cursor_fill(&mut c_idx, &mut a_idx);
+            sg_cursor_fill(&mut c_lin, &mut a_lin);
+            if a_idx[0] != a_lin[0] {
+                ret = 1000 + i as c_int;
+                break 'check;
+            }
+        }
+        // Out-of-range request must return -EINVAL.
+        if sg_cursor_init_indexed(&mut c_idx, &mut cache, &mut sgt, 0, total_pages, 1)
+            != -(bindings::EINVAL as c_int)
+        {
+            ret = 4;
+            break 'check;
+        }
+
+        // Rebuild the table at the same address with the same number of entries but different
+        // segment lengths: bumping `backing_gen` must invalidate the stale index.
+        // SAFETY: frees the initial test table before reallocating in place.
+        unsafe { bindings::sg_free_table(&mut sgt) };
+        // SAFETY: reallocates a 32-entry table at the same `&mut sgt` address.
+        if unsafe { bindings::sg_alloc_table(&mut sgt, SEGS, bindings::GFP_KERNEL) } != 0 {
+            sg_seek_cache_free(&mut cache);
+            return -(bindings::ENOMEM as c_int);
+        }
+        let mut sg = sgt.sgl;
+        for i in 0..SEGS {
+            let np = 4 - (i % 4);
+            // SAFETY: `sgt` has `SEGS` entries.
+            unsafe {
+                sg_set_dma(
+                    sg,
+                    u64::from(i + 101) * SZ_1G,
+                    np * bindings::PAGE_SIZE as u32,
+                );
+                sg = bindings::sg_next(sg);
+            }
+        }
+        sgt.nents = SEGS;
+        for i in 1..total_pages {
+            if sg_cursor_init_indexed(&mut c_idx, &mut cache, &mut sgt, 1, i, 1) != 0
+                || sg_cursor_init(&mut c_lin, &mut sgt, i, 1) != 0
+            {
+                ret = 5000 + i as c_int;
+                break 'check;
+            }
+            let (mut a_idx, mut a_lin) = ([0u64; 1], [0u64; 1]);
+            sg_cursor_fill(&mut c_idx, &mut a_idx);
+            sg_cursor_fill(&mut c_lin, &mut a_lin);
+            if a_idx[0] != a_lin[0] {
+                ret = 6000 + i as c_int;
+                break 'check;
+            }
+        }
+    }
+
+    sg_seek_cache_free(&mut cache);
+    // SAFETY: frees the test table allocated above.
+    unsafe { bindings::sg_free_table(&mut sgt) };
+    ret
+}
+
+// ---------------------------------------------------------------------------
+// GEM_USERPTR pinning, headroom reserve policy, and subpage fragments
+// ---------------------------------------------------------------------------
+
+const SZ_1M: u64 = 1u64 << 20;
+const SZ_16M: u64 = 16 * SZ_1M;
+#[cfg(CONFIG_KUNIT = "y")]
+const SZ_32M: u64 = 32 * SZ_1M;
+#[cfg(CONFIG_KUNIT = "y")]
+const SZ_64M: u64 = 64 * SZ_1M;
+#[cfg(CONFIG_KUNIT = "y")]
+const SZ_128M: u64 = 128 * SZ_1M;
+#[cfg(CONFIG_KUNIT = "y")]
+const SZ_512M: u64 = 512 * SZ_1M;
+const SZ_1G: u64 = 1u64 << 30;
+const SZ_2G: u64 = 2 * SZ_1G;
+
+const USERPTR_RESERVE_MAX: u64 = SZ_2G;
+const USERPTR_HEADROOM_MIN_BYTES: u64 = SZ_16M;
+const USERPTR_PIN_CHUNK: usize = 4096;
+
+#[inline]
+const fn userptr_reserve_bytes(total_ram: u64) -> u64 {
+    let eighth = total_ram / 8;
+    if eighth < USERPTR_RESERVE_MAX {
+        eighth
+    } else {
+        USERPTR_RESERVE_MAX
+    }
+}
+
+#[inline]
+const fn userptr_headroom_enforced(size: u64) -> bool {
+    size >= USERPTR_HEADROOM_MIN_BYTES
+}
+
+#[inline]
+const fn userptr_precheck_refused(size: u64, file_bytes: u64, avail: u64, reserve: u64) -> bool {
+    if !userptr_headroom_enforced(size) || file_bytes < USERPTR_HEADROOM_MIN_BYTES {
+        return false;
+    }
+    avail < reserve || file_bytes > avail - reserve
+}
+
+#[inline]
+const fn userptr_chunk_exceeded_reserve(
+    avail_before: u64,
+    avail_after: u64,
+    chunk_bytes: u64,
+    file_pages: usize,
+    reserve: u64,
+) -> bool {
+    if avail_after >= reserve {
+        return false;
+    }
+    if file_pages != 0 {
+        return true;
+    }
+    let half = if chunk_bytes / 2 > 1 {
+        chunk_bytes / 2
+    } else {
+        1
+    };
+    avail_before > avail_after && (avail_before - avail_after) >= half
+}
+
+#[inline]
+fn userptr_mem_available() -> u64 {
+    // SAFETY: `si_mem_available()` already excludes pinned file pages accounted below.
+    (unsafe { bindings::si_mem_available() } as u64) << bindings::PAGE_SHIFT
+}
+
+#[inline]
+fn fatal_signal_pending(tsk: *mut bindings::task_struct) -> bool {
+    // SAFETY: `tsk` is `current`; checks `signal_pending(tsk)` and `SIGKILL` in `pending.signal`.
+    unsafe {
+        if bindings::signal_pending(tsk) == 0 {
+            return false;
+        }
+        let sig_idx = (bindings::SIGKILL - 1) as usize;
+        let bits_per_word = usize::BITS as usize;
+        ((*tsk).pending.signal.sig[sig_idx / bits_per_word] & (1usize << (sig_idx % bits_per_word)))
+            != 0
+    }
+}
+
+fn userptr_range_file_bytes(mm: *mut bindings::mm_struct, addr: usize, size: usize) -> Result<u64> {
+    let Some(end) = addr.checked_add(size) else {
+        return Ok(0);
+    };
+    if size == 0 {
+        return Ok(0);
+    }
+    // SAFETY: acquires `mm->mmap_lock` for reading (killable).
+    if unsafe { bindings::down_read_killable(&raw mut (*mm).__bindgen_anon_1.mmap_lock) } != 0 {
+        return Err(EINTR);
+    }
+
+    let vm_locked: bindings::vm_flags_t = (1usize << bindings::VMA_LOCKED_BIT) as bindings::vm_flags_t;
+    let mut cur = addr;
+    let mut total = 0u64;
+
+    while cur < end {
+        // SAFETY: `mm->mmap_lock` is held for reading.
+        let vma = unsafe { bindings::find_vma(mm, cur) };
+        if vma.is_null() {
+            break;
+        }
+        // SAFETY: `mm->mmap_lock` is held for reading and `vma` is non-null.
+        let (vma_start, vma_end, vm_flags, vm_file) = unsafe {
+            (
+                (*vma).__bindgen_anon_1.__bindgen_anon_1.vm_start,
+                (*vma).__bindgen_anon_1.__bindgen_anon_1.vm_end,
+                (*vma).__bindgen_anon_2.vm_flags,
+                (*vma).vm_file,
+            )
+        };
+        if vma_start >= end {
+            break;
+        }
+        let seg_start = cur.max(vma_start);
+        let seg_end = end.min(vma_end);
+        if !vm_file.is_null() && (vm_flags & vm_locked) == 0 {
+            #[cfg(CONFIG_SHMEM)]
+            // SAFETY: `vm_file` is non-null while `mmap_lock` is held.
+            let is_shmem = unsafe { shmem_mapping((*vm_file).f_mapping) };
+            #[cfg(not(CONFIG_SHMEM))]
+            let is_shmem = false;
+            if !is_shmem {
+                total += (seg_end - seg_start) as u64;
+            }
+        }
+        cur = seg_end;
+    }
+
+    // SAFETY: releases the read lock acquired via `down_read_killable` above.
+    unsafe { bindings::up_read(&raw mut (*mm).__bindgen_anon_1.mmap_lock) };
+    Ok(total)
+}
+
+fn userptr_count_file_lru(pages: &[*mut bindings::page]) -> usize {
+    let mut file_pages = 0usize;
+    for &page in pages {
+        // SAFETY: `page` is a valid pinned page returned by GUP.
+        if unsafe { aurora_page_is_file_lru(page) } {
+            file_pages += 1;
+        }
+    }
+    file_pages
+}
+
+#[cfg(CONFIG_MM_SUBPAGE)]
+#[repr(C)]
+struct UserPageFragment {
+    folio: *mut bindings::folio,
+    subpage: *mut c_void,
+    offset: c_ulong,
+    length: c_uint,
+    pinned: bool,
+}
+
+#[cfg(CONFIG_MM_SUBPAGE)]
+struct UserFragments {
+    count: usize,
+    max_records: usize,
+    granule: usize,
+    per_page: usize,
+    records: KVVec<UserPageFragment>,
+}
+
+#[cfg(CONFIG_MM_SUBPAGE)]
+fn whole_native_page(rec: &[UserPageFragment], granule: usize) -> *mut bindings::page {
+    let first = &rec[0];
+    if (first.offset & (bindings::PAGE_SIZE - 1)) != 0 {
+        return core::ptr::null_mut();
+    }
+    for (i, r) in rec.iter().enumerate() {
+        if r.folio != first.folio
+            || (r.length as usize) != granule
+            || r.offset != first.offset + i * granule
+        {
+            return core::ptr::null_mut();
+        }
+    }
+    // `folio_page(folio, n)` is `&folio->page + n`.
+    // SAFETY: `first.folio` is a valid pinned folio and `first.offset >> PAGE_SHIFT` is in bounds.
+    unsafe {
+        first
+            .folio
+            .cast::<bindings::page>()
+            .add(first.offset >> bindings::PAGE_SHIFT)
+    }
+}
+
+#[cfg(CONFIG_MM_SUBPAGE)]
+fn userptr_alloc_fragments(
+    mm: *mut bindings::mm_struct,
+    nr_pages: usize,
+) -> Result<*mut c_void> {
+    // SAFETY: `mm` is the current task's live `mm_struct`.
+    let granule = unsafe { aurora_mm_page_size(mm) };
+    if granule >= bindings::PAGE_SIZE {
+        return Ok(core::ptr::null_mut());
+    }
+    let per_page = bindings::PAGE_SIZE / granule;
+    if nr_pages > (usize::MAX >> bindings::PAGE_SHIFT) / per_page {
+        return Err(ENOMEM);
+    }
+    let max_records = nr_pages * per_page;
+    let mut records = KVVec::with_capacity(max_records, GFP_KERNEL_ACCOUNT)?;
+    for _ in 0..max_records {
+        records.push_within_capacity(UserPageFragment {
+            folio: core::ptr::null_mut(),
+            subpage: core::ptr::null_mut(),
+            offset: 0,
+            length: 0,
+            pinned: false,
+        }).map_err(|_| ENOMEM)?;
+    }
+    let frags = KBox::new(
+        UserFragments {
+            count: 0,
+            max_records,
+            granule,
+            per_page,
+            records,
+        },
+        GFP_KERNEL_ACCOUNT,
+    )?;
+    Ok(KBox::into_raw(frags).cast::<c_void>())
+}
+
+#[cfg(not(CONFIG_MM_SUBPAGE))]
+fn userptr_alloc_fragments(
+    _mm: *mut bindings::mm_struct,
+    _nr_pages: usize,
+) -> Result<*mut c_void> {
+    Ok(core::ptr::null_mut())
+}
+
+#[cfg(CONFIG_MM_SUBPAGE)]
+fn pin_user_fragments_chunk(
+    mm: *mut bindings::mm_struct,
+    start: usize,
+    chunk_pages: usize,
+    gup_flags: c_uint,
+    pages: &mut [*mut bindings::page],
+    frags_opaque: *mut c_void,
+) -> isize {
+    // SAFETY: `frags_opaque` was created by `userptr_alloc_fragments`.
+    let frags = unsafe { &mut *frags_opaque.cast::<UserFragments>() };
+    let start_rec = frags.count;
+    let length = chunk_pages << bindings::PAGE_SHIFT;
+    let mut done = 0usize;
+
+    while done < length {
+        // SAFETY: `get_current()` returns the current running task.
+        if fatal_signal_pending(unsafe { bindings::get_current() }) {
+            return -(bindings::EINTR as isize);
+        }
+        if frags.count >= frags.max_records {
+            return -(bindings::EFAULT as isize);
+        }
+        // SAFETY: `mm` is live and `records[frags.count..max_records]` is writable.
+        let n = unsafe {
+            pin_user_fragments_remote(
+                mm,
+                start + done,
+                length - done,
+                gup_flags,
+                frags.records.as_mut_ptr().add(frags.count),
+                frags.max_records - frags.count,
+            )
+        };
+        if n <= 0 {
+            return if n != 0 { n } else { -(bindings::EFAULT as isize) };
+        }
+        let n = n as usize;
+        for r in &frags.records[frags.count..frags.count + n] {
+            done += r.length as usize;
+        }
+        frags.count += n;
+    }
+
+    if frags.count - start_rec != chunk_pages * frags.per_page {
+        return -(bindings::EFAULT as isize);
+    }
+
+    for (i, slot) in pages.iter_mut().enumerate().take(chunk_pages) {
+        let base = start_rec + i * frags.per_page;
+        let p = whole_native_page(&frags.records[base..base + frags.per_page], frags.granule);
+        if p.is_null() {
+            return -(bindings::EFAULT as isize);
+        }
+        *slot = p;
+    }
+    chunk_pages as isize
+}
+
+#[cfg(not(CONFIG_MM_SUBPAGE))]
+fn pin_user_fragments_chunk(
+    _mm: *mut bindings::mm_struct,
+    _start: usize,
+    _chunk_pages: usize,
+    _gup_flags: c_uint,
+    _pages: &mut [*mut bindings::page],
+    _frags_opaque: *mut c_void,
+) -> isize {
+    -(bindings::EOPNOTSUPP as isize)
+}
+
+fn release_pinned_pages(
+    pages: *mut *mut bindings::page,
+    nr_pages: usize,
+    frags: *mut c_void,
+    dirty: bool,
+    dirty_lock: bool,
+) {
+    #[cfg(CONFIG_MM_SUBPAGE)]
+    if !frags.is_null() {
+        // SAFETY: `frags` was allocated by `userptr_alloc_fragments` via `KBox::into_raw`.
+        let mut sub = unsafe { KBox::from_raw(frags.cast::<UserFragments>()) };
+        if sub.count != 0 {
+            // SAFETY: releases `sub.count` pinned fragments.
+            unsafe { release_user_fragments(sub.records.as_mut_ptr(), sub.count, dirty) };
+        }
+        drop(sub);
+        return;
+    }
+    #[cfg(not(CONFIG_MM_SUBPAGE))]
+    let _ = frags;
+
+    if nr_pages != 0 {
+        if dirty_lock {
+            // SAFETY: `pages` holds `nr_pages` long-term pinned pages.
+            unsafe { bindings::unpin_user_pages_dirty_lock(pages, nr_pages, dirty) };
+        } else {
+            // SAFETY: `pages` holds `nr_pages` long-term pinned pages.
+            unsafe { bindings::unpin_user_pages(pages, nr_pages) };
+        }
+    }
+}
+
+/// Pins `size` bytes at `userptr` in the current process, long-term, and maps them for `dev`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn userptr_pin(
+    dev: *mut bindings::device,
+    userptr: u64,
+    size: u64,
+    readonly: bool,
+    pages_out: &mut *mut *mut bindings::page,
+    nr_pages_out: &mut core::ffi::c_ulong,
+    file_pages_out: &mut core::ffi::c_ulong,
+    sgt_out: &mut *mut bindings::sg_table,
+    mm_out: &mut *mut bindings::mm_struct,
+    frags_out: &mut *mut c_void,
+) -> Result {
+    let page_mask = (bindings::PAGE_SIZE as u64) - 1;
+    let nr_pages_u64 = size >> bindings::PAGE_SHIFT;
+    if nr_pages_u64 == 0
+        || dev.is_null()
+        || (size & page_mask) != 0
+        || (userptr & page_mask) != 0
+        || nr_pages_u64 > c_int::MAX as u64
+    {
+        return Err(EINVAL);
+    }
+    let nr_pages = nr_pages_u64 as usize;
+    let gup_flags: c_uint = bindings::FOLL_LONGTERM
+        | if readonly {
+            0
+        } else {
+            bindings::FOLL_WRITE
+        };
+    let enforce = userptr_headroom_enforced(size);
+    // SAFETY: `get_current()` returns the current running task.
+    let cur = unsafe { bindings::get_current() };
+    // SAFETY: reads `current->mm`.
+    let mm = unsafe { (*cur).mm };
+    if mm.is_null() {
+        return Err(EFAULT);
+    }
+
+    let mut reserve = 0u64;
+    if enforce {
+        // SAFETY: reads exported global `_totalram_pages` atomic counter.
+        let total_pages = unsafe {
+            AtomicIsize::from_ptr(&raw const bindings::_totalram_pages as *mut isize)
+                .load(Ordering::Relaxed)
+        } as u64;
+        reserve = userptr_reserve_bytes(total_pages << bindings::PAGE_SHIFT);
+        let file_bytes = userptr_range_file_bytes(mm, userptr as usize, size as usize)?;
+        if userptr_precheck_refused(size, file_bytes, userptr_mem_available(), reserve) {
+            return Err(ENOMEM);
+        }
+    }
+
+    let pages_bytes = nr_pages
+        .checked_mul(core::mem::size_of::<*mut bindings::page>())
+        .ok_or(ENOMEM)?;
+    // SAFETY: kvmalloc_array equivalent freed with `kvfree` on error or in `userptr_unpin`.
+    let pages = unsafe {
+        bindings::kvrealloc_node_align(
+            core::ptr::null(),
+            pages_bytes,
+            core::mem::align_of::<*mut bindings::page>(),
+            bindings::GFP_KERNEL,
+            bindings::NUMA_NO_NODE,
+        )
+    }
+    .cast::<*mut bindings::page>();
+    if pages.is_null() {
+        return Err(ENOMEM);
+    }
+
+    let frags = match userptr_alloc_fragments(mm, nr_pages) {
+        Ok(f) => f,
+        Err(e) => {
+            // SAFETY: frees `pages` allocated above.
+            unsafe { bindings::kvfree(pages.cast::<c_void>()) };
+            return Err(e);
+        }
+    };
+
+    let mut done = 0usize;
+    let mut file_pages = 0usize;
+    let mut err: Option<Error> = None;
+
+    while done < nr_pages {
+        let chunk = (nr_pages - done).min(USERPTR_PIN_CHUNK);
+        if fatal_signal_pending(cur) {
+            err = Some(EINTR);
+            break;
+        }
+        let avail_before = if enforce {
+            userptr_mem_available()
+        } else {
+            0
+        };
+        let pinned = if !frags.is_null() {
+            // SAFETY: `pages.add(done)` has room for `chunk` elements.
+            let slice = unsafe { core::slice::from_raw_parts_mut(pages.add(done), chunk) };
+            pin_user_fragments_chunk(
+                mm,
+                (userptr as usize) + (done << bindings::PAGE_SHIFT),
+                chunk,
+                gup_flags,
+                slice,
+                frags,
+            )
+        } else {
+            // SAFETY: pins up to `chunk` user pages into `pages.add(done)`.
+            unsafe {
+                bindings::pin_user_pages_fast(
+                    (userptr as usize) + (done << bindings::PAGE_SHIFT),
+                    chunk as c_int,
+                    gup_flags,
+                    pages.add(done),
+                ) as isize
+            }
+        };
+        if pinned <= 0 {
+            err = Some(if pinned != 0 {
+                Error::from_errno(pinned as c_int)
+            } else {
+                EFAULT
+            });
+            break;
+        }
+        let pinned = (pinned as usize).min(chunk);
+        // SAFETY: `pages[done..done + pinned]` were just pinned above.
+        let file = userptr_count_file_lru(unsafe {
+            core::slice::from_raw_parts(pages.add(done), pinned)
+        });
+        done += pinned;
+        if file != 0 {
+            // SAFETY: accounts `file` long-term pinned file-LRU pages.
+            unsafe { bindings::si_mem_account_pinned_file_pages(file as c_long) };
+            file_pages += file;
+        }
+        if enforce
+            && userptr_chunk_exceeded_reserve(
+                avail_before,
+                userptr_mem_available(),
+                (pinned as u64) << bindings::PAGE_SHIFT,
+                file,
+                reserve,
+            )
+        {
+            err = Some(ENOMEM);
+            break;
+        }
+    }
+
+    if let Some(e) = err {
+        release_pinned_pages(pages, done, frags, false, false);
+        if file_pages != 0 {
+            // SAFETY: reverses file-LRU accounting performed above.
+            unsafe { bindings::si_mem_account_pinned_file_pages(-(file_pages as c_long)) };
+        }
+        // SAFETY: frees `pages` allocated above.
+        unsafe { bindings::kvfree(pages.cast::<c_void>()) };
+        return Err(e);
+    }
+
+    // SAFETY: `sg_table` is valid when all-zero before `sg_alloc_table_from_pages_segment`.
+    let Ok(sgt_box) = KBox::new(
+        unsafe { core::mem::zeroed::<bindings::sg_table>() },
+        GFP_KERNEL,
+    ) else {
+        release_pinned_pages(pages, done, frags, false, false);
+        if file_pages != 0 {
+            // SAFETY: reverses file-LRU accounting performed above.
+            unsafe { bindings::si_mem_account_pinned_file_pages(-(file_pages as c_long)) };
+        }
+        // SAFETY: frees `pages` allocated above.
+        unsafe { bindings::kvfree(pages.cast::<c_void>()) };
+        return Err(ENOMEM);
+    };
+    let sgt = KBox::into_raw(sgt_box);
+
+    // SAFETY: builds an sg_table from the `nr_pages` pinned pages.
+    let ret = unsafe {
+        bindings::sg_alloc_table_from_pages_segment(
+            sgt,
+            pages,
+            nr_pages as c_uint,
+            0,
+            size as c_ulong,
+            c_uint::MAX,
+            bindings::GFP_KERNEL,
+        )
+    };
+    if ret != 0 {
+        // SAFETY: `sgt` came from `KBox::into_raw` above.
+        drop(unsafe { KBox::from_raw(sgt) });
+        release_pinned_pages(pages, done, frags, false, false);
+        if file_pages != 0 {
+            // SAFETY: reverses file-LRU accounting performed above.
+            unsafe { bindings::si_mem_account_pinned_file_pages(-(file_pages as c_long)) };
+        }
+        // SAFETY: frees `pages` allocated above.
+        unsafe { bindings::kvfree(pages.cast::<c_void>()) };
+        return Err(Error::from_errno(ret));
+    }
+
+    let dir = if readonly {
+        bindings::dma_data_direction::DMA_TO_DEVICE
+    } else {
+        bindings::dma_data_direction::DMA_BIDIRECTIONAL
+    };
+    // SAFETY: maps `sgt` for `dev` skipping redundant CPU cache sync.
+    let map_ret = unsafe {
+        bindings::dma_map_sgtable(dev, sgt, dir, bindings::DMA_ATTR_SKIP_CPU_SYNC as c_ulong)
+    };
+    if map_ret != 0 {
+        // SAFETY: frees the table allocated by `sg_alloc_table_from_pages_segment`.
+        unsafe { bindings::sg_free_table(sgt) };
+        // SAFETY: `sgt` came from `KBox::into_raw` above.
+        drop(unsafe { KBox::from_raw(sgt) });
+        release_pinned_pages(pages, done, frags, false, false);
+        if file_pages != 0 {
+            // SAFETY: reverses file-LRU accounting performed above.
+            unsafe { bindings::si_mem_account_pinned_file_pages(-(file_pages as c_long)) };
+        }
+        // SAFETY: frees `pages` allocated above.
+        unsafe { bindings::kvfree(pages.cast::<c_void>()) };
+        return Err(Error::from_errno(map_ret));
+    }
+
+    // SAFETY: takes an `mmgrab` reference dropped in `userptr_unpin`, and accounts `pinned_vm`.
+    unsafe {
+        bindings::mmgrab(mm);
+        AtomicI64::from_ptr(&raw mut (*mm).__bindgen_anon_1.pinned_vm.counter)
+            .fetch_add(nr_pages as i64, Ordering::Relaxed);
+    }
+
+    *pages_out = pages;
+    *nr_pages_out = nr_pages as core::ffi::c_ulong;
+    *file_pages_out = file_pages as core::ffi::c_ulong;
+    *sgt_out = sgt;
+    *mm_out = mm;
+    *frags_out = frags;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn userptr_unpin(
+    dev: *mut bindings::device,
+    pages: *mut *mut bindings::page,
+    nr_pages: core::ffi::c_ulong,
+    file_pages: core::ffi::c_ulong,
+    sgt: *mut bindings::sg_table,
+    readonly: bool,
+    mm: *mut bindings::mm_struct,
+    frags: *mut c_void,
+) {
+    let nr_pages = nr_pages as usize;
+    let file_pages = file_pages as usize;
+    if !sgt.is_null() {
+        if !dev.is_null() {
+            let dir = if readonly {
+                bindings::dma_data_direction::DMA_TO_DEVICE
+            } else {
+                bindings::dma_data_direction::DMA_BIDIRECTIONAL
+            };
+            // SAFETY: unmaps `sgt` mapped by `userptr_pin`.
+            unsafe {
+                bindings::dma_unmap_sgtable(
+                    dev,
+                    sgt,
+                    dir,
+                    bindings::DMA_ATTR_SKIP_CPU_SYNC as c_ulong,
+                )
+            };
+        }
+        // SAFETY: frees the scatterlist table allocated in `userptr_pin`.
+        unsafe { bindings::sg_free_table(sgt) };
+        // SAFETY: `sgt` was allocated via `KBox::into_raw` in `userptr_pin`.
+        drop(unsafe { KBox::from_raw(sgt) });
+    }
+    if !pages.is_null() {
+        release_pinned_pages(pages, nr_pages, frags, !readonly, true);
+        // SAFETY: `pages` was allocated via `kvrealloc_node_align` in `userptr_pin`.
+        unsafe { bindings::kvfree(pages.cast::<c_void>()) };
+    }
+    if file_pages != 0 {
+        // SAFETY: reverses file-LRU accounting performed in `userptr_pin`.
+        unsafe { bindings::si_mem_account_pinned_file_pages(-(file_pages as c_long)) };
+    }
+    if !mm.is_null() {
+        // SAFETY: reverses `pinned_vm` accounting and drops the `mmgrab` reference from `pin`.
+        unsafe {
+            AtomicI64::from_ptr(&raw mut (*mm).__bindgen_anon_1.pinned_vm.counter)
+                .fetch_sub(nr_pages as i64, Ordering::Relaxed);
+            bindings::mmdrop(mm);
+        }
+    }
+}
+
+/// Returns 0, or the number of the first userptr headroom case that fails.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn userptr_headroom_selftest() -> c_int {
+    let page_sz = bindings::PAGE_SIZE as u64;
+    let chunks: [(u64, u64, u64, usize, bool); 10] = [
+        // Above the reserve: always allowed.
+        (4 * SZ_1G, 3 * SZ_1G, SZ_64M, 1024, false),
+        (3 * SZ_1G, SZ_2G, SZ_64M, 1024, false),
+        // Resident anonymous memory below it, small drops: allowed.
+        (SZ_1G, SZ_1G, SZ_64M, 0, false),
+        (SZ_1G, 1100 * SZ_1M, SZ_64M, 0, false),
+        (1900 * SZ_1M, 1899 * SZ_1M, SZ_64M, 0, false),
+        (1900 * SZ_1M, 1900 * SZ_1M - SZ_32M + 1, SZ_64M, 0, false),
+        // Faulting or swapping in half the chunk or more: refused.
+        (1900 * SZ_1M, 1900 * SZ_1M - SZ_32M, SZ_64M, 0, true),
+        (2100 * SZ_1M, 2000 * SZ_1M, SZ_64M, 0, true),
+        (SZ_1G, 960 * SZ_1M, SZ_64M, 0, true),
+        // Pinning file-LRU pages below it: always refused.
+        (SZ_1G, SZ_1G, SZ_64M, 64, true),
+    ];
+    let prechecks: [(u64, u64, u64, bool); 8] = [
+        // Under 16 MiB, or under 16 MiB of file pages: no check.
+        (SZ_16M - page_sz, SZ_16M - page_sz, 0, false),
+        (SZ_1G, SZ_16M - page_sz, 0, false),
+        (SZ_1G, 0, SZ_1G, false),
+        // File pages must fit above the reserve.
+        (SZ_16M, SZ_16M, SZ_2G + SZ_16M, false),
+        (SZ_16M, SZ_16M, SZ_2G + SZ_16M - 1, true),
+        (10 * SZ_1G, 10 * SZ_1G, 12 * SZ_1G, false),
+        (10 * SZ_1G, 10 * SZ_1G, 11 * SZ_1G, true),
+        (SZ_1G, SZ_16M, SZ_1G, true),
+    ];
+
+    let reserve = userptr_reserve_bytes(16 * SZ_1G);
+    let mut n: c_int = 1;
+    if userptr_reserve_bytes(SZ_512M) != SZ_64M {
+        return n;
+    }
+    n += 1;
+    if userptr_reserve_bytes(SZ_1G) != SZ_128M {
+        return n;
+    }
+    n += 1;
+    if reserve != SZ_2G {
+        return n;
+    }
+    n += 1;
+    if userptr_reserve_bytes(128 * SZ_1G) != SZ_2G {
+        return n;
+    }
+    n += 1;
+    if userptr_headroom_enforced(SZ_16M - 1) || !userptr_headroom_enforced(SZ_16M) {
+        return n;
+    }
+    for (before, after, chunk, file, exceeded) in chunks {
+        n += 1;
+        if userptr_chunk_exceeded_reserve(before, after, chunk, file, reserve) != exceeded {
+            return n;
+        }
+    }
+    for (size, file, avail, refused) in prechecks {
+        n += 1;
+        if userptr_precheck_refused(size, file, avail, reserve) != refused {
+            return n;
+        }
+    }
+    0
 }

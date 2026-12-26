@@ -6,12 +6,15 @@ mod mem;
 
 pub(crate) use mem::{
     available_bytes, clean_range, clean_range_nodsb, dma_alloc, dma_free, dsb_ld, dsb_st, dsb_sy,
-    flush_inval_range, gem_set_ro_mmap, gem_vmap, gem_vunmap, huge_mnt_create, mem_unmap,
-    memremap, sys_ram_bytes, tlbi_aside1os, tlbi_pages_nodsb, tlbi_rvae1os_range_nodsb,
+    flush_inval_range, fw_free, gem_set_ro_mmap, gem_vmap, gem_vunmap, huge_mnt_create, mem_unmap,
+    memremap, pt_alloc, sys_ram_bytes, tlbi_aside1os, tlbi_pages_nodsb, tlbi_rvae1os_range_nodsb,
     tlbi_vmalle1os, uat_cont_enabled, uat_stat_add, vma_allow, vma_revoke,
 };
 #[cfg(CONFIG_KUNIT = "y")]
-pub(crate) use mem::{memcg_active, uat_stat_get};
+pub(crate) use mem::{
+    mem_live, memcg_active, sg_cursor_selftest, sg_seek_index_selftest, uat_stat_get,
+    userptr_headroom_selftest,
+};
 
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use kernel::bindings;
@@ -144,20 +147,6 @@ extern "C" {
     fn aurora_shim_of_mem_region_count(dev: *mut bindings::device) -> c_int;
     fn aurora_shim_of_mem_region_at(
         dev: *mut bindings::device, idx: c_int, phys_out: *mut u64, size_out: *mut u64,
-    ) -> c_int;
-    fn aurora_shim_pt_alloc(dev: *mut bindings::device, dma_out: *mut u64) -> *mut c_void;
-    fn aurora_shim_mem_new(
-        dev: *mut bindings::device, nr_pages: usize, flags: c_uint,
-    ) -> *mut FwMemHandle;
-    fn aurora_shim_mem_add_chunk(handle: *mut FwMemHandle, order: c_uint) -> c_int;
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_mem_chunk_gfp_bits(order: c_uint, account: bool) -> c_uint;
-    fn aurora_shim_mem_finish(
-        handle: *mut FwMemHandle, pages_out: *mut u64, max_pages: usize,
-        cpu_out: *mut *mut c_void,
-    ) -> c_int;
-    fn aurora_shim_mem_write(
-        handle: *mut FwMemHandle, off: usize, src: *const c_void, len: usize,
     ) -> c_int;
     fn aurora_shim_work_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
@@ -338,29 +327,6 @@ extern "C" {
     ) -> c_int;
     fn aurora_shim_cpu_capacity_bounds(max_non_top_out: *mut u32, top_out: *mut u32);
     fn aurora_shim_module_try_get() -> bool;
-    fn aurora_shim_userptr_pin(
-        dev: *mut bindings::device, userptr: u64, size: u64, readonly: bool,
-        pages_out: *mut *mut *mut bindings::page, nr_pages_out: *mut c_ulong,
-        file_pages_out: *mut c_ulong, sgt_out: *mut *mut bindings::sg_table,
-        mm_out: *mut *mut bindings::mm_struct, frags_out: *mut *mut c_void,
-    ) -> c_int;
-    fn aurora_shim_userptr_unpin(
-        dev: *mut bindings::device, pages: *mut *mut bindings::page, nr_pages: c_ulong,
-        file_pages: c_ulong, sgt: *mut bindings::sg_table, readonly: bool,
-        mm: *mut bindings::mm_struct, frags: *mut c_void,
-    );
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_userptr_headroom_selftest() -> c_int;
-    fn aurora_shim_sg_cursor_init_indexed(
-        c: *mut SgCursor, cache: *mut SgSeekCache, sgt: *mut bindings::sg_table,
-        backing_gen: u64, start: usize, count: usize,
-    ) -> c_int;
-    fn aurora_shim_sg_seek_cache_free(cache: *mut SgSeekCache);
-    fn aurora_shim_sg_cursor_fill(c: *mut SgCursor, out: *mut u64, n: usize);
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_sg_cursor_selftest() -> c_int;
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_sg_seek_index_selftest() -> c_int;
     fn aurora_shim_warn_render_target(
         dev: *mut bindings::device, err: c_int, width: u32, height: u32, layers: u32,
         samples: u32, utile_w: u32, utile_h: u32, tilemap: u64, record: u64, tpc: u64, need: u64,
@@ -394,7 +360,6 @@ shim_pass!(
         dev: *mut bindings::device, log: *const c_void, size: usize,
     );
     fn cond_resched_or_fatal => aurora_shim_cond_resched_or_fatal() -> bool;
-    #[cfg(CONFIG_KUNIT = "y")] fn mem_live => aurora_shim_mem_live() -> core::ffi::c_long;
     fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
     fn work_flush => aurora_shim_work_flush(work_ctx: *mut WorkCtx);
     fn work_enable => aurora_shim_work_enable(work_ctx: *mut WorkCtx);
@@ -484,7 +449,6 @@ shim_nonnull!(
     fn clpc_set_effort => aurora_shim_clpc_set_effort(
         ctx: *mut ClpcCtx, effort_ptr: *mut u8, demand_effort: bool,
     );
-    fn fw_free => aurora_shim_fw_free(handle: *mut FwMemHandle);
     fn rt_worker_destroy => aurora_shim_rt_worker_destroy(rt_worker: *mut RtWorkerCtx);
     fn work_disable => aurora_shim_work_disable(work_ctx: *mut WorkCtx);
     fn work_destroy => aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
@@ -668,18 +632,6 @@ impl Drop for IoRegion {
 }
 
 #[inline]
-pub(crate) fn pt_alloc(dev: *mut bindings::device) -> Option<(*mut u8, u64)> {
-    let mut dma = 0u64;
-    // SAFETY: `dev` is either valid or null (for KUnit fallback).
-    let p = unsafe { aurora_shim_pt_alloc(dev, &mut dma) };
-    if p.is_null() {
-        None
-    } else {
-        Some((p.cast::<u8>(), dma))
-    }
-}
-
-#[inline]
 pub(crate) fn cond_resched() {
     let _ = cond_resched_or_fatal();
 }
@@ -750,19 +702,16 @@ pub(crate) fn mem_alloc(
         MemMap::WriteBack => MEM_VMAP,
         MemMap::WriteCombined => MEM_VMAP | MEM_WC,
     } | if opts.account { MEM_ACCOUNT } else { 0 };
-    // SAFETY: a new object of `nr_pages` pages, freed below on failure.
-    let handle = unsafe { aurora_shim_mem_new(dev, nr_pages, flags) };
+    let handle = mem::mem_new(dev, nr_pages, flags);
     if handle.is_null() {
         return None;
     }
     let filled = fill_chunks(nr_pages, opts.max_order, |order| {
-        // SAFETY: `handle` is the live object above; it checks the chunk fits.
-        to_result(unsafe { aurora_shim_mem_add_chunk(handle, order) })
+        to_result(mem::mem_add_chunk(handle, order))
     });
     let mut cpu = core::ptr::null_mut();
     let finished = filled.and_then(|_| {
-        // SAFETY: `pages` holds `nr_pages` entries and `cpu` is a valid stack out-pointer.
-        to_result(unsafe { aurora_shim_mem_finish(handle, pages.as_mut_ptr(), nr_pages, &mut cpu) })
+        to_result(mem::mem_finish(handle, pages.as_mut_ptr(), nr_pages, &mut cpu))
     });
     if finished.is_err() {
         fw_free(handle);
@@ -846,15 +795,11 @@ impl PinnedPages {
     }
 
     pub(crate) fn write(&self, off: usize, src: &[u8]) -> Result {
-        // SAFETY: a live complete object; the C side checks the range.
-        to_result(unsafe {
-            aurora_shim_mem_write(self.handle, off, src.as_ptr().cast(), src.len())
-        })
+        to_result(mem::mem_write(self.handle, off, src.as_ptr().cast(), src.len()))
     }
 
     pub(crate) fn zero(&self, off: usize, len: usize) -> Result {
-        // SAFETY: as in `write`; a null source writes zeroes.
-        to_result(unsafe { aurora_shim_mem_write(self.handle, off, core::ptr::null(), len) })
+        to_result(mem::mem_write(self.handle, off, core::ptr::null(), len))
     }
 }
 
@@ -866,8 +811,7 @@ impl Drop for PinnedPages {
 
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn mem_chunk_gfp(order: u32, account: bool) -> [bool; 5] {
-    // SAFETY: a pure function of its arguments.
-    let bits = unsafe { aurora_shim_mem_chunk_gfp_bits(order, account) };
+    let bits = mem::mem_chunk_gfp_bits(order, account);
     [0, 1, 2, 3, 4].map(|i| bits & (1 << i) != 0)
 }
 
@@ -1944,21 +1888,18 @@ impl UserptrPin {
         let mut sgt = core::ptr::null_mut();
         let mut mm = core::ptr::null_mut();
         let mut frags = core::ptr::null_mut();
-        // SAFETY: `dev` is valid and output pointers are valid locals.
-        to_result(unsafe {
-            aurora_shim_userptr_pin(
-                dev,
-                userptr,
-                size,
-                readonly,
-                &mut pages,
-                &mut nr_pages,
-                &mut file_pages,
-                &mut sgt,
-                &mut mm,
-                &mut frags,
-            )
-        })?;
+        mem::userptr_pin(
+            dev,
+            userptr,
+            size,
+            readonly,
+            &mut pages,
+            &mut nr_pages,
+            &mut file_pages,
+            &mut sgt,
+            &mut mm,
+            &mut frags,
+        )?;
         let this = Self {
             dev,
             pages,
@@ -1989,19 +1930,16 @@ impl Drop for UserptrPin {
         // Uncharged before the unpin drops the `mmgrab()` reference: `__mmdrop()` reports a
         // counter left non-zero.
         self.charge_rss(false);
-        // SAFETY: fields were populated by `aurora_shim_userptr_pin`.
-        unsafe {
-            aurora_shim_userptr_unpin(
-                self.dev,
-                self.pages,
-                self.nr_pages,
-                self.file_pages,
-                self.sgt,
-                self.readonly,
-                self.mm,
-                self.frags,
-            );
-        }
+        mem::userptr_unpin(
+            self.dev,
+            self.pages,
+            self.nr_pages,
+            self.file_pages,
+            self.sgt,
+            self.readonly,
+            self.mm,
+            self.frags,
+        );
     }
 }
 
@@ -2061,44 +1999,26 @@ impl SgSeekCache {
             left: 0,
             off: 0,
         };
-        // SAFETY: `self` is exclusively locked, `sgt` is valid for this lease, and `c` is writable.
-        to_result(unsafe {
-            aurora_shim_sg_cursor_init_indexed(&mut c, self, sgt, backing_gen, start, count)
-        })?;
+        to_result(mem::sg_cursor_init_indexed(
+            &mut c,
+            self,
+            sgt,
+            backing_gen,
+            start,
+            count,
+        ))?;
         Ok(c)
     }
 }
 
 impl Drop for SgSeekCache {
     fn drop(&mut self) {
-        // SAFETY: `self` is being dropped exclusively; frees any kvcalloc'd seek arrays.
-        unsafe { aurora_shim_sg_seek_cache_free(self) };
+        mem::sg_seek_cache_free(self);
     }
 }
 
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn sg_cursor_selftest() -> i32 {
-    // SAFETY: No arguments; the C side builds and frees its own table.
-    unsafe { aurora_shim_sg_cursor_selftest() }
-}
-
-/// KUnit: lazy O(log n) SG seek index equivalence and bounds check (shim.c).
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn sg_seek_index_selftest() -> i32 {
-    // SAFETY: No arguments; the C side builds, tests, and frees its own table and cache.
-    unsafe { aurora_shim_sg_seek_index_selftest() }
-}
-
-/// Runs the `GEM_USERPTR` headroom policy cases: 0, or the number of the first that fails.
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn userptr_headroom_selftest() -> i32 {
-    // SAFETY: No arguments; the C side only evaluates pure functions on constants.
-    unsafe { aurora_shim_userptr_headroom_selftest() }
-}
-
 pub(crate) fn sg_fill(c: &mut SgCursor, out: &mut [u64]) {
-    // SAFETY: `c` came from `sg_cursor` over a table still mapped, and its caller asks for no
-    unsafe { aurora_shim_sg_cursor_fill(c, out.as_mut_ptr(), out.len()) };
+    mem::sg_cursor_fill(c, out);
 }
 
 #[derive(Copy, Clone, Debug)]
