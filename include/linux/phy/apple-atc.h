@@ -200,6 +200,14 @@ enum apple_t6050_usb_sleep {
 };
 int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep step);
 
+/*
+ * From the display, for the DP phy of a T6040 Type-C port that it has just powered on: it powers
+ * it off again in its system suspend, whatever the display then does. The port's USB host can
+ * stay through a deep sleep beside such a link. Until the phy's power-off; for any other phy
+ * nothing happens. Reached by symbol_get().
+ */
+void apple_t6040_atcphy_dp_leaves(struct phy *dp_phy);
+
 #if IS_REACHABLE(CONFIG_PHY_APPLE_T6040_USB2)
 /*
  * The T6040 Type-C PHY's side of the same sleep, for a Type-C port in host mode with nothing
@@ -225,9 +233,9 @@ int apple_t6040_atcphy_sleep_enter(struct phy *usb2_phy);
 
 /*
  * After the sleep, with the controller's power domain on again and before anything touches
- * its core. 0: the PHY was never taken down (the sleep was abandoned first), and all is as
- * it was. APPLE_ATCPHY_SLEEP_RESET: the controller is out of reset again, which the first
- * call after the sleep sees to. -ENODEV: the reset didn't release, so the core must not
+ * its core. 0: the PHY was never taken down (the sleep was abandoned or refused first), and
+ * all is as it was. APPLE_ATCPHY_SLEEP_RESET: the controller is out of reset again, which the
+ * first call after the sleep sees to. -ENODEV: the reset didn't release, so the core must not
  * be touched. Any other error: the controller is out of reset, but USB2 didn't come back.
  */
 int apple_t6040_atcphy_sleep_result(struct phy *usb2_phy);
@@ -237,7 +245,8 @@ int apple_t6040_atcphy_sleep_result(struct phy *usb2_phy);
  * routed: USB2 on, and USB3 up if it ran before the sleep. May sleep for the coprocessor's
  * boot. USB3 that doesn't come up leaves the port at USB2, as at a start of the host, and
  * is not an error. An error is USB2's, and leaves the controller out of reset for a restart
- * of the host.
+ * of the host. Success consumes the reset result, so a refused second suspend
+ * before finish reports no reset.
  */
 int apple_t6040_atcphy_sleep_power_up(struct phy *usb2_phy);
 

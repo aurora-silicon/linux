@@ -4,6 +4,7 @@
  * which ports it takes through a sleep with the host kept.
  */
 
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 static void t6040_recovery_missed_ack_test(struct kunit *test)
@@ -242,6 +243,237 @@ static void t6040_sleep_other_modes_test(struct kunit *test)
 }
 
 /*
+ * A DisplayPort link on pin assignment D's pair that goes down with the
+ * display's suspend: the prepare keeps the host for it, the PHY itself goes
+ * down only without the link. A link on all four lanes stops the host.
+ */
+static void t6040_sleep_dp_leaves_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+
+	tphy->dp_alt = true;
+	tphy->dp_two_lanes = true;
+	tphy->usb3_up = true;
+	tphy->pipe_switched = true;
+	tphy->dp_up = true;
+	tphy->dp_mode_two_lanes = true;
+	/* Not announced: one that the display keeps stops the host */
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, true));
+	tphy->dp_leaves = true;
+	KUNIT_EXPECT_TRUE(test, __t6040_can_sleep_in_place(tphy, true));
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, false));
+	/* As the DP phy's power-off leaves it */
+	tphy->dp_up = false;
+	tphy->dp_mode_two_lanes = false;
+	KUNIT_EXPECT_TRUE(test, __t6040_can_sleep_in_place(tphy, false));
+
+	/* Nothing else of the port may be amiss */
+	tphy->dp_up = true;
+	tphy->dp_mode_two_lanes = true;
+	tphy->sleep_no_keep = true;
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, true));
+	tphy->sleep_no_keep = false;
+	/* The mux moved on from D while its link is still up */
+	tphy->dp_two_lanes = false;
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, true));
+
+	tphy->dp_mode_two_lanes = false;
+	tphy->usb3_up = false;
+	tphy->pipe_switched = false;
+	tphy->usb3_lent = true;
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, true));
+	/* The fixed DisplayPort PHY */
+	tphy->usb3_lent = false;
+	tphy->dp_alt = false;
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, true));
+}
+
+#ifdef CONFIG_PM_SLEEP
+struct t6040_sleep_test_port {
+	struct t6040_usb2_phy *tphy;
+	struct phy *usb2, *dp;
+};
+
+/* A port with registers in memory, which read back what was written to them. */
+static void t6040_sleep_test_port(struct kunit *test, struct t6040_sleep_test_port *port)
+{
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+	void *regs = kunit_kzalloc(test, 3 * SZ_1K, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	tphy->dev = kunit_device_register(test, "t6040-sleep-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tphy->dev);
+	dev_set_drvdata(tphy->dev, tphy);
+	mutex_init(&tphy->lock);
+	init_waitqueue_head(&tphy->sleep_wq);
+	tphy->usb2 = (void __iomem *)regs;
+	tphy->evt = (void __iomem *)(regs + SZ_1K);
+	tphy->pipehandler = (void __iomem *)(regs + 2 * SZ_1K);
+	tphy->dp_rate = -1;
+	scoped_guard(mutex, &tphy->lock) {
+		KUNIT_ASSERT_EQ(test, t6040_dwc3_reset_release_locked(tphy), 0);
+		KUNIT_ASSERT_EQ(test, t6040_usb2_on_locked(tphy), 0);
+	}
+
+	port->tphy = tphy;
+	port->usb2 = kunit_kzalloc(test, sizeof(*port->usb2), GFP_KERNEL);
+	port->dp = kunit_kzalloc(test, sizeof(*port->dp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, port->usb2);
+	KUNIT_ASSERT_NOT_NULL(test, port->dp);
+	port->usb2->ops = &t6040_usb2_phy_ops;
+	port->dp->ops = &t6040_dp_phy_ops;
+	phy_set_drvdata(port->usb2, tphy);
+	phy_set_drvdata(port->dp, tphy);
+}
+
+/* A monitor's link on pin assignment D's pair, as the DP phy's power-on leaves it. */
+static void t6040_sleep_test_dp_on(struct t6040_usb2_phy *tphy)
+{
+	tphy->usb3_on = true;
+	tphy->dp_alt = true;
+	tphy->dp_two_lanes = true;
+	tphy->dp_mode_two_lanes = true;
+	tphy->dp_up = true;
+}
+
+/* Whether USB2 runs and the controller is out of reset, by their registers. */
+static bool t6040_sleep_test_runs(struct t6040_usb2_phy *tphy)
+{
+	return !t6040_usb2_ctl_off(readl(tphy->usb2 + T6040_USB2_CTL)) &&
+	       (readl(tphy->pipehandler + T6040_PIPEHANDLER_AON_GEN) &
+		T6040_PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+}
+
+/*
+ * dwc3-apple turns the deep sleep into a light one for a disk in use if
+ * apple_t6040_atcphy_can_sleep_in_place() says no, before it asks the prepare.
+ * If the two differ, a disk beside a monitor never gets the deep sleep that
+ * the prepare would take it through, or is cut off in one it wouldn't.
+ */
+static void t6040_sleep_veto_agrees_test(struct kunit *test)
+{
+	struct t6040_sleep_test_port port;
+	struct t6040_usb2_phy *tphy;
+	unsigned int i, kept = 0;
+
+	t6040_sleep_test_port(test, &port);
+	tphy = port.tphy;
+	for (i = 0; i < 32; i++) {
+		bool can;
+		int ret;
+
+		tphy->dp_up = i & 1;
+		tphy->dp_leaves = i & 2;
+		tphy->dp_mode_two_lanes = i & 4;
+		tphy->dp_two_lanes = i & 4;
+		tphy->dp_alt = i & 8;
+		tphy->sleep_no_keep = i & 16;
+		can = apple_t6040_atcphy_can_sleep_in_place(port.usb2);
+		KUNIT_EXPECT_FALSE(test, tphy->sleep_armed);
+		ret = apple_t6040_atcphy_sleep_prepare(port.usb2);
+		KUNIT_EXPECT_EQ_MSG(test, can, !ret,
+				    "DP up %d leaves %d two lanes %d alt %d, no keep %d",
+				    tphy->dp_up, tphy->dp_leaves, tphy->dp_two_lanes,
+				    tphy->dp_alt, tphy->sleep_no_keep);
+		kept += can;
+		apple_t6040_atcphy_sleep_finish(port.usb2, true);
+	}
+	/* No link: all but four lanes. With one: only a pair's that leaves. */
+	KUNIT_EXPECT_EQ(test, kept, 6 + 2);
+
+	/* The hub with a monitor and a disk. */
+	t6040_sleep_test_dp_on(tphy);
+	tphy->sleep_no_keep = false;
+	tphy->dp_leaves = false;
+	KUNIT_EXPECT_FALSE(test, apple_t6040_atcphy_can_sleep_in_place(port.usb2));
+	apple_t6040_atcphy_dp_leaves(port.dp);
+	KUNIT_EXPECT_TRUE(test, apple_t6040_atcphy_can_sleep_in_place(port.usb2));
+}
+
+/*
+ * The controller suspends while the monitor's link is still up: nothing is taken
+ * down under the link, and the PHY's own suspend does it once the link is gone.
+ * The wake brings the host back.
+ */
+static void t6040_sleep_after_dp_test(struct kunit *test)
+{
+	struct t6040_sleep_test_port port;
+	struct t6040_usb2_phy *tphy;
+
+	t6040_sleep_test_port(test, &port);
+	tphy = port.tphy;
+	t6040_sleep_test_dp_on(tphy);
+	apple_t6040_atcphy_dp_leaves(port.dp);
+
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_prepare(port.usb2), 0);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(port.usb2), 0);
+	KUNIT_EXPECT_TRUE(test, t6040_sleep_test_runs(tphy));
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+
+	KUNIT_ASSERT_EQ(test, t6040_dp_power_off(port.dp), 0);
+	KUNIT_EXPECT_EQ(test, t6040_usb2_suspend(tphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, t6040_sleep_test_runs(tphy));
+	KUNIT_EXPECT_TRUE(test, tphy->sleep_down);
+
+	KUNIT_EXPECT_EQ(test, t6040_usb2_resume(tphy->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(port.usb2),
+			APPLE_ATCPHY_SLEEP_RESET);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_power_up(port.usb2), 0);
+	/* A second pass aborted before enter must not report the first reset. */
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(port.usb2), 0);
+	KUNIT_EXPECT_TRUE(test, t6040_sleep_test_runs(tphy));
+	apple_t6040_atcphy_sleep_finish(port.usb2, true);
+
+	/* The other order, and the link that left says nothing about the next one. */
+	KUNIT_EXPECT_FALSE(test, tphy->dp_leaves);
+	t6040_sleep_test_dp_on(tphy);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_prepare(port.usb2), -EBUSY);
+	apple_t6040_atcphy_dp_leaves(port.dp);
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_prepare(port.usb2), 0);
+	KUNIT_ASSERT_EQ(test, t6040_dp_power_off(port.dp), 0);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(port.usb2), 0);
+	KUNIT_EXPECT_FALSE(test, t6040_sleep_test_runs(tphy));
+	KUNIT_EXPECT_EQ(test, t6040_usb2_suspend(tphy->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(port.usb2),
+			APPLE_ATCPHY_SLEEP_RESET);
+}
+
+/*
+ * A link that is up although it shouldn't be refuses the sleep with nothing
+ * taken down, and the result says so: 0, or dwc3-apple doesn't resume xHCI and
+ * the devices of a host that was never touched are gone.
+ */
+static void t6040_sleep_refused_test(struct kunit *test)
+{
+	struct t6040_sleep_test_port port;
+	struct t6040_usb2_phy *tphy;
+
+	t6040_sleep_test_port(test, &port);
+	tphy = port.tphy;
+	/* It came up after the prepare, and stays through a sleep. */
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_prepare(port.usb2), 0);
+	t6040_sleep_test_dp_on(tphy);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(port.usb2), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(port.usb2), 0);
+	KUNIT_EXPECT_TRUE(test, t6040_sleep_test_runs(tphy));
+	apple_t6040_atcphy_sleep_finish(port.usb2, true);
+
+	/* It was to leave, and its display processor has crashed. */
+	apple_t6040_atcphy_dp_leaves(port.dp);
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_prepare(port.usb2), 0);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(port.usb2), 0);
+	KUNIT_EXPECT_EQ(test, t6040_usb2_suspend(tphy->dev), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(port.usb2), 0);
+	KUNIT_EXPECT_TRUE(test, t6040_sleep_test_runs(tphy));
+	apple_t6040_atcphy_sleep_finish(port.usb2, true);
+	/* Only that one sleep: the host stops for the next. */
+	KUNIT_EXPECT_FALSE(test, apple_t6040_atcphy_can_sleep_in_place(port.usb2));
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_prepare(port.usb2), -EBUSY);
+	KUNIT_EXPECT_EQ(test, t6040_usb2_suspend(tphy->dev), 0);
+}
+#endif
+
+/*
  * CIO taken down for a system sleep: the controller stays in reset (-ENOLINK)
  * until the Type-C controller has set the mux again, whatever that set is.
  */
@@ -453,6 +685,12 @@ static struct kunit_case t6040_sleep_test_cases[] = {
 	KUNIT_CASE(t6040_sleep_usb_test),
 	KUNIT_CASE(t6040_sleep_no_host_test),
 	KUNIT_CASE(t6040_sleep_other_modes_test),
+	KUNIT_CASE(t6040_sleep_dp_leaves_test),
+#ifdef CONFIG_PM_SLEEP
+	KUNIT_CASE(t6040_sleep_veto_agrees_test),
+	KUNIT_CASE(t6040_sleep_after_dp_test),
+	KUNIT_CASE(t6040_sleep_refused_test),
+#endif
 	KUNIT_CASE(t6040_sleep_failed_test),
 	KUNIT_CASE(t6040_sleep_misses_test),
 	KUNIT_CASE(t6040_sleep_keep_failed_test),

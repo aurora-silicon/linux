@@ -301,6 +301,7 @@ struct dwc3_apple {
 	 */
 	bool sleep_tunnel;
 	bool sleep_tunnel_taken;
+	bool sleep_tunnel_pending;
 	int sleep_tunnel_result;
 	enum usb_role sleep_tunnel_role;
 	struct work_struct sleep_tunnel_work;
@@ -763,10 +764,16 @@ static int dwc3_apple_restart_resume(struct dwc3_apple *appledwc)
 		ret = appledwc->sleep_t6050 ? dwc3_apple_t6050_reinit(appledwc) :
 					      dwc3_apple_core_reinit(appledwc, true);
 		if (!ret) {
-			if (appledwc->sleep_t6050)
+			if (appledwc->sleep_t6050) {
 				WRITE_ONCE(appledwc->sleep_t6050_post_resume, true);
-			else
-				appledwc->sleep_reinit = true;
+			} else {
+				/*
+				 * A dark wake can suspend again without another prepare.
+				 * Check the marker at finish. A latched sleep_reinit would
+				 * hide a failed reset or a lost marker on the next pass.
+				 */
+				dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);
+			}
 			dev_dbg(appledwc->dev,
 				"host kept through the sleep: core and PHY set up again, xHCI starts over\n");
 			return 1;
@@ -1927,8 +1934,10 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 		appledwc->sleep_state = dwc3_apple_state_for_role(role);
 		return 0;
 	}
-	/* J714s: kept suspended for a router's sleep: applied once the sleep is over. */
-	if (appledwc->sleep_tunnel) {
+	/* Keep deferring requests until the worker takes the lock, even after PM finish. */
+	if (appledwc->sleep_tunnel || appledwc->sleep_tunnel_pending) {
+		/* Supersede any request deferred before the worker kept the tunnel. */
+		appledwc->sleep_role_pending = false;
 		appledwc->sleep_tunnel_role = role;
 		return 0;
 	}
@@ -2011,11 +2020,13 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	}
 }
 
-static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
+static enum usb_role dwc3_apple_role_locked(struct dwc3_apple *appledwc)
 {
-	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
+	lockdep_assert_held(&appledwc->lock);
 
-	guard(mutex)(&appledwc->lock);
+	if ((appledwc->sleep_tunnel || appledwc->sleep_tunnel_pending) &&
+	    !appledwc->sleep_role_pending)
+		return appledwc->sleep_tunnel_role;
 
 	switch (appledwc->sleep_role_pending ? appledwc->sleep_role :
 		appledwc->sleep_stopped ? appledwc->sleep_state : appledwc->state) {
@@ -2031,6 +2042,15 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 		dev_err(appledwc->dev, "Invalid internal state: %d\n", appledwc->state);
 		return USB_ROLE_NONE;
 	}
+}
+
+static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
+{
+	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
+
+	guard(mutex)(&appledwc->lock);
+
+	return dwc3_apple_role_locked(appledwc);
 }
 
 static int dwc3_apple_setup_role_switch(struct dwc3_apple *appledwc)
@@ -2143,12 +2163,21 @@ static bool dwc3_apple_tunnel_keep(struct dwc3_apple *appledwc)
 	if (appledwc->fixed_hub || !apple_t6050_sleep_described() ||
 	    !appledwc->hw->ss_port || dwc3_apple_tunnel_phy(appledwc, APPLE_T6050_CIO_USB_KEEP))
 		return false;
+	/* A dark rearm must keep any role requested since the first prepare. */
+	if (!appledwc->sleep_tunnel)
+		appledwc->sleep_tunnel_role = USB_ROLE_HOST;
 	appledwc->sleep_tunnel = true;
 	appledwc->sleep_tunnel_taken = false;
 	appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_KEPT;
-	appledwc->sleep_tunnel_role = USB_ROLE_HOST;
 	dev_info(appledwc->dev, "USB host kept for the USB4 router's sleep: xHCI suspends in place\n");
 	return true;
+}
+
+static bool dwc3_apple_tunnel_host_live(struct dwc3_apple *appledwc)
+{
+	return appledwc->sleep_tunnel_role == USB_ROLE_HOST &&
+	       (appledwc->sleep_tunnel_result == APPLE_T6050_CIO_USB_KEPT ||
+		appledwc->sleep_tunnel_result == DWC3_APPLE_TUNNEL_REINIT);
 }
 
 /*
@@ -2160,6 +2189,15 @@ static bool dwc3_apple_tunnel_keep(struct dwc3_apple *appledwc)
 static void dwc3_apple_tunnel_done(struct dwc3_apple *appledwc)
 {
 	lockdep_assert_held(&appledwc->lock);
+	/*
+	 * A request deferred before tunnel keep still belongs to this tunnel.
+	 * Let the worker recover a lost core before xHCI teardown, just as for
+	 * a request received during keep. Do not replay it in sleep_role().
+	 */
+	if (appledwc->sleep_role_pending) {
+		appledwc->sleep_tunnel_role = dwc3_apple_role_locked(appledwc);
+		appledwc->sleep_role_pending = false;
+	}
 	appledwc->sleep_tunnel = false;
 	if (!appledwc->sleep_tunnel_taken) {
 		appledwc->sleep_tunnel_taken = true;
@@ -2171,13 +2209,10 @@ static void dwc3_apple_tunnel_done(struct dwc3_apple *appledwc)
 	/* TEST (sv6t11) */
 	dev_info(appledwc->dev, "TEST sv6t11: USB host kept through the router's sleep, after the sleep: result %d (0 kept, 1 parked, 2 lost and not set up again, 3 set up again in place), the port controller's role meanwhile %d: %s\n",
 		 appledwc->sleep_tunnel_result, appledwc->sleep_tunnel_role,
-		 (appledwc->sleep_tunnel_result == APPLE_T6050_CIO_USB_KEPT ||
-		  appledwc->sleep_tunnel_result == DWC3_APPLE_TUNNEL_REINIT) &&
-		 appledwc->sleep_tunnel_role == USB_ROLE_HOST ? "goes on" : "stopped and started again");
-	if ((appledwc->sleep_tunnel_result == APPLE_T6050_CIO_USB_KEPT ||
-	     appledwc->sleep_tunnel_result == DWC3_APPLE_TUNNEL_REINIT) &&
-	    appledwc->sleep_tunnel_role == USB_ROLE_HOST)
+		 dwc3_apple_tunnel_host_live(appledwc) ? "goes on" : "work queued");
+	if (dwc3_apple_tunnel_host_live(appledwc))
 		return;
+	appledwc->sleep_tunnel_pending = true;
 	queue_work(system_dfl_wq, &appledwc->sleep_tunnel_work);
 }
 
@@ -2187,6 +2222,10 @@ static void dwc3_apple_tunnel_work(struct work_struct *work)
 	int ret;
 
 	guard(mutex)(&appledwc->lock);
+	appledwc->sleep_tunnel_pending = false;
+	/* A newer HOST request can spare a live xHCI, but a parked PIPE still needs work. */
+	if (dwc3_apple_tunnel_host_live(appledwc))
+		return;
 	if (appledwc->shutting_down || appledwc->sleep_tunnel ||
 	    appledwc->state != DWC3_APPLE_HOST)
 		return;
@@ -2207,10 +2246,12 @@ static void dwc3_apple_tunnel_work(struct work_struct *work)
 		dev_err(appledwc->dev, "USB host not stopped after the router's sleep: %d\n", ret);
 		return;
 	}
-	if (appledwc->sleep_tunnel_role == USB_ROLE_HOST)
-		dwc3_apple_start_after_sleep(appledwc, DWC3_APPLE_HOST);
-	dev_info(appledwc->dev, "USB host started again after the router's sleep (%d, role %d)\n",
-		 appledwc->sleep_tunnel_result, appledwc->sleep_tunnel_role);
+	if (appledwc->sleep_tunnel_role != USB_ROLE_NONE) {
+		enum dwc3_apple_state state;
+
+		state = dwc3_apple_state_for_role(appledwc->sleep_tunnel_role);
+		dwc3_apple_start_after_sleep(appledwc, state);
+	}
 }
 
 /* Called only by finish work, after the normal device/supplier resume ordering. */
@@ -2461,9 +2502,19 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 			return ret;
 		}
 		in_place = appledwc->fixed_hub && appledwc->state == DWC3_APPLE_HOST;
-		/* A J714s host on a USB4 router's USB3 tunnel stays up for its router's sleep. */
-		if (!in_place && appledwc->state == DWC3_APPLE_HOST && dwc3_apple_tunnel_keep(appledwc))
-			return 0;
+		if (!in_place && appledwc->state == DWC3_APPLE_HOST &&
+		    apple_t6050_sleep_described()) {
+			/*
+			 * A parked tunnel restarts xHCI even after a refused
+			 * sleep. Repeat the default disk veto before asking
+			 * the PHY to keep the tunnel, while we can still abort.
+			 */
+			if (!dwc3_apple_t6050_can_keep(appledwc) && appledwc->dwc.xhci &&
+			    dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))
+				return -EBUSY;
+			if (dwc3_apple_tunnel_keep(appledwc))
+				return 0;
+		}
 		restart = !in_place && appledwc->state == DWC3_APPLE_HOST;
 	}
 	/* This only records a PHY sleep token; its hardware work runs at noirq. */
@@ -2491,6 +2542,16 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 		else
 			apple_sleep_usb_set_wake_ports(dwc3_apple_hub_wake_ports(appledwc));
 		return 0;
+	}
+	/*
+	 * The early veto may have seen a different display route or no
+	 * open disk. If prepare could not keep this host, refuse the
+	 * suspend before tearing down xHCI underneath a disk now in use.
+	 */
+	if (appledwc->state == DWC3_APPLE_HOST && appledwc->dwc.xhci &&
+	    dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL)) {
+		dev_info(appledwc->dev, "USB host cannot stay up with a disk in use, refusing sleep\n");
+		return -EBUSY;
 	}
 	ret = dwc3_apple_sleep_stop(appledwc);
 	dwc3_apple_sleep_take_role(appledwc);
@@ -2780,6 +2841,22 @@ static int dwc3_apple_pm_prepare(struct device *dev)
 	/* Reserve -EAGAIN for the syscore retry, not a completed worker error. */
 	if (ret)
 		return ret == -EAGAIN ? -EBUSY : ret;
+	/*
+	 * Userspace could still open a disk after the worker kept a
+	 * tunnel. Check again after freezing, before the router parks
+	 * the PIPE in suspend_noirq. An abort here leaves it running.
+	 */
+	if (READ_ONCE(appledwc->sleep_tunnel) && !dwc3_apple_t6050_can_keep(appledwc)) {
+		bool busy;
+
+		if (!mutex_trylock(&appledwc->lock))
+			return -EBUSY;
+		busy = appledwc->dwc.xhci &&
+		       dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL);
+		mutex_unlock(&appledwc->lock);
+		if (busy)
+			return -EBUSY;
+	}
 	if (!appledwc->sleep_deep) {
 		struct usb_gadget *gadget;
 
