@@ -100,7 +100,7 @@ static ssize_t advisory_show(struct kobject *k, struct kobj_attribute *a,
 /* Each stage's policy, in boot order: "stage1 enforce, stage2 audit, ..." */
 static ssize_t policy_show(struct kobject *k, struct kobj_attribute *a, char *buf)
 {
-	struct device_node *m;
+	struct device_node *m, *prev_node = NULL;
 	const char *prev = "";
 	ssize_t n = 0;
 
@@ -111,8 +111,11 @@ static ssize_t policy_show(struct kobject *k, struct kobj_attribute *a, char *bu
 			continue;
 		n += sysfs_emit_at(buf, n, "%s%s %s", n ? ", " : "", stage,
 				   prop_str(m, "policy"));
+		of_node_put(prev_node);
+		prev_node = of_node_get(m);
 		prev = stage;
 	}
+	of_node_put(prev_node);
 	return n + sysfs_emit_at(buf, n, "\n");
 }
 
@@ -246,7 +249,7 @@ late_initcall_sync(aurora_boot_security_ima);
 
 static int __init aurora_boot_security_init(void)
 {
-	struct device_node *m;
+	struct device_node *m, *last = NULL;
 	const char *last_stage = "none", *last_policy = "none";
 	int ret, count = 0;
 
@@ -265,6 +268,8 @@ static int __init aurora_boot_security_init(void)
 
 	for_each_child_of_node(rec, m) {
 		count++;
+		of_node_put(last);
+		last = of_node_get(m);
 		last_stage = prop_str(m, "stage");
 		last_policy = prop_str(m, "policy");
 	}
@@ -288,6 +293,7 @@ static int __init aurora_boot_security_init(void)
 		last_stage, last_policy,
 		prop_or(rec, "stage1-flavour", "unknown"),
 		prop_or(rec, "uefi-secure-boot", "unknown"), lockdown_reason);
+	of_node_put(last);
 #ifdef MODULE
 	measure_record();
 #endif
@@ -295,11 +301,16 @@ static int __init aurora_boot_security_init(void)
 
 err_bs:
 	kobject_put(bs_kobj);
+	bs_kobj = NULL;
 err_aurora:
 	kobject_put(aurora_kobj);
+	aurora_kobj = NULL;
 err_node:
+	of_node_put(last);
 	of_node_put(rec);
 	rec = NULL;
+	chain_state = "none";
+	stage1_enforced = false;
 	return ret;
 }
 
@@ -307,8 +318,13 @@ static void __exit aurora_boot_security_exit(void)
 {
 	sysfs_remove_groups(bs_kobj, bs_groups);
 	kobject_put(bs_kobj);
+	bs_kobj = NULL;
 	kobject_put(aurora_kobj);
+	aurora_kobj = NULL;
 	of_node_put(rec);
+	rec = NULL;
+	chain_state = "none";
+	stage1_enforced = false;
 }
 
 module_init(aurora_boot_security_init);
