@@ -707,25 +707,10 @@ int ntfs_get_bh(struct ntfs_sb_info *sbi, const struct runs_tree *run, u64 vbo,
 		u32 bytes, struct ntfs_buffers *nb);
 int ntfs_write_bh(struct ntfs_sb_info *sbi, struct NTFS_RECORD_HEADER *rhdr,
 		  struct ntfs_buffers *nb, int sync);
-int ntfs_read_write_run(struct ntfs_sb_info *sbi, const struct runs_tree *run,
-			void *buf, u64 vbo, size_t bytes, int wr);
-static inline int ntfs_read_run(struct ntfs_sb_info *sbi,
-				const struct runs_tree *run, void *buf, u64 vbo,
-				size_t bytes)
-{
-	return ntfs_read_write_run(sbi, run, buf, vbo, bytes, 0);
-}
-
+int ntfs_read_run(struct ntfs_sb_info *sbi, const struct runs_tree *run,
+		  void *buf, u64 vbo, size_t bytes);
 int ntfs_bio_write_pages(struct ntfs_sb_info *sbi, const struct runs_tree *run,
 			 struct page **pages, u64 vbo, u32 bytes);
-
-static inline int ntfs_write_run(struct ntfs_sb_info *sbi,
-				 const struct runs_tree *run, void *buf,
-				 u64 vbo, size_t bytes)
-{
-	return ntfs_read_write_run(sbi, run, buf, vbo, bytes, 1);
-}
-
 int ntfs_bio_fill_1(struct ntfs_sb_info *sbi, const struct runs_tree *run);
 int ntfs_vbo_to_lbo(struct ntfs_sb_info *sbi, const struct runs_tree *run,
 		    u64 vbo, u64 *lbo, u64 *bytes);

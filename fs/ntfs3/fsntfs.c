@@ -1513,10 +1513,10 @@ int ntfs_write_bh(struct ntfs_sb_info *sbi, struct NTFS_RECORD_HEADER *rhdr,
 }
 
 /*
- * ntfs_read_write_run - Read/Write disk's page cache.
+ * ntfs_read_run - Read through disk's page cache.
  */
-int ntfs_read_write_run(struct ntfs_sb_info *sbi, const struct runs_tree *run,
-			void *buf, u64 vbo, size_t bytes, int wr)
+int ntfs_read_run(struct ntfs_sb_info *sbi, const struct runs_tree *run,
+		  void *buf, u64 vbo, size_t bytes)
 {
 	struct super_block *sb = sbi->sb;
 	struct address_space *mapping = sb->s_bdev->bd_mapping;
@@ -1558,13 +1558,8 @@ int ntfs_read_write_run(struct ntfs_sb_info *sbi, const struct runs_tree *run,
 			op = bytes;
 
 		kaddr = kmap_local_folio(folio, 0);
-		if (wr) {
-			memcpy(kaddr + off, buf, op);
-			folio_mark_dirty(folio);
-		} else {
-			memcpy(buf, kaddr + off, op);
-			flush_dcache_folio(folio);
-		}
+		memcpy(buf, kaddr + off, op);
+		flush_dcache_folio(folio);
 		kunmap_local(kaddr);
 		folio_put(folio);
 
