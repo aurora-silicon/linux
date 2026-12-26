@@ -1176,6 +1176,10 @@
 	/*
 	 * The always-on GPIO bank (ADT /arm-io/nub-gpio0, 61 pins). Its power
 	 * state is in the always-on PMGR.
+	 *
+	 * The AP takes none of its interrupts (AIC 819-825): the AOP firmware
+	 * owns some of its pins and interrupt registers, and a chained handler
+	 * here would see their pending bits without a handler of ours.
 	 */
 	pinctrl_nub: pinctrl@5081e4000 {
 		compatible = "apple,t6041-pinctrl", "apple,t8103-pinctrl";
@@ -1187,16 +1191,7 @@
 		gpio-ranges = <&pinctrl_nub 0 0 61>;
 		apple,npins = <61>;
 
-		interrupt-controller;
-		#interrupt-cells = <2>;
 		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 819 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 820 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 821 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 822 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 823 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 824 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 825 IRQ_TYPE_LEVEL_HIGH>;
 		status = "disabled";
 	};
 

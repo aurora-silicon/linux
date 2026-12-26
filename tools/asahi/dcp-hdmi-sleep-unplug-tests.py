@@ -28,7 +28,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DCP = 'drivers/gpu/drm/apple/dcp.c'
-FABRIC = 'drivers/gpu/drm/apple/dcp-fabric.c'
+FABRIC = 'drivers/gpu/drm/apple/dcp-fabric-hdmi.c'
 # Only for a firmware that runs after the resume: the release talks to it.
 RESUME_CALL = '\tif (dcp->hdmi_hpd_irq && fw_runs)\n\t\tdcp_hdmi_unplugged_in_sleep(dcp);\n'
 UNGATED_CALL = '\tif (dcp->hdmi_hpd_irq)\n\t\tdcp_hdmi_unplugged_in_sleep(dcp);\n'

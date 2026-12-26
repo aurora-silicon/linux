@@ -58,7 +58,11 @@ def build_harness(mutation=None):
     submit_src = (G17 / 'runtime/render/submit.rs').read_text()
 
     has_host_fn = item(job_src, 'pub(crate) fn has_host_dependencies(')
-    has_deps_fn = item(job_src, 'pub(crate) fn has_dependencies(')
+    # The older check, which also held back packets with only firmware producers. The
+    # block-firmware-early mutation brings it back.
+    has_deps_fn = '''pub(crate) fn has_dependencies(&self) -> bool {
+        self.inputs().next().is_some() || self.producers.is_some()
+    }'''
     inputs_fn = item(job_src, 'fn inputs(&self)')
     comp_early_fn = item(runtime_src, 'pub(super) fn try_compute_early(')
     rend_early_fn = item(submit_src, 'pub(in crate::g17) fn try_render_early(')

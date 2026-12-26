@@ -314,6 +314,8 @@
 		label = "die1_dptx_phy";
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
+		/* The HDMI port's display engine keeps driving this PHY through s2idle. */
+		apple,sleep-wakeup-path;
 	};
 };
 

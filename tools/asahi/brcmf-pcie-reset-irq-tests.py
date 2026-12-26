@@ -43,6 +43,7 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_store_release(p, v) (*(p) = (v))
 #define wake_up_all(w) ((void)(w))
@@ -131,6 +132,7 @@ struct brcmf_bus {
 	struct brcmf_pub *drvr;
 	struct brcmf_msgbuf *msgbuf;
 	bool wowl_s2idle_only;
+	bool setup_running;
 	struct { struct brcmf_pciedev *pcie; } bus_priv;
 };
 struct brcmf_fw_request {
@@ -191,6 +193,9 @@ static void device_wakeup_disable(struct device *d) { (void)d; }
 static void device_set_wakeup_capable(struct device *d, bool c) { (void)d; (void)c; }
 static void brcmf_bus_change_state(struct brcmf_bus *b, enum brcmf_bus_state s) { (void)b; (void)s; }
 static void brcmf_bus_cancel_reset_work(struct brcmf_bus *b) { (void)b; reset_work_cancelled = true; }
+static void brcmf_bus_setup_begin(struct brcmf_bus *b) { b->setup_running = true; }
+static void brcmf_bus_setup_end(struct brcmf_bus *b) { b->setup_running = false; }
+static void brcmf_bus_schedule_reset(struct brcmf_bus *b) { assert(!b->setup_running); }
 static bool cancel_work_sync(struct work_struct *w) { (void)w; return false; }
 static int brcmf_pcie_l1_hold_update(struct brcmf_pciedev_info *d, unsigned int m, bool h) { (void)d; (void)m; (void)h; return 0; }
 static void brcmf_pcie_release_scratchbuffers(struct brcmf_pciedev_info *d) { (void)d; }
@@ -413,6 +418,8 @@ static void check_reset(u32 cc_rev)
 	reset_log();
 	pdev.dev.drvdata = &bus;
 	assert(brcmf_pcie_reset(&pdev.dev) == 0);
+	/* The firmware load it started ends the setup. */
+	assert(bus.setup_running);
 
 	assert(!devinfo.irq_allocated);
 	assert(!pdev.msi_enabled);
@@ -442,7 +449,7 @@ static void check_setup(int ram, int irq)
 	struct pci_dev pdev = {};
 	struct brcmf_pciedev_info info = { .pdev = &pdev };
 	struct brcmf_pciedev link = { .devinfo = &info };
-	struct brcmf_bus bus = { .bus_priv.pcie = &link };
+	struct brcmf_bus bus = { .bus_priv.pcie = &link, .setup_running = true };
 	struct brcmf_fw_request req = {};
 
 	pdev.dev.drvdata = &bus;
@@ -456,6 +463,8 @@ static void check_setup(int ram, int irq)
 	code_puts = sig_puts = nvram_puts = crashes = unbinds = 0;
 	brcmf_pcie_setup(&pdev.dev, 0, &req);
 	assert(info.setup_failed && unbinds == 1);
+	/* No reset may start while the driver is unbound. */
+	assert(bus.setup_running);
 	assert(info.clm_fw == &clm && info.txcap_fw == &txcap);
 	assert(crashes == (!ram && !irq));
 	assert(code_puts == 1 && sig_puts == 1 && nvram_puts == 1);
@@ -519,7 +528,8 @@ def main():
 
     items = re.findall(r'^#define BRCMF_PCIE_FW_(?:CODE|NVRAM|CLM|TXCAP|SIG)\s+\d+$',
                        source, re.M)
-    setup = '\n'.join(items) + '\n' + function(source, 'brcmf_pcie_setup')
+    setup = '\n'.join(items) + '\n' + function(source, 'brcmf_pcie_setup_done')
+    setup += function(source, 'brcmf_pcie_setup')
     code = PREFIX + setup + reset_device + release_irq + pcie_reset + pcie_remove + TESTS
 
     def run(out):

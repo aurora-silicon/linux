@@ -33,7 +33,8 @@ config VIDEO_APPLE_AVE_KUNIT_TEST
 	  encoders, including picture alignment boundaries and the reference
 	  1920x1080 AVC and HEVC sizes. The tests do not need an encoder or
 	  any firmware and can run independently of the AVE driver.
-	  Also test the firmware recovery sliding window and jiffies wrap.
+	  Also test the firmware recovery sliding window, jiffies wrap, and
+	  the performance-level rate policy.
 
 config VIDEO_APPLE_AVE_CMD_KUNIT_TEST
 	bool "KUnit tests for Apple AVE firmware ABIs" if !KUNIT_ALL_TESTS

@@ -12,3 +12,7 @@
 &apr {
 	status = "okay";
 };
+
+&pmp_report_prores {
+	status = "okay";
+};

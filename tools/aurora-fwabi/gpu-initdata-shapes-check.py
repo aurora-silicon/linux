@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Check the InitData tables that macOS fills in loops, in the three G17/G18 encoders, against
-drivers/gpu/drm/asahi/gpu-initdata-shapes.json and the object sizes in gpu-fw-facts.json.
+tools/aurora-fwabi/facts/asahi/gpu-initdata-shapes.json and the object sizes in gpu-fw-facts.json.
 
 This check proves, for m5/initdata.rs, g18/fw/initdata.rs and g17/fw/m5/initdata.rs:
 
@@ -22,6 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = ROOT / 'drivers/gpu/drm/asahi'
+FACTS_DIR = ROOT / 'tools/aurora-fwabi/facts/asahi'
 M5, G18, M26 = 'm5/initdata.rs', 'g18/fw/initdata.rs', 'g17/fw/m5/initdata.rs'
 FILES = (M5, G18, M26)
 # The GPUs whose region C the 0x1000-byte REGION_C_SIZE is for; G17X has its own M5_REGION_C_ALLOCATION.
@@ -102,7 +103,7 @@ def load():
 
 
 def facts():
-    return [json.loads((DRIVER / f).read_text()) for f in ('gpu-initdata-shapes.json', 'gpu-fw-facts.json')]
+    return [json.loads((FACTS_DIR / f).read_text()) for f in ('gpu-initdata-shapes.json', 'gpu-fw-facts.json')]
 
 
 def main():

@@ -130,7 +130,7 @@ def main():
     if a.mutation:
         root = Path(tempfile.mkdtemp(prefix='sleep-dt-check-'))
         rels = {Path(chk.SOC) / h for h, *_ in chk.BINDINGS + chk.NAMED}
-        rels |= {Path(chk.DTS) / b[2] for b in chk.BINDINGS + chk.NAMED}
+        rels |= {Path(chk.DTS) / f for b in chk.BINDINGS + chk.NAMED for f in chk.dtsi_files(b[2])}
         rels |= {Path(chk.DTS) / f for f in chk.M2_PERIPHERALS}
         rels |= {NCO, CLOCK}
         for rel in rels:

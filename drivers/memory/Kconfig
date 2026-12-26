@@ -235,3 +235,6 @@ source "drivers/memory/samsung/Kconfig"
 source "drivers/memory/tegra/Kconfig"
 
 endif
+
+# Not under MEMORY: configurations without it already enable APPLE_MCC.
+source "drivers/memory/apple/Kconfig"

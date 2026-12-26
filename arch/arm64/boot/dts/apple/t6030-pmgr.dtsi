@@ -50,7 +50,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "aic";
-		apple,always-on; /* Core device */
 	};
 
 	ps_dwi: power-controller@118 {
@@ -180,8 +179,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "disp_sys";
-		/* The bootloader leaves the internal display powered. */
-		apple,inherited-on;
 	};
 
 	ps_jpg: power-controller@1c8 {
@@ -198,11 +195,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "sio_cpu";
-		/*
-		 * The SIO firmware sets up the SPI, UART and audio DMA shims
-		 * however few of them its clients use.
-		 */
-		power-domains = <&ps_sio &ps_uart_p &ps_spi_p &ps_audio_p>;
+		power-domains = <&ps_sio>;
 	};
 
 	ps_fpwm0: power-controller@1d8 {
@@ -356,8 +349,6 @@
 		#reset-cells = <0>;
 		label = "disp_fe";
 		power-domains = <&ps_disp_sys>;
-		/* The bootloader leaves the internal display powered. */
-		apple,inherited-on;
 	};
 
 	ps_spi0: power-controller@260 {
@@ -561,7 +552,6 @@
 		#reset-cells = <0>;
 		label = "mca0";
 		power-domains = <&ps_sio_adma>, <&ps_audio_p>;
-		apple,externally-clocked;
 	};
 
 	ps_dcs0: power-controller@320 {
@@ -679,7 +669,6 @@
 		#reset-cells = <0>;
 		label = "mca1";
 		power-domains = <&ps_sio_adma>, <&ps_audio_p>;
-		apple,externally-clocked;
 	};
 
 	ps_mca2: power-controller@390 {
@@ -689,7 +678,6 @@
 		#reset-cells = <0>;
 		label = "mca2";
 		power-domains = <&ps_sio_adma>, <&ps_audio_p>;
-		apple,externally-clocked;
 	};
 
 	ps_mca3: power-controller@398 {
@@ -699,7 +687,6 @@
 		#reset-cells = <0>;
 		label = "mca3";
 		power-domains = <&ps_sio_adma>, <&ps_audio_p>;
-		apple,externally-clocked;
 	};
 
 	ps_ioa1: power-controller@3a0 {
@@ -783,7 +770,6 @@
 		#reset-cells = <0>;
 		label = "dispext0_cpu";
 		power-domains = <&ps_dispext0_fe>;
-		apple,min-state = <4>;
 	};
 
 	ps_trace_fab: power-controller@3e8 {
@@ -810,7 +796,6 @@
 		#reset-cells = <0>;
 		label = "dispext1_cpu";
 		power-domains = <&ps_dispext1_fe>;
-		apple,min-state = <4>;
 	};
 
 	ps_dptx_phy: power-controller@408 {
@@ -836,7 +821,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "ane_sys";
-		apple,no-auto-pm;
 	};
 
 	ps_scodec: power-controller@4a0 {
@@ -891,7 +875,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "pmp";
-		apple,always-on;
 	};
 
 	ps_pms_sram: power-controller@4d0 {
@@ -900,7 +883,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "pms_sram";
-		apple,always-on;
 	};
 
 	ps_lw31: power-controller@4d8 {
@@ -1162,7 +1144,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "apcie_phy_sw";
-		apple,always-on; /* Keep the PCIe PHY power domain enabled. */
+		apple,always-on; /* macOS does not turn this off */
 	};
 
 	ps_sep: power-controller@c00 {
@@ -1273,44 +1255,6 @@
 		power-domains = <&ps_venc_me0>;
 	};
 
-	/* These states serve only the ANE. */
-	ps_ane_mpm: power-controller@c000 {
-		compatible = "apple,t6030-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-		reg = <0xc000 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "ane_mpm";
-		power-domains = <&ps_ane_sys>;
-	};
-
-	ps_ane_cpu: power-controller@c008 {
-		compatible = "apple,t6030-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-		reg = <0xc008 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "ane_cpu";
-		apple,no-auto-pm;
-		power-domains = <&ps_ane_sys>;
-	};
-
-	ps_ane_td: power-controller@c010 {
-		compatible = "apple,t6030-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-		reg = <0xc010 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "ane_td";
-		power-domains = <&ps_ane_sys>;
-	};
-
-	ps_ane_base: power-controller@c018 {
-		compatible = "apple,t6030-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-		reg = <0xc018 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "ane_base";
-		power-domains = <&ps_ane_td>;
-	};
-
 	ps_disp_cpu: power-controller@10000 {
 		compatible = "apple,t6030-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x10000 4>;
@@ -1319,8 +1263,6 @@
 		label = "disp_cpu";
 		power-domains = <&ps_disp_fe>;
 		apple,min-state = <4>;
-		/* The bootloader leaves the internal display powered. */
-		apple,inherited-on;
 	};
 };
 

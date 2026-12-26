@@ -8,12 +8,13 @@
  * of a connector at most, and the port's PHY needs one as well, so there is
  * no room for one per DCP.
  *
- * The first DCP that probes registers the switches, and they stay until the
- * driver is unloaded: the port driver keeps using a switch it found, and
- * must not wait for a DCP that cannot start. A switch records what the
- * display path reads (DisplayPort alt mode with HPD high, the lanes of the
- * pin assignment, the plug orientation) and has every DCP that drives USB-C
- * look at its ports; t8152_atc.c claims a port for one of them.
+ * The switches are a module of their own. The port driver needs them before it
+ * powers a port and connects its USB, so they must not depend on a display
+ * driver that starts late, is not in the initramfs, or never starts, as with
+ * nomodeset. A switch records what the display path reads (DisplayPort alt
+ * mode with HPD high, the lanes of the pin assignment, the plug orientation)
+ * and has every DCP that drives USB-C look at its ports; t8152_atc.c claims a
+ * port for one of them.
  *
  * The switches are dcp-fabric.c's in the device tree only. Its route layer
  * switches a DP PHY and the display crossbar through their own drivers and
@@ -25,7 +26,7 @@
 #include <linux/container_of.h>
 #include <linux/device.h>
 #include <linux/list.h>
-#include <linux/mutex.h>
+#include <linux/module.h>
 #include <linux/device/faux.h>
 #include <linux/of.h>
 #include <linux/slab.h>
@@ -35,7 +36,6 @@
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 
-#include "iomfb_iboot.h"
 #include "t8152_display.h"
 
 /* The ATC instances, as the display crossbar's DFP endpoints number them */
@@ -55,19 +55,9 @@ struct t8152_typec_port {
 struct t8152_typec {
 	struct list_head node;
 	struct t8152_display *disp;
+	void (*changed)(struct t8152_display *disp);
 };
 
-/* Registers the switches, once */
-static DEFINE_MUTEX(t8152_typec_register_lock);
-/* Below under t8152_typec_register_lock: the switches' parent, which no DCP binding owns */
-static struct faux_device *t8152_typec_owner;
-/* The status changesets of ports whose switch could not be registered */
-struct t8152_typec_disabled {
-	struct list_head node;
-	struct of_changeset cs;
-};
-
-static LIST_HEAD(t8152_typec_disabled_ports);
 /* The ports' state, written by the port driver, and the DCPs that read it */
 static DEFINE_SPINLOCK(t8152_typec_lock);
 static struct t8152_typec_port t8152_typec_ports[T8152_TYPEC_PORTS];
@@ -104,7 +94,7 @@ static int t8152_typec_set(struct typec_mux_dev *mux, struct typec_mux_state *st
 	port->flipped = flipped;
 	port->lanes = lanes;
 	list_for_each_entry(typec, &t8152_typec_displays, node)
-		dcp_iboot_hpd_event(container_of(typec->disp, struct dcp_iboot, disp));
+		typec->changed(typec->disp);
 	return 0;
 }
 
@@ -134,6 +124,7 @@ int t8152_typec_sink(struct t8152_display *disp, u32 index, bool *flipped,
 	*lanes = port->lanes;
 	return 1;
 }
+EXPORT_SYMBOL_GPL(t8152_typec_sink);
 
 u32 t8152_typec_hpd_seq(struct t8152_display *disp, u32 index)
 {
@@ -142,6 +133,7 @@ u32 t8152_typec_hpd_seq(struct t8152_display *disp, u32 index)
 	guard(spinlock)(&t8152_typec_lock);
 	return t8152_typec_ports[index].hpd_seq;
 }
+EXPORT_SYMBOL_GPL(t8152_typec_hpd_seq);
 
 static int t8152_typec_port_register(struct device *dev, struct device_node *np)
 {
@@ -164,8 +156,7 @@ static int t8152_typec_port_register(struct device *dev, struct device_node *np)
 	if (!desc.name)
 		return -ENOMEM;
 	port->lanes = 4;
-	/* Under the shared owner, not @dev: the switch outlives any DCP's binding. */
-	mux = typec_mux_register(&t8152_typec_owner->dev, &desc);
+	mux = typec_mux_register(dev, &desc);
 	kfree(desc.name);
 	if (IS_ERR(mux))
 		return dev_err_probe(dev, PTR_ERR(mux), "%pOF: switch not registered\n", np);
@@ -175,81 +166,53 @@ static int t8152_typec_port_register(struct device *dev, struct device_node *np)
 }
 
 /*
- * A switch that cannot be registered: the port driver goes on without it.
- * The changeset stays applied until the driver unloads, which reverts it.
+ * A switch that cannot be registered: the port driver goes on without it. The
+ * changeset stays applied, as this module is never unloaded.
  */
 static void t8152_typec_port_disable(struct device *dev, struct device_node *np)
 {
-	struct t8152_typec_disabled *d = kzalloc(sizeof(*d), GFP_KERNEL);
+	struct of_changeset *cs = kzalloc(sizeof(*cs), GFP_KERNEL);
 
-	if (!d)
+	if (!cs)
 		return;
-	of_changeset_init(&d->cs);
-	if (!of_changeset_update_prop_string(&d->cs, np, "status", "disabled") &&
-	    !of_changeset_apply(&d->cs)) {
-		list_add(&d->node, &t8152_typec_disabled_ports);
+	of_changeset_init(cs);
+	if (!of_changeset_update_prop_string(cs, np, "status", "disabled") &&
+	    !of_changeset_apply(cs))
 		return;
-	}
 	dev_err(dev, "%pOF: could not disable the display switch\n", np);
-	of_changeset_destroy(&d->cs);
-	kfree(d);
+	of_changeset_destroy(cs);
+	kfree(cs);
 }
+
+static const struct of_device_id t8152_typec_of_match[] = {
+	{ .compatible = "apple,t8152-dcp-iboot" },
+	{}
+};
+/* Loads the module along with the display driver, which binds the device */
+MODULE_DEVICE_TABLE(of, t8152_typec_of_match);
 
 /*
- * Register the display switches of the USB-C ports the DCP @dev can drive,
- * unless another DCP did. Called first in the DCP's probe, so that the port
- * driver, which waits for them, never waits for a DCP that cannot start.
+ * Register the display switches of all USB-C ports. The port driver's retry
+ * comes with this device's binding, after the last switch.
  */
-void t8152_typec_register(struct device *dev)
+static int t8152_typec_probe(struct faux_device *fdev)
 {
-	struct device_node *ports __free(device_node) =
-		of_parse_phandle(dev->of_node, "apple,usb-c-ports", 0);
-	struct device_node *np = ports ?: dev->of_node;
+	struct device *dev = &fdev->dev;
+	struct device_node *np;
 
-	guard(mutex)(&t8152_typec_register_lock);
-	if (!t8152_typec_owner) {
-		t8152_typec_owner = faux_device_create("t8152-typec", NULL, NULL);
-		if (!t8152_typec_owner) {
-			dev_err(dev, "no owner for the USB-C display switches\n");
-			return;
+	for_each_matching_node(np, t8152_typec_of_match) {
+		for_each_available_child_of_node_scoped(np, child) {
+			if (of_property_present(child, "mode-switch") &&
+			    t8152_typec_port_register(dev, child))
+				t8152_typec_port_disable(dev, child);
 		}
 	}
-	for_each_available_child_of_node_scoped(np, child) {
-		if (of_property_present(child, "mode-switch") &&
-		    t8152_typec_port_register(dev, child))
-			t8152_typec_port_disable(dev, child);
-	}
+	return 0;
 }
 
-/* At driver unload, once no DCP is bound */
-void t8152_typec_unregister(void)
-{
-	guard(mutex)(&t8152_typec_register_lock);
-	for (unsigned int i = 0; i < T8152_TYPEC_PORTS; i++) {
-		struct typec_mux_dev *mux = t8152_typec_ports[i].mux;
-
-		if (!mux)
-			continue;
-		scoped_guard(spinlock, &t8152_typec_lock)
-			t8152_typec_ports[i].mux = NULL;
-		typec_mux_unregister(mux);
-	}
-	while (!list_empty(&t8152_typec_disabled_ports)) {
-		struct t8152_typec_disabled *d =
-			list_first_entry(&t8152_typec_disabled_ports, typeof(*d), node);
-
-		list_del(&d->node);
-		/* A changeset that cannot be reverted is still part of the tree: keep it */
-		if (of_changeset_revert(&d->cs))
-			continue;
-		of_changeset_destroy(&d->cs);
-		kfree(d);
-	}
-	if (t8152_typec_owner) {
-		faux_device_destroy(t8152_typec_owner);
-		t8152_typec_owner = NULL;
-	}
-}
+static const struct faux_device_ops t8152_typec_ops = {
+	.probe = t8152_typec_probe,
+};
 
 static void t8152_typec_leave(void *data)
 {
@@ -260,10 +223,12 @@ static void t8152_typec_leave(void *data)
 }
 
 /*
- * Have the DCP see the USB-C ports' display state from now on: call this
- * once the DCP stays bound. Without it, the DCP sees no USB-C sink.
+ * Have the DCP see the USB-C ports' display state from now on, and call
+ * @changed, under a spinlock, when it changes: call this once the DCP stays
+ * bound. Without it, the DCP sees no USB-C sink.
  */
-int t8152_typec_init(struct t8152_display *disp)
+int t8152_typec_init(struct t8152_display *disp,
+		     void (*changed)(struct t8152_display *disp))
 {
 	struct t8152_typec *typec;
 	int ret;
@@ -272,6 +237,7 @@ int t8152_typec_init(struct t8152_display *disp)
 	if (!typec)
 		return -ENOMEM;
 	typec->disp = disp;
+	typec->changed = changed;
 	scoped_guard(spinlock, &t8152_typec_lock)
 		list_add_tail(&typec->node, &t8152_typec_displays);
 	ret = devm_add_action_or_reset(disp->dev, t8152_typec_leave, typec);
@@ -280,3 +246,22 @@ int t8152_typec_init(struct t8152_display *disp)
 	disp->typec = typec;
 	return 0;
 }
+EXPORT_SYMBOL_GPL(t8152_typec_init);
+
+/*
+ * No module_exit(): the port driver keeps the switches it found and cannot do
+ * without them, and appledrm's removal would unload this module with it.
+ */
+static int __init t8152_typec_module_init(void)
+{
+	struct device_node *np __free(device_node) =
+		of_find_matching_node(NULL, t8152_typec_of_match);
+
+	if (np && !faux_device_create("t8152-typec", NULL, &t8152_typec_ops))
+		return -ENODEV;
+	return 0;
+}
+module_init(t8152_typec_module_init);
+
+MODULE_DESCRIPTION("Apple T8152 USB-C display switches");
+MODULE_LICENSE("Dual MIT/GPL");

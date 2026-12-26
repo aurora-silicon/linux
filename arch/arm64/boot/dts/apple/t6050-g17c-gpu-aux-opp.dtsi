@@ -2,7 +2,7 @@
 /*
  * The operating points of the M5 Max GPU's (G17C) AFR and CS clock domains, which the loader fills
  * from the ADT, for the same three boards as the main table in t6050-g17c-gpu-opp.dtsi (J714c,
- * J716c and J775c). Apart from that table because the J775c keeps these two last in its tree.
+ * J716c and J775c).
  */
 
 / {

@@ -86,7 +86,9 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
 * **Data Path, NAPI GRO & Ring Resilience:** RX (ring 12 / completion 207)
   is drained via NAPI (``napi_gro_receive()``) and decodes both standard
   and extended-prefix RX frames, returning buffer cookies to the refill
-  ring on error completions. TX (ring 25 / completion 192) enforces a
+  ring on error completions. The firmware holds frames in the 2047 posted
+  buffers while it restores their order, so the pool covers an EHT block
+  ack window. TX (ring 25 / completion 192) enforces a
   software queue and in-flight cap with a bypass watchdog, sets TCP pacing
   shift (``sk_pacing_shift_update()``), frees completed packets via
   ``dev_consume_skb_any()``, decodes both single and coalesced TX
@@ -234,6 +236,9 @@ Firmware images are external board-specific FTAB binaries placed under
 ``j815-ftab.bin``, ``j873-ftab.bin``, ``j804-ftab.bin`` on T8142/T8152,
 or the firmware path named by device tree on T6050).
 
+Both control drivers start the firmware when they probe. Neither needs
+``CONFIG_DEBUG_FS``; the debugfs files named above exist only with it.
+
 Testing
 =======
 
@@ -252,4 +257,4 @@ live under ``tools/asahi/``:
    python3 tools/asahi/centauri-physical-recovery-tests.py
 
 In-kernel KUnit tests are available via ``CONFIG_APPLE_CENTAURI_KUNIT_TEST``
-and ``CONFIG_APPLE_CENTAURI_T6050_RECOVERY_KUNIT``.
+and ``CONFIG_APPLE_CENTAURI_T6050_KUNIT_TEST``.

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * H16 and H17 accel node (ABI version 3). It exists only after the staged
- * opt-in completed its program stage. Programs, sections and scratch live in
- * private kernel mappings; userspace passes the original HWX, the host-built
- * sections and plain input/output buffers, never DVAs, firmware IDs or
- * commands. A process may map its program's surfaces (inputs and outputs
- * only) and run requests on them in place, without copies.
+ * Accel node with ABI version 3, for H15 to H18 and for a T8112 with a
+ * handed-over firmware. It exists only with a boot loader hand-off that the
+ * driver accepts. Programs, sections and scratch live in private kernel
+ * mappings; userspace passes the original HWX, the host-built sections and
+ * plain input/output buffers, never DVAs, firmware IDs or commands. A process
+ * may map its program's surfaces (inputs and outputs only) and run requests on
+ * them in place, without copies.
  */
 #include <linux/atomic.h>
 #include <linux/dma-buf.h>

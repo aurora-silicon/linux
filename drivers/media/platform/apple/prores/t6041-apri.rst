@@ -96,9 +96,9 @@ probes only when the per-machine file is present.
 Engines outside the SCODEC block
 ================================
 
-T6031, T6032 (apr1, and apr3 on the second die) and T6041 (apr1) also have a
-ProRes engine outside the SCODEC block: a node with only the ``core`` and
-``wrapper`` windows.  Its AXI-to-fabric wrapper is a different block from the
+T6031, T6032 (apr1, and apr3 on the second die), T6041 and the M5 Max's T6050
+(apr1) also have a ProRes engine outside the SCODEC block: a node with only the
+``core`` and ``wrapper`` windows.  Its AXI-to-fabric wrapper is a different block from the
 SCODEC engine's, with its own rows, so it takes its own container:
 
 - ``apple/prores-t6031-standalone-init.bin``: ``soc = 0x6031``, three blocks
@@ -106,8 +106,11 @@ SCODEC engine's, with its own rows, so it takes its own container:
   T6031 and both T6032 dies.
 - ``apple/prores-t6041-standalone-init.bin``: ``soc = 0x6041``, three blocks
   of 0, 80 and 47 entries, 1,564 bytes.
+- ``apple/prores-t6050-standalone-init.bin``: ``soc = 0x6050``, the same blocks
+  and size as T6041's.
 
-The core rows are the same as the SCODEC engine's on each chip.  These
-engines have no built-in rows, so without the file the engine is not used,
+On T6031, T6032 and T6041 the core rows are the same as the SCODEC engine's.  On
+T6050 they have the same offsets, but 17 rows differ.  These engines have no
+built-in rows, so without the file the engine is not used,
 as before.
 

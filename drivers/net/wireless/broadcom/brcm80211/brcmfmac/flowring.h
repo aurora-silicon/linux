@@ -45,6 +45,7 @@ struct brcmf_flowring {
 	u16 nrofrings;
 	bool tdls_active;
 	struct brcmf_flowring_tdls_entry *tdls_entry;
+	unsigned long *quarantined;
 	struct brcmf_flowring_ring *rings[] __counted_by(nrofrings);
 };
 
@@ -54,6 +55,8 @@ u32 brcmf_flowring_lookup(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
 u32 brcmf_flowring_create(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
 			  u8 prio, u8 ifidx);
 void brcmf_flowring_delete(struct brcmf_flowring *flow, u16 flowid);
+void brcmf_flowring_quarantine(struct brcmf_flowring *flow, u16 flowid);
+void brcmf_flowring_unquarantine(struct brcmf_flowring *flow, u16 flowid);
 void brcmf_flowring_open(struct brcmf_flowring *flow, u16 flowid);
 bool brcmf_flowring_set_closing(struct brcmf_flowring *flow, u16 flowid);
 u8 brcmf_flowring_tid(struct brcmf_flowring *flow, u16 flowid);

@@ -26,6 +26,8 @@
 #include <linux/suspend.h>
 #include <linux/interrupt.h>
 
+#include <linux/dma/apple-admac.h>
+
 #include "dmaengine.h"
 
 #define NCHANNELS_MAX	64
@@ -1114,7 +1116,7 @@ static int admac_resume(struct dma_chan *chan)
 		admac_start_current_tx(adchan, offset);
 	} else if (admac_resume_realigns(adchan)) {
 		admac_cyclic_realign(adchan);
-	} else {
+	} else if (adchan->current_tx) {
 		admac_start_chan(adchan);
 	}
 	spin_unlock_irqrestore(&adchan->lock, flags);
@@ -1175,6 +1177,22 @@ static void admac_synchronize(struct dma_chan *chan)
 	}
 }
 
+static void admac_pm_put(struct admac_data *ad)
+{
+	/*
+	 * Without a power domain here, the audio driver has the AOP firmware cut
+	 * the power as soon as its last channel is released or setup fails. The
+	 * interrupt has to be off by then, not after the autosuspend delay: the
+	 * handler reads registers first, and those reads fault without power.
+	 */
+	if (ad->dev->pm_domain) {
+		pm_runtime_mark_last_busy(ad->dev);
+		pm_runtime_put_autosuspend(ad->dev);
+	} else {
+		pm_runtime_put_sync_suspend(ad->dev);
+	}
+}
+
 static int admac_alloc_chan_resources(struct dma_chan *chan)
 {
 	struct admac_chan *adchan = to_admac_chan(chan);
@@ -1212,7 +1230,7 @@ static int admac_alloc_chan_resources(struct dma_chan *chan)
 						&adchan->carveout);
 	}
 	if (ret < 0) {
-		pm_runtime_put_autosuspend(ad->dev);
+		admac_pm_put(ad);
 		return ret;
 	}
 
@@ -1224,13 +1242,27 @@ static int admac_alloc_chan_resources(struct dma_chan *chan)
 static void admac_free_chan_resources(struct dma_chan *chan)
 {
 	struct admac_chan *adchan = to_admac_chan(chan);
+	unsigned long flags;
 
 	admac_terminate_all(chan);
 	admac_synchronize(chan);
 	if (!adchan->host->display)
 		admac_free_sram_carveout(adchan->host, admac_chan_direction(adchan->no),
 					 adchan->carveout);
-	pm_runtime_put_autosuspend(adchan->host->dev);
+
+	spin_lock_irqsave(&adchan->lock, flags);
+	memset(&adchan->cfg, 0, sizeof(adchan->cfg));
+	adchan->cfg_valid = false;
+	adchan->carveout = 0;
+	adchan->realign_bytes = 0;
+	adchan->lost = false;
+	adchan->reported = false;
+	adchan->nperiod_acks = 0;
+	adchan->seq = 0;
+	adchan->desc_id = 0;
+	spin_unlock_irqrestore(&adchan->lock, flags);
+
+	admac_pm_put(adchan->host);
 }
 
 static struct dma_chan *admac_dma_of_xlate(struct of_phandle_args *dma_spec,
@@ -1399,8 +1431,9 @@ static void admac_handle_chan_int(struct admac_data *ad, int no)
 {
 	u32 cause = readl_relaxed(ad->base + REG_CHAN_INTSTATUS(ad, no, ad->irq_index));
 
+	cause &= readl_relaxed(ad->base + REG_CHAN_INTMASK(ad, no, ad->irq_index));
+
 	if (ad->display) {
-		cause &= readl_relaxed(ad->base + REG_CHAN_INTMASK(ad, no, ad->irq_index));
 		admac_display_clear_status(ad, no);
 		if (cause & ~DISPLAY_STATUS_REPORT)
 			admac_display_handle_err(ad, no, cause & ~DISPLAY_STATUS_REPORT);
@@ -1409,8 +1442,13 @@ static void admac_handle_chan_int(struct admac_data *ad, int no)
 		return;
 	}
 
-	if (cause & STATUS_ERR)
+	if (cause & STATUS_ERR) {
+		if (cause & STATUS_DESC_DONE)
+			writel_relaxed(STATUS_DESC_DONE,
+				       ad->base + REG_CHAN_INTSTATUS(ad, no, ad->irq_index));
 		admac_handle_status_err(ad, no);
+		return;
+	}
 
 	if (cause & STATUS_DESC_DONE)
 		admac_handle_status_desc_done(ad, no);
@@ -1739,6 +1777,34 @@ static int admac_restore_early(struct device *dev)
 }
 #endif
 
+/**
+ * apple_admac_chan_lost() - have a channel's registers programmed again
+ * @chan: a channel of this driver, held by the caller
+ *
+ * For a client whose firmware powered the controller down under its channel
+ * (an AOP serializer taken to idle): the channel's next start programs it
+ * from the configuration it was given, as after a system resume. Call it
+ * with the channel stopped.
+ */
+void apple_admac_chan_lost(struct dma_chan *chan)
+{
+	struct admac_chan *adchan;
+	unsigned long flags;
+
+	if (!chan || chan->device->device_issue_pending != admac_issue_pending)
+		return;
+	adchan = to_admac_chan(chan);
+
+	mutex_lock(&adchan->host->cache_alloc_lock);
+	adchan->host->ctl_programmed = false;
+	mutex_unlock(&adchan->host->cache_alloc_lock);
+
+	spin_lock_irqsave(&adchan->lock, flags);
+	adchan->lost = true;
+	spin_unlock_irqrestore(&adchan->lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_admac_chan_lost);
+
 /* Allocated channels must stay powered, including paused cyclic transfers. */
 static const struct dev_pm_ops admac_pm_ops = {
 	.resume_early = pm_sleep_ptr(admac_resume_early),
@@ -1759,14 +1825,34 @@ static void admac_kill_tasklets(struct admac_data *ad)
 		tasklet_kill(&ad->channels[i].tasklet);
 }
 
+static int admac_select_irq_from(const int irqs[IRQ_NOUTPUTS], int *irq_index)
+{
+	int err = -ENXIO;
+	int i;
+
+	for (i = 0; i < IRQ_NOUTPUTS; i++) {
+		if (irqs[i] >= 0) {
+			*irq_index = i;
+			return irqs[i];
+		}
+		if (irqs[i] == -EPROBE_DEFER)
+			err = -EPROBE_DEFER;
+		else if (err != -EPROBE_DEFER && irqs[i] != -ENXIO)
+			err = irqs[i];
+	}
+
+	return err;
+}
+
 static int admac_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
 	struct admac_data *ad;
 	struct dma_device *dma;
 	const struct admac_hw *hw;
+	int irqs[IRQ_NOUTPUTS];
 	u32 nchannels;
-	int err, irq, i;
+	int err, irq = -ENXIO, i;
 
 	err = of_property_read_u32(np, "dma-channels", &nchannels);
 	if (err || !nchannels || nchannels > NCHANNELS_MAX) {
@@ -1808,15 +1894,19 @@ static int admac_probe(struct platform_device *pdev)
 
 	/*
 	 * The controller has 4 IRQ outputs. Try them all until
-	 * we find one we can use.
+	 * we find one we can use, preserving -EPROBE_DEFER across
+	 * trailing absent slots.
 	 */
 	for (i = 0; i < IRQ_NOUTPUTS; i++) {
-		irq = platform_get_irq_optional(pdev, i);
-		if (irq >= 0) {
+		irqs[i] = platform_get_irq_optional(pdev, i);
+		if (irqs[i] >= 0) {
+			irq = irqs[i];
 			ad->irq_index = i;
 			break;
 		}
 	}
+	if (i == IRQ_NOUTPUTS)
+		irq = admac_select_irq_from(irqs, &ad->irq_index);
 
 	if (irq < 0)
 		return dev_err_probe(&pdev->dev, irq, "no usable interrupt\n");
@@ -1907,7 +1997,7 @@ static int admac_probe(struct platform_device *pdev)
 
 	dev_info(&pdev->dev, "Audio DMA Controller\n");
 	device_enable_async_suspend(ad->dev);
-	pm_runtime_put_autosuspend(ad->dev);
+	admac_pm_put(ad);
 
 	return 0;
 

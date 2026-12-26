@@ -343,7 +343,8 @@ class RootPrivateTransaction(unittest.TestCase):
                 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.mkdir(mode=0o700); (p/"transaction.conf").write_text("[options]\\nIgnorePkg = *\\n")',
                 str(private)], check=True)
             try:
-                self.assertFalse(config.is_file())
+                # Not Path.is_file(): before Python 3.14 it raises PermissionError here.
+                self.assertFalse(os.path.isfile(config))
                 checks = [line.strip() for line in INSTALLER.read_text().splitlines()
                           if '|| die "missing admitted' in line and 'transaction' in line]
                 self.assertEqual(len(checks), 2)

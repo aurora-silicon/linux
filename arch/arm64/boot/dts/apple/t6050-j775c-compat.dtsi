@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * What the J775c's tree describes differently from the shared T6050 files, block by block.
+ *
+ * The board was described on its own before it used those files, and its tree has to stay as the
+ * installed Aura b6e6faf4 boot loader was used with it until the shared description has been tried
+ * there (Documentation/devicetree/apple-j775c-compatibility.rst). An entry records a difference,
+ * not a finding about the hardware: drop it once that part has been tested on a J775c. Only
+ * t6050-j775c.dts includes this, last.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/*
+ * The USB4 routers. This tree has no DP IN pixel clocks or interrupts for the DP tunnels, and
+ * carries no router, NHI, DART or tunnel tunables and only placeholder host DROMs: the loader fills
+ * the DART tables by address and the PCIe-C tables through the usb4-N-pcie aliases.
+ */
+&ps_atc0_common_dp_0 {
+	status = "disabled";
+};
+
+&ps_atc0_common_dp_1 {
+	status = "disabled";
+};
+
+&ps_atc0_common_dp_2 {
+	status = "disabled";
+};
+
+&ps_atc0_common_dp_3 {
+	status = "disabled";
+};
+
+&atc0_phy {
+	reg = <0x2 0xa3000000 0x0 0x2c000>,
+	      <0x2 0xa2a90000 0x0 0x4000>,
+	      <0x2 0xa2800000 0x0 0x4000>,
+	      <0x2 0xa3200000 0x0 0x4000>,
+	      <0x2 0xa3244000 0x0 0x4000>,
+	      <0x2 0xa0000000 0x0 0x8000>,
+	      <0x2 0xa0020000 0x0 0x4000>,
+	      <0x2 0xa3250000 0x0 0x4000>,
+	      <0x2 0xa3140000 0x0 0x4000>,
+	      <0x2 0xa30c0000 0x0 0x10000>,
+	      <0x2 0xa2a84000 0x0 0x4000>;
+	reg-names = "core", "usb2phy", "usb2-digital", "reset", "fabric", "axi2af", "lioa",
+		    "common-cfg", "usb-control", "firmware-data", "pipehandler";
+	power-domains = <&ps_atc0_usb_aon>, <&ps_atc0_common>, <&ps_atc0_phymxwrap>,
+			<&ps_atc0_usb>;
+	power-domain-names = "usb-aon", "common", "wrapper", "usb";
+	/delete-property/ status;
+};
+
+&usb0_dart {
+	/delete-property/ apple,dma-range;
+};
+
+&usb0_dart1 {
+	/delete-property/ apple,dma-range;
+};
+
+&atc0_dpxbar {
+	/delete-property/ power-domains;
+	/delete-property/ power-domain-names;
+};
+
+&atc1_dpxbar {
+	/delete-property/ power-domains;
+	/delete-property/ power-domain-names;
+};
+
+&atc3_dpxbar {
+	/delete-property/ power-domains;
+	/delete-property/ power-domain-names;
+};
+
+&acio0 {
+	/delete-property/ interrupts;
+	/delete-property/ interrupt-names;
+	/delete-property/ apple,tunable-rc;
+};
+
+&acio0_dart {
+	/delete-property/ apple,tunable;
+	/delete-property/ status;
+};
+
+&acio0_nhi {
+	apple,thunderbolt-drom = [00];
+	/delete-property/ apple,tunable-nhi;
+	/delete-property/ status;
+};
+
+&apciec0_dart {
+	/delete-property/ apple,tunable;
+	/delete-property/ status;
+};
+
+&apciec0 {
+	/delete-property/ apple,tunable-debug;
+	/delete-property/ apple,tunable-rc;
+	/delete-property/ apple,tunable-fabric;
+	/delete-property/ status;
+};
+
+&apciec0_port {
+	/delete-property/ apple,tunable;
+};
+
+&acio1 {
+	/delete-property/ apple,tunable-rc;
+};
+
+&acio1_dart {
+	/delete-property/ apple,tunable;
+};
+
+&acio1_nhi {
+	apple,thunderbolt-drom = [00];
+	/delete-property/ apple,tunable-nhi;
+};
+
+&apciec1_dart {
+	/delete-property/ apple,tunable;
+};
+
+&apciec1 {
+	/delete-property/ apple,tunable-debug;
+	/delete-property/ apple,tunable-rc;
+	/delete-property/ apple,tunable-fabric;
+};
+
+&apciec1_port {
+	/delete-property/ apple,tunable;
+};
+
+&apciec0_piodma {
+	/delete-property/ interrupt-parent;
+};
+
+&apciec1_piodma {
+	/delete-property/ interrupt-parent;
+};
+
+&apciec2_piodma {
+	/delete-property/ interrupt-parent;
+};
+
+/* The PD controllers' bus, without its fault queue and interrupt */
+&nub_spmi_a0 {
+	reg = <0x2 0x8a188000 0x0 0x4000>;
+	/delete-property/ interrupt-controller;
+	/delete-property/ #interrupt-cells;
+	/delete-property/ interrupt-parent;
+	/delete-property/ interrupts;
+	status = "okay";
+};
+
+/*
+ * Nodes enabled with an explicit status here and by its absence in the shared files, or the other
+ * way around
+ */
+&ps_atc1_common {
+	status = "okay";
+};
+
+&ps_atc1_usb_aon {
+	status = "okay";
+};
+
+&ps_atc1_usb {
+	status = "okay";
+};
+
+&ps_atc1_phymxwrap {
+	status = "okay";
+};
+
+&atc1_phy_mbox {
+	status = "okay";
+};
+
+&atc1_phy {
+	status = "okay";
+};
+
+&usb_drd1 {
+	status = "okay";
+};
+
+&usb_drd1_dart_0 {
+	status = "okay";
+};
+
+&usb_drd1_dart_1 {
+	status = "okay";
+};
+
+&hpm2 {
+	status = "okay";
+};
+
+&acio2_mbox {
+	status = "okay";
+};
+
+&acio2 {
+	status = "okay";
+};
+
+&cio_reconfig0 {
+	status = "okay";
+};
+
+&ps_auss {
+	status = "okay";
+};
+
+&ps_atc3_common {
+	status = "okay";
+};
+
+&ps_atc3_usb_aon {
+	status = "okay";
+};
+
+&ps_atc3_usb {
+	status = "okay";
+};
+
+&ps_atc3_phymxwrap {
+	status = "okay";
+};
+
+&atc3_phy_mbox {
+	status = "okay";
+};
+
+&atc3_phy {
+	status = "okay";
+};
+
+&usb_drd3 {
+	status = "okay";
+};
+
+&usb_drd3_dart_0 {
+	status = "okay";
+};
+
+&usb_drd3_dart_1 {
+	status = "okay";
+};
+
+&hpm0 {
+	/delete-property/ status;
+};
+
+&atc0_phy_mbox {
+	/delete-property/ status;
+};
+
+&acio0_pcie_tunnel {
+	/delete-property/ status;
+};
+
+&aic_timebase {
+	/delete-property/ status;
+};
+
+/* The display ADMACs, as the older T8140 kind, and their DARTs */
+&ps_dispext0_adma {
+	/delete-property/ status;
+};
+
+&dispext0_isoc_dart {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&admac_dispext0 {
+	compatible = "apple,t6050-admac", "apple,t8140-admac";
+	/delete-property/ apple,admac-control;
+};
+
+&ps_dispext1_adma {
+	/delete-property/ status;
+};
+
+&dispext1_isoc_dart {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&admac_dispext1 {
+	compatible = "apple,t6050-admac", "apple,t8140-admac";
+	/delete-property/ apple,admac-control;
+};
+
+/* dcpext2 and dcpext3 stay bare inventory: no DMA windows, scratch or ADMAC power domain */
+&dcpext2 {
+	/delete-property/ apple,bw-scratch;
+	/delete-property/ apple,dcp-index;
+	/delete-property/ apple,clock-ids;
+};
+
+&dcpext2_dart {
+	/delete-property/ apple,dma-range;
+};
+
+&dispext2_dart {
+	reg = <0x3 0x2300000 0x0 0xc000>, <0x3 0x2314000 0x0 0x4000>;
+	/delete-property/ apple,dma-range;
+};
+
+&dispext2_isoc_dart {
+	/delete-property/ power-domains;
+};
+
+&admac_dispext2 {
+	compatible = "apple,t6050-admac", "apple,t8140-admac";
+	/delete-property/ power-domains;
+	/delete-property/ apple,dma-range;
+	/delete-property/ apple,admac-control;
+};
+
+&dcpext3 {
+	/delete-property/ apple,bw-scratch;
+	/delete-property/ apple,dcp-index;
+	/delete-property/ apple,clock-ids;
+};
+
+&dcpext3_dart {
+	/delete-property/ apple,dma-range;
+};
+
+&dispext3_dart {
+	reg = <0x3 0x6300000 0x0 0xc000>, <0x3 0x6314000 0x0 0x4000>;
+	/delete-property/ apple,dma-range;
+};
+
+&dispext3_isoc_dart {
+	/delete-property/ power-domains;
+};
+
+&admac_dispext3 {
+	compatible = "apple,t6050-admac", "apple,t8140-admac";
+	/delete-property/ power-domains;
+	/delete-property/ apple,dma-range;
+	/delete-property/ apple,admac-control;
+};
+
+/delete-node/ &ps_dispext2_adma;
+/delete-node/ &ps_dispext3_adma;
+
+/* The AOP has no sensor children and no setup mailbox */
+/delete-node/ &aop_als;
+/delete-node/ &aop_las;
+/delete-node/ &aop_setup_mbox;
+
+/* No interrupts and no NFC reader on the AOP SPMI bus */
+&aop_spmi0 {
+	/delete-property/ interrupt-controller;
+	/delete-property/ #interrupt-cells;
+	/delete-property/ interrupt-parent;
+};
+
+/delete-node/ &stockholm;
+
+/* The GPU bus and its power states */
+&gpu_bus {
+	/delete-property/ interrupt-parent;
+};
+
+&ps_afr {
+	/delete-property/ apple,min-state;
+};
+
+&ps_gfx {
+	/delete-property/ apple,min-state;
+};
+
+/*
+ * The Neural Engine is ane@508000000 here, and the inventory's neural-processor@508000000 stays
+ * beside it, disabled.
+ */
+&die0 {
+	ane: ane@508000000 {
+		compatible = "apple,t6050-ane";
+		reg = <0x5 0x08000000 0x0 0x2000000>,
+		      <0x2 0x80900000 0x0 0x18000>,
+		      <0x2 0x80921590 0x0 0x34>,
+		      <0x5 0x84000000 0x0 0x2000000>;
+		reg-names = "engine", "pmgr", "pwgate", "xl";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 954 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 0 967 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&ane0_dart 0>, <&ane0_dart1 0>, <&ane0_dart2 0>;
+		dma-coherent;
+		power-domains = <&ps_ane_sys>;
+		memory-region = <&ane_fw_text>, <&ane_fw_data>;
+		memory-region-names = "firmware-text", "firmware-data";
+		apple,ane-type = <0x220>;
+		apple,firmware-preloaded;
+		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c0000>;
+		apple,dapf-ranges = /bits/ 64 <0x2809003a8 0x2809003ab
+					       0x2809003c0 0x2809003d3
+					       0x581668000 0x581668003
+					       0x2302668000 0x2302668003
+					       0x6302668000 0x6302668003>;
+		apple,clpc = <&clpc>;
+		performance-domains = <&cpufreq_pc>;
+		status = "okay";
+	};
+};
+
+&ane0 {
+	reg = <0x5 0x08000000 0x0 0x2000000>,
+	      <0x2 0x80900000 0x0 0x18000>,
+	      <0x2 0x80920000 0x0 0x4000>,
+	      <0x2 0x84240000 0x0 0x40000>,
+	      <0x2 0x12000000 0x0 0xff4000>,
+	      <0x5 0x84000000 0x0 0x2000000>,
+	      <0x2 0x88374000 0x0 0x4000>;
+	reg-names = "engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-3", "aux-4";
+	power-domains = <&ps_ane_cpu>;
+	status = "disabled";
+	/delete-property/ dma-coherent;
+	/delete-property/ apple,firmware-preloaded;
+	/delete-property/ apple,firmware-iovas;
+	/delete-property/ apple,dapf-ranges;
+	/delete-property/ memory-region;
+	/delete-property/ memory-region-names;
+};
+
+&ane0_dart {
+	reg-names = "dart", "auxiliary";
+	/delete-property/ apple,dma-range;
+	/delete-property/ apple,bypass-sids;
+};
+
+&ane0_dart1 {
+	/delete-property/ apple,dma-range;
+	/delete-property/ apple,bypass-sids;
+};
+
+&ane0_dart2 {
+	/delete-property/ apple,dma-range;
+	/delete-property/ apple,bypass-sids;
+};
+
+&ps_ane_sys {
+	label = "ane_sys";
+	/delete-property/ power-domains;
+};
+
+&ps_ane_cpu {
+	/delete-property/ power-domains;
+};
+
+&ps_fab9_soc {
+	status = "disabled";
+	/delete-property/ apple,firmware-owned;
+};
+
+/* The second ProRes engine is not used, and its DART keeps the inventory's second bank */
+/delete-node/ &apr1;
+
+&apr1_dart {
+	reg = <0x23 0x0b020000 0x0 0xc000>, <0x2 0x74000000 0x0 0x4000>;
+	status = "disabled";
+	/delete-property/ apple,dma-range;
+};
+
+&ps_prores {
+	status = "disabled";
+};
+
+/* Inventory only this board's tree has */
+&die0 {
+	mailbox@4d067c000 {
+		compatible = "apple,t6050-secure-mailbox", "apple,secure-mailbox";
+		reg = <0x4 0xd067c000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 0 585 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 0 582 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&aop_dart 1>;
+		status = "disabled";
+	};
+
+	video-decoder@2308000000 {
+		compatible = "apple,t6050-avd", "apple,avd";
+		reg = <0x23 0x08000000 0x0 0x1404000>, <0x23 0x88090000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 0 2417 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 0 2418 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
+		power-domains = <&ps_avd_sys>;
+		clocks = <&peripheral_clocks 488>;
+		status = "disabled";
+	};
+};
+
+/*
+ * The RTC: the SMC's alone, with the PMU's alarm as a wakeup source (its peripheral interrupt 2 on
+ * nub-spmi0, edge, rising).
+ */
+/delete-node/ &pmu_rtc;
+
+/ {
+	aliases {
+		/delete-property/ rtc0;
+		/delete-property/ rtc1;
+	};
+};
+
+&pmu {
+	nvmem-layout {
+		rtc_ctrl: rtc-ctrl@2000 {
+			reg = <0x2000 0x1>;
+		};
+
+		rtc_alarm: rtc-alarm@2008 {
+			reg = <0x2008 0x4>;
+		};
+
+		rtc_alarm_mask: rtc-alarm-mask@200e {
+			reg = <0x200e 0x1>;
+		};
+	};
+};
+
+&smc_rtc {
+	nvmem-cells = <&rtc_offset>, <&rtc_ctrl>, <&rtc_alarm>, <&rtc_alarm_mask>;
+	nvmem-cell-names = "rtc_offset", "rtc_ctrl", "rtc_alarm", "rtc_alarm_mask";
+	interrupts-extended = <&nub_spmi0 2 IRQ_TYPE_EDGE_RISING>;
+	wakeup-source;
+};
+
+/* No fast-die limit on the CPU clusters */
+&cpufreq_mc0 {
+	/delete-property/ apple,fast-die-effort;
+};
+
+&cpufreq_mc1 {
+	/delete-property/ apple,fast-die-effort;
+};
+
+&cpufreq_pc {
+	/delete-property/ apple,fast-die-effort;
+};
+
+/* These PCIe DARTs hold a vote on APCIE_SYS_GP, as t6050-sdreader.dtsi gives dart_apcie1 */
+&dart_apcie0 {
+	power-domains = <&ps_apcie_sys_gp>;
+};
+
+&dart_apcie2 {
+	power-domains = <&ps_apcie_sys_gp>;
+};
+
+&dart_apcie3 {
+	power-domains = <&ps_apcie_sys_gp>;
+};
+
+/* The other I2C buses: disabled, on the peripheral clock and below the SIO domain */
+&ps_i2c0 {
+	power-domains = <&ps_sio>;
+	status = "disabled";
+};
+
+&ps_i2c4 {
+	power-domains = <&ps_sio>;
+	status = "disabled";
+};
+
+&ps_i2c5 {
+	power-domains = <&ps_sio>;
+	status = "disabled";
+};
+
+&ps_i2c6 {
+	power-domains = <&ps_sio>;
+	status = "disabled";
+};
+
+&ps_i2c7 {
+	power-domains = <&ps_sio>;
+	status = "disabled";
+};
+
+&ps_i2c8 {
+	power-domains = <&ps_sio>;
+	status = "disabled";
+};
+
+&i2c0 {
+	clocks = <&peripheral_clocks 4>;
+	status = "disabled";
+};
+
+&i2c4 {
+	clocks = <&peripheral_clocks 4>;
+	status = "disabled";
+};
+
+&i2c5 {
+	clocks = <&peripheral_clocks 4>;
+	status = "disabled";
+};
+
+&i2c6 {
+	clocks = <&peripheral_clocks 4>;
+	status = "disabled";
+};
+
+&i2c8 {
+	clocks = <&peripheral_clocks 4>;
+	status = "disabled";
+};
+
+/* Remaining differences: the watchdog, the PMP's power states and the nub GPIO */
+&wdt {
+	reg = <0x2 0x8836c000 0x0 0x4000>;
+	/delete-property/ reg-names;
+};
+
+&ps_pms {
+	/delete-property/ apple,always-on;
+};
+
+&ps_pmp {
+	/delete-property/ apple,always-on;
+};
+
+&ps_pms_sram {
+	/delete-property/ apple,always-on;
+};
+
+&nub_gpio0 {
+	/delete-property/ power-domains;
+	/delete-property/ interrupt-parent;
+};
+
+/delete-node/ &ps_nub_gpio;
+
+/*
+ * The caches sit below /cpus in this tree, under other names, and the CPU nodes carry no L1
+ * sizes. The loader prunes the CPUs that are not present.
+ */
+/ {
+	cpus {
+		T6050_M_L2(l2_cache_m00, l2-cache-m00);
+		T6050_M_L2(l2_cache_m01, l2-cache-m01);
+		T6050_P_L3(l3_cache_p0, l3-cache-p0);
+		T6050_P_L2(l2_cache_p0_0, l2-cache-p0-0, l3_cache_p0);
+		T6050_P_L2(l2_cache_p0_1, l2-cache-p0-1, l3_cache_p0);
+		T6050_P_L2(l2_cache_p0_2, l2-cache-p0-2, l3_cache_p0);
+		T6050_P_L2(l2_cache_p0_3, l2-cache-p0-3, l3_cache_p0);
+		T6050_P_L2(l2_cache_p0_4, l2-cache-p0-4, l3_cache_p0);
+		T6050_P_L2(l2_cache_p0_5, l2-cache-p0-5, l3_cache_p0);
+	};
+};
+
+#define J775C_CPU(cpu, l2)				\
+	&cpu {						\
+		next-level-cache = <&l2>;		\
+		/delete-property/ i-cache-size;		\
+		/delete-property/ d-cache-size;		\
+	}
+
+J775C_CPU(cpu0, l2_cache_m00);
+J775C_CPU(cpu1, l2_cache_m00);
+J775C_CPU(cpu2, l2_cache_m00);
+J775C_CPU(cpu3, l2_cache_m00);
+J775C_CPU(cpu4, l2_cache_m00);
+J775C_CPU(cpu5, l2_cache_m00);
+J775C_CPU(cpu6, l2_cache_m01);
+J775C_CPU(cpu7, l2_cache_m01);
+J775C_CPU(cpu8, l2_cache_m01);
+J775C_CPU(cpu9, l2_cache_m01);
+J775C_CPU(cpu10, l2_cache_m01);
+J775C_CPU(cpu11, l2_cache_m01);
+J775C_CPU(cpu12, l2_cache_p0_0);
+J775C_CPU(cpu13, l2_cache_p0_1);
+J775C_CPU(cpu14, l2_cache_p0_2);
+J775C_CPU(cpu15, l2_cache_p0_3);
+J775C_CPU(cpu16, l2_cache_p0_4);
+J775C_CPU(cpu17, l2_cache_p0_5);
+
+/delete-node/ &l2_cache_mc0;
+/delete-node/ &l2_cache_mc1;
+/delete-node/ &l2_cache_p0;
+/delete-node/ &l2_cache_p1;
+/delete-node/ &l2_cache_p2;
+/delete-node/ &l2_cache_p3;
+/delete-node/ &l2_cache_p4;
+/delete-node/ &l2_cache_p5;
+/delete-node/ &l3_cache_pc;

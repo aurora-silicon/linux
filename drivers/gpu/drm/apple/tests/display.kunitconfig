@@ -16,6 +16,9 @@ CONFIG_SND=y
 CONFIG_DMADEVICES=y
 CONFIG_DRM_APPLE_AUDIO=y
 CONFIG_DRM_APPLE_DCP_T6030_AUDIO=y
+CONFIG_TYPEC=y
+CONFIG_MFD_MACSMC=y
+CONFIG_DRM_APPLE_DCP_T8152=y
 # The firmware message parsers and the IOMFB callback dispatcher (iomfb-parser-test.c).
 CONFIG_DRM_APPLE_PARSER_KUNIT_TEST=y
 # The firmware 27 sleep cases in dcp-firmware-test.c.
@@ -26,3 +29,9 @@ CONFIG_APPLE_SOC_SLEEP=y
 # RTKit IOReport buffer parser and AP DPTX AUX controller framing.
 CONFIG_DRM_APPLE_M4_IOREPORT_KUNIT_TEST=y
 CONFIG_DRM_APPLE_DPTX_AUX_KUNIT_TEST=y
+# The fixed DP PHY's init and power counts in dcp-firmware-test.c.
+CONFIG_GENERIC_PHY=y
+# The scanout allocation cases in iomfb_iboot.c.
+CONFIG_TYPEC=y
+CONFIG_MFD_MACSMC=y
+CONFIG_DRM_APPLE_DCP_T8152=y

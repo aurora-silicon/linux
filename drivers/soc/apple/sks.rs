@@ -34,6 +34,16 @@ impl<'a> KeybagCreateIntent<'a> {
     fn sending(&mut self) {
         self.sent = true;
     }
+
+    /// A completed create that the enclave answered with a non-zero status
+    /// created nothing, so the persisted intent must not block the next
+    /// attempt: without this, every later seal fails with EEXIST. Any other
+    /// failure (timeout, no answer) keeps the intent and stays fail-closed.
+    fn answered(&mut self, status: i8) {
+        if status != 0 {
+            self.sent = false;
+        }
+    }
 }
 
 impl Drop for KeybagCreateIntent<'_> {
@@ -42,7 +52,7 @@ impl Drop for KeybagCreateIntent<'_> {
             if let Err(e) = keybag::mark_refused(self.slot) {
                 dev_err_ratelimited!(
                     self.dev,
-                    "sks: cannot mark unsent keybag create retryable: {:?}\n",
+                    "sks: cannot mark unsent or refused keybag create retryable: {:?}\n",
                     e
                 );
             }
@@ -669,33 +679,11 @@ impl SepData {
 
     fn sks_req_create_identity_keybag(
         &self,
+        form: &profile::KeybagCreate,
         secret: &[u8],
         uuid: &[u8; crate::sks::SKS_IDENTITY_UUID_LEN],
-        proof: keybag::NoStoredKeyBag,
     ) -> Result<SksRequest> {
-        if proof.slot() != keybag::Slot::Identity {
-            return Err(EINVAL);
-        }
-        // The 13.5 and variant-5 key stores encode the identity bag
-        // differently; the profile carries the field values (see
-        // profile::KeybagCreate). On 13.5 the request is: secret, an empty
-        // second blob and the 16-byte identity UUID, nothing after it, decoded
-        // as an exact-length message.
-        let enc = &self.profile.keybag_create;
-        let mut body = image::Body::new();
-        body.put_u32(enc.variant)?;
-        body.put_u64(crate::sks::SKS_CLIENT_ID)?;
-        body.put_u32(enc.bag_type)?;
-        body.put_i32(enc.arg)?;
-        body.put_blob(secret)?;
-        body.put_blob(&[])?;
-        body.put_blob(uuid)?;
-        if self.profile.key_store == profile::KeyStore::Variant5 {
-            body.put_blob(&[])?;
-            body.put_u64(0)?;
-            body.put_u64(0)?;
-            body.put_blob(&[])?;
-        }
+        let body = form.body(secret, uuid)?;
         let img = image::build_request(self.sks_ipc_version(), self.sks_timestamp_us(), &body)?;
         let len = self.sks_image_len(&img)?;
         let msg = crate::sks::encode_sks_create(self.sks_next_seq(), len).ok_or(EINVAL)?;
@@ -704,23 +692,6 @@ impl SepData {
             msg,
             img,
         })
-    }
-
-    // A completed CREATE_KEYBAG that the enclave answered with a non-zero
-    // status created nothing, so the persisted intent must not block the next
-    // attempt: without this, every later seal fails with EEXIST. Any other
-    // failure (timeout, no answer) keeps the intent and stays fail-closed.
-    fn sks_mark_create_refused(&self, slot: keybag::Slot, status: i8) {
-        if status == 0 {
-            return;
-        }
-        if let Err(e) = keybag::mark_refused(slot) {
-            dev_err_ratelimited!(
-                self.dev,
-                "sks: cannot mark refused keybag create retryable: {:?}\n",
-                e
-            );
-        }
     }
 
     /// The no-bag proof for an unfinished create, if Linux's list shows it
@@ -745,6 +716,57 @@ impl SepData {
             "sks: an earlier CREATE_KEYBAG never completed and left no record; creating the identity keybag again\n"
         );
         Some(proof)
+    }
+
+    /// Sends one identity `CREATE_KEYBAG` (see [`crate::identity_create`]).
+    fn sks_send_identity_create(
+        &self,
+        form: &profile::KeybagCreate,
+        secret: &[u8],
+        uuid: &[u8; crate::sks::SKS_IDENTITY_UUID_LEN],
+        intent: &mut KeybagCreateIntent<'_>,
+    ) -> Option<crate::identity_create::Answer> {
+        let request = match self.sks_req_create_identity_keybag(form, secret, uuid) {
+            Ok(request) => request,
+            Err(e) => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sks: cannot build identity keybag request: {:?}\n",
+                    e
+                );
+                return None;
+            }
+        };
+        if *form != self.profile.keybag_create {
+            dev_notice_ratelimited!(
+                self.dev,
+                "sks: the enclave will not keep an identity keybag; creating one Linux stores\n"
+            );
+        }
+        let touches = self.xart_touches.load(Relaxed);
+        intent.sending();
+        // The setup window's host writes and flushes land inside this
+        // exchange, so it gets the 13.5 key store's longer wait.
+        let exchanged = self.sks_exchange_patient(
+            request.name,
+            request.msg,
+            &request.img,
+            SKS_TIMEOUT_13_MS,
+            true,
+            false,
+        );
+        let Some(out) = exchanged else {
+            dev_err_ratelimited!(
+                self.dev,
+                "sks: CREATE_KEYBAG exchange did not complete (buffers unregistered, wedged, or OOL write failed)\n"
+            );
+            return None;
+        };
+        intent.answered(out.reply.status);
+        Some(crate::identity_create::Answer {
+            xart_touched: self.xart_touches.load(Relaxed) != touches,
+            out,
+        })
     }
 
     pub(crate) fn sks_provision_identity_keybag(&self) -> bool {
@@ -792,36 +814,14 @@ impl SepData {
         uuid[6] = (uuid[6] & 0x0f) | 0x40;
         uuid[8] = (uuid[8] & 0x3f) | 0x80;
 
-        let request = match self.sks_req_create_identity_keybag(&secret, &uuid, proof) {
-            Ok(request) => request,
-            Err(e) => {
-                dev_err_ratelimited!(
-                    self.dev,
-                    "sks: cannot build identity keybag request: {:?}\n",
-                    e
-                );
-                return false;
-            }
-        };
-        intent.sending();
-        // The window's host writes and flushes land inside this exchange, so
-        // it gets the 13.5 key store's longer wait. Hold the setup window
-        // across CREATE_KEYBAG and COPY_KEYBAG, and arm first activation only
-        // once the new identity keybag is persisted.
+        // Hold the setup window across CREATE_KEYBAG and COPY_KEYBAG, and arm
+        // first activation only once the new identity keybag is persisted.
         let mut setup_window = crate::xart_guard::KeybagSetupWindow::open();
-        let exchanged = self.sks_exchange_patient(
-            request.name,
-            request.msg,
-            &request.img,
-            SKS_TIMEOUT_13_MS,
-            true,
-            false,
-        );
-        let Some(out) = exchanged else {
-            dev_err_ratelimited!(
-                self.dev,
-                "sks: CREATE_KEYBAG exchange did not complete (buffers unregistered, wedged, or OOL write failed)\n"
-            );
+        let first = &self.profile.keybag_create;
+        let created = crate::identity_create::create(proof, first, |form| {
+            self.sks_send_identity_create(form, &secret, &uuid, &mut intent)
+        });
+        let Some((form, out)) = created else {
             return false;
         };
         let Some(body) = self.sks_report_response(crate::sks::SKS_CREATE_NAME, &out) else {
@@ -832,67 +832,42 @@ impl SepData {
                 out.response.len(),
                 out.reply.response_size
             );
-            self.sks_mark_create_refused(slot, out.reply.status);
             return false;
         };
-        // 13.5 replies with the struct version and the handle alone; the
-        // variant-5 reply adds a blob.
-        let reply_min = match self.profile.key_store {
-            profile::KeyStore::Sepos13 { .. } => 8,
-            profile::KeyStore::Variant5 => 12,
-        };
-        if out.reply.status != 0 || body.len() < reply_min {
+        if out.reply.status != 0 {
             dev_err_ratelimited!(
                 self.dev,
                 "sks: CREATE_KEYBAG failed: mailbox {}, body {} bytes\n",
                 out.reply.status,
                 body.len()
             );
-            self.sks_mark_create_refused(slot, out.reply.status);
             return false;
         }
-        let variant = u32::from_le_bytes(body[0..4].try_into().unwrap());
-        let raw_handle = i32::from_le_bytes(body[4..8].try_into().unwrap());
-        let end = match self.profile.key_store {
-            profile::KeyStore::Sepos13 { .. } => 8,
-            profile::KeyStore::Variant5 => {
-                let Some((_fv_data, end)) = image::read_blob(body, 8) else {
-                    dev_err_ratelimited!(
-                        self.dev,
-                        "sks: CREATE_KEYBAG reply has no fv_data blob at offset 8 (body {} bytes)\n",
-                        body.len()
-                    );
-                    return false;
-                };
-                end
-            }
-        };
-        if variant != self.profile.keybag_create.variant || raw_handle < 0 || end != body.len()
-        {
+        let Some(handle) = form.handle_from(body) else {
             dev_err_ratelimited!(
                 self.dev,
-                "sks: invalid CREATE_KEYBAG reply: variant {}, handle {}\n",
-                variant,
-                raw_handle
+                "sks: invalid CREATE_KEYBAG reply to variant {}: body {} bytes, first words {:?} {:?}\n",
+                form.variant,
+                body.len(),
+                image::operation_status(body),
+                body.get(4..).and_then(image::operation_status)
             );
             return false;
-        }
-        let handle = crate::sks::KeyBagHandle::from_create_reply(raw_handle);
+        };
         if let Some(window) = setup_window.as_mut() {
             window.enter_copy_phase();
         }
-        // An identity create reads no UUID back: 13.5 names the identity by the
-        // UUID it was created with, and saving the identity is
-        // just the copy below, then the unload.
-        let bag_uuid = match self.profile.key_store {
-            profile::KeyStore::Sepos13 { .. } => None,
-            profile::KeyStore::Variant5 => {
-                let Some(bag_uuid) = self.sks_read_uuid(handle) else {
-                    dev_err_ratelimited!(self.dev, "sks: could not read the new keybag's UUID back\n");
-                    return false;
-                };
-                Some(bag_uuid)
-            }
+        // A bag the enclave keeps is named by the UUID it was created with, so
+        // none is read back: saving the identity is just the copy below, then
+        // the unload. One the host stores is loaded from its wrapped copy.
+        let bag_uuid = if form.kept_by_enclave() {
+            None
+        } else {
+            let Some(bag_uuid) = self.sks_read_uuid(handle) else {
+                dev_err_ratelimited!(self.dev, "sks: could not read the new keybag's UUID back\n");
+                return false;
+            };
+            Some(bag_uuid)
         };
         let Some(out) = self.sks_send(self.sks_req_copy_keybag(handle)) else {
             dev_err_ratelimited!(self.dev, "sks: COPY_KEYBAG of the new identity keybag got no reply\n");

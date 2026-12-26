@@ -92,7 +92,8 @@ const _: () = assert!(barrier::SIZE * (1 + sizes::COMPUTE_PIPES) <= super::hw::P
 /// Per-unit compute UMA manager descriptor, counter, and pool for SCS compute units.
 pub(crate) struct PrivateComputeUma {
     pub(crate) descriptor: Arc<FwObject>,
-    pub(crate) pool: Arc<FwObject>,
+    /// The memory behind the seeds. The driver only keeps it alive and mapped.
+    pub(crate) _pool: Arc<FwObject>,
     pub(crate) pool_state: Arc<FwObject>,
     pub(crate) page_list: Arc<FwObject>,
     pub(crate) counter: Arc<FwObject>,
@@ -440,7 +441,7 @@ impl ComputeSlot {
             )?,
             private_uma: Some(PrivateComputeUma {
                 descriptor,
-                pool,
+                _pool: pool,
                 pool_state,
                 page_list,
                 counter,
@@ -1239,6 +1240,7 @@ pub(crate) struct ScrubQueue {
 }
 
 impl ScrubQueue {
+    #[cfg(test)]
     pub(crate) const fn new() -> Self {
         Self {
             slots: [const { None }; sizes::RENDER_SLOTS],

@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-SRC = (ROOT / 'drivers/soc/apple/mcc.c').read_text()
+SRC = (ROOT / 'drivers/memory/apple/mcc.c').read_text()
 
 
 def function(name):
@@ -210,7 +210,7 @@ int main(void)
 '''
 
 # The detach notifier in mcc-boot-dma.c, against an enabled controller.
-BOOT = (ROOT / 'drivers/soc/apple/mcc-boot-dma.c').read_text()
+BOOT = (ROOT / 'drivers/memory/apple/mcc-boot-dma.c').read_text()
 HDR = (ROOT / 'include/linux/soc/apple/mcc.h').read_text()
 LOSES = 'return !scanout || !scanout->retired;'
 assert BOOT.count(LOSES) == 1

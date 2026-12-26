@@ -318,15 +318,14 @@ static bool brcmf_is_ssid_active(struct cfg80211_ssid *ssid,
 {
 	int i;
 
-	if (!ssid || !req->ssids || !req->n_ssids)
+	if (!ssid || !req || !req->ssids || !req->n_ssids ||
+	    ssid->ssid_len > IEEE80211_MAX_SSID_LEN)
 		return false;
 
 	for (i = 0; i < req->n_ssids; i++) {
-		if (ssid->ssid_len == req->ssids[i].ssid_len) {
-			if (!strncmp(ssid->ssid, req->ssids[i].ssid,
-				     ssid->ssid_len))
-				return true;
-		}
+		if (ssid->ssid_len == req->ssids[i].ssid_len &&
+		    !memcmp(ssid->ssid, req->ssids[i].ssid, ssid->ssid_len))
+			return true;
 	}
 	return false;
 }
@@ -420,6 +419,9 @@ static int brcmf_pno_prep_fwconfig(struct brcmf_if *ifp,
 	int i, err, chidx;
 
 	*buckets = NULL;
+	if (!scan_freq)
+		return -EINVAL;
+
 	fw_buckets = kzalloc_objs(*fw_buckets, pi->n_reqs);
 	if (!fw_buckets)
 		return -ENOMEM;
@@ -434,10 +436,8 @@ static int brcmf_pno_prep_fwconfig(struct brcmf_if *ifp,
 		}
 		fw_buckets[i].bucket_end_index = chidx - 1;
 		fw_buckets[i].bucket_freq_multiple =
-			sr->scan_plans[0].interval / scan_freq;
-		/* assure period is non-zero */
-		if (!fw_buckets[i].bucket_freq_multiple)
-			fw_buckets[i].bucket_freq_multiple = 1;
+			clamp_t(u32, sr->scan_plans[0].interval / scan_freq,
+				1, U8_MAX);
 		fw_buckets[i].flag = BRCMF_PNO_REPORT_NO_BATCH;
 	}
 
@@ -715,14 +715,17 @@ brcmf_get_netinfo_v3_array(void*pfn_v3_data)
 
 static u32 brcmf_pno_get_bucket_map(void *data, int idx, struct brcmf_pno_info *pi)
 {
-	struct brcmf_pno_net_info_le *netinfo_start =
-		brcmf_get_netinfo_array(data);
+	struct brcmf_pno_net_info_le *netinfo_start;
 	struct brcmf_pno_net_info_le *ni;
 	struct cfg80211_sched_scan_request *req;
 	struct cfg80211_match_set *ms;
 	u32 bucket_map = 0;
 	int i, j;
 
+	if (!data || !pi)
+		return 0;
+
+	netinfo_start = brcmf_get_netinfo_array(data);
 	if (!netinfo_start)
 		return 0;
 
@@ -736,7 +739,9 @@ static u32 brcmf_pno_get_bucket_map(void *data, int idx, struct brcmf_pno_info *
 			continue;
 		for (j = 0; j < req->n_match_sets; j++) {
 			ms = &req->match_sets[j];
-			if (ms->ssid.ssid_len == ni->SSID_len &&
+			if (ms->ssid.ssid_len &&
+			    ms->ssid.ssid_len <= IEEE80211_MAX_SSID_LEN &&
+			    ms->ssid.ssid_len == ni->SSID_len &&
 			    !memcmp(ms->ssid.ssid, ni->SSID, ni->SSID_len)) {
 				bucket_map |= BIT(i);
 				break;
@@ -754,13 +759,18 @@ static u32 brcmf_pno_get_bucket_map(void *data, int idx, struct brcmf_pno_info *
 
 static u32 brcmf_pno_get_bucket_map_v3(void *data, int idx, struct brcmf_pno_info *pi)
 {
-	struct brcmf_pno_net_info_v3_le *netinfo_v3_start =
-		brcmf_get_netinfo_v3_array(data);
-	struct brcmf_pno_net_info_v3_le *ni = &netinfo_v3_start[idx];
+	struct brcmf_pno_net_info_v3_le *netinfo_v3_start;
+	struct brcmf_pno_net_info_v3_le *ni;
 	struct cfg80211_sched_scan_request *req;
 	struct cfg80211_match_set *ms;
 	u32 bucket_map = 0;
 	int i, j;
+
+	if (!data || !pi)
+		return 0;
+
+	netinfo_v3_start = brcmf_get_netinfo_v3_array(data);
+	ni = &netinfo_v3_start[idx];
 
 	mutex_lock(&pi->req_lock);
 	for (i = 0; i < pi->n_reqs; i++) {
@@ -770,7 +780,9 @@ static u32 brcmf_pno_get_bucket_map_v3(void *data, int idx, struct brcmf_pno_inf
 			continue;
 		for (j = 0; j < req->n_match_sets; j++) {
 			ms = &req->match_sets[j];
-			if (ms->ssid.ssid_len == ni->SSID_len &&
+			if (ms->ssid.ssid_len &&
+			    ms->ssid.ssid_len <= IEEE80211_MAX_SSID_LEN &&
+			    ms->ssid.ssid_len == ni->SSID_len &&
 			    !memcmp(ms->ssid.ssid, ni->SSID, ni->SSID_len)) {
 				bucket_map |= BIT(i);
 				break;
@@ -806,6 +818,11 @@ static int brcmf_pno_validate_pfn_results_v3(void *data, u32 eventlen)
 
 	if (!data || eventlen < hdrlen) {
 		brcmf_err("insufficient event data\n");
+		return -EINVAL;
+	}
+	if (le32_to_cpu(scanresult->version) != BRCMF_PNO_VERSION_3) {
+		brcmf_err("unexpected PNO v3 result version %u\n",
+			  le32_to_cpu(scanresult->version));
 		return -EINVAL;
 	}
 	datalen = eventlen - hdrlen;
@@ -1336,6 +1353,195 @@ static void brcmf_pno_test_v3_result_band(struct kunit *test)
 	}
 }
 
+static void brcmf_pno_test_v3_version_check(struct kunit *test)
+{
+	struct {
+		struct brcmf_pno_scanresults_v3_le hdr;
+		struct brcmf_pno_net_info_v3_le entry;
+	} res = {
+		.hdr = {
+			.version = cpu_to_le32(BRCMF_PNO_VERSION_3),
+			.count = cpu_to_le32(1),
+		},
+	};
+
+	KUNIT_EXPECT_EQ(test,
+			brcmf_pno_validate_pfn_results_v3(&res, sizeof(res)),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_pno_validate_pfn_results_v3(&res,
+							  sizeof(res) - 1),
+			-EINVAL);
+
+	/* v1, v2, and unknown versions must be rejected by the v3 validator. */
+	res.hdr.version = cpu_to_le32(1);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_pno_validate_pfn_results_v3(&res, sizeof(res)),
+			-EINVAL);
+	res.hdr.version = cpu_to_le32(BRCMF_PNO_VERSION_2);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_pno_validate_pfn_results_v3(&res, sizeof(res)),
+			-EINVAL);
+	res.hdr.version = cpu_to_le32(99);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_pno_validate_pfn_results_v3(&res, sizeof(res)),
+			-EINVAL);
+}
+
+static void brcmf_pno_test_bucket_map_zero_len_ssid(struct kunit *test)
+{
+	static const u8 target_bssid[ETH_ALEN] = {
+		0x02, 0x11, 0x22, 0x33, 0x44, 0x55
+	};
+	static const u8 other_bssid[ETH_ALEN] = {
+		0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee
+	};
+	struct cfg80211_match_set ms = {};
+	struct cfg80211_sched_scan_request req = {
+		.match_sets = &ms,
+		.n_match_sets = 1,
+	};
+	struct brcmf_pno_info pi = {
+		.n_reqs = 1,
+		.reqs = { &req },
+	};
+	struct {
+		struct brcmf_pno_scanresults_v2_le hdr;
+		struct brcmf_pno_net_info_le entry;
+	} res_v2 = {
+		.hdr = {
+			.version = cpu_to_le32(BRCMF_PNO_VERSION_2),
+			.count = cpu_to_le32(1),
+		},
+	};
+	struct {
+		struct brcmf_pno_scanresults_v3_le hdr;
+		struct brcmf_pno_net_info_v3_le entry;
+	} res_v3 = {
+		.hdr = {
+			.version = cpu_to_le32(BRCMF_PNO_VERSION_3),
+			.count = cpu_to_le32(1),
+		},
+	};
+
+	mutex_init(&pi.req_lock);
+	memcpy(ms.bssid, target_bssid, ETH_ALEN);
+	ms.ssid.ssid_len = 0;
+
+	/* Hidden-SSID AP with a different BSSID must not match BSSID-only set. */
+	res_v2.entry.SSID_len = 0;
+	memcpy(res_v2.entry.bssid, other_bssid, ETH_ALEN);
+	KUNIT_EXPECT_EQ(test, brcmf_pno_get_bucket_map(&res_v2, 0, &pi), 0U);
+
+	res_v3.entry.SSID_len = 0;
+	memcpy(res_v3.entry.bssid, other_bssid, ETH_ALEN);
+	KUNIT_EXPECT_EQ(test, brcmf_pno_get_bucket_map_v3(&res_v3, 0, &pi), 0U);
+
+	/* Hidden-SSID AP with the matching BSSID still matches both v2 and v3. */
+	memcpy(res_v2.entry.bssid, target_bssid, ETH_ALEN);
+	KUNIT_EXPECT_EQ(test, brcmf_pno_get_bucket_map(&res_v2, 0, &pi), 1U);
+
+	memcpy(res_v3.entry.bssid, target_bssid, ETH_ALEN);
+	KUNIT_EXPECT_EQ(test, brcmf_pno_get_bucket_map_v3(&res_v3, 0, &pi), 1U);
+
+	/* NULL pointers return 0 cleanly. */
+	KUNIT_EXPECT_EQ(test, brcmf_pno_get_bucket_map(NULL, 0, &pi), 0U);
+	KUNIT_EXPECT_EQ(test, brcmf_pno_get_bucket_map_v3(NULL, 0, &pi), 0U);
+	KUNIT_EXPECT_EQ(test, brcmf_pno_get_bucket_map_v3(&res_v3, 0, NULL), 0U);
+}
+
+static void brcmf_pno_test_active_ssid_binary(struct kunit *test)
+{
+	struct cfg80211_ssid active_list[1] = {
+		{ .ssid = { 'a', 'b', '\0', 'c' }, .ssid_len = 4 },
+	};
+	struct cfg80211_ssid same = {
+		.ssid = { 'a', 'b', '\0', 'c' }, .ssid_len = 4,
+	};
+	struct cfg80211_ssid diff_after_nul = {
+		.ssid = { 'a', 'b', '\0', 'd' }, .ssid_len = 4,
+	};
+	struct cfg80211_ssid oversized = {
+		.ssid_len = IEEE80211_MAX_SSID_LEN + 1,
+	};
+	struct cfg80211_sched_scan_request req = {
+		.ssids = active_list,
+		.n_ssids = ARRAY_SIZE(active_list),
+	};
+
+	KUNIT_EXPECT_TRUE(test, brcmf_is_ssid_active(&same, &req));
+	KUNIT_EXPECT_FALSE(test, brcmf_is_ssid_active(&diff_after_nul, &req));
+	KUNIT_EXPECT_FALSE(test, brcmf_is_ssid_active(&oversized, &req));
+	KUNIT_EXPECT_FALSE(test, brcmf_is_ssid_active(&same, NULL));
+}
+
+static void brcmf_pno_test_prep_fwconfig_freq_clamp(struct kunit *test)
+{
+	struct ieee80211_channel ch = {
+		.band = NL80211_BAND_2GHZ,
+		.hw_value = 11,
+	};
+	struct cfg80211_sched_scan_plan plan_wrap = { .interval = 2560 };
+	struct cfg80211_sched_scan_plan plan_small = { .interval = 5 };
+	struct cfg80211_sched_scan_plan plan_mid = { .interval = 30 };
+	struct cfg80211_sched_scan_request *r0, *r1, *r2;
+	struct brcmf_pno_info pi = {};
+	struct brcmf_pno_config_le pno_cfg;
+	struct brcmf_gscan_bucket_config *buckets = NULL;
+	struct brcmf_pub *drvr;
+	struct brcmf_if ifp = {};
+	int ret;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_EQ(test, brcmf_pno_setup_for_version(drvr, 2), 0);
+	ifp.drvr = drvr;
+
+	r0 = kunit_kzalloc(test, struct_size(r0, channels, 1), GFP_KERNEL);
+	r1 = kunit_kzalloc(test, struct_size(r1, channels, 1), GFP_KERNEL);
+	r2 = kunit_kzalloc(test, struct_size(r2, channels, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r0);
+	KUNIT_ASSERT_NOT_NULL(test, r1);
+	KUNIT_ASSERT_NOT_NULL(test, r2);
+
+	r0->n_channels = 1;
+	r0->channels[0] = &ch;
+	r0->scan_plans = &plan_wrap;
+	r0->n_scan_plans = 1;
+
+	r1->n_channels = 1;
+	r1->channels[0] = &ch;
+	r1->scan_plans = &plan_small;
+	r1->n_scan_plans = 1;
+
+	r2->n_channels = 1;
+	r2->channels[0] = &ch;
+	r2->scan_plans = &plan_mid;
+	r2->n_scan_plans = 1;
+
+	pi.n_reqs = 3;
+	pi.reqs[0] = r0;
+	pi.reqs[1] = r1;
+	pi.reqs[2] = r2;
+	mutex_init(&pi.req_lock);
+
+	/* Zero scan_freq must be rejected before division. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_pno_prep_fwconfig(&ifp, &pi, &pno_cfg, &buckets,
+						0),
+			-EINVAL);
+	KUNIT_EXPECT_NULL(test, buckets);
+
+	/* 2560 / 10 == 256 must saturate at U8_MAX (255), not wrap to 0 -> 1. */
+	ret = brcmf_pno_prep_fwconfig(&ifp, &pi, &pno_cfg, &buckets, 10);
+	KUNIT_ASSERT_EQ(test, ret, 3);
+	KUNIT_ASSERT_NOT_NULL(test, buckets);
+	KUNIT_EXPECT_EQ(test, buckets[0].bucket_freq_multiple, U8_MAX);
+	KUNIT_EXPECT_EQ(test, buckets[1].bucket_freq_multiple, 1U);
+	KUNIT_EXPECT_EQ(test, buckets[2].bucket_freq_multiple, 3U);
+	kfree(buckets);
+}
+
 static struct kunit_case brcmf_pno_test_cases[] = {
 	KUNIT_CASE(brcmf_pno_test_v3_firmware),
 	KUNIT_CASE(brcmf_pno_test_v2_firmware),
@@ -1344,6 +1550,10 @@ static struct kunit_case brcmf_pno_test_cases[] = {
 	KUNIT_CASE(brcmf_pno_test_add_ssid_zeroes_padding),
 	KUNIT_CASE(brcmf_pno_test_prep_fwconfig_zero_channels),
 	KUNIT_CASE(brcmf_pno_test_defensive_guards),
+	KUNIT_CASE(brcmf_pno_test_v3_version_check),
+	KUNIT_CASE(brcmf_pno_test_bucket_map_zero_len_ssid),
+	KUNIT_CASE(brcmf_pno_test_active_ssid_binary),
+	KUNIT_CASE(brcmf_pno_test_prep_fwconfig_freq_clamp),
 	{}
 };
 

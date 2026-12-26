@@ -8,6 +8,7 @@
  */
 
 #include <linux/err.h>
+#include <linux/limits.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -36,6 +37,7 @@ struct tb_property_dir_entry {
 
 #define TB_PROPERTY_ROOTDIR_MAGIC	0x55584401
 #define TB_PROPERTY_MAX_DEPTH		8
+#define TB_PROPERTY_MAX_DATA_SIZE	((size_t)U16_MAX * sizeof(u32))
 
 static struct tb_property_dir *__tb_property_parse_dir(const u32 *block,
 	size_t block_len, unsigned int dir_offset, size_t dir_len,
@@ -186,14 +188,24 @@ static struct tb_property_dir *__tb_property_parse_dir(const u32 *block,
 	INIT_LIST_HEAD(&dir->properties);
 
 	if (is_root) {
+		size_t end;
+
 		content_offset = dir_offset + 2;
 		content_len = dir_len;
-		if (content_offset + content_len > block_len) {
+		if (check_add_overflow((size_t)content_offset, content_len, &end) ||
+		    end > block_len) {
 			tb_property_free_dir(dir);
 			return NULL;
 		}
 	} else {
+		size_t end;
+
 		if (dir_len < 4) {
+			tb_property_free_dir(dir);
+			return NULL;
+		}
+		if (check_add_overflow((size_t)dir_offset, dir_len, &end) ||
+		    end > block_len) {
 			tb_property_free_dir(dir);
 			return NULL;
 		}
@@ -246,6 +258,8 @@ struct tb_property_dir *tb_property_parse_dir(const u32 *block,
 	const struct tb_property_rootdir_entry *rootdir =
 		(const struct tb_property_rootdir_entry *)block;
 
+	if (!block)
+		return NULL;
 	if (block_len < sizeof(*rootdir) / 4)
 		return NULL;
 	if (rootdir->magic != TB_PROPERTY_ROOTDIR_MAGIC)
@@ -633,10 +647,16 @@ int tb_property_merge_dir(struct tb_property_dir *parent,
 {
 	const struct tb_property *property;
 
+	if (!parent || !dir)
+		return -EINVAL;
+
 	if (WARN_ON(parent == dir))
 		return -EINVAL;
 
-	if (!uuid_equal(parent->uuid, dir->uuid))
+	if (!parent->uuid != !dir->uuid)
+		return -EINVAL;
+
+	if (parent->uuid && !uuid_equal(parent->uuid, dir->uuid))
 		return -EINVAL;
 
 	list_for_each_entry(property, &dir->properties, list) {
@@ -681,7 +701,7 @@ int tb_property_add_immediate(struct tb_property_dir *parent, const char *key,
 {
 	struct tb_property *property;
 
-	if (!tb_property_key_valid(key))
+	if (!parent || !tb_property_key_valid(key))
 		return -EINVAL;
 
 	property = tb_property_alloc(key, TB_PROPERTY_TYPE_VALUE);
@@ -710,12 +730,16 @@ EXPORT_SYMBOL_GPL(tb_property_add_immediate);
 int tb_property_add_data(struct tb_property_dir *parent, const char *key,
 			 const void *buf, size_t buflen)
 {
-	/* Need to pad to dword boundary */
-	size_t size = round_up(buflen, 4);
 	struct tb_property *property;
+	size_t size;
 
+	if (!parent || !buf || !buflen || buflen > TB_PROPERTY_MAX_DATA_SIZE)
+		return -EINVAL;
 	if (!tb_property_key_valid(key))
 		return -EINVAL;
+
+	/* Need to pad to dword boundary */
+	size = round_up(buflen, 4);
 
 	property = tb_property_alloc(key, TB_PROPERTY_TYPE_DATA);
 	if (!property)
@@ -748,12 +772,18 @@ EXPORT_SYMBOL_GPL(tb_property_add_data);
 int tb_property_add_text(struct tb_property_dir *parent, const char *key,
 			 const char *text)
 {
-	/* Need to pad to dword boundary */
-	size_t size = round_up(strlen(text) + 1, 4);
 	struct tb_property *property;
+	size_t len, size;
 
-	if (!tb_property_key_valid(key))
+	if (!parent || !text || !tb_property_key_valid(key))
 		return -EINVAL;
+
+	len = strnlen(text, TB_PROPERTY_MAX_DATA_SIZE);
+	if (len >= TB_PROPERTY_MAX_DATA_SIZE)
+		return -EINVAL;
+
+	/* Need to pad to dword boundary */
+	size = round_up(len + 1, 4);
 
 	property = tb_property_alloc(key, TB_PROPERTY_TYPE_TEXT);
 	if (!property)
@@ -766,7 +796,7 @@ int tb_property_add_text(struct tb_property_dir *parent, const char *key,
 		return -ENOMEM;
 	}
 
-	strcpy(property->value.text, text);
+	memcpy(property->value.text, text, len);
 
 	list_add_tail(&property->list, &parent->properties);
 	return 0;
@@ -786,7 +816,7 @@ int tb_property_add_dir(struct tb_property_dir *parent, const char *key,
 {
 	struct tb_property *property;
 
-	if (!tb_property_key_valid(key))
+	if (!parent || !dir || !tb_property_key_valid(key))
 		return -EINVAL;
 
 	property = tb_property_alloc(key, TB_PROPERTY_TYPE_DIRECTORY);
@@ -804,12 +834,35 @@ EXPORT_SYMBOL_GPL(tb_property_add_dir);
  * tb_property_remove() - Removes property from a parent directory
  * @property: Property to remove
  *
+ * Unlinks @property from its parent directory and releases the property
+ * object along with any private payload allocated for %TB_PROPERTY_TYPE_DATA
+ * or %TB_PROPERTY_TYPE_TEXT properties.
+ *
+ * For %TB_PROPERTY_TYPE_DIRECTORY properties, the referenced child directory
+ * is left intact because callers retain ownership of directories passed to
+ * tb_property_add_dir() and release them via tb_property_free_dir().
+ *
  * Note memory for @property is released as well so it is not allowed to
- * touch the object after call to this function.
+ * touch the object after call to this function. Passing %NULL is a no-op.
  */
 void tb_property_remove(struct tb_property *property)
 {
+	if (!property)
+		return;
+
 	list_del(&property->list);
+	switch (property->type) {
+	case TB_PROPERTY_TYPE_DATA:
+		kfree(property->value.data);
+		break;
+
+	case TB_PROPERTY_TYPE_TEXT:
+		kfree(property->value.text);
+		break;
+
+	default:
+		break;
+	}
 	kfree(property);
 }
 EXPORT_SYMBOL_GPL(tb_property_remove);
@@ -858,3 +911,202 @@ struct tb_property *tb_property_get_next(struct tb_property_dir *dir,
 					list);
 }
 EXPORT_SYMBOL_GPL(tb_property_get_next);
+
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+#include <kunit/test.h>
+#include <linux/mm.h>
+
+static void tb_property_test_remove_payload_and_dir_ownership(struct kunit *test)
+{
+	static const u8 payload[5] = { 0xde, 0xad, 0xbe, 0xef, 0x42 };
+	struct tb_property_dir *root, *child;
+	struct tb_property *p;
+	uuid_t uuid;
+
+	/* NULL removal must be a safe no-op. */
+	tb_property_remove(NULL);
+
+	root = tb_property_create_dir(NULL);
+	KUNIT_ASSERT_NOT_NULL(test, root);
+
+	uuid_gen(&uuid);
+	child = tb_property_create_dir(&uuid);
+	KUNIT_ASSERT_NOT_NULL(test, child);
+	KUNIT_ASSERT_EQ(test, tb_property_add_immediate(child, "id", 7), 0);
+
+	KUNIT_ASSERT_EQ(test, tb_property_add_data(root, "blob", payload,
+						   sizeof(payload)), 0);
+	KUNIT_ASSERT_EQ(test, tb_property_add_text(root, "name", "aurora"), 0);
+	KUNIT_ASSERT_EQ(test, tb_property_add_dir(root, "sub", child), 0);
+
+	p = tb_property_find(root, "blob", TB_PROPERTY_TYPE_DATA);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	tb_property_remove(p);
+	KUNIT_EXPECT_NULL(test, tb_property_find(root, "blob",
+						 TB_PROPERTY_TYPE_DATA));
+
+	p = tb_property_find(root, "name", TB_PROPERTY_TYPE_TEXT);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	tb_property_remove(p);
+	KUNIT_EXPECT_NULL(test, tb_property_find(root, "name",
+						 TB_PROPERTY_TYPE_TEXT));
+
+	/* Removing a directory property must leave caller-owned child intact. */
+	p = tb_property_find(root, "sub", TB_PROPERTY_TYPE_DIRECTORY);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	tb_property_remove(p);
+	KUNIT_EXPECT_NULL(test, tb_property_find(root, "sub",
+						 TB_PROPERTY_TYPE_DIRECTORY));
+
+	p = tb_property_find(child, "id", TB_PROPERTY_TYPE_VALUE);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, p->value.immediate, 7U);
+
+	tb_property_free_dir(child);
+	tb_property_free_dir(root);
+}
+
+static void tb_property_test_merge_null_uuids(struct kunit *test)
+{
+	struct tb_property_dir *root1, *root2, *sub;
+	struct tb_property *p;
+	uuid_t uuid;
+
+	root1 = tb_property_create_dir(NULL);
+	root2 = tb_property_create_dir(NULL);
+	uuid_gen(&uuid);
+	sub = tb_property_create_dir(&uuid);
+	KUNIT_ASSERT_NOT_NULL(test, root1);
+	KUNIT_ASSERT_NOT_NULL(test, root2);
+	KUNIT_ASSERT_NOT_NULL(test, sub);
+
+	KUNIT_ASSERT_EQ(test, tb_property_add_immediate(root1, "k1", 1), 0);
+	KUNIT_ASSERT_EQ(test, tb_property_add_immediate(root2, "k1", 2), 0);
+	KUNIT_ASSERT_EQ(test, tb_property_add_immediate(root2, "k2", 3), 0);
+
+	/* NULL pointers and mismatched NULL vs non-NULL UUIDs must fail. */
+	KUNIT_EXPECT_EQ(test, tb_property_merge_dir(NULL, root1, true), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_merge_dir(root1, NULL, true), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_merge_dir(NULL, NULL, true), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_merge_dir(root1, sub, true), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_merge_dir(sub, root1, true), -EINVAL);
+
+	/* Two root directories (both uuid == NULL) merge cleanly. */
+	KUNIT_EXPECT_EQ(test, tb_property_merge_dir(root1, root2, false), 0);
+	p = tb_property_find(root1, "k1", TB_PROPERTY_TYPE_VALUE);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, p->value.immediate, 1U);
+	p = tb_property_find(root1, "k2", TB_PROPERTY_TYPE_VALUE);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, p->value.immediate, 3U);
+
+	KUNIT_EXPECT_EQ(test, tb_property_merge_dir(root1, root2, true), 0);
+	p = tb_property_find(root1, "k1", TB_PROPERTY_TYPE_VALUE);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, p->value.immediate, 2U);
+
+	tb_property_free_dir(sub);
+	tb_property_free_dir(root2);
+	tb_property_free_dir(root1);
+}
+
+static void tb_property_test_add_validation_and_bounds(struct kunit *test)
+{
+	static const u8 sample[5] = { 1, 2, 3, 4, 5 };
+	struct tb_property_dir *root, *parsed;
+	struct tb_property *p;
+	char *oversized;
+	ssize_t len;
+	u32 *block;
+
+	root = tb_property_create_dir(NULL);
+	KUNIT_ASSERT_NOT_NULL(test, root);
+
+	/* Reject NULL parent, NULL buffers, zero length, and overflowing sizes. */
+	KUNIT_EXPECT_EQ(test, tb_property_add_immediate(NULL, "v", 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_add_dir(NULL, "d", root), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_add_dir(root, "d", NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_add_data(NULL, "b", sample,
+						   sizeof(sample)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_add_data(root, "b", NULL, 4), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_add_data(root, "b", sample, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_add_data(root, "b", sample, SIZE_MAX),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_add_data(root, "b", sample,
+						   SIZE_MAX - 2), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_add_data(root, "b", sample,
+						   TB_PROPERTY_MAX_DATA_SIZE + 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_add_text(NULL, "t", "ok"), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_property_add_text(root, "t", NULL), -EINVAL);
+
+	/* Oversized text (len == TB_PROPERTY_MAX_DATA_SIZE, no room for NUL). */
+	oversized = kvmalloc(TB_PROPERTY_MAX_DATA_SIZE + 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, oversized);
+	memset(oversized, 'a', TB_PROPERTY_MAX_DATA_SIZE);
+	oversized[TB_PROPERTY_MAX_DATA_SIZE] = '\0';
+	KUNIT_EXPECT_EQ(test, tb_property_add_text(root, "t", oversized), -EINVAL);
+	kvfree(oversized);
+
+	/* Valid data and empty/non-empty text round-trip through format/parse. */
+	KUNIT_ASSERT_EQ(test, tb_property_add_data(root, "b", sample,
+						   sizeof(sample)), 0);
+	KUNIT_ASSERT_EQ(test, tb_property_add_text(root, "empty", ""), 0);
+	KUNIT_ASSERT_EQ(test, tb_property_add_text(root, "msg", "usb4"), 0);
+
+	len = tb_property_format_dir(root, NULL, 0);
+	KUNIT_ASSERT_GT(test, len, 0);
+	block = kunit_kcalloc(test, len, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, block);
+	KUNIT_ASSERT_EQ(test, tb_property_format_dir(root, block, len), 0);
+
+	parsed = tb_property_parse_dir(block, len);
+	KUNIT_ASSERT_NOT_NULL(test, parsed);
+	p = tb_property_find(parsed, "b", TB_PROPERTY_TYPE_DATA);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, p->length, (size_t)2);
+	KUNIT_EXPECT_EQ(test, memcmp(p->value.data, sample, sizeof(sample)), 0);
+	p = tb_property_find(parsed, "empty", TB_PROPERTY_TYPE_TEXT);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_STREQ(test, p->value.text, "");
+	p = tb_property_find(parsed, "msg", TB_PROPERTY_TYPE_TEXT);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_STREQ(test, p->value.text, "usb4");
+
+	tb_property_free_dir(parsed);
+	tb_property_free_dir(root);
+}
+
+static void tb_property_test_parse_null_and_overflow(struct kunit *test)
+{
+	u32 dummy[4] = {};
+
+	KUNIT_EXPECT_NULL(test, tb_property_parse_dir(NULL, 16));
+	KUNIT_EXPECT_NULL(test, tb_property_parse_dir(NULL, 0));
+
+	/* Root content_offset(2) + content_len(SIZE_MAX - 1) wraps size_t. */
+	KUNIT_EXPECT_NULL(test, __tb_property_parse_dir(dummy, SIZE_MAX, 0,
+							SIZE_MAX - 1, true, 0));
+
+	/* Non-root dir_offset + dir_len wraps size_t. */
+	KUNIT_EXPECT_NULL(test, __tb_property_parse_dir(dummy, SIZE_MAX,
+							U32_MAX,
+							SIZE_MAX - U32_MAX + 1,
+							false, 1));
+}
+
+static struct kunit_case tb_property_test_cases[] = {
+	KUNIT_CASE(tb_property_test_remove_payload_and_dir_ownership),
+	KUNIT_CASE(tb_property_test_merge_null_uuids),
+	KUNIT_CASE(tb_property_test_add_validation_and_bounds),
+	KUNIT_CASE(tb_property_test_parse_null_and_overflow),
+	{}
+};
+
+static struct kunit_suite tb_property_test_suite = {
+	.name = "thunderbolt_property",
+	.test_cases = tb_property_test_cases,
+};
+
+kunit_test_suite(tb_property_test_suite);
+#endif /* IS_ENABLED(CONFIG_USB4_KUNIT_TEST) */

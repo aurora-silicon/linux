@@ -116,7 +116,7 @@ static void tb_recalc_estimated_bandwidth(struct tb*t){}
 static struct tb*tb_domain_get(struct tb*t){CHECK(domain_refs>=1);domain_refs++;return t;}
 static void tb_domain_put(struct tb*t){CHECK(domain_refs>1);domain_refs--;}
 static bool queue_work(void*wq,struct work_struct*w){if(w->pending)return false;w->pending=true;return true;}
-static void tb_queue_dp_tunnels(struct tb*tb);
+void tb_queue_dp_tunnels(struct tb*tb);
 /* The TB_HOST_DP_SHARED_RATE re-link work is not queued in these cases. */
 static void tb_dp_relink_run(struct work_struct*w){CHECK(0);}
 /* No tunnel here was re-linked at a higher rate, and none waits for it. */

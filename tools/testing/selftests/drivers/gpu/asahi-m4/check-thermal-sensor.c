@@ -124,6 +124,57 @@ static void locate_five_record_selftest(void)
 	free(sram);
 }
 
+/* T8142 names its records differently and keeps unused ones around them. */
+static void locate_t8142_selftest(void)
+{
+	const struct apple_pmp_temp_record *records = apple_pmp_t8142_temp_records;
+	const unsigned int count = ARRAY_SIZE(apple_pmp_t8142_temp_records);
+	const size_t size = 0xd0000;
+	const u32 base = 0x7bc68;
+	u8 *sram = calloc(1, size);
+	struct apple_pmp_temp_map map;
+	long mc = 0;
+	int channel = -1;
+
+	assert(sram);
+	assert(count == PMP_TEMP_RECORDS_MAX);
+	assert(apple_pmp_temp_locate_records(sram, 0x3d000, size, records,
+					     PMP_TEMP_RECORDS_MAX + 1, &map) == -EINVAL);
+	/* String table: the last name is followed by a plausible word. */
+	for (unsigned int i = 0; i < count; i++) {
+		u8 *entry = sram + 0x78e50 + i * 0x14;
+
+		memcpy(entry, records[i].name, 7);
+		if (i + 4 < count)
+			store32(entry + PMP_TEMP_VALID_OFFSET, 27952 + i);
+	}
+	memcpy(sram + base - PMP_TEMP_RECORD_STRIDE, "ta006i", 7);
+	memcpy(sram + base + count * PMP_TEMP_RECORD_STRIDE, "te003i", 7);
+	for (unsigned int i = 0; i < count; i++) {
+		u8 *record = sram + base + i * PMP_TEMP_RECORD_STRIDE;
+
+		memcpy(record, records[i].name, 7);
+		store32(record + PMP_TEMP_SAMPLE_OFFSET, (50 + i) * 64);
+		store32(record + PMP_TEMP_VALID_OFFSET, 1);
+	}
+	/* The other SoCs' names are not here, and a failure keeps the map. */
+	apple_pmp_temp_map_init(&map, records, count);
+	assert(apple_pmp_temp_locate_count(sram, 0x3d000, size, 5, &map) == -ENOENT);
+	assert(map.records == records && map.count == count);
+	assert(apple_pmp_temp_hotspot_map(sram, &map, &mc) == -ENODATA);
+
+	assert(!apple_pmp_temp_locate_records(sram, 0x3d000, size, records, count, &map));
+	for (unsigned int i = 0; i < count; i++) {
+		assert(map.offset[i] == base + i * PMP_TEMP_RECORD_STRIDE);
+		assert(!apple_pmp_temp_sample_map(sram, &map, i, &mc));
+		assert(mc == (50 + (long)i) * 1000);
+	}
+	assert(apple_pmp_temp_sample_map(sram, &map, count, &mc) == -ENODATA);
+	assert(!apple_pmp_temp_hotspot_channel_map(sram, &map, &mc, &channel));
+	assert(mc == 67000 && channel == 17);
+	free(sram);
+}
+
 int main(int argc, char **argv)
 {
 	int raw;
@@ -135,6 +186,7 @@ int main(int argc, char **argv)
 		selftest();
 		locate_selftest();
 		locate_five_record_selftest();
+		locate_t8142_selftest();
 		puts("Production PMP hotspot, missing-record and record-location checks passed");
 		return 0;
 	}

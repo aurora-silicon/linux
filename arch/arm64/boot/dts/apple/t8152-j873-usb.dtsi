@@ -75,6 +75,8 @@
 			compatible = "apple,t8152-dwc3";
 			reg = <0x4 0x02430000 0x0 0xcd00>;
 			interrupts = <AIC_IRQ 1621 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk_usb_suspend>;
+			clock-names = "suspend";
 			dr_mode = "host";
 			phys = <&atc0_phy PHY_TYPE_USB3>;
 			phy-names = "usb3-phy";
@@ -96,6 +98,8 @@
 			compatible = "apple,t8152-dwc3";
 			reg = <0x4 0x0a430000 0x0 0xcd00>;
 			interrupts = <AIC_IRQ 1692 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk_usb_suspend>;
+			clock-names = "suspend";
 			dr_mode = "host";
 			phys = <&atc1_phy PHY_TYPE_USB3>;
 			phy-names = "usb3-phy";
@@ -125,6 +129,8 @@
 			compatible = "apple,t8152-dwc3";
 			reg = <0x4 0x12430000 0x0 0xcd00>;
 			interrupts = <AIC_IRQ 1834 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk_usb_suspend>;
+			clock-names = "suspend";
 			dr_mode = "host";
 			phys = <&atc3_phy PHY_TYPE_USB3>;
 			phy-names = "usb3-phy";
@@ -500,6 +506,8 @@
 			compatible = "apple,t8152-dwc3";
 			reg = <0x3 0x82430000 0x0 0xcd00>;
 			interrupts = <AIC_IRQ 1763 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk_usb_suspend>;
+			clock-names = "suspend";
 			dr_mode = "host";
 			phys = <&atc2_phy PHY_TYPE_USB3>;
 			phy-names = "usb3-phy";

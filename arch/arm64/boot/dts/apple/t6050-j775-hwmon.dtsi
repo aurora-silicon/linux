@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
  * SMC hwmon keys of the T6050 Mac Studio: the DC input power and the two fans.
- * The J775d includes this file; the J775c's board tree carries the same keys
- * itself.
+ * The J775c adds two more power keys in its board file.
  *
  * Copyright The Asahi Linux Contributors
  */

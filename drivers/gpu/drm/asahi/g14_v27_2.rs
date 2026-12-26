@@ -14,8 +14,9 @@
 //! consumes those rings (the firmware waits for space in them) and retires completed commands.
 //! Completion follows the queue's retired position, which the firmware advances in order. There
 //! is a delayed service run while waiting for firmware to free a pool slot or make room on
-//! a submission or device-control ring, or when a service pass leaves compute commands
-//! outstanding. These changes need not generate a notification.
+//! a submission or device-control ring. These changes need not generate a notification. Nor
+//! does the completion of a compute command while more are queued, so a service pass that
+//! leaves compute commands outstanding arms a timer (`Recheck`).
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,12 +24,18 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{
     device,
     drm::sched,
+    impl_has_hr_timer,
     new_condvar, new_delayed_work, new_mutex, new_spinlock, new_work,
     platform,
     prelude::*,
     soc::apple::rtkit,
     sync::{aref::ARef, Arc, ArcBorrow, CondVar, CondVarTimeoutResult, Mutex, SpinLock},
-    time::{delay::fsleep, msecs_to_jiffies, Delta, Instant, Monotonic},
+    time::{
+        delay::fsleep,
+        hrtimer::{ArcHrTimerHandle, HrTimer, HrTimerCallback, HrTimerCallbackContext,
+                  HrTimerPointer, HrTimerRestart, RelativeMode},
+        msecs_to_jiffies, Delta, Instant, Monotonic,
+    },
     uapi,
     workqueue::{impl_has_delayed_work, impl_has_work, DelayedWork, OwnedQueue, Work, WorkItem},
 };
@@ -37,9 +44,15 @@ use crate::{
     alloc, event, g14_v27_2_render as render, gem,
     gpu::{self, CommandPool, ComputeJob, GpuManagerG14V13_5, QueueInfo, RootV27_2, POOL_SLOTS},
     gpu::{FirmwareEvent, FRAGMENT, TILER},
+    g17::telemetry::{self, Readout},
     hw, mmu, queue,
     m3::m3_submit::{Command, Packet},
+    stats::{QualifiedReader, StatsSnapshot},
 };
+
+/// `Readout::util_source` for `sysfs.c`: the power controller's GPU-busy percentage, which has
+/// no split into tiler and renderer.
+const UTIL_SOURCE_POWER_TICK: u32 = 3;
 
 /// The recovery handshake is the one G16 answers: share its decisions (which phase the host may
 /// answer, how a snapshot entry decodes, the recovery-storm window) instead of restating them.
@@ -208,6 +221,13 @@ extern "C" {
     fn asahi_clpc_gpu_power_cap_level(gpu: *mut core::ffi::c_void,
                                       max_level: *mut core::ffi::c_uint) -> core::ffi::c_uint;
     fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
+}
+
+/// Reports an idle/busy edge of the GPU to the PMP memory-floor governor
+/// (`apple,cpu-memory-floor`), a no-op on a machine without one.
+fn pmp_floor_gpu_activity(busy: bool) {
+    // SAFETY: Callable in any context but NMI; takes no GPU state.
+    unsafe { kernel::bindings::apple_pmp_floor_gpu_activity(busy) };
 }
 
 /// The DT-selected CLPC's low-power GPU cap (`apple,clpc`), when the GPU node names one and it
@@ -922,6 +942,59 @@ impl RenderStamps {
     }
 }
 
+/// Runs the service once when its timer expires.
+#[pin_data]
+struct RecheckTimer {
+    runtime: Arc<Runtime>,
+    #[pin]
+    timer: HrTimer<Self>,
+}
+
+impl HrTimerCallback for RecheckTimer {
+    type Pointer<'a> = Arc<Self>;
+
+    fn run(this: ArcBorrow<'_, Self>, _ctx: HrTimerCallbackContext<'_, Self>) -> HrTimerRestart {
+        let _ = this.runtime.queue.enqueue::<Arc<Runtime>, 0>(this.runtime.clone());
+        HrTimerRestart::NoRestart
+    }
+}
+
+impl_has_hr_timer! {
+    impl HasHrTimer<Self> for RecheckTimer {
+        mode: RelativeMode<Monotonic>, field: self.timer
+    }
+}
+
+/// The next look at a compute command that was still running after a service pass: the
+/// firmware reports the first completion of a busy queue, but not the ones after it.
+///
+/// Armed only by a service pass, under the state lock, and disarmed by the next one. `stop`
+/// drops it after the last pass that could arm it, with its reference to the runtime.
+struct Recheck {
+    timer: Arc<RecheckTimer>,
+    armed: Option<ArcHrTimerHandle<RecheckTimer>>,
+}
+
+impl Recheck {
+    fn new(runtime: Arc<Runtime>) -> Result<Self> {
+        let timer = Arc::pin_init(pin_init!(RecheckTimer {
+            runtime,
+            timer <- HrTimer::new(),
+        }), GFP_KERNEL)?;
+        Ok(Self { timer, armed: None })
+    }
+
+    fn arm(&mut self, delay: Delta) {
+        // Dropping a handle cancels the timer, so the old one has to go first.
+        self.disarm();
+        self.armed = Some(self.timer.clone().start(delay));
+    }
+
+    fn disarm(&mut self) {
+        self.armed = None;
+    }
+}
+
 struct Pending {
     packet: Arc<Packet>,
     index: usize,
@@ -942,6 +1015,8 @@ struct State {
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
+    /// `None` once `stop` has closed the runtime.
+    recheck: Option<Recheck>,
     /// Publications and retirements counted on the queue's position block.
     published: u64,
     /// Completion stamps seen before the retired position they precede.
@@ -977,6 +1052,10 @@ struct State {
     auto_pm: g14_v27_2_abi::AutoPmState,
     /// Set while a PMGR fabric/DCS busy reference is held for active GPU work.
     gpu_busy_held: bool,
+    /// When the last command retired; `None` before the first one after a start or a sleep.
+    last_work: Option<Instant<Monotonic>>,
+    /// Whether the power tick's words are of the work in flight.
+    tick: g14_v27_2_abi::TickWatch,
     /// The CLPC low-power GPU cap, told when `gpu_busy_held` changes.
     clpc: Option<ClpcCap>,
     /// The performance state the Globals ceilings hold (the top state until the cap lowers it).
@@ -1060,10 +1139,23 @@ impl State {
         !self.inflight.is_empty() || !self.rendering.is_empty()
     }
 
+    /// Whether the GPU has had no work for `USAGE_IDLE_NS`.
+    fn idle(&self) -> bool {
+        !self.gpu_busy_held && self.last_work.is_none_or(|at| {
+            at.elapsed() >= Delta::from_nanos(g14_v27_2_abi::USAGE_IDLE_NS)
+        })
+    }
+
     fn ensure_gpu_busy(&mut self) -> Result {
         if !self.gpu_busy_held {
+            // The words of the last tick are from before this work. A count that can't be
+            // read keeps `read_stats` from reading the words as well.
+            if let (true, Ok(sequence)) = (self.idle(), self.root.tick_sequence()) {
+                self.tick.restart(sequence);
+            }
             pmgr_gpu_busy_get()?;
             self.gpu_busy_held = true;
+            pmp_floor_gpu_activity(true);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(true);
             }
@@ -1075,6 +1167,7 @@ impl State {
         if !self.running() && self.gpu_busy_held {
             pmgr_gpu_busy_put();
             self.gpu_busy_held = false;
+            pmp_floor_gpu_activity(false);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(false);
             }
@@ -1237,6 +1330,51 @@ impl PinnedDrop for Runtime {
 impl Runtime {
     pub(crate) fn healthy(&self) -> bool { self.healthy.load(Ordering::Acquire) }
 
+    /// The busy share, performance state, target and power of the last power tick, and the
+    /// highest frequency (zero once the runtime has stopped).
+    fn read_stats(&self) -> (Readout, u64) {
+        let mut out = Readout {
+            util_source: UTIL_SOURCE_POWER_TICK,
+            busy_status: telemetry::UNSUPPORTED,
+            ..Readout::default()
+        };
+        let mut guard = self.state.lock();
+        let Some(state) = Option::as_mut(&mut *guard) else { return (out, 0) };
+        let top = state.root.top_pstate();
+        let max_hz = state.root.pstate_hz(top);
+        if !self.healthy() || self.asleep.load(Ordering::Acquire) || state.hardware_unreachable {
+            return (out, max_hz);
+        }
+        let Ok(tick) = state.root.usage_words() else { return (out, max_hz) };
+        let idle = state.idle();
+        let now = <Monotonic as kernel::time::ClockId>::ktime_get();
+        let words = match tick {
+            Some((sequence, words)) if idle || state.tick.fresh(sequence, now) => words,
+            _ => {
+                (out.util_status, out.pstate_status) = (telemetry::STALE, telemetry::STALE);
+                (out.power_status, out.requested_status) = (telemetry::STALE, telemetry::STALE);
+                return (out, max_hz);
+            }
+        };
+        let usage = g14_v27_2_abi::Usage::new(words, top, idle);
+        (out.power_status, out.power_mw) = (telemetry::VALID, usage.power_mw);
+        if let Some(busy) = usage.busy {
+            out.util_status = telemetry::VALID;
+            out.device = busy;
+        }
+        if let Some(pstate) = usage.state {
+            out.pstate_status = telemetry::VALID;
+            out.pstate = pstate;
+            out.achieved_frequency_hz = state.root.pstate_hz(pstate);
+        }
+        if let Some(target) = usage.target {
+            out.requested_status = telemetry::VALID;
+            out.requested_frequency_hz =
+                g14_v27_2_abi::target_hz(target, |s| state.root.pstate_hz(s));
+        }
+        (out, max_hz)
+    }
+
     /// Runs the service once more: the DRM scheduler's job timeout calls this, so a command the
     /// firmware never completes still reaches the command timeout.
     pub(crate) fn wake(&self) { self.notify.wake(); }
@@ -1307,6 +1445,8 @@ impl Runtime {
             if let Some(status) = f.packet.vm.status() { status.record(error); }
             f.packet.finish(Err(error));
         }
+        // That work never retires, so it must not hold the memory floor either.
+        pmp_floor_gpu_activity(false);
     }
 
     /// Advances the cursors of retired slots that were waiting for the firmware's record.
@@ -1800,6 +1940,7 @@ impl Runtime {
         }
         state.busy &= !(1 << slot);
         state.retired += 1;
+        state.last_work = Some(Instant::<Monotonic>::now());
     }
 
     fn retire_render(&self, state: &mut State) -> Result {
@@ -2275,9 +2416,40 @@ impl Runtime {
     fn service(&self) {
         let mut guard = self.state.lock();
         let Some(state) = Option::as_mut(&mut *guard) else { return; };
+        let first = state.inflight.first().map(|flight| flight.ordinal);
+        let published = state.published;
         self.service_locked(state);
         if !state.running() && (state.pending.is_empty() || self.asleep.load(Ordering::Acquire)) {
             self.idle.notify_all();
+        }
+
+        // A partial completion may be the last interrupt for this batch.
+        // Watch the firmware's retired cursor, never a stamp alone. Leave
+        // the delayed retry armed for slow commands and missing updates.
+        let (Some(first), Some(front)) = (first, state.inflight.first()) else { return; };
+        let next = front.ordinal;
+        let retired = state.retired_raw;
+        drop(guard);
+
+        // Do not hold up submissions or suspend while waiting. A concurrent
+        // service can retire this flight. Revalidate under the lock before
+        // touching firmware memory and leave all retirement to service_locked.
+        let start = Instant::<Monotonic>::now();
+        if g14_v27_2_abi::compute_tail_ready(first, published, next, retired, || {
+            if start.elapsed() >= Delta::from_micros(RETIRE_WAIT_US) {
+                return None;
+            }
+            fsleep(Delta::from_micros(20));
+            let guard = self.state.lock();
+            let state = guard.as_ref()?;
+            if !self.healthy() || self.deep_sleeping.load(Ordering::Acquire)
+                || state.inflight.first()?.ordinal != next
+            {
+                return None;
+            }
+            Some(state.root.progress().ok()?.1)
+        }) {
+            self.notify.wake();
         }
     }
 
@@ -2337,6 +2509,8 @@ impl Runtime {
     }
 
     fn service_locked(&self, state: &mut State) {
+        // This pass does the look the timer was armed for.
+        if let Some(recheck) = &mut state.recheck { recheck.disarm(); }
         let _ = state.root.drain();
         if !self.healthy() { return; }
         if state.peer.is_crashed() {
@@ -2374,6 +2548,7 @@ impl Runtime {
         }
         if let Err(err) = self.retire_render(state) { self.fail_all(state, err); return; }
         if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
+        let mut retired_prefix = false;
         while !state.inflight.is_empty() {
             let front = &state.inflight[0];
             let (ordinal, started, stamp) = (front.ordinal, front.started, front.stamp);
@@ -2394,6 +2569,7 @@ impl Runtime {
             }
             if state.retired_total >= ordinal {
                 if let Ok(done) = state.inflight.remove(0) {
+                    retired_prefix = true;
                     // The next command only starts running now: compute commands run in
                     // queue order, so a backlog of slow commands is progress, not a hang.
                     if let Some(next) = state.inflight.first_mut() {
@@ -2441,12 +2617,20 @@ impl Runtime {
                 self.fail_all(state, ETIMEDOUT);
                 return;
             }
-            // Compute commands share a notification slot. A wakeup can cover a batch
-            // while only its prefix has retired, even before the next stamp is visible.
-            // Recheck the cursor until the queue drains or the command times out.
-            // Arm here, before pump publishes fresh work, to keep normal submissions
-            // and fully retired batches interrupt driven.
-            self.notify.retry();
+            // While more than one compute command is queued, the firmware sends no
+            // notification for those after the first. Recheck the cursor until the queue
+            // drains or the command times out. Arm here, before pump publishes fresh work,
+            // to keep normal submissions and fully retired batches interrupt driven.
+            if let Some(recheck) = &mut state.recheck {
+                // After partial retirement service watches the cursor itself.
+                // Only ask the timer for help if that window expires.
+                let delay = if retired_prefix {
+                    Delta::from_micros(RETIRE_WAIT_US).as_nanos()
+                } else {
+                    g14_v27_2_abi::compute_recheck_ns(started.elapsed().as_nanos())
+                };
+                recheck.arm(Delta::from_nanos(delay));
+            }
             break;
         }
         if !self.healthy() {
@@ -2679,6 +2863,7 @@ impl Runtime {
             self.asleep.store(false, Ordering::Release);
             return;
         };
+        state.last_work = None;
         #[cfg(CONFIG_APPLE_SOC_SLEEP)]
         if let Some(commit) = state.commit_stop.take() {
             // SAFETY: `dev` was registered in `sleep_prepare`; `commit` stays live until after
@@ -2812,6 +2997,8 @@ impl Runtime {
             }
             // Serialize the last permitted publication with the transition to shutdown.
             self.healthy.store(false, Ordering::Release);
+            // Cancels the timer. No later service pass gets as far as arming it.
+            if let Some(state) = Option::as_mut(&mut *guard) { drop(state.recheck.take()); }
         }
         // Detach prevents new enqueues. Flush the delayed item before draining the queue,
         // since a pending timer may not have queued its work yet.
@@ -2896,9 +3083,28 @@ impl State {
     }
 }
 
+/// Reads the firmware's last power tick for `agx_stats`, without waking the GPU.
+pub(crate) struct StatsReader(Arc<Runtime>);
+
+impl StatsReader {
+    pub(crate) fn read(&self) -> Readout { self.0.read_stats().0 }
+
+    /// Nothing to end at a system sleep: `Runtime::sleep_complete` does it.
+    pub(crate) fn suspend(&self, _suspended: bool) {}
+
+    pub(crate) fn frequency(&self) -> Option<(Option<u64>, u64)> {
+        let (view, max_hz) = self.0.read_stats();
+        let current = (view.pstate_status == telemetry::VALID
+            && (view.achieved_frequency_hz != 0 || view.pstate == 0))
+            .then_some(view.achieved_frequency_hz);
+        (max_hz != 0).then_some((current, max_hz))
+    }
+}
+
 pub(crate) struct Backend {
     graph: Arc<GpuManagerG14V13_5>,
     runtime: Arc<Runtime>,
+    stats: Arc<StatsSnapshot>,
     ids: gpu::SequenceIDs,
     preempt_bytes: usize,
 }
@@ -2953,15 +3159,16 @@ impl Backend {
             }
         };
         let (queue, last) = root.queue();
-        let checked = (|| -> Result<(u32, u32, KVec<Arc<Packet>>, RenderStamps)> {
+        let checked = (|| -> Result<(u32, u32, KVec<Arc<Packet>>, Recheck, RenderStamps)> {
             let (head, retired) = root.progress()?;
             if head != retired { return Err(EBUSY); }
             let kept = KVec::with_capacity(g14_v27_2_abi::QUARANTINE_LIMIT, GFP_KERNEL)?;
             let capacity = root.capacity()?;
+            let recheck = Recheck::new(runtime.clone())?;
             // Last: nothing after it can fail and drop the binding.
-            Ok((head, capacity, kept, RenderStamps::new(drm, &graph)?))
+            Ok((head, capacity, kept, recheck, RenderStamps::new(drm, &graph)?))
         })();
-        let (head, capacity, kept, render_stamps) = match checked {
+        let (head, capacity, kept, recheck, render_stamps) = match checked {
             Ok(v) => v,
             Err(e) => {
                 halt_unowned(dev, peer, root, asc, true);
@@ -2980,6 +3187,7 @@ impl Backend {
             waiting_control: None,
             waiting_bind: None,
             waiting_ring: None,
+            recheck: Some(recheck),
             published: 0,
             late: 0,
             busy: 0,
@@ -3000,6 +3208,8 @@ impl Backend {
             idle_off_allowed,
             auto_pm,
             gpu_busy_held: false,
+            last_work: None,
+            tick: g14_v27_2_abi::TickWatch::default(),
             clpc,
             perf_ceiling,
             firmware_error: None,
@@ -3021,10 +3231,24 @@ impl Backend {
         notify.attach(runtime.clone());
         notify.wake();
         let preempt_bytes = cfg.compute_preempt1_size + 0x20;
+        let stats = match Arc::new(
+            StatsSnapshot {
+                qualified_reader: Some(QualifiedReader::G14(StatsReader(runtime.clone()))),
+                ..Default::default()
+            },
+            GFP_KERNEL,
+        ) {
+            Ok(stats) => stats,
+            Err(e) => {
+                runtime.stop();
+                return Err(e.into());
+            }
+        };
         let backend = match Arc::new(
             Self {
                 graph,
                 runtime: runtime.clone(),
+                stats,
                 ids: gpu::SequenceIDs::default(),
                 preempt_bytes,
             },
@@ -3063,7 +3287,7 @@ impl Drop for Backend {
 }
 
 impl gpu::Gpu for Backend {
-    fn stats_snapshot(&self) -> Option<Arc<crate::stats::StatsSnapshot>> { None }
+    fn stats_snapshot(&self) -> Option<Arc<StatsSnapshot>> { Some(self.stats.clone()) }
     fn as_any(&self) -> &dyn core::any::Any { self }
     fn arc_as_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send> { self as Arc<dyn core::any::Any + Sync + Send> }
     fn manager(&self) -> Option<&dyn gpu::GpuManager> { None }

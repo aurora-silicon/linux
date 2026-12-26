@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """Exercise adopted-link Clock PM and ASPM policy using the production C helpers."""
 from pathlib import Path
-import re, resource, subprocess, tempfile
+import re, resource, subprocess, sys, tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
-src = (root / 'drivers/pci/controller/pcie-apple.c').read_text()
+src = pcie_source()
 
 def function(name):
     start = re.search(r'^static (?:void|int|bool) ' + name + r'\(', src, re.M).start()

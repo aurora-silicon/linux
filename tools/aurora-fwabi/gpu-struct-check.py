@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check the G17P/G17G/G18G init-data layout in
 drivers/gpu/drm/asahi/g18/fw/initdata.rs against
-drivers/gpu/drm/asahi/gpu-initdata-fields.json.
+tools/aurora-fwabi/facts/asahi/gpu-initdata-fields.json.
 
 The facts list, per build and object, the fields ([offset, size]) the macOS
 GPU driver stores to when it builds the init data, and the driver profile
@@ -90,7 +90,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'drivers/gpu/drm/asahi/g18/fw/initdata.rs'
-FACTS = ROOT / 'drivers/gpu/drm/asahi/gpu-initdata-fields.json'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/asahi/gpu-initdata-fields.json'
 ENCODERS = ('encode_root_for_profile', 'encode_main_config_for_profile')
 P, S, B = ('primary',), ('secondary',), ('primary', 'secondary')
 J700 = ('J700G17P',)

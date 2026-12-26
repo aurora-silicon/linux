@@ -493,8 +493,7 @@ typedef uint32_t u32;
 static inline void put_unaligned_le16(u16 v, void *p) { memcpy(p, &v, 2); }
 static void dev_dbg(void *d, const char *fmt, ...) { (void)d; (void)fmt; }
 
-struct centauri_board { bool scan_tlvs; };
-static const struct centauri_board *centauri_board(void) { return NULL; }
+struct centauri_proto_caps { bool scan_tlvs; };
 
 struct device { int dummy; };
 struct pci_dev { struct device dev; };
@@ -504,6 +503,7 @@ struct cfg80211_scan_request { int dummy; };
 struct cfg80211_scan_info { bool aborted; };
 struct centauri_wifi {
 	struct centauri *control;
+	struct centauri_proto_caps proto;
 	struct { u8 *bar; } a;
 	struct work_struct scan_work;
 	struct cfg80211_scan_request *scan_request;
@@ -916,6 +916,7 @@ def main():
             "scan_wait_stop",
             "scan_stop_chunk",
             "run_scan_legacy",
+            "run_scan",
             "scan_worker",
         )
     )

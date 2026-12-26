@@ -264,9 +264,9 @@ def gpu_tables(tree, sweep):
     spec = importlib.util.spec_from_file_location('gpu_fw_gen', Path(__file__).with_name('gpu-fw-gen.py'))
     gen = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gen)
-    facts = Path(tree) / 'drivers/gpu/drm/asahi/gpu-fw-facts.json'
+    facts = Path(tree) / 'tools/aurora-fwabi/facts/asahi/gpu-fw-facts.json'
     # A partial tree may contain only the source under test.
-    index = json.loads((facts if facts.exists() else gen.ASAHI / facts.name).read_text())['allocation_index']
+    index = json.loads((facts if facts.exists() else gen.FACTS).read_text())['allocation_index']
     tables = {}
     for _, name, form, build, gpu, _ in gen.BINDINGS:
         if form == 'array' and name.startswith('ABI_ALLOCATION_SIZES'):

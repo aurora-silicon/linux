@@ -291,13 +291,22 @@ struct apple_nhi {
 	void *tb;
 	void *cio_dart;
 	struct phy *cio_phy;
-	struct { int (*router_sleep)(struct tb_nhi *nhi); int (*router_wake)(struct tb_nhi *nhi); } ops;
+	struct {
+		int (*router_sleep)(struct tb_nhi *nhi);
+		int (*router_wake)(struct tb_nhi *nhi);
+		int (*router_sleep_save)(struct tb_nhi *nhi);
+		int (*router_sleep_restore)(struct tb_nhi *nhi);
+		void (*router_sleep_discard)(struct tb_nhi *nhi);
+	} ops;
 	bool cio_cycles, cio_s2idle;
 	struct notifier_block cio_pm_nb;	/* the per-NHI notifier (--old-ref) */
 };
 
 static int apple_nhi_cio_router_sleep(struct tb_nhi *nhi) { (void)nhi; return 0; }
 static int apple_nhi_cio_router_wake(struct tb_nhi *nhi) { (void)nhi; return 0; }
+static int apple_nhi_cio_router_sleep_save(struct tb_nhi *nhi) { (void)nhi; return 0; }
+static int apple_nhi_cio_router_sleep_restore(struct tb_nhi *nhi) { (void)nhi; return 0; }
+static void apple_nhi_cio_router_sleep_discard(struct tb_nhi *nhi) { (void)nhi; }
 static bool tb_cio_wake_aborted(void *tb) { (void)tb; return false; }
 
 static bool no_platform, s2idle_teardown;

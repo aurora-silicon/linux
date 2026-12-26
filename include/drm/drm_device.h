@@ -182,6 +182,17 @@ struct drm_device {
 	 * used if NULL.
 	 */
 	struct vfsmount *huge_mnt;
+
+	/**
+	 * @huge_compact_order:
+	 *
+	 * Optional target huge folio order (0 = disabled) configured via
+	 * drm_gem_huge_mnt_set_compact_order(). When set alongside @huge_mnt,
+	 * drm_gem_get_pages() permits bounded direct compaction at aligned
+	 * spans of this order instead of silently failing under
+	 * GFP_TRANSHUGE_LIGHT.
+	 */
+	unsigned int huge_compact_order;
 #endif
 
 	/**

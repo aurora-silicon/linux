@@ -85,7 +85,7 @@ def main():
     ap.add_argument('--work')
     ap.add_argument('--mutation', choices=sorted(MUTATIONS))
     a = ap.parse_args()
-    facts = json.loads((gen.ASAHI / 'gpu-fw-facts.json').read_text())
+    facts = json.loads(gen.FACTS.read_text())
     if a.mutation:
         MUTATIONS[a.mutation](facts)
     work = Path(a.work or tempfile.mkdtemp(prefix='gpu-fw-gen-'))

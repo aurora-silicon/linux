@@ -31,14 +31,14 @@ static const struct {
 };
 
 /* Only v2.2/v2.3, with one 32-stream error bitmap, are supported here. */
-static bool dart_power_fault_pending(void __iomem *regs, const struct dart_power_state *s)
+static inline bool dart_power_fault_pending(void __iomem *regs, const struct dart_power_state *s)
 {
 	return readl(regs + DART_POWER_ERROR_PENDING) ||
 	       (s->version >= 0x202 && (readl(regs + 0x704) & 0x777));
 }
 
 /* Reserved mask bits need not read back as written; complete the posted write. */
-static void dart_power_mask_errors(void __iomem *regs, bool mask)
+static inline void dart_power_mask_errors(void __iomem *regs, bool mask)
 {
 	writel(mask ? ~0U : 0, regs + DART_POWER_ERROR_MASK);
 	/* Finish the mask store before the ordering read and stream changes. */
@@ -47,13 +47,14 @@ static void dart_power_mask_errors(void __iomem *regs, bool mask)
 }
 
 /* Configuration writes complete and are checked before enabling a stream. */
-static int dart_power_write(void __iomem *regs, u32 offset, u32 value)
+static inline int dart_power_write(void __iomem *regs, u32 offset, u32 value)
 {
 	writel(value, regs + offset);
 	return readl(regs + offset) == value ? 0 : -EIO;
 }
 
-static int dart_power_config(void __iomem *regs, u32 offset, u32 mask, u32 saved, bool locked)
+static inline int dart_power_config(void __iomem *regs, u32 offset, u32 mask, u32 saved,
+				    bool locked)
 {
 	u32 value = readl(regs + offset);
 
@@ -64,7 +65,7 @@ static int dart_power_config(void __iomem *regs, u32 offset, u32 mask, u32 saved
 	return dart_power_write(regs, offset, (value & ~mask) | (saved & mask));
 }
 
-static int dart_power_tlb_idle(void __iomem *regs)
+static inline int dart_power_tlb_idle(void __iomem *regs)
 {
 	u32 value;
 	int ret;
@@ -73,7 +74,7 @@ static int dart_power_tlb_idle(void __iomem *regs)
 	return ret ?: readl_poll_timeout_atomic(regs + 0x604, value, !(value & BIT(0)), 1, 10000);
 }
 
-static int dart_power_flush(void __iomem *regs, bool off)
+static inline int dart_power_flush(void __iomem *regs, bool off)
 {
 	int ret = dart_power_tlb_idle(regs);
 

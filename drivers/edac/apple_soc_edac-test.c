@@ -2049,6 +2049,14 @@ static void edac_test_inflight_rearm_and_suspended_backoff(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(d1));
 	KUNIT_EXPECT_EQ(test, sim->irqs[1].deferred_backoff_ms,
 			APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, sim->irqs[1].pending_backoff_ms, 0U);
+
+	/* Even when deferred_backoff_ms is already set, clear pending_backoff_ms. */
+	sim->irqs[1].pending_backoff_ms = 4 * APPLE_SOC_EDAC_BACKOFF_MS;
+	apple_soc_edac_rearm(&sim->irqs[1].rearm.work);
+	KUNIT_EXPECT_EQ(test, sim->irqs[1].deferred_backoff_ms,
+			APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, sim->irqs[1].pending_backoff_ms, 0U);
 
 	/* Resume re-enables and schedules rearm with the deferred 1 s delay. */
 	KUNIT_ASSERT_EQ(test, apple_soc_edac_pm_ops.resume(sim->edac.dev), 0);
@@ -2057,6 +2065,42 @@ static void edac_test_inflight_rearm_and_suspended_backoff(struct kunit *test)
 			APPLE_SOC_EDAC_BACKOFF_MS);
 	KUNIT_EXPECT_EQ(test, sim->irqs[1].deferred_backoff_ms, 0U);
 	KUNIT_EXPECT_FALSE(test, sim->irqs[1].irq_enabled);
+}
+
+static void edac_test_pm_ops_thaw_noirq_vs_restore_noirq(struct kunit *test)
+{
+	struct edac_test_wake_sim *sim = edac_test_wake_sim_setup(test);
+	struct irq_data *d0 = irq_get_irq_data(sim->virq[0]);
+
+	KUNIT_ASSERT_NOT_NULL(test, d0);
+	dev_set_drvdata(sim->edac.dev, &sim->edac);
+
+	/*
+	 * Hibernation snapshot thaw does not wake from sleep, so thaw_noirq
+	 * must stay NULL instead of opening wake suppression windows or
+	 * unmasking retry-exhausted lines during image writeout.
+	 */
+	KUNIT_EXPECT_NULL(test, apple_soc_edac_pm_ops.thaw_noirq);
+	KUNIT_ASSERT_NOT_NULL(test, apple_soc_edac_pm_ops.resume_noirq);
+	KUNIT_ASSERT_NOT_NULL(test, apple_soc_edac_pm_ops.restore_noirq);
+
+	/* restore_noirq opens wake windows and re-enables exhausted wake-latched lines. */
+	disable_irq_nosync(sim->virq[0]);
+	sim->irqs[0].irq_enabled = false;
+	sim->irqs[0].retries = APPLE_SOC_EDAC_MAX_RETRIES;
+	sim->irqs[0].backoff_ms = APPLE_SOC_EDAC_BACKOFF_MAX_MS;
+	sim->irqs[0].wake_window = false;
+	KUNIT_ASSERT_EQ(test, apple_soc_edac_pm_ops.restore_noirq(sim->edac.dev), 0);
+	KUNIT_EXPECT_TRUE(test, sim->irqs[0].wake_window);
+	KUNIT_EXPECT_TRUE(test, sim->irqs[0].irq_enabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(d0));
+	KUNIT_EXPECT_EQ(test, sim->irqs[0].retries, 0U);
+	KUNIT_EXPECT_EQ(test, sim->irqs[0].backoff_ms, APPLE_SOC_EDAC_BACKOFF_MS);
+
+	/* resume_noirq likewise opens wake windows after system sleep. */
+	sim->irqs[0].wake_window = false;
+	KUNIT_ASSERT_EQ(test, apple_soc_edac_pm_ops.resume_noirq(sim->edac.dev), 0);
+	KUNIT_EXPECT_TRUE(test, sim->irqs[0].wake_window);
 }
 #endif
 
@@ -2114,6 +2158,7 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_suspend_pauses_rearm_and_resume_restores),
 	KUNIT_CASE(edac_test_aborted_suspend_restores_rearms),
 	KUNIT_CASE(edac_test_inflight_rearm_and_suspended_backoff),
+	KUNIT_CASE(edac_test_pm_ops_thaw_noirq_vs_restore_noirq),
 #endif
 	{}
 };

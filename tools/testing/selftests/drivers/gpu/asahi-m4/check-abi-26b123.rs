@@ -156,15 +156,16 @@ fn render(out: &std::path::Path) {
         scratch_fw: f + 0x200000, pre_gva: [g + 0x600000, g + 0x700000, g + 0x800000],
         aux_gva: g + 0xb00000, ..Default::default()
     };
-    let geo = encode::Geometry::new(&u, p.heap_gva);
+    let geo = encode::Geometry::new_for(&u, p.heap_gva, 1, 16);
     assert_eq!(geo.isp_control, 0xc000);
     let mut u_few = u;
     u_few.flags |= uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES;
-    let geo_few = encode::Geometry::new(&u_few, p.heap_gva);
+    let geo_few = encode::Geometry::new_for(&u_few, p.heap_gva, 1, 16);
     assert_eq!(geo_few.isp_control, 0xc001);
     let mut u_few_dbias = u_few;
     u_few_dbias.flags |= uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT;
-    assert_eq!(encode::Geometry::new(&u_few_dbias, p.heap_gva).isp_control, 0x4c001);
+    let geo_dbias = encode::Geometry::new_for(&u_few_dbias, p.heap_gva, 1, 16);
+    assert_eq!(geo_dbias.isp_control, 0x4c001);
     let ts = [f + 0xffc000100, 0, 0, f + 0xffc000118];
     let mut images = Vec::new();
     for (ta_layout, fs_layout) in [(&ta::V25G83, &fs::V25G83), (&ta::V26B123, &fs::V26B123)] {
@@ -480,7 +481,7 @@ fn g15s_26b123() {
         scratch_fw: f + 0x200000, pre_gva: [g + 0x600000, g + 0x700000, g + 0x800000],
         aux_gva: g + 0xb00000, ..Default::default()
     };
-    let geo1 = encode::Geometry::new(&u, p.heap_gva);
+    let geo1 = encode::Geometry::new_for(&u, p.heap_gva, 1, 16);
     let geo2 = encode::Geometry::new_for(&u, p.heap_gva, 2, 15);
     assert_eq!(geo2.tpc_bytes, 2 * geo1.tpc_bytes);
     assert_eq!(geo2.native_tiles & 0xfffff, 0x36011);

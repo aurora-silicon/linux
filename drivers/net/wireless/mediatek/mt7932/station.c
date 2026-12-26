@@ -30,6 +30,7 @@ static const char mt_rx_stat_names[][ETH_GSTRING_LEN] = {
 	"rx_2ghz_records",
 	"rx_5ghz_records",
 	"rx_6ghz_records",
+	"host_rx_amsdu_refused",
 };
 
 static int mt_get_sset_count(struct net_device *netdev, int set)
@@ -54,7 +55,7 @@ static void mt_get_ethtool_stats(struct net_device *netdev,
 	unsigned long flags;
 	unsigned int i;
 
-	BUILD_BUG_ON(ARRAY_SIZE(mt_rx_stat_names) != 28);
+	BUILD_BUG_ON(ARRAY_SIZE(mt_rx_stat_names) != 29);
 	/* The interrupt thread alone writes these; a torn pass is harmless. */
 	data[9] = READ_ONCE(m->irq_passes);
 	data[10] = READ_ONCE(m->irq_unmasked_passes);
@@ -74,6 +75,7 @@ static void mt_get_ethtool_stats(struct net_device *netdev,
 	data[6] = m->rx_no_memory;
 	data[7] = m->rx_retry;
 	data[8] = m->rx_amsdu;
+	data[28] = m->rx_amsdu_refused;
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	if (READ_ONCE(m->data_ready)) {
 		spin_lock_irqsave(&m->data_lock, flags);

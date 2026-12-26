@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * The operating points of the T6050's M and P clusters, for every T6050 board: t6050-base.dtsi
- * includes this for all but the J775c, whose standalone t6050-j775c.dts includes it directly. That
- * board has neither t6050-dieX.dtsi nor t6050-peripherals.dtsi, which the comment below names: its
- * file sets apple,firmware-managed-thermal itself and has no apple,fast-die-effort.
+ * The operating points of the T6050's M and P clusters, for every T6050 board, through
+ * t6050-base.dtsi. The comment below names apple,fast-die-effort (t6050-peripherals.dtsi), which
+ * the J775c's tree leaves out (t6050-j775c-compat.dtsi).
  */
 
 / {

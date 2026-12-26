@@ -41,6 +41,7 @@ struct F32U {
     sign: bool,
     exp: i32,
     frac: i64,
+    nan: bool,
 }
 
 impl F32 {
@@ -62,20 +63,18 @@ impl F32 {
         F32(v.to_bits())
     }
 
-    // Convert an F32 into a `f32` value
-    //
-    // For testing only.
-    #[doc(hidden)]
-    #[cfg(test)]
-    pub(crate) fn to_f32(self) -> f32 {
-        f32::from_bits(self.0)
-    }
-
     const fn unpack(&self) -> F32U {
+        let sign = self.0 & (1 << 31) != 0;
+        let exp_bits = (self.0 >> 23) & 0xff;
+        let mant = self.0 & 0x7fffff;
+        if exp_bits == 0xff && mant != 0 {
+            return F32U::NAN;
+        }
         F32U {
-            sign: self.0 & (1 << 31) != 0,
-            exp: ((self.0 >> 23) & 0xff) as i32 - 127,
-            frac: (((self.0 & 0x7fffff) | 0x800000) as i64) << 9,
+            sign,
+            exp: exp_bits as i32 - 127,
+            frac: ((mant | 0x800000) as i64) << 9,
+            nan: false,
         }
         .norm()
     }
@@ -159,26 +158,48 @@ from_ints!(u64, i64);
 impl F32U {
     const INFINITY: F32U = f32!(f32::INFINITY).unpack();
     const NEG_INFINITY: F32U = f32!(f32::NEG_INFINITY).unpack();
+    const NAN: F32U = F32U {
+        sign: false,
+        exp: 0,
+        frac: 0,
+        nan: true,
+    };
+
+    const fn zero(sign: bool) -> F32U {
+        F32U {
+            sign,
+            exp: 0,
+            frac: 0,
+            nan: false,
+        }
+    }
+
+    const fn inf(sign: bool) -> F32U {
+        if sign {
+            F32U::NEG_INFINITY
+        } else {
+            F32U::INFINITY
+        }
+    }
 
     fn from_i64(v: i64) -> F32U {
-        F32U {
-            sign: v < 0,
-            exp: 32,
-            frac: v.abs(),
-        }
-        .norm()
+        let mut out = F32U::from_u64(v.unsigned_abs());
+        out.sign = v < 0;
+        out
     }
 
     fn from_u64(mut v: u64) -> F32U {
         let mut exp = 32;
         if v >= (1 << 63) {
-            exp = 31;
-            v >>= 1;
+            let sticky = v & 1;
+            exp = 33;
+            v = (v >> 1) | sticky;
         }
         F32U {
             sign: false,
             exp,
             frac: v as i64,
+            nan: false,
         }
         .norm()
     }
@@ -203,30 +224,74 @@ impl F32U {
     }
 
     fn mul(self, other: F32U) -> F32U {
+        if self.nan || other.nan {
+            return F32U::NAN;
+        }
+        let sign = self.sign != other.sign;
+        if (self.is_inf() && other.is_zero()) || (self.is_zero() && other.is_inf()) {
+            return F32U::NAN;
+        }
+        if self.is_inf() || other.is_inf() {
+            return F32U::inf(sign);
+        }
+        if self.is_zero() || other.is_zero() {
+            return F32U::zero(sign);
+        }
         F32U {
-            sign: self.sign != other.sign,
+            sign,
             exp: self.exp + other.exp,
             frac: ((self.frac >> 8) * (other.frac >> 8)) >> 16,
+            nan: false,
         }
     }
 
     fn div(self, other: F32U) -> F32U {
-        if other.frac == 0 || self.is_inf() {
-            if self.sign {
-                F32U::NEG_INFINITY
-            } else {
-                F32U::INFINITY
+        if self.nan || other.nan {
+            return F32U::NAN;
+        }
+        let sign = self.sign != other.sign;
+        if other.is_zero() {
+            if self.is_zero() {
+                return F32U::NAN;
             }
-        } else {
-            F32U {
-                sign: self.sign != other.sign,
-                exp: self.exp - other.exp,
-                frac: ((self.frac << 24) / (other.frac >> 8)),
+            return F32U::inf(sign);
+        }
+        if self.is_inf() {
+            if other.is_inf() {
+                return F32U::NAN;
             }
+            return F32U::inf(sign);
+        }
+        if other.is_inf() || self.is_zero() {
+            return F32U::zero(sign);
+        }
+        F32U {
+            sign,
+            exp: self.exp - other.exp,
+            frac: ((self.frac << 24) / (other.frac >> 8)),
+            nan: false,
         }
     }
 
     fn add(mut self, mut other: F32U) -> F32U {
+        if self.nan || other.nan {
+            return F32U::NAN;
+        }
+        if self.is_inf() || other.is_inf() {
+            if self.is_inf() && other.is_inf() && self.sign != other.sign {
+                return F32U::NAN;
+            }
+            return if self.is_inf() { self } else { other };
+        }
+        if self.is_zero() && other.is_zero() {
+            return F32U::zero(self.sign && other.sign);
+        }
+        if self.is_zero() {
+            return other;
+        }
+        if other.is_zero() {
+            return self;
+        }
         F32U::align(&mut self, &mut other);
         if self.sign == other.sign {
             self.frac += other.frac;
@@ -236,11 +301,16 @@ impl F32U {
         if self.frac < 0 {
             self.sign = !self.sign;
             self.frac = -self.frac;
+        } else if self.frac == 0 {
+            self.sign = false;
         }
         self
     }
 
     const fn norm(mut self) -> F32U {
+        if self.nan {
+            return F32U::NAN;
+        }
         let lz = self.frac.leading_zeros() as i32;
         if lz > 31 {
             self.frac <<= lz - 31;
@@ -251,26 +321,25 @@ impl F32U {
         }
 
         if self.is_zero() {
-            return F32U {
-                sign: self.sign,
-                frac: 0,
-                exp: 0,
-            };
+            return F32U::zero(self.sign);
         }
         self
     }
 
     const fn is_zero(&self) -> bool {
-        self.frac == 0 || self.exp < -126
+        !self.nan && (self.frac == 0 || self.exp < -126)
     }
 
     const fn is_inf(&self) -> bool {
-        self.exp > 127
+        !self.nan && self.exp > 127
     }
 
     const fn pack(mut self) -> F32 {
+        if self.nan {
+            return f32!(f32::NAN);
+        }
         self = self.norm();
-        if !self.is_zero() {
+        if !self.is_zero() && !self.is_inf() {
             self.frac += 0x100;
             self = self.norm();
         }
@@ -312,82 +381,105 @@ impl of::PropertyUnit for F32 {
     }
 }
 
-// TODO: Make this an actual test and figure out how to make it run.
-#[cfg(test)]
+#[kunit_tests(asahi_float)]
 mod tests {
+    use super::*;
+
+    fn is_nan_bits(bits: u32) -> bool {
+        (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0
+    }
+
+    fn assert_close_bits(actual: F32, expected: F32, max_ulp: u32) {
+        let a = actual.to_bits();
+        let e = expected.to_bits();
+        assert_eq!(a >> 31, e >> 31);
+        assert!(a.abs_diff(e) <= max_ulp);
+    }
+
     #[test]
-    fn test_all() {
-        fn add(a: f32, b: f32) {
-            println!(
-                "{} + {} = {} {}",
-                a,
-                b,
-                (F32::from_f32(a) + F32::from_f32(b)).to_f32(),
-                a + b
-            );
-        }
-        fn sub(a: f32, b: f32) {
-            println!(
-                "{} - {} = {} {}",
-                a,
-                b,
-                (F32::from_f32(a) - F32::from_f32(b)).to_f32(),
-                a - b
-            );
-        }
-        fn mul(a: f32, b: f32) {
-            println!(
-                "{} * {} = {} {}",
-                a,
-                b,
-                (F32::from_f32(a) * F32::from_f32(b)).to_f32(),
-                a * b
-            );
-        }
-        fn div(a: f32, b: f32) {
-            println!(
-                "{} / {} = {} {}",
-                a,
-                b,
-                (F32::from_f32(a) / F32::from_f32(b)).to_f32(),
-                a / b
-            );
-        }
+    fn from_u64_and_i64_edge_cases() {
+        assert_eq!(F32::from(0u64).to_bits(), f32!(0.0).to_bits());
+        assert_eq!(F32::from(1u64).to_bits(), f32!(1.0).to_bits());
+        assert_eq!(F32::from(1u64 << 62).to_bits(), f32!((1u64 << 62) as f32).to_bits());
+        assert_eq!(F32::from(1u64 << 63).to_bits(), f32!((1u64 << 63) as f32).to_bits());
+        assert_eq!(F32::from(u64::MAX).to_bits(), f32!(u64::MAX as f32).to_bits());
 
-        fn test(a: f32, b: f32) {
-            add(a, b);
-            sub(a, b);
-            mul(a, b);
-            div(a, b);
-        }
+        assert_eq!(F32::from(0i64).to_bits(), f32!(0.0).to_bits());
+        assert_eq!(F32::from(-1i64).to_bits(), f32!(-1.0).to_bits());
+        assert_eq!(F32::from(i64::MIN).to_bits(), f32!(i64::MIN as f32).to_bits());
+        assert_eq!(F32::from(i64::MAX).to_bits(), f32!(i64::MAX as f32).to_bits());
+        assert_eq!(F32::from(i32::MIN).to_bits(), f32!(i32::MIN as f32).to_bits());
+        assert_eq!(F32::from(u32::MAX).to_bits(), f32!(u32::MAX as f32).to_bits());
+    }
 
-        test(1.123, 7.567);
-        test(1.123, 1.456);
-        test(7.567, 1.123);
-        test(1.123, -7.567);
-        test(1.123, -1.456);
-        test(7.567, -1.123);
-        test(-1.123, -7.567);
-        test(-1.123, -1.456);
-        test(-7.567, -1.123);
-        test(1000.123, 0.001);
-        test(1000.123, 0.0000001);
-        test(0.0012, 1000.123);
-        test(0.0000001, 1000.123);
-        test(0., 0.);
-        test(0., 1.);
-        test(1., 0.);
-        test(1., 1.);
-        test(2., f32::INFINITY);
-        test(2., f32::NEG_INFINITY);
-        test(f32::INFINITY, 2.);
-        test(f32::NEG_INFINITY, 2.);
-        test(f32::NEG_INFINITY, 2.);
-        test(f32::MAX, 2.);
-        test(f32::MIN, 2.);
-        test(f32::MIN_POSITIVE, 2.);
-        test(2., f32::MAX);
-        test(2., f32::MIN);
-        test(2., f32::MIN_POSITIVE);
+    #[test]
+    fn add_with_zero_preserves_small_values_and_signs() {
+        let small = f32!(1e-12);
+        let tiny = f32!(f32::MIN_POSITIVE);
+
+        assert_eq!((f32!(0.0) + small).to_bits(), small.to_bits());
+        assert_eq!((small + f32!(0.0)).to_bits(), small.to_bits());
+        assert_eq!((f32!(0.0) + tiny).to_bits(), tiny.to_bits());
+        assert_eq!((tiny + f32!(0.0)).to_bits(), tiny.to_bits());
+        assert_eq!((f32!(-0.0) + (-tiny)).to_bits(), (-tiny).to_bits());
+
+        assert_eq!((f32!(0.0) + f32!(0.0)).to_bits(), f32!(0.0).to_bits());
+        assert_eq!((f32!(0.0) + f32!(-0.0)).to_bits(), f32!(0.0).to_bits());
+        assert_eq!((f32!(-0.0) + f32!(0.0)).to_bits(), f32!(0.0).to_bits());
+        assert_eq!((f32!(-0.0) + f32!(-0.0)).to_bits(), f32!(-0.0).to_bits());
+        assert_eq!((f32!(-1.5) + f32!(1.5)).to_bits(), f32!(0.0).to_bits());
+
+        assert!(is_nan_bits((f32!(f32::INFINITY) + f32!(f32::NEG_INFINITY)).to_bits()));
+    }
+
+    #[test]
+    fn div_handles_signs_zero_and_infinities() {
+        assert_eq!(
+            (f32!(-2.0) / f32!(-0.0)).to_bits(),
+            f32!(f32::INFINITY).to_bits()
+        );
+        assert_eq!(
+            (f32!(2.0) / f32!(-0.0)).to_bits(),
+            f32!(f32::NEG_INFINITY).to_bits()
+        );
+        assert_eq!(
+            (f32!(-2.0) / f32!(0.0)).to_bits(),
+            f32!(f32::NEG_INFINITY).to_bits()
+        );
+        assert!(is_nan_bits((f32!(0.0) / f32!(0.0)).to_bits()));
+
+        assert_eq!(
+            (f32!(f32::MAX) / f32!(f32::INFINITY)).to_bits(),
+            f32!(0.0).to_bits()
+        );
+        assert_eq!(
+            (f32!(-2.0) / f32!(f32::INFINITY)).to_bits(),
+            f32!(-0.0).to_bits()
+        );
+        assert_eq!(
+            (f32!(-2.0) / f32!(f32::NEG_INFINITY)).to_bits(),
+            f32!(0.0).to_bits()
+        );
+        assert_eq!(
+            (f32!(f32::INFINITY) / f32!(-2.0)).to_bits(),
+            f32!(f32::NEG_INFINITY).to_bits()
+        );
+        assert!(is_nan_bits((f32!(f32::INFINITY) / f32!(f32::INFINITY)).to_bits()));
+        assert!(is_nan_bits((f32!(f32::INFINITY) / f32!(f32::NEG_INFINITY)).to_bits()));
+        assert!(is_nan_bits((f32!(0.0) * f32!(f32::INFINITY)).to_bits()));
+    }
+
+    #[test]
+    fn arithmetic_operations_match_ieee754() {
+        assert_close_bits(f32!(1.123) + f32!(7.567), f32!(1.123 + 7.567), 1);
+        assert_close_bits(f32!(1.123) - f32!(7.567), f32!(1.123 - 7.567), 1);
+        assert_close_bits(f32!(1.123) * f32!(7.567), f32!(1.123 * 7.567), 2);
+        assert_close_bits(f32!(7.567) / f32!(1.123), f32!(7.567 / 1.123), 2);
+
+        assert_close_bits(f32!(1000.123) + f32!(0.001), f32!(1000.123 + 0.001), 1);
+        assert_close_bits(f32!(-1.123) * f32!(-7.567), f32!(-1.123 * -7.567), 2);
+        assert_close_bits(f32!(f32::MAX) / f32!(2.0), f32!(f32::MAX / 2.0), 1);
+        assert_close_bits(f32!(f32::MIN_POSITIVE) * f32!(2.0), f32!(f32::MIN_POSITIVE * 2.0), 1);
+        assert_eq!((f32!(f32::MAX) * f32!(2.0)).to_bits(), f32!(f32::INFINITY).to_bits());
     }
 }

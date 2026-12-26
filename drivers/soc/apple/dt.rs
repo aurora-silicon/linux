@@ -161,9 +161,10 @@ pub(crate) fn sep_node() -> Option<DtNode> {
 
 /// Whether the machine has no fingerprint sensor on the SEP: either the
 /// board's device tree carries `apple,no-biometric-sensor` on the SEP node,
-/// or the SEP node carries `apple,firmware-gated-biometric-sensor` and the
-/// firmware handoff withheld the sensor's SPI controller by leaving it
-/// disabled. On other platforms a disabled sensor node is still enabled at
+/// or the SEP node carries `apple,firmware-gated-biometric-sensor` (or the
+/// machine is a J700, whose older device trees lack it) and the firmware
+/// handoff withheld the sensor's SPI controller by leaving it disabled. On
+/// other platforms a disabled sensor node is still enabled at
 /// the first open of `/dev/sep-bio`.
 pub(crate) fn no_biometric_sensor() -> bool {
     let has_prop = sep_node().is_some_and(|sep| sep.has_property(NO_SENSOR_PROP));
@@ -493,8 +494,18 @@ fn sensor_controller_refused_for(firmware_gated: bool, controller_available: boo
     firmware_gated && !controller_available
 }
 
+// The device tree comes with the boot loader, which can be older than the
+// kernel. A J700's tree from before the property existed says nothing about
+// the gate, though the boot loader applies it all the same.
+fn sensor_firmware_gated_for(has_gated_prop: bool, is_j700: bool) -> bool {
+    has_gated_prop || is_j700
+}
+
 fn sensor_controller_refused(controller: &DtNode) -> bool {
-    let firmware_gated = sep_node().is_some_and(|sep| sep.has_property(FIRMWARE_GATED_SENSOR_PROP));
+    let firmware_gated = sensor_firmware_gated_for(
+        sep_node().is_some_and(|sep| sep.has_property(FIRMWARE_GATED_SENSOR_PROP)),
+        crate::profile::machine_has(b"apple,j700"),
+    );
     sensor_controller_refused_for(firmware_gated, controller.is_available())
 }
 
@@ -633,6 +644,15 @@ mod tests {
     fn firmware_gated_disabled_controller_marks_sensor_absent() {
         assert!(sensor_controller_refused_for(true, false));
         assert!(biometric_sensor_absent(false, true));
+    }
+
+    #[test]
+    fn j700_tree_without_the_property_is_still_gated() {
+        assert!(sensor_firmware_gated_for(false, true));
+        assert!(sensor_firmware_gated_for(true, false));
+        assert!(!sensor_firmware_gated_for(false, false));
+        assert!(sensor_controller_refused_for(sensor_firmware_gated_for(false, true), false));
+        assert!(!sensor_controller_refused_for(sensor_firmware_gated_for(false, true), true));
     }
 
     #[test]

@@ -9,7 +9,12 @@ import pathlib
 import re
 import sys
 
-source = pathlib.Path(sys.argv[1]).read_text()
+source_path = pathlib.Path(sys.argv[1])
+source = source_path.read_text()
+for unit in ("afk-compact.c", "afk-epic.c", "afk-cmd.c"):
+    sibling = source_path.with_name(unit)
+    if sibling.exists():
+        source += "\n" + sibling.read_text()
 
 
 header = pathlib.Path(sys.argv[1]).with_name("afk.h").read_text()
@@ -27,6 +32,8 @@ def header_inline(name):
 
 
 def function(pattern, what):
+    if pattern.startswith("static "):
+        pattern = r"(?:static |VISIBLE_IF_KUNIT )?" + pattern[len("static "):]
     match = re.search(r"^" + pattern + r"\([^;]*?\)\n\{", source, re.M)
     if not match:
         raise RuntimeError("production " + what + " not found")
@@ -34,7 +41,7 @@ def function(pattern, what):
     while depth:
         depth += (source[end] == "{") - (source[end] == "}")
         end += 1
-    return source[match.start():end] + "\n"
+    return re.sub(r"^VISIBLE_IF_KUNIT ", "", source[match.start():end]) + "\n"
 
 
 prefix = r'''

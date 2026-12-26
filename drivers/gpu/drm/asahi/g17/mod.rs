@@ -2264,12 +2264,6 @@ impl Shared {
     /// M5: work was published. Arms the thermal governor while it is requested. Called at
     /// actual publication, by publishers with or without the device mutex; callable from any
     /// context.
-    pub(super) fn note_gpu_activity(self: &Arc<Self>) {
-        if self.governs && thermal::requested() {
-            self.note_gpu_activity_at(now_ns());
-        }
-    }
-
     pub(super) fn note_gpu_activity_at(self: &Arc<Self>, now: u64) {
         if self.governs && thermal::requested() {
             self.governor_activity_ns.store(now.max(1), Ordering::Release);

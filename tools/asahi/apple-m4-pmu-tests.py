@@ -19,9 +19,16 @@ ROOT = Path(__file__).resolve().parents[2]
 MUTATIONS = {
     # The M1 layout on M4 cores: counters 3-5 and 7-9 never count.
     'm1-layout': ('shift = (index - 2) * 16;', 'shift = (index - 2) * 8;'),
-    # Cycles allowed on a configurable counter, which counts nothing.
-    'cycles-anywhere': ('\tcase M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE:\n\t\treturn BIT(0);\n',
-                        '\tcase M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE:\n\t\treturn BIT(0) | M4_PMU_CNTR_EVT;\n'),
+    # Cycles restricted to fixed PMC0, breaking fallback to PMC2-7.
+    'cycles-fixed-only': ('\tif (event == M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE)\n\t\treturn BIT(0) | M4_PMU_CNTR_EVT;\n',
+                          '\tif (event == M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE)\n\t\treturn BIT(0);\n'),
+    # PMC7-only ALU/SIMD-ALU events placed on PMC2-6, which read zero.
+    'pmc7-anywhere': ('\tif (apple_pmu_event_in(m4_pmu_pmc7_events,\n'
+                      '\t\t\t       ARRAY_SIZE(m4_pmu_pmc7_events), event))\n'
+                      '\t\treturn BIT(7);\n',
+                      '\tif (apple_pmu_event_in(m4_pmu_pmc7_events,\n'
+                      '\t\t\t       ARRAY_SIZE(m4_pmu_pmc7_events), event))\n'
+                      '\t\treturn M4_PMU_CNTR_EVT;\n'),
     # Counters 8 and 9 exposed although they never count.
     'expose-8-9': ('#define M4_PMU_CNTR_EVT\t\t\tGENMASK(7, 2)', '#define M4_PMU_CNTR_EVT\t\t\tGENMASK(9, 2)'),
     # Filter flags back inside the 16-bit event field.
@@ -58,6 +65,7 @@ typedef uint16_t u16;
 typedef uint64_t u64;
 #define BIT(n) (1UL << (n))
 #define GENMASK(h, l) (((~0UL) >> (63 - (h))) & ~((1UL << (l)) - 1))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 enum { SYS_IMP_APL_PMESR0_EL1, SYS_IMP_APL_PMESR1_EL1 };
 static u64 pmesr[2];
 #define sysreg_clear_set_s(r, c, s) (pmesr[r] = (pmesr[r] & ~(u64)(c)) | (u64)(s))
@@ -116,14 +124,17 @@ int main(void)
 	puts("PASS M1 8-bit event fields unchanged");
 
 	assert(place(&c, M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE) == 0);
-	assert(place(&c, M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE) == -EAGAIN);
+	assert(place(&c, M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE) == 2);
 	assert(place(&c, M4_PMU_PERFCTR_INST_ALL) == 1);
-	assert(place(&c, M4_PMU_PERFCTR_INST_ALL) == 2);
-	for (i = 3; i <= 7; i++)
+	assert(place(&c, M4_PMU_PERFCTR_INST_ALL) == 3);
+	assert(place(&c, M4_PMU_PERFCTR_INST_INT_ALU) == 7);
+	assert(place(&c, M4_PMU_PERFCTR_INST_SIMD_ALU) == -EAGAIN);
+	assert(place(&c, M4_PMU_PERFCTR_INST_SIMD_ALU_VEC) == -EAGAIN);
+	for (i = 4; i <= 6; i++)
 		assert(place(&c, 0x1ca) == i);
 	assert(place(&c, M4_PMU_PERFCTR_INST_BRANCH) == -EAGAIN);
 	assert(!(c.used_mask[0] & (BIT(8) | BIT(9))));
-	puts("PASS cycles only on PMC0, instructions on PMC1 then 2-7, never 8 or 9");
+	puts("PASS cycles on PMC0 then 2-7, instructions on PMC1 then 2-7, ALU/SIMD-ALU on PMC7 only, never 8 or 9");
 	return 0;
 }
 '''
@@ -141,10 +152,12 @@ def main():
     defines = '\n'.join(re.findall(r'^#define (?:M1_PMU_CFG_EVENT|M4_PMU_\w+)\b.*$', source, re.M))
     parts = [defines,
              block(source, 'enum m1_pmu_events {'),
-             block(source, 'enum m4_pmu_events {')]
+             block(source, 'enum m4_pmu_events {'),
+             block(source, 'static const u16 m4_pmu_pmc7_events[] = {')]
     parts += [function(source, n) for n in (
-        'm4_pmu_event_affinity', '__m1_pmu_configure_eventsel',
-        '__m4_pmu_configure_eventsel', '__m1_pmu_get_event_idx')]
+        'apple_pmu_event_in', 'm4_pmu_event_affinity',
+        '__m1_pmu_configure_eventsel', '__m4_pmu_configure_eventsel',
+        '__m1_pmu_get_event_idx')]
     with tempfile.TemporaryDirectory(prefix='apple-m4-pmu-') as tmp:
         tmp = Path(tmp)
         cfile, exe = tmp / 'test.c', tmp / 'test'

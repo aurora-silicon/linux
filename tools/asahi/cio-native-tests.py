@@ -7,7 +7,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,7 +30,7 @@ def main():
     args = parser.parse_args()
     paths = ['drivers/pci/controller/pcie-apple-cio.c',
              'drivers/thunderbolt/apple-cio-sleep.c',
-             'drivers/pci/controller/pcie-apple.c', 'drivers/thunderbolt/apple.c']
+             'drivers/thunderbolt/apple-cio.h']
     sources = {p: (ROOT / p).read_text() for p in paths}
     names = ['apple_nhi_cio_phy',
              'apple_nhi_cio_prepare', 'apple_nhi_cio_start_cpu', 'apple_nhi_cio_power_on',
@@ -35,10 +40,11 @@ def main():
     steps = re.search(r'^enum \{ CIO_PHY_PREPARE,[^\n]+', sources[paths[1]], re.M).group()
     methods = steps + '\n' + '\n'.join(function(sources[paths[1]], n) for n in names)
     defines = '\n'.join(re.findall(r'^#define\s+(?:PORT_|APPLE_CIO_M3_|APPLE_CIO_LSTX_)[^\n]+',
-                                    sources[paths[2]] + sources[paths[3]], re.M))
+                                    pcie_source() + sources[paths[2]], re.M))
     fixture = Path(__file__).with_suffix('.c').read_text()
     fixture = fixture.replace('/* ACTUAL_PORT_DEFINES */', defines)
-    fixture = fixture.replace('/* ACTUAL_PCIE */', sources[paths[0]])
+    fixture = fixture.replace('/* ACTUAL_PCIE */',
+                              re.sub(r'^#include [^\n]*\n', '', sources[paths[0]], flags=re.M))
     fixture = fixture.replace('/* ACTUAL_NHI */', methods)
     mutations = {
         'forget-local-perst-loss': ('\t\tgoto unwind;\n\tpcie->cio_port_reset = true;',
@@ -71,7 +77,8 @@ def main():
                                   'false'),
         'skip-planned-s2idle': ('(pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !READ_ONCE(anhi->cio_s2idle))',
                                 'true'),
-        'panic-on-wake-fail': ('if (ret && !anhi->cio_t6050) {', 'if (false) {'),
+        'panic-on-wake-fail': ('if (ret) {\n\t\tapple_nhi_cio_degrade(anhi, "CIO wake", ret);\n\t\treturn 0;',
+                               'if (ret) {\n\t\treturn ret;'),
         'wake-fail-skip-abort': ('tb_cio_wake_abort_to_lost(anhi->tb);', '(void)0;'),
         'wake-fail-keeps-dp-aux-armed': ('anhi->dp_aux_armed = false;', '(void)0;'),
         'wake-fail-skip-pci-lost': ('anhi->dp_aux_armed = false;\n\tif (anhi->cio_pcie)\n\t\tapple_pcie_tunnel_cio_lost(anhi->cio_pcie);',
@@ -83,7 +90,11 @@ def main():
         'wake-fail-keeps-degraded': ('WRITE_ONCE(acio->wake_restart_degraded, false);',
                                      '(void)0;'),
         'wake-fail-skip-link-lost': ('apple_nhi_link_lost(&anhi->nhi);', '(void)0;'),
-        'restart-fail-skip-degrade': ('} else if (!anhi->cio_t6050 && anhi->cio_restart_failed) {',
+        't6050-panics-on-restart-fail': ('} else if (anhi->cio_restart_failed) {',
+                                         '} else if (!anhi->cio_t6050 && anhi->cio_restart_failed) {'),
+        't6050-degrade-keeps-usb-tunnel': ('int phy = apple_nhi_cio_phy(anhi, CIO_PHY_LOST);\n\n\t\tdev_warn',
+                                           'int phy = 0;\n\n\t\tdev_warn'),
+        'restart-fail-skip-degrade': ('} else if (anhi->cio_restart_failed) {',
                                       '} else if (false) {'),
         'restart-fail-skip-going-away': ('if (anhi->cio_restart_failed)\n\t\tanhi->nhi.going_away = true;',
                                          '(void)0;'),

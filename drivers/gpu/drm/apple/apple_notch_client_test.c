@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* Included by apple_drv.c: how long a client's "notch" choice lasts. */
+/* Included by apple_drv.c: how long a client's "notch" choice lasts, and the commit tail. */
 
 #include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/platform_device.h>
 
@@ -172,11 +173,53 @@ static void notch_sysfs_choice_outlives_client(struct kunit *test)
 	notch_client_test_expect(test, t, DCP_NOTCH_SHOWN, "after the same value");
 }
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
+static bool commit_test_hdcp_after_hw_done;
+static unsigned int commit_test_hdcp_commits;
+
+static void commit_test_hdcp_commit(struct drm_atomic_commit *state)
+{
+	commit_test_hdcp_commits++;
+	commit_test_hdcp_after_hw_done = completion_done(&state->fake_commit->hw_done);
+}
+
+/* The next commit may free the state once this one says the hardware is done. */
+static void commit_tail_hdcp_before_hw_done(struct kunit *test)
+{
+	struct drm_crtc_commit *commit = kunit_kzalloc(test, sizeof(*commit), GFP_KERNEL);
+	struct apple_atomic_state *state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	struct device *dev = drm_kunit_helper_alloc_device(test);
+	struct apple_drm_private *apple;
+
+	KUNIT_ASSERT_NOT_NULL(test, commit);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	apple = drm_kunit_helper_alloc_drm_device(test, dev, struct apple_drm_private, drm,
+						  DRIVER_MODESET | DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, apple);
+	init_completion(&commit->hw_done);
+	init_completion(&commit->flip_done);
+	INIT_LIST_HEAD(&state->reservations);
+	state->base.dev = &apple->drm;
+	state->base.fake_commit = commit;
+
+	commit_test_hdcp_commits = 0;
+	kunit_activate_static_stub(test, dcp_hdcp_commit, commit_test_hdcp_commit);
+	apple_atomic_commit_tail(&state->base);
+	KUNIT_EXPECT_EQ(test, commit_test_hdcp_commits, 1);
+	KUNIT_EXPECT_FALSE(test, commit_test_hdcp_after_hw_done);
+	KUNIT_EXPECT_TRUE(test, completion_done(&commit->hw_done));
+}
+#endif
+
 static struct kunit_case notch_client_test_cases[] = {
 	KUNIT_CASE(notch_choice_ends_with_client),
 	KUNIT_CASE(notch_choice_kept_over_vt_switch),
 	KUNIT_CASE(notch_choice_kept_before_commit_tail),
 	KUNIT_CASE(notch_sysfs_choice_outlives_client),
+#if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
+	KUNIT_CASE(commit_tail_hdcp_before_hw_done),
+#endif
 	{}
 };
 

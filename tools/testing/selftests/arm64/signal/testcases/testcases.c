@@ -4,6 +4,10 @@
 #include <ctype.h>
 #include <string.h>
 
+#include <sys/auxv.h>
+
+#include <asm/hwcap.h>
+
 #include "testcases.h"
 
 bool validate_extra_context(struct extra_context *extra, char **err,
@@ -50,6 +54,11 @@ bool validate_sve_context(struct sve_context *sve, char **err)
 		*err = "bad size for SVE context";
 		return false;
 	}
+
+	/* With SME but no SVE, there is no vector length outside streaming mode */
+	if (!sve->vl && sve->head.size == sizeof(struct sve_context) &&
+	    !(getauxval(AT_HWCAP) & HWCAP_SVE))
+		return true;
 
 	if (!sve_vl_valid(sve->vl)) {
 		*err = "SVE VL invalid";

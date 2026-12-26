@@ -8,7 +8,6 @@
 
 #include <linux/blkdev.h>
 #include <linux/mm.h>
-#include <linux/mm_subpage.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/hugetlb.h>
@@ -49,6 +48,7 @@
 #include "swap_table.h"
 #include "internal.h"
 #include "swap.h"
+#include "user-subpage-pagecache.h"
 
 static void swap_range_alloc(struct swap_info_struct *si,
 			     unsigned int nr_entries);
@@ -447,16 +447,7 @@ static void swap_cluster_free_table(struct swap_cluster_info *ci)
 	ci->zero_bitmap = NULL;
 #endif
 
-#ifdef CONFIG_MM_SUBPAGE
-	if (ci->subpage_counts) {
-		unsigned int i;
-
-		for (i = 0; i < SWAPFILE_CLUSTER * (PAGE_SIZE / MM_SUBPAGE_SIZE); i++)
-			VM_WARN_ON_ONCE(ci->subpage_counts[i]);
-		kfree(ci->subpage_counts);
-		ci->subpage_counts = NULL;
-	}
-#endif
+	swap_subpage_cluster_free(ci);
 
 	table = (struct swap_table *)rcu_access_pointer(ci->table);
 	if (!table)
@@ -1181,20 +1172,6 @@ static void swap_reclaim_work(struct work_struct *work)
 	swap_reclaim_full_clusters(si, true);
 }
 
-static bool swap_folio_alloc_allowed(struct swap_info_struct *si, struct folio *folio,
-				    bool mandatory)
-{
-	unsigned int flags;
-
-	if (!folio || !folio_order(folio))
-		return true;
-	flags = READ_ONCE(si->flags);
-	if (flags & SWP_BLKDEV)
-		return true;
-	/* Filesystem swap_rw implementations retain their existing contract. */
-	return si->bdev && si->ops == &swap_bdev_ops && mandatory;
-}
-
 /*
  * Try to allocate swap entries with specified order and try set a new
  * cluster for current CPU too.
@@ -1681,9 +1658,9 @@ static void __swap_cluster_put_entry(struct swap_cluster_info *ci,
  * Context: The specified slots must be pinned by existing swap count or swap
  * cache reference, so they won't be released until this helper returns.
  */
-static void swap_put_entries_cluster(struct swap_info_struct *si,
-				     pgoff_t offset, int nr,
-				     bool reclaim_cache, int subpage)
+static __always_inline void __swap_put_entries_cluster(
+		struct swap_info_struct *si, pgoff_t offset, int nr,
+		bool reclaim_cache, int subpage)
 {
 	struct swap_cluster_info *ci;
 	unsigned int ci_off, ci_end;
@@ -1696,17 +1673,11 @@ static void swap_put_entries_cluster(struct swap_info_struct *si,
 	ci = swap_cluster_lock(si, offset);
 	ci_off = offset % SWAPFILE_CLUSTER;
 	ci_end = ci_off + nr;
-#ifdef CONFIG_MM_SUBPAGE
-	if (subpage >= 0) {
-		unsigned int index = ci_off * (PAGE_SIZE / MM_SUBPAGE_SIZE) + subpage;
-
-		if (WARN_ON_ONCE(nr != 1 || !ci->subpage_counts || !ci->subpage_counts[index])) {
-			swap_cluster_unlock(ci);
-			return;
-		}
-		ci->subpage_counts[index]--;
+	if (IS_ENABLED(CONFIG_MM_SUBPAGE) && subpage >= 0 &&
+	    !swap_subpage_cluster_put_locked(ci, ci_off, nr, subpage)) {
+		swap_cluster_unlock(ci);
+		return;
 	}
-#endif
 	do {
 		swp_tb = __swap_table_get(ci, ci_off);
 		if (swp_tb_get_count(swp_tb) == 1) {
@@ -1746,6 +1717,13 @@ static void swap_put_entries_cluster(struct swap_info_struct *si,
 		if (nr_reclaimed)
 			offset = round_up(offset, abs(nr_reclaimed));
 	} while (offset < end);
+}
+
+static void swap_put_entries_cluster(struct swap_info_struct *si,
+				     pgoff_t offset, int nr,
+				     bool reclaim_cache)
+{
+	__swap_put_entries_cluster(si, offset, nr, reclaim_cache, -1);
 }
 
 /* Increase the swap count of one slot. */
@@ -1799,8 +1777,9 @@ static int __swap_cluster_dup_entry(struct swap_cluster_info *ci,
  * Return: 0 on success. -ENOMEM if the swap count maxed out (SWP_TB_COUNT_MAX)
  * and failed to allocate an extended table, -EINVAL if any entry is bad entry.
  */
-static int swap_dup_entries_cluster(struct swap_info_struct *si,
-				    pgoff_t offset, int nr, int subpage)
+static __always_inline int __swap_dup_entries_cluster(
+		struct swap_info_struct *si, pgoff_t offset, int nr,
+		int subpage)
 {
 	int err;
 	struct swap_cluster_info *ci;
@@ -1810,25 +1789,12 @@ static int swap_dup_entries_cluster(struct swap_info_struct *si,
 	ci_end = ci_start + nr;
 	ci_off = ci_start;
 	ci = swap_cluster_lock(si, offset);
-#ifdef CONFIG_MM_SUBPAGE
-	if (subpage >= 0) {
-		unsigned int index = ci_start * (PAGE_SIZE / MM_SUBPAGE_SIZE) + subpage;
-
-		VM_BUG_ON(nr != 1);
-		if (!ci->subpage_counts)
-			ci->subpage_counts = kcalloc(SWAPFILE_CLUSTER,
-				(PAGE_SIZE / MM_SUBPAGE_SIZE) * sizeof(*ci->subpage_counts),
-				GFP_ATOMIC | __GFP_NOWARN);
-		if (!ci->subpage_counts) {
-			err = -ENOMEM;
+	if (IS_ENABLED(CONFIG_MM_SUBPAGE) && subpage >= 0) {
+		err = swap_subpage_cluster_dup_prepare_locked(ci, ci_start, nr,
+							      subpage);
+		if (err)
 			goto failed;
-		}
-		if (ci->subpage_counts[index] == UINT_MAX) {
-			err = -EOVERFLOW;
-			goto failed;
-		}
 	}
-#endif
 restart:
 	do {
 		err = __swap_cluster_dup_entry(ci, ci_off);
@@ -1843,10 +1809,8 @@ restart:
 			goto failed;
 		}
 	} while (++ci_off < ci_end);
-#ifdef CONFIG_MM_SUBPAGE
-	if (subpage >= 0)
-		ci->subpage_counts[ci_start * (PAGE_SIZE / MM_SUBPAGE_SIZE) + subpage]++;
-#endif
+	if (IS_ENABLED(CONFIG_MM_SUBPAGE) && subpage >= 0)
+		swap_subpage_cluster_dup_commit_locked(ci, ci_start, subpage);
 	swap_cluster_unlock(ci);
 	return 0;
 failed:
@@ -1856,130 +1820,10 @@ failed:
 	return err;
 }
 
-#ifdef CONFIG_MM_SUBPAGE
-static bool swap_subpage_offset_valid(unsigned int offset)
+static int swap_dup_entries_cluster(struct swap_info_struct *si,
+				    pgoff_t offset, int nr)
 {
-	return offset < PAGE_SIZE && IS_ALIGNED(offset, MM_SUBPAGE_SIZE);
-}
-
-int swap_subpage_dup(swp_entry_t entry, unsigned int offset)
-{
-	struct swap_info_struct *si = swap_entry_to_info(entry);
-
-	if (WARN_ON_ONCE(!si || !swap_subpage_offset_valid(offset)))
-		return -EINVAL;
-	/* A locked swap-cache folio also permits the initial zero-to-one ref. */
-	return swap_dup_entries_cluster(si, swp_offset(entry), 1, offset >> MM_SUBPAGE_SHIFT);
-}
-
-void swap_subpage_put(swp_entry_t entry, unsigned int offset, bool reclaim_cache)
-{
-	struct swap_info_struct *si;
-
-	if (WARN_ON_ONCE(!swap_subpage_offset_valid(offset)))
-		return;
-	si = get_swap_device(entry);
-	if (WARN_ON_ONCE(IS_ERR_OR_NULL(si)))
-		return;
-	swap_put_entries_cluster(si, swp_offset(entry), 1, reclaim_cache,
-				 offset >> MM_SUBPAGE_SHIFT);
-	put_swap_device(si);
-}
-
-unsigned int swap_subpage_count(swp_entry_t entry, unsigned int offset)
-{
-	struct swap_cluster_info *ci;
-	struct swap_info_struct *si;
-	unsigned int count = 0;
-
-	if (!swap_subpage_offset_valid(offset))
-		return 0;
-	si = get_swap_device(entry);
-	if (IS_ERR_OR_NULL(si))
-		return 0;
-	ci = swap_cluster_lock(si, swp_offset(entry));
-	if (ci->subpage_counts)
-		count = ci->subpage_counts[swp_cluster_offset(entry) *
-			(PAGE_SIZE / MM_SUBPAGE_SIZE) + (offset >> MM_SUBPAGE_SHIFT)];
-	swap_cluster_unlock(ci);
-	put_swap_device(si);
-	return count;
-}
-#endif
-
-/*
- * Optional THPs can split if their order-specific cluster lists have no room.
- * A mandatory base user page cannot: find a free aligned group without keeping
- * the per-CPU or device allocation lock held over a device-wide scan.
- */
-static void swap_alloc_required_from_device(struct swap_info_struct *si,
-					   struct folio *folio)
-{
-	unsigned int order = folio_order(folio), nr = folio_nr_pages(folio);
-	unsigned long start;
-
-	if (!swap_folio_alloc_allowed(si, folio, true))
-		return;
-	for (start = 0; start < si->max; start += SWAPFILE_CLUSTER) {
-		struct swap_cluster_info *ci = __swap_offset_to_cluster(si, start);
-		unsigned long offset, end = min(start + SWAPFILE_CLUSTER, si->max);
-		bool found = false;
-
-		if (!(READ_ONCE(si->flags) & SWP_WRITEOK))
-			break;
-		if (!spin_trylock(&ci->lock))
-			goto next;
-		/* Order zero's usability test permits occupied clusters of any order. */
-		if (!cluster_is_usable(ci, 0) || ci->count + nr > SWAPFILE_CLUSTER)
-			goto unlock;
-		for (offset = start; offset + nr <= end; offset += nr) {
-			bool need_reclaim = false;
-
-			/* Only genuinely free slots qualify; retain every existing owner. */
-			if (!cluster_scan_range(si, ci, offset, nr, &need_reclaim) || need_reclaim)
-				continue;
-			if (!__swap_cluster_alloc_entries(si, ci, folio, offset - start))
-				break;
-			ci->order = order;
-			if (ci->count < SWAPFILE_CLUSTER && ci->flags == CLUSTER_FLAG_FRAG) {
-				/* Same flag, different order: relocate the list explicitly. */
-				spin_lock(&si->lock);
-				list_move_tail(&ci->list, &si->frag_clusters[order]);
-				spin_unlock(&si->lock);
-			} else {
-				relocate_cluster(si, ci);
-			}
-			found = true;
-			break;
-		}
-unlock:
-		swap_cluster_unlock(ci);
-		if (found)
-			return;
-next:
-		cond_resched();
-	}
-}
-
-static void swap_alloc_required(struct folio *folio)
-{
-	struct swap_info_struct *devices[MAX_SWAPFILES], *si;
-	unsigned int count = 0, i;
-
-	if (get_nr_swap_pages() < folio_nr_pages(folio))
-		return;
-	/* Pin a bounded snapshot in the allocator's existing priority order. */
-	spin_lock(&swap_avail_lock);
-	plist_for_each_entry(si, &swap_avail_head, avail_list) {
-		if (get_swap_device_info(si))
-			devices[count++] = si;
-	}
-	spin_unlock(&swap_avail_lock);
-	for (i = 0; i < count; i++) {
-		if (!folio_test_swapcache(folio))
-			swap_alloc_required_from_device(devices[i], folio);
-		put_swap_device(devices[i]);
-	}
+	return __swap_dup_entries_cluster(si, offset, nr, -1);
 }
 
 /**
@@ -2003,7 +1847,7 @@ int folio_alloc_swap(struct folio *folio)
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 	VM_BUG_ON_FOLIO(!folio_test_uptodate(folio), folio);
 	/* The temporary anon-vma reference may require sleepable final release. */
-	mandatory = order && folio_anon_min_order(folio);
+	mandatory = IS_ENABLED(CONFIG_MM_SUBPAGE) && order && folio_anon_min_order(folio);
 
 	if (order) {
 		/*
@@ -2030,7 +1874,8 @@ again:
 		swap_alloc_slow(folio, mandatory);
 	local_unlock(&percpu_swap_cluster.lock);
 
-	if (mandatory && unlikely(!folio_test_swapcache(folio)))
+	if (IS_ENABLED(CONFIG_MM_SUBPAGE) && mandatory &&
+	    unlikely(!folio_test_swapcache(folio)))
 		swap_alloc_required(folio);
 
 	if (!order && unlikely(!folio_test_swapcache(folio))) {
@@ -2081,7 +1926,7 @@ int folio_dup_swap_range(struct folio *folio, struct page *page, unsigned int nr
 
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio) || !folio_test_swapcache(folio), folio);
 	VM_BUG_ON_FOLIO(!nr || folio_page_idx(folio, page) + nr > folio_nr_pages(folio), folio);
-	return swap_dup_entries_cluster(swap_entry_to_info(entry), swp_offset(entry), nr, -1);
+	return swap_dup_entries_cluster(swap_entry_to_info(entry), swp_offset(entry), nr);
 }
 
 void folio_put_swap_range(struct folio *folio, struct page *page, unsigned int nr)
@@ -2090,7 +1935,7 @@ void folio_put_swap_range(struct folio *folio, struct page *page, unsigned int n
 
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio) || !folio_test_swapcache(folio), folio);
 	VM_BUG_ON_FOLIO(!nr || folio_page_idx(folio, page) + nr > folio_nr_pages(folio), folio);
-	swap_put_entries_cluster(__swap_entry_to_info(entry), swp_offset(entry), nr, false, -1);
+	swap_put_entries_cluster(__swap_entry_to_info(entry), swp_offset(entry), nr, false);
 }
 
 int folio_dup_swap(struct folio *folio, struct page *page)
@@ -2107,7 +1952,7 @@ int folio_dup_swap(struct folio *folio, struct page *page)
 	}
 
 	return swap_dup_entries_cluster(swap_entry_to_info(entry),
-					swp_offset(entry), nr_pages, -1);
+					swp_offset(entry), nr_pages);
 }
 
 /**
@@ -2133,7 +1978,7 @@ void folio_put_swap(struct folio *folio, struct page *page)
 		nr_pages = 1;
 	}
 
-	swap_put_entries_cluster(si, swp_offset(entry), nr_pages, false, -1);
+	swap_put_entries_cluster(si, swp_offset(entry), nr_pages, false);
 }
 
 /*
@@ -2433,7 +2278,7 @@ void swap_put_entries_direct(swp_entry_t entry, int nr)
 	offset = start_offset;
 	do {
 		cluster_end = min(round_up(offset + 1, SWAPFILE_CLUSTER), end_offset);
-		swap_put_entries_cluster(si, offset, cluster_end - offset, true, -1);
+		swap_put_entries_cluster(si, offset, cluster_end - offset, true);
 		offset = cluster_end;
 	} while (offset < end_offset);
 out:
@@ -2769,97 +2614,14 @@ static inline int pte_same_as_swp(pte_t pte, pte_t swp_pte)
 	return pte_same(pte_swp_clear_flags(pte), swp_pte);
 }
 
-#ifdef CONFIG_MM_SUBPAGE
-/* Caller holds the swap-cache folio lock and the VMA's mmap read lock. */
-static int unuse_subpage(struct vm_area_struct *vma, pmd_t *pmd,
-			unsigned long addr, swp_entry_t entry, struct folio *folio)
-{
-	struct mm_struct *mm = vma->vm_mm;
-	unsigned int offset;
-	struct mm_subpage *slot = NULL;
-	spinlock_t *ptl;
-	pte_t *ptep, old, snapshot, pte;
-	bool poisoned = PageHWPoison(&folio->page) || !folio_test_uptodate(folio);
-	int ret = 0;
-
-	if (folio_order(folio) || folio_test_ksm(folio))
-		return -EOPNOTSUPP;
-	/* A swap PTE records the physical quarter, independently of the VMA.
-	 * Snapshot under PTL, then allocate metadata while only folio is locked.
-	 */
-	ptep = pte_offset_map_lock(mm, pmd, addr, &ptl);
-	if (!ptep)
-		return 0;
-	snapshot = ptep_get(ptep);
-	if (!softleaf_is_swap(softleaf_from_pte(snapshot)) ||
-	    softleaf_from_pte(snapshot).val != entry.val) {
-		pte_unmap_unlock(ptep, ptl);
-		return 0;
-	}
-	offset = pte_swp_subpage_offset(snapshot);
-	pte_unmap_unlock(ptep, ptl);
-	if (offset >= PAGE_SIZE || !IS_ALIGNED(offset, mm_page_size(mm)))
-		return -EINVAL;
-	if (!poisoned) {
-		arch_swap_restore(folio_swap(entry, folio), folio);
-		/* Allocate metadata before taking the PTE spinlock. */
-		slot = mm_subpage_restore_granule(folio, offset, mm_page_shift(mm), GFP_KERNEL);
-		if (IS_ERR(slot))
-			return PTR_ERR(slot) == -EAGAIN ? 0 : PTR_ERR(slot);
-		ret = mm_subpage_prepare_anon_rmap(slot, vma, addr);
-		if (ret)
-			goto out;
-	}
-	ptep = pte_offset_map_lock(mm, pmd, addr, &ptl);
-	if (!ptep)
-		goto out;
-	old = ptep_get(ptep);
-	/* Includes quarter and flag changes while metadata was prepared. */
-	if (!pte_same(old, snapshot))
-		goto unlock;
-	if (poisoned) {
-		pte = swp_entry_to_pte(PageHWPoison(&folio->page) ?
-			make_hwpoison_entry(&folio->page) : make_poisoned_swp_entry());
-	} else {
-		ret = mm_subpage_add_anon_rmap(slot, vma, addr);
-		if (ret)
-			goto unlock;
-		/* unuse_pte_range() waited for writeback and holds the folio lock. */
-		VM_BUG_ON_FOLIO(folio_test_writeback(folio), folio);
-		if (pte_swp_exclusive(old))
-			mm_subpage_set_exclusive(slot);
-		else if (swap_subpage_count(entry, offset) == 1)
-			mm_subpage_try_reuse_swap(slot);
-		pte = pte_mkold(phys_pte_mm(mm, mm_subpage_phys(slot), vma->vm_page_prot));
-		if (pte_swp_soft_dirty(old))
-			pte = pte_mksoft_dirty(pte);
-		if (pte_swp_uffd(old))
-			pte = pte_mkuffd(pte);
-		inc_mm_counter(mm, MM_ANONPAGES);
-		slot = NULL;
-		ret = 1;
-	}
-	dec_mm_counter(mm, MM_SWAPENTS);
-	set_pte_at(mm, addr, ptep, pte);
-	swap_subpage_put(entry, offset, false);
-unlock:
-	pte_unmap_unlock(ptep, ptl);
-out:
-	if (slot)
-		mm_subpage_put(slot);
-	return ret;
-}
-#endif
-
 /*
  * No need to decide whether this PTE shares the swap entry with others,
  * just let do_wp_page work it out if a write is requested later - to
  * force COW, vm_page_prot omits write permission from any private vma.
  */
 static int unuse_pte(struct vm_area_struct *vma, pmd_t *pmd,
-		unsigned long addr, pte_t orig_pte, struct folio *folio)
+		unsigned long addr, swp_entry_t entry, struct folio *folio)
 {
-	swp_entry_t entry = softleaf_from_pte(orig_pte);
 	struct page *page;
 	struct folio *swapcache;
 	spinlock_t *ptl;
@@ -2874,10 +2636,8 @@ static int unuse_pte(struct vm_area_struct *vma, pmd_t *pmd,
 	if (!folio_matches_swap_entry(folio, entry))
 		return 0;
 
-#ifdef CONFIG_MM_SUBPAGE
-	if (mm_page_size(vma->vm_mm) < PAGE_SIZE)
-		return unuse_subpage(vma, pmd, addr, entry, folio);
-#endif
+	if (IS_ENABLED(CONFIG_MM_SUBPAGE) && mm_page_size(vma->vm_mm) < PAGE_SIZE)
+		return swap_unuse_subpage(vma, pmd, addr, entry, folio);
 
 	/*
 	 * A large folio that a fault didn't map can't be mapped one PTE at a
@@ -3015,21 +2775,13 @@ static int unuse_pte_range(struct vm_area_struct *vma, pmd_t *pmd,
 		pte_unmap(pte);
 		pte = NULL;
 
-#ifdef CONFIG_MM_SUBPAGE
-		if (mm_page_size(vma->vm_mm) > PAGE_SIZE) {
-			struct vm_fault vmf = {
-				.vma = vma, .address = addr, .real_address = addr,
-				.pmd = pmd, .orig_pte = ptent,
-			};
-			vm_fault_t fault = do_swap_coarse_page(&vmf);
-
-			if (fault & VM_FAULT_OOM)
-				return -ENOMEM;
-			if (fault & VM_FAULT_ERROR)
-				return -EIO;
+		if (IS_ENABLED(CONFIG_MM_SUBPAGE) &&
+		    mm_page_size(vma->vm_mm) > PAGE_SIZE) {
+			ret = swap_unuse_coarse_pte(vma, pmd, addr, ptent);
+			if (ret)
+				return ret;
 			continue;
 		}
-#endif
 
 		folio = swap_cache_get_folio(entry);
 		if (!folio) {
@@ -3053,7 +2805,7 @@ static int unuse_pte_range(struct vm_area_struct *vma, pmd_t *pmd,
 
 		folio_lock(folio);
 		folio_wait_writeback(folio);
-		ret = unuse_pte(vma, pmd, addr, ptent, folio);
+		ret = unuse_pte(vma, pmd, addr, entry, folio);
 		if (ret < 0) {
 			folio_unlock(folio);
 			folio_put(folio);
@@ -4398,13 +4150,65 @@ int swap_dup_entries_direct(swp_entry_t entry, unsigned int nr)
 
 	if (WARN_ON_ONCE(!nr || swp_cluster_offset(entry) + nr > SWAPFILE_CLUSTER))
 		return -EINVAL;
-	return swap_dup_entries_cluster(si, swp_offset(entry), nr, -1);
+	return swap_dup_entries_cluster(si, swp_offset(entry), nr);
 }
 
 int swap_dup_entry_direct(swp_entry_t entry)
 {
 	return swap_dup_entries_direct(entry, 1);
 }
+
+#ifdef CONFIG_MM_SUBPAGE
+int swap_subpage_dup_cluster(swp_entry_t entry, unsigned int subpage)
+{
+	struct swap_info_struct *si = swap_entry_to_info(entry);
+
+	if (WARN_ON_ONCE(!si))
+		return -EINVAL;
+	return __swap_dup_entries_cluster(si, swp_offset(entry), 1, subpage);
+}
+
+void swap_subpage_put_cluster(struct swap_info_struct *si, pgoff_t offset,
+			      bool reclaim_cache, unsigned int subpage)
+{
+	__swap_put_entries_cluster(si, offset, 1, reclaim_cache, subpage);
+}
+
+unsigned int swap_subpage_avail_devices(struct swap_info_struct **devices)
+{
+	struct swap_info_struct *si;
+	unsigned int count = 0;
+
+	spin_lock(&swap_avail_lock);
+	plist_for_each_entry(si, &swap_avail_head, avail_list) {
+		if (get_swap_device_info(si))
+			devices[count++] = si;
+	}
+	spin_unlock(&swap_avail_lock);
+	return count;
+}
+
+bool swap_subpage_alloc_cluster_entries(struct swap_info_struct *si,
+					struct swap_cluster_info *ci,
+					struct folio *folio,
+					unsigned int ci_off)
+{
+	unsigned int order = folio_order(folio);
+
+	if (!__swap_cluster_alloc_entries(si, ci, folio, ci_off))
+		return false;
+	ci->order = order;
+	if (ci->count < SWAPFILE_CLUSTER && ci->flags == CLUSTER_FLAG_FRAG) {
+		/* Same flag, different order: relocate the list explicitly. */
+		spin_lock(&si->lock);
+		list_move_tail(&ci->list, &si->frag_clusters[order]);
+		spin_unlock(&si->lock);
+	} else {
+		relocate_cluster(si, ci);
+	}
+	return true;
+}
+#endif
 
 #if defined(CONFIG_MEMCG) && defined(CONFIG_BLK_CGROUP)
 static bool __has_usable_swap(void)

@@ -29,6 +29,9 @@
 
 #define TB_CTL_RX_PKG_COUNT	10
 #define TB_CTL_RETRIES		4
+#define TB_CFG_MAX_DWORDS	((TB_FRAME_SIZE - 4 - sizeof(struct cfg_read_pkg)) / sizeof(u32))
+static_assert(TB_CFG_MAX_DWORDS == 60);
+static_assert(sizeof(struct cfg_error_pkg) == sizeof(struct cfg_read_pkg));
 
 /**
  * struct tb_ctl - Thunderbolt control channel
@@ -252,177 +255,6 @@ void tb_ctl_frames_exit(void)
 	tb_cfr = NULL;
 }
 
-/*
- * TEST (sv6t9, J714s): the writes of a T6050 host's sleep in place against what macOS sent
- * there (run mxt6, both sleeps; mxt6b the same), from the dock's PORT_CS_19 writes to the
- * state save's operation, and the acknowledgment of the host lane adapter's unplug anywhere
- * behind the vendor request (macOS: between the save's data and its operation; here it
- * comes from the event path, whose place among the writes is not fixed). The dock's
- * ROUTER_CS_5 is compared in its low byte, the sleep bit and the wakes: its upper bits come
- * from its enumeration (macOS's dock reads 0x97000000, sv6t8's 0x83000000). The adapter
- * numbers are this rig's: dock lane adapters 1, 3, 5 and 7, the host's lane adapter 1.
- */
-struct tb_cfr_want {
-	u8 route;
-	u8 space;
-	u8 port;
-	u8 len;
-	u16 off;
-	u32 val;
-	u32 mask;
-};
-
-static const struct tb_cfr_want tb_cfr_macos_sleep[] = {
-	{ 1, TB_CFG_PORT,   1,  1, 0xd3, 0x800f000e, ~0U },
-	{ 1, TB_CFG_PORT,   3,  1, 0xd3, 0x000f0006, ~0U },
-	{ 1, TB_CFG_PORT,   5,  1, 0xd3, 0x000f0006, ~0U },
-	{ 1, TB_CFG_PORT,   7,  1, 0xd3, 0x000f0006, ~0U },
-	{ 1, TB_CFG_SWITCH, 0,  1, 0x05, 0x97000006, 0xff },
-	{ 1, TB_CFG_SWITCH, 0,  1, 0x05, 0x97000007, 0xff },
-	{ 0, TB_CFG_PORT,   1,  1, 0x29, 0x800f000e, ~0U },
-	{ 0, TB_CFG_SWITCH, 0,  1, 0x05, 0x00000006, ~0U },
-	{ 0, TB_CFG_PORT,   1,  1, 0x29, 0x8004000e, ~0U },
-	{ 0, TB_CFG_SWITCH, 0,  1, 0x05, 0x00000000, ~0U },
-	{ 0, TB_CFG_SWITCH, 0,  1, 0x05, 0x00000001, ~0U },
-	{ 0, TB_CFG_SWITCH, 0,  1, 0x40, 0x00000001, ~0U },
-	{ 0, TB_CFG_SWITCH, 0, 17, 0x09, 0x00000000, ~0U },	/* 16 words of 0, metadata 0 */
-	{ 0, TB_CFG_SWITCH, 0,  1, 0x1a, 0x80008000, ~0U },
-};
-
-struct tb_cfr_got {
-	u64 route;
-	u8 space;
-	u8 port;
-	u8 len;
-	u16 off;
-	u32 val;
-	bool zero;
-};
-
-static const char *tb_cfr_space(u8 space)
-{
-	static const char * const names[] = { "path", "adapter", "router", "counters" };
-
-	return names[space & 3];
-}
-
-/* A write request as the record keeps it: CPU order, before the byte swap and the CRC. */
-static bool tb_cfr_get_write(const struct tb_cfr *r, struct tb_cfr_got *g)
-{
-	unsigned int words = min_t(unsigned int, r->size / 4, TB_CFR_WORDS);
-	u32 addr;
-
-	if (r->dir != TB_CFR_TX || r->type != TB_CFG_PKG_WRITE || words < 4)
-		return false;
-	addr = r->w[2];
-	g->route = ((u64)(r->w[0] & GENMASK(21, 0)) << 32) | r->w[1];
-	g->off = addr & GENMASK(12, 0);
-	g->len = (addr >> 13) & GENMASK(5, 0);
-	g->port = (addr >> 19) & GENMASK(5, 0);
-	g->space = (addr >> 25) & GENMASK(1, 0);
-	g->val = r->w[3];
-	g->zero = true;
-	for (unsigned int i = 3; i < words; i++) {
-		if (r->w[i])
-			g->zero = false;
-	}
-	return true;
-}
-
-static bool tb_cfr_host_unplug_ack(const struct tb_cfr *r)
-{
-	u32 w;
-
-	if (r->dir != TB_CFR_TX || r->type != TB_CFG_PKG_ERROR || r->size < 12)
-		return false;
-	w = r->w[2];
-	return !(r->w[0] & GENMASK(21, 0)) && !r->w[1] &&
-	       (w & 0xff) == TB_CFG_ERROR_ACK_PLUG_EVENT && ((w >> 8) & 0x3f) == 1 &&
-	       (w >> 30) == TB_CFG_ERROR_PG_HOT_UNPLUG;
-}
-
-/* Returns how many of macOS's writes came in its order; @buf gets the line's text. */
-int tb_ctl_frames_sleep_check(struct tb_ctl *ctl, char *buf, size_t size)
-{
-	const unsigned int want = ARRAY_SIZE(tb_cfr_macos_sleep);
-	struct tb_cfr_got got[ARRAY_SIZE(tb_cfr_macos_sleep) + 1], g;
-	bool in = false, requested = false, acked = false;
-	unsigned int i, n = 0, total = 0, same = 0;
-	unsigned long flags;
-	size_t len;
-
-	spin_lock_irqsave(&tb_cfr_lock, flags);
-	if (!tb_cfr || !tb_cfr_on) {
-		spin_unlock_irqrestore(&tb_cfr_lock, flags);
-		scnprintf(buf, size, "no frame record running (cio_frames)");
-		return -ENODATA;
-	}
-	for (i = 0; i < tb_cfr_n; i++) {
-		const struct tb_cfr *r = &tb_cfr[i];
-
-		if (r->index != ctl->index)
-			continue;
-		if (tb_cfr_get_write(r, &g)) {
-			/* The dock's first PORT_CS_19 write opens the window, again after a request. */
-			if (g.route == 1 && g.space == TB_CFG_PORT && g.off == 0xd3 &&
-			    (!in || requested)) {
-				in = true;
-				requested = false;
-				acked = false;
-				n = 0;
-				total = 0;
-			}
-			if (!in)
-				continue;
-			total++;
-			if (n < ARRAY_SIZE(got))
-				got[n++] = g;
-			if (!g.route && g.space == TB_CFG_SWITCH && g.off == 0x40)
-				requested = true;
-		} else if (in && requested && tb_cfr_host_unplug_ack(r)) {
-			acked = true;
-		}
-	}
-	spin_unlock_irqrestore(&tb_cfr_lock, flags);
-
-	for (i = 0; i < min(n, want); i++) {
-		const struct tb_cfr_want *w = &tb_cfr_macos_sleep[i];
-		const struct tb_cfr_got *x = &got[i];
-
-		if (x->route != w->route || x->space != w->space || x->port != w->port ||
-		    x->off != w->off || x->len != w->len)
-			break;
-		if (w->len > 1 ? !x->zero : (x->val & w->mask) != (w->val & w->mask))
-			break;
-		same++;
-	}
-	len = scnprintf(buf, size, "%u of macOS's %u writes the same in its order (%u written from the dock's PORT_CS_19 on)",
-			same, want, total);
-	if (same < want) {
-		const struct tb_cfr_want *w = &tb_cfr_macos_sleep[same];
-
-		len += scnprintf(buf + len, size - len,
-				 "; first difference at write %u: macOS [W r%u %s %u +%#x len %u = %#010x] Linux ",
-				 same + 1, w->route, tb_cfr_space(w->space), w->port, w->off, w->len,
-				 w->val);
-		if (same < n)
-			len += scnprintf(buf + len, size - len, "[W r%llx %s %u +%#x len %u = %#010x]",
-					 got[same].route, tb_cfr_space(got[same].space),
-					 got[same].port, got[same].off, got[same].len,
-					 got[same].val);
-		else
-			len += scnprintf(buf + len, size - len, "[nothing more]");
-	}
-	if (n > 5)
-		len += scnprintf(buf + len, size - len,
-				 "; the dock's ROUTER_CS_5 written %#x, %#x (macOS 0x97000006, 0x97000007; bits 31:8 not compared)",
-				 got[4].val, got[5].val);
-	scnprintf(buf + len, size - len,
-		  "; the host lane adapter's unplug acknowledged behind the request: %s (macOS: yes)",
-		  acked ? "yes" : "NO");
-	return same;
-}
-
 /* Serializes access to request kref_get/put */
 static DEFINE_MUTEX(tb_cfg_request_lock);
 
@@ -514,7 +346,7 @@ static void tb_cfg_request_dequeue(struct tb_cfg_request *req)
 
 	guard(mutex)(&ctl->request_queue_lock);
 	if (tb_cfg_request_is_active(req)) {
-		list_del(&req->list);
+		list_del_init(&req->list);
 		clear_bit(TB_CFG_REQUEST_ACTIVE, &req->flags);
 		tb_cfg_request_put(req);
 	}
@@ -596,10 +428,15 @@ static struct tb_cfg_result decode_error(const struct ctl_pkg *response)
 {
 	struct cfg_error_pkg *pkg = response->buffer;
 	struct tb_cfg_result res = { 0 };
+
+	if (response->frame.size < sizeof(*pkg)) {
+		res.err = -EIO;
+		return res;
+	}
 	res.response_route = tb_cfg_get_route(&pkg->header);
 	res.response_port = 0;
 	res.err = check_header(response, sizeof(*pkg), TB_CFG_PKG_ERROR,
-			       tb_cfg_get_route(&pkg->header));
+			       res.response_route);
 	if (res.err)
 		return res;
 
@@ -619,6 +456,10 @@ static struct tb_cfg_result parse_header(const struct ctl_pkg *pkg, u32 len,
 	if (pkg->frame.eof == TB_CFG_PKG_ERROR)
 		return decode_error(pkg);
 
+	if (pkg->frame.size < sizeof(*header)) {
+		res.err = -EIO;
+		return res;
+	}
 	res.response_port = 0; /* will be updated later for cfg_read/write */
 	res.response_route = tb_cfg_get_route(header);
 	res.err = check_header(pkg, len, type, route);
@@ -772,7 +613,8 @@ static int tb_async_error(const struct ctl_pkg *pkg)
 {
 	const struct cfg_error_pkg *error = pkg->buffer;
 
-	if (pkg->frame.eof != TB_CFG_PKG_ERROR)
+	if (pkg->frame.eof != TB_CFG_PKG_ERROR ||
+	    pkg->frame.size < sizeof(*error))
 		return false;
 
 	switch (error->error) {
@@ -807,7 +649,7 @@ static void tb_ctl_rx_callback(struct tb_ring *ring, struct ring_frame *frame,
 			 * ctl->rx_packets.
 			 */
 
-	if (frame->size < 4 || frame->size % 4 != 0) {
+	if (frame->size < 4 || frame->size > TB_FRAME_SIZE || frame->size % 4 != 0) {
 		tb_ctl_err(pkg->ctl, "RX: invalid size %#x, dropping packet\n",
 			   frame->size);
 		goto rx;
@@ -822,10 +664,23 @@ static void tb_ctl_rx_callback(struct tb_ring *ring, struct ring_frame *frame,
 	case TB_CFG_PKG_WRITE:
 	case TB_CFG_PKG_ERROR:
 	case TB_CFG_PKG_OVERRIDE:
-	case TB_CFG_PKG_RESET:
+	case TB_CFG_PKG_RESET: {
+		size_t min_size = sizeof(struct tb_cfg_header);
+
 		if (*(__be32 *)(pkg->buffer + frame->size) != crc32) {
 			tb_ctl_err(pkg->ctl,
 				   "RX: checksum mismatch, dropping packet\n");
+			goto rx;
+		}
+		if (frame->eof == TB_CFG_PKG_ERROR)
+			min_size = sizeof(struct cfg_error_pkg);
+		else if (frame->eof == TB_CFG_PKG_READ ||
+			 frame->eof == TB_CFG_PKG_WRITE)
+			min_size = sizeof(struct cfg_read_pkg);
+		if (frame->size < min_size) {
+			tb_ctl_err(pkg->ctl,
+				   "RX: short packet %#x for type %#x, dropping packet\n",
+				   frame->size, frame->eof);
 			goto rx;
 		}
 		if (tb_async_error(pkg)) {
@@ -834,6 +689,7 @@ static void tb_ctl_rx_callback(struct tb_ring *ring, struct ring_frame *frame,
 			goto rx;
 		}
 		break;
+	}
 
 	case TB_CFG_PKG_EVENT:
 	case TB_CFG_PKG_XDOMAIN_RESP:
@@ -1094,6 +950,21 @@ void tb_ctl_start(struct tb_ctl *ctl)
 	ctl->running = true;
 }
 
+static unsigned int tb_ctl_drain_requests(struct tb_ctl *ctl)
+{
+	struct tb_cfg_request *req, *tmp;
+	unsigned int drained = 0;
+
+	guard(mutex)(&ctl->request_queue_lock);
+	list_for_each_entry_safe(req, tmp, &ctl->request_queue, list) {
+		list_del_init(&req->list);
+		clear_bit(TB_CFG_REQUEST_ACTIVE, &req->flags);
+		tb_cfg_request_put(req);
+		drained++;
+	}
+	return drained;
+}
+
 /**
  * tb_ctl_stop() - pause the control channel
  * @ctl: Control channel to stop
@@ -1112,9 +983,8 @@ void tb_ctl_stop(struct tb_ctl *ctl)
 	tb_ring_stop(ctl->rx);
 	tb_ring_stop(ctl->tx);
 
-	if (!list_empty(&ctl->request_queue))
+	if (tb_ctl_drain_requests(ctl))
 		tb_ctl_WARN(ctl, "dangling request in request_queue\n");
-	INIT_LIST_HEAD(&ctl->request_queue);
 	tb_ctl_dbg(ctl, "control channel stopped\n");
 }
 
@@ -1211,16 +1081,20 @@ int tb_cfg_ack_plug(struct tb_ctl *ctl, u64 route, u32 port, bool unplug)
 VISIBLE_IF_KUNIT bool tb_cfg_match(const struct tb_cfg_request *req,
 				   const struct ctl_pkg *pkg)
 {
-	u64 route = tb_cfg_get_route(pkg->buffer) & ~BIT_ULL(63);
+	u64 route;
 
+	/* cfg_error_pkg is 12 bytes, matching cfg_read_pkg. */
 	if (pkg->frame.eof == TB_CFG_PKG_ERROR)
-		return true;
+		return pkg->frame.size >= sizeof(struct cfg_read_pkg);
 
 	if (pkg->frame.eof != req->response_type)
 		return false;
-	if (route != tb_cfg_get_route(req->request))
+	if (pkg->frame.size < sizeof(struct tb_cfg_header) ||
+	    pkg->frame.size != req->response_size)
 		return false;
-	if (pkg->frame.size != req->response_size)
+
+	route = tb_cfg_get_route(pkg->buffer) & ~BIT_ULL(63);
+	if (route != tb_cfg_get_route(req->request))
 		return false;
 
 	if (pkg->frame.eof == TB_CFG_PKG_READ ||
@@ -1228,6 +1102,8 @@ VISIBLE_IF_KUNIT bool tb_cfg_match(const struct tb_cfg_request *req,
 		const struct cfg_read_pkg *req_hdr = req->request;
 		const struct cfg_read_pkg *res_hdr = pkg->buffer;
 
+		if (pkg->frame.size < sizeof(*res_hdr))
+			return false;
 		if (req_hdr->addr.seq != res_hdr->addr.seq)
 			return false;
 		if (req_hdr->addr.space != res_hdr->addr.space)
@@ -1319,7 +1195,17 @@ struct tb_cfg_result tb_cfg_read_raw(struct tb_ctl *ctl, void *buffer,
 		u32 offset, u32 length, int timeout_msec)
 {
 	struct tb_cfg_result res = { 0 };
-	struct cfg_read_pkg request = {
+	struct cfg_read_pkg request;
+	struct cfg_write_pkg reply;
+	int retries = 0;
+
+	/* Max 60 dwords fit in a 256-byte frame (12-byte header + 4-byte CRC). */
+	if (!buffer || !length || length > 60) {
+		res.err = -EINVAL;
+		return res;
+	}
+
+	request = (struct cfg_read_pkg) {
 		.header = tb_cfg_make_header(route),
 		.addr = {
 			.port = port,
@@ -1328,8 +1214,6 @@ struct tb_cfg_result tb_cfg_read_raw(struct tb_ctl *ctl, void *buffer,
 			.length = length,
 		},
 	};
-	struct cfg_write_pkg reply;
-	int retries = 0;
 
 	while (retries < TB_CTL_RETRIES) {
 		struct tb_cfg_request *req;
@@ -1394,7 +1278,17 @@ struct tb_cfg_result tb_cfg_write_raw(struct tb_ctl *ctl, const void *buffer,
 		u32 offset, u32 length, int timeout_msec)
 {
 	struct tb_cfg_result res = { 0 };
-	struct cfg_write_pkg request = {
+	struct cfg_write_pkg request;
+	struct cfg_read_pkg reply;
+	int retries = 0;
+
+	/* Max 60 dwords fit in a 256-byte frame (12-byte header + 4-byte CRC). */
+	if (!buffer || !length || length > 60) {
+		res.err = -EINVAL;
+		return res;
+	}
+
+	request = (struct cfg_write_pkg) {
 		.header = tb_cfg_make_header(route),
 		.addr = {
 			.port = port,
@@ -1403,8 +1297,6 @@ struct tb_cfg_result tb_cfg_write_raw(struct tb_ctl *ctl, const void *buffer,
 			.length = length,
 		},
 	};
-	struct cfg_read_pkg reply;
-	int retries = 0;
 
 	memcpy(&request.data, buffer, length * 4);
 
@@ -1555,8 +1447,271 @@ int tb_cfg_get_upstream_port(struct tb_ctl *ctl, u64 route)
 }
 
 #if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
 size_t tb_test_ctl_size(void)
 {
 	return sizeof(struct tb_ctl);
 }
+
+static struct tb_cfg_result tb_ctl_test_sync_stub(struct tb_ctl *ctl,
+						  struct tb_cfg_request *req,
+						  int timeout_msec)
+{
+	const struct cfg_read_pkg *hdr = req->request;
+	struct tb_cfg_result res = { 0 };
+
+	if (req->response_type == TB_CFG_PKG_READ) {
+		struct cfg_write_pkg *reply = req->response;
+
+		memset(reply, 0, req->response_size);
+		reply->header = hdr->header;
+		reply->addr = hdr->addr;
+		reply->data[0] = 0xdeadbeef;
+		reply->data[TB_CFG_MAX_DWORDS - 1] = 0xfeedface;
+	} else {
+		struct cfg_read_pkg *reply = req->response;
+
+		memset(reply, 0, req->response_size);
+		reply->header = hdr->header;
+		reply->addr = hdr->addr;
+	}
+	return res;
+}
+
+static void tb_ctl_test_cfg_rw_length_bounds(struct kunit *test)
+{
+	struct tb_ctl *ctl;
+	struct tb_cfg_result res;
+	u32 *buf;
+
+	static_assert(TB_CFG_MAX_DWORDS == 60);
+
+	ctl = kunit_kzalloc(test, sizeof(*ctl), GFP_KERNEL);
+	buf = kunit_kcalloc(test, TB_CFG_MAX_DWORDS, sizeof(*buf), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctl);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+
+	kunit_activate_static_stub(test, tb_cfg_request_sync, tb_ctl_test_sync_stub);
+
+	/* Reject zero, oversized (> 60 dwords), overflow, and NULL buffer. */
+	res = tb_cfg_read_raw(ctl, buf, 0, 0, TB_CFG_SWITCH, 0, 0, 100);
+	KUNIT_EXPECT_EQ(test, res.err, -EINVAL);
+	res = tb_cfg_read_raw(ctl, buf, 0, 0, TB_CFG_SWITCH, 0, TB_CFG_MAX_DWORDS + 1, 100);
+	KUNIT_EXPECT_EQ(test, res.err, -EINVAL);
+	res = tb_cfg_read_raw(ctl, buf, 0, 0, TB_CFG_SWITCH, 0, 65, 100);
+	KUNIT_EXPECT_EQ(test, res.err, -EINVAL);
+	res = tb_cfg_read_raw(ctl, NULL, 0, 0, TB_CFG_SWITCH, 0, 1, 100);
+	KUNIT_EXPECT_EQ(test, res.err, -EINVAL);
+
+	res = tb_cfg_write_raw(ctl, buf, 0, 0, TB_CFG_SWITCH, 0, 0, 100);
+	KUNIT_EXPECT_EQ(test, res.err, -EINVAL);
+	res = tb_cfg_write_raw(ctl, buf, 0, 0, TB_CFG_SWITCH, 0, TB_CFG_MAX_DWORDS + 1, 100);
+	KUNIT_EXPECT_EQ(test, res.err, -EINVAL);
+	res = tb_cfg_write_raw(ctl, buf, 0, 0, TB_CFG_SWITCH, 0, 65, 100);
+	KUNIT_EXPECT_EQ(test, res.err, -EINVAL);
+	res = tb_cfg_write_raw(ctl, NULL, 0, 0, TB_CFG_SWITCH, 0, 1, 100);
+	KUNIT_EXPECT_EQ(test, res.err, -EINVAL);
+
+	/* Maximum valid 60-dword read and write succeed. */
+	res = tb_cfg_read_raw(ctl, buf, 0, 0, TB_CFG_SWITCH, 0, TB_CFG_MAX_DWORDS, 100);
+	KUNIT_EXPECT_EQ(test, res.err, 0);
+	KUNIT_EXPECT_EQ(test, buf[0], 0xdeadbeefU);
+	KUNIT_EXPECT_EQ(test, buf[TB_CFG_MAX_DWORDS - 1], 0xfeedfaceU);
+
+	res = tb_cfg_write_raw(ctl, buf, 0, 0, TB_CFG_SWITCH, 0, TB_CFG_MAX_DWORDS, 100);
+	KUNIT_EXPECT_EQ(test, res.err, 0);
+}
+
+static void tb_ctl_test_short_rx_frames(struct kunit *test)
+{
+	struct cfg_read_pkg read_req = {
+		.header = tb_cfg_make_header(0),
+		.addr = { .space = TB_CFG_SWITCH, .length = 1 },
+	};
+	struct tb_cfg_request req = {
+		.request = &read_req,
+		.request_size = sizeof(read_req),
+		.request_type = TB_CFG_PKG_READ,
+		.response_size = 8,
+		.response_type = TB_CFG_PKG_READ,
+	};
+	struct cfg_error_pkg full_err = {
+		.header = tb_cfg_make_header(0),
+		.error = TB_CFG_ERROR_LINK_ERROR,
+	};
+	u32 *buf4 = kunit_kzalloc(test, 4, GFP_KERNEL);
+	u32 *buf8 = kunit_kzalloc(test, 8, GFP_KERNEL);
+	struct ctl_pkg pkg = {};
+	struct tb_cfg_result res;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf4);
+	KUNIT_ASSERT_NOT_NULL(test, buf8);
+
+	/* 0/4/8-byte TB_CFG_PKG_ERROR must not read past buffer. */
+	pkg.frame.eof = TB_CFG_PKG_ERROR;
+	pkg.buffer = buf4;
+	pkg.frame.size = 0;
+	KUNIT_EXPECT_FALSE(test, tb_async_error(&pkg));
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+	res = decode_error(&pkg);
+	KUNIT_EXPECT_EQ(test, res.err, -EIO);
+
+	pkg.frame.size = 4;
+	KUNIT_EXPECT_FALSE(test, tb_async_error(&pkg));
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+	res = decode_error(&pkg);
+	KUNIT_EXPECT_EQ(test, res.err, -EIO);
+
+	pkg.buffer = buf8;
+	pkg.frame.size = 8;
+	KUNIT_EXPECT_FALSE(test, tb_async_error(&pkg));
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+	res = decode_error(&pkg);
+	KUNIT_EXPECT_EQ(test, res.err, -EIO);
+
+	/* Full 12-byte async error is accepted. */
+	pkg.buffer = &full_err;
+	pkg.frame.size = sizeof(full_err);
+	KUNIT_EXPECT_TRUE(test, tb_async_error(&pkg));
+	KUNIT_EXPECT_TRUE(test, tb_cfg_match(&req, &pkg));
+
+	/* Short READ/WRITE/RESET packets fail match and parse_header safely. */
+	pkg.frame.eof = TB_CFG_PKG_READ;
+	pkg.buffer = buf8;
+	pkg.frame.size = 8;
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+
+	pkg.buffer = buf4;
+	pkg.frame.size = 4;
+	req.response_size = 4;
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+	res = parse_header(&pkg, 4, TB_CFG_PKG_READ, 0);
+	KUNIT_EXPECT_EQ(test, res.err, -EIO);
+
+	pkg.frame.eof = TB_CFG_PKG_RESET;
+	req.response_type = TB_CFG_PKG_RESET;
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+}
+
+struct tb_ctl_test_ev_state {
+	unsigned int events;
+};
+
+static bool tb_ctl_test_event_cb(void *data, enum tb_cfg_pkg_type type,
+				 const void *buf, size_t size)
+{
+	struct tb_ctl_test_ev_state *st = data;
+
+	st->events++;
+	return true;
+}
+
+static void tb_ctl_test_rx_callback_drops_invalid_sizes(struct kunit *test)
+{
+	static const unsigned int bad_sizes[] = { 0, 3, 4, 5, 8, 12, TB_FRAME_SIZE + 4 };
+	struct tb_ctl_test_ev_state ev = {};
+	struct device *dev = kunit_device_register(test, "tb_ctl_rx_test");
+	struct tb_nhi *nhi;
+	struct tb_ring *rx;
+	struct tb_ctl *ctl;
+	struct ctl_pkg *pkg;
+	u8 *buf;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	rx = kunit_kzalloc(test, sizeof(*rx), GFP_KERNEL);
+	ctl = kunit_kzalloc(test, sizeof(*ctl), GFP_KERNEL);
+	pkg = kunit_kzalloc(test, sizeof(*pkg), GFP_KERNEL);
+	buf = kunit_kzalloc(test, TB_FRAME_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	KUNIT_ASSERT_NOT_NULL(test, rx);
+	KUNIT_ASSERT_NOT_NULL(test, ctl);
+	KUNIT_ASSERT_NOT_NULL(test, pkg);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+
+	nhi->dev = dev;
+	spin_lock_init(&rx->lock);
+	rx->running = false;
+	ctl->nhi = nhi;
+	ctl->rx = rx;
+	ctl->callback = tb_ctl_test_event_cb;
+	ctl->callback_data = &ev;
+	mutex_init(&ctl->request_queue_lock);
+	INIT_LIST_HEAD(&ctl->request_queue);
+
+	pkg->ctl = ctl;
+	pkg->buffer = buf;
+
+	for (i = 0; i < ARRAY_SIZE(bad_sizes); i++) {
+		unsigned int sz = bad_sizes[i];
+
+		memset(buf, 0, TB_FRAME_SIZE);
+		if (sz >= 4 && sz <= TB_FRAME_SIZE && (sz % 4) == 0) {
+			/* Write a valid CRC so only the length guard rejects it. */
+			*(__be32 *)(buf + sz - 4) = tb_crc(buf, sz - 4);
+		}
+		pkg->frame.eof = TB_CFG_PKG_ERROR;
+		pkg->frame.size = sz;
+		tb_ctl_rx_callback(rx, &pkg->frame, false);
+		KUNIT_EXPECT_EQ(test, ev.events, 0U);
+	}
+}
+
+static void tb_ctl_test_drain_requests_clears_active_and_krefs(struct kunit *test)
+{
+	struct tb_ctl *ctl;
+	struct tb_cfg_request *r1, *r2;
+
+	ctl = kunit_kzalloc(test, sizeof(*ctl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctl);
+	mutex_init(&ctl->request_queue_lock);
+	INIT_LIST_HEAD(&ctl->request_queue);
+	ctl->running = true;
+
+	r1 = tb_cfg_request_alloc();
+	r2 = tb_cfg_request_alloc();
+	KUNIT_ASSERT_NOT_NULL(test, r1);
+	KUNIT_ASSERT_NOT_NULL(test, r2);
+
+	KUNIT_ASSERT_EQ(test, tb_cfg_request_enqueue(ctl, r1), 0);
+	KUNIT_ASSERT_EQ(test, tb_cfg_request_enqueue(ctl, r2), 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&r1->kref), 2U);
+	KUNIT_EXPECT_EQ(test, kref_read(&r2->kref), 2U);
+
+	KUNIT_EXPECT_EQ(test, tb_ctl_drain_requests(ctl), 2U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctl->request_queue));
+	KUNIT_EXPECT_TRUE(test, list_empty(&r1->list));
+	KUNIT_EXPECT_TRUE(test, list_empty(&r2->list));
+	KUNIT_EXPECT_FALSE(test, tb_cfg_request_is_active(r1));
+	KUNIT_EXPECT_FALSE(test, tb_cfg_request_is_active(r2));
+	KUNIT_EXPECT_EQ(test, kref_read(&r1->kref), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&r2->kref), 1U);
+
+	/* Subsequent dequeue on drained requests must be a safe no-op. */
+	tb_cfg_request_dequeue(r1);
+	tb_cfg_request_dequeue(r2);
+	KUNIT_EXPECT_EQ(test, kref_read(&r1->kref), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&r2->kref), 1U);
+
+	tb_cfg_request_put(r1);
+	tb_cfg_request_put(r2);
+}
+
+static struct kunit_case tb_ctl_test_cases[] = {
+	KUNIT_CASE(tb_ctl_test_cfg_rw_length_bounds),
+	KUNIT_CASE(tb_ctl_test_short_rx_frames),
+	KUNIT_CASE(tb_ctl_test_rx_callback_drops_invalid_sizes),
+	KUNIT_CASE(tb_ctl_test_drain_requests_clears_active_and_krefs),
+	{}
+};
+
+static struct kunit_suite tb_ctl_test_suite = {
+	.name = "thunderbolt_ctl",
+	.test_cases = tb_ctl_test_cases,
+};
+
+kunit_test_suite(tb_ctl_test_suite);
 #endif

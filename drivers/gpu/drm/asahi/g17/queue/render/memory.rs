@@ -873,9 +873,6 @@ impl Memory {
             read(fragment + 0x2160, 8)?,
         ])
     }
-    pub(super) fn owners(&self) -> [Option<u64>; DEPTH] {
-        core::array::from_fn(|index| self.generations[index].as_ref().and_then(|g| g.ordinal()))
-    }
     /// Grows the target objects to fit `layout`. A render that fits allocates nothing here: a
     /// replay prepares under the device lock, and an allocation failure would fail its groups.
     pub(super) fn ensure_target(

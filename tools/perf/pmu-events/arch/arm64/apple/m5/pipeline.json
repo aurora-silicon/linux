@@ -1,0 +1,118 @@
+[
+    {
+        "ArchStdEvent": "CPU_CYCLES"
+    },
+    {
+        "ArchStdEvent": "STALL_FRONTEND"
+    },
+    {
+        "ArchStdEvent": "STALL_BACKEND"
+    },
+    {
+        "ArchStdEvent": "STALL"
+    },
+    {
+        "ArchStdEvent": "STALL_SLOT_BACKEND"
+    },
+    {
+        "ArchStdEvent": "STALL_SLOT_FRONTEND"
+    },
+    {
+        "ArchStdEvent": "STALL_SLOT"
+    },
+    {
+        "EventCode": "0x0182",
+        "EventName": "MAP_DISPATCH_BUBBLE_IC",
+        "BriefDescription": "Cycles in which the map unit was not stalled but had no micro-ops because of the L1 instruction cache."
+    },
+    {
+        "EventCode": "0x0183",
+        "EventName": "MAP_DISPATCH_BUBBLE_ITLB",
+        "BriefDescription": "Cycles in which the map unit was not stalled but had no micro-ops because of the L1 instruction TLB."
+    },
+    {
+        "EventCode": "0x01d6",
+        "EventName": "MAP_DISPATCH_BUBBLE",
+        "BriefDescription": "Cycles in which the map unit was not stalled but had no micro-ops."
+    },
+    {
+        "EventCode": "0x01de",
+        "EventName": "FETCH_RESTART",
+        "BriefDescription": "Restarts inside the fetch unit, for any reason other than a branch misprediction."
+    },
+    {
+        "EventCode": "0x01e1",
+        "EventName": "MAP_DISPATCH_BUBBLE_SLOT",
+        "BriefDescription": "Slots in which the map unit was not stalled but had no micro-op."
+    },
+    {
+        "EventCode": "0x01e4",
+        "EventName": "MAP_DISPATCH_BUBBLE_TAKENBR_SLOT",
+        "BriefDescription": "Slots in which the map unit was not stalled but had no micro-op after a taken branch."
+    },
+    {
+        "EventCode": "0x026c",
+        "EventName": "INTERRUPT_PENDING",
+        "BriefDescription": "Cycles in which an interrupt waited because it was masked."
+    },
+    {
+        "EventCode": "0x0270",
+        "EventName": "MAP_STALL_DISPATCH",
+        "BriefDescription": "Cycles in which the map unit was stalled because dispatch could not take more."
+    },
+    {
+        "EventCode": "0x0275",
+        "EventName": "MAP_REWIND",
+        "BriefDescription": "Cycles in which the map unit was blocked while it went back after a flush."
+    },
+    {
+        "EventCode": "0x0276",
+        "EventName": "MAP_STALL",
+        "BriefDescription": "Cycles in which the map unit was stalled, for any reason."
+    },
+    {
+        "EventCode": "0x0283",
+        "EventName": "SCHEDULE_UOP_ANY",
+        "BriefDescription": "Cycles in which the scheduler issued at least one micro-op."
+    },
+    {
+        "EventCode": "0x0290",
+        "EventName": "LDST_UNIT_OLD_L1D_CACHE_MISS",
+        "BriefDescription": "Cycles in which an old load or store waited for data after an L1 data cache miss."
+    },
+    {
+        "EventCode": "0x0291",
+        "EventName": "LDST_UNIT_WAITING_OLD_L1D_CACHE_MISS",
+        "BriefDescription": "Cycles in which an old load or store waited for data after an L1 data cache miss and the scheduler issued nothing."
+    },
+    {
+        "EventCode": "0x0294",
+        "EventName": "LD_UNIT_WAITING_YOUNG_L1D_CACHE_MISS",
+        "BriefDescription": "Cycles in which only a younger load waited for data after an L1 data cache miss and the scheduler issued nothing."
+    },
+    {
+        "EventCode": "0x029d",
+        "EventName": "LDST_OLDEST_MTE_TAG_CHECK_CYCLE",
+        "BriefDescription": "Cycles in which an old load or store waited for its tag check and the scheduler issued nothing."
+    },
+    {
+        "EventCode": "0x02ad",
+        "EventName": "MAP_RECOVERY",
+        "BriefDescription": "Cycles in which the map unit was stalled while it recovered from a flush."
+    },
+    {
+        "EventCode": "0x02ae",
+        "EventName": "MAP_STALL_NONRECOVERY",
+        "BriefDescription": "Cycles in which the map unit was stalled for another reason than recovery from a flush."
+    },
+    {
+        "EventCode": "0x0351",
+        "EventName": "SCHEDULE_EMPTY",
+        "BriefDescription": "Cycles in which the scheduler was empty."
+    },
+    {
+        "EventCode": "0x0884",
+        "EventName": "FLUSH_RESTART_OTHER_NONSPEC",
+        "BriefDescription": "Pipeline flushes with another cause than a branch misprediction or a memory order violation."
+    }
+]

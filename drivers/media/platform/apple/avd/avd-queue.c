@@ -38,17 +38,36 @@ bool avd_backend_is_apple(const struct avd_dev *avd)
 /* Only the CPU callback releases a probability dependency, never the IRQ. */
 static void avd_retire_vp(struct avd_dev *avd)
 {
+	unsigned long flags;
 	unsigned int i;
 
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		struct avd_frame *f = &avd->frames[i];
 		const struct avd_coded_fmt_ops *ops;
+		enum avd_frame_state state;
+		bool vp_done;
+		int status;
 
-		if (f->state == AVD_FRAME_FREE || !f->vp_done || f->vp_retired)
+		spin_lock_irqsave(&avd->queue_lock, flags);
+		state = f->state;
+		vp_done = f->vp_done;
+		status = f->status;
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
+
+		if (state == AVD_FRAME_FREE ||
+		    (!vp_done && state != AVD_FRAME_DONE) ||
+		    f->vp_retired)
 			continue;
+		if (!f->ctx || !f->ctx->coded_fmt_desc ||
+		    (f->ctx->coded_fmt_desc->frame_ops &&
+		     (avd_backend_is_apple(avd) ||
+		      !f->ctx->coded_fmt_desc->ops))) {
+			f->vp_retired = true;
+			continue;
+		}
 		ops = f->ctx->coded_fmt_desc->ops;
 		/* A reset/error must not publish partial symbol counts. */
-		if (!f->status && ops && ops->vp_done) {
+		if (!status && !f->scheduler_held && ops && ops->vp_done) {
 			dma_rmb();
 			ops->vp_done(f->ctx, f->dst);
 		}
@@ -243,14 +262,26 @@ static void avd_retire(struct avd_dev *avd)
 				dev_err(avd->dev, "stream stopped after %u failed frames; restart streaming to retry\n",
 					ctx->hw_errors);
 			}
-			if (ctx->coded_fmt_desc->frame_ops) {
+			if (ctx->coded_fmt_desc->frame_ops &&
+			    (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops)) {
 				if (ctx->coded_fmt_desc->frame_ops->retire)
 					ctx->coded_fmt_desc->frame_ops->retire(ctx, f, state);
-			} else if (ctx->coded_fmt_desc->ops->done) {
-				ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, state);
+			} else {
+				if (!f->vp_retired) {
+					if (!f->status && !f->scheduler_held &&
+					    ctx->coded_fmt_desc->ops->vp_done) {
+						dma_rmb();
+						ctx->coded_fmt_desc->ops->vp_done(ctx, f->dst);
+					}
+					f->vp_retired = true;
+				}
+				if (ctx->coded_fmt_desc->ops->done)
+					ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, state);
 			}
 			avd_frame_put_refs(f);
-			if (ctx->coded_fmt_desc->frame_ops && f->src->vb2_buf.req_obj.req)
+			if (ctx->coded_fmt_desc->frame_ops &&
+			    (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops) &&
+			    f->src->vb2_buf.req_obj.req)
 				v4l2_ctrl_request_complete(f->src->vb2_buf.req_obj.req,
 							   &ctx->ctrl_hdl);
 			avd_frame_signal_dst_fence(f, f->status);
@@ -261,6 +292,12 @@ static void avd_retire(struct avd_dev *avd)
 			} else {
 				v4l2_m2m_buf_done(f->dst, state);
 				v4l2_m2m_buf_done(f->src, state);
+			}
+			if (ctx->fh.m2m_ctx) {
+				unsigned int rdy =
+					v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx);
+
+				avd_slot_note_retire_queue(rdy, &ctx->vp_overlap_hold);
 			}
 			spin_lock_irqsave(&avd->queue_lock, flags);
 			f->ctx = NULL;
@@ -525,8 +562,12 @@ int avd_queue_ready(void *priv)
 	 */
 	ready = !READ_ONCE(ctx->draining) && !READ_ONCE(avd->stopping);
 	if (ready && ctx->next_dep == AVD_DEP_PREV_DONE) {
+		bool use_frame_ops = ctx->coded_fmt_desc &&
+				     ctx->coded_fmt_desc->frame_ops &&
+				     (avd_backend_is_apple(avd) ||
+				      !ctx->coded_fmt_desc->ops);
 		/* Legacy codecs may hold several pictures in separate banks. */
-		unsigned int limit = ctx->coded_fmt_desc && !ctx->coded_fmt_desc->frame_ops ?
+		unsigned int limit = ctx->coded_fmt_desc && !use_frame_ops ?
 				     max(ctx->max_frames, 1U) : 1, held = 0;
 
 		for (i = 0; i < AVD_MAX_FRAMES; i++)
@@ -535,7 +576,9 @@ int avd_queue_ready(void *priv)
 				held++;
 		ready = held < limit;
 	}
-	if (ready && ctx->coded_fmt_desc && !ctx->coded_fmt_desc->frame_ops &&
+	if (ready && ctx->coded_fmt_desc &&
+	    !(ctx->coded_fmt_desc->frame_ops &&
+	      (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops)) &&
 	    ctx->coded_fmt_desc->ops->ready)
 		ready = ctx->coded_fmt_desc->ops->ready(ctx);
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
@@ -557,7 +600,10 @@ static void avd_queue_submit_work(struct work_struct *work)
 {
 	struct avd_ctx *ctx = container_of(work, struct avd_ctx, submit_work);
 	struct avd_dev *avd = ctx->dev;
-	const struct avd_codec_frame_ops *ops = ctx->coded_fmt_desc->frame_ops;
+	const struct avd_codec_frame_ops *ops =
+		(ctx->coded_fmt_desc->frame_ops &&
+		 (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops)) ?
+		ctx->coded_fmt_desc->frame_ops : NULL;
 	struct vb2_v4l2_buffer *src, *dst;
 	struct dma_buf *dbufs[VIDEO_MAX_PLANES];
 	struct avd_frame *f = NULL;
@@ -688,7 +734,9 @@ static void avd_queue_submit_work(struct work_struct *work)
 			if (ret)
 				goto fail;
 		}
+		avd->building = f;
 		ret = ops->prepare(ctx, f);
+		avd->building = NULL;
 	} else {
 		avd->building = f;
 		avd->compat_held = false;
@@ -761,6 +809,17 @@ static void avd_queue_submit_work(struct work_struct *work)
 	if (READ_ONCE(avd->pm.perf_ops))
 		avd_pm_perf_frame_start(avd, fmt_width(ctx), fmt_height(ctx),
 					avd_active_inflight(avd));
+	{
+		bool has_vp_cb = !ops && ctx->coded_fmt_desc->ops &&
+				 ctx->coded_fmt_desc->ops->vp_done;
+		unsigned int ready = ctx->fh.m2m_ctx ?
+			v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx) : 0;
+
+		f->skip_vp_done = avd_slot_should_skip_vp_done(has_vp_cb,
+							       avd_active_inflight(avd),
+							       ready,
+							       &ctx->vp_overlap_hold);
+	}
 	ret = avd_send_frame(avd, f);
 	if (ret && ret != -EBUSY) {
 		spin_lock_irqsave(&avd->queue_lock, flags);
@@ -936,6 +995,7 @@ void avd_queue_drain(struct avd_ctx *ctx)
 	    ctx->session_generation == avd->fw_generation)
 		avd->backend->session_stop(ctx);
 	ctx->session_started = false;
+	ctx->vp_overlap_hold = 0;
 	if (avd->compat_ctx == ctx)
 		avd->compat_ctx = NULL;
 	if (!avd->stopping)
@@ -1029,5 +1089,12 @@ void avd_queue_cleanup(struct avd_dev *avd)
 	}
 	mutex_unlock(&avd->queue_mutex);
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVD_KUNIT_TEST)
+void avd_queue_kunit_retire_vp(struct avd_dev *avd)
+{
+	avd_retire_vp(avd);
+}
+#endif
 
 MODULE_IMPORT_NS("DMA_BUF");

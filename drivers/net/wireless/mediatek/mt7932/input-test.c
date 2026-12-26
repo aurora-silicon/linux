@@ -324,17 +324,12 @@ static void mt_idle_rx_free(void *data)
 	wiphy_free(m->wiphy);
 }
 
-static void mt7932_idle_rx_test(struct kunit *test)
+/* A driver that is connected on channel 36 to the peer with WTBL 5. */
+static struct mt_idle_rx_test *mt_idle_rx_init(struct kunit *test)
 {
 	static const struct cfg80211_ops ops = {};
-	const u8 mac[ETH_ALEN] = { 2, 3, 4, 5, 6, 7 };
-	u8 packet[RX_HEADER + 16 + ETH_HLEN + MT7932_MAGIC_LEN] = {};
-	u8 *eth = packet + RX_HEADER + 16;
-	struct mt7932_event loss = { .packet = packet, .length = 53 };
 	struct mt_idle_rx_test *ctx;
 	struct mt7932 *m;
-	unsigned long flags;
-	int i;
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
@@ -345,8 +340,7 @@ static void mt7932_idle_rx_test(struct kunit *test)
 	m->netdev = alloc_etherdev(sizeof(m));
 	if (!m->netdev) {
 		wiphy_free(m->wiphy);
-		KUNIT_FAIL(test, "alloc_etherdev failed");
-		return;
+		KUNIT_FAIL_AND_ABORT(test, "alloc_etherdev failed");
 	}
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, mt_idle_rx_free, m), 0);
 	ctx->channel.center_freq = 5180;
@@ -362,6 +356,22 @@ static void mt7932_idle_rx_test(struct kunit *test)
 	m->connected = true;
 	m->peer_valid = true;
 	m->peer_wtbl = 5;
+	return ctx;
+}
+
+static void mt7932_idle_rx_test(struct kunit *test)
+{
+	const u8 mac[ETH_ALEN] = { 2, 3, 4, 5, 6, 7 };
+	u8 packet[RX_HEADER + 16 + ETH_HLEN + MT7932_MAGIC_LEN] = {};
+	u8 *eth = packet + RX_HEADER + 16;
+	struct mt7932_event loss = { .packet = packet, .length = 53 };
+	struct mt_idle_rx_test *ctx;
+	struct mt7932 *m;
+	unsigned long flags;
+	int i;
+
+	ctx = mt_idle_rx_init(test);
+	m = &ctx->m;
 	m->tx[0].count = 512;
 	m->idle.requested = true;
 	m->idle.filtering = true;
@@ -413,6 +423,7 @@ static void mt7932_idle_rx_test(struct kunit *test)
 	eth[ETH_HLEN] = 0xff;
 	packet[16] = 1;
 	mt_packet_receive(m, packet, sizeof(packet));
+	packet[16] = 0;
 	mt_packet_receive(m, packet, sizeof(packet));
 	KUNIT_EXPECT_EQ(test, m->rx_duplicate, 1);
 	KUNIT_EXPECT_EQ(test, m->idle.rx_validated, 3);
@@ -434,6 +445,140 @@ static void mt7932_idle_rx_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, m->idle_disconnect);
 	KUNIT_EXPECT_TRUE(test, mt7932_s2idle_report(&m->idle));
 	KUNIT_EXPECT_FALSE(test, mt7932_s2idle_report(&m->idle));
+}
+
+/* A decrypted QoS record; amsdu is the position in an A-MSDU, 0 for none. */
+struct rx_record {
+	u8 tid, amsdu;
+	bool snap;	/* the LLC/SNAP header instead of the destination */
+};
+
+/* Returns whether the network stack got the record. */
+static bool rx_deliver(struct mt7932 *m, struct rx_record r, u16 seq, u16 fc, bool group4)
+{
+	size_t groups = group4 ? 16 : 0, size = RX_SIZE + groups;
+	u8 packet[RX_SIZE + 16] = {};
+	u8 *eth = packet + RX_HEADER + groups;
+	u64 before = m->rx_ethernet;
+
+	put_unaligned_le32(size | (2U << 27), packet);
+	put_unaligned_le32(5 | rx_cipher(4) | (group4 ? BIT(14) : 0), packet + 4);
+	put_unaligned_le32(BIT(13), packet + 8);
+	put_unaligned_le32((36U << 8) | BIT(16), packet + 12);
+	put_unaligned_le32(r.amsdu, packet + 16);
+	if (group4) {
+		put_unaligned_le16(IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA | fc,
+				   packet + RX_HEADER);
+		put_unaligned_le16(seq << 4, packet + RX_HEADER + 8);
+		put_unaligned_le16(r.tid, packet + RX_HEADER + 10);
+	}
+	if (r.snap)
+		memcpy(eth, rfc1042_header, ETH_ALEN);
+	else
+		memcpy(eth, m->mac, ETH_ALEN);
+	put_unaligned_be16(ETH_P_IP, eth + 12);
+	mt_packet_receive(m, packet, size);
+	return m->rx_ethernet != before;
+}
+
+/* An ordinary A-MSDU is delivered whole, and so is an ordinary frame whatever
+ * its destination address is.
+ */
+static void mt7932_rx_amsdu_test(struct kunit *test)
+{
+	struct mt7932 *m = &mt_idle_rx_init(test)->m;
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		bool group4 = i;
+
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 3 }, 1, 0, group4));
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 2 }, 1, 0, group4));
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 1, 0, group4));
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 0, true }, 2, 0,
+						   group4));
+	}
+	KUNIT_EXPECT_EQ(test, m->netdev->stats.rx_dropped, 0);
+}
+
+/* A frame that was turned into an A-MSDU by its unauthenticated flag begins
+ * with an LLC/SNAP header. No part of it is delivered; what follows it is.
+ */
+static void mt7932_rx_amsdu_forged_test(struct kunit *test)
+{
+	struct mt7932 *m = &mt_idle_rx_init(test)->m;
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		bool group4 = i;
+
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 3, true }, 1, 0,
+						    group4));
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 2 }, 1, 0, group4));
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 1, 0, group4));
+		/* The next frame, and the next A-MSDU after one without an end. */
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 0 }, 2, 0, group4));
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 3, true }, 3, 0,
+						    group4));
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 3 }, 4, 0, group4));
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 4, 0, group4));
+	}
+	KUNIT_EXPECT_EQ(test, m->netdev->stats.rx_dropped, 8);
+	KUNIT_EXPECT_EQ(test, m->rx_amsdu_refused, 8);
+
+	/* A retry is dropped too, and does not hide the real frame's retry. */
+	KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 3, true }, 5,
+					    IEEE80211_FCTL_RETRY, true));
+	KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 5,
+					    IEEE80211_FCTL_RETRY, true));
+	KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 0 }, 5,
+					   IEEE80211_FCTL_RETRY, true));
+}
+
+/* Without a good first subframe nothing of an A-MSDU is delivered: one that the
+ * driver can't read hides whether the A-MSDU was forged.
+ */
+static void mt7932_rx_amsdu_no_first_test(struct kunit *test)
+{
+	struct mt7932 *m = &mt_idle_rx_init(test)->m;
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		bool group4 = i;
+		u8 packet[RX_SIZE] = {};
+
+		/* A first one without header translation is refused by the parser. */
+		put_unaligned_le32(sizeof(packet) | (2U << 27), packet);
+		put_unaligned_le32(5 | rx_cipher(4), packet + 4);
+		put_unaligned_le32((36U << 8) | BIT(16), packet + 12);
+		put_unaligned_le32(3, packet + 16);
+		mt_packet_receive(m, packet, sizeof(packet));
+		KUNIT_EXPECT_EQ(test, m->rx_unsupported, i + 1);
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 2 }, 1, 0, group4));
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 1, 0, group4));
+		/* An A-MSDU ends with its last subframe, or with an ordinary frame. */
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 3 }, 2, 0, group4));
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 2, 0, group4));
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 3, 0, group4));
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 3 }, 4, 0, group4));
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 0 }, 5, 0, group4));
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 2 }, 6, 0, group4));
+	}
+	KUNIT_EXPECT_EQ(test, m->rx_amsdu_refused, 8);
+}
+
+/* A forged A-MSDU in one TID leaves an ordinary one in another alone. */
+static void mt7932_rx_amsdu_forged_tid_test(struct kunit *test)
+{
+	struct mt7932 *m = &mt_idle_rx_init(test)->m;
+
+	KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 5, 3 }, 1, 0, true));
+	KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 3, true }, 1, 0, true));
+	KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 5, 2 }, 1, 0, true));
+	KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 2 }, 1, 0, true));
+	KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 5, 1 }, 1, 0, true));
+	KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 5, 0 }, 2, 0, true));
+	KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 1, 0, true));
 }
 
 struct mt_6g_rx_test {
@@ -613,6 +758,10 @@ static struct kunit_case mt7932_input_test_cases[] = {
 	KUNIT_CASE(mt7932_rx_reject_preserves_sequence_test),
 	KUNIT_CASE(mt7932_rx_decrypted_retry_test),
 	KUNIT_CASE(mt7932_rx_retry_amsdu_test),
+	KUNIT_CASE(mt7932_rx_amsdu_test),
+	KUNIT_CASE(mt7932_rx_amsdu_forged_test),
+	KUNIT_CASE(mt7932_rx_amsdu_forged_tid_test),
+	KUNIT_CASE(mt7932_rx_amsdu_no_first_test),
 	KUNIT_CASE(mt7932_rx_sequence_domains_test),
 	KUNIT_CASE(mt7932_rx_open_duplicate_test),
 	KUNIT_CASE(mt7932_rx_switch_announced_test),

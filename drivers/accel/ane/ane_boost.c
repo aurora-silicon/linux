@@ -187,14 +187,15 @@ void ane_boost_end(struct ane_device *ane)
 void ane_boost_suspend(struct ane_device *ane)
 {
 	struct ane_boost *b = &ane->boost;
+	bool force = ane->recovering || ane->sleep_wedged;
 
 	if (!b->slots)
 		return;
 	cancel_delayed_work_sync(&b->off);
 	mutex_lock(&b->lock);
-	if (b->on && (!b->busy || ane->recovering)) {
-		if (ane->recovering)
-			b->busy = false;
+	if (force)
+		b->busy = false;
+	if (b->on && !b->busy) {
 		ane_boost_apply_locked(b, false);
 		b->on = false;
 	}

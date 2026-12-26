@@ -44,7 +44,7 @@
 	};
 };
 
-&{/soc@200000000} {
+&die0 {
 	/* /arm-io/acio-cpu1 reg[0]: the router CPU's mailbox, inside its wrapper */
 	acio1_mbox: mailbox@2a9108000 {
 		/* This board enables the shared, disabled router inventory. */

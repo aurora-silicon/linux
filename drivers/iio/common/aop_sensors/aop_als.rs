@@ -250,11 +250,35 @@ impl<T> Stream<T> {
     /// Arms a rate-limited idle-stop retry whenever an unacknowledged start or
     /// stop leaves an idle stream potentially running.
     fn arm_stop_retry(&mut self, deadline: T) -> bool {
-        if !self.want() && self.run_state != RunState::Stopped {
+        if !self.parked && !self.want() && self.run_state != RunState::Stopped {
             self.direct_until = Some(deadline);
             true
         } else {
             false
+        }
+    }
+
+    /// Reserves a calibration firmware lookup window if `cal_retry_after` has
+    /// expired (`remaining_ms <= 0`). Callers must drop the stream lock before
+    /// issuing blocking firmware I/O.
+    fn take_cal_retry(&mut self, remaining_ms: i64, next_deadline: T) -> bool {
+        if self.cal_retry_after.is_some() && remaining_ms > 0 {
+            return false;
+        }
+        self.cal_retry_after = Some(next_deadline);
+        true
+    }
+
+    /// Marks a newly loaded calibration blob for transmission before the next
+    /// start, stopping an already-running stream so the blob goes out before
+    /// the interval, as at probe.
+    fn calibration_loaded_with(&mut self, io: &dyn AlsIo) {
+        self.calibrated = false;
+        if self.run_state == RunState::Running {
+            self.run_state = match io.stop_reports() {
+                Ok(()) => RunState::Stopped,
+                Err(_) => RunState::Unknown,
+            };
         }
     }
 
@@ -439,44 +463,6 @@ impl Control {
         Ok(owned)
     }
 
-    /// Retries a calibration load that failed at probe, at most once per
-    /// idle window. Called with the stream locked from direct reads only, so
-    /// wake and resume paths never touch the filesystem. Reads that keep the
-    /// reports running also retry, so a reader polling faster than the idle
-    /// window cannot pin an uncalibrated stream. A blob found here is sent
-    /// by the start that follows; running reports are stopped first so the
-    /// blob goes out before the interval, as at probe.
-    fn retry_calibration(&self, stream: &mut Stream<Instant<Monotonic>>) {
-        if self.ct817 {
-            return;
-        }
-        let mut cal = self.calibration.lock();
-        if cal.is_some() {
-            return;
-        }
-        let now = Instant::<Monotonic>::now();
-        if stream
-            .cal_retry_after
-            .is_some_and(|after| (after - now).as_millis_ceil() > 0)
-        {
-            return;
-        }
-        stream.cal_retry_after = Some(now + Delta::from_millis(DIRECT_IDLE_MS));
-        let Ok(blob) = Self::load_calibration(&self.dev) else {
-            return;
-        };
-        dev_info!(self.dev, "loaded apple/aop-als-cal.bin after probe\n");
-        *cal = Some(blob);
-        drop(cal);
-        stream.calibrated = false;
-        if stream.run_state == RunState::Running {
-            stream.run_state = match self.stop_reports() {
-                Ok(()) => RunState::Stopped,
-                Err(_) => RunState::Unknown,
-            };
-        }
-    }
-
     fn new(
         dev: &device::Device,
         aop: Arc<dyn AOP>,
@@ -520,23 +506,27 @@ impl Control {
     }
 
     fn probe_init(self: &Arc<Self>) -> Result {
-        let retry = {
+        let warn = {
             let mut s = self.stream.lock();
             s.probe_with(self.as_ref())?;
             if s.run_state == RunState::Unknown {
                 let retry_deadline =
                     Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS);
-                s.arm_stop_retry(retry_deadline)
+                if s.arm_stop_retry(retry_deadline) {
+                    self.schedule_idle(DIRECT_IDLE_MS as u32);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
         };
-        if retry {
+        if warn {
             dev_warn!(
                 self.dev,
                 "reports not stopped after probe; will retry after idle\n"
             );
-            self.schedule_idle(DIRECT_IDLE_MS as u32);
         }
         Ok(())
     }
@@ -572,22 +562,24 @@ impl Control {
         reset_cal: bool,
         before_start: impl FnOnce(),
     ) -> Result {
-        let (ret, retry) = {
+        let ret = {
             let mut s = self.stream.lock();
             let retry_deadline = Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS);
-            s.set_parked_with(
+            let (ret, retry) = s.set_parked_with(
                 self.as_ref(),
                 parked,
                 reset_cal,
                 self.ct817,
                 retry_deadline,
                 before_start,
-            )
+            );
+            if !parked && retry {
+                self.schedule_idle(DIRECT_IDLE_MS as u32);
+            }
+            ret
         };
         if parked {
             self.stop_idle_sync(false);
-        } else if retry {
-            self.schedule_idle(DIRECT_IDLE_MS as u32);
         }
         ret
     }
@@ -603,37 +595,29 @@ impl WorkItem for Control {
     type Pointer = Arc<Control>;
 
     fn run(this: Arc<Control>) {
-        let retry = {
-            let mut s = this.stream.lock();
-            let Some(deadline) = s.direct_until else {
-                return;
-            };
-            let remaining_ms = (deadline - Instant::<Monotonic>::now()).as_millis_ceil();
-            match s.check_idle(remaining_ms) {
-                IdleStep::Ignore => None,
-                IdleStep::RearmMs(delay_ms) => Some(delay_ms),
-                IdleStep::Expire => match s.sync_with(this.as_ref(), || {}) {
-                    Ok(()) => {
-                        this.stop_warned.store(false, Relaxed);
-                        None
-                    }
-                    Err(e) => {
-                        if !this.stop_warned.xchg(true, Relaxed) {
-                            dev_warn!(this.dev, "reports not stopped after idle: {:?}\n", e);
-                        }
-                        let retry_deadline =
-                            Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS);
-                        if s.arm_stop_retry(retry_deadline) {
-                            Some(DIRECT_IDLE_MS as u32)
-                        } else {
-                            None
-                        }
-                    }
-                },
-            }
+        let mut s = this.stream.lock();
+        let Some(deadline) = s.direct_until else {
+            return;
         };
-        if let Some(delay_ms) = retry {
-            this.schedule_idle(delay_ms);
+        let remaining_ms = (deadline - Instant::<Monotonic>::now()).as_millis_ceil();
+        match s.check_idle(remaining_ms) {
+            IdleStep::Ignore => {}
+            IdleStep::RearmMs(delay_ms) => this.schedule_idle(delay_ms),
+            IdleStep::Expire => match s.sync_with(this.as_ref(), || {}) {
+                Ok(()) => {
+                    this.stop_warned.store(false, Relaxed);
+                }
+                Err(e) => {
+                    if !this.stop_warned.xchg(true, Relaxed) {
+                        dev_warn!(this.dev, "reports not stopped after idle: {:?}\n", e);
+                    }
+                    let retry_deadline =
+                        Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS);
+                    if s.arm_stop_retry(retry_deadline) {
+                        this.schedule_idle(DIRECT_IDLE_MS as u32);
+                    }
+                }
+            },
         }
     }
 }
@@ -992,18 +976,10 @@ struct DirectReadGuard<'a>(&'a Arc<Control>);
 
 impl Drop for DirectReadGuard<'_> {
     fn drop(&mut self) {
-        let schedule = {
-            let mut s = self.0.stream.lock();
-            s.direct_readers = s.direct_readers.saturating_sub(1);
-            if !s.parked {
-                s.direct_until =
-                    Some(Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS));
-                true
-            } else {
-                false
-            }
-        };
-        if schedule {
+        let mut s = self.0.stream.lock();
+        s.direct_readers = s.direct_readers.saturating_sub(1);
+        if !s.parked {
+            s.direct_until = Some(Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS));
             self.0.schedule_idle(DIRECT_IDLE_MS as u32);
         }
     }
@@ -1029,16 +1005,48 @@ impl State {
                     return Err(e);
                 }
             }
+            // Retry missing calibration at most once per idle window, without
+            // holding either lock across blocking firmware filesystem lookup.
+            let try_cal = !self.control.ct817 && self.control.calibration.lock().is_none() && {
+                let now = Instant::<Monotonic>::now();
+                let remaining_ms = s
+                    .cal_retry_after
+                    .map_or(0, |after| (after - now).as_millis_ceil());
+                s.take_cal_retry(remaining_ms, now + Delta::from_millis(DIRECT_IDLE_MS))
+            };
+            if try_cal {
+                drop(s);
+                let loaded = Control::load_calibration(&self.control.dev).ok();
+                s = self.control.stream.lock();
+                if s.parked {
+                    return Err(EBUSY);
+                }
+                if let Some((until, _)) = s.failed_until {
+                    let remaining_ms = (until - Instant::<Monotonic>::now()).as_millis_ceil();
+                    if let Some(e) = s.check_backoff(remaining_ms) {
+                        return Err(e);
+                    }
+                }
+                if let Some(blob) = loaded {
+                    let mut cal = self.control.calibration.lock();
+                    if cal.is_none() {
+                        dev_info!(
+                            self.control.dev,
+                            "loaded apple/aop-als-cal.bin after probe\n"
+                        );
+                        *cal = Some(blob);
+                        drop(cal);
+                        s.calibration_loaded_with(self.control.as_ref());
+                    }
+                }
+            }
             s.direct_readers += 1;
-            self.control.retry_calibration(&mut s);
             let was_running = s.run_state == RunState::Running;
             if let Err(e) = s.sync_with(self.control.as_ref(), || self.invalidate_samples()) {
                 s.direct_readers = s.direct_readers.saturating_sub(1);
                 let until = Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS);
                 s.failed_until = Some((until, e));
-                let retry = s.arm_stop_retry(until);
-                drop(s);
-                if retry {
+                if s.arm_stop_retry(until) {
                     self.control.schedule_idle(DIRECT_IDLE_MS as u32);
                 }
                 return Err(e);
@@ -1369,12 +1377,17 @@ impl platform::Driver for IIOAopAlsDriver {
             (AlsIio::Light(iio_dev), state)
         };
         let listener = FakehidRegistration::new(adata, service, state.clone())?;
-        let pm = PmHook::new(state)?;
         if let Err(e) = control.probe_init() {
-            pm.unregister();
             let _ = control.shutdown();
             return Err(e);
         }
+        let pm = match PmHook::new(state) {
+            Ok(pm) => pm,
+            Err(e) => {
+                let _ = control.shutdown();
+                return Err(e);
+            }
+        };
         let drv = IIOAopAlsDriver {
             iio,
             pm,

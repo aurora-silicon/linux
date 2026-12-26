@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Keep one directory (a compiler cache) per build configuration in a container
+registry, so a build starts warm on any runner provider.
+
+  oci-cache pack    DIR OUT             split DIR into OUT/part-* and OUT/manifest.json
+  oci-cache push    OUT IMAGE:TAG       upload a packed cache (needs REGISTRY_TOKEN)
+  oci-cache restore IMAGE:TAG DIR ...   download, verify and unpack
+
+The workflow attests OUT/manifest.json between pack and push. The manifest names
+every part by its SHA-256, so one attestation covers the whole cache. restore
+accepts only a manifest attested by the given workflow on the given branch:
+whoever can write to the registry still can't put an object into a build.
+
+A cache problem never fails a build: it ends in a warning and exit status 0.
+"""
+import argparse
+import base64
+import concurrent.futures as futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+MANIFEST = 'application/vnd.oci.image.manifest.v1+json'
+PART = 'application/vnd.aurora.cache.part.v1'
+EMPTY = b'{}'
+PART_SIZE = 256 * 1024 * 1024
+CHUNK = 4 * 1024 * 1024
+WORKERS = 8
+
+
+class Problem(Exception):
+    """The cache can't be used or saved."""
+
+
+def digest_of(data):
+    return 'sha256:' + hashlib.sha256(data).hexdigest()
+
+
+class KeepAuth(urllib.request.HTTPRedirectHandler):
+    """Blob downloads redirect to storage that must not see the token."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            new.remove_header('Authorization')
+        return new
+
+
+class Registry:
+    def __init__(self, reference):
+        match = re.fullmatch(r'([a-z0-9.:-]+)/([a-z0-9._/-]+):([A-Za-z0-9._-]{1,128})', reference)
+        if not match:
+            raise SystemExit(f'not an image reference: {reference}')
+        self.host, self.name, self.tag = match.groups()
+        scheme = 'http' if self.host.startswith('localhost:') else 'https'
+        self.base = f'{scheme}://{self.host}'
+        self.opener = urllib.request.build_opener(KeepAuth)
+        self.auth = None
+
+    def login(self, actions):
+        if self.host.startswith('localhost:'):
+            return
+        headers = {}
+        if os.environ.get('REGISTRY_TOKEN'):
+            pair = f'{os.environ.get("GITHUB_ACTOR", "token")}:{os.environ["REGISTRY_TOKEN"]}'
+            headers['Authorization'] = 'Basic ' + base64.b64encode(pair.encode()).decode()
+        url = f'{self.base}/token?service={self.host}&scope=repository:{self.name}:{actions}'
+        with self.open(urllib.request.Request(url, headers=headers)) as response:
+            self.auth = 'Bearer ' + json.load(response)['token']
+
+    def open(self, request, timeout=120):
+        return self.opener.open(request, timeout=timeout)
+
+    def request(self, method, path, data=None, headers=None):
+        url = path if path.startswith('http') else f'{self.base}/v2/{self.name}/{path}'
+        headers = dict(headers or {})
+        if self.auth:
+            headers['Authorization'] = self.auth
+        return self.open(urllib.request.Request(url, data=data, headers=headers, method=method))
+
+    def upload(self, digest, size, reader):
+        try:
+            with self.request('HEAD', f'blobs/{digest}'):
+                return
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+        with self.request('POST', 'blobs/uploads/', data=b'') as response:
+            location = urllib.parse.urljoin(self.base, response.headers['Location'])
+        location += ('&' if '?' in location else '?') + 'digest=' + urllib.parse.quote(digest)
+        with reader() as body, self.request('PUT', location, data=body, headers={
+                'Content-Type': 'application/octet-stream', 'Content-Length': str(size)}):
+            pass
+
+
+def retry(action, attempts=4):
+    for attempt in range(1, attempts + 1):
+        try:
+            return action()
+        except urllib.error.HTTPError as error:
+            if error.code < 500 and error.code != 429 or attempt == attempts:
+                raise
+        except (OSError, Problem):
+            if attempt == attempts:
+                raise
+        time.sleep(2 ** attempt)
+
+
+def pack(directory, out):
+    if not directory.is_dir() or not any(directory.iterdir()):
+        raise Problem(f'{directory} is empty')
+    if out.exists():
+        raise Problem(f'{out} exists')
+    out.mkdir(parents=True)
+    # ccache and sccache compress their objects already, so this only packs them.
+    tar = subprocess.Popen(['tar', '-cf', '-', '-C', str(directory), '.'], stdout=subprocess.PIPE)
+    layers, data = [], tar.stdout.read(CHUNK)
+    while data:
+        part = out / f'part-{len(layers):03}'
+        hasher, size = hashlib.sha256(), 0
+        with part.open('wb') as file:
+            while data and size < PART_SIZE:
+                file.write(data)
+                hasher.update(data)
+                size += len(data)
+                data = tar.stdout.read(CHUNK)
+        layers.append({'mediaType': PART, 'digest': 'sha256:' + hasher.hexdigest(), 'size': size})
+    if tar.wait():
+        raise Problem('tar failed')
+    manifest = {
+        'schemaVersion': 2, 'mediaType': MANIFEST, 'artifactType': 'application/vnd.aurora.cache.v1',
+        'config': {'mediaType': 'application/vnd.oci.empty.v1+json', 'digest': digest_of(EMPTY), 'size': len(EMPTY)},
+        'layers': layers,
+        'annotations': {'org.opencontainers.image.source':
+                        f'https://github.com/{os.environ.get("GITHUB_REPOSITORY", "")}'}}
+    (out / 'manifest.json').write_bytes(json.dumps(manifest, sort_keys=True).encode())
+    return sum(layer['size'] for layer in layers)
+
+
+def push(out, registry):
+    import io
+    raw = (out / 'manifest.json').read_bytes()
+    manifest = json.loads(raw)
+    registry.login('pull,push')
+    jobs = [(manifest['config'], lambda: io.BytesIO(EMPTY))]
+    jobs += [(layer, (out / f'part-{i:03}').open) for i, layer in enumerate(manifest['layers'])]
+
+    def upload(job):
+        blob, opener = job
+        reader = opener if blob is manifest['config'] else lambda: opener('rb')
+        retry(lambda: registry.upload(blob['digest'], blob['size'], reader))
+    with futures.ThreadPoolExecutor(WORKERS) as pool:
+        list(pool.map(upload, jobs))
+
+    def tag():
+        with registry.request('PUT', f'manifests/{registry.tag}', data=raw, headers={'Content-Type': MANIFEST}):
+            pass
+    retry(tag)
+    return sum(layer['size'] for layer in manifest['layers'])
+
+
+def verify(manifest, args):
+    command = ['gh', 'attestation', 'verify', str(manifest), '--repo', args.repo,
+               '--signer-workflow', f'{args.repo}/.github/workflows/{args.workflow}',
+               '--source-ref', args.source_ref]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Problem(f'attestation check: {error}') from error
+    if done.returncode:
+        raise Problem('not attested by ' + args.workflow + ' on ' + args.source_ref + ': ' + done.stderr.strip()[-300:])
+
+
+def restore(registry, directory, args):
+    if directory.exists() and any(directory.iterdir()):
+        raise Problem(f'{directory} is not empty')
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    registry.login('pull')
+
+    def get_manifest():
+        with registry.request('GET', f'manifests/{registry.tag}', headers={'Accept': MANIFEST}) as response:
+            return response.read(CHUNK)
+    try:
+        raw = retry(get_manifest)
+    except urllib.error.HTTPError as error:
+        if error.code in (403, 404):
+            raise Problem('there is none yet') from error
+        raise
+    with tempfile.TemporaryDirectory(prefix=directory.name + '.restore.', dir=directory.parent) as temporary:
+        temporary = Path(temporary)
+        (temporary / 'manifest.json').write_bytes(raw)
+        if args.repo:
+            verify(temporary / 'manifest.json', args)
+        layers = json.loads(raw)['layers']
+
+        def download(job):
+            index, layer = job
+
+            def once():
+                hasher, size = hashlib.sha256(), 0
+                with registry.request('GET', f'blobs/{layer["digest"]}') as response, \
+                        (temporary / f'part-{index:03}').open('wb') as file:
+                    while data := response.read(CHUNK):
+                        size += len(data)
+                        if size > layer['size']:
+                            break
+                        hasher.update(data)
+                        file.write(data)
+                if 'sha256:' + hasher.hexdigest() != layer['digest']:
+                    raise Problem(f'part {index} is damaged')
+            retry(once)
+        with futures.ThreadPoolExecutor(WORKERS) as pool:
+            list(pool.map(download, enumerate(layers)))
+        # Unpack beside the target, so a failure never leaves half a cache.
+        unpacked = temporary / 'cache'
+        unpacked.mkdir()
+        tar = subprocess.Popen(['tar', '--no-same-owner', '-xf', '-', '-C', str(unpacked)], stdin=subprocess.PIPE)
+        try:
+            for index in range(len(layers)):
+                part = temporary / f'part-{index:03}'
+                with part.open('rb') as file:
+                    shutil.copyfileobj(file, tar.stdin, CHUNK)
+                part.unlink()
+            tar.stdin.close()
+        except BrokenPipeError:
+            pass
+        if tar.wait():
+            raise Problem('could not unpack')
+        if directory.exists():
+            directory.rmdir()
+        unpacked.rename(directory)
+    return sum(layer['size'] for layer in layers)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest='mode', required=True)
+    p = sub.add_parser('pack')
+    p.add_argument('directory', type=Path)
+    p.add_argument('out', type=Path)
+    p = sub.add_parser('push')
+    p.add_argument('out', type=Path)
+    p.add_argument('image', type=Registry)
+    p = sub.add_parser('restore')
+    p.add_argument('image', type=Registry)
+    p.add_argument('directory', type=Path)
+    trust = p.add_mutually_exclusive_group(required=True)
+    trust.add_argument('--repo', help='repository whose attestation is required')
+    trust.add_argument('--unverified', action='store_true', help='for tests only')
+    p.add_argument('--workflow', help='workflow file that saves the cache')
+    p.add_argument('--source-ref', default='refs/heads/main')
+    args = parser.parse_args()
+    if args.mode == 'restore' and args.repo and not args.workflow:
+        parser.error('--repo needs --workflow')
+    start = time.monotonic()
+    try:
+        if args.mode == 'pack':
+            size = pack(args.directory, args.out)
+        elif args.mode == 'push':
+            size = push(args.out, args.image)
+        else:
+            size = restore(args.image, args.directory, args)
+    except (Problem, OSError, ValueError, KeyError) as error:
+        print(f'::warning::compiler cache {args.mode}: {error}')
+        return
+    print(f'compiler cache {args.mode}: {size / 1e6:.0f} MB in {time.monotonic() - start:.0f} s', flush=True)
+
+
+if __name__ == '__main__':
+    main()

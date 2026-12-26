@@ -29,7 +29,11 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FABRIC = 'drivers/gpu/drm/apple/dcp-fabric.c'
+FABRIC_UNITS = (
+    'drivers/gpu/drm/apple/dcp-fabric.c',
+    'drivers/gpu/drm/apple/dcp-fabric-route.c',
+    'drivers/gpu/drm/apple/dcp-fabric-tunnel.c',
+)
 EFFECTS = 'drivers/gpu/drm/apple/dcp-fabric-effects.h'
 SESSION = 'drivers/gpu/drm/apple/dcp-fabric-session.h'
 
@@ -69,16 +73,16 @@ MUTATIONS = {
     'use-stale-dcp-phy': (
         '\tif (dcp_phy_clocks_tunnel(route->phy))\n'
         '\t\treturn 0;\n'
-        '\topen = symbol_get(apple_atc_dp_tunnel_open);\n'
-        '\tif (!open)\n'
+        '\tatc = apple_atc_dp_get_ops();\n'
+        '\tif (!atc)\n'
         '\t\treturn 0;\n'
-        '\tret = open(route->phy);',
+        '\tret = atc->tunnel_open(route->phy);',
         '\tif (dcp_phy_clocks_tunnel(dcp->phy))\n'
         '\t\treturn 0;\n'
-        '\topen = symbol_get(apple_atc_dp_tunnel_open);\n'
-        '\tif (!open)\n'
+        '\tatc = apple_atc_dp_get_ops();\n'
+        '\tif (!atc)\n'
         '\t\treturn 0;\n'
-        '\tret = open(dcp->phy);',
+        '\tret = atc->tunnel_open(dcp->phy);',
     ),
     'skip-mux0-prepare': (
         '\tif (xbar != route->xbar) {',
@@ -95,11 +99,10 @@ MUTATIONS = {
         '\t\t\tif (dcp_phy_clocks_tunnel(dcp->split.phy)) {\n'
         '\t\t\t\tdcp_phy_tunnel_rate(dcp->split.phy, 1, 0);\n'
         '\t\t\t} else {\n'
-        '\t\t\t\ttypeof(apple_atc_dp_tunnel_rate) *stop =\n'
-        '\t\t\t\t\tsymbol_get(apple_atc_dp_tunnel_rate);\n\n'
-        '\t\t\t\tif (stop) {\n'
-        '\t\t\t\t\tstop(dcp->split.phy, 1, 0);\n'
-        '\t\t\t\t\tsymbol_put(apple_atc_dp_tunnel_rate);\n'
+        '\t\t\t\tconst struct apple_atc_dp_ops *atc = apple_atc_dp_get_ops();\n\n'
+        '\t\t\t\tif (atc) {\n'
+        '\t\t\t\t\tatc->tunnel_rate(dcp->split.phy, 1, 0);\n'
+        '\t\t\t\t\tapple_atc_dp_put_ops();\n'
         '\t\t\t\t}\n'
         '\t\t\t}\n'
         '\t\t}',
@@ -107,11 +110,10 @@ MUTATIONS = {
         '\t\t\tif (dcp_phy_clocks_tunnel(dcp->phy)) {\n'
         '\t\t\t\tdcp_phy_tunnel_rate(dcp->phy, 1, 0);\n'
         '\t\t\t} else {\n'
-        '\t\t\t\ttypeof(apple_atc_dp_tunnel_rate) *stop =\n'
-        '\t\t\t\t\tsymbol_get(apple_atc_dp_tunnel_rate);\n\n'
-        '\t\t\t\tif (stop) {\n'
-        '\t\t\t\t\tstop(dcp->phy, 1, 0);\n'
-        '\t\t\t\t\tsymbol_put(apple_atc_dp_tunnel_rate);\n'
+        '\t\t\t\tconst struct apple_atc_dp_ops *atc = apple_atc_dp_get_ops();\n\n'
+        '\t\t\t\tif (atc) {\n'
+        '\t\t\t\t\tatc->tunnel_rate(dcp->phy, 1, 0);\n'
+        '\t\t\t\t\tapple_atc_dp_put_ops();\n'
         '\t\t\t\t}\n'
         '\t\t\t}\n'
         '\t\t}',
@@ -410,7 +412,7 @@ static int mock_preselect_ret;
 static int mock_split_source_select_ret;
 static int mock_split_preselect_ret;
 static int mock_phy_open_ret;
-static bool mock_phy_open_present;
+static bool mock_atc_present;
 static int mock_try_select_ret;
 static int mock_split_disconnect_ret;
 static int mock_clock_rate_ret;
@@ -436,6 +438,13 @@ static void *to_platform_device(void *dev) { return dev; }
 static void dcp_tb_events_retire(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_ext_idle_wake(struct apple_dcp *dcp) { (void)dcp; return 0; }
 static void dcp_ext_idle_kick(struct apple_dcp *dcp) { (void)dcp; }
+/* Whether the pipeline is free of the display it helps, if any. */
+static bool peer_claim_refused;
+static unsigned int peer_claim_calls, peer_claim_done_calls;
+static bool dcp_peer_claim_v27(struct apple_dcp *dcp)
+{ (void)dcp; peer_claim_calls++; return !peer_claim_refused; }
+static void dcp_peer_claim_done_v27(struct apple_dcp *dcp)
+{ (void)dcp; peer_claim_done_calls++; }
 static inline int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { (void)d; (void)why; return 0; }
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static void dcp_clamshell_attached(struct apple_dcp *dcp, struct device_node *np) { (void)dcp; (void)np; }
@@ -619,15 +628,31 @@ static int dptxport_set_hpd(void *service, bool hpd)
 	return 0;
 }
 
-static bool mock_symbol_present(const void *fn)
+/* The ATC PHY driver's operations (linux/soc/apple/dp-tunnel.h). */
+struct apple_atc_dp_ops {
+	int (*tunnel_open)(struct phy *phy);
+	int (*tunnel_rate)(struct phy *phy, unsigned int dpin, u8 rate);
+};
+
+static int atc_ops_held;
+
+static const struct apple_atc_dp_ops *apple_atc_dp_get_ops(void)
 {
-	if (fn == (const void *)apple_atc_dp_tunnel_open)
-		return mock_phy_open_present;
-	return true;
+	static const struct apple_atc_dp_ops ops = {
+		.tunnel_open = apple_atc_dp_tunnel_open,
+		.tunnel_rate = apple_atc_dp_tunnel_rate,
+	};
+
+	if (!mock_atc_present)
+		return NULL;
+	atc_ops_held++;
+	return &ops;
 }
 
-#define symbol_get(fn) (mock_symbol_present((const void *)(fn)) ? (fn) : NULL)
-#define symbol_put(fn) ((void)(fn))
+static void apple_atc_dp_put_ops(void)
+{
+	assert(atc_ops_held-- == 1);
+}
 
 static int dcp_tunnel_prepare(struct apple_dcp_typec_route *route,
 			      struct mux_control *xbar);
@@ -743,7 +768,7 @@ static void setup(struct fixture *f, unsigned int mux_index, bool fixed_selected
 	mock_split_source_select_ret = -EOPNOTSUPP;
 	mock_split_preselect_ret = 0;
 	mock_phy_open_ret = 0;
-	mock_phy_open_present = true;
+	mock_atc_present = true;
 	mock_try_select_ret = 0;
 	mock_split_disconnect_ret = 0;
 	mock_clock_rate_ret = 0;
@@ -760,6 +785,8 @@ static void setup(struct fixture *f, unsigned int mux_index, bool fixed_selected
 	last_rate_val = 99;
 	fixed_select_calls = fixed_deselect_calls = 0;
 	connect_oob_calls = queue_reconnect_calls = 0;
+	peer_claim_refused = false;
+	peer_claim_calls = peer_claim_done_calls = 0;
 }
 
 static struct dcp_tb_attach_context make_tb_ctx(struct fixture *f)
@@ -835,17 +862,17 @@ int main(void)
 	ret = dcp_fabric_run_attach(&test_attach_ops, &ctx);
 	CHECK(ret == 0 && phy_open_calls == 0 && f.slot == &f.route);
 
-	/* 5. T6050: no apple_atc_dp_tunnel_open symbol -> succeeds cleanly. */
-	case_name = "tb-attach-ok-no-open-symbol";
+	/* 5. T6050: no ATC PHY operations -> succeeds cleanly. */
+	case_name = "tb-attach-ok-no-atc-ops";
 	setup(&f, 2, false);
 	mock_preselect_ret = -EOPNOTSUPP;
-	mock_phy_open_present = false;
+	mock_atc_present = false;
 	ctx = make_tb_ctx(&f);
 	ret = dcp_fabric_run_attach(&test_attach_ops, &ctx);
 	CHECK(ret == 0 && phy_open_calls == 0 && f.slot == &f.route);
 
-	/* 5b. Absent apple_dpxbar_preselect symbol (-ENOENT) -> non-fatal, continues to open. */
-	case_name = "tb-attach-ok-no-preselect-symbol";
+	/* 5b. No crossbar operations (-ENOENT) -> non-fatal, continues to open. */
+	case_name = "tb-attach-ok-no-xbar-ops";
 	setup(&f, 2, false);
 	mock_preselect_ret = -ENOENT;
 	mock_phy_open_ret = 0;
@@ -854,8 +881,8 @@ int main(void)
 	CHECK(ret == 0 && preselect_calls == 1 && !preselect_undo_calls &&
 	      phy_open_calls == 1 && f.slot == &f.route && f.route.selected);
 
-	/* 5c. Absent preselect symbol (-ENOENT) + PHY open fail -> no preselect undo. */
-	case_name = "tb-attach-no-preselect-symbol-open-fail";
+	/* 5c. No crossbar operations (-ENOENT) + PHY open fail -> no preselect undo. */
+	case_name = "tb-attach-no-xbar-ops-open-fail";
 	setup(&f, 2, false);
 	mock_preselect_ret = -ENOENT;
 	mock_phy_open_ret = -EINVAL;
@@ -1206,6 +1233,15 @@ int main(void)
 	ret = dcp_typec_route_activate(&f.route, f.route.xbar);
 	CHECK(ret == 0 && !preselect_calls && !phy_open_calls && !source_select_calls);
 	CHECK(f.route.selected && !f.route.tunnel && f.route.xbar_up);
+	CHECK(peer_claim_calls == 1 && peer_claim_done_calls == 1);
+
+	/* 13. A pipeline that still helps another display is left alone. */
+	case_name = "lent-pipeline-refused";
+	setup(&f, 2, false);
+	peer_claim_refused = true;
+	ret = dcp_typec_route_activate(&f.route, f.route.xbar);
+	CHECK(ret == -EBUSY && !f.route.selected && !f.dcp.active_typec_route);
+	CHECK(!trace_n && !fixed_deselect_calls && !peer_claim_done_calls);
 
 	if (failures)
 		return 1;
@@ -1220,7 +1256,7 @@ def main():
     parser.add_argument('--mutation', choices=sorted(MUTATIONS))
     args = parser.parse_args()
 
-    fabric = (ROOT / FABRIC).read_text()
+    fabric = '\n'.join((ROOT / path).read_text() for path in FABRIC_UNITS)
     effects = (ROOT / EFFECTS).read_text()
     session = (ROOT / SESSION).read_text()
 
@@ -1233,6 +1269,7 @@ def main():
         function(session, 'dcp_fabric_callback_valid'),
         function(session, 'dcp_fabric_clock_refused'),
         function(effects, 'dcp_fabric_run_attach'),
+        function(fabric, 'dcp_typec_route_take'),
         function(fabric, 'dcp_typec_route_activate'),
         function(fabric, 'dcp_tunnel_prepare'),
         function(fabric, 'dcp_tunnel_set_rate'),

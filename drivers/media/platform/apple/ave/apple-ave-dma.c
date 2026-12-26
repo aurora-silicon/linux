@@ -6,6 +6,7 @@
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/limits.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -184,7 +185,7 @@ static irqreturn_t apple_ave_dma_irq(int irq, void *data)
 {
 	struct apple_ave_dma *dma = data;
 	unsigned long flags;
-	u32 status, info[7];
+	u32 status, ack, post, info[7];
 
 	raw_spin_lock_irqsave(&dma->lock, flags);
 	/* A sharer's interrupt, a spurious one or teardown: no MMIO while off */
@@ -194,6 +195,12 @@ static irqreturn_t apple_ave_dma_irq(int irq, void *data)
 	}
 
 	status = readl(dma->base + AVE_DMA_ERROR_STATUS);
+	if (status == U32_MAX) {
+		raw_spin_unlock_irqrestore(&dma->lock, flags);
+		dev_err_ratelimited(dma->dev,
+				    "DMA fault status read returned 0xffffffff\n");
+		return IRQ_NONE;
+	}
 	if (!(status & AVE_DMA_ERROR_PENDING)) {
 		raw_spin_unlock_irqrestore(&dma->lock, flags);
 		return IRQ_NONE;
@@ -208,9 +215,13 @@ static irqreturn_t apple_ave_dma_irq(int irq, void *data)
 	info[6] = readl(dma->base + AVE_DMA_ERROR_INFO5);
 
 	/* The implemented error bits are write-one-to-clear. */
-	writel(status & AVE_DMA_ERROR_ACK_MASK,
-	       dma->base + AVE_DMA_ERROR_STATUS);
-	readl(dma->base + AVE_DMA_ERROR_STATUS);
+	ack = status & AVE_DMA_ERROR_ACK_MASK;
+	if (ack) {
+		writel(ack, dma->base + AVE_DMA_ERROR_STATUS);
+		post = readl(dma->base + AVE_DMA_ERROR_STATUS);
+	} else {
+		post = status;
+	}
 	apple_ave_dma_fault_record_impl(dma->faults);
 	raw_spin_unlock_irqrestore(&dma->lock, flags);
 
@@ -218,6 +229,14 @@ static irqreturn_t apple_ave_dma_irq(int irq, void *data)
 			    "DMA fault: status %08x info %08x %08x %08x address %08x info %08x %08x %08x\n",
 			    status, info[0], info[1], info[2], info[3], info[4],
 			    info[5], info[6]);
+
+	if (!ack || ((post & AVE_DMA_ERROR_PENDING) && post == status)) {
+		dev_err_ratelimited(dma->dev,
+				    "DMA fault status %08x could not be cleared (post %08x)\n",
+				    status, post);
+		return IRQ_NONE;
+	}
+
 	return IRQ_HANDLED;
 }
 
@@ -252,6 +271,7 @@ static int apple_ave_dma_probe(struct platform_device *pdev)
 {
 	struct apple_ave_dma *dma;
 	struct device_node *sys_pd;
+	struct resource *res;
 	int irq, ret;
 
 	dma = devm_kzalloc(&pdev->dev, sizeof(*dma), GFP_KERNEL);
@@ -259,13 +279,15 @@ static int apple_ave_dma_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	dma->dev = &pdev->dev;
-	dma->base = devm_platform_ioremap_resource(pdev, 0);
+	dma->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(dma->base))
 		return PTR_ERR(dma->base);
+	if (resource_size(res) < AVE_DMA_ERROR_INFO5 + sizeof(u32))
+		return -EINVAL;
 
 	irq = platform_get_irq(pdev, 0);
-	if (irq < 0)
-		return irq;
+	if (irq <= 0)
+		return irq ?: -EINVAL;
 	dma->irq = irq;
 	INIT_LIST_HEAD(&dma->faults_node);
 

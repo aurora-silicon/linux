@@ -8,8 +8,53 @@
  */
 
 #include <linux/delay.h>
+#include <kunit/static_stub.h>
 
 #include "tb.h"
+
+static int tb_tmu_sw_read(struct tb_switch *sw, void *buffer,
+			  enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_tmu_sw_read, sw, buffer, space,
+				   offset, length);
+	return tb_sw_read(sw, buffer, space, offset, length);
+}
+
+static int tb_tmu_sw_write(struct tb_switch *sw, const void *buffer,
+			   enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_tmu_sw_write, sw, buffer, space,
+				   offset, length);
+	return tb_sw_write(sw, buffer, space, offset, length);
+}
+
+static int tb_tmu_port_read(struct tb_port *port, void *buffer,
+			    enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_tmu_port_read, port, buffer, space,
+				   offset, length);
+	return tb_port_read(port, buffer, space, offset, length);
+}
+
+static int tb_tmu_port_write(struct tb_port *port, const void *buffer,
+			     enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_tmu_port_write, port, buffer, space,
+				   offset, length);
+	return tb_port_write(port, buffer, space, offset, length);
+}
+
+static int tb_tmu_switch_find_cap(struct tb_switch *sw, enum tb_switch_cap cap)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_tmu_switch_find_cap, sw, cap);
+	return tb_switch_find_cap(sw, cap);
+}
+
+static int tb_tmu_port_find_cap(struct tb_port *port, enum tb_port_cap cap)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_tmu_port_find_cap, port, cap);
+	return tb_port_find_cap(port, cap);
+}
 
 static const unsigned int tmu_rates[] = {
 	[TB_SWITCH_TMU_MODE_OFF] = 0,
@@ -55,7 +100,8 @@ static const struct tmu_mode_params tmu_params_host_enhanced = {
  */
 bool tb_switch_tmu_host_managed(const struct tb_switch *sw)
 {
-	return sw->tb->nhi->quirks & QUIRK_HOST_TMU;
+	return sw->tb && sw->tb->nhi &&
+	       (sw->tb->nhi->quirks & QUIRK_HOST_TMU);
 }
 
 static const struct tmu_mode_params *
@@ -96,24 +142,27 @@ static int tb_switch_set_tmu_mode_params(struct tb_switch *sw,
 	u32 freq, avg, val;
 	int ret;
 
+	if (!sw->tmu.cap)
+		return -EINVAL;
+
 	freq = tb_tmu_params(sw, mode)->freq_meas_window;
 	avg = tb_tmu_params(sw, mode)->avg_const;
 
-	ret = tb_sw_read(sw, &val, TB_CFG_SWITCH,
-			 sw->tmu.cap + TMU_RTR_CS_0, 1);
+	ret = tb_tmu_sw_read(sw, &val, TB_CFG_SWITCH,
+			     sw->tmu.cap + TMU_RTR_CS_0, 1);
 	if (ret)
 		return ret;
 
 	val &= ~TMU_RTR_CS_0_FREQ_WIND_MASK;
 	val |= FIELD_PREP(TMU_RTR_CS_0_FREQ_WIND_MASK, freq);
 
-	ret = tb_sw_write(sw, &val, TB_CFG_SWITCH,
-			  sw->tmu.cap + TMU_RTR_CS_0, 1);
+	ret = tb_tmu_sw_write(sw, &val, TB_CFG_SWITCH,
+			      sw->tmu.cap + TMU_RTR_CS_0, 1);
 	if (ret)
 		return ret;
 
-	ret = tb_sw_read(sw, &val, TB_CFG_SWITCH,
-			 sw->tmu.cap + TMU_RTR_CS_15, 1);
+	ret = tb_tmu_sw_read(sw, &val, TB_CFG_SWITCH,
+			     sw->tmu.cap + TMU_RTR_CS_15, 1);
 	if (ret)
 		return ret;
 
@@ -126,24 +175,24 @@ static int tb_switch_set_tmu_mode_params(struct tb_switch *sw,
 		FIELD_PREP(TMU_RTR_CS_15_OFFSET_AVG_MASK, avg) |
 		FIELD_PREP(TMU_RTR_CS_15_ERROR_AVG_MASK, avg);
 
-	ret = tb_sw_write(sw, &val, TB_CFG_SWITCH,
-			 sw->tmu.cap + TMU_RTR_CS_15, 1);
+	ret = tb_tmu_sw_write(sw, &val, TB_CFG_SWITCH,
+			      sw->tmu.cap + TMU_RTR_CS_15, 1);
 	if (ret)
 		return ret;
 
 	if (tb_switch_tmu_enhanced_is_supported(sw)) {
 		u32 delta_avg = tb_tmu_params(sw, mode)->delta_avg_const;
 
-		ret = tb_sw_read(sw, &val, TB_CFG_SWITCH,
-				 sw->tmu.cap + TMU_RTR_CS_18, 1);
+		ret = tb_tmu_sw_read(sw, &val, TB_CFG_SWITCH,
+				     sw->tmu.cap + TMU_RTR_CS_18, 1);
 		if (ret)
 			return ret;
 
 		val &= ~TMU_RTR_CS_18_DELTA_AVG_CONST_MASK;
 		val |= FIELD_PREP(TMU_RTR_CS_18_DELTA_AVG_CONST_MASK, delta_avg);
 
-		ret = tb_sw_write(sw, &val, TB_CFG_SWITCH,
-				  sw->tmu.cap + TMU_RTR_CS_18, 1);
+		ret = tb_tmu_sw_write(sw, &val, TB_CFG_SWITCH,
+				      sw->tmu.cap + TMU_RTR_CS_18, 1);
 	}
 
 	return ret;
@@ -154,8 +203,11 @@ static bool tb_switch_tmu_ucap_is_supported(struct tb_switch *sw)
 	int ret;
 	u32 val;
 
-	ret = tb_sw_read(sw, &val, TB_CFG_SWITCH,
-			 sw->tmu.cap + TMU_RTR_CS_0, 1);
+	if (!sw->tmu.cap)
+		return false;
+
+	ret = tb_tmu_sw_read(sw, &val, TB_CFG_SWITCH,
+			     sw->tmu.cap + TMU_RTR_CS_0, 1);
 	if (ret)
 		return false;
 
@@ -167,8 +219,11 @@ static int tb_switch_tmu_rate_read(struct tb_switch *sw)
 	int ret;
 	u32 val;
 
-	ret = tb_sw_read(sw, &val, TB_CFG_SWITCH,
-			 sw->tmu.cap + TMU_RTR_CS_3, 1);
+	if (!sw->tmu.cap)
+		return -EINVAL;
+
+	ret = tb_tmu_sw_read(sw, &val, TB_CFG_SWITCH,
+			     sw->tmu.cap + TMU_RTR_CS_3, 1);
 	if (ret)
 		return ret;
 
@@ -181,16 +236,19 @@ static int tb_switch_tmu_rate_write(struct tb_switch *sw, int rate)
 	int ret;
 	u32 val;
 
-	ret = tb_sw_read(sw, &val, TB_CFG_SWITCH,
-			 sw->tmu.cap + TMU_RTR_CS_3, 1);
+	if (!sw->tmu.cap)
+		return -EINVAL;
+
+	ret = tb_tmu_sw_read(sw, &val, TB_CFG_SWITCH,
+			     sw->tmu.cap + TMU_RTR_CS_3, 1);
 	if (ret)
 		return ret;
 
 	val &= ~TMU_RTR_CS_3_TS_PACKET_INTERVAL_MASK;
 	val |= rate << TMU_RTR_CS_3_TS_PACKET_INTERVAL_SHIFT;
 
-	return tb_sw_write(sw, &val, TB_CFG_SWITCH,
-			   sw->tmu.cap + TMU_RTR_CS_3, 1);
+	return tb_tmu_sw_write(sw, &val, TB_CFG_SWITCH,
+			       sw->tmu.cap + TMU_RTR_CS_3, 1);
 }
 
 static int tb_port_tmu_write(struct tb_port *port, u8 offset, u32 mask,
@@ -199,15 +257,19 @@ static int tb_port_tmu_write(struct tb_port *port, u8 offset, u32 mask,
 	u32 data;
 	int ret;
 
-	ret = tb_port_read(port, &data, TB_CFG_PORT, port->cap_tmu + offset, 1);
+	if (!port->cap_tmu)
+		return -EINVAL;
+
+	ret = tb_tmu_port_read(port, &data, TB_CFG_PORT,
+			       port->cap_tmu + offset, 1);
 	if (ret)
 		return ret;
 
 	data &= ~mask;
 	data |= value;
 
-	return tb_port_write(port, &data, TB_CFG_PORT,
-			     port->cap_tmu + offset, 1);
+	return tb_tmu_port_write(port, &data, TB_CFG_PORT,
+				 port->cap_tmu + offset, 1);
 }
 
 static int tb_port_tmu_set_unidirectional(struct tb_port *port,
@@ -237,8 +299,11 @@ static bool tb_port_tmu_is_unidirectional(struct tb_port *port)
 	int ret;
 	u32 val;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_tmu + TMU_ADP_CS_3, 1);
+	if (!port->cap_tmu)
+		return false;
+
+	ret = tb_tmu_port_read(port, &val, TB_CFG_PORT,
+			       port->cap_tmu + TMU_ADP_CS_3, 1);
 	if (ret)
 		return false;
 
@@ -250,8 +315,11 @@ static bool tb_port_tmu_is_enhanced(struct tb_port *port)
 	int ret;
 	u32 val;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_tmu + TMU_ADP_CS_8, 1);
+	if (!port->cap_tmu)
+		return false;
+
+	ret = tb_tmu_port_read(port, &val, TB_CFG_PORT,
+			       port->cap_tmu + TMU_ADP_CS_8, 1);
 	if (ret)
 		return false;
 
@@ -267,8 +335,11 @@ static int tb_port_tmu_enhanced_enable(struct tb_port *port, bool enable)
 	if (!tb_switch_tmu_enhanced_is_supported(port->sw))
 		return 0;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_tmu + TMU_ADP_CS_8, 1);
+	if (!port->cap_tmu)
+		return -EINVAL;
+
+	ret = tb_tmu_port_read(port, &val, TB_CFG_PORT,
+			       port->cap_tmu + TMU_ADP_CS_8, 1);
 	if (ret)
 		return ret;
 
@@ -277,8 +348,8 @@ static int tb_port_tmu_enhanced_enable(struct tb_port *port, bool enable)
 	else
 		val &= ~TMU_ADP_CS_8_EUDM;
 
-	return tb_port_write(port, &val, TB_CFG_PORT,
-			     port->cap_tmu + TMU_ADP_CS_8, 1);
+	return tb_tmu_port_write(port, &val, TB_CFG_PORT,
+				 port->cap_tmu + TMU_ADP_CS_8, 1);
 }
 
 static int tb_port_set_tmu_mode_params(struct tb_port *port,
@@ -287,13 +358,16 @@ static int tb_port_set_tmu_mode_params(struct tb_port *port,
 	u32 repl_timeout, repl_threshold, repl_n, dirswitch_n, val;
 	int ret;
 
+	if (!port->cap_tmu)
+		return -EINVAL;
+
 	repl_timeout = tb_tmu_params(port->sw, mode)->repl_timeout;
 	repl_threshold = tb_tmu_params(port->sw, mode)->repl_threshold;
 	repl_n = tb_tmu_params(port->sw, mode)->repl_n;
 	dirswitch_n = tb_tmu_params(port->sw, mode)->dirswitch_n;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_tmu + TMU_ADP_CS_8, 1);
+	ret = tb_tmu_port_read(port, &val, TB_CFG_PORT,
+			       port->cap_tmu + TMU_ADP_CS_8, 1);
 	if (ret)
 		return ret;
 
@@ -302,13 +376,13 @@ static int tb_port_set_tmu_mode_params(struct tb_port *port,
 	val |= FIELD_PREP(TMU_ADP_CS_8_REPL_TIMEOUT_MASK, repl_timeout);
 	val |= FIELD_PREP(TMU_ADP_CS_8_REPL_THRESHOLD_MASK, repl_threshold);
 
-	ret = tb_port_write(port, &val, TB_CFG_PORT,
-			    port->cap_tmu + TMU_ADP_CS_8, 1);
+	ret = tb_tmu_port_write(port, &val, TB_CFG_PORT,
+				port->cap_tmu + TMU_ADP_CS_8, 1);
 	if (ret)
 		return ret;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_tmu + TMU_ADP_CS_9, 1);
+	ret = tb_tmu_port_read(port, &val, TB_CFG_PORT,
+			       port->cap_tmu + TMU_ADP_CS_9, 1);
 	if (ret)
 		return ret;
 
@@ -317,8 +391,8 @@ static int tb_port_set_tmu_mode_params(struct tb_port *port,
 	val |= FIELD_PREP(TMU_ADP_CS_9_REPL_N_MASK, repl_n);
 	val |= FIELD_PREP(TMU_ADP_CS_9_DIRSWITCH_N_MASK, dirswitch_n);
 
-	return tb_port_write(port, &val, TB_CFG_PORT,
-			     port->cap_tmu + TMU_ADP_CS_9, 1);
+	return tb_tmu_port_write(port, &val, TB_CFG_PORT,
+				 port->cap_tmu + TMU_ADP_CS_9, 1);
 }
 
 static int tb_port_tmu_dirswitch_write(struct tb_port *port, u32 dirswitch_n)
@@ -326,16 +400,19 @@ static int tb_port_tmu_dirswitch_write(struct tb_port *port, u32 dirswitch_n)
 	int ret;
 	u32 val;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_tmu + TMU_ADP_CS_9, 1);
+	if (!port->cap_tmu)
+		return -EINVAL;
+
+	ret = tb_tmu_port_read(port, &val, TB_CFG_PORT,
+			       port->cap_tmu + TMU_ADP_CS_9, 1);
 	if (ret)
 		return ret;
 
 	val &= ~TMU_ADP_CS_9_DIRSWITCH_N_MASK;
 	val |= FIELD_PREP(TMU_ADP_CS_9_DIRSWITCH_N_MASK, dirswitch_n);
 
-	return tb_port_write(port, &val, TB_CFG_PORT,
-			     port->cap_tmu + TMU_ADP_CS_9, 1);
+	return tb_tmu_port_write(port, &val, TB_CFG_PORT,
+				 port->cap_tmu + TMU_ADP_CS_9, 1);
 }
 
 /* Can be called to non-v2 lane adapters too */
@@ -347,16 +424,19 @@ static int tb_port_tmu_rate_write(struct tb_port *port, int rate)
 	if (!tb_switch_tmu_enhanced_is_supported(port->sw))
 		return 0;
 
-	ret = tb_port_read(port, &val, TB_CFG_PORT,
-			   port->cap_tmu + TMU_ADP_CS_9, 1);
+	if (!port->cap_tmu)
+		return -EINVAL;
+
+	ret = tb_tmu_port_read(port, &val, TB_CFG_PORT,
+			       port->cap_tmu + TMU_ADP_CS_9, 1);
 	if (ret)
 		return ret;
 
 	val &= ~TMU_ADP_CS_9_ADP_TS_INTERVAL_MASK;
 	val |= FIELD_PREP(TMU_ADP_CS_9_ADP_TS_INTERVAL_MASK, rate);
 
-	return tb_port_write(port, &val, TB_CFG_PORT,
-			     port->cap_tmu + TMU_ADP_CS_9, 1);
+	return tb_tmu_port_write(port, &val, TB_CFG_PORT,
+				 port->cap_tmu + TMU_ADP_CS_9, 1);
 }
 
 static int tb_port_tmu_time_sync(struct tb_port *port, bool time_sync)
@@ -382,14 +462,18 @@ static int tb_switch_tmu_set_time_disruption(struct tb_switch *sw, bool set)
 	int ret;
 
 	if (tb_switch_is_usb4(sw)) {
+		if (!sw->tmu.cap)
+			return -EINVAL;
 		offset = sw->tmu.cap + TMU_RTR_CS_0;
 		bit = TMU_RTR_CS_0_TD;
 	} else {
+		if (!sw->cap_vsec_tmu)
+			return -EINVAL;
 		offset = sw->cap_vsec_tmu + TB_TIME_VSEC_3_CS_26;
 		bit = TB_TIME_VSEC_3_CS_26_TD;
 	}
 
-	ret = tb_sw_read(sw, &val, TB_CFG_SWITCH, offset, 1);
+	ret = tb_tmu_sw_read(sw, &val, TB_CFG_SWITCH, offset, 1);
 	if (ret)
 		return ret;
 
@@ -398,7 +482,7 @@ static int tb_switch_tmu_set_time_disruption(struct tb_switch *sw, bool set)
 	else
 		val &= ~bit;
 
-	return tb_sw_write(sw, &val, TB_CFG_SWITCH, offset, 1);
+	return tb_tmu_sw_write(sw, &val, TB_CFG_SWITCH, offset, 1);
 }
 
 static int tmu_mode_init(struct tb_switch *sw)
@@ -463,16 +547,25 @@ int tb_switch_tmu_init(struct tb_switch *sw)
 	if (tb_switch_is_icm(sw))
 		return 0;
 
-	ret = tb_switch_find_cap(sw, TB_SWITCH_CAP_TMU);
+	ret = tb_tmu_switch_find_cap(sw, TB_SWITCH_CAP_TMU);
 	if (ret > 0)
 		sw->tmu.cap = ret;
+	else if (ret != -ENOENT)
+		return ret;
 
 	tb_switch_for_each_port(sw, port) {
 		int cap;
 
-		cap = tb_port_find_cap(port, TB_PORT_CAP_TIME1);
+		cap = tb_tmu_port_find_cap(port, TB_PORT_CAP_TIME1);
 		if (cap > 0)
 			port->cap_tmu = cap;
+	}
+
+	if (!sw->tmu.cap) {
+		sw->tmu.mode = TB_SWITCH_TMU_MODE_OFF;
+		sw->tmu.mode_request = TB_SWITCH_TMU_MODE_OFF;
+		sw->tmu.has_ucap = false;
+		return 0;
 	}
 
 	ret = tmu_mode_init(sw);
@@ -497,7 +590,7 @@ int tb_switch_tmu_post_time(struct tb_switch *sw)
 	unsigned int post_local_time_offset, post_time_offset;
 	struct tb_switch *root_switch = sw->tb->root_switch;
 	u64 hi, mid, lo, local_time, post_time;
-	int i, ret, retries = 100;
+	int i, ret, td_ret, retries = 100;
 	u32 gm_local_time[3];
 
 	if (!tb_route(sw))
@@ -507,12 +600,15 @@ int tb_switch_tmu_post_time(struct tb_switch *sw)
 		return 0;
 
 	/* Need to be able to read the grand master time */
-	if (!root_switch->tmu.cap)
+	if (!root_switch || !root_switch->tmu.cap)
 		return 0;
 
-	ret = tb_sw_read(root_switch, gm_local_time, TB_CFG_SWITCH,
-			 root_switch->tmu.cap + TMU_RTR_CS_1,
-			 ARRAY_SIZE(gm_local_time));
+	if (!sw->tmu.cap)
+		return -EINVAL;
+
+	ret = tb_tmu_sw_read(root_switch, gm_local_time, TB_CFG_SWITCH,
+			     root_switch->tmu.cap + TMU_RTR_CS_1,
+			     ARRAY_SIZE(gm_local_time));
 	if (ret)
 		return ret;
 
@@ -540,8 +636,8 @@ int tb_switch_tmu_post_time(struct tb_switch *sw)
 	 * Write the Grandmaster time to the Post Local Time registers
 	 * of the new switch.
 	 */
-	ret = tb_sw_write(sw, &local_time, TB_CFG_SWITCH,
-			  post_local_time_offset, 2);
+	ret = tb_tmu_sw_write(sw, &local_time, TB_CFG_SWITCH,
+			      post_local_time_offset, 2);
 	if (ret)
 		goto out;
 
@@ -555,24 +651,25 @@ int tb_switch_tmu_post_time(struct tb_switch *sw)
 	 */
 	post_time = 0xffffffff00000001ULL;
 
-	ret = tb_sw_write(sw, &post_time, TB_CFG_SWITCH, post_time_offset, 2);
+	ret = tb_tmu_sw_write(sw, &post_time, TB_CFG_SWITCH, post_time_offset,
+			      2);
 	if (ret)
 		goto out;
 
-	ret = tb_sw_write(sw, &post_time_high, TB_CFG_SWITCH,
-			  post_time_high_offset, 1);
+	ret = tb_tmu_sw_write(sw, &post_time_high, TB_CFG_SWITCH,
+			      post_time_high_offset, 1);
 	if (ret)
 		goto out;
 
 	do {
 		usleep_range(5, 10);
-		ret = tb_sw_read(sw, &post_time, TB_CFG_SWITCH,
-				 post_time_offset, 2);
+		ret = tb_tmu_sw_read(sw, &post_time, TB_CFG_SWITCH,
+				     post_time_offset, 2);
 		if (ret)
 			goto out;
 	} while (--retries && post_time);
 
-	if (!retries) {
+	if (post_time) {
 		ret = -ETIMEDOUT;
 		goto out;
 	}
@@ -580,8 +677,8 @@ int tb_switch_tmu_post_time(struct tb_switch *sw)
 	tb_sw_dbg(sw, "TMU: updated local time to %#llx\n", local_time);
 
 out:
-	tb_switch_tmu_set_time_disruption(sw, false);
-	return ret;
+	td_ret = tb_switch_tmu_set_time_disruption(sw, false);
+	return ret ?: td_ret;
 }
 
 static int disable_enhanced(struct tb_port *up, struct tb_port *down)
@@ -620,6 +717,8 @@ int tb_switch_tmu_disable(struct tb_switch *sw)
 		int ret;
 
 		down = tb_switch_downstream_port(sw);
+		if (!down)
+			return -EINVAL;
 		up = tb_upstream_port(sw);
 		/*
 		 * In case of uni-directional time sync, TMU handshake is
@@ -719,6 +818,8 @@ static int tb_switch_tmu_enable_bidirectional(struct tb_switch *sw)
 
 	up = tb_upstream_port(sw);
 	down = tb_switch_downstream_port(sw);
+	if (!down)
+		return -EINVAL;
 
 	/* The host's way: time sync off, on again below (see tb_switch_tmu_enable_enhanced()). */
 	if (tb_switch_tmu_host_managed(sw)) {
@@ -731,7 +832,7 @@ static int tb_switch_tmu_enable_bidirectional(struct tb_switch *sw)
 
 	ret = tb_port_tmu_unidirectional_disable(up);
 	if (ret)
-		return ret;
+		goto out;
 
 	ret = tb_port_tmu_unidirectional_disable(down);
 	if (ret)
@@ -763,15 +864,18 @@ static int tb_switch_tmu_disable_objections(struct tb_switch *sw)
 	u32 val;
 	int ret;
 
-	ret = tb_sw_read(sw, &val, TB_CFG_SWITCH,
-			 sw->cap_vsec_tmu + TB_TIME_VSEC_3_CS_9, 1);
+	if (!sw->cap_vsec_tmu)
+		return -EINVAL;
+
+	ret = tb_tmu_sw_read(sw, &val, TB_CFG_SWITCH,
+			     sw->cap_vsec_tmu + TB_TIME_VSEC_3_CS_9, 1);
 	if (ret)
 		return ret;
 
 	val &= ~TB_TIME_VSEC_3_CS_9_TMU_OBJ_MASK;
 
-	ret = tb_sw_write(sw, &val, TB_CFG_SWITCH,
-			  sw->cap_vsec_tmu + TB_TIME_VSEC_3_CS_9, 1);
+	ret = tb_tmu_sw_write(sw, &val, TB_CFG_SWITCH,
+			      sw->cap_vsec_tmu + TB_TIME_VSEC_3_CS_9, 1);
 	if (ret)
 		return ret;
 
@@ -792,14 +896,17 @@ static int tb_switch_tmu_enable_unidirectional(struct tb_switch *sw)
 
 	up = tb_upstream_port(sw);
 	down = tb_switch_downstream_port(sw);
+	if (!down)
+		return -EINVAL;
+
 	ret = tb_switch_tmu_rate_write(tb_switch_parent(sw),
 				       tmu_rates[sw->tmu.mode_request]);
 	if (ret)
-		return ret;
+		goto out;
 
 	ret = tb_switch_set_tmu_mode_params(sw, sw->tmu.mode_request);
 	if (ret)
-		return ret;
+		goto out;
 
 	ret = tb_port_tmu_unidirectional_enable(up);
 	if (ret)
@@ -834,13 +941,15 @@ static int tb_switch_tmu_enable_enhanced(struct tb_switch *sw)
 	struct tb_port *up, *down;
 	int ret;
 
+	up = tb_upstream_port(sw);
+	down = tb_switch_downstream_port(sw);
+	if (!down)
+		return -EINVAL;
+
 	/* Router specific parameters first */
 	ret = tb_switch_set_tmu_mode_params(sw, sw->tmu.mode_request);
 	if (ret)
-		return ret;
-
-	up = tb_upstream_port(sw);
-	down = tb_switch_downstream_port(sw);
+		goto out;
 
 	/*
 	 * The host's way: time sync off on both lane adapters first, then
@@ -959,6 +1068,8 @@ static int tb_switch_tmu_change_mode(struct tb_switch *sw)
 
 	up = tb_upstream_port(sw);
 	down = tb_switch_downstream_port(sw);
+	if (!down)
+		return -EINVAL;
 
 	/* Program the upstream router downstream facing lane adapter */
 	switch (sw->tmu.mode_request) {
@@ -1094,7 +1205,11 @@ int tb_switch_tmu_enable(struct tb_switch *sw)
 		 * of the child node - see above.
 		 * Here only the host router' rate configuration is written.
 		 */
-		ret = tb_switch_tmu_rate_write(sw, tmu_rates[sw->tmu.mode_request]);
+		if ((unsigned int)sw->tmu.mode_request >= ARRAY_SIZE(tmu_rates))
+			ret = -EINVAL;
+		else
+			ret = tb_switch_tmu_rate_write(sw,
+						       tmu_rates[sw->tmu.mode_request]);
 	}
 
 	if (ret) {
@@ -1105,9 +1220,14 @@ int tb_switch_tmu_enable(struct tb_switch *sw)
 		tb_sw_dbg(sw, "TMU: mode set to: %s\n", tmu_mode_name(sw->tmu.mode));
 	}
 
-	if (tb_switch_tmu_host_managed(sw))
-		return ret;
-	return tb_switch_tmu_set_time_disruption(sw, false);
+	if (!tb_switch_tmu_host_managed(sw)) {
+		int td_ret = tb_switch_tmu_set_time_disruption(sw, false);
+
+		if (!ret)
+			ret = td_ret;
+	}
+
+	return ret;
 }
 
 /**
@@ -1163,3 +1283,470 @@ int tb_switch_tmu_configure(struct tb_switch *sw, enum tb_switch_tmu_mode mode)
 
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+#define TB_TMU_TEST_CAP		0x40
+#define TB_TMU_TEST_REGS	0x20
+
+struct tb_tmu_test_sw {
+	struct tb_switch *sw;
+	u32 regs[TB_TMU_TEST_REGS];
+};
+
+struct tb_tmu_test_port {
+	struct tb_port *port;
+	u32 regs[16];
+};
+
+struct tb_tmu_test_state {
+	struct tb_tmu_test_sw sws[2];
+	struct tb_tmu_test_port ports[2];
+	unsigned int sw_reads;
+	unsigned int sw_writes;
+	unsigned int port_reads;
+	unsigned int port_writes;
+	int fail_sw_write_offset;
+	struct tb_switch *fail_sw_write_target;
+	int fail_sw_write_err;
+	int fail_port_write_offset;
+	struct tb_port *fail_port_write_target;
+	int fail_port_write_err;
+	unsigned int post_time_clear_on_read;
+	unsigned int post_time_reads;
+	int find_sw_cap_ret;
+	int find_port_cap_ret;
+};
+
+static struct tb_tmu_test_state *tb_tmu_test_ctx;
+
+static struct tb_tmu_test_sw *tb_tmu_test_find_sw(struct tb_switch *sw)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(tb_tmu_test_ctx->sws); i++) {
+		if (tb_tmu_test_ctx->sws[i].sw == sw)
+			return &tb_tmu_test_ctx->sws[i];
+	}
+	return NULL;
+}
+
+static struct tb_tmu_test_port *tb_tmu_test_find_port(struct tb_port *port)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(tb_tmu_test_ctx->ports); i++) {
+		if (tb_tmu_test_ctx->ports[i].port == port)
+			return &tb_tmu_test_ctx->ports[i];
+	}
+	return NULL;
+}
+
+static int tb_tmu_test_sw_read_stub(struct tb_switch *sw, void *buffer,
+				    enum tb_cfg_space space, u32 offset,
+				    u32 length)
+{
+	struct tb_tmu_test_sw *ts = tb_tmu_test_find_sw(sw);
+	u32 rel;
+
+	tb_tmu_test_ctx->sw_reads++;
+	if (!ts || space != TB_CFG_SWITCH || offset < TB_TMU_TEST_CAP)
+		return -EINVAL;
+
+	rel = offset - TB_TMU_TEST_CAP;
+	if (rel + length > ARRAY_SIZE(ts->regs))
+		return -EINVAL;
+
+	if (rel == TMU_RTR_CS_24 && length == 2) {
+		tb_tmu_test_ctx->post_time_reads++;
+		if (tb_tmu_test_ctx->post_time_clear_on_read &&
+		    tb_tmu_test_ctx->post_time_reads >=
+		    tb_tmu_test_ctx->post_time_clear_on_read) {
+			ts->regs[TMU_RTR_CS_24] = 0;
+			ts->regs[TMU_RTR_CS_25] = 0;
+		}
+	}
+
+	memcpy(buffer, &ts->regs[rel], length * sizeof(u32));
+	return 0;
+}
+
+static int tb_tmu_test_sw_write_stub(struct tb_switch *sw, const void *buffer,
+				     enum tb_cfg_space space, u32 offset,
+				     u32 length)
+{
+	struct tb_tmu_test_sw *ts = tb_tmu_test_find_sw(sw);
+	u32 rel;
+
+	tb_tmu_test_ctx->sw_writes++;
+	if (!ts || space != TB_CFG_SWITCH || offset < TB_TMU_TEST_CAP)
+		return -EINVAL;
+
+	rel = offset - TB_TMU_TEST_CAP;
+	if (rel + length > ARRAY_SIZE(ts->regs))
+		return -EINVAL;
+
+	if (tb_tmu_test_ctx->fail_sw_write_err &&
+	    (!tb_tmu_test_ctx->fail_sw_write_target ||
+	     tb_tmu_test_ctx->fail_sw_write_target == sw) &&
+	    rel == (u32)tb_tmu_test_ctx->fail_sw_write_offset)
+		return tb_tmu_test_ctx->fail_sw_write_err;
+
+	memcpy(&ts->regs[rel], buffer, length * sizeof(u32));
+	return 0;
+}
+
+static int tb_tmu_test_port_read_stub(struct tb_port *port, void *buffer,
+				      enum tb_cfg_space space, u32 offset,
+				      u32 length)
+{
+	struct tb_tmu_test_port *tp = tb_tmu_test_find_port(port);
+	u32 rel;
+
+	tb_tmu_test_ctx->port_reads++;
+	if (!tp || space != TB_CFG_PORT || offset < TB_TMU_TEST_CAP)
+		return -EINVAL;
+
+	rel = offset - TB_TMU_TEST_CAP;
+	if (rel + length > ARRAY_SIZE(tp->regs))
+		return -EINVAL;
+
+	memcpy(buffer, &tp->regs[rel], length * sizeof(u32));
+	return 0;
+}
+
+static int tb_tmu_test_port_write_stub(struct tb_port *port, const void *buffer,
+				       enum tb_cfg_space space, u32 offset,
+				       u32 length)
+{
+	struct tb_tmu_test_port *tp = tb_tmu_test_find_port(port);
+	u32 rel;
+
+	tb_tmu_test_ctx->port_writes++;
+	if (!tp || space != TB_CFG_PORT || offset < TB_TMU_TEST_CAP)
+		return -EINVAL;
+
+	rel = offset - TB_TMU_TEST_CAP;
+	if (rel + length > ARRAY_SIZE(tp->regs))
+		return -EINVAL;
+
+	if (tb_tmu_test_ctx->fail_port_write_err &&
+	    (!tb_tmu_test_ctx->fail_port_write_target ||
+	     tb_tmu_test_ctx->fail_port_write_target == port) &&
+	    rel == (u32)tb_tmu_test_ctx->fail_port_write_offset)
+		return tb_tmu_test_ctx->fail_port_write_err;
+
+	memcpy(&tp->regs[rel], buffer, length * sizeof(u32));
+	return 0;
+}
+
+static int tb_tmu_test_switch_find_cap_stub(struct tb_switch *sw,
+					    enum tb_switch_cap cap)
+{
+	return tb_tmu_test_ctx->find_sw_cap_ret;
+}
+
+static int tb_tmu_test_port_find_cap_stub(struct tb_port *port,
+					  enum tb_port_cap cap)
+{
+	return tb_tmu_test_ctx->find_port_cap_ret;
+}
+
+static void tb_tmu_test_sw_release(struct device *dev)
+{
+	/* Memory is owned by KUnit. */
+}
+
+static void tb_tmu_test_sw_put(void *data)
+{
+	struct tb_switch *sw = data;
+
+	put_device(&sw->dev);
+}
+
+static struct tb_switch *tb_tmu_test_alloc_switch(struct kunit *test,
+						  struct tb *tb, u64 route,
+						  struct tb_switch *parent,
+						  unsigned int usb4_ver)
+{
+	struct tb_switch *sw;
+	int i, ret;
+
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	device_initialize(&sw->dev);
+	sw->dev.release = tb_tmu_test_sw_release;
+	sw->dev.type = &tb_switch_type;
+	if (parent)
+		sw->dev.parent = &parent->dev;
+	ret = kunit_add_action_or_reset(test, tb_tmu_test_sw_put, sw);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	sw->tb = tb;
+	sw->config.enabled = 1;
+	sw->config.route_lo = lower_32_bits(route);
+	sw->config.route_hi = upper_32_bits(route);
+	sw->config.depth = tb_route_length(route);
+	sw->config.upstream_port_number = 1;
+	sw->config.max_port_number = 2;
+	sw->config.thunderbolt_version =
+		FIELD_PREP(USB4_VERSION_MAJOR_MASK, usb4_ver);
+	sw->tmu.cap = TB_TMU_TEST_CAP;
+	sw->ports = kunit_kcalloc(test, 3, sizeof(*sw->ports), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw->ports);
+
+	for (i = 0; i <= 2; i++) {
+		sw->ports[i].sw = sw;
+		sw->ports[i].port = i;
+		sw->ports[i].cap_tmu = TB_TMU_TEST_CAP;
+	}
+
+	return sw;
+}
+
+static void tb_tmu_test_setup_pair(struct kunit *test, const char *name,
+				   unsigned int usb4_ver,
+				   unsigned long nhi_quirks,
+				   struct tb_switch **host_out,
+				   struct tb_switch **dev_out)
+{
+	struct device *dev = kunit_device_register(test, name);
+	struct tb_nhi *nhi;
+	struct tb *tb;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	nhi->dev = dev;
+	nhi->quirks = nhi_quirks;
+	tb->nhi = nhi;
+
+	*host_out = tb_tmu_test_alloc_switch(test, tb, 0, NULL, usb4_ver);
+	tb->root_switch = *host_out;
+	*dev_out = tb_tmu_test_alloc_switch(test, tb, 1, *host_out, usb4_ver);
+}
+
+static void tb_tmu_test_enable_preserves_error_on_td_clear(struct kunit *test)
+{
+	struct tb_switch *host, *dev_sw;
+	struct tb_tmu_test_state st = {};
+
+	tb_tmu_test_setup_pair(test, "tb_tmu_td_clear", 1, 0, &host, &dev_sw);
+	st.sws[0].sw = host;
+	st.sws[1].sw = dev_sw;
+	st.ports[0].port = tb_upstream_port(dev_sw);
+	st.ports[1].port = tb_switch_downstream_port(dev_sw);
+	st.fail_sw_write_target = dev_sw;
+	st.fail_sw_write_offset = TMU_RTR_CS_3;
+	st.fail_sw_write_err = -EIO;
+	tb_tmu_test_ctx = &st;
+
+	kunit_activate_static_stub(test, tb_tmu_sw_read,
+				   tb_tmu_test_sw_read_stub);
+	kunit_activate_static_stub(test, tb_tmu_sw_write,
+				   tb_tmu_test_sw_write_stub);
+	kunit_activate_static_stub(test, tb_tmu_port_read,
+				   tb_tmu_test_port_read_stub);
+	kunit_activate_static_stub(test, tb_tmu_port_write,
+				   tb_tmu_test_port_write_stub);
+
+	dev_sw->tmu.mode = TB_SWITCH_TMU_MODE_OFF;
+	dev_sw->tmu.mode_request = TB_SWITCH_TMU_MODE_HIFI_BI;
+
+	/* Enable failure must be preserved even though TD clear succeeds. */
+	KUNIT_EXPECT_EQ(test, tb_switch_tmu_enable(dev_sw), -EIO);
+	KUNIT_EXPECT_EQ(test, dev_sw->tmu.mode, TB_SWITCH_TMU_MODE_OFF);
+	KUNIT_EXPECT_FALSE(test, !!(st.sws[1].regs[TMU_RTR_CS_0] &
+				    TMU_RTR_CS_0_TD));
+
+	tb_tmu_test_ctx = NULL;
+}
+
+static void tb_tmu_test_post_time_cap_and_last_retry(struct kunit *test)
+{
+	struct tb_switch *host, *dev_sw;
+	struct tb_tmu_test_state st = {};
+
+	tb_tmu_test_setup_pair(test, "tb_tmu_td_clear", 1, 0, &host, &dev_sw);
+	st.sws[0].sw = host;
+	st.sws[1].sw = dev_sw;
+	tb_tmu_test_ctx = &st;
+
+	kunit_activate_static_stub(test, tb_tmu_sw_read,
+				   tb_tmu_test_sw_read_stub);
+	kunit_activate_static_stub(test, tb_tmu_sw_write,
+				   tb_tmu_test_sw_write_stub);
+
+	/* Missing sw->tmu.cap must fail cleanly without touching CS registers. */
+	dev_sw->tmu.cap = 0;
+	KUNIT_EXPECT_EQ(test, tb_switch_tmu_post_time(dev_sw), -EINVAL);
+	KUNIT_EXPECT_EQ(test, st.sw_writes, 0U);
+	KUNIT_EXPECT_EQ(test, st.sw_reads, 0U);
+
+	/* Clearing post_time on the 100th (final) retry must succeed. */
+	dev_sw->tmu.cap = TB_TMU_TEST_CAP;
+	st.post_time_clear_on_read = 100;
+	st.post_time_reads = 0;
+	KUNIT_EXPECT_EQ(test, tb_switch_tmu_post_time(dev_sw), 0);
+	KUNIT_EXPECT_EQ(test, st.post_time_reads, 100U);
+	KUNIT_EXPECT_FALSE(test, !!(st.sws[1].regs[TMU_RTR_CS_0] &
+				    TMU_RTR_CS_0_TD));
+
+	/* Remaining non-zero after all 100 retries must time out. */
+	st.post_time_clear_on_read = 0;
+	st.post_time_reads = 0;
+	KUNIT_EXPECT_EQ(test, tb_switch_tmu_post_time(dev_sw), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, st.post_time_reads, 100U);
+	KUNIT_EXPECT_FALSE(test, !!(st.sws[1].regs[TMU_RTR_CS_0] &
+				    TMU_RTR_CS_0_TD));
+
+	tb_tmu_test_ctx = NULL;
+}
+
+static void tb_tmu_test_init_and_port_cap_guards(struct kunit *test)
+{
+	struct tb_switch *host, *dev_sw;
+	struct tb_tmu_test_state st = {
+		.find_sw_cap_ret = -ENOENT,
+		.find_port_cap_ret = -ENOENT,
+	};
+	struct tb_port *up;
+
+	tb_tmu_test_setup_pair(test, "tb_tmu_init_cap", 2, 0, &host, &dev_sw);
+	dev_sw->tmu.cap = 0;
+	dev_sw->tmu.mode = TB_SWITCH_TMU_MODE_HIFI_BI;
+	dev_sw->tmu.has_ucap = true;
+	up = tb_upstream_port(dev_sw);
+	up->cap_tmu = 0;
+
+	st.sws[0].sw = host;
+	st.sws[1].sw = dev_sw;
+	st.ports[0].port = up;
+	tb_tmu_test_ctx = &st;
+
+	kunit_activate_static_stub(test, tb_tmu_switch_find_cap,
+				   tb_tmu_test_switch_find_cap_stub);
+	kunit_activate_static_stub(test, tb_tmu_port_find_cap,
+				   tb_tmu_test_port_find_cap_stub);
+	kunit_activate_static_stub(test, tb_tmu_sw_read,
+				   tb_tmu_test_sw_read_stub);
+	kunit_activate_static_stub(test, tb_tmu_port_read,
+				   tb_tmu_test_port_read_stub);
+	kunit_activate_static_stub(test, tb_tmu_port_write,
+				   tb_tmu_test_port_write_stub);
+
+	/* Missing TMU capability skips tmu_mode_init() with zero config reads. */
+	KUNIT_EXPECT_EQ(test, tb_switch_tmu_init(dev_sw), 0);
+	KUNIT_EXPECT_EQ(test, dev_sw->tmu.cap, 0);
+	KUNIT_EXPECT_EQ(test, dev_sw->tmu.mode, TB_SWITCH_TMU_MODE_OFF);
+	KUNIT_EXPECT_FALSE(test, dev_sw->tmu.has_ucap);
+	KUNIT_EXPECT_EQ(test, st.sw_reads, 0U);
+
+	/* Port TMU helpers must reject missing port->cap_tmu without I/O. */
+	KUNIT_EXPECT_FALSE(test, tb_port_tmu_is_unidirectional(up));
+	KUNIT_EXPECT_FALSE(test, tb_port_tmu_is_enhanced(up));
+	KUNIT_EXPECT_EQ(test, tb_port_tmu_write(up, TMU_ADP_CS_6,
+						TMU_ADP_CS_6_DTS, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_port_tmu_enhanced_enable(up, true), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			tb_port_set_tmu_mode_params(up, TB_SWITCH_TMU_MODE_MEDRES_ENHANCED_UNI),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_port_tmu_dirswitch_write(up, 255), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_port_tmu_rate_write(up, 16), -EINVAL);
+	KUNIT_EXPECT_EQ(test, st.port_reads, 0U);
+	KUNIT_EXPECT_EQ(test, st.port_writes, 0U);
+
+	tb_tmu_test_ctx = NULL;
+}
+
+static void tb_tmu_test_enable_early_error_cleanup(struct kunit *test)
+{
+	struct tb_switch *host, *dev_sw;
+	struct tb_tmu_test_state st = {};
+	struct tb_port *up, *down;
+
+	/*
+	 * Unidirectional enable: parent rate write succeeds, then
+	 * tb_switch_set_tmu_mode_params() fails on dev_sw TMU_RTR_CS_15.
+	 * Cleanup must route through out: and reset parent rate to 0.
+	 */
+	tb_tmu_test_setup_pair(test, "tb_tmu_td_clear", 1, 0, &host, &dev_sw);
+	up = tb_upstream_port(dev_sw);
+	down = tb_switch_downstream_port(dev_sw);
+	st.sws[0].sw = host;
+	st.sws[1].sw = dev_sw;
+	st.ports[0].port = up;
+	st.ports[1].port = down;
+	st.fail_sw_write_target = dev_sw;
+	st.fail_sw_write_offset = TMU_RTR_CS_15;
+	st.fail_sw_write_err = -EIO;
+	tb_tmu_test_ctx = &st;
+
+	kunit_activate_static_stub(test, tb_tmu_sw_read,
+				   tb_tmu_test_sw_read_stub);
+	kunit_activate_static_stub(test, tb_tmu_sw_write,
+				   tb_tmu_test_sw_write_stub);
+	kunit_activate_static_stub(test, tb_tmu_port_read,
+				   tb_tmu_test_port_read_stub);
+	kunit_activate_static_stub(test, tb_tmu_port_write,
+				   tb_tmu_test_port_write_stub);
+
+	dev_sw->tmu.has_ucap = true;
+	dev_sw->tmu.mode = TB_SWITCH_TMU_MODE_OFF;
+	dev_sw->tmu.mode_request = TB_SWITCH_TMU_MODE_LOWRES;
+
+	KUNIT_EXPECT_EQ(test, tb_switch_tmu_enable(dev_sw), -EIO);
+	/* Parent TMU_RTR_CS_3 rate was programmed then reset to 0 by out:. */
+	KUNIT_EXPECT_EQ(test, st.sws[0].regs[TMU_RTR_CS_3] >>
+			TMU_RTR_CS_3_TS_PACKET_INTERVAL_SHIFT, 0U);
+	KUNIT_EXPECT_EQ(test, dev_sw->tmu.mode, TB_SWITCH_TMU_MODE_OFF);
+
+	/*
+	 * Bidirectional enable on host-managed TMU: time_sync_disable writes
+	 * succeed on up/down, then unidirectional_disable(up) fails on CS_3.
+	 * Cleanup must route through out: and zero dev_sw TMU_RTR_CS_3 rate.
+	 */
+	tb_tmu_test_setup_pair(test, "tb_tmu_bi_err", 1, QUIRK_HOST_TMU, &host,
+			       &dev_sw);
+	up = tb_upstream_port(dev_sw);
+	down = tb_switch_downstream_port(dev_sw);
+	memset(&st, 0, sizeof(st));
+	st.sws[0].sw = host;
+	st.sws[1].sw = dev_sw;
+	st.sws[1].regs[TMU_RTR_CS_3] =
+		16U << TMU_RTR_CS_3_TS_PACKET_INTERVAL_SHIFT;
+	st.ports[0].port = up;
+	st.ports[1].port = down;
+	st.fail_port_write_target = up;
+	st.fail_port_write_offset = TMU_ADP_CS_3;
+	st.fail_port_write_err = -EIO;
+	dev_sw->tmu.has_ucap = true;
+	dev_sw->tmu.mode = TB_SWITCH_TMU_MODE_OFF;
+	dev_sw->tmu.mode_request = TB_SWITCH_TMU_MODE_HIFI_BI;
+
+	KUNIT_EXPECT_EQ(test, tb_switch_tmu_enable(dev_sw), -EIO);
+	KUNIT_EXPECT_EQ(test, st.sws[1].regs[TMU_RTR_CS_3] >>
+			TMU_RTR_CS_3_TS_PACKET_INTERVAL_SHIFT, 0U);
+
+	tb_tmu_test_ctx = NULL;
+}
+
+static struct kunit_case tb_tmu_test_cases[] = {
+	KUNIT_CASE(tb_tmu_test_enable_preserves_error_on_td_clear),
+	KUNIT_CASE(tb_tmu_test_post_time_cap_and_last_retry),
+	KUNIT_CASE(tb_tmu_test_init_and_port_cap_guards),
+	KUNIT_CASE(tb_tmu_test_enable_early_error_cleanup),
+	{ }
+};
+
+static struct kunit_suite tb_tmu_test_suite = {
+	.name = "thunderbolt_tmu",
+	.test_cases = tb_tmu_test_cases,
+};
+
+kunit_test_suite(tb_tmu_test_suite);
+#endif

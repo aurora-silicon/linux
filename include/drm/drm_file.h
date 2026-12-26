@@ -320,7 +320,11 @@ struct drm_file {
 	/** @syncobj_xa: Mapping of sync object handles to object pointers. */
 	struct xarray syncobj_xa;
 
-	/* Driver-provided recent-feeder hint, protected by table_lock. */
+	/*
+	 * Driver-provided recent-feeder hint. Written under table_lock, which
+	 * also keeps the pair consistent for readers. A lockless READ_ONCE() of
+	 * either field may only be used to tell that no hint is active.
+	 */
 	unsigned int syncobj_wait_util_min;
 	unsigned long syncobj_wait_hint_until;
 

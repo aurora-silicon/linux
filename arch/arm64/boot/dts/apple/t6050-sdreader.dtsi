@@ -34,6 +34,9 @@
 		reg = <0x800 0 0 0 0>;
 		bus-range = <T6050_SDREADER_BUS T6050_SDREADER_BUS>;
 		apple,link-trained-by-bootloader;
+		/* GL9755 needs no warm-firmware power-off hold and uses PCIe CEM Tpvperl */
+		apple,pwren-off-ms = <0>;
+		apple,pwren-on-ms = <100>;
 		/* PERST#: ADT pci-bridge1 function-perst, GPIO 81 */
 		reset-gpios = <&pinctrl_ap 81 GPIO_ACTIVE_LOW>;
 

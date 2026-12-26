@@ -3,10 +3,16 @@
 """Execute the native host's real noirq lifecycle, including a refused sleep."""
 
 from pathlib import Path
-import re, subprocess, tempfile
+import re, subprocess, sys, tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 
 root = Path(__file__).resolve().parents[2]
 s = (root / "drivers/pci/controller/pcie-apple-radio.c").read_text()
+# The config-space gate sits with its user, the core.
+s += pcie_source()
 names = (
     "apple_radio_config_allowed",
     "apple_radio_bme_hold",
@@ -16,13 +22,13 @@ names = (
     "apple_radio_seal",
     "apple_radio_abort",
     "apple_radio_finish",
-    "apple_radio_suspend_noirq",
-    "apple_radio_resume_noirq",
+    "apple_pcie_radio_suspend_noirq",
+    "apple_pcie_radio_resume_noirq",
 )
 functions = []
 for n in names:
     m = re.search(
-        r"^static (?:int|void|bool) " + n + r"\([^;]+?\{.*?\n\}", s, re.M | re.S
+        r"^(?:static )?(?:int|void|bool) " + n + r"\([^;]+?\{.*?\n\}", s, re.M | re.S
     )
     assert m, n
     functions.append(m.group())

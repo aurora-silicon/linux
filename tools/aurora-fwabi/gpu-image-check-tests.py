@@ -69,7 +69,7 @@ def main():
     a = ap.parse_args()
     work = Path(a.work or tempfile.mkdtemp(prefix='gpu-image-check-'))
     work.mkdir(parents=True, exist_ok=True)
-    facts = json.loads((chk.ASAHI / 'gpu-fw-images.json').read_text())
+    facts = json.loads(chk.FACTS.read_text())
     if a.mutation in FACT_MUTATIONS:
         FACT_MUTATIONS[a.mutation](facts)
     path = work / 'gpu-fw-images.json'

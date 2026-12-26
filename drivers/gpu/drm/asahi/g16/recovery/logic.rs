@@ -183,6 +183,7 @@ pub(crate) struct RetiredStamps {
 }
 
 impl RetiredStamps {
+    #[cfg(test)]
     pub(crate) const fn new() -> Self {
         Self {
             stamps: [[0; RETIRED_STAMPS_CAP]; RETIRED_STAGES],

@@ -1382,3 +1382,6 @@ t6050-j873s /arm-io/pmgr/power-devices/DISPEXT0-M3-V | Virtual PMGR vote with no
 t6050-j873s /arm-io/pmgr/power-devices/DISPEXT1-M3-V | Virtual PMGR vote with no power-state register in the ADT table; not a separate power controller.
 t6050-j873s /arm-io/pmgr/power-devices/DISPEXT2-M3-V | Virtual PMGR vote with no power-state register in the ADT table; not a separate power controller.
 t6050-j873s /arm-io/pmgr/power-devices/DISPEXT3-M3-V | Virtual PMGR vote with no power-state register in the ADT table; not a separate power controller.
+t6050-j873s /arm-io/disp0 | Internal display engine; it drives nothing on this Mac, so the board removes its node.
+t6050-j873s /arm-io/dcp | Internal display engine; it drives nothing on this Mac, so the board removes its node.
+t6050-j873s /arm-io/dcp/iop-dcp-nub | Internal display engine; it drives nothing on this Mac, so the board removes its node.

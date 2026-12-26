@@ -95,6 +95,7 @@ class Cmdline(unittest.TestCase):
 M3_GPU_PERSISTENT=1
 chain=limine
 work="{work}"
+INSTALL_ARCHIVES=("$work/matched.pkg.tar.zst")
 pacman() {{
   grep -F 'root=UUID=root rd.luks.name=crypt=root rw asahi.t8122_start=0 aurora.t8122_start=0 mesa_m3=off' "$M3_LIMINE_DEFAULTS"
   return 23

@@ -18,7 +18,7 @@ pub(super) struct Ring {
 
 impl Ring {
     pub(super) fn new(size: usize, block: usize) -> Result<Self> {
-        if size < QEH_SIZE || !block.is_power_of_two() || size % block != 0 {
+        if block < QEH_SIZE || !block.is_power_of_two() || size % block != 0 || size / block < 2 {
             return Err(EIO);
         }
         Ok(Self { size, block })
@@ -52,7 +52,9 @@ impl Ring {
         if aligned > self.size {
             return Err(EIO);
         }
-        Ok(aligned % self.size)
+        let next = aligned % self.size;
+        self.check_ptr(next)?;
+        Ok(next)
     }
 
     /// Finds the entry at read pointer `ptr`, reading entry headers with
@@ -69,6 +71,9 @@ impl Ring {
         let mut header = read(ptr)?;
         Self::check_magic(&header)?;
         if header.size as usize > self.size - ptr - QEH_SIZE {
+            if ptr == 0 {
+                return Err(EIO);
+            }
             ptr = 0;
             header = read(ptr)?;
             Self::check_magic(&header)?;
@@ -152,8 +157,30 @@ mod tests {
         assert!(Ring::new(255, 64).is_err());
         // no room for an entry header
         assert!(Ring::new(QEH_SIZE - 1, 1).is_err());
+        // block smaller than header or single-block ring cannot hold usable entries
+        for block in [1, 2, 4, 8] {
+            assert!(Ring::new(64, block).is_err());
+        }
+        assert!(Ring::new(QEH_SIZE, QEH_SIZE).is_err());
+        assert!(Ring::new(64, 64).is_err());
+        assert!(Ring::new(2 * QEH_SIZE, QEH_SIZE).is_ok());
         let ring = Ring::new(usize::MAX - 63, 64)?;
         assert!(ring.end(0, usize::MAX - QEH_SIZE).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_header_at_zero_is_rejected_without_second_read() -> Result {
+        let ring = Ring::new(256, 64)?;
+        let mut reads = 0;
+        let result = ring.read_entry(0, |_| {
+            reads += 1;
+            // First read exceeds ring capacity; a second read would observe a
+            // firmware TOCTOU mutation if ptr == 0 wrapped back to 0.
+            Ok(header(if reads == 1 { 241 } else { 16 }))
+        });
+        assert!(result.is_err());
+        assert_eq!(reads, 1);
         Ok(())
     }
 

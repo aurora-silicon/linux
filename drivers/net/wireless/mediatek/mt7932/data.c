@@ -265,6 +265,11 @@ void mt_data_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame)
 		m->netdev->stats.rx_dropped++;
 		goto unlock;
 	}
+	if (verdict == MT7932_RX_AMSDU_REFUSED) {
+		m->rx_amsdu_refused++;
+		m->netdev->stats.rx_dropped++;
+		goto unlock;
+	}
 	if (verdict == MT7932_RX_UNPROTECTED) {
 		m->rx_unprotected++;
 		m->netdev->stats.rx_dropped++;

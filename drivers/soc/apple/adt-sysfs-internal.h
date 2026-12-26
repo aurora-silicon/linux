@@ -16,9 +16,11 @@
 /* Property values are padded to this; bit 31 of the size word is a flag. */
 #define APPLE_ADT_ALIGN		4U
 #define APPLE_ADT_PROP_SIZE_MASK	GENMASK(30, 0)
+#define APPLE_ADT_SYNTHETIC_PROP	"aurora,synthetic"
 
 bool apple_adt_size_valid(u64 size);
 bool apple_adt_header_valid(const void *buf, size_t size);
+int apple_adt_is_synthetic(const void *buf, size_t size);
 int apple_adt_clear_rng_seed(void *buf, size_t size);
 
 #endif

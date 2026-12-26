@@ -73,3 +73,4 @@ obj-$(CONFIG_THERMAL_CORE_TESTING)	+= testing/
 
 obj-$(CONFIG_APPLE_PMP_THERMAL) += apple-pmp-thermal.o
 obj-$(CONFIG_APPLE_PMP_POLICY_KUNIT_TEST) += apple-pmp-policy-test.o
+obj-$(CONFIG_APPLE_PMP_THERMAL_KUNIT_TEST) += apple-pmp-thermal-test.o

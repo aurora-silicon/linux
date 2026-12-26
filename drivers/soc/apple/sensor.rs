@@ -323,21 +323,55 @@ pub(crate) fn setup_patch_enable() -> Result<()> {
     command(&CMD_SETUP_PATCH_ENABLE)
 }
 
-fn send_framed(frame_type: u8, payload: &[u8]) -> Result<()> {
+fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, uniquely borrowed byte for this write.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+}
+
+/// Fixed-size stack buffer whose bytes are volatile-zeroed on drop, however
+/// the transfer using it ends.
+#[repr(transparent)]
+struct WipeBuf<const N: usize>([u8; N]);
+
+impl<const N: usize> WipeBuf<N> {
+    fn zeroed() -> Self {
+        Self([0u8; N])
+    }
+
+    fn filled(byte: u8) -> Self {
+        Self([byte; N])
+    }
+}
+
+impl<const N: usize> Drop for WipeBuf<N> {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.0);
+    }
+}
+
+fn send_framed_with(
+    frame_type: u8,
+    payload: &[u8],
+    tx: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<()> {
     let total = FRAME_HEADER + payload.len();
     if payload.len() > MAX_FRAME_PAYLOAD || total > u16::MAX as usize {
         return Err(EINVAL);
     }
 
-    let mut frame = [0u8; FRAME_HEADER + MAX_FRAME_PAYLOAD];
-    frame[0] = 0x80;
-    frame[1] = frame_type;
-    frame[FRAME_LEN_AT..FRAME_LEN_AT + 2].copy_from_slice(&(total as u16).to_le_bytes());
-    frame[FRAME_HEADER..total].copy_from_slice(payload);
+    let mut frame = WipeBuf::<{ FRAME_HEADER + MAX_FRAME_PAYLOAD }>::zeroed();
+    frame.0[0] = 0x80;
+    frame.0[1] = frame_type;
+    frame.0[FRAME_LEN_AT..FRAME_LEN_AT + 2].copy_from_slice(&(total as u16).to_le_bytes());
+    frame.0[FRAME_HEADER..total].copy_from_slice(payload);
 
-    // SAFETY: `frame` is at least `total` bytes and lives across the call; the
-    // shim only reads from it and there is no receive buffer.
-    check(unsafe { sep_sensor_xfer_tx(frame.as_ptr().cast(), total) })
+    tx(&frame.0[..total])
+}
+
+fn send_framed(frame_type: u8, payload: &[u8]) -> Result<()> {
+    send_framed_with(frame_type, payload, |bytes| SensorFrameIo.xfer_tx(bytes))
 }
 
 const ENCRYPTED_OVERHEAD: usize = FRAME_HEADER + CRC_LEN;
@@ -432,10 +466,7 @@ impl Params {
 
 impl Drop for Params {
     fn drop(&mut self) {
-        for b in self.0.iter_mut() {
-            // SAFETY: a valid, uniquely borrowed byte.
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
+        wipe_bytes(&mut self.0);
     }
 }
 
@@ -445,10 +476,7 @@ pub(crate) enum ParamsError {
     Transfer(Error),
 }
 
-pub(crate) fn send_encrypted_parameters(
-    params: &Params,
-    geom: &Geometry,
-) -> core::result::Result<(), ParamsError> {
+fn validate_params(params: &Params, geom: &Geometry) -> core::result::Result<(), ParamsError> {
     if params.0.is_empty() {
         return Err(ParamsError::Empty);
     }
@@ -456,26 +484,38 @@ pub(crate) fn send_encrypted_parameters(
     if params.0.len() > capacity {
         return Err(ParamsError::TooLong(params.0.len(), capacity));
     }
+    Ok(())
+}
+
+fn send_encrypted_parameters_with(
+    params: &Params,
+    geom: &Geometry,
+    tx: impl FnOnce(&[u8]) -> Result<()>,
+) -> core::result::Result<(), ParamsError> {
+    validate_params(params, geom)?;
 
     let declared = geom.declared;
     let transfer = geom.transfer;
-    let mut frame = [0u8; ENCRYPTED_TRANSFER_MAX];
+    let mut frame = WipeBuf::<ENCRYPTED_TRANSFER_MAX>::zeroed();
 
-    frame[0] = 0x80;
-    frame[1] = TYPE_ENCRYPTED;
+    frame.0[0] = 0x80;
+    frame.0[1] = TYPE_ENCRYPTED;
     // Declared size, not the transferred count; the tail past it is zero padding.
-    frame[FRAME_LEN_AT..FRAME_LEN_AT + 2].copy_from_slice(&(declared as u16).to_le_bytes());
-    frame[FRAME_HEADER..FRAME_HEADER + params.0.len()].copy_from_slice(&params.0);
+    frame.0[FRAME_LEN_AT..FRAME_LEN_AT + 2].copy_from_slice(&(declared as u16).to_le_bytes());
+    frame.0[FRAME_HEADER..FRAME_HEADER + params.0.len()].copy_from_slice(&params.0);
 
     let crc_at = declared - CRC_LEN;
-    let crc = crc16_ansi(&frame[..crc_at]);
-    frame[crc_at..declared].copy_from_slice(&crc.to_le_bytes());
+    let crc = crc16_ansi(&frame.0[..crc_at]);
+    frame.0[crc_at..declared].copy_from_slice(&crc.to_le_bytes());
 
-    // SAFETY: `frame` is `ENCRYPTED_TRANSFER_MAX` bytes, `transfer` is no
-    // larger (asserted for every `Geometry`), and it lives across the call; the
-    // shim only reads from it and there is no receive buffer.
-    check(unsafe { sep_sensor_xfer_tx(frame.as_ptr().cast(), transfer) })
-        .map_err(ParamsError::Transfer)
+    tx(&frame.0[..transfer]).map_err(ParamsError::Transfer)
+}
+
+pub(crate) fn send_encrypted_parameters(
+    params: &Params,
+    geom: &Geometry,
+) -> core::result::Result<(), ParamsError> {
+    send_encrypted_parameters_with(params, geom, |bytes| SensorFrameIo.xfer_tx(bytes))
 }
 
 pub(crate) const MODULE_REPLY_LENS: [usize; 2] = [0x4b, 0x4f];
@@ -491,21 +531,37 @@ static_assert!(MODULE_REPLY_AT == SENSOR_SERIAL_AT);
 static_assert!(MODULE_REPLY_ADJUST == MODULE_REPLY_AT + CRC_LEN);
 static_assert!(MODULE_REPLY_LENS[0] > MODULE_REPLY_ADJUST);
 
+fn send_module_challenge_with(
+    challenge: &Params,
+    io: &mut impl FrameIo,
+) -> core::result::Result<(), ParamsError> {
+    validate_params(challenge, &Geometry::MODULE_CHALLENGE)?;
+    drain_stale_frames_with(io).map_err(ParamsError::Transfer)?;
+    send_encrypted_parameters_with(challenge, &Geometry::MODULE_CHALLENGE, |bytes| {
+        io.xfer_tx(bytes)
+    })
+}
+
 pub(crate) fn send_module_challenge(challenge: &Params) -> core::result::Result<(), ParamsError> {
-    send_encrypted_parameters(challenge, &Geometry::MODULE_CHALLENGE)
+    send_module_challenge_with(challenge, &mut SensorFrameIo)
+}
+
+fn read_module_reply_ready_with(count: usize, io: &mut impl FrameIo) -> Result<KVec<u8>> {
+    if !MODULE_REPLY_LENS.contains(&count) {
+        return Err(EINVAL);
+    }
+
+    // Relayed unparsed to the enclave, op 0x32.
+    let len = count - MODULE_REPLY_ADJUST;
+    let mut out = KVec::with_capacity(len, GFP_KERNEL)?;
+    out.resize(len, 0, GFP_KERNEL)?;
+    read_frame_ready_with(count, MODULE_REPLY_AT, &mut out, io)?;
+    Ok(out)
 }
 
 pub(crate) fn read_module_reply() -> Result<KVec<u8>> {
     let count = poll_until_ready_any(&MODULE_REPLY_LENS)?;
-
-    let mut buf = [0xffu8; MAX_REPLY];
-    read_reply_ready(count, &mut buf)?;
-
-    // Relayed unparsed to the enclave, op 0x32.
-    let len = count - MODULE_REPLY_ADJUST;
-    let mut out = KVec::new();
-    out.extend_from_slice(&buf[MODULE_REPLY_AT..MODULE_REPLY_AT + len], GFP_KERNEL)?;
-    Ok(out)
+    read_module_reply_ready_with(count, &mut SensorFrameIo)
 }
 
 fn poll_until_ready_any(accepted: &[usize]) -> Result<usize> {
@@ -590,24 +646,46 @@ const FRAME_READS: usize = 3;
 const DRAIN_FRAMES: usize = 2;
 
 /// A reply buffer, wiped however the read that fills it ends.
-struct FrameBuf([u8; MAX_REPLY]);
+type FrameBuf = WipeBuf<MAX_REPLY>;
 
-impl FrameBuf {
-    fn new() -> Self {
-        FrameBuf([0xff; MAX_REPLY])
-    }
+trait FrameIo {
+    fn available(&mut self) -> Result<Option<u32>>;
+    fn read_reply(&mut self, total: usize, buf: &mut [u8; MAX_REPLY]) -> Result<()>;
+    fn xfer_tx(&mut self, bytes: &[u8]) -> Result<()>;
+    fn record_reread(&mut self);
+    fn record_drained(&mut self);
 }
 
-impl Drop for FrameBuf {
-    fn drop(&mut self) {
-        for b in self.0.iter_mut() {
-            // SAFETY: a valid, uniquely borrowed byte.
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
+struct SensorFrameIo;
+
+impl FrameIo for SensorFrameIo {
+    fn available(&mut self) -> Result<Option<u32>> {
+        Ok(status()?.available())
+    }
+
+    fn read_reply(&mut self, total: usize, buf: &mut [u8; MAX_REPLY]) -> Result<()> {
+        read_reply_ready(total, buf)
+    }
+
+    fn xfer_tx(&mut self, bytes: &[u8]) -> Result<()> {
+        // SAFETY: `bytes` is a live slice for the duration of the call; the
+        // shim only reads from it and there is no receive buffer.
+        check(unsafe { sep_sensor_xfer_tx(bytes.as_ptr().cast(), bytes.len()) })
+    }
+
+    fn record_reread(&mut self) {
+        REREADS.fetch_add(1, Relaxed);
+    }
+
+    fn record_drained(&mut self) {
+        DRAINED.fetch_add(1, Relaxed);
     }
 }
 
 fn frame_crc_valid(frame: &[u8]) -> bool {
+    if frame.len() <= CRC_LEN {
+        return false;
+    }
     let split = frame.len() - CRC_LEN;
     u16::from_le_bytes([frame[split], frame[split + 1]]) == crc16_ansi(&frame[..split])
 }
@@ -616,23 +694,27 @@ fn frame_crc_valid(frame: &[u8]) -> bool {
 /// reply to that command is not mistaken for, or queued behind, a stale one.
 /// Fails if the sensor still offers a frame once the budget is spent: a
 /// read is no proof the sensor took the frame.
-fn drain_stale_frames() -> Result<()> {
+fn drain_stale_frames_with(io: &mut impl FrameIo) -> Result<()> {
     for _ in 0..DRAIN_FRAMES {
-        let Some(count) = status()?.available().filter(|n| *n != 0) else {
+        let Some(count) = io.available()?.filter(|n| *n != 0) else {
             return Ok(());
         };
         let count = count as usize;
         if count > MAX_REPLY {
             return Err(EIO);
         }
-        let mut buf = FrameBuf::new();
-        read_reply_ready(count, &mut buf.0)?;
-        DRAINED.fetch_add(1, Relaxed);
+        let mut buf = FrameBuf::filled(0xff);
+        io.read_reply(count, &mut buf.0)?;
+        io.record_drained();
     }
-    match status()?.available() {
+    match io.available()? {
         None | Some(0) => Ok(()),
         Some(_) => Err(EBUSY),
     }
+}
+
+fn drain_stale_frames() -> Result<()> {
+    drain_stale_frames_with(&mut SensorFrameIo)
 }
 
 /// Sends `cmd` and reads its `total`-byte reply, checking the reply's CRC.
@@ -642,30 +724,58 @@ fn command_frame(cmd: &[u8; CMD_LEN], total: usize, at: usize, out: &mut [u8]) -
     read_frame(total, at, out)
 }
 
-/// Reads a `total`-byte reply once the sensor offers it and checks its CRC.
-/// A read the sensor did not take leaves the frame on offer at the same
-/// length: only then is it read again.
-fn read_frame(total: usize, at: usize, out: &mut [u8]) -> Result<()> {
-    if !(CRC_LEN..=MAX_REPLY).contains(&total) || at + out.len() > total - CRC_LEN {
+/// Reads an already-offered `total`-byte reply into a wiping buffer and checks
+/// its CRC. A read the sensor did not take leaves the frame on offer at the
+/// same length: only then is it read again.
+fn read_frame_ready_with(
+    total: usize,
+    at: usize,
+    out: &mut [u8],
+    io: &mut impl FrameIo,
+) -> Result<()> {
+    if total <= CRC_LEN || total > MAX_REPLY {
         return Err(EINVAL);
     }
-    poll_until_ready(total)?;
+    let Some(end) = at.checked_add(out.len()) else {
+        return Err(EINVAL);
+    };
+    if end > total - CRC_LEN {
+        return Err(EINVAL);
+    }
 
-    let mut buf = FrameBuf::new();
+    let mut buf = FrameBuf::filled(0xff);
     for attempt in 0..FRAME_READS {
         if attempt > 0 {
-            if status()?.available() != Some(total as u32) {
+            if io.available()? != Some(total as u32) {
                 break;
             }
-            REREADS.fetch_add(1, Relaxed);
+            io.record_reread();
         }
-        read_reply_ready(total, &mut buf.0)?;
+        io.read_reply(total, &mut buf.0)?;
         if frame_crc_valid(&buf.0[..total]) {
-            out.copy_from_slice(&buf.0[at..at + out.len()]);
+            out.copy_from_slice(&buf.0[at..end]);
             return Ok(());
         }
     }
     Err(EIO)
+}
+
+fn read_frame_ready(total: usize, at: usize, out: &mut [u8]) -> Result<()> {
+    read_frame_ready_with(total, at, out, &mut SensorFrameIo)
+}
+
+/// Reads a `total`-byte reply once the sensor offers it and checks its CRC.
+fn read_frame(total: usize, at: usize, out: &mut [u8]) -> Result<()> {
+    if total <= CRC_LEN
+        || total > MAX_REPLY
+        || at
+            .checked_add(out.len())
+            .is_none_or(|end| end > total - CRC_LEN)
+    {
+        return Err(EINVAL);
+    }
+    poll_until_ready(total)?;
+    read_frame_ready(total, at, out)
 }
 
 const MAX_REPLY: usize = 0x4f;
@@ -834,10 +944,7 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        for b in self.0.iter_mut() {
-            // SAFETY: a valid, uniquely borrowed byte.
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
+        wipe_bytes(&mut self.0);
     }
 }
 
@@ -1002,5 +1109,379 @@ mod status_tests {
                 assert_eq!(Status::parse(&bytes).finger_off(), off);
             }
         }
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_sensor_framing)]
+mod framing_tests {
+    use super::*;
+
+    fn make_valid_frame(total: usize, seed: u8) -> [u8; MAX_REPLY] {
+        let mut buf = [0u8; MAX_REPLY];
+        let split = total - CRC_LEN;
+        for (i, b) in buf[..split].iter_mut().enumerate() {
+            *b = seed.wrapping_add(i as u8);
+        }
+        let crc = crc16_ansi(&buf[..split]);
+        buf[split..total].copy_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    struct MockFrameIo<'a> {
+        available_seq: &'a [Option<u32>],
+        available_idx: usize,
+        replies: &'a [[u8; MAX_REPLY]],
+        reply_idx: usize,
+        read_lens: [usize; 4],
+        read_calls: usize,
+        tx_calls: usize,
+        last_tx: [u8; ENCRYPTED_TRANSFER_MAX],
+        last_tx_len: usize,
+        drained_before_tx: u32,
+        rereads: u32,
+        drained: u32,
+    }
+
+    impl<'a> MockFrameIo<'a> {
+        fn new(available_seq: &'a [Option<u32>], replies: &'a [[u8; MAX_REPLY]]) -> Self {
+            Self {
+                available_seq,
+                available_idx: 0,
+                replies,
+                reply_idx: 0,
+                read_lens: [0; 4],
+                read_calls: 0,
+                tx_calls: 0,
+                last_tx: [0; ENCRYPTED_TRANSFER_MAX],
+                last_tx_len: 0,
+                drained_before_tx: 0,
+                rereads: 0,
+                drained: 0,
+            }
+        }
+    }
+
+    impl FrameIo for MockFrameIo<'_> {
+        fn available(&mut self) -> Result<Option<u32>> {
+            let val = self
+                .available_seq
+                .get(self.available_idx)
+                .copied()
+                .unwrap_or(None);
+            self.available_idx += 1;
+            Ok(val)
+        }
+
+        fn read_reply(&mut self, total: usize, buf: &mut [u8; MAX_REPLY]) -> Result<()> {
+            if self.read_calls < self.read_lens.len() {
+                self.read_lens[self.read_calls] = total;
+            }
+            self.read_calls += 1;
+            let src = &self.replies[self.reply_idx];
+            self.reply_idx += 1;
+            buf[..total].copy_from_slice(&src[..total]);
+            Ok(())
+        }
+
+        fn xfer_tx(&mut self, bytes: &[u8]) -> Result<()> {
+            self.drained_before_tx = self.drained;
+            self.tx_calls += 1;
+            self.last_tx_len = bytes.len();
+            self.last_tx[..bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn record_reread(&mut self) {
+            self.rereads += 1;
+        }
+
+        fn record_drained(&mut self) {
+            self.drained += 1;
+        }
+    }
+
+    #[test]
+    fn frame_crc_rejects_short_and_corrupt_frames() {
+        assert!(!frame_crc_valid(&[]));
+        assert!(!frame_crc_valid(&[0x00]));
+        assert!(!frame_crc_valid(&[0x00, 0x00]));
+        assert!(!frame_crc_valid(&[0xff, 0xff]));
+
+        for total in MODULE_REPLY_LENS {
+            let mut frame = make_valid_frame(total, 0x31);
+            assert!(frame_crc_valid(&frame[..total]));
+
+            frame[0] ^= 0x01;
+            assert!(!frame_crc_valid(&frame[..total]));
+            frame[0] ^= 0x01;
+
+            frame[MODULE_REPLY_AT] ^= 0x80;
+            assert!(!frame_crc_valid(&frame[..total]));
+            frame[MODULE_REPLY_AT] ^= 0x80;
+
+            frame[total - 1] ^= 0x01;
+            assert!(!frame_crc_valid(&frame[..total]));
+        }
+    }
+
+    #[test]
+    fn read_frame_ready_retries_aborts_and_bounds_checks() {
+        let valid = make_valid_frame(SESSION_REPLY_LEN, 0x10);
+        let mut corrupt = valid;
+        corrupt[SESSION_REPLY_AT] ^= 0xff;
+
+        // Corrupt attempt 0, sensor still offers the frame -> attempt 1 succeeds.
+        let avail = [Some(SESSION_REPLY_LEN as u32)];
+        let replies = [corrupt, valid];
+        let mut io = MockFrameIo::new(&avail, &replies);
+        let mut out = [0u8; SESSION_SHARE_LEN];
+        assert!(
+            read_frame_ready_with(SESSION_REPLY_LEN, SESSION_REPLY_AT, &mut out, &mut io).is_ok()
+        );
+        assert_eq!(
+            out,
+            valid[SESSION_REPLY_AT..SESSION_REPLY_AT + SESSION_SHARE_LEN]
+        );
+        assert_eq!(io.read_calls, 2);
+        assert_eq!(io.rereads, 1);
+
+        // Corrupt attempt 0, sensor consumed frame -> abort immediately without re-read.
+        let avail_gone = [None];
+        let replies_one = [corrupt];
+        let mut io = MockFrameIo::new(&avail_gone, &replies_one);
+        let mut out = [0xaa; SESSION_SHARE_LEN];
+        assert_eq!(
+            read_frame_ready_with(SESSION_REPLY_LEN, SESSION_REPLY_AT, &mut out, &mut io),
+            Err(EIO)
+        );
+        assert_eq!(io.read_calls, 1);
+        assert_eq!(io.rereads, 0);
+        assert!(out.iter().all(|b| *b == 0xaa));
+
+        // Corrupt on all FRAME_READS attempts -> EIO after FRAME_READS - 1 rereads.
+        let avail_all = [
+            Some(SESSION_REPLY_LEN as u32),
+            Some(SESSION_REPLY_LEN as u32),
+        ];
+        let replies_all = [corrupt, corrupt, corrupt];
+        let mut io = MockFrameIo::new(&avail_all, &replies_all);
+        let mut out = [0u8; SESSION_SHARE_LEN];
+        assert_eq!(
+            read_frame_ready_with(SESSION_REPLY_LEN, SESSION_REPLY_AT, &mut out, &mut io),
+            Err(EIO)
+        );
+        assert_eq!(io.read_calls, FRAME_READS);
+        assert_eq!(io.rereads as usize, FRAME_READS - 1);
+
+        // Bounds checks reject short/oversized frames before touching SPI.
+        let mut io = MockFrameIo::new(&[], &[]);
+        let mut tiny = [0u8; 1];
+        assert_eq!(
+            read_frame_ready_with(CRC_LEN, 0, &mut [], &mut io),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            read_frame_ready_with(MAX_REPLY + 1, 0, &mut tiny, &mut io),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            read_frame_ready_with(
+                SESSION_REPLY_LEN,
+                SESSION_REPLY_LEN - CRC_LEN,
+                &mut tiny,
+                &mut io
+            ),
+            Err(EINVAL)
+        );
+        assert_eq!(io.read_calls, 0);
+    }
+
+    #[test]
+    fn read_module_reply_validates_crc_retries_and_slices_both_lengths() {
+        for (idx, &count) in MODULE_REPLY_LENS.iter().enumerate() {
+            let expected_len = count - MODULE_REPLY_ADJUST;
+            let valid = make_valid_frame(count, 0x40 + idx as u8);
+            let mut corrupt = valid;
+            corrupt[count - 1] ^= 0x55;
+
+            let avail = [Some(count as u32)];
+            let replies = [corrupt, valid];
+            let mut io = MockFrameIo::new(&avail, &replies);
+            let reply = read_module_reply_ready_with(count, &mut io);
+            assert!(reply.is_ok());
+            if let Ok(reply) = reply {
+                assert_eq!(reply.len(), expected_len);
+                assert_eq!(
+                    &reply[..],
+                    &valid[MODULE_REPLY_AT..MODULE_REPLY_AT + expected_len]
+                );
+            }
+            assert_eq!(io.read_calls, 2);
+            assert_eq!(io.rereads, 1);
+
+            // Corrupt frame without re-offer must fail with EIO instead of returning bad bytes.
+            let avail_gone = [None];
+            let replies_one = [corrupt];
+            let mut io = MockFrameIo::new(&avail_gone, &replies_one);
+            assert_eq!(
+                read_module_reply_ready_with(count, &mut io).err(),
+                Some(EIO)
+            );
+            assert_eq!(io.read_calls, 1);
+            assert_eq!(io.rereads, 0);
+        }
+
+        // Unexpected length rejected before SPI I/O.
+        let mut io = MockFrameIo::new(&[], &[]);
+        assert_eq!(
+            read_module_reply_ready_with(SESSION_REPLY_LEN, &mut io).err(),
+            Some(EINVAL)
+        );
+        assert_eq!(io.read_calls, 0);
+    }
+
+    #[test]
+    fn send_module_challenge_drains_stale_frames_before_tx() {
+        let mut blob = KVec::new();
+        assert!(blob
+            .resize(
+                Geometry::MODULE_CHALLENGE.payload_capacity(),
+                0x5c,
+                GFP_KERNEL
+            )
+            .is_ok());
+        let challenge = Params::new(blob);
+
+        // Two stale frames (including a 0x4b frame colliding with MODULE_REPLY_LENS[0])
+        // are drained before sending the encrypted challenge frame.
+        let avail = [
+            Some(CHALLENGE_REPLY_LEN as u32),
+            Some(SESSION_REPLY_LEN as u32),
+            None,
+        ];
+        let stale = [
+            make_valid_frame(CHALLENGE_REPLY_LEN, 0x77),
+            make_valid_frame(SESSION_REPLY_LEN, 0x88),
+        ];
+        let mut io = MockFrameIo::new(&avail, &stale);
+        assert!(send_module_challenge_with(&challenge, &mut io).is_ok());
+        assert_eq!(io.drained, 2);
+        assert_eq!(io.drained_before_tx, 2);
+        assert_eq!(io.read_calls, 2);
+        assert_eq!(io.read_lens[0], CHALLENGE_REPLY_LEN);
+        assert_eq!(io.read_lens[1], SESSION_REPLY_LEN);
+        assert_eq!(io.tx_calls, 1);
+        assert_eq!(io.last_tx_len, Geometry::MODULE_CHALLENGE.transfer);
+        assert_eq!(io.last_tx[0], 0x80);
+        assert_eq!(io.last_tx[1], TYPE_ENCRYPTED);
+        assert!(frame_crc_valid(
+            &io.last_tx[..Geometry::MODULE_CHALLENGE.declared]
+        ));
+
+        // Stuck stale queue fails with EBUSY and never transmits.
+        let avail_stuck = [
+            Some(CHALLENGE_REPLY_LEN as u32),
+            Some(CHALLENGE_REPLY_LEN as u32),
+            Some(CHALLENGE_REPLY_LEN as u32),
+        ];
+        let mut io = MockFrameIo::new(&avail_stuck, &stale);
+        assert!(matches!(
+            send_module_challenge_with(&challenge, &mut io),
+            Err(ParamsError::Transfer(e)) if e == EBUSY
+        ));
+        assert_eq!(io.drained, 2);
+        assert_eq!(io.tx_calls, 0);
+
+        // Oversized stale frame fails with EIO and never transmits.
+        let avail_big = [Some((MAX_REPLY + 1) as u32)];
+        let mut io = MockFrameIo::new(&avail_big, &[]);
+        assert!(matches!(
+            send_module_challenge_with(&challenge, &mut io),
+            Err(ParamsError::Transfer(e)) if e == EIO
+        ));
+        assert_eq!(io.tx_calls, 0);
+
+        // Empty and oversized challenge payloads fail before draining SPI.
+        let empty = Params::new(KVec::new());
+        let mut io = MockFrameIo::new(&avail_stuck, &stale);
+        assert!(matches!(
+            send_module_challenge_with(&empty, &mut io),
+            Err(ParamsError::Empty)
+        ));
+        assert_eq!(io.read_calls, 0);
+        assert_eq!(io.tx_calls, 0);
+
+        let mut too_long_blob = KVec::new();
+        assert!(too_long_blob
+            .resize(
+                Geometry::MODULE_CHALLENGE.payload_capacity() + 1,
+                0x11,
+                GFP_KERNEL
+            )
+            .is_ok());
+        let too_long = Params::new(too_long_blob);
+        assert!(matches!(
+            send_module_challenge_with(&too_long, &mut io),
+            Err(ParamsError::TooLong(65, 64))
+        ));
+        assert_eq!(io.read_calls, 0);
+        assert_eq!(io.tx_calls, 0);
+    }
+
+    #[test]
+    fn wipe_buf_and_framed_tx_wipe_stack_buffers_on_drop() {
+        let mut framed = core::mem::ManuallyDrop::new(WipeBuf::<
+            { FRAME_HEADER + MAX_FRAME_PAYLOAD },
+        >::filled(0xa5));
+        // SAFETY: `framed` is initialized and never dropped again.
+        unsafe { core::ptr::drop_in_place(&mut *framed) };
+        let ptr = (&raw const framed).cast::<u8>();
+        for i in 0..(FRAME_HEADER + MAX_FRAME_PAYLOAD) {
+            // SAFETY: `framed` remains live stack storage for its full size.
+            assert_eq!(unsafe { core::ptr::read_volatile(ptr.add(i)) }, 0);
+        }
+
+        let mut enc = core::mem::ManuallyDrop::new(WipeBuf::<ENCRYPTED_TRANSFER_MAX>::filled(0x5a));
+        // SAFETY: `enc` is initialized and never dropped again.
+        unsafe { core::ptr::drop_in_place(&mut *enc) };
+        let ptr = (&raw const enc).cast::<u8>();
+        for i in 0..ENCRYPTED_TRANSFER_MAX {
+            // SAFETY: `enc` remains live stack storage for its full size.
+            assert_eq!(unsafe { core::ptr::read_volatile(ptr.add(i)) }, 0);
+        }
+
+        let mut rx = core::mem::ManuallyDrop::new(FrameBuf::filled(0xff));
+        // SAFETY: `rx` is initialized and never dropped again.
+        unsafe { core::ptr::drop_in_place(&mut *rx) };
+        let ptr = (&raw const rx).cast::<u8>();
+        for i in 0..MAX_REPLY {
+            // SAFETY: `rx` remains live stack storage for its full size.
+            assert_eq!(unsafe { core::ptr::read_volatile(ptr.add(i)) }, 0);
+        }
+
+        let share = [0x3cu8; SESSION_SHARE_LEN];
+        let mut captured_len = 0usize;
+        let mut captured_hdr = [0u8; FRAME_HEADER];
+        assert!(send_framed_with(TYPE_SESSION, &share, |bytes| {
+            captured_len = bytes.len();
+            captured_hdr.copy_from_slice(&bytes[..FRAME_HEADER]);
+            Ok(())
+        })
+        .is_ok());
+        assert_eq!(captured_len, FRAME_HEADER + SESSION_SHARE_LEN);
+        assert_eq!(captured_hdr[0], 0x80);
+        assert_eq!(captured_hdr[1], TYPE_SESSION);
+        assert_eq!(
+            u16::from_le_bytes([captured_hdr[FRAME_LEN_AT], captured_hdr[FRAME_LEN_AT + 1]])
+                as usize,
+            FRAME_HEADER + SESSION_SHARE_LEN
+        );
+
+        let too_big = [0u8; MAX_FRAME_PAYLOAD + 1];
+        assert_eq!(
+            send_framed_with(TYPE_SEQUENCE, &too_big, |_| Ok(())),
+            Err(EINVAL)
+        );
     }
 }

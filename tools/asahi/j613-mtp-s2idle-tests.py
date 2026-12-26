@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Actual system PM callbacks, synthetic register/PM boundaries; no device access."""
 from pathlib import Path
-import subprocess,tempfile
+import subprocess,sys,tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
 R=Path(__file__).resolve().parents[2]
 def fn(s,n):
  normalized=s.replace('static int __maybe_unused ', 'static int ').replace('static __maybe_unused int ', 'static int ');a=normalized.index('static int '+n+'(');b=normalized.index('\n}',a)+2;return normalized[a:b]
-s=(R/'drivers/iommu/apple-dart.c').read_text();h=(R/'drivers/soc/apple/rtkit-helper.c').read_text()
+s=dart_source();h=(R/'drivers/soc/apple/rtkit-helper.c').read_text()
 assert 'if (dart->live_mtp)\n\t\treturn -EBUSY;' in s
 pre=r'''
 #include <assert.h>
@@ -26,7 +30,7 @@ pre=r'''
 static int pm_suspend_target_state=1;
 struct device {void *data,*of_node;bool awake;};
 struct hw {unsigned tcr_bypass;};
-struct apple_dart {bool live_mtp,live_mtp_sleep,sleep_passthrough_failed,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending,restore_resume_pending;struct hw *hw;unsigned tcr;};
+struct apple_dart {bool live_mtp,live_mtp_sleep,sleep_passthrough_failed,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending,restore_resume_pending,hib_live_restored;struct hw *hw;unsigned tcr;};
 struct apple_rtkit_helper {bool adopted;void *rtk;unsigned char *asc_base;};
 static void *dev_get_drvdata(struct device *d){return d->data;}
 static unsigned apple_dart_readl(struct apple_dart *d,unsigned sid){assert(sid==1);return d->tcr;}
@@ -66,6 +70,7 @@ body=fn(s,'apple_dart_system_suspend')+fn(s,'apple_dart_system_resume')+fn(h,'ap
 for forbidden in ['writel','hw_reset','invalidate_tlb','apple_rtkit_wake','apple_rtkit_boot','apple_rtkit_quiesce']:
  assert forbidden not in body,forbidden
 body+=fn(s,'apple_dart_sys_suspend_noirq')+fn(s,'apple_dart_sys_resume_noirq')
+body+='\nstatic int apple_dart_hib_freeze_noirq(struct device *d){return apple_dart_sys_suspend_noirq(d);}\nstatic int apple_dart_hib_thaw_noirq(struct device *d){return apple_dart_sys_resume_noirq(d);}\nstatic int apple_dart_hib_restore_noirq(struct device *d){return apple_dart_sys_resume_noirq(d);}\n'
 for callback in ('restore','pm_suspend','pm_resume','pm_suspend_noirq','pm_resume_noirq'):
  body+=fn(s,'apple_dart_'+callback)
 start=s.index('static const struct dev_pm_ops apple_dart_pm_ops = {')
@@ -117,8 +122,8 @@ int main(void){
  a.locked=true;hib_defer=true;
  assert(!pm->restore(&d)&&a.restore_pending&&display_irq_disabled==2&&forced_resume==2);
  a.locked=false;hib_defer=false;a.restore_pending=false;
- assert(pm->freeze_noirq==apple_dart_sys_suspend_noirq&&pm->thaw_noirq==apple_dart_sys_resume_noirq);
- assert(pm->poweroff_noirq==apple_dart_sys_suspend_noirq&&pm->restore_noirq==apple_dart_sys_resume_noirq);
+ assert(pm->freeze_noirq==apple_dart_hib_freeze_noirq&&pm->thaw_noirq==apple_dart_hib_thaw_noirq);
+ assert(pm->poweroff_noirq==apple_dart_sys_suspend_noirq&&pm->restore_noirq==apple_dart_hib_restore_noirq);
  a.keep_live=false;
  // A DART inside a system sleep's CIO transaction is its owner's: not forced down or up (linux#5299).
  {int fs=forced_suspend,fr=forced_resume;a.cio_sleep=true;

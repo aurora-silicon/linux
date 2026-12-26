@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the ISP driver's firmware interface against drivers/media/platform/apple/isp/isp-fw-facts.json.
+"""Check the ISP driver's firmware interface against tools/aurora-fwabi/facts/isp/isp-fw-facts.json.
 
 The facts are computed from the restore images (see their comment): the
 opcode the firmware gives each command, and the size of the set-file-load
@@ -25,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ISP = ROOT / 'drivers/media/platform/apple/isp'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/isp/isp-fw-facts.json'
 
 # define: (the value the driver carries, why it differs from the firmware's number for that name)
 KNOWN_DIFFERENCES = {
@@ -107,7 +108,7 @@ def check(facts, d):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--facts', default=ISP / 'isp-fw-facts.json')
+    ap.add_argument('--facts', default=FACTS)
     ap.add_argument('--dir', default=ISP, type=Path)
     ap.add_argument('--check', action='store_true', help='check the driver (the default)')
     a = ap.parse_args()

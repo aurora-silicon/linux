@@ -187,12 +187,23 @@ impl VmaMixedMap {
 
     /// Maps a single page at the given address within the virtual memory area.
     ///
+    /// All of the page is mapped, also when the process uses smaller pages than the kernel. In that
+    /// case a failed call can leave the start of the page mapped, and the caller must zap it.
+    ///
     /// This operation does not take ownership of the page.
     #[inline]
     pub fn vm_insert_page(&self, address: usize, page: &Page) -> Result {
+        let mut pages = [page.as_ptr()];
+        let mut num: kernel::ffi::c_ulong = 1;
+
+        // `vm_insert_page()` maps one page of the process, `vm_insert_pages()` whole kernel pages.
+        //
         // SAFETY: By the type invariant of `Self` caller has read access and has verified that
-        // `VM_MIXEDMAP` is set. By invariant on `Page` the page has order 0.
-        to_result(unsafe { bindings::vm_insert_page(self.as_ptr(), address, page.as_ptr()) })
+        // `VM_MIXEDMAP` is set. By invariant on `Page` the page has order 0. `pages` holds `num`
+        // pages, and both outlive the call.
+        to_result(unsafe {
+            bindings::vm_insert_pages(self.as_ptr(), address, pages.as_mut_ptr(), &mut num)
+        })
     }
 }
 

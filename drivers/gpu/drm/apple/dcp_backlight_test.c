@@ -7,6 +7,21 @@
 #include "dcp_backlight.h"
 #include "dcp-edr.h"
 
+/* The time of a test's first write, in us, long after boot. */
+#define FADE_TEST_START		1000000ULL
+
+/* Move the fade of a write at @start on to @ms of its 250. */
+static bool fade_test_step(struct dcp_backlight_state *state, u64 start, u32 ms)
+{
+	return dcp_bl_fade_step(state, start - DCP_BL_STEP_US + ms * 1000);
+}
+
+static int fade_test_write(struct dcp_backlight_state *state, u32 nits, u64 now)
+{
+	dcp_bl_fade_step(state, now);
+	return dcp_bl_request(state, nits, false, false);
+}
+
 static void backlight_millinits_takeover_test(struct kunit *test)
 {
 	struct dcp_backlight_state state;
@@ -30,7 +45,7 @@ static void backlight_millinits_takeover_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_bl_takeover_nits(509, 100999, &nits), 0);
 	KUNIT_EXPECT_EQ(test, nits, 100U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 509, true, nits, false, 0), 0);
-	KUNIT_EXPECT_EQ(test, state.actual, 100U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 100 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, state.dirty);
 	/* Registration freezes the hint before exposing the controls. */
 	state.controlled = true;
@@ -51,7 +66,7 @@ static void backlight_takeover_test(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 140, true, 36), 0);
 	KUNIT_EXPECT_EQ(test, state.target, 140U);
-	KUNIT_EXPECT_EQ(test, state.actual, 140U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 140 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, state.dirty);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_seed(&state, 400));
 	KUNIT_EXPECT_EQ(test, state.target, 400U);
@@ -59,7 +74,7 @@ static void backlight_takeover_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
 	KUNIT_EXPECT_FALSE(test, dcp_bl_seed(&state, 0));
 	KUNIT_EXPECT_EQ(test, state.target, 400U);
-	KUNIT_EXPECT_EQ(test, state.actual, 400U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 400 * DCP_BL_NIT);
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 0, true, 36), 0);
 	KUNIT_EXPECT_EQ(test, state.target, 0U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, false, 0, true, 36), 0);
@@ -107,7 +122,7 @@ static void backlight_floor_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_EQ(test, present.nits, 10U);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
-	KUNIT_EXPECT_EQ(test, state.actual, 10U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 10 * DCP_BL_NIT);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 9, false, false), 0);
 	KUNIT_EXPECT_EQ(test, state.target, 10U);
 	KUNIT_EXPECT_EQ(test, dcp_bl_prepare(&state, true, &present), -EALREADY);
@@ -210,7 +225,7 @@ static void backlight_floor_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 500, false, 0, true, 120), 0);
 	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 150), 0);
 	KUNIT_EXPECT_EQ(test, state.target, 150U);
-	KUNIT_EXPECT_EQ(test, state.actual, 150U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 150 * DCP_BL_NIT);
 	dcp_bl_jump(&state);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_EQ(test, present.nits, 150U);
@@ -236,13 +251,13 @@ static void backlight_dpms_cycles_test(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 		KUNIT_EXPECT_EQ(test, present.nits, 0U);
 		KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
-		KUNIT_EXPECT_EQ(test, state.actual, 0U);
+		KUNIT_EXPECT_EQ(test, state.actual_q16, 0U);
 		KUNIT_EXPECT_EQ(test, state.target, 400U);
 		KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, true), 0);
 		KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 		KUNIT_EXPECT_EQ(test, present.nits, 400U);
 		KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
-		KUNIT_EXPECT_EQ(test, state.actual, 400U);
+		KUNIT_EXPECT_EQ(test, state.actual_q16, 400 * DCP_BL_NIT);
 	}
 	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, false), 0);
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
@@ -264,9 +279,9 @@ static void backlight_blanked_target_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, true), 0);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_EQ(test, present.nits, 140U);
-	KUNIT_EXPECT_EQ(test, state.actual, 0U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 0U);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
-	KUNIT_EXPECT_EQ(test, state.actual, 140U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 140 * DCP_BL_NIT);
 }
 
 static void backlight_suspend_test(struct kunit *test)
@@ -332,7 +347,7 @@ static void backlight_m4_resume_dpms_order_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_EQ(test, present.nits, 350U);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
-	KUNIT_EXPECT_EQ(test, state.actual, 350U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 350 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, state.dirty);
 }
 
@@ -349,17 +364,17 @@ static void backlight_surface_and_busy_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, state.in_flight);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &first), 0);
 	KUNIT_EXPECT_EQ(test, dcp_bl_prepare(&state, true, &second), -EBUSY);
-	KUNIT_EXPECT_EQ(test, state.actual, 140U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 140 * DCP_BL_NIT);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, first.sequence, true));
-	KUNIT_EXPECT_EQ(test, state.actual, 36U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 36 * DCP_BL_NIT);
 	KUNIT_EXPECT_EQ(test, state.target, 400U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &second), 0);
 	KUNIT_EXPECT_EQ(test, second.nits, 400U);
 	KUNIT_EXPECT_FALSE(test, dcp_bl_complete(&state, first.sequence, true));
 	KUNIT_EXPECT_TRUE(test, state.in_flight);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, second.sequence, true));
-	KUNIT_EXPECT_EQ(test, state.actual, 400U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 400 * DCP_BL_NIT);
 }
 
 static void backlight_reject_test(struct kunit *test)
@@ -371,7 +386,7 @@ static void backlight_reject_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, false));
-	KUNIT_EXPECT_EQ(test, state.actual, 140U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 140 * DCP_BL_NIT);
 	KUNIT_EXPECT_TRUE(test, state.dirty);
 	KUNIT_EXPECT_FALSE(test, dcp_bl_complete(&state, present.sequence, true));
 	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, false), 0);
@@ -379,7 +394,7 @@ static void backlight_reject_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, present.nits, 0U);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
 	KUNIT_EXPECT_EQ(test, state.target, 400U);
-	KUNIT_EXPECT_EQ(test, state.actual, 0U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 0U);
 }
 
 static void backlight_inflight_dpms_test(struct kunit *test)
@@ -519,19 +534,19 @@ static void backlight_first_change_fades_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 300, false, false), 0);
 	KUNIT_EXPECT_FALSE(test, state.dirty);
 	KUNIT_EXPECT_FALSE(test, state.controlled);
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 100, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, state.fading);
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 100, FADE_TEST_START), 0);
+	KUNIT_EXPECT_TRUE(test, state.ramp.running);
 	KUNIT_EXPECT_FALSE(test, state.level_known);
 	KUNIT_EXPECT_FALSE(test, state.dirty);
-	KUNIT_EXPECT_EQ(test, state.fade_from, 300U);
+	KUNIT_EXPECT_EQ(test, state.level_q16, 300 * DCP_BL_NIT);
 	KUNIT_EXPECT_EQ(test, dcp_bl_actual(&state), 100);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 125, 250));
-	KUNIT_EXPECT_EQ(test, state.level, 200U);
+	KUNIT_EXPECT_TRUE(test, fade_test_step(&state, FADE_TEST_START, 125));
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 182U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
-	KUNIT_EXPECT_EQ(test, dcp_bl_actual(&state), 200);
-	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, 250, 250));
-	KUNIT_EXPECT_EQ(test, state.level, 100U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_actual(&state), 182);
+	KUNIT_EXPECT_FALSE(test, fade_test_step(&state, FADE_TEST_START, 250));
+	KUNIT_EXPECT_EQ(test, state.level_q16, 100 * DCP_BL_NIT);
 }
 
 static void backlight_fallback_same_level_test(struct kunit *test)
@@ -598,92 +613,358 @@ static void backlight_fade_test(struct kunit *test)
 {
 	struct dcp_backlight_state state;
 	struct dcp_backlight_present present;
+	u64 start = FADE_TEST_START;
 
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 100, false, 0), 0);
 	state.fade = true;
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, state.fading);
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 400, start), 0);
+	KUNIT_EXPECT_TRUE(test, state.ramp.running);
 	KUNIT_EXPECT_FALSE(test, state.dirty);
 	KUNIT_EXPECT_EQ(test, state.target, 400U);
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 100U);
 
-	/* The start of the fade is the level already shown. */
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 0, 250));
-	KUNIT_EXPECT_FALSE(test, state.dirty);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 125, 250));
+	/* The first step is due with the write itself. */
+	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, start));
 	KUNIT_EXPECT_TRUE(test, state.dirty);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 106U);
+
+	/* Halfway in lightness: the mean of the cube roots of 100 and 400. */
+	KUNIT_EXPECT_TRUE(test, fade_test_step(&state, start, 125));
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
-	KUNIT_EXPECT_EQ(test, present.nits, 250U);
+	KUNIT_EXPECT_EQ(test, present.nits, 217U);
+	KUNIT_EXPECT_GT(test, present.nits_q16, 216 * DCP_BL_NIT + DCP_BL_NIT / 2);
+	KUNIT_EXPECT_LT(test, present.nits_q16, 216 * DCP_BL_NIT + DCP_BL_NIT * 3 / 5);
 
 	/* Steps during a present merge into the next one. */
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 150, 250));
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 200, 250));
+	KUNIT_EXPECT_TRUE(test, fade_test_step(&state, start, 150));
+	KUNIT_EXPECT_TRUE(test, fade_test_step(&state, start, 200));
 	KUNIT_EXPECT_EQ(test, dcp_bl_prepare(&state, true, &present), -EBUSY);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
-	KUNIT_EXPECT_EQ(test, state.actual, 250U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, present.nits_q16);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
-	KUNIT_EXPECT_EQ(test, present.nits, 340U);
+	KUNIT_EXPECT_EQ(test, present.nits, 318U);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
 
 	/* The last step is exactly the target, however late it runs. */
-	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, 1000, 250));
-	KUNIT_EXPECT_FALSE(test, state.fading);
+	KUNIT_EXPECT_FALSE(test, fade_test_step(&state, start, 1000));
+	KUNIT_EXPECT_FALSE(test, state.ramp.running);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
-	KUNIT_EXPECT_EQ(test, present.nits, 400U);
+	KUNIT_EXPECT_EQ(test, present.nits_q16, 400 * DCP_BL_NIT);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
-	KUNIT_EXPECT_EQ(test, state.actual, 400U);
-	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, 250, 250));
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 400 * DCP_BL_NIT);
+	KUNIT_EXPECT_FALSE(test, fade_test_step(&state, start, 1008));
 	KUNIT_EXPECT_FALSE(test, state.dirty);
 
-	/* Fading down reaches the target too, including zero. */
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 0, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 249, 250));
-	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 2U);
-	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, 250, 250));
-	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+	/* Fading down reaches the target too, including zero, from 1 nit. */
+	start += 2000000;
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 0, start), 0);
+	KUNIT_EXPECT_TRUE(test, fade_test_step(&state, start, 249));
+	KUNIT_EXPECT_EQ(test, state.level_q16, DCP_BL_NIT);
+	KUNIT_EXPECT_FALSE(test, fade_test_step(&state, start, 250));
+	KUNIT_EXPECT_EQ(test, state.level_q16, 0U);
 }
 
 static void backlight_fade_restart_test(struct kunit *test)
 {
 	struct dcp_backlight_state state;
+	struct dcp_bl_ramp ramp;
+	u64 start = FADE_TEST_START, now;
 
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 100, false, 0), 0);
 	state.fade = true;
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 500, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 100, 250));
-	KUNIT_EXPECT_EQ(test, state.level, 260U);
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 500, start), 0);
+	KUNIT_EXPECT_TRUE(test, fade_test_step(&state, start, 100));
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 212U);
 
 	/* Repeating the target keeps the running fade. */
+	ramp = state.ramp;
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 500, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, state.fading);
-	KUNIT_EXPECT_EQ(test, state.fade_from, 100U);
+	KUNIT_EXPECT_MEMEQ(test, &state.ramp, &ramp, sizeof(ramp));
 
-	/* A new level replaces it, starting from the level presented last. */
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 60, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, state.fading);
-	KUNIT_EXPECT_EQ(test, state.fade_from, 260U);
-	KUNIT_EXPECT_EQ(test, state.level, 260U);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 125, 250));
-	KUNIT_EXPECT_EQ(test, state.level, 160U);
-	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, 250, 250));
-	KUNIT_EXPECT_EQ(test, state.level, 60U);
+	/* A new level turns it round where it is, 1.5 x 92 ms from its end. */
+	now = start + 92000;
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 60, now), 0);
+	KUNIT_EXPECT_TRUE(test, state.ramp.running);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 212U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, now + 69000));
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 120U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, now + 137999));
+	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, now + 138000));
+	KUNIT_EXPECT_EQ(test, state.level_q16, 60 * DCP_BL_NIT);
 
 	/* A new level equal to the one presented ends the fade there. */
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 300, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 125, 250));
-	KUNIT_EXPECT_EQ(test, state.level, 180U);
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 180, false, false), 0);
-	KUNIT_EXPECT_FALSE(test, state.fading);
-	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 180U);
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 300, now + 1000000), 0);
+	KUNIT_EXPECT_TRUE(test, state.ramp.running);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 60, false, false), 0);
+	KUNIT_EXPECT_FALSE(test, state.ramp.running);
+	KUNIT_EXPECT_EQ(test, state.level_q16, 60 * DCP_BL_NIT);
 
 	/* No overflow over the whole range a panel ceiling may have. */
-	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, INT_MAX, true, 0, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, U16_MAX, true, 0, false, 0), 0);
 	state.fade = true;
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, INT_MAX, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 249, 250));
-	KUNIT_EXPECT_EQ(test, state.level, (u32)div_u64((u64)INT_MAX * 249, 250));
-	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, 250, 250));
-	KUNIT_EXPECT_EQ(test, state.level, (u32)INT_MAX);
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, U16_MAX, start), 0);
+	KUNIT_EXPECT_TRUE(test, fade_test_step(&state, start, 249));
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 64752U);
+	KUNIT_EXPECT_FALSE(test, fade_test_step(&state, start, 250));
+	KUNIT_EXPECT_EQ(test, state.level_q16, U16_MAX * DCP_BL_NIT);
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 0, start + 1000000), 0);
+	KUNIT_EXPECT_FALSE(test, fade_test_step(&state, start + 1000000, 250));
+	KUNIT_EXPECT_EQ(test, state.level_q16, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_init(&state, U16_MAX + 1, true, 0, false, 0), -EINVAL);
+}
+
+/* The lightness of a level: exact cube roots, and there and back. */
+static void backlight_lightness_test(struct kunit *test)
+{
+	u32 level, last = 0;
+
+	KUNIT_EXPECT_EQ(test, dcp_bl_lightness(0), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_lightness(1), 1625U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_lightness(DCP_BL_NIT), 1U << 16);
+	KUNIT_EXPECT_EQ(test, dcp_bl_lightness(27 * DCP_BL_NIT), 3U << 16);
+	KUNIT_EXPECT_EQ(test, dcp_bl_lightness(27 * DCP_BL_NIT - 1), (3U << 16) - 1);
+	KUNIT_EXPECT_EQ(test, dcp_bl_lightness(1000 * DCP_BL_NIT), 10U << 16);
+	KUNIT_EXPECT_EQ(test, dcp_bl_lightness(U32_MAX), 2642245U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_luminance(0), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_luminance(10U << 16), 1000 * DCP_BL_NIT);
+
+	for (level = 0; level < U32_MAX - 7919 * 64; level += 7919 * 64) {
+		u32 root = dcp_bl_lightness(level);
+		u64 cube = (u64)level << 32;
+
+		if ((u64)root * root * root > cube ||
+		    (u64)(root + 1) * (root + 1) * (root + 1) <= cube || root < last)
+			KUNIT_FAIL(test, "the cube root of %u is not %u\n", level, root);
+		last = root;
+	}
+}
+
+/* What a panel shows of a fade: presents of 8 ms, each at the level at its time. */
+struct fade_test {
+	struct dcp_backlight_state state;
+	u64 now;
+	/* The last present that carried a level, and their number. */
+	u64 presented;
+	unsigned int presents;
+	/* The largest change of lightness in a present. */
+	u32 largest;
+	bool up, down;
+};
+
+static void fade_test_init(struct kunit *test, struct fade_test *fade, u32 maximum, u32 nits)
+{
+	*fade = (struct fade_test) { .now = FADE_TEST_START };
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&fade->state, maximum, true, nits, false, 0), 0);
+	fade->state.fade = true;
+}
+
+/* Present every 8 ms up to @until; a present that carries no level sends none. */
+static void fade_test_run(struct kunit *test, struct fade_test *fade, u64 until)
+{
+	struct dcp_backlight_state *state = &fade->state;
+
+	for (; fade->now < until; fade->now += DCP_BL_STEP_US) {
+		u32 before = dcp_bl_lightness(state->actual_q16), after;
+		struct dcp_backlight_present present;
+
+		dcp_bl_fade_step(state, fade->now);
+		if (dcp_bl_prepare(state, true, &present))
+			continue;
+		KUNIT_ASSERT_TRUE(test, dcp_bl_complete(state, present.sequence, true));
+		after = dcp_bl_lightness(state->actual_q16);
+		fade->up |= after > before;
+		fade->down |= after < before;
+		fade->largest = max(fade->largest, dcp_bl_distance(before, after));
+		fade->presented = fade->now;
+		fade->presents++;
+	}
+}
+
+static void fade_test_arrived(struct kunit *test, struct fade_test *fade, u32 nits)
+{
+	KUNIT_EXPECT_FALSE(test, fade->state.ramp.running);
+	KUNIT_EXPECT_FALSE(test, fade->state.dirty);
+	KUNIT_EXPECT_EQ(test, fade->state.target, nits);
+	KUNIT_EXPECT_EQ(test, fade->state.level_q16, nits * DCP_BL_NIT);
+	KUNIT_EXPECT_EQ(test, fade->state.actual_q16, nits * DCP_BL_NIT);
+}
+
+/* One write, a click on a slider: 250 ms in even steps, at any level. */
+static void backlight_fade_even_test(struct kunit *test)
+{
+	static const struct {
+		u32 from, to;
+		unsigned int presents;
+	} writes[] = {
+		{ 0, 600, 25 }, { 600, 0, 25 }, { 15, 283, 30 }, { 283, 15, 30 },
+		{ 10, 15, 30 }, { 1, 2, 30 }, { 2, 10, 30 }, { 10, 40, 30 },
+		{ 1, 600, 25 }, { 500, 600, 20 }, { 0, 1, 1 }, { 1, 0, 1 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(writes); i++) {
+		u32 from = writes[i].from, to = writes[i].to;
+		u32 change = dcp_bl_distance(dcp_bl_lightness(from * DCP_BL_NIT),
+					     dcp_bl_lightness(to * DCP_BL_NIT));
+		struct fade_test fade;
+
+		fade_test_init(test, &fade, 600, from);
+		KUNIT_ASSERT_EQ(test, fade_test_write(&fade.state, to, fade.now), 0);
+		fade_test_run(test, &fade, FADE_TEST_START + 1);
+		/* The step that is due at once. */
+		if (from && to)
+			KUNIT_EXPECT_EQ(test, fade.presents, 1U);
+		fade_test_run(test, &fade, FADE_TEST_START + 500000);
+		fade_test_arrived(test, &fade, to);
+		KUNIT_EXPECT_GE_MSG(test, fade.presents, writes[i].presents, "%u to %u", from, to);
+		KUNIT_EXPECT_LE(test, fade.presents, 32U);
+		KUNIT_EXPECT_FALSE(test, fade.up && fade.down);
+		/* Below a nit there is only 0, so 1 comes with the first step. */
+		if (from || to > 1)
+			KUNIT_EXPECT_GE(test, fade.presented, FADE_TEST_START + 240000);
+		KUNIT_EXPECT_LE(test, fade.presented, FADE_TEST_START + 250000);
+		/* 8 ms of 250 are a 31st: with rounding, no step holds a 20th. */
+		if (from && to)
+			KUNIT_EXPECT_LT_MSG(test, fade.largest, change / 20, "%u to %u", from, to);
+	}
+}
+
+/*
+ * A desktop that fades by itself, KDE with 15 writes in 250 ms, evenly in
+ * nits or in lightness: the panel stays with it, and does not add its 250 ms.
+ */
+static void backlight_fade_desktop_test(struct kunit *test)
+{
+	static const u32 levels[][2] = {
+		{ 15, 283 }, { 283, 15 }, { 10, 40 }, { 40, 10 }, { 0, 600 }, { 100, 200 },
+	};
+	unsigned int i, step, even;
+
+	for (i = 0; i < ARRAY_SIZE(levels) * 2; i++) {
+		u32 from = levels[i / 2][0], to = levels[i / 2][1], nits;
+		u32 low = dcp_bl_lightness(from * DCP_BL_NIT);
+		u32 high = dcp_bl_lightness(to * DCP_BL_NIT);
+		u32 change = dcp_bl_distance(low, high);
+		struct fade_test fade;
+
+		even = i % 2;
+		fade_test_init(test, &fade, 600, from);
+		for (step = 1; step <= 15; step++) {
+			u64 now = FADE_TEST_START + (step - 1) * 16667;
+
+			fade_test_run(test, &fade, now);
+			nits = even ? dcp_bl_nits(dcp_bl_luminance((s64)low +
+						((s64)high - low) * step / 15)) :
+				      from + ((s64)to - from) * step / 15;
+			KUNIT_ASSERT_EQ(test, fade_test_write(&fade.state, nits, now), 0);
+		}
+		/* The last write came at 233 ms. */
+		fade_test_run(test, &fade, FADE_TEST_START + 700000);
+		fade_test_arrived(test, &fade, to);
+		KUNIT_EXPECT_FALSE(test, fade.up && fade.down);
+		KUNIT_EXPECT_GE(test, fade.presented, FADE_TEST_START + 233000);
+		KUNIT_EXPECT_LE_MSG(test, fade.presented, FADE_TEST_START + 300000,
+				    "%u to %u", from, to);
+		KUNIT_EXPECT_LT_MSG(test, fade.largest, change / 6, "%u to %u", from, to);
+	}
+}
+
+/* A held key: a level every 25 to 50 ms.  No stall at first, no jump at the end. */
+static void backlight_fade_keys_test(struct kunit *test)
+{
+	u32 interval, first = 15, i;
+
+	for (interval = 25000; interval <= 50000; interval += 5000) {
+		u64 now = FADE_TEST_START, before = 0;
+		struct fade_test fade;
+		u32 nits = first;
+
+		fade_test_init(test, &fade, 600, first);
+		for (i = 0; i < 20; i++, now += interval) {
+			fade_test_run(test, &fade, now);
+			/* It moves between any two writes, from the first one on. */
+			if (i)
+				KUNIT_EXPECT_GT_MSG(test, fade.presented, before,
+						    "write %u, every %u us", i, interval);
+			before = now - 1;
+			nits += nits / 8;
+			KUNIT_ASSERT_EQ(test, fade_test_write(&fade.state, nits, now), 0);
+		}
+		now -= interval;
+		fade_test_run(test, &fade, now + 500000);
+		fade_test_arrived(test, &fade, nits);
+		KUNIT_EXPECT_FALSE(test, fade.down);
+		/* One and a half intervals after the last write, and a present. */
+		KUNIT_EXPECT_LE(test, fade.presented, now + interval * 3 / 2 + DCP_BL_STEP_US);
+		/* A key step is a 25th of the lightness: a present holds half at most. */
+		KUNIT_EXPECT_LT(test, fade.largest, dcp_bl_lightness(nits * DCP_BL_NIT) / 50);
+	}
+}
+
+/* A slider dragged up and down, with writes faster than presents. */
+static void backlight_fade_slider_test(struct kunit *test)
+{
+	u32 range = dcp_bl_lightness(600 * DCP_BL_NIT), nits = 15, i;
+	struct fade_test fade;
+	u64 now = FADE_TEST_START;
+
+	fade_test_init(test, &fade, 600, nits);
+	for (i = 0; i < 300; i++, now += 1000 + i % 4 * 700) {
+		fade_test_run(test, &fade, now);
+		nits = i < 150 ? 15 + i * 3 : 465 - (i - 150) * 3;
+		KUNIT_ASSERT_EQ(test, fade_test_write(&fade.state, nits, now), 0);
+	}
+	KUNIT_EXPECT_TRUE(test, fade.up);
+	KUNIT_EXPECT_TRUE(test, fade.down);
+	fade_test_run(test, &fade, now + 500000);
+	fade_test_arrived(test, &fade, 18);
+	KUNIT_EXPECT_LE(test, fade.presented, now + 250000);
+
+	/* From end to end and back within a fade: at most the range in 250 ms. */
+	fade_test_init(test, &fade, 600, 1);
+	now = FADE_TEST_START;
+	for (i = 0; i < 9; i++, now += 30000) {
+		fade_test_run(test, &fade, now);
+		KUNIT_ASSERT_EQ(test, fade_test_write(&fade.state, i % 2 ? 1 : 600, now), 0);
+	}
+	fade_test_run(test, &fade, now + 500000);
+	fade_test_arrived(test, &fade, 600);
+	KUNIT_EXPECT_LE(test, fade.largest, range / 15);
+}
+
+/* Changes no DAC can show are not presented, and the end is still exact. */
+static void backlight_fade_presents_test(struct kunit *test)
+{
+	struct fade_test fade;
+
+	fade_test_init(test, &fade, 600, 500);
+	KUNIT_ASSERT_EQ(test, fade_test_write(&fade.state, 501, fade.now), 0);
+	fade_test_run(test, &fade, FADE_TEST_START + 500000);
+	fade_test_arrived(test, &fade, 501);
+	KUNIT_EXPECT_LE(test, fade.presents, 2U);
+
+	/* The same level again presents nothing. */
+	fade.presents = 0;
+	KUNIT_ASSERT_EQ(test, fade_test_write(&fade.state, 501, fade.now), 0);
+	fade_test_run(test, &fade, fade.now + 500000);
+	KUNIT_EXPECT_EQ(test, fade.presents, 0U);
+	fade_test_arrived(test, &fade, 501);
+}
+
+/* Whole nits are the same words on the wire as integers are. */
+static void backlight_binary64_test(struct kunit *test)
+{
+	u32 nits;
+
+	KUNIT_EXPECT_EQ(test, dcp_nits_binary64(0), 0ULL);
+	KUNIT_EXPECT_EQ(test, dcp_nits_binary64(DCP_BL_NIT), 0x3ff0000000000000ULL);
+	KUNIT_EXPECT_EQ(test, dcp_nits_binary64(DCP_BL_NIT * 5 / 2), 0x4004000000000000ULL);
+	KUNIT_EXPECT_EQ(test, dcp_nits_binary64(1), 0x3ef0000000000000ULL);
+	KUNIT_EXPECT_EQ(test, dcp_nits_binary64(U32_MAX), 0x40efffffffe00000ULL);
+	for (nits = 1; nits <= 2000; nits++) {
+		if (dcp_nits_binary64(nits * DCP_BL_NIT) != dcp_binary64_ratio(nits, 1))
+			KUNIT_FAIL(test, "%u nits\n", nits);
+	}
 }
 
 static void backlight_fade_blank_test(struct kunit *test)
@@ -694,18 +975,18 @@ static void backlight_fade_blank_test(struct kunit *test)
 	/* DPMS off and on during a fade jump, as without fades. */
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 100, false, 0), 0);
 	state.fade = true;
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 125, 250));
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 400, FADE_TEST_START), 0);
+	KUNIT_EXPECT_TRUE(test, fade_test_step(&state, FADE_TEST_START, 125));
 	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, false), 0);
-	KUNIT_EXPECT_FALSE(test, state.fading);
+	KUNIT_EXPECT_FALSE(test, state.ramp.running);
 	KUNIT_EXPECT_TRUE(test, state.dirty);
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
-	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, 200, 250));
+	KUNIT_EXPECT_FALSE(test, fade_test_step(&state, FADE_TEST_START, 200));
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_EQ(test, present.nits, 0U);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
 	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, true), 0);
-	KUNIT_EXPECT_FALSE(test, state.fading);
+	KUNIT_EXPECT_FALSE(test, state.ramp.running);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_EQ(test, present.nits, 400U);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
@@ -713,17 +994,17 @@ static void backlight_fade_blank_test(struct kunit *test)
 	/* A level set while blanked is shown at once on unblank. */
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, true, false), 0);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 200, true, false), 0);
-	KUNIT_EXPECT_FALSE(test, state.fading);
+	KUNIT_EXPECT_FALSE(test, state.ramp.running);
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 200, false, false), 0);
-	KUNIT_EXPECT_FALSE(test, state.fading);
+	KUNIT_EXPECT_FALSE(test, state.ramp.running);
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 200U);
 
 	/* Suspend during a fade blanks at once; resume shows the target. */
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 500, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 50, 250));
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 500, FADE_TEST_START), 0);
+	KUNIT_EXPECT_TRUE(test, fade_test_step(&state, FADE_TEST_START, 50));
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 500, true, true), 0);
-	KUNIT_EXPECT_FALSE(test, state.fading);
+	KUNIT_EXPECT_FALSE(test, state.ramp.running);
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 500, false, false), 0);
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 500U);
@@ -732,14 +1013,14 @@ static void backlight_fade_blank_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 525, false, 0, true, 262), 0);
 	state.fade = true;
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 100, false, false), 0);
-	KUNIT_EXPECT_FALSE(test, state.fading);
+	KUNIT_EXPECT_FALSE(test, state.ramp.running);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_EQ(test, present.nits, 100U);
 
 	/* Without fades a new level is presented directly. */
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 100, false, 0), 0);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
-	KUNIT_EXPECT_FALSE(test, state.fading);
+	KUNIT_EXPECT_FALSE(test, state.ramp.running);
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 400U);
 }
 
@@ -750,32 +1031,32 @@ static void backlight_desktop_swap_test(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 300, false, 0), 0);
 	state.fade = true;
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 600, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 125, 250));
-	KUNIT_EXPECT_EQ(test, state.level, 450U);
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 600, FADE_TEST_START), 0);
+	KUNIT_EXPECT_TRUE(test, fade_test_step(&state, FADE_TEST_START, 125));
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 433U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_swap_prepare(&state, &swap, 42, true), 0);
 	/* A completion alone must not publish an unaccepted panel level. */
 	KUNIT_EXPECT_FALSE(test, dcp_bl_swap_finish(&state, &swap, 42, false, true));
-	KUNIT_EXPECT_EQ(test, state.actual, 300U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 300 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp_bl_swap_finish(&state, &swap, 41, true, true));
 	KUNIT_EXPECT_TRUE(test, dcp_bl_swap_finish(&state, &swap, 42, true, true));
-	KUNIT_EXPECT_EQ(test, state.actual, 450U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_nits(state.actual_q16), 433U);
 	KUNIT_EXPECT_FALSE(test, dcp_bl_swap_finish(&state, &swap, 42, true, false));
-	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, 250, 250));
+	KUNIT_EXPECT_FALSE(test, fade_test_step(&state, FADE_TEST_START, 250));
 	KUNIT_ASSERT_EQ(test, dcp_bl_swap_prepare(&state, &swap, 43, true), 0);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_swap_finish(&state, &swap, 43, true, false));
-	KUNIT_EXPECT_EQ(test, state.actual, 450U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_nits(state.actual_q16), 433U);
 	KUNIT_EXPECT_EQ(test, dcp_bl_retry_delay(&state), 100U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_swap_prepare(&state, &swap, 44, true), 0);
 	KUNIT_EXPECT_FALSE(test, dcp_bl_swap_finish(&state, &swap, 44, true, true));
 	KUNIT_EXPECT_TRUE(test, dcp_bl_swap_finish(&state, &swap, 44, false, true));
-	KUNIT_EXPECT_EQ(test, state.actual, 600U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 600 * DCP_BL_NIT);
 	/* A lit zero is a valid request, with the same fade as the Neo. */
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 0, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 125, 250));
-	KUNIT_EXPECT_EQ(test, state.level, 300U);
-	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, 250, 250));
-	KUNIT_EXPECT_EQ(test, state.level, 0U);
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 0, FADE_TEST_START + 1000000), 0);
+	KUNIT_EXPECT_TRUE(test, fade_test_step(&state, FADE_TEST_START + 1000000, 125));
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 75U);
+	KUNIT_EXPECT_FALSE(test, fade_test_step(&state, FADE_TEST_START + 1000000, 250));
+	KUNIT_EXPECT_EQ(test, state.level_q16, 0U);
 }
 
 static void backlight_desktop_power_resets_retries_test(struct kunit *test)
@@ -898,32 +1179,34 @@ static void backlight_reports_keep_target_test(struct kunit *test)
 {
 	struct dcp_backlight_state state;
 	struct dcp_backlight_present present;
+	u64 now = FADE_TEST_START + 117000;
 
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, false, 0, true, 300), 0);
 	state.fade = true;
 	KUNIT_EXPECT_TRUE(test, dcp_bl_report(&state, 100));
-	KUNIT_EXPECT_EQ(test, state.actual, 100U);
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 600, false, false), 0);
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 125, 250));
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 100 * DCP_BL_NIT);
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 600, FADE_TEST_START), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, now));
 	KUNIT_EXPECT_FALSE(test, dcp_bl_report(&state, 50));
 	KUNIT_EXPECT_EQ(test, state.target, 600U);
-	KUNIT_EXPECT_EQ(test, state.level, 350U);
-	KUNIT_EXPECT_EQ(test, state.actual, 100U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 279U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 100 * DCP_BL_NIT);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_FALSE(test, dcp_bl_report(&state, 600));
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
-	KUNIT_EXPECT_EQ(test, state.actual, 350U);
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 500, false, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_nits(state.actual_q16), 279U);
+	/* A target that moved less than the panel leaves its speed: 92 ms. */
+	KUNIT_ASSERT_EQ(test, fade_test_write(&state, 500, now), 0);
 	KUNIT_EXPECT_FALSE(test, dcp_bl_report(&state, 100));
-	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 125, 250));
-	KUNIT_EXPECT_EQ(test, state.level, 425U);
-	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, 250, 250));
+	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, now + 46000));
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 379U);
+	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, now + 93000));
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
 	KUNIT_EXPECT_FALSE(test, dcp_bl_report(&state, 200));
 	KUNIT_EXPECT_EQ(test, state.reported, 200U);
 	KUNIT_EXPECT_EQ(test, state.target, 500U);
-	KUNIT_EXPECT_EQ(test, state.actual, 500U);
+	KUNIT_EXPECT_EQ(test, state.actual_q16, 500 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, state.dirty);
 }
 
@@ -940,6 +1223,18 @@ static void edr_ceiling_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_edr_ceiling(0x18000), 1500U);
 	KUNIT_EXPECT_EQ(test, dcp_edr_ceiling(EDR_TEST_CEILING), 8000U);
 	KUNIT_EXPECT_EQ(test, dcp_edr_ceiling(U32_MAX), 65535999U);
+}
+
+/* HDR on the built-in panel: by default only where the picture was seen to be right. */
+static void dcp_panel_hdr_offer_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, dcp_panel_hdr_offer(-1, true, true));
+	KUNIT_EXPECT_FALSE(test, dcp_panel_hdr_offer(-1, true, false));
+	KUNIT_EXPECT_FALSE(test, dcp_panel_hdr_offer(0, true, true));
+	KUNIT_EXPECT_TRUE(test, dcp_panel_hdr_offer(1, true, false));
+	/* A panel without headroom, or firmware without EDR: never. */
+	KUNIT_EXPECT_FALSE(test, dcp_panel_hdr_offer(-1, false, true));
+	KUNIT_EXPECT_FALSE(test, dcp_panel_hdr_offer(1, false, true));
 }
 
 static void edr_target_test(struct kunit *test)
@@ -1170,7 +1465,15 @@ static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(backlight_fade_test),
 	KUNIT_CASE(backlight_fade_restart_test),
 	KUNIT_CASE(backlight_fade_blank_test),
+	KUNIT_CASE(backlight_lightness_test),
+	KUNIT_CASE(backlight_fade_even_test),
+	KUNIT_CASE(backlight_fade_desktop_test),
+	KUNIT_CASE(backlight_fade_keys_test),
+	KUNIT_CASE(backlight_fade_slider_test),
+	KUNIT_CASE(backlight_fade_presents_test),
+	KUNIT_CASE(backlight_binary64_test),
 	KUNIT_CASE(edr_ceiling_test),
+	KUNIT_CASE(dcp_panel_hdr_offer_test),
 	KUNIT_CASE(edr_target_test),
 	KUNIT_CASE(edr_low_end_steady_test),
 	KUNIT_CASE(edr_fade_monotonic_test),

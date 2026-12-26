@@ -11,9 +11,12 @@ import re
 import sys
 
 source = Path(sys.argv[1]).read_text()
-start = source.index("static struct apple_epic_service *\nafk_compact_slot(")
-end = source.index("\nstatic void afk_recv_handle_compact_init(", start)
-body = source[start:end]
+match = re.search(r"^(?:static |VISIBLE_IF_KUNIT )struct apple_epic_service \*\nafk_compact_slot\(", source, re.M)
+assert match
+start = match.start()
+end_match = re.search(r"\n(?:static |VISIBLE_IF_KUNIT )void afk_recv_handle_compact_init\(", source[start:])
+assert end_match
+body = re.sub(r"^VISIBLE_IF_KUNIT ", "static ", source[start:start + end_match.start()])
 header = Path(sys.argv[1]).with_name("afk.h").read_text()
 limit = re.search(r"^#define AFK_MAX_CHANNEL\s+(\d+)$", header, re.M).group(1)
 directory = Path(__file__).resolve().parent

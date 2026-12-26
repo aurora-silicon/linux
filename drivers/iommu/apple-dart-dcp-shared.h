@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
-/* Included after the retained DART and allocation helpers in apple-dart.c. */
+/* Included after the retained DART and allocation helpers in apple-dart-core.c. */
 
 static int apple_dart_dcp_shared_pair(struct device *dev, struct device *piodma,
 				      struct apple_dart_dcp **firmware,

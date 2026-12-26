@@ -38,6 +38,8 @@ struct apple_connector {
 
 	/* The pipeline currently driving this connector, NULL if unrouted. */
 	struct platform_device *dcp;
+	/* Fixed panel owner, including while the pipe is unrouted. */
+	struct apple_dcp *fp16_panel;
 
 	/* An external display's DDC bus (dcp-ddc.c), NULL for a panel. */
 	struct i2c_adapter *ddc;

@@ -37,8 +37,8 @@ sleeping call under the hand-off spinlock.
   back until every deauthorization in flight ends, and one that leaves the
   tunnel up brings it back then.
 
-The production apple_pcie_tunnel_quiesce() from drivers/pci/controller/pcie-apple.c
-then runs on a modeled tunneled hierarchy (root port, a dock's switch, its hotplug
+The production apple_pcie_tunnel_quiesce() from the PCIe driver then runs on a
+modeled tunneled hierarchy (root port, a dock's switch, its hotplug
 downstream ports and functions) whose first downstream port has a pciehp IRQ
 thread under way: the router behind the dock lost its tunnel first, as on a
 deauthorization. That thread takes pci_rescan_remove_lock to remove what is below
@@ -58,11 +58,15 @@ import argparse
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = 'drivers/thunderbolt/apple.c'
-PCIE = 'drivers/pci/controller/pcie-apple.c'
 SWITCH = 'drivers/thunderbolt/switch.c'
 FUNCTIONS = ('apple_cio_quiesce_pcie_tunnel_locked', 'apple_cio_pcie_tunnel_work',
              'apple_nhi_pci_tunnel_deactivate', 'apple_nhi_pci_tunnel_post_activate',
@@ -1454,7 +1458,7 @@ PCI_FUNCTIONS = ('apple_pcie_tunnel_add_bridge_irqs', 'apple_pcie_tunnel_settle_
 
 def build(ref, mutation):
     source = show(ref, DRIVER)
-    pci = show(ref, PCIE)
+    pci = pcie_source(ref)
     funcs = {name: function(source, name) for name in FUNCTIONS}
     funcs.update({name: function(source, name) if name + '(' in source else stub
                   for name, stub in OPTIONAL.items()})

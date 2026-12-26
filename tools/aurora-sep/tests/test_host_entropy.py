@@ -97,7 +97,7 @@ fn device(words: Vec<Result<u32>>) -> SepData {
 '''
         methods = "\n".join([method("sbio.rs", "mint_token_bytes"),
                              method("sbio.rs", "sep_random"),
-                             method("sep.rs", "survey_hwrng")])
+                             method("sep_hwrng.rs", "survey_hwrng")])
         with tempfile.TemporaryDirectory(prefix="sep-entropy-test-") as directory:
             source = Path(directory) / "entropy.rs"
             binary = Path(directory) / "entropy-tests"

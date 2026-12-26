@@ -16,7 +16,6 @@
 #include <linux/sched/signal.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
-#include <linux/soc/apple/sleep.h>
 #include <linux/string_helpers.h>
 
 #include "tb.h"
@@ -3843,27 +3842,6 @@ void tb_switch_suspend(struct tb_switch *sw, bool runtime)
 #define PORT_CS_19_CIO_WAKES	GENMASK(19, 16)
 #define TB_CIO_MACOS_HOST_AFTER_DOCK_MS	12
 
-/*
- * TEST (sv6t9): when the last device router was given its sleep bit and when it reported
- * sleep ready. Nothing is printed in between: the host's part follows; the connection
- * manager prints it behind the host's request.
- */
-static struct {
-	u64 route;
-	ktime_t bit, ready;
-	int ret;
-} tb_cio_test_dock;
-
-void tb_switch_cio_test_dock(u64 *route, ktime_t *bit, ktime_t *ready, int *ret)
-{
-	*route = tb_cio_test_dock.route;
-	*bit = tb_cio_test_dock.bit;
-	*ready = tb_cio_test_dock.ready;
-	*ret = tb_cio_test_dock.ret;
-	/* Taken once a sleep: a later one without a dock reports none. */
-	memset(&tb_cio_test_dock, 0, sizeof(tb_cio_test_dock));
-}
-
 static int tb_switch_sleep_cio_frames(struct tb_switch *sw)
 {
 	struct tb_port *port;
@@ -3888,45 +3866,19 @@ static int tb_switch_sleep_cio_frames(struct tb_switch *sw)
 	ret = tb_sw_write(sw, &val, TB_CFG_SWITCH, ROUTER_CS_5, 1);
 	if (ret)
 		return ret;
-	tb_cio_test_dock.route = tb_route(sw);
-	tb_cio_test_dock.bit = ktime_get();
 	ret = usb4_switch_set_sleep(sw);
-	tb_cio_test_dock.ready = ktime_get();
-	tb_cio_test_dock.ret = ret;
-	if (!ret && apple_t6050_sleep_described())
+	if (!ret)
 		msleep(TB_CIO_MACOS_HOST_AFTER_DOCK_MS);
 	return ret;
 }
 
 /*
- * TEST (sv6u2): what tb_switch_cio_macos_host_state() found and left: the first link's two
- * LANE_ADP_CS_1 words read before and after its roles are given, and each DP IN adapter's
- * ADP_DP_CS_3 read before and after. Nothing is printed before the routers' frames: the
- * connection manager prints it behind the host's request, once its outcome is known.
+ * TEST (sv6u3): the last tb_switch_cio_pm_roles() that applied: the link's two LANE_ADP_CS_1
+ * words before and after. Each one prints its own line.
  */
 static struct {
-	struct tb_port *down, *up;
-	u32 down_was, down_now, up_was, up_now;
-	int lane_reads;
-	unsigned int n_dpin;
-	u8 dpin[4];
-	u32 dpin_was[4], dpin_now[4];
-	int ret;
-	bool set;
-	ktime_t at;
-} tb_cio_test_host;
-
-/*
- * TEST (sv6u3): the last tb_switch_cio_pm_roles() that applied: who called it, when, and
- * the link's two LANE_ADP_CS_1 words before and after. Each one prints its own line; the
- * last is printed again behind the host's request, against the words at the sleep entry.
- */
-static struct {
-	void *caller;
-	ktime_t at;
 	unsigned int count;
 	u32 down_was, down_now, up_was, up_now;
-	int ret;
 } tb_cio_test_roles;
 
 static void tb_cio_test_roles_words(struct tb_switch *sw, u32 *down, u32 *up)
@@ -3957,9 +3909,6 @@ static void tb_cio_test_roles_done(struct tb_switch *sw, int ret, void *caller)
 	u32 dt[3], ut[3];
 
 	tb_cio_test_roles_words(sw, &tb_cio_test_roles.down_now, &tb_cio_test_roles.up_now);
-	tb_cio_test_roles.caller = caller;
-	tb_cio_test_roles.at = ktime_get();
-	tb_cio_test_roles.ret = ret;
 	tb_cio_test_roles.count++;
 	tb_cio_test_roles_tmu(d, dt);
 	tb_cio_test_roles_tmu(u, ut);
@@ -3971,43 +3920,6 @@ static void tb_cio_test_roles_done(struct tb_switch *sw, int ret, void *caller)
 		   tb_cio_test_roles.up_was, tb_cio_test_roles.up_now,
 		   tb_cio_test_roles.up_now & LANE_ADP_CS_1_PMS ? "secondary" : "PRIMARY",
 		   dt[0], dt[1], dt[2], ut[0], ut[1], ut[2]);
-}
-
-static void tb_cio_test_host_lane(struct tb_port *down, struct tb_switch *sw, bool after)
-{
-	struct tb_port *up = tb_upstream_port(sw);
-	u32 d = 0, u = 0;
-
-	/* The first link only: J714s has one per port. */
-	if (tb_cio_test_host.down && tb_cio_test_host.down != down)
-		return;
-	tb_cio_test_host.down = down;
-	tb_cio_test_host.up = up;
-	tb_cio_test_host.lane_reads |=
-		tb_port_read(down, &d, TB_CFG_PORT, down->cap_phy + LANE_ADP_CS_1, 1) |
-		tb_port_read(up, &u, TB_CFG_PORT, up->cap_phy + LANE_ADP_CS_1, 1);
-	if (after) {
-		tb_cio_test_host.down_now = d;
-		tb_cio_test_host.up_now = u;
-	} else {
-		tb_cio_test_host.down_was = d;
-		tb_cio_test_host.up_was = u;
-	}
-}
-
-static void tb_cio_test_host_dpin(struct tb_port *port, u32 was)
-{
-	unsigned int n = tb_cio_test_host.n_dpin;
-	u32 now = was;
-
-	if (n >= ARRAY_SIZE(tb_cio_test_host.dpin))
-		return;
-	if (was & ADP_DP_CS_3_HPDC)
-		tb_port_read(port, &now, TB_CFG_PORT, port->cap_adap + ADP_DP_CS_3, 1);
-	tb_cio_test_host.dpin[n] = port->port;
-	tb_cio_test_host.dpin_was[n] = was;
-	tb_cio_test_host.dpin_now[n] = now;
-	tb_cio_test_host.n_dpin = n + 1;
 }
 
 /*
@@ -4030,18 +3942,13 @@ static int tb_switch_cio_macos_host_state(struct tb_switch *sw)
 {
 	struct tb_port *port;
 	unsigned int i;
-	u32 val, was;
+	u32 val;
 	int ret;
 
-	memset(&tb_cio_test_host, 0, sizeof(tb_cio_test_host));	/* TEST */
-	tb_cio_test_host.set = true;	/* TEST */
-	tb_cio_test_host.at = ktime_get();	/* TEST (sv6u3) */
 	tb_switch_for_each_port(sw, port) {
 		if (!tb_port_has_remote(port))
 			continue;
-		tb_cio_test_host_lane(port, port->remote->sw, false);	/* TEST */
 		ret = tb_switch_clx_pm_roles(port->remote->sw);
-		tb_cio_test_host_lane(port, port->remote->sw, true);	/* TEST */
 		if (ret)
 			return ret;
 	}
@@ -4052,82 +3959,14 @@ static int tb_switch_cio_macos_host_state(struct tb_switch *sw)
 		ret = tb_port_read(port, &val, TB_CFG_PORT, port->cap_adap + ADP_DP_CS_3, 1);
 		if (ret)
 			return ret;
-		was = val;	/* TEST */
-		if (!(val & ADP_DP_CS_3_HPDC)) {
-			tb_cio_test_host_dpin(port, was);	/* TEST */
+		if (!(val & ADP_DP_CS_3_HPDC))
 			continue;
-		}
 		val &= ~ADP_DP_CS_3_HPDC;
 		ret = tb_port_write(port, &val, TB_CFG_PORT, port->cap_adap + ADP_DP_CS_3, 1);
-		tb_cio_test_host_dpin(port, was);	/* TEST */
 		if (ret)
 			return ret;
 	}
 	return 0;
-}
-
-/*
- * TEST (sv6u2): printed behind the host's request. After a refusal the host router is awake
- * and its words are read once more (the device routers may be asleep or gone: not read);
- * after the firmware's sleep nothing more is read.
- */
-void tb_switch_cio_test_host(struct tb *tb, bool slept)
-{
-	char dpin[192] = "", again[192] = "";
-	struct tb_port *down = tb_cio_test_host.down;
-	size_t at = 0;
-	unsigned int i;
-	u32 val;
-
-	if (!tb_cio_test_host.set)
-		return;
-	for (i = 0; i < tb_cio_test_host.n_dpin; i++)
-		at += scnprintf(dpin + at, sizeof(dpin) - at, "%sDP IN %u ADP_DP_CS_3 %#x -> %#x%s",
-				i ? ", " : "", tb_cio_test_host.dpin[i],
-				tb_cio_test_host.dpin_was[i], tb_cio_test_host.dpin_now[i],
-				tb_cio_test_host.dpin_now[i] & ADP_DP_CS_3_HPDC ? " (STILL SET)" : "");
-	if (!tb_cio_test_host.n_dpin)
-		scnprintf(dpin, sizeof(dpin), "no DP IN adapter");
-	if (slept) {
-		scnprintf(again, sizeof(again), "the host router asleep: not read again");
-	} else {
-		at = scnprintf(again, sizeof(again), "read again behind the refusal:");
-		if (down && !tb_port_read(down, &val, TB_CFG_PORT, down->cap_phy + LANE_ADP_CS_1, 1))
-			at += scnprintf(again + at, sizeof(again) - at, " host LANE_ADP_CS_1 %#x (PM %s)",
-					val, val & LANE_ADP_CS_1_PMS ? "secondary" : "primary");
-		for (i = 0; i < tb_cio_test_host.n_dpin; i++) {
-			struct tb_port *port = &tb->root_switch->ports[tb_cio_test_host.dpin[i]];
-
-			if (!tb_port_read(port, &val, TB_CFG_PORT, port->cap_adap + ADP_DP_CS_3, 1))
-				at += scnprintf(again + at, sizeof(again) - at, ", DP IN %u ADP_DP_CS_3 %#x",
-						port->port, val);
-		}
-	}
-	tb_info(tb, "TEST sv6u2: the host router's adapters before the routers' sleep bits, as macOS has them (mxt6, mxt6b, four sleeps) (%d): link %llx:%u <-> %llx:%u PM roles: LANE_ADP_CS_1 %#x -> %#x on the host (PM %s), %#x -> %#x on the device router (PM %s) (reads %d) (macOS: 0x0822001e on the host, primary, set at its enumeration, and 0x4822001e on the dock, secondary; sv6u1: 0x4822001e on both, both secondary); HPD clear given back: %s (macOS: 0x200 read, 0x0 written one 12 ms period after its HPD clear; sv6u1: 0x200 left set); %s\n",
-		tb_cio_test_host.ret,
-		down ? tb_route(down->sw) : 0ULL, down ? down->port : 0,
-		tb_cio_test_host.up ? tb_route(tb_cio_test_host.up->sw) : 0ULL,
-		tb_cio_test_host.up ? tb_cio_test_host.up->port : 0,
-		tb_cio_test_host.down_was, tb_cio_test_host.down_now,
-		tb_cio_test_host.down_now & LANE_ADP_CS_1_PMS ? "SECONDARY" : "primary",
-		tb_cio_test_host.up_was, tb_cio_test_host.up_now,
-		tb_cio_test_host.up_now & LANE_ADP_CS_1_PMS ? "secondary" : "PRIMARY",
-		tb_cio_test_host.lane_reads, dpin, again);
-	/* TEST (sv6u3): the roles' last write before the sleep entry, and whether they held. */
-	if (tb_cio_test_roles.count)
-		tb_info(tb, "TEST sv6u3: the link's PM roles before the routers' sleep bits: last given %lld ms before the sleep entry by %pS (#%u since boot) (%d), leaving %#x on the host and %#x on the device router; at the sleep entry %#x and %#x: %s (macOS: given at each enumeration and again at the start of its sleep entry, 0.36 s before the dock's sleep bit; sv6u2: given only 25 ms before the request, its sleep not run)\n",
-			ktime_ms_delta(tb_cio_test_host.at, tb_cio_test_roles.at),
-			tb_cio_test_roles.caller, tb_cio_test_roles.count, tb_cio_test_roles.ret,
-			tb_cio_test_roles.down_now, tb_cio_test_roles.up_now,
-			tb_cio_test_host.down_was, tb_cio_test_host.up_was,
-			tb_cio_test_host.down_was == tb_cio_test_roles.down_now &&
-			tb_cio_test_host.up_was == tb_cio_test_roles.up_now ? "held" : "CHANGED");
-	else
-		tb_info(tb, "TEST sv6u3: the link's PM roles were never given at an enumeration, a wake or a sleep's prepare before the routers' sleep bits\n");
-	/* TEST (sv6u4): the CL states' last cycle, and the firmware's lines for it. */
-	tb_clx_test_sleep_report(tb, tb_cio_test_host.at);
-	/* Taken once a sleep. */
-	memset(&tb_cio_test_host, 0, sizeof(tb_cio_test_host));
 }
 
 /* TEST (J714s): set once a link's CL-state cycle fails; then the links get their roles only. */
@@ -4175,7 +4014,7 @@ int tb_switch_cio_pm_roles(struct tb_switch *sw)
 
 	if (!parent || tb_route(parent) || !(parent->quirks & QUIRK_NO_CLX) ||
 	    !(sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) || !tb_switch_is_usb4(parent) ||
-	    !tb_switch_is_usb4(sw) || !apple_t6050_sleep_described())
+	    !tb_switch_is_usb4(sw))
 		return 0;
 	/* TEST (sv6u3) */
 	tb_cio_test_roles_words(sw, &tb_cio_test_roles.down_was, &tb_cio_test_roles.up_was);
@@ -4213,9 +4052,8 @@ int tb_switch_suspend_cio(struct tb_switch *sw)
 	if (ret)
 		return ret;
 	if ((sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) && tb_switch_is_usb4(sw) &&
-	    !tb_route(sw) && apple_t6050_sleep_described()) {
+	    !tb_route(sw)) {
 		ret = tb_switch_cio_macos_host_state(sw);
-		tb_cio_test_host.ret = ret;	/* TEST */
 		if (ret)
 			return ret;
 	}

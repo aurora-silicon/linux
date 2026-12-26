@@ -316,11 +316,6 @@ impl Packet {
         }
     }
 
-    /// Dependency-bearing packets remain on the scheduler publication path.
-    pub(crate) fn has_dependencies(&self) -> bool {
-        self.inputs().next().is_some() || self.producers.is_some()
-    }
-
     /// The fences checked on the host before publication: the command's own, then its
     /// submission's inputs.
     fn inputs(&self) -> impl Iterator<Item = &Fence> {

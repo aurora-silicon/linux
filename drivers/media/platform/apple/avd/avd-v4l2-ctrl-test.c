@@ -272,6 +272,70 @@ static void avd_same_codec_reselect_10bit_test(struct kunit *test)
 			V4L2_PIX_FMT_P010);
 }
 
+/* Each codec accepts the values its format controls start with. */
+static void avd_initial_values_accepted_test(struct kunit *test)
+{
+	static const struct {
+		u32 fourcc;
+		u32 id;
+	} codecs[] = {
+		{ V4L2_PIX_FMT_H264_SLICE, V4L2_CID_STATELESS_H264_SPS },
+		{ V4L2_PIX_FMT_HEVC_SLICE, V4L2_CID_STATELESS_HEVC_SPS },
+		{ V4L2_PIX_FMT_VP9_FRAME, V4L2_CID_STATELESS_VP9_FRAME },
+		{ V4L2_PIX_FMT_AV1_FRAME, V4L2_CID_STATELESS_AV1_SEQUENCE },
+	};
+	struct avd_v4l2_test *t = test->priv;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(codecs); i++) {
+		const struct avd_coded_fmt_desc *desc;
+		struct v4l2_ctrl *ctrl;
+
+		desc = avd_find_coded_fmt_desc(&t->ctx, codecs[i].fourcc);
+		KUNIT_ASSERT_NOT_NULL(test, desc);
+		ctrl = v4l2_ctrl_find(&t->ctx.ctrl_hdl, codecs[i].id);
+		KUNIT_ASSERT_NOT_NULL(test, ctrl);
+		memcpy(ctrl->p_new.p, ctrl->p_cur.p,
+		       ctrl->elems * ctrl->elem_size);
+		KUNIT_EXPECT_EQ_MSG(test, desc->ops->try_ctrl(&t->ctx, ctrl), 0,
+				    "%s", ctrl->name);
+		/* They select no format: every CAPTURE format stays available. */
+		KUNIT_EXPECT_EQ(test, avd_test_select(test, codecs[i].fourcc),
+				AVD_IMG_FMT_ANY);
+	}
+}
+
+/*
+ * A client that never sets the HEVC slices leaves the control at its initial
+ * value, one zeroed slice. No picture may go to the decoder with that.
+ */
+static void avd_hevc_slices_never_set_test(struct kunit *test)
+{
+	static const struct v4l2_ctrl_hevc_sps sps = {
+		.pic_width_in_luma_samples = 1920,
+		.pic_height_in_luma_samples = 1080,
+		.log2_diff_max_min_luma_coding_block_size = 3,
+		.chroma_format_idc = 1,
+	};
+	static const struct v4l2_ctrl_hevc_pps pps = {};
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct avd_v4l2_test *t = test->priv;
+	struct v4l2_ctrl *ctrl;
+
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	decode->num_active_dpb_entries = 1;
+	ctrl = v4l2_ctrl_find(&t->ctx.ctrl_hdl,
+			      V4L2_CID_STATELESS_HEVC_SLICE_PARAMS);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl);
+	KUNIT_ASSERT_EQ(test, ctrl->elems, 1);
+	KUNIT_EXPECT_EQ(test,
+			avd_hevc_check_slices(&sps, &pps, decode,
+					      ctrl->p_cur.p_hevc_slice_params,
+					      ctrl->elems, NULL, 0, 1000),
+			-EINVAL);
+}
+
 static struct kunit_case avd_v4l2_ctrl_test_cases[] = {
 	KUNIT_CASE(avd_vp9_frame_before_switch_test),
 	KUNIT_CASE(avd_vp9_frame_default_test),
@@ -280,6 +344,8 @@ static struct kunit_case avd_v4l2_ctrl_test_cases[] = {
 	KUNIT_CASE(avd_hevc_sps_before_switch_test),
 	KUNIT_CASE(avd_av1_seq_before_switch_test),
 	KUNIT_CASE(avd_same_codec_reselect_10bit_test),
+	KUNIT_CASE(avd_initial_values_accepted_test),
+	KUNIT_CASE(avd_hevc_slices_never_set_test),
 	{}
 };
 

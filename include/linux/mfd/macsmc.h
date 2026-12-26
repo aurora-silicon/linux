@@ -176,17 +176,13 @@ struct apple_smc {
 	/* MBSW at the last wake: what the SMC had woken the AP for. */
 	u64 wake_record;
 	/*
-	 * J714s: dark wakes since the last full wake (for a port or the radio alone), those for the
+	 * Dark wakes since the last full wake (for a port or the radio alone), those for the
 	 * radio alone among them, and when the last sleep began.
 	 */
 	unsigned int dark_wakes, radio_dark_wakes;
-	/* MBSW bits that, alone, are a dark wake (apple,dark-wake-reasons) */
-	u64 dark_wake_mask;
 	ktime_t sleep_entry_boot, sleep_entry_mono;
-	/* MBSW's bits as this SoC numbers them, from the probe. */
+	/* MBSW's bits as the board's device tree numbers them, from the probe. */
 	const struct apple_smc_wake_reason *wake_reasons;
-	/* wake_reasons came from the board's device tree, not a built-in table */
-	bool wake_reasons_described;
 
 	struct completion init_done;
 	enum apple_smc_boot_stage boot_stage;

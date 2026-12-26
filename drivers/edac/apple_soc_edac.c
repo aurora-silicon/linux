@@ -560,6 +560,7 @@ VISIBLE_IF_KUNIT void apple_soc_edac_rearm(struct work_struct *work)
 		if (!irq_data->irq_enabled && !irq_data->deferred_backoff_ms)
 			irq_data->deferred_backoff_ms =
 				irq_data->pending_backoff_ms ?: irq_data->backoff_ms;
+		irq_data->pending_backoff_ms = 0;
 		mutex_unlock(&irq_data->irq_lock);
 		return;
 	}
@@ -1190,7 +1191,8 @@ static int apple_soc_edac_resume_noirq(struct device *dev)
 
 VISIBLE_IF_KUNIT const struct dev_pm_ops apple_soc_edac_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(apple_soc_edac_suspend, apple_soc_edac_resume)
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, apple_soc_edac_resume_noirq)
+	.resume_noirq = pm_sleep_ptr(apple_soc_edac_resume_noirq),
+	.restore_noirq = pm_sleep_ptr(apple_soc_edac_resume_noirq),
 };
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_pm_ops);
 

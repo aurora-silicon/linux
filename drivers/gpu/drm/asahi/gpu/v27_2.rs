@@ -898,23 +898,67 @@ impl RootV27_2 {
     /// result says it may mix two ticks (`false`).
     fn perf_snapshot(&self)
         -> Result<([u32; g14_v27_2_abi::PERF_WORDS.len()], [u32; 3], bool)> {
-        use g14_v27_2_abi::{PERF_WORDS, POWER_AVERAGE_MW, POWER_LIMIT_LOSS, POWER_SEQUENCE};
-        const TRIES: usize = 4;
+        use g14_v27_2_abi::{PERF_WORDS, POWER_AVERAGE_MW, POWER_LIMIT_LOSS};
         let mut words = [0; PERF_WORDS.len()];
         let mut power = [0; 3];
-        for _ in 0..TRIES {
-            let before = Self::fresh_word(&self.power, POWER_SEQUENCE)?;
-            for (word, value) in PERF_WORDS.iter().zip(words.iter_mut()) {
-                let at = self.layout.controller_at(word.offset).ok_or(EINVAL)?;
-                *value = Self::fresh_word(&self.controller, at)?;
+        let (sequence, settled) = self.read_tick(|| {
+            for (index, value) in words.iter_mut().enumerate() {
+                *value = self.perf_word(index)?;
             }
-            power = [before, Self::fresh_word(&self.power, POWER_LIMIT_LOSS)?,
-                     Self::fresh_word(&self.power, POWER_AVERAGE_MW)?];
-            if before & 1 == 0 && Self::fresh_word(&self.power, POWER_SEQUENCE)? == before {
-                return Ok((words, power, true));
+            power[1] = Self::fresh_word(&self.power, POWER_LIMIT_LOSS)?;
+            power[2] = Self::fresh_word(&self.power, POWER_AVERAGE_MW)?;
+            Ok(())
+        })?;
+        power[0] = sequence;
+        Ok((words, power, settled))
+    }
+
+    /// The power tick's sequence count: odd while a tick updates the controller.
+    pub(crate) fn tick_sequence(&self) -> Result<u32> {
+        Self::fresh_word(&self.power, g14_v27_2_abi::POWER_SEQUENCE)
+    }
+
+    /// Word `index` of `g14_v27_2_abi::PERF_WORDS`.
+    fn perf_word(&self, index: usize) -> Result<u32> {
+        let word = g14_v27_2_abi::PERF_WORDS.get(index).ok_or(EINVAL)?;
+        Self::fresh_word(&self.controller, self.layout.controller_at(word.offset).ok_or(EINVAL)?)
+    }
+
+    /// Runs `read` until no power tick ran during it. Returns the tick's sequence count and
+    /// whether that worked: after the last try `read` may have mixed two ticks.
+    fn read_tick(&self, mut read: impl FnMut() -> Result) -> Result<(u32, bool)> {
+        const TRIES: usize = 4;
+        let mut before = 0;
+        for _ in 0..TRIES {
+            before = self.tick_sequence()?;
+            read()?;
+            if before & 1 == 0 && self.tick_sequence()? == before {
+                return Ok((before, true));
             }
         }
-        Ok((words, power, false))
+        Ok((before, false))
+    }
+
+    /// The sequence count and the words of the last power tick that `g14_v27_2_abi::Usage` is
+    /// made from, from memory only. `None` when every try met a tick in progress.
+    pub(crate) fn usage_words(&self) -> Result<Option<(u32, [u32; 4])>> {
+        const WORDS: [usize; 4] = [
+            g14_v27_2_abi::perf_index("busy_pct"), g14_v27_2_abi::perf_index("state"),
+            g14_v27_2_abi::perf_index("target"), g14_v27_2_abi::perf_index("power_mw"),
+        ];
+        let mut words = [0; WORDS.len()];
+        let (sequence, settled) = self.read_tick(|| {
+            for (index, value) in WORDS.iter().zip(words.iter_mut()) {
+                *value = self.perf_word(*index)?;
+            }
+            Ok(())
+        })?;
+        Ok(settled.then_some((sequence, words)))
+    }
+
+    /// The frequency of a performance state, in Hz; zero where the table has none.
+    pub(crate) fn pstate_hz(&self, state: u32) -> u64 {
+        self.graph.dyncfg.pwr.perf_states.get(state as usize).map_or(0, |s| u64::from(s.freq_hz))
     }
 
     /// Logs the firmware's last operating-point decision (`perf_snapshot`), from memory only.

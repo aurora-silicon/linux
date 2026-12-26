@@ -94,7 +94,7 @@ for label, body, negative in [('prepare', prefix, False),
                               ('prepare-late-only-dpms', prefix.replace('dcp_v27_dpms_prepare(dcp, deep_v27 || early)', 'dcp_v27_dpms_prepare(dcp, deep_v27)'), True)]:
     run(label, pre + body + '\nreturn 42;\n}\n' + tests, negative)
 
-sleep = (A / 'dcp-v27-sleep.inc').read_text()
+sleep = (A / 'dcp-v27-sleep.c').read_text()
 endpoints = re.search(r'static const u8 v27_sleep_endpoints\[\] = \{.*?\};\n', sleep, re.S)[0]
 check = function(sleep, 'dcp_v27_sleep_endpoints_check')
 opener = function(sleep, 'dcp_v27_sleep_endpoints_open')

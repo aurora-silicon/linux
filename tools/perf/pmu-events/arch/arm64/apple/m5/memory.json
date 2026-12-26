@@ -1,0 +1,70 @@
+[
+    {
+        "ArchStdEvent": "MEM_ACCESS"
+    },
+    {
+        "ArchStdEvent": "MEM_ACCESS_RD"
+    },
+    {
+        "ArchStdEvent": "MEM_ACCESS_WR"
+    },
+    {
+        "ArchStdEvent": "MEM_ACCESS_CHECKED"
+    },
+    {
+        "ArchStdEvent": "MEM_ACCESS_CHECKED_RD"
+    },
+    {
+        "ArchStdEvent": "MEM_ACCESS_CHECKED_WR"
+    },
+    {
+        "EventCode": "0x0580",
+        "EventName": "LDST_MEM_ACCESS_CHECKED_X2K",
+        "BriefDescription": "Tag-checked data accesses that needed tags from two 64-byte lines of tags."
+    },
+    {
+        "EventCode": "0x05a6",
+        "EventName": "LD_UNIT_UOP",
+        "BriefDescription": "Micro-ops that went through the load unit."
+    },
+    {
+        "EventCode": "0x05a7",
+        "EventName": "ST_UNIT_UOP",
+        "BriefDescription": "Micro-ops that went through the store unit."
+    },
+    {
+        "EventCode": "0x05b1",
+        "EventName": "LDST_X64_UOP",
+        "BriefDescription": "Load and store micro-ops that crossed a 64-byte boundary."
+    },
+    {
+        "EventCode": "0x05b2",
+        "EventName": "LDST_XPG_UOP",
+        "BriefDescription": "Load and store micro-ops that crossed a 16 KiB page boundary."
+    },
+    {
+        "EventCode": "0x05b3",
+        "EventName": "ATOMIC_OR_EXCLUSIVE_SUCC",
+        "BriefDescription": "Atomic and exclusive instructions that succeeded. Can count too few exclusives when the line was shared at first."
+    },
+    {
+        "EventCode": "0x05b4",
+        "EventName": "ATOMIC_OR_EXCLUSIVE_FAIL",
+        "BriefDescription": "Atomic and exclusive instructions that failed because of contention. Can count too few exclusives when the line was shared at first."
+    },
+    {
+        "EventCode": "0x05e5",
+        "EventName": "ST_NT_UOP",
+        "BriefDescription": "Store micro-ops with a non-temporal hint. Includes loads of the SME engine, which go through the store unit."
+    },
+    {
+        "EventCode": "0x05e6",
+        "EventName": "LD_NT_UOP",
+        "BriefDescription": "Load micro-ops with a non-temporal hint. Does not include loads of the SME engine."
+    },
+    {
+        "EventCode": "0x08c4",
+        "EventName": "ST_MEM_ORDER_VIOL_LD_NONSPEC",
+        "BriefDescription": "Retired store micro-ops that caused a memory order violation with a load."
+    }
+]

@@ -20,7 +20,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-FABRIC = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
+FABRIC = ((ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text() + '\n' +
+          (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-tunnel.c').read_text())
 SESSION = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-session.h').read_text()
 NAMES = ['dcp_t8132_ext_m4_node', 'dcp_is_t8132_ext', 'dcp_t8132_ext_hw',
          'dcp_tunnel_dpin_locked', 'dcp_t8132_tunnel_route_xbar',

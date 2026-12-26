@@ -5,6 +5,7 @@
 
 #include <kunit/device.h>
 #include <kunit/of.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -15,6 +16,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/spmi.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
@@ -707,6 +709,78 @@ static void sn201202x_sleep_mask_plug_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
 }
 
+static unsigned int sn201202x_test_plug_reports;
+
+static void sn201202x_test_plug_changed(struct device *dev)
+{
+	sn201202x_test_plug_reports++;
+}
+
+static void sn201202x_test_clear_dark_wake(void *unused)
+{
+	pm_suspend_clear_flags();
+}
+
+static struct sn201202x_test *sn201202x_test_dark_wake_port(struct kunit *test)
+{
+	struct sn201202x_test *t;
+
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_APPLE_SOC_SLEEP disabled");
+
+	t = sn201202x_test_wake_port(test);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_clear_dark_wake,
+							NULL), 0);
+	kunit_activate_static_stub(test, apple_sleep_plug_changed, sn201202x_test_plug_changed);
+	return t;
+}
+
+/* One sleep and its wake, with @event latched meanwhile. Returns the resume's reports of a cable. */
+static unsigned int sn201202x_test_plug_wake(struct sn201202x_test *t, bool dark, u64 event,
+					     int wakeup_error)
+{
+	pm_suspend_clear_flags();
+	t->wakeup_error = 0;
+	KUNIT_ASSERT_EQ(t->test, sn201202x_suspend(t->dev), 0);
+	t->event = cpu_to_le64(event);
+	t->wakeup_error = wakeup_error;
+	if (dark)
+		pm_set_dark_wake();
+	sn201202x_test_plug_reports = 0;
+	KUNIT_EXPECT_EQ(t->test, sn201202x_resume(t->dev), wakeup_error);
+	return sn201202x_test_plug_reports;
+}
+
+/* In a dark wake the port reports a plug event, or that it can't be read, and nothing else. */
+static void sn201202x_dark_wake_plug_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_dark_wake_port(test);
+
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true,
+						       APPLE_CD_REG_INT_DATA_STATUS_UPDATE, 0), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, APPLE_CD_REG_INT_PLUG_EVENT, 0),
+			1);
+	/* Still latched, for the resume work */
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->event), APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, 0, -EIO), 1);
+}
+
+/* A plug event that the wake's first reads took counts for that wake, and for no later one. */
+static void sn201202x_dark_wake_taken_event_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_dark_wake_port(test);
+
+	t->sn.cd.plug_moved = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, 0, 0), 1);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, 0, 0), 0);
+
+	/* A full wake forgets it too. */
+	t->sn.cd.plug_moved = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, false, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, 0, 0), 0);
+}
+
 static unsigned int sn201202x_test_refreshes;
 static enum typec_contaminant sn201202x_test_contaminant;
 
@@ -793,6 +867,34 @@ static void sn201202x_sleep_mask_entry_reset_test(struct kunit *test)
 	KUNIT_EXPECT_NE(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
 	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
 	KUNIT_EXPECT_FALSE(test, t->sn.cd.tps.sleep_masked);
+}
+
+/* A reset during the entry loses a wet port's mitigation: no sleep before it is set again. */
+static void sn201202x_sleep_mask_wet_reset_test(struct kunit *test)
+{
+	static const struct tipd_contaminant_ops ops = {
+		.refresh = sn201202x_test_refresh,
+	};
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	tps->contaminant_ops = &ops;
+	tps->contaminant = TYPEC_CONTAMINANT_LIQUID;
+	t->sn.ldcm_mitigated = true;
+	t->sn.cd.sleep_plug = false;
+
+	/* Wet and mitigated: it may sleep */
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+
+	t->mask = 0;
+	t->event = cpu_to_le64(BIT_ULL(63));
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 1);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	tps->contaminant_ops = NULL;
 }
 
 /* The mask is put back after a failed suspend, and after a wake that failed it is set up again. */
@@ -2314,9 +2416,12 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_watched_sleep_from_idle_test),
 	KUNIT_CASE(sn201202x_sleep_mask_test),
 	KUNIT_CASE(sn201202x_sleep_mask_plug_test),
+	KUNIT_CASE(sn201202x_dark_wake_plug_test),
+	KUNIT_CASE(sn201202x_dark_wake_taken_event_test),
 	KUNIT_CASE(sn201202x_sleep_mask_liquid_test),
 	KUNIT_CASE(sn201202x_sleep_mask_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_entry_reset_test),
+	KUNIT_CASE(sn201202x_sleep_mask_wet_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_failure_test),
 	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
 	KUNIT_CASE(sn201202x_select_irq_test),

@@ -52,8 +52,8 @@ static int dev_err_probe(struct device *d,int e,const char *fmt,...){return e;}
 static u32 readl(void *p){u32 x;memcpy(&x,p,4);return x;}
 static void writel(u32 x,void *p){assert(x&16);note('R');memcpy(p,&x,4);}
 static int dcp_pin_live_session(struct apple_dcp *d){return step('P');}
-static const int rtkit_ops;
-static void *apple_rtkit_init(struct device *dev,struct apple_dcp *d,const char *name,int channel,const int *ops){assert(!strcmp(name,"mbox")&&!channel&&ops==&rtkit_ops);return step('I')?ERR_PTR(-EIO):d;}
+static const int dcp_rtkit_ops;
+static void *apple_rtkit_init(struct device *dev,struct apple_dcp *d,const char *name,int channel,const int *ops){assert(!strcmp(name,"mbox")&&!channel&&ops==&dcp_rtkit_ops);return step('I')?ERR_PTR(-EIO):d;}
 static void dcp_release_rtkit(void *d){}
 static int devm_add_action_or_reset(struct device *d,void (*action)(void *),void *p){return step('A');}
 static int apple_rtkit_wake(void *r){return step('W');}
@@ -146,7 +146,7 @@ int main(void){
 }
 ''')
 # Deferred OPEN executes only after A401, including ops without a prepare/revalidate hook.
-s=(R/'drivers/gpu/drm/apple/afk.c').read_text()
+s=(R/'drivers/gpu/drm/apple/afk-epic.c').read_text()
 pre3=pre[:pre.index('struct device {')]+r'''
 #define kfree(p) ((void)0)
 #define dev_err(...) ((void)0)

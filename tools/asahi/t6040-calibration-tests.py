@@ -126,6 +126,7 @@ mod g17 {
             ("apple,max-power-mw", 200_001),
             ("apple,perf-base-pstate", 0),
             ("apple,perf-base-pstate", 2),
+            ("apple,perf-base-pstate", 11),
             ("apple,cs-leak-coef", 0x00000000),
             ("apple,cs-leak-coef", 0x3f7fffff),
             ("apple,cs-leak-coef", 0x47800000),
@@ -213,6 +214,14 @@ mod g17 {
         assert_eq!(chip.active_mcc_mask, Some(0x3f));
         assert_eq!(chip.aon_table, Some(aon));
         assert!(chip.check_cores(&[0x3db, 0x3db, 0x3db, 0x3db]).is_ok());
+
+        // 40-core J575C v2 handoff: perf-base-pstate is 3 (4 zero relative entries),
+        // which must parse instead of failing on a hard-coded base == 1 check.
+        let mut base3 = node.clone();
+        base3.0.insert("apple,perf-base-pstate".to_string(), vec![3]);
+        base3.0.insert("apple,perf-relative-b".to_string(), vec![0,0,0,0,16,33,49,65,74,86,100,0,0,0,0,0]);
+        let chip3 = read_req(base3.clone()).unwrap();
+        assert_eq!(chip3.perf.relative_b, [0, 0, 0, 0, 16, 33, 49, 65, 74, 86, 100]);
         assert!(chip.check_cores(&[0x3ff, 0x3ff, 0x3ff, 0x3ff]).is_err());
         assert!(chip.check_cores(&[0x3db, 0x3db]).is_err());
 
@@ -269,7 +278,7 @@ mod g17 {
             ("apple,max-power-mw", vec![0]),
             ("apple,max-power-mw", vec![250_001]),
             ("apple,perf-base-pstate", vec![0]),
-            ("apple,perf-base-pstate", vec![2]),
+            ("apple,perf-base-pstate", vec![11]),
             ("apple,perf-relative-a", vec![0,10,18,25,31,40,50,62,70,78,99,0,0,0,0,0]),
             ("apple,perf-relative-a", vec![0,10,18,25,24,40,50,62,70,78,100,0,0,0,0,0]),
             ("apple,perf-relative-b", vec![0,5,7,14,21,35,50,64,78,92,100,0,0,0,0,0]),

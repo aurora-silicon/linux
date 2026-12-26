@@ -3,8 +3,8 @@
 """Run the firmware-27 late display stop's RTKit check and atomic idle against a fake mailbox.
 
 The bodies of apple_rtkit_v27_check() and apple_rtkit_v27_idle_atomic() are compiled from
-drivers/soc/apple/rtkit-v27-late.inc, the RTKit constants and apple_rtkit_oslog_owed_msg()
-and notification classifier from rtkit.c. The fake firmware answers the AP and IOP power-state requests and can put
+drivers/soc/apple/rtkit-v27-late.c, the scope and RTKit constants from rtkit-internal.h and
+rtkit.c, apple_rtkit_oslog_owed_msg() and the notification classifier from rtkit.c. The fake firmware answers the AP and IOP power-state requests and can put
 system notifications or application traffic into the receive queue at any point.
 
 Cases: before the commit a pending message refuses (kept for the disarm); after the commit
@@ -29,7 +29,8 @@ ap.add_argument('--fail-foreign', action='store_true')
 args = ap.parse_args()
 
 root = Path(__file__).resolve().parents[2]
-inc = (root / 'drivers/soc/apple/rtkit-v27-late.inc').read_text()
+late = (root / 'drivers/soc/apple/rtkit-v27-late.c').read_text()
+internal = (root / 'drivers/soc/apple/rtkit-internal.h').read_text()
 rtkit = (root / 'drivers/soc/apple/rtkit.c').read_text()
 
 
@@ -41,11 +42,11 @@ def function(src, sig):
 
 
 def scope_struct():
-    a = inc.index('struct apple_rtkit_v27_scope {')
-    return inc[a:inc.index('};', a) + 2]
+    a = internal.index('struct apple_rtkit_v27_scope {')
+    return internal[a:internal.index('};', a) + 2]
 
 
-consts = [line for line in (root / "drivers/soc/apple/rtkit-internal.h").read_text().splitlines()
+consts = [line for line in internal.splitlines()
           if line.startswith("#define APPLE_RTKIT_APP_ENDPOINT_START ")]
 for name in ['APPLE_RTKIT_PWR_STATE_IDLE', 'APPLE_RTKIT_PWR_STATE_ON', 'APPLE_RTKIT_EP_MGMT',
              'APPLE_RTKIT_EP_CRASHLOG', 'APPLE_RTKIT_EP_SYSLOG', 'APPLE_RTKIT_EP_OSLOG',
@@ -53,16 +54,16 @@ for name in ['APPLE_RTKIT_PWR_STATE_IDLE', 'APPLE_RTKIT_PWR_STATE_ON', 'APPLE_RT
              'APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE', 'APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK',
              'APPLE_RTKIT_MGMT_SET_AP_PWR_STATE', 'APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK',
              'APPLE_RTKIT_MGMT_IDLE_NOTIFY']:
-    m = re.search(r'\b' + name + r' = (0x[0-9a-fA-F]+|[0-9]+),', rtkit)
+    m = re.search(r'\b' + name + r' = (0x[0-9a-fA-F]+|[0-9]+),', internal)
     consts.append(f'#define {name} {m.group(1)}')
 for name in ['APPLE_RTKIT_MGMT_TYPE', 'APPLE_RTKIT_MGMT_PWR_STATE', 'APPLE_RTKIT_SYSLOG_TYPE',
              'APPLE_RTKIT_SYSLOG_LOG', 'APPLE_RTKIT_OSLOG_TYPE', 'APPLE_RTKIT_OSLOG_LOG',
              'APPLE_RTKIT_IOREPORT_UNKNOWN1', 'APPLE_RTKIT_IOREPORT_UNKNOWN2']:
-    m = re.search(r'#define ' + name + r' (.+)', rtkit)
+    m = re.search(r'#define ' + name + r' (.+)', internal + rtkit)
     consts.append(f'#define {name} {m.group(1)}')
 
-check = function(inc, 'int apple_rtkit_v27_check(')
-idle = function(inc, 'int apple_rtkit_v27_idle_atomic(')
+check = function(late, 'int apple_rtkit_v27_check(')
+idle = function(late, 'int apple_rtkit_v27_idle_atomic(')
 if args.consume_committed:
     old = '\tif (committed)\n\t\treturn 0;\n'
     assert check.count(old) == 1
@@ -156,8 +157,8 @@ static int apple_mbox_send_nowait(struct apple_mbox *b, struct apple_mbox_msg m)
 	return 0;
 }
 '''
-owed = function(rtkit, 'static bool apple_rtkit_oslog_owed_msg(') + '\n' + \
-    function(rtkit, 'static bool apple_rtkit_notification_msg(')
+owed = function(rtkit, 'bool apple_rtkit_oslog_owed_msg(') + '\n' + \
+    function(rtkit, 'bool apple_rtkit_notification_msg(')
 
 main = r'''
 static struct apple_mbox mb;

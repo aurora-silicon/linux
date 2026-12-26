@@ -958,6 +958,68 @@ static void test_cfg80211_parse_colocated_ap(struct kunit *test)
 	cfg80211_free_coloc_ap_list(&coloc_ap_list);
 }
 
+struct split_scan_ctx {
+	int ret;
+	int calls;
+	bool known;
+	u32 n_channels;
+};
+
+static int split_scan_op(struct wiphy *wiphy, struct cfg80211_scan_request *req)
+{
+	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+	struct split_scan_ctx *ctx = t_wiphy_ctx(wiphy);
+
+	/* What cfg80211_scan_done() checks if the scan ends right here */
+	ctx->known = rdev->int_scan_req && &rdev->int_scan_req->req == req;
+	ctx->n_channels = req->n_channels;
+	ctx->calls++;
+	return ctx->ret;
+}
+
+/*
+ * The first part of a split scan has a request of its own. It must be recorded
+ * when the driver gets it, and forgotten if the driver refuses it.
+ */
+static void test_split_scan_first_part(struct kunit *test)
+{
+	struct ieee80211_channel chan_6ghz = {
+		.band = NL80211_BAND_6GHZ,
+		.center_freq = 5955,
+	};
+	struct split_scan_ctx ctx = {};
+	struct wiphy *wiphy = T_WIPHY(test, ctx);
+	struct t_wiphy_priv *priv = wiphy_priv(wiphy);
+	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+	struct cfg80211_scan_request_int *req;
+
+	req = kunit_kzalloc(test, struct_size(req, req.channels, 2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	req->req.wiphy = wiphy;
+	req->req.n_channels = 2;
+	req->req.channels[0] = &priv->channels_2ghz[0];
+	req->req.channels[1] = &chan_6ghz;
+
+	priv->ops->scan = split_scan_op;
+	wiphy->flags |= WIPHY_FLAG_SPLIT_SCAN_6GHZ;
+	rdev->scan_req = req;
+
+	KUNIT_EXPECT_EQ(test, cfg80211_scan(rdev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx.n_channels, 1);
+	KUNIT_EXPECT_TRUE(test, ctx.known);
+	KUNIT_EXPECT_NOT_NULL(test, rdev->int_scan_req);
+	kfree(rdev->int_scan_req);
+	rdev->int_scan_req = NULL;
+
+	ctx.ret = -EBUSY;
+	KUNIT_EXPECT_EQ(test, cfg80211_scan(rdev), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 2);
+	KUNIT_EXPECT_NULL(test, rdev->int_scan_req);
+
+	rdev->scan_req = NULL;
+}
+
 static struct kunit_case gen_new_ie_test_cases[] = {
 	KUNIT_CASE_PARAM(test_gen_new_ie, gen_new_ie_gen_params),
 	KUNIT_CASE(test_gen_new_ie_malformed),
@@ -988,6 +1050,7 @@ kunit_test_suite(inform_bss);
 static struct kunit_case scan_6ghz_cases[] = {
 	KUNIT_CASE_PARAM(test_cfg80211_parse_colocated_ap,
 			 cfg80211_parse_colocated_ap_gen_params),
+	KUNIT_CASE(test_split_scan_first_part),
 	{}
 };
 

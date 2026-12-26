@@ -160,15 +160,6 @@ static inline int dcp_m4_call_begin_stream(struct dcp_m4_transaction *state, voi
 	return 0;
 }
 
-static inline int dcp_m4_call_begin(struct dcp_m4_transaction *state, void *rpc,
-				    size_t rpc_size, u32 tag, bool remote,
-				    const void *input, u32 input_size, u32 output_size,
-				    u64 *word)
-{
-	return dcp_m4_call_begin_stream(state, rpc, rpc_size, tag, 0, remote, input,
-					input_size, output_size, word);
-}
-
 /* Firmware may write output, but must not change the owned packet header. */
 static inline int dcp_m4_owned_packet(const void *rpc, const struct dcp_m4_packet *owned,
 				    bool callback)

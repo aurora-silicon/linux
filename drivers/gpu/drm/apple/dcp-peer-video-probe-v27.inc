@@ -204,7 +204,7 @@ static ssize_t peer_video_test_store(struct device *dev,
 		    !dcp->crtc->base.state || !peer->crtc->base.state ||
 		    (install && (dcp->crtc->base.state->active ||
 				 peer->crtc->base.state->active)) || peer->fixed_phy ||
-		    peer->nr_typec_routes || peer->peer_tiling.member ||
+		    peer->active_typec_route || peer->peer_tiling.member ||
 		    dcp->peer_tiling.member ||
 		    dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
 		    peer->fw_compat != DCP_FIRMWARE_V_27_0 ||

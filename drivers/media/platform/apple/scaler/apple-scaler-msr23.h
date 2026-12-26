@@ -123,9 +123,68 @@ struct msr23_built {
 	u32 dst_off[2];
 };
 
+/* AV1 7.18.3.3: film grain template dimensions and synthesis block sizes. */
+#define MSR23_FG_TPL_DIM	64
+#define MSR23_FG_TPL_WORDS	(MSR23_FG_TPL_DIM * MSR23_FG_TPL_DIM / 2)
+#define MSR23_FG_LUT_WORDS	(256 / 4)
+#define AV1_GRAIN_Y_H		73
+#define AV1_GRAIN_Y_W		82
+#define AV1_GRAIN_C_H		38	/* 4:2:0 */
+#define AV1_GRAIN_C_W		44
+
+/* Reusable scratchpad for AV1 film grain template synthesis. */
+struct msr23_fg_scratch {
+	s16 y[AV1_GRAIN_Y_H][AV1_GRAIN_Y_W];
+	s16 cb[AV1_GRAIN_C_H][AV1_GRAIN_C_W];
+	s16 cr[AV1_GRAIN_C_H][AV1_GRAIN_C_W];
+};
+
+/* Parameters determining the three 256-entry AV1 scaling LUTs. */
+struct msr23_fg_lut_key {
+	u8 bd;
+	u8 c_from_y;
+	u8 num_y_points;
+	u8 num_cb_points;
+	u8 num_cr_points;
+	u8 point_y_value[V4L2_AV1_MAX_NUM_Y_POINTS];
+	u8 point_y_scaling[V4L2_AV1_MAX_NUM_Y_POINTS];
+	u8 point_cb_value[V4L2_AV1_MAX_NUM_CB_POINTS];
+	u8 point_cb_scaling[V4L2_AV1_MAX_NUM_CB_POINTS];
+	u8 point_cr_value[V4L2_AV1_MAX_NUM_CR_POINTS];
+	u8 point_cr_scaling[V4L2_AV1_MAX_NUM_CR_POINTS];
+};
+
+/* Parameters determining the three 64x64 AV1 grain templates. */
+struct msr23_fg_tpl_key {
+	u16 grain_seed;
+	u8 bd;
+	u8 y_en;
+	u8 cb_en;
+	u8 cr_en;
+	u8 grain_scale_shift;
+	u8 ar_coeff_lag;
+	u8 ar_coeff_shift_minus_6;
+	u8 ar_coeffs_y_plus_128[V4L2_AV1_AR_COEFFS_SIZE];
+	u8 ar_coeffs_cb_plus_128[V4L2_AV1_AR_COEFFS_SIZE];
+	u8 ar_coeffs_cr_plus_128[V4L2_AV1_AR_COEFFS_SIZE];
+};
+
+/* Per-context cache of packed AV1 film grain scaling LUTs and templates. */
+struct msr23_fg_cache {
+	bool lut_valid;
+	bool tpl_valid;
+	struct msr23_fg_lut_key lut_key;
+	struct msr23_fg_tpl_key tpl_key;
+	u32 lut[3][MSR23_FG_LUT_WORDS];
+	u32 tpl[3][MSR23_FG_TPL_WORDS];
+};
+
 bool msr23_format_ok(u32 fourcc);
 int msr23_check_film_grain(const struct v4l2_ctrl_av1_film_grain *fg);
 int msr23_check(const struct msr23_job *job);
 int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out);
+int msr23_build_cached(const struct msr23_job *job, u32 *img, struct msr23_built *out,
+		       struct msr23_fg_cache *fg_cache,
+		       struct msr23_fg_scratch *fg_scratch);
 
 #endif

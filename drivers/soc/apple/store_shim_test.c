@@ -5,6 +5,8 @@
  */
 
 #include <kunit/test.h>
+#include <linux/bio.h>
+#include <linux/major.h>
 
 /* Exercise live driver iteration without sharing the real platform bus. */
 static const struct bus_type sep_store_test_bus = { .name = "sep-store-test" };
@@ -192,6 +194,69 @@ static void sep_store_requires_a_block_device(struct kunit *test)
 						     &sep_store_test_bus));
 }
 
+#define SEP_STORE_TEST_LEN	4096
+/* Clear of the start of the disk, which the partition scan has read. */
+#define SEP_STORE_TEST_OFF	SZ_1M
+
+static struct file *sep_store_test_ram(void)
+{
+	return bdev_file_open_by_dev(MKDEV(RAMDISK_MAJOR, 0),
+				     BLK_OPEN_READ | BLK_OPEN_WRITE, NULL, NULL);
+}
+
+/*
+ * The disk changes behind the page cache, as it does between the making of a
+ * hibernation image and the resume, while another opener keeps the old pages.
+ */
+static void sep_store_open_drops_cached_records(struct kunit *test)
+{
+	struct file *other, *f;
+	u8 *buf, *disk;
+
+	buf = kunit_kzalloc(test, SEP_STORE_TEST_LEN, GFP_KERNEL);
+	disk = kunit_kzalloc(test, SEP_STORE_TEST_LEN, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, disk);
+
+	other = sep_store_test_ram();
+	if (IS_ERR(other))
+		kunit_skip(test, "no RAM disk (CONFIG_BLK_DEV_RAM)");
+
+	memset(disk, 0x11, SEP_STORE_TEST_LEN);
+	KUNIT_EXPECT_EQ(test, 0, bdev_rw_virt(file_bdev(other),
+					      SEP_STORE_TEST_OFF >> SECTOR_SHIFT, disk,
+					      SEP_STORE_TEST_LEN, REQ_OP_WRITE));
+	KUNIT_EXPECT_EQ(test, (long)SEP_STORE_TEST_LEN,
+			sep_store_read(other, SEP_STORE_TEST_OFF, buf, SEP_STORE_TEST_LEN));
+	KUNIT_EXPECT_EQ(test, 0x11, buf[0]);
+
+	memset(disk, 0x22, SEP_STORE_TEST_LEN);
+	KUNIT_EXPECT_EQ(test, 0, bdev_rw_virt(file_bdev(other),
+					      SEP_STORE_TEST_OFF >> SECTOR_SHIFT, disk,
+					      SEP_STORE_TEST_LEN, REQ_OP_WRITE));
+
+	f = sep_store_test_ram();
+	if (IS_ERR(f)) {
+		KUNIT_FAIL(test, "second open failed: %ld", PTR_ERR(f));
+		goto close_other;
+	}
+
+	/* A new handle alone still sees the old record. */
+	KUNIT_EXPECT_EQ(test, (long)SEP_STORE_TEST_LEN,
+			sep_store_read(f, SEP_STORE_TEST_OFF, buf, SEP_STORE_TEST_LEN));
+	KUNIT_EXPECT_EQ(test, 0x11, buf[0]);
+
+	sep_store_drop_cached(f);
+	KUNIT_EXPECT_EQ(test, (long)SEP_STORE_TEST_LEN,
+			sep_store_read(f, SEP_STORE_TEST_OFF, buf, SEP_STORE_TEST_LEN));
+	KUNIT_EXPECT_EQ(test, 0x22, buf[0]);
+	KUNIT_EXPECT_EQ(test, 0x22, buf[SEP_STORE_TEST_LEN - 1]);
+
+	sep_store_close(f);
+close_other:
+	sep_store_close(other);
+}
+
 static struct kunit_case sep_store_internal_cases[] = {
 	KUNIT_CASE(sep_store_accepts_the_embedded_nvme),
 	KUNIT_CASE(sep_store_refuses_an_unregistered_ans_driver),
@@ -204,6 +269,7 @@ static struct kunit_case sep_store_internal_cases[] = {
 	KUNIT_CASE(sep_store_requires_the_partition_label),
 	KUNIT_CASE(sep_store_requires_a_partition),
 	KUNIT_CASE(sep_store_requires_a_block_device),
+	KUNIT_CASE(sep_store_open_drops_cached_records),
 	{}
 };
 

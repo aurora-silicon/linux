@@ -224,7 +224,6 @@
 
 /* GCTL.PWRDNSCALE = 0xd as macOS's controller reset() sets it, after DRD_USB31_GBL_DEFAULT */
 &dwc3_0 {
-	/delete-property/ maximum-speed;
 	phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
 	apple,tunable-gbl-default = <0x64 0x2 0x0>, <0x10 0xfff80000 0x00680000>;
@@ -455,7 +454,6 @@
 
 /* GCTL.PWRDNSCALE = 0xd as macOS's controller reset() sets it, after DRD_USB31_GBL_DEFAULT */
 &dwc3_1 {
-	/delete-property/ maximum-speed;
 	phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
 	apple,tunable-gbl-default = <0x64 0x2 0x0>, <0x10 0xfff80000 0x00680000>;
@@ -686,7 +684,6 @@
 
 /* GCTL.PWRDNSCALE = 0xd as macOS's controller reset() sets it, after DRD_USB31_GBL_DEFAULT */
 &dwc3_2 {
-	/delete-property/ maximum-speed;
 	phys = <&atcphy2 PHY_TYPE_USB2>, <&atcphy2 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
 	apple,tunable-gbl-default = <0x64 0x2 0x0>, <0x10 0xfff80000 0x00680000>;
@@ -917,7 +914,6 @@
 
 /* GCTL.PWRDNSCALE = 0xd as macOS's controller reset() sets it, after DRD_USB31_GBL_DEFAULT */
 &dwc3_3 {
-	/delete-property/ maximum-speed;
 	phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
 	apple,tunable-gbl-default = <0x64 0x2 0x0>, <0x10 0xfff80000 0x00680000>;

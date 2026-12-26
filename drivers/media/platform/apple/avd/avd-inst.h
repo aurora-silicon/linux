@@ -177,15 +177,6 @@ static inline u32 avd_fifo_size(u32 width, u32 height)
 	return size > AVD_FIFO_MIN_SIZE ? size : AVD_FIFO_MIN_SIZE;
 }
 
-static inline u32 swrap(u32 x, u32 w)
-{
-	return x & (w - 1);
-}
-static inline bool boolify(u32 v)
-{
-	return !!(v);
-}
-
 static inline void push(struct avd_ctx *ctx, u32 inst)
 {
 	struct avd_job *job = &ctx->job;

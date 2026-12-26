@@ -24,6 +24,8 @@ pub(crate) struct FileMem {
     purgeable: AtomicU64,
     /// Objects without a revocable private shmem mapping.
     unreclaimable: AtomicU64,
+    /// Kernel objects that grew to the size this file's commands ask for.
+    grown: AtomicU64,
     memcg: shim::MemCgroup,
     /// Opening process address space for OOM killer `MM_SHMEMPAGES` attribution.
     mm: Option<ARef<Mm>>,
@@ -38,6 +40,7 @@ impl FileMem {
             resident: AtomicU64::new(0),
             purgeable: AtomicU64::new(0),
             unreclaimable: AtomicU64::new(0),
+            grown: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
             mm,
         }
@@ -50,6 +53,7 @@ impl FileMem {
             resident: AtomicU64::new(0),
             purgeable: AtomicU64::new(0),
             unreclaimable: AtomicU64::new(0),
+            grown: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
             mm,
         }
@@ -59,6 +63,11 @@ impl FileMem {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn unreclaimable(&self) -> u64 {
         self.unreclaimable.load(Ordering::Relaxed)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn grown(&self) -> u64 {
+        self.grown.load(Ordering::Relaxed)
     }
 
     /// Run `f` charging the pages it populates to the file's memory cgroup, as its ioctls are
@@ -101,6 +110,79 @@ pub(crate) const SHRINK_BO_BYTES: usize = 256 << 10;
 const BOUNDED_RECLAIM_BYTES: usize = 256 << 20;
 /// Rate-limit walks of other clients during allocation bursts.
 const SCAN_INTERVAL_NS: u64 = 100_000_000;
+/// Minimum physical `MemAvailable` fraction of `Ledger::reserve()` (`RAM / 512`)
+/// required before swap headroom may be credited to pageable GPU allocations.
+const SWAP_PHYSICAL_FLOOR_DIV: u64 = 16;
+/// Credit at most `1 / SWAP_CREDIT_DIV` (`50%`) of `min(swap_free, evictable_anon)`
+/// as recoverable RAM headroom, matching typical zram compression and keeping a
+/// safety margin for hot anonymous pages.
+const SWAP_CREDIT_DIV: u64 = 2;
+
+/// Snapshot of system memory headroom relevant to pageable GPU BO admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MemHeadroom {
+    /// Linux `si_mem_available()` in bytes (free RAM + immediately reclaimable cache/slab).
+    pub(crate) avail: u64,
+    /// Free swap space (`get_nr_swap_pages()`) in bytes (`0` when swap is absent or full).
+    pub(crate) swap_free: u64,
+    /// Evictable anonymous LRU bytes (`NR_ACTIVE_ANON + NR_INACTIVE_ANON`).
+    pub(crate) evictable_anon: u64,
+}
+
+/// Result of evaluating a VM-private shmem allocation against physical and swap-backed headroom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrivateAdmission {
+    /// Bytes by which `bytes + reserve` exceeds `effective_available` when above `client_limit`
+    /// (`0` means admitted).
+    pub(crate) shortfall: u64,
+    /// True when the allocation relies on swap-backed headroom (`bytes + reserve > avail` and
+    /// `bytes + reserve <= effective_available`), so bulk objects (`>= BOUNDED_RECLAIM_BYTES`)
+    /// must keep `__GFP_IO | __GFP_FS` direct reclaim to page out cold anonymous memory.
+    pub(crate) needs_swap: bool,
+    /// Bytes above `client_limit` (`device_used + bytes - client_limit`).
+    excess: u64,
+    /// Remaining `swap_free` room above current evictable anonymous bytes (`swap_free - eff_anon`).
+    swap_room: u64,
+    /// Whether physical `avail` meets the swap physical floor and swap is available.
+    swap_usable: bool,
+    /// Whether `bytes >= BOUNDED_RECLAIM_BYTES`.
+    bulk: bool,
+}
+
+impl PrivateAdmission {
+    const fn admitted() -> Self {
+        Self {
+            shortfall: 0,
+            needs_swap: false,
+            excess: 0,
+            swap_room: 0,
+            swap_usable: false,
+            bulk: false,
+        }
+    }
+
+    /// Bytes of idle-VM backing to evict after `DONTNEED` purging freed `purged` bytes
+    /// (`purged < self.shortfall`). Purging frees physical RAM 1:1, whereas idle-VM eviction
+    /// moves pages to `NR_INACTIVE_ANON` (yielding `1 / SWAP_CREDIT_DIV` headroom credit)
+    /// while reducing `device_used()` 1:1.
+    pub(crate) fn idle_target_after_purge(&self, purged: u64) -> u64 {
+        let rem_shortfall = self.shortfall.saturating_sub(purged);
+        if rem_shortfall == 0 {
+            return 0;
+        }
+        let rem_excess = self.excess.saturating_sub(purged);
+        let swap_need = rem_shortfall.saturating_mul(SWAP_CREDIT_DIV);
+        if self.swap_usable && swap_need <= self.swap_room {
+            if self.bulk {
+                swap_need
+            } else {
+                rem_excess.min(swap_need)
+            }
+        } else {
+            rem_excess
+        }
+    }
+}
 
 /// `pct` percent of `total`, as stock takes a share of RAM (`pct_of`, memacct.rs:151-158).
 pub(crate) const fn pct_of(total: u64, pct: u64) -> u64 {
@@ -184,6 +266,10 @@ pub(crate) struct Ledger {
     next_scan: AtomicU64,
     /// User objects (stock `user_unreclaimable`).
     user: AtomicU64,
+    /// DMA-pinned user objects (`GEM_USERPTR`, VM metadata) whose pages may still sit on
+    /// anonymous LRU lists (`NR_ACTIVE_ANON` / `NR_INACTIVE_ANON`) even though reclaim
+    /// cannot swap them out.
+    user_pinned: AtomicU64,
     /// Kernel objects (stock `kernel_resident`).
     kernel: AtomicU64,
     /// Reservations refused by a client or device limit.
@@ -204,6 +290,7 @@ impl Ledger {
             restored: AtomicU64::new(0),
             next_scan: AtomicU64::new(0),
             user: AtomicU64::new(0),
+            user_pinned: AtomicU64::new(0),
             kernel: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             device_limit,
@@ -238,6 +325,99 @@ impl Ledger {
 
     fn reserve(&self) -> u64 {
         self.client_limit / CLIENT_RESERVE_DIVISOR
+    }
+
+    /// Physical `MemAvailable` floor (`RAM / 512`) below which swap headroom is withheld so
+    /// pinned-RAM or incompressible-zram exhaustion still trips `ENOMEM` before OOM deadlock.
+    pub(crate) fn swap_physical_floor(&self) -> u64 {
+        self.reserve() / SWAP_PHYSICAL_FLOOR_DIV
+    }
+
+    fn effective_anon(&self, h: MemHeadroom) -> u64 {
+        h.evictable_anon
+            .saturating_sub(self.user_pinned.load(Ordering::Relaxed))
+    }
+
+    /// Recoverable RAM headroom from swapping cold anonymous pages, bounded by both free
+    /// swap capacity and actual swappable anonymous LRU bytes (excluding DMA-pinned
+    /// `GEM_USERPTR` reservations that remain on anon LRUs).
+    pub(crate) fn swap_credit(&self, h: MemHeadroom) -> u64 {
+        if h.swap_free == 0 || h.avail < self.swap_physical_floor() {
+            return 0;
+        }
+        h.swap_free.min(self.effective_anon(h)) / SWAP_CREDIT_DIV
+    }
+
+    /// Effective headroom for pageable VM-private shmem objects: physical `MemAvailable`
+    /// plus bounded swap-backed reclaim headroom.
+    pub(crate) fn effective_available(&self, h: MemHeadroom) -> u64 {
+        h.avail.saturating_add(self.swap_credit(h))
+    }
+
+    /// Evaluate admission of a VM-private shmem object of `bytes`.
+    /// Small objects (`< LARGE_BO_BYTES`) and non-bulk objects within `client_limit` pass
+    /// without sampling VM counters. Bulk objects (`>= BOUNDED_RECLAIM_BYTES`) also check
+    /// whether direct reclaim must retain `__GFP_IO | __GFP_FS` (`needs_swap`) to succeed.
+    pub(crate) fn private_admission(
+        &self,
+        bytes: u64,
+        headroom: impl FnOnce() -> MemHeadroom,
+    ) -> PrivateAdmission {
+        if self.capacity == 0 || bytes < LARGE_BO_BYTES as u64 {
+            return PrivateAdmission::admitted();
+        }
+        let excess = self
+            .device_used()
+            .saturating_add(bytes)
+            .saturating_sub(self.client_limit);
+        let bulk = bytes >= BOUNDED_RECLAIM_BYTES as u64;
+        if excess == 0 && !bulk {
+            return PrivateAdmission::admitted();
+        }
+        let h = headroom();
+        let need = bytes.saturating_add(self.reserve());
+        let effective = self.effective_available(h);
+        let swap_usable = h.swap_free != 0 && h.avail >= self.swap_physical_floor();
+        let needs_swap = need > h.avail && need <= effective;
+        if excess == 0 {
+            return PrivateAdmission {
+                shortfall: 0,
+                needs_swap,
+                excess: 0,
+                swap_room: 0,
+                swap_usable,
+                bulk,
+            };
+        }
+        let shortfall = need.saturating_sub(effective);
+        let swap_room = h.swap_free.saturating_sub(self.effective_anon(h));
+        PrivateAdmission {
+            shortfall,
+            needs_swap,
+            excess,
+            swap_room,
+            swap_usable,
+            bulk,
+        }
+    }
+
+    /// Record a headroom refusal for a VM-private shmem allocation in `refused` and the
+    /// `aurora_memory_refused` tracepoint.
+    pub(crate) fn record_private_headroom_refusal(&self, bytes: u64) -> Error {
+        let kernel = self.kernel.load(Ordering::Relaxed);
+        let used = self.device_used().saturating_sub(kernel);
+        let refusal = Refusal {
+            bytes,
+            used,
+            limit: self.client_limit,
+            kernel: Some(kernel),
+        };
+        self.record_refusal(refusal, false)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn user_pinned_bytes(&self) -> u64 {
+        self.user_pinned.load(Ordering::Relaxed)
     }
 
     pub(crate) fn client_capacity(&self) -> u64 {
@@ -283,6 +463,14 @@ impl Ledger {
         self.capacity == 0 || bytes < LARGE_BO_BYTES as u64
             || self.device_used().saturating_add(bytes) <= self.client_limit
             || bytes.saturating_add(self.reserve()) <= available()
+    }
+
+    /// As [`Self::fits`], for what the kernel grows for a client that has `held` such bytes. The
+    /// reserve is there for a small client, like the compositor, when another one fills memory:
+    /// up to the size of the reserve it only needs `bytes` to be available.
+    fn grown_fits(&self, held: u64, bytes: u64, available: impl FnOnce() -> u64) -> bool {
+        let small = held.saturating_add(bytes) <= self.reserve();
+        self.fits(bytes, || available().saturating_add(if small { self.reserve() } else { 0 }))
     }
 
     /// Half of RAM is a pressure signal, not a refusal for pageable buffers.
@@ -349,6 +537,8 @@ enum Charge {
     Private(u64),
     /// A kernel object, never refused (stock `kernel_resident`).
     Kernel,
+    /// A kernel object of a size that `file` chose, admitted within the client limit.
+    Grown,
 }
 
 /// Bytes counted in the device's `Ledger`, given back when this is dropped.
@@ -450,6 +640,9 @@ impl MemReservation {
             sub(&ledger.user, bytes);
             sub(&file.unreclaimable, bytes);
             return Err((r, false));
+        }
+        if !rss_tracked {
+            ledger.user_pinned.fetch_add(bytes, Ordering::Relaxed);
         }
         Ok(Self {
             bytes,
@@ -578,6 +771,29 @@ impl MemReservation {
             counted_purgeable: AtomicU64::new(0),
         }
     }
+
+    /// A kernel object that grows to the size `file`'s commands ask for: counted as one, but
+    /// refused past the client limit, and when a large one would take the memory that is left
+    /// for the system and small clients. The file's own buffers don't count towards this limit.
+    pub(crate) fn grown(
+        ledger: &Arc<Ledger>,
+        bytes: u64,
+        file: &Arc<FileMem>,
+        available: impl FnOnce() -> u64,
+    ) -> Result<Self> {
+        if !ledger.grown_fits(file.grown.load(Ordering::Relaxed), bytes, available) {
+            let kernel = ledger.kernel.load(Ordering::Relaxed);
+            let used = ledger.device_used().saturating_sub(kernel);
+            let refusal = Refusal { bytes, used, limit: ledger.client_limit, kernel: Some(kernel) };
+            return Err(ledger.record_refusal(refusal, true));
+        }
+        try_add_within(&file.grown, bytes, ledger.client_limit, 0, None)
+            .map_err(|r| ledger.record_refusal(r, true))?;
+        let mut res = Self::kernel(ledger, bytes);
+        res.charge = Charge::Grown;
+        res.file = Some(file.clone());
+        Ok(res)
+    }
 }
 
 impl Drop for MemReservation {
@@ -588,6 +804,12 @@ impl Drop for MemReservation {
         match self.charge {
             Charge::None => {}
             Charge::Kernel => sub(&ledger.kernel, self.bytes),
+            Charge::Grown => {
+                sub(&ledger.kernel, self.bytes);
+                if let Some(file) = self.file.as_ref() {
+                    sub(&file.grown, self.bytes);
+                }
+            }
             Charge::Private(_) => {
                 self.update_held(0);
                 sub(&ledger.committed, self.bytes);
@@ -598,6 +820,8 @@ impl Drop for MemReservation {
             Charge::User => {
                 if self.rss_tracked {
                     self.update_held(0);
+                } else {
+                    sub(&ledger.user_pinned, self.bytes);
                 }
                 sub(&ledger.committed, self.bytes);
                 sub(&ledger.user, self.bytes);
@@ -785,51 +1009,96 @@ pub(crate) enum PurgeOutcome {
     DisplacedNotPurged,
 }
 
-/// Purge a VM-private DONTNEED object while holding its DMA reservation lock
-/// across both GPU PTE displacement and `purge_locked()`, serializing against
-/// concurrent `GEM_MADVISE(WILLNEED)`.
-///
-/// # Safety
-///
-/// The caller holds the owning VM's lock so no other task can bind or restore
-/// this private object, and `displace` invalidates every GPU alias of `bo`.
-pub(crate) unsafe fn purge_advised(
-    bo: &AuroraBo,
-    displace: impl FnOnce(),
-) -> core::result::Result<u64, PurgeOutcome> {
-    // SAFETY: The referenced GEM object owns this reservation for its full lifetime.
-    let resv = unsafe { (*bo.as_raw()).resv };
-    // SAFETY: Non-blocking trylock; VM lock -> dma_resv is the canonical lock order.
-    if !unsafe { bindings::dma_resv_trylock(resv) } {
-        return Err(PurgeOutcome::Busy);
+struct ResvLockGuard(*mut bindings::dma_resv);
+
+impl Drop for ResvLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was acquired in `PurgeHold::try_begin`.
+        unsafe { bindings::dma_resv_unlock(self.0) };
     }
-    // SAFETY: Reservation lock is held above.
-    let madv = unsafe { bo.madv_locked() };
-    let bytes = bo.reservation.resident.load(Ordering::Relaxed);
-    // SAFETY: Reservation lock is held above.
-    let releasable = unsafe { bo.unleased_pages_releasable_locked() };
-    if madv <= 0 || bytes == 0 || !releasable {
-        bo.reservation.set_madv_locked(madv);
-        // SAFETY: Acquired above.
-        unsafe { bindings::dma_resv_unlock(resv) };
-        return Err(PurgeOutcome::Busy);
+}
+
+/// Holds a VM-private DONTNEED object's DMA reservation lock from validation through
+/// GPU PTE displacement (under the VM lock) and `purge_locked()` (which runs after the
+/// VM lock has been dropped so `drm_vma_node_unmap`, `dma_unmap_sgtable`, and
+/// `shmem_truncate_range` never stall concurrent VM binds or kicks).
+/// Field order matters: `_resv` drops before `bo` if a `PurgeHold` is dropped directly.
+pub(crate) struct PurgeHold {
+    _resv: ResvLockGuard,
+    bo: ARef<AuroraBo>,
+    bytes: u64,
+}
+
+impl PurgeHold {
+    /// Non-blocking trylock of `bo`'s reservation and eligibility check.
+    /// Canonical lock order: VM lock -> `dma_resv`.
+    /// On failure, returns `bo` so the caller can drop the temporary reference while still
+    /// holding the VM lock (keeping refcount >= 1 in direct reclaim).
+    pub(crate) fn try_begin(
+        bo: ARef<AuroraBo>,
+    ) -> core::result::Result<Self, (ARef<AuroraBo>, PurgeOutcome)> {
+        // SAFETY: The referenced GEM object owns this reservation for its full lifetime.
+        let resv = unsafe { (*bo.as_raw()).resv };
+        // SAFETY: Non-blocking trylock; VM lock -> dma_resv is the canonical lock order.
+        if !unsafe { bindings::dma_resv_trylock(resv) } {
+            return Err((bo, PurgeOutcome::Busy));
+        }
+        let guard = ResvLockGuard(resv);
+        // SAFETY: Reservation lock is held by `guard`.
+        let madv = unsafe { bo.madv_locked() };
+        let bytes = bo.reservation.resident.load(Ordering::Relaxed);
+        // SAFETY: Reservation lock is held by `guard`.
+        let releasable = unsafe { bo.unleased_pages_releasable_locked() };
+        if madv <= 0 || bytes == 0 || !releasable {
+            bo.reservation.set_madv_locked(madv);
+            drop(guard);
+            return Err((bo, PurgeOutcome::Busy));
+        }
+        Ok(Self {
+            _resv: guard,
+            bo,
+            bytes,
+        })
     }
-    displace();
-    bo.sg_backing_gen.fetch_add(1, Ordering::Release);
-    // SAFETY: Reservation lock is held, all GPU aliases were invalidated by `displace`,
-    // and the owning VM lock excludes new bindings or restores.
-    let res = unsafe { bo.purge_locked() };
-    let outcome = if res.is_ok() {
-        bo.reservation.set_madv_locked(-1);
-        Ok(bytes)
-    } else {
-        // SAFETY: Reservation lock is held above.
-        bo.reservation.set_madv_locked(unsafe { bo.madv_locked() });
-        Err(PurgeOutcome::DisplacedNotPurged)
-    };
-    // SAFETY: Acquired above.
-    unsafe { bindings::dma_resv_unlock(resv) };
-    outcome
+
+    #[inline]
+    pub(crate) fn bo(&self) -> &AuroraBo {
+        &self.bo
+    }
+
+    /// Finish purging `bo` after all GPU aliases have been displaced to scratch and TLB-flushed,
+    /// and the owning VM lock has been released. Holding `dma_resv` serializes against
+    /// `GEM_MADVISE(WILLNEED)` and concurrent page-table restores. If purging fails after
+    /// displacement, `on_not_purged` runs before releasing `dma_resv` so the caller can mark
+    /// the VM's residency closed before `WILLNEED` can report the BO retained.
+    /// Returns the owned `ARef<AuroraBo>` after unlocking `dma_resv` so direct reclaim can
+    /// hand it to [`crate::fence::TsReaper`] without dropping it in reclaim context.
+    ///
+    /// # Safety
+    ///
+    /// Every GPU alias of `bo` has been displaced and TLB-invalidated before calling this.
+    pub(crate) unsafe fn finish(
+        self,
+        on_not_purged: impl FnOnce(),
+    ) -> (ARef<AuroraBo>, core::result::Result<u64, PurgeOutcome>) {
+        let Self { _resv, bo, bytes } = self;
+        bo.sg_backing_gen.fetch_add(1, Ordering::Release);
+        // SAFETY: Reservation lock is held by `_resv`, all GPU aliases were invalidated, and
+        // `purge_locked()` re-checks `is_purgeable`, `idle_pages_releasable_locked`, and
+        // `sgt_access == 0` before clearing the shmem backing.
+        let res = unsafe { bo.purge_locked() };
+        let outcome = if res.is_ok() {
+            bo.reservation.set_madv_locked(-1);
+            Ok(bytes)
+        } else {
+            // SAFETY: Reservation lock is held by `_resv`.
+            bo.reservation.set_madv_locked(unsafe { bo.madv_locked() });
+            on_not_purged();
+            Err(PurgeOutcome::DisplacedNotPurged)
+        };
+        drop(_resv);
+        (bo, outcome)
+    }
 }
 
 /// Non-blocking check that `bo`'s pages can be released (no active SG lease, vmap, or pin).
@@ -874,6 +1143,30 @@ pub(crate) unsafe fn release_idle(bo: &AuroraBo) -> u64 {
     if released { bytes } else { 0 }
 }
 
+/// Run opportunistic idle reclaim and check physical + swap-backed admission for a
+/// VM-private shmem object of `bytes`. When the initial check still has a shortfall
+/// and resident private backing exists on the device, run an unthrottled shortfall
+/// reclaim (`DONTNEED` purge + idle-VM eviction) and re-check once before refusing.
+pub(crate) fn admit_private_with_reclaim(
+    ledger: &Ledger,
+    bytes: u64,
+    mut headroom: impl FnMut() -> MemHeadroom,
+    opportunistic_reclaim: impl FnOnce(),
+    shortfall_reclaim: impl FnOnce(PrivateAdmission),
+) -> Result<PrivateAdmission> {
+    opportunistic_reclaim();
+    let mut adm = ledger.private_admission(bytes, &mut headroom);
+    if adm.shortfall > 0 && ledger.held_bytes() != 0 {
+        shortfall_reclaim(adm);
+        adm = ledger.private_admission(bytes, &mut headroom);
+    }
+    if adm.shortfall > 0 {
+        return Err(ledger.record_private_headroom_refusal(bytes));
+    }
+    Ok(adm)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_user_bo(
     ddev: &AuroraDrmDevice,
     size: usize,
@@ -882,13 +1175,17 @@ pub(crate) fn create_user_bo(
     private_uid: Option<u64>,
     ledger: &Arc<Ledger>,
     file_mem: &Arc<FileMem>,
+    admit_private: impl FnOnce(u64) -> Result<PrivateAdmission>,
 ) -> Result<ARef<AuroraBo>> {
     let aligned = align_bo_size(size)?;
-    let reservation = match private_uid {
-        Some(uid) if !user_bo_exportable(flags) =>
-            MemReservation::private(ledger, aligned as u64, file_mem, uid)?,
+    let (reservation, needs_swap) = match private_uid {
+        Some(uid) if !user_bo_exportable(flags) => {
+            let reservation = MemReservation::private(ledger, aligned as u64, file_mem, uid)?;
+            let adm = admit_private(aligned as u64)?;
+            (reservation, adm.needs_swap)
+        }
         Some(_) => return Err(EINVAL),
-        None => MemReservation::user(ledger, aligned as u64, file_mem)?,
+        None => (MemReservation::user(ledger, aligned as u64, file_mem)?, false),
     };
     let map_wc = (flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_WRITEBACK) == 0;
     AuroraBo::new(
@@ -897,7 +1194,9 @@ pub(crate) fn create_user_bo(
         shmem::ObjectConfig {
             map_wc,
             reclaimable_cpu_mappings: private_uid.is_some(),
-            pages_bounded_reclaim: private_uid.is_some() && aligned >= BOUNDED_RECLAIM_BYTES,
+            pages_bounded_reclaim: private_uid.is_some()
+                && aligned >= BOUNDED_RECLAIM_BYTES
+                && !needs_swap,
             ..Default::default()
         },
         AuroraGemArgs {
@@ -1231,5 +1530,391 @@ mod userptr_tests {
 
         drop(hold);
         assert_eq!(ledger.totals(), (0, 0));
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_gem_admission)]
+mod admission_tests {
+    use super::*;
+    use core::cell::Cell;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    fn j700_ledger() -> Arc<Ledger> {
+        let ram = 7470 * MIB;
+        Arc::new(
+            Ledger::new(
+                pct_of(ram, UNRECLAIMABLE_PCT),
+                pct_of(ram, CLIENT_UNRECLAIMABLE_PCT),
+            )
+            .with_private_heap(ram),
+            GFP_KERNEL,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_j700_8gib_swap_backed_growth_above_half_ram() {
+        let ledger = j700_ledger();
+        let file = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let client_limit = 3735 * MIB;
+        let floor = ledger.swap_physical_floor();
+        // RAM / 512 on 7470 MiB is ~14.59 MiB.
+        assert!(floor >= 14 * MIB && floor <= 15 * MIB);
+
+        // Hold 3.65 GiB (50% RAM) in private BOs.
+        let held = MemReservation::private(&ledger, client_limit, &file, 1).unwrap();
+        held.update_held(client_limit);
+
+        let headroom = MemHeadroom {
+            avail: 100 * MIB,
+            swap_free: 4872 * MIB,
+            evictable_anon: 2800 * MIB,
+        };
+        assert_eq!(ledger.swap_credit(headroom), 1400 * MIB);
+        assert_eq!(ledger.effective_available(headroom), 1500 * MIB);
+
+        // Small (< 1 MiB) BOs bypass headroom sampling entirely.
+        let sampled = Cell::new(false);
+        let small = ledger.private_admission(512 << 10, || {
+            sampled.set(true);
+            headroom
+        });
+        assert_eq!(small.shortfall, 0);
+        assert!(!small.needs_swap);
+        assert!(!sampled.get());
+
+        // Representative Blender/Vulkan allocations above 50% RAM succeed via swap headroom.
+        for size in [2 * MIB, 16 * MIB, 171 * MIB] {
+            let adm = ledger.private_admission(size, || headroom);
+            assert_eq!(adm.shortfall, 0);
+            assert!(adm.needs_swap);
+        }
+
+        // 256 MiB bulk BO needs swap credit so pages_bounded_reclaim must be cleared.
+        let bulk = ledger.private_admission(256 * MIB, || headroom);
+        assert_eq!(bulk.shortfall, 0);
+        assert!(bulk.needs_swap);
+
+        // Below 50% RAM: non-bulk BO skips sampling, bulk BO still samples for needs_swap.
+        held.update_held(3200 * MIB);
+        let sampled_mid = Cell::new(false);
+        let mid = ledger.private_admission(16 * MIB, || {
+            sampled_mid.set(true);
+            headroom
+        });
+        assert_eq!(mid.shortfall, 0);
+        assert!(!mid.needs_swap);
+        assert!(!sampled_mid.get());
+
+        let sampled_bulk = Cell::new(false);
+        let bulk_under = ledger.private_admission(256 * MIB, || {
+            sampled_bulk.set(true);
+            headroom
+        });
+        assert_eq!(bulk_under.shortfall, 0);
+        assert!(bulk_under.needs_swap);
+        assert!(sampled_bulk.get());
+
+        drop(held);
+    }
+
+    #[test]
+    fn test_8gib_oom_protection_floor_swapless_and_anon_exhaustion() {
+        let ledger = j700_ledger();
+        let file = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let client_limit = 3735 * MIB;
+        let held = MemReservation::private(&ledger, client_limit, &file, 1).unwrap();
+        held.update_held(client_limit);
+
+        // 1. Below physical RAM floor: withhold all swap credit (protects against
+        //    pinned-RAM deadlock and incompressible-zram exhaustion).
+        let below_floor = MemHeadroom {
+            avail: ledger.swap_physical_floor() - 1,
+            swap_free: 4872 * MIB,
+            evictable_anon: 2800 * MIB,
+        };
+        assert_eq!(ledger.swap_credit(below_floor), 0);
+        let adm = ledger.private_admission(16 * MIB, || below_floor);
+        assert!(adm.shortfall > 0);
+        assert!(!adm.needs_swap);
+
+        // 2. Swapless machine: swap credit is 0; preserves legacy fits() behavior.
+        let swapless = MemHeadroom {
+            avail: 100 * MIB,
+            swap_free: 0,
+            evictable_anon: 2800 * MIB,
+        };
+        assert_eq!(ledger.swap_credit(swapless), 0);
+        let adm = ledger.private_admission(16 * MIB, || swapless);
+        assert!(adm.shortfall > 0);
+        assert!(!adm.needs_swap);
+
+        // 3. Hot CPU working-set protection: low evictable_anon limits swap credit
+        //    even when multi-GiB swap_free remains.
+        let low_anon = MemHeadroom {
+            avail: 80 * MIB,
+            swap_free: 4872 * MIB,
+            evictable_anon: 200 * MIB,
+        };
+        assert_eq!(ledger.swap_credit(low_anon), 100 * MIB);
+        assert_eq!(ledger.effective_available(low_anon), 180 * MIB);
+        let adm = ledger.private_admission(16 * MIB, || low_anon);
+        assert!(adm.shortfall > 0);
+        assert!(!adm.needs_swap);
+
+        // 4. Hard aggregate client_capacity (27/32 RAM) and unreclaimable (50% RAM)
+        //    caps remain strictly enforced even with ample swap.
+        let rest = ledger.client_capacity() - client_limit;
+        let fill = MemReservation::private(&ledger, rest, &file, 1).unwrap();
+        assert_eq!(
+            MemReservation::private(&ledger, PAGE_SIZE as u64, &file, 1).err(),
+            Some(ENOMEM)
+        );
+        drop(fill);
+        drop(held);
+
+        let unrec = MemReservation::user(&ledger, client_limit, &file).unwrap();
+        assert_eq!(
+            MemReservation::user(&ledger, PAGE_SIZE as u64, &file).err(),
+            Some(ENOMEM)
+        );
+        drop(unrec);
+    }
+
+    #[test]
+    fn test_user_pinned_deducted_from_evictable_anon() {
+        let ledger = j700_ledger();
+        let file = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let headroom = MemHeadroom {
+            avail: 100 * MIB,
+            swap_free: 4800 * MIB,
+            evictable_anon: 1200 * MIB,
+        };
+        assert_eq!(ledger.user_pinned_bytes(), 0);
+        assert_eq!(ledger.swap_credit(headroom), 600 * MIB);
+
+        // Regular shmem Charge::User (rss_tracked = true) does not deduct from anon LRU.
+        let shmem_user = MemReservation::user(&ledger, 400 * MIB, &file).unwrap();
+        assert_eq!(ledger.user_pinned_bytes(), 0);
+        assert_eq!(ledger.swap_credit(headroom), 600 * MIB);
+
+        // DMA-pinned GEM_USERPTR deducts from evictable_anon so pinned anon pages
+        // cannot generate spurious swap credit.
+        let pinned = MemReservation::user_pinned(&ledger, 1000 * MIB, &file).unwrap();
+        assert_eq!(ledger.user_pinned_bytes(), 1000 * MIB);
+        assert_eq!(ledger.swap_credit(headroom), 100 * MIB);
+
+        // More user_pinned than reported evictable_anon saturates cleanly at 0.
+        let smaller_anon = MemHeadroom {
+            avail: 100 * MIB,
+            swap_free: 4800 * MIB,
+            evictable_anon: 500 * MIB,
+        };
+        assert_eq!(ledger.swap_credit(smaller_anon), 0);
+
+        drop(pinned);
+        assert_eq!(ledger.user_pinned_bytes(), 0);
+        assert_eq!(ledger.swap_credit(headroom), 600 * MIB);
+        drop(shmem_user);
+    }
+
+    #[test]
+    fn test_admit_private_with_reclaim_shortfall_and_refusal() {
+        let ledger = j700_ledger();
+        let file = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let client_limit = 3735 * MIB;
+        let held = MemReservation::private(&ledger, 4200 * MIB, &file, 1).unwrap();
+        held.update_held(4200 * MIB);
+
+        // A. DONTNEED purge frees physical RAM 1:1 and resolves shortfall on retry.
+        let state = Cell::new(MemHeadroom {
+            avail: 100 * MIB,
+            swap_free: 4000 * MIB,
+            evictable_anon: 200 * MIB, // effective = 200 MiB, need(16 MiB) = 249.4 MiB
+        });
+        let opp_calls = Cell::new(0u32);
+        let sf_calls = Cell::new(0u32);
+        let adm = admit_private_with_reclaim(
+            &ledger,
+            16 * MIB,
+            || state.get(),
+            || opp_calls.set(opp_calls.get() + 1),
+            |initial| {
+                sf_calls.set(sf_calls.get() + 1);
+                // Non-bulk idle target uses min(excess, shortfall * 2).
+                let want_idle = initial.idle_target_after_purge(0);
+                assert_eq!(want_idle, initial.shortfall * SWAP_CREDIT_DIV);
+                // Partial purge shrinks idle target by 2x per purged byte.
+                let half = initial.shortfall / 2;
+                assert_eq!(
+                    initial.idle_target_after_purge(half),
+                    (initial.shortfall - half) * SWAP_CREDIT_DIV
+                );
+                assert_eq!(initial.idle_target_after_purge(initial.shortfall), 0);
+
+                // Simulate DONTNEED purge freeing `initial.shortfall` directly to avail.
+                let mut h = state.get();
+                h.avail += initial.shortfall;
+                state.set(h);
+            },
+        )
+        .unwrap();
+        assert_eq!(opp_calls.get(), 1);
+        assert_eq!(sf_calls.get(), 1);
+        assert_eq!(adm.shortfall, 0);
+        assert_eq!(ledger.refused_count(), 0);
+
+        // B. Bulk 256 MiB BO just past client_limit: idle_target must request full
+        //    shortfall * 2 (not capped by smaller excess) so retry enables needs_swap.
+        held.update_held(3600 * MIB); // excess(256 MiB) = 121 MiB
+        let bulk_state = Cell::new(MemHeadroom {
+            avail: 100 * MIB,
+            swap_free: 4000 * MIB,
+            // effective = 200 MiB, need = 489.4 MiB, shortfall ~ 289.4 MiB.
+            evictable_anon: 200 * MIB,
+        });
+        let bulk_adm = admit_private_with_reclaim(
+            &ledger,
+            256 * MIB,
+            || bulk_state.get(),
+            || {},
+            |initial| {
+                let want_idle = initial.idle_target_after_purge(0);
+                assert_eq!(want_idle, initial.shortfall * SWAP_CREDIT_DIV);
+                assert!(want_idle > initial.excess);
+                // Simulate idle-VM eviction moving `want_idle` bytes to NR_INACTIVE_ANON.
+                let mut h = bulk_state.get();
+                h.evictable_anon += want_idle;
+                bulk_state.set(h);
+            },
+        )
+        .unwrap();
+        assert_eq!(bulk_adm.shortfall, 0);
+        assert!(bulk_adm.needs_swap);
+        assert_eq!(ledger.refused_count(), 0);
+
+        // C. Insufficient swap_room falls back to excess for idle_target.
+        let tight_swap = ledger.private_admission(256 * MIB, || MemHeadroom {
+            avail: 100 * MIB,
+            swap_free: 300 * MIB,
+            evictable_anon: 200 * MIB,
+        });
+        assert!(tight_swap.shortfall > 0);
+        assert_eq!(tight_swap.idle_target_after_purge(0), 121 * MIB);
+
+        // D. When shortfall reclaim cannot free enough memory, fail with ENOMEM and
+        //    record the refusal counter.
+        let err = admit_private_with_reclaim(
+            &ledger,
+            256 * MIB,
+            || MemHeadroom {
+                avail: 50 * MIB,
+                swap_free: 0,
+                evictable_anon: 2000 * MIB,
+            },
+            || {},
+            |_| {},
+        );
+        assert_eq!(err, Err(ENOMEM));
+        assert_eq!(ledger.refused_count(), 1);
+
+        // E. With zero held private bytes, shortfall_reclaim is skipped directly.
+        drop(held);
+        let fixed = MemReservation::user(&ledger, client_limit, &file).unwrap();
+        let skipped = Cell::new(true);
+        let err = admit_private_with_reclaim(
+            &ledger,
+            16 * MIB,
+            || MemHeadroom {
+                avail: 50 * MIB,
+                swap_free: 0,
+                evictable_anon: 2000 * MIB,
+            },
+            || {},
+            |_| skipped.set(false),
+        );
+        assert_eq!(err, Err(ENOMEM));
+        assert!(skipped.get());
+        assert_eq!(ledger.refused_count(), 2);
+
+        drop(fixed);
+    }
+
+    #[test]
+    fn test_large_memory_macs_16gib_128gib_non_regression() {
+        // 128 GiB Mac: large bulk BO fitting in raw physical RAM keeps needs_swap == false
+        // (preserving pages_bounded_reclaim = true), while impossible allocations refuse.
+        let ram128 = 128 * GIB;
+        let ledger128 = Arc::new(
+            Ledger::new(
+                pct_of(ram128, UNRECLAIMABLE_PCT),
+                pct_of(ram128, CLIENT_UNRECLAIMABLE_PCT),
+            )
+            .with_private_heap(ram128),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let file128 = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let held128 = MemReservation::private(&ledger128, 64 * GIB, &file128, 1).unwrap();
+        held128.update_held(64 * GIB);
+
+        let fit_ram = ledger128.private_admission(40 * GIB, || MemHeadroom {
+            avail: 45 * GIB,
+            swap_free: 16 * GIB,
+            evictable_anon: 30 * GIB,
+        });
+        assert_eq!(fit_ram.shortfall, 0);
+        assert!(!fit_ram.needs_swap);
+
+        let too_big = ledger128.private_admission(40 * GIB, || MemHeadroom {
+            avail: 2 * GIB,
+            swap_free: 16 * GIB,
+            evictable_anon: 50 * GIB,
+        });
+        assert!(too_big.shortfall > 0);
+        assert!(!too_big.needs_swap);
+        drop(held128);
+
+        // 16 GiB Mac: reserve = 512 MiB, floor = 32 MiB.
+        let ram16 = 16 * GIB;
+        let ledger16 = Arc::new(
+            Ledger::new(
+                pct_of(ram16, UNRECLAIMABLE_PCT),
+                pct_of(ram16, CLIENT_UNRECLAIMABLE_PCT),
+            )
+            .with_private_heap(ram16),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        assert_eq!(ledger16.swap_physical_floor(), 32 * MIB);
+        let file16 = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let held16 = MemReservation::private(&ledger16, 8 * GIB, &file16, 1).unwrap();
+        held16.update_held(8 * GIB);
+
+        let ok16 = ledger16.private_admission(256 * MIB, || MemHeadroom {
+            avail: 128 * MIB,
+            swap_free: 8 * GIB,
+            evictable_anon: 4 * GIB,
+        });
+        assert_eq!(ok16.shortfall, 0);
+        assert!(ok16.needs_swap);
+
+        let low16 = ledger16.private_admission(256 * MIB, || MemHeadroom {
+            avail: 16 * MIB,
+            swap_free: 8 * GIB,
+            evictable_anon: 4 * GIB,
+        });
+        assert!(low16.shortfall > 0);
+        assert!(!low16.needs_swap);
+        drop(held16);
+
+        // Exercise live C shim wrapper once on the KUnit host.
+        let ram = shim::sys_ram_bytes();
+        let live = shim::mem_headroom();
+        assert!(ram > 0);
+        assert!(live.avail <= ram);
+        assert!(live.evictable_anon <= ram.saturating_add(16 * MIB));
     }
 }

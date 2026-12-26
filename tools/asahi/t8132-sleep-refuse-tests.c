@@ -69,7 +69,7 @@ static struct apple_sleep *apple_sleep;
 static bool apcie_ports_host_owned, enclave_bound;
 static bool sleep_debug_link_cut, sleep_deep_requested, sleep_untested_commit;
 static int sleep_lid_closed, sleep_radio_woke;
-static bool sleep_smc_woke_alone;
+static bool sleep_smc_woke_alone, sleep_plug_unconfirmed;
 static int sleep_cpus_awake;
 static const int *cpu_online_mask;
 static int apple_sleep_wdt_lock;
@@ -77,6 +77,7 @@ static bool apple_sleep_wd2_owned, via_firmware, ans_open;
 static ktime_t apple_sleep_wd2_deadline;
 static int armed, disarmed, pins_saved, ops_begun, ops_ended, errors;
 static struct apple_sleep the_sleep;
+static bool panel_dark;
 
 #define WDT_WD1_CTL 0
 #define WDT_WD1_COUNT 4
@@ -104,6 +105,11 @@ static void writel(u32 v, void *p)
 {
 	(void)v;
 	(void)p;
+}
+
+static bool apple_sleep_panel_not_handed_over(void)
+{
+	return panel_dark;
 }
 
 static int apple_sleep_profile_check(struct apple_sleep *s)
@@ -251,6 +257,7 @@ static void boot(void)
 	apple_sleep = NULL;
 	apcie_ports_host_owned = false;
 	enclave_bound = false;
+	panel_dark = false;
 	fail_prepare = fail_dart = fail_group = fail_action = prepared = darts = 0;
 	action = NULL;
 	via_firmware = ans_open = apple_sleep_wd2_owned = false;
@@ -428,11 +435,24 @@ static void test_untouched(void)
 	admitted();
 }
 
+/* An internal panel that was not handed over: refused as early, until it is. */
+static void test_panel(void)
+{
+	boot();
+	sleep_probe(&other, false);
+	admitted();
+	panel_dark = true;
+	refused();
+	panel_dark = false;
+	admitted();
+}
+
 int main(void)
 {
 	test_registered();
 	test_unregistered();
 	test_untouched();
+	test_panel();
 	puts("T8132 deep-sleep refusal: PASS");
 	return 0;
 }

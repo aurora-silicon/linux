@@ -34,3 +34,6 @@ aes-neon-blk-y := aes-glue-neon.o
 
 obj-$(CONFIG_CRYPTO_AES_ARM64_BS) += aes-neon-bs.o
 aes-neon-bs-y := aes-neonbs-core.o aes-neonbs-glue.o
+
+obj-$(CONFIG_CRYPTO_WKDM_APPLE) += apple-wkdm.o
+obj-$(CONFIG_CRYPTO_WKDM_APPLE_KUNIT_TEST) += apple-wkdm-test.o

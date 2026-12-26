@@ -65,6 +65,29 @@
 	firmware-name = "apple/mesacal-j616s.bin", "apple/msrk-j616s.bin";
 };
 
+/ {
+	reserved-memory {
+		/*
+		 * iBoot moves the ISP firmware each boot: the loader replaces
+		 * these addresses with the ones in the ADT. The firmware runs at
+		 * 0x100_0000_0000 onwards, in its 32 MiB main memory. The driver
+		 * checks that the coprocessor's reset vector is this text before
+		 * it starts the firmware.
+		 */
+		isp_fw_text: isp-firmware-text@10000c44000 {
+			reg = <0x100 0x00c44000 0x0 0xca8000>;
+			iommu-addresses = <&isp 0x100 0x0 0x0 0xca8000>;
+			no-map;
+		};
+
+		isp_fw_data: isp-firmware-data@10001e7c000 {
+			reg = <0x100 0x01e7c000 0x0 0x1344000>;
+			iommu-addresses = <&isp 0x100 0xca8000 0x0 0x1344000>;
+			no-map;
+		};
+	};
+};
+
 &i2c4 {
 	sd_card_control: card-control@20 {
 		compatible = "apple,t6041-sd-card-control", "apple,sd-card-control";
@@ -150,6 +173,10 @@
 	};
 };
 
+/* USB3 and HDMI PHY tables, read from a J616s's ADT. */
+#include "t6040-j616s-usb3.dtsi"
+#include "t6040-j616s-extdisp-hdmi.dtsi"
+
 /* The debug UART on the DebugUSB port; it is not the console. */
 &serial0 {
 	status = "okay";
@@ -166,6 +193,34 @@
 &dcp {
 	apple,sleep-host-stop;
 	apple,display-power = <&dcp_power>;
+};
+
+/* Temperature sensors present in the J616s SMC key table but absent on J614s. */
+&smc_hwmon {
+	temperature-TDCR {
+		apple,key-id = "TDCR";
+		label = "SMC TDCR";
+	};
+
+	temperature-TDEC {
+		apple,key-id = "TDEC";
+		label = "SMC TDEC";
+	};
+
+	temperature-TF2S {
+		apple,key-id = "TF2S";
+		label = "SMC TF2S";
+	};
+
+	temperature-TPH3 {
+		apple,key-id = "TPH3";
+		label = "SMC TPH3";
+	};
+
+	temperature-TVm0 {
+		apple,key-id = "TVm0";
+		label = "SMC TVm0";
+	};
 };
 
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"

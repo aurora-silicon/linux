@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* Included by dcp-fabric.c to test idle PMP request withdrawal and error paths. */
+/* Included by dcp-fabric-pm.c to test idle PMP request withdrawal and error paths. */
 #include <kunit/platform_device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>

@@ -35,6 +35,15 @@ void apple_centauri_sleep_recovery_needed(struct pci_dev *fn, int error);
 /* Beta's firmware stopped outside sleep; restart the N1 as for a Wi-Fi firmware fault. */
 void apple_centauri_beta_fault(struct pci_dev *fn, const char *why);
 
+/* Beta's firmware stopped on a non-T6050 N1; restart the N1 via function 0. */
+#if IS_REACHABLE(CONFIG_APPLE_CENTAURI)
+void apple_centauri_n1_beta_fault(struct pci_dev *fn, const char *why);
+#else
+static inline void apple_centauri_n1_beta_fault(struct pci_dev *fn, const char *why)
+{
+}
+#endif
+
 /* The caller must hold a managed device link to the Control supplier. */
 bool apple_centauri_control_ready(struct pci_dev *pdev);
 /*

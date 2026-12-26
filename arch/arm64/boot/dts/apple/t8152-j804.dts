@@ -54,6 +54,8 @@
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 35 % duty */
+			max-duty-cycle-bp = <3500>;
 			default-state = "keep";
 		};
 	};
@@ -252,6 +254,12 @@
 
 &smc {
 	apple,notifications;
+
+	/* The SMC PMU's event names (J804 ADT, smc-pmu event_name-bitN) */
+	apple,wake-reasons = <0 8 9 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "charger", "ipd",
+				  "wifibt", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
 
 	/* Power off (MBSE = off1) and restart (MBSE = phra). */
 	smc_reboot: reboot {
@@ -576,7 +584,10 @@
 	resets = <&ps_i2c1>;
 	status = "okay";
 
-	/* Disabled until the sound card that uses it is described. */
+	/*
+	 * Disabled until a sound card can use it: the AOP's services, which
+	 * carry its audio, do not answer on this board yet.
+	 */
 	jack_codec: codec@4b {
 		compatible = "cirrus,cs42l84";
 		reg = <0x4b>;
@@ -889,6 +900,8 @@
 		compatible = "apple,t8152-dwc3";
 		reg = <0x4 0x02430000 0x0 0xcd00>;
 		interrupts = <AIC_IRQ 1621 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "host";
 		phys = <&atc0_phy PHY_TYPE_USB3>;
 		phy-names = "usb3-phy";
@@ -910,6 +923,8 @@
 		compatible = "apple,t8152-dwc3";
 		reg = <0x4 0x0a430000 0x0 0xcd00>;
 		interrupts = <AIC_IRQ 1692 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "host";
 		phys = <&atc1_phy PHY_TYPE_USB3>;
 		phy-names = "usb3-phy";
@@ -931,6 +946,8 @@
 		compatible = "apple,t8152-dwc3";
 		reg = <0x4 0x12430000 0x0 0xcd00>;
 		interrupts = <AIC_IRQ 1834 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "host";
 		phys = <&atc3_phy PHY_TYPE_USB3>;
 		phy-names = "usb3-phy";
@@ -1305,6 +1322,22 @@
 
 &stockholm {
 	enable-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;
+};
+
+/*
+ * CLPC low-power platform profile and GPU busy-share memory ladder.
+ * J804 ADT /arm-io/pmgr/clpc carries cpu-low-power-frequency-max = 2340 MHz
+ * and pkg-low-power-target-tc = 100 C (populated into DT by Aura via
+ * dt_set_clpc_low_power()). SMC power key PHPC is exposed under smc_hwmon
+ * above. The GPU busy-share ladder matches apple_clpc_hw_t8152's DCS 7 /
+ * fabric 4 floor and sibling t8152-j873g.dts.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PHPC";
+	apple,low-power-smc-notice;
+	apple,gpu-busy-memory-states = <1 2 5 7>, <0 0 1 4>;
+	apple,gpu-busy-permille = <160 500 800>;
 };
 
 /* Unexposed chassis port instances remain described and disabled. */

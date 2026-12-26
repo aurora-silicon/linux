@@ -157,22 +157,53 @@ static void dcp_mode_withdraw_modeset_test(struct kunit *test)
  */
 static void dcp_panel_sdr_colorspace_test(struct kunit *test)
 {
-	/* firmware 27 internal panel: sRGB primaries, as macOS tags its SDR desktop */
-	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, true, false, DCP_COLORSPACE_UNSPECIFIED),
+	/* firmware 27 default: sRGB desktop tagging, as macOS does */
+	KUNIT_EXPECT_EQ(test,
+			dcp_panel_sdr_colorspace(true, true, false,
+						 DCP_COLORSPACE_UNSPECIFIED, false),
 			DCP_COLORSPACE_BT709);
-	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, true, false, DCP_COLORSPACE_P3_D65),
+	KUNIT_EXPECT_EQ(test,
+			dcp_panel_sdr_colorspace(true, true, false,
+						 DCP_COLORSPACE_P3_D65, false),
 			DCP_COLORSPACE_BT709);
-	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, true, false, DCP_COLORSPACE_BT2020),
+	KUNIT_EXPECT_EQ(test,
+			dcp_panel_sdr_colorspace(true, true, false,
+						 DCP_COLORSPACE_BT2020, false),
 			DCP_COLORSPACE_BT2020);
-	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, true, true, DCP_COLORSPACE_BT601),
+	KUNIT_EXPECT_EQ(test,
+			dcp_panel_sdr_colorspace(true, true, true,
+						 DCP_COLORSPACE_BT601, false),
+			DCP_COLORSPACE_BT601);
+	/* opt-in: native Display P3 passes through on firmware 27 */
+	KUNIT_EXPECT_EQ(test,
+			dcp_panel_sdr_colorspace(true, true, false,
+						 DCP_COLORSPACE_UNSPECIFIED, true),
+			DCP_COLORSPACE_P3_D65);
+	KUNIT_EXPECT_EQ(test,
+			dcp_panel_sdr_colorspace(true, true, false,
+						 DCP_COLORSPACE_P3_D65, true),
+			DCP_COLORSPACE_P3_D65);
+	KUNIT_EXPECT_EQ(test,
+			dcp_panel_sdr_colorspace(true, true, false,
+						 DCP_COLORSPACE_BT2020, true),
+			DCP_COLORSPACE_BT2020);
+	KUNIT_EXPECT_EQ(test,
+			dcp_panel_sdr_colorspace(true, true, true,
+						 DCP_COLORSPACE_BT601, true),
 			DCP_COLORSPACE_BT601);
 	/* older firmware: the panel's own primaries, unchanged behaviour */
-	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, false, false, DCP_COLORSPACE_UNSPECIFIED),
+	KUNIT_EXPECT_EQ(test,
+			dcp_panel_sdr_colorspace(true, false, false,
+						 DCP_COLORSPACE_UNSPECIFIED, false),
 			DCP_COLORSPACE_P3_D65);
-	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, false, false, DCP_COLORSPACE_BT709),
+	KUNIT_EXPECT_EQ(test,
+			dcp_panel_sdr_colorspace(true, false, false,
+						 DCP_COLORSPACE_BT709, false),
 			DCP_COLORSPACE_BT709);
 	/* external displays keep their tag */
-	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(false, true, false, DCP_COLORSPACE_UNSPECIFIED),
+	KUNIT_EXPECT_EQ(test,
+			dcp_panel_sdr_colorspace(false, true, false,
+						 DCP_COLORSPACE_UNSPECIFIED, true),
 			DCP_COLORSPACE_UNSPECIFIED);
 }
 

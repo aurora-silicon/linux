@@ -92,7 +92,7 @@ struct avd_qfw;
 struct avd_buf { void *cpu; dma_addr_t addr; size_t size; };
 struct avd_frame { unsigned int idx; struct avd_buf *prog; size_t prog_words;
                    dma_addr_t fifo_iova; u32 cmd[24], tag; unsigned long deadline; int state,status;
-                   struct avd_ctx *ctx; };
+                   bool skip_vp_done; struct avd_ctx *ctx; };
 struct avd_segment { u32 instructions[AVD_MAX_INST]; size_t num; };
 struct avd_job { struct avd_segment *segments; unsigned int num, codec; size_t max, cap; bool overflow; };
 struct avd_dev;
@@ -399,6 +399,7 @@ int main(int argc, char **argv)
  assert(!completed&&reset_requested&&dev.frames[0].state==AVD_FRAME_SUBMITTED);
  assert(dev.frames[0].deadline==jiffies);
  /* Drain both valid tagged words and reject a stale full tag. */
+ q.failed=false;
  dev.frames[1].tag=0x11;dev.frames[1].state=AVD_FRAME_SUBMITTED;
  writel(0,desc+D_STATUS);
  writel(2,desc+64+D_STATE);writel(0x11,desc+64+D_CTAG);

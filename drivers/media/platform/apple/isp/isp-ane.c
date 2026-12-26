@@ -175,6 +175,22 @@ static void isp_ane_free_rings(struct apple_isp *isp)
 }
 
 /*
+ * A firmware that never answers the endpoint command fails its whole boot, and
+ * would fail every later one the same way: do not ask again until the driver
+ * is loaded again. A refusal is an answer and leaves the firmware running, and
+ * a stop during the command (-ESHUTDOWN) says nothing about the endpoint.
+ */
+static void isp_ane_set_failed(struct apple_isp *isp, int err)
+{
+	if (err != -ETIME) {
+		dev_warn(isp->dev, "firmware refused the ANE endpoint: %d\n", err);
+		return;
+	}
+	isp->ane_failed = true;
+	dev_warn(isp->dev, "firmware did not answer the ANE endpoint: no ANE endpoint (MLVNR) until the driver reloads\n");
+}
+
+/*
  * After START, before the first channel command, as macOS does. Without the
  * ANE (not described, disabled or not up yet) the firmware runs without
  * MLVNR, as it always has.
@@ -237,7 +253,7 @@ void isp_ane_attach(struct apple_isp *isp)
 					isp->ane_rings[1]->iova, ISP_ANE_RING_SIZE,
 					doorbell, value);
 	if (err) {
-		dev_warn(isp->dev, "firmware refused the ANE endpoint: %d\n", err);
+		isp_ane_set_failed(isp, err);
 		/* Nothing will use it: let the engine idle now, not at the halt. */
 		isp_ane_detach(isp);
 		return;

@@ -13,10 +13,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def function(source, name):
-    found = re.search(r'^(?:static )?(?:int|void|bool) ' + name + r'\([^;]+?\{.*?\n\}',
+    found = re.search(r'^(?:static |VISIBLE_IF_KUNIT )?(?:int|void|bool) ' + name + r'\([^;]+?\{.*?\n\}',
                       source, re.M | re.S)
     assert found, name
-    return found.group()
+    return found.group().removeprefix('VISIBLE_IF_KUNIT ')
 
 
 def main():
@@ -25,7 +25,7 @@ def main():
     args = parser.parse_args()
     paths = ['drivers/iommu/apple-dart-power.h', 'drivers/iommu/apple-dart-cio-power.h',
              'drivers/iommu/apple-dart-cio.c', 'drivers/iommu/apple-dart-sleep.c',
-             'drivers/iommu/apple-dart-cio-owner.h']
+             'drivers/iommu/apple-dart-cio-owner.h', 'drivers/iommu/apple-dart-core.c']
     sources = {p: (ROOT / p).read_text() for p in paths}
     hw = '\n'.join(sources[p] for p in paths[:2])
     owner = sources[paths[2]]
@@ -37,8 +37,9 @@ def main():
              'apple_dart_cio_reopen', 'apple_dart_cio_off',
              'apple_dart_cio_on', 'apple_dart_cio_finish']
     methods = '\n'.join(function(owner, n) for n in names)
-    gate = '\n'.join(function(sources[paths[3]], n) for n in [
-        'apple_dart_sleep_writer_get', 'apple_dart_sleep_writer_put', 'apple_dart_sleep_close'])
+    gate = '\n'.join(function(sources[paths[p]], n) for p, n in [
+        (5, 'apple_dart_sleep_writer_get'), (5, 'apple_dart_sleep_writer_put'),
+        (3, 'apple_dart_sleep_close')])
     fixture = Path(__file__).with_name('dart-cio-power-tests.c').read_text().split('int main(void)')[0]
     fixture = fixture.replace('/* ACTUAL_HEADERS */', hw)
     fixture += Path(__file__).with_suffix('.c').read_text().replace('/* ACTUAL_OWNER */', struct + '\n' + gate + methods)

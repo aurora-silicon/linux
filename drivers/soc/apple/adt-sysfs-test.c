@@ -327,6 +327,66 @@ static void apple_adt_test_clear_rng_seed_bad_tree(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_adt_clear_rng_seed(buf, b.pos), -E2BIG);
 }
 
+static void apple_adt_test_synthetic_marker(struct kunit *test)
+{
+	static const char marker[] = "for checks only, never for a real Mac";
+	struct apple_adt_builder b = { .cap = APPLE_ADT_TEST_CAP };
+	u8 *buf = kunit_kzalloc(test, APPLE_ADT_TEST_CAP, GFP_KERNEL);
+	u8 *seed;
+	size_t size;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+
+	/* Ordinary tree has no marker. */
+	size = apple_adt_build_tree(test, buf, &seed);
+	KUNIT_EXPECT_EQ(test, apple_adt_is_synthetic(buf, size), 0);
+
+	/* Marker on the root node with a string payload is refused. */
+	memset(buf, 0, APPLE_ADT_TEST_CAP);
+	b.buf = buf;
+	b.pos = 0;
+	apple_adt_put_node(test, &b, 2, 0);
+	apple_adt_put_name(test, &b, "device-tree");
+	apple_adt_put_prop(test, &b, APPLE_ADT_SYNTHETIC_PROP, marker, sizeof(marker));
+	KUNIT_EXPECT_EQ(test, apple_adt_is_synthetic(buf, b.pos), 1);
+
+	/* Marker with a zero-length value is also refused. */
+	memset(buf, 0, APPLE_ADT_TEST_CAP);
+	b.pos = 0;
+	apple_adt_put_node(test, &b, 2, 0);
+	apple_adt_put_name(test, &b, "device-tree");
+	apple_adt_put_prop(test, &b, APPLE_ADT_SYNTHETIC_PROP, "", 0);
+	KUNIT_EXPECT_EQ(test, apple_adt_is_synthetic(buf, b.pos), 1);
+
+	/* A marker on a child node does not trigger the root check. */
+	memset(buf, 0, APPLE_ADT_TEST_CAP);
+	b.pos = 0;
+	apple_adt_put_node(test, &b, 1, 1);
+	apple_adt_put_name(test, &b, "device-tree");
+	apple_adt_put_node(test, &b, 2, 0);
+	apple_adt_put_name(test, &b, "chosen");
+	apple_adt_put_prop(test, &b, APPLE_ADT_SYNTHETIC_PROP, marker, sizeof(marker));
+	KUNIT_EXPECT_EQ(test, apple_adt_is_synthetic(buf, b.pos), 0);
+
+	/* Malformed header or truncated root property fails closed. */
+	KUNIT_EXPECT_EQ(test, apple_adt_is_synthetic(NULL, 64), -EINVAL);
+	memset(buf, 0, APPLE_ADT_TEST_CAP);
+	b.pos = 0;
+	apple_adt_put_node(test, &b, 2, 0);
+	apple_adt_put_name(test, &b, "device-tree");
+	apple_adt_put_prop(test, &b, "model", "test", 5);
+	KUNIT_EXPECT_EQ(test, apple_adt_is_synthetic(buf, b.pos - 4), -EINVAL);
+
+	/* Unterminated property name fails closed. */
+	memset(buf, 0, APPLE_ADT_TEST_CAP);
+	b.pos = 0;
+	apple_adt_put_node(test, &b, 1, 0);
+	memset(buf + APPLE_ADT_HEADER_SIZE, 'x', APPLE_ADT_PROP_NAME_SIZE);
+	put_unaligned_le32(0, buf + APPLE_ADT_HEADER_SIZE + APPLE_ADT_PROP_NAME_SIZE);
+	KUNIT_EXPECT_EQ(test, apple_adt_is_synthetic(buf, APPLE_ADT_HEADER_SIZE +
+						     APPLE_ADT_PROP_HDR_SIZE), -EINVAL);
+}
+
 static struct kunit_case apple_adt_test_cases[] = {
 	KUNIT_CASE(apple_adt_test_size_bounds),
 	KUNIT_CASE(apple_adt_test_header_validation),
@@ -335,6 +395,7 @@ static struct kunit_case apple_adt_test_cases[] = {
 	KUNIT_CASE(apple_adt_test_clear_rng_seed_dup_name),
 	KUNIT_CASE(apple_adt_test_clear_rng_seed_unit_name),
 	KUNIT_CASE(apple_adt_test_clear_rng_seed_bad_tree),
+	KUNIT_CASE(apple_adt_test_synthetic_marker),
 	{}
 };
 

@@ -10,14 +10,60 @@
 #include <linux/delay.h>
 #include <linux/property.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
+#include <kunit/static_stub.h>
 #include "tb.h"
+
+#define TB_DROM_DATA_LEN_MASK		GENMASK(11, 0)
+
+static int tb_eeprom_sw_read(struct tb_switch *sw, void *buffer,
+			     enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_eeprom_sw_read, sw, buffer, space,
+				   offset, length);
+	return tb_sw_read(sw, buffer, space, offset, length);
+}
+
+static int tb_eeprom_sw_write(struct tb_switch *sw, const void *buffer,
+			      enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_eeprom_sw_write, sw, buffer, space,
+				   offset, length);
+	return tb_sw_write(sw, buffer, space, offset, length);
+}
+
+static int tb_eeprom_port_read(struct tb_port *port, void *buffer,
+			       enum tb_cfg_space space, u32 offset, u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_eeprom_port_read, port, buffer, space,
+				   offset, length);
+	return tb_port_read(port, buffer, space, offset, length);
+}
+
+static int tb_eeprom_usb4_drom_read(struct tb_switch *sw, unsigned int address,
+				    void *buf, size_t size)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_eeprom_usb4_drom_read, sw, address, buf,
+				   size);
+	return usb4_switch_drom_read(sw, address, buf, size);
+}
+
+static int tb_eeprom_dma_flash_read(struct tb_dma_port *dma,
+				    unsigned int address, void *buf,
+				    size_t size)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_eeprom_dma_flash_read, dma, address, buf,
+				   size);
+	return dma_port_flash_read(dma, address, buf, size);
+}
 
 /*
  * tb_eeprom_ctl_write() - write control word
  */
 static int tb_eeprom_ctl_write(struct tb_switch *sw, struct tb_eeprom_ctl *ctl)
 {
-	return tb_sw_write(sw, ctl, TB_CFG_SWITCH, sw->cap_plug_events + ROUTER_CS_4, 1);
+	return tb_eeprom_sw_write(sw, ctl, TB_CFG_SWITCH,
+				  sw->cap_plug_events + ROUTER_CS_4, 1);
 }
 
 /*
@@ -25,7 +71,8 @@ static int tb_eeprom_ctl_write(struct tb_switch *sw, struct tb_eeprom_ctl *ctl)
  */
 static int tb_eeprom_ctl_read(struct tb_switch *sw, struct tb_eeprom_ctl *ctl)
 {
-	return tb_sw_read(sw, ctl, TB_CFG_SWITCH, sw->cap_plug_events + ROUTER_CS_4, 1);
+	return tb_eeprom_sw_read(sw, ctl, TB_CFG_SWITCH,
+				 sw->cap_plug_events + ROUTER_CS_4, 1);
 }
 
 enum tb_eeprom_transfer {
@@ -143,8 +190,8 @@ static int tb_eeprom_get_drom_offset(struct tb_switch *sw, u16 *offset)
 		tb_sw_warn(sw, "no TB_CAP_PLUG_EVENTS, cannot read eeprom\n");
 		return -ENODEV;
 	}
-	res = tb_sw_read(sw, &cap, TB_CFG_SWITCH, sw->cap_plug_events,
-			     sizeof(cap) / 4);
+	res = tb_eeprom_sw_read(sw, &cap, TB_CFG_SWITCH, sw->cap_plug_events,
+				sizeof(cap) / 4);
 	if (res)
 		return res;
 
@@ -168,33 +215,44 @@ static int tb_eeprom_get_drom_offset(struct tb_switch *sw, u16 *offset)
 static int tb_eeprom_read_n(struct tb_switch *sw, u16 offset, u8 *val,
 		size_t count)
 {
+	int res, deactivate_res;
 	u16 drom_offset;
-	int i, res;
+	u32 start;
+	size_t i;
 
 	res = tb_eeprom_get_drom_offset(sw, &drom_offset);
 	if (res)
 		return res;
 
-	offset += drom_offset;
+	start = (u32)offset + drom_offset;
+	if (start > U16_MAX || count > (size_t)(U16_MAX + 1) - start)
+		return -EINVAL;
+	if (!count)
+		return 0;
+
+	offset = start;
 
 	res = tb_eeprom_active(sw, true);
 	if (res)
 		return res;
 	res = tb_eeprom_out(sw, 3);
 	if (res)
-		return res;
+		goto out;
 	res = tb_eeprom_out(sw, offset >> 8);
 	if (res)
-		return res;
+		goto out;
 	res = tb_eeprom_out(sw, offset);
 	if (res)
-		return res;
+		goto out;
 	for (i = 0; i < count; i++) {
 		res = tb_eeprom_in(sw, val + i);
 		if (res)
-			return res;
+			goto out;
 	}
-	return tb_eeprom_active(sw, false);
+
+out:
+	deactivate_res = tb_eeprom_active(sw, false);
+	return res ?: deactivate_res;
 }
 
 static u8 tb_crc8(u8 *data, int len)
@@ -322,7 +380,7 @@ int tb_drom_read_uid_only(struct tb_switch *sw, u64 *uid)
 		return -EIO;
 	}
 
-	*uid = *(u64 *)(data+1);
+	*uid = get_unaligned_le64(data + 1);
 	return 0;
 }
 
@@ -331,21 +389,26 @@ static int tb_drom_parse_entry_generic(struct tb_switch *sw,
 {
 	const struct tb_drom_entry_generic *entry =
 		(const struct tb_drom_entry_generic *)header;
+	char *name;
 
 	switch (header->index) {
 	case 1:
 		/* Length includes 2 bytes header so remove it before copy */
-		sw->vendor_name = kstrndup(entry->data,
-			header->len - sizeof(*header), GFP_KERNEL);
-		if (!sw->vendor_name)
+		name = kstrndup(entry->data, header->len - sizeof(*header),
+				GFP_KERNEL);
+		if (!name)
 			return -ENOMEM;
+		kfree(sw->vendor_name);
+		sw->vendor_name = name;
 		break;
 
 	case 2:
-		sw->device_name = kstrndup(entry->data,
-			header->len - sizeof(*header), GFP_KERNEL);
-		if (!sw->device_name)
+		name = kstrndup(entry->data, header->len - sizeof(*header),
+				GFP_KERNEL);
+		if (!name)
 			return -ENOMEM;
+		kfree(sw->device_name);
+		sw->device_name = name;
 		break;
 	case 9: {
 		const struct tb_drom_entry_desc *desc =
@@ -376,6 +439,11 @@ static int tb_drom_parse_entry_port(struct tb_switch *sw,
 	int res;
 	enum tb_port_type type;
 
+	if (!header->index) {
+		tb_sw_warn(sw, "port entry has invalid port number 0\n");
+		return -EIO;
+	}
+
 	/*
 	 * Some DROMs list more ports than the controller actually has
 	 * so we skip those but allow the parser to continue.
@@ -390,7 +458,7 @@ static int tb_drom_parse_entry_port(struct tb_switch *sw,
 	if (port->disabled)
 		return 0;
 
-	res = tb_port_read(port, &type, TB_CFG_PORT, 2, 1);
+	res = tb_eeprom_port_read(port, &type, TB_CFG_PORT, 2, 1);
 	/* Listed, but not implemented by this router: skip it as well */
 	if (res == -ENODEV) {
 		tb_sw_dbg(sw, "DROM entry for unimplemented port %u ignored\n",
@@ -413,7 +481,9 @@ static int tb_drom_parse_entry_port(struct tb_switch *sw,
 		}
 		port->link_nr = entry->link_nr;
 		if (entry->has_dual_link_port) {
-			if (entry->dual_link_port_nr > sw->config.max_port_number) {
+			if (!entry->dual_link_port_nr ||
+			    entry->dual_link_port_nr == port->port ||
+			    entry->dual_link_port_nr > sw->config.max_port_number) {
 				tb_sw_warn(sw,
 					"port entry has invalid dual link port number %u\n",
 					entry->dual_link_port_nr);
@@ -501,7 +571,7 @@ static int tb_drom_copy_property(struct tb_switch *sw, const char *name, u16 *si
 	int len, res;
 
 	len = device_property_count_u8(dev, name);
-	if (len < 0 || len < sizeof(struct tb_drom_header))
+	if (len < USB4_DROM_HEADER_SIZE)
 		return -EINVAL;
 
 	res = tb_switch_drom_alloc(sw, len);
@@ -542,7 +612,8 @@ static int tb_drom_copy_efi(struct tb_switch *sw, u16 *size)
 
 static int tb_drom_copy_nvm(struct tb_switch *sw, u16 *size)
 {
-	u16 drom_offset;
+	u16 drom_offset, drom_size;
+	__le16 raw_size;
 	int ret;
 
 	if (!sw->dma_port)
@@ -555,18 +626,24 @@ static int tb_drom_copy_nvm(struct tb_switch *sw, u16 *size)
 	if (!drom_offset)
 		return -ENODEV;
 
-	ret = dma_port_flash_read(sw->dma_port, drom_offset + 14, size,
-				  sizeof(*size));
+	ret = tb_eeprom_dma_flash_read(sw->dma_port, drom_offset + 14,
+				       &raw_size, sizeof(raw_size));
 	if (ret)
 		return ret;
 
 	/* Size includes CRC8 + UID + CRC32 */
-	*size += 1 + 8 + 4;
+	drom_size = (le16_to_cpu(raw_size) & TB_DROM_DATA_LEN_MASK) +
+		    TB_DROM_DATA_START;
+	if (drom_size < USB4_DROM_HEADER_SIZE)
+		return -EIO;
+
+	*size = drom_size;
 	ret = tb_switch_drom_alloc(sw, *size);
 	if (ret)
 		return ret;
 
-	ret = dma_port_flash_read(sw->dma_port, drom_offset, sw->drom, *size);
+	ret = tb_eeprom_dma_flash_read(sw->dma_port, drom_offset, sw->drom,
+				       *size);
 	if (ret) {
 		tb_switch_drom_free(sw);
 		return ret;
@@ -582,19 +659,26 @@ static int tb_drom_copy_nvm(struct tb_switch *sw, u16 *size)
 
 static int usb4_copy_drom(struct tb_switch *sw, u16 *size)
 {
+	__le16 raw_size;
+	u16 drom_size;
 	int ret;
 
-	ret = usb4_switch_drom_read(sw, 14, size, sizeof(*size));
+	ret = tb_eeprom_usb4_drom_read(sw, 14, &raw_size, sizeof(raw_size));
 	if (ret)
 		return ret;
 
 	/* Size includes CRC8 + UID + CRC32 */
-	*size += 1 + 8 + 4;
+	drom_size = (le16_to_cpu(raw_size) & TB_DROM_DATA_LEN_MASK) +
+		    TB_DROM_DATA_START;
+	if (drom_size < USB4_DROM_HEADER_SIZE)
+		return -EIO;
+
+	*size = drom_size;
 	ret = tb_switch_drom_alloc(sw, *size);
 	if (ret)
 		return ret;
 
-	ret = usb4_switch_drom_read(sw, 0, sw->drom, *size);
+	ret = tb_eeprom_usb4_drom_read(sw, 0, sw->drom, *size);
 	if (ret)
 		tb_switch_drom_free(sw);
 
@@ -719,6 +803,10 @@ static int tb_drom_parse(struct tb_switch *sw, u16 size)
 	return 0;
 
 err:
+	kfree(sw->vendor_name);
+	sw->vendor_name = NULL;
+	kfree(sw->device_name);
+	sw->device_name = NULL;
 	tb_switch_drom_free(sw);
 	return ret;
 }
@@ -862,3 +950,392 @@ int tb_drom_parse_host_info(const u8 *drom, size_t size, u64 *uid_out,
 	return 0;
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_drom_parse_host_info, "thunderbolt_apple");
+
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+#define TB_EEPROM_TEST_PLUG_CAP	0x40
+
+struct tb_eeprom_test_state {
+	struct tb_cap_plug_events plug;
+	struct tb_eeprom_ctl ctl;
+	unsigned int ctl_writes;
+	unsigned int fail_ctl_write_on;
+	int fail_ctl_write_err;
+	const u8 *bitbang_bytes;
+	size_t bitbang_len;
+	unsigned int bit_idx;
+	unsigned int out_bits;
+	bool reading_data;
+	u8 cur_byte;
+	enum tb_port_type port_type;
+	__le16 raw_drom_size;
+	size_t last_drom_read_size;
+	unsigned int drom_reads;
+};
+
+static struct tb_eeprom_test_state *tb_eeprom_test_ctx;
+
+static int tb_eeprom_test_sw_read_stub(struct tb_switch *sw, void *buffer,
+				       enum tb_cfg_space space, u32 offset,
+				       u32 length)
+{
+	struct tb_eeprom_test_state *st = tb_eeprom_test_ctx;
+
+	if (space != TB_CFG_SWITCH)
+		return -EINVAL;
+
+	if (offset == TB_EEPROM_TEST_PLUG_CAP &&
+	    length == sizeof(st->plug) / 4) {
+		memcpy(buffer, &st->plug, sizeof(st->plug));
+		return 0;
+	}
+
+	if (offset == TB_EEPROM_TEST_PLUG_CAP + ROUTER_CS_4 && length == 1) {
+		if (st->reading_data && st->ctl.fl_sk && st->bitbang_bytes) {
+			size_t byte_pos = st->bit_idx / 8;
+			unsigned int bit_pos = 7 - (st->bit_idx % 8);
+
+			if (byte_pos < st->bitbang_len)
+				st->ctl.fl_do =
+					!!(st->bitbang_bytes[byte_pos] &
+					   BIT(bit_pos));
+			else
+				st->ctl.fl_do = 0;
+			st->bit_idx++;
+		}
+		memcpy(buffer, &st->ctl, sizeof(st->ctl));
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static int tb_eeprom_test_sw_write_stub(struct tb_switch *sw,
+					const void *buffer,
+					enum tb_cfg_space space, u32 offset,
+					u32 length)
+{
+	struct tb_eeprom_test_state *st = tb_eeprom_test_ctx;
+	struct tb_eeprom_ctl next;
+
+	if (space != TB_CFG_SWITCH ||
+	    offset != TB_EEPROM_TEST_PLUG_CAP + ROUTER_CS_4 || length != 1)
+		return -EINVAL;
+
+	st->ctl_writes++;
+	if (st->fail_ctl_write_err &&
+	    st->ctl_writes == st->fail_ctl_write_on)
+		return st->fail_ctl_write_err;
+
+	memcpy(&next, buffer, sizeof(next));
+	/* Count rising edges of fl_sk during the 24-bit READ command+addr. */
+	if (!st->ctl.fl_sk && next.fl_sk && !st->reading_data) {
+		st->out_bits++;
+		if (st->out_bits == 24)
+			st->reading_data = true;
+	}
+	st->ctl = next;
+	return 0;
+}
+
+static int tb_eeprom_test_port_read_stub(struct tb_port *port, void *buffer,
+					 enum tb_cfg_space space, u32 offset,
+					 u32 length)
+{
+	u32 val = tb_eeprom_test_ctx->port_type;
+
+	if (space != TB_CFG_PORT || offset != 2 || length != 1)
+		return -EINVAL;
+
+	memcpy(buffer, &val, sizeof(val));
+	return 0;
+}
+
+static int tb_eeprom_test_drom_read_common(unsigned int address, void *buf,
+					   size_t size)
+{
+	struct tb_eeprom_test_state *st = tb_eeprom_test_ctx;
+
+	st->drom_reads++;
+	if (st->drom_reads == 1 && size == sizeof(__le16)) {
+		memcpy(buf, &st->raw_drom_size, sizeof(__le16));
+		return 0;
+	}
+	st->last_drom_read_size = size;
+	memset(buf, 0, size);
+	return 0;
+}
+
+static int tb_eeprom_test_usb4_drom_read_stub(struct tb_switch *sw,
+					      unsigned int address, void *buf,
+					      size_t size)
+{
+	return tb_eeprom_test_drom_read_common(address, buf, size);
+}
+
+static int tb_eeprom_test_dma_flash_read_stub(struct tb_dma_port *dma,
+					      unsigned int address, void *buf,
+					      size_t size)
+{
+	return tb_eeprom_test_drom_read_common(address, buf, size);
+}
+
+static struct tb_switch *tb_eeprom_test_alloc_switch(struct kunit *test,
+						     const char *name)
+{
+	struct device *dev = kunit_device_register(test, name);
+	struct tb_switch *sw;
+	struct tb_nhi *nhi;
+	struct tb *tb;
+	int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+
+	nhi->dev = dev;
+	tb->nhi = nhi;
+	sw->tb = tb;
+	sw->cap_plug_events = TB_EEPROM_TEST_PLUG_CAP;
+	sw->config.max_port_number = 2;
+	sw->ports = kunit_kcalloc(test, 3, sizeof(*sw->ports), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw->ports);
+	for (i = 0; i <= 2; i++) {
+		sw->ports[i].sw = sw;
+		sw->ports[i].port = i;
+	}
+
+	return sw;
+}
+
+static void tb_eeprom_test_read_n_active_and_overflow(struct kunit *test)
+{
+	struct tb_switch *sw = tb_eeprom_test_alloc_switch(test, "tb_ee_rdn");
+	struct tb_eeprom_test_state st = {};
+	u8 buf[8];
+
+	st.plug.eeprom_ctl.present = 1;
+	st.plug.drom_offset = 0xfff8;
+	tb_eeprom_test_ctx = &st;
+
+	kunit_activate_static_stub(test, tb_eeprom_sw_read,
+				   tb_eeprom_test_sw_read_stub);
+	kunit_activate_static_stub(test, tb_eeprom_sw_write,
+				   tb_eeprom_test_sw_write_stub);
+
+	/* offset + drom_offset overflow beyond 16-bit space must fail cleanly. */
+	KUNIT_EXPECT_EQ(test, tb_eeprom_read_n(sw, 14, buf, 2), -EINVAL);
+	KUNIT_EXPECT_EQ(test, st.ctl_writes, 0U);
+
+	/* offset + count overflow past 0x10000 must fail cleanly. */
+	st.plug.drom_offset = 0;
+	KUNIT_EXPECT_EQ(test, tb_eeprom_read_n(sw, 0xffff, buf, 2), -EINVAL);
+	KUNIT_EXPECT_EQ(test, st.ctl_writes, 0U);
+
+	/*
+	 * Mid-transfer write error after tb_eeprom_active(sw, true) (writes 1-2)
+	 * must still deactivate EEPROM access (fl_cs=1, bit_banging_enable=0).
+	 */
+	st.plug.drom_offset = 0x10;
+	st.fail_ctl_write_on = 5;
+	st.fail_ctl_write_err = -EIO;
+	KUNIT_EXPECT_EQ(test, tb_eeprom_read_n(sw, 0, buf, 4), -EIO);
+	KUNIT_EXPECT_TRUE(test, st.ctl.fl_cs);
+	KUNIT_EXPECT_FALSE(test, st.ctl.bit_banging_enable);
+
+	tb_eeprom_test_ctx = NULL;
+}
+
+static void tb_eeprom_test_copy_drom_12bit_mask(struct kunit *test)
+{
+	struct tb_switch *sw = tb_eeprom_test_alloc_switch(test, "tb_ee_mask");
+	struct tb_eeprom_test_state st = {};
+	u16 size = 0;
+
+	st.plug.eeprom_ctl.present = 1;
+	st.plug.drom_offset = 0x100;
+	sw->dma_port = (struct tb_dma_port *)&st;
+	tb_eeprom_test_ctx = &st;
+
+	kunit_activate_static_stub(test, tb_eeprom_sw_read,
+				   tb_eeprom_test_sw_read_stub);
+	kunit_activate_static_stub(test, tb_eeprom_usb4_drom_read,
+				   tb_eeprom_test_usb4_drom_read_stub);
+	kunit_activate_static_stub(test, tb_eeprom_dma_flash_read,
+				   tb_eeprom_test_dma_flash_read_stub);
+
+	/* Reserved high 4 bits set: 0xf003 masks to 3 -> 3 + 13 = 16 bytes. */
+	st.raw_drom_size = cpu_to_le16(0xf003);
+	KUNIT_EXPECT_EQ(test, usb4_copy_drom(sw, &size), 0);
+	KUNIT_EXPECT_EQ(test, size, (u16)16);
+	KUNIT_EXPECT_EQ(test, st.last_drom_read_size, (size_t)16);
+	tb_switch_drom_free(sw);
+
+	/* 0xfff5 would wrap u16 (+13 -> 2) without masking; masked -> 4098. */
+	st.drom_reads = 0;
+	st.raw_drom_size = cpu_to_le16(0xfff5);
+	KUNIT_EXPECT_EQ(test, usb4_copy_drom(sw, &size), 0);
+	KUNIT_EXPECT_EQ(test, size, (u16)(0xff5 + TB_DROM_DATA_START));
+	KUNIT_EXPECT_EQ(test, st.last_drom_read_size,
+			(size_t)(0xff5 + TB_DROM_DATA_START));
+	tb_switch_drom_free(sw);
+
+	/* Masked length below USB4_DROM_HEADER_SIZE must fail without alloc. */
+	st.drom_reads = 0;
+	st.raw_drom_size = cpu_to_le16(0xf001);
+	KUNIT_EXPECT_EQ(test, usb4_copy_drom(sw, &size), -EIO);
+	KUNIT_EXPECT_NULL(test, sw->drom);
+
+	/* Same 12-bit mask enforcement in tb_drom_copy_nvm(). */
+	st.drom_reads = 0;
+	st.raw_drom_size = cpu_to_le16(0xf001);
+	KUNIT_EXPECT_EQ(test, tb_drom_copy_nvm(sw, &size), -EIO);
+	KUNIT_EXPECT_NULL(test, sw->drom);
+
+	tb_eeprom_test_ctx = NULL;
+}
+
+static void tb_eeprom_test_strings_and_port_validation(struct kunit *test)
+{
+	static const u8 dup_names[] = {
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 27, 0,
+		6, 1, 'O', 'l', 'd', 0,
+		6, 1, 'N', 'e', 'w', 0,
+		6, 2, 'D', '1', 0, 0,
+		6, 2, 'D', '2', 0, 0,
+	};
+	static const u8 bad_tail[] = {
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 10, 0,
+		6, 1, 'V', 'e', 'n', 0,
+		1,
+	};
+	/* Port entry for port 0 (type=1 -> bit 7 set in byte 1 -> 0x80). */
+	static const u8 port_zero[] = {
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 11, 0,
+		8, 0x80, 0, 0, 0, 0, 0, 0,
+	};
+	/* Port 1 dual-linked to itself (has_dual_link_port=1, nr=1). */
+	static const u8 port_self_dual[] = {
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 11, 0,
+		8, 0x81, 0x80, 1, 0, 0, 0, 0,
+	};
+	/* Port 1 dual-linked to port 2 (valid). */
+	static const u8 port_valid_dual[] = {
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 11, 0,
+		8, 0x81, 0x80, 2, 0, 0, 0, 0,
+	};
+	struct tb_switch *sw = tb_eeprom_test_alloc_switch(test, "tb_ee_parse");
+	struct tb_eeprom_test_state st = { .port_type = TB_TYPE_PORT };
+
+	tb_eeprom_test_ctx = &st;
+	kunit_activate_static_stub(test, tb_eeprom_port_read,
+				   tb_eeprom_test_port_read_stub);
+
+	/* Duplicate vendor/device entries replace and free prior strings. */
+	KUNIT_ASSERT_EQ(test, tb_switch_drom_alloc(sw, sizeof(dup_names)), 0);
+	memcpy(sw->drom, dup_names, sizeof(dup_names));
+	KUNIT_EXPECT_EQ(test, tb_drom_parse(sw, sizeof(dup_names)), 0);
+	KUNIT_EXPECT_STREQ(test, sw->vendor_name, "New");
+	KUNIT_EXPECT_STREQ(test, sw->device_name, "D2");
+	kfree(sw->vendor_name);
+	sw->vendor_name = NULL;
+	kfree(sw->device_name);
+	sw->device_name = NULL;
+	tb_switch_drom_free(sw);
+
+	/* Parse error frees and clears already-parsed strings. */
+	KUNIT_ASSERT_EQ(test, tb_switch_drom_alloc(sw, sizeof(bad_tail)), 0);
+	memcpy(sw->drom, bad_tail, sizeof(bad_tail));
+	KUNIT_EXPECT_EQ(test, tb_drom_parse(sw, sizeof(bad_tail)), -EIO);
+	KUNIT_EXPECT_NULL(test, sw->vendor_name);
+	KUNIT_EXPECT_NULL(test, sw->device_name);
+	KUNIT_EXPECT_NULL(test, sw->drom);
+
+	/* Port 0 and self-linked dual-link port must be rejected. */
+	KUNIT_ASSERT_EQ(test, tb_switch_drom_alloc(sw, sizeof(port_zero)), 0);
+	memcpy(sw->drom, port_zero, sizeof(port_zero));
+	KUNIT_EXPECT_EQ(test, tb_drom_parse(sw, sizeof(port_zero)), -EIO);
+
+	KUNIT_ASSERT_EQ(test, tb_switch_drom_alloc(sw, sizeof(port_self_dual)), 0);
+	memcpy(sw->drom, port_self_dual, sizeof(port_self_dual));
+	KUNIT_EXPECT_EQ(test, tb_drom_parse(sw, sizeof(port_self_dual)), -EIO);
+	KUNIT_EXPECT_NULL(test, sw->ports[1].dual_link_port);
+
+	/* Valid port 1 -> port 2 dual link succeeds. */
+	KUNIT_ASSERT_EQ(test, tb_switch_drom_alloc(sw, sizeof(port_valid_dual)), 0);
+	memcpy(sw->drom, port_valid_dual, sizeof(port_valid_dual));
+	KUNIT_EXPECT_EQ(test, tb_drom_parse(sw, sizeof(port_valid_dual)), 0);
+	KUNIT_EXPECT_PTR_EQ(test, sw->ports[1].dual_link_port, &sw->ports[2]);
+	tb_switch_drom_free(sw);
+
+	tb_eeprom_test_ctx = NULL;
+}
+
+static void tb_eeprom_test_short_rev3_property_and_uid(struct kunit *test)
+{
+	struct tb_switch *sw = tb_eeprom_test_alloc_switch(test, "tb_ee_prop");
+	struct property_entry props[2] = {};
+	struct tb_eeprom_test_state st = {};
+	u8 rev3_min[USB4_DROM_HEADER_SIZE] = {
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 0,
+	};
+	u8 uid_raw[9];
+	u64 uid = 0;
+	u16 size = 0;
+
+	/* Minimal 16-byte rev-3 USB4 DROM in DT property must be accepted. */
+	put_unaligned_le32(tb_crc32(rev3_min + TB_DROM_DATA_START, 3),
+			   rev3_min + 9);
+	props[0] = PROPERTY_ENTRY_U8_ARRAY_LEN("apple,thunderbolt-drom",
+					       rev3_min, sizeof(rev3_min));
+	KUNIT_ASSERT_EQ(test,
+			device_create_managed_software_node(sw->tb->nhi->dev,
+							    props, NULL), 0);
+	KUNIT_EXPECT_EQ(test, tb_drom_copy_of_apple(sw, &size), 0);
+	KUNIT_EXPECT_EQ(test, size, (u16)USB4_DROM_HEADER_SIZE);
+	KUNIT_EXPECT_EQ(test, tb_drom_parse(sw, size), 0);
+	tb_switch_drom_free(sw);
+
+	/* tb_drom_read_uid_only() reads unaligned UID cleanly. */
+	put_unaligned_le64(0x1122334455667788ULL, uid_raw + 1);
+	uid_raw[0] = tb_crc8(uid_raw + 1, 8);
+	st.plug.eeprom_ctl.present = 1;
+	st.plug.drom_offset = 0x20;
+	st.bitbang_bytes = uid_raw;
+	st.bitbang_len = sizeof(uid_raw);
+	tb_eeprom_test_ctx = &st;
+
+	kunit_activate_static_stub(test, tb_eeprom_sw_read,
+				   tb_eeprom_test_sw_read_stub);
+	kunit_activate_static_stub(test, tb_eeprom_sw_write,
+				   tb_eeprom_test_sw_write_stub);
+
+	KUNIT_EXPECT_EQ(test, tb_drom_read_uid_only(sw, &uid), 0);
+	KUNIT_EXPECT_EQ(test, uid, 0x1122334455667788ULL);
+	KUNIT_EXPECT_TRUE(test, st.ctl.fl_cs);
+	KUNIT_EXPECT_FALSE(test, st.ctl.bit_banging_enable);
+
+	tb_eeprom_test_ctx = NULL;
+}
+
+static struct kunit_case tb_eeprom_test_cases[] = {
+	KUNIT_CASE(tb_eeprom_test_read_n_active_and_overflow),
+	KUNIT_CASE(tb_eeprom_test_copy_drom_12bit_mask),
+	KUNIT_CASE(tb_eeprom_test_strings_and_port_validation),
+	KUNIT_CASE(tb_eeprom_test_short_rev3_property_and_uid),
+	{ }
+};
+
+static struct kunit_suite tb_eeprom_test_suite = {
+	.name = "thunderbolt_eeprom",
+	.test_cases = tb_eeprom_test_cases,
+};
+
+kunit_test_suite(tb_eeprom_test_suite);
+#endif

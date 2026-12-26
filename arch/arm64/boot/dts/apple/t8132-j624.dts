@@ -12,6 +12,7 @@
 #include <dt-bindings/phy/phy.h>
 
 #include "t8132.dtsi"
+#include "t8132-aurora.dtsi"
 #include "t8132-j623-j624.dtsi"
 #include "t8132-atc23.dtsi"
 #include "t8132-j624-usb4-port2.dtsi"

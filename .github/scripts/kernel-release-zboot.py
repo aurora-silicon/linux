@@ -34,9 +34,8 @@ def stage(boot, archive, output):
             or payload.count(b'\0', len(image)) != memory_size - len(image)):
         raise ValueError('payload differs from zero-padded Image')
 
-    # The Arch staging path may have unpacked the wrapper, retaining BSS.
     with gzip.open(archive, 'rb') as stream:
-        if stream.read() not in (image, payload):
+        if stream.read() != image:
             raise ValueError('release archive differs from Image')
     output.write_bytes(wrapper)
 

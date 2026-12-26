@@ -38,6 +38,7 @@ code = '\n'.join([
     extract_fn('static void apple_pmp_poll_start('),
     extract_fn('static void apple_pmp_poll_stop('),
     extract_fn('static enum hrtimer_restart apple_pmp_poll_timer('),
+    extract_fn('static void apple_pmp_thermal_setup_work('),
     prep_fn,
     extract_fn('static void apple_pmp_thermal_complete('),
 ])
@@ -62,6 +63,8 @@ struct mutex { int locked; };
 typedef struct { int locked; } spinlock_t;
 enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
 #define HRTIMER_MODE_REL 0
+#define HZ 100
+#define EPROBE_DEFER 517
 #define BIT(x) (1U << (x))
 #define APPLE_PMP_POLL_MS 5
 #define APPLE_PMP_SLOW_POLL_MS 100
@@ -75,8 +78,10 @@ enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
 #define pr_info_ratelimited(...) discard(__VA_ARGS__)
 #define pr_debug_ratelimited(...) discard(__VA_ARGS__)
 #define pr_warn_ratelimited(...) discard(__VA_ARGS__)
+#define pr_err(...) discard(__VA_ARGS__)
 
-static void discard(const char *fmt, ...) { (void)fmt; }
+static unsigned int sensor_errors;
+static void discard(const char *fmt, ...) { sensor_errors += !!strstr(fmt, "sensor error"); }
 static u64 div64_u64(u64 a, u64 b) { return a / b; }
 
 @HEADERS@
@@ -105,6 +110,10 @@ static bool timer_active;
 static bool poll_work_pending;
 static unsigned long poll_work_delay;
 static bool power_work_pending;
+static bool setup_work_pending;
+static unsigned long setup_work_delay;
+static unsigned int setup_work_disabled;
+static int mock_setup_ret;
 static unsigned int poll_work_queued;
 static unsigned int gpu_publishes;
 static u64 last_gpu_ns;
@@ -140,6 +149,7 @@ static struct {
 	struct apple_pmp_cooling cooling;
 	struct apple_pmp_confirmation critical;
 	struct apple_pmp_gated_hold hold;
+	u64 first_by_ns;
 	struct apple_pmp_idle_tracker idle;
 	unsigned int rail_mw[3];
 	int power_error;
@@ -152,6 +162,7 @@ static struct {
 	struct mutex lifecycle_lock;
 	spinlock_t poll_lock;
 	struct workqueue_struct *poll_wq;
+	struct delayed_work setup_work;
 	struct apple_pmp_power_policy power;
 	struct delayed_work power_work;
 	u64 gpu_epoch;
@@ -164,6 +175,8 @@ static struct {
 	bool fast_timer_armed;
 	bool fast_poll;
 	bool sleep_paused;
+	bool setup_paused;
+	bool ready;
 	u64 sleep_paused_ns;
 } pmp_thermal = {
 	.poll_wq = &mock_poll_wq,
@@ -205,6 +218,40 @@ static bool cancel_delayed_work_sync(struct delayed_work *dw)
 	if (dw == &pmp_thermal.poll_work)
 		poll_work_queued = 0;
 	return cancel_delayed_work(dw);
+}
+
+static bool schedule_delayed_work(struct delayed_work *dw, unsigned long delay)
+{
+	assert(dw == &pmp_thermal.setup_work);
+	if (setup_work_disabled || setup_work_pending)
+		return false;
+	setup_work_pending = true;
+	setup_work_delay = delay;
+	return true;
+}
+
+static bool disable_delayed_work_sync(struct delayed_work *dw)
+{
+	assert(dw == &pmp_thermal.setup_work);
+	assert(!pmp_thermal.lifecycle_lock.locked);
+	bool was = setup_work_pending;
+	setup_work_pending = false;
+	setup_work_delay = 0;
+	setup_work_disabled++;
+	return was;
+}
+
+static bool enable_delayed_work(struct delayed_work *dw)
+{
+	assert(dw == &pmp_thermal.setup_work);
+	assert(setup_work_disabled > 0);
+	setup_work_disabled--;
+	return setup_work_disabled == 0;
+}
+
+static int apple_pmp_thermal_setup(void)
+{
+	return mock_setup_ret;
 }
 
 static bool sensors_dark;
@@ -294,6 +341,11 @@ static void reset_live(bool fast)
 	poll_work_pending = !fast;
 	poll_work_delay = fast ? 0 : APPLE_PMP_SLOW_POLL_MS;
 	power_work_pending = true;
+	setup_work_pending = false;
+	setup_work_delay = 0;
+	setup_work_disabled = 0;
+	mock_setup_ret = 0;
+	pmp_thermal.ready = true;
 	poll_work_queued = 0;
 	gpu_publishes = 0;
 	last_gpu_ns = 0;
@@ -404,6 +456,29 @@ static void dark_sensor_tests(void)
 	assert(hold_ms(true, 0, 1630) == 2000);
 }
 
+/* Right after a bind, dark sensors are an error at once but no warning for 2 s. */
+static void first_reading_tests(void)
+{
+	u64 start;
+
+	memset(&pmp_thermal, 0, sizeof(pmp_thermal));
+	apple_pmp_cooling_init(&pmp_thermal.cooling);
+	pmp_thermal.enabled = true;
+	pmp_thermal.fast_poll = true;
+	sensors_dark = true;
+	sensor_errors = 0;
+	assert(sample(true) == -ENODATA);
+	start = mock_now_ns;
+	while (!sensor_errors) {
+		assert(pmp_thermal.cached_error == -ENODATA);
+		assert(pmp_thermal.fast_poll && pmp_thermal.guard_level == 8);
+		assert(sample(true) == -ENODATA);
+	}
+	assert(mock_now_ns - start == APPLE_PMP_GATED_HOLD_NS);
+	assert(sample(true) == -ENODATA && sensor_errors == 2);
+	assert(pmp_thermal.fast_poll && pmp_thermal.guard_level == 8);
+}
+
 static unsigned int cdev_reads;
 
 static int mock_cdev_get_cur_state(struct thermal_cooling_device *cdev, unsigned long *state)
@@ -421,6 +496,7 @@ int main(void)
 	struct thermal_cooling_device cdev = { .max_state = 8, .ops = &cdev_ops };
 
 	dark_sensor_tests();
+	first_reading_tests();
 
 	/* 0. Cooling-device observation holds cdev->lock across get_cur_state(). */
 	settle(0, 0);
@@ -495,6 +571,45 @@ int main(void)
 	apple_pmp_poll_reschedule();
 	assert(!poll_work_pending && poll_work_queued == 0 && timer_active && pmp_thermal.fast_timer_armed);
 
+	/* 4a. Pending setup_work is cancelled/disabled during sleep and rescheduled on wake. */
+	reset_live(false);
+	pmp_thermal.polling = false;
+	pmp_thermal.power_polling = false;
+	pmp_thermal.ready = false;
+	assert(schedule_delayed_work(&pmp_thermal.setup_work, HZ));
+	assert(setup_work_pending);
+	assert(apple_pmp_thermal_prepare(&dev) == 0);
+	assert(!setup_work_pending && setup_work_disabled == 1 && pmp_thermal.setup_paused);
+	assert(!schedule_delayed_work(&pmp_thermal.setup_work, HZ));
+	apple_pmp_thermal_complete(&dev);
+	assert(setup_work_disabled == 0 && !pmp_thermal.setup_paused);
+	assert(setup_work_pending && setup_work_delay == 0);
+
+	/* 4b. In-flight setup_work returning -EPROBE_DEFER while disabled records setup_paused. */
+	reset_live(false);
+	pmp_thermal.polling = false;
+	pmp_thermal.power_polling = false;
+	pmp_thermal.ready = false;
+	mock_setup_ret = -EPROBE_DEFER;
+	assert(apple_pmp_thermal_prepare(&dev) == 0);
+	assert(!setup_work_pending && setup_work_disabled == 1 && !pmp_thermal.setup_paused);
+	apple_pmp_thermal_setup_work(&pmp_thermal.setup_work.work);
+	assert(!setup_work_pending && pmp_thermal.setup_paused);
+	apple_pmp_thermal_complete(&dev);
+	assert(setup_work_disabled == 0 && !pmp_thermal.setup_paused);
+	assert(setup_work_pending && setup_work_delay == 0);
+
+	/* 4c. Already-ready driver stays disable/enable-balanced without scheduling setup_work. */
+	reset_live(false);
+	pmp_thermal.polling = false;
+	pmp_thermal.power_polling = false;
+	pmp_thermal.ready = true;
+	assert(apple_pmp_thermal_prepare(&dev) == 0);
+	assert(!setup_work_pending && setup_work_disabled == 1 && !pmp_thermal.setup_paused);
+	apple_pmp_thermal_complete(&dev);
+	assert(setup_work_disabled == 0 && !setup_work_pending && !pmp_thermal.setup_paused);
+	assert(schedule_delayed_work(&pmp_thermal.setup_work, HZ));
+
 	puts("PASS pmp-thermal-poll: s2idle/sleep prepare+complete and fast/slow handoff invariants");
 	return 0;
 }
@@ -520,6 +635,7 @@ MUTATIONS = {
     'a hold cap of 7.5 s': ('#define APPLE_PMP_GATED_IDLE_CAP_NS\t15000000000ULL',
                             '#define APPLE_PMP_GATED_IDLE_CAP_NS\t7500000000ULL'),
     'a failed rail read counts as GPU work': ('(rail_error || gpu_mw <', '(!rail_error && gpu_mw <'),
+    'no first reading is reported at once': ('return now < *by_ns;', 'return false;'),
     'GPU work does not end the hold': ('(rail_error || gpu_mw <', '(true || gpu_mw <'),
 }
 for name, (old, new) in MUTATIONS.items():

@@ -140,7 +140,7 @@ struct mt7932 {
 	bool interface_registered, interface_up;
 	u32 reg_generation, reg_attempted;
 	struct mt7932_reg_snapshot reg_desired;
-	/* A relaxation kept from the firmware while associated; applied by the
+	/* A relaxation kept from the firmware while joining or associated; applied by the
 	 * next pass once the connection has ended. Under response_lock.
 	 */
 	struct mt7932_reg_snapshot reg_deferred;
@@ -253,7 +253,7 @@ struct mt7932 {
 	/* Lifetime host RX observations, protected by response_lock. */
 	u64 rx_integrity, rx_malformed, rx_unsupported;
 	u64 rx_wrong_peer, rx_unprotected, rx_duplicate, rx_no_memory;
-	u64 rx_retry, rx_amsdu;
+	u64 rx_retry, rx_amsdu, rx_amsdu_refused;
 	/* Lifetime transport observations for ethtool. The ring and cause
 	 * counters are written only by the interrupt thread; the BSS presence
 	 * counters are under response_lock, the data counters under data_lock.
@@ -359,6 +359,10 @@ void mt_rmw(struct mt7932 *m, u32 reg, u32 mask, u32 value);
 int mt_poll(struct mt7932 *m, u32 reg, u32 mask, u32 expected, u32 timeout);
 void *mt_alloc(struct mt7932 *m, size_t size, dma_addr_t *dma);
 void mt_tx_clean(struct mt7932_ring *q);
+/* Far longer than the firmware needs to read a command, unless it has stopped. */
+#define MT7932_TX_WAIT_MS 2000
+int mt_tx_wait(struct mt7932 *m, struct mt7932_ring *q, unsigned int queued,
+	       unsigned int timeout_ms);
 int mt_request_ext(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set, bool wait,
 		      const void *payload, size_t length);
 int mt_request(struct mt7932 *m, u8 cid, bool runtime, bool set, bool wait,

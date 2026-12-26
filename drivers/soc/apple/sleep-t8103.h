@@ -596,6 +596,7 @@ static struct t8103_sleep {
 	u32 wake_mask[T8103_WAKE_WORDS];
 	u32 wake_slp_ddr;
 	bool wake_slp_ddr_changed;
+	bool keep_ddr;
 	u32 mux[ARRAY_SIZE(t8103_mux_park)];
 	void __iomem *dcs_perf;
 	u32 dcs_perf_saved;
@@ -1349,6 +1350,13 @@ static bool t8103_should_keep_ddr(bool aop_bound, bool pmp_bound, u8 pmp_result,
 	return true;
 }
 
+/* Check RUN through the same mapping that apple_sleep_coproc_run_off() used. */
+static bool t8103_pmp_stopped(const struct apple_sleep_coproc *pmp)
+{
+	return pmp->stopped && !pmp->stop_ret && pmp->asc &&
+	       !(readl(pmp->asc + T8103_ASC_CPU_CONTROL) & T8103_ASC_CPU_RUN);
+}
+
 static void t8103_pmp_stop(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
@@ -1358,9 +1366,7 @@ static void t8103_pmp_stop(struct apple_sleep *s)
 		t->pmp_bound = true;
 		if (pmp && pmp->ready) {
 			apple_sleep_coproc_stop(s, pmp);
-			t->pmp_result = (!pmp->stop_ret && pmp->stopped &&
-					 !(readl(t->pmp_asc + T8103_ASC_CPU_CONTROL) &
-					   T8103_ASC_CPU_RUN)) ? 7 : 0;
+			t->pmp_result = t8103_pmp_stopped(pmp) ? 7 : 0;
 		} else {
 			t->pmp_result = 0;
 		}
@@ -1876,9 +1882,9 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	 */
 	t->wake_slp_ddr = readl(s->wake + T8103_WAKE_SLP_DDR);
 	t->wake_slp_ddr_changed = false;
-	if (t8103_should_keep_ddr(t->aop_bound, t->pmp_bound, t->pmp_result,
-				  sleep_slp_ddr_crashed,
-				  sleep_slp_ddr_deep_once)) {
+	t->keep_ddr = t8103_should_keep_ddr(t->aop_bound, t->pmp_bound, t->pmp_result,
+					    sleep_slp_ddr_crashed, sleep_slp_ddr_deep_once);
+	if (t->keep_ddr) {
 		writel(t->wake_slp_ddr | T8103_WAKE_SLP_DDR_ON, s->wake + T8103_WAKE_SLP_DDR);
 		t->wake_slp_ddr_changed = true;
 	} else if (t->wake_slp_ddr & T8103_WAKE_SLP_DDR_ON) {
@@ -2216,8 +2222,9 @@ static void t8103_sleep_finish(struct apple_sleep *s)
 		 t->wake_entry[0], t->wake_entry[1], t->wake_entry[2], t->wake_entry[3],
 		 t->wake_entry[4], t->mux_timeouts,
 		 t->sep_pg_cleared ? "cleared" : "kept");
-	dev_info(s->dev, "T8103: SEP power state %#x at the commit (gate wait %d)\n", t->sep_ps,
-		 t->sep_ps_gated);
+	dev_info(s->dev, "T8103: SEP power state %#x at the commit (gate wait %d), requested SLP_DDR=%d, AOP bound %d, PMP bound %d, PMP stop %#x\n",
+		 t->sep_ps, t->sep_ps_gated, t->keep_ddr, t->aop_bound, t->pmp_bound,
+		 t->pmp_result);
 	dev_dbg(s->dev, "T8103: stopped PMP %#x SIO %#x DCP %#x DCPEXT %#x, memory cache %#x, quiesce timeouts %u, IPIs pending %#x\n",
 		t->pmp_result, t->sio_result, t->dcp_result, t->dcpext_result, t->slc_result,
 		t->quiesce_timeouts, t->aic_result);
@@ -2291,6 +2298,7 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.own_wake = true,
 	.wdt_wd1 = true,
 	.smc_gen1_keys = true,
+	.require_enclave = true,
 	.strict_gate_inventory = true,
 	.gate_coprocs = t8103_gate_coprocs,
 	.ngate_coprocs = ARRAY_SIZE(t8103_gate_coprocs),

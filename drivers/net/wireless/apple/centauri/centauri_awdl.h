@@ -134,7 +134,7 @@ struct centauri_awdl;
 #define CEN_AWDL_TX_INFLIGHT_MAX	32U
 #define CEN_AWDL_TX_QUEUE_LIMIT		256U
 
-/* Non-overlapping DMA offsets inside the 16 MiB Alpha window. */
+/* Non-overlapping DMA offsets inside the first 16 MiB of the Alpha window. */
 #define CEN_AWDL_TR_BASE		0x560000U
 #define CEN_AWDL_TR_STRIDE		0x20000U
 #define CEN_AWDL_TX_BUF_BASE		0xd40000U

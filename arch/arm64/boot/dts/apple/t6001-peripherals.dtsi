@@ -213,9 +213,15 @@
 		#iommu-cells = <1>;
 	};
 
+	/*
+	 * The second encoder's CPU DART. Its address filter is the page at
+	 * 0x507044000 (ADT dart-ave1 reg[3]), which the bootloader programs.
+	 */
 	ave1_dart0: iommu@507040000 {
 		compatible = "apple,t6000-dart", "apple,t8110-dart";
-		reg = <0x5 0x07040000 0x0 0x4000>;
+		reg = <0x5 0x07040000 0x0 0x4000>,
+		      <0x5 0x07044000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1038 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;

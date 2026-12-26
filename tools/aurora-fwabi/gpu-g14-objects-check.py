@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Check the G14 27.2 init-data objects the driver builds (drivers/gpu/drm/asahi/g14_v27_2_abi.rs, gpu/v27_2.rs and
-m3/m3_init_26.rs) against drivers/gpu/drm/asahi/gpu-g14-objects.json.
+m3/m3_init_26.rs) against tools/aurora-fwabi/facts/asahi/gpu-g14-objects.json.
 
 The facts list, for the G14G and G14X macOS 27.2 GPU drivers, the allocation size of each init-data object and the
 driver's direct accesses to five of them: [offset, width] (fields) and the base and element width of register-indexed
@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = ROOT / 'drivers/gpu/drm/asahi'
-FACTS = DRIVER / 'gpu-g14-objects.json'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/asahi/gpu-g14-objects.json'
 ABI, ROOT_RS, INIT = 'g14_v27_2_abi.rs', 'gpu/v27_2.rs', 'm3/m3_init_26.rs'
 FAMILIES = {'G14G': 'LAYOUT_G14G', 'G14X': 'LAYOUT_G14X'}
 # (file, constant, allocation, family)

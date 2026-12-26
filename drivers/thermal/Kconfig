@@ -560,6 +560,17 @@ config APPLE_PMP_POLICY_KUNIT_TEST
 	  No firmware or hardware access is required to run these tests.
 	  Enable this only for kernel development and regression testing.
 
+config APPLE_PMP_THERMAL_KUNIT_TEST
+	bool "KUnit tests for the Apple PMP thermal driver" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && ARCH_APPLE && CPU_FREQ_THERMAL
+	depends on ARM_APPLE_SOC_CPUFREQ=y && HWMON=y && MFD_MACSMC=y
+	default KUNIT_ALL_TESTS
+	help
+	  Check what the Apple PMP thermal driver does when a CPU cluster fails
+	  to come online. The tests build their own copy of the driver, which
+	  reads made-up temperatures and never binds to a device.
+	  Enable this only for kernel development and regression testing.
+
 config APPLE_PMP_THERMAL
 	tristate "Apple PMP CPU/GPU thermal policy"
 	depends on ARCH_APPLE && THERMAL_OF && ARM_APPLE_SOC_CPUFREQ

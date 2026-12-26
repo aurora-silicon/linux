@@ -31,4 +31,4 @@ nvme-fc-y				+= fc.o
 
 nvme-tcp-y				+= tcp.o
 
-nvme-apple-y				+= apple.o
+nvme-apple-y				+= apple.o apple-m5-sleep.o

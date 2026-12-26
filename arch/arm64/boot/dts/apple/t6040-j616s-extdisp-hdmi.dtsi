@@ -1,25 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * The fixed HDMI path of t6040-j616s-extdisp.dtsi (dcpext0 -> atc3 crossbar
- * -> atcphy3 -> DP-to-HDMI converter) with every node left DISABLED. The
- * nodes must not be enabled at boot in the device tree: powering the DISPEXT
- * chain without the PMP acknowledgement hangs the machine before root. The
- * enable gate (drivers/soc/apple/display-gate.c) switches them on in
- * order once the PMP is bound.
- *
- * dispext0's DART is not in the display node's iommus: the gate appends it
- * when it enables the chain, so the internal display's DART domain stays as
- * it is without the external displays.
- */
-
-#include "t6040-dispext0.dtsi"
-
-/*
  * atcphy3 apply_tunables tables (aciophy_phy_init mode 3), from this machine's ADT /arm-io/atc-phy3
  * (privateartifacts/omarchy-m4-unit/adt.bin): AXI2AF converted entry by entry; every other table is
  * byte-identical to atc-phy0 in the ADT, so the atcphy0 values of t6040-j616s-usb3.dtsi are reused
  * (AUS40CMN_SHM differs: 0x50). Only the first six (axi2af..lane1) are applied in DP mode; those
- * are in t604x-extdisp.dtsi, as J616c has the same values.
+ * are in t604x-atc3-dp.dtsi, as J616c has the same values.
  */
 &atcphy3 {
 	apple,tunable-aus40cmn-shm =

@@ -20,6 +20,7 @@
  * The connector's pipeline is looked up per transfer: a Type-C port changes
  * pipelines, and an unrouted connector has no DDC.
  */
+#include <linux/device.h>
 #include <linux/i2c.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
@@ -72,9 +73,10 @@ int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 	if (num == 2) {
 		const struct i2c_msg *r = &msgs[1];
 
-		if ((m->flags & I2C_M_RD) || m->len != 1 || r->addr != m->addr ||
+		if ((m->flags & I2C_M_RD) || m->len != 1 || !m->buf ||
+		    r->addr != m->addr ||
 		    (r->flags & ~I2C_M_DMA_SAFE) != I2C_M_RD || !r->len ||
-		    r->len > DCPAV_I2C_MAX_DATA)
+		    !r->buf || r->len > DCPAV_I2C_MAX_DATA)
 			return -EOPNOTSUPP;
 		*xfer = (struct apple_ddc_xfer) {
 			.read = true, .chip = m->addr, .offset = m->buf[0],
@@ -84,7 +86,7 @@ int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 	}
 	if (m->flags & I2C_M_RD) {
 		/* A DDC/CI reply's offset is the host address, the EDID's the counter. */
-		if (!m->len || m->len > DCPAV_I2C_MAX_DATA)
+		if (!m->len || !m->buf || m->len > DCPAV_I2C_MAX_DATA)
 			return -EOPNOTSUPP;
 		*xfer = (struct apple_ddc_xfer) {
 			.read = true, .chip = m->addr,
@@ -93,7 +95,7 @@ int apple_ddc_plan(const struct i2c_msg *msgs, int num, u8 edid_offset,
 		};
 		return 0;
 	}
-	if (!m->len || m->len - 1 > DCPAV_I2C_MAX_DATA)
+	if (!m->len || !m->buf || m->len - 1 > DCPAV_I2C_MAX_DATA)
 		return -EOPNOTSUPP;
 	if (m->addr == DDC_EDID_ADDR) {
 		/*
@@ -138,11 +140,15 @@ static int apple_ddc_xfer_locked(struct i2c_adapter *adapter,
 	pdev = READ_ONCE(ddc->connector->dcp);
 	if (!pdev)
 		return -ENODEV;
+	get_device(&pdev->dev);
 	dcp = platform_get_drvdata(pdev);
-	if (!dcp)
+	if (!dcp || READ_ONCE(dcp->quiescing)) {
+		put_device(&pdev->dev);
 		return -ENODEV;
+	}
 	ret = dcpavserv_i2c(dcp, xfer.read, xfer.chip, xfer.offset,
 			    xfer.buf, xfer.len);
+	put_device(&pdev->dev);
 	dev_dbg(&adapter->dev, "%s chip %#x offset %#x len %zu: %d\n",
 		xfer.read ? "read" : "write", xfer.chip, xfer.offset, xfer.len, ret);
 	if (ret)

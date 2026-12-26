@@ -8,7 +8,7 @@
  * drive a display at once. M2 Pro (t6020) has only two external DCPs, so this
  * is included by the t6021 (Max) laptop boards only.
  *
- * Requires MAX_DARTS_PER_DEVICE >= 5 in drivers/iommu/apple-dart.c: the
+ * Requires MAX_DARTS_PER_DEVICE >= 5 in drivers/iommu/apple-dart-internal.h: the
  * display-subsystem lists one scanout DART (SID 0) per DCP, and dcpext2/3
  * push that list past the stock cap of 3.
  *

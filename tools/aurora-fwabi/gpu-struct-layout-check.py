@@ -4,7 +4,7 @@
 
 The 25G83 and 26B123 init-data encoders in drivers/gpu/drm/asahi/g17/fw/initdata/
 build some firmware objects as #[repr(C)] Rust structs, or as byte arrays filled
-from a legacy struct. drivers/gpu/drm/asahi/gpu-initdata-fields.json lists, per
+from a legacy struct. tools/aurora-fwabi/facts/asahi/gpu-initdata-fields.json lists, per
 build and object, the fields the macOS builder stores, the array starts, and the
 offsets it hands to a callee that fills them. This check computes each struct's
 layout from its Rust definition (repr(C) or repr(C, packed); u8..u64, arrays,
@@ -52,7 +52,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FACTS = 'drivers/gpu/drm/asahi/gpu-initdata-fields.json'
+FACTS = 'tools/aurora-fwabi/facts/asahi/gpu-initdata-fields.json'
 FW = 'drivers/gpu/drm/asahi/g17/fw'
 V25G83 = 'g17/fw/initdata/v25g83.rs'
 V26B123 = 'g17/fw/initdata/v26b123.rs'

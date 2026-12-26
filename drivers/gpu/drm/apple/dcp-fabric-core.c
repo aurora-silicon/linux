@@ -120,6 +120,7 @@ bool dcp_fabric_available(const struct dcp_fabric_pipeline *pipeline,
 			  const struct dcp_fabric_policy *policy)
 {
 	return !pipeline->owned && !pipeline->fixed_busy &&
+		(!pipeline->lent || policy->recall) &&
 		(policy->dual_stream || pipeline->presence == DCP_FABRIC_ABSENT);
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_available);
@@ -137,7 +138,9 @@ unsigned int dcp_fabric_score(const struct dcp_fabric_pipeline *pipeline,
 	 */
 	return pipeline->crtc_index +
 	       (!policy->dual_stream && !policy->follow && !policy->hybrid_first &&
-		pipeline->has_fixed ? 100 : 0);
+		pipeline->has_fixed ? 100 : 0) +
+	       /* Asking for this one back costs a display its fast mode. */
+	       (pipeline->lent_active ? 200 : 0);
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_score);
 

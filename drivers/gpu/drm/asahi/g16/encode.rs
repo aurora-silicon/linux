@@ -144,11 +144,6 @@ impl Geometry {
         Ok(())
     }
 
-    /// The geometry of render `u` with layer metadata at `heap` for single-cluster G16G.
-    pub(crate) fn new(u: &uapi::drm_asahi_cmd_render, heap: u64) -> Self {
-        Self::new_for(u, heap, 1, 16)
-    }
-
     /// The geometry of render `u` with layer metadata at `heap` for a GPU with `num_clusters`
     /// clusters and `gpu_generation`. The render was validated (width, height, layers >= 1,
     /// samples 1, 2 or 4, utiles 16 or 32).

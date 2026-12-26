@@ -1705,6 +1705,29 @@ mod pgtable_charge_tests {
         Ok(())
     }
 
+    /// Downgrading a GPU-cached leaf changes its cache attribute only: it stays mapped, to the
+    /// same page, until it is unmapped.
+    #[test]
+    fn a_gpu_cached_leaf_is_downgraded_in_place() -> Result {
+        let cached = prot::PROT_GPU_SHARED_RW.as_cached();
+        assert!(cached.is_gpu_cached() && !cached.is_cached_noncoherent());
+        assert_eq!(cached.as_uncached(), prot::PROT_GPU_SHARED_RW);
+        let mut pt = UatPageTable::new(42, 42)?;
+        let range = 64 * LEAF_SPAN..64 * LEAF_SPAN + 3 * PG;
+        let last = range.end - PG;
+        pt.map_pages(range.clone(), PHYS, cached, false)?;
+        let before = [pt.leaf_entry(range.start)?, pt.leaf_entry(last)?];
+        pt.reprot_pages(range.clone(), cached.as_uncached())?;
+        let after = [pt.leaf_entry(range.start)?, pt.leaf_entry(last)?];
+        for i in 0..2 {
+            assert_eq!(before[i] ^ after[i], 0x00c0000000000c83 ^ 0x00c0000000000c8b);
+        }
+        pt.unmap_pages(range.clone())?;
+        assert!(pt.leaf_entry(range.start).is_err());
+        assert!(pt.leaf_entry(last).is_err());
+        Ok(())
+    }
+
     static REFUSE: Ledger = Ledger::new();
 
     #[test]

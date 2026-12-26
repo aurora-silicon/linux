@@ -604,7 +604,7 @@
 	apple,gapf-slice-values = <0x12 0x2>;
 };
 
-/* ANS2: the wait from the storage power being back to the co-processor restart (apple-m5-sleep.h) */
+/* ANS2: the wait from the storage power being back to the coprocessor restart (apple-m5-sleep.c) */
 &nvme {
 	apple,sleep-wake-delay-ms = <70>;
 };

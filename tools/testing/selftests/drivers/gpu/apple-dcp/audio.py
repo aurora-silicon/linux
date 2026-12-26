@@ -170,7 +170,7 @@ struct audiosrv_data {
     wait_queue_head_t gen_wq;
     struct lock srv_rwsem, plug_lock, audio_cb_rwsem;
     struct apple_epic_service *srv, *closing_srv;
-    bool plugged, is_open;
+    bool plugged, is_open, srv_adopted;
     u64 gen, v27_boot_gen;
     struct platform_device *audio_dev;
     struct {u32 open, close;} cmds;
@@ -185,6 +185,7 @@ struct apple_dcp {
     struct audiosrv_data *audiosrv;
     struct {bool connected;} dptxport[1];
     bool external_link_ready, typec_cable_connected, hdmi_hpd, active_typec_route;
+    bool adopted_dptx_up;
 };
 static bool native, v27, reported_plugged;
 static int call_ret, hook;
@@ -385,7 +386,8 @@ def held_close(root):
         'struct apple_epic_service *afk_service_get', 'void afk_service_put',
         'struct apple_epic_service *afk_service_pin', 'void afk_service_disable',
         'void afk_service_retire_channel', 'void afk_service_abort_waiters_locked',
-        'void afk_service_abort_waiters', 'bool afk_service_supersede', 'bool afk_service_held'))
+        'void afk_service_replaced_locked', 'void afk_service_abort_waiters',
+        'bool afk_service_supersede', 'bool afk_service_held'))
     classic = ''
     if 'static int av_audiosrv_classic_call(' in av:
         classic = block(av, 'static int av_audiosrv_classic_call(') + '\n'
@@ -454,10 +456,10 @@ struct audiosrv_data {
     struct apple_epic_service *srv, *closing_srv, *replaced, *closing;
     int start_av_service_wq;
     struct platform_device *audio_dev;
-    bool plugged, is_open, reports_stopped, elements_empty;
+    bool plugged, is_open, srv_adopted, reports_stopped, elements_empty;
     struct { u32 open, close; } cmds;
 };
-struct apple_dcp { struct device *dev; struct audiosrv_data *audiosrv; };
+struct apple_dcp { struct device *dev; struct audiosrv_data *audiosrv; bool adopted_dptx_up; };
 static void afk_service_retry(struct apple_dcp_afkep *ep) { (void)ep; }
 static void afk_remove_service_debugfs(struct apple_epic_service *s) { (void)s; }
 static void dcpaud_disconnect(struct platform_device *pdev) { (void)pdev; }

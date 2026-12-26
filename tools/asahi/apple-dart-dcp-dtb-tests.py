@@ -6,7 +6,12 @@ import json
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DTS = ROOT / 'arch/arm64/boot/dts/apple'
@@ -235,7 +240,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dtc', required=True, help='kernel scripts/dtc/dtc')
     args = parser.parse_args()
-    driver = (ROOT / 'drivers/iommu/apple-dart.c').read_text()
+    driver = dart_source()
     functions = '\n'.join(DART['function'](driver, name) for name in FUNCTIONS)
     boards = sorted(DTS.glob('*.dts'))
     rows = []

@@ -9,9 +9,13 @@ import sys
 import tempfile
 from pathlib import Path
 
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
+
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 ROOT = Path(__file__).resolve().parents[2]
-SRC = (ROOT / "drivers/pci/controller/pcie-apple.c").read_text()
+SRC = pcie_source()
 
 
 def extract_function(src: str, name: str) -> str:
@@ -150,7 +154,7 @@ struct apple_pcie {
 };
 
 static unsigned long jiffies;
-static int link_up_timeout = 500;
+static int apple_pcie_link_up_timeout = 500;
 static unsigned int g_msleep_calls;
 static unsigned int g_usleep_link_calls;
 static uint8_t g_fake_base[3][0x1000];
@@ -355,7 +359,7 @@ int main(void)
 	apple_pcie_hib_ports_phased(&pcie);
 
 	assert(g_msleep_calls == 1);
-	assert(jiffies == 2000 + 100 + (unsigned long)link_up_timeout);
+	assert(jiffies == 2000 + 100 + (unsigned long)apple_pcie_link_up_timeout);
 	assert(p0.hib_retrained && p0.irq_enabled && !p0.irq_enabled_before_link_up);
 	assert(!p1.hib_retrained && !p1.hib_cold && !p1.irq_enabled);
 	assert(p1.enable_irq_calls == 0);

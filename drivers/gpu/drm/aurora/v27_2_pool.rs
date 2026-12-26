@@ -168,13 +168,6 @@ impl PoolState {
         }
     }
 
-    /// Marks an already-retired or live slot as unacknowledged until [`Self::ack`].
-    pub(crate) fn mark_unacked(&mut self, slot: usize) {
-        if slot < abi::POOL_SLOTS {
-            self.unacked |= 1u64 << slot;
-        }
-    }
-
     /// Acknowledges that the firmware can no longer reference `slot`'s published buffer.
     pub(crate) fn ack(&mut self, slot: usize) {
         if slot < abi::POOL_SLOTS {

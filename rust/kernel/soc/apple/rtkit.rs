@@ -60,7 +60,10 @@ pub trait Operations {
     type Data: ForeignOwnable + Send + Sync;
 
     /// Type representing an allocated buffer for RTKit.
-    type Buffer: Buffer;
+    ///
+    /// Buffers are set up in the receive worker and dropped by whichever thread resets or drops
+    /// the [`RtKit`], so they must be [`Send`].
+    type Buffer: Buffer + Send;
 
     /// Whether the coprocessor places its shared buffers itself.
     ///
@@ -359,6 +362,9 @@ impl<T: Operations> RtKit<T> {
 
     /// Borrows the C handle without transferring ownership.
     /// The owner must outlive each unsafe C operation and its callbacks.
+    ///
+    /// This only copies the pointer. A caller that passes it to C also has to provide whatever
+    /// exclusion that C function needs: a shared borrow of the [`RtKit`] gives none.
     pub fn as_raw(&self) -> *mut bindings::apple_rtkit { self.rtk }
 
     /// Requests acknowledged RTKit shutdown using the C core's bounded waits.
@@ -443,19 +449,25 @@ impl<T: Operations> RtKit<T> {
 
     /// Returns whether the coprocessor is running (not crashed, IOP and AP power states on).
     pub fn is_running(&self) -> bool {
-        // SAFETY: `rtk` is valid per the type invariant. The call only reads state.
+        // SAFETY: `rtk` is valid per the type invariant. The call only loads the crash flag and
+        // the two power states, each an aligned scalar. The receive worker may be updating them:
+        // the answer is a snapshot, and nothing is accessed on the strength of it.
         unsafe { bindings::apple_rtkit_is_running(self.rtk) }
     }
 
     /// Returns whether the coprocessor has reported a crash.
     pub fn is_crashed(&self) -> bool {
-        // SAFETY: `rtk` is valid per the type invariant. The call only reads state.
+        // SAFETY: `rtk` is valid per the type invariant. The call only loads the crash flag, a
+        // `bool` the receive worker may be setting: the answer is a snapshot.
         unsafe { bindings::apple_rtkit_is_crashed(self.rtk) }
     }
 
     /// Echoes the OSLOG counters the firmware sends, or drops them.
     pub fn set_oslog_echo(&self, echo: bool) {
-        // SAFETY: `rtk` is valid per the type invariant.
+        // SAFETY: `rtk` is valid per the type invariant. The call stores one `bool` that the
+        // receive path loads and may print a debug message through `rtk->dev`, which any thread
+        // may do. A racing caller or receive work sees either value, which decides whether a
+        // counter is echoed and never what memory is accessed.
         unsafe { bindings::apple_rtkit_set_oslog_echo(self.rtk, echo) };
     }
 
@@ -486,6 +498,8 @@ impl<T: Operations> RtKit<T> {
 
     /// Checks if an endpoint is present
     pub fn has_endpoint(self: Pin<&mut Self>, endpoint: u8) -> bool {
+        // SAFETY: `rtk` is valid per the type invariant. The call tests one bit of a bitmap that
+        // has a bit for every `u8`.
         unsafe { bindings::apple_rtkit_has_endpoint(self.rtk, endpoint) }
     }
 
@@ -495,7 +509,8 @@ impl<T: Operations> RtKit<T> {
     /// The receive thread applies it to itself when it next runs. Returns `EOPNOTSUPP` for a
     /// mailbox without a threaded receive handler.
     pub fn set_rx_util_min(&self, util_min: Option<u32>) -> Result {
-        // INVARIANT: `rtk` is valid per the type invariant.
+        // INVARIANT: `rtk` is valid per the type invariant, and the handle does not outlive this
+        // borrow.
         RxUtilMin { rtk: self.rtk }.set(util_min)
     }
 
@@ -524,9 +539,11 @@ pub struct RxUtilMin {
     rtk: *mut bindings::apple_rtkit,
 }
 
-// SAFETY: The request is one store into the mailbox, valid from any thread.
+// SAFETY: The handle is a pointer that is valid while the handle is used, per the type invariant,
+// and nothing about it is tied to the thread that made it.
 unsafe impl Send for RxUtilMin {}
-// SAFETY: As above; the handle has no state of its own.
+// SAFETY: `set` is the only operation. It reads fields that are fixed once the mailbox is set up
+// and makes the request with one `WRITE_ONCE()`, so concurrent calls only decide which is last.
 unsafe impl Sync for RxUtilMin {}
 
 impl RxUtilMin {
@@ -536,16 +553,31 @@ impl RxUtilMin {
             Some(v) => i32::try_from(v).map_err(|_| EINVAL)?,
             None => -1,
         };
-        // SAFETY: `rtk` is valid per the type invariant; the call only stores the request.
+        // SAFETY: `rtk` is valid per the type invariant. The call takes no lock and only stores the
+        // request, which the receive thread picks up with `READ_ONCE()`.
         to_result(unsafe { bindings::apple_rtkit_set_rx_util_min(self.rtk, util_min) })
     }
 }
 
-// SAFETY: `RtKit` operations require a mutable reference
-unsafe impl<T: Operations> Sync for RtKit<T> {}
-
-// SAFETY: `RtKit` operations require a mutable reference
+// SAFETY: An `RtKit` owns the C instance, the `T::Data` its callbacks borrow and the `T::Buffer`s
+// they return. The C instance is not tied to a thread, and `Operations` requires `T::Data` and
+// `T::Buffer` to be `Send`, so all three can be used and dropped from another thread. `RtKit`
+// holds no value of type `T`, only `PhantomData<T>`, so `T` itself needs no bound.
 unsafe impl<T: Operations> Send for RtKit<T> {}
+
+// SAFETY: A shared reference gives no access to `T::Data` or to a `T::Buffer`. The callbacks do
+// borrow `T::Data` from the receive worker and interrupt handler, whatever the owner is doing, for
+// which `Operations` requires it to be `Sync`. The methods that take `&self` are:
+//
+// - `is_running` and `is_crashed`, which only load scalar state,
+// - `set_oslog_echo`, which stores one `bool` and may print a debug message through `rtk->dev`,
+// - `set_rx_util_min`, which makes one `WRITE_ONCE()`,
+// - `as_raw` and `rx_util_min_handle`, which only copy the pointer.
+//
+// None of them needs to be serialized against itself, the others or the receive path to be memory
+// safe. Everything that sends a message, waits for one or changes the session takes
+// `Pin<&mut Self>`.
+unsafe impl<T: Operations> Sync for RtKit<T> {}
 
 impl<T: Operations> Drop for RtKit<T> {
     fn drop(&mut self) {
@@ -560,7 +592,9 @@ impl<T: Operations> Drop for RtKit<T> {
 
         // Free context data.
         //
-        // SAFETY: This matches the call to `into_foreign` from `new` in the success case.
+        // SAFETY: This matches the call to `into_foreign` from `new` in the success case. Freeing
+        // the C instance above stopped the receive path and drained its work, so no callback
+        // still borrows the data.
         unsafe { T::Data::from_foreign(self.data.cast()) };
     }
 }

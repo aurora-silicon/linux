@@ -26,6 +26,7 @@
 #include <media/videobuf2-v4l2.h>
 
 #include "ave-sizes.h"
+#include "ave-perf.h"
 #include "ave-recovery.h"
 #include "ave-dma.h"
 #include "ave-usage.h"
@@ -436,6 +437,9 @@ struct ave_dev {
 	void __iomem *mbox;
 	void __iomem *coproc;
 	struct dev_pm_domain_list *pd_list;
+	/* Optional "perf" domain, NULL if absent; perf_rate guarded by hw_lock */
+	struct device *perf_dev;
+	struct ave_perf_rate perf_rate;
 	struct iommu_domain *domain;
 	struct apple_ave_dma_faults *dma_faults;
 
@@ -958,6 +962,7 @@ void ave_v4l2_unregister(struct ave_dev *ave);
 enum ave_codec ave_ctx_codec(struct ave_ctx *ctx);
 int ave_session_index(struct ave_dev *ave, struct ave_ctx *ctx);
 int ave_session_reopen(struct ave_ctx *ctx);
+void ave_perf_frame(struct ave_ctx *ctx, unsigned int passes);
 void ave_job_fail(struct ave_ctx *ctx, int err);
 void ave_v4l2_mark_empty_last(struct vb2_v4l2_buffer *dst, u32 sequence);
 int ave_release(struct file *file);

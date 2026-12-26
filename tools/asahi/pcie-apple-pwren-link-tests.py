@@ -9,9 +9,13 @@ import sys
 import tempfile
 from pathlib import Path
 
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
+
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 ROOT = Path(__file__).resolve().parents[2]
-SRC = (ROOT / "drivers/pci/controller/pcie-apple.c").read_text()
+SRC = pcie_source()
 SLEEP_SRC = (ROOT / "drivers/soc/apple/sleep.c").read_text()
 SMC_SRC = (ROOT / "drivers/mfd/macsmc.c").read_text()
 
@@ -820,7 +824,7 @@ def extract_hw_field(src: str, hw_name: str, field: str) -> str:
 def resolve_port_define(src: str, name: str) -> str:
     m = re.search(rf"^#define\s+{re.escape(name)}\s+(0x[0-9a-fA-F]+|\d+)", src, re.M)
     if not m:
-        raise AssertionError(f"#define {name} missing in pcie-apple.c")
+        raise AssertionError(f"#define {name} missing in the PCIe driver")
     return m.group(1)
 
 

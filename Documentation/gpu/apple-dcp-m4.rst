@@ -3,93 +3,55 @@
 Apple DCP on M4
 ===============
 
-The J713/T8132 internal panel uses the common Apple display driver,
-``appledrm``. The display subsystem owns the DRM device, DMA GEM objects,
-planes, CRTC and connector. The DCP is a component of that device. Its
-firmware-26.6.2 RPC interface is implemented by ``iomfb_m4.c``; it does not
-register another DRM device or expose a second KMS implementation.
+The DCP is the display processor of Apple silicon. It runs its own firmware, and
+the ``appledrm`` driver talks to that firmware. This page is about the M4
+(T8132) with the firmware of macOS 26.6.2, which has its own code in
+``iomfb_m4.c`` and ``t8132_ext_drm.c``. With the firmware of macOS 27.2 the M4
+uses the same code as other chips with firmware 27.
 
-The backend requires ``APPLE_DART=y`` and
-``APPLE_DART_J713_DCP=y`` with 16-KiB ARM64 pages. Its current retained
-noncoherent allocation path uses built-in DMA implementation interfaces and
-is not a modular DART ABI. Ordinary DART and other Apple display generations
-remain independently available with modular DART. An unsupported J713 profile
-refuses adoption before changing the inherited display state.
+Requirements
+------------
 
-The backend adopts the qualified running firmware session from the boot
-loader. It validates the board, firmware identity, original framebuffer,
-reserved firmware memory and inherited DART mappings. Firmware-private DMA
-uses the DCP's SID23 domain; framebuffer DMA uses the display subsystem's
-SID0 domain. Imported buffers and local dumb buffers use the common DRM DMA
-GEM path. A scanout address must satisfy the M4 aperture and layout checks.
+The kernel needs ``CONFIG_DRM_APPLE_DCP_T8132``. That option needs 16 KiB pages,
+``CONFIG_APPLE_DART=y``, ``CONFIG_APPLE_DART_J713_DCP=y`` and
+``CONFIG_APPLE_PMP``. ``CONFIG_APPLE_PMP`` can only be a module if
+``CONFIG_DRM_APPLE`` is one too.
 
-Presentation and ownership
---------------------------
+The boot loader must hand over a running DCP. The driver keeps the firmware that
+is in memory and never loads another one. The driver must also know the panel.
+The panels are in ``dcp_m4_panels`` in ``dcp-m4-profile.h``.
 
-Atomic commits use the common plane and CRTC callbacks. Producer fences are
-waited through the DRM atomic helpers before presentation. The versioned
-backend serializes its RPC transactions and retains framebuffer references
-while firmware can access their DMA addresses. Both the accepted A407 reply
-and the matching D590 completion are required before the preceding surface
-can be retired. A timeout or an ambiguous firmware outcome retains the
-affected surfaces; a successful brightness-only update is not a replacement
-surface receipt.
+If something does not match, the driver leaves the screen as the boot loader set
+it up. The kernel log then usually says why, for example with one of these
+messages:
 
-Probe and component binding prepare the running session and scanout backing
-without replacing the inherited framebuffer. The first startup surface is
-submitted only after aperture ownership has transferred and the common DRM
-device is registered, with modeset locks preventing a userspace commit from
-racing activation. Failed accepted atomic commits still deliver their DRM
-completion events; their out-fences carry the error. DRM owns signaling and
-releasing the associated completion objects.
+- ``T8132 display processor left alone without an M4 handoff``
+- ``unqualified firmware 26.6.2 handoff``
+- ``no qualified ... panel timing``
+- ``cannot prepare retained firmware 26.6.2 backend``, for example when the DCP
+  is not running
 
-Only the qualified internal-panel mode and linear primary-plane formats are
-exposed. Other firmware interfaces and external-display roles continue to
-use their existing backends. Sharing the DRM framework does not make their
-wire messages interchangeable.
+Displays
+--------
 
-Boot and validation
--------------------
+The internal panel and external displays belong to one DRM device. Each external
+DCP that the boot loader hands over is one output.
 
-The candidate boot admits the inherited display DARTs and loads ``appledrm``
-before the GPU starts: the G16 probe defers until the display registers. It
-does not use the retired qualification
-driver's ``ready``, ``startup`` or ``kms`` sysfs triggers. The boot loader's
-older ``apple,t8132-display-diagnostics`` name remains accepted as an input
-handoff ABI; the common display driver owns the device in either case.
+Sleep
+-----
 
-CPU regressions live under ``tools/testing/selftests/drivers/gpu/apple-dcp``.
-They preserve independent wire fixtures and exercise the production protocol
-and plane-validation paths. Hardware validation requires a fresh kernel
-boot, verified module ownership, bounded page-flip and blank/unblank checks,
-and a restored accelerated compositor. CPU tests and a successful kernel
-build do not establish display hardware acceptance.
+The panel is powered down for system sleep. External displays go off before the
+sleep and come back after it.
 
-The retained firmware session still has no qualified final release/reset
-boundary. Display DART registration pins its module, state, mappings, memory
-reservations and backing until a platform reset. Unexpected device removal
-quarantines the domain and unregisters its IRQ/IOMMU callbacks without freeing
-state that a retained domain or firmware can reach. The existing kexec guard
-is acquired before IOMMU registration can publish host memory; normal and
-crash kexec execution remain blocked for this session. Ordinary reboot or
-power-off leaves mappings intact until the platform resets the hardware.
-Unload and system suspend/resume require separate qualification; logical
-display blanking does not establish those boundaries.
+If a display cannot be powered down, the sleep can fail. The kernel log then
+usually says why, for example with ``refusing system sleep``,
+``display power off refused`` or ``external DCP stop refused``.
 
-Firmware policy limits
-----------------------
+Limits
+------
 
-The D408 clock callback still returns the qualified hostless 48/24 MHz
-fallbacks; these values are not measurements of the active display clock.
-D003 explicitly declines realtime bandwidth service. The resulting firmware
-frequency and bandwidth diagnostics are unresolved integration gaps, even
-when fixed-mode presentation works. A matching clock provider and a fully
-initialized PMC bandwidth owner are needed before advertising those services.
-A powered PMC word or a BWR enable bit alone is not proof of mailbox readiness.
-Do not publish guessed clock rates or the previously withdrawn PMC scratch
-mapping to suppress these diagnostics. Hardware qualification must preserve
-and report them instead of treating a working compositor as policy parity.
+The firmware keeps using its memory until the Mac restarts. ``kexec`` is
+therefore refused, also for a crash kernel.
 
-The retained profiles select strict DMA as their default domain. Administrative
-changes of the IOMMU group type to DMA-FQ are not qualified; keep the default
-strict domain for both display and radio groups.
+Do not change the type of the display's IOMMU groups from ``DMA`` to ``DMA-FQ``.
+The DART driver needs strict DMA there, and nothing refuses the change.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * J873g internal PCIe (apcie) port 2: the on-board 10GbE NIC (ADT
+ * J873g and J833ct internal PCIe (apcie) port 2: the on-board 10GbE NIC (ADT
  * /arm-io/apcie/pci-bridge2/lan0; the ADT names an aqc107, the device has
  * PCI ID 10ec:8127 and identifies as a Realtek RTL8125CP, XID 0x708).
  * iBoot leaves the APCIE power domains on and

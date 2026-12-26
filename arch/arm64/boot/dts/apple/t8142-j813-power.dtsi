@@ -114,6 +114,12 @@
 };
 
 &smc {
+	/* The SMC PMU's event names (J813 and J815 ADTs, smc-pmu event_name-bitN) */
+	apple,wake-reasons = <0 8 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "ipd", "wifibt",
+				  "acattach", "acdetach", "USB-C_plug", "USB2_plug",
+				  "USB2_wake", "aupo", "rtc";
+
 	/* Power off (MBSE = off1) and restart (MBSE = phra). */
 	reboot {
 		compatible = "apple,smc-reboot";

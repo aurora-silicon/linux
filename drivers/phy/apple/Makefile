@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
 
 obj-$(CONFIG_PHY_APPLE_ATC)		+= phy-apple-atc.o
-phy-apple-atc-y			:= atc.o
+phy-apple-atc-y			:= atc.o atc-t8122-dp.o atc-t8140-dp.o atc-tunnel.o
 phy-apple-atc-$(CONFIG_PHY_APPLE_ATC_KUNIT_TEST) += atc-idle-pm-test.dtbo.o
 
 obj-$(CONFIG_PHY_APPLE_T6040_USB2)	+= phy-apple-t6040-usb2.o

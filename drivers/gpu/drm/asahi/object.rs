@@ -96,10 +96,29 @@ impl<'a, T: ?Sized> GpuPointer<'a, T> {
     /// Do not use directly, only via `inner_ptr`.
     // NOTE: The third argument is a type inference hack.
     pub(crate) unsafe fn offset<U>(&self, off: usize, _: *const U) -> GpuPointer<'a, U> {
-        GpuPointer::<'a, U>(
-            NonZeroU64::new(self.0.get() + (off as u64)).unwrap(),
-            PhantomData,
-        )
+        let addr = self
+            .0
+            .get()
+            .checked_add(off as u64)
+            .and_then(NonZeroU64::new)
+            .expect("GPU pointer offset overflow");
+        GpuPointer::<'a, U>(addr, PhantomData)
+    }
+}
+
+fn gpu_pointer_addr(
+    iova: u64,
+    map_size: usize,
+    offset: usize,
+    elem_size: usize,
+) -> Result<NonZeroU64> {
+    let addr = iova.checked_add(offset as u64).ok_or(EINVAL)?;
+    let gpu_addr = NonZeroU64::new(addr).ok_or(EINVAL)?;
+    let end = offset.checked_add(elem_size).ok_or(EINVAL)?;
+    if end > map_size {
+        Err(ERANGE)
+    } else {
+        Ok(gpu_addr)
     }
 }
 
@@ -110,15 +129,9 @@ impl<'a, T> GpuPointer<'a, T> {
         mapping: &'a mmu::KernelMapping,
         offset: usize,
     ) -> Result<GpuPointer<'a, T>> {
-        let addr = mapping.iova().checked_add(offset as u64).ok_or(EINVAL)?;
-        let end = offset
-            .checked_add(core::mem::size_of::<T>())
-            .ok_or(EINVAL)?;
-        if end > mapping.size() {
-            Err(ERANGE)
-        } else {
-            Ok(Self(addr.try_into().unwrap(), PhantomData))
-        }
+        let gpu_addr =
+            gpu_pointer_addr(mapping.iova(), mapping.size(), offset, mem::size_of::<T>())?;
+        Ok(Self(gpu_addr, PhantomData))
     }
 }
 
@@ -189,10 +202,13 @@ impl<T: ?Sized> GpuWeakPointer<T> {
     /// Do not use directly, only via `inner_weak_ptr`.
     // NOTE: The third argument is a type inference hack.
     pub(crate) unsafe fn offset<U>(&self, off: usize, _: *const U) -> GpuWeakPointer<U> {
-        GpuWeakPointer::<U>(
-            NonZeroU64::new(self.0.get() + (off as u64)).unwrap(),
-            PhantomData,
-        )
+        let addr = self
+            .0
+            .get()
+            .checked_add(off as u64)
+            .and_then(NonZeroU64::new)
+            .expect("GPU weak pointer offset overflow");
+        GpuWeakPointer::<U>(addr, PhantomData)
     }
 
     /// Upgrade a weak pointer into a strong pointer. This is not considered safe from the GPU
@@ -302,16 +318,20 @@ impl<T: GpuStruct, U: Allocation<T>> GpuObject<T, U> {
             .ok_or(EINVAL)?
             .as_ptr()
             .cast::<T::Raw<'static>>();
+        if !p.is_aligned() {
+            return Err(EINVAL);
+        }
+        let inner = KBox::new(inner, GFP_KERNEL)?;
         let mut raw = callback(&inner);
-        // SAFETY: `p` is guaranteed to be valid per the Allocation invariant, and the type is
-        // identical to the type of `raw` other than the lifetime.
+        // SAFETY: `p` is guaranteed to be valid per the Allocation invariant, alignment was
+        // verified above, and the type is identical to the type of `raw` other than the lifetime.
         unsafe { p.copy_from(core::ptr::from_mut(&mut raw).cast::<u8>().cast(), 1) };
         mem::forget(raw);
         Ok(Self {
             raw: p,
             gpu_ptr,
             alloc,
-            inner: KBox::new(inner, GFP_KERNEL)?,
+            inner,
         })
     }
 
@@ -345,7 +365,10 @@ impl<T: GpuStruct, U: Allocation<T>> GpuObject<T, U> {
             .ok_or(EINVAL)?
             .as_ptr()
             .cast::<MaybeUninit<T::Raw<'_>>>();
-        // SAFETY: `p` is guaranteed to be valid per the Allocation invariant.
+        if !p.is_aligned() {
+            return Err(EINVAL);
+        }
+        // SAFETY: `p` is valid per the Allocation invariant and aligned above.
         let raw = callback(&inner, unsafe { &mut *p })?;
         if !core::ptr::eq(p.cast::<T::Raw<'_>>(), raw) {
             dev_err!(
@@ -408,6 +431,9 @@ impl<T: GpuStruct, U: Allocation<T>> GpuObject<T, U> {
         );
         let inner = inner_init(gpu_ptr);
         let p = alloc.ptr().ok_or(EINVAL)?.as_ptr().cast::<T::Raw<'_>>();
+        if !p.is_aligned() {
+            return Err(EINVAL);
+        }
         let ret = Self {
             raw: p.cast::<u8>().cast::<T::Raw<'static>>(),
             gpu_ptr,
@@ -549,10 +575,10 @@ impl<T: GpuStruct, U: Allocation<T>> Drop for GpuObject<T, U> {
     }
 }
 
-// SAFETY: GpuObjects are Send as long as the GpuStruct itself is Send
-unsafe impl<T: GpuStruct + Send, U: Allocation<T>> Send for GpuObject<T, U> {}
-// SAFETY: GpuObjects are Send as long as the GpuStruct itself is Send
-unsafe impl<T: GpuStruct + Sync, U: Allocation<T>> Sync for GpuObject<T, U> {}
+// SAFETY: GpuObjects are Send when both the GpuStruct and backing Allocation are Send.
+unsafe impl<T: GpuStruct + Send, U: Allocation<T> + Send> Send for GpuObject<T, U> {}
+// SAFETY: GpuObjects are Sync when both the GpuStruct and backing Allocation are Sync.
+unsafe impl<T: GpuStruct + Sync, U: Allocation<T> + Sync> Sync for GpuObject<T, U> {}
 
 /// Trait used to erase the type of a GpuObject, used when we need to keep a list of heterogenous
 /// objects around.
@@ -560,7 +586,9 @@ pub(crate) trait OpaqueGpuObject: Send + Sync {
     fn gpu_va(&self) -> NonZeroU64;
 }
 
-impl<T: GpuStruct + Sync + Send, U: Allocation<T>> OpaqueGpuObject for GpuObject<T, U> {
+impl<T: GpuStruct + Sync + Send, U: Allocation<T> + Send + Sync> OpaqueGpuObject
+    for GpuObject<T, U>
+{
     fn gpu_va(&self) -> NonZeroU64 {
         Self::gpu_va(self)
     }
@@ -585,7 +613,7 @@ pub(crate) struct GpuOnlyArray<T, U: Allocation<T>> {
 impl<T, U: Allocation<T>> GpuOnlyArray<T, U> {
     /// Allocate a new GPU-only array with the given length.
     pub(crate) fn new(alloc: U, count: usize) -> Result<GpuOnlyArray<T, U>> {
-        let bytes = count * mem::size_of::<T>();
+        let bytes = count.checked_mul(mem::size_of::<T>()).ok_or(EINVAL)?;
         let gpu_ptr = NonZeroU64::new(alloc.gpu_ptr()).ok_or(EINVAL)?;
         if alloc.size() < bytes {
             return Err(ENOMEM);
@@ -618,10 +646,16 @@ impl<T, U: Allocation<T>> GpuOnlyArray<T, U> {
         if offset > self.len {
             panic!("Index {} out of bounds (len: {})", offset, self.len);
         }
-        GpuPointer(
-            NonZeroU64::new(self.gpu_ptr.get() + (offset * mem::size_of::<T>()) as u64).unwrap(),
-            PhantomData,
-        )
+        let byte_off = offset
+            .checked_mul(mem::size_of::<T>())
+            .expect("GPU array offset overflow");
+        let addr = self
+            .gpu_ptr
+            .get()
+            .checked_add(byte_off as u64)
+            .and_then(NonZeroU64::new)
+            .expect("GPU array pointer overflow");
+        GpuPointer(addr, PhantomData)
     }
 
     /* Not used yet
@@ -653,10 +687,16 @@ impl<T, U: Allocation<T>> GpuOnlyArray<T, U> {
         if index >= self.len {
             panic!("Index {} out of bounds (len: {})", index, self.len);
         }
-        GpuWeakPointer(
-            NonZeroU64::new(self.gpu_ptr.get() + (index * mem::size_of::<T>()) as u64).unwrap(),
-            PhantomData,
-        )
+        let byte_off = index
+            .checked_mul(mem::size_of::<T>())
+            .expect("GPU array index overflow");
+        let addr = self
+            .gpu_ptr
+            .get()
+            .checked_add(byte_off as u64)
+            .and_then(NonZeroU64::new)
+            .expect("GPU array weak pointer overflow");
+        GpuWeakPointer(addr, PhantomData)
     }
 
     /// Returns the length of the array.
@@ -698,6 +738,9 @@ impl<T: Default, U: Allocation<T>> GpuArray<T, U> {
     /// Allocate a new GPU array, initializing each element to its default.
     pub(crate) fn empty(alloc: U, count: usize) -> Result<GpuArray<T, U>> {
         let p = alloc.ptr().ok_or(EINVAL)?.as_ptr();
+        if !p.is_aligned() {
+            return Err(EINVAL);
+        }
         let inner = GpuOnlyArray::new(alloc, count)?;
         let mut pi = p;
         for _i in 0..count {
@@ -808,15 +851,186 @@ impl<T, U: Allocation<T>> IndexMut<usize> for GpuArray<T, U> {
     }
 }
 
-// SAFETY: GpuArray are Send as long as the contained type itself is Send
-unsafe impl<T: Send, U: Allocation<T>> Send for GpuArray<T, U> {}
-// SAFETY: GpuArray are Sync as long as the contained type itself is Sync
-unsafe impl<T: Sync, U: Allocation<T>> Sync for GpuArray<T, U> {}
+// SAFETY: GpuArray is Send when both the element type and backing Allocation are Send.
+unsafe impl<T: Send, U: Allocation<T> + Send> Send for GpuArray<T, U> {}
+// SAFETY: GpuArray is Sync when both the element type and backing Allocation are Sync.
+unsafe impl<T: Sync, U: Allocation<T> + Sync> Sync for GpuArray<T, U> {}
 
 impl<T: Debug, U: Allocation<T>> Debug for GpuArray<T, U> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct(core::any::type_name::<T>())
             .field("array", &format_args!("{:#X?}", self.as_slice()))
             .finish()
+    }
+}
+
+#[kunit_tests(asahi_object)]
+mod tests {
+    use super::*;
+    use crate::driver::AsahiDevice;
+    use core::ptr::NonNull;
+
+    struct TestAlloc<T> {
+        ptr: Option<NonNull<T>>,
+        gpu_ptr: u64,
+        size: usize,
+    }
+
+    impl<T> fmt::Debug for TestAlloc<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("TestAlloc")
+                .field("gpu_ptr", &self.gpu_ptr)
+                .field("size", &self.size)
+                .finish()
+        }
+    }
+
+    // SAFETY: TestAlloc is only used synchronously inside single-threaded KUnit cases.
+    unsafe impl<T> Send for TestAlloc<T> {}
+    // SAFETY: TestAlloc is only used synchronously inside single-threaded KUnit cases.
+    unsafe impl<T> Sync for TestAlloc<T> {}
+
+    impl<T> Allocation<T> for TestAlloc<T> {
+        fn ptr(&self) -> Option<NonNull<T>> {
+            self.ptr
+        }
+
+        fn gpu_ptr(&self) -> u64 {
+            self.gpu_ptr
+        }
+
+        fn size(&self) -> usize {
+            self.size
+        }
+
+        fn device(&self) -> &AsahiDevice {
+            unreachable!("debug logging is disabled in KUnit")
+        }
+    }
+
+    struct DummyObj;
+
+    #[repr(C, align(8))]
+    #[derive(Default)]
+    struct DummyRaw {
+        a: u64,
+        b: u64,
+    }
+
+    impl GpuStruct for DummyObj {
+        type Raw<'a> = DummyRaw;
+    }
+
+    #[test]
+    fn gpu_pointer_addr_rejects_zero_iova_and_overflow() {
+        assert_eq!(gpu_pointer_addr(0, 0x1000, 0, 8), Err(EINVAL));
+        assert_eq!(gpu_pointer_addr(u64::MAX, 0x1000, 1, 8), Err(EINVAL));
+        assert_eq!(gpu_pointer_addr(0x1000, 0x1000, usize::MAX, 8), Err(EINVAL));
+        assert_eq!(gpu_pointer_addr(0x1000, 16, 12, 8), Err(ERANGE));
+        assert_eq!(
+            gpu_pointer_addr(0x1000, 16, 8, 8).map(NonZeroU64::get),
+            Ok(0x1008)
+        );
+    }
+
+    #[test]
+    fn gpu_only_array_rejects_size_mul_overflow_and_zero_gpu_ptr() {
+        let alloc = TestAlloc::<u64> {
+            ptr: None,
+            gpu_ptr: 0x1000,
+            size: 64,
+        };
+        let wrap_count = (usize::MAX / mem::size_of::<u64>()) + 1;
+        assert!(matches!(
+            GpuOnlyArray::<u64, _>::new(alloc, wrap_count),
+            Err(EINVAL)
+        ));
+
+        let zero_va = TestAlloc::<u64> {
+            ptr: None,
+            gpu_ptr: 0,
+            size: 64,
+        };
+        assert!(matches!(GpuOnlyArray::<u64, _>::new(zero_va, 4), Err(EINVAL)));
+
+        let ok_alloc = TestAlloc::<u64> {
+            ptr: None,
+            gpu_ptr: 0x2000,
+            size: 64,
+        };
+        let arr = GpuOnlyArray::<u64, _>::new(ok_alloc, 4).unwrap();
+        assert_eq!(u64::from(arr.gpu_offset_pointer(2)), 0x2010);
+        assert_eq!(u64::from(arr.weak_item_pointer(3)), 0x2018);
+    }
+
+    #[test]
+    fn gpu_object_and_array_reject_unaligned_pointers() {
+        let mut backing = [0u64; 8];
+        let base = backing.as_mut_ptr().cast::<u8>();
+        // SAFETY: `backing` is 64 bytes; base + 1 is in-bounds and intentionally misaligned.
+        let unaligned_u8 = unsafe { base.add(1) };
+
+        let alloc_arr = TestAlloc::<u64> {
+            ptr: NonNull::new(unaligned_u8.cast::<u64>()),
+            gpu_ptr: 0x3000,
+            size: 32,
+        };
+        assert!(matches!(GpuArray::<u64, _>::empty(alloc_arr, 2), Err(EINVAL)));
+
+        let alloc_obj = TestAlloc::<DummyObj> {
+            ptr: NonNull::new(unaligned_u8.cast::<DummyObj>()),
+            gpu_ptr: 0x4000,
+            size: 32,
+        };
+        let mut cb_called = false;
+        let res = GpuObject::new(alloc_obj, DummyObj, |_| {
+            cb_called = true;
+            DummyRaw { a: 1, b: 2 }
+        });
+        assert!(matches!(res, Err(EINVAL)));
+        assert!(!cb_called);
+
+        let alloc_boxed = TestAlloc::<DummyObj> {
+            ptr: NonNull::new(unaligned_u8.cast::<DummyObj>()),
+            gpu_ptr: 0x5000,
+            size: 32,
+        };
+        let inner = KBox::new(DummyObj, GFP_KERNEL).unwrap();
+        let res_boxed = GpuObject::new_boxed(alloc_boxed, inner, |_, slot| {
+            Ok(slot.write(DummyRaw { a: 3, b: 4 }))
+        });
+        assert!(matches!(res_boxed, Err(EINVAL)));
+
+        let alloc_pre = TestAlloc::<DummyObj> {
+            ptr: NonNull::new(unaligned_u8.cast::<DummyObj>()),
+            gpu_ptr: 0x6000,
+            size: 32,
+        };
+        let res_pre: Result<GpuObject<DummyObj, _>> =
+            GpuObject::new_init_prealloc(alloc_pre, |_| DummyObj, |_, _| DummyRaw { a: 5, b: 6 });
+        assert!(matches!(res_pre, Err(EINVAL)));
+
+        // Aligned allocation succeeds and writes cleanly.
+        let aligned_alloc = TestAlloc::<DummyObj> {
+            ptr: NonNull::new(base.cast::<DummyObj>()),
+            gpu_ptr: 0x7000,
+            size: 32,
+        };
+        let obj = GpuObject::new(aligned_alloc, DummyObj, |_| DummyRaw {
+            a: 0x11,
+            b: 0x22,
+        })
+        .unwrap();
+        assert_eq!(obj.gpu_va().get(), 0x7000);
+        drop(obj);
+        assert_eq!(backing[0], 0x11);
+        assert_eq!(backing[1], 0x22);
+    }
+
+    #[test]
+    fn gpu_object_and_array_send_sync_require_allocation_bounds() {
+        fn assert_send_sync<X: Send + Sync>() {}
+        assert_send_sync::<GpuObject<DummyObj, TestAlloc<DummyObj>>>();
+        assert_send_sync::<GpuArray<u64, TestAlloc<u64>>>();
     }
 }

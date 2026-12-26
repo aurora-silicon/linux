@@ -375,6 +375,86 @@ static void isp_test_imx958_last_lease_requeue(struct kunit *test)
 	}
 }
 
+/*
+ * On T8103 NV12 ISPs without discard reserves or P010 support,
+ * requeuing a buffer while both pending and submitted lists are empty
+ * (e.g. after userspace holds all buffers or after resume) must still
+ * submit immediately once streaming is active.
+ */
+static void isp_test_nv12_t8103_last_lease_requeue(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+	};
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_format *fmt = isp_get_current_format(isp);
+	struct isp_buffer *buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
+	struct vb2_queue *other_vbq =
+		kunit_kzalloc(test, sizeof(*other_vbq), GFP_KERNEL);
+	struct isp_buffer *submitted;
+	unsigned int calls = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, other_vbq);
+	isp->hw = &hw;
+	fmt->pixelformat = V4L2_PIX_FMT_NV12;
+	fmt->num_planes = 2;
+	fmt->plane_size[0] = 1280 * 720;
+	fmt->plane_size[1] = 1280 * 360;
+	INIT_LIST_HEAD(&isp->bufs_pending);
+	INIT_LIST_HEAD(&isp->bufs_submitted);
+	isp->cmd_virt = kunit_kzalloc(test, ISP_CMD_AREA_SIZE(0), GFP_KERNEL);
+	isp->chan_bh = kunit_kzalloc(test, sizeof(*isp->chan_bh), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_bh);
+	for (unsigned int i = 0; i < ISP_MAX_BUFFERS; i++) {
+		isp->meta_surfs[i] = kunit_kzalloc(test, sizeof(struct isp_surf),
+						   GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, isp->meta_surfs[i]);
+		isp->meta_surfs[i]->submitted = true;
+	}
+	KUNIT_ASSERT_FALSE(test, isp_supports_p010(isp));
+	KUNIT_ASSERT_NULL(test, isp->discard[0]);
+
+	isp->vbq.drv_priv = isp;
+	isp->active_vbq = &isp->vbq;
+	other_vbq->drv_priv = isp;
+	buf->vb.vb2_buf.vb2_queue = &isp->vbq;
+	buf->surfs[0].iova = 0x20000000;
+	test->priv = &calls;
+	kunit_activate_static_stub(test, ipc_chan_send, isp_test_buffer_ack);
+
+	/* Before streaming starts, QBUF must only enqueue onto bufs_pending. */
+	isp_vb2_buf_queue(&buf->vb.vb2_buf);
+	KUNIT_EXPECT_EQ(test, calls, 0U);
+	KUNIT_ASSERT_FALSE(test, list_empty(&isp->bufs_pending));
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_submitted));
+	list_del(&buf->link);
+
+	/* Once streaming, queueing into empty lists must submit immediately. */
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+	for (unsigned int i = 1; i <= 16; i++) {
+		KUNIT_ASSERT_TRUE(test, list_empty(&isp->bufs_pending));
+		KUNIT_ASSERT_TRUE(test, list_empty(&isp->bufs_submitted));
+		isp_vb2_buf_queue(&buf->vb.vb2_buf);
+		KUNIT_ASSERT_EQ(test, calls, i);
+		KUNIT_ASSERT_TRUE(test, list_empty(&isp->bufs_pending));
+		submitted = list_first_entry(&isp->bufs_submitted,
+					     struct isp_buffer, link);
+		KUNIT_ASSERT_PTR_EQ(test, submitted, buf);
+		list_del(&buf->link);
+	}
+
+	/* Queueing on a non-active vb2_queue must not trigger submission. */
+	buf->vb.vb2_buf.vb2_queue = other_vbq;
+	isp_vb2_buf_queue(&buf->vb.vb2_buf);
+	KUNIT_EXPECT_EQ(test, calls, 16U);
+	KUNIT_EXPECT_FALSE(test, list_empty(&isp->bufs_pending));
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_submitted));
+	list_del(&buf->link);
+}
+
 static int isp_test_send_result;
 
 static int isp_test_buffer_send(struct apple_isp *isp, struct isp_channel *chan,
@@ -1444,6 +1524,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_meta_exposure),
 	KUNIT_CASE(isp_test_exposure_control_gate),
 	KUNIT_CASE(isp_test_imx958_last_lease_requeue),
+	KUNIT_CASE(isp_test_nv12_t8103_last_lease_requeue),
 	KUNIT_CASE(isp_test_submit_meta_pools),
 	KUNIT_CASE(isp_test_p010_report_defers_completion),
 	KUNIT_CASE(isp_test_p010_mode_selection),
