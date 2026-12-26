@@ -19439,14 +19439,16 @@ mod tests {
         eqs!(pin.pin_count() => 0);
     }
 
-    /// Only the generation 15 layout maps the GPU-only memory of a render pair cached, with the
+    /// Both Classic generations map the GPU-only memory of a render pair cached, with the
     /// leaf word drm/asahi uses there.
     #[test]
     fn test_classic_gpu_only_pte() {
         eqs!(
-            vm::classic_gpu_only_pte(true) => uat::PTE_GPU_CACHED_RW,
-            vm::classic_gpu_only_pte(true) => 0x00c0_0000_0000_0c83,
-            vm::classic_gpu_only_pte(false) => uat::PTE_GPU_SHARED_RW
+            vm::CLASSIC_GPU_ONLY_PTE => uat::PTE_GPU_CACHED_RW,
+            vm::CLASSIC_GPU_ONLY_PTE => 0x00c0_0000_0000_0c83,
+            vm::classic_compute_pte(0) => uat::PTE_GPU_CACHED_RW,
+            vm::classic_compute_pte(1) => uat::PTE_GPU_SHARED_RW,
+            vm::classic_compute_pte(2) => uat::PTE_GPU_SHARED_RW
         );
         for (chip_id, g15) in [(0x8122u32, true), (0x6030, true), (0x6031, true), (0x8132, false)] {
             eqs!(ok!(chip::lookup_by_id(chip_id)).is_classic_g15() => g15);
