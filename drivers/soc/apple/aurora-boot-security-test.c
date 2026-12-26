@@ -870,6 +870,38 @@ static void bs_measure_record_full_page(struct kunit *test)
 	aurora_bs_test.measure_record();
 }
 
+/* policy_show() holds a reference on prev across loop steps and releases it. */
+static void bs_policy_show_refcount_balanced(struct kunit *test)
+{
+	static const struct bs_meas_spec m[] = {
+		{ "stage1", "enforce", "stage2", "verified", NULL, -1 },
+		{ "stage1", "enforce", "extra", "verified", NULL, -1 },
+		{ "stage2", "audit", "u-boot", "verified", NULL, -1 },
+		{ "u-boot", "enforce", "kernel", "verified", NULL, -1 },
+	};
+	struct device_node *np = bs_test_record(test);
+	struct device_node *child;
+	unsigned int refs[ARRAY_SIZE(m)];
+	char *buf = bs_page(test);
+	unsigned int i = 0;
+
+	bs_meas(test, m, ARRAY_SIZE(m));
+	bs_apply(test);
+
+	for_each_child_of_node(np, child) {
+		KUNIT_ASSERT_LT(test, i, ARRAY_SIZE(refs));
+		refs[i++] = kref_read(&child->kobj.kref);
+	}
+	KUNIT_ASSERT_EQ(test, i, ARRAY_SIZE(m));
+
+	KUNIT_EXPECT_GT(test, bs_show(aurora_bs_test.policy, buf), 0);
+	KUNIT_EXPECT_STREQ(test, buf, "stage1 enforce, stage2 audit, u-boot enforce\n");
+
+	i = 0;
+	for_each_child_of_node(np, child)
+		KUNIT_EXPECT_EQ(test, kref_read(&child->kobj.kref), refs[i++]);
+}
+
 static struct kunit_case bs_cases[] = {
 	KUNIT_CASE(bs_stage1_no_measurements),
 	KUNIT_CASE_PARAM(bs_stage1_one_measurement, bs_one_gen_params),
@@ -889,6 +921,7 @@ static struct kunit_case bs_cases[] = {
 	KUNIT_CASE(bs_policy_show_returning_stage),
 	KUNIT_CASE(bs_policy_show_no_policy),
 	KUNIT_CASE(bs_policy_show_bounded),
+	KUNIT_CASE(bs_policy_show_refcount_balanced),
 	KUNIT_CASE_PARAM(bs_string_show, bs_str_gen_params),
 	KUNIT_CASE(bs_string_show_long),
 	KUNIT_CASE_PARAM(bs_lp_coih_show, bs_coih_gen_params),
@@ -961,13 +994,7 @@ static void bs_init_apply(struct kunit *test)
 
 static int __init bs_run_driver_init(void)
 {
-	int ret = aurora_boot_security_init();
-
-	if (ret) {
-		aurora_kobj = NULL;
-		bs_kobj = NULL;
-	}
-	return ret;
+	return aurora_boot_security_init();
 }
 
 static void __init bs_init_no_record(struct kunit *test)
@@ -1113,12 +1140,63 @@ static void __init bs_init_compatible_list(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, buf, "unknown\n");
 }
 
+/* Failed init clears globals and balances DT node refs without test cleanup. */
+static void __init bs_init_rollback_and_refcounts(struct kunit *test)
+{
+	static const struct bs_meas_spec m[] = {
+		{ "stage1", "enforce", "stage2", "verified", bs_sha, 32 },
+		{ "stage2", "enforce", "u-boot", "verified", bs_sha, 32 },
+	};
+	struct device_node *np = bs_chosen_record(test, "aurora,boot-security-v1");
+	struct device_node *child;
+	struct kobject *blocker;
+	unsigned int np_refs, child_refs[ARRAY_SIZE(m)];
+	unsigned int i = 0;
+
+	bs_str(test, np, "state", "verified");
+	bs_meas(test, m, ARRAY_SIZE(m));
+	bs_init_apply(test);
+
+	np_refs = kref_read(&np->kobj.kref);
+	for_each_child_of_node(np, child) {
+		KUNIT_ASSERT_LT(test, i, ARRAY_SIZE(child_refs));
+		child_refs[i++] = kref_read(&child->kobj.kref);
+	}
+	KUNIT_ASSERT_EQ(test, i, ARRAY_SIZE(m));
+
+	/* Occupy /sys/firmware/aurora so aurora_boot_security_init() rolls back. */
+	blocker = kobject_create_and_add("aurora", firmware_kobj);
+	KUNIT_ASSERT_NOT_NULL(test, blocker);
+
+	KUNIT_EXPECT_EQ(test, aurora_boot_security_init(), -ENOMEM);
+	KUNIT_EXPECT_NULL(test, rec);
+	KUNIT_EXPECT_NULL(test, aurora_kobj);
+	KUNIT_EXPECT_NULL(test, bs_kobj);
+	KUNIT_EXPECT_STREQ(test, chain_state, "none");
+	KUNIT_EXPECT_FALSE(test, stage1_enforced);
+	KUNIT_EXPECT_EQ(test, kref_read(&np->kobj.kref), np_refs);
+	i = 0;
+	for_each_child_of_node(np, child)
+		KUNIT_EXPECT_EQ(test, kref_read(&child->kobj.kref), child_refs[i++]);
+
+	kobject_put(blocker);
+
+	/* Once the collision is gone, init succeeds and releases its child ref. */
+	KUNIT_ASSERT_EQ(test, aurora_boot_security_init(), 0);
+	KUNIT_EXPECT_PTR_EQ(test, rec, np);
+	KUNIT_EXPECT_EQ(test, kref_read(&np->kobj.kref), np_refs + 1);
+	i = 0;
+	for_each_child_of_node(np, child)
+		KUNIT_EXPECT_EQ(test, kref_read(&child->kobj.kref), child_refs[i++]);
+}
+
 static struct kunit_case __refdata bs_init_cases[] = {
 	KUNIT_CASE(bs_init_no_record),
 	KUNIT_CASE(bs_init_wrong_compatible),
 	KUNIT_CASE(bs_init_verified),
 	KUNIT_CASE(bs_init_claims_verified),
 	KUNIT_CASE(bs_init_compatible_list),
+	KUNIT_CASE(bs_init_rollback_and_refcounts),
 	{}
 };
 
