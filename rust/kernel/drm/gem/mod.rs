@@ -131,13 +131,21 @@ pub trait DriverObject: Sync + Send + Sized + 'static {
     }
 
     /// Arguments for an object that the DRM core allocates on the driver's behalf, such as a
-    /// dma-buf imported from another device or a dumb buffer.
+    /// dma-buf imported from another device or (when [`HAS_DUMB_BUFFERS`](Self::HAS_DUMB_BUFFERS)
+    /// is `true`) a dumb buffer.
     ///
     /// The shmem helpers build the driver data of such an object from these arguments. If the
     /// core then fails to initialize the object, it frees it without dropping the driver data.
     fn core_object_args(_dev: &drm::Device<Self::Driver>, _size: usize) -> Result<Self::Args> {
         build_error!(crate::error::VTABLE_DEFAULT_ERROR)
     }
+
+    /// Whether the driver exposes dumb buffers (`DRM_IOCTL_MODE_CREATE_DUMB`).
+    ///
+    /// Render-only drivers (without KMS) must leave this `false` so unprivileged clients on
+    /// `/dev/dri/cardN` cannot allocate dumb buffers through [`Self::core_object_args`] or
+    /// bypass driver-specific mmap checks via `DRM_IOCTL_MODE_MAP_DUMB`.
+    const HAS_DUMB_BUFFERS: bool = false;
 }
 
 /// Trait that represents a GEM object subtype

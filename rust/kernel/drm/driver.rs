@@ -99,6 +99,14 @@ pub struct AllocOps {
     >,
 }
 
+impl AllocOps {
+    /// Returns whether this memory manager wires `drm_driver.dumb_create`.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub const fn has_dumb_create(&self) -> bool {
+        self.dumb_create.is_some()
+    }
+}
+
 /// Trait for memory manager implementations. Implemented internally.
 pub trait AllocImpl: super::private::Sealed + drm::gem::IntoGEMObject {
     /// The [`Driver`] implementation for this [`AllocImpl`].

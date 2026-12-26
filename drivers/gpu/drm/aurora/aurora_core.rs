@@ -22786,4 +22786,16 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_dumb_create_disabled_for_render_only_driver() {
+        use kernel::drm::driver::AllocImpl;
+        use kernel::drm::gem::DriverObject;
+
+        checks!(
+            <gem::AuroraGemData as DriverObject>::HAS_CORE_OBJECT_ARGS,
+            !<gem::AuroraGemData as DriverObject>::HAS_DUMB_BUFFERS,
+            !<gem::AuroraBo as AllocImpl>::ALLOC_OPS.has_dumb_create(),
+        );
+    }
 }
