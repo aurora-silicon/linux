@@ -12,6 +12,8 @@
 /**
  * dwc3_properties: DWC3 core properties
  * @gsbuscfg0_reqinfo: Value to be programmed in the GSBUSCFG0.REQINFO field
+ * @susp_clk_rate: rate of the suspend clock in Hz, from glue that manages the clocks
+ *		   itself (ignore_clocks_and_resets); 0 if unknown
  * @needs_full_reinit: indicate the controller may not remain power during system
  *			pm and need full initialization
  * @xhci_run_in_s2idle: the controller stays powered in suspend-to-idle and has no
@@ -21,6 +23,7 @@
  */
 struct dwc3_properties {
 	u32 gsbuscfg0_reqinfo;
+	u32 susp_clk_rate;
 	unsigned needs_full_reinit:1;
 	unsigned xhci_run_in_s2idle:1;
 	unsigned usb3_hub_no_u1:1;

@@ -21,7 +21,40 @@
  * commit with apple_sleep.dispext_gates=1). A failure never refuses the sleep: from the first
  * failed call the firmware is stopped cold, and its transport is reset before the restart.
  */
-#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+
+#include <linux/bitfield.h>
+#include <linux/bits.h>
+#include <linux/cleanup.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/dma-mapping.h>
+#include <linux/gpio/consumer.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/ktime.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
+#include <linux/soc/apple/dart.h>
+#include <linux/soc/apple/dcp-v27-sleep.h>
+#include <linux/soc/apple/display.h>
+#include <linux/soc/apple/rtkit.h>
+#include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/t8132.h>
+#include <linux/suspend.h>
+#include <linux/workqueue.h>
+
+#include "afk.h"
+#include "dcp-fabric.h"
+#include "dcp-internal.h"
+#include "dcp-sleep-internal.h"
+#include "dcp.h"
+#include "iomfb.h"
+#include "iomfb_internal.h"
 
 /*
  * TEST (PLAN 3.60): the 27.2 external firmware maps display window 5 and asks for its realtime
@@ -38,7 +71,6 @@ static bool ext272_win5;
 module_param(ext272_win5, bool, 0444);
 MODULE_PARM_DESC(ext272_win5, "TEST: T6030 27.2 dcpext idle-only: display window 5 and the D003 slot as macOS gives them (default N)");
 
-#define EXT272_GATES		12
 #define EXT272_GATE_BIT		BIT(30)
 #define EXT272_PMP_BOOT_MS	10000
 #define EXT272_PMP_WAKE_MS	3000
@@ -46,40 +78,6 @@ MODULE_PARM_DESC(ext272_win5, "TEST: T6030 27.2 dcpext idle-only: display window
 #define EXT272_POWER_US		50000
 #define EXT272_RTKIT_RETRIES	3
 #define EXT272_PLUG_MS		10000
-
-enum { EXT272_CPU, EXT272_FE, EXT272_SYS, EXT272_NPS };
-
-struct dcp_ext272 {
-	/* ext272_win5: display window 5 (the PMP report block) */
-	struct resource win5;
-	/* The dispext-power window: optional gate words and CPU retention words */
-	void __iomem *gates;
-	u32 gate_off[EXT272_GATES];
-	u32 ret_ff;
-	u32 ret_mem;
-	bool fe_first;
-	bool has_ret_mem;
-	bool has_gates;
-	/* CPU, FE and SYS: their nodes (the processor's power-domains chain) and words */
-	struct device_node *np[EXT272_NPS];
-	void __iomem *ps[EXT272_NPS];
-	u32 min[EXT272_NPS];
-	bool min_saved;
-	struct apple_dart_v27_cycle *dart;
-	struct apple_dart_v27_cycle *disp_dart;
-	/* Started at probe/bind; stopped (RUN off) by a suspend; its domains lowered by it */
-	bool running, stopped, powered_off;
-	/* Kept stopped through a dark wake; restarted on the next resume or sleep end */
-	bool dark_held;
-	/* Stopped without its idle: its transport is reset before it runs again */
-	bool cold;
-	/* Sleep RPCs (A534/A550) ran at suspend: send wake counterpart after restart */
-	bool rpcs_sent;
-	ktime_t off_at;
-	char steps[256];
-	unsigned int steps_len;
-	ktime_t steps_start;
-};
 
 static const u8 dcp_ext272_service_eps[] = {
 	0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x31,
@@ -457,7 +455,7 @@ static int dcp_ext272_power_up(struct apple_dcp *dcp)
 	return ret;
 }
 
-static int dcp_ext272_init_native(struct apple_dcp *dcp)
+int dcp_ext272_init_native(struct apple_dcp *dcp)
 {
 	struct dcp_ext272 *x;
 	int ret;
@@ -472,7 +470,7 @@ static int dcp_ext272_init_native(struct apple_dcp *dcp)
 	return 0;
 }
 
-static void dcp_ext272_mark_running(struct apple_dcp *dcp)
+void dcp_ext272_mark_running(struct apple_dcp *dcp)
 {
 	if (dcp->ext272) {
 		dcp->ext272->running = true;
@@ -481,7 +479,7 @@ static void dcp_ext272_mark_running(struct apple_dcp *dcp)
 	}
 }
 
-static void dcp_ext272_unbind_native(struct apple_dcp *dcp)
+void dcp_ext272_unbind_native(struct apple_dcp *dcp)
 {
 	struct dcp_ext272 *x = dcp->ext272;
 
@@ -494,7 +492,7 @@ static void dcp_ext272_unbind_native(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->ext272_pipe_off, false);
 }
 
-static int dcp_ext272_probe(struct apple_dcp *dcp)
+int dcp_ext272_probe(struct apple_dcp *dcp)
 {
 	struct device *dev = dcp->dev;
 	struct dcp_ext272 *x;
@@ -566,7 +564,7 @@ static int dcp_ext272_probe(struct apple_dcp *dcp)
 	if (ret)
 		goto refuse;
 	control = readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
-	dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0, &rtkit_ops);
+	dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0, &dcp_rtkit_ops);
 	why = "RTKit did not initialize";
 	if (IS_ERR(dcp->rtk)) {
 		ret = PTR_ERR(dcp->rtk);
@@ -631,7 +629,7 @@ static void dcp_ext272_stop_cold(struct apple_dcp *dcp)
 	x->cold = true;
 }
 
-static int dcp_ext272_suspend(struct apple_dcp *dcp)
+int dcp_ext272_suspend(struct apple_dcp *dcp)
 {
 	struct dcp_ext272 *x = dcp->ext272;
 	void __iomem *control;
@@ -828,7 +826,7 @@ static int dcp_ext272_wake_cycle(struct apple_dcp *dcp)
 	return 0;
 }
 
-static int dcp_ext272_resume(struct apple_dcp *dcp)
+int dcp_ext272_resume(struct apple_dcp *dcp)
 {
 	struct dcp_ext272 *x = dcp->ext272;
 	void __iomem *control;
@@ -983,7 +981,7 @@ lost:
  * The suspend after a dark wake ended without resuming this processor: bring it
  * back now before the display subsystem restores outputs.
  */
-static void dcp_ext272_dark_finish(struct apple_dcp *dcp)
+void dcp_ext272_dark_finish(struct apple_dcp *dcp)
 {
 	struct dcp_ext272 *x = dcp->ext272;
 
@@ -992,16 +990,3 @@ static void dcp_ext272_dark_finish(struct apple_dcp *dcp)
 	dev_info(dcp->dev, "dark wake over without a resume: restarting firmware\n");
 	dcp_ext272_resume(dcp);
 }
-#else
-static int dcp_ext272_init_native(struct apple_dcp *dcp) { return 0; }
-static void dcp_ext272_mark_running(struct apple_dcp *dcp) {}
-static void dcp_ext272_unbind_native(struct apple_dcp *dcp) {}
-static int dcp_ext272_probe(struct apple_dcp *dcp)
-{
-	dev_err(dcp->dev, "TEST ext272: needs CONFIG_APPLE_SOC_SLEEP\n");
-	return -ENODEV;
-}
-static int dcp_ext272_suspend(struct apple_dcp *dcp) { return 0; }
-static int dcp_ext272_resume(struct apple_dcp *dcp) { return 0; }
-static void dcp_ext272_dark_finish(struct apple_dcp *dcp) {}
-#endif

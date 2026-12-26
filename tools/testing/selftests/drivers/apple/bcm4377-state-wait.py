@@ -31,7 +31,7 @@ struct bcm4377_data {
     const struct bcm4377_hw *hw;
     char *bar2;
     struct bcm4377_peripheral_info *peripheral_info;
-    bool needs_reset, own_reset, rom_ready, irq_blocked, removing, reset_with_pci_lock, unquiesce_pending;
+    bool needs_reset, own_reset, rom_ready, irq_blocked, removing, reset_with_pci_lock, unquiesce_pending, running;
     unsigned bootstage, rti_status;
     struct work_struct power_lost_work;
     bool power_lost_booting;

@@ -546,6 +546,122 @@ static void apple_mcc_test_t8132_hibernation_restore(struct kunit *test)
 #endif
 }
 
+static void apple_mcc_test_t8103_rmw_restore(struct kunit *test)
+{
+	struct apple_mcc *mcc;
+	void *bcast, *dcs;
+	unsigned int ch;
+
+	mcc = kunit_kzalloc(test, sizeof(*mcc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mcc);
+	bcast = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	dcs = kunit_kzalloc(test, T8103_DCS_NCHAN * 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bcast);
+	KUNIT_ASSERT_NOT_NULL(test, dcs);
+
+	mcc->bcast = (__force void __iomem *)bcast;
+	mcc->dcs = (__force void __iomem *)dcs;
+	mcc->dcs_stride = 0x100;
+	mcc->dcs_lp = true;
+
+	writel(0x00c8000aU, mcc->bcast + T8103_MCC_BCAST_LP);
+	for (ch = 0; ch < T8103_DCS_NCHAN; ch++)
+		writel(0x070a0100U + ch, mcc->dcs + ch * mcc->dcs_stride + T8103_DCS_CTL);
+
+	apple_mcc_t8103_enable_lp(mcc, true);
+
+	/* Unrelated bits modified after probe must survive restore. */
+	writel(readl(mcc->bcast + T8103_MCC_BCAST_LP) | BIT(4),
+	       mcc->bcast + T8103_MCC_BCAST_LP);
+	for (ch = 0; ch < T8103_DCS_NCHAN; ch++) {
+		void __iomem *reg = mcc->dcs + ch * mcc->dcs_stride + T8103_DCS_CTL;
+
+		writel(readl(reg) | BIT(16), reg);
+	}
+
+	apple_mcc_t8103_restore_lp(mcc);
+	KUNIT_EXPECT_EQ(test, readl(mcc->bcast + T8103_MCC_BCAST_LP),
+			0x00c8000aU | BIT(4));
+	for (ch = 0; ch < T8103_DCS_NCHAN; ch++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->dcs + ch * mcc->dcs_stride + T8103_DCS_CTL),
+				(0x070a0100U + ch) | BIT(16));
+}
+
+static void apple_mcc_test_turn_off_and_boot_dma_lost(struct kunit *test)
+{
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-turnoff-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	mcc->retained = apple_mcc_t8132_hw.retained;
+	mcc->s2idle_slc_off = apple_mcc_t8132_hw.s2idle_slc_off;
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, apple_mcc_disable_t8132,
+				   apple_mcc_test_disable_t8132);
+
+	/*
+	 * Unbind after an -EBUSY probe has enabled == false but may still have
+	 * retained SLC planes allocating; turn_off() must still disable once.
+	 */
+	mcc->enabled = false;
+	apple_mcc_turn_off(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, mcc->turned_off);
+	apple_mcc_turn_off(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 1U);
+
+	/* A write-back timeout does not mark turned_off, allowing a later retry. */
+	mcc->turned_off = false;
+	ctx->t8132_disable_ret = -ETIMEDOUT;
+	apple_mcc_turn_off(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, mcc->turned_off);
+	ctx->t8132_disable_ret = 0;
+	apple_mcc_turn_off(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 3U);
+	KUNIT_EXPECT_TRUE(test, mcc->turned_off);
+
+	/* Enabled retained controller disables once, then ignores a repeat call. */
+	mcc->turned_off = false;
+	mcc->enabled = true;
+	apple_mcc_turn_off(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 4U);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	KUNIT_EXPECT_TRUE(test, mcc->turned_off);
+	apple_mcc_turn_off(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 4U);
+
+	/* Detach in s2idle clears sleep/s2idle state without redundant disable. */
+	mcc->turned_off = false;
+	mcc->enabled = false;
+	mcc->sleep_disabled = true;
+	mcc->s2idle_disabled = true;
+	apple_mcc_boot_dma_lost(&mcc->boot_dma);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 4U);
+	KUNIT_EXPECT_TRUE(test, mcc->turned_off);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+	apple_mcc_turn_off(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 4U);
+
+	/* Detach in deep sleep skips disable and suppresses repeat unbind MMIO. */
+	mcc->turned_off = false;
+	mcc->enabled = false;
+	mcc->sleep_disabled = true;
+	mcc->s2idle_disabled = false;
+	apple_mcc_boot_dma_lost(&mcc->boot_dma);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 4U);
+	KUNIT_EXPECT_TRUE(test, mcc->turned_off);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	apple_mcc_turn_off(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 4U);
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
@@ -556,6 +672,8 @@ static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_t8132_hibernation_restore),
 	KUNIT_CASE(apple_mcc_test_t6030_planes),
 	KUNIT_CASE(apple_mcc_test_t6031_planes),
+	KUNIT_CASE(apple_mcc_test_t8103_rmw_restore),
+	KUNIT_CASE(apple_mcc_test_turn_off_and_boot_dma_lost),
 	{}
 };
 

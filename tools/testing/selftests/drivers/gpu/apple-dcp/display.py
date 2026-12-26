@@ -1392,7 +1392,7 @@ def watchdog(root):
         'static inline bool dcp_fw_vrr_live(',
         'static inline bool dcp_vrr_live(',
         'static inline bool dcp_vrr_live_armed('))
-    definitions='\n'.join(line for line in source.splitlines()
+    definitions='\n'.join(line for line in (source+'\n'+internal).splitlines()
                           if line.startswith('#define DCP_SWAP_WATCHDOG_'))
     return r'''
 #include <assert.h>

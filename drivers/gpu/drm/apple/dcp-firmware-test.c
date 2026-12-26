@@ -4,6 +4,8 @@
 #include <kunit/of.h>
 #include <kunit/test.h>
 
+#include "dcp-sleep-internal.h"
+
 static void dcp_firmware_13_5_compat(struct kunit *test)
 {
 	static const char primary[] = "apple,t8112-dcp\0apple,dcp";
@@ -1314,7 +1316,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		v27_dcp->ext_idle_err = 0;
 		v27_dcp->crashed = false;
 		v27_dcp->s2r_fw_down = true;
-		v27_dcp->sleep_v27->closed = GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0);
+		v27_dcp->sleep_v27->closed = GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0);
 
 		KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_dark(v27_dcp));
 		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), 0);
@@ -1322,7 +1324,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, v27_dcp->sleep_v27->ext_idle_dark);
 		KUNIT_EXPECT_FALSE(test, v27_dcp->sleep_v27->ext_failed_dark);
 		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
-				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
+				GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0));
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(v27_dcp->sleep_v27), 0);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_check(v27_dcp->sleep_v27, true), 0);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_stop(v27_dcp->sleep_v27), 0);
@@ -1336,7 +1338,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_power, (int)DCP_EXT_POWER_OFF);
 		KUNIT_EXPECT_TRUE(test, v27_dcp->s2r_fw_down);
 		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
-				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
+				GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0));
 
 		/* Refused sleep before stop also resumes cleanly in idle-off state. */
 		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), 0);
@@ -1345,7 +1347,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
 		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
-				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
+				GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0));
 	}
 #endif
 }

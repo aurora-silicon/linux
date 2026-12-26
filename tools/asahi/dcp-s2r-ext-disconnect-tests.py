@@ -436,7 +436,8 @@ def main():
         assert source.count(old) == 1, f"mutation {args.mutation!r} did not match once"
         source = source.replace(old, new, 1)
 
-    define = re.search(r"^#define DCP_V27_EXT_WITHDRAW_MS\t\d+$", source, re.M)
+    define = re.search(r"^#define DCP_V27_EXT_WITHDRAW_MS\t+\d+$",
+                       (ROOT / DCP).with_name("dcp-internal.h").read_text(), re.M)
     assert define, "missing DCP_V27_EXT_WITHDRAW_MS"
 
     suspend = function(source, "dcp_s2r_ext_suspend")

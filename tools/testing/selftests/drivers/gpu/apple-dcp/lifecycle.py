@@ -175,14 +175,14 @@ def disconnect(root):
 
     def function(file, name):
         s = (r / file).read_text()
-        m = re.search(r'^[\w* \t]+\b' + name + r'\([^;{}]*\)\s*\{', s, re.M)
+        m = re.search(r'^(?:VISIBLE_IF_KUNIT )?([\w* \t]+\b' + name + r'\([^;{}]*\)\s*\{)', s, re.M)
         assert m, name
         pos = m.end()
         depth = 1
         while depth:
             depth += (s[pos] == '{') - (s[pos] == '}')
             pos += 1
-        return s[m.start():pos]
+        return s[m.start(1):pos]
 
     pm = tipd_pm_header(r)
     core = 'drivers/usb/typec/tipd/core.c'
@@ -197,9 +197,13 @@ def disconnect(root):
     # Whether a partner identity has been received, when the update checks that
     late = [n for n in ('cd321x_identity_known',)
             if re.search(r'^static \w+ ' + n + r'\(', (r / core).read_text(), re.M)]
+    # USB role selection from the debounced data_status snapshot, when factored out
+    usb_role = [n for n in ('cd321x_usb_role',)
+                if re.search(r'^(?:static|VISIBLE_IF_KUNIT) [\w ]+\b' + n + r'\(',
+                             (r / core).read_text(), re.M)]
     # The DPTX withdrawal of an external stop, separate so that KUnit can stub it
     withdraw = [n for n in ('dcp_external_withdraw_dptx_locked',)
-                if re.search(r'^static \w+ ' + n + r'\(', (r / dcp).read_text(), re.M)]
+                if re.search(r'^(?:static|VISIBLE_IF_KUNIT) \w+ ' + n + r'\(', (r / dcp).read_text(), re.M)]
     # The DisplayPort hotplug decisions live in cd321x-dp.h when present.
     dp_header = r / 'drivers/usb/typec/tipd/cd321x-dp.h'
     dp = ''
@@ -239,6 +243,7 @@ def disconnect(root):
         *((core, n) for n in ('cd321x_uses_dp_sid', 'cd321x_dp_hpd',
                               'cd321x_dp_sid_replay', 'cd321x_dp_release_first')),
         *((core, n) for n in late),
+        *((core, n) for n in usb_role),
         (core, 'cd321x_update_work')))
     prefix = r'''
 #include <assert.h>
@@ -779,7 +784,7 @@ def bounce(root):
     """
     unit = disconnect(root)
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
-    m = re.search(r'^static int dcp_dptx_connect_raw\(', dcp, re.M)
+    m = re.search(r'^(?:static )?int dcp_dptx_connect_raw\(', dcp, re.M)
     assert m, 'dcp_dptx_connect_raw'
     raw = block(dcp, m.start())
     # Compact DPTX is the desktop 26.x wire; this scenario's endpoint is not.
@@ -1312,14 +1317,14 @@ def converter(root):
     release = apple_function(root, 'dcp_typec_route_deactivate')
     back = 'dcp->connector_type = dcp->fixed_connector_type;'
     assert back in release and idle in release[release.index(back):], 'dcp_typec_route_deactivate'
-    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.inc'
+    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.c'
     sleep = v27.read_text() if v27.exists() else ''
     replug_call = 'dcp_v27_hdmi_replug(dcp, '
     if replug_call in sleep:
         replug = block(sleep, 'static void dcp_v27_ext_replug(')
         assert replug_call in replug and idle in replug[replug.index(replug_call):], \
             'dcp_v27_ext_replug'
-    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.inc'
+    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.c'
     native = ext272.read_text() if ext272.exists() else ''
     reinit_call = 'dcp_fabric_hdmi_reinit(dcp, '
     if reinit_call in native:
@@ -1565,10 +1570,10 @@ def dropped(root):
     """
     unit = disconnect(root)
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
-    extra = block(dcp, dcp.index('static int dcp_external_start_locked('))
+    extra = block(dcp, 'static int dcp_external_start_locked(')
     # Without a retry of its own, a deferred stop of a CRTC that is off waits.
     retry = 'static void dcp_external_stop_retry('
-    extra += '\n' + (block(dcp, dcp.index(retry)) if retry in dcp else
+    extra += '\n' + (block(dcp, retry) if retry[len('static '):] in dcp else
                       retry + 'struct work_struct *work) { (void)work; }')
 
     def swap(old, new):
