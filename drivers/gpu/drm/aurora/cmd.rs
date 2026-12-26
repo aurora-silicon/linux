@@ -2546,6 +2546,27 @@ pub(crate) fn encode_sksm_pb_graph(
     );
 }
 
+/// Size in bytes of one firmware scene entry in the SKSM `pb_graph` scene table.
+pub(crate) const SKSM_PB_SCENE_BYTES: usize = 0x80;
+
+/// Resets the firmware-mutable fields of one `0x80`-byte SKSM `pb_graph` scene
+/// entry while preserving the four host-initialized static pointers (`+0x00`
+/// `metric_client`, `+0x08` `metric_fw`, `+0x28` `scratch`, `+0x40` `stats_va`).
+///
+/// Firmware writes per-render state into `+0x10` (scene page count), `+0x48`
+/// (`used`), and `+0x54` (bit 3 = `0x08`, set on partial render). Leaving
+/// `+0x54` non-zero across slot reuse makes the next overflowing render on this
+/// scene slot skip `LOAD_OP_CLEAR` and dispatch the partial-reload register
+/// array on its first segment.
+#[inline]
+pub(crate) fn reset_sksm_pb_scene(scene: &mut [u8; SKSM_PB_SCENE_BYTES], generation: u64) {
+    scene[0x10..0x28].fill(0);
+    scene[0x30..0x40].fill(0);
+    scene[0x48..0x4c].fill(0);
+    scene[0x4c..0x54].copy_from_slice(&generation.to_le_bytes());
+    scene[0x54..0x80].fill(0);
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_render_kick_entry(
