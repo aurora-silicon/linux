@@ -141,6 +141,12 @@ static inline bool t8152_hbr3_enabled(const struct t8152_display *d)
 	       d->usbc && !d->hdmi && !d->on_hdmi;
 }
 
+/* A deliberate stop ends this training, but does not clear a real fault. */
+static inline void t8152_hbr3_idle(struct t8152_display *d)
+{
+	cmpxchg(&d->hbr3, T8152_HBR3_SET, T8152_HBR3_READY);
+}
+
 /* A rate request alone cannot qualify the higher payload budget. */
 static inline u32 t8152_mode_rate(const struct t8152_display *d)
 {

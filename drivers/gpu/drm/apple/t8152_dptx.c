@@ -49,6 +49,15 @@ void t8152_block_hbr3(struct t8152_display *disp, const char *reason)
 	}
 }
 
+/* Link reports can race a KMS power-off. Only fail an active request. */
+static void dptx_hbr3_fault(struct t8152_display *disp, struct t8152_port *port,
+			    const char *reason)
+{
+	if (port == &disp->port[0] &&
+	    cmpxchg(&disp->hbr3, T8152_HBR3_SET, T8152_HBR3_FAILED) == T8152_HBR3_SET)
+		dev_dbg(disp->dev, "HBR3 disabled until disconnect: %s\n", reason);
+}
+
 static bool dptx_needs_port(u32 command)
 {
 	switch (command) {
@@ -93,7 +102,7 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 		if (phy->activate(disp))
 			return KIO_RETURN_ERROR;
 		if (port == &disp->port[0])
-			cmpxchg(&disp->hbr3, T8152_HBR3_SET, T8152_HBR3_READY);
+			t8152_hbr3_idle(disp);
 		WRITE_ONCE(port->link_rate, LINK_RATE_HBR);
 		return 0;
 	case DPTX_APCALL_DEACTIVATE:
@@ -101,14 +110,13 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 			return KIO_RETURN_ERROR;
 		WRITE_ONCE(port->link_rate, 0);
 		if (port == &disp->port[0])
-			cmpxchg(&disp->hbr3, T8152_HBR3_SET, T8152_HBR3_READY);
+			t8152_hbr3_idle(disp);
 		WRITE_ONCE(port->needs_retrain, false);
 		return 0;
 	case DPTX_APCALL_WILL_CHANGE_LINKG_CONFIG:
 	case DPTX_APCALL_DID_CHANGE_LINK_CONFIG:
 		if (phy->set_route(disp, command == DPTX_APCALL_DID_CHANGE_LINK_CONFIG)) {
-			if (port == &disp->port[0] && READ_ONCE(disp->hbr3) == T8152_HBR3_SET)
-				t8152_block_hbr3(disp, "crossbar rejected route");
+			dptx_hbr3_fault(disp, port, "crossbar rejected route");
 			return KIO_RETURN_ERROR;
 		}
 		return 0;
@@ -136,8 +144,8 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 		if (port == &disp->port[0] && t8152_hbr3_enabled(disp)) {
 			if (arg == LINK_RATE_HBR3)
 				cmpxchg(&disp->hbr3, T8152_HBR3_READY, T8152_HBR3_SET);
-			else if (arg && READ_ONCE(disp->hbr3) == T8152_HBR3_SET)
-				t8152_block_hbr3(disp, "DCP selected a lower rate");
+			else if (arg)
+				dptx_hbr3_fault(disp, port, "DCP selected a lower rate");
 		}
 		WRITE_ONCE(port->link_rate, arg);
 		return 0;
@@ -180,8 +188,7 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 			return KIO_RETURN_BAD_ARG;
 		memcpy(settings, data + 32, arg * sizeof(settings[0]));
 		if (phy->set_drive(disp, settings, arg)) {
-			if (port == &disp->port[0] && READ_ONCE(disp->hbr3) == T8152_HBR3_SET)
-				t8152_block_hbr3(disp, "PHY rejected drive");
+			dptx_hbr3_fault(disp, port, "PHY rejected drive");
 			return KIO_RETURN_ERROR;
 		}
 		memcpy(port->drive, settings, arg * sizeof(settings[0]));
@@ -232,8 +239,7 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 	case DPTX_APCALL_DEVICE_NOT_RESPONDING:
 	case DPTX_APCALL_DEVICE_BUSY_TIMEOUT:
 	case DPTX_APCALL_DEVICE_NOT_STARTED:
-		if (port == &disp->port[0] && READ_ONCE(disp->hbr3) == T8152_HBR3_SET)
-			t8152_block_hbr3(disp, "DCP reported a link fault");
+		dptx_hbr3_fault(disp, port, "DCP reported a link fault");
 		/* Link fault reports: acknowledged with a zero status. */
 		dev_info(disp->dev, "DPTX: firmware reports link fault %u\n",
 			 command);
@@ -497,7 +503,49 @@ static void dptx_hbr3_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), 0U);
 }
 
+/* The same report can follow a deliberate power-off or a live unplug. */
+static void dptx_hbr3_power_off_test(struct kunit *test)
+{
+	const struct t8152_phy_ops ops = {
+		.set_link_rate = hbr3_test_rate,
+		.max_link_rate = LINK_RATE_HBR2,
+	};
+	struct hbr3_phy_test state = {};
+	struct t8152_display d = {
+		.phy = &ops, .phy_priv = &state, .usbc = true, .hbr3 = T8152_HBR3_READY,
+	};
+	struct t8152_port *port = &d.port[0];
+
+	d.dev = kunit_device_register(test, "hbr3-power-off");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, d.dev);
+	KUNIT_ASSERT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), 0U);
+	port->lanes = 4;
+	KUNIT_ASSERT_EQ(test, t8152_mode_rate(&d), (u32)LINK_RATE_HBR3);
+
+	/* KMS powered down without a firmware DEACTIVATE call. */
+	t8152_hbr3_idle(&d);
+	port->link_rate = 0;
+	port->lanes = 0;
+	KUNIT_ASSERT_EQ(test, dptx_apcall(&d, port, 0, DPTX_APCALL_DEVICE_NOT_RESPONDING,
+					  NULL, 0, NULL, 0), 0U);
+	KUNIT_EXPECT_EQ(test, d.hbr3, T8152_HBR3_READY);
+	KUNIT_EXPECT_EQ(test, t8152_mode_rate(&d), (u32)LINK_RATE_HBR2);
+
+	KUNIT_ASSERT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), 0U);
+	KUNIT_EXPECT_EQ(test, t8152_mode_rate(&d), (u32)LINK_RATE_HBR2);
+	port->lanes = 4;
+	KUNIT_ASSERT_EQ(test, t8152_mode_rate(&d), (u32)LINK_RATE_HBR3);
+
+	/* A live fault still wins if the display is powered down afterwards. */
+	KUNIT_ASSERT_EQ(test, dptx_apcall(&d, port, 0, DPTX_APCALL_DEVICE_NOT_RESPONDING,
+					  NULL, 0, NULL, 0), 0U);
+	t8152_hbr3_idle(&d);
+	KUNIT_EXPECT_EQ(test, d.hbr3, T8152_HBR3_FAILED);
+	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), KIO_RETURN_UNSUPPORTED);
+}
+
 static struct kunit_case hbr3_cases[] = {
+	KUNIT_CASE(dptx_hbr3_power_off_test),
 	KUNIT_CASE(dptx_hbr3_test),
 	{}
 };

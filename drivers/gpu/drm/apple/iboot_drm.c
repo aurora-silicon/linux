@@ -1883,6 +1883,11 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 			ib->restore_hbr3 = false;
 			dev_err(ib->dcp->dev, "set_power off failed: %d\n", ret);
 		} else {
+			/*
+			 * KMS stops the PHY directly. A late DEVICE_NOT_RESPONDING
+			 * from the unpowered AUX path is not a training failure.
+			 */
+			t8152_hbr3_idle(&ib->disp);
 			if (ib->dp_hdr)
 				dcp_hdr_metadata_forget(ib->dcp);
 			dev_info(ib->dcp->dev, "display off\n");
@@ -3368,12 +3373,14 @@ static void iboot_test_hdr_atomic(struct kunit *test)
 	d->hpd = true;
 	ib->hdr_active = true;
 	ib->cur_mode = timings[0];
+	t8152_hbr3_idle(d);
 	d->port[0].link_rate = 0;
 	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
 	ib->restore_hbr3 = true;
 	KUNIT_EXPECT_EQ(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
 	ib->powered = true;
 	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	d->hbr3 = T8152_HBR3_SET;
 	d->port[0].lanes = 0;
 	d->port[0].link_rate = DP_LINK_BW_8_1;
 	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
