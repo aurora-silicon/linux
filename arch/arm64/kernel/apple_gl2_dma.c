@@ -16,6 +16,7 @@
 
 #include <linux/apple_gl2_dma.h>
 #include <linux/errno.h>
+#include <linux/export.h>
 #include <linux/gfp.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -165,11 +166,29 @@ static int gl2_dma_check_protected_mmio(phys_addr_t phys_addr, size_t size,
 			    GL2_PT_DMA_INV_MAX_ENTRIES);
 		for (i = 0; i < cnt; i++) {
 			const struct gl2_pt_dma_inv_entry *e = &iv->entries[i];
+			u16 st;
 
 			/* Pairs with release store updating state in GL2. */
-			if (smp_load_acquire(&e->state) &
-			    GL2_DMA_INV_S_UNMEDIATED)
+			st = smp_load_acquire(&e->state);
+			if (st & GL2_DMA_INV_S_UNMEDIATED)
 				continue;
+			if (READ_ONCE(e->kind) == GL2_DMA_INV_KIND_SEP_MBOX &&
+			    !(st & GL2_DMA_INV_S_RO_ONLY)) {
+				phys_addr_t rstart, rend;
+
+				if (!e->size || e->pa_base + e->size < e->pa_base)
+					continue;
+				rstart = e->pa_base & PAGE_MASK;
+				rend = PAGE_ALIGN(e->pa_base + e->size);
+				if (aligned_pa < rend && aligned_end > rstart) {
+					if (prot)
+						pr_err("refusing ioremap %pa+%#zx overlapping unmappable GL2 SEP mailbox %pa+%#zx\n",
+						       &phys_addr, size, &rstart,
+						       (size_t)(rend - rstart));
+					return prot ? -EACCES : 1;
+				}
+				continue;
+			}
 			rc = gl2_dma_check_ioremap_window(phys_addr, size,
 							  aligned_pa,
 							  aligned_end,
@@ -243,6 +262,94 @@ bool apple_gl2_dma_page_is_protected(phys_addr_t pa, bool ram_only)
 	}
 	return false;
 }
+
+bool apple_gl2_dma_is_sep_mbox(phys_addr_t pa, resource_size_t size)
+{
+	const struct gl2_pt_dma_inv_view *iv = apple_gl2_ptmon_dma_inv();
+	phys_addr_t aligned_pa, aligned_end;
+	unsigned int cnt, i;
+
+	if (!apple_gl2_ptmon_active() ||
+	    !(apple_gl2_ptmon_features() & GL2_PT_FEAT_SEP_MBOX))
+		return false;
+	if (!size || pa + size < pa)
+		return false;
+
+	aligned_pa = pa & PAGE_MASK;
+	aligned_end = PAGE_ALIGN(pa + size);
+	if (aligned_end < aligned_pa)
+		return false;
+
+	if (!iv || READ_ONCE(iv->magic) != GL2_PT_DMA_INV_MAGIC ||
+	    READ_ONCE(iv->version) != GL2_PT_DMA_INV_VERSION)
+		return false;
+
+	cnt = min_t(u32, READ_ONCE(iv->count), GL2_PT_DMA_INV_MAX_ENTRIES);
+	for (i = 0; i < cnt; i++) {
+		const struct gl2_pt_dma_inv_entry *e = &iv->entries[i];
+		phys_addr_t rstart, rend;
+		u16 st;
+
+		if (READ_ONCE(e->kind) != GL2_DMA_INV_KIND_SEP_MBOX)
+			continue;
+		/* Pairs with release store updating state in GL2. */
+		st = smp_load_acquire(&e->state);
+		if (st & (GL2_DMA_INV_S_UNMEDIATED | GL2_DMA_INV_S_RO_ONLY))
+			continue;
+		if (!e->size || e->pa_base + e->size < e->pa_base)
+			continue;
+		rstart = e->pa_base & PAGE_MASK;
+		rend = PAGE_ALIGN(e->pa_base + e->size);
+		if (aligned_pa >= rstart && aligned_end <= rend)
+			return true;
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_dma_is_sep_mbox);
+
+int apple_gl2_sep_mbox_send(phys_addr_t reg_pa, u64 msg0, u64 msg1)
+{
+	struct apple_gl2_ret ret;
+
+	__iowmb();
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SEP_MBOX_SEND,
+				   (u64)reg_pa, msg0, msg1, 0, 0);
+	if (ret.rc == GL2_PT_ERR_ACCES)
+		return -EACCES;
+	return (int)ret.rc;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_sep_mbox_send);
+
+int apple_gl2_sep_mbox_read_ctrl(phys_addr_t reg_pa, u32 *val_out)
+{
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SEP_MBOX_RECV, (u64)reg_pa,
+				   0, 0, 0, 0);
+	if (ret.rc < 0)
+		return (int)ret.rc;
+	if (val_out)
+		*val_out = (u32)ret.val;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_sep_mbox_read_ctrl);
+
+bool apple_gl2_sep_mbox_recv(phys_addr_t recv0_pa, u64 *msg0_out, u32 *msg1_out)
+{
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SEP_MBOX_RECV, (u64)recv0_pa,
+				   0, 0, 0, 0);
+	if (ret.rc <= 0 || !((u64)ret.rc & GL2_PT_SEP_RECV_POPPED))
+		return false;
+	__iormb(ret.val);
+	if (msg0_out)
+		*msg0_out = ret.val;
+	if (msg1_out)
+		*msg1_out = (u32)ret.rc;
+	return true;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_sep_mbox_recv);
 
 static int apple_gl2_dma_ioremap_hook(phys_addr_t phys_addr, size_t size,
 				      pgprot_t *prot)
@@ -736,7 +843,7 @@ static int __init apple_gl2_dma_init(void)
 {
 	struct apple_gl2_ret cap_ret;
 	u64 features;
-	bool has_dart, has_sart, has_nvmmu, has_uat;
+	bool has_dart, has_sart, has_nvmmu, has_uat, has_sep_mbox;
 	u32 subsys_mask = 0;
 	u32 req_mask = 0;
 	int rc;
@@ -750,6 +857,7 @@ static int __init apple_gl2_dma_init(void)
 	has_sart = (features & GL2_PT_FEAT_DMA_SART) != 0;
 	has_nvmmu = (features & GL2_PT_FEAT_DMA_NVMMU) != 0;
 	has_uat = (features & GL2_PT_FEAT_DMA_GPU_UAT) != 0;
+	has_sep_mbox = (features & GL2_PT_FEAT_SEP_MBOX) != 0;
 	if ((has_dart || has_nvmmu || has_uat) && !can_set_direct_map()) {
 		pr_err("linear map is not page-granular (rodata=full required); DART/NVMMU/UAT DMA mediation unavailable while monitor enforces inventory\n");
 		if (has_dart)
@@ -776,7 +884,7 @@ static int __init apple_gl2_dma_init(void)
 	}
 	if (req_mask)
 		apple_gl2_dma_mark_required_mask(req_mask);
-	if (!has_dart && !has_sart && !has_nvmmu && !has_uat)
+	if (!has_dart && !has_sart && !has_nvmmu && !has_uat && !has_sep_mbox)
 		return 0;
 
 	cap_ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_CAPS,
@@ -804,22 +912,25 @@ static int __init apple_gl2_dma_init(void)
 	if (rc) {
 		pr_err("arm64_ioremap_prot_hook_register failed (%d); DMA mediation required by monitor\n",
 		       rc);
-		apple_gl2_dma_mark_required_mask(subsys_mask);
+		if (subsys_mask)
+			apple_gl2_dma_mark_required_mask(subsys_mask);
 		return 0;
 	}
 
-	rc = apple_gl2_dma_ops_register_mask(&apple_gl2_dma_backend_ops,
-					     subsys_mask);
-	if (rc) {
-		pr_err("apple_gl2_dma_ops_register_mask failed (%d); DMA mediation required by monitor\n",
-		       rc);
-		apple_gl2_dma_mark_required_mask(subsys_mask);
-		return 0;
+	if (subsys_mask) {
+		rc = apple_gl2_dma_ops_register_mask(&apple_gl2_dma_backend_ops,
+						     subsys_mask);
+		if (rc) {
+			pr_err("apple_gl2_dma_ops_register_mask failed (%d); DMA mediation required by monitor\n",
+			       rc);
+			apple_gl2_dma_mark_required_mask(subsys_mask);
+			return 0;
+		}
 	}
 
-	pr_info("GL2 DMA isolation active (dart=%u sart=%u nvmmu=%u uat=%u mmio_cap=%u)\n",
+	pr_info("GL2 DMA isolation active (dart=%u sart=%u nvmmu=%u uat=%u sep_mbox=%u mmio_cap=%u)\n",
 		has_dart ? 1U : 0U, has_sart ? 1U : 0U, has_nvmmu ? 1U : 0U,
-		has_uat ? 1U : 0U, gl2_dma_mmio_cap);
+		has_uat ? 1U : 0U, has_sep_mbox ? 1U : 0U, gl2_dma_mmio_cap);
 	return 0;
 }
 core_initcall(apple_gl2_dma_init);

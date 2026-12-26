@@ -12,21 +12,30 @@
 
 #include "shim.h"
 
-static bool sep_reserved(u64 pa, size_t size, bool require_nomap)
+static bool sep_reserved_prefix(const char *prefix, u64 pa, size_t size,
+				bool require_nomap)
 {
 	struct device_node *root __free(device_node) = of_find_node_by_path("/reserved-memory");
 
 	if (!root)
 		return false;
 	for_each_available_child_of_node_scoped(root, np) {
-		struct reserved_mem *r = of_reserved_mem_lookup(np);
+		struct reserved_mem *r;
 
+		if (prefix && !strstarts(of_node_full_name(np), prefix))
+			continue;
+		r = of_reserved_mem_lookup(np);
 		if (r && !r->ops && !of_property_present(np, "reusable") &&
 		    (!require_nomap || of_property_present(np, "no-map")) &&
 		    pa >= r->base && size <= r->size && pa - r->base <= r->size - size)
 			return true;
 	}
 	return false;
+}
+
+static bool sep_reserved(u64 pa, size_t size, bool require_nomap)
+{
+	return sep_reserved_prefix(NULL, pa, size, require_nomap);
 }
 
 int sep_copy_mbl(u64 pa, u8 *out, size_t size)
@@ -54,6 +63,7 @@ int sep_check_dma(struct device *dev, u64 pa, u64 iova, size_t size)
 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
 	struct iommu_resv_region *r;
 	LIST_HEAD(regions);
+	u64 dma_pa = pa;
 	bool found = false;
 	size_t off;
 
@@ -85,13 +95,21 @@ int sep_check_dma(struct device *dev, u64 pa, u64 iova, size_t size)
 			found = true;
 			break;
 		}
+		if (r->type == IOMMU_RESV_TRANSLATED &&
+		    r->dva == iova && r->length == size &&
+		    sep_reserved_prefix("aurora-sep-sks-stage", pa, size, true) &&
+		    sep_reserved_prefix("aurora-sep-sks-in", r->start, size, true)) {
+			dma_pa = r->start;
+			found = true;
+			break;
+		}
 	}
 	iommu_put_resv_regions(dev, &regions);
 	if (!found)
 		return -EINVAL;
 
 	for (off = 0; off < size; off += 1UL << __ffs(domain->pgsize_bitmap))
-		if (iommu_iova_to_phys(domain, iova + off) != pa + off)
+		if (iommu_iova_to_phys(domain, iova + off) != dma_pa + off)
 			return -EINVAL;
 	return 0;
 }

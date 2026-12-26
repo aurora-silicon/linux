@@ -12,7 +12,12 @@
 #include <linux/jump_label.h>
 #include <linux/types.h>
 
-/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.14) */
+/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.19) */
+#define _GL2_PT_U(x)			x##U
+#define _GL2_PT_ULL(x)			x##ULL
+#define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(19)
+#define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 #define GL2_PT_ABI_MIN_VERSION		0x00010004U
 #define GL2_PT_ABI_V1_6			0x00010006U
 #define GL2_PT_ABI_V1_8			0x00010008U
@@ -22,7 +27,10 @@
 #define GL2_PT_ABI_V1_12		0x0001000CU
 #define GL2_PT_ABI_V1_13		0x0001000DU
 #define GL2_PT_ABI_V1_14		0x0001000EU
+#define GL2_PT_ABI_V1_18		0x00010012U
+#define GL2_PT_ABI_V1_19		0x00010013U
 #define GL2_PT_ABI_FULL_MIN_VERSION	GL2_PT_ABI_V1_13
+#define GL2_PT_ERR_ACCES		(-13)
 #define GL2_PT_MAX_CPUS			32U
 #define GL2_PT_MAX_BATCH		32U
 #define GL2_PT_MAX_RANGE		512U
@@ -122,6 +130,14 @@
 #define GL2_PT_OP_NVMMU_RESET_CTRL	0x0147ULL
 #define GL2_PT_OP_SET_GUEST_VBAR	0x0150ULL
 #define GL2_PT_OP_PRE_ADOPT_WRITE	0x0151ULL
+#define GL2_PT_OP_HIBERNATE_BEGIN	0x0152ULL
+#define GL2_PT_OP_HIBERNATE_HASH	0x0153ULL
+#define GL2_PT_OP_HIBERNATE_FINALIZE	0x0154ULL
+#define GL2_PT_OP_HIBERNATE_RESTORE	0x0155ULL
+#define GL2_PT_OP_HIBERNATE_PARK	0x0156ULL
+#define GL2_PT_OP_SEP_MBOX_SEND		_GL2_PT_ULL(0x0157) /* x1=mmio_pa, x2=msg0, x3=msg1 */
+#define GL2_PT_OP_SEP_MBOX_RECV		_GL2_PT_ULL(0x0158) /* x1=mmio_pa, x2=flags(0) */
+#define GL2_PT_SEP_RECV_POPPED		(_GL2_PT_ULL(1) << 32)
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		BIT_ULL(0)
@@ -154,6 +170,10 @@
 #define GL2_PT_FEAT_DMA_NVMMU		BIT_ULL(27)
 #define GL2_PT_FEAT_DMA_GPU_UAT		BIT_ULL(28)
 #define GL2_PT_FEAT_PRE_ADOPT_WRITE	BIT_ULL(29)
+#define GL2_PT_FEAT_HIBERNATE		BIT_ULL(30)
+#define GL2_PT_FEAT_GXF_STICKY_LOCK	(_GL2_PT_ULL(1) << 31)
+#define GL2_PT_FEAT_SEP_MBOX		(_GL2_PT_ULL(1) << 32)
+#define GL2_PT_FEAT_FTPM_NV		(_GL2_PT_ULL(1) << 33)
 
 /* Capability selectors for GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		0ULL
@@ -190,6 +210,21 @@
 #define GL2_PT_CAP_DMA_LEAF_RO_SIZE	31ULL
 #define GL2_PT_CAP_MAX_DMA_NVMMU	32ULL
 #define GL2_PT_CAP_MAX_DMA_UAT		33ULL
+#define GL2_PT_CAP_HW_ROOT_FLAGS	34ULL
+#define GL2_PT_CAP_HIB_SNAP_MAX_PAGES	35ULL
+#define GL2_PT_CAP_HIB_PARKED_MASK	36ULL
+#define GL2_PT_CAP_FTPM_NV_SEQ		_GL2_PT_ULL(37)
+#define GL2_PT_CAP_SEP_REV_FLOOR	_GL2_PT_ULL(38)
+
+/* GL2-mediated authenticated S4 hibernation (ABI v1.18) */
+#define GL2_PT_HIB_MAGIC		0x474c3248U /* "GL2H" */
+#define GL2_PT_HIB_VERSION		1U
+#define GL2_PT_HIB_MAX_SNAP_PAGES	128U
+#define GL2_PT_HIB_MAX_HASH_BATCH	2048U
+#define GL2_PT_HIB_MAX_PBE_PAGES	704U
+#define GL2_PT_HIB_MAX_RANGE_PAGES	64U
+#define GL2_PT_HIB_PBES_PER_PAGE	(GL2_FTPM_PAGE_SIZE / sizeof(struct gl2_pt_hib_pbe))
+#define GL2_PT_HIB_RANGES_PER_PAGE	(GL2_FTPM_PAGE_SIZE / sizeof(struct gl2_pt_hib_range))
 
 /* Physical frame types & RETYPE flags for DMA tables */
 #define GL2_PT_FRAME_DART_PT		7ULL
@@ -547,6 +582,7 @@ static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 #define GL2_DMA_INV_KIND_SART		2U
 #define GL2_DMA_INV_KIND_NVMMU		3U
 #define GL2_DMA_INV_KIND_CPU_RESET	4U
+#define GL2_DMA_INV_KIND_SEP_MBOX	_GL2_PT_U(5)
 
 #define GL2_DMA_INV_S_SCANNING		BIT(0)
 #define GL2_DMA_INV_S_READY		BIT(1)
@@ -575,6 +611,7 @@ static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 #define GL2_DMA_INV_REASON_RO_SEALED		11U
 #define GL2_DMA_INV_REASON_UNMED_MISSING_OAS	12U
 #define GL2_DMA_INV_REASON_RESET_VECTOR		13U
+#define GL2_DMA_INV_REASON_SEP_MBOX		_GL2_PT_U(14)
 
 #define GL2_DMA_PROBE_F_DID_POWER	BIT(0)
 #define GL2_DMA_PROBE_F_DEFERRED	BIT(1)
@@ -633,6 +670,75 @@ struct gl2_pt_dma_leaf_view {
 
 static_assert(sizeof(struct gl2_pt_dma_leaf_entry) == 16);
 static_assert(sizeof(struct gl2_pt_dma_leaf_view) == GL2_PT_DMA_LEAF_RO_SIZE);
+
+struct gl2_pt_hib_begin_req {
+	u32 snap_page_count;
+	u32 reserved;
+	u64 snap_pages[GL2_PT_HIB_MAX_SNAP_PAGES];
+};
+
+static_assert(sizeof(struct gl2_pt_hib_begin_req) == 1032);
+
+struct gl2_pt_hib_hash_entry {
+	u64 orig_pa;
+	u64 data_pa;
+};
+
+static_assert(sizeof(struct gl2_pt_hib_hash_entry) == 16);
+
+struct gl2_pt_hib_header {
+	u32 magic;
+	u32 version;
+	u64 target_ttbr1;
+	u64 reenter_va;
+	u64 reserved_ttbr0;
+	u64 monitor_va_base;
+	u64 carveout_pa;
+	u64 ram_base;
+	u64 ram_size;
+	u64 boot_layout;
+	u64 page_count;
+	u64 snap_bytes;
+	u64 ft_runs;
+	u32 snap_page_count;
+	u32 flags;
+	u64 snap_pages[GL2_PT_HIB_MAX_SNAP_PAGES];
+	u8 pages_sha[32];
+	u8 snap_sha[32];
+	u8 nonce[16];
+	u64 nv_seq_floor;
+	u64 sep_rev_floor;
+	u8 tag[32];
+};
+
+#define GL2_PT_HIB_HDR_V1_18_SIZE	1240U
+static_assert(sizeof(struct gl2_pt_hib_header) == 1256);
+
+struct gl2_pt_hib_pbe {
+	u64 dst_pa;
+	u64 src_pa;
+};
+
+static_assert(sizeof(struct gl2_pt_hib_pbe) == 16);
+
+struct gl2_pt_hib_range {
+	u64 start_pa;
+	u64 nr_pages;
+};
+
+static_assert(sizeof(struct gl2_pt_hib_range) == 16);
+
+struct gl2_pt_hib_restore_req {
+	struct gl2_pt_hib_header hdr;
+	u64 pbe_pages_pa;
+	u32 pbe_page_count;
+	u32 pbe_count;
+	u64 range_pages_pa;
+	u32 range_page_count;
+	u32 range_count;
+};
+
+static_assert(sizeof(struct gl2_pt_hib_restore_req) == 1288);
 
 struct apple_gl2_ptmon_kstats {
 	u64 op_counts[GL2_PT_DIAG_OP_SLOTS];
@@ -838,6 +944,12 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 u32 apple_gl2_ptmon_mode(void);
 u32 apple_gl2_ptmon_abi_version(void);
 u64 apple_gl2_ptmon_features(void);
+u64 apple_gl2_ptmon_hw_root_flags(void);
+u64 apple_gl2_ptmon_hib_snap_max_pages(void);
+bool apple_gl2_ptmon_gxf_sticky_lock(void);
+bool apple_gl2_ptmon_sep_mbox_mediated(void);
+u64 apple_gl2_ptmon_ftpm_nv_seq(void);
+u64 apple_gl2_ptmon_sep_rev_floor(void);
 u64 apple_gl2_ptmon_mon_asid(void);
 u64 apple_gl2_ptmon_tcr_mutable_mask(void);
 u64 apple_gl2_ptmon_tcr_set_only_mask(void);
@@ -900,6 +1012,7 @@ struct apple_gl2_pgtable_stats {
 	u64 patch_exec_calls;
 	u64 patch_exec_words;
 	u64 nx_skipped_patches;
+	u64 unformed_rw_nx_patches;
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	u64 lin_prot_walk_ticks;
 	u64 lin_prot_mon_ticks;

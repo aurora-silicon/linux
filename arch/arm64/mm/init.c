@@ -22,6 +22,7 @@
 #include <linux/sort.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
+#include <linux/libfdt.h>
 #include <linux/dma-direct.h>
 #include <linux/dma-map-ops.h>
 #include <linux/efi.h>
@@ -308,6 +309,60 @@ void __init arm64_memblock_init(void)
 	}
 
 	early_init_fdt_scan_reserved_mem();
+
+	/*
+	 * When the bootloader advertises a fixed hibernation layout, keep the
+	 * bootloader-owned ranges outside the CTXR execute window out of the
+	 * kernel linear map so boot-to-boot placement shifts inside that span
+	 * never alias linear-map PTEs across a cold hibernation resume.
+	 */
+	if (initial_boot_params) {
+		const __be64 *prop;
+		u64 layout[2], win[2];
+		int chosen = fdt_path_offset(initial_boot_params, "/chosen");
+		int len;
+
+		prop = chosen >= 0 ? fdt_getprop(initial_boot_params, chosen,
+						 "aura,hibernate-layout", &len) : NULL;
+		if (prop && len == sizeof(layout)) {
+			layout[0] = be64_to_cpu(prop[0]);
+			layout[1] = be64_to_cpu(prop[1]);
+			if (layout[0] < layout[1]) {
+				prop = fdt_getprop(initial_boot_params, chosen,
+						   "aurora,ctxr-exec-window", &len);
+				if (prop && len == sizeof(win) &&
+				    layout[0] <= be64_to_cpu(prop[0]) &&
+				    be64_to_cpu(prop[0]) + be64_to_cpu(prop[1]) <= layout[1]) {
+					win[0] = be64_to_cpu(prop[0]);
+					win[1] = be64_to_cpu(prop[1]);
+					if (win[0] > layout[0])
+						WARN_ON_ONCE(memblock_mark_nomap(
+							layout[0], win[0] - layout[0]));
+					if (layout[1] > win[0] + win[1])
+						WARN_ON_ONCE(memblock_mark_nomap(
+							win[0] + win[1],
+							layout[1] - (win[0] + win[1])));
+				} else {
+					WARN_ON_ONCE(memblock_mark_nomap(
+						layout[0], layout[1] - layout[0]));
+				}
+				{
+					phys_addr_t kbase = __pa_symbol(_text) & PAGE_MASK;
+					resource_size_t ksize =
+						PAGE_ALIGN(__pa_symbol(_end)) - kbase;
+
+					memblock_clear_nomap(kbase, ksize);
+				}
+				if (IS_ENABLED(CONFIG_BLK_DEV_INITRD) && phys_initrd_size) {
+					phys_addr_t ibase = phys_initrd_start & PAGE_MASK;
+					resource_size_t isize =
+						PAGE_ALIGN(phys_initrd_start + phys_initrd_size) -
+						ibase;
+					memblock_clear_nomap(ibase, isize);
+				}
+			}
+		}
+	}
 
 	ctxr_exec_reserve();
 }

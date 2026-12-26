@@ -491,6 +491,17 @@ int hibernate_resume_nonboot_cpu_disable(void);
 int arch_hibernation_header_save(void *addr, unsigned int max_size);
 int arch_hibernation_header_restore(void *addr);
 bool arch_hibernation_available(void);
+int arch_hibernation_header_ext_save(void *ext, unsigned int max_size);
+int arch_hibernation_header_ext_restore(const void *ext, unsigned int max_size);
+bool arch_hibernate_snapshot_hash_active(void);
+int arch_hibernate_snapshot_begin(void);
+int arch_hibernate_snapshot_hash_page(unsigned long orig_pfn,
+				      unsigned long data_pfn);
+int arch_hibernate_snapshot_hash_end(void);
+int arch_hibernate_image_ranges_begin(void);
+int arch_hibernate_image_range(unsigned long start_pfn,
+			       unsigned long nr_pages);
+bool arch_hibernate_copy_unmapped_page(void *dst, struct page *s_page);
 
 #ifdef CONFIG_ARCH_HIBERNATION_CLEAN_IMAGE
 /**

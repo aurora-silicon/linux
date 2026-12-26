@@ -342,7 +342,9 @@ __weak bool arch_hibernation_available(void)
 static bool hibernation_generic_available(void)
 {
 	return nohibernate == 0 &&
-		!security_locked_down(LOCKDOWN_HIBERNATION) &&
+		(arch_hibernate_snapshot_hash_active() ?
+		 !security_locked_down(LOCKDOWN_KCORE) :
+		 !security_locked_down(LOCKDOWN_HIBERNATION)) &&
 		!secretmem_active() && !cxl_mem_active() &&
 		arch_hibernation_available();
 }

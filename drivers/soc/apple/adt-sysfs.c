@@ -15,6 +15,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kobject.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -256,13 +257,26 @@ static int __init apple_adt_sysfs_init(void)
 		return 0;
 	}
 
-	apple_kobj = kobject_create_and_add("apple", firmware_kobj);
-	if (!apple_kobj) {
+	/*
+	 * Keep the exported ADT in regular kernel memory instead of holding a
+	 * persistent memremap() across the bootloader's reserved layout, which
+	 * may shift on a cold hibernation resume.
+	 */
+	adt_mapping = kvmalloc(size, GFP_KERNEL);
+	if (!adt_mapping) {
 		memunmap(mapping);
 		return -ENOMEM;
 	}
+	memcpy(adt_mapping, mapping, size);
+	memunmap(mapping);
 
-	adt_mapping = mapping;
+	apple_kobj = kobject_create_and_add("apple", firmware_kobj);
+	if (!apple_kobj) {
+		kvfree(adt_mapping);
+		adt_mapping = NULL;
+		return -ENOMEM;
+	}
+
 	bin_attr_adt.private = adt_mapping;
 	bin_attr_adt.size = size;
 
@@ -270,7 +284,7 @@ static int __init apple_adt_sysfs_init(void)
 	if (ret) {
 		kobject_put(apple_kobj);
 		apple_kobj = NULL;
-		memunmap(adt_mapping);
+		kvfree(adt_mapping);
 		adt_mapping = NULL;
 		return ret;
 	}
@@ -286,7 +300,7 @@ static void __exit apple_adt_sysfs_exit(void)
 	sysfs_remove_bin_file(apple_kobj, &bin_attr_adt);
 	kobject_put(apple_kobj);
 	apple_kobj = NULL;
-	memunmap(adt_mapping);
+	kvfree(adt_mapping);
 	adt_mapping = NULL;
 }
 

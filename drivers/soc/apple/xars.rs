@@ -517,7 +517,11 @@ impl SepData {
         deadline_ms: u64,
         f: impl FnOnce(&mut Option<xart_store::Store>) -> R,
     ) -> Option<R> {
-        crate::lock_until(&self.store, deadline_ms, STORE_POLL_MS).map(|mut guard| f(&mut *guard))
+        crate::lock_until(&self.store, deadline_ms, STORE_POLL_MS).map(|mut guard| {
+            let out = f(&mut *guard);
+            crate::shim::set_xart_kind1_revision(guard.as_ref().and_then(|s| s.kind1_revision()));
+            out
+        })
     }
 
     /// Whether the enclave offers `xars` with the 2-page layout the driver knows.

@@ -433,4 +433,34 @@ static __always_inline int apple_gl2_dma_sart_writel(u32 val, void __iomem *addr
 
 #endif /* CONFIG_APPLE_GL2_DMA_MEDIATION */
 
+#ifdef CONFIG_ARM64_APPLE_GL2_DMA
+bool apple_gl2_dma_is_sep_mbox(phys_addr_t pa, resource_size_t size);
+int apple_gl2_sep_mbox_send(phys_addr_t reg_pa, u64 msg0, u64 msg1);
+int apple_gl2_sep_mbox_read_ctrl(phys_addr_t reg_pa, u32 *val_out);
+bool apple_gl2_sep_mbox_recv(phys_addr_t recv0_pa, u64 *msg0_out, u32 *msg1_out);
+#else
+static inline bool apple_gl2_dma_is_sep_mbox(phys_addr_t pa,
+					     resource_size_t size)
+{
+	return false;
+}
+
+static inline int apple_gl2_sep_mbox_send(phys_addr_t reg_pa, u64 msg0,
+					  u64 msg1)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_sep_mbox_read_ctrl(phys_addr_t reg_pa, u32 *val_out)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline bool apple_gl2_sep_mbox_recv(phys_addr_t recv0_pa, u64 *msg0_out,
+					   u32 *msg1_out)
+{
+	return false;
+}
+#endif
+
 #endif /* __LINUX_APPLE_GL2_DMA_H */

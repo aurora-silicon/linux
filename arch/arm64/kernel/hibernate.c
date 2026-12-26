@@ -28,6 +28,7 @@
 #include <asm/cpu_ops.h>
 #include <asm/cputype.h>
 #include <asm/daifflags.h>
+#include <asm/fixmap.h>
 #include <asm/irqflags.h>
 #include <asm/kexec.h>
 #include <asm/memory.h>
@@ -92,6 +93,94 @@ static struct arch_hibernate_hdr {
 	/* What the boot loader decided for the boot that wrote the image. */
 	u64		boot_layout;
 } resume_hdr;
+
+static_assert(sizeof(struct arch_hibernate_hdr) <= sizeof(struct new_utsname) + 4);
+
+struct arm64_hib_vmsa_ext {
+	u32		len;
+	u32		reserved;
+	u8		data[1280];
+};
+
+static struct arm64_hib_vmsa_ext resume_vmsa_hib_ext;
+static struct arm64_hib_vmsa_ext save_vmsa_hib_ext __nosavedata;
+static u64 save_boot_layout __nosavedata;
+static struct arch_hibernate_hdr save_hdr_copy;
+
+static inline bool arm64_vmsa_forbids_hibernate(void)
+{
+	return arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE) &&
+	       !arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE);
+}
+
+bool arch_hibernate_snapshot_hash_active(void)
+{
+	return arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE);
+}
+
+int arch_hibernate_snapshot_begin(void)
+{
+	return arm64_vmsa_hibernate_snapshot_begin();
+}
+
+int arch_hibernate_snapshot_hash_page(unsigned long orig_pfn,
+				      unsigned long data_pfn)
+{
+	return arm64_vmsa_hibernate_snapshot_hash_page(orig_pfn, data_pfn);
+}
+
+int arch_hibernate_snapshot_hash_end(void)
+{
+	int ret;
+
+	memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+	ret = arm64_vmsa_hibernate_snapshot_hash_end();
+	if (ret || !arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE))
+		return ret;
+
+	ret = arm64_vmsa_hibernate_snapshot_finalize(save_vmsa_hib_ext.data,
+						     sizeof(save_vmsa_hib_ext.data),
+						     &save_vmsa_hib_ext.len,
+						     __pa_symbol(swapper_pg_dir),
+						     (u64)cpu_resume_vmsa_ready,
+						     __pa_symbol(reserved_pg_dir),
+						     save_boot_layout);
+	if (ret)
+		pr_err("VMSA backend refused hibernate finalize (%d)\n", ret);
+	return ret;
+}
+
+int arch_hibernate_image_ranges_begin(void)
+{
+	return arm64_vmsa_hibernate_image_ranges_begin();
+}
+
+int arch_hibernate_image_range(unsigned long start_pfn, unsigned long nr_pages)
+{
+	return arm64_vmsa_hibernate_image_range(start_pfn, nr_pages);
+}
+
+bool arch_hibernate_copy_unmapped_page(void *dst, struct page *s_page)
+{
+	const long *src;
+	long *d = dst;
+	long z = 0;
+	int n;
+
+	/*
+	 * Map unmapped pages (such as module text with a non-present linear
+	 * alias) strictly read-only in a dedicated fixmap slot instead of
+	 * restoring a writable linear-map alias that violates W^X.
+	 */
+	__set_fixmap(FIX_HIBERNATE_COPY, page_to_phys(s_page), PAGE_KERNEL_RO);
+	src = (const long *)__fix_to_virt(FIX_HIBERNATE_COPY);
+	for (n = PAGE_SIZE / sizeof(long); n; n--) {
+		z |= *src;
+		*d++ = *src++;
+	}
+	clear_fixmap(FIX_HIBERNATE_COPY);
+	return !z;
+}
 
 static inline void arch_hdr_invariants(struct arch_hibernate_hdr_invariants *i)
 {
@@ -271,7 +360,7 @@ int arch_hibernation_header_save(void *addr, unsigned int max_size)
 		hdr->__hyp_stub_vectors = 0;
 
 	/* Save the mpidr of the cpu we called cpu_suspend() on... */
-	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE)) {
+	if (arm64_vmsa_forbids_hibernate()) {
 		pr_err("Can't resume from hibernate: active VMSA backend forbids TTBR1 replacement.\n");
 		return -EPERM;
 	}
@@ -282,12 +371,71 @@ int arch_hibernation_header_save(void *addr, unsigned int max_size)
 	}
 	hdr->sleep_cpu_mpidr = cpu_logical_map(sleep_cpu);
 	hdr->boot_layout = hibernate_boot_layout();
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE))
+		hdr->reenter_kernel = cpu_resume_vmsa_ready;
+	save_hdr_copy = *hdr;
+
 	pr_info("Hibernating on CPU %d [mpidr:0x%llx], boot layout %016llx\n", sleep_cpu,
 		hdr->sleep_cpu_mpidr, hdr->boot_layout);
 
 	return 0;
 }
 EXPORT_SYMBOL(arch_hibernation_header_save);
+
+int arch_hibernation_header_ext_save(void *ext, unsigned int max_size)
+{
+	struct arm64_hib_vmsa_ext *vmsa_ext = ext;
+	int ret;
+
+	if (!arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE))
+		return 0;
+	if (max_size < sizeof(*vmsa_ext))
+		return -EOVERFLOW;
+
+	if (save_vmsa_hib_ext.len) {
+		if (save_vmsa_hib_ext.len > sizeof(vmsa_ext->data) ||
+		    save_hdr_copy.ttbr1_el1 != __pa_symbol(swapper_pg_dir) ||
+		    (u64)save_hdr_copy.reenter_kernel != (u64)cpu_resume_vmsa_ready ||
+		    save_hdr_copy.boot_layout != save_boot_layout) {
+			memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+			return -EINVAL;
+		}
+		*vmsa_ext = save_vmsa_hib_ext;
+		memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+		return 0;
+	}
+
+	memset(vmsa_ext, 0, sizeof(*vmsa_ext));
+	ret = arm64_vmsa_hibernate_snapshot_finalize(vmsa_ext->data,
+						     sizeof(vmsa_ext->data),
+						     &vmsa_ext->len,
+						     save_hdr_copy.ttbr1_el1,
+						     (u64)save_hdr_copy.reenter_kernel,
+						     __pa_symbol(reserved_pg_dir),
+						     save_hdr_copy.boot_layout);
+	if (ret) {
+		pr_err("VMSA backend refused hibernate finalize (%d)\n", ret);
+		return ret;
+	}
+	return 0;
+}
+
+int arch_hibernation_header_ext_restore(const void *ext, unsigned int max_size)
+{
+	const struct arm64_hib_vmsa_ext *vmsa_ext = ext;
+
+	memset(&resume_vmsa_hib_ext, 0, sizeof(resume_vmsa_hib_ext));
+	if (!arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE))
+		return 0;
+	if (max_size < sizeof(*vmsa_ext) || !vmsa_ext->len ||
+	    vmsa_ext->len > sizeof(vmsa_ext->data)) {
+		pr_err("Can't resume from hibernate: image lacks mediated VMSA authentication header.\n");
+		return -EINVAL;
+	}
+
+	resume_vmsa_hib_ext = *vmsa_ext;
+	return 0;
+}
 
 int arch_hibernation_header_restore(void *addr)
 {
@@ -311,7 +459,7 @@ int arch_hibernation_header_restore(void *addr)
 	sleep_cpu = get_logical_index(hdr->sleep_cpu_mpidr);
 	pr_info("Hibernated on CPU %d [mpidr:0x%llx]\n", sleep_cpu,
 		hdr->sleep_cpu_mpidr);
-	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE)) {
+	if (arm64_vmsa_forbids_hibernate()) {
 		pr_err("Can't resume from hibernate: active VMSA backend forbids TTBR1 replacement.\n");
 		return -EPERM;
 	}
@@ -523,7 +671,7 @@ int swsusp_arch_suspend(void)
 	unsigned long flags;
 	struct sleep_stack_data state;
 
-	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE)) {
+	if (arm64_vmsa_forbids_hibernate()) {
 		pr_err("Can't hibernate: active VMSA backend forbids TTBR1 replacement.\n");
 		return -EPERM;
 	}
@@ -532,6 +680,9 @@ int swsusp_arch_suspend(void)
 		pr_err("Can't hibernate: no mechanism to offline secondary CPUs.\n");
 		return -EBUSY;
 	}
+
+	save_boot_layout = hibernate_boot_layout();
+	memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
 
 	flags = local_daif_save();
 
@@ -578,7 +729,10 @@ int swsusp_arch_suspend(void)
 		__cpu_suspend_exit();
 
 		/* The boot kernel's secondaries are in its pen, not where the image parked them. */
-		spin_table_hibernate_restored();
+		if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE))
+			arm64_vmsa_hibernate_restored();
+		else
+			spin_table_hibernate_restored();
 
 		/*
 		 * Just in case the boot kernel did turn the SSBD
@@ -613,9 +767,20 @@ int __nocfi swsusp_arch_resume(void)
 		.trans_alloc_arg	= (__force void *)GFP_ATOMIC,
 	};
 
-	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE)) {
+	if (arm64_vmsa_forbids_hibernate()) {
 		pr_err("Can't resume from hibernate: active VMSA backend forbids TTBR1 replacement.\n");
 		return -EPERM;
+	}
+
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE)) {
+		unsigned long flags = local_daif_save();
+
+		rc = arm64_vmsa_hibernate_restore(resume_vmsa_hib_ext.data,
+						  resume_vmsa_hib_ext.len,
+						  restore_pblist);
+		local_daif_restore(flags);
+		pr_err("Mediated hibernate restore refused (%d)\n", rc);
+		return rc ? rc : -EIO;
 	}
 
 	/*
@@ -690,7 +855,7 @@ int hibernate_resume_nonboot_cpu_disable(void)
 {
 	int ret;
 
-	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE)) {
+	if (arm64_vmsa_forbids_hibernate()) {
 		pr_err("Can't resume from hibernate: active VMSA backend forbids TTBR1 replacement.\n");
 		return -EPERM;
 	}
@@ -698,6 +863,13 @@ int hibernate_resume_nonboot_cpu_disable(void)
 	if (sleep_cpu < 0) {
 		pr_err("Failing to resume from hibernate on an unknown CPU.\n");
 		return -ENODEV;
+	}
+
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE)) {
+		ret = freeze_secondary_cpus(sleep_cpu);
+		if (ret)
+			return ret;
+		return arm64_vmsa_hibernate_cpu_disable(sleep_cpu);
 	}
 
 	/* Parking spin-table CPUs wait outside the image while it is restored. */

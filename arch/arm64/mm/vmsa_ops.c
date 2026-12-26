@@ -210,6 +210,142 @@ void arm64_vmsa_cpu_suspend_exit(void)
 		ops->cpu_suspend_exit();
 }
 
+int arm64_vmsa_hibernate_snapshot_begin(void)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return 0;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->hibernate_snapshot_begin)
+		return 0;
+
+	return ops->hibernate_snapshot_begin();
+}
+
+int arm64_vmsa_hibernate_snapshot_hash_page(unsigned long orig_pfn,
+					    unsigned long data_pfn)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return 0;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->hibernate_snapshot_hash_page)
+		return 0;
+
+	return ops->hibernate_snapshot_hash_page(orig_pfn, data_pfn);
+}
+
+int arm64_vmsa_hibernate_snapshot_hash_end(void)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return 0;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->hibernate_snapshot_hash_end)
+		return 0;
+
+	return ops->hibernate_snapshot_hash_end();
+}
+
+int arm64_vmsa_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
+					   u32 *len_out,
+					   phys_addr_t target_ttbr1,
+					   u64 reenter_va,
+					   phys_addr_t reserved_ttbr0,
+					   u64 boot_layout)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (len_out)
+		*len_out = 0;
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return 0;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->hibernate_snapshot_finalize)
+		return 0;
+
+	return ops->hibernate_snapshot_finalize(hdr_buf, max_len, len_out,
+						target_ttbr1, reenter_va,
+						reserved_ttbr0, boot_layout);
+}
+
+int arm64_vmsa_hibernate_image_ranges_begin(void)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return 0;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->hibernate_image_ranges_begin)
+		return 0;
+
+	return ops->hibernate_image_ranges_begin();
+}
+
+int arm64_vmsa_hibernate_image_range(unsigned long start_pfn,
+				     unsigned long nr_pages)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return 0;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->hibernate_image_range)
+		return 0;
+
+	return ops->hibernate_image_range(start_pfn, nr_pages);
+}
+
+int arm64_vmsa_hibernate_cpu_disable(int sleep_cpu)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return 0;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->hibernate_cpu_disable)
+		return 0;
+
+	return ops->hibernate_cpu_disable(sleep_cpu);
+}
+
+int arm64_vmsa_hibernate_restore(const void *hdr_buf, u32 hdr_len,
+				 struct pbe *pblist)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return -EOPNOTSUPP;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->hibernate_restore)
+		return -EOPNOTSUPP;
+
+	return ops->hibernate_restore(hdr_buf, hdr_len, pblist);
+}
+
+void arm64_vmsa_hibernate_restored(void)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (ops && ops->hibernate_restored)
+		ops->hibernate_restored();
+}
+
 /**
  * arm64_vmsa_direct_set_reserved_ttbr0_nosync() - Direct reserved TTBR0 write
  *
@@ -497,10 +633,12 @@ int arm64_vmsa_ops_register(const struct arm64_vmsa_ops *ops)
 		static_branch_enable(&arm64_vmsa_no_hw_dbm);
 
 #ifdef CONFIG_EFI
-	if ((ops->caps & ARM64_VMSA_CAP_NO_EFI_RUNTIME) &&
-	    efi_enabled(EFI_RUNTIME_SERVICES)) {
-		pr_info("arm64_vmsa_ops: disabling EFI runtime services\n");
-		clear_bit(EFI_RUNTIME_SERVICES, &efi.flags);
+	if (ops->caps & ARM64_VMSA_CAP_NO_EFI_RUNTIME) {
+		efi_disable_runtime();
+		if (efi_enabled(EFI_RUNTIME_SERVICES)) {
+			pr_info("arm64_vmsa_ops: disabling EFI runtime services\n");
+			clear_bit(EFI_RUNTIME_SERVICES, &efi.flags);
+		}
 	}
 #endif
 out:

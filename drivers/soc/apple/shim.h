@@ -159,10 +159,12 @@ struct sep_fv_ops {
 				 const u8 *record, size_t record_len);
 	int (*new_media_key)(void *context, const u8 container_uuid[16],
 			     u8 *wrapped);
+	int (*xart_kind1_revision)(void *context, u64 *rev_out);
 };
 
 int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops);
 void sep_fv_unregister_v2(void *context);
+void sep_fv_set_xart_kind1_revision(bool valid, u64 rev);
 
 /* -- p256_shim.c ------------------------------------------------------- */
 

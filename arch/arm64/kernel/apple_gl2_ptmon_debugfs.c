@@ -243,6 +243,15 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 	seq_printf(m, "abi_version: %u.%u (%#08x)\n",
 		   ver >> 16, ver & 0xffff, ver);
 	seq_printf(m, "features: %#llx\n", apple_gl2_ptmon_features());
+	seq_printf(m, "hw_root_flags: %#llx\n", apple_gl2_ptmon_hw_root_flags());
+	seq_printf(m, "hib_snap_max_pages: %llu\n",
+		   apple_gl2_ptmon_hib_snap_max_pages());
+	seq_printf(m, "gxf_sticky_lock: %d\n",
+		   apple_gl2_ptmon_gxf_sticky_lock() ? 1 : 0);
+	seq_printf(m, "sep_mbox_mediated: %d\n",
+		   apple_gl2_ptmon_sep_mbox_mediated() ? 1 : 0);
+	seq_printf(m, "ftpm_nv_seq: %llu\n", apple_gl2_ptmon_ftpm_nv_seq());
+	seq_printf(m, "sep_rev_floor: %llu\n", apple_gl2_ptmon_sep_rev_floor());
 	seq_printf(m, "mon_asid: %#llx\n", apple_gl2_ptmon_mon_asid());
 	seq_printf(m, "tcr_mutable_mask: %#llx\n",
 		   apple_gl2_ptmon_tcr_mutable_mask());
@@ -794,6 +803,8 @@ static int ptmon_pgtable_stats_show(struct seq_file *m, void *v)
 	seq_printf(m, "patch_exec_calls: %llu (words=%llu)\n",
 		   s.patch_exec_calls, s.patch_exec_words);
 	seq_printf(m, "nx_skipped_patches: %llu\n", s.nx_skipped_patches);
+	seq_printf(m, "unformed_rw_nx_patches: %llu\n",
+		   s.unformed_rw_nx_patches);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 	{
 		u32 freq = arch_timer_get_cntfrq();
@@ -1037,6 +1048,8 @@ static const char *ptmon_dma_reason_str(u8 reason)
 		return "missing-oas";
 	case GL2_DMA_INV_REASON_RESET_VECTOR:
 		return "reset-vector";
+	case GL2_DMA_INV_REASON_SEP_MBOX:
+		return "sep-mbox";
 	default:
 		return "unknown";
 	}
@@ -1081,6 +1094,7 @@ static int ptmon_dma_inv_show(struct seq_file *m, void *v)
 		const char *kind = (e->kind == GL2_DMA_INV_KIND_SART) ? "sart" :
 				   (e->kind == GL2_DMA_INV_KIND_NVMMU) ? "nvmmu" :
 				   (e->kind == GL2_DMA_INV_KIND_CPU_RESET) ? "cpu-reset" :
+				   (e->kind == GL2_DMA_INV_KIND_SEP_MBOX) ? "sep-mbox" :
 				   "dart";
 		const char *mode = (st & GL2_DMA_INV_S_UNMEDIATED) ? "unmediated" :
 				   (st & GL2_DMA_INV_S_RO_ONLY) ? "ro-sealed" :

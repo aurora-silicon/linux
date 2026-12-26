@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 #include <linux/apple-sep-fv.h>
+#include <linux/atomic.h>
 #include <linux/errno.h>
 #include <linux/export.h>
+#include <linux/limits.h>
 #include <linux/mutex.h>
 #include <linux/rwsem.h>
 #include <linux/string.h>
@@ -12,6 +14,7 @@ static DECLARE_RWSEM(apple_sep_fv_registration_lock);
 static DEFINE_MUTEX(apple_sep_fv_call_lock);
 static struct sep_fv_ops apple_sep_fv_ops;
 static void *apple_sep_fv_context;
+static atomic64_t apple_sep_fv_cached_kind1_rev = ATOMIC64_INIT(-1LL);
 
 int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops)
 {
@@ -21,7 +24,8 @@ int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops)
 	    !ops->unwrap_volume_key || !ops->load_class_keys ||
 	    !ops->unload_class_keys || !ops->unwrap_file_key ||
 	    !ops->new_file_key || !ops->new_volume_key ||
-	    !ops->retire_volume_key || !ops->new_media_key)
+	    !ops->retire_volume_key || !ops->new_media_key ||
+	    !ops->xart_kind1_revision)
 		return -EINVAL;
 
 	down_write(&apple_sep_fv_registration_lock);
@@ -42,10 +46,20 @@ void sep_fv_unregister_v2(void *context)
 	if (apple_sep_fv_context == context) {
 		apple_sep_fv_context = NULL;
 		memzero_explicit(&apple_sep_fv_ops, sizeof(apple_sep_fv_ops));
+		atomic64_set(&apple_sep_fv_cached_kind1_rev, -1LL);
 	}
 	up_write(&apple_sep_fv_registration_lock);
 }
 EXPORT_SYMBOL_GPL(sep_fv_unregister_v2);
+
+void sep_fv_set_xart_kind1_revision(bool valid, u64 rev)
+{
+	if (!valid || rev > (u64)S64_MAX)
+		atomic64_set(&apple_sep_fv_cached_kind1_rev, -1LL);
+	else
+		atomic64_set(&apple_sep_fv_cached_kind1_rev, (s64)rev);
+}
+EXPORT_SYMBOL_GPL(sep_fv_set_xart_kind1_revision);
 
 static int apple_sep_fv_call(int (*call)(const struct sep_fv_ops *, void *),
 			     void *argument)
@@ -448,3 +462,32 @@ int apple_sep_fv_new_media_key(const u8 container_uuid[16], u8 *wrapped)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sep_fv_new_media_key);
+
+static int call_xart_kind1_revision(const struct sep_fv_ops *ops,
+				    void *argument)
+{
+	return ops->xart_kind1_revision(apple_sep_fv_context, argument);
+}
+
+int apple_sep_fv_xart_kind1_revision(u64 *rev_out)
+{
+	if (!rev_out)
+		return -EINVAL;
+	*rev_out = 0;
+	return apple_sep_fv_call(call_xart_kind1_revision, rev_out);
+}
+EXPORT_SYMBOL_GPL(apple_sep_fv_xart_kind1_revision);
+
+int apple_sep_fv_xart_kind1_revision_noblock(u64 *rev_out)
+{
+	s64 v;
+
+	if (!rev_out)
+		return -EINVAL;
+	v = atomic64_read(&apple_sep_fv_cached_kind1_rev);
+	if (v < 0)
+		return -ENODEV;
+	*rev_out = (u64)v;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sep_fv_xart_kind1_revision_noblock);
