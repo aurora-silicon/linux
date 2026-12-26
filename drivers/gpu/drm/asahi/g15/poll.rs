@@ -253,11 +253,12 @@ impl Firmware {
     }
 
     /// Drains the rings and retires finished flights, with up to four trailing 5 us polls
-    /// after an event. A receipt fault is left in `Recovery::receipt_fault` for the hang
-    /// checks.
+    /// after an event until one retires. A receipt fault is left in
+    /// `Recovery::receipt_fault` for the hang checks.
     pub(crate) fn retire(&mut self, evented: bool, done: &mut Completions) -> Result {
         // After an event, a few short trailing polls catch the final receipts.
         let mut tail = if evented { 4 } else { 0 };
+        let mut retired = false;
         let mut ret;
 
         loop {
@@ -269,9 +270,12 @@ impl Firmware {
                 // An armed kill that ended it, or a doomed flight.
                 let outcome = self.retire_outcome();
                 self.retire_oldest(outcome, done);
+                retired = true;
                 ret = self.retired();
             }
-            if ret.is_err() || tail == 0 || self.engine.flights.is_empty() {
+            // Once a flight retired, the re-arm re-checks the rest: spinning on with the
+            // device lock held only delays the publish of the capacity it freed.
+            if ret.is_err() || tail == 0 || retired || self.engine.flights.is_empty() {
                 break;
             }
             tail -= 1;
