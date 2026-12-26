@@ -9,7 +9,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = (ROOT / 'drivers/gpu/drm/apple/dcp-peer-frames-v27.h').read_text()
 H17P = (ROOT / 'drivers/gpu/drm/apple/iomfb_h17p.h').read_text()
-V26 = (ROOT / 'drivers/gpu/drm/apple/dcp-peer-v26_6.inc').read_text()
+V26 = (ROOT / 'drivers/gpu/drm/apple/dcp-peer-v26_6.c').read_text()
 RUNTIME = (ROOT / 'drivers/gpu/drm/apple/dcp-peer-runtime-v27.inc').read_text()
 SHOWN = '''	*shown = s->have_shown[0] && s->shown[0] == done &&
 		 s->have_shown[1] && s->shown[1] == done;

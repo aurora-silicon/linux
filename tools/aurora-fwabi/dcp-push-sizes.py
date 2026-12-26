@@ -17,12 +17,12 @@ renumbers for the engine's table (recorded as "~Annn"): --tag-table
 dcp_methods_27_0 maps those, and only those, to --table's tag of the same
 handle; an entry declared with a character tag is sent as written. On 27.0
 iomfb_v27_tag() sends every tag unchanged, so run 27.0 without --tag-table.
---only GLOB keeps the call sites of matching files, so the peer code
-compiled into dcp.c can be checked alone:
+--only GLOB keeps the call sites of matching files. The peer code has objects
+of its own:
 
-    dcp-push-sizes.py BUILD --source dcp.c --only dcp-peer-v26_6.inc \
+    dcp-push-sizes.py BUILD --source dcp-peer-v26_6.c \
         --table-source iomfb_v26_6_desktop.c --interface 26.6.2 --table dcp_methods
-    dcp-push-sizes.py BUILD --source dcp.c --only 'dcp-peer-*v27.inc' \
+    dcp-push-sizes.py BUILD --source dcp-peer-probe-v27.c \
         --table-source iomfb_v27.c --interface 27.2 --table dcp_methods_27_2 \
         --tag-table dcp_methods_27_0
 
@@ -338,7 +338,7 @@ def main():
                     help='the table the literal tags are written in (e.g. dcp_methods_27_0; '
                          'iomfb_v27_tag() maps them to --table); default: --table itself')
     ap.add_argument('--only', metavar='GLOB',
-                    help='compare only the call sites in files matching GLOB (e.g. dcp-peer-v26_6.inc)')
+                    help='compare only the call sites in files matching GLOB (e.g. dcp-peer-runtime-v27.inc)')
     ap.add_argument('--facts', default=str(ROOT / 'tools/aurora-fwabi/facts/dcp/dcp-fw-facts.json'))
     ap.add_argument('--work')
     a = ap.parse_args()
