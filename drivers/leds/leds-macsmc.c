@@ -30,7 +30,7 @@
 #define ACLC_GREEN	3
 #define ACLC_AMBER	4
 
-/* No ACLC value: the last write failed, so what the SMC holds is unknown */
+/* No ACLC value: nothing written yet, or the last write failed */
 #define ACLC_UNKNOWN	(-1)
 
 enum {
@@ -159,9 +159,12 @@ static struct macsmc_led *macsmc_led_register(struct device *dev, struct apple_s
 
 	led->dev = dev;
 	led->smc = smc;
-	/* The firmware has the LED until a write, so probe has nothing to write */
+	/*
+	 * ACLC may still hold a state from before a reset that skipped .shutdown,
+	 * so activating the default trigger hands the LED back.
+	 */
 	led->wanted = ACLC_FIRMWARE;
-	led->written = ACLC_FIRMWARE;
+	led->written = ACLC_UNKNOWN;
 	ret = devm_mutex_init(dev, &led->lock);
 	if (ret)
 		return ERR_PTR(ret);

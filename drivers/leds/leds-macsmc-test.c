@@ -80,6 +80,8 @@ static struct macsmc_led_test *macsmc_led_test_setup(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->led);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, macsmc_led_test_release, ctx), 0);
+	/* The cases count from here, without the write of the probe */
+	ctx->writes = 0;
 	return ctx;
 }
 
@@ -104,17 +106,19 @@ static void macsmc_led_test_no_key(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
 }
 
-/* Loading the driver must not change what the LED shows */
-static void macsmc_led_test_probe_writes_nothing(struct kunit *test)
+/* An earlier kernel may have left a colour behind: probe hands the LED back once */
+static void macsmc_led_test_probe_hands_back(struct kunit *test)
 {
-	struct macsmc_led_test *ctx = macsmc_led_test_setup(test);
-	struct led_classdev *cdev = &ctx->led->mc.led_cdev;
+	struct macsmc_led_test *ctx = macsmc_led_test_ctx(test, true);
 
-	KUNIT_EXPECT_PTR_EQ(test, cdev->trigger, &ctx->led->trigger);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->led);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, macsmc_led_test_release, ctx), 0);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->led->mc.led_cdev.trigger, &ctx->led->trigger);
 	KUNIT_EXPECT_TRUE(test, ctx->led->automatic);
+	EXPECT_ACLC(test, ctx, 1, ACLC_FIRMWARE);
 	macsmc_led_release(ctx->led, true);
 	macsmc_led_release(ctx->led, false);
-	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
+	EXPECT_ACLC(test, ctx, 1, ACLC_FIRMWARE);
 }
 
 static void macsmc_led_test_colors(struct kunit *test)
@@ -206,7 +210,7 @@ static void macsmc_led_test_failed_trigger(struct kunit *test)
 
 static struct kunit_case macsmc_led_test_cases[] = {
 	KUNIT_CASE(macsmc_led_test_no_key),
-	KUNIT_CASE(macsmc_led_test_probe_writes_nothing),
+	KUNIT_CASE(macsmc_led_test_probe_hands_back),
 	KUNIT_CASE(macsmc_led_test_colors),
 	KUNIT_CASE(macsmc_led_test_trigger),
 	KUNIT_CASE(macsmc_led_test_sleep),

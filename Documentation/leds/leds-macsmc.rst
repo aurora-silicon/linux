@@ -13,8 +13,9 @@ The driver registers one multicolor LED, ``macsmc:multicolor:charging``, with
 the colours ``green amber``. There are no brightness steps, and one colour is
 lit at a time: amber when both are asked for.
 
-The ``macsmc-auto`` trigger gives the LED to the firmware. It is the default, so
-loading the driver changes nothing. To light the LED amber, and to give it back::
+The ``macsmc-auto`` trigger gives the LED to the firmware. It is the default:
+loading the driver ends an override that an earlier boot may have left in the
+SMC, and changes nothing else. To light the LED amber, and to give it back::
 
   cd /sys/class/leds/macsmc:multicolor:charging
   echo none > trigger
