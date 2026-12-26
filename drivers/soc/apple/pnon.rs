@@ -323,6 +323,9 @@ pub(crate) struct Exchange {
     /// operation, so while one is left over from an earlier exchange no
     /// other exchange starts: a late answer would be taken as that one's.
     unanswered: u32,
+    /// Whether an abandoned boot-policy digest read is still waiting for a
+    /// late answer whose digest should be recorded rather than discarded.
+    late_digest_wanted: bool,
 }
 
 impl Exchange {
@@ -334,6 +337,7 @@ impl Exchange {
             full: false,
             reply: KVec::new(),
             unanswered: 0,
+            late_digest_wanted: false,
         }
     }
 
@@ -369,7 +373,19 @@ impl Exchange {
         self.outcome = None;
         self.full = full;
         self.reply = KVec::new();
+        self.late_digest_wanted = !full;
         self.generation
+    }
+
+    /// Whether a late answer arriving now belongs to an abandoned boot digest
+    /// read whose digest should be validated and recorded.
+    pub(crate) fn wants_late_digest(&self) -> bool {
+        !self.waiting && self.late_digest_wanted
+    }
+
+    /// Records that a late boot digest answer has been accepted.
+    pub(crate) fn record_late_digest(&mut self) {
+        self.late_digest_wanted = false;
     }
 
     /// Whether the exchange waiting now wants its whole reply.
@@ -397,9 +413,10 @@ impl Exchange {
         core::mem::replace(&mut self.reply, KVec::new())
     }
 
-    /// The exchange a message arriving now can answer, if one is waiting.
+    /// The exchange a message arriving now can answer, if one is waiting and
+    /// has no answer yet.
     pub(crate) fn current(&self) -> Option<u64> {
-        if self.waiting {
+        if self.waiting && self.outcome.is_none() {
             Some(self.generation)
         } else {
             None
@@ -413,6 +430,7 @@ impl Exchange {
             return false;
         }
         self.outcome = Some(outcome);
+        self.late_digest_wanted = false;
         true
     }
 
@@ -522,15 +540,6 @@ impl SepData {
         }
     }
 
-    /// Queues the digest read, once after the bring-up. Runs on a freezable
-    /// queue, so a suspend waits for an exchange in flight.
-    pub(crate) fn queue_pnon_digest(this: Arc<SepData>) {
-        if this.shutting_down.load(Relaxed) || this.pnon_done.load(Relaxed) {
-            return;
-        }
-        let _ = workqueue::system_freezable().enqueue::<Arc<SepData>, PNON_WORK_ID>(this);
-    }
-
     pub(crate) fn run_pnon_digest(&self) {
         if self.shutting_down.load(Relaxed) {
             return;
@@ -603,7 +612,8 @@ impl SepData {
     /// or given up, so none is sent while the key store works on a request, or
     /// the other way round. Overlapping requests are a suspect in
     /// https://github.com/aurora-silicon/linux/issues/7193, where neither
-    /// service answered.
+    /// service answered. The control messages that register the buffers go
+    /// out earlier and don't take the lock.
     ///
     /// A request that makes the enclave rewrite its policy record (see
     /// [`rewrites_policy_record`]) waits [`PNON_REWRITE_TIMEOUT_MS`] and, for
@@ -680,10 +690,40 @@ impl SepData {
             let late = rx.arrived();
             let Some(generation) = rx.current() else {
                 // The late answer to a request given up on, or to one of two
-                // digest reads: nothing waits for it. Once none is left, the
-                // endpoint may take requests again.
+                // digest reads: nothing waits for it. If it belongs to an
+                // abandoned boot digest read, validate and record the digest
+                // instead of discarding it. Once none is left, the endpoint
+                // may take requests again.
+                let capture_digest = late && rx.wants_late_digest();
                 drop(rx);
-                if late {
+                if capture_digest {
+                    let outcome = self.pnon_read_digest_reply(status, len);
+                    if let Outcome::Digest(digest) = outcome {
+                        let record = {
+                            let mut rx = self.pnon_rx.lock();
+                            let wanted = rx.wants_late_digest();
+                            if wanted {
+                                rx.record_late_digest();
+                            }
+                            wanted
+                        };
+                        if record {
+                            diag::pnon(diag::Pnon::Read, Some(&digest));
+                            dev_info_ratelimited!(
+                                self.dev,
+                                "pnon: late digest answer arrived; recorded\n"
+                            );
+                        }
+                    } else {
+                        dev_dbg!(
+                            self.dev,
+                            "pnon: a late answer arrived (status {}, {} bytes)\n",
+                            status,
+                            len
+                        );
+                    }
+                    self.ool_repoison(&self.ool_pnon, 0, OOL_SIZE_PNON);
+                } else if late {
                     self.ool_repoison(&self.ool_pnon, 0, OOL_SIZE_PNON);
                     dev_dbg!(
                         self.dev,
@@ -702,7 +742,18 @@ impl SepData {
             self.on_pnon_full(generation, status, len);
             return;
         }
-        let outcome = if status != 0 {
+        let outcome = self.pnon_read_digest_reply(status, len);
+        if outcome == Outcome::Malformed {
+            self.pnon_malformed(&msg);
+        }
+        self.ool_repoison(&self.ool_pnon, 0, DIGEST_REPLY_LEN);
+        if self.pnon_rx.lock().answer(generation, outcome) {
+            self.pnon_wq.notify_all();
+        }
+    }
+
+    fn pnon_read_digest_reply(&self, status: u8, len: u32) -> Outcome {
+        if status != 0 {
             check_reply(status, len, &[])
         } else if !(HEADER_LEN..=DIGEST_REPLY_LEN).contains(&(len as usize))
             || !self.ool_await_written(&self.ool_pnon, 0, len as usize)
@@ -713,13 +764,6 @@ impl SepData {
                 Ok(bytes) => check_reply(status, len, &bytes),
                 Err(_) => Outcome::Malformed,
             }
-        };
-        if outcome == Outcome::Malformed {
-            self.pnon_malformed(&msg);
-        }
-        self.ool_repoison(&self.ool_pnon, 0, DIGEST_REPLY_LEN);
-        if self.pnon_rx.lock().answer(generation, outcome) {
-            self.pnon_wq.notify_all();
         }
     }
 
@@ -1096,11 +1140,42 @@ mod tests {
         x.sending();
         x.sending();
         assert!(x.arrived());
+        assert_eq!(x.current(), Some(generation));
         assert!(x.answer(generation, DIGEST));
         assert!(x.arrived());
+        assert_eq!(x.current(), None);
         assert!(!x.answer(generation, DIGEST));
         assert_eq!(x.take(), Some(DIGEST));
         assert!(!x.stray_pending());
+    }
+
+    #[test]
+    fn a_late_digest_answer_after_timeout_is_captured_once() {
+        let mut sep = FakeEnclave::new([None, None]);
+        assert_eq!(sep.read(), Ok((None, 2)));
+        assert!(sep.rx.stray_pending());
+        assert!(sep.rx.wants_late_digest());
+
+        // First late answer arrives: accepted and recorded; second unanswered
+        // request still keeps stray_pending() true.
+        assert!(sep.rx.arrived());
+        assert!(sep.rx.wants_late_digest());
+        sep.rx.record_late_digest();
+        assert!(!sep.rx.wants_late_digest());
+        assert!(sep.rx.stray_pending());
+
+        // Second late answer arrives: drains stray_pending(), not recorded again.
+        assert!(sep.rx.arrived());
+        assert!(!sep.rx.wants_late_digest());
+        assert!(!sep.rx.stray_pending());
+
+        // A full (/dev/sep-pnon) timed-out exchange never captures a late digest.
+        let mut x = Exchange::new();
+        let _ = x.begin(true);
+        x.sending();
+        x.end();
+        assert!(x.stray_pending());
+        assert!(!x.wants_late_digest());
     }
 
     #[test]
