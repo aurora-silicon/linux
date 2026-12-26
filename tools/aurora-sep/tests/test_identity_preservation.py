@@ -129,14 +129,14 @@ KEYBAG = r'''
 const MAGIC:[u8;16]=*b"APPLE-SEP-KBAG01";
 const VERSION:u32=2;const STATE_REFUSED:u32=2;const UUID_LEN:usize=16;
 const OFF_VERSION:usize=16;const OFF_STATE:usize=20;const OFF_LEN:usize=24;
-const OFF_CRC:usize=28;const OFF_UUID:usize=32;const OFF_SECRET_LEN:usize=48;
+const OFF_CRC:usize=28;const OFF_KEY_STORE:usize=30;const OFF_UUID:usize=32;const OFF_SECRET_LEN:usize=48;
 const HEADER:usize=52;const MAX_WRAPPED:usize=65536;
 #[derive(Clone,Copy)] enum Slot{Identity}
 impl Slot{fn path(self)->&'static CStr{c"unused"}}
 enum UuidProvenance{Generated,Readback}
 impl UuidProvenance{fn from_state(n:u32)->Option<Self>{match n{1=>Some(Self::Generated),3=>Some(Self::Readback),_=>None}}}
 struct NoStoredKeyBag{slot:Slot}
-struct StoredKeyBag{wrapped:KVec<u8>,uuid:[u8;16],secret:Secret,provenance:UuidProvenance}
+struct StoredKeyBag{wrapped:KVec<u8>,uuid:[u8;16],secret:Secret,provenance:UuidProvenance,key_store_variant:Option<u32>}
 enum State{Present(StoredKeyBag),Absent(NoStoredKeyBag)}
 thread_local!{static IMAGE:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};}
 mod shim{
@@ -151,6 +151,7 @@ mod shim{
 }
 @@CRC@@
 CHECKSUM
+DECODE
 METHOD
 fn refused()->Vec<u8>{
  let mut v=vec![0;HEADER];v[..16].copy_from_slice(&MAGIC);
@@ -175,8 +176,17 @@ fn main(){
  committed[OFF_UUID..OFF_UUID+16].copy_from_slice(&uuid);
  let crc=crc16_ccitt_false(&checksum_input(3,&wrapped,&uuid,&secret).unwrap());
  committed[OFF_CRC..OFF_CRC+2].copy_from_slice(&crc.to_le_bytes());
- committed.extend(wrapped);committed.extend(secret);IMAGE.with(|v|*v.borrow_mut()=committed);
- assert!(matches!(read(Slot::Identity),Ok(State::Present(_))),"valid committed bag refused");
+ committed.extend(wrapped);committed.extend(secret);IMAGE.with(|v|*v.borrow_mut()=committed.clone());
+ assert!(matches!(read(Slot::Identity),Ok(State::Present(ref b)) if b.key_store_variant.is_none()),"valid committed bag refused");
+ // The key-store field is outside the CRC: recorded, it loads and names its store.
+ for (field,expect) in [([2u8,!2u8],Some(2)),([5,!5],Some(5))] {
+  let mut v=committed.clone();v[OFF_KEY_STORE..OFF_KEY_STORE+2].copy_from_slice(&field);IMAGE.with(|i|*i.borrow_mut()=v);
+  assert!(matches!(read(Slot::Identity),Ok(State::Present(ref b)) if b.key_store_variant==expect),"recorded key store not read");
+ }
+ for field in [[5u8,0u8],[0,0xff],[5,!4]] {
+  let mut v=committed.clone();v[OFF_KEY_STORE..OFF_KEY_STORE+2].copy_from_slice(&field);IMAGE.with(|i|*i.borrow_mut()=v);
+  assert!(read(Slot::Identity).is_err(),"damaged key-store field admitted");
+ }
  println!("keybag cases passed");
 }
 '''
@@ -307,6 +317,299 @@ fn main(){
 '''
 
 
+KEYBAG_WRITE = r'''
+CONSTS
+const MAX_WRAPPED:usize=65536;
+const EPERM:i32=1;
+macro_rules! static_assert {($($x:tt)*)=>{};}
+#[derive(Clone,Copy,PartialEq,Eq)] enum Slot{Identity}
+impl Slot{fn path(self)->&'static CStr{c"unused"}}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+OUTCOME
+#[derive(Clone,Copy,PartialEq,Eq,Debug)] enum UuidProvenance{AsGenerated,ReadBackFromBag}
+PROVENANCE
+struct NoStoredKeyBag{slot:Slot}
+struct StoredKeyBag{wrapped:KVec<u8>,uuid:[u8;16],secret:Secret,provenance:UuidProvenance,key_store_variant:Option<u32>}
+STORED
+enum State{Present(StoredKeyBag),Absent(NoStoredKeyBag)}
+struct SnapshotIdentity;
+impl SnapshotIdentity{fn accepts(&self,_:&[u8;16],_:UuidProvenance,_:&[u8;16])->bool{true}}
+thread_local!{static IMAGE:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};static OPEN_ERR:Cell<i32>=const{Cell::new(0)};}
+mod shim{
+ use super::*;pub struct StoreFile;
+ impl StoreFile{
+  pub fn open_readonly(_: &CStr)->Result<Self>{if IMAGE.with(|v|v.borrow().is_empty()){Err(ENOENT)}else{Ok(Self)}}
+  pub fn open_trunc(_: &CStr)->Result<Self>{IMAGE.with(|v|v.borrow_mut().clear());Ok(Self)}
+  pub fn open_writable_existing(_: &CStr)->Result<Self>{match OPEN_ERR.with(|e|e.get()){0=>Self::open_readonly(c""),e=>Err(e)}}
+  pub fn size(&self)->Result<u64>{Ok(IMAGE.with(|v|v.borrow().len() as u64))}
+  pub fn read_exact(&self,at:u64,out:&mut[u8])->Result<()>{
+   IMAGE.with(|v|{let v=v.borrow();let Some(s)=v.get(at as usize..at as usize+out.len())else{return Err(EIO)};out.copy_from_slice(s);Ok(())})
+  }
+  pub fn write_all(&self,at:u64,buf:&[u8])->Result<()>{
+   IMAGE.with(|v|{let mut v=v.borrow_mut();let end=at as usize+buf.len();if v.len()<end{v.resize(end,0);}v[at as usize..end].copy_from_slice(buf);Ok(())})
+  }
+  pub fn sync(&self)->Result<()>{Ok(())}
+ }
+}
+@@CRC@@
+FUNCTIONS
+fn image()->Vec<u8>{IMAGE.with(|v|v.borrow().clone())}
+fn set(v:&[u8]){IMAGE.with(|i|*i.borrow_mut()=v.to_vec());}
+fn committed(variant:Option<u32>)->Vec<u8>{
+ let wrapped=[1u8,2,3];let secret=[4u8,5];let uuid=[6u8;16];
+ let mut v=header(STATE_COMMITTED_BAG_UUID,&wrapped,&uuid,&secret,variant).unwrap().to_vec();
+ v.extend(wrapped);v.extend(secret);v
+}
+fn loaded()->StoredKeyBag{match read(Slot::Identity){Ok(State::Present(b))=>b,_=>panic!("seeded bag did not read")}}
+fn main(){
+ // An earlier driver's record gains the field in place, and only the field.
+ let before=committed(None);set(&before);
+ let bag=loaded();assert!(bag.key_store_variant.is_none());
+ assert_eq!(record_key_store(Slot::Identity,&bag,2),Ok(RecordOutcome::Recorded));
+ let after=image();assert_eq!(after.len(),before.len(),"record length changed");
+ for (i,(a,b)) in before.iter().zip(after.iter()).enumerate(){
+  if !(OFF_KEY_STORE..OFF_KEY_STORE+2).contains(&i){assert_eq!(a,b,"byte {} outside the field changed",i);}
+ }
+ assert_eq!(loaded().key_store_variant,Some(2),"recorded store not read back");
+ // A recorded store is never overwritten.
+ set(&committed(Some(5)));let bag=loaded();
+ assert_eq!(record_key_store(Slot::Identity,&bag,2),Ok(RecordOutcome::AlreadyRecorded));
+ assert_eq!(image(),committed(Some(5)),"a recorded store was rewritten");
+ // A record that changed since the load is left alone.
+ set(&committed(None));let mut bag=loaded();bag.wrapped.0[0]^=1;
+ assert_eq!(record_key_store(Slot::Identity,&bag,2),Ok(RecordOutcome::Changed));
+ assert_eq!(image(),committed(None),"a changed record was written");
+ set(&committed(None));let mut bag=loaded();bag.uuid[0]^=1;
+ assert_eq!(record_key_store(Slot::Identity,&bag,2),Ok(RecordOutcome::Changed));
+ assert_eq!(image(),committed(None),"a record of another bag was written");
+ // No record: nothing to write.
+ set(&committed(None));let bag=loaded();set(&[]);
+ assert_eq!(record_key_store(Slot::Identity,&bag,2),Ok(RecordOutcome::Absent));
+ assert!(image().is_empty(),"a missing record was created");
+ // A refused writable open is an error, never an outcome.
+ set(&committed(None));let bag=loaded();OPEN_ERR.with(|e|e.set(EPERM));
+ assert_eq!(record_key_store(Slot::Identity,&bag,2),Err(EPERM),"a refused open read as an outcome");
+ OPEN_ERR.with(|e|e.set(0));
+ assert_eq!(image(),committed(None),"a refused open still wrote");
+ // replace_wrapped keeps the field, for every value.
+ for variant in [None,Some(2),Some(5)]{
+  set(&committed(variant));
+  replace_wrapped(Slot::Identity,&[9,9,9,9],&[6;16],&SnapshotIdentity).unwrap();
+  let bag=loaded();
+  assert_eq!(bag.key_store_variant,variant,"replace_wrapped lost the key store");
+  assert_eq!(&bag.wrapped[..],&[9,9,9,9]);
+ }
+ println!("key-store writer cases passed");
+}
+'''
+
+RECOVER = r'''
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+mod profile{
+ pub struct KeybagCreate{pub variant:u32}
+ pub struct PlatformProfile{pub name:&'static str,pub keybag_create:KeybagCreate}
+ SPEAKS
+}
+mod keybag{
+ pub const UUID_LEN:usize=16;
+ pub struct StoredKeyBag(pub Option<u32>);
+ impl StoredKeyBag{pub fn key_store_variant(&self)->Option<u32>{self.0}}
+}
+mod sks{pub type KeyBagHandle=u32;}
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+FAILURE
+static P13:profile::PlatformProfile=profile::PlatformProfile{name:"13.5",keybag_create:profile::KeybagCreate{variant:2}};
+struct SepData{profile:&'static profile::PlatformProfile,dev:(),keystore_only:AtomicBool,load_ok:bool,loads:Cell<u32>,records:Cell<u32>}
+impl SepData{
+ fn sks_load_identity_keybag(&self,_:&keybag::StoredKeyBag)->core::result::Result<(u32,[u8;16]),RecoverFailure>{
+  self.loads.set(self.loads.get()+1);if self.load_ok{Ok((1,[0;16]))}else{Err(RecoverFailure::Refused)}
+ }
+ fn record_identity_key_store(&self,_:&keybag::StoredKeyBag){self.records.set(self.records.get()+1);}
+ METHOD
+}
+fn run(stored:Option<u32>,keystore_only:bool,load_ok:bool)->(core::result::Result<(u32,[u8;16]),RecoverFailure>,u32,u32){
+ let s=SepData{profile:&P13,dev:(),keystore_only:AtomicBool::new(keystore_only),load_ok,loads:Cell::new(0),records:Cell::new(0)};
+ let r=s.sks_recover_detailed(&keybag::StoredKeyBag(stored));(r,s.loads.get(),s.records.get())
+}
+fn main(){
+ // The guard: another store's bag is never sent to the enclave.
+ let (r,loads,records)=run(Some(5),false,true);
+ assert!(matches!(r,Err(RecoverFailure::OtherKeyStore{..})),"another store's bag not refused");assert_eq!((loads,records),(0,0),"wrong store spoken to");
+ // Its own store, recorded: loaded, not recorded again.
+ let (r,loads,records)=run(Some(2),false,true);assert!(r.is_ok());assert_eq!((loads,records),(1,0));
+ // Unrecorded: loaded, then recorded.
+ let (r,loads,records)=run(None,false,true);assert!(r.is_ok());assert_eq!((loads,records),(1,1),"unrecorded bag not recorded");
+ // Not in the key-store-only initrd, and not after a failed load.
+ assert_eq!(run(None,true,true).2,0,"recorded in the initrd");
+ let (r,_,records)=run(None,false,false);assert!(r.is_err());assert_eq!(records,0,"recorded a bag that did not load");
+ println!("recover cases passed");
+}
+'''
+
+COMMIT = r'''
+mod profile{
+ pub struct KeybagCreate{pub variant:u32}
+ pub struct PlatformProfile{pub keybag_create:KeybagCreate}
+}
+mod identity_create{use super::profile::PlatformProfile; RECORDED}
+thread_local!{static WROTE:Cell<(u8,u32)>=const{Cell::new((0,0))};}
+mod keybag{
+ use super::*;
+ pub const UUID_LEN:usize=16;
+ #[derive(Clone,Copy)] pub enum Slot{Identity}
+ pub fn write_bag_uuid(_:Slot,_:&[u8],_:&[u8;16],_:&[u8],k:u32)->Result<()>{WROTE.with(|w|w.set((b'b',k)));Ok(())}
+ pub fn write_generated_uuid(_:Slot,_:&[u8],_:&[u8;16],_:&[u8],k:u32)->Result<()>{WROTE.with(|w|w.set((b'g',k)));Ok(())}
+}
+METHOD
+fn main(){
+ for variant in [2,5]{
+  let p=profile::PlatformProfile{keybag_create:profile::KeybagCreate{variant}};
+  commit_identity_keybag(&p,keybag::Slot::Identity,&[1],&[2;16],None,&[3]).unwrap();
+  assert_eq!(WROTE.with(|w|w.get()),(b'g',variant),"kept bag not committed under the profile's store");
+  commit_identity_keybag(&p,keybag::Slot::Identity,&[1],&[2;16],Some([4;16]),&[3]).unwrap();
+  assert_eq!(WROTE.with(|w|w.get()),(b'b',variant),"host-stored bag not committed under the profile's store");
+ }
+ println!("commit cases passed");
+}
+'''
+
+
+LOAD = r'''
+mod profile{
+ #[derive(Clone,Copy,PartialEq)] pub enum KeyStore{Sepos13{cpx_encryption_mode:u32},Variant5}
+ pub struct PlatformProfile{pub key_store:KeyStore}
+}
+mod keybag{
+ pub const UUID_LEN:usize=16;
+ #[derive(Clone,Copy,PartialEq,Eq,Debug)] pub enum UuidProvenance{AsGenerated,ReadBackFromBag}
+ pub struct StoredKeyBag{pub uuid:[u8;16],pub wrapped:Vec<u8>,pub provenance:UuidProvenance}
+ impl StoredKeyBag{
+  pub fn uuid(&self)->&[u8;16]{&self.uuid}
+  pub fn wrapped(&self)->&[u8]{&self.wrapped}
+  pub fn uuid_provenance(&self)->UuidProvenance{self.provenance}
+ }
+}
+mod sks{
+ use super::*;
+ #[derive(Clone,Copy,PartialEq,Eq,Debug)] pub struct KeyBagHandle(pub i32);
+ impl KeyBagHandle{pub fn from_load_reply(h:i32)->Self{Self(h)}}
+ pub const SKS_LOAD_NAME:&CStr=c"LOAD_KEYBAG";
+}
+const SKS_LOAD_REPLY_LEN:usize=8;
+const ENOSPC:i32=28; const ENOMEM:i32=12;
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+FAILURE
+struct Reply{status:i8,response_size:u16}
+struct Out{reply:Reply,response:Vec<u8>,body:Option<Vec<u8>>}
+struct Req{name:&'static CStr,msg:u64,img:Vec<u8>}
+#[derive(Clone)] struct Script{build_ok:bool,build_errno:i32,answer:Option<(i8,Option<Vec<u8>>)>,uuid:Option<[u8;16]>}
+struct SepData{profile:profile::PlatformProfile,dev:(),script:Script,uuid_reads:Cell<u32>,unloads:Cell<u32>}
+impl SepData{
+ fn sks_req_load_keybag(&self,_:&[u8])->Result<Req>{if self.script.build_ok{Ok(Req{name:c"LOAD_KEYBAG",msg:0,img:Vec::new()})}else{Err(self.script.build_errno)}}
+ fn sks_exchange(&self,_:&CStr,_:u64,_:&Vec<u8>)->Option<Out>{
+  self.script.answer.clone().map(|(status,body)|Out{reply:Reply{status,response_size:0},response:Vec::new(),body})
+ }
+ fn sks_report_response<'a>(&self,_:&CStr,out:&'a Out)->Option<&'a [u8]>{out.body.as_deref()}
+ fn sks_read_uuid(&self,_:sks::KeyBagHandle)->Option<[u8;16]>{self.uuid_reads.set(self.uuid_reads.get()+1);self.script.uuid}
+ fn sks_req_unload_keybag(&self,_:sks::KeyBagHandle){self.unloads.set(self.unloads.get()+1);}
+ fn sks_send(&self,_:())->Option<()>{None}
+ METHOD
+}
+fn body(status:i32,handle:i32)->Vec<u8>{let mut v=Vec::from(status.to_le_bytes());v.extend(handle.to_le_bytes());v}
+fn run(ks:profile::KeyStore,prov:keybag::UuidProvenance,script:Script)->(core::result::Result<(sks::KeyBagHandle,[u8;16]),RecoverFailure>,u32,u32){
+ let s=SepData{profile:profile::PlatformProfile{key_store:ks},dev:(),script,uuid_reads:Cell::new(0),unloads:Cell::new(0)};
+ let stored=keybag::StoredKeyBag{uuid:[7;16],wrapped:vec![1,2,3],provenance:prov};
+ let r=s.sks_load_identity_keybag(&stored);(r,s.uuid_reads.get(),s.unloads.get())
+}
+fn main(){
+ use keybag::UuidProvenance::{AsGenerated,ReadBackFromBag};
+ let v5=profile::KeyStore::Variant5;let s13=profile::KeyStore::Sepos13{cpx_encryption_mode:2};
+ let ok=Script{build_ok:true,build_errno:ENOSPC,answer:Some((0,Some(body(0,4)))),uuid:Some([7;16])};
+ let err=|sc:Script|run(v5,ReadBackFromBag,sc).0.err();
+ // A record too large or malformed to send is a bad record; an
+ // allocation failure while building says nothing about the bag.
+ assert_eq!(err(Script{build_ok:false,build_errno:ENOSPC,..ok.clone()}),Some(RecoverFailure::BadRecord),"oversized record");
+ assert_eq!(err(Script{build_ok:false,build_errno:EINVAL,..ok.clone()}),Some(RecoverFailure::BadRecord),"malformed record");
+ assert_eq!(err(Script{build_ok:false,build_errno:ENOMEM,..ok.clone()}),Some(RecoverFailure::Inconclusive),"out of memory read as a bad record");
+ // Nothing usable back: inconclusive.
+ assert_eq!(err(Script{answer:None,..ok.clone()}),Some(RecoverFailure::Inconclusive),"no reply");
+ assert_eq!(err(Script{answer:Some((0,None)),..ok.clone()}),Some(RecoverFailure::Inconclusive),"status 0 without a body");
+ assert_eq!(err(Script{answer:Some((0,Some(vec![0;12]))),..ok.clone()}),Some(RecoverFailure::Inconclusive),"wrong body length");
+ // A refusal status stands with or without a body.
+ assert_eq!(err(Script{answer:Some((-1,None)),..ok.clone()}),Some(RecoverFailure::Refused),"refusal without a body read as silence");
+ assert_eq!(err(Script{answer:Some((-1,Some(body(0,4)))),..ok.clone()}),Some(RecoverFailure::Refused),"refusal with a body");
+ assert_eq!(err(Script{answer:Some((0,Some(body(-2,4)))),..ok.clone()}),Some(RecoverFailure::Refused),"inner refusal");
+ assert_eq!(err(Script{answer:Some((0,Some(body(0,-1)))),..ok.clone()}),Some(RecoverFailure::Refused),"negative handle");
+ // A 13.5 identity loads by its generated UUID, which is not read back.
+ let (r,reads,unloads)=run(s13,AsGenerated,Script{uuid:None,..ok.clone()});
+ assert_eq!(r.map(|(h,u)|(h.0,u)),Ok((4,[7;16])));assert_eq!((reads,unloads),(0,0));
+ // Read back: an unreadable UUID knows nothing, a different one is a refusal; both unload.
+ let (r,reads,unloads)=run(v5,ReadBackFromBag,Script{uuid:None,..ok.clone()});
+ assert_eq!(r.err(),Some(RecoverFailure::Inconclusive),"unreadable UUID");assert_eq!((reads,unloads),(1,1),"unreadable UUID not unloaded");
+ let (r,_,unloads)=run(v5,ReadBackFromBag,Script{uuid:Some([8;16]),..ok.clone()});
+ assert_eq!(r.err(),Some(RecoverFailure::Refused),"different bag");assert_eq!(unloads,1,"different bag not unloaded");
+ let (r,_,unloads)=run(v5,ReadBackFromBag,ok.clone());assert!(r.is_ok());assert_eq!(unloads,0);
+ println!("load cases passed");
+}
+'''
+
+ENDPOINT = r'''
+use std::sync::atomic::{AtomicBool,AtomicU32,Ordering::{Relaxed,Release}};
+mod profile{
+ #[derive(Clone,Copy,PartialEq)] pub enum KeyStore{Sepos13{cpx_encryption_mode:u32},Variant5}
+ pub struct PlatformProfile{pub key_store:KeyStore}
+}
+mod image{OPSTATUS}
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+FAILURE
+struct Reply{status:i8}
+struct Out{reply:Reply,response:Vec<u8>,body:Option<Vec<u8>>}
+struct SepData{profile:profile::PlatformProfile,dev:(),answers:RefCell<Vec<Option<(i8,Option<Vec<u8>>)>>>,sent:Cell<u32>,
+ sks_initialized:AtomicBool,sks_header_version:AtomicU32}
+impl SepData{
+ fn sks_req_get_capabilities(&self)->u8{0}
+ fn sks_req_set_env(&self,_:u32)->u8{1}
+ fn sks_send(&self,_:u8)->Option<Out>{
+  self.sent.set(self.sent.get()+1);
+  let next=self.answers.borrow_mut().remove(0);
+  next.map(|(status,body)|Out{reply:Reply{status},response:Vec::new(),body})
+ }
+ fn sks_report_response<'a>(&self,_:&CStr,out:&'a Out)->Option<&'a [u8]>{out.body.as_deref()}
+ METHOD
+}
+fn cap(word:u64)->Vec<u8>{let mut v=vec![0u8;4];v.extend(word.to_le_bytes());v}
+fn run(ks:profile::KeyStore,answers:Vec<Option<(i8,Option<Vec<u8>>)>>)->(core::result::Result<(),EndpointInitFailure>,u32,bool,u32){
+ let s=SepData{profile:profile::PlatformProfile{key_store:ks},dev:(),answers:RefCell::new(answers),sent:Cell::new(0),
+  sks_initialized:AtomicBool::new(false),sks_header_version:AtomicU32::new(1)};
+ let r=s.sks_init_endpoint();(r,s.sent.get(),s.sks_initialized.load(Relaxed),s.sks_header_version.load(Relaxed))
+}
+fn main(){
+ use EndpointInitFailure::{Inconclusive,Refused};
+ let s13=profile::KeyStore::Sepos13{cpx_encryption_mode:2};
+ // The variant-5 store has no init.
+ assert_eq!(run(profile::KeyStore::Variant5,vec![]),(Ok(()),0,true,1));
+ let err=|answers|run(s13,answers).0.err();
+ let good_cap=Some((0i8,Some(cap(2))));
+ // GET_CAPABILITIES.
+ assert_eq!(err(vec![None]),Some(Inconclusive),"no reply");
+ assert_eq!(err(vec![Some((-1,None))]),Some(Refused),"refusal without a body read as silence");
+ assert_eq!(err(vec![Some((-1,Some(cap(2))))]),Some(Refused),"refusal with a body");
+ assert_eq!(err(vec![Some((0,None))]),Some(Inconclusive),"status 0 without a body");
+ assert_eq!(err(vec![Some((0,Some(vec![0;8])))]),Some(Inconclusive),"short capability body");
+ assert_eq!(err(vec![Some((0,Some(cap(0))))]),Some(Refused),"capability word 0");
+ // SET_ENV.
+ assert_eq!(err(vec![good_cap.clone(),None]),Some(Inconclusive),"SET_ENV no reply");
+ assert_eq!(err(vec![good_cap.clone(),Some((1,None))]),Some(Refused),"SET_ENV refusal without a body");
+ assert_eq!(err(vec![good_cap.clone(),Some((0,None))]),Some(Inconclusive),"SET_ENV status 0 without a body");
+ assert_eq!(err(vec![good_cap.clone(),Some((0,Some(vec![0;8])))]),Some(Inconclusive),"SET_ENV wrong length");
+ assert_eq!(err(vec![good_cap.clone(),Some((0,Some(5i32.to_le_bytes().to_vec())))]),Some(Refused),"SET_ENV operation refusal");
+ assert_eq!(run(s13,vec![good_cap.clone(),Some((0,Some(vec![0;4])))]),(Ok(()),2,true,2),"accepted init");
+ assert!(!run(s13,vec![Some((0,Some(cap(0))))]).2,"initialised after a refusal");
+ println!("endpoint cases passed");
+}
+'''
+
+
 @unittest.skipUnless(shutil.which('rustc'), 'rustc required')
 class Preservation(unittest.TestCase):
     def run_rust(self, text, should_pass=True):
@@ -345,7 +648,8 @@ class Preservation(unittest.TestCase):
         method=body(text,'pub(crate) fn read(slot:')
         crc=body((ROOT/'store.rs').read_text(),'pub(crate) const fn crc16_ccitt_false(')
         checksum=body(text,'fn checksum_input(')
-        make=lambda m:KEYBAG.replace('METHOD',m).replace('CHECKSUM',checksum).replace('@@CRC@@',crc)
+        decode=body(text,'fn decode_key_store(')
+        make=lambda m:KEYBAG.replace('METHOD',m).replace('CHECKSUM',checksum).replace('DECODE',decode).replace('@@CRC@@',crc)
         self.run_rust(make(method))
         start=method.index('    if state == STATE_REFUSED {')
         stop=start+len(body(method[start:],'    if state == STATE_REFUSED {'))
@@ -382,6 +686,164 @@ class Preservation(unittest.TestCase):
         for name,old in (('RESTORE',restore),('IS_ABSENT',absent)):
             self.assertNotEqual(old,parts[name])
             self.run_rust(make(**{name:old}),should_pass=False)
+
+    def test_key_store_field_writers(self):
+        text=(ROOT/'keybag.rs').read_text()
+        consts='\n'.join(re.findall(r'^(?:pub\(crate\) )?const (?:MAGIC|VERSION|STATE_\w+|OFF_\w+|HEADER|UUID_LEN)\b.*;$',text,flags=re.M))
+        crc=body((ROOT/'store.rs').read_text(),'pub(crate) const fn crc16_ccitt_false(')
+        names=['fn checksum_input(','fn decode_key_store(','fn encode_key_store(','fn header(',
+               'pub(crate) fn read(slot:','fn write_with_header(','fn replaced_header(',
+               'pub(crate) fn replace_wrapped(','pub(crate) fn record_key_store(']
+        parts={n:body(text,n) for n in names}
+        def make(**over):
+            fns='\n'.join(over.get(n,parts[n]) for n in names).replace('crate::','')
+            return (KEYBAG_WRITE.replace('CONSTS',consts)
+                    .replace('PROVENANCE',body(text,'impl UuidProvenance {'))
+                    .replace('STORED',body(text,'impl StoredKeyBag {'))
+                    .replace('OUTCOME',body(text,'pub(crate) enum RecordOutcome {').replace('pub(crate) ',''))
+                    .replace('FUNCTIONS',fns).replace('@@CRC@@',crc))
+        self.run_rust(make())
+        rec=parts['pub(crate) fn record_key_store(']
+        rep=parts['fn replaced_header(']
+        mutations={
+            'pub(crate) fn record_key_store(':[
+                re.sub(r'    if current\.key_store_variant\.is_some\(\) \{\n        return Ok\(RecordOutcome::AlreadyRecorded\);\n    \}\n','',rec),
+                rec.replace('current.wrapped[..] != loaded.wrapped[..]','false',1),
+                rec.replace('OFF_KEY_STORE as u64','OFF_CRC as u64',1),
+                rec.replace('current.uuid != loaded.uuid || ','',1)],
+            'fn replaced_header(':[rep.replace('stored.key_store_variant(),','None,',1)],
+        }
+        for name,olds in mutations.items():
+            for old in olds:
+                self.assertNotEqual(old,parts[name])
+                self.run_rust(make(**{name:old}),should_pass=False)
+
+    def test_recover_guards_the_key_store_and_records_it(self):
+        sks=(ROOT/'sks.rs').read_text()
+        speaks=body((ROOT/'profile.rs').read_text(),'pub(crate) fn speaks_key_store(').replace('pub(crate)','pub')
+        failure=body(sks,'pub(crate) enum RecoverFailure {')
+        method=body(sks,'    pub(crate) fn sks_recover_detailed(')
+        make=lambda m:RECOVER.replace('SPEAKS',speaks).replace('FAILURE',failure).replace('METHOD',m.replace('crate::',''))
+        self.run_rust(make(method))
+        # Recording moved ahead of the load: a bag that did not load is recorded.
+        m=re.search(r'(        let loaded = self\.sks_load_identity_keybag\(stored\)\?;\n)((?:        //[^\n]*\n)*)'
+                    r'(        if stored\.key_store_variant\(\)\.is_none\(\)[^\n]*\{\n.*?\n        \}\n)',method,flags=re.S)
+        self.assertIsNotNone(m,'record step not found after the load')
+        early=method[:m.start()]+m.group(3)+m.group(1)+method[m.end():]
+        for old in (method.replace('if !profile::speaks_key_store(','if profile::speaks_key_store(',1),
+                    method.replace('stored.key_store_variant().is_none() && ','',1),
+                    method.replace(' && !self.keystore_only.load(Relaxed)','',1),
+                    early):
+            self.assertNotEqual(old,method)
+            self.run_rust(make(old),should_pass=False)
+
+    def test_a_new_bag_records_the_profiles_key_store(self):
+        sks=(ROOT/'sks.rs').read_text()
+        recorded=body((ROOT/'identity_create.rs').read_text(),'pub(crate) fn recorded_key_store(').replace('pub(crate)','pub')
+        method=body(sks,'fn commit_identity_keybag(')
+        make=lambda m:COMMIT.replace('RECORDED',recorded).replace('METHOD',m.replace('crate::',''))
+        self.run_rust(make(method))
+        old=method.replace('crate::identity_create::recorded_key_store(profile)','5',1)
+        self.assertNotEqual(old,method)
+        self.run_rust(make(old),should_pass=False)
+        # Provisioning commits through it, never through a writer of its own.
+        provision=body(sks,'    pub(crate) fn sks_provision_identity_keybag(')
+        self.assertIn('commit_identity_keybag(self.profile',provision)
+        self.assertNotIn('keybag::write_',provision)
+
+    def check_wiring(self,bringup,wrapper):
+        # Endpoint-init advice comes from the probe's context, and only a
+        # failed keybag reaches diag.
+        at=bringup.index('if let Err(failure) = self.sks_init_endpoint()')
+        init=bringup[at:]
+        self.assertIn('endpoint_init_advice(&self.recover_context(), failure)',init)
+        self.assertRegex(init,r'if advice\.keybag_failed\(\) \{\s*diag::keybag\(diag::Keybag::Failed\);')
+        # The ref-key wrapper: None on failure, advice from the real failure
+        # and stored bag, diag only for a failed keybag.
+        self.assertRegex(wrapper,r'\.ok\(\)\s*\}\s*$')
+        self.assertIn('self.recover_advice(failure, stored)',wrapper)
+        self.assertRegex(wrapper,r'if advice\.keybag_failed\(\) \{\s*crate::diag::keybag\(crate::diag::Keybag::Failed\);')
+        self.assertNotIn('Keybag::Present',wrapper)
+
+    def test_bringup_and_wrapper_wiring(self):
+        bringup=body((ROOT/'sbio.rs').read_text(),'    pub(crate) fn run_keystore_bringup(')
+        wrapper=body((ROOT/'sks.rs').read_text(),'    pub(crate) fn sks_recover(')
+        self.check_wiring(bringup,wrapper)
+        gate='if advice.keybag_failed() {'
+        self.assertEqual(wrapper.count(gate),1)
+        mutants=[
+            (bringup.replace(gate,'if true {',1),wrapper),
+            (bringup,wrapper.replace(gate,'if true {',1)),
+            (bringup.replace('endpoint_init_advice(&self.recover_context(), failure)',
+                             'endpoint_init_advice(&RecoverContext { probed_keystore_only: self.key_store_from_record, ..self.recover_context() }, failure)',1),wrapper),
+            (bringup,wrapper.replace('self.recover_advice(failure, stored)','self.recover_advice(RecoverFailure::Refused, stored)',1)),
+            (bringup,wrapper[:wrapper.rindex('.ok()')]+'.unwrap_or_default()\n    }'),
+        ]
+        for b,w in mutants:
+            self.assertTrue(b!=bringup or w!=wrapper)
+            with self.assertRaises(AssertionError):
+                self.check_wiring(b,w)
+
+    def check_activation_diag(self,activate):
+        # A bag Touch ID did not load never stays "present": failed advice
+        # reports failed, any other reports unloaded, and only a load that
+        # worked reports present.
+        at=activate.index('self.sks_recover_detailed(&stored).map_err(')
+        failure=activate[at:activate.index('})?;',at)]
+        self.assertRegex(failure,r'diag::keybag\(if advice\.keybag_failed\(\) \{\s*diag::Keybag::Failed\s*\} else \{\s*diag::Keybag::Unloaded\s*\}\);')
+        self.assertNotIn('Keybag::Present',failure)
+        self.assertIn('diag::keybag(diag::Keybag::Present);',activate[activate.index('})?;',at):])
+
+    def test_activation_reports_an_unloaded_keybag(self):
+        activate=body((ROOT/'sbio.rs').read_text(),'    fn activate_touchid(')
+        self.check_activation_diag(activate)
+        for old,new in (('diag::Keybag::Unloaded','diag::Keybag::Present'),
+                        ('diag::Keybag::Unloaded','diag::Keybag::Failed'),
+                        ('if advice.keybag_failed() {\n                diag::Keybag::Failed','if true {\n                diag::Keybag::Failed')):
+            self.assertIn(old,activate)
+            with self.assertRaises(AssertionError):
+                self.check_activation_diag(activate.replace(old,new,1))
+
+    def test_load_classifies_refusal_and_silence(self):
+        sks=(ROOT/'sks.rs').read_text()
+        failure=body(sks,'pub(crate) enum RecoverFailure {')
+        method=body(sks,'    fn sks_load_identity_keybag(')
+        make=lambda m:LOAD.replace('FAILURE',failure).replace('METHOD',m.replace('crate::',''))
+        self.run_rust(make(method))
+        status=re.search(r'        // A refusal status stands with or without a reply image\.\n        if out\.reply\.status != 0 \{.*?\n        \}\n',method,flags=re.S)
+        self.assertIsNotNone(status)
+        late=method.replace(status.group(0),'',1)
+        anchor='        if body.len() != SKS_LOAD_REPLY_LEN {'
+        late=late.replace(anchor,status.group(0)+anchor,1)
+        mismatch='            let _ = self.sks_send(self.sks_req_unload_keybag(handle));\n            Err(RecoverFailure::Refused)'
+        for old in (late,
+                    method.replace(mismatch,'            let _ = self.sks_send(self.sks_req_unload_keybag(handle));\n            Err(RecoverFailure::Inconclusive)',1),
+                    method.replace(mismatch,'            Err(RecoverFailure::Refused)',1),
+                    method.replace('                return Err(RecoverFailure::Inconclusive);\n            }\n        };\n        if body.len()','                return Err(RecoverFailure::Refused);\n            }\n        };\n        if body.len()',1),
+                    method.replace('return Err(RecoverFailure::BadRecord);','return Err(RecoverFailure::Inconclusive);',1),
+                    method.replace('nothing was sent\\n",\n                    e\n                );\n                return Err(RecoverFailure::Inconclusive);','nothing was sent\\n",\n                    e\n                );\n                return Err(RecoverFailure::BadRecord);',1)):
+            self.assertNotEqual(old,method)
+            self.run_rust(make(old),should_pass=False)
+
+    def test_endpoint_init_classifies_refusal_and_silence(self):
+        sks=(ROOT/'sks.rs').read_text()
+        failure=body(sks,'pub(crate) enum EndpointInitFailure {')
+        opstatus=body((ROOT/'image.rs').read_text(),'pub(crate) fn operation_status(').replace('pub(crate)','pub')
+        method=body(sks,'    pub(crate) fn sks_init_endpoint(')
+        make=lambda m:ENDPOINT.replace('FAILURE',failure).replace('OPSTATUS',opstatus).replace('METHOD',m)
+        self.run_rust(make(method))
+        cap_status=re.search(r'        if out\.reply\.status != 0 \{\n            dev_err_ratelimited!\(\n                self\.dev,\n                "sks: GET_CAPABILITIES refused.*?\n        \}\n',method,flags=re.S)
+        self.assertIsNotNone(cap_status)
+        env_status=re.search(r'        if out\.reply\.status != 0 \{\n            dev_err_ratelimited!\(\n                self\.dev,\n                "sks: SET_ENV \(cpx-encryption-mode \{\}\) refused: status.*?\n        \}\n',method,flags=re.S)
+        self.assertIsNotNone(env_status)
+        none_arm=re.search(r'"sks: SET_ENV reply carried no usable body.*?return Err\(EndpointInitFailure::Inconclusive\);',method,flags=re.S)
+        self.assertIsNotNone(none_arm)
+        for old in (method.replace(cap_status.group(0),'',1),
+                    method.replace(env_status.group(0),'',1),
+                    method.replace(none_arm.group(0),none_arm.group(0).replace('Inconclusive','Refused'),1),
+                    method.replace('            Some(0) => {\n                dev_err_ratelimited!(self.dev, "sks: GET_CAPABILITIES answered capability word 0\\n");\n                return Err(EndpointInitFailure::Refused);','            Some(0) => {\n                return Err(EndpointInitFailure::Inconclusive);',1)):
+            self.assertNotEqual(old,method)
+            self.run_rust(make(old),should_pass=False)
 
 if __name__=='__main__':
     unittest.main()

@@ -29,7 +29,7 @@
 #include "shim.h"
 
 /* The contract version; see Documentation/ABI/testing/sysfs-driver-apple-sep. */
-#define SEP_DIAG_ABI			3
+#define SEP_DIAG_ABI			4
 
 #define SEP_DIAG_ATTACH_PENDING		0
 #define SEP_DIAG_ATTACH_ATTACHED	1
@@ -334,6 +334,9 @@ static ssize_t keybag_show(struct device *dev, struct device_attribute *attr,
 		break;
 	case SEP_DIAG_KEYBAG_FAILED:
 		state = "failed";
+		break;
+	case SEP_DIAG_KEYBAG_UNLOADED:
+		state = "unloaded";
 		break;
 	default:
 		state = "unknown";

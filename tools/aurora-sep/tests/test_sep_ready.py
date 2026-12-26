@@ -241,6 +241,13 @@ class SepReadyTest(unittest.TestCase):
         self.assertIn("activation failed", log)
         self.assertIn("keybag did not load", log)
 
+    def test_unloaded_keybag_is_not_ready_but_not_broken(self):
+        self.state(touchid="failed", keybag="unloaded", keystore="open",
+                   sensor_attach="unknown")
+        rc, log = self.run_ready()
+        self.assertEqual(rc, 1)
+        self.assertIn("did not load this boot (not broken", log)
+
     def test_not_provisioned_is_not_a_failure(self):
         self.state(touchid="failed", keybag="missing", keystore="open",
                    sensor_attach="unknown")

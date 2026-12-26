@@ -367,6 +367,19 @@ struct SepData {
 
     profile: &'static profile::PlatformProfile,
 
+    /// The stored identity keybag's recorded key store chose `profile`, which
+    /// is not the one detection picked: that store's refusals are then the
+    /// bag's, and are reported as a failed keybag (see
+    /// crate::sbio::recover_failure_advice).
+    key_store_from_record: bool,
+
+    /// What probe saw of the identity keybag record when it fixed `profile`.
+    keybag_at_probe: profile::RecordAtProbe,
+
+    /// Probe ran in the key-store-only initrd, which reads the initrd's own
+    /// copy of the record (`keystore_only` itself is cleared at attach).
+    probed_keystore_only: bool,
+
     handoff: Option<handoff::SepHandoff>,
 
     // Serialises completion, including concurrent sysfs writers and retries.
@@ -911,11 +924,57 @@ unsafe impl Send for SepData {}
 // SAFETY: see above.
 unsafe impl Sync for SepData {}
 
+/// What probe sees of the stored identity keybag record
+/// ([`keybag::record_at_probe`]), logged when absent or unreadable: the
+/// profile is fixed from it (see [`profile::for_record_at_probe`]) because
+/// endpoint init already speaks the key store. A record the probe does not see (none yet, a store not mounted
+/// yet, an initrd without a copy, or a read error) leaves the detected
+/// profile; a recorded bag that profile cannot speak is then refused at load
+/// (`sks_recover_detailed`), and the load logs why (crate::sbio::recover_failure_advice).
+fn keybag_record_at_probe(dev: &device::Device<device::Core<'_>>) -> profile::RecordAtProbe {
+    let read = keybag::read(keybag::Slot::Identity);
+    match &read {
+        Ok(keybag::State::Absent(_)) => dev_info_ratelimited!(
+            dev,
+            "no identity keybag record at probe (none yet, or {} is not mounted yet, or the initrd carries no copy)\n",
+            keybag::KEYBAG_PATH
+        ),
+        Err(e) => dev_warn_ratelimited!(
+            dev,
+            "the identity keybag record is not readable at probe ({:?}); the detected profile stands\n",
+            e
+        ),
+        Ok(keybag::State::Present(_)) => {}
+    }
+    keybag::record_at_probe(&read)
+}
+
 impl SepData {
     fn new(pdev: &platform::Device<device::Core<'_>>) -> Result<Arc<SepData>> {
-        let profile = profile::detect()?;
         let dev: &device::Device<device::Core<'_>> = pdev.as_ref();
-        dev_info_ratelimited!(dev, "SEP platform profile: {}\n", profile.name);
+        let detected = profile::detect()?;
+        let keybag_at_probe = keybag_record_at_probe(dev);
+        let (profile, key_store_from_record) =
+            profile::for_record_at_probe(detected, keybag_at_probe);
+        if let profile::RecordAtProbe::Recorded(variant) = keybag_at_probe {
+            if profile::for_key_store_variant(detected, variant).is_none() {
+                dev_warn_ratelimited!(
+                    dev,
+                    "the identity keybag was made by key-store variant {}, which {} has no profile for; it will not be loaded\n",
+                    variant,
+                    detected.name
+                );
+            }
+        }
+        if key_store_from_record {
+            dev_info_ratelimited!(
+                dev,
+                "SEP platform profile: {} (the key store the identity keybag was made by)\n",
+                profile.name
+            );
+        } else {
+            dev_info_ratelimited!(dev, "SEP platform profile: {}\n", profile.name);
+        }
 
         let mut endpoints = EndpointTable::new();
         let handoff = handoff::SepHandoff::load(dev, &mut endpoints).inspect_err(|e| {
@@ -1079,6 +1138,9 @@ impl SepData {
             try_pin_init!(SepData {
                 dev: ARef::<device::Device>::from(dev),
                 profile,
+                key_store_from_record,
+                keybag_at_probe,
+                probed_keystore_only: keystore_only,
                 attach_phase <- new_mutex!(attach::Phase::new(keystore_only)),
                 keystore_only: Atomic::new(keystore_only),
                 keystore_user_bags,

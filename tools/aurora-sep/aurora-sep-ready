@@ -103,6 +103,7 @@ failed() {
     esac
     case "$(attr keybag)" in
     failed) not_ready "$1; the identity keybag did not load" ;;
+    unloaded) not_ready "$1; the identity keybag did not load this boot (not broken: see the kernel log)" ;;
     esac
     not_ready "$1"
 }

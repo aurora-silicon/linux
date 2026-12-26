@@ -285,6 +285,14 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(rc, 0, report)
         self.assertEqual((v["keybag"], v["touchid"]), ("WARN", "WARN"))
 
+    def test_unloaded_keybag_warns_and_touch_id_fails(self):
+        self.set("keybag", "unloaded")
+        self.set("touchid", "failed")
+        rc, report, v = self.run_status()
+        self.assertEqual((v["keybag"], v["touchid"]), ("WARN", "FAIL"), report)
+        detail = next(row["detail"] for row in report["checks"] if row["check"] == "keybag")
+        self.assertIn("nothing says it is broken", detail)
+
     def test_blocked_matching_fails(self):
         self.set("matching", "blocked")
         rc, _, v = self.run_status()

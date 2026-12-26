@@ -137,6 +137,56 @@ impl SksProbe {
     }
 }
 
+/// Why the stored identity keybag did not load.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RecoverFailure {
+    /// Its record names `recorded`, a key store this boot does not speak:
+    /// nothing was sent.
+    OtherKeyStore { recorded: u32 },
+    /// The enclave answered and did not load it: a refusal status, or a
+    /// different bag.
+    Refused,
+    /// Nothing usable came back (no reply, or a malformed one), or the
+    /// request could not be built for a reason outside the record (such as
+    /// memory): nothing is known about the bag.
+    Inconclusive,
+    /// The stored record is too large or malformed to turn into a request
+    /// (ENOSPC or EINVAL from the builder): a defect of the record, not a
+    /// missing answer. Failed, unless it is the key-store-only initrd's copy.
+    BadRecord,
+}
+
+/// Why key-store endpoint init failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EndpointInitFailure {
+    /// The enclave answered and did not accept: a non-zero mailbox status, a
+    /// capability word of 0, or a SET_ENV body whose operation status is not
+    /// 0.
+    Refused,
+    /// No reply, a reply without a usable body, or a request that could not
+    /// be built: nothing is known.
+    Inconclusive,
+}
+
+/// Commits a new identity keybag, recording `profile`'s key store with it:
+/// never the form of the create that answered, which this does not take (see
+/// [`crate::identity_create::recorded_key_store`]). A bag the enclave keeps
+/// has no read-back UUID and is named by the one it was created with.
+fn commit_identity_keybag(
+    profile: &profile::PlatformProfile,
+    slot: keybag::Slot,
+    wrapped: &[u8],
+    generated_uuid: &[u8; keybag::UUID_LEN],
+    bag_uuid: Option<[u8; keybag::UUID_LEN]>,
+    secret: &[u8],
+) -> Result<()> {
+    let key_store = crate::identity_create::recorded_key_store(profile);
+    match bag_uuid {
+        Some(bag_uuid) => keybag::write_bag_uuid(slot, wrapped, &bag_uuid, secret, key_store),
+        None => keybag::write_generated_uuid(slot, wrapped, generated_uuid, secret, key_store),
+    }
+}
+
 impl SepData {
     pub(crate) fn on_sks(&self, msg: Message) {
         let action = {
@@ -335,8 +385,15 @@ impl SepData {
 
         let mut response = Secret::empty();
         if reply.response_size > 0 {
-            if let Ok(bytes) = self.sks_read_buffer(false, reply.response_size as usize) {
-                response = Secret(bytes);
+            match self.sks_read_buffer(false, reply.response_size as usize) {
+                Ok(bytes) => response = Secret(bytes),
+                Err(e) => dev_warn_ratelimited!(
+                    self.dev,
+                    "sks: {} reply of {} bytes could not be read: {:?}\n",
+                    label,
+                    reply.response_size,
+                    e
+                ),
             }
         }
 
@@ -348,7 +405,7 @@ impl SepData {
 
     pub(crate) fn sks_report_response<'a>(
         &self,
-        _label: &CStr,
+        label: &CStr,
         out: &'a SksOutcome,
     ) -> Option<&'a [u8]> {
         if out.response.is_empty() {
@@ -357,7 +414,14 @@ impl SepData {
 
         let parsed = match image::parse_response(&out.response) {
             Ok(p) => p,
-            Err(_) => {
+            Err(e) => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sks: {} reply image of {} bytes did not parse: {:?}\n",
+                    label,
+                    out.response.len(),
+                    e
+                );
                 return None;
             }
         };
@@ -425,36 +489,49 @@ impl SepData {
 
     /// Endpoint init on the 13.5 key store, before any other request: `0x4d`,
     /// whose capability word sets the IPC header version to `min(word, 2)`,
-    /// then `set_env`. Returns false if the key store must stay closed this
-    /// boot.
+    /// then `set_env`. Returns the failure if the key store must stay closed
+    /// this boot.
     /// The variant-5 key store sends nothing here.
-    pub(crate) fn sks_init_endpoint(&self) -> bool {
+    pub(crate) fn sks_init_endpoint(&self) -> core::result::Result<(), EndpointInitFailure> {
         let profile::KeyStore::Sepos13 {
             cpx_encryption_mode,
         } = self.profile.key_store
         else {
             self.sks_initialized.store(true, Release);
-            return true;
+            return Ok(());
         };
 
         let Some(out) = self.sks_send(self.sks_req_get_capabilities()) else {
             dev_err_ratelimited!(self.dev, "sks: GET_CAPABILITIES got no reply\n");
-            return false;
+            return Err(EndpointInitFailure::Inconclusive);
         };
+        if out.reply.status != 0 {
+            dev_err_ratelimited!(
+                self.dev,
+                "sks: GET_CAPABILITIES refused: status {}\n",
+                out.reply.status
+            );
+            return Err(EndpointInitFailure::Refused);
+        }
         // Reply: struct version 0, u64 capability word, blob.
         let word = self
             .sks_report_response(c"GET_CAPABILITIES", &out)
-            .filter(|body| out.reply.status == 0 && body.len() >= 12)
+            .filter(|body| body.len() >= 12)
             .map(|body| u64::from_le_bytes(body[4..12].try_into().unwrap()));
         match word {
-            // Version 0 leaves out the header fields the payload hash covers.
-            Some(0) | None => {
+            None => {
                 dev_err_ratelimited!(
                     self.dev,
-                    "sks: GET_CAPABILITIES status {}, no usable capability word\n",
-                    out.reply.status
+                    "sks: GET_CAPABILITIES reply carried no usable capability word ({} bytes)\n",
+                    out.response.len()
                 );
-                return false;
+                return Err(EndpointInitFailure::Inconclusive);
+            }
+            // A capability word of 0 means header version 0, which leaves out the
+            // header fields the payload hash covers: a refusal.
+            Some(0) => {
+                dev_err_ratelimited!(self.dev, "sks: GET_CAPABILITIES answered capability word 0\n");
+                return Err(EndpointInitFailure::Refused);
             }
             Some(word) => {
                 let version = if word < 2 { 1 } else { 2 };
@@ -470,23 +547,44 @@ impl SepData {
 
         let Some(out) = self.sks_send(self.sks_req_set_env(cpx_encryption_mode)) else {
             dev_err_ratelimited!(self.dev, "sks: SET_ENV got no reply\n");
-            return false;
+            return Err(EndpointInitFailure::Inconclusive);
         };
-        // The reply is the struct-version word 0 alone (0x…4c44-4c5c).
-        let accepted = self
-            .sks_report_response(c"SET_ENV", &out)
-            .is_some_and(|body| body.len() == 4 && image::operation_status(body) == Some(0));
-        if out.reply.status != 0 || !accepted {
+        if out.reply.status != 0 {
             dev_err_ratelimited!(
                 self.dev,
                 "sks: SET_ENV (cpx-encryption-mode {}) refused: status {}\n",
                 cpx_encryption_mode,
                 out.reply.status
             );
-            return false;
+            return Err(EndpointInitFailure::Refused);
+        }
+        // The reply is the struct-version word 0 alone (0x…4c44-4c5c).
+        let operation = self
+            .sks_report_response(c"SET_ENV", &out)
+            .filter(|body| body.len() == 4)
+            .and_then(image::operation_status);
+        match operation {
+            Some(0) => {}
+            Some(status) => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sks: SET_ENV (cpx-encryption-mode {}) refused: operation status {}\n",
+                    cpx_encryption_mode,
+                    status
+                );
+                return Err(EndpointInitFailure::Refused);
+            }
+            None => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sks: SET_ENV reply carried no usable body ({} bytes)\n",
+                    out.response.len()
+                );
+                return Err(EndpointInitFailure::Inconclusive);
+            }
         }
         self.sks_initialized.store(true, Release);
-        true
+        Ok(())
     }
 
     /// The designate struct version, which the reply echoes. On 13.5,
@@ -882,10 +980,8 @@ impl SepData {
             );
             return false;
         };
-        let committed = match bag_uuid {
-            Some(bag_uuid) => keybag::write_bag_uuid(slot, &wrapped, &bag_uuid, &secret),
-            None => keybag::write_generated_uuid(slot, &wrapped, &uuid, &secret),
-        };
+        let committed =
+            commit_identity_keybag(self.profile, slot, &wrapped, &uuid, bag_uuid, &secret);
         if let Err(e) = committed {
             dev_err_ratelimited!(self.dev, "sks: cannot commit identity keybag: {:?}\n", e);
             return false;
@@ -1081,10 +1177,107 @@ impl SepData {
         Some(Healthy(()))
     }
 
+    /// Loads the stored identity keybag; `None` if it did not load, after
+    /// logging that it did not load for `label` and any advice (see
+    /// [`Self::sks_recover_detailed`] for why), and reporting a failed keybag
+    /// as Touch ID activation does. For the trusted-key and ref-key callers;
+    /// Touch ID activation calls [`Self::sks_recover_detailed`].
     pub(crate) fn sks_recover(
         &self,
         stored: &keybag::StoredKeyBag,
+        label: &CStr,
     ) -> Option<(crate::sks::KeyBagHandle, [u8; keybag::UUID_LEN])> {
+        self.sks_recover_detailed(stored)
+            .inspect_err(|&failure| {
+                dev_err_ratelimited!(self.dev, "identity keybag did not load for {}\n", label);
+                let advice = self.recover_advice(failure, stored);
+                self.log_recover_failure_advice(advice);
+                if advice.keybag_failed() {
+                    crate::diag::keybag(crate::diag::Keybag::Failed);
+                }
+            })
+            .ok()
+    }
+
+    /// Loads the stored identity keybag, or says why it did not load. A bag
+    /// recorded before the key store was kept gets this profile's store
+    /// recorded once it has loaded with it (not in the key-store-only initrd).
+    pub(crate) fn sks_recover_detailed(
+        &self,
+        stored: &keybag::StoredKeyBag,
+    ) -> core::result::Result<(crate::sks::KeyBagHandle, [u8; keybag::UUID_LEN]), RecoverFailure>
+    {
+        // A bag recorded with another key store than this boot's: the profile
+        // was fixed at probe from a record it did not see, or saw only in an
+        // older copy, or that changed since (or this SoC has no profile for that store). Speaking the
+        // wrong store to it is not attempted; the advice tells the cases apart
+        // (see crate::sbio::recover_failure_advice).
+        if let Some(recorded) = stored.key_store_variant() {
+            if !profile::speaks_key_store(self.profile, Some(recorded)) {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sks: the identity keybag was made by key-store variant {}, but this boot speaks variant {} ({}); not loading it\n",
+                    recorded,
+                    self.profile.keybag_create.variant,
+                    self.profile.name
+                );
+                return Err(RecoverFailure::OtherKeyStore { recorded });
+            }
+        }
+        let loaded = self.sks_load_identity_keybag(stored)?;
+        // Not in the key-store-only initrd: it reads the initrd's copy, which
+        // the root's replaces after attach; the root's is recorded by the
+        // first load after that.
+        if stored.key_store_variant().is_none() && !self.keystore_only.load(Relaxed) {
+            self.record_identity_key_store(stored);
+        }
+        Ok(loaded)
+    }
+
+    /// Records this profile's key store with `stored`, an identity keybag
+    /// from before the field that has just loaded with it, so a firmware
+    /// update that moves new bags to the other store leaves it where it is.
+    fn record_identity_key_store(&self, stored: &keybag::StoredKeyBag) {
+        let variant = crate::identity_create::recorded_key_store(self.profile);
+        match keybag::record_key_store(keybag::Slot::Identity, stored, variant) {
+            Ok(keybag::RecordOutcome::Recorded) => dev_info_ratelimited!(
+                self.dev,
+                "sks: recorded key-store variant {} with the identity keybag\n",
+                variant
+            ),
+            // An earlier load this boot recorded it; this copy predates that.
+            Ok(keybag::RecordOutcome::AlreadyRecorded) => dev_dbg!(
+                self.dev,
+                "sks: the identity keybag's key store is already recorded\n"
+            ),
+            // The record was replaced or removed since this copy was read. A
+            // replacement commit records its own store; a record that still
+            // lacks the field gets it on its next load.
+            Ok(keybag::RecordOutcome::Changed | keybag::RecordOutcome::Absent) => dev_dbg!(
+                self.dev,
+                "sks: the identity keybag record changed since it was read; a record that still lacks the field gets it on its next load\n"
+            ),
+            // An intent record: a commit is replacing this bag, and records
+            // its own store.
+            Err(e) if e == EEXIST => dev_dbg!(
+                self.dev,
+                "sks: a commit is replacing the identity keybag; it records its own key store\n"
+            ),
+            // A real failure to read or write the record (an immutable file,
+            // a refused open, an I/O error).
+            Err(e) => dev_warn_ratelimited!(
+                self.dev,
+                "sks: could not record the identity keybag's key store ({:?}); it loads as before, but a firmware update may move it to the other store\n",
+                e
+            ),
+        }
+    }
+
+    fn sks_load_identity_keybag(
+        &self,
+        stored: &keybag::StoredKeyBag,
+    ) -> core::result::Result<(crate::sks::KeyBagHandle, [u8; keybag::UUID_LEN]), RecoverFailure>
+    {
         // Opening a 13.5 identity addresses an enclave-resident identity bag by
         // its generated UUID. Older J313 records instead store the bag's
         // read-back UUID and a wrapped bag, which must be loaded as a blob.
@@ -1097,16 +1290,29 @@ impl SepData {
         };
         let request = match self.sks_req_load_keybag(key) {
             Ok(request) => request,
+            // Only the record's size or shape can make the request
+            // unbuildable for good; anything else (an allocation failure)
+            // says nothing about the bag.
+            Err(e) if e == ENOSPC || e == EINVAL => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sks: could not build LOAD_KEYBAG request from the stored record: {:?}\n",
+                    e
+                );
+                return Err(RecoverFailure::BadRecord);
+            }
             Err(e) => {
                 dev_err_ratelimited!(
                     self.dev,
-                    "sks: could not build LOAD_KEYBAG request: {:?}\n",
+                    "sks: could not build LOAD_KEYBAG request ({:?}); nothing was sent\n",
                     e
                 );
-                return None;
+                return Err(RecoverFailure::Inconclusive);
             }
         };
-        let out = self.sks_exchange(request.name, request.msg, &request.img)?;
+        let out = self
+            .sks_exchange(request.name, request.msg, &request.img)
+            .ok_or(RecoverFailure::Inconclusive)?;
 
         dev_dbg!(
             self.dev,
@@ -1116,6 +1322,15 @@ impl SepData {
             out.response.len()
         );
 
+        // A refusal status stands with or without a reply image.
+        if out.reply.status != 0 {
+            dev_warn_ratelimited!(
+                self.dev,
+                "sks: LOAD_KEYBAG mailbox status {}; no handle\n",
+                out.reply.status
+            );
+            return Err(RecoverFailure::Refused);
+        }
         let body = match self.sks_report_response(crate::sks::SKS_LOAD_NAME, &out) {
             Some(body) => body,
             None => {
@@ -1123,18 +1338,9 @@ impl SepData {
                     self.dev,
                     "sks: LOAD_KEYBAG reply image was empty or malformed\n"
                 );
-                return None;
+                return Err(RecoverFailure::Inconclusive);
             }
         };
-
-        if out.reply.status != 0 {
-            dev_warn_ratelimited!(
-                self.dev,
-                "sks: LOAD_KEYBAG mailbox status {}; no handle\n",
-                out.reply.status
-            );
-            return None;
-        }
         if body.len() != SKS_LOAD_REPLY_LEN {
             dev_warn_ratelimited!(
                 self.dev,
@@ -1142,7 +1348,7 @@ impl SepData {
                 body.len(),
                 SKS_LOAD_REPLY_LEN
             );
-            return None;
+            return Err(RecoverFailure::Inconclusive);
         }
         let status = i32::from_le_bytes([body[0], body[1], body[2], body[3]]);
         let handle = i32::from_le_bytes([body[4], body[5], body[6], body[7]]);
@@ -1153,22 +1359,22 @@ impl SepData {
                 status,
                 handle
             );
-            return None;
+            return Err(RecoverFailure::Refused);
         }
         let handle = crate::sks::KeyBagHandle::from_load_reply(handle);
 
         if uuid_load {
-            return Some((handle, *stored.uuid()));
+            return Ok((handle, *stored.uuid()));
         }
 
         let Some(uuid) = self.sks_read_uuid(handle) else {
             dev_warn_ratelimited!(self.dev, "sks: loaded keybag has no readable UUID\n");
             let _ = self.sks_send(self.sks_req_unload_keybag(handle));
-            return None;
+            return Err(RecoverFailure::Inconclusive);
         };
 
         if uuid == *stored.uuid() {
-            Some((handle, uuid))
+            Ok((handle, uuid))
         } else {
             dev_err_ratelimited!(
                 self.dev,
@@ -1177,7 +1383,7 @@ impl SepData {
                 Hex(&uuid)
             );
             let _ = self.sks_send(self.sks_req_unload_keybag(handle));
-            None
+            Err(RecoverFailure::Refused)
         }
     }
 

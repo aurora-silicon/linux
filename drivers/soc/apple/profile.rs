@@ -780,6 +780,82 @@ pub(crate) fn detect() -> Result<&'static PlatformProfile> {
     select(&machine_has, &t6020_profile, &crate::dt::has_r3_sensor)
 }
 
+/// Profiles for one SoC that differ only in the key store: the 13.5 one first,
+/// then the variant-5 one. Only T6020 has a pair: [`detect`] picks either from
+/// the firmware version, so a bag made by one can meet the other after an
+/// update. No other SoC has a profile that makes bags with a second store.
+const KEY_STORE_SIBLINGS: [(&PlatformProfile, &PlatformProfile); 1] = [(&T6020_SEPOS13, &T6020)];
+
+/// The profile that speaks the key store a stored identity keybag was made by,
+/// given the key-store variant recorded with it (the first word of that
+/// store's own CREATE_KEYBAG): `detected` itself if that is its own, else its
+/// sibling for the other key store. `None` when the SoC has no profile for
+/// that key store: the bag cannot be loaded on this machine as it is.
+///
+/// The detected profile picks the key store for new bags (on T6020 from the
+/// firmware version). An existing bag keeps the store it was made with: a
+/// firmware update must not move it to the other one.
+pub(crate) fn for_key_store_variant(
+    detected: &'static PlatformProfile,
+    variant: u32,
+) -> Option<&'static PlatformProfile> {
+    if detected.keybag_create.variant == variant {
+        return Some(detected);
+    }
+    // Compared by name: a reference to a `const` item has no unique address.
+    KEY_STORE_SIBLINGS.iter().find_map(|&(sepos13, variant5)| {
+        let other = if detected.name == sepos13.name {
+            variant5
+        } else if detected.name == variant5.name {
+            sepos13
+        } else {
+            return None;
+        };
+        (other.keybag_create.variant == variant).then_some(other)
+    })
+}
+
+/// What probe saw of the stored identity keybag record before fixing the
+/// profile. The record lives on the root filesystem, so a probe that runs
+/// before it is mounted sees no file at all, unless the initrd carries its own
+/// copy (see crate::sbio::RecoverAdvice::StaleInitrdCopy).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RecordAtProbe {
+    /// No record file: no bag yet, the store not mounted, or an initrd without
+    /// a copy.
+    Absent,
+    /// A record file that could not be read, or that was refused.
+    Unreadable,
+    /// A record without the key-store field.
+    Unrecorded,
+    /// A record naming this key store.
+    Recorded(u32),
+}
+
+/// The profile for this boot, given the detected one and what probe saw of
+/// the record, and whether the record chose it over the detected one.
+pub(crate) fn for_record_at_probe(
+    detected: &'static PlatformProfile,
+    seen: RecordAtProbe,
+) -> (&'static PlatformProfile, bool) {
+    let RecordAtProbe::Recorded(variant) = seen else {
+        return (detected, false);
+    };
+    match for_key_store_variant(detected, variant) {
+        Some(chosen) => (chosen, chosen.name != detected.name),
+        None => (detected, false),
+    }
+}
+
+/// Whether `profile` may speak to a bag whose record names `recorded` as the
+/// key store that made it: always for a record without the field (written
+/// before it was kept), else only when it names `profile`'s own store. A bag
+/// made by the #7798 fallback (the 13.5 store creating in the variant-5 form)
+/// records the 13.5 store, so the 13.5 profile still speaks to it.
+pub(crate) fn speaks_key_store(profile: &PlatformProfile, recorded: Option<u32>) -> bool {
+    recorded.is_none_or(|variant| variant == profile.keybag_create.variant)
+}
+
 /// The profile for a machine whose root `compatible` list `has` answers for,
 /// with `t6020` choosing the M2 Pro and Max key-store dialect and `r3_sensor`
 /// reporting whether the device tree describes an R3-generation Mesa sensor.
@@ -899,6 +975,96 @@ mod tests {
                 matches!(selected, Ok(profile) if profile.name == T8142.name),
                 admitted
             );
+        }
+    }
+
+    #[test]
+    fn a_stored_bag_keeps_the_key_store_it_was_made_with() {
+        let name = |p: Option<&'static PlatformProfile>| p.map(|p| p.name);
+        // Its own variant keeps the detected profile.
+        assert_eq!(name(for_key_store_variant(&T8103, 2)), Some(T8103.name));
+        assert_eq!(name(for_key_store_variant(&T6000, 2)), Some(T6000.name));
+        assert_eq!(name(for_key_store_variant(&T6020, 5)), Some(T6020.name));
+        // The other variant moves T6020 to its sibling, both ways.
+        assert_eq!(
+            name(for_key_store_variant(&T6020, 2)),
+            Some(T6020_SEPOS13.name)
+        );
+        assert_eq!(
+            name(for_key_store_variant(&T6020_SEPOS13, 5)),
+            Some(T6020.name)
+        );
+        // No sibling, or a variant no profile speaks: none. Nothing in the
+        // tree makes a variant-5 bag on T8103 or T6000.
+        assert_eq!(name(for_key_store_variant(&T8103, 5)), None);
+        assert_eq!(name(for_key_store_variant(&T6000, 5)), None);
+        assert_eq!(name(for_key_store_variant(&T6020, 7)), None);
+    }
+
+    #[test]
+    fn probe_follows_only_a_record_it_read() {
+        use RecordAtProbe::*;
+        let pick = |d: &'static PlatformProfile, seen| {
+            let (p, from_record) = for_record_at_probe(d, seen);
+            (p.name, from_record)
+        };
+        for seen in [Absent, Unreadable, Unrecorded, Recorded(5)] {
+            assert_eq!(pick(&T6020, seen), (T6020.name, false));
+        }
+        assert_eq!(pick(&T6020, Recorded(2)), (T6020_SEPOS13.name, true));
+        assert_eq!(pick(&T6020_SEPOS13, Recorded(5)), (T6020.name, true));
+        assert_eq!(
+            pick(&T6020_SEPOS13, Recorded(2)),
+            (T6020_SEPOS13.name, false)
+        );
+        // A store with no profile keeps the detected one.
+        assert_eq!(pick(&T8103, Recorded(5)), (T8103.name, false));
+        assert_eq!(pick(&T6020, Recorded(7)), (T6020.name, false));
+    }
+
+    #[test]
+    fn a_recorded_key_store_is_spoken_only_by_its_own_profile() {
+        // Unrecorded: every profile speaks it, as before the field.
+        for p in [&T8103, &T6000, &T6020_SEPOS13, &T6020] {
+            assert!(speaks_key_store(p, None));
+        }
+        assert!(speaks_key_store(&T6020_SEPOS13, Some(2)));
+        assert!(speaks_key_store(&T6020, Some(5)));
+        assert!(!speaks_key_store(&T6020_SEPOS13, Some(5)));
+        assert!(!speaks_key_store(&T6020, Some(2)));
+        assert!(!speaks_key_store(&T8103, Some(5)));
+    }
+
+    #[test]
+    fn key_store_siblings_differ_only_in_the_key_store() {
+        for (sepos13, variant5) in KEY_STORE_SIBLINGS {
+            assert!(matches!(sepos13.key_store, KeyStore::Sepos13 { .. }));
+            assert!(variant5.key_store == KeyStore::Variant5);
+            assert!(sepos13.keybag_create.variant != variant5.keybag_create.variant);
+            assert!(sepos13.bootstrap == variant5.bootstrap);
+            assert!(sepos13.identity == variant5.identity);
+            assert!(sepos13.shmem_capacity == variant5.shmem_capacity);
+            assert!(sepos13.sensor.controller_base == variant5.sensor.controller_base);
+            assert!(sepos13.xart_guard == variant5.xart_guard);
+        }
+    }
+
+    #[test]
+    fn every_key_store_fits_the_record_and_names_are_unique() {
+        // Every profile: add a new one here too.
+        let all: [&PlatformProfile; 16] = [
+            &T8103, &T6000, &T6020, &T6020_SEPOS13, &T8140, &T8112, &T8122, &T6030,
+            &T6031, &T6040, &T6041, &T6050, &T8132, &T8132_R3, &T8142, &T8152,
+        ];
+        for (i, p) in all.iter().enumerate() {
+            // The record keeps the key store in one byte, and 0 means "not
+            // recorded": anything else would fail only after the enclave
+            // created the bag.
+            assert!((1..=255).contains(&p.keybag_create.variant));
+            // Siblings are found by name.
+            for q in &all[i + 1..] {
+                assert!(p.name != q.name);
+            }
         }
     }
 
