@@ -5470,13 +5470,21 @@ struct SksmTimeout {
 
 const SKSM_WATCHDOG_KILL: u64 = 1 << 63;
 
-const SKSM_POLL_MS: u32 = 2000;
+pub(crate) const SKSM_POLL_MS: u32 = 2000;
 const SKSM_DEFAULT_ALLOWANCE_MS: u32 = SKSM_POLL_MS;
 const SKSM_ALLOWANCE_MAX_MS: u32 = 30_000;
 const SKSM_SHARED_RENEWALS: u8 = 14;
 const SKSM_EXECUTION_RENEWALS: u8 = 4;
 const SKSM_LIVENESS_NS: u64 = 5_000_000_000;
 const SKSM_MAX_RENEWALS: u8 = 8;
+
+/// The longest the watchdog lets a command run that is not behind an older one of another VM: its
+/// allowance or the renewals of a shared GPU, whichever is longer, and those of a long command.
+pub(crate) const SKSM_COMMAND_LIMIT_MS: u32 = {
+    let shared = SKSM_POLL_MS * (1 + SKSM_SHARED_RENEWALS as u32);
+    let own = if shared > SKSM_ALLOWANCE_MAX_MS { shared } else { SKSM_ALLOWANCE_MAX_MS };
+    own + SKSM_POLL_MS * SKSM_EXECUTION_RENEWALS as u32
+};
 
 pub(crate) const fn sksm_allowance_ms(requested_ms: u32) -> u32 {
     let ms = if requested_ms < SKSM_ALLOWANCE_MAX_MS {
@@ -12834,6 +12842,22 @@ impl Firmware {
             dev_warn!(dev,
                 "G17P queue {} (asid {}) closed for its open client at reset {}: its VM failed as its own; {}\n",
                 qid, asid, reset, tail,
+            );
+        }
+    }
+
+    /// Whether firmware may leave every ring unread for now: it sleeps or is being recovered.
+    pub(crate) fn rings_paused(&self) -> bool {
+        self.sleep_paused.load(Ordering::Acquire) || self.is_classic_recovering()
+    }
+
+    pub(crate) fn log_items_unread(
+        &self, qid: u32, asid: u32, prod: (u32, u32), done: (u32, u32), waited_ms: u32,
+    ) {
+        if let Some(dev) = self.dev() {
+            dev_warn!(dev,
+                "firmware stopped reading the items of QID {} (asid {}): read {:?} of {:?}, none in {} ms with nothing in flight; the client sees a lost device\n",
+                qid, asid, done, prod, waited_ms,
             );
         }
     }

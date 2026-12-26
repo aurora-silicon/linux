@@ -6244,6 +6244,49 @@ mod tests {
             w(c(10, 6, 8), false, B, B) => W::TimedOut, B => 500_000_000);
     }
 
+    // Seen on an M5 Max: all commands of a queue were done, but only 512 of its 640 items read.
+    #[test] fn test_sksm_unread_items_end_the_slot_wait() {
+        use queue::{consume_wait, sksm_item_consumed, ConsumeWait, ItemStall, ItemsRead,
+            ITEM_STALL_LIMIT_MS, SLOT_REUSE_LIMIT_MS as MS, SLOT_REUSE_LIMIT_NS as NS};
+        const OK: u32 = uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_OK;
+        const FAULT: u32 = uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT;
+        const TRIES: u32 = 4 * ITEM_STALL_LIMIT_MS / MS;
+        let mut st = uapi::drm_aurora_vm_status_page::default();
+        let st = &raw mut st;
+        // SAFETY: `st` points to the local page, which outlives the slot's last use.
+        let status = || unsafe { ((&raw const (*st).status).read_volatile(), (*st).error) };
+        let slot = ok!(kernel::sync::Arc::pin_init(fence::StampSlot::new(7, st), GFP_KERNEL));
+        let read = |rgen: u32, epoch: u32, done| Some(ItemsRead {
+            rgen: rgen.into(), sleep_epoch: epoch.into(), done: (done, 0),
+        });
+        // The kick loop: every timeout of the wait asks whether to wait again.
+        let retries = |stall: &mut ItemStall, at: &dyn Fn(u32) -> Option<ItemsRead>| {
+            (0..TRIES).find(|&i| stall.timed_out(&slot, at(i), MS) != ETIMEDOUT)
+        };
+        eqs!(consume_wait(sksm_item_consumed(640, 512, 514), false, NS, NS)
+            => ConsumeWait::TimedOut);
+
+        // The watchdog has a command in flight. Firmware that reads, restarts, resumes or is
+        // paused is not stuck.
+        let mut stall = ItemStall::default();
+        let _busy = ok!(slot.push(true));
+        eqs!(slot.in_flight() => 1, retries(&mut stall, &|_| read(1, 1, 512)) => None);
+        slot.abort_all(ECANCELED);
+        eqs!(slot.in_flight() => 0);
+        const LAST: u32 = ITEM_STALL_LIMIT_MS / MS;
+        eqs!(retries(&mut stall, &|i| read(1, 1, i / LAST)) => None,
+            retries(&mut stall, &|i| read(i / LAST, 1, 512)) => None,
+            retries(&mut stall, &|i| read(1, i / LAST, 512)) => None,
+            retries(&mut stall, &|i| read(1, 1, 512).filter(|_| i % LAST != 0)) => None,
+            status() => (OK, 0));
+
+        // Nothing in flight and nothing read: the wait ends and the client sees a lost device.
+        let mut stall = ItemStall::default();
+        eqs!(retries(&mut stall, &|_| read(1, 1, 512)) => Some(LAST),
+            status() => (FAULT, ETIMEDOUT.to_errno()));
+        slot.detach_pages();
+    }
+
     #[test] fn test_kept_gate_error_is_not_the_commands() {
         use kernel::dma_fence::RawDmaFence;
         use queue::next_wait;
@@ -11287,7 +11330,8 @@ mod tests {
 
     #[test]
     fn test_sksm_long_job_execution_renewals() {
-        use fw::{sksm_head_watch, sksm_renewal, HeadWatch, Renewal};
+        use fw::{sksm_allowance_ms, sksm_head_watch, sksm_renewal, HeadWatch, Renewal,
+            SKSM_COMMAND_LIMIT_MS, SKSM_POLL_MS};
         let (mut h, mut short) = (HeadWatch::default(), HeadWatch::default());
         for at in [2000, 4000, 6000, 8000] {
             assert_eq!(sksm_renewal(&mut h, at, 2000, true, false, None), Some(Renewal::Execution));
@@ -11296,6 +11340,18 @@ mod tests {
              sksm_renewal(&mut h, 10_000, 2000, true, true, None) => Some(Renewal::Shared),
              sksm_renewal(&mut short, 2000, 2000, false, false, None) => None,
              sksm_head_watch(5, Some(h.account()), 2_000_000_000).execution => 4);
+
+        // A queue may not give up on unread items while such a command can still hold the GPU.
+        let mut longest = 0;
+        for allowance in (0..=32_000).step_by(500).map(sksm_allowance_ms) {
+            let mut h = HeadWatch::default();
+            let end = (1..100).map(|poll| poll * SKSM_POLL_MS).find(|&at| {
+                sksm_renewal(&mut h, at.into(), allowance, true, true, None).is_none()
+            });
+            longest = longest.max(ok!(end));
+        }
+        eqs!(longest => SKSM_COMMAND_LIMIT_MS);
+        checks!(queue::ITEM_STALL_LIMIT_MS >= longest + SKSM_POLL_MS);
     }
 
     #[test]

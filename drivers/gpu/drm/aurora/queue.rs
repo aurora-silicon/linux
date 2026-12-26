@@ -40,7 +40,7 @@ use crate::fw::{
     CL_R_FS_RING_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_FW_STAMP_OFF, CL_R_TA_NOTIFIER_OFF,
     CL_R_TA_QINFO_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_RING_OFF, CL_R_TA_USER_STAMP_OFF,
     CL_R_THRESHOLD_OFF, CL_R_WORK_SLOT_STRIDE, CL_THRESHOLD_OFF, CL_USER_STAMP_OFF, CL_WORK_SLOTS,
-    CL_WORK_SLOT_STRIDE, SKSM_GRAPH_IDLE_SHRINK,
+    CL_WORK_SLOT_STRIDE, SKSM_COMMAND_LIMIT_MS, SKSM_GRAPH_IDLE_SHRINK, SKSM_POLL_MS,
 };
 use crate::gem::{self, AuroraBo};
 use crate::hal400;
@@ -1707,8 +1707,53 @@ pub(crate) const fn consume_wait(
     } else { ConsumeWait::RetryLater }
 }
 
-pub(crate) const SLOT_REUSE_LIMIT_NS: u64 = 500_000_000;
+pub(crate) const SLOT_REUSE_LIMIT_MS: u32 = 500;
+pub(crate) const SLOT_REUSE_LIMIT_NS: u64 = SLOT_REUSE_LIMIT_MS as u64 * 1_000_000;
 pub(crate) const RING_ROOM_LIMIT_NS: u64 = 10_000_000;
+
+/// How long firmware may leave the items of a queue with nothing in flight unread. A command of
+/// another client may hold the GPU for as long as the watchdog lets it. Its polls run late and the
+/// kill takes time, so two polls are added.
+pub(crate) const ITEM_STALL_LIMIT_MS: u32 = SKSM_COMMAND_LIMIT_MS + 2 * SKSM_POLL_MS;
+
+/// How far firmware has read a queue's items, and in which life of the firmware. `sleep_epoch`
+/// counts its restarts after a sleep, not an s2idle that keeps it running.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) struct ItemsRead {
+    pub(crate) rgen: u64,
+    pub(crate) sleep_epoch: u64,
+    pub(crate) done: (u32, u32),
+}
+
+/// The timeouts in a row of a queue's waits for firmware to read its items. The progress watchdog
+/// sees only commands in flight, so once all of them have retired nothing else ends such a wait.
+#[derive(Default)]
+pub(crate) struct ItemStall {
+    at: Option<ItemsRead>,
+    waited_ms: u32,
+}
+
+impl ItemStall {
+    /// Counts a wait of `ms` that ended with firmware at `read`, or `None` if it is paused now.
+    /// Returns `ETIMEDOUT` to wait again. After [`ITEM_STALL_LIMIT_MS`] without a read it marks
+    /// the VM of `slot` faulted and returns `EIO`.
+    pub(crate) fn timed_out(
+        &mut self, slot: &StampSlot, read: Option<ItemsRead>, ms: u32,
+    ) -> Error {
+        let at = read.filter(|_| slot.in_flight() == 0);
+        if at.is_none() || at != self.at {
+            *self = Self { at, waited_ms: 0 };
+            return ETIMEDOUT;
+        }
+        self.waited_ms = self.waited_ms.saturating_add(ms);
+        if self.waited_ms < ITEM_STALL_LIMIT_MS { return ETIMEDOUT; }
+        slot.note_fault_errno_hardirq(
+            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT, ETIMEDOUT.to_errno(),
+        );
+        EIO
+    }
+}
+
 pub(crate) const fn classic_room_rings(is_compute: bool) -> (SubmitRing, Option<SubmitRing>) {
     if is_compute {
         (SubmitRing::Classic(2), None)
@@ -3441,6 +3486,7 @@ pub(crate) struct SksmComputeGraph {
     m5_cfg_published: bool,
     m5_install_end: Option<(u32, u64, u64)>,
     consume_since: Option<u64>,
+    item_stall: ItemStall,
     policy: SksmPolicy,
     owner_pid: u32,
     started: u8,
@@ -4380,6 +4426,7 @@ impl SksmComputeGraph {
             self.wn_since = None;
             self.room_since = None;
             self.consume_since = None;
+            self.item_stall = ItemStall::default();
         }
     }
     pub(crate) fn unbind_pinned_vm(&mut self) {
@@ -4706,7 +4753,8 @@ impl SksmComputeGraph {
                 desc_item_end <- pin_init::init_array_from_fn(|_| None),
                 last_target_stamp: None, submitted: 0, binding_start: 0, wn_since: None,
                 room_since: None, m5_installed: false, m5_cfg_published: false,
-                m5_install_end: None, consume_since: None, policy: *policy,
+                m5_install_end: None, consume_since: None, item_stall: ItemStall::default(),
+                policy: *policy,
                 owner_pid, started: 0, kick_parent: KickParent::none(), kill_cookie: 0,
                 kill_acked: AtomicBool::new(false), kill_ack_rgen: AtomicU64::new(0),
                 quarantine_rgen: 0, quarantined_undrained: false, pinned_vm: None,
@@ -5146,6 +5194,7 @@ pub(crate) struct SksmRenderGraph {
     m5_cfg_published: bool,
     m5_install_end: Option<((u32, u32), u64, u64)>,
     consume_since: Option<u64>,
+    item_stall: ItemStall,
     policy: SksmPolicy,
     owner_pid: u32,
     started: u8,
@@ -5680,6 +5729,7 @@ impl SksmRenderGraph {
             self.wn_since = None;
             self.room_since = None;
             self.consume_since = None;
+            self.item_stall = ItemStall::default();
         }
     }
     fn support_stamps(&self) -> (u32, u32) {
@@ -6353,7 +6403,7 @@ impl SksmRenderGraph {
                 submitted: 0, tiling: TilingWaits::default(), wn_since: None, room_since: None,
                 obj_pred, cluster_affinity: 0,
                 m5_installed: false, m5_cfg_published: false, m5_install_end: None,
-                consume_since: None,
+                consume_since: None, item_stall: ItemStall::default(),
                 policy: *policy, owner_pid, started: 0, registered: None,
                 registered_sleep_epoch,
                 aux_fb_dirty <- pin_init::init_array_from_fn(|_| true),
@@ -9627,12 +9677,71 @@ impl Queue {
             SLOT_REUSE_LIMIT_NS,
             || {
                 self.fw.log_kick_timeout(
-                    what, qid, self.vm.asid(), in_flight, (SLOT_REUSE_LIMIT_NS / 1_000_000) as u32,
+                    what, qid, self.vm.asid(), in_flight, SLOT_REUSE_LIMIT_MS,
                 );
                 ETIMEDOUT
             },
             db,
         )
+    }
+    /// Turns the timeout `e` of a wait for firmware to read items into the error to return.
+    #[inline(never)]
+    fn items_timed_out(
+        &self, stall: &mut ItemStall, slot: &StampSlot, qid: u32,
+        (prod, done): ((u32, u32), (u32, u32)), e: Error, ms: u32,
+    ) -> Error {
+        if e != ETIMEDOUT { return e; }
+        let read = (!self.fw.rings_paused()).then(|| ItemsRead {
+            rgen: self.fw.reset_generation(), sleep_epoch: self.fw.sleep_epoch(), done,
+        });
+        let e = stall.timed_out(slot, read, ms);
+        if e != ETIMEDOUT {
+            self.fw.log_items_unread(qid, self.vm.asid(), prod, done, stall.waited_ms);
+        }
+        e
+    }
+    fn compute_items_timed_out(
+        &self, sc: &mut SksmComputeGraph, slot: &StampSlot, e: Error, ms: u32,
+    ) -> Error {
+        let items = ((sc.item_prod, 0), (sc.read_item_done(), 0));
+        self.items_timed_out(&mut sc.item_stall, slot, sc.qid, items, e, ms)
+    }
+    fn render_items_timed_out(
+        &self, sr: &mut SksmRenderGraph, slot: &StampSlot, e: Error, ms: u32,
+    ) -> Error {
+        let items = ((sr.ta_item_prod, sr.fs_item_prod), sr.read_pair_done());
+        self.items_timed_out(&mut sr.item_stall, slot, sr.fs_qid, items, e, ms)
+    }
+    /// Waits until firmware has read the items of the command that last used the next slot.
+    #[inline(never)]
+    fn await_compute_slot(
+        &self, sc: &mut SksmComputeGraph, slot: &StampSlot, from_kick: bool,
+        db: &mut KickDoorbells<'_>,
+    ) -> Result<Awaited<()>> {
+        let dslot = (sc.submitted as usize) % sc.desc_slots;
+        let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
+        let (consumed, since) = self.await_consumed(
+            || sc.slot_consumed(dslot, rslot), sc.consume_since, from_kick, "comp_slot_reuse",
+            sc.qid, slot.in_flight() as u32, db,
+        );
+        sc.consume_since = since;
+        if matches!(consumed, Ok(Awaited::Ready(()))) { sc.item_stall = ItemStall::default(); }
+        consumed.map_err(|e| self.compute_items_timed_out(sc, slot, e, SLOT_REUSE_LIMIT_MS))
+    }
+    /// As [`Self::await_compute_slot`], for a render.
+    #[inline(never)]
+    fn await_render_slot(
+        &self, sr: &mut SksmRenderGraph, slot: &StampSlot, from_kick: bool,
+        db: &mut KickDoorbells<'_>,
+    ) -> Result<Awaited<()>> {
+        let rec_slot = (sr.submitted as usize) % SKSM_RENDER_REC_SLOTS;
+        let (consumed, since) = self.await_consumed(
+            || sr.rec_consumed(rec_slot), sr.consume_since, from_kick, "rend_slot_reuse",
+            sr.fs_qid, slot.in_flight() as u32, db,
+        );
+        sr.consume_since = since;
+        if matches!(consumed, Ok(Awaited::Ready(()))) { sr.item_stall = ItemStall::default(); }
+        consumed.map_err(|e| self.render_items_timed_out(sr, slot, e, SLOT_REUSE_LIMIT_MS))
     }
     fn await_room(
         &self, ring: SubmitRing, n: u32, since: Option<u64>, from_kick: bool,
@@ -9702,7 +9811,7 @@ impl Queue {
                 from_kick, db,
             );
             sc.m5_install_end = end;
-            match waited? {
+            match waited.map_err(|e| self.compute_items_timed_out(sc, slot, e, wait_ms))? {
                 Some(Ok(inst)) => return Ok(inst),
                 Some(Err(_)) => {
                     sc.m5_installed = true;
@@ -9758,7 +9867,7 @@ impl Queue {
                 wait_ms, from_kick, db,
             );
             sr.m5_install_end = end;
-            match waited? {
+            match waited.map_err(|e| self.render_items_timed_out(sr, slot, e, wait_ms))? {
                 Some(Ok(inst)) => return Ok(inst),
                 Some(Err(_)) => {
                     sr.m5_installed = true;
@@ -13666,15 +13775,9 @@ impl Queue {
                                     continue 'cmds;
                                 }
                             }
-                            let dslot = (sc.submitted as usize) % sc.desc_slots;
-                            let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
-                            let (consumed, since) = self.await_consumed(
-                                || sc.slot_consumed(dslot, rslot), sc.consume_since,
-                                ring_prod.is_some(), "comp_slot_reuse", comp_qid,
-                                comp_slot.in_flight() as u32, &mut db,
-                            );
-                            sc.consume_since = since;
-                            if let Awaited::Pending(next_pass) = consumed? {
+                            if let Awaited::Pending(next_pass) = self.await_compute_slot(
+                                sc, &comp_slot, ring_prod.is_some(), &mut db,
+                            )? {
                                 blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
                                 continue 'cmds;
                             }
@@ -13733,13 +13836,9 @@ impl Queue {
                                     continue 'cmds;
                                 }
                             }
-                            let rec_slot = (sr.submitted as usize) % SKSM_RENDER_REC_SLOTS;
-                            let (consumed, since) = self.await_consumed(
-                                || sr.rec_consumed(rec_slot), sr.consume_since, ring_prod.is_some(),
-                                "rend_slot_reuse", sr.fs_qid, rend_slot.in_flight() as u32, &mut db,
-                            );
-                            sr.consume_since = since;
-                            if let Awaited::Pending(next_pass) = consumed? {
+                            if let Awaited::Pending(next_pass) = self.await_render_slot(
+                                sr, &rend_slot, ring_prod.is_some(), &mut db,
+                            )? {
                                 blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
                                 continue 'cmds;
                             }
