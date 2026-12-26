@@ -4,13 +4,7 @@
  * firmware. Every one of these laptops gets the same 27.x MTP firmware train.
  */
 
-/*
- * The 27.x MTP firmware cannot be restarted once quiesced: a boot stage that
- * starts it hands it over running (apple,rtkit-handoff).
- */
-&mtp {
-	apple,rtkit-keep-running;
-};
+#include "mtp-fw27.dtsi"
 
 /* The 27.x trackpad firmware answers only the two-stage power command. */
 &mtp_hid {
