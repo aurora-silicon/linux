@@ -188,7 +188,7 @@ vm_fault_t ttm_bo_vm_fault_reserved(struct vm_fault *vmf,
 	struct vm_area_struct *vma = vmf->vma;
 	struct ttm_buffer_object *bo = vma->vm_private_data;
 	unsigned long page_offset;
-	unsigned long page_last;
+	struct vm_page_offset pos;
 	unsigned long pfn;
 	struct ttm_tt *ttm = NULL;
 	struct page *page;
@@ -210,10 +210,8 @@ vm_fault_t ttm_bo_vm_fault_reserved(struct vm_fault *vmf,
 	if (unlikely(err != 0))
 		return VM_FAULT_SIGBUS;
 
-	page_offset = linear_page_index(vma, address) -
-		drm_vma_node_start(&bo->base.vma_node);
-	page_last = vma_end_pgoff(vma) -
-		drm_vma_node_start(&bo->base.vma_node);
+	pos = vma_page_offset_at(vma, address);
+	page_offset = pos.index - drm_vma_node_start(&bo->base.vma_node);
 
 	if (unlikely(page_offset >= PFN_UP(bo->base.size)))
 		return VM_FAULT_SIGBUS;
@@ -266,7 +264,11 @@ vm_fault_t ttm_bo_vm_fault_reserved(struct vm_fault *vmf,
 		 * at arbitrary times while the data is mmap'ed.
 		 * See vmf_insert_pfn_prot() for a discussion.
 		 */
-		ret = vmf_insert_pfn_prot_mkwrite(vma, address, pfn, prot, mkwrite);
+		if (IS_ENABLED(CONFIG_MM_SUBPAGE) && pos.offset)
+			ret = vmf_insert_pfn_prot_mkwrite_offset(vma, address, pfn,
+								pos.offset, prot, mkwrite);
+		else
+			ret = vmf_insert_pfn_prot_mkwrite(vma, address, pfn, prot, mkwrite);
 
 		/* Never error on prefaulted PTEs and never map them writable */
 		mkwrite = false;
@@ -277,9 +279,14 @@ vm_fault_t ttm_bo_vm_fault_reserved(struct vm_fault *vmf,
 				break;
 		}
 
+		/*
+		 * A native-page stride keeps the same offset within each PFN.
+		 * A partial last page may end before that offset.
+		 */
 		address += PAGE_SIZE;
-		if (unlikely(++page_offset >= page_last))
+		if (unlikely(address >= vma->vm_end))
 			break;
+		page_offset++;
 	}
 	return ret;
 }
