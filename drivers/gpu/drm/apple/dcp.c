@@ -11013,11 +11013,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * T8142 and T6041 run firmware 27 outside the H17G profile and blend
  * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
- * and cyans black on the panel): their primaries offer alpha formats only.
- * The T6050 panel blends it as alpha too but offers XRGB: the K114s blend
- * CRC of X = 0 is opaque black (linux#4453). The T8152 panel (J804) blends
- * it too and takes the property. These are the DCPs that send the opaque-X
- * property (iomfb_v27_opaque_x_id()).
+ * and cyans black on the panel): their primaries offer alpha formats only
+ * unless opaque-X is verified for the build. The T6050, T8152 (J804) and
+ * T8122 (J615) panels blend X as alpha too while offering XRGB (linux#4453,
+ * linux#7914) and are verified to accept A352 0x4f on firmware 27.2.
+ * Other chips (e.g. T8112/J493) refuse 0x4f, so fw27_xrgb_x_alpha stays
+ * opt-in per verified chip.
  */
 VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 					 enum dcp_firmware_version fw_compat)
@@ -19158,6 +19159,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {
 	.v27_early_stop = true,
 	.s2r_layout = &dcp_s2r_t8122,
 	.v27_idle_cache = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 /* The internal panel only, through the 14.x or 27.2 IOMFB, as on T6030. */
