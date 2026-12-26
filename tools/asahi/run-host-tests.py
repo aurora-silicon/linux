@@ -555,6 +555,7 @@ ASAHI_TESTS = {
             'lower-domain-on-s2idle-while-held',
         ), out()),
     't8122-apcie-wake-tests.py': [([], PASS)],
+    't8122-gpu-temp-tests.py': [([], PASS)],
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'm3-batch-select-tests.py': [(out(), PASS),
