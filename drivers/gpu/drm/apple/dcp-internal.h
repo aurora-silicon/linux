@@ -576,6 +576,13 @@ struct apple_dcp_hw_data {
 	/* The firmware crashes on any mode but the 120 Hz boot timing, see dcp_mode_settable(). */
 	bool only_120hz_modes;
 	/*
+	 * The highest pixel clock, in kHz, that this SoC's external pipe is
+	 * known to scan out once a running PMP acknowledged its display request
+	 * and scales the display clock (dcp_provider_clock_limits()); 0 for no
+	 * known bound. Modes above it are not offered.
+	 */
+	u32 pmp_scaled_max_khz;
+	/*
 	 * Firmware 27 blends the X byte of an XRGB primary as alpha
 	 * (linux#4453). fw27_xrgb_alpha_only: the primary offers alpha
 	 * formats only; fw27_xrgb_x_alpha: it offers XRGB all the same. Either

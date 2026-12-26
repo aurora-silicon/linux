@@ -19322,6 +19322,13 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142_dcpext = {
 	.s2r_indexed_layouts = ARRAY_SIZE(dcp_s2r_t8142_ext),
 	.ext_holds_int_pipe = true,
 	.typec_route_after_phy = true,
+	/*
+	 * With the PMP's acknowledgment, J704 scans 3840x2160@120 (1188 MHz,
+	 * DSC) on dcpext0 (linux#4887), while a 3840x2160@144 DSC timing at
+	 * 1267.21 MHz crashes dcpext0 and dcpext1 at the first swap on J813
+	 * (linux#6456). Offer nothing above the proven rate.
+	 */
+	.pmp_scaled_max_khz = 1188000,
 };
 
 /*

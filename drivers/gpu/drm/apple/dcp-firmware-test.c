@@ -3,6 +3,7 @@
 #include <kunit/device.h>
 #include <kunit/of.h>
 #include <kunit/test.h>
+#include <linux/clk-provider.h>
 
 #include "dcp-sleep-internal.h"
 
@@ -697,6 +698,127 @@ static void dcp_firmware_27_t6030_boot_rate(struct kunit *test)
 	dcp->modes = NULL;
 	dcp->nr_modes = 0;
 	dcp_modes_release(dcp);
+}
+
+/*
+ * T8142 dcpext with the PMP's acknowledgment (linux#6456): J813's MSI MAG
+ * 275UD catalogue through dcp_mode_valid(). 3840x2160@144 DSC (1267.21 MHz)
+ * crashed both processors; 3840x2160@120 at the 1188 MHz J704 runs is
+ * offered, as are the slower modes. Without the acknowledgment the 2 x
+ * provider clock cap holds (600 MHz on dcpext0). Other firmware-27 external
+ * processors keep no bound.
+ */
+static void dcp_firmware_27_t8142_pmp_scaled_bound(struct kunit *test)
+{
+	static const struct {
+		int hdisplay, hsync_start, hsync_end, htotal;
+		int vdisplay, vsync_start, vsync_end, vtotal;
+		int clock, rate;
+	} timings[] = {
+		{ 3840, 3888, 3920, 4000, 2160, 2168, 2178, 2200, 1267210, 144 },
+		{ 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, 1188000, 120 },
+		{ 3840, 3888, 3920, 4000, 2160, 2163, 2168, 2222, 533250, 60 },
+		{ 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1525, 497750, 120 },
+	};
+	static const char t8142[] = "apple,t8142-dcpext\0apple,dcpext";
+	static const char t6050[] = "apple,t6050-dcpext\0apple,dcpext";
+	struct property compatible = {
+		.name = "compatible", .length = sizeof(t8142), .value = (void *)t8142,
+	};
+	struct device_node node = { .properties = &compatible };
+	struct device dev = {
+		.init_name = "dcp-firmware-test",
+		.of_node = &node,
+		.driver = &apple_platform_driver.driver,
+	};
+	struct platform_device *pipeline = kunit_kzalloc(test, sizeof(*pipeline), GFP_KERNEL);
+	struct apple_connector *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&dev);
+	struct clk_bulk_data *clocks;
+	struct dcp_display_mode *catalog;
+	struct clk_hw *provider;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, pipeline);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	KUNIT_EXPECT_EQ(test, hw->pmp_scaled_max_khz, 1188000U);
+	catalog = kunit_kcalloc(test, ARRAY_SIZE(timings), sizeof(*catalog), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, catalog);
+	clocks = kunit_kcalloc(test, 2, sizeof(*clocks), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, clocks);
+	/* dcpext0's firmware-0, /arm-io clock 369. */
+	provider = clk_hw_register_fixed_rate(NULL, "dcp-test-dcpext-fw0", NULL, 0,
+					      300000000);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(provider));
+	clocks[0].clk = clk_hw_get_clk(provider, "firmware-0");
+	if (IS_ERR(clocks[0].clk)) {
+		clk_hw_unregister_fixed_rate(provider);
+		KUNIT_FAIL(test, "no provider clock");
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(timings); i++) {
+		struct drm_display_mode *m = &catalog[i].mode;
+
+		m->clock = timings[i].clock;
+		m->hdisplay = timings[i].hdisplay;
+		m->hsync_start = timings[i].hsync_start;
+		m->hsync_end = timings[i].hsync_end;
+		m->htotal = timings[i].htotal;
+		m->vdisplay = timings[i].vdisplay;
+		m->vsync_start = timings[i].vsync_start;
+		m->vsync_end = timings[i].vsync_end;
+		m->vtotal = timings[i].vtotal;
+		m->type = DRM_MODE_TYPE_DRIVER | (i ? 0 : DRM_MODE_TYPE_PREFERRED);
+		KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(m), timings[i].rate);
+	}
+	dcp->hw = *hw;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->firmware_clocks = clocks;
+	dcp->num_firmware_clocks = 2;
+	dcp_modes_init(dcp);
+	spin_lock_init(&dcp->metadata.lock);
+	mutex_init(&dcp->dcpavserv.lock);
+	mutex_init(&dcp->hpd_mutex);
+	dcp->connector = connector;
+	dcp->modes = catalog;
+	dcp->nr_modes = ARRAY_SIZE(timings);
+	dcp->modes_admitted = true;
+	connector->dcp = pipeline;
+	platform_set_drvdata(pipeline, dcp);
+
+	/* No acknowledgment: up to 2 x 300 MHz. */
+	for (i = 0; i < ARRAY_SIZE(timings); i++)
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[i].mode),
+				timings[i].clock <= 600000 ? MODE_OK : MODE_CLOCK_HIGH);
+
+	/* Acknowledged: up to the proven 1188 MHz, not the 144 Hz DSC timing. */
+	WRITE_ONCE(dcp->pmp_display_acked, true);
+	for (i = 0; i < ARRAY_SIZE(timings); i++)
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[i].mode),
+				timings[i].clock <= 1188000 ? MODE_OK : MODE_CLOCK_HIGH);
+
+	/* No other firmware-27 external processor is bounded. */
+	compatible.length = sizeof(t6050);
+	compatible.value = (void *)t6050;
+	hw = of_device_get_match_data(&dev);
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	KUNIT_EXPECT_EQ(test, hw->pmp_scaled_max_khz, 0U);
+	dcp->hw.pmp_scaled_max_khz = hw->pmp_scaled_max_khz;
+	for (i = 0; i < ARRAY_SIZE(timings); i++)
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[i].mode),
+				MODE_OK);
+
+	/* The catalogue and the clock are the test's. */
+	dcp->modes = NULL;
+	dcp->nr_modes = 0;
+	dcp_modes_release(dcp);
+	dcp->firmware_clocks = NULL;
+	dcp->num_firmware_clocks = 0;
+	clk_put(clocks[0].clk);
+	clk_hw_unregister_fixed_rate(provider);
 }
 
 static void dcp_typec_routes_available_children(struct kunit *test)
@@ -2341,6 +2463,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_t8132_per_node_handoff),
 #endif
 	KUNIT_CASE(dcp_firmware_27_t6030_boot_rate),
+	KUNIT_CASE(dcp_firmware_27_t8142_pmp_scaled_bound),
 	KUNIT_CASE(dcp_firmware_t6034_ext_admission),
 	KUNIT_CASE(dcp_typec_routes_available_children),
 	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),

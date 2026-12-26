@@ -7484,7 +7484,8 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
  * Offer an external display only the modes the provider clock scans, unless
  * a running PMP acknowledged this processor's display request when it
  * started (pmp_display_acked, set by the start paths that verify it): the
- * PMP then scales the clock.  This reads only that recorded state, so a mode
+ * PMP then scales the clock, up to the SoC's bound where one is known
+ * (hw.pmp_scaled_max_khz).  This reads only that recorded state, so a mode
  * query never starts or waits on the PMP.  The
  * provider clock is the one the boot loader published for this processor
  * and that the driver already answers the firmware with; a processor without
@@ -7503,7 +7504,8 @@ static bool dcp_mode_beyond_provider_clock(struct apple_dcp *dcp,
 
 	rate = clk_get_rate(dcp->firmware_clocks[0].clk);
 	return dcp_provider_clock_limits(mode->clock, rate,
-					 READ_ONCE(dcp->pmp_display_acked));
+					 READ_ONCE(dcp->pmp_display_acked),
+					 dcp->hw.pmp_scaled_max_khz);
 }
 
 static bool dcp_ext_mode_needs_unclocked_dsc(struct apple_dcp *dcp,
@@ -7539,7 +7541,8 @@ static bool dcp_phys_mode_admissible(struct apple_dcp *dcp,
 		unsigned long rate = clk_get_rate(dcp->firmware_clocks[0].clk);
 
 		if (dcp_provider_clock_limits(cand->mode.clock, rate,
-					      READ_ONCE(dcp->pmp_display_acked)))
+					      READ_ONCE(dcp->pmp_display_acked),
+					      dcp->hw.pmp_scaled_max_khz))
 			return false;
 	}
 

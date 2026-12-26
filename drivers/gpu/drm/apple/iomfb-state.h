@@ -151,12 +151,17 @@ dcp_mode_finish(struct dcp_mode_state *state, bool completed,
  * display clock to the PMP. @mode_khz: pixel clock in kHz. @provider_hz: the
  * provider clock, 0 if the processor has none. @pmp_acked: a running PMP
  * acknowledged the processor's display request and scales the clock.
+ * @pmp_max_khz: with @pmp_acked, the highest pixel clock that the PMP-scaled
+ * pipe is known to scan out on this SoC (apple_dcp_hw_data.pmp_scaled_max_khz),
+ * or 0 for no known bound.
  */
 static inline bool dcp_provider_clock_limits(u32 mode_khz, unsigned long provider_hz,
-					     bool pmp_acked)
+					     bool pmp_acked, u32 pmp_max_khz)
 {
-	if (!provider_hz || pmp_acked)
+	if (!provider_hz)
 		return false;
+	if (pmp_acked)
+		return pmp_max_khz && mode_khz > pmp_max_khz;
 	return (u64)mode_khz * 1000 > 2 * (u64)provider_hz;
 }
 
