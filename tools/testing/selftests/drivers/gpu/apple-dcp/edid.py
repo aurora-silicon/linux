@@ -425,6 +425,14 @@ static void repeated_announcements(void)
     legacy=prepare(13,0,name,native_class);assert(legacy);probes=con.hotplug_wq; /* detach may queue its own probe */
     d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
     assert(d.dcpavserv.service==legacy && con.hotplug_wq==probes);dpavservep_detach(&d);
+    /* Desktop 26.x re-probes on every announcement: each sink attach brings one. */
+    d.desktop=&d;
+    for(int i=0;i<2;i++) {
+        legacy=prepare(13,0,name,native_class);assert(legacy);probes=con.hotplug_wq;
+        d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
+        assert(d.dcpavserv.service==legacy && con.hotplug_wq==probes+1);dpavservep_detach(&d);
+    }
+    d.desktop=NULL;
     ep.wire_v2=true;ep.endpoint=0x2a;d.external_physically_absent=false;
     announce(U16_MAX,name,native_class,U16_MAX);assert(d.dcpavserv.service && d.dcpavserv.service->channel==U16_MAX);
     dpavservep_detach(&d);
@@ -912,13 +920,14 @@ int main(void)
         dcpavserv_teardown(&s);
         assert(!hdr_bound && !s.users);
     }
-    /* The desktop command binds through its own service lifecycle. */
+    /* Desktop 26.x: the compact announcement, without a class, carries HDR metadata too. */
     struct dcp_desktop_state desktop = {};
     d.desktop = &desktop;
-    assert(!dcpavserv_prepare(&s, name, class, 0));
-    dcpavserv_init(&s, name, class, 0);
-    assert(d.dcpavserv.service == &s && !hdr_bound);
+    assert(!dcpavserv_prepare(&s, name, name, 0));
+    dcpavserv_init(&s, name, name, 0);
+    assert(d.dcpavserv.service == &s && hdr_bound == &s && s.users == 2);
     dcpavserv_teardown(&s);
+    assert(!hdr_bound && !s.users);
     assert(!allocations && !d.hpd_mutex && !d.dcpavserv.lock);
     puts("PASS: production old/new lookup and receive, exact service admission before OPEN, delayed disconnect/replug, service detach pins, legacy and AFKv2 HDR binding");
 }
@@ -1261,6 +1270,7 @@ struct apple_dcp {
     struct { struct mutex lock; unsigned enable_completion; bool enabled, late_notify; } dcpavserv;
     struct apple_dcp_afkep *dcpavservep;
     int fw_compat;
+    void *desktop;
     bool active_typec_route, typec_cable_connected;
     struct gpio_desc *hdmi_hpd;
 };
@@ -1336,6 +1346,12 @@ int main(void)
             init_error=0;
         }
     }
+    /* Desktop 26.x does not wait, even with a sink: every announcement re-probes. */
+    struct apple_dcp desk={.desktop=&desk,.typec_cable_connected=true};
+    announce=false;waits=warnings=starts=shutdowns=detaches=debug=0;
+    assert(dpavservep_init(&desk)==0);
+    assert(starts==1&&!waits&&!warnings&&!shutdowns&&!detaches&&!desk.dcpavserv.late_notify);
+    assert(desk.dcpavservep==&endpoint&&!endpoint.wire_v2);
     /* Firmware 27 speaks AFKV2 on the legacy endpoint and does not wait. */
     struct apple_dcp v27={.fw_compat=DCP_FIRMWARE_V_27_0};
     announce=false;waits=warnings=starts=shutdowns=detaches=debug=0;

@@ -198,8 +198,9 @@ static void dcpavserv_init(struct apple_epic_service *service, const char *name,
 			dcp->dcpavserv.opened = NULL;
 			dcp->dcpavserv.opened_epoch = 0;
 			service->cookie = &dcp->dcpavserv;
-			if (!dcp->desktop && !dcp_is_ext26(dcp) &&
-			    dcpavserv_hdr_class(class))
+			/* Desktop 26.x announces it as a compact service, without a class. */
+			if (!dcp_is_ext26(dcp) &&
+			    (dcp->desktop || dcpavserv_hdr_class(class)))
 				dcp_hdr_service_bind(service);
 			complete(&dcp->dcpavserv.enable_completion);
 			published = true;
@@ -222,9 +223,12 @@ static void dcpavserv_init(struct apple_epic_service *service, const char *name,
 			service->channel);
 		dcpavserv_notify_edid(service);
 	} else {
-		/* Also report announcements arriving after the discovery window. */
+		/*
+		 * Also report announcements arriving after the discovery window.
+		 * Desktop 26.x has none: it announces on every sink attach.
+		 */
 		dev_dbg(dcp->dev, "DCPAVSERV: legacy EDID service published\n");
-		if (late)
+		if (late || dcp->desktop)
 			dcpavserv_notify_edid(service);
 	}
 }
@@ -910,6 +914,13 @@ static const struct apple_epic_service_ops dpavservep_ops[] = {
 	{
 		.name = "dcpav-service-epic",
 		.reusable = true,
+		/*
+		 * One live instance per processor. Desktop 26.x re-announces it
+		 * on 0x2a with the 0x2b AV interfaces on a relink, without
+		 * closing the old one, and a relink need not start a new power
+		 * generation (afk_compact_slot()).
+		 */
+		.singleton = true,
 		.prepare = dcpavserv_prepare,
 		.revalidate = dcpavserv_revalidate,
 		.init = dcpavserv_init,
@@ -969,6 +980,9 @@ int dpavservep_init(struct apple_dcp *dcp)
 
 	/* Admission may arrive after startup; exact guards and late notify own it. */
 	if (ep->wire_v2)
+		return 0;
+	/* Desktop 26.x announces it on each sink attach; dcpavserv_init() re-probes. */
+	if (dcp->desktop)
 		return 0;
 
 	/*

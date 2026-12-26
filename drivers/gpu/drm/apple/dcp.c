@@ -5936,12 +5936,20 @@ static int dcp_start_desktop_external(struct apple_dcp *dcp, u32 map)
 		return ret;
 
 	/*
-	 * DCPAV service (dcpav-service-epic, HDR10 static metadata).  Without
-	 * it a PQ link still works, only without mastering data.
+	 * DCPAV service (dcpav-service-epic): HDR10 static metadata, the sink's
+	 * EDID and its DDC bus (dcp-ddc.c).  Firmware 26.x announces it on 0x2a
+	 * once a sink is attached, never on DPAVSERV_ENDPOINT.  Without it a PQ
+	 * link still works, only without mastering data, and the EDID comes
+	 * from the firmware's metadata.
 	 */
 	if (map & BIT(DPAVSERV_ENDPOINT_V2 - 0x20)) {
-		ret = dcp_desktop_start_ep(dcp, DPAVSERV_ENDPOINT_V2,
-					   dcp_ext_av_service_ops);
+		if (unstable_edid) {
+			dcp->hw.dpavserv_endpoint = DPAVSERV_ENDPOINT_V2;
+			ret = dpavservep_init(dcp);
+		} else {
+			ret = dcp_desktop_start_ep(dcp, DPAVSERV_ENDPOINT_V2,
+						   dcp_ext_av_service_ops);
+		}
 		if (ret)
 			dcp_desktop_graph_skip(dcp, DPAVSERV_ENDPOINT_V2,
 					       "DPAVSERV", "start failed", ret);
@@ -5965,12 +5973,6 @@ static int dcp_start_desktop_external(struct apple_dcp *dcp, u32 map)
 		dev_warn(dcp->dev, "Failed to start DPTX port services: %d\n",
 			 dptx_ret);
 
-	if (unstable_edid) {
-		ret = dpavservep_init(dcp);
-		if (ret)
-			return dev_err_probe(dcp->dev, ret,
-					     "Failed to start DPAVSERV endpoint\n");
-	}
 	ret = dcp_desktop_start_ext_ep(dcp, map, DCP_EXPERT_ENDPOINT, "EXPERT");
 	if (ret)
 		return ret;
