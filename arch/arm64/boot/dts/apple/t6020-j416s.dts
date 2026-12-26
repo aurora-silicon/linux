@@ -10,7 +10,9 @@
 /dts-v1/;
 
 #include "t6020.dtsi"
+#include "t6020-aurora.dtsi"
 #include "t602x-j414-j416.dtsi"
+#include "t602x-j414-j416-aurora.dtsi"
 
 / {
 	compatible = "apple,j416s", "apple,t6020", "apple,arm-platform";

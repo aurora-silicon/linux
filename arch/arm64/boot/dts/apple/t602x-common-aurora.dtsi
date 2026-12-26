@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Aurora companion device tree overlay for common Apple T602x definitions
+ *
+ * Included from t6021-aurora.dtsi and t6022-aurora.dtsi after upstream
+ * t602x-common.dtsi to add downstream-only nodes, CPU cooling/power properties,
+ * GPU OPP tables, display clocks, and reserved-memory overrides.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/ {
+	aliases {
+		#ifdef APPLE_USE_PMP
+		pmp = &pmp;
+		#endif
+	};
+
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling from the
+	 * ADT (pmgr/clpc cpu-low-power-frequency-max).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t6020-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+	};
+
+	gpu_opp: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		/*
+		 * NOTE: The voltage and power values are device-specific and
+		 * must be filled in by the bootloader.
+		 */
+		opp00 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = GPU_REPEAT(400000);
+			opp-microwatt = <0>;
+		};
+		opp01 {
+			opp-hz = /bits/ 64 <444000000>;
+			opp-microvolt = GPU_REPEAT(637000);
+			opp-microwatt = <4295000>;
+		};
+		opp02 {
+			opp-hz = /bits/ 64 <612000000>;
+			opp-microvolt = GPU_REPEAT(656000);
+			opp-microwatt = <6251000>;
+		};
+		opp03 {
+			opp-hz = /bits/ 64 <808000000>;
+			opp-microvolt = GPU_REPEAT(687000);
+			opp-microwatt = <8625000>;
+		};
+		opp04 {
+			opp-hz = /bits/ 64 <968000000>;
+			opp-microvolt = GPU_REPEAT(725000);
+			opp-microwatt = <11948000>;
+		};
+		opp05 {
+			opp-hz = /bits/ 64 <1110000000>;
+			opp-microvolt = GPU_REPEAT(790000);
+			opp-microwatt = <15071000>;
+		};
+		opp06 {
+			opp-hz = /bits/ 64 <1236000000>;
+			opp-microvolt = GPU_REPEAT(843000);
+			opp-microwatt = <18891000>;
+		};
+		opp07 {
+			opp-hz = /bits/ 64 <1338000000>;
+			opp-microvolt = GPU_REPEAT(887000);
+			opp-microwatt = <21960000>;
+		};
+		opp08 {
+			opp-hz = /bits/ 64 <1398000000>;
+			opp-microvolt = GPU_REPEAT(918000);
+			opp-microwatt = <22800000>;
+		};
+	};
+
+	gpu_cs_opp: opp-table-gpucs {
+		compatible = "operating-points-v2";
+
+		/*
+		 * NOTE: The voltage and power values are device-specific and
+		 * must be filled in by the bootloader.
+		 */
+		opp00 {
+			opp-hz = /bits/ 64 <24>;
+			opp-microvolt = GPU_DIE_REPEAT(668000);
+		};
+		opp01 {
+			opp-hz = /bits/ 64 <444000000>;
+			opp-microvolt = GPU_DIE_REPEAT(668000);
+		};
+		opp02 {
+			opp-hz = /bits/ 64 <612000000>;
+			opp-microvolt = GPU_DIE_REPEAT(678000);
+		};
+		opp03 {
+			opp-hz = /bits/ 64 <808000000>;
+			opp-microvolt = GPU_DIE_REPEAT(737000);
+		};
+		opp04 {
+			opp-hz = /bits/ 64 <1024000000>;
+			opp-microvolt = GPU_DIE_REPEAT(815000);
+		};
+		opp05 {
+			opp-hz = /bits/ 64 <1140000000>;
+			opp-microvolt = GPU_DIE_REPEAT(862000);
+		};
+		opp06 {
+			opp-hz = /bits/ 64 <1236000000>;
+			opp-microvolt = GPU_DIE_REPEAT(893000);
+		};
+	};
+
+	gpu_afr_opp: opp-table-gpuafr {
+		compatible = "operating-points-v2";
+
+		/*
+		 * NOTE: The voltage and power values are device-specific and
+		 * must be filled in by the bootloader.
+		 */
+		opp00 {
+			opp-hz = /bits/ 64 <24>;
+			opp-microvolt = GPU_DIE_REPEAT(668000);
+		};
+		opp01 {
+			opp-hz = /bits/ 64 <400000000>;
+			opp-microvolt = GPU_DIE_REPEAT(668000);
+		};
+		opp02 {
+			opp-hz = /bits/ 64 <552000000>;
+			opp-microvolt = GPU_DIE_REPEAT(678000);
+		};
+		opp03 {
+			opp-hz = /bits/ 64 <760000000>;
+			opp-microvolt = GPU_DIE_REPEAT(737000);
+		};
+		opp04 {
+			opp-hz = /bits/ 64 <980000000>;
+			opp-microvolt = GPU_DIE_REPEAT(815000);
+		};
+		opp05 {
+			opp-hz = /bits/ 64 <1098000000>;
+			opp-microvolt = GPU_DIE_REPEAT(862000);
+		};
+		opp06 {
+			opp-hz = /bits/ 64 <1200000000>;
+			opp-microvolt = GPU_DIE_REPEAT(893000);
+		};
+	};
+
+	clk_disp0: clock-disp0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <257142848>; /* TODO: check */
+		clock-output-names = "clk_disp0";
+	};
+
+	clk_dispext0: clock-dispext0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext0";
+	};
+
+	clk_dispext0_die1: clock-dispext0_die1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext0_die1";
+	};
+
+	clk_dispext1: clock-dispext1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext1";
+	};
+
+	clk_dispext1_die1: clock-dispext1_die1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext1_die1";
+	};
+
+	reserved-memory {
+		/delete-node/ uat-handoff;
+		/delete-node/ uat-pagetables;
+		/delete-node/ uat-ttbs;
+
+		uat_handoff: uat-handoff@10 {
+			reg = <0 0x10 0 0>;
+		};
+
+		uat_pagetables: uat-pagetables@20 {
+			reg = <0 0x20 0 0>;
+		};
+
+		uat_ttbs: uat-ttbs@30 {
+			reg = <0 0x30 0 0>;
+		};
+
+		/* IOVA-only: the ANE firmware entry alias, 16 MiB at 0x10000000000 */
+		ane_alias_iova: ane-alias-iova {
+			iommu-addresses = <&ane 0x100 0x0 0x0 0x1000000>;
+		};
+	};
+};
+
+&cpu_e00 {
+	#cooling-cells = <2>;
+};
+
+&cpu_e01 {
+	#cooling-cells = <2>;
+};
+
+&cpu_e02 {
+	#cooling-cells = <2>;
+};
+
+&cpu_e03 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p00 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p01 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p02 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p03 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p10 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p11 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p12 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p13 {
+	#cooling-cells = <2>;
+};
+
+&blizzard_opp {
+	opp02 {
+		opp-microwatt = <53000>;
+	};
+	opp03 {
+		opp-microwatt = <92000>;
+	};
+	opp04 {
+		opp-microwatt = <162000>;
+	};
+	opp05 {
+		opp-microwatt = <214000>;
+	};
+	opp06 {
+		opp-microwatt = <271000>;
+	};
+	opp07 {
+		opp-microwatt = <331000>;
+	};
+};
+
+&avalanche_opp {
+	opp01 {
+		opp-microwatt = <123000>;
+	};
+	opp02 {
+		opp-microwatt = <184000>;
+	};
+	opp03 {
+		opp-microwatt = <253000>;
+	};
+	opp04 {
+		opp-microwatt = <358000>;
+	};
+	opp05 {
+		opp-microwatt = <469000>;
+	};
+	opp06 {
+		opp-microwatt = <620000>;
+	};
+	opp07 {
+		opp-microwatt = <775000>;
+	};
+	opp08 {
+		opp-microwatt = <927000>;
+	};
+	opp09 {
+		opp-microwatt = <1083000>;
+	};
+	opp10 {
+		opp-microwatt = <1275000>;
+	};
+	opp11 {
+		opp-microwatt = <1467000>;
+	};
+	opp12 {
+		opp-microwatt = <1701000>;
+	};
+	opp13 {
+		opp-microwatt = <1933000>;
+	};
+	opp14 {
+		opp-microwatt = <2216000>;
+	};
+	opp15 {
+		opp-microwatt = <2299000>;
+	};
+	opp16 {
+		opp-microwatt = <2340000>;
+	};
+	opp17 {
+		opp-microwatt = <2424000>;
+	};
+};
