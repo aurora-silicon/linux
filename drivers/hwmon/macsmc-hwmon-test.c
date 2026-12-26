@@ -2586,6 +2586,10 @@ static void macsmc_fan_test_cooling_trips(struct kunit *test)
 	t->fans[0].manual_control = t->fans[1].manual_control = false;
 	KUNIT_EXPECT_PTR_EQ(test, macsmc_fan_register(&t->hwmon), NULL);
 	t->fans[0].manual_control = t->fans[1].manual_control = true;
+	/* The device tree can leave the curve to the SMC, guard or not. */
+	t->hwmon.fan.firmware_curve = true;
+	KUNIT_EXPECT_PTR_EQ(test, macsmc_fan_register(&t->hwmon), NULL);
+	t->hwmon.fan.firmware_curve = false;
 	tz = macsmc_fan_register(&t->hwmon);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
 	KUNIT_EXPECT_EQ(test, t->writes, 0);

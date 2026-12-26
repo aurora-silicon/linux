@@ -197,6 +197,8 @@ struct macsmc_hwmon_fans {
 	u32 manual;
 	/* Suspended, shut down or going away: every fan stays with the SMC. */
 	bool stopped;
+	/* apple,fan-firmware-curve: the SMC follows the die temperature, not the kernel. */
+	bool firmware_curve;
 	/* apple,fan-guard-keys: listed, and how many of them this SMC has. */
 	bool guard_listed;
 	u32 guard_count;
@@ -2200,6 +2202,7 @@ static void macsmc_hwmon_parse_guard_keys(struct macsmc_hwmon *hwmon)
 	struct device_node *np = hwmon->dev->of_node;
 	int i, n = of_property_count_strings(np, "apple,fan-guard-keys");
 
+	hwmon->fan.firmware_curve = of_property_read_bool(np, "apple,fan-firmware-curve");
 	if (n <= 0)
 		return;
 	hwmon->fan.guard_listed = true;
@@ -2878,6 +2881,8 @@ static struct thermal_zone_device *macsmc_fan_register(struct macsmc_hwmon *hwmo
 	unsigned int i;
 	int ret;
 
+	if (hwmon->fan.firmware_curve)
+		return NULL;
 	if (!hwmon->fan.guard_count || !hwmon->fan.guard_limit || !hwmon->fan.guard_hyst)
 		return NULL;
 	for (i = 0; i < hwmon->fan.count; i++)

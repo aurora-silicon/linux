@@ -8,7 +8,13 @@
 
 #include "hwmon-fan-dual.dtsi"
 
+/*
+ * Under full load the M5 Pro runs at its 100 C target whatever the fans do. The kernel's curve is
+ * at its end there, so it holds both fans at their maximum where the SMC needs about 3000 rpm.
+ */
 &smc_hwmon {
+	apple,fan-firmware-curve;
+
 	fan-f0ac {
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;
