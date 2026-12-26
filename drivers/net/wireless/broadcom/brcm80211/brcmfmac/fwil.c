@@ -150,7 +150,7 @@ brcmf_fil_cmd_data_set(struct brcmf_if *ifp, u32 cmd, void *data, u32 len)
 	mutex_lock(&ifp->drvr->proto_block);
 
 	brcmf_dbg(FIL, "ifidx=%d, cmd=%d, len=%d\n", ifp->ifidx, cmd, len);
-	if (data && len)
+	if (data && len && len <= BRCMF_DCMD_MAXLEN)
 		brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
 				   min_t(uint, len, MAX_HEX_DUMP_LEN),
 				   "data\n");
@@ -222,14 +222,14 @@ brcmf_fil_iovar_data_set_fwerr(struct brcmf_if *ifp, const char *name,
 
 	brcmf_dbg(FIL, "ifidx=%d, name=%s, len=%d\n", ifp->ifidx,
 		  name ? name : "(null)", len);
-	if (data && len)
-		brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
-				   min_t(uint, len, MAX_HEX_DUMP_LEN),
-				   "data\n");
 
 	buflen = brcmf_create_iovar(name, data, len, drvr->proto_buf,
 				    sizeof(drvr->proto_buf));
 	if (buflen) {
+		if (data && len)
+			brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
+					   min_t(uint, len, MAX_HEX_DUMP_LEN),
+					   "data\n");
 		err = brcmf_fil_cmd_data(ifp, BRCMF_C_SET_VAR, drvr->proto_buf,
 					 buflen, true, fwerr);
 	} else {
@@ -494,14 +494,14 @@ brcmf_fil_bsscfg_data_set(struct brcmf_if *ifp, const char *name,
 
 	brcmf_dbg(FIL, "ifidx=%d, bsscfgidx=%d, name=%s, len=%d\n", ifp->ifidx,
 		  ifp->bsscfgidx, name ? name : "(null)", len);
-	if (data && len)
-		brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
-				   min_t(uint, len, MAX_HEX_DUMP_LEN),
-				   "data\n");
 
 	buflen = brcmf_create_bsscfg(ifp->bsscfgidx, name, data, len,
 				     drvr->proto_buf, sizeof(drvr->proto_buf));
 	if (buflen) {
+		if (data && len)
+			brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
+					   min_t(uint, len, MAX_HEX_DUMP_LEN),
+					   "data\n");
 		err = brcmf_fil_cmd_data(ifp, BRCMF_C_SET_VAR, drvr->proto_buf,
 					 buflen, true, NULL);
 	} else {
@@ -579,14 +579,14 @@ s32 brcmf_fil_xtlv_data_set(struct brcmf_if *ifp, const char *name, u16 id,
 
 	brcmf_dbg(FIL, "ifidx=%d, name=%s, id=%u, len=%u\n", ifp->ifidx,
 		  name ? name : "(null)", id, len);
-	if (data && len)
-		brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
-				   min_t(uint, len, MAX_HEX_DUMP_LEN),
-				   "data\n");
 
 	buflen = brcmf_create_xtlv(name, id, data, len,
 				   drvr->proto_buf, sizeof(drvr->proto_buf));
 	if (buflen) {
+		if (data && len)
+			brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
+					   min_t(uint, len, MAX_HEX_DUMP_LEN),
+					   "data\n");
 		err = brcmf_fil_cmd_data(ifp, BRCMF_C_SET_VAR, drvr->proto_buf,
 					 buflen, true, NULL);
 	} else {
@@ -631,6 +631,26 @@ BRCMF_EXPORT_SYMBOL_GPL(brcmf_fil_xtlv_data_get);
 #if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
 	!defined(MODULE)
 #include <kunit/test.h>
+#include <net/cfg80211.h>
+
+static struct brcmf_pub *
+brcmf_fwil_test_alloc_drvr(struct kunit *test, struct brcmf_bus *bus_if,
+			   struct brcmf_proto *proto)
+{
+	struct brcmf_pub *drvr;
+	struct wiphy *wiphy;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	wiphy->dev.init_name = "brcmf-fwil-kunit";
+	mutex_init(&drvr->proto_block);
+	drvr->bus_if = bus_if;
+	drvr->wiphy = wiphy;
+	drvr->proto = proto;
+	return drvr;
+}
 
 struct brcmf_fwil_test_state {
 	int ret;
@@ -689,11 +709,7 @@ static void brcmf_fwil_test_transport_error_with_fwerr(struct kunit *test)
 	u8 out[8];
 	s32 err;
 
-	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, drvr);
-	mutex_init(&drvr->proto_block);
-	drvr->bus_if = &bus_if;
-	drvr->proto = &proto;
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
 	proto.pd = &st;
 	memset(drvr->proto_buf, 0x5a, sizeof(drvr->proto_buf));
 
@@ -766,11 +782,7 @@ static void brcmf_fwil_test_get_len_null_data(struct kunit *test)
 	u32 ret_len = 99;
 	s32 err;
 
-	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, drvr);
-	mutex_init(&drvr->proto_block);
-	drvr->bus_if = &bus_if;
-	drvr->proto = &proto;
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
 	proto.pd = &st;
 	ifp.drvr = drvr;
 
@@ -818,11 +830,7 @@ static void brcmf_fwil_test_bsscfg_and_nonnull_overflows(struct kunit *test)
 					  sizeof(buf)),
 			0U);
 
-	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, drvr);
-	mutex_init(&drvr->proto_block);
-	drvr->bus_if = &bus_if;
-	drvr->proto = &proto;
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
 	proto.pd = &st;
 	ifp.drvr = drvr;
 
@@ -863,11 +871,7 @@ static void brcmf_fwil_test_short_reply_zeroes_tail(struct kunit *test)
 	u8 expected[8] = { 0x11, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 	u8 zero[8] = {};
 
-	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, drvr);
-	mutex_init(&drvr->proto_block);
-	drvr->bus_if = &bus_if;
-	drvr->proto = &proto;
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
 	proto.pd = &st;
 	ifp.drvr = drvr;
 	ifp.bsscfgidx = 1;
@@ -930,14 +934,10 @@ static void brcmf_fwil_test_positive_fwerr_and_oversize_dcmd(struct kunit *test)
 	struct brcmf_bus bus_if = { .state = BRCMF_BUS_UP };
 	struct brcmf_pub *drvr;
 	struct brcmf_if ifp = {};
-	u8 buf[8] = {};
+	u8 buf[MAX_HEX_DUMP_LEN] = {};
 	u32 ret_len = 99;
 
-	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, drvr);
-	mutex_init(&drvr->proto_block);
-	drvr->bus_if = &bus_if;
-	drvr->proto = &proto;
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
 	proto.pd = &st;
 	ifp.drvr = drvr;
 
@@ -986,6 +986,19 @@ static void brcmf_fwil_test_positive_fwerr_and_oversize_dcmd(struct kunit *test)
 			brcmf_fil_cmd_data_set(&ifp, BRCMF_C_SET_VAR, buf,
 					       BRCMF_DCMD_MAXLEN + 1),
 			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_iovar_data_set(&ifp, "ver", buf,
+						 BRCMF_DCMD_MAXLEN + 1),
+			-EPERM);
+	ifp.bsscfgidx = 1;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_bsscfg_data_set(&ifp, "ver", buf,
+						  BRCMF_DCMD_MAXLEN + 1),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_xtlv_data_set(&ifp, "ver", 1, buf,
+						BRCMF_DCMD_MAXLEN + 1),
+			-EPERM);
 	KUNIT_EXPECT_EQ(test, st.calls, 0U);
 }
 
@@ -1019,11 +1032,7 @@ static void brcmf_fwil_test_invalid_names_bsscfg_and_null_data(struct kunit *tes
 						sizeof(buf)),
 			0U);
 
-	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, drvr);
-	mutex_init(&drvr->proto_block);
-	drvr->bus_if = &bus_if;
-	drvr->proto = &proto;
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
 	proto.pd = &st;
 	ifp.drvr = drvr;
 
