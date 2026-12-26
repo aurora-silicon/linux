@@ -647,8 +647,10 @@ static int adp_drm_bind(struct device *dev)
 		return err;
 
 	err = drm_dev_register(&adp->drm, 0);
-	if (err)
+	if (err) {
+		free_irq(adp->fe_irq, adp);
 		return err;
+	}
 
 	return 0;
 }
