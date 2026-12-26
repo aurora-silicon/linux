@@ -392,13 +392,15 @@ static void dcp_hdmi_unplug_work(struct work_struct *work)
 			} else {
 				if (hdmi->reassert_pending && level > 0 &&
 				    dcp_hdmi_blink_current(&hdmi->blink, &cur) &&
-				    hdmi->blink.held) {
+				    hdmi->blink.held &&
+				    time_before(jiffies, hdmi->blink.held +
+						msecs_to_jiffies(DCP_HDMI_HOLD_MS))) {
+					/* Keep the hold until firmware plugs back or it expires. */
 					retry = cur;
 					reassert = true;
-					dcp_hdmi_blink_drop(&hdmi->blink);
 				}
 				hdmi->reassert_pending = false;
-				action = reassert ? DCP_HDMI_BLINK_NONE :
+				action = reassert ? DCP_HDMI_BLINK_WAIT :
 					dcp_hdmi_blink_check(&hdmi->blink, level, jiffies, &cur);
 			}
 		}
@@ -431,8 +433,6 @@ static void dcp_hdmi_unplug_work(struct work_struct *work)
 				ret = dptxport_set_hpd(dcp->dptxport[0].service, true);
 		}
 		dev_info(dcp->dev, "HDMI: reassert DPTX HPD after firmware unplug: %d\n", ret);
-		if (!ret)
-			dcp_handle_hotplug_actions(dcp, DCP_HOTPLUG_NOTIFY);
 	}
 }
 
@@ -498,10 +498,11 @@ bool dcp_hdmi_replugged(struct apple_dcp *dcp)
 
 	guard(mutex)(&hdmi->unplug_lock);
 	dcp_hdmi_attachment(dcp, &cur);
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	scoped_guard(spinlock_irqsave, &hdmi->lock) {
 		held = dcp_hdmi_blink_replug(&hdmi->blink, &cur);
-	if (held)
-		hdmi->reassert_pending = false;
+		if (held)
+			hdmi->reassert_pending = false;
+	}
 	if (held) {
 		cancel_delayed_work(&hdmi->unplug_work);
 		dev_info(dcp->dev, "HDMI: DCP plugged the display again, its unplug is dropped\n");
