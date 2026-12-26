@@ -881,6 +881,13 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	pci_set_drvdata(pdev, c);
 	if (!PCI_FUNC(pdev->devfn)) {
 		c->pm_nb.notifier_call = centauri_pm_notify;
+		/*
+		 * Run after the HCI core's notifier (priority 0). The N1 restart
+		 * queued after a hibernation restore unbinds Beta, and a command
+		 * that the HCI core's resume sends once that began is never
+		 * answered: each one waits for the 2 s command timeout.
+		 */
+		c->pm_nb.priority = -1;
 		ret = register_pm_notifier(&c->pm_nb);
 		if (ret)
 			return ret;
