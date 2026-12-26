@@ -320,9 +320,9 @@ vm_fault_t ttm_bo_vm_dummy_page(struct vm_fault *vmf, pgprot_t prot)
 
 	pfn = page_to_pfn(page);
 
-	/* Prefault the entire VMA range right away to avoid further faults */
+	/* Cover every user PTE so a later access cannot fault again. */
 	for (address = vma->vm_start; address < vma->vm_end;
-	     address += PAGE_SIZE)
+	     address += mm_page_size(vma->vm_mm))
 		ret = vmf_insert_pfn_prot(vma, address, pfn, prot);
 
 	return ret;
@@ -473,9 +473,9 @@ int ttm_bo_vm_access(struct vm_area_struct *vma, unsigned long addr,
 		     void *buf, int len, int write)
 {
 	struct ttm_buffer_object *bo = vma->vm_private_data;
-	unsigned long offset = (addr) - vma->vm_start +
-		((vma->vm_pgoff - drm_vma_node_start(&bo->base.vma_node))
-		 << PAGE_SHIFT);
+	struct vm_page_offset pos = vma_page_offset_at(vma, addr);
+	unsigned long offset = pos.offset +
+		((pos.index - drm_vma_node_start(&bo->base.vma_node)) << PAGE_SHIFT);
 
 	return ttm_bo_access(bo, offset, buf, len, write);
 }
