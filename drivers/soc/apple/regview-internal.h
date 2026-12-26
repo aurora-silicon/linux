@@ -43,7 +43,16 @@ struct apple_regview {
 #define SPMI_MON_COUNTERS		1
 
 #if IS_ENABLED(CONFIG_APPLE_REGVIEW_KUNIT_TEST)
+struct resource;
 u32 apple_regview_stride(const struct apple_regview_range *r);
+bool apple_regview_reg_used(const struct apple_regview_hw *hw, unsigned int reg);
+void __iomem *apple_regview_ioremap_raw(phys_addr_t start, resource_size_t size,
+					bool nonposted);
+void apple_regview_iounmap_cb(void *base);
+int apple_regview_map_resource(struct device *dev,
+			       const struct apple_regview_hw *hw,
+			       unsigned int index, const struct resource *res,
+			       struct apple_regview_map *map);
 int apple_regview_check(const struct apple_regview *rv);
 int apple_regview_show(struct seq_file *s, void *unused);
 extern const struct of_device_id apple_regview_of_match[];

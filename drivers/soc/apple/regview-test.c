@@ -7,7 +7,11 @@
  * call the driver's own bounds check and seq_file show routine on the
  * driver's own register lists. No device is probed and no MMIO is touched.
  */
+#include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/device.h>
+#include <linux/ioport.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 
@@ -705,6 +709,144 @@ static void regview_test_check_null_and_empty(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_regview_check(&rv), -EINVAL);
 }
 
+struct regview_map_stub_state {
+	unsigned int map_calls;
+	unsigned int unmap_calls;
+	phys_addr_t last_start;
+	resource_size_t last_size;
+	bool last_nonposted;
+	bool fail_map;
+	void __iomem *fake_base;
+	void *last_unmapped;
+};
+
+static struct regview_map_stub_state *regview_map_stub_active;
+
+static void __iomem *regview_test_stub_ioremap(phys_addr_t start,
+					       resource_size_t size,
+					       bool nonposted)
+{
+	struct regview_map_stub_state *st = regview_map_stub_active;
+
+	st->map_calls++;
+	st->last_start = start;
+	st->last_size = size;
+	st->last_nonposted = nonposted;
+	if (st->fail_map)
+		return NULL;
+	return st->fake_base;
+}
+
+static void regview_test_stub_iounmap(void *base)
+{
+	struct regview_map_stub_state *st = regview_map_stub_active;
+
+	st->unmap_calls++;
+	st->last_unmapped = base;
+}
+
+static void regview_test_map_nonposted_zero_and_unused(struct kunit *test)
+{
+	const struct apple_regview_hw *spmi_mon =
+		regview_test_hw("apple,t8103-spmi-monitor");
+	const struct apple_regview_hw *t8112_mcc =
+		regview_test_hw("apple,t8112-mcc");
+	struct regview_map_stub_state st = {
+		.fake_base = (void __iomem *)0xdeadbeef0000UL,
+	};
+	struct device *dev;
+	void *group;
+	struct apple_regview_map maps[2] = {};
+	struct resource zero_res = DEFINE_RES_MEM(0x23d0d8e00ULL, 0);
+	struct resource bad_start = DEFINE_RES_MEM(0x23d0d8e02ULL, 0x100);
+	struct resource bad_size = DEFINE_RES_MEM(0x23d0d8e00ULL, 0x102);
+	struct resource reg0_np = {
+		.start = 0x23d0d8e00ULL,
+		.end = 0x23d0d8effULL,
+		.flags = IORESOURCE_MEM | IORESOURCE_MEM_NONPOSTED,
+	};
+	struct resource reg1_np = {
+		.start = 0x23d0d8400ULL,
+		.end = 0x23d0d84ffULL,
+		.flags = IORESOURCE_MEM | IORESOURCE_MEM_NONPOSTED,
+	};
+	struct resource reg1_posted = {
+		.start = 0x200000000ULL,
+		.end = 0x2000fffffULL,
+		.flags = IORESOURCE_MEM,
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, spmi_mon);
+	KUNIT_ASSERT_NOT_NULL(test, t8112_mcc);
+	KUNIT_EXPECT_FALSE(test, apple_regview_reg_used(spmi_mon, 0));
+	KUNIT_EXPECT_TRUE(test, apple_regview_reg_used(spmi_mon, 1));
+	KUNIT_EXPECT_FALSE(test, apple_regview_reg_used(t8112_mcc, 0));
+	KUNIT_EXPECT_TRUE(test, apple_regview_reg_used(t8112_mcc, 1));
+
+	dev = kunit_device_register(test, "apple-regview-map-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	regview_map_stub_active = &st;
+	kunit_activate_static_stub(test, apple_regview_ioremap_raw,
+				   regview_test_stub_ioremap);
+	kunit_activate_static_stub(test, apple_regview_iounmap_cb,
+				   regview_test_stub_iounmap);
+
+	/* Zero-size and unaligned resources are rejected before any ioremap. */
+	KUNIT_EXPECT_EQ(test,
+			apple_regview_map_resource(dev, spmi_mon, 0, &zero_res, &maps[0]),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			apple_regview_map_resource(dev, spmi_mon, 1, &zero_res, &maps[1]),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			apple_regview_map_resource(dev, spmi_mon, 1, &bad_start, &maps[1]),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			apple_regview_map_resource(dev, spmi_mon, 1, &bad_size, &maps[1]),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, st.map_calls, 0U);
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	/* Unreferenced reg[0] is validated and size-recorded, but left unmapped. */
+	KUNIT_ASSERT_EQ(test,
+			apple_regview_map_resource(dev, spmi_mon, 0, &reg0_np, &maps[0]),
+			0);
+	KUNIT_EXPECT_EQ(test, st.map_calls, 0U);
+	KUNIT_EXPECT_NULL(test, maps[0].base);
+	KUNIT_EXPECT_EQ(test, maps[0].size, (resource_size_t)0x100);
+
+	/* Referenced reg[1] with IORESOURCE_MEM_NONPOSTED maps non-posted. */
+	KUNIT_ASSERT_EQ(test,
+			apple_regview_map_resource(dev, spmi_mon, 1, &reg1_np, &maps[1]),
+			0);
+	KUNIT_EXPECT_EQ(test, st.map_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, st.last_nonposted);
+	KUNIT_EXPECT_EQ(test, st.last_start, (phys_addr_t)0x23d0d8400ULL);
+	KUNIT_EXPECT_EQ(test, st.last_size, (resource_size_t)0x100);
+	KUNIT_EXPECT_PTR_EQ(test, maps[1].base, st.fake_base);
+	KUNIT_EXPECT_EQ(test, maps[1].size, (resource_size_t)0x100);
+
+	/* Posted resource maps posted, and ioremap failure propagates -ENOMEM. */
+	KUNIT_ASSERT_EQ(test,
+			apple_regview_map_resource(dev, t8112_mcc, 1, &reg1_posted, &maps[1]),
+			0);
+	KUNIT_EXPECT_EQ(test, st.map_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, st.last_nonposted);
+
+	st.fail_map = true;
+	KUNIT_EXPECT_EQ(test,
+			apple_regview_map_resource(dev, t8112_mcc, 1, &reg1_posted, &maps[1]),
+			-ENOMEM);
+	KUNIT_EXPECT_NULL(test, maps[1].base);
+
+	/* Devres unwind unmaps the two successful mappings. */
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_EQ(test, st.unmap_calls, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, st.last_unmapped, (__force void *)st.fake_base);
+}
+
 static struct kunit_case regview_test_cases[] = {
 	KUNIT_CASE(regview_test_stride_default),
 	KUNIT_CASE(regview_test_check_exact_fit),
@@ -728,6 +870,7 @@ static struct kunit_case regview_test_cases[] = {
 	KUNIT_CASE(regview_test_check_alignment),
 	KUNIT_CASE(regview_test_check_4gib_wrap),
 	KUNIT_CASE(regview_test_check_null_and_empty),
+	KUNIT_CASE(regview_test_map_nonposted_zero_and_unused),
 	{}
 };
 
