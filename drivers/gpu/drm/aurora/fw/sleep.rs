@@ -1,0 +1,926 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Stage A/C sleep, hibernation freeze/thaw/restore, and warm restart paths.
+
+use super::*;
+
+impl Firmware {
+    #[inline(always)]
+    pub(crate) fn is_sleep_paused_or_parked(&self) -> bool {
+        crate::queue::sksm_idle_shrink_deferred(
+            self.sleep_paused.load(Ordering::Acquire),
+            self.sksm_parked.load(Ordering::Acquire),
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn unpause_sleep(&self) {
+        self.s2idle_paused.store(false, Ordering::Release);
+        self.sleep_refused.store(false, Ordering::Release);
+        self.sleep_paused.store(false, Ordering::Release);
+        self.progress.notify();
+        self.classic_wake_all_waiters();
+        /* A run that met the closed gate returned without arming the work again. */
+        if self.spec.is_classic()
+            && self.is_healthy()
+            && !self.shutdown_done.load(Ordering::Acquire)
+        {
+            self.arm_classic_trim();
+        }
+    }
+
+    pub(super) fn stage_a_mmio_supported(&self) -> bool {
+        let asc = if self.asc_base.is_null() { 0 } else { self.asc_size };
+        let sgx = if self.sgx_base.is_null() { 0 } else { self.sgx_size };
+        cfg!(CONFIG_APPLE_SOC_SLEEP) && crate::sleep::supported(self.spec)
+            && crate::sleep::mmio_supported(self.spec, asc, sgx)
+    }
+
+    fn stage_a_supported(&self) -> bool {
+        self.stage_a_mmio_supported() && shim::stage_a_supported(
+            self.raw_dev, crate::sleep::policy_flags(self.spec),
+            crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role)),
+        )
+    }
+
+    pub(crate) fn stage_a_available(&self) -> bool {
+        self.stage_a_supported() && self.stage_a.lock().can_restart(self.spec)
+    }
+
+    /// Asked before a deep sleep starts: this GPU's firmware can't be stopped for one, or it has
+    /// crashed.
+    pub(crate) fn stage_a_vetoes_deep(&self) -> bool {
+        let supported =
+            crate::sleep::live_clients_supported(self.spec) && self.stage_a_available();
+        let can_stop =
+            crate::sleep::can_stop_for_deep(supported, self.is_healthy(), self.stopped());
+        self.stage_a.lock().vetoes_deep(can_stop)
+    }
+
+    fn settled_quarantined_sksm(&self) -> u32 {
+        if self.spec.is_classic_or_tier3() { return 0; }
+        let killed = |c| self.was_cookie_killed(c);
+        let comp = self.quarantined_sksm_comp.lock().iter().flatten()
+            .filter(|g| g.lets_firmware_stop(killed))
+            .filter(|g| !self.channel_ack_pending(&[g.qid], false))
+            .count();
+        let render = self.quarantined_sksm_render.lock().iter().flatten()
+            .filter(|g| g.lets_firmware_stop(killed))
+            .filter(|g| !self.channel_ack_pending(&g.qids(), false))
+            .count();
+        (comp + render) as u32
+    }
+
+    /// Sends the kills held back for other programs and gives what is in quarantine a short time
+    /// to leave it, now that the GPU is drained. No sweep starts after the limit.
+    fn stage_a_settle_quarantine(&self) {
+        const TICK_MS: i64 = 5;
+        const LIMIT_NS: u64 = 250_000_000;
+        if self.spec.is_classic_or_tier3() { return; }
+        let start = shim::timer_ns();
+        while self.sksm_quarantine_waiting.sweep_due() || !self.held_kills.lock().is_empty() {
+            self.reclaim_quarantined_sksm();
+            fsleep(Delta::from_millis(TICK_MS));
+            if shim::timer_ns().saturating_sub(start) >= LIMIT_NS || !self.is_healthy() { return; }
+        }
+    }
+
+    /// Firmware stopped with these graphs unfit for reuse: kick items unread or the pool not
+    /// settled. Nothing after the restart can tell when they are, so they stay mapped and take
+    /// their slots until the driver stops firmware for good.
+    fn stage_a_hold_quarantine(&self) {
+        let waiting = &self.sksm_quarantine_waiting;
+        for g in self.quarantined_sksm_comp.lock().iter_mut().flatten() {
+            if waiting.hold(&mut g.held_until_stop) {
+                self.note_quarantine_held(false);
+            }
+        }
+        for g in self.quarantined_sksm_render.lock().iter_mut().flatten() {
+            if waiting.hold(&mut g.held_until_stop) {
+                self.note_quarantine_held(true);
+            }
+        }
+    }
+
+    pub(crate) fn stage_a_quiescence(&self) -> crate::sleep::StageAQuiescence {
+        fn count_some<T, S, const N: usize>(m: &Mutex<S>) -> u32
+        where
+            S: core::ops::Deref<Target = [Option<T>; N]>,
+        {
+            m.lock().iter().filter(|e| e.is_some()).count() as u32
+        }
+        let settled_sksm = self.settled_quarantined_sksm();
+        crate::sleep::StageAQuiescence {
+            settled_sksm,
+            open_files: self.open_files.load(Ordering::Acquire), live_vms: self.uat.live_vms(),
+            active_kicks: self.kick_in_flight.load(Ordering::Acquire),
+            quarantined_classic_comp: count_some(&self.quarantined_classic_comp),
+            quarantined_classic_render: count_some(&self.quarantined_classic_render),
+            quarantined_sksm_comp: count_some(&self.quarantined_sksm_comp),
+            quarantined_sksm_render: count_some(&self.quarantined_sksm_render),
+            held_kills: self.held_kills.lock().len() as u32,
+            address_space_leaked: self.uat.address_space_leaked(),
+            recovery_active: self.is_classic_recovering(), healthy: self.is_healthy(),
+            stopped: self.stopped(),
+        }
+    }
+
+    pub(crate) fn stage_a_arm(&self) -> Result<u64> {
+        let mut g = self.stage_a.lock();
+        let q = self.stage_a_quiescence();
+        let supported = self.stage_a_supported() && g.can_restart(self.spec);
+        g.arm(supported, q, shim::sleep_resume_count())
+    }
+
+    pub(crate) fn stage_a_cancel(&self) -> Result { self.stage_a.lock().cancel() }
+
+    pub(crate) fn stage_a_status(
+        &self, ) -> ( &'static str, u64, u64, u64, crate::sleep::StageAQuiescence, &'static str,
+    ) {
+        let g = self.stage_a.lock();
+        let q = self.stage_a_quiescence();
+        (
+            g.state_name(), g.restart_count(), g.epoch(), shim::sleep_resume_count(), q,
+            g.last_outcome(),
+        )
+    }
+
+    pub(crate) fn stage_a_holds_genpd_noirq(&self) -> bool {
+        let via_fw = shim::pm_suspend_via_firmware();
+        let prep = self.spec.sleep_stop == crate::chip::SleepStop::Prepare;
+        self.stage_a.lock().holds_genpd_noirq_for(via_fw, prep)
+    }
+
+    fn sleep_peer(&self, role: crate::sleep::Asc) -> shim::SleepPeer {
+        let (rtk, mbox) = match role {
+            crate::sleep::Asc::Gfx => (&self.rtk_pri, self.mbox_pri),
+            crate::sleep::Asc::Gfx1 => (&self.rtk_sec, self.mbox_sec),
+        };
+        shim::SleepPeer {
+            rtk: rtk.load(Ordering::Acquire) as usize as *mut bindings::apple_rtkit, mbox,
+        }
+    }
+
+    /// Saves the SGX SRAM and stops the firmware in `.prepare`. An error means it still runs.
+    fn stage_a_stop_now(&self, peers: [shim::SleepPeer; 2]) -> Result<*mut c_void> {
+        // The stop saves the GFX word with automatic PM off, so the restart raises the domain
+        // to stay on until the SRAM is back and the firmware runs.
+        if crate::sleep::stop_holds_gpu(self.spec) { self.pause_auto_pm()?; }
+        if let Some(sram) = self.spec.sleep_sram {
+            if self.sgx_base.is_null() { return Err(ENODEV); }
+            let snap = crate::sleep::SramSnapshot::save(self.sgx_size, sram, |off| {
+                // SAFETY: SramSnapshot::save verified offset + save_len <= sgx_size.
+                unsafe { shim::readq(self.sgx_base.add(off)) }
+            })?;
+            *self.stage_a_sram.lock() = Some(snap);
+        }
+        shim::sleep_stop_now(self.raw_dev, crate::sleep::policy_flags(self.spec), peers)
+    }
+
+    fn stage_a_register_stop(&self, allow_live: bool) -> Result<*mut c_void> {
+        if !self.stage_a_mmio_supported() { return Err(ENODEV); }
+        let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
+        let null = core::ptr::null_mut();
+        if self.spec.is_classic_or_tier3() {
+            if self.any_work_in_flight() || self.kick_in_flight.load(Ordering::Acquire) != 0 {
+                return Err(EBUSY);
+            }
+            if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
+                let stopped = self.stage_a_stop_now(peers);
+                if stopped.is_err() {
+                    *self.stage_a_sram.lock() = None;
+                    if crate::sleep::stop_holds_gpu(self.spec) { self.enable_auto_pm(); }
+                }
+                return stopped;
+            }
+            let runtime = if self.spec.is_tier3() {
+                let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+                if let Err(e) = rt.sleep_prepare(&self.crashed) {
+                    if !rt.healthy.load(Ordering::Acquire) {
+                        self.fail_stop("Tier 3 sleep preparation lost device health");
+                    }
+                    return Err(e);
+                }
+                Some(rt)
+            } else { None };
+            let result = shim::sleep_commit_prepare(
+                self.raw_dev, crate::sleep::policy_flags(self.spec), peers, null, null,
+            );
+            if result.is_err() {
+                if let Some(rt) = runtime {
+                    if rt.sleep_complete(false, &self.crashed).is_err() {
+                        self.fail_stop("Tier 3 sleep rollback failed");
+                    }
+                }
+            }
+            return result;
+        }
+        let ack = self.channel_acks.lock();
+        let pending = ack.head != ack.tail || ack.overflow.iter().any(|&v| v != 0);
+        drop(ack);
+        let tvb = self.sksm_tvb_queue.lock();
+        let pending = pending || tvb.head != tvb.tail;
+        drop(tvb);
+        let idle_fl_pending =
+            sksm_idle_render_freelist_release(self.spec) && self.idle_fl.lock().has_pending();
+        let pending = pending || idle_fl_pending;
+        if pending || self.any_work_in_flight() { return Err(EBUSY); }
+        let phase_off = sksm_recovery_phase_off(self.spec);
+        let store = self.init_store.lock();
+        let data = &store.as_ref().ok_or(ENODEV)?.data;
+        if data.priv_cluster.cpu.is_null() || phase_off + 4 > data.priv_cluster.size {
+            return Err(ENODEV);
+        }
+        let dual = self.spec.has_flag(CHIP_F_DUAL_ASC);
+        // SAFETY: `phase_off + 4 <= priv_cluster.size` and active event states live for
+        // the device lifetime. Neither event consumer runs while parked.
+        unsafe {
+            let phase = data.priv_cluster.cpu.add(phase_off).cast::<u32>();
+            if core::ptr::read_volatile(phase) != 0 { return Err(EBUSY); }
+            let ev_count = if dual { 2 } else { 1 };
+            for st in [data.event_state, data.sec_event_state].into_iter().take(ev_count) {
+                if st.is_null() || core::ptr::read_volatile(&raw const (*st).consumer)
+                        != core::ptr::read_volatile(&raw const (*st).producer) {
+                    return Err(EBUSY);
+                }
+            }
+        }
+        let primary = data.pri_ctrl_state;
+        let secondary = data.sec_ctrl_state;
+        drop(store);
+        /*
+         * `work_reserved` may be set: a kick reserves its room before it waits at the gate, and
+         * tries again after the sleep. Only a kick inside the gate writes to a ring.
+         */
+        let tx = self.sksm_tx.lock();
+        let work = tx.work_states.iter().copied().zip(tx.work_prod);
+        let ctrl_count = if dual { 2 } else { 1 };
+        let control = [(primary, tx.devctl_prod), (secondary, 1)].into_iter().take(ctrl_count);
+        for (st, prod) in Iterator::chain(control, work) {
+            if st.is_null() { return Err(ENODEV); }
+            // SAFETY: init_store owns these WC states throughout the warm session.
+            let (cons, done, published) = unsafe {
+                (
+                    u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
+                    u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
+                    u32::from_le(core::ptr::read_volatile(&raw const (*st).producer)),
+                )
+            };
+            if cons != published || done != published || published != prod { return Err(EBUSY); }
+        }
+        drop(tx);
+        let q = self.stage_a_quiescence();
+        if !(if allow_live {
+            q.is_quiescent_live()
+        } else {
+            q.is_quiescent()
+        }) { return Err(EBUSY); }
+        let (bridge, gating) = if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+            // SAFETY: both bridge words and the lower gating offset are inside the
+            // bound SGX mapping, which stays pinned until after commit_finish.
+            unsafe {
+                (
+                    self.sgx_base.add(regs::SGX_G17_BRIDGE_CTRL_0),
+                    self.sgx_base.add(regs::SGX_G17_GATING_CTRL),
+                )
+            }
+        } else {
+            (null, null)
+        };
+        shim::sleep_commit_prepare(
+            self.raw_dev, crate::sleep::policy_flags(self.spec), peers, bridge, gating,
+        )
+    }
+
+    fn stage_a_pause_sksm(&self) {
+        self.sksm_parked.store(true, Ordering::Release);
+        drop(self.event_lock.lock());
+        for work in [&self.event_pass_work, &self.sksm_event_work, &self.feed_work] {
+            shim::work_disable(load_ptr(work));
+        }
+        let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
+        shim::work_flush(load_ptr(&self.classic_recovery_work));
+        for dw in [
+            self.channel_ack_work(), self.sksm_scrub_work(), self.sksm_shrink_work(),
+            self.m5_idle_work(),
+        ] {
+            shim::delayed_work_cancel(dw);
+        }
+        {
+            let _tx = self.sksm_tx.lock();
+            self.release_m5_gating_hold();
+        }
+        self.stop_m5_thermal();
+        self.m5_effort.lock().reset();
+        let ctx = self.clpc_ctx.lock().clone();
+        if let Some(ctx) = ctx {
+            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false);
+        }
+    }
+
+    fn stage_a_resume_workers(&self) {
+        if self.spec.is_tier3() {
+            shim::work_enable(load_ptr(&self.feed_work));
+            shim::work_enable(load_ptr(&self.tier3_event_work));
+            queue_work(&self.tier3_event_work);
+            return;
+        }
+        if self.spec.is_classic() {
+            shim::work_enable(load_ptr(&self.classic_doorbell_work));
+            shim::work_enable(load_ptr(&self.feed_work));
+            self.classic_power_service(false);
+            shim::delayed_work_arm(self.classic_scrub_work(), 1);
+            self.classic_wake_all_waiters();
+            return;
+        }
+        self.restore_clpc_effort();
+        for work in [&self.feed_work, &self.sksm_event_work, &self.event_pass_work] {
+            shim::work_enable(load_ptr(work));
+        }
+        self.sksm_parked.store(false, Ordering::Release);
+        self.request_event_pass();
+        queue_work(&self.sksm_event_work);
+        self.arm_sksm_scrub();
+        self.arm_sksm_idle_shrink(Delta::from_millis(1));
+    }
+
+    fn stage_a_sksm_rings(&self, restore: bool) -> Result {
+        let store = self.init_store.lock();
+        let owned = store.as_ref().ok_or(ENODEV)?;
+        let bundle_obj = owned.bundle_idx.and_then(|i| owned._objs.get(i)).ok_or(ENODEV)?;
+        let rings = [
+            owned.comp_ring0_idx.and_then(|i| owned._objs.get(i)).ok_or(ENODEV)?,
+            owned.comp_ring1_idx.and_then(|i| owned._objs.get(i)).ok_or(ENODEV)?,
+        ];
+        let is_c26 = self.spec.is_common26_graph();
+        if !is_c26 && rings.map(|r| r.lower_va) != initdata::LOW_COMPLETION_RINGS { return Err(EIO); }
+        let (bundle, completion) = sksm_ring_ptes(self.spec);
+        let upper = [(bundle_obj, bundle), (rings[0], completion), (rings[1], completion)];
+        let unmap = || {
+            if is_c26 {
+                self.uat.unmap_lower_fw_ranges(&[(
+                    initdata::COMMON26_LOW_COMP_BASE,
+                    rings[0].size as u64,
+                )]);
+            } else {
+                self.uat.unmap_lower_fw_ranges(&rings.map(|r| (r.lower_va, r.size as u64)));
+            }
+            for (obj, _) in upper {
+                self.uat.unmap_kernel_fw_range(
+                    obj.gpu_va.wrapping_sub(self.spec.ttb1_base), obj.size as u64,
+                );
+            }
+            self.uat.sync_and_mirror();
+        };
+        if !restore {
+            unmap();
+            return Ok(());
+        }
+        // PublishedRoots is already adopted. Cold adoption would clear live L1 entries.
+        for (obj, attrs) in upper {
+            let va = obj.gpu_va.wrapping_sub(self.spec.ttb1_base);
+            self.uat.map_kernel_fw_pages(va, &obj.pages, attrs).inspect_err(|_| unmap())?;
+        }
+        if is_c26 {
+            self.uat
+                .map_lower_fw_pages(
+                    initdata::COMMON26_LOW_COMP_BASE,
+                    &rings[0].pages,
+                    PTE_GPU_SHARED_RW,
+                )
+                .inspect_err(|_| unmap())?;
+        } else {
+            for ring in rings {
+                self.uat.map_lower_fw_pages(ring.lower_va, &ring.pages, PTE_GPU_SHARED_RW)
+                    .inspect_err(|_| unmap())?;
+            }
+        }
+        self.uat.sync_and_mirror();
+        Ok(())
+    }
+
+    fn stage_a_park_sksm(&self, allow_live: bool) -> Result {
+        if self.spec.has_flag(CHIP_F_DUAL_ASC) {
+            // SAFETY: the provider owns this live secondary mailbox and commit stopped its CPU.
+            to_result(unsafe {
+                bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_sec.cast())
+            })?;
+        }
+        // SAFETY: the provider owns this live primary mailbox and commit stopped its CPU.
+        to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_pri.cast()) })?;
+        self.stage_a_hold_quarantine();
+        self.clear_idle_fl_slots();
+        self.sksm_comp_graphs.lock().clear();
+        self.sksm_render_graphs.lock().graphs.clear();
+        self.killed_sched_pages.lock().pages.clear();
+        if !allow_live && !self.pool.all_cached_retained() { return Err(EBUSY); }
+        if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+            self.stage_a_sksm_rings(false)?;
+        }
+        Ok(())
+    }
+
+    fn stage_a_warm_restart_sksm(&self, saved: u32) -> Result {
+        use crate::sleep::WakeStep;
+        if !self.stage_a_supported() || !self.is_healthy() || self.stopped() { return Err(ENODEV); }
+        let _guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
+        let dual = self.spec.has_flag(CHIP_F_DUAL_ASC);
+        let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
+        if peers[0].rtk.is_null() || (dual && peers[1].rtk.is_null()) { return Err(ENODEV); }
+        let peer_for = |role| match role {
+            crate::sleep::Asc::Gfx => peers[0],
+            crate::sleep::Asc::Gfx1 => peers[1],
+        };
+        let policy = crate::sleep::policy_flags(self.spec);
+        let has_bridge = self.spec.has_flag(CHIP_F_FABRIC_BRIDGE);
+        crate::sleep::wake_sksm(self.spec, |step| {
+            match step {
+                WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved, policy)?,
+                WakeStep::Bridge => {
+                    self.sksm_preboot_hw_setup()?;
+                    for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
+                        // SAFETY: stage_a_register_stop checked both SGX offsets.
+                        if unsafe { bindings::readl(self.sgx_base.add(off).cast()) } & 1 == 0 {
+                            return Err(EIO);
+                        }
+                    }
+                }
+                WakeStep::Auto => shim::sleep_power_auto_on(self.raw_dev, saved)?,
+                WakeStep::Pmp => shim::sleep_pmp_restore(self.raw_dev, has_bridge)?,
+                WakeStep::Gating => {
+                    self.m5_gating_held.store(false, Ordering::Release);
+                    self.debugfs_state.set_gating_held(false);
+                    self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
+                    shim::dsb_sy();
+                }
+                WakeStep::Rings => self.stage_a_sksm_rings(true)?,
+                WakeStep::Restart(role) => {
+                    let peer = peer_for(role);
+                    // SAFETY: both RTKit handles are pinned from probe. Warm HELLO retains
+                    // the endpoints and InitData, so never send a second cold initialization.
+                    to_result(unsafe { bindings::apple_rtkit_warm_restart(peer.rtk) })?;
+                    shim::mbox_start_cpu(peer.mbox)?;
+                    // SAFETY: the corresponding mailbox has asserted RUN.
+                    to_result(unsafe { bindings::apple_rtkit_boot(peer.rtk) })?;
+                }
+                WakeStep::PowerOnDone(role) => {
+                    // SAFETY: both live peers completed HELLO with their doorbell endpoints.
+                    unsafe {
+                        rtkit_send(
+                            peer_for(role).rtk, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE,
+                        )
+                    }?;
+                }
+            }
+            if !self.is_healthy() { return Err(EIO); }
+            Ok(())
+        })?;
+        self.pool.reset_cached_released();
+        self.sksm_tx.lock().control_released = 0;
+        self.sksm_compute_active.store(false, Ordering::Release);
+        self.reset_statistics();
+        self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
+        self.stage_a_resume_workers();
+        Ok(())
+    }
+
+    /// Jobs firmware has not finished, and the number of queues they are on.
+    fn work_left(&self) -> (usize, usize) {
+        let slots = self.slots.lock();
+        self.active_slots.snapshot().iter().filter_map(|idx| slots[idx].as_ref())
+            .map(|ent| ent.slot.in_flight()).filter(|&n| n > 0)
+            .fold((0, 0), |(jobs, queues), n| (jobs + n, queues + 1))
+    }
+
+    fn stage_c_drain(&self) -> Result {
+        const DRAIN_TICK_MS: u32 = 5;
+        self.sleep_drained.store(false, Ordering::Release);
+        self.sleep_paused.store(true, Ordering::Release);
+        self.v26_temp_epoch_gen.store(0, Ordering::Release);
+        self.v26_temp_need_bump.store(true, Ordering::Release);
+        {
+            let mut st = self.agx_stats.lock();
+            let v = st.pstate_epoch.end_epoch(false);
+            self.pstate.view.store(v, Ordering::Release);
+            st.invalidate();
+        }
+        /* Pairs with the fence in `kick_gate_inner`. */
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let mut wait = crate::sleep::DrainWait::new();
+        loop {
+            if !self.is_healthy() || self.stopped() {
+                self.unpause_sleep();
+                return Err(EIO);
+            }
+            if self.kick_in_flight.load(Ordering::Acquire) == 0 && !self.any_work_in_flight() {
+                self.sleep_drained.store(true, Ordering::Release);
+                /* A reply that passed the gate before this is counted in `kick_in_flight`. */
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if self.kick_in_flight.load(Ordering::Acquire) == 0 { return Ok(()); }
+                self.sleep_drained.store(false, Ordering::Release);
+            }
+            let (jobs, queues) = self.work_left();
+            if !wait.keep_waiting(jobs, DRAIN_TICK_MS) {
+                if let Some(dev) = self.dev() {
+                    dev_warn!(
+                        dev,
+                        "not going to sleep: {} jobs on {} queues still on the GPU after {} ms\n",
+                        jobs, queues, wait.waited_ms()
+                    );
+                }
+                self.unpause_sleep();
+                return Err(EBUSY);
+            }
+            fsleep(Delta::from_millis(i64::from(DRAIN_TICK_MS)));
+        }
+    }
+
+    fn stage_a_pause_workers(&self) {
+        shim::delayed_work_cancel(load_ptr(&self.progress_watchdog));
+        shim::hrtimer_cancel(load_ptr(&self.tier3_recheck_timer));
+        shim::hrtimer_cancel(load_ptr(&self.classic_coalesce_timer));
+        if self.spec.is_classic() {
+            if self.is_healthy() {
+                self.flush_classic_tx_coalesced();
+            } else {
+                self.discard_classic_tx_coalesced();
+            }
+            shim::work_disable(load_ptr(&self.classic_doorbell_work));
+            self.classic_doorbell_retry_mask.store(0, Ordering::Release);
+        }
+        shim::delayed_work_cancel(self.classic_power_work());
+        shim::delayed_work_cancel(self.classic_scrub_work());
+        shim::delayed_work_cancel(self.classic_waiter_work());
+        if self.spec.is_classic() {
+            {
+                let mut p = self.classic_power.lock();
+                let _ = self.feed.take_clpc_exec();
+                p.clpc_busy.clear_active();
+                self.classic_power_steady.store(0, Ordering::Release);
+            }
+            shim::work_disable(load_ptr(&self.feed_work));
+            let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
+        } else {
+            self.sksm_clpc_busy_clear();
+        }
+        self.force_clear_pmp_gpu_busy();
+        let ctx = self.clpc_ctx.lock().clone();
+        if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
+        if self.spec.is_tier3() {
+            shim::work_disable(load_ptr(&self.tier3_event_work));
+            shim::hrtimer_cancel(load_ptr(&self.tier3_recheck_timer));
+            shim::work_disable(load_ptr(&self.feed_work));
+            let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
+        } else if !self.spec.is_classic() {
+            self.stage_a_pause_sksm();
+        }
+    }
+
+    pub(crate) fn hib_freeze(&self) -> Result {
+        let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+        let healthy = self.is_healthy() && !self.stopped();
+        match crate::sleep::hib_freeze_action(cur, healthy) {
+            crate::sleep::HibFreezeAction::Noop => Ok(()),
+            crate::sleep::HibFreezeAction::Quiesce => {
+                self.stage_c_drain()?;
+                self.stage_a_pause_workers();
+                self.hib_state.store(crate::sleep::HibState::Frozen as u8, Ordering::Release);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn hib_holds_genpd_noirq(&self) -> bool {
+        let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+        crate::sleep::hib_holds_genpd_noirq(cur, self.is_healthy())
+    }
+
+    pub(crate) fn hib_thaw(&self) {
+        let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+        if matches!(
+            crate::sleep::hib_thaw_action(cur, self.is_healthy()),
+            crate::sleep::HibRestoreAction::ThawInPlace
+        ) {
+            self.hib_state.store(crate::sleep::HibState::Running as u8, Ordering::Release);
+            self.stage_a_resume_workers();
+            self.unpause_sleep();
+        }
+    }
+
+    pub(crate) fn hib_restore_noirq(&self, restored_cold: i32) {
+        let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+        if matches!(
+            crate::sleep::hib_restore_action(cur, restored_cold, self.is_healthy()),
+            crate::sleep::HibRestoreAction::ContainCold
+        ) {
+            self.hib_state.store(crate::sleep::HibState::Contained as u8, Ordering::Release);
+            self.sleep_paused.store(true, Ordering::Release);
+            self.crashed.store(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn hib_restore(&self, restored_cold: i32) {
+        let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+        match crate::sleep::hib_restore_action(cur, restored_cold, self.is_healthy()) {
+            crate::sleep::HibRestoreAction::ContainCold => {
+                self.hib_state.store(crate::sleep::HibState::Contained as u8, Ordering::Release);
+                self.crashed.store(1, Ordering::Release);
+                self.fail_stop_with(
+                    ENODEV,
+                    "hibernation cold restore: GPU firmware lost; contained until reboot",
+                );
+            }
+            crate::sleep::HibRestoreAction::ThawInPlace => self.hib_thaw(),
+            crate::sleep::HibRestoreAction::Noop => {}
+        }
+    }
+
+    pub(crate) fn stage_a_prepare(&self) -> Result {
+        let via_fw = shim::pm_suspend_via_firmware();
+        let allow_auto_live = via_fw && crate::sleep::live_clients_supported(self.spec)
+            && self.stage_a_available();
+        let paused_live = if allow_auto_live && self.stage_a.lock().allows_open() {
+            self.stage_c_drain()?;
+            self.stage_a_settle_quarantine();
+            true
+        } else { false };
+        let action = {
+            let mut g = self.stage_a.lock();
+            let q = self.stage_a_quiescence();
+            match g.begin_prepare_live(via_fw, q, shim::sleep_resume_count(), allow_auto_live) {
+                Ok(act) => act,
+                Err(e) => {
+                    drop(g);
+                    if paused_live { self.unpause_sleep(); }
+                    return Err(e);
+                }
+            }
+        };
+        match action {
+            crate::sleep::PrepareAction::SkipNonFirmware => {
+                if paused_live { self.unpause_sleep(); }
+                /*
+                 * Drain executing GPU work and release apple-pmgr-misc / CLPC
+                 * busy holds in .prepare before apple-pmgr-misc .suspend
+                 * closes GPU busy admission.
+                 */
+                if self.is_healthy() && !self.stopped() {
+                    self.stage_c_drain()?;
+                    self.s2idle_paused.store(true, Ordering::Release);
+                }
+                shim::delayed_work_cancel(self.classic_power_work());
+                self.classic_power.lock().sksm_clpc_deadline_ns = None;
+                let ctx = self.clpc_ctx.lock().clone();
+                if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
+                Ok(())
+            }
+            crate::sleep::PrepareAction::KeepParked => {
+                // Firmware already idled this domain before the first commit.
+                if self.spec.is_tier3() { return Ok(()); }
+                let res = shim::sleep_power_lower(
+                    self.raw_dev, crate::sleep::policy_flags(self.spec),
+                );
+                if res.is_err() {
+                    self.stage_a.lock().park_failed();
+                    self.fail_stop("Stage A dark-wake re-sleep power lower failed");
+                }
+                res
+            }
+            crate::sleep::PrepareAction::ArmCommitStop { .. } => {
+                self.stage_a_pause_workers();
+                match self.stage_a_register_stop(paused_live) {
+                    Ok(commit) => {
+                        store_ptr(&self.stage_a_commit, commit);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        if self.is_healthy() { self.stage_a_resume_workers(); }
+                        self.stage_a.lock().abort_prepare_before_commit();
+                        if paused_live { self.unpause_sleep(); }
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The system suspend is over and user space runs again. `.complete` has restarted the GPU
+    /// unless a dark wake parked it and the sleep after that failed before this device's
+    /// `.prepare`: then `.complete` did not run again, and every submission waits for the restart.
+    pub(crate) fn stage_a_post_suspend(&self) {
+        if !self.stage_a.lock().is_parked() { return; }
+        if let Some(dev) = self.dev() {
+            dev_warn!(dev, "dark wake over without a resume: restarting the GPU now\n");
+        }
+        self.stage_a_complete();
+    }
+
+    pub(crate) fn stage_a_complete(&self) {
+        let commit: *mut c_void = swap_ptr(&self.stage_a_commit);
+        let auto_live = self.stage_a.lock().is_auto_live();
+        let mut saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
+        let (commit_ran, commit_ok) = if commit.is_null() {
+            (false, false)
+        } else {
+            let (ran, ok) = shim::sleep_commit_finish(commit, &mut saved_ps);
+            let stopped = ran && ok
+                && (self.spec.is_classic_or_tier3() || self.stage_a_park_sksm(auto_live).is_ok());
+            if stopped {
+                if !self.spec.is_tier3() && self.pool.all_cached_retained() {
+                    self.pool.release_cached();
+                }
+                self.stage_a_saved_ps.store(saved_ps, Ordering::Release);
+            }
+            (ran, stopped)
+        };
+        let resumed_via_fw = shim::pm_resume_via_firmware();
+        let post_resume_count = shim::sleep_resume_count();
+        let dark_wake = shim::pm_dark_wake();
+        let prep = self.spec.sleep_stop == crate::chip::SleepStop::Prepare;
+        let action = self.stage_a.lock().on_complete_for(
+            commit_ran, commit_ok, resumed_via_fw, post_resume_count, dark_wake, prep,
+        );
+        match action {
+            crate::sleep::CompleteAction::Noop => {
+                if self.s2idle_paused.swap(false, Ordering::AcqRel) {
+                    self.unpause_sleep();
+                }
+            }
+            crate::sleep::CompleteAction::DeferDarkWake => {}
+            crate::sleep::CompleteAction::ParkRefused => self.stage_a_park_refused(),
+            crate::sleep::CompleteAction::AbortedBeforeStop => {
+                if self.spec.is_tier3() {
+                    let rt = self.tier3.lock().clone();
+                    let res = rt.ok_or(ENODEV).and_then(|r| r.sleep_complete(false, &self.crashed));
+                    if res.is_err() {
+                        self.fail_stop("Tier 3 sleep abort failed");
+                        self.unpause_sleep();
+                        return;
+                    }
+                }
+                let hib = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+                if matches!(hib, crate::sleep::HibState::Running) && self.is_healthy() {
+                    self.stage_a_resume_workers();
+                    self.unpause_sleep();
+                }
+            }
+            crate::sleep::CompleteAction::PinFailed { reason } => {
+                if let Some(dev) = self.dev() {
+                    dev_err!(
+                        dev, "Stage A S2R restart pinned closed ({}): keeping module pinned\n",
+                        reason,
+                    );
+                }
+                self.fail_stop(reason);
+                self.unpause_sleep();
+            }
+            crate::sleep::CompleteAction::WarmRestart { generation } => {
+                let res = if self.spec.is_tier3() {
+                    self.stage_a_warm_restart_tier3()
+                } else if self.spec.is_classic() {
+                    self.stage_a_warm_restart_classic()
+                } else { self.stage_a_warm_restart_sksm(saved_ps) };
+                let ok = res.is_ok();
+                self.stage_a.lock().finish_restart(ok);
+                if !ok { self.fail_stop("Stage A/C S2R warm restart failed"); }
+                self.unpause_sleep();
+                if let Some(dev) = self.dev() {
+                    match res {
+                        Ok(()) => dev_info!(
+                            dev, "Stage A S2R warm restart gen={} complete (resumes={})\n",
+                            generation, post_resume_count,
+                        ),
+                        Err(e) => dev_err!(
+                            dev, "Stage A S2R warm restart gen={} failed ({:?}): pinned closed\n",
+                            generation, e,
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Powers the GPU on again after a stop, with automatic PM still off.
+    fn stage_a_raise_domain(&self) -> Result {
+        shim::g16_tvm_enable(self.raw_dev)?;
+        shim::sleep_power_raise(
+            self.raw_dev, self.stage_a_saved_ps.load(Ordering::Acquire),
+            crate::sleep::policy_flags(self.spec),
+        )
+    }
+
+    /// Keeps the firmware stopped after a refused sleep and fails all GPU work until a real wake
+    /// restarts it. The GPU goes back on for the driver's register reads, without automatic PM:
+    /// no firmware is there to keep it on.
+    fn stage_a_park_refused(&self) {
+        if let Err(e) = self.stage_a_raise_domain() {
+            self.stage_a.lock().park_failed();
+            if let Some(dev) = self.dev() {
+                dev_err!(dev, "GPU power not back on after a refused sleep: {:?}\n", e);
+            }
+            self.fail_stop("Stage A refused sleep: GPU domain lost");
+            self.unpause_sleep();
+            return;
+        }
+        self.sleep_refused.store(true, Ordering::Release);
+        /* Work kept for later fails now: nothing else wakes it before the next sleep. */
+        self.progress.notify();
+        self.classic_wake_all_waiters();
+        if let Some(dev) = self.dev() {
+            dev_warn!(
+                dev,
+                "sleep refused with the GPU firmware stopped: GPU work fails until the next deep sleep\n"
+            );
+        }
+    }
+
+    fn stage_a_warm_restart_tier3(&self) -> Result {
+        if !self.stage_a_supported() || !self.is_healthy() || self.stopped() { return Err(ENODEV); }
+        let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+        let guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
+        // SAFETY: stage_a_supported checked the live ASC mapping through CPU_STATUS.
+        let cpu = unsafe { self.asc_base.add(regs::ASC_CPU_CONTROL) };
+        shim::rtkit_sleep_return(guard.ptr, cpu)?;
+        rt.sleep_complete(true, &self.crashed)?;
+        self.reset_gen.fetch_add(1, Ordering::AcqRel);
+        self.stage_a_resume_workers();
+        Ok(())
+    }
+
+    fn stage_a_warm_restart_classic(&self) -> Result {
+        if !self.stage_a_supported() || !self.is_healthy() || self.stopped() { return Err(ENODEV); }
+        let guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
+        let rtk = guard.ptr;
+        {
+            let mut guard = self.classic_base_bound.lock();
+            *guard = ScsBinding::NONE;
+            self.classic_base_bound_ptr.store(0, Ordering::Release);
+            self.classic_base_has_replaced.store(false, Ordering::Release);
+        }
+        **self.classic_scs_bound.lock() =
+            [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS];
+        let saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
+        self.stage_a_raise_domain()?;
+        if !self.sgx_base.is_null() {
+            self.stage_a.lock().fabric.restore(
+                self.spec, self.sgx_size,
+                // SAFETY: restore checks the full fabric window in the bound SGX mapping.
+                |off| unsafe { bindings::readl(self.sgx_base.add(off).cast()) },
+                // SAFETY: the same checked word offsets are used for the ordered writes.
+                |off, val| unsafe { bindings::writel(val, self.sgx_base.add(off).cast()) },
+            );
+        }
+        shim::sleep_power_auto_on(self.raw_dev, saved_ps)?;
+        if self.asc_base.is_null() || self.asc_size < (regs::ASC_CPU_CONTROL + 4) as u64 {
+            return Err(ENODEV);
+        }
+        // SAFETY: the bound device keeps this checked ASC mapping live.
+        let cpu = unsafe { self.asc_base.add(regs::ASC_CPU_CONTROL) };
+        self.pool.reset_cached_released();
+        if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
+            shim::sleep_pmp_restore(self.raw_dev, false)?;
+            if let Some(sram) = self.spec.sleep_sram {
+                if self.sgx_base.is_null() {
+                    return Err(ENODEV);
+                }
+                let snap = self.stage_a_sram.lock().take().ok_or(ENODATA)?;
+                snap.restore(self.sgx_size, sram, |off, val| {
+                    // SAFETY: SramSnapshot::restore verified offset + save_len <= sgx_size.
+                    unsafe { shim::writeq(val, self.sgx_base.add(off)) }
+                })?;
+            }
+            shim::rtkit_prepare_restart(rtk, cpu)?;
+        } else {
+            shim::rtkit_sleep_return(rtk, cpu)?;
+        }
+        if self.crashed.load(Ordering::Acquire) != 0 || !self.is_healthy() { return Err(EIO); }
+        if self.spec.idle_power_off() {
+            let devctl = self.init_store.lock().as_ref()
+                .map(|o| (o.data.pri_ctrl_state, o.data.pri_devctl_ring));
+            if let Some((ctrl, ring)) = devctl.filter(|(c, r)| !c.is_null() && !r.is_null()) {
+                let rearm =
+                    self.submit_classic_devctl_rec(rtk, ctrl, ring, abi::DEVCTL_IDLE_POWER_OFF, 1);
+                match rearm {
+                    // EAGAIN: the firmware has powered the GPU off already, so it is armed.
+                    Ok(()) => {}
+                    Err(e) if e == EAGAIN => {}
+                    Err(e) => {
+                        if let Some(dev) = self.dev() {
+                            dev_warn!(
+                                dev, "Stage A: post-sleep idle_power_off re-arm failed: {:?}\n",
+                                e,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // As after a cold boot: only once the firmware is back and has its idle policy.
+        if crate::sleep::stop_holds_gpu(self.spec) { self.enable_auto_pm(); }
+        self.classic_doorbell_retry_mask.store(0, Ordering::Release);
+        self.classic_coalesce_err.store(0, Ordering::Release);
+        self.reset_gen.fetch_add(1, Ordering::AcqRel);
+        self.stage_a_resume_workers();
+        Ok(())
+    }
+}

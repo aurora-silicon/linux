@@ -99,6 +99,7 @@ static inline void aurora_clean_range(const void *addr, size_t len)
 	aurora_dsb_sy();
 }
 #else
+static inline void aurora_clean_range_nodsb(const void *addr, size_t len) {}
 static inline void aurora_clean_range(const void *addr, size_t len) {}
 /* Non-ARM64 full barrier fallback. */
 static inline void aurora_dsb_sy(void) { smp_mb(); }
@@ -128,76 +129,19 @@ void aurora_shim_warn_render_target(struct device *dev, int err, u32 width,
 				    u64 record, u64 tpc, u64 need, u64 avail);
 int aurora_shim_classic_vertex_clustering(void);
 
-/* shim_mem.c: mappings, DMA and firmware memory, cache and TLB maintenance, userptr, SG cursors */
-void *aurora_shim_memremap(u64 phys, size_t size, bool is_wb);
-void aurora_shim_mem_unmap(void *cpu, bool is_wb);
-void *aurora_shim_ioremap_res(struct platform_device *pdev, int idx,
-			      const char *name, u64 *phys_out, u64 *size_out);
-void aurora_shim_iounmap(void *base);
-void *aurora_shim_dma_alloc(struct device *dev, size_t size, u64 *dma_out);
-void *aurora_shim_pt_alloc(struct device *dev, u64 *dma_out);
-void aurora_shim_dma_free(struct device *dev, size_t size, void *cpu, u64 dma);
-void *aurora_shim_mem_new(struct device *dev, size_t nr_pages,
-			  unsigned int flags);
-unsigned int aurora_shim_mem_chunk_gfp_bits(unsigned int order, bool account);
-int aurora_shim_mem_add_chunk(void *handle, unsigned int order);
-int aurora_shim_mem_finish(void *handle, u64 *pages_out, size_t max_pages,
-			   void **cpu_out);
-int aurora_shim_mem_write(void *handle, size_t off, const void *src,
-			  size_t len);
-long aurora_shim_mem_live(void);
-void aurora_shim_fw_free(void *handle);
-void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out);
-void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie);
-void aurora_shim_clean_range(const void *addr, size_t len);
-void aurora_shim_clean_range_nodsb(const void *addr, size_t len);
-void aurora_shim_flush_inval_range(const void *addr, size_t len);
-void aurora_shim_dsb_sy(void);
-void aurora_shim_dsb_ld(void);
-void *aurora_shim_memcg_get(void);
-void aurora_shim_memcg_put(void *memcg);
-void *aurora_shim_memcg_enter(void *memcg);
-void aurora_shim_memcg_leave(void *old);
-void *aurora_shim_memcg_active(void);
-void aurora_shim_tlbi_vmalle1os(void);
-void aurora_shim_tlbi_aside1os(u32 asid);
-void aurora_shim_tlbi_rvae1os_range_nodsb(u32 asid, u64 va, u64 size);
-void aurora_shim_tlbi_pages_nodsb(u32 asid, u64 va, u64 size);
-void aurora_shim_zero_wc(void *ptr, size_t len);
-u64 aurora_shim_sys_ram_bytes(void);
-u64 aurora_shim_available_bytes(void);
-void aurora_shim_mem_headroom(u64 *avail_out, u64 *swap_free_out,
-			      u64 *evictable_anon_out);
-int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
-			    bool readonly, struct page ***pages_out,
-			    unsigned long *nr_pages_out,
-			    unsigned long *file_pages_out,
-			    struct sg_table **sgt_out,
-			    struct mm_struct **mm_out,
-			    void **frags_out);
-void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
-			       unsigned long nr_pages,
-			       unsigned long file_pages, struct sg_table *sgt,
-			       bool readonly, struct mm_struct *mm,
-			       void *frags);
-int aurora_shim_userptr_headroom_selftest(void);
-int aurora_shim_sg_cursor_init(struct aurora_sg_cursor *c, struct sg_table *sgt,
-			       size_t start, size_t count);
-int aurora_shim_sg_cursor_init_indexed(struct aurora_sg_cursor *c,
-				       struct aurora_sg_seek_cache *cache,
-				       struct sg_table *sgt, u64 backing_gen,
-				       size_t start, size_t count);
-void aurora_shim_sg_seek_cache_free(struct aurora_sg_seek_cache *cache);
-void aurora_shim_sg_cursor_fill(struct aurora_sg_cursor *c, u64 *out, size_t n);
-int aurora_shim_sg_cursor_selftest(void);
-int aurora_shim_sg_seek_index_selftest(void);
-void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj);
-int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file);
-void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file);
-bool aurora_shim_uat_cont_enabled(void);
-void aurora_shim_uat_stat_add(u32 id, s64 delta);
-s64 aurora_shim_uat_stat_get(u32 id);
-void aurora_shim_huge_mnt_create(struct drm_device *ddev);
+/* shim_mem.c: minimal arch/config C-macro bridge for shim/mem.rs */
+void *aurora_page_address(struct page *page);
+struct page *aurora_virt_to_page(const void *cpu);
+u64 aurora_virt_to_phys(const void *cpu);
+void *aurora_vmap_pages(struct page **pages, unsigned int nr_pages, bool wc);
+bool aurora_page_is_file_lru(struct page *page);
+#ifdef CONFIG_MM_SUBPAGE
+unsigned long aurora_mm_page_size(const struct mm_struct *mm);
+#endif
+void aurora_memcg_put(void *memcg);
+void *aurora_memcg_enter(void *memcg);
+void aurora_memcg_leave(void *old);
+void *aurora_memcg_active(void);
 
 /* shim_fence.c: output fences, timelines, backlogs and progress fences */
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence);

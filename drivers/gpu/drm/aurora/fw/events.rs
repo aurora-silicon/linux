@@ -1,0 +1,1146 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Hard-IRQ event ring draining, active slot tracking, compute folding, and feed detection.
+
+use super::*;
+
+pub(crate) const WAIT_UTIL_MIN_BASE: u32 = 512;
+
+pub(crate) const WAIT_UTIL_MIN_CAP: u32 = 896;
+
+pub(crate) const fn top_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
+    if top == 0 || max_non_top == 0 || max_non_top >= top { return WAIT_UTIL_MIN_BASE; }
+    if max_non_top < WAIT_UTIL_MIN_BASE {
+        return if WAIT_UTIL_MIN_BASE < top { WAIT_UTIL_MIN_BASE } else { max_non_top + 1 };
+    }
+    let mid = max_non_top + (top - max_non_top) / 2;
+    let capped = if mid > WAIT_UTIL_MIN_CAP { WAIT_UTIL_MIN_CAP } else { mid };
+    if capped > max_non_top { capped } else { max_non_top + 1 }
+}
+
+pub(crate) const fn backlog_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
+    if top == 0 || max_non_top == 0 || max_non_top >= top {
+        0
+    } else { top_cpu_util_min(max_non_top, top) }
+}
+
+pub(crate) const SYNCOBJ_WAIT_HINT_SHORT_MS: u32 = 8;
+
+pub(crate) const SYNCOBJ_WAIT_HINT_LONG_MS: u32 = 20;
+
+pub(crate) const ACTIVE_SLOT_WORDS: usize = (MAX_QIDS as usize).div_ceil(64);
+
+/// Lock-free atomic bitmask tracking active/in-flight slots in `Firmware::slots`.
+pub(crate) struct ActiveSlotMask {
+    pub(super) words: [AtomicU64; ACTIVE_SLOT_WORDS],
+}
+
+/// Snapshot of [`ActiveSlotMask`] for iterating active slot indices without full-table scans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveSlotSnap {
+    words: [u64; ACTIVE_SLOT_WORDS],
+}
+
+/// Ascending iterator over set slot indices in an [`ActiveSlotSnap`].
+pub(crate) struct ActiveSlotIter {
+    words: [u64; ACTIVE_SLOT_WORDS],
+    word_idx: usize,
+}
+
+impl ActiveSlotMask {
+    pub(crate) const fn new() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; ACTIVE_SLOT_WORDS],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, slot: u32) {
+        let idx = slot as usize;
+        if idx < MAX_QIDS as usize {
+            self.words[idx / 64].fetch_or(1u64 << (idx % 64), Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&self, slot: u32) {
+        let idx = slot as usize;
+        if idx < MAX_QIDS as usize {
+            self.words[idx / 64].fetch_and(!(1u64 << (idx % 64)), Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_if_idle(&self, slot: u32, in_flight: impl Fn() -> usize) -> bool {
+        if in_flight() != 0 {
+            return false;
+        }
+        self.clear(slot);
+        if in_flight() != 0 {
+            self.set(slot);
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn is_set(&self, slot: u32) -> bool {
+        let idx = slot as usize;
+        idx < MAX_QIDS as usize
+            && (self.words[idx / 64].load(Ordering::Acquire) & (1u64 << (idx % 64))) != 0
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.words.iter().all(|w| w.load(Ordering::Acquire) == 0)
+    }
+
+    #[inline]
+    pub(crate) fn snapshot(&self) -> ActiveSlotSnap {
+        let mut words = [0u64; ACTIVE_SLOT_WORDS];
+        for (dst, src) in words.iter_mut().zip(self.words.iter()) {
+            *dst = src.load(Ordering::Acquire);
+        }
+        ActiveSlotSnap { words }
+    }
+
+    #[inline]
+    pub(crate) fn snapshot_without_u128(&self, skip_mask: u128) -> ActiveSlotSnap {
+        let mut snap = self.snapshot();
+        if ACTIVE_SLOT_WORDS > 0 {
+            snap.words[0] &= !(skip_mask as u64);
+        }
+        if ACTIVE_SLOT_WORDS > 1 {
+            snap.words[1] &= !((skip_mask >> 64) as u64);
+        }
+        snap
+    }
+}
+
+impl ActiveSlotSnap {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
+    #[inline]
+    pub(crate) fn iter(self) -> ActiveSlotIter {
+        ActiveSlotIter {
+            words: self.words,
+            word_idx: 0,
+        }
+    }
+}
+
+impl Iterator for ActiveSlotIter {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        while self.word_idx < ACTIVE_SLOT_WORDS {
+            let w = self.words[self.word_idx];
+            if w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                self.words[self.word_idx] = w & (w - 1);
+                let idx = self.word_idx * 64 + bit;
+                if idx < MAX_QIDS as usize {
+                    return Some(idx);
+                }
+            }
+            self.word_idx += 1;
+        }
+        None
+    }
+}
+
+/// Wait-hint validity horizon in milliseconds: always short-horizon (`8 ms`) on
+/// submit, extended to `20 ms` while sustained feeder or GPU-bound work is active.
+#[inline]
+pub(crate) const fn syncobj_wait_hint_ms(feed_wanted: bool, feed_bound: bool) -> u32 {
+    if feed_wanted || feed_bound {
+        SYNCOBJ_WAIT_HINT_LONG_MS
+    } else {
+        SYNCOBJ_WAIT_HINT_SHORT_MS
+    }
+}
+
+pub(crate) struct FeedDetector {
+    counter_hz: u64,
+    max_refill_ticks: u64,
+    min_run_ticks: u64,
+    turnaround_busy_sum_ticks: u64,
+    last_end: AtomicU64,
+    last_start: AtomicU64,
+    exec_ticks: AtomicU64,
+    unmeasured_pass: AtomicBool,
+    context_tag: [AtomicU32; crate::chip::MAX_ASIDS],
+    context_end: [AtomicU64; crate::chip::MAX_ASIDS],
+    context_streak: [AtomicU32; crate::chip::MAX_ASIDS],
+    context_run_start: [AtomicU64; crate::chip::MAX_ASIDS],
+    overlap_until: AtomicU64,
+    pub(super) idle: AtomicU64,
+    pub(super) busy: AtomicU64,
+    streak: AtomicU32,
+    pub(super) until: AtomicU64,
+    bound_until: AtomicU64,
+    pub(super) active: AtomicBool,
+    pub(super) pending: AtomicBool,
+    stopping: AtomicBool,
+}
+
+impl FeedDetector {
+    const MAX_REFILL_PER_SEC: u64 = 500;
+    const FEED_MIN_RUN_PER_SEC: u64 = 125;
+    const EWMA_WINDOW: u64 = 8;
+    const STREAK_ON: u32 = 8;
+    const STREAK_MAX: u32 = 64;
+    pub(crate) const FEED_LINGER_NS: u64 = 8_000_000;
+    pub(crate) const BOUND_LINGER_NS: u64 = 20_000_000;
+    const TURNAROUND_MAX_PASS_PER_SEC: u64 = 250;
+    const TURNAROUND_ENTER_DIV: u64 = 16;
+    const TURNAROUND_HOLD_DIV: u64 = Self::TURNAROUND_ENTER_DIV * 3;
+    const OVERLAP_CONCURRENT_DIV: u64 = 4;
+
+    const fn new_inner(counter_hz: u64, min_run_ticks: u64) -> Self {
+        Self {
+            counter_hz,
+            max_refill_ticks: counter_hz / Self::MAX_REFILL_PER_SEC, min_run_ticks,
+            turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
+                * Self::EWMA_WINDOW,
+            last_end: AtomicU64::new(0),
+            last_start: AtomicU64::new(0),
+            exec_ticks: AtomicU64::new(0),
+            unmeasured_pass: AtomicBool::new(false),
+            context_tag: [const { AtomicU32::new(u32::MAX) }; crate::chip::MAX_ASIDS],
+            context_end: [const { AtomicU64::new(0) }; crate::chip::MAX_ASIDS],
+            context_streak: [const { AtomicU32::new(0) }; crate::chip::MAX_ASIDS],
+            context_run_start: [const { AtomicU64::new(0) }; crate::chip::MAX_ASIDS],
+            overlap_until: AtomicU64::new(0),
+            idle: AtomicU64::new(0),
+            busy: AtomicU64::new(0),
+            streak: AtomicU32::new(0),
+            until: AtomicU64::new(0),
+            bound_until: AtomicU64::new(0),
+            active: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) const fn new_gated(counter_hz: u64) -> Self {
+        Self::new_inner(counter_hz, counter_hz / Self::FEED_MIN_RUN_PER_SEC)
+    }
+
+    fn decay_add(sum: &AtomicU64, add: u64) -> u64 {
+        let mut next = 0;
+        let _ = sum.try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            next = value.saturating_sub(value / Self::EWMA_WINDOW).saturating_add(add);
+            Some(next)
+        });
+        next
+    }
+
+    #[cfg(CONFIG_KUNIT)]
+    pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
+        self.note_pass(context, start, end, now_ns, true);
+    }
+
+    pub(crate) fn note_pass(
+        &self, context: u32, start: u64, end: u64, now_ns: u64, measured: bool,
+    ) {
+        if !measured {
+            self.unmeasured_pass.store(true, Ordering::Release);
+        }
+        if start == 0 || end <= start || self.max_refill_ticks == 0 { return; }
+        let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
+        let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
+        if global_prev != 0 && end <= global_prev {
+            if measured {
+                self.unmeasured_pass.store(true, Ordering::Release);
+            }
+            return;
+        }
+        if measured {
+            let prev_start = self.last_start.fetch_max(start, Ordering::AcqRel);
+            if prev_start != 0 && start < prev_start {
+                self.unmeasured_pass.store(true, Ordering::Release);
+            } else {
+                let eff_start = start.max(global_prev);
+                self.exec_ticks.fetch_add(end - eff_start, Ordering::Relaxed);
+            }
+        }
+        let prev_tag = self.context_tag[slot].swap(context, Ordering::AcqRel);
+        let ctx_prev = if prev_tag == context {
+            self.context_end[slot].fetch_max(end, Ordering::AcqRel)
+        } else {
+            self.context_end[slot].store(end, Ordering::Release);
+            0
+        };
+        let ctx_paced = ctx_prev == 0
+            || (start >= ctx_prev && start - ctx_prev >= self.max_refill_ticks);
+        let (ctx_streak, ctx_run_start) = if ctx_paced {
+            self.context_streak[slot].store(1, Ordering::Release);
+            self.context_run_start[slot].store(start, Ordering::Release);
+            (1u32, start)
+        } else {
+            let s = match self.context_streak[slot].try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |v| Some((v + 1).min(Self::STREAK_MAX)),
+            ) {
+                Ok(v) => (v + 1).min(Self::STREAK_MAX),
+                Err(_) => 1,
+            };
+            let rs = self.context_run_start[slot].load(Ordering::Acquire);
+            let rs = if rs == 0 {
+                self.context_run_start[slot].store(start, Ordering::Release);
+                start
+            } else { rs };
+            (s, rs)
+        };
+        let ctx_sustained =
+            ctx_streak >= Self::STREAK_ON && end.saturating_sub(ctx_run_start) >= self.min_run_ticks;
+        let paced = global_prev == 0
+            || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
+        let pass = end - start;
+        let overlap = if global_prev > ctx_prev && start < global_prev {
+            end.min(global_prev) - start
+        } else { 0 };
+        if overlap.saturating_mul(Self::OVERLAP_CONCURRENT_DIV) >= pass {
+            self.overlap_until
+                .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
+        }
+        let prev = if start < global_prev && now_ns < self.overlap_until.load(Ordering::Acquire) {
+            ctx_prev
+        } else { global_prev };
+        let (idle, busy) = if prev == 0 {
+            (0, pass)
+        } else if start >= prev {
+            let gap = start - prev;
+            if gap < self.max_refill_ticks { (gap, pass) } else { (0, pass) }
+        } else if end > prev { (0, end - prev) } else { (0, 0) };
+        let (idle_sum, busy_sum) = if idle == 0 && busy == 0 {
+            (self.idle.load(Ordering::Acquire), self.busy.load(Ordering::Acquire))
+        } else { (Self::decay_add(&self.idle, idle), Self::decay_add(&self.busy, busy)) };
+        let streak = if paced {
+            self.streak.store(0, Ordering::Release);
+            0
+        } else {
+            match self.streak.try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                Some((value + 1).min(Self::STREAK_MAX))
+            }) {
+                Ok(value) => value + 1,
+                Err(_) => 0,
+            }
+        };
+        if streak < Self::STREAK_ON { return; }
+        let refill_bound = idle_sum.saturating_mul(4) >= busy_sum;
+        let turnaround_div = if self.active.load(Ordering::Acquire) {
+            Self::TURNAROUND_HOLD_DIV
+        } else { Self::TURNAROUND_ENTER_DIV };
+        let turnaround_exposed = busy_sum <= self.turnaround_busy_sum_ticks
+            && idle_sum.saturating_mul(turnaround_div) >= busy_sum;
+        if refill_bound || turnaround_exposed {
+            if ctx_sustained {
+                self.until.fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
+                if !self.active.swap(true, Ordering::AcqRel) {
+                    self.pending.store(true, Ordering::Release);
+                }
+            }
+        } else {
+            self.bound_until
+                .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn wanted(&self, now_ns: u64) -> bool {
+        !self.stopping.load(Ordering::Acquire) && now_ns < self.until.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn bound(&self, now_ns: u64) -> bool {
+        !self.stopping.load(Ordering::Acquire) && now_ns < self.bound_until.load(Ordering::Acquire)
+    }
+
+    /// True while a sustained GPU workload is active, whether GPU-bound (`bound`) or
+    /// refill/turnaround-exposed (`wanted`). Paced desktop compositing and short bursts
+    /// leave both false.
+    #[inline]
+    pub(crate) fn sustained(&self, now_ns: u64) -> bool {
+        self.bound(now_ns) || self.wanted(now_ns)
+    }
+
+    #[inline]
+    pub(crate) fn gpu_bound(&self, now_ns: u64) -> bool {
+        self.bound(now_ns) && !self.wanted(now_ns)
+    }
+
+    #[inline]
+    pub(crate) fn take_pending(&self) -> bool { self.pending.swap(false, Ordering::AcqRel) }
+
+    pub(crate) fn take_clpc_exec(&self) -> (u64, bool) {
+        let ticks = self.exec_ticks.swap(0, Ordering::AcqRel);
+        let unmeasured = self.unmeasured_pass.swap(false, Ordering::AcqRel);
+        (shim::counter_to_ns(ticks, self.counter_hz), unmeasured)
+    }
+
+    pub(crate) fn begin_shutdown(&self) { self.stopping.store(true, Ordering::Release); }
+}
+
+pub(super) const COMP_RECORDS: usize = 0x800;
+
+const COMP_RECORD_BYTES: usize = 0x40;
+
+const COMP_TIME_MASK: u64 = 0x003f_ffff_ffff_ffff;
+
+pub(super) struct CompScan {
+    pub(super) next: usize,
+    pub(super) seen: KVec<u64>,
+    pub(super) unfinished: [Option<usize>; COMP_UNFINISHED],
+    pub(super) resynced_at: u64,
+}
+
+const COMP_UNFINISHED: usize = 8;
+
+impl CompScan {
+    pub(super) const fn empty() -> Self {
+        Self { next: 0, seen: KVec::new(), unfinished: [None; COMP_UNFINISHED], resynced_at: 0 }
+    }
+
+    fn read_again(&mut self, at: usize) {
+        if self.unfinished.contains(&Some(at)) { return; }
+        self.unfinished.rotate_right(1);
+        self.unfinished[0] = Some(at);
+    }
+}
+
+/// # Safety
+/// The caller has observed the producer and issued a load barrier. It owns the
+/// 8-byte aligned slot at `rec` and the aligned WC consumer word until publication.
+#[inline]
+pub(crate) unsafe fn take_event(
+    rec: *const FwEventRecord, consumer: *mut u32, cons: &mut u32, classic: bool,
+    enqueue: impl FnOnce(TvbGrowReq) -> bool,
+) -> Option<(u32, [u32; 17])> {
+    let next = cons.wrapping_add(1) & 0xff;
+    if classic {
+        *cons = next;
+        // SAFETY: the caller owns this slot until the batch completes. Keep Classic's
+        // four payload loads for stamps and restarts, and its full dump otherwise.
+        let tag = u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*rec).tag) });
+        let mut words = [0; 17];
+        let count = match tag {
+            abi::EVENT_TAG_STAMP | abi::EVENT_TAG_RESTART => 4,
+            _ => words.len(),
+        };
+        for (i, word) in words[..count].iter_mut().enumerate() {
+            // SAFETY: `i` is within the published record.
+            *word = u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*rec).words[i]) });
+        }
+        return Some((tag, words));
+    }
+
+    let mut raw = [0u32; 18];
+    for (i, pair) in raw.chunks_exact_mut(2).enumerate() {
+        // SAFETY: nine aligned loads cover the 0x48-byte record before publication.
+        let value = u64::from_le(unsafe { rec.cast::<u64>().add(i).read_volatile() });
+        pair[0] = value as u32;
+        pair[1] = (value >> 32) as u32;
+    }
+    let [tag, words @ ..] = raw;
+    if tag == abi::EVENT_TAG_TVB_GROW {
+        let [w0, w1, w2, w3, w4, w5, ..] = words;
+        if !enqueue(TvbGrowReq {
+            token: 0, vm_slot: w0 as i32, buffer_slot: w1, counter: w2, subpipe: w3,
+            halt_count: u64::from(w4) | (u64::from(w5) << 32),
+        }) { return None; }
+    }
+    *cons = next;
+    shim::dsb_ld();
+    // SAFETY: the caller is the sole consumer under event_lock.
+    unsafe { core::ptr::write_volatile(consumer, cons.to_le()) };
+    shim::dsb_sy();
+    Some((tag, words))
+}
+
+impl Firmware {
+    pub(super) fn handle_msg_irq(&self, is_secondary: bool, ep: u8, msg: u64) -> bool {
+        if ep != regs::EP_FIRMWARE {
+            return false;
+        }
+        if self.spec.is_tier3() {
+            self.tier3_recheck_step.store(0, Ordering::Relaxed);
+            self.tier3_epilogue_tries.store(0, Ordering::Relaxed);
+            let state = {
+                let guard = self.tier3.lock();
+                guard.as_ref().map(|rt| {
+                    let (_saw_notif, needs_work) = rt.drain_event_notifications_hardirq();
+                    let (cs, c_ep) = rt.completed_compute_stamps();
+                    let (rs, r_ep) = rt.completed_render_stamp();
+                    let due = rt.recheck_due();
+                    let telem = rt.telemetry_rings_need_drain();
+                    (needs_work, cs, c_ep, rs, r_ep, due, telem)
+                })
+            };
+            let mut queue_ev = true;
+            if let Some((needs_work, cs, c_ep, rs, r_ep, due, telem)) = state {
+                let _ = self.retire_tier3_slots_values(cs, rs);
+                if due && (c_ep || r_ep) {
+                    shim::hrtimer_arm(
+                        load_ptr(&self.tier3_recheck_timer),
+                        crate::v27_2_rt::TIER3_EPILOGUE_RECHECK_NS,
+                    );
+                } else if due {
+                    shim::hrtimer_arm(
+                        load_ptr(&self.tier3_recheck_timer),
+                        crate::v27_2_rt::TIER3_RECHECK_STEPS_NS[0],
+                    );
+                }
+                queue_ev = needs_work || telem;
+            }
+            if queue_ev {
+                let w = self.tier3_event_work.load(Ordering::Acquire) as usize
+                    as *mut shim::WorkCtx;
+                let _ = shim::work_queue(w);
+            }
+            return true;
+        }
+        if (msg >> 48) == regs::RTKIT_MSG_INITDATA_ACK {
+            self.init_acked.store(true, Ordering::Release);
+            return true;
+        }
+        if msg == regs::RTKIT_MSG_EVENTS {
+            shim::trace_irq(0, is_secondary, ep, msg);
+            if self.spec.is_classic() {
+                self.drain_event_ring_hardirq(is_secondary);
+            } else { self.drain_events_hardirq(); }
+            shim::trace_irq(1, is_secondary, ep, msg);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn drain_events_hardirq(&self) {
+        if self.sksm_parked.load(Ordering::Acquire) { return; }
+        {
+            let _guard = self.event_lock.lock();
+            if self.sksm_parked.load(Ordering::Acquire) { return; }
+            let mut retired_mask = self.drain_one_event_ring_locked(false);
+            if self.sec_event_state_ptr.load(Ordering::Acquire) != 0 {
+                retired_mask |= self.drain_one_event_ring_locked(true);
+            }
+            if !self.spec.is_classic() { self.retire_ready_sksm_slots_locked(retired_mask); }
+        }
+        self.finish_event_pass_hardirq();
+    }
+
+    #[inline]
+    pub(crate) fn note_slot_active(&self, ev: u32) {
+        self.active_slots.set(ev);
+    }
+
+    #[inline]
+    pub(crate) fn clear_slot_if_idle(&self, ev: u32, slot: &StampSlot) {
+        let _ = self.active_slots.clear_if_idle(ev, || slot.in_flight());
+    }
+
+    #[inline]
+    pub(super) fn any_active_in_flight_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
+        for idx in self.active_slots.snapshot().iter() {
+            let Some(ent) = slots[idx].as_ref() else {
+                self.active_slots.clear(idx as u32);
+                continue;
+            };
+            if ent.slot.in_flight() > 0 {
+                return true;
+            }
+            self.clear_slot_if_idle(idx as u32, &ent.slot);
+        }
+        false
+    }
+
+    #[inline]
+    fn any_render_in_flight_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
+        for idx in self.active_slots.snapshot().iter() {
+            if !is_sksm_render_qid(idx as u32) {
+                continue;
+            }
+            let Some(ent) = slots[idx].as_ref() else {
+                self.active_slots.clear(idx as u32);
+                continue;
+            };
+            if ent.slot.in_flight() > 0 {
+                return true;
+            }
+            self.clear_slot_if_idle(idx as u32, &ent.slot);
+        }
+        false
+    }
+
+    #[inline]
+    fn maybe_queue_idle_fl_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
+        if !sksm_idle_render_freelist_release(self.spec) || self.any_render_in_flight_locked(slots)
+        {
+            return false;
+        }
+        let queued = self.idle_fl.lock().queue_armed_if(|q| !self.active_slots.is_set(q));
+        queued
+    }
+
+    fn retire_ready_sksm_slots_locked(&self, skip_mask: u128) {
+        const_assert!(MAX_QIDS <= u128::BITS);
+        let active = self.active_slots.snapshot_without_u128(skip_mask);
+        if active.is_empty() { return; }
+        let has_ready = {
+            let slots = self.slots.lock();
+            active.iter().any(|idx| {
+                let Some(ent) = slots[idx].as_ref() else {
+                    self.active_slots.clear(idx as u32);
+                    return false;
+                };
+                if ent.slot.in_flight() == 0 {
+                    self.clear_slot_if_idle(idx as u32, &ent.slot);
+                    return false;
+                }
+                let hw_stamp = Self::completion_stamp(ent);
+                let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
+                    & 0x00ff_ffff;
+                delta != 0 && delta < 0x0080_0000
+            })
+        };
+        if !has_ready { return; }
+        self.fold_compute_records(&[0; 4]);
+        let gpu_ts = shim::timer_counter();
+        let now_ns = crate::fence::now_ns();
+        let slots = self.slots.lock();
+        let mut render_retired = false;
+        let mut retired = 0u32;
+        for idx in self.active_slots.snapshot_without_u128(skip_mask).iter() {
+            let Some(ent) = slots[idx].as_ref() else {
+                self.active_slots.clear(idx as u32);
+                continue;
+            };
+            if ent.slot.in_flight() == 0 {
+                self.clear_slot_if_idle(idx as u32, &ent.slot);
+                continue;
+            }
+            let hw_stamp = Self::completion_stamp(ent);
+            let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
+                & 0x00ff_ffff;
+            if delta == 0 || delta >= 0x0080_0000 { continue; }
+            let asid = ent.asid;
+            let r = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end, measured| {
+                self.feed.note_pass(asid, start, end, now_ns, measured);
+            });
+            retired += r;
+            if r != 0 && is_sksm_render_qid(idx as u32) { render_retired = true; }
+            if ent.slot.in_flight() == 0 {
+                self.clear_slot_if_idle(idx as u32, &ent.slot);
+            }
+        }
+        let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
+        let queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
+        drop(slots);
+        if drained {
+            self.maybe_clear_pmp_gpu_busy();
+            self.sksm_clpc_busy_drained();
+        }
+        if retired != 0 { self.note_m5_busy(); }
+        if queue_idle_fl { queue_work(&self.sksm_event_work); }
+    }
+
+    fn drain_event_ring_hardirq(&self, is_secondary: bool) { {
+            let _guard = self.event_lock.lock();
+            if self.sksm_parked.load(Ordering::Acquire) { return; }
+            let _ = self.drain_one_event_ring_locked(is_secondary);
+        }
+        self.finish_event_pass_hardirq();
+    }
+
+    fn drain_one_event_ring_locked(&self, is_secondary: bool) -> u128 {
+        const_assert!(MAX_QIDS <= u128::BITS);
+        let (st, ring) = if is_secondary {
+            (
+                load_ptr::<FwRingState>(&self.sec_event_state_ptr),
+                load_ptr::<FwEventRecord>(&self.sec_event_ring_ptr),
+            )
+        } else {
+            (
+                load_ptr::<FwRingState>(&self.event_state_ptr),
+                load_ptr::<FwEventRecord>(&self.event_ring_ptr),
+            )
+        };
+        if st.is_null() || ring.is_null() { return 0; }
+        let classic = self.spec.is_classic();
+        let mut retired_mask = 0u128;
+        // SAFETY: `st` and `ring` are valid device-lifetime 256-slot event rings.
+        unsafe {
+            let mut cons = u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer));
+            let mut prod = u32::from_le(core::ptr::read_volatile(&raw const (*st).producer));
+            shim::dsb_ld();
+            let mut gpu_ts = shim::timer_counter();
+            let mut processed = 0u32;
+            loop {
+                let batch_start = cons;
+                while cons != prod && processed < 256 {
+                    let idx = (cons & 0xff) as usize;
+                    let Some((tag, words)) = take_event(
+                        ring.add(idx), &raw mut (*st).consumer, &mut cons, classic,
+                        |req| self.sksm_tvb_queue.lock().enqueue(req),
+                    ) else {
+                        processed = 256;
+                        break;
+                    };
+                    if tag == abi::EVENT_TAG_STAMP {
+                        let [w0, w1, w2, w3, ..] = words;
+                        let events = [w0, w1, w2, w3];
+                        self.fold_compute_records(&events);
+                        for (w, &mask) in events.iter().enumerate() {
+                            let mut bits = mask;
+                            while bits != 0 {
+                                let b = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let ev = (w as u32) * 32 + b;
+                                let retired = self.retire_qid_hardirq(ev, gpu_ts);
+                                if retired != 0 && ev < MAX_QIDS { retired_mask |= 1u128 << ev; }
+                            }
+                        }
+                    } else if !classic && tag == abi::EVENT_TAG_TVB_GROW {
+                        queue_work(&self.sksm_event_work);
+                    } else if !classic && tag == abi::EVENT_TAG_CTX_KILLED {
+                        let [w0, w1, w2, w3, ..] = words;
+                        let c0 = u64::from(w0) | (u64::from(w1) << 32);
+                        let c1 = u64::from(w2) | (u64::from(w3) << 32);
+                        {
+                            let mut kc = self.killed_cookies.lock();
+                            for c in [c0, c1] {
+                                if c != 0 {
+                                    let idx = kc.head & 63;
+                                    kc.ring[idx] = c;
+                                    kc.head = kc.head.wrapping_add(1);
+                                }
+                            }
+                        }
+                        queue_work(&self.sksm_event_work);
+                    } else if !classic && tag == abi::EVENT_TAG_FAULT {
+                        self.sksm_event7_hardirq(&words, gpu_ts);
+                    } else if tag == abi::EVENT_TAG_RESTART {
+                        let [w0, w1, w2, w3, ..] = words;
+                        // Holding PMGR automatic PM off takes a mutex and waits for the domain,
+                        // so under `AutoPmHold` the recovery worker reads the registers.
+                        let (finfo, faddr, fault_conflict) = match self.spec.powered_access() {
+                            PoweredAccess::Direct => self.classic_read_fault_regs(),
+                            PoweredAccess::HandoffByte(offset) => self
+                                .uat
+                                .while_gpu_powered(offset, || self.classic_read_fault_regs())
+                                .unwrap_or((0, 0, false)),
+                            PoweredAccess::AutoPmHold => {
+                                self.classic_fault_read_deferred.store(true, Ordering::Release);
+                                (0, 0, false)
+                            }
+                        };
+                        if let Some(dev) = self.dev().filter(|_| self.allow_fw_event_log()) {
+                            if fault_conflict {
+                                dev_warn!(dev,
+                                    "fw event tag={} w=[{:#x},{:#x},{:#x},{:#x}] conflicting fault bank contexts; ignoring fault ASID\n",
+                                    tag, w0, w1, w2, w3,
+                                );
+                            } else {
+                                dev_warn!(dev,
+                                    "fw event tag={} w=[{:#x},{:#x},{:#x},{:#x}] fault_info={:#x} fault_addr={:#x}\n",
+                                    tag, w0, w1, w2, w3, finfo, faddr,
+                                );
+                            }
+                        }
+                        self.fault_count.fetch_add(1, Ordering::Relaxed);
+                        self.classic_last_fault_info.store(finfo, Ordering::Release);
+                        self.classic_last_fault_addr.store(faddr, Ordering::Release);
+                        let blamed_qid = restart_blamed_qid(w2);
+                        let (blamed_gen, fault_gen) = {
+                            let slots = self.slots.lock();
+                            let blamed = slots.iter().enumerate()
+                                .filter_map(|(q, e)| e.as_ref().map(|e| (q, e)))
+                                .find(|(q, e)| {
+                                    blamed_qid >= 0 && (*q as u32 == w2 || e.aux_qid == w2)
+                                })
+                                .map_or(0, |(_, e)| e.reg_gen);
+                            (blamed, self.slot_reg_gen.load(Ordering::Relaxed))
+                        };
+                        self.classic_last_blamed_gen.store(blamed_gen, Ordering::Release);
+                        self.classic_last_fault_gen.store(fault_gen, Ordering::Release);
+                        self.classic_last_blamed_qid.store(blamed_qid, Ordering::Release);
+                        queue_work(&self.classic_recovery_work);
+                    } else {
+                        if let Some(dev) = self.dev()
+                            .filter(|_| classic || self.allow_fw_event_log())
+                        {
+                            let w = words;
+                            dev_warn!(dev,
+                                "fw event tag={} w=[{:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}]\n",
+                                tag, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9],
+                                w[10], w[11], w[12], w[13], w[14], w[15], w[16],
+                            );
+                        }
+                        if classic { self.fail_stop("unexpected firmware event"); }
+                    }
+                    processed += 1;
+                }
+                if classic && cons != batch_start {
+                    core::ptr::write_volatile(&raw mut (*st).consumer, cons.to_le());
+                    shim::dsb_sy();
+                }
+                if processed >= 256 { break; }
+                prod = u32::from_le(core::ptr::read_volatile(&raw const (*st).producer));
+                if prod == cons { break; }
+                shim::dsb_ld();
+                gpu_ts = shim::timer_counter();
+            }
+        }
+        retired_mask
+    }
+
+    fn finish_event_pass_hardirq(&self) {
+        const REPORT_DRAIN_NS: u64 = 20_000_000;
+        let now_ns = crate::fence::now_ns();
+        let last_drain = self.last_report_drain_ns.load(Ordering::Relaxed);
+        if (last_drain == 0 || now_ns.saturating_sub(last_drain) >= REPORT_DRAIN_NS)
+            && !self.stats_draining.swap(true, Ordering::Acquire) {
+            self.last_report_drain_ns.store(now_ns, Ordering::Relaxed);
+            for ptr in [&self.trace_state_ptr, &self.sec_trace_state_ptr] {
+                let st = load_ptr::<FwRingState>(ptr);
+                if !st.is_null() {
+                    // SAFETY: published trace ring state is a device-lifetime `FwRingState`.
+                    unsafe { self.drain_trace_ring(st) };
+                }
+            }
+            for (role, ptr) in self.stats_states().enumerate() {
+                let st = load_ptr::<FwRingState>(ptr);
+                if !st.is_null() {
+                    // SAFETY: a published stats ring state is a valid device-lifetime
+                    // `FwRingState`, followed by its ring (`stats_ring_offset()`).
+                    unsafe { self.drain_stats_ring(st, role, now_ns) };
+                }
+            }
+            self.stats_draining.store(false, Ordering::Release);
+        }
+        self.progress.notify();
+        self.sweep_quarantine_soon();
+        self.maybe_queue_feed_work();
+    }
+
+    fn maybe_queue_feed_work(&self) {
+        let mut queue = self.feed.take_pending();
+        if !queue {
+            if let Some(rx_min) = self.spec.gpu_bound_rx_util_min {
+                let now = crate::fence::now_ns();
+                let want_rx = if self.feed.gpu_bound(now) { rx_min } else { -1 };
+                if self.rx_util_applied.load(Ordering::Relaxed) != want_rx { queue = true; }
+            }
+        }
+        if queue {
+            let w = load_ptr::<shim::WorkCtx>(&self.feed_work);
+            let _ = shim::work_queue(w);
+        }
+    }
+
+    fn sync_g17p_rx_util_min(&self, now_ns: u64) {
+        let Some(rx_min) = self.spec.gpu_bound_rx_util_min else { return; };
+        let want = if self.feed.gpu_bound(now_ns) { rx_min } else { -1 };
+        if self.rx_util_applied.load(Ordering::Relaxed) == want { return; }
+        if let Some(rtk) = self.acquire_rtk_pri() {
+            if shim::rtkit_set_rx_util_min(rtk.ptr, want) == 0 {
+                self.rx_util_applied.store(want, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn run_feed_work(&self) {
+        const POLL_MS: i64 = 2;
+        let qos = load_ptr::<shim::FeedQosCtx>(&self.feed_qos);
+        loop {
+            let now = crate::fence::now_ns();
+            if self.feed.wanted(now) {
+                let _ = shim::feed_qos_apply(qos, true);
+                self.sync_g17p_rx_util_min(now);
+                fsleep(Delta::from_millis(POLL_MS));
+                continue;
+            }
+            let _ = shim::feed_qos_apply(qos, false);
+            self.feed.active.store(false, Ordering::SeqCst);
+            let now2 = crate::fence::now_ns();
+            if self.feed.wanted(now2) && !self.feed.active.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            self.sync_g17p_rx_util_min(now2);
+            return;
+        }
+    }
+
+    pub(crate) fn backlog_util_min(&self) -> u32 { self.backlog_util_min }
+
+    pub(crate) fn backlog_pool(&self) -> &Arc<shim::BacklogPool> {
+        &self.backlog_pool
+    }
+
+    pub(crate) fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
+        if !cfg!(CONFIG_UCLAMP_TASK) { return None; }
+        let now = crate::fence::now_ns();
+        Some((
+            self.wait_util_min,
+            syncobj_wait_hint_ms(self.feed.wanted(now), self.feed.bound(now)),
+        ))
+    }
+
+    pub(super) fn sweep_quarantine_soon(&self) {
+        if self.sksm_quarantine_waiting.sweep_due() { queue_work(&self.sksm_event_work); }
+        if self.classic_quarantine_waiting.sweep_due() { queue_work(&self.classic_reclaim_work); }
+    }
+
+    pub(crate) fn request_event_pass(&self) {
+        let w: *mut shim::WorkCtx = load_ptr(&self.event_pass_work);
+        if !w.is_null() { let _ = shim::work_queue(w); }
+    }
+
+    pub(crate) fn progress_observe(&self) -> u64 { self.progress.observe() }
+
+    pub(crate) fn progress_wait(&self, observed: u64, slice_ns: u64) -> Result<Option<Fence>> {
+        self.progress.wait(observed, slice_ns)
+    }
+
+    pub(crate) fn progress_notify(&self) { self.progress.notify(); }
+
+    fn sksm_event7_hardirq(&self, words: &[u32; 17], gpu_ts: u64) {
+        self.fault_count.fetch_add(1, Ordering::Relaxed);
+        let first = !self.event7_logged.swap(true, Ordering::AcqRel);
+        if first || self.allow_fw_event_log() {
+            if let Some(dev) = self.dev() {
+                let w = words;
+                dev_warn!(dev,
+                    "fw event 7 w=[{:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}]\n",
+                    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11],
+                    w[12], w[13], w[14], w[15], w[16],
+                );
+            }
+        }
+        let (qid, stamp, engine) = match abi::decode_sksm_event7(
+            words, self.spec.is_m5_family() || self.spec.is_sksm_v26b123(),
+        ) {
+            abi::SksmEvent7::ComputeFault { qid, stamp } => (qid, stamp, None),
+            abi::SksmEvent7::ChannelError {
+                engine, qid, stamp, ..
+            } => (qid, stamp, Some(engine)),
+            abi::SksmEvent7::Unknown => return,
+        };
+        let compute = (SKSM_COMP_QID_BASE..SKSM_COMP_QID_BASE + SKSM_COMP_GRAPH_SLOTS as u32)
+            .contains(&qid) && engine.is_none_or(|e| e == abi::ENGINE_COMPUTE);
+        if compute {
+            let slots = self.slots.lock();
+            if let Some(ent) = slots[qid as usize].as_ref() {
+                ent.slot.note_compute_fault(stamp);
+                // SAFETY: as in `retire_qid_hardirq`.
+                let hw_stamp = unsafe { Self::read_user_stamp(ent) };
+                ent.slot.retire_hardirq(hw_stamp, gpu_ts);
+                if ent.slot.fail_entry(u64::from(stamp / 0x100), EIO) {
+                    ent.slot.note_fault_hardirq(
+                        kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+                    );
+                    for o in slots.iter().flatten().filter(|o| o.asid == ent.asid) {
+                        o.slot.kick_worker();
+                    }
+                }
+            }
+            drop(slots);
+            self.maybe_clear_pmp_gpu_busy();
+        }
+        let Some(engine) = engine else { return; };
+        let queue_va = self.sksm_queue_va[qid as usize].load(Ordering::Acquire);
+        if queue_va == 0 { return; }
+        let ack = ChannelAck { engine, queue_va, stamp };
+        {
+            let mut q = self.channel_acks.lock();
+            let mut i = q.tail;
+            while i != q.head {
+                if q.ring[i].ack == ack { return; }
+                i = (i + 1) % q.ring.len();
+            }
+            let next = (q.head + 1) % q.ring.len();
+            if next == q.tail {
+                q.overflow[qid as usize] =
+                    (1u64 << 63) | (u64::from(engine) << 32) | u64::from(stamp);
+            } else {
+                let h = q.head;
+                q.ring[h] = ChannelAckEntry { ack, qid, cursor: None, refused: false };
+                q.head = next;
+            }
+        }
+        queue_work(&self.sksm_event_work);
+    }
+
+    pub(crate) fn allow_fw_event_log(&self) -> bool {
+        let now = shim::timer_counter();
+        let interval = (shim::timer_freq() / 5).max(1); /* ~200 ms refill */
+        let prev = self.fw_event_log_last_tick.load(Ordering::Relaxed);
+        if now.wrapping_sub(prev) >= interval {
+            if self.fw_event_log_last_tick
+                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                self.fw_event_log_budget.store(15, Ordering::Relaxed);
+                return true;
+            }
+        }
+        let mut cur = self.fw_event_log_budget.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.fw_event_log_budget.compare_exchange_weak(
+                cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        false
+    }
+
+    fn completion_stamp(ent: &SlotEntry) -> u64 {
+        let fs = ent.user_stamp_cpu as *mut u8;
+        let ta = ent.watch.as_ref().filter(|w| w.sksm.is_some()).map_or(0, |w| w.tiling_stamp_cpu);
+        if ta == 0 {
+            // SAFETY: the slots lock pins the registered cell.
+            return unsafe { Self::read_user_stamp(ent) };
+        }
+        // SAFETY: both aligned WC cells live until unregister under the same lock.
+        let (fs, ta) = unsafe {
+            (
+                u32::from_le(core::ptr::read_volatile(fs.cast::<u32>())),
+                u32::from_le(core::ptr::read_volatile(ta as *const u32)),
+            )
+        };
+        crate::fence::m5_render_stamp(ta, fs, ent.slot.retired_lockless())
+    }
+
+    /// # Safety
+    /// The registration must still pin its stamp cell.
+    pub(super) unsafe fn read_user_stamp(ent: &SlotEntry) -> u64 {
+        let p = ent.user_stamp_cpu as *mut u8;
+        // SAFETY: the caller guarantees `p` is a live `user_stamp` cell.
+        let raw = u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
+        if ent.m5_compute {
+            crate::fence::m5_compute_stamp(raw, ent.slot.retired_lockless())
+        } else { u64::from(raw / 0x100) }
+    }
+
+    fn fold_compute_records(&self, events: &[u32; 4]) {
+        let ring = load_ptr::<u8>(&self.comp_records_cpu);
+        if ring.is_null() { return; }
+        let mut scan = self.comp_scan.lock();
+        if scan.seen.len() != COMP_RECORDS { return; }
+        let slots = self.slots.lock();
+        core::sync::atomic::fence(Ordering::Acquire);
+        for i in 0..COMP_UNFINISHED {
+            let Some(at) = scan.unfinished[i] else { continue; };
+            let (control, start, end) = Self::compute_record(ring, at);
+            if control != scan.seen[at] {
+                scan.unfinished[i] = None;
+            } else if start != 0 && end != 0 {
+                scan.unfinished[i] = None;
+                Self::hand_compute_record(&slots[..], control, start, end);
+            }
+        }
+        for _ in 0..COMP_RECORDS {
+            let at = scan.next;
+            let (control, start, end) = Self::compute_record(ring, at);
+            if control == scan.seen[at] { break; }
+            scan.seen[at] = control;
+            scan.next = (at + 1) % COMP_RECORDS;
+            if start == 0 || end == 0 {
+                scan.read_again(at);
+            } else { Self::hand_compute_record(&slots[..], control, start, end); }
+        }
+        let missing = events.iter().enumerate().any(|(w, &mask)| {
+            (0..32).filter(|b| mask & (1 << b) != 0).any(|b| {
+                slots.get(w * 32 + b).and_then(Option::as_ref).is_some_and(|ent| {
+                        // SAFETY: as in `retire_qid_hardirq`.
+                        let hw = unsafe { Self::read_user_stamp(ent) };
+                        ent.slot.awaits_compute_record(hw)
+                    })
+            })
+        });
+        let now = shim::timer_counter();
+        if !missing || now.wrapping_sub(scan.resynced_at) < shim::timer_freq() / 10 { return; }
+        scan.resynced_at = now;
+        core::sync::atomic::fence(Ordering::Acquire);
+        let mut newest: Option<(usize, u64)> = None;
+        for at in 0..COMP_RECORDS {
+            let (control, start, end) = Self::compute_record(ring, at);
+            scan.seen[at] = control;
+            if control == 0 { continue; }
+            if newest.is_none_or(|(_, latest)| end > latest) { newest = Some((at, end)); }
+            if start != 0 && end != 0 {
+                Self::hand_compute_record(&slots[..], control, start, end);
+            } else { scan.read_again(at); }
+        }
+        scan.next = newest.map_or(0, |(at, _)| (at + 1) % COMP_RECORDS);
+    }
+
+    fn compute_record(ring: *mut u8, at: usize) -> (u64, u64, u64) {
+        // SAFETY: `at < COMP_RECORDS`; the ring is a device-lifetime object of `COMP_RECORDS`
+        // records.
+        let rec = unsafe { ring.add(at * COMP_RECORD_BYTES) };
+        // SAFETY: `word < 8` of the record above.
+        let read = |word: usize| unsafe {
+            u64::from_le(core::ptr::read_volatile(rec.cast::<u64>().add(word)))
+        };
+        (read(0), read(2) & COMP_TIME_MASK, read(5) & COMP_TIME_MASK)
+    }
+
+    fn hand_compute_record(slots: &[Option<SlotEntry>], control: u64, start: u64, end: u64) {
+        let qid = ((control >> 9) & 0x7f) as usize;
+        let kick =
+            (((control >> 8) & 0x00ff_ffff_ff00) | ((control >> 48) & 0xff)) & 0xff_ffff_ffff;
+        if let Some(ent) = slots.get(qid).and_then(Option::as_ref) {
+            ent.slot.note_compute_record(kick, start, end);
+        }
+    }
+
+    fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) -> u32 {
+        if ev >= MAX_QIDS { return 0; }
+        let slots = self.slots.lock();
+        let (retired, slot_in_flight) = slots[ev as usize].as_ref().map_or((0, usize::MAX), |ent| {
+            let hw_stamp = Self::completion_stamp(ent);
+            let now_ns = crate::fence::now_ns();
+            let asid = ent.asid;
+            let retired = ent.slot.retire_hardirq_with_feed(
+                hw_stamp, gpu_ts, |start, end, measured| {
+                    self.feed.note_pass(asid, start, end, now_ns, measured);
+                },
+            );
+            let left = ent.slot.in_flight();
+            if left == 0 {
+                self.clear_slot_if_idle(ev, &ent.slot);
+            }
+            (retired, left)
+        });
+        let drained = (self.spec.is_classic_or_tier3() || retired != 0)
+            && !self.any_active_in_flight_locked(&slots);
+        let queue_idle_fl =
+            retired != 0 && is_sksm_render_qid(ev) && self.maybe_queue_idle_fl_locked(&slots);
+        drop(slots);
+        if self.spec.is_classic() && retired != 0 {
+            self.flush_classic_tx_if_event(ev, slot_in_flight);
+            self.classic_wake_next_waiter();
+        }
+        if drained {
+            if self.spec.is_classic() { self.classic_power_drained(); }
+            self.maybe_clear_pmp_gpu_busy();
+            self.sksm_clpc_busy_drained();
+        }
+        if queue_idle_fl { queue_work(&self.sksm_event_work); }
+        self.note_m5_busy();
+        retired
+    }
+
+    pub(super) fn any_work_in_flight(&self) -> bool {
+        let slots = self.slots.lock();
+        self.any_active_in_flight_locked(&slots)
+    }
+}

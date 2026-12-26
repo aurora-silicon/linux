@@ -2,6 +2,21 @@
 
 //! Safe Rust wrappers around the minimal `shim.c` FFI glue.
 
+mod mem;
+
+pub(crate) use mem::{
+    available_bytes, clean_range, clean_range_nodsb, dma_alloc, dma_free, dsb_ld, dsb_st, dsb_sy,
+    flush_inval_range, fw_free, gem_set_ro_mmap, gem_vmap, gem_vunmap, huge_mnt_create,
+    mem_headroom, mem_unmap, memremap, pt_alloc, sys_ram_bytes, tlbi_aside1os, tlbi_pages_nodsb,
+    tlbi_rvae1os_range_nodsb, tlbi_vmalle1os, uat_cont_enabled, uat_stat_add, vma_allow,
+    vma_revoke,
+};
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) use mem::{
+    mem_live, memcg_active, sg_cursor_selftest, sg_seek_index_selftest, uat_stat_get,
+    userptr_headroom_selftest,
+};
+
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use kernel::bindings;
 use kernel::error::{from_err_ptr, to_result, Result};
@@ -134,29 +149,6 @@ extern "C" {
     fn aurora_shim_of_mem_region_at(
         dev: *mut bindings::device, idx: c_int, phys_out: *mut u64, size_out: *mut u64,
     ) -> c_int;
-    fn aurora_shim_ioremap_res(
-        pdev: *mut bindings::platform_device, idx: c_int, name: *const c_char, phys_out: *mut u64,
-        size_out: *mut u64,
-    ) -> *mut c_void;
-    fn aurora_shim_iounmap(base: *mut c_void);
-    fn aurora_shim_dma_alloc(
-        dev: *mut bindings::device, size: usize, dma_out: *mut u64,
-    ) -> *mut c_void;
-    fn aurora_shim_pt_alloc(dev: *mut bindings::device, dma_out: *mut u64) -> *mut c_void;
-    fn aurora_shim_dma_free(dev: *mut bindings::device, size: usize, cpu: *mut c_void, dma: u64);
-    fn aurora_shim_mem_new(
-        dev: *mut bindings::device, nr_pages: usize, flags: c_uint,
-    ) -> *mut FwMemHandle;
-    fn aurora_shim_mem_add_chunk(handle: *mut FwMemHandle, order: c_uint) -> c_int;
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_mem_chunk_gfp_bits(order: c_uint, account: bool) -> c_uint;
-    fn aurora_shim_mem_finish(
-        handle: *mut FwMemHandle, pages_out: *mut u64, max_pages: usize,
-        cpu_out: *mut *mut c_void,
-    ) -> c_int;
-    fn aurora_shim_mem_write(
-        handle: *mut FwMemHandle, off: usize, src: *const c_void, len: usize,
-    ) -> c_int;
     fn aurora_shim_work_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
     ) -> *mut WorkCtx;
@@ -169,10 +161,6 @@ extern "C" {
     fn aurora_shim_hrtimer_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void) -> u64, ctx: *mut c_void,
     ) -> *mut HrtimerCtx;
-    fn aurora_shim_gem_vmap(
-        obj: *mut bindings::drm_gem_object, cookie_out: *mut *mut GemVmapCookie,
-    ) -> *mut c_void;
-    fn aurora_shim_gem_vunmap(obj: *mut bindings::drm_gem_object, cookie: *mut GemVmapCookie);
     fn aurora_shim_fence_leaves(
         head: *mut bindings::dma_fence, out: *mut *mut bindings::dma_fence, capacity: i32,
     ) -> i32;
@@ -249,12 +237,7 @@ extern "C" {
     ) -> c_int;
     fn aurora_shim_progress_notify(progress: *mut c_void);
     fn aurora_shim_progress_free(progress: *mut c_void);
-    fn aurora_shim_memcg_get() -> *mut c_void;
-    fn aurora_shim_memcg_put(memcg: *mut c_void);
-    fn aurora_shim_memcg_enter(memcg: *mut c_void) -> *mut c_void;
-    fn aurora_shim_memcg_leave(old: *mut c_void);
     fn aurora_shim_signal_draining(fences: *mut *mut bindings::dma_fence, n: c_uint);
-    fn aurora_shim_zero_wc(ptr: *mut c_void, len: usize);
     fn aurora_shim_rtkit_boot_with_log(
         rtk: *mut bindings::apple_rtkit, log_msg: u64,
         shmem_ready: *const core::sync::atomic::AtomicI32,
@@ -345,29 +328,6 @@ extern "C" {
     ) -> c_int;
     fn aurora_shim_cpu_capacity_bounds(max_non_top_out: *mut u32, top_out: *mut u32);
     fn aurora_shim_module_try_get() -> bool;
-    fn aurora_shim_userptr_pin(
-        dev: *mut bindings::device, userptr: u64, size: u64, readonly: bool,
-        pages_out: *mut *mut *mut bindings::page, nr_pages_out: *mut c_ulong,
-        file_pages_out: *mut c_ulong, sgt_out: *mut *mut bindings::sg_table,
-        mm_out: *mut *mut bindings::mm_struct, frags_out: *mut *mut c_void,
-    ) -> c_int;
-    fn aurora_shim_userptr_unpin(
-        dev: *mut bindings::device, pages: *mut *mut bindings::page, nr_pages: c_ulong,
-        file_pages: c_ulong, sgt: *mut bindings::sg_table, readonly: bool,
-        mm: *mut bindings::mm_struct, frags: *mut c_void,
-    );
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_userptr_headroom_selftest() -> c_int;
-    fn aurora_shim_sg_cursor_init_indexed(
-        c: *mut SgCursor, cache: *mut SgSeekCache, sgt: *mut bindings::sg_table,
-        backing_gen: u64, start: usize, count: usize,
-    ) -> c_int;
-    fn aurora_shim_sg_seek_cache_free(cache: *mut SgSeekCache);
-    fn aurora_shim_sg_cursor_fill(c: *mut SgCursor, out: *mut u64, n: usize);
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_sg_cursor_selftest() -> c_int;
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_sg_seek_index_selftest() -> c_int;
     fn aurora_shim_warn_render_target(
         dev: *mut bindings::device, err: c_int, width: u32, height: u32, layers: u32,
         samples: u32, utile_w: u32, utile_h: u32, tilemap: u64, record: u64, tpc: u64, need: u64,
@@ -385,11 +345,6 @@ extern "C" {
         qid: u32, stamp: u64, hw_stamp: u64, gpu_start: u64, gpu_end: u64,
         fence: *mut bindings::dma_fence,
     );
-    fn aurora_shim_mem_headroom(
-        avail_out: *mut u64,
-        swap_free_out: *mut u64,
-        evictable_anon_out: *mut u64,
-    );
     fn aurora_trace_memory_refused(
         bytes: u64,
         used: u64,
@@ -402,36 +357,18 @@ extern "C" {
 }
 
 shim_pass!(
-    fn clean_range => aurora_shim_clean_range(addr: *const u8, len: usize);
-    fn clean_range_nodsb => aurora_shim_clean_range_nodsb(addr: *const u8, len: usize);
-    fn flush_inval_range => aurora_shim_flush_inval_range(addr: *const u8, len: usize);
-    fn memremap => aurora_shim_memremap(phys: u64, size: usize, is_wb: bool) -> *mut u8;
     fn save_crash_log => aurora_shim_save_crash_log(
         dev: *mut bindings::device, log: *const c_void, size: usize,
     );
     fn cond_resched_or_fatal => aurora_shim_cond_resched_or_fatal() -> bool;
-    #[cfg(CONFIG_KUNIT = "y")] fn mem_live => aurora_shim_mem_live() -> core::ffi::c_long;
     fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
     fn work_flush => aurora_shim_work_flush(work_ctx: *mut WorkCtx);
     fn work_enable => aurora_shim_work_enable(work_ctx: *mut WorkCtx);
     fn fence_is_signaled => aurora_shim_fence_is_signaled(
         fence: *mut bindings::dma_fence,
     ) -> bool;
-    #[cfg(CONFIG_KUNIT = "y")] fn memcg_active => aurora_shim_memcg_active() -> *mut c_void;
-    fn tlbi_vmalle1os => aurora_shim_tlbi_vmalle1os();
-    fn tlbi_aside1os => aurora_shim_tlbi_aside1os(asid: u32);
-    fn tlbi_rvae1os_range_nodsb => aurora_shim_tlbi_rvae1os_range_nodsb(
-        asid: u32, va: u64, size: u64,
-    );
-    fn tlbi_pages_nodsb => aurora_shim_tlbi_pages_nodsb(asid: u32, va: u64, size: u64);
-    fn uat_cont_enabled => aurora_shim_uat_cont_enabled() -> bool;
-    fn uat_stat_add => aurora_shim_uat_stat_add(id: u32, delta: i64);
-    #[cfg(CONFIG_KUNIT = "y")] fn uat_stat_get => aurora_shim_uat_stat_get(id: u32) -> i64;
-    fn huge_mnt_create => aurora_shim_huge_mnt_create(ddev: *mut bindings::drm_device);
     fn mbox_get => aurora_shim_mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox;
     fn mbox_stop_cpu => aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
-    fn available_bytes => aurora_shim_available_bytes() -> u64;
-    fn sys_ram_bytes => aurora_shim_sys_ram_bytes() -> u64;
     fn timer_freq => aurora_shim_timer_freq() -> u64;
     fn timer_counter => aurora_shim_timer_counter() -> u64;
     fn coarse_now_ns => aurora_shim_coarse_now_ns() -> u64;
@@ -439,10 +376,6 @@ shim_pass!(
     fn feed_qos_apply => aurora_shim_feed_qos_apply(ctx: *mut FeedQosCtx, enabled: bool) -> bool;
     fn feed_qos_begin_stop => aurora_shim_feed_qos_begin_stop(ctx: *mut FeedQosCtx);
     fn feed_qos_destroy => aurora_shim_feed_qos_destroy(ctx: *mut FeedQosCtx);
-    fn gem_set_ro_mmap => aurora_shim_gem_set_ro_mmap(obj: *mut bindings::drm_gem_object);
-    fn vma_revoke => aurora_shim_vma_revoke(
-        obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file,
-    );
     fn trace_kick => aurora_trace_kick(phase: u8, qid: u32, count: u32, result: i32);
     fn trace_doorbell => aurora_trace_doorbell(phase: u8, dm: u32, prio: u8, result: i32);
     fn trace_vm_bind_enabled => aurora_trace_vm_bind_enabled() -> bool;
@@ -468,70 +401,11 @@ shim_pass!(
     );
 );
 
-#[cfg(not(target_arch = "aarch64"))]
-extern "C" {
-    fn aurora_shim_dsb_sy();
-    fn aurora_shim_dsb_ld();
-}
-
-/// Full-system data synchronization barrier (`dsb sy` on aarch64; C shim `smp_mb()` fallback).
-/// Always full-system (never `ish`) because ASC/AGX observe Normal-NC/WC rings outside ISH.
-#[inline(always)]
-pub(crate) fn dsb_sy() {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: architectural full-system barrier; default asm options act as a compiler memory
-    // barrier (matching `asm volatile("dsb sy" ::: "memory")`).
-    unsafe {
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    // SAFETY: C shim full memory barrier fallback on non-aarch64 hosts.
-    unsafe {
-        aurora_shim_dsb_sy();
-    }
-}
-
-/// Full-system store synchronization barrier (`dsb st` on aarch64; C shim `smp_mb()` fallback).
-/// Always full-system (never `ishst`) because ASC/AGX observe Normal-NC/WC rings outside ISH.
-#[inline(always)]
-pub(crate) fn dsb_st() {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: architectural full-system store barrier; default asm options act as a compiler
-    // memory barrier.
-    unsafe {
-        core::arch::asm!("dsb st", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    // SAFETY: C shim full memory barrier fallback on non-aarch64 hosts.
-    unsafe {
-        aurora_shim_dsb_sy();
-    }
-}
-
-/// Full-system load synchronization barrier (`dsb ld` on aarch64; C shim `smp_rmb()` fallback).
-#[inline(always)]
-pub(crate) fn dsb_ld() {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: architectural full-system load barrier; default asm options act as a compiler
-    // memory barrier.
-    unsafe {
-        core::arch::asm!("dsb ld", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    // SAFETY: C shim read memory barrier fallback on non-aarch64 hosts.
-    unsafe {
-        aurora_shim_dsb_ld();
-    }
-}
-
 shim_result!(
     fn mbox_check_lifecycle => aurora_shim_mbox_check_lifecycle(
         dev: *mut bindings::device, idx: i32,
     ): c_int;
     fn mbox_start_cpu => aurora_shim_mbox_start_cpu(mbox: *mut AppleMbox): c_int;
-    fn vma_allow => aurora_shim_vma_allow(
-        obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file,
-    ): c_int;
     fn display_prepare => aurora_shim_display_prepare(
         dev: *mut bindings::device, compat: *const c_char,
     ): c_int;
@@ -573,11 +447,9 @@ shim_result!(
     ): i32;
 );
 shim_nonnull!(
-    fn mem_unmap => aurora_shim_mem_unmap(cpu: *mut u8, is_wb: bool);
     fn clpc_set_effort => aurora_shim_clpc_set_effort(
         ctx: *mut ClpcCtx, effort_ptr: *mut u8, demand_effort: bool,
     );
-    fn fw_free => aurora_shim_fw_free(handle: *mut FwMemHandle);
     fn rt_worker_destroy => aurora_shim_rt_worker_destroy(rt_worker: *mut RtWorkerCtx);
     fn work_disable => aurora_shim_work_disable(work_ctx: *mut WorkCtx);
     fn work_destroy => aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
@@ -727,8 +599,7 @@ impl IoRegion {
         let mut phys = 0u64;
         let mut size = 0u64;
         let cname = name.map_or(core::ptr::null(), |s| s.as_char_ptr());
-        // SAFETY: `pdev` is a valid platform_device pointer.
-        let base = unsafe { aurora_shim_ioremap_res(pdev, idx, cname, &mut phys, &mut size) };
+        let base = mem::ioremap_res(pdev, idx, cname, &mut phys, &mut size);
         if base.is_null() {
             None
         } else {
@@ -756,47 +627,14 @@ impl IoRegion {
 impl Drop for IoRegion {
     fn drop(&mut self) {
         if !self.base.is_null() {
-            // SAFETY: `self.base` came from `aurora_shim_ioremap_res`.
-            unsafe { aurora_shim_iounmap(self.base.cast::<c_void>()) };
+            mem::iounmap(self.base.cast::<c_void>());
         }
-    }
-}
-
-#[inline]
-pub(crate) fn dma_alloc(dev: *mut bindings::device, size: usize) -> Option<(*mut u8, u64)> {
-    let mut dma = 0u64;
-    // SAFETY: `dev` is either valid or null (for KUnit fallback).
-    let p = unsafe { aurora_shim_dma_alloc(dev, size, &mut dma) };
-    if p.is_null() {
-        None
-    } else {
-        Some((p.cast::<u8>(), dma))
-    }
-}
-
-#[inline]
-pub(crate) fn pt_alloc(dev: *mut bindings::device) -> Option<(*mut u8, u64)> {
-    let mut dma = 0u64;
-    // SAFETY: `dev` is either valid or null (for KUnit fallback).
-    let p = unsafe { aurora_shim_pt_alloc(dev, &mut dma) };
-    if p.is_null() {
-        None
-    } else {
-        Some((p.cast::<u8>(), dma))
     }
 }
 
 #[inline]
 pub(crate) fn cond_resched() {
     let _ = cond_resched_or_fatal();
-}
-
-#[inline]
-pub(crate) fn dma_free(dev: *mut bindings::device, size: usize, cpu: *mut u8, dma: u64) {
-    if !cpu.is_null() {
-        // SAFETY: pointer was allocated by `dma_alloc` with matching `dev`/`size`/`dma`.
-        unsafe { aurora_shim_dma_free(dev, size, cpu.cast::<c_void>(), dma) };
-    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -865,19 +703,16 @@ pub(crate) fn mem_alloc(
         MemMap::WriteBack => MEM_VMAP,
         MemMap::WriteCombined => MEM_VMAP | MEM_WC,
     } | if opts.account { MEM_ACCOUNT } else { 0 };
-    // SAFETY: a new object of `nr_pages` pages, freed below on failure.
-    let handle = unsafe { aurora_shim_mem_new(dev, nr_pages, flags) };
+    let handle = mem::mem_new(dev, nr_pages, flags);
     if handle.is_null() {
         return None;
     }
     let filled = fill_chunks(nr_pages, opts.max_order, |order| {
-        // SAFETY: `handle` is the live object above; it checks the chunk fits.
-        to_result(unsafe { aurora_shim_mem_add_chunk(handle, order) })
+        to_result(mem::mem_add_chunk(handle, order))
     });
     let mut cpu = core::ptr::null_mut();
     let finished = filled.and_then(|_| {
-        // SAFETY: `pages` holds `nr_pages` entries and `cpu` is a valid stack out-pointer.
-        to_result(unsafe { aurora_shim_mem_finish(handle, pages.as_mut_ptr(), nr_pages, &mut cpu) })
+        to_result(mem::mem_finish(handle, pages.as_mut_ptr(), nr_pages, &mut cpu))
     });
     if finished.is_err() {
         fw_free(handle);
@@ -961,15 +796,11 @@ impl PinnedPages {
     }
 
     pub(crate) fn write(&self, off: usize, src: &[u8]) -> Result {
-        // SAFETY: a live complete object; the C side checks the range.
-        to_result(unsafe {
-            aurora_shim_mem_write(self.handle, off, src.as_ptr().cast(), src.len())
-        })
+        to_result(mem::mem_write(self.handle, off, src.as_ptr().cast(), src.len()))
     }
 
     pub(crate) fn zero(&self, off: usize, len: usize) -> Result {
-        // SAFETY: as in `write`; a null source writes zeroes.
-        to_result(unsafe { aurora_shim_mem_write(self.handle, off, core::ptr::null(), len) })
+        to_result(mem::mem_write(self.handle, off, core::ptr::null(), len))
     }
 }
 
@@ -981,8 +812,7 @@ impl Drop for PinnedPages {
 
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn mem_chunk_gfp(order: u32, account: bool) -> [bool; 5] {
-    // SAFETY: a pure function of its arguments.
-    let bits = unsafe { aurora_shim_mem_chunk_gfp_bits(order, account) };
+    let bits = mem::mem_chunk_gfp_bits(order, account);
     [0, 1, 2, 3, 4].map(|i| bits & (1 << i) != 0)
 }
 
@@ -1021,28 +851,6 @@ pub(crate) fn hrtimer_alloc(
 ) -> *mut HrtimerCtx {
     // SAFETY: caller ensures `ctx` remains valid until `hrtimer_destroy` completes.
     unsafe { aurora_shim_hrtimer_alloc(fn_cb, ctx) }
-}
-
-#[inline]
-pub(crate) fn gem_vmap(
-    obj: *mut bindings::drm_gem_object,
-) -> Option<(*mut u8, *mut GemVmapCookie)> {
-    let mut cookie: *mut GemVmapCookie = core::ptr::null_mut();
-    // SAFETY: caller passes a live referenced shmem GEM object.
-    let cpu = unsafe { aurora_shim_gem_vmap(obj, &mut cookie) };
-    if cpu.is_null() || cookie.is_null() {
-        None
-    } else {
-        Some((cpu.cast::<u8>(), cookie))
-    }
-}
-
-#[inline]
-pub(crate) fn gem_vunmap(obj: *mut bindings::drm_gem_object, cookie: *mut GemVmapCookie) {
-    if !cookie.is_null() {
-        // SAFETY: `cookie` was returned by `gem_vmap` for `obj`.
-        unsafe { aurora_shim_gem_vunmap(obj, cookie) };
-    }
 }
 
 pub(crate) fn fence_leaves(
@@ -1528,16 +1336,13 @@ pub(crate) struct MemCgroup(*mut c_void);
 
 impl MemCgroup {
     pub(crate) fn current() -> Self {
-        // SAFETY: takes a reference `Drop` gives back.
-        Self(unsafe { aurora_shim_memcg_get() })
+        Self(mem::memcg_get())
     }
 
     pub(crate) fn charging<T>(&self, f: impl FnOnce() -> T) -> T {
-        // SAFETY: the cgroup stays referenced while `self` exists; the previous one is restored
-        let old = unsafe { aurora_shim_memcg_enter(self.0) };
+        let old = mem::memcg_enter(self.0);
         let r = f();
-        // SAFETY: restores what `aurora_shim_memcg_enter` replaced.
-        unsafe { aurora_shim_memcg_leave(old) };
+        mem::memcg_leave(old);
         r
     }
 
@@ -1550,8 +1355,7 @@ impl MemCgroup {
 impl Drop for MemCgroup {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: drops the reference `aurora_shim_memcg_get` took.
-            unsafe { aurora_shim_memcg_put(self.0) }
+            mem::memcg_put(self.0);
         }
     }
 }
@@ -1580,8 +1384,7 @@ pub(crate) fn zero_region(ptr: *mut u8, len: usize, is_wb: bool) {
         // SAFETY: caller guarantees `[ptr, ptr + len)` is writable normal WB memory.
         unsafe { core::ptr::write_bytes(ptr, 0, len) };
     } else {
-        // SAFETY: caller guarantees `[ptr, ptr + len)` is writable WC/MMIO memory.
-        unsafe { aurora_shim_zero_wc(ptr.cast::<c_void>(), len) };
+        mem::zero_wc(ptr.cast::<c_void>(), len);
     }
 }
 
@@ -2086,21 +1889,18 @@ impl UserptrPin {
         let mut sgt = core::ptr::null_mut();
         let mut mm = core::ptr::null_mut();
         let mut frags = core::ptr::null_mut();
-        // SAFETY: `dev` is valid and output pointers are valid locals.
-        to_result(unsafe {
-            aurora_shim_userptr_pin(
-                dev,
-                userptr,
-                size,
-                readonly,
-                &mut pages,
-                &mut nr_pages,
-                &mut file_pages,
-                &mut sgt,
-                &mut mm,
-                &mut frags,
-            )
-        })?;
+        mem::userptr_pin(
+            dev,
+            userptr,
+            size,
+            readonly,
+            &mut pages,
+            &mut nr_pages,
+            &mut file_pages,
+            &mut sgt,
+            &mut mm,
+            &mut frags,
+        )?;
         let this = Self {
             dev,
             pages,
@@ -2131,19 +1931,16 @@ impl Drop for UserptrPin {
         // Uncharged before the unpin drops the `mmgrab()` reference: `__mmdrop()` reports a
         // counter left non-zero.
         self.charge_rss(false);
-        // SAFETY: fields were populated by `aurora_shim_userptr_pin`.
-        unsafe {
-            aurora_shim_userptr_unpin(
-                self.dev,
-                self.pages,
-                self.nr_pages,
-                self.file_pages,
-                self.sgt,
-                self.readonly,
-                self.mm,
-                self.frags,
-            );
-        }
+        mem::userptr_unpin(
+            self.dev,
+            self.pages,
+            self.nr_pages,
+            self.file_pages,
+            self.sgt,
+            self.readonly,
+            self.mm,
+            self.frags,
+        );
     }
 }
 
@@ -2203,44 +2000,26 @@ impl SgSeekCache {
             left: 0,
             off: 0,
         };
-        // SAFETY: `self` is exclusively locked, `sgt` is valid for this lease, and `c` is writable.
-        to_result(unsafe {
-            aurora_shim_sg_cursor_init_indexed(&mut c, self, sgt, backing_gen, start, count)
-        })?;
+        to_result(mem::sg_cursor_init_indexed(
+            &mut c,
+            self,
+            sgt,
+            backing_gen,
+            start,
+            count,
+        ))?;
         Ok(c)
     }
 }
 
 impl Drop for SgSeekCache {
     fn drop(&mut self) {
-        // SAFETY: `self` is being dropped exclusively; frees any kvcalloc'd seek arrays.
-        unsafe { aurora_shim_sg_seek_cache_free(self) };
+        mem::sg_seek_cache_free(self);
     }
 }
 
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn sg_cursor_selftest() -> i32 {
-    // SAFETY: No arguments; the C side builds and frees its own table.
-    unsafe { aurora_shim_sg_cursor_selftest() }
-}
-
-/// KUnit: lazy O(log n) SG seek index equivalence and bounds check (shim.c).
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn sg_seek_index_selftest() -> i32 {
-    // SAFETY: No arguments; the C side builds, tests, and frees its own table and cache.
-    unsafe { aurora_shim_sg_seek_index_selftest() }
-}
-
-/// Runs the `GEM_USERPTR` headroom policy cases: 0, or the number of the first that fails.
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn userptr_headroom_selftest() -> i32 {
-    // SAFETY: No arguments; the C side only evaluates pure functions on constants.
-    unsafe { aurora_shim_userptr_headroom_selftest() }
-}
-
 pub(crate) fn sg_fill(c: &mut SgCursor, out: &mut [u64]) {
-    // SAFETY: `c` came from `sg_cursor` over a table still mapped, and its caller asks for no
-    unsafe { aurora_shim_sg_cursor_fill(c, out.as_mut_ptr(), out.len()) };
+    mem::sg_cursor_fill(c, out);
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -2311,20 +2090,6 @@ pub(crate) fn trace_complete(
     });
     // SAFETY: `raw` is either null or a live `dma_fence` reference held by the caller.
     unsafe { aurora_trace_complete(qid, stamp, hw_stamp, gpu_start, gpu_end, raw) };
-}
-
-#[inline]
-pub(crate) fn mem_headroom() -> crate::gem::MemHeadroom {
-    let mut avail = 0u64;
-    let mut swap_free = 0u64;
-    let mut evictable_anon = 0u64;
-    // SAFETY: All three out-pointers reference initialized stack `u64`s.
-    unsafe { aurora_shim_mem_headroom(&mut avail, &mut swap_free, &mut evictable_anon) };
-    crate::gem::MemHeadroom {
-        avail,
-        swap_free,
-        evictable_anon,
-    }
 }
 
 #[inline]
