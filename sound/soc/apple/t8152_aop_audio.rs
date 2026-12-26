@@ -2128,6 +2128,15 @@ unsafe extern "C" fn mic_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         // SAFETY: the open failed, so the channel is still ours.
         unsafe { bindings::dma_release_channel(chan) };
         data.hpai_shutdown();
+    } else {
+        // A system sleep stops the array, and only a prepare starts it again.
+        // Offer neither pause nor resume: a transfer paused by the suspend
+        // would block the next start.
+        // SAFETY: `dmaengine_open` initialized the runtime above.
+        unsafe {
+            (*(*substream).runtime).hw.info &=
+                !(bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME);
+        }
     }
     ret
 }
@@ -2476,10 +2485,15 @@ fn lpai_capture(
 /// A system sleep: a capture's samples must not outlive it, or reach
 /// userspace after the wake before the display shows the indicator again.
 ///
+/// This is the `prepare` phase, before any device suspends. The display
+/// suspends asynchronously and takes the indicator down, and a capture still
+/// running then is revoked: its PCM is disconnected instead of suspended, and
+/// the application cannot resume it after the wake.
+///
 /// # Safety
 ///
 /// Called by the PM core with a live device of this driver.
-unsafe extern "C" fn t8152_aop_audio_suspend(dev: *mut bindings::device) -> i32 {
+unsafe extern "C" fn t8152_aop_audio_pm_prepare(dev: *mut bindings::device) -> i32 {
     // SAFETY: the PM core passes a live device, and keeps unbind away for this call.
     let dev = unsafe { device::Device::<device::Normal>::from_raw(dev) };
     let driver = dev.get_drvdata::<T8152AopAudioDriver>();
@@ -2494,7 +2508,7 @@ unsafe extern "C" fn t8152_aop_audio_suspend(dev: *mut bindings::device) -> i32 
 }
 
 static T8152_AOP_AUDIO_PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
-    suspend: Some(t8152_aop_audio_suspend),
+    prepare: Some(t8152_aop_audio_pm_prepare),
     // SAFETY: all-zero is a valid `dev_pm_ops`: no callbacks.
     ..unsafe { core::mem::zeroed() }
 };
