@@ -28,6 +28,7 @@
 #include <linux/init.h>
 #include <linux/jump_label.h>
 #include <linux/kdebug.h>
+#include <linux/kobject.h>
 #include <linux/kprobes.h>
 #include <linux/kstrtox.h>
 #include <linux/ktime.h>
@@ -45,6 +46,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/syscalls.h>
+#include <linux/sysfs.h>
 #include <linux/text-patching.h>
 #include <linux/workqueue.h>
 
@@ -162,6 +164,8 @@ static struct apple_gl2_ptmon_refusal ptmon_last_refusal;
 static struct apple_gl2_ptmon_trace ptmon_trace;
 static atomic_t ptmon_trap_panicking = ATOMIC_INIT(0);
 static atomic64_t ptmon_last_efault_crash_seq = ATOMIC64_INIT(0);
+/* Match the lifetime of last_err_seq across debugfs reset_stats writes. */
+static atomic64_t ptmon_unmanaged_mmio = ATOMIC64_INIT(0);
 static bool ptmon_param_enabled __initdata = true;
 
 static int __init apple_gl2_ptmon_param(char *str)
@@ -392,6 +396,7 @@ static bool ptmon_start_req_prepared[GL2_PT_MAX_CPUS];
  */
 static u64 ptmon_sctlr_cleared[GL2_PT_MAX_CPUS];
 static struct apple_gl2_ptmon_sleep_stats ptmon_sleep_stats[GL2_PT_MAX_CPUS];
+static struct cpumask ptmon_cpus_armed;
 
 #ifdef CONFIG_HOTPLUG_CPU
 static const struct spin_table_power_ops *ptmon_power_ops __read_mostly;
@@ -960,6 +965,7 @@ void apple_gl2_ptmon_read_kstats(struct apple_gl2_ptmon_kstats *total)
 		total->total_calls += READ_ONCE(s->total_calls);
 		total->total_errors += READ_ONCE(s->total_errors);
 		total->dma_eagain_retries += READ_ONCE(s->dma_eagain_retries);
+		total->cmpxchg_eagain_retries += READ_ONCE(s->cmpxchg_eagain_retries);
 	}
 }
 
@@ -1046,11 +1052,20 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 		     op == GL2_PT_OP_DART_WRITE_RANGE ||
 		     op == GL2_PT_OP_DART_WRITE_MMIO32)) {
 			raw_cpu_inc(ptmon_kstats.dma_eagain_retries);
-		} else if (!(op == GL2_PT_OP_CMPXCHG_ENTRY &&
-			     ret.rc == -EAGAIN) &&
-			   !((op == GL2_PT_OP_DART_REGISTER_MMIO ||
-			      op == GL2_PT_OP_SART_REGISTER_MMIO) &&
-			     ret.rc == -EOPNOTSUPP)) {
+		} else if (op == GL2_PT_OP_CMPXCHG_ENTRY &&
+			   ret.rc == -EAGAIN) {
+			raw_cpu_inc(ptmon_kstats.cmpxchg_eagain_retries);
+		} else if ((op == GL2_PT_OP_DART_REGISTER_MMIO ||
+			    op == GL2_PT_OP_SART_REGISTER_MMIO) &&
+			   ret.rc == -EOPNOTSUPP) {
+			const struct gl2_pt_diag_view *dv = ptmon_diag_view;
+
+			/* Only a full diagnostic view covers every registration. */
+			if (ptmon_mode == GL2_PT_MODE_FULL && dv &&
+			    READ_ONCE(dv->magic) == GL2_PT_DIAG_MAGIC &&
+			    READ_ONCE(dv->max_cpus) == GL2_PT_MAX_CPUS)
+				atomic64_fetch_inc_release(&ptmon_unmanaged_mmio);
+		} else {
 			if (slot < GL2_PT_DIAG_OP_SLOTS)
 				raw_cpu_inc(ptmon_kstats.op_errors[slot]);
 			raw_cpu_inc(ptmon_kstats.total_errors);
@@ -1602,9 +1617,12 @@ static void ptmon_record_wake_status(unsigned int cpu, const char *ctx)
 	st->wake_rearm_failed = failed;
 
 	if (failed) {
+		cpumask_clear_cpu(cpu, &ptmon_cpus_armed);
 		pr_err("CPU%u: %s re-arm verification failed (gxf_cfg=%#llx ping=%#llx reset_status=%#llx mpidr=%#llx)\n",
 		       cpu, ctx, gxf_cfg, ping.rc, reset_status, reset_mpidr);
 		ptmon_log_cpu_reset_diag(cpu, ctx);
+	} else {
+		cpumask_set_cpu(cpu, &ptmon_cpus_armed);
 	}
 }
 
@@ -1944,6 +1962,7 @@ static void ptmon_cluster_hold(unsigned int cpu, u64 mpidr)
 	ret = ptmon_cpu_suspend_enter(0);
 	if (!ret) {
 		ops->cpu_stop(mpidr);
+		cpumask_clear_cpu(cpu, &ptmon_cpus_armed);
 		cpumask_set_cpu(cpu, &ptmon_cpus_off);
 		/* Publish tracked-off before removing the CPU from the park. */
 		smp_wmb();
@@ -2021,6 +2040,7 @@ static void ptmon_cpu_hold(unsigned int cpu, u64 mpidr)
 				ops->cpu_stop(mpidr);
 			/* Park this core in the monitor before powering it off */
 			(void)ptmon_cpu_suspend_enter(0);
+			cpumask_clear_cpu(cpu, &ptmon_cpus_armed);
 			cpumask_set_cpu(cpu, &ptmon_cpus_off);
 			cpumask_clear_cpu(cpu, &ptmon_cpus_held);
 			cpumask_clear_cpu(cpu, &ptmon_cpus_parked);
@@ -2256,9 +2276,13 @@ static void ptmon_cpu_ops_postboot(void)
 		struct apple_gl2_ret ping = apple_gl2_call(GL2_FTPM_OP_PING,
 							   0, 0, 0, 0, 0);
 
-		if (ping.rc != GL2_FTPM_PING_MAGIC)
+		if (ping.rc != GL2_FTPM_PING_MAGIC) {
+			cpumask_clear_cpu(cpu, &ptmon_cpus_armed);
 			pr_err("CPU%u: armed secondary GL2 ping failed (%#llx)\n",
 			       cpu, ping.rc);
+		} else {
+			cpumask_set_cpu(cpu, &ptmon_cpus_armed);
+		}
 	}
 }
 
@@ -2752,6 +2776,7 @@ static void __ptmon_init ptmon_complete_activation(void)
 		pr_err("ARM_CPU(0) failed: %lld; monitor left unarmed\n", ret.rc);
 		return;
 	}
+	cpumask_set_cpu(0, &ptmon_cpus_armed);
 	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_ARM;
 
 	ptmon_arm_self_check(&pre_arm);
@@ -3268,6 +3293,7 @@ int apple_gl2_ptmon_late_arm(void)
 		rc = (int)ret.rc;
 		goto out_unlock;
 	}
+	cpumask_set_cpu(0, &ptmon_cpus_armed);
 	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_ARM;
 
 	static_branch_enable(&apple_gl2_ptmon_enabled);
@@ -3331,3 +3357,120 @@ static int __init apple_gl2_ptmon_pre_init_stop(void)
 }
 late_initcall_sync(apple_gl2_ptmon_pre_init_stop);
 #endif /* CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG */
+
+/* Read-only runtime status under /sys/kernel/apple_gl2_ptmon/ (no debugfs). */
+static ssize_t mode_show(struct kobject *kobj, struct kobj_attribute *attr,
+			 char *buf)
+{
+	const char *str = "off";
+
+	if (apple_gl2_ptmon_active()) {
+		switch (apple_gl2_ptmon_mode()) {
+		case GL2_PT_MODE_OFF:
+			str = "off";
+			break;
+		case GL2_PT_MODE_REGS:
+			str = "regs";
+			break;
+		case GL2_PT_MODE_FULL:
+			str = "full";
+			break;
+		default:
+			str = "unknown";
+			break;
+		}
+	}
+	return sysfs_emit(buf, "%s\n", str);
+}
+static struct kobj_attribute ptmon_attr_mode = __ATTR_RO(mode);
+
+static ssize_t armed_cpus_show(struct kobject *kobj,
+			       struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", cpumask_weight(&ptmon_cpus_armed));
+}
+static struct kobj_attribute ptmon_attr_armed_cpus = __ATTR_RO(armed_cpus);
+
+static ssize_t total_cpus_show(struct kobject *kobj,
+			       struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", num_present_cpus());
+}
+static struct kobj_attribute ptmon_attr_total_cpus = __ATTR_RO(total_cpus);
+
+static ssize_t mon_errs_show(struct kobject *kobj, struct kobj_attribute *attr,
+			     char *buf)
+{
+	const struct gl2_pt_diag_view *dv;
+	u64 dv_total = 0, total_errors = 0;
+	u64 benign;
+	u32 max_cpus, cpu;
+	bool counts_retries;
+
+	if (!apple_gl2_ptmon_active())
+		return sysfs_emit(buf, "0\n");
+
+	dv = apple_gl2_ptmon_diag_view();
+	if (!dv || READ_ONCE(dv->magic) != GL2_PT_DIAG_MAGIC)
+		return -ENODATA;
+
+	/*
+	 * Both monitor versions count an unmanaged DART or SART window
+	 * in last_err_seq. Sample the completed registrations first so a
+	 * later registration cannot cancel an earlier monitor error.
+	 */
+	max_cpus = READ_ONCE(dv->max_cpus);
+	benign = max_cpus == GL2_PT_MAX_CPUS ?
+		 atomic64_read_acquire(&ptmon_unmanaged_mmio) : 0;
+	counts_retries = !(apple_gl2_ptmon_features() & GL2_PT_FEAT_DIAG_NO_EAGAIN);
+	if (counts_retries || benign) {
+		struct apple_gl2_ptmon_kstats ks;
+
+		apple_gl2_ptmon_read_kstats(&ks);
+		total_errors = ks.total_errors;
+		if (counts_retries)
+			benign += ks.dma_eagain_retries + ks.cmpxchg_eagain_retries;
+	}
+
+	max_cpus = min_t(u32, max_cpus, GL2_PT_MAX_CPUS);
+	for (cpu = 0; cpu < max_cpus; cpu++)
+		dv_total += READ_ONCE(dv->cpus[cpu].last_err_seq);
+
+	if (dv_total > benign)
+		total_errors = max_t(u64, total_errors, dv_total - benign);
+
+	return sysfs_emit(buf, "%llu\n", total_errors);
+}
+static struct kobj_attribute ptmon_attr_mon_errs = __ATTR_RO(mon_errs);
+
+static struct attribute *ptmon_sysfs_attrs[] = {
+	&ptmon_attr_mode.attr,
+	&ptmon_attr_armed_cpus.attr,
+	&ptmon_attr_total_cpus.attr,
+	&ptmon_attr_mon_errs.attr,
+	NULL,
+};
+
+static const struct attribute_group ptmon_sysfs_group = {
+	.attrs = ptmon_sysfs_attrs,
+};
+
+static struct kobject *ptmon_kobj;
+
+static int __init apple_gl2_ptmon_sysfs_init(void)
+{
+	int rc;
+
+	ptmon_kobj = kobject_create_and_add("apple_gl2_ptmon", kernel_kobj);
+	if (!ptmon_kobj)
+		return -ENOMEM;
+
+	rc = sysfs_create_group(ptmon_kobj, &ptmon_sysfs_group);
+	if (rc) {
+		kobject_put(ptmon_kobj);
+		ptmon_kobj = NULL;
+		return rc;
+	}
+	return 0;
+}
+late_initcall(apple_gl2_ptmon_sysfs_init);
