@@ -1951,8 +1951,13 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 
 	/* Stopped for a sleep: this is what comes back after it. */
 	if (appledwc->sleep_stopped) {
-		appledwc->sleep_state = dwc3_apple_state_for_role(role);
-		return 0;
+		if (READ_ONCE(appledwc->sleep_phase) != DWC3_APPLE_SLEEP_IDLE) {
+			appledwc->sleep_state = dwc3_apple_state_for_role(role);
+			return 0;
+		}
+		/* The start after the sleep failed, and only the next sleep would retry it. */
+		appledwc->sleep_stopped = false;
+		appledwc->sleep_role_pending = false;
 	}
 	/* J714s: kept suspended for a router's sleep: applied once the sleep is over. */
 	if (appledwc->sleep_tunnel) {
