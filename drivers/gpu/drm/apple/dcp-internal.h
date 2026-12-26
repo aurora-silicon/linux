@@ -2046,6 +2046,15 @@ struct apple_dcp {
 	u32 typec_reconnect_tries; /* hpd_mutex */
 	u32 typec_reconnect_generation; /* hpd_mutex; independent of the fabric session */
 	struct dcp_fabric_session typec_reconnect_session; /* hpd_mutex */
+	/*
+	 * hpd_mutex: a release went unanswered on the attachment of
+	 * @generation: its reconnect keeps trying until @until (jiffies).
+	 */
+	struct {
+		bool open;
+		u64 generation;
+		unsigned long until;
+	} typec_late_release;
 	/* The queued connect must not wake a CRTC turned off (hpd_mutex). */
 	bool typec_reconnect_recovery;
 	/* hpd_mutex: what DRM reports for the external display, and when */

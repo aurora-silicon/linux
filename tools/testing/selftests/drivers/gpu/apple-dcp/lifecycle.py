@@ -31,6 +31,9 @@ struct apple_dcp {
  u32 typec_reconnect_generation, typec_reconnect_tries;
  struct dcp_fabric_session typec_reconnect_session;
  struct delayed_work typec_reconnect_wq;
+ struct { bool open; uint64_t generation; unsigned long until; } typec_late_release;
+ uint64_t typec_generation;
+ struct { bool enabled; } dptxport[2];
 };
 struct lock_guard { int *lock; bool run; };
 static struct lock_guard take_lock(int *lock)
@@ -45,6 +48,10 @@ static void drop_lock(struct lock_guard *g) { assert(*g->lock); *g->lock = 0; }
 #define to_delayed_work(p) container_of(p, struct delayed_work, work)
 #define delayed_work_pending(w) ((w)->pending)
 #define msecs_to_jiffies(x) (x)
+static unsigned long jiffies;
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define dptx_service_available(p) ((p)->enabled)
 #define system_freezable_wq 0
 #define dcp_typec_sessionless(d) ((d)->sessionless)
 #define dcpext_scanout_terminal(d) false
@@ -89,6 +96,7 @@ static void request(struct apple_dcp *d)
 static void run(struct apple_dcp *d)
 {
  assert(d->typec_reconnect_wq.pending);
+ jiffies += d->typec_reconnect_wq.delay;
  d->typec_reconnect_wq.pending = false;
  dcp_typec_reconnect_work(&d->typec_reconnect_wq.work);
  assert(!d->hpd_mutex);
@@ -98,7 +106,8 @@ int main(void)
  for (unsigned sessionless = 0; sessionless < 2; sessionless++) {
   for (unsigned flow = 0; flow < 3; flow++) {
    struct apple_dcp d = {.sessionless = sessionless, .tunnel = flow == 1,
-                        .t8132 = flow == 2, .typec_cable_connected = true};
+                        .t8132 = flow == 2, .typec_cable_connected = true,
+                        .typec_generation = 1, .dptxport[0].enabled = true};
    unsigned limit = flow ? 1 : DPTX_RECONNECT_RETRIES;
    calls = errors = kicks = tiles = 0;
    connect_result = -ETIMEDOUT;
@@ -125,6 +134,25 @@ int main(void)
    assert(d.typec_reconnect_wq.pending && d.typec_reconnect_wq.delay == 0);
    for (unsigned n = 0; n < limit; n++) run(&d);
    assert(calls == 2 * limit + 1 && errors == 2);
+
+   /*
+    * An unanswered release has this attachment's connect tried until its time
+    * ends, but no earlier attachment's, and never in a single-try flow.
+    */
+   for (unsigned old = 0; old < 2; old++) {
+    unsigned late = old || flow ? limit : DPTX_RECONNECT_LATE_WINDOW / DPTX_RECONNECT_DELAY + 1;
+    calls = errors = 0;
+    d.typec_late_release.open = true;
+    d.typec_late_release.generation = d.typec_generation - old;
+    d.typec_late_release.until = jiffies + DPTX_RECONNECT_LATE_WINDOW;
+    request(&d);
+    for (unsigned n = 1; n <= late; n++) {
+     run(&d);
+     assert(d.typec_reconnect_wq.pending == (n < late));
+    }
+    assert(calls == late && errors == 1 && !d.typec_late_release.open);
+   }
+   errors = 2;
 
    /* Success issues the same calls and leaves a newer request untouched. */
    request(&d);
@@ -1042,6 +1070,17 @@ int main(void)
                      '  !(d->dptxport[port].connected || d->dptxport[port].release_owed)) return 0;\n'
                      '  r = dptxport_release_display(d->dptxport[port].service); if (r) return r;\n'
                      '  d->dptxport[port].connected = d->dptxport[port].release_owed = false; return 0; }\n')
+    if 'dcp_typec_release_late_locked(' in raw:
+        # Read by the Type-C reconnect work only, which does not run here.
+        firmware += ('#define dcp_typec_release_late_locked(...) ((void)0)\n'
+                     '#define dcp_typec_release_late_end(...) ((void)0)\n')
+    if 'afk_service_pending_cmds(' in raw:
+        # Every call is answered in this scenario: no connect is left to the reconnect work.
+        swap(' struct { bool active; } split;',
+             ' struct { bool active; } split;\n bool typec_reconnect_recovery;')
+        firmware += ('#define dcp_queue_typec_reconnect_locked(...) assert(!"connect refused in an H17P scenario")\n'
+                     '#define DPTX_RECONNECT_MAX_PENDING 8\n'
+                     '#define afk_service_pending_cmds(...) 0u\n')
     if 'dcp_assert_hpd_before_link_wait(' in raw:
         # The HPD assertion before the link wait, as the driver has it. This scenario is a
         # Type-C H17P link, so the fixed-HDMI branch is not taken.

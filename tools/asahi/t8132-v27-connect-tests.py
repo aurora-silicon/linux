@@ -48,6 +48,14 @@ firmware 27.2:
   the release call returns (port free, release still owed). A release
   refused at once by the detach, sent again by the fabric and unanswered,
   holds as well;
+- on another processor, a failed connect whose release the firmware does not
+  answer is tried again past the usual budget, for a bounded time: it
+  connects once the firmware answers, 15 s after the release at the latest,
+  however many tries failed before that release. Commands left unanswered
+  never take the port's last slots, whoever connects: a connect refused for
+  them is left to the reconnect work. The detach, the end of the firmware
+  session, a display connected and the end of that time leave later connects
+  their usual budget; a connect made after that time starts it anew;
 - the DPTX service's publication, or the tunnel's repeated request, connects
   a display attached while its connect could not run;
 - the display processor's component unbinds with a release unanswered: its
@@ -79,6 +87,7 @@ EFFECTS = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-effects.h').read_text()
 SESSION = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-session.h').read_text()
 TICKET = re.sub(r'^#include.*\n', '', (ROOT / 'drivers/gpu/drm/apple/afk-ticket.h').read_text(), flags=re.M)
 AFK = (ROOT / 'drivers/gpu/drm/apple/afk.c').read_text()
+AFK_H = (ROOT / 'drivers/gpu/drm/apple/afk.h').read_text()
 SOURCES = {'dcp': DCP, 'internal': INTERNAL, 'fabric': FABRIC, 'session': SESSION, 'effects': EFFECTS,
            'afk': AFK}
 FUNCTIONS = [
@@ -90,7 +99,9 @@ FUNCTIONS = [
     ('dcp', 'dcp_session_locked'), ('dcp', 'dcp_session_valid_locked'),
     ('dcp', 'dcp_connect_session_valid_locked'), ('dcp', 'dcp_connect_session_valid'),
     ('dcp', 'dcp_typec_sessionless'), ('dcp', 'dcp_queue_typec_reconnect_locked'),
-    ('dcp', 'dcp_queue_typec_reconnect'), ('dcp', 'dcp_t8132_wait_teardown_answers'),
+    ('dcp', 'dcp_queue_typec_reconnect'), ('dcp', 'dcp_typec_release_late_locked'),
+    ('dcp', 'dcp_typec_release_late_end'),
+    ('dcp', 'dcp_t8132_wait_teardown_answers'),
     ('dcp', 'dcp_t8132_fw27'), ('dcp', 'dcp_t8132_port_held_locked'),
     ('dcp', 'dcp_t8132_settle_locked'), ('dcp', 'dcp_tb_tunnel_withdrawn'), ('dcp', 'dcp_connect_admitted_locked'),
     ('dcp', 'dcp_connect_admitted'), ('dcp', 'dcp_dptx_gate_open'),
@@ -98,7 +109,9 @@ FUNCTIONS = [
     ('dcp', 'dcp_dptx_gate_close'), ('dcp', 'dcp_dptx_send_gated'),
     ('dcp', 'dcp_watches_tunnel_withdrawal'), ('dcp', 'dcp_dptx_wait_linkcfg'),
     ('dcp', 'dcp_assert_hpd_before_link_wait'),
-    ('dcp', 'dcp_dptx_connect_raw'), ('dcp', 'dcp_typec_reconnect_work'),
+    ('dcp', 'dcp_dptx_connect_raw'), ('dcp', 'dcp_dptx_connect_report'),
+    ('dcp', 'dcp_dptx_connect'), ('dcp', 'dcp_dptx_connect_attached'),
+    ('dcp', 'dcp_typec_reconnect_work'),
     ('dcp', 'dcp_typec_attach_locked'), ('dcp', 'dcp_typec_attach_deferred'),
     ('dcp', 'dcp_t8132_tunnel_gone'), ('dcp', 'dcp_dptx_release_locked'),
     ('dcp', 'dcp_dptx_disconnect'), ('dcp', 'dcp_dptx_drop_oob'),
@@ -145,6 +158,79 @@ MUTATIONS = {
     # Blind retries of a failed firmware-27 connect.
     'blind-retries': ('dcp', '\tlimit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_t8132_ext_hw(dcp) ?',
                       '\tlimit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_is_t8132_ext(dcp) ?'),
+    # The usual budget while the firmware does not answer a release, as before.
+    'late-release-short-budget': ('dcp', '\t\t    (limit > 1 && dcp->typec_late_release.open &&',
+                                  '\t\t    (false && dcp->typec_late_release.open &&'),
+    # Ten tries from the first failure instead of a time from the release.
+    'late-release-counts-tries': ('dcp', '\t\t     time_before(started, dcp->typec_late_release.until))) {',
+                                  '\t\t     tries < 10)) {'),
+    # A failed connect forgets that its release was not answered, as before.
+    'late-release-forgotten': ('dcp', '\t\tif (err == -ETIMEDOUT && dcp->typec_generation == generation)\n'
+                               '\t\t\tdcp_typec_release_late_locked(dcp, port);\n', ''),
+    # A connect whose attachment went meanwhile gives the next one the time.
+    'late-release-wrong-attachment': ('dcp', '\t\tif (err == -ETIMEDOUT && dcp->typec_generation == generation)\n',
+                                      '\t\tif (err == -ETIMEDOUT)\n'),
+    # So does the release sent again for a display the detach did not get released.
+    'late-rerelease-forgotten': ('dcp', '\t\tif (ret == -ETIMEDOUT)\n\t\t\tdcp_typec_release_late_locked(dcp, port);\n', ''),
+    # Every unanswered release starts the time again: the tries never end.
+    'late-release-extended': ('dcp', '\t     time_before(jiffies, dcp->typec_late_release.until)))\n\t\treturn;\n',
+                              '\t     time_before(jiffies, dcp->typec_late_release.until)))\n\t\t(void)0;\n'),
+    # A retry whose release goes unanswered past the end of the time starts it again.
+    'late-release-extended-by-retry': ('dcp', '\t    (current_work() == &dcp->typec_reconnect_wq.work ||\n'
+                                       '\t     time_before(jiffies, dcp->typec_late_release.until)))\n',
+                                       '\t    time_before(jiffies, dcp->typec_late_release.until))\n'),
+    # A time that ran out keeps a connect outside the work from starting its own.
+    'late-release-expired-blocks': ('dcp', '\t    dcp->typec_late_release.generation == dcp->typec_generation &&\n'
+                                    '\t    (current_work() == &dcp->typec_reconnect_wq.work ||\n'
+                                    '\t     time_before(jiffies, dcp->typec_late_release.until)))\n',
+                                    '\t    dcp->typec_late_release.generation == dcp->typec_generation)\n'),
+    # The tries take command slots without a limit.
+    'slots-unlimited': ('dcp', '\t    afk_service_pending_cmds(dcp->dptxport[port].service) >= DPTX_RECONNECT_MAX_PENDING) {',
+                        '\t    false) {'),
+    # Only the reconnect work's own tries are held back, not a connect outside it.
+    'slots-work-only': ('dcp', '\tif (dcp_is_typec_output(dcp) &&\n\t    !dcp_uses_t6020_tunnel_flow(dcp) &&',
+                        '\tif (current_work() == &dcp->typec_reconnect_wq.work &&\n\t    !dcp_uses_t6020_tunnel_flow(dcp) &&'),
+    # What the reconnect work does not retry is refused as well.
+    'slots-held-fixed-output': ('dcp', '\tif (dcp_is_typec_output(dcp) &&\n\t    !dcp_uses_t6020_tunnel_flow(dcp) &&',
+                                '\tif (!dcp_uses_t6020_tunnel_flow(dcp) &&'),
+    'slots-held-t6020': ('dcp', '\t    !dcp_uses_t6020_tunnel_flow(dcp) && !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport',
+                         '\t    !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport'),
+    'slots-held-t8132': ('dcp', '\t    !dcp_uses_t6020_tunnel_flow(dcp) && !dcp_t8132_ext_hw(dcp) &&\n\t    (!dcp->dptxport',
+                         '\t    !dcp_uses_t6020_tunnel_flow(dcp) &&\n\t    (!dcp->dptxport'),
+    # A refused connect is nobody's to try again, or wakes a CRTC turned off.
+    'slots-refused-not-queued': ('dcp', '\t\t\tdcp_queue_typec_reconnect_locked(dcp, DPTX_RECONNECT_DELAY);\n\t\t}\n', '\t\t}\n'),
+    'slots-refused-wakes-crtc': ('dcp', '\t\t\tif (recovery)\n\t\t\t\tdcp->typec_reconnect_recovery = true;\n', ''),
+    # A refused retry starts a budget of its own: the tries never end.
+    'slots-refused-retry-requeued': ('dcp', '\t\tif (current_work() != &dcp->typec_reconnect_wq.work) {\n\t\t\tif (recovery)',
+                                     '\t\t{\n\t\t\tif (recovery)'),
+    # A refused connect is reported as final to a caller that asks.
+    'slots-refused-final': ('dcp', '\t\tret = -EBUSY;\n\t\tif (retryable)\n\t\t\t*retryable = true;\n', '\t\tret = -EBUSY;\n'),
+    # Only the first port's slots are watched, not a tiled display's second.
+    'slots-first-port': ('dcp', '\t    afk_service_pending_cmds(dcp->dptxport[port].service) >= DPTX_RECONNECT_MAX_PENDING) {',
+                         '\t    !port && afk_service_pending_cmds(dcp->dptxport[port].service) >= DPTX_RECONNECT_MAX_PENDING) {'),
+    # The gate refuses a display already connected.
+    'slots-held-connected': ('dcp', '\t    (!dcp->dptxport[port].connected || dcp->dptxport[port].release_timed_out) &&\n', ''),
+    # The next attachment inherits the time.
+    'late-release-survives-detach': ('dcp', '\t\t     dcp->typec_late_release.generation == dcp->typec_generation &&\n'
+                                     '\t\t     dptx_service_available(&dcp->dptxport[0]) &&\n',
+                                     '\t\t     dptx_service_available(&dcp->dptxport[0]) &&\n'),
+    # A closed service is tried for as long as one that may answer.
+    'late-release-survives-service': ('dcp', '\t\t     dptx_service_available(&dcp->dptxport[0]) &&\n\t\t     time_before(', '\t\t     time_before('),
+    # A time that ran out unused keeps the next late release from starting its own.
+    'late-release-never-expires': ('dcp', '\tif (time_after_eq(jiffies, dcp->typec_late_release.until))\n'
+                                   '\t\tdcp->typec_late_release.open = false;\n', ''),
+    # A display connected keeps the time for a later, unrelated failure.
+    'late-release-survives-connect': ('dcp', '\tdcp_typec_release_late_end(dcp, generation);\n', ''),
+    # A connect whose display was released since ends a newer connect's time.
+    'late-release-ended-by-stale-connect': ('dcp', '\tif (dcp->typec_generation == generation && dcp->dptxport[0].connected &&\n'
+                                            '\t    !dcp->dptxport[0].release_timed_out &&\n',
+                                            '\tif (dcp->typec_generation == generation &&\n'),
+    'late-release-ended-by-stale-release': ('dcp', '\t    !dcp->dptxport[0].release_timed_out &&\n\t    (!READ_ONCE', '\t    (!READ_ONCE'),
+    # A connect of an earlier attachment ends the time of this one's.
+    'late-release-ended-by-old-attachment': ('dcp', '\tif (dcp->typec_generation == generation && dcp->dptxport[0].connected &&\n',
+                                             '\tif (dcp->dptxport[0].connected &&\n'),
+    # The first half of a tiled display ends the time the second needs.
+    'late-release-ended-by-half': ('dcp', ' &&\n\t    (!READ_ONCE(dcp->split.active) || dcp->dptxport[1].connected))\n', ')\n'),
     # Any release error on firmware 27 taken as done, as before.
     'any-error-released': ('dcp', '} else if (ret == -ETIMEDOUT &&\n\t\t\t   ((ticket && owed) || dcp_t8132_tunnel_gone(dcp, port))) {',
                            '} else if (ret && dcp_t8132_ext_hw(dcp)) {'),
@@ -290,6 +376,7 @@ static unsigned int infos, warns, errs;
 static unsigned long jiffies;
 static unsigned long msecs_to_jiffies(unsigned int ms) { return ms; }
 #define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+#define time_before(a, b) ((long)((a) - (b)) < 0)
 /* What another thread does while this one sleeps. */
 static void (*at_sleep)(void);
 /* Inside the provider's admission of a binding (apple_dp_tunnel_binding_call()). */
@@ -392,7 +479,7 @@ static bool schedule_work(struct work_struct *w)
 static void disable_work_sync(struct work_struct *w) { w->disabled++; w->queued = 0; }
 static void enable_work(struct work_struct *w) { assert(w->disabled); w->disabled--; }
 static void cancel_work_sync(struct work_struct *w) { w->queued = 0; }
-struct delayed_work { struct work_struct work; bool pending; unsigned int queued; };
+struct delayed_work { struct work_struct work; bool pending; unsigned int queued; unsigned long delay; };
 static void disable_delayed_work_sync(struct delayed_work *w) { disable_work_sync(&w->work); w->pending = false; }
 static void enable_delayed_work(struct delayed_work *w) { enable_work(&w->work); }
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
@@ -403,7 +490,7 @@ static struct work_struct *running_work;
 static struct work_struct *current_work(void) { return running_work; }
 static bool mod_delayed_work(void *wq, struct delayed_work *w, unsigned long delay)
 {
-	(void)wq; (void)delay; w->pending = true; w->queued++; return false;
+	(void)wq; w->pending = true; w->queued++; w->delay = delay; return false;
 }
 static bool cancel_delayed_work(struct delayed_work *w) { bool was = w->pending; w->pending = false; return was; }
 static bool cancel_delayed_work_sync(struct delayed_work *w) { return cancel_delayed_work(w); }
@@ -421,7 +508,7 @@ struct apple_dcp_afkep {
 	int compact_orphan_wq; bool compact; struct apple_dcp *dcp;
 	struct mutex tx_lock;
 };
-struct apple_epic_service { struct apple_dcp_afkep *ep; };
+struct apple_epic_service { struct apple_dcp_afkep *ep; unsigned int pending; };
 struct dcp_fabric_session { u64 generation; u64 cookie; };
 struct dptx_port {
 	struct apple_epic_service *service;
@@ -436,7 +523,7 @@ struct apple_dcp {
 	struct device *dev;
 	int fw_compat;
 	struct { u32 num_dptx_ports; u8 dptx_endpoint; bool sink_metadata_edid, external_processor; } hw;
-	struct mutex hpd_mutex, tb_lock, dptx_gate_lock;
+	struct mutex hpd_mutex, tb_lock, dptx_gate_lock, external_lock;
 	struct task_struct *dptx_gate_task;
 	u64 dptx_gate_cookie;
 	void *phy, *avep, *relink_lock, *relink;
@@ -460,6 +547,7 @@ struct apple_dcp {
 	unsigned int typec_reconnect_tries, typec_reconnect_generation;
 	bool typec_reconnect_recovery, typec_unplug_pending;
 	struct dcp_fabric_session typec_reconnect_session;
+	struct { bool open; u64 generation; unsigned long until; } typec_late_release;
 	struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq;
 	struct afk_ticket t8132_release;
 	struct work_struct t8132_port_work;
@@ -600,17 +688,50 @@ static int send(const char *what)
 	assert(!ret || nrpcs == before);
 	return ret;
 }
+/*
+ * Firmware silent until @answers_at (jiffies): a call waits 1 s for its answer
+ * and then keeps its service's command slot until the firmware answers. With
+ * @display_silent only requests and releases of a display go unanswered, with
+ * @silent_service only that service's calls.
+ */
+static unsigned long answers_at;
+static bool display_silent;
+static struct apple_epic_service *silent_service;
+static unsigned int most_pending;
+static unsigned int afk_service_pending_cmds(struct apple_epic_service *s)
+{
+	if (time_after_eq(jiffies, answers_at))
+		s->pending = 0;
+	return s->pending;
+}
+static int fw_answer(struct apple_epic_service *s, const char *what)
+{
+	if (time_after_eq(jiffies, answers_at) || (silent_service && s != silent_service) ||
+	    (display_silent && strcmp(what, "request") && strcmp(what, "release")))
+		return 0;
+	/* No slot left: the transport would refuse the call with -ENOSPC. */
+	assert(s->pending < MAX_PENDING_CMDS);
+	if (time_before(answers_at, jiffies + 1000)) {
+		jiffies = answers_at;
+		return 0;
+	}
+	jiffies += 1000;
+	if (++s->pending > most_pending)
+		most_pending = s->pending;
+	return -ETIMEDOUT;
+}
+static int validate_ret;
 static int dptxport_validate_connection(struct apple_epic_service *s, u8 a, u8 b, u8 c)
-{ (void)s; (void)a; (void)b; (void)c; return send("validate"); }
+{ (void)a; (void)b; (void)c; return send("validate") ?: validate_ret ?: fw_answer(s, "validate"); }
 static int dptxport_connect(struct apple_epic_service *s, u8 a, u8 b, u8 c, bool d)
-{ (void)s; (void)a; (void)b; (void)c; (void)d; return send("connect"); }
-static int dptxport_request_display(struct apple_epic_service *s) { (void)s; return send("request"); }
+{ (void)a; (void)b; (void)c; (void)d; return send("connect") ?: fw_answer(s, "connect"); }
+static int dptxport_request_display(struct apple_epic_service *s)
+{ return send("request") ?: fw_answer(s, "request"); }
 static int dptxport_set_hpd(struct apple_epic_service *s, bool on)
 {
 	int ret;
 
-	(void)s;
-	ret = send(on ? "hpd1" : "hpd0");
+	ret = send(on ? "hpd1" : "hpd0") ?: fw_answer(s, "hpd");
 	if (ret)
 		return ret;
 	if (on && set_hpd_high_ret)
@@ -640,12 +761,15 @@ static int dptxport_release_display_ticket(struct apple_epic_service *s, struct 
 {
 	int ret;
 
-	(void)s;
 	/* Firmware 27: never a release while an earlier one is unanswered. */
 	assert(!late_pending || the_dcp->fw_compat != DCP_FIRMWARE_V_27_0);
 	ret = send("release");
 	/* A release always goes out: it is never gated. */
 	assert(!ret);
+	if (fw_answer(s, "release")) {
+		assert(!t);
+		return -ETIMEDOUT;
+	}
 	if (t) {
 		t->seq++;
 		t->state = AFK_TICKET_SENT;
@@ -714,11 +838,12 @@ static unsigned int afk_compact_orphans_drop(struct apple_dcp_afkep *ep)
 static void afk_late_replies_wake(struct apple_dcp_afkep *ep) { (void)ep; late_wakes++; }
 
 /* The rest of the pipeline, as a firmware-27 dcpext of the DRM device has it. */
-static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
+static bool fixed_output, t6020_flow;
+static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return !fixed_output; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->dptx_tunnel; }
 static bool dcp_ext_dptx_607(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_dp2hdmi_link_optional(struct apple_dcp *d) { (void)d; return false; }
-static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { (void)d; return t6020_flow; }
 /* A Type-C output: dcp_assert_hpd_before_link_wait() never reads a fixed HDMI HPD here. */
 static int gpiod_get_value_cansleep(void *gpio) { (void)gpio; assert(!"fixed HDMI HPD on a Type-C output"); return 0; }
 static bool iomfb_v14_7_external_ready(struct apple_dcp *d) { (void)d; return true; }
@@ -739,8 +864,13 @@ static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool c)
 static void dcp_announce_kick(struct apple_dcp *d) { (void)d; }
 static void dcp_180hz_notify(struct apple_dcp *d) { (void)d; }
 static void dcp_hdr_metadata_replay(struct apple_dcp *d) { (void)d; }
-static int dcp_dptx_connect(struct apple_dcp *d, u32 port) { (void)d; (void)port; abort(); }
-static int dcp_dptx_connect_tile(struct apple_dcp *d) { (void)d; return 0; }
+static int dcp_ext_idle_wake(struct apple_dcp *d) { (void)d; return 0; }
+static bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *d) { (void)d; return false; }
+static int dcp_desktop_dptx_connect(struct apple_dcp *d, u32 port) { (void)d; (void)port; abort(); }
+static int dcp_external_link_locked(struct apple_dcp *d) { (void)d; abort(); }
+/* A tiled display's second half, on port 1. */
+static int dcp_dptx_connect(struct apple_dcp *d, u32 port);
+static int dcp_dptx_connect_tile(struct apple_dcp *d) { return d->split.active ? dcp_dptx_connect(d, 1) : 0; }
 static void dcp_t8132_dptx_teardown_log(struct apple_dcp *d, u32 port, const char *what, int ret)
 { (void)d; (void)port; (void)what; if (ret) warns++; }
 static void dcp_t8132_hpd_low(struct apple_dcp *d, u32 port) { (void)d; (void)port; abort(); }
@@ -785,7 +915,7 @@ static struct device_node j713_27 = { "apple,t8132-dcpext", true };
 static struct device_node j713_26 = { "apple,t8132-dcpext", false };
 /* A firmware-27 dcpext of another SoC. */
 static struct device_node other_27 = { "apple,t6050-dcpext", true };
-static struct apple_epic_service service = { &dptxep };
+static struct apple_epic_service service = { .ep = &dptxep }, tile_service = { .ep = &dptxep };
 static int binding;
 
 /* A dcpext of J713 on firmware 27.2 (or the M4 backend), routed to a dock's tunnel */
@@ -817,6 +947,9 @@ static void setup(struct device_node *node)
 	at_rpc = NULL; at_link_wait = at_fence_wait = NULL; waiter = NULL;
 	revoke_after_checks = gated_calls = 0;
 	revoked_at = -1;
+	validate_ret = 0;
+	answers_at = jiffies; display_silent = fixed_output = t6020_flow = false; silent_service = NULL;
+	service.pending = tile_service.pending = most_pending = 0;
 	compact_mode = false; dptxep.compact = false; ring_full = fragments = space_waits = desyncs = 0;
 	at_sleep = NULL;
 }
@@ -852,6 +985,9 @@ static void dpms_off(void)
 static void run_work(void)
 {
 	assert(!dcp->hpd_mutex.held && !dcp->tb_lock.held);
+	/* It runs once the delay it was queued with is over. */
+	if (dcp->typec_reconnect_wq.pending)
+		jiffies += dcp->typec_reconnect_wq.delay;
 	dcp->typec_reconnect_wq.pending = false;
 	running_work = &dcp->typec_reconnect_wq.work;
 	dcp_typec_reconnect_work(&dcp->typec_reconnect_wq.work);
@@ -1536,6 +1672,373 @@ static void owed_retry_cases(void)
 	puts("ok owed retry: -ETIMEDOUT with release_owed does not fire both release paths");
 }
 
+/* The firmware falls silent with the next release, for silent_ms (0: for good). */
+static unsigned long silent_ms;
+static unsigned long silent_from;
+static void silent_at_release(const char *what)
+{
+	if (strcmp(what, "release"))
+		return;
+	at_rpc = NULL;
+	silent_from = jiffies;
+	answers_at = jiffies + (silent_ms ?: 1000000);
+}
+/* Another processor's display attached; @fails tries fail before the release that goes unanswered. */
+static void late_release(unsigned int fails, unsigned long ms)
+{
+	setup(&other_27);
+	dcp->typec_cable_connected = true;
+	dcp_typec_attach_deferred(dcp);
+	set_hpd_high_ret = -EIO;
+	for (unsigned int i = 0; i < fails; i++)
+		run_work();
+	silent_ms = ms;
+	at_rpc = silent_at_release;
+	run_work();
+	set_hpd_high_ret = 0;
+	assert(!at_rpc && !dcp->dptxport[0].connected && service.pending == 1);
+	assert(jiffies == silent_from + 1000);
+}
+/* Runs the reconnect work until it stops; returns its tries. */
+static unsigned int run_tries(void)
+{
+	unsigned int tries = 0;
+
+	while (dcp->typec_reconnect_wq.pending) {
+		run_work();
+		assert(++tries < 30);
+	}
+	return tries;
+}
+/* A display attached now fails for a reason of its own: the usual budget. */
+static void usual_budget(void)
+{
+	answers_at = jiffies;
+	validate_ret = -EIO;
+	assert(run_tries() == DPTX_RECONNECT_RETRIES);
+	validate_ret = 0;
+}
+static void late_release_cases(void)
+{
+	static const unsigned int answers[] = { 1500, 5000, 10000, 14500, 15000, 0 };
+	unsigned long until;
+
+	/* However many tries failed before, it connects once the firmware answers. */
+	for (unsigned int fails = 0; fails < DPTX_RECONNECT_RETRIES; fails++) {
+		for (unsigned int i = 0; i < 6; i++) {
+			unsigned int releases;
+
+			late_release(fails, answers[i]);
+			releases = rpc_count("release");
+			until = jiffies + DPTX_RECONNECT_LATE_WINDOW;
+			run_tries();
+			assert(dcp->dptxport[0].connected == !!answers[i]);
+			/* A try that validates nothing requests and releases nothing. */
+			assert(rpc_count("release") == releases);
+			assert(!dcp->typec_late_release.open);
+			/* Bounded: the last try starts within the delay after the time ends. */
+			assert(time_before(jiffies, until + DPTX_RECONNECT_DELAY + 2000));
+			assert(answers[i] || time_after_eq(jiffies, until));
+			assert(most_pending <= DPTX_RECONNECT_MAX_PENDING + 1);
+		}
+	}
+	puts("ok late release: waited out for 15 s from the release, however many tries failed before");
+
+	/* Validate and connect answered, request and release not: two slots a try. */
+	for (unsigned int i = 0; i < 6; i++) {
+		late_release(0, answers[i]);
+		display_silent = true;
+		until = jiffies + DPTX_RECONNECT_LATE_WINDOW;
+		run_tries();
+		assert(dcp->dptxport[0].connected == !!answers[i]);
+		assert(most_pending <= DPTX_RECONNECT_MAX_PENDING + 1);
+		assert(time_before(jiffies, until + DPTX_RECONNECT_DELAY + 3000));
+		assert(answers[i] || most_pending == DPTX_RECONNECT_MAX_PENDING + 1);
+	}
+	/* Full: a new request sends nothing until the firmware answers. */
+	nrpcs = 0;
+	dcp_queue_typec_reconnect(dcp, 0);
+	assert(run_tries() == DPTX_RECONNECT_RETRIES && !nrpcs);
+	dcp_queue_typec_reconnect(dcp, 0);
+	run_work();
+	assert(!nrpcs && dcp->typec_reconnect_wq.pending);
+	answers_at = jiffies;
+	assert(run_tries() == 1 && dcp->dptxport[0].connected);
+	/* A display already connected is not refused for them. */
+	service.pending = DPTX_RECONNECT_MAX_PENDING;
+	answers_at = jiffies + 1000000;
+	nrpcs = 0;
+	dcp_queue_typec_reconnect(dcp, 0);
+	assert(run_tries() == 1 && !nrpcs && dcp->dptxport[0].connected);
+
+	/* A tiled display's second half has slots of its own, kept free as well. */
+	setup(&other_27);
+	dcp->typec_cable_connected = dcp->split.active = display_silent = true;
+	dcp->dptxport[1].service = silent_service = &tile_service;
+	answers_at = jiffies + 1000000;
+	dcp_typec_attach_deferred(dcp);
+	for (unsigned int i = 0; i < 4; i++) {
+		assert(run_tries() == DPTX_RECONNECT_RETRIES);
+		assert(dcp->dptxport[0].connected && !dcp->dptxport[1].connected);
+		dcp_queue_typec_reconnect(dcp, 0);
+	}
+	assert(most_pending == DPTX_RECONNECT_MAX_PENDING && !service.pending);
+	answers_at = jiffies;
+	assert(run_tries() == 1 && dcp->dptxport[1].connected);
+	puts("ok late release: unanswered tries leave command slots free, and wait for the answers");
+
+	/* A detach that was not answered: the connect sends the release again. */
+	setup(&other_27);
+	dcp->typec_cable_connected = true;
+	dcp->dptxport[0].connected = dcp->dptxport[0].release_timed_out = true;
+	dcp_typec_attach_deferred(dcp);
+	silent_ms = 15000;
+	at_rpc = silent_at_release;
+	run_tries();
+	assert(dcp->dptxport[0].connected && !dcp->dptxport[0].release_timed_out && hpd_high);
+	assert(most_pending <= DPTX_RECONNECT_MAX_PENDING + 1);
+	puts("ok late release: one sent again for the display before is waited out too");
+
+	/* The detach ends it, answered or not: the next attachment is not concerned. */
+	for (unsigned int answered = 0; answered < 2; answered++) {
+		late_release(0, answered ? 1500 : 0);
+		if (answered)
+			jiffies += 1000;
+		assert(dcp_dptx_unplug_oob(&pdev, 0) == 0 && !dcp->typec_reconnect_wq.pending);
+		binding_live = true;
+		dcp->typec_cable_connected = true;
+		dcp_typec_attach_deferred(dcp);
+		usual_budget();
+	}
+	/* So does the end of the firmware session, with the cable left attached... */
+	late_release(0, 0);
+	dcp_disable_typec_work(dcp, false);
+	dcp_enable_typec_work(dcp);
+	dcp_queue_typec_reconnect(dcp, 0);
+	usual_budget();
+	/* ...or the port's service closed by the firmware: nothing is left to answer. */
+	late_release(0, 0);
+	dcp->dptxport[0].service = NULL;
+	assert(run_tries() == DPTX_RECONNECT_RETRIES - 1);
+	puts("ok late release: ended by the detach, the end of the session and a closed service");
+
+	/* Its time over, or the display connected: a later request has the usual budget. */
+	late_release(0, 0);
+	run_tries();
+	dcp_queue_typec_reconnect(dcp, 0);
+	usual_budget();
+	late_release(0, 1500);
+	run_tries();
+	assert(dcp->dptxport[0].connected);
+	dcp->dptxport[0].connected = false;
+	dcp_queue_typec_reconnect(dcp, 0);
+	usual_budget();
+	/* Run out with no try left to see it: the next late release has its own time. */
+	late_release(0, 1500);
+	cancel_delayed_work(&dcp->typec_reconnect_wq);
+	jiffies += DPTX_RECONNECT_LATE_WINDOW;
+	dcp_queue_typec_reconnect(dcp, 0);
+	set_hpd_high_ret = -EIO;
+	silent_ms = 15000;
+	at_rpc = silent_at_release;
+	run_work();
+	set_hpd_high_ret = 0;
+	run_tries();
+	assert(dcp->dptxport[0].connected);
+	puts("ok late release: over with its time or a connect, and a later one starts anew");
+}
+
+/* Connects outside the reconnect work: dcp_tb_connect_oob(), dcp_poweron() and others. */
+static void new_attachment(void)
+{
+	binding_live = true;
+	dcp->typec_cable_connected = true;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp_typec_attach_locked(dcp);
+}
+static void sync_slot_cases(void)
+{
+	struct dcp_fabric_session session;
+	bool retryable = false;
+	unsigned int refused = 0;
+
+	/* Unanswered commands outlive the detach: replugs do not use up the slots. */
+	setup(&other_27);
+	answers_at = jiffies + 1000000;
+	display_silent = true;
+	for (unsigned int i = 0; i < 12; i++) {
+		unsigned int before;
+		int ret;
+
+		new_attachment();
+		before = nrpcs = 0;
+		ret = dcp_dptx_connect_attached(dcp, 0);
+		assert(ret == -ETIMEDOUT || (ret == -EBUSY && nrpcs == before));
+		refused += ret == -EBUSY;
+		assert(dcp->typec_reconnect_wq.pending && dcp->typec_reconnect_wq.delay == DPTX_RECONNECT_DELAY);
+		assert(!dcp->typec_reconnect_tries);
+		if (i < 11)
+			assert(dcp_dptx_unplug_oob(&pdev, 0) == 0 && !dcp->typec_reconnect_wq.pending);
+	}
+	assert(refused == 8 && most_pending == DPTX_RECONNECT_MAX_PENDING);
+	answers_at = jiffies;
+	assert(run_tries() == 1 && dcp->dptxport[0].connected);
+
+	/* Callers that do not retry themselves have the work do it too. */
+	setup(&other_27);
+	new_attachment();
+	service.pending = DPTX_RECONNECT_MAX_PENDING;
+	answers_at = jiffies + 1500;
+	assert(dcp_dptx_connect(dcp, 0) == -EBUSY && !nrpcs);
+	assert(dcp->typec_reconnect_wq.pending && !dcp->typec_reconnect_recovery);
+	run_tries();
+	assert(dcp->dptxport[0].connected);
+	/* A recovery's stays one: it does not wake a CRTC turned off. */
+	setup(&other_27);
+	new_attachment();
+	service.pending = DPTX_RECONNECT_MAX_PENDING;
+	answers_at = jiffies + 500;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		session = dcp_session_locked(dcp);
+	assert(dcp_dptx_connect_raw(dcp, 0, &retryable, &session, true, true, false, NULL) == -EBUSY && !nrpcs);
+	assert(retryable && dcp->typec_reconnect_wq.pending);
+	dcp->typec_crtc_off = true;
+	run_work();
+	assert(!nrpcs && !dcp->dptxport[0].connected);
+
+	/* What the work connects only once, or not at all, is not held back. */
+	for (unsigned int i = 0; i < 3; i++) {
+		setup(i == 1 ? &j713_27 : &other_27);
+		new_attachment();
+		t6020_flow = i == 0;
+		fixed_output = i == 2;
+		service.pending = DPTX_RECONNECT_MAX_PENDING;
+		answers_at = jiffies + 1000000;
+		silent_service = &tile_service;
+		/* The model trains no link for fixed HDMI, whose HPD it does not have. */
+		assert(dcp_dptx_connect(dcp, 0) == (fixed_output ? -ETIMEDOUT : 0) && rpc_seen("request"));
+		assert(service.pending == DPTX_RECONNECT_MAX_PENDING && !dcp->typec_reconnect_wq.pending);
+	}
+	puts("ok sync connect: leaves command slots free as well, and is tried again by the work");
+}
+
+/* A replug between a connect's last check of its session and its release. */
+static void silent_replug(void)
+{
+	assert(dcp_dptx_unplug_oob(&pdev, 0) == 0);
+	new_attachment();
+	answers_at = jiffies + 1000000;
+}
+static void replug_after_check(void)
+{
+	waited_lock = &dcp->hpd_mutex;
+	waiter = silent_replug;
+}
+/* DPMS off and on while a connect waits for its link; the power-on's connect fails. */
+static int poweron_ret;
+static bool dpms_off_silent;
+static void dpms_cycle(void)
+{
+	if (dpms_off_silent) {
+		answers_at = jiffies + 1000000;
+		display_silent = true;
+	}
+	dpms_off();
+	dcp->typec_crtc_off = false;
+	answers_at = jiffies + 1000000;
+	display_silent = true;
+	poweron_ret = dcp_dptx_connect(dcp, 0);
+	/* The waiting connect sees a link all the same. */
+	complete(&dcp->dptxport[0].linkcfg_completion);
+}
+static void sync_connected(void) { assert(dcp_dptx_connect(dcp, 0) == 0 && dcp->typec_late_release.open); }
+static void sync_late_release_cases(void)
+{
+	unsigned long until;
+	u64 before;
+
+	/* Its retries cancelled by DPMS, its time over: the power-on's connect has its own. */
+	late_release(0, 1500);
+	cancel_delayed_work(&dcp->typec_reconnect_wq);
+	jiffies += DPTX_RECONNECT_LATE_WINDOW;
+	display_silent = true;
+	answers_at = jiffies + 13000;
+	assert(dcp_dptx_connect_attached(dcp, 0) == -ETIMEDOUT);
+	assert(dcp->typec_late_release.open && time_before(jiffies, dcp->typec_late_release.until));
+	run_tries();
+	assert(dcp->dptxport[0].connected);
+	/* Within its time a connect does not extend it... */
+	late_release(0, 0);
+	until = dcp->typec_late_release.until;
+	display_silent = true;
+	assert(dcp_dptx_connect_attached(dcp, 0) == -ETIMEDOUT);
+	assert(dcp->typec_late_release.open && dcp->typec_late_release.until == until);
+	/* ...nor does a retry whose release goes unanswered past its end. */
+	jiffies = until - DPTX_RECONNECT_DELAY - 500;
+	run_work();
+	assert(time_after_eq(jiffies, until) && dcp->typec_late_release.until == until);
+	assert(rpc_count("release") == 3);
+	run_tries();
+	assert(dcp->typec_late_release.until == until && !dcp->typec_late_release.open);
+	puts("ok sync connect: starts a time that is over anew, extends none, nor does a retry");
+
+	/* A replug as a connect withdraws: its unanswered release is not the new display's. */
+	setup(&other_27);
+	new_attachment();
+	link_comes = false;
+	at_link_wait = replug_after_check;
+	dcp_dptx_connect(dcp, 0);
+	assert(!waiter && rpc_count("release") >= 2 && dcp->typec_generation == 43);
+	assert(!dcp->typec_late_release.open);
+	puts("ok late release: not taken for the next attachment's");
+
+	/* Connected outside the work: over as well. */
+	late_release(0, 1500);
+	jiffies = answers_at;
+	cancel_delayed_work(&dcp->typec_reconnect_wq);
+	assert(dcp->typec_late_release.open && dcp_dptx_connect_attached(dcp, 0) == 0);
+	assert(dcp->dptxport[0].connected && !dcp->typec_late_release.open);
+	/* Not by a connect that finds another one still waiting for the link. */
+	late_release(0, 1500);
+	at_link_wait = sync_connected;
+	assert(run_tries() == 1 && !at_link_wait);
+	assert(dcp->dptxport[0].connected && !dcp->typec_late_release.open);
+	/* Nor by one whose display DPMS released meanwhile, the release answered or not. */
+	for (unsigned int silent = 0; silent < 2; silent++) {
+		setup(&other_27);
+		new_attachment();
+		dcp_queue_typec_reconnect(dcp, 0);
+		dpms_off_silent = silent;
+		at_link_wait = dpms_cycle;
+		run_work();
+		assert(!at_link_wait && poweron_ret == -ETIMEDOUT);
+		assert(dcp->dptxport[0].connected == silent && dcp->dptxport[0].release_timed_out == silent);
+		assert(dcp->typec_late_release.open);
+	}
+	/* Nor by one of the attachment before. */
+	setup(&other_27);
+	new_attachment();
+	before = dcp->typec_generation;
+	silent_replug();
+	answers_at = jiffies;
+	assert(dcp_dptx_connect(dcp, 0) == 0);
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp_typec_release_late_locked(dcp, 0);
+	dcp_typec_release_late_end(dcp, before);
+	assert(dcp->typec_late_release.open);
+	dcp_typec_release_late_end(dcp, dcp->typec_generation);
+	assert(!dcp->typec_late_release.open);
+	/* Nor by the first half of a tiled display: the second has the rest of the time. */
+	late_release(0, 1500);
+	jiffies = answers_at;
+	dcp->split.active = true;
+	dcp->dptxport[1].service = silent_service = &tile_service;
+	answers_at = jiffies + 11500;
+	assert(run_tries() > DPTX_RECONNECT_RETRIES);
+	assert(dcp->dptxport[0].connected && dcp->dptxport[1].connected && !dcp->typec_late_release.open);
+	puts("ok late release: ended by the connect that brings the display up, and by no other");
+}
+
 /* A connect that fails once its display is requested releases it as a detach does. */
 static void failed_connect_cases(void)
 {
@@ -1769,6 +2272,9 @@ int main(void)
 	fence_cases();
 	owed_retry_cases();
 	failed_connect_cases();
+	late_release_cases();
+	sync_slot_cases();
+	sync_late_release_cases();
 	resume_cases();
 	lifetime_cases();
 	compact_cases();
@@ -1779,12 +2285,14 @@ int main(void)
 
 
 def build(tmp, name, sources):
-    unit = PRE.replace('/* AFK_TICKET */', TICKET) + define(sources['dcp'], 'DCP_T8132_ORPHAN_WAIT')
+    unit = PRE.replace('/* AFK_TICKET */', define(AFK_H, 'MAX_PENDING_CMDS') + TICKET) + define(sources['dcp'], 'DCP_T8132_ORPHAN_WAIT')
     unit += define(sources['dcp'], 'DPTX_CONNECT_TIMEOUT')
     unit += define(sources['dcp'], 'DPTX_TUNNEL_CONNECT_TIMEOUT')
     unit += define(sources['dcp'], 'DPTX_ALTMODE_CONNECT_TIMEOUT')
     unit += define(sources['dcp'], 'DPTX_RECONNECT_DELAY')
     unit += define(sources['dcp'], 'DPTX_RECONNECT_RETRIES')
+    unit += define(sources['dcp'], 'DPTX_RECONNECT_LATE_WINDOW')
+    unit += define(sources['dcp'], 'DPTX_RECONNECT_MAX_PENDING')
     unit += define(sources['dcp'], 'DCP_LINKCFG_POLL_MS')
     unit += 'typedef bool apple_dp_tunnel_binding_live_t(void *);\n'
     unit += 'typedef int apple_dp_tunnel_binding_call_t(void *, int (*)(void *), void *);\n'
