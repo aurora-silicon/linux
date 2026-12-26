@@ -2728,6 +2728,8 @@ static struct ane_h16_hwx_snapshot *mobilenet_snapshot(struct kunit *test)
 	kvfree(hwx);
 	if (ret || kunit_add_action_or_reset(test, snapshot_free, snapshot))
 		return NULL;
+	/* The snapshot owns a copy. Do not pin 50 large inputs in the cycle test. */
+	kunit_release_action(test, fw_kvfree, hwx);
 	return snapshot;
 }
 

@@ -99,6 +99,7 @@ static void ane_h16_load_admission_test(struct kunit *test)
 	n->f.loading = false;
 
 	/* Admitted, the section table faults; the file can load again. */
+	KUNIT_ASSERT_EQ(test, kunit_attach_mm(), 0);
 	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EFAULT);
 	KUNIT_EXPECT_NULL(test, n->f.program);
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
@@ -144,20 +145,44 @@ static void ane_h16_load_admission_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
 }
 
+/* Counts the session program-log rows an admitted LOAD records. */
+struct ane_h16_load_rows {
+	u64 calls, tag, rc;
+};
+
+static void ane_h16_load_row_log(void *ctx, const char *item, u64 a, u64 b)
+{
+	struct ane_h16_load_rows *r = ctx;
+
+	/* The only row the ioctl path records is "LOAD: hwx". */
+	r->calls++;
+	r->tag = a;
+	r->rc = b;
+}
+
+static const struct ane_h16_session_ops ane_h16_load_row_ops = {
+	.log = ane_h16_load_row_log,
+};
+
 /*
  * An admitted LOAD reads its sections, then refuses an HWX larger than
  * ANE_H16_HWX_MAX or shorter than its header before allocating it. An HWX
  * within the bounds is read and validated, and the file can load again.
+ * Either outcome records a "LOAD: hwx" row with the refusing line (0 when
+ * the input validates) and the LOAD's return code.
  */
 static void ane_h16_load_size_test(struct kunit *test)
 {
 	struct ane_h16_load_node *n = ane_h16_load_node(test);
 	struct drm_ane_h16_section sections[DRM_ANE_H16_SECTIONS];
+	struct ane_h16_load_rows rows = {};
 	struct drm_ane_h16_load args;
 	unsigned long user;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, n);
+	n->s.ops = &ane_h16_load_row_ops;
+	n->s.ctx = &rows;
 	user = kunit_vm_mmap(test, NULL, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
 			     MAP_ANONYMOUS | MAP_PRIVATE, 0);
 	KUNIT_ASSERT_TRUE(test, user && !IS_ERR_VALUE(user));
@@ -186,6 +211,10 @@ static void ane_h16_load_size_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, n->f.program);
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
+	/* The refusal records its row: the refusing line and -ENOEXEC. */
+	KUNIT_EXPECT_EQ(test, rows.calls, 1U);
+	KUNIT_EXPECT_NE(test, rows.tag, 0U);
+	KUNIT_EXPECT_EQ(test, rows.rc, (u64)ENOEXEC);
 }
 
 static void ane_h16_accel_fops_test(struct kunit *test)

@@ -22,6 +22,7 @@
 #include <linux/sizes.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/ratelimit.h>
 #include <linux/rwsem.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -572,6 +573,9 @@ static int ane_h16_import_external_surfaces(struct ane_h16_accel *a,
 	return 0;
 }
 
+/* LOAD refusals come from userspace input: log a burst, then stay quiet. */
+static DEFINE_RATELIMIT_STATE(h16_load_ioctl_reject_rs, 5 * HZ, 8);
+
 static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
@@ -635,6 +639,15 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	if (!ret)
 		ret = ane_h16_hwx_snapshot_from_user(u64_to_user_ptr(args->hwx_ptr),
 						     args->hwx_size, snapshot);
+	/* Import may have raced unplug. Only use a live session for diagnostics. */
+	if (snapshot && (ret == 0 || ret == -ENOEXEC) && drm_dev_enter(drm, &idx)) {
+		struct ane_h16_session *s = a->session;
+
+		if (s && s->ops && s->ops->log && __ratelimit(&h16_load_ioctl_reject_rs))
+			s->ops->log(s->ctx, "LOAD: hwx",
+				    snapshot->info.fail_at, (u64)-ret);
+		drm_dev_exit(idx);
+	}
 	if (!ret && !(args->flags & DRM_ANE_H16_LOAD_SURFACES))
 		ret = ane_h16_load_legacy(&snapshot->info);
 	if (!ret && has_ext)
