@@ -75,7 +75,12 @@ struct apple_pcie_reset_reg {
 	u32 value;
 };
 
+struct device_node {
+	int id;
+};
+
 struct device {
+	struct device_node *of_node;
 	bool awake_path, gated, fails;
 	int resumed;
 };
@@ -91,6 +96,7 @@ struct apple_tunable {
 
 struct pci_bus;
 struct pci_dev {
+	struct device dev;
 	unsigned int devfn;
 	bool disconnected, restored;
 	struct pci_bus *subordinate;
@@ -112,6 +118,7 @@ struct pci_config_window {
 
 struct hw_info {
 	u32 port_msiaddr, port_msiaddr_hi, port_msimap, port_perst;
+	bool adopt_link;
 };
 
 struct apple_pcie {
@@ -119,14 +126,15 @@ struct apple_pcie {
 	const struct hw_info *hw;
 	struct pci_config_window *cfg;
 	int nvecs;
-	bool t8132_sleep_down;
+	bool t8132_sleep, t8132_sleep_down;
 };
 
 struct apple_pcie_port {
 	struct apple_pcie *pcie;
 	char *base, *phy;
-	int idx, sid_map_sz;
-	bool link_failed, irq_disabled;
+	int idx, sid_map_sz, lock;
+	bool link_failed, irq_disabled, sleep_clock_failed, managed;
+	u32 sid_map;
 	u32 saved_intmask, saved_rid2sid[RIDS];
 	struct gpio_desc *sleep_perst, *sleep_clkreq;
 	struct device *sleep_dart;
@@ -346,6 +354,46 @@ static bool pm_resume_via_firmware(void)
 	return via_firmware;
 }
 
+#define APCIE_PORT_APPCLK PORT_APPCLK
+#define APCIE_PORT_APPCLK_EN PORT_APPCLK_EN
+#define APCIE_PORT_LINKSTS PORT_LINKSTS
+#define APCIE_PORT_LINKSTS_UP PORT_LINKSTS_UP
+#define sleep_ps_on(...) true
+
+static bool apcie_ports_host_owned = true;
+static unsigned int stops[PORTS];
+
+static void sleep_apcie_port_stop(void *s, void *port, void *phy, int pin, bool low, bool radio)
+{
+	int i = port_of(port);
+
+	assert(i >= 0 && radio == (i == 0));
+	stops[i]++;
+}
+
+static struct apple_sleep {
+	struct sleep_soc {
+		bool apcie_ports_host;
+	} *soc;
+	struct device_node *pins_np;
+	bool apcie_ports_unowned, pins_lost;
+	void *pins, *dev;
+	unsigned int npins, pin_irq_groups;
+	u32 pins_saved[4];
+	unsigned long pins_skip;
+	bool apcie_port_stopped;
+	unsigned int napcie_ports;
+	int radio_perst;
+	bool radio_perst_low;
+	struct {
+		void *port, *phy;
+		int idx, perst;
+		bool enabled, down, perst_low;
+	} apcie_ports[PORTS];
+	bool pcie_ans_stopped;
+	int pcie_ans_on_ret;
+} wake, *apple_sleep = &wake;
+
 static bool s2idle_apcie_lowered;
 static bool s2idle_ans_failed;
 
@@ -367,8 +415,10 @@ static void device_set_awake_path(struct device *dev)
 static void apple_sleep_apcie_port_up(unsigned int idx)
 {
 	for (int i = 0; i < PORTS; i++)
-		if (ports[i].idx == (int)idx)
+		if (ports[i].idx == (int)idx) {
+			wake.apcie_ports[i].down = false;
 			ups[i]++;
+		}
 }
 
 static struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn)
@@ -412,7 +462,85 @@ static void msleep(unsigned int ms)
 	(void)ms;
 }
 
+/* One allocated RID slot per endpoint for the final pci_disable_device(). */
+#define pci_dev_id(dev) (0x100U + (unsigned int)((dev) - fns))
+#define mutex_lock(...) ((void)0)
+#define mutex_unlock(...) ((void)0)
+#define apple_radio_writer_closed(p) ((void)(p), false)
+#define apple_pcie_radio_terminal() assert(0)
+#define dev_dbg(...) ((void)0)
+#define for_each_set_bit(i, map, size) \
+	for ((i) = 0; (i) < (size); (i)++) \
+		if ((map) & BIT(i))
+#define bitmap_release_region(map, i, order) ((void)(order), (map) &= ~BIT(i))
+
+static struct apple_pcie_port *apple_pcie_get_port(struct pci_dev *dev)
+{
+	return &ports[dev - fns];
+}
+
+struct irq_data {
+	struct apple_pcie_port *port;
+	unsigned int hwirq;
+};
+
+#define PORT_INT_INTx_MASK 15
+#define PORT_INT_LINK_DOWN 14
+#define irq_data_get_irq_chip_data(data) ((data)->port)
+#define guard(type) mock_guard
+#define mock_guard(lock) ((void)(lock))
+
 /* ACTUAL_FUNCTIONS */
+
+/* Two modelled reset lines on pins 1 and 3, with an unrelated pin between. */
+struct apple_gpio_pinctrl {
+	struct {
+		unsigned int npins;
+	} pinctrl_desc;
+	unsigned long saved_valid;
+	u32 *saved;
+};
+
+static struct apple_gpio_pinctrl controller;
+static struct device_node bank, other;
+static struct sleep_soc soc = { .apcie_ports_host = true };
+static u32 pins[1024];
+
+#define dev_get_drvdata(...) (&controller)
+#define clear_bit(i, bits) ((bits) &= ~BIT(i))
+#define test_bit(i, bits) ((bits) & BIT(i))
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define U32_MAX UINT32_MAX
+#define bitmap_weight(...) 0U
+#define apple_sleep_pcie_pwren_hold_perst(...) false
+#define apple_sleep_pcie_wake_hold_perst(...) false
+#define readl(p) (*(u32 *)(p))
+#define writel(v, p) (*(u32 *)(p) = (v))
+
+static void apple_gpio_pinctrl_put_back(struct device *dev, struct apple_gpio_pinctrl *ctl)
+{
+	for (int i = 0; i < 4; i++)
+		if (test_bit(i, ctl->saved_valid))
+			pins[i] = ctl->saved[i];
+	ctl->saved_valid = 0;
+}
+
+/* PIN_FUNCTIONS */
+#undef readl
+#undef writel
+
+static void check_disable(int i, bool available)
+{
+	unsigned int before = reads[i], written = writes[i];
+
+	ports[i].sid_map = BIT(0);
+	if (available)
+		regs[i][RID2SID / 4] = pci_dev_id(&fns[i]);
+	apple_pcie_disable_device(&host_bridge, &fns[i]);
+	assert(reads[i] == before + available);
+	assert(writes[i] == written + available);
+	assert(ports[i].sid_map == (available ? 0 : BIT(0)));
+}
 
 static u32 *ecam_reg(int i, u32 off)
 {
@@ -431,6 +559,8 @@ static void boot(void)
 	memset(fns, 0, sizeof(fns));
 	memset(ups, 0, sizeof(ups));
 	fail_port = -1;
+	pcie.t8132_sleep = true;
+	wake.napcie_ports = PORTS;
 	for (int i = 0; i < PORTS; i++) {
 		struct apple_pcie_port *p = &ports[i];
 
@@ -439,6 +569,10 @@ static void boot(void)
 		p->base = (char *)regs[i];
 		p->phy = (char *)phys[i];
 		p->idx = 2 * i;
+		wake.apcie_ports[i].port = p->base;
+		wake.apcie_ports[i].idx = p->idx;
+		wake.apcie_ports[i].enabled = true;
+		wake.apcie_ports[i].down = false;
 		p->sid_map_sz = RIDS;
 		p->sleep_perst = &perst[i];
 		p->sleep_clkreq = i ? NULL : &clkreq;
@@ -481,6 +615,7 @@ static void lose_power(void)
 	memset(writes, 0, sizeof(writes));
 	memset(dbi_writes, 0, sizeof(dbi_writes));
 	via_firmware = true;
+	sleep_apcie_ports_mark_down(&wake);
 }
 
 static void check_up(int i)
@@ -523,6 +658,23 @@ static void check_lost(int i)
 	assert(apple_pcie_t8132_port_lost(&pcie, &far_bus, 0));
 }
 
+/* Both shared domains are on. Only restored ports may be accessed. */
+static void check_next_stop(void)
+{
+	unsigned int before[PORTS];
+
+	memcpy(before, reads, sizeof(before));
+	memset(stops, 0, sizeof(stops));
+	wake.apcie_port_stopped = false;
+	sleep_apcie_port_stop_once(&wake);
+	for (int i = 0; i < PORTS; i++) {
+		if (ports[i].link_failed)
+			assert(reads[i] == before[i] && !stops[i]);
+		else
+			assert(stops[i] == 1);
+	}
+}
+
 static void sleep_and_wake(void)
 {
 	assert(!apple_pcie_t8132_suspend_noirq(&pcie));
@@ -530,11 +682,131 @@ static void sleep_and_wake(void)
 	lose_power();
 	assert(!apple_pcie_t8132_resume_noirq(&pcie));
 	assert(!pcie.t8132_sleep_down);
+	check_next_stop();
+}
+
+/* A shared power failure must also cover the port lost on the preceding cycle. */
+static void check_lost_then_raise_failure(int bad, bool deep)
+{
+	boot();
+	wake.pcie_ans_stopped = true;
+	wake.pcie_ans_on_ret = 0;
+	fail_port = bad;
+	fail_poll = 5;
+	sleep_and_wake();
+	check_lost(bad);
+	check_up(!bad);
+
+	fail_port = -1;
+	assert(!apple_pcie_t8132_suspend_noirq(&pcie));
+	lose_power();
+	via_firmware = deep;
+	s2idle_apcie_lowered = !deep;
+	s2idle_ans_failed = !deep;
+	wake.pcie_ans_on_ret = deep ? -ETIMEDOUT : 0;
+	assert(!apple_pcie_t8132_resume_noirq(&pcie));
+	for (int i = 0; i < PORTS; i++) {
+		check_lost(i);
+		check_disable(i, false);
+		assert(!reads[i] && !writes[i] && !dbi_writes[i]);
+	}
+	s2idle_apcie_lowered = false;
+	s2idle_ans_failed = false;
+	wake.pcie_ans_on_ret = 0;
+}
+
+/* A link edge after suspend_device_irqs() can leave the child masked. */
+static void check_link_irq_after_raise(int i, bool failed)
+{
+	struct irq_data irq = { .port = &ports[i], .hwirq = PORT_INT_LINK_DOWN };
+	unsigned int before, written;
+
+	boot();
+	regs[i][PORT_INTMSK / 4] &= ~BIT(irq.hwirq);
+	apple_port_irq_mask(&irq);
+	apple_port_irq_ack(&irq);
+	assert(regs[i][PORT_INTMSK / 4] & BIT(irq.hwirq));
+	wake.pcie_ans_stopped = true;
+	wake.pcie_ans_on_ret = failed ? -ETIMEDOUT : 0;
+	sleep_and_wake();
+	before = reads[i];
+	written = writes[i];
+	/* resume_device_irqs() can unmask independently of the chained parent. */
+	apple_port_irq_unmask(&irq);
+	if (!failed)
+		assert(!(regs[i][PORT_INTMSK / 4] & BIT(irq.hwirq)));
+	apple_port_irq_ack(&irq);
+	apple_port_irq_mask(&irq);
+	assert(reads[i] == before + (failed ? 0 : 2));
+	assert(writes[i] == written + (failed ? 0 : 3));
+	wake.pcie_ans_on_ret = 0;
+}
+
+static void check_pin_replay(unsigned int failed, bool shared)
+{
+	struct device gpio = { .of_node = &bank };
+	u32 saved[] = { 0, 3, 5, 3 };
+	unsigned int i;
+
+	boot();
+	wake.soc = &soc;
+	wake.pcie_ans_stopped = true;
+	wake.pcie_ans_on_ret = shared ? -ETIMEDOUT : 0;
+	wake.pins_np = &bank;
+	wake.pins = pins;
+	wake.npins = ARRAY_SIZE(saved);
+	wake.apcie_ports_unowned = true;
+	for (i = 0; i < PORTS; i++) {
+		wake.apcie_ports[i].perst = 1 + 2 * i;
+		wake.apcie_ports[i].perst_low = true;
+		darts[i].fails = !shared && (failed & BIT(i));
+	}
+	sleep_and_wake();
+	wake.pins_lost = true;
+	memcpy(wake.pins_saved, saved, sizeof(saved));
+	controller.pinctrl_desc.npins = ARRAY_SIZE(saved);
+	controller.saved = saved;
+	controller.saved_valid = GENMASK(3, 1);
+	assert(!apple_sleep_apcie_owns_perst(&other, 1));
+	wake.apcie_ports[0].enabled = false;
+	assert(!apple_sleep_apcie_owns_perst(&bank, 1));
+	wake.apcie_ports[0].enabled = true;
+	wake.apcie_ports_unowned = false;
+	assert(!apple_sleep_apcie_owns_perst(&bank, 1));
+	wake.apcie_ports_unowned = true;
+	/* Pinctrl can run while even a healthy port is still in reset. */
+	pins[1] = pins[3] = 2;
+	pins[2] = 0;
+	assert(!apple_gpio_pinctrl_resume_noirq(&gpio));
+	assert(pins[1] == 2 && pins[2] == 5 && pins[3] == 2);
+	for (i = 0; i < PORTS; i++) {
+		assert(perst[i].asserted == !!(failed & BIT(i)));
+		pins[1 + 2 * i] = perst[i].asserted ? 2 : 3;
+	}
+	apple_sleep_restore_pins();
+	for (i = 0; i < PORTS; i++)
+		assert(pins[1 + 2 * i] == ((failed & BIT(i)) ? 2 : 3));
+	assert(!apple_sleep_apcie_owns_perst(&bank, 1));
 }
 
 int main(void)
 {
 	unsigned int before;
+
+	/* A host without per-port notifications still uses the hardware link. */
+	boot();
+	apcie_ports_host_owned = false;
+	wake.apcie_ports[1].down = true;
+	regs[1][PORT_APPCLK / 4] |= PORT_APPCLK_EN;
+	regs[1][PORT_LINKSTS / 4] |= PORT_LINKSTS_UP;
+	check_next_stop();
+	apcie_ports_host_owned = true;
+
+	/* Other hosts can recover links and still release their RID slots. */
+	boot();
+	pcie.t8132_sleep = false;
+	ports[0].link_failed = true;
+	check_disable(0, true);
 
 	/* Three good cycles */
 	boot();
@@ -546,6 +818,17 @@ int main(void)
 		}
 	}
 
+	for (int i = 0; i < PORTS; i++)
+		check_disable(i, true);
+
+	/* A prior error is irrelevant if this wake did not power-cycle the block. */
+	boot();
+	wake.pcie_ans_on_ret = -ETIMEDOUT;
+	sleep_and_wake();
+	for (int i = 0; i < PORTS; i++)
+		check_up(i);
+	wake.pcie_ans_stopped = true;
+
 	/* A refused sleep: nothing was lost and nothing is written */
 	boot();
 	assert(!apple_pcie_t8132_suspend_noirq(&pcie));
@@ -554,6 +837,7 @@ int main(void)
 	assert(!apple_pcie_t8132_resume_noirq(&pcie));
 	for (int i = 0; i < PORTS; i++)
 		assert(!ports[i].irq_disabled && !writes[i] && !ups[i] && !darts[i].resumed);
+	wake.pcie_ans_on_ret = 0;
 
 	/*
 	 * Either port failing at each wait: both clock acks, ready, not busy, link up. The other
@@ -573,6 +857,9 @@ int main(void)
 			assert(darts[bad].resumed == (poll == 5));
 			assert(!!dbi_writes[bad] == (poll == 5));
 
+			/* Final disable must leave the disconnected function alone. */
+			check_disable(bad, false);
+
 			/* The next sleep keeps the good copy and leaves the lost port alone. */
 			memcpy(rid2sid, ports[bad].saved_rid2sid, sizeof(rid2sid));
 			memcpy(msimap, ports[bad].saved_msimap, sizeof(msimap));
@@ -581,6 +868,8 @@ int main(void)
 			sleep_and_wake();
 			check_lost(bad);
 			check_up(!bad);
+			check_disable(bad, false);
+			check_disable(!bad, true);
 			assert(!writes[bad] && !dbi_writes[bad] && !ups[bad] && ups[!bad] == 2);
 			assert(!memcmp(rid2sid, ports[bad].saved_rid2sid, sizeof(rid2sid)));
 			assert(!memcmp(msimap, ports[bad].saved_msimap, sizeof(msimap)));
@@ -594,6 +883,7 @@ int main(void)
 	check_lost(0);
 	check_up(1);
 	assert(perst[0].asserted && darts[0].gated);
+	check_disable(0, false);
 
 	/* PERST# that can't be driven */
 	boot();
@@ -601,6 +891,19 @@ int main(void)
 	sleep_and_wake();
 	check_lost(1);
 	check_up(0);
+	check_disable(1, false);
+
+	/* Deep wake failed before the shared block was ready for port MMIO. */
+	boot();
+	wake.pcie_ans_stopped = true;
+	wake.pcie_ans_on_ret = -ETIMEDOUT;
+	sleep_and_wake();
+	for (int i = 0; i < PORTS; i++) {
+		check_lost(i);
+		check_disable(i, false);
+		assert(perst[i].asserted && !reads[i] && !writes[i] && !dbi_writes[i]);
+		assert(!ups[i] && !darts[i].resumed);
+	}
 
 	/* s2idle APCIe power-cycle restores both ports without pm_resume_via_firmware() */
 	boot();
@@ -623,13 +926,29 @@ int main(void)
 	s2idle_apcie_lowered = true;
 	s2idle_ans_failed = true;
 	assert(!apple_pcie_t8132_resume_noirq(&pcie));
+	check_next_stop();
 	for (int i = 0; i < PORTS; i++) {
 		check_lost(i);
+		check_disable(i, false);
 		assert(perst[i].asserted && !reads[i] && !writes[i] && !dbi_writes[i]);
 		assert(!ups[i] && !darts[i].resumed);
 	}
 	s2idle_apcie_lowered = false;
 	s2idle_ans_failed = false;
+
+	for (int bad = 0; bad < PORTS; bad++) {
+		check_lost_then_raise_failure(bad, true);
+		check_lost_then_raise_failure(bad, false);
+	}
+
+	for (int i = 0; i < PORTS; i++) {
+		check_link_irq_after_raise(i, false);
+		check_link_irq_after_raise(i, true);
+	}
+
+	for (unsigned int failed = 0; failed < 4; failed++)
+		check_pin_replay(failed, false);
+	check_pin_replay(3, true);
 
 	puts("PASS: T8132 APCIe deep sleep, failed restores and the sleep after them");
 	return 0;

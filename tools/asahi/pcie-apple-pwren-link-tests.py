@@ -764,9 +764,9 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         assert old in src
         return src.replace(old, "\treturn __SMC_KEY('g', 'P', '0', '0') | (hex_asc_hi(offset) << 8) | hex_asc_lo(offset);", 1), sleep_src, smc_src
     if mutation == "restore-perst-high-while-unpowered":
-        old = "\t\tif (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high) ||\n\t\t    apple_sleep_pcie_wake_hold_perst(s, pin, &perst_high))\n\t\t\twant = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |\n\t\t\t       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |\n\t\t\t       (perst_high ? PIN_DATA : 0);\n"
-        assert old in sleep_src
-        return src, sleep_src.replace(old, "", 1), smc_src
+        old = "apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high)"
+        assert sleep_src.count(old) == 1
+        return src, sleep_src.replace(old, "false", 1), smc_src
     if mutation == "pre-commit-port-quiesce":
         old = "\tapple_sleep_pcie_ports_quiesce(s);\n\tapple_sleep_pcie_pwren_perst(s);"
         assert old in sleep_src
