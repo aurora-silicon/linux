@@ -132,6 +132,9 @@ void apple_pmgr_clk_sanitize_hint(char *dst, size_t dst_size,
 				  const char *src, size_t src_len);
 int apple_pmgr_clk_clkcfg_is_enabled_raw(void __iomem *reg);
 int apple_pmgr_clk_nco_is_enabled_raw(void __iomem *reg);
+bool apple_pmgr_clk_calc_map_span(const struct apple_pmgr_clk_aperture *ap,
+				  u64 min_addr, u64 max_end,
+				  u64 *out_start, u64 *out_end);
 const struct clk_ops *apple_pmgr_clk_get_ops(enum apple_pmgr_clk_kind kind,
 					     bool has_mmio,
 					     unsigned long *out_flags);
