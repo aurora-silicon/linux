@@ -996,6 +996,20 @@ pub(crate) enum PoolAdmission {
     Unlink,
 }
 
+/// Pool slots reserved for paired renders (`tiler` + `fragment`); the rest belong to compute.
+///
+/// Compute (`count = 1`) and paired render (`count = 2`) share the command pool, while the
+/// firmware keeps separate retirement tracking lists per queue. Without disjoint budgets, a
+/// compute burst can leave 47 of 48 slots linked on the compute queue and strand a single free
+/// slot that a paired render cannot claim (`linux#7122`), or linked slots on one queue can
+/// exhaust the free slots the other queue needs to trigger its own retirement scan.
+///
+/// With 48 slots, 8 slots for render cover two overlapping paired renders (4 slots) plus
+/// retirement headroom, leaving 40 slots for compute.
+pub(crate) const fn render_pool_budget(pool_slots: usize) -> usize {
+    if pool_slots >= 16 { 8 } else { 6 }
+}
+
 /// Decides whether a command may take the pool's last free slots.
 ///
 /// The firmware unlinks a retired slot (tracking +0x94) only in a retirement scan, which runs
@@ -1011,24 +1025,13 @@ pub(crate) enum PoolAdmission {
 /// scan runs, and the pool is wedged for good (linux#7122: 48/48 linked, busy = unacked =
 /// inflight = 0). So the last free slots are taken only once every other slot has settled:
 /// the scan of that work then unlinks all of them.
-/// Pool slots reserved for paired renders (`tiler` + `fragment`); the rest belong to compute.
 ///
-/// Compute (`count = 1`) and paired render (`count = 2`) share the command pool, while the
-/// firmware keeps separate retirement tracking lists per queue. Without disjoint budgets, a
-/// compute burst can leave 47 of 48 slots linked on the compute queue and strand a single free
-/// slot that a paired render cannot claim (`linux#7122`), or linked slots on one queue can
-/// exhaust the free slots the other queue needs to trigger its own retirement scan.
-///
-/// With 48 slots, 8 slots for render cover two overlapping paired renders (4 slots) plus
-/// retirement headroom, leaving 40 slots for compute.
-pub(crate) const fn render_pool_budget(pool_slots: usize) -> usize {
-    if pool_slots >= 16 { 8 } else { 6 }
-}
-
+/// While anything is unsettled, the slots left over must fit one more command of the same size.
+/// With three free slots a paired render would leave one, which no later pair can use.
 pub(crate) const fn pool_admission(free: usize, count: usize, unsettled: bool) -> PoolAdmission {
     if free < count {
         PoolAdmission::Unlink
-    } else if free > count || !unsettled {
+    } else if free >= 2 * count || !unsettled {
         PoolAdmission::Take
     } else {
         PoolAdmission::Settle
@@ -3952,10 +3955,11 @@ mod tests {
         assert_eq!(pool_admission(0, 1, false), PoolAdmission::Unlink);
         assert_eq!(pool_admission(1, 2, false), PoolAdmission::Unlink);
         assert_eq!(pool_admission(2, 1, true), PoolAdmission::Take);
-        assert_eq!(pool_admission(3, 2, true), PoolAdmission::Take);
+        assert_eq!(pool_admission(4, 2, true), PoolAdmission::Take);
         // The last free slots: only once nothing else is running or waiting for its record.
         assert_eq!(pool_admission(1, 1, true), PoolAdmission::Settle);
         assert_eq!(pool_admission(2, 2, true), PoolAdmission::Settle);
+        assert_eq!(pool_admission(3, 2, true), PoolAdmission::Settle);
         assert_eq!(pool_admission(1, 1, false), PoolAdmission::Take);
         assert_eq!(pool_admission(2, 2, false), PoolAdmission::Take);
     }
@@ -3977,7 +3981,7 @@ mod tests {
 
     /// Mixed compute (`count = 1`) and paired render (`count = 2`) sharing the 48-slot pool
     /// with separate per-queue firmware retirement lists (linux#7122 follow-up: 47/48 linked).
-    fn mixed_pool_run(seed: u64, disjoint: bool, steps: usize) -> Option<(usize, usize, usize)> {
+    fn mixed_pool_run(seed: u64, disjoint: bool, render_every: u64, steps: usize) -> Option<(usize, usize, usize)> {
         const SLOTS: usize = 48;
         let render_cap = render_pool_budget(SLOTS);
         let compute_cap = SLOTS - render_cap;
@@ -4103,7 +4107,7 @@ mod tests {
                     }
                 }
                 _ => {
-                    want_render = ((x >> 16) % 25) == 0;
+                    want_render = ((x >> 16) % render_every) == 0;
                     for _ in 0..4 {
                         if !service(want_render, &mut linked_c, &mut linked_r, &mut busy_c, &mut busy_r,
                                     &mut fin_c, &mut fin_r, &mut unack_c, &mut unack_r, &mut rec,
@@ -4135,12 +4139,17 @@ mod tests {
     #[test]
     fn pool_admission_never_wedges_mixed_compute_and_render() {
         let wedged_shared = (1..=64u64)
-            .filter(|seed| mixed_pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), false, 20_000).is_some())
+            .filter(|seed| mixed_pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), false, 25, 20_000).is_some())
             .count();
         // The shared budget must reproduce the 47/48 mixed wedge.
         assert!(wedged_shared > 0);
-        for seed in 1..=64u64 {
-            assert!(mixed_pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, 20_000).is_none());
+        // One render in 25 commands (a compute burst beside a compositor), then every second
+        // one: tiler and fragment slots settle apart, which leaves odd free counts.
+        for render_every in [25, 2] {
+            let wedged = (1..=64u64)
+                .filter(|seed| mixed_pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, render_every, 20_000).is_some())
+                .count();
+            assert_eq!(wedged, 0, "one render in {render_every}");
         }
     }
 }
