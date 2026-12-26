@@ -2116,6 +2116,16 @@ impl PbEpoch {
     pub(crate) fn heap_blocks(&self) -> u32 {
         self.heap_blocks.load(Ordering::Acquire)
     }
+    /// The block ring's two words and the allocation counter as the firmware left them
+    /// (uncached records; `prepare` seeds them to the posted block count and 1), for the
+    /// fail-stop stall report. Reads only.
+    pub(crate) fn stall_words(&self) -> (u32, u32, u64) {
+        (
+            self.ring.r32(0).unwrap_or(u32::MAX),
+            self.ring.r32(4).unwrap_or(u32::MAX),
+            read64(&self.counter, 0).unwrap_or(u64::MAX),
+        )
+    }
     pub(crate) fn scs(&self) -> bool {
         self.scs.load(Ordering::Acquire)
     }
