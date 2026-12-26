@@ -222,6 +222,31 @@ MUTATIONS = {
     # The late link reports of the old release reach the new connect.
     'late-reports-acted-on': ('fabric', '\treturn dcp_t8132_ext_hw(dcp) && dcp_t8132_late_release(dcp, what);',
                               '\treturn false;'),
+    # A crashed processor still runs DPTX connect / AFK calls.
+    'crashed-still-connects': ('dcp', '\tif (READ_ONCE(dcp->crashed)) {\n'
+                               '\t\tdev_warn(dcp->dev,\n'
+                               '\t\t\t "DPTX connect skipped: the display processor has crashed; its port is left alone until a reboot\\n");\n'
+                               '\t\treturn -ESHUTDOWN;\n\t}\n\tif (!dcp->phy) {',
+                               '\tif (!dcp->phy) {'),
+    # A crashed processor still issues AFK release on unplug instead of clearing local state.
+    'crashed-release-rpcs': ('dcp', '\tif (READ_ONCE(dcp->crashed)) {\n'
+                             '\t\tdcp->dptxport[port].connected = false;\n'
+                             '\t\tdcp->dptxport[port].release_owed = false;\n'
+                             '\t\tdcp->dptxport[port].release_timed_out = false;\n'
+                             '\t\tif (dcp->external_native)\n'
+                             '\t\t\tdcp_direct_crossbar_link(dcp, false);\n'
+                             '\t\treturn 0;\n\t}\n', ''),
+    # A crashed processor still sends set_hpd(false) on unplug.
+    'crashed-drop-sends-hpd': ('dcp', '\tif (READ_ONCE(dcp->crashed)) {\n'
+                               '\t\t/* Firmware is dead: skip HPD low and clear local link state below. */\n'
+                               '\t} else if (dcp_is_t8132_ext(dcp)) {',
+                               '\tif (dcp_is_t8132_ext(dcp)) {'),
+    # A crashed processor queues reconnect work.
+    'crashed-deferred-queues': ('dcp', '\tlockdep_assert_held(&dcp->hpd_mutex);\n'
+                                '\tif (READ_ONCE(dcp->crashed))\n\t\treturn;\n'
+                                '\t/* H17P keeps its cable-checked reconnect. */',
+                                '\tlockdep_assert_held(&dcp->hpd_mutex);\n'
+                                '\t/* H17P keeps its cable-checked reconnect. */'),
     # A timed-out release sets release_timed_out even when a ticket or release_owed follows it.
     'timed-out-release-ignores-ticket': ('dcp',
                                          '\t\tdcp->dptxport[port].release_timed_out =\n'
@@ -1762,6 +1787,39 @@ static void compact_cases(void)
 	puts("ok compact: a live binding's calls go out, waiting for ring space outside the admission");
 }
 
+static void crashed_cases(void)
+{
+	/* A crashed processor refuses DPTX connect with -ESHUTDOWN without touching AFK. */
+	setup(&j713_27);
+	dcp->crashed = true;
+	dcp->typec_cable_connected = true;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp->typec_reconnect_session = dcp_session_locked(dcp);
+	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == -ESHUTDOWN);
+	assert(nrpcs == 0 && !dcp->dptxport[0].connected);
+
+	/* Deferred attach and resume do not queue reconnect work on a crashed processor. */
+	dcp_typec_attach_deferred(dcp);
+	assert(!dcp->typec_reconnect_wq.pending);
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp_typec_resume_locked(dcp);
+	assert(!dcp->typec_reconnect_wq.pending);
+
+	/* Unplug on a crashed connected processor skips AFK HPD/release and succeeds cleanly. */
+	setup(&j713_27);
+	dcp->crashed = true;
+	dcp->typec_cable_connected = true;
+	dcp->dptxport[0].connected = true;
+	dcp->dptxport[0].release_owed = true;
+	dcp->dptxport[0].release_timed_out = true;
+	set_hpd_low_ret = -EIO;
+	release_ret = -EIO;
+	assert(dcp_dptx_unplug_oob(&pdev, 0) == 0);
+	assert(nrpcs == 0 && !dcp->dptxport[0].connected && !dcp->dptxport[0].release_owed);
+	assert(!dcp->dptxport[0].release_timed_out && !dcp->typec_unplug_pending);
+	puts("ok crashed processor: connect skips with -ESHUTDOWN, unplug cleans up without AFK");
+}
+
 int main(void)
 {
 	connect_cases();
@@ -1772,6 +1830,7 @@ int main(void)
 	resume_cases();
 	lifetime_cases();
 	compact_cases();
+	crashed_cases();
 	puts("PASS firmware-27.2 T8132 dcpext deferred connect, revocation, DPMS, release and its fence");
 	return 0;
 }

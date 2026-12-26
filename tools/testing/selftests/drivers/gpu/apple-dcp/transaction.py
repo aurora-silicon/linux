@@ -140,6 +140,8 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static int sink_irqs;
     static int __attribute__((unused)) dcp_dptx_sink_irq(struct apple_dcp *d) { (void)d;sink_irqs++;return 0; }
     static bool __attribute__((unused)) iomfb_v14_7_external_failed(struct apple_dcp *d) { (void)d;assert(!"T6030 external state");return false; }
+    static bool ext_crashed_dcp;
+    static bool __attribute__((unused)) dcp_ext_crashed(struct apple_dcp *d) { (void)d;return ext_crashed_dcp; }
     static void __attribute__((unused)) iomfb_m4_ext_idle_release(struct apple_dcp *d) { (void)d; }
     /* fw_compat is UNKNOWN here: never H17P, 14.7 or 26.6. */
     #ifndef DCP_FIRMWARE_H17P
@@ -277,6 +279,9 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
       assert(!dcp_typec_route_available(&route));
       struct apple_dcp peer={0};struct apple_dcp_typec_route peer_route={.dcp=&peer};
       assert(dcp_typec_route_available(&peer_route));
+      ext_crashed_dcp=true;
+      assert(!dcp_typec_route_available(&peer_route));
+      ext_crashed_dcp=false;
       phy_provider.finish=NULL;
       assert(typec_mux_set(&mux,&safe)==0&&!port.owner&&!port.safe_pending&&xbar_calls==1);
      }
@@ -333,7 +338,7 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
     struct platform_device { struct device dev; struct apple_dcp *dcp; };
     struct apple_epic_service { int id; };
     struct apple_dptxport { struct apple_epic_service *service; bool available, connected; };
-    struct apple_dcp { struct device *dev; int hpd_mutex; u64 typec_generation; bool typec_work_enabled; struct apple_dptxport dptxport[1]; };
+    struct apple_dcp { struct device *dev; int hpd_mutex; u64 typec_generation; bool typec_work_enabled, crashed; struct apple_dptxport dptxport[1]; };
     static struct platform_device pdev_inst;
     static struct platform_device *to_platform_device(struct device *d) { (void)d; return &pdev_inst; }
     static bool dptx_service_available(struct apple_dptxport *p) { return p->available; }
@@ -369,8 +374,11 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
      reset(); sink_irq_error = -EIO; disconnect_error = -ENODEV;
      assert(dcp_dptx_sink_irq(&dcp) == -ENODEV);
      assert(sink_irq_calls == 1 && disconnect_calls == 1 && connect_calls == 0 && !strcmp(seq, "IDR"));
-     /* Early guards: missing service, unavailable service, or disconnected link. */
-     reset(); dcp.dptxport[0].service = NULL;
+     /* Early guards: crashed processor, missing service, unavailable service, or disconnected link. */
+     reset(); dcp.crashed = true;
+     assert(dcp_dptx_sink_irq(&dcp) == 0);
+     dcp.crashed = false;
+     dcp.dptxport[0].service = NULL;
      assert(dcp_dptx_sink_irq(&dcp) == 0);
      dcp.dptxport[0].service = &svc; dcp.dptxport[0].available = false;
      assert(dcp_dptx_sink_irq(&dcp) == 0);

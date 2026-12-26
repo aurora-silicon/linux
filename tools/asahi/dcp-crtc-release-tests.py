@@ -171,7 +171,7 @@ struct apple_dcp {
 	bool typec_cable_connected, typec_crtc_off, external_native, main_display;
 	bool placeholder_retried, ext_backlight, dptx_tunnel, sleep_v27_torn, active;
 	unsigned char missing_edid_retries;
-	bool desktop_external, ext272_pipe_off;
+	bool desktop_external, ext272_pipe_off, crashed;
 	bool typec_reconnect_recovery, typec_work_enabled, typec_unplug_pending;
 	u64 typec_generation, external_retries, tb_generation;
 	u32 typec_unplugs, typec_reconnect_tries, link_recovery_tries;

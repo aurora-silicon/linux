@@ -61,7 +61,7 @@ struct apple_dcp_typec_port {
 	struct apple_connector *connector, *secondary_connector;
 	bool dp_wanted, dp_hpd, typec_yielded;
 };
-static bool t6030, t8132_ext, t8132_m4, ext_failed;
+static bool t6030, t8132_ext, t8132_m4, ext_failed, ext_crashed;
 /* Production: the T6030 display crossbar block is in the device tree. */
 static bool dcp_fabric_t6030_xbar(void)
 {
@@ -101,6 +101,10 @@ static bool dcp_tb_services_ready(struct apple_dcp *d)
 static bool iomfb_m4_ext_failed(struct apple_dcp *d)
 {
 	return ext_failed;
+}
+static bool dcp_ext_crashed(struct apple_dcp *d)
+{
+	return ext_crashed;
 }
 
 /* No pipeline here helps another one's display. */
@@ -219,13 +223,17 @@ int main(void)
 			assert(!dcp_typec_tunnel_ctl(&r, DCP_FABRIC_DPIN_MAX));
 		}
 	}
-	/* A direct stream does not take a pipeline whose session failed. */
+	/* A direct stream does not take a pipeline whose session failed or crashed. */
 	dcp_fabric_snapshot_port(&port, false);
 	assert(dcp.fabric.services_ready);
 	ext_failed = true;
 	dcp_fabric_snapshot_port(&port, false);
 	assert(!dcp.fabric.services_ready);
 	ext_failed = false;
+	ext_crashed = true;
+	dcp_fabric_snapshot_port(&port, false);
+	assert(!dcp.fabric.services_ready);
+	ext_crashed = false;
 	/* The snapshot carries every owner slot, DP IN 2 and 3's own included. */
 	for (unsigned int slot = 0; slot < DCP_FABRIC_DPIN_MAX; slot++) {
 		memset(port.slots, 0, sizeof(port.slots));

@@ -1420,7 +1420,7 @@ static unsigned long jiffies;
 struct work_struct {unsigned unused;};
 struct delayed_work {struct work_struct work;};
 struct apple_dcp {
-    int fw_compat;bool vrr_enabled,vrr_failed,fw27_vrr_live,typec,panel,main_display;
+    int fw_compat;bool vrr_enabled,vrr_failed,fw27_vrr_live,typec,panel,main_display,crashed;
     struct {u32 present_id;bool present_pending,takeover_adopted,mode_live;} *desktop;
     struct {bool valid;} mode_state;
     struct delayed_work swap_watchdog_wq;
@@ -1509,6 +1509,9 @@ int main(void) {
     dcp_swap_watchdog_arm(&d);assert(scheduled==before);
     d.fw_compat=DCP_FIRMWARE_V_13_5;d.main_display=false;
     dcp_swap_watchdog_arm(&d);assert(scheduled==before);
+    /* A crashed processor never arms the swap watchdog. */
+    d.panel=false;d.typec=true;d.crashed=true;
+    before=scheduled;dcp_swap_watchdog_arm(&d);assert(scheduled==before);
     return 0;
 }
 '''

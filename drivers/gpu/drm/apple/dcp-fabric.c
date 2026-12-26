@@ -405,7 +405,8 @@ static bool dcp_typec_route_busy(struct apple_dcp_typec_route *route)
 	struct apple_dcp *dcp = route->dcp;
 
 	return dcp_typec_route_fixed_output_busy(route) ||
-	       (dcp->external_native && iomfb_v14_7_external_failed(dcp));
+	       (dcp->external_native && iomfb_v14_7_external_failed(dcp)) ||
+	       dcp_ext_crashed(dcp);
 }
 
 static bool dcp_typec_route_available(struct apple_dcp_typec_route *route)
@@ -2285,7 +2286,8 @@ static void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 		pipeline->tunnel_held = dcp_typec_tunnel_held(dcp);
 		pipeline->presence = dcp_hdmi_presence(dcp);
 		pipeline->services_ready = tunnel ? dcp_tb_services_ready(dcp) :
-						    !iomfb_m4_ext_failed(dcp);
+						    !iomfb_m4_ext_failed(dcp) &&
+						    !dcp_ext_crashed(dcp);
 		pipeline->external = dcp->external;
 		route->core.pipeline = pipeline;
 		route->core.tunnel = route->tunnel;
@@ -3159,8 +3161,12 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 		    dcp_is_v14_7_external(dcp) ||
 		    dcp_t6041_ext_v27(dcp) ||
-		    dcp_t8142_ext(dcp)) {
-			port->preferred_route = port->owner;
+		    dcp_t8142_ext(dcp) ||
+		    dcp_ext_crashed(dcp)) {
+			if (!dcp_ext_crashed(dcp))
+				port->preferred_route = port->owner;
+			else if (port->preferred_route == port->owner)
+				port->preferred_route = NULL;
 			port->hpd = false;
 			/*
 			 * Not waiting for a pipeline either until HPD returns:
@@ -3204,7 +3210,10 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		if (port->owner) {
 			struct apple_dcp *dcp = port->owner->dcp;
 
-			port->preferred_route = port->owner;
+			if (!dcp_ext_crashed(dcp))
+				port->preferred_route = port->owner;
+			else if (port->preferred_route == port->owner)
+				port->preferred_route = NULL;
 			port->hpd = false;
 			ret = dcp_typec_route_deactivate(port->owner);
 			if (ret)
@@ -4115,6 +4124,8 @@ int dcp_tunnel_dpin_activate(struct apple_dcp *dcp, u32 unit, bool active)
  */
 static bool dcp_tb_services_ready(struct apple_dcp *dcp)
 {
+	if (dcp_ext_crashed(dcp))
+		return false;
 	/*
 	 * An adopted T8132 dcpext, once its IOMFB session is up. The
 	 * acquire pairs with the DPTX RemotePort publication, as below.
@@ -4197,7 +4208,9 @@ static int dcp_tb_candidate(void *data)
 	 * back on other connectors. Not for one lent to another display meanwhile, which would
 	 * lose its fast mode while other pipelines may be free.
 	 */
-	if (port->tb_last[stream] && dcp_peer_lent_v27(port->tb_last[stream]->dcp, &lent_active))
+	if (port->tb_last[stream] &&
+	    (dcp_peer_lent_v27(port->tb_last[stream]->dcp, &lent_active) ||
+	     dcp_ext_crashed(port->tb_last[stream]->dcp)))
 		port->tb_last[stream] = NULL;
 	if (!ordered && port->tb_last[stream] && time_before(jiffies, port->tb_last_until[stream])) {
 		struct dcp_fabric_policy policy = {

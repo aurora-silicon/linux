@@ -106,6 +106,7 @@ static bool dcp_backlight_pending(struct apple_dcp *d){return false;}
 static unsigned dcp_backlight_retry_delay(struct apple_dcp *d){return 0;}
 static int iomfb_enqueue_opaque_x(struct apple_dcp *d){return 0;}
 static void dcp_v27_maybe_schedule_prc_cal_load(struct apple_dcp *d){}
+static void dcp_swap_watchdog_cancel(struct apple_dcp *d){}
 static unsigned flushed;
 static void iomfb_flush_h17p(struct apple_dcp *d,struct drm_crtc *c,struct drm_atomic_commit *s){assert(d->iomfb.next_scanout);flushed++;d->present_state_h17p.pending=true;}
 #define iomfb_flush_v27 iomfb_flush_h17p

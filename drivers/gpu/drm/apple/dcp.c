@@ -2281,6 +2281,8 @@ VISIBLE_IF_KUNIT void dcp_swap_watchdog(struct work_struct *work)
 
 void dcp_swap_watchdog_arm(struct apple_dcp *dcp)
 {
+	if (READ_ONCE(dcp->crashed))
+		return;
 	/*
 	 * Every external pipe can lose its sink under an accepted swap, not
 	 * only a Type-C route: an HDMI display on a fixed port also drops HPD,
@@ -3063,6 +3065,8 @@ static bool dcp_typec_sessionless(struct apple_dcp *dcp)
 void dcp_queue_typec_reconnect_locked(struct apple_dcp *dcp, unsigned long delay)
 {
 	lockdep_assert_held(&dcp->hpd_mutex);
+	if (READ_ONCE(dcp->crashed))
+		return;
 	/* H17P keeps its cable-checked reconnect. */
 	if (!dcp_typec_sessionless(dcp)) {
 		if (!dcp->typec_cable_connected)
@@ -3421,6 +3425,11 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 
 	if (retryable)
 		*retryable = false;
+	if (READ_ONCE(dcp->crashed)) {
+		dev_warn(dcp->dev,
+			 "DPTX connect skipped: the display processor has crashed; its port is left alone until a reboot\n");
+		return -ESHUTDOWN;
+	}
 	if (!dcp->phy) {
 		dev_warn(dcp->dev, "dcp_dptx_connect: missing phy\n");
 		return -ENODEV;
@@ -4075,6 +4084,8 @@ static const struct dcp_fabric_sink_irq_ops dcp_sink_irq_ops = {
  */
 int dcp_dptx_sink_irq(struct apple_dcp *dcp)
 {
+	if (READ_ONCE(dcp->crashed))
+		return 0;
 	/* With no link up, the next connect reads the display anyway. */
 	if (!READ_ONCE(dcp->dptxport[0].service) ||
 	    !dptx_service_available(&dcp->dptxport[0]) ||
@@ -4116,6 +4127,12 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 	int ret = 0;
 
 	mutex_lock(&dcp->hpd_mutex);
+	if (READ_ONCE(dcp->crashed)) {
+		dev_warn(dcp->dev,
+			 "DPTX connect skipped: the display processor has crashed; its port is left alone until a reboot\n");
+		ret = -ESHUTDOWN;
+		goto out_unlock;
+	}
 	if (!dcp->phy) {
 		dev_warn(dcp->dev, "dcp_dptx_connect: missing phy\n");
 		ret = -ENODEV;
@@ -4280,6 +4297,11 @@ int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low)
 
 	if (released_low)
 		*released_low = false;
+	if (READ_ONCE(dcp->crashed)) {
+		dev_warn(dcp->dev,
+			 "DPTX connect skipped: the display processor has crashed; its port is left alone until a reboot\n");
+		return -ESHUTDOWN;
+	}
 	ret = dcp_ext_idle_wake(dcp);
 	if (ret)
 		return ret;
@@ -4448,7 +4470,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	 * A crashed processor answers nothing: each call of a connect would run to its limit
 	 * (five tries, a dozen seconds of them). Its port is left alone instead, once and said.
 	 */
-	if (READ_ONCE(dcp->crashed) && dcp->hw.external_processor) {
+	if (READ_ONCE(dcp->crashed)) {
 		dev_warn(dcp->dev, "Type-C DPTX connect skipped: the display processor has crashed; its port is left alone until a reboot\n");
 		return;
 	}
@@ -4485,7 +4507,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 				return;
 		}
 	}
-	if (!ret)
+	if (!ret || ret == -ESHUTDOWN)
 		return;
 	/* A display held for this link will not get ready. */
 	if (READ_ONCE(dcp->external_error))
@@ -4623,7 +4645,8 @@ static bool dcp_typec_relink_eligible(struct apple_dcp *dcp)
 	 * dcp_placeholder_edid_work()) or moves to another pipeline.
 	 */
 	/* Most tunnels are excluded above; direct follows use the carried gate. */
-	return READ_ONCE(dcp->typec_work_enabled) &&
+	return !READ_ONCE(dcp->crashed) &&
+	       READ_ONCE(dcp->typec_work_enabled) &&
 	       !READ_ONCE(dcp->ext_idle_paused) &&
 	       READ_ONCE(dcp->typec_cable_connected) &&
 	       !READ_ONCE(dcp->typec_crtc_off) &&
@@ -4689,7 +4712,8 @@ static void dcp_typec_dropped_work(struct work_struct *work)
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		generation = dcp->typec_generation;
 		spin_lock_irqsave(&dcp->relink_lock, flags);
-		run = dcp->relink.probing && dcp->relink.dropped &&
+		run = !READ_ONCE(dcp->crashed) &&
+		      dcp->relink.probing && dcp->relink.dropped &&
 		      dcp->relink.generation == generation &&
 		      dcp->typec_cable_connected && dcp->typec_work_enabled &&
 		      !dcp->ext_idle_paused && !dcp->typec_crtc_off &&
@@ -4767,7 +4791,8 @@ void dcp_typec_probe_dropped(struct apple_connector *connector)
 	    dcp_is_usb4_output(dcp) || dcp_is_retained_external(dcp) ||
 	    !dcp->typec_connector)
 		return;
-	if (!READ_ONCE(dcp->typec_work_enabled) ||
+	if (READ_ONCE(dcp->crashed) ||
+	    !READ_ONCE(dcp->typec_work_enabled) ||
 	    READ_ONCE(dcp->ext_idle_paused) ||
 	    !READ_ONCE(dcp->typec_cable_connected) ||
 	    READ_ONCE(dcp->typec_crtc_off) ||
@@ -4946,6 +4971,19 @@ int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 	lockdep_assert_held(&dcp->hpd_mutex);
 	if (dcp->external || (!port && dcp_is_v27_external(dcp)))
 		smp_store_release(&dcp->external_link_ready, false);
+	/*
+	 * A crashed processor answers no AFK call; clear local link ownership
+	 * so unplug and SAFE transitions finish cleanly without stranding the
+	 * port or other healthy display processors.
+	 */
+	if (READ_ONCE(dcp->crashed)) {
+		dcp->dptxport[port].connected = false;
+		dcp->dptxport[port].release_owed = false;
+		dcp->dptxport[port].release_timed_out = false;
+		if (dcp->external_native)
+			dcp_direct_crossbar_link(dcp, false);
+		return 0;
+	}
 	if (dptx_service_available(&dcp->dptxport[port]) &&
 	    (dcp->dptxport[port].connected || dcp->dptxport[port].release_owed)) {
 		/* Firmware 27: followed past a timeout (dcp_t8132_settle_locked()). */
@@ -5066,6 +5104,11 @@ static int __dcp_dptx_connect_oob(struct apple_dcp *dcp, u32 port, const u64 *dr
 {
 	int ret;
 
+	if (READ_ONCE(dcp->crashed)) {
+		dev_warn(dcp->dev,
+			 "DPTX connect skipped: the display processor has crashed; its port is left alone until a reboot\n");
+		return -ESHUTDOWN;
+	}
 	ret = dcp_ext_idle_wake(dcp);
 	if (ret)
 		return ret;
@@ -5315,7 +5358,9 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 	 * display when the firmware refuses its HPD low: a refusal must not keep
 	 * a released tunnel's route. It lowers only the HPD its connect raised.
 	 */
-	if (dcp_is_t8132_ext(dcp)) {
+	if (READ_ONCE(dcp->crashed)) {
+		/* Firmware is dead: skip HPD low and clear local link state below. */
+	} else if (dcp_is_t8132_ext(dcp)) {
 		dcp_t8132_hpd_low(dcp, port);
 	} else {
 		struct apple_epic_service *service = NULL;
@@ -5507,6 +5552,12 @@ bool dcp_ext_unusable(struct platform_device *pdev)
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
 	return !dcp || READ_ONCE(dcp->ext_dead);
+}
+
+/* A display processor that has crashed answers no more calls until reboot. */
+bool dcp_ext_crashed(struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->crashed);
 }
 
 bool dcp_fw_compat_is_desktop(struct platform_device *pdev)
@@ -7434,9 +7485,10 @@ int dcp_poweron(struct platform_device *pdev)
 			/* the modeset of this commit follows, see dcpep_cb_hotplug() */
 			WRITE_ONCE(dcp->typec_poweron_hpd, true);
 			ret = dcp_dptx_connect(dcp, 0);
-			if (ret)
-				dcp_queue_typec_reconnect(dcp, DPTX_RECONNECT_DELAY);
-			else if (wait_for_typec_hpd) {
+			if (ret) {
+				if (ret != -ESHUTDOWN)
+					dcp_queue_typec_reconnect(dcp, DPTX_RECONNECT_DELAY);
+			} else if (wait_for_typec_hpd) {
 				remaining = wait_for_completion_timeout(
 					&dcp->typec_iomfb_hpd_ready,
 					msecs_to_jiffies(3000));
@@ -7684,16 +7736,22 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	}
 
 	/*
-	 * A Type-C CRTC turned off after its display was unplugged (see
-	 * below, where its own connection is left alone): a present in flight
-	 * for that display may never complete, and the power-off waits behind
-	 * it on the queue's firmware. Its watchdog retires it
-	 * (iomfb_present_lost()). Any other power-off stops the watchdog, as
-	 * the display that is still there completes its present.
+	 * A Type-C CRTC turned off after its display was unplugged — either by
+	 * the Type-C mux (see below, where its own connection is left alone)
+	 * or by the firmware with cable HPD still high (for instance a dock
+	 * HPD bounce where the firmware closed the pipe and swallowed an
+	 * in-flight present): a present in flight for that display may never
+	 * complete, and the power-off or next power-on waits behind it on the
+	 * queue's firmware. Its watchdog retires it (iomfb_present_lost()).
+	 * Any other power-off stops the watchdog, as the display that is still
+	 * there completes its present.
 	 */
 	if (dcp_is_typec_output(dcp)) {
 		scoped_guard(mutex, &dcp->hpd_mutex)
 			display_gone = dcp->typec_unplugs != dcp->crtc_unplugs;
+		if (!display_gone)
+			display_gone = dcp_typec_fw_unplugs(dcp) !=
+				       READ_ONCE(dcp->crtc_fw_unplugs);
 	}
 	if (display_gone)
 		iomfb_present_lost(dcp, true);

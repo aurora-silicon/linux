@@ -150,10 +150,14 @@ int main(void)
     assert(calls == before && errors == 2);
     stale = false;
    }
-   /* A crashed external processor skips Type-C DPTX connect without retrying. */
-   d.crashed = true;
+   /* A crashed external processor neither queues new reconnect work nor runs one queued before the crash. */
    d.hw.external_processor = true;
+   d.crashed = true;
    request(&d);
+   assert(!d.typec_reconnect_wq.pending);
+   d.crashed = false;
+   request(&d);
+   d.crashed = true;
    before = calls;
    run(&d);
    assert(calls == before && !d.typec_reconnect_wq.pending);
@@ -1115,6 +1119,7 @@ struct apple_dcp {
  int hdmi_off_lock;
  void *active_typec_route;
  u64 external_crtc_generation, typec_unplugs, crtc_unplugs;
+ u32 typec_fw_state, crtc_fw_unplugs;
 };
 struct platform_device { struct apple_dcp *data; };
 static struct apple_dcp *platform_get_drvdata(struct platform_device *p) { return p->data; }
@@ -1147,6 +1152,7 @@ static void av_service_disconnect(struct apple_dcp *d)
 static bool dcp_is_typec_output(struct apple_dcp *d) { return d->typec_output; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->usb4_output; }
 static bool dcp_typec_fw_unplug_wait(struct apple_dcp *d) { (void)d; return false; }
+static u32 dcp_typec_fw_unplugs(struct apple_dcp *d) { return d->typec_fw_state >> 1; }
 /*
  * A present the firmware took and has not completed: its watchdog is kept
  * for a display that went (iomfb_present_lost()); the power-off of a live

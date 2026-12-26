@@ -1651,6 +1651,108 @@ static void atomic_sleep_v27_closed_race_no_crash_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&f->state.base.ref), 1U);
 }
 
+/*
+ * A firmware-only Type-C unplug with cable HPD still high (for instance a
+ * dock HPD bounce after IRQ_HPD): the firmware closes the pipe, withdraws the
+ * mode, and swallows an accepted present, then userspace turns the CRTC off.
+ * Turning the CRTC off must keep the swap watchdog armed so the swallowed
+ * present is retired before the next power-on hits the queue's crash timeout.
+ */
+static void fw_unplug_poweroff_keeps_watchdog_test(struct kunit *test)
+{
+	struct dropped_test *t = unplug_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	dropped_test_present(test, t, 0, &t->fb[1]);
+	/* Firmware unplug with physical cable HPD still high (typec_unplugs unchanged). */
+	dcp_typec_fw_hotplug(dcp, false);
+	WRITE_ONCE(dcp->mode_state.valid, false);
+	dcp_poweroff(t->pdev);
+
+	KUNIT_EXPECT_EQ(test, t->calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
+
+	/* Rapid replug before the watchdog retires the swallowed present. */
+	dcp_typec_fw_hotplug(dcp, true);
+	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, DROPPED_SETTLE_JIFFIES), 0);
+	flush_delayed_work(&dcp->swap_watchdog_wq);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, dcp_present_was_retired_h17p(&dcp->present_state_h17p,
+							     t->present[0].swap_id));
+	KUNIT_EXPECT_TRUE(test, t->present[0].released);
+}
+
+/*
+ * Once a DCP is crashed or its queue is stopped, iomfb_retire_present_locked_h17p()
+ * cannot retire presents any more. iomfb_present_lost(), dcp_swap_watchdog_arm(),
+ * and iomfb_watch_unplugged_present_h17p() must cancel any pending watchdog and
+ * never re-arm it.
+ */
+static void crashed_present_lost_does_not_arm_watchdog_test(struct kunit *test)
+{
+	struct dropped_test *t = unplug_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	dropped_test_hold_watchdog(t);
+	dropped_test_present(test, t, 0, &t->fb[1]);
+	KUNIT_ASSERT_TRUE(test, dropped_test_watched(t));
+
+	WRITE_ONCE(dcp->crashed, true);
+	KUNIT_EXPECT_FALSE(test, iomfb_present_lost(dcp, false));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	KUNIT_EXPECT_FALSE(test, iomfb_present_lost(dcp, true));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+
+	dcp_swap_watchdog_arm(dcp);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	iomfb_watch_unplugged_present_h17p(dcp);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+
+	WRITE_ONCE(dcp->crashed, false);
+	scoped_guard(mutex, &dcp->iomfb.lock)
+		dcp->iomfb.stopped = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_present_lost(dcp, false));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+}
+
+/*
+ * A crashed DCP skips DPTX connect with -ESHUTDOWN without queueing reconnect
+ * work, while an unplug on a crashed connected port still clears local link
+ * ownership and succeeds so Type-C SAFE and detach transitions are never wedged.
+ */
+static void crashed_dptx_connect_and_unplug_test(struct kunit *test)
+{
+	struct dropped_test *t = unplug_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	spin_lock_init(&dcp->metadata.lock);
+	init_completion(&dcp->typec_iomfb_hpd_ready);
+	init_completion(&dcp->dptxport[0].linkcfg_completion);
+	mutex_init(&dcp->dptx_gate_lock);
+	dcp->hw.external_processor = true;
+	dcp->typec_cable_connected = true;
+	dcp->dptxport[0].connected = true;
+	dcp->dptxport[0].release_owed = true;
+	dcp->dptxport[0].release_timed_out = true;
+	WRITE_ONCE(dcp->crashed, true);
+
+	KUNIT_EXPECT_TRUE(test, dcp_ext_crashed(dcp));
+	KUNIT_EXPECT_EQ(test, dcp_dptx_connect_oob(t->pdev, 0), -ESHUTDOWN);
+	KUNIT_EXPECT_EQ(test, dcp_dptx_connect(dcp, 0), -ESHUTDOWN);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->typec_reconnect_wq));
+	KUNIT_EXPECT_EQ(test, dcp_dptx_sink_irq(dcp), 0);
+
+	/* Unplug clears local link state and returns 0 without leaving pending unplug. */
+	KUNIT_EXPECT_EQ(test, dcp_dptx_unplug_oob(t->pdev, 0), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_cable_connected));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->dptxport[0].connected));
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].release_owed);
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].release_timed_out);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_unplug_pending));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->typec_reconnect_wq));
+}
+
 static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(desktop_present_completion_test),
 	KUNIT_CASE(takeover_adopt_watched_test),
@@ -1669,6 +1771,9 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(unplugged_present_held_test),
 	KUNIT_CASE(unplugged_held_replaced_test),
 	KUNIT_CASE(unplug_reported_late_test),
+	KUNIT_CASE(fw_unplug_poweroff_keeps_watchdog_test),
+	KUNIT_CASE(crashed_present_lost_does_not_arm_watchdog_test),
+	KUNIT_CASE(crashed_dptx_connect_and_unplug_test),
 	KUNIT_CASE(unqueued_unplugged_session_test),
 	KUNIT_CASE(dropped_present_fixed_hdmi_test),
 	KUNIT_CASE(panel_swap_unwatched_test),

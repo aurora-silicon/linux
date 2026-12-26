@@ -61,7 +61,8 @@ FUNCTIONS = [
     ('dcp', 'dcp_swap_watchdog_cancel'), ('dcp', 'dcp_swap_watchdog_complete'),
     ('iomfb', 'iomfb_present_lost'), ('iomfb', 'iomfb_retire_present_locked_h17p'),
     ('iomfb', 'iomfb_retire_dropped_present_h17p'),
-    ('dcp', 'dcp_swap_watchdog'), ('dcp', 'dcp_typec_keep_dptx_on_dpms'),
+    ('dcp', 'dcp_swap_watchdog'), ('dcp', 'dcp_typec_fw_unplugs'),
+    ('dcp', 'dcp_typec_keep_dptx_on_dpms'),
     ('dcp', 'dcp_crtc_poweroff'), ('dcp', 'dcp_poweroff'),
 ]
 
@@ -74,9 +75,17 @@ MUTATIONS = {
     # Every power-off with a present in flight keeps the watchdog (the earlier rule).
     'poweroff-keeps-live': ('dcp', '\tif (display_gone)\n\t\tiomfb_present_lost(dcp, true);',
                             '\tif (true)\n\t\tiomfb_present_lost(dcp, true);'),
+    # The power-off ignores a firmware-reported unplug while cable HPD stays high.
+    'poweroff-ignores-fw-unplug': ('dcp', '\t\tif (!display_gone)\n\t\t\tdisplay_gone = dcp_typec_fw_unplugs(dcp) !=\n'
+                                   '\t\t\t\t       READ_ONCE(dcp->crtc_fw_unplugs);\n', ''),
     # The check outside the queue's lock: acceptance can slip between it and the cancel.
-    'unlocked-check': ('iomfb', '\tguard(mutex)(&dcp->iomfb.lock);\n\tif (state->pending && state->accepted) {',
-                       '\tif (state->pending && state->accepted) {'),
+    'unlocked-check': ('iomfb', '\tguard(mutex)(&dcp->iomfb.lock);\n'
+                       '\tif (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {',
+                       '\tif (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {'),
+    # A crashed or stopped processor still keeps and re-arms a doomed swap watchdog.
+    'crashed-still-keeps': ('iomfb', '\tif (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {\n'
+                            '\t\tcancel_delayed_work(&dcp->swap_watchdog_wq);\n'
+                            '\t\treturn false;\n\t}\n', ''),
     # The retired present of a display that went retrains what is plugged in now.
     'lost-retrains': ('dcp', '\t\tdev_info(dcp->dev, "swap of a display that went retired\\n");\n\t\tdcp_drm_crtc_vblank(dcp->crtc);\n\t\treturn;\n',
                       '\t\tdev_info(dcp->dev, "swap of a display that went retired\\n");\n'),
@@ -104,7 +113,7 @@ MUTATIONS = {
 
 def function(text, name):
     match = re.search(r'^(?:VISIBLE_IF_KUNIT\s+)?(?:static\s+)?(?:inline\s+)?'
-                      r'(?:bool|int|void|enum\s+iomfb_retire_result)\s*\n?' + re.escape(name) +
+                      r'(?:bool|int|u32|void|enum\s+iomfb_retire_result)\s*\n?' + re.escape(name) +
                       r'\([^;{]*?\)\n\{', text, re.M | re.S)
     assert match, name
     pos = text.index('{', match.start()) + 1
@@ -145,6 +154,7 @@ static unsigned long msecs_to_jiffies(unsigned int ms) { return ms; }
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define xchg(p, v) ({ __typeof__(*(p)) __o = *(p); *(p) = (v); __o; })
 #define IOMFB_DROPPED_MAX 4
+#define DCP_TYPEC_FW_UNPLUGS(state) ((state) >> 1)
 
 /* Locks, with what another thread holding or waiting for one does. */
 struct mutex { int held; void (*before)(void); void (*after)(void); };
@@ -222,6 +232,7 @@ struct apple_dcp {
 	struct apple_crtc *crtc;
 	struct { bool valid; } mode_state;
 	u64 typec_unplugs, crtc_unplugs;
+	u32 typec_fw_state, crtc_fw_unplugs;
 	bool typec_cable_connected, typec_crtc_off, vrr_enabled, vrr_failed, external_native;
 	bool crashed, ext_relinking, usb4_output, t6041_ext_idle;
 	unsigned int swap_watchdog_retrains;
@@ -446,6 +457,17 @@ static void lost_display(void)
 	assert(advanced == 1 && !hotplugs && !invalidates);
 	puts("ok lost display: kept by the power-off after the unplug");
 
+	/* A firmware-only unplug with cable HPD high keeps the watchdog across power-off. */
+	d = pipe(DRM_MODE_CONNECTOR_USB);
+	accept();
+	d->typec_fw_state = 1U << 1;
+	dcp_poweroff(&pdev);
+	assert(d->swap_watchdog_wq.pending);
+	expire();
+	assert(failed == 1 && advanced == 1 && vblanks == 1);
+	assert(!d->present_state_h17p.pending);
+	puts("ok lost display: firmware-only unplug keeps watchdog across power-off");
+
 	/* The firmware completes it after a replug: the watchdog stops. */
 	d = pipe(DRM_MODE_CONNECTOR_USB);
 	accept();
@@ -600,12 +622,37 @@ static void started_before_detach(void)
 	puts("ok a detach between the retirement and the retrain: the replacement left alone");
 }
 
+static void crashed_no_watchdog(void)
+{
+	struct apple_dcp *d;
+
+	/* Crashed processor with an accepted present: never keeps or re-arms the watchdog. */
+	d = pipe(DRM_MODE_CONNECTOR_USB);
+	accept();
+	d->crashed = true;
+	assert(!iomfb_present_lost(d, false));
+	assert(!d->swap_watchdog_wq.pending && !infos);
+	assert(!iomfb_present_lost(d, true));
+	assert(!d->swap_watchdog_wq.pending && !infos);
+	dcp_swap_watchdog_arm(d);
+	assert(!d->swap_watchdog_wq.pending);
+
+	/* Stopped queue with an accepted present: same. */
+	d = pipe(DRM_MODE_CONNECTOR_USB);
+	accept();
+	d->iomfb.stopped = true;
+	assert(!iomfb_present_lost(d, false));
+	assert(!d->swap_watchdog_wq.pending && !infos);
+	puts("ok crashed/stopped processor: present lost cancels watchdog without spamming");
+}
+
 int main(void)
 {
 	lost_display();
 	started_before_detach();
 	acceptance_during_poweroff();
 	live_outputs();
+	crashed_no_watchdog();
 	puts("PASS a dock display's present in flight across its unplug, power-off and replug");
 	return 0;
 }
