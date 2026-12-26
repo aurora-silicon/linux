@@ -58,19 +58,28 @@ impl WaitHint {
     /// Records a successful submission at `now_ns` and returns the hint
     /// (`util_min`, validity in ms) to give the submitting client, if armed.
     fn note_submit(&self, now_ns: u64, smallest_capacity: u32) -> Option<(u32, u32)> {
-        let prev = self.last_ns.swap(now_ns, Ordering::Relaxed);
-        // Two threads of one client may swap in their times out of order: count that as back to
-        // back rather than as a gap.
-        if prev != 0 && now_ns.saturating_sub(prev) <= GAP_NS {
-            let streak = self
-                .streak
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1);
+        let prev = self.last_ns.fetch_max(now_ns, Ordering::Relaxed);
+        // Two threads of one client may observe timestamps slightly out of order: keep `last_ns`
+        // monotonic and count submissions within `GAP_NS` of `prev` (in either direction) as back
+        // to back without letting a stale delayed thread regress `last_ns`, break a newer burst,
+        // or shrink `until_ns`.
+        if prev != 0 && prev.abs_diff(now_ns) <= GAP_NS {
+            let streak = if self.streak.load(Ordering::Relaxed) >= STREAK_ON {
+                STREAK_ON
+            } else {
+                self.streak
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+                        Some(s.saturating_add(1).min(STREAK_ON))
+                    })
+                    .unwrap_or(STREAK_ON)
+                    .saturating_add(1)
+                    .min(STREAK_ON)
+            };
             if streak >= STREAK_ON {
                 self.until_ns
-                    .store(now_ns.saturating_add(LINGER_NS), Ordering::Relaxed);
+                    .fetch_max(now_ns.saturating_add(LINGER_NS), Ordering::Relaxed);
             }
-        } else {
+        } else if now_ns >= prev {
             self.streak.store(1, Ordering::Relaxed);
         }
         let until = self.until_ns.load(Ordering::Relaxed);
@@ -191,5 +200,126 @@ mod tests {
         assert!(h
             .note_submit(t + u64::from(STREAK_ON - 1) * MS, M1_SMALLEST)
             .is_some());
+    }
+
+    #[test]
+    fn streak_saturates_without_wrapping_u32_max() {
+        let h = WaitHint::new();
+        h.last_ns.store(10 * MS, Ordering::Relaxed);
+        h.streak.store(u32::MAX, Ordering::Relaxed);
+        for i in 1..=16u64 {
+            assert_eq!(
+                h.note_submit(10 * MS + i * MS, M1_SMALLEST),
+                Some((M1_SMALLEST, HINT_MS))
+            );
+            assert!(h.streak.load(Ordering::Relaxed) >= STREAK_ON);
+        }
+    }
+
+    #[test]
+    fn stale_out_of_order_submit_preserves_last_ns_burst_and_until_ns() {
+        let h = WaitHint::new();
+        // Build an active burst up to 20 ms -> arms until 28 ms.
+        assert!(run(&h, 13 * MS, MS, STREAK_ON, M1_SMALLEST).is_some());
+        let armed_last = h.last_ns.load(Ordering::Relaxed);
+        let armed_until = h.until_ns.load(Ordering::Relaxed);
+        assert_eq!(armed_last, 20 * MS);
+        assert_eq!(armed_until, 20 * MS + LINGER_NS);
+
+        // A stale delayed thread (> GAP_NS old) must not move last_ns or until_ns backwards
+        // or break the active burst for the next submission 1 ms later.
+        let _ = h.note_submit(10 * MS, M1_SMALLEST);
+        assert_eq!(h.last_ns.load(Ordering::Relaxed), armed_last);
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), armed_until);
+        assert_eq!(
+            h.note_submit(21 * MS, M1_SMALLEST),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), 21 * MS + LINGER_NS);
+
+        // A slightly older concurrent submit within GAP_NS must not shrink until_ns either.
+        assert_eq!(
+            h.note_submit(21 * MS - 500_000, M1_SMALLEST),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), 21 * MS + LINGER_NS);
+
+        // A stale delayed submit on a 60 Hz paced client must not spuriously arm the hint.
+        let paced = WaitHint::new();
+        assert_eq!(paced.note_submit(100 * MS, M1_SMALLEST), None);
+        assert_eq!(paced.note_submit(116 * MS, M1_SMALLEST), None);
+        for k in 0..STREAK_ON {
+            assert_eq!(
+                paced.note_submit(100 * MS + u64::from(k) * 100_000, M1_SMALLEST),
+                None
+            );
+        }
+        assert_eq!(paced.last_ns.load(Ordering::Relaxed), 116 * MS);
+        assert_eq!(paced.until_ns.load(Ordering::Relaxed), 0);
+    }
+}
+
+// Placed strictly after `#[cfg(test)] mod tests` so host test harness
+// `tools/asahi/g18-wait-hint-tests.py` (`split('#[cfg(test)]')[0]`) strips
+// both test modules cleanly.
+#[cfg(all(not(test), CONFIG_KUNIT = "y"))]
+#[kernel::macros::kunit_tests(asahi_wait_hint)]
+mod kunit_tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+    const M1_SMALLEST: u32 = 456;
+
+    fn run(h: &WaitHint, start: u64, period_ns: u64, n: u32, cap: u32) -> Option<(u32, u32)> {
+        let mut last = None;
+        for i in 0..n {
+            last = h.note_submit(start + u64::from(i) * period_ns, cap);
+        }
+        last
+    }
+
+    #[test]
+    fn streak_saturates_without_wrapping_u32_max() {
+        let h = WaitHint::new();
+        h.last_ns.store(10 * MS, Ordering::Relaxed);
+        h.streak.store(u32::MAX, Ordering::Relaxed);
+        for i in 1..=16u64 {
+            assert_eq!(
+                h.note_submit(10 * MS + i * MS, M1_SMALLEST),
+                Some((M1_SMALLEST, HINT_MS))
+            );
+            assert!(h.streak.load(Ordering::Relaxed) >= STREAK_ON);
+        }
+    }
+
+    #[test]
+    fn monotonic_last_ns_and_until_ns_handle_close_and_stale_out_of_order_submits() {
+        // Close out-of-order submit (500 us) still counts as back-to-back.
+        let h = WaitHint::new();
+        assert_eq!(run(&h, 10 * MS, MS, STREAK_ON - 1, M1_SMALLEST), None);
+        let last = 10 * MS + u64::from(STREAK_ON - 2) * MS;
+        assert_eq!(
+            h.note_submit(last - 500_000, M1_SMALLEST),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.last_ns.load(Ordering::Relaxed), last);
+
+        // Stale delayed submit (> GAP_NS old) never regresses last_ns/until_ns or breaks burst.
+        let armed_until = h.until_ns.load(Ordering::Relaxed);
+        let _ = h.note_submit(1 * MS, M1_SMALLEST);
+        assert_eq!(h.last_ns.load(Ordering::Relaxed), last);
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), armed_until);
+        assert_eq!(
+            h.note_submit(last + MS, M1_SMALLEST),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), last + MS + LINGER_NS);
+
+        // Close out-of-order submit does not shrink until_ns backwards.
+        assert_eq!(
+            h.note_submit(last + MS - 500_000, M1_SMALLEST),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), last + MS + LINGER_NS);
     }
 }
