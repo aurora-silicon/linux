@@ -6112,6 +6112,112 @@ static void tb_test_xdomain_resume_removed(struct kunit *test)
 	destroy_workqueue(tb->wq);
 }
 
+struct tb_test_switch_alloc_ctx {
+	struct tb_regs_switch_header config;
+	u8 upstream_port;
+};
+
+static struct tb_cfg_result tb_test_switch_alloc_sync(struct tb_ctl *ctl,
+						      struct tb_cfg_request *req,
+						      int timeout_msec)
+{
+	struct tb_test_switch_alloc_ctx *ctx = kunit_get_current_test()->priv;
+	const struct cfg_read_pkg *hdr = req->request;
+	struct cfg_write_pkg *reply = req->response;
+	struct tb_cfg_result res = {};
+
+	memset(reply, 0, req->response_size);
+	reply->header = hdr->header;
+	reply->addr = hdr->addr;
+	reply->addr.port = ctx->upstream_port;
+
+	if (hdr->addr.space == TB_CFG_SWITCH && hdr->addr.offset == 0 &&
+	    hdr->addr.length * 4 <= sizeof(ctx->config))
+		memcpy(reply->data, &ctx->config, hdr->addr.length * 4);
+
+	return res;
+}
+
+/*
+ * tb_switch_alloc() must reject upstream port numbers beyond max_port_number,
+ * and port 0 for non-root routers, before allocating or indexing sw->ports.
+ */
+static void tb_test_switch_alloc_upstream_port_bounds(struct kunit *test)
+{
+	struct tb_test_switch_alloc_ctx *ctx;
+	struct tb_switch *host, *sw;
+	struct tb_ctl *ctl;
+	struct tb_nhi *nhi;
+	struct device *dev;
+	struct tb *tb;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = kunit_device_register(test, "tb-test-sw-alloc");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	ctl = kunit_kzalloc(test, tb_test_ctl_size(), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctl);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	host = alloc_host(test);
+	KUNIT_ASSERT_NOT_NULL(test, host);
+
+	nhi->dev = dev;
+	tb->nhi = nhi;
+	tb->ctl = ctl;
+	host->tb = tb;
+	host->dev.type = &tb_switch_type;
+
+	ctx->config.vendor_id = 0x8086;
+	ctx->config.device_id = PCI_DEVICE_ID_INTEL_TITAN_RIDGE_2C_BRIDGE;
+	ctx->config.max_port_number = 4;
+
+	test->priv = ctx;
+	kunit_activate_static_stub(test, tb_cfg_request_sync,
+				   tb_test_switch_alloc_sync);
+
+	/* Device router with upstream_port > max_port_number is rejected. */
+	ctx->upstream_port = 5;
+	sw = tb_switch_alloc(tb, &host->dev, 0x1);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(sw));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(sw), -EINVAL);
+
+	ctx->upstream_port = 63;
+	sw = tb_switch_alloc(tb, &host->dev, 0x1);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(sw));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(sw), -EINVAL);
+
+	/* Device router with upstream_port == 0 is rejected. */
+	ctx->upstream_port = 0;
+	sw = tb_switch_alloc(tb, &host->dev, 0x1);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(sw));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(sw), -EINVAL);
+
+	/* Root router with upstream_port > max_port_number is rejected. */
+	ctx->upstream_port = 5;
+	sw = tb_switch_alloc(tb, dev, 0);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(sw));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(sw), -EINVAL);
+
+	/* Root router with upstream_port == 0 succeeds. */
+	ctx->upstream_port = 0;
+	sw = tb_switch_alloc(tb, dev, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(sw));
+	KUNIT_EXPECT_PTR_EQ(test, tb_upstream_port(sw), &sw->ports[0]);
+	tb_switch_put(sw);
+
+	/* Device router with valid upstream_port in 1..max_port_number succeeds. */
+	ctx->upstream_port = 1;
+	sw = tb_switch_alloc(tb, &host->dev, 0x1);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(sw));
+	KUNIT_EXPECT_PTR_EQ(test, tb_upstream_port(sw), &sw->ports[1]);
+	tb_switch_put(sw);
+
+	kunit_device_unregister(test, dev);
+}
+
 static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_apple_right_dpin_wiring),
 	KUNIT_CASE(tb_test_dp_reduce_bandwidth_shared),
@@ -6211,6 +6317,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_path_discover_hop_disabled),
 	KUNIT_CASE(tb_test_cfg_match),
 	KUNIT_CASE(tb_test_cfg_seq_roll),
+	KUNIT_CASE(tb_test_switch_alloc_upstream_port_bounds),
 	{ }
 };
 

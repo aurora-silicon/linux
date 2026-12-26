@@ -2570,6 +2570,14 @@ struct tb_switch *tb_switch_alloc(struct tb *tb, struct device *parent,
 	if (ret)
 		goto err_free_sw_ports;
 
+	if (upstream_port > sw->config.max_port_number ||
+	    (route && !upstream_port)) {
+		tb_warn(tb, "%llx: invalid upstream port %d (max %u)\n",
+			route, upstream_port, sw->config.max_port_number);
+		ret = -EINVAL;
+		goto err_free_sw_ports;
+	}
+
 	if (route)
 		atomic64_inc(&tb->remote_activity);
 
