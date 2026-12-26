@@ -273,9 +273,13 @@ pub(crate) const fn tier3_recheck_next_epilogue(
 }
 /// Recovery handshake timeout (milliseconds), matching `drm/asahi/g14_v27_2.rs` (`HANDSHAKE_MS`).
 const TIER3_RECOVERY_HANDSHAKE_MS: i64 = 1000;
-/// Bounded wait (milliseconds) for stopped commands to leave DM queues after phase 3 -> 0.
+/// How long (milliseconds) a stopped command may take to leave its DM queue once other work has
+/// made way for it.
 const TIER3_RECOVERY_DRAIN_MS: i64 = 500;
-/// Maximum consecutive recovery rounds answered while stopped commands drain.
+/// How long (milliseconds) recovery waits for a queue to move that nothing was blamed on: the
+/// longest compute timeout a client can ask for.
+const TIER3_RECOVERY_IDLE_MS: i64 = crate::queue::COMPUTE_WAIT_MAX_MS as i64;
+/// Maximum recovery rounds answered in a row without a DM queue moving.
 const TIER3_MAX_RECOVERY_ROUNDS: u32 = 4;
 /// Power-of-two in-flight tracking ring sizes (> POOL_SLOTS and > RENDER_PASS_SLOTS).
 const COMP_FLIGHT_RING: usize = 64;
@@ -367,6 +371,167 @@ pub(crate) const fn tier3_recheck_due(
         Some(since) => healthy && outstanding && now_ns.saturating_sub(since) < timeout_ns,
         None => false,
     }
+}
+
+/// Admission decision for Tier 3 submissions and doorbells under `(healthy, recovering)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Tier3SubmitGate {
+    Allow,
+    Retry,
+    Unhealthy,
+}
+
+pub(crate) const fn tier3_submit_gate(healthy: bool, recovering: bool) -> Tier3SubmitGate {
+    if !healthy {
+        Tier3SubmitGate::Unhealthy
+    } else if recovering {
+        Tier3SubmitGate::Retry
+    } else {
+        Tier3SubmitGate::Allow
+    }
+}
+
+/// Outcome of the post-recovery DM queue drain wait.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Tier3RecoveryDrainOutcome {
+    Drained,
+    Reopened,
+    /// The firmware crashed or the driver is stopping: nothing will drain.
+    Stopped,
+    TimedOutUnhealthy,
+}
+
+/// Every DM queue: compute, then 3D, then TA.
+pub(crate) const TIER3_DM_QUEUES: usize = COMP_QUEUES + FS_QUEUES + 1;
+pub(crate) const TIER3_DM_FS: usize = COMP_QUEUES;
+pub(crate) const TIER3_DM_TA: usize = COMP_QUEUES + FS_QUEUES;
+
+/// The DM queue whose commands complete on `event_slot`.
+pub(crate) fn tier3_dm_queue_for_slot(event_slot: u32) -> Option<usize> {
+    if event_slot == TA_EVENT_SLOT {
+        return Some(TIER3_DM_TA);
+    }
+    COMP_EVENT_SLOTS
+        .iter()
+        .position(|&slot| slot == event_slot)
+        .or_else(|| tier3_fs_queue_for_slot(event_slot).map(|qi| TIER3_DM_FS + qi))
+}
+
+/// What one look at the DM queues found during the drain wait.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Tier3DrainSample {
+    pub(crate) cursors: [u32; TIER3_DM_QUEUES],
+    pub(crate) drained: bool,
+    pub(crate) reopened: bool,
+    pub(crate) live: bool,
+}
+
+/// Decides how long one recovery goes on. Times are milliseconds since it began.
+///
+/// A queue is stuck when the firmware stopped its command and that command does not leave. It may
+/// first have to wait for running compute to make way, which the firmware enforces after
+/// `kill_ms`. Any other command may be long legal work: nothing contends with it while submissions
+/// are held, so the firmware has no reason to kill it, and no cursor moves until it ends.
+///
+/// If such a command never ends, the firmware's progress checks should report it and a further
+/// round then blames its queue. Should they not, recovery gives up once no queue has moved for
+/// `TIER3_RECOVERY_IDLE_MS`. That clock runs across rounds. There is no limit on the whole
+/// recovery: each restart of the clock uses up a command in flight, and none are added.
+#[derive(Clone, Debug)]
+pub(crate) struct Tier3DrainWatch {
+    blamed_ms: i64,
+    cursors: [u32; TIER3_DM_QUEUES],
+    moved_at_ms: i64,
+    /// The cursor of a queue with a stopped command, and since when it could have moved.
+    blamed: [Option<(u32, i64)>; TIER3_DM_QUEUES],
+    rounds: u32,
+    round_cursors: [u32; TIER3_DM_QUEUES],
+}
+
+impl Tier3DrainWatch {
+    pub(crate) fn new(kill_ms: u32, cursors: [u32; TIER3_DM_QUEUES]) -> Self {
+        Self {
+            blamed_ms: i64::from(kill_ms) + TIER3_RECOVERY_DRAIN_MS,
+            cursors,
+            moved_at_ms: 0,
+            blamed: [None; TIER3_DM_QUEUES],
+            rounds: 0,
+            round_cursors: cursors,
+        }
+    }
+
+    /// The firmware stopped the command at `cursor` of queue `dm`.
+    pub(crate) fn blame(&mut self, now_ms: i64, dm: usize, cursor: u32) {
+        self.blamed[dm] = Some((cursor, now_ms));
+    }
+
+    /// Whether to answer another round. Refuses firmware that reopens without any progress.
+    pub(crate) fn begin_round(&mut self, cursors: [u32; TIER3_DM_QUEUES]) -> bool {
+        if cursors != self.round_cursors {
+            self.round_cursors = cursors;
+            self.rounds = 0;
+        }
+        self.rounds += 1;
+        self.rounds <= TIER3_MAX_RECOVERY_ROUNDS
+    }
+
+    /// The firmware runs the queues again: stopped commands can leave from now on.
+    pub(crate) fn begin_drain(&mut self, now_ms: i64) {
+        for (_, since_ms) in self.blamed.iter_mut().flatten() {
+            *since_ms = now_ms;
+        }
+    }
+
+    /// `None` means keep waiting.
+    pub(crate) fn step(
+        &mut self,
+        now_ms: i64,
+        s: &Tier3DrainSample,
+    ) -> Option<Tier3RecoveryDrainOutcome> {
+        if s.cursors != self.cursors {
+            self.cursors = s.cursors;
+            self.moved_at_ms = now_ms;
+        }
+        let mut stuck = false;
+        for (blamed, &cursor) in self.blamed.iter_mut().zip(&s.cursors) {
+            if let Some((at, since_ms)) = *blamed {
+                if cursor != at {
+                    *blamed = None;
+                } else {
+                    stuck |= now_ms - since_ms >= self.blamed_ms;
+                }
+            }
+        }
+        if s.reopened {
+            Some(Tier3RecoveryDrainOutcome::Reopened)
+        } else if s.drained {
+            Some(Tier3RecoveryDrainOutcome::Drained)
+        } else if !s.live {
+            Some(Tier3RecoveryDrainOutcome::Stopped)
+        } else if stuck || now_ms - self.moved_at_ms >= TIER3_RECOVERY_IDLE_MS {
+            Some(Tier3RecoveryDrainOutcome::TimedOutUnhealthy)
+        } else {
+            None
+        }
+    }
+
+    fn blamed_mask(&self) -> u32 {
+        self.blamed
+            .iter()
+            .enumerate()
+            .filter(|(_, blamed)| blamed.is_some())
+            .fold(0, |mask, (dm, _)| mask | (1 << dm))
+    }
+}
+
+/// What one pass over the event ring found.
+struct Tier3EventPass {
+    /// A `Fault` or `Timeout` record: the firmware is about to open recovery.
+    need_recovery: bool,
+    /// A request could not be answered because the DevCtl ring is full.
+    blocked: bool,
+    /// The cursors of the queues that a `ChannelError` stopped, from before the answer.
+    blamed: [Option<u32>; TIER3_DM_QUEUES],
 }
 
 impl Tier3CursorGate {
@@ -1849,6 +2014,7 @@ struct Tier3SubmitInner {
     comp_slot_vm: [Option<Arc<Vm>>; v27_2_abi::POOL_SLOTS],
     comp_in_flight: usize,
     comp_tx_pending_mask: u8,
+    render_db_pending: u8,
     last_comp_vm_uid: [u64; COMP_QUEUES],
     sequence: u64,
     auto_pm: v27_2_abi::AutoPmState,
@@ -1897,6 +2063,7 @@ impl Tier3SubmitInner {
                 comp_slot_vm: [const { None }; v27_2_abi::POOL_SLOTS],
                 comp_in_flight: 0,
                 comp_tx_pending_mask: 0,
+                render_db_pending: 0,
                 last_comp_vm_uid: [0; COMP_QUEUES],
                 sequence: 1,
                 auto_pm,
@@ -1981,6 +2148,7 @@ pub(crate) struct Tier3Runtime {
     has_pwr_controller: bool,
     idle_off_allowed: AtomicBool,
     pub(crate) healthy: AtomicBool,
+    recovering: AtomicBool,
     recovery_gen: AtomicU32,
     render_recovery_epoch: AtomicU64,
     #[pin]
@@ -2601,17 +2769,70 @@ impl Tier3Runtime {
         self.render_slot.take_retired_timestamps(into);
     }
 
-    fn abort_in_flight(&self, err: Error) {
-        self.retire_slots_if_ready();
-        // Invalidate pre-recovery FwSource generations before aborting slots so
-        // concurrent submitters cannot adopt a soon-to-be-aborted stamp.
-        self.recovery_gen.fetch_add(1, Ordering::AcqRel);
-        for slot in self.comp_slots.iter() {
-            slot.abort_all(err);
+    pub(crate) fn is_recovering(&self) -> bool {
+        self.recovering.load(Ordering::Acquire)
+    }
+
+    fn flush_pending_comp_tx_locked(&self, s: &mut Tier3SubmitInner) -> Result<bool> {
+        let mut sent = false;
+        for qi in 0..COMP_QUEUES {
+            let bit = 1u8 << qi;
+            if (s.comp_tx_pending_mask & bit) != 0 {
+                let first = !s.compute_queues[qi].announced;
+                self.publish_tx_submission(
+                    V27_2_CHAN_COMPUTE_PRIO2,
+                    2,
+                    s.compute_queues[qi].queue.gpu_va,
+                    s.compute_queues[qi].head as u16,
+                    s.compute_queues[qi].event_slot as u8,
+                    first,
+                )?;
+                s.compute_queues[qi].announced = true;
+                s.comp_tx_pending_mask &= !bit;
+                sent = true;
+            }
         }
-        self.render_slot.abort_all(err);
+        Ok(sent)
+    }
+
+    fn kick_undrained_queues_for_recovery(&self) {
+        let (kick_comp, kick_fs, kick_ta) = {
+            let mut s = self.submit.lock();
+            let _ = self.flush_pending_comp_tx_locked(&mut s);
+            s.render_db_pending = 0;
+            let comp = (0..COMP_QUEUES).any(|qi| {
+                s.compute_queues[qi].announced
+                    && s.compute_queues[qi].retired_cursor() != s.compute_queues[qi].head
+            });
+            let fs = s
+                .fs_queues
+                .iter()
+                .any(|q| q.announced && q.retired_cursor() != q.head);
+            let ta = s.ta_queue.announced && s.ta_queue.retired_cursor() != s.ta_queue.head;
+            (comp, fs, ta)
+        };
+        if kick_comp {
+            let _ = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2);
+        }
+        if kick_fs {
+            let _ = self.send_doorbell(FS_DOORBELL);
+        }
+        if kick_ta {
+            let _ = self.send_doorbell(TA_DOORBELL);
+        }
+    }
+
+    fn abort_in_flight(&self, err: Error) {
         {
             let mut s = self.submit.lock();
+            self.retire_slots_if_ready();
+            // Invalidate pre-recovery FwSource generations before aborting slots so
+            // concurrent submitters cannot adopt a soon-to-be-aborted stamp.
+            self.recovery_gen.fetch_add(1, Ordering::AcqRel);
+            for slot in self.comp_slots.iter() {
+                slot.abort_all(err);
+            }
+            self.render_slot.abort_all(err);
             let mut busy = s.comp_pool.state.busy_mask();
             while busy != 0 {
                 let slot = busy.trailing_zeros() as usize;
@@ -2622,6 +2843,7 @@ impl Tier3Runtime {
             }
             s.comp_in_flight = 0;
             s.comp_tx_pending_mask = 0;
+            s.render_db_pending = 0;
             s.comp_records_late_since = None;
             s.render.records_late_since = None;
             s.render.handover.clear();
@@ -2671,44 +2893,35 @@ impl Tier3Runtime {
             drop(gate);
             self.render_recovery_epoch.fetch_add(1, Ordering::AcqRel);
             self.recovery_gen.fetch_add(1, Ordering::AcqRel);
+            self.recovering.store(false, Ordering::Release);
         }
         self.drain_retired_ts();
     }
 
     /// Ring any coalesced Tier 3 doorbells (always FS before TA when both are set).
     pub(crate) fn ring_doorbells(&self, mask: u8) -> Result {
-        if (mask & TIER3_DB_COMPUTE) != 0 {
-            let need_db = {
-                let mut s = self.submit.lock();
-                let mut sent = false;
-                for qi in 0..COMP_QUEUES {
-                    let bit = 1u8 << qi;
-                    if (s.comp_tx_pending_mask & bit) != 0 {
-                        let first = !s.compute_queues[qi].announced;
-                        self.publish_tx_submission(
-                            V27_2_CHAN_COMPUTE_PRIO2,
-                            2,
-                            s.compute_queues[qi].queue.gpu_va,
-                            s.compute_queues[qi].head as u16,
-                            s.compute_queues[qi].event_slot as u8,
-                            first,
-                        )?;
-                        s.compute_queues[qi].announced = true;
-                        s.comp_tx_pending_mask &= !bit;
-                        sent = true;
-                    }
-                }
-                sent
-            };
-            if need_db {
-                self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2)?;
-            }
+        if mask == 0 {
+            return Ok(());
         }
-        if (mask & TIER3_DB_FS) != 0 {
+        let mut s = self.submit.lock();
+        match tier3_submit_gate(
+            self.healthy.load(Ordering::Acquire),
+            self.recovering.load(Ordering::Acquire),
+        ) {
+            Tier3SubmitGate::Unhealthy => return Err(ENODEV),
+            Tier3SubmitGate::Retry => return Ok(()),
+            Tier3SubmitGate::Allow => {}
+        }
+        if (mask & TIER3_DB_COMPUTE) != 0 && self.flush_pending_comp_tx_locked(&mut s)? {
+            self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2)?;
+        }
+        if (mask & TIER3_DB_FS) != 0 && (s.render_db_pending & TIER3_DB_FS) != 0 {
             self.send_doorbell(FS_DOORBELL)?;
+            s.render_db_pending &= !TIER3_DB_FS;
         }
-        if (mask & TIER3_DB_TA) != 0 {
+        if (mask & TIER3_DB_TA) != 0 && (s.render_db_pending & TIER3_DB_TA) != 0 {
             self.send_doorbell(TA_DOORBELL)?;
+            s.render_db_pending &= !TIER3_DB_TA;
         }
         Ok(())
     }
@@ -3227,6 +3440,7 @@ impl Tier3Runtime {
                 has_pwr_controller,
                 idle_off_allowed: AtomicBool::new(false),
                 healthy: AtomicBool::new(true),
+                recovering: AtomicBool::new(false),
                 recovery_gen: AtomicU32::new(0),
                 render_recovery_epoch: AtomicU64::new(0),
                 submit <- new_mutex!(submit_inner),
@@ -3513,8 +3727,13 @@ impl Tier3Runtime {
         pending_db: &mut u8,
         hw_waits: &Tier3HwWaits,
     ) -> Result<Tier3Submit> {
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err(ENODEV);
+        match tier3_submit_gate(
+            self.healthy.load(Ordering::Acquire),
+            self.recovering.load(Ordering::Acquire),
+        ) {
+            Tier3SubmitGate::Unhealthy => return Err(ENODEV),
+            Tier3SubmitGate::Retry => return Ok(Tier3Submit::Retry),
+            Tier3SubmitGate::Allow => {}
         }
         let mut prep = self.comp_slots[qi].prepare_with_flags(true, GFP_KERNEL)?;
         self.drain_retired_ts();
@@ -3527,6 +3746,14 @@ impl Tier3Runtime {
             self.comp_preempt_bytes * COMP_QUEUES,
         )?;
         let mut s = self.submit.lock();
+        match tier3_submit_gate(
+            self.healthy.load(Ordering::Acquire),
+            self.recovering.load(Ordering::Acquire),
+        ) {
+            Tier3SubmitGate::Unhealthy => return Err(ENODEV),
+            Tier3SubmitGate::Retry => return Ok(Tier3Submit::Retry),
+            Tier3SubmitGate::Allow => {}
+        }
         self.reap_retired_locked(&mut s);
 
         let cur_gen = self.source_gen();
@@ -4189,8 +4416,13 @@ impl Tier3Runtime {
         ta_waits: &Tier3HwWaits,
         fs_waits: &Tier3HwWaits,
     ) -> Result<Tier3Submit> {
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err(ENODEV);
+        match tier3_submit_gate(
+            self.healthy.load(Ordering::Acquire),
+            self.recovering.load(Ordering::Acquire),
+        ) {
+            Tier3SubmitGate::Unhealthy => return Err(ENODEV),
+            Tier3SubmitGate::Retry => return Ok(Tier3Submit::Retry),
+            Tier3SubmitGate::Allow => {}
         }
         let vm_asid = vm.asid();
         let vm_uid = vm.uid();
@@ -4263,6 +4495,14 @@ impl Tier3Runtime {
         self.drain_retired_ts();
 
         let mut s = self.submit.lock();
+        match tier3_submit_gate(
+            self.healthy.load(Ordering::Acquire),
+            self.recovering.load(Ordering::Acquire),
+        ) {
+            Tier3SubmitGate::Unhealthy => return Err(ENODEV),
+            Tier3SubmitGate::Retry => return Ok(Tier3Submit::Retry),
+            Tier3SubmitGate::Allow => {}
+        }
         // Abort advances the epoch under this lock. Reprepare outside it
         // if the scratch we acquired belongs to the previous generation.
         if scratch_epoch != self.render_recovery_epoch.load(Ordering::Relaxed) {
@@ -4789,24 +5029,18 @@ impl Tier3Runtime {
         s.render.active_scenes += 1;
         s.render.last_fs = Some((bidx, q_stamp_wire, this_covers_prior));
         s.render.next_buf = (bidx + 1) % mapped;
+        s.render_db_pending |= TIER3_DB_FS | TIER3_DB_TA;
         *pending_db |= TIER3_DB_FS | TIER3_DB_TA;
         Ok(Tier3Submit::Submitted(fence))
     }
 
-    /// Service incoming RX event records (Stamp, TVB Grow, Fault, Timeout), reap retired
-    /// flights, and drain telemetry rings so firmware rings never fill.
-    ///
-    /// Coordinates event-ring consumption with `drain_event_notifications_hardirq()` via
-    /// `event_ring_lock` (always dropped before sleeping calls) and routes every slot
-    /// retirement through `retire(comp_stamp, render_stamp)` so `Firmware` updates feed,
-    /// `active_slots`, PMP busy state, and `progress_notify()`.
-    pub(crate) fn service_events(
-        &self,
-        mut retire: impl FnMut([u64; COMP_QUEUES], u64) -> u32,
-    ) -> bool {
-        let _ev_guard = self.event_lock.lock();
+    /// Consume event-ring records up to and including the first `Fault` or `Timeout`, answering
+    /// `Grow` and `ChannelError` requests. Never answers recovery itself, so the recovery drain
+    /// can call it. The caller holds `event_lock`.
+    fn answer_events(&self) -> Tier3EventPass {
         let st = &self.channels[2 * V27_2_CHAN_EVENT];
         let ring = &self.channels[2 * V27_2_CHAN_EVENT + 1];
+        let mut blamed = [None; TIER3_DM_QUEUES];
         let mut processed = 0u32;
         let mut need_recovery = false;
         let mut blocked = false;
@@ -4975,6 +5209,12 @@ impl Tier3Runtime {
                         }
                         self.recovery_gen.fetch_add(1, Ordering::AcqRel);
                         if queue_va != 0 {
+                            let dm = match pipe_type {
+                                0 => Some(TIER3_DM_TA),
+                                1 => fs_qi_opt.map(|qi| TIER3_DM_FS + qi),
+                                _ => comp_qi_opt,
+                            };
+                            let cursors = self.retired_cursors();
                             let reply = v27_2_abi::encode_recover_channel(
                                 pipe_type,
                                 queue_va,
@@ -4983,6 +5223,9 @@ impl Tier3Runtime {
                             if self.send_devctl_record(&reply) == Err(EBUSY) {
                                 blocked = true;
                                 break;
+                            }
+                            if let Some(dm) = dm {
+                                blamed[dm] = Some(cursors[dm]);
                             }
                         }
                         let _ring_guard = self.event_ring_lock.lock();
@@ -5041,11 +5284,40 @@ impl Tier3Runtime {
             }
             processed += 1;
         }
+        Tier3EventPass {
+            need_recovery,
+            blocked,
+            blamed,
+        }
+    }
+
+    /// Service incoming RX event records (Stamp, TVB Grow, Fault, Timeout), reap retired
+    /// flights, and drain telemetry rings so firmware rings never fill.
+    ///
+    /// Coordinates event-ring consumption with `drain_event_notifications_hardirq()` via
+    /// `event_ring_lock` (always dropped before sleeping calls) and routes every slot
+    /// retirement through `retire(comp_stamp, render_stamp)` so `Firmware` updates feed,
+    /// `active_slots`, PMP busy state, and `progress_notify()`. A recovery drain gives up once
+    /// `live()` is false.
+    pub(crate) fn service_events(
+        &self,
+        mut retire: impl FnMut([u64; COMP_QUEUES], u64) -> u32,
+        live: impl Fn() -> bool,
+    ) -> bool {
+        let _ev_guard = self.event_lock.lock();
+        let st = &self.channels[2 * V27_2_CHAN_EVENT];
+        let Tier3EventPass {
+            need_recovery,
+            mut blocked,
+            blamed,
+        } = self.answer_events();
         /* Always consume event ring records and drain telemetry BEFORE answering recovery,
          * matching drm/asahi's consume_event() + drain() ordering. */
         self.drain_telemetry_rings();
         if need_recovery || self.recovery_phase_open() {
-            self.answer_recovery_if_open(need_recovery);
+            self.answer_recovery_if_open(need_recovery, blamed, live);
+            // The drain retried a blocked request. Look again at whatever is left.
+            blocked = false;
         }
 
         // Sampling a cursor can consume the last flight. Always deliver the stamps
@@ -5132,9 +5404,58 @@ impl Tier3Runtime {
             && self.fs.pos_cpu.iter().all(|&p| drained(p))
     }
 
-    fn answer_recovery_if_open(&self, wait_for_phase1: bool) {
-        let mut rounds = 0u32;
+    /// Every DM queue's retired cursor.
+    fn retired_cursors(&self) -> [u32; TIER3_DM_QUEUES] {
+        shim::dsb_ld();
+        core::array::from_fn(|dm| {
+            let pos_cpu = match dm {
+                TIER3_DM_TA => self.ta_pos_cpu,
+                _ if dm >= TIER3_DM_FS => self.fs.pos_cpu[dm - TIER3_DM_FS],
+                _ => self.comp_pos_cpu[dm],
+            };
+            rd32_vol(pos_cpu as *mut u8, 0x00)
+        })
+    }
+
+    /// The DM queue whose command a recovery snapshot entry blames for the stop. The snapshot
+    /// lists all running work, so most entries name bystanders.
+    fn blamed_dm_queue(&self, flags: u32, target: u32) -> Option<usize> {
+        let detail = v27_2_abi::snapshot_detail(flags);
+        if !detail.attributed {
+            return None;
+        }
+        let dm = tier3_dm_queue_for_slot(detail.stamp_slot)?;
+        let fw_stamp_cpu = match dm {
+            TIER3_DM_TA => self.ta_fw_stamp_cpu,
+            _ if dm >= TIER3_DM_FS => self.fs.fw_stamp_cpu[dm - TIER3_DM_FS],
+            _ => self.comp_user_stamp_cpu[dm],
+        };
+        // A command that completed after all does not hold its queue.
+        let done = rd32_vol(fw_stamp_cpu as *mut u8, 0);
+        (!Tier3CursorGate::covers(Self::decode_tier3_stamp(done), u64::from(target >> 8)))
+            .then_some(dm)
+    }
+
+    /// `blamed` holds the queues whose `ChannelError` was answered just before.
+    fn answer_recovery_if_open(
+        &self,
+        mut wait_for_phase1: bool,
+        blamed: [Option<u32>; TIER3_DM_QUEUES],
+        live: impl Fn() -> bool,
+    ) {
+        let began = Instant::<Monotonic>::now();
+        let mut watch = Tier3DrainWatch::new(self.soc.compute_kill_ms(), self.retired_cursors());
+        let blame_all = |watch: &mut Tier3DrainWatch, blamed: [Option<u32>; TIER3_DM_QUEUES]| {
+            for (dm, cursor) in blamed.into_iter().enumerate() {
+                if let Some(cursor) = cursor {
+                    watch.blame(began.elapsed().as_millis(), dm, cursor);
+                }
+            }
+        };
+        blame_all(&mut watch, blamed);
         let mut answered_any = false;
+        let mut gated = false;
+        let mut failed = false;
         loop {
             let p1_start = Instant::<Monotonic>::now();
             let mut phase;
@@ -5145,8 +5466,7 @@ impl Tier3Runtime {
                 if phase == 1 {
                     break;
                 }
-                if !wait_for_phase1 || answered_any || p1_start.elapsed() >= Delta::from_millis(50)
-                {
+                if !wait_for_phase1 || p1_start.elapsed() >= Delta::from_millis(50) {
                     break;
                 }
                 fsleep(Delta::from_millis(1));
@@ -5154,35 +5474,52 @@ impl Tier3Runtime {
             if phase != 1 {
                 break;
             }
-            if rounds >= TIER3_MAX_RECOVERY_ROUNDS {
+            wait_for_phase1 = false;
+            if !gated {
+                // Gate concurrent submissions and deferred doorbells under `submit` before
+                // inspecting active state, zeroing TPC, or advancing phase 1 -> 2. Publish
+                // any queued compute TX entries so firmware can drain them once phase 0 runs.
+                let mut s = self.submit.lock();
+                self.recovering.store(true, Ordering::Release);
+                let _ = self.flush_pending_comp_tx_locked(&mut s);
+                s.render_db_pending = 0;
+                gated = true;
+            }
+            let cursors = self.retired_cursors();
+            if !watch.begin_round(cursors) {
                 if !self.raw_dev.is_null() {
                     // SAFETY: `raw_dev` is live.
                     let dev: &kernel::device::Device =
                         unsafe { kernel::device::Device::from_raw(self.raw_dev) };
                     dev_err!(
                         dev,
-                        "Tier 3 recovery exceeded {} consecutive rounds; marking unhealthy\n",
+                        "Tier 3 recovery exceeded {} rounds without progress; marking unhealthy\n",
                         TIER3_MAX_RECOVERY_ROUNDS,
                     );
                 }
                 self.healthy.store(false, Ordering::Release);
-                self.abort_in_flight(EIO);
-                return;
+                failed = true;
+                break;
             }
             let generation = self.read_recovery_gen();
             self.retire_slots_if_ready();
+            let mut tpc_zeroed = false;
             for i in 0..v27_2_abi::RECOVERY_SNAPSHOT_ENTRIES {
                 let off = self.layout.recovery_snapshot + 8 * i;
                 let flags = rd32_vol(self.control.cpu, off);
                 if (flags & 1) == 0 {
                     break;
                 }
-                if v27_2_abi::stopped_tiler(flags) {
+                let target = rd32_vol(self.control.cpu, off + 4);
+                if let Some(dm) = self.blamed_dm_queue(flags, target) {
+                    watch.blame(began.elapsed().as_millis(), dm, cursors[dm]);
+                }
+                if v27_2_abi::stopped_tiler(flags) && !tpc_zeroed {
                     let active_vm = self.submit.lock().render.active_render_vm.clone();
                     if let Some(vm) = active_vm {
                         let _ = vm.zero_tier3_render_tpc();
                     }
-                    break;
+                    tpc_zeroed = true;
                 }
             }
             self.drain_telemetry_rings();
@@ -5190,11 +5527,13 @@ impl Tier3Runtime {
             shim::dsb_sy();
             let start = Instant::<Monotonic>::now();
             let mut kicked = false;
+            let mut phase3_ok = false;
             loop {
                 self.drain_telemetry_rings();
                 shim::dsb_ld();
                 let cur_phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
                 if cur_phase == 3 && self.read_recovery_gen() == generation {
+                    phase3_ok = true;
                     break;
                 }
                 if !kicked && start.elapsed() >= Delta::from_millis(TIER3_RECOVERY_HANDSHAKE_MS / 2)
@@ -5216,15 +5555,17 @@ impl Tier3Runtime {
                         );
                     }
                     self.healthy.store(false, Ordering::Release);
-                    self.abort_in_flight(EIO);
-                    return;
+                    failed = true;
+                    break;
                 }
                 fsleep(Delta::from_millis(1));
+            }
+            if !phase3_ok {
+                break;
             }
             wr32_vol(self.control.cpu, self.layout.recovery_phase, 0);
             shim::dsb_sy();
             answered_any = true;
-            rounds += 1;
             if !self.raw_dev.is_null() {
                 // SAFETY: `raw_dev` is live.
                 let dev: &kernel::device::Device =
@@ -5236,24 +5577,56 @@ impl Tier3Runtime {
                     start.elapsed().as_millis(),
                 );
             }
-            let drain_start = Instant::<Monotonic>::now();
-            let mut reopened = false;
-            while !self.all_dm_queues_drained()
-                && drain_start.elapsed() < Delta::from_millis(TIER3_RECOVERY_DRAIN_MS)
-            {
+            if !self.all_dm_queues_drained() {
+                self.kick_undrained_queues_for_recovery();
+            }
+            watch.begin_drain(began.elapsed().as_millis());
+            let outcome = loop {
+                // The firmware may need an answer before a queue can drain.
+                let events = self.answer_events();
+                blame_all(&mut watch, events.blamed);
+                // A further stop opens phase 1 shortly after its record.
+                wait_for_phase1 |= events.need_recovery;
                 self.drain_telemetry_rings();
-                shim::dsb_ld();
-                if rd32_vol(self.control.cpu, self.layout.recovery_phase) == 1 {
-                    reopened = true;
-                    break;
+                let sample = Tier3DrainSample {
+                    cursors: self.retired_cursors(),
+                    drained: self.all_dm_queues_drained(),
+                    reopened: self.recovery_phase_open(),
+                    live: live(),
+                };
+                if let Some(outcome) = watch.step(began.elapsed().as_millis(), &sample) {
+                    break outcome;
                 }
                 fsleep(Delta::from_millis(1));
-            }
-            if !reopened {
-                break;
+            };
+            match outcome {
+                Tier3RecoveryDrainOutcome::Reopened => continue,
+                Tier3RecoveryDrainOutcome::Drained if wait_for_phase1 => continue,
+                Tier3RecoveryDrainOutcome::Drained => break,
+                Tier3RecoveryDrainOutcome::Stopped => {
+                    self.healthy.store(false, Ordering::Release);
+                    failed = true;
+                    break;
+                }
+                Tier3RecoveryDrainOutcome::TimedOutUnhealthy => {
+                    if !self.raw_dev.is_null() {
+                        // SAFETY: `raw_dev` is live.
+                        let dev: &kernel::device::Device =
+                            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                        dev_err!(
+                            dev,
+                            "Tier 3 recovery drain timeout ({} ms, stopped commands on queues {:#x}) with undrained DM queues; marking unhealthy\n",
+                            began.elapsed().as_millis(),
+                            watch.blamed_mask(),
+                        );
+                    }
+                    self.healthy.store(false, Ordering::Release);
+                    failed = true;
+                    break;
+                }
             }
         }
-        if answered_any {
+        if gated || answered_any || failed {
             self.abort_in_flight(EIO);
         }
     }
@@ -5318,7 +5691,9 @@ impl Tier3Runtime {
         self.reap_retired_locked(&mut submit);
         self.wait_cond(500, crashed, || self.gpu_powered_off())?;
         shim::dsb_ld();
-        if !self.healthy.load(Ordering::Acquire) || crashed.load(Ordering::Acquire) != 0
+        if !self.healthy.load(Ordering::Acquire)
+            || self.recovering.load(Ordering::Acquire)
+            || crashed.load(Ordering::Acquire) != 0
             || rd32_vol(self.control.cpu, self.layout.recovery_phase) != 0
         {
             return Err(EBUSY);

@@ -3975,7 +3975,14 @@ fw_work_cb! {
     tier3_event_work_cb => |fw| {
         let rt = fw.tier3.lock().clone();
         if let Some(rt) = rt {
-            let more = rt.service_events(|cs, rs| fw.retire_tier3_slots_values(cs, rs));
+            let more = rt.service_events(
+                |cs, rs| fw.retire_tier3_slots_values(cs, rs),
+                || fw.is_healthy(),
+            );
+            if !rt.healthy.load(Ordering::Acquire) {
+                fw.fail_stop("Tier 3 recovery failed");
+                return;
+            }
             if more {
                 queue_work(&fw.tier3_event_work);
             } else if rt.recheck_due() {
@@ -7565,6 +7572,11 @@ impl Firmware {
 
     pub(crate) fn tier3_source_gen(&self) -> Option<u64> {
         self.tier3.lock().as_ref().map(|rt| rt.source_gen())
+    }
+
+    /// Whether Tier 3 recovery holds submissions.
+    pub(crate) fn tier3_recovering(&self) -> bool {
+        self.tier3.lock().as_ref().is_some_and(|rt| rt.is_recovering())
     }
 
     /// See `Tier3Runtime::render_waits_on_cpu`.

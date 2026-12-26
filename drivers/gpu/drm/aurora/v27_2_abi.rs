@@ -387,9 +387,12 @@ pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x9bc, 40),
     (0x9c0, 5),
     (0x9c8, 750),
-    (0x9cc, 800),
+    (0x9cc, COMPUTE_KILL_TICKS),
     (0xe28, 3),
 ];
+/// The compute kill timeout (Globals +0x9cc) and the length of its tick.
+pub(crate) const COMPUTE_KILL_TICKS: u32 = 800;
+pub(crate) const COMPUTE_WATCHDOG_TICK_MS: u32 = 4;
 
 /// Size of the 27.2 Globals object.
 pub(crate) const GLOBALS_BYTES: usize = 0xe48;
