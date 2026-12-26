@@ -19240,12 +19240,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
 };
 #endif
 
-/* T6041 (M4 Pro/Max), desktop 26.6 firmware */
-static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
+/* T6041 (M4 Pro/Max), desktop 26.6 or firmware 27 */
+VISIBLE_IF_KUNIT const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
 	.iboot_handoff = "apple,t6041-handoff",
 	.num_dptx_ports = 2,
 	.ready_timeout_ms = 10000,
 	.afk_name_fallback = true,
+	/*
+	 * Active replay (state 4) requires clearing panel refresh compensation
+	 * (property 114) before display power-on when no panel calibration
+	 * tables are loaded; see dcp_v27_idle_cache_disable_prc().
+	 */
+	.v27_idle_cache = true,
 	.fw27_xrgb_alpha_only = true,
 	.expected_regs = t6041_dcp_regs,
 	.num_expected_regs = ARRAY_SIZE(t6041_dcp_regs),
@@ -20208,6 +20214,8 @@ static int dcp_t6041_display_poweron(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->s2r_dart_err, 0);
 		reinit_completion(&dcp->s2r_dart_done);
 		WRITE_ONCE(dcp->s2r_active, true);
+		if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
+			dcp_v27_upload_prc_cal_locked(dcp, true);
 		ret = iomfb_s2r_power_v27(dcp, true, true, true);
 		if (ret) {
 			dcp_s2r_dart_end(dcp);

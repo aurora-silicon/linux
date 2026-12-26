@@ -447,7 +447,7 @@ static bool dcp_ext26_admitted(struct device_node *np) { return ext26; }
 def v27_panel_handoff(root):
     source = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     profiles = ('t6030', 't8122', 't6031', 't6041')
-    match = '\n'.join(block(source, f'static const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
+    match = '\n'.join(block(source, f'const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
                       + ';' for soc in profiles)
     profile = block(source, 'static void dcp_apply_dt_profile(')
     internal = (root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()

@@ -4043,6 +4043,61 @@ static void v27_notification_callbacks_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(600, 0x2, 0x0));
 }
 
+/*
+ * T6041 (M4 Pro/Max) internal mini-LED panels on firmware 27.2 enable
+ * static-frame idle caching with PRC property-114 gating and BLM settling,
+ * enter idle replay cleanly on static single-surface frames, disarm when a
+ * secondary surface is present, and stay disabled on desktop 26.6 firmware.
+ */
+static void v27_idle_t6041_panel_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, false);
+	struct apple_dcp *dcp = &t->dcp;
+	const struct dcp_method_entry *m272;
+	const char *missing;
+	unsigned int num_missing;
+
+	KUNIT_ASSERT_EQ(test, dcp_v27_admission("27.2.0", &m272,
+						&missing, &num_missing),
+			DCP_V27_ADMITTED);
+
+	dcp->hw = apple_dcp_hw_t6041;
+	dcp->panel.has_mini_led = true;
+	dcp->v27_methods = m272;
+
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_prc_cal_needed(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_disable_prc(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_blm_settle_supported(dcp));
+
+	/* Static single-surface present negotiates and enters idle cache replay. */
+	v27_idle_test_present_static(t);
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	KUNIT_ASSERT_TRUE(test, t->saw_negotiate);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_method_set);
+
+	v27_replay_drive_submit(t);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_idle_obj);
+	v27_expect_replay_geometry(test, t, dcp->v27_idle_obj->dma_addr,
+				   8, 2, false);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 1ULL);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_registered);
+
+	/* Multi-surface present (e.g. active cursor) disarms idle cache cleanly. */
+	iomfb_v27_idle_cache_on_present(dcp, &v27_test_surf,
+					&v27_test_rect, &v27_test_rect, false);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+
+	/* Desktop 26.6 firmware keeps firmware-27 idle caching off. */
+	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_v27_prc_cal_needed(dcp));
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -4107,6 +4162,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_overlay_over_xrgb_test),
 	KUNIT_CASE(v27_dfb_register_reply_test),
 	KUNIT_CASE(v27_notification_callbacks_test),
+	KUNIT_CASE(v27_idle_t6041_panel_test),
 	{}
 };
 
