@@ -7600,6 +7600,81 @@ bool iomfb_m4_sleep_stopped(struct apple_dcp *owner)
 	return stopped;
 }
 
+/* The longest a shutdown waits for the lock, and for the power-down call. */
+#define DCP_M4_SHUTDOWN_MS	1000
+
+/*
+ * At shutdown and reboot: blank and power the internal panel down as
+ * iomfb_m4_blank() does for a DPMS off, so the next loader's display init
+ * finds the panel off rather than frozen on the last session frame. Never
+ * blocks the reboot: the lock is tried for DCP_M4_SHUTDOWN_MS, the blank
+ * swap (A406) keeps its own fixed 5 s deadline, and the power-down (A473)
+ * gets a fixed DCP_M4_SHUTDOWN_MS deadline; any failure only logs.
+ */
+int iomfb_m4_shutdown_off(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	struct drm_framebuffer *retire = NULL;
+	unsigned long end = jiffies + msecs_to_jiffies(DCP_M4_SHUTDOWN_MS);
+	ktime_t start = ktime_get();
+	const char *step = "lock";
+	struct dcp_m4_runtime *r;
+	int ret = 0;
+
+	if (!dcp || dcp->external || !dcp->runtime)
+		return -ENODEV;
+	r = dcp->runtime;
+	cancel_delayed_work_sync(&dcp->idle_cache);
+	cancel_delayed_work_sync(&dcp->backlight_work);
+	cancel_delayed_work_sync(&dcp->gate_work);
+	while (!mutex_trylock(&dcp->lock)) {
+		if (time_after_eq(jiffies, end)) {
+			ret = -EBUSY;
+			goto out;
+		}
+		usleep_range(1000, 2000);
+	}
+	step = "check";
+	ret = dcp_m4_runtime_live(r);
+	/* Powered down already, or blanked and off: nothing to do. */
+	if (!ret && (dcp->gated || dcp->powered_off ||
+		     (dcp->display_off && !dcp->active_frame.dva)))
+		goto unlock;
+	/* A call of our own still open: a new one would nest in it. */
+	if (!ret && r->deadline)
+		ret = -EBUSY;
+	if (!ret) {
+		step = "blank";
+		ret = iomfb_m4_swap(dcp, NULL);
+	}
+	if (!ret) {
+		retire = dcp->active_fb;
+		dcp->active_fb = NULL;
+		memset(&dcp->active_frame, 0, sizeof(dcp->active_frame));
+	}
+	if (!ret && !dcp->display_off) {
+		step = "power-down";
+		/* A fixed deadline: no firmware message extends it. */
+		r->deadline = jiffies + msecs_to_jiffies(DCP_M4_SHUTDOWN_MS);
+		ret = dcp_m4_set_power_state(dcp, false);
+		r->deadline = 0;
+		if (!ret)
+			dcp->display_off = true;
+	}
+unlock:
+	mutex_unlock(&dcp->lock);
+	if (retire)
+		drm_framebuffer_put(retire);
+out:
+	if (ret)
+		dev_warn(dcp->dev, "shutdown display off: %s failed (%d) after %lld us; going on\n",
+			 step, ret, ktime_us_delta(ktime_get(), start));
+	else
+		dev_info(dcp->dev, "shutdown display off: done in %lld us\n",
+			 ktime_us_delta(ktime_get(), start));
+	return ret;
+}
+
 /* apple-drm, a consumer of this device, has blanked the panel before this. */
 int iomfb_m4_suspend(struct apple_dcp *owner)
 {

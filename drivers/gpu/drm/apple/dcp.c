@@ -12241,6 +12241,9 @@ VISIBLE_IF_KUNIT void dcp_platform_shutdown(struct platform_device *pdev)
 	}
 
 	if (dcp && iomfb_is_m4(dcp)) {
+		/* Before the quiesce, which stops every call to the firmware. */
+		if (!dcp->external)
+			iomfb_m4_shutdown_off(dcp);
 		dcp_comp_unbind(&pdev->dev, NULL, NULL);
 		return;
 	}
