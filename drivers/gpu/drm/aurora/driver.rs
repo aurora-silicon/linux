@@ -198,10 +198,10 @@ kernel::of_device_table!(
 /// - `param == 0`: explicitly disabled.
 /// - `param > 0`: explicitly enabled.
 /// - `param < 0` (auto, default): M3+ (`gpu_gen >= 15`) always binds; M1/M2 (`gpu_gen < 15`)
-///   yields to `drm/asahi` when `CONFIG_DRM_ASAHI` is enabled, and binds in standalone kernels.
+///   yields to `drm/asahi` when that is enabled and the firmware is older than 27.2.
 pub(crate) const fn should_bind_generation(
     gpu_gen: u32,
-    asahi_enabled: bool,
+    asahi_needed: bool,
     g13_g14_param: i32,
     g15_plus_param: i32,
 ) -> bool {
@@ -211,7 +211,7 @@ pub(crate) const fn should_bind_generation(
         } else if g13_g14_param > 0 {
             true
         } else {
-            !asahi_enabled
+            !asahi_needed
         }
     } else {
         g15_plus_param != 0
@@ -494,7 +494,7 @@ impl platform::Driver for AuroraPlatformDriver {
             let base_spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
             if !should_bind_generation(
                 base_spec.gpu_gen,
-                cfg!(CONFIG_DRM_ASAHI),
+                cfg!(CONFIG_DRM_ASAHI) && !crate::fw_compat::has_tier3_layout(pdev.as_ref()),
                 crate::module_parameters::g13_g14_support.value(),
                 crate::module_parameters::g15_plus_support.value(),
             ) {

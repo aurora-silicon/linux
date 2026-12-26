@@ -186,24 +186,18 @@ impl ProbeConfig {
 ///
 /// - `param == 0`: explicitly disabled.
 /// - `param > 0`: explicitly enabled.
-/// - `param < 0` (auto, default): M1/M2 (`!is_g15_plus`) always binds; M3+ (`is_g15_plus`)
-///   yields when `drm/aurora` is available for the booted firmware.
+/// - `param < 0` (auto, default): yields when `drm/aurora` is available for the booted firmware.
 pub(crate) const fn should_bind_generation(
     is_g15_plus: bool,
     aurora_available: bool,
     g13_g14_param: i32,
     g15_plus_param: i32,
 ) -> bool {
-    if is_g15_plus {
-        if g15_plus_param == 0 {
-            false
-        } else if g15_plus_param > 0 {
-            true
-        } else {
-            !aurora_available
-        }
+    let param = if is_g15_plus { g15_plus_param } else { g13_g14_param };
+    if param < 0 {
+        !aurora_available
     } else {
-        g13_g14_param != 0
+        param != 0
     }
 }
 
@@ -234,10 +228,10 @@ pub(crate) fn g15_g16_enabled(dev: &kernel::device::Device, marker: &core::ffi::
     )
 }
 
-fn g13_g14_enabled() -> bool {
+fn g13_g14_enabled(dev: &kernel::device::Device) -> bool {
     should_bind_generation(
         false,
-        cfg!(CONFIG_DRM_AURORA),
+        cfg!(CONFIG_DRM_AURORA) && crate::fw_compat::has_tier3_layout(dev),
         module_parameters::g13_g14_support.value(),
         module_parameters::g15_plus_support.value(),
     )
@@ -831,7 +825,7 @@ impl platform::Driver for AsahiPlatformDriver {
         } else if info.is_g15_plus() {
             g15_plus_enabled()
         } else {
-            g13_g14_enabled()
+            g13_g14_enabled(pdev.as_ref())
         };
         if !allowed {
             dev_dbg!(
@@ -1543,13 +1537,13 @@ mod tests {
         assert!(ProbeConfig::G17M5.is_g15_plus());
         assert!(ProbeConfig::M5.is_g15_plus());
 
-        /* Coexistence default: drm/asahi owns M1/M2 and yields M3+ to drm/aurora. */
-        assert!(should_bind_generation(false, true, -1, -1));
-        assert!(should_bind_generation(false, true, -2, -1));
+        /* Coexistence default: yields to drm/aurora where that has the firmware's layout. */
+        assert!(!should_bind_generation(false, true, -1, -1));
+        assert!(!should_bind_generation(false, true, -2, -1));
         assert!(!should_bind_generation(true, true, -1, -1));
         assert!(!should_bind_generation(true, true, -1, -2));
 
-        /* Standalone CONFIG_DRM_ASAHI=m, CONFIG_DRM_AURORA=n binds all generations. */
+        /* Firmware that drm/aurora has no layout for, or a kernel without it. */
         assert!(should_bind_generation(false, false, -1, -1));
         assert!(should_bind_generation(true, false, -1, -1));
 

@@ -75,6 +75,20 @@ pub(crate) fn read_os_fw_version(dev: &Device) -> Option<[u32; 3]> {
     )
 }
 
+/// Whether the loader staged the M1/M2 firmware layout that drm/aurora implements. drm/asahi
+/// selects its own 27.2 backend by the same property, and is the only driver for older layouts.
+pub(crate) fn is_tier3_layout(compat: Option<&[u8]>) -> bool {
+    compat.and_then(gpu_version) == Some([27, 2, 0])
+}
+
+pub(crate) fn has_tier3_layout(dev: &Device) -> bool {
+    let node = dev.of_node();
+    let compat = node
+        .as_ref()
+        .and_then(|node| node.get_property::<of::Property<'_>>(c"apple,firmware-compat").ok());
+    is_tier3_layout(compat.as_ref().map(|prop| prop.value()))
+}
+
 /// Older loaders publish only the per-family marker. A conflicting pair must
 /// never let a two-segment handoff through as a three-segment layout.
 fn resolve_handoff(generic: Option<u32>, family: Option<u32>) -> Option<u32> {
