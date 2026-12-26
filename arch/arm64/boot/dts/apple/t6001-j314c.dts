@@ -10,7 +10,9 @@
 /dts-v1/;
 
 #include "t6001.dtsi"
+#include "t6001-aurora.dtsi"
 #include "t600x-j314-j316.dtsi"
+#include "t600x-j314-j316-aurora.dtsi"
 
 / {
 	compatible = "apple,j314c", "apple,t6001", "apple,arm-platform";

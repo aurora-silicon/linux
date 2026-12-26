@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Aurora companion device tree overlay for the Apple T6002 "M1 Ultra" SoC
+ *
+ * Included immediately after upstream t6002.dtsi to add downstream-only
+ * nodes, die-0/die-1 overlays, property overrides, and SoC sub-includes.
+ */
+
+#ifndef GPU_REPEAT
+# define GPU_REPEAT(x) <x x x x x x x x>
+#endif
+
+#define APPLE_USE_PMP
+
+#include "t600x-common-aurora.dtsi"
+
+/ {
+	icestorm_e1_opp: opp-table-e1 {
+		compatible = "operating-points-v2";
+		opp-shared;
+#include "t600x-icestorm-opp.dtsi"
+	};
+
+	firestorm_p2_opp: opp-table-p2 {
+		compatible = "operating-points-v2";
+		opp-shared;
+#include "t600x-firestorm-opp.dtsi"
+	};
+
+	firestorm_p3_opp: opp-table-p3 {
+		compatible = "operating-points-v2";
+		opp-shared;
+#include "t600x-firestorm-opp.dtsi"
+	};
+};
+
+&cpu_e10 {
+	operating-points-v2 = <&icestorm_e1_opp>;
+};
+
+&cpu_e11 {
+	operating-points-v2 = <&icestorm_e1_opp>;
+};
+
+&cpu_p20 {
+	operating-points-v2 = <&firestorm_p2_opp>;
+};
+
+&cpu_p21 {
+	operating-points-v2 = <&firestorm_p2_opp>;
+};
+
+&cpu_p22 {
+	operating-points-v2 = <&firestorm_p2_opp>;
+};
+
+&cpu_p23 {
+	operating-points-v2 = <&firestorm_p2_opp>;
+};
+
+&cpu_p30 {
+	operating-points-v2 = <&firestorm_p3_opp>;
+};
+
+&cpu_p31 {
+	operating-points-v2 = <&firestorm_p3_opp>;
+};
+
+&cpu_p32 {
+	operating-points-v2 = <&firestorm_p3_opp>;
+};
+
+&cpu_p33 {
+	operating-points-v2 = <&firestorm_p3_opp>;
+};
+
+&die0 {
+	/* Required to get >32-bit DMA via DARTs */
+	dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>;
+};
+
+&die1 {
+	/* Required to get >32-bit DMA via DARTs */
+	dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>;
+};
+
+#define DIE
+#define DIE_NO 0
+#define SOC_NODE die0
+
+#include "t600x-die0-aurora.dtsi"
+#include "t600x-dieX-aurora.dtsi"
+#include "t600x-pmgr-aurora.dtsi"
+#include "t600x-gpio-pins-aurora.dtsi"
+
+/* Die 0's four USB4 routers' PCIe tunnels, as on the T6001 (the same addresses and interrupts) */
+&SOC_NODE {
+#include "t600x-pciec.dtsi"
+};
+
+#undef DIE
+#undef DIE_NO
+#undef SOC_NODE
+
+#define DIE _die1
+#define DIE_NO 1
+#define SOC_NODE die1
+
+#include "t600x-dieX-aurora.dtsi"
+
+/* Die 1's USB4 routers' PCIe tunnels (the same local addresses and interrupts as die 0's) */
+&SOC_NODE {
+#include "t600x-pciec.dtsi"
+};
+
+#include "t600x-pmgr-aurora.dtsi"
+
+#undef DIE
+#undef DIE_NO
+#undef SOC_NODE
+
+&dcpext0_die1 {
+	// TODO: verify
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x9c0>;
+};
+
+&dcpext1_die1 {
+	// TODO: verify
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x9c8>;
+};
+
+&pmp {
+	apple,pio-ranges = <0x2 0x82000000 0x0 0x1000000>,
+		<0x3 0x4000000 0x0 0x1000000>,
+		<0x3 0x83000000 0x0 0x1000000>,
+		<0x4 0x2000000 0x0 0x1000000>,
+		<0x2 0x10e70000 0x0 0x90000>,
+		<0x2 0x11e70000 0x0 0x90000>,
+		<0x2 0x12e70000 0x0 0x90000>,
+		<0x4 0x82000000 0x0 0x1000000>,
+		<0x5 0x2000000 0x0 0x1000000>,
+		<0x22 0x82000000 0x0 0x1000000>,
+		<0x23 0x4000000 0x0 0x1000000>,
+		<0x23 0x83000000 0x0 0x1000000>,
+		<0x24 0x2000000 0x0 0x1000000>,
+		<0x24 0x82000000 0x0 0x1000000>,
+		<0x25 0x2000000 0x0 0x1000000>,
+		<0x22 0x10e70000 0x0 0x90000>,
+		<0x22 0x11e70000 0x0 0x90000>,
+		<0x22 0x12e70000 0x0 0x90000>;
+};
+
+&pmp_report {
+	pmp_report_dispext0_die1: report@33 {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <0x33>;
+		label = "pmp-dispext0_die1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext0_cpu0_die1>;
+	};
+
+	pmp_report_dispext1_die1: report@34 {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <0x34>;
+		label = "pmp-dispext1_die1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext1_cpu0_die1>;
+	};
+
+	pmp_report_dispext2_die1: report@35 {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <0x35>;
+		label = "pmp-dispext2_die1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext1_cpu0_die1>;
+		status = "disabled";
+	};
+
+	pmp_report_dispext3_die1: report@36 {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <0x36>;
+		label = "pmp-dispext3_die1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext1_cpu0_die1>;
+		status = "disabled";
+	};
+};
+
+&gpu {
+	compatible = "apple,agx-t6002", "apple,agx-g13d", "apple,agx-g13s";
+};
+
+#include "t6002-peripherals.dtsi"
+#include "t6002-aux-spmi.dtsi"
+#include "t6002-display-extra.dtsi"
+
+/*
+ * The die 0 video encoder is the M1 Pro's: the bootloader hands it the
+ * firmware iBoot preloads, and without that handoff the driver refuses
+ * the reservation and the encoder stays off.
+ */
+&ave_dart0 {
+	status = "okay";
+};
+
+&ave_dart1 {
+	status = "okay";
+};
+
+&ave {
+	status = "okay";
+};
