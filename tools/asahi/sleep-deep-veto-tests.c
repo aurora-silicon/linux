@@ -257,9 +257,10 @@ static void put_device(struct device *dev)
 	tunnel_refs--;
 }
 
-static int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too)
+static int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too,
+						bool trylock)
 {
-	assert(dev == &tunnel_host.dev && !in_use_too);
+	assert(dev == &tunnel_host.dev && !in_use_too && !trylock);
 	assert(tunnel_acio && tunnel_acio->lock.held && tunnel_acio->pcie_tunnel_lock.held);
 	return tunnel_removable;
 }

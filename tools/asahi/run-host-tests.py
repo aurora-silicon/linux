@@ -943,7 +943,8 @@ ASAHI_TESTS = {
                                    'store-keeps-active-ref', 'disapprove-trylock',
                                    'no-domain-ref', 'no-registered-check',
                                    'lock-ret-overwrites-einval', 'put-after-unbreak',
-                                   'orderly-no-settle', 'remove-no-settle'), out()),
+                                   'orderly-no-settle', 'orderly-trylock-no-settle',
+                                   'remove-no-settle'), out()),
     # 7f674cf7's NHI registers its s2idle plan notifier under acio->lock and takes acio->lock
     # in it: an ABBA against the PM chain's rwsem (linux#5332).
     'cio-s2idle-plan-tests.py': [(out('--output'), PASS),
