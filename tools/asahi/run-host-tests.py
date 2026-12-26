@@ -1219,6 +1219,9 @@ ASAHI_TESTS = {
                        'kit-freed-without-queue'], []),
     'g17-m5-compute-poll-tests.py': [([], PASS)]
         + mutations('--mutation', ('poll-on-observed', 'poll-on-consumed'), []),
+    'g17-m5-compute-rescan-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-rescan', 'fast-path-only', 'slow-path-only', 'every-graph',
+                                   'fast-polling'), []),
     'g17-render-rescan-storm-tests.py': [([], PASS)]
         + mutations('--mutation', ('never-clear-inflight', 'clear-before-grace',
                                       'clear-while-stamp-waiting', 'clear-during-recovery'), []),

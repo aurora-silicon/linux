@@ -11,7 +11,7 @@ use crate::g17::{
     status::VmStatus,
     Firmware, Role,
 };
-use kernel::{prelude::*, sync::Arc};
+use kernel::{macros::kunit_tests, prelude::*, sync::Arc};
 
 /// Wake interval while a tiler heap may still shrink: the native check period.
 const SHRINK_WAKE_NS: u64 = 1_000_000_000;
@@ -19,6 +19,13 @@ const SHRINK_WAKE_NS: u64 = 1_000_000_000;
 /// completion records alone keep the worker busy.
 const HOUSEKEEPING_NS: u64 = 4_000_000;
 const REPORT_DRAIN_NS: u64 = 20_000_000;
+/// Delay until an event pass that leaves M5 compute in flight is followed by another one. M5
+/// retires compute on its completion stamp alone and polls only once the stamp covers the front
+/// command (`compute::Queue::retirement_polling`), so until then only an event leads to a pass.
+/// If the pass for the stamp's event runs before the stamp is visible, or that event never comes,
+/// nothing but the scheduler watchdog ([`crate::g17::timeout::POLL_MS`]) would find the finished
+/// command.
+const COMPUTE_RESCAN_NS: u64 = HOUSEKEEPING_NS;
 
 /// Whether an event pass must run full housekeeping now rather than deferring it to the
 /// periodic cadence. Transient idle gaps between sparse submissions defer housekeeping until
@@ -57,6 +64,13 @@ fn deferred_housekeeping_delay(
             .saturating_sub(now.saturating_sub(last_housekeeping_ns))
             .max(1),
     )
+}
+
+/// Delay (ns) until compute work that this pass left in flight is looked at again without an
+/// event ([`COMPUTE_RESCAN_NS`]). Only where retirement waits for the stamp alone
+/// (`stamp_only`, M5): the other graphs poll from the completion record on.
+fn compute_rescan_delay(stamp_only: bool, compute_in_flight: bool) -> Option<u64> {
+    (stamp_only && compute_in_flight).then_some(COMPUTE_RESCAN_NS)
 }
 
 struct Service<'a> {
@@ -706,7 +720,10 @@ impl crate::g17::Shared {
                             false,
                             now,
                             last_hk,
-                        ) {
+                        )
+                        .or_else(|| {
+                            compute_rescan_delay(firmware.init.is_m5(), scan.in_flight)
+                        }) {
                             self.queue_housekeeping(delay);
                         }
                         let polling =
@@ -916,6 +933,7 @@ impl crate::g17::Shared {
         }
         if let Some(delay) =
             deferred_housekeeping_delay(in_flight || direct.publishing, housekeeping, now, last_hk)
+                .or_else(|| compute_rescan_delay(firmware.init.is_m5(), compute))
         {
             self.queue_housekeeping(delay);
         }
@@ -946,5 +964,41 @@ impl crate::g17::Shared {
             self.renders.notify();
         }
         Ok(())
+    }
+}
+
+#[kunit_tests(asahi_g17_compute_rescan)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m5_compute_in_flight_is_rescanned_long_before_the_watchdog() {
+        let delay = compute_rescan_delay(true, true);
+        assert_eq!(delay, Some(COMPUTE_RESCAN_NS));
+        assert!(COMPUTE_RESCAN_NS * 100 <= u64::from(crate::g17::timeout::POLL_MS) * 1_000_000);
+    }
+
+    #[test]
+    fn nothing_in_flight_or_a_polled_graph_arms_no_rescan() {
+        assert_eq!(compute_rescan_delay(true, false), None);
+        assert_eq!(compute_rescan_delay(false, true), None);
+        assert_eq!(compute_rescan_delay(false, false), None);
+    }
+
+    #[test]
+    fn every_m5_pass_leaves_a_timer_behind_compute_in_flight() {
+        let (now, last) = (20_100_000, 20_000_000);
+        for ran in [false, true] {
+            let armed = |in_flight| {
+                deferred_housekeeping_delay(in_flight, ran, now, last)
+                    .or_else(|| compute_rescan_delay(true, in_flight))
+            };
+            assert_eq!(armed(true), Some(COMPUTE_RESCAN_NS));
+            // An idle pass keeps the housekeeping delay it had.
+            assert_eq!(
+                armed(false),
+                deferred_housekeeping_delay(false, ran, now, last)
+            );
+        }
     }
 }
