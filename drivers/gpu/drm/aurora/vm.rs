@@ -970,6 +970,7 @@ pub(crate) struct VmMapping {
     pub(crate) bo_offset: u64,
     pub(crate) prot: u32,
     pub(crate) single_page: bool,
+    pub(crate) allow_cont: bool,
     pub(crate) evicted: bool,
     pub(crate) _bo: Option<ARef<AuroraBo>>,
 }
@@ -985,6 +986,7 @@ impl VmMapping {
             },
             prot: self.prot,
             single_page: self.single_page,
+            allow_cont: false,
             evicted: self.evicted,
             _bo: self._bo.clone(),
         }
@@ -1064,7 +1066,7 @@ impl Mappings {
             let _ = pt.take_need_full_tlbi();
             for &va in &vas[..n] {
                 if let Some(m) = self.tree.get_mut(&va) {
-                    pt.write_user(va, m.size, rw, |_| scratch);
+                    pt.write_user_with_cont(va, m.size, rw, false, |_| scratch);
                     m.evicted = true;
                 }
             }
@@ -1082,7 +1084,7 @@ impl Mappings {
         let _ = pt.take_need_full_tlbi();
         for (&va, m) in self.tree.iter_mut() {
             if !m.evicted && selected(m) {
-                pt.write_user(va, m.size, rw, |_| scratch);
+                pt.write_user_with_cont(va, m.size, rw, false, |_| scratch);
                 m.evicted = true;
             }
         }
@@ -1260,6 +1262,7 @@ impl Mappings {
                         split = Some(m.tail_from(start, m_end, end));
                     }
                     m.size = va - start;
+                    m.allow_cont = false;
                 }
             }
             if let Some(right) = split {
@@ -2612,9 +2615,9 @@ impl Vm {
                 }
                 if m.single_page {
                     let page = stream.page(0);
-                    pt.write_user(va, m.size, m.prot, |_| page);
+                    pt.write_user_with_cont(va, m.size, m.prot, false, |_| page);
                 } else {
-                    pt.write_user(va, m.size, m.prot, |i| stream.page(i));
+                    pt.write_user_with_cont(va, m.size, m.prot, m.allow_cont, |i| stream.page(i));
                 }
                 if pt.take_need_full_tlbi() {
                     self.tlbi_bound(asid);
@@ -3329,7 +3332,7 @@ impl Vm {
             }
             let scratch = self.scratch_page_dma;
             for (&va, m) in old.iter() {
-                g.pt.write_user(va, m.size, rw, |_| scratch);
+                g.pt.write_user_with_cont(va, m.size, rw, false, |_| scratch);
             }
             if !old.is_empty() {
                 let _ = g.pt.take_need_full_tlbi();
@@ -3447,13 +3450,28 @@ impl Vm {
             size,
             ..Default::default()
         };
-        self.bind_batch(bound_dev, &[(op, Some(bo.clone()))])
+        /* Whole-BO BIND_ON_CREATE mappings own their VA until whole-BO unbind, so 2 MiB
+         * PTE_CONT groups are never split by sparse partial-tile rebinds. */
+        self.bind_batch_inner(bound_dev, &[(op, Some(bo.clone()))], !single_page)
     }
 
     pub(crate) fn bind_batch(
         &self,
         bound_dev: &Device<Bound>,
         ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+    ) -> Result {
+        /* Explicit VM_BIND ioctls back sparse buffers and images whose sub-ranges may be
+         * rebound independently while sibling tiles are active on the GPU. Emit 16 KiB PTEs
+         * so partial tile rebinds never trigger a live PTE_CONT BBM split. */
+        self.bind_batch_inner(bound_dev, ops, false)
+    }
+
+    #[inline(never)]
+    fn bind_batch_inner(
+        &self,
+        bound_dev: &Device<Bound>,
+        ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+        allow_cont: bool,
     ) -> Result {
         if ops.is_empty() {
             return Ok(());
@@ -3649,6 +3667,7 @@ impl Vm {
                                 ops,
                                 pages,
                                 any_cached,
+                                allow_cont,
                                 zero_pte,
                                 scratch_pte,
                                 &mut dropped,
@@ -3787,6 +3806,7 @@ impl Vm {
         pages: &[Option<gem::BoPages<'_>>],
         asid: u32,
         cached_bit: u32,
+        allow_cont: bool,
         batch_cached: &mut Option<(u64, u64)>,
         breaks: &mut BindBreaks,
         dropped: &mut KVVec<ARef<AuroraBo>>,
@@ -3836,9 +3856,11 @@ impl Vm {
                         .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
                     if let Some(pages) = pages {
                         let mut stream = pages.stream();
-                        g.pt.write_user(op.va, op.size, prot, |i| stream.page(i));
+                        g.pt.write_user_with_cont(op.va, op.size, prot, allow_cont, |i| {
+                            stream.page(i)
+                        });
                     }
-                    Some((prot, false))
+                    Some((prot, false, allow_cont))
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
                     let prot = bo_opt
@@ -3846,9 +3868,9 @@ impl Vm {
                         .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
                     if let Some(pages) = pages {
                         let page = pages.stream().page(0);
-                        g.pt.write_user(op.va, op.size, prot, |_| page);
+                        g.pt.write_user_with_cont(op.va, op.size, prot, false, |_| page);
                     }
-                    Some((prot, true))
+                    Some((prot, true, false))
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
                     g.pt.write_const(op.va, op.size, CONST_ZERO);
@@ -3861,7 +3883,7 @@ impl Vm {
                 _ => None,
             };
             g.mappings.clear_with(op.va, op.size, dropped, prep_nodes);
-            if let Some((prot, single_page)) = mapped_bo {
+            if let Some((prot, single_page, map_allow_cont)) = mapped_bo {
                 if prot & cached_bit != 0 {
                     let op_end = op.va.saturating_add(op.size);
                     *batch_cached = Some(match *batch_cached {
@@ -3876,6 +3898,7 @@ impl Vm {
                         bo_offset: op.bo_offset,
                         prot,
                         single_page,
+                        allow_cont: map_allow_cont,
                         evicted: false,
                         _bo: bo_opt.clone(),
                     },
@@ -3893,6 +3916,7 @@ impl Vm {
         ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
         pages: &[Option<gem::BoPages<'_>>],
         any_cached: bool,
+        allow_cont: bool,
         zero_pte: u64,
         scratch_pte: u64,
         dropped: &mut KVVec<ARef<AuroraBo>>,
@@ -3941,6 +3965,7 @@ impl Vm {
                 &pages[run_start..run_end],
                 asid,
                 cached_bit,
+                allow_cont,
                 &mut batch_cached,
                 &mut breaks,
                 dropped,
@@ -7032,6 +7057,7 @@ mod tests {
                 bo_offset: 0,
                 prot: cached,
                 single_page: false,
+                allow_cont: false,
                 evicted: false,
                 _bo: None,
             },
@@ -7043,6 +7069,7 @@ mod tests {
                 bo_offset: 0,
                 prot: cached,
                 single_page: false,
+                allow_cont: false,
                 evicted: false,
                 _bo: None,
             },
@@ -7505,6 +7532,7 @@ mod tests {
                     bo_offset: 0x4000,
                     prot: vm_cached,
                     single_page: false,
+                    allow_cont: false,
                     evicted: false,
                     _bo: None,
                 },
@@ -7521,6 +7549,7 @@ mod tests {
                     bo_offset: 0x8000,
                     prot: VM_RW,
                     single_page: false,
+                    allow_cont: false,
                     evicted: false,
                     _bo: None,
                 },
@@ -7536,6 +7565,7 @@ mod tests {
                 bo_offset: 0,
                 prot: VM_RW,
                 single_page: false,
+                allow_cont: false,
                 evicted: false,
                 _bo: None,
             },
@@ -7585,6 +7615,113 @@ mod tests {
         assert!(mappings.find(untouched_va).is_some_and(|(_, m)| !m.evicted));
 
         let _ = pt.unmap_range(base, 64 * PG);
+        PgTable::free_pt_pages(p, pt.take_freed_pt());
+        Ok(())
+    }
+
+    #[test]
+    fn test_vm_mapping_allow_cont_split_and_displace() -> Result {
+        use crate::uat::{CONT_SIZE, PTE_CONT};
+
+        let p = core::ptr::null_mut();
+        let mut pt = PgTable::new_user(p)?;
+        let mut maps = Mappings::with_spare_capacity(16, GFP_KERNEL)?;
+        maps.reserve(8, GFP_KERNEL)?;
+
+        let va_whole = 0x20_0000_0000u64;
+        let va_sparse = va_whole + 2 * CONT_SIZE;
+        let va_split = va_whole + 4 * CONT_SIZE;
+        let pa_whole = 0x8_0000_0000u64;
+        let pa_sparse = 0x9_0000_0000u64;
+        let scratch = 0xa_0000_4000u64;
+
+        /* 1. BIND_ON_CREATE mapping (`allow_cont = true`) forms PTE_CONT, while VM_BIND sparse
+         *    mapping (`allow_cont = false`) stays on 16 KiB PTEs. */
+        pt.prepare(va_whole, CONT_SIZE)?;
+        pt.prepare(va_sparse, CONT_SIZE)?;
+        pt.write_user_with_cont(va_whole, CONT_SIZE, VM_RW, true, |i| {
+            pa_whole + (i as u64) * PG
+        });
+        pt.write_user_with_cont(va_sparse, CONT_SIZE, VM_RW, false, |i| {
+            pa_sparse + (i as u64) * PG
+        });
+        assert_ne!(pt.lookup(va_whole) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va_sparse) & PTE_CONT, 0);
+
+        maps.insert(
+            va_whole,
+            VmMapping {
+                size: CONT_SIZE,
+                bo_offset: 0,
+                prot: VM_RW,
+                single_page: false,
+                allow_cont: true,
+                evicted: false,
+                _bo: None,
+            },
+        );
+        maps.insert(
+            va_sparse,
+            VmMapping {
+                size: CONT_SIZE,
+                bo_offset: 0,
+                prot: VM_RW,
+                single_page: false,
+                allow_cont: false,
+                evicted: false,
+                _bo: None,
+            },
+        );
+
+        /* 2. Displacing to scratch preserves `allow_cont` for restore while writing 16 KiB
+         *    scratch PTEs. Restoring with `m.allow_cont` (matching `enter_gpu`) restores PTE_CONT
+         *    only for the whole BIND_ON_CREATE mapping, never promoting the sparse mapping. */
+        maps.displace(&mut pt, scratch, |_| true, || {});
+        assert_eq!(pt.lookup(va_whole) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va_whole) & PTE_ADDR_MASK, scratch);
+        assert_eq!(pt.lookup(va_sparse) & PTE_ADDR_MASK, scratch);
+        assert!(maps.find(va_whole).is_some_and(|(_, m)| m.evicted && m.allow_cont));
+        assert!(maps.find(va_sparse).is_some_and(|(_, m)| m.evicted && !m.allow_cont));
+
+        for (va, pa) in [(va_whole, pa_whole), (va_sparse, pa_sparse)] {
+            let (_, m) = maps.find(va).ok_or(EINVAL)?;
+            let (sz, prot, allow_cont) = (m.size, m.prot, m.allow_cont);
+            pt.clear_range(va, sz);
+            pt.write_user_with_cont(va, sz, prot, allow_cont, |i| pa + (i as u64) * PG);
+        }
+        assert_ne!(pt.lookup(va_whole) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va_sparse) & PTE_CONT, 0);
+
+        /* 3. Partially trimming or splitting an `allow_cont = true` mapping clears `allow_cont` on
+         *    both head and tail fragments so later restores keep them on 16 KiB PTEs. */
+        let mut dead: KVVec<kernel::sync::aref::ARef<crate::gem::AuroraBo>> = KVVec::new();
+        maps.insert(
+            va_split,
+            VmMapping {
+                size: 3 * CONT_SIZE,
+                bo_offset: 0,
+                prot: VM_RW,
+                single_page: false,
+                allow_cont: true,
+                evicted: false,
+                _bo: None,
+            },
+        );
+        /* Interior punch splits into head + tail; both lose `allow_cont`. */
+        assert!(maps.clear(va_split + CONT_SIZE, 4 * PG, &mut dead));
+        assert!(maps.find(va_split).is_some_and(|(_, m)| !m.allow_cont));
+        assert!(maps
+            .find(va_split + CONT_SIZE + 4 * PG)
+            .is_some_and(|(_, m)| !m.allow_cont));
+
+        /* Front trim of an intact `allow_cont = true` mapping also clears `allow_cont` on tail. */
+        assert!(maps.clear(va_whole, 4 * PG, &mut dead));
+        assert!(maps
+            .find(va_whole + 4 * PG)
+            .is_some_and(|(_, m)| !m.allow_cont));
+
+        let _ = pt.unmap_range(va_whole, CONT_SIZE);
+        let _ = pt.unmap_range(va_sparse, CONT_SIZE);
         PgTable::free_pt_pages(p, pt.take_freed_pt());
         Ok(())
     }
