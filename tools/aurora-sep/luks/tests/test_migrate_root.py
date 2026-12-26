@@ -73,6 +73,10 @@ def deterministic_pattern(size: int, seed: bytes = b"aurora-fv-test") -> bytes:
     return bytes(out[:size])
 
 
+def fs_type(path):
+    return subprocess.check_output(["stat", "-f", "-c", "%T", path], text=True).strip()
+
+
 class MigrateRootBase(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="aurora-fv-mig-")
@@ -80,10 +84,14 @@ class MigrateRootBase(unittest.TestCase):
         self.mock = os.path.join(self.dir, "mock")
         os.mkdir(self.mock)
         self.root_dir = os.path.join(self.dir, "rootfs")
+        # /tmp can be tmpfs. Exercise the production storage checks even then.
         self.boot_dir = os.path.join(self.dir, "boot")
+        if fs_type(self.dir) in ("tmpfs", "ramfs", "overlayfs"):
+            self.boot_dir = tempfile.mkdtemp(prefix="boot-", dir=HERE)
+            self.addCleanup(shutil.rmtree, self.boot_dir, True)
         os.makedirs(os.path.join(self.root_dir, "etc", "default", "grub.d"))
         os.makedirs(os.path.join(self.root_dir, "etc", "kernel"))
-        os.makedirs(self.boot_dir)
+        os.makedirs(self.boot_dir, exist_ok=True)
         self.pass_file = self.write("pass", b"correct-horse-battery-staple")
         self.wrong_pass_file = self.write("wrong-pass", b"wrong-passphrase")
 
@@ -631,6 +639,234 @@ class TestRootEnableDisableAndStaging(MigrateRootBase):
                             "--yes", "--key-file", self.pass_file, disk, want=1)
         self.assertIn("resize -32M", res.stderr.decode())
         self.assertEqual(self.read_bytes(disk), before)
+
+
+class TestRootStageRecovery(MigrateRootBase):
+    @property
+    def conf(self):
+        return os.path.join(self.boot_dir, "aurora-sep-luks", "stage.conf")
+
+    def stage(self, action, disk, *opts, boot=None, want=0, rebuild=False):
+        flags = [] if rebuild else ["--no-initramfs"]
+        return self.run_tool(action, "--stage", "--yes", *flags, *opts,
+                             "--root-dir", self.root_dir, "--boot-dir", boot or self.boot_dir,
+                             "--key-file", self.pass_file, disk, want=want)
+
+    def enable(self, disk, mode, **kwargs):
+        return self.stage("enable-root", disk, "--mode", mode, "--experimental",
+                          "--pbkdf2-iterations", "1000", **kwargs)
+
+    def execute(self, fault=None, want=0, wrong=False):
+        return self.run_tool("stage-exec", "--boot-dir", self.boot_dir,
+                             "--root-dir", self.root_dir, "--no-initramfs",
+                             "--key-file", self.wrong_pass_file if wrong else self.pass_file,
+                             fault=fault, want=want)
+
+    def moved_boot(self):
+        old = self.boot_dir
+        self.boot_dir = old + "-remounted"
+        self.addCleanup(shutil.rmtree, self.boot_dir, True)
+        os.rename(old, self.boot_dir)
+        return old
+
+    def fields(self):
+        return dict(line.split("=", 1) for line in self.read_bytes(self.conf).decode().splitlines())
+
+    def test_moved_boot_prepared_ans(self):
+        disk, plain, _ = self.make_btrfs_disk()
+        self.enable(disk, "ans")
+        rel = self.fields()["prepared_header"]
+        self.assertEqual(rel, "aurora-sep-luks/stage-target.hdr")
+        old = self.moved_boot()
+        self.write("mock/fail-create", b"30 99 0\n")
+        self.execute(fault="after_chunk_commit:2", want=99)
+        self.assertTrue(os.path.isfile(os.path.join(self.boot_dir, rel)))
+        self.assertFalse(os.path.exists(old))
+        self.execute()
+        self.assertFalse(os.path.exists(self.conf))
+        self.assertFalse(os.path.exists(os.path.join(self.boot_dir, rel)))
+        self.assertEqual(self.decrypt_ans_via_mock(disk, self.pass_file)[:len(plain)], plain)
+
+    def test_moved_boot_recovery_header(self):
+        disk, plain, _ = self.make_btrfs_disk()
+        self.enable(disk, "ans")
+        self.execute()
+        self.stage("disable-root", disk)
+        rel = self.fields()["header_file"]
+        self.assertEqual(rel, f"aurora-sep-luks/decrypt-{self.luks_uuid(disk)}.hdr")
+        old = self.moved_boot()
+        self.execute(fault="after_chunk_commit:2", want=99)
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.isfile(os.path.join(self.boot_dir, rel)))
+        self.execute()
+        self.assertFalse(os.path.exists(self.conf))
+        self.assertFalse(os.path.exists(os.path.join(self.boot_dir, rel)))
+        self.assertEqual(self.read_bytes(disk)[:len(plain)], plain)
+        self.verify_btrfs_image(disk, len(plain))
+
+    def test_stage_paths_cannot_escape_boot(self):
+        disk, _, _ = self.make_btrfs_disk()
+        self.enable(disk, "ans")
+        os.symlink(self.dir, os.path.join(self.boot_dir, "outside"))
+        conf = self.read_bytes(self.conf)
+        before = self.read_bytes(disk)
+        for rel in ("/tmp/target", "a/../../target", "../target", "outside/target"):
+            for key in ("prepared_header", "header_file"):
+                with self.subTest(key=key, rel=rel):
+                    self.write(self.conf, f"{key}={rel}\n".encode() + conf)
+                    result = self.execute(want=1)
+                    self.assertIn(b"malformed stage.conf", result.stderr)
+                    self.assertEqual(self.read_bytes(disk), before)
+
+    def test_tmpfs_refused(self):
+        if not os.path.isdir("/dev/shm") or fs_type("/dev/shm") != "tmpfs":
+            self.skipTest("no tmpfs at /dev/shm")
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as volatile:
+            disk, _, _ = self.make_btrfs_disk()
+            result = self.enable(disk, "ans", boot=volatile, want=1)
+            self.assertIn(b"volatile storage", result.stderr)
+            self.enable(disk, "sw")
+            self.execute()
+            before = self.read_bytes(disk)
+            for execution in ("--stage", "--offline"):
+                result = self.run_tool("disable-root", execution, "--yes", "--no-initramfs",
+                                       "--root-dir", self.root_dir, "--boot-dir", volatile,
+                                       "--key-file", self.pass_file, disk, want=1)
+                self.assertIn(b"volatile storage", result.stderr)
+                self.assertEqual(self.read_bytes(disk), before)
+            self.assertEqual(os.listdir(os.path.join(volatile, "aurora-sep-luks")), [])
+
+    def test_no_btrfs_until_decrypt_committed(self):
+        for mode in ("ans", "sw"):
+            with self.subTest(mode=mode):
+                disk, plain, fsid = self.make_btrfs_disk(disk_size=144 * MIB, mixed=False)
+                self.enable(disk, mode)
+                self.execute()
+                self.stage("disable-root", disk)
+                self.execute(fault="after_chunk_commit:60", want=99)
+                self.execute(want=3, wrong=True)
+                self.assertTrue(os.path.isfile(self.conf))
+                for fault in (None, "after_chunk_commit:64", "before_restore_supers",
+                              "mid_super_restore:1", "mid_super_restore:0"):
+                    if fault:
+                        self.execute(fault=fault, want=99)
+                    probe = subprocess.run(["blkid", "-p", "-o", "export", disk],
+                                           capture_output=True)
+                    self.assertNotIn(b"TYPE=btrfs", probe.stdout)
+                    self.assertNotIn(fsid.encode(), probe.stdout)
+                    with open(disk, "rb") as image:
+                        for offset in (65536, 64 * MIB):
+                            image.seek(offset + 0x40)
+                            if offset == 64 * MIB and fault == "mid_super_restore:0":
+                                # Backup was published after all ciphertext was consumed.
+                                self.assertEqual(image.read(8), b"_BHRfS_M")
+                            else:
+                                self.assertNotEqual(image.read(8), b"_BHRfS_M")
+                self.execute(fault="after_restore_supers", want=99)
+                self.execute(fault="after_decrypt_done", want=99)
+                self.assertTrue(os.path.isfile(self.conf))
+                self.execute()
+                self.assertEqual(subprocess.check_output(
+                    ["blkid", "-p", "-s", "UUID", "-o", "value", disk]).decode().strip(), fsid)
+                restored = self.read_bytes(disk)
+                self.assertEqual(hashlib.sha256(restored[:len(plain)]).digest(),
+                                 hashlib.sha256(plain).digest())
+                # The datashift is 16 MiB, independent of the 32 MiB Btrfs shrink.
+                self.assertFalse(any(restored[-DATA_AT:]))
+                self.verify_btrfs_image(disk)
+
+    def test_sw_resume_only_and_completed_stage(self):
+        disk, plain, _ = self.make_btrfs_disk()
+        self.enable(disk, "sw")
+        conf = self.read_bytes(self.conf)
+        uuid = self.fields()["luks_uuid"]
+        # A real cryptsetup datashift journal before the first data chunk.
+        self.run_cryptsetup("reencrypt", "--encrypt", "--init-only", "--type", "luks2",
+                            "--cipher", "aes-xts-plain64", "--key-size", "512",
+                            "--sector-size", "4096", "--reduce-device-size", "32M",
+                            "--uuid", uuid, "--pbkdf", "pbkdf2", "--pbkdf-force-iterations",
+                            "1000", "--batch-mode", "--disable-locks",
+                            "--key-file", self.pass_file, disk)
+        before = self.read_bytes(disk)
+        self.write(self.conf, conf.replace(uuid.encode(), b"unrelated-volume"))
+        self.assertIn(b"does not match staged", self.execute(want=1).stderr)
+        self.assertEqual(self.read_bytes(disk), before)
+        self.write(self.conf, conf)
+        self.execute()
+        self.assertEqual(self.luks_uuid(disk), uuid)
+        after = self.read_bytes(disk)
+        self.write(self.conf, conf)
+        self.execute()
+        self.assertEqual(self.read_bytes(disk), after)
+        self.stage("disable-root", disk)
+        self.execute()
+        self.assertEqual(self.read_bytes(disk)[:len(plain)], plain)
+
+    def test_grubby_live_entries_and_grub_defaults(self):
+        stub = self.path("rootfs/usr/sbin/grubby")
+        defaults = self.path("rootfs/etc/default/grub")
+        os.makedirs(os.path.dirname(stub))
+        os.rmdir(self.path("rootfs/etc/default/grub.d"))
+        self.write(stub, b'#!/bin/sh\nprintf "%s\\n" "$@" >> "$MOCK_DIR/args"\n')
+        os.chmod(stub, 0o755)
+        for mode in ("ans", "sw"):
+            with self.subTest(mode=mode):
+                disk, _, fsid = self.make_btrfs_disk()
+                self.seed_fake_etc(fsid)
+                orig = self.read_bytes(defaults)
+                self.write("mock/args", b"")
+                self.enable(disk, mode, rebuild=True)
+                uuid = self.fields()["luks_uuid"]
+                args = (f"aurora.sep.ans.uuid={uuid} aurora.sep.ans.name=root" if mode == "ans"
+                        else f"rd.luks.name={uuid}=root rd.luks.uuid={uuid}")
+                self.assertIn(args, self.read_bytes(defaults).decode())
+                self.execute()
+                self.assertEqual(self.read_bytes(defaults).decode().count(args), 1)
+                self.stage("disable-root", disk, rebuild=True)
+                self.assertEqual(self.read_bytes(self.path("mock/args")).decode().splitlines(), [
+                    "--update-kernel=ALL", f"--args={args} root=UUID={fsid}",
+                    "--update-kernel=ALL", f"--remove-args={args}"])
+                self.execute()
+                self.assertEqual(self.read_bytes(defaults), orig)
+
+    def test_grubby_failure_is_reported(self):
+        stub = self.path("rootfs/usr/sbin/grubby")
+        os.makedirs(os.path.dirname(stub))
+        self.write(stub, b"#!/bin/sh\nexit 1\n")
+        os.chmod(stub, 0o755)
+        disk, _, _ = self.make_btrfs_disk()
+        result = self.enable(disk, "ans", rebuild=True, want=1)
+        self.assertIn(b"grubby failed", result.stderr)
+
+    def test_initramfs_hooks_stop_boot_on_stage_error(self):
+        initrd = os.path.join(HERE, "..", "initrd")
+        dracut = os.path.join(initrd, "dracut", "90aurora-sep-luks")
+        service = self.read_bytes(os.path.join(dracut, "aurora-sep-luks.service"))
+        self.assertIn(b"RequiredBy=sysroot.mount", service)
+        self.assertIn(b"OnFailure=emergency.target", service)
+        self.assertIn(b"sysroot.mount.requires/aurora-sep-luks.service",
+                      self.read_bytes(os.path.join(dracut, "module-setup.sh")))
+        os.makedirs(os.path.dirname(self.conf))
+        self.write(self.conf, b"action=disable-root\n")
+        for path, mkinit in ((os.path.join(dracut, "aurora-sep-luks-open.sh"), False),
+                             (os.path.join(initrd, "mkinitcpio/hooks/aurora-sep-luks"), True)):
+            script = self.read_bytes(path).decode()
+            script = script.replace("/proc/cmdline", "/dev/null").replace(
+                "/run/aurora-sep-boot", self.path("mount")).replace("/boot", self.boot_dir)
+            prelude = """
+modprobe() { :; }
+udevadm() { :; }
+aurora-sep-luks() { echo "$1"; return 3; }
+launch_interactive_shell() { echo "shell $1"; }
+"""
+            run = subprocess.run(["bash", "-c", prelude + script +
+                                  ("\nrun_hook" if mkinit else "") + "\necho mounted"],
+                                 capture_output=True, timeout=10)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(b"stage-exec", run.stdout)
+            self.assertNotIn(b"mounted", run.stdout)
+            if mkinit:
+                self.assertIn(b"shell --exec", run.stdout)
 
 
 if __name__ == "__main__":

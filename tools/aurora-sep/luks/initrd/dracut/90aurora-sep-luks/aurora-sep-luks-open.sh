@@ -31,46 +31,50 @@ modprobe -q dm_inlinecrypt || true
 udevadm settle --timeout=15 || true
 
 # Run any staged offline root encryption, decryption, or SW <-> ANS migration.
+execute_stage() {
+	local boot="$1" line decrypt=""
+
+	while IFS= read -r line; do
+		[ "$line" != action=disable-root ] || decrypt=yes
+	done < "$boot/aurora-sep-luks/stage.conf"
+	aurora-sep-luks stage-exec --boot-dir "$boot" --no-initramfs || exit 1
+	# A successful decrypt removed the volume named on this boot's cmdline.
+	if [ "$decrypt" = yes ]; then
+		ans_uuid=""
+	fi
+}
+
 run_staged_work() {
 	local mnt="/run/aurora-sep-boot"
-	local dev=""
+	local dev="" cand
 
 	if [ -f /boot/aurora-sep-luks/stage.conf ]; then
-		aurora-sep-luks stage-exec --boot-dir /boot --no-initramfs
+		execute_stage /boot
 		return
-	fi
-
-	if [ -n "$boot_spec" ]; then
-		dev="$(findfs "$boot_spec" 2>/dev/null || true)"
 	fi
 
 	mkdir -p "$mnt"
-	if [ -n "$dev" ] && [ -b "$dev" ]; then
-		if mount "$dev" "$mnt" 2>/dev/null; then
-			if [ -f "$mnt/aurora-sep-luks/stage.conf" ]; then
-				aurora-sep-luks stage-exec --boot-dir "$mnt" --no-initramfs
-			fi
-			umount "$mnt" || true
+	if [ -n "$boot_spec" ]; then
+		dev="$(findfs "$boot_spec")" || exit 1
+		mount "$dev" "$mnt" || exit 1
+		if [ -f "$mnt/aurora-sep-luks/stage.conf" ]; then
+			execute_stage "$mnt"
 		fi
-		rmdir "$mnt" 2>/dev/null || true
-		return
-	fi
-
-	# Probe candidate unencrypted Linux /boot partitions for stage.conf.
-	while read -r cand; do
-		[ -b "$cand" ] || continue
-		if mount -o ro "$cand" "$mnt" 2>/dev/null; then
+		umount "$mnt"
+	else
+		# Probe read-only. Once a job is found, failure must stop sysroot.mount.
+		while read -r cand; do
+			[ -b "$cand" ] || continue
+			mount -o ro "$cand" "$mnt" 2>/dev/null || continue
 			if [ -f "$mnt/aurora-sep-luks/stage.conf" ]; then
-				umount "$mnt" || true
-				if mount -o rw "$cand" "$mnt" 2>/dev/null; then
-					aurora-sep-luks stage-exec --boot-dir "$mnt" --no-initramfs
-					umount "$mnt" || true
-				fi
+				mount -o remount,rw "$cand" "$mnt" || exit 1
+				execute_stage "$mnt"
+				umount "$mnt"
 				break
 			fi
-			umount "$mnt" || true
-		fi
-	done < <(blkid -o device -t TYPE=ext4 2>/dev/null; blkid -o device -t TYPE=vfat 2>/dev/null)
+			umount "$mnt"
+		done < <(blkid -o device -t TYPE=ext4 || :; blkid -o device -t TYPE=vfat || :)
+	fi
 	rmdir "$mnt" 2>/dev/null || true
 }
 

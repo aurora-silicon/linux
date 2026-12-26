@@ -2,6 +2,25 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # mkinitcpio runtime hook for FileVault SEP ANS root unlock and staged migration.
 
+_aurora_stage_failed() {
+	# mkinitcpio ignores run_hook's return value. Replace init with the shell.
+	echo "aurora-sep-luks: staged root conversion failed. Refusing to mount root." >&2
+	launch_interactive_shell --exec
+	exit 1
+}
+
+_aurora_execute_stage() {
+	local boot="$1" line decrypt=""
+
+	while IFS= read -r line; do
+		[ "$line" != action=disable-root ] || decrypt=yes
+	done < "$boot/aurora-sep-luks/stage.conf"
+	aurora-sep-luks stage-exec --boot-dir "$boot" --no-initramfs || _aurora_stage_failed
+	if [ "$decrypt" = yes ]; then
+		ans_uuid=""
+	fi
+}
+
 run_hook() {
 	local ans_uuid="" ans_name="root" boot_spec="" allow_discards=""
 	local arg mnt="/run/aurora-sep-boot" dev="" cand=""
@@ -18,30 +37,28 @@ run_hook() {
 	modprobe -q apple_sep_ans 2>/dev/null || true
 	modprobe -q dm_inlinecrypt 2>/dev/null || true
 
-	mkdir -p "$mnt"
-	if [ -n "$boot_spec" ]; then
-		dev="$(findfs "$boot_spec" 2>/dev/null || true)"
-		if [ -n "$dev" ] && [ -b "$dev" ] && mount "$dev" "$mnt" 2>/dev/null; then
-			if [ -f "$mnt/aurora-sep-luks/stage.conf" ]; then
-				aurora-sep-luks stage-exec --boot-dir "$mnt" --no-initramfs
-			fi
-			umount "$mnt" || true
+	mkdir -p "$mnt" || _aurora_stage_failed
+	if [ -f /boot/aurora-sep-luks/stage.conf ]; then
+		_aurora_execute_stage /boot
+	elif [ -n "$boot_spec" ]; then
+		dev="$(findfs "$boot_spec")" || _aurora_stage_failed
+		mount "$dev" "$mnt" || _aurora_stage_failed
+		if [ -f "$mnt/aurora-sep-luks/stage.conf" ]; then
+			_aurora_execute_stage "$mnt"
 		fi
+		umount "$mnt" || _aurora_stage_failed
 	else
 		for cand in $(blkid -o device -t TYPE=ext4 2>/dev/null) \
 			    $(blkid -o device -t TYPE=vfat 2>/dev/null); do
 			[ -b "$cand" ] || continue
-			if mount -o ro "$cand" "$mnt" 2>/dev/null; then
-				if [ -f "$mnt/aurora-sep-luks/stage.conf" ]; then
-					umount "$mnt" || true
-					if mount -o rw "$cand" "$mnt" 2>/dev/null; then
-						aurora-sep-luks stage-exec --boot-dir "$mnt" --no-initramfs
-						umount "$mnt" || true
-					fi
-					break
-				fi
-				umount "$mnt" || true
+			mount -o ro "$cand" "$mnt" 2>/dev/null || continue
+			if [ -f "$mnt/aurora-sep-luks/stage.conf" ]; then
+				mount -o remount,rw "$cand" "$mnt" || _aurora_stage_failed
+				_aurora_execute_stage "$mnt"
+				umount "$mnt" || _aurora_stage_failed
+				break
 			fi
+			umount "$mnt" || _aurora_stage_failed
 		done
 	fi
 	rmdir "$mnt" 2>/dev/null || true

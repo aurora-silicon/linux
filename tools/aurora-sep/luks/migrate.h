@@ -24,6 +24,7 @@ struct migrate_options {
 	const char *key_file;
 	const char *header_file;	/* detached header for ANS->plain resume */
 	const char *prepared_header;	/* pre-minted ANS header (for initramfs) */
+	bool keep_header;	/* stage-exec owns cleanup after stage.conf removal */
 	bool experimental;
 	bool yes;
 	bool dry_run;
