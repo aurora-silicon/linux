@@ -111,6 +111,7 @@ pub(crate) trait StoreIo {
     fn read_exact(&self, off: u64, buf: &mut [u8]) -> Result;
     fn write_all(&self, off: u64, buf: &[u8]) -> Result;
     fn sync(&self) -> Result;
+    fn sync_parent(&self) -> Result;
 }
 
 impl StoreIo for shim::StoreFile {
@@ -129,13 +130,18 @@ impl StoreIo for shim::StoreFile {
     fn sync(&self) -> Result {
         shim::StoreFile::sync(self)
     }
+
+    fn sync_parent(&self) -> Result {
+        shim::StoreFile::sync_parent(self)
+    }
 }
 
 /// Where a [`Store`] reaches its backing file. Every operation opens it and
-/// closes it again before returning.
+/// closes it again before returning; post-init opens never create a file.
 pub(crate) trait StoreSource {
     type Io: StoreIo;
-    fn open(&self) -> Result<Self::Io>;
+    fn open_read(&self) -> Result<Self::Io>;
+    fn open_write(&self) -> Result<Self::Io>;
 }
 
 /// A file that is already open is its own source, as the tests' in-memory
@@ -143,7 +149,11 @@ pub(crate) trait StoreSource {
 impl<T: StoreIo + Copy> StoreSource for T {
     type Io = T;
 
-    fn open(&self) -> Result<T> {
+    fn open_read(&self) -> Result<T> {
+        Ok(*self)
+    }
+
+    fn open_write(&self) -> Result<T> {
         Ok(*self)
     }
 }
@@ -154,8 +164,12 @@ pub(crate) struct HostFile;
 impl StoreSource for HostFile {
     type Io = shim::StoreFile;
 
-    fn open(&self) -> Result<shim::StoreFile> {
-        shim::StoreFile::open_host(STORE_PATH).map(|(file, _)| file)
+    fn open_read(&self) -> Result<shim::StoreFile> {
+        shim::StoreFile::open_readonly(STORE_PATH)
+    }
+
+    fn open_write(&self) -> Result<shim::StoreFile> {
+        shim::StoreFile::open_writable_existing(STORE_PATH)
     }
 }
 
@@ -283,7 +297,7 @@ impl Store {
 impl<S: StoreSource> Store<S> {
     #[cfg(all(CONFIG_APPLE_SEP_KUNIT_TEST, CONFIG_KUNIT = "y"))]
     fn from_file(source: S, created: bool) -> Result<Self> {
-        let file = source.open()?;
+        let file = source.open_write()?;
         Self::load(source, &file, created)
     }
 
@@ -313,9 +327,16 @@ impl<S: StoreSource> Store<S> {
     fn load_table(&mut self, file: &S::Io, size: u64, allow_init: bool) -> Result {
         let mut sb = KVec::with_capacity(BLOCK_SIZE, GFP_KERNEL)?;
         sb.resize(BLOCK_SIZE, 0, GFP_KERNEL)?;
+        let mut decoded_slots = KVec::with_capacity(SLOT_COUNT, GFP_KERNEL)?;
+        decoded_slots.resize(SLOT_COUNT, Slot::FREE, GFP_KERNEL)?;
         let decoded = if size == STORE_SIZE as u64 {
             file.read_exact(0, &mut sb)?;
-            decode(&sb, &mut self.slots)
+            let Ok(slot_arr): core::result::Result<&mut [Slot; SLOT_COUNT], _> =
+                decoded_slots.as_mut_slice().try_into()
+            else {
+                return Err(EINVAL);
+            };
+            decode(&sb, slot_arr)
         } else {
             Err(Damage::Size)
         };
@@ -335,6 +356,7 @@ impl<S: StoreSource> Store<S> {
         // Writes are copy-on-write, so an interrupted one is discarded, never
         // completed. Its intent names a free block and the next write replaces
         // it, so opening writes nothing.
+        self.slots.copy_from_slice(&decoded_slots);
         self.generation = le64(&sb, SB_GENERATION);
         Ok(())
     }
@@ -344,7 +366,7 @@ impl<S: StoreSource> Store<S> {
     // the file is still unavailable. Recovery must never create a store.
     fn refresh(&mut self) -> Result {
         if self.needs_reload {
-            let file = self.source.open()?;
+            let file = self.source.open_read()?;
             self.load_table(&file, file.size()?, false)?;
             self.needs_reload = false;
         }
@@ -370,9 +392,14 @@ impl<S: StoreSource> Store<S> {
         for b in 0..BLOCK_COUNT {
             file.write_all((b * BLOCK_SIZE) as u64, &zero)?;
         }
+        // Make the full zeroed extent durable before publishing MAGIC at
+        // offset 0; otherwise a crash with delayed allocation can persist the
+        // superblock on a short file that fails Damage::Size on the next boot.
+        file.sync()?;
 
         self.write_superblock(file, Intent::None)?;
-        file.sync()
+        file.sync()?;
+        file.sync_parent()
     }
 
     fn encode_slot(sb: &mut [u8], idx: usize, slot: &Slot) {
@@ -446,7 +473,9 @@ impl<S: StoreSource> Store<S> {
         let mut value = KVec::with_capacity(len, GFP_KERNEL)?;
         value.resize(len, 0, GFP_KERNEL)?;
         if len > 0 {
-            self.source.open()?.read_exact(Self::block_offset(idx), &mut value)?;
+            self.source
+                .open_read()?
+                .read_exact(Self::block_offset(idx), &mut value)?;
         }
         Ok(Some(value))
     }
@@ -462,7 +491,7 @@ impl<S: StoreSource> Store<S> {
         self.refresh()?;
         let old = self.find(key);
         let fresh = self.find_free().ok_or(ENOSPC)?;
-        let file = self.source.open()?;
+        let file = self.source.open_write()?;
 
         // 1. Record the intent, durably, before touching any data block.
         self.write_superblock(
@@ -553,6 +582,10 @@ mod tests {
         cut: Cell<Option<(usize, usize)>>,
         syncs: Cell<usize>,
         fail_sync: Cell<Option<usize>>,
+        parent_syncs: Cell<usize>,
+        fail_parent_sync: Cell<bool>,
+        syncs_before_first_magic: Cell<Option<usize>>,
+        writes_before_first_magic: Cell<Option<usize>>,
         dead: Cell<bool>,
     }
 
@@ -564,6 +597,10 @@ mod tests {
                 cut: Cell::new(None),
                 syncs: Cell::new(0),
                 fail_sync: Cell::new(None),
+                parent_syncs: Cell::new(0),
+                fail_parent_sync: Cell::new(false),
+                syncs_before_first_magic: Cell::new(None),
+                writes_before_first_magic: Cell::new(None),
                 dead: Cell::new(false),
             }
         }
@@ -589,6 +626,7 @@ mod tests {
         fn restore_power(&self) {
             self.cut.set(None);
             self.fail_sync.set(None);
+            self.fail_parent_sync.set(false);
             self.dead.set(false);
         }
 
@@ -623,6 +661,14 @@ mod tests {
             if self.dead.get() {
                 return Err(EIO);
             }
+            if off == 0
+                && buf.len() >= MAGIC.len()
+                && buf[..MAGIC.len()] == MAGIC
+                && self.syncs_before_first_magic.get().is_none()
+            {
+                self.syncs_before_first_magic.set(Some(self.syncs.get()));
+                self.writes_before_first_magic.set(Some(self.writes.get()));
+            }
             let nth = self.writes.get();
             self.writes.set(nth + 1);
             let keep = match self.cut.get() {
@@ -653,6 +699,17 @@ mod tests {
             self.syncs.set(nth + 1);
             if self.fail_sync.get() == Some(nth) {
                 self.dead.set(true);
+                return Err(EIO);
+            }
+            Ok(())
+        }
+
+        fn sync_parent(&self) -> Result {
+            if self.dead.get() {
+                return Err(EIO);
+            }
+            self.parent_syncs.set(self.parent_syncs.get() + 1);
+            if self.fail_parent_sync.get() {
                 return Err(EIO);
             }
             Ok(())
@@ -1274,6 +1331,145 @@ mod tests {
             assert!(shipped.fresh);
             assert!(shipped.read(&as_shipped(&key))?.is_none());
         }
+        Ok(())
+    }
+
+    struct SplitSource<'a> {
+        file: &'a MemoryFile,
+        missing: Cell<bool>,
+        read_opens: Cell<usize>,
+        write_opens: Cell<usize>,
+    }
+
+    impl<'a> SplitSource<'a> {
+        fn new(file: &'a MemoryFile) -> Self {
+            Self {
+                file,
+                missing: Cell::new(false),
+                read_opens: Cell::new(0),
+                write_opens: Cell::new(0),
+            }
+        }
+    }
+
+    impl<'a> StoreSource for &'a SplitSource<'a> {
+        type Io = &'a MemoryFile;
+
+        fn open_read(&self) -> Result<Self::Io> {
+            self.read_opens.set(self.read_opens.get() + 1);
+            if self.missing.get() {
+                return Err(ENOENT);
+            }
+            Ok(self.file)
+        }
+
+        fn open_write(&self) -> Result<Self::Io> {
+            self.write_opens.set(self.write_opens.get() + 1);
+            if self.missing.get() {
+                return Err(EROFS);
+            }
+            Ok(self.file)
+        }
+    }
+
+    #[test]
+    fn post_init_operations_use_non_creating_read_and_write_opens() -> Result {
+        let key = Key::root(0xf1);
+        let file = MemoryFile::new();
+        let src = SplitSource::new(&file);
+        let mut store = Store::from_file(&src, true)?;
+        assert_eq!(src.write_opens.get(), 1);
+        assert_eq!(src.read_opens.get(), 0);
+
+        store.write(&key, b"alpha")?;
+        assert_eq!(src.write_opens.get(), 2);
+        assert_eq!(src.read_opens.get(), 0);
+
+        assert!(store.read(&key)?.as_deref() == Some(&b"alpha"[..]));
+        assert_eq!(src.read_opens.get(), 1);
+        assert_eq!(src.write_opens.get(), 2);
+
+        // If the backing file disappears after init, read/refresh/write must
+        // fail without creating or writing to a replacement file.
+        let writes_before = file.writes.get();
+        src.missing.set(true);
+        assert_eq!(store.read(&key), Err(ENOENT));
+        assert_eq!(store.write(&key, b"beta"), Err(EROFS));
+        store.needs_reload = true;
+        assert_eq!(store.refresh(), Err(ENOENT));
+        assert_eq!(file.writes.get(), writes_before);
+        assert!(store.needs_reload);
+        Ok(())
+    }
+
+    #[test]
+    fn create_syncs_zero_extent_before_magic_and_syncs_parent() -> Result {
+        let file = MemoryFile::new();
+        let _store = Store::from_file(&file, true)?;
+        assert_eq!(file.writes_before_first_magic.get(), Some(BLOCK_COUNT));
+        assert_eq!(file.syncs_before_first_magic.get(), Some(1));
+        assert_eq!(file.syncs.get(), 2);
+        assert_eq!(file.parent_syncs.get(), 1);
+
+        // If the pre-MAGIC barrier sync fails, MAGIC is never written, so the
+        // file remains all-zero and is safely re-initialised on the next boot.
+        let file = MemoryFile::new();
+        file.fail_sync(0);
+        assert!(Store::from_file(&file, true).is_err());
+        assert_eq!(file.syncs_before_first_magic.get(), None);
+        assert_eq!(file.parent_syncs.get(), 0);
+        file.restore_power();
+        assert_eq!(described(&file)?, Some("all zero"));
+        assert!(Store::from_file(&file, false).is_ok());
+
+        // Parent directory sync errors are propagated.
+        let file = MemoryFile::new();
+        file.fail_parent_sync.set(true);
+        assert!(Store::from_file(&file, true).is_err());
+        assert_eq!(file.parent_syncs.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_reload_preserves_in_memory_slots() -> Result {
+        let k1 = Key::root(0xf1);
+        let k2 = Key::root(0xf2);
+        let file = written(&[(k1, b"first"), (k2, b"second")])?;
+        let mut store = reopen(&file)?;
+        let before_gen = store.generation;
+
+        // Mutate slot 0 to a valid-looking different record, then corrupt slot 1
+        // so decode() fails midway through the slot table.
+        let backup = file.copy()?;
+        file.poke(entry(0, 1), &[0xf3]);
+        file.poke(entry(1, 0), &[2]);
+        store.needs_reload = true;
+        assert_eq!(store.refresh(), Err(EIO));
+        assert!(store.needs_reload);
+        assert_eq!(store.generation, before_gen);
+        assert_eq!(store.slots[0].kind, 0xf1);
+        assert_eq!(store.slots[1].kind, 0xf2);
+
+        // Also check Damage::Duplicate and Damage::Intent after valid earlier slots.
+        file.bytes
+            .borrow_mut()
+            .copy_from_slice(&backup.bytes.borrow());
+        file.poke(entry(0, 1), &[0xf3]);
+        file.poke(entry(1, 1), &[0xf3]);
+        assert_eq!(store.refresh(), Err(EIO));
+        assert_eq!(store.slots[0].kind, 0xf1);
+        assert_eq!(store.slots[1].kind, 0xf2);
+
+        file.bytes
+            .borrow_mut()
+            .copy_from_slice(&backup.bytes.borrow());
+        file.poke(entry(0, 1), &[0xf3]);
+        file.poke(SB_INTENT_KIND, &[INTENT_WRITE]);
+        file.poke(SB_INTENT_SLOT, &0u16.to_le_bytes());
+        file.poke(SB_INTENT_TYPE, &[0xf4]);
+        assert_eq!(store.refresh(), Err(EIO));
+        assert_eq!(store.slots[0].kind, 0xf1);
+        assert_eq!(store.slots[1].kind, 0xf2);
         Ok(())
     }
 }
