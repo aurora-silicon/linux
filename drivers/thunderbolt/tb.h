@@ -789,6 +789,7 @@ bool tb_xdp_noirq_request(enum tb_xdp_type type);
 int tb_xdp_properties_request(struct tb_ctl *ctl, u64 route,
 			      const uuid_t *src_uuid, const uuid_t *dst_uuid,
 			      int retry, u32 **block, u32 *generation);
+void tb_switch_default_link_ports(struct tb_switch *sw);
 #endif
 #if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
 struct tb_tunnel;
