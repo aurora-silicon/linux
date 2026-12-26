@@ -4791,10 +4791,8 @@ pub(crate) fn m5_history_slot(
 }
 
 pub(crate) const fn sksm_ring_ptes(spec: &ChipSpec) -> (u64, u64) {
-    if spec.is_sksm_v26b123() {
+    if spec.is_sksm_v26b123() || spec.is_m5_family() {
         (PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW)
-    } else if spec.is_m5_family() {
-        (PTE_FW_CACHED_RW, PTE_GPU_FW_SHARED_RW)
     } else { (PTE_FW_CACHED_RW, PTE_FW_CACHED_RW) }
 }
 
@@ -7276,9 +7274,7 @@ impl Firmware {
             push_buf(&mut owned._objs, self.pool.alloc(0x10000, PTE_FW_SHARED_RW)?)?;
         let (bundle_pte, completion_pte) = sksm_ring_ptes(self.spec);
         let bundle_idx = owned._objs.len();
-        let bundle_obj = if is_m5 {
-            self.pool.alloc(bundle_size, bundle_pte)?
-        } else { self.pool.alloc_raw_wc(bundle_size, bundle_pte, true)? };
+        let bundle_obj = self.pool.alloc_raw_wc(bundle_size, bundle_pte, true)?;
         owned.data.bundle = push_buf(&mut owned._objs, bundle_obj)?;
         owned.bundle_idx = Some(bundle_idx);
         owned.data.priv_cluster = push_buf(&mut owned._objs, wc(priv_size)?)?;
@@ -7290,7 +7286,6 @@ impl Firmware {
                 clean_len += 1;
             }
         };
-        if is_m5 { mark_clean(bundle_idx); }
         if cal.is_some() {
             let mut views = KVec::with_capacity(5, GFP_KERNEL)?;
             for _ in 0..5 { views.push(page()?, GFP_KERNEL)?; }
@@ -10982,45 +10977,69 @@ impl Firmware {
         }
     }
 
-    pub(crate) fn sksm_submit_m5_compute(
-        &self, qid: u32, ring_low_va: u64, prio: u8, configure: bool, advance: bool,
+    /// Publish an M5 compute work slot and its KSM host-port configure/advance
+    /// under a single `sksm_tx` lock hold so KSM MMIO always lands before the
+    /// work-ring producer pointer becomes visible to firmware or sibling queues.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_sksm_m5_compute_work_slot(
+        &self, room: &mut RingRoom<'_>, queue_va: u64, qid: u32, items_end: u16, first: bool,
+        ring_low_va: u64, prio: u8, configure: bool, advance: bool,
     ) -> Result {
-        if self.spec.is_j813_forms() { return Ok(()); }
-        if qid >= 128 || self.sgx_base.is_null()
-            || self.sgx_size <= (regs::SGX_G17_GATING_CTRL + 4) as u64 { return Err(EINVAL); }
-        let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
-        let payload = (3u64 << 60) | (ring_low_va & 0x0000_07ff_ffff_ffe0) | ksm_prio_term(prio);
-        let (low, high) = qid_mask(qid);
+        let do_ksm = !self.spec.is_j813_forms() && (configure || advance);
+        if do_ksm && (qid >= 128 || self.sgx_base.is_null()
+            || self.sgx_size <= (regs::SGX_G17_GATING_CTRL + 4) as u64)
+        {
+            return Err(EINVAL);
+        }
         let newly_held = {
-            let _tx = self.sksm_tx.lock();
-            // SAFETY: bounds checked above.
+            let mut tx = self.sksm_tx.lock();
+            let ch = room.take(&mut tx.work_reserved);
+            let prod = tx.work_prod[ch] & 0xff;
+            // SAFETY: `try_reserve` checked the ring; `prod < 256`.
             unsafe {
-                let wr64 = |off: usize, val: u64| {
-                    core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
-                };
-                let already_held = self.hold_m5_gating_locked(false);
-                if configure {
-                    wr64(0x21080, high);
-                    wr64(0x21078, low);
-                    wr64(0x4090, tag);
-                    wr64(0x4098, payload);
-                    wr64(0x21070, high);
-                    wr64(0x21068, low);
-                }
-                if advance {
-                    self.m5_ksm_advance_locked(qid);
-                    if !already_held {
-                        self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
-                        self.m5_gating_held.store(true, Ordering::Release);
-                        self.debugfs_state.set_gating_held(true);
-                    }
-                }
-                shim::dsb_sy();
-                if !advance && !already_held {
-                    self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x4, 0, true);
-                }
-                advance && !already_held
+                Self::write_work_slot(
+                    tx.work_rings[ch], prod, queue_va, (ch % 3) as u32, qid, items_end, first,
+                );
             }
+            let newly_held = if do_ksm {
+                let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
+                let payload =
+                    (3u64 << 60) | (ring_low_va & 0x0000_07ff_ffff_ffe0) | ksm_prio_term(prio);
+                let (low, high) = qid_mask(qid);
+                shim::dsb_sy();
+                // SAFETY: `sgx_base`/`sgx_size` bounds checked above; `sksm_tx` is held.
+                unsafe {
+                    let wr64 = |off: usize, val: u64| {
+                        core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
+                    };
+                    let already_held = self.hold_m5_gating_locked(false);
+                    if configure {
+                        wr64(0x21080, high);
+                        wr64(0x21078, low);
+                        wr64(0x4090, tag);
+                        wr64(0x4098, payload);
+                        wr64(0x21070, high);
+                        wr64(0x21068, low);
+                    }
+                    if advance {
+                        self.m5_ksm_advance_locked(qid);
+                        if !already_held {
+                            self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
+                            self.m5_gating_held.store(true, Ordering::Release);
+                            self.debugfs_state.set_gating_held(true);
+                        }
+                    }
+                    shim::dsb_sy();
+                    if !advance && !already_held {
+                        self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x4, 0, true);
+                    }
+                    advance && !already_held
+                }
+            } else {
+                false
+            };
+            Self::publish_work_prod(&mut tx, ch, (prod + 1) & 0xff);
+            newly_held
         };
         self.arm_m5_gating_idle_if_needed(newly_held);
         Ok(())
@@ -11030,21 +11049,18 @@ impl Firmware {
     /// `ring` is a live 256-slot SKSM work ring and `prod < 256`.
     #[allow(clippy::too_many_arguments)]
     unsafe fn write_work_slot(
-        &self, ring: *mut SksmWorkSlot, prod: u32, queue_va: u64, dm: u32, qid: u32, items_end: u16,
+        ring: *mut SksmWorkSlot, prod: u32, queue_va: u64, dm: u32, qid: u32, items_end: u16,
         first: bool,
     ) {
         // SAFETY: as the caller guarantees.
         unsafe {
             let slot = ring.add(prod as usize);
-            core::ptr::write_bytes(slot, 0, 1);
+            core::ptr::write_volatile(&raw mut (*slot).unk_00, 0);
             core::ptr::write_volatile(&raw mut (*slot).queue_va, queue_va.to_le());
             core::ptr::write_volatile(&raw mut (*slot).data_master, dm.to_le());
             core::ptr::write_volatile(&raw mut (*slot).items_end, items_end.to_le());
             core::ptr::write_volatile(&raw mut (*slot).qid, qid as u8);
             core::ptr::write_volatile(&raw mut (*slot).first, u8::from(first));
-            if self.spec.is_m5_family() {
-                shim::clean_range_nodsb(slot.cast(), core::mem::size_of::<SksmWorkSlot>());
-            }
         }
     }
 
@@ -11065,7 +11081,7 @@ impl Firmware {
         let prod = tx.work_prod[ch] & 0xff;
         // SAFETY: `try_reserve` checked the ring; `prod < 256`.
         unsafe {
-            self.write_work_slot(
+            Self::write_work_slot(
                 tx.work_rings[ch], prod, queue_va, (ch % 3) as u32, qid, items_end, first,
             );
         }
@@ -11088,8 +11104,8 @@ impl Firmware {
         let st_ta = tx.work_states[ch_ta];
         // SAFETY: `try_reserve` checked both rings; `p_fs, p_ta < 256` and `work_states` are live.
         unsafe {
-            self.write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
-            self.write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
+            Self::write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
+            Self::write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
             tx.work_prod[ch_fs] = next_fs;
             tx.work_prod[ch_ta] = next_ta;
             // Full-system store barrier orders both work slots (and prior item-ring / producer
@@ -11114,8 +11130,8 @@ impl Firmware {
         let p1 = (p0 + 1) & 0xff;
         // SAFETY: `try_reserve` checked the ring; `p0, p1 < 256`.
         unsafe {
-            self.write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, first);
-            self.write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, first);
+            Self::write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, first);
+            Self::write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, first);
         }
         Self::publish_work_prod(&mut tx, ch, (p0 + 2) & 0xff);
     }

@@ -786,8 +786,42 @@ mod tests {
             fw::render_queue_pte(single, 0) => uat::PTE_FW_SHARED_RW,
             fw::sksm_ring_ptes(g17p) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW));
         for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
-            eqs!(fw::sksm_ring_ptes(spec) => (uat::PTE_FW_CACHED_RW, uat::PTE_GPU_FW_SHARED_RW));
+            eqs!(fw::sksm_ring_ptes(spec) => (uat::PTE_FW_SHARED_RW, uat::PTE_GPU_FW_SHARED_RW));
         }
+    }
+
+    #[test]
+    fn test_m5_sksm_activation_and_ksm_reconfig() {
+        // M5 replaces the active priority bit so switching prio 2 -> 3 -> 2
+        // re-signals `first = true` on returning to prio 2.
+        let (f0, s0) = queue::sksm_work_ring_activation(0, 2, true);
+        let (f1, s1) = queue::sksm_work_ring_activation(s0, 2, true);
+        let (f2, s2) = queue::sksm_work_ring_activation(s1, 3, true);
+        let (f3, s3) = queue::sksm_work_ring_activation(s2, 2, true);
+        eqs!((f0, s0) => (true, 1u8 << 2), (f1, s1) => (false, 1u8 << 2),
+            (f2, s2) => (true, 1u8 << 3), (f3, s3) => (true, 1u8 << 2));
+        // Non-M5 keeps the visited ring bitmask.
+        let (g0, gs0) = queue::sksm_work_ring_activation(0, 2, false);
+        let (g1, gs1) = queue::sksm_work_ring_activation(gs0, 3, false);
+        let (g2, gs2) = queue::sksm_work_ring_activation(gs1, 2, false);
+        eqs!((g0, gs0) => (true, 1u8 << 2), (g1, gs1) => (true, (1u8 << 2) | (1u8 << 3)),
+            (g2, gs2) => (false, (1u8 << 2) | (1u8 << 3)));
+        // M5 compute KSM configure triggers on cold install, priority switch,
+        // sleep epoch change, or ring re-activation, not on steady same-prio kicks.
+        checks!(
+            queue::m5_compute_ksm_configure(true, false, false, Some(2), 2),
+            queue::m5_compute_ksm_configure(false, true, false, Some(2), 2),
+            queue::m5_compute_ksm_configure(false, false, true, Some(2), 2),
+            queue::m5_compute_ksm_configure(false, false, false, None, 2),
+            queue::m5_compute_ksm_configure(false, false, false, Some(2), 3),
+            !queue::m5_compute_ksm_configure(false, false, false, Some(2), 2),
+        );
+        // M5 render pair KSM rewrite invalidates only when replacing a prior registration.
+        checks!(
+            !queue::m5_render_ksm_invalidate(None, 2),
+            !queue::m5_render_ksm_invalidate(Some(2), 2),
+            queue::m5_render_ksm_invalidate(Some(2), 3),
+        );
     }
 
     #[test]

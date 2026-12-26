@@ -1203,6 +1203,40 @@ pub(crate) const fn sksm_render_cfg_identity_update(is_first: bool, needs_reconf
     is_first || needs_reconfig
 }
 
+/// Compute work-slot `first` and updated `started` ring mask for `prio`.
+/// M5 tracks only the active priority ring so switching `prio A -> B -> A`
+/// re-signals activation on return to `A`; older SKSM keeps the visited set.
+#[inline]
+pub(crate) const fn sksm_work_ring_activation(started: u8, prio: u8, is_m5: bool) -> (bool, u8) {
+    let ring = 1u8 << (prio & 3);
+    let first = (started & ring) == 0;
+    let next = if is_m5 { ring } else { started | ring };
+    (first, next)
+}
+
+/// Whether an M5 compute host-port transaction must rewrite the KSM queue
+/// configuration before advancing.
+#[inline]
+pub(crate) const fn m5_compute_ksm_configure(
+    is_first: bool, sleep_reconfig: bool, work_first: bool, registered: Option<u8>, prio: u8,
+) -> bool {
+    let matches = match registered {
+        Some(p) => p == prio,
+        None => false,
+    };
+    is_first || sleep_reconfig || work_first || !matches
+}
+
+/// Whether an M5 render pair KSM configuration rewrite must invalidate a
+/// prior priority registration (`0x21080`/`0x21078`) before programming `prio`.
+#[inline]
+pub(crate) const fn m5_render_ksm_invalidate(registered: Option<u8>, prio: u8) -> bool {
+    match registered {
+        Some(p) => p != prio,
+        None => false,
+    }
+}
+
 pub(crate) fn may_defer_doorbell(
     batch: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
 ) -> bool {
@@ -4567,7 +4601,6 @@ impl SksmComputeGraph {
         cmd::put_sksm_queue_record_policy(rec, self.is_m5, policy);
         self.graph.clean_range(0, 0xc0);
         self.policy = *policy;
-        if self.is_m5 { self.m5_installed = false; }
         self.needs_reconfig = true;
     }
     fn set_owner(&mut self, owner_pid: u32) {
@@ -9718,6 +9751,12 @@ impl Queue {
             let mut room = self.fw.reserve_room(SubmitRing::Sksm(usize::from(prio) * 3 + 2), 1)?;
             let _gate = self.fw.enter_kick_gate()?;
             if self.fw.reset_generation() != rgen { return Ok(Install::Recovered); }
+            let cur_sleep_epoch = self.fw.sleep_epoch();
+            let sleep_reconfig = sc.registered_sleep_epoch != cur_sleep_epoch;
+            if sleep_reconfig {
+                sc.registered = None;
+                sc.registered_sleep_epoch = cur_sleep_epoch;
+            }
             let (reconfig, cfg_va) = (sc.m5_installed, sc.records.gpu_va);
             // SAFETY: `records.cpu` covers `0xc0` bytes.
             unsafe {
@@ -9731,12 +9770,19 @@ impl Queue {
             }
             sc.append_item(cfg_va);
             sc.publish_item_prod();
-            self.fw.submit_sksm_work_slot(
-                &mut room, sc.graph.gpu_va, qid, sc.item_prod as u16, !reconfig,
+            let (ring_first, next_started) = sksm_work_ring_activation(sc.started, prio, true);
+            let work_first = !reconfig || ring_first;
+            let configure = m5_compute_ksm_configure(
+                !reconfig, sleep_reconfig, work_first, sc.registered, prio,
             );
-            if !crate::chip::m5_board().j813_forms {
-                let _ = self.fw.sksm_submit_m5_compute(qid, sc.kick_gva, prio, !reconfig, false);
-            }
+            self.fw.published_or_lost(
+                self.fw.submit_sksm_m5_compute_work_slot(
+                    &mut room, sc.graph.gpu_va, qid, sc.item_prod as u16, work_first,
+                    sc.kick_gva, prio, configure, false,
+                ),
+                "M5 compute install host port refused",
+            );
+            sc.started = next_started;
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "M5 compute install doorbell refused",
             );
@@ -9786,12 +9832,12 @@ impl Queue {
             sr.append_ta_item(ta_cfg_va);
             sr.append_fs_item(fs_cfg_va);
             sr.publish_item_prods();
-            let ring = 1u8 << prio;
+            let (work_first, next_started) = sksm_work_ring_activation(sr.started, prio, true);
             self.fw.submit_sksm_work_pair_m5(
                 &mut room, sr.fs_qva, sr.fs_qid, sr.fs_item_prod as u16,
-                sr.ta_qva, sr.ta_qid, sr.ta_item_prod as u16, sr.started & ring == 0,
+                sr.ta_qva, sr.ta_qid, sr.ta_item_prod as u16, work_first,
             );
-            sr.started |= ring;
+            sr.started = next_started;
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "M5 render install doorbell refused",
             );
@@ -10715,24 +10761,30 @@ impl Queue {
         sc.rec_item_end[rslot] = Some(sc.item_prod);
         sc.desc_item_end[dslot] = Some(sc.item_prod);
         let m5_host = is_m5 && !j813;
-        let ring = if m5_host { 0 } else { 1u8 << prio };
-        self.fw.submit_sksm_work_slot(
-            sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16,
-            !m5_host && sc.started & ring == 0,
-        );
         let next = cmds.get(ci + 1);
         let defer = if !m5_host {
-            sc.started |= ring;
+            let (work_first, next_started) = sksm_work_ring_activation(sc.started, prio, false);
+            self.fw.submit_sksm_work_slot(
+                sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16, work_first,
+            );
+            sc.started = next_started;
             if !is_m5 && sc.grown_pool.is_some() { sc.grown_pool_last_pub_ns = pub_now; }
             let busy = !parent_retired && next_shares_split_doorbell(true, next);
             may_defer_doorbell(true, busy, next, false)
         } else {
+            let (work_first, next_started) = sksm_work_ring_activation(sc.started, prio, true);
+            let configure = m5_compute_ksm_configure(
+                is_first, sleep_reconfig, work_first, sc.registered, prio,
+            );
             self.fw.published_or_lost(
-                self.fw.sksm_submit_m5_compute(
-                    comp_qid, sc.kick_gva, prio, is_first || sleep_reconfig, true,
+                self.fw.submit_sksm_m5_compute_work_slot(
+                    sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16, work_first,
+                    sc.kick_gva, prio, configure, true,
                 ),
                 "M5 compute host port refused",
             );
+            sc.started = next_started;
+            sc.registered = Some(prio);
             self.fw.note_m5_submission_history(1);
             may_defer_doorbell(is_m5, !parent_retired, next, drained)
         };
@@ -11930,6 +11982,7 @@ impl Queue {
             shim::dsb_sy();
             publish_qos(sr);
             let configure = sr.registered != Some(prio);
+            let invalidate = m5_render_ksm_invalidate(sr.registered, prio);
             let host_only_done = if m5_pair_busy && !configure && !g17d {
                 db.flush();
                 // SAFETY: `fs_support` & `ta_support` cover `SKSM_SUPPORT_STAMP_OFF`.
@@ -11944,7 +11997,8 @@ impl Queue {
                 )
             } else {
                 self.fw.sksm_submit_m5_render_pair(
-                    sr.fs_qid, sr.fs_kick_gva, sr.ta_qid, sr.ta_kick_gva, prio, configure, false,
+                    sr.fs_qid, sr.fs_kick_gva, sr.ta_qid, sr.ta_kick_gva, prio, configure,
+                    invalidate,
                 );
                 sr.registered = Some(prio);
                 false
@@ -11955,12 +12009,14 @@ impl Queue {
                 sr.append_ta_item(ta_ann_va);
                 sr.append_fs_item(fs_ann_va);
                 sr.publish_item_prods();
+                let (work_first, next_started) = sksm_work_ring_activation(sr.started, prio, true);
                 sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
                 sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
                 self.fw.submit_sksm_work_pair_m5(
                     sk_room, sr.fs_qva, sr.fs_qid, sr.fs_item_prod as u16, sr.ta_qva, sr.ta_qid,
-                    sr.ta_item_prod as u16, false,
+                    sr.ta_item_prod as u16, work_first,
                 );
+                sr.started = next_started;
                 self.fw.note_m5_submission_history(2);
                 db.publish(
                     DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(true, false), prio },
@@ -13654,6 +13710,7 @@ impl Queue {
                                 );
                                 sc.needs_reconfig = true;
                                 sc.registered = None;
+                                sc.started = 0;
                                 sc.kick_parent.clear();
                             }
                             match self.install_m5_compute(
