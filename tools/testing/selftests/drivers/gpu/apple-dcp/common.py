@@ -5,10 +5,12 @@ from pathlib import Path
 import hashlib, json, os, re, shlex, subprocess
 
 # The Type-C display fabric moved from dcp.c to dcp-fabric.c, and the external
-# link to dcp-ext-link.c; the ATC PHY's types and register helpers moved from
-# atc.c to atc-internal.h. Extract from each group as one unit so a definition is
-# found whichever file holds it.
+# link to dcp-ext-link.c; AFK split into afk.c, afk-compact.c, afk-epic.c and
+# afk-cmd.c; the ATC PHY's types and register helpers moved from atc.c to
+# atc-internal.h. Extract from each group as one unit so a definition is found
+# whichever file holds it.
 DCP_UNITS = ('dcp-fabric.c', 'dcp-ext-link.c')
+AFK_UNITS = ('afk-compact.c', 'afk-epic.c', 'afk-cmd.c', 'afk-internal.h')
 _read_text = Path.read_text
 
 
@@ -16,6 +18,10 @@ def _read_dcp_unit(self, *args, **kwargs):
     text = _read_text(self, *args, **kwargs)
     if self.name == 'dcp.c' and self.parent.name == 'apple':
         for unit in map(self.with_name, DCP_UNITS):
+            if unit.exists():
+                text += '\n' + _read_text(unit, *args, **kwargs)
+    if self.name == 'afk.c' and self.parent.name == 'apple':
+        for unit in map(self.with_name, AFK_UNITS):
             if unit.exists():
                 text += '\n' + _read_text(unit, *args, **kwargs)
     internal = self.with_name('atc-internal.h')
