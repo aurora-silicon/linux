@@ -362,7 +362,7 @@ File                                            Content
 ==============================================  ===============================
 ``ane_drv.c``, ``ane_tm.c``, ``ane_dart.c``     H13
 ``ane_perf.c``, ``ane_boost.c``                 H13 clocks and CPU floor
-``ane_t6021_rtclient_main.c``                   choice of the path, and H14
+``ane_t6021_rtclient_*.c``                      choice of the path, and H14
 ``ane_t6021_fwload.c``, ``ane_t6021_boot.c``    H14 firmware file and start
 ``ane_fw_platform.c``                           chip data, hand-off checks
 ``ane_h16_backend.c``, ``ane_h16_boot.h``       preload path
