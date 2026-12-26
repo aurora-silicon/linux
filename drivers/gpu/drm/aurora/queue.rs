@@ -740,11 +740,25 @@ pub(crate) fn classic_ct_wait(owner: Option<u32>, fs_wait: Option<u32>) -> Optio
 }
 
 /// Whether a compute command's barrier on a Classic render also holds until firmware is done with
-/// the render's job, not only until its fragment stamp. The fragment stamp already covers what the
-/// render wrote, so only an InitBM holds, on the render waited for or on any in flight. The barrier
-/// from compute to render never holds on G15 outside an InitBM either.
-pub(crate) const fn classic_fs_compute_hold(producer_initbm: bool, initbm_live: bool) -> bool {
-    producer_initbm || initbm_live
+/// the render's job (type 1), rather than waiting on its fragment stamp alone (type 0). Compute to
+/// render uses type 0 outside InitBM, and G15 Classic firmware requires at least one cross-engine
+/// direction to hold (matching `g15/hw.rs: CROSS_ENGINE_HOLD` and `g16/hw.rs: cross_engine_hold`),
+/// so `ClassicWireAbi::G15` always holds on `FS -> Compute` while `ClassicWireAbi::G16` holds only
+/// around an InitBM.
+pub(crate) const fn classic_fs_compute_hold(
+    is_g15_abi: bool, producer_initbm: bool, initbm_live: bool,
+) -> bool {
+    is_g15_abi || producer_initbm || initbm_live
+}
+
+/// Whether a same-ring self-event render barrier (`TA -> TA` on `CL_R_TA_RING_OFF` or `FS -> FS`
+/// on `CL_R_FS_RING_OFF`) holds the predecessor job (type 1) rather than waiting on its stamp
+/// alone (type 0). On `ClassicWireAbi::G15`, same-ring `TA -> TA` and `FS -> FS` barriers always
+/// use type 1 (`g15/engine.rs`), never type 0.
+pub(crate) const fn classic_self_ring_hold(
+    is_g15_abi: bool, init_buffer: bool, initbm_live: bool,
+) -> bool {
+    is_g15_abi || init_buffer || initbm_live
 }
 
 /// The later of the renders the two stages of a HAL200 render name, unless it has retired.
@@ -10253,7 +10267,9 @@ impl Queue {
         let c_head_before = pipe.head;
         let mut c_head = c_head_before;
         if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
-            let hold = classic_fs_compute_hold(fs_had_initbm, self.fw.classic_initbm_in_flight());
+            let hold = classic_fs_compute_hold(
+                is_g15_abi, fs_had_initbm, self.fw.classic_initbm_in_flight(),
+            );
             // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
@@ -10981,7 +10997,8 @@ impl Queue {
             unsafe {
                 push_classic_barrier(
                     rw, ta_bar_off, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                    rrefs.fw_stamp[1], target, pipe.fs_event_id, target_stamp, initbm_live,
+                    rrefs.fw_stamp[1], target, pipe.fs_event_id, target_stamp,
+                    acq.init_buffer || initbm_live,
                 );
             }
         }
@@ -11017,7 +11034,7 @@ impl Queue {
                 push_classic_barrier(
                     rw, ta_bar_off + 0x80, rgc, CL_R_TA_RING_OFF, &mut ta_head,
                     rrefs.fw_stamp[0], target, pipe.ta_event_id, target_stamp,
-                    initbm_live,
+                    classic_self_ring_hold(is_g15_abi, acq.init_buffer, initbm_live),
                 );
             }
         }
@@ -11072,7 +11089,7 @@ impl Queue {
                 push_classic_barrier(
                     rw, fs_bar_off + 0x40, rgc, CL_R_FS_RING_OFF, &mut fs_head,
                     rrefs.fw_stamp[1], target, pipe.fs_event_id, target_stamp,
-                    acq.init_buffer || initbm_live,
+                    classic_self_ring_hold(is_g15_abi, acq.init_buffer, initbm_live),
                 );
             }
         }

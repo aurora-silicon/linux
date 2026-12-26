@@ -2318,25 +2318,56 @@ mod tests {
         checks!(tr.initbm_blocker().is_none(), !tr.engine_busy(&mut wait));
     }
 
-    /// Compute behind a Classic render waits for its fragment stamp alone, and for its job too
-    /// (+0x3c) only around InitBM.
+    /// Compute behind a Classic render holds the render job (+0x3c = 1) on the G15 wire ABI
+    /// (never type 0 in both cross-engine directions) and around InitBM, downgrading to stamp-only
+    /// (+0x3c = 0) on Classic G16 outside InitBM.
     #[test]
     fn test_classic_fs_compute_barrier_type() {
-        let record = |producer_initbm, initbm_live| {
+        let record = |is_g15_abi, producer_initbm, initbm_live| {
             let mut b = [0xffu8; 0x40];
-            let hold = queue::classic_fs_compute_hold(producer_initbm, initbm_live);
+            let hold = queue::classic_fs_compute_hold(is_g15_abi, producer_initbm, initbm_live);
             cmd::encode_classic_barrier(&mut b, 0xffff_ff80_0012_3400, 0x500, 1, 0x700, hold);
             b
         };
         let word = |b: &[u8; 0x40], at: usize| {
             u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
         };
-        let stamp_only = record(false, false);
+        let stamp_only = record(false, false, false);
         eqs!(word(&stamp_only, 0) => 4, word(&stamp_only, 0x14) => 0x500,
              word(&stamp_only, 0x20) => 1, word(&stamp_only, 0x24) => 0x700,
              word(&stamp_only, 0x3c) => 0);
-        for (producer_initbm, initbm_live) in [(true, false), (false, true), (true, true)] {
-            let held = record(producer_initbm, initbm_live);
+        for (is_g15_abi, producer_initbm, initbm_live) in [
+            (false, true, false), (false, false, true), (false, true, true),
+            (true, false, false), (true, true, false), (true, false, true), (true, true, true),
+        ] {
+            let held = record(is_g15_abi, producer_initbm, initbm_live);
+            eqs!(word(&held, 0x3c) => 1);
+            checks!(held[..0x3c] == stamp_only[..0x3c]);
+        }
+    }
+
+    /// Same-ring self-event barriers (`TA -> TA` and `FS -> FS`) always hold (+0x3c = 1) on the
+    /// G15 wire ABI and around InitBM, while Classic G16 keeps stamp-only outside InitBM.
+    #[test]
+    fn test_classic_self_ring_barrier_type() {
+        let record = |is_g15_abi, init_buffer, initbm_live| {
+            let mut b = [0xffu8; 0x40];
+            let hold = queue::classic_self_ring_hold(is_g15_abi, init_buffer, initbm_live);
+            cmd::encode_classic_barrier(&mut b, 0xffff_ff80_0012_3400, 0x500, 0x75, 0x700, hold);
+            b
+        };
+        let word = |b: &[u8; 0x40], at: usize| {
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        };
+        let stamp_only = record(false, false, false);
+        eqs!(word(&stamp_only, 0) => 4, word(&stamp_only, 0x14) => 0x500,
+             word(&stamp_only, 0x20) => 0x75, word(&stamp_only, 0x24) => 0x700,
+             word(&stamp_only, 0x3c) => 0);
+        for (is_g15_abi, init_buffer, initbm_live) in [
+            (false, true, false), (false, false, true), (false, true, true),
+            (true, false, false), (true, true, false), (true, false, true), (true, true, true),
+        ] {
+            let held = record(is_g15_abi, init_buffer, initbm_live);
             eqs!(word(&held, 0x3c) => 1);
             checks!(held[..0x3c] == stamp_only[..0x3c]);
         }
