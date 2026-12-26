@@ -1986,7 +1986,7 @@ mod tests {
             eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
         }
         /* Stock's tile buffers: 128 KiB on M6 (G18G), 64 KiB on M5,
-         * 32 KiB on G13/G14, G15G and G15C, 48 KiB on G15S, G16G, G16S, G16C and G17P. */
+         * 32 KiB on G13/G14, G15G and G15D, 48 KiB on G15S, G15C, G16G, G16S, G16C and G17P. */
         for c in crate::chip::CHIPS.iter() {
             let want = if c.is_hal400() {
                 131072
@@ -2541,9 +2541,9 @@ mod tests {
         for (id, takes, ctakes) in [
             (0x8122, COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6030, COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6031, BASE_COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6031, COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6032, BASE_COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6034, BASE_COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6034, COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x8132, COMMON | SPLIT, AS_BUILD | NO_QUERY),
             (0x8140, COMMON | SPLIT, AS_BUILD | NO_QUERY),
             (
@@ -13195,9 +13195,9 @@ mod tests {
         assert!(spec.is_classic());
         assert!(spec.is_classic_g15());
         assert!(spec.is_multicluster_host_block());
-        assert_eq!(spec.max_tile_buffer_bytes, 32768);
-        assert_eq!(spec.max_mesh_workgroups, 0);
-        assert!(!ring::render_ray(spec));
+        assert_eq!(spec.max_tile_buffer_bytes, 49152);
+        assert_eq!(spec.max_mesh_workgroups, 128);
+        assert!(ring::render_ray(spec));
         assert_eq!(spec.classic_compute_seeds(), 32768);
         assert_eq!(spec.classic_compute_ctx_bytes(), 0x80000);
         let prof = abi::select_profile(spec, None);
@@ -13548,8 +13548,9 @@ mod tests {
         assert!(spec.is_classic());
         assert!(spec.is_classic_g15());
         assert!(spec.is_multicluster_host_block());
-        assert_eq!(spec.max_tile_buffer_bytes, 32768);
-        assert_eq!(spec.max_mesh_workgroups, 0);
+        assert_eq!(spec.max_tile_buffer_bytes, 49152);
+        assert_eq!(spec.max_mesh_workgroups, 128);
+        assert!(ring::render_ray(spec));
         assert_eq!(spec.classic_compute_seeds(), 32768);
         assert_eq!(spec.classic_compute_ctx_bytes(), 0x80000);
         let prof = abi::select_profile(spec, None);
@@ -18841,8 +18842,11 @@ mod tests {
         assert!(g16g.is_classic() && g16g.max_mesh_workgroups > 0);
         assert!(ring::RenderLimits::of(g16g).render_flags & MESH != 0);
         let g15c = ok!(chip::lookup_by_id(0x6031));
-        assert!(g15c.is_classic() && g15c.max_mesh_workgroups == 0);
-        assert_eq!(ring::RenderLimits::of(g15c).render_flags & MESH, 0);
+        assert!(g15c.is_classic() && g15c.max_mesh_workgroups == 128);
+        assert!(ring::RenderLimits::of(g15c).render_flags & MESH != 0);
+        let g15d = ok!(chip::lookup_by_id(0x6032));
+        assert!(g15d.is_classic() && g15d.max_mesh_workgroups == 0);
+        assert_eq!(ring::RenderLimits::of(g15d).render_flags & MESH, 0);
         let m5 = ok!(chip::lookup_by_id(0x6050));
         assert!(m5.is_m5_family() && m5.max_mesh_workgroups == 0);
         assert!(ring::RenderLimits::of(m5).render_flags & MESH != 0);
