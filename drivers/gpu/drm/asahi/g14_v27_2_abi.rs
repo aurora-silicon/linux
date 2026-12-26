@@ -2049,6 +2049,85 @@ pub(crate) const POWER_SEQUENCE: usize = 0x5c4;
 pub(crate) const POWER_LIMIT_LOSS: usize = 0x558;
 pub(crate) const POWER_AVERAGE_MW: usize = 0x5e4;
 
+/// How long the GPU must have had no work before its busy share is zero by itself. The power
+/// tick stops with the GPU, so the last period's words would otherwise stay for good. A
+/// display policy, not a hardware value: longer than the gaps between the frames of anything
+/// that draws at 10 Hz or more, whose share must not drop to zero in between, and short enough
+/// for a monitor that reads once a second.
+pub(crate) const USAGE_IDLE_NS: i64 = 100_000_000;
+
+/// What `agx_stats` shows of the last power tick, each `None` when its word is out of range.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Usage {
+    /// The GPU's busy share, percent.
+    pub(crate) busy: Option<u32>,
+    /// The performance state the firmware last set; 0 is off.
+    pub(crate) state: Option<u32>,
+    /// The operating point the firmware asked for, in hundredths of a state.
+    pub(crate) target: Option<u32>,
+    /// The firmware's GPU power of the last period, mW.
+    pub(crate) power_mw: u32,
+}
+
+impl Usage {
+    /// From the words of the last tick. A GPU that is off or `idle` (without work for
+    /// [`USAGE_IDLE_NS`]) is neither busy nor drawing: its words are left over.
+    pub(crate) fn new([busy_pct, state, target, power_mw]: [u32; 4], top: u32, idle: bool) -> Self {
+        let idle = idle || state == 0;
+        Self {
+            busy: if idle { Some(0) } else { (busy_pct <= 100).then_some(busy_pct) },
+            state: (state <= top).then_some(state),
+            target: (target <= top.saturating_mul(100)).then_some(target),
+            power_mw: if idle { 0 } else { power_mw },
+        }
+    }
+}
+
+/// Tells whether the power tick's words are of now, from its sequence count: a consistent copy
+/// says nothing about its age.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TickWatch {
+    /// The count when work began after a pause: that tick was before the work.
+    restart: Option<u32>,
+    /// The last count read, and when it was first read.
+    seen: Option<(u32, i64)>,
+}
+
+impl TickWatch {
+    /// Work begins after a pause, with the tick at `sequence`.
+    pub(crate) fn restart(&mut self, sequence: u32) {
+        *self = Self { restart: Some(sequence), seen: None };
+    }
+
+    /// Whether the tick at `sequence`, read at `now` (ns), ran since the work began and is not
+    /// one that a reader already saw [`USAGE_IDLE_NS`] ago.
+    pub(crate) fn fresh(&mut self, sequence: u32, now: i64) -> bool {
+        if self.restart == Some(sequence) {
+            return false;
+        }
+        self.restart = None;
+        match self.seen {
+            Some((seen, since)) if seen == sequence => now - since < USAGE_IDLE_NS,
+            _ => {
+                self.seen = Some((sequence, now));
+                true
+            }
+        }
+    }
+}
+
+/// The frequency of an operating point given in hundredths of a state: between two states the
+/// firmware alternates them by the fraction, so this is their time average. `hz` gives the
+/// frequency of a state.
+pub(crate) fn target_hz(target: u32, hz: impl Fn(u32) -> u64) -> u64 {
+    let (state, part) = (target / 100, u64::from(target % 100));
+    let low = hz(state);
+    if part == 0 {
+        return low;
+    }
+    (low * (100 - part) + hz(state + 1) * part) / 100
+}
+
 #[cfg_attr(not(test), kunit_tests(asahi_g14_fw_queues))]
 #[cfg_attr(test, allow(dead_code))]
 mod tests {
@@ -3707,6 +3786,58 @@ mod tests {
         for code in [5, 10, 15, u32::MAX] {
             assert_eq!(perf_reason(code), "?");
         }
+    }
+
+    #[test]
+    fn usage_is_zero_once_the_gpu_is_off_or_idle() {
+        let usage = |busy, state, idle| Usage::new([busy, state, 100, 900], 6, idle);
+        let u = usage(74, 1, false);
+        assert_eq!((u.busy, u.state, u.power_mw), (Some(74), Some(1), 900));
+        // Idle: the words are left over from the last tick.
+        let u = usage(74, 1, true);
+        assert_eq!((u.busy, u.state, u.power_mw), (Some(0), Some(1), 0));
+        // Off: as well, with work in flight or not.
+        for idle in [false, true] {
+            let u = usage(65, 0, idle);
+            assert_eq!((u.busy, u.state, u.power_mw), (Some(0), Some(0), 0));
+        }
+    }
+
+    #[test]
+    fn usage_drops_words_out_of_range() {
+        assert_eq!(Usage::new([100, 6, 600, 1], 6, false),
+                   Usage { busy: Some(100), state: Some(6), target: Some(600), power_mw: 1 });
+        assert_eq!(Usage::new([101, 7, 601, 1], 6, false),
+                   Usage { busy: None, state: None, target: None, power_mw: 1 });
+    }
+
+    #[test]
+    fn a_tick_counts_only_while_it_is_of_the_work_in_flight() {
+        let mut watch = TickWatch::default();
+        assert!(watch.fresh(8, 0));
+        // Read again soon: still the last tick. Much later: the tick has stopped.
+        assert!(watch.fresh(8, USAGE_IDLE_NS - 1));
+        assert!(!watch.fresh(8, USAGE_IDLE_NS));
+        assert!(watch.fresh(10, USAGE_IDLE_NS));
+        // Work after a pause: the tick from before it never counts, the next one does.
+        watch.restart(10);
+        for now in [USAGE_IDLE_NS, 10 * USAGE_IDLE_NS] {
+            assert!(!watch.fresh(10, now));
+        }
+        assert!(watch.fresh(12, 10 * USAGE_IDLE_NS));
+        // The count may wrap back to the value the work began at.
+        assert!(watch.fresh(10, 20 * USAGE_IDLE_NS));
+    }
+
+    #[test]
+    fn target_frequency_is_the_average_of_the_two_states() {
+        let table = [0, 388_800_000, 486_000_000, 648_000_000];
+        let hz = |state: u32| table.get(state as usize).copied().unwrap_or(0);
+        assert_eq!(target_hz(0, hz), 0);
+        assert_eq!(target_hz(50, hz), 194_400_000);
+        assert_eq!(target_hz(100, hz), 388_800_000);
+        assert_eq!(target_hz(150, hz), 437_400_000);
+        assert_eq!(target_hz(300, hz), 648_000_000);
     }
 
     #[test]

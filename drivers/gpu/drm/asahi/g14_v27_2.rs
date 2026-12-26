@@ -44,9 +44,15 @@ use crate::{
     alloc, event, g14_v27_2_render as render, gem,
     gpu::{self, CommandPool, ComputeJob, GpuManagerG14V13_5, QueueInfo, RootV27_2, POOL_SLOTS},
     gpu::{FirmwareEvent, FRAGMENT, TILER},
+    g17::telemetry::{self, Readout},
     hw, mmu, queue,
     m3::m3_submit::{Command, Packet},
+    stats::{QualifiedReader, StatsSnapshot},
 };
+
+/// `Readout::util_source` for `sysfs.c`: the power controller's GPU-busy percentage, which has
+/// no split into tiler and renderer.
+const UTIL_SOURCE_POWER_TICK: u32 = 3;
 
 /// The recovery handshake is the one G16 answers: share its decisions (which phase the host may
 /// answer, how a snapshot entry decodes, the recovery-storm window) instead of restating them.
@@ -1053,6 +1059,10 @@ struct State {
     auto_pm: g14_v27_2_abi::AutoPmState,
     /// Set while a PMGR fabric/DCS busy reference is held for active GPU work.
     gpu_busy_held: bool,
+    /// When the last command retired; `None` before the first one after a start or a sleep.
+    last_work: Option<Instant<Monotonic>>,
+    /// Whether the power tick's words are of the work in flight.
+    tick: g14_v27_2_abi::TickWatch,
     /// The CLPC low-power GPU cap, told when `gpu_busy_held` changes.
     clpc: Option<ClpcCap>,
     /// The performance state the Globals ceilings hold (the top state until the cap lowers it).
@@ -1152,8 +1162,20 @@ impl State {
         !self.inflight.is_empty() || !self.rendering.is_empty()
     }
 
+    /// Whether the GPU has had no work for `USAGE_IDLE_NS`.
+    fn idle(&self) -> bool {
+        !self.gpu_busy_held && self.last_work.is_none_or(|at| {
+            at.elapsed() >= Delta::from_nanos(g14_v27_2_abi::USAGE_IDLE_NS)
+        })
+    }
+
     fn ensure_gpu_busy(&mut self) -> Result {
         if !self.gpu_busy_held {
+            // The words of the last tick are from before this work. A count that can't be
+            // read keeps `read_stats` from reading the words as well.
+            if let (true, Ok(sequence)) = (self.idle(), self.root.tick_sequence()) {
+                self.tick.restart(sequence);
+            }
             pmgr_gpu_busy_get()?;
             self.gpu_busy_held = true;
             pmp_floor_gpu_activity(true);
@@ -1330,6 +1352,51 @@ impl PinnedDrop for Runtime {
 
 impl Runtime {
     pub(crate) fn healthy(&self) -> bool { self.healthy.load(Ordering::Acquire) }
+
+    /// The busy share, performance state, target and power of the last power tick, and the
+    /// highest frequency (zero once the runtime has stopped).
+    fn read_stats(&self) -> (Readout, u64) {
+        let mut out = Readout {
+            util_source: UTIL_SOURCE_POWER_TICK,
+            busy_status: telemetry::UNSUPPORTED,
+            ..Readout::default()
+        };
+        let mut guard = self.state.lock();
+        let Some(state) = Option::as_mut(&mut *guard) else { return (out, 0) };
+        let top = state.root.top_pstate();
+        let max_hz = state.root.pstate_hz(top);
+        if !self.healthy() || self.asleep.load(Ordering::Acquire) || state.hardware_unreachable {
+            return (out, max_hz);
+        }
+        let Ok(tick) = state.root.usage_words() else { return (out, max_hz) };
+        let idle = state.idle();
+        let now = <Monotonic as kernel::time::ClockId>::ktime_get();
+        let words = match tick {
+            Some((sequence, words)) if idle || state.tick.fresh(sequence, now) => words,
+            _ => {
+                (out.util_status, out.pstate_status) = (telemetry::STALE, telemetry::STALE);
+                (out.power_status, out.requested_status) = (telemetry::STALE, telemetry::STALE);
+                return (out, max_hz);
+            }
+        };
+        let usage = g14_v27_2_abi::Usage::new(words, top, idle);
+        (out.power_status, out.power_mw) = (telemetry::VALID, usage.power_mw);
+        if let Some(busy) = usage.busy {
+            out.util_status = telemetry::VALID;
+            out.device = busy;
+        }
+        if let Some(pstate) = usage.state {
+            out.pstate_status = telemetry::VALID;
+            out.pstate = pstate;
+            out.achieved_frequency_hz = state.root.pstate_hz(pstate);
+        }
+        if let Some(target) = usage.target {
+            out.requested_status = telemetry::VALID;
+            out.requested_frequency_hz =
+                g14_v27_2_abi::target_hz(target, |s| state.root.pstate_hz(s));
+        }
+        (out, max_hz)
+    }
 
     /// Runs the service once more: the DRM scheduler's job timeout calls this, so a command the
     /// firmware never completes still reaches the command timeout.
@@ -1915,6 +1982,7 @@ impl Runtime {
         }
         state.busy &= !(1 << slot);
         state.retired += 1;
+        state.last_work = Some(Instant::<Monotonic>::now());
     }
 
     fn retire_render(&self, state: &mut State) -> Result {
@@ -2838,6 +2906,7 @@ impl Runtime {
             self.asleep.store(false, Ordering::Release);
             return;
         };
+        state.last_work = None;
         #[cfg(CONFIG_APPLE_SOC_SLEEP)]
         if let Some(commit) = state.commit_stop.take() {
             // SAFETY: `dev` was registered in `sleep_prepare`; `commit` stays live until after
@@ -3057,9 +3126,28 @@ impl State {
     }
 }
 
+/// Reads the firmware's last power tick for `agx_stats`, without waking the GPU.
+pub(crate) struct StatsReader(Arc<Runtime>);
+
+impl StatsReader {
+    pub(crate) fn read(&self) -> Readout { self.0.read_stats().0 }
+
+    /// Nothing to end at a system sleep: `Runtime::sleep_complete` does it.
+    pub(crate) fn suspend(&self, _suspended: bool) {}
+
+    pub(crate) fn frequency(&self) -> Option<(Option<u64>, u64)> {
+        let (view, max_hz) = self.0.read_stats();
+        let current = (view.pstate_status == telemetry::VALID
+            && (view.achieved_frequency_hz != 0 || view.pstate == 0))
+            .then_some(view.achieved_frequency_hz);
+        (max_hz != 0).then_some((current, max_hz))
+    }
+}
+
 pub(crate) struct Backend {
     graph: Arc<GpuManagerG14V13_5>,
     runtime: Arc<Runtime>,
+    stats: Arc<StatsSnapshot>,
     ids: gpu::SequenceIDs,
     preempt_bytes: usize,
 }
@@ -3164,6 +3252,8 @@ impl Backend {
             idle_off_allowed,
             auto_pm,
             gpu_busy_held: false,
+            last_work: None,
+            tick: g14_v27_2_abi::TickWatch::default(),
             clpc,
             perf_ceiling,
             firmware_error: None,
@@ -3185,10 +3275,24 @@ impl Backend {
         notify.attach(runtime.clone());
         notify.wake();
         let preempt_bytes = cfg.compute_preempt1_size + 0x20;
+        let stats = match Arc::new(
+            StatsSnapshot {
+                qualified_reader: Some(QualifiedReader::G14(StatsReader(runtime.clone()))),
+                ..Default::default()
+            },
+            GFP_KERNEL,
+        ) {
+            Ok(stats) => stats,
+            Err(e) => {
+                runtime.stop();
+                return Err(e.into());
+            }
+        };
         let backend = match Arc::new(
             Self {
                 graph,
                 runtime: runtime.clone(),
+                stats,
                 ids: gpu::SequenceIDs::default(),
                 preempt_bytes,
             },
@@ -3227,7 +3331,7 @@ impl Drop for Backend {
 }
 
 impl gpu::Gpu for Backend {
-    fn stats_snapshot(&self) -> Option<Arc<crate::stats::StatsSnapshot>> { None }
+    fn stats_snapshot(&self) -> Option<Arc<StatsSnapshot>> { Some(self.stats.clone()) }
     fn as_any(&self) -> &dyn core::any::Any { self }
     fn arc_as_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send> { self as Arc<dyn core::any::Any + Sync + Send> }
     fn manager(&self) -> Option<&dyn gpu::GpuManager> { None }

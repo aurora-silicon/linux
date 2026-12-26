@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* Included by afk.c to exercise the EPIC receive handlers. */
+/* KUnit tests exercising the EPIC and compact receive handlers. */
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/unaligned.h>
+#include <linux/workqueue.h>
+
+#include "afk-internal.h"
 
 static int afk_parser_test_init(struct kunit *test)
 {

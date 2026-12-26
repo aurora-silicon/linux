@@ -634,6 +634,7 @@ mod gpu {{
         }}
         pub fn drain(&self) -> Result {{ Ok(()) }}
         pub fn top_pstate(&self) -> u32 {{ 8 }}
+        pub fn tick_sequence(&self) -> Result<u32> {{ Ok(10) }}
         pub fn set_perf_ceiling(&self, state: u32) -> Result {{
             self.ceiling.store(state, Ordering::SeqCst);
             self.ceiling_writes.fetch_add(1, Ordering::SeqCst);
@@ -1093,6 +1094,9 @@ impl DelayedWork {{
 mod g14_v27_2_abi {{
     {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
 {clpc_ceiling_fn}
+    pub const USAGE_IDLE_NS: i64 = 100_000_000;
+    {extract_item(abi, 'pub(crate) struct TickWatch', attributes=True)}
+    {extract_item(abi, 'impl TickWatch')}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn render_pool_budget(')}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
@@ -1213,6 +1217,8 @@ struct State {{
     waiting_ring: Option<FirmwareWait>,
     recheck: Option<Recheck>,
     gpu_busy_held: bool,
+    last_work: Option<Instant<Monotonic>>,
+    tick: g14_v27_2_abi::TickWatch,
     clpc: Option<ClpcCap>,
     perf_ceiling: u32,
     auto_pm: g14_v27_2_abi::AutoPmState,
@@ -1294,6 +1300,8 @@ impl Runtime {{
                 waiting_ring: None,
                 recheck: Some(Recheck::default()),
                 gpu_busy_held: false,
+                last_work: None,
+                tick: Default::default(),
                 clpc: None,
                 perf_ceiling: 8,
                 auto_pm: g14_v27_2_abi::AutoPmState,
@@ -2217,6 +2225,38 @@ fn test_deferred_fragment_is_published_only_after_a_successful_predecessor() {{
     }}
 }}
 
+fn test_a_pause_ends_with_published_work_only() {{
+    // `State::idle` and `TickWatch` decide whether agx_stats may show the last power tick.
+    reset_clock();
+    let rt = Runtime::new();
+    let idle = || rt.state.lock().as_ref().unwrap().idle();
+    let fresh = |sequence| rt.state.lock().as_mut().unwrap().tick.fresh(sequence, 0);
+    assert!(idle(), "no work yet");
+    let first = Packet::compute(mmu::Vm::new(1), 1);
+    assert_eq!(rt.submit(first.clone()), Ok(()));
+    assert!(!idle(), "work in flight");
+    assert!(!fresh(10), "the tick from before the work");
+    assert!(fresh(12), "the first tick of the work");
+    {{
+        let g = rt.state.lock();
+        let root = &g.as_ref().unwrap().root;
+        root.compute_stamp.store(0x100, Ordering::SeqCst);
+        root.compute_retired.store(1, Ordering::SeqCst);
+    }}
+    rt.service();
+    assert_eq!(first.outcome(), Some(Ok(())));
+    assert!(!idle(), "a short gap between commands");
+    advance_ms(100);
+    assert!(idle());
+
+    // A command that never reaches the firmware leaves the GPU idle.
+    rt.state.lock().as_mut().unwrap().root.stage_compute_err = Some(EINVAL);
+    let failed = Packet::compute(mmu::Vm::new(2), 1);
+    assert_eq!(rt.submit(failed.clone()), Ok(()));
+    assert_eq!(failed.outcome(), Some(Err(EINVAL)));
+    assert!(idle(), "a failed publication must not end the pause");
+}}
+
 fn test_clpc_cap_holds_the_performance_ceiling() {{
     // The CLPC low-power GPU cap: active follows the busy hold, the Globals ceilings follow
     // the cap's level (written only on a change), and no cap never writes them.
@@ -2464,6 +2504,7 @@ fn main() {{
     test_last_free_pool_slot_waits_for_the_rest_to_settle();
     test_compute_burst_leaves_budget_for_paired_render();
     test_clpc_cap_holds_the_performance_ceiling();
+    test_a_pause_ends_with_published_work_only();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
     test_partial_irq_wakes_service_before_retry_timer();
@@ -2484,7 +2525,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 27 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 28 cases passed");
 }}
 '''
 
