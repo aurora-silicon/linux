@@ -1113,6 +1113,101 @@ fn the_reader_reads_little() {
     assert!(reads < 400, "{reads} reads");
 }
 
+#[test]
+fn fscl_ignores_sealing_and_trustobject_anomalies() {
+    // >8 trustobject-<sha256> bundles, a malformed trustobject-tmp name, and a
+    // non-regular seal-* directory must not break a self-contained FSCl Mac.
+    let mut files = fscl_cache();
+    for i in 0..10u8 {
+        let data = der(0x30, &text(&format!("hist-{i}")));
+        files.push(File::new(
+            &format!("trustobject-{}", hex(&sha256(&data))),
+            data,
+        ));
+    }
+    files.push(File::new("trustobject-tmp", vec![1, 2, 3]));
+    files.push(File::new("trustobject-current", trust()));
+    let mut vols = layout(files);
+    // Add a non-regular (directory) seal-* entry inside com.apple.factorydata.
+    vols[2].root.dirs[0].dirs[0].dirs[0].dirs[0].dirs[0]
+        .dirs
+        .push(dir("seal-dir", vec![], vec![]));
+    let image = container(&vols, &Faults::default());
+    let records = read(&image, false).unwrap();
+    assert_eq!(records.calibration.unwrap(), fscl());
+    assert!(!records.resealed);
+}
+
+#[test]
+fn fsc2_succeeds_with_more_than_eight_bundles_when_current_matches() {
+    // Place 10 historical bundles before the active one so the active bundle
+    // sits past BUNDLES_MAX (8) in the directory listing.
+    let mut files = without(fsc2_cache(), "trustobject-");
+    for i in 0..10u8 {
+        let data = der(0x30, &text(&format!("old-bundle-{i:02}")));
+        files.push(File::new(
+            &format!("trustobject-{}", hex(&sha256(&data))),
+            data,
+        ));
+    }
+    files.extend(trust_files());
+    let image = container(&layout(files.clone()), &Faults::default());
+    let records = read(&image, true).unwrap();
+    assert!(records.resealed);
+    assert_eq!(records.calibration.unwrap(), resealed(&fsc2()));
+    assert_eq!(records.root_key.unwrap().unwrap(), resealed(&msrk()));
+
+    // Without trustobject-current, >8 bundles remains Ambiguous.
+    let no_current: Vec<File> = files
+        .iter()
+        .filter(|f| f.name != "trustobject-current")
+        .cloned()
+        .collect();
+    assert_eq!(calibration(no_current).unwrap_err(), Refusal::Ambiguous);
+
+    // A malformed trustobject-* entry still fails closed for FSC2.
+    let mut bad_name = files.clone();
+    bad_name.push(File::new("trustobject-tmp", vec![1, 2, 3]));
+    assert_eq!(calibration(bad_name).unwrap_err(), Refusal::Malformed);
+
+    // Tampered active bundle bytes past BUNDLES_MAX still fail closed.
+    let mut tampered = files;
+    let active_name = format!("trustobject-{}", hex(&sha256(&trust())));
+    for f in &mut tampered {
+        if f.name == active_name {
+            let n = f.data.len();
+            f.data[n - 1] ^= 1;
+        }
+    }
+    assert_eq!(calibration(tampered).unwrap_err(), Refusal::Malformed);
+}
+
+#[test]
+fn duplicate_trustobject_current_is_ambiguous() {
+    let mut files = fsc2_cache();
+    files.push(File::new("trustobject-current", trust()));
+    assert_eq!(calibration(files).unwrap_err(), Refusal::Ambiguous);
+}
+
+#[test]
+fn root_key_enforces_calibration_uniqueness_and_sensor_pairing() {
+    // Mismatched FSC2/MSRk sensor suffixes must refuse root_key too.
+    let mut files = fsc2_cache();
+    files[1].name = "MSRk-1111111111111111".into();
+    let image = container(&layout(files), &Faults::default());
+    let records = read(&image, true).unwrap();
+    assert_eq!(records.calibration.unwrap_err(), Refusal::Mismatched);
+    assert_eq!(records.root_key.unwrap().unwrap_err(), Refusal::Mismatched);
+
+    // Multiple calibrations must refuse root_key with Ambiguous too.
+    let mut files = fsc2_cache();
+    files.push(File::new("FSCl-FEDCBA9876543210", fscl()));
+    let image = container(&layout(files), &Faults::default());
+    let records = read(&image, true).unwrap();
+    assert_eq!(records.calibration.unwrap_err(), Refusal::Ambiguous);
+    assert_eq!(records.root_key.unwrap().unwrap_err(), Refusal::Ambiguous);
+}
+
 /// `SEP_FACTORY_IMAGE=<container or device> SEP_FACTORY_GROUP=<uuid>
 /// [SEP_FACTORY_ROOT_KEY=1] tests --ignored real_container` prints what a
 /// real container gives, read-only.
