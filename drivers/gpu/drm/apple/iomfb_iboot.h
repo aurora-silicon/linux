@@ -114,6 +114,7 @@ struct dcp_iboot {
 	bool mode_set;
 	bool dp_hdr;
 	bool hdr_active;
+	bool restore_hbr3;
 	/* Snapshot for SET_MODE replay after an asynchronous AV start. */
 	struct hdr_output_metadata hdr_metadata;
 	bool hdr_failed;

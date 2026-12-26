@@ -549,6 +549,18 @@ static bool iboot_hdr_link(struct dcp_iboot *ib, const struct drm_display_mode *
 	    !iboot_scanout_fits(ib, mode->hdisplay, mode->vdisplay))
 		return false;
 
+	/*
+	 * DPMS and suspend stop the PHY before DRM checks the saved mode.
+	 * Allow that timing to start the same link again. Once powered,
+	 * atomic_enable checks the live rate and lane count before SET_MODE.
+	 */
+	if (!ib->powered && ib->restore_hbr3 && ib->disp.hpd && !ib->sink_wait &&
+	    t8152_hbr3_enabled(&ib->disp) && !memcmp(t, &ib->cur_mode, sizeof(*t)) &&
+	    ib->disp.dpcd[DP_MAX_LINK_RATE] == DP_LINK_BW_8_1 &&
+	    drm_dp_tps4_supported(ib->disp.dpcd) &&
+	    !iboot_dp_stream_check(&ib->disp, mode, 30 * 16, 0, DP_LINK_BW_8_1))
+		return true;
+
 	return !iboot_dp_check(&ib->disp, mode, 30 * 16) || iboot_dsc_candidate(ib, mode, t);
 }
 
@@ -912,6 +924,7 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		}
 	}
 	if (hpd != disp->hpd || hdmi_recover) {
+		ib->restore_hbr3 = false;
 		t8152_hbr3_reset(disp, !hpd);
 		iboot_clear_dp_caps(disp);
 		if (ib->dp_hdr) {
@@ -1561,6 +1574,7 @@ static void iboot_blank_transition(struct dcp_iboot *ib)
 static void iboot_mode_error(struct dcp_iboot *ib)
 {
 	ib->mode_set = false;
+	ib->restore_hbr3 = false;
 	iboot_cancel_swap_locked(ib);
 	if (!ib->hdr_failed) {
 		ib->hdr_failed = true;
@@ -1783,6 +1797,7 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 			goto out;
 		}
 		ib->powered = true;
+		ib->restore_hbr3 = false;
 	}
 	if (hdr)
 		memcpy(&ib->hdr_metadata, conn->hdr_output_metadata->data,
@@ -1857,12 +1872,15 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 	ib->enabled = false;
 	iboot_cancel_swap_locked(ib);
 	if (ib->powered) {
+		ib->restore_hbr3 = ib->mode_set && ib->hdr_active && !ib->hdr_failed &&
+				   t8152_mode_rate(&ib->disp) == DP_LINK_BW_8_1;
 		if (ib->hdr_active)
 			dcp_hdr_infoframe_stop(ib->dcp, true);
 		ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
 		if (!ret)
 			ret = ibootep_set_power(ib->dcp, false);
 		if (ret) {
+			ib->restore_hbr3 = false;
 			dev_err(ib->dcp->dev, "set_power off failed: %d\n", ret);
 		} else {
 			if (ib->dp_hdr)
@@ -1876,8 +1894,11 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 					dev_err(ib->dcp->dev,
 						"PHY deactivate failed: %d\n",
 						deact);
-				else
-					ib->disp.port[0].link_rate = 0;
+				/* A PHY timeout need not mean the old link survived. */
+				if (!deact || ib->restore_hbr3)
+					WRITE_ONCE(ib->disp.port[0].link_rate, 0);
+				if (ib->restore_hbr3)
+					WRITE_ONCE(ib->disp.port[0].lanes, 0);
 			}
 		}
 		ib->powered = !!ret;
@@ -3342,6 +3363,38 @@ static void iboot_test_hdr_atomic(struct kunit *test)
 	d->port[0].link_rate = DP_LINK_BW_8_1;
 	d->port[0].lanes = 4;
 	KUNIT_EXPECT_EQ(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+
+	/* 4K60 HDR was live before DPMS powered off the PHY. */
+	d->hpd = true;
+	ib->hdr_active = true;
+	ib->cur_mode = timings[0];
+	d->port[0].link_rate = 0;
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	ib->restore_hbr3 = true;
+	KUNIT_EXPECT_EQ(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	ib->powered = true;
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	d->port[0].lanes = 0;
+	d->port[0].link_rate = DP_LINK_BW_8_1;
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	d->port[0].lanes = 4;
+	KUNIT_EXPECT_EQ(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	d->port[0].link_rate = 0;
+	ib->powered = false;
+	d->hpd = false;
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	d->hpd = true;
+	lanes = 2;
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	lanes = 4;
+	d->hbr3 = T8152_HBR3_FAILED;
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	d->hbr3 = T8152_HBR3_SET;
+	ib->cur_mode = timings[1];
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	ib->restore_hbr3 = false;
+	ib->hdr_active = false;
+	d->port[0].link_rate = DP_LINK_BW_8_1;
 	ib->dcp->hdr.service = NULL;
 	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
 	ib->dcp->hdr.service = service;
