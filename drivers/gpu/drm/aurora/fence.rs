@@ -569,7 +569,7 @@ pub(crate) unsafe fn fw_source(raw: *mut bindings::dma_fence) -> Option<FwSource
 }
 
 impl AuroraFenceData {
-    const fn new(is_compute: bool) -> Self {
+    pub(crate) const fn new(is_compute: bool) -> Self {
         Self {
             is_compute,
             source: [const { AtomicU64::new(0) }; 3],
@@ -853,8 +853,13 @@ fn g17p_ticks(p: *const u64) -> [u64; 2] {
     g17p_pass(p)
 }
 
+enum PrepFence {
+    New(StampMemory),
+    Replay(Fence),
+}
+
 pub(crate) struct StampPrep {
-    fence: Option<Fence>,
+    fence: Option<PrepFence>,
     is_compute: bool,
     replays: u8,
     watch: Option<WatchAccount>,
@@ -1111,7 +1116,7 @@ impl StampSlot {
     ) -> impl PinInit<Self, Error> {
         try_pin_init!(Self {
             qid,
-            fence_ctx: FenceContexts::new(1, c"aurora-qid", kernel::static_lock_class!())?,
+            fence_ctx: FenceContexts::new(2, c"aurora-qid", kernel::static_lock_class!())?,
             inner <- new_spinlock_irq!(StampSlotInner {
                 next_stamp: base_stamp,
                 retired_stamp: base_stamp,
@@ -1156,8 +1161,16 @@ impl StampSlot {
         self.retired_at_ns.load(Ordering::Relaxed)
     }
 
+    /// Return the `dma_fence` context ID used for live stamps on this slot.
+    pub(crate) fn fence_context(&self) -> u64 {
+        /* Context 0 is always valid because `FenceContexts::new(2, ...)` succeeded at init. */
+        self.fence_ctx.context_id(0).unwrap_or(0)
+    }
+
+    /// Allocate an already-signaled error fence on a dedicated context so it never
+    /// signals a higher seqno ahead of live in-flight stamps on context 0.
     pub(crate) fn ended_fence(&self, err: Error) -> Result<Fence> {
-        let fobj = self.fence_ctx.new_fence(0, AuroraFenceData::new(true))?;
+        let fobj = self.fence_ctx.new_fence(1, AuroraFenceData::new(true))?;
         let fence = Fence::from_fence(&fobj);
         fence.set_error(err);
         fence.signal();
@@ -1298,12 +1311,8 @@ impl StampSlot {
     }
 
     fn prepare_in(&self, is_compute: bool, memory: StampMemory) -> Result<StampPrep> {
-        let fobj = self.fence_ctx.new_fence_in(0, AuroraFenceData::new(is_compute), memory)?;
-        // SAFETY: `fobj` is a live, initialized fence.
-        let ops = unsafe { (*fobj.raw()).ops };
-        AURORA_FENCE_OPS.store(ops.cast_mut(), Ordering::Relaxed);
         Ok(StampPrep {
-            fence: Some(Fence::from_fence(&fobj)),
+            fence: Some(PrepFence::New(memory)),
             is_compute,
             replays: 0,
             watch: None,
@@ -1316,7 +1325,7 @@ impl StampSlot {
         &self, fence: &Fence, is_compute: bool, replays: u8, watch: Option<WatchAccount>,
     ) -> StampPrep {
         StampPrep {
-            fence: Some(fence.clone()),
+            fence: Some(PrepFence::Replay(fence.clone())),
             is_compute,
             replays,
             watch,
@@ -1328,12 +1337,22 @@ impl StampSlot {
     pub(crate) fn push_full(
         &self, prep: &mut StampPrep, timestamps: Option<KBox<TsDropNode>>, fw_times: FwTimes,
     ) -> Result<(Fence, u64)> {
-        let fence = prep.fence.take().ok_or(EINVAL)?;
         let is_compute = prep.is_compute;
         let mut g = self.inner.lock();
         if g.head.wrapping_sub(g.tail) >= STAMP_RING_SIZE {
             return Err(ENOSPC);
         }
+        let prep_fence = prep.fence.take().ok_or(EINVAL)?;
+        let (fence, new_ops) = match prep_fence {
+            PrepFence::New(memory) => {
+                let fobj =
+                    self.fence_ctx.new_fence_in(0, AuroraFenceData::new(is_compute), memory)?;
+                // SAFETY: `fobj` is a live, initialized fence.
+                let ops = unsafe { (*fobj.raw()).ops };
+                (Fence::from_fence(&fobj), Some(ops))
+            }
+            PrepFence::Replay(f) => (f, None),
+        };
         g.next_stamp = g.next_stamp.wrapping_add(1);
         let stamp = g.next_stamp;
         if timestamps.is_some() {
@@ -1379,6 +1398,9 @@ impl StampSlot {
             g.retired_ts.push(ts);
         }
         drop(g);
+        if let Some(ops) = new_ops {
+            AURORA_FENCE_OPS.store(ops.cast_mut(), Ordering::Relaxed);
+        }
         shim::trace_publish(u8::from(is_compute), self.qid, stamp, &fence, prep.barriers);
         Ok((fence, stamp))
     }
