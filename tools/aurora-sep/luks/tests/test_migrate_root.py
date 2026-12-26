@@ -86,12 +86,13 @@ class MigrateRootBase(unittest.TestCase):
         self.root_dir = os.path.join(self.dir, "rootfs")
         # /tmp can be tmpfs. Exercise the production storage checks even then.
         self.boot_dir = os.path.join(self.dir, "boot")
-        if fs_type(self.dir) in ("tmpfs", "ramfs", "overlayfs"):
+        if fs_type(self.dir) in ("tmpfs", "ramfs"):
             self.boot_dir = tempfile.mkdtemp(prefix="boot-", dir=HERE)
             self.addCleanup(shutil.rmtree, self.boot_dir, True)
         os.makedirs(os.path.join(self.root_dir, "etc", "default", "grub.d"))
         os.makedirs(os.path.join(self.root_dir, "etc", "kernel"))
         os.makedirs(self.boot_dir, exist_ok=True)
+        self.overlay = fs_type(self.boot_dir) == "overlayfs"
         self.pass_file = self.write("pass", b"correct-horse-battery-staple")
         self.wrong_pass_file = self.write("wrong-pass", b"wrong-passphrase")
 
@@ -112,6 +113,9 @@ class MigrateRootBase(unittest.TestCase):
 
     def run_tool(self, *args, want=0, fault=None, extra_env=None):
         env = {**os.environ, "MOCK_DIR": self.mock}
+        env.pop("AURORA_TEST_OVERLAY_BOOT", None)
+        if self.overlay:
+            env["AURORA_TEST_OVERLAY_BOOT"] = self.boot_dir
         if fault is not None:
             env["AURORA_TEST_FAULT"] = fault
         if extra_env:
@@ -674,6 +678,10 @@ class TestRootStageRecovery(MigrateRootBase):
 
     def test_moved_boot_prepared_ans(self):
         disk, plain, _ = self.make_btrfs_disk()
+        if self.overlay:
+            # Even the mock must refuse a different path on the same overlay.
+            result = self.enable(disk, "ans", boot=self.path("other-boot"), want=1)
+            self.assertIn(b"volatile storage", result.stderr)
         self.enable(disk, "ans")
         rel = self.fields()["prepared_header"]
         self.assertEqual(rel, "aurora-sep-luks/stage-target.hdr")
