@@ -70,9 +70,15 @@
 static_assert(DATA_TX_BUFFER >= CEN_ALPHA_SCRATCH_OFFSET + CEN_ALPHA_SCRATCH_SIZE);
 static_assert(DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE <= CEN_ALPHA_WINDOW_SIZE);
 static_assert(0x540000 + DATA_TX_SLOTS * 32 <= CEN_AWDL_TR_BASE);
+static_assert(DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE <= CEN_AWDL_TX_BUF_BASE);
 static_assert(CEN_AWDL_TX_BUF_BASE +
 	      CEN_AWDL_TOTAL_TX_RINGS * CEN_AWDL_TX_RING_BUF_SPAN <=
-	      DATA_RX_BUFFER);
+	      CEN_ALPHA_WINDOW_SIZE);
+static_assert(CEN_AWDL_TX_SLOTS * 32 <= CEN_AWDL_TR_STRIDE);
+static_assert(CEN_AWDL_TX_INFLIGHT_MAX <= CEN_AWDL_TX_STALLED_MAX);
+static_assert(CEN_AWDL_TX_STALLED_MAX < CEN_AWDL_TX_SLOTS);
+static_assert((CEN_AWDL_TOTAL_TX_RINGS + 1) * CEN_AWDL_TX_STALLED_MAX <
+	      CEN_AWDL_TX_CR_SLOTS);
 static_assert(DATA_RX_BUFFER + DATA_RX_SLOTS * 4096 <= DATA_TX_BUFFER);
 static_assert(DATA_RX_SLOTS * 32 <= RING_SPAN);
 static_assert(CEN_AWDL_TR_BASE + CEN_AWDL_TOTAL_TX_RINGS * CEN_AWDL_TR_STRIDE <= TX_BUFFER);
@@ -791,7 +797,8 @@ static void drain_awdl_crs(struct centauri_wifi *wifi)
 			continue;
 		head = index_read(wifi, 0, vec);
 		tail = index_read(wifi, 2, vec);
-		if (head >= 1024 || tail >= 1024) {
+		if (head >= CEN_AWDL_TX_CR_SLOTS ||
+		    tail >= CEN_AWDL_TX_CR_SLOTS) {
 			wifi->data_tx_bad++;
 			continue;
 		}
@@ -809,7 +816,7 @@ static void drain_awdl_crs(struct centauri_wifi *wifi)
 							  get_unaligned_le16(entry + 9),
 							  entry[1], entry[12]);
 			}
-			tail = (tail + 1) % 1024;
+			tail = (tail + 1) % CEN_AWDL_TX_CR_SLOTS;
 			done = true;
 		}
 		if (done) {
@@ -5123,7 +5130,7 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 		/* Interface 1 TX completions (78) and type 7 events (79). */
 		vector = id == 78 ? 194 : 195;
 		offset = id == 78 ? 0x280000 : 0x2a0000;
-		size = 1024;
+		size = CEN_AWDL_TX_CR_SLOTS;
 		bit = id == 78 ? 7 : 8;
 		doorbell = 18;
 		irq = id == 78 ? 4 : 7;
