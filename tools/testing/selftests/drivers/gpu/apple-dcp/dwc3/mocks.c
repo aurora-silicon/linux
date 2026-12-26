@@ -147,6 +147,7 @@ struct dwc3_apple {
 	 * router's sleep, and the role its port controller asked for meanwhile.
 	 */
 	bool sleep_tunnel;
+	bool sleep_tunnel_pending;
 	enum usb_role sleep_tunnel_role;
 	/* The controller maximum saved by a high-speed gadget clamp; UNKNOWN here. */
 	enum usb_device_speed maximum_speed;
