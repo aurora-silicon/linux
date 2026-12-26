@@ -25,16 +25,33 @@ static void hci_cmd_sync_complete(struct hci_dev *hdev, u8 result, u16 opcode,
 {
 	struct sk_buff *old_rsp = NULL;
 	unsigned long flags;
+	bool completed = false;
 
 	bt_dev_dbg(hdev, "result 0x%2.2x", result);
 
-	if (READ_ONCE(hdev->req_status) != HCI_REQ_PEND)
+	/* Atomically publish req_result, req_rsp, and HCI_REQ_DONE under
+	 * req_wait_q.lock before waiting for hdev->lock, so an interrupted or
+	 * timed-out command cannot be replaced by a new command that steals
+	 * this response while we wait for hdev->lock.
+	 */
+	spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+	if (hdev->req_status == HCI_REQ_PEND) {
+		hdev->req_result = result;
+		old_rsp = hdev->req_rsp;
+		hdev->req_rsp = skb ? skb_get(skb) : NULL;
+		WRITE_ONCE(hdev->req_status, HCI_REQ_DONE);
+		completed = true;
+	}
+	spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
+
+	kfree_skb(old_rsp);
+
+	if (!completed)
 		return;
 
 	/* Free the request command so it is not used as response, and drop
 	 * the reference hci_cmd_sync_alloc() took on its sk, if set: the
-	 * response skb doesn't carry it. Keep req_status at HCI_REQ_PEND
-	 * until req_rsp and req_result are published under req_wait_q.lock.
+	 * response skb doesn't carry it.
 	 */
 	hci_dev_lock(hdev);
 	if (hdev->req_skb) {
@@ -47,17 +64,7 @@ static void hci_cmd_sync_complete(struct hci_dev *hdev, u8 result, u16 opcode,
 	hdev->req_skb = NULL;
 	hci_dev_unlock(hdev);
 
-	spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
-	if (hdev->req_status == HCI_REQ_PEND) {
-		hdev->req_result = result;
-		old_rsp = hdev->req_rsp;
-		hdev->req_rsp = skb ? skb_get(skb) : NULL;
-		WRITE_ONCE(hdev->req_status, HCI_REQ_DONE);
-		wake_up_locked(&hdev->req_wait_q);
-	}
-	spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
-
-	kfree_skb(old_rsp);
+	wake_up_interruptible(&hdev->req_wait_q);
 }
 
 struct sk_buff *hci_cmd_sync_alloc(struct hci_dev *hdev, u16 opcode, u32 plen,
