@@ -12427,11 +12427,10 @@ mod tests {
         );
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
-        checks!(ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6040))), quiet, 0).is_ok());
-        ok!(ctl.cancel());
-        assert_eq!(
-            ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6041))), quiet, 0), Err(EOPNOTSUPP)
-        );
+        for id in [0x6040, 0x6041] {
+            checks!(ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(id))), quiet, 0).is_ok());
+            ok!(ctl.cancel());
+        }
         for spec in chip::CHIPS
             .iter()
             .filter(|s| s.is_m5_family() && !s.has_flag(chip::CHIP_F_PSD_POWER))
@@ -12484,10 +12483,10 @@ mod tests {
             assert!(veto || !ctl.vetoes_deep(false));
         }
         assert!(vetoed > 0);
-        for id in [0x8152, 0x6041] {
+        for (id, veto) in [(0x8152, true), (0x6041, false)] {
             let spec = ok!(chip::lookup_by_id(id));
-            assert!(sleep::StageAController::new()
-                .vetoes_deep(sleep::live_clients_supported(spec)));
+            let can_stop = sleep::live_clients_supported(spec);
+            assert_eq!(sleep::StageAController::new().vetoes_deep(can_stop), veto);
         }
     }
 
@@ -12548,7 +12547,7 @@ mod tests {
         let (t6040, t6041) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x6041)));
         checks!(sleep::supported(&classic), sleep::supported(&dual),
                 sleep::supported(t8122), !sleep::supported(t6031),
-                sleep::supported(t6040), !sleep::supported(t6041),
+                sleep::supported(t6040), sleep::supported(t6041),
                 sleep::supported(t6030));
         let mut t6040_dual = *t6040;
         t6040_dual.flags |= CHIP_F_DUAL_ASC;
@@ -12935,7 +12934,7 @@ mod tests {
                 sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(13))),
                 sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(14))),
                 sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6040))),
-                !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6041))));
+                sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6041))));
         let live = Q { open_files: 6, live_vms: 2, healthy: true, ..Default::default() };
         checks!(!live.is_quiescent(), live.is_quiescent_live());
         let mut ctl = Ctl::new();
