@@ -731,10 +731,6 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 
 			/* Transmit and receive everything we can */
 			apple_spi_service(spi);
-			if (spi->xfer_flags)
-				reg_write(spi, APPLE_SPI_IF_FIFO,
-					  APPLE_SPI_FIFO_TXTHRESH |
-					  APPLE_SPI_FIFO_RXTHRESH);
 		}
 	} else if (spi->threaded_tx) {
 		/*
@@ -758,10 +754,6 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 			if (ret)
 				break;
 			apple_spi_service(spi);
-			if (spi->xfer_flags)
-				reg_write(spi, APPLE_SPI_IF_FIFO,
-					  APPLE_SPI_FIFO_TXTHRESH |
-					  APPLE_SPI_FIFO_RXTHRESH);
 		}
 	} else {
 		/* Allow for the transfer itself on top of the usual timeout. */
