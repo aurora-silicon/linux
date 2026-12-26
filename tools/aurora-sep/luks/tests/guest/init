@@ -1,0 +1,205 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Runs as init in the guest: the whole life of a volume on a pretend disk.
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc none /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mount -t debugfs debug /sys/kernel/debug; mount -t tmpfs tmp /tmp; mkdir -p /run /mnt; mount -t tmpfs run /run
+bad=0
+t0=$(cut -d. -f1 /proc/uptime)
+say() { echo "RIG [$(( $(cut -d. -f1 /proc/uptime) - t0 ))s] $*"; }
+fail() { echo "RIG FAIL $*"; bad=1; }
+ok() { "$@" || fail "status $?: $*"; }
+# want STATUS COMMAND...
+want() { s=$1; shift; "$@"; r=$?; [ $r = $s ] || fail "status $r, expected $s: $*"; }
+sim() { cat /sys/module/sepsim/parameters/$1; }
+set_sim() { echo $2 > /sys/module/sepsim/parameters/$1; }
+no_maps() { [ "$(dmsetup ls)" = "No devices found" ] || fail "a mapping is left: $(dmsetup ls)"; }
+no_keys() { grep aurora-ans /proc/keys && fail "a key is left in a keyring"; }
+said() { grep -q "$1" /tmp/err || fail "expected '$1', got: $(cat /tmp/err)"; }
+tool() { aurora-sep-luks "$@"; }
+open() { tool open --key-file /tmp/pass "$@"; }
+format() { tool format --experimental --yes --pbkdf2-iterations 1000 --key-file /tmp/pass "$@"; }
+sums() { (cd /mnt && find . -type f | sort | xargs sha256sum | sha256sum); }
+disk=/dev/sepsim0; part=${disk}p1; map=/dev/mapper/vol
+printf 'correct horse' > /tmp/pass; printf wrong > /tmp/wrong; printf second > /tmp/second; printf third > /tmp/third
+
+ok modprobe sepsim
+# What it must never touch: a whole disk, even one that holds nothing known,
+ok dd if=/dev/urandom of=$disk bs=1M count=1 2> /dev/null
+want 1 format --wipe $disk 2> /tmp/err; said "not a partition"
+partition() {
+	printf 'label: gpt\nsize=64MiB, type=linux\ntype=7C3457EF-0000-11AA-AA11-00306543ECAC\n' |
+		sfdisk -q --wipe always $disk || fail sfdisk
+	[ -b $part ] || fail no partition
+}
+partition
+want 1 format --wipe $disk 2> /tmp/err; said "not a partition"
+# a partition of a disk whose table is gone, though the kernel still knows it,
+ok dd if=/dev/zero of=$disk bs=512 count=34 conv=notrunc 2> /dev/null
+ok dd if=/dev/zero of=$disk bs=512 count=33 seek=$(($(blockdev --getsz $disk) - 33)) 2> /dev/null
+[ -b $part ] || fail the kernel forgot the partition
+want 1 format --wipe $part 2> /tmp/err; said "cannot read its partition type"
+want 1 format --wipe ${disk}p2 2> /tmp/err; said "cannot read its partition type"
+partition
+say disk ready
+# Apple's partitions, and disks without enclave keys.
+want 1 format --wipe ${disk}p2 2> /tmp/err; said "Apple partition"
+truncate -s 64M /tmp/plain; loop=$(losetup -f); ok losetup $loop /tmp/plain
+want 1 format $loop 2> /tmp/err; said "does not take"
+# One that cannot be written is noticed before the enclave makes a key.
+ok blockdev --setro $part
+want 1 format $part 2> /tmp/err; said "cannot be written"
+ok blockdev --setrw $part
+[ "$(sim creates)" = 0 ] || fail "keys were made for them"
+
+set_sim frozen 1
+want 1 format $part 2> /tmp/err; said "read-only now"
+set_sim frozen 0
+set_sim busy 2
+ok format $part
+ok ioctl-test $(( 0x$(stat -c %t $loop) )) $(( 0x$(stat -c %T $loop) ))
+no_maps; no_keys
+say formatted
+
+ok open $part vol
+[ "$(blockdev --getss $map) $(blockdev --getsize64 $map)" = "4096 $((48 << 20))" ] || fail size of the mapping
+table=$(dmsetup table --showkeys vol); say "$table"
+echo "$table" | grep -qE '^0 98304 inlinecrypt aes-xts-plain64 :64:logon:aurora-ans:[0-9a-f-]{36} 0 [0-9:]+ 32768 3 keytype:hw-wrapped sector_size:4096 iv_large_sectors$' || fail the table
+no_keys
+ok mkfs.ext4 -q $map
+ok mount $map /mnt
+dd if=/dev/urandom of=/mnt/noise bs=1M count=20 2> /dev/null
+for i in $(seq 300); do echo "file $i" > /mnt/$i; done
+before=$(sums); sync
+want 1 tool close vol 2> /dev/null
+[ "$(sums)" = "$before" ] || fail the refused close broke the volume
+# Hibernation, up to where tasks are frozen and thawed again.
+echo 1 > /sys/module/hibernate/parameters/pm_test_delay
+# dd says why a write fails; the echo of Alpine's coreutils does not.
+hibernate() { echo freezer > /sys/power/pm_test && printf disk | dd of=/sys/power/state 2> /tmp/err; }
+hibernate && fail hibernated with a mapping
+said "busy"
+dmesg | grep -q "not hibernating: 1 table" || fail no reason for the refused hibernation
+[ "$(sums)" = "$before" ] || fail the refused hibernation broke the volume
+want 1 open $part vol 2> /dev/null
+want 1 open $part other 2> /dev/null
+[ "$(dmsetup ls | wc -l)" = 1 ] || fail "second open: $(dmsetup ls)"
+ok umount /mnt
+say used
+
+# The disk holds something else than the mapping shows.
+sync; echo 3 > /proc/sys/vm/drop_caches
+for at in 0 100 5000; do
+	a=$(dd if=$map bs=4096 skip=$at count=1 2> /dev/null | sha256sum)
+	b=$(dd if=$part bs=4096 skip=$((4096 + at)) count=1 2> /dev/null | sha256sum)
+	[ "$a" = "$b" ] && fail "unit $at is plain text"
+done
+[ "$(sim crypt_units)" -gt 5000 ] || fail "only $(sim crypt_units) units were ciphered"
+d=$(sim discard_units)
+blkdiscard -f $map 2> /dev/null && fail "discarded unasked"
+[ "$(sim discard_units)" = "$d" ] || fail "discards got through"
+evicted=$(sim evictions)
+ok tool close vol
+[ "$(sim evictions)" -gt "$evicted" ] || fail the controller still has the key
+no_maps; no_keys
+hibernate || fail "no hibernation without a mapping: $(cat /tmp/err)"
+
+ok open --readonly $part vol
+[ "$(blockdev --getro $map)" = 1 ] || fail not read-only
+dd if=/dev/zero of=$map bs=4096 count=1 oflag=direct 2> /dev/null && fail wrote to a read-only mapping
+ok mount -o ro $map /mnt; [ "$(sums)" = "$before" ] || fail the files changed; ok umount /mnt
+ok tool close vol
+say reopened
+
+# One of many at once gets it.
+for round in 1 2 3 4 5; do
+	for i in 1 2 3 4; do (open $part "v$i" 2> /dev/null; echo $? > /tmp/r$i) & done; wait
+	[ "$(cat /tmp/r? | grep -c '^0$')" = 1 ] || fail "race: $(cat /tmp/r? | tr '\n' ' ')"
+	for i in 1 2 3 4; do [ "$(cat /tmp/r$i)" = 0 ] && ok tool close v$i; done
+done
+no_maps; no_keys
+
+want 3 tool open --key-file /tmp/wrong $part vol 2> /dev/null
+no_maps
+ok tool open --test --key-file /tmp/pass $part
+
+# cryptsetup manages the keyslots, and must not map the volume.
+pb="-q --pbkdf pbkdf2 --pbkdf-force-iterations 1000"
+ok cryptsetup luksAddKey $pb --key-file /tmp/pass $part /tmp/second
+ok cryptsetup luksChangeKey $pb --key-file /tmp/second $part /tmp/third
+ok cryptsetup luksRemoveKey -q $part /tmp/pass
+want 3 tool open --key-file /tmp/pass $part vol 2> /dev/null
+ok cryptsetup luksAddKey $pb --key-file /tmp/third $part /tmp/pass
+for args in "" "--readonly" "--allow-discards --persistent"; do
+	cryptsetup open $args --key-file /tmp/pass $part stock 2> /tmp/err &&
+		fail "cryptsetup opened it: $(dmsetup table stock)"
+	say "cryptsetup open $args: $(tr '\n' ' ' < /tmp/err)"
+	no_maps
+done
+say stock tools
+
+# It cannot read the data and leaves it alone. What it does to the header a backup undoes.
+data() { sync; echo 3 > /proc/sys/vm/drop_caches; dd if=$part bs=1M skip=16 2> /dev/null | sha256sum; }
+# reencrypt STATUS MESSAGE OPTIONS...
+reencrypt() {
+	status=$1 message=$2; shift 2
+	want $status cryptsetup reencrypt $pb "$@" --key-file /tmp/pass $part 2> /tmp/err
+	[ -z "$message" ] || said "$message"
+	cryptsetup reencrypt -q --resume-only --key-file /tmp/pass $part 2> /dev/null && fail it went on
+	cryptsetup open --key-file /tmp/pass $part stock 2> /dev/null &&
+		fail "cryptsetup opened it: $(dmsetup table stock)"
+	no_maps
+	[ "$(data)" = "$raw" ] || fail "reencrypt $* changed the data"
+	ok cryptsetup luksHeaderRestore -q $part --header-backup-file /tmp/header
+	ok open $part vol; ok tool close vol
+}
+ok cryptsetup luksRemoveKey -q $part /tmp/third
+ok cryptsetup luksHeaderBackup $part --header-backup-file /tmp/header
+raw=$(data)
+reencrypt 1 "Unable to use cipher"
+reencrypt 1 "old segment storage wrapper" --cipher aes-xts-plain64
+reencrypt 1 "old segment storage wrapper" --cipher aes-xts-plain64 --resilience none
+reencrypt 0 "" --cipher aes-xts-plain64 --init-only
+reencrypt 1 "old segment storage wrapper" --decrypt --header /tmp/detached
+say stock reencrypt
+
+# Another boot: the same disk, other wrapped keys.
+image() { dd if=$1 of=$2 bs=1M 2> /dev/null; sync; }
+ok image $disk /tmp/image
+reload() {
+	ok rmmod sepsim; ok modprobe sepsim "$@"
+	ok image /tmp/image $disk; ok blockdev --rereadpt $disk; sleep 1
+}
+reload
+ok open $part vol
+ok mount $map /mnt; [ "$(sums)" = "$before" ] || fail the files changed over a reboot; ok umount /mnt
+ok tool close vol
+say another boot
+
+# Another Mac.
+reload uid=2
+want 4 open $part vol 2> /tmp/err; said refused
+no_maps; no_keys
+reload
+
+ok open --allow-discards $part vol
+d=$(sim discard_units); ok blkdiscard -f $map
+[ $(($(sim discard_units) - d)) = 12288 ] || fail discards
+ok tool close vol
+
+ok tool probe create /tmp/probe; ok tool probe check /tmp/probe; ok tool probe refuse /tmp/probe
+for where in kek-middle kek-end vek-middle vek-end; do ok tool probe altered /tmp/probe $where; done
+ok tool status; ok tool status $part
+no_maps; no_keys
+ok rmmod sepsim
+want 1 open $part vol 2> /dev/null
+ok rmmod apple_sep_ans
+ok losetup -d $loop
+echo scan > /sys/kernel/debug/kmemleak; sleep 6; echo scan > /sys/kernel/debug/kmemleak
+grep -A12 "unreferenced object" /sys/kernel/debug/kmemleak | sed 's/^/RIG leak /'
+grep -q unreferenced /sys/kernel/debug/kmemleak && fail leaks
+trouble="WARNING:|BUG:|KASAN: |Oops|DEADLOCK|possible recursive|possible circular|suspicious RCU"
+dmesg | grep -E "$trouble" | sed 's/^/RIG dmesg /'
+dmesg | grep -qE "$trouble" && fail the kernel complained
+[ $bad = 0 ] && say PASS || say FAILED
+poweroff -f

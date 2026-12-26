@@ -135,6 +135,16 @@ struct KernelOps {
     new_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8, *mut usize) -> c_int,
     retire_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize) -> c_int,
     new_media_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8) -> c_int,
+    new_sealed_volume_key: unsafe extern "C" fn(
+        *mut c_void,
+        *const u8,
+        *const u8,
+        usize,
+        *mut u8,
+        *mut usize,
+        *mut u8,
+        *mut usize,
+    ) -> c_int,
 }
 
 extern "C" {
@@ -152,6 +162,7 @@ static KERNEL_OPS: KernelOps = KernelOps {
     new_volume_key: kernel_new_volume_key,
     retire_volume_key: kernel_retire_volume_key,
     new_media_key: kernel_new_media_key,
+    new_sealed_volume_key: kernel_new_sealed_volume_key,
 };
 
 const PFK_VOLUME_PARAMS_PREFIX: [u8; 12] = [
@@ -206,14 +217,14 @@ impl Drop for VolumeKey {
     }
 }
 
-fn fv_new_kek_body(secret: &[u8]) -> Result<image::Body> {
+fn fv_new_kek_body(secret: &[u8], binding: &[u8; 16]) -> Result<image::Body> {
     let mut body = image::Body::new();
     body.put_u32(FV_UNWRAP_VERSION)?;
     body.put_u64(SYSTEM_CLIENT)?;
     body.put_blob(&FV_PARAMS_DER)?;
     body.put_u32(FV_NEW_KEK_OPTIONS)?;
     body.put_blob(secret)?;
-    body.put_blob(&FV_REARM_BINDING)?;
+    body.put_blob(binding)?;
     Ok(body)
 }
 
@@ -224,8 +235,8 @@ fn fv_new_vek_body(secret: &[u8], kek: &[u8], binding: &[u8; 16]) -> Result<imag
     body.put_blob(&FV_PARAMS_DER)?;
     // FV_NEW_VEK takes the same credential used for NEW_KEK first, and that
     // operation's returned KEK record second. The final fixed-size blob names
-    // what the key is for: the FV domain identifier used by NEW_KEK for the
-    // re-arm pair, or the APFS volume's UUID for a volume's own key, which
+    // what the key is for: the identifier NEW_KEK was given for a pair made
+    // from a secret, or the APFS volume's UUID for a volume's own key, which
     // takes neither a credential nor a KEK.
     body.put_blob(secret)?;
     body.put_blob(kek)?;
@@ -414,6 +425,143 @@ fn settle_all(
     retired
 }
 
+/// Free xART slots a sealed volume key needs before the enclave makes it. How
+/// many records one takes is not known, and no way to retire them is. The
+/// store is shared: without a free slot neither macOS nor Linux can add a
+/// record. So stop well before it is full.
+const SEALED_KEY_FREE_SLOTS: usize = 16;
+
+/// What [`sealed_key_allowed`] needs to know about the xART store.
+struct SealedKeyStore {
+    writable: bool,
+    /// The guard's level and whether its list was loaded.
+    guard: Option<(u8, bool)>,
+    /// What the guard refused since it was set.
+    refusals: usize,
+    free_slots: usize,
+}
+
+/// Whether the enclave may make a sealed volume key. It writes xART records
+/// for one, so what is known to refuse those writes has to refuse the call
+/// before the enclave starts.
+///
+/// The initrd phase is refused whatever the store says: with
+/// `keystore_only=2` and no guard the store is writable there, for user bags.
+///
+/// With `xart_guard=0` (the default on M1 Macs and the MacBook Neo), the
+/// enclave's normal `NEW_KEK`/`NEW_VEK` writes (including the +71 B kind-4
+/// update observed on J700) go through in one step. When the opt-in
+/// `xart_guard` is active, refuse up front what it is known to reject:
+/// level 2 refuses the shared roots, an unloaded list refuses every new
+/// record, and a prior refusal means writes are already blocked.
+fn sealed_key_allowed(initrd: bool, store: Option<SealedKeyStore>) -> Result<()> {
+    let store = store
+        .filter(|store| store.writable && !initrd)
+        .ok_or(EROFS)?;
+    if let Some((level, list_loaded)) = store.guard {
+        if level >= 2 || !list_loaded || store.refusals != 0 {
+            return Err(EPERM);
+        }
+    }
+    if store.free_slots < SEALED_KEY_FREE_SLOTS {
+        return Err(ENOSPC);
+    }
+    Ok(())
+}
+
+/// What one exchange for a sealed volume key comes to, with the guard's
+/// refusals before and after it. A refused write is this driver's decision,
+/// not the enclave's, and no answer from the enclave makes up for it.
+fn sealed_key_answer<T>(answer: Result<T>, before: usize, after: usize) -> Result<T> {
+    if before == after {
+        answer
+    } else {
+        Err(ECANCELED)
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_fv_sealed_key)]
+mod sealed_key_tests {
+    use super::*;
+
+    fn allowed(
+        initrd: bool,
+        writable: bool,
+        guard: Option<(u8, bool)>,
+        free_slots: usize,
+    ) -> Result<()> {
+        sealed_key_allowed(
+            initrd,
+            Some(SealedKeyStore {
+                writable,
+                guard,
+                refusals: 0,
+                free_slots,
+            }),
+        )
+    }
+
+    const GUARDED: Option<(u8, bool)> = Some((1, true));
+
+    #[test]
+    fn the_initrd_makes_no_key() {
+        // keystore_only=2 without a guard: the store is writable for user bags.
+        assert!(crate::attach::initrd_xart_writes(true, None));
+        assert_eq!(allowed(true, true, None, 100), Err(EROFS));
+        assert_eq!(allowed(true, true, GUARDED, 100), Err(EROFS));
+        assert_eq!(allowed(true, false, GUARDED, 100), Err(EROFS));
+        assert_eq!(allowed(false, true, None, 100), Ok(()));
+        assert_eq!(allowed(false, true, GUARDED, 100), Ok(()));
+    }
+
+    #[test]
+    fn a_store_that_takes_no_records_makes_no_key() {
+        assert_eq!(sealed_key_allowed(false, None), Err(EROFS));
+        assert_eq!(allowed(false, false, None, 100), Err(EROFS));
+        assert_eq!(allowed(false, false, GUARDED, 100), Err(EROFS));
+        assert_eq!(allowed(false, true, Some((2, true)), 100), Err(EPERM));
+        assert_eq!(allowed(false, true, Some((1, false)), 100), Err(EPERM));
+    }
+
+    #[test]
+    fn key_is_made_without_the_guard() {
+        assert_eq!(allowed(false, true, None, 100), Ok(()));
+    }
+
+    #[test]
+    fn no_key_is_made_after_a_guard_refusal() {
+        let store = SealedKeyStore {
+            writable: true,
+            guard: GUARDED,
+            refusals: 1,
+            free_slots: 100,
+        };
+        assert_eq!(sealed_key_allowed(false, Some(store)), Err(EPERM));
+    }
+
+    #[test]
+    fn a_refused_write_is_not_the_enclaves_refusal() {
+        assert_eq!(sealed_key_answer(Ok(1), 0, 0), Ok(1));
+        assert_eq!(sealed_key_answer::<()>(Err(EACCES), 2, 2), Err(EACCES));
+        assert_eq!(sealed_key_answer::<()>(Err(EACCES), 0, 1), Err(ECANCELED));
+        // The enclave went on without its write: still no key.
+        assert_eq!(sealed_key_answer(Ok(1), 0, 1), Err(ECANCELED));
+        // A refusal between NEW_KEK and NEW_VEK is caught against the baseline.
+        assert_eq!(sealed_key_answer(Ok(1), 0, 2), Err(ECANCELED));
+    }
+
+    #[test]
+    fn a_nearly_full_store_makes_no_key() {
+        for guard in [None, GUARDED] {
+            assert_eq!(allowed(false, true, guard, SEALED_KEY_FREE_SLOTS), Ok(()));
+            for free in 0..SEALED_KEY_FREE_SLOTS {
+                assert_eq!(allowed(false, true, guard, free), Err(ENOSPC));
+            }
+        }
+    }
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_fv_unsettled)]
 mod unsettled_tests {
@@ -493,7 +641,7 @@ mod rearm_tests {
 
     #[test]
     fn new_kek_layout_binds_secret() {
-        let body = fv_new_kek_body(b"secret").unwrap();
+        let body = fv_new_kek_body(b"secret", &FV_REARM_BINDING).unwrap();
         let bytes = common(&body);
         assert_eq!(le32(bytes, 52), FV_NEW_KEK_OPTIONS);
         assert_eq!(le32(bytes, 56), 6);
@@ -517,6 +665,29 @@ mod rearm_tests {
         assert_eq!(le32(bytes, 72), FV_REARM_BINDING.len() as u32);
         assert_eq!(&bytes[76..92], &FV_REARM_BINDING);
         assert_eq!(bytes.len(), 92);
+    }
+
+    #[test]
+    fn sealed_pair_binds_both_records_to_the_caller() {
+        let (secret, binding) = ([0x11; 32], [0x5a; 16]);
+        let kek = fv_new_kek_body(&secret, &binding).unwrap();
+        let bytes = common(&kek);
+        assert_eq!(le32(bytes, 52), FV_NEW_KEK_OPTIONS);
+        assert_eq!(le32(bytes, 56), 32);
+        assert_eq!(&bytes[60..92], &secret);
+        assert_eq!(le32(bytes, 92), 16);
+        assert_eq!(&bytes[96..112], &binding);
+        assert_eq!(bytes.len(), 112);
+
+        let vek = fv_new_vek_body(&secret, b"kek!", &binding).unwrap();
+        let bytes = common(&vek);
+        assert_eq!(le32(bytes, 52), 32);
+        assert_eq!(&bytes[56..88], &secret);
+        assert_eq!(le32(bytes, 88), 4);
+        assert_eq!(&bytes[92..96], b"kek!");
+        assert_eq!(le32(bytes, 96), 16);
+        assert_eq!(&bytes[100..116], &binding);
+        assert_eq!(bytes.len(), 116);
     }
 
     #[test]
@@ -980,36 +1151,52 @@ impl SepData {
         })
     }
 
-    fn unwrap_vek(&self, secret: &[u8], kek: &[u8], vek: &[u8]) -> Result<VolumeKey> {
-        self.fv_ready()?;
-        let out = self
-            .sks_send(self.sks_req_unwrap_vek(secret, kek, vek))
-            .ok_or(EIO)?;
-        if out.reply.status != 0 {
-            let status: i32 = out.reply.status.into();
-            dev_err_ratelimited!(self.dev, "fv: UNWRAP_VEK failed with status {}\n", status);
-            return Err(EACCES);
-        }
-        let body = self
-            .sks_report_response(crate::sks::SKS_UNWRAP_VEK_NAME, &out)
-            .ok_or(EMSGSIZE)?;
-        let mut fields = proto::FieldCursor::new(body);
-        if fields.i32() != Some(FV_UNWRAP_VERSION as i32) {
-            return Err(EMSGSIZE);
-        }
-        let key = fields.blob().ok_or(EMSGSIZE)?;
-        let flags = fields.i32().ok_or(EMSGSIZE)?;
-        if key.len() != OPAQUE_KEY_LEN || flags & VOLUME_KEY_FLAG == 0 {
-            return Err(EMSGSIZE);
-        }
-
-        let mut opaque = [0; OPAQUE_KEY_LEN];
-        opaque.copy_from_slice(key);
-        Ok(VolumeKey { opaque })
+    fn guard_refusals(&self) -> usize {
+        self.with_store(|store| store.guard_refusals()).unwrap_or(0)
     }
 
-    fn sks_req_new_rearm_kek(&self, secret: &[u8]) -> Result<SksRequest> {
-        let body = fv_new_kek_body(secret)?;
+    fn unwrap_vek(&self, secret: &[u8], kek: &[u8], vek: &[u8]) -> Result<VolumeKey> {
+        self.fv_ready()?;
+        let before = self.guard_refusals();
+        let answer = (|| {
+            let out = self
+                .sks_send(self.sks_req_unwrap_vek(secret, kek, vek))
+                .ok_or(EIO)?;
+            if out.reply.status != 0 {
+                let status: i32 = out.reply.status.into();
+                dev_err_ratelimited!(self.dev, "fv: UNWRAP_VEK failed with status {}\n", status);
+                return Err(EACCES);
+            }
+            let body = self
+                .sks_report_response(crate::sks::SKS_UNWRAP_VEK_NAME, &out)
+                .ok_or(EMSGSIZE)?;
+            let mut fields = proto::FieldCursor::new(body);
+            if fields.i32() != Some(FV_UNWRAP_VERSION as i32) {
+                return Err(EMSGSIZE);
+            }
+            let key = fields.blob().ok_or(EMSGSIZE)?;
+            let flags = fields.i32().ok_or(EMSGSIZE)?;
+            if key.len() != OPAQUE_KEY_LEN || flags & VOLUME_KEY_FLAG == 0 {
+                return Err(EMSGSIZE);
+            }
+
+            let mut opaque = [0; OPAQUE_KEY_LEN];
+            opaque.copy_from_slice(key);
+            Ok(VolumeKey { opaque })
+        })();
+        sealed_key_answer(answer, before, self.guard_refusals()).inspect_err(|e| {
+            if *e == ECANCELED {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "fv: unwrap failed: the xART guard refused a write that {} needs\n",
+                    crate::sks::SKS_UNWRAP_VEK_NAME
+                );
+            }
+        })
+    }
+
+    fn sks_req_new_kek(&self, secret: &[u8], binding: &[u8; 16]) -> Result<SksRequest> {
+        let body = fv_new_kek_body(secret, binding)?;
         let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
         let len = self.sks_image_len(&img)?;
         Ok(SksRequest {
@@ -1019,8 +1206,8 @@ impl SepData {
         })
     }
 
-    fn sks_req_new_volume_vek(&self, volume_uuid: &[u8; 16]) -> Result<SksRequest> {
-        let body = fv_new_vek_body(&[], &[], volume_uuid)?;
+    fn sks_req_new_vek(&self, secret: &[u8], kek: &[u8], binding: &[u8; 16]) -> Result<SksRequest> {
+        let body = fv_new_vek_body(secret, kek, binding)?;
         let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
         let len = self.sks_image_len(&img)?;
         Ok(SksRequest {
@@ -1096,7 +1283,7 @@ impl SepData {
             list.reserve(1, GFP_KERNEL)?;
         }
         let out = self
-            .sks_send(self.sks_req_new_volume_vek(volume_uuid))
+            .sks_send(self.sks_req_new_vek(&[], &[], volume_uuid))
             .ok_or(EIO)?;
         let record = self.fv_record_from_reply(crate::sks::SKS_NEW_VEK_NAME, out)?;
         if let Err(e) = self.volume_protection(FV_PROTECT_NEW_VOLUME, &record) {
@@ -1210,14 +1397,71 @@ impl SepData {
         })
     }
 
-    fn sks_req_new_rearm_vek(&self, secret: &[u8], kek: &[u8]) -> Result<SksRequest> {
-        let body = fv_new_vek_body(secret, kek, &FV_REARM_BINDING)?;
-        let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
-        let len = self.sks_image_len(&img)?;
-        Ok(SksRequest {
-            name: crate::sks::SKS_NEW_VEK_NAME,
-            msg: crate::sks::encode_sks_new_vek(self.sks_next_seq(), len),
-            img,
+    /// Makes a volume key that only `secret` opens: an `FV_NEW_KEK` from the
+    /// secret, then an `FV_NEW_VEK` under it, both bound to `binding`. Returns
+    /// the wrapped KEK and VEK records; [`Self::unwrap_vek`] takes them with
+    /// the same secret. Neither the key nor the secret is kept here.
+    ///
+    /// This is the pair the Touch ID re-arm makes, with the caller's binding.
+    /// Unlike [`Self::new_volume_key`] it is not registered with
+    /// `SET_PROTECTION`, which has only been seen for a key without a secret.
+    /// On MacBook Neo (J700, T8140), the pair has been verified to unwrap
+    /// across a real cold reboot with zero xART writes.
+    pub(crate) fn new_sealed_volume_key(
+        &self,
+        secret: &[u8],
+        binding: &[u8; 16],
+    ) -> Result<(KVec<u8>, KVec<u8>)> {
+        self.fv_ready()?;
+        let store = self.with_store(|store| SealedKeyStore {
+            writable: store.writes_enabled(),
+            guard: store.guard_state(),
+            refusals: store.guard_refusals(),
+            free_slots: store.free_slots(),
+        });
+        let baseline = store.as_ref().map_or(0, |store| store.refusals);
+        sealed_key_allowed(self.keystore_only.load(Relaxed), store)?;
+        let kek = self.sealed_key_exchange(
+            crate::sks::SKS_NEW_KEK_NAME,
+            self.sks_req_new_kek(secret, binding),
+            baseline,
+        )?;
+        let vek = self.sealed_key_exchange(
+            crate::sks::SKS_NEW_VEK_NAME,
+            self.sks_req_new_vek(secret, &kek, binding),
+            baseline,
+        )?;
+        sealed_key_answer(Ok((kek, vek)), baseline, self.guard_refusals()).inspect_err(|e| {
+            if *e == ECANCELED {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "fv: no key: the xART guard refused a write during sealed key creation\n"
+                );
+            }
+        })
+    }
+
+    /// Sends `req` and returns the record in its answer. ECANCELED means an
+    /// active xART guard refused a write since `baseline`, whatever the
+    /// enclave answered.
+    fn sealed_key_exchange(
+        &self,
+        name: &'static CStr,
+        req: Result<SksRequest>,
+        baseline: usize,
+    ) -> Result<KVec<u8>> {
+        let answer = self
+            .sks_send(req)
+            .ok_or(EIO)
+            .and_then(|out| self.fv_record_from_reply(name, out));
+        sealed_key_answer(answer, baseline, self.guard_refusals()).inspect_err(|e| {
+            if *e == ECANCELED {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "fv: no key: the xART guard refused a write that {} needs\n",
+                    name
+                );
+            }
         })
     }
 
@@ -1266,7 +1510,7 @@ impl SepData {
     fn new_rearm_kek(&self, secret: &[u8]) -> Result<KVec<u8>> {
         let out = self.rearm_exchange(
             crate::sks::SKS_NEW_KEK_NAME,
-            self.sks_req_new_rearm_kek(secret),
+            self.sks_req_new_kek(secret, &FV_REARM_BINDING),
         )?;
         self.fv_record_from_reply(crate::sks::SKS_NEW_KEK_NAME, out)
     }
@@ -1274,7 +1518,7 @@ impl SepData {
     fn new_rearm_vek(&self, secret: &[u8], kek: &[u8]) -> Result<KVec<u8>> {
         let out = self.rearm_exchange(
             crate::sks::SKS_NEW_VEK_NAME,
-            self.sks_req_new_rearm_vek(secret, kek),
+            self.sks_req_new_vek(secret, kek, &FV_REARM_BINDING),
         )?;
         self.fv_record_from_reply(crate::sks::SKS_NEW_VEK_NAME, out)
     }
@@ -2081,6 +2325,80 @@ unsafe extern "C" fn kernel_new_volume_key(
         out.copy_from_slice(&made);
         // SAFETY: as above, `record_len` is a writable `usize`.
         unsafe { *record_len = made.len() };
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+/// Borrow a C output buffer for one wrapped record.
+///
+/// # Safety
+///
+/// When `len` is non-null it must point to a readable `usize` holding the
+/// capacity of `ptr`; when `ptr` is non-null too it must be valid for writes
+/// of that many initialised bytes and grant exclusive access for the whole of
+/// `'a`.
+unsafe fn record_output<'a>(ptr: *mut u8, len: *const usize) -> Result<&'a mut [u8]> {
+    if ptr.is_null() || len.is_null() {
+        return Err(EINVAL);
+    }
+    // SAFETY: `len` is non-null and readable per this function's contract.
+    if unsafe { *len } < RECORD_MAX_LEN {
+        return Err(EINVAL);
+    }
+    // SAFETY: `ptr` is non-null and, per this function's contract, exclusive
+    // and valid for at least the RECORD_MAX_LEN bytes checked above.
+    Ok(unsafe { core::slice::from_raw_parts_mut(ptr, RECORD_MAX_LEN) })
+}
+
+/// # Safety
+///
+/// Invoked only through the registered `sep_fv_ops` dispatch (which holds the
+/// registration lock): `context` is the pointer passed to `sep_fv_register_v2`
+/// and is still registered; `binding` points to 16 readable bytes; `secret` is
+/// valid for reads of `secret_len` bytes; and `kek_len` and `vek_len` point to
+/// writable `usize`s holding the capacities of `kek` and `vek`, which do not
+/// overlap and are initialised and valid for writes of that many bytes.
+unsafe extern "C" fn kernel_new_sealed_volume_key(
+    context: *mut c_void,
+    binding: *const u8,
+    secret: *const u8,
+    secret_len: usize,
+    kek: *mut u8,
+    kek_len: *mut usize,
+    vek: *mut u8,
+    vek_len: *mut usize,
+) -> c_int {
+    let result: Result<()> = (|| {
+        // SAFETY: per this function's contract `context` is the still-registered
+        // `SepData` pointer, alive for the duration of the call.
+        let this = unsafe { sep(context)? };
+        // SAFETY: per this function's contract `binding` points to 16 readable
+        // bytes for the duration of the call.
+        let binding = unsafe { input(binding, 16, 16)? };
+        let binding: &[u8; 16] = binding.try_into().map_err(|_| EINVAL)?;
+        // SAFETY: per this function's contract `secret`/`secret_len` describe a
+        // buffer readable for the call.
+        let secret = unsafe { input(secret, secret_len, SECRET_MAX_LEN)? };
+        // SAFETY: per this function's contract `kek_len` holds the capacity of
+        // `kek`, which is exclusive for the duration of the call.
+        let kek_out = unsafe { record_output(kek, kek_len)? };
+        // SAFETY: as above for `vek`, which does not overlap `kek`.
+        let vek_out = unsafe { record_output(vek, vek_len)? };
+        let (made_kek, made_vek) = this.new_sealed_volume_key(secret, binding)?;
+        kek_out
+            .get_mut(..made_kek.len())
+            .ok_or(EMSGSIZE)?
+            .copy_from_slice(&made_kek);
+        vek_out
+            .get_mut(..made_vek.len())
+            .ok_or(EMSGSIZE)?
+            .copy_from_slice(&made_vek);
+        // SAFETY: per this function's contract `kek_len` is a writable `usize`;
+        // `record_output` refused a null one.
+        unsafe { *kek_len = made_kek.len() };
+        // SAFETY: as above for `vek_len`.
+        unsafe { *vek_len = made_vek.len() };
         Ok(())
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)

@@ -396,6 +396,12 @@ impl<I: XartIo> Store<I> {
         best
     }
 
+    /// Slots that hold nothing. `write()` puts a new record in one of them and
+    /// keeps another free.
+    pub(crate) fn free_slots(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_free()).count()
+    }
+
     fn find_free(&self, skip: usize) -> Option<usize> {
         self.slots
             .iter()
@@ -674,6 +680,11 @@ impl<I: XartIo> Store<I> {
             .map(|guard| (guard.effective_level(), guard.list_loaded()))
     }
 
+    /// The enclave's requests the guard refused since it was set, 0 without one.
+    pub(crate) fn guard_refusals(&self) -> usize {
+        self.guard.as_ref().map_or(0, |guard| guard.refusals())
+    }
+
     /// Byte offset of the APFS-resolved gigalocker extent in the container.
     pub(crate) fn base(&self) -> u64 {
         self.base
@@ -908,6 +919,25 @@ mod tests {
         disk.seed_record(1, Key::root(2), b"root2", 2)?;
         disk.seed_record(2, k, val, 10)?;
         Ok(disk)
+    }
+
+    #[test]
+    fn free_slots_are_those_a_write_may_use() {
+        let key = Key::new(3, [0x11; 16]);
+        let disk = seeded_disk(key, b"old-value").unwrap();
+        let mut store = Store::open_file(disk.clone(), true, 0).unwrap();
+        let all = store.slots.len();
+        assert_eq!(store.free_slots(), all - 3);
+
+        store.write(&key, b"new-value").unwrap();
+        assert_eq!(store.free_slots(), all - 3);
+        store.write(&Key::new(3, [0x22; 16]), b"another").unwrap();
+        assert_eq!(store.free_slots(), all - 4);
+
+        // The superseded slot could not be cleared, so nothing may reuse it.
+        disk.set_fail_write_at(Some(2));
+        assert!(store.write(&key, b"third-value").is_err());
+        assert_eq!(store.free_slots(), all - 5);
     }
 
     #[test]

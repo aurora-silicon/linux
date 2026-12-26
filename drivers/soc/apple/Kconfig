@@ -473,6 +473,42 @@ config APPLE_SEP_KUNIT_TEST
 
 	  If unsure, say N.
 
+config APPLE_SEP_ANS_VOLUME
+	tristate "Secure Enclave volume keys for ANS inline encryption (EXPERIMENTAL)"
+	depends on APPLE_SEP
+	depends on BLK_DEV_DM
+	depends on DM_INLINECRYPT
+	depends on KEYS
+	select CRYPTO_LIB_SHA256
+	select CRYPTO_LIB_UTILS
+	help
+	  Lets a LUKS2 volume be encrypted by the storage controller with a
+	  key that never leaves the Secure Enclave. The header's keyslots
+	  protect a secret; the enclave opens the volume's key for that secret
+	  and the kernel hands it to dm-inlinecrypt. Userspace drives this
+	  through /dev/apple-sep-ans; see tools/aurora-sep/luks.
+
+	  Verified across cold reboot on MacBook Neo (J700, T8140); other Mac
+	  models and suspend survival remain experimental. Each new key writes
+	  records into xART storage that the enclave shares with macOS.
+
+	  To compile this as a module, choose M here: the module will be
+	  called apple-sep-ans.
+
+	  If unsure, say N.
+
+config APPLE_SEP_ANS_VOLUME_KUNIT_TEST
+	bool "KUnit tests for Secure Enclave volume keys" if !KUNIT_ALL_TESTS
+	depends on APPLE_SEP_ANS_VOLUME && KUNIT
+	depends on KUNIT=y || APPLE_SEP_ANS_VOLUME=m
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests for making and opening volume keys, refusing wrong
+	  secrets and damaged records, and leaving no key behind. They use a
+	  pretend enclave and touch no hardware.
+
+	  If unsure, say N.
+
 config APPLE_SEP_KEY_RESEARCH
 	bool "Apple SEP: /dev/sep-key context-reuse measurements (research only)"
 	depends on APPLE_SEP

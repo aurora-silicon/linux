@@ -826,7 +826,14 @@ impl<F: ListFile> Guard<F> {
         }
     }
 
-    fn report_refusal(&self) {
+    /// The enclave's requests refused since this guard was opened, for
+    /// whatever reason.
+    pub(crate) fn refusals(&self) -> usize {
+        self.refused
+    }
+
+    fn report_refusal(&mut self) {
+        self.refused += 1;
         if self.report {
             crate::diag::xart_guard_refused();
         }
@@ -834,7 +841,6 @@ impl<F: ListFile> Guard<F> {
 
     fn refuse(&mut self, key: &Key, write: bool) -> Error {
         self.report_refusal();
-        self.refused += 1;
         if self.refused <= LOGGED_REFUSALS {
             let action = if write { "rewrite" } else { "delete" };
             pr_warn_ratelimited!(
@@ -896,7 +902,6 @@ impl<F: ListFile> Guard<F> {
     /// all.
     pub(crate) fn refuse_unsaved(&mut self, key: &Key, why: Rewrite, e: Error) {
         self.report_refusal();
-        self.refused += 1;
         pr_warn_ratelimited!(
             "xART guard: could not save kind-{} record {} before rewriting it {} ({:?}); refusing it\n",
             key.kind,
@@ -1274,6 +1279,26 @@ mod tests {
         // Only the live store's guard reports to the device's diagnostics;
         // otherwise userspace would see these as real refusals.
         assert_eq!(crate::diag::xart_guard_refusals_for_test(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn every_refusal_is_counted() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let faults = Faults::default();
+        let foreign = session(1);
+        let mut guard = Guard::with_file(1, keys(&[foreign])?, Ok(faulty(&bytes, &faults)));
+        assert_eq!(guard.check(&Key::root(1), true), Ok(()));
+        assert_eq!(guard.check(&session(2), true), Ok(()));
+        assert_eq!(guard.refusals(), 0);
+        assert_eq!(guard.check(&foreign, true), Err(EPERM));
+        assert_eq!(guard.check(&foreign, false), Err(EPERM));
+        assert_eq!(guard.refusals(), 2);
+        faults.write.set(true);
+        assert_eq!(guard.check(&session(3), true), Err(EIO));
+        assert_eq!(guard.refusals(), 3);
+        guard.refuse_unsaved(&foreign, Rewrite::PolicyChange, EIO);
+        assert_eq!(guard.refusals(), 4);
         Ok(())
     }
 

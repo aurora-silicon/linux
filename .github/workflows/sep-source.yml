@@ -13,6 +13,7 @@ on:
       - 'drivers/pmdomain/apple/pmp-report.c'
       - 'include/linux/apple-sep-hdcp.h'
       - 'include/uapi/linux/apple-sep.h'
+      - 'include/uapi/linux/apple-sep-ans.h'
       - 'tools/aurora-sep/**'
       - 'drivers/usb/dwc3/**'
       - 'drivers/phy/apple/**'
@@ -43,6 +44,7 @@ jobs:
             drivers/soc/apple/**
             include/linux/apple-sep-hdcp.h
             include/uapi/linux/apple-sep.h
+            include/uapi/linux/apple-sep-ans.h
             tools/aurora-sep/**
             rust/kernel/ratelimit.rs
       - name: Check biometric ioctl ABI sizes
@@ -87,6 +89,13 @@ jobs:
         run: |
           python3 -m unittest tools/aurora-sep/tests/test_trusted_readiness.py tools/aurora-sep/tests/test_refkey_seal_admission.py -v
           python3 -O -m unittest tools/aurora-sep/tests/test_trusted_readiness.py tools/aurora-sep/tests/test_refkey_seal_admission.py -v
+      - name: Test aurora-sep-luks
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends btrfs-progs cryptsetup-bin \
+            e2fsprogs fdisk libblkid-dev libcryptsetup-dev libdevmapper-dev libjson-c-dev \
+            libssl-dev pkg-config
+          make -C tools/aurora-sep/luks CFLAGS='-O2 -Werror' aurora-sep-luks check
       - name: Test recovery utility and package sources
         run: |
           python3 -m unittest tools/aurora-sep/tests/test_sep_bio_identities.py -v

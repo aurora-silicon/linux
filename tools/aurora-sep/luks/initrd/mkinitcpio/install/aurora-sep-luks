@@ -1,0 +1,28 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# mkinitcpio install hook for FileVault SEP ANS root unlock and staged migration.
+
+build() {
+	add_module apple_sep
+	add_module apple_sep_ans
+	add_module dm_inlinecrypt
+	add_module btrfs
+
+	add_binary aurora-sep-luks
+	add_binary cryptsetup
+	add_binary btrfs
+	add_binary blkid
+	add_binary findfs
+	add_binary mount
+	add_binary umount
+
+	add_runscript
+}
+
+help() {
+	cat <<HELPEOF
+This hook runs staged FileVault SEP ANS / LUKS2 root encryption, decryption,
+or migration jobs from /boot/aurora-sep-luks/stage.conf and unlocks an ANS
+root specified via aurora.sep.ans.uuid=<UUID> aurora.sep.ans.name=<NAME>.
+HELPEOF
+}

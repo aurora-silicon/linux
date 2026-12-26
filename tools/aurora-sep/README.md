@@ -33,6 +33,9 @@ For Neo OS-identity continuity, read
 [OS-IDENTITY.md](OS-IDENTITY.md) before changing boot parameters or identity
 sources. Existing chosen-lane enrolments require no migration.
 
+For LUKS2 volumes with a Secure Enclave key, encrypted by the storage
+controller, see [luks/README.md](luks/README.md).
+
 Install the driver service:
 
 ```sh
