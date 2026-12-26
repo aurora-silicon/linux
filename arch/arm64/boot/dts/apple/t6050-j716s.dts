@@ -238,6 +238,11 @@
 	};
 };
 
+/* The PMU counts a watchdog reset as a panic: restart through the SMC first. */
+&smc_reboot {
+	priority = <192>;
+};
+
 /*
  * The power of the N1's port. iBoot leaves APCIE_SYS_GP, APCIE_PHY_SW and
  * APHY_GP_AUS5 in automatic power management with the block gated (boot
