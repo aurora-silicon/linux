@@ -214,6 +214,127 @@ bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *r
 	return true;
 }
 
+/*
+ * EDR on a firmware 27 panel, as macOS 27 drives it (a DCP trace on the M5
+ * Pro): its swaps carry the desktop 26.x brightness block, at the same
+ * offsets.  With headroom H a swap asks for brightness SDR white x H, EDR
+ * scale 1 / H and, while the frame uses EDR, headroom used H.  macOS also
+ * sends the brightness limit, 1.3 x the brightness, whenever that limit is
+ * above 400 nits.  H follows macOS's ramp in time, up and down
+ * (dcp_edr_next_timed()); short of its target, a still frame gets
+ * brightness-only presents to carry it on (iomfb_edr_tick()).  @carries:
+ * the swap already carries a brightness change; @sdr: its SDR white, in 16.16
+ * nits.
+ */
+static void v27_plan_edr(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
+			 bool carries, u32 sdr, struct iomfb_edr_plan_v27 *plan)
+{
+	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY;
+	bool off = READ_ONCE(dcp->edr_bl_off);
+	ktime_t now = ktime_get();
+	u32 cap, next;
+	s64 us;
+	u64 bri;
+
+	*plan = (struct iomfb_edr_plan_v27) {
+		.bl_off = off,
+		.step = dcp->edr_step,
+		.sdr = dcp->edr_sdr,
+		.hm = dcp->edr_hm,
+		.sent = dcp->edr_sent,
+		.restart = dcp->edr_restart,
+	};
+	if (!sdr)
+		return;
+	plan->restart = false;
+	plan->wind_down = READ_ONCE(dcp->edr_wind_down);
+	if (!plan->wind_down && !dcp->output_edr && !dcp->edr_hm)
+		return;
+
+	plan->sdr = sdr;
+	cap = dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
+			     dcp->panel.edr_ceiling);
+	/*
+	 * Firmware restores the last nonzero brightness after power-off.
+	 * Send unity before blanking and on the first lit frame after D598.
+	 * A boost before the backlight is enabled can leave the panel with
+	 * reciprocal scale but no boost until the next power cycle.
+	 */
+	if (plan->wind_down || (dcp->edr_restart && (off || dcp->output_edr))) {
+		plan->update = true;
+		swap->brightness_update = 1;
+		swap->brightness_nits = dcp_nits_binary64(sdr);
+		swap->bl_flags[2] = 1;
+		swap->edr_scale = dcp_binary64_ratio(1, 1);
+		swap->bl_flags[4] = 1;
+		swap->edr_headroom = dcp_binary64_ratio(1, 1);
+		plan->hm = dcp->output_edr ? DCP_EDR_UNITY : 0;
+		plan->sent = false;
+		if (!plan->wind_down) {
+			plan->step = now;
+			plan->restart = off;
+			if (!off && dcp->output_edr && cap > DCP_EDR_UNITY)
+				plan->delay_us = DCP_EDR_HOLDOFF_US;
+		}
+		return;
+	}
+	if (dcp->output_edr)
+		target = cap;
+	if (cur == target && !carries && !dcp->edr_restart && dcp->edr_sent == dcp->output_edr)
+		return;
+
+	/* A ramp that starts, or follows a pause, moves one holdoff's worth. */
+	us = clamp_t(s64, ktime_us_delta(now, dcp->edr_step), 0, DCP_EDR_HOLDOFF_US);
+	next = dcp_edr_next_timed(cur, target, cap, dcp->edr_sdr, sdr, us);
+	plan->step = now;
+	bri = (u64)sdr * next / DCP_EDR_UNITY;
+	plan->update = true;
+	swap->brightness_update = 1;
+	swap->brightness_nits = dcp_binary64_ratio(bri, DCP_BL_NIT);
+	swap->bl_flags[2] = 1;
+	swap->edr_scale = dcp_binary64_ratio(DCP_EDR_UNITY, next);
+	/* Include the final unity headroom when leaving EDR. */
+	plan->sent = dcp->output_edr || next != DCP_EDR_UNITY;
+	if (plan->sent || dcp->edr_sent) {
+		swap->bl_flags[4] = 1;
+		swap->edr_headroom = dcp_binary64_ratio(next, DCP_EDR_UNITY);
+	}
+	if (bri * 13 > 4000 * DCP_BL_NIT) {
+		swap->bl_flags[1] = 1;
+		swap->bl_limit = dcp_binary64_ratio(bri * 13, 10 * DCP_BL_NIT);
+	}
+	plan->hm = plan->sent ? next : 0;
+	if (next != target)
+		plan->delay_us = iomfb_present_brightness_only_h17p(dcp) ?
+				 DCP_EDR_TICK_US : DCP_EDR_HOLDOFF_US;
+}
+
+void iomfb_v27_commit_edr(struct apple_dcp *dcp, const struct iomfb_edr_plan_v27 *plan)
+{
+	dcp->edr_sdr = plan->sdr;
+	dcp->edr_hm = plan->hm;
+	dcp->edr_sent = plan->sent;
+	dcp->edr_restart = plan->restart;
+	dcp->edr_step = plan->step;
+	if (plan->update)
+		WRITE_ONCE(dcp->v27_blm_edr, true);
+	if (plan->wind_down)
+		WRITE_ONCE(dcp->edr_wind_down, false);
+	WRITE_ONCE(dcp->edr_ramping, !!plan->delay_us);
+	if (plan->delay_us)
+		mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick,
+				 usecs_to_jiffies(plan->delay_us));
+}
+
+/* Keep the existing commit point for paths without panel input ownership. */
+void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap, bool carries, u32 sdr)
+{
+	struct iomfb_edr_plan_v27 plan;
+
+	v27_plan_edr(dcp, swap, carries, sdr, &plan);
+	iomfb_v27_commit_edr(dcp, &plan);
+}
+
 struct dcp_h17p_hotplug_request {
 	__le64 connected;
 	u8 tiled_display[0x4c];

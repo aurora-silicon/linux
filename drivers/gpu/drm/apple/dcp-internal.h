@@ -2519,9 +2519,6 @@ struct dcp_s2r_test_ops {
 #endif
 
 #if IS_ENABLED(CONFIG_KUNIT)
-struct dcp_swap_v27;
-void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
-			 bool carries, u32 sdr);
 void dcp_work_register_backlight(struct work_struct *work);
 void dcp_comp_unbind(struct device *dev, struct device *main, void *data);
 void dcp_platform_shutdown(struct platform_device *pdev);
