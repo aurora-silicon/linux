@@ -255,9 +255,11 @@ static void fake_receiver(struct fake *f, bool repeater)
 	if (repeater) {
 		u8 *rxinfo = reg(f, DP_HDCP_2_2_REG_RXINFO_OFFSET);
 
-		/* Depth 1, one device. */
+		/* Depth 1, one device, valid 20-ones/20-zeros Receiver IDs. */
 		rxinfo[0] = 0x02;
 		rxinfo[1] = 0x10;
+		memset(reg(f, DP_HDCP_2_2_REG_RECV_ID_LIST_OFFSET), 0x5a,
+		       HDCP_2_2_MAX_DEVICE_COUNT * HDCP_2_2_RECEIVER_ID_LEN);
 		f->events |= BIT(DCP_HDCP_AUTH_LIST);
 	}
 }
@@ -563,6 +565,79 @@ static void tx_sep_busy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->nsep, 0);
 }
 
+static void tx_repeater_depth_bounds(struct kunit *test)
+{
+	struct dcp_hdcp_tx tx;
+	struct fake *f;
+
+	/* DEPTH == 0 is illegal for a repeater. */
+	f = fake_new(test, &tx, true, 0);
+	reg(f, DP_HDCP_2_2_REG_RXINFO_OFFSET)[0] = 0x00;
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_authenticate(&tx), -EPROTO);
+	KUNIT_EXPECT_STREQ(test, tx.step, "check repeater depth");
+	KUNIT_EXPECT_FALSE(test, f->encryption);
+
+	/* DEPTH == 5 exceeds HDCP 2.2 maximum cascade depth of 4. */
+	f = fake_new(test, &tx, true, 0);
+	reg(f, DP_HDCP_2_2_REG_RXINFO_OFFSET)[0] = 5 << 1;
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_authenticate(&tx), -E2BIG);
+	KUNIT_EXPECT_STREQ(test, tx.step, "check repeater depth");
+	KUNIT_EXPECT_FALSE(test, f->encryption);
+
+	/* DEPTH == 4 is the maximum valid cascade depth. */
+	f = fake_new(test, &tx, true, 0);
+	reg(f, DP_HDCP_2_2_REG_RXINFO_OFFSET)[0] = DCP_HDCP_MAX_CASCADE_DEPTH << 1;
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_authenticate(&tx), 0);
+	KUNIT_EXPECT_EQ(test, tx.depth, DCP_HDCP_MAX_CASCADE_DEPTH);
+	KUNIT_EXPECT_TRUE(test, f->encryption);
+}
+
+static void tx_bad_downstream_receiver_id(struct kunit *test)
+{
+	struct dcp_hdcp_tx tx;
+	struct fake *f;
+
+	/* Two downstream devices; second ID all zeros must fail before SEP. */
+	f = fake_new(test, &tx, true, 0);
+	reg(f, DP_HDCP_2_2_REG_RXINFO_OFFSET)[1] = 2 << 4;
+	memset(reg(f, DP_HDCP_2_2_REG_RECV_ID_LIST_OFFSET) +
+	       HDCP_2_2_RECEIVER_ID_LEN, 0x00, HDCP_2_2_RECEIVER_ID_LEN);
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_authenticate(&tx), -EPROTO);
+	KUNIT_EXPECT_STREQ(test, tx.step, "check Receiver ID list");
+	KUNIT_EXPECT_FALSE(test, f->encryption);
+
+	/* Floating/all-0xff downstream ID must fail before SEP. */
+	f = fake_new(test, &tx, true, 0);
+	reg(f, DP_HDCP_2_2_REG_RXINFO_OFFSET)[1] = 2 << 4;
+	memset(reg(f, DP_HDCP_2_2_REG_RECV_ID_LIST_OFFSET) +
+	       HDCP_2_2_RECEIVER_ID_LEN, 0xff, HDCP_2_2_RECEIVER_ID_LEN);
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_authenticate(&tx), -EPROTO);
+	KUNIT_EXPECT_STREQ(test, tx.step, "check Receiver ID list");
+	KUNIT_EXPECT_FALSE(test, f->encryption);
+}
+
+static void tx_rxstatus_faults(struct kunit *test)
+{
+	static const u8 statuses[] = {
+		BIT(1) | BIT(3), /* H_PRIME | REAUTH_REQ */
+		BIT(1) | BIT(4), /* H_PRIME | LINK_FAILED */
+		0xff,            /* floating AUX read */
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(statuses); i++) {
+		struct dcp_hdcp_tx tx;
+		struct fake *f = fake_new(test, &tx, false, 0);
+
+		f->stored = true;
+		f->events = 0;
+		*reg(f, DP_HDCP_2_2_REG_RXSTATUS_OFFSET) = statuses[i];
+		KUNIT_EXPECT_EQ(test, dcp_hdcp_authenticate(&tx), -EIO);
+		KUNIT_EXPECT_STREQ(test, tx.step, "check RxStatus");
+		KUNIT_EXPECT_FALSE(test, f->encryption);
+	}
+}
+
 static struct kunit_case dcp_hdcp_tx_cases[] = {
 	KUNIT_CASE(tx_stored_km_type0),
 	KUNIT_CASE(tx_first_pairing),
@@ -572,6 +647,9 @@ static struct kunit_case dcp_hdcp_tx_cases[] = {
 	KUNIT_CASE(tx_revoked),
 	KUNIT_CASE(tx_bad_receiver_id),
 	KUNIT_CASE(tx_timeout_and_rxstatus),
+	KUNIT_CASE(tx_repeater_depth_bounds),
+	KUNIT_CASE(tx_bad_downstream_receiver_id),
+	KUNIT_CASE(tx_rxstatus_faults),
 	KUNIT_CASE(tx_close_mid_auth),
 	KUNIT_CASE(tx_m_prime_retry),
 	KUNIT_CASE(tx_l_prime_retry),

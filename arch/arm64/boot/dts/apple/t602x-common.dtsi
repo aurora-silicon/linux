@@ -25,6 +25,7 @@
 	clpc: performance-controller {
 		compatible = "apple,t6020-clpc", "apple,clpc";
 		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
 	};
 
 	cpus {

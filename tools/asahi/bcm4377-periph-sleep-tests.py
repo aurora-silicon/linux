@@ -40,6 +40,7 @@ typedef int irqreturn_t;
 #define FIELD_GET(mask, reg) (((u32)(reg) & (mask)) >> __builtin_ctz(mask))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define unlikely(x) (x)
 #define dma_rmb() ((void)0)
 #define le16_to_cpu(x) (x)
 #define cpu_to_le16(x) (x)
@@ -157,6 +158,8 @@ struct bcm4377_data {
 	u32 bootstage;
 	u32 rti_status;
 	bool irq_blocked;
+	bool running;
+	bool rpm_suspended;
 	bool wake_armed;
 	bool quiesced;
 	bool hci_quiesced;
