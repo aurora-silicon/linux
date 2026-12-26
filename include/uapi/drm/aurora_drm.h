@@ -203,6 +203,11 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_RENDER_SPLIT_EMPTY_TILES. Without this bit the flag is refused
  * with EINVAL.
  *
+ * DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS: DRM_AURORA_RENDER_SPLIT_EMPTY_TILES
+ * reaches completely empty layers in multi-layer passes (layers > 1), so
+ * userspace does not need to pair it with DRM_AURORA_RENDER_PROCESS_EMPTY_TILES.
+ * Always paired with DRM_AURORA_FEAT_SPLIT_EMPTY_TILES.
+ *
  * DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS: every fragment pass of a render
  * command, including partial renders the firmware runs when the tiler heap
  * overflows, stays ordered behind its fragment priors: earlier fragment work
@@ -276,6 +281,7 @@ enum drm_aurora_feat_compat_flags {
 	 * DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH.
 	 */
 	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE	= 1ULL << 31,
+	DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS		= 1ULL << 32,
 };
 
 enum drm_aurora_sched_tier {
@@ -666,8 +672,10 @@ struct drm_aurora_usc_stage {
  *   such a tile after a split, by a later draw or because the render stores it.
  *   That goes for renders with PROCESS_EMPTY_TILES too, which doesn't reach the
  *   first segment of every split render.
- * - With more than one layer, set PROCESS_EMPTY_TILES as well. SPLIT_EMPTY_TILES
- *   alone doesn't promise to process a layer that has no geometry at all.
+ * - With more than one layer, set PROCESS_EMPTY_TILES as well unless the kernel
+ *   reports DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS. Without that feature bit,
+ *   SPLIT_EMPTY_TILES alone doesn't promise to process a layer that has no
+ *   geometry at all.
  * - The first segment can then store every attachment in any tile of width_px x
  *   height_px, in any layer; scissors don't limit that. Any depth_base or
  *   stencil_base that isn't 0 counts, even if no draw uses it or draws only read

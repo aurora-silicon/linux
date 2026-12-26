@@ -42,7 +42,19 @@ const MAX_DEVICE_VMS: u32 = 512;
 #[inline]
 pub(crate) fn ordered_partial_renders_feat(spec: &ChipSpec) -> u64 {
     if spec.ordered_partial_renders() {
-        u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS)
+        uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS as u64
+    } else {
+        0
+    }
+}
+
+/// Return `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` and `DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS` when
+/// `render_limits` accepts `DRM_AURORA_RENDER_SPLIT_EMPTY_TILES`.
+#[inline]
+pub(crate) fn split_empty_tiles_feat(render_limits: &crate::ring::RenderLimits) -> u64 {
+    if render_limits.takes_split_empty_tiles() {
+        (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES as u64)
+            | (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS as u64)
     } else {
         0
     }
@@ -773,22 +785,22 @@ impl AuroraFile {
         }
         /* Every queue takes the hint; only SKSM queues use it (sharing WorkNodes). */
         args.feat_compat |=
-            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS);
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS as u64;
         if reg.spec.is_tier3() {
             args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SCRATCH_HELPERS);
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SCRATCH_HELPERS as u64;
         }
         if !reg.spec.is_classic() && reg.spec.compute_visible_completion() {
             args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT as u64;
         }
         if reg.spec.compute_channels() > 1 {
             args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL);
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL as u64;
         }
         if reg.compute_policy.is_some() {
             args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES as u64;
         }
         if reg.spec.is_hal400()
             && crate::hal400::UmaPlan::for_topology(
@@ -797,23 +809,20 @@ impl AuroraFile {
             )
             .is_ok()
         {
-            args.feat_compat |= u64::from(
-                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES,
-            ) | u64::from(
-                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH,
-            ) | u64::from(
-                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE,
-            );
+            args.feat_compat |=
+                (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES as u64)
+                    | (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH
+                        as u64)
+                    | (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE
+                        as u64);
             if crate::ring::g18_ray_query(reg.spec, crate::ring::g18_ray_query_param()) {
-                args.feat_compat |= u64::from(
-                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY,
-                );
+                args.feat_compat |=
+                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY as u64;
             }
         }
         if reg.fw.compute_ti_spill_launch() {
-            args.feat_compat |= u64::from(
-                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH,
-            );
+            args.feat_compat |=
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH as u64;
         }
         args.feat_compat |=
             crate::ring::ray_query_features(reg.spec, reg.compute_policy.is_some());
@@ -822,38 +831,32 @@ impl AuroraFile {
          * (stock `M5_FEATURES`, g17/mod.rs:1332-1343, 3305-3311). */
         if reg.compute_policy.is_some() {
             args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RESOURCES)
-                    | u64::from(
-                        uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RESOURCES_V2,
-                    )
-                    | u64::from(
-                        uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_TASK_MESH_STORAGE,
-                    );
+                (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RESOURCES as u64)
+                    | (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RESOURCES_V2
+                        as u64)
+                    | (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_TASK_MESH_STORAGE as u64);
         }
         /* Split passes can depend on attachments even on a single M5 render pair. */
         let pairs = reg.spec.queue_render_pairs(reg.topo.num_clusters_total, reg.topo.num_cores_total);
         let render_limits = crate::ring::RenderLimits::for_queue(reg.spec, pairs);
         if render_limits.attachments {
             args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_ATTACHMENTS);
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_ATTACHMENTS as u64;
         }
         if render_limits.compute_attachments {
             args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS);
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS as u64;
         }
         if render_limits.zls_depth_only {
             args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY as u64;
         }
-        if render_limits.takes_split_empty_tiles() {
-            args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES);
-        }
+        args.feat_compat |= split_empty_tiles_feat(&render_limits);
         /* Where kicks wait in firmware for other queues' compute, which then needs the flush. */
         if reg.spec.compute_visible_completion() {
-            args.feat_compat |= u64::from(
-                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION,
-            );
+            args.feat_compat |=
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION
+                    as u64;
         }
         /* M5 renders take compressed multisample depth and stencil as they take compressed
          * single-sample ones: the ZLS control and the compression bases and strides go to the
@@ -862,29 +865,26 @@ impl AuroraFile {
          * M5_DEPTH/STENCIL_MSAA_COMPRESSION bits (asahi m5_render_submission.rs:10-110). */
         if reg.spec.has_flag(crate::chip::CHIP_F_MSAA_ZLS_COMP) {
             args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION);
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION as u64;
         }
         args.feat_compat |=
-            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_VM_STATUS_ERROR);
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_VM_STATUS_ERROR as u64;
         /* Every tier waits for the render a compute's prior_render names (`ring::render_target`). */
         args.feat_compat |=
-            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR);
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR as u64;
         /* Tiling can start beside a later fragment pass the render does not need. */
         if render_limits.render_prior {
             args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR as u64;
         }
         /* Every fragment pass (including OOM partial renders) stays behind its fragment priors. */
         args.feat_compat |= ordered_partial_renders_feat(reg.spec);
         args.feat_compat |=
-            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
-                | u64::from(
-                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR,
-                )
-                | u64::from(
-                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
-                )
-                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_GEM_MADVISE);
+            (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS as u64)
+                | (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR as u64)
+                | (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE
+                    as u64)
+                | (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_GEM_MADVISE as u64);
         Ok(0)
     }
 

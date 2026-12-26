@@ -394,8 +394,8 @@ pub(crate) fn ray_query_features(spec: &crate::chip::ChipSpec, resource_lists: b
     } else {
         0
     };
-    u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RAY_QUERY)
-        | u64::from(render)
+    (uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RAY_QUERY as u64)
+        | (render as u64)
 }
 
 /// What a queue can plan from a compute or render packet's `DRM_AURORA_SUB_RESOURCES`: the
