@@ -4,6 +4,7 @@ from pathlib import Path
 import importlib.machinery
 import importlib.util
 import os
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -23,6 +24,34 @@ class ArmTest(unittest.TestCase):
                 M.arm(b'record')
             self.assertEqual(Path(allow).read_bytes(), b'record')
             self.assertFalse(os.path.exists(allow + '.tmp'))
+
+
+class BackupTest(unittest.TestCase):
+    def test_covers_every_file_of_the_driver(self):
+        driver = SCRIPT.parents[2] / 'drivers/soc/apple'
+        paths = set()
+        for source in driver.glob('*.rs'):
+            paths.update(re.findall(r'"(/var/lib/a[^"]+\.bin)"', source.read_text()))
+        paths = {path.replace('{}', '*') for path in paths}
+        self.assertIn('/var/lib/apple-sep-catacomb-user.bin', paths)
+        self.assertIn('/var/lib/apple-sep-catacomb-bag-*.bin', paths)
+        # The allowance itself is written after the backup.
+        self.assertEqual(paths - {M.ALLOW}, set(M.HOST_FILES))
+
+    def test_copies_each_users_templates(self):
+        with tempfile.TemporaryDirectory() as d:
+            state, dest = Path(d, 'state'), Path(d, 'dest')
+            state.mkdir()
+            dest.mkdir()
+            names = ['keybag.bin', 'catacomb-bag-1000.bin', 'catacomb-bag-1001.bin']
+            for name in names:
+                (state / name).write_text(name)
+            patterns = [str(state / name) for name in
+                        ('keybag.bin', 'missing.bin', 'catacomb-bag-*.bin')]
+            with patch.object(M, 'HOST_FILES', patterns):
+                M.copy_host_files(str(dest))
+            self.assertEqual({p.name: p.read_text() for p in dest.iterdir()},
+                             {name: name for name in names})
 
 
 def _make_sysfs_part(root, name, rel_device_path, platform_rel, driver_name,
