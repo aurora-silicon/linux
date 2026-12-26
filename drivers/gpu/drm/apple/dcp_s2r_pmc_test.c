@@ -1030,6 +1030,87 @@ static void dcp_s2r_pmc_refused_already_off_skips_dart(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 6U);
 }
 
+#ifdef CONFIG_SUSPEND
+/*
+ * T8142: a dcpext whose pipe goes on while the internal one is off crashes, so
+ * dcp_ext_hold() lights the internal pipe first. A deep sleep's wake replays
+ * the external CRTC from the DRM resume, where the internal pipe can be off:
+ * a dark wake left it off, and the full wake after it found the lid closed.
+ */
+static void dcp_s2r_pmc_ext_hold_clear(void *data)
+{
+	struct dcp_s2r_pmc_test_ctx *ext = data;
+
+	dcp_ext_release(&ext->dcp);
+	scoped_guard(mutex, &dcp_ext_hold_lock)
+		dcp_ext_hold_int = NULL;
+	pm_suspend_clear_flags();
+	pm_suspend_target_state = PM_SUSPEND_ON;
+}
+
+static void dcp_s2r_pmc_ext_hold_check(struct kunit *test, bool in_resume)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
+	struct dcp_s2r_pmc_test_ctx *ext;
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	ext = kunit_kzalloc(test, sizeof(*ext), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ext);
+	ext->dcp.hw.ext_holds_int_pipe = true;
+	ext->dcp.hw.external_processor = true;
+
+	/* Never dereferenced: the firmware starts through the test hooks. */
+	dcp->rtk = (struct apple_rtkit *)ctx;
+	dcp->hw.ext_holds_int_pipe = true;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_TRUE(test, dcp_s2r_capable(dcp));
+
+	/* Stopped by the sleep with its pipe on, as in clamshell use. */
+	dcp->s2r_stopped = true;
+	dcp->s2r_fw_down = true;
+	dcp->s2r_pmc_off = true;
+
+	scoped_guard(mutex, &dcp_ext_hold_lock)
+		dcp_ext_hold_int = dcp;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_s2r_pmc_ext_hold_clear, ext), 0);
+
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	pm_suspend_clear_flags();
+	pm_set_suspend_via_firmware();
+	pm_set_resume_via_firmware();
+	pm_set_dark_wake();
+	dcp_s2r_resume(dcp);
+	KUNIT_ASSERT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_ASSERT_TRUE(test, dcp->s2r_fw_down);
+
+	/* The full wake. The start it may queue does nothing here, as with the lid closed. */
+	pm_suspend_clear_flags();
+	pm_set_suspend_via_firmware();
+	pm_set_resume_via_firmware();
+	dcp_s2r_resume(dcp);
+	KUNIT_ASSERT_TRUE(test, dcp->s2r_fw_down);
+
+	if (!in_resume)
+		pm_suspend_target_state = PM_SUSPEND_ON;
+	/* dcp_poweron() of the external CRTC. */
+	dcp_ext_hold(&ext->dcp);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->display_on_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+}
+
+static void dcp_s2r_pmc_ext_hold_lights_after_resume(struct kunit *test)
+{
+	dcp_s2r_pmc_ext_hold_check(test, false);
+}
+
+static void dcp_s2r_pmc_ext_hold_lights_in_deep_resume(struct kunit *test)
+{
+	dcp_s2r_pmc_ext_hold_check(test, true);
+}
+#endif
+
 static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_failure),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_boot_failure),
@@ -1056,6 +1137,10 @@ static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_off_rollback_failure_cpu_timeout_blocks_restart),
 	KUNIT_CASE(dcp_s2r_pmc_off_restore_cpu_timeout_blocks_restart),
 	KUNIT_CASE(dcp_s2r_pmc_refused_already_off_skips_dart),
+#ifdef CONFIG_SUSPEND
+	KUNIT_CASE(dcp_s2r_pmc_ext_hold_lights_after_resume),
+	KUNIT_CASE(dcp_s2r_pmc_ext_hold_lights_in_deep_resume),
+#endif
 	{}
 };
 

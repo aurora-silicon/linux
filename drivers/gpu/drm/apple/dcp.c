@@ -15871,7 +15871,11 @@ static void dcp_ext_hold_light(struct apple_dcp *dcp)
 
 	flush_work(&dcp->s2r_prewarm_work);
 	guard(mutex)(&dcp->s2r_prewarm_lock);
-	if (!dcp->dpms_powered_off || !dcp_dpms_power_cycles(dcp) || READ_ONCE(dcp->crashed) ||
+	/*
+	 * Not dcp_dpms_power_cycles(): it is false for a whole deep sleep, and that
+	 * sleep's resume lights the external CRTC from here too.
+	 */
+	if (!dcp->dpms_powered_off || !dcp_s2r_capable(dcp) || READ_ONCE(dcp->crashed) ||
 	    IS_ERR_OR_NULL(dcp->rtk))
 		return;
 	if (READ_ONCE(dcp->s2r_fw_down)) {
