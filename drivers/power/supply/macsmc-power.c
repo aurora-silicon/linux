@@ -1145,6 +1145,18 @@ static struct attribute *macsmc_battery_attrs[] = {
 };
 ATTRIBUTE_GROUPS(macsmc_battery);
 
+static const struct attribute_group **
+macsmc_battery_attr_groups(struct macsmc_power *power)
+{
+	struct apple_smc_key_info info;
+
+	if (apple_smc_get_key_info(power->smc, SMC_KEY(B0NC), &info) >= 0 &&
+	    macsmc_b0nc_key_usable(&info))
+		return macsmc_battery_groups;
+
+	return NULL;
+}
+
 /*
  * PDTR is the power the system takes from the adapter (DC in) now, in watts.
  * With ACPW (what the adapter may deliver) it tells how much of the adapter is
@@ -1595,16 +1607,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
 
 		psy_cfg = (struct power_supply_config){
 			.drv_data = power,
+			.attr_grp = macsmc_battery_attr_groups(power),
 		};
-		/*
-		 * Only expose B0NC where gas-gauge capacities are known to be
-		 * native little-endian; older 4-byte-BCF0 firmware has not been
-		 * checked for B0NC byte order.
-		 */
-		if (power->b0rm_native &&
-		    apple_smc_get_key_info(power->smc, SMC_KEY(B0NC), &info) >= 0 &&
-		    macsmc_b0nc_key_usable(&info))
-			psy_cfg.attr_grp = macsmc_battery_groups;
 
 		power->batt = devm_power_supply_register(dev, &power->batt_desc, &psy_cfg);
 		if (IS_ERR(power->batt)) {
