@@ -9,13 +9,14 @@
 
 #define pr_fmt(fmt) "tbstream: " fmt
 
-#include <linux/delay.h>
+#include <linux/cdev.h>
 #include <linux/configfs.h>
+#include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/idr.h>
 #include <linux/ktime.h>
-#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/poll.h>
@@ -78,6 +79,7 @@
 #define TBSTREAM_DEV_MAX_RING_SIZE	4096
 #define TBSTREAM_DEV_THROTTLING		8192
 #define TBSTREAM_DEV_MAX_THROTTLING	16776960
+#define TBSTREAM_DEV_MAX_MINORS		4096
 
 /**
  * enum tbstream_frame_pdf - PDF numbers for tunneled frames
@@ -125,9 +127,9 @@ struct tbstream_ring {
  * struct tbstream_dev - Stream character device
  * @group: ConfigFS group for this device
  * @stream: Pointer to the stream if it is attached (%NULL otherwise)
- * @misc: Character device used for tunneling
- * @misc_registered: %true if @misc has been registered
- * @kref: Reference count
+ * @dev: Device backing the character device and reference count
+ * @cdev: Character device used for tunneling
+ * @cdev_registered: %true if @cdev has been registered
  * @index: Unique identifier for the character device
  * @in_hopid: In HopID
  * @out_hopid: Out HopID
@@ -154,9 +156,9 @@ struct tbstream_ring {
 struct tbstream_dev {
 	struct config_group group;
 	struct tbstream *stream;
-	struct miscdevice misc;
-	bool misc_registered;
-	struct kref kref;
+	struct device dev;
+	struct cdev cdev;
+	bool cdev_registered;
 	int index;
 	int in_hopid;
 	int out_hopid;
@@ -220,8 +222,10 @@ static LIST_HEAD(tbstream_list);
 /* Serializes tbstream_get()/put() */
 static DEFINE_MUTEX(tbstream_kref_lock);
 
-/* Serializes tbstream_dev_get()/put() */
-static DEFINE_MUTEX(tbstream_dev_kref_lock);
+static const struct class tbstream_class = {
+	.name = "tbstream",
+};
+static dev_t tbstream_devt;
 
 /* Stream property directory UUID: 3a1cb984-c4d9-4469-a277-ce2fdfd11f0d */
 static const uuid_t tbstream_dir_uuid =
@@ -230,22 +234,22 @@ static const uuid_t tbstream_dir_uuid =
 
 static struct tb_property_dir *tbstream_dir;
 
-static char *tbstream_alloc_misc_name(int index)
+static int tbstream_dev_set_name(struct device *dev, int index)
 {
-	KUNIT_STATIC_STUB_REDIRECT(tbstream_alloc_misc_name, index);
-	return kasprintf(GFP_KERNEL, "tbstream%d", index);
+	KUNIT_STATIC_STUB_REDIRECT(tbstream_dev_set_name, dev, index);
+	return dev_set_name(dev, "tbstream%d", index);
 }
 
-static int tbstream_misc_register(struct miscdevice *misc)
+static int tbstream_cdev_add(struct tbstream_dev *sdev)
 {
-	KUNIT_STATIC_STUB_REDIRECT(tbstream_misc_register, misc);
-	return misc_register(misc);
+	KUNIT_STATIC_STUB_REDIRECT(tbstream_cdev_add, sdev);
+	return cdev_device_add(&sdev->cdev, &sdev->dev);
 }
 
-static void tbstream_misc_deregister(struct miscdevice *misc)
+static void tbstream_cdev_del(struct tbstream_dev *sdev)
 {
-	KUNIT_STATIC_STUB_REDIRECT(tbstream_misc_deregister, misc);
-	misc_deregister(misc);
+	KUNIT_STATIC_STUB_REDIRECT(tbstream_cdev_del, sdev);
+	cdev_device_del(&sdev->cdev, &sdev->dev);
 }
 
 static int tbstream_xdomain_alloc_in_hopid(struct tb_xdomain *xd, int hopid)
@@ -474,9 +478,9 @@ static inline struct tb_xdomain *tbstream_dev_xdomain(struct tbstream_dev *sdev)
 	return NULL;
 }
 
-static void tbstream_dev_release(struct kref *kref)
+static void tbstream_dev_release(struct device *dev)
 {
-	struct tbstream_dev *sdev = container_of(kref, struct tbstream_dev, kref);
+	struct tbstream_dev *sdev = container_of(dev, struct tbstream_dev, dev);
 
 	if (sdev->stream) {
 		struct tb_xdomain *xd = tbstream_dev_xdomain(sdev);
@@ -490,26 +494,18 @@ static void tbstream_dev_release(struct kref *kref)
 	}
 	mutex_destroy(&sdev->lock);
 	ida_free(&tbstream_indices, sdev->index);
-	kfree(sdev->misc.name);
 	kfree(sdev);
 }
 
 static inline void tbstream_dev_put(struct tbstream_dev *sdev)
 {
-	guard(mutex)(&tbstream_dev_kref_lock);
-	kref_put(&sdev->kref, tbstream_dev_release);
+	put_device(&sdev->dev);
 }
 
 static inline struct tbstream_dev *tbstream_dev_get(struct tbstream_dev *sdev)
 {
-	guard(mutex)(&tbstream_dev_kref_lock);
-	kref_get(&sdev->kref);
+	get_device(&sdev->dev);
 	return sdev;
-}
-
-static inline struct tbstream_dev *to_tbstream_dev(struct miscdevice *misc)
-{
-	return container_of(misc, struct tbstream_dev, misc);
 }
 
 static int tbstream_dev_valid(struct tbstream_dev *sdev)
@@ -1021,7 +1017,7 @@ tbstream_dev_fops_read_iter(struct kiocb *kiocb, struct iov_iter *to)
 {
 	struct file *file = kiocb->ki_filp;
 	bool nowait = file->f_flags & O_NONBLOCK || kiocb->ki_flags & IOCB_NOWAIT;
-	struct tbstream_dev *sdev = to_tbstream_dev(file->private_data);
+	struct tbstream_dev *sdev = file->private_data;
 	size_t nbytes;
 	int ret;
 
@@ -1169,7 +1165,7 @@ tbstream_dev_fops_write_iter(struct kiocb *kiocb, struct iov_iter *from)
 {
 	struct file *file = kiocb->ki_filp;
 	bool nowait = file->f_flags & O_NONBLOCK || kiocb->ki_flags & IOCB_NOWAIT;
-	struct tbstream_dev *sdev = to_tbstream_dev(file->private_data);
+	struct tbstream_dev *sdev = file->private_data;
 	size_t nbytes;
 	int ret;
 
@@ -1259,7 +1255,7 @@ tbstream_dev_fops_write_iter(struct kiocb *kiocb, struct iov_iter *from)
 static __poll_t
 tbstream_dev_fops_poll(struct file *file, struct poll_table_struct *wait)
 {
-	struct tbstream_dev *sdev = to_tbstream_dev(file->private_data);
+	struct tbstream_dev *sdev = file->private_data;
 	__poll_t mask = 0;
 
 	/*
@@ -1298,7 +1294,8 @@ tbstream_dev_fops_poll(struct file *file, struct poll_table_struct *wait)
 
 static int tbstream_dev_fops_open(struct inode *inode, struct file *file)
 {
-	struct tbstream_dev *sdev = to_tbstream_dev(file->private_data);
+	struct tbstream_dev *sdev = container_of(inode->i_cdev,
+						 struct tbstream_dev, cdev);
 	int ret;
 
 	tbstream_dev_get(sdev);
@@ -1351,6 +1348,7 @@ static int tbstream_dev_fops_open(struct inode *inode, struct file *file)
 
 	mutex_unlock(&sdev->lock);
 
+	file->private_data = sdev;
 	/* Stream handles IOCB_NOWAIT just fine */
 	file->f_mode |= FMODE_NOWAIT;
 	return 0;
@@ -1365,7 +1363,7 @@ err_put:
 
 static int tbstream_dev_fops_release(struct inode *inode, struct file *file)
 {
-	struct tbstream_dev *sdev = to_tbstream_dev(file->private_data);
+	struct tbstream_dev *sdev = file->private_data;
 
 	mutex_lock(&sdev->lock);
 	if (--sdev->users == 0 && tbstream_dev_rings_active(sdev)) {
@@ -1769,9 +1767,9 @@ static void tbstream_dev_item_release(struct config_item *item)
 	struct config_group *group = to_config_group(item);
 	struct tbstream_dev *sdev = tbstream_dev_from_group(group);
 
-	if (sdev->misc_registered) {
-		tbstream_misc_deregister(&sdev->misc);
-		sdev->misc_registered = false;
+	if (sdev->cdev_registered) {
+		tbstream_cdev_del(sdev);
+		sdev->cdev_registered = false;
 	}
 	tbstream_dev_put(sdev);
 }
@@ -1952,7 +1950,8 @@ tbstream_dev_make_group(struct config_group *group, const char *name)
 	if (!sdev)
 		return ERR_PTR(-ENOMEM);
 
-	index = ida_alloc(&tbstream_indices, GFP_KERNEL);
+	index = ida_alloc_max(&tbstream_indices, TBSTREAM_DEV_MAX_MINORS - 1,
+			      GFP_KERNEL);
 	if (index < 0) {
 		kfree(sdev);
 		return ERR_PTR(index);
@@ -1965,18 +1964,23 @@ tbstream_dev_make_group(struct config_group *group, const char *name)
 	spin_lock_init(&sdev->stream_lock);
 	init_waitqueue_head(&sdev->wait);
 	INIT_LIST_HEAD(&sdev->list);
+
+	device_initialize(&sdev->dev);
+	sdev->dev.class = &tbstream_class;
+	sdev->dev.devt = MKDEV(MAJOR(tbstream_devt), index);
+	sdev->dev.release = tbstream_dev_release;
+
+	cdev_init(&sdev->cdev, &tbstream_dev_fops);
+	sdev->cdev.owner = THIS_MODULE;
 	/* This point forward tbstream_dev_put() must be used to release sdev */
-	kref_init(&sdev->kref);
 
 	config_group_init_type_name(&sdev->group, name, &tbstream_dev_type);
 
-	sdev->misc.name = tbstream_alloc_misc_name(index);
-	if (!sdev->misc.name) {
+	ret = tbstream_dev_set_name(&sdev->dev, index);
+	if (ret) {
 		config_group_put(&sdev->group);
-		return ERR_PTR(-ENOMEM);
+		return ERR_PTR(ret);
 	}
-	sdev->misc.minor = MISC_DYNAMIC_MINOR;
-	sdev->misc.fops = &tbstream_dev_fops;
 
 	scoped_guard(mutex, &sg->lock) {
 		list_add_tail(&sdev->list, &sg->dev_list);
@@ -1989,7 +1993,7 @@ tbstream_dev_make_group(struct config_group *group, const char *name)
 		return ERR_PTR(ret);
 	}
 
-	ret = tbstream_misc_register(&sdev->misc);
+	ret = tbstream_cdev_add(sdev);
 	if (ret) {
 		scoped_guard(mutex, &sg->lock) {
 			list_del_init(&sdev->list);
@@ -1999,7 +2003,7 @@ tbstream_dev_make_group(struct config_group *group, const char *name)
 		config_group_put(&sdev->group);
 		return ERR_PTR(ret);
 	}
-	sdev->misc_registered = true;
+	sdev->cdev_registered = true;
 
 	return &sdev->group;
 }
@@ -2302,9 +2306,20 @@ static int __init tbstream_init(void)
 {
 	int ret;
 
+	ret = alloc_chrdev_region(&tbstream_devt, 0, TBSTREAM_DEV_MAX_MINORS,
+				  "tbstream");
+	if (ret)
+		return ret;
+
+	ret = class_register(&tbstream_class);
+	if (ret)
+		goto err_unregister_chrdev;
+
 	tbstream_dir = tb_property_create_dir(&tbstream_dir_uuid);
-	if (!tbstream_dir)
-		return -ENOMEM;
+	if (!tbstream_dir) {
+		ret = -ENOMEM;
+		goto err_unregister_class;
+	}
 
 	tb_property_add_immediate(tbstream_dir, "prtcid", 1);
 	tb_property_add_immediate(tbstream_dir, "prtcvers", 1);
@@ -2331,6 +2346,10 @@ err_unregister_dir:
 	tb_unregister_property_dir("stream", tbstream_dir);
 err_free_dir:
 	tb_property_free_dir(tbstream_dir);
+err_unregister_class:
+	class_unregister(&tbstream_class);
+err_unregister_chrdev:
+	unregister_chrdev_region(tbstream_devt, TBSTREAM_DEV_MAX_MINORS);
 	return ret;
 }
 module_init(tbstream_init);
@@ -2341,6 +2360,8 @@ static void __exit tbstream_exit(void)
 	tb_configfs_unregister_group(&tbstream_group);
 	tb_unregister_property_dir("stream", tbstream_dir);
 	tb_property_free_dir(tbstream_dir);
+	class_unregister(&tbstream_class);
+	unregister_chrdev_region(tbstream_devt, TBSTREAM_DEV_MAX_MINORS);
 	ida_destroy(&tbstream_indices);
 }
 module_exit(tbstream_exit);
@@ -2356,10 +2377,10 @@ MODULE_LICENSE("GPL");
 struct tbstream_test_state {
 	struct tbstream_group *sg;
 	struct tb_nhi *nhi;
-	bool fail_misc_name;
-	int misc_reg_ret;
-	unsigned int misc_reg_calls;
-	unsigned int misc_dereg_calls;
+	bool fail_dev_name;
+	int cdev_add_ret;
+	unsigned int cdev_add_calls;
+	unsigned int cdev_del_calls;
 	int alloc_in_ret;
 	int alloc_out_ret;
 	unsigned int rel_in_calls;
@@ -2381,22 +2402,22 @@ struct tbstream_test_state {
 
 static struct tbstream_test_state *tbstream_test_ctx;
 
-static char *tbstream_test_alloc_misc_name_stub(int index)
+static int tbstream_test_dev_set_name_stub(struct device *dev, int index)
 {
-	if (tbstream_test_ctx->fail_misc_name)
-		return NULL;
-	return kasprintf(GFP_KERNEL, "tbstream%d", index);
+	if (tbstream_test_ctx->fail_dev_name)
+		return -ENOMEM;
+	return dev_set_name(dev, "tbstream%d", index);
 }
 
-static int tbstream_test_misc_register_stub(struct miscdevice *misc)
+static int tbstream_test_cdev_add_stub(struct tbstream_dev *sdev)
 {
-	tbstream_test_ctx->misc_reg_calls++;
-	return tbstream_test_ctx->misc_reg_ret;
+	tbstream_test_ctx->cdev_add_calls++;
+	return tbstream_test_ctx->cdev_add_ret;
 }
 
-static void tbstream_test_misc_deregister_stub(struct miscdevice *misc)
+static void tbstream_test_cdev_del_stub(struct tbstream_dev *sdev)
 {
-	tbstream_test_ctx->misc_dereg_calls++;
+	tbstream_test_ctx->cdev_del_calls++;
 }
 
 static int tbstream_test_alloc_in_hopid_stub(struct tb_xdomain *xd, int hopid)
@@ -2547,12 +2568,12 @@ static void tbstream_test_install_stubs(struct kunit *test,
 					struct tbstream_test_state *st)
 {
 	tbstream_test_ctx = st;
-	kunit_activate_static_stub(test, tbstream_alloc_misc_name,
-				   tbstream_test_alloc_misc_name_stub);
-	kunit_activate_static_stub(test, tbstream_misc_register,
-				   tbstream_test_misc_register_stub);
-	kunit_activate_static_stub(test, tbstream_misc_deregister,
-				   tbstream_test_misc_deregister_stub);
+	kunit_activate_static_stub(test, tbstream_dev_set_name,
+				   tbstream_test_dev_set_name_stub);
+	kunit_activate_static_stub(test, tbstream_cdev_add,
+				   tbstream_test_cdev_add_stub);
+	kunit_activate_static_stub(test, tbstream_cdev_del,
+				   tbstream_test_cdev_del_stub);
 	kunit_activate_static_stub(test, tbstream_xdomain_alloc_in_hopid,
 				   tbstream_test_alloc_in_hopid_stub);
 	kunit_activate_static_stub(test, tbstream_xdomain_release_in_hopid,
@@ -2633,47 +2654,54 @@ static struct tbstream_test_env *tbstream_test_create_env(struct kunit *test)
 	return env;
 }
 
-static void tbstream_test_misc_register_and_oom(struct kunit *test)
+static void tbstream_test_cdev_register_and_oom(struct kunit *test)
 {
 	struct tbstream_test_state st = {};
 	struct tbstream_test_env *env;
 	struct config_group *grp;
+	struct tbstream_dev *sdev;
+	char expected_name[32];
 
 	env = tbstream_test_create_env(test);
 	tbstream_test_install_stubs(test, &st);
 
-	/* kasprintf OOM must return -ENOMEM and never touch misc_register/deregister. */
-	st.fail_misc_name = true;
+	/* dev_set_name OOM must return -ENOMEM and never touch cdev add/del. */
+	st.fail_dev_name = true;
 	grp = tbstream_dev_make_group(&env->sg.group, "video");
 	KUNIT_EXPECT_TRUE(test, IS_ERR(grp));
 	KUNIT_EXPECT_EQ(test, PTR_ERR(grp), -ENOMEM);
-	KUNIT_EXPECT_EQ(test, st.misc_reg_calls, 0U);
-	KUNIT_EXPECT_EQ(test, st.misc_dereg_calls, 0U);
+	KUNIT_EXPECT_EQ(test, st.cdev_add_calls, 0U);
+	KUNIT_EXPECT_EQ(test, st.cdev_del_calls, 0U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&env->sg.dev_list));
 	KUNIT_EXPECT_EQ(test, kref_read(&env->stream.kref), 1U);
 
-	/* misc_register failure must unwind list/stream and skip misc_deregister. */
-	st.fail_misc_name = false;
-	st.misc_reg_ret = -EEXIST;
+	/* cdev_device_add failure must unwind list/stream and skip cdev_del. */
+	st.fail_dev_name = false;
+	st.cdev_add_ret = -EEXIST;
 	grp = tbstream_dev_make_group(&env->sg.group, "video");
 	KUNIT_EXPECT_TRUE(test, IS_ERR(grp));
 	KUNIT_EXPECT_EQ(test, PTR_ERR(grp), -EEXIST);
-	KUNIT_EXPECT_EQ(test, st.misc_reg_calls, 1U);
-	KUNIT_EXPECT_EQ(test, st.misc_dereg_calls, 0U);
+	KUNIT_EXPECT_EQ(test, st.cdev_add_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.cdev_del_calls, 0U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&env->sg.dev_list));
 	KUNIT_EXPECT_EQ(test, kref_read(&env->stream.kref), 1U);
 
-	/* Successful make_group registers misc and release deregisters exactly once. */
-	st.misc_reg_ret = 0;
+	/* Successful make_group registers cdev with tbstreamN name and release deletes once. */
+	st.cdev_add_ret = 0;
 	grp = tbstream_dev_make_group(&env->sg.group, "video");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(grp));
-	KUNIT_EXPECT_EQ(test, st.misc_reg_calls, 2U);
-	KUNIT_EXPECT_EQ(test, st.misc_dereg_calls, 0U);
+	sdev = tbstream_dev_from_group(grp);
+	snprintf(expected_name, sizeof(expected_name), "tbstream%d",
+		 sdev->index);
+	KUNIT_EXPECT_STREQ(test, dev_name(&sdev->dev), expected_name);
+	KUNIT_EXPECT_PTR_EQ(test, sdev->dev.class, &tbstream_class);
+	KUNIT_EXPECT_EQ(test, st.cdev_add_calls, 2U);
+	KUNIT_EXPECT_EQ(test, st.cdev_del_calls, 0U);
 	KUNIT_EXPECT_FALSE(test, list_empty(&env->sg.dev_list));
 	KUNIT_EXPECT_EQ(test, kref_read(&env->stream.kref), 2U);
 
 	tbstream_dev_drop_item(&env->sg.group, &grp->cg_item);
-	KUNIT_EXPECT_EQ(test, st.misc_dereg_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.cdev_del_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&env->sg.dev_list));
 	KUNIT_EXPECT_EQ(test, kref_read(&env->stream.kref), 1U);
 
@@ -2731,6 +2759,7 @@ static void tbstream_test_suspend_resume_recovery(struct kunit *test)
 	struct tbstream_test_state st = {};
 	struct tbstream_test_env *env;
 	struct tbstream_dev *sdev;
+	struct inode inode = {};
 	struct file file = {};
 	struct kiocb kiocb = {};
 	struct iov_iter iter;
@@ -2747,7 +2776,7 @@ static void tbstream_test_suspend_resume_recovery(struct kunit *test)
 	spin_lock_init(&sdev->stream_lock);
 	init_waitqueue_head(&sdev->wait);
 	INIT_LIST_HEAD(&sdev->list);
-	kref_init(&sdev->kref);
+	device_initialize(&sdev->dev);
 	sdev->stream = &env->stream;
 	sdev->in_hopid = 8;
 	sdev->out_hopid = 9;
@@ -2773,7 +2802,8 @@ static void tbstream_test_suspend_resume_recovery(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, tbstream_dev_has_event(sdev, &sdev->rx_ring));
 
 	/* Post-failure fops must return errors instead of NULL-derefing rings. */
-	file.private_data = &sdev->misc;
+	inode.i_cdev = &sdev->cdev;
+	file.private_data = sdev;
 	kiocb.ki_filp = &file;
 	kv.iov_base = buf;
 	kv.iov_len = sizeof(buf);
@@ -2789,7 +2819,7 @@ static void tbstream_test_suspend_resume_recovery(struct kunit *test)
 			EPOLLHUP | EPOLLERR);
 
 	/* Second open while broken user still holds fd fails with -ENXIO. */
-	KUNIT_EXPECT_EQ(test, tbstream_dev_fops_open(NULL, &file), -ENXIO);
+	KUNIT_EXPECT_EQ(test, tbstream_dev_fops_open(&inode, &file), -ENXIO);
 	KUNIT_EXPECT_EQ(test, sdev->users, 1);
 
 	/* Release drops users to 0 without dereferencing NULL rings. */
@@ -2903,7 +2933,7 @@ static void tbstream_test_duplicate_attach_and_valid_detach(struct kunit *test)
 }
 
 static struct kunit_case tbstream_test_cases[] = {
-	KUNIT_CASE(tbstream_test_misc_register_and_oom),
+	KUNIT_CASE(tbstream_test_cdev_register_and_oom),
 	KUNIT_CASE(tbstream_test_start_partial_tx_unwind),
 	KUNIT_CASE(tbstream_test_suspend_resume_recovery),
 	KUNIT_CASE(tbstream_test_hopid_stale_and_attach_errors),
