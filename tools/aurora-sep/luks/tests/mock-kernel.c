@@ -15,6 +15,7 @@
  *			this file, that of a Linux file system
  *	map-NAME	a mapping: struct map_file
  */
+#include <endian.h>
 #include <errno.h>
 #include <glob.h>
 #include <stdio.h>
@@ -23,6 +24,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 
@@ -40,6 +42,14 @@ struct map_file {
 	uint32_t data_minor, flags;
 	uint64_t start, sectors;
 	uint8_t key[32];
+};
+
+struct map_io {
+	int raw_fd;
+	uint64_t data_offset;
+	uint64_t data_size;
+	bool readonly;
+	uint8_t xts_key[64];
 };
 
 static const char *at(const char *name)
@@ -249,6 +259,11 @@ int disk_get(int fd, struct disk *disk)
 	return 0;
 }
 
+void disk_flush_cache(int fd)
+{
+	(void)fsync(fd);
+}
+
 int disk_takes_enclave_keys(const struct disk *disk)
 {
 	(void)disk;
@@ -337,4 +352,149 @@ int map_get(const char *name, struct mapping *map)
 	map->minor = file.minor;
 	memcpy(map->uuid, file.uuid, sizeof(map->uuid));
 	return 0;
+}
+
+/*
+ * Simulated ANS inline encryption: AES-256-XTS with 4096-byte sectors and
+ * iv_large_sectors (DUN = byte_offset / 4096), matching dm-inlinecrypt.
+ */
+static int mock_ans_xts(const uint8_t key[64], bool encrypt, uint64_t byte_off,
+			const uint8_t *in, uint8_t *out, size_t len)
+{
+	EVP_CIPHER_CTX *ctx;
+	int ret = -EIO;
+
+	if ((byte_off % APPLE_SEP_ANS_SECTOR_SIZE) || (len % APPLE_SEP_ANS_SECTOR_SIZE))
+		return -EINVAL;
+	ctx = EVP_CIPHER_CTX_new();
+	if (!ctx)
+		return -ENOMEM;
+	for (size_t pos = 0; pos < len; pos += APPLE_SEP_ANS_SECTOR_SIZE) {
+		uint64_t dun = (byte_off + pos) / APPLE_SEP_ANS_SECTOR_SIZE;
+		uint8_t iv[16] = {};
+		uint64_t le_dun = htole64(dun);
+		int outl = 0;
+
+		memcpy(iv, &le_dun, sizeof(le_dun));
+		if (EVP_CipherInit_ex(ctx, EVP_aes_256_xts(), NULL, key, iv,
+				      encrypt ? 1 : 0) != 1 ||
+		    EVP_CIPHER_CTX_set_padding(ctx, 0) != 1 ||
+		    EVP_CipherUpdate(ctx, out + pos, &outl, in + pos,
+				     APPLE_SEP_ANS_SECTOR_SIZE) != 1 ||
+		    outl != APPLE_SEP_ANS_SECTOR_SIZE)
+			goto out;
+	}
+	ret = 0;
+out:
+	EVP_CIPHER_CTX_free(ctx);
+	return ret;
+}
+
+int map_io_open(const char *name, int raw_fd, uint64_t data_offset,
+		uint64_t data_size, bool readonly, struct map_io **out)
+{
+	struct map_file file;
+	struct map_io *io;
+	char path[160];
+
+	snprintf(path, sizeof(path), "map-%s", name);
+	if (!read_file(path, &file, sizeof(file)) || !file.live)
+		return -ENXIO;
+	io = calloc(1, sizeof(*io));
+	if (!io)
+		return -ENOMEM;
+	io->raw_fd = raw_fd;
+	io->data_offset = data_offset;
+	io->data_size = data_size;
+	io->readonly = readonly;
+	if (!HMAC(EVP_sha256(), file.key, sizeof(file.key),
+		  (const uint8_t *)"mock-ans-xts-k1", 15, io->xts_key, NULL) ||
+	    !HMAC(EVP_sha256(), file.key, sizeof(file.key),
+		  (const uint8_t *)"mock-ans-xts-k2", 15, io->xts_key + 32, NULL)) {
+		free(io);
+		return -EIO;
+	}
+	*out = io;
+	return 0;
+}
+
+ssize_t map_io_pread(struct map_io *io, void *buf, size_t len, uint64_t off)
+{
+	void *mem = NULL;
+	uint8_t *ct;
+	size_t done = 0;
+	int ret;
+
+	if (off > io->data_size || len > io->data_size - off)
+		return -EINVAL;
+	if (!len)
+		return 0;
+	if (posix_memalign(&mem, APPLE_SEP_ANS_SECTOR_SIZE, len))
+		return -ENOMEM;
+	ct = mem;
+	while (done < len) {
+		ssize_t n = pread(io->raw_fd, ct + done, len - done,
+				  (off_t)(io->data_offset + off + done));
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			free(ct);
+			return n < 0 ? -errno : -EIO;
+		}
+		done += (size_t)n;
+	}
+	ret = mock_ans_xts(io->xts_key, false, off, ct, buf, len);
+	free(ct);
+	return ret ? ret : (ssize_t)len;
+}
+
+ssize_t map_io_pwrite(struct map_io *io, const void *buf, size_t len, uint64_t off)
+{
+	void *mem = NULL;
+	uint8_t *ct;
+	size_t done = 0;
+	int ret;
+
+	if (io->readonly)
+		return -EROFS;
+	if (off > io->data_size || len > io->data_size - off)
+		return -EINVAL;
+	if (!len)
+		return 0;
+	if (posix_memalign(&mem, APPLE_SEP_ANS_SECTOR_SIZE, len))
+		return -ENOMEM;
+	ct = mem;
+	ret = mock_ans_xts(io->xts_key, true, off, buf, ct, len);
+	if (ret) {
+		free(ct);
+		return ret;
+	}
+	while (done < len) {
+		ssize_t n = pwrite(io->raw_fd, ct + done, len - done,
+				   (off_t)(io->data_offset + off + done));
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			free(ct);
+			return n < 0 ? -errno : -EIO;
+		}
+		done += (size_t)n;
+	}
+	free(ct);
+	return (ssize_t)len;
+}
+
+int map_io_sync(struct map_io *io)
+{
+	return fdatasync(io->raw_fd) ? -errno : 0;
+}
+
+void map_io_close(struct map_io *io)
+{
+	if (!io)
+		return;
+	OPENSSL_cleanse(io->xts_key, sizeof(io->xts_key));
+	free(io);
 }

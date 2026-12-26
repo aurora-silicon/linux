@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Aurora FileVault SEP ANS Root Unlock and Staged Migration
+DefaultDependencies=no
+After=systemd-udev-settle.service aurora-sep-initrd.service
+Before=cryptsetup.target initrd-root-device.target sysroot.mount
+OnFailure=emergency.target
+ConditionPathExists=/etc/initrd-release
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StandardInput=tty-force
+StandardOutput=inherit
+StandardError=inherit
+ExecStart=/usr/libexec/aurora-sep-luks-open.sh
+
+[Install]
+WantedBy=initrd.target
+RequiredBy=sysroot.mount

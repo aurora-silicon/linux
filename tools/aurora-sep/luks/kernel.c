@@ -7,6 +7,7 @@
 #include <libdevmapper.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -19,6 +20,10 @@
 #include "kernel.h"
 
 #define ANS_NODE	"/dev/apple-sep-ans"
+
+struct map_io {
+	int fd;
+};
 
 static void load_module(void)
 {
@@ -90,6 +95,12 @@ int disk_get(int fd, struct disk *disk)
 	disk->major = major(st.st_rdev);
 	disk->minor = minor(st.st_rdev);
 	return ioctl(fd, BLKGETSIZE64, &disk->bytes) ? -errno : 0;
+}
+
+void disk_flush_cache(int fd)
+{
+	(void)fsync(fd);
+	(void)ioctl(fd, BLKFLSBUF, 0);
 }
 
 /* An attribute of the disk's inline encryption, of the parent for a partition. */
@@ -228,4 +239,90 @@ int map_get(const char *name, struct mapping *map)
 		ret = 0;
 	}
 	return ret;
+}
+
+int map_io_open(const char *name, int raw_fd, uint64_t data_offset,
+		uint64_t data_size, bool readonly, struct map_io **out)
+{
+	char path[256];
+	int flags = (readonly ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_DIRECT;
+	int fd = -1;
+	struct map_io *io;
+
+	(void)raw_fd;
+	(void)data_offset;
+	(void)data_size;
+	snprintf(path, sizeof(path), "/dev/mapper/%s", name);
+	for (int i = 0; i < 50 && fd < 0; i++) {
+		if (i)
+			nanosleep(&(struct timespec){ .tv_nsec = 20000000 }, NULL);
+		fd = open(path, flags);
+		if (fd < 0 && errno == EINVAL) {
+			flags &= ~O_DIRECT;
+			fd = open(path, flags);
+		}
+		if (fd < 0 && errno != ENOENT)
+			break;
+	}
+	if (fd < 0)
+		return -errno;
+	io = calloc(1, sizeof(*io));
+	if (!io) {
+		close(fd);
+		return -ENOMEM;
+	}
+	io->fd = fd;
+	*out = io;
+	return 0;
+}
+
+ssize_t map_io_pread(struct map_io *io, void *buf, size_t len, uint64_t off)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t n = pread(io->fd, (uint8_t *)buf + done, len - done,
+				  (off_t)(off + done));
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return n < 0 ? -errno : -EIO;
+		done += (size_t)n;
+	}
+	return (ssize_t)done;
+}
+
+ssize_t map_io_pwrite(struct map_io *io, const void *buf, size_t len, uint64_t off)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t n = pwrite(io->fd, (const uint8_t *)buf + done, len - done,
+				   (off_t)(off + done));
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return n < 0 ? -errno : -EIO;
+		done += (size_t)n;
+	}
+	return (ssize_t)done;
+}
+
+int map_io_sync(struct map_io *io)
+{
+	return fdatasync(io->fd) ? -errno : 0;
+}
+
+void map_io_close(struct map_io *io)
+{
+	if (!io)
+		return;
+	if (io->fd >= 0) {
+		(void)fsync(io->fd);
+		(void)ioctl(io->fd, BLKFLSBUF, 0);
+		close(io->fd);
+	}
+	free(io);
 }

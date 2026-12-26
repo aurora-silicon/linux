@@ -7,7 +7,9 @@
 #define AURORA_SEP_LUKS_KERNEL_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <linux/apple-sep-ans.h>
 
 struct disk {
@@ -23,6 +25,8 @@ struct mapping {
 	char uuid[129];
 };
 
+struct map_io;
+
 /* The enclave driver; loads its module if needed. */
 int ans_info(struct apple_sep_ans_info *info);
 int ans_create(struct apple_sep_ans_key *key);
@@ -33,6 +37,8 @@ int ans_load(const struct apple_sep_ans_load *load);
 int disk_get(int fd, struct disk *disk);
 /* Whether its controller takes enclave keys for 4096-byte units; -ENOTSUP. */
 int disk_takes_enclave_keys(const struct disk *disk);
+/* Flush kernel page cache on a block device (no-op on files/mock). */
+void disk_flush_cache(int fd);
 
 /*
  * The type of the partition open at @fd: a GUID from the disk's GPT, in lower
@@ -47,5 +53,18 @@ int map_create(const char *name, const char *uuid, struct mapping *map);
 int map_resume(const char *name);
 int map_remove(const char *name);
 int map_get(const char *name, struct mapping *map);
+
+/*
+ * Direct block I/O to an active ANS mapping. Buffers and offsets must be
+ * 4096-byte aligned. In kernel.c this opens /dev/mapper/@name with O_DIRECT;
+ * in mock-kernel.c it performs AES-256-XTS (iv_large_sectors) over @raw_fd
+ * using the simulated enclave key loaded into @name.
+ */
+int map_io_open(const char *name, int raw_fd, uint64_t data_offset,
+		uint64_t data_size, bool readonly, struct map_io **out);
+ssize_t map_io_pread(struct map_io *io, void *buf, size_t len, uint64_t off);
+ssize_t map_io_pwrite(struct map_io *io, const void *buf, size_t len, uint64_t off);
+int map_io_sync(struct map_io *io);
+void map_io_close(struct map_io *io);
 
 #endif
