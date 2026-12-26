@@ -17,6 +17,10 @@
 / {
 	chassis-type = "all-in-one";
 
+	aliases {
+		disp0_piodma = &disp0_piodma;
+	};
+
 	/*
 	 * The headphone jack: the AOP audio component's jack back-end (DAI 4)
 	 * to the CS42L84, as a card of its own. The speakers are not
@@ -54,6 +58,46 @@
 &framebuffer0 {
 	power-domains = <&ps_disp_fe>, <&ps_dptx_phy>;
 	panel = <&fb_panel>;
+};
+
+/*
+ * Internal display: the J623 and J624 ADTs describe disp0, the DCP, both of
+ * its DARTs and the DP855 as the M4 laptops' do. As there, the loader enables
+ * disp0_dart, piodma and the display subsystem once it has validated the
+ * inherited frontend mappings.
+ */
+&dcp_mbox {
+	status = "okay";
+};
+
+&dcp_dart {
+	power-domains = <&ps_disp_cpu>;
+	status = "okay";
+};
+
+&dcp {
+	/*
+	 * Aura up to v1.0.0b17 turns the panel's display on only with both of
+	 * these set, up to v1.0.0b23.3 only with the second one.
+	 */
+	apple,j713-native-piodma;
+	apple,j713-native-scanout;
+	apple,panel-size = <4480 2520>;
+	apple,panel-corner-radius = <0 0>;
+	status = "okay";
+
+	panel: panel {
+		/* 4480x2520 at 218 ppi; 525 nits is ADT /backlight LmaxProduct. */
+		compatible = "apple,panel-j623", "apple,panel";
+		width-mm = <522>;
+		height-mm = <294>;
+		apple,max-brightness = <525>;
+	};
+};
+
+/* The display processor's power state, which is off limits without a display. */
+&ps_disp_cpu {
+	status = "okay";
 };
 
 &i2c3 {
@@ -192,22 +236,35 @@
 };
 
 /*
- * External USB-C display wiring for dcpext1 over the common ATC0/ATC1 ports
- * (crossbar UFP endpoint 2, selector 4), matching sibling T8132 boards.
- * dcpext1 stays disabled pending per-board bring-up.
+ * External displays: the J623 and J624 ADTs describe both external pipes, the
+ * crossbar and ATC0/ATC1's PHYs as the J713's.
  */
-&dcpext1 {
-	apple,connector-type = "USB-C";
-	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>;
-	phy-names = "typec0", "typec1";
-	mux-controls = <&atc0_dpxbar 0>, <&atc1_dpxbar 0>,
-		       <&atc0_dpxbar 1>, <&atc0_dpxbar 2>,
-		       <&atc1_dpxbar 1>, <&atc1_dpxbar 2>;
-	mux-control-names = "typec0", "typec1",
-			    "typec0-dpin0", "typec0-dpin1",
-			    "typec1-dpin0", "typec1-dpin1";
-	apple,typec-mux-indices = <4 4>;
-	apple,typec-dptx-phys = <0 1>;
+#include "t8132-dcpext-mem.dtsi"
+#include "t8132-typec-displays.dtsi"
+#include "t8132-dispext-pmp.dtsi"
+
+&ps_dispext0_sys {
+	status = "okay";
+};
+
+&ps_dispext0_fe {
+	status = "okay";
+};
+
+&ps_dispext0_cpu {
+	status = "okay";
+};
+
+&ps_dispext1_sys {
+	status = "okay";
+};
+
+&ps_dispext1_fe {
+	status = "okay";
+};
+
+&ps_dispext1_cpu {
+	status = "okay";
 };
 
 /* The SMC PMU's event names (J623 and J624 ADTs, smc-pmu event_name-bitN) */
