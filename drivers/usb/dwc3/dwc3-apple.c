@@ -16,6 +16,7 @@
 #include <linux/devm-helpers.h>
 #include <linux/file.h>
 #include <linux/iopoll.h>
+#include <linux/major.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/module.h>
@@ -2393,16 +2394,29 @@ static struct usb_gadget *dwc3_apple_sleep_gadget_back(struct dwc3_apple *appled
 	return appledwc->dwc.gadget;
 }
 
+#ifdef CONFIG_BLOCK
+/*
+ * A disk that its device write-protects has nothing left to write. Not get_disk_ro(): that
+ * is also true for a disk set read-only by software, which can still have writers. Nor an
+ * optical drive: it has the flag if it cannot rewrite, also while it burns a disc.
+ */
+static bool dwc3_apple_disk_write_protected(struct gendisk *disk)
+{
+	return test_bit(GD_READ_ONLY, &disk->state) && disk->major != SCSI_CDROM_MAJOR;
+}
+#endif
+
 /*
  * Whether a disk somewhere below @dev is in use: a mount, LUKS, LVM and a program that has
- * it open all count. One that is only attached does not.
+ * it open all count. One that is only attached does not, nor one that is write-protected.
  */
 static int dwc3_apple_disk_in_use(struct device *dev, void *data)
 {
 #ifdef CONFIG_BLOCK
 	/* disk_type is not exported */
 	if (dev->type && dev->type->name && !strcmp(dev->type->name, "disk") &&
-	    disk_openers(dev_to_disk(dev)))
+	    disk_openers(dev_to_disk(dev)) &&
+	    !dwc3_apple_disk_write_protected(dev_to_disk(dev)))
 		return 1;
 #endif
 	return device_for_each_child(dev, NULL, dwc3_apple_disk_in_use);
@@ -3418,6 +3432,19 @@ static void dwc3_apple_disk_test_remove(void *data)
 	put_disk(disk);
 }
 
+static void dwc3_apple_disk_write_protected_test(struct kunit *test)
+{
+	struct gendisk *disk = kunit_kzalloc(test, sizeof(*disk), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, disk);
+	disk->major = SCSI_DISK0_MAJOR;
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_disk_write_protected(disk));
+	set_bit(GD_READ_ONLY, &disk->state);
+	KUNIT_EXPECT_TRUE(test, dwc3_apple_disk_write_protected(disk));
+	disk->major = SCSI_CDROM_MAJOR;
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_disk_write_protected(disk));
+}
+
 static int dwc3_apple_disk_test_t6050_sleep(struct dwc3_apple *appledwc,
 					    enum apple_t6050_usb_sleep step)
 {
@@ -3461,6 +3488,15 @@ static void dwc3_apple_disk_in_use_veto_test(struct kunit *test)
 	file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
 	KUNIT_EXPECT_TRUE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+	/* Write-protected by the device: nothing to lose, though it is open */
+	set_disk_ro(disk, true);
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+	set_disk_ro(disk, false);
+	KUNIT_EXPECT_TRUE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+	/* Only set read-only by software: it may still have writers */
+	bdev_set_flag(disk->part0, BD_READ_ONLY);
+	KUNIT_EXPECT_TRUE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+	bdev_clear_flag(disk->part0, BD_READ_ONLY);
 
 	/* Asked to keep a T6050 host: only a PHY that can do it lifts the veto. */
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dwc3_apple_disk_test_keep_reset,
@@ -3490,6 +3526,7 @@ static struct kunit_case dwc3_apple_pm_test_cases[] = {
 	KUNIT_CASE(dwc3_apple_pm_restore_prepare_and_post_test),
 	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
 #ifdef CONFIG_BLOCK
+	KUNIT_CASE(dwc3_apple_disk_write_protected_test),
 	KUNIT_CASE(dwc3_apple_disk_in_use_veto_test),
 #endif
 	{}
