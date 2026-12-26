@@ -6,6 +6,7 @@ Extracts g16::params::fill() from drivers/gpu/drm/asahi/g16/params.rs and builds
 it with rustc --test to confirm DRM_ASAHI_FEATURE_SPARSE_TILES is advertised on
 G15 and G16 GPUs, and verifies that G16 routes batched VM_BIND through
 vm_bind_g17() with DRM_ASAHI_BIND_SPARSE_TILE and SINGLE_PAGE validation.
+The same replies must advertise the end timestamp copies on every one of them.
 """
 import argparse
 import os
@@ -35,7 +36,8 @@ def uapi_constants(directory: Path) -> str:
     """Use the host C compiler for enum values and the complete group-0 ABI."""
     enums = ('PER_COMMAND_INPUT_SYNCS EXACT_PRIOR_BARRIERS FRAGMENT_BARRIERS '
              'COMPUTE_NO_QUERY_ACCESS FEW_PRIMITIVES RENDER_RAY_QUERY '
-             'BOUNDED_AS_BUILD SPARSE_TILES CUMULATIVE_SIGNALS').split()
+             'BOUNDED_AS_BUILD SPARSE_TILES CUMULATIVE_SIGNALS '
+             'RENDER_TIMESTAMP_COPIES COMPUTE_TIMESTAMP_COPIES').split()
     macros = ('ORDERED_FRAGMENT_BARRIERS SUBMIT_REFUSAL_UNTOUCHED RENDER_MESH_OUTPUT ZLS_DEPTH_ONLY '
               'TILE_BUFFER_48K COMPUTE_TI_SPILL_LAUNCH RENDER_STAGE_PREFIXES_V2').split()
     source = directory / 'params.c'
@@ -236,6 +238,7 @@ fn g16_and_g15_advertise_sparse_tiles() {
         let qualified = chip != 0x6031;
         assert_ne!(params.features & file::DRM_ASAHI_FEATURE_SPARSE_TILES, 0);
         assert_ne!(params.features & (1 << 16), 0, "AS build {chip:#x}");
+        assert_eq!(params.features & (0b11 << 4), 0b11 << 4, "timestamp copies {chip:#x}");
         // Gating render ray queries on render SCS is left to the T6031 bring-up.
         if qualified {
             assert_ne!(params.features & (1 << 15), 0, "ray query {chip:#x}");
@@ -294,7 +297,8 @@ def main() -> int:
     parser.add_argument(
         '--mutation',
         choices=('drop-g16-sparse-tiles', 'drop-tracked-route', 'allow-non-single-page',
-                 'force-mesh', 'force-ray', 'truncate-features', 'drop-mesh-bound'),
+                 'force-mesh', 'force-ray', 'truncate-features', 'drop-mesh-bound',
+                 'drop-render-copies', 'drop-compute-copies'),
     )
     args = parser.parse_args()
 
@@ -310,6 +314,10 @@ def main() -> int:
         'force-mesh': ('if gpu.cfg.supports_mesh_output()', 'if true'),
         'force-ray': ('if gpu.cfg.gpu_generation >= 15 {', 'if true {'),
         'truncate-features': ('Ok(())', 'params.features &= 0xffff_ffff; Ok(())'),
+        'drop-render-copies': (
+            '| u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES)', ''),
+        'drop-compute-copies': (
+            '| u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES)', ''),
         'drop-mesh-bound': ('params.max_mesh_workgroups = gpu.cfg.max_mesh_workgroups;', ''),
     }
     if args.mutation in mutations:

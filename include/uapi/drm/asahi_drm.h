@@ -335,7 +335,7 @@ enum drm_asahi_feature {
 	DRM_ASAHI_FEATURE_SCHEDULED_QUEUES = (1UL) << 3,
 
 	/*
-	 * Bits 4, 5 and 7 are reported only by the J613 25G83 HAL200 runtime.
+	 * Bit 7 is reported only by the J613 25G83 HAL200 runtime.
 	 * Bit 9 remains a diagnostic and is not advertised.
 	 */
 

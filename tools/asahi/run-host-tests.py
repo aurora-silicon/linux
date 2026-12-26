@@ -1132,7 +1132,8 @@ ASAHI_TESTS = {
     'g16-compute-receipt-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-late-pb-spare-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
-        '--mutation', ('drop-g16-sparse-tiles', 'drop-tracked-route', 'allow-non-single-page'), out()),
+        '--mutation', ('drop-g16-sparse-tiles', 'drop-tracked-route', 'allow-non-single-page',
+                       'drop-render-copies', 'drop-compute-copies'), out()),
     'g16-submit-refusal-tests.py': [([], PASS)] +
         mutations('--mutation', ('drop-feature', 'always-refuse', 'no-eio-rewrite'), []),
     'g18-submit-refusal-tests.py': [([], PASS)] +
@@ -1903,6 +1904,10 @@ SUITES = [
      ['python3', '-I', '-B', 'check-backlight-retry.py', '--output', '{out}']),
     ('asahi-g15', GPU / 'asahi-g15', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
     ('asahi-m4', GPU / 'asahi-m4', ['python3', '-E', '-s', '-B', 'run-host-tests.py']),
+    *((f'asahi-m4-timestamps-{mutation}', GPU / 'asahi-m4',
+       ['python3', '-E', '-s', '-B', 'test-timestamps.py', '--mutation', mutation], KILL)
+      for mutation in ('drop-copy-fanout', 'wrong-end-slot', 'copies-not-outputs', 'allow-zero-handle-offset',
+                       'allow-misaligned-copy', 'allow-out-of-bounds-copy')),
     ('asahi-mmu-reclaim-order', ROOT / 'drivers/gpu/drm/asahi/mmu/tests',
      ['python3', '-I', '-B', 'reclaim_order.py']),
     ('asahi-mmu-tlbi-merge', ROOT / 'drivers/gpu/drm/asahi/mmu/tests',

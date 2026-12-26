@@ -309,7 +309,7 @@ fn ray_query_and_unknown_extension_bytes_are_refused() {
     assert!(check_stream(&entry(CMD_COMPUTE,&raw,[NONE;2])).is_err());
 }
 #[test]
-fn canonical_prior_offsets_and_reserved_timestamp_copies() {
+fn canonical_prior_offsets_and_carried_timestamp_copies() {
     assert_eq!(size_of::<uapi::drm_asahi_cmd_render>(),448);
     assert_eq!(size_of::<uapi::drm_asahi_cmd_compute>(),200);
     assert_eq!(offset_of!(uapi::drm_asahi_cmd_render,prior_vdm),320);
@@ -325,13 +325,24 @@ fn canonical_prior_offsets_and_reserved_timestamp_copies() {
     let parsed:uapi::drm_asahi_cmd_compute=payload(&wire).unwrap();
     assert_eq!([parsed.prior_vdm,parsed.prior_cdm],[17,29]);
     assert!(check_stream(&entry(CMD_COMPUTE,&wire,[NONE;2])).is_ok());
+    // The parser hands every copy slot on; prepare() resolves them (test-timestamps.py).
     for index in 0..8 {
-        for offset_only in [false,true] {
-            let timestamp=uapi::drm_asahi_timestamp {handle:u32::from(!offset_only),offset:u32::from(offset_only)};
-            let mut r=render(); r.ts_frag_end_copies[index]=timestamp;
-            assert!(check_stream(&entry(CMD_RENDER,&data(&r),[NONE;2])).is_err());
-            let mut c=compute(); c.ts_end_copies[index]=timestamp;
-            assert!(check_stream(&entry(CMD_COMPUTE,&data(&c),[NONE;2])).is_err());
+        let ts=uapi::drm_asahi_timestamp {handle:index as u32 + 1,offset:index as u32 * 8};
+        let mut r=render(); r.ts_frag_end_copies[index]=ts;
+        let wire=entry(CMD_RENDER,&data(&r),[NONE;2]);
+        let mut c=compute(); c.ts_end_copies[index]=ts;
+        let wire2=entry(CMD_COMPUTE,&data(&c),[NONE;2]);
+        for (wire,render) in [(wire,true),(wire2,false)] {
+            let parsed=parse_stream(&wire,&hw::DEFAULT).unwrap();
+            let copies=match &parsed.commands[0] {
+                Command::Render(cmd) if render => &cmd.cmd.ts_frag_end_copies,
+                Command::Compute(cmd) if !render => &cmd.cmd.ts_end_copies,
+                _ => panic!("wrong engine"),
+            };
+            for (slot,copy) in copies.iter().enumerate() {
+                let want=if slot==index { (ts.handle,ts.offset) } else { (0,0) };
+                assert_eq!((copy.handle,copy.offset),want);
+            }
         }
     }
 }

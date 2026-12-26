@@ -114,9 +114,11 @@ with tempfile.TemporaryDirectory(prefix='m4-rt-features-') as name:
     subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + ['-std=gnu11', '-Wall', '-Werror', '-D__user=',
                    '-idirafter', str(header.parents[1]), str(source), '-o', str(binary)], check=True)
     features = int(subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout, 16)
-assert features == 0x4001fc02, hex(features)
+assert features == 0x4001fc32, hex(features)
 assert sorted(names) == sorted(['DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS', 'DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS',
                                 'DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS', 'DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS',
+                                'DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES',
+                                'DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES',
                                 'DRM_ASAHI_FEATURE_FEW_PRIMITIVES', 'DRM_ASAHI_FEATURE_RENDER_RAY_QUERY',
                                 'DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD']), names
 print(f'enum inventory {features:#x} (RENDER_RAY_QUERY | BOUNDED_AS_BUILD added to G16G features)')
