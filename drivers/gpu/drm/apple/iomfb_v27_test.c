@@ -322,6 +322,7 @@ static void v27_idle_test_trigger_worker(struct apple_dcp *dcp)
 
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	dcp->v27_idle_deadline = jiffies;
+	dcp->v27_blm_deadline = jiffies;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
 	flush_delayed_work(&dcp->v27_idle_cache_work);
@@ -780,6 +781,323 @@ static void v27_blm_a407_replay_test(struct kunit *test)
 
 	iomfb_v27_idle_cache_cancel(dcp);
 	KUNIT_EXPECT_EQ(test, drm_framebuffer_read_refcount(&t->replay_fb), 1U);
+	drm_framebuffer_put(&t->replay_fb);
+	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
+}
+
+static void v27_blm_drive_step(struct v27_idle_test *t)
+{
+	struct apple_dcp *dcp = &t->dcp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_deadline = jiffies;
+	dcp->v27_blm_next = jiffies;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
+	flush_delayed_work(&dcp->v27_idle_cache_work);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	flush_work(&t->ack_work);
+	/* Keep subsequent steps parked until the test explicitly drives them. */
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_next = jiffies + 60 * HZ;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID);
+}
+
+/*
+ * Mini-LED BLM 9-swap settle starts on its own 300 ms deadline while
+ * v27_idle_cache (applyProperty 138 = 2 and replay registration) still waits
+ * for the full 1000 ms v27_idle_deadline.
+ */
+static void v27_blm_decoupled_deadline_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+	unsigned long flags, idle_dl, blm_dl;
+	unsigned int i;
+
+	dcp->prc_cal_uploaded = true;
+
+	v27_idle_test_present_static(t);
+	v27_blm_arm_frame(t, 0xb000);
+
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	blm_dl = dcp->v27_blm_deadline;
+	idle_dl = dcp->v27_idle_deadline;
+	/* Push idle_deadline far out so only BLM's 300 ms deadline expires. */
+	dcp->v27_idle_deadline = jiffies + 60 * HZ;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+	KUNIT_EXPECT_TRUE(test, time_before(blm_dl, idle_dl));
+	KUNIT_EXPECT_GE(test, (long)(idle_dl - blm_dl),
+			(long)msecs_to_jiffies(650));
+
+	/* All 9 BLM settle swaps complete while idle cache stays blocked. */
+	for (i = 0; i < DCP_V27_PCC_STABILITY_THRESHOLD; i++)
+		v27_blm_drive_step(t);
+
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
+			(u64)DCP_V27_PCC_STABILITY_THRESHOLD);
+	KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_method_set);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 0ULL);
+
+	/* Waking the worker before v27_idle_deadline must not negotiate replay. */
+	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
+	flush_delayed_work(&dcp->v27_idle_cache_work);
+	KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+
+	/* Once v27_idle_deadline expires, idle cache negotiates and enters replay. */
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	KUNIT_ASSERT_TRUE(test, t->saw_negotiate);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_method_set);
+
+	v27_replay_drive_submit(t);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 1ULL);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_registered);
+
+	iomfb_v27_idle_cache_cancel(dcp);
+	drm_framebuffer_put(&t->replay_fb);
+	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
+}
+
+/*
+ * Verify 1 Hz periodic primary updates finish BLM settling cleanly,
+ * visible-target kicks (brightness/CTM) re-arm a converged frame to 9 swaps
+ * with the 300 ms debounce, non-visible kicks neither re-arm an already
+ * converged frame nor starve an in-progress settle back to 9, and the EDR
+ * guard keeps skipping BLM settle.
+ */
+static void v27_blm_periodic_and_kick_no_starvation_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+	unsigned long flags, saved_idle_dl, now, blm_dl;
+	unsigned int cycle, i;
+
+	dcp->prc_cal_uploaded = true;
+
+	/* Two 1 Hz primary ticks: BLM completes 9 swaps each tick; idle never fires. */
+	for (cycle = 0; cycle < 2; cycle++) {
+		v27_idle_test_present_static(t);
+		v27_blm_arm_frame(t, 0xc000 + cycle * 0x1000);
+		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+		dcp->v27_idle_deadline = jiffies + 60 * HZ;
+		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+		for (i = 0; i < DCP_V27_PCC_STABILITY_THRESHOLD; i++)
+			v27_blm_drive_step(t);
+
+		KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+		KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
+				(u64)(cycle + 1) * DCP_V27_PCC_STABILITY_THRESHOLD);
+		KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
+	}
+
+	/* Non-visible kick after convergence (rem == 0) must not re-arm 9 swaps. */
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	saved_idle_dl = jiffies + 60 * HZ;
+	dcp->v27_idle_deadline = saved_idle_dl;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	iomfb_v27_blm_kick(dcp, false);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_deadline, saved_idle_dl);
+
+	/* Visible-target kick (brightness/CTM) on converged frame re-arms 9 swaps. */
+	now = jiffies;
+	iomfb_v27_blm_kick(dcp, true);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	blm_dl = dcp->v27_blm_deadline;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+	KUNIT_EXPECT_GE(test, (long)(blm_dl - now), (long)msecs_to_jiffies(250));
+	KUNIT_EXPECT_EQ(test, dcp->v27_idle_deadline, saved_idle_dl);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	for (i = 0; i < DCP_V27_PCC_STABILITY_THRESHOLD; i++)
+		v27_blm_drive_step(t);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
+			(u64)3 * DCP_V27_PCC_STABILITY_THRESHOLD);
+
+	/* Non-visible kick mid-settle preserves remaining swaps instead of starving. */
+	v27_idle_test_present_static(t);
+	v27_blm_arm_frame(t, 0xe000);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_idle_deadline = jiffies + 60 * HZ;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	for (i = 0; i < 3; i++)
+		v27_blm_drive_step(t);
+	KUNIT_ASSERT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD - 3);
+
+	iomfb_v27_idle_cache_kick(dcp);
+	iomfb_v27_blm_kick(dcp, false);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD - 3);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	for (i = 0; i < DCP_V27_PCC_STABILITY_THRESHOLD - 3; i++)
+		v27_blm_drive_step(t);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
+			(u64)4 * DCP_V27_PCC_STABILITY_THRESHOLD);
+
+	/* EDR frames keep skipping BLM settle while preserving 1000 ms idle cache. */
+	dcp->output_edr = true;
+	WRITE_ONCE(dcp->v27_blm_edr, true);
+	v27_idle_test_present_static(t);
+	v27_blm_arm_frame(t, 0xf000);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+	iomfb_v27_blm_kick(dcp, false);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+	iomfb_v27_blm_kick(dcp, true);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_deadline = jiffies;
+	dcp->v27_idle_deadline = jiffies + 60 * HZ;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
+	flush_delayed_work(&dcp->v27_idle_cache_work);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
+			(u64)4 * DCP_V27_PCC_STABILITY_THRESHOLD);
+	KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
+
+	/* Once v27_idle_deadline expires on the EDR frame, idle cache still runs. */
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	KUNIT_EXPECT_TRUE(test, t->saw_negotiate);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
+			(u64)4 * DCP_V27_PCC_STABILITY_THRESHOLD);
+
+	iomfb_v27_idle_cache_cancel(dcp);
+	drm_framebuffer_put(&t->replay_fb);
+	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
+}
+
+/*
+ * Verify 5 fps (200 ms) periodic primary updates produce zero synthetic BLM
+ * settle swaps while updates continue (300 ms debounce clears 4-5 fps).
+ */
+static void v27_blm_5fps_no_synthetic_swaps_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+	unsigned long flags;
+	unsigned int frame;
+
+	dcp->prc_cal_uploaded = true;
+
+	for (frame = 0; frame < 5; frame++) {
+		v27_idle_test_present_static(t);
+		v27_blm_arm_frame(t, 0x10000 + frame * 0x1000);
+
+		/* Simulate 200 ms (5 fps) elapsed before the next primary frame. */
+		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+		dcp->v27_blm_deadline -= msecs_to_jiffies(200);
+		dcp->v27_idle_deadline = jiffies + 60 * HZ;
+		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
+		flush_delayed_work(&dcp->v27_idle_cache_work);
+
+		KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 0ULL);
+		KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem,
+				DCP_V27_PCC_STABILITY_THRESHOLD);
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+		KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
+	}
+
+	iomfb_v27_idle_cache_cancel(dcp);
+	drm_framebuffer_put(&t->replay_fb);
+	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
+}
+
+/*
+ * Verify a late idle-cache OFF transition or fence completion immediately
+ * re-arms BLM settle work instead of stalling for the 10 s idle-cache retry
+ * or dropping the arm.
+ */
+static void v27_blm_late_idle_exit_and_fence_rearm_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+	unsigned long flags;
+
+	dcp->prc_cal_uploaded = true;
+
+	v27_idle_test_present_static(t);
+	v27_blm_arm_frame(t, 0x18000);
+
+	/*
+	 * Case A: worker fires while v27_idle_state is still ACTIVE; it exits
+	 * without submitting. The subsequent OFF callback via
+	 * iomfb_v27_idle_cache_retry() must re-arm immediately (delay 0), not
+	 * wait 10 s.
+	 */
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_idle_state = DCP_V27_IDLE_STATE_ACTIVE;
+	dcp->v27_blm_deadline = jiffies - 1;
+	dcp->v27_idle_deadline = jiffies + 60 * HZ;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
+	flush_delayed_work(&dcp->v27_idle_cache_work);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 0ULL);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_idle_state = DCP_V27_IDLE_STATE_OFF;
+	dcp->v27_idle_fences = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	iomfb_v27_idle_cache_retry(dcp);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	flush_delayed_work(&dcp->v27_idle_cache_work);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	flush_work(&t->ack_work);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_next = jiffies + 60 * HZ;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 1ULL);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem,
+			DCP_V27_PCC_STABILITY_THRESHOLD - 1);
+
+	/*
+	 * Case B: worker fires while an idle fence is outstanding; it exits
+	 * without submitting. Fence completion via iomfb_v27_blm_rearm() must
+	 * immediately re-arm the next BLM settle step.
+	 */
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_idle_fences = 1;
+	dcp->v27_blm_next = jiffies - 1;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
+	flush_delayed_work(&dcp->v27_idle_cache_work);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 1ULL);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_idle_fences = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	iomfb_v27_blm_rearm(dcp);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	flush_delayed_work(&dcp->v27_idle_cache_work);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	flush_work(&t->ack_work);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_next = jiffies + 60 * HZ;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 2ULL);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem,
+			DCP_V27_PCC_STABILITY_THRESHOLD - 2);
+
+	iomfb_v27_idle_cache_cancel(dcp);
 	drm_framebuffer_put(&t->replay_fb);
 	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
 }
@@ -3318,7 +3636,7 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	req->surf_null[0] = 0;
 
 	/* Single primary plane arms both idle cache and BLM settle. */
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_pending_valid);
 	KUNIT_ASSERT_PTR_EQ(test, dcp->v27_blm_pending_fb, fb);
@@ -3327,8 +3645,20 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
 
+	/*
+	 * Non-primary flush on a converged frame: non-visible kick preserves
+	 * rem == 0, while a CTM change re-arms rem = 9.
+	 */
+	dcp->v27_blm_rem = 0;
+	req->swap.swap_enabled = 0;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, true, fb, req);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+	req->swap.swap_enabled = BIT(0);
+
 	/* Multi-plane state (primary_only == false) disarms both idle cache and BLM settle. */
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, false, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
@@ -3337,14 +3667,14 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
 
 	/* Re-arm single-surface, then verify surf_null[2] == false disarms both. */
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
 	iomfb_v27_idle_cache_on_displayed(dcp);
 	iomfb_v27_blm_on_displayed(dcp);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
 
 	req->surf_null[2] = 0;
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
@@ -4069,6 +4399,10 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_blm_reject_reply_unwind_test),
 	KUNIT_CASE(v27_blm_ambiguous_reply_retains_fb_test),
 	KUNIT_CASE(v27_blm_a407_replay_test),
+	KUNIT_CASE(v27_blm_decoupled_deadline_test),
+	KUNIT_CASE(v27_blm_periodic_and_kick_no_starvation_test),
+	KUNIT_CASE(v27_blm_5fps_no_synthetic_swaps_test),
+	KUNIT_CASE(v27_blm_late_idle_exit_and_fence_rearm_test),
 	KUNIT_CASE(v27_idle_a407_replay_test),
 	KUNIT_CASE(v27_idle_profile_default_off_test),
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),

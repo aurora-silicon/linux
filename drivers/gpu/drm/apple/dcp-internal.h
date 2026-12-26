@@ -1629,6 +1629,7 @@ struct apple_dcp {
 	bool v27_blm_valid;
 	bool v27_blm_swap_pending;
 	unsigned int v27_blm_rem;
+	unsigned long v27_blm_deadline;
 	unsigned long v27_blm_next;
 	/*
 	 * The standing frame was shown with EDR: dcp_edr_prepare_v27() has put

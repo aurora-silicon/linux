@@ -1160,11 +1160,16 @@ static bool dcpep_cb_idle_fence_complete_v27(struct apple_dcp *dcp, int tag,
 					     void *out, void *in)
 {
 	unsigned long flags;
+	bool rearm;
 
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	if (dcp->v27_idle_fences)
 		dcp->v27_idle_fences--;
+	rearm = !dcp->v27_idle_fences &&
+		dcp->v27_idle_state == DCP_V27_IDLE_STATE_OFF;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	if (rearm)
+		iomfb_v27_blm_rearm(dcp);
 	return true;
 }
 
