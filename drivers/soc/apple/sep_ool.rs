@@ -9,7 +9,7 @@ use kernel::{
     device,
     dma,
     prelude::*,
-    sync::{Mutex, MutexGuard},
+    sync::{atomic::Relaxed, Mutex, MutexGuard},
 };
 
 use crate::{boottime_ms, handoff, proto, shmem, SepData};
@@ -62,6 +62,51 @@ pub(crate) fn lock_until<T>(
 fn ool_range(off: usize, len: usize, cap: usize) -> Option<core::ops::Range<usize>> {
     let end = off.checked_add(len)?;
     (end <= cap).then_some(off..end)
+}
+
+/// Returns the checked half-open byte range `[off..off + len)` within the
+/// smaller of the endpoint's declared buffer length and its DMA allocation.
+fn ool_declared_range(
+    off: usize,
+    len: usize,
+    declared: usize,
+    allocated: usize,
+) -> Option<core::ops::Range<usize>> {
+    ool_range(off, len, declared.min(allocated))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OolRegistrationState {
+    declared_in: usize,
+    declared_out: usize,
+    registered: bool,
+}
+
+/// Completes a successful OOL registration under the slot lock.
+///
+/// If hibernation restore cleared `enclave_registered` while `shutting_down`
+/// is set, leaves `registered` untouched so teardown frees the buffers of the
+/// gone enclave instead of leaking them. If the enclave is still registered
+/// during normal unbind (`shutting_down && enclave_registered`), marks the
+/// buffers registered so teardown does not free IOVAs held by the live enclave
+/// while still returning `Err(ENODEV)` to the caller.
+fn finish_ool_registration_state(
+    state: &mut OolRegistrationState,
+    in_len: u32,
+    out_len: u32,
+    shutting_down: bool,
+    enclave_registered: bool,
+) -> Result<()> {
+    if shutting_down && !enclave_registered {
+        return Err(ENODEV);
+    }
+    state.declared_in = in_len as usize;
+    state.declared_out = out_len as usize;
+    state.registered = true;
+    if shutting_down {
+        return Err(ENODEV);
+    }
+    Ok(())
 }
 
 fn valid_ool_iova(iova: u64, len: u32) -> bool {
@@ -169,14 +214,21 @@ fn ool_await_written_with(
     off: usize,
     len: usize,
     attempts: u32,
+    mut shutting_down: impl FnMut() -> bool,
     mut probe_written: impl FnMut(usize, usize) -> Option<bool>,
     mut sleep_once: impl FnMut(),
 ) -> bool {
     for _ in 0..attempts {
+        if shutting_down() {
+            return false;
+        }
         match probe_written(off, len) {
             Some(true) => return true,
             Some(false) => {}
             None => return false,
+        }
+        if shutting_down() {
+            return false;
         }
         sleep_once();
     }
@@ -267,6 +319,9 @@ impl SepData {
         slot: &Mutex<Option<OolPair>>,
         deadline_ms: Option<u64>,
     ) -> Result<()> {
+        if self.shutting_down.load(Relaxed) {
+            return Err(ENODEV);
+        }
         // With a deadline, a competing holder of the slot may delay us only
         // until the deadline. Every holder keeps it for a bounded copy or a
         // field update, never across a mailbox exchange, so in practice this
@@ -275,6 +330,9 @@ impl SepData {
             None => slot.lock(),
             Some(d) => lock_until(slot, d, OOL_LOCK_POLL_MS).ok_or(ETIMEDOUT)?,
         };
+        if self.shutting_down.load(Relaxed) {
+            return Err(ENODEV);
+        }
         if guard.as_ref().is_some_and(|b| b.registered) {
             return Ok(());
         }
@@ -310,6 +368,9 @@ impl SepData {
             Ok(()) => {}
             Err(RegisterFailure::Clean(err)) => return Err(err),
             Err(RegisterFailure::Exposed(err)) => {
+                if self.shutting_down.load(Relaxed) && !self.registered.load(Relaxed) {
+                    return Err(ENODEV);
+                }
                 quarantine_ool_pair(slot);
                 dev_warn_ratelimited!(
                     self.dev,
@@ -322,15 +383,32 @@ impl SepData {
         }
 
         {
-            // No deadline here: the enclave now holds the buffers, so they
-            // must be marked registered (teardown then never frees them) even
-            // if that costs one short holder's wait past the deadline.
+            // No deadline here: if the enclave is still alive it now holds the
+            // buffers, so they must be marked registered (teardown then never
+            // frees them) even if that costs one short holder's wait past the
+            // deadline.
             // deref first, or the guard's inherent as_mut wins over Option::as_mut
             let mut guard = slot.lock();
             let pair: &mut Option<OolPair> = &mut guard;
-            if let Some(b) = pair.as_mut() {
-                b.registered = true;
-            }
+            let shutting_down = self.shutting_down.load(Relaxed);
+            let enclave_registered = self.registered.load(Relaxed);
+            let b = pair.as_mut().ok_or(ENODEV)?;
+            let mut state = OolRegistrationState {
+                declared_in: b.declared_in,
+                declared_out: b.declared_out,
+                registered: b.registered,
+            };
+            let res = finish_ool_registration_state(
+                &mut state,
+                in_len,
+                out_len,
+                shutting_down,
+                enclave_registered,
+            );
+            b.declared_in = state.declared_in;
+            b.declared_out = state.declared_out;
+            b.registered = state.registered;
+            res?;
         }
         Ok(())
     }
@@ -343,7 +421,8 @@ impl SepData {
     ) -> Result<KVec<u8>> {
         let guard = slot.lock();
         let buffers = guard.as_ref().ok_or(ENODEV)?;
-        let range = ool_range(off, len, buffers.allocated).ok_or(EINVAL)?;
+        let range =
+            ool_declared_range(off, len, buffers.declared_out, buffers.allocated).ok_or(EINVAL)?;
 
         let mut payload = KVec::new();
         if !range.is_empty() {
@@ -369,7 +448,9 @@ impl SepData {
         let Some(buffers) = guard.as_ref() else {
             return false;
         };
-        let Some(range) = ool_range(off, out.len(), buffers.allocated) else {
+        let Some(range) =
+            ool_declared_range(off, out.len(), buffers.declared_out, buffers.allocated)
+        else {
             return false;
         };
         if !range.is_empty() {
@@ -410,10 +491,11 @@ impl SepData {
             off,
             len,
             OOL_WRITE_POLL_ATTEMPTS,
+            || self.shutting_down.load(Relaxed),
             |off, len| {
                 let guard = slot.lock();
                 let buffers = guard.as_ref()?;
-                let range = ool_range(off, len, buffers.allocated)?;
+                let range = ool_declared_range(off, len, buffers.declared_out, buffers.allocated)?;
                 if range.is_empty() {
                     return Some(true);
                 }
@@ -438,7 +520,9 @@ impl SepData {
     ) -> Result<()> {
         let guard = slot.lock();
         let buffers = guard.as_ref().ok_or(ENODEV)?;
-        let Some(range) = ool_range(off, bytes.len(), buffers.allocated) else {
+        let Some(range) =
+            ool_declared_range(off, bytes.len(), buffers.declared_in, buffers.allocated)
+        else {
             return Err(ENOSPC);
         };
         if !range.is_empty() {
@@ -685,6 +769,7 @@ mod tests {
                 off,
                 len,
                 10,
+                || false,
                 |o, l| {
                     let range = ool_range(o, l, buf.len())?;
                     if range.is_empty() {
@@ -704,6 +789,7 @@ mod tests {
             16,
             0,
             10,
+            || false,
             |o, l| {
                 let range = ool_range(o, l, buf.len())?;
                 if range.is_empty() {
@@ -722,6 +808,7 @@ mod tests {
             0,
             4,
             10,
+            || false,
             |_, _| None,
             || sleeps += 1
         ));
@@ -734,6 +821,7 @@ mod tests {
             4,
             4,
             10,
+            || false,
             |o, l| {
                 polls += 1;
                 if polls == 3 {
@@ -755,6 +843,7 @@ mod tests {
             0,
             8,
             4,
+            || false,
             |o, l| {
                 let range = ool_range(o, l, buf.len())?;
                 Some(buf[range].iter().any(|&b| b != OOL_POISON_OUTBOUND))
@@ -763,5 +852,121 @@ mod tests {
         );
         assert!(!ready);
         assert_eq!(sleeps, 4);
+    }
+
+    #[test]
+    fn ool_declared_range_bounds_to_declared_size() {
+        // J313 SKS layout: allocated=0x8000, declared_out=0x4000.
+        assert_eq!(
+            ool_declared_range(0, 0x4000, 0x4000, 0x8000),
+            Some(0..0x4000)
+        );
+        assert_eq!(ool_declared_range(0, 0x4001, 0x4000, 0x8000), None);
+        assert_eq!(ool_declared_range(0x4000, 1, 0x4000, 0x8000), None);
+
+        // Undeclared (declared=0 before size_ool) rejects any non-empty access.
+        assert_eq!(ool_declared_range(0, 1, 0, 0x8000), None);
+        assert_eq!(ool_declared_range(0, 0, 0, 0x8000), Some(0..0));
+
+        // Never exceeds allocated even if declared is corrupted above allocated.
+        assert_eq!(
+            ool_declared_range(0, 0x4000, 0x8000, 0x4000),
+            Some(0..0x4000)
+        );
+        assert_eq!(ool_declared_range(0, 0x4001, 0x8000, 0x4000), None);
+    }
+
+    #[test]
+    fn ool_await_written_stops_immediately_on_shutdown() {
+        // Already shutting down: zero probes and zero sleeps.
+        let mut probes = 0u32;
+        let mut sleeps = 0u32;
+        assert!(!ool_await_written_with(
+            0,
+            4,
+            10,
+            || true,
+            |_, _| {
+                probes += 1;
+                Some(false)
+            },
+            || sleeps += 1,
+        ));
+        assert_eq!(probes, 0);
+        assert_eq!(sleeps, 0);
+
+        // Shutdown flips during the first probe: exits without sleeping.
+        let shutting_down = core::cell::Cell::new(false);
+        let mut probes = 0u32;
+        let mut sleeps = 0u32;
+        assert!(!ool_await_written_with(
+            0,
+            4,
+            10,
+            || shutting_down.get(),
+            |_, _| {
+                probes += 1;
+                shutting_down.set(true);
+                Some(false)
+            },
+            || sleeps += 1,
+        ));
+        assert_eq!(probes, 1);
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn finish_ool_registration_handles_shutdown_and_restores_registered_sizes() {
+        // Normal completion restores the exact registered sizes and sets registered.
+        let mut st = OolRegistrationState {
+            declared_in: 0x2000,
+            declared_out: 0x2000,
+            registered: false,
+        };
+        assert_eq!(
+            finish_ool_registration_state(&mut st, 0x8000, 0x4000, false, true),
+            Ok(())
+        );
+        assert_eq!(
+            st,
+            OolRegistrationState {
+                declared_in: 0x8000,
+                declared_out: 0x4000,
+                registered: true,
+            }
+        );
+
+        // Hibernation restore cleared enclave_registered + set shutting_down:
+        // must not set registered=true (so unbind frees buffers of the gone enclave).
+        let mut st = OolRegistrationState {
+            declared_in: 0x8000,
+            declared_out: 0x4000,
+            registered: false,
+        };
+        assert_eq!(
+            finish_ool_registration_state(&mut st, 0x8000, 0x4000, true, false),
+            Err(ENODEV)
+        );
+        assert!(!st.registered);
+
+        // Normal unbind with a live enclave (shutting_down && enclave_registered):
+        // must mark registered=true to prevent DMA UAF while still returning ENODEV.
+        let mut st = OolRegistrationState {
+            declared_in: 0x2000,
+            declared_out: 0x2000,
+            registered: false,
+        };
+        assert_eq!(
+            finish_ool_registration_state(&mut st, 0x8000, 0x4000, true, true),
+            Err(ENODEV)
+        );
+        assert_eq!(
+            st,
+            OolRegistrationState {
+                declared_in: 0x8000,
+                declared_out: 0x4000,
+                registered: true,
+            }
+        );
     }
 }
