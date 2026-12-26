@@ -106,20 +106,30 @@ impl<'a, T: ?Sized> GpuPointer<'a, T> {
     }
 }
 
+/// Validates that a GPU allocation has a non-zero start address and that
+/// `[gpu_ptr, gpu_ptr + size]` does not wrap `u64` (including the one-past-end
+/// address returned by `GpuOnlyArray::gpu_offset_pointer(len)`).
+fn checked_gpu_range(gpu_ptr: u64, size: usize) -> Result<NonZeroU64> {
+    let addr = NonZeroU64::new(gpu_ptr).ok_or(EINVAL)?;
+    let size_u64 = u64::try_from(size).map_err(|_| EINVAL)?;
+    gpu_ptr.checked_add(size_u64).ok_or(EINVAL)?;
+    Ok(addr)
+}
+
 fn gpu_pointer_addr(
     iova: u64,
     map_size: usize,
     offset: usize,
     elem_size: usize,
 ) -> Result<NonZeroU64> {
-    let addr = iova.checked_add(offset as u64).ok_or(EINVAL)?;
-    let gpu_addr = NonZeroU64::new(addr).ok_or(EINVAL)?;
+    let offset_u64 = u64::try_from(offset).map_err(|_| EINVAL)?;
+    let addr = iova.checked_add(offset_u64).ok_or(EINVAL)?;
+    let _ = NonZeroU64::new(addr).ok_or(EINVAL)?;
     let end = offset.checked_add(elem_size).ok_or(EINVAL)?;
     if end > map_size {
-        Err(ERANGE)
-    } else {
-        Ok(gpu_addr)
+        return Err(ERANGE);
     }
+    checked_gpu_range(addr, elem_size)
 }
 
 impl<'a, T> GpuPointer<'a, T> {
@@ -305,8 +315,7 @@ impl<T: GpuStruct, U: Allocation<T>> GpuObject<T, U> {
         if alloc.size() < size {
             return Err(ENOMEM);
         }
-        let gpu_ptr =
-            GpuWeakPointer::<T>(NonZeroU64::new(alloc.gpu_ptr()).ok_or(EINVAL)?, PhantomData);
+        let gpu_ptr = GpuWeakPointer::<T>(checked_gpu_range(alloc.gpu_ptr(), size)?, PhantomData);
         mod_dev_dbg!(
             alloc.device(),
             "Allocating {} @ {:#x}\n",
@@ -349,11 +358,11 @@ impl<T: GpuStruct, U: Allocation<T>> GpuObject<T, U> {
             &'a mut MaybeUninit<T::Raw<'a>>,
         ) -> Result<&'a mut T::Raw<'a>>,
     ) -> Result<Self> {
-        if alloc.size() < mem::size_of::<T::Raw<'static>>() {
+        let size = mem::size_of::<T::Raw<'static>>();
+        if alloc.size() < size {
             return Err(ENOMEM);
         }
-        let gpu_ptr =
-            GpuWeakPointer::<T>(NonZeroU64::new(alloc.gpu_ptr()).ok_or(EINVAL)?, PhantomData);
+        let gpu_ptr = GpuWeakPointer::<T>(checked_gpu_range(alloc.gpu_ptr(), size)?, PhantomData);
         mod_dev_dbg!(
             alloc.device(),
             "Allocating {} @ {:#x}\n",
@@ -418,11 +427,11 @@ impl<T: GpuStruct, U: Allocation<T>> GpuObject<T, U> {
         kernel::error::Error: core::convert::From<E>,
         kernel::error::Error: core::convert::From<F>,
     {
-        if alloc.size() < mem::size_of::<T::Raw<'static>>() {
+        let size = mem::size_of::<T::Raw<'static>>();
+        if alloc.size() < size {
             return Err(ENOMEM);
         }
-        let gpu_ptr =
-            GpuWeakPointer::<T>(NonZeroU64::new(alloc.gpu_ptr()).ok_or(EINVAL)?, PhantomData);
+        let gpu_ptr = GpuWeakPointer::<T>(checked_gpu_range(alloc.gpu_ptr(), size)?, PhantomData);
         mod_dev_dbg!(
             alloc.device(),
             "Allocating {} @ {:#x}\n",
@@ -614,7 +623,7 @@ impl<T, U: Allocation<T>> GpuOnlyArray<T, U> {
     /// Allocate a new GPU-only array with the given length.
     pub(crate) fn new(alloc: U, count: usize) -> Result<GpuOnlyArray<T, U>> {
         let bytes = count.checked_mul(mem::size_of::<T>()).ok_or(EINVAL)?;
-        let gpu_ptr = NonZeroU64::new(alloc.gpu_ptr()).ok_or(EINVAL)?;
+        let gpu_ptr = checked_gpu_range(alloc.gpu_ptr(), bytes)?;
         if alloc.size() < bytes {
             return Err(ENOMEM);
         }
@@ -737,6 +746,10 @@ pub(crate) struct GpuArray<T, U: Allocation<T>> {
 impl<T: Default, U: Allocation<T>> GpuArray<T, U> {
     /// Allocate a new GPU array, initializing each element to its default.
     pub(crate) fn empty(alloc: U, count: usize) -> Result<GpuArray<T, U>> {
+        let bytes = count.checked_mul(mem::size_of::<T>()).ok_or(EINVAL)?;
+        if bytes > isize::MAX as usize {
+            return Err(EINVAL);
+        }
         let p = alloc.ptr().ok_or(EINVAL)?.as_ptr();
         if !p.is_aligned() {
             return Err(EINVAL);
@@ -744,8 +757,8 @@ impl<T: Default, U: Allocation<T>> GpuArray<T, U> {
         let inner = GpuOnlyArray::new(alloc, count)?;
         let mut pi = p;
         for _i in 0..count {
-            // SAFETY: `pi` is valid per the Allocation type invariant, and GpuOnlyArray guarantees
-            // that it can never iterate beyond the buffer length.
+            // SAFETY: `pi` is valid per the Allocation type invariant, `bytes <= isize::MAX`,
+            // and GpuOnlyArray guarantees that it can never iterate beyond the buffer length.
             unsafe {
                 pi.write(Default::default());
                 pi = pi.add(1);
@@ -1032,5 +1045,126 @@ mod tests {
         fn assert_send_sync<X: Send + Sync>() {}
         assert_send_sync::<GpuObject<DummyObj, TestAlloc<DummyObj>>>();
         assert_send_sync::<GpuArray<u64, TestAlloc<u64>>>();
+    }
+
+    #[test]
+    fn gpu_va_end_overflow_rejected_at_construction() {
+        // End-of-object VA wraparound is rejected in gpu_pointer_addr(), while
+        // ERANGE precedence for end > map_size is preserved.
+        assert_eq!(gpu_pointer_addr(u64::MAX - 7, 16, 0, 8), Err(EINVAL));
+        assert_eq!(gpu_pointer_addr(u64::MAX - 7, 4, 0, 8), Err(ERANGE));
+        assert_eq!(
+            gpu_pointer_addr(u64::MAX - 8, 8, 0, 8).map(NonZeroU64::get),
+            Ok(u64::MAX - 8)
+        );
+
+        // GpuOnlyArray::new rejects wrapping VA end and permits exact top-of-space
+        // without panicking in gpu_offset_pointer(len) or weak_item_pointer().
+        let wrap_arr = TestAlloc::<u64> {
+            ptr: None,
+            gpu_ptr: u64::MAX - 15,
+            size: 16,
+        };
+        assert!(matches!(
+            GpuOnlyArray::<u64, _>::new(wrap_arr, 2),
+            Err(EINVAL)
+        ));
+
+        let top_arr = TestAlloc::<u64> {
+            ptr: None,
+            gpu_ptr: u64::MAX - 16,
+            size: 16,
+        };
+        let arr = GpuOnlyArray::<u64, _>::new(top_arr, 2).unwrap();
+        assert_eq!(u64::from(arr.gpu_offset_pointer(2)), u64::MAX);
+        assert_eq!(u64::from(arr.weak_item_pointer(1)), u64::MAX - 8);
+
+        // GpuObject::{new, new_boxed, new_init_prealloc} reject wrapping VA end
+        // before running initialization callbacks.
+        let mut backing = [0u64; 4];
+        let base = backing.as_mut_ptr().cast::<DummyObj>();
+        let wrap_va = u64::MAX - (mem::size_of::<DummyRaw>() as u64) + 1;
+
+        let mut cb_called = false;
+        let res_new = GpuObject::new(
+            TestAlloc::<DummyObj> {
+                ptr: NonNull::new(base),
+                gpu_ptr: wrap_va,
+                size: 32,
+            },
+            DummyObj,
+            |_| {
+                cb_called = true;
+                DummyRaw { a: 1, b: 2 }
+            },
+        );
+        assert!(matches!(res_new, Err(EINVAL)));
+        assert!(!cb_called);
+
+        let inner = KBox::new(DummyObj, GFP_KERNEL).unwrap();
+        let res_boxed = GpuObject::new_boxed(
+            TestAlloc::<DummyObj> {
+                ptr: NonNull::new(base),
+                gpu_ptr: wrap_va,
+                size: 32,
+            },
+            inner,
+            |_, slot| Ok(slot.write(DummyRaw { a: 3, b: 4 })),
+        );
+        assert!(matches!(res_boxed, Err(EINVAL)));
+
+        let res_pre: Result<GpuObject<DummyObj, _>> = GpuObject::new_init_prealloc(
+            TestAlloc::<DummyObj> {
+                ptr: NonNull::new(base),
+                gpu_ptr: wrap_va,
+                size: 32,
+            },
+            |_| DummyObj,
+            |_, _| DummyRaw { a: 5, b: 6 },
+        );
+        assert!(matches!(res_pre, Err(EINVAL)));
+
+        // Valid top-of-space GpuObject succeeds and inner_ptr! does not overflow.
+        let top_va = u64::MAX - (mem::size_of::<DummyRaw>() as u64);
+        let obj = GpuObject::new(
+            TestAlloc::<DummyObj> {
+                ptr: NonNull::new(base),
+                gpu_ptr: top_va,
+                size: 32,
+            },
+            DummyObj,
+            |_| DummyRaw { a: 0xaa, b: 0xbb },
+        )
+        .unwrap();
+        assert_eq!(obj.gpu_va().get(), top_va);
+        assert_eq!(u64::from(crate::inner_ptr!(obj.gpu_pointer(), b)), top_va + 8);
+    }
+
+    #[test]
+    fn gpu_array_empty_rejects_over_isize_max_bytes() {
+        let mut backing = [0x55u64; 4];
+        let u64_over = (isize::MAX as usize / mem::size_of::<u64>()) + 1;
+        let alloc_u64 = TestAlloc::<u64> {
+            ptr: NonNull::new(backing.as_mut_ptr()),
+            gpu_ptr: 0x1000,
+            size: usize::MAX,
+        };
+        assert!(matches!(
+            GpuArray::<u64, _>::empty(alloc_u64, u64_over),
+            Err(EINVAL)
+        ));
+        assert!(backing.iter().all(|&v| v == 0x55));
+
+        let mut byte_backing = [0x77u8; 8];
+        let alloc_u8 = TestAlloc::<u8> {
+            ptr: NonNull::new(byte_backing.as_mut_ptr()),
+            gpu_ptr: 0x2000,
+            size: usize::MAX,
+        };
+        assert!(matches!(
+            GpuArray::<u8, _>::empty(alloc_u8, (isize::MAX as usize) + 1),
+            Err(EINVAL)
+        ));
+        assert!(byte_backing.iter().all(|&v| v == 0x77));
     }
 }
