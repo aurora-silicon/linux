@@ -60,6 +60,10 @@ def main():
                  'AVE_MCTF_BUFS', 'AVE_MCTF_IN_BUFS', 'AVE_MCTF_OUT_BUFS',
                  'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY'):
         code += re.search(r'^#define ' + name + r'\s+[^\n]+', header, re.M)[0] + '\n'
+    # Test firmware identities come from this tree, including for --ref.
+    current = (tree / 'ave.h').read_text()
+    for name in ('T6040_26B123', 'T6041_26B123', 'T6040_25G83'):
+        code += re.search(r'^#define AVE_FW_TEXT_CRC_' + name + r'\s+[^\n]+', current, re.M)[0] + '\n'
     code += source((src / 'ave-regs.h').read_text())
     code += 'struct vb2_v4l2_buffer;\n'
     code += source((src / 'ave-cmp420.h').read_text())

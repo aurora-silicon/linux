@@ -1667,6 +1667,17 @@ int main(void)
 		ave.sessions[0] = &ctx[0];
 		ave.sessions[1] = &ctx[1];
 		assert(ave_free_session(&ave) == -EBUSY);
+		/* The M4 Pro shares a variant with the Max, but not its build. */
+		ave.text_crc = AVE_FW_TEXT_CRC_T6041_26B123;
+		assert(ave_free_session(&ave) == -EBUSY);
+		ave.text_crc = AVE_FW_TEXT_CRC_T6040_25G83;
+		assert(ave_free_session(&ave) == -EBUSY);
+		ave.text_crc = AVE_FW_TEXT_CRC_T6040_26B123;
+		assert(ave_free_session(&ave) == 2);
+		layout.max_sessions = 1;
+		assert(ave_free_session(&ave) == -EBUSY);
+		layout.max_sessions = 0;
+		ave.text_crc = 0;
 		v.max_sessions = 3;
 		assert(ave_free_session(&ave) == 2);
 		ave.fw_state = AVE_FW_RUNNING;
