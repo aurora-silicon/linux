@@ -1567,6 +1567,27 @@ static void v27_opaque_x_refusal_not_fatal_test(struct kunit *test)
 	iomfb_opaque_x_complete(dcp, NULL, NULL);
 	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_WAITING);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+
+	/*
+	 * H17P 27.2 (T8140) sends 0x4f while keeping XRGB offered: refusal is
+	 * non-fatal and leaves the pipe running as before.
+	 */
+	dcp->xrgb_alpha_only = false;
+	dcp->xrgb_x_alpha = true;
+	dcp->v27_methods = iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_H17P);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	status = 4;
+	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_QUEUED);
+	iomfb_opaque_x_complete(dcp, &status, NULL);
+	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_REFUSED);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	status = 0;
+	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_QUEUED);
+	iomfb_opaque_x_complete(dcp, &status, NULL);
+	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_READY);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
 }
 
 static bool v27_has_format(const u32 *fmts, u32 n, u32 format)
@@ -1579,16 +1600,21 @@ static bool v27_has_format(const u32 *fmts, u32 n, u32 format)
 
 /*
  * 27.2 is verified: an alpha-only primary (T8142, T6041) offers XRGB and
- * XBGR again next to its alpha formats. 27.0 and an unknown build are not.
+ * XBGR again next to its alpha formats. H17P 27.2 (T8140), 27.0 and an
+ * unknown build are not, so their alpha-only primaries omit XRGB formats.
  */
 static void v27_opaque_x_verified_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
 						 DCP_IOMFB_METHODS_DEFAULT);
+	const struct dcp_method_entry *h17p =
+		iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_H17P);
 	const u32 *fmts;
 	u32 n;
 
+	KUNIT_ASSERT_NOT_NULL(test, h17p);
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.2.0")));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(h17p));
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.0.0")));
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(NULL));
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
@@ -1609,6 +1635,36 @@ static void v27_opaque_x_verified_test(struct kunit *test)
 					   false, &n);
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
+
+	/*
+	 * H17P 27.2 (T8140): 0x4f is sent, and the table is not yet marked
+	 * verified, so an alpha-only primary would omit XRGB; T8140 itself
+	 * sets fw27_xrgb_x_alpha (xrgb_alpha_only = false) and keeps offering
+	 * XRGB8888 so boot splash / passphrase prompts stay visible.
+	 */
+	dcp->xrgb_alpha_only = false;
+	dcp->xrgb_x_alpha = true;
+	dcp->v27_methods = h17p;
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	fmts = apple_plane_primary_formats(true, true, dcp->xrgb_alpha_only,
+					   iomfb_v27_opaque_x_offers_xrgb(dcp),
+					   false, &n);
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ARGB8888));
+
+	/* An alpha-only primary on an unverified H17P 27.2 table omits XRGB. */
+	dcp->xrgb_alpha_only = true;
+	fmts = apple_plane_primary_formats(true, true, dcp->xrgb_alpha_only,
+					   iomfb_v27_opaque_x_offers_xrgb(dcp),
+					   false, &n);
+	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
+	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
+	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB2101010));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ARGB8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ABGR8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ARGB2101010));
 
 	/* Without a known id (27.0) the alpha-only primary stays alpha only. */
 	dcp = v27_opaque_x_dcp(test, "27.0.0", DCP_IOMFB_METHODS_DEFAULT);

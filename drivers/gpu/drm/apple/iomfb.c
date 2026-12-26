@@ -786,8 +786,12 @@ VISIBLE_IF_KUNIT void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out,
 				id);
 		else if (status)
 			dev_warn(dcp->dev,
-				 "opaque X property %#x refused: %#x; XRGB X stays alpha\n",
-				 id, status);
+				 "opaque X property %#x refused: %#x; %s\n",
+				 id, status,
+				 (dcp->xrgb_alpha_only &&
+				  !iomfb_v27_opaque_x_offers_xrgb(dcp)) ?
+				 "primary uses alpha formats only" :
+				 "XRGB X stays alpha");
 		else
 			/* Once per power-on: the line a hardware row looks for. */
 			dev_info(dcp->dev, "opaque X property %#x set\n", id);
