@@ -234,7 +234,7 @@ VISIBLE_IF_KUNIT void apple_regview_iounmap_cb(void *base)
 #if IS_ENABLED(CONFIG_APPLE_REGVIEW_KUNIT_TEST)
 	KUNIT_STATIC_STUB_REDIRECT(apple_regview_iounmap_cb, base);
 #endif
-	iounmap((void __iomem *)base);
+	iounmap((__force void __iomem *)base);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_regview_iounmap_cb);
 
