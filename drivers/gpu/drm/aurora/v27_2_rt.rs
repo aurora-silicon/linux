@@ -3160,14 +3160,24 @@ impl Tier3Runtime {
         let has_pwr_controller = dt.pwr_controller_from_dt;
         let preempt1 = soc.compute_preempt1;
 
-        let mut channels = KVec::new();
-        let mut chan_vas = [0u64; V27_2_CHANNEL_COUNT];
-        for (i, slot) in chan_vas.iter_mut().enumerate() {
-            let sz = v27_2_root::v27_2_channel_alloc_size(i).ok_or(EINVAL)?;
-            let obj = pool.alloc_raw_wc(sz.max(PAGE_SIZE), PTE_FW_SHARED_RW, true)?;
-            *slot = obj.gpu_va;
-            channels.push(obj, GFP_KERNEL)?;
+        // Out of line: this function is close to the 2 KiB stack frame limit.
+        #[inline(never)]
+        fn alloc_channels(
+            pool: &Arc<FwPool>,
+            vas: &mut [u64; V27_2_CHANNEL_COUNT],
+        ) -> Result<KVec<FwObj>> {
+            let mut channels = KVec::new();
+            for (i, slot) in vas.iter_mut().enumerate() {
+                let sz = v27_2_root::v27_2_channel_alloc_size(i).ok_or(EINVAL)?;
+                let obj = pool.alloc_raw_wc(sz.max(PAGE_SIZE), PTE_FW_SHARED_RW, true)?;
+                *slot = obj.gpu_va;
+                channels.push(obj, GFP_KERNEL)?;
+            }
+            Ok(channels)
         }
+
+        let mut chan_vas = [0u64; V27_2_CHANNEL_COUNT];
+        let channels = alloc_channels(pool, &mut chan_vas)?;
 
         let mut keepalive = KVec::with_capacity(20, GFP_KERNEL)?;
         let mut uat_aliases = Tier3UatAliases {
