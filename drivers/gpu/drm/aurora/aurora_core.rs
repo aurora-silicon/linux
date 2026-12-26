@@ -21914,6 +21914,109 @@ mod tests {
         }
     }
 
+    /// Warm profile upgrades and light-to-heavy GPU transitions on M5 Pro/Max/Ultra must not
+    /// stay trapped at a low 40 W ceiling once cooling or workload headroom increases.
+    #[test]
+    fn test_m5_thermal_ceiling_recovery() {
+        use fw::{M5PowerProfile::{Balanced, LowPower, Performance}, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const TARGET: Option<i32> = Some(100_000);
+        const MAX_MW: u32 = 196_098;
+
+        /* 1. Warm upgrade LowPower (25 W) -> Performance while temp = 98 C (< target):
+         *    budget unlocks to MAX_MW immediately instead of re-latching a 40 W ceiling. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=16u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, 25_000, false, 30_000, LowPower, Some(98_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(live <= 30_000);
+        let (upg_pub, upg_fan) = st.step(
+            TARGET, live, MAX_MW, 25_000, false, 0, Performance, Some(98_000), false, 17 * T,
+        );
+        eqs!(upg_pub => Some(MAX_MW));
+        checks!(upg_fan.is_some_and(|f| f.permille == 1000));
+        live = MAX_MW;
+        /* Next tick sees the real heavy draw (110 W): ceiling reflects 110 W, not 40 W. */
+        let (next_pub, _) = st.step(
+            TARGET, live, MAX_MW, 110_000, false, 0, Performance, Some(98_000), false, 18 * T,
+        );
+        let next_mw = ok!(next_pub);
+        checks!(st.ceiling_mw() >= 110_000, next_mw >= 66_000);
+
+        /* 2. Warm upgrade Balanced -> Performance while already above target (101 C):
+         *    ceiling unlocks to MAX_MW (never trapped at 60 W), and cooling below target
+         *    climbs smoothly past the old Balanced power. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=20u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, 60_000, false, 0, Balanced, Some(100_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        let pre_upg = live;
+        if let Some(b) = st.step(
+            TARGET, live, MAX_MW, 60_000, false, 0, Performance, Some(101_000), false, 21 * T,
+        ).0 {
+            live = b;
+        }
+        eqs!(st.ceiling_mw() => i64::from(MAX_MW));
+        for i in 22..=120u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(live > pre_upg + 30_000);
+
+        /* 3. CPU-heated die / light-to-heavy GPU transition (15 W draw hits 96 C -> latches
+         *    40 W ceiling, then GPU ramps heavy while die stays at 95 C >= 93 C release):
+         *    ceiling_mw and budget must climb past 80 W instead of pinning at 40 W. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=4u64 {
+            let _ = st.step(
+                TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(94_000), false, i * T,
+            );
+        }
+        if let Some(b) = st.step(
+            TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(96_000), false, 5 * T,
+        ).0 {
+            live = b;
+        }
+        eqs!(st.ceiling_mw() => 40_000);
+        for i in 6..=150u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(st.ceiling_mw() > 80_000, live > 80_000);
+        /* Dropping below target - 7 C (93 C) releases back to MAX_MW. */
+        let mut released = false;
+        for i in 151..=160u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(92_000), false, i * T,
+            ).0 {
+                live = b;
+                if live == MAX_MW {
+                    released = true;
+                    break;
+                }
+            }
+        }
+        checks!(released);
+    }
+
     /// `SignalBatch` defers `dma_fence_signal` and `SksmQos::complete` until `flush()`,
     /// and cleanly splits bursts larger than `SIGNAL_BATCH_SIZE` across multiple passes.
     #[test]

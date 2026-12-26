@@ -4223,6 +4223,11 @@ impl M5ThermalState {
         self.converged_mw
     }
 
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    pub(crate) const fn ceiling_mw(&self) -> i64 {
+        self.ceiling_mw
+    }
+
     /// The integral to engage with when none has converged yet.
     ///
     /// Starting at the draw overshoots where cooling is weak, and a fixed cut stalls the GPU where
@@ -4261,15 +4266,20 @@ impl M5ThermalState {
             let fan_req = self.fans_active.then_some(M5FanRequest { permille: 0, immediate: true });
             return (pub_budget, fan_req);
         };
-        if profile.cooling_rank() > self.last_profile.cooling_rank() {
+        let profile_upgraded = profile.cooling_rank() > self.last_profile.cooling_rank();
+        let warm_upgrade = profile_upgraded && self.prev_temp_mc.is_some();
+        if profile_upgraded {
             self.converged_mw = 0;
             self.active = false;
+            self.recent_power_mw = [0; Self::POWER_SAMPLES];
         }
         self.last_profile = profile;
         self.note_live_budget(live_budget_mw, fallback_max_mw);
-        let sample_mw = if self.max_mw != 0 && power_mw > self.max_mw { 0 } else { power_mw };
-        self.recent_power_mw[self.power_index] = sample_mw;
-        self.power_index = (self.power_index + 1) % Self::POWER_SAMPLES;
+        if !warm_upgrade {
+            let sample_mw = if self.max_mw != 0 && power_mw > self.max_mw { 0 } else { power_mw };
+            self.recent_power_mw[self.power_index] = sample_mw;
+            self.power_index = (self.power_index + 1) % Self::POWER_SAMPLES;
+        }
         let dt_ms = if self.last_step_ns == 0 {
             1000
         } else { (now_ns.saturating_sub(self.last_step_ns) / 1_000_000).clamp(100, 5000) as i64 };
@@ -4322,15 +4332,32 @@ impl M5ThermalState {
                 let rise_mc_per_s = slope_mc_per_s.max(0);
                 let prop = Self::KP * error_mc / 1000;
                 let ff = Self::KF * rise_mc_per_s / 1000;
+                let mut just_engaged = false;
                 if !self.active && temp >= target - Self::ENGAGE_BELOW_MC {
-                    self.active = true;
-                    let draw_mw = self.recent_power_mw.iter().copied().max().map_or(0, i64::from);
-                    self.ceiling_mw = draw_mw.max(Self::CEILING_MIN_MW)
-                        .clamp(Self::FLOOR_MW, maximum);
-                    let cold_mw = self.cold_integral_mw(draw_mw);
-                    self.integral_mw = if self.converged_mw != 0 {
-                        self.converged_mw.min(cold_mw)
-                    } else { cold_mw };
+                    if !warm_upgrade || temp >= target {
+                        self.active = true;
+                        just_engaged = true;
+                        if warm_upgrade {
+                            self.ceiling_mw = maximum;
+                            self.integral_mw = i64::from(self.budget_mw)
+                                .max(Self::CEILING_MIN_MW)
+                                .clamp(Self::FLOOR_MW, maximum);
+                        } else {
+                            let draw_mw = self
+                                .recent_power_mw
+                                .iter()
+                                .copied()
+                                .max()
+                                .map_or(0, i64::from);
+                            self.ceiling_mw = draw_mw
+                                .max(Self::CEILING_MIN_MW)
+                                .clamp(Self::FLOOR_MW, maximum);
+                            let cold_mw = self.cold_integral_mw(draw_mw);
+                            self.integral_mw = if self.converged_mw != 0 {
+                                self.converged_mw.min(cold_mw)
+                            } else { cold_mw };
+                        }
+                    }
                 }
                 if self.active && clamped {
                     i64::from(self.budget_mw)
@@ -4338,22 +4365,34 @@ impl M5ThermalState {
                     let floor = Self::FLOOR_MW.min(self.ceiling_mw);
                     let cand = self.integral_mw + Self::KI * error_mc * dt_ms / 1_000_000;
                     let out = prop + cand - ff;
-                    let out = if out > self.ceiling_mw {
-                        self.integral_mw = self.ceiling_mw - prop + ff;
-                        self.ceiling_mw
-                    } else if out < floor {
-                        self.integral_mw = floor - prop + ff;
-                        floor
-                    } else {
-                        self.integral_mw = cand;
-                        self.converged_mw = cand;
-                        out
-                    };
                     if out >= self.ceiling_mw
                         && temp < target - Self::ENGAGE_BELOW_MC - Self::RELEASE_HYST_MC {
                         self.active = false;
                         maximum
-                    } else { out }
+                    } else {
+                        if !just_engaged
+                            && out > self.ceiling_mw
+                            && self.ceiling_mw < maximum
+                            && error_mc > 0
+                        {
+                            let cap_step =
+                                (Self::KP * error_mc * dt_ms / 1_000_000).max(Self::STEP_MW);
+                            self.ceiling_mw = (self.ceiling_mw
+                                + (out - self.ceiling_mw).min(cap_step))
+                                .min(maximum);
+                        }
+                        if out > self.ceiling_mw {
+                            self.integral_mw = self.ceiling_mw - prop + ff;
+                            self.ceiling_mw
+                        } else if out < floor {
+                            self.integral_mw = floor - prop + ff;
+                            floor
+                        } else {
+                            self.integral_mw = cand;
+                            self.converged_mw = cand;
+                            out
+                        }
+                    }
                 } else { maximum }
             }
         };
