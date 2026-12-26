@@ -145,6 +145,8 @@ struct apple_mcc {
 	/* Turned off for a sleep, to be turned back on after it. */
 	bool sleep_disabled;
 	bool s2idle_disabled;
+	/* Turned off for good by removal or a boot DMA detach. */
+	bool turned_off;
 	struct apple_mcc_boot_dma_consumer boot_dma;
 };
 
@@ -506,10 +508,11 @@ static void apple_mcc_turn_off(struct apple_mcc *mcc)
 	mcc->dcs_pg_sleep_restored = false;
 	/* Without this driver nothing writes T8132's cache back before a deep sleep. */
 	if (mcc->retained) {
-		if (mcc->enabled) {
-			apple_mcc_disable_t8132(mcc);
-			mcc->enabled = false;
-		}
+		if (mcc->sleep_disabled || mcc->s2idle_disabled)
+			mcc->turned_off = true;
+		else if (!mcc->turned_off && !apple_mcc_disable_t8132(mcc))
+			mcc->turned_off = true;
+		mcc->enabled = false;
 		return;
 	}
 	apple_mcc_quiesce(mcc);
@@ -869,21 +872,6 @@ static int apple_mcc_resume_noirq(struct device *dev)
 	return ret;
 }
 
-static int apple_mcc_poweroff_noirq(struct device *dev)
-{
-	struct apple_mcc *mcc = dev_get_drvdata(dev);
-
-	apple_mcc_boot_dma_lock();
-	if (mcc->dcs_lp) {
-		apple_mcc_t8103_restore_lp(mcc);
-	} else {
-		apple_mcc_dcs_pg_restore(mcc);
-		apple_mcc_quiesce(mcc);
-	}
-	apple_mcc_boot_dma_unlock();
-	return 0;
-}
-
 #ifdef CONFIG_HIBERNATION
 static int apple_mcc_restored_cold(void)
 {
@@ -930,7 +918,7 @@ static const struct dev_pm_ops apple_mcc_pm_ops = {
 	.resume_noirq = pm_sleep_ptr(apple_mcc_resume_noirq),
 	.freeze_noirq = pm_sleep_ptr(apple_mcc_suspend_noirq),
 	.thaw_noirq = pm_sleep_ptr(apple_mcc_resume_noirq),
-	.poweroff_noirq = pm_sleep_ptr(apple_mcc_poweroff_noirq),
+	.poweroff_noirq = pm_sleep_ptr(apple_mcc_suspend_noirq),
 #ifdef CONFIG_HIBERNATION
 	.restore_noirq = apple_mcc_restore_noirq,
 #else
