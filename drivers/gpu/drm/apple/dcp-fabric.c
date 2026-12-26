@@ -9,6 +9,7 @@
 #include <linux/mux/driver.h>
 #include <linux/of_device.h>
 #include <linux/of_graph.h>
+#include <linux/phy/apple-atc.h>
 #include <linux/phy/phy.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
@@ -702,6 +703,30 @@ static bool dcp_t6041_ext_v27(const struct apple_dcp *dcp)
 }
 
 /*
+ * Tell the port that a deep sleep takes this link down, so that it can keep its USB host:
+ * dcp_ext_link_down() releases the PHY of a Type-C output. It keeps the link of a Type-C
+ * display on the HDMI processor, and an external processor that isn't restarted after the
+ * wake doesn't get there.
+ */
+static bool dcp_typec_phy_leaves(struct apple_dcp *dcp)
+{
+	return dcp_ext_relinks(dcp) && !dcp->hdmi_hpd_irq && dcp_is_typec_output(dcp);
+}
+
+static void dcp_typec_phy_tell_leaves(struct apple_dcp_typec_route *route)
+{
+	typeof(apple_t6040_atcphy_dp_leaves) *fn;
+
+	if (!dcp_typec_phy_leaves(route->dcp))
+		return;
+	fn = symbol_get(apple_t6040_atcphy_dp_leaves);
+	if (!fn)
+		return;
+	fn(route->phy);
+	symbol_put(apple_t6040_atcphy_dp_leaves);
+}
+
+/*
  * Desktop 26.x and T6041 firmware-27 external processors do not power the DP
  * PHY of a Type-C route themselves: the route does, once its crossbar points at
  * the pipeline, and gives it back before the crossbar is released.
@@ -725,6 +750,7 @@ static int dcp_typec_route_phy_on(struct apple_dcp_typec_route *route)
 		return ret;
 	}
 	route->phy_powered = true;
+	dcp_typec_phy_tell_leaves(route);
 	msleep(25);
 	return 0;
 }

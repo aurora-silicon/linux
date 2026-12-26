@@ -458,6 +458,8 @@ struct t6040_usb2_phy {
 
 	/* A sleep with the host kept, see apple_t6040_atcphy_sleep_prepare() */
 	bool sleep_armed;	/* taken on by the prepare, until the finish */
+	bool sleep_after_dp;	/* DP was up at the enter: left to this PHY's own suspend */
+	bool dp_leaves;		/* the display's suspend powers this DP link's phy off */
 	bool sleep_down;	/* USB2 off and USB3 asleep for it, behind their consumers */
 	bool sleep_reset;	/* the controller held in reset for it, behind its consumer */
 	bool sleep_usb3;	/* USB3 ran at a sleep of this host, and comes back with USB2 */
@@ -2201,6 +2203,7 @@ static int t6040_dp_power_off(struct phy *phy)
 		dev_info(tphy->dev, "DP PHY down, PHY asleep\n");
 	}
 	tphy->dp_up = false;
+	tphy->dp_leaves = false;
 	if (tphy->dp_mode_two_lanes && !tphy->usb3_on)
 		t6040_usb3_down_locked(tphy);
 	tphy->dp_mode_two_lanes = false;
@@ -3863,17 +3866,25 @@ static struct t6040_usb2_phy *t6040_from_usb2_phy(struct phy *phy)
  * Pin assignment D without a DisplayPort link is a USB port to the PHY: a
  * dock with no display on it. USB3 runs on its pair as on any other port,
  * nothing is programmed for the other pair before the DCP powers the DP phy
- * on, and the mode is only latched here for that. With a link up the port
- * stops its host like the others.
+ * on, and the mode is only latched here for that. A link that is up on the
+ * pair stops the host too, unless the display has said that its own suspend
+ * takes it down (apple_t6040_atcphy_dp_leaves()): with @early, before that,
+ * the port is taken as the one it will be.
  */
-static bool t6040_can_sleep_in_place(const struct t6040_usb2_phy *tphy)
+static bool __t6040_can_sleep_in_place(const struct t6040_usb2_phy *tphy, bool early)
 {
 	return tphy->pipehandler && tphy->powered && tphy->dwc3_running &&
 	       tphy->mode == PHY_MODE_USB_HOST && !tphy->shutdown_failed &&
 	       !tphy->sleep_no_keep && !tphy->sleep_down && !tphy->sleep_reset &&
 	       !tphy->cio_up && !tphy->pipe_tunneled && !tphy->router_running &&
-	       !tphy->dp_up && (!tphy->dp_alt || tphy->dp_two_lanes) &&
+	       (!tphy->dp_up || (early && tphy->dp_leaves && tphy->dp_mode_two_lanes)) &&
+	       (!tphy->dp_alt || tphy->dp_two_lanes) &&
 	       !tphy->usb3_lent && tphy->usb3_up == tphy->pipe_switched;
+}
+
+static bool t6040_can_sleep_in_place(const struct t6040_usb2_phy *tphy)
+{
+	return __t6040_can_sleep_in_place(tphy, false);
 }
 
 /* Room for every name of t6040_sleep_in_place_misses() at once. */
@@ -3925,7 +3936,7 @@ int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy)
 		return -EOPNOTSUPP;
 
 	guard(mutex)(&tphy->lock);
-	if (!t6040_can_sleep_in_place(tphy)) {
+	if (!__t6040_can_sleep_in_place(tphy, true)) {
 		char why[T6040_SLEEP_MISSES_LEN];
 
 		t6040_sleep_in_place_misses(tphy, why, sizeof(why));
@@ -3937,30 +3948,18 @@ int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy)
 		return -EBUSY;
 	}
 	tphy->sleep_armed = true;
+	tphy->sleep_after_dp = false;
 	tphy->sleep_ret = 0;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_t6040_atcphy_sleep_prepare);
 
-int apple_t6040_atcphy_sleep_enter(struct phy *usb2_phy)
+static int t6040_sleep_enter_locked(struct t6040_usb2_phy *tphy)
 {
-	struct t6040_usb2_phy *tphy = t6040_from_usb2_phy(usb2_phy);
 	bool usb3;
 	int ret;
 
-	if (!tphy)
-		return -EOPNOTSUPP;
-
-	PM_RUNTIME_ACQUIRE(tphy->dev, pm);
-	ret = PM_RUNTIME_ACQUIRE_ERR(&pm);
-	if (ret)
-		return ret;
-
-	guard(mutex)(&tphy->lock);
-	if (!tphy->sleep_armed)
-		return -EINVAL;
-	if (tphy->sleep_down)
-		return 0;
+	lockdep_assert_held(&tphy->lock);
 	/* The mux moved since the prepare: that mode's clients don't come back this way. */
 	if (!t6040_can_sleep_in_place(tphy)) {
 		char why[T6040_SLEEP_MISSES_LEN];
@@ -4000,7 +3999,75 @@ int apple_t6040_atcphy_sleep_enter(struct phy *usb2_phy)
 		 usb3 ? "was up" : "was off");
 	return 0;
 }
+
+int apple_t6040_atcphy_sleep_enter(struct phy *usb2_phy)
+{
+	struct t6040_usb2_phy *tphy = t6040_from_usb2_phy(usb2_phy);
+	int ret;
+
+	if (!tphy)
+		return -EOPNOTSUPP;
+
+	PM_RUNTIME_ACQUIRE(tphy->dev, pm);
+	ret = PM_RUNTIME_ACQUIRE_ERR(&pm);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&tphy->lock);
+	if (!tphy->sleep_armed)
+		return -EINVAL;
+	if (tphy->sleep_down)
+		return 0;
+	/* The display may suspend after the controller, but not after this PHY, its supplier. */
+	if (tphy->dp_up && __t6040_can_sleep_in_place(tphy, true)) {
+		tphy->sleep_after_dp = true;
+		return 0;
+	}
+	return t6040_sleep_enter_locked(tphy);
+}
 EXPORT_SYMBOL_GPL(apple_t6040_atcphy_sleep_enter);
+
+void apple_t6040_atcphy_dp_leaves(struct phy *dp_phy)
+{
+	struct t6040_usb2_phy *tphy;
+
+	if (!dp_phy || dp_phy->ops != &t6040_dp_phy_ops)
+		return;
+	tphy = phy_get_drvdata(dp_phy);
+	guard(mutex)(&tphy->lock);
+	tphy->dp_leaves = tphy->dp_up;
+}
+EXPORT_SYMBOL_GPL(apple_t6040_atcphy_dp_leaves);
+
+/* The enter of a port whose DP link was up at the controller's suspend, now that it is down. */
+static int t6040_sleep_enter_after_dp(struct t6040_usb2_phy *tphy)
+{
+	int ret;
+
+	if (!tphy || !READ_ONCE(tphy->sleep_after_dp))
+		return 0;
+
+	PM_RUNTIME_ACQUIRE(tphy->dev, pm);
+	ret = PM_RUNTIME_ACQUIRE_ERR(&pm);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&tphy->lock);
+	tphy->sleep_after_dp = false;
+	if (!tphy->sleep_armed || tphy->sleep_down)
+		return 0;
+	ret = t6040_sleep_enter_locked(tphy);
+	/*
+	 * Refused with nothing taken down: the controller, suspended by now, just
+	 * goes on. This link didn't leave as announced, a display processor that
+	 * has crashed for one: the host stops for further sleeps beside it.
+	 */
+	if (ret) {
+		tphy->sleep_ret = 0;
+		tphy->dp_leaves = false;
+	}
+	return ret;
+}
 
 /* -ENODEV while the reset does not read back released: the core must not be touched. */
 static int t6040_sleep_release_locked(struct t6040_usb2_phy *tphy)
@@ -4158,6 +4225,7 @@ void apple_t6040_atcphy_sleep_finish(struct phy *usb2_phy, bool kept)
 			 tphy->sleep_ret);
 	}
 	tphy->sleep_armed = false;
+	tphy->sleep_after_dp = false;
 	tphy->sleep_ret = 0;
 }
 EXPORT_SYMBOL_GPL(apple_t6040_atcphy_sleep_finish);
@@ -4375,6 +4443,8 @@ static int t6040_usb2_suspend(struct device *dev)
 		return 0;
 	}
 	ret = t6040_usb2_sleep(dev, "suspend");
+	if (!ret)
+		ret = t6040_sleep_enter_after_dp(dev_get_drvdata(dev));
 
 	if (!ret)
 		t6040_keep_running_cpu_awake(dev_get_drvdata(dev), false);
