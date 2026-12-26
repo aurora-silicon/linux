@@ -3717,6 +3717,157 @@ static void v27_prc_restart_and_dpms_guard_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_v27_prc_poweron_update(dcp, &prop_id, &val));
 }
 
+struct v27_prc_s2r_ctx {
+	struct apple_dcp dcp;
+	unsigned int a119_calls;
+	unsigned int a352_calls;
+	unsigned int a473_calls;
+	unsigned int a119_before_a473;
+	unsigned int a352_before_a473;
+	u32 a119_reply_status;
+};
+
+static void v27_prc_s2r_test_push(struct apple_dcp *dcp,
+				  const struct dcp_method_entry *call,
+				  dcp_callback_t cb, void *cookie)
+{
+	struct v27_prc_s2r_ctx *ctx =
+		container_of(dcp, struct v27_prc_s2r_ctx, dcp);
+	u8 reply[16] = {};
+
+	if (call == &dcp->v27_methods[dcpep_v27_set_block_a119]) {
+		ctx->a119_calls++;
+		if (!ctx->a473_calls)
+			ctx->a119_before_a473++;
+		put_unaligned_le32(ctx->a119_reply_status, reply);
+	} else if (call == &dcp->v27_methods[dcpep_pipe_set_352]) {
+		ctx->a352_calls++;
+		if (!ctx->a473_calls)
+			ctx->a352_before_a473++;
+	} else if (call == &dcp->v27_methods[dcpep_set_power_state]) {
+		ctx->a473_calls++;
+		put_unaligned_le64(1, reply);
+	}
+
+	if (cb)
+		cb(dcp, reply, cookie);
+}
+
+static void v27_prc_s2r_test_exit(void *data)
+{
+	struct v27_prc_s2r_ctx *ctx = data;
+
+	iomfb_queue_stop(&ctx->dcp);
+}
+
+/*
+ * Verify that iomfb_s2r_power_v27(on=true) re-uploads parsed PRC calibration
+ * before DCP_S2R_A352_PRC / A473(1) across DPMS/S2R warm restarts (matching
+ * T6041 dcp_t6041_display_poweron()), re-enables property 114 when calibration
+ * was uploaded after an earlier uncalibrated boot, and falls back to disabling
+ * property 114 only when A119 upload fails.
+ */
+static void v27_prc_s2r_power_wake_test(struct kunit *test)
+{
+	struct v27_prc_s2r_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct dcp_prc_cal *cal;
+	struct apple_dcp *dcp;
+	struct device *dev;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	cal = kunit_kzalloc(test, struct_size(cal, luts, 2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cal);
+	cal->nr_luts = 2;
+
+	dcp = &ctx->dcp;
+	dcp->dev = dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.v27_idle_cache = true;
+	dcp->main_display = true;
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->panel.width_mm = 345;
+	dcp->panel.has_mini_led = true;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->prc_cal = cal;
+	dcp->prc_cal_uploaded = true;
+	mutex_init(&dcp->s2r_prewarm_lock);
+	mutex_init(&dcp->prc_cal_lock);
+	v27_test_queue_init(dcp);
+	dcp->test_push = v27_prc_s2r_test_push;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v27_prc_s2r_test_exit, ctx), 0);
+
+	/* Power-off never uploads PRC or touches property 114. */
+	KUNIT_EXPECT_EQ(test, iomfb_s2r_power_v27(dcp, false, true, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->a119_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->a352_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->a473_calls, 1U);
+
+	/*
+	 * Two consecutive DPMS/S2R warm-restart + power-on cycles must each
+	 * re-upload config + 2 LUTs before A473(1) without sending A352(114, 0),
+	 * keeping prc_cal=1 (prc_cal_uploaded && !prc_disabled_in_fw).
+	 */
+	for (unsigned int cycle = 0; cycle < 2; cycle++) {
+		ctx->a119_calls = 0;
+		ctx->a352_calls = 0;
+		ctx->a473_calls = 0;
+		ctx->a119_before_a473 = 0;
+		ctx->a352_before_a473 = 0;
+
+		iomfb_v27_prc_restarted(dcp);
+		KUNIT_EXPECT_FALSE(test, dcp->prc_cal_uploaded);
+		KUNIT_EXPECT_EQ(test, iomfb_s2r_power_v27(dcp, true, true, true), 0);
+		KUNIT_EXPECT_EQ(test, ctx->a119_calls, 3U);
+		KUNIT_EXPECT_EQ(test, ctx->a119_before_a473, 3U);
+		KUNIT_EXPECT_EQ(test, ctx->a352_calls, 0U);
+		KUNIT_EXPECT_EQ(test, ctx->a473_calls, 1U);
+		KUNIT_EXPECT_TRUE(test, dcp->prc_cal_uploaded);
+		KUNIT_EXPECT_FALSE(test, dcp->prc_disabled_in_fw);
+	}
+
+	/*
+	 * Running firmware with PRC previously disabled (deferred rootfs load)
+	 * uploads LUTs and re-enables property 114 before A473(1).
+	 */
+	ctx->a119_calls = 0;
+	ctx->a352_calls = 0;
+	ctx->a473_calls = 0;
+	ctx->a119_before_a473 = 0;
+	ctx->a352_before_a473 = 0;
+	dcp->prc_cal_uploaded = false;
+	dcp->prc_disabled_in_fw = true;
+	KUNIT_EXPECT_EQ(test, iomfb_s2r_power_v27(dcp, true, true, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->a119_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->a119_before_a473, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->a352_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a352_before_a473, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a473_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->prc_cal_uploaded);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_disabled_in_fw);
+
+	/*
+	 * Failed A119 upload after warm restart falls back to A352(114, 0)
+	 * before A473(1) so uncalibrated idle cache still works.
+	 */
+	ctx->a119_calls = 0;
+	ctx->a352_calls = 0;
+	ctx->a473_calls = 0;
+	ctx->a119_before_a473 = 0;
+	ctx->a352_before_a473 = 0;
+	ctx->a119_reply_status = 1;
+	iomfb_v27_prc_restarted(dcp);
+	KUNIT_EXPECT_EQ(test, iomfb_s2r_power_v27(dcp, true, true, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->a119_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a352_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a352_before_a473, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->a473_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->prc_cal_uploaded);
+	KUNIT_EXPECT_TRUE(test, dcp->prc_disabled_in_fw);
+}
+
 /*
  * A firmware 27 pipe only advertises a cursor plane when an 8-bit XRGB/XBGR
  * primary cannot have its X byte blended as alpha by the second surface:
@@ -4070,6 +4221,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_blm_ambiguous_reply_retains_fb_test),
 	KUNIT_CASE(v27_blm_a407_replay_test),
 	KUNIT_CASE(v27_idle_a407_replay_test),
+	KUNIT_CASE(v27_prc_s2r_power_wake_test),
 	KUNIT_CASE(v27_idle_profile_default_off_test),
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),
 	KUNIT_CASE(v27_idle_skips_scaled_geometry_test),

@@ -3329,6 +3329,17 @@ int DCP_FW_NAME(iomfb_s2r_power)(struct apple_dcp *dcp, bool on, bool named_call
 	struct dcp_wait_cookie *cookie;
 	unsigned long left;
 
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	/*
+	 * Re-upload parsed PRC calibration before DCP_S2R_A352_PRC / A473(1) so
+	 * every v27 power-on path (including T6041 DPMS/S2R wakes through
+	 * dcp_t6041_display_poweron()) restores LUTs after a warm restart
+	 * instead of falling through to A352(114, 0).
+	 */
+	if (on && READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
+		dcp_v27_upload_prc_cal_locked(dcp, true);
+#endif
+
 	cookie = kzalloc_obj(*cookie);
 	if (!cookie)
 		return -ENOMEM;
