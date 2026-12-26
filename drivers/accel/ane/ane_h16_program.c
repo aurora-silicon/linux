@@ -482,6 +482,53 @@ static u64 h16_section_reach(const struct ane_h16_hwx *hwx, enum ane_h16_region_
 }
 
 /*
+ * Experimental H18G bring-up: one exact 256-lane add image only.
+ *
+ * The reference was emitted by mil-hwxc for H18 and its container subtype
+ * changed to 11. Its task stream matches the native H18G add emitter after
+ * accounting for the output/input BAR ordering. Each fp16 lane occupies a
+ * 64-byte row. The whole container is pinned, not just the task stream:
+ * descriptor and relocation changes must not inherit this exception.
+ *
+ * Do not fall back to the H16 DMA validator for other H18 images. The
+ * reference writes relocated bases at 0x4d18, 0x4d30 and 0x5110, whereas
+ * the H16 checker treats 0x4d10, 0x4d28 and 0x5108 as bases. Its relocation
+ * check consequently rejects the first H18 base (slot 6, not the custom
+ * BAR slot 4); treating those H18 words as ordinary configuration would
+ * not establish DMA bounds. Fail closed until there is an H18 validator.
+ *
+ * This is not a general H18 DMA validator. Qualify hardware behavior before
+ * widening the accepted image set or using it outside bring-up.
+ */
+static int ane_h18_reference_add_dma_validate(
+		const struct ane_h16_hwx_snapshot *snapshot,
+		const u64 bound[ANE_HX_DMA_SLOTS], u64 writable_slots,
+		unsigned int records, const u8 *operation)
+{
+	static const u8 digest[SHA256_DIGEST_SIZE] = {
+		0xaf, 0x3a, 0xd8, 0xb1, 0xa6, 0xfe, 0xc4, 0xc8,
+		0x3f, 0xe0, 0x08, 0xea, 0x3f, 0x57, 0x10, 0x0b,
+		0xe2, 0x91, 0xaf, 0x9e, 0x9a, 0xa1, 0x46, 0xb3,
+		0x35, 0x1d, 0x20, 0x35, 0xa1, 0x0e, 0x3b, 0x82,
+	};
+	unsigned int i;
+
+	if (snapshot->size != 49152 ||
+	    memcmp(snapshot->digest, digest, sizeof(digest)) ||
+	    records != 1 || get_unaligned_le32(operation + 12) != 3 ||
+	    writable_slots != BIT_ULL(7))
+		return -ENOEXEC;
+
+	for (i = 0; i < ANE_HX_DMA_SLOTS; i++) {
+		u64 expected = (i == 6 || i == 7 || i == 8) ? 16384 : 0;
+
+		if (bound[i] != expected)
+			return -ENOEXEC;
+	}
+	return 0;
+}
+
+/*
  * The operation section binds BAR slots to resources: per record, a count at
  * +8 and (slot, tag) pairs from +0xc. A tag is a generic-section ID, or the
  * kernel resource index for a __KERN_0 program. BAR slot s takes its base
@@ -589,7 +636,10 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 	}
 	if (hwx->kernel.size && !kernel_bound)
 		goto out;
-	if (hwx->subtype == ANE_HWX_SUBTYPE_H14)
+	if (hwx->subtype == ANE_HWX_SUBTYPE_H18)
+		ret = ane_h18_reference_add_dma_validate(snapshot, bound,
+							 writable_slots, records, o);
+	else if (hwx->subtype == ANE_HWX_SUBTYPE_H14)
 		ret = ane_h14_task_stream_dma_validate((const u8 *)snapshot->bytes +
 						       hwx->text.offset, hwx->text.size,
 						       hwx->task_header_words, bound,
