@@ -258,6 +258,9 @@ static int atc_route_start_sel(struct t8152_display *disp,
 	    atc_poll(atc, ATC_XBAR + 0x82c, 0x100, 0)) {
 		dev_err(disp->dev, "ATC%u: crossbar reset acknowledgment timeout\n",
 			atc->index);
+		atc_update(atc, ATC_XBAR + 4, mask, mask);
+		atc_update(atc, ATC_XBAR + 0x1c, mask, mask);
+		atc_update(atc, ATC_XBAR + 0x34, 0x100, 0x100);
 		return -ETIMEDOUT;
 	}
 	atc_update(atc, ATC_XBAR + 8, mask, mask);
@@ -331,15 +334,12 @@ static int atc_clock_write(struct t8152_atc_port *atc, u32 divider)
 /* Stop the DP lanes: route, pixel clock, then both PMAs. */
 static int atc_dp_stop(struct t8152_display *disp, struct t8152_atc_port *atc)
 {
-	u32 reg;
-
 	atc_kunit_redirect(atc_dp_stop, disp, atc);
 	atc_route_stop(disp, atc);
 	atc_update(atc, ATC_CLKSW_SELECT, ATC_CLKSW_PCLK1_SEL | ATC_CLKSW_PCLK1_MODE,
 		   ATC_CLKSW_PCLK1_OFF);
 	atc_update(atc, ATC_CLKSW_ENABLE, ATC_CLKSW_PCLK1_EN, 0);
-	if (readl_poll_timeout(atc->base + ATC_CLKSW_STATUS, reg,
-			       !(reg & ATC_CLKSW_PCLK1_EN), 1, ATC_TIMEOUT_US)) {
+	if (atc_poll(atc, ATC_CLKSW_STATUS, ATC_CLKSW_PCLK1_EN, 0)) {
 		dev_err(disp->dev, "ATC%u: DPTX clock stop failed\n", atc->index);
 		return -ETIMEDOUT;
 	}
@@ -379,8 +379,7 @@ static int atc_dp_start(struct t8152_display *disp, struct t8152_atc_port *atc, 
 {
 	static const u32 tx_ctrl[] = { 0x4eb0, 0x8b10, 0xdeb0, 0x11b10 };
 	static const u32 wake_count[] = { 0xbb5, 0xbb7, 0xbb8, 0xbb9 };
-	u32 reg;
-	int ret;
+	int ret, stop_ret;
 
 	atc_kunit_redirect(atc_dp_start, disp, atc, r);
 	if (readl(atc->dp_clock) & BIT(30))
@@ -435,7 +434,7 @@ static int atc_dp_start(struct t8152_display *disp, struct t8152_atc_port *atc, 
 	ret = atc_clock_write(atc, 10 - r);
 	if (ret) {
 		dev_err(disp->dev, "ATC%u: DP clock change timeout\n", atc->index);
-		return ret;
+		goto err_stop;
 	}
 	/*
 	 * Clock the stream from PMGR DP0 at the link-rate divider just set.
@@ -445,18 +444,26 @@ static int atc_dp_start(struct t8152_display *disp, struct t8152_atc_port *atc, 
 	atc_update(atc, ATC_CLKSW_SELECT, ATC_CLKSW_PCLK1_SEL | ATC_CLKSW_PCLK1_MODE,
 		   ATC_CLKSW_PCLK1_DP0);
 	atc_update(atc, ATC_CLKSW_ENABLE, ATC_CLKSW_PCLK1_EN, ATC_CLKSW_PCLK1_EN);
-	if (readl_poll_timeout(atc->base + ATC_CLKSW_STATUS, reg,
-			       reg & ATC_CLKSW_PCLK1_EN, 1, ATC_TIMEOUT_US)) {
+	if (atc_poll(atc, ATC_CLKSW_STATUS, ATC_CLKSW_PCLK1_EN,
+		     ATC_CLKSW_PCLK1_EN)) {
 		dev_err(disp->dev, "ATC%u: DP pixel clock does not start\n", atc->index);
-		return -ETIMEDOUT;
+		ret = -ETIMEDOUT;
+		goto err_stop;
 	}
 	ret = atc_route_start(disp, atc);
 	if (ret)
-		return ret;
+		goto err_stop;
 	atc->link_rate = atc_rates[r];
 	dev_info(disp->dev, "ATC%u: %u-lane DPTX setup at rate %#x\n", atc->index,
 		 atc->lanes, atc->link_rate);
 	return 0;
+
+err_stop:
+	stop_ret = atc_dp_stop(disp, atc);
+	if (stop_ret)
+		dev_err(disp->dev, "ATC%u: DP start rollback failed: %d\n",
+			atc->index, stop_ret);
+	return ret;
 }
 
 #define ATC_PSD_STATE	0x80
@@ -1235,6 +1242,16 @@ struct t8152_atc_test_ctx {
 	u32 reg_cfg_30;
 	u32 reg_aon_24;
 	u32 reg_4c;
+	u32 reg_dp_clock;
+	u32 reg_pma[2];
+	u32 reg_2000;
+	u32 reg_2040;
+	u32 reg_clksw_select;
+	u32 reg_clksw_enable;
+	u32 reg_clksw_status;
+	u32 reg_xbar_rst[3];
+	bool clksw_stall;
+	bool xbar_reset_stall;
 	int sink[4];
 	u32 hpd_seq[4];
 	int dp_start_ret;
@@ -1268,10 +1285,32 @@ static u32 atc_test_readl(struct t8152_atc_port *atc, u32 offset)
 		return ctx->reg_cfg_8;
 	case ATC_CFG + 0x30:
 		return ctx->reg_cfg_30;
+	case ATC_CLKSW_SELECT:
+		return ctx->reg_clksw_select;
+	case ATC_CLKSW_ENABLE:
+		return ctx->reg_clksw_enable;
+	case ATC_CLKSW_STATUS:
+		return ctx->reg_clksw_status;
 	case ATC_AON + 0x24:
 		return ctx->reg_aon_24;
+	case 0x1e18:
+		return ctx->reg_pma[0];
+	case 0x1e1c:
+		return ctx->reg_pma[1];
+	case 0x2000:
+		return ctx->reg_2000;
+	case 0x2040:
+		return ctx->reg_2040;
 	case 0x4c:
 		return ctx->reg_4c;
+	case ATC_XBAR + 4:
+		return ctx->reg_xbar_rst[0];
+	case ATC_XBAR + 0x1c:
+		return ctx->reg_xbar_rst[1];
+	case ATC_XBAR + 0x34:
+		return ctx->reg_xbar_rst[2];
+	case ATC_XBAR + 0x804:
+		return ctx->xbar_reset_stall ? BIT(0) : 0;
 	default:
 		return 0;
 	}
@@ -1293,11 +1332,42 @@ static void atc_test_writel(struct t8152_atc_port *atc, u32 offset, u32 value)
 	case ATC_CFG + 0x30:
 		ctx->reg_cfg_30 = value;
 		break;
+	case ATC_CLKSW_SELECT:
+		ctx->reg_clksw_select = value;
+		break;
+	case ATC_CLKSW_ENABLE:
+		ctx->reg_clksw_enable = value;
+		if (!ctx->clksw_stall || !(value & ATC_CLKSW_PCLK1_EN))
+			ctx->reg_clksw_status =
+				(ctx->reg_clksw_status & ~ATC_CLKSW_PCLK1_EN) |
+				(value & ATC_CLKSW_PCLK1_EN);
+		break;
 	case ATC_AON + 0x24:
 		ctx->reg_aon_24 = value;
 		break;
+	case 0x1e18:
+		ctx->reg_pma[0] = value;
+		break;
+	case 0x1e1c:
+		ctx->reg_pma[1] = value;
+		break;
+	case 0x2000:
+		ctx->reg_2000 = value;
+		break;
+	case 0x2040:
+		ctx->reg_2040 = value;
+		break;
 	case 0x4c:
 		ctx->reg_4c = value;
+		break;
+	case ATC_XBAR + 4:
+		ctx->reg_xbar_rst[0] = value;
+		break;
+	case ATC_XBAR + 0x1c:
+		ctx->reg_xbar_rst[1] = value;
+		break;
+	case ATC_XBAR + 0x34:
+		ctx->reg_xbar_rst[2] = value;
 		break;
 	default:
 		break;
@@ -1607,11 +1677,99 @@ static void t8152_atc_activate_failure_rollback_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 3);
 }
 
+static void t8152_atc_dp_start_partial_failure_rollback_test(struct kunit *test)
+{
+	static const __be32 empty_tunable[1] = { 0 };
+	struct t8152_atc_test_ctx *ctx = atc_test_setup(test);
+	struct device *dev;
+	struct t8152_display disp = {};
+	struct t8152_atc *atc;
+
+	/* Exercise the real atc_dp_start() and atc_dp_stop() paths. */
+	kunit_deactivate_static_stub(test, atc_dp_start);
+	kunit_deactivate_static_stub(test, atc_dp_stop);
+
+	dev = kunit_device_register(test, "t8152-atc-dp-rb");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	atc = kunit_kzalloc(test, sizeof(*atc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, atc);
+	atc->owners = &ctx->owners;
+	atc->nports = 1;
+	atc->port[0].dp_clock = (__force void __iomem *)&ctx->reg_dp_clock;
+	atc->port[0].index = 0;
+	atc->port[0].lanes = 4;
+	atc->port[0].tunable[0] = empty_tunable;
+	atc->port[0].tunable[1] = empty_tunable;
+	atc->cur = &atc->port[0];
+	atc->next = atc->cur;
+	disp.dev = dev;
+	disp.phy_priv = atc;
+	scoped_guard(mutex, &ctx->owners.lock)
+		WRITE_ONCE(ctx->owners.owner[0], dev);
+
+	/*
+	 * Subcase 1: pixel clock fails to start during atc_activate().
+	 * atc_dp_start() must roll back clock switch, DP core, and both PMAs
+	 * even though link_rate was never set.
+	 */
+	ctx->reg_pma[0] = BIT(0);
+	ctx->reg_pma[1] = BIT(0);
+	ctx->clksw_stall = true;
+	KUNIT_EXPECT_EQ(test, atc_activate(&disp), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, atc->port[0].active);
+	KUNIT_EXPECT_EQ(test, atc->port[0].link_rate, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->reg_clksw_select & ATC_CLKSW_PCLK1_SEL,
+			(u32)ATC_CLKSW_PCLK1_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->reg_clksw_enable & ATC_CLKSW_PCLK1_EN, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->reg_2040 & BIT(16), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->reg_2000 & (BIT(13) | BIT(2)), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->reg_aon_24 & (BIT(12) | BIT(14) | BIT(16) | BIT(18)), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->reg_pma[0] & (BIT(0) | BIT(1) | BIT(2) | BIT(5)),
+			(u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, ctx->reg_pma[1] & (BIT(0) | BIT(1) | BIT(2) | BIT(5)),
+			(u32)BIT(0));
+
+	/*
+	 * Subcase 2: clean activate, then atc_set_link_rate() fails inside
+	 * atc_route_start() on crossbar reset timeout. Crossbar resets must
+	 * be re-asserted and PCLK1, DP core, and both PMAs must be rolled back.
+	 */
+	ctx->clksw_stall = false;
+	ctx->xbar_reset_stall = false;
+	KUNIT_ASSERT_EQ(test, atc_activate(&disp), 0);
+	KUNIT_ASSERT_EQ(test, atc->port[0].link_rate, (u32)LINK_RATE_HBR);
+	KUNIT_ASSERT_TRUE(test, atc->port[0].route_started);
+
+	ctx->xbar_reset_stall = true;
+	KUNIT_EXPECT_EQ(test, atc_set_link_rate(&disp, LINK_RATE_HBR2), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, atc->port[0].link_rate, 0U);
+	KUNIT_EXPECT_FALSE(test, atc->port[0].route_started);
+	KUNIT_EXPECT_EQ(test, ctx->reg_xbar_rst[0] & BIT(0), (u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, ctx->reg_xbar_rst[1] & BIT(0), (u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, ctx->reg_xbar_rst[2] & 0x100U, 0x100U);
+	KUNIT_EXPECT_EQ(test, ctx->reg_clksw_select & ATC_CLKSW_PCLK1_SEL,
+			(u32)ATC_CLKSW_PCLK1_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->reg_clksw_enable & ATC_CLKSW_PCLK1_EN, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->reg_2040 & BIT(16), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->reg_aon_24 & (BIT(12) | BIT(14) | BIT(16) | BIT(18)), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->reg_pma[0] & (BIT(0) | BIT(1) | BIT(2) | BIT(5)),
+			(u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, ctx->reg_pma[1] & (BIT(0) | BIT(1) | BIT(2) | BIT(5)),
+			(u32)BIT(0));
+
+	/* Cleanly deactivate the port after the failed rate switch. */
+	ctx->xbar_reset_stall = false;
+	KUNIT_EXPECT_EQ(test, atc_deactivate(&disp), 0);
+	KUNIT_EXPECT_FALSE(test, atc->port[0].active);
+}
+
 static struct kunit_case t8152_atc_test_cases[] = {
 	KUNIT_CASE(t8152_atc_unbind_releases_owner_and_phy_test),
 	KUNIT_CASE(t8152_atc_pending_next_owner_release_test),
 	KUNIT_CASE(t8152_atc_boot_sink_unknown_test),
 	KUNIT_CASE(t8152_atc_activate_failure_rollback_test),
+	KUNIT_CASE(t8152_atc_dp_start_partial_failure_rollback_test),
 	{}
 };
 
