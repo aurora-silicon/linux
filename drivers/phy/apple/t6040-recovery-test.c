@@ -451,6 +451,49 @@ static void t6040_sleep_power_lost_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t6040_sleep_wake_usb3(tphy));
 }
 
+/*
+ * Refusing sleep_enter() after a state change touches no hardware and must
+ * leave sleep_ret untouched (0 on the first suspend, APPLE_ATCPHY_SLEEP_RESET
+ * on a dark-wake re-entry) so sleep_result() lets dwc3-apple resume xHCI on
+ * suspend unwind instead of failing with -EBUSY.
+ */
+static void t6040_sleep_enter_refused_result_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "t6040-sleep-refuse-test");
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+	struct phy *usb2 = kunit_kzalloc(test, sizeof(*usb2), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, usb2);
+
+	pm_runtime_set_active(dev);
+	tphy->dev = dev;
+	mutex_init(&tphy->lock);
+	init_waitqueue_head(&tphy->sleep_wq);
+	usb2->ops = &t6040_usb2_phy_ops;
+	phy_set_drvdata(usb2, tphy);
+
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_prepare(usb2), 0);
+	/* Simulate DP coming up on pin D before dwc3_apple_suspend() runs. */
+	tphy->dp_up = true;
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(usb2), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(usb2), 0);
+
+	/* Dark-wake re-entry refusal must preserve APPLE_ATCPHY_SLEEP_RESET. */
+	tphy->sleep_ret = APPLE_ATCPHY_SLEEP_RESET;
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(usb2), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(usb2),
+			APPLE_ATCPHY_SLEEP_RESET);
+
+	apple_t6040_atcphy_sleep_finish(usb2, true);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_armed);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_no_keep);
+}
+
 static struct kunit_case t6040_sleep_test_cases[] = {
 	KUNIT_CASE(t6040_sleep_usb_test),
 	KUNIT_CASE(t6040_sleep_no_host_test),
@@ -461,6 +504,7 @@ static struct kunit_case t6040_sleep_test_cases[] = {
 	KUNIT_CASE(t6040_sleep_wake_usb3_test),
 	KUNIT_CASE(t6040_sleep_power_lost_test),
 	KUNIT_CASE(t6040_sleep_cio_wait_test),
+	KUNIT_CASE(t6040_sleep_enter_refused_result_test),
 	{}
 };
 
