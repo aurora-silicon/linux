@@ -993,6 +993,308 @@ static void apple_spi_test_timeout_resets_fifos_and_flags(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, tctx.if_fifo_at_flush, ~0U);
 }
 
+static bool apple_spi_test_force_poll_stub(struct apple_spi *spi,
+					   struct spi_transfer *t,
+					   unsigned int bits_per_word)
+{
+	apple_spi_prep_transfer(spi, t, bits_per_word);
+	return true;
+}
+
+struct apple_spi_poll_stub_ctx {
+	unsigned int poll_calls;
+	u32 inject_fifo_err;
+	unsigned int rx_words;
+	bool inject_thresh_first;
+	u32 if_fifo_on_second_poll;
+	unsigned int flush_calls;
+	u32 ctrl_at_flush;
+	u32 if_xfer_at_flush;
+	u32 if_fifo_at_flush;
+};
+
+static int apple_spi_test_poll_stub(struct apple_spi *spi, u32 fifo_bit,
+				    u32 xfer_bit)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_spi_poll_stub_ctx *pctx = test->priv;
+
+	pctx->poll_calls++;
+	if (pctx->inject_thresh_first && pctx->poll_calls == 1) {
+		/* Model W1C setup clear, then signal TXTHRESH so service refills. */
+		reg_write(spi, APPLE_SPI_IF_XFER, 0);
+		reg_write(spi, APPLE_SPI_IF_FIFO, APPLE_SPI_FIFO_TXTHRESH);
+		apple_spi_test_fifo_level(spi, 8, 0);
+		return 0;
+	}
+	if (pctx->inject_thresh_first && pctx->poll_calls == 2) {
+		pctx->if_fifo_on_second_poll = reg_read(spi, APPLE_SPI_IF_FIFO);
+		reg_write(spi, APPLE_SPI_IF_FIFO, 0);
+		reg_write(spi, APPLE_SPI_IF_XFER, APPLE_SPI_XFER_TXCOMPLETE);
+		return 0;
+	}
+
+	/* Model W1C setup clear, then complete with optional RX data / FIFO error. */
+	reg_write(spi, APPLE_SPI_IF_FIFO, pctx->inject_fifo_err);
+	if (pctx->rx_words) {
+		reg_write(spi, APPLE_SPI_RXDATA, 0x7a);
+		apple_spi_test_fifo_level(spi, 0, pctx->rx_words);
+	}
+	reg_write(spi, APPLE_SPI_IF_XFER,
+		  APPLE_SPI_XFER_TXCOMPLETE | APPLE_SPI_XFER_RXCOMPLETE);
+	return 0;
+}
+
+static void apple_spi_test_poll_flush_stub(struct apple_spi *spi)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_spi_poll_stub_ctx *pctx = test->priv;
+
+	pctx->flush_calls++;
+	pctx->ctrl_at_flush = reg_read(spi, APPLE_SPI_CTRL);
+	pctx->if_xfer_at_flush = reg_read(spi, APPLE_SPI_IF_XFER);
+	pctx->if_fifo_at_flush = reg_read(spi, APPLE_SPI_IF_FIFO);
+	(void)readl(spi->regs + APPLE_SPI_IE_FIFO);
+}
+
+static void apple_spi_test_truncated_transfer_returns_eio_and_resets(struct kunit *test)
+{
+	struct apple_spi_poll_stub_ctx pctx = {};
+	struct device *dev;
+	struct spi_controller *ctlr;
+	struct spi_device sdev = {};
+	struct apple_spi *spi;
+	void *regs;
+	u8 rx_buf[4] = {};
+	struct spi_transfer xfer = {
+		.rx_buf = rx_buf,
+		.len = sizeof(rx_buf),
+		.bits_per_word = 8,
+		.speed_hz = 1000000,
+	};
+
+	dev = kunit_device_register(test, "apple-spi-trunc-test");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dev));
+	ctlr = devm_spi_alloc_host(dev, sizeof(*spi));
+	KUNIT_ASSERT_NOT_NULL(test, ctlr);
+	regs = kunit_kzalloc(test, APPLE_SPI_TEST_REGS, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	spi = spi_controller_get_devdata(ctlr);
+	spi->regs = (void __iomem __force *)regs;
+	init_completion(&spi->done);
+	spin_lock_init(&spi->lock);
+
+	test->priv = &pctx;
+	kunit_activate_static_stub(test, apple_spi_start_prep,
+				   apple_spi_test_force_poll_stub);
+	kunit_activate_static_stub(test, apple_spi_poll,
+				   apple_spi_test_poll_stub);
+	kunit_activate_static_stub(test, apple_spi_irq_flush,
+				   apple_spi_test_poll_flush_stub);
+
+	/* Complete RXCOMPLETE with 0 words in RX FIFO -> truncated transfer. */
+	KUNIT_EXPECT_EQ(test, apple_spi_transfer_one(ctlr, &sdev, &xfer), -EIO);
+	KUNIT_EXPECT_EQ(test, pctx.poll_calls, 1U);
+	KUNIT_EXPECT_EQ(test, spi->remaining_rx, 4U);
+	KUNIT_EXPECT_EQ(test, pctx.flush_calls, 1U);
+	KUNIT_EXPECT_EQ(test, pctx.ctrl_at_flush,
+			(u32)(APPLE_SPI_CTRL_RX_RESET | APPLE_SPI_CTRL_TX_RESET));
+	KUNIT_EXPECT_EQ(test, pctx.if_xfer_at_flush, ~0U);
+	KUNIT_EXPECT_EQ(test, pctx.if_fifo_at_flush, ~0U);
+}
+
+static void apple_spi_test_fifo_error_returns_eio_and_resets(struct kunit *test)
+{
+	static const u32 errs[] = {
+		APPLE_SPI_FIFO_TXOVERFLOW,
+		APPLE_SPI_FIFO_RXUNDERRUN,
+	};
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(errs); i++) {
+		struct apple_spi_poll_stub_ctx pctx = {
+			.rx_words = 4,
+			.inject_fifo_err = errs[i],
+		};
+		struct device *dev;
+		struct spi_controller *ctlr;
+		struct spi_device sdev = {};
+		struct apple_spi *spi;
+		void *regs;
+		u8 rx_buf[4] = {};
+		struct spi_transfer xfer = {
+			.rx_buf = rx_buf,
+			.len = sizeof(rx_buf),
+			.bits_per_word = 8,
+			.speed_hz = 1000000,
+		};
+
+		dev = kunit_device_register(test, "apple-spi-fifoerr-test");
+		KUNIT_ASSERT_FALSE(test, IS_ERR(dev));
+		ctlr = devm_spi_alloc_host(dev, sizeof(*spi));
+		KUNIT_ASSERT_NOT_NULL(test, ctlr);
+		regs = kunit_kzalloc(test, APPLE_SPI_TEST_REGS, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, regs);
+
+		spi = spi_controller_get_devdata(ctlr);
+		spi->regs = (void __iomem __force *)regs;
+		init_completion(&spi->done);
+		spin_lock_init(&spi->lock);
+
+		test->priv = &pctx;
+		kunit_activate_static_stub(test, apple_spi_start_prep,
+					   apple_spi_test_force_poll_stub);
+		kunit_activate_static_stub(test, apple_spi_poll,
+					   apple_spi_test_poll_stub);
+		kunit_activate_static_stub(test, apple_spi_irq_flush,
+					   apple_spi_test_poll_flush_stub);
+
+		KUNIT_EXPECT_EQ(test, apple_spi_transfer_one(ctlr, &sdev, &xfer),
+				-EIO);
+		KUNIT_EXPECT_EQ(test, pctx.flush_calls, 1U);
+		KUNIT_EXPECT_EQ(test, pctx.ctrl_at_flush,
+				(u32)(APPLE_SPI_CTRL_RX_RESET |
+				      APPLE_SPI_CTRL_TX_RESET));
+		KUNIT_EXPECT_EQ(test, pctx.if_fifo_at_flush, ~0U);
+		kunit_device_unregister(test, dev);
+	}
+}
+
+static void apple_spi_test_poll_clears_if_fifo(struct kunit *test)
+{
+	struct apple_spi_poll_stub_ctx pctx = {
+		.inject_thresh_first = true,
+	};
+	struct device *dev;
+	struct spi_controller *ctlr;
+	struct spi_device sdev = {};
+	struct apple_spi *spi;
+	void *regs;
+	u8 tx_buf[20] = {};
+	struct spi_transfer xfer = {
+		.tx_buf = tx_buf,
+		.len = sizeof(tx_buf),
+		.bits_per_word = 8,
+		.speed_hz = 1000000,
+	};
+
+	dev = kunit_device_register(test, "apple-spi-pollclear-test");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dev));
+	ctlr = devm_spi_alloc_host(dev, sizeof(*spi));
+	KUNIT_ASSERT_NOT_NULL(test, ctlr);
+	regs = kunit_kzalloc(test, APPLE_SPI_TEST_REGS, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	spi = spi_controller_get_devdata(ctlr);
+	spi->regs = (void __iomem __force *)regs;
+	init_completion(&spi->done);
+	spin_lock_init(&spi->lock);
+
+	test->priv = &pctx;
+	kunit_activate_static_stub(test, apple_spi_start_prep,
+				   apple_spi_test_force_poll_stub);
+	kunit_activate_static_stub(test, apple_spi_poll,
+				   apple_spi_test_poll_stub);
+
+	/* Start with TX FIFO full so prime leaves words for poll+service. */
+	apple_spi_test_fifo_level(spi, 16, 0);
+	KUNIT_EXPECT_EQ(test, apple_spi_transfer_one(ctlr, &sdev, &xfer), 0);
+	KUNIT_EXPECT_EQ(test, pctx.poll_calls, 2U);
+	KUNIT_EXPECT_EQ(test, spi->remaining_tx, 0U);
+	KUNIT_EXPECT_EQ(test, pctx.if_fifo_on_second_poll,
+			(u32)(APPLE_SPI_FIFO_TXTHRESH | APPLE_SPI_FIFO_RXTHRESH));
+}
+
+struct apple_spi_threaded_tx_ctx {
+	struct apple_spi *spi;
+	struct work_struct work;
+	bool second_wake_seen;
+	u32 if_fifo_after_first_service;
+};
+
+static void apple_spi_test_threaded_tx_work(struct work_struct *work)
+{
+	struct apple_spi_threaded_tx_ctx *ctx =
+		container_of(work, struct apple_spi_threaded_tx_ctx, work);
+	struct apple_spi *spi = ctx->spi;
+	unsigned int tries = 2000;
+
+	/* First wake: model W1C setup clear, then assert TXTHRESH to refill. */
+	while (tries--) {
+		if (READ_ONCE(spi->active) &&
+		    (reg_read(spi, APPLE_SPI_IE_FIFO) & APPLE_SPI_FIFO_TXTHRESH))
+			break;
+		usleep_range(50, 100);
+	}
+	apple_spi_test_fifo_level(spi, 8, 0);
+	reg_write(spi, APPLE_SPI_IF_XFER, 0);
+	reg_write(spi, APPLE_SPI_IF_FIFO, APPLE_SPI_FIFO_TXTHRESH);
+	apple_spi_irq(0, spi);
+
+	/* Second wake: observe W1C clear before re-arm, then finish with TXCOMPLETE. */
+	tries = 2000;
+	while (tries--) {
+		if (READ_ONCE(spi->active) &&
+		    (reg_read(spi, APPLE_SPI_IE_XFER) & APPLE_SPI_XFER_TXCOMPLETE)) {
+			ctx->second_wake_seen = true;
+			break;
+		}
+		usleep_range(50, 100);
+	}
+	ctx->if_fifo_after_first_service = reg_read(spi, APPLE_SPI_IF_FIFO);
+	reg_write(spi, APPLE_SPI_IF_XFER, APPLE_SPI_XFER_TXCOMPLETE);
+	apple_spi_irq(0, spi);
+}
+
+static void apple_spi_test_threaded_tx_clears_if_fifo(struct kunit *test)
+{
+	struct apple_spi_irq_probe_ctx pctx = {};
+	struct apple_spi_threaded_tx_ctx *tctx;
+	struct device *dev;
+	struct spi_controller *ctlr;
+	struct spi_device sdev = {};
+	struct apple_spi *spi;
+	void *regs;
+	u8 tx_buf[20] = {};
+	struct spi_transfer xfer = {
+		.tx_buf = tx_buf,
+		.len = sizeof(tx_buf),
+		.bits_per_word = 8,
+		.speed_hz = 1000000,
+	};
+
+	dev = kunit_device_register(test, "apple-spi-threadtx-test");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dev));
+	ctlr = devm_spi_alloc_host(dev, sizeof(*spi));
+	KUNIT_ASSERT_NOT_NULL(test, ctlr);
+	regs = kunit_kzalloc(test, APPLE_SPI_TEST_REGS, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	tctx = kunit_kzalloc(test, sizeof(*tctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tctx);
+
+	spi = spi_controller_get_devdata(ctlr);
+	spi->regs = (void __iomem __force *)regs;
+	init_completion(&spi->done);
+	spin_lock_init(&spi->lock);
+
+	test->priv = &pctx;
+	kunit_activate_static_stub(test, apple_spi_sync_irq,
+				   apple_spi_test_sync_irq_stub);
+
+	apple_spi_test_fifo_level(spi, 16, 0);
+	tctx->spi = spi;
+	INIT_WORK(&tctx->work, apple_spi_test_threaded_tx_work);
+	schedule_work(&tctx->work);
+
+	KUNIT_EXPECT_EQ(test, apple_spi_transfer_one(ctlr, &sdev, &xfer), 0);
+	flush_work(&tctx->work);
+	KUNIT_EXPECT_TRUE(test, tctx->second_wake_seen);
+	KUNIT_EXPECT_EQ(test, spi->remaining_tx, 0U);
+	KUNIT_EXPECT_EQ(test, tctx->if_fifo_after_first_service,
+			(u32)(APPLE_SPI_FIFO_TXTHRESH | APPLE_SPI_FIFO_RXTHRESH));
+}
+
 static struct kunit_case apple_spi_test_cases[] = {
 	KUNIT_CASE(apple_spi_test_irq_refills_tx),
 	KUNIT_CASE(apple_spi_test_irq_wakes_tx_thread),
@@ -1017,6 +1319,10 @@ static struct kunit_case apple_spi_test_cases[] = {
 	KUNIT_CASE(apple_spi_test_prep_transfer_zero_speed_safe),
 	KUNIT_CASE(apple_spi_test_transfer_one_validates_params),
 	KUNIT_CASE(apple_spi_test_timeout_resets_fifos_and_flags),
+	KUNIT_CASE(apple_spi_test_truncated_transfer_returns_eio_and_resets),
+	KUNIT_CASE(apple_spi_test_fifo_error_returns_eio_and_resets),
+	KUNIT_CASE(apple_spi_test_poll_clears_if_fifo),
+	KUNIT_CASE(apple_spi_test_threaded_tx_clears_if_fifo),
 	{}
 };
 
