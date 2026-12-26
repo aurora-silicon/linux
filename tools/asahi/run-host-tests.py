@@ -529,6 +529,7 @@ ASAHI_TESTS = {
     'iomfb-startup-tests.py': [([], PASS)],
     'atc-dp-drive-tests.py': [([], PASS)] + mutations(
         '--mutation', ['eopnotsupp', 'accept-with-rate', 'refuse-drive'], []),
+    'j504-dptx-tests.py': [([], PASS)],
     'dcp-v27-dptx-layout-tests.py': [([], PASS)] + mutations(
         '--mutation', ['ignore-advertisement', 'ignore-pinned', 'ignore-dcpext',
                        'ignore-typec-routes', 'ignore-fixed-phy'], []),
