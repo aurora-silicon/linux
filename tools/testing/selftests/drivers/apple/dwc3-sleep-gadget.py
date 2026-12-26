@@ -76,6 +76,7 @@ typedef uint32_t u32;
 enum dwc3_err_state { DWC3_ERR_NONE, DWC3_ERR_RECOVERY, DWC3_ERR_UNRECOVERABLE };
 #define DWC3_ERR_RECOVERY_MAX 3
 struct dwc3 {
+    struct { struct device dev; } *xhci;
     struct device *dev;
     struct usb_gadget *gadget;
     void *gadget_driver;
@@ -101,6 +102,7 @@ struct dwc3_apple {
     enum dwc3_apple_state state, sleep_role, sleep_state;
     enum dwc3_apple_sleep_phase sleep_phase;
     enum usb_role sleep_tunnel_role;
+    bool sleep_tunnel_pending;
     int lock, sleep_pm_lock;
     int sleep_stop_ret;
     long long sleep_stop_start, sleep_stop_end;
@@ -258,6 +260,13 @@ static void dwc3_apple_tunnel_done(struct dwc3_apple *a) { (void)a; assert(0); }
 static int dwc3_apple_sleep_kept(struct dwc3_apple *a, bool *k)
 { (void)a; *k = true; return 0; }
 static bool s2idle_stop;
+/* Gadget fixture: no router and no xHCI children. */
+#define dev_info(d, ...) ((void)(d))
+static bool mutex_trylock(int *l) { if (*l) return false; *l = 1; return true; }
+static bool apple_t6050_sleep_described(void) { return false; }
+static bool dwc3_apple_t6050_can_keep(struct dwc3_apple *a) { (void)a; return false; }
+static int dwc3_apple_disk_in_use(struct device *d, void *data)
+{ (void)d; (void)data; assert(0); return 0; }
 static bool dwc3_apple_host_has_devices(struct dwc3_apple *a) { (void)a; return false; }
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a) { (void)a; return false; }
 #define APPLE_T6050_USB_SLEEP_RESULT 0
