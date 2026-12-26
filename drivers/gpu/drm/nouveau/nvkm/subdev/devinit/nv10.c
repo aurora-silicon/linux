@@ -37,7 +37,7 @@ nv10_devinit_meminit(struct nvkm_devinit *init)
 	static const int mem_width[] = { 0x10, 0x00, 0x20 };
 	int mem_width_count;
 	uint32_t patt = 0xdeadbeef;
-	struct io_mapping *fb;
+	struct nvkm_fbmem *fb;
 	int i, j, k;
 
 	if (device->card_type >= NV_11 && device->chipset >= 0x17)

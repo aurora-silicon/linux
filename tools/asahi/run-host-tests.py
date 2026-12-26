@@ -1872,6 +1872,8 @@ ASAHI_TESTS = {
     'xe-egpu-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('remapped-align-page-size', 'mem-pool-short-alloc',
                                    'drop-dumb-nonposted-sys', 'dg2-force-probe-always'), out()),
+    'nouveau-fbmem-dmem-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-fbmem-nonposted', 'dmem-pfn-page-shift'), out()),
     'bar-safe-tests.py': [(out('--output'), PASS)],
 }
 
