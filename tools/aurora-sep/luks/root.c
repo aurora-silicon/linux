@@ -878,11 +878,55 @@ static bool update_boot(const struct root_options *options, const char *name,
 
 /* ------------------------------------------- cryptsetup reencrypt (SW mode) */
 
+/* Recover only the authenticated LUKS2 encryption journal. A key supplied
+ * on stdin can be read only once, so keep it for the resume-only operation.
+ */
+static int recover_sw_encrypt(struct crypt_device *cd, const char *device, const char *key_file)
+{
+	struct crypt_params_reencrypt params = {
+		.mode = CRYPT_REENCRYPT_ENCRYPT,
+		.flags = CRYPT_REENCRYPT_RECOVERY,
+	};
+	struct passphrase pass = {};
+	struct disk disk;
+	int fd, ret = -EINVAL;
+
+	if (key_file ? !read_key_file(cd, key_file, &pass) :
+	    !prompt_passphrase("Passphrase: ", PASSPHRASE_MAX, &pass))
+		goto out;
+	/* Check for an active mapping before handing the device to libcryptsetup. */
+	fd = claim_disk(device, O_RDWR, &disk);
+	if (fd < 0)
+		goto out;
+	close(fd);
+#ifdef AURORA_SEP_LUKS_MOCK
+	/* Unprivileged image tests cannot create system-wide reencryption locks. */
+	if (geteuid() != 0)
+		crypt_metadata_locking(cd, 0);
+#endif
+	ret = crypt_reencrypt_init_by_passphrase(cd, NULL, pass.bytes, pass.len,
+						 CRYPT_ANY_SLOT, CRYPT_ANY_SLOT, NULL, NULL,
+						 &params);
+	if (ret < 0)
+		goto out;
+	if (crypt_reencrypt_status(cd, NULL) == CRYPT_REENCRYPT_NONE) {
+		crypt_safe_free(pass.bytes);
+		return 0;
+	}
+	params.flags = CRYPT_REENCRYPT_RESUME_ONLY;
+	ret = crypt_reencrypt_init_by_passphrase(cd, NULL, pass.bytes, pass.len,
+						 CRYPT_ANY_SLOT, CRYPT_ANY_SLOT, NULL, NULL,
+						 &params);
+out:
+	crypt_safe_free(pass.bytes);
+	return ret < 0 ? ret : crypt_reencrypt_run(cd, NULL, NULL);
+}
+
 /* A staged SW conversion belongs to cryptsetup's LUKS2 journal. Never
  * reinitialize a device just because the Aurora journal is absent.
  */
-static int sw_stage_status(const char *device, const char *uuid, const char *fs_uuid,
-			   bool *resume, bool *done)
+static int prepare_sw_stage(const char *device, const char *uuid, const char *fs_uuid,
+			    const char *key_file, bool *resume, bool *done)
 {
 	struct crypt_params_reencrypt params = {};
 	struct crypt_device *cd = NULL;
@@ -904,6 +948,14 @@ static int sw_stage_status(const char *device, const char *uuid, const char *fs_
 	if (strcmp(crypt_get_uuid(cd), uuid))
 		goto out;
 	state = crypt_reencrypt_status(cd, &params);
+	if (state == CRYPT_REENCRYPT_CRASH && params.mode == CRYPT_REENCRYPT_ENCRYPT) {
+		ret = recover_sw_encrypt(cd, device, key_file);
+		if (ret)
+			complain("%s: software encryption recovery failed: %s",
+				 device, strerror(-ret));
+		*done = !ret;
+		goto out;
+	}
 	if (state == CRYPT_REENCRYPT_NONE) {
 		struct sw_volume sw;
 
@@ -911,8 +963,7 @@ static int sw_stage_status(const char *device, const char *uuid, const char *fs_
 		*done = !header_read_sw(cd, &sw);
 		if (*done)
 			ret = 0;
-	} else if ((state == CRYPT_REENCRYPT_CLEAN || state == CRYPT_REENCRYPT_CRASH) &&
-		   params.mode == CRYPT_REENCRYPT_ENCRYPT) {
+	} else if (state == CRYPT_REENCRYPT_CLEAN && params.mode == CRYPT_REENCRYPT_ENCRYPT) {
 		*resume = true;
 		ret = 0;
 	}
@@ -932,14 +983,14 @@ static int run_sw_encrypt(const char *device, const char *key_file,
 	bool resume = false, done = false;
 
 	if (force_uuid) {
-		if (sw_stage_status(device, force_uuid, fs_uuid, &resume, &done)) {
-			complain("%s: does not match staged SW encryption", device);
-			return -EINVAL;
+		rc = prepare_sw_stage(device, force_uuid, fs_uuid, key_file, &resume, &done);
+		if (rc) {
+			if (rc == -EINVAL)
+				complain("%s: does not match staged SW encryption", device);
+			return rc;
 		}
-		if (done) {
-			snprintf(uuid_out, 40, "%s", force_uuid);
-			return 0;
-		}
+		if (done)
+			goto verify;
 	}
 	if (!have_program("cryptsetup")) {
 		complain("cryptsetup not found");
@@ -995,6 +1046,7 @@ static int run_sw_encrypt(const char *device, const char *key_file,
 		complain("%s: cryptsetup reencrypt failed (exit %d)", device, rc);
 		return -EIO;
 	}
+verify:
 	if (crypt_init(&cd, device) || crypt_load(cd, CRYPT_LUKS2, NULL) ||
 	    (force_uuid && strcmp(crypt_get_uuid(cd), force_uuid)) ||
 	    crypt_reencrypt_status(cd, NULL) != CRYPT_REENCRYPT_NONE) {

@@ -166,12 +166,19 @@ During decryption the tool masks Btrfs superblock signatures until every
 ciphertext chunk is committed. It restores backup superblocks before the
 primary and keeps a checkpoint for interrupted sector writes. A failed stage
 stops the root mount. Correct the cause and retry `stage-exec` with the same
-boot filesystem. Never mount or repair a partially converted device.
+boot filesystem. Never mount a partially converted volume or run filesystem
+repair on it.
 
-Staged software encryption resumes the matching LUKS2 encryption journal
-with `cryptsetup reencrypt --resume-only`. For an interrupted offline software
-encryption use that command on the unmounted block device. Regular files
-are test fixtures only. Production keeps cryptsetup's active-device checks.
+Staged software encryption checks the LUKS UUID and encryption mode before
+resuming. If a write was interrupted, it recovers the in-flight chunk first.
+A failed recovery leaves the stage pending for another attempt.
+
+For interrupted offline software encryption, keep the block device unmounted
+and run `cryptsetup reencrypt --resume-only DEVICE`. If cryptsetup reports that
+reencryption recovery is required, verify the device and UUID, run
+`cryptsetup repair DEVICE`, then repeat `cryptsetup reencrypt --resume-only DEVICE`
+if reencryption remains pending. Never restart encryption with `--encrypt`.
+Regular files are test fixtures only.
 
 On systems with `grubby`, live updates also change installed kernel entries.
 A separate `--root-dir` edits the target's files without running the host
