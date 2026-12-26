@@ -538,6 +538,21 @@ static void apple_pcie_t8112_s2r_noirq_match_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8112->max_rid2sid, fallback->max_rid2sid);
 }
 
+static void apple_pcie_t6020_s2r_noirq_match_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t6020 = NULL;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t6020-pcie"))
+			t6020 = id->data;
+
+	KUNIT_ASSERT_NOT_NULL(test, t6020);
+	KUNIT_EXPECT_TRUE(test, t6020->s2r_noirq);
+	KUNIT_EXPECT_FALSE(test, t6020->host_resumes_dart);
+	KUNIT_EXPECT_EQ(test, t6020->port_perst, PORT_T602X_PERST);
+}
+
 static void apple_pcie_t8103_pciec_s2idle_hold_test(struct kunit *test)
 {
 	const struct of_device_id *id;
@@ -985,6 +1000,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_pciec_posted_bars_test),
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
+	KUNIT_CASE(apple_pcie_t6020_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
 	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
 	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),

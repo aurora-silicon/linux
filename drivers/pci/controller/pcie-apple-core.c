@@ -144,6 +144,8 @@ static const struct hw_info t602x_hw = {
 	.port_msimap		= PORT_T602X_MSIMAP,
 	/* 16 on t602x, guess for autodetect on future HW */
 	.max_rid2sid		= 512,
+	/* The sleep driver has the root complex powered again before the noirq resume */
+	.s2r_noirq		= true,
 };
 
 static const struct hw_info t6030_hw = {
