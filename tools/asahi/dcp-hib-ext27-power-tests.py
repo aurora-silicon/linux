@@ -26,7 +26,7 @@ DCP = ROOT / 'drivers/gpu/drm/apple/dcp.c'
 
 
 def function(src, name):
-    m = re.search(r'^static [^\n;]*\b' + re.escape(name) + r'\([^;{]*\)\n\{', src, re.M)
+    m = re.search(r'^(?:static )?[a-z][^\n;]*\b' + re.escape(name) + r'\([^;{]*\)\n\{', src, re.M)
     if not m:
         raise SystemExit(f'{name} not found')
     i, depth = src.index('{', m.start()), 0
@@ -161,7 +161,7 @@ def main():
         reopen = reopen.replace(reset, '')
     suspend = '\n'.join(function(src, name) for name in (
         'dcp_ext_idle_failed_dark_locked', 'dcp_v27_ext_idle_dark_locked',
-        '__dcp_ext_idle_suspend', 'dcp_ext_idle_suspend'))
+        'dcp_ext_idle_suspend_v27', 'dcp_ext_idle_suspend'))
     if args.mutation == 'always-on':
         body = body.replace('\tif (ret)\n\t\treturn ret;\n\tif (', '\tif (ret)\n\t\treturn ret;\n\tif (1 || (', 1).replace('DCP_PS_ACTIVE)))\n\t\treturn 0;', 'DCP_PS_ACTIVE))))\n\t\treturn 0;', 1)
     # The power-word field names the function uses, as dcp.c defines them.
