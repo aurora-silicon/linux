@@ -19,6 +19,7 @@ PRELUDE = r'''
 #include <stddef.h>
 #define AVD_MAX_FRAMES 16
 #define AVD_FRAME_FREE 0
+#define AVD_FRAME_PREPARING 1
 #define AVD_FRAME_SUBMITTED 2
 #define AVD_FRAME_DONE 3
 #define AVD_RECOVER_GAP_MS 20
@@ -53,7 +54,8 @@ struct queue {
  void (*resubmit)(struct avd_dev *);
 };
 struct avd_dev {
- void *dev,*domain,*empty_domain,*rstc,*compat_active;
+ void *dev,*domain,*empty_domain,*rstc,*compat_active,*compat_ctx;
+ bool compat_pp_kicked;
  const struct avd_backend_ops *backend;
  const struct avd_variant *variant;
  struct {
