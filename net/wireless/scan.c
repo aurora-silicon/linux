@@ -1104,15 +1104,22 @@ int cfg80211_scan(struct cfg80211_registered_device *rdev)
 
 	rdev_req->req.scan_6ghz = false;
 	rdev_req->req.first_part = true;
+
+	/*
+	 * Record the request before the driver starts it: a scan can end before
+	 * rdev_scan() returns, and cfg80211_scan_done() checks that it knows
+	 * the request.
+	 */
+	rdev->int_scan_req = request;
 	err = rdev_scan(rdev, request);
 	if (err) {
+		rdev->int_scan_req = NULL;
 		kfree(request);
-		return err;
 	}
 
-	rdev->int_scan_req = request;
-	return 0;
+	return err;
 }
+EXPORT_SYMBOL_IF_CFG80211_KUNIT(cfg80211_scan);
 
 /*
  * Release the scan request, but free it only if the driver is also done,
