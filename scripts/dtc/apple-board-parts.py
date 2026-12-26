@@ -63,7 +63,6 @@ KNOWN = {
     ("cpu-cooling", "t8132"): "the power processor's driver limits the CPU",
     ("keyboard-light", "j700"): "this Mac has none",
     ("video-decoder", "j833ct"): "switched off until the board has been started",
-    ("deep-sleep", "j416c"): "switched off, light sleep only",
     ("deep-sleep", "j514c"): "switched off, light sleep only",
     ("deep-sleep", "j514m"): "switched off, light sleep only",
     ("deep-sleep", "j516m"): "switched off, light sleep only",
