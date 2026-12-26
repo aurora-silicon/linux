@@ -251,7 +251,7 @@ impl ControlState {
 
     /// Whether any request is waiting for its reply.
     pub(crate) fn requests_in_flight(&self) -> bool {
-        self.slots.iter().any(|s| s.used)
+        self.slots.iter().any(|s| s.used) || self.entropy.busy
     }
 
     /// Forget the wake messages seen, before asking for them.
@@ -358,6 +358,7 @@ impl ControlState {
             // lost, or the answer to this request would be taken for one of
             // theirs and no request would be answered again.
             self.entropy.owed = 0;
+            self.entropy.retry_at = None;
         }
         self.entropy.busy = true;
         self.entropy.value = None;
@@ -373,6 +374,7 @@ impl ControlState {
     pub(crate) fn entropy_end(&mut self, how: EntropyEnd, now_ms: u64) {
         let entropy = &mut self.entropy;
         entropy.busy = false;
+        entropy.value = None;
         let failed = match how {
             EntropyEnd::Answered => {
                 entropy.retry_at = None;
@@ -428,6 +430,7 @@ impl ControlState {
     }
 }
 
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[kernel::macros::kunit_tests(apple_sep_control)]
 mod tests {
     use super::*;
@@ -815,5 +818,93 @@ mod tests {
             |ms| slept.set(slept.get() + ms)
         ));
         assert_eq!(slept.get(), 3000);
+    }
+
+    #[test]
+    fn requests_in_flight_counts_entropy() {
+        let mut state = ControlState::new();
+        assert!(!state.requests_in_flight());
+        assert!(state.entropy_begin(0).is_ok());
+        assert!(state.requests_in_flight());
+        state.entropy_end(EntropyEnd::TimedOut, 0);
+        assert!(!state.requests_in_flight());
+
+        // Still reported in flight if a control slot is used alongside entropy.
+        let (idx, _tag) = state.alloc().unwrap();
+        assert!(state.entropy_begin(ENTROPY_RETRY_MIN_MS).is_ok());
+        assert!(state.requests_in_flight());
+        state.release(idx);
+        assert!(state.requests_in_flight());
+        state.entropy_end(EntropyEnd::Abandoned, ENTROPY_RETRY_MIN_MS);
+        assert!(!state.requests_in_flight());
+    }
+
+    #[test]
+    fn expired_retry_clears_retry_at_before_abandon_and_not_sent() {
+        // After a timeout, a retry that ends as Abandoned must not leave a
+        // stale retry_at that falsely marks a late reply as recovered or wipes
+        // owed counts on the next request.
+        let mut state = ControlState::new();
+        assert!(state.entropy_begin(0).is_ok());
+        state.entropy_end(EntropyEnd::TimedOut, 0);
+        let at = ENTROPY_RETRY_MIN_MS;
+        assert!(state.entropy_begin(at).is_ok());
+        state.entropy_end(EntropyEnd::Abandoned, at);
+
+        // Late reply to the abandoned retry must not report recovered=true.
+        assert!(matches!(
+            state.deliver(entropy(11)),
+            Delivery::EntropyLate { recovered: false }
+        ));
+
+        // Repeat and start a follow-up before the late reply arrives: owed must
+        // stay at 2 (not wiped to 0 by stale retry_at), so the late reply is
+        // dropped and the second reply answers the follow-up.
+        assert!(state.entropy_begin(at + 1).is_ok());
+        state.entropy_end(EntropyEnd::TimedOut, at + 1);
+        let at2 = at + 1 + ENTROPY_RETRY_MIN_MS * 2;
+        assert_eq!(state.entropy_begin(at2 - 1), Err(EAGAIN));
+        assert!(state.entropy_begin(at2).is_ok());
+        state.entropy_end(EntropyEnd::Abandoned, at2);
+        assert!(state.entropy_begin(at2 + 1).is_ok());
+        assert!(matches!(
+            state.deliver(entropy(21)),
+            Delivery::EntropyLate { recovered: false }
+        ));
+        assert_eq!(state.entropy_take(), None);
+        assert!(matches!(state.deliver(entropy(22)), Delivery::Entropy));
+        assert_eq!(state.entropy_take(), Some(22));
+        state.entropy_end(EntropyEnd::Answered, at2 + 1);
+
+        // Same for a retry that ends NotSent { full: false }.
+        assert!(state.entropy_begin(at2 + 2).is_ok());
+        state.entropy_end(EntropyEnd::TimedOut, at2 + 2);
+        let at3 = at2 + 2 + ENTROPY_RETRY_MIN_MS;
+        assert!(state.entropy_begin(at3).is_ok());
+        state.entropy_end(EntropyEnd::NotSent { full: false }, at3);
+        assert!(matches!(state.deliver(entropy(31)), Delivery::Unmatched));
+        assert_eq!(draw(&mut state, at3 + 1, 32), Some(32));
+    }
+
+    #[test]
+    fn entropy_end_clears_stale_value_on_unanswered_end() {
+        let mut state = ControlState::new();
+        for how in [
+            EntropyEnd::NotSent { full: false },
+            EntropyEnd::NotSent { full: true },
+            EntropyEnd::Abandoned,
+            EntropyEnd::TimedOut,
+        ] {
+            let now = ENTROPY_RETRY_MAX_MS * 10;
+            assert!(state.entropy_begin(now).is_ok());
+            assert!(matches!(
+                state.deliver(entropy(0xdead_beef)),
+                Delivery::Entropy
+            ));
+            state.entropy_end(how, now);
+            assert_eq!(state.entropy_take(), None);
+            // Reset hold if full/TimedOut armed one.
+            state = ControlState::new();
+        }
     }
 }
