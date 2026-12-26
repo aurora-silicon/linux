@@ -770,6 +770,8 @@ impl AuroraFile {
         if reg.ledger.capacity != 0 {
             args.memory_limit = reg.ledger.capacity;
             args.client_memory_limit = reg.ledger.client_capacity();
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_IDLE_VM_RECLAIM);
         }
         /* Every queue takes the hint; only SKSM queues use it (sharing WorkNodes). */
         args.feat_compat |=
