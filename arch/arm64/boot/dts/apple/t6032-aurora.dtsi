@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Aurora companion device tree overlay for the Apple T6032 "M3 Ultra" SoC
+ *
+ * Included immediately after upstream t6032.dtsi by T6032 board files to add
+ * downstream-only nodes, property overrides, die overlays, and SoC sub-includes.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+#include "t6031-base-aurora.dtsi"
+
+/ {
+	clk_dispext0_die1: clock-dispext0_die1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext0_die1";
+	};
+
+	clk_dispext1_die1: clock-dispext1_die1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext1_die1";
+	};
+
+	clk_dispext2_die1: clock-dispext2_die1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext2_die1";
+	};
+
+	clk_dispext3_die1: clock-dispext3_die1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext3_die1";
+	};
+};
+
+&die1 {
+	ranges = <0x02 0x00000000 0x22 0x00000000 0x4 0x00000000>,
+		 <0x05 0x80000000 0x25 0x80000000 0x0 0x80000000>,
+		 <0x07 0x00000000 0x27 0x00000000 0xf 0x80000000>,
+		 <0x16 0x80000000 0x36 0x80000000 0x5 0x80000000>;
+};
+
+#define DIE
+#define DIE_NO 0
+#define SOC_NODE die0
+
+#include "t6031-die0-aurora.dtsi"
+#include "t6031-dieX-aurora.dtsi"
+#include "t6031-pmgr-aurora.dtsi"
+#include "t6032-atcphy.dtsi"
+#include "t6031-gpio-pins-aurora.dtsi"
+
+#undef DIE
+#undef DIE_NO
+#undef SOC_NODE
+
+/*
+ * Upstream t6032.dtsi deletes ps_pmp_die1, but t6032-coprocessors.dtsi
+ * references it for the disabled die 1 PMP nodes. Restore it before applying
+ * die 1 PMGR overlays.
+ */
+&pmgr1_die1 {
+	ps_pmp_die1: power-controller@550 {
+		compatible = "apple,t6031-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x550 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "pmp_die1";
+	};
+};
+
+#define DIE _die1
+#define DIE_NO 1
+#define SOC_NODE die1
+
+#include "t6031-dieX-aurora.dtsi"
+#include "t6031-nvme.dtsi"
+#include "t6031-pmgr-aurora.dtsi"
+#include "t6032-atcphy.dtsi"
+
+#undef DIE
+#undef DIE_NO
+#undef SOC_NODE
+
+/* Disable ANS PMP reporting */
+&ans_mbox_die1 {
+	power-domains = <&ps_ans_die1>;
+};
+
+&sart_die1 {
+	power-domains = <&ps_ans_die1>;
+};
+
+&nvme_die1 {
+	power-domains = <&ps_ans_die1>,
+			<&ps_apcie_sys_st_die1>,
+			<&ps_apcie_sys_st1_die1>;
+};
+
+&ps_gfx {
+	power-domains = <&ps_afr>, <&ps_afr_die1>;
+};
+
+#include "t6032-gpu.dtsi"
+#include "t6032-atc3.dtsi"
+#include "t6032-peripherals.dtsi"
+#include "t6032-coprocessors.dtsi"
+#include "t6032-usb4.dtsi"
+#include "t6032-dpxbar.dtsi"
