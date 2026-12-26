@@ -8,8 +8,12 @@ parameter-buffer blocks, scene scratch, discard page, compute storage) before
 another VM maps it, keep the allocator and parameter-manager state the
 firmware refers to (USC directory and free list, page list, metrics), clear
 nothing for a same-VM resubmission and nothing before full retirement.
+Retirement is judged on the 32-bit completion stamp, which wraps to 0 at
+generation 2^24: a retired job hands off on both sides of the wrap, and the
+previous generation's stamp still reads busy.
 
---mutations also runs the unfixed source and each clear removed; every one
+--mutations also runs the unfixed source, each clear removed, a stamp that
+stops at the old 24-bit cap and a wrapped zero stamp read as busy; every one
 must be killed.
 """
 from pathlib import Path
@@ -22,6 +26,7 @@ LINUX = Path(__file__).resolve().parents[2]
 RESOURCES = 'drivers/gpu/drm/asahi/m5/resources/'
 FILES = {'usc': 'graphics_usc.rs', 'pb': 'parameter_buffer.rs',
          'memory': 'graphics_memory.rs', 'job': 'graphics_job.rs'}
+COMPLETION = 'drivers/gpu/drm/asahi/m5/completion.rs'
 BASE = 'c5e25e0925351'
 
 
@@ -36,7 +41,8 @@ def item(source, signature):
 
 
 def current():
-    return {key: (LINUX / RESOURCES / name).read_text() for key, name in FILES.items()}
+    src = {key: (LINUX / RESOURCES / name).read_text() for key, name in FILES.items()}
+    return {**src, 'completion': (LINUX / COMPLETION).read_text()}
 
 
 def original():
@@ -135,7 +141,7 @@ impl M5GraphicsMemory {
 }
 // graphics_job.rs
 struct M5GraphicsJob { program: M5GraphicsMemory, parameter_buffer: M5ParameterBuffer,
-    compute_storage: MappedObject, vm_aliases: KVec<mmu::KernelMapping>, generation: u32,
+    compute_storage: MappedObject, vm_aliases: KVec<mmu::KernelMapping>, generation: @@GEN@@,
     status: [u32; 2], stamps: [u32; 5] }
 impl M5GraphicsJob {
     fn scheduler_status(&mut self) -> Result<[u32; 2]> { Ok(self.status) }
@@ -146,6 +152,7 @@ impl M5GraphicsJob {
 const DATA: [&str; 25] = ["usc0", "usc1", "usc2", "usc3", "usc4", "usc5", "usc6", "usc7", "usc8",
     "usc9", "usc10", "usc11", "usc12", "usc13", "usc14", "usc15", "usc16", "usc17", "usc18",
     "pb0", "pb1", "pb2", "scene", "discard", "compute"];
+@@STAMP@@
 const KEPT: [&str; 4] = ["directory", "freelist", "page_list", "metrics"];
 fn objects(job: &mut M5GraphicsJob) -> Vec<&mut MappedObject> {
     let usc = &mut job.program.usc;
@@ -166,7 +173,9 @@ fn snapshot(job: &mut M5GraphicsJob) -> Vec<(&'static str, Vec<u8>)> {
 fn handoff(job: &mut M5GraphicsJob, vm: u64, value: u8) {
     MAPS.with(|m| m.borrow_mut().clear());
     fill(job, value);
-    job.rebind_vm(&AsahiDrmDevice, &mmu::Vm(vm)).unwrap();
+    let generation = job.generation;
+    job.rebind_vm(&AsahiDrmDevice, &mmu::Vm(vm)).unwrap_or_else(|e|
+        panic!("retired generation {:#x} refused the handoff to vm {}: {}", generation, vm, e));
     let maps = MAPS.with(|m| m.borrow().clone());
     for name in DATA.iter() {
         let entry = maps.iter().find(|(n, v, _)| n == name && *v == vm)
@@ -217,13 +226,40 @@ fn main() {
         assert_eq!(job.rebind_vm(&AsahiDrmDevice, &mmu::Vm(4)).err(), Some(EBUSY));
         assert!(before == snapshot(&mut job), "busy job storage must be untouched");
     }
+    // The 32-bit stamp word holds (generation as u32) << 8: it reads 0 at
+    // generation 2^24 and 0x100 after it. Until the firmware writes the new
+    // stamp the previous generation's stamp is still there: busy.
+    for (vm, generation, stamp, value) in [(5, 0x00ff_ffffu64, 0xffff_ff00u32, 0x11),
+        (6, 0x0100_0000, 0, 0x22), (7, 0x0100_0001, 0x100, 0x33)] {
+        let previous = stamp.wrapping_sub(0x100);
+        job.generation = generation as _; job.status = [2, 0];
+        job.stamps = [2, previous, 0, previous, 0];
+        fill(&mut job, value);
+        let before = snapshot(&mut job);
+        assert_eq!(job.rebind_vm(&AsahiDrmDevice, &mmu::Vm(vm)).err(), Some(EBUSY),
+            "generation {:#x} retired on the previous stamp {:#x}", generation, previous);
+        assert!(before == snapshot(&mut job), "busy job storage must be untouched");
+        job.stamps = [2, stamp, 0, stamp, 0];
+        handoff(&mut job, vm, value);
+    }
     println!("PASS 3 client handoffs clear 25 data objects before the next VM maps them; allocator state kept; same-VM and 4 unretired cases untouched");
+    println!("PASS 3 handoffs across the 24-bit stamp wrap, each busy on the previous stamp");
 }
 '''
 
 
+def stamp_helper(src):
+    # The job source may call completion.rs helpers; copy them from the tree.
+    if 'graphics_stamp_value' not in src['job']:
+        return ''
+    return item(src['completion'], 'pub(crate) const fn graphics_stamp_value(').replace('pub(crate) ', '')
+
+
 def fixture(src):
-    return (PRELUDE.replace('@@USC@@', item(src['usc'], 'pub(super) fn alias_into('))
+    generation = 'u64' if 'generation: u64,' in src['job'] else 'u32'
+    return (PRELUDE.replace('@@GEN@@', generation)
+            .replace('@@STAMP@@', stamp_helper(src))
+            .replace('@@USC@@', item(src['usc'], 'pub(super) fn alias_into('))
             .replace('@@PB@@', item(src['pb'], 'pub(super) fn alias_into('))
             .replace('@@MEMORY@@', item(src['memory'], 'pub(super) fn rebind('))
             .replace('@@OWNS@@', item(src['job'], 'pub(super) fn owns_vm('))
@@ -239,19 +275,33 @@ def run(tmp, name, code):
     return subprocess.run([str(binary)], capture_output=True, text=True)
 
 
-def drop(src, key, text):
+def swap(src, key, text, replacement):
     assert text in src[key], (key, text)
-    return {**src, key: src[key].replace(text, '')}
+    return {**src, key: src[key].replace(text, replacement)}
+
+
+def drop(src, key, text):
+    return swap(src, key, text, '')
 
 
 def main():
     src = current()
+    stale = 'still holds the previous VM data'
+    stamp = 'let expected_stamp = graphics_stamp_value(self.generation);'
     mutations = [
-        ('unfixed-' + BASE, original),
-        ('no-usc-block-clear', lambda: drop(src, 'usc', 'block.with_bytes_mut(|out| { out.fill(0); Ok(()) })?;')),
-        ('no-parameter-buffer-clear', lambda: drop(src, 'pb', 'object.with_bytes_mut(|out| { out.fill(0); Ok(()) })?;')),
+        ('unfixed-' + BASE, original, stale),
+        ('no-usc-block-clear', lambda: drop(src, 'usc',
+            'block.with_bytes_mut(|out| { out.fill(0); Ok(()) })?;'), stale),
+        ('no-parameter-buffer-clear', lambda: drop(src, 'pb',
+            'object.with_bytes_mut(|out| { out.fill(0); Ok(()) })?;'), stale),
         ('no-compute-storage-clear', lambda: drop(src, 'job',
-            'self.compute_storage.with_bytes_mut(|out| { out.fill(0); Ok(()) })?;')),
+            'self.compute_storage.with_bytes_mut(|out| { out.fill(0); Ok(()) })?;'), stale),
+        ('stamp-capped-at-24-bits', lambda: swap(src, 'completion', '(generation as u32).wrapping_shl(8)',
+            '((if generation > 0x00ff_ffff { 0x00ff_ffff } else { generation }) as u32) << 8'),
+            'generation 0x1000000 retired on the previous stamp'),
+        ('wrapped-zero-stamp-busy', lambda: swap(src, 'job', stamp,
+            stamp + ' if expected_stamp == 0 { return Err(EBUSY); }'),
+            'retired generation 0x1000000 refused the handoff'),
     ]
     with tempfile.TemporaryDirectory(prefix='m5-client-handoff-') as tmp:
         result = run(tmp, 'fixed', fixture(src))
@@ -260,10 +310,9 @@ def main():
         if '--mutations' not in sys.argv[1:]:
             return
         killed = 0
-        for name, make in mutations:
+        for name, make, expect in mutations:
             result = run(tmp, name.replace('-', '_'), fixture(make()))
-            assert result.returncode != 0 and 'still holds the previous VM data' in result.stderr, \
-                (name, result.stdout, result.stderr)
+            assert result.returncode != 0 and expect in result.stderr, (name, result.stdout, result.stderr)
             killed += 1
             print('PASS mutant killed:', name)
         print(f'PASS {killed}/{len(mutations)} mutants killed')

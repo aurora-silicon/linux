@@ -7,7 +7,7 @@ use super::{graphics_memory::M5GraphicsMemory, graphics_usc, MappedObject};
 use super::parameter_buffer::{M5ParameterBuffer, BLOCK_BYTES, PAGE_LIST_BYTES, PAGE_COUNT};
 use super::target_memory::M5TargetMemory;
 use crate::{driver::AsahiDrmDevice, m5::render_desc, m5::render, mmu};
-use crate::m5::completion::MAX_GRAPHICS_GENERATION;
+use crate::m5::completion::{graphics_stamp_value, MAX_GRAPHICS_GENERATION};
 use core::sync::atomic::{fence, Ordering};
 use kernel::prelude::*;
 
@@ -63,7 +63,7 @@ pub(super) struct M5GraphicsJob {
     signals: MappedObject,
     descriptor_template: KVec<u8>,
     scene_template: KVec<u8>,
-    generation: u32,
+    generation: u64,
     target_shape: [u32; 5],
     /// The VM `target_memory` lives in; a handoff leaves it behind.
     target_vm: u64,
@@ -223,19 +223,21 @@ impl M5GraphicsJob {
         // This bounded first submission owns hardware stamp1 in each
         // queue and event-machine timestamp0x100. Do not import native
         // allocator history (the captured queues had stamps2/3).
+        let stamp = graphics_stamp_value(1);
         put32(ta, 0x79c, QUEUE_IDS[1] as u32);
-        put64(ta, 0x7a0, 0x100);
+        put32(ta, 0x7a0, stamp);
+        put32(ta, 0x7a4, 0);
         put64(ta, 0x7a8, 1);
         ta[0x7b0] = 1;
         ta[0x7b1] = 1;
         put64(ta, 0x8a6, SIGNALS_HIGH + STAMPS_A as u64 + QUEUE_IDS[0] as u64 * 4);
         put64(ta, 0x8ae, SIGNALS_HIGH + STAMPS_B as u64 + QUEUE_IDS[0] as u64 * 4);
-        put32(ta, 0x8b6, 0x100);
+        put32(ta, 0x8b6, stamp);
         put32(ta, 0x8ba, QUEUE_IDS[0] as u32);
         put64(ta, 0x8c6, (1u64 << 40) | 1);
         put64(fragment, 0x2140, SIGNALS_HIGH + STAMPS_A as u64 + QUEUE_IDS[1] as u64 * 4);
         put64(fragment, 0x2148, SIGNALS_HIGH + STAMPS_B as u64 + QUEUE_IDS[1] as u64 * 4);
-        put32(fragment, 0x2150, 0x100);
+        put32(fragment, 0x2150, stamp);
         put32(fragment, 0x2154, QUEUE_IDS[1] as u32);
         put32(fragment, 0x215c, 0);
         put64(fragment, 0x2160, (1u64 << 40) | 1);
@@ -279,8 +281,9 @@ impl M5GraphicsJob {
         if self.owns_vm(vm) { return Ok(()); }
         if self.scheduler_status()? != [2, 0] { return Err(EBUSY); }
         let progress = self.progress()?;
-        if progress[0] != 2 || progress[1] != self.generation * 0x100
-            || progress[3] != self.generation * 0x100 { return Err(EBUSY); }
+        let expected_stamp = graphics_stamp_value(self.generation);
+        if progress[0] != 2 || progress[1] != expected_stamp
+            || progress[3] != expected_stamp { return Err(EBUSY); }
         // Release an earlier handoff's views before reserving the same
         // addresses in the incoming VM.
         self.vm_aliases = KVec::new();
@@ -338,14 +341,15 @@ impl M5GraphicsJob {
             self.graph.read_u32(HIGH + SCHEDULER as u64 + 0x94)?])
     }
 
-    fn rebuild_retired_frame(&mut self, generation: u32) -> Result {
+    fn rebuild_retired_frame(&mut self, generation: u64) -> Result {
         if generation != self.generation + 1 || generation > MAX_GRAPHICS_GENERATION
             || self.scheduler_status()? != [2, 0] {
             return Err(EBUSY);
         }
         let progress = self.progress()?;
-        if progress[0] != 2 || progress[1] != self.generation * 0x100
-            || progress[3] != self.generation * 0x100 { return Err(EBUSY); }
+        let previous_stamp = graphics_stamp_value(self.generation);
+        if progress[0] != 2 || progress[1] != previous_stamp
+            || progress[3] != previous_stamp { return Err(EBUSY); }
         self.graph.with_bytes_mut(|out| {
             out[..SCHEDULER].copy_from_slice(&self.descriptor_template);
             out[SCHEDULER..SCHEDULER + 0xc8].fill(0);
@@ -353,13 +357,14 @@ impl M5GraphicsJob {
             put32(out, SCHEDULER + 0x10, 0x50);
             out[SCENES + 0x80..SCENES + 0x100].copy_from_slice(&self.scene_template);
             out[TIMESTAMPS..TIMESTAMPS + 16].fill(0);
-            let stamp = generation * 0x100;
-            put64(out, TA + 0x7a0, stamp as u64);
-            put64(out, TA + 0x7a8, generation as u64);
+            let stamp = graphics_stamp_value(generation);
+            put32(out, TA + 0x7a0, stamp);
+            put32(out, TA + 0x7a4, 0);
+            put64(out, TA + 0x7a8, generation);
             put32(out, TA + 0x8b6, stamp);
-            put64(out, TA + 0x8c6, (1u64 << 40) | generation as u64);
+            put64(out, TA + 0x8c6, (1u64 << 40) | generation);
             put32(out, FRAGMENT + 0x2150, stamp);
-            put64(out, FRAGMENT + 0x2160, (1u64 << 40) | generation as u64);
+            put64(out, FRAGMENT + 0x2160, (1u64 << 40) | generation);
             Ok(())
         })?;
         // Leave previous stamps intact: they must be superseded by firmware,
@@ -376,7 +381,7 @@ impl M5GraphicsJob {
     pub(super) fn prepare_application_frame(
         &mut self, dev: &AsahiDrmDevice, vm: &mmu::Vm, mut p: render_desc::G17pRenderParameters,
         controls: render::M5RenderControls, clusters: u32,
-        usc_required: [u64; 2], generation: u32,
+        usc_required: [u64; 2], generation: u64,
     ) -> Result {
         if vm.id() != self.program.vm().id() || clusters != 1
             || !(1..=MAX_APPLICATION_DIMENSION).contains(&p.width)
@@ -387,9 +392,10 @@ impl M5GraphicsJob {
         // Validate retirement before allocating or releasing any target pages.
         // The caller additionally checks both queues, stamps and event bits.
         let progress = self.progress()?;
+        let previous_stamp = graphics_stamp_value(self.generation);
         if self.scheduler_status()? != [2, 0] || progress[0] != 2
-            || progress[1] != self.generation * 0x100
-            || progress[3] != self.generation * 0x100 { return Err(EBUSY); }
+            || progress[1] != previous_stamp
+            || progress[3] != previous_stamp { return Err(EBUSY); }
         let shape = [p.width, p.height, u32::from(p.layers),
             u32::from(p.utile_width), u32::from(p.utile_height)];
         let vm_id = self.program.vm().id();
