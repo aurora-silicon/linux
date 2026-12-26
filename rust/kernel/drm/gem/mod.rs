@@ -130,8 +130,19 @@ pub trait DriverObject: Sync + Send + Sized + 'static {
         build_error!(crate::error::VTABLE_DEFAULT_ERROR)
     }
 
+    /// Whether to expose DRM dumb-buffer ioctls (`DRM_IOCTL_MODE_CREATE_DUMB`,
+    /// `DRM_IOCTL_MODE_MAP_DUMB`, and `DRM_IOCTL_MODE_DESTROY_DUMB`) for this driver's GEM
+    /// objects.
+    ///
+    /// Render-only drivers without KMS should leave this `false`: dumb buffers bypass
+    /// driver-specific allocation ioctls and allocate through [`Self::core_object_args`].
+    /// Enabling this also requires implementing [`Self::core_object_args`] so the DRM core
+    /// allocates a full driver object rather than a bare `drm_gem_shmem_object`.
+    const HAS_DUMB_BUFFERS: bool = false;
+
     /// Arguments for an object that the DRM core allocates on the driver's behalf, such as a
-    /// dma-buf imported from another device or a dumb buffer.
+    /// dma-buf imported from another device or (when [`Self::HAS_DUMB_BUFFERS`] is `true`) a
+    /// dumb buffer.
     ///
     /// The shmem helpers build the driver data of such an object from these arguments. If the
     /// core then fails to initialize the object, it frees it without dropping the driver data.

@@ -580,7 +580,8 @@ impl<T: DriverObject> Object<T> {
     }
 
     /// `gem_create_object` callback, for the objects the DRM core allocates on the driver's
-    /// behalf (dma-buf imports and dumb buffers) before it initializes their shmem part.
+    /// behalf (dma-buf imports, and dumb buffers when [`DriverObject::HAS_DUMB_BUFFERS`] is
+    /// enabled) before it initializes their shmem part.
     ///
     /// Every GEM object of the driver is taken to be an `Object<T>`, these included, so build one
     /// with the driver data from [`DriverObject::core_object_args`].
@@ -830,15 +831,18 @@ impl<T: DriverObject> driver::AllocImpl for Object<T> {
         prime_handle_to_fd: None,
         prime_fd_to_handle: None,
         gem_prime_import: None,
-        // The core creates imported and dumb objects through `gem_create_object`. Without it they
-        // would be bare `drm_gem_shmem_object`s, which every handle lookup still treats as an
-        // `Object<T>`: offer them only to drivers that can allocate the whole object.
+        // The core creates imported objects through `gem_create_object`. Without it they would be
+        // bare `drm_gem_shmem_object`s, which every handle lookup still treats as an `Object<T>`:
+        // offer `gem_prime_import_sg_table` only to drivers that can allocate the whole object.
         gem_prime_import_sg_table: if T::HAS_CORE_OBJECT_ARGS {
             Some(bindings::drm_gem_shmem_prime_import_sg_table)
         } else {
             None
         },
-        dumb_create: if T::HAS_CORE_OBJECT_ARGS {
+        // Dumb buffers are a KMS scanout facility that bypasses driver-specific GEM creation
+        // ioctls and allocates through `gem_create_object`. Expose them only to drivers that opt
+        // in via `HAS_DUMB_BUFFERS` and can allocate the whole object.
+        dumb_create: if T::HAS_CORE_OBJECT_ARGS && T::HAS_DUMB_BUFFERS {
             Some(bindings::drm_gem_shmem_dumb_create)
         } else {
             None
@@ -2086,6 +2090,210 @@ mod tests {
         assert_eq!(obj.sg_table(wrong_dev.as_ref()).err().unwrap(), EINVAL);
 
         assert_eq!(obj.sgt_access.load(Ordering::Acquire), 0);
+
+        Ok(())
+    }
+
+    struct CoreArgsDriver;
+    struct CoreArgsFile;
+    #[pin_data]
+    struct CoreArgsObject {}
+
+    impl drm::file::DriverFile for CoreArgsFile {
+        type Driver = CoreArgsDriver;
+
+        fn open(_dev: &drm::Device<CoreArgsDriver, drm::Registered>) -> Result<Pin<KBox<Self>>> {
+            Err(ENODEV)
+        }
+
+        fn as_raw(&self) -> *mut bindings::drm_file {
+            unreachable!("KUnit object tests do not open DRM files")
+        }
+    }
+
+    #[vtable]
+    impl gem::DriverObject for CoreArgsObject {
+        type Driver = CoreArgsDriver;
+        type Args = ();
+
+        fn new(
+            _dev: &drm::Device<CoreArgsDriver>,
+            _size: usize,
+            _args: Self::Args,
+        ) -> impl PinInit<Self, Error> {
+            try_pin_init!(CoreArgsObject {})
+        }
+
+        fn core_object_args(_dev: &drm::Device<CoreArgsDriver>, _size: usize) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[vtable]
+    impl drm::Driver for CoreArgsDriver {
+        type Data = KunitData;
+        type RegistrationData<'a> = ();
+        type File = CoreArgsFile;
+        type Object = Object<CoreArgsObject>;
+        type ParentDevice<Ctx: device::DeviceContext> = faux::Device<Ctx>;
+
+        const INFO: drm::DriverInfo = INFO;
+        const IOCTLS: &'static [drm::ioctl::DrmIoctlDescriptor] = &[];
+    }
+
+    struct DumbDriver;
+    struct DumbFile;
+    #[pin_data]
+    struct DumbObject {}
+
+    impl drm::file::DriverFile for DumbFile {
+        type Driver = DumbDriver;
+
+        fn open(_dev: &drm::Device<DumbDriver, drm::Registered>) -> Result<Pin<KBox<Self>>> {
+            Err(ENODEV)
+        }
+
+        fn as_raw(&self) -> *mut bindings::drm_file {
+            unreachable!("KUnit object tests do not open DRM files")
+        }
+    }
+
+    #[vtable]
+    impl gem::DriverObject for DumbObject {
+        type Driver = DumbDriver;
+        type Args = ();
+
+        const HAS_DUMB_BUFFERS: bool = true;
+
+        fn new(
+            _dev: &drm::Device<DumbDriver>,
+            _size: usize,
+            _args: Self::Args,
+        ) -> impl PinInit<Self, Error> {
+            try_pin_init!(DumbObject {})
+        }
+
+        fn core_object_args(_dev: &drm::Device<DumbDriver>, _size: usize) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[vtable]
+    impl drm::Driver for DumbDriver {
+        type Data = KunitData;
+        type RegistrationData<'a> = ();
+        type File = DumbFile;
+        type Object = Object<DumbObject>;
+        type ParentDevice<Ctx: device::DeviceContext> = faux::Device<Ctx>;
+
+        const INFO: drm::DriverInfo = INFO;
+        const IOCTLS: &'static [drm::ioctl::DrmIoctlDescriptor] = &[];
+    }
+
+    struct DumbNoCoreArgsDriver;
+    struct DumbNoCoreArgsFile;
+    #[pin_data]
+    struct DumbNoCoreArgsObject {}
+
+    impl drm::file::DriverFile for DumbNoCoreArgsFile {
+        type Driver = DumbNoCoreArgsDriver;
+
+        fn open(
+            _dev: &drm::Device<DumbNoCoreArgsDriver, drm::Registered>,
+        ) -> Result<Pin<KBox<Self>>> {
+            Err(ENODEV)
+        }
+
+        fn as_raw(&self) -> *mut bindings::drm_file {
+            unreachable!("KUnit object tests do not open DRM files")
+        }
+    }
+
+    #[vtable]
+    impl gem::DriverObject for DumbNoCoreArgsObject {
+        type Driver = DumbNoCoreArgsDriver;
+        type Args = ();
+
+        const HAS_DUMB_BUFFERS: bool = true;
+
+        fn new(
+            _dev: &drm::Device<DumbNoCoreArgsDriver>,
+            _size: usize,
+            _args: Self::Args,
+        ) -> impl PinInit<Self, Error> {
+            try_pin_init!(DumbNoCoreArgsObject {})
+        }
+    }
+
+    #[vtable]
+    impl drm::Driver for DumbNoCoreArgsDriver {
+        type Data = KunitData;
+        type RegistrationData<'a> = ();
+        type File = DumbNoCoreArgsFile;
+        type Object = Object<DumbNoCoreArgsObject>;
+        type ParentDevice<Ctx: device::DeviceContext> = faux::Device<Ctx>;
+
+        const INFO: drm::DriverInfo = INFO;
+        const IOCTLS: &'static [drm::ioctl::DrmIoctlDescriptor] = &[];
+    }
+
+    #[test]
+    fn dumb_create_requires_opt_in_and_core_args() -> Result {
+        use driver::AllocImpl as _;
+
+        // Neither `core_object_args` nor `HAS_DUMB_BUFFERS`: no core-allocated paths.
+        assert!(Object::<KunitObject>::ALLOC_OPS.gem_create_object.is_none());
+        assert!(Object::<KunitObject>::ALLOC_OPS
+            .gem_prime_import_sg_table
+            .is_none());
+        assert!(Object::<KunitObject>::ALLOC_OPS.dumb_create.is_none());
+
+        // `core_object_args` only (render-only drivers): PRIME import works, dumb buffers stay off.
+        assert!(Object::<CoreArgsObject>::ALLOC_OPS
+            .gem_create_object
+            .is_some());
+        assert!(Object::<CoreArgsObject>::ALLOC_OPS
+            .gem_prime_import_sg_table
+            .is_some());
+        assert!(Object::<CoreArgsObject>::ALLOC_OPS.dumb_create.is_none());
+
+        let reg = faux::Registration::new(c"CoreArgsKunit", None)?;
+        let drm =
+            UnregisteredDevice::<CoreArgsDriver>::new(reg.as_ref(), try_pin_init!(KunitData {}))?;
+        // SAFETY: `drm` is live and `driver` points to the static `drm_driver` vtable.
+        let core_drv = unsafe { &*(*drm.as_raw()).driver };
+        assert!(core_drv.gem_create_object.is_some());
+        assert!(core_drv.gem_prime_import_sg_table.is_some());
+        assert!(core_drv.dumb_create.is_none());
+        drop(drm);
+        drop(reg);
+
+        // Explicit `HAS_DUMB_BUFFERS` with `core_object_args`: dumb buffers are exposed.
+        assert!(Object::<DumbObject>::ALLOC_OPS.gem_create_object.is_some());
+        assert!(Object::<DumbObject>::ALLOC_OPS
+            .gem_prime_import_sg_table
+            .is_some());
+        assert!(Object::<DumbObject>::ALLOC_OPS.dumb_create.is_some());
+
+        let reg = faux::Registration::new(c"DumbKunit", None)?;
+        let drm =
+            UnregisteredDevice::<DumbDriver>::new(reg.as_ref(), try_pin_init!(KunitData {}))?;
+        // SAFETY: `drm` is live and `driver` points to the static `drm_driver` vtable.
+        let dumb_drv = unsafe { &*(*drm.as_raw()).driver };
+        assert!(dumb_drv.dumb_create.is_some());
+        drop(drm);
+        drop(reg);
+
+        // `HAS_DUMB_BUFFERS` without `core_object_args`: still disabled to avoid bare objects.
+        assert!(Object::<DumbNoCoreArgsObject>::ALLOC_OPS
+            .gem_create_object
+            .is_none());
+        assert!(Object::<DumbNoCoreArgsObject>::ALLOC_OPS
+            .gem_prime_import_sg_table
+            .is_none());
+        assert!(Object::<DumbNoCoreArgsObject>::ALLOC_OPS
+            .dumb_create
+            .is_none());
 
         Ok(())
     }
