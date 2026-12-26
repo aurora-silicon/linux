@@ -440,6 +440,8 @@ static void pmp_floor_prime(struct pmp_floor *f)
 {
 	pmp_floor_fw_enable(f, f->admitted && f->enabled && !f->faulted &&
 			    !f->suspended && !f->stopped);
+	/* Nothing sampled the answer to a release made before the pause: too late to judge it. */
+	f->confirm_drop = false;
 	f->gpu_pct = 0;
 	f->primed = false;
 	f->gov.streak = 0;

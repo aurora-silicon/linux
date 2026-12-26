@@ -1391,6 +1391,127 @@ def sleep_checks():
                 print(f'pmp-floor: sleep mutant {name} killed')
 
 
+PAUSE_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#define BIT_ULL(x) (1ULL << (x))
+#define u64 unsigned long long
+#define NSEC_PER_MSEC 1000000ULL
+#define NSEC_PER_USEC 1000ULL
+#define PMP_FLOOR_CONFIRM_MS 1000
+#define PMP_FLOOR_SAMPLE_MS 30
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define lockdep_assert_held(l) assert(*(l))
+#define div_u64(a, b) ((a) / (b))
+#define dev_dbg(d, ...) ((void)(d))
+#define dev_warn(d, ...) (warns++, (void)(d))
+#define __ratelimit(r) (!(r))
+#include "gov.h"
+struct pmp_floor {
+	void *dev;
+	int lock, rs;
+	struct pmp_floor_gov gov;
+	struct pmp_floor_gov_cfg cfg;
+	bool confirm, confirm_raise, confirm_drop, held_valid, primed;
+	bool admitted, enabled, stopped, suspended, faulted;
+	const char *why;
+	unsigned int gpu_pct, cpu_pct, cpu_sum, reason, raise_reason;
+	u64 on, word, writes, target, confirm_since, held_resp, resp[4], last_confirm_us;
+	u64 raises, drops, raise_ok, raise_unconfirmed, drop_ok, drop_unconfirmed;
+	u64 superseded, held_ns, raised_at, samples, gpu_prev, last_ns;
+};
+static int warns;
+static u64 clock_ns;
+static unsigned int cpu_load;
+static bool held;
+static u64 ktime_get_ns(void) { return clock_ns; }
+static void pmp_floor_sample_cpus(struct pmp_floor *f, u64 period, unsigned int *cpct, unsigned int *csum)
+{ (void)f; (void)period; *cpct = *csum = cpu_load; }
+static u64 pmp_floor_gpu_busy_ns(struct pmp_floor *f, u64 now, u64 *edges, unsigned int *fw_pct, u64 *fw_busy)
+{ (void)f; (void)now; (void)edges; (void)fw_busy; return *fw_pct = 0; }
+static void pmp_floor_fw_enable(struct pmp_floor *f, bool on) { (void)f; (void)on; }
+static void pmp_floor_write(struct pmp_floor *f, u64 w) { f->word = w; f->writes++; }
+/* <0x21 2 0x25 4>, and DVFS-STATE while the floor or another client asks for it. */
+#define ON 0x2004000200000000ULL
+static void pmp_floor_read_state(struct pmp_floor *f)
+{ f->resp[0] = f->word == ON || held ? 0x210024 : 0x210000; }
+"""
+
+PAUSE_MAIN = r"""
+static struct pmp_floor f = {
+	.lock = 1, .confirm = true, .admitted = true, .enabled = true, .on = ON,
+	.cfg = { .cpu_busy_pct = 80, .gpu_busy_pct = 40, .raise_samples = 2, .hold_ms = 500, .min_interval_ms = 100 },
+};
+
+static void run(unsigned int ms, unsigned int cpu)
+{
+	cpu_load = cpu;
+	for (unsigned int t = 0; t < ms && !f.faulted; t += PMP_FLOOR_SAMPLE_MS) {
+		clock_ns += PMP_FLOOR_SAMPLE_MS * NSEC_PER_MSEC;
+		pmp_floor_sample(&f);
+	}
+}
+
+int main(void)
+{
+	/* CPU demand raises the floor, its end drops it, and both show in DVFS-STATE. */
+	run(1000, 100);
+	assert(f.gov.raised && f.raise_ok == 1);
+	run(1000, 0);
+	assert(!f.gov.raised && f.drop_ok == 1);
+
+	/* Disabled or suspended while raised: floor 0 goes out, nothing samples the answer. */
+	run(1000, 100);
+	assert(f.gov.raised && f.raise_ok == 2);
+	pmp_floor_release(&f, clock_ns, "disabled");
+	assert(f.word == PMP_FLOOR_VALID && f.confirm_drop);
+	/* A minute later it samples again, while another client holds the level. */
+	clock_ns += 60000 * NSEC_PER_MSEC;
+	held = true;
+	pmp_floor_prime(&f);
+	run(2000, 0);
+	assert(!f.faulted && !f.drop_unconfirmed && !warns);
+	held = false;
+
+	/* The floor still works, and a release that changes nothing still is a fault. */
+	run(1000, 100);
+	assert(f.gov.raised && f.raise_ok == 3);
+	held = true;
+	run(1400, 0);
+	assert(!f.gov.raised && !f.faulted);
+	run(1000, 0);
+	assert(f.faulted && f.drop_unconfirmed == 1 && warns == 1);
+	printf("pmp-floor: release before a pause passed\n");
+	return 0;
+}
+"""
+
+
+def pause_checks():
+    # Failure mode: a disable or a suspend releases the floor and stops the
+    # samples; when they start again, the release is judged by the level of
+    # that moment, and a level another client holds stops the governor.
+    src = FLOOR_SRC.read_text()
+    fns = ''.join(block(src, f) for f in ('static void pmp_floor_expect(',
+                                          'static void pmp_floor_raise(',
+                                          'static void pmp_floor_release(',
+                                          'static void pmp_floor_fault(',
+                                          'static void pmp_floor_check(',
+                                          'static void pmp_floor_prime(',
+                                          'static void pmp_floor_sample('))
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / 'gov.h').write_text(HDR.read_text())
+        (d / 'p.c').write_text(PAUSE_HARNESS + fns + PAUSE_MAIN)
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                        '-Wno-unused-parameter',
+                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                        str(d / 'p.c'), '-o', str(d / 'p')], check=True)
+        subprocess.run([str(d / 'p')], check=True)
+
+
 def fw_account_checks():
     # Failure modes: duplicate endpoint or invalid/older report clears live GPU
     # demand, power-transition reset fails to clear live demand, invalid/duplicate
@@ -1543,6 +1664,7 @@ def main():
         hotplug_checks()
         start_checks()
         sleep_checks()
+        pause_checks()
         fw_account_checks()
     with tempfile.TemporaryDirectory(dir=a.out) as d:
         d = Path(d)
