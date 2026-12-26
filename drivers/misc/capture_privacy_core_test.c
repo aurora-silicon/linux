@@ -25,6 +25,7 @@ struct cp_fake {
 	u32 theme_pos_x, theme_pos_y;
 	bool has_cam_sprite;
 	int reject_validate;
+	int show_err;
 	u32 geo_w, geo_h, geo_scale;
 	/* Each show() is the image of the next presented frame. */
 	struct { u32 mask; u64 gen; enum capture_privacy_style style; } frame[16];
@@ -67,6 +68,8 @@ static int cp_fake_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
 	f->shows++;
 	if (f->panel_off)
 		return -ENODEV;
+	if (f->show_err)
+		return f->show_err;
 	f->mask = kinds;
 	f->gen = gen;
 	f->style = style;
@@ -1389,6 +1392,216 @@ static void cp_core_unregister_wakes_pending_and_rebind(struct kunit *test)
 	capture_privacy_release(cam);
 }
 
+/*
+ * A concurrent show() (e.g. from release or re-arm) that supersedes a settled
+ * generation before acquire() reacquires ctl puts sm.state back into
+ * CP_SM_PENDING; acquire() must keep waiting within its timeout budget instead
+ * of failing spuriously with -ETIMEDOUT, while still timing out if no present
+ * arrives before the deadline.
+ */
+static void cp_core_acquire_survives_superseded_pending(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *cam;
+	struct cp_panel *panel;
+	u64 gen1;
+
+	cp_lit(test, ctx);
+	cam = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(cam));
+	panel = ctx->fake.p.priv;
+
+	cp_timeout = 2 * HZ;
+	ctx->fake.confirm = false;
+	cp_test_start_acq(ctx, CAPTURE_PRIVACY_MIC);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->fake.show_entered, HZ), 0UL);
+	gen1 = ctx->fake.gen;
+
+	/*
+	 * Hold ctl, confirm gen1 so acquire() wakes from wait_event and blocks
+	 * on panel->ctl, then issue a newer async show() (gen2, CP_SM_PENDING)
+	 * before releasing ctl.
+	 */
+	mutex_lock(&panel->ctl);
+	capture_privacy_presented(&ctx->fake.p, gen1);
+	msleep(20);
+	ctx->fake.async = true;
+	KUNIT_EXPECT_EQ(test, cp_show(panel, NULL), 0);
+	KUNIT_EXPECT_GT(test, ctx->fake.gen, gen1);
+	mutex_unlock(&panel->ctl);
+
+	flush_work(&ctx->acq.work);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->acq.handle));
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(ctx->acq.handle),
+			CAPTURE_PRIVACY_COVER_KERNEL);
+	capture_privacy_release(ctx->acq.handle);
+	flush_delayed_work(&ctx->fake.present);
+
+	/* Bounded deadline: if gen2 never confirms, acquire() still times out. */
+	cp_timeout = msecs_to_jiffies(60);
+	ctx->fake.async = false;
+	ctx->fake.confirm = false;
+	cp_test_start_acq(ctx, CAPTURE_PRIVACY_MIC_RAW);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->fake.show_entered, HZ), 0UL);
+	gen1 = ctx->fake.gen;
+
+	mutex_lock(&panel->ctl);
+	capture_privacy_presented(&ctx->fake.p, gen1);
+	msleep(20);
+	KUNIT_EXPECT_EQ(test, cp_show(panel, NULL), 0);
+	mutex_unlock(&panel->ctl);
+
+	flush_work(&ctx->acq.work);
+	KUNIT_EXPECT_EQ(test, PTR_ERR(ctx->acq.handle), -ETIMEDOUT);
+
+	ctx->fake.confirm = true;
+	capture_privacy_release(cam);
+}
+
+/*
+ * Uncovered-frame revocation must clear panel->rearming and call cp_show() so
+ * the display removes the revoked indicator instead of leaving it stuck on.
+ */
+static void cp_core_uncovered_clears_indicator_and_rearming(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *h;
+	struct cp_panel *panel;
+
+	cp_lit(test, ctx);
+	h = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h));
+	panel = ctx->fake.p.priv;
+
+	/* Start an unconfirmed relight re-arm so panel->rearming is true. */
+	cp_timeout = 2 * HZ;
+	ctx->fake.confirm = false;
+	capture_privacy_output_lost(&ctx->fake.p);
+	capture_privacy_output_ready(&ctx->fake.p);
+	flush_work(&panel->event);
+	KUNIT_EXPECT_TRUE(test, panel->rearming);
+	KUNIT_EXPECT_EQ(test, ctx->fake.mask, CAPTURE_PRIVACY_CAMERA);
+
+	capture_privacy_uncovered(&ctx->fake.p);
+	flush_work(&panel->event);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	KUNIT_EXPECT_TRUE(test, h->revoked);
+	KUNIT_EXPECT_FALSE(test, panel->rearming);
+	KUNIT_EXPECT_EQ(test, ctx->fake.mask, 0U);
+
+	cp_drain(ctx);
+	capture_privacy_release(h);
+}
+
+/*
+ * Effective outline+placement conflicts must be rejected across both theme and
+ * style updates, style/position must run validate_look(), failed restyles must
+ * roll back global state and earlier panels, and NO_INDICATOR panels are never
+ * asked to restyle.
+ */
+static void cp_core_theme_style_validation_and_rollback(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct fwnode_handle *fw2;
+	struct cp_fake *fake2;
+	struct capture_privacy_handle *h1, *h2;
+	struct capture_privacy_theme_cfg cfg = {
+		.version = CAPTURE_PRIVACY_UAPI_VERSION,
+		.style = CAPTURE_PRIVACY_THEME_STYLE_KEEP,
+		.placement = CAPTURE_PRIVACY_PLACE_ABS,
+		.pos_x = 120,
+		.pos_y = 80,
+	};
+	struct capture_privacy_theme_cfg got;
+
+	fake2 = kunit_kzalloc(test, sizeof(*fake2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake2);
+	fw2 = fwnode_create_software_node(NULL, NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(fw2));
+
+	cp_style = CP_STYLE_AUTO;
+	cp_lit(test, ctx);
+
+	/* Global outline + theme KEEP/ABS resolves to outline+ABS: reject. */
+	KUNIT_ASSERT_EQ(test, cp_style_set("outline", NULL), 0);
+	KUNIT_EXPECT_EQ(test, cp_apply_theme_cfg(&cfg), -EINVAL);
+
+	/* Theme KEEP/ABS is valid under dot, then switching style to outline fails. */
+	KUNIT_ASSERT_EQ(test, cp_style_set("dot", NULL), 0);
+	KUNIT_ASSERT_EQ(test, cp_apply_theme_cfg(&cfg), 0);
+	KUNIT_EXPECT_EQ(test, cp_style_set("outline", NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, cp_style, CP_STYLE_DOT);
+
+	/* Explicit theme DOT overrides global outline, so setting style=outline works. */
+	cfg.style = CAPTURE_PRIVACY_THEME_STYLE_DOT;
+	KUNIT_ASSERT_EQ(test, cp_apply_theme_cfg(&cfg), 0);
+	KUNIT_EXPECT_EQ(test, cp_style_set("outline", NULL), 0);
+	KUNIT_ASSERT_EQ(test, cp_reset_theme(), 0);
+	KUNIT_ASSERT_EQ(test, cp_style_set("auto", NULL), 0);
+
+	/* validate_look() rejection blocks both style and position updates. */
+	ctx->fake.reject_validate = -ERANGE;
+	KUNIT_EXPECT_EQ(test, cp_style_set("dot", NULL), -ERANGE);
+	KUNIT_EXPECT_EQ(test, cp_style, CP_STYLE_AUTO);
+	KUNIT_EXPECT_EQ(test, cp_position_set("12,-4", NULL), -ERANGE);
+	KUNIT_EXPECT_EQ(test, cp_dx_pt, 0);
+	KUNIT_EXPECT_EQ(test, cp_dy_pt, 0);
+	ctx->fake.reject_validate = 0;
+
+	/*
+	 * Two active panels: fake2 is inserted at the list head so it restyles
+	 * first and ctx->fake fails second, exercising global + panel rollback.
+	 */
+	fake2->p.panel = fw2;
+	fake2->p.ops = &cp_fake_ops;
+	fake2->p.caps = CAPTURE_PRIVACY_CAP_CONFIRM;
+	fake2->confirm = true;
+	KUNIT_ASSERT_EQ(test, capture_privacy_provider_register(&fake2->p), 0);
+	capture_privacy_output_ready(&fake2->p);
+	flush_work(&((struct cp_panel *)fake2->p.priv)->event);
+
+	h1 = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h1));
+	h2 = capture_privacy_acquire(ctx->dev, fw2, CAPTURE_PRIVACY_CAMERA,
+				     &cp_test_consumer, ctx);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h2));
+
+	ctx->fake.show_err = -EIO;
+
+	KUNIT_EXPECT_EQ(test, cp_style_set("dot", NULL), -EIO);
+	KUNIT_EXPECT_EQ(test, cp_style, CP_STYLE_AUTO);
+	KUNIT_EXPECT_EQ(test, fake2->style, CAPTURE_PRIVACY_STYLE_AUTO);
+
+	KUNIT_EXPECT_EQ(test, cp_position_set("15,-5", NULL), -EIO);
+	KUNIT_EXPECT_EQ(test, cp_dx_pt, 0);
+	KUNIT_EXPECT_EQ(test, cp_dy_pt, 0);
+	KUNIT_EXPECT_EQ(test, fake2->dx_pt, 0);
+	KUNIT_EXPECT_EQ(test, fake2->dy_pt, 0);
+
+	cfg = (struct capture_privacy_theme_cfg){
+		.version = CAPTURE_PRIVACY_UAPI_VERSION,
+		.camera_rgb = 0x38bdf8,
+	};
+	KUNIT_EXPECT_EQ(test, cp_apply_theme_cfg(&cfg), -EIO);
+	cp_fill_theme_cfg(&got);
+	KUNIT_EXPECT_EQ(test, got.camera_rgb, 0U);
+	KUNIT_EXPECT_EQ(test, fake2->theme_seq, 0ULL);
+
+	ctx->fake.show_err = 0;
+	capture_privacy_release(h2);
+	capture_privacy_release(h1);
+	capture_privacy_provider_unregister(&fake2->p);
+	fwnode_remove_software_node(fw2);
+
+	/* NO_INDICATOR provider is never asked to restyle. */
+	capture_privacy_provider_unregister(&ctx->fake.p);
+	ctx->fake.shows = 0;
+	ctx->fake.p.caps = CAPTURE_PRIVACY_CAP_NO_INDICATOR;
+	cp_lit(test, ctx);
+	KUNIT_EXPECT_EQ(test, cp_style_set("dot", NULL), 0);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, 0U);
+}
+
 static struct kunit_case cp_core_cases[] = {
 	KUNIT_CASE(cp_core_no_provider),
 	KUNIT_CASE(cp_core_no_provider_by_design),
@@ -1434,6 +1647,9 @@ static struct kunit_case cp_core_cases[] = {
 	KUNIT_CASE(cp_core_raise_during_pending_admit),
 	KUNIT_CASE(cp_core_raise_dark_during_pending),
 	KUNIT_CASE(cp_core_unregister_wakes_pending_and_rebind),
+	KUNIT_CASE(cp_core_acquire_survives_superseded_pending),
+	KUNIT_CASE(cp_core_uncovered_clears_indicator_and_rearming),
+	KUNIT_CASE(cp_core_theme_style_validation_and_rollback),
 	{}
 };
 
