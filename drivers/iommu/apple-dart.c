@@ -3324,7 +3324,7 @@ static int apple_dart_isp_host_reset(struct apple_dart *dart)
 	return 0;
 }
 
-static int apple_dart_hw_reset(struct apple_dart *dart)
+static int apple_dart_reset(struct apple_dart *dart, bool *finishing)
 {
 	struct apple_dart_stream_map stream_map;
 	int i, ret;
@@ -3393,7 +3393,14 @@ static int apple_dart_hw_reset(struct apple_dart *dart)
 		apple_dart_writel(dart, U32_MAX,
 				   dart->hw->enable_streams + 4 * i);
 
+	if (finishing)
+		*finishing = true;
 	return apple_dart_hw_finish_reset(dart);
+}
+
+static int apple_dart_hw_reset(struct apple_dart *dart)
+{
+	return apple_dart_reset(dart, NULL);
 }
 
 static int __apple_dart_dcp_domain_flush(struct apple_dart_domain *domain);
@@ -10613,7 +10620,8 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	bool live_mtp_active = dart->retained_mtp_narrowed ||
 			       dart->retained_mtp_translated;
 	unsigned int sid, idx;
-	int ret;
+	bool finishing = false;
+	int ret, restore_err = 0;
 
 	apple_dart_sleep_passthrough_report(dart);
 
@@ -10841,27 +10849,32 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	if (ret)
 		dev_warn(dev, "pre-reset GL2 TLB flush failed: %d\n", ret);
 
-	ret = apple_dart_hw_reset(dart);
-	if (ret && apple_gl2_dma_dart_active() && !dart->gl2_unmediated) {
-		dev_err(dev, "reset on resume failed (%d); skipping unchecked TTBR/TCR replay\n",
-			ret);
+	ret = apple_dart_reset(dart, &finishing);
+	/* A refused disable, TTBR clear or remap is not a late flush failure. */
+	if (ret && !finishing && apple_gl2_dma_dart_active() && !dart->gl2_unmediated) {
 		dart->reset_incomplete = ret;
 		return ret;
 	}
 
 	/*
-	 * Restore the translations even if the reset failed. It can only fail
-	 * in its last steps, after clearing them, and the saved registers still
-	 * point to the page tables in use. Leaving them cleared would fault
-	 * every DMA of the consumers until the next reset.
+	 * A late reset failure leaves translations disabled. Restore the saved
+	 * tables before retrying, but never enable a stream with a missing root.
 	 */
 	if (dart->state_saved) {
 		for (sid = 0; sid < dart->num_streams; sid++) {
-			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
-				apple_dart_writel(dart, dart->save_ttbr[sid][idx],
-						  DART_TTBR(dart, sid, idx));
-			apple_dart_writel(dart, dart->save_tcr[sid],
-					  DART_TCR(dart, sid));
+			int err = 0;
+
+			for (idx = 0; idx < dart->hw->ttbr_count; idx++) {
+				err = apple_dart_hw_write_ttbr_retry(dart,
+						dart->save_ttbr[sid][idx],
+						DART_TTBR(dart, sid, idx));
+				if (err)
+					break;
+			}
+			if (!err)
+				err = apple_dart_writel_checked(dart, dart->save_tcr[sid],
+								DART_TCR(dart, sid));
+			restore_err = restore_err ?: err;
 		}
 	}
 
@@ -10887,6 +10900,7 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 
 	if (!ret && apple_gl2_dma_dart_active() && !dart->gl2_unmediated)
 		WRITE_ONCE(dart->gl2_tlbi_pending, false);
+	ret = ret ?: restore_err;
 	/* Should they fail again, the next resume repeats them. */
 	dart->reset_incomplete = ret;
 	return ret;
