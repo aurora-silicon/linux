@@ -932,7 +932,11 @@ static void ave_session_close(struct ave_ctx *ctx, bool drain)
 
 static int ave_free_session(struct ave_dev *ave)
 {
-	unsigned int limit = ave->layout->max_sessions ?: ave->variant->max_sessions ?: 2;
+	unsigned int limit = ave->layout->max_sessions ?: ave->variant->max_sessions;
+
+	/* T6040 and T6041 share the variant. Scope the extra slot to the Pro build. */
+	if (!limit)
+		limit = ave->text_crc == AVE_FW_TEXT_CRC_T6040_26B123 ? 3 : 2;
 
 	for (unsigned int i = 0; i < limit && i < AVE_MAX_SESSIONS; i++)
 		if (!READ_ONCE(ave->sessions[i]))

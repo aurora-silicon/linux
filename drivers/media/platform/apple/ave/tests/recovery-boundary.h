@@ -79,6 +79,7 @@ struct ave_ctx {
 };
 
 struct ave_dev {
+	u32 text_crc;
 	struct device *dev;
 	struct iommu_domain *domain;
 	struct apple_ave_dma_faults *dma_faults;
