@@ -1980,16 +1980,19 @@ static void apple_nhi_pci_tunnel_disapprove_end(struct tb_nhi *nhi, struct tb_sw
 }
 
 /*
- * T6040: the host router's USB3 tunnel carries the port's USB controller, whose
- * PIPE is on the Type-C PHY's dummy while the PHY is in CIO. The PHY moves it
- * to the router for as long as the tunnel is up.
+ * T6040 and T8132: the host router's USB3 tunnel carries the port's USB
+ * controller, whose PIPE is on the Type-C PHY's dummy while the PHY is in CIO.
+ * The PHY moves it to the router for as long as the tunnel is up.
  */
 static int apple_nhi_usb3_tunnel_changed(struct tb_nhi *nhi, bool active)
 {
 	struct apple_cio *acio = nhi_to_anhi(nhi)->acio;
 	int ret;
 
-	ret = apple_t6040_cio_usb3_tunnel(acio->t6040_phy, active);
+	if (acio->t6040_phy)
+		ret = apple_t6040_cio_usb3_tunnel(acio->t6040_phy, active);
+	else
+		ret = apple_atcphy_cio_usb3_tunnel(acio->atc_phy, active);
 	if (ret == -ENODEV)
 		return 0;
 	if (ret)
@@ -5466,6 +5469,16 @@ static int apple_cio_probe(struct platform_device *pdev)
 		acio->t6040_phy = devm_phy_optional_get(dev, NULL);
 		if (IS_ERR(acio->t6040_phy))
 			return dev_err_probe(dev, PTR_ERR(acio->t6040_phy),
+					     "Unable to get the Type-C PHY\n");
+	} else {
+		/*
+		 * A T8132 router names its port's Type-C PHY "cio"; the PHY
+		 * tells whether it is one that takes the USB3 tunnel
+		 * (linux/phy/apple-atc.h). Without the entry, no tunnelled USB3.
+		 */
+		acio->atc_phy = devm_of_phy_optional_get(dev, acio->np, "cio");
+		if (IS_ERR(acio->atc_phy))
+			return dev_err_probe(dev, PTR_ERR(acio->atc_phy),
 					     "Unable to get the Type-C PHY\n");
 	}
 

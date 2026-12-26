@@ -172,7 +172,7 @@ struct apple_atcphy {
  bool fixed_usb2,fixed_ss,cio_only,host_active,dwc3_running,mode_dirty,pipe_dirty,pipe_pending,usb_off_pending,ss_tunables,usb3_tunables,dp_tunables,cio_tunables,t8132_dp_alt;
  bool usb2_device;
  bool usb3_port_off,park_owed,dp_only,pd_was_off,pd_state_forgotten,t8132_common_owned,t8132_failed;
- bool t8103_dummy_pending,t8103_usb3_retry,t8103_usb3_workaround;
+ bool t8103_dummy_pending,t8103_usb3_retry,t8103_usb3_workaround,cio_usb3_tunnel;
  enum atcphy_mode mode,typec_mode;
  enum atcphy_pipehandler_state pipe_state;
  /* A CIO sleep is T8132's, covered by tools/asahi/atc-cio-sleep-tests.py. */

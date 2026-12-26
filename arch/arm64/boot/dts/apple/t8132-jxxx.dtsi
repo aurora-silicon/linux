@@ -424,7 +424,7 @@
 };
 
 &dwc3_0 {
-	maximum-speed = "super-speed";
+	maximum-speed = "super-speed-plus";
 	phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
 	status = "okay";
@@ -477,7 +477,7 @@
 };
 
 &dwc3_1 {
-	maximum-speed = "super-speed";
+	maximum-speed = "super-speed-plus";
 	phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
 	status = "okay";
