@@ -38,8 +38,10 @@
 #include "shim.h"
 
 /* The state word of a PMGR power domain, as pmgr-pwrstate has it. */
+#define SEP_PS_AUTO_ENABLE	BIT(28)
 #define SEP_PS_DEV_DISABLE	BIT(10)
 #define SEP_PS_ACTUAL		GENMASK(7, 4)
+#define SEP_PS_TARGET		GENMASK(3, 0)
 
 /*
  * After its sleep request, the enclave has gone down: DEV_DISABLE where its firmware sets
@@ -200,8 +202,8 @@ int sep_pm_wait_gated(void *ptr, unsigned int timeout_ms)
 int sep_pm_clear_dev_disable(void *ptr)
 {
 	struct regmap *regmap;
-	u32 offset, val;
-	int ret;
+	u32 offset, val, target;
+	int ret, poll_ret;
 
 	ret = sep_pm_domain(ptr, &regmap, &offset);
 	if (ret)
@@ -211,7 +213,23 @@ int sep_pm_clear_dev_disable(void *ptr)
 	if (ret || !(val & SEP_PS_DEV_DISABLE))
 		return ret;
 
-	return regmap_write(regmap, offset, val & ~SEP_PS_DEV_DISABLE);
+	target = FIELD_GET(SEP_PS_TARGET, val);
+	ret = regmap_write(regmap, offset, val & ~SEP_PS_DEV_DISABLE);
+	if (ret || !target || (val & SEP_PS_AUTO_ENABLE))
+		return ret;
+
+	poll_ret = read_poll_timeout(regmap_read, ret,
+				     ret || FIELD_GET(SEP_PS_ACTUAL, val) == target,
+				     10, 50 * USEC_PER_MSEC, false,
+				     regmap, offset, &val);
+	if (ret)
+		return ret;
+	if (poll_ret)
+		dev_warn(ptr,
+			 "SEP power domain stayed at %#x after clearing DEV_DISABLE\n",
+			 val);
+
+	return 0;
 }
 
 /* The enclave's DART, the first one its node lists, with a reference held. */
