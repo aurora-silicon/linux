@@ -14,7 +14,7 @@ struct efi_ro_var_view {
 	const u8 *data;
 };
 
-#if IS_ENABLED(CONFIG_EFI_RO_VARS_SNAPSHOT_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_KUNIT)
 int efi_ro_vars_parse_snapshot(const void *buf, size_t len,
 			       struct efi_ro_var_view **index_out,
 			       u32 *count_out);

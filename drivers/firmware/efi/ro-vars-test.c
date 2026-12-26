@@ -353,5 +353,6 @@ static struct kunit_suite ro_vars_test_suite = {
 
 kunit_test_suite(ro_vars_test_suite);
 
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
 MODULE_DESCRIPTION("KUnit tests for EFI read-only runtime variable snapshot");
 MODULE_LICENSE("GPL");
