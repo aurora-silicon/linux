@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* One owner for the bound Apple host router's complete power cycle. */
+#include <kunit/static_stub.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
@@ -33,45 +34,103 @@ static bool cio_s2r = true;
 module_param(cio_s2r, bool, 0400);
 MODULE_PARM_DESC(cio_s2r, "Enable J713 attached-dock system sleep (default: on)");
 
+static int apple_cio_sleep_find_vse_cap(struct tb_switch *sw, int vsec_id)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_cio_sleep_find_vse_cap, sw, vsec_id);
+	return tb_switch_find_vse_cap(sw, vsec_id);
+}
+
+static int apple_cio_sleep_sw_read(struct tb_switch *sw, void *buffer,
+				   enum tb_cfg_space space, u32 offset,
+				   u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_cio_sleep_sw_read, sw, buffer, space,
+				   offset, length);
+	return tb_sw_read(sw, buffer, space, offset, length);
+}
+
+static int apple_cio_sleep_sw_write(struct tb_switch *sw, void *buffer,
+				    enum tb_cfg_space space, u32 offset,
+				    u32 length)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_cio_sleep_sw_write, sw, buffer, space,
+				   offset, length);
+	return tb_sw_write(sw, buffer, space, offset, length);
+}
+
+static int apple_cio_sleep_poll_m3(struct apple_nhi *anhi, u32 *state)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_cio_sleep_poll_m3, anhi, state);
+	return readl_poll_timeout(anhi->acio->rc_base + APPLE_CIO_M3_STAT,
+				  *state, *state == 0x02000000,
+				  10000, 1000000);
+}
+
 int apple_nhi_cio_router_sleep(struct tb_nhi *nhi)
 {
 	struct apple_nhi *anhi = nhi_to_anhi(nhi);
-	struct tb_switch *sw = anhi->tb->root_switch;
-	u32 command = 1, state, val;
-	int cap, ret;
+	struct tb_switch *sw;
+	u32 command = 1, saved_cs5, state = 0, val = 0;
+	int cap, ret, write_ret;
 
-	cap = tb_switch_find_vse_cap(sw, TB_VSE_CAP_APPLE);
+	if (!anhi->tb || !anhi->tb->root_switch ||
+	    !anhi->acio || !anhi->acio->rc_base)
+		return -ENODEV;
+
+	sw = anhi->tb->root_switch;
+
+	cap = apple_cio_sleep_find_vse_cap(sw, TB_VSE_CAP_APPLE);
 	if (cap < 0)
 		return cap;
 	/*
 	 * The controller only accepts the vendor sleep request once the
 	 * host router itself was told to sleep. Router-level wakes stay off.
 	 */
-	ret = tb_sw_read(sw, &val, TB_CFG_SWITCH, ROUTER_CS_5, 1);
+	ret = apple_cio_sleep_sw_read(sw, &saved_cs5, TB_CFG_SWITCH,
+				      ROUTER_CS_5, 1);
 	if (ret)
 		return ret;
-	val &= ~(ROUTER_CS_5_WOP | ROUTER_CS_5_WOU);
-	val |= ROUTER_CS_5_SLP;
-	ret = tb_sw_write(sw, &val, TB_CFG_SWITCH, ROUTER_CS_5, 1);
+	val = (saved_cs5 & ~(ROUTER_CS_5_WOP | ROUTER_CS_5_WOU)) |
+	      ROUTER_CS_5_SLP;
+	ret = apple_cio_sleep_sw_write(sw, &val, TB_CFG_SWITCH,
+				       ROUTER_CS_5, 1);
 	if (ret)
 		return ret;
 	/* Sleep ready is advisory here; the controller state below decides. */
 	for (unsigned int i = 0; i < 20; i++) {
-		ret = tb_sw_read(sw, &val, TB_CFG_SWITCH, ROUTER_CS_6, 1);
+		ret = apple_cio_sleep_sw_read(sw, &val, TB_CFG_SWITCH,
+					      ROUTER_CS_6, 1);
 		if (ret)
-			return ret;
+			goto restore_cs5;
 		if (val & ROUTER_CS_6_SLPR)
 			break;
 		usleep_range(10000, 11000);
 	}
 	dev_info(anhi->dev, "CIO host router sleep set, ready %s\n",
 		 val & ROUTER_CS_6_SLPR ? "reported" : "not reported");
-	ret = tb_sw_write(sw, &command, TB_CFG_SWITCH, cap + 0xb, 1);
-	if (ret)
-		return ret;
-	ret = readl_poll_timeout(anhi->acio->rc_base + APPLE_CIO_M3_STAT, state,
-				 state == 0x02000000, 10000, 1000000);
-	dev_info(anhi->dev, "CIO controller sleep state %#x: %d\n", state, ret);
+	/*
+	 * Firmware already entering sleep may stop answering USB4 config
+	 * writes before replying to the vendor request; check M3 state
+	 * regardless of write_ret.
+	 */
+	write_ret = apple_cio_sleep_sw_write(sw, &command, TB_CFG_SWITCH,
+					     cap + 0xb, 1);
+	ret = apple_cio_sleep_poll_m3(anhi, &state);
+	dev_info(anhi->dev, "CIO controller sleep state %#x (write %d): %d\n",
+		 state, write_ret, ret);
+	if (!ret)
+		return 0;
+	if (write_ret)
+		ret = write_ret;
+
+restore_cs5:
+	val = saved_cs5 & ~ROUTER_CS_5_SLP;
+	write_ret = apple_cio_sleep_sw_write(sw, &val, TB_CFG_SWITCH,
+					     ROUTER_CS_5, 1);
+	if (write_ret)
+		dev_warn(anhi->dev,
+			 "CIO failed to restore ROUTER_CS_5 (%#x): %d\n",
+			 val, write_ret);
 	return ret;
 }
 
@@ -1393,3 +1452,245 @@ void apple_nhi_cio_complete(struct apple_nhi *anhi)
 	if (anhi->dp_aux_armed)
 		mod_delayed_work(system_dfl_wq, &anhi->dp_aux_work, 0);
 }
+
+#if IS_ENABLED(CONFIG_USB4_APPLE_DPIN_KUNIT_TEST)
+#include <kunit/test.h>
+
+struct apple_cio_router_sleep_test_ctx {
+	int vse_cap;
+	u32 cs5_initial;
+	u32 cs6_val;
+	int cs6_read_ret;
+	int vendor_write_ret;
+	int poll_ret;
+	u32 poll_state;
+	unsigned int cs5_writes;
+	u32 cs5_written[4];
+	unsigned int vendor_writes;
+	unsigned int poll_calls;
+};
+
+static struct apple_cio_router_sleep_test_ctx *apple_cio_sleep_test_cur;
+
+static int stub_find_vse_cap(struct tb_switch *sw, int vsec_id)
+{
+	return apple_cio_sleep_test_cur->vse_cap;
+}
+
+static int stub_sw_read(struct tb_switch *sw, void *buffer,
+			enum tb_cfg_space space, u32 offset, u32 length)
+{
+	struct apple_cio_router_sleep_test_ctx *ctx = apple_cio_sleep_test_cur;
+	u32 *out = buffer;
+
+	if (offset == ROUTER_CS_5) {
+		*out = ctx->cs5_initial;
+		return 0;
+	}
+	if (offset == ROUTER_CS_6) {
+		if (ctx->cs6_read_ret)
+			return ctx->cs6_read_ret;
+		*out = ctx->cs6_val;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+static int stub_sw_write(struct tb_switch *sw, void *buffer,
+			 enum tb_cfg_space space, u32 offset, u32 length)
+{
+	struct apple_cio_router_sleep_test_ctx *ctx = apple_cio_sleep_test_cur;
+	u32 val = *(const u32 *)buffer;
+
+	if (offset == ROUTER_CS_5) {
+		if (ctx->cs5_writes < ARRAY_SIZE(ctx->cs5_written))
+			ctx->cs5_written[ctx->cs5_writes] = val;
+		ctx->cs5_writes++;
+		return 0;
+	}
+	if (offset == (u32)(ctx->vse_cap + 0xb)) {
+		ctx->vendor_writes++;
+		return ctx->vendor_write_ret;
+	}
+	return -EINVAL;
+}
+
+static int stub_poll_m3(struct apple_nhi *anhi, u32 *state)
+{
+	struct apple_cio_router_sleep_test_ctx *ctx = apple_cio_sleep_test_cur;
+
+	ctx->poll_calls++;
+	*state = ctx->poll_state;
+	return ctx->poll_ret;
+}
+
+static void apple_cio_sleep_test_setup(struct kunit *test,
+				       struct apple_nhi **anhi_out,
+				       struct apple_cio_router_sleep_test_ctx *ctx)
+{
+	struct apple_nhi *anhi;
+	struct apple_cio *acio;
+	struct tb *tb;
+	struct tb_switch *sw;
+	struct device *dev;
+
+	anhi = kunit_kzalloc(test, sizeof(*anhi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, anhi);
+	acio = kunit_kzalloc(test, sizeof(*acio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, acio);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tb);
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sw);
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	dev->init_name = "apple-cio-test";
+	acio->rc_base = (void __iomem *)0x1000;
+	tb->root_switch = sw;
+	anhi->dev = dev;
+	anhi->acio = acio;
+	anhi->tb = tb;
+
+	ctx->vse_cap = 0x35;
+	ctx->cs5_initial = ROUTER_CS_5_WOP | ROUTER_CS_5_WOU | BIT(8);
+	ctx->cs6_val = ROUTER_CS_6_SLPR;
+
+	apple_cio_sleep_test_cur = ctx;
+	kunit_activate_static_stub(test, apple_cio_sleep_find_vse_cap,
+				   stub_find_vse_cap);
+	kunit_activate_static_stub(test, apple_cio_sleep_sw_read, stub_sw_read);
+	kunit_activate_static_stub(test, apple_cio_sleep_sw_write,
+				   stub_sw_write);
+	kunit_activate_static_stub(test, apple_cio_sleep_poll_m3, stub_poll_m3);
+
+	*anhi_out = anhi;
+}
+
+static void apple_cio_router_sleep_null_guards_test(struct kunit *test)
+{
+	struct apple_cio_router_sleep_test_ctx ctx = { };
+	struct apple_nhi *anhi;
+	struct tb *tb;
+	struct apple_cio *acio;
+
+	apple_cio_sleep_test_setup(test, &anhi, &ctx);
+	tb = anhi->tb;
+	acio = anhi->acio;
+
+	anhi->tb = NULL;
+	KUNIT_EXPECT_EQ(test, apple_nhi_cio_router_sleep(&anhi->nhi), -ENODEV);
+
+	anhi->tb = tb;
+	tb->root_switch = NULL;
+	KUNIT_EXPECT_EQ(test, apple_nhi_cio_router_sleep(&anhi->nhi), -ENODEV);
+
+	tb->root_switch = kunit_kzalloc(test, sizeof(*tb->root_switch),
+					GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tb->root_switch);
+	anhi->acio = NULL;
+	KUNIT_EXPECT_EQ(test, apple_nhi_cio_router_sleep(&anhi->nhi), -ENODEV);
+
+	anhi->acio = acio;
+	acio->rc_base = NULL;
+	KUNIT_EXPECT_EQ(test, apple_nhi_cio_router_sleep(&anhi->nhi), -ENODEV);
+
+	apple_cio_sleep_test_cur = NULL;
+}
+
+static void apple_cio_router_sleep_cs6_fail_rollback_test(struct kunit *test)
+{
+	struct apple_cio_router_sleep_test_ctx ctx = { };
+	struct apple_nhi *anhi;
+
+	apple_cio_sleep_test_setup(test, &anhi, &ctx);
+	ctx.cs5_initial |= ROUTER_CS_5_SLP;
+	ctx.cs6_read_ret = -EIO;
+
+	KUNIT_EXPECT_EQ(test, apple_nhi_cio_router_sleep(&anhi->nhi), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx.vendor_writes, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.poll_calls, 0U);
+	KUNIT_ASSERT_EQ(test, ctx.cs5_writes, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.cs5_written[0],
+			(u32)(BIT(8) | ROUTER_CS_5_SLP));
+	KUNIT_EXPECT_EQ(test, ctx.cs5_written[1],
+			(u32)(ROUTER_CS_5_WOP | ROUTER_CS_5_WOU | BIT(8)));
+
+	apple_cio_sleep_test_cur = NULL;
+}
+
+static void apple_cio_router_sleep_write_tmo_m3_asleep_test(struct kunit *test)
+{
+	struct apple_cio_router_sleep_test_ctx ctx = { };
+	struct apple_nhi *anhi;
+
+	apple_cio_sleep_test_setup(test, &anhi, &ctx);
+	ctx.vendor_write_ret = -ETIMEDOUT;
+	ctx.poll_ret = 0;
+	ctx.poll_state = APPLE_CIO_M3_STAT_ASLEEP;
+
+	KUNIT_EXPECT_EQ(test, apple_nhi_cio_router_sleep(&anhi->nhi), 0);
+	KUNIT_EXPECT_EQ(test, ctx.vendor_writes, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.poll_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.cs5_writes, 1U);
+
+	apple_cio_sleep_test_cur = NULL;
+}
+
+static void apple_cio_router_sleep_write_err_m3_awake_test(struct kunit *test)
+{
+	struct apple_cio_router_sleep_test_ctx ctx = { };
+	struct apple_nhi *anhi;
+
+	apple_cio_sleep_test_setup(test, &anhi, &ctx);
+	ctx.vendor_write_ret = -EIO;
+	ctx.poll_ret = -ETIMEDOUT;
+	ctx.poll_state = 0x01000000;
+
+	KUNIT_EXPECT_EQ(test, apple_nhi_cio_router_sleep(&anhi->nhi), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx.vendor_writes, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.poll_calls, 1U);
+	KUNIT_ASSERT_EQ(test, ctx.cs5_writes, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.cs5_written[1],
+			(u32)(ROUTER_CS_5_WOP | ROUTER_CS_5_WOU | BIT(8)));
+
+	apple_cio_sleep_test_cur = NULL;
+}
+
+static void apple_cio_router_sleep_poll_tmo_rollback_test(struct kunit *test)
+{
+	struct apple_cio_router_sleep_test_ctx ctx = { };
+	struct apple_nhi *anhi;
+
+	apple_cio_sleep_test_setup(test, &anhi, &ctx);
+	ctx.vendor_write_ret = 0;
+	ctx.poll_ret = -ETIMEDOUT;
+	ctx.poll_state = 0x01000000;
+
+	KUNIT_EXPECT_EQ(test, apple_nhi_cio_router_sleep(&anhi->nhi),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx.vendor_writes, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.poll_calls, 1U);
+	KUNIT_ASSERT_EQ(test, ctx.cs5_writes, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.cs5_written[1],
+			(u32)(ROUTER_CS_5_WOP | ROUTER_CS_5_WOU | BIT(8)));
+
+	apple_cio_sleep_test_cur = NULL;
+}
+
+static struct kunit_case apple_cio_router_sleep_test_cases[] = {
+	KUNIT_CASE(apple_cio_router_sleep_null_guards_test),
+	KUNIT_CASE(apple_cio_router_sleep_cs6_fail_rollback_test),
+	KUNIT_CASE(apple_cio_router_sleep_write_tmo_m3_asleep_test),
+	KUNIT_CASE(apple_cio_router_sleep_write_err_m3_awake_test),
+	KUNIT_CASE(apple_cio_router_sleep_poll_tmo_rollback_test),
+	{}
+};
+
+static struct kunit_suite apple_cio_router_sleep_test_suite = {
+	.name = "apple_cio_router_sleep",
+	.test_cases = apple_cio_router_sleep_test_cases,
+};
+
+kunit_test_suite(apple_cio_router_sleep_test_suite);
+#endif /* IS_ENABLED(CONFIG_USB4_APPLE_DPIN_KUNIT_TEST) */
