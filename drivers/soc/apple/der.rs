@@ -16,6 +16,19 @@ pub(crate) const TAG_OCTET_STRING: u8 = 0x04;
 const MAX_ITEM: usize = 4096;
 const MAX_SET: usize = 0xffff;
 
+fn header_len(len: usize) -> Result<usize> {
+    if len > MAX_SET {
+        return Err(EINVAL);
+    }
+    Ok(if len < 0x80 {
+        2
+    } else if len <= 0xff {
+        3
+    } else {
+        4
+    })
+}
+
 fn put_header(out: &mut KVec<u8>, tag: u8, len: usize) -> Result<()> {
     if len > MAX_SET {
         return Err(EINVAL);
@@ -34,18 +47,56 @@ fn put_header(out: &mut KVec<u8>, tag: u8, len: usize) -> Result<()> {
     Ok(())
 }
 
-fn integer_bytes(v: u32) -> Result<KVec<u8>> {
-    let mut raw = KVec::new();
+/// Encode a non-negative `u32` into DER INTEGER payload bytes on the stack
+/// (at most 5 bytes when bit 31 is set and a leading 0x00 sign byte is needed).
+fn encode_integer(v: u32) -> ([u8; 5], usize) {
     let be = v.to_be_bytes();
     let mut i = 0usize;
     while i < 3 && be[i] == 0 {
         i += 1;
     }
+    let mut raw = [0u8; 5];
+    let mut len = 0usize;
     if be[i] & 0x80 != 0 {
-        raw.push(0, GFP_KERNEL)?;
+        raw[0] = 0;
+        len = 1;
     }
-    raw.extend_from_slice(&be[i..], GFP_KERNEL)?;
-    Ok(raw)
+    for &b in &be[i..] {
+        raw[len] = b;
+        len += 1;
+    }
+    (raw, len)
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+static WIPED_DROPS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Owned byte buffer whose contents are volatile-wiped on drop unless handed
+/// out on a successful return.
+struct WipeVec {
+    buf: KVec<u8>,
+}
+
+impl WipeVec {
+    fn with_capacity(capacity: usize) -> Result<Self> {
+        Ok(Self {
+            buf: KVec::with_capacity(capacity, GFP_KERNEL)?,
+        })
+    }
+
+    fn into_inner(mut self) -> KVec<u8> {
+        core::mem::take(&mut self.buf)
+    }
+}
+
+impl Drop for WipeVec {
+    fn drop(&mut self) {
+        crate::image::wipe(&mut self.buf);
+        #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+        if !self.buf.is_empty() && self.buf.iter().all(|&b| b == 0) {
+            WIPED_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -59,73 +110,118 @@ pub(crate) enum RefKeyValue<'a> {
     Bool(bool),
 }
 
+fn validated_inner_len(key: &[u8], value: RefKeyValue<'_>) -> Result<usize> {
+    if key.is_empty() || key.len() > MAX_ITEM {
+        return Err(EINVAL);
+    }
+    let key_len = header_len(key.len())?
+        .checked_add(key.len())
+        .ok_or(EINVAL)?;
+    let val_len = match value {
+        RefKeyValue::Utf8(s) => {
+            if s.len() > MAX_ITEM {
+                return Err(EINVAL);
+            }
+            header_len(s.len())?.checked_add(s.len()).ok_or(EINVAL)?
+        }
+        RefKeyValue::Integer(v) => {
+            let (_, n) = encode_integer(v);
+            header_len(n)?.checked_add(n).ok_or(EINVAL)?
+        }
+        RefKeyValue::Octets(b) => {
+            if b.len() > MAX_ITEM {
+                return Err(EINVAL);
+            }
+            header_len(b.len())?.checked_add(b.len()).ok_or(EINVAL)?
+        }
+        RefKeyValue::Der(d) => {
+            if !matches!(take_tlv(d), Some((_, _, []))) {
+                return Err(EINVAL);
+            }
+            d.len()
+        }
+        RefKeyValue::Bool(_) => 3,
+    };
+    let inner_len = key_len.checked_add(val_len).ok_or(EINVAL)?;
+    if inner_len > MAX_SET {
+        return Err(EINVAL);
+    }
+    Ok(inner_len)
+}
+
+fn write_member(
+    out: &mut KVec<u8>,
+    key: &[u8],
+    value: RefKeyValue<'_>,
+    inner_len: usize,
+) -> Result<()> {
+    put_header(out, TAG_SEQUENCE, inner_len)?;
+    put_header(out, TAG_UTF8, key.len())?;
+    out.extend_from_slice(key, GFP_KERNEL)?;
+    match value {
+        RefKeyValue::Utf8(s) => {
+            put_header(out, TAG_UTF8, s.len())?;
+            out.extend_from_slice(s, GFP_KERNEL)?;
+        }
+        RefKeyValue::Integer(v) => {
+            let (raw, n) = encode_integer(v);
+            put_header(out, TAG_INTEGER, n)?;
+            out.extend_from_slice(&raw[..n], GFP_KERNEL)?;
+        }
+        RefKeyValue::Octets(b) => {
+            put_header(out, TAG_OCTET_STRING, b.len())?;
+            out.extend_from_slice(b, GFP_KERNEL)?;
+        }
+        RefKeyValue::Der(d) => {
+            out.extend_from_slice(d, GFP_KERNEL)?;
+        }
+        RefKeyValue::Bool(b) => {
+            put_header(out, TAG_BOOLEAN, 1)?;
+            out.push(u8::from(b), GFP_KERNEL)?;
+        }
+    }
+    Ok(())
+}
+
 /// Canonical DER `SET OF SEQUENCE`, members sorted by key — the shape the
 /// enclave parser requires.
+///
+/// Pre-validates and pre-sizes every member before allocating a single exact
+/// output buffer wrapped in [`WipeVec`], so secret payloads (such as 32-byte
+/// `acmh` handles) are never copied into intermediate heap buffers or left in
+/// replaced slab chunks by growth reallocations, and are volatile-wiped on any
+/// error path.
 pub(crate) fn encode_refkey_set(items: &[(&[u8], RefKeyValue<'_>)]) -> Result<KVec<u8>> {
-    let mut members: KVec<(&[u8], KVec<u8>)> = KVec::new();
-    for (key, value) in items {
-        if key.is_empty() || key.len() > MAX_ITEM {
-            return Err(EINVAL);
-        }
-        let mut inner = KVec::new();
-        put_header(&mut inner, TAG_UTF8, key.len())?;
-        inner.extend_from_slice(key, GFP_KERNEL)?;
-        match value {
-            RefKeyValue::Utf8(s) => {
-                if s.len() > MAX_ITEM {
-                    return Err(EINVAL);
-                }
-                put_header(&mut inner, TAG_UTF8, s.len())?;
-                inner.extend_from_slice(s, GFP_KERNEL)?;
-            }
-            RefKeyValue::Integer(v) => {
-                let raw = integer_bytes(*v)?;
-                put_header(&mut inner, TAG_INTEGER, raw.len())?;
-                inner.extend_from_slice(&raw, GFP_KERNEL)?;
-            }
-            RefKeyValue::Octets(b) => {
-                if b.len() > MAX_ITEM {
-                    return Err(EINVAL);
-                }
-                put_header(&mut inner, TAG_OCTET_STRING, b.len())?;
-                inner.extend_from_slice(b, GFP_KERNEL)?;
-            }
-            RefKeyValue::Der(d) => {
-                if !matches!(take_tlv(d), Some((_, _, []))) {
-                    return Err(EINVAL);
-                }
-                if inner.len().saturating_add(d.len()) > MAX_SET {
-                    return Err(EINVAL);
-                }
-                inner.extend_from_slice(d, GFP_KERNEL)?;
-            }
-            RefKeyValue::Bool(b) => {
-                put_header(&mut inner, TAG_BOOLEAN, 1)?;
-                inner.push(u8::from(*b), GFP_KERNEL)?;
-            }
-        }
-        let mut seq = KVec::new();
-        put_header(&mut seq, TAG_SEQUENCE, inner.len())?;
-        seq.extend_from_slice(&inner, GFP_KERNEL)?;
-        members.push((key, seq), GFP_KERNEL)?;
+    let mut order: KVec<(usize, usize)> = KVec::with_capacity(items.len(), GFP_KERNEL)?;
+    for (idx, (key, value)) in items.iter().enumerate() {
+        let inner_len = validated_inner_len(key, *value)?;
+        order.push((idx, inner_len), GFP_KERNEL)?;
     }
-    members.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    if members.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+    order.sort_unstable_by(|a, b| items[a.0].0.cmp(items[b.0].0));
+    if order
+        .windows(2)
+        .any(|pair| items[pair[0].0].0 == items[pair[1].0].0)
+    {
         return Err(EINVAL);
     }
     let mut body_len = 0usize;
-    for (_, seq) in members.iter() {
-        body_len = body_len.checked_add(seq.len()).ok_or(EINVAL)?;
+    for &(_, inner_len) in order.iter() {
+        let seq_len = header_len(inner_len)?
+            .checked_add(inner_len)
+            .ok_or(EINVAL)?;
+        body_len = body_len.checked_add(seq_len).ok_or(EINVAL)?;
         if body_len > MAX_SET {
             return Err(EINVAL);
         }
     }
-    let mut out = KVec::with_capacity(body_len + 4, GFP_KERNEL)?;
-    put_header(&mut out, TAG_SET, body_len)?;
-    for (_, seq) in members.iter() {
-        out.extend_from_slice(seq, GFP_KERNEL)?;
+    let total_len = header_len(body_len)?.checked_add(body_len).ok_or(EINVAL)?;
+    let mut out = WipeVec::with_capacity(total_len)?;
+    put_header(&mut out.buf, TAG_SET, body_len)?;
+    for &(idx, inner_len) in order.iter() {
+        let (key, value) = items[idx];
+        write_member(&mut out.buf, key, value, inner_len)?;
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 fn take_tlv(buf: &[u8]) -> Option<(u8, &[u8], &[u8])> {
@@ -704,6 +800,71 @@ mod tests {
         assert!(integer_u32(&[TAG_INTEGER, 0x02, 0x00, 0x7f]).is_none());
         assert!(integer_i32(&[TAG_INTEGER, 0x02, 0xff, 0x80]).is_none());
         assert!(integer_u32(&[TAG_INTEGER, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn presized_encode_and_wipe_vec_drop_clear_secrets() -> Result {
+        use core::sync::atomic::Ordering;
+
+        let secret_acmh = [0xA5u8; 32];
+        let payload = [0x5Au8; 160];
+
+        // Exact-size encoding: output length equals pre-allocated capacity,
+        // so zero growth reallocations occur while encoding secret octets.
+        let before_ok = WIPED_DROPS.load(Ordering::Relaxed);
+        let blob = encode_refkey_set(&[
+            (b"op", RefKeyValue::Utf8(b"oc")),
+            (b"acmh", RefKeyValue::Octets(&secret_acmh)),
+            (b"kcls", RefKeyValue::Integer(6)),
+            (b"data", RefKeyValue::Octets(&payload)),
+            (b"flag", RefKeyValue::Bool(true)),
+        ])?;
+        assert_eq!(blob.len(), blob.capacity());
+        assert_eq!(
+            refkey_find(&blob, b"acmh").and_then(octet_string_body),
+            Some(secret_acmh.as_slice())
+        );
+        // `into_inner()` transferred the single buffer without leaving any
+        // intermediate secret copies behind.
+        assert_eq!(WIPED_DROPS.load(Ordering::Relaxed), before_ok);
+
+        // Duplicate keys and MAX_SET overflow fail during pre-validation before
+        // allocating/copying any secret payload into the output buffer.
+        assert_eq!(
+            encode_refkey_set(&[
+                (b"acmh", RefKeyValue::Octets(&secret_acmh)),
+                (b"acmh", RefKeyValue::Octets(&secret_acmh)),
+            ]),
+            Err(EINVAL)
+        );
+        let big = [0x33u8; MAX_ITEM];
+        let mut many: KVec<(&[u8], RefKeyValue<'_>)> = KVec::new();
+        let keys: [&[u8]; 17] = [
+            b"k00", b"k01", b"k02", b"k03", b"k04", b"k05", b"k06", b"k07", b"k08", b"k09", b"k10",
+            b"k11", b"k12", b"k13", b"k14", b"k15", b"k16",
+        ];
+        for k in keys {
+            many.push((k, RefKeyValue::Octets(&big)), GFP_KERNEL)?;
+        }
+        assert_eq!(encode_refkey_set(&many), Err(EINVAL));
+
+        // Dropping a populated WipeVec on an error path volatile-wipes every
+        // byte before releasing the allocation.
+        let before_err = WIPED_DROPS.load(Ordering::Relaxed);
+        let err_res: Result<()> = (|| {
+            let mut partial = WipeVec::with_capacity(64)?;
+            let inner_len = validated_inner_len(b"acmh", RefKeyValue::Octets(&secret_acmh))?;
+            write_member(
+                &mut partial.buf,
+                b"acmh",
+                RefKeyValue::Octets(&secret_acmh),
+                inner_len,
+            )?;
+            Err(EINVAL)
+        })();
+        assert_eq!(err_res, Err(EINVAL));
+        assert_eq!(WIPED_DROPS.load(Ordering::Relaxed), before_err + 1);
         Ok(())
     }
 }
