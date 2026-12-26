@@ -641,9 +641,10 @@ static void fixed_hub_nonusb3_commit_discharges_retry(void) {
 }
 static void actual_dt_fallback_generation_scope(void) {
  for(unsigned i=0;i<sizeof(scope_generations)/sizeof(scope_generations[0]);i++) {
+ bool retry = scope_generations[i] == ATCPHY_GENERATION_T8103;
  reset_machine(scope_generations[i],scope_machines[i]);ack_on=0;
  assert(atcphy_pipehandler_lock_live(&p)==-ETIMEDOUT);
- assert(polls==(i==0?10:1) && sleeps==(i==0?9:0));
+ assert(polls==(retry?10:1) && sleeps==(retry?9:0));
  }
 }
 static void admission_requires_machine_and_generation(void) {
@@ -664,7 +665,7 @@ static void fallback_machines_keep_previous_behavior(void) {
   reset_machine(ATCPHY_GENERATION_T8103,machines[i]);
   assert(!p.t8103_usb3_workaround);
   ack_on=0;assert(atcphy_pipehandler_lock_live(&p)==-ETIMEDOUT);
-  assert(polls==1&&!sleeps);
+  assert(polls==10&&sleeps==9&&!reports);
   reset_machine(ATCPHY_GENERATION_T8103,machines[i]);
   assert(!atcphy_usb3_set_mode(&phy,host?PHY_MODE_USB_HOST:PHY_MODE_USB_DEVICE,0));
   assert(p.mode==APPLE_ATCPHY_MODE_OFF&&!configure_calls&&!muxes&&!polls);
@@ -683,6 +684,43 @@ static void fallback_machines_keep_previous_behavior(void) {
   assert(!atcphy_mux_switch(&p,APPLE_ATCPHY_MODE_DP));
   assert(configure_calls==1&&!polls&&!muxes&&!p.t8103_usb3_retry&&warnings==1);
  }
+}
+static void t8103_gen_live_usb3_and_dummy_retry_clean_overrides(void) {
+ const u32 ov_mask = PIPEHANDLER_OVERRIDE_RXVALID | PIPEHANDLER_OVERRIDE_RXDETECT;
+
+ /* M1 Max (t6001) host BIST retries lock and clears overrides when exhausted. */
+ reset_machine(ATCPHY_GENERATION_T8103, "apple,t6001");
+ assert(!p.t8103_usb3_workaround);
+ p.mode = APPLE_ATCPHY_MODE_USB3;
+ ack_on = 3;
+ assert(!atcphy_configure_pipehandler(&p, true));
+ assert(polls == 3 && sleeps == 2 && bist_old == 1 && muxes == 1);
+ assert(!(readl(memory + PIPEHANDLER_OVERRIDE) & ov_mask));
+
+ reset_machine(ATCPHY_GENERATION_T8103, "apple,t6001");
+ p.mode = APPLE_ATCPHY_MODE_USB3;
+ ack_on = 0;
+ assert(atcphy_configure_pipehandler(&p, true) == -ETIMEDOUT);
+ assert(polls == 10 && sleeps == 9 && !bist_old && !muxes && !reports);
+ assert(!(readl(memory + PIPEHANDLER_OVERRIDE) & ov_mask));
+
+ /* Live dummy park (pipe_pending=true) retries and clears overrides on failure. */
+ reset_machine(ATCPHY_GENERATION_T8103, "apple,t6001");
+ p.mode = APPLE_ATCPHY_MODE_USB3;
+ p.pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+ p.pipe_pending = true;
+ ack_on = 4;
+ assert(!atcphy_park_pipehandler(&p, false));
+ assert(polls == 4 && sleeps == 3 && dummy_muxes == 1 && !p.pipe_pending);
+
+ reset_machine(ATCPHY_GENERATION_T8103, "apple,t6001");
+ p.mode = APPLE_ATCPHY_MODE_USB3;
+ p.pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+ p.pipe_pending = true;
+ ack_on = 0;
+ assert(atcphy_park_pipehandler(&p, false) == -ETIMEDOUT);
+ assert(polls == 10 && sleeps == 9 && !dummy_muxes && p.mode_dirty && p.pipe_dirty);
+ assert(!(readl(memory + PIPEHANDLER_OVERRIDE) & ov_mask));
 }
 static void early_role_requires_explicit_usb3_request(void) {
  for(unsigned mode=APPLE_ATCPHY_MODE_OFF;mode<=APPLE_ATCPHY_MODE_DP;mode++) {
@@ -850,6 +888,7 @@ int main(void) {
  TEST(lock_timeout_left_to_caller);TEST(fixed_ss_handover_before_reset_release);
  TEST(fixed_hub_start_queues_handoff_retry);
  TEST(usb3_dp_pipe_dirty_recovers_without_dropping_dp);
+ TEST(t8103_gen_live_usb3_and_dummy_retry_clean_overrides);
  printf("%u ATCPHY USB3 host cases passed\n",tests);
 }
 '''
@@ -1178,9 +1217,18 @@ MUTATIONS = {'usb-stop-keeps-dirty-cio': ('atcphy_usb3_power_off',
                         'clear32(atcphy->regs.pipehandler + PIPEHANDLER_LOCK_REQ, 1);\n'
                         '\t\tdev_warn(atcphy->dev, "Pipehandler lock not acked.\\n");'),
  'usb3-lock-timeout-errs': ('atcphy_configure_pipehandler_usb3',
-                            'if (ret)\n\t\t\treturn ret;\n\n\t\t/* BIST dance */',
-                            'if (ret) {\n\t\t\tdev_err(atcphy->dev, "Failed to lock pipehandler\\n");\n'
+                            'if (ret) {\n\t\t\tclear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE,\n\t\t\t\tPIPEHANDLER_OVERRIDE_RXVALID | PIPEHANDLER_OVERRIDE_RXDETECT);\n\t\t\treturn ret;\n\t\t}\n\n\t\t/* BIST dance */',
+                            'if (ret) {\n\t\t\tclear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE,\n\t\t\t\tPIPEHANDLER_OVERRIDE_RXVALID | PIPEHANDLER_OVERRIDE_RXDETECT);\n\t\t\tdev_err(atcphy->dev, "Failed to lock pipehandler\\n");\n'
                             '\t\t\treturn ret;\n\t\t}\n\n\t\t/* BIST dance */'),
+ 'usb3-lock-fail-keeps-overrides': ('atcphy_configure_pipehandler_usb3',
+                                    'clear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE,\n\t\t\t\tPIPEHANDLER_OVERRIDE_RXVALID | PIPEHANDLER_OVERRIDE_RXDETECT);\n\t\t\treturn ret;',
+                                    'return ret;'),
+ 'dummy-live-no-retry': ('atcphy_configure_pipehandler_dummy',
+                         'live_usb3 ? atcphy_pipehandler_lock_live(atcphy) :',
+                         'live_usb3 ? atcphy_pipehandler_lock(atcphy) :'),
+ 'retry-only-t8103-workaround': ('atcphy_pipehandler_lock_live',
+                                 'atcphy->hw->gen == ATCPHY_GENERATION_T8103',
+                                 'atcphy->t8103_usb3_workaround'),
  'usb4-lock-timeout-silent': ('atcphy_configure_pipehandler_usb4',
                               'dev_warn(atcphy->dev, "Failed to lock pipehandler\\n");',
                               '(void)0;'),

@@ -996,6 +996,7 @@ static void atcphy_test_legacy_stopped_reset(struct kunit *test)
 /* Neither a live pending handoff nor USB3 host setup may bypass the ACK. */
 static void atcphy_test_legacy_live_lock(struct kunit *test)
 {
+	const u32 ov_mask = PIPEHANDLER_OVERRIDE_RXVALID | PIPEHANDLER_OVERRIDE_RXDETECT;
 	struct apple_atcphy *atcphy = atcphy_test_alloc_legacy_pipe(test);
 	unsigned int requests = 0;
 
@@ -1003,16 +1004,27 @@ static void atcphy_test_legacy_live_lock(struct kunit *test)
 	atcphy->pipe_pending = true;
 	scoped_guard(mutex, &atcphy->lock)
 		KUNIT_EXPECT_EQ(test, atcphy_park_pipehandler(atcphy, false), -ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, requests, 1U);
+	KUNIT_EXPECT_EQ(test, requests, 10U);
 	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
 	KUNIT_EXPECT_TRUE(test, atcphy->pipe_pending);
 	KUNIT_EXPECT_TRUE(test, atcphy->mode_dirty);
+	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE) & ov_mask, 0U);
 
 	atcphy->mode_dirty = false;
 	scoped_guard(mutex, &atcphy->lock)
 		KUNIT_EXPECT_EQ(test, atcphy_configure_pipehandler(atcphy, true), -ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, requests, 2U);
+	KUNIT_EXPECT_EQ(test, requests, 20U);
 	KUNIT_EXPECT_TRUE(test, atcphy->pipe_pending);
+	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE) & ov_mask, 0U);
+
+	/* A dead/non-live dummy park does not retry 10 times. */
+	requests = 0;
+	atcphy->pipe_pending = false;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_park_pipehandler(atcphy, false), 0);
+	KUNIT_EXPECT_EQ(test, requests, 1U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
 }
 
 /* A SuperSpeed problem does not keep the host behind a fixed hub from starting */
