@@ -7559,8 +7559,8 @@ mod tests {
         let sig = |f: &Fence| shim::fence_is_signaled(f.raw());
         let (now, vm, other_vm) = (1_000u64, 1u32, 2u32);
         let (ring, second) = (stamp_slot!(1), stamp_slot!(2));
-        let pipe = ctx(&ok!(ring.ended_fence(EIO)));
-        let second_pipe = ctx(&ok!(second.ended_fence(EIO)));
+        let pipe = ring.fence_context();
+        let second_pipe = second.fence_context();
         checks!(pipe != second_pipe);
         let mut tr = ok!(fw::ClassicEngineTrack::new());
 
@@ -22786,4 +22786,85 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_stamp_slot_fence_seqno_monotonic_and_ended_isolated() {
+        use kernel::dma_fence::{FenceChain, RawDmaFence};
+        use kernel::drm::syncobj::SyncObj;
+        let slot = stamp_slot!(11, 100);
+
+        /* Prepare A before B, then publish B before A (concurrent submitters on shared slot). */
+        let mut prep_a = ok!(slot.prepare(true));
+        let mut prep_b = ok!(slot.prepare(true));
+        let (fb, sb) = ok!(slot.push_full(&mut prep_b, None, fence::FwTimes::None));
+        let (fa, sa) = ok!(slot.push_full(&mut prep_a, None, fence::FwTimes::None));
+        let (ctx_b, seq_b) = shim::fence_context_seqno(fb.raw());
+        let (ctx_a, seq_a) = shim::fence_context_seqno(fa.raw());
+        eqs!(
+            sb => 101,
+            sa => 102,
+            ctx_b => slot.fence_context(),
+            ctx_a => slot.fence_context(),
+        );
+        checks!(seq_b < seq_a);
+
+        /* Deduplicating [fb, fa] through a timeline chain must keep fa (later stamp), not fb. */
+        let tl = ok!(SyncObj::new_kunit());
+        tl.add_point(ok!(FenceChain::new()), &fb, 1);
+        tl.add_point(ok!(FenceChain::new()), &fa, 2);
+        let point = ok!(ok!(ok!(tl.fence_get()).chain_find_seqno(2)));
+        let mut leaves: [Option<kernel::dma_fence::Fence>; 4] = [None, None, None, None];
+        let n = ok!(shim::fence_leaves(&point, &mut leaves));
+        eqs!(n => 1, ok!(leaves[0].as_ref()).raw() => fa.raw());
+
+        /* ended_fence must use a separate context so it never signals ahead of live stamps. */
+        let ended = ok!(slot.ended_fence(EIO));
+        let (ctx_e, _) = shim::fence_context_seqno(ended.raw());
+        checks!(shim::fence_is_signaled(ended.raw()), ctx_e != slot.fence_context());
+        let (fc, sc) = ok!(slot.push(true));
+        let (ctx_c, seq_c) = shim::fence_context_seqno(fc.raw());
+        eqs!(sc => 103, ctx_c => slot.fence_context(), seq_c => seq_a + 1);
+
+        /* Replay reuses the original fence without consuming a new seqno; rollback + next push
+         * still preserves strictly monotonic seqnos on context 0. */
+        let mut rep = slot.prepare_replay(&fa, true, 1, None);
+        let (frep, srep) = ok!(slot.push_full(&mut rep, None, fence::FwTimes::None));
+        eqs!(srep => 104, frep.raw() => fa.raw());
+        let (fd, sd) = ok!(slot.push(true));
+        let (_, seq_d) = shim::fence_context_seqno(fd.raw());
+        eqs!(sd => 105, seq_d => seq_c + 1);
+        checks!(slot.rollback(sd, ECANCELED));
+        let (fe, se) = ok!(slot.push(true));
+        let (_, seq_e) = shim::fence_context_seqno(fe.raw());
+        eqs!(se => 105);
+        checks!(seq_e > seq_c);
+
+        /* FenceContexts bounds check rejects context == count with EINVAL. */
+        let fctx = ok!(kernel::dma_fence::FenceContexts::new(
+            2, c"aurora-kunit-bounds", kernel::static_lock_class!(),
+        ));
+        checks!(fctx.context_id(0).is_ok(), fctx.context_id(1).is_ok());
+        eqs!(fctx.context_id(2).err() => Some(EINVAL));
+        let mem = ok!(fence::StampMemory::new(GFP_KERNEL));
+        eqs!(fctx.new_fence_in(2, fence::AuroraFenceData::new(true), mem).err() => Some(EINVAL));
+
+        /* Full ring push returning ENOSPC must not consume a seqno or drop prep's memory. */
+        let full = stamp_slot!(12, 0);
+        let mut last_seq = 0u64;
+        for _ in 0..fence::STAMP_RING_SIZE {
+            let (f, _) = ok!(full.push(true));
+            last_seq = shim::fence_context_seqno(f.raw()).1;
+        }
+        let mut extra = ok!(full.prepare(true));
+        eqs!(full.push_full(&mut extra, None, fence::FwTimes::None).err() => Some(ENOSPC));
+        eqs!(full.retire_hardirq(1, 1) => 1);
+        let (f_next, s_next) = ok!(full.push_full(&mut extra, None, fence::FwTimes::None));
+        let (ctx_n, seq_n) = shim::fence_context_seqno(f_next.raw());
+        eqs!(
+            s_next => (fence::STAMP_RING_SIZE as u64) + 1,
+            ctx_n => full.fence_context(),
+            seq_n => last_seq + 1,
+        );
+    }
+
 }
