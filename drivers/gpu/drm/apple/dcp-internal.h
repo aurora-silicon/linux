@@ -688,6 +688,11 @@ struct apple_dcp_hw_data {
 	 */
 	bool linear_scanout_only;
 	/*
+	 * The firmware refuses every swap whose surface is YCbCr: advertise RGB
+	 * formats only, see apple_plane_init().
+	 */
+	bool rgb_scanout_only;
+	/*
 	 * The firmware takes exactly one surface per swap, unscaled and
 	 * covering the whole frame, and refuses the swap otherwise: it cannot
 	 * blend a cursor or overlay on top. Expose surface 0 only, see

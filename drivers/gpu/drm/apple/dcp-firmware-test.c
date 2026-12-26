@@ -2153,6 +2153,9 @@ static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140_external));
 	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140));
 	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t6050_dcpext));
+	/* The external pipe refuses YCbCr surfaces, the panel takes them. */
+	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.rgb_scanout_only);
+	KUNIT_EXPECT_FALSE(test, apple_dcp_hw_t8140.rgb_scanout_only);
 	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(&fx->dcp));
 	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(&fx->dcp), &dcp_s2r_t8140_ext);
 

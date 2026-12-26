@@ -3858,10 +3858,12 @@ static struct v27_overlay_test *v27_overlay_init(struct kunit *test)
 
 	/* As apple_probe_per_dcp() makes them for a pipe that offers XRGB. */
 	t->primary = apple_plane_init(drm, 1, 0, true, true, false, false,
-				      DRM_PLANE_TYPE_PRIMARY, true, true, false, true);
+				      DRM_PLANE_TYPE_PRIMARY, true, true, false, true,
+				      false);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->primary);
 	t->overlay = apple_plane_init(drm, 1, 1, true, true, false, false,
-				      DRM_PLANE_TYPE_OVERLAY, true, true, false, true);
+				      DRM_PLANE_TYPE_OVERLAY, true, true, false, true,
+				      false);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->overlay);
 	crtc = drmm_kzalloc(drm, sizeof(*crtc), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, crtc);
@@ -4043,6 +4045,39 @@ static void v27_notification_callbacks_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(600, 0x2, 0x0));
 }
 
+/* A pipe whose firmware refuses YCbCr surfaces offers none; the RGB formats stay. */
+static void v27_rgb_only_planes_test(struct kunit *test)
+{
+	static const enum drm_plane_type types[] = {
+		DRM_PLANE_TYPE_PRIMARY, DRM_PLANE_TYPE_OVERLAY,
+	};
+	struct v27_overlay_test *t = v27_overlay_init(test);
+	struct drm_plane *full, *rgb;
+	unsigned int i, j, num_rgb;
+
+	for (i = 0; i < ARRAY_SIZE(types); i++) {
+		full = types[i] == DRM_PLANE_TYPE_PRIMARY ? t->primary : t->overlay;
+		KUNIT_EXPECT_TRUE(test, drm_plane_has_format(full, DRM_FORMAT_NV12,
+							     DRM_FORMAT_MOD_LINEAR));
+
+		rgb = apple_plane_init(&t->drm, 1, 0, true, true, false, false, types[i],
+				       false, true, false, true, true);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, rgb);
+
+		num_rgb = 0;
+		for (j = 0; j < full->format_count; j++) {
+			u32 format = full->format_types[j];
+			bool is_rgb = !drm_format_info(format)->is_yuv;
+
+			num_rgb += is_rgb;
+			KUNIT_EXPECT_EQ_MSG(test, drm_plane_has_format(rgb, format,
+								       DRM_FORMAT_MOD_LINEAR),
+					    is_rgb, "%p4cc", &format);
+		}
+		KUNIT_EXPECT_EQ(test, rgb->format_count, num_rgb);
+	}
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -4105,6 +4140,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
 	KUNIT_CASE(v27_cursor_plane_opaque_x_test),
 	KUNIT_CASE(v27_overlay_over_xrgb_test),
+	KUNIT_CASE(v27_rgb_only_planes_test),
 	KUNIT_CASE(v27_dfb_register_reply_test),
 	KUNIT_CASE(v27_notification_callbacks_test),
 	{}

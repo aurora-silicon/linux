@@ -3147,7 +3147,8 @@ static int apple_probe_per_dcp(struct device *dev,
 							plane_type, interchange,
 							supports_premultiplied,
 							dcp_is_ext26(dcp_data),
-							element_geometry);
+							element_geometry,
+							dcp_data->hw.rgb_scanout_only);
 		}
 		if (IS_ERR(planes[zpos]))
 			return PTR_ERR(planes[zpos]);
