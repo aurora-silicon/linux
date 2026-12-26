@@ -1805,6 +1805,19 @@ void apple_admac_chan_lost(struct dma_chan *chan)
 }
 EXPORT_SYMBOL_GPL(apple_admac_chan_lost);
 
+static enum dma_residue_granularity
+admac_residue_granularity(const struct admac_data *ad)
+{
+	/*
+	 * A display ADMAC's 4 KiB FIFO fetches ~4.2 KiB (~532 stereo 24-in-32
+	 * frames) immediately at start and posts period reports a FIFO's worth
+	 * behind the fetch, so advertise segment granularity (matching
+	 * apple-sio -> SNDRV_PCM_INFO_BATCH) rather than burst granularity.
+	 */
+	return ad->display ? DMA_RESIDUE_GRANULARITY_SEGMENT :
+			     DMA_RESIDUE_GRANULARITY_BURST;
+}
+
 /* Allocated channels must stay powered, including paused cyclic transfers. */
 static const struct dev_pm_ops admac_pm_ops = {
 	.resume_early = pm_sleep_ptr(admac_resume_early),
@@ -1939,7 +1952,7 @@ static int admac_probe(struct platform_device *pdev)
 	dma->device_resume = admac_resume;
 
 	dma->directions = BIT(DMA_MEM_TO_DEV) | BIT(DMA_DEV_TO_MEM);
-	dma->residue_granularity = DMA_RESIDUE_GRANULARITY_BURST;
+	dma->residue_granularity = admac_residue_granularity(ad);
 	dma->src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_1_BYTE) |
 			BIT(DMA_SLAVE_BUSWIDTH_2_BYTES) |
 			BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);

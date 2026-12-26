@@ -195,10 +195,22 @@ static void admac_pos_display_short_buffer(struct kunit *test)
 			2 * ADMAC_TEST_PERIOD + 128);
 }
 
+static void admac_display_residue_granularity(struct kunit *test)
+{
+	struct admac_data ad = {};
+
+	KUNIT_EXPECT_EQ(test, admac_residue_granularity(&ad),
+			DMA_RESIDUE_GRANULARITY_BURST);
+	ad.display = true;
+	KUNIT_EXPECT_EQ(test, admac_residue_granularity(&ad),
+			DMA_RESIDUE_GRANULARITY_SEGMENT);
+}
+
 static struct kunit_case admac_pos_cases[] = {
 	KUNIT_CASE(admac_pos_mid_period),
 	KUNIT_CASE(admac_pos_display_report_lag),
 	KUNIT_CASE(admac_pos_display_short_buffer),
+	KUNIT_CASE(admac_display_residue_granularity),
 	KUNIT_CASE(admac_pos_report_before_load),
 	KUNIT_CASE(admac_pos_residue_out),
 	KUNIT_CASE(admac_pos_torn_read),

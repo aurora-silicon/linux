@@ -484,6 +484,24 @@ static void dcpaud_admac_announces_read_ahead(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hw.period_bytes_min, (size_t)SZ_8K);
 }
 
+static void dcpaud_admac_sync_stop_does_not_hold_silence(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
+
+	dcpaud_link_test_held_stop(test, audio);
+	dcpaud_link_current->sio = false;
+	/* Display ADMAC has no SIO idle transfer: tear down without issuing idle config */
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "XDwSC");
+	KUNIT_EXPECT_FALSE(test, audio->silence_running);
+	KUNIT_EXPECT_FALSE(test, audio->idle_set);
+	KUNIT_EXPECT_FALSE(test, audio->link_prepared);
+	KUNIT_EXPECT_FALSE(test, audio->link_started);
+	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
+}
+
 static void dcpaud_failed_start_keeps_held_link(struct kunit *test)
 {
 	struct platform_device *pdev;
@@ -726,6 +744,27 @@ static void dcpaud_hold_link_needs_channel(struct kunit *test)
 		ret = dcpaud_hold_link_locked(audio, &cookie);
 	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
 	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "");
+	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
+}
+
+static void dcpaud_admac_hold_link_refused(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct dcp_sound_cookie cookie = { };
+	int ret;
+
+	dcpaud_link_test_channel(test, audio);
+	dcpaud_link_current->sio = false;
+	/* Display ADMAC cannot hold a link with SIO silence: touch neither PM nor firmware */
+	scoped_guard(mutex, &audio->link_lock)
+		ret = dcpaud_hold_link_locked(audio, &cookie);
+	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "");
+	KUNIT_EXPECT_FALSE(test, audio->link_prepared);
+	KUNIT_EXPECT_FALSE(test, audio->link_started);
+	KUNIT_EXPECT_FALSE(test, audio->silence_running);
+	KUNIT_EXPECT_FALSE(test, audio->idle_set);
 	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
 }
 
@@ -1090,6 +1129,8 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_admac_starts_link_first),
 	KUNIT_CASE(dcpaud_admac_link_start_fails),
 	KUNIT_CASE(dcpaud_admac_announces_read_ahead),
+	KUNIT_CASE(dcpaud_admac_sync_stop_does_not_hold_silence),
+	KUNIT_CASE(dcpaud_admac_hold_link_refused),
 	KUNIT_CASE(dcpaud_failed_start_keeps_held_link),
 	KUNIT_CASE(dcpaud_void_stream_runs),
 	KUNIT_CASE(dcpaud_void_stream_keeps_held_link),

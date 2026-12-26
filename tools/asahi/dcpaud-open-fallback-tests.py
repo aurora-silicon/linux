@@ -114,6 +114,10 @@ MUTATIONS = {
     'no-read-ahead': ('\t\tdcpaud_refine_read_ahead(dcpaud->chan, &hw);\n', ''),
     # Hold an SIO output to the display ADMAC's read-ahead limits too.
     'read-ahead-on-sio': ('\tif (dcpaud_chan_is_sio(chan))\n\t\treturn;\n', ''),
+    # Allocate an SIO idle silence buffer for a display ADMAC too.
+    'silence-on-admac': ('\tif (dcpaud_native_link(dcpaud) && dcpaud_chan_is_sio(dcpaud->chan) &&\n'
+                         '\t    !dcpaud->silence)\n',
+                         '\tif (dcpaud_native_link(dcpaud) && !dcpaud->silence)\n'),
 }
 
 def define(text, name):
@@ -269,7 +273,8 @@ static int dcpaud_read_remote_info_dev(struct dcp_audio *d, struct device *dcp_d
 { assert(dcp_dev); return info_errors[reads++ ? 1 : 0]; }
 static int dcpaud_read_remote_info(struct dcp_audio *d) { return dcpaud_read_remote_info_dev(d, d->dcp_dev); }
 static int dcp_audiosrv_unprepare(struct device *d) { return 0; }
-static bool dcpaud_native_link(struct dcp_audio *d) { return false; }
+static bool native_link;
+static bool dcpaud_native_link(struct dcp_audio *d) { return native_link; }
 static u64 dcp_audiosrv_instance(struct device *d) { return 4; }
 static bool dcp_audiosrv_replaced(struct device *d, u64 gen)
 {
@@ -694,6 +699,28 @@ int main(void)
 
 		CHECK(dcp_pcm_hw_free(&s2) == 0 && dcp_pcm_close(&s2) == 0);
 		CHECK(!c2.void_dmab && !vmalloc_live && !dmab_live);
+	}
+
+	name = "dcpaud_init_dma allocates silence only on SIO channels";
+	{
+		struct device dev = { 0 };
+
+		init_error = 0;
+		native_link = true;
+
+		chan_is_sio = false;
+		d = (struct dcp_audio){ .dev = &dev };
+		CHECK(dcpaud_init_dma(&d) == 0);
+		CHECK(d.chan == &mock_chan && !d.silence);
+
+		chan_is_sio = true;
+		d = (struct dcp_audio){ .dev = &dev };
+		CHECK(dcpaud_init_dma(&d) == 0);
+		CHECK(d.chan == &mock_chan && d.silence);
+		free(d.silence);
+
+		native_link = false;
+		chan_is_sio = false;
 	}
 
 	if (failures)
