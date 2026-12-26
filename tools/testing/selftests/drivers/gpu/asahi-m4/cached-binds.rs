@@ -621,7 +621,8 @@ mod lifetime {
                 state: Mutex(StdMutex::new(State {
                     active: 0, active_vm: None, active_residency: None, commits: 0, blocked: false,
                     quarantined: false, quarantine_gen: 0, draining: false, closed: false,
-                    cleanup_failed: false, close_ranges: None, unmaps: KVec::new(),
+                    close_drained: false, cleanup_failed: false, close_ranges: None,
+                    unmaps: KVec::new(),
                     objects: KVec::new(), held: KVec::new(),
                 })),
                 has_active: AtomicBool::new(false),
