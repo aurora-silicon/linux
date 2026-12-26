@@ -41,7 +41,10 @@ extern "C" {
  *   %DRM_ANE_CAP_H16_EXTERNAL_SURFACES advertises session-scoped surface
  *   allocation (%DRM_IOCTL_ANE_H16_SURFACE_CREATE) and binding external
  *   dma-buf surfaces in %DRM_IOCTL_ANE_H16_LOAD via
- *   %DRM_ANE_H16_LOAD_EXTERNAL_SURFACES.
+ *   %DRM_ANE_H16_LOAD_EXTERNAL_SURFACES. %DRM_ANE_CAP_H16_FOREIGN_DMABUF
+ *   advertises direct import of foreign (non-ANE) dma-buf fds via
+ *   %DRM_ANE_H16_LOAD_EXTERNAL_SURFACES with DART scatter-gather mapping
+ *   and dma_resv fence synchronization.
  *
  * The DRM_IOCTL_VERSION major and &drm_ane_get_caps.abi_version both give
  * the ABI version. The versions share the ioctl numbers and the
@@ -146,6 +149,13 @@ extern "C" {
  * %DRM_ANE_H16_LOAD_EXTERNAL_SURFACES.
  */
 #define DRM_ANE_CAP_H16_EXTERNAL_SURFACES	(1ULL << 1)
+/*
+ * Driver supports importing foreign (non-ANE) dma-buf fds (such as GPU
+ * buffers) in %DRM_IOCTL_ANE_H16_LOAD via %DRM_ANE_H16_LOAD_EXTERNAL_SURFACES,
+ * mapping their scatter-gather pages into the ANE DART and synchronizing with
+ * their dma_resv fences during execution.
+ */
+#define DRM_ANE_CAP_H16_FOREIGN_DMABUF		(1ULL << 2)
 
 /**
  * struct drm_ane_get_caps - DRM_IOCTL_ANE_GET_CAPS argument

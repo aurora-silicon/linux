@@ -56,6 +56,7 @@ struct ane_h16_mapping {
 	struct page **pages;
 	u32 blocks;
 	void *cpu;
+	bool foreign;
 	/* The DVA range, for a mapping in the program window. */
 	struct drm_mm_node range;
 };
@@ -1832,8 +1833,8 @@ static void ane_h16_program_unmap(void *ctx, const struct ane_fw_surface *s)
 
 	mutex_lock(&h->window_lock);
 	list_for_each_entry(m, &h->mappings, node) {
-		if (m->dva == s->dva && m->size == s->size && m->mapped == m->size &&
-		    drm_mm_node_allocated(&m->range)) {
+		if (!m->foreign && m->dva == s->dva && m->size == s->size &&
+		    m->mapped == m->size && drm_mm_node_allocated(&m->range)) {
 			found = m;
 			list_del(&m->node);
 			break;
@@ -1857,6 +1858,119 @@ static void ane_h16_program_unmap(void *ctx, const struct ane_fw_surface *s)
 	ane_fw_window_give_back(&h->program_window, &m->range);
 	mutex_unlock(&h->window_lock);
 	ane_h16_mapping_free(m);
+}
+
+/*
+ * Map a foreign dma-buf's scatter-gather table directly into the ANE DART
+ * program window without copying or creating a kernel vmap. Every SG segment
+ * must be page-backed and 16 KiB aligned in both offset and length.
+ */
+static int ane_h16_program_map_sgt(void *ctx, struct sg_table *sgt, size_t size,
+				   bool write, struct ane_fw_surface *out)
+{
+	struct ane_h16_device *h = ctx;
+	struct ane_h16_mapping *m;
+	struct scatterlist *sg;
+	unsigned int i;
+	size_t total = 0;
+	ssize_t mapped;
+	u64 dva;
+	int ret;
+
+	if (!dev_is_dma_coherent(h->dev)) {
+		dev_err(h->dev, "H16 foreign dma-buf surfaces require a coherent client\n");
+		return -EOPNOTSUPP;
+	}
+	if (!sgt || !size || !IS_ALIGNED(size, SZ_16K) || PAGE_SIZE > SZ_16K ||
+	    size > ANE_H16_PROGRAM_WINDOW)
+		return -EINVAL;
+	for_each_sgtable_sg(sgt, sg, i) {
+		if (!sg_page(sg) || !sg->length ||
+		    !IS_ALIGNED(sg->offset, SZ_16K) ||
+		    !IS_ALIGNED(sg->length, SZ_16K) ||
+		    sg->length > size - total)
+			return -EINVAL;
+		total += sg->length;
+	}
+	if (total != size)
+		return -EINVAL;
+
+	m = kzalloc_obj(*m);
+	if (!m)
+		return -ENOMEM;
+	m->size = size;
+	m->foreign = true;
+
+	mutex_lock(&h->window_lock);
+	ret = ane_fw_window_insert(&h->program_window, &m->range, size);
+	if (ret) {
+		mutex_unlock(&h->window_lock);
+		kfree(m);
+		return ret;
+	}
+	dva = h->program_start + m->range.start;
+	m->dva = dva;
+	list_add_tail(&m->node, &h->mappings);
+	mutex_unlock(&h->window_lock);
+
+	/* iommu_map_sgtable() unmaps any partial mapping on error. */
+	mapped = iommu_map_sgtable(h->domain, dva, sgt,
+				   IOMMU_READ | IOMMU_CACHE |
+				   (write ? IOMMU_WRITE : 0));
+	if (mapped < 0) {
+		mutex_lock(&h->window_lock);
+		list_del(&m->node);
+		ane_fw_window_give_back(&h->program_window, &m->range);
+		mutex_unlock(&h->window_lock);
+		kfree(m);
+		return mapped;
+	}
+	if ((size_t)mapped != size) {
+		/* Partial success without error: keep mapping pinned until reset. */
+		m->mapped = mapped;
+		return -EIO;
+	}
+	m->mapped = mapped;
+	*out = (struct ane_fw_surface) { .cpu = NULL, .dva = dva, .size = size };
+	dev_dbg(h->dev, "H16 foreign dma-buf mapped %llx bytes %zx%s\n",
+		dva, size, write ? " writable" : "");
+	return 0;
+}
+
+static bool ane_h16_program_unmap_sgt(void *ctx, const struct ane_fw_surface *s)
+{
+	struct ane_h16_device *h = ctx;
+	struct ane_h16_mapping *m, *found = NULL;
+	size_t unmapped;
+
+	mutex_lock(&h->window_lock);
+	list_for_each_entry(m, &h->mappings, node) {
+		if (m->foreign && m->dva == s->dva && m->size == s->size &&
+		    m->mapped == m->size && drm_mm_node_allocated(&m->range)) {
+			found = m;
+			list_del(&m->node);
+			break;
+		}
+	}
+	mutex_unlock(&h->window_lock);
+	if (WARN_ON_ONCE(!found))
+		return false;
+	m = found;
+	unmapped = iommu_unmap(h->domain, m->dva, m->size);
+	if (unmapped != m->size) {
+		dev_err(h->dev, "H16 foreign unmap short at %llx: %zx of %zx; kept\n",
+			m->dva, unmapped, m->size);
+		mutex_lock(&h->window_lock);
+		list_add_tail(&m->node, &h->mappings);
+		mutex_unlock(&h->window_lock);
+		return false;
+	}
+	dev_dbg(h->dev, "H16 foreign unmapped %llx bytes %zx\n", m->dva, m->size);
+	mutex_lock(&h->window_lock);
+	ane_fw_window_give_back(&h->program_window, &m->range);
+	mutex_unlock(&h->window_lock);
+	ane_h16_mapping_free(m);
+	return true;
 }
 
 static u64 ane_h16_load64(void *ctx, const void *p)
@@ -2643,6 +2757,8 @@ EXPORT_SYMBOL_GPL(apple_ane_peer_detach);
 static const struct ane_h16_session_ops ane_h16_session_ops = {
 	.map = ane_h16_program_map,
 	.unmap = ane_h16_program_unmap,
+	.map_sgt = ane_h16_program_map_sgt,
+	.unmap_sgt = ane_h16_program_unmap_sgt,
 	.log = ane_h16_log,
 	.busy = ane_h16_busy,
 	.wake = ane_h16_session_wake,
@@ -3343,6 +3459,11 @@ int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_plat
 		goto unlock;
 	}
 	h->dev = &pdev->dev;
+	ret = dma_set_mask_and_coherent(h->dev, DMA_BIT_MASK(64));
+	if (ret) {
+		dev_err(h->dev, "H16 64-bit DMA mask refused, error %d\n", ret);
+		goto free;
+	}
 	h->irq = -1;
 	spin_lock_init(&h->irq_lock);
 	init_waitqueue_head(&h->irq_wq);
