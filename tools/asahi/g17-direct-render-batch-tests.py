@@ -107,9 +107,8 @@ MUTATIONS = {
     ),
     'drop-published-wdog-on-err': (
         'job',
-        '                                            let keep_wdog = outcome.results[i].is_ok()\n'
-        '                                                || refs[i].is_published();\n',
-        '                                            let keep_wdog = outcome.results[i].is_ok();\n',
+        '                let keep_wdog = outcome.results[i].is_ok() || refs[i].is_published();\n',
+        '                let keep_wdog = outcome.results[i].is_ok();\n',
     ),
 }
 
@@ -173,6 +172,7 @@ def build_harness(src: dict) -> str:
     oldest_fn = item(job_src, '    fn oldest_active_fence(&self) -> Option<Fence>')
     peek_fn = item(job_src, '    fn peek_next(')
     pop_fn = item(job_src, '    fn pop_published_locked(')
+    drain_batch_fn = item(job_src, '    fn drain_batch(')
     drain_fn = item(job_src, '    fn drain(&self, nonblocking: bool) -> bool')
 
     batch_item_struct = item(direct_src, 'struct BatchLoanItem')
@@ -1501,6 +1501,7 @@ impl<B: Backend> RtInner<B> {{
     }}
     fn update_wdog(&self, _sub: *mut core::ffi::c_void, _live: usize, _changed: bool) {{}}
     {adapt(pop_fn)}
+    {adapt(drain_batch_fn)}
     {adapt(drain_fn)}
 }}
 

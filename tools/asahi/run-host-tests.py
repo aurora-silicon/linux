@@ -1433,6 +1433,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('old-headroom', 'no-vacant-sibling', 'no-foreign-sibling',
                                    'steal-shareable', 'steal-unowned', 'ignore-rearm-reservation',
                                    'ignore-releasing', 'parallel-give-back', 'foreign-before-fresh',
+                                   'rearm-drops-empty',
                                    'rearm-binds-primary', 'try-add-ignores-waiters', 'try-add-skips-rearm',
                                    'rearm-any-index', 'primary-own-give-back'), []),
     'g17-primary-sibling-livelock-tests.py': [([], PASS)]

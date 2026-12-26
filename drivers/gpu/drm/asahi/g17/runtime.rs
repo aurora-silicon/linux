@@ -2620,6 +2620,7 @@ impl Backend {
     /// owner's) pool is given back for the next attempt. An owner waiting for its first channel
     /// goes first. Never blocks or fails the submission if no sibling is available; without
     /// spare backing, the owner's next SUBMIT provisions some.
+    #[inline(never)]
     fn try_add_compute_sibling(
         &self,
         required: super::freelist::ComputeCapacity,
@@ -5815,6 +5816,17 @@ impl Backend {
         packet: &Arc<super::job::Packet>,
         deferred: &mut PublicationBatch<'_>,
     ) -> Result {
+        /// What ended a pass of the publication loop.
+        enum Pass {
+            Published,
+            /// The owner wants a sibling channel that takes building or re-arming a queue.
+            AddSibling,
+        }
+        /// Runs a pass in a stack frame of its own, gone again when it returns.
+        #[inline(never)]
+        fn own_frame<R>(pass: impl FnOnce() -> R) -> R {
+            pass()
+        }
         packet.check_dependencies()?;
         let required = self.compute_capacity(&packet.command)?;
         if let Some(result) = self.compute_direct(packet, required, deferred) {
@@ -5844,7 +5856,7 @@ impl Backend {
         let progress = &self.shared.progress;
         let outer = self.outer_domain();
         // The waits below share one budget. When it runs out, the report names where it went.
-        let result = (|| -> Result {
+        let mut pass = || -> Result<Pass> {
             loop {
                 admission.check()?;
                 let observed = progress.observe();
@@ -5967,17 +5979,7 @@ impl Backend {
                                     deferred.finish();
                                     packet.check_dependencies()?;
                                 }
-                                if self.try_add_compute_sibling(required, &admission)? {
-                                    self.sibling_backoff_until.store(0, Ordering::Relaxed);
-                                } else {
-                                    self.sibling_backoff_until.store(
-                                        now_ns().saturating_add(
-                                            super::pairs::SIBLING_HEADROOM_BACKOFF_NS,
-                                        ),
-                                        Ordering::Relaxed,
-                                    );
-                                }
-                                continue;
+                                return Ok(Pass::AddSibling);
                             }
                             None => {}
                         }
@@ -6042,9 +6044,24 @@ impl Backend {
                 if result.is_ok() {
                     self.remember_direct(&firmware.queues);
                 }
-                return result;
+                return result.map(|()| Pass::Published);
             }
-        })();
+        };
+        // Bringing a sibling up re-arms or builds a queue, over 22 KiB of stack frames in all.
+        // Nested in the 6 KiB of a pass it ran a scheduler worker out of its 32 KiB stack.
+        let result = loop {
+            match own_frame(&mut pass) {
+                Ok(Pass::Published) => break Ok(()),
+                Ok(Pass::AddSibling) => {}
+                Err(error) => break Err(error),
+            }
+            let retry_at = match self.try_add_compute_sibling(required, &admission) {
+                Ok(true) => 0,
+                Ok(false) => now_ns().saturating_add(super::pairs::SIBLING_HEADROOM_BACKOFF_NS),
+                Err(error) => break Err(error),
+            };
+            self.sibling_backoff_until.store(retry_at, Ordering::Relaxed);
+        };
         if matches!(result, Err(error) if error == EBUSY) && !packet.is_published() && admission.expired() {
             self.report_admission_expiry(&admission);
         }

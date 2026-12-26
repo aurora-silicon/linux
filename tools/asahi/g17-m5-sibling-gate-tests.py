@@ -165,7 +165,8 @@ def build(mutation=None):
                        'bind_reusable_sibling(')
             and ordered_ok(packet_fn, 'if !sibling_tried', '&& self.fans_out(packet, || {',
                            '.is_some_and(|queue| queue.sustained())', 'wants_compute_sibling(',
-                           'bind_reusable_sibling(', 'self.try_add_compute_sibling(required, &admission)?')
+                           'bind_reusable_sibling(', 'return Ok(Pass::AddSibling);',
+                           'self.try_add_compute_sibling(required, &admission)')
             and 'packet.order.wait_through[1].is_none()\n                {' not in packet_fn),
         # (a, d) Direct sources still resolve lock-free from their PublishedSource snapshots with
         # binding loans before any routing, and the holds follow the publication.
