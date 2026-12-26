@@ -586,12 +586,13 @@ shim_nonnull!(
     fn hrtimer_cancel => aurora_shim_hrtimer_cancel(timer_ctx: *mut HrtimerCtx);
     fn hrtimer_disable => aurora_shim_hrtimer_disable(timer_ctx: *mut HrtimerCtx);
     fn hrtimer_destroy => aurora_shim_hrtimer_destroy(timer_ctx: *mut HrtimerCtx);
-    fn clpc_poke_effort => aurora_shim_clpc_poke_effort(
-        ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
-    );
+    fn clpc_note_submissions => aurora_shim_clpc_note_submissions(ctx: *mut ClpcCtx, count: u32);
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
 shim_nonnull!(
+    fn clpc_poke_effort => aurora_shim_clpc_poke_effort(
+        ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
+    ) -> bool;
     fn work_queue => aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
     fn dma_resv_trylock => aurora_shim_dma_resv_trylock(resv: *mut bindings::dma_resv) -> bool;
     fn delayed_work_arm => aurora_shim_delayed_work_arm(

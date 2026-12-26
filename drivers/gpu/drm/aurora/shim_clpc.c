@@ -294,14 +294,14 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
 	mutex_unlock(&ctx->lock);
 }
 
-void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
+bool aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 				  u64 seen_waits)
 {
 	unsigned long flags;
 	bool need_wake = false;
 
 	if (!ctx || atomic_read(&ctx->dying))
-		return;
+		return true;
 	if (ctx->gpu)
 		apple_clpc_gpu_set_active(ctx->gpu, true);
 	atomic64_inc_return(&ctx->poke_seq);
@@ -363,6 +363,18 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 		}
 		mutex_unlock(&ctx->lock);
 	}
+	if (!atomic_read(&ctx->active))
+		return false;
+	/* Pair with smp_store_release(&ctx->pmgr_busy, true) after pmgr vote. */
+	return !ctx->pmgr_tracked || smp_load_acquire(&ctx->pmgr_busy);
+}
+
+void aurora_shim_clpc_note_submissions(struct aurora_clpc_ctx *ctx, u32 count)
+{
+	if (!ctx || !count || atomic_read(&ctx->dying))
+		return;
+	if (ctx->gpu)
+		apple_clpc_gpu_note_submissions(ctx->gpu, count);
 }
 
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw)

@@ -22786,4 +22786,121 @@ mod tests {
             }
         }
     }
+
+    #[test] fn test_clpc_batch_state_and_m5_thermal_fast_path() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        const HALF_IDLE: u64 = 1_000;
+
+        // 1. Empty KICK batch: 0 pokes, 0 extra submissions.
+        let mut empty = queue::ClpcBatchState::new(HALF_IDLE);
+        eqs!(empty.take_extra() => 0);
+
+        // 2. Single-command KICK batch: 1 poke, 0 extra submissions.
+        let mut single = queue::ClpcBatchState::new(HALF_IDLE);
+        eqs!(single.on_prepare(1, 1, 0, 100) => (true, 0));
+        single.finish_poke(1, 1, 0, 100, true);
+        single.note_published();
+        eqs!(single.take_extra() => 0);
+
+        // 3. 16-command KICK batch: 1 poke + 15 extra = 16 total sequence increments.
+        let mut burst = queue::ClpcBatchState::new(HALF_IDLE);
+        let (mut pokes, mut extra) = (0u32, 0u32);
+        for i in 0..16u64 {
+            let tick = 100 + i * 10;
+            let (p, e) = burst.on_prepare(2, 3, 0, tick);
+            if p {
+                pokes += 1;
+                burst.finish_poke(2, 3, 0, tick, true);
+            }
+            extra += e;
+            burst.note_published();
+        }
+        extra += burst.take_extra();
+        eqs!(pokes => 1, extra => 15, pokes + extra => 16);
+
+        // 4. Partial batch (5 published, 6th blocked/failed) and failed-first-cmd batch.
+        let mut partial = queue::ClpcBatchState::new(HALF_IDLE);
+        let (mut p_pokes, mut p_extra) = (0u32, 0u32);
+        for i in 0..6u64 {
+            let (p, e) = partial.on_prepare(4, 1, 0, 100 + i);
+            if p {
+                p_pokes += 1;
+                partial.finish_poke(4, 1, 0, 100 + i, true);
+            }
+            p_extra += e;
+            if i < 5 { partial.note_published(); }
+        }
+        p_extra += partial.take_extra();
+        eqs!(p_pokes => 1, p_extra => 4, p_pokes + p_extra => 5);
+
+        let mut fail0 = queue::ClpcBatchState::new(HALF_IDLE);
+        eqs!(fail0.on_prepare(4, 1, 0, 100) => (true, 0));
+        fail0.finish_poke(4, 1, 0, 100, true);
+        eqs!(fail0.take_extra() => 0);
+
+        // 5. Quiesced mid-batch with SAME (rgen, sleep_epoch) (s2idle SkipNonFirmware):
+        //    quiesce_gen bumps -> must re-poke and flush prior extras accurately.
+        let mut q = queue::ClpcBatchState::new(HALF_IDLE);
+        let (mut q_pokes, mut q_extra) = (0u32, 0u32);
+        for i in 0..8u64 {
+            let qgen = if i < 4 { 7 } else { 8 };
+            let (p, e) = q.on_prepare(5, 10, qgen, 100 + i);
+            if p {
+                q_pokes += 1;
+                q.finish_poke(5, 10, qgen, 100 + i, true);
+            }
+            q_extra += e;
+            q.note_published();
+        }
+        q_extra += q.take_extra();
+        eqs!(q_pokes => 2, q_extra => 6, q_pokes + q_extra => 8);
+
+        // 6. Idle-window expiry mid-batch (same epoch, elapsed >= HALF_IDLE) re-pokes.
+        let mut idle = queue::ClpcBatchState::new(HALF_IDLE);
+        let (mut i_pokes, mut i_extra) = (0u32, 0u32);
+        for i in 0..6u64 {
+            let tick = if i < 3 { 100 + i } else { 100 + HALF_IDLE + i };
+            let (p, e) = idle.on_prepare(5, 10, 8, tick);
+            if p {
+                i_pokes += 1;
+                idle.finish_poke(5, 10, 8, tick, true);
+            }
+            i_extra += e;
+            idle.note_published();
+        }
+        i_extra += idle.take_extra();
+        eqs!(i_pokes => 2, i_extra => 4, i_pokes + i_extra => 6);
+
+        // 7. Failed PMGR vote on cmd 0 (ready == false) retries poke on cmd 1, then batches.
+        let mut pmgr = queue::ClpcBatchState::new(HALF_IDLE);
+        let (mut m_pokes, mut m_extra) = (0u32, 0u32);
+        for i in 0..4u64 {
+            let (p, e) = pmgr.on_prepare(5, 10, 8, 100 + i);
+            if p {
+                m_pokes += 1;
+                pmgr.finish_poke(5, 10, 8, 100 + i, i >= 1);
+            }
+            m_extra += e;
+            pmgr.note_published();
+        }
+        m_extra += pmgr.take_extra();
+        eqs!(m_pokes => 2, m_extra => 2, m_pokes + m_extra => 4);
+
+        // 8. M5 thermal activity read-mostly fast path & 0 -> 1 -> 0 oscillation.
+        let active = AtomicBool::new(false);
+        let armed = AtomicBool::new(false);
+        checks!(fw::m5_thermal_note_activity(&active, &armed));
+        checks!(active.load(Ordering::Acquire), armed.load(Ordering::Acquire));
+        for _ in 0..8 {
+            checks!(!fw::m5_thermal_note_activity(&active, &armed));
+        }
+        checks!(active.swap(false, Ordering::AcqRel));
+        checks!(!fw::m5_thermal_note_activity(&active, &armed), active.load(Ordering::Acquire));
+        for _ in 0..8 {
+            active.store(false, Ordering::Release);
+            armed.store(false, Ordering::Release);
+            checks!(fw::m5_thermal_note_activity(&active, &armed));
+            checks!(active.load(Ordering::Acquire), armed.load(Ordering::Acquire));
+        }
+    }
 }

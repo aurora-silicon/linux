@@ -286,7 +286,7 @@ struct apple_clpc_gpu {
 	bool has_demand;
 	bool active;
 	u64 updated_ns;
-	u64 sequence;
+	atomic64_t sequence;
 	/* Busy share of the last window in permille, if the GPU reports one */
 	unsigned int busy;
 	bool busy_valid;
@@ -524,12 +524,28 @@ static bool apple_clpc_gpu_wake_noop(const struct apple_clpc_gpu *gpu)
 	return true;
 }
 
-void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
+void apple_clpc_gpu_note_active(struct apple_clpc_gpu *gpu, unsigned int count)
 {
 	unsigned long flags;
 
-	if (!gpu)
+	if (!gpu || !count)
 		return;
+	if (likely(READ_ONCE(gpu->active) && !READ_ONCE(gpu->wake_delay))) {
+		WRITE_ONCE(gpu->updated_ns, ktime_get_mono_fast_ns());
+		atomic64_add(count, &gpu->sequence);
+		/*
+		 * A fast-path call that still observes gpu->active == true
+		 * linearizes before any concurrent apple_clpc_gpu_set_active(false),
+		 * and callers such as aurora_clpc_ctx serialize idle teardown
+		 * against wakeups. Re-checking active after the atomic add
+		 * catches an already-visible idle transition so we proceed
+		 * to re-activate under gpu->lock without double-counting.
+		 */
+		smp_mb__after_atomic();
+		if (likely(READ_ONCE(gpu->active)))
+			return;
+		count = 0;
+	}
 	spin_lock_irqsave(&gpu->lock, flags);
 	/* A cold GPU publisher must not wait for a deferrable CPU-idle timer.
 	 * Removal clears wake under this same lock before draining work.
@@ -542,19 +558,47 @@ void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
 	 * (0, 0) at level 0 with ANE idle, skip the no-op wake until demand
 	 * becomes non-zero.
 	 */
-	if (active && gpu->wake) {
+	if (gpu->wake) {
 		if (!gpu->wake_delay) {
 			if (!gpu->active && !apple_clpc_gpu_wake_noop(gpu))
 				mod_delayed_work(system_freezable_power_efficient_wq,
 						 gpu->wake, 0);
-		} else {
+		} else if (!delayed_work_pending(gpu->wake)) {
 			queue_delayed_work(system_freezable_power_efficient_wq,
 					   gpu->wake, gpu->wake_delay);
 		}
 	}
-	gpu->active = active;
-	gpu->updated_ns = ktime_get_mono_fast_ns();
-	gpu->sequence++;
+	WRITE_ONCE(gpu->active, true);
+	WRITE_ONCE(gpu->updated_ns, ktime_get_mono_fast_ns());
+	if (count)
+		atomic64_add(count, &gpu->sequence);
+	spin_unlock_irqrestore(&gpu->lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_note_active);
+
+void apple_clpc_gpu_note_submissions(struct apple_clpc_gpu *gpu,
+				     unsigned int count)
+{
+	if (!gpu || !count)
+		return;
+	atomic64_add(count, &gpu->sequence);
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_note_submissions);
+
+void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
+{
+	unsigned long flags;
+
+	if (!gpu)
+		return;
+	if (active) {
+		apple_clpc_gpu_note_active(gpu, 1);
+		return;
+	}
+	spin_lock_irqsave(&gpu->lock, flags);
+	WRITE_ONCE(gpu->active, false);
+	WRITE_ONCE(gpu->updated_ns, ktime_get_mono_fast_ns());
+	atomic64_inc(&gpu->sequence);
 	spin_unlock_irqrestore(&gpu->lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_active);
@@ -915,9 +959,9 @@ static bool apple_clpc_gpu_active(struct apple_clpc_gpu *gpu, u64 *updated, u64 
 	bool active;
 
 	spin_lock_irqsave(&gpu->lock, flags);
-	active = gpu->active;
-	*updated = gpu->updated_ns;
-	*sequence = gpu->sequence;
+	active = READ_ONCE(gpu->active);
+	*updated = READ_ONCE(gpu->updated_ns);
+	*sequence = (u64)atomic64_read(&gpu->sequence);
 	spin_unlock_irqrestore(&gpu->lock, flags);
 	return active;
 }
