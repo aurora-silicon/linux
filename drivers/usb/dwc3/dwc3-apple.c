@@ -1931,9 +1931,8 @@ static int dwc3_apple_exit(struct dwc3_apple *appledwc)
 	return dwc3_apple_core_stop(appledwc);
 }
 
-static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role role)
+static int dwc3_apple_role_set(struct dwc3_apple *appledwc, enum usb_role role)
 {
-	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
 	int ret;
 
 	guard(mutex)(&appledwc->lock);
@@ -1949,11 +1948,6 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	if (appledwc->fixed_hub)
 		return 0;
 
-	/* Stopped for a sleep: this is what comes back after it. */
-	if (appledwc->sleep_stopped) {
-		appledwc->sleep_state = dwc3_apple_state_for_role(role);
-		return 0;
-	}
 	/* J714s: kept suspended for a router's sleep: applied once the sleep is over. */
 	if (appledwc->sleep_tunnel) {
 		appledwc->sleep_tunnel_role = role;
@@ -1962,10 +1956,25 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 
 	/* Freeze ownership through PM preparation and its matching completion. */
 	if (READ_ONCE(appledwc->sleep_phase) != DWC3_APPLE_SLEEP_IDLE) {
-		appledwc->sleep_role = dwc3_apple_state_for_role(role);
-		appledwc->sleep_role_pending = true;
+		/* Stopped for a sleep: this is what comes back after it. */
+		if (appledwc->sleep_stopped) {
+			appledwc->sleep_state = dwc3_apple_state_for_role(role);
+			appledwc->sleep_role_pending = false;
+		} else {
+			appledwc->sleep_role = dwc3_apple_state_for_role(role);
+			appledwc->sleep_role_pending = true;
+		}
 		return 0;
 	}
+
+	/*
+	 * Any live role switch at IDLE supersedes a stale deferred sleep role
+	 * left behind by a failed sleep finish, and updates sleep_state before
+	 * teardown so a failed exit cannot leave an obsolete owed role behind.
+	 */
+	appledwc->sleep_role_pending = false;
+	if (appledwc->sleep_stopped)
+		appledwc->sleep_state = dwc3_apple_state_for_role(role);
 
 	/*
 	 * Skip role switches if appledwc is already in the desired state. The
@@ -1978,10 +1987,12 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	 * Do no handle USB_ROLE_NONE for DWC3_APPLE_NO_CABLE and
 	 * DWC3_APPLE_PROBE_PENDING since that is no-op anyway.
 	 */
-	if (appledwc->state == DWC3_APPLE_HOST && role == USB_ROLE_HOST)
-		return 0;
-	if (appledwc->state == DWC3_APPLE_DEVICE && role == USB_ROLE_DEVICE)
-		return 0;
+	if (!appledwc->sleep_stopped) {
+		if (appledwc->state == DWC3_APPLE_HOST && role == USB_ROLE_HOST)
+			return 0;
+		if (appledwc->state == DWC3_APPLE_DEVICE && role == USB_ROLE_DEVICE)
+			return 0;
+	}
 
 	/*
 	 * A core left dead by a failed T6050 sleep wake cannot be touched by teardown.
@@ -2004,6 +2015,16 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	ret = dwc3_apple_exit(appledwc);
 	if (ret)
 		return ret;
+
+	/*
+	 * Clear any stale sleep_stopped obligation left behind by a failed
+	 * post-sleep restart once dwc3_apple_exit() has finished pending
+	 * teardown, restoring device wakeup before applying the live role.
+	 */
+	if (appledwc->sleep_stopped) {
+		device_set_wakeup_enable(appledwc->dev, appledwc->sleep_wakeup);
+		appledwc->sleep_stopped = false;
+	}
 
 	switch (role) {
 	case USB_ROLE_NONE:
@@ -2038,13 +2059,19 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	}
 }
 
-static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
+static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role role)
 {
-	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
+	return dwc3_apple_role_set(usb_role_switch_get_drvdata(sw), role);
+}
+
+static enum usb_role dwc3_apple_role_get(struct dwc3_apple *appledwc)
+{
+	bool sleep_active;
 
 	guard(mutex)(&appledwc->lock);
 
-	switch (appledwc->sleep_role_pending ? appledwc->sleep_role :
+	sleep_active = READ_ONCE(appledwc->sleep_phase) != DWC3_APPLE_SLEEP_IDLE;
+	switch (sleep_active && appledwc->sleep_role_pending ? appledwc->sleep_role :
 		appledwc->sleep_stopped ? appledwc->sleep_state : appledwc->state) {
 	case DWC3_APPLE_HOST:
 		return USB_ROLE_HOST;
@@ -2058,6 +2085,11 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 		dev_err(appledwc->dev, "Invalid internal state: %d\n", appledwc->state);
 		return USB_ROLE_NONE;
 	}
+}
+
+static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
+{
+	return dwc3_apple_role_get(usb_role_switch_get_drvdata(sw));
 }
 
 static int dwc3_apple_setup_role_switch(struct dwc3_apple *appledwc)
@@ -2471,17 +2503,19 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 			return ret;
 		}
 		if (!appledwc->sleep_deep) {
+			bool host_has_devices = appledwc->state == DWC3_APPLE_HOST &&
+						dwc3_apple_host_has_devices(appledwc);
+
 			/*
 			 * Suspend-to-idle keeps a gadget controller started; taking a
 			 * connected gadget off the bus happens post-freezer in
 			 * dwc3_apple_pm_prepare() so userspace cannot soft-connect or
 			 * bind a gadget back onto the bus before suspend.
 			 */
-			if (!READ_ONCE(s2idle_stop) || appledwc->fixed_hub ||
-			    (appledwc->state != DWC3_APPLE_HOST &&
-			     appledwc->state != DWC3_APPLE_NO_CABLE) ||
-			    (appledwc->state == DWC3_APPLE_HOST &&
-			     dwc3_apple_host_has_devices(appledwc)))
+			if (!dwc3_apple_s2idle_should_stop(READ_ONCE(s2idle_stop),
+							   appledwc->fixed_hub,
+							   appledwc->state,
+							   host_has_devices))
 				return 0;
 			ret = dwc3_apple_sleep_stop(appledwc);
 			dwc3_apple_sleep_take_role(appledwc);
@@ -3486,9 +3520,74 @@ static void dwc3_apple_disk_in_use_veto_test(struct kunit *test)
 }
 #endif
 
+/*
+ * A failed post-sleep restart can leave sleep_stopped set after sleep_phase
+ * returns to IDLE. Once IDLE, role_get() keeps reporting the owed sleep_state
+ * while sleep_stopped is set so the port controller drives unplug cleanup, and
+ * role_set() runs teardown, restores wakeup, and clears sleep_stopped rather
+ * than silently swallowing every future role change.
+ */
+static void dwc3_apple_stale_sleep_stopped_role_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
+	struct dwc3_apple *appledwc = &ctx->appledwc;
+
+	KUNIT_ASSERT_EQ(test, devm_device_init_wakeup(appledwc->dev), 0);
+	device_set_wakeup_enable(appledwc->dev, false);
+
+	appledwc->state = DWC3_APPLE_NO_CABLE;
+	appledwc->sleep_stopped = true;
+	appledwc->sleep_state = DWC3_APPLE_HOST;
+	appledwc->sleep_wakeup = true;
+	appledwc->sleep_phase = DWC3_APPLE_SLEEP_FINISHING;
+
+	/* While sleep is still active, role changes defer into sleep_state. */
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_HOST);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_DEVICE), 0);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_stopped);
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_state, DWC3_APPLE_DEVICE);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_DEVICE);
+	KUNIT_EXPECT_FALSE(test, device_may_wakeup(appledwc->dev));
+
+	/*
+	 * Once IDLE, role_get() still reports the owed sleep_state while
+	 * sleep_stopped is set so the port controller sends USB_ROLE_NONE on
+	 * unplug, and role_set() runs teardown, restores wakeup, and clears it.
+	 */
+	appledwc->sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_DEVICE);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_NONE), 0);
+	KUNIT_EXPECT_FALSE(test, appledwc->sleep_stopped);
+	KUNIT_EXPECT_FALSE(test, appledwc->sleep_role_pending);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_NONE);
+	KUNIT_EXPECT_TRUE(test, device_may_wakeup(appledwc->dev));
+
+	/*
+	 * When teardown fails (sleep_dead), role_set() still records the newer
+	 * requested role in sleep_state and does not short-circuit cleanup.
+	 */
+	appledwc->state = DWC3_APPLE_HOST;
+	appledwc->sleep_stopped = true;
+	appledwc->sleep_state = DWC3_APPLE_HOST;
+	appledwc->sleep_dead = true;
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_NONE), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_stopped);
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_state, DWC3_APPLE_NO_CABLE);
+
+	/* A same-role switch at IDLE clears any stale sleep_role_pending. */
+	appledwc->sleep_dead = false;
+	appledwc->sleep_stopped = false;
+	appledwc->sleep_role = DWC3_APPLE_NO_CABLE;
+	appledwc->sleep_role_pending = true;
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_get(appledwc), USB_ROLE_HOST);
+	KUNIT_EXPECT_EQ(test, dwc3_apple_role_set(appledwc, USB_ROLE_HOST), 0);
+	KUNIT_EXPECT_FALSE(test, appledwc->sleep_role_pending);
+}
+
 static struct kunit_case dwc3_apple_pm_test_cases[] = {
 	KUNIT_CASE(dwc3_apple_pm_restore_prepare_and_post_test),
 	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
+	KUNIT_CASE(dwc3_apple_stale_sleep_stopped_role_test),
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(dwc3_apple_disk_in_use_veto_test),
 #endif
