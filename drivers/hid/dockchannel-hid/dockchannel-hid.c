@@ -19,6 +19,7 @@
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/ratelimit.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
 #include <linux/soc/apple/dockchannel.h>
@@ -44,6 +45,21 @@
 #define MAX_PKT_SIZE (8 + 0xfffc + 4)
 #define DCHID_RING_SIZE SZ_2M
 #define DCHID_RING_HEADER_SIZE 8
+/*
+ * Receive ring recovery bounds:
+ * - Scan up to 64 KiB behind producer to preserve valid trailing frames
+ *   (such as the wake keypress or HOST_STATE_AWAKE ACK) across a dropped prefix.
+ * - Rate-limit runtime resyncs and error logs so persistent corruption cannot
+ *   flood dmesg; after consecutive failures without a valid frame, escalate
+ *   asynchronously to reset and re-register the ring.
+ */
+#define DCHID_RING_RESYNC_SCAN_MAX	SZ_64K
+#define DCHID_RING_RESYNC_BURST		4
+#define DCHID_RING_RESYNC_INTERVAL	(5 * HZ)
+#define DCHID_RING_ERR_BURST		4
+#define DCHID_RING_ERR_INTERVAL		(10 * HZ)
+#define DCHID_RING_RECOVER_THRESHOLD	4
+#define DCHID_RING_RECOVER_MAX		3
 /* Post-restore short wakes / header timeouts tolerated before stopping RX. */
 #define DCHID_RESTORE_RX_RETRIES 16
 
@@ -247,6 +263,14 @@ struct dchid_iface {
 	struct work_struct restart_work;
 };
 
+struct dchid_ring_recovery {
+	unsigned int consec_fails;
+	unsigned int recover_attempts;
+	bool recover_exhausted;
+	struct ratelimit_state resync_rl;
+	struct ratelimit_state err_rl;
+};
+
 struct dockchannel_hid {
 	struct device *dev;
 	struct dockchannel *dc;
@@ -265,6 +289,8 @@ struct dockchannel_hid {
 	struct gpio_desc *afe_reset;
 
 	struct mutex ring_mutex;
+	/* Serializes receive-ring draining/resync with async ring recovery reset. */
+	struct mutex rx_ring_lock;
 	/* The T8132 transport changes reset and GPIO handling as well as receives. */
 	bool use_ring;
 	/* Receive through a host-memory ring while keeping the local reset paths. */
@@ -283,6 +309,9 @@ struct dockchannel_hid {
 	 */
 	bool ring_resync;
 	bool ring_resynced;
+	struct dchid_ring_recovery ring_rec;
+	struct work_struct ring_recover_work;
+	bool ring_recover_queued;
 	/*
 	 * Armed across hibernation freeze/restore: until a valid packet header
 	 * is read (or the retry budget expires), tolerate short receive wakes
@@ -314,6 +343,7 @@ struct dockchannel_hid {
 	void *scm_opp_ring;
 	dma_addr_t scm_opp_dma;
 	u32 scm_opp_read;
+	struct dchid_ring_recovery scm_opp_rec;
 	void *scm_tx_ring;
 	dma_addr_t scm_tx_dma;
 	u32 scm_tx_write;
@@ -2086,12 +2116,29 @@ static void dchid_ring_copy_buf(void *ring, size_t ring_size, void *dst,
 		memcpy(dst + first, data, length - first);
 }
 
+static void dchid_ring_rec_init(struct dchid_ring_recovery *rec)
+{
+	ratelimit_state_init(&rec->resync_rl, DCHID_RING_RESYNC_INTERVAL,
+			     DCHID_RING_RESYNC_BURST);
+	ratelimit_set_flags(&rec->resync_rl, RATELIMIT_MSG_ON_RELEASE);
+	ratelimit_state_init(&rec->err_rl, DCHID_RING_ERR_INTERVAL,
+			     DCHID_RING_ERR_BURST);
+	ratelimit_set_flags(&rec->err_rl, RATELIMIT_MSG_ON_RELEASE);
+}
+
+static void dchid_ring_rec_ensure_init(struct dchid_ring_recovery *rec)
+{
+	if (!rec->resync_rl.interval)
+		dchid_ring_rec_init(rec);
+}
+
 static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
-				size_t ring_size, u32 *read_ptr)
+				size_t ring_size, u32 *read_ptr,
+				struct dchid_ring_recovery *rec)
 {
 	const u32 capacity = ring_size - DCHID_RING_HEADER_SIZE;
 	u32 *indices = ring;
-	u32 producer, consumer, available;
+	u32 producer, consumer, available, checksum;
 	int size;
 
 	if (!READ_ONCE(dchid->ring_registered)) {
@@ -2117,11 +2164,25 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
 		dchid_ring_copy_buf(ring, ring_size, dchid->pkt_buf, consumer,
 				    sizeof(struct dchid_hdr));
 		size = dchid_frame_size((void *)dchid->pkt_buf);
-		if (size < 0)
-			return size;
-		if (available < size)
+		if (size < 0 || (u32)size >= capacity)
+			return -EPROTO;
+		if (available < (u32)size)
 			return 0;
 		dchid_ring_copy_buf(ring, ring_size, dchid->pkt_buf, consumer, size);
+		/*
+		 * Verify checksum before trusting hdr->length to advance the
+		 * consumer: a stale or corrupt slot whose byte 0 happens to be
+		 * 8 with a 4-byte-aligned length would otherwise jump into
+		 * mid-frame garbage and clear ring_resync.
+		 */
+		if (!dchid_verify_checksum((void *)dchid->pkt_buf,
+					   dchid->pkt_buf + sizeof(struct dchid_hdr),
+					   &checksum)) {
+			dev_err_ratelimited(dchid->dev,
+					    "Receive ring checksum mismatch: 0x%08x != 0xffffffff\n",
+					    checksum);
+			return -EPROTO;
+		}
 		dchid_dispatch(dchid, (void *)dchid->pkt_buf,
 			       dchid->pkt_buf + sizeof(struct dchid_hdr), false);
 		/*
@@ -2137,6 +2198,11 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
 		/* All frame reads must complete before the producer can reuse it. */
 		mb();
 		WRITE_ONCE(indices[1], consumer);
+		if (rec) {
+			rec->consec_fails = 0;
+			rec->recover_attempts = 0;
+			rec->recover_exhausted = false;
+		}
 		if (!READ_ONCE(dchid->suspended))
 			WRITE_ONCE(dchid->ring_resync, false);
 		cond_resched();
@@ -2145,45 +2211,311 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
 }
 
 /*
- * After a firmware-driven sleep (where the narrowed MTP DART passes through
- * committed sleep while DRAM is down) or a restore from disk, the firmware may
- * have advanced its receive ring producer past a dropped write or from the
- * boot kernel's position. The first ring state that does not add up after wake
- * is therefore skipped: everything up to the producer the firmware published
- * last is dropped, and receiving goes on from there.
+ * Check whether @ring contains a contiguous sequence of one or more valid,
+ * checksum-verified frames starting at @start and ending exactly at @producer.
  */
-static bool dchid_ring_resync(struct dockchannel_hid *dchid)
+static bool dchid_ring_chain_valid(void *ring, size_t ring_size,
+				   u32 start, u32 producer, u8 *scratch)
 {
-	const u32 capacity = dchid->ring_size - DCHID_RING_HEADER_SIZE;
-	u32 *indices = dchid->ring;
-	u32 producer, consumer;
-	u8 hdr[sizeof(struct dchid_hdr)] = {};
+	const u32 capacity = ring_size - DCHID_RING_HEADER_SIZE;
+	u32 cur = start;
+	u32 rem, checksum;
+	int size;
 
-	if (!dchid->ring || !READ_ONCE(dchid->ring_resync))
+	if (start == producer)
 		return false;
+
+	rem = producer >= cur ? producer - cur : capacity - cur + producer;
+	while (rem > 0) {
+		const struct dchid_hdr *hdr;
+
+		if (rem < sizeof(struct dchid_hdr))
+			return false;
+		dchid_ring_copy_buf(ring, ring_size, scratch, cur,
+				    sizeof(struct dchid_hdr));
+		hdr = (const struct dchid_hdr *)scratch;
+		size = dchid_frame_size(hdr);
+		if (size < 0 || (u32)size >= capacity || (u32)size > rem ||
+		    hdr->iface >= MAX_INTERFACES ||
+		    hdr->length < sizeof(struct dchid_subhdr) ||
+		    hdr->channel == DCHID_CHANNEL_NOTIFY)
+			return false;
+		dchid_ring_copy_buf(ring, ring_size, scratch, cur, size);
+		if (!dchid_verify_checksum((void *)scratch,
+					   scratch + sizeof(struct dchid_hdr),
+					   &checksum))
+			return false;
+		cur += size;
+		if (cur >= capacity)
+			cur -= capacity;
+		rem -= size;
+	}
+	return true;
+}
+
+/*
+ * Search a bounded suffix ending at @producer for the earliest 4-byte-aligned
+ * offset whose frames form a complete, checksum-verified chain up to @producer.
+ * Returns the recovered offset, or @producer if no valid trailing chain exists.
+ */
+static u32 dchid_ring_find_valid_tail(void *ring, size_t ring_size,
+				      u32 start, u32 producer,
+				      bool skip_start, u8 *scratch)
+{
+	const u32 capacity = ring_size - DCHID_RING_HEADER_SIZE;
+	u32 avail, window, scan_start, off;
+
+	if (start >= capacity || !IS_ALIGNED(start, 4))
+		return producer;
+
+	avail = producer >= start ? producer - start : capacity - start + producer;
+	if (avail < sizeof(struct dchid_hdr))
+		return producer;
+
+	window = min_t(u32, avail, DCHID_RING_RESYNC_SCAN_MAX);
+	window = round_down(window, 4);
+	scan_start = producer >= window ? producer - window :
+		     capacity - (window - producer);
+
+	off = (skip_start && scan_start == start) ? 4 : 0;
+	for (; off + sizeof(struct dchid_hdr) <= window; off += 4) {
+		u32 pos = scan_start + off;
+		u8 hdr_len;
+
+		if (pos >= capacity)
+			pos -= capacity;
+		/* Fast reject: valid frames always begin with hdr_len == 8. */
+		hdr_len = ((const u8 *)ring + DCHID_RING_HEADER_SIZE)[pos];
+		if (hdr_len != sizeof(struct dchid_hdr))
+			continue;
+		if (dchid_ring_chain_valid(ring, ring_size, pos, producer, scratch))
+			return pos;
+	}
+
+	return producer;
+}
+
+static int dchid_ring_recover_send(struct dockchannel_hid *dchid)
+{
+	struct {
+		u8 cmd;
+		u8 reserved[2];
+		u64 addr;
+		u32 size;
+	} __packed msg = {
+		.cmd = CMD_REGISTER_RING,
+		.addr = dchid->ring_dma,
+		.size = dchid->ring_size,
+	};
+	u8 awake[] = { CMD_HOST_STATE, HOST_STATE_AWAKE };
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dchid_ring_recover_send, dchid);
+
+	if (!dchid->comm)
+		return -ENODEV;
+
+	ret = dchid_comm_cmd(dchid, awake, sizeof(awake));
+	if (ret < 0)
+		return ret;
+	return dchid_comm_cmd(dchid, &msg, sizeof(msg));
+}
+
+/*
+ * Escalation path after repeated receive-ring failures without draining a valid
+ * frame. Retained/live MTP sessions cannot restart the coprocessor without
+ * losing input until reboot, so reset the ring header and re-register the ring
+ * asynchronously on a workqueue (never from the RX IRQ thread, which must
+ * remain free to receive the command ACKs).
+ */
+static void dchid_ring_recover_work(struct work_struct *work)
+{
+	struct dockchannel_hid *dchid =
+		container_of(work, struct dockchannel_hid, ring_recover_work);
+	u32 *indices;
+	int ret;
+
+	if (READ_ONCE(dchid->stopping) || READ_ONCE(dchid->suspended)) {
+		WRITE_ONCE(dchid->ring_recover_queued, false);
+		return;
+	}
+
+	mutex_lock(&dchid->ring_mutex);
+	if (READ_ONCE(dchid->stopping) || READ_ONCE(dchid->suspended) ||
+	    !dchid->ring || !READ_ONCE(dchid->ring_registered)) {
+		WRITE_ONCE(dchid->ring_recover_queued, false);
+		mutex_unlock(&dchid->ring_mutex);
+		return;
+	}
+
+	mutex_lock(&dchid->rx_ring_lock);
+	indices = dchid->ring;
+	WRITE_ONCE(indices[0], 0);
+	WRITE_ONCE(indices[1], 0);
+	memset((u8 *)dchid->ring + DCHID_RING_HEADER_SIZE, 0,
+	       sizeof(struct dchid_hdr));
+	dchid->ring_read = 0;
+	dchid->ring_rec.consec_fails = 0;
+	/* Order ring zeroing before re-arming resync and notifying firmware. */
+	mb();
+	WRITE_ONCE(dchid->ring_resync, true);
+	mutex_unlock(&dchid->rx_ring_lock);
+
+	ret = dchid_ring_recover_send(dchid);
+	if (ret < 0)
+		dev_warn_ratelimited(dchid->dev,
+				     "receive ring recovery failed: %d\n", ret);
+	else
+		dev_info_ratelimited(dchid->dev,
+				     "receive ring re-registered after repeated corruption\n");
+
+	WRITE_ONCE(dchid->ring_recover_queued, false);
+	mutex_unlock(&dchid->ring_mutex);
+}
+
+static bool dchid_queue_ring_recover(struct dockchannel_hid *dchid)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dchid_queue_ring_recover, dchid);
+	return queue_work(dchid->new_iface_wq, &dchid->ring_recover_work);
+}
+
+static bool dchid_schedule_ring_recover(struct dockchannel_hid *dchid,
+					struct dchid_ring_recovery *rec)
+{
+	if (!dchid->new_iface_wq || READ_ONCE(dchid->stopping) ||
+	    READ_ONCE(dchid->suspended))
+		return false;
+	if (rec->recover_attempts >= DCHID_RING_RECOVER_MAX) {
+		if (!rec->recover_exhausted) {
+			rec->recover_exhausted = true;
+			dev_err(dchid->dev,
+				"receive ring recovery exhausted after %u attempts; throttling errors until a valid frame arrives\n",
+				rec->recover_attempts);
+		}
+		return false;
+	}
+	if (READ_ONCE(dchid->ring_recover_queued))
+		return false;
+	rec->recover_attempts++;
+	WRITE_ONCE(dchid->ring_recover_queued, true);
+	if (!dchid_queue_ring_recover(dchid)) {
+		WRITE_ONCE(dchid->ring_recover_queued, false);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Recover a desynchronised or corrupted receive ring. When @producer is valid,
+ * scan a bounded window behind it for a complete checksum-verified frame chain
+ * so a valid trailing frame (such as the wake keypress or HOST_STATE_AWAKE ACK)
+ * is preserved instead of dropped; otherwise advance to @producer. Runtime
+ * resyncs are rate-limited, and repeated failures without a valid frame
+ * escalate asynchronously to ring reset and re-registration.
+ */
+static bool dchid_ring_resync_buf(struct dockchannel_hid *dchid, void *ring,
+				  size_t ring_size, u32 *read_ptr,
+				  struct dchid_ring_recovery *rec,
+				  bool primary)
+{
+	const u32 capacity = ring_size - DCHID_RING_HEADER_SIZE;
+	u32 *indices = ring;
+	u32 producer, consumer, old_read, target, preserved;
+	u8 hdr[sizeof(struct dchid_hdr)] = {};
+	bool sleep_armed;
+
+	if (!ring || READ_ONCE(dchid->stopping))
+		return false;
+
+	dchid_ring_rec_ensure_init(rec);
 	producer = READ_ONCE(indices[0]);
 	consumer = READ_ONCE(indices[1]);
-	if (producer >= capacity || !IS_ALIGNED(producer, 4))
+	dma_rmb();
+	old_read = *read_ptr;
+	sleep_armed = primary && READ_ONCE(dchid->ring_resync);
+
+	if (producer >= capacity || !IS_ALIGNED(producer, 4)) {
+		rec->consec_fails++;
+		if (__ratelimit(&rec->err_rl))
+			dev_err(dchid->dev,
+				"receive ring invalid producer (consumer %#x read %#x producer %#x cap %#x)\n",
+				consumer, old_read, producer, capacity);
+		if (primary && !dchid->use_scm_mailbox &&
+		    rec->consec_fails >= DCHID_RING_RECOVER_THRESHOLD)
+			dchid_schedule_ring_recover(dchid, rec);
 		return false;
-	if (dchid->ring_read < capacity)
-		dchid_ring_copy_buf(dchid->ring, dchid->ring_size, hdr,
-				    dchid->ring_read, sizeof(hdr));
-	dev_info(dchid->dev,
-		 "receive ring resynchronised (consumer %#x read %#x producer %#x hdr %*ph)\n",
-		 consumer, dchid->ring_read, producer, (int)sizeof(hdr), hdr);
-	WRITE_ONCE(dchid->ring_resync, false);
-	WRITE_ONCE(dchid->ring_resynced, true);
-	dchid->ring_read = producer;
+	}
+
+	rec->consec_fails++;
+	if (rec->consec_fails > DCHID_RING_RECOVER_THRESHOLD) {
+		if (primary && !dchid->use_scm_mailbox)
+			dchid_schedule_ring_recover(dchid, rec);
+		return false;
+	}
+
+	if (!sleep_armed && !__ratelimit(&rec->resync_rl))
+		return false;
+
+	if (old_read < capacity)
+		dchid_ring_copy_buf(ring, ring_size, hdr, old_read, sizeof(hdr));
+
+	target = producer;
+	if (consumer != old_read) {
+		if (consumer < capacity && IS_ALIGNED(consumer, 4))
+			target = dchid_ring_find_valid_tail(ring, ring_size,
+							    consumer, producer,
+							    false,
+							    dchid->pkt_buf);
+		if (target == producer)
+			target = dchid_ring_find_valid_tail(ring, ring_size,
+							    old_read, producer,
+							    false,
+							    dchid->pkt_buf);
+	} else {
+		target = dchid_ring_find_valid_tail(ring, ring_size, old_read,
+						    producer, true,
+						    dchid->pkt_buf);
+	}
+	preserved = producer >= target ? producer - target :
+		    capacity - target + producer;
+
+	dev_info_ratelimited(dchid->dev,
+			     "receive ring resynchronised (consumer %#x read %#x producer %#x -> %#x, preserved %u B, hdr %*ph)\n",
+			     consumer, old_read, producer, target, preserved,
+			     (int)sizeof(hdr), hdr);
+	if (primary) {
+		WRITE_ONCE(dchid->ring_resync, false);
+		WRITE_ONCE(dchid->ring_resynced, true);
+	}
+	*read_ptr = target;
 	/* As in dchid_drain_ring(): order the reads before handing space back. */
 	mb();
-	WRITE_ONCE(indices[1], producer);
+	WRITE_ONCE(indices[1], target);
 	return true;
 }
 
 static int dchid_drain_ring(struct dockchannel_hid *dchid)
 {
 	return dchid_drain_ring_buf(dchid, dchid->ring, dchid->ring_size,
-				    &dchid->ring_read);
+				    &dchid->ring_read, &dchid->ring_rec);
+}
+
+static int dchid_drain_ring_recover(struct dockchannel_hid *dchid, void *ring,
+				    size_t ring_size, u32 *read_ptr,
+				    struct dchid_ring_recovery *rec,
+				    bool primary)
+{
+	int ret;
+
+	dchid_ring_rec_ensure_init(rec);
+	mutex_lock(&dchid->rx_ring_lock);
+	ret = dchid_drain_ring_buf(dchid, ring, ring_size, read_ptr, rec);
+	if (ret < 0 && dchid_ring_resync_buf(dchid, ring, ring_size, read_ptr,
+					     rec, primary))
+		ret = dchid_drain_ring_buf(dchid, ring, ring_size, read_ptr,
+					   rec);
+	mutex_unlock(&dchid->rx_ring_lock);
+	return ret;
 }
 
 static int dchid_scm_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
@@ -2248,15 +2580,19 @@ static void dchid_scm_recv_msg(void *cookie, u8 endpoint, u64 message)
 	}
 
 	if (message & DCHID_SCM_DOORBELL_IMM) {
-		ret = dchid_drain_ring(dchid);
-		if (ret < 0)
+		ret = dchid_drain_ring_recover(dchid, dchid->ring,
+					       dchid->ring_size,
+					       &dchid->ring_read,
+					       &dchid->ring_rec, true);
+		if (ret < 0 && __ratelimit(&dchid->ring_rec.err_rl))
 			dev_err(dchid->dev, "SCMMailbox immediate ring failed: %d\n", ret);
 	}
 	if (message & DCHID_SCM_DOORBELL_OPP) {
-		ret = dchid_drain_ring_buf(dchid, dchid->scm_opp_ring,
-					   DCHID_SCM_OPP_RING_SIZE,
-					   &dchid->scm_opp_read);
-		if (ret < 0)
+		ret = dchid_drain_ring_recover(dchid, dchid->scm_opp_ring,
+					       DCHID_SCM_OPP_RING_SIZE,
+					       &dchid->scm_opp_read,
+					       &dchid->scm_opp_rec, false);
+		if (ret < 0 && __ratelimit(&dchid->scm_opp_rec.err_rl))
 			dev_err(dchid->dev, "SCMMailbox opportunistic ring failed: %d\n", ret);
 	}
 }
@@ -2446,10 +2782,11 @@ static void dchid_handle_packet(void *cookie, size_t avail)
 	}
 
 	if (dchid_dispatch(dchid, &hdr, dchid->pkt_buf, true)) {
-		ret = dchid_drain_ring(dchid);
-		if (ret < 0 && dchid_ring_resync(dchid))
-			ret = dchid_drain_ring(dchid);
-		if (ret < 0)
+		ret = dchid_drain_ring_recover(dchid, dchid->ring,
+					       dchid->ring_size,
+					       &dchid->ring_read,
+					       &dchid->ring_rec, true);
+		if (ret < 0 && __ratelimit(&dchid->ring_rec.err_rl))
 			dev_err(dchid->dev, "Receive ring failed: %d\n", ret);
 	}
 
@@ -2522,6 +2859,7 @@ static void dchid_teardown(struct dockchannel_hid *dchid)
 	if (dchid->dc)
 		dockchannel_await(dchid->dc, NULL, NULL, 0);
 	dchid_scm_stop(dchid);
+	cancel_work_sync(&dchid->ring_recover_work);
 
 	/* Packet work can still queue interface creation; drain it first. */
 	for (i = 0; i < MAX_INTERFACES; i++) {
@@ -2570,6 +2908,10 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 	dchid->id_ready = !stm || !fwnode_device_is_available(stm);
 	fwnode_handle_put(stm);
 	mutex_init(&dchid->ring_mutex);
+	mutex_init(&dchid->rx_ring_lock);
+	INIT_WORK(&dchid->ring_recover_work, dchid_ring_recover_work);
+	dchid_ring_rec_init(&dchid->ring_rec);
+	dchid_ring_rec_init(&dchid->scm_opp_rec);
 	/* The M4 Pro (J616s) MTP uses the same 26.6.2 firmware transport as T8132. */
 	dchid->use_ring = of_device_is_compatible(dev->of_node, "apple,t6041-dockchannel-hid");
 	/*
