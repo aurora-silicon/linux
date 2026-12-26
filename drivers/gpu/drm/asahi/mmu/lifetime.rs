@@ -948,6 +948,17 @@ impl Vm {
             return self.drop_mappings_now(gem);
         };
         let mut state = lifetime.state.lock();
+        // Wait for in-flight mapping commits (so `current_bind_sequence()`
+        // observes any concurrent map) and for an idle close drain to finish
+        // rather than stealing `state.draining` from `unmap_user_ranges()`.
+        while state.commits != 0
+            || (state.closed
+                && !state.close_drained
+                && !state.cleanup_failed
+                && state.active == 0)
+        {
+            lifetime.changed.wait(&mut state);
+        }
         if VmLifetime::drop_mappings_already_drained(&state) {
             return Ok(());
         }
@@ -962,7 +973,7 @@ impl Vm {
                 bind_sequence,
             }, GFP_KERNEL)?;
         }
-        if state.active != 0 || state.draining {
+        if state.active != 0 || state.draining || (state.closed && !state.cleanup_failed) {
             return Ok(());
         }
         state.draining = true;
@@ -1075,6 +1086,9 @@ impl Vm {
         let mut failure = None;
         let mut close_succeeded = false;
         loop {
+            while state.commits != 0 {
+                lifetime.changed.wait(&mut state);
+            }
             let close = state.close_ranges.take();
             let mut unmaps = core::mem::take(&mut state.unmaps);
             let objects = core::mem::take(&mut state.objects);
@@ -1106,6 +1120,9 @@ impl Vm {
             state = lifetime.state.lock();
             if close_succeeded {
                 state.close_drained = true;
+            }
+            while state.commits != 0 {
+                lifetime.changed.wait(&mut state);
             }
             if !state.close_drained
                 && (state.close_ranges.is_some()
@@ -1451,5 +1468,167 @@ mod tests {
             kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
         }
         assert_eq!(lifetime.state.lock().active, 1);
+    }
+
+    #[test]
+    fn drop_mappings_and_drain_wait_for_commits_without_stealing_close_drain() {
+        #[pin_data]
+        struct CommitFinisher {
+            #[pin]
+            work: Work<Self>,
+            lifetime: Arc<VmLifetime>,
+            released: Arc<AtomicBool>,
+            finish_close: bool,
+            #[pin]
+            commit: Mutex<Option<MappingCommit>>,
+        }
+
+        impl_has_work! {
+            impl HasWork<Self> for CommitFinisher { self.work }
+        }
+
+        impl WorkItem for CommitFinisher {
+            type Pointer = Arc<Self>;
+
+            fn run(this: Arc<Self>) {
+                kernel::time::delay::fsleep(kernel::time::Delta::from_millis(5));
+                let commit = this.commit.lock().take();
+                this.released.store(true, Ordering::Release);
+                drop(commit);
+                if this.finish_close {
+                    kernel::time::delay::fsleep(kernel::time::Delta::from_millis(5));
+                    this.lifetime.finish_unmap_user_ranges(true);
+                }
+            }
+        }
+
+        let can_claim_drop_drain = |s: &State| {
+            s.active == 0 && !s.draining && (!s.closed || s.cleanup_failed)
+        };
+
+        // 1. Open VM waits for an active `MappingCommit` before snapshotting/draining.
+        let lifetime = VmLifetime::new().unwrap();
+        let commit = {
+            let mut state = lifetime.state.lock();
+            state.commits = 1;
+            MappingCommit {
+                lifetime: lifetime.clone(),
+            }
+        };
+        let released = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let w_lifetime = lifetime.clone();
+        let w_released = released.clone();
+        let worker = Arc::pin_init(
+            pin_init!(CommitFinisher {
+                work <- new_work!("asahi_mmu_lifetime_drop_commit_wait"),
+                lifetime: w_lifetime,
+                released: w_released,
+                finish_close: false,
+                commit <- new_mutex!(Some(commit), "drop commit wait"),
+            }),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        assert!(workqueue::system_dfl().enqueue(worker).is_ok());
+
+        {
+            let mut state = lifetime.state.lock();
+            while state.commits != 0
+                || (state.closed
+                    && !state.close_drained
+                    && !state.cleanup_failed
+                    && state.active == 0)
+            {
+                lifetime.changed.wait(&mut state);
+            }
+            assert!(released.load(Ordering::Acquire));
+            assert_eq!(state.commits, 0);
+            assert!(can_claim_drop_drain(&state));
+        }
+
+        // 2. While an idle `unmap_user_ranges()` waits on commits and drains,
+        // `drop_mappings()` waits until `close_drained` and never steals `draining`.
+        let closing = VmLifetime::new().unwrap();
+        let commit = {
+            let mut state = closing.state.lock();
+            state.blocked = true;
+            state.closed = true;
+            state.commits = 1;
+            assert!(!can_claim_drop_drain(&state));
+            MappingCommit {
+                lifetime: closing.clone(),
+            }
+        };
+        let released = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let w_closing = closing.clone();
+        let w_released = released.clone();
+        let worker = Arc::pin_init(
+            pin_init!(CommitFinisher {
+                work <- new_work!("asahi_mmu_lifetime_close_commit_wait"),
+                lifetime: w_closing,
+                released: w_released,
+                finish_close: true,
+                commit <- new_mutex!(Some(commit), "close commit wait"),
+            }),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        assert!(workqueue::system_dfl().enqueue(worker).is_ok());
+
+        {
+            let mut state = closing.state.lock();
+            while state.commits != 0
+                || (state.closed
+                    && !state.close_drained
+                    && !state.cleanup_failed
+                    && state.active == 0)
+            {
+                closing.changed.wait(&mut state);
+            }
+            assert!(released.load(Ordering::Acquire));
+            assert_eq!(state.commits, 0);
+            assert!(VmLifetime::drop_mappings_already_drained(&state));
+            assert!(!can_claim_drop_drain(&state));
+        }
+
+        // 3. `drain_mappings()` waits while `state.commits != 0`.
+        let draining = VmLifetime::new().unwrap();
+        let commit = {
+            let mut state = draining.state.lock();
+            state.draining = true;
+            state.commits = 1;
+            assert!(!can_claim_drop_drain(&state));
+            MappingCommit {
+                lifetime: draining.clone(),
+            }
+        };
+        let released = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let w_draining = draining.clone();
+        let w_released = released.clone();
+        let worker = Arc::pin_init(
+            pin_init!(CommitFinisher {
+                work <- new_work!("asahi_mmu_lifetime_drain_commit_wait"),
+                lifetime: w_draining,
+                released: w_released,
+                finish_close: false,
+                commit <- new_mutex!(Some(commit), "drain commit wait"),
+            }),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        assert!(workqueue::system_dfl().enqueue(worker).is_ok());
+
+        {
+            let mut state = draining.state.lock();
+            while state.commits != 0 {
+                draining.changed.wait(&mut state);
+            }
+            assert!(released.load(Ordering::Acquire));
+            assert_eq!(state.commits, 0);
+            state.draining = false;
+            state.closed = true;
+            state.cleanup_failed = true;
+            assert!(can_claim_drop_drain(&state));
+        }
     }
 }

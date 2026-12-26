@@ -809,6 +809,22 @@ int main(void) {
     assert(strstr(now,"utilisation_status valid\nutil_tiler_percent 30\nutil_renderer_percent 80\nutil_device_percent 57\n"
                       "pstate_status unsupported\npstate unsupported\nrequested_frequency_hz unsupported\n"));
     assert(strstr(now,"utilisation_source firmware-statistics-tag-0x13\nutilisation_samples 19\nutilisation_host_ns 123\n"));
+    /* G13/G14 on 27.2: the power controller's words, each with its own status. */
+    current=(struct asahi_qualified_stats){.util_status=1,.pstate_status=1,.device=80,.pstate=1,.achieved_frequency_hz=388800000,
+                                          .requested_status=1,.requested_frequency_hz=437400000,.power_status=1,.power_mw=1500,
+                                          .busy_status=3,.util_source=3};
+    agx_stats_show(NULL,&stats.attr,now);
+    assert(!strcmp(now,"utilisation_status valid\nutil_tiler_percent unsupported\nutil_renderer_percent unsupported\n"
+                       "util_device_percent 80\npstate_status valid\npstate 1\nrequested_frequency_hz 437400000\n"
+                       "achieved_frequency_hz 388800000\nbusy_ns unsupported\npower_mw 1500\ntemperature_raw unsupported\n"
+                       "utilisation_source firmware-power-controller\nutilisation_samples 0\nutilisation_host_ns 0\n"));
+    current.requested_frequency_hz=0;current.power_mw=0;
+    agx_stats_show(NULL,&stats.attr,now);
+    assert(strstr(now,"requested_frequency_hz 0\n") && strstr(now,"power_mw 0\n"));
+    current.util_status=current.pstate_status=current.requested_status=current.power_status=2;
+    agx_stats_show(NULL,&stats.attr,now);
+    assert(strstr(now,"util_device_percent unsupported\n") && strstr(now,"pstate stale\nrequested_frequency_hz stale\n"));
+    assert(strstr(now,"power_mw stale\n"));
     struct device dev;
     struct asahi_gpu_memory memory={0};
     void *handle=NULL;
@@ -949,6 +965,8 @@ fn write_power(_: &super::Firmware, f:&mut kernel::fmt::Formatter<'_>)->kernel::
     pieces += [line for line in header.splitlines() if line.startswith('typedef')]
     for signature in ['struct asahi_stats_snapshot', 'struct asahi_gpu_memory', 'struct asahi_stats_attribute']:
         pieces.append(item(source, signature) + ';')
+    # A baseline with qualified statistics calls the current formatter for them.
+    pieces.append('static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, char *buf);')
     pieces.append(item(baseline, 'static ssize_t agx_stats_show').replace('agx_stats_show(', 'old_agx_stats_show(', 1))
     pieces += [line for line in source.splitlines() if line.startswith('static DEFINE_MUTEX(asahi_limit_lock)')]
     for signature in ['static const char *asahi_stats_quality', 'static ssize_t agx_qualified_stats_show',

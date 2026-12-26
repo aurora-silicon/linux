@@ -74,7 +74,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 DCP = (ROOT / 'drivers/gpu/drm/apple/dcp.c').read_text()
 INTERNAL = (ROOT / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
-FABRIC = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
+FABRIC = ((ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text() + '\n' +
+          (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-tunnel.c').read_text())
 EFFECTS = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-effects.h').read_text()
 SESSION = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-session.h').read_text()
 TICKET = re.sub(r'^#include.*\n', '', (ROOT / 'drivers/gpu/drm/apple/afk-ticket.h').read_text(), flags=re.M)

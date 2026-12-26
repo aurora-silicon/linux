@@ -119,6 +119,8 @@ struct dcp_iboot {
 	bool sink_wait;
 	unsigned long sink_next;
 	unsigned long sink_deadline;
+	/* detect() closed the audio service of a sink that is gone */
+	bool audio_closed;
 	/* SET_MODE of cur_mode failed; the next plug sets it again */
 	bool mode_failed;
 	/* USB-C: connect the sink anew when it stopped answering */

@@ -316,6 +316,18 @@
 		clock-frequency = <24000000>;
 	};
 
+	/*
+	 * The USB controllers' suspend clock. The ADT does not give its rate.
+	 * T8140, T6040, T6050 and T8152 have 13 of its periods in a 16 kHz
+	 * period, so it is above 192 kHz and at most 208 kHz.
+	 */
+	clk_usb_suspend: clock-usb-suspend {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000>;
+		clock-output-names = "clk_usb_suspend";
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
