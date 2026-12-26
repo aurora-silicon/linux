@@ -11,6 +11,8 @@
  *  move struct usb_hub to this file.
  */
 
+#include <linux/jiffies.h>
+#include <linux/minmax.h>
 #include <linux/usb.h>
 #include <linux/usb/ch11.h>
 #include <linux/usb/hcd.h>
@@ -78,6 +80,7 @@ struct usb_hub {
 	struct delayed_work	leds;
 	struct delayed_work	init_work;
 	struct delayed_work	post_resume_work;
+	struct delayed_work	ss_reconnect_work;
 	struct delayed_work	prime_work;
 	bool			wakeup_primed;	/* next suspend wakes at once */
 	struct work_struct      events;
@@ -96,10 +99,18 @@ struct usb_hub {
  * @connector_node: firmware identity of the physical connector
  * @reconnect_hs: USB2 hub observed before its SuperSpeed connection
  * @reconnect_ss: SuperSpeed hub requesting that USB2 connection restart
+ * @reconnect_delayed: reconnect_ss waited for backoff or flap quiet time
  * @ss_reconnected: the current USB2 attachment already had its late-SS handover
  * @ss_reconnect_pending: consume the connection event from our own power cycle
+ * @ss_handover_seen: peer has received at least one explicit PHY lane handover
  * @ss_handover_generation: explicit SS lane handovers, under usb_port_peer_mutex
  * @ss_reconnect_generation: handover serviced by the last USB2 reconnect
+ * @ss_reconnect_attempted: @ss_last_reconnect holds a valid timestamp
+ * @ss_last_reconnect: jiffies of the last late-SS USB2 reconnect attempt
+ * @ss_reconnect_backoff: minimum jiffies before another late-SS USB2 reconnect
+ * @ss_disconnect_seen: @ss_last_disconnect holds a valid timestamp
+ * @ss_last_disconnect: jiffies of the last unexpected SS disconnect on this port
+ * @ss_flap_count: unexpected SS disconnects within USB_SS_FLAP_WINDOW
  * @connector: USB Type-C connector
  * @req: default pm qos request for hubs without port power control
  * @connect_type: port's connect type
@@ -144,17 +155,137 @@ struct usb_port {
 	unsigned int usb3_lpm_u2_permit:1;
 	bool disabled;
 	bool held_off;
+	bool reconnect_delayed;
 	bool ss_reconnected;
 	bool ss_reconnect_pending;
+	bool ss_handover_seen;
+	bool ss_reconnect_attempted;
+	bool ss_disconnect_seen;
 	u32 ss_handover_generation;
 	u32 ss_reconnect_generation;
+	unsigned int ss_flap_count;
+	unsigned long ss_last_reconnect;
+	unsigned long ss_reconnect_backoff;
+	unsigned long ss_last_disconnect;
 };
 
-/* usb_port_peer_mutex protects the peer and both handover counters. */
+#define USB_SS_FLAP_WINDOW		(30 * HZ)
+#define USB_SS_FLAP_THRESHOLD		2
+#define USB_SS_RECONNECT_EFFECT_WINDOW	(5 * HZ)
+#define USB_SS_RECONNECT_MIN_BACKOFF	(10 * HZ)
+#define USB_SS_RECONNECT_MAX_BACKOFF	(300 * HZ)
+#define USB_SS_RECONNECT_STABLE_TIME	(60 * HZ)
+
+/* usb_port_peer_mutex protects the peer and all late-SS handover state. */
 static inline bool usb_port_ss_reconnect_done(const struct usb_port *port)
 {
 	return port->ss_reconnected && port->peer &&
 	       port->ss_reconnect_generation == port->peer->ss_handover_generation;
+}
+
+static inline bool usb_port_ss_is_flapping(const struct usb_port *ss_port,
+					   unsigned long now)
+{
+	if (!ss_port || !ss_port->ss_disconnect_seen)
+		return false;
+	if (time_after_eq(now, ss_port->ss_last_disconnect + USB_SS_FLAP_WINDOW))
+		return false;
+	return ss_port->ss_flap_count >= USB_SS_FLAP_THRESHOLD;
+}
+
+static inline bool usb_port_ss_reconnect_backed_off(const struct usb_port *port,
+						    unsigned long now)
+{
+	if (!port->ss_reconnect_attempted || !port->ss_reconnect_backoff)
+		return false;
+	return time_before(now, port->ss_last_reconnect + port->ss_reconnect_backoff);
+}
+
+static inline unsigned long usb_port_ss_reconnect_delay_at(const struct usb_port *port,
+							   unsigned long now)
+{
+	unsigned long delay = 0;
+
+	if (usb_port_ss_reconnect_backed_off(port, now))
+		delay = (port->ss_last_reconnect + port->ss_reconnect_backoff) - now;
+	if (usb_port_ss_is_flapping(port->peer, now)) {
+		unsigned long flap_delay =
+			(port->peer->ss_last_disconnect + USB_SS_FLAP_WINDOW) - now;
+
+		if (flap_delay > delay)
+			delay = flap_delay;
+	}
+	return delay;
+}
+
+static inline void usb_port_ss_disconnect_event(struct usb_port *ss_port,
+						unsigned long now)
+{
+	struct usb_port *hs_peer;
+
+	if (!ss_port->is_superspeed || ss_port->held_off || ss_port->disabled)
+		return;
+
+	if (ss_port->ss_disconnect_seen &&
+	    time_before(now, ss_port->ss_last_disconnect + USB_SS_FLAP_WINDOW))
+		ss_port->ss_flap_count++;
+	else
+		ss_port->ss_flap_count = 1;
+	ss_port->ss_last_disconnect = now;
+	ss_port->ss_disconnect_seen = true;
+
+	/*
+	 * An unexpected SS drop right after our USB2 power cycle means the
+	 * reconnect destabilized the dock; mark SS flapping immediately.
+	 */
+	hs_peer = ss_port->peer;
+	if (hs_peer && hs_peer->ss_reconnect_attempted &&
+	    time_before(now, hs_peer->ss_last_reconnect + USB_SS_RECONNECT_EFFECT_WINDOW) &&
+	    ss_port->ss_flap_count < USB_SS_FLAP_THRESHOLD)
+		ss_port->ss_flap_count = USB_SS_FLAP_THRESHOLD;
+}
+
+static inline void usb_port_ss_reconnect_advance_backoff(struct usb_port *port,
+							 unsigned long now)
+{
+	bool recent_reconnect = port->ss_reconnect_attempted &&
+		time_before(now, port->ss_last_reconnect + USB_SS_RECONNECT_STABLE_TIME);
+	bool recent_ss_drop = port->peer && port->peer->ss_disconnect_seen &&
+		time_before(now, port->peer->ss_last_disconnect + USB_SS_FLAP_WINDOW);
+
+	if (port->ss_reconnect_attempted && (recent_reconnect || recent_ss_drop)) {
+		unsigned long next = port->ss_reconnect_backoff ?
+			port->ss_reconnect_backoff * 2 : USB_SS_RECONNECT_MIN_BACKOFF;
+
+		port->ss_reconnect_backoff = min_t(unsigned long, next,
+						   USB_SS_RECONNECT_MAX_BACKOFF);
+	} else {
+		port->ss_reconnect_backoff = USB_SS_RECONNECT_MIN_BACKOFF;
+	}
+	port->ss_last_reconnect = now;
+	port->ss_reconnect_attempted = true;
+}
+
+static inline void usb_port_ss_reconnect_record(struct usb_port *port,
+						u32 handover,
+						unsigned long start,
+						unsigned long now)
+{
+	port->ss_reconnected = true;
+	/* An older in-flight cycle cannot consume a newer lane handover. */
+	port->ss_reconnect_generation = handover;
+	port->ss_reconnect_pending = true;
+
+	/*
+	 * If an unexpected SS disconnect already happened while we were
+	 * powering USB2 off, mark SS flapping immediately.
+	 */
+	if (port->peer && port->peer->ss_disconnect_seen &&
+	    time_after_eq(port->peer->ss_last_disconnect, start) &&
+	    port->peer->ss_flap_count < USB_SS_FLAP_THRESHOLD)
+		port->peer->ss_flap_count = USB_SS_FLAP_THRESHOLD;
+
+	usb_port_ss_reconnect_advance_backoff(port, now);
 }
 
 static inline bool usb_port_may_queue_ss_reconnect(const struct usb_port *port,
@@ -165,22 +296,48 @@ static inline bool usb_port_may_queue_ss_reconnect(const struct usb_port *port,
 }
 
 /* Caller holds the hub lock and usb_port_peer_mutex. */
-static inline void usb_port_ss_reconnect_event(struct usb_port *port, u16 status, u16 change)
+static inline void usb_port_ss_reconnect_event_at(struct usb_port *port, u16 status,
+						  u16 change, unsigned long now)
 {
+	bool phy_managed;
+
 	if (port->held_off ||
 	    (port->ss_reconnect_pending && !(status & USB_PORT_STAT_CONNECTION) &&
 	     !(change & USB_PORT_STAT_C_CONNECTION)))
 		return;
+	/*
+	 * On a PHY-managed connector, physical unplug/replug and explicit lane
+	 * handovers advance peer->ss_handover_generation. Keep ss_reconnected
+	 * latched across USB2 bounces within the same generation so a dock
+	 * resetting itself cannot re-arm another USB2 power cycle.
+	 */
+	phy_managed = port->peer &&
+		(port->peer->ss_handover_seen || port->peer->ss_handover_generation != 0);
+	if (phy_managed) {
+		port->ss_reconnect_pending = false;
+		return;
+	}
+	/* Ignore a secondary USB2 bounce right after our own power cycle. */
+	if (port->ss_reconnect_attempted &&
+	    time_before(now, port->ss_last_reconnect + USB_SS_RECONNECT_EFFECT_WINDOW)) {
+		port->ss_reconnect_pending = false;
+		return;
+	}
 	if (!(status & USB_PORT_STAT_CONNECTION) ||
 	    (!port->ss_reconnect_pending && (change & USB_PORT_STAT_C_CONNECTION)))
 		port->ss_reconnected = false;
 	port->ss_reconnect_pending = false;
 }
 
+static inline void usb_port_ss_reconnect_event(struct usb_port *port, u16 status, u16 change)
+{
+	usb_port_ss_reconnect_event_at(port, status, change, jiffies);
+}
+
 /* A late SS hub may restart only the same, still-live USB3-capable USB2 hub. */
-static inline bool usb_port_needs_ss_reconnect(const struct usb_port *port,
-					       const struct usb_device *hs,
-					       const struct usb_device *ss)
+static inline bool usb_port_ss_reconnect_eligible(const struct usb_port *port,
+						  const struct usb_device *hs,
+						  const struct usb_device *ss)
 {
 	return hs && ss && !usb_port_ss_reconnect_done(port) && !port->is_superspeed &&
 	       port->child == hs && port->peer &&
@@ -192,6 +349,22 @@ static inline bool usb_port_needs_ss_reconnect(const struct usb_port *port,
 	       ss->speed >= USB_SPEED_SUPER &&
 	       hs->descriptor.bDeviceClass == USB_CLASS_HUB &&
 	       ss->descriptor.bDeviceClass == USB_CLASS_HUB;
+}
+
+static inline bool usb_port_needs_ss_reconnect_at(const struct usb_port *port,
+						  const struct usb_device *hs,
+						  const struct usb_device *ss,
+						  unsigned long now)
+{
+	return usb_port_ss_reconnect_eligible(port, hs, ss) &&
+	       !usb_port_ss_reconnect_delay_at(port, now);
+}
+
+static inline bool usb_port_needs_ss_reconnect(const struct usb_port *port,
+					       const struct usb_device *hs,
+					       const struct usb_device *ss)
+{
+	return usb_port_needs_ss_reconnect_at(port, hs, ss, jiffies);
 }
 
 #define to_usb_port(_dev) \
@@ -260,4 +433,5 @@ static inline int hub_port_debounce_be_stable(struct usb_hub *hub,
 
 #if IS_ENABLED(CONFIG_KUNIT)
 unsigned long usb_hub_id_quirks(struct usb_interface *intf);
+void hub_reconnect_ss_peer(struct usb_hub *hub);
 #endif

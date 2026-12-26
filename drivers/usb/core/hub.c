@@ -753,6 +753,7 @@ void usb_kick_hub_wq(struct usb_device *hdev)
 	if (hub)
 		kick_hub_wq(hub);
 }
+EXPORT_SYMBOL_IF_KUNIT(usb_kick_hub_wq);
 
 /*
  * Let the USB core know that a USB 3.0 device has sent a Function Wake Device
@@ -1092,7 +1093,49 @@ enum hub_activation_type {
 	HUB_POST_RESET, HUB_RESUME, HUB_RESET_RESUME,
 };
 
-static void hub_reconnect_ss_peer(struct usb_hub *hub)
+static void hub_ss_reconnect_retry_work(struct work_struct *ws)
+{
+	struct usb_hub *hub = container_of(ws, struct usb_hub,
+					   ss_reconnect_work.work);
+
+	kick_hub_wq(hub);
+}
+
+/* Caller holds usb_port_peer_mutex. */
+static void hub_schedule_ss_reconnect(struct usb_hub *hub, unsigned long now)
+{
+	unsigned long min_delay = 0;
+	bool found = false;
+
+	if (hub->disconnected)
+		return;
+
+	for (int i = 0; i < hub->hdev->maxchild; i++) {
+		struct usb_port *port = hub->ports[i];
+		unsigned long delay;
+
+		if (!port || !port->reconnect_ss)
+			continue;
+		delay = usb_port_ss_reconnect_delay_at(port, now);
+		if (delay)
+			port->reconnect_delayed = true;
+		if (!found || delay < min_delay) {
+			min_delay = delay;
+			found = true;
+		}
+	}
+	if (!found)
+		return;
+	if (!min_delay) {
+		cancel_delayed_work(&hub->ss_reconnect_work);
+		kick_hub_wq(hub);
+		return;
+	}
+	mod_delayed_work(system_freezable_power_efficient_wq,
+			 &hub->ss_reconnect_work, min_delay);
+}
+
+VISIBLE_IF_KUNIT void hub_reconnect_ss_peer(struct usb_hub *hub)
 {
 	struct usb_device *ss = hub->hdev;
 	struct usb_device *old_hs = NULL, *old_ss = NULL;
@@ -1122,15 +1165,18 @@ static void hub_reconnect_ss_peer(struct usb_hub *hub)
 		/* A new SS attachment supersedes a request the USB2 worker has not read. */
 		old_hs = peer->reconnect_hs;
 		old_ss = peer->reconnect_ss;
+		if (old_hs != peer->child)
+			peer->reconnect_delayed = false;
 		peer->reconnect_hs = usb_get_dev(peer->child);
 		peer->reconnect_ss = usb_get_dev(ss);
 	}
-	kick_hub_wq(hs_hub);
+	hub_schedule_ss_reconnect(hs_hub, jiffies);
 unlock:
 	mutex_unlock(&usb_port_peer_mutex);
 	usb_put_dev(old_hs);
 	usb_put_dev(old_ss);
 }
+EXPORT_SYMBOL_IF_KUNIT(hub_reconnect_ss_peer);
 
 static void hub_init_func2(struct work_struct *ws);
 static void hub_init_func3(struct work_struct *ws);
@@ -1926,6 +1972,8 @@ static void hub_disconnect(struct usb_interface *intf)
 
 	mutex_unlock(&usb_port_peer_mutex);
 
+	cancel_delayed_work_sync(&hub->ss_reconnect_work);
+
 	if (hub->hdev->speed == USB_SPEED_HIGH)
 		highspeed_hubs--;
 
@@ -2070,6 +2118,7 @@ static int hub_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	INIT_DELAYED_WORK(&hub->leds, led_work);
 	INIT_DELAYED_WORK(&hub->init_work, NULL);
 	INIT_DELAYED_WORK(&hub->post_resume_work, hub_post_resume);
+	INIT_DELAYED_WORK(&hub->ss_reconnect_work, hub_ss_reconnect_retry_work);
 	INIT_DELAYED_WORK(&hub->prime_work, hub_prime_wakeup);
 	INIT_WORK(&hub->events, hub_event);
 	INIT_LIST_HEAD(&hub->onboard_devs);
@@ -2316,6 +2365,7 @@ int usb_hub_port_power_off(struct usb_device *hdev, int port1)
 	port_dev->held_off = !disabled;
 	if (port_dev->is_superspeed && !disabled) {
 		guard(mutex)(&usb_port_peer_mutex);
+		port_dev->ss_handover_seen = true;
 		port_dev->ss_handover_generation++;
 	}
 	/* Nothing hub_wq still has queued for the port applies to it off. */
@@ -5872,9 +5922,15 @@ static void hub_port_connect(struct usb_hub *hub, int port1, u16 portstatus,
 	static int unreliable_port = -1;
 	bool retry_locked;
 
-	/* Consume our own reconnect once; physical changes start a new attachment. */
-	scoped_guard(mutex, &usb_port_peer_mutex)
-		usb_port_ss_reconnect_event(port_dev, portstatus, portchange);
+	/* Consume our own reconnect once; track unexpected SS drops for flap detection. */
+	scoped_guard(mutex, &usb_port_peer_mutex) {
+		unsigned long now = jiffies;
+
+		if (!port_dev->is_superspeed)
+			usb_port_ss_reconnect_event_at(port_dev, portstatus, portchange, now);
+		else if (udev)
+			usb_port_ss_disconnect_event(port_dev, now);
+	}
 
 	/* Disconnect any existing devices under this port */
 	if (udev) {
@@ -6349,40 +6405,162 @@ static void port_event(struct usb_hub *hub, int port1)
 		hub_port_connect_change(hub, port1, portstatus, portchange);
 }
 
+static bool usb_dev_is_mass_storage(const struct usb_device *udev)
+{
+	const struct usb_host_config *config;
+	unsigned int i, j;
+
+	if (READ_ONCE(udev->state) == USB_STATE_NOTATTACHED)
+		return false;
+	if (udev->descriptor.bDeviceClass == USB_CLASS_MASS_STORAGE)
+		return true;
+
+	config = udev->actconfig;
+	if (config) {
+		unsigned int nintf = min_t(unsigned int,
+					   config->desc.bNumInterfaces,
+					   USB_MAXINTERFACES);
+
+		for (i = 0; i < nintf; i++) {
+			const struct usb_interface *intf = config->interface[i];
+			const struct usb_interface_cache *intfc;
+
+			if (intf) {
+				if (intf->cur_altsetting &&
+				    intf->cur_altsetting->desc.bInterfaceClass ==
+				    USB_CLASS_MASS_STORAGE)
+					return true;
+				for (j = 0; j < intf->num_altsetting; j++) {
+					if (intf->altsetting[j].desc.bInterfaceClass ==
+					    USB_CLASS_MASS_STORAGE)
+						return true;
+				}
+				continue;
+			}
+
+			intfc = config->intf_cache[i];
+			if (!intfc)
+				continue;
+			for (j = 0; j < intfc->num_altsetting; j++) {
+				if (intfc->altsetting[j].desc.bInterfaceClass ==
+				    USB_CLASS_MASS_STORAGE)
+					return true;
+			}
+		}
+		return false;
+	}
+
+	if (!udev->config)
+		return false;
+
+	for (unsigned int c = 0; c < udev->descriptor.bNumConfigurations; c++) {
+		unsigned int nintf;
+
+		config = &udev->config[c];
+		nintf = min_t(unsigned int, config->desc.bNumInterfaces,
+			      USB_MAXINTERFACES);
+		for (i = 0; i < nintf; i++) {
+			const struct usb_interface_cache *intfc =
+				config->intf_cache[i];
+
+			if (!intfc)
+				continue;
+			for (j = 0; j < intfc->num_altsetting; j++) {
+				if (intfc->altsetting[j].desc.bInterfaceClass ==
+				    USB_CLASS_MASS_STORAGE)
+					return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+/* Caller holds usb_lock_device(udev); recurses strictly parent-to-child. */
+static bool usb_dev_has_mass_storage_locked(struct usb_device *udev)
+{
+	struct usb_device *child;
+	int port1;
+
+	if (usb_dev_is_mass_storage(udev))
+		return true;
+	if (!usb_hub_to_struct_hub(udev))
+		return false;
+
+	usb_hub_for_each_child(udev, port1, child) {
+		bool found;
+
+		usb_lock_device(child);
+		found = usb_dev_has_mass_storage_locked(child);
+		usb_unlock_device(child);
+		if (found)
+			return true;
+	}
+
+	return false;
+}
+
+static bool usb_dev_has_mass_storage(struct usb_device *udev)
+{
+	bool found;
+
+	usb_lock_device(udev);
+	found = usb_dev_has_mass_storage_locked(udev);
+	usb_unlock_device(udev);
+	return found;
+}
+
 /* Process on the USB2 parent's worker: never nest the two peer hub locks. */
-static void hub_port_reconnect_ss(struct usb_hub *hub, int port1)
+static bool hub_port_reconnect_ss(struct usb_hub *hub, int port1)
 {
 	struct usb_port *port = hub->ports[port1 - 1];
-	struct usb_device *hs, *ss;
+	struct usb_device *hs = NULL, *ss = NULL;
+	unsigned long start;
 	u32 handover = 0;
-	bool reconnect;
+	bool reconnect = false;
+	bool delayed = false;
 	int ret;
 
 	scoped_guard(mutex, &usb_port_peer_mutex) {
+		if (!port->reconnect_ss)
+			return false;
+		if (usb_port_ss_reconnect_eligible(port, port->reconnect_hs,
+						   port->reconnect_ss)) {
+			if (usb_port_ss_reconnect_delay_at(port, jiffies)) {
+				port->reconnect_delayed = true;
+				return true;
+			}
+			reconnect = true;
+			delayed = port->reconnect_delayed;
+			handover = port->peer->ss_handover_generation;
+		}
 		hs = port->reconnect_hs;
 		ss = port->reconnect_ss;
 		port->reconnect_hs = NULL;
 		port->reconnect_ss = NULL;
-		if (!ss)
-			return;
-		reconnect = usb_port_needs_ss_reconnect(port, hs, ss);
-		if (reconnect)
-			handover = port->peer->ss_handover_generation;
+		port->reconnect_delayed = false;
 	}
 	if (!reconnect)
 		goto out;
+	if (delayed && usb_dev_has_mass_storage(hs)) {
+		dev_info(&port->dev,
+			 "skipping delayed USB2 hub reconnect with mass storage attached\n");
+		goto out;
+	}
 
 	dev_info(&port->dev, "reconnecting USB2 hub after late SuperSpeed connection\n");
+	start = jiffies;
 	ret = usb_hub_port_power_off(hub->hdev, port1);
-	if (ret)
+	if (ret) {
+		if (ret < 0) {
+			guard(mutex)(&usb_port_peer_mutex);
+			usb_port_ss_reconnect_advance_backoff(port, jiffies);
+		}
 		goto report;
-	/* Power loss can reconnect the SS half too; it must not start a loop. */
-	scoped_guard(mutex, &usb_port_peer_mutex) {
-		port->ss_reconnected = true;
-		/* An older in-flight cycle cannot consume a newer lane handover. */
-		port->ss_reconnect_generation = handover;
-		port->ss_reconnect_pending = true;
 	}
+	/* Power loss can reconnect the SS half too; it must not start a loop. */
+	scoped_guard(mutex, &usb_port_peer_mutex)
+		usb_port_ss_reconnect_record(port, handover, start, jiffies);
 
 	/* A transient control-transfer error must not strand the powered-off hub. */
 	for (int retry = 0; retry < 5; retry++) {
@@ -6398,6 +6576,7 @@ report:
  out:
 	usb_put_dev(hs);
 	usb_put_dev(ss);
+	return false;
 }
 
 static void hub_event(struct work_struct *work)
@@ -6461,8 +6640,16 @@ static void hub_event(struct work_struct *work)
 	}
 
 	/* Each request pins both observed devices and is consumed only once. */
-	for (i = 1; i <= hdev->maxchild; i++)
-		hub_port_reconnect_ss(hub, i);
+	{
+		bool deferred = false;
+
+		for (i = 1; i <= hdev->maxchild; i++)
+			deferred |= hub_port_reconnect_ss(hub, i);
+		if (deferred) {
+			guard(mutex)(&usb_port_peer_mutex);
+			hub_schedule_ss_reconnect(hub, jiffies);
+		}
+	}
 
 	/* deal with port status changes */
 	for (i = 1; i <= hdev->maxchild; i++) {
