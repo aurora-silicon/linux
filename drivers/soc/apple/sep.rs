@@ -42,6 +42,7 @@ mod keybag_identity;
 mod os_identity;
 mod pm;
 mod pnon;
+mod attest_probe;
 mod pnon_dev;
 mod profile;
 mod proto;
@@ -650,6 +651,10 @@ struct SepData {
     pnon_signed: Atomic<bool>,
     #[pin]
     pnon_owner: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
+    // /dev/sep-attest-probe (see `attest_probe`): read-only attestation probe.
+    #[pin]
+    attest_probe_dev: Mutex<Option<shim::BioChardev>>,
+    attest_probe_open: Atomic<bool>,
     #[pin]
     hibe_rx: Mutex<hibe::Exchange>,
     #[pin]
@@ -1176,6 +1181,8 @@ impl SepData {
                 pnon_txn: Atomic::new(pnon_dev::TxnState::Idle as u32),
                 pnon_signed: Atomic::new(false),
                 pnon_owner <- new_mutex!(None),
+                attest_probe_dev <- new_mutex!(None),
+                attest_probe_open: Atomic::new(false),
                 hibe_rx <- new_mutex!(hibe::Exchange::new()),
                 hibe_wq <- new_condvar!("SepData::hibe_wq"),
                 hibernating: Atomic::new(false),
@@ -1731,6 +1738,7 @@ impl SepData {
         // While the mailbox still takes requests: a boot-policy transaction
         // an open /dev/sep-pnon left behind is reset, its owner context
         // deleted.
+        self.attest_probe_unbind();
         self.pnon_unbind();
         self.shutting_down.store(true, Relaxed);
         {
