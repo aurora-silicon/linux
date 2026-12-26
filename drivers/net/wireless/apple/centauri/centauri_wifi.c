@@ -6410,7 +6410,10 @@ void centauri_wifi_get_country(const struct centauri_wifi *wifi, u8 out[3])
 	out[2] = 0;
 }
 
-/* The station's channel number while it is connected, else 0. */
+/*
+ * The station's channel number while it is connected, else 0. Also 0 on 6 GHz,
+ * where the numbers mean other channels than on 2.4 and 5 GHz.
+ */
 unsigned int centauri_wifi_station_channel(const struct centauri_wifi *wifi)
 {
 	const struct ieee80211_channel *chan;
@@ -6418,7 +6421,9 @@ unsigned int centauri_wifi_station_channel(const struct centauri_wifi *wifi)
 	if (!wifi || !READ_ONCE(wifi->connected))
 		return 0;
 	chan = READ_ONCE(wifi->connect_channel);
-	return chan ? ieee80211_frequency_to_channel(chan->center_freq) : 0;
+	if (!chan || chan->band == NL80211_BAND_6GHZ)
+		return 0;
+	return ieee80211_frequency_to_channel(chan->center_freq);
 }
 
 u16 centauri_wifi_index_read(struct centauri_wifi *wifi, unsigned int array,
