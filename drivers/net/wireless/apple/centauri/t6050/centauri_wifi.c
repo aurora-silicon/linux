@@ -18,6 +18,7 @@
 #include <net/sock.h>
 #include "centauri_t6050.h"
 #include "../centauri_eht.h"
+#include "../centauri_ps.h"
 
 #define CR_BASE 0x100000
 #define TR_BASE 0x400000
@@ -95,15 +96,6 @@ struct centauri_wifi_disconnect_receipt {
 	u16 status;
 	u32 reply_command;
 	int command_error, error;
-};
-
-/*
- * One data direction's frames since start, for the power save guard. A window
- * counted under another ps_gen (gen) starts over.
- */
-struct centauri_wifi_ps_window {
-	unsigned long start, last_unicast;
-	unsigned int frames, gen;
 };
 
 struct centauri_t6050_wifi {
@@ -235,8 +227,7 @@ struct centauri_t6050_wifi {
 	/* Frames seen in the current window, under data_rx_lock and data_tx_lock. */
 	struct centauri_wifi_ps_window ps_rx, ps_tx;
 	/* Last traffic sample and the current hold deadline, under wifi->lock. */
-	unsigned long ps_frames, ps_sampled_at, ps_until;
-	bool ps_long_hold; /* Only volume holds allow rate-based renewal. */
+	struct centauri_wifi_ps_hold ps_hold;
 	struct delayed_work ps_work;
 };
 
@@ -1007,50 +998,6 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 		netif_wake_queue(wifi->netdev);
 }
 
-/*
- * A request and reply may never fill a window. Count unicast traffic in
- * both directions within PS_WINDOW as a short exchange in either order.
- * A one-way keepalive or group discovery alone cannot renew a hold this way.
- */
-#define PS_WINDOW (HZ / 4)
-#define PS_BUSY_FRAMES 64
-#define PS_IDLE_FRAMES 32
-#define PS_IDLE_TIME (2 * HZ)
-#define PS_SAMPLE (HZ / 2)
-
-#define PS_EXCHANGE_TIME msecs_to_jiffies(100)
-#define PS_EXCHANGE BIT(0)
-#define PS_BURST BIT(1)
-
-static int ps_activity(struct centauri_wifi_ps_window *window,
-		       const struct centauri_wifi_ps_window *other, unsigned int gen,
-		       unsigned long now, unsigned int frames, bool unicast)
-{
-	bool exchange = false;
-
-	if (unicast) {
-		unsigned long last;
-
-		/*
-		 * Each direction owns its timestamp. A simultaneous unrelated
-		 * packet can be missed; this hint never nests the ring locks.
-		 */
-		WRITE_ONCE(window->last_unicast, now);
-		last = READ_ONCE(other->last_unicast);
-		exchange = last && now - last <= PS_WINDOW;
-	}
-	if (window->gen != gen || time_after(now, window->start + PS_WINDOW)) {
-		window->start = now;
-		window->frames = 0;
-		window->gen = gen;
-	}
-	window->frames += frames;
-	if (window->frames < PS_BUSY_FRAMES)
-		return exchange ? PS_EXCHANGE : 0;
-	window->frames = 0;
-	return PS_BURST;
-}
-
 /* Caller holds that direction's lock. */
 static void ps_note(struct centauri_t6050_wifi *wifi,
 		    struct centauri_wifi_ps_window *window, unsigned int frames,
@@ -1058,12 +1005,13 @@ static void ps_note(struct centauri_t6050_wifi *wifi,
 {
 	struct centauri_wifi_ps_window *other =
 		window == &wifi->ps_tx ? &wifi->ps_rx : &wifi->ps_tx;
+	bool tx_pair = window == &wifi->ps_tx;
 	int activity;
 
 	if (!READ_ONCE(wifi->ps_user))
 		return;
-	activity = ps_activity(window, other, READ_ONCE(wifi->ps_gen), jiffies,
-			       frames, unicast);
+	activity = centauri_ps_activity(window, other, READ_ONCE(wifi->ps_gen),
+					jiffies, frames, unicast, tx_pair);
 	if (!activity || (atomic_read(&wifi->ps_pending) & activity))
 		return;
 	/* Publish before checking the hold, paired with ps_end_hold(). */
@@ -3812,39 +3760,12 @@ static void ps_end_hold(struct centauri_t6050_wifi *wifi)
 		mod_delayed_work(system_percpu_wq, &wifi->ps_work, 0);
 }
 
-/*
- * Match mac80211's default dynamic PS timeout for sparse exchanges. Only a
- * volume burst starts the longer hold. Keep its rate-based renewal, but
- * never let a lone exchange renew it for another two seconds.
- */
 static unsigned long ps_delay(struct centauri_t6050_wifi *wifi, unsigned long now,
 			      unsigned long frames, int activity)
 {
-	unsigned long elapsed = now - wifi->ps_sampled_at;
-	unsigned long age;
-
-	if (!wifi->ps_suppressed) {
-		wifi->ps_long_hold = false;
-		wifi->ps_until = now;
-	}
-	if ((activity & PS_BURST) ||
-	    (wifi->ps_long_hold && elapsed &&
-	     (frames - wifi->ps_frames) * HZ >= PS_IDLE_FRAMES * elapsed)) {
-		wifi->ps_long_hold = true;
-		wifi->ps_until = now + PS_IDLE_TIME;
-	} else if (activity & PS_EXCHANGE) {
-		/* Include time spent waiting for the worker or the mutex. */
-		age = min(now - READ_ONCE(wifi->ps_rx.last_unicast),
-			  now - READ_ONCE(wifi->ps_tx.last_unicast));
-		if (age < PS_EXCHANGE_TIME &&
-		    time_after(now + PS_EXCHANGE_TIME - age, wifi->ps_until)) {
-			wifi->ps_long_hold = false;
-			wifi->ps_until = now + PS_EXCHANGE_TIME - age;
-		}
-	}
-	if (time_before(now, wifi->ps_until))
-		return min(PS_SAMPLE, wifi->ps_until - now);
-	return 0;
+	return centauri_ps_delay(&wifi->ps_hold, wifi->ps_suppressed,
+				 &wifi->ps_rx, &wifi->ps_tx, now, frames,
+				 activity);
 }
 
 /*
@@ -3888,8 +3809,8 @@ static void ps_worker(struct work_struct *work)
 		else if (wifi->connected)
 			delay = PS_SAMPLE;
 	}
-	wifi->ps_frames = frames;
-	wifi->ps_sampled_at = now;
+	wifi->ps_hold.frames = frames;
+	wifi->ps_hold.sampled_at = now;
 	if (delay) {
 		unsigned long spent = jiffies - now;
 
