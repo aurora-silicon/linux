@@ -127,6 +127,29 @@ impl SksProbe {
     }
 }
 
+/// Computes the reply timeout for an SKS exchange given the key-store dialect,
+/// request image size, and caller-specified floor.
+pub(crate) const fn sks_exchange_timeout_ms(
+    key_store: profile::KeyStore,
+    image_len: usize,
+    floor_ms: time::Msecs,
+) -> time::Msecs {
+    let sized_ms = sks_timeout_for(image_len);
+    // The 13.5 key store is given a 0x1770 (6000 ms) wait per delivered
+    // request. On a j313 a CREATE took 1.6 s and a COPY 1.66 s, close enough
+    // to the 2 s base that a slow one would be abandoned mid-way through its
+    // xART writes.
+    let floor_ms = match key_store {
+        profile::KeyStore::Sepos13 { .. } if floor_ms < SKS_TIMEOUT_13_MS => SKS_TIMEOUT_13_MS,
+        _ => floor_ms,
+    };
+    if sized_ms < floor_ms {
+        floor_ms
+    } else {
+        sized_ms
+    }
+}
+
 impl SepData {
     pub(crate) fn on_sks(&self, msg: Message) {
         let action = {
@@ -239,21 +262,7 @@ impl SepData {
             return None;
         }
 
-        let sized_ms = sks_timeout_for(img.len());
-        // The 13.5 key store is given a 0x1770 (6000 ms) wait per delivered
-        // request.
-        // On a j313 a CREATE took
-        // 1.6 s and a COPY 1.66 s, close enough to the 2 s base that a slow
-        // one would be abandoned mid-way through its xART writes.
-        let floor_ms = match self.profile.key_store {
-            profile::KeyStore::Sepos13 { .. } if floor_ms < SKS_TIMEOUT_13_MS => SKS_TIMEOUT_13_MS,
-            _ => floor_ms,
-        };
-        let timeout_ms = if sized_ms < floor_ms {
-            floor_ms
-        } else {
-            sized_ms
-        };
+        let timeout_ms = sks_exchange_timeout_ms(self.profile.key_store, img.len(), floor_ms);
         let _window = boot_policy
             .then(|| crate::xart_guard::BootPolicyWindow::open(timeout_ms.saturating_mul(2)));
         self.sks_arm();
@@ -928,6 +937,16 @@ impl SepData {
             Ok(r) => self.sks_exchange(r.name, r.msg, &r.img),
             Err(_) => None,
         }
+    }
+
+    /// As [`SepData::sks_send`], with the ref-key timeout floor
+    /// (`SKS_TIMEOUT_REFKEY_MS`) so boot-time `PERFORM_OPERATION` (`oc` create
+    /// and `oecd` unseal) on Variant5 SEPs is not prematurely abandoned at 2 s
+    /// while xART/boot I/O is active
+    /// (https://github.com/aurora-silicon/linux/issues/7193).
+    pub(crate) fn sks_send_refkey(&self, req: Result<SksRequest>) -> Option<SksOutcome> {
+        let r = req.ok()?;
+        self.sks_exchange_patient(r.name, r.msg, &r.img, SKS_TIMEOUT_REFKEY_MS, true, false)
     }
 
     /// As [`SepData::sks_send`], in the xART guard's boot-policy window.
@@ -1868,5 +1887,30 @@ mod tests {
         assert_eq!(h.wedged.load(Acquire), 0);
         assert_eq!(*h.ool.lock(), [0u8; 16]);
         Ok(())
+    }
+
+    #[test]
+    fn refkey_perform_operation_gets_extended_timeout_on_variant5() {
+        let v5 = profile::KeyStore::Variant5;
+        let s13 = profile::KeyStore::Sepos13 {
+            cpx_encryption_mode: 2,
+        };
+
+        // Small non-refkey Variant5 exchanges keep the 2 s base timeout.
+        assert_eq!(sks_exchange_timeout_ms(v5, 64, 0), SKS_TIMEOUT_MS);
+        // Boot-time ref-key PERFORM_OPERATION gets the 6 s floor on Variant5.
+        assert_eq!(
+            sks_exchange_timeout_ms(v5, 64, SKS_TIMEOUT_REFKEY_MS),
+            SKS_TIMEOUT_13_MS
+        );
+        assert!(sks_exchange_timeout_ms(v5, 64, SKS_TIMEOUT_REFKEY_MS) > SKS_TIMEOUT_MS);
+        // Sepos13 always has at least the 6 s floor.
+        assert_eq!(sks_exchange_timeout_ms(s13, 64, 0), SKS_TIMEOUT_13_MS);
+        // Larger images still scale above the floor up to the cap.
+        assert!(sks_exchange_timeout_ms(v5, 2048, SKS_TIMEOUT_REFKEY_MS) > SKS_TIMEOUT_REFKEY_MS);
+        assert_eq!(
+            sks_exchange_timeout_ms(v5, usize::MAX, SKS_TIMEOUT_REFKEY_MS),
+            SKS_TIMEOUT_MAX_MS
+        );
     }
 }
