@@ -410,3 +410,10 @@
 };
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
+
+/* The single external DCP feeds UFP 0 (source select 1).
+ * Leave the PHY disabled until HDMI link training has been qualified.
+ */
+&dptx_phy {
+	apple,ufp-endpoint = <0>;
+};
