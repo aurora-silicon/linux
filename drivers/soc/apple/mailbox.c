@@ -262,6 +262,8 @@ struct apple_mbox_hw {
  */
 struct apple_mbox_priv {
 	struct apple_mbox mbox;
+	/* Physical base of mediated SEP ASC mailbox register window. */
+	phys_addr_t sep_mbox_pa;
 	/* ASCWrap v8 only: the provider's PMGR2 PSD service block (read-only). */
 	void __iomem *psd_regs;
 	/* rx_lock: an unpowered-PSD receive skip was logged this activation. */
@@ -592,6 +594,21 @@ static bool apple_mbox_rx_empty(struct apple_mbox *mbox, u32 status)
 	return status & mbox->hw->control_empty;
 }
 
+static u32 apple_mbox_read_ctrl(struct apple_mbox *mbox, unsigned int off)
+{
+	if (mbox->gl2_sep_mediated) {
+		phys_addr_t pa = apple_mbox_to_priv(mbox)->sep_mbox_pa + off;
+		u32 val = 0;
+
+		if (apple_gl2_sep_mbox_read_ctrl(pa, &val))
+			return off == mbox->hw->a2i_control ?
+			       mbox->hw->control_full :
+			       mbox->hw->control_empty;
+		return val;
+	}
+	return readl_relaxed(mbox->regs + off);
+}
+
 /*
  * A counted FIFO transfers each message with one paired access. Its status
  * word holds the RX occupancy and the free TX slots, not full/empty flags.
@@ -602,10 +619,12 @@ static int apple_mbox_asc_v4_send(struct apple_mbox *mbox,
 {
 	u64 high = FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg->msg1);
 
-	if (mbox->gl2_sep_mediated)
-		return apple_gl2_sep_mbox_send(
-			mbox->regs + APPLE_ASC_MBOX_A2I_SEND0,
-			msg->msg0, high);
+	if (mbox->gl2_sep_mediated) {
+		phys_addr_t pa = apple_mbox_to_priv(mbox)->sep_mbox_pa +
+				 APPLE_ASC_MBOX_A2I_SEND0;
+
+		return apple_gl2_sep_mbox_send(pa, msg->msg0, high);
+	}
 
 	writeq_relaxed(msg->msg0, mbox->regs + mbox->hw->a2i_send0);
 	writeq_relaxed(high, mbox->regs + mbox->hw->a2i_send1);
@@ -660,8 +679,17 @@ static struct apple_mbox_msg apple_mbox_read_msg(struct apple_mbox *mbox)
 static bool apple_mbox_pop_fifo(struct apple_mbox *mbox,
 				struct apple_mbox_msg *msg)
 {
-	u32 mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	u32 mbox_ctrl;
 
+#ifdef CONFIG_ARM64_APPLE_GL2_DMA
+	if (mbox->gl2_sep_mediated) {
+		phys_addr_t pa = apple_mbox_to_priv(mbox)->sep_mbox_pa +
+				 APPLE_ASC_MBOX_I2A_RECV0;
+
+		return apple_gl2_sep_mbox_recv(pa, &msg->msg0, &msg->msg1);
+	}
+#endif
+	mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
 	if (apple_mbox_rx_empty(mbox, mbox_ctrl))
 		return false;
 
@@ -708,7 +736,7 @@ int apple_mbox_send_nowait(struct apple_mbox *mbox, struct apple_mbox_msg msg)
 	else if (mbox->hw->is_ascwrap_v8)
 		ret = -EOPNOTSUPP;
 	else if (apple_mbox_tx_full(mbox,
-		 readl_relaxed(mbox->regs + mbox->hw->a2i_control)))
+		 apple_mbox_read_ctrl(mbox, mbox->hw->a2i_control)))
 		ret = -EAGAIN;
 	else
 		ret = apple_mbox_write_msg(mbox, msg);
@@ -764,12 +792,12 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 		spin_unlock_irqrestore(&mbox->tx_lock, flags);
 		return -ENODEV;
 	}
-	mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
+	mbox_ctrl = apple_mbox_read_ctrl(mbox, mbox->hw->a2i_control);
 
 	while (apple_mbox_tx_full(mbox, mbox_ctrl)) {
 		now = jiffies;
 		if (time_after_eq(now, deadline)) {
-			u32 i2a = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+			u32 i2a = apple_mbox_read_ctrl(mbox, mbox->hw->i2a_control);
 
 			spin_unlock_irqrestore(&mbox->tx_lock, flags);
 			if (mbox->irq_send_empty >= 0)
@@ -794,15 +822,19 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 				spin_unlock_irqrestore(&mbox->tx_lock, flags);
 				return -ENODEV;
 			}
-			mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
+			mbox_ctrl = apple_mbox_read_ctrl(mbox, mbox->hw->a2i_control);
 			continue;
 		}
 		if (atomic || mbox->irq_send_empty < 0) {
-			ret = readl_poll_timeout_atomic(
-				mbox->regs + mbox->hw->a2i_control, mbox_ctrl,
-				!apple_mbox_tx_full(mbox, mbox_ctrl), 100,
-				apple_mbox_is_g17(mbox) ? APPLE_G17_MBOX_ATOMIC_TX_US :
-				APPLE_MBOX_TX_TIMEOUT * 1000);
+			u64 tmo_us = apple_mbox_is_g17(mbox) ?
+				     APPLE_G17_MBOX_ATOMIC_TX_US :
+				     APPLE_MBOX_TX_TIMEOUT * 1000;
+
+			ret = read_poll_timeout_atomic(apple_mbox_read_ctrl,
+						       mbox_ctrl,
+						       !apple_mbox_tx_full(mbox, mbox_ctrl),
+						       100, tmo_us, false,
+						       mbox, mbox->hw->a2i_control);
 
 			if (ret) {
 				spin_unlock_irqrestore(&mbox->tx_lock, flags);
@@ -851,7 +883,7 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 			spin_unlock_irqrestore(&mbox->tx_lock, flags);
 			return -ENODEV;
 		}
-		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
+		mbox_ctrl = apple_mbox_read_ctrl(mbox, mbox->hw->a2i_control);
 	}
 
 	ret = apple_mbox_write_msg(mbox, msg);
@@ -1237,6 +1269,11 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 
 bool apple_mbox_send_ready(struct apple_mbox *mbox)
 {
+#ifdef CONFIG_ARM64_APPLE_GL2_DMA
+	if (mbox->gl2_sep_mediated)
+		return !apple_mbox_tx_full(mbox,
+					   apple_mbox_read_ctrl(mbox, mbox->hw->a2i_control));
+#endif
 	return !apple_mbox_tx_full(mbox, readl_relaxed(mbox->regs + mbox->hw->a2i_control));
 }
 EXPORT_SYMBOL(apple_mbox_send_ready);
@@ -1312,9 +1349,12 @@ static void apple_mbox_enable_hw(struct apple_mbox *mbox)
 	u32 control;
 
 	if (mbox->gl2_sep_mediated) {
-		if (mbox->hw->ap_initializes_mailboxes)
-			apple_gl2_sep_mbox_send(
-				mbox->regs + mbox->hw->i2a_control, 1, 0);
+		if (mbox->hw->ap_initializes_mailboxes) {
+			phys_addr_t pa = apple_mbox_to_priv(mbox)->sep_mbox_pa +
+					 mbox->hw->i2a_control;
+
+			apple_gl2_sep_mbox_send(pa, 1, 0);
+		}
 		return;
 	}
 
@@ -1421,7 +1461,8 @@ void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled)
 		return;
 	if (mbox->gl2_sep_mediated) {
 		spin_lock_irqsave(&mbox->rx_lock, flags);
-		apple_gl2_sep_mbox_send(mbox->regs + mbox->hw->i2a_control,
+		apple_gl2_sep_mbox_send(apple_mbox_to_priv(mbox)->sep_mbox_pa +
+					mbox->hw->i2a_control,
 					enabled ? 1 : 0, 0);
 		spin_unlock_irqrestore(&mbox->rx_lock, flags);
 		return;
@@ -1464,13 +1505,14 @@ int apple_mbox_set_send_enabled(struct apple_mbox *mbox, bool enabled)
 	if (!bit)
 		return -EOPNOTSUPP;
 	if (mbox->gl2_sep_mediated) {
+		phys_addr_t pa = apple_mbox_to_priv(mbox)->sep_mbox_pa +
+				 mbox->hw->a2i_control;
 		int rc;
 
 		if (bit != BIT(0))
 			return -EOPNOTSUPP;
 		spin_lock_irqsave(&mbox->tx_lock, flags);
-		rc = apple_gl2_sep_mbox_send(mbox->regs + mbox->hw->a2i_control,
-					     enabled ? 1 : 0, 0);
+		rc = apple_gl2_sep_mbox_send(pa, enabled ? 1 : 0, 0);
 		spin_unlock_irqrestore(&mbox->tx_lock, flags);
 		return rc;
 	}
@@ -1488,7 +1530,8 @@ EXPORT_SYMBOL_GPL(apple_mbox_set_send_enabled);
 
 int apple_mbox_ans_idle_status(struct apple_mbox *mbox, u32 *status)
 {
-	if (!of_device_is_compatible(mbox->dev->of_node, "apple,t6050-asc-mailbox"))
+	if (mbox->gl2_sep_mediated ||
+	    !of_device_is_compatible(mbox->dev->of_node, "apple,t6050-asc-mailbox"))
 		return -EOPNOTSUPP;
 	*status = readl(mbox->regs);
 	return 0;
@@ -1497,6 +1540,8 @@ EXPORT_SYMBOL_GPL(apple_mbox_ans_idle_status);
 
 u32 apple_mbox_read_status(struct apple_mbox *mbox)
 {
+	if (mbox->gl2_sep_mediated)
+		return 0;
 	return readl(mbox->regs);
 }
 EXPORT_SYMBOL_GPL(apple_mbox_read_status);
@@ -1870,13 +1915,23 @@ static int apple_mbox_probe(struct platform_device *pdev)
 
 		mbox->gl2_sep_mediated =
 			apple_gl2_dma_is_sep_mbox(res->start, resource_size(res));
-		mbox->regs = devm_platform_ioremap_resource(pdev, 0);
-		if (IS_ERR(mbox->regs))
-			return PTR_ERR(mbox->regs);
-		mbox->regs = (u8 __iomem *)mbox->regs + mbox->hw->reg_offset;
-		if (mbox->gl2_sep_mediated)
-			dev_info(dev, "GL2 SEP mailbox TX mediation active for %pR\n",
+		if (mbox->gl2_sep_mediated) {
+			if (!devm_request_mem_region(dev, res->start,
+						     resource_size(res),
+						     dev_name(dev)))
+				return dev_err_probe(dev, -EBUSY,
+						     "failed to claim SEP mailbox region\n");
+			priv->sep_mbox_pa = res->start + mbox->hw->reg_offset;
+			mbox->regs = NULL;
+			dev_info(dev, "GL2 SEP mailbox TX/RX mediation active for %pR\n",
 				 res);
+		} else {
+			mbox->regs = devm_platform_ioremap_resource(pdev, 0);
+			if (IS_ERR(mbox->regs))
+				return PTR_ERR(mbox->regs);
+			mbox->regs = (u8 __iomem *)mbox->regs +
+				     mbox->hw->reg_offset;
+		}
 	}
 
 	if (mbox->hw->polled) {

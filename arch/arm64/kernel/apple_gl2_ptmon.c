@@ -550,6 +550,8 @@ const char *apple_gl2_ptmon_op_name(u32 slot)
 		return "HIBERNATE_PARK";
 	case GL2_PT_OP_SEP_MBOX_SEND:
 		return "SEP_MBOX_SEND";
+	case GL2_PT_OP_SEP_MBOX_RECV:
+		return "SEP_MBOX_RECV";
 	default:
 		return NULL;
 	}
@@ -833,11 +835,13 @@ bool apple_gl2_ptmon_sep_mbox_mediated(void)
 	cnt = min_t(u32, READ_ONCE(iv->count), GL2_PT_DMA_INV_MAX_ENTRIES);
 	for (i = 0; i < cnt; i++) {
 		const struct gl2_pt_dma_inv_entry *e = &iv->entries[i];
+		u16 st;
 
 		if (READ_ONCE(e->kind) != GL2_DMA_INV_KIND_SEP_MBOX)
 			continue;
 		/* Pairs with release store updating state in GL2. */
-		if (!(smp_load_acquire(&e->state) & GL2_DMA_INV_S_UNMEDIATED))
+		st = smp_load_acquire(&e->state);
+		if (!(st & (GL2_DMA_INV_S_UNMEDIATED | GL2_DMA_INV_S_RO_ONLY)))
 			return true;
 	}
 	return false;

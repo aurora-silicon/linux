@@ -135,7 +135,9 @@
 #define GL2_PT_OP_HIBERNATE_FINALIZE	0x0154ULL
 #define GL2_PT_OP_HIBERNATE_RESTORE	0x0155ULL
 #define GL2_PT_OP_HIBERNATE_PARK	0x0156ULL
-#define GL2_PT_OP_SEP_MBOX_SEND		_GL2_PT_ULL(0x0157) /* x1=mmio_va, x2=msg0, x3=msg1 */
+#define GL2_PT_OP_SEP_MBOX_SEND		_GL2_PT_ULL(0x0157) /* x1=mmio_pa, x2=msg0, x3=msg1 */
+#define GL2_PT_OP_SEP_MBOX_RECV		_GL2_PT_ULL(0x0158) /* x1=mmio_pa, x2=flags(0) */
+#define GL2_PT_SEP_RECV_POPPED		(_GL2_PT_ULL(1) << 32)
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		BIT_ULL(0)

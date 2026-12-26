@@ -166,11 +166,29 @@ static int gl2_dma_check_protected_mmio(phys_addr_t phys_addr, size_t size,
 			    GL2_PT_DMA_INV_MAX_ENTRIES);
 		for (i = 0; i < cnt; i++) {
 			const struct gl2_pt_dma_inv_entry *e = &iv->entries[i];
+			u16 st;
 
 			/* Pairs with release store updating state in GL2. */
-			if (smp_load_acquire(&e->state) &
-			    GL2_DMA_INV_S_UNMEDIATED)
+			st = smp_load_acquire(&e->state);
+			if (st & GL2_DMA_INV_S_UNMEDIATED)
 				continue;
+			if (READ_ONCE(e->kind) == GL2_DMA_INV_KIND_SEP_MBOX &&
+			    !(st & GL2_DMA_INV_S_RO_ONLY)) {
+				phys_addr_t rstart, rend;
+
+				if (!e->size || e->pa_base + e->size < e->pa_base)
+					continue;
+				rstart = e->pa_base & PAGE_MASK;
+				rend = PAGE_ALIGN(e->pa_base + e->size);
+				if (aligned_pa < rend && aligned_end > rstart) {
+					if (prot)
+						pr_err("refusing ioremap %pa+%#zx overlapping unmappable GL2 SEP mailbox %pa+%#zx\n",
+						       &phys_addr, size, &rstart,
+						       (size_t)(rend - rstart));
+					return prot ? -EACCES : 1;
+				}
+				continue;
+			}
 			rc = gl2_dma_check_ioremap_window(phys_addr, size,
 							  aligned_pa,
 							  aligned_end,
@@ -270,11 +288,13 @@ bool apple_gl2_dma_is_sep_mbox(phys_addr_t pa, resource_size_t size)
 	for (i = 0; i < cnt; i++) {
 		const struct gl2_pt_dma_inv_entry *e = &iv->entries[i];
 		phys_addr_t rstart, rend;
+		u16 st;
 
 		if (READ_ONCE(e->kind) != GL2_DMA_INV_KIND_SEP_MBOX)
 			continue;
 		/* Pairs with release store updating state in GL2. */
-		if (smp_load_acquire(&e->state) & GL2_DMA_INV_S_UNMEDIATED)
+		st = smp_load_acquire(&e->state);
+		if (st & (GL2_DMA_INV_S_UNMEDIATED | GL2_DMA_INV_S_RO_ONLY))
 			continue;
 		if (!e->size || e->pa_base + e->size < e->pa_base)
 			continue;
@@ -287,18 +307,49 @@ bool apple_gl2_dma_is_sep_mbox(phys_addr_t pa, resource_size_t size)
 }
 EXPORT_SYMBOL_GPL(apple_gl2_dma_is_sep_mbox);
 
-int apple_gl2_sep_mbox_send(void __iomem *send0_va, u64 msg0, u64 msg1)
+int apple_gl2_sep_mbox_send(phys_addr_t reg_pa, u64 msg0, u64 msg1)
 {
 	struct apple_gl2_ret ret;
 
 	__iowmb();
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_SEP_MBOX_SEND,
-				   (u64)(uintptr_t)send0_va, msg0, msg1, 0, 0);
+				   (u64)reg_pa, msg0, msg1, 0, 0);
 	if (ret.rc == GL2_PT_ERR_ACCES)
 		return -EACCES;
 	return (int)ret.rc;
 }
 EXPORT_SYMBOL_GPL(apple_gl2_sep_mbox_send);
+
+int apple_gl2_sep_mbox_read_ctrl(phys_addr_t reg_pa, u32 *val_out)
+{
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SEP_MBOX_RECV, (u64)reg_pa,
+				   0, 0, 0, 0);
+	if (ret.rc < 0)
+		return (int)ret.rc;
+	if (val_out)
+		*val_out = (u32)ret.val;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_sep_mbox_read_ctrl);
+
+bool apple_gl2_sep_mbox_recv(phys_addr_t recv0_pa, u64 *msg0_out, u32 *msg1_out)
+{
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SEP_MBOX_RECV, (u64)recv0_pa,
+				   0, 0, 0, 0);
+	if (ret.rc <= 0 || !((u64)ret.rc & GL2_PT_SEP_RECV_POPPED))
+		return false;
+	__iormb(ret.val);
+	if (msg0_out)
+		*msg0_out = ret.val;
+	if (msg1_out)
+		*msg1_out = (u32)ret.rc;
+	return true;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_sep_mbox_recv);
 
 static int apple_gl2_dma_ioremap_hook(phys_addr_t phys_addr, size_t size,
 				      pgprot_t *prot)

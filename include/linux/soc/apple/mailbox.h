@@ -66,7 +66,7 @@ struct apple_mbox {
 	bool removing;
 	/* apple,hold-rx-in-sleep: receive IRQ masked across system sleep */
 	bool hold_rx_in_sleep;
-	/* GL2 monitor owns SEP ASC mailbox TX via GL2_PT_OP_SEP_MBOX_SEND */
+	/* GL2 monitor owns SEP ASC mailbox TX/RX via SEP_MBOX_SEND/RECV */
 	bool gl2_sep_mediated;
 
 	int irq_recv_not_empty;
