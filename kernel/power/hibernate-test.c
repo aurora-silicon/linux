@@ -299,6 +299,39 @@ static void hibernate_test_second_check_refused(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, hibernation_platform_blocked_reason, "first");
 }
 
+static void hibernate_test_clear_wakeup(void *unused)
+{
+	pm_wakeup_clear(0);
+}
+
+static void hibernate_test_loading_ignores_pending_wakeup(struct kunit *test)
+{
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, hibernate_test_reset_state, NULL),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, hibernate_test_clear_wakeup, NULL),
+			0);
+
+	pm_wakeup_clear(0);
+	pm_system_wakeup();
+	KUNIT_EXPECT_TRUE(test, pm_wakeup_pending());
+
+	KUNIT_ASSERT_EQ(test,
+			pm_notifier_call_chain_robust(PM_RESTORE_PREPARE,
+						      PM_POST_RESTORE),
+			0);
+	KUNIT_EXPECT_TRUE(test, pm_hibernate_is_loading());
+	KUNIT_EXPECT_FALSE(test, pm_wakeup_pending());
+
+	pm_system_irq_wakeup(141);
+	KUNIT_EXPECT_FALSE(test, pm_wakeup_pending());
+
+	pm_notifier_call_chain(PM_POST_RESTORE);
+	KUNIT_EXPECT_FALSE(test, pm_hibernate_is_loading());
+	KUNIT_EXPECT_TRUE(test, pm_wakeup_pending());
+}
+
 static struct kunit_case hibernate_test_cases[] = {
 	KUNIT_CASE(hibernate_test_no_platform_check),
 	KUNIT_CASE(hibernate_test_platform_check_lifts),
@@ -307,6 +340,7 @@ static struct kunit_case hibernate_test_cases[] = {
 	KUNIT_CASE(hibernate_test_post_hibernate_abort_clears_restored),
 	KUNIT_CASE(hibernate_test_restore_prepare_clears_restored),
 	KUNIT_CASE(hibernate_test_loading_follows_the_last_answer),
+	KUNIT_CASE(hibernate_test_loading_ignores_pending_wakeup),
 	KUNIT_CASE(hibernate_test_suspend_prepare_clears_restored),
 	{}
 };
