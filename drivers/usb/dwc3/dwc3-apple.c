@@ -145,7 +145,6 @@ MODULE_PARM_DESC(s2idle_stop,
  * @usb3_setup_strict: A failed USB3 PHY setup must not start xHCI
  * @usb2_no_susphy: The USB2 PHY does not wake a host port from L2 (Suspend) once suspended
  * @usb3_no_u3: The USB3 PHY does not bring a SuperSpeed link back from U3 in a host
- * @usb3_pipe_reset: The USB3 PIPE is reset after the role is set
  * @usb3_host_pipe_reset: The USB3 PIPE is reset after a host's routing left until xHCI has reset
  * @ss_port: The SuperSpeed device of a Type-C host is looked for after a sleep
  * @shutdown_exit: A shutdown tears the core down
@@ -158,7 +157,6 @@ struct dwc3_apple_hw {
 	bool usb3_setup_strict;
 	bool usb2_no_susphy;
 	bool usb3_no_u3;
-	bool usb3_pipe_reset;
 	bool usb3_host_pipe_reset;
 	bool ss_port;
 	bool shutdown_exit;
@@ -1183,11 +1181,10 @@ restore_usb2_mode:
 }
 
 /*
- * The T6040 core came up against the dummy PHY: reset its USB3 PIPE side once the PIPE has
- * moved, as the tested bring-up does (USB2 is not affected). A T8103 core whose xhci_reset()
- * ran on the dummy PHY does not resynchronise its USB3 side with the PHY routed afterwards
- * either: its SuperSpeed root port stays in reset in Rx.Detect (PORTSC.PR) and every partner
- * falls back to USB2.
+ * A T8103 or T6040 core came up and ran xhci_reset() against the dummy PHY: reset its USB3 PIPE
+ * side once the PIPE has moved (USB2 is not affected). A T8103 core does not resynchronise with
+ * the PHY routed afterwards without it: its SuperSpeed root port stays in reset in Rx.Detect
+ * (PORTSC.PR) and every partner falls back to USB2.
  */
 static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *appledwc)
 {
@@ -1262,8 +1259,7 @@ static int dwc3_apple_route_usb3(struct dwc3_apple *appledwc, enum phy_mode mode
 		 */
 		appledwc->dwc.dis_u3_susphy_quirk = true;
 		dwc3_enable_susphy(&appledwc->dwc, true);
-	} else if (host && appledwc->usb3_phy &&
-		   (appledwc->hw->usb3_pipe_reset || appledwc->hw->usb3_host_pipe_reset)) {
+	} else if (host && appledwc->usb3_phy && appledwc->hw->usb3_host_pipe_reset) {
 		/* A device role leaves the PIPE parked: nothing moved, nothing to reset. */
 		dwc3_apple_usb3_pipe_reset(appledwc);
 	}
@@ -1271,19 +1267,18 @@ static int dwc3_apple_route_usb3(struct dwc3_apple *appledwc, enum phy_mode mode
 }
 
 /*
- * Select the role in the core, and route the USB3 PHY before the gadget or xHCI starts unless
- * dwc3_apple_usb3_mode_before_start() leaves a host's routing to dwc3_apple_usb3_host_route().
+ * Select the role in the core, and route the USB3 PHY before the gadget starts. A host's routing
+ * is left to dwc3_apple_usb3_host_route(), see dwc3_apple_usb3_mode_before_start().
  */
 static int dwc3_apple_set_role(struct dwc3_apple *appledwc, enum dwc3_apple_state state)
 {
 	bool host = state == DWC3_APPLE_HOST;
-	bool pipe_reset = host && appledwc->usb3_phy && appledwc->hw->usb3_pipe_reset;
 	enum phy_mode mode;
 	int ret;
 
 	lockdep_assert_held(&appledwc->lock);
 
-	ret = dwc3_apple_usb3_mode_before_start(state, pipe_reset, &mode);
+	ret = dwc3_apple_usb3_mode_before_start(state, &mode);
 	if (ret)
 		return ret;
 
@@ -3205,7 +3200,7 @@ static const struct dwc3_apple_hw dwc3_apple_t8122_hw = {
 };
 
 static const struct dwc3_apple_hw dwc3_apple_t6040_hw = {
-	.usb3_pipe_reset = true,
+	.usb3_host_pipe_reset = true,
 	/* A USB4 port's PHY says -ENOLINK until the Type-C controller has set CIO up again. */
 	.sleep_cio_wait = true,
 };

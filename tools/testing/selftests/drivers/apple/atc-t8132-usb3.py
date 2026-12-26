@@ -544,7 +544,7 @@ struct dwc3 { int dr_mode, current_dr_role; unsigned int ip, revision, version_t
 #define to_dwc3_apple(d) container_of((d), struct dwc3_apple, dwc)
 static struct platform_device xhci_pdev;
 /* The xHCI model: its probe's progress, and what the PIPE and the controller do meanwhile. */
-static bool driver_registered = true, async_probe, async_race, hcrst_done, running, pipe_live, pipe_reset;
+static bool driver_registered = true, async_probe, async_race, hcrst_done, running, pipe_live;
 static int phy_error, phy_calls, pre_host_phy_calls, probes, refused, host_calls, host_exits, gadget_calls;
 static int stops, syscore, pipe_resets, slp_votes, late_error;
 static bool susphy_on;
@@ -572,8 +572,8 @@ static void dwc3_enable_susphy(struct dwc3 *d, bool on) { susphy_on = on && !d->
 static int dwc3_gadget_init(struct dwc3 *d) { assert(d->usb2_gadget_lpm_disable); gadget_calls++; return 0; }
 static int phy_reset(void *phy) { (void)phy; return 0; }
 static void apple_sleep_usb_slp_ddr(bool on) { slp_votes += on ? 1 : -1; }
-/* T6040 resets the PIPE it routed before xHCI starts, see dwc3_apple_usb3_mode_before_start(). */
-static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *a) { (void)a; pipe_resets++; pipe_reset = true; }
+/* T8103 and T6040 reset the PIPE once it has moved, which is after HCRST. */
+static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *a) { (void)a; assert(hcrst_done && !running); pipe_resets++; }
 static bool dwc3_apple_sleep_board(void) { return true; }
 static void dwc3_apple_check_hub_later(struct dwc3_apple *a) { (void)a; }
 ''' + enum(states, "dwc3_apple_state") + function(states, "dwc3_apple_usb3_mode_before_start") + r'''
@@ -593,7 +593,7 @@ static int xhci_plat_probe(void)
     int ret = 0;
 
     probes++;
-    assert(!pipe_live || pipe_reset);
+    assert(!pipe_live);
     hcrst_done = true;
     dwc3_enable_susphy(xhci_parent, true);
     if (!skip_usb3_phy_init) {
@@ -619,14 +619,10 @@ fail:
 /* platform_device_add(): its probe's result does not reach the caller. */
 static int dwc3_host_init(struct dwc3 *d)
 {
-    struct dwc3_apple *a = to_dwc3_apple(d);
-
     pre_host_phy_calls = phy_calls;
     host_calls++;
-    if (!of_device_is_compatible(a->dev->of_node, "apple,t6040-dwc3")) {
-        assert(!susphy_on);
-        assert(!phy_calls);
-    }
+    assert(!susphy_on);
+    assert(!phy_calls);
     memset(&xhci_pdev, 0, sizeof(xhci_pdev));
     xhci_pdev.dev.registered = true;
     xhci_parent = d;
@@ -681,7 +677,7 @@ static void reset(struct dwc3_apple *a, const char *node, int error)
     a->dwc.dis_u3_susphy_quirk = false;
     phy_error = error;
     phy_calls = pre_host_phy_calls = probes = refused = host_exits = 0;
-    pipe_live = running = hcrst_done = pipe_reset = false;
+    pipe_live = running = hcrst_done = false;
     driver_registered = true;
     async_probe = async_race = false;
     late_error = 0;
@@ -718,10 +714,10 @@ int main(void)
     assert(!dwc3_apple_init(&a,DWC3_APPLE_HOST) && syscore==++cores && phy_calls==1);
     assert(!a.dwc.dis_u3_susphy_quirk && susphy_on);
     started(&a);
-    /* T6040 routes and resets its PIPE before xHCI, which then leaves it alone. */
+    /* T6040: routed after HCRST as the others, and its PIPE reset once. */
     reset(&a, "apple,t6040-dwc3", 0);
     assert(!dwc3_apple_init(&a,DWC3_APPLE_HOST) && syscore==++cores);
-    assert(pre_host_phy_calls==1 && phy_calls==1 && pipe_resets==1);
+    assert(!pre_host_phy_calls && phy_calls==1 && pipe_resets==1);
     started(&a);
     /* Older Type-C ports: a USB3 failure leaves both root hubs up, USB2 only. */
     reset(&a, "apple,t8103-dwc3", -ETIMEDOUT);
@@ -820,8 +816,8 @@ int main(void)
         run(Path(directory), "dwc3-t8132", role_program)
         controls = {
             # The PIPE routed before dwc3_host_init() would meet xhci_reset().
-            "dwc3-usb3-before-host": ("*mode = pipe_reset_before_host ? PHY_MODE_USB_HOST : PHY_MODE_INVALID;",
-                                      "*mode = PHY_MODE_USB_HOST;", "dwc3_host_init: Assertion"),
+            "dwc3-usb3-before-host": ("\t*mode = PHY_MODE_INVALID;\n\t\treturn 0;",
+                                      "\t*mode = PHY_MODE_USB_HOST;\n\t\treturn 0;", "dwc3_host_init: Assertion"),
             # The SuperSpeed root hub routing the PHY too, as its failure tears USB2 down.
             "dwc3-usb3-root-hub": ("static const bool skip_usb3_phy_init = true;",
                                    "static const bool skip_usb3_phy_init = false;", "phy_calls==1"),
