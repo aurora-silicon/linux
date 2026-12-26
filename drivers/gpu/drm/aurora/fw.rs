@@ -3975,7 +3975,10 @@ fw_work_cb! {
     tier3_event_work_cb => |fw| {
         let rt = fw.tier3.lock().clone();
         if let Some(rt) = rt {
-            let more = rt.service_events(|cs, rs| fw.retire_tier3_slots_values(cs, rs));
+            let more = rt.service_events(
+                &fw.event_lock,
+                |cs, rs| fw.retire_tier3_slots_values(cs, rs),
+            );
             if more {
                 queue_work(&fw.tier3_event_work);
             } else if rt.recheck_due() {
@@ -10330,14 +10333,16 @@ impl Firmware {
             slots[ev as usize].take()
         };
         let Some(ent) = ent else { return; };
-        // Wait for any in-flight hard-IRQ retirement holding a cloned `Arc<StampSlot>`
-        // snapshotted before `slots[ev].take()` to finish retiring, clearing `active_slots`,
-        // flushing its `SignalBatch`, and releasing any borrowed `vm_status_ptr`.
-        drop(self.event_lock.lock());
-        // SAFETY: the caller still holds the pipe or graph pinning the stamp cell.
-        let hw_stamp = unsafe { Self::read_user_stamp(&ent) };
-        ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
-        ent.slot.abort_all(ECANCELED);
+        // Serialize with any in-flight hard-IRQ retirement holding a cloned `Arc<StampSlot>`
+        // snapshotted before `slots[ev].take()` so its `SignalBatch` flushes and its borrowed
+        // `vm_status_ptr` is released before final retirement and abort.
+        {
+            let _ev = self.event_lock.lock();
+            // SAFETY: the caller still holds the pipe or graph pinning the stamp cell.
+            let hw_stamp = unsafe { Self::read_user_stamp(&ent) };
+            ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
+            ent.slot.abort_all(ECANCELED);
+        }
         ent.slot.drain_retired_timestamps();
         if self.spec.is_classic() {
             self.classic_wake_next_waiter();
@@ -15240,6 +15245,18 @@ impl Firmware {
         *self.wedge_target.lock() = Some(ddev);
     }
 
+    /// Serialize direct `StampSlot` retirement/abort callers with hard-IRQ
+    /// batched signaling (`SignalBatch`) so per-context `dma_fence` FIFO order
+    /// is preserved.
+    ///
+    /// Lock order: Mutexes -> `Firmware::event_lock` -> `slots` / `cursor_gate` ->
+    /// `StampSlot::inner`. Must never sleep inside `f`.
+    #[inline]
+    pub(crate) fn with_event_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.event_lock.lock();
+        f()
+    }
+
     pub(crate) fn abort_all_slots(&self, err: Error) {
         self.fail_all_slots_inner(err, err == EIO, false);
     }
@@ -15468,7 +15485,7 @@ impl Firmware {
             }
             let runtime = if self.spec.is_tier3() {
                 let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
-                if let Err(e) = rt.sleep_prepare(&self.crashed) {
+                if let Err(e) = rt.sleep_prepare(&self.crashed, &self.event_lock) {
                     if !rt.healthy.load(Ordering::Acquire) {
                         self.fail_stop("Tier 3 sleep preparation lost device health");
                     }
@@ -16252,7 +16269,7 @@ impl Firmware {
         let rt = self.tier3.lock().take();
         if let Some(rt) = rt {
             if was_healthy {
-                rt.shutdown(&self.crashed);
+                rt.shutdown(&self.crashed, &self.event_lock);
             }
         }
         let pri: *mut bindings::apple_rtkit = swap_ptr(&self.rtk_pri);
