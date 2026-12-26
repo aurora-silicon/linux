@@ -40,6 +40,10 @@
 	apple,chassis-name = "J624";
 };
 
+&panel {
+	compatible = "apple,panel-j624", "apple,panel";
+};
+
 /* All four port controllers share nub-spmi-a0 on the J624. */
 &nub_spmi_a0 {
 	hpm2: usb-pd@8 {
