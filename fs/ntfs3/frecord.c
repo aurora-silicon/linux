@@ -2097,6 +2097,14 @@ int ni_decompress_file(struct ntfs_inode *ni)
 		cond_resched();
 	}
 
+	/*
+	 * The unpacked data is dirty in the cache of the block device. Write it
+	 * out now, or it lands on top of what is written to the file later.
+	 */
+	err = sync_blockdev(sbi->sb->s_bdev);
+	if (err)
+		goto out;
+
 remove_wof:
 	/*
 	 * Step 2: Deallocate attributes ATTR_DATA::WofCompressedData
