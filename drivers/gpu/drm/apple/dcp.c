@@ -9912,12 +9912,20 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 			dcp_rtkit_live_unmap(&live_rtkit);
 		goto err_piodma;
 	}
+	bool adopt_running = !live &&
+			     of_device_is_compatible(dev->of_node, "apple,t8152-dcp") &&
+			     dcp->fixed_phy && dcp->hw.afk_adopt_endpoints;
+
 	/* External H17P supplies shared-buffer addresses during RTKit startup. */
 	if (live)
 		dcp->rtk = apple_rtkit_init_adopted_with_session(
 			dev, dcp, "mbox", 0,
 			dcp->hw.link_report ? &link_report_rtkit_ops : &dcp_rtkit_ops,
 			&live_rtkit.session);
+	else if (adopt_running)
+		dcp->rtk = apple_rtkit_init_adopted(
+			dev, dcp, "mbox", 0,
+			dcp->hw.link_report ? &link_report_rtkit_ops : &dcp_rtkit_ops);
 	else if (dcp->hw.iomfb_method_profile ==
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
 		dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0,
@@ -9936,7 +9944,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 	ret = devm_add_action_or_reset(dev, dcp_release_rtkit, dcp);
 	if (ret)
 		goto err_piodma;
-	dcp->rtkit_adopted = live;
+	dcp->rtkit_adopted = live || adopt_running;
 	dcp_s2r_check_dt(dcp);
 	/* The host has mapped the DT power chains before component bind. */
 	dcp->t6041_ext_idle = t6041_ext_idle && dcp_t6041_ext_idle_supported(dcp);
@@ -9953,6 +9961,8 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 	/* Announce host readiness before awaiting external IOP readiness. */
 	if (live)
 		ret = 0;	/* HELLO and EPMAP happened before the handoff */
+	else if (adopt_running)
+		ret = apple_rtkit_adopt_running(dcp->rtk);
 	else if (dcp->hw.iomfb_method_profile ==
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
 		ret = apple_rtkit_wake_early_ap(dcp->rtk);
@@ -11331,6 +11341,24 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
 		dcp->hw = apple_dcp_hw_t8132_v27;
+	/*
+	 * T8152 desktop HDMI (J873g): main DCP driving the dedicated lpdptx PHY
+	 * through the PS190 converter. Stage 1 already negotiated RTKit when
+	 * lighting HDMI and stopped the AFK endpoints at handoff, so adopt the
+	 * running RTKit session and open the DPTX controller (0x24) and ports
+	 * (0x2a) where the 27.2 firmware serves them.
+	 */
+	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
+	    of_device_is_compatible(dev->of_node, "apple,t8152-dcp") &&
+	    of_property_match_string(dev->of_node, "apple,connector-type", "HDMI-A") >= 0) {
+		dcp->hw.num_dptx_ports = 2;
+		dcp->hw.only_120hz_modes = false;
+		dcp->hw.sink_metadata_edid = true;
+		dcp->hw.link_report = true;
+		dcp->hw.dptx_endpoint = DPTX_ENDPOINT;
+		dcp->hw.dptx_controller = true;
+		dcp->hw.afk_adopt_endpoints = true;
+	}
 	dcp_set_xrgb_alpha(dcp, fw_compat);
 	/* Without a static layout the stop needs a device tree power layout. */
 	if (dcp->hw.s2r && !dcp->hw.s2r_layout &&
