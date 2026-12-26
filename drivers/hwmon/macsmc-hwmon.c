@@ -231,6 +231,7 @@ struct macsmc_hwmon {
 	struct macsmc_hwmon_fans fan;
 	struct macsmc_hwmon_sensor pressure;
 	bool register_thermal_zones;
+	bool t8122;
 	/* Serialises SoC die sampling, its TTL cache, and die_seen/die_warned state. */
 	struct mutex die_lock;
 	/* Cached hottest SoC die temperature (mC) and timestamp (MACSMC_DIE_CACHE_MS). */
@@ -2144,6 +2145,27 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 }
 
 /*
+ * T8122 GPU keys can return a placeholder even under load. Apply the
+ * floor to the final channel list, including implicit die keys on older
+ * trees, explicitly described keys and discovered temperatures.
+ */
+static void macsmc_hwmon_t8122_gpu_floor(struct macsmc_hwmon *hwmon)
+{
+	u32 i;
+
+	for (i = 0; i < hwmon->temp.count; i++) {
+		struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[i];
+
+		if ((sensor->macsmc_key & 0xffffff00) != __SMC_KEY('T', 'g', '0', 0))
+			continue;
+		if (!sensor->has_no_data_below || sensor->no_data_below < 10000) {
+			sensor->has_no_data_below = true;
+			sensor->no_data_below = 10000;
+		}
+	}
+}
+
+/*
  * apple,fan-guard-keys: temperature channels (discovered or described) watched
  * while a fan is in manual mode. Keys this SMC lacks are skipped; if the
  * property is there and none is left, manual control is refused (fail closed).
@@ -3171,6 +3193,7 @@ static void macsmc_hwmon_seq_fourcc(struct seq_file *m, u32 code)
 static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, smc_key key,
 				   const struct apple_smc_key_info *info)
 {
+	const struct macsmc_hwmon *hwmon = m->private;
 	long value;
 	int ret;
 
@@ -3188,6 +3211,16 @@ static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, sm
 		if (info->size != sizeof(u32))
 			return;
 		ret = macsmc_hwmon_read_f32_scaled(smc, key, &value, 1000);
+		if (!ret) {
+			struct macsmc_hwmon_sensor *sensor;
+
+			/* Keep discovery keys visible, but respect known temperature floors. */
+			sensor = macsmc_hwmon_find_temp(m->private, key);
+			if (sensor && sensor->has_no_data_below && value < sensor->no_data_below) {
+				seq_puts(m, " unavailable");
+				return;
+			}
+		}
 		break;
 	case __SMC_KEY('s', 'i', '8', ' '): {
 		s8 v = 0;
@@ -3235,8 +3268,13 @@ static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, sm
 		return;
 	}
 
+	/* T8122 GPU keys can be readable here even if probe skipped them. */
 	if (ret < 0)
 		seq_printf(m, " read error %d", ret);
+	else if (hwmon->t8122 &&
+		 info->type_code == __SMC_KEY('f', 'l', 't', ' ') &&
+		 (key & 0xffffff00) == __SMC_KEY('T', 'g', '0', 0) && value < 10000)
+		seq_puts(m, " unavailable");
 	else
 		seq_printf(m, " %ld", value);
 }
@@ -3287,6 +3325,7 @@ static void macsmc_hwmon_debugfs_init(struct macsmc_hwmon *hwmon)
 {
 	struct dentry *dir;
 
+	hwmon->t8122 = of_machine_is_compatible("apple,t8122");
 	dir = debugfs_create_dir(dev_name(hwmon->dev), NULL);
 	if (IS_ERR(dir))
 		return;
@@ -3565,6 +3604,9 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	ret = macsmc_hwmon_discover_temperatures(hwmon);
 	if (ret)
 		return dev_err_probe(hwmon->dev, ret, "Temperature discovery failed\n");
+
+	if (of_machine_is_compatible("apple,t8122"))
+		macsmc_hwmon_t8122_gpu_floor(hwmon);
 
 	if (hwmon->die_listed == 1 && hwmon->die_count == 1 &&
 	    macsmc_hwmon_parse_fan_assist(hwmon->dev->of_node, &hwmon->fan_assist))
