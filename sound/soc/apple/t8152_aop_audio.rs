@@ -2128,6 +2128,15 @@ unsafe extern "C" fn mic_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         // SAFETY: the open failed, so the channel is still ours.
         unsafe { bindings::dma_release_channel(chan) };
         data.hpai_shutdown();
+    } else {
+        // A system sleep stops the array, and only a prepare starts it again.
+        // Offer neither pause nor resume: a transfer paused by the suspend
+        // would block the next start.
+        // SAFETY: `dmaengine_open` initialized the runtime above.
+        unsafe {
+            (*(*substream).runtime).hw.info &=
+                !(bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME);
+        }
     }
     ret
 }
