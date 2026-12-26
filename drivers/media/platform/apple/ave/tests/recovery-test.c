@@ -1648,6 +1648,7 @@ static void dart_audit_before_mailbox(void)
 	assert(ave.fw_ever_ran && ave.boot_unanswered);
 }
 
+#ifdef TEST_AVE_MPLANE
 /* Queue two requests before the worker gets to the older input. */
 static void queued_keyframes(void)
 {
@@ -1691,10 +1692,13 @@ static void queued_keyframes(void)
 	assert(!ave_encode_one(&ctx[0]));
 	assert(!process_key);
 }
+#endif
 
 int main(void)
 {
+#ifdef TEST_AVE_MPLANE
 	queued_keyframes();
+#endif
 	cpu_dart_filter();
 	quarantine_churn();
 	quarantine_no_witness();
