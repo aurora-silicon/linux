@@ -756,7 +756,7 @@ struct drm_aurora_pkt_render {
 	struct drm_aurora_usc_stage partial_bg;
 	struct drm_aurora_usc_stage partial_eot;
 
-	__u64 sampler_heap;		/* Optional (0 on bindless HAL300+) */
+	__u64 sampler_heap;		/* Optional (0 on bindless HAL300+); both 0 or both != 0 */
 	__u32 sampler_count;
 	__u32 pad_sampler;
 };
@@ -814,7 +814,7 @@ struct drm_aurora_pkt_compute {
 	__u64 cdm_ctrl_stream_end;
 	__u32 compute_flags;		/* enum drm_aurora_compute_flags */
 	__u32 pad;
-	__u64 sampler_heap;		/* Optional (0 on bindless HAL300+) */
+	__u64 sampler_heap;		/* Optional (0 on bindless HAL300+); both 0 or both != 0 */
 	__u32 sampler_count;
 	__u32 pad1;
 };
