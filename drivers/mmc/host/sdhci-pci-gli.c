@@ -21,6 +21,7 @@
 #include "sdhci-pci.h"
 #include "cqhci.h"
 #include "sdhci-uhs2.h"
+#include "sdhci-pci-gli-tune.h"
 
 /*  Genesys Logic extra registers */
 #define SDHCI_GLI_9750_WT         0x800
@@ -812,6 +813,7 @@ static void gl9755_set_ssc_pll_50mhz(struct pci_dev *pdev)
 struct gl9755_host {
 	unsigned int	sdr104_ssc_errs;	/* failed transfers in a row at 205 MHz */
 	bool		sdr104_no_ssc;		/* run SDR104 at 200 MHz flat */
+	bool		sdr104_off;		/* SDR104 taken off the host caps */
 	bool		rpm_card_held;		/* runtime PM ref held while slot powered */
 	bool		rpm_card_present;	/* PRESENT_STATE snapshot before D3hot */
 };
@@ -836,6 +838,24 @@ static void gl9755_drop_ssc_clock(struct sdhci_host *host, const char *why)
 	gl9755->sdr104_no_ssc = true;
 	pr_warn("%s: %s at 205 MHz SSC, running SDR104 at 200 MHz without SSC\n",
 		mmc_hostname(host->mmc), why);
+}
+
+/* What gl9755_set_power() undoes once the card is gone (gl9755_forget_card()). */
+static void gl9755_forget_clock(struct sdhci_host *host)
+{
+	struct gl9755_host *gl9755 = gl9755_priv(host);
+	struct mmc_host *mmc = host->mmc;
+
+	if (!gl9755_forget_card(mmc->card, mmc->ops->get_cd ?
+				mmc->ops->get_cd(mmc) : -EOPNOTSUPP))
+		return;
+
+	gl9755->sdr104_no_ssc = false;
+	gl9755->sdr104_ssc_errs = 0;
+	if (gl9755->sdr104_off) {
+		gl9755->sdr104_off = false;
+		mmc->caps |= MMC_CAP_UHS_SDR104;
+	}
 }
 
 static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
@@ -871,28 +891,66 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
 	sdhci_enable_clk(host, clk);
 }
 
+/*
+ * SDR104 failed tuning at 200 MHz without SSC as well: take SDR104 off the
+ * host's modes until the card leaves the slot (gl9755_forget_clock()) and
+ * fail the tuning, so that the core initialises the card again (card reset,
+ * or the next attach attempt) and picks SDR50 instead of running SDR104 on
+ * a fixed sampling clock that fails every transfer.
+ */
+static int gl9755_drop_sdr104(struct sdhci_host *host)
+{
+	struct gl9755_host *gl9755 = gl9755_priv(host);
+
+	if (!gl9755->sdr104_off) {
+		gl9755->sdr104_off = true;
+		host->mmc->caps &= ~MMC_CAP_UHS_SDR104;
+		pr_warn("%s: tuning failed at 200 MHz without SSC too, leaving SDR104 for this card\n",
+			mmc_hostname(host->mmc));
+	}
+	return -EIO;
+}
+
+/* sdhci_execute_tuning(), and what gl9755_tune_next() makes of its result. */
+static enum gl9755_tune_step gl9755_tune_once(struct mmc_host *mmc, u32 opcode,
+					      int *err)
+{
+	struct sdhci_host *host = mmc_priv(mmc);
+
+	/* sdhci leaves it as it was when it does not tune */
+	host->tuning_err = 0;
+	*err = sdhci_execute_tuning(mmc, opcode);
+	if (*err)
+		return GL9755_TUNE_DONE;
+	return gl9755_tune_next(mmc->ios.timing, host->tuning_err,
+				gl9755_at_ssc_clock(host));
+}
+
 static int gl9755_execute_tuning(struct mmc_host *mmc, u32 opcode)
 {
 	struct sdhci_host *host = mmc_priv(mmc);
+	enum gl9755_tune_step step;
 	int err;
 
 	/* Move off 205 MHz SSC before tuning if transfer errors asked for it */
 	if (gl9755_at_ssc_clock(host) && gl9755_priv(host)->sdr104_no_ssc)
 		sdhci_gl9755_set_clock(host, host->clock);
 
-	err = sdhci_execute_tuning(mmc, opcode);
-	if (err || !host->tuning_err || !gl9755_at_ssc_clock(host))
-		return err;
-
-	/*
-	 * Tuning failed at 205 MHz SSC (no sampling point, or the card did not
-	 * answer the tuning command) and sdhci fell back to a fixed sampling
-	 * clock, which such a card cannot work with: try 200 MHz.
-	 */
-	gl9755_drop_ssc_clock(host, "tuning failed");
-	sdhci_gl9755_set_clock(host, host->clock);
-
-	return sdhci_execute_tuning(mmc, opcode);
+	step = gl9755_tune_once(mmc, opcode, &err);
+	if (step == GL9755_TUNE_RETRY_200MHZ) {
+		/*
+		 * Tuning failed at 205 MHz SSC (no sampling point, or the card
+		 * did not answer the tuning command) and sdhci fell back to a
+		 * fixed sampling clock, which such a card cannot work with:
+		 * try 200 MHz.
+		 */
+		gl9755_drop_ssc_clock(host, "tuning failed");
+		sdhci_gl9755_set_clock(host, host->clock);
+		step = gl9755_tune_once(mmc, opcode, &err);
+	}
+	if (step == GL9755_TUNE_DROP_SDR104)
+		return gl9755_drop_sdr104(host);
+	return err;
 }
 
 /* A CRC error or a timeout: what a clock the card cannot follow gives */
@@ -1081,18 +1139,16 @@ static void gl9755_rpm_bus_off(struct sdhci_host *host)
 static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
 			     unsigned short vdd)
 {
-	struct gl9755_host *gl9755 = gl9755_priv(host);
 	u8 pwr = 0;
 
 	/*
-	 * Power off with no card attached: the card left, so the next one
-	 * starts at the default clock again. Power cycles of an attached card
-	 * (reset, suspend) keep what was learned about it.
+	 * Power off once the card has left the slot: the next one starts at
+	 * the default clock and mode again. Power cycles of an attached card
+	 * (reset, suspend) and of a card whose attach failed keep what was
+	 * learned about it.
 	 */
-	if (mode == MMC_POWER_OFF && !host->mmc->card) {
-		gl9755->sdr104_no_ssc = false;
-		gl9755->sdr104_ssc_errs = 0;
-	}
+	if (mode == MMC_POWER_OFF)
+		gl9755_forget_clock(host);
 
 	if (mode != MMC_POWER_OFF) {
 		pwr = sdhci_get_vdd_value(vdd);

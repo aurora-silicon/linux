@@ -129,6 +129,15 @@ config MMC_SDHCI_PCI_GLI_PWRSEQ_KUNIT_TEST
 	  platform adapter with an always-on insertion wake source is needed.
 	  These tests run without a PCI controller or an attached SD card.
 
+config MMC_SDHCI_PCI_GLI_TUNE_KUNIT_TEST
+	tristate "KUnit tests for the GL9755 SDR104 tuning fallback" if !KUNIT_ALL_TESTS
+	depends on KUNIT && MMC
+	default KUNIT_ALL_TESTS
+	help
+	  Test the decisions the GL9755 takes after SDR104 tuning fails:
+	  205 MHz with SSC, then 200 MHz without SSC, then SDR50, and when
+	  what was learned about a card is forgotten. No hardware needed.
+
 config MMC_SDHCI_PCI
 	tristate "SDHCI support on PCI bus"
 	depends on MMC_SDHCI && PCI
