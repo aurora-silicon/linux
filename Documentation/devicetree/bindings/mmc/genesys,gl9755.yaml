@@ -22,6 +22,10 @@ properties:
     maxItems: 1
     description: PCI Bus/Device/Function config space address.
 
+  cd-gpios:
+    maxItems: 1
+    description: Optional GPIO for external card-detect wake.
+
   cd-inverted:
     type: boolean
     description: Invert card-detect pin polarity (PCI config 0x44 bit 30).
@@ -29,6 +33,18 @@ properties:
   wp-inverted:
     type: boolean
     description: Invert write-protect pin polarity (PCI config 0x44 bit 31).
+
+  aspm-no-l0s:
+    type: boolean
+    description: Disable PCIe ASPM L0s on this endpoint.
+
+  aspm-no-l1:
+    type: boolean
+    description: Disable PCIe ASPM L1 on this endpoint.
+
+  aspm-no-l1ss:
+    type: boolean
+    description: Disable PCIe ASPM L1 substates on this endpoint.
 
   genesys,dat0-drive-strength:
     $ref: /schemas/types.yaml#/definitions/uint32
