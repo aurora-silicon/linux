@@ -2762,6 +2762,186 @@ static void pf_apply_targets_unknown_dcs_order_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, misc->dcs_now, 5U);
 }
 
+static void pf_tiered_gpu_confirm_rail_order_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+	void __iomem *disp;
+
+	pf_setup_t8103(test, f, true);
+	misc->dcs_valid_states = BIT(4) | BIT(5) | BIT(6);
+	disp = pf_alloc_disp(test, misc, 3, 2, 0x00000333, 3);
+	misc->idle_disp_pstate = 2;
+	WRITE_ONCE(idle_fabric_pstate, 1);
+	pf_count_idle_work(f);
+	pf_publish(f);
+
+	/*
+	 * 1. Post-deep-sleep .resume..complete window: misc->sleeping is true
+	 * with governor parked and fabric unconfirmed at p-state 3. Failing
+	 * fabric must abort before raising DISP; succeeding promotes fabric
+	 * before DISP and forces FULL tier.
+	 */
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_prepare(misc->dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend(misc->dev), 0);
+	writel(0x00000433, f->fabric);
+	writel(0x00000666, f->dcs);
+	writel(0x00000322, disp);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_MEM), 0);
+	KUNIT_ASSERT_EQ(test, misc->fabric_now, U32_MAX);
+	KUNIT_ASSERT_EQ(test, misc->disp_now, U32_MAX);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume(misc->dev), 0);
+
+	misc->gov.tier = APPLE_PMGR_TIER_IDLE;
+	pf_step_inject_busy = true;
+	pf_step_cnt = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -ETIMEDOUT);
+	pf_step_inject_busy = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+	KUNIT_EXPECT_EQ(test, readl(disp), 0x00000322U);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, U32_MAX);
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_IDLE);
+
+	writel(0x00000433, f->fabric);
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[0], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 4U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[1], (__force void *)disp);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 3U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, 3U);
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_FULL);
+	apple_pmgr_gpu_busy_put();
+
+	/*
+	 * 2. Sleeping window with known lowered fabric/DCS still promotes all
+	 * rails in order (fabric -> DCS -> DISP) while governor is parked.
+	 */
+	writel(0x00000422, f->fabric);
+	writel(0x00000655, f->dcs);
+	writel(0x00000322, disp);
+	misc->fabric_now = 2;
+	misc->dcs_now = 5;
+	misc->disp_now = 2;
+	misc->gov.tier = APPLE_PMGR_TIER_LIGHT;
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 4U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[0], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 3U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[1], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 4U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[2], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[2], 6U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[3], (__force void *)disp);
+	KUNIT_EXPECT_EQ(test, pf_step_log[3], 3U);
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_FULL);
+	apple_pmgr_gpu_busy_put();
+
+	apple_pmgr_misc_complete(misc->dev);
+	cancel_delayed_work_sync(&misc->idle_work);
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+
+	/*
+	 * 3. Awake with unconfirmed fabric (U32_MAX, e.g. failed s2idle
+	 * rollback): refuse DISP on fabric error, otherwise promote
+	 * fabric -> DCS -> DISP and force FULL.
+	 */
+	writel(0x00000411, f->fabric);
+	writel(0x00000644, f->dcs);
+	writel(0x00000322, disp);
+	misc->fabric_now = U32_MAX;
+	misc->dcs_now = 4;
+	misc->disp_now = 2;
+	misc->gov.tier = APPLE_PMGR_TIER_IDLE;
+	pf_step_inject_busy = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -ETIMEDOUT);
+	pf_step_inject_busy = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+	KUNIT_EXPECT_EQ(test, readl(f->dcs), 0x00000644U);
+	KUNIT_EXPECT_EQ(test, readl(disp), 0x00000322U);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, 2U);
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_IDLE);
+
+	writel(0x00000411, f->fabric);
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 6U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[0], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 2U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[1], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 3U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[2], (__force void *)f->fabric);
+	KUNIT_EXPECT_EQ(test, pf_step_log[2], 4U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[3], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[3], 5U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[4], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[4], 6U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[5], (__force void *)disp);
+	KUNIT_EXPECT_EQ(test, pf_step_log[5], 3U);
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_FULL);
+	apple_pmgr_gpu_busy_put();
+
+	/*
+	 * 4. Awake with confirmed fabric and unconfirmed DCS (U32_MAX):
+	 * abort before DISP on DCS failure, otherwise promote DCS -> DISP.
+	 */
+	writel(0x00000444, f->fabric);
+	writel(0x00000644, f->dcs);
+	writel(0x00000322, disp);
+	misc->fabric_now = 4;
+	misc->dcs_now = U32_MAX;
+	misc->disp_now = 2;
+	misc->gov.tier = APPLE_PMGR_TIER_IDLE;
+	pf_step_fail_once_reg = f->dcs;
+	pf_step_fail_once_state = 5;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+	KUNIT_EXPECT_EQ(test, readl(disp), 0x00000322U);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, 2U);
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_IDLE);
+
+	writel(0x00000644, f->dcs);
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 3U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[0], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 5U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[1], (__force void *)f->dcs);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 6U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[2], (__force void *)disp);
+	KUNIT_EXPECT_EQ(test, pf_step_log[2], 3U);
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_FULL);
+	apple_pmgr_gpu_busy_put();
+
+	/*
+	 * 5. Normal awake tiered operation with known fabric/DCS leaves
+	 * fabric and DCS to the asynchronous governor and raises only DISP.
+	 */
+	writel(0x00000411, f->fabric);
+	writel(0x00000644, f->dcs);
+	writel(0x00000322, disp);
+	misc->fabric_now = 1;
+	misc->dcs_now = 4;
+	misc->disp_now = 2;
+	misc->gov.tier = APPLE_PMGR_TIER_IDLE;
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)pf_step_reg_log[0], (__force void *)disp);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 3U);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 1U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, 3U);
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_IDLE);
+	apple_pmgr_gpu_busy_put();
+
+	cancel_delayed_work_sync(&misc->idle_work);
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+}
+
 static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_suspend_resume_test),
 	KUNIT_CASE(pf_suspend_absent_control_test),
@@ -2803,6 +2983,7 @@ static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_raise_all_rails_aborts_on_fabric_error_test),
 	KUNIT_CASE(pf_eval_disp_rail_order_test),
 	KUNIT_CASE(pf_apply_targets_unknown_dcs_order_test),
+	KUNIT_CASE(pf_tiered_gpu_confirm_rail_order_test),
 	{}
 };
 

@@ -1335,22 +1335,37 @@ EXPORT_SYMBOL_GPL(apple_pmgr_gpu_tracking_stop);
 
 /*
  * Preserve synchronous admission on non-tiered boards. The tiered
- * governor handles fabric and DCS asynchronously; the display rail
- * still needs to reach its active state before GPU work can publish.
+ * governor handles fabric and DCS asynchronously when they are in a
+ * known awake state, while the display rail still needs to reach its
+ * active state before GPU work can publish. During the sleep window
+ * (when the governor is parked) or whenever fabric or DCS is
+ * unconfirmed, promote fabric, DCS, and DISP in order so DISP is never
+ * raised over an unconfirmed lower rail.
  */
 static int apple_pmgr_gpu_confirm_rails(void)
 {
 	guard(rwsem_read)(&apple_pmgr_inst_sem);
 	struct apple_pmgr_misc *misc = smp_load_acquire(&apple_pmgr_misc_inst);
+	bool need_all;
+	int ret;
 
 	if (!misc)
 		return 0;
 	guard(mutex)(&misc->lock);
 	if (misc->gpu_sleeping)
 		return -EAGAIN;
-	if (!misc->tiered_scaling)
-		return apple_pmgr_raise_all_rails(misc);
-	return apple_pmgr_raise_disp(misc);
+	need_all = !misc->tiered_scaling || misc->sleeping ||
+		   misc->fabric_now == U32_MAX ||
+		   (misc->devices[DEV_DCS].base && !misc->dcs_data &&
+		    misc->dcs_now == U32_MAX);
+	if (!need_all)
+		return apple_pmgr_raise_disp(misc);
+
+	ret = apple_pmgr_raise_all_rails(misc);
+	if (!ret && misc->tiered_scaling && !misc->pmp_owned)
+		apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL,
+					  ktime_get_ns());
+	return ret;
 }
 
 int apple_pmgr_gpu_busy_get(void)
