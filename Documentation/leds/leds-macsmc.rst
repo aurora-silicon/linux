@@ -23,9 +23,9 @@ loading the driver changes nothing. To light the LED amber, and to give it back:
 
   echo macsmc-auto > trigger
 
-While ``macsmc-auto`` is active, writes to ``multi_intensity`` and a non-zero
-``brightness`` do not reach the LED. Writing 0 to ``brightness`` removes the
-trigger and turns the LED off.
+While ``macsmc-auto`` is active, writes to ``multi_intensity`` do not reach the
+LED. Any write to ``brightness`` removes the trigger and takes the LED over; 0
+turns it off.
 
 The firmware also gets the LED back while the system sleeps, at shutdown and
 when the driver is removed. After sleep the driver restores the state that user
