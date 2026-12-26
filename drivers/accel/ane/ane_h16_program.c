@@ -835,6 +835,8 @@ static int h16_fail(struct ane_h16_session *s, int error)
 		WRITE_ONCE(s->quarantined, true);
 		ane_h16_pending_fail_all(&s->pending, s->error);
 		wake_up_all(&s->wake);
+		if (s->transport && s->transport->ops && s->transport->ops->wake)
+			s->transport->ops->wake(s->transport->ctx);
 		s->ops->log(s->ctx, "program quarantine", (u64)-s->error, 0);
 		if (s->ops->hung)
 			s->ops->hung(s->ctx, s->error);
@@ -2553,7 +2555,8 @@ int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_e
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_peer_unset);
 
-static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size);
+static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size,
+		      const struct ane_h16_pending *self);
 
 /*
  * Serve the firmware outside any request. With a peer endpoint set it asks
@@ -2601,7 +2604,7 @@ int ane_h16_session_service_peer(struct ane_h16_session *s, u32 *pending_out,
 		if (ret)
 			break;
 		serviced = true;
-		ret = h16_report(s, report, size);
+		ret = h16_report(s, report, size, NULL);
 		if (ret == -ENOENT || ret == -ENOMSG) {
 			s->peer_reports++;
 			ret = 0;
@@ -2756,11 +2759,14 @@ static void h16_trace_report(struct h16_execute_trace *trace, const u8 *report,
 }
 
 /* Dispatch by key, including timing, even when another caller polls the ring. */
-static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size)
+static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size,
+		      const struct ane_h16_pending *self)
 {
+	struct ane_h16_pending *matched = NULL;
 	struct ane_h16_event event;
 	unsigned int i;
 	u64 now = h16_now(s);
+	int ret;
 
 	if (!ane_h16_event_decode(report, size, ANE_FW_IO_T2H, &event)) {
 		for (i = 0; i < ANE_H16_PENDING_MAX; i++) {
@@ -2769,6 +2775,7 @@ static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size)
 
 			if (!p || p->key.uuid != event.key.uuid)
 				continue;
+			matched = p;
 			r = container_of(p, struct h16_request, pending);
 			h16_trace_report(&r->trace, report, size, p, now);
 			if (event.state == 1)
@@ -2776,8 +2783,13 @@ static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size)
 			break;
 		}
 	}
-	return ane_h16_pending_dispatch(&s->pending, report, size, ANE_FW_IO_T2H,
-					(unsigned long)div_u64(now, NSEC_PER_USEC));
+	ret = ane_h16_pending_dispatch(&s->pending, report, size, ANE_FW_IO_T2H,
+				       (unsigned long)div_u64(now, NSEC_PER_USEC));
+	if (s->transport->ops->wake &&
+	    (s->pending.quarantined ||
+	     (matched && matched != self && !READ_ONCE(matched->active))))
+		s->transport->ops->wake(s->transport->ctx);
+	return ret;
 }
 
 /* Wait for this request, serving all keys under the session mutex. */
@@ -2794,7 +2806,7 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 		u32 pending;
 
 		/* A request that already ended keeps its own result. */
-		if (!request->active) {
+		if (!ane_fw_request_active(&request->active)) {
 			ret = request->status;
 			break;
 		}
@@ -2810,7 +2822,7 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 		ret = ane_fw_transport_consume(t, report, ANE_H16_REPORT_MAX, &size);
 		if (!ret) {
 			s->peer_empty_irqs = 0;
-			ret = h16_report(s, report, size);
+			ret = h16_report(s, report, size, request);
 			if (ret == -ENOENT || ret == -ENOMSG)
 				trace->other++;
 			else if (ret < 0)
@@ -2842,17 +2854,19 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 		 * overlap. Only the pause runs unlocked: servicing the mailbox
 		 * and fault state touches shared transport state.
 		 */
-		if (s->lock && t->ops->service) {
-			t->ops->service(t->ctx);
+		if (s->lock && (t->ops->service || t->ops->pause)) {
+			if (t->ops->service)
+				t->ops->service(t->ctx);
 			mutex_unlock(s->lock);
 			if (t->ops->pause)
-				t->ops->pause(t->ctx, now - start);
-			else
+				t->ops->pause(t->ctx, now - start, &request->active);
+			else if (ane_fw_request_active(&request->active))
 				ane_fw_poll_pause(now - start);
 			mutex_lock(s->lock);
 		} else if (s->lock) {
 			mutex_unlock(s->lock);
-			t->ops->relax(t->ctx, now - start);
+			if (ane_fw_request_active(&request->active))
+				t->ops->relax(t->ctx, now - start);
 			mutex_lock(s->lock);
 		} else {
 			t->ops->relax(t->ctx, now - start);
