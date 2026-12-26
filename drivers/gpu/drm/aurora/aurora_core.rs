@@ -17466,6 +17466,7 @@ mod tests {
         let slot1 = stamp_slot!(10);
         let (f1, _) = ok!(slot1.push(true));
         let (f2, _) = ok!(slot1.push(true));
+        let pipe = shim::fence_context_seqno(f1.raw()).0;
         let turn = fw::ClassicTurn { queue: 7, prio: 2 };
         let kind = fw::ClassicWaitKind::Compute { rt: false };
         let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
@@ -17475,7 +17476,7 @@ mod tests {
         tr0.note_contention(t0);
         ok!(tr0.note_compute_for_test(1, f1.clone(), false));
         ok!(tr0.note_compute_for_test(1, f2.clone(), false));
-        let g0 = ok!(tr0.register_waiter_ewma(turn, 1, kind, 0, None, t0));
+        let g0 = ok!(tr0.register_waiter_ewma(turn, 1, pipe, kind, 0, None, t0));
         let (n0, _) = tr0.take_next_wakes(t0 + 1_000, &mut wakes);
         assert_eq!(n0, 0);
         assert!(!shim::fence_is_signaled(g0.raw()));
@@ -17485,7 +17486,7 @@ mod tests {
         tr1.note_contention(t0);
         ok!(tr1.note_compute_for_test(1, f1, false));
         ok!(tr1.note_compute_for_test(1, f2, false));
-        let g1 = ok!(tr1.register_waiter_ewma(turn, 1, kind, 1, None, t0));
+        let g1 = ok!(tr1.register_waiter_ewma(turn, 1, pipe, kind, 1, None, t0));
         let (n1, _) = tr1.take_next_wakes(t0 + 1_000, &mut wakes);
         assert_eq!(n1, 1);
         if let Some(f) = wakes[0].as_ref() {
@@ -17918,6 +17919,7 @@ mod tests {
         let g_rt = ok!(tr2.register_waiter_ewma(
             fw::ClassicTurn { queue: 20, prio: 2 },
             2,
+            pipe,
             fw::ClassicWaitKind::Compute { rt: true },
             500,
             None,
@@ -17932,6 +17934,7 @@ mod tests {
         let g_blocked = ok!(tr2.register_waiter_ewma(
             fw::ClassicTurn { queue: 21, prio: 2 },
             2,
+            pipe,
             fw::ClassicWaitKind::Compute { rt: true },
             500,
             None,
@@ -17942,6 +17945,145 @@ mod tests {
         eqs!(slot.retire_hardirq(1, 1) => 1);
         assert!(matches!(tr2.compute_local_blocker(2, pipe, true, 1), Some(None)));
         assert!(tr2.compute_local_blocker(3, pipe, true, 1).is_none());
+    }
+
+    #[test]
+    fn test_classic_rt_two_pipe_waiter_blocking() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let now = 2_000_000u64;
+        let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
+
+        // (a) 2-pipe chip under contention: VM 2 runs an RT (SCS) dispatch on pipe A.
+        //     Queue B of VM 2 on pipe B has low EWMA (< 4 ms share budget), hits limit=1 in
+        //     compute_local_blocker(), and must stay asleep in take_next_wakes() (zero spin)
+        //     until pipe A's RT dispatch finishes, while a same-pipe RT waiter can still wake.
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        tr.set_vm_compute_pipes_for_test(2);
+        tr.note_contention(now);
+        let slot_a = stamp_slot!(30);
+        let slot_b = stamp_slot!(31);
+        let slot_c = stamp_slot!(32);
+        let (rt_a, sa1) = ok!(slot_a.push(true));
+        let pipe_a = shim::fence_context_seqno(rt_a.raw()).0;
+        let pipe_b = shim::fence_context_seqno(ok!(slot_b.ended_fence(EIO)).raw()).0;
+        let pipe_c = shim::fence_context_seqno(ok!(slot_c.ended_fence(EIO)).raw()).0;
+        checks!(pipe_a != pipe_b, pipe_a != pipe_c, pipe_b != pipe_c);
+        ok!(tr.note_compute_for_test(2, rt_a.clone(), true));
+
+        assert!(tr.compute_share_blocker(2, false, false, 500, now).is_none());
+        let blk = ok!(ok!(tr.compute_local_blocker(2, pipe_b, true, 1)));
+        eqs!(blk.raw() => rt_a.raw());
+
+        let g_b = ok!(tr.register_waiter_ewma(
+            fw::ClassicTurn { queue: 31, prio: 2 },
+            2,
+            pipe_b,
+            fw::ClassicWaitKind::Compute { rt: true },
+            500,
+            Some(rt_a.clone()),
+            now,
+        ));
+        let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+        eqs!(n => 0, delay => None);
+        checks!(!shim::fence_is_signaled(g_b.raw()));
+
+        // Same-pipe RT waiter on pipe A still wakes within share budget without waking pipe B.
+        let g_same = ok!(tr.register_waiter_ewma(
+            fw::ClassicTurn { queue: 30, prio: 2 },
+            2,
+            pipe_a,
+            fw::ClassicWaitKind::Compute { rt: true },
+            500,
+            None,
+            now + 100,
+        ));
+        let (n, _) = tr.take_next_wakes(now + 100, &mut wakes);
+        eqs!(n => 1);
+        let w_same = ok!(wakes[0].take());
+        eqs!(w_same.raw() => g_same.raw());
+        w_same.signal();
+        checks!(shim::fence_is_signaled(g_same.raw()), !shim::fence_is_signaled(g_b.raw()));
+        let (_, n, delay) = tr.forget_waiter_batch(30, now + 200, &mut wakes);
+        eqs!(n => 0, delay => None);
+        checks!(!shim::fence_is_signaled(g_b.raw()));
+
+        // LongCompute RT waiter on pipe B also stays blocked even after contention expires.
+        let t_exp = now + fw::CLASSIC_SHARE_WINDOW_NS;
+        let g_long_b = ok!(tr.register_waiter_ewma(
+            fw::ClassicTurn { queue: 32, prio: 2 },
+            2,
+            pipe_b,
+            fw::ClassicWaitKind::LongCompute { rt: true },
+            60_000,
+            Some(rt_a.clone()),
+            t_exp,
+        ));
+        let (n, delay) = tr.take_next_wakes(t_exp, &mut wakes);
+        eqs!(n => 0, delay => None);
+        checks!(!shim::fence_is_signaled(g_b.raw()), !shim::fence_is_signaled(g_long_b.raw()));
+        let _ = tr.forget_waiter_batch(32, t_exp + 100, &mut wakes);
+
+        // (b) When pipe A's RT dispatch completes, pipe B's RT waiter wakes immediately.
+        eqs!(slot_a.retire_hardirq(sa1, 1) => 1);
+        let (n, delay) = tr.take_next_wakes(t_exp + 1_000, &mut wakes);
+        eqs!(n => 1, delay => None);
+        let w_b = ok!(wakes[0].take());
+        eqs!(w_b.raw() => g_b.raw());
+        w_b.signal();
+        checks!(shim::fence_is_signaled(g_b.raw()), !tr.has_pending_waiters());
+        let _ = tr.forget_waiter_batch(31, t_exp + 1_100, &mut wakes);
+
+        // (c) Tables-only RT (no SCS/scratch -> rt = false) and plain compute still overlap
+        //     across both pipes on a 2-pipe chip, while a 3rd pipe sleeps until one finishes.
+        let tables_only_rt = queue::classic_compute_uses_scs(0, false);
+        checks!(!tables_only_rt);
+        let t1 = t_exp + 2_000;
+        tr.note_contention(t1);
+        let (plain_a, sa2) = ok!(slot_a.push(true));
+        ok!(tr.note_compute_for_test(2, plain_a, tables_only_rt));
+        assert!(tr.compute_local_blocker(2, pipe_b, tables_only_rt, 2).is_none());
+        let g_plain_b = ok!(tr.register_waiter_ewma(
+            fw::ClassicTurn { queue: 41, prio: 2 },
+            2,
+            pipe_b,
+            fw::ClassicWaitKind::Compute { rt: tables_only_rt },
+            500,
+            None,
+            t1,
+        ));
+        let (n, delay) = tr.take_next_wakes(t1, &mut wakes);
+        eqs!(n => 1, delay => None);
+        let w_plain_b = ok!(wakes[0].take());
+        eqs!(w_plain_b.raw() => g_plain_b.raw());
+        w_plain_b.signal();
+        checks!(shim::fence_is_signaled(g_plain_b.raw()));
+        let _ = tr.forget_waiter_batch(41, t1 + 100, &mut wakes);
+
+        // With both pipe A and pipe B active, a 3rd pipe of VM 2 sleeps until one retires.
+        let (plain_b, sb1) = ok!(slot_b.push(true));
+        ok!(tr.note_compute_for_test(2, plain_b, false));
+        assert!(tr.compute_local_blocker(2, pipe_c, false, 2).flatten().is_some());
+        let g_plain_c = ok!(tr.register_waiter_ewma(
+            fw::ClassicTurn { queue: 42, prio: 2 },
+            2,
+            pipe_c,
+            fw::ClassicWaitKind::Compute { rt: false },
+            500,
+            None,
+            t1 + 200,
+        ));
+        let (n, delay) = tr.take_next_wakes(t1 + 200, &mut wakes);
+        eqs!(n => 0, delay => None);
+        checks!(!shim::fence_is_signaled(g_plain_c.raw()));
+        eqs!(slot_a.retire_hardirq(sa2, 2) => 1);
+        let (n, delay) = tr.take_next_wakes(t1 + 300, &mut wakes);
+        eqs!(n => 1, delay => None);
+        let w_plain_c = ok!(wakes[0].take());
+        eqs!(w_plain_c.raw() => g_plain_c.raw());
+        w_plain_c.signal();
+        checks!(shim::fence_is_signaled(g_plain_c.raw()));
+        eqs!(slot_b.retire_hardirq(sb1, 3) => 1);
     }
 
     #[test]

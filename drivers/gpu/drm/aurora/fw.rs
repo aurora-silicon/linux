@@ -1134,6 +1134,7 @@ pub(crate) struct ClassicEngineTrack {
     pub_long_comps: KVec<u32>,
     long_compute_gap_ns: u64,
     sep_long: bool,
+    vm_compute_pipes: usize,
     active_renders: KVec<(u32, Fence)>,
     active_mesh: KVec<(u32, Fence)>,
     pub_comps: KVec<u32>,
@@ -1223,6 +1224,7 @@ pub(crate) struct ClassicTurn {
 struct ClassicWaiter {
     queue: u32,
     vm_id: u32,
+    pipe: u64,
     prio: u8,
     seq: u64,
     kind: ClassicWaitKind,
@@ -1370,6 +1372,7 @@ impl ClassicEngineTrack {
             pub_long_comps: KVec::with_capacity(QUEUES, GFP_KERNEL)?,
             long_compute_gap_ns: 0,
             sep_long: false,
+            vm_compute_pipes: crate::chip::CLASSIC_VM_COMPUTE_PIPES,
             active_renders: KVec::with_capacity(RENDER, GFP_KERNEL)?,
             active_mesh: KVec::with_capacity(RENDER, GFP_KERNEL)?,
             pub_comps: KVec::with_capacity(QUEUES, GFP_KERNEL)?,
@@ -1629,13 +1632,14 @@ impl ClassicEngineTrack {
         fallback: Option<Fence>,
         now: u64,
     ) -> Option<Fence> {
-        self.register_waiter_ewma(turn, vm_id, kind, 0, fallback, now)
+        self.register_waiter_ewma(turn, vm_id, 0, kind, 0, fallback, now)
     }
 
     pub(crate) fn register_waiter_ewma(
         &mut self,
         turn: ClassicTurn,
         vm_id: u32,
+        pipe: u64,
         kind: ClassicWaitKind,
         ewma_us: u32,
         fallback: Option<Fence>,
@@ -1643,6 +1647,7 @@ impl ClassicEngineTrack {
     ) -> Option<Fence> {
         if let Some(w) = self.waiting.iter_mut().find(|w| w.queue == turn.queue) {
             w.vm_id = vm_id;
+            w.pipe = pipe;
             w.prio = turn.prio;
             w.kind = kind;
             w.ewma_us = ewma_us;
@@ -1665,6 +1670,7 @@ impl ClassicEngineTrack {
         let waiter = ClassicWaiter {
             queue: turn.queue,
             vm_id,
+            pipe,
             prio: turn.prio,
             seq,
             kind,
@@ -1722,9 +1728,21 @@ impl ClassicEngineTrack {
         }
     }
 
-    fn rt_mode_blocked(&self, vm_id: u32, rt: bool) -> bool {
+    fn compute_pipe_limit(&self, rt: bool) -> usize {
+        if rt { 1 } else { self.vm_compute_pipes }
+    }
+
+    fn compute_local_waiter_blocked(&self, vm_id: u32, pipe: u64, rt: bool) -> bool {
         rt_compute_blocker(&self.active_comps, &self.active_rt, vm_id, rt).is_some()
             || self.rt_pub_conflict(vm_id, rt)
+            || vm_pipe_blocker(
+                &self.active_comps,
+                &self.pub_comps,
+                vm_id,
+                pipe,
+                self.compute_pipe_limit(rt),
+            )
+            .is_some()
     }
 
     fn waiter_blocked(&self, w: &ClassicWaiter, now: u64) -> bool {
@@ -1767,7 +1785,7 @@ impl ClassicEngineTrack {
                 if self.compute_waiter_blocked(w.vm_id, contended_blocker, false, w.ewma_us, now) {
                     return true;
                 }
-                self.rt_mode_blocked(w.vm_id, rt)
+                self.compute_local_waiter_blocked(w.vm_id, w.pipe, rt)
             }
             ClassicWaitKind::LongCompute { rt } => {
                 if other_fences(&self.active_comps)
@@ -1795,7 +1813,7 @@ impl ClassicEngineTrack {
                 {
                     return true;
                 }
-                self.rt_mode_blocked(w.vm_id, rt)
+                self.compute_local_waiter_blocked(w.vm_id, w.pipe, rt)
             }
             ClassicWaitKind::Render { mesh, initbm } => {
                 if initbm
@@ -2059,6 +2077,11 @@ impl ClassicEngineTrack {
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn set_vm_compute_pipes_for_test(&mut self, pipes: usize) {
+        self.vm_compute_pipes = pipes;
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn set_long_compute_gap_for_test(&mut self, deadline_ns: u64) {
         self.long_compute_gap_ns = deadline_ns;
     }
@@ -2189,7 +2212,7 @@ pub(crate) fn vm_pipe_blocker(
     let mut others: [(u64, u64, Option<&Fence>); crate::chip::CLASSIC_VM_COMPUTE_PIPES] =
         [(0, 0, None); crate::chip::CLASSIC_VM_COMPUTE_PIPES];
     let mut n = 0;
-    for (_, f) in active.iter().filter(|e| e.0 == vm_id) {
+    for (_, f) in active.iter().filter(|e| e.0 == vm_id && !shim::fence_is_signaled(e.1.raw())) {
         let (ctx, seqno) = shim::fence_context_seqno(f.raw());
         if ctx == pipe { return None; }
         if let Some(o) = others[..n].iter_mut().find(|o| o.0 == ctx) {
@@ -11870,12 +11893,13 @@ impl Firmware {
         let outcome = {
             let mut tr = self.classic_engine_track.lock();
             tr.sep_long = sep_long;
+            tr.vm_compute_pipes = usize::from(self.spec.vm_compute_pipes);
             tr.prune_waiters(now);
             tr.prune_comp_timing(now_mono);
             let parked = if let Some(f) = tr.initbm_blocker() {
-                Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, Some(f), now))
+                Some(tr.register_waiter_ewma(turn, vm_id, pipe, kind, ewma_us, Some(f), now))
             } else if tr.drain_holder(turn.queue, now) {
-                Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now))
+                Some(tr.register_waiter_ewma(turn, vm_id, pipe, kind, ewma_us, None, now))
             } else {
                 let mut to_wait: Option<Fence> = None;
                 other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
@@ -11885,13 +11909,13 @@ impl Firmware {
                 }
                 if let Some(f) = to_wait {
                     tr.note_contention(now);
-                    Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, Some(f), now))
+                    Some(tr.register_waiter_ewma(turn, vm_id, pipe, kind, ewma_us, Some(f), now))
                 } else if tr.pub_comps.iter().any(|&id| id != vm_id)
                     || tr.pub_renders.iter().any(|&id| id != vm_id)
                     || (is_long && tr.pub_renders.contains(&vm_id))
                 {
                     tr.note_contention(now);
-                    Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now))
+                    Some(tr.register_waiter_ewma(turn, vm_id, pipe, kind, ewma_us, None, now))
                 } else {
                     None
                 }
@@ -11923,7 +11947,7 @@ impl Firmware {
                 Ok(ClassicBegin::Blocked(None))
             } else {
                 let peer_waiting = tr.compute_yields_to_waiter(turn, vm_id, is_long, now);
-                let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
+                let limit = tr.compute_pipe_limit(rt);
                 let blocker = tr
                     .compute_share_blocker(vm_id, peer_waiting, is_long, ewma_us, now)
                     .or_else(|| tr.compute_local_blocker(vm_id, pipe, rt, limit));
@@ -11934,7 +11958,9 @@ impl Firmware {
                         && tr.is_contended(now)
                         && wait_fence.as_ref().is_some_and(|f| !tr.published_by(turn.queue, f))
                     {
-                        let gate = tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, wait_fence, now);
+                        let gate = tr.register_waiter_ewma(
+                            turn, vm_id, pipe, kind, ewma_us, wait_fence, now,
+                        );
                         self.sync_classic_waiter_count(&tr);
                         core::sync::atomic::fence(Ordering::SeqCst);
                         let (n, delay) = tr.take_next_wakes(now, &mut wakes);
@@ -11951,7 +11977,7 @@ impl Firmware {
                         Ok(ClassicBegin::Blocked(wait_fence))
                     }
                 } else if tr.outranked(turn, vm_id) || peer_waiting {
-                    let gate = tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now);
+                    let gate = tr.register_waiter_ewma(turn, vm_id, pipe, kind, ewma_us, None, now);
                     self.sync_classic_waiter_count(&tr);
                     core::sync::atomic::fence(Ordering::SeqCst);
                     let (n, delay) = tr.take_next_wakes(now, &mut wakes);
