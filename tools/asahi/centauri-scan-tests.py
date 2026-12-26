@@ -501,8 +501,10 @@ struct centauri { struct pci_dev *pdev; };
 struct work_struct { int dummy; };
 struct cfg80211_scan_request { int dummy; };
 struct cfg80211_scan_info { bool aborted; };
+struct centauri_awdl;
 struct centauri_wifi {
 	struct centauri *control;
+	struct centauri_awdl *awdl;
 	struct centauri_proto_caps proto;
 	struct { u8 *bar; } a;
 	struct work_struct scan_work;
@@ -532,6 +534,19 @@ static struct centauri_wifi *g_swifi;
 
 static void mutex_lock(int *l) { assert(!*l); *l = 1; }
 static void mutex_unlock(int *l) { assert(*l); *l = 0; }
+static unsigned int awdl_pauses, awdl_restarts;
+static void centauri_awdl_scan_begin(struct centauri_awdl *awdl)
+{
+	(void)awdl;
+	assert(g_swifi->lock);
+	awdl_pauses++;
+}
+static void centauri_awdl_scan_end(struct centauri_awdl *awdl)
+{
+	(void)awdl;
+	assert(g_swifi->lock);
+	awdl_restarts++;
+}
 static u32 readl(void *addr) { (void)addr; return bar_state; }
 static unsigned int recovery_requests;
 static void centauri_recovery_request(struct centauri *c, const char *why)
@@ -551,6 +566,7 @@ static int command(struct centauri_wifi *wifi, u32 id,
 	(void)payload; (void)size;
 	assert(wifi->lock);
 	if (id == 65551) {
+		assert(awdl_pauses == 1 && awdl_restarts == 0);
 		scan_commands++;
 		return 0;
 	}
@@ -609,6 +625,7 @@ static void reset_swifi(void)
 	complete_on_stop_drain = channels_per_drain = 0;
 	stop_never_completes = last_scan_aborted = scan_done_called = false;
 	pause_between_chunks = false;
+	awdl_pauses = awdl_restarts = 0;
 }
 
 int main(void)
@@ -626,6 +643,7 @@ int main(void)
 	sleep_step_ms = 9000;
 	sleep_sets_paused_at = 1;
 	scan_worker(&swifi.scan_work);
+	assert(awdl_restarts == 1);
 	assert(scan_done_called && last_scan_aborted);
 	assert(scan_commands == 1 && stop_commands == 0);
 
@@ -634,6 +652,7 @@ int main(void)
 	sleep_step_ms = 9000;
 	stop_never_completes = true;
 	scan_worker(&swifi.scan_work);
+	assert(awdl_restarts == 1);
 	assert(scan_commands == 1 && stop_commands == 1);
 	assert(scan_done_called && last_scan_aborted);
 
@@ -643,6 +662,7 @@ int main(void)
 	complete_on_stop_drain = 1;
 	pause_between_chunks = true;
 	scan_worker(&swifi.scan_work);
+	assert(awdl_restarts == 1);
 	assert(scan_done_called && last_scan_aborted);
 	assert(scan_commands == 1 && stop_commands == 1);
 
@@ -652,8 +672,16 @@ int main(void)
 	sleep_sets_abort_at = 1;
 	complete_on_stop_drain = 3;
 	scan_worker(&swifi.scan_work);
+	assert(awdl_restarts == 1);
 	assert(scan_done_called && last_scan_aborted);
 	assert(scan_commands == 1 && stop_commands == 1 && swifi.scans_done == 1);
+
+	/* 6. A scan aborted before it starts leaves AWDL alone. */
+	reset_swifi();
+	swifi.scan_abort = true;
+	scan_worker(&swifi.scan_work);
+	assert(scan_done_called && last_scan_aborted);
+	assert(!scan_commands && !awdl_pauses && !awdl_restarts);
 
 	puts("PASS: Centauri shared Wi-Fi scan stop/abort/chunk state checks");
 	return 0;
@@ -997,6 +1025,18 @@ def main():
                 "\t\t\t\tint stop_ret = stopped ? scan_wait_stop(wifi, done) :\n\t\t\t\t\t       scan_stop_chunk(wifi, done);",
                 "\t\t\t\tint stop_ret = stopped ? 0 :\n\t\t\t\t\t       scan_stop_chunk(wifi, done);",
                 "swifi.scans_done == 1",
+            ),
+            (
+                "shared-scan-keeps-awdl-running",
+                "\t\tcentauri_awdl_scan_begin(wifi->awdl);\n",
+                "\t\tif (false)\n\t\t\tcentauri_awdl_scan_begin(wifi->awdl);\n",
+                "awdl_pauses == 1",
+            ),
+            (
+                "shared-scan-leaves-awdl-stopped",
+                "\t\tcentauri_awdl_scan_end(wifi->awdl);\n",
+                "\t\tif (false)\n\t\t\tcentauri_awdl_scan_end(wifi->awdl);\n",
+                "awdl_restarts == 1",
             ),
         ]
         for name, old, new, expected_msg in shared_controls:

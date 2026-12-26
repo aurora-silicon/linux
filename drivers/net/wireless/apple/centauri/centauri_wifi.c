@@ -2630,12 +2630,15 @@ static void scan_worker(struct work_struct *work)
 	mutex_lock(&wifi->lock);
 	channels_start = wifi->channels_seen;
 	beacons_start = wifi->beacons_seen;
-	if (scan_transport_stopped(wifi))
+	if (scan_transport_stopped(wifi)) {
 		ret = -EIO;
-	else if (READ_ONCE(wifi->scan_abort))
+	} else if (READ_ONCE(wifi->scan_abort)) {
 		ret = -ECANCELED;
-	else
+	} else {
+		centauri_awdl_scan_begin(wifi->awdl);
 		ret = run_scan(wifi, wifi->scan_request);
+		centauri_awdl_scan_end(wifi->awdl);
+	}
 	alpha_halted = !READ_ONCE(wifi->stopping) && !wifi->transport_paused &&
 		       readl(wifi->a.bar + 8) != 2;
 	info.aborted = !!ret || READ_ONCE(wifi->scan_abort) ||

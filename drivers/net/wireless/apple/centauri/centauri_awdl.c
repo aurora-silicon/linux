@@ -118,6 +118,8 @@ struct centauri_awdl {
 	int refresh_rc;
 	u32 resumes;
 	int resume_rc;
+	u32 scan_pauses;
+	int scan_restart_rc;
 	u32 station_follows;
 	bool following;
 	unsigned long parent_seen;
@@ -169,6 +171,7 @@ struct centauri_awdl {
 	u16 sync_params_len;
 	struct cen_awdl_chanseq chanseq;
 	bool chanseq_written;	/* set through debugfs: kept over the station's */
+	bool scan_paused;	/* stopped for a station scan, starts again after it */
 
 	/* Telemetry & event counters. */
 	u32 rx_frames;
@@ -1537,6 +1540,7 @@ static int cen_awdl_start_locked(struct centauri_awdl *awdl)
 {
 	unsigned long flags;
 	size_t start_size;
+	bool restart;
 	int ret;
 
 	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
@@ -1619,14 +1623,17 @@ static int cen_awdl_start_locked(struct centauri_awdl *awdl)
 	spin_lock_irqsave(&awdl->peer_lock, flags);
 	WRITE_ONCE(awdl->active, true);
 	spin_unlock_irqrestore(&awdl->peer_lock, flags);
+	restart = awdl->scan_paused;
+	awdl->scan_paused = false;
 	cen_awdl_push_chanseq_locked(awdl);
 	cen_awdl_push_fe0a_locked(awdl);
 	cen_awdl_push_extra_tlvs_locked(awdl);
 	cen_awdl_schedule_refresh(awdl);
-	dev_info(centauri_wifi_dev(awdl->wifi),
-		 "AWDL interface %s active (%pM, master ch %u)\n",
-		 awdl->netdev->name, awdl->netdev->dev_addr,
-		 awdl->master_channel);
+	if (!restart)
+		dev_info(centauri_wifi_dev(awdl->wifi),
+			 "AWDL interface %s active (%pM, master ch %u)\n",
+			 awdl->netdev->name, awdl->netdev->dev_addr,
+			 awdl->master_channel);
 	centauri_wifi_schedule_poll(awdl->wifi);
 	return 0;
 }
@@ -1639,6 +1646,8 @@ static void cen_awdl_stop_locked(struct centauri_awdl *awdl)
 	int ret;
 
 	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
+	/* Also in the middle of a scan: the end of the scan must not start it. */
+	awdl->scan_paused = false;
 	if (!awdl->active)
 		return;
 	spin_lock_irqsave(&awdl->peer_lock, flags);
@@ -2614,9 +2623,10 @@ static int cen_awdl_status_show(struct seq_file *s, void *unused)
 		   awdl->follow_rc, awdl->adopt_bad_sync,
 		   awdl->adopt_no_time, awdl->rx_root_us, awdl->rx_timed,
 		   awdl->rtap_len, awdl->rtap_present, awdl->rtap_fallbacks);
-	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d station_follows=%u\n",
+	seq_printf(s, "refreshes=%u refresh_rc=%d resumes=%u resume_rc=%d station_follows=%u scan_pauses=%u scan_restart_rc=%d\n",
 		   awdl->refreshes, awdl->refresh_rc, awdl->resumes,
-		   awdl->resume_rc, awdl->station_follows);
+		   awdl->resume_rc, awdl->station_follows,
+		   awdl->scan_pauses, awdl->scan_restart_rc);
 	seq_printf(s, "peer_seq_adds=%u peer_seq_differs=%u\n",
 		   awdl->peer_seq_adds, awdl->peer_seq_differs);
 	seq_printf(s, "idle_resets=%u idle_parent_resets=%u idle_del_rc=%d idle_add_rc=%d\n",
@@ -3115,6 +3125,60 @@ void centauri_awdl_resume(struct centauri_awdl *awdl)
 	rtnl_unlock();
 }
 
+static bool cen_awdl_yields_to_scan(struct centauri_awdl *awdl)
+{
+	return READ_ONCE(awdl->active) && !centauri_awdl_data_busy(awdl);
+}
+
+/*
+ * Stop AWDL for a station scan. While AWDL runs, the firmware's scan misses
+ * most 2.4 GHz channels, and with a sequence that fills all 16 slots it also
+ * ends without a completion event. A sequence with fewer slots only brings the
+ * completion event back, and the firmware refuses an empty one. The interface
+ * stays up with its queue stopped; a running transfer keeps the radio. Called
+ * with the Wi-Fi lock held, which the scan drops while it waits.
+ */
+void centauri_awdl_scan_begin(struct centauri_awdl *awdl)
+{
+	if (!awdl)
+		return;
+	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
+	if (!cen_awdl_yields_to_scan(awdl))
+		return;
+	netif_tx_disable(awdl->netdev);
+	cen_awdl_stop_locked(awdl);
+	awdl->scan_paused = true;
+}
+
+/*
+ * The scan is over: start AWDL again, unless the interface went down or the
+ * system suspended meanwhile. When the start fails, the carrier goes off as
+ * after a failed resume, and the end of the next scan starts it again.
+ */
+void centauri_awdl_scan_end(struct centauri_awdl *awdl)
+{
+	int ret;
+
+	if (!awdl)
+		return;
+	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
+	if (!awdl->scan_paused || centauri_wifi_is_stopping(awdl->wifi) ||
+	    centauri_wifi_is_paused(awdl->wifi))
+		return;
+	ret = cen_awdl_start_locked(awdl);
+	awdl->scan_pauses++;
+	awdl->scan_restart_rc = ret;
+	if (ret) {
+		netif_carrier_off(awdl->netdev);
+		dev_warn(centauri_wifi_dev(awdl->wifi),
+			 "AWDL interface %s did not restart after a scan: %d\n",
+			 awdl->netdev->name, ret);
+		return;
+	}
+	netif_carrier_on(awdl->netdev);
+	netif_tx_wake_all_queues(awdl->netdev);
+}
+
 /*
  * The station joined after AWDL started (after a wake AWDL comes back first):
  * move the channel sequence to the station's channel so the radio does not
@@ -3260,11 +3324,31 @@ static void centauri_awdl_queue_peer_respects_active_test(struct kunit *test)
 	cancel_work_sync(&awdl->peer_work);
 }
 
+/* A station scan stops an idle AWDL interface, but never a running transfer. */
+static void centauri_awdl_scan_spares_transfer_test(struct kunit *test)
+{
+	static const u8 peer[ETH_ALEN] = { 0x02, 0x33, 0x44, 0x55, 0x66, 0x77 };
+	struct centauri_awdl *awdl = cen_awdl_test_alloc(test);
+
+	WRITE_ONCE(awdl->active, false);
+	KUNIT_EXPECT_FALSE(test, cen_awdl_yields_to_scan(awdl));
+	WRITE_ONCE(awdl->active, true);
+	KUNIT_EXPECT_TRUE(test, cen_awdl_yields_to_scan(awdl));
+
+	cen_awdl_data_seen(awdl, peer);
+	KUNIT_EXPECT_FALSE(test, cen_awdl_yields_to_scan(awdl));
+	awdl->data_peers[0].last = jiffies - CEN_AWDL_PEER_IDLE - 1;
+	KUNIT_EXPECT_TRUE(test, cen_awdl_yields_to_scan(awdl));
+
+	cancel_delayed_work_sync(&awdl->idle_work);
+}
+
 static struct kunit_case centauri_awdl_test_cases[] = {
 	KUNIT_CASE(centauri_awdl_data_seen_ignores_inactive_test),
 	KUNIT_CASE(centauri_awdl_data_seen_arms_when_active_test),
 	KUNIT_CASE(centauri_awdl_idle_work_stops_when_inactive_test),
 	KUNIT_CASE(centauri_awdl_queue_peer_respects_active_test),
+	KUNIT_CASE(centauri_awdl_scan_spares_transfer_test),
 	{}
 };
 
