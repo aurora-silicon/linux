@@ -5816,7 +5816,7 @@ mod tests {
         let pipe_a = shim::fence_context_seqno(f_pipe_a.raw()).0;
         let pipe_b = pipe_a.wrapping_add(1);
         ok!(tr.note_compute_for_test(2, f_pipe_a.clone(), false));
-        let local = ok!(tr.compute_local_blocker(2, pipe_b, false, 1, now));
+        let local = ok!(tr.compute_local_blocker(2, pipe_b, false, 1));
         eqs!(ok!(local).raw() => f_pipe_a.raw());
         let (own, n, delay) = tr.forget_waiter_batch(20, now + 13_000, &mut wakes);
         checks!(own.is_none());
@@ -5858,7 +5858,7 @@ mod tests {
         let slot_rt = stamp_slot!(10);
         let (f_non_rt, _) = ok!(slot_rt.push(true));
         ok!(tr.note_compute_for_test(4, f_non_rt.clone(), false));
-        let local_rt = ok!(tr.compute_local_blocker(4, pipe_b, true, 1, now));
+        let local_rt = ok!(tr.compute_local_blocker(4, pipe_b, true, 1));
         eqs!(ok!(local_rt).raw() => f_non_rt.raw());
         let (own, n, delay) = tr.forget_waiter_batch(40, now + 23_000, &mut wakes);
         checks!(own.is_none());
@@ -7557,7 +7557,7 @@ mod tests {
         use kernel::dma_fence::{Fence, RawDmaFence};
         let ctx = |f: &Fence| shim::fence_context_seqno(f.raw()).0;
         let sig = |f: &Fence| shim::fence_is_signaled(f.raw());
-        let (now, vm, other_vm) = (1_000u64, 1u32, 2u32);
+        let (vm, other_vm) = (1u32, 2u32);
         let (ring, second) = (stamp_slot!(1), stamp_slot!(2));
         let pipe = ctx(&ok!(ring.ended_fence(EIO)));
         let second_pipe = ctx(&ok!(second.ended_fence(EIO)));
@@ -7567,17 +7567,17 @@ mod tests {
         /* Queues A and B in turn: nothing blocks the next one, though A's work is in flight. */
         let ((a1, sa1), (b1, sb1)) = (ok!(ring.push(true)), ok!(ring.push(true)));
         ok!(tr.note_compute_for_test(vm, a1.clone(), false));
-        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1).is_none());
         ok!(tr.note_compute_for_test(vm, b1.clone(), false));
-        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1).is_none());
         let (a2, sa2) = ok!(ring.push(true));
         ok!(tr.note_compute_for_test(vm, a2.clone(), false));
 
         /* A pipe of its own would wait for them, except where the VM may run two. */
-        checks!(tr.compute_local_blocker(vm, second_pipe, false, 1, now).flatten().is_some(),
-                tr.compute_local_blocker(vm, second_pipe, false, 2, now).is_none());
+        checks!(tr.compute_local_blocker(vm, second_pipe, false, 1).flatten().is_some(),
+                tr.compute_local_blocker(vm, second_pipe, false, 2).is_none());
         /* Another VM is not held back. */
-        checks!(tr.compute_local_blocker(other_vm, second_pipe, false, 1, now).is_none());
+        checks!(tr.compute_local_blocker(other_vm, second_pipe, false, 1).is_none());
 
         /* The stamps rise over both queues, and the fences signal in that order. */
         checks!(sa1 < sb1, sb1 < sa2, ctx(&a1) == ctx(&b1), ctx(&b1) == ctx(&a2));
@@ -7591,12 +7591,12 @@ mod tests {
         /* Ray tracing and other compute of a VM still do not overlap, whichever queue sends it. */
         let (plain, _) = ok!(ring.push(true));
         ok!(tr.note_compute_for_test(vm, plain.clone(), false));
-        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, true, 1, now)));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, true, 1)));
         eqs!(wait.raw() => plain.raw());
         ring.abort_all(ECANCELED);
         let (traced, _) = ok!(ring.push(true));
         ok!(tr.note_compute_for_test(vm, traced.clone(), true));
-        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, false, 1, now)));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, false, 1)));
         eqs!(wait.raw() => traced.raw());
         ring.abort_all(ECANCELED);
     }
@@ -11853,7 +11853,10 @@ mod tests {
              fw::classic_long_deadline_ms(10_000) => 10_000,
              fw::classic_long_deadline_ms(30_000) => 30_000);
         checks!(fw::rt_compute_blocker(&active, &active_rt, 2, true).is_none(),
-                fw::rt_compute_blocker(&only_rt, &active_rt, 1, true).is_none());
+                fw::rt_compute_blocker(&only_rt, &active_rt, 1, true).is_none(),
+                !queue::classic_compute_uses_scs(0, false),
+                queue::classic_compute_uses_scs(128, false),
+                queue::classic_compute_uses_scs(0, true));
     }
 
     /// Which parts of a render visit tiles without geometry, as the words the encoders write:
@@ -19273,6 +19276,7 @@ mod tests {
         let slot1 = stamp_slot!(10);
         let (f1, _) = ok!(slot1.push(true));
         let (f2, _) = ok!(slot1.push(true));
+        let pipe = shim::fence_context_seqno(f1.raw()).0;
         let turn = fw::ClassicTurn { queue: 7, prio: 2 };
         let kind = fw::ClassicWaitKind::Compute { rt: false };
         let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
@@ -19282,7 +19286,7 @@ mod tests {
         tr0.note_contention(t0);
         ok!(tr0.note_compute_for_test(1, f1.clone(), false));
         ok!(tr0.note_compute_for_test(1, f2.clone(), false));
-        let g0 = ok!(tr0.register_waiter_ewma(turn, 1, kind, 0, None, t0));
+        let g0 = ok!(tr0.register_waiter_ewma(turn, 1, pipe, kind, 0, None, t0));
         let (n0, _) = tr0.take_next_wakes(t0 + 1_000, &mut wakes);
         assert_eq!(n0, 0);
         assert!(!shim::fence_is_signaled(g0.raw()));
@@ -19292,7 +19296,7 @@ mod tests {
         tr1.note_contention(t0);
         ok!(tr1.note_compute_for_test(1, f1, false));
         ok!(tr1.note_compute_for_test(1, f2, false));
-        let g1 = ok!(tr1.register_waiter_ewma(turn, 1, kind, 1, None, t0));
+        let g1 = ok!(tr1.register_waiter_ewma(turn, 1, pipe, kind, 1, None, t0));
         let (n1, _) = tr1.take_next_wakes(t0 + 1_000, &mut wakes);
         assert_eq!(n1, 1);
         if let Some(f) = wakes[0].as_ref() {
@@ -19480,17 +19484,39 @@ mod tests {
     }
 
     /// Only the generation 15 layout maps the GPU-only memory of a render pair cached, with the
-    /// leaf word drm/asahi uses there.
+    /// leaf word drm/asahi uses there. TPC maps cached only when no uncached firmware alias
+    /// exists (`tpc_fw == 0`).
     #[test]
     fn test_classic_gpu_only_pte() {
         eqs!(
             vm::classic_gpu_only_pte(true) => uat::PTE_GPU_CACHED_RW,
             vm::classic_gpu_only_pte(true) => 0x00c0_0000_0000_0c83,
-            vm::classic_gpu_only_pte(false) => uat::PTE_GPU_SHARED_RW
+            vm::classic_gpu_only_pte(false) => uat::PTE_GPU_SHARED_RW,
+            vm::classic_tpc_pte(0) => uat::PTE_GPU_CACHED_RW,
+            vm::classic_tpc_pte(0xffff_fc20_0040_0000) => uat::PTE_GPU_SHARED_RW
         );
         for (chip_id, g15) in [(0x8122u32, true), (0x6030, true), (0x6031, true), (0x8132, false)] {
             eqs!(ok!(chip::lookup_by_id(chip_id)).is_classic_g15() => g15);
         }
+
+        /* Verify recovery-scrub downgrade -> remap round-trip on a 2 MiB cached TPC range
+         * leaves all leaves cached without double-counting `l3_mapped`, and teardown reclaims. */
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let pg = chip::PAGE_SIZE as u64;
+        let tpc_pages = vm::CLASSIC_TPC_BYTES / chip::PAGE_SIZE;
+        let mut pas = ok!(KVec::with_capacity(tpc_pages, GFP_KERNEL));
+        for i in 0..tpc_pages {
+            ok!(pas.push(0x8_0000_0000u64 + (i as u64) * pg, GFP_KERNEL));
+        }
+        let va = vm::CLASSIC_RENDER_CLIENT_RANGES[6].0 + 0x20_0000;
+        let len = vm::CLASSIC_TPC_BYTES as u64;
+        ok!(pt.map_fw_pages(va, &pas, vm::classic_tpc_pte(0)));
+        eqs!(pt.downgrade_cached_range(va, len) => tpc_pages as u64);
+        eqs!(pt.downgrade_cached_range(va, len) => 0);
+        ok!(pt.map_fw_pages(va, &pas, vm::classic_tpc_pte(0)));
+        eqs!(pt.downgrade_cached_range(va, len) => tpc_pages as u64);
+        eqs!(pt.unmap_range(va, len) => tpc_pages as u64);
+        eqs!(pt.unmap_range(va, len) => 0);
     }
 
     #[test]
@@ -19900,16 +19926,198 @@ mod tests {
         assert!(matches!(tr.compute_share_blocker(1, false, false, 0, now), Some(None)));
         assert!(tr.compute_share_blocker(2, false, false, 0, now).is_none());
 
-        // RT cannot stack even when a claim reuses the same pipe.
+        // Same-pipe RT-to-RT pipelines under contention within the share budget while still
+        // yielding to live peer waiters, >=4 ms EWMA, another pipe, or opposite-mode compute.
+        let mut tr2 = ok!(fw::ClassicEngineTrack::new());
+        tr2.note_contention(now);
         let slot = stamp_slot!(2);
         let (rt, _) = ok!(slot.push(true));
         let pipe = shim::fence_context_seqno(rt.raw()).0;
-        ok!(tr.note_compute_for_test(2, rt.clone(), true));
-        assert!(tr.compute_share_blocker(2, false, false, 0, now).is_none());
-        let local = ok!(tr.compute_local_blocker(2, pipe, true, 1, now));
-        eqs!(ok!(local).raw() => rt.raw());
+        let other_pipe = pipe.wrapping_add(1);
+        ok!(tr2.note_compute_for_test(2, rt.clone(), true));
+        assert!(tr2.compute_share_blocker(2, false, false, 0, now).is_none());
+        assert!(tr2.compute_local_blocker(2, pipe, true, 1).is_none());
+        // Opposite mode and second pipe still block.
+        let opp = ok!(ok!(tr2.compute_local_blocker(2, pipe, false, 1)));
+        eqs!(opp.raw() => rt.raw());
+        let diff_pipe = ok!(ok!(tr2.compute_local_blocker(2, other_pipe, true, 1)));
+        eqs!(diff_pipe.raw() => rt.raw());
+        // Share budget caps contended RT on >=4 ms EWMA or live peer waiter.
+        let heavy = ok!(ok!(tr2.compute_share_blocker(2, false, false, 4_000, now)));
+        eqs!(heavy.raw() => rt.raw());
+        let peer = ok!(ok!(tr2.compute_share_blocker(2, true, false, 500, now)));
+        eqs!(peer.raw() => rt.raw());
+        // A sleeping RT waiter wakes behind its own VM's RT flight when within share budget,
+        // while staying blocked behind a non-RT publication of its own VM.
+        let mut wakes: [Option<kernel::dma_fence::Fence>; 2] = [None, None];
+        let g_rt = ok!(tr2.register_waiter_ewma(
+            fw::ClassicTurn { queue: 20, prio: 2 },
+            2,
+            pipe,
+            fw::ClassicWaitKind::Compute { rt: true },
+            500,
+            None,
+            now,
+        ));
+        eqs!(tr2.take_next_wakes(now, &mut wakes).0 => 1);
+        ok!(wakes[0].take()).signal();
+        checks!(shim::fence_is_signaled(g_rt.raw()));
+        let _ = tr2.forget_waiter_batch(20, now, &mut wakes);
+        ok!(tr2.claim_compute(2, false, false));
+        assert!(matches!(tr2.compute_local_blocker(2, pipe, true, 1), Some(None)));
+        let g_blocked = ok!(tr2.register_waiter_ewma(
+            fw::ClassicTurn { queue: 21, prio: 2 },
+            2,
+            pipe,
+            fw::ClassicWaitKind::Compute { rt: true },
+            500,
+            None,
+            now,
+        ));
+        eqs!(tr2.take_next_wakes(now, &mut wakes).0 => 0);
+        checks!(!shim::fence_is_signaled(g_blocked.raw()));
         eqs!(slot.retire_hardirq(1, 1) => 1);
-        assert!(tr.compute_local_blocker(2, pipe, true, 1, now).is_none());
+        assert!(matches!(tr2.compute_local_blocker(2, pipe, true, 1), Some(None)));
+        assert!(tr2.compute_local_blocker(3, pipe, true, 1).is_none());
+    }
+
+    #[test]
+    fn test_classic_rt_two_pipe_waiter_blocking() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let now = 2_000_000u64;
+        let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
+
+        // (a) 2-pipe chip under contention: VM 2 runs an RT (SCS) dispatch on pipe A.
+        //     Queue B of VM 2 on pipe B has low EWMA (< 4 ms share budget), hits limit=1 in
+        //     compute_local_blocker(), and must stay asleep in take_next_wakes() (zero spin)
+        //     until pipe A's RT dispatch finishes, while a same-pipe RT waiter can still wake.
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        tr.set_vm_compute_pipes_for_test(2);
+        tr.note_contention(now);
+        let slot_a = stamp_slot!(30);
+        let slot_b = stamp_slot!(31);
+        let slot_c = stamp_slot!(32);
+        let (rt_a, sa1) = ok!(slot_a.push(true));
+        let pipe_a = shim::fence_context_seqno(rt_a.raw()).0;
+        let pipe_b = shim::fence_context_seqno(ok!(slot_b.ended_fence(EIO)).raw()).0;
+        let pipe_c = shim::fence_context_seqno(ok!(slot_c.ended_fence(EIO)).raw()).0;
+        checks!(pipe_a != pipe_b, pipe_a != pipe_c, pipe_b != pipe_c);
+        ok!(tr.note_compute_for_test(2, rt_a.clone(), true));
+
+        assert!(tr.compute_share_blocker(2, false, false, 500, now).is_none());
+        let blk = ok!(ok!(tr.compute_local_blocker(2, pipe_b, true, 1)));
+        eqs!(blk.raw() => rt_a.raw());
+
+        let g_b = ok!(tr.register_waiter_ewma(
+            fw::ClassicTurn { queue: 31, prio: 2 },
+            2,
+            pipe_b,
+            fw::ClassicWaitKind::Compute { rt: true },
+            500,
+            Some(rt_a.clone()),
+            now,
+        ));
+        let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+        eqs!(n => 0, delay => None);
+        checks!(!shim::fence_is_signaled(g_b.raw()));
+
+        // Same-pipe RT waiter on pipe A still wakes within share budget without waking pipe B.
+        let g_same = ok!(tr.register_waiter_ewma(
+            fw::ClassicTurn { queue: 30, prio: 2 },
+            2,
+            pipe_a,
+            fw::ClassicWaitKind::Compute { rt: true },
+            500,
+            None,
+            now + 100,
+        ));
+        let (n, _) = tr.take_next_wakes(now + 100, &mut wakes);
+        eqs!(n => 1);
+        let w_same = ok!(wakes[0].take());
+        eqs!(w_same.raw() => g_same.raw());
+        w_same.signal();
+        checks!(shim::fence_is_signaled(g_same.raw()), !shim::fence_is_signaled(g_b.raw()));
+        let (_, n, delay) = tr.forget_waiter_batch(30, now + 200, &mut wakes);
+        eqs!(n => 0, delay => None);
+        checks!(!shim::fence_is_signaled(g_b.raw()));
+
+        // LongCompute RT waiter on pipe B also stays blocked even after contention expires.
+        let t_exp = now + fw::CLASSIC_SHARE_WINDOW_NS;
+        let g_long_b = ok!(tr.register_waiter_ewma(
+            fw::ClassicTurn { queue: 32, prio: 2 },
+            2,
+            pipe_b,
+            fw::ClassicWaitKind::LongCompute { rt: true },
+            60_000,
+            Some(rt_a.clone()),
+            t_exp,
+        ));
+        let (n, delay) = tr.take_next_wakes(t_exp, &mut wakes);
+        eqs!(n => 0, delay => None);
+        checks!(!shim::fence_is_signaled(g_b.raw()), !shim::fence_is_signaled(g_long_b.raw()));
+        let _ = tr.forget_waiter_batch(32, t_exp + 100, &mut wakes);
+
+        // (b) When pipe A's RT dispatch completes, pipe B's RT waiter wakes immediately.
+        eqs!(slot_a.retire_hardirq(sa1, 1) => 1);
+        let (n, delay) = tr.take_next_wakes(t_exp + 1_000, &mut wakes);
+        eqs!(n => 1, delay => None);
+        let w_b = ok!(wakes[0].take());
+        eqs!(w_b.raw() => g_b.raw());
+        w_b.signal();
+        checks!(shim::fence_is_signaled(g_b.raw()), !tr.has_pending_waiters());
+        let _ = tr.forget_waiter_batch(31, t_exp + 1_100, &mut wakes);
+
+        // (c) Tables-only RT (no SCS/scratch -> rt = false) and plain compute still overlap
+        //     across both pipes on a 2-pipe chip, while a 3rd pipe sleeps until one finishes.
+        let tables_only_rt = queue::classic_compute_uses_scs(0, false);
+        checks!(!tables_only_rt);
+        let t1 = t_exp + 2_000;
+        tr.note_contention(t1);
+        let (plain_a, sa2) = ok!(slot_a.push(true));
+        ok!(tr.note_compute_for_test(2, plain_a, tables_only_rt));
+        assert!(tr.compute_local_blocker(2, pipe_b, tables_only_rt, 2).is_none());
+        let g_plain_b = ok!(tr.register_waiter_ewma(
+            fw::ClassicTurn { queue: 41, prio: 2 },
+            2,
+            pipe_b,
+            fw::ClassicWaitKind::Compute { rt: tables_only_rt },
+            500,
+            None,
+            t1,
+        ));
+        let (n, delay) = tr.take_next_wakes(t1, &mut wakes);
+        eqs!(n => 1, delay => None);
+        let w_plain_b = ok!(wakes[0].take());
+        eqs!(w_plain_b.raw() => g_plain_b.raw());
+        w_plain_b.signal();
+        checks!(shim::fence_is_signaled(g_plain_b.raw()));
+        let _ = tr.forget_waiter_batch(41, t1 + 100, &mut wakes);
+
+        // With both pipe A and pipe B active, a 3rd pipe of VM 2 sleeps until one retires.
+        let (plain_b, sb1) = ok!(slot_b.push(true));
+        ok!(tr.note_compute_for_test(2, plain_b, false));
+        assert!(tr.compute_local_blocker(2, pipe_c, false, 2).flatten().is_some());
+        let g_plain_c = ok!(tr.register_waiter_ewma(
+            fw::ClassicTurn { queue: 42, prio: 2 },
+            2,
+            pipe_c,
+            fw::ClassicWaitKind::Compute { rt: false },
+            500,
+            None,
+            t1 + 200,
+        ));
+        let (n, delay) = tr.take_next_wakes(t1 + 200, &mut wakes);
+        eqs!(n => 0, delay => None);
+        checks!(!shim::fence_is_signaled(g_plain_c.raw()));
+        eqs!(slot_a.retire_hardirq(sa2, 2) => 1);
+        let (n, delay) = tr.take_next_wakes(t1 + 300, &mut wakes);
+        eqs!(n => 1, delay => None);
+        let w_plain_c = ok!(wakes[0].take());
+        eqs!(w_plain_c.raw() => g_plain_c.raw());
+        w_plain_c.signal();
+        checks!(shim::fence_is_signaled(g_plain_c.raw()));
+        eqs!(slot_b.retire_hardirq(sb1, 3) => 1);
     }
 
     #[test]

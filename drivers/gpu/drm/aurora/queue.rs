@@ -747,6 +747,15 @@ pub(crate) const fn classic_fs_compute_hold(producer_initbm: bool, initbm_live: 
     producer_initbm || initbm_live
 }
 
+/// Whether a Classic compute dispatch enables hardware shader-context scratch (SCS) state
+/// (`0x017e1`/`0x017d9`, `START_COMPUTE_SCS = 1`, SCS window registers, and an SCS UMA unit) and
+/// must stay isolated from non-SCS compute (`rt_compute_blocker`). Tables-only ray queries and
+/// non-SCS AS builds encode the identical disabled SCS state and base UMA manager as plain
+/// compute, while keeping the long execution deadline via `kick_long`.
+pub(crate) const fn classic_compute_uses_scs(scs_needed: u32, scratch: bool) -> bool {
+    scs_needed != 0 || scratch
+}
+
 /// The later of the renders the two stages of a HAL200 render name, unless it has retired.
 pub(crate) fn hal200_ta_through(
     log: &RenderLog, cmd: &DecodedCmd, pair: usize, retired: u64,
@@ -10266,7 +10275,7 @@ impl Queue {
         for slot in cross_pins.iter_mut() {
             let Some((pin, src, prod_fence)) = slot.take() else { continue; };
             let bar_off = cb_off + (usize::from(prior_render_bar.is_some()) + cross_bar_count) * 0x40;
-            let hold = is_g15_abi || self.fw.classic_initbm_in_flight();
+            let hold = classic_fs_compute_hold(false, self.fw.classic_initbm_in_flight());
             // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
@@ -13823,9 +13832,8 @@ impl Queue {
                         }
                     };
                     stamp_prep.barriers = ring::barrier_bits(cmd);
-                    let classic_rt = is_compute && (scs.needed != 0
-                            || cmd.compute_ray.traces() || cmd.compute.compute_flags
-                                & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD != 0);
+                    let classic_rt = is_compute
+                        && classic_compute_uses_scs(scs.needed, cmd.compute_ray.scratch());
                     let mut _manager_freed: Option<Arc<crate::vm::ClassicScsFw>> = None;
                     let mut classic_guard = if self.spec.is_classic() {
                         let turn = crate::fw::ClassicTurn {
