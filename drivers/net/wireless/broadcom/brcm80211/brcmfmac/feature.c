@@ -569,6 +569,7 @@ bool brcmf_feat_is_quirk_enabled(struct brcmf_if *ifp,
 	!defined(MODULE)
 #include <kunit/test.h>
 #include <linux/seq_file.h>
+#include <net/cfg80211.h>
 #include "proto.h"
 
 struct brcmf_feat_kunit_ctx {
@@ -702,25 +703,30 @@ static void brcmf_feat_kunit_init_env(struct kunit *test,
 				      struct device **dev_out)
 {
 	struct brcmf_pub *drvr;
+	struct wiphy *wiphy;
 	struct brcmf_bus *bus;
 	struct brcmf_proto *proto;
 	struct brcmf_if *ifp;
 	struct device *dev;
 
 	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
 	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
 	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
 	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
 	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
 	KUNIT_ASSERT_NOT_NULL(test, bus);
 	KUNIT_ASSERT_NOT_NULL(test, proto);
 	KUNIT_ASSERT_NOT_NULL(test, ifp);
 	KUNIT_ASSERT_NOT_NULL(test, dev);
 
+	wiphy->dev.init_name = "brcmf-feat-kunit";
 	mutex_init(&drvr->proto_block);
 	proto->query_dcmd = brcmf_feat_kunit_query_dcmd;
 	proto->set_dcmd = brcmf_feat_kunit_set_dcmd;
+	drvr->wiphy = wiphy;
 	drvr->proto = proto;
 	drvr->bus_if = bus;
 	bus->drvr = drvr;
