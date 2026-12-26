@@ -172,6 +172,11 @@ static bool dcp_power_stop_confirmed(struct dcp_wait_cookie *c) { (void)c; retur
 static void dcp_release_all_retained_framebuffers(struct apple_dcp *dcp) { (void)dcp; }
 static bool dcp_indicator_scanout_held(struct apple_dcp *dcp) { (void)dcp; return false; }
 static void dcp_indicator_swap_reset(struct apple_dcp *dcp) { (void)dcp; }
+static void dcp_iomfb_rx_close(struct apple_dcp *dcp)
+{
+	/* Close and flush the IOMFB RX ring before freeing RTKit. */
+	assert(dcp->rtk != NULL);
+}
 
 %s
 

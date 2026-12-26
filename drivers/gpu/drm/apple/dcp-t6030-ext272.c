@@ -287,7 +287,7 @@ static void dcp_ext272_drain(struct apple_dcp *dcp)
 	struct apple_dcp_afkep *ep;
 	unsigned int i;
 
-	apple_rtkit_flush_rx(dcp->rtk);
+	dcp_rtkit_flush_rx(dcp);
 	for (i = ARRAY_SIZE(dcp->v27_early_svc_ep); i-- > 0;) {
 		ep = READ_ONCE(dcp->v27_early_svc_ep[i]);
 		if (ep)
@@ -295,7 +295,7 @@ static void dcp_ext272_drain(struct apple_dcp *dcp)
 	}
 	if (!IS_ERR_OR_NULL(dcp->systemep))
 		flush_workqueue(dcp->systemep->wq);
-	apple_rtkit_flush_rx(dcp->rtk);
+	dcp_rtkit_flush_rx(dcp);
 }
 
 /* Each started endpoint with every command answered within @ms, or the first that is not */
@@ -564,6 +564,7 @@ int dcp_ext272_probe(struct apple_dcp *dcp)
 	if (ret)
 		goto refuse;
 	control = readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	dcp_iomfb_rx_open(dcp);
 	dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0, &dcp_rtkit_ops);
 	why = "RTKit did not initialize";
 	if (IS_ERR(dcp->rtk)) {
@@ -602,7 +603,7 @@ int dcp_ext272_probe(struct apple_dcp *dcp)
 stop:
 	/* A started firmware with no session: stopped cold, left as it is until reboot. */
 	if (dcp->rtk)
-		apple_rtkit_mailbox_off(dcp->rtk);
+		dcp_rtkit_mailbox_off(dcp);
 	dcp_s2r_cpu_stop(dcp);
 	x->stopped = true;
 	x->cold = true;
@@ -621,7 +622,7 @@ static void dcp_ext272_stop_cold(struct apple_dcp *dcp)
 	struct dcp_ext272 *x = dcp->ext272;
 
 	if (!IS_ERR_OR_NULL(dcp->rtk)) {
-		apple_rtkit_mailbox_off(dcp->rtk);
+		dcp_rtkit_mailbox_off(dcp);
 		dcp_ext272_drain(dcp);
 	}
 	dcp_s2r_cpu_stop(dcp);
@@ -717,7 +718,7 @@ int dcp_ext272_suspend(struct apple_dcp *dcp)
 				 status & APPLE_DCP_COPROC_CPU_STATUS_IDLE, 100, 5000);
 	dcp_ext272_step(x, "cpu-idle", ret);
 	/* RX off, then RUN off twice, as macOS. */
-	apple_rtkit_mailbox_off(dcp->rtk);
+	dcp_rtkit_mailbox_off(dcp);
 	dcp_ext272_drain(dcp);
 	dcp_s2r_cpu_stop(dcp);
 	x->stopped = true;
@@ -779,7 +780,7 @@ static int dcp_ext272_wake_cycle(struct apple_dcp *dcp)
 	ret = readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS, status,
 				 status & APPLE_DCP_COPROC_CPU_STATUS_IDLE, 100, 5000);
 	dcp_ext272_step(x, "cyc-cpu", ret);
-	apple_rtkit_mailbox_off(dcp->rtk);
+	dcp_rtkit_mailbox_off(dcp);
 	dcp_ext272_drain(dcp);
 	dcp_s2r_cpu_stop(dcp);
 	x->stopped = true;

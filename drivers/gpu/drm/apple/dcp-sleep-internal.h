@@ -116,6 +116,14 @@ unsigned long dcp_v27_ext_round(struct apple_dcp *dcp, enum dcp_v27_ext_wake_mod
 				int *err_out);
 bool dcp_v27_rtkit_live(struct apple_dcp *dcp);
 int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, enum dcp_v27_ext_wake_mode mode);
+int dcp_v27_late_power_ready(struct device *dev);
+int dcp_v27_late_dart_claim(struct device *dev, struct device *owner,
+			    struct device *scanout, bool display, bool retain,
+			    struct apple_dart_v27_lease **result);
+int dcp_v27_late_dart_finish(struct apple_dart_v27_lease *lease, bool stopped);
+int dcp_v27_late_rtkit_arm(struct apple_rtkit *rtk,
+			   struct apple_rtkit_v27_scope **rx);
+int dcp_v27_late_rtkit_disarm(struct apple_rtkit_v27_scope *rx, bool stopped);
 int dcp_v27_late_arm(void *data);
 int dcp_v27_late_check(void *data, bool committed);
 int dcp_v27_late_stop(void *data);

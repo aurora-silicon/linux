@@ -743,10 +743,14 @@ struct apple_dcp {
     struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
     /* The T6030 firmware 27 service endpoints: none is started here. */
     struct apple_dcp_afkep *v27_early_svc_ep[0x20];
+    void *iomfb_rx;
+    u64 ext26_rx_ns;
 };
 struct drm_edid { int identity; };
 '''+internal_inline(root,'dcp_is_v14_7_external')+r'''/* No resume from disk in this control: the host session is never rebuilt. */
 static bool dcp_hib_tx_gated(const struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_is_ext26(const struct apple_dcp *d) { (void)d; return false; }
+static void dcp_iomfb_rx_deliver_slow(struct apple_dcp *d, u64 m, u64 ns) { (void)d; (void)m; (void)ns; }
 static unsigned int reads, allocations, legacy_reads, receives;
 static unsigned int event;
 static struct apple_dcp_afkep *received_ep;
@@ -791,6 +795,7 @@ static int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
              'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
              '{ (void)dcp; (void)endpoint; return NULL; }\n',
              function('dcp.c', 'struct apple_dcp_afkep *dcp_afkep('),
+             function('dcp.c', 'static void __dcp_recv_msg('),
              function('dcp.c', 'static void dcp_recv_msg('),
              function('epic/dpavservep.c', 'static bool dcpavserv_hdr_class('),
              function('epic/dpavservep.c', 'static bool dcpavserv_identity('),
@@ -1032,9 +1037,13 @@ struct apple_dcp {
     struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
     /* The T6030 firmware 27 service endpoints: none is started here. */
     struct apple_dcp_afkep *v27_early_svc_ep[0x20];
+    void *iomfb_rx;
+    u64 ext26_rx_ns;
 };
 /* No resume from disk in this control: the host session is never rebuilt. */
 static bool dcp_hib_tx_gated(const struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_is_ext26(const struct apple_dcp *d) { (void)d; return false; }
+static void dcp_iomfb_rx_deliver_slow(struct apple_dcp *d, u64 m, u64 ns) { (void)d; (void)m; (void)ns; }
 struct afk_receive_message_work { struct apple_dcp_afkep *ep; u64 message; struct work_struct work; };
 struct apple_rtkit_ops { void (*recv_message)(void *,u8,u64); void (*recv_message_timed)(void *,u8,u64,u64); };
 struct apple_rtkit { bool shutting_down, sync_syslog_ack, pmp_registry_v2; const struct apple_rtkit_ops *ops; void *cookie,*dev;
@@ -1092,6 +1101,7 @@ rx_unused(apple_rtkit_oslog_rx)
               'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
               '{ (void)dcp; (void)endpoint; return NULL; }\n',
               function(dcp,'struct apple_dcp_afkep *dcp_afkep('),
+              function(dcp,'static void __dcp_recv_msg('),
               function(dcp,'static void dcp_recv_msg(')]
     # The RX work's dispatch, shared with the messages a firmware sleep holds.
     if 'static void apple_rtkit_rx_dispatch(' in rtkit:

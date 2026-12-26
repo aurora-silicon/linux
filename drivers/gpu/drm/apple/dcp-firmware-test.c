@@ -2327,6 +2327,421 @@ static void dcp_ext_idle_fixed_phy_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
 }
 
+#define DCP_IOMFB_RX_TEST_CAP	(DCP_IOMFB_RX_RING_SIZE + 8)
+
+struct dcp_iomfb_rx_test_ctx {
+	u64 msgs[DCP_IOMFB_RX_TEST_CAP];
+	unsigned int count;
+	unsigned int batches;
+	unsigned int max_batch;
+};
+
+static struct dcp_iomfb_rx_test_ctx *dcp_iomfb_rx_test_cur;
+
+static void dcp_iomfb_rx_test_batch_stub(struct apple_dcp *dcp,
+					 const struct dcp_iomfb_rx_entry *entries,
+					 unsigned int count)
+{
+	struct dcp_iomfb_rx_test_ctx *ctx = dcp_iomfb_rx_test_cur;
+	unsigned int i;
+
+	if (!ctx || READ_ONCE(dcp->quiescing))
+		return;
+	ctx->batches++;
+	if (count > ctx->max_batch)
+		ctx->max_batch = count;
+	for (i = 0; i < count && ctx->count < ARRAY_SIZE(ctx->msgs); i++)
+		ctx->msgs[ctx->count++] = entries[i].msg;
+}
+
+static void dcp_iomfb_rx_test_cleanup(void *data)
+{
+	struct dcp_iomfb_rx *rx = data;
+
+	dcp_iomfb_rx_test_cur = NULL;
+	dcp_iomfb_rx_destroy(rx);
+}
+
+/*
+ * Verify the IOMFB recv_message_early ring:
+ * - Non-IOMFB endpoints and uninitialized rings fall back (return false).
+ * - Back-to-back IOMFB words coalesce into batched iomfb_recv_msg_batch()
+ *   deliveries in strict FIFO order on the dedicated normal-priority queue.
+ * - Ring overflow returns false, forces subsequent words onto the slow path
+ *   while slow_pending > 0 so they cannot overtake overflowed words, drains
+ *   the ring before delivering slow-path messages, and restores fast-path
+ *   delivery once slow_pending returns to 0 (including under quiescing).
+ */
+static void dcp_iomfb_rx_ring_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iomfb_rx *rx = kunit_kzalloc(test, sizeof(*rx), GFP_KERNEL);
+	struct dcp_iomfb_rx_test_ctx *ctx =
+		kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, rx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	/* Without an initialized ring, early RX falls back cleanly. */
+	KUNIT_EXPECT_FALSE(test, dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 1));
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+
+	spin_lock_init(&rx->lock);
+	mutex_init(&rx->drain_lock);
+	INIT_WORK(&rx->work, dcp_iomfb_rx_work);
+	rx->deliver = dcp_iomfb_rx_test_batch_stub;
+	rx->dcp = dcp;
+	rx->wq = alloc_ordered_workqueue("dcp-iomfb-rx-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, rx->wq);
+	dcp->iomfb_rx = rx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dcp_iomfb_rx_test_cleanup, rx),
+			0);
+
+	dcp_iomfb_rx_test_cur = ctx;
+
+	/* Non-IOMFB endpoints always fall back to RTKit's normal RX path. */
+	KUNIT_EXPECT_FALSE(test, dcp_recv_msg_early(dcp, 0x20, 0xdeadbeef));
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+
+	/* Hold drain_lock to force a burst of 4 messages into one coalesced batch. */
+	mutex_lock(&rx->drain_lock);
+	for (i = 1; i <= 4; i++)
+		KUNIT_EXPECT_TRUE(test,
+				  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, i));
+	KUNIT_EXPECT_FALSE(test, dcp_iomfb_rx_drained(dcp));
+	mutex_unlock(&rx->drain_lock);
+
+	dcp_iomfb_rx_flush(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->count, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->batches, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->max_batch, 4U);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, ctx->msgs[i], (u64)(i + 1));
+
+	/*
+	 * Fill the ring completely, overflow 2 messages to slow path, then verify
+	 * strict FIFO order across 1..259 and return to fast-path admission.
+	 */
+	memset(ctx, 0, sizeof(*ctx));
+	mutex_lock(&rx->drain_lock);
+	for (i = 1; i <= DCP_IOMFB_RX_RING_SIZE; i++)
+		KUNIT_ASSERT_TRUE(test,
+				  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, i));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
+					      DCP_IOMFB_RX_RING_SIZE + 1));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
+					      DCP_IOMFB_RX_RING_SIZE + 2));
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 2U);
+	KUNIT_EXPECT_FALSE(test, dcp_iomfb_rx_drained(dcp));
+	mutex_unlock(&rx->drain_lock);
+
+	/* Even if the worker drains the ring first, slow_pending blocks overtaking. */
+	dcp_iomfb_rx_flush(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp_iomfb_rx_drained(dcp));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
+					      DCP_IOMFB_RX_RING_SIZE + 3));
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 3U);
+
+	dcp_recv_msg_timed(dcp, IOMFB_ENDPOINT, DCP_IOMFB_RX_RING_SIZE + 1, 111);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 2U);
+	dcp_recv_msg_timed(dcp, IOMFB_ENDPOINT, DCP_IOMFB_RX_RING_SIZE + 2, 222);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 1U);
+	dcp_recv_msg_timed(dcp, IOMFB_ENDPOINT, DCP_IOMFB_RX_RING_SIZE + 3, 333);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+
+	/* Fast path accepts again once slow_pending returns to 0. */
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
+					     DCP_IOMFB_RX_RING_SIZE + 4));
+	dcp_iomfb_rx_flush(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+	KUNIT_EXPECT_LE(test, ctx->max_batch, (unsigned int)DCP_IOMFB_RX_BATCH_SIZE);
+	KUNIT_ASSERT_EQ(test, ctx->count, DCP_IOMFB_RX_RING_SIZE + 4U);
+	for (i = 0; i < DCP_IOMFB_RX_RING_SIZE + 4U; i++)
+		KUNIT_EXPECT_EQ(test, ctx->msgs[i], (u64)(i + 1));
+
+	/*
+	 * Orderly quiesce (mailbox-off without crash) flushes already-queued
+	 * ring words so a final ACK is delivered, and clears slow_pending.
+	 */
+	memset(ctx, 0, sizeof(*ctx));
+	mutex_lock(&rx->drain_lock);
+	for (i = 0; i < 4; i++)
+		KUNIT_ASSERT_TRUE(test,
+				  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 500 + i));
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&rx->lock, flags);
+		rx->slow_pending = 1;
+		spin_unlock_irqrestore(&rx->lock, flags);
+	}
+	mutex_unlock(&rx->drain_lock);
+	dcp_iomfb_rx_quiesce(dcp, false);
+	KUNIT_EXPECT_EQ(test, ctx->count, 4U);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, ctx->msgs[i], (u64)(500 + i));
+	KUNIT_EXPECT_EQ(test, rx->count, 0U);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+
+	/*
+	 * Crash quiesce discards queued ring words without executing them and
+	 * clears any leaked slow_pending counter.
+	 */
+	memset(ctx, 0, sizeof(*ctx));
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&rx->lock, flags);
+		for (i = 0; i < 4; i++)
+			rx->ring[i].msg = 600 + i;
+		rx->head = 0;
+		rx->count = 4;
+		rx->slow_pending = 2;
+		spin_unlock_irqrestore(&rx->lock, flags);
+	}
+	dcp_iomfb_rx_quiesce(dcp, true);
+	KUNIT_EXPECT_EQ(test, ctx->count, 0U);
+	KUNIT_EXPECT_EQ(test, rx->count, 0U);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+
+	/* Slow-path delivery under quiescing must still release slow_pending. */
+	mutex_lock(&rx->drain_lock);
+	for (i = 0; i < DCP_IOMFB_RX_RING_SIZE; i++)
+		KUNIT_ASSERT_TRUE(test,
+				  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 1000 + i));
+	KUNIT_EXPECT_FALSE(test, dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 9999));
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 1U);
+	WRITE_ONCE(dcp->quiescing, true);
+	mutex_unlock(&rx->drain_lock);
+
+	dcp_recv_msg(dcp, IOMFB_ENDPOINT, 9999);
+	dcp_iomfb_rx_flush(dcp);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+
+	/* Close swallows subsequent early RX words and skips slow delivery. */
+	WRITE_ONCE(dcp->quiescing, false);
+	memset(ctx, 0, sizeof(*ctx));
+	dcp_iomfb_rx_close(dcp);
+	KUNIT_EXPECT_TRUE(test, rx->closed);
+	KUNIT_EXPECT_TRUE(test, dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 0xbeef));
+	KUNIT_EXPECT_EQ(test, rx->count, 0U);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
+	dcp_recv_msg(dcp, IOMFB_ENDPOINT, 0xbeef);
+	dcp_iomfb_rx_flush(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->count, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+
+	/* Reopen (rebind after unbind) restores normal early RX delivery. */
+	dcp_iomfb_rx_open(dcp);
+	KUNIT_EXPECT_FALSE(test, rx->closed);
+	KUNIT_EXPECT_EQ(test, rx->head, 0U);
+	KUNIT_EXPECT_EQ(test, rx->count, 0U);
+	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 0xcafe));
+	dcp_iomfb_rx_flush(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->count, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->msgs[0], 0xcafeULL);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+}
+
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+struct dcp_v27_rx_busy_stub_ctx {
+	struct apple_dcp *dcp;
+	struct apple_dart_v27_lease *fw_lease;
+	struct apple_dart_v27_lease *disp_lease;
+	struct apple_rtkit_v27_scope *rx_scope;
+	unsigned int fw_finishes;
+	unsigned int disp_finishes;
+	unsigned int rtkit_disarms;
+	bool inject_word_on_arm;
+	bool disarm_saw_stopped;
+	bool finish_saw_stopped;
+};
+
+static struct dcp_v27_rx_busy_stub_ctx *dcp_v27_rx_busy_cur;
+
+static int dcp_v27_rx_busy_power_ready_stub(struct device *dev)
+{
+	return 0;
+}
+
+static int dcp_v27_rx_busy_dart_claim_stub(struct device *dev,
+					   struct device *owner,
+					   struct device *scanout,
+					   bool display, bool retain,
+					   struct apple_dart_v27_lease **result)
+{
+	struct dcp_v27_rx_busy_stub_ctx *sctx = dcp_v27_rx_busy_cur;
+
+	*result = display ? sctx->disp_lease : sctx->fw_lease;
+	return 0;
+}
+
+static int dcp_v27_rx_busy_dart_finish_stub(struct apple_dart_v27_lease *lease,
+					    bool stopped)
+{
+	struct dcp_v27_rx_busy_stub_ctx *sctx = dcp_v27_rx_busy_cur;
+
+	if (stopped)
+		sctx->finish_saw_stopped = true;
+	if (lease == sctx->disp_lease)
+		sctx->disp_finishes++;
+	else if (lease == sctx->fw_lease)
+		sctx->fw_finishes++;
+	return 0;
+}
+
+static int dcp_v27_rx_busy_rtkit_arm_stub(struct apple_rtkit *rtk,
+					  struct apple_rtkit_v27_scope **rx)
+{
+	struct dcp_v27_rx_busy_stub_ctx *sctx = dcp_v27_rx_busy_cur;
+
+	*rx = sctx->rx_scope;
+	if (sctx->inject_word_on_arm)
+		dcp_recv_msg_early(sctx->dcp, IOMFB_ENDPOINT, 0x1111);
+	return 0;
+}
+
+static int dcp_v27_rx_busy_rtkit_disarm_stub(struct apple_rtkit_v27_scope *rx,
+					     bool stopped)
+{
+	struct dcp_v27_rx_busy_stub_ctx *sctx = dcp_v27_rx_busy_cur;
+
+	if (stopped)
+		sctx->disarm_saw_stopped = true;
+	if (rx == sctx->rx_scope)
+		sctx->rtkit_disarms++;
+	return 0;
+}
+
+static void dcp_v27_rx_busy_stub_cleanup(void *data)
+{
+	dcp_v27_rx_busy_cur = NULL;
+}
+
+/*
+ * Verify the final V27 late sleep gates refuse sleep when an IOMFB word sits
+ * undrained in the early RX ring (e.g. arriving on the IRQF_NO_SUSPEND mailbox
+ * IRQ between dcp_v27_sleep_settle() and apple_rtkit_v27_arm()).
+ */
+static void dcp_v27_late_iomfb_rx_busy_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "dcp-v27-rx-busy-test");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iomfb_rx *rx = kunit_kzalloc(test, sizeof(*rx), GFP_KERNEL);
+	struct dcp_iomfb_rx_test_ctx *rctx =
+		kunit_kzalloc(test, sizeof(*rctx), GFP_KERNEL);
+	struct dcp_v27_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct dcp_v27_rx_busy_stub_ctx *sctx =
+		kunit_kzalloc(test, sizeof(*sctx), GFP_KERNEL);
+	void __iomem *coproc_reg =
+		(void __iomem *)kunit_kzalloc(test, 0x100, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, rx);
+	KUNIT_ASSERT_NOT_NULL(test, rctx);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, sctx);
+	KUNIT_ASSERT_NOT_NULL(test, coproc_reg);
+
+	dcp->dev = dev;
+	dcp->coproc_reg = coproc_reg;
+	writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+	       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+
+	spin_lock_init(&rx->lock);
+	mutex_init(&rx->drain_lock);
+	INIT_WORK(&rx->work, dcp_iomfb_rx_work);
+	rx->deliver = dcp_iomfb_rx_test_batch_stub;
+	rx->dcp = dcp;
+	rx->wq = alloc_ordered_workqueue("dcp-v27-rx-busy-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, rx->wq);
+	dcp->iomfb_rx = rx;
+	dcp_iomfb_rx_test_cur = rctx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dcp_iomfb_rx_test_cleanup, rx),
+			0);
+
+	sctx->dcp = dcp;
+	sctx->fw_lease = (struct apple_dart_v27_lease *)(uintptr_t)0x1000;
+	sctx->disp_lease = (struct apple_dart_v27_lease *)(uintptr_t)0x2000;
+	sctx->rx_scope = (struct apple_rtkit_v27_scope *)(uintptr_t)0x3000;
+	sctx->inject_word_on_arm = true;
+	dcp_v27_rx_busy_cur = sctx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dcp_v27_rx_busy_stub_cleanup,
+						  NULL),
+			0);
+
+	kunit_activate_static_stub(test, dcp_v27_late_power_ready,
+				   dcp_v27_rx_busy_power_ready_stub);
+	kunit_activate_static_stub(test, dcp_v27_late_dart_claim,
+				   dcp_v27_rx_busy_dart_claim_stub);
+	kunit_activate_static_stub(test, dcp_v27_late_dart_finish,
+				   dcp_v27_rx_busy_dart_finish_stub);
+	kunit_activate_static_stub(test, dcp_v27_late_rtkit_arm,
+				   dcp_v27_rx_busy_rtkit_arm_stub);
+	kunit_activate_static_stub(test, dcp_v27_late_rtkit_disarm,
+				   dcp_v27_rx_busy_rtkit_disarm_stub);
+
+	/*
+	 * Arm gate: a word arriving right before RTKit holds RX leaves the ring
+	 * non-empty; dcp_v27_late_arm() must disarm RTKit, release both DART
+	 * leases, keep V27_PREPARED, and return -EBUSY.
+	 */
+	s->dcp = dcp;
+	s->phase = V27_PREPARED;
+	mutex_lock(&rx->drain_lock);
+	KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(s), -EBUSY);
+	KUNIT_EXPECT_EQ(test, (int)s->phase, (int)V27_PREPARED);
+	KUNIT_EXPECT_PTR_EQ(test, s->rx, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, s->display, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, s->firmware, NULL);
+	KUNIT_EXPECT_EQ(test, sctx->rtkit_disarms, 1U);
+	KUNIT_EXPECT_EQ(test, sctx->disp_finishes, 1U);
+	KUNIT_EXPECT_EQ(test, sctx->fw_finishes, 1U);
+	KUNIT_EXPECT_FALSE(test, sctx->disarm_saw_stopped);
+	KUNIT_EXPECT_FALSE(test, sctx->finish_saw_stopped);
+
+	/*
+	 * Check gate: with that word still queued in the ring, both uncommitted
+	 * and committed dcp_v27_late_check() refuse with -EBUSY before reaching
+	 * dcp_v27_sleep_inventory() (which returns -EUCLEAN via sleep_v27_unhandled).
+	 */
+	s->phase = V27_ARMED;
+	s->power_off = true;
+	s->closed = GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0);
+	WRITE_ONCE(dcp->sleep_v27_closed, true);
+	WRITE_ONCE(dcp->sleep_v27_unhandled, true);
+	KUNIT_EXPECT_EQ(test, dcp_v27_late_check(s, false), -EBUSY);
+	KUNIT_EXPECT_EQ(test, dcp_v27_late_check(s, true), -EBUSY);
+	mutex_unlock(&rx->drain_lock);
+
+	/* Once the ring drains, the ring guard no longer returns -EBUSY. */
+	dcp_iomfb_rx_flush(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
+	KUNIT_EXPECT_EQ(test, rctx->count, 1U);
+	KUNIT_EXPECT_EQ(test, rctx->msgs[0], 0x1111ULL);
+	KUNIT_EXPECT_EQ(test, dcp_v27_late_check(s, true), -EUCLEAN);
+}
+#endif
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
@@ -2353,7 +2768,9 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_legacy_wake_failures),
 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
 	KUNIT_CASE(dcp_ext_idle_fixed_phy_balance),
+	KUNIT_CASE(dcp_iomfb_rx_ring_test),
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+	KUNIT_CASE(dcp_v27_late_iomfb_rx_busy_test),
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
 #endif

@@ -153,6 +153,35 @@ struct iomfb_transaction {
 	/* Completed and displayed on every engine it was sent to */
 	bool shown;
 };
+
+#define DCP_IOMFB_RX_RING_SIZE	256
+#define DCP_IOMFB_RX_BATCH_SIZE	16
+
+struct dcp_iomfb_rx_entry {
+	u64 msg;
+	u64 rx_ns;
+};
+
+struct dcp_iomfb_rx {
+	/* Protects ring[], head, count, slow_pending, draining, and closed. */
+	spinlock_t lock;
+	/* Serializes batch[] and ordered draining between rx->wq and slow path. */
+	struct mutex drain_lock;
+	struct dcp_iomfb_rx_entry ring[DCP_IOMFB_RX_RING_SIZE];
+	struct dcp_iomfb_rx_entry batch[DCP_IOMFB_RX_BATCH_SIZE];
+	unsigned int head;
+	unsigned int count;
+	unsigned int slow_pending;
+	bool draining;
+	bool closed;
+	void (*deliver)(struct apple_dcp *dcp,
+			const struct dcp_iomfb_rx_entry *entries,
+			unsigned int count);
+	struct workqueue_struct *wq;
+	struct work_struct work;
+	struct apple_dcp *dcp;
+};
+
 struct apple_dcp_typec_port;
 
 void dcp_swap_watchdog_arm(struct apple_dcp *dcp);
@@ -1640,6 +1669,8 @@ struct apple_dcp {
 	u64 v27_blm_swaps;
 	/* Messages from the coprocessor are held in the mailbox for sleep. */
 	bool rx_held;
+	/* Pre-allocated ring and ordered drain workqueue for IOMFB RTKit RX. */
+	struct dcp_iomfb_rx *iomfb_rx;
 
 	/* A firmware-driven suspend stops the firmware, see dcp_s2r_suspend(). */
 	struct apple_dcp_afkep *sleep_v27_ep[0x20];
@@ -2458,6 +2489,15 @@ int iomfb_queue_callback(struct apple_dcp *dcp, dcp_callback_t callback,
 			 const void *data, size_t size, void *cookie);
 void iomfb_queue_init(struct apple_dcp *dcp);
 void iomfb_queue_stop(struct apple_dcp *dcp);
+void iomfb_recv_msg_batch(struct apple_dcp *dcp,
+			  const struct dcp_iomfb_rx_entry *entries,
+			  unsigned int count);
+void dcp_iomfb_rx_open(struct apple_dcp *dcp);
+void dcp_iomfb_rx_flush(struct apple_dcp *dcp);
+bool dcp_iomfb_rx_drained(struct apple_dcp *dcp);
+void dcp_rtkit_flush_rx(struct apple_dcp *dcp);
+void dcp_rtkit_mailbox_off(struct apple_dcp *dcp);
+int dcp_rtkit_sleep_stop(struct apple_dcp *dcp, void __iomem *control);
 void iomfb_reset_transport(struct apple_dcp *dcp);
 void iomfb_channels_reset(struct apple_dcp *dcp);
 bool iomfb_queue_drain(struct apple_dcp *dcp, unsigned long timeout);
