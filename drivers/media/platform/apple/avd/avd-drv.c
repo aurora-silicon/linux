@@ -1080,6 +1080,10 @@ static int avd_probe(struct platform_device *pdev)
 	ret = avd_attach_power_domains(avd);
 	if (ret)
 		return ret;
+	/* Without it a timeout retires the decoder, which still decodes until then. */
+	if (avd->rstc && avd->variant->quirks & AVD_QUIRK_NO_RECOVERY_RESET &&
+	    avd_pm_watch_power(avd))
+		dev_warn(avd->dev, "cannot watch the power domain, no timeout recovery\n");
 
 	avd->code = devm_platform_ioremap_resource_byname(pdev, "code");
 	if (IS_ERR(avd->code))

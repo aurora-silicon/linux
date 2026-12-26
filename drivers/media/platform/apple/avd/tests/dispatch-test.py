@@ -43,6 +43,7 @@ PRELUDE = r'''
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
+#define AVD_POWER_CYCLE_REST 1000
 #define msecs_to_jiffies(x) (x)
 #define AVD_CTX_MAX_HW_ERRORS 1
 #define AVD_PROGRAM_SIZE 4096
@@ -800,6 +801,12 @@ int main(void) {
  jiffies=d.rest_until;d.storm_count=3;c[0].broken=false;
  m[0].src=&src[18];m[0].dst=&dst[18];submit(&c[0]);
  assert(!running&&wakes==old_wakes+1&&irq_enables==1&&!d.rest_until&&!d.storm_count);
+ complete(&d,&c[0],0);assert(!pm_refs);
+ /* A rest for a power cycle, within the budget, leaves the budget spent. */
+ d.rest_until=jiffies;d.storm_count=2;src[18].done=dst[18].done=false;
+ m[0].src=&src[18];m[0].dst=&dst[18];submit(&c[0]);
+ assert(!running&&wakes==old_wakes+2&&irq_enables==2&&!d.rest_until&&d.storm_count==2);
+ d.storm_count=0;irq_enables=1;
  complete(&d,&c[0],0);assert(!pm_refs);
  /* Perf floor hooks stay silent without perf_ops and track streams when enabled. */
  assert(!perf_starts&&perf_idles);

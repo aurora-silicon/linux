@@ -21,6 +21,8 @@
 /* A third recovery parks the decoder until AVD_STORM_WINDOW ends. */
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW msecs_to_jiffies(60000)
+/* Fail new frames this long, so the idle decoder runtime-suspends. */
+#define AVD_POWER_CYCLE_REST msecs_to_jiffies(1000)
 #define AVD_RETRY_DELAY msecs_to_jiffies(1)
 #define AVD_PROGRAM_SIZE SZ_2M
 
@@ -358,6 +360,9 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 				msleep(AVD_RECOVER_GAP_MS);
 			ret = avd_pm_recover(avd);
 			avd->last_recover = jiffies ?: 1;
+			/* The first frame after the rest finishes the recovery. */
+			if (ret == -EAGAIN)
+				avd->rest_until = (jiffies + AVD_POWER_CYCLE_REST) ?: 1;
 		}
 		if (ret && !avd->rest_until) {
 			WRITE_ONCE(avd->faulted, true);
@@ -699,7 +704,9 @@ static void avd_queue_submit_work(struct work_struct *work)
 			goto fail;
 		}
 		avd->rest_until = 0;
-		avd->storm_count = 0;
+		/* Only the end of a storm's rest renews the budget. */
+		if (avd->storm_count > AVD_STORM_MAX)
+			avd->storm_count = 0;
 		avd_pm_enable_irq(avd);
 	}
 	memset(f->cmd, 0, sizeof(f->cmd));
