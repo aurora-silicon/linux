@@ -77,9 +77,12 @@ impl EventValue {
         self.0 = self.0.wrapping_add(0x100);
     }
 
-    /// Computes the delta between this event and another event.
+    /// Computes the delta between this event and another event, rounding up
+    /// any positive sub-step low bits (`0x01..=0xff`) so partially-advanced
+    /// firmware stamps never undercount in-flight command slots.
     pub(crate) fn delta(&self, other: &EventValue) -> i32 {
-        (self.0.wrapping_sub(other.0) as i32) >> 8
+        let diff = i64::from(self.0.wrapping_sub(other.0) as i32);
+        ((diff + 0xff) >> 8) as i32
     }
 }
 
@@ -648,5 +651,49 @@ mod tests {
 
         assert_eq!(dropped.load(Ordering::Relaxed), 20);
         assert_eq!(alloc.with_inner(|d| count_live_owners(&d.owners)), 0);
+    }
+
+    #[test]
+    fn event_value_delta_rounds_up_partial_sub_step_low_bits() {
+        // Exact 0x100 step multiples remain unchanged.
+        assert_eq!(EventValue::from_raw(0x000).delta(&EventValue::from_raw(0x000)), 0);
+        assert_eq!(EventValue::from_raw(0x100).delta(&EventValue::from_raw(0x000)), 1);
+        assert_eq!(EventValue::from_raw(0x7f00).delta(&EventValue::from_raw(0x000)), 127);
+
+        // Positive partial sub-steps (0x01..=0xff) count as one in-flight slot
+        // so MAX_JOB_SLOTS (127) headroom is never bypassed.
+        assert_eq!(EventValue::from_raw(0x100).delta(&EventValue::from_raw(0x001)), 1);
+        assert_eq!(EventValue::from_raw(0x100).delta(&EventValue::from_raw(0x07f)), 1);
+        assert_eq!(EventValue::from_raw(0x100).delta(&EventValue::from_raw(0x0ff)), 1);
+        assert_eq!(EventValue::from_raw(0x7e00).delta(&EventValue::from_raw(0x0ff)), 126);
+        assert_eq!(EventValue::from_raw(0x7f00).delta(&EventValue::from_raw(0x0ff)), 127);
+
+        // u32 wraparound across 0 with and without sub-step low bits.
+        assert_eq!(
+            EventValue::from_raw(0x0000_0000).delta(&EventValue::from_raw(0xffff_ffff)),
+            1
+        );
+        assert_eq!(
+            EventValue::from_raw(0x0000_0100).delta(&EventValue::from_raw(0xffff_ff00)),
+            2
+        );
+        assert_eq!(
+            EventValue::from_raw(0x0000_0100).delta(&EventValue::from_raw(0xffff_ffff)),
+            2
+        );
+
+        // Past sub-steps (diff in -255..=-1) round up to 0; full negative steps
+        // stay negative without overflow at i32::MAX / i32::MIN.
+        assert_eq!(EventValue::from_raw(0x000).delta(&EventValue::from_raw(0x001)), 0);
+        assert_eq!(EventValue::from_raw(0x000).delta(&EventValue::from_raw(0x0ff)), 0);
+        assert_eq!(EventValue::from_raw(0x000).delta(&EventValue::from_raw(0x100)), -1);
+        assert_eq!(
+            EventValue::from_raw(i32::MAX as u32).delta(&EventValue::from_raw(0)),
+            1 << 23
+        );
+        assert_eq!(
+            EventValue::from_raw(i32::MIN as u32).delta(&EventValue::from_raw(0)),
+            -(1 << 23)
+        );
     }
 }
