@@ -7,7 +7,9 @@ import hashlib
 import hmac
 import json
 import os
+import resource
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -783,11 +785,7 @@ class TestRootStageRecovery(MigrateRootBase):
                 self.assertFalse(any(restored[-DATA_AT:]))
                 self.verify_btrfs_image(disk)
 
-    def test_sw_resume_only_and_completed_stage(self):
-        disk, plain, _ = self.make_btrfs_disk()
-        self.enable(disk, "sw")
-        conf = self.read_bytes(self.conf)
-        uuid = self.fields()["luks_uuid"]
+    def init_sw_journal(self, disk, uuid):
         # A real cryptsetup datashift journal before the first data chunk.
         self.run_cryptsetup("reencrypt", "--encrypt", "--init-only", "--type", "luks2",
                             "--cipher", "aes-xts-plain64", "--key-size", "512",
@@ -795,6 +793,46 @@ class TestRootStageRecovery(MigrateRootBase):
                             "--uuid", uuid, "--pbkdf", "pbkdf2", "--pbkdf-force-iterations",
                             "1000", "--batch-mode", "--disable-locks",
                             "--key-file", self.pass_file, disk)
+
+    def test_sw_crash_recovery(self):
+        disk, plain, _ = self.make_btrfs_disk(disk_size=96 * MIB)
+        self.enable(disk, "sw")
+        uuid = self.fields()["luks_uuid"]
+        self.init_sw_journal(disk, uuid)
+
+        def interrupt_copy():
+            # The first backward data write covers 64..80 MiB. Stop halfway
+            # through it, after the journal commit, without a timing race.
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (72 * MIB, 72 * MIB))
+
+        cut = subprocess.run(["cryptsetup", "reencrypt", "--resume-only", "--batch-mode",
+                              "--disable-locks", "--force-offline-reencrypt",
+                              "--key-file", self.pass_file, disk],
+                             stdin=subprocess.DEVNULL, capture_output=True,
+                             preexec_fn=interrupt_copy, timeout=120)
+        self.assertEqual(cut.returncode, -signal.SIGXFSZ, cut.stderr)
+        segments = self.luks_json(disk)["segments"].values()
+        self.assertTrue(any("in-reencryption" in seg.get("flags", []) for seg in segments))
+        before = self.read_bytes(disk)
+        refusal = self.execute(want=1, wrong=True)
+        self.assertIn(b"software encryption recovery failed", refusal.stderr)
+        self.assertTrue(os.path.exists(self.conf))
+        self.assertEqual(self.read_bytes(disk), before)
+        self.execute()
+        self.assertFalse(os.path.exists(self.conf))
+        self.assertEqual(self.luks_uuid(disk), uuid)
+        self.stage("disable-root", disk)
+        self.execute()
+        self.assertEqual(self.read_bytes(disk)[:len(plain)], plain)
+        self.verify_btrfs_image(disk, len(plain))
+
+    def test_sw_resume_only_and_completed_stage(self):
+        disk, plain, _ = self.make_btrfs_disk()
+        self.enable(disk, "sw")
+        conf = self.read_bytes(self.conf)
+        uuid = self.fields()["luks_uuid"]
+        self.init_sw_journal(disk, uuid)
         before = self.read_bytes(disk)
         self.write(self.conf, conf.replace(uuid.encode(), b"unrelated-volume"))
         self.assertIn(b"does not match staged", self.execute(want=1).stderr)
