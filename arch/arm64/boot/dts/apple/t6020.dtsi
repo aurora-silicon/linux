@@ -78,3 +78,44 @@
 &smc_hwmon {
 	#thermal-sensor-cells = <1>;
 };
+
+/*
+ * DRAM interface of every T6020 board: 256-bit LPDDR5-6400, Apple's
+ * published 200 GB/s class (204.8 GB/s peak). The firmware has four DCS
+ * states (0..3, as in the PMP tables the CPU memory floor uses); only the
+ * top rate is known, lower-state rates are left out. State IDs are firmware
+ * DCS states, not PMGR codes. Reporting only.
+ */
+/ {
+	dram_opp: opp-table-dram {
+		compatible = "operating-points-v2-apple-dram";
+		opp-shared;
+
+		opp-0 {
+			opp-level = <0>;
+		};
+
+		opp-1 {
+			opp-level = <1>;
+		};
+
+		opp-2 {
+			opp-level = <2>;
+		};
+
+		opp-3 {
+			opp-level = <3>;
+			opp-hz = /bits/ 64 <3200000000>;
+			apple,data-rate = /bits/ 64 <6400000000>;
+		};
+	};
+};
+
+&pmp_report {
+	operating-points-v2 = <&dram_opp>;
+	apple,dram-type = "lpddr5";
+	apple,data-bus-width = <256>;
+	apple,dcs-state-count = <4>;
+	apple,peak-bandwidth-bytes-per-second = /bits/ 64 <204800000000>;
+	apple,bandwidth-class-bytes-per-second = /bits/ 64 <200000000000>;
+};
