@@ -2491,6 +2491,42 @@ impl Drop for EmptyTtb1Guard {
     }
 }
 
+/// Unmap `ranges` in two steps: downgrade any GPU-cached (`PTE_ATTR_CACHED`) leaves to
+/// `PTE_ATTR_UNCACHED` and invalidate the TLB before clearing them and invalidating again,
+/// returning emptied page tables to free strictly after the final TLBI.
+fn unmap_pt_ranges_two_step(
+    ranges: &[(u64, u64)],
+    mut locked: impl FnMut(&mut dyn FnMut(&mut PgTable)),
+    mut tlbi: impl FnMut(),
+) -> KVec<(*mut u8, u64)> {
+    let mut downgraded = false;
+    locked(&mut |pt| {
+        for &(va, size) in ranges {
+            if va != 0 && size != 0 && pt.downgrade_cached_range(va, size) != 0 {
+                downgraded = true;
+            }
+        }
+        if downgraded {
+            shim::dsb_sy();
+        }
+    });
+    if downgraded {
+        tlbi();
+    }
+    let mut freed = KVec::new();
+    locked(&mut |pt| {
+        for &(va, size) in ranges {
+            if va != 0 && size != 0 {
+                let _ = pt.unmap_range(va, size);
+            }
+        }
+        shim::dsb_sy();
+        freed = pt.take_freed_pt();
+    });
+    tlbi();
+    freed
+}
+
 impl Uat {
     #[inline]
     pub(crate) fn note_vm_created(&self) {
@@ -2872,34 +2908,37 @@ impl Uat {
         }
     }
 
-    pub(crate) fn map_lower_fw_range(&self, va: u64, phys: u64, size: u64, attrs: u64) -> Result {
-        self.kernel_lower_pt
-            .lock()
-            .map_fw_range(va, phys, size, attrs)
-    }
-
     pub(crate) fn map_lower_fw_pages(&self, va: u64, pages: &[u64], attrs: u64) -> Result {
         self.kernel_lower_pt.lock().map_fw_pages(va, pages, attrs)
+    }
+
+    pub(crate) fn map_lower_fw_pages_with(
+        &self,
+        va: u64,
+        pages: &[u64],
+        attr_for: impl FnMut(usize) -> u64,
+    ) -> Result {
+        self.kernel_lower_pt
+            .lock()
+            .map_fw_pages_with(va, pages, attr_for)
     }
 
     pub(crate) fn unmap_lower_fw_range(&self, va: u64, size: u64) {
         self.unmap_lower_fw_ranges(&[(va, size)]);
     }
 
-    /// Unmap several lower-table ranges under one lock and one TLBI, freeing emptied tables
-    /// only after the invalidation.
+    /// Unmap several lower-table ranges under the lower-table lock, downgrading any
+    /// GPU-cached leaves to uncached with a TLBI before clearing them and issuing the
+    /// final TLBI, freeing emptied tables only after invalidation.
     pub(crate) fn unmap_lower_fw_ranges(&self, ranges: &[(u64, u64)]) {
-        let freed = {
-            let mut klpt = self.kernel_lower_pt.lock();
-            for &(va, size) in ranges {
-                if va != 0 && size != 0 {
-                    let _ = klpt.unmap_range(va, size);
-                }
-            }
-            shim::dsb_sy();
-            klpt.take_freed_pt()
-        };
-        self.tlbi_all();
+        let freed = unmap_pt_ranges_two_step(
+            ranges,
+            |step| {
+                let mut klpt = self.kernel_lower_pt.lock();
+                step(&mut klpt);
+            },
+            || self.tlbi_all(),
+        );
         PgTable::free_pt_pages(self.dev, freed);
     }
 
@@ -3495,9 +3534,11 @@ impl PinnedDrop for Uat {
 #[kernel::macros::kunit_tests(aurora_uat_fastpath)]
 mod tests {
     use super::{
-        encode_user_pte, PgTable, CONST_ZERO, L2_SHIFT, PTE_ADDR_MASK, PTE_VALID, PT_ENTRIES,
+        encode_fw_pte, encode_user_pte, unmap_pt_ranges_two_step, PgTable, CONST_ZERO, L2_SHIFT,
+        PTE_ADDR_MASK, PTE_GPU_CACHED_RW, PTE_GPU_SHARED_RW, PTE_VALID, PT_ENTRIES,
     };
     use crate::chip::PAGE_SIZE;
+    use core::cell::RefCell;
     use kernel::uapi;
 
     const PG: u64 = PAGE_SIZE as u64;
@@ -3968,5 +4009,108 @@ mod tests {
             crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS),
             base_blocks
         );
+    }
+
+    #[test]
+    fn test_unmap_lower_two_step_cached_pool_split() {
+        for native_gpu in [false, true] {
+            let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+            pt.native_gpu = native_gpu;
+            let pt = RefCell::new(pt);
+
+            /* Model an SKSM pool split: 2 uncached table pages followed by 2 cached block pages. */
+            let va_pool = 0x10_0200_0000u64;
+            let va_uncached = 0x10_0208_0000u64;
+            let pool_pages = [
+                0x4000_0000u64,
+                0x4000_4000u64,
+                0x4000_8000u64,
+                0x4000_c000u64,
+            ];
+            let uncached_pages = [0x5000_0000u64, 0x5000_4000u64];
+
+            assert!(pt
+                .borrow_mut()
+                .map_fw_pages_with(va_pool, &pool_pages, |i| {
+                    if i < 2 {
+                        PTE_GPU_SHARED_RW
+                    } else {
+                        PTE_GPU_CACHED_RW
+                    }
+                })
+                .is_ok());
+            assert!(pt
+                .borrow_mut()
+                .map_fw_pages(va_uncached, &uncached_pages, PTE_GPU_SHARED_RW)
+                .is_ok());
+
+            let exp_init = [
+                pt.borrow()
+                    .store_pte(encode_fw_pte(pool_pages[0], PTE_GPU_SHARED_RW)),
+                pt.borrow()
+                    .store_pte(encode_fw_pte(pool_pages[1], PTE_GPU_SHARED_RW)),
+                pt.borrow()
+                    .store_pte(encode_fw_pte(pool_pages[2], PTE_GPU_CACHED_RW)),
+                pt.borrow()
+                    .store_pte(encode_fw_pte(pool_pages[3], PTE_GPU_CACHED_RW)),
+            ];
+            for (i, &want) in exp_init.iter().enumerate() {
+                assert_eq!(pt.borrow().lookup(va_pool + (i as u64) * PG), want);
+            }
+
+            let exp_downgraded = pool_pages
+                .map(|pa| pt.borrow().store_pte(encode_fw_pte(pa, PTE_GPU_SHARED_RW)));
+            let exp_uncached = uncached_pages
+                .map(|pa| pt.borrow().store_pte(encode_fw_pte(pa, PTE_GPU_SHARED_RW)));
+
+            let mut tlbis = 0u32;
+            let freed = unmap_pt_ranges_two_step(
+                &[(va_pool, 4 * PG), (va_uncached, 2 * PG)],
+                |step| step(&mut *pt.borrow_mut()),
+                || {
+                    tlbis += 1;
+                    let tbl = pt.borrow();
+                    if tlbis == 1 {
+                        /* First TLBI must happen after cached tail downgrade and before clear. */
+                        for (i, &want) in exp_downgraded.iter().enumerate() {
+                            assert_eq!(tbl.lookup(va_pool + (i as u64) * PG), want);
+                        }
+                        for (i, &want) in exp_uncached.iter().enumerate() {
+                            assert_eq!(tbl.lookup(va_uncached + (i as u64) * PG), want);
+                        }
+                    } else {
+                        /* Second TLBI must happen after every leaf is cleared. */
+                        for i in 0..4u64 {
+                            assert_eq!(tbl.lookup(va_pool + i * PG), 0);
+                        }
+                        for i in 0..2u64 {
+                            assert_eq!(tbl.lookup(va_uncached + i * PG), 0);
+                        }
+                    }
+                },
+            );
+            assert_eq!(tlbis, 2);
+            PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+
+            /* Uncached-only unmap skips the downgrade TLBI and issues one TLBI after clear. */
+            assert!(pt
+                .borrow_mut()
+                .map_fw_pages(va_uncached, &uncached_pages, PTE_GPU_SHARED_RW)
+                .is_ok());
+            let mut tlbis = 0u32;
+            let freed = unmap_pt_ranges_two_step(
+                &[(va_uncached, 2 * PG)],
+                |step| step(&mut *pt.borrow_mut()),
+                || {
+                    tlbis += 1;
+                    let tbl = pt.borrow();
+                    assert_eq!(tbl.lookup(va_uncached), 0);
+                    assert_eq!(tbl.lookup(va_uncached + PG), 0);
+                },
+            );
+            assert_eq!(tlbis, 1);
+            PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+            free_pt(&mut *pt.borrow_mut());
+        }
     }
 }
