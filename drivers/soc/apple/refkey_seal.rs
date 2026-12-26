@@ -106,12 +106,11 @@ fn gcm_buf_capacity(aad_len: usize, plaintext_len: usize) -> Result<usize> {
         .ok_or(EINVAL)
 }
 
-fn p256_sender(peer_pub64: &[u8]) -> Result<([u8; COORDS_LEN], WipedBytes<32>)> {
+fn p256_sender(peer_pub64: &[u8], shared: &mut WipedBytes<32>) -> Result<[u8; COORDS_LEN]> {
     if peer_pub64.len() != COORDS_LEN {
         return Err(EINVAL);
     }
     let mut eph = [0u8; COORDS_LEN];
-    let mut shared = WipedBytes([0u8; 32]);
     // SAFETY: `peer_pub64` is 64 live bytes; `eph`/`shared` are exactly the 64
     // and 32 bytes the shim writes.
     let rc = unsafe {
@@ -124,7 +123,7 @@ fn p256_sender(peer_pub64: &[u8]) -> Result<([u8; COORDS_LEN], WipedBytes<32>)> 
     if rc != 0 {
         return Err(Error::from_errno(rc));
     }
-    Ok((eph, shared))
+    Ok(eph)
 }
 
 /// The KDF output is key material: wrapped in [`WipedVec`] so it is wiped with
@@ -178,11 +177,11 @@ fn kdf_sha256_into(
             }
             _ => return Err(EINVAL),
         }
-        let digest = WipedBytes(crate::image::sha256(&buf)?);
+        let mut digest = WipedBytes(crate::image::sha256(&buf)?);
         drop(buf);
         let take = core::cmp::min(digest.len(), out_len - out.len());
         out.extend_from_slice(&digest[..take], GFP_KERNEL)?;
-        drop(digest);
+        crate::image::wipe(&mut digest);
         counter = counter.checked_add(1).ok_or(EINVAL)?;
     }
     Ok(())
@@ -254,7 +253,8 @@ pub(crate) fn ecies_encrypt_parts(
     if kdf_mode > 3 {
         return Err(EINVAL);
     }
-    let (eph_coords, shared) = p256_sender(&recipient_pub[1..])?;
+    let mut shared = WipedBytes([0u8; 32]);
+    let eph_coords = p256_sender(&recipient_pub[1..], &mut shared)?;
 
     let mut eph_point = KVec::with_capacity(POINT_LEN, GFP_KERNEL)?;
     eph_point.push(0x04, GFP_KERNEL)?;
@@ -279,7 +279,7 @@ pub(crate) fn ecies_encrypt_parts(
         key_len
     };
     let km = kdf_sha256_mode(&shared, &si, kdf_len, kdf_mode)?;
-    drop(shared);
+    crate::image::wipe(&mut shared);
 
     let zero_iv = [0u8; IV_LEN];
     let iv: &[u8] = if variable_iv {
@@ -368,12 +368,14 @@ pub(crate) fn ecdh_probe_pair(recipient_pub: &[u8]) -> Result<([u8; POINT_LEN], 
     if recipient_pub.len() != POINT_LEN || recipient_pub[0] != 0x04 {
         return Err(EINVAL);
     }
-    let (coords, shared) = p256_sender(&recipient_pub[1..])?;
+    let mut shared = WipedBytes([0u8; 32]);
+    let coords = p256_sender(&recipient_pub[1..], &mut shared)?;
     let mut point = [0u8; POINT_LEN];
     point[0] = 0x04;
     point[1..].copy_from_slice(&coords);
     let mut raw_shared = [0u8; 32];
     raw_shared.copy_from_slice(&shared);
+    crate::image::wipe(&mut shared);
     Ok((point, raw_shared))
 }
 
@@ -533,5 +535,21 @@ mod tests {
         assert_eq!(gcm_buf_capacity(usize::MAX, 1), Err(EINVAL));
         assert_eq!(gcm_buf_capacity(0, usize::MAX - TAG_LEN + 1), Err(EINVAL));
         assert_eq!(gcm_buf_capacity(65, 32), Ok(65 + 32 + TAG_LEN));
+    }
+
+    #[test]
+    fn p256_sender_writes_caller_guard_and_probe_pair_matches() {
+        let g = generator();
+        let mut shared = WipedBytes([0u8; 32]);
+        let eph = p256_sender(&g[1..], &mut shared).unwrap();
+        assert_eq!(&shared[..], &eph[..32]);
+        crate::image::wipe(&mut shared);
+        assert_eq!(&shared[..], &[0u8; 32]);
+
+        let (point, probe_shared) = ecdh_probe_pair(&g).unwrap();
+        assert_eq!(point[0], 0x04);
+        assert_eq!(&probe_shared[..], &point[1..33]);
+
+        assert_eq!(p256_sender(&g[1..33], &mut shared), Err(EINVAL));
     }
 }
