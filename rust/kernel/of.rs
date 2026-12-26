@@ -16,6 +16,7 @@ use crate::{
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
 
+#[cfg(any(CONFIG_OF, CONFIG_OF_ADDRESS))]
 use crate::error::to_result;
 use crate::io::resource::Resource;
 
@@ -162,6 +163,36 @@ impl Node {
         NodeIterator::new(|prev| unsafe { bindings::of_get_next_child(self.raw_node, prev) })
     }
 
+    /// Returns an iterator over the node's available children (`status` is absent or `"okay"`).
+    pub fn available_children(
+        &self,
+    ) -> NodeIterator<'_, impl Fn(*mut bindings::device_node) -> *mut bindings::device_node + '_>
+    {
+        #[cfg(not(CONFIG_OF))]
+        {
+            NodeIterator::new(|_prev| core::ptr::null_mut())
+        }
+        #[cfg(CONFIG_OF)]
+        // SAFETY: `raw_node` is valid per the type invariant, and the lifetime of the `NodeIterator`
+        // does not exceed the lifetime of the `Node` so it can borrow its reference.
+        NodeIterator::new(|prev| unsafe {
+            bindings::of_get_next_available_child(self.raw_node, prev)
+        })
+    }
+
+    /// Returns `true` if the node is available (`status` is absent or `"okay"`).
+    pub fn is_available(&self) -> bool {
+        #[cfg(not(CONFIG_OF))]
+        {
+            false
+        }
+        #[cfg(CONFIG_OF)]
+        // SAFETY: `raw_node` is valid per the type invariant.
+        unsafe {
+            bindings::of_device_is_available(self.raw_node)
+        }
+    }
+
     /// Find a child by its name and return it, or None if not found.
     #[allow(unused_variables)]
     pub(crate) fn get_child_by_name(&self, name: &CStr) -> Option<Node> {
@@ -184,7 +215,7 @@ impl Node {
     /// Returns `None` if there is no match, or `Some<NonZeroU32>` if there is, with the value
     /// representing as match score (higher values for more specific compatible matches).
     #[allow(unused_variables)]
-    pub(crate) fn is_compatible(&self, compatible: &CStr) -> Option<NonZeroU32> {
+    pub fn is_compatible(&self, compatible: &CStr) -> Option<NonZeroU32> {
         #[cfg(not(CONFIG_OF))]
         let ret = 0;
         #[cfg(CONFIG_OF)]
@@ -240,9 +271,80 @@ impl Node {
         }
     }
 
+    /// Counts the number of phandle entries in `list_name`.
+    #[allow(unused_variables)]
+    pub fn count_phandle_with_args(
+        &self,
+        list_name: &CStr,
+        cells_name: Option<&CStr>,
+    ) -> Result<usize> {
+        #[cfg(not(CONFIG_OF))]
+        {
+            Err(ENOENT)
+        }
+        #[cfg(CONFIG_OF)]
+        {
+            let cells = cells_name.map_or(core::ptr::null(), |s| s.as_char_ptr());
+            // SAFETY: `raw_node` is valid per the type invariant; `list_name` is NUL-terminated
+            // and `cells` is either NUL-terminated or NULL.
+            let ret = unsafe {
+                bindings::of_count_phandle_with_args(self.raw_node, list_name.as_char_ptr(), cells)
+            };
+            to_result(ret)?;
+            Ok(ret as usize)
+        }
+    }
+
+    /// Translates the node's `reg` entry at `index` into a [`Resource`].
+    ///
+    /// Clears `resource::name` before returning so the returned [`Resource`] does not retain a
+    /// raw pointer borrowed from `self` and can safely outlive this [`Node`].
+    #[allow(unused_variables)]
+    pub fn address_to_resource(&self, index: i32) -> Result<Resource> {
+        #[cfg(not(CONFIG_OF_ADDRESS))]
+        {
+            Err(ENOSYS)
+        }
+        #[cfg(CONFIG_OF_ADDRESS)]
+        {
+            let res = Resource::zeroed();
+            // SAFETY: `raw_node` is valid per the type invariant and `res.as_raw()` is valid.
+            let ret = unsafe {
+                bindings::of_address_to_resource(self.raw_node, index, res.as_raw())
+            };
+            to_result(ret)?;
+            // SAFETY: `res` is uniquely owned and valid; clearing `name` drops the pointer
+            // borrowed from `self.raw_node` (`reg-names` or `full_name`) so `res` cannot dangle
+            // under `CONFIG_OF_DYNAMIC` once `self` is dropped.
+            unsafe { (*res.as_raw()).name = core::ptr::null() };
+            Ok(res)
+        }
+    }
+
+    /// Looks up the reserved memory region for this node, returning `(base, size)` if registered.
+    pub fn reserved_mem_bounds(&self) -> Option<(u64, u64)> {
+        #[cfg(not(CONFIG_OF_RESERVED_MEM))]
+        {
+            None
+        }
+        #[cfg(CONFIG_OF_RESERVED_MEM)]
+        {
+            // SAFETY: `raw_node` is valid per the type invariant.
+            let rmem = unsafe { bindings::of_reserved_mem_lookup(self.raw_node) };
+            if rmem.is_null() {
+                None
+            } else {
+                // SAFETY: `of_reserved_mem_lookup` returns NULL or a pointer to a live entry
+                // in the kernel's reserved memory table.
+                let (base, size) = unsafe { ((*rmem).base, (*rmem).size) };
+                Some((u64::from(base), u64::from(size)))
+            }
+        }
+    }
+
     #[allow(unused_variables)]
     /// Look up a node property by name, returning a `Property` object if found.
-    pub(crate) fn find_property(&self, propname: &CStr) -> Option<Property<'_>> {
+    pub fn find_property(&self, propname: &CStr) -> Option<Property<'_>> {
         #[cfg(not(CONFIG_OF))]
         {
             None
@@ -257,6 +359,213 @@ impl Node {
                 propname.as_char_ptr(),
                 core::ptr::null_mut(),
             ))
+        }
+    }
+
+    /// Returns `true` if `propname` is present in this node.
+    pub fn property_present(&self, propname: &CStr) -> bool {
+        self.find_property(propname).is_some()
+    }
+
+    /// Returns `true` if the boolean property `propname` is present in this node.
+    #[allow(unused_variables)]
+    pub fn property_read_bool(&self, propname: &CStr) -> bool {
+        #[cfg(not(CONFIG_OF))]
+        {
+            false
+        }
+        #[cfg(CONFIG_OF)]
+        // SAFETY: `raw_node` is valid per the type invariant and `propname` is NUL-terminated.
+        unsafe {
+            bindings::of_property_read_bool(self.raw_node, propname.as_char_ptr())
+        }
+    }
+
+    /// Finds `string` in a string-list property and returns its 0-based index.
+    #[allow(unused_variables)]
+    pub fn property_match_string(&self, propname: &CStr, string: &CStr) -> Result<usize> {
+        #[cfg(not(CONFIG_OF))]
+        {
+            Err(ENOSYS)
+        }
+        #[cfg(CONFIG_OF)]
+        {
+            // SAFETY: `raw_node` is valid per the type invariant; both strings are NUL-terminated.
+            let ret = unsafe {
+                bindings::of_property_match_string(
+                    self.raw_node,
+                    propname.as_char_ptr(),
+                    string.as_char_ptr(),
+                )
+            };
+            to_result(ret)?;
+            Ok(ret as usize)
+        }
+    }
+
+    /// Counts the number of elements of `elem_size` bytes in `propname`.
+    #[allow(unused_variables)]
+    pub fn property_count_elems_of_size(&self, propname: &CStr, elem_size: usize) -> Result<usize> {
+        #[cfg(not(CONFIG_OF))]
+        {
+            Err(ENOSYS)
+        }
+        #[cfg(CONFIG_OF)]
+        {
+            if elem_size == 0 {
+                return Err(EINVAL);
+            }
+            let elem_size = c_int::try_from(elem_size).map_err(|_| EINVAL)?;
+            // SAFETY: `raw_node` is valid per the type invariant and `propname` is NUL-terminated.
+            let ret = unsafe {
+                bindings::of_property_count_elems_of_size(
+                    self.raw_node,
+                    propname.as_char_ptr(),
+                    elem_size,
+                )
+            };
+            to_result(ret)?;
+            Ok(ret as usize)
+        }
+    }
+
+    /// Reads `out.len()` `u32` values from `propname`.
+    #[allow(unused_variables)]
+    pub fn property_read_u32_array(&self, propname: &CStr, out: &mut [u32]) -> Result {
+        #[cfg(not(CONFIG_OF))]
+        {
+            Err(ENOSYS)
+        }
+        #[cfg(CONFIG_OF)]
+        {
+            if out.len() > (u32::MAX as usize) / core::mem::size_of::<u32>() {
+                return Err(EOVERFLOW);
+            }
+            // SAFETY: `raw_node` is valid per the type invariant, `propname` is NUL-terminated,
+            // and `out` is valid for `out.len()` writable `u32` elements. Passing `sz_max = 0`
+            // reads `out.len()` elements (matching `of_property_read_u32_array`).
+            let ret = unsafe {
+                bindings::of_property_read_variable_u32_array(
+                    self.raw_node,
+                    propname.as_char_ptr(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    0,
+                )
+            };
+            to_result(ret)
+        }
+    }
+
+    /// Reads `out.len()` `u64` values from `propname`.
+    #[allow(unused_variables)]
+    pub fn property_read_u64_array(&self, propname: &CStr, out: &mut [u64]) -> Result {
+        #[cfg(not(CONFIG_OF))]
+        {
+            Err(ENOSYS)
+        }
+        #[cfg(CONFIG_OF)]
+        {
+            if out.len() > (u32::MAX as usize) / core::mem::size_of::<u64>() {
+                return Err(EOVERFLOW);
+            }
+            // SAFETY: `raw_node` is valid per the type invariant, `propname` is NUL-terminated,
+            // and `out` is valid for `out.len()` writable `u64` elements. Passing `sz_max = 0`
+            // reads `out.len()` elements (matching `of_property_read_u64_array`).
+            let ret = unsafe {
+                bindings::of_property_read_variable_u64_array(
+                    self.raw_node,
+                    propname.as_char_ptr(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    0,
+                )
+            };
+            to_result(ret)
+        }
+    }
+
+    /// Reads a single `u32` value from `propname`.
+    pub fn property_read_u32(&self, propname: &CStr) -> Result<u32> {
+        let mut val = 0u32;
+        self.property_read_u32_array(propname, core::slice::from_mut(&mut val))?;
+        Ok(val)
+    }
+
+    /// Reads the `u32` value at `index` from `propname`.
+    #[allow(unused_variables)]
+    pub fn property_read_u32_index(&self, propname: &CStr, index: u32) -> Result<u32> {
+        #[cfg(not(CONFIG_OF))]
+        {
+            Err(ENOSYS)
+        }
+        #[cfg(CONFIG_OF)]
+        {
+            if index >= u32::MAX / (core::mem::size_of::<u32>() as u32) {
+                return Err(EOVERFLOW);
+            }
+            let mut val = 0u32;
+            // SAFETY: `raw_node` is valid per the type invariant, `propname` is NUL-terminated,
+            // and `val` is a valid stack out-pointer.
+            let ret = unsafe {
+                bindings::of_property_read_u32_index(
+                    self.raw_node,
+                    propname.as_char_ptr(),
+                    index,
+                    &mut val,
+                )
+            };
+            to_result(ret)?;
+            Ok(val)
+        }
+    }
+
+    /// Reads a single `u64` value from `propname`.
+    #[allow(unused_variables)]
+    pub fn property_read_u64(&self, propname: &CStr) -> Result<u64> {
+        #[cfg(not(CONFIG_OF))]
+        {
+            Err(ENOSYS)
+        }
+        #[cfg(CONFIG_OF)]
+        {
+            let mut val = 0u64;
+            // SAFETY: `raw_node` is valid per the type invariant, `propname` is NUL-terminated,
+            // and `val` is a valid stack out-pointer.
+            let ret = unsafe {
+                bindings::of_property_read_u64(self.raw_node, propname.as_char_ptr(), &mut val)
+            };
+            to_result(ret)?;
+            Ok(val)
+        }
+    }
+
+    /// Reads a NUL-terminated string property from this node.
+    #[allow(unused_variables)]
+    pub fn property_read_string(&self, propname: &CStr) -> Result<&CStr> {
+        #[cfg(not(CONFIG_OF))]
+        {
+            Err(ENOSYS)
+        }
+        #[cfg(CONFIG_OF)]
+        {
+            let mut val: *const crate::ffi::c_char = core::ptr::null();
+            // SAFETY: `raw_node` is valid per the type invariant, `propname` is NUL-terminated,
+            // and `val` is a valid stack out-pointer.
+            let ret = unsafe {
+                bindings::of_property_read_string(
+                    self.raw_node,
+                    propname.as_char_ptr(),
+                    &mut val,
+                )
+            };
+            to_result(ret)?;
+            if val.is_null() {
+                return Err(ENOENT);
+            }
+            // SAFETY: `of_property_read_string` verified NUL-termination within the property's
+            // lifetime, which is tied to `&self`.
+            Ok(unsafe { CStr::from_char_ptr(val) })
         }
     }
 
@@ -323,17 +632,28 @@ impl<'a> Property<'a> {
         unsafe { CStr::from_char_ptr((*self.raw).name) }
     }
 
-    /// Returns the name of the property as a `&[u8]`.
+    /// Returns the value of the property as a `&[u8]`.
     pub fn value(&self) -> &[u8] {
-        // SAFETY: `raw` is valid per the type invariant, and the lifetime of the slice does not
-        // outlive it.
-        unsafe { core::slice::from_raw_parts((*self.raw).value as *const u8, self.len()) }
+        // SAFETY: `raw` is valid per the type invariant.
+        let ptr = unsafe { (*self.raw).value.cast::<u8>() };
+        let len = self.len();
+        if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            // SAFETY: `ptr` is non-null and valid for `len` bytes for the lifetime of `self`.
+            unsafe { core::slice::from_raw_parts(ptr, len) }
+        }
     }
 
     /// Returns the length of the property in bytes.
     pub fn len(&self) -> usize {
         // SAFETY: `raw` is valid per the type invariant.
-        unsafe { (*self.raw).length.try_into().unwrap() }
+        let (ptr, len) = unsafe { ((*self.raw).value, (*self.raw).length) };
+        if ptr.is_null() {
+            0
+        } else {
+            len.try_into().unwrap_or(0)
+        }
     }
 
     /// Returns true if the property is empty (zero-length), which typically represents boolean true.
@@ -481,6 +801,24 @@ where
         unsafe {
             bindings::of_node_put(self.cur)
         };
+    }
+}
+
+/// Finds a device tree node matching the full OF `path`.
+#[allow(unused_variables)]
+pub fn find_node_by_path(path: &CStr) -> Option<Node> {
+    #[cfg(not(CONFIG_OF))]
+    {
+        None
+    }
+    #[cfg(CONFIG_OF)]
+    // SAFETY: `path` is a valid NUL-terminated C string; `of_find_node_opts_by_path` returns
+    // an owned reference or NULL.
+    unsafe {
+        Node::from_raw(bindings::of_find_node_opts_by_path(
+            path.as_char_ptr(),
+            core::ptr::null_mut(),
+        ))
     }
 }
 
