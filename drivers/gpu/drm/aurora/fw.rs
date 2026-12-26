@@ -16024,13 +16024,17 @@ impl Firmware {
         let is_classic = self.spec.is_classic();
         /* Tier 3 owns its RTKit shutdown handshake and queue teardown. */
         if self.spec.is_tier3() {
-            self.finish_slot(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
+            for &ev in crate::v27_2_rt::COMP_EVENT_SLOTS.iter() {
+                self.finish_slot(ev);
+            }
             self.finish_slot(crate::v27_2_rt::FS_EVENT_SLOT);
         }
-        let rt = self.tier3.lock().take();
-        if let Some(rt) = rt {
+        let tier3_rt = self.tier3.lock().take();
+        if let Some(rt) = tier3_rt.as_ref() {
             if was_healthy {
                 rt.shutdown(&self.crashed);
+            } else {
+                rt.abort_for_shutdown();
             }
         }
         let pri: *mut bindings::apple_rtkit = swap_ptr(&self.rtk_pri);
@@ -16120,6 +16124,8 @@ impl Firmware {
                 let _ = unsafe { KBox::from_raw(c) };
             }
         }
+        /* Free Tier 3 DMA allocations and UAT aliases only after ASC halt and RTKit free. */
+        drop(tier3_rt);
         self.clear_idle_fl_slots();
         for slot in self.sksm_pblock_cpu.iter() { slot.store(0, Ordering::Release); }
         self.sksm_comp_graphs.lock().clear();

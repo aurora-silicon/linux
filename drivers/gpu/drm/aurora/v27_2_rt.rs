@@ -2021,8 +2021,43 @@ struct Tier3SubmitInner {
     comp_records_late_since: Option<Instant<Monotonic>>,
 }
 
+/// RAII guard for direct UAT alias mappings created in `init_boot_tables`.
+/// Declared before `keepalive` / `_keepalive` so alias PTEs are unmapped before
+/// the backing `FwObj` pages are returned to the page allocator.
+struct Tier3UatAliases {
+    uat: Arc<Uat>,
+    bufmgr_low: bool,
+    bufmgr_high: bool,
+    boot_client_low_size: u64,
+}
+
+impl Drop for Tier3UatAliases {
+    fn drop(&mut self) {
+        if self.bufmgr_high {
+            self.uat.unmap_kernel_fw_range(
+                TIER3_BUFMGR_CTL_HIGH_VA - TTB1_BASE_39BIT,
+                PAGE_SIZE as u64,
+            );
+        }
+        let mut lower = [(0u64, 0u64); 2];
+        let mut n = 0usize;
+        if self.boot_client_low_size != 0 {
+            lower[n] = (TIER3_BOOT_CLIENT_LOW_VA, self.boot_client_low_size);
+            n += 1;
+        }
+        if self.bufmgr_low {
+            lower[n] = (TIER3_BUFMGR_CTL_LOW_VA, PAGE_SIZE as u64);
+            n += 1;
+        }
+        if n != 0 {
+            self.uat.unmap_lower_fw_ranges(&lower[..n]);
+        }
+    }
+}
+
 struct Tier3BootTables {
     channels: KVec<FwObj>,
+    uat_aliases: Tier3UatAliases,
     keepalive: KVec<FwObj>,
     status: FwObj,
     globals: FwObj,
@@ -2119,6 +2154,7 @@ pub(crate) struct Tier3Runtime {
     sgx_size: u64,
     rtk: *mut bindings::apple_rtkit,
     channels: KVec<FwObj>,
+    _uat_aliases: Tier3UatAliases,
     _keepalive: KVec<FwObj>,
     status: FwObj,
     globals: FwObj,
@@ -3134,6 +3170,12 @@ impl Tier3Runtime {
         }
 
         let mut keepalive = KVec::with_capacity(20, GFP_KERNEL)?;
+        let mut uat_aliases = Tier3UatAliases {
+            uat: uat.clone(),
+            bufmgr_low: false,
+            bufmgr_high: false,
+            boot_client_low_size: 0,
+        };
         #[inline(never)]
         fn alloc_ka(
             pool: &Arc<FwPool>,
@@ -3210,11 +3252,13 @@ impl Tier3Runtime {
             &keepalive[bufmgr_idx].pages,
             PTE_GPU_SHARED_RW,
         )?;
+        uat_aliases.bufmgr_low = true;
         uat.map_kernel_fw_pages(
             TIER3_BUFMGR_CTL_HIGH_VA - TTB1_BASE_39BIT,
             &keepalive[bufmgr_idx].pages,
             shared_pte,
         )?;
+        uat_aliases.bufmgr_high = true;
 
         let log_payload_bytes =
             V27_2_LOG_THREADS * (V27_2_RING_RECORDS as usize) * V27_2_LOG_PAYLOAD_BYTES;
@@ -3282,6 +3326,7 @@ impl Tier3Runtime {
             &keepalive[boot_cli_idx].pages,
             PTE_GPU_SHARED_RW,
         )?;
+        uat_aliases.boot_client_low_size = boot_client_sz as u64;
 
         let root = pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?;
         let raddrs = V27_2RootAddrs {
@@ -3298,6 +3343,7 @@ impl Tier3Runtime {
         let slot = KBox::<Tier3BootTables>::new_uninit(GFP_KERNEL)?;
         Ok(slot.write(Tier3BootTables {
             channels,
+            uat_aliases,
             keepalive,
             status,
             globals,
@@ -3343,6 +3389,7 @@ impl Tier3Runtime {
         let tables = Self::init_boot_tables(raw_dev, soc, hw_cfg, layout, topo, &uat, &pool, sgx)?;
         let Tier3BootTables {
             channels,
+            uat_aliases,
             keepalive,
             status,
             globals,
@@ -3413,6 +3460,7 @@ impl Tier3Runtime {
                 sgx_size: sgx.size,
                 rtk,
                 channels,
+                _uat_aliases: uat_aliases,
                 _keepalive: keepalive,
                 status,
                 globals,
@@ -3458,49 +3506,63 @@ impl Tier3Runtime {
             asc.write32(regs::ASC_CPU_CONTROL, v | regs::ASC_CPU_RUN);
             shim::dsb_sy();
         }
-        rt.uat.await_ppl_magic()?;
+        let mut rtkit_booted = false;
+        let boot_res: Result = (|| {
+            rt.uat.await_ppl_magic()?;
 
-        // SAFETY: `rtk` is live.
-        to_result(unsafe { bindings::apple_rtkit_boot(rtk) })?;
-        // SAFETY: `rtk` is live.
-        to_result(unsafe { bindings::apple_rtkit_start_ep(rtk, regs::EP_FIRMWARE) })?;
-        // SAFETY: `rtk` is live.
-        to_result(unsafe { bindings::apple_rtkit_start_ep(rtk, regs::EP_DOORBELL) })?;
+            // SAFETY: `rtk` is live.
+            to_result(unsafe { bindings::apple_rtkit_boot(rtk) })?;
+            rtkit_booted = true;
+            // SAFETY: `rtk` is live.
+            to_result(unsafe { bindings::apple_rtkit_start_ep(rtk, regs::EP_FIRMWARE) })?;
+            // SAFETY: `rtk` is live.
+            to_result(unsafe { bindings::apple_rtkit_start_ep(rtk, regs::EP_DOORBELL) })?;
 
-        let init_msg = regs::rtkit_msg_initdata(rt.root.gpu_va);
-        // SAFETY: `rtk` is live.
-        to_result(unsafe {
-            bindings::apple_rtkit_send_message(
+            let init_msg = regs::rtkit_msg_initdata(rt.root.gpu_va);
+            // SAFETY: `rtk` is live.
+            to_result(unsafe {
+                bindings::apple_rtkit_send_message(
+                    rtk,
+                    regs::EP_FIRMWARE,
+                    init_msg,
+                    core::ptr::null_mut(),
+                    false,
+                )
+            })?;
+
+            rt.wait_cond(2000, crashed, || rt.initialized())?;
+            rt.set_idle_policy(false, crashed)?;
+            rt.wait_cond(500, crashed, || rt.commands_installed())?;
+
+            let (boot_slot, boot_stamp, boot_trk_cpu, boot_cur_cpu) = rt.submit_boot_job()?;
+            rt.wait_cond(3000, crashed, || {
+                let s = rt.submit.lock();
+                s.compute_queues[0].read_user_stamp() >= boot_stamp
+                    && s.compute_queues[0].retired_cursor() == s.compute_queues[0].head
+            })?;
+            rt.sync_boot_compute_cursor();
+            let _ = rt.wait_cond(200, crashed, || {
+                shim::dsb_ld();
+                rd32_vol(boot_trk_cpu, 0x0c) != 0
+            });
+            let boot_acked = Self::try_reap_tracking_pair(boot_trk_cpu, boot_cur_cpu);
+            {
+                let mut s = rt.submit.lock();
+                s.comp_slot_stamp[boot_slot] = 0;
+                s.comp_pool.state.retire(boot_slot, !boot_acked);
+            }
+            rt.drain_telemetry_rings();
+            Ok(())
+        })();
+        if let Err(e) = boot_res {
+            Self::stop_asc_before_drop(
                 rtk,
-                regs::EP_FIRMWARE,
-                init_msg,
-                core::ptr::null_mut(),
-                false,
-            )
-        })?;
-
-        rt.wait_cond(2000, crashed, || rt.initialized())?;
-        rt.set_idle_policy(false, crashed)?;
-        rt.wait_cond(500, crashed, || rt.commands_installed())?;
-
-        let (boot_slot, boot_stamp, boot_trk_cpu, boot_cur_cpu) = rt.submit_boot_job()?;
-        rt.wait_cond(3000, crashed, || {
-            let s = rt.submit.lock();
-            s.compute_queues[0].read_user_stamp() >= boot_stamp
-                && s.compute_queues[0].retired_cursor() == s.compute_queues[0].head
-        })?;
-        rt.sync_boot_compute_cursor();
-        let _ = rt.wait_cond(200, crashed, || {
-            shim::dsb_ld();
-            rd32_vol(boot_trk_cpu, 0x0c) != 0
-        });
-        let boot_acked = Self::try_reap_tracking_pair(boot_trk_cpu, boot_cur_cpu);
-        {
-            let mut s = rt.submit.lock();
-            s.comp_slot_stamp[boot_slot] = 0;
-            s.comp_pool.state.retire(boot_slot, !boot_acked);
+                asc,
+                rtkit_booted && crashed.load(Ordering::Acquire) == 0,
+            );
+            drop(rt);
+            return Err(e);
         }
-        rt.drain_telemetry_rings();
 
         if rt.has_pwr_controller && rt.set_idle_policy(true, crashed).is_ok() {
             rt.idle_off_allowed.store(true, Ordering::Release);
@@ -5732,9 +5794,51 @@ impl Tier3Runtime {
         Ok(())
     }
 
-    pub(crate) fn shutdown(&self, crashed: &AtomicI32) {
+    fn stop_asc_before_drop(
+        rtk: *mut bindings::apple_rtkit,
+        asc: &IoRegion,
+        try_poweroff: bool,
+    ) {
+        if try_poweroff && !rtk.is_null() {
+            // SAFETY: `rtk` is live until `Firmware::shutdown` frees it.
+            let _ = unsafe { bindings::apple_rtkit_poweroff(rtk) };
+        }
+        if !rtk.is_null() {
+            // SAFETY: `rtk` is live until `Firmware::shutdown` frees it.
+            unsafe { bindings::apple_rtkit_set_recv_enabled(rtk, false) };
+        }
+        if asc.size >= (regs::ASC_CPU_STATUS + 4) as u64 {
+            for _ in 0..50 {
+                if (asc.read32(regs::ASC_CPU_STATUS) & regs::ASC_CPU_STATUS_DOWN) != 0 {
+                    break;
+                }
+                fsleep(Delta::from_micros(100));
+            }
+        }
+        if asc.size >= (regs::ASC_CPU_CONTROL + 4) as u64 {
+            let v1 = asc.read32(regs::ASC_CPU_CONTROL);
+            asc.write32(regs::ASC_CPU_CONTROL, v1 & !regs::ASC_CPU_RUN);
+            let v2 = asc.read32(regs::ASC_CPU_CONTROL);
+            asc.write32(regs::ASC_CPU_CONTROL, v2 & !regs::ASC_CPU_RUN);
+            shim::dsb_sy();
+        }
+        if asc.size >= (regs::ASC_CPU_STATUS + 4) as u64 {
+            for _ in 0..50 {
+                if (asc.read32(regs::ASC_CPU_STATUS) & regs::ASC_CPU_STATUS_DOWN) != 0 {
+                    break;
+                }
+                fsleep(Delta::from_micros(100));
+            }
+        }
+    }
+
+    pub(crate) fn abort_for_shutdown(&self) {
         self.healthy.store(false, Ordering::Release);
         self.abort_in_flight(ENODEV);
+    }
+
+    pub(crate) fn shutdown(&self, crashed: &AtomicI32) {
+        self.abort_for_shutdown();
         let _ = self
             .submit
             .lock()
