@@ -548,6 +548,14 @@ static void tunnel_role(void)
 	assert(f.apple.state == DWC3_APPLE_HOST && f.apple.core_active &&
 	       !host_exits && !callback_calls && !f.apple.lock);
 	f.apple.sleep_tunnel = false;
+
+	/* The worker still owns the core after the router returns. */
+	f.apple.sleep_tunnel_pending = true;
+	assert(role(&f, USB_ROLE_HOST) == 0 &&
+	       f.apple.sleep_tunnel_role == USB_ROLE_HOST);
+	assert(f.apple.state == DWC3_APPLE_HOST && f.apple.core_active &&
+	       !host_exits && !callback_calls && !f.apple.lock);
+	f.apple.sleep_tunnel_pending = false;
 	assert(exit_apple(&f) == 0);
 	clean(&f);
 	puts("PASS: a role asked for during a router's sleep waits for its end");
