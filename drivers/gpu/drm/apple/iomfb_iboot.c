@@ -39,6 +39,7 @@
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_modeset_helper.h>
 #include <drm/drm_probe_helper.h>
 
 #include "afk.h"
@@ -1519,6 +1520,46 @@ IBOOT_S2R_TESTABLE int dcp_iboot_s2r_rtkit_return(struct apple_rtkit *rtk,
 	return apple_rtkit_sleep_return(rtk, ctrl);
 }
 
+static int dcp_iboot_s2idle_kms(struct dcp_iboot *ib, bool off)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2idle_kms, ib, off);
+#endif
+	return off ? drm_mode_config_helper_suspend(&ib->drm) :
+		     drm_mode_config_helper_resume(&ib->drm);
+}
+
+/*
+ * s2idle: the DCP keeps running, but the link of a lit display does not
+ * survive, and nothing trains it again at the wake: HPD never changed. Turn
+ * the CRTC off as for DPMS and restore its state at the wake, which starts
+ * the PHY cold and trains the link. A failure must not keep the system awake.
+ */
+static void dcp_iboot_s2idle_suspend(struct dcp_iboot *ib)
+{
+	int ret;
+
+	if (!READ_ONCE(ib->ready) || ib->s2idle_off)
+		return;
+	ret = dcp_iboot_s2idle_kms(ib, true);
+	if (ret)
+		dev_warn(ib->dcp->dev, "s2idle: display not turned off: %d\n", ret);
+	else
+		ib->s2idle_off = true;
+}
+
+static void dcp_iboot_s2idle_resume(struct dcp_iboot *ib)
+{
+	int ret;
+
+	if (!ib->s2idle_off)
+		return;
+	ib->s2idle_off = false;
+	ret = dcp_iboot_s2idle_kms(ib, false);
+	if (ret)
+		dev_err(ib->dcp->dev, "s2idle: display not restored: %d\n", ret);
+}
+
 int dcp_iboot_suspend(struct apple_dcp *dcp)
 {
 	struct dcp_iboot *ib = dcp->iboot;
@@ -1587,6 +1628,8 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 
 	if (!dcp_iboot_s2r_suspend_via_firmware() || !ib || !ib->coproc ||
 	    IS_ERR_OR_NULL(dcp->rtk)) {
+		if (ib && !dcp_iboot_s2r_suspend_via_firmware())
+			dcp_iboot_s2idle_suspend(ib);
 		dcp->sleep_fw_runs = true;
 		return 0;
 	}
@@ -1674,6 +1717,8 @@ int dcp_iboot_resume(struct apple_dcp *dcp)
 	struct dcp_iboot *ib = dcp->iboot;
 	int ret;
 
+	if (ib)
+		dcp_iboot_s2idle_resume(ib);
 	if (!ib || !ib->s2r_stopped)
 		return 0;
 
@@ -1918,10 +1963,77 @@ static void iomfb_iboot_suspend_cancels_late_av_work_test(struct kunit *test)
 		cancel_delayed_work_sync(&ib->av_work);
 }
 
+static unsigned int iomfb_iboot_s2idle_offs, iomfb_iboot_s2idle_ons;
+static int iomfb_iboot_s2idle_ret;
+
+static bool iomfb_iboot_s2r_not_via_fw_stub(void)
+{
+	return false;
+}
+
+static int iomfb_iboot_s2idle_kms_stub(struct dcp_iboot *ib, bool off)
+{
+	if (off)
+		iomfb_iboot_s2idle_offs++;
+	else
+		iomfb_iboot_s2idle_ons++;
+	return iomfb_iboot_s2idle_ret;
+}
+
+/*
+ * A sleep without the firmware turns the display off and restores it once at
+ * the wake; a resume without such a suspend leaves it alone.
+ */
+static void iomfb_iboot_s2idle_restores_display_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "iomfb-iboot-s2idle");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+
+	dcp->dev = dev;
+	dcp->iboot = ib;
+	ib->dcp = dcp;
+	iomfb_iboot_s2idle_offs = 0;
+	iomfb_iboot_s2idle_ons = 0;
+	iomfb_iboot_s2idle_ret = 0;
+	kunit_activate_static_stub(test, dcp_iboot_s2r_suspend_via_firmware,
+				   iomfb_iboot_s2r_not_via_fw_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2idle_kms,
+				   iomfb_iboot_s2idle_kms_stub);
+
+	/* No DRM device registered: nothing to turn off. */
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_iboot_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_offs, 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_ons, 0U);
+
+	WRITE_ONCE(ib->ready, true);
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_offs, 1U);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_ons, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->sleep_fw_runs);
+	KUNIT_EXPECT_EQ(test, dcp_iboot_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_ons, 1U);
+	KUNIT_EXPECT_EQ(test, dcp_iboot_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_ons, 1U);
+
+	/* A display that cannot be turned off neither blocks the sleep nor is restored. */
+	iomfb_iboot_s2idle_ret = -EBUSY;
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_offs, 2U);
+	KUNIT_EXPECT_EQ(test, dcp_iboot_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_ons, 1U);
+}
+
 static struct kunit_case iomfb_iboot_test_cases[] = {
 	KUNIT_CASE(iomfb_iboot_detach_drains_and_disables_av_work_test),
 	KUNIT_CASE(iomfb_iboot_dpav_init_skips_when_quiescing_test),
 	KUNIT_CASE(iomfb_iboot_suspend_cancels_late_av_work_test),
+	KUNIT_CASE(iomfb_iboot_s2idle_restores_display_test),
 	{}
 };
 
