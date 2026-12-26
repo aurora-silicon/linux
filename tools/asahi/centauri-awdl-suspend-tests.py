@@ -67,7 +67,8 @@ struct centauri_wifi {
 	bool host_sleep_sent, transport_sleep_sent;
 	struct centauri_alpha a;
 	struct net_device *netdev;
-	int scan_work, connect_work, link_work, ps_work, ps_burst_requested;
+	int scan_work, connect_work, link_work, ps_work, ps_pending;
+	struct { unsigned long last_unicast; } ps_rx, ps_tx;
 	struct centauri_awdl *awdl;
 };
 
