@@ -72,6 +72,28 @@ fn page_range(va: usize, len: usize) -> Option<PageRange> {
     })
 }
 
+/// Whether a non-empty [`PageRange`] touches the upper half, where leaves may be global.
+#[inline(always)]
+fn range_may_be_global(range: PageRange) -> bool {
+    if range.pages == 0 {
+        return false;
+    }
+    let start_va = range.start_pg << mmu::UAT_PGBIT;
+    let last_va = (range.start_pg + (range.pages - 1)) << mmu::UAT_PGBIT;
+    may_be_global(start_va) || may_be_global(last_va)
+}
+
+/// Whether a non-empty [`PageRange`] starts in the lower half and reaches into the upper half.
+#[inline(always)]
+fn range_crosses_half(range: PageRange) -> bool {
+    if range.pages == 0 {
+        return false;
+    }
+    let start_va = range.start_pg << mmu::UAT_PGBIT;
+    let last_va = (range.start_pg + (range.pages - 1)) << mmu::UAT_PGBIT;
+    !may_be_global(start_va) && may_be_global(last_va)
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum PagesPlan {
     Noop,
@@ -85,13 +107,19 @@ fn plan_tlbi_pages(va: usize, len: usize) -> PagesPlan {
     if len == 0 {
         return PagesPlan::Noop;
     }
-    match page_range(va, len) {
-        Some(range) if range.pages <= PAGE_TLBI_MAX_PAGES => PagesPlan::Pages {
+    let Some(range) = page_range(va, len) else {
+        // Overflow past `usize::MAX` necessarily spans the upper half.
+        return PagesPlan::All;
+    };
+    if range.pages <= PAGE_TLBI_MAX_PAGES {
+        PagesPlan::Pages {
             start_pg: range.start_pg,
             pages: range.pages,
-        },
-        _ if may_be_global(va) => PagesPlan::All,
-        _ => PagesPlan::Asid,
+        }
+    } else if range_may_be_global(range) {
+        PagesPlan::All
+    } else {
+        PagesPlan::Asid
     }
 }
 
@@ -194,19 +222,21 @@ fn plan_range_ops(asid: Asid, va: usize, len: usize) -> RangeOpsPlan {
     }
 
     let Some(range) = page_range(va, len) else {
-        return if may_be_global(va) {
-            RangeOpsPlan::All
-        } else {
-            RangeOpsPlan::Asid
-        };
+        // Overflow past `usize::MAX` necessarily spans the upper half.
+        return RangeOpsPlan::All;
     };
 
     if range.pages == 1 {
         return RangeOpsPlan::SinglePage(range.start_pg << mmu::UAT_PGBIT);
     }
 
+    if range_crosses_half(range) {
+        // A single `tlbi rvae1os` sequence cannot span the lower-to-upper VA half boundary.
+        return RangeOpsPlan::All;
+    }
+
     if range.pages > TLBI_RANGE_OPS_MAX_PAGES {
-        return if may_be_global(va) {
+        return if range_may_be_global(range) {
             RangeOpsPlan::All
         } else {
             RangeOpsPlan::Asid
@@ -310,23 +340,21 @@ fn plan_range_or_asid(asid: Asid, va: usize, len: usize) -> RangeOrAsidPlan {
     }
 
     let Some(range) = page_range(va, len) else {
-        return if may_be_global(va) {
-            RangeOrAsidPlan::All
-        } else {
-            RangeOrAsidPlan::Asid
-        };
+        // Overflow past `usize::MAX` necessarily spans the upper half.
+        return RangeOrAsidPlan::All;
     };
 
-    let Some(aligned_len) = range.pages.checked_shl(mmu::UAT_PGBIT as u32) else {
-        return if may_be_global(va) {
-            RangeOrAsidPlan::All
-        } else {
-            RangeOrAsidPlan::Asid
-        };
+    let Some(aligned_len) = range.pages.checked_mul(mmu::UAT_PGSZ) else {
+        // Only occurs when `range.pages >= (1 << 50)`, spanning the full VA space.
+        return RangeOrAsidPlan::All;
     };
+
+    if range_crosses_half(range) {
+        return RangeOrAsidPlan::All;
+    }
 
     if va == 0 || aligned_len >= TLBI_RANGE_MAX {
-        return if may_be_global(va) {
+        return if range_may_be_global(range) {
             RangeOrAsidPlan::RangeOps
         } else {
             RangeOrAsidPlan::Asid
@@ -553,12 +581,77 @@ mod tests {
             RangeOrAsidPlan::All
         );
 
-        // Overflowing va + len in lower half falls back to ASID invalidation.
-        assert_eq!(plan_tlbi_pages(0x10000, usize::MAX), PagesPlan::Asid);
-        assert_eq!(plan_range_ops(2, 0x10000, usize::MAX), RangeOpsPlan::Asid);
+        // Overflowing va + len from the lower half spans across the entire upper half
+        // and must fall back to global tlbi_all(), never ASID-only invalidation.
+        assert_eq!(plan_tlbi_pages(0x10000, usize::MAX), PagesPlan::All);
+        assert_eq!(plan_range_ops(2, 0x10000, usize::MAX), RangeOpsPlan::All);
         assert_eq!(
             plan_range_or_asid(2, 0x10000, usize::MAX),
-            RangeOrAsidPlan::Asid
+            RangeOrAsidPlan::All
+        );
+
+        // Oversized pure lower-half ranges still use ASID invalidation.
+        assert_eq!(
+            plan_tlbi_pages(0x10000, (PAGE_TLBI_MAX_PAGES + 1) * mmu::UAT_PGSZ),
+            PagesPlan::Asid
+        );
+        assert_eq!(
+            plan_range_ops(2, 0x10000, (TLBI_RANGE_OPS_MAX_PAGES + 1) * mmu::UAT_PGSZ),
+            RangeOpsPlan::Asid
+        );
+    }
+
+    #[test]
+    fn full_va_wrap_and_cross_half_ranges_invalidate_globally() {
+        // Unaligned full-space range has `pages == 1 << 50`; `checked_shl(14)` wrapped to
+        // `Some(0)` and panicked on `aligned_len - 1`, whereas `checked_mul(UAT_PGSZ)` returns
+        // `None` and falls back to `All`.
+        let full_va = 0x1000;
+        let full_len = usize::MAX - full_va + 1;
+        assert_eq!(
+            page_range(full_va, full_len),
+            Some(PageRange {
+                start_pg: 0,
+                pages: 1usize << (usize::BITS - mmu::UAT_PGBIT as u32),
+            })
+        );
+        assert_eq!(plan_tlbi_pages(full_va, full_len), PagesPlan::All);
+        assert_eq!(plan_range_ops(4, full_va, full_len), RangeOpsPlan::All);
+        assert_eq!(
+            plan_range_or_asid(4, full_va, full_len),
+            RangeOrAsidPlan::All
+        );
+
+        // Cross-half ranges starting below UAT_UPPER_HALF and ending in the upper half must
+        // invalidate global entries instead of falling back to ASID-only invalidation.
+        let cross_va = UAT_UPPER_HALF - mmu::UAT_PGSZ;
+        assert_eq!(
+            plan_tlbi_pages(cross_va, (PAGE_TLBI_MAX_PAGES + 1) * mmu::UAT_PGSZ),
+            PagesPlan::All
+        );
+        assert_eq!(
+            plan_range_ops(4, cross_va, 2 * mmu::UAT_PGSZ),
+            RangeOpsPlan::All
+        );
+        assert_eq!(
+            plan_range_ops(4, cross_va, TLBI_RANGE_MAX),
+            RangeOpsPlan::All
+        );
+        assert_eq!(
+            plan_range_or_asid(4, cross_va, 2 * mmu::UAT_PGSZ),
+            RangeOrAsidPlan::All
+        );
+        assert_eq!(
+            plan_range_or_asid(4, cross_va, TLBI_RANGE_MAX),
+            RangeOrAsidPlan::All
+        );
+        // Small cross-half in page mode emits exact per-page VAs covering both halves.
+        assert_eq!(
+            plan_tlbi_pages(cross_va, 2 * mmu::UAT_PGSZ),
+            PagesPlan::Pages {
+                start_pg: cross_va >> mmu::UAT_PGBIT,
+                pages: 2,
+            }
         );
     }
 }
