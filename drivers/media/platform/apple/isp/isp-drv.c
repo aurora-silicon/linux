@@ -1532,6 +1532,12 @@ static const struct apple_isp_hw apple_isp_hw_t6031 = {
 	.clock_scratch = 0x0,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
+	/* ADT dart-ane0 dapf-instance-0 record 3 (0x38d468000..0x38d468003). */
+	.peer_doorbell = 0x38d468000,
+	.peer_doorbell_value = 0x10,
+
+	.fw_mmio_from_dart_dapf = true,
+
 	.scl1 = true,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T6031,
