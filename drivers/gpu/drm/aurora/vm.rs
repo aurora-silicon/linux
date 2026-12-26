@@ -995,6 +995,30 @@ type MapNode = RBTreeNodeReservation<u64, VmMapping>;
 
 const SPARE_MAP_NODES: usize = 16;
 
+/// Compute the per-call `MapNode` and page-table preallocation deficits for a bind/map retry loop.
+///
+/// Shared spares (`Mappings::spare` / `PgTable::spare`) remain eligible on both the initial try
+/// (`attempt == 0`) and the first retry (`attempt == 1`) so an initial retry for unrelated
+/// buffers (`dropped`, `freed_pt`, `l2_indices`) does not discard shared spares and force a 3rd
+/// `Vm::inner` lock cycle with throwaway allocations. On `attempt >= 2`, shared spares are ignored
+/// so concurrent spare drains cannot cause livelock.
+#[inline]
+fn bind_prealloc_deficits(
+    attempt: u32,
+    inserts: usize,
+    shared_nodes: usize,
+    need_pt_pages: usize,
+    shared_pages: usize,
+) -> (usize, usize) {
+    let use_shared = attempt <= 1;
+    let avail_nodes = if use_shared { shared_nodes } else { 0 };
+    let avail_pages = if use_shared { shared_pages } else { 0 };
+    (
+        inserts.saturating_sub(avail_nodes),
+        need_pt_pages.saturating_sub(avail_pages),
+    )
+}
+
 fn reserve_map_nodes(nodes: &mut KVec<MapNode>, target: usize) -> Result {
     if nodes.len() >= target {
         return Ok(());
@@ -3528,6 +3552,8 @@ impl Vm {
         let mut dropped: KVVec<ARef<AuroraBo>> = KVVec::new();
         if batch {
             dropped.reserve(ops.len().saturating_add(map_ops), GFP_KERNEL)?;
+        } else if has_unmap {
+            dropped.reserve(1, GFP_KERNEL)?;
         }
         let mut prep_nodes: KVec<MapNode> = KVec::new();
         let mut pt_prealloc = PtPrealloc::new(self.raw_dev, true, true);
@@ -3613,20 +3639,14 @@ impl Vm {
                         let later = if batch { inserts } else { 0 };
                         need_dropped = removable.saturating_add(later);
 
-                        /* Reuse cached spares on attempt 0; on retry ignore shared spares so
-                         * concurrent spare drains cannot cause livelock. */
-                        let shared_nodes = if attempt == 0 {
-                            g.mappings.spare_len()
-                        } else {
-                            0
-                        };
-                        let shared_pages = if attempt == 0 {
-                            g.pt.spare_pages()
-                        } else {
-                            0
-                        };
-                        need_nodes = inserts.saturating_sub(shared_nodes);
-                        let need_pre_pages = need_pt.pages.saturating_sub(shared_pages);
+                        let (req_nodes, need_pre_pages) = bind_prealloc_deficits(
+                            attempt,
+                            inserts,
+                            g.mappings.spare_len(),
+                            need_pt.pages,
+                            g.pt.spare_pages(),
+                        );
+                        need_nodes = req_nodes;
 
                         let have_freed_cap = g
                             .pt
@@ -5811,12 +5831,13 @@ impl Vm {
                     Some((Err(e), KVec::new(), g.binding.asid()))
                 } else {
                     need_pt.freed_pt = need_pt.freed_pt.saturating_add(need_pt.pages);
-                    let shared_pages = if attempt == 0 {
-                        g.pt.spare_pages()
-                    } else {
-                        0
-                    };
-                    let need_pre_pages = need_pt.pages.saturating_sub(shared_pages);
+                    let (_, need_pre_pages) = bind_prealloc_deficits(
+                        attempt,
+                        0,
+                        0,
+                        need_pt.pages,
+                        g.pt.spare_pages(),
+                    );
                     let have_freed_cap = g
                         .pt
                         .freed_pt_capacity()
@@ -7586,6 +7607,199 @@ mod tests {
 
         let _ = pt.unmap_range(base, 64 * PG);
         PgTable::free_pt_pages(p, pt.take_freed_pt());
+        Ok(())
+    }
+
+    #[test]
+    fn test_bind_retry_preserves_shared_spares() -> Result {
+        use super::{bind_prealloc_deficits, reserve_map_nodes, MapNode, Mappings, VmMapping};
+        use crate::uat::{PtAllocNeed, PtPrealloc};
+
+        const SLOT: u64 = 1 << L2_SHIFT;
+        const L1_SPAN: u64 = 1 << L1_SHIFT;
+        let p = core::ptr::null_mut();
+
+        /* Shared spares stay usable on attempt 0 and attempt 1, then drop to 0 on attempt >= 2. */
+        assert_eq!(bind_prealloc_deficits(0, 2, 16, 4, 32), (0, 0));
+        assert_eq!(bind_prealloc_deficits(1, 2, 16, 4, 32), (0, 0));
+        assert_eq!(bind_prealloc_deficits(1, 5, 2, 6, 4), (3, 2));
+        assert_eq!(bind_prealloc_deficits(2, 2, 16, 4, 32), (2, 4));
+
+        /* User PgTable starts with freed_pt capacity and preserves it across empty take_freed_pt
+         * and keep_spare when freed pages fit into spare. */
+        let mut pt = PgTable::new_user(p)?;
+        assert!(pt.freed_pt_capacity() > 0);
+        let init_cap = pt.freed_pt_capacity();
+        assert!(pt.take_freed_pt().is_empty());
+        assert_eq!(pt.freed_pt_capacity(), init_cap);
+
+        let mut maps = Mappings::with_spare_capacity(16, GFP_KERNEL)?;
+        maps.reserve(4, GFP_KERNEL)?;
+
+        /* Seed spare page-table pages by mapping and unmapping one slot into spare. */
+        let seed_va = L1_SPAN;
+        pt.prepare(seed_va, PG)?;
+        pt.write_user(seed_va, PG, VM_RW, |_| 0x4000_0000);
+        assert_eq!(pt.unmap_range(seed_va, PG), 1);
+        let freed = pt.take_freed_pt();
+        assert_eq!(freed.len(), 2);
+        assert!(pt.keep_spare(freed).is_empty());
+        assert_eq!(pt.spare_pages(), 2);
+        assert!(pt.freed_pt_capacity() >= 2);
+
+        /* Helper simulating bind_batch's lock-inspect-allocate retry loop for one op. */
+        let run_loop = |pt: &mut PgTable,
+                        maps: &mut Mappings,
+                        op: u32,
+                        va: u64,
+                        size: u64,
+                        pre_dropped_cap: usize|
+         -> Result<(u32, usize, usize)> {
+            let map_ops = usize::from(matches!(
+                op,
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP
+                    | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE
+            ));
+            let mut dropped_cap = pre_dropped_cap;
+            let mut prep_nodes: KVec<MapNode> = KVec::new();
+            let mut pt_prealloc = PtPrealloc::new(p, true, true);
+            let mut attempt = 0u32;
+            loop {
+                let mut need_pt = PtAllocNeed::default();
+                let mut seen_l1 = 0u64;
+                let (removable, _) = maps.count_overlapping_cached(va, size);
+                match op {
+                    uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP => {
+                        pt.inspect_reclaim(va, size, &mut need_pt);
+                        pt.inspect_prepare_clear(va, size, false, &mut seen_l1, &mut need_pt)?;
+                    }
+                    _ => pt.inspect_prepare(va, size, true, &mut seen_l1, &mut need_pt)?,
+                }
+                need_pt.freed_pt = need_pt.freed_pt.saturating_add(need_pt.pages);
+                let inserts = 1usize.saturating_add(map_ops);
+                let (need_nodes, need_pre_pages) = bind_prealloc_deficits(
+                    attempt,
+                    inserts,
+                    maps.spare_len(),
+                    need_pt.pages,
+                    pt.spare_pages(),
+                );
+                let have_freed_cap = pt
+                    .freed_pt_capacity()
+                    .max(pt_prealloc.freed_pt_capacity());
+                if dropped_cap < removable
+                    || prep_nodes.len() < need_nodes
+                    || pt_prealloc.pages_len() < need_pre_pages
+                    || pt_prealloc.l2_indices_len() < need_pt.l2_indices
+                    || have_freed_cap < need_pt.freed_pt
+                {
+                    need_pt.pages = need_pre_pages;
+                    if dropped_cap < removable {
+                        dropped_cap = removable;
+                    }
+                    reserve_map_nodes(&mut prep_nodes, need_nodes)?;
+                    pt_prealloc.reserve(need_pt)?;
+                    attempt += 1;
+                    continue;
+                }
+                let lock_rounds = attempt + 1;
+                let alloc_nodes = prep_nodes.len();
+                let alloc_pages = pt_prealloc.pages_len();
+                drop(pt_prealloc);
+                drop(prep_nodes);
+                return Ok((lock_rounds, alloc_nodes, alloc_pages));
+            }
+        };
+
+        /* 1. Single-op UNMAP of one mapping (dropped pre-reserved to 1, freed_pt preserved):
+         *    1 lock round, 0 MapNodes allocated, 0 DMA-PT pages allocated. */
+        let va1 = 2 * L1_SPAN;
+        pt.prepare(va1, 2 * PG)?;
+        pt.write_user(va1, 2 * PG, VM_RW, |i| 0x5000_0000 + (i as u64) * PG);
+        maps.insert(
+            va1,
+            VmMapping {
+                size: 2 * PG,
+                bo_offset: 0,
+                prot: VM_RW,
+                single_page: false,
+                evicted: false,
+                _bo: None,
+            },
+        );
+        let (rounds, nodes, pages) = run_loop(
+            &mut pt,
+            &mut maps,
+            uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP,
+            va1,
+            2 * PG,
+            1,
+        )?;
+        assert_eq!((rounds, nodes, pages), (1, 0, 0));
+
+        /* 2. Single-op UNMAP forcing a retry (e.g. dropped_cap == 0 or 2 overlapping mappings):
+         *    at most 2 lock rounds and STILL 0 throwaway MapNodes / DMA-PT pages. */
+        let (rounds, nodes, pages) = run_loop(
+            &mut pt,
+            &mut maps,
+            uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP,
+            va1,
+            2 * PG,
+            0,
+        )?;
+        assert_eq!((rounds, nodes, pages), (2, 0, 0));
+
+        /* 3. Single-op overwrite MAP (dropped_cap == 0 -> 1 retry for dropped):
+         *    2 lock rounds, 0 throwaway MapNodes / DMA-PT pages. */
+        let (rounds, nodes, pages) = run_loop(
+            &mut pt,
+            &mut maps,
+            uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP,
+            va1,
+            2 * PG,
+            0,
+        )?;
+        assert_eq!((rounds, nodes, pages), (2, 0, 0));
+
+        /* 4. Fresh-L3 MAP into an existing L2 backed by cached spares (needs 1 L3 page, 0 L2
+         *    index allocs): 1 lock round, 0 MapNodes / DMA-PT pages allocated. */
+        let va2 = 2 * L1_SPAN + SLOT;
+        pt.prepare(va2, PG)?;
+        assert_eq!(pt.unmap_range(va2, PG), 0);
+        let freed = pt.take_freed_pt();
+        assert!(pt.keep_spare(freed).is_empty());
+        assert!(pt.spare_pages() >= 1);
+        let (rounds, nodes, pages) = run_loop(
+            &mut pt,
+            &mut maps,
+            uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP,
+            va2,
+            PG,
+            0,
+        )?;
+        assert_eq!((rounds, nodes, pages), (1, 0, 0));
+
+        /* 5. Fresh-L1 MAP needing an L2 index allocation (retry for l2_indices) backed by 2 spare
+         *    pages: 2 lock rounds, 0 throwaway MapNodes / DMA-PT pages. */
+        let va3 = 3 * L1_SPAN;
+        pt.prepare(va3, PG)?;
+        assert_eq!(pt.unmap_range(va3, PG), 0);
+        let freed = pt.take_freed_pt();
+        assert!(pt.keep_spare(freed).is_empty());
+        assert!(pt.spare_pages() >= 2);
+        let (rounds, nodes, pages) = run_loop(
+            &mut pt,
+            &mut maps,
+            uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP,
+            va3,
+            PG,
+            0,
+        )?;
+        assert_eq!((rounds, nodes, pages), (2, 0, 0));
+
+        assert_eq!(pt.unmap_range(va1, 2 * PG), 2);
+        PgTable::free_pt_pages(p, pt.take_freed_pt());
+        let _ = pt.drain_spare();
         Ok(())
     }
 }

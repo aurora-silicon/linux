@@ -513,6 +513,11 @@ impl PgTable {
         } else {
             KVec::new()
         };
+        let freed_pt = if accounted {
+            KVec::with_capacity(SPARE_TABLES, gfp)?
+        } else {
+            KVec::new()
+        };
         let (l1_cpu, l1_dma) = if accounted {
             shim::pt_alloc(dev).ok_or(ENOMEM)?
         } else {
@@ -537,7 +542,7 @@ impl PgTable {
             need_full_tlbi: false,
             cont_blocks: 0,
             l2,
-            freed_pt: KVec::new(),
+            freed_pt,
             spare,
             const_l3: [None; 2],
             #[cfg(CONFIG_KUNIT = "y")]
@@ -715,6 +720,9 @@ impl PgTable {
                 break;
             }
         }
+        if freed.is_empty() {
+            self.attach_freed_pt_buf(&mut freed);
+        }
         freed
     }
 
@@ -774,7 +782,12 @@ impl PgTable {
     }
 
     /// Take deferred empty page-table pages (L3 and L2) to free strictly AFTER TLBI completes.
+    /// When empty, return a zero-capacity `KVec` so `self.freed_pt` retains its capacity across
+    /// subsequent binds.
     pub(crate) fn take_freed_pt(&mut self) -> KVec<(*mut u8, u64)> {
+        if self.freed_pt.is_empty() {
+            return KVec::new();
+        }
         core::mem::take(&mut self.freed_pt)
     }
 
