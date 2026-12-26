@@ -2873,8 +2873,7 @@ impl Tier3Runtime {
         sgx: &IoRegion,
     ) -> Result<KBox<Tier3BootTables>> {
         let dt = V27_2DtConfig::load(raw_dev, soc)?;
-        let pwr = dt.as_power_params();
-        let has_pwr_controller = dt.pwr_controller_from_dt;
+        let has_pwr_controller = dt.power.pwr_controller_from_dt;
         let preempt1 = soc.compute_preempt1;
 
         let mut channels = KVec::new();
@@ -2920,7 +2919,11 @@ impl Tier3Runtime {
             id_clusters: topo.id_clusters_raw,
             copy_bytes: dt.copy_bytes,
             has_sram_table: dt.has_sram_table,
-            pwr: &pwr,
+            perf_states: &dt.states,
+            power_zones: &dt.zones,
+            aux_cs: dt.aux_cs.as_deref(),
+            aux_afr: dt.aux_afr.as_deref(),
+            pwr: &dt.power,
         };
         v27_2_root::populate_v27_2_hwdata(&board, Some(uat), slice_mut(&keepalive[hw_idx]))?;
 

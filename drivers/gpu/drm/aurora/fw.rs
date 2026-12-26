@@ -3156,11 +3156,6 @@ pub(crate) fn region_c_effort_offset(spec: &ChipSpec) -> usize {
     if spec.is_m5_family() || spec.is_sksm_v26b123() { 0xe8 } else { 0xe4 }
 }
 
-/// Offset in Region C of the effort word the debugfs `power` file shows.
-pub(crate) fn debugfs_effort_offset(spec: &ChipSpec) -> usize {
-    region_c_effort_offset(spec)
-}
-
 /// Length of the non-zero prefix of a firmware buffer (trailing zero bytes omitted).
 pub(crate) fn debugfs_used_len(bytes: &[u8]) -> usize {
     bytes.iter().rposition(|b| *b != 0).map_or(0, |last| last + 1)
@@ -3311,7 +3306,7 @@ impl kernel::debugfs::Writer for PowerDebugView {
         if !spec.is_m5_family() {
             return Ok(());
         }
-        let effort_off = debugfs_effort_offset(spec);
+        let effort_off = region_c_effort_offset(spec);
         if !g.policy_ptr.is_null() && g.policy_len >= effort_off + 4 {
             // SAFETY: `g` holds `inner` preventing detach while `policy_ptr` covers `policy_len`.
             let (budget_mw, effort) = unsafe {

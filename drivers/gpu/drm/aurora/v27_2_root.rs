@@ -954,8 +954,7 @@ pub(crate) struct V27_2PowerZone {
 }
 
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct V27_2PowerParams<'a> {
-    pub(crate) perf_states: &'a [V27_2PState],
+pub(crate) struct V27_2PowerParams {
     pub(crate) perf_base_pstate: u32,
     pub(crate) perf_max_pstate: u32,
     pub(crate) min_sram_microvolt: u32,
@@ -999,9 +998,6 @@ pub(crate) struct V27_2PowerParams<'a> {
     pub(crate) se_kp: SoftF32,
     pub(crate) se_kp_1: SoftF32,
     pub(crate) se_reset_criteria: u32,
-    pub(crate) power_zones: &'a [V27_2PowerZone],
-    pub(crate) aux_cs: Option<&'a [V27_2PState]>,
-    pub(crate) aux_afr: Option<&'a [V27_2PState]>,
 }
 
 #[derive(Copy, Clone)]
@@ -1020,7 +1016,11 @@ pub(crate) struct V27_2BoardInput<'a> {
     pub(crate) id_clusters: u32,
     pub(crate) copy_bytes: u32,
     pub(crate) has_sram_table: bool,
-    pub(crate) pwr: &'a V27_2PowerParams<'a>,
+    pub(crate) perf_states: &'a [V27_2PState],
+    pub(crate) power_zones: &'a [V27_2PowerZone],
+    pub(crate) aux_cs: Option<&'a [V27_2PState]>,
+    pub(crate) aux_afr: Option<&'a [V27_2PState]>,
+    pub(crate) pwr: &'a V27_2PowerParams,
 }
 
 /// Write `HwDataShared1` (`0xa8` bytes) into `dst` at `at`.
@@ -1228,7 +1228,7 @@ pub(crate) fn populate_v27_2_hwdata(
     let soc = board.soc;
     let layout = soc.layout;
     let pwr = board.pwr;
-    let states = pwr.perf_states;
+    let states = board.perf_states;
     if hw.len() < layout.hardware_bytes
         || !(2..=HW_PERF_ROWS).contains(&states.len())
         || pwr.perf_base_pstate == 0
@@ -1386,7 +1386,7 @@ pub(crate) fn populate_v27_2_hwdata(
             put_u32(hw, off, val);
         }
 
-        if let Some(cs) = pwr.aux_cs {
+        if let Some(cs) = board.aux_cs {
             put_aux_pstates(
                 hw,
                 at(v27_2_abi::AUX_PSTATES_CS)?,
@@ -1394,7 +1394,7 @@ pub(crate) fn populate_v27_2_hwdata(
                 pwr.min_sram_microvolt,
             )?;
         }
-        if let Some(afr) = pwr.aux_afr {
+        if let Some(afr) = board.aux_afr {
             put_aux_pstates(
                 hw,
                 at(v27_2_abi::AUX_PSTATES_AFR)?,
@@ -1756,7 +1756,7 @@ pub(crate) fn populate_v27_2_controller(
         let dst = policy
             .get_mut(at..at + v27_2_abi::DPE_PPT_BYTES)
             .ok_or(EINVAL)?;
-        build_dpe_ppt(soc, board.pwr.perf_states, dst)?;
+        build_dpe_ppt(soc, board.perf_states, dst)?;
     }
 
     if !soc.unk_coef_a.is_empty() && !soc.unk_coef_b.is_empty() {
@@ -1843,7 +1843,7 @@ pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8
             put_u32(data, off, val);
         }
         data[0xec..0x128].fill(0xff);
-        let _ = put_shared2(data, GLOBALS_SHARED2_OFF, soc, pwr.perf_states)?;
+        let _ = put_shared2(data, GLOBALS_SHARED2_OFF, soc, board.perf_states)?;
     } else {
         for (off, val) in [
             (0x84usize, pwr.max_power_mw),
@@ -1855,12 +1855,12 @@ pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8
         }
         if layout.globals_shared_tables {
             put_shared1(data, GLOBALS_SHARED1_OFF, soc)?;
-            let _ = put_shared2(data, GLOBALS_SHARED2_OFF, soc, pwr.perf_states)?;
+            let _ = put_shared2(data, GLOBALS_SHARED2_OFF, soc, board.perf_states)?;
         }
         if let Some((_, mirror)) = layout.dpe_ppt {
             let mut ppt: KVec<u8> = KVec::with_capacity(v27_2_abi::DPE_PPT_BYTES, GFP_KERNEL)?;
             ppt.resize(v27_2_abi::DPE_PPT_BYTES, 0, GFP_KERNEL)?;
-            build_dpe_ppt(soc, pwr.perf_states, &mut ppt)?;
+            build_dpe_ppt(soc, board.perf_states, &mut ppt)?;
             let start = v27_2_abi::DPE_PPT_SHARED1;
             data.get_mut(mirror + start..mirror + ppt.len())
                 .ok_or(EINVAL)?
@@ -1910,7 +1910,7 @@ pub(crate) fn populate_v27_2_power(
     let dt = SoftF32::from_u32(period).div(SoftF32::THOUSAND);
 
     if soc.is_g13 {
-        let zone = pwr.power_zones.first();
+        let zone = board.power_zones.first();
         for (at, val) in [
             (0x0cusize, 0u32),
             (0x10, pwr.avg_power_filter_tc_ms / period),
