@@ -368,6 +368,7 @@ struct RenderBarriers {{
     fragment_count: usize,
     tiling_types: [u8; KICK_DEPENDENCIES],
     fragment_types: [u8; 4 + COMPUTE_CHANNELS_MAX + PUBLICATION_BARRIERS],
+    same_pair_3d_barrier: bool,
 }}
 
 {host(rb_fn)}
@@ -491,7 +492,7 @@ fn main() {{
     assert_eq!(deps.input_source_count, 3);
 
     let own_tiling = KickDependency::new(2, 100);
-    let rb = render_barriers(false, false, false, 1, &deps, own_tiling, 1);
+    let rb = render_barriers(false, false, false, 1, &deps, own_tiling, 1, false, 0);
     assert_eq!(rb.tiling_count, 3, "same-QID compute 6 must deduplicate into one slot");
     assert_eq!(rb.tiling[0], KickDependency::new(6, 14));
     assert_eq!(rb.tiling_types[0], 1);
@@ -519,7 +520,7 @@ fn main() {{
         full.push_input_source(KickDependency::new(60 + q, 10 + u64::from(q)), q % 2 == 1).unwrap();
     }}
     assert_eq!(full.push_input_source(KickDependency::new(99, 1), false), Err(ENOSPC));
-    let rb_full = render_barriers(false, true, true, 2, &full, own_tiling, 1);
+    let rb_full = render_barriers(false, true, true, 2, &full, own_tiling, 1, false, 0);
     assert_eq!(rb_full.tiling_count + 1, KICK_BARRIERS_MAX);
     assert!(rb_full.tiling_count + 1 <= KICK_BARRIERS_MAX, "must leave room for CrossPairOrder");
     assert_eq!(rb_full.tiling_types[rb_full.tiling_count], 1);

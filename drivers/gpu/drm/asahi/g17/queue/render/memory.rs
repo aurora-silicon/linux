@@ -959,7 +959,11 @@ impl Memory {
         plan: Option<crate::g17::render_resources::Plan>,
         stage_scs: Option<&[crate::g17::render_resources::StageScratch; 2]>,
         mesh_class: u8,
-    ) -> Result<([[Option<fw::kick::RegisterArrayBinding>; 4]; 2], fw::kick::StageKickFlags)> {
+    ) -> Result<(
+        [[Option<fw::kick::RegisterArrayBinding>; 4]; 2],
+        fw::kick::StageKickFlags,
+        Option<u16>,
+    )> {
         use super::m5_render_submission as render_submission;
         use fw::m5::{render_registers, render_template};
         if !self.graph.m5 {
@@ -1004,7 +1008,24 @@ impl Memory {
                 offset
             );
         }
-        Ok((encoded.rce, encoded.kick_flags))
+        Ok((
+            encoded.rce,
+            encoded.kick_flags,
+            encoded.fragment_event_control_offset,
+        ))
+    }
+
+    pub(super) fn set_m5_fragment_event_control(
+        &mut self,
+        ordinal: u64,
+        offset: u16,
+        value: u64,
+    ) -> Result {
+        fw::m5::render_assembly::set_fragment_event_control(
+            self.graph.m5_storage(ordinal)?,
+            offset,
+            value,
+        )
     }
 
     pub(super) fn write_descriptors(&mut self, args: &abi::RenderArgs<'_>) -> Result {

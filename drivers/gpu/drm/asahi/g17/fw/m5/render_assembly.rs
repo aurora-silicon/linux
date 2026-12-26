@@ -13,6 +13,7 @@ pub(crate) struct EncodedRender {
     pub(crate) rce: [[Option<RegisterArrayBinding>; 4]; 2],
     pub(crate) register_counts: [u16; 5],
     pub(crate) kick_flags: super::super::kick::StageKickFlags,
+    pub(crate) fragment_event_control_offset: Option<u16>,
 }
 
 fn commands(storage: &mut [u8]) -> Result<(
@@ -35,6 +36,14 @@ pub(crate) fn link_completions(storage: &mut [u8],
 pub(crate) fn bind_work_slot(storage: &mut [u8], slot: u32) -> Result {
     let (ta, fragment) = commands(storage)?;
     cmd::bind_work_slot(ta, fragment, slot).map_err(|_| EINVAL)
+}
+
+pub(crate) fn set_fragment_event_control(storage: &mut [u8], offset: u16, value: u64) -> Result {
+    let (_, fragment) = commands(storage)?;
+    let off = usize::from(offset);
+    let dst = fragment.get_mut(off..off + 8).ok_or(EINVAL)?;
+    dst.copy_from_slice(&value.to_le_bytes());
+    Ok(())
 }
 
 #[inline(never)]
@@ -89,9 +98,14 @@ pub(crate) fn encode_to_workspace(low: u64,
             controls.fragment.scs.scratch.enabled()],
         matrix: [extra.matrix_bracket & 1 != 0, false],
     };
+    let fragment_event_control_offset = workspace.fragment[..workspace.fragment_count]
+        .iter()
+        .position(|w| w.reg == 0x0a741)
+        .and_then(|idx| u16::try_from(cmd::M5_3D_PROGRAM_OFFSETS[0] as usize + idx * 12 + 4).ok());
     Ok(EncodedRender { rce: [ta_rce, fragment_rce],
         register_counts: [count, workspace.fragment_count as u16, partial_counts[0], partial_counts[1], partial_counts[2]],
-        kick_flags })
+        kick_flags,
+        fragment_event_control_offset })
 }
 
 #[inline(never)]
