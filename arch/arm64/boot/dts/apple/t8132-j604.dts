@@ -253,6 +253,18 @@
 	};
 };
 
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+};
+
+&hpm5 {
+	apple,sleep-ssps;
+};
+
 &typec0 {
 	label = "USB-C Left Front";
 };
@@ -273,6 +285,7 @@
 			     <19 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "sleep", "wake";
 		wakeup-source;
+		apple,sleep-ssps;
 
 		typec3: connector {
 			compatible = "usb-c-connector";
