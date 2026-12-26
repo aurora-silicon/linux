@@ -439,9 +439,13 @@ static const struct irq_chip apple_gpio_irqchip = {
 	 * The group interrupts are chained handlers on the AIC, which
 	 * the PM core never disables across system sleep, so a pin
 	 * interrupt only has to be marked as a wakeup source here.
+	 * Mask non-wakeup pins at the pin register across system
+	 * suspend so always-on banks (such as AOP GPIO behind
+	 * AOP.GPIO.IRQ4) cannot wake the system on edges like HDMI HPD.
 	 */
 	.flags			= IRQCHIP_IMMUTABLE | IRQCHIP_SET_TYPE_MASKED |
-				  IRQCHIP_SKIP_SET_WAKE,
+				  IRQCHIP_SKIP_SET_WAKE |
+				  IRQCHIP_MASK_ON_SUSPEND,
 	GPIOCHIP_IRQ_RESOURCE_HELPERS,
 };
 
@@ -1457,6 +1461,80 @@ static void apple_gpio_syscore_hibernation_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, regs_sys_u[4], expected_out);
 	apple_gpio_pinctrl_pm_notify(&apple_gpio_pinctrl_pm_nb, PM_POST_HIBERNATION, NULL);
 }
+
+/*
+ * Non-wakeup pins (such as T6050 AOP GPIO 14 HDMI HPD) must be masked in
+ * hardware across system suspend so always-on banks cannot assert wake
+ * sources like AOP.GPIO.IRQ4, while wakeup-armed pins stay unmasked.
+ */
+static void apple_gpio_irq_mask_on_suspend_test(struct kunit *test)
+{
+	const unsigned int hpd_pin = 14;
+	const unsigned int wake_pin = 6;
+	struct apple_gpio_pinctrl *pctl;
+	struct irq_data *hpd_data, *wake_data;
+	u32 *regs;
+	int irq_hpd, irq_wake, ret;
+
+	KUNIT_EXPECT_TRUE(test, !!(apple_gpio_irqchip.flags & IRQCHIP_MASK_ON_SUSPEND));
+
+	pctl = apple_gpio_test_setup_named(test, "apple-gpio-suspend-mask",
+					   &apple_gpio_test_regmap_config, &regs);
+	apple_gpio_test_alloc_sleep_state(test, pctl);
+
+	irq_hpd = irq_create_mapping(pctl->gpio_chip.irq.domain, hpd_pin);
+	KUNIT_ASSERT_GT(test, irq_hpd, 0);
+	irq_wake = irq_create_mapping(pctl->gpio_chip.irq.domain, wake_pin);
+	KUNIT_ASSERT_GT(test, irq_wake, 0);
+
+	ret = request_irq(irq_hpd, apple_gpio_test_irq_handler,
+			  IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
+			  "apple-gpio-hpd", NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = request_irq(irq_wake, apple_gpio_test_irq_handler,
+			  IRQF_TRIGGER_LOW, "apple-gpio-wake", NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, enable_irq_wake(irq_wake), 0);
+
+	hpd_data = irq_get_irq_data(irq_hpd);
+	wake_data = irq_get_irq_data(irq_wake);
+	KUNIT_ASSERT_NOT_NULL(test, hpd_data);
+	KUNIT_ASSERT_NOT_NULL(test, wake_data);
+	KUNIT_EXPECT_TRUE(test, !!(hpd_data->chip->flags & IRQCHIP_MASK_ON_SUSPEND));
+	KUNIT_EXPECT_FALSE(test, irqd_is_wakeup_set(hpd_data));
+	KUNIT_EXPECT_TRUE(test, irqd_is_wakeup_set(wake_data));
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, hpd_pin),
+			(u32)REG_GPIOx_IN_IRQ_ANY);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, wake_pin),
+			(u32)REG_GPIOx_IN_IRQ_LO);
+
+	/*
+	 * Simulate suspend_device_irq() masking the non-wakeup pin before
+	 * apple_gpio_pinctrl_save(), then restoring and unmasking on resume.
+	 */
+	apple_gpio_irq_mask(hpd_data);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, hpd_pin),
+			(u32)REG_GPIOx_IN_IRQ_OFF);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, wake_pin),
+			(u32)REG_GPIOx_IN_IRQ_LO);
+
+	apple_gpio_pinctrl_save(pctl);
+	regs[hpd_pin] = 0;
+	regs[wake_pin] = 0;
+	apple_gpio_pinctrl_put_back(pctl->dev, pctl);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, hpd_pin),
+			(u32)REG_GPIOx_IN_IRQ_OFF);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, wake_pin),
+			(u32)REG_GPIOx_IN_IRQ_LO);
+
+	apple_gpio_irq_unmask(hpd_data);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, hpd_pin),
+			(u32)REG_GPIOx_IN_IRQ_ANY);
+
+	disable_irq_wake(irq_wake);
+	free_irq(irq_wake, NULL);
+	free_irq(irq_hpd, NULL);
+}
 #endif
 
 static struct kunit_case apple_gpio_irq_test_cases[] = {
@@ -1466,6 +1544,7 @@ static struct kunit_case apple_gpio_irq_test_cases[] = {
 	KUNIT_CASE(apple_gpio_write_after_oob_restore_test),
 #ifdef CONFIG_PM_SLEEP
 	KUNIT_CASE(apple_gpio_syscore_hibernation_test),
+	KUNIT_CASE(apple_gpio_irq_mask_on_suspend_test),
 #endif
 	{}
 };
