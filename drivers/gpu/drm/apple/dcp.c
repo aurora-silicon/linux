@@ -4433,6 +4433,12 @@ static void dcp_hotplug_retrain_retry_work(struct work_struct *work)
 		schedule_work(&connector->hotplug_wq);
 }
 
+/* An external display processor that has crashed: it answers nothing until it is started again. */
+bool dcp_ext_crashed(struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->crashed) && dcp->hw.external_processor;
+}
+
 static void dcp_typec_reconnect_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp =

@@ -83,6 +83,7 @@ u32 dcp_peer_split_width_v27(struct apple_dcp *dcp);
 void dcp_peer_limit_update_v27(struct drm_device *drm);
 #define DCP_PEER_RECALL_POLL_MS	1000
 bool dcp_peer_lent_v27(struct apple_dcp *dcp, bool *active);
+bool dcp_ext_crashed(struct apple_dcp *dcp);
 bool dcp_peer_recall_v27(struct apple_dcp *lent);
 bool dcp_peer_claim_v27(struct apple_dcp *dcp);
 void dcp_peer_claim_done_v27(struct apple_dcp *dcp);

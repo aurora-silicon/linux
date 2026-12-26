@@ -2284,8 +2284,10 @@ static void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 		pipeline->lent = dcp_peer_lent_v27(dcp, &pipeline->lent_active);
 		pipeline->tunnel_held = dcp_typec_tunnel_held(dcp);
 		pipeline->presence = dcp_hdmi_presence(dcp);
+		/* A crashed pipeline is left out, so that the display gets another one. */
 		pipeline->services_ready = tunnel ? dcp_tb_services_ready(dcp) :
-						    !iomfb_m4_ext_failed(dcp);
+						    !iomfb_m4_ext_failed(dcp) &&
+						    !dcp_ext_crashed(dcp);
 		pipeline->external = dcp->external;
 		route->core.pipeline = pipeline;
 		route->core.tunnel = route->tunnel;
