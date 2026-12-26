@@ -28,7 +28,7 @@
 			port@0 {
 				reg = <0>;
 				dpaudio0_dcp: endpoint {
-					remote-endpoint = <&dcp_iboot_audio>;
+					remote-endpoint = <&dcp_audio>;
 				};
 			};
 		};
@@ -192,14 +192,14 @@
 	};
 };
 
-&dcp_iboot {
+&dcp {
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
 
 		port@0 {
 			reg = <0>;
-			dcp_iboot_audio: endpoint {
+			dcp_audio: endpoint {
 				remote-endpoint = <&dpaudio0_dcp>;
 			};
 		};
