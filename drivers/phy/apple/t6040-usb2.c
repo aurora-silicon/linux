@@ -3970,7 +3970,8 @@ int apple_t6040_atcphy_sleep_enter(struct phy *usb2_phy)
 			"USB changed for the sleep (USB3 %d, PIPE %d, DP %d/%d, CIO %d, because:%s): refusing it\n",
 			tphy->usb3_up, tphy->pipe_switched, tphy->dp_alt, tphy->dp_up,
 			tphy->cio_up, why);
-		tphy->sleep_ret = -EBUSY;
+		/* Nothing in hardware was touched; keep sleep_ret 0 so unwind resumes xHCI. */
+		tphy->sleep_ret = 0;
 		return -EBUSY;
 	}
 

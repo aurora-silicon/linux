@@ -8,10 +8,14 @@
 #include <kunit/of.h>
 #include <kunit/resource.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/device.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/usb/typec_mux.h>
+#include <linux/workqueue.h>
 
 /* The node at @path, put when the test ends, before the overlay goes. */
 static struct device_node *mux_test_node(struct kunit *test, const char *path)
@@ -180,12 +184,182 @@ static void typec_mux_five_providers_lane_first_test(struct kunit *test)
 	}
 }
 
+struct switch_test_priv {
+	int *calls;
+	enum typec_orientation last;
+};
+
+static int switch_test_set(struct typec_switch_dev *sw_dev,
+			   enum typec_orientation orientation)
+{
+	struct switch_test_priv *priv = typec_switch_get_drvdata(sw_dev);
+
+	(*priv->calls)++;
+	priv->last = orientation;
+	return 0;
+}
+
+static void switch_test_devm_unregister(void *data)
+{
+	typec_switch_unregister(data);
+}
+
+/*
+ * Unbinding a switch provider frees its devres drvdata and clears
+ * parent->driver while a consumer still holds a typec_switch handle.
+ * Subsequent typec_switch_set() calls must return -ENODEV without calling
+ * ->set(), and typec_switch_put() must not dereference parent->driver.
+ */
+static void typec_switch_unbind_after_get_test(struct kunit *test)
+{
+	struct typec_switch_desc desc = {
+		.set = switch_test_set,
+		.name = "typec-switch-test",
+	};
+	struct switch_test_priv *priv;
+	struct typec_switch_dev *sw_dev;
+	struct typec_switch *sw;
+	struct device *dev;
+	int calls = 0;
+
+	KUNIT_ASSERT_EQ(test, 0, of_overlay_apply_kunit(test, typec_mux_test));
+	dev = kunit_device_register(test, "typec-switch-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dev->driver);
+
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->calls = &calls;
+
+	desc.fwnode = of_fwnode_handle(mux_test_node(test, "/typec-mux-test/switch-provider"));
+	desc.drvdata = priv;
+	sw_dev = typec_switch_register(dev, &desc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sw_dev);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, switch_test_devm_unregister,
+						       sw_dev), 0);
+
+	sw = fwnode_typec_switch_get(of_fwnode_handle(
+			mux_test_node(test, "/typec-mux-test/connector-switch")));
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sw);
+
+	KUNIT_EXPECT_EQ(test, typec_switch_set(sw, TYPEC_ORIENTATION_NORMAL), 0);
+	KUNIT_EXPECT_EQ(test, calls, 1);
+	KUNIT_EXPECT_EQ(test, priv->last, TYPEC_ORIENTATION_NORMAL);
+
+	/* Simulate provider unbind: unregisters sw_dev, frees priv, clears dev->driver. */
+	kunit_device_unregister(test, dev);
+
+	KUNIT_EXPECT_EQ(test, typec_switch_set(sw, TYPEC_ORIENTATION_REVERSE), -ENODEV);
+	KUNIT_EXPECT_EQ(test, calls, 1);
+
+	typec_switch_put(sw);
+}
+
+struct switch_drain_ctx {
+	struct typec_switch *sw;
+	struct typec_switch_dev *sw_dev;
+	struct completion entered;
+	struct completion release;
+	struct completion set_done;
+	struct completion unreg_done;
+	struct work_struct set_work;
+	struct work_struct unreg_work;
+	int set_ret;
+};
+
+static int switch_drain_set(struct typec_switch_dev *sw_dev,
+			    enum typec_orientation orientation)
+{
+	struct switch_drain_ctx *ctx = typec_switch_get_drvdata(sw_dev);
+
+	complete(&ctx->entered);
+	wait_for_completion_timeout(&ctx->release, msecs_to_jiffies(5000));
+	return 0;
+}
+
+static void switch_drain_set_work(struct work_struct *work)
+{
+	struct switch_drain_ctx *ctx = container_of(work, struct switch_drain_ctx, set_work);
+
+	ctx->set_ret = typec_switch_set(ctx->sw, TYPEC_ORIENTATION_NORMAL);
+	complete(&ctx->set_done);
+}
+
+static void switch_drain_unreg_work(struct work_struct *work)
+{
+	struct switch_drain_ctx *ctx = container_of(work, struct switch_drain_ctx, unreg_work);
+
+	typec_switch_unregister(ctx->sw_dev);
+	complete(&ctx->unreg_done);
+}
+
+/*
+ * typec_switch_unregister() must wait for an in-flight typec_switch_set()
+ * callback to finish before returning and allowing provider teardown.
+ */
+static void typec_switch_unregister_drains_set_test(struct kunit *test)
+{
+	struct switch_drain_ctx *ctx;
+	struct typec_switch_desc desc = {
+		.set = switch_drain_set,
+		.name = "typec-switch-drain-test",
+	};
+	struct device *dev;
+
+	KUNIT_ASSERT_EQ(test, 0, of_overlay_apply_kunit(test, typec_mux_test));
+	dev = kunit_device_register(test, "typec-switch-drain-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	init_completion(&ctx->entered);
+	init_completion(&ctx->release);
+	init_completion(&ctx->set_done);
+	init_completion(&ctx->unreg_done);
+	INIT_WORK(&ctx->set_work, switch_drain_set_work);
+	INIT_WORK(&ctx->unreg_work, switch_drain_unreg_work);
+
+	desc.fwnode = of_fwnode_handle(mux_test_node(test, "/typec-mux-test/switch-provider"));
+	desc.drvdata = ctx;
+	ctx->sw_dev = typec_switch_register(dev, &desc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->sw_dev);
+
+	ctx->sw = fwnode_typec_switch_get(of_fwnode_handle(
+			mux_test_node(test, "/typec-mux-test/connector-switch")));
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->sw);
+
+	queue_work(system_unbound_wq, &ctx->set_work);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->entered, msecs_to_jiffies(5000)),
+			0UL);
+
+	queue_work(system_unbound_wq, &ctx->unreg_work);
+	KUNIT_EXPECT_EQ(test,
+			wait_for_completion_timeout(&ctx->unreg_done, msecs_to_jiffies(20)),
+			0UL);
+
+	complete(&ctx->release);
+	KUNIT_EXPECT_NE(test,
+			wait_for_completion_timeout(&ctx->set_done, msecs_to_jiffies(5000)),
+			0UL);
+	KUNIT_EXPECT_NE(test,
+			wait_for_completion_timeout(&ctx->unreg_done, msecs_to_jiffies(5000)),
+			0UL);
+	flush_work(&ctx->set_work);
+	flush_work(&ctx->unreg_work);
+
+	KUNIT_EXPECT_EQ(test, ctx->set_ret, 0);
+	KUNIT_EXPECT_EQ(test, typec_switch_set(ctx->sw, TYPEC_ORIENTATION_REVERSE), -ENODEV);
+	typec_switch_put(ctx->sw);
+}
+
 static struct kunit_case typec_mux_test_cases[] = {
 	KUNIT_CASE(typec_mux_in_disabled_node_skipped_test),
 	KUNIT_CASE(typec_mux_in_available_node_waited_for_test),
 	KUNIT_CASE(typec_mux_registered_in_disabled_node_used_test),
 	KUNIT_CASE(typec_mux_beside_disabled_route_test),
 	KUNIT_CASE(typec_mux_five_providers_lane_first_test),
+	KUNIT_CASE(typec_switch_unbind_after_get_test),
+	KUNIT_CASE(typec_switch_unregister_drains_set_test),
 	{}
 };
 
