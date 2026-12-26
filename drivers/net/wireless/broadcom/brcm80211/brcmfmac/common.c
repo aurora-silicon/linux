@@ -19,6 +19,27 @@
 #include "tracepoint.h"
 #include "common.h"
 #include "of.h"
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/static_stub.h>
+
+static int brcmf_common_of_probe(struct device *dev,
+				 enum brcmf_bus_type bus_type,
+				 struct brcmf_mp_device *settings)
+{
+	KUNIT_STATIC_STUB_REDIRECT(brcmf_common_of_probe, dev, bus_type,
+				   settings);
+	return brcmf_of_probe(dev, bus_type, settings);
+}
+#else
+static inline int brcmf_common_of_probe(struct device *dev,
+					enum brcmf_bus_type bus_type,
+					struct brcmf_mp_device *settings)
+{
+	return brcmf_of_probe(dev, bus_type, settings);
+}
+#endif
 #include "firmware.h"
 #include "chip.h"
 
@@ -597,11 +618,14 @@ struct brcmf_mp_device *brcmf_get_module_param(struct device *dev,
 		}
 	}
 	if (!found) {
+		int err;
+
 		/* No platform data for this device, try OF and DMI data */
 		brcmf_dmi_probe(settings, chip, chiprev);
-		if (brcmf_of_probe(dev, bus_type, settings) == -EPROBE_DEFER) {
+		err = brcmf_common_of_probe(dev, bus_type, settings);
+		if (err) {
 			kfree(settings);
-			return ERR_PTR(-EPROBE_DEFER);
+			return ERR_PTR(err);
 		}
 		brcmf_acpi_probe(dev, bus_type, settings);
 	}
@@ -610,6 +634,9 @@ struct brcmf_mp_device *brcmf_get_module_param(struct device *dev,
 
 void brcmf_release_module_param(struct brcmf_mp_device *module_param)
 {
+	if (IS_ERR_OR_NULL(module_param))
+		return;
+
 	kfree(module_param);
 }
 
@@ -971,11 +998,75 @@ static void brcmf_common_pd_probe_remove_guards_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, brcmf_common_test_power_off_calls, 1U);
 }
 
+static int brcmf_common_test_of_probe_ret;
+
+static int brcmf_common_test_of_probe_stub(struct device *dev,
+					   enum brcmf_bus_type bus_type,
+					   struct brcmf_mp_device *settings)
+{
+	return brcmf_common_test_of_probe_ret;
+}
+
+static void
+brcmf_common_module_param_err_ptr_and_of_errors_test(struct kunit *test)
+{
+	struct brcmfmac_platform_data **saved;
+	struct device *dev;
+	struct brcmf_mp_device *settings;
+
+	/* ERR_PTR and NULL inputs must be safe no-ops in brcmf_release_module_param(). */
+	brcmf_release_module_param(NULL);
+	brcmf_release_module_param(ERR_PTR(-EPROBE_DEFER));
+	brcmf_release_module_param(ERR_PTR(-ENOMEM));
+	brcmf_release_module_param(ERR_PTR(-EINVAL));
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	*saved = brcmfmac_pdata;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  brcmf_common_test_restore_pdata,
+						  saved),
+			0);
+	brcmfmac_pdata = NULL;
+
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	kunit_activate_static_stub(test, brcmf_common_of_probe,
+				   brcmf_common_test_of_probe_stub);
+
+	/* Non-zero OF probe errors (not only -EPROBE_DEFER) must propagate as ERR_PTR. */
+	brcmf_common_test_of_probe_ret = -EPROBE_DEFER;
+	settings = brcmf_get_module_param(dev, BRCMF_BUSTYPE_PCIE, 0x4378, 3);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(settings));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(settings), -EPROBE_DEFER);
+	brcmf_release_module_param(settings);
+
+	brcmf_common_test_of_probe_ret = -ENOMEM;
+	settings = brcmf_get_module_param(dev, BRCMF_BUSTYPE_PCIE, 0x4378, 3);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(settings));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(settings), -ENOMEM);
+	brcmf_release_module_param(settings);
+
+	brcmf_common_test_of_probe_ret = -EINVAL;
+	settings = brcmf_get_module_param(dev, BRCMF_BUSTYPE_PCIE, 0x4378, 3);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(settings));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(settings), -EINVAL);
+	brcmf_release_module_param(settings);
+
+	/* Success returns a valid settings object freed cleanly by release. */
+	brcmf_common_test_of_probe_ret = 0;
+	settings = brcmf_get_module_param(dev, BRCMF_BUSTYPE_PCIE, 0x4378, 3);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(settings));
+	brcmf_release_module_param(settings);
+}
+
 static struct kunit_case brcmf_common_test_cases[] = {
 	KUNIT_CASE(brcmf_common_download_blob_validation_test),
 	KUNIT_CASE(brcmf_common_preinit_malformed_ver_fails_test),
 	KUNIT_CASE(brcmf_common_preinit_default_mac_null_ndev_test),
 	KUNIT_CASE(brcmf_common_pd_probe_remove_guards_test),
+	KUNIT_CASE(brcmf_common_module_param_err_ptr_and_of_errors_test),
 	{}
 };
 
