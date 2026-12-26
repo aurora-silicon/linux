@@ -1948,14 +1948,16 @@ mod tests {
             let one = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(id)), 1);
             checks!(dr(&older, &one).is_ok());
         }
-        /* The M5 command set takes exact counts only on two render pairs. */
+        /* Single-pair HAL300/HAL400 queues also accept exact render counts. */
         let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
         let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
-        for spec in [ok!(chip::lookup_by_id(0x8142)), m5_pro, a18] {
+        for spec in [
+            ok!(chip::lookup_by_id(0x8142)), m5_pro, a18, ok!(chip::lookup_by_id(0x8152)),
+        ] {
             eqs!(spec.render_pairs() => 1);
             let one = ring::RenderLimits::for_queue(spec, 1);
-            checks!(spec.m5.is_some(), dr(&prior, &one).is_ok());
-            eqs!(dr(&older, &one).err() => Some(EINVAL));
+            checks!(spec.m5.is_some(), one.render_prior, dr(&prior, &one).is_ok(),
+                dr(&older, &one).is_ok());
         }
         for bad in [
             Pkt { ta_prior_render: 1 << 32, ..good }, Pkt { ta_prior_compute: 1 << 32, ..good },
@@ -6927,12 +6929,11 @@ mod tests {
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
             rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
         checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
-            !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
-        /* Every other command set takes exact counts, M5's and later only on two pairs. */
+            ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
+        /* Every chip and render-pair topology accepts exact render counts. */
         for spec in &chip::CHIPS {
-            let m5 = matches!(spec.cmd_abi, chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400);
             let lim = ring::RenderLimits::for_queue(spec, spec.render_pairs());
-            eqs!(lim.render_prior => !m5 || spec.render_pairs() > 1);
+            checks!(lim.render_prior);
         }
     }
     #[test]
@@ -10195,6 +10196,255 @@ mod tests {
             queue::same_pair_log_through(&log, 11, 20, 0) => nw,
             queue::same_pair_log_through(&log, 11, 1, 0) => nw,
         );
+    }
+    /// Single-pair HAL300/HAL400 exact render priors: `ta_prior_render > 1` is accepted and lets
+    /// tiling overlap the previous render's fragment stage while preserving the `#6094` class-1
+    /// barrier `(fs_parent_class = 1, fs_aux_control = 0)` for fragment dependencies and
+    /// attachment overlaps; `clear_pair(0)` drops pre-park kicks on `Park::Render`.
+    #[test]
+    fn test_m5_single_pair_exact_render_prior() {
+        use queue::{
+            cross_pair_prior, find_live_render_overlap, m5_same_pair_order, same_pair_log_through,
+            Footprint, LiveRender, M5SamePairOrder, RenderLog, RenderMark, Through, RENDER_LOG,
+        };
+        #[inline(never)]
+        fn check_decode() {
+            use uapi::drm_aurora_pkt_render as Pkt;
+            let split_ta = Pkt {
+                width_px: 64, height_px: 64, layers: 1, samples: 4, sample_size_bytes: 8,
+                utile_width_px: 32, utile_height_px: 16, vdm_ctrl_stream_base: 0x10_1000_0000,
+                isp_scissor_base: 0x10_1000_1000, ta_prior_render: 2, frag_prior_render: 1,
+                ..Default::default()
+            };
+            let overflow = Pkt { ta_prior_render: 1 << 32, ..split_ta };
+            let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
+            let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+            let m5_max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
+            for (spec, pairs) in [
+                (ok!(chip::lookup_by_id(0x8142)), 1), (m5_pro, 1), (a18, 1),
+                (ok!(chip::lookup_by_id(0x8152)), 1), (m5_max, 2),
+            ] {
+                let lim = ring::RenderLimits::for_queue(spec, pairs);
+                let disabled = ring::RenderLimits { render_prior: false, ..lim };
+                checks!(lim.render_prior, pkt_decode_render(&split_ta, &lim).is_ok());
+                eqs!(
+                    pkt_decode_render(&split_ta, &disabled).err() => Some(EINVAL),
+                    pkt_decode_render(&overflow, &lim).err() => Some(EINVAL),
+                );
+            }
+        }
+        #[inline(never)]
+        fn check_overlap() {
+            let mut cmd = ring::DecodedCmd::zeroed();
+            cmd.rseq = 4;
+            (cmd.attachments.ranges[0], cmd.attachments.count) = ((0x20_0000, 0x20_1000), 1);
+            let fp = ok!(Footprint::of(&cmd));
+            let mut live = KVVec::new();
+            ok!(live.resize(queue::render_depth(true, 1), None, GFP_KERNEL));
+            live[3] = Some(LiveRender {
+                stamp: 3, seq: 3, ord: 3, fs_kick: (7, 103), footprint: fp,
+            });
+            for (ta, frag, want_target) in [(3, 3, 1u64), (3, 0, 1), (2, 3, 2), (0, 3, 1)] {
+                (cmd.render.ta_prior_render, cmd.render.frag_prior_render) = (ta, frag);
+                let target = ok!(cross_pair_prior(&cmd, true));
+                eqs!(target => want_target);
+                checks!(
+                    find_live_render_overlap(&live, 1, [0, u64::MAX], &fp, Some(0), target)
+                        .is_some(),
+                    find_live_render_overlap(&live, 1, [3, u64::MAX], &fp, Some(0), target)
+                        .is_none(),
+                );
+            }
+        }
+        #[inline(never)]
+        fn check_single_pair_cases() {
+            let ord = |ta_wait_ts, fs_parent_class, fs_aux_control| M5SamePairOrder {
+                ta_wait_ts, skip_same_pair_hazard_ta: true, fs_parent_class, fs_aux_control,
+            };
+            let mut log = ok!(RenderLog::new());
+            for seq in 1..=3 {
+                log.note(RenderMark { seq, kick: 100 + seq, stamp: seq, pair: 0, initbm: false });
+            }
+            /* Collapsed ta_prior_render=1 serializes TA behind prev_ts=103; exact ta=2..3 waits
+             * on the older live kick (< 103) or elides TA wait once retired, while keeping
+             * (fs_parent_class = 1, fs_aux_control = 0) for frag_prior_render=1. */
+            let tt_legacy = same_pair_log_through(&log, 4, 1, 0);
+            let tt_r2 = same_pair_log_through(&log, 4, 2, 0);
+            let tt_r1 = same_pair_log_through(&log, 4, 3, 0);
+            let ft_prev = same_pair_log_through(&log, 4, 1, 0);
+            let ft_r2 = same_pair_log_through(&log, 4, 2, 0);
+            let ft_r1 = same_pair_log_through(&log, 4, 3, 0);
+            eqs!(
+                m5_same_pair_order(3, 103, true, 1, 1, false, tt_legacy, ft_prev, 0) =>
+                    ord(Some(103), 1, 0),
+                m5_same_pair_order(3, 103, true, 2, 1, false, tt_r2, ft_prev, 0) =>
+                    ord(Some(102), 1, 0),
+                m5_same_pair_order(3, 103, true, 3, 1, false, tt_r1, ft_prev, 0) =>
+                    ord(Some(101), 1, 0),
+                m5_same_pair_order(3, 103, true, 3, 1, false, tt_r1, ft_prev, 1) =>
+                    ord(None, 1, 0),
+                /* Split ta > frag (ta=3 -> r1, frag=2 -> r2) and ta < frag (ta=2 -> r2,
+                 * frag=3 -> r1), plus ta > 1 with frag = 0: TA waits only on its own live prior,
+                 * while class-1 FS barrier tracks live frag dep or attachment hazard. */
+                m5_same_pair_order(3, 103, true, 3, 2, false, tt_r1, ft_r2, 1) =>
+                    ord(None, 1, 0),
+                m5_same_pair_order(3, 103, true, 2, 3, false, tt_r2, ft_r1, 1) =>
+                    ord(Some(102), 3, 3),
+                m5_same_pair_order(3, 103, true, 2, 3, true, tt_r2, ft_r1, 1) =>
+                    ord(Some(102), 1, 0),
+                m5_same_pair_order(3, 103, true, 3, 0, false, tt_r1, Through::Nothing, 0) =>
+                    ord(Some(101), 3, 3),
+                m5_same_pair_order(3, 103, true, 3, 0, true, tt_r1, Through::Nothing, 0) =>
+                    ord(Some(101), 1, 0),
+                /* Exact both-stage count (ta=3, frag=3 -> render 1, kick 101): keeps (1, 0) while
+                 * prev is in flight and r1 is live, or on hazard; elides once retired. */
+                m5_same_pair_order(3, 103, true, 3, 3, false, tt_r1, ft_r1, 0) =>
+                    ord(Some(101), 1, 0),
+                m5_same_pair_order(3, 103, false, 3, 3, true, tt_r1, ft_r1, 0) =>
+                    ord(Some(101), 1, 0),
+                m5_same_pair_order(3, 103, false, 3, 3, false, tt_r1, ft_r1, 0) =>
+                    ord(Some(101), 3, 3),
+                m5_same_pair_order(3, 103, true, 3, 3, false, tt_r1, ft_r1, 1) =>
+                    ord(None, 3, 3),
+                m5_same_pair_order(3, 103, true, 3, 3, true, tt_r1, ft_r1, 1) =>
+                    ord(None, 1, 0),
+            );
+            /* Counts at/past queue start (including u32::MAX) fail closed to Through::Newest. */
+            for big in [4u64, 5, u64::from(u32::MAX)] {
+                let thru = same_pair_log_through(&log, 4, big, 0);
+                eqs!(
+                    thru => Through::Newest,
+                    m5_same_pair_order(3, 103, true, big, 0, false, thru, Through::Nothing, 3) =>
+                        ord(Some(103), 1, 0),
+                    m5_same_pair_order(3, 103, true, 0, big, false, Through::Nothing, thru, 3) =>
+                        ord(None, 1, 0),
+                );
+            }
+            /* Parking pair 0 clears its log entries so a replacement graph's QID never sees stale
+             * pre-park kicks (Nothing while newest <= RENDER_LOG; conservative Newest above). */
+            log.clear_pair(0);
+            log.note(RenderMark { seq: 4, kick: 10, stamp: 1, pair: 0, initbm: false });
+            eqs!(same_pair_log_through(&log, 5, 2, 0) => Through::Nothing);
+            let high = RENDER_LOG as u64 + 2;
+            log.note(RenderMark { seq: high, kick: 500, stamp: high, pair: 0, initbm: false });
+            log.clear_pair(0);
+            log.note(RenderMark { seq: high + 1, kick: 10, stamp: 1, pair: 0, initbm: false });
+            let post_park = same_pair_log_through(&log, high + 2, 2, 0);
+            eqs!(
+                post_park => Through::Newest,
+                m5_same_pair_order(1, 10, true, 2, 1, false, post_park, Through::Newest, 0) =>
+                    ord(Some(10), 1, 0),
+            );
+        }
+        #[inline(never)]
+        fn check_single_pair_model() {
+            let mut log = ok!(RenderLog::new());
+            let mut park_seq = 0u64;
+            let mut kick_base = 1000u64;
+            let mut ordinal = 0u64;
+            let mut prev_ts = 0u64;
+            let park_at = RENDER_LOG as u64 + 12;
+            /* Model 160 single-pair renders crossing RENDER_LOG eviction and a Park::Render QID
+             * reset; verify TA safety, exact TA overlap, #6094 class-1 preservation, and
+             * fail-closed bounds at every step. */
+            for rseq in 1u64..=160 {
+                if rseq == 20 || rseq == park_at {
+                    log.clear_pair(0);
+                    park_seq = rseq - 1;
+                    kick_base = if rseq == 20 { 500 } else { 10 };
+                    ordinal = 0;
+                    prev_ts = 0;
+                }
+                if ordinal > 0 {
+                    let newest = rseq - 1;
+                    let floor = newest.saturating_sub(RENDER_LOG as u64);
+                    let retired_cases = [
+                        0u64,
+                        ordinal.saturating_sub(4),
+                        ordinal.saturating_sub(2),
+                        ordinal,
+                    ];
+                    let prior_pairs = [
+                        (0u64, 0u64), (0, 1), (1, 0), (1, 1), (2, 1), (3, 1), (4, 0), (0, 3),
+                        (3, 2), (2, 3), (3, 3), (5, 5), (RENDER_LOG as u64, 1),
+                        (RENDER_LOG as u64 + 1, 1), (rseq, 0), (0, rseq),
+                    ];
+                    for &retired in &retired_cases {
+                        for &(ta, frag) in &prior_pairs {
+                            let tt = same_pair_log_through(&log, rseq, ta, 0);
+                            let ft = same_pair_log_through(&log, rseq, frag, 0);
+                            for busy in [false, true] {
+                                for haz in [false, true] {
+                                    let res = m5_same_pair_order(
+                                        ordinal, prev_ts, busy, ta, frag, haz, tt, ft, retired,
+                                    );
+                                    /* Never emit #4917 mixed (1, 3) or (3, 0). */
+                                    checks!(
+                                        (res.fs_parent_class == 1 && res.fs_aux_control == 0)
+                                            || (res.fs_parent_class == 3
+                                                && res.fs_aux_control == 3),
+                                    );
+                                    /* TA wait never exceeds prev_ts (never leaks pre-park kick). */
+                                    if let Some(w) = res.ta_wait_ts {
+                                        checks!(w <= prev_ts);
+                                    }
+                                    /* Exact TA target invariants on current graph. */
+                                    if ta == 1 {
+                                        eqs!(res.ta_wait_ts => Some(prev_ts));
+                                    } else if ta > 1 && ta < rseq {
+                                        let target = rseq - ta;
+                                        if target > floor && target > park_seq {
+                                            let t_ord = target - park_seq;
+                                            let t_kick = kick_base + t_ord;
+                                            if t_ord <= retired {
+                                                eqs!(res.ta_wait_ts => None);
+                                            } else {
+                                                eqs!(res.ta_wait_ts => Some(t_kick));
+                                                checks!(t_kick < prev_ts);
+                                            }
+                                        } else if newest > RENDER_LOG as u64 {
+                                            eqs!(res.ta_wait_ts => Some(prev_ts));
+                                        } else {
+                                            eqs!(res.ta_wait_ts => None);
+                                        }
+                                    } else if ta >= rseq {
+                                        eqs!(res.ta_wait_ts => Some(prev_ts));
+                                    } else {
+                                        eqs!(res.ta_wait_ts => None);
+                                    }
+                                    /* #6094 class-1 barrier safety on fragment deps & hazards. */
+                                    let must_class1 = haz
+                                        || res.ta_wait_ts == Some(prev_ts)
+                                        || frag == 1
+                                        || (frag >= rseq)
+                                        || (frag > 1 && {
+                                            let target = rseq - frag;
+                                            if target > floor && target > park_seq {
+                                                let t_ord = target - park_seq;
+                                                t_ord > retired && busy
+                                            } else {
+                                                newest > RENDER_LOG as u64
+                                            }
+                                        });
+                                    eqs!(
+                                        (res.fs_parent_class, res.fs_aux_control) =>
+                                            if must_class1 { (1, 0) } else { (3, 3) },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                ordinal += 1;
+                let kick = kick_base + ordinal;
+                log.note(RenderMark { seq: rseq, kick, stamp: ordinal, pair: 0, initbm: false });
+                prev_ts = kick;
+            }
+        }
+        check_decode();
+        check_overlap();
+        check_single_pair_cases();
+        check_single_pair_model();
     }
     #[test]
     fn test_m5_27_2_g17d_policy_words() {
