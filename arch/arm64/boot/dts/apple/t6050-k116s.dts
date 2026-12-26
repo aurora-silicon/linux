@@ -16,6 +16,7 @@
 /* The N1's firmware and this board's ADT board-id, for t6050-k114-k116.dtsi */
 #define T6050_K_N1_FIRMWARE	"apple/centauri/k116s-ftab.bin"
 #define T6050_K_BOARD_ID	0x16
+#include <dt-bindings/pinctrl/apple.h>
 #include "t6050-k114-k116.dtsi"
 
 / {
@@ -36,11 +37,20 @@
 &pinctrl_ap {
 	/*
 	 * Pin 112 takes an SError when read, so only the pins a node names are
-	 * exposed: 80/81 (PCIe ports 0 and 1's PERST#), 106/107 (amp fault, amp
-	 * shutdown), 134/139 (jack codec interrupt, reset), 136/137 (speaker ID)
-	 * and 138 (Touch ID data ready).
+	 * exposed: 76/77 (PCIe ports 0 and 1's CLKREQ#, ADT pci-bridge0 and
+	 * pci-bridge1 function-clkreq), 80/81 (their PERST#), 106/107 (amp
+	 * fault, amp shutdown), 134/139 (jack codec interrupt, reset), 136/137
+	 * (speaker ID) and 138 (Touch ID data ready).
 	 */
-	gpio-reserved-ranges = <0 80>, <82 24>, <108 26>, <135 1>, <140 81>;
+	gpio-reserved-ranges = <0 76>, <78 2>, <82 24>, <108 26>, <135 1>, <140 81>;
+
+	wifi_clkreq_pins: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(76, 1)>;
+	};
+
+	sd_clkreq_pins: sd-clkreq-pins {
+		pinmux = <APPLE_PINMUX(77, 1)>;
+	};
 };
 
 /*
@@ -49,6 +59,20 @@
  */
 &port01 {
 	pwren-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;
+	supports-clkreq;
+};
+
+/*
+ * CLKREQ# of both ports, as on K114s, J714s and J716c, so that pcie-apple and
+ * centauri-t6050 can use ASPM L1/L1SS and clock gating.
+ */
+&pcie0 {
+	pinctrl-0 = <&wifi_clkreq_pins &sd_clkreq_pins>;
+	pinctrl-names = "default";
+};
+
+&port00 {
+	supports-clkreq;
 };
 
 /*
