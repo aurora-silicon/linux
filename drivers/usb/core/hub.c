@@ -2287,6 +2287,7 @@ int usb_hub_port_power_off(struct usb_device *hdev, int port1)
 	port_dev->held_off = !disabled;
 	if (port_dev->is_superspeed && !disabled) {
 		guard(mutex)(&usb_port_peer_mutex);
+		port_dev->ss_handover_seen = true;
 		port_dev->ss_handover_generation++;
 	}
 	/* Nothing hub_wq still has queued for the port applies to it off. */
@@ -5831,9 +5832,15 @@ static void hub_port_connect(struct usb_hub *hub, int port1, u16 portstatus,
 	static int unreliable_port = -1;
 	bool retry_locked;
 
-	/* Consume our own reconnect once; physical changes start a new attachment. */
-	scoped_guard(mutex, &usb_port_peer_mutex)
-		usb_port_ss_reconnect_event(port_dev, portstatus, portchange);
+	/* Consume our own reconnect once; track unexpected SS drops for flap detection. */
+	scoped_guard(mutex, &usb_port_peer_mutex) {
+		unsigned long now = jiffies;
+
+		if (!port_dev->is_superspeed)
+			usb_port_ss_reconnect_event_at(port_dev, portstatus, portchange, now);
+		else if (udev)
+			usb_port_ss_disconnect_event(port_dev, now);
+	}
 
 	/* Disconnect any existing devices under this port */
 	if (udev) {
@@ -6313,6 +6320,7 @@ static void hub_port_reconnect_ss(struct usb_hub *hub, int port1)
 {
 	struct usb_port *port = hub->ports[port1 - 1];
 	struct usb_device *hs, *ss;
+	unsigned long start;
 	u32 handover = 0;
 	bool reconnect;
 	int ret;
@@ -6332,16 +6340,18 @@ static void hub_port_reconnect_ss(struct usb_hub *hub, int port1)
 		goto out;
 
 	dev_info(&port->dev, "reconnecting USB2 hub after late SuperSpeed connection\n");
+	start = jiffies;
 	ret = usb_hub_port_power_off(hub->hdev, port1);
-	if (ret)
+	if (ret) {
+		if (ret < 0) {
+			guard(mutex)(&usb_port_peer_mutex);
+			usb_port_ss_reconnect_advance_backoff(port, jiffies);
+		}
 		goto report;
-	/* Power loss can reconnect the SS half too; it must not start a loop. */
-	scoped_guard(mutex, &usb_port_peer_mutex) {
-		port->ss_reconnected = true;
-		/* An older in-flight cycle cannot consume a newer lane handover. */
-		port->ss_reconnect_generation = handover;
-		port->ss_reconnect_pending = true;
 	}
+	/* Power loss can reconnect the SS half too; it must not start a loop. */
+	scoped_guard(mutex, &usb_port_peer_mutex)
+		usb_port_ss_reconnect_record(port, handover, start, jiffies);
 
 	/* A transient control-transfer error must not strand the powered-off hub. */
 	for (int retry = 0; retry < 5; retry++) {
