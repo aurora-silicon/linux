@@ -45,26 +45,24 @@ int sep_random_bytes(void *buf, size_t len)
 /* GF(2^128) multiply, GCM bit convention (big-endian block, R = 0xe1‖0^120). */
 static void sep_gf_mult(const u8 *X, const u8 *Y, u8 *out)
 {
-	u8 Z[16] = {0};
+	u8 Z[16] = { 0 };
 	u8 V[16];
 	int i, j;
 
 	memcpy(V, Y, 16);
 	for (i = 0; i < 128; i++) {
-		if ((X[i >> 3] >> (7 - (i & 7))) & 1)
-			for (j = 0; j < 16; j++)
-				Z[j] ^= V[j];
-		{
-			int lsb = V[15] & 1;
+		u8 xmask = (u8)-((X[i >> 3] >> (7 - (i & 7))) & 1);
+		u8 rmask = (u8)-(V[15] & 1);
 
-			for (j = 15; j > 0; j--)
-				V[j] = (V[j] >> 1) | ((V[j - 1] & 1) << 7);
-			V[0] >>= 1;
-			if (lsb)
-				V[0] ^= 0xe1;
-		}
+		for (j = 0; j < 16; j++)
+			Z[j] ^= V[j] & xmask;
+		for (j = 15; j > 0; j--)
+			V[j] = (V[j] >> 1) | ((V[j - 1] & 1) << 7);
+		V[0] = (V[0] >> 1) ^ (0xe1 & rmask);
 	}
 	memcpy(out, Z, 16);
+	memzero_explicit(Z, sizeof(Z));
+	memzero_explicit(V, sizeof(V));
 }
 
 /* GHASH: fold `len` bytes of `data` (zero-padded to 16) into accumulator Y. */
@@ -72,6 +70,9 @@ static void sep_ghash(const u8 H[16], u8 Y[16], const u8 *data, size_t len)
 {
 	u8 blk[16], t[16];
 	size_t i, n, j;
+
+	if (!len)
+		return;
 
 	for (i = 0; i < len; i += 16) {
 		n = (len - i >= 16) ? 16 : (len - i);
@@ -82,6 +83,8 @@ static void sep_ghash(const u8 H[16], u8 Y[16], const u8 *data, size_t len)
 		sep_gf_mult(Y, H, t);
 		memcpy(Y, t, 16);
 	}
+	memzero_explicit(blk, sizeof(blk));
+	memzero_explicit(t, sizeof(t));
 }
 
 /* Increment the low 32 bits (big-endian) of a counter block, in place. */
