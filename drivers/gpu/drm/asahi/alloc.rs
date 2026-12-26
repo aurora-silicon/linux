@@ -767,6 +767,12 @@ fn guard_node_size(new_top: u64, range_end: u64, min_align: usize) -> u64 {
     remaining.min(min_align.max(mmu::UAT_PGSZ) as u64)
 }
 
+/// Returns whether `obj.map_at()` may reserve a trailing UAT guard page after
+/// a heap block ending at `new_top` without spilling past `range_end`.
+fn block_map_guard(cpu_maps: bool, new_top: u64, range_end: u64, min_align: usize) -> bool {
+    cpu_maps && guard_node_size(new_top, range_end, min_align) >= mmu::UAT_PGSZ as u64
+}
+
 impl Drop for HeapAllocation {
     fn drop(&mut self) {
         let node = self.0.take().unwrap();
@@ -1006,8 +1012,15 @@ impl HeapAllocator {
         };
 
         let gpu_ptr = self.top;
+        let new_top = gpu_ptr + size_aligned as u64;
+        let guard_size = if self.cpu_maps {
+            guard_node_size(new_top, self.range.end, self.min_align)
+        } else {
+            0
+        };
+        let map_guard = block_map_guard(self.cpu_maps, new_top, self.range.end, self.min_align);
         let mapping = obj
-            .map_at(&self.vm, gpu_ptr, self.prot, self.cpu_maps)
+            .map_at(&self.vm, gpu_ptr, self.prot, map_guard)
             .inspect_err(|err| {
                 dev_err!(
                     self.dev.as_ref(),
@@ -1036,9 +1049,9 @@ impl HeapAllocator {
         self.mm
             .with_inner(|inner| inner.backing_objects.reserve(1, GFP_KERNEL))?;
 
-        let mut new_top = self.top + size_aligned as u64;
+        let mut new_top = new_top;
         if self.cpu_maps {
-            let guard = guard_node_size(new_top, self.range.end, self.min_align);
+            let guard = guard_size;
             if guard > 0 {
                 mod_dev_dbg!(
                     self.dev,
@@ -1745,5 +1758,26 @@ mod tests {
         // array_byte_size rejects count * size_of::<T>() overflow.
         assert_eq!(array_byte_size::<u64>((usize::MAX / 8) + 1), Err(EOVERFLOW));
         assert_eq!(array_byte_size::<u64>(16), Ok(128));
+    }
+
+    #[test]
+    fn test_block_map_guard_respects_range_end_and_cpu_maps() {
+        let pg = mmu::UAT_PGSZ as u64;
+        let end = 0x10_0000_0000u64;
+
+        // Enough room for a full UAT guard page with cpu_maps enabled.
+        assert!(block_map_guard(true, end - pg, end, 0x40));
+        assert!(block_map_guard(true, end - 4 * pg, end, 0x40));
+
+        // Final block reaching range_end or leaving less than UAT_PGSZ must not
+        // request an out-of-range UAT guard page.
+        assert!(!block_map_guard(true, end, end, 0x40));
+        assert!(!block_map_guard(true, end - (pg - 0x40), end, 0x40));
+        assert!(!block_map_guard(true, end - 1, end, 0x40));
+
+        // Non-CPU-mapped heaps never request a UAT guard page.
+        assert!(!block_map_guard(false, end - 4 * pg, end, 0x40));
+        assert!(!block_map_guard(false, end - pg, end, 0x40));
+        assert!(!block_map_guard(false, end, end, 0x40));
     }
 }
