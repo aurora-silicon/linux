@@ -948,6 +948,122 @@ static void ane_dart_release_scratch_tlb_and_fail_closed_test(struct kunit *test
 	ane_dart_release_scratch(ane, ane->scratch, ANE_DART_SCRATCH_MAX + 5);
 	KUNIT_EXPECT_EQ(test, td->unmap_calls, (unsigned int)ANE_DART_SCRATCH_MAX);
 
+	/*
+	 * 5. Host-backed short unmap retains the IOVA fail-closed even after
+	 * scratch_pages resets to 0; unrelated host BOs remain unaffected.
+	 */
+	{
+		struct drm_mm_node host_bo = {
+			.start = 20 * PAGE_SIZE,
+			.size = 2 * PAGE_SIZE,
+			.color = ANE_MM_BO_UNMAPPED,
+		};
+		struct drm_mm_node other_bo = {
+			.start = 24 * PAGE_SIZE,
+			.size = PAGE_SIZE,
+			.color = ANE_MM_BO_UNMAPPED,
+		};
+		struct drm_mm_node *slot_host = NULL;
+
+		KUNIT_ASSERT_EQ(test, drm_mm_reserve_node(&ane->mm, &host_bo), 0);
+		KUNIT_ASSERT_EQ(test, drm_mm_reserve_node(&ane->mm, &other_bo), 0);
+
+		page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		KUNIT_ASSERT_NOT_NULL(test, page);
+		get_page(page);
+
+		td->fail_unmap = true;
+		ane->scratch[0].iova = 20 * PAGE_SIZE;
+		ane->scratch[0].node = NULL;
+		ane->scratch[0].host = &host_bo;
+		ane->scratch[0].page = page;
+		ane->scratch_pages = 1;
+		ane_dart_release_scratch(ane, ane->scratch, 1);
+		ane->scratch_pages = 0;
+		td->fail_unmap = false;
+
+		KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page)), 2);
+		KUNIT_EXPECT_TRUE(test, ane_dart_scratch_in(ane, &host_bo));
+		KUNIT_EXPECT_FALSE(test, ane_dart_scratch_in(ane, &other_bo));
+		KUNIT_EXPECT_EQ(test,
+				ane_dart_scratch_slot(ane, 20 * PAGE_SIZE,
+						      PAGE_SIZE, &slot_host),
+				-EBUSY);
+		KUNIT_EXPECT_EQ(test,
+				ane_dart_scratch_slot(ane, 24 * PAGE_SIZE,
+						      PAGE_SIZE, &slot_host),
+				0);
+		KUNIT_EXPECT_PTR_EQ(test, slot_host, &other_bo);
+		put_page(page);
+		__free_page(page);
+
+		/*
+		 * 6. Host-backed TLB invalidate failure also retains the IOVA
+		 * fail-closed across scratch_pages == 0.
+		 */
+		page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		KUNIT_ASSERT_NOT_NULL(test, page);
+		get_page(page);
+
+		regs[ANE_TEST_DART_STREAM_CMD / 4] = 0;
+		ane->dart_count = 2;
+		ane->darts[1].regs = (__force void __iomem *)regs;
+		ane->darts[1].sid = 32;
+		ane->scratch[0].iova = 24 * PAGE_SIZE;
+		ane->scratch[0].node = NULL;
+		ane->scratch[0].host = &other_bo;
+		ane->scratch[0].page = page;
+		ane->scratch_pages = 1;
+		ane_dart_release_scratch(ane, ane->scratch, 1);
+		ane->scratch_pages = 0;
+		ane->dart_count = 1;
+
+		KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page)), 2);
+		KUNIT_EXPECT_TRUE(test, ane_dart_scratch_in(ane, &other_bo));
+		KUNIT_EXPECT_EQ(test,
+				ane_dart_scratch_slot(ane, 24 * PAGE_SIZE,
+						      PAGE_SIZE, &slot_host),
+				-EBUSY);
+		put_page(page);
+		__free_page(page);
+
+		/*
+		 * 7. Exceeding ANE_DART_SCRATCH_MAX retained host IOVAs sets
+		 * retained_scratch_overflow and fails closed for all ranges.
+		 */
+		{
+			struct drm_mm_node third_bo = {
+				.start = 30 * PAGE_SIZE,
+				.size = PAGE_SIZE,
+				.color = ANE_MM_BO_UNMAPPED,
+			};
+
+			KUNIT_ASSERT_EQ(test, drm_mm_reserve_node(&ane->mm, &third_bo), 0);
+			KUNIT_EXPECT_FALSE(test, ane_dart_scratch_in(ane, &third_bo));
+
+			td->fail_unmap = true;
+			for (int i = 0; i < ANE_DART_SCRATCH_MAX; i++) {
+				ane->scratch[i].iova = (40 + i) * PAGE_SIZE;
+				ane->scratch[i].node = NULL;
+				ane->scratch[i].host = &host_bo;
+				ane->scratch[i].page = NULL;
+			}
+			ane_dart_release_scratch(ane, ane->scratch, ANE_DART_SCRATCH_MAX);
+			td->fail_unmap = false;
+
+			KUNIT_EXPECT_TRUE(test, ane->retained_scratch_overflow);
+			KUNIT_EXPECT_TRUE(test, ane_dart_scratch_in(ane, &third_bo));
+			KUNIT_EXPECT_EQ(test,
+					ane_dart_scratch_slot(ane, 30 * PAGE_SIZE,
+							      PAGE_SIZE, &slot_host),
+					-EBUSY);
+			drm_mm_remove_node(&third_bo);
+		}
+
+		drm_mm_remove_node(&other_bo);
+		drm_mm_remove_node(&host_bo);
+	}
+
 	drm_mm_takedown(&ane->mm);
 }
 
