@@ -1378,7 +1378,7 @@ static void port_power_test_late_ss_storm_replay(struct kunit *test)
 
 	/* Storm 2 replay: 38 consecutive 5-second cycles on one physical plug. */
 	for (int cycle = 0; cycle < 38; cycle++) {
-		if (usb_port_may_queue_ss_reconnect_at(port, ss, t) &&
+		if (usb_port_may_queue_ss_reconnect(port, ss) &&
 		    usb_port_needs_ss_reconnect_at(port, hs, ss, t)) {
 			reconnects++;
 			usb_port_ss_reconnect_record(port, peer->ss_handover_generation, t, t);
@@ -1401,13 +1401,13 @@ static void port_power_test_late_ss_storm_replay(struct kunit *test)
 		t += 5 * HZ;
 	}
 	KUNIT_EXPECT_EQ(test, reconnects, 1U);
-	KUNIT_EXPECT_FALSE(test, usb_port_may_queue_ss_reconnect_at(port, ss, t));
+	KUNIT_EXPECT_FALSE(test, usb_port_may_queue_ss_reconnect(port, ss));
 	KUNIT_EXPECT_FALSE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t));
 
 	/* After 60 s quiet + a real physical unplug/replug, one reconnect works again. */
 	t += USB_SS_RECONNECT_STABLE_TIME;
 	peer->ss_handover_generation++;
-	KUNIT_EXPECT_TRUE(test, usb_port_may_queue_ss_reconnect_at(port, ss, t));
+	KUNIT_EXPECT_TRUE(test, usb_port_may_queue_ss_reconnect(port, ss));
 	KUNIT_EXPECT_TRUE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t));
 	usb_port_ss_reconnect_record(port, peer->ss_handover_generation, t, t);
 	usb_port_ss_reconnect_event_at(port, USB_PORT_STAT_CONNECTION,
@@ -1419,7 +1419,7 @@ static void port_power_test_late_ss_storm_replay(struct kunit *test)
 	usb_port_ss_reconnect_event_at(port, 0, USB_PORT_STAT_C_CONNECTION, t);
 	usb_port_ss_reconnect_event_at(port, USB_PORT_STAT_CONNECTION,
 				       USB_PORT_STAT_C_CONNECTION, t + 2 * HZ);
-	KUNIT_EXPECT_FALSE(test, usb_port_may_queue_ss_reconnect_at(port, ss, t + 3 * HZ));
+	KUNIT_EXPECT_FALSE(test, usb_port_may_queue_ss_reconnect(port, ss));
 	KUNIT_EXPECT_FALSE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t + 3 * HZ));
 }
 
@@ -1468,16 +1468,24 @@ static void port_power_test_late_ss_flapping(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, usb_port_ss_is_flapping(peer, t + 3 * HZ));
 	KUNIT_EXPECT_TRUE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t + 3 * HZ));
 
-	/* A second unexpected SS drop inside 30 s declares flapping and blocks reconnect. */
+	/* A second unexpected SS drop inside 30 s declares flapping and defers reconnect. */
 	usb_port_ss_disconnect_event(peer, t + 4 * HZ);
 	KUNIT_EXPECT_TRUE(test, usb_port_ss_is_flapping(peer, t + 5 * HZ));
 	peer->ss_handover_generation++;
-	KUNIT_EXPECT_FALSE(test, usb_port_may_queue_ss_reconnect_at(port, ss, t + 5 * HZ));
+	KUNIT_EXPECT_TRUE(test, usb_port_may_queue_ss_reconnect(port, ss));
 	KUNIT_EXPECT_FALSE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t + 5 * HZ));
+	KUNIT_EXPECT_EQ(test, usb_port_ss_reconnect_delay_at(port, t + 5 * HZ),
+			USB_SS_FLAP_WINDOW - HZ);
 
 	/* Still blocked 29 s after the last drop; clears at 30 s. */
 	KUNIT_EXPECT_TRUE(test, usb_port_ss_is_flapping(peer, t + 4 * HZ + USB_SS_FLAP_WINDOW - 1));
+	KUNIT_EXPECT_EQ(test, usb_port_ss_reconnect_delay_at(port,
+							     t + 4 * HZ + USB_SS_FLAP_WINDOW - 1),
+			1UL);
 	KUNIT_EXPECT_FALSE(test, usb_port_ss_is_flapping(peer, t + 4 * HZ + USB_SS_FLAP_WINDOW));
+	KUNIT_EXPECT_EQ(test, usb_port_ss_reconnect_delay_at(port,
+							     t + 4 * HZ + USB_SS_FLAP_WINDOW),
+			0UL);
 	KUNIT_EXPECT_TRUE(test, usb_port_needs_ss_reconnect_at(port, hs, ss,
 							       t + 4 * HZ + USB_SS_FLAP_WINDOW));
 
@@ -1555,10 +1563,13 @@ static void port_power_test_late_ss_backoff(struct kunit *test)
 		usb_port_ss_reconnect_record(port, peer->ss_handover_generation, t, t);
 		KUNIT_EXPECT_EQ(test, port->ss_reconnect_backoff, expected[i]);
 
-		/* A new handover before backoff expires stays suppressed. */
+		/* A new handover before backoff expires is queued and deferred. */
 		peer->ss_handover_generation++;
-		KUNIT_EXPECT_FALSE(test, usb_port_may_queue_ss_reconnect_at(port, ss,
-									    t + expected[i] - 1));
+		KUNIT_EXPECT_TRUE(test, usb_port_may_queue_ss_reconnect(port, ss));
+		KUNIT_EXPECT_FALSE(test, usb_port_needs_ss_reconnect_at(port, hs, ss,
+									t + expected[i] - 1));
+		KUNIT_EXPECT_EQ(test, usb_port_ss_reconnect_delay_at(port, t + expected[i] - 1),
+				1UL);
 		/* At >= 60 s, keep a single SS drop in window so backoff reaches the cap. */
 		if (expected[i] >= USB_SS_RECONNECT_STABLE_TIME) {
 			peer->ss_last_disconnect = t + expected[i] - 10 * HZ;
@@ -1568,14 +1579,190 @@ static void port_power_test_late_ss_backoff(struct kunit *test)
 		t += expected[i];
 	}
 
+	/* When both backoff and flap quiet time apply, delay picks the longer wait. */
+	peer->ss_last_disconnect = t - 2 * HZ;
+	peer->ss_disconnect_seen = true;
+	peer->ss_flap_count = USB_SS_FLAP_THRESHOLD;
+	port->ss_last_reconnect = t - 2 * HZ;
+	port->ss_reconnect_backoff = USB_SS_RECONNECT_MIN_BACKOFF;
+	KUNIT_EXPECT_EQ(test, usb_port_ss_reconnect_delay_at(port, t),
+			USB_SS_FLAP_WINDOW - 2 * HZ);
+
 	/* Once quiet for >= 60 s (no recent reconnect or SS drop), backoff resets to 10 s. */
 	t += USB_SS_RECONNECT_STABLE_TIME;
+	KUNIT_EXPECT_EQ(test, usb_port_ss_reconnect_delay_at(port, t), 0UL);
 	KUNIT_EXPECT_TRUE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t));
 	usb_port_ss_reconnect_record(port, peer->ss_handover_generation, t, t);
 	KUNIT_EXPECT_EQ(test, port->ss_reconnect_backoff, USB_SS_RECONNECT_MIN_BACKOFF);
 }
 
+struct deferred_retry_ctx {
+	struct port_power_test *t;
+	struct usb_hub *hs_hub;
+	struct usb_port *port;
+	struct usb_port *peer;
+	__le16 old_chars;
+};
+
+static void port_power_test_deferred_retry_cleanup(void *data)
+{
+	struct deferred_retry_ctx *ctx = data;
+	struct usb_device *hs, *ss;
+
+	cancel_delayed_work_sync(&ctx->hs_hub->ss_reconnect_work);
+	flush_work(&ctx->hs_hub->events);
+
+	hs = ctx->port->reconnect_hs;
+	ss = ctx->port->reconnect_ss;
+	ctx->port->reconnect_hs = NULL;
+	ctx->port->reconnect_ss = NULL;
+	ctx->port->child = NULL;
+	ctx->peer->child = NULL;
+	ctx->port->connector_node = NULL;
+	ctx->peer->connector_node = NULL;
+	ctx->t->hs_root->level = 0;
+	ctx->hs_hub->descriptor->wHubCharacteristics = ctx->old_chars;
+
+	usb_put_dev(hs);
+	usb_put_dev(ss);
+}
+
+static bool port_power_test_wait_reconnect_consumed(struct usb_hub *hs_hub,
+						    struct usb_port *port)
+{
+	for (unsigned int ms = 0; ms < 2000; ms += 20) {
+		if (!READ_ONCE(port->reconnect_ss)) {
+			flush_work(&hs_hub->events);
+			return true;
+		}
+		msleep(20);
+	}
+	return false;
+}
+
+/*
+ * A late-SS reconnect blocked by backoff or the 30 s flap quiet time must be
+ * retried automatically once the wait expires instead of being dropped.
+ */
+static void port_power_test_late_ss_deferred_retry(struct kunit *test)
+{
+	struct port_power_test *t = test->priv;
+	struct usb_hub *hs_hub = usb_get_intfdata(t->hs_root->actconfig->interface[0]);
+	struct usb_port *port = to_usb_port(t->hs_port);
+	struct usb_port *peer = to_usb_port(t->ss_port);
+	struct usb_hub *ss_hub = kunit_kzalloc(test, sizeof(*ss_hub), GFP_KERNEL);
+	struct usb_device *hs = kunit_kzalloc(test, sizeof(*hs), GFP_KERNEL);
+	struct usb_device *ss = kunit_kzalloc(test, sizeof(*ss), GFP_KERNEL);
+	struct device_node *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	struct deferred_retry_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	unsigned long deadline, saved_last;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, hs_hub);
+	KUNIT_ASSERT_NOT_NULL(test, ss_hub);
+	KUNIT_ASSERT_NOT_NULL(test, hs);
+	KUNIT_ASSERT_NOT_NULL(test, ss);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	device_initialize(&hs->dev);
+	device_initialize(&ss->dev);
+	hs->state = USB_STATE_CONFIGURED;
+	hs->speed = USB_SPEED_HIGH;
+	hs->descriptor.bDeviceClass = USB_CLASS_HUB;
+	ss->parent = t->ss_root;
+	ss->portnum = 1;
+	ss->state = USB_STATE_CONFIGURED;
+	ss->speed = USB_SPEED_SUPER_PLUS;
+	ss->descriptor.bDeviceClass = USB_CLASS_HUB;
+	ss->descriptor.bDeviceProtocol = USB_HUB_PR_SS;
+	ss_hub->hdev = ss;
+
+	ctx->t = t;
+	ctx->hs_hub = hs_hub;
+	ctx->port = port;
+	ctx->peer = peer;
+	ctx->old_chars = hs_hub->descriptor->wHubCharacteristics;
+	ret = kunit_add_action_or_reset(test, port_power_test_deferred_retry_cleanup, ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	/*
+	 * Simulate an asymmetric USB2 hub (level 1 vs SS root level 0) whose
+	 * power-off returns -EOPNOTSUPP before touching port->child, so the
+	 * real hub_wq and ss_reconnect_work paths execute without usb_disconnect.
+	 */
+	hs_hub->descriptor->wHubCharacteristics = cpu_to_le16(HUB_CHAR_NO_LPSM | HUB_CHAR_NO_OCPM);
+	t->hs_root->level = 1;
+	port->connector_node = connector;
+	peer->connector_node = connector;
+	port->child = hs;
+	peer->child = ss;
+	peer->ss_handover_seen = true;
+	peer->ss_handover_generation = 2;
+	port->ss_reconnected = true;
+	port->ss_reconnect_generation = 1;
+
+	/* 1. Blocked by 10 s backoff: early hub_event keeps it; expiry retries once. */
+	port->ss_reconnect_attempted = true;
+	port->ss_reconnect_backoff = USB_SS_RECONNECT_MIN_BACKOFF;
+	saved_last = jiffies - USB_SS_RECONNECT_MIN_BACKOFF + msecs_to_jiffies(200);
+	port->ss_last_reconnect = saved_last;
+	deadline = saved_last + USB_SS_RECONNECT_MIN_BACKOFF;
+
+	hub_reconnect_ss_peer(ss_hub);
+	KUNIT_ASSERT_PTR_EQ(test, READ_ONCE(port->reconnect_ss), ss);
+	usb_kick_hub_wq(t->hs_root);
+	flush_work(&hs_hub->events);
+	if (time_before(jiffies, deadline)) {
+		KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(port->reconnect_ss), ss);
+		KUNIT_EXPECT_EQ(test, port->ss_last_reconnect, saved_last);
+	}
+	KUNIT_ASSERT_TRUE(test, port_power_test_wait_reconnect_consumed(hs_hub, port));
+	KUNIT_EXPECT_NULL(test, port->reconnect_hs);
+	KUNIT_EXPECT_NULL(test, port->reconnect_ss);
+	KUNIT_EXPECT_NE(test, port->ss_last_reconnect, saved_last);
+	KUNIT_EXPECT_EQ(test, port->ss_reconnect_backoff, 2 * USB_SS_RECONNECT_MIN_BACKOFF);
+	KUNIT_EXPECT_EQ(test, kref_read(&hs->dev.kobj.kref), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&ss->dev.kobj.kref), 1U);
+
+	/* 2. Blocked by 30 s flap quiet window: retries once quiet time ends. */
+	port->ss_reconnect_attempted = false;
+	port->ss_reconnect_backoff = 0;
+	peer->ss_disconnect_seen = true;
+	peer->ss_flap_count = USB_SS_FLAP_THRESHOLD;
+	peer->ss_last_disconnect = jiffies - USB_SS_FLAP_WINDOW + msecs_to_jiffies(100);
+
+	hub_reconnect_ss_peer(ss_hub);
+	KUNIT_ASSERT_PTR_EQ(test, READ_ONCE(port->reconnect_ss), ss);
+	KUNIT_ASSERT_TRUE(test, port_power_test_wait_reconnect_consumed(hs_hub, port));
+	KUNIT_EXPECT_NULL(test, port->reconnect_hs);
+	KUNIT_EXPECT_NULL(test, port->reconnect_ss);
+	KUNIT_EXPECT_TRUE(test, port->ss_reconnect_attempted);
+	KUNIT_EXPECT_EQ(test, kref_read(&hs->dev.kobj.kref), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&ss->dev.kobj.kref), 1U);
+
+	/* 3. Unplug while waiting: request is dropped cleanly with no reconnect attempt. */
+	peer->ss_disconnect_seen = false;
+	peer->ss_flap_count = 0;
+	port->ss_reconnect_attempted = true;
+	port->ss_reconnect_backoff = USB_SS_RECONNECT_MIN_BACKOFF;
+	saved_last = jiffies - USB_SS_RECONNECT_MIN_BACKOFF + msecs_to_jiffies(200);
+	port->ss_last_reconnect = saved_last;
+
+	hub_reconnect_ss_peer(ss_hub);
+	KUNIT_ASSERT_PTR_EQ(test, READ_ONCE(port->reconnect_ss), ss);
+	port->child = NULL;
+	hs->state = USB_STATE_NOTATTACHED;
+	KUNIT_ASSERT_TRUE(test, port_power_test_wait_reconnect_consumed(hs_hub, port));
+	KUNIT_EXPECT_NULL(test, port->reconnect_hs);
+	KUNIT_EXPECT_NULL(test, port->reconnect_ss);
+	KUNIT_EXPECT_EQ(test, port->ss_last_reconnect, saved_last);
+	KUNIT_EXPECT_EQ(test, kref_read(&hs->dev.kobj.kref), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&ss->dev.kobj.kref), 1U);
+}
+
 static struct kunit_case port_power_test_cases[] = {
+	KUNIT_CASE(port_power_test_late_ss_deferred_retry),
 	KUNIT_CASE(port_power_test_late_ss_storm_replay),
 	KUNIT_CASE(port_power_test_late_ss_flapping),
 	KUNIT_CASE(port_power_test_late_ss_backoff),
@@ -1619,4 +1806,5 @@ static struct kunit_suite port_power_test_suite = {
 kunit_test_suite(port_power_test_suite);
 
 MODULE_DESCRIPTION("KUnit tests for USB hub port power switching");
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
 MODULE_LICENSE("GPL");
