@@ -5937,6 +5937,7 @@ impl Backend {
                     continue;
                 }
                 if !sibling_tried
+                    && firmware.queues.admission.queues() <= 4
                     && self.fans_out(packet, || {
                         firmware
                             .queues

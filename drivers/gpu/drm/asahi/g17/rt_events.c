@@ -381,7 +381,7 @@ struct asahi_g17_rt_sub *asahi_g17_rt_sub_create(const char *name,
 		cpumask_var_t max_cpus;
 
 		rt_sub_wq = alloc_workqueue("aurora_g17_sub",
-					    WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
+					    WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 6);
 		if (rt_sub_wq && zalloc_cpumask_var(&max_cpus, GFP_KERNEL)) {
 			if (asahi_max_capacity_cpus(max_cpus) &&
 			    cpumask_intersects(max_cpus, cpu_online_mask))
