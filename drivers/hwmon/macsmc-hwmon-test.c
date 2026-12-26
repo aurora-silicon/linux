@@ -1166,6 +1166,37 @@ static void macsmc_fan_test_two_fans(struct kunit *test)
 	fan_test_released(test, t);
 }
 
+/* The key inventory must not print a powered-down sensor as a temperature. */
+static void macsmc_fan_test_keys_placeholder(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	const struct apple_smc_key_info info = {
+		.type_code = __SMC_KEY('f', 'l', 't', ' '),
+		.size = sizeof(u32),
+		.flags = APPLE_SMC_READABLE,
+	};
+	char buf[64] = {};
+	struct seq_file m = { .buf = buf, .size = sizeof(buf), .private = &t->hwmon };
+
+	t->temps[0].has_no_data_below = true;
+	t->temps[0].no_data_below = 10000;
+	t->temp[0] = 0xc0365605; /* truncates to -2849 mC */
+	macsmc_hwmon_seq_value(&m, &t->smc, SMC_KEY(TCMb), &info);
+	KUNIT_EXPECT_STREQ(test, buf, " unavailable");
+
+	memset(buf, 0, sizeof(buf));
+	m.count = 0;
+	t->temp[0] = 0x41200000; /* 10.0f */
+	macsmc_hwmon_seq_value(&m, &t->smc, SMC_KEY(TCMb), &info);
+	KUNIT_EXPECT_STREQ(test, buf, " 10000");
+
+	memset(buf, 0, sizeof(buf));
+	m.count = 0;
+	t->temp[1] = 0xc0365605;
+	macsmc_hwmon_seq_value(&m, &t->smc, SMC_KEY(TVD0), &info);
+	KUNIT_EXPECT_STREQ(test, buf, " -2849");
+}
+
 static void fan_test_run_retry(struct macsmc_fan_test *t);
 static void fan_test_post(struct kunit *test, smc_key key);
 static void fan_test_guard(struct macsmc_fan_test *t);
@@ -3572,6 +3603,7 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_relock_warm_auto),
 	KUNIT_CASE(macsmc_fan_test_manual_only_request),
 	KUNIT_CASE(macsmc_fan_test_no_limit_refuses),
+	KUNIT_CASE(macsmc_fan_test_keys_placeholder),
 	KUNIT_CASE(macsmc_fan_test_guard_cool),
 	KUNIT_CASE(macsmc_fan_test_guard_hot_refuses),
 	KUNIT_CASE(macsmc_fan_test_guard_boundary),

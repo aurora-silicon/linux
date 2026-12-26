@@ -3252,6 +3252,16 @@ static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, sm
 		if (info->size != sizeof(u32))
 			return;
 		ret = macsmc_hwmon_read_f32_scaled(smc, key, &value, 1000);
+		if (!ret) {
+			struct macsmc_hwmon_sensor *sensor;
+
+			/* Keep discovery keys visible, but respect known temperature floors. */
+			sensor = macsmc_hwmon_find_temp(m->private, key);
+			if (sensor && sensor->has_no_data_below && value < sensor->no_data_below) {
+				seq_puts(m, " unavailable");
+				return;
+			}
+		}
 		break;
 	case __SMC_KEY('s', 'i', '8', ' '): {
 		s8 v = 0;
