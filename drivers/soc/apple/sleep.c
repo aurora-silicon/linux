@@ -1386,6 +1386,20 @@ static bool apple_sleep_coproc_ready_node(const struct device_node *np)
 }
 
 /*
+ * Macs whose SoC sleeps deep on other boards, but which nobody has seen through a deep sleep
+ * themselves: treated as an untested SoC, so s2idle is what they use. The M4 iMacs' Ethernet
+ * may not come back, as the PCIe lane setup is lost. The M1 iMacs should sleep as the J274 does.
+ */
+static const char *const sleep_untested_boards[] = {
+	"apple,j456", "apple,j457", "apple,j623", "apple,j624", NULL
+};
+
+static bool sleep_is_untested(bool soc, bool board, bool node_tested)
+{
+	return (soc || board) && !node_tested;
+}
+
+/*
  * Deep sleep offered at all, on an untested SoC (apple_sleep_soc.untested, on a node without
  * apple,sleep-tested); and on such a node, the commit allowed. The second is for one sleep at
  * a time: aurora-sleep-test sets it and clears it after.
@@ -11196,8 +11210,9 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	 * steps it ran under the opt-ins. A node without it (an older boot loader's DT among
 	 * them) keeps the opt-ins.
 	 */
-	s->untested = s->soc->untested &&
-		      !of_property_read_bool(dev->of_node, "apple,sleep-tested");
+	s->untested = sleep_is_untested(s->soc->untested,
+					of_machine_compatible_match(sleep_untested_boards),
+					of_property_read_bool(dev->of_node, "apple,sleep-tested"));
 	s->smc_late_notice = sleep_smc_late_notice_described();
 	if (s->soc->spmi_gen4) {
 		s->spmi_status = SPMI4_STATUS;
@@ -11338,7 +11353,7 @@ static int apple_sleep_probe(struct platform_device *pdev)
 					readl(s->cluster + s->soc->cluster_cpu[1]) : 0);
 	}
 	if (s->untested)
-		dev_warn(dev, "sleep data derived for this SoC, untested: deep sleep is %s, and %s\n",
+		dev_warn(dev, "untested on this machine: deep sleep is %s, and %s\n",
 			 READ_ONCE(sleep_deep) ? "offered (apple_sleep.deep=1)" : "off (apple_sleep.deep=1 offers it)",
 			 READ_ONCE(sleep_untested_commit) ? "the commit is allowed" :
 			 "a sleep stops before the commit (dry run)");

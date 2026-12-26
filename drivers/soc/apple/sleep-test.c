@@ -361,6 +361,20 @@ static void apple_sleep_test_t6001_inventory(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, copy, &t6000_sleep_soc, sizeof(*copy));
 }
 
+/* A board nobody has tried stays off on a SoC that sleeps, until its node says otherwise. */
+static void apple_sleep_test_untested_board(struct kunit *test)
+{
+	KUNIT_EXPECT_FALSE(test, sleep_is_untested(false, false, false));
+	KUNIT_EXPECT_TRUE(test, sleep_is_untested(false, true, false));
+	KUNIT_EXPECT_TRUE(test, sleep_is_untested(true, false, false));
+	KUNIT_EXPECT_FALSE(test, sleep_is_untested(false, true, true));
+	KUNIT_EXPECT_FALSE(test, sleep_is_untested(true, false, true));
+	/* The machine the tests run on isn't one of them, and the list ends. */
+	KUNIT_EXPECT_FALSE(test, of_machine_compatible_match(sleep_untested_boards));
+	KUNIT_EXPECT_PTR_EQ(test, sleep_untested_boards[ARRAY_SIZE(sleep_untested_boards) - 1],
+			    NULL);
+}
+
 /* An inventory must never authorize unqualified hardware entry callbacks. */
 static void apple_sleep_test_unavailable(struct kunit *test)
 {
@@ -4341,6 +4355,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
 	KUNIT_CASE(apple_sleep_test_driver_veto),
+	KUNIT_CASE(apple_sleep_test_untested_board),
 	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
 	KUNIT_CASE(apple_sleep_test_t8142_alarm),
 	KUNIT_CASE(apple_sleep_test_t6040_gp_port_active),
