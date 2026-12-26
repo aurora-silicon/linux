@@ -1134,6 +1134,18 @@
 	};
 
 	/*
+	 * The CPU power-gate enables, one word per core: E core 0 at +0x0 and P0
+	 * core 0 (the boot core) at +0x40, the two wake gates the sleep code sets
+	 * again after a deep sleep. A clear word keeps its core powered in WFI,
+	 * and iBoot leaves the boot core's clear on T6041.
+	 */
+	cluster_pwrgate: power-gate@50282c000 {
+		compatible = "apple,t6041-cluster-pwrgate", "apple,cluster-pwrgate";
+		reg = <0x5 0x0282c000 0x0 0x4>,
+		      <0x5 0x0282c040 0x0 0x4>;
+	};
+
+	/*
 	 * The PMGR range the DCP driver hands to its firmware; apple,bw-scratch
 	 * points into it.
 	 */
