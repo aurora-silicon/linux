@@ -399,6 +399,7 @@ int main(int argc, char **argv)
  assert(!completed&&reset_requested&&dev.frames[0].state==AVD_FRAME_SUBMITTED);
  assert(dev.frames[0].deadline==jiffies);
  /* Drain both valid tagged words and reject a stale full tag. */
+ q.failed=false;
  dev.frames[1].tag=0x11;dev.frames[1].state=AVD_FRAME_SUBMITTED;
  writel(0,desc+D_STATUS);
  writel(2,desc+64+D_STATE);writel(0x11,desc+64+D_CTAG);
