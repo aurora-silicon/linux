@@ -2816,22 +2816,27 @@ impl FwObj {
 }
 
 pub(crate) const WAIT_UTIL_MIN_BASE: u32 = 512;
-pub(crate) const WAIT_UTIL_MIN_CAP: u32 = 896;
 
+/// Minimum `uclamp_min` floor that steers latency-sensitive GPU waiters and workers onto
+/// top-capacity CPUs on asymmetric systems (`0 < max_non_top < top`), without inflating the
+/// P-cluster DVFS floor above what placement requires.
+///
+/// Both `util_fits_cpu()` and `rt_task_fits_capacity()` compare `uclamp_min` directly against
+/// CPU capacity with no margin, so `max_non_top + 1` makes every non-top CPU a misfit while
+/// preserving maximum thermal headroom below `top` and avoiding spurious OPP/CLPC bumps.
 pub(crate) const fn top_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
-    if top == 0 || max_non_top == 0 || max_non_top >= top { return WAIT_UTIL_MIN_BASE; }
-    if max_non_top < WAIT_UTIL_MIN_BASE {
-        return if WAIT_UTIL_MIN_BASE < top { WAIT_UTIL_MIN_BASE } else { max_non_top + 1 };
+    if top == 0 || max_non_top == 0 || max_non_top >= top {
+        return WAIT_UTIL_MIN_BASE;
     }
-    let mid = max_non_top + (top - max_non_top) / 2;
-    let capped = if mid > WAIT_UTIL_MIN_CAP { WAIT_UTIL_MIN_CAP } else { mid };
-    if capped > max_non_top { capped } else { max_non_top + 1 }
+    max_non_top + 1
 }
 
 pub(crate) const fn backlog_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
     if top == 0 || max_non_top == 0 || max_non_top >= top {
         0
-    } else { top_cpu_util_min(max_non_top, top) }
+    } else {
+        top_cpu_util_min(max_non_top, top)
+    }
 }
 
 pub(crate) const fn fw_obj_wc_pte(gpu_accessible: bool) -> u64 {

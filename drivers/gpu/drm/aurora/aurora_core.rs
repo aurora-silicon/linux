@@ -5047,20 +5047,48 @@ mod tests {
     }
 
     #[test] fn test_top_cpu_util_min() {
-        use fw::{backlog_cpu_util_min as bg, top_cpu_util_min as top_u, WAIT_UTIL_MIN_BASE as B,
-            WAIT_UTIL_MIN_CAP as CAP};
+        use fw::{backlog_cpu_util_min as bg, top_cpu_util_min as top_u, WAIT_UTIL_MIN_BASE as B};
+        for (nt, t) in [(0, 1024), (0, 0), (1024, 1024), (512, 512), (1024, 512)] {
+            eqs!(top_u(nt, t) => B, bg(nt, t) => 0);
+        }
         for (nt, t, exp) in [
-            (0, 1024, B), (0, 0, B), (1024, 1024, B), (456, 1024, 512), (510, 1024, 512),
-            (794, 1024, CAP), (512, 1024, 768), (600, 1024, 812), (920, 1024, 921),
-            (1023, 1024, 1024), (300, 500, 301),
-        ] { eqs!(top_u(nt, t) => exp); }
+            (1, 1024, 2),
+            (383, 1024, 384),
+            (443, 1024, 444),
+            (456, 1024, 457),
+            (459, 1024, 460),
+            (488, 1024, 489),
+            (510, 1024, 511),
+            (511, 1024, 512),
+            (512, 1024, 513),
+            (522, 1024, 523),
+            (544, 1024, 545),
+            (550, 1024, 551),
+            (576, 1024, 577),
+            (600, 1024, 601),
+            (794, 1024, 795),
+            (920, 1024, 921),
+            (1023, 1024, 1024),
+            (300, 500, 301),
+        ] {
+            eqs!(top_u(nt, t) => exp, bg(nt, t) => exp);
+            checks!(exp > nt, exp <= t);
+        }
+        // T6041/T6040 (383/1024): strictly above E-core capacity and below the 50% CLPC cliff.
+        checks!(top_u(383, 1024) < B, bg(383, 1024) < B);
+        // M5 Max (794/1024): strictly above M-core capacity and strictly below P-core max.
         let m5 = top_u(794, 1024);
-        checks!(m5 > 794 && m5 < 1024);
-        eqs!(bg(0, 1024) => 0, bg(1024, 1024) => 0, bg(456, 1024) => 512, bg(794, 1024) => CAP);
+        checks!(m5 > 794, m5 < 1024);
         let (nt, t) = shim::cpu_capacity_bounds();
         let live = top_u(nt, t);
-        checks!(t <= 1024, nt <= t, (B..=1024).contains(&live));
-        if nt > 0 && nt < t { checks!(live > nt); }
+        let live_bg = bg(nt, t);
+        checks!(t <= 1024, nt <= t);
+        if nt > 0 && nt < t {
+            eqs!(live => nt + 1, live_bg => nt + 1);
+            checks!(live > nt, live <= t);
+        } else {
+            eqs!(live => B, live_bg => 0);
+        }
     }
 
     #[test] fn test_backlog_signal_during_arm_retry() {
