@@ -524,6 +524,15 @@ impl Session {
     pub(crate) fn is_open(&self) -> bool {
         self.open
     }
+
+    /// Fails an open session without changing `open` or `encrypting`, used
+    /// when a command could not be sent due to a transient gate (`EAGAIN`)
+    /// so only teardown can run once the enclave answers again.
+    pub(crate) fn mark_failed(&mut self) {
+        self.failed = true;
+        self.lc_retry = false;
+        self.stream_retry = false;
+    }
 }
 
 /// The endpoint: probed channel bitmask, a session per slot, and whether it is
@@ -765,9 +774,15 @@ fn run<T: Transport>(
         Ok(o) => o,
         Err(e) => {
             // Not sent (sleep gate, shutdown): if the session is already open,
-            // only teardown is safe afterwards.
+            // only teardown is safe afterwards. On transient EAGAIN the command
+            // never reached the enclave, so preserve `open` and `encrypting`
+            // for retry once the gate reopens.
             if state.sessions[i].is_open() {
-                state.sessions[i].record(command, arg, Outcome::Malformed);
+                if e == EAGAIN {
+                    state.sessions[i].mark_failed();
+                } else {
+                    state.sessions[i].record(command, arg, Outcome::Malformed);
+                }
             }
             return Err(if e == EINVAL || e == EAGAIN || e == ENODEV {
                 e
@@ -797,17 +812,22 @@ pub(crate) fn step<T: Transport>(
     out: &mut [u8],
 ) -> Result {
     if !step.sizes_ok(inp.len(), out.len()) {
+        crate::image::wipe(out);
         return Err(EINVAL);
     }
-    enumerate(t, state)?;
+    if let Err(e) = enumerate(t, state) {
+        crate::image::wipe(out);
+        return Err(e);
+    }
     if !state.has_channel(slot) {
+        crate::image::wipe(out);
         return Err(EINVAL);
     }
     let i = usize::from(slot);
     let was_open = state.sessions[i].is_open();
     let r = step_inner(t, state, slot, step, inp, out);
     if r.is_err() {
-        out.fill(0);
+        crate::image::wipe(out);
         // Only tear down a session that this Open call started; never clobber
         // an already-open session when a duplicate Open fails with -EPROTO.
         if step == Step::Open && !was_open && state.sessions[i].is_open() {
@@ -849,10 +869,11 @@ fn step_inner<T: Transport>(
                 &mut rest[..STORED_KM_LEN],
             )?;
             if o == Outcome::NotStored {
-                rest[..STORED_KM_LEN].fill(0);
+                crate::image::wipe(&mut rest[..STORED_KM_LEN]);
                 flag[0] = 0;
                 run(t, state, slot, GetEkpubKm, 0, &[], rest)?;
             } else {
+                crate::image::wipe(&mut rest[STORED_KM_LEN..]);
                 flag[0] = 1;
             }
         }
@@ -902,7 +923,9 @@ fn step_inner<T: Transport>(
 }
 
 /// Ends the session on `slot` from any state: encryption off, then close.
-/// The local session is reset whatever the enclave answers.
+/// The local session is reset on completion or permanent failure, but kept
+/// open and failed if a command could not be sent due to transient `EAGAIN`
+/// so teardown can complete once the sleep gate reopens.
 pub(crate) fn close<T: Transport>(t: &T, state: &mut State, slot: u8) {
     if !state.has_channel(slot) {
         return;
@@ -912,14 +935,35 @@ pub(crate) fn close<T: Transport>(t: &T, state: &mut State, slot: u8) {
         return;
     }
     if !state.quarantined {
-        if state.sessions[i].encrypting() {
-            let _ = run(t, state, slot, Command::SetEncryption, 0, &[], &mut []);
+        if state.sessions[i].encrypting()
+            && run(t, state, slot, Command::SetEncryption, 0, &[], &mut []) == Err(EAGAIN)
+        {
+            return;
         }
-        if !state.quarantined {
-            let _ = run(t, state, slot, Command::Close, 0, &[], &mut []);
+        if !state.quarantined && run(t, state, slot, Command::Close, 0, &[], &mut []) == Err(EAGAIN)
+        {
+            return;
         }
     }
     state.sessions[i] = Session::new();
+}
+
+/// Updates local session state when `hdcp_close()` cannot issue commands
+/// because the endpoint is not ready. Transient `EAGAIN` preserves the open
+/// session as failed so teardown runs after resume; permanent errors clear it.
+fn close_not_ready(state: &mut State, slot: u8, err: Error) {
+    if !state.has_channel(slot) {
+        return;
+    }
+    let i = usize::from(slot);
+    if !state.sessions[i].is_open() {
+        return;
+    }
+    if err == EAGAIN {
+        state.sessions[i].mark_failed();
+    } else {
+        state.sessions[i] = Session::new();
+    }
 }
 
 /// The mailbox side.
@@ -952,11 +996,14 @@ impl Transport for Mailbox<'_> {
         let reply = match sep.hdcp_wait() {
             Ok(Some(r)) => r,
             Ok(None) => {
-                sep.hdcp_scrub_buffers(input.len(), 0);
+                // Command timed out in flight: do not touch the DMA buffers
+                // while the enclave may still be reading inbound or writing
+                // outbound. The caller quarantines the endpoint.
                 return Ok(Outcome::NoReply);
             }
             Err(e) => {
-                sep.hdcp_scrub_buffers(input.len(), out.len());
+                // Aborted while waiting (shutdown): the enclave may still hold
+                // DMA references to the in-flight buffers.
                 return Err(e);
             }
         };
@@ -967,8 +1014,9 @@ impl Transport for Mailbox<'_> {
                     Outcome::Malformed
                 } else {
                     match sep.ool_read(&sep.ool_hdcp, 0, n) {
-                        Ok(bytes) => {
+                        Ok(mut bytes) => {
                             out.copy_from_slice(&bytes);
+                            crate::image::wipe(&mut bytes);
                             Outcome::Done(n)
                         }
                         Err(_) => Outcome::Malformed,
@@ -1068,7 +1116,7 @@ impl SepData {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
         }
-        if self.phase.load(Relaxed) != PHASE_READY {
+        if self.phase.load(Acquire) != PHASE_READY {
             return Err(EAGAIN);
         }
         if !self.hdcp_offered() {
@@ -1096,9 +1144,10 @@ impl SepData {
         // no concurrent host accessor touches these slices.
         unsafe {
             if in_n > 0 {
-                buffers.inbound.as_mut()[..in_n].fill(0);
+                crate::image::wipe(&mut buffers.inbound.as_mut()[..in_n]);
             }
             if out_n > 0 {
+                crate::image::wipe(&mut buffers.outbound.as_mut()[..out_n]);
                 buffers.outbound.as_mut()[..out_n].fill(OOL_POISON_OUTBOUND);
             }
         }
@@ -1143,6 +1192,9 @@ impl SepData {
 
     fn hdcp_ready(&self) -> Result {
         self.hdcp_ready_state()?;
+        if self.hdcp_quarantined.load(Acquire) {
+            return Err(EIO);
+        }
         self.register_ool(&self.ool_hdcp).map_err(|e| {
             dev_warn_ratelimited!(
                 self.dev,
@@ -1158,10 +1210,22 @@ impl SepData {
     }
 
     fn hdcp_step(&self, channel: u32, raw: u32, inp: &[u8], out: &mut [u8]) -> Result {
-        let slot = u8::try_from(channel).map_err(|_| EINVAL)?;
-        let step_id = Step::from_raw(raw).ok_or(EINVAL)?;
+        let slot = match u8::try_from(channel) {
+            Ok(slot) => slot,
+            Err(_) => {
+                crate::image::wipe(out);
+                return Err(EINVAL);
+            }
+        };
+        let step_id = match Step::from_raw(raw) {
+            Some(step_id) => step_id,
+            None => {
+                crate::image::wipe(out);
+                return Err(EINVAL);
+            }
+        };
         if let Err(e) = self.hdcp_ready() {
-            out.fill(0);
+            crate::image::wipe(out);
             return Err(e);
         }
         let mut state = self.hdcp_state.lock();
@@ -1173,6 +1237,10 @@ impl SepData {
             return;
         };
         let mut state = self.hdcp_state.lock();
+        if let Err(e) = self.hdcp_ready_state() {
+            close_not_ready(&mut state, slot, e);
+            return;
+        }
         close(&Mailbox(self), &mut state, slot);
     }
 
@@ -2027,5 +2095,159 @@ mod tests {
         assert_eq!(hdcp_diag_state(true, false), diag::Hdcp::Ready);
         assert_eq!(hdcp_diag_state(false, true), diag::Hdcp::Quarantined);
         assert_eq!(hdcp_diag_state(true, true), diag::Hdcp::Quarantined);
+    }
+
+    #[test]
+    fn ake_cert_stored_km_zeroes_trailing_bytes() -> Result {
+        use Command::*;
+        let mut replies = KVec::new();
+        for c in [Open, Prepare, Start, GetRtx, PutCert, PutRrx, QueryStoredKm] {
+            replies.push(ok_for(c), GFP_KERNEL)?;
+        }
+        let t = Fake::new(&replies);
+        let mut st = state_with_channels(9);
+        step(&t, &mut st, SLOT, Step::Open, &[], &mut [0; RTX_LEN])?;
+        let mut cert_out = [0xa5u8; AKE_CERT_OUT];
+        step(
+            &t,
+            &mut st,
+            SLOT,
+            Step::AkeCert,
+            &[1; AKE_CERT_IN],
+            &mut cert_out,
+        )?;
+        assert_eq!(cert_out[0], 1);
+        assert!(cert_out[1..1 + STORED_KM_LEN].iter().all(|&b| b == 0x5c));
+        assert!(cert_out[1 + STORED_KM_LEN..].iter().all(|&b| b == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn step_zeroes_output_on_early_validation_errors() {
+        let t = Fake::new(&[]);
+        let mut st = state_with_channels(9);
+
+        let mut bad_size = [0xa5u8; 7];
+        assert_eq!(
+            step(&t, &mut st, SLOT, Step::Open, &[], &mut bad_size),
+            Err(EINVAL)
+        );
+        assert!(bad_size.iter().all(|&b| b == 0));
+
+        let mut bad_slot = [0xa5u8; RTX_LEN];
+        assert_eq!(
+            step(&t, &mut st, 9, Step::Open, &[], &mut bad_slot),
+            Err(EINVAL)
+        );
+        assert!(bad_slot.iter().all(|&b| b == 0));
+
+        let mut unenum = State::new();
+        let mut enum_fail = [0xa5u8; RTX_LEN];
+        assert_eq!(
+            step(&t, &mut unenum, SLOT, Step::Open, &[], &mut enum_fail),
+            Err(EIO)
+        );
+        assert!(enum_fail.iter().all(|&b| b == 0));
+    }
+
+    struct ErrTransport(Error);
+
+    impl Transport for ErrTransport {
+        fn exchange(
+            &self,
+            _slot: u8,
+            _command: Command,
+            _arg: u32,
+            _input: &[u8],
+            _out: &mut [u8],
+        ) -> Result<Outcome> {
+            Err(self.0)
+        }
+    }
+
+    #[test]
+    fn close_preserves_session_on_transient_eagain_and_retries_cleanly() -> Result {
+        // Run a full session through EncryptionOn.
+        let mut replies = KVec::new();
+        for &(_, _, _, _, rx) in TRACE.iter() {
+            replies.push(rx, GFP_KERNEL)?;
+        }
+        let t = Fake::new(&replies);
+        let mut st = state_with_channels(9);
+        step(&t, &mut st, SLOT, Step::Open, &[], &mut [0; RTX_LEN])?;
+        step(
+            &t,
+            &mut st,
+            SLOT,
+            Step::AkeCert,
+            &[1; AKE_CERT_IN],
+            &mut [0; AKE_CERT_OUT],
+        )?;
+        step(&t, &mut st, SLOT, Step::HPrime, &[2; H_PRIME_IN], &mut [])?;
+        step(&t, &mut st, SLOT, Step::Pairing, &[3; EKH_KM_LEN], &mut [])?;
+        step(&t, &mut st, SLOT, Step::LcInit, &[], &mut [0; RN_LEN])?;
+        step(&t, &mut st, SLOT, Step::LPrime, &[4; L_PRIME_LEN], &mut [])?;
+        step(&t, &mut st, SLOT, Step::Ske, &[], &mut [0; SKE_OUT])?;
+        step(
+            &t,
+            &mut st,
+            SLOT,
+            Step::ReceiverList,
+            &[5; LIST_MIN + V_PRIME_LEN],
+            &mut [0; V_LEN],
+        )?;
+        step(&t, &mut st, SLOT, Step::Stream, &[6; STREAM_IN], &mut [])?;
+        step(&t, &mut st, SLOT, Step::Finish, &[], &mut [])?;
+        step(&t, &mut st, SLOT, Step::EncryptionOn, &[], &mut [])?;
+        assert!(st.sessions[SLOT as usize].encrypting());
+
+        // Transient EAGAIN during SetEncryption(0): session stays open and
+        // encrypting, and fails so only teardown can run after resume.
+        close(&ErrTransport(EAGAIN), &mut st, SLOT);
+        assert!(st.sessions[SLOT as usize].is_open());
+        assert!(st.sessions[SLOT as usize].encrypting());
+        assert!(!st.sessions[SLOT as usize].allows(Command::Open, OPEN_ARG));
+        assert!(!st.sessions[SLOT as usize].allows(Command::Close, 0));
+        assert!(st.sessions[SLOT as usize].allows(Command::SetEncryption, 0));
+
+        // EncryptionOff succeeds, then Close hits transient EAGAIN: session
+        // stays open (non-encrypting) so Close retries cleanly later.
+        let t_off = Fake::new(&[OK]);
+        step(&t_off, &mut st, SLOT, Step::EncryptionOff, &[], &mut [])?;
+        assert!(st.sessions[SLOT as usize].is_open());
+        assert!(!st.sessions[SLOT as usize].encrypting());
+        close(&ErrTransport(EAGAIN), &mut st, SLOT);
+        assert!(st.sessions[SLOT as usize].is_open());
+        assert!(!st.sessions[SLOT as usize].allows(Command::Open, OPEN_ARG));
+        assert!(st.sessions[SLOT as usize].allows(Command::Close, 0));
+
+        // Once the gate reopens, close() sends only Close and clears the slot.
+        let t_close = Fake::new(&[OK]);
+        close(&t_close, &mut st, SLOT);
+        assert_eq!(t_close.sent().as_slice(), &[Command::Close]);
+        assert!(!st.sessions[SLOT as usize].is_open());
+        Ok(())
+    }
+
+    #[test]
+    fn close_not_ready_preserves_on_eagain_and_clears_on_permanent_error() -> Result {
+        use Command::*;
+        let mut replies = KVec::new();
+        for c in [Open, Prepare, Start, GetRtx] {
+            replies.push(ok_for(c), GFP_KERNEL)?;
+        }
+        let t = Fake::new(&replies);
+        let mut st = state_with_channels(9);
+        step(&t, &mut st, SLOT, Step::Open, &[], &mut [0; RTX_LEN])?;
+
+        close_not_ready(&mut st, SLOT, EAGAIN);
+        assert!(st.sessions[SLOT as usize].is_open());
+        assert!(!st.sessions[SLOT as usize].allows(Command::Open, OPEN_ARG));
+        assert!(st.sessions[SLOT as usize].allows(Command::Close, 0));
+
+        close_not_ready(&mut st, SLOT, ENODEV);
+        assert!(!st.sessions[SLOT as usize].is_open());
+        assert!(st.sessions[SLOT as usize].allows(Command::Open, OPEN_ARG));
+        Ok(())
     }
 }
