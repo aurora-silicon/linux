@@ -490,6 +490,13 @@ static u64 h16_section_reach(const struct ane_h16_hwx *hwx, enum ane_h16_region_
  * 64-byte row. The whole container is pinned, not just the task stream:
  * descriptor and relocation changes must not inherit this exception.
  *
+ * Do not fall back to the H16 DMA validator for other H18 images. The
+ * reference writes relocated bases at 0x4d18, 0x4d30 and 0x5110, whereas
+ * the H16 checker treats 0x4d10, 0x4d28 and 0x5108 as bases. Its relocation
+ * check consequently rejects the first H18 base (slot 6, not the custom
+ * BAR slot 4); treating those H18 words as ordinary configuration would
+ * not establish DMA bounds. Fail closed until there is an H18 validator.
+ *
  * This is not a general H18 DMA validator. Qualify hardware behavior before
  * widening the accepted image set or using it outside bring-up.
  */
