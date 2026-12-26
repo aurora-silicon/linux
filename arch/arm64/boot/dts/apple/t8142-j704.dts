@@ -38,6 +38,11 @@
 	/*
 	 * State 1 is 300 MHz; the ADT voltage-states1-sram (E) and
 	 * voltage-states5-sram (P) tables begin at state 2.
+	 *
+	 * clock-latency-ns, which the ADT does not describe, is the longest
+	 * transition measured on J704 between any two states, idle and busy
+	 * (E 71.6 us, P 109.0 us), rounded up to 10 us. It includes the sysfs
+	 * write that requested the transition and is not a hardware limit.
 	 */
 	ecluster_opp: opp-table-0 {
 		compatible = "operating-points-v2";
@@ -46,46 +51,55 @@
 		opp-300000000 {
 			opp-hz = /bits/ 64 <300000000>;
 			opp-level = <1>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-972000000 {
 			opp-hz = /bits/ 64 <972000000>;
 			opp-level = <2>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-1152000000 {
 			opp-hz = /bits/ 64 <1152000000>;
 			opp-level = <3>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-1584000000 {
 			opp-hz = /bits/ 64 <1584000000>;
 			opp-level = <4>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-1992000000 {
 			opp-hz = /bits/ 64 <1992000000>;
 			opp-level = <5>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-2352000000 {
 			opp-hz = /bits/ 64 <2352000000>;
 			opp-level = <6>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-2700000000 {
 			opp-hz = /bits/ 64 <2700000000>;
 			opp-level = <7>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-2964000000 {
 			opp-hz = /bits/ 64 <2964000000>;
 			opp-level = <8>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-3048000000 {
 			opp-hz = /bits/ 64 <3048000000>;
 			opp-level = <9>;
+			clock-latency-ns = <110000>;
 		};
 	};
 
@@ -96,102 +110,122 @@
 		opp-300000000 {
 			opp-hz = /bits/ 64 <300000000>;
 			opp-level = <1>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-1308000000 {
 			opp-hz = /bits/ 64 <1308000000>;
 			opp-level = <2>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-1608000000 {
 			opp-hz = /bits/ 64 <1608000000>;
 			opp-level = <3>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-1932000000 {
 			opp-hz = /bits/ 64 <1932000000>;
 			opp-level = <4>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-2220000000 {
 			opp-hz = /bits/ 64 <2220000000>;
 			opp-level = <5>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-2508000000 {
 			opp-hz = /bits/ 64 <2508000000>;
 			opp-level = <6>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-2820000000 {
 			opp-hz = /bits/ 64 <2820000000>;
 			opp-level = <7>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-3072000000 {
 			opp-hz = /bits/ 64 <3072000000>;
 			opp-level = <8>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-3300000000 {
 			opp-hz = /bits/ 64 <3300000000>;
 			opp-level = <9>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-3516000000 {
 			opp-hz = /bits/ 64 <3516000000>;
 			opp-level = <10>;
+			clock-latency-ns = <110000>;
 		};
 
 		/* The SoC throttles levels 11 and up when hot. */
 		opp-3720000000 {
 			opp-hz = /bits/ 64 <3720000000>;
 			opp-level = <11>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-3876000000 {
 			opp-hz = /bits/ 64 <3876000000>;
 			opp-level = <12>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-4020000000 {
 			opp-hz = /bits/ 64 <4020000000>;
 			opp-level = <13>;
+			clock-latency-ns = <110000>;
 		};
 
 		pcluster_opp_4176: opp-4176000000 {
 			opp-hz = /bits/ 64 <4176000000>;
 			opp-level = <14>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-4248000000 {
 			opp-hz = /bits/ 64 <4248000000>;
 			opp-level = <15>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-4272000000 {
 			opp-hz = /bits/ 64 <4272000000>;
 			opp-level = <16>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-4332000000 {
 			opp-hz = /bits/ 64 <4332000000>;
 			opp-level = <17>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-4428000000 {
 			opp-hz = /bits/ 64 <4428000000>;
 			opp-level = <18>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-4512000000 {
 			opp-hz = /bits/ 64 <4512000000>;
 			opp-level = <19>;
+			clock-latency-ns = <110000>;
 		};
 
 		opp-4608000000 {
 			opp-hz = /bits/ 64 <4608000000>;
 			opp-level = <20>;
+			clock-latency-ns = <110000>;
 		};
 	};
 };
