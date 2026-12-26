@@ -67,17 +67,22 @@ fn scrd_transact_with(
     request: u8,
     payload: &[u8],
     timeout_ms: time::Msecs,
+    mut has_unanswered: impl FnMut() -> bool,
     mut zero_buffers: impl FnMut() -> Result<()>,
     mut write_ool: impl FnMut(&[u8]) -> Result<()>,
-    mut arm: impl FnMut(),
+    mut arm: impl FnMut(u8),
     mut send: impl FnMut(Message) -> Result<()>,
+    mut disarm_clean: impl FnMut(),
     mut wait_once: impl FnMut(time::Msecs, usize),
     mut next_captured: impl FnMut(usize) -> Option<Message>,
-    mut disarm: impl FnMut() -> KVec<Message>,
+    mut disarm_or_abandon: impl FnMut(usize) -> Option<Message>,
     mut read_ool: impl FnMut(usize) -> Result<KVec<u8>>,
     mut now_ms: impl FnMut() -> u64,
 ) -> Option<(scrd::ScrdReply, KVec<u8>)> {
     if u16::try_from(payload.len()).is_err() {
+        return None;
+    }
+    if has_unanswered() {
         return None;
     }
     if zero_buffers().is_err() {
@@ -89,9 +94,9 @@ fn scrd_transact_with(
     }
 
     let msg = scrd::encode_scrd(request, payload.len());
-    arm();
+    arm(request);
     if send(msg).is_err() {
-        let _ = disarm();
+        disarm_clean();
         let _ = zero_buffers();
         return None;
     }
@@ -115,19 +120,22 @@ fn scrd_transact_with(
         }
     };
 
-    let leftover = disarm();
-    let correlating = match correlating {
-        Some(m) => Some(m),
-        None => leftover
-            .iter()
-            .skip(examined)
-            .copied()
-            .find(|m| scrd::decode_scrd_reply(m).request == request),
-    };
-
-    let Some(raw) = correlating else {
-        let _ = zero_buffers();
-        return None;
+    let raw = match correlating {
+        Some(m) => {
+            disarm_clean();
+            m
+        }
+        None => {
+            // The request was rung and no reply arrived before timeout or
+            // shutdown: disarm_or_abandon() records it as unanswered if no
+            // reply raced in. Leave both OOL buffers untouched while the
+            // enclave may still read inbound or write outbound; on_scrd()
+            // wipes them once the late reply arrives.
+            let Some(m) = disarm_or_abandon(examined) else {
+                return None;
+            };
+            m
+        }
     };
     let reply = scrd::decode_scrd_reply(&raw);
     let response = if reply.response_size > 0 {
@@ -244,49 +252,144 @@ fn retire_cold_match_handles_with(
     (deleted, refused)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrdRxAction {
+    Wake,
+    LateAnswer { request: u8 },
+    Ignored,
+}
+
 pub(crate) struct ScrdProbe {
     active: bool,
-    captured: KVec<Message>,
+    expected_request: u8,
+    correlating: Option<Message>,
+    captured: [Message; SCRD_MAX_CAPTURE],
+    captured_len: usize,
+    /// Request type of an exchange that timed out or aborted while in flight.
+    /// While `Some`, the enclave may still be reading `inbound` or writing
+    /// `outbound`, so no new exchange may start and neither OOL buffer may be
+    /// touched; `on_scrd()` wipes both buffers and clears this once the late
+    /// reply arrives.
+    unanswered: Option<u8>,
 }
 
 impl ScrdProbe {
     pub(crate) fn new() -> Self {
         ScrdProbe {
             active: false,
-            captured: KVec::new(),
+            expected_request: 0,
+            correlating: None,
+            captured: [Message { msg0: 0, msg1: 0 }; SCRD_MAX_CAPTURE],
+            captured_len: 0,
+            unanswered: None,
         }
+    }
+
+    fn has_unanswered(&self) -> bool {
+        self.unanswered.is_some()
+    }
+
+    fn arm(&mut self, request: u8) {
+        self.captured_len = 0;
+        self.correlating = None;
+        self.expected_request = request;
+        self.active = true;
+    }
+
+    fn disarm_clean(&mut self) {
+        self.active = false;
+        self.correlating = None;
+        self.captured_len = 0;
+    }
+
+    fn captured_get(&self, idx: usize) -> Option<Message> {
+        (idx < self.captured_len).then(|| self.captured[idx])
+    }
+
+    fn disarm_or_abandon(&mut self, examined: usize, request: u8) -> Option<Message> {
+        self.active = false;
+        let len = self.captured_len;
+        self.captured_len = 0;
+        if let Some(m) = self.correlating.take() {
+            return Some(m);
+        }
+        if let Some(m) = self.captured[..len]
+            .iter()
+            .skip(examined)
+            .copied()
+            .find(|m| scrd::decode_scrd_reply(m).request == request)
+        {
+            return Some(m);
+        }
+        self.unanswered = Some(request);
+        None
+    }
+
+    fn handle_rx(&mut self, msg: Message, zero_buffers: impl FnOnce()) -> ScrdRxAction {
+        if self.active {
+            if scrd::decode_scrd_reply(&msg).request == self.expected_request
+                && self.correlating.is_none()
+            {
+                self.correlating = Some(msg);
+            }
+            if self.captured_len < SCRD_MAX_CAPTURE {
+                self.captured[self.captured_len] = msg;
+                self.captured_len += 1;
+            }
+            return ScrdRxAction::Wake;
+        }
+
+        let reply = scrd::decode_scrd_reply(&msg);
+        if self.unanswered == Some(reply.request) {
+            zero_buffers();
+            self.unanswered = None;
+            return ScrdRxAction::LateAnswer {
+                request: reply.request,
+            };
+        }
+
+        ScrdRxAction::Ignored
     }
 }
 
 impl SepData {
     pub(crate) fn on_scrd(&self, msg: Message) {
-        let mut probe = self.scrd_probe.lock();
-        if probe.active {
-            if probe.captured.len() < SCRD_MAX_CAPTURE {
-                let _ = probe.captured.push(msg, GFP_KERNEL);
+        let action = {
+            let mut probe = self.scrd_probe.lock();
+            probe.handle_rx(msg, || {
+                let _ = self.scrd_zero_buffers();
+            })
+        };
+        match action {
+            ScrdRxAction::Wake => self.scrd_wq.notify_all(),
+            ScrdRxAction::LateAnswer { request } => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "scrd: late answer for request {:#x}; buffers wiped\n",
+                    request
+                );
             }
-            drop(probe);
-            self.scrd_wq.notify_all();
+            ScrdRxAction::Ignored => {}
         }
     }
 
-    fn scrd_arm(&self) {
-        let mut probe = self.scrd_probe.lock();
-        probe.captured.clear();
-        probe.active = true;
+    fn scrd_arm(&self, request: u8) {
+        self.scrd_probe.lock().arm(request);
     }
 
-    fn scrd_disarm(&self) -> KVec<Message> {
-        let mut probe = self.scrd_probe.lock();
-        probe.active = false;
-        core::mem::take(&mut probe.captured)
+    fn scrd_disarm_clean(&self) {
+        self.scrd_probe.lock().disarm_clean();
     }
 
     fn scrd_wait(&self, ms: time::Msecs, until: usize) {
         let mut remaining = time::msecs_to_jiffies(ms);
         let mut guard = self.scrd_probe.lock();
         loop {
-            if self.shutting_down.load(Relaxed) || guard.captured.len() >= until || remaining == 0 {
+            if self.shutting_down.load(Relaxed)
+                || guard.correlating.is_some()
+                || guard.captured_len >= until
+                || remaining == 0
+            {
                 return;
             }
             // A reply wait sleeps uninterruptibly: with a signal pending an
@@ -329,13 +432,28 @@ impl SepData {
             request,
             payload,
             timeout_ms,
+            || {
+                let unanswered = self.scrd_probe.lock().has_unanswered();
+                if unanswered {
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "scrd: refusing request {:#x} while an earlier request is unanswered\n",
+                        request
+                    );
+                }
+                unanswered
+            },
             || self.scrd_zero_buffers(),
             |bytes| self.ool_write(&self.ool_scrd, 0, bytes),
-            || self.scrd_arm(),
+            |req| self.scrd_arm(req),
             |msg| self.send(msg),
+            || self.scrd_disarm_clean(),
             |ms, until| self.scrd_wait(ms, until),
-            |idx| self.scrd_probe.lock().captured.get(idx).copied(),
-            || self.scrd_disarm(),
+            |idx| {
+                let probe = self.scrd_probe.lock();
+                probe.correlating.or_else(|| probe.captured_get(idx))
+            },
+            |examined| self.scrd_probe.lock().disarm_or_abandon(examined, request),
             |len| {
                 self.ool_read(&self.ool_scrd, 0, len).inspect_err(|e| {
                     dev_warn_ratelimited!(
@@ -762,20 +880,25 @@ mod tests {
             SCRD_TIMEOUT_MS,
             || {
                 touched.set(true);
+                false
+            },
+            || {
+                touched.set(true);
                 Ok(())
             },
+            |_| {
+                touched.set(true);
+                Ok(())
+            },
+            |_| touched.set(true),
             |_| {
                 touched.set(true);
                 Ok(())
             },
             || touched.set(true),
-            |_| {
-                touched.set(true);
-                Ok(())
-            },
             |_, _| touched.set(true),
             |_| None,
-            || KVec::new(),
+            |_| None,
             |_| Ok(KVec::new()),
             || 0,
         );
@@ -788,42 +911,43 @@ mod tests {
             scrd::SCRD_REQUEST_COMMAND,
             b"secret",
             SCRD_TIMEOUT_MS,
+            || false,
             || {
                 zeros.set(zeros.get() + 1);
                 Ok(())
             },
             |_| Err(ENOSPC),
-            || {},
+            |_| {},
             |_| panic!("unexpected send"),
+            || {},
             |_, _| {},
             |_| None,
-            || KVec::new(),
+            |_| None,
             |_| Ok(KVec::new()),
             || 0,
         );
         assert!(res.is_none());
         assert_eq!(zeros.get(), 2);
 
-        // send error must disarm and wipe buffers before returning None.
+        // send error must disarm cleanly and wipe buffers before returning None.
         let zeros = core::cell::Cell::new(0u32);
         let disarmed = core::cell::Cell::new(false);
         let res = scrd_transact_with(
             scrd::SCRD_REQUEST_COMMAND,
             b"secret",
             SCRD_TIMEOUT_MS,
+            || false,
             || {
                 zeros.set(zeros.get() + 1);
                 Ok(())
             },
             |_| Ok(()),
-            || {},
+            |_| {},
             |_| Err(EIO),
+            || disarmed.set(true),
             |_, _| {},
             |_| None,
-            || {
-                disarmed.set(true);
-                KVec::new()
-            },
+            |_| panic!("unexpected abandon on send error"),
             |_| Ok(KVec::new()),
             || 0,
         );
@@ -838,16 +962,18 @@ mod tests {
             scrd::SCRD_REQUEST_COMMAND,
             b"req",
             SCRD_TIMEOUT_MS,
+            || false,
             || {
                 zeros.set(zeros.get() + 1);
                 Ok(())
             },
             |_| Ok(()),
-            || {},
+            |_| {},
             |_| Ok(()),
+            || {},
             |_, _| {},
             |idx| (idx == 0).then_some(ok_reply),
-            || KVec::new(),
+            |_| None,
             |_| Err(EINVAL),
             || 0,
         );
@@ -861,16 +987,18 @@ mod tests {
             scrd::SCRD_REQUEST_COMMAND,
             b"req",
             SCRD_TIMEOUT_MS,
+            || false,
             || {
                 zeros.set(zeros.get() + 1);
                 Ok(())
             },
             |_| Ok(()),
-            || {},
+            |_| {},
             |_| Ok(()),
+            || {},
             |_, _| {},
             |idx| (idx == 0).then_some(ok_reply),
-            || KVec::new(),
+            |_| None,
             |len| {
                 read_before_wipe.set(zeros.get() == 1);
                 let mut v = KVec::new();
@@ -903,10 +1031,12 @@ mod tests {
             scrd::SCRD_REQUEST_COMMAND,
             b"req",
             SCRD_TIMEOUT_MS,
+            || false,
             || Ok(()),
             |_| Ok(()),
-            || {},
+            |_| {},
             |_| Ok(()),
+            || {},
             |ms, _| {
                 let i = wait_count.get();
                 waited[i] = ms;
@@ -918,7 +1048,7 @@ mod tests {
                 3 => Some(good),
                 _ => None,
             },
-            || KVec::new(),
+            |_| None,
             |_| Ok(KVec::new()),
             || now.get(),
         );
@@ -934,17 +1064,19 @@ mod tests {
             scrd::SCRD_REQUEST_COMMAND,
             b"req",
             500,
+            || false,
             || Ok(()),
             |_| Ok(()),
-            || {},
+            |_| {},
             |_| Ok(()),
+            || {},
             |ms, _| {
                 assert!(ms <= 500);
                 wait_calls.set(wait_calls.get() + 1);
                 now.set(now.get() + 500);
             },
             |idx| (idx == 0).then_some(stray),
-            || KVec::new(),
+            |_| None,
             |_| Ok(KVec::new()),
             || now.get(),
         );
@@ -1029,51 +1161,209 @@ mod tests {
     }
 
     #[test]
-    fn scrd_transact_wipes_ool_on_timeout_and_non_matching_reply() {
-        // Timeout with no captured replies must wipe OOL buffers before returning None.
+    fn scrd_transact_defers_ool_wipe_on_timeout_until_late_reply() {
+        let probe = core::cell::RefCell::new(ScrdProbe::new());
         let zeros = core::cell::Cell::new(0u32);
+        let sends = core::cell::Cell::new(0u32);
+
+        // Timeout with no replies must leave OOL buffers untouched while the
+        // request is outstanding and record it as unanswered.
         let res = scrd_transact_with(
             scrd::SCRD_REQUEST_COMMAND,
             b"secret-handle",
             SCRD_TIMEOUT_MS,
+            || probe.borrow().has_unanswered(),
             || {
                 zeros.set(zeros.get() + 1);
                 Ok(())
             },
             |_| Ok(()),
-            || {},
-            |_| Ok(()),
+            |req| probe.borrow_mut().arm(req),
+            |_| {
+                sends.set(sends.get() + 1);
+                Ok(())
+            },
+            || probe.borrow_mut().disarm_clean(),
             |_, _| {},
-            |_| None,
-            || KVec::new(),
+            |idx| {
+                let p = probe.borrow();
+                p.correlating.or_else(|| p.captured_get(idx))
+            },
+            |examined| {
+                probe
+                    .borrow_mut()
+                    .disarm_or_abandon(examined, scrd::SCRD_REQUEST_COMMAND)
+            },
             |_| Ok(KVec::new()),
             || 0,
         );
         assert!(res.is_none());
-        assert_eq!(zeros.get(), 2);
+        assert_eq!(sends.get(), 1);
+        assert_eq!(zeros.get(), 1);
+        assert!(probe.borrow().has_unanswered());
 
-        // Only stray non-matching replies before timeout must also wipe OOL buffers.
-        let zeros = core::cell::Cell::new(0u32);
+        // While the request is unanswered, new exchanges must be refused without
+        // touching OOL buffers or sending another mailbox message.
+        let res = scrd_transact_with(
+            scrd::SCRD_REQUEST_COMMAND,
+            b"second-handle",
+            SCRD_TIMEOUT_MS,
+            || probe.borrow().has_unanswered(),
+            || {
+                zeros.set(zeros.get() + 1);
+                Ok(())
+            },
+            |_| panic!("unexpected write while unanswered"),
+            |_| panic!("unexpected arm while unanswered"),
+            |_| panic!("unexpected send while unanswered"),
+            || {},
+            |_, _| {},
+            |_| None,
+            |_| None,
+            |_| Ok(KVec::new()),
+            || 0,
+        );
+        assert!(res.is_none());
+        assert_eq!(zeros.get(), 1);
+        assert!(probe.borrow().has_unanswered());
+
+        // A stray non-matching reply must be ignored without wiping buffers or
+        // lifting the unanswered guard.
         let stray = reply_msg(0x99, 0, 0);
+        let action = probe
+            .borrow_mut()
+            .handle_rx(stray, || zeros.set(zeros.get() + 1));
+        assert_eq!(action, ScrdRxAction::Ignored);
+        assert_eq!(zeros.get(), 1);
+        assert!(probe.borrow().has_unanswered());
+
+        // Once the late correlating reply arrives, OOL buffers are wiped and
+        // subsequent exchanges may run again.
+        let late = reply_msg(scrd::SCRD_REQUEST_COMMAND, 0, 0);
+        let action = probe
+            .borrow_mut()
+            .handle_rx(late, || zeros.set(zeros.get() + 1));
+        assert_eq!(
+            action,
+            ScrdRxAction::LateAnswer {
+                request: scrd::SCRD_REQUEST_COMMAND,
+            }
+        );
+        assert_eq!(zeros.get(), 2);
+        assert!(!probe.borrow().has_unanswered());
+
+        // A subsequent exchange succeeds and wipes before and after as usual.
+        let ok_reply = reply_msg(scrd::SCRD_REQUEST_COMMAND, 0, 0);
+        let res = scrd_transact_with(
+            scrd::SCRD_REQUEST_COMMAND,
+            b"third-handle",
+            SCRD_TIMEOUT_MS,
+            || probe.borrow().has_unanswered(),
+            || {
+                zeros.set(zeros.get() + 1);
+                Ok(())
+            },
+            |_| Ok(()),
+            |req| probe.borrow_mut().arm(req),
+            |_| Ok(()),
+            || probe.borrow_mut().disarm_clean(),
+            |_, _| {
+                let a = probe
+                    .borrow_mut()
+                    .handle_rx(ok_reply, || panic!("unexpected late wipe while active"));
+                assert_eq!(a, ScrdRxAction::Wake);
+            },
+            |idx| {
+                let p = probe.borrow();
+                p.correlating.or_else(|| p.captured_get(idx))
+            },
+            |examined| {
+                probe
+                    .borrow_mut()
+                    .disarm_or_abandon(examined, scrd::SCRD_REQUEST_COMMAND)
+            },
+            |_| Ok(KVec::new()),
+            || 0,
+        );
+        assert!(res.is_some());
+        assert_eq!(zeros.get(), 4);
+        assert!(!probe.borrow().has_unanswered());
+
+        // Only stray non-matching replies before timeout must also leave OOL
+        // buffers untouched until the late correlating reply arrives.
+        let zeros = core::cell::Cell::new(0u32);
         let res = scrd_transact_with(
             scrd::SCRD_REQUEST_COMMAND,
             b"secret-handle",
             500,
+            || probe.borrow().has_unanswered(),
             || {
                 zeros.set(zeros.get() + 1);
                 Ok(())
             },
             |_| Ok(()),
-            || {},
+            |req| probe.borrow_mut().arm(req),
             |_| Ok(()),
-            |_, _| {},
-            |idx| (idx == 0).then_some(stray),
-            || KVec::new(),
+            || probe.borrow_mut().disarm_clean(),
+            |_, until| {
+                if until == 1 {
+                    let a = probe
+                        .borrow_mut()
+                        .handle_rx(stray, || panic!("unexpected wipe"));
+                    assert_eq!(a, ScrdRxAction::Wake);
+                }
+            },
+            |idx| {
+                let p = probe.borrow();
+                p.correlating.or_else(|| p.captured_get(idx))
+            },
+            |examined| {
+                probe
+                    .borrow_mut()
+                    .disarm_or_abandon(examined, scrd::SCRD_REQUEST_COMMAND)
+            },
             |_| Ok(KVec::new()),
             || 0,
         );
         assert!(res.is_none());
+        assert_eq!(zeros.get(), 1);
+        assert!(probe.borrow().has_unanswered());
+
+        let action = probe
+            .borrow_mut()
+            .handle_rx(late, || zeros.set(zeros.get() + 1));
+        assert_eq!(
+            action,
+            ScrdRxAction::LateAnswer {
+                request: scrd::SCRD_REQUEST_COMMAND,
+            }
+        );
         assert_eq!(zeros.get(), 2);
+        assert!(!probe.borrow().has_unanswered());
+
+        // A correlating reply arriving after SCRD_MAX_CAPTURE stray messages
+        // must still be retained for disarm_or_abandon() so the endpoint does
+        // not falsely wedge unanswered.
+        probe.borrow_mut().arm(scrd::SCRD_REQUEST_COMMAND);
+        for _ in 0..SCRD_MAX_CAPTURE {
+            assert_eq!(
+                probe
+                    .borrow_mut()
+                    .handle_rx(stray, || panic!("unexpected wipe")),
+                ScrdRxAction::Wake
+            );
+        }
+        assert_eq!(
+            probe
+                .borrow_mut()
+                .handle_rx(ok_reply, || panic!("unexpected wipe")),
+            ScrdRxAction::Wake
+        );
+        let recovered = probe
+            .borrow_mut()
+            .disarm_or_abandon(SCRD_MAX_CAPTURE, scrd::SCRD_REQUEST_COMMAND);
+        assert!(recovered.is_some());
+        assert!(!probe.borrow().has_unanswered());
     }
 
     #[test]
