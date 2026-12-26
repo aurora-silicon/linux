@@ -7811,10 +7811,10 @@ static void iomfb_m4_backlight_kick(struct apple_dcp *owner)
 }
 
 /*
- * Reset the delayed-work deadline to a full wait window on D594 wake resends:
- * dcp_backlight_dpms(true) pre-queues backlight_work before Swap #1, so plain
- * queue_delayed_work() would be a no-op and let Swap #2 fire within a frame of
- * DCP enabling LTM.
+ * Reset the delayed-work deadline to a full wait window on D594 wake and
+ * lid-open resends: dcp_backlight_dpms(true) pre-queues backlight_work before
+ * Swap #1, so plain queue_delayed_work() would be a no-op and let Swap #2 fire
+ * within a frame of DCP enabling LTM.
  */
 static void iomfb_m4_backlight_kick_defer(struct apple_dcp *owner)
 {
@@ -7823,6 +7823,37 @@ static void iomfb_m4_backlight_kick_defer(struct apple_dcp *owner)
 	if (dcp && dcp->runtime && !READ_ONCE(owner->quiescing))
 		mod_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
 				 msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS));
+}
+
+void iomfb_m4_lid_opened(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner ? owner->v26_6 : NULL;
+
+	if (!dcp || dcp->external || !dcp->runtime || READ_ONCE(owner->quiescing))
+		return;
+	mutex_lock(&dcp->lock);
+	if (!dcp->powered_off && !dcp->display_off && !dcp->gated &&
+	    dcp->active_frame.dva && dcp_has_panel(owner)) {
+		int ret;
+
+		dcp_backlight_reset_resend(owner);
+		ret = dcp_backlight_try_resend(owner);
+		if (ret > 0) {
+			iomfb_m4_backlight_kick_defer(owner);
+		} else if (ret == -EBUSY) {
+			WRITE_ONCE(dcp->bl_enable_resend, true);
+			/*
+			 * Re-check in case dcp_backlight_complete() finished
+			 * before bl_enable_resend became visible.
+			 */
+			smp_mb();
+			if (dcp_backlight_try_resend(owner) > 0) {
+				WRITE_ONCE(dcp->bl_enable_resend, false);
+				iomfb_m4_backlight_kick_defer(owner);
+			}
+		}
+	}
+	mutex_unlock(&dcp->lock);
 }
 
 void iomfb_m4_configure_backlight(struct apple_dcp *owner)

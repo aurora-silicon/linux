@@ -6444,6 +6444,11 @@ static void dcp_lid_work_fn(struct work_struct *work)
 	dcp = dcp_lid_dcp;
 	if (!dcp || closed < 0)
 		return;
+	if (iomfb_is_m4(dcp)) {
+		if (!closed)
+			iomfb_m4_lid_opened(dcp);
+		return;
+	}
 	if (closed) {
 		/* The pipe is not handed back after all. */
 		waited = atomic_xchg(&dcp->clamshell_handback, DCP_HANDBACK_NONE) !=
@@ -6709,7 +6714,10 @@ int dcp_start(struct platform_device *pdev)
 
 	if (iomfb_is_m4(dcp)) {
 		iomfb_m4_configure_backlight(dcp);
-		return iomfb_m4_health(dcp);
+		ret = iomfb_m4_health(dcp);
+		if (!ret && !dcp->external)
+			dcp_lid_start(dcp);
+		return ret;
 	}
 
 
@@ -10143,6 +10151,8 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 
 	if (iomfb_is_m4(dcp)) {
 		WRITE_ONCE(dcp->quiescing, true);
+		if (!dcp->external)
+			dcp_lid_stop(dcp);
 		dcp_backlight_stop(dcp);
 		cancel_work_sync(&dcp->bl_register_wq);
 		cancel_work_sync(&dcp->bl_update_wq);
