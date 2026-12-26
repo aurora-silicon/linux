@@ -6,10 +6,12 @@ import os,re,subprocess,tempfile
 ROOT=Path(__file__).resolve().parents[2]
 s=(ROOT/'drivers/gpu/drm/apple/iomfb_template.c').read_text()
 def function(name):
- m=re.search(r'^static void '+name+r'\(',s,re.M);assert m
+ # Match the definition, not a prototype followed by another function.
+ m=re.search(r'^static void '+re.escape(name)+r'\([^;{}]*\)\s*\{',s,re.M);assert m,name
  return s[m.start():s.index('\n}',m.start())+2]
 pre=r'''
 #include <assert.h>
+#include <stdlib.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -30,8 +32,12 @@ typedef uint32_t u32;typedef uint64_t u64;
 struct dcp_swap_submit_resp { u32 ret; };
 struct dcp_swap_start_resp { u32 swap_id,ret; };
 struct apple_dcp { bool native,crashed,ext26_blocked,ext26_early_complete;u32 ext26_early_id,started_swap_id,notch_swap_y;
+ struct dcp_panel_trc *panel_trc;
  u64 ext26_rx_ns,ext26_early_ns,swap_start,swap_submit_timestamp;void *dev,*crtc;
  struct { struct { struct {u32 swap_id;} swap; } h17p; } swap; };
+/* Neither ext26 nor the classic control owns panel input stages. */
+static bool dcp_panel_trc_can_submit(struct apple_dcp *d) { abort(); }
+static void dcp_panel_trc_unsubmitted(struct apple_dcp *d, u32 id) { abort(); }
 static int submit_result;static bool begin_allowed=true;
 static unsigned failures,events,armed,watchdogs,completed,sent,published,aborts;static u64 completion_time;static u32 published_rows;
 static void dcp_indicator_swap_abort(struct apple_dcp *d) { (void)d;aborts++; }
