@@ -131,11 +131,17 @@ static void brcmf_feat_firmware_overrides(struct brcmf_pub *drv)
 {
 	const struct brcmf_feat_fwfeat *e;
 	u32 feat_flags = 0;
+	size_t fwver_len;
 	int i;
 
+	if (!drv)
+		return;
+
+	fwver_len = strnlen(drv->fwver, sizeof(drv->fwver));
 	for (i = 0; i < ARRAY_SIZE(brcmf_feat_fwfeat_map); i++) {
 		e = &brcmf_feat_fwfeat_map[i];
-		if (!strcmp(e->fwid, drv->fwver)) {
+		if (strlen(e->fwid) == fwver_len &&
+		    !memcmp(e->fwid, drv->fwver, fwver_len)) {
 			feat_flags = e->feat_flags;
 			break;
 		}
@@ -201,6 +207,30 @@ static void brcmf_feat_wlc_version_overrides(struct brcmf_pub *drv)
 	drv->feat_flags |= feat_flags;
 }
 
+static bool brcmf_feat_iovar_supported(int err)
+{
+	if (err == 0)
+		return true;
+	if (err > 0)
+		return false;
+
+	switch (err) {
+	case -BRCMF_FW_UNSUPPORTED:
+	case -EIO:
+	case -ETIMEDOUT:
+	case -ENOMEM:
+	case -EBADF:
+	case -EBADMSG:
+	case -ENODEV:
+	case -EINVAL:
+	case -EBADE:
+	case -EOPNOTSUPP:
+		return false;
+	default:
+		return true;
+	}
+}
+
 /**
  * brcmf_feat_iovar_int_get() - determine feature through iovar query.
  *
@@ -214,14 +244,22 @@ static void brcmf_feat_iovar_int_get(struct brcmf_if *ifp,
 	u32 data = 0;
 	int err;
 
-	if ((unsigned int)id >= BRCMF_FEAT_LAST)
+	if (!ifp || !ifp->drvr || !ifp->drvr->bus_if || !name ||
+	    (unsigned int)id >= BRCMF_FEAT_LAST)
 		return;
+
+	if (ifp->drvr->bus_if->state != BRCMF_BUS_UP) {
+		brcmf_dbg(TRACE, "%s feature check skipped: bus not up\n",
+			  brcmf_feat_names[id]);
+		return;
+	}
 
 	/* we need to know firmware error */
 	ifp->fwil_fwerr = true;
 
 	err = brcmf_fil_iovar_int_get(ifp, name, &data);
-	if (err != -BRCMF_FW_UNSUPPORTED) {
+	if (ifp->drvr->bus_if->state == BRCMF_BUS_UP &&
+	    brcmf_feat_iovar_supported(err)) {
 		brcmf_dbg(INFO, "enabling feature: %s\n", brcmf_feat_names[id]);
 		ifp->drvr->feat_flags |= BIT(id);
 	} else {
@@ -236,24 +274,30 @@ static void brcmf_feat_iovar_data_set(struct brcmf_if *ifp,
 				      enum brcmf_feat_id id, char *name,
 				      const void *data, size_t len)
 {
+	s32 fwerr = 0;
 	int err;
 
-	if ((unsigned int)id >= BRCMF_FEAT_LAST)
+	if (!ifp || !ifp->drvr || !ifp->drvr->bus_if || !name ||
+	    len > U32_MAX || (unsigned int)id >= BRCMF_FEAT_LAST)
 		return;
 
-	/* we need to know firmware error */
-	ifp->fwil_fwerr = true;
+	if (ifp->drvr->bus_if->state != BRCMF_BUS_UP) {
+		brcmf_dbg(TRACE, "%s feature check skipped: bus not up\n",
+			  brcmf_feat_names[id]);
+		return;
+	}
 
-	err = brcmf_fil_iovar_data_set(ifp, name, data, len);
-	if (err != -BRCMF_FW_UNSUPPORTED) {
+	err = brcmf_fil_iovar_data_set_fwerr(ifp, name, data, len, &fwerr);
+	if (ifp->drvr->bus_if->state == BRCMF_BUS_UP &&
+	    ((err == 0 && fwerr == 0) ||
+	     (err == -EBADE && fwerr < 0 &&
+	      fwerr != -BRCMF_FW_UNSUPPORTED))) {
 		brcmf_dbg(INFO, "enabling feature: %s\n", brcmf_feat_names[id]);
 		ifp->drvr->feat_flags |= BIT(id);
 	} else {
-		brcmf_dbg(TRACE, "%s feature check failed: %d\n",
-			  brcmf_feat_names[id], err);
+		brcmf_dbg(TRACE, "%s feature check failed: err=%d fwerr=%d\n",
+			  brcmf_feat_names[id], err, fwerr);
 	}
-
-	ifp->fwil_fwerr = false;
 }
 
 #define MAX_CAPS_BUFFER_SIZE	768
@@ -336,7 +380,7 @@ static int brcmf_feat_fwcap_debugfs_read(struct seq_file *seq, void *data)
 
 int brcmf_feat_attach(struct brcmf_pub *drvr)
 {
-	struct brcmf_if *ifp = brcmf_get_ifp(drvr, 0);
+	struct brcmf_if *ifp;
 	struct brcmf_join_version_le join_ver = {};
 	struct brcmf_scan_version_le scan_ver = {};
 	struct brcmf_pno_macaddr_le pfn_mac = {};
@@ -344,6 +388,10 @@ int brcmf_feat_attach(struct brcmf_pub *drvr)
 	u32 wowl_cap = 0;
 	s32 err;
 
+	if (!drvr || !drvr->bus_if)
+		return -EINVAL;
+
+	ifp = brcmf_get_ifp(drvr, 0);
 	if (!ifp)
 		return -ENODEV;
 
@@ -408,7 +456,11 @@ int brcmf_feat_attach(struct brcmf_pub *drvr)
 	err = brcmf_fil_iovar_data_get(ifp, "join_ver", &join_ver, sizeof(join_ver));
 	if (!err) {
 		u16 ver = le16_to_cpu(join_ver.join_ver_major);
-		err = brcmf_join_param_setup_for_version(drvr, ver);
+
+		if (ver > U8_MAX)
+			err = -EINVAL;
+		else
+			err = brcmf_join_param_setup_for_version(drvr, ver);
 	} else {
 		/* Default to version 0, unless it is one of the firmware branches
 		 * that doesn't have a join_ver iovar but are still version 1 */
@@ -439,7 +491,11 @@ int brcmf_feat_attach(struct brcmf_pub *drvr)
 				       sizeof(scan_ver));
 	if (!err) {
 		u16 ver = le16_to_cpu(scan_ver.scan_ver_major);
-		err = brcmf_scan_param_setup_for_version(drvr, ver);
+
+		if (ver > U8_MAX)
+			err = -EINVAL;
+		else
+			err = brcmf_scan_param_setup_for_version(drvr, ver);
 	} else {
 		/* Default to version 1. */
 		err = brcmf_scan_param_setup_for_version(drvr, 1);
@@ -462,8 +518,9 @@ int brcmf_feat_attach(struct brcmf_pub *drvr)
 	brcmf_feat_wlc_version_overrides(drvr);
 	brcmf_feat_firmware_overrides(drvr);
 
-	brcmf_fwvid_feat_attach(ifp);
-	if (drvr->settings->feature_disable) {
+	if (drvr->vops)
+		brcmf_fwvid_feat_attach(ifp);
+	if (drvr->settings && drvr->settings->feature_disable) {
 		brcmf_dbg(INFO, "Features: 0x%02x, disable: 0x%02x\n",
 			  ifp->drvr->feat_flags,
 			  drvr->settings->feature_disable);
@@ -512,6 +569,7 @@ bool brcmf_feat_is_quirk_enabled(struct brcmf_if *ifp,
 	!defined(MODULE)
 #include <kunit/test.h>
 #include <linux/seq_file.h>
+#include <net/cfg80211.h>
 #include "proto.h"
 
 struct brcmf_feat_kunit_ctx {
@@ -521,6 +579,15 @@ struct brcmf_feat_kunit_ctx {
 	u8 last_pfn_in[sizeof(__le32)];
 	u32 last_pfn_len;
 	bool fill_cap_unterminated;
+	bool override_query;
+	int query_ret;
+	int query_fwerr;
+	int set_ret;
+	int set_fwerr;
+	bool provide_join_ver;
+	u16 join_ver_major;
+	bool provide_scan_ver;
+	u16 scan_ver_major;
 };
 
 static struct brcmf_feat_kunit_ctx brcmf_feat_kunit_state;
@@ -539,6 +606,12 @@ static int brcmf_feat_kunit_query_dcmd(struct brcmf_pub *drvr, int ifidx,
 
 	if (cmd != BRCMF_C_GET_VAR || !len)
 		return -EINVAL;
+
+	if (brcmf_feat_kunit_state.override_query) {
+		if (fwerr)
+			*fwerr = brcmf_feat_kunit_state.query_fwerr;
+		return brcmf_feat_kunit_state.query_ret;
+	}
 
 	namelen = strnlen(name, len);
 	if (namelen >= len)
@@ -579,9 +652,40 @@ static int brcmf_feat_kunit_query_dcmd(struct brcmf_pub *drvr, int ifidx,
 		return 0;
 	}
 
+	if (!strcmp(name, "join_ver") &&
+	    brcmf_feat_kunit_state.provide_join_ver &&
+	    len >= sizeof(struct brcmf_join_version_le)) {
+		struct brcmf_join_version_le jv = {
+			.join_ver_major = cpu_to_le16(brcmf_feat_kunit_state.join_ver_major),
+		};
+
+		memcpy(buf, &jv, sizeof(jv));
+		return 0;
+	}
+
+	if (!strcmp(name, "scan_ver") &&
+	    brcmf_feat_kunit_state.provide_scan_ver &&
+	    len >= sizeof(struct brcmf_scan_version_le)) {
+		struct brcmf_scan_version_le sv = {
+			.scan_ver_major = cpu_to_le16(brcmf_feat_kunit_state.scan_ver_major),
+		};
+
+		memcpy(buf, &sv, sizeof(sv));
+		return 0;
+	}
+
 	if (fwerr)
 		*fwerr = -BRCMF_FW_UNSUPPORTED;
 	return 0;
+}
+
+static int brcmf_feat_kunit_set_dcmd(struct brcmf_pub *drvr, int ifidx,
+				     uint cmd, void *buf, uint len,
+				     int *fwerr)
+{
+	if (fwerr)
+		*fwerr = brcmf_feat_kunit_state.set_fwerr;
+	return brcmf_feat_kunit_state.set_ret;
 }
 
 static noinline void brcmf_feat_kunit_poison_stack(void)
@@ -599,24 +703,30 @@ static void brcmf_feat_kunit_init_env(struct kunit *test,
 				      struct device **dev_out)
 {
 	struct brcmf_pub *drvr;
+	struct wiphy *wiphy;
 	struct brcmf_bus *bus;
 	struct brcmf_proto *proto;
 	struct brcmf_if *ifp;
 	struct device *dev;
 
 	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
 	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
 	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
 	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
 	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
 	KUNIT_ASSERT_NOT_NULL(test, bus);
 	KUNIT_ASSERT_NOT_NULL(test, proto);
 	KUNIT_ASSERT_NOT_NULL(test, ifp);
 	KUNIT_ASSERT_NOT_NULL(test, dev);
 
+	wiphy->dev.init_name = "brcmf-feat-kunit";
 	mutex_init(&drvr->proto_block);
 	proto->query_dcmd = brcmf_feat_kunit_query_dcmd;
+	proto->set_dcmd = brcmf_feat_kunit_set_dcmd;
+	drvr->wiphy = wiphy;
 	drvr->proto = proto;
 	drvr->bus_if = bus;
 	bus->drvr = drvr;
@@ -711,10 +821,152 @@ static void brcmf_feat_is_enabled_bounds_test(struct kunit *test)
 						       BRCMF_FEAT_QUIRK_LAST));
 }
 
+static void brcmf_feat_transport_err_does_not_enable_test(struct kunit *test)
+{
+	static const int transport_errs[] = {
+		-EIO, -ETIMEDOUT, -ENOMEM, -EBADF, -EBADMSG,
+		-ENODEV, -EINVAL, -EBADE, -EOPNOTSUPP, 1,
+	};
+	struct brcmf_pub *drvr;
+	struct brcmf_bus *bus;
+	struct brcmf_if *ifp;
+	struct device *dev;
+	u32 dummy = 0;
+	size_t i;
+
+	brcmf_feat_kunit_init_env(test, &drvr, &bus, &ifp, &dev);
+	brcmf_feat_kunit_state.override_query = true;
+
+	/* Transport/bus/positive errors must not enable int_get features. */
+	for (i = 0; i < ARRAY_SIZE(transport_errs); i++) {
+		drvr->feat_flags = 0;
+		brcmf_feat_kunit_state.query_ret = transport_errs[i];
+		brcmf_feat_kunit_state.query_fwerr = 0;
+		brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_MFP, "mfp");
+		KUNIT_EXPECT_FALSE(test,
+				   brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MFP));
+	}
+
+	/* Bus down must not enable features either. */
+	bus->state = BRCMF_BUS_DOWN;
+	drvr->feat_flags = 0;
+	brcmf_feat_kunit_state.query_ret = 0;
+	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_MFP, "mfp");
+	KUNIT_EXPECT_FALSE(test, brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MFP));
+	bus->state = BRCMF_BUS_UP;
+
+	/* Non-unsupported firmware error (e.g. BCME_BUFTOOSHORT = -14) enables. */
+	drvr->feat_flags = 0;
+	brcmf_feat_kunit_state.query_ret = 0;
+	brcmf_feat_kunit_state.query_fwerr = -14;
+	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_EVENT_MSGS_EXT,
+				 "event_msgs_ext");
+	KUNIT_EXPECT_TRUE(test, brcmf_feat_is_enabled(ifp,
+						      BRCMF_FEAT_EVENT_MSGS_EXT));
+
+	/* data_set: transport errors, UNSUPPORTED, and positive fwerr must not enable. */
+	for (i = 0; i < ARRAY_SIZE(transport_errs); i++) {
+		drvr->feat_flags = 0;
+		brcmf_feat_kunit_state.set_ret = transport_errs[i];
+		brcmf_feat_kunit_state.set_fwerr = 0;
+		brcmf_feat_iovar_data_set(ifp, BRCMF_FEAT_GSCAN,
+					  "pfn_gscan_cfg", &dummy,
+					  sizeof(dummy));
+		KUNIT_EXPECT_FALSE(test,
+				   brcmf_feat_is_enabled(ifp, BRCMF_FEAT_GSCAN));
+	}
+
+	drvr->feat_flags = 0;
+	brcmf_feat_kunit_state.set_ret = 0;
+	brcmf_feat_kunit_state.set_fwerr = -BRCMF_FW_UNSUPPORTED;
+	brcmf_feat_iovar_data_set(ifp, BRCMF_FEAT_GSCAN, "pfn_gscan_cfg",
+				  &dummy, sizeof(dummy));
+	KUNIT_EXPECT_FALSE(test, brcmf_feat_is_enabled(ifp, BRCMF_FEAT_GSCAN));
+
+	brcmf_feat_kunit_state.set_fwerr = 5;
+	brcmf_feat_iovar_data_set(ifp, BRCMF_FEAT_GSCAN, "pfn_gscan_cfg",
+				  &dummy, sizeof(dummy));
+	KUNIT_EXPECT_FALSE(test, brcmf_feat_is_enabled(ifp, BRCMF_FEAT_GSCAN));
+
+	/* Non-unsupported negative firmware error (BCME_BADARG = -2) enables GSCAN. */
+	brcmf_feat_kunit_state.set_fwerr = -2;
+	brcmf_feat_iovar_data_set(ifp, BRCMF_FEAT_GSCAN, "pfn_gscan_cfg",
+				  &dummy, sizeof(dummy));
+	KUNIT_EXPECT_TRUE(test, brcmf_feat_is_enabled(ifp, BRCMF_FEAT_GSCAN));
+}
+
+static void brcmf_feat_attach_version_truncation_test(struct kunit *test)
+{
+	struct brcmf_pub *drvr;
+	struct brcmf_bus *bus;
+	struct brcmf_if *ifp;
+	struct device *dev;
+
+	brcmf_feat_kunit_init_env(test, &drvr, &bus, &ifp, &dev);
+	brcmf_feat_kunit_state.set_fwerr = -BRCMF_FW_UNSUPPORTED;
+
+	/* join_ver_major > U8_MAX (0x0101) must fail instead of truncating to 1. */
+	brcmf_feat_kunit_state.provide_join_ver = true;
+	brcmf_feat_kunit_state.join_ver_major = 0x0101;
+	KUNIT_EXPECT_EQ(test, brcmf_feat_attach(drvr), -EINVAL);
+
+	/* scan_ver_major > U8_MAX (0x0101) must fail instead of truncating to 1. */
+	brcmf_feat_kunit_state.join_ver_major = 1;
+	brcmf_feat_kunit_state.provide_scan_ver = true;
+	brcmf_feat_kunit_state.scan_ver_major = 0x0101;
+	KUNIT_EXPECT_EQ(test, brcmf_feat_attach(drvr), -EINVAL);
+
+	/* Valid v1 versions with NULL settings/vops succeed cleanly. */
+	brcmf_feat_kunit_state.scan_ver_major = 1;
+	KUNIT_EXPECT_EQ(test, brcmf_feat_attach(drvr), 0);
+}
+
+static void brcmf_feat_null_guards_and_fwver_bounds_test(struct kunit *test)
+{
+	struct brcmf_pub *drvr;
+	struct brcmf_bus *bus;
+	struct brcmf_if *ifp;
+	struct device *dev;
+	u32 dummy = 0;
+
+	brcmf_feat_kunit_init_env(test, &drvr, &bus, &ifp, &dev);
+
+	KUNIT_EXPECT_EQ(test, brcmf_feat_attach(NULL), -EINVAL);
+	drvr->bus_if = NULL;
+	KUNIT_EXPECT_EQ(test, brcmf_feat_attach(drvr), -EINVAL);
+	drvr->bus_if = bus;
+
+	brcmf_feat_iovar_int_get(NULL, BRCMF_FEAT_PNO, "pfn");
+	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_PNO, NULL);
+	brcmf_feat_iovar_data_set(NULL, BRCMF_FEAT_GSCAN, "pfn_gscan_cfg",
+				  &dummy, sizeof(dummy));
+	brcmf_feat_iovar_data_set(ifp, BRCMF_FEAT_GSCAN, NULL,
+				  &dummy, sizeof(dummy));
+	brcmf_feat_firmware_overrides(NULL);
+
+	/* Unterminated fwver must not read out-of-bounds or match any override. */
+	drvr->feat_flags = 0;
+	memset(drvr->fwver, '0', sizeof(drvr->fwver));
+	brcmf_feat_firmware_overrides(drvr);
+	KUNIT_EXPECT_EQ(test, drvr->feat_flags, 0U);
+
+	/* Prefix-only string must not match, exact fwid must enable override. */
+	strscpy(drvr->fwver, "01-6cb8e269-extra", sizeof(drvr->fwver));
+	brcmf_feat_firmware_overrides(drvr);
+	KUNIT_EXPECT_FALSE(test, brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MONITOR));
+
+	strscpy(drvr->fwver, "01-6cb8e269", sizeof(drvr->fwver));
+	brcmf_feat_firmware_overrides(drvr);
+	KUNIT_EXPECT_TRUE(test, brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MONITOR));
+}
+
 static struct kunit_case brcmf_feature_kunit_cases[] = {
 	KUNIT_CASE(brcmf_feat_fwcap_debugfs_reserves_nul_test),
 	KUNIT_CASE(brcmf_feat_iovar_get_zero_init_test),
 	KUNIT_CASE(brcmf_feat_is_enabled_bounds_test),
+	KUNIT_CASE(brcmf_feat_transport_err_does_not_enable_test),
+	KUNIT_CASE(brcmf_feat_attach_version_truncation_test),
+	KUNIT_CASE(brcmf_feat_null_guards_and_fwver_bounds_test),
 	{}
 };
 
