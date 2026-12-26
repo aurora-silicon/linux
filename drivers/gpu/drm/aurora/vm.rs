@@ -6203,6 +6203,35 @@ impl Vm {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_CACHED_RW)
     }
 
+    /// Map a contiguous SKSM USC pool backing split at `table_bytes` (page-aligned):
+    /// `[0, table_bytes)` stays uncached (`PTE_GPU_SHARED_RW`, CPU-seeded tables) while
+    /// `[table_bytes, len)` maps GPU L2 + SLC write-back cached (`PTE_GPU_CACHED_RW`, GPU-only
+    /// USC scratch and RT traversal blocks), under one VM page-table lock and one ASID TLBI.
+    pub(crate) fn map_internal_split_pool_pages(
+        &self,
+        gva: u64,
+        pages: &[u64],
+        table_bytes: usize,
+    ) -> Result {
+        if table_bytes % PAGE_SIZE != 0 {
+            return Err(EINVAL);
+        }
+        let split = table_bytes / PAGE_SIZE;
+        if split > pages.len() {
+            return Err(EINVAL);
+        }
+        let (tables, blocks) = pages.split_at(split);
+        match (tables.is_empty(), blocks.is_empty()) {
+            (false, false) => self.map_internal_batch(&[
+                (gva, tables, PTE_GPU_SHARED_RW),
+                (gva + table_bytes as u64, blocks, PTE_GPU_CACHED_RW),
+            ]),
+            (false, true) => self.map_internal_pages(gva, tables),
+            (true, false) => self.map_internal_cached_pages(gva, blocks),
+            (true, true) => Ok(()),
+        }
+    }
+
     pub(crate) fn map_internal_ro_pages(&self, gva: u64, pages: &[u64]) -> Result {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_SHARED_RO)
     }
