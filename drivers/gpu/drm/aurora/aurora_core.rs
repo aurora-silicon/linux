@@ -14663,6 +14663,22 @@ mod tests {
         }
     }
 
+    /// Both G17P firmware profiles keep the J700-measured 50% feed floor and GPU-bound RX clamp.
+    #[test]
+    fn test_g17p_feed_policy_across_fw() {
+        let base = ok!(chip::lookup_by_id(0x8140));
+        for ver in [[26, 6, 2], [27, 2, 0]] {
+            let spec = chip::select_sksm_for_fw(base, ver);
+            assert_eq!(spec.feed_floor_pct, 50);
+            assert_eq!(spec.gpu_bound_rx_util_min, Some(256));
+        }
+        for id in [0x6040, 0x6041, 0x6050, 0x8132, 0x8142] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert_eq!(spec.feed_floor_pct, 100);
+            assert_eq!(spec.gpu_bound_rx_util_min, None);
+        }
+    }
+
     #[test]
     fn test_m5_demand_effort_sustained_and_sub60_hold() {
         use power::{m5_submission_effort, M5Effort, EFFORT_IDLE_HOLD_NS, FULL_EFFORT};
