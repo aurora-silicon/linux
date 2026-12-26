@@ -1797,6 +1797,10 @@ struct apple_dcp {
 	bool surfaces_cleared;
 	bool boot_surface_pending;
 	bool boot_scanout_reserved;
+
+	/* The first power-on must cycle the panel handed over lit. */
+	bool panel_cold_poweron;
+
 	/*
 	 * Boot scanout retirement state (DCP_BOOT_SCANOUT_* bitmask): tracks
 	 * adopted DPTX release, firmware connection state, and startup
