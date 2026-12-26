@@ -1117,6 +1117,8 @@ static void hub_schedule_ss_reconnect(struct usb_hub *hub, unsigned long now)
 		if (!port || !port->reconnect_ss)
 			continue;
 		delay = usb_port_ss_reconnect_delay_at(port, now);
+		if (delay)
+			port->reconnect_delayed = true;
 		if (!found || delay < min_delay) {
 			min_delay = delay;
 			found = true;
@@ -1163,6 +1165,8 @@ VISIBLE_IF_KUNIT void hub_reconnect_ss_peer(struct usb_hub *hub)
 		/* A new SS attachment supersedes a request the USB2 worker has not read. */
 		old_hs = peer->reconnect_hs;
 		old_ss = peer->reconnect_ss;
+		if (old_hs != peer->child)
+			peer->reconnect_delayed = false;
 		peer->reconnect_hs = usb_get_dev(peer->child);
 		peer->reconnect_ss = usb_get_dev(ss);
 	}
@@ -6401,6 +6405,111 @@ static void port_event(struct usb_hub *hub, int port1)
 		hub_port_connect_change(hub, port1, portstatus, portchange);
 }
 
+static bool usb_dev_is_mass_storage(const struct usb_device *udev)
+{
+	const struct usb_host_config *config;
+	unsigned int i, j;
+
+	if (READ_ONCE(udev->state) == USB_STATE_NOTATTACHED)
+		return false;
+	if (udev->descriptor.bDeviceClass == USB_CLASS_MASS_STORAGE)
+		return true;
+
+	config = udev->actconfig;
+	if (config) {
+		unsigned int nintf = min_t(unsigned int,
+					   config->desc.bNumInterfaces,
+					   USB_MAXINTERFACES);
+
+		for (i = 0; i < nintf; i++) {
+			const struct usb_interface *intf = config->interface[i];
+			const struct usb_interface_cache *intfc;
+
+			if (intf) {
+				if (intf->cur_altsetting &&
+				    intf->cur_altsetting->desc.bInterfaceClass ==
+				    USB_CLASS_MASS_STORAGE)
+					return true;
+				for (j = 0; j < intf->num_altsetting; j++) {
+					if (intf->altsetting[j].desc.bInterfaceClass ==
+					    USB_CLASS_MASS_STORAGE)
+						return true;
+				}
+				continue;
+			}
+
+			intfc = config->intf_cache[i];
+			if (!intfc)
+				continue;
+			for (j = 0; j < intfc->num_altsetting; j++) {
+				if (intfc->altsetting[j].desc.bInterfaceClass ==
+				    USB_CLASS_MASS_STORAGE)
+					return true;
+			}
+		}
+		return false;
+	}
+
+	if (!udev->config)
+		return false;
+
+	for (unsigned int c = 0; c < udev->descriptor.bNumConfigurations; c++) {
+		unsigned int nintf;
+
+		config = &udev->config[c];
+		nintf = min_t(unsigned int, config->desc.bNumInterfaces,
+			      USB_MAXINTERFACES);
+		for (i = 0; i < nintf; i++) {
+			const struct usb_interface_cache *intfc =
+				config->intf_cache[i];
+
+			if (!intfc)
+				continue;
+			for (j = 0; j < intfc->num_altsetting; j++) {
+				if (intfc->altsetting[j].desc.bInterfaceClass ==
+				    USB_CLASS_MASS_STORAGE)
+					return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+/* Caller holds usb_lock_device(udev); recurses strictly parent-to-child. */
+static bool usb_dev_has_mass_storage_locked(struct usb_device *udev)
+{
+	struct usb_device *child;
+	int port1;
+
+	if (usb_dev_is_mass_storage(udev))
+		return true;
+	if (!usb_hub_to_struct_hub(udev))
+		return false;
+
+	usb_hub_for_each_child(udev, port1, child) {
+		bool found;
+
+		usb_lock_device(child);
+		found = usb_dev_has_mass_storage_locked(child);
+		usb_unlock_device(child);
+		if (found)
+			return true;
+	}
+
+	return false;
+}
+
+static bool usb_dev_has_mass_storage(struct usb_device *udev)
+{
+	bool found;
+
+	usb_lock_device(udev);
+	found = usb_dev_has_mass_storage_locked(udev);
+	usb_unlock_device(udev);
+	return found;
+}
+
 /* Process on the USB2 parent's worker: never nest the two peer hub locks. */
 static bool hub_port_reconnect_ss(struct usb_hub *hub, int port1)
 {
@@ -6409,6 +6518,7 @@ static bool hub_port_reconnect_ss(struct usb_hub *hub, int port1)
 	unsigned long start;
 	u32 handover = 0;
 	bool reconnect = false;
+	bool delayed = false;
 	int ret;
 
 	scoped_guard(mutex, &usb_port_peer_mutex) {
@@ -6416,18 +6526,27 @@ static bool hub_port_reconnect_ss(struct usb_hub *hub, int port1)
 			return false;
 		if (usb_port_ss_reconnect_eligible(port, port->reconnect_hs,
 						   port->reconnect_ss)) {
-			if (usb_port_ss_reconnect_delay_at(port, jiffies))
+			if (usb_port_ss_reconnect_delay_at(port, jiffies)) {
+				port->reconnect_delayed = true;
 				return true;
+			}
 			reconnect = true;
+			delayed = port->reconnect_delayed;
 			handover = port->peer->ss_handover_generation;
 		}
 		hs = port->reconnect_hs;
 		ss = port->reconnect_ss;
 		port->reconnect_hs = NULL;
 		port->reconnect_ss = NULL;
+		port->reconnect_delayed = false;
 	}
 	if (!reconnect)
 		goto out;
+	if (delayed && usb_dev_has_mass_storage(hs)) {
+		dev_info(&port->dev,
+			 "skipping delayed USB2 hub reconnect with mass storage attached\n");
+		goto out;
+	}
 
 	dev_info(&port->dev, "reconnecting USB2 hub after late SuperSpeed connection\n");
 	start = jiffies;
