@@ -10,10 +10,10 @@ maintainers:
   - Ryan Murray <81541646+RyanTheTide@users.noreply.github.com>
 
 description: |
-  Battery-monitor function. T6041 uses a separate SPMI follower and
-  telemetry-router source identifiers; T8140 is a function of the primary
-  PMIC and signals through the SPMI interrupt controller; T8142 is a
-  function of the primary PMIC and uses telemetry-router source identifiers.
+  T6041 uses a separate SPMI follower and telemetry-router source
+  identifiers. On T8140 the monitor is a function of the primary PMIC
+  and signals through the SPMI interrupt controller. T8132 and T8142
+  also use the primary PMIC and signal through the telemetry router.
   The monitor does not transfer ownership of PMIC control or battery policy
   to the host.
 
@@ -26,6 +26,7 @@ properties:
           - apple,t6041-battery-monitor
           - apple,t8122-battery-monitor
           - apple,t8140-battery-monitor
+          - apple,t8132-battery-monitor
           - apple,t8142-battery-monitor
       - const: apple,battery-monitor
 
