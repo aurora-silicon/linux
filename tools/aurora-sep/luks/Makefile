@@ -10,16 +10,22 @@ PKG_CONFIG ?= pkg-config
 PYTHON ?= python3
 PKGS := libcryptsetup json-c libcrypto blkid
 UAPI := ../../../include/uapi/linux/apple-sep-ans.h
+UAPI_ATTEST := ../../../include/uapi/linux/apple_sep_attest.h
 
-# Only this one header is the kernel's; the rest of its UAPI is the system's.
+# Only these headers are the kernel's; the rest of its UAPI is the system's.
 all_cflags = -std=gnu11 -Wall -Wextra -Wshadow -Wstrict-prototypes -D_GNU_SOURCE \
 	-D_FORTIFY_SOURCE=2 -fstack-protector-strong -Iinclude $(CFLAGS) $(CPPFLAGS)
-tool := aurora-sep-luks.c header.c record.c migrate.c root.c
-headers := common.h header.h kernel.h migrate.h record.h root.h include/linux/apple-sep-ans.h
+tool := aurora-sep-luks.c header.c policy.c record.c migrate.c root.c
+headers := common.h header.h kernel.h migrate.h policy.h record.h root.h \
+	include/linux/apple-sep-ans.h include/linux/apple_sep_attest.h
 
 all: aurora-sep-luks
 
 include/linux/apple-sep-ans.h: $(UAPI)
+	mkdir -p $(@D)
+	cp $< $@
+
+include/linux/apple_sep_attest.h: $(UAPI_ATTEST)
 	mkdir -p $(@D)
 	cp $< $@
 

@@ -14,6 +14,7 @@ on:
       - 'include/linux/apple-sep-hdcp.h'
       - 'include/uapi/linux/apple-sep.h'
       - 'include/uapi/linux/apple-sep-ans.h'
+      - 'include/uapi/linux/apple_sep_attest.h'
       - 'tools/aurora-sep/**'
       - 'drivers/usb/dwc3/**'
       - 'drivers/phy/apple/**'
@@ -45,15 +46,21 @@ jobs:
             include/linux/apple-sep-hdcp.h
             include/uapi/linux/apple-sep.h
             include/uapi/linux/apple-sep-ans.h
+            include/uapi/linux/apple_sep_attest.h
             tools/aurora-sep/**
             rust/kernel/ratelimit.rs
-      - name: Check biometric ioctl ABI sizes
+      - name: Check biometric and attestation ioctl ABI sizes
         run: |
           cat > /tmp/sep-abi.c <<'EOF'
           #include <linux/apple-sep.h>
+          #include <linux/apple_sep_attest.h>
           _Static_assert(sizeof(struct sep_bio_enrol_start) == 144, "enrol ABI");
           _Static_assert(sizeof(struct sep_bio_enclave_list) == 520, "list ABI");
           _Static_assert(sizeof(struct sep_bio_delete) == 16, "delete ABI");
+          _Static_assert(sizeof(struct sep_attest_info) == 96, "attest info ABI");
+          _Static_assert(sizeof(struct sep_attest_policy_info) == 144, "policy info ABI");
+          _Static_assert(sizeof(struct sep_attest_policy_seal) == 544, "policy seal ABI");
+          _Static_assert(sizeof(struct sep_attest_policy_unseal) == 552, "policy unseal ABI");
           int main(void) { return 0; }
           EOF
           cc -Wall -Werror -Iinclude/uapi /tmp/sep-abi.c -o /tmp/sep-abi

@@ -123,7 +123,7 @@ class MigrateRootBase(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         run = subprocess.run([TOOL, *args], capture_output=True, stdin=subprocess.DEVNULL,
-                             timeout=120, env=env)
+                             start_new_session=True, timeout=120, env=env)
         if want is not None:
             self.assertEqual(run.returncode, want, (args, run.stdout.decode(errors="replace"),
                                                     run.stderr.decode(errors="replace")))
@@ -869,9 +869,11 @@ class TestRootStageRecovery(MigrateRootBase):
                 self.execute()
                 self.assertEqual(self.read_bytes(defaults).decode().count(args), 1)
                 self.stage("disable-root", disk, rebuild=True)
+                remove_args = (args if mode == "ans"
+                               else f"{args} aurora.sep.luks.uuid={uuid} aurora.sep.luks.name=root")
                 self.assertEqual(self.read_bytes(self.path("mock/args")).decode().splitlines(), [
                     "--update-kernel=ALL", f"--args={args} root=UUID={fsid}",
-                    "--update-kernel=ALL", f"--remove-args={args}"])
+                    "--update-kernel=ALL", f"--remove-args={remove_args}"])
                 self.execute()
                 self.assertEqual(self.read_bytes(defaults), orig)
 
@@ -910,9 +912,91 @@ launch_interactive_shell() { echo "shell $1"; }
                                  capture_output=True, timeout=10)
             self.assertNotEqual(run.returncode, 0)
             self.assertIn(b"stage-exec", run.stdout)
+            self.assertIn(b"lock-unseal", run.stdout)
             self.assertNotIn(b"mounted", run.stdout)
             if mkinit:
                 self.assertIn(b"shell --exec", run.stdout)
+                self.assertLess(run.stdout.index(b"lock-unseal"),
+                                run.stdout.index(b"shell --exec"))
+
+    def test_staged_sw_decrypt_clears_verified_boot_cmdline_and_hooks(self):
+        disk, plain, fsid = self.make_btrfs_disk()
+        self.seed_fake_etc(fsid)
+        self.enable(disk, "sw")
+        self.execute()
+        uuid = self.luks_uuid(disk)
+        cmdline_path = self.path("rootfs/etc/kernel/cmdline")
+        self.write(cmdline_path,
+                   f"quiet aurora.sep.luks.uuid={uuid} aurora.sep.luks.name=root root=UUID={fsid}\n".encode())
+        self.stage("disable-root", disk)
+        self.execute()
+        cmdline = self.read_bytes(cmdline_path).decode()
+        self.assertNotIn("aurora.sep.luks.uuid=", cmdline)
+        self.assertNotIn("aurora.sep.luks.name=", cmdline)
+        self.assertIn(f"root=UUID={fsid}", cmdline)
+        self.assertEqual(self.read_bytes(disk)[:len(plain)], plain)
+        self.verify_btrfs_image(disk, len(plain))
+
+        # Both dracut and mkinitcpio hooks must clear luks_uuid after action=disable-root
+        # so they neither stall waiting for the removed LUKS UUID nor fail boot.
+        initrd = os.path.join(HERE, "..", "initrd")
+        fake_cmdline = self.write(
+            "fake-cmdline",
+            f"aurora.sep.luks.uuid={uuid} aurora.sep.luks.name=root root=UUID={fsid}\n".encode(),
+        )
+        os.makedirs(os.path.dirname(self.conf), exist_ok=True)
+        self.write(self.conf, b"action=disable-root\n")
+        for path, mkinit in (
+            (os.path.join(initrd, "dracut/90aurora-sep-luks/aurora-sep-luks-open.sh"), False),
+            (os.path.join(initrd, "mkinitcpio/hooks/aurora-sep-luks"), True),
+        ):
+            with self.subTest(hook=os.path.basename(path)):
+                script = self.read_bytes(path).decode()
+                script = script.replace("/proc/cmdline", fake_cmdline).replace(
+                    "/run/aurora-sep-boot", self.path("mount")).replace("/boot", self.boot_dir)
+                prelude = """
+modprobe() { :; }
+udevadm() { :; }
+aurora-sep-luks() { echo "call:$1"; return 0; }
+launch_interactive_shell() { echo "shell:$1"; return 1; }
+"""
+                run = subprocess.run(["bash", "-c", prelude + script +
+                                      ("\nrun_hook" if mkinit else "") + "\necho ok"],
+                                     capture_output=True, timeout=10)
+                self.assertEqual(run.returncode, 0, run.stdout.decode() + run.stderr.decode())
+                lines = run.stdout.decode().splitlines()
+                self.assertIn("call:stage-exec", lines)
+                self.assertIn("call:lock-unseal", lines)
+                self.assertNotIn("call:open", lines)
+                self.assertIn("ok", lines)
+
+    def test_stage_exec_refuses_policy_token_only_unlock(self):
+        # Unsigned stage.conf must NEVER decrypt a PIN-free SEP-enrolled disk without passphrase.
+        for mode in ("ans", "sw"):
+            with self.subTest(mode=mode):
+                disk, plain, _ = self.make_btrfs_disk()
+                self.enable(disk, mode)
+                self.execute()
+                self.run_tool("enroll", "--banks", "default",
+                              "--key-file", self.pass_file, disk)
+                # Confirm PIN-free policy autounlock works for `open`.
+                self.run_tool("open", "--no-fallback", "--test", disk)
+
+                before = self.read_bytes(disk)
+                self.stage("disable-root", disk)
+                calls_path = os.path.join(self.mock, "calls")
+                if os.path.exists(calls_path):
+                    os.unlink(calls_path)
+                self.run_tool("stage-exec", "--boot-dir", self.boot_dir,
+                              "--no-initramfs", want=3)
+                self.assertTrue(os.path.isfile(self.conf))
+                self.assertEqual(self.read_bytes(disk), before)
+                if os.path.exists(calls_path):
+                    self.assertNotIn(b"policy-unseal", self.read_bytes(calls_path))
+                # With an explicit key-file, staged decrypt succeeds cleanly.
+                self.execute()
+                self.assertEqual(self.read_bytes(disk)[:len(plain)], plain)
+                self.verify_btrfs_image(disk, len(plain))
 
 
 if __name__ == "__main__":

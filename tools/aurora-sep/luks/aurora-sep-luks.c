@@ -33,6 +33,7 @@
 #include "header.h"
 #include "kernel.h"
 #include "migrate.h"
+#include "policy.h"
 #include "record.h"
 #include "root.h"
 
@@ -49,13 +50,41 @@ static const char usage_text[] =
 "      --wipe               overwrite another file system or volume\n"
 "      --yes                do not ask for confirmation\n"
 "      --pbkdf2-iterations N  use PBKDF2 instead of Argon2id\n"
-"  open DEVICE NAME         map a volume to /dev/mapper/NAME\n"
-"      --key-file FILE      as above; without it tokens are tried first\n"
+"  open DEVICE NAME         map a volume to /dev/mapper/NAME (ANS or SW LUKS2)\n"
+"      --key-file FILE      as above; without it SEP policy & tokens are tried first\n"
+"      --pin-file FILE      SEP policy PIN file (or - for stdin) for PIN-gated tokens\n"
+"      --no-fallback        fail closed if SEP verified-boot policy unlock fails\n"
 "      --readonly           map it read-only\n"
 "      --allow-discards     pass TRIM on; shows which blocks are unused\n"
 "      --test               only check that it opens; needs no NAME\n"
 "  close NAME               remove a mapping and the key the kernel holds\n"
 "  status [NAME | DEVICE]   describe the driver, a mapping or a volume\n"
+"\n"
+"  enroll DEVICE            seal a LUKS2 keyslot to native SEP measured-boot policy\n"
+"      --banks LIST         SEP banks: stage1,stage2,uboot,dtb,kernel,initramfs,cmdline,\n"
+"                           secboot,uki,local-policy,os-uuid,csr,default,boot,all\n"
+"      --pcrs LIST          safe non-quote TPM2 PCR aliases (0,2,4,7,9,12; + or , separated)\n"
+"      --require-enforcing  require an enforcing Stage 1 -> Stage 2 verified-boot chain\n"
+"      --pin                require a SEP policy PIN on unlock (prompts interactively)\n"
+"      --pin-file FILE      read SEP policy PIN from FILE, or - for stdin\n"
+"      --key-file FILE      existing LUKS2 passphrase file to authorize enrollment\n"
+"      --recovery-key       also generate and enroll a 256-bit recovery key\n"
+"      --pbkdf2-iterations N  PBKDF2 iterations for --recovery-key\n"
+"      --predict-{kernel,initramfs,dtb,uki} PATH|sha384:HEX\n"
+"      --predict-cmdline STR|sha384:HEX\n"
+"                           pre-seal against a future boot component before reboot\n"
+"  reseal DEVICE            inherit banks, enforcement and PIN from the latest policy\n"
+"      --drop-pin           explicitly create the new policy without a PIN\n"
+"      --prune-stale        remove older SEP tokens that do not match the live boot\n"
+"      (accepts all enroll options, including --predict-* for kernel upgrades)\n"
+"  unenroll DEVICE          remove SEP policy token(s) and their bound keyslot(s)\n"
+"      --token ID           remove a single SEP policy or recovery token\n"
+"      --all                remove all SEP verified-boot policy tokens\n"
+"  recovery-key DEVICE      generate and enroll a 256-bit fallback recovery key\n"
+"      --key-file FILE      existing LUKS2 passphrase file\n"
+"      --pbkdf2-iterations N  use PBKDF2 instead of Argon2id\n"
+"  policy-status [DEVICE]   show native SEP measured-boot state and volume policy tokens\n"
+"  lock-unseal              latch SEP policy unseal off until reboot (one-way)\n"
 "\n"
 "  migrate --to-ans|--to-sw|--resume DEVICE\n"
 "                           crash-safe in-place migration between Software LUKS2 and SEP ANS\n"
@@ -376,9 +405,11 @@ static int volume_key_from_tokens(struct crypt_device *cd, const struct passphra
 	return ret ? ret : volume_key_from(cd, context, vk, vk_len);
 }
 
-/* From a key file, or from tokens and then from someone at the terminal. */
-int get_volume_key(struct crypt_device *cd, const char *key_file,
-		   uint8_t *vk, size_t *vk_len, struct passphrase *used_pass)
+/* From a key file, or (when @allow_policy) SEP policy & other tokens, then terminal. */
+int get_volume_key_opts(struct crypt_device *cd, const char *key_file,
+			const char *pin_file, bool allow_policy,
+			bool no_fallback, uint8_t *vk, size_t *vk_len,
+			struct passphrase *used_pass)
 {
 	struct passphrase pass = {};
 	size_t cap = *vk_len;
@@ -397,18 +428,33 @@ int get_volume_key(struct crypt_device *cd, const char *key_file,
 			crypt_safe_free(pass.bytes);
 		return ret;
 	}
-	*vk_len = cap;
-	ret = volume_key_from_tokens(cd, &pass, vk, vk_len);
-	/* -ENOANO: a token wants a PIN. */
-	for (int i = 0; i < 3 && ret == -ENOANO; i++) {
-		if (!prompt_passphrase("Token PIN: ", PIN_MAX, &pass)) {
-			i = 3;
-		} else {
+	if (allow_policy) {
+		if (policy_has_verified_tokens(cd)) {
 			*vk_len = cap;
-			ret = volume_key_from_tokens(cd, &pass, vk, vk_len);
+			ret = policy_try_unlock_volume_key(cd, pin_file, vk, vk_len);
+			if (!ret)
+				return 0;
+			if (no_fallback)
+				return ret;
+			fputs("aurora-sep-luks: SEP verified-boot unlock unavailable; falling back to passphrase/recovery\n",
+			      stderr);
+		} else if (no_fallback) {
+			complain("no SEP verified-boot policy tokens enrolled");
+			return -ENOENT;
 		}
-		crypt_safe_free(pass.bytes);
-		pass = (struct passphrase){};
+		*vk_len = cap;
+		ret = volume_key_from_tokens(cd, &pass, vk, vk_len);
+		/* -ENOANO: a token wants a PIN. */
+		for (int i = 0; i < 3 && ret == -ENOANO; i++) {
+			if (!prompt_passphrase("Token PIN: ", PIN_MAX, &pass)) {
+				i = 3;
+			} else {
+				*vk_len = cap;
+				ret = volume_key_from_tokens(cd, &pass, vk, vk_len);
+			}
+			crypt_safe_free(pass.bytes);
+			pass = (struct passphrase){};
+		}
 	}
 	for (int i = 0; i < 3 && ret; i++) {
 		if (!prompt_passphrase("Passphrase: ", PASSPHRASE_MAX, &pass)) {
@@ -427,6 +473,12 @@ int get_volume_key(struct crypt_device *cd, const char *key_file,
 		pass = (struct passphrase){};
 	}
 	return ret;
+}
+
+int get_volume_key(struct crypt_device *cd, const char *key_file,
+		   uint8_t *vk, size_t *vk_len, struct passphrase *used_pass)
+{
+	return get_volume_key_opts(cd, key_file, NULL, false, false, vk, vk_len, used_pass);
 }
 
 int get_secret(struct crypt_device *cd, const char *key_file, uint8_t *secret)
@@ -449,22 +501,27 @@ struct fd_path fd_path(int fd)
 	return path;
 }
 
-/* The disk, held so that nothing else mounts or maps it. */
-int claim_disk(const char *path, int mode, struct disk *disk)
+static int open_disk_mode(const char *path, int mode, bool exclusive, struct disk *disk)
 {
-	int fd = open(path, mode | O_EXCL | O_CLOEXEC), ret;
+	int fd = disk_open(path, mode, exclusive, disk);
 
 	if (fd < 0) {
-		complain("%s: %s", path, errno == EBUSY ? "in use" : strerror(errno));
-		return -1;
-	}
-	ret = disk_get(fd, disk);
-	if (ret) {
-		complain("%s: %s", path, strerror(-ret));
-		close(fd);
+		complain("%s: %s", path, fd == -EBUSY ? "in use" : strerror(-fd));
 		return -1;
 	}
 	return fd;
+}
+
+/* The disk, held so that nothing else mounts or maps it. */
+int claim_disk(const char *path, int mode, struct disk *disk)
+{
+	return open_disk_mode(path, mode, true, disk);
+}
+
+/* Open the disk without O_EXCL so live mapped roots can be inspected or updated. */
+int open_disk_shared(const char *path, int mode, struct disk *disk)
+{
+	return open_disk_mode(path, mode, false, disk);
 }
 
 bool check_disk(const char *path, const struct disk *disk)
@@ -943,8 +1000,8 @@ out:
 /* --------------------------------------------------------------------- open */
 
 struct open_options {
-	const char *device, *name, *key_file;
-	bool readonly, discards, test;
+	const char *device, *name, *key_file, *pin_file;
+	bool readonly, discards, test, no_fallback;
 };
 
 /* Say what header_read() found wrong. */
@@ -987,6 +1044,70 @@ static int map_volume(const struct open_options *options, const char *uuid,
 	return ret ? exit_for(ret) : EXIT_SUCCESS;
 }
 
+static int open_sw_verified(const struct open_options *options, struct crypt_device **cdp,
+			    int *fdp)
+{
+	struct sw_volume sw_vol;
+	struct mapping map;
+	uint8_t *vk = NULL;
+	size_t vk_len;
+	int held = -1, ret, status = EXIT_FAILURE;
+
+	ret = header_read_sw(*cdp, &sw_vol);
+	if (ret) {
+		complain_header(options->device, ret);
+		return EXIT_FAILURE;
+	}
+	if (!options->test) {
+		ret = map_get(options->name, &map);
+		if (ret || map.exists) {
+			complain("%s: %s", options->name, ret ? strerror(-ret) : "already exists");
+			return EXIT_FAILURE;
+		}
+	}
+	vk = crypt_safe_alloc(sw_vol.key_size);
+	if (!vk)
+		return EXIT_FAILURE;
+	vk_len = sw_vol.key_size;
+	ret = get_volume_key_opts(*cdp, options->key_file, options->pin_file,
+				  true, options->no_fallback, vk, &vk_len, NULL);
+	if (ret || vk_len != sw_vol.key_size) {
+		complain("%s: nothing opens it", options->device);
+		status = options->no_fallback ? EXIT_ENCLAVE : EXIT_PASSPHRASE;
+		goto out;
+	}
+	if (options->test) {
+		status = EXIT_SUCCESS;
+		goto out;
+	}
+	/* Release O_EXCL claim so dm-crypt can claim the backing device. */
+	held = open(fd_path(*fdp).text, O_RDONLY | O_CLOEXEC);
+	if (held < 0) {
+		complain("%s: %s", options->device, strerror(errno));
+		goto out;
+	}
+	crypt_free(*cdp);
+	*cdp = NULL;
+	close(*fdp);
+	*fdp = -1;
+	if (crypt_init(cdp, options->device) || crypt_load(*cdp, CRYPT_LUKS2, NULL)) {
+		complain("%s: cannot reopen LUKS2 volume", options->device);
+		goto out;
+	}
+	ret = sw_map_activate(*cdp, options->name, vk, vk_len,
+			      options->readonly, options->discards);
+	if (ret) {
+		complain("%s: cannot open the volume: %s", options->device, strerror(-ret));
+		goto out;
+	}
+	status = EXIT_SUCCESS;
+out:
+	crypt_safe_free(vk);
+	if (held >= 0)
+		close(held);
+	return status;
+}
+
 static int cmd_open(const struct open_options *options)
 {
 	struct apple_sep_ans_load *load = crypt_safe_alloc(sizeof(*load));
@@ -995,10 +1116,12 @@ static int cmd_open(const struct open_options *options)
 	struct mapping map;
 	struct disk disk;
 	char uuid[128];
+	size_t secret_len = APPLE_SEP_ANS_SECRET_SIZE;
 	int fd, held = -1, ret, status = EXIT_FAILURE;
 
-	fd = claim_disk(options->device, options->readonly || options->test ? O_RDONLY : O_RDWR,
-			&disk);
+	fd = options->test
+		? open_disk_shared(options->device, O_RDONLY, &disk)
+		: claim_disk(options->device, options->readonly ? O_RDONLY : O_RDWR, &disk);
 	if (fd < 0 || !load)
 		goto out;
 	memset(load, 0, sizeof(*load));
@@ -1007,6 +1130,10 @@ static int cmd_open(const struct open_options *options)
 		goto out;
 	}
 	ret = header_read(cd, &volume, &load->key);
+	if (ret == -ENOENT) {
+		status = open_sw_verified(options, &cd, &fd);
+		goto out;
+	}
 	if (ret) {
 		complain_header(options->device, ret);
 		goto out;
@@ -1027,10 +1154,11 @@ static int cmd_open(const struct open_options *options)
 			goto out;
 		}
 	}
-	ret = get_secret(cd, options->key_file, load->key.secret);
-	if (ret) {
+	ret = get_volume_key_opts(cd, options->key_file, options->pin_file,
+				  true, options->no_fallback, load->key.secret, &secret_len, NULL);
+	if (ret || secret_len != APPLE_SEP_ANS_SECRET_SIZE) {
 		complain("%s: nothing opens it", options->device);
-		status = EXIT_PASSPHRASE;
+		status = options->no_fallback ? EXIT_ENCLAVE : EXIT_PASSPHRASE;
 		goto out;
 	}
 	if (options->test) {
@@ -1098,13 +1226,27 @@ static int status_volume(const char *device)
 	const struct apple_sep_ans_record *record = key ? (void *)key->record : NULL;
 	struct crypt_device *cd = NULL;
 	struct volume volume;
-	int ret, slots = 0, status = EXIT_FAILURE;
+	struct sw_volume sw_vol;
+	int ret, slots = 0, policy_tokens = 0, status = EXIT_FAILURE;
 
 	if (!key || crypt_init(&cd, device) || crypt_load(cd, CRYPT_LUKS2, NULL)) {
 		complain("%s: not a LUKS2 volume", device);
 		goto out;
 	}
+	policy_tokens = policy_token_count(cd);
 	ret = header_read(cd, &volume, key);
+	if (ret == -ENOENT && policy_tokens > 0 && !header_read_sw(cd, &sw_vol)) {
+		for (int i = 0; i < crypt_keyslot_max(CRYPT_LUKS2); i++)
+			slots += crypt_keyslot_status(cd, i) >= CRYPT_SLOT_ACTIVE;
+		printf("volume:    %s\n", crypt_get_uuid(cd));
+		printf("cipher:    %s, %u-byte sectors, software dm-crypt\n",
+		       sw_vol.cipher, sw_vol.sector_size);
+		printf("data at:   %" PRIu64 "\n", sw_vol.offset);
+		printf("keyslots:  %d\n", slots);
+		printf("verified:  %d SEP policy token(s)\n", policy_tokens);
+		status = EXIT_SUCCESS;
+		goto out;
+	}
 	if (ret) {
 		complain_header(device, ret);
 		goto out;
@@ -1118,6 +1260,8 @@ static int status_volume(const char *device)
 	printf("keyslots:  %d\n", slots);
 	printf("record:    version %u, %u + %u bytes\n", le16toh(record->version),
 	       le16toh(record->kek_len), le16toh(record->vek_len));
+	if (policy_tokens > 0)
+		printf("verified:  %d SEP policy token(s)\n", policy_tokens);
 	status = EXIT_SUCCESS;
 out:
 	crypt_free(cd);
@@ -1356,6 +1500,8 @@ static int main_open(int argc, char **argv)
 {
 	static const struct option long_options[] = {
 		{ "key-file", required_argument, NULL, 'k' },
+		{ "pin-file", required_argument, NULL, 'p' },
+		{ "no-fallback", no_argument, NULL, 'F' },
 		{ "readonly", no_argument, NULL, 'r' },
 		{ "allow-discards", no_argument, NULL, 'd' },
 		{ "test", no_argument, NULL, 't' },
@@ -1367,6 +1513,10 @@ static int main_open(int argc, char **argv)
 	while ((c = getopt_long(argc, argv, "", long_options, NULL)) != -1) {
 		if (c == 'k')
 			options.key_file = optarg;
+		else if (c == 'p')
+			options.pin_file = optarg;
+		else if (c == 'F')
+			options.no_fallback = true;
 		else if (c == 'r')
 			options.readonly = true;
 		else if (c == 'd')
@@ -1385,6 +1535,144 @@ static int main_open(int argc, char **argv)
 		return EXIT_USAGE;
 	}
 	return cmd_open(&options);
+}
+
+static int main_enroll(int argc, char **argv, bool reseal)
+{
+	enum {
+		OPT_PRED_KERNEL = 256,
+		OPT_PRED_INITRAMFS,
+		OPT_PRED_DTB,
+		OPT_PRED_UKI,
+		OPT_PRED_CMDLINE,
+		OPT_DROP_PIN,
+	};
+	static const struct option long_options[] = {
+		{ "banks", required_argument, NULL, 'b' },
+		{ "pcrs", required_argument, NULL, 'P' },
+		{ "require-enforcing", no_argument, NULL, 'E' },
+		{ "pin", no_argument, NULL, 'p' },
+		{ "drop-pin", no_argument, NULL, OPT_DROP_PIN },
+		{ "pin-file", required_argument, NULL, 'f' },
+		{ "key-file", required_argument, NULL, 'k' },
+		{ "recovery-key", no_argument, NULL, 'R' },
+		{ "prune-stale", no_argument, NULL, 'S' },
+		{ "pbkdf2-iterations", required_argument, NULL, 'i' },
+		{ "predict-kernel", required_argument, NULL, OPT_PRED_KERNEL },
+		{ "predict-initramfs", required_argument, NULL, OPT_PRED_INITRAMFS },
+		{ "predict-dtb", required_argument, NULL, OPT_PRED_DTB },
+		{ "predict-uki", required_argument, NULL, OPT_PRED_UKI },
+		{ "predict-cmdline", required_argument, NULL, OPT_PRED_CMDLINE },
+		{}
+	};
+	struct policy_enroll_options options = { .reseal = reseal };
+	int c;
+
+	while ((c = getopt_long(argc, argv, "", long_options, NULL)) != -1) {
+		if (c == 'b')
+			options.banks_spec = optarg;
+		else if (c == 'P')
+			options.pcrs_spec = optarg;
+		else if (c == 'E')
+			options.require_enforcing = true;
+		else if (c == 'p')
+			options.pin_prompt = true;
+		else if (c == OPT_DROP_PIN)
+			options.drop_pin = true;
+		else if (c == 'f')
+			options.pin_file = optarg;
+		else if (c == 'k')
+			options.key_file = optarg;
+		else if (c == 'R')
+			options.recovery_key = true;
+		else if (c == 'S')
+			options.prune_stale = true;
+		else if (c == OPT_PRED_KERNEL)
+			options.predict_kernel = optarg;
+		else if (c == OPT_PRED_INITRAMFS)
+			options.predict_initramfs = optarg;
+		else if (c == OPT_PRED_DTB)
+			options.predict_dtb = optarg;
+		else if (c == OPT_PRED_UKI)
+			options.predict_uki = optarg;
+		else if (c == OPT_PRED_CMDLINE)
+			options.predict_cmdline = optarg;
+		else if (c != 'i' || !parse_iterations(optarg, &options.pbkdf2_iterations))
+			return usage();
+	}
+	if (argc - optind != 1)
+		return usage();
+	if (options.drop_pin && (!reseal || options.pin_prompt || options.pin_file)) {
+		complain("--drop-pin requires reseal and conflicts with --pin and --pin-file");
+		return EXIT_USAGE;
+	}
+	if (options.prune_stale && !reseal) {
+		complain("--prune-stale is only valid with reseal");
+		return EXIT_USAGE;
+	}
+	if (options.key_file && !strcmp(options.key_file, "-") &&
+	    options.pin_file && !strcmp(options.pin_file, "-")) {
+		complain("--key-file - and --pin-file - cannot both read stdin");
+		return EXIT_USAGE;
+	}
+	options.device = argv[optind];
+	return cmd_enroll(&options);
+}
+
+static int main_unenroll(int argc, char **argv)
+{
+	static const struct option long_options[] = {
+		{ "token", required_argument, NULL, 't' },
+		{ "all", no_argument, NULL, 'a' },
+		{}
+	};
+	struct policy_unenroll_options options = { .token_id = -1 };
+	int c;
+
+	while ((c = getopt_long(argc, argv, "", long_options, NULL)) != -1) {
+		if (c == 't') {
+			char *end = NULL;
+			long val;
+
+			if (*optarg < '0' || *optarg > '9')
+				return usage();
+			errno = 0;
+			val = strtol(optarg, &end, 10);
+			if (errno || *end || val < 0 || val > 1024)
+				return usage();
+			options.token_id = (int)val;
+		} else if (c == 'a') {
+			options.all = true;
+		} else {
+			return usage();
+		}
+	}
+	if (argc - optind != 1 || options.all == (options.token_id >= 0))
+		return usage();
+	options.device = argv[optind];
+	return cmd_unenroll(&options);
+}
+
+static int main_recovery_key(int argc, char **argv)
+{
+	static const struct option long_options[] = {
+		{ "key-file", required_argument, NULL, 'k' },
+		{ "pbkdf2-iterations", required_argument, NULL, 'i' },
+		{}
+	};
+	struct policy_recovery_options options = {};
+	int c;
+
+	while ((c = getopt_long(argc, argv, "", long_options, NULL)) != -1) {
+		if (c == 'k')
+			options.key_file = optarg;
+		else if (c != 'i' || !parse_iterations(optarg, &options.pbkdf2_iterations))
+			return usage();
+	}
+	if (argc - optind != 1)
+		return usage();
+	options.device = argv[optind];
+	return cmd_recovery_key(&options);
 }
 
 static int main_migrate(int argc, char **argv)
@@ -1621,6 +1909,18 @@ int main(int argc, char **argv)
 		return cmd_close(argv[2]);
 	if (!strcmp(command, "status") && argc <= 3)
 		return cmd_status(argv[2]);
+	if (!strcmp(command, "enroll"))
+		return main_enroll(argc - 1, argv + 1, false);
+	if (!strcmp(command, "reseal"))
+		return main_enroll(argc - 1, argv + 1, true);
+	if (!strcmp(command, "unenroll"))
+		return main_unenroll(argc - 1, argv + 1);
+	if (!strcmp(command, "recovery-key"))
+		return main_recovery_key(argc - 1, argv + 1);
+	if (!strcmp(command, "policy-status") && argc <= 3)
+		return cmd_policy_status(argc == 3 ? argv[2] : NULL);
+	if (!strcmp(command, "lock-unseal") && argc == 2)
+		return cmd_lock_unseal();
 	if (!strcmp(command, "migrate"))
 		return main_migrate(argc - 1, argv + 1);
 	if (!strcmp(command, "enable-root"))

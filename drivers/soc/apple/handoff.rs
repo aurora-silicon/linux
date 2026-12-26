@@ -19,8 +19,8 @@ const CSR_RATCHET_LOCKED: u32 = 4;
 const CSR_LOCKED_FLAGS: u32 = CSR_RATCHET | CSR_RATCHET_LOCKED;
 const MAX_DISCOVERY_MESSAGES: usize = 64;
 const PAGE: u64 = 0x4000;
-const HEADER: usize = 88;
-const ENTRY: usize = 128;
+pub(crate) const HEADER: usize = 88;
+pub(crate) const ENTRY: usize = 128;
 
 #[derive(Clone, Copy)]
 struct HandoffRegion {
@@ -229,11 +229,26 @@ struct MblHeader {
     total_bytes: usize,
 }
 
-fn sha384(bytes: &[u8]) -> [u8; 48] {
+pub(crate) fn sha384(bytes: &[u8]) -> [u8; 48] {
     let mut digest = [0; 48];
     // SAFETY: input is readable for its length, output has SHA384_DIGEST_SIZE bytes.
     unsafe { bindings::sha384(bytes.as_ptr(), bytes.len(), digest.as_mut_ptr()) };
     digest
+}
+
+/// Validates one 128-byte `AURMBL01` entry at `sequence` and returns its
+/// `(event_type, canonical_event_sha384)`.
+pub(crate) fn mbl_event_hash(entry: &[u8], sequence: u32) -> Result<(u32, [u8; 48])> {
+    let name = MblHeader::event_name(entry, sequence)?;
+    let event_type = u32::from_le_bytes(entry[4..8].try_into().map_err(|_| EINVAL)?);
+    // SHA-384(domain || type_le || verdict_le || name_z || component_sha384).
+    let mut event = [0u8; 14 + 8 + 64 + 48];
+    event[..14].copy_from_slice(b"AURORA-MBL-V1\0");
+    event[14..22].copy_from_slice(&entry[4..12]);
+    let at = 22 + name.len();
+    event[22..at].copy_from_slice(name);
+    event[at..at + 48].copy_from_slice(&entry[16..64]);
+    Ok((event_type, sha384(&event[..at + 48])))
 }
 
 impl MblHeader {
@@ -282,15 +297,8 @@ impl MblHeader {
         let entries = &log[HEADER..];
         let mut hashes = KVec::new();
         for (i, entry) in entries.chunks_exact(ENTRY).enumerate() {
-            let name = Self::event_name(entry, i as u32)?;
-            // SHA-384(domain || type_le || verdict_le || name_z || component_sha384).
-            let mut event = [0u8; 14 + 8 + 64 + 48];
-            event[..14].copy_from_slice(b"AURORA-MBL-V1\0");
-            event[14..22].copy_from_slice(&entry[4..12]);
-            let at = 22 + name.len();
-            event[22..at].copy_from_slice(name);
-            event[at..at + 48].copy_from_slice(&entry[16..64]);
-            hashes.extend_from_slice(&sha384(&event[..at + 48]), GFP_KERNEL)?;
+            let (_, digest) = mbl_event_hash(entry, i as u32)?;
+            hashes.extend_from_slice(&digest, GFP_KERNEL)?;
         }
         if sha384(&hashes) != h.csr_digest {
             return Err(EINVAL);

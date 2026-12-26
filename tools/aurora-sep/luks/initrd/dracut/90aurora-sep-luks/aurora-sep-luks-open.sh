@@ -1,11 +1,13 @@
 #!/usr/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Early-boot staged migration/encrypt/decrypt executor and SEP ANS root unlocker.
+# Early-boot staged migration/encrypt/decrypt executor and SEP verified-boot / ANS root unlocker.
 
 set -euo pipefail
 
 ans_uuid=""
 ans_name="root"
+luks_uuid=""
+luks_name="root"
 boot_spec=""
 allow_discards=""
 
@@ -17,6 +19,12 @@ for arg in $(cat /proc/cmdline); do
 	aurora.sep.ans.name=*)
 		ans_name="${arg#aurora.sep.ans.name=}"
 		;;
+	aurora.sep.luks.uuid=*)
+		luks_uuid="${arg#aurora.sep.luks.uuid=}"
+		;;
+	aurora.sep.luks.name=*)
+		luks_name="${arg#aurora.sep.luks.name=}"
+		;;
 	aurora.sep.boot=*)
 		boot_spec="${arg#aurora.sep.boot=}"
 		;;
@@ -26,9 +34,21 @@ for arg in $(cat /proc/cmdline); do
 	esac
 done
 
+modprobe -q apple_sep || true
 modprobe -q apple_sep_ans || true
 modprobe -q dm_inlinecrypt || true
+modprobe -q dm_crypt || true
 udevadm settle --timeout=15 || true
+
+unseal_latched=""
+lock_unseal() {
+	if [ "$unseal_latched" = yes ]; then
+		return 0
+	fi
+	unseal_latched=yes
+	aurora-sep-luks lock-unseal || true
+}
+trap lock_unseal EXIT
 
 # Run any staged offline root encryption, decryption, or SW <-> ANS migration.
 execute_stage() {
@@ -41,6 +61,7 @@ execute_stage() {
 	# A successful decrypt removed the volume named on this boot's cmdline.
 	if [ "$decrypt" = yes ]; then
 		ans_uuid=""
+		luks_uuid=""
 	fi
 }
 
@@ -80,9 +101,13 @@ run_staged_work() {
 
 run_staged_work
 
-# Unlock the FileVault SEP ANS root volume if configured on kernel cmdline.
-if [ -n "$ans_uuid" ]; then
-	dev="/dev/disk/by-uuid/$ans_uuid"
+unlock_volume() {
+	local vol_uuid="$1"
+	local vol_name="$2"
+	local label="$3"
+	local dev="/dev/disk/by-uuid/$vol_uuid"
+	local open_args=()
+
 	for _ in $(seq 1 60); do
 		[ -b "$dev" ] && break
 		udevadm settle --timeout=1 || true
@@ -94,25 +119,46 @@ if [ -n "$ans_uuid" ]; then
 		exit 1
 	fi
 
-	if [ -b "/dev/mapper/$ans_name" ]; then
-		exit 0
+	if [ -b "/dev/mapper/$vol_name" ]; then
+		return 0
 	fi
 
-	# Try tokens / interactive TTY first; fall back to systemd-ask-password if needed.
-	open_args=()
 	[ -n "$allow_discards" ] && open_args+=("$allow_discards")
 
+	# On a TTY, aurora-sep-luks tries native SEP verified-boot policy first
+	# (including interactive PIN if required), then falls back to passphrase
+	# or recovery key if the boot chain changed.
 	if [ -c /dev/tty ]; then
-		exec aurora-sep-luks open "${open_args[@]}" "$dev" "$ans_name"
-	elif command -v systemd-ask-password >/dev/null 2>&1; then
+		aurora-sep-luks open "${open_args[@]}" "$dev" "$vol_name"
+		return 0
+	fi
+
+	# Headless/Plymouth path: attempt zero-prompt SEP verified-boot unlock
+	# first, then fall back to systemd-ask-password for passphrase/recovery.
+	if aurora-sep-luks open --no-fallback "${open_args[@]}" "$dev" "$vol_name"; then
+		return 0
+	fi
+
+	if command -v systemd-ask-password >/dev/null 2>&1; then
 		for _ in 1 2 3; do
-			if systemd-ask-password --no-tty "Unlock FileVault SEP ANS ($ans_name):" | \
-			   aurora-sep-luks open "${open_args[@]}" --key-file - "$dev" "$ans_name"; then
-				exit 0
+			if systemd-ask-password --no-tty \
+			   "Unlock $label ($vol_name, passphrase or recovery key):" | \
+			   aurora-sep-luks open "${open_args[@]}" --key-file - "$dev" "$vol_name"; then
+				return 0
 			fi
 		done
 		exit 1
-	else
-		exec aurora-sep-luks open "${open_args[@]}" "$dev" "$ans_name"
 	fi
+
+	aurora-sep-luks open "${open_args[@]}" "$dev" "$vol_name"
+}
+
+if [ -n "$ans_uuid" ]; then
+	unlock_volume "$ans_uuid" "$ans_name" "FileVault SEP ANS"
 fi
+
+if [ -n "$luks_uuid" ]; then
+	unlock_volume "$luks_uuid" "$luks_name" "SEP Verified-Boot LUKS2"
+fi
+
+lock_unseal
