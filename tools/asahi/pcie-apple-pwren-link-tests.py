@@ -62,6 +62,18 @@ def extract_setup_port_branch(src: str) -> str:
     )
 
 
+def extract_suspend_arming(src: str) -> str:
+    """What apple_pcie_suspend_noirq() does with a conventional host before a firmware sleep."""
+    sn = extract_function(src, "apple_pcie_suspend_noirq")
+    m = re.search(r"\t\tif \(s2r_reinit\) \{\n.*?\n\t\t\}\n", sn, re.S)
+    if not m:
+        raise RuntimeError("s2r_reinit block in apple_pcie_suspend_noirq not found")
+    return (
+        "static int test_suspend_arming(struct apple_pcie *pcie)\n"
+        "{\n\tbool s2r_reinit = true;\n\n" + m.group(0) + "\treturn 0;\n}"
+    )
+
+
 def build_production(src: str) -> str:
     fns = [
         "apple_pcie_smc_gpio_key",
@@ -74,10 +86,12 @@ def build_production(src: str) -> str:
         "apple_pcie_hib_dev_wakeup_check",
         "apple_pcie_hib_port_wakeup_armed",
         "apple_pcie_hib_arm_commit_pwren",
+        "apple_pcie_hib_arm_commit_quiesce",
         "apple_pcie_hib_phased_ok",
     ]
     return "\n\n".join(
-        [extract_function(src, f) for f in fns] + [extract_setup_port_branch(src)]
+        [extract_function(src, f) for f in fns]
+        + [extract_setup_port_branch(src), extract_suspend_arming(src)]
     )
 
 
@@ -129,6 +143,7 @@ struct device_node {
 	struct device_node *parent;
 	bool supplied;
 	bool wakeup_source;
+	u32 perst_pin;
 };
 
 struct fwnode_handle { int dummy; };
@@ -157,6 +172,23 @@ struct apple_sleep_pcie_pwren {
 	u32 smc_off_val;
 };
 
+struct apple_sleep_pcie_port_quiesce {
+	void *port, *phy, *dbi, *axi2af;
+	unsigned int port_idx;
+	u32 pme_turn_off, port_refclk, port_perst, phy_lane_ctl;
+	int perst_pin;
+	bool perst_active_low, pipe_rst;
+};
+
+struct pci_config_window { char *win; };
+struct of_phandle_args {
+	struct device_node *np;
+	int args_count;
+	u32 args[4];
+};
+
+#define GPIO_ACTIVE_LOW 1
+#define PCIE_ECAM_OFFSET(bus, devfn, where) (((bus) << 20) | ((devfn) << 12) | (where))
 #define pci_is_root_bus(bus) (!(bus)->parent)
 #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
 #define BIT(n) (1U << (n))
@@ -198,6 +230,9 @@ struct apple_pcie_hw {
 	u32 port_perst;
 	u32 pwren_off_ms;
 	u32 pwren_on_ms;
+	u32 port_pme_turn_off;
+	u32 port_refclk;
+	u32 phy_lane_ctl;
 	bool retain_clocks;
 	bool pipe_rst;
 };
@@ -205,6 +240,9 @@ struct apple_pcie_hw {
 struct apple_pcie {
 	struct device *dev;
 	const struct apple_pcie_hw *hw;
+	struct pci_config_window *cfg;
+	void *axi2af;
+	bool hib_saved;
 	struct list_head ports;
 	u32 unpowered_ports;
 	bool managed_sids;
@@ -213,6 +251,7 @@ struct apple_pcie {
 struct apple_pcie_port {
 	struct list_head entry;
 	char *base;
+	char *phy;
 	struct device_node *np;
 	struct gpio_desc *perst;
 	struct gpio_desc *perst_gpio;
@@ -294,6 +333,40 @@ static struct fwnode_handle *of_fwnode_handle(struct device_node *np)
 {
 	return &fake_fwnode;
 }
+
+/* The commit's stop of the ports: which were armed, and what the sleep driver answers */
+static struct apple_sleep_pcie_port_quiesce armed[4];
+static struct device_node *armed_np[4];
+static unsigned int num_armed, num_wake_perst, hib_saves, irqs_enabled;
+static int quiesce_arm_err[4], wake_perst_err[4];
+static bool rc_runs;
+static struct device_node fake_pinctrl;
+
+static int apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
+					     const struct apple_sleep_pcie_port_quiesce *desc)
+{
+	/* As the sleep driver itself: a port that lacks a register block is refused */
+	if (!desc->port || !desc->phy)
+		return -EINVAL;
+	if (quiesce_arm_err[desc->port_idx])
+		return quiesce_arm_err[desc->port_idx];
+	armed_np[num_armed] = perst_np;
+	armed[num_armed++] = *desc;
+	return 0;
+}
+
+static int apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np, int pin, bool active_low)
+{
+	assert(perst_np == &fake_pinctrl && active_low);
+	num_wake_perst++;
+	/* Pins 3 and 5 are those of ports 0 and 2 */
+	return wake_perst_err[pin - 3];
+}
+
+static bool apple_pcie_rc_running(struct apple_pcie *pcie) { return rc_runs; }
+static void apple_pcie_hib_save(struct apple_pcie *pcie) { hib_saves++; pcie->hib_saved = true; }
+/* Not static: a mutation leaves it without a caller */
+void apple_pcie_hib_enable_irqs(struct apple_pcie *pcie) { irqs_enabled++; }
 
 static struct gpio_desc *devm_fwnode_gpiod_get_index(struct device *dev,
 						     struct fwnode_handle *fwnode,
@@ -465,7 +538,20 @@ static struct device_node *of_parse_phandle(struct device_node *np, const char *
 }
 
 static struct device_node *of_node_get(struct device_node *np) { refs++; return np; }
-static void of_node_put(struct device_node *np) { refs--; }
+static void of_node_put(struct device_node *np) { if (np) refs--; }
+
+static int of_parse_phandle_with_args(const struct device_node *np, const char *list,
+				      const char *cells, int index, struct of_phandle_args *args)
+{
+	assert(!strcmp(list, "reset-gpios") && !index);
+	if (!np->perst_pin)
+		return -ENOENT;
+	refs++;
+	*args = (struct of_phandle_args){
+		.np = &fake_pinctrl, .args_count = 2, .args = { np->perst_pin, GPIO_ACTIVE_LOW },
+	};
+	return 0;
+}
 
 static int pci_pwrctrl_create_device(struct device_node *np, struct device *dev)
 {
@@ -802,6 +888,90 @@ int main(void)
 	port2.hib_cold = true;
 	assert(apple_pcie_hib_phased_ok(&pcie) == true);
 
+	/*
+	 * 13. T8152: the PHY that the ports share stops after them, so either every port is armed
+	 *     for its stop or the sleep is refused, whichever step fails at whichever port.
+	 */
+	for (int bad = 0; bad < 7; bad++) {
+		struct pci_config_window cfg = { .win = (char *)0x10000000 };
+		struct apple_pcie_hw t8152 = {
+			.port_perst = 0x82c, .port_pme_turn_off = 0x88, .pipe_rst = true,
+		};
+		struct device_node np0 = { .perst_pin = 3 }, np2 = { .perst_pin = 5 };
+		static char phy[2];
+		int want = 0;
+
+		reset_env();
+		init_pcie(&pcie, &t8152, &dev, &port);
+		memset(&port2, 0, sizeof(port2));
+		list_add_tail(&port2.entry, &pcie.ports);
+		pcie.cfg = &cfg;
+		port.np = &np0;
+		port.phy = &phy[0];
+		port.hib_link_up = true;
+		port2.idx = 2;
+		port2.np = &np2;
+		port2.base = (char *)&reg_space[1];
+		port2.phy = &phy[1];
+		num_armed = num_wake_perst = hib_saves = irqs_enabled = 0;
+		memset(quiesce_arm_err, 0, sizeof(quiesce_arm_err));
+		memset(wake_perst_err, 0, sizeof(wake_perst_err));
+		rc_runs = true;
+		if (bad == 1 || bad == 2)
+			want = quiesce_arm_err[bad == 1 ? 0 : 2] = -ENOSPC;
+		else if (bad == 3 || bad == 4)
+			want = wake_perst_err[bad == 3 ? 0 : 2] = -EINVAL;
+		else if (bad == 5) {
+			port2.phy = NULL;
+			want = -EINVAL;
+		} else if (bad == 6)	/* A root complex that is down: nothing there to stop */
+			rc_runs = port.hib_link_up = false;
+
+		refs = err_calls = 0;
+		assert(test_suspend_arming(&pcie) == want);
+		assert(hib_saves == 1 && !refs);
+		/* A refusal here gets no resume_noirq: the ports' interrupts come back at once */
+		assert(pcie.hib_saved == !want && irqs_enabled == !!want && err_calls == !!want);
+		if (want)
+			continue;
+		assert(num_armed == (bad ? 0 : 2) && num_wake_perst == num_armed);
+		for (unsigned int i = 0; i < num_armed; i++) {
+			assert(armed[i].port_idx == 2 * i && armed_np[i] == &fake_pinctrl);
+			assert(armed[i].port == (i ? port2.base : port.base));
+			assert(armed[i].phy == &phy[i] && armed[i].pipe_rst);
+			assert(armed[i].dbi == cfg.win + 0x10000 * i);
+			assert(armed[i].perst_pin == (int)(3 + 2 * i) && armed[i].perst_active_low);
+			assert(armed[i].port_perst == 0x82c && armed[i].pme_turn_off == 0x88);
+		}
+	}
+
+	/* 14. On the other hosts each port stops on its own: one that isn't armed stays as it is */
+	{
+		struct pci_config_window cfg = { .win = (char *)0x10000000 };
+		struct apple_pcie_hw t8103 = {
+			.port_perst = 0x814, .port_pme_turn_off = 0x8c, .port_refclk = 0x810,
+		};
+		static char phy[2];
+
+		reset_env();
+		init_pcie(&pcie, &t8103, &dev, &port);
+		memset(&port2, 0, sizeof(port2));
+		list_add_tail(&port2.entry, &pcie.ports);
+		pcie.cfg = &cfg;
+		pcie.axi2af = &phy;
+		port.phy = &phy[0];
+		port2.idx = 2;
+		port2.base = (char *)&reg_space[1];
+		port2.phy = &phy[1];
+		port.hib_link_up = port2.hib_link_up = true;
+		num_armed = irqs_enabled = 0;
+		memset(quiesce_arm_err, 0, sizeof(quiesce_arm_err));
+		quiesce_arm_err[0] = -EINVAL;
+		err_calls = 0;
+		assert(!test_suspend_arming(&pcie) && pcie.hib_saved);
+		assert(num_armed == 1 && armed[0].port_idx == 2 && !irqs_enabled && !err_calls);
+	}
+
 	return 0;
 }
 '''
@@ -829,13 +999,17 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
     arm_quiesce_fn = extract_function(src, "apple_pcie_hib_arm_commit_quiesce")
     if "apple_pcie_hib_arm_commit_pwren(pcie);" not in suspend_noirq:
         raise AssertionError("apple_pcie_suspend_noirq must arm commit-only PWREN power-down")
-    if "apple_pcie_hib_arm_commit_quiesce(pcie);" not in suspend_noirq:
+    if "ret = apple_pcie_hib_arm_commit_quiesce(pcie);" not in suspend_noirq:
         raise AssertionError("apple_pcie_suspend_noirq must arm commit-only port quiesce")
     for forbidden in ("gpiod_set_value", "gpiod_direction_output", "PORT_PERST_OFF"):
         if forbidden in arm_fn or forbidden in arm_quiesce_fn or forbidden in suspend_noirq:
             raise AssertionError(f"suspend_noirq must not perform {forbidden} before sleep commit")
     if "apple_pcie_hib_port_wakeup_armed(" in arm_quiesce_fn:
         raise AssertionError("apple_pcie_hib_arm_commit_quiesce must not skip active ports on wakeup state")
+    if "hib_warm_reset" in arm_quiesce_fn:
+        raise AssertionError("apple_pcie_hib_arm_commit_quiesce must stop the T8152 radio's port too")
+    if "bool every_port = pcie->hw->pipe_rst && apple_pcie_rc_running(pcie);" not in arm_quiesce_fn:
+        raise AssertionError("apple_pcie_hib_arm_commit_quiesce must stop T8152 ports without a link too")
 
     if "#define PORT_T8103_PME_TURN_OFF\t\t0x0008c" not in src:
         raise AssertionError("PORT_T8103_PME_TURN_OFF must be defined as 0x0008c")
@@ -1015,6 +1189,42 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         old = "\t\twritel(~0U, q->port + APCIE_PORT_INTMSK);"
         assert old in sleep_src
         return src, sleep_src.replace(old, "\t\twritel(APCIE_PORT_INT_LINK, q->port + APCIE_PORT_INTMSK);", 1), smc_src
+    if mutation == "skip-t8152-radio-port":
+        old = "\t\tif (!ret)\n\t\t\tret = apple_sleep_pcie_port_quiesce_arm(perst_np, &desc);"
+        assert old in src
+        return src.replace(old, "\t\tif (!ret && port->idx)\n\t\t\tret = apple_sleep_pcie_port_quiesce_arm(perst_np, &desc);", 1), sleep_src, smc_src
+    if mutation == "ignore-t8152-arm-error":
+        old = "\t\tif (!ret)\n\t\t\tret = apple_sleep_pcie_port_quiesce_arm(perst_np, &desc);"
+        assert old in src
+        return src.replace(old, "\t\tif (!ret)\n\t\t\tapple_sleep_pcie_port_quiesce_arm(perst_np, &desc);", 1), sleep_src, smc_src
+    if mutation == "ignore-t8152-wake-perst-error":
+        old = "\t\t\tret = apple_sleep_pcie_wake_perst_arm(perst_np,"
+        assert old in src
+        return src.replace(old, "\t\t\tapple_sleep_pcie_wake_perst_arm(perst_np,", 1), sleep_src, smc_src
+    if mutation == "skip-t8152-port-without-phy":
+        old = "\t\tif (!(port->hib_link_up || every_port))\n"
+        assert old in src
+        return src.replace(old, "\t\tif (!(port->hib_link_up || every_port) || !port->phy)\n", 1), sleep_src, smc_src
+    if mutation == "refuse-for-any-host":
+        old = "\t\tif (ret && pcie->hw->pipe_rst) {\n"
+        assert old in src
+        return src.replace(old, "\t\tif (ret) {\n", 1), sleep_src, smc_src
+    if mutation == "refuse-with-irqs-off":
+        old = "\t\t\t\tapple_pcie_hib_enable_irqs(pcie);\n\t\t\t\treturn ret;\n"
+        assert old in src
+        return src.replace(old, "\t\t\t\treturn ret;\n", 1), sleep_src, smc_src
+    if mutation == "partial-t8152-port-stop":
+        old = "\t\t\tsleep_gen4_port_disable(q->port, q->port_perst, q->phy, q->dbi, false,\n\t\t\t\t\t\t&step);"
+        assert old in sleep_src
+        return src, sleep_src.replace(old, "\t\t\twritel(BIT(16), q->port + q->port_perst);\n\t\t\tif (!q->pipe_rst)\n\t" + old, 1), smc_src
+    if mutation == "t8152-reset-before-idle":
+        old = "\twritel(readl(perst) | BIT(24), perst);\n"
+        assert old in sleep_src
+        return src, sleep_src.replace(old, "\twritel(readl(perst) | BIT(16), perst);\n" + old, 1), smc_src
+    if mutation == "t8152-perst-by-constant":
+        old = "\tvoid __iomem *perst = port + port_perst;\n"
+        assert old in sleep_src
+        return src, sleep_src.replace(old, "\tvoid __iomem *perst = port + RADIO_PORT_PERST;\n", 1), smc_src
     raise ValueError(f"unknown mutation {mutation}")
 
 
@@ -1037,7 +1247,10 @@ def resolve_port_define(src: str, name: str) -> str:
 
 
 def build_quiesce_harness(src: str, sleep_src: str) -> str:
-    quiesce_fn = extract_function(sleep_src, "apple_sleep_pcie_ports_quiesce")
+    quiesce_fn = "\n\n".join(
+        extract_function(sleep_src, name)
+        for name in ("sleep_port_poll", "sleep_gen4_port_disable", "apple_sleep_pcie_ports_quiesce")
+    )
     quiesce_fn = quiesce_fn.replace(" __iomem", "")
     t8103_sym = extract_hw_field(src, "t8103_hw", "port_pme_turn_off")
     t8103_s2r_sym = extract_hw_field(src, "t8103_s2r_hw", "port_pme_turn_off")
@@ -1065,6 +1278,27 @@ typedef uint32_t u32;
 #define BIT(n) (1U << (n))
 #define GENMASK(h, l) (((~0U) - (1U << (l)) + 1) & (~0U >> (31 - (h))))
 #define FIELD_PREP(mask, val) (((u32)(val) << __builtin_ctz(mask)) & (mask))
+#define FIELD_GET(mask, val) (((val) & (mask)) >> __builtin_ctz(mask))
+
+#define RADIO_PORT_INTSTAT		0x100
+#define RADIO_PORT_PIPE_STS		0xa8
+#define RADIO_PORT_PERST_GUARD		0x13c
+#define RADIO_PORT_LINKSTS		0x208
+#define RADIO_PORT_LINKSTS_PHY_ALL0	BIT(12)
+#define RADIO_PORT_APPCLK		0x800
+#define RADIO_PORT_STATUS		0x804
+#define RADIO_PORT_STATUS_RESET		BIT(2)
+#define RADIO_PORT_OUTS_TRANS		0x820
+#define RADIO_PORT_PERST		0x82c
+#define RADIO_LANE_REQ0			BIT(0)
+#define RADIO_LANE_REQ1			BIT(1)
+#define RADIO_LANE_HOLD			BIT(4)
+#define RADIO_LANE_EN0			BIT(9)
+#define RADIO_LANE_EN1			BIT(10)
+#define RADIO_LANE_CGEN			BIT(31)
+#define RADIO_CFG_DEBUG0		0x728
+#define RADIO_CFG_LTSSM			GENMASK(5, 0)
+#define RADIO_CFG_LTSSM_L1_IDLE		0x14
 
 #define APCIE_PORT_INTSTAT		0x100
 #define APCIE_PORT_INTMSK		0x104
@@ -1105,6 +1339,7 @@ typedef uint32_t u32;
 struct apple_sleep_pcie_port_quiesce {
 	void *port;
 	void *phy;
+	void *dbi;
 	void *axi2af;
 	unsigned int port_idx;
 	u32 pme_turn_off;
@@ -1134,10 +1369,20 @@ struct apple_sleep {
 	unsigned int pcie_quiesce_l2_ok;
 	unsigned int pcie_quiesce_l2_timeout;
 	u32 pcie_quiesce_l2_timeout_mask;
+	const char *pcie_quiesce_step;
+	unsigned int pcie_quiesce_step_port;
 };
 
 static u32 sim_port_regs[0x400];
 static u32 sim_phy_regs[0x10];
+static u32 sim_dbi_regs[0x200];
+/* Every value the port's PERST# word took, in order, and on T8152 whether each step was allowed */
+static u32 sim_perst_off;
+static u32 sim_perst_log[16];
+static unsigned int sim_nperst;
+static u32 sim_l2_linksts;
+static bool sim_reset_without_ack;
+static bool sim_appclk_off_before_lane;
 static u32 sim_axi_regs[0x200];
 static u32 sim_pin_regs[0x100];
 static u32 sim_active_pme_off;
@@ -1181,7 +1426,7 @@ static u32 sim_readl(const void *addr)
 			return BIT(4);
 		}
 		if (off == APCIE_PORT_LINKSTS && sim_l2_armed) {
-			sim_port_regs[off / 4] = 0x99000345U;
+			sim_port_regs[off / 4] = sim_l2_linksts;
 			sim_port_regs[APCIE_PORT_INTSTAT / 4] |= BIT(9);
 		}
 		return sim_port_regs[off / 4];
@@ -1192,6 +1437,9 @@ static u32 sim_readl(const void *addr)
 	if (p >= (uintptr_t)sim_axi_regs &&
 	    p < (uintptr_t)sim_axi_regs + sizeof(sim_axi_regs))
 		return sim_axi_regs[(p - (uintptr_t)sim_axi_regs) / 4];
+	if (p >= (uintptr_t)sim_dbi_regs &&
+	    p < (uintptr_t)sim_dbi_regs + sizeof(sim_dbi_regs))
+		return sim_dbi_regs[(p - (uintptr_t)sim_dbi_regs) / 4];
 	if (p >= (uintptr_t)sim_pin_regs &&
 	    p < (uintptr_t)sim_pin_regs + sizeof(sim_pin_regs))
 		return sim_pin_regs[(p - (uintptr_t)sim_pin_regs) / 4];
@@ -1235,7 +1483,7 @@ static void sim_writel(u32 val, void *addr)
 			sim_port_regs[off / 4] &= ~val;
 			return;
 		}
-		if (off == 0x814 || off == 0x82c) {
+		if (off == sim_perst_off) {
 			sim_last_perst_written = val;
 			if (!(sim_axi_regs[SLEEP_PCIE_AXI2AF_CTRL / 4] &
 			      SLEEP_PCIE_AXI2AF_GUARD))
@@ -1244,11 +1492,22 @@ static void sim_writel(u32 val, void *addr)
 				sim_intmsk_masked_all_at_perst = true;
 			/* PERST#/PIPE_RST latches LINK_DOWN (bit 14) */
 			sim_port_regs[APCIE_PORT_INTSTAT / 4] |= BIT(14);
+			assert(sim_nperst < 16);
+			sim_perst_log[sim_nperst++] = val;
+			if ((val & BIT(16)) &&
+			    !(sim_port_regs[RADIO_PORT_PIPE_STS / 4] & BIT(16)))
+				sim_reset_without_ack = true;
+			/* The lane acknowledges the idle request */
+			if (val & BIT(24))
+				sim_port_regs[RADIO_PORT_PIPE_STS / 4] |= BIT(16);
 		}
 		sim_port_regs[off / 4] = val;
-		if (off == APCIE_PORT_APPCLK && !(val & APCIE_PORT_APPCLK_EN))
+		if (off == APCIE_PORT_APPCLK && !(val & APCIE_PORT_APPCLK_EN)) {
 			sim_port_regs[SLEEP_PCIE_PORT_STATUS / 4] &=
-				~SLEEP_PCIE_PORT_STATUS_BUSY;
+				~(SLEEP_PCIE_PORT_STATUS_BUSY | BIT(0));
+			if (sim_phy_regs[0] & (APCIE_PHY_CTRL_CLK0REQ | APCIE_PHY_CTRL_CLK1REQ))
+				sim_appclk_off_before_lane = true;
+		}
 		return;
 	}
 	if (p >= (uintptr_t)sim_phy_regs &&
@@ -1282,6 +1541,8 @@ static void sim_writel(u32 val, void *addr)
 	} \
 	__ret; \
 })
+#define read_poll_timeout_atomic(op, val, cond, delay_us, timeout_us, before, addr) \
+	readl_poll_timeout_atomic(addr, val, cond, delay_us, timeout_us)
 
 /*QUIESCE_PROD*/
 
@@ -1291,6 +1552,12 @@ static void sim_reset(u32 active_pme_off, u32 perst_off)
 	memset(sim_phy_regs, 0, sizeof(sim_phy_regs));
 	memset(sim_axi_regs, 0, sizeof(sim_axi_regs));
 	memset(sim_pin_regs, 0, sizeof(sim_pin_regs));
+	memset(sim_dbi_regs, 0, sizeof(sim_dbi_regs));
+	sim_nperst = 0;
+	sim_perst_off = perst_off;
+	sim_reset_without_ack = false;
+	sim_appclk_off_before_lane = false;
+	sim_l2_linksts = 0x99000345U;
 	sim_active_pme_off = active_pme_off;
 	sim_pme_writes_88 = 0;
 	sim_pme_writes_8c = 0;
@@ -1390,28 +1657,63 @@ int main(void)
 	assert(s.pcie_quiesce_l2_timeout_mask == BIT(0));
 	assert(sim_pme_writes_88 == 1 && sim_pme_writes_8c == 0);
 
-	/* 4. Gen4 T8152 keeps +0x88 and reaches L2 with PIPE reset */
-	sim_reset(0x88, 0x82c);
-	memset(&s, 0, sizeof(s));
-	s.soc = &soc;
-	s.npcie_quiesce = 1;
-	s.pcie_quiesce[0] = (struct apple_sleep_pcie_port_quiesce){
-		.port = sim_port_regs,
-		.phy = sim_phy_regs,
-		.port_idx = 2,
-		.pme_turn_off = SIM_T8152_HW_PME_OFF,
-		.port_refclk = 0,
-		.port_perst = 0x82c,
-		.perst_pin = -1,
-		.pipe_rst = true,
-	};
-	apple_sleep_pcie_ports_quiesce(&s);
-	assert(s.pcie_quiesce_l2_ok == 1);
-	assert(s.pcie_quiesce_l2_timeout == 0);
-	assert(sim_pme_writes_88 == 1 && sim_pme_writes_8c == 0);
-	assert(sim_last_perst_written == BIT(16));
-	assert(sim_intmsk_masked_all_at_perst);
-	assert((sim_port_regs[APCIE_PORT_INTSTAT / 4] & BIT(14)) == 0);
+	/*
+	 * 4. Gen4 T8152 keeps +0x88, reaches L2 and is stopped whole: the lane idle before its
+	 * PIPE reset, then its clocks, then the port's. 5. So is the radio's port when a write
+	 * is stuck in it (PORT_STATUS bit 2 clear), and the report names that wait. LINKSTS bit
+	 * 12 (PHY_STATUS_ALL0) is never set here: unlike T8142's, T8152's stop doesn't wait for it.
+	 * 6. The port's PERST# word is where its host says, not where T8142's is.
+	 */
+	for (int run = 0; run < 3; run++) {
+		static const u32 perst[] = {
+			0x01000001, 0x01010001, 0x01010000, 0x00010000,
+		};
+		const u32 perst_off = run == 2 ? 0x830 : 0x82c;
+		const bool stuck = run == 1;
+
+		sim_reset(0x88, perst_off);
+		sim_l2_linksts = 0x9b000041U;
+		sim_port_regs[APCIE_PORT_LINKSTS / 4] = 0x9b000001U;
+		sim_port_regs[SLEEP_PCIE_PORT_STATUS / 4] = stuck ? 0x9U : 0xdU;
+		sim_port_regs[RADIO_PORT_PIPE_STS / 4] = 0x1U;
+		sim_phy_regs[0] = 0xe300066fU;
+		sim_dbi_regs[RADIO_CFG_DEBUG0 / 4] = 0x15U;
+		memset(&s, 0, sizeof(s));
+		s.soc = &soc;
+		s.npcie_quiesce = 1;
+		s.pcie_quiesce[0] = (struct apple_sleep_pcie_port_quiesce){
+			.port = sim_port_regs,
+			.phy = sim_phy_regs,
+			.dbi = sim_dbi_regs,
+			.port_idx = stuck ? 0 : 2,
+			.pme_turn_off = SIM_T8152_HW_PME_OFF,
+			.port_refclk = 0,
+			.port_perst = perst_off,
+			.perst_pin = -1,
+			.pipe_rst = true,
+		};
+		apple_sleep_pcie_ports_quiesce(&s);
+		assert(s.pcie_quiesce_l2_ok == 1);
+		assert(s.pcie_quiesce_l2_timeout == 0);
+		assert(sim_pme_writes_88 == 1 && sim_pme_writes_8c == 0);
+		assert(sim_nperst == 4 && !memcmp(sim_perst_log, perst, sizeof(perst)));
+		assert(run < 2 || !sim_port_regs[RADIO_PORT_PERST / 4]);
+		assert(!sim_reset_without_ack && !sim_appclk_off_before_lane);
+		assert(sim_last_perst_written == BIT(16));
+		assert(sim_intmsk_masked_all_at_perst);
+		assert((sim_port_regs[APCIE_PORT_INTSTAT / 4] & BIT(14)) == 0);
+		assert(!(sim_port_regs[APCIE_PORT_APPCLK / 4] & APCIE_PORT_APPCLK_EN));
+		assert(!(sim_port_regs[APCIE_PORT_PERST_GUARD / 4] & BIT(8)));
+		/* The lane's clocks off; bit 30 stays, and 3:2 are status */
+		assert((sim_phy_regs[0] & ~0xcU) == 0x63000070U);
+		if (stuck) {
+			assert(s.pcie_quiesce_step &&
+			       !strcmp(s.pcie_quiesce_step, "PORT_STS link reset"));
+			assert(s.pcie_quiesce_step_port == 0);
+		} else {
+			assert(!s.pcie_quiesce_step);
+		}
+	}
 
 	return 0;
 }
@@ -1441,6 +1743,15 @@ def main() -> int:
         "drop-t8112-s2r-noirq",
         "quiesce-intmskset-only",
         "quiesce-mask-aer-only",
+        "skip-t8152-radio-port",
+        "ignore-t8152-arm-error",
+        "ignore-t8152-wake-perst-error",
+        "skip-t8152-port-without-phy",
+        "refuse-for-any-host",
+        "refuse-with-irqs-off",
+        "partial-t8152-port-stop",
+        "t8152-reset-before-idle",
+        "t8152-perst-by-constant",
     ])
     args = ap.parse_args()
 
@@ -1473,7 +1784,7 @@ def main() -> int:
             qr = subprocess.run([str(qexe)], capture_output=True, text=True)
             if qr.returncode != 0:
                 raise AssertionError(f"quiesce test binary failed: {qr.stderr.strip()}")
-            print("4 pcie-apple commit-quiesce L2 tests PASS")
+            print("6 pcie-apple commit-quiesce tests PASS")
     except AssertionError as e:
         print(f"Assertion failed: {e}", file=sys.stderr)
         return 1

@@ -28,6 +28,34 @@
 #define T8152_PSD_SLOT_EACC		2
 #define T8152_PSD_TIMEOUT_US		10000
 
+/*
+ * The words that stop and start the shared PCIe block. In "phy-block" the
+ * AUS5 PHY's control words; in "cio3pll" the PHY's power gate, with its always-on part from
+ * +0x400; in "clkgen" a second PLL word; in "rc" the start of the root complex's time base,
+ * which is at other offsets than T8142's. The names are ours.
+ */
+#define T8152_PHY_CTRL			0x20000
+#define T8152_PHY_CTRL_RUN		BIT(21)
+#define T8152_PHY_RESET			0x20004
+#define T8152_PHY_RESET_RELEASE		BIT(4)
+#define T8152_PHY_RESET_HOLD		BIT(5)
+#define T8152_PHY_RESET_STAT		0x20008
+#define T8152_PHY_RESET_STAT_RELEASED	BIT(4)
+#define T8152_AUS5_GATE			0x00c
+#define T8152_AUS5_GATE_CLOSE		BIT(0)
+#define T8152_AUS5_AON_PG		0x40c
+#define T8152_AUS5_AON_PG_CLOSED	BIT(0)	/* 0 while the PHY runs and after a power loss */
+#define T8152_AUS5_AON_PHY		0x410
+#define T8152_AUS5_AON_PHY_ON		BIT(0)
+#define T8152_CLK_PLL2			0x800
+#define T8152_CLK_PLL2_ON		(BIT(0) | BIT(2))
+#define T8152_RC_TIMEBASE		0x48
+#define T8152_RC_TIMEBASE_EN		BIT(0)
+#define T8152_RC_TIMEBASE_CFG		0x4c
+#define T8152_RC_TIMEBASE_CFG_RUN	0x140	/* what the block runs with after a boot */
+#define T8152_RC_TIMEBASE_STAT		0x50
+#define T8152_RC_TIMEBASE_STAT_READY	BIT(0)
+
 /* Real T8152 AP wake sources from ADT /arm-io/soc-misc (soc-misc,t8152). */
 static const struct apple_sleep_wake_name t8152_wake_names[] = {
 	{ 5, "AOP.CPUWakeupAP" }, { 35, "AOP.OutboxNotEmpty" },
@@ -122,10 +150,16 @@ static u32 t8152_psd_dbg_id;
 static u8 t8152_psd_disp_rem[3];	/* read-only non-P6 counts: dcp, dcpext0, dcpext1 */
 static u32 t8152_apcie_lane_cfg;
 static bool t8152_apcie_lane_cfg_valid;
-static u32 t8152_apcie_rc_saved[4]; /* +0x4c, +0x50, +0x64, +0x68 */
-static u32 t8152_apcie_reg7_saved[7]; /* 0x38d990400 +0/10/4c, +800 +28/5c, +1000 +0/38 */
 static u32 t8152_apcie_axi_saved[2];
 static bool t8152_apcie_axi_valid;
+/*
+ * The shared block's stop: bit 7 it ran, and the waits that timed out: bit 0 the PHY's reset,
+ * bits 1 and 2 its power gate reading open before the close and closed after it, bit 3 the PLLs
+ */
+#define T8152_APCIE_STOP_RAN		BIT(7)
+static u8 t8152_apcie_stopped;
+/* The last wake found the block as the stop had left it, and nothing has touched it since */
+static bool t8152_apcie_left_stopped;
 static int t8152_apcie_prep_ret;
 
 static bool t8152_macos_off_at_commit(u32 offset)
@@ -287,6 +321,112 @@ static void t8152_psd_restore(struct apple_sleep *s)
 	}
 }
 
+/* For the PCIe host, see <linux/soc/apple/sleep.h> */
+bool apple_sleep_pcie_left_stopped(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_pcie_left_stopped);
+	return READ_ONCE(t8152_apcie_left_stopped);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_pcie_left_stopped);
+
+/* What the start after the wake puts back, read while the root complex runs */
+static void t8152_apcie_save(struct apple_sleep *s)
+{
+	/* Nothing runs there: what the sleep before saved is still right */
+	if (t8152_apcie_left_stopped)
+		return;
+	t8152_apcie_lane_cfg = 0;
+	t8152_apcie_lane_cfg_valid = false;
+	if (s->apcie_rc &&
+	    (readl(s->apcie_rc + T8152_RC_TIMEBASE_STAT) & T8152_RC_TIMEBASE_STAT_READY)) {
+		t8152_apcie_lane_cfg = readl(s->apcie_rc + APCIE_RC_ZERO);
+		t8152_apcie_lane_cfg_valid = true;
+	}
+	if (s->apcie_axi) {
+		t8152_apcie_axi_saved[0] = readl(s->apcie_axi + APCIE_AXI_EN0);
+		t8152_apcie_axi_saved[1] = readl(s->apcie_axi + APCIE_AXI_EN1);
+		t8152_apcie_axi_valid = true;
+	}
+}
+
+/* A wait that times out is noted, and the stop goes on. */
+static void t8152_apcie_stop_wait(void __iomem *reg, u32 mask, u32 want, unsigned int step)
+{
+	u32 val;
+
+	if (readl_poll_timeout_atomic(reg, val, (val & mask) == want, 1, APCIE_POLL_US))
+		t8152_apcie_stopped |= BIT(step);
+}
+
+/* The PHY's common block off and the PHY into reset */
+static int t8152_apcie_phy_off(struct apple_sleep *s)
+{
+	void __iomem *phy = s->apcie_phy;
+	u32 val;
+
+	writel(readl(phy + APCIE_PHY_COMMON) & ~BIT(0), phy + APCIE_PHY_COMMON);
+	writel(readl(phy + T8152_PHY_CTRL) & ~T8152_PHY_CTRL_RUN, phy + T8152_PHY_CTRL);
+	writel(readl(phy + T8152_PHY_RESET) | T8152_PHY_RESET_HOLD, phy + T8152_PHY_RESET);
+	writel(readl(phy + T8152_PHY_RESET) & ~T8152_PHY_RESET_RELEASE, phy + T8152_PHY_RESET);
+	return readl_poll_timeout_atomic(phy + T8152_PHY_RESET_STAT, val,
+					 !(val & T8152_PHY_RESET_STAT_RELEASED), 1, APCIE_POLL_US);
+}
+
+/*
+ * The shared PCIe block's stop on the last CPU, after every port's
+ * (apple_sleep_pcie_ports_quiesce()): the PHY off, its power gate closed, the PLLs off, the
+ * AXI enables cleared. The block's power words stay on. Nothing may read the PHY from here
+ * until the power loss has opened its gate again.
+ */
+static void t8152_apcie_stop(struct apple_sleep *s)
+{
+	void __iomem *aus5 = s->apcie_cio3pll, *axi = s->apcie_axi;
+	void __iomem *clk = s->apcie_clkgen;
+	unsigned int i;
+	u32 val;
+
+	t8152_apcie_stopped = 0;
+	if (t8152_apcie_left_stopped)
+		return;
+	if (!t8152_apcie_lane_cfg_valid || !s->apcie_phy || !aus5 || !clk || !axi)
+		return;
+	/*
+	 * A port that was not stopped still needs the PHY. With none armed the host's driver is
+	 * not bound, and the ports run as the loader left them.
+	 */
+	if (!s->npcie_quiesce)
+		return;
+	for (i = 0; i < s->npcie_quiesce; i++)
+		if (readl(s->pcie_quiesce[i].port + APCIE_PORT_APPCLK) & APCIE_PORT_APPCLK_EN)
+			return;
+	t8152_apcie_stopped = T8152_APCIE_STOP_RAN;
+
+	udelay(10);
+	if (t8152_apcie_phy_off(s))
+		t8152_apcie_stopped |= BIT(0);
+
+	writel(readl(aus5 + T8152_AUS5_AON_PHY) & ~T8152_AUS5_AON_PHY_ON,
+	       aus5 + T8152_AUS5_AON_PHY);
+	t8152_apcie_stop_wait(aus5 + T8152_AUS5_AON_PG, T8152_AUS5_AON_PG_CLOSED, 0, 1);
+	writel(readl(aus5 + T8152_AUS5_GATE) | T8152_AUS5_GATE_CLOSE, aus5 + T8152_AUS5_GATE);
+	t8152_apcie_stop_wait(aus5 + T8152_AUS5_AON_PG, T8152_AUS5_AON_PG_CLOSED,
+			      T8152_AUS5_AON_PG_CLOSED, 2);
+
+	/* T8142's sequence (sleep_apcie_gen4_pll_off()), its first writes in one here */
+	val = readl(clk + APCIE_CLK_CTRL);
+	val |= APCIE_GEN4_CLK_HOLD | APCIE_CLK_OFF;
+	val &= ~(APCIE_CLK_RUN | APCIE_GEN4_CLK_EN);
+	writel(val, clk + APCIE_CLK_CTRL);
+	t8152_apcie_stop_wait(clk + APCIE_CLK_CTRL, APCIE_CLK_BUSY, 0, 3);
+	writel(readl(clk + APCIE_CLK_CTRL) | APCIE_CLK_OFF2, clk + APCIE_CLK_CTRL);
+	val = readl(clk + APCIE_CLK_CTRL);
+	writel((val & ~APCIE_CLK_OFF) | APCIE_GEN4_CLK_EN, clk + APCIE_CLK_CTRL);
+	writel(readl(clk + T8152_CLK_PLL2) & ~T8152_CLK_PLL2_ON, clk + T8152_CLK_PLL2);
+
+	writel(readl(axi + APCIE_AXI_EN0) & ~BIT(0), axi + APCIE_AXI_EN0);
+	writel(readl(axi + APCIE_AXI_EN1) & ~BIT(0), axi + APCIE_AXI_EN1);
+}
+
 /*
  * T8152 PMGR2 leaves ATC0_COMMON (0x960) and ANS (0x8a0) to PSD firmware
  * (no_ps = 1), and marks PMP (0x1540) no-shutdown in the ADT (PMP sleeps over
@@ -299,6 +439,9 @@ static void t8152_lower_io(struct apple_sleep *s)
 	t8132_clean_ram();
 	sleep_note(s, 0x62);
 	t8142_extra_lower(s);
+	sleep_note(s, 0x69);
+	t8152_apcie_save(s);
+	t8152_apcie_stop(s);
 	s->atc0_saved[0] = readl(s->ps_aon + T8152_PS_AON_ATC0_USB);
 	s->atc0_saved[1] = readl(s->ps_aon + T8152_PS_AON_ATC0_USB_AON);
 	if (!(s->ps_keep_mask & BIT(3))) {
@@ -395,14 +538,12 @@ static void t8152_pre_commit(struct apple_sleep *s)
 			 (unsigned long)(&t8152_apcie_lane_cfg + 1));
 	dcache_clean_poc((unsigned long)&t8152_apcie_lane_cfg_valid,
 			 (unsigned long)(&t8152_apcie_lane_cfg_valid + 1));
-	dcache_clean_poc((unsigned long)t8152_apcie_rc_saved,
-			 (unsigned long)t8152_apcie_rc_saved + sizeof(t8152_apcie_rc_saved));
-	dcache_clean_poc((unsigned long)t8152_apcie_reg7_saved,
-			 (unsigned long)t8152_apcie_reg7_saved + sizeof(t8152_apcie_reg7_saved));
 	dcache_clean_poc((unsigned long)t8152_apcie_axi_saved,
 			 (unsigned long)t8152_apcie_axi_saved + sizeof(t8152_apcie_axi_saved));
 	dcache_clean_poc((unsigned long)&t8152_apcie_axi_valid,
 			 (unsigned long)(&t8152_apcie_axi_valid + 1));
+	dcache_clean_poc((unsigned long)&t8152_apcie_stopped,
+			 (unsigned long)(&t8152_apcie_stopped + 1));
 	if (s->pins_saved && s->npins)
 		dcache_clean_poc((unsigned long)s->pins_saved,
 				 (unsigned long)(s->pins_saved + s->npins));
@@ -426,32 +567,6 @@ static void t8152_last_mile(struct apple_sleep *s)
 
 	/* Snapshot memory controllers before tearing them down. */
 	t8142_mem_save(s);
-
-	/* Snapshot internal APCIe RC lane-cfg while the RC is still powered. */
-	t8152_apcie_lane_cfg = 0;
-	t8152_apcie_lane_cfg_valid = false;
-	if (s->apcie_rc && (readl(s->apcie_rc + APCIE_RC_READY_START) & BIT(0))) {
-		t8152_apcie_lane_cfg = readl(s->apcie_rc + APCIE_RC_ZERO);
-		t8152_apcie_rc_saved[0] = readl(s->apcie_rc + 0x4c);
-		t8152_apcie_rc_saved[1] = readl(s->apcie_rc + 0x50);
-		t8152_apcie_rc_saved[2] = readl(s->apcie_rc + 0x64);
-		t8152_apcie_rc_saved[3] = readl(s->apcie_rc + 0x68);
-		t8152_apcie_lane_cfg_valid = true;
-	}
-	if (s->apcie_cio3pll) {
-		t8152_apcie_reg7_saved[0] = readl(s->apcie_cio3pll + 0x400);
-		t8152_apcie_reg7_saved[1] = readl(s->apcie_cio3pll + 0x410);
-		t8152_apcie_reg7_saved[2] = readl(s->apcie_cio3pll + 0x44c);
-		t8152_apcie_reg7_saved[3] = readl(s->apcie_cio3pll + 0x828);
-		t8152_apcie_reg7_saved[4] = readl(s->apcie_cio3pll + 0x85c);
-		t8152_apcie_reg7_saved[5] = readl(s->apcie_cio3pll + 0x1000);
-		t8152_apcie_reg7_saved[6] = readl(s->apcie_cio3pll + 0x1038);
-	}
-	if (s->apcie_axi) {
-		t8152_apcie_axi_saved[0] = readl(s->apcie_axi + APCIE_AXI_EN0);
-		t8152_apcie_axi_saved[1] = readl(s->apcie_axi + APCIE_AXI_EN1);
-		t8152_apcie_axi_valid = true;
-	}
 
 	/* Secondary WDT off (0x3082b8008 = 0) and PMC voter 1 = 0 (0x302804000). */
 	writel(0, s->aon_misc + 0x08);
@@ -535,6 +650,7 @@ static void t8152_last_mile(struct apple_sleep *s)
 	 *  +8..+11: blocking_slot (lo, hi), active_count (lo, hi)
 	 *  +12..+15: psd_lowered, psd_fail_mask, sep_ps_lo, sep_ps_hi
 	 *  +16..+20: first_fail_slot, first_fail_st, psd_dbg_assert_lo, psd_dbg_id_lo, alarm_ok
+	 *  +21..+22: cpus_stop_ret, apcie_stopped
 	 */
 	if (sleep_notes_on(s)) {
 		u32 sep_ps = readl(s->ps + soc->ps.sep);
@@ -560,6 +676,7 @@ static void t8152_last_mile(struct apple_sleep *s)
 		sleep_note_at(s, 19, t8152_psd_dbg_id & 0xff);
 		sleep_note_at(s, 20, t8142_alarm_ok);
 		sleep_note_at(s, 21, (u8)s->cpus_stop_ret);
+		sleep_note_at(s, 22, t8152_apcie_stopped);
 	}
 
 	/* Save OS-managed PS words and clear the 8 AON wake-time words. */
@@ -569,6 +686,66 @@ static void t8152_last_mile(struct apple_sleep *s)
 			writel(0, s->aon_misc + 0x1000 + 4 * i);
 	}
 	sleep_note(s, 0x65);
+}
+
+/*
+ * The shared PCIe block's start after the wake: the PHY on in its always-on part, the loader's
+ * PHY table, the PHY out of reset, its common block on, then the lane setup and the root
+ * complex's time base. The ports stay in reset until pcie-apple sets them up.
+ *
+ * This relies on the power loss, which opens the PHY's power gate and brings the PLLs back. If
+ * the gate still reads closed, the block kept its power. It is left alone then: the PHY can't
+ * be read behind the gate, and how the PLLs start again in place isn't known.
+ */
+static int t8152_apcie_start(struct apple_sleep *s)
+{
+	void __iomem *phy = s->apcie_phy, *rc = s->apcie_rc, *axi = s->apcie_axi;
+	void __iomem *aus5 = s->apcie_cio3pll;
+	bool closed;
+	u32 val;
+	int ret;
+
+	closed = aus5 && (readl(aus5 + T8152_AUS5_AON_PG) & T8152_AUS5_AON_PG_CLOSED);
+	WRITE_ONCE(t8152_apcie_left_stopped, closed);
+	if (closed)
+		return -ESHUTDOWN;
+	if (aus5)
+		writel(readl(aus5 + T8152_AUS5_AON_PHY) | T8152_AUS5_AON_PHY_ON,
+		       aus5 + T8152_AUS5_AON_PHY);
+	if (axi && t8152_apcie_axi_valid) {
+		if (readl(axi + APCIE_AXI_EN0) != t8152_apcie_axi_saved[0])
+			writel(t8152_apcie_axi_saved[0], axi + APCIE_AXI_EN0);
+		if (readl(axi + APCIE_AXI_EN1) != t8152_apcie_axi_saved[1])
+			writel(t8152_apcie_axi_saved[1], axi + APCIE_AXI_EN1);
+	}
+
+	/* A commit that left the PHY running: from reset all the same */
+	if (readl(phy + T8152_PHY_RESET_STAT) & T8152_PHY_RESET_STAT_RELEASED) {
+		ret = t8152_apcie_phy_off(s);
+		if (ret)
+			return ret;
+	}
+
+	if (s->apcie_phy_tunable)
+		apple_tunable_apply(phy, s->apcie_phy_tunable);
+
+	writel(readl(phy + T8152_PHY_RESET) | T8152_PHY_RESET_RELEASE, phy + T8152_PHY_RESET);
+	ret = readl_poll_timeout_atomic(phy + T8152_PHY_RESET_STAT, val,
+					val & T8152_PHY_RESET_STAT_RELEASED, 1, APCIE_POLL_US);
+	if (ret)
+		return ret;
+	writel(readl(phy + T8152_PHY_RESET) & ~T8152_PHY_RESET_HOLD, phy + T8152_PHY_RESET);
+	writel(readl(phy + T8152_PHY_CTRL) | T8152_PHY_CTRL_RUN, phy + T8152_PHY_CTRL);
+	writel(readl(phy + APCIE_PHY_COMMON) | BIT(0), phy + APCIE_PHY_COMMON);
+
+	/* Reads 0x103 after a wake: all lanes on port 0 */
+	if (t8152_apcie_lane_cfg_valid)
+		writel(t8152_apcie_lane_cfg, rc + APCIE_RC_ZERO);
+	writel(T8152_RC_TIMEBASE_CFG_RUN, rc + T8152_RC_TIMEBASE_CFG);
+	writel(readl(rc + T8152_RC_TIMEBASE) | T8152_RC_TIMEBASE_EN, rc + T8152_RC_TIMEBASE);
+
+	return readl_poll_timeout_atomic(rc + T8152_RC_TIMEBASE_STAT, val,
+					 val & T8152_RC_TIMEBASE_STAT_READY, 1, APCIE_POLL_US);
 }
 
 static void t8152_wake(struct apple_sleep *s)
@@ -655,120 +832,22 @@ static void t8152_wake(struct apple_sleep *s)
 	apple_sleep_restore_pins();
 
 	/*
-	 * iBoot leaves the T8152 APCIe block with the AUS5 PHY gated/cold,
-	 * PHY tunables cleared, and RC lane-cfg reset to 0x103 (all lanes on
-	 * port 0). Re-run the Gen5/AUS5 PHY and RC bring-up (matching Aura's
-	 * t8152_pcie_prep() / pcie_t6050 stage_s()) so pcie-apple can retrain
-	 * every port (N1, Ethernet, SD reader) on resume.
+	 * The PCIe block is cold: the AUS5 PHY off and in reset. Start it before
+	 * pcie-apple trains every port again (N1, Ethernet, SD reader) on resume.
 	 */
 	t8152_apcie_prep_ret = -ENODEV;
-	{
-		u32 r7_4c = 0;
+	if (s->apcie_rc && s->apcie_phy)
+		t8152_apcie_prep_ret = t8152_apcie_start(s);
+	val = !t8152_apcie_prep_ret && s->apcie_clkgen ?
+	      readl(s->apcie_clkgen + APCIE_CLK_CTRL) : 0;
 
-		if (s->apcie_rc && s->apcie_phy) {
-			void __iomem *phyphy = s->apcie_phy + 0x20000;
-			u32 pre_rc4, pre_rc4c, pre_rc50, pre_rc64, pre_rc68;
-			u32 pre_axi0, pre_axi1, v;
-
-			pre_rc4 = readl(s->apcie_rc + APCIE_RC_ZERO);
-			pre_rc50 = readl(s->apcie_rc + APCIE_RC_READY_START);
-			pre_rc4c = readl(s->apcie_rc + 0x4c);
-			pre_rc64 = readl(s->apcie_rc + 0x64);
-			pre_rc68 = readl(s->apcie_rc + 0x68);
-
-			if (s->apcie_cio3pll) {
-				u32 r7_0 = readl(s->apcie_cio3pll + 0x400);
-				u32 r7_10 = readl(s->apcie_cio3pll + 0x410);
-
-				if (r7_0 != t8152_apcie_reg7_saved[0])
-					writel(t8152_apcie_reg7_saved[0],
-					       s->apcie_cio3pll + 0x400);
-				if (r7_10 != t8152_apcie_reg7_saved[1])
-					writel(t8152_apcie_reg7_saved[1],
-					       s->apcie_cio3pll + 0x410);
-				readl_poll_timeout_atomic(s->apcie_cio3pll + 0x44c,
-							  r7_4c, r7_4c & BIT(21),
-							  10, APCIE_POLL_US);
-				pr_debug("apple-sleep: T8152 reg7: pre=%#x/%#x -> post=%#x/%#x/%#x\n",
-					 r7_0, r7_10,
-					 readl(s->apcie_cio3pll + 0x400),
-					 readl(s->apcie_cio3pll + 0x410),
-					 r7_4c);
-			}
-
-			t8152_apcie_prep_ret = 0;
-			/* Park AUS5 PHY, restore lane-cfg while cold, ungate PHY, ready RC. */
-			writel(readl(phyphy) & ~(0x200000U | BIT(27)), phyphy);
-			writel((readl(phyphy + 4) | 0x20) & ~0x10, phyphy + 4);
-			readl_poll_timeout_atomic(phyphy + 8, v, !(v & 0x10),
-						  1, APCIE_POLL_US);
-			udelay(100);
-			writel(readl(s->apcie_phy + APCIE_PHY_COMMON) & ~BIT(0),
-			       s->apcie_phy + APCIE_PHY_COMMON);
-			udelay(100);
-			if (t8152_apcie_lane_cfg_valid) {
-				writel(t8152_apcie_lane_cfg, s->apcie_rc + APCIE_RC_ZERO);
-				if (pre_rc4c != t8152_apcie_rc_saved[0])
-					writel(t8152_apcie_rc_saved[0], s->apcie_rc + 0x4c);
-				if (pre_rc64 != t8152_apcie_rc_saved[2])
-					writel(t8152_apcie_rc_saved[2], s->apcie_rc + 0x64);
-				if (pre_rc68 != t8152_apcie_rc_saved[3])
-					writel(t8152_apcie_rc_saved[3], s->apcie_rc + 0x68);
-			}
-
-			if (s->apcie_phy_tunable)
-				apple_tunable_apply(s->apcie_phy, s->apcie_phy_tunable);
-			t8152_apcie_prep_ret =
-				readl_poll_timeout_atomic(s->apcie_phy + APCIE_PHY_COMMON,
-							  v, v & BIT(31),
-							  1, APCIE_POLL_US);
-			if (!t8152_apcie_prep_ret) {
-				writel(readl(phyphy + 4) | 0x10, phyphy + 4);
-				t8152_apcie_prep_ret =
-					readl_poll_timeout_atomic(phyphy + 8, v,
-								  (v & 0x10) == 0x10,
-								  1, APCIE_POLL_US);
-				if (!t8152_apcie_prep_ret)
-					writel(readl(phyphy + 4) & ~0x20, phyphy + 4);
-			}
-			if (!t8152_apcie_prep_ret) {
-				writel(readl(s->apcie_phy + APCIE_PHY_COMMON) | BIT(0),
-				       s->apcie_phy + APCIE_PHY_COMMON);
-				writel(readl(phyphy) | 0x200000 | BIT(27), phyphy);
-				writel(0x140, s->apcie_rc + APCIE_RC_READY_CFG);
-				writel(readl(s->apcie_rc + APCIE_RC_READY_START) | BIT(0),
-				       s->apcie_rc + APCIE_RC_READY_START);
-			}
-			pr_debug("apple-sleep: T8152 phyphy unparked: ret=%d pp0=%#x pp4=%#x pp8=%#x phy4k=%#x\n",
-				 t8152_apcie_prep_ret, readl(phyphy), readl(phyphy + 4),
-				 readl(phyphy + 8), readl(s->apcie_phy + APCIE_PHY_COMMON));
-			pre_axi0 = s->apcie_axi ? readl(s->apcie_axi + APCIE_AXI_EN0) : 0;
-			pre_axi1 = s->apcie_axi ? readl(s->apcie_axi + APCIE_AXI_EN1) : 0;
-
-			if (s->apcie_axi && t8152_apcie_axi_valid) {
-				if (pre_axi0 != t8152_apcie_axi_saved[0])
-					writel(t8152_apcie_axi_saved[0],
-					       s->apcie_axi + APCIE_AXI_EN0);
-				if (pre_axi1 != t8152_apcie_axi_saved[1])
-					writel(t8152_apcie_axi_saved[1],
-					       s->apcie_axi + APCIE_AXI_EN1);
-			}
-			pr_debug("apple-sleep: T8152 apcie: pre rc4=%#x 4c=%#x 50=%#x 64=%#x 68=%#x -> post rc4=%#x 4c=%#x 50=%#x 64=%#x 68=%#x\n",
-				 pre_rc4, pre_rc4c, pre_rc50, pre_rc64, pre_rc68,
-				 readl(s->apcie_rc + APCIE_RC_ZERO),
-				 readl(s->apcie_rc + 0x4c),
-				 readl(s->apcie_rc + APCIE_RC_READY_START),
-				 readl(s->apcie_rc + 0x64),
-				 readl(s->apcie_rc + 0x68));
-		}
-
-		pr_info("apple-sleep: T8152 wake: awake_ret=%d resp=%#x/%#x psd_lowered=%u fail=%#x restore_fail=%u disp_rem=%u/%u/%u disp_ps=%#x/%#x/%#x mem_ret=%d apcie_prep=%d lane_cfg=%#x cio3pll=%#x\n",
-			t8152_awake_ret, t8152_awake_resp[0], t8152_awake_resp[1],
-			t8152_psd_lowered, t8152_psd_fail_mask, t8152_psd_restore_fail,
-			t8152_psd_disp_rem[0], t8152_psd_disp_rem[1], t8152_psd_disp_rem[2],
-			readl(s->ps + 0x14000), readl(s->ps + 0xe00), readl(s->ps + 0xaa0),
-			s->mem_restore_ret, t8152_apcie_prep_ret, t8152_apcie_lane_cfg, r7_4c);
-	}
+	pr_info("apple-sleep: T8152 wake: awake_ret=%d resp=%#x/%#x psd_lowered=%u fail=%#x restore_fail=%u disp_rem=%u/%u/%u disp_ps=%#x/%#x/%#x mem_ret=%d apcie_stop=%#x apcie_prep=%d lane_cfg=%#x pll=%#x\n",
+		t8152_awake_ret, t8152_awake_resp[0], t8152_awake_resp[1],
+		t8152_psd_lowered, t8152_psd_fail_mask, t8152_psd_restore_fail,
+		t8152_psd_disp_rem[0], t8152_psd_disp_rem[1], t8152_psd_disp_rem[2],
+		readl(s->ps + 0x14000), readl(s->ps + 0xe00), readl(s->ps + 0xaa0),
+		s->mem_restore_ret, t8152_apcie_stopped, t8152_apcie_prep_ret,
+		t8152_apcie_lane_cfg, val);
 }
 
 static const struct apple_sleep_ops t8152_sleep_ops = {

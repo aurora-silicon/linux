@@ -3436,6 +3436,74 @@ static void apple_sleep_test_t8152_topology(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, seen, (u32)GENMASK(11, 0));
 }
 
+struct apple_sleep_test_t8152_pcie_saved {
+	u8 stopped;
+	bool left_stopped;
+};
+
+static void apple_sleep_test_t8152_pcie_restore(void *data)
+{
+	struct apple_sleep_test_t8152_pcie_saved *saved = data;
+
+	t8152_apcie_stopped = saved->stopped;
+	WRITE_ONCE(t8152_apcie_left_stopped, saved->left_stopped);
+}
+
+/*
+ * T8152's shared PCIe block at a wake, with plain memory for its windows. Nothing is written
+ * while the PHY's power gate still reads closed. A PHY that does not go into reset gets no
+ * table, and the note of what the commit did stays as it was.
+ */
+static void apple_sleep_test_t8152_pcie_start(struct kunit *test)
+{
+	const size_t phy_size = T8152_PHY_RESET_STAT + sizeof(u32);
+	struct apple_sleep_test_t8152_pcie_saved *saved;
+	struct apple_tunable *table;
+	struct apple_sleep *s;
+	u32 *aus5, *phy, *rc;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	table = kunit_kzalloc(test, struct_size(table, values, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, table);
+	aus5 = kunit_kzalloc(test, T8152_AUS5_AON_PHY + sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, aus5);
+	phy = kunit_kzalloc(test, phy_size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	rc = kunit_kzalloc(test, T8152_RC_TIMEBASE_STAT + sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rc);
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved->stopped = t8152_apcie_stopped;
+	saved->left_stopped = READ_ONCE(t8152_apcie_left_stopped);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_t8152_pcie_restore,
+							saved), 0);
+
+	table->sz = 1;
+	table->values[0].value = 1;
+	s->apcie_cio3pll = (__force void __iomem *)aus5;
+	s->apcie_phy = (__force void __iomem *)phy;
+	s->apcie_rc = (__force void __iomem *)rc;
+	s->apcie_phy_tunable = table;
+	t8152_apcie_stopped = T8152_APCIE_STOP_RAN;
+
+	/* The block kept its power */
+	aus5[T8152_AUS5_AON_PG / sizeof(u32)] = T8152_AUS5_AON_PG_CLOSED;
+	KUNIT_EXPECT_EQ(test, t8152_apcie_start(s), -ESHUTDOWN);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_pcie_left_stopped());
+	KUNIT_EXPECT_EQ(test, aus5[T8152_AUS5_AON_PHY / sizeof(u32)], 0U);
+	KUNIT_EXPECT_NULL(test, memchr_inv(phy, 0, phy_size));
+
+	/* It lost it, and the PHY, which the commit had left running, is stuck */
+	aus5[T8152_AUS5_AON_PG / sizeof(u32)] = 0;
+	phy[T8152_PHY_RESET_STAT / sizeof(u32)] = T8152_PHY_RESET_STAT_RELEASED;
+	KUNIT_EXPECT_EQ(test, t8152_apcie_start(s), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_pcie_left_stopped());
+	KUNIT_EXPECT_EQ(test, phy[0], 0U);
+	KUNIT_EXPECT_EQ(test, t8152_apcie_stopped, (u8)T8152_APCIE_STOP_RAN);
+}
+
 /* A small ADT, written node by node: each node's properties, then its children. */
 struct apple_sleep_test_adt {
 	u8 buf[1024];
@@ -8276,6 +8344,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6050_external_banks),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
+	KUNIT_CASE(apple_sleep_test_t8152_pcie_start),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
 	KUNIT_CASE(apple_sleep_test_unbound_coproc_veto),
 	KUNIT_CASE(apple_sleep_test_driver_veto),

@@ -6,6 +6,7 @@
  */
 
 #include <kunit/platform_device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/irq.h>
 
@@ -1446,6 +1447,114 @@ static void apple_pcie_managed_port_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_pcie_managed_port(3, false, false, true, 200000, 6));
 }
 
+static int apple_pcie_test_no_cfg_read(struct pci_bus *bus, unsigned int devfn, int where,
+				       int size, u32 *val)
+{
+	return PCIBIOS_DEVICE_NOT_FOUND;
+}
+
+static int apple_pcie_test_no_cfg_write(struct pci_bus *bus, unsigned int devfn, int where,
+					int size, u32 val)
+{
+	return PCIBIOS_DEVICE_NOT_FOUND;
+}
+
+static struct pci_ops apple_pcie_test_no_cfg_ops = {
+	.read = apple_pcie_test_no_cfg_read,
+	.write = apple_pcie_test_no_cfg_write,
+};
+
+/*
+ * A port that was given up after a deep sleep has no clock once the next one is over. So its table
+ * is left alone when a function behind it is enabled or disabled: by a driver, or by the PCI core,
+ * which at each later wake enables again what is still enabled, with or without a driver.
+ */
+static void apple_pcie_given_up_port_test(struct kunit *test)
+{
+	const unsigned int table = PORT_T602X_RID2SID / sizeof(u32);
+	struct pci_config_window cfg = {};
+	struct pci_host_bridge *bridge;
+	struct pci_bus *root_bus, *bus;
+	unsigned long sid_map = BIT(2);
+	struct apple_pcie_port *port;
+	struct device_node *np;
+	struct apple_pcie *pcie;
+	struct pci_dev *fn;
+	struct device *dev;
+	u32 *regs, entry;
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge) + sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	root_bus = kunit_kzalloc(test, sizeof(*root_bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, root_bus);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	np = kunit_kzalloc(test, sizeof(*np), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	regs = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	dev_set_drvdata(dev, bridge);
+	dev->of_node = np;
+	cfg.parent = dev;
+	pcie = pci_host_bridge_priv(bridge);
+	pcie->dev = dev;
+	pcie->hw = &t8152_hw;
+	mutex_init(&pcie->lock);
+	INIT_LIST_HEAD(&pcie->ports);
+	port->pcie = pcie;
+	port->base = (__force void __iomem *)regs;
+	port->sid_map = &sid_map;
+	port->sid_map_sz = 4;
+	list_add_tail(&port->entry, &pcie->ports);
+
+	INIT_LIST_HEAD(&root_bus->devices);
+	INIT_LIST_HEAD(&bus->devices);
+	bridge->bus = root_bus;
+	bridge->enable_device = apple_pcie_enable_device;
+	bridge->disable_device = apple_pcie_disable_device;
+	root_bus->bridge = &bridge->dev;
+	root_bus->ops = &apple_pcie_test_no_cfg_ops;
+	bus->ops = &apple_pcie_test_no_cfg_ops;
+	bus->number = 1;
+	bus->parent = root_bus;
+	bus->self = apple_pcie_test_fn(test, root_bus, PCI_DEVFN(0, 0), PCI_EXP_TYPE_ROOT_PORT);
+	bus->self->subordinate = bus;
+	device_initialize(&bus->self->dev);
+	/* Like the N1's function 2 once btcentauri has let go of it: still enabled, no driver */
+	fn = apple_pcie_test_fn(test, bus, PCI_DEVFN(0, 2), PCI_EXP_TYPE_ENDPOINT);
+	fn->sysdata = &cfg;
+	fn->l1ss = 0;
+	fn->pcie_cap = 0;
+	fn->current_state = PCI_D3cold;
+	atomic_set(&fn->enable_cnt, 1);
+	entry = PORT_RID2SID_VALID | pci_dev_id(fn);
+	regs[table + 2] = entry;
+
+	/* As apple_pcie_hib_resume() gives up a port whose link is not back */
+	WRITE_ONCE(port->hib_config_blocked, true);
+	apple_pcie_hib_disconnect_port(pcie, port);
+	KUNIT_EXPECT_TRUE(test, pci_dev_is_disconnected(fn));
+
+	KUNIT_EXPECT_EQ(test, pci_bus_type.pm->resume(&fn->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_pcie_enable_device(bridge, fn), -ENODEV);
+	apple_pcie_disable_device(bridge, fn);
+	KUNIT_EXPECT_EQ(test, regs[table], 0U);
+	KUNIT_EXPECT_EQ(test, regs[table + 2], entry);
+	KUNIT_EXPECT_EQ(test, sid_map, BIT(2));
+
+	/* On a port that is not given up the table does follow. */
+	WRITE_ONCE(port->hib_config_blocked, false);
+	port->sleep_clock_failed = false;
+	apple_pcie_disable_device(bridge, fn);
+	KUNIT_EXPECT_EQ(test, regs[table + 2], 0U);
+	KUNIT_EXPECT_EQ(test, sid_map, 0UL);
+}
+
 struct apple_pcie_test_rp_cfg {
 	u32 lnkcap;
 	u32 lnkcap2;
@@ -1888,6 +1997,70 @@ static void apple_pcie_msi_validate_config_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec3, 32), -EINVAL);
 }
 
+static bool apple_pcie_test_block_runs(void)
+{
+	return false;
+}
+
+static bool apple_pcie_test_left_stopped(void)
+{
+	return true;
+}
+
+/*
+ * T8152's ports share a PHY that stops after them in the commit. A port that can't be armed for
+ * its stop, here one without its lane's registers, refuses the sleep; on other hosts it is only
+ * left out. After a wake that left the block stopped, the ports are given up, and the root
+ * complex counts as down without a look at its registers.
+ */
+static void apple_pcie_t8152_shared_phy_test(struct kunit *test)
+{
+	struct pci_config_window cfg = {};
+	struct pci_host_bridge *bridge;
+	struct apple_pcie_port *port;
+	struct apple_pcie *pcie;
+	u32 *regs;
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge) + sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	regs = kunit_kzalloc(test, sizeof(*regs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	cfg.win = (__force void __iomem *)regs;
+	pcie = pci_host_bridge_priv(bridge);
+	pcie->cfg = &cfg;
+	pcie->axi2af = (__force void __iomem *)regs;
+	INIT_LIST_HEAD(&pcie->ports);
+	port->base = (__force void __iomem *)regs;
+	port->hib_link_up = true;
+	list_add_tail(&port->entry, &pcie->ports);
+
+	/* Independent of what this Mac's own last wake left behind */
+	kunit_activate_static_stub(test, apple_sleep_pcie_left_stopped,
+				   apple_pcie_test_block_runs);
+	pcie->hw = &t8103_hw;
+	KUNIT_EXPECT_EQ(test, apple_pcie_hib_arm_commit_quiesce(pcie), 0);
+	pcie->hw = &t8152_hw;
+	KUNIT_EXPECT_LT(test, apple_pcie_hib_arm_commit_quiesce(pcie), 0);
+
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		return;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_rc_running(pcie));
+	kunit_activate_static_stub(test, apple_sleep_pcie_left_stopped,
+				   apple_pcie_test_left_stopped);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_rc_running(pcie));
+	pcie->hib_saved = true;
+	apple_pcie_hib_give_up(pcie);
+	KUNIT_EXPECT_TRUE(test, port->hib_config_blocked);
+	KUNIT_EXPECT_TRUE(test, port->sleep_clock_failed);
+	KUNIT_EXPECT_FALSE(test, port->hib_link_up);
+	KUNIT_EXPECT_FALSE(test, pcie->hib_saved);
+	pcie->hw = &t8103_hw;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_rc_running(pcie));
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_managed_slot_set_test),
 	KUNIT_CASE(apple_pcie_managed_owner_test),
@@ -1897,6 +2070,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_managed_pm_test),
 	KUNIT_CASE(apple_pcie_managed_link_test),
 	KUNIT_CASE(apple_pcie_managed_port_test),
+	KUNIT_CASE(apple_pcie_given_up_port_test),
 	KUNIT_CASE(apple_pcie_sleep_route_test),
 	KUNIT_CASE(apple_pcie_disk_veto_hosts_test),
 	KUNIT_CASE(apple_pcie_tunnel_probe_type_test),
@@ -1931,6 +2105,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_msi_domain_alloc_short_fwspec_test),
 	KUNIT_CASE(apple_pcie_msi_domain_free_null_irq_data_test),
 	KUNIT_CASE(apple_pcie_msi_validate_config_test),
+	KUNIT_CASE(apple_pcie_t8152_shared_phy_test),
 	{}
 };
 

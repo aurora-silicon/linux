@@ -60,11 +60,23 @@ def check_pm_ops_wiring(src: str) -> None:
             sys.exit(1)
 
 
+def extract_resume_noirq(src: str) -> str:
+    """What apple_pcie_resume_noirq() does with a conventional host's saved ports."""
+    fn = extract_function(src, "apple_pcie_resume_noirq")
+    m = re.search(r"\t\tif \(pcie->hib_saved\) \{\n.*?\n\t\t\}\n", fn, re.S)
+    if not m:
+        raise RuntimeError("hib_saved block in apple_pcie_resume_noirq not found")
+    return "static void test_resume_noirq(struct apple_pcie *pcie)\n{\n" + m.group(0) + "}"
+
+
 def build_production(src: str) -> str:
     fns = [
         "apple_pcie_s2r_reinit",
+        "apple_pcie_left_stopped",
         "apple_pcie_rc_running",
         "apple_pcie_hib_save",
+        "apple_pcie_hib_disconnect_port",
+        "apple_pcie_hib_give_up",
         "apple_pcie_hib_restore_noirq",
         "apple_pcie_hib_port_failed",
         "apple_pcie_hib_ports_up_noirq",
@@ -76,7 +88,7 @@ def build_production(src: str) -> str:
         "apple_pcie_restore_noirq",
         "apple_pcie_restore",
     ]
-    return "\n\n".join(extract_function(src, f) for f in fns)
+    return "\n\n".join([extract_function(src, f) for f in fns] + [extract_resume_noirq(src)])
 
 
 FIXTURE = r'''
@@ -178,8 +190,11 @@ struct pci_bus {
 
 struct pci_dev {
 	struct pci_bus *bus;
+	struct pci_bus *subordinate;
 	int id;
 };
+
+#define PCI_DEVFN(slot, func)	((slot) << 3 | (func))
 
 struct pci_host_bridge {
 	struct pci_bus *bus;
@@ -249,6 +264,7 @@ struct apple_pcie {
 static struct apple_pcie *g_pcie;
 static uint8_t g_rc_regs[0x100];
 static bool g_fw_resume;
+static bool g_left_stopped;
 static int g_walk_calls;
 static int g_free_fns_calls;
 static int g_msleep_100_calls;
@@ -282,6 +298,11 @@ static bool pm_resume_via_firmware(void)
 	return g_fw_resume;
 }
 
+static bool apple_sleep_pcie_left_stopped(void)
+{
+	return g_left_stopped;
+}
+
 static bool pci_is_root_bus(struct pci_bus *bus)
 {
 	return bus && bus->is_root;
@@ -303,6 +324,8 @@ static u32 readl(const void *addr)
 {
 	u32 val;
 
+	/* A block that the wake left stopped doesn't answer */
+	assert(!g_left_stopped || !g_pcie->hw->pipe_rst);
 	memcpy(&val, addr, sizeof(val));
 	return val;
 }
@@ -315,6 +338,7 @@ static u32 port_rid2sid_offset(struct apple_pcie_port *port, int idx)
 
 static u32 apple_pcie_port_readl(struct apple_pcie_port *port, u32 off)
 {
+	assert(!g_left_stopped);
 	if (off == PORT_LINKSTS)
 		return port->reg_linksts;
 	if (off == PORT_APPCLK)
@@ -330,6 +354,7 @@ static u32 apple_pcie_port_readl(struct apple_pcie_port *port, u32 off)
 
 static void apple_pcie_port_writel(struct apple_pcie_port *port, u32 val, u32 off)
 {
+	assert(!g_left_stopped);
 	if (off == PORT_INTMSK)
 		port->reg_intmsk = val;
 	else if (off == PORT_INTSTAT)
@@ -378,11 +403,27 @@ static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_por
 	return port->port_up_ret;
 }
 
-static void apple_pcie_hib_disconnect_port(struct apple_pcie *pcie,
-					   struct apple_pcie_port *port)
+/* No root port here: only counts that the driver asks for it, to mark what is behind it. */
+static struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn)
 {
-	(void)pcie;
-	port->disconnect_calls++;
+	struct apple_pcie_port *port;
+
+	assert(bus == g_pcie->bridge->bus);
+	list_for_each_entry(port, &g_pcie->ports, entry)
+		if (PCI_DEVFN(port->idx, 0) == devfn)
+			port->disconnect_calls++;
+	return NULL;
+}
+
+static int pci_dev_set_disconnected(struct pci_dev *pdev, void *unused)
+{
+	assert(0);
+	return 0;
+}
+
+static void pci_dev_put(struct pci_dev *pdev)
+{
+	assert(0);
 }
 
 static void apple_dart_host_resume(struct device *dart)
@@ -503,6 +544,7 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 static void reset_globals(void)
 {
 	g_fw_resume = false;
+	g_left_stopped = false;
 	g_walk_calls = 0;
 	g_free_fns_calls = 0;
 	g_msleep_100_calls = 0;
@@ -743,6 +785,73 @@ int main(void)
 	assert(port.hib_cold == false);
 	assert(port.hib_config_blocked == false);
 
+	/*
+	 * 8c. T8152, and the wake left the block stopped: the port is given up before the PCI
+	 *     core resumes its functions, with no register read, then and at the next sleep.
+	 *     It stays given up once a later wake has started the block again, and its
+	 *     registers are left alone then too: it has no clock.
+	 */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = false, .pipe_rst = true };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	apple_pcie_hib_save(&pcie);
+	assert(port.hib_link_up == true);
+	g_left_stopped = true;
+	g_fw_resume = true;
+	test_resume_noirq(&pcie);
+	assert(port.hib_config_blocked == true);
+	assert(port.disconnect_calls == 1);
+	assert(port.hib_link_up == false && port.hib_cold == false);
+	assert(pcie.hib_saved == false);
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(port.port_up_calls == 0);
+	assert(port.irq_disabled == true);
+	apple_pcie_hib_save(&pcie);
+	assert(port.hib_link_up == false);
+	g_left_stopped = false;
+	port.reg_intmsk = 0x1234U;
+	test_resume_noirq(&pcie);
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(port.reg_intmsk == 0x1234U);
+	assert(port.hib_config_blocked == true);
+	assert(port.port_up_calls == 0);
+	assert(port.irq_disabled == true);
+	/* A refused sleep reads nothing there either, and other hosts don't ask */
+	g_left_stopped = true;
+	g_fw_resume = false;
+	apple_pcie_hib_save(&pcie);
+	test_resume_noirq(&pcie);
+	assert(port.irq_disabled == true && port.disconnect_calls == 1);
+	hw.pipe_rst = false;
+	assert(apple_pcie_rc_running(&pcie) == true);
+	g_left_stopped = false;
+
+	/*
+	 * 8d. T8152, and one link is not back after a deep sleep: that port is given up. Later
+	 *     wakes leave its registers alone, as it has no clock after the next deep sleep.
+	 */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = false, .pipe_rst = true };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	apple_pcie_hib_save(&pcie);
+	port.reg_linksts = 0;
+	port.port_up_ret = -ETIMEDOUT;
+	g_fw_resume = true;
+	test_resume_noirq(&pcie);
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(port.port_up_calls == 1);
+	assert(port.hib_config_blocked == true);
+	assert(port.disconnect_calls == 1);
+	apple_pcie_hib_save(&pcie);
+	assert(port.hib_link_up == false);
+	port.reg_intmsk = 0x1234U;
+	port.reg_intstat = 0x5678U;
+	test_resume_noirq(&pcie);
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(port.reg_intmsk == 0x1234U && port.reg_intstat == 0x5678U);
+	assert(port.port_up_calls == 1);
+	assert(port.irq_disabled == true);
+
 	/* 9. Power-gated (U32_MAX) and stopped (0/0) RC checks */
 	set_rc_regs(0, 0);
 	assert(apple_pcie_rc_running(&pcie) == false);
@@ -956,9 +1065,9 @@ def apply_mutation(src: str, mutation: str | None) -> str:
     if not mutation:
         return src
     if mutation == "irq-on-for-dead-port":
-        old = "\t\t\tif (!READ_ONCE(port->hib_config_blocked))\n\t\t\t\tapple_pcie_port_enable_irq(port);"
-        assert old in src
-        return src.replace(old, "\t\t\tapple_pcie_port_enable_irq(port);", 1)
+        old = "\t\tif (port->sleep_clock_failed)\n\t\t\tcontinue;\n\t\tif (!port->hib_link_up) {"
+        assert src.count(old) == 1
+        return src.replace(old, "\t\tif (!port->hib_link_up) {", 1)
     if mutation == "irq-on-after-refusal":
         old = "\t\tif (!READ_ONCE(port->hib_config_blocked))\n\t\t\tapple_pcie_port_enable_irq(port);\n}"
         assert old in src
@@ -1012,6 +1121,22 @@ def apply_mutation(src: str, mutation: str | None) -> str:
         old = "\t\tif (pcie->hw->pipe_rst)\n\t\t\tport->saved_port_cfg = apple_pcie_port_readl(port, PORT_T8152_CFG);"
         assert old in src
         return src.replace(old, "", 1)
+    if mutation == "read-left-stopped-rc":
+        old = "\tif (apple_pcie_left_stopped(pcie))\n\t\treturn false;\n"
+        assert old in src
+        return src.replace(old, "", 1)
+    if mutation == "bring-up-left-stopped-ports":
+        old = (
+            "\t\t\tif (pm_resume_via_firmware() && apple_pcie_left_stopped(pcie)) {\n"
+            "\t\t\t\tapple_pcie_hib_give_up(pcie);\n"
+            "\t\t\t} else if (pm_resume_via_firmware()) {"
+        )
+        assert old in src
+        return src.replace(old, "\t\t\tif (pm_resume_via_firmware()) {", 1)
+    if mutation == "give-up-with-clock":
+        old = "\tport->sleep_clock_failed = true;\n\tif (!bridge || !bridge->bus)"
+        assert src.count(old) == 1
+        return src.replace(old, "\tif (!bridge || !bridge->bus)", 1)
     if mutation == "resume-port-up-noirq":
         old = "\t\tret = apple_pcie_hib_port_up(pcie, port, false);"
         assert old in src
