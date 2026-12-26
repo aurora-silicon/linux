@@ -229,8 +229,13 @@ bool dcp_panel_trc_can_submit(struct apple_dcp *dcp)
 
 void dcp_panel_trc_plan(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *wire)
 {
+	struct dcp_panel_trc *t = dcp->panel_trc;
+	u32 space;
+
 	lockdep_assert_held(&dcp->iomfb.lock);
-	dcp->panel_trc->edr_pending = iomfb_v27_plan_panel(dcp, wire, &dcp->panel_trc->edr);
+	/* A brightness replay can still carry the primary from before a rejected handoff. */
+	space = t->sent_primary ? t->sent_space : t->shown_space;
+	t->edr_pending = iomfb_v27_plan_panel(dcp, wire, space == DCP_COLORSPACE_BT2020, &t->edr);
 }
 
 /* Invoked on rejection or on completion of this swap, never on acceptance. */

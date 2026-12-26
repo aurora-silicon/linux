@@ -129,11 +129,9 @@ static bool v27_panel_boosted(const struct apple_dcp *dcp)
 	return dcp->panel_trc && dcp->edr_sent && dcp->edr_hm > DCP_EDR_UNITY;
 }
 
-static bool v27_surface_edr(const struct apple_dcp *dcp)
+static bool v27_surface_edr(const struct apple_dcp *dcp, bool edr)
 {
-	bool active = dcp->output_edr || v27_panel_boosted(dcp);
-
-	return dcp->main_display && v27_panel_pq(dcp, active);
+	return dcp->main_display && v27_panel_pq(dcp, edr || v27_panel_boosted(dcp));
 }
 
 static bool v27_scaled_rgb(const struct apple_dcp *dcp, const struct dcp_surface *p,
@@ -172,7 +170,7 @@ bool iomfb_v27_retains_gain(const struct apple_dcp *dcp, u32 updated)
 	const struct iomfb_scanout_h17p *shown;
 	unsigned int i;
 
-	if (!v27_surface_edr(dcp))
+	if (!v27_surface_edr(dcp, dcp->output_edr))
 		return false;
 
 	lockdep_assert_held(&dcp->iomfb.lock);
@@ -197,13 +195,14 @@ bool iomfb_v27_retains_gain(const struct apple_dcp *dcp, u32 updated)
  * even when brightness did not change. Replays start with the original
  * descriptor and follow the current ramp step without accumulating gain.
  */
-static bool v27_scale_rgb(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req, u32 hm)
+static bool v27_scale_rgb(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req,
+			  bool edr, u32 hm)
 {
 	struct dcp_swap_v27 *s = &req->swap;
 	unsigned int i;
 	u32 slots = 0;
 
-	if (!v27_surface_edr(dcp) || req->swap_null || hm <= DCP_EDR_UNITY ||
+	if (!v27_surface_edr(dcp, edr) || req->swap_null || hm <= DCP_EDR_UNITY ||
 	    hm > dcp->panel.edr_ceiling || hm > S32_MAX || READ_ONCE(dcp->edr_bl_off))
 		return false;
 
@@ -242,7 +241,7 @@ static bool v27_scale_rgb(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 
 bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req)
 {
 	return dcp->edr_sent && dcp->edr_sdr && !dcp->edr_restart &&
-	       v27_scale_rgb(dcp, req, dcp->edr_hm);
+	       v27_scale_rgb(dcp, req, dcp->output_edr, dcp->edr_hm);
 }
 
 /*
@@ -254,11 +253,11 @@ bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *r
  * above 400 nits.  H follows macOS's ramp in time, up and down
  * (dcp_edr_next_timed()); short of its target, a still frame gets
  * brightness-only presents to carry it on (iomfb_edr_tick()).  @carries:
- * the swap already carries a brightness change; @sdr: its SDR white, in 16.16
- * nits.
+ * the swap already carries a brightness change; @edr: the primary uses EDR;
+ * @sdr: its SDR white, in 16.16 nits.
  */
 static void v27_plan_edr(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
-			 bool carries, u32 sdr, struct iomfb_edr_plan_v27 *plan)
+			 bool carries, u32 sdr, bool edr, struct iomfb_edr_plan_v27 *plan)
 {
 	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY;
 	bool off = READ_ONCE(dcp->edr_bl_off);
@@ -279,7 +278,7 @@ static void v27_plan_edr(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
 		return;
 	plan->restart = false;
 	plan->wind_down = READ_ONCE(dcp->edr_wind_down);
-	if (!plan->wind_down && !dcp->output_edr && !dcp->edr_hm)
+	if (!plan->wind_down && !edr && !dcp->edr_hm)
 		return;
 
 	plan->sdr = sdr;
@@ -291,7 +290,7 @@ static void v27_plan_edr(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
 	 * A boost before the backlight is enabled can leave the panel with
 	 * reciprocal scale but no boost until the next power cycle.
 	 */
-	if (plan->wind_down || (dcp->edr_restart && (off || dcp->output_edr))) {
+	if (plan->wind_down || (dcp->edr_restart && (off || edr))) {
 		plan->update = true;
 		swap->brightness_update = 1;
 		swap->brightness_nits = dcp_nits_binary64(sdr);
@@ -299,19 +298,19 @@ static void v27_plan_edr(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
 		swap->edr_scale = dcp_binary64_ratio(1, 1);
 		swap->bl_flags[4] = 1;
 		swap->edr_headroom = dcp_binary64_ratio(1, 1);
-		plan->hm = dcp->output_edr ? DCP_EDR_UNITY : 0;
+		plan->hm = edr ? DCP_EDR_UNITY : 0;
 		plan->sent = false;
 		if (!plan->wind_down) {
 			plan->step = now;
 			plan->restart = off;
-			if (!off && dcp->output_edr && cap > DCP_EDR_UNITY)
+			if (!off && edr && cap > DCP_EDR_UNITY)
 				plan->delay_us = DCP_EDR_HOLDOFF_US;
 		}
 		return;
 	}
-	if (dcp->output_edr)
+	if (edr)
 		target = cap;
-	if (cur == target && !carries && !dcp->edr_restart && dcp->edr_sent == dcp->output_edr)
+	if (cur == target && !carries && !dcp->edr_restart && dcp->edr_sent == edr)
 		return;
 
 	/* A ramp that starts, or follows a pause, moves one holdoff's worth. */
@@ -325,7 +324,7 @@ static void v27_plan_edr(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
 	swap->bl_flags[2] = 1;
 	swap->edr_scale = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	/* Include the final unity headroom when leaving EDR. */
-	plan->sent = dcp->output_edr || next != DCP_EDR_UNITY;
+	plan->sent = edr || next != DCP_EDR_UNITY;
 	if (plan->sent || dcp->edr_sent) {
 		swap->bl_flags[4] = 1;
 		swap->edr_headroom = dcp_binary64_ratio(next, DCP_EDR_UNITY);
@@ -362,21 +361,22 @@ void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap, bool 
 {
 	struct iomfb_edr_plan_v27 plan;
 
-	v27_plan_edr(dcp, swap, carries, sdr, &plan);
+	v27_plan_edr(dcp, swap, carries, sdr, dcp->output_edr, &plan);
 	iomfb_v27_commit_edr(dcp, &plan);
 }
 
 bool iomfb_v27_plan_panel(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *wire,
-			  struct iomfb_edr_plan_v27 *plan)
+			  bool edr, struct iomfb_edr_plan_v27 *plan)
 {
 	/* Partial updates must not consume a ramp step. */
 	if (!dcp->edr_present_sdr) {
 		iomfb_v27_scale_pq(dcp, wire);
 		return false;
 	}
-	v27_plan_edr(dcp, &wire->swap, wire->swap.brightness_update, dcp->edr_present_sdr, plan);
+	v27_plan_edr(dcp, &wire->swap, wire->swap.brightness_update, dcp->edr_present_sdr,
+		     edr, plan);
 	if (plan->sent && !plan->restart)
-		v27_scale_rgb(dcp, wire, plan->hm);
+		v27_scale_rgb(dcp, wire, edr, plan->hm);
 	return true;
 }
 

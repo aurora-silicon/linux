@@ -150,7 +150,7 @@ struct iomfb_edr_plan_v27 {
 
 void iomfb_v27_commit_edr(struct apple_dcp *dcp, const struct iomfb_edr_plan_v27 *plan);
 bool iomfb_v27_plan_panel(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *wire,
-			  struct iomfb_edr_plan_v27 *plan);
+			  bool edr, struct iomfb_edr_plan_v27 *plan);
 void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap, bool carries, u32 sdr);
 void apple_panel_publish_headroom(struct apple_dcp *dcp, bool scaled);
 bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr);

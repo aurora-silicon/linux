@@ -3771,6 +3771,36 @@ static void v27_trc_retained_sdr_test(struct kunit *test)
 	dcp->iomfb.scanout = NULL;
 }
 
+static void v27_trc_replay_space_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	v27_trc_lit_panel(w);
+	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, v27_edr_test_noop_tick);
+	for (int i = 0; i < 2; i++) {
+		bool pq = i;
+		u32 gain = pq ? dcp->panel.edr_ceiling : 0;
+
+		dcp->output_edr = pq;
+		dcp->edr_hm = gain;
+		dcp->edr_sent = pq;
+		v27_trc_present(test, w, pq, 0);
+
+		/* The connector changed, but the new primary was rejected. */
+		dcp->output_edr = !pq;
+		w->accept_wire = false;
+		v27_trc_present(test, w, !pq, 0);
+		w->accept_wire = true;
+		v27_trc_present(test, w, pq, 0);
+		cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+		KUNIT_EXPECT_EQ(test, dcp->edr_hm, gain);
+		KUNIT_EXPECT_EQ(test, dcp->edr_sent, pq);
+		KUNIT_EXPECT_EQ(test, dcp->output_edr, !pq);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_ramping));
+	}
+}
+
 static void v27_trc_displayed_gain_test(struct kunit *test)
 {
 	struct v27_panel_curve_wire *w = v27_trc_init(test);
@@ -5483,6 +5513,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_trc_wire_reject_test),
 	KUNIT_CASE(v27_trc_wire_accept_test),
 	KUNIT_CASE(v27_trc_dropped_handoff_test),
+	KUNIT_CASE(v27_trc_replay_space_test),
 	KUNIT_CASE(v27_trc_local_abort_test),
 	KUNIT_CASE(v27_trc_first_timeout_test),
 	KUNIT_CASE(v27_trc_block_timeout_test),
