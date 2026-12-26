@@ -110,7 +110,7 @@ pub(crate) use sep_ool::{
 pub(crate) use sep_scrd::{ScrdProbe, SCRD_TIMEOUT_MS};
 pub(crate) use sep_work::{
     cancel_arc_delayed_work, cancel_arc_work, publish_slot, ENROL_WORK_ID, LATE_ATTACH_WORK_ID,
-    PNON_WORK_ID, SETTLE_WORK_ID, STAC_WORK_ID, VERIFY_WORK_ID,
+    SETTLE_WORK_ID, STAC_WORK_ID, VERIFY_WORK_ID,
 };
 use sep_xarm::XarmState;
 
@@ -186,6 +186,9 @@ const SKS_MAX_CAPTURE: usize = 8;
 const SKS_TIMEOUT_MS: time::Msecs = 2000;
 /// The per-try wait for the 13.5 key store.
 const SKS_TIMEOUT_13_MS: time::Msecs = 6000;
+/// Floor for machine ref-key `PERFORM_OPERATION` (`oc` create / `oecd` unseal)
+/// on all key-store dialects, matching `CREATE_KEYBAG` and the 13.5 key store.
+const SKS_TIMEOUT_REFKEY_MS: time::Msecs = SKS_TIMEOUT_13_MS;
 const SKS_TIMEOUT_PER_KIB_MS: time::Msecs = 6000;
 const SKS_TIMEOUT_MAX_MS: time::Msecs = 30_000;
 const SKS_MAX_ABANDONED: usize = 8;
@@ -885,9 +888,6 @@ struct SepData {
 
     #[pin]
     stac_work: Work<SepData, STAC_WORK_ID>,
-
-    #[pin]
-    pnon_work: Work<SepData, PNON_WORK_ID>,
 }
 
 impl_has_work! {
@@ -895,7 +895,6 @@ impl_has_work! {
     impl HasWork<Self, ENROL_WORK_ID> for SepData { self.enrol_work }
     impl HasWork<Self, VERIFY_WORK_ID> for SepData { self.verify_work }
     impl HasWork<Self, STAC_WORK_ID> for SepData { self.stac_work }
-    impl HasWork<Self, PNON_WORK_ID> for SepData { self.pnon_work }
 }
 
 impl_has_delayed_work! {
@@ -1266,7 +1265,6 @@ impl SepData {
                 settle_work <- new_delayed_work!("SepData::settle_work"),
                 late_attach_work <- new_delayed_work!("SepData::late_attach_work"),
                 stac_work <- new_work!("SepData::stac_work"),
-                pnon_work <- new_work!("SepData::pnon_work"),
             }),
             GFP_KERNEL,
         )
@@ -1774,10 +1772,10 @@ impl SepData {
         // Cancel and disable work items in producer -> consumer order so no
         // running work can re-queue a downstream item or publish a chardev /
         // hwrng after teardown:
-        //   mbox (dropped above) -> rx_work -> settle_work -> stac_work, pnon_work
+        //   mbox (dropped above) -> rx_work -> settle_work
         //   bio_dev (dropped above) -> enrol_work, verify_work, late_attach_work
         //   pm (unregistered above) -> stac_work
-        // SAFETY: all seven pointers refer to pinned work fields inside `self`
+        // SAFETY: all six pointers refer to pinned work fields inside `self`
         // that are only enqueued with `Arc<SepData>`; the caller holds a live
         // `Arc<SepData>` across `remove()`.
         let owner = core::ptr::from_ref(self);
@@ -1793,10 +1791,6 @@ impl SepData {
             cancel_arc_work(
                 owner,
                 Work::raw_get(core::ptr::addr_of!(self.stac_work)).cast(),
-            );
-            cancel_arc_work(
-                owner,
-                Work::raw_get(core::ptr::addr_of!(self.pnon_work)).cast(),
             );
             cancel_arc_work(
                 owner,

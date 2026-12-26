@@ -323,6 +323,9 @@ pub(crate) struct Exchange {
     /// operation, so while one is left over from an earlier exchange no
     /// other exchange starts: a late answer would be taken as that one's.
     unanswered: u32,
+    /// Whether an abandoned boot-policy digest read is still waiting for a
+    /// late answer whose digest should be recorded rather than discarded.
+    late_digest_wanted: bool,
 }
 
 impl Exchange {
@@ -334,6 +337,7 @@ impl Exchange {
             full: false,
             reply: KVec::new(),
             unanswered: 0,
+            late_digest_wanted: false,
         }
     }
 
@@ -369,7 +373,19 @@ impl Exchange {
         self.outcome = None;
         self.full = full;
         self.reply = KVec::new();
+        self.late_digest_wanted = !full;
         self.generation
+    }
+
+    /// Whether a late answer arriving now belongs to an abandoned boot digest
+    /// read whose digest should be validated and recorded.
+    pub(crate) fn wants_late_digest(&self) -> bool {
+        !self.waiting && self.late_digest_wanted
+    }
+
+    /// Records that a late boot digest answer has been accepted.
+    pub(crate) fn record_late_digest(&mut self) {
+        self.late_digest_wanted = false;
     }
 
     /// Whether the exchange waiting now wants its whole reply.
@@ -414,6 +430,7 @@ impl Exchange {
             return false;
         }
         self.outcome = Some(outcome);
+        self.late_digest_wanted = false;
         true
     }
 
@@ -521,15 +538,6 @@ impl SepData {
             DISCOVER_TYPE_CONFIG => self.pnon_layout.store(f.data_lo, Relaxed),
             _ => {}
         }
-    }
-
-    /// Queues the digest read, once after the bring-up. Runs on a freezable
-    /// queue, so a suspend waits for an exchange in flight.
-    pub(crate) fn queue_pnon_digest(this: Arc<SepData>) {
-        if this.shutting_down.load(Relaxed) || this.pnon_done.load(Relaxed) {
-            return;
-        }
-        let _ = workqueue::system_freezable().enqueue::<Arc<SepData>, PNON_WORK_ID>(this);
     }
 
     pub(crate) fn run_pnon_digest(&self) {
@@ -682,10 +690,40 @@ impl SepData {
             let late = rx.arrived();
             let Some(generation) = rx.current() else {
                 // The late answer to a request given up on, or to one of two
-                // digest reads: nothing waits for it. Once none is left, the
-                // endpoint may take requests again.
+                // digest reads: nothing waits for it. If it belongs to an
+                // abandoned boot digest read, validate and record the digest
+                // instead of discarding it. Once none is left, the endpoint
+                // may take requests again.
+                let capture_digest = late && rx.wants_late_digest();
                 drop(rx);
-                if late {
+                if capture_digest {
+                    let outcome = self.pnon_read_digest_reply(status, len);
+                    if let Outcome::Digest(digest) = outcome {
+                        let record = {
+                            let mut rx = self.pnon_rx.lock();
+                            let wanted = rx.wants_late_digest();
+                            if wanted {
+                                rx.record_late_digest();
+                            }
+                            wanted
+                        };
+                        if record {
+                            diag::pnon(diag::Pnon::Read, Some(&digest));
+                            dev_info_ratelimited!(
+                                self.dev,
+                                "pnon: late digest answer arrived; recorded\n"
+                            );
+                        }
+                    } else {
+                        dev_dbg!(
+                            self.dev,
+                            "pnon: a late answer arrived (status {}, {} bytes)\n",
+                            status,
+                            len
+                        );
+                    }
+                    self.ool_repoison(&self.ool_pnon, 0, OOL_SIZE_PNON);
+                } else if late {
                     self.ool_repoison(&self.ool_pnon, 0, OOL_SIZE_PNON);
                     dev_dbg!(
                         self.dev,
@@ -704,7 +742,18 @@ impl SepData {
             self.on_pnon_full(generation, status, len);
             return;
         }
-        let outcome = if status != 0 {
+        let outcome = self.pnon_read_digest_reply(status, len);
+        if outcome == Outcome::Malformed {
+            self.pnon_malformed(&msg);
+        }
+        self.ool_repoison(&self.ool_pnon, 0, DIGEST_REPLY_LEN);
+        if self.pnon_rx.lock().answer(generation, outcome) {
+            self.pnon_wq.notify_all();
+        }
+    }
+
+    fn pnon_read_digest_reply(&self, status: u8, len: u32) -> Outcome {
+        if status != 0 {
             check_reply(status, len, &[])
         } else if !(HEADER_LEN..=DIGEST_REPLY_LEN).contains(&(len as usize))
             || !self.ool_await_written(&self.ool_pnon, 0, len as usize)
@@ -715,13 +764,6 @@ impl SepData {
                 Ok(bytes) => check_reply(status, len, &bytes),
                 Err(_) => Outcome::Malformed,
             }
-        };
-        if outcome == Outcome::Malformed {
-            self.pnon_malformed(&msg);
-        }
-        self.ool_repoison(&self.ool_pnon, 0, DIGEST_REPLY_LEN);
-        if self.pnon_rx.lock().answer(generation, outcome) {
-            self.pnon_wq.notify_all();
         }
     }
 
@@ -1141,5 +1183,40 @@ mod tests {
         assert_eq!(check_full(0, 8, &r[..8]), Outcome::Malformed);
         r[0] ^= 1;
         assert_eq!(check_full(0, r.len() as u32, &r), Outcome::Malformed);
+    }
+
+    #[test]
+    fn a_late_digest_answer_after_timeout_is_captured_once() {
+        let mut x = Exchange::new();
+        let _ = x.begin(false);
+        x.sending();
+        x.sending();
+        // Both digest attempts timed out with no reply.
+        x.end();
+        assert!(x.stray_pending());
+        assert!(x.wants_late_digest());
+
+        // First late reply is captured as the boot digest; the endpoint stays
+        // held until the second unanswered request drains too.
+        assert!(x.arrived());
+        assert_eq!(x.current(), None);
+        assert!(x.wants_late_digest());
+        x.record_late_digest();
+        assert!(!x.wants_late_digest());
+        assert!(x.stray_pending());
+
+        // Second late reply drains stray_pending without re-capturing.
+        assert!(x.arrived());
+        assert!(!x.wants_late_digest());
+        assert!(!x.stray_pending());
+
+        // A full /dev/sep-pnon exchange must never capture as a boot digest.
+        let _ = x.begin(true);
+        x.sending();
+        x.end();
+        assert!(x.stray_pending());
+        assert!(!x.wants_late_digest());
+        assert!(x.arrived());
+        assert!(!x.stray_pending());
     }
 }

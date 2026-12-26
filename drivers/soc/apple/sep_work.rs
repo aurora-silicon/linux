@@ -32,11 +32,6 @@ pub(crate) const STAC_WORK_ID: u64 = 5;
 static_assert!(STAC_WORK_ID != LATE_ATTACH_WORK_ID && STAC_WORK_ID != VERIFY_WORK_ID);
 static_assert!(STAC_WORK_ID != ENROL_WORK_ID && STAC_WORK_ID != SETTLE_WORK_ID);
 static_assert!(STAC_WORK_ID != 0);
-/// The boot-policy digest read; see `pnon`.
-pub(crate) const PNON_WORK_ID: u64 = 6;
-static_assert!(PNON_WORK_ID != STAC_WORK_ID && PNON_WORK_ID != LATE_ATTACH_WORK_ID);
-static_assert!(PNON_WORK_ID != VERIFY_WORK_ID && PNON_WORK_ID != ENROL_WORK_ID);
-static_assert!(PNON_WORK_ID != SETTLE_WORK_ID && PNON_WORK_ID != 0);
 
 extern "C" {
     fn sep_cancel_work_sync(work: *mut c_void) -> bool;
@@ -133,25 +128,11 @@ impl WorkItem<LATE_ATTACH_WORK_ID> for SepData {
     }
 }
 
-impl WorkItem<PNON_WORK_ID> for SepData {
-    type Pointer = Arc<SepData>;
-
-    fn run(this: Arc<SepData>) {
-        this.run_pnon_digest();
-    }
-}
-
 impl WorkItem<STAC_WORK_ID> for SepData {
     type Pointer = Arc<SepData>;
 
     fn run(this: Arc<SepData>) {
         this.run_stac_online();
-        // The enclave's account of the LocalPolicy that admitted this boot,
-        // read once. Not at the same time as the report above: both register
-        // their buffers and send their first request right after the bring-up,
-        // and the digest read went unanswered at some starts
-        // (https://github.com/aurora-silicon/linux/issues/7193).
-        SepData::queue_pnon_digest(this);
     }
 }
 
