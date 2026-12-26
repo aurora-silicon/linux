@@ -330,6 +330,12 @@ impl super::QueueInner::ver {
 
         let usage_timestamps = timestamps.clone();
 
+        // Rebind mutable references before `new_init_prealloc()` so `try_init!`'s
+        // `move` closure captures only `&mut Option<...>` and both `Option`s stay
+        // on `submit_compute()`'s stack frame to unwind strictly after `alloc` drops.
+        let preempt_buf_slot = &mut preempt_buf;
+        let user_timestamps_slot = &mut user_timestamps;
+
         let comp = GpuObject::new_init_prealloc(
             kalloc.gpu_ro.alloc_object()?,
             |ptr: GpuWeakPointer<fw::compute::RunCompute::ver>| {
@@ -445,11 +451,11 @@ impl super::QueueInner::ver {
                 })();
                 try_init!(fw::compute::RunCompute::ver {
                     micro_seq: micro_seq?,
-                    preempt_buf: preempt_buf.take().ok_or(EINVAL)?,
+                    preempt_buf: preempt_buf_slot.take().ok_or(EINVAL)?,
                     notifier,
                     vm_bind,
                     timestamps,
-                    user_timestamps: user_timestamps.take().ok_or(EINVAL)?,
+                    user_timestamps: user_timestamps_slot.take().ok_or(EINVAL)?,
                 })
             },
             |inner, _ptr| {
@@ -613,6 +619,7 @@ mod tests {
         enqueue_command,
         take_preempt_ordered,
         validate_compute_cmd,
+        PreemptBuf,
         PreemptBuffer,
         PreemptPool, //
     };
@@ -830,6 +837,20 @@ mod tests {
             }
         }
 
+        struct DropSpy {
+            alloc_held: Arc<AtomicBool>,
+            dropped_while_alloc_held: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropSpy {
+            fn drop(&mut self) {
+                if self.alloc_held.load(Ordering::Acquire) {
+                    self.dropped_while_alloc_held.store(true, Ordering::Release);
+                }
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
         struct CheckedBuf {
             alloc_held: Arc<AtomicBool>,
             dropped_while_alloc_held: Arc<AtomicBool>,
@@ -848,30 +869,106 @@ mod tests {
             }
         }
 
-        let pool = PreemptPool::<CheckedBuf>::new()?;
-        let alloc_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
-        let dropped_while_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        struct FakeRunCompute {
+            _micro_seq: u32,
+            _preempt_buf: (PreemptBuf<CheckedBuf>, DropSpy),
+            _user_timestamps: DropSpy,
+        }
 
-        let submit_err = || -> Result {
-            let (_preempt_done, preempt_buf) = take_preempt_ordered(&pool, 64, |_| {
-                assert!(!alloc_held.load(Ordering::Acquire));
-                Ok(CheckedBuf {
+        #[derive(Copy, Clone)]
+        enum PreallocOutcome {
+            BeforeInnerInit,
+            BeforeBoxInit,
+            InsideTryInit,
+            Success,
+        }
+
+        fn run_prealloc<I: Init<FakeRunCompute, Error>>(
+            outcome: PreallocOutcome,
+            inner_init: impl FnOnce() -> I,
+        ) -> Result<KBox<FakeRunCompute>> {
+            match outcome {
+                PreallocOutcome::BeforeInnerInit => Err(ENOMEM),
+                PreallocOutcome::BeforeBoxInit => {
+                    let _inner = inner_init();
+                    Err(EINVAL)
+                }
+                PreallocOutcome::InsideTryInit | PreallocOutcome::Success => {
+                    let inner = inner_init();
+                    KBox::init(inner, GFP_KERNEL)
+                }
+            }
+        }
+
+        for (outcome, expected) in [
+            (PreallocOutcome::BeforeInnerInit, Err(ENOMEM)),
+            (PreallocOutcome::BeforeBoxInit, Err(EINVAL)),
+            (PreallocOutcome::InsideTryInit, Err(ENOMEM)),
+            (PreallocOutcome::Success, Ok(())),
+        ] {
+            let pool = PreemptPool::<CheckedBuf>::new()?;
+            let alloc_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+            let buf_dropped_while_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+            let preempt_slot_dropped_while_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+            let preempt_slot_dropped = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+            let ts_dropped_while_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+            let ts_dropped = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+
+            let submit = || -> Result {
+                let user_timestamps = DropSpy {
                     alloc_held: alloc_held.clone(),
-                    dropped_while_alloc_held: dropped_while_held.clone(),
-                })
-            })?;
-            let mut preempt_buf = Some(preempt_buf);
-            alloc_held.store(true, Ordering::Release);
-            let alloc = AllocGuard(&alloc_held);
-            // Simulate kernel GPU allocation error before preempt_buf.take().
-            let _ = &mut preempt_buf;
-            let _ = &alloc;
-            Err(ENOMEM)
-        };
+                    dropped_while_alloc_held: ts_dropped_while_held.clone(),
+                    dropped: ts_dropped.clone(),
+                };
+                let (_preempt_done, preempt_buf) = take_preempt_ordered(&pool, 64, |_| {
+                    assert!(!alloc_held.load(Ordering::Acquire));
+                    Ok(CheckedBuf {
+                        alloc_held: alloc_held.clone(),
+                        dropped_while_alloc_held: buf_dropped_while_held.clone(),
+                    })
+                })?;
+                let preempt_spy = DropSpy {
+                    alloc_held: alloc_held.clone(),
+                    dropped_while_alloc_held: preempt_slot_dropped_while_held.clone(),
+                    dropped: preempt_slot_dropped.clone(),
+                };
 
-        assert_eq!(submit_err(), Err(ENOMEM));
-        assert!(!alloc_held.load(Ordering::Acquire));
-        assert!(!dropped_while_held.load(Ordering::Acquire));
+                let mut preempt_buf = Some((preempt_buf, preempt_spy));
+                let mut user_timestamps = Some(user_timestamps);
+
+                alloc_held.store(true, Ordering::Release);
+                let alloc = AllocGuard(&alloc_held);
+
+                let preempt_buf_slot = &mut preempt_buf;
+                let user_timestamps_slot = &mut user_timestamps;
+
+                // Mirror `GpuObject::new_init_prealloc()` with a nested `try_init!`
+                // `move` closure so any accidental by-value capture of either `Option`
+                // would drop `DropSpy` while `alloc` is still held.
+                let comp = run_prealloc(outcome, || {
+                    let micro_seq: Result<u32> = match outcome {
+                        PreallocOutcome::Success => Ok(1),
+                        _ => Err(ENOMEM),
+                    };
+                    try_init!(FakeRunCompute {
+                        _micro_seq: micro_seq?,
+                        _preempt_buf: preempt_buf_slot.take().ok_or(EINVAL)?,
+                        _user_timestamps: user_timestamps_slot.take().ok_or(EINVAL)?,
+                    })
+                })?;
+                core::mem::drop(alloc);
+                let _ = comp;
+                Ok(())
+            };
+
+            assert_eq!(submit(), expected);
+            assert!(!alloc_held.load(Ordering::Acquire));
+            assert!(!buf_dropped_while_held.load(Ordering::Acquire));
+            assert!(!preempt_slot_dropped_while_held.load(Ordering::Acquire));
+            assert!(preempt_slot_dropped.load(Ordering::Acquire));
+            assert!(!ts_dropped_while_held.load(Ordering::Acquire));
+            assert!(ts_dropped.load(Ordering::Acquire));
+        }
         Ok(())
     }
 }
