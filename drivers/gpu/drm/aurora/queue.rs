@@ -12614,6 +12614,7 @@ impl Queue {
         let mut pending_db = 0u8;
         let mut ext_applied_mask = 0u8;
         let mut last_fence: Option<Fence> = None;
+        let mut clpc_submitted = 0u32;
         while d.next < d.cmds.len() {
             match self.submit_tier3_cmd(
                 &mut g,
@@ -12626,9 +12627,13 @@ impl Queue {
             ) {
                 Ok(Tier3Submit::Submitted(f)) => {
                     last_fence = Some(f);
+                    clpc_submitted = clpc_submitted.saturating_add(1);
                     d.next += 1;
                 }
                 Ok(Tier3Submit::Wait(wf)) => {
+                    if clpc_submitted > 1 {
+                        self.fw.note_clpc_submissions(clpc_submitted - 1);
+                    }
                     let _ = self.fw.ring_tier3_doorbells(pending_db);
                     if pending_db != 0 {
                         self.fw.arm_progress_watchdog();
@@ -12638,6 +12643,9 @@ impl Queue {
                     return Ok(Next::Wait(wf));
                 }
                 Ok(Tier3Submit::Retry | Tier3Submit::ExpandRenderScratch) => {
+                    if clpc_submitted > 1 {
+                        self.fw.note_clpc_submissions(clpc_submitted - 1);
+                    }
                     let _ = self.fw.ring_tier3_doorbells(pending_db);
                     if pending_db != 0 {
                         self.fw.arm_progress_watchdog();
@@ -12646,6 +12654,9 @@ impl Queue {
                     return Ok(Next::Retry);
                 }
                 Err(e) => {
+                    if clpc_submitted > 1 {
+                        self.fw.note_clpc_submissions(clpc_submitted - 1);
+                    }
                     let _ = self.fw.ring_tier3_doorbells(pending_db);
                     if pending_db != 0 {
                         self.fw.arm_progress_watchdog();
@@ -12655,6 +12666,9 @@ impl Queue {
                     return Ok(Next::Done);
                 }
             }
+        }
+        if clpc_submitted > 1 {
+            self.fw.note_clpc_submissions(clpc_submitted - 1);
         }
         let db_res = self.fw.ring_tier3_doorbells(pending_db);
         if pending_db != 0 {
@@ -12875,6 +12889,7 @@ impl Queue {
             if !cmds.is_empty() {
                 self.fw.poke_clpc();
                 self.vm.mark_binding_published();
+                let mut clpc_submitted = 0u32;
                 for (ci, cmd) in cmds.iter().enumerate() {
                     match self.submit_tier3_cmd(
                         &mut g,
@@ -12887,6 +12902,7 @@ impl Queue {
                     ) {
                         Ok(Tier3Submit::Submitted(f)) => {
                             any_submitted = true;
+                            clpc_submitted = clpc_submitted.saturating_add(1);
                             last_fence = Some(f);
                         }
                         Ok(Tier3Submit::Wait(wf)) => {
@@ -12902,6 +12918,9 @@ impl Queue {
                             break;
                         }
                     }
+                }
+                if clpc_submitted > 1 {
+                    self.fw.note_clpc_submissions(clpc_submitted - 1);
                 }
                 if let Err(e) = self.fw.ring_tier3_doorbells(pending_db) {
                     if exec_res.is_ok() {
@@ -13164,6 +13183,8 @@ impl Queue {
         let kick_start_cons = g.cons_bytes;
         let kick_start_renders = g.ring_renders;
         let kick_start_computes = g.ring_computes;
+        let mut clpc_poked = false;
+        let mut clpc_submitted = 0u32;
         let res: Result = (|| loop {
             let mut tmp_cons = g.cons_bytes;
             let mut drained = true;
@@ -13920,9 +13941,13 @@ impl Queue {
                         || self.fw.sleep_epoch() != prep_sleep_epoch
                     {
                         db.flush();
+                        clpc_poked = false;
                         continue 'retry;
                     }
-                    self.fw.poke_clpc();
+                    if !clpc_poked {
+                        self.fw.poke_clpc();
+                        clpc_poked = true;
+                    }
                     let has_replay = replay.is_some();
                     let fence = if is_compute {
                         if self.spec.is_classic() {
@@ -13979,6 +14004,7 @@ impl Queue {
                     }
                 }
                 last_fence = Some(fence);
+                clpc_submitted = clpc_submitted.saturating_add(1);
                 if let Some(h) = head.as_mut() { h.next += 1; continue; }
                 kick_index += 1;
                 g.took(cmd);
@@ -13993,6 +14019,9 @@ impl Queue {
             g.advance_cons(tmp_cons);
             if drained { return Ok(()); }
         })();
+        if clpc_submitted > 1 {
+            self.fw.note_clpc_submissions(clpc_submitted - 1);
+        }
         if res.is_err() || !plan.is_empty() { db.flush(); }
         drop(render_wn);
         drop(compute_wn);

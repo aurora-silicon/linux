@@ -21973,6 +21973,79 @@ mod tests {
         checks!(fences.iter().all(|f| shim::fence_is_signaled(f.raw())));
     }
 
+    /// `M5EffortFastpath` serves steady-state queries lock-free and falls back on every
+    /// bound, waiter, hold-expiry, refresh, or invalidation edge.
+    #[test]
+    fn test_m5_effort_fastpath_transitions() {
+        use power::{
+            m5_submission_effort, M5Effort, M5EffortFastpath, EFFORT_FASTPATH_REFRESH_NS,
+            EFFORT_IDLE_HOLD_NS, FULL_EFFORT,
+        };
+
+        let mut st = M5Effort::new();
+        let fast = M5EffortFastpath::new();
+        let slow = |st: &mut M5Effort,
+                    fast: &M5EffortFastpath,
+                    now: u64,
+                    bound: bool,
+                    w: (u32, u64),
+                    cw: (u32, u64)| {
+            st.note_bound(bound);
+            st.note_waiters(now, w);
+            st.note_compute_waiters(now, cw);
+            let eff = m5_submission_effort(true, st);
+            st.note_published(eff);
+            let until = st.fastpath_valid_until(now, eff, w, cw);
+            fast.publish(eff, until, w.1, cw.1, bound);
+            (eff, w.1)
+        };
+
+        /* Cold cache misses. */
+        eqs!(fast.try_fast(1_000, false, (0, 0), (0, 0)) => None);
+
+        /* Light steady state (effort = 0): hits lock-free, misses on bound or any waiter. */
+        eqs!(slow(&mut st, &fast, 1_000, false, (0, 0), (0, 0)) => (0, 0));
+        eqs!(
+            fast.try_fast(2_000, false, (0, 0), (0, 0)) => Some((0, 0)),
+            fast.try_fast(2_000, true, (0, 0), (0, 0)) => None,
+            fast.try_fast(2_000, false, (1, 0), (0, 0)) => None,
+            fast.try_fast(2_000, false, (0, 1), (0, 0)) => None,
+            fast.try_fast(2_000, false, (0, 0), (1, 0)) => None,
+            fast.try_fast(2_000, false, (0, 0), (0, 1)) => None,
+        );
+
+        /* Sustained GPU bound steady state: hits until bound drops or a waiter appears. */
+        eqs!(slow(&mut st, &fast, 10_000, true, (0, 0), (0, 0)) => (FULL_EFFORT, 0));
+        eqs!(
+            fast.try_fast(1_000_000_000, true, (0, 0), (0, 0)) => Some((FULL_EFFORT, 0)),
+            fast.try_fast(1_000_000_000, false, (0, 0), (0, 0)) => None,
+            fast.try_fast(1_000_000_000, true, (0, 1), (0, 0)) => None,
+        );
+
+        /* Waiter hold window: hits strictly before expiry and misses at exact expiry. */
+        let t0 = 100_000_000u64;
+        eqs!(slow(&mut st, &fast, t0, false, (0, 1), (0, 0)) => (FULL_EFFORT, 1));
+        eqs!(
+            fast.try_fast(t0 + EFFORT_IDLE_HOLD_NS - 1, false, (0, 1), (0, 0))
+                => Some((FULL_EFFORT, 1)),
+            fast.try_fast(t0 + EFFORT_IDLE_HOLD_NS, false, (0, 1), (0, 0)) => None,
+        );
+        eqs!(slow(&mut st, &fast, t0 + EFFORT_IDLE_HOLD_NS, false, (0, 1), (0, 0)) => (0, 1));
+
+        /* Continuous blocked waiter: hits for REFRESH_NS then misses to refresh last_wait_ns. */
+        let t1 = 200_000_000u64;
+        eqs!(slow(&mut st, &fast, t1, false, (1, 2), (0, 0)) => (FULL_EFFORT, 2));
+        eqs!(
+            fast.try_fast(t1 + EFFORT_FASTPATH_REFRESH_NS - 1, false, (1, 2), (0, 0))
+                => Some((FULL_EFFORT, 2)),
+            fast.try_fast(t1 + EFFORT_FASTPATH_REFRESH_NS, false, (1, 2), (0, 0)) => None,
+        );
+
+        /* Invalidation forces slow path. */
+        fast.invalidate();
+        eqs!(fast.try_fast(t1 + 1, false, (1, 2), (0, 0)) => None);
+    }
+
     #[test]
     fn test_debugfs_power_offsets_and_buffer_helpers() {
         eqs!(

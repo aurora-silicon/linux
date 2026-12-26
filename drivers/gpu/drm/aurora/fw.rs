@@ -6022,6 +6022,7 @@ pub(crate) struct Firmware {
     clpc_set_lock: Mutex<()>,
     #[pin]
     m5_effort: SpinLockIrq<power::M5Effort>,
+    m5_effort_fast: power::M5EffortFastpath,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
@@ -6796,6 +6797,7 @@ impl Firmware {
                 clpc_ctx <- new_spinlock_irq!(None),
                 clpc_set_lock <- new_mutex!(()),
                 m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
+                m5_effort_fast: power::M5EffortFastpath::new(),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
@@ -9761,8 +9763,13 @@ impl Firmware {
     #[inline]
     fn note_m5_thermal_activity(&self) {
         if !self.spec.has_m5_thermal_governor() || !self.is_healthy() { return; }
-        self.m5_thermal_active.store(true, Ordering::Relaxed);
-        if !self.m5_thermal_armed.swap(true, Ordering::AcqRel) {
+        if !self.m5_thermal_active.load(Ordering::Relaxed) {
+            self.m5_thermal_active.store(true, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+        }
+        if !self.m5_thermal_armed.load(Ordering::Acquire)
+            && !self.m5_thermal_armed.swap(true, Ordering::AcqRel)
+        {
             shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
         }
     }
@@ -11249,7 +11256,11 @@ impl Firmware {
             shim::clpc_set_effort(prev.raw(), core::ptr::null_mut(), false);
             shim::clpc_quiesce(prev.raw());
         }
-        self.m5_effort.lock().reset();
+        {
+            let mut st = self.m5_effort.lock();
+            st.reset();
+            self.m5_effort_fast.invalidate();
+        }
         self.restore_clpc_effort();
         if next_raw != 0 { self.clpc_raw.store(next_raw, Ordering::Release); }
     }
@@ -11451,6 +11462,11 @@ impl Firmware {
         let bound = self.feed.sustained(now);
         let waiters = shim::out_waiters();
         let compute_waiters = shim::out_compute_waiters();
+        if !keepalive {
+            if let Some(hit) = self.m5_effort_fast.try_fast(now, bound, waiters, compute_waiters) {
+                return hit;
+            }
+        }
         let mut st = self.m5_effort.lock();
         st.note_bound(bound);
         st.note_waiters(now, waiters);
@@ -11460,6 +11476,8 @@ impl Firmware {
         } else {
             let eff = power::m5_submission_effort(true, &st);
             st.note_published(eff);
+            let valid_until = st.fastpath_valid_until(now, eff, waiters, compute_waiters);
+            self.m5_effort_fast.publish(eff, valid_until, waiters.1, compute_waiters.1, bound);
             eff
         };
         (effort, waiters.1)
@@ -11490,6 +11508,19 @@ impl Firmware {
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
         self.note_m5_thermal_activity();
+    }
+
+    #[inline]
+    pub(crate) fn note_clpc_submissions(&self, count: u32) {
+        if count == 0 || self.clpc_raw.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+        if !raw.is_null() {
+            shim::clpc_note_submissions(raw, count);
+        }
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
     }
 
     pub(crate) fn note_m5_submission_history(&self, submissions: u8) {
@@ -15462,7 +15493,11 @@ impl Firmware {
             self.release_m5_gating_hold();
         }
         self.stop_m5_thermal();
-        self.m5_effort.lock().reset();
+        {
+            let mut st = self.m5_effort.lock();
+            st.reset();
+            self.m5_effort_fast.invalidate();
+        }
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false);
