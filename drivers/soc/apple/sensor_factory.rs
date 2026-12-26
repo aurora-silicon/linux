@@ -107,6 +107,7 @@ pub(crate) fn read<M: Media>(
         media,
         container: &container,
         volume: &hardware,
+        dir,
         sha256,
     };
     let mut sealing: Option<Read<Sealing<M::Buf>>> = None;
@@ -174,9 +175,12 @@ struct Listing {
     root: Option<Named>,
     seals: usize,
     seal: Option<u64>,
+    currents: usize,
     current: Option<u64>,
     bundles: usize,
     bundle: [(u64, [u8; 32]); BUNDLES_MAX],
+    bundles_overflow: bool,
+    sealing_malformed: bool,
 }
 
 impl Listing {
@@ -188,43 +192,59 @@ impl Listing {
             root: None,
             seals: 0,
             seal: None,
+            currents: 0,
             current: None,
             bundles: 0,
             bundle: [(0, [0; 32]); BUNDLES_MAX],
+            bundles_overflow: false,
+            sealing_malformed: false,
         }
     }
 
     fn add(&mut self, name: &[u8], entry: Entry) -> Read<()> {
         let record =
             |kinds: &[&[u8]]| name.len() > 5 && name[4] == b'-' && kinds.contains(&&name[..4]);
-        let ours = record(&CALIBRATION_KINDS)
-            || record(&ROOT_KEY)
-            || name.starts_with(SEAL_PREFIX)
-            || name.starts_with(TRUST_PREFIX);
-        if !ours {
-            return Ok(());
-        }
-        if entry.kind != DT_REG {
-            return Err(Refusal::Malformed);
-        }
         if record(&CALIBRATION_KINDS) {
+            if entry.kind != DT_REG {
+                return Err(Refusal::Malformed);
+            }
             self.calibrations += 1;
             self.calibration = Some(Named::new(entry.id, &name[5..])?);
         } else if record(&ROOT_KEY) {
+            if entry.kind != DT_REG {
+                return Err(Refusal::Malformed);
+            }
             self.roots += 1;
             self.root = Some(Named::new(entry.id, &name[5..])?);
         } else if name.starts_with(SEAL_PREFIX) {
+            if entry.kind != DT_REG {
+                self.sealing_malformed = true;
+                return Ok(());
+            }
             self.seals += 1;
             self.seal = Some(entry.id);
         } else if name == TRUST_CURRENT {
-            self.current = Some(entry.id);
-        } else {
-            let digest = hex32(&name[TRUST_PREFIX.len()..]).ok_or(Refusal::Malformed)?;
-            if self.bundles == BUNDLES_MAX {
-                return Err(Refusal::Ambiguous);
+            if entry.kind != DT_REG {
+                self.sealing_malformed = true;
+                return Ok(());
             }
-            self.bundle[self.bundles] = (entry.id, digest);
-            self.bundles += 1;
+            self.currents += 1;
+            self.current = Some(entry.id);
+        } else if let Some(rest) = name.strip_prefix(TRUST_PREFIX) {
+            if entry.kind != DT_REG {
+                self.sealing_malformed = true;
+                return Ok(());
+            }
+            let Some(digest) = hex32(rest) else {
+                self.sealing_malformed = true;
+                return Ok(());
+            };
+            if self.bundles == BUNDLES_MAX {
+                self.bundles_overflow = true;
+            } else {
+                self.bundle[self.bundles] = (entry.id, digest);
+                self.bundles += 1;
+            }
         }
         Ok(())
     }
@@ -252,6 +272,7 @@ struct Files<'a, 'm, M: Media> {
     media: &'m M,
     container: &'a Container<'m, M>,
     volume: &'a Volume<M::Buf>,
+    dir: u64,
     sha256: &'a dyn Fn(&[u8]) -> Read<[u8; 32]>,
 }
 
@@ -308,7 +329,16 @@ impl<M: Media> Files<'_, '_, M> {
         listing: &Listing,
         sealing: &mut Option<Read<Sealing<M::Buf>>>,
     ) -> Read<M::Buf> {
+        if listing.calibrations > 1 {
+            return Err(Refusal::Ambiguous);
+        }
         let found = listing.root.ok_or(Refusal::Absent)?;
+        if listing
+            .calibration
+            .is_some_and(|cal| cal.sensor() != found.sensor())
+        {
+            return Err(Refusal::Mismatched);
+        }
         let bytes = self.read(found.id)?;
         let outer = whole(&bytes)?;
         let payload = image(&bytes, &outer, &ROOT_KEY)?;
@@ -341,6 +371,9 @@ impl<M: Media> Files<'_, '_, M> {
     /// digest and bytes match `trustobject-current`, or without that, the
     /// only named bundle, which must match its name.
     fn read_sealing(&self, listing: &Listing) -> Read<Sealing<M::Buf>> {
+        if listing.sealing_malformed {
+            return Err(Refusal::Malformed);
+        }
         let seal = match listing.seals {
             0 => return Err(Refusal::Absent),
             1 => self.read(listing.seal.ok_or(Refusal::Absent)?)?,
@@ -349,29 +382,62 @@ impl<M: Media> Files<'_, '_, M> {
         let outer = whole(&seal)?;
         manifest(&seal, &outer)?;
         let bundles = &listing.bundle[..listing.bundles];
-        let trust = if let Some(current) = listing.current {
-            let trust = self.read(current)?;
-            let digest = (self.sha256)(&trust)?;
-            let mut named = bundles.iter().filter(|bundle| bundle.1 == digest);
-            let (id, _) = named.next().ok_or(Refusal::Malformed)?;
-            if named.next().is_some() {
-                return Err(Refusal::Ambiguous);
+        let trust = match listing.currents {
+            0 => {
+                if listing.bundles_overflow {
+                    return Err(Refusal::Ambiguous);
+                }
+                let (id, digest) = match bundles {
+                    [] => return Err(Refusal::Absent),
+                    [only] => *only,
+                    _ => return Err(Refusal::Ambiguous),
+                };
+                let trust = self.read(id)?;
+                if (self.sha256)(&trust)? != digest {
+                    return Err(Refusal::Malformed);
+                }
+                trust
             }
-            if *self.read(*id)? != *trust {
-                return Err(Refusal::Malformed);
+            1 => {
+                let current = listing.current.ok_or(Refusal::Absent)?;
+                let trust = self.read(current)?;
+                let digest = (self.sha256)(&trust)?;
+                let matched_id = if listing.bundles_overflow {
+                    let mut found_id = None;
+                    let mut matches = 0usize;
+                    self.container
+                        .list(self.volume, self.dir, &mut |name, entry| {
+                            if let Some(rest) = name.strip_prefix(TRUST_PREFIX) {
+                                if hex32(rest) == Some(digest) {
+                                    if entry.kind != DT_REG {
+                                        return Err(Refusal::Malformed);
+                                    }
+                                    found_id = Some(entry.id);
+                                    matches += 1;
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    match matches {
+                        0 => return Err(Refusal::Malformed),
+                        1 => found_id.ok_or(Refusal::Malformed)?,
+                        _ => return Err(Refusal::Ambiguous),
+                    }
+                } else {
+                    let mut named = bundles.iter().filter(|bundle| bundle.1 == digest);
+                    let (id, _) = named.next().ok_or(Refusal::Malformed)?;
+                    if named.next().is_some() {
+                        return Err(Refusal::Ambiguous);
+                    }
+                    *id
+                };
+                let id = &matched_id;
+                if *self.read(*id)? != *trust {
+                    return Err(Refusal::Malformed);
+                }
+                trust
             }
-            trust
-        } else {
-            let (id, digest) = match bundles {
-                [] => return Err(Refusal::Absent),
-                [only] => *only,
-                _ => return Err(Refusal::Ambiguous),
-            };
-            let trust = self.read(id)?;
-            if (self.sha256)(&trust)? != digest {
-                return Err(Refusal::Malformed);
-            }
-            trust
+            _ => return Err(Refusal::Ambiguous),
         };
         whole(&trust)?;
         Ok(Sealing { seal, trust })
