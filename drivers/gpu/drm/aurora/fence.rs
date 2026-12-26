@@ -923,6 +923,17 @@ impl StampSlotInner {
         false
     }
 
+    fn any_failed_entry(&self) -> bool {
+        let mut i = self.tail;
+        while i != self.head {
+            if self.ring[i & STAMP_RING_MASK].failed.is_some() {
+                return true;
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
     fn leaves(&mut self, idx: usize) {
         self.ring[idx].restart_suspect = false;
         let n = core::mem::take(&mut self.ring[idx].qos_owners);
@@ -930,6 +941,22 @@ impl StampSlotInner {
             if let Some(qos) = self.qos.as_ref() {
                 qos.complete(&self.ring[idx].qos[..usize::from(n)]);
             }
+        }
+        if core::mem::take(&mut self.ring[idx].initbm) {
+            if let Some(live) = self.initbm_live.as_ref() {
+                live.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn take_leaves(&mut self, idx: usize, qos_out: &mut [QosOwner], qos_len: &mut usize) {
+        self.ring[idx].restart_suspect = false;
+        let n = usize::from(core::mem::take(&mut self.ring[idx].qos_owners));
+        if n != 0 && self.qos.is_some() {
+            let take = n.min(self.ring[idx].qos.len());
+            let fit = take.min(qos_out.len() - *qos_len);
+            qos_out[*qos_len..*qos_len + fit].copy_from_slice(&self.ring[idx].qos[..fit]);
+            *qos_len += fit;
         }
         if core::mem::take(&mut self.ring[idx].initbm) {
             if let Some(live) = self.initbm_live.as_ref() {
@@ -975,6 +1002,89 @@ impl StampSlotInner {
                 *slot = last;
             }
         }
+    }
+
+    fn take_held_qos(
+        &mut self,
+        through: Option<u64>,
+        qos_out: &mut [QosOwner],
+        qos_len: &mut usize,
+    ) -> bool {
+        let mut i = 0;
+        let mut more = false;
+        while i < self.held_qos_len {
+            let Some(h) = self.held_qos.get(i).copied() else {
+                break;
+            };
+            if through.is_some_and(|s| h.stamp > s) {
+                i += 1;
+                continue;
+            }
+            let n = usize::from(h.n).min(h.qos.len());
+            if self.qos.is_some() {
+                if *qos_len + n > qos_out.len() {
+                    more = true;
+                    break;
+                }
+                qos_out[*qos_len..*qos_len + n].copy_from_slice(&h.qos[..n]);
+                *qos_len += n;
+            }
+            self.held_qos_len -= 1;
+            let last = self.held_qos.get(self.held_qos_len).copied();
+            if let (Some(slot), Some(last)) = (self.held_qos.get_mut(i), last) {
+                *slot = last;
+            }
+        }
+        more
+    }
+}
+
+pub(crate) const SIGNAL_BATCH_CAP: usize = 32;
+
+/// Stack-buffered batch of retired fences signaled outside `StampSlot::inner`
+/// and `Firmware::slots` via `shim::signal_draining()`. When the buffer fills,
+/// it flushes immediately to preserve FIFO signaling order without allocation.
+pub(crate) struct SignalBatch {
+    fences: [Option<Fence>; SIGNAL_BATCH_CAP],
+    len: usize,
+}
+
+impl SignalBatch {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            fences: [const { None }; SIGNAL_BATCH_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, fence: Fence) {
+        if self.len == SIGNAL_BATCH_CAP {
+            self.flush();
+        }
+        self.fences[self.len] = Some(fence);
+        self.len += 1;
+    }
+
+    #[inline(never)]
+    pub(crate) fn flush(&mut self) {
+        if self.len != 0 {
+            shim::signal_draining(&mut self.fences[..self.len]);
+            self.len = 0;
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for SignalBatch {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -1040,6 +1150,7 @@ pub(crate) struct StampSlot {
     newest_executed: AtomicU64,
     heavy_run: AtomicU8,
     has_recovery_cancelled: AtomicBool,
+    has_failed_entry: AtomicBool,
 }
 
 /// Update a queue's compute execution duration EWMA (microseconds) using stock's symmetric 50%
@@ -1148,6 +1259,7 @@ impl StampSlot {
             newest_executed: AtomicU64::new(0),
             heavy_run: AtomicU8::new(0),
             has_recovery_cancelled: AtomicBool::new(false),
+            has_failed_entry: AtomicBool::new(false),
         })
     }
 
@@ -1177,6 +1289,14 @@ impl StampSlot {
     #[inline]
     pub(crate) fn settled_unfinished(&self, stamp: u64) -> bool {
         self.settled_unfinished.load(Ordering::Acquire) >= stamp
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_retire_lockless(&self, hw_stamp: u64) -> bool {
+        let delta = (hw_stamp as u32).wrapping_sub(self.retired_lockless() as u32) & 0x00ff_ffff;
+        (delta != 0 && delta < 0x0080_0000)
+            || self.has_recovery_cancelled.load(Ordering::Acquire)
+            || self.has_failed_entry.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1401,10 +1521,14 @@ impl StampSlot {
             if let Some(ts) = g.ring[idx].timestamps.take() {
                 g.retired_ts.push(ts);
             }
+            let had_failed = g.ring[idx].failed.take().is_some();
             g.leaves(idx);
             let replayed = g.ring[idx].replays != 0;
             g.head = g.head.wrapping_sub(1);
             g.next_stamp = g.next_stamp.wrapping_sub(1);
+            if had_failed {
+                self.has_failed_entry.store(g.any_failed_entry(), Ordering::Release);
+            }
             if g.head == g.tail {
                 self.progress_ns.store(0, Ordering::Relaxed);
             }
@@ -1675,7 +1799,7 @@ impl StampSlot {
                 }
             }
         }
-        self.retire_to(None, shim::timer_counter(), ring_drained, &mut |_, _, _| {});
+        let _ = self.retire_to(None, shim::timer_counter(), ring_drained, None, &mut |_, _, _| {});
     }
 
     pub(crate) fn take_set(&self, out: &mut KVec<Parked>) {
@@ -1710,6 +1834,7 @@ impl StampSlot {
                 e.fence = Some(back.fence);
                 e.timestamps = back.timestamps;
                 e.failed = Some(ENODATA);
+                self.has_failed_entry.store(true, Ordering::Release);
                 break;
             }
             g.tail = g.tail.wrapping_add(1);
@@ -1717,6 +1842,9 @@ impl StampSlot {
         if cleared_cancelled {
             self.has_recovery_cancelled
                 .store(g.any_recovery_cancelled(), Ordering::Release);
+        }
+        if self.has_failed_entry.load(Ordering::Relaxed) {
+            self.has_failed_entry.store(g.any_failed_entry(), Ordering::Release);
         }
         g.kept_at = 0;
         if g.tail == g.head {
@@ -1939,6 +2067,7 @@ impl StampSlot {
                 Ok(false) => {}
                 Err(err) => {
                     e.failed = Some(err);
+                    self.has_failed_entry.store(true, Ordering::Release);
                     failed += 1;
                 }
             }
@@ -2020,10 +2149,11 @@ impl StampSlot {
                     && matches!(e.fw_times, FwTimes::G17pCompute(_))
                 {
                     e.failed = Some(err);
+                    self.has_failed_entry.store(true, Ordering::Release);
                 }
             }
         }
-        self.retire_to(None, shim::timer_counter(), false, &mut |_, _, _| {});
+        let _ = self.retire_to(None, shim::timer_counter(), false, None, &mut |_, _, _| {});
     }
 
     /// Fails kept recovery-cancelled entries whose item ring did not finish draining within the
@@ -2043,10 +2173,11 @@ impl StampSlot {
                     && e.stamp_value > retired
                 {
                     e.failed = Some(err);
+                    self.has_failed_entry.store(true, Ordering::Release);
                 }
             }
         }
-        self.retire_to(None, shim::timer_counter(), false, &mut |_, _, _| {});
+        let _ = self.retire_to(None, shim::timer_counter(), false, None, &mut |_, _, _| {});
     }
 
     pub(crate) fn note_collateral(&self) {
@@ -2199,13 +2330,24 @@ impl StampSlot {
     }
 
     pub(crate) fn retire_hardirq(&self, hw_stamp: u64, gpu_ts: u64) -> u32 {
-        self.retire_to(Some(hw_stamp), gpu_ts, false, &mut |_, _, _| {})
+        self.retire_to(Some(hw_stamp), gpu_ts, false, None, &mut |_, _, _| {}).0
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn retire_hardirq_with_feed(
         &self, hw_stamp: u64, gpu_ts: u64, mut on_pass: impl FnMut(u64, u64, bool),
     ) -> u32 {
-        self.retire_to(Some(hw_stamp), gpu_ts, false, &mut on_pass)
+        self.retire_to(Some(hw_stamp), gpu_ts, false, None, &mut on_pass).0
+    }
+
+    pub(crate) fn retire_hardirq_into(
+        &self,
+        hw_stamp: u64,
+        gpu_ts: u64,
+        batch: &mut SignalBatch,
+        mut on_pass: impl FnMut(u64, u64, bool),
+    ) -> (u32, usize) {
+        self.retire_to(Some(hw_stamp), gpu_ts, false, Some(batch), &mut on_pass)
     }
 
     /// Mark the matching in-flight stamp entry failed without retiring it early, so callers
@@ -2223,6 +2365,7 @@ impl StampSlot {
             let idx = i & STAMP_RING_MASK;
             if g.ring[idx].stamp_value == target {
                 g.ring[idx].failed = Some(err);
+                self.has_failed_entry.store(true, Ordering::Release);
                 return true;
             }
             i = i.wrapping_add(1);
@@ -2246,22 +2389,29 @@ impl StampSlot {
                 let idx = i & STAMP_RING_MASK;
                 if g.ring[idx].stamp_value == target {
                     g.ring[idx].failed = Some(err);
+                    self.has_failed_entry.store(true, Ordering::Release);
                     break;
                 }
                 i = i.wrapping_add(1);
             }
         }
-        self.retire_to(None, 0, false, &mut |_, _, _| {});
+        let _ = self.retire_to(None, 0, false, None, &mut |_, _, _| {});
         true
     }
 
     fn retire_to(
-        &self, hw_stamp: Option<u64>, gpu_ts: u64, ring_drained: bool,
+        &self,
+        hw_stamp: Option<u64>,
+        gpu_ts: u64,
+        ring_drained: bool,
+        mut batch: Option<&mut SignalBatch>,
         on_pass: &mut dyn FnMut(u64, u64, bool),
-    ) -> u32 {
+    ) -> (u32, usize) {
         const RETIRE_BATCH: usize = 8;
+        const QOS_BATCH: usize = RETIRE_BATCH * 2;
         let trace_on = shim::trace_complete_enabled();
         let mut total_retired = 0u32;
+        let mut in_flight: usize;
         let mut apply_hw = hw_stamp;
 
         loop {
@@ -2274,10 +2424,14 @@ impl StampSlot {
             let mut to_drop_pins: [Option<crate::fw::ClassicPipePinGuard>; RETIRE_BATCH * 2] =
                 [const { None }; RETIRE_BATCH * 2];
             let mut to_trace: [(u64, u64, u64); RETIRE_BATCH] = [(0, 0, 0); RETIRE_BATCH];
+            let mut to_complete_qos: [QosOwner; QOS_BATCH] = [QosOwner::NONE; QOS_BATCH];
+            let mut qos_len = 0usize;
+            let qos_ref: Option<Arc<SksmQos>>;
 
             {
                 let mut g = self.inner.lock();
                 let mut cleared_cancelled = false;
+                let mut cleared_failed = false;
                 let prev_retired_ns = self.retired_at_ns.load(Ordering::Relaxed);
                 if let Some(hw) = apply_hw.take() {
                     let delta = (hw as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
@@ -2308,6 +2462,7 @@ impl StampSlot {
                         break;
                     }
                     let mut failed = g.ring[idx].failed.take();
+                    cleared_failed |= failed.is_some();
                     let recovery_cancelled = g.ring[idx].recovery_cancelled;
                     let fw_times = g.ring[idx].fw_times;
                     let words = if failed.is_none() && !recovery_cancelled {
@@ -2485,7 +2640,7 @@ impl StampSlot {
                     g.ring[idx].unstarted_at_restart = false;
                     cleared_cancelled |= recovery_cancelled;
                     g.ring[idx].recovery_cancelled = false;
-                    g.leaves(idx);
+                    g.take_leaves(idx, &mut to_complete_qos, &mut qos_len);
                     g.tail = g.tail.wrapping_add(1);
                     retired += 1;
                 }
@@ -2493,10 +2648,16 @@ impl StampSlot {
                     self.has_recovery_cancelled
                         .store(g.any_recovery_cancelled(), Ordering::Release);
                 }
-                if !more && g.held_qos_len != 0 {
-                    let retired = g.retired_stamp;
-                    g.complete_held_qos(Some(retired));
+                if cleared_failed {
+                    self.has_failed_entry.store(g.any_failed_entry(), Ordering::Release);
                 }
+                if !more && g.held_qos_len != 0 {
+                    let retired_s = g.retired_stamp;
+                    if g.take_held_qos(Some(retired_s), &mut to_complete_qos, &mut qos_len) {
+                        more = true;
+                    }
+                }
+                qos_ref = if qos_len != 0 { g.qos.clone() } else { None };
                 retired_hw = g.retired_stamp;
                 if !more && g.held_traversal != 0 && g.held_traversal <= g.retired_stamp {
                     g.held_traversal = 0;
@@ -2506,14 +2667,19 @@ impl StampSlot {
                     // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
                     unsafe { shim::backlog_kick_raw(g.worker) };
                 }
+                in_flight = g.head.wrapping_sub(g.tail);
                 if retired != 0 {
                     let now = now_ns();
-                    let since = if g.head == g.tail { 0 } else { now };
+                    let since = if in_flight == 0 { 0 } else { now };
                     self.progress_ns.store(since, Ordering::Relaxed);
                     self.newest_retired.fetch_max(newest, Ordering::Relaxed);
                     self.newest_executed.fetch_max(executed, Ordering::Release);
                     self.retired_at_ns.store(now, Ordering::Relaxed);
                 }
+            }
+
+            if let Some(qos) = qos_ref {
+                qos.complete(&to_complete_qos[..qos_len]);
             }
 
             if trace_on && retired != 0 {
@@ -2523,13 +2689,22 @@ impl StampSlot {
                 }
             }
 
-            shim::signal_draining(&mut to_signal[..retired as usize]);
+            drop(to_drop_pins);
+            if let Some(sink) = batch.as_deref_mut() {
+                for f in to_signal[..retired as usize].iter_mut() {
+                    if let Some(fence) = f.take() {
+                        sink.push(fence);
+                    }
+                }
+            } else {
+                shim::signal_draining(&mut to_signal[..retired as usize]);
+            }
             total_retired += retired;
             if !more {
                 break;
             }
         }
-        total_retired
+        (total_retired, in_flight)
     }
 
     pub(crate) fn abort_all(&self, err: Error) {
@@ -2546,15 +2721,20 @@ impl StampSlot {
 
     fn abort(&self, err: Error, hold_qos: bool) {
         const ABORT_BATCH: usize = 8;
+        const QOS_BATCH: usize = ABORT_BATCH * 2;
         loop {
             let mut count = 0usize;
             let mut to_signal: [Option<Fence>; ABORT_BATCH] = [const { None }; ABORT_BATCH];
             let mut to_drop_pins: [Option<crate::fw::ClassicPipePinGuard>; ABORT_BATCH * 2] =
                 [const { None }; ABORT_BATCH * 2];
+            let mut to_complete_qos: [QosOwner; QOS_BATCH] = [QosOwner::NONE; QOS_BATCH];
+            let mut qos_len = 0usize;
+            let qos_ref: Option<Arc<SksmQos>>;
             let mut more = false;
             {
                 let mut g = self.inner.lock();
                 let mut cleared_cancelled = false;
+                let mut cleared_failed = false;
                 while g.tail != g.head {
                     if count == ABORT_BATCH {
                         more = true;
@@ -2567,7 +2747,9 @@ impl StampSlot {
                     if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
                         g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
                     }
-                    let e = g.ring[idx].failed.take().unwrap_or(err);
+                    let prev_failed = g.ring[idx].failed.take();
+                    cleared_failed |= prev_failed.is_some();
+                    let e = prev_failed.unwrap_or(err);
                     self.settled_unfinished.fetch_max(g.ring[idx].stamp_value, Ordering::AcqRel);
                     if let Some(f) = g.ring[idx].fence.take() {
                         f.set_error(e);
@@ -2582,17 +2764,24 @@ impl StampSlot {
                     g.ring[idx].unstarted_at_restart = false;
                     cleared_cancelled |= g.ring[idx].recovery_cancelled;
                     g.ring[idx].recovery_cancelled = false;
-                    g.leaves(idx);
+                    g.take_leaves(idx, &mut to_complete_qos, &mut qos_len);
                     g.tail = g.tail.wrapping_add(1);
                     count += 1;
                 }
+                qos_ref = if qos_len != 0 { g.qos.clone() } else { None };
                 if cleared_cancelled {
                     self.has_recovery_cancelled
                         .store(g.any_recovery_cancelled(), Ordering::Release);
                 }
+                if cleared_failed {
+                    self.has_failed_entry.store(g.any_failed_entry(), Ordering::Release);
+                }
                 if !more {
                     self.progress_ns.store(0, Ordering::Relaxed);
                 }
+            }
+            if let Some(qos) = qos_ref {
+                qos.complete(&to_complete_qos[..qos_len]);
             }
             drop(to_drop_pins);
             for f in to_signal[..count].iter_mut() {

@@ -293,6 +293,9 @@ impl SksmQos {
     /// A queue's last one clears its row (stock `Accounting::complete_inner`, g17/qos.rs:310-361).
     /// Any context.
     pub(crate) fn complete(&self, owners: &[QosOwner]) {
+        if owners.is_empty() {
+            return;
+        }
         let mut st = self.state.lock();
         let cpu = st.table as *mut u8;
         let mut cleared = false;
