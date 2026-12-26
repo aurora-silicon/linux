@@ -410,10 +410,23 @@ static bool apple_spi_prep_transfer(struct apple_spi *spi, struct spi_transfer *
 	return (200000U * bits_per_word * fifo_threshold) <= t->effective_speed_hz;
 }
 
+static bool apple_spi_start_prep(struct apple_spi *spi, struct spi_transfer *t,
+				 unsigned int bits_per_word)
+{
+#if IS_ENABLED(CONFIG_SPI_APPLE_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_spi_start_prep, spi, t, bits_per_word);
+#endif
+	return apple_spi_prep_transfer(spi, t, bits_per_word);
+}
+
 static int apple_spi_poll(struct apple_spi *spi, u32 fifo_bit, u32 xfer_bit)
 {
-	unsigned long timeout = jiffies + APPLE_SPI_TIMEOUT_MS * HZ / 1000;
+	unsigned long timeout = jiffies + msecs_to_jiffies(APPLE_SPI_TIMEOUT_MS);
 	u32 fifo, xfer;
+
+#if IS_ENABLED(CONFIG_SPI_APPLE_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_spi_poll, spi, fifo_bit, xfer_bit);
+#endif
 
 	do {
 		fifo = reg_read(spi, APPLE_SPI_IF_FIFO);
@@ -670,7 +683,7 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 	if (!t->tx_buf && !t->rx_buf)
 		return -EINVAL;
 
-	poll = apple_spi_prep_transfer(spi, t, bits_per_word);
+	poll = apple_spi_start_prep(spi, t, bits_per_word);
 
 	words = t->len / bytes_per_word;
 	spi->tx_ptr = t->tx_buf;
@@ -773,17 +786,29 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 	while (spi->remaining_rx && retries--)
 		apple_spi_rx(spi, &spi->rx_ptr, &spi->remaining_rx, bytes_per_word);
 
-	if (spi->remaining_tx)
+	if (spi->remaining_tx) {
 		dev_err(&ctlr->dev, "transfer completed with %d words left to transmit\n",
 			spi->remaining_tx);
-	if (spi->remaining_rx)
+		ret = -EIO;
+	}
+	if (spi->remaining_rx) {
 		dev_err(&ctlr->dev, "transfer completed with %d words left to receive\n",
 			spi->remaining_rx);
+		ret = -EIO;
+	}
 
 err:
 	fifo_flags = reg_read(spi, APPLE_SPI_IF_FIFO);
-	WARN_ON(fifo_flags & APPLE_SPI_FIFO_TXOVERFLOW);
-	WARN_ON(fifo_flags & APPLE_SPI_FIFO_RXUNDERRUN);
+	if (fifo_flags & APPLE_SPI_FIFO_TXOVERFLOW) {
+		dev_err(&ctlr->dev, "TX FIFO overflow\n");
+		if (!ret)
+			ret = -EIO;
+	}
+	if (fifo_flags & APPLE_SPI_FIFO_RXUNDERRUN) {
+		dev_err(&ctlr->dev, "RX FIFO underrun\n");
+		if (!ret)
+			ret = -EIO;
+	}
 
 	/* Stop transfer; on failure also reset FIFOs and clear stale flags. */
 	reg_write(spi, APPLE_SPI_CTRL, 0);
