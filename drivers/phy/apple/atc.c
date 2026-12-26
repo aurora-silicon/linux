@@ -2183,11 +2183,11 @@ static int j700_aux_disable(struct apple_atcphy *atcphy)
 
 static int atcphy_enable_dp_aux(struct apple_atcphy *atcphy)
 {
-	if (atcphy->hw->has_t8140_dp)
-		return j700_aux_enable(atcphy);
-
-	/* T8122 PHYs with DP support enable AUX in atcphy_dp_aux_on_t8122() */
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122)
+	/*
+	 * T8122 and T8140 PHYs with DP support enable AUX after the PHY leaves
+	 * reset and completes RCAL1 in atcphy_configure().
+	 */
+	if (atcphy->hw->has_t8140_dp || atcphy->hw->gen == ATCPHY_GENERATION_T8122)
 		return 0;
 
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N);
@@ -4526,7 +4526,8 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122 &&
 	    (atcphy_pipe_state_for(atcphy, mode) == ATCPHY_PIPEHANDLER_STATE_USB3 ||
 	     atcphy->hw->configure_post_tunable == atcphy_configure_post_tunable_all_modes ||
-	     (atcphy->hw->dp_t8122 && atcphy_modes[mode].enable_dp_aux))) {
+	     ((atcphy->hw->dp_t8122 || atcphy->hw->has_t8140_dp) &&
+	      atcphy_modes[mode].enable_dp_aux))) {
 		ret = readl_poll_timeout(atcphy->regs.core + AUS_COMMON_DIG_RCAL1, reg,
 					 (reg & AUS_COMMON_DIG_RCAL1_ALL_CODES_DONE), 10, 100000);
 		if (ret) {
@@ -4535,11 +4536,17 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 		}
 	}
 
-	/* T8122: the AUX block needs the PHY out of reset and calibrated */
-	if (atcphy->hw->dp_t8122 && atcphy_modes[mode].enable_dp_aux) {
-		ret = atcphy_dp_aux_on_t8122(atcphy);
-		if (ret)
-			return ret;
+	/* T8122/T8140: the AUX block needs the PHY out of reset and calibrated */
+	if (atcphy_modes[mode].enable_dp_aux) {
+		if (atcphy->hw->dp_t8122) {
+			ret = atcphy_dp_aux_on_t8122(atcphy);
+			if (ret)
+				return ret;
+		} else if (atcphy->hw->has_t8140_dp) {
+			ret = j700_aux_enable(atcphy);
+			if (ret)
+				return ret;
+		}
 	}
 
 	atcphy->mode = mode;

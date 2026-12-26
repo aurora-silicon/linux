@@ -3454,11 +3454,72 @@ static void atcphy_test_t8103_bist_reentry_and_usb3_dp_recovery(struct kunit *te
 	KUNIT_EXPECT_FALSE(test, atcphy->pipe_dirty);
 }
 
+/*
+ * T8140 DP AUX must stay off until ATCPHY_POWER_PHY_RESET_N is released and
+ * AUS_COMMON_DIG_RCAL1 completes; once calibrated, AUX enables and unwinds
+ * cleanly when the PHY returns to OFF.
+ */
+static void atcphy_test_t8140_aux_after_rcal1(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_dev(test, false);
+	void *core = kunit_kzalloc(test, ATCPHY_MISC + 0x100, GFP_KERNEL);
+	void *usb2phy = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	void __iomem *core_io;
+
+	KUNIT_ASSERT_NOT_NULL(test, core);
+	KUNIT_ASSERT_NOT_NULL(test, usb2phy);
+	core_io = (__force void __iomem *)core;
+	mutex_init(&atcphy->lock);
+	atcphy->hw = &atcphy_hw_t8140;
+	atcphy->regs.core = core_io;
+	atcphy->regs.usb2phy = (__force void __iomem *)usb2phy;
+	atcphy->ss_tunables = true;
+	atcphy->dp_tunables = true;
+	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+
+	writel(ATCPHY_POWER_SLEEP_SMALL | ATCPHY_POWER_SLEEP_BIG,
+	       core_io + ATCPHY_POWER_STAT);
+	writel(0x80000200U, core_io + J700_AUX_SUPPLY_CONTROL);
+	writel(0x40000001U, core_io + J700_AUX_ANALOG_CONTROL);
+
+	guard(mutex)(&atcphy->lock);
+
+	/* Without RCAL1 done, reset is released but AUX is never touched. */
+	KUNIT_EXPECT_EQ(test, atcphy_configure(atcphy, APPLE_ATCPHY_MODE_DP), -ETIMEDOUT);
+	KUNIT_EXPECT_NE(test, readl(core_io + ATCPHY_POWER_CTRL) &
+			(u32)ATCPHY_POWER_PHY_RESET_N, 0U);
+	KUNIT_EXPECT_FALSE(test, atcphy->aux_power_requested);
+	KUNIT_EXPECT_TRUE(test, atcphy->mode_dirty);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_OFF);
+	KUNIT_EXPECT_EQ(test, readl(core_io + J700_AUX_SUPPLY_CONTROL), 0x80000200U);
+	KUNIT_EXPECT_EQ(test, readl(core_io + J700_AUX_ANALOG_CONTROL), 0x40000001U);
+
+	/* Once RCAL1 completes, retry enables AUX and commits DP mode. */
+	writel(AUS_COMMON_DIG_RCAL1_ALL_CODES_DONE, core_io + AUS_COMMON_DIG_RCAL1);
+	KUNIT_EXPECT_EQ(test, atcphy_configure(atcphy, APPLE_ATCPHY_MODE_DP), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->aux_power_requested);
+	KUNIT_EXPECT_FALSE(test, atcphy->mode_dirty);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_DP);
+	KUNIT_EXPECT_EQ(test, readl(core_io + J700_AUX_SUPPLY_CONTROL), 0x8000010fU);
+	KUNIT_EXPECT_EQ(test, readl(core_io + J700_AUX_ANALOG_CONTROL), 0x40000000U);
+
+	/* Returning to OFF disables AUX cleanly before sleeping the PHY. */
+	writel(0, core_io + ATCPHY_POWER_STAT);
+	KUNIT_EXPECT_EQ(test, atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->aux_power_requested);
+	KUNIT_EXPECT_FALSE(test, atcphy->mode_dirty);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_OFF);
+	KUNIT_EXPECT_EQ(test, readl(core_io + J700_AUX_SUPPLY_CONTROL), 0x80000305U);
+	KUNIT_EXPECT_EQ(test, readl(core_io + J700_AUX_ANALOG_CONTROL), 0x40000001U);
+}
+
 static struct kunit_case atcphy_t8103_dp_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8103_dp_stop),
 	KUNIT_CASE(atcphy_test_t8103_dp_stop_guards),
 	KUNIT_CASE(atcphy_test_dpphy_submode),
 	KUNIT_CASE(atcphy_test_t8103_bist_reentry_and_usb3_dp_recovery),
+	KUNIT_CASE(atcphy_test_t8140_aux_after_rcal1),
 	{}
 };
 

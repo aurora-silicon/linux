@@ -851,8 +851,10 @@ static void failed_flip_return(void)
             polls = 0;
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
             unsigned int route_fault = 0;
-            for (unsigned int i = 0; i < polls; i++)
+            for (unsigned int i = 0; i < polls; i++) {
+                if (!strcmp(poll_caller[i], "atcphy_configure")) break;
                 if (!strcmp(poll_caller[i], "j700_field_update")) route_fault = i + 1;
+            }
             assert(route_fault);
 
             orientation_initial(&p, fixed);
@@ -2471,12 +2473,23 @@ struct phy_configure_opts_dp {
     bool set_rate, set_lanes, set_voltages, ssc;
 };
 static u32 registers[0x30000 / 4];
-static unsigned int polls, fail_poll, writes, usb2_on;
+static unsigned int polls, fail_poll, writes, usb2_on, aux_enable_writes;
+static bool rcal_done;
 static u32 readl(void *address) { return *(u32 *)address; }
 static void core_mask32(struct apple_atcphy *p, u32 offset, u32 mask, u32 value)
 {
     (void)p;
     assert(offset < sizeof(registers) && offset % 4 == 0);
+    if (offset == ATCPHY_POWER_CTRL &&
+        (((mask & ATCPHY_POWER_PHY_RESET_N) && !(value & ATCPHY_POWER_PHY_RESET_N)) ||
+         (value & ATCPHY_POWER_SLEEP_SMALL)))
+        rcal_done = false;
+    if (offset == J700_AUX_SUPPLY_CONTROL && (mask == 3 || mask == 12)) {
+        /* T8140 AUX power-up must wait for reset release and RCAL1 completion. */
+        assert(registers[ATCPHY_POWER_CTRL / 4] & ATCPHY_POWER_PHY_RESET_N);
+        assert(rcal_done);
+        aux_enable_writes++;
+    }
     registers[offset / 4] = (registers[offset / 4] & ~mask) | value;
     writes++;
     if (offset == ATCPHY_POWER_CTRL)
@@ -2498,7 +2511,10 @@ static void set32(void *p, u32 v) { mask32(p, 0, v); }
 static void clear32(void *p, u32 v) { mask32(p, v, 0); }
 #define readl_poll_timeout_atomic(address, value, condition, interval, timeout) \
     ({ (value) = readl(address); polls++; \
-       polls == fail_poll || !(condition) ? -ETIMEDOUT : 0; })
+       int __ret = polls == fail_poll || !(condition) ? -ETIMEDOUT : 0; \
+       if (!__ret && (address) == (unsigned char *)registers + AUS_COMMON_DIG_RCAL1) \
+           rcal_done = true; \
+       __ret; })
 #define readl_poll_timeout readl_poll_timeout_atomic
 static void atcphy_usb2_power_on(struct apple_atcphy *p) { (void)p; usb2_on++; }
 static void __attribute__((unused)) atcphy_cio_usb2_unplugged(struct apple_atcphy *p) { (void)p; }
@@ -2619,7 +2635,8 @@ static void initial(struct apple_atcphy *p, bool fixed, bool swapped)
         .mode = fixed ? APPLE_ATCPHY_MODE_USB2 : APPLE_ATCPHY_MODE_OFF,
         .pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY,
     };
-    polls = fail_poll = writes = usb2_on = 0;
+    polls = fail_poll = writes = usb2_on = aux_enable_writes = 0;
+    rcal_done = false;
 }
 static int safe(struct apple_atcphy *p)
 {
@@ -2639,16 +2656,29 @@ int main(void)
             for (unsigned int m = 0; m < ARRAY_SIZE(modes); m++) {
                 unsigned int aux = modes[m] != APPLE_ATCPHY_MODE_USB3 ? 4 : 0;
                 unsigned int idle = modes[m] == APPLE_ATCPHY_MODE_DP ? 12 : 6;
-                for (unsigned int fault = 3; fault <= 2 + aux + idle; fault++) {
+                unsigned int rcal = 2 + idle + 1;
+                /* Clean configure verifies reset release + RCAL1 precede AUX writes. */
+                initial(&p, fixed, swapped);
+                assert(atcphy_configure(&p, modes[m]) == 0);
+                assert(rcal_done);
+                assert(aux_enable_writes == (aux ? 2 : 0));
+                assert(p.aux_power_requested == (aux != 0));
+                for (unsigned int fault = 3; fault <= rcal + aux; fault++) {
                     enum atcphy_mode old = fixed ? APPLE_ATCPHY_MODE_USB2 : APPLE_ATCPHY_MODE_OFF;
                     initial(&p, fixed, swapped);
                     fail_poll = fault;
                     assert(atcphy_configure(&p, modes[m]) == -ETIMEDOUT);
                     assert(p.mode == old && p.mode_dirty);
-                    if (fault <= 2 + aux)
+                    if (fault <= 2 + idle) {
+                        assert(p.dp_idle_pmas && !p.aux_power_requested);
+                        assert(!aux_enable_writes);
+                    } else if (fault == rcal) {
+                        assert(!p.dp_idle_pmas && !p.aux_power_requested);
+                        assert(!aux_enable_writes);
+                    } else {
                         assert(p.aux_power_requested && !p.dp_idle_pmas);
-                    else
-                        assert(p.dp_idle_pmas);
+                        assert(rcal_done && aux_enable_writes);
+                    }
                     bool owned_aux = p.aux_power_requested;
                     unsigned int owned_idle = p.dp_idle_pmas;
                     polls = 0;
@@ -2657,8 +2687,8 @@ int main(void)
                     assert(safe(&p) == -ETIMEDOUT);
                     assert(p.mode == old && p.mode_dirty);
                     assert(p.aux_power_requested == owned_aux && p.dp_idle_pmas == owned_idle);
-                    assert(usb2_on == 0); /* Cleanup failure must not continue into power changes. */
-                    polls = fail_poll = 0;
+                    assert(usb2_on == (fixed && !owned_aux && !owned_idle)); /* Cleanup failure must not continue into power changes. */
+                    polls = fail_poll = usb2_on = 0;
                     assert(safe(&p) == 0);
                     assert(p.mode == old && !p.mode_dirty);
                     assert(!p.aux_power_requested && !p.dp_idle_pmas && !p.dp_owned_pmas);
@@ -2676,7 +2706,7 @@ int main(void)
     p.aux_power_requested = true;
     p.dp_owned_pmas = 3;
     assert(atcphy_configure(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
-    unsigned int last_idle_poll = polls - 1; /* The final poll is RCAL, after route idle. */
+    unsigned int last_idle_poll = polls - 5; /* The final 5 polls are RCAL + 4 AUX, after route idle. */
     initial(&p, false, false);
     p.mode = APPLE_ATCPHY_MODE_DP;
     p.aux_power_requested = true;
@@ -2693,7 +2723,8 @@ int main(void)
     assert(atcphy_j700_dp_configure(&p, &rate) == -EBUSY);
     assert(atcphy_j700_dp_configure(&p, &training) == -EBUSY);
     assert(writes == writes_before && p.dp_idle_pmas == idle_before);
-    assert(p.dp_owned_pmas == owned_before && p.aux_power_requested && p.mode_dirty);
+    /* AUX stays off until reset release and RCAL1 succeed after route idle. */
+    assert(p.dp_owned_pmas == owned_before && !p.aux_power_requested && p.mode_dirty);
     /* Explicit stop is allowed, but must leave the route cleanup obligation. */
     struct phy_configure_opts_dp stop = { .set_rate = true };
     assert(atcphy_j700_dp_configure(&p, &stop) == 0);
