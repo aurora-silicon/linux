@@ -22,11 +22,36 @@
 	aurora,minimal-boot;
 
 	aliases {
+		dcp = &dcp;
+		disp0 = &display;
+		disp0-piodma = &disp0_piodma;
 		serial0 = &dockchannel;
 		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
 		sep = &sep;
 		/* aura's dt_setup_sio(): firmware segments + protocol-10 tables */
 		sio = &sio;
+	};
+
+	display: display-subsystem {
+		compatible = "apple,t8152-display-subsystem", "apple,display-subsystem";
+		iommus = <&disp0_dart 0>;
+		phandle = <&display>;
+		status = "disabled";
+	};
+
+	/* ADT /arm-io/disp0 clock-ids (361, 433) from clock-frequencies. */
+	dcp_fw_clk361: clock-dcp-firmware-361 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <712000000>;
+		clock-output-names = "dcp_firmware_361";
+	};
+
+	dcp_fw_clk433: clock-dcp-firmware-433 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <402280000>;
+		clock-output-names = "dcp_firmware_433";
 	};
 
 	chosen {
@@ -300,12 +325,16 @@
 			 * pcIO outputs:
 			 *  0: Stockholm NFC VEN enable (ADT stockholm
 			 *     function-enable pKW8('pcIO', 0x800000, 0x160000))
+			 *  1: HDMI 5V power enable (ADT dp2hdmi-gpio0 hdmi_pwr_en)
+			 *  2: PS190 DP-to-HDMI power enable (ADT dp2hdmi-gpio0 dp2hdmi_pwr_en)
 			 */
 			smc_pcio: gpio {
 				compatible = "apple,smc-pcio-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
-				apple,output-commands = /bits/ 64 <0x0016000000800000>;
+				apple,output-commands = /bits/ 64 <0x0016000000800000
+								   0x000f000000800000
+								   0x0014000000000000>;
 			};
 
 			m6_smc_hwmon: hwmon {
