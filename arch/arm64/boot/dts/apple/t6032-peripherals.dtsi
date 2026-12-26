@@ -625,6 +625,7 @@
 		power-domains = <&ps_dptx_phy_die1>;
 		#phy-cells = <0>;
 		#reset-cells = <0>;
+		status = "disabled";
 	};
 
 	ultra_dart_scaler20: iommu@407200000 {

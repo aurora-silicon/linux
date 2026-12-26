@@ -1266,6 +1266,7 @@ static const struct of_device_id dptx_phy_match[] = {
 	{ .compatible = "apple,t6020-dptx-phy", .data = &apple_dptx_hw_t6020 },
 	{ .compatible = "apple,t8112-dptx-phy", .data = &apple_dptx_hw_t8112 },
 	{ .compatible = "apple,t6050-dptx-phy", .data = &apple_dptx_hw_t6050 },
+	{ .compatible = "apple,t8122-dptx-phy", .data = &apple_dptx_hw_t6050 },
 	{},
 };
 MODULE_DEVICE_TABLE(of, dptx_phy_match);
