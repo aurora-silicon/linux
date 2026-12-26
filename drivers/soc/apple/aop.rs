@@ -3729,9 +3729,12 @@ const HW_CFG_T6000: AopHwConfig = AopHwConfig {
     without_fw_regions: None,
     s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
 };
+/// `nCal` keeps the firmware's own value, as on T8112 and T6000: with 0 the
+/// T6020 accelerometer, gyroscope and devmotion6 services bind but never
+/// report.
 const HW_CFG_T6020: AopHwConfig = AopHwConfig {
     ec0p: 0x0100_00000000,
-    ncal: Some(0),
+    ncal: None,
     aopt: 0,
     alig: 64,
     patch_bootargs: true,
