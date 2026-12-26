@@ -101,6 +101,7 @@ struct t6050_dp {
 	bool combo, usb_prepared, usb2_active, pipe_active, controller_active, cio_prepared;
 	bool pipe_tunnel;	/* the active PIPE is a USB4 router's USB3 tunnel */
 	bool usb2_device;	/* device mode chosen: USB2 starts without the host signature */
+	bool fixed_usb3;	/* wired to a hub on the board: USB 3 from probe on, no Type-C mux */
 	enum combo_mode combo_mode;
 	enum typec_orientation orientation;
 	struct phy *combo_phy[3];
@@ -1073,12 +1074,16 @@ static int t6050_dp_probe(struct platform_device *pdev)
 		/* Only ports explicitly handed over by the boot producer. */
 		if (of_property_read_u32(dev->of_node, "apple,port-index", &port) ||
 		    port > 5 ||
-		    !of_property_present(dev->of_node, "apple,guest-port-reserved") ||
-		    !of_property_present(dev->of_node, "mode-switch"))
+		    !of_property_present(dev->of_node, "apple,guest-port-reserved"))
+			return -EINVAL;
+		dp->fixed_usb3 = of_property_read_bool(dev->of_node, "apple,fixed-usb3");
+		/* Either a Type-C mux drives the port or nothing does. */
+		if (dp->fixed_usb3 == of_property_present(dev->of_node, "mode-switch"))
 			return -EINVAL;
 		dp->port = port;
 	}
-	dp->typec = of_property_present(dev->of_node, "mode-switch");
+	/* A fixed USB 3 port runs the same PHY firmware as a Type-C port. */
+	dp->typec = dp->fixed_usb3 || of_property_present(dev->of_node, "mode-switch");
 	dp->rate = -1;
 	mutex_init(&dp->lock);
 	platform_set_drvdata(pdev, dp);
@@ -1269,9 +1274,16 @@ static int t6050_dp_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, atc_s2idle_clock_cancel, dp);
 	if (ret)
 		return ret;
+	/* Before the provider: the USB controller's first reset release needs the mode up. */
+	if (dp->fixed_usb3) {
+		scoped_guard(mutex, &dp->lock)
+			combo_fixed_usb3_start(dp);
+	}
 	provider = devm_of_phy_provider_register(dev, dp->combo ? combo_xlate : of_phy_simple_xlate);
 	if (IS_ERR(provider))
 		return PTR_ERR(provider);
+	if (dp->fixed_usb3)
+		return 0;
 	if (dp->typec)
 		return t6050_typec_register(dp);
 	t6050_dp_start_fixed(dp);

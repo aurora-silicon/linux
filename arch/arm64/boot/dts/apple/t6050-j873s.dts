@@ -164,11 +164,33 @@
 };
 
 /*
- * The front USB-C ports (ADT port-numbers 9 and 10, USB 3 only) sit behind a fixed USB hub on
- * ATC3 (atc-phy3, usb-drd3), which has no PD controller. They are not described yet: the
- * combo PHY starts USB only on a Type-C mux and orientation event, which a hub port without
- * an HPM never gets.
+ * The front USB-C ports (ADT port-numbers 9 and 10, USB 3 only) sit behind a VL822 hub that is
+ * wired to ATC3 (atc-phy3, usb-drd3) with no PD controller.
  */
+&atc3_phy {
+	/delete-property/ mode-switch;
+	/delete-property/ orientation-switch;
+	apple,fixed-usb3;
+};
+
+&usb_drd3 {
+	dr_mode = "host";
+	/delete-property/ usb-role-switch;
+	/delete-property/ role-switch-default-mode;
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/* Root port 1 is the USB2 one, port 2 the USB 3 one (ADT usb-drd3-port-hs and -ss) */
+	hub@1 {
+		compatible = "usb2109,2822";
+		reg = <1>;
+	};
+
+	hub@2 {
+		compatible = "usb2109,822";
+		reg = <2>;
+	};
+};
 
 /*
  * SMC sensors: the shared keys and, as on the other Mac minis, a single fan. A key this SMC lacks
@@ -391,6 +413,23 @@
  */
 &mcc {
 	apple,boot-dma-devices = <&display>, <&dcpext0>;
+};
+
+/* The front hub's reset (ADT usb3hub-fw function-usb3hub_rst, NUB pin 14), held released */
+&ps_nub_gpio {
+	status = "okay";
+};
+
+&nub_gpio0 {
+	gpio-reserved-ranges = <0 14>, <15 46>;
+	status = "okay";
+
+	usb3hub-rst-hog {
+		gpio-hog;
+		gpios = <14 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "usb3hub_rst";
+	};
 };
 
 /* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
