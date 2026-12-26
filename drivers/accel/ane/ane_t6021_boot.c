@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * ane_t6021_boot.c — T6021 boot sequencer: the kernel io backend, the
- * boot sources and the preflight gates for ane_t6021_boot_run(). The
+ * ane_t6021_boot.c — T6021 boot sequencer: the kernel io backend and
+ * the boot sources for ane_t6021_boot_run(). The
  * sequence and its pure helpers (entry fold, latch/entry decode,
  * SCRATCH u64 split, init-structure fill) live in ane_t6021_boot.h.
  *
@@ -28,8 +28,8 @@
  *   1. The pre-CPU engine table writels eng+0xb38/0xb98/0xbf8 <-
  *      0x01ff01ff (three, into the engine register window, reg[0]) are
  *      REQUIRED every time the ANE clocks and power are enabled, before
- *      the CPU start. They have also wedged the machine here, so
- *      fw_start_table_mode decides whether they run.
+ *      the CPU start on macOS. They have wedged the machine here, and
+ *      the firmware boots without them, so this driver does not write them.
  *   2. Provider first-enable of the device clock and power: the set of
  *      clock and power gates it enables is only known at run time.
  *      Linux substitutes the genpd raise + supplier links.
@@ -107,67 +107,6 @@ static bool boot_prevent_nap = true;
 module_param(boot_prevent_nap, bool, 0444);
 MODULE_PARM_DESC(boot_prevent_nap,
 		 "Retain firmware nap-prevention counter via init resource bit (default on)");
-
-/* Boot-write gates — ITEMIZED, each a HARD gate: the ENTIRE write
- * sequence (preboot engine table, scratch clear + pulse, RVBAR
- * resolution, CPU release, publication, wake) runs start-to-finish
- * only when EVERY gate below is true, checked BEFORE any write (no
- * partial boot; remaining semantics stay hard gates, not comments).
- * Each is a compile-time constant — never a runtime knob.
- */
-/* Provider equivalence: Linux genpd attachment + supplier links stand
- * in for Apple's runtime power index arrays, provided all 8 islands
- * are on (ACTUAL=0xf, BUSY=0, CPU AUTO_ENABLE clear) before the
- * sequence; probe checks the ane_cpu island before the first engine
- * read, and the driver performs no direct kernel PMGR writes.
- */
-static const bool pf_provider_genpd_strategy = true;
-static const bool pf_pool_word0_proven = true;	/* DDM Params word0 =
-						 * requested bytes =
-						 * 0x40000, traced
-						 * through the firmware's
-						 * pool setup
-						 */
-static const bool pf_heap_floor_pinned = true;	/* floor = the DART
-						 * page size = 0x4000
-						 * (the dart-ane0 node's
-						 * page-size property);
-						 * sourced in boot_sources
-						 */
-static const bool pf_dart_page_floor = true;	/* j414c ADT: ane0's
-						 * iommu-parent is the
-						 * dart-ane0 child
-						 * mapper-ane0, and
-						 * dart-ane0's page-size
-						 * is 0x4000
-						 */
-static const bool pf_rvbar_lifecycle = true;
-static const bool pf_pass6_init_contract = true;
-
-/* Table-block mode selection (the table writes have wedged the
- * machine):
- *   mode 0 = ABORT before any write (accidental-repeat prevention),
- *   mode 1 = write the table (as on macOS; selected per-run via the
- *            rtclient fw_start_table_mode param),
- *   mode 2 = SKIP the table (default: diagnostic).
- * The write-grant tunables are mode-independent (a write class that
- * does not abort) and run in every armed mode.
- */
-
-static const bool pf_main_lifetime_review = true;
-
-static bool ane_t6021_boot_preflight_complete(void)
-{
-	/* The pre-CPU table block is INTENTIONALLY NOT in this product:
-	 * mode 2 (table skip) is a valid diagnostic state — the
-	 * preflight covers the boot sources, the mode selector covers
-	 * the table gating.
-	 */
-	return pf_provider_genpd_strategy && pf_pool_word0_proven &&
-	       pf_heap_floor_pinned && pf_dart_page_floor &&
-	       pf_rvbar_lifecycle && pf_pass6_init_contract &&
-	       pf_main_lifetime_review;
-}
 
 /* STATIC boot sources. The 'DDM ' pool (size 0x40000) and the
  * memory manager built on top of it are separate objects; the pool's
@@ -315,9 +254,6 @@ static int ane_t6021_boot_prepare(void *ctx, u32 *lo, u32 *hi)
 	u32 request, scratch0, scratch1;
 	int err;
 
-	if (!ane_t6021_boot_preflight_complete())
-		return -ENODATA;	/* belt: run() already gated */
-
 	/* dynamic reads (post-READY, live cells — never hardcoded):
 	 * read order SCRATCH0 then SCRATCH1;
 	 * SCRATCH0 >= 0x21 refuses before allocations/publication;
@@ -355,12 +291,6 @@ static int ane_t6021_boot_prepare(void *ctx, u32 *lo, u32 *hi)
 	return err;
 }
 
-/* Dispatch the resolved sequence against the kernel io backend. All
- * gates were checked by the caller; the run() core re-checks. After
- * the CPU release there is NO ordinary unwind: failures HOLD state
- * (wedged-pin cleanup refuses to free under a started CPU) and the
- * probe binds fenced.
- */
 /* Poll-A-timeout progress dump — observables known to be safe to read
  * ONLY: all eight SCRATCH cells (pulse-cleared to 0 pre-release, so any
  * nonzero word with SCRATCH7 != READY/WAKE is a candidate firmware
@@ -395,7 +325,12 @@ static void ane_t6021_boot_progress_dump(struct ane_t6021 *ane)
 		tick1 != tick0 ? "24MHz domain clocked" : "tick STATIC");
 }
 
-int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode, int rtb_mode)
+/* Dispatch the resolved sequence against the kernel io backend. After
+ * the CPU release there is NO ordinary unwind: failures HOLD state
+ * (wedged-pin cleanup refuses to free under a started CPU) and the
+ * probe binds fenced.
+ */
+int ane_t6021_boot_start(struct ane_t6021 *ane)
 {
 	struct ane_t6021_boot_mmio mm = { .ane = ane };
 	struct ane_t6021_boot_io io = {
@@ -406,21 +341,14 @@ int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode, 
 		.phase = ane_boot_phase,
 		.prepare = ane_t6021_boot_prepare,
 	};
-	struct ane_t6021_boot_cfg cfg = {
-		.preflight_ok = ane_t6021_boot_preflight_complete(),
-		.preboot_table_mode = table_mode,
-		.fw_dva = ane->fw_iova,
-		.stop_after = stop_after,
-		.rtb_mode = rtb_mode,
-	};
-	int cs = 0, fa = 0, bo = 0;
+	int fa = 0, bo = 0;
 	u64 sres = 0;
 	int r;
 
 	/* Wedged-pin module lifetime: the ref is acquired
 	 * BEFORE the first write — a started CPU can never
 	 * outlive the pin, and a dying module refuses the boot before
-	 * any write happens. Retained on CPU start; released only if no CPU start occurred or
+	 * any write happens. Retained on CPU start; released only when
 	 * recovery proves a complete power-off cycle and a stopped CPU.
 	 */
 	if (!try_module_get(THIS_MODULE)) {
@@ -431,33 +359,18 @@ int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode, 
 
 	ane->boot_pin = true;
 
-	dev_dbg(ane->dev,
-		"BOOT-PHASE dispatch (stop_after=%d%s)\n", stop_after,
-		stop_after ? " BISECT STOP ARMED" : "");
+	r = ane_t6021_boot_run(&io, ane->fw_iova, &fa, &bo, &sres);
 
-	r = ane_t6021_boot_run(&io, &cfg, &cs, &fa, &bo, &sres);
-
-	ane->cpu_started = cs;
+	ane->cpu_started = true;
 	ane->fw_alive = fa;
 	ane->booted = bo;
 	ane->boot_scratch_result = sres;
 
-	/* Released CPU without READY (poll-A timeout, either transport
-	 * mode): capture the 13.5 execution-progress observables NOW,
-	 * while the islands are powered.
+	/* Released CPU without READY (poll-A timeout): capture the 13.5
+	 * execution-progress observables NOW, while the islands are powered.
 	 */
-	if (cs && !fa)
+	if (!fa)
 		ane_t6021_boot_progress_dump(ane);
-
-	if (!cs) {
-		/* no CPU start: full release path, normal ownership */
-		ane->boot_pin = false;
-		module_put(THIS_MODULE);
-		dev_info(ane->dev,
-			 "BOOT-PHASE done r=%d cpu_started=0 (no CPU release: state clean, module unpinned)\n",
-			 r);
-		return r;
-	}
 
 	/* started CPU: retain the pin for the whole wedged lifetime.
 	 * Residual: DT hotplug unbind cannot be fully prevented; devm
@@ -467,22 +380,16 @@ int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode, 
 	dev_info(ane->dev,
 		 "boot: module pinned while firmware CPU may run\n");
 
-	if (r == -ENODATA)
-		return r;	/* unreachable: the caller gated */
-	if (r && cs) {
+	if (r) {
 		dev_err(ane->dev,
-			"boot: sequence error %d AFTER CPU start (cpu_started=%u fw_alive=%u booted=%u scratch_result=%016llx) — WEDGED-PIN HOLD: all surfaces/rings/IRQ/links preserved; verified recovery or reboot required. HANDSHAKE state only: the result word has NO sourced success semantics\n",
-			r, cs, fa, bo, sres);
+			"boot: sequence error %d AFTER CPU start (fw_alive=%u booted=%u scratch_result=%016llx) — WEDGED-PIN HOLD: all surfaces/rings/IRQ/links preserved; verified recovery or reboot required. HANDSHAKE state only: the result word has NO sourced success semantics\n",
+			r, fa, bo, sres);
 		return 0;	/* bind fenced, state held */
 	}
-	if (!r)
-		dev_info(ane->dev,
-			 "boot: run returned 0 (booted=%u fw_alive=%u) — %s; scratch_result=%016llx (raw device address, semantics UNSOURCED — not a success claim; transport stays fenced until response validation)\n",
-			 bo, fa,
-			 bo ? "DONE observed — handshake complete" :
-			 "rc 0 WITHOUT DONE (rtb_mode: HELLO-gated; DONE not part of this mode)",
-			 sres);
-	return r;
+	dev_info(ane->dev,
+		 "boot: run returned 0 (booted=%u fw_alive=%u) — DONE observed — handshake complete; scratch_result=%016llx (raw device address, semantics UNSOURCED — not a success claim; transport stays fenced until response validation)\n",
+		 bo, fa, sres);
+	return 0;
 }
 
 /* Caller has verified a complete domain-off cycle and a stopped CPU. */

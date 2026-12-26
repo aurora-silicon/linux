@@ -3,9 +3,9 @@
  * ane_t6021_rtclient.c — T6021 (H14 / M2) installed ANE driver.
  *
  * One module, two surfaces:
- *   - boot/transport: fenced Linux-context firmware start (fw_start=1
- *     default), shared boot/fwload helpers, then the legacy 13.5 ChMan
- *     transport for the three load-time commands (LOAD_PROGRAM 0x200,
+ *   - boot/transport: fenced Linux-context firmware start, shared
+ *     boot/fwload helpers, then the legacy 13.5 ChMan transport for the
+ *     three load-time commands (LOAD_PROGRAM 0x200,
  *     CREATE_PROCESS 0x202, PROCEDURE_CALL 0x204) driven through the
  *     ioctls in this file;
  *   - DRM accel: BO_INIT/BO_FREE plus PROG_LOAD/PROC_CREATE/EXEC per
@@ -16,11 +16,6 @@
  *     firmware's finish event on the IO_T2H ring. EXEC also returns the
  *     fw's target-to-host slots (drained after every exchange).
  *
- * The compiled defaults are the configuration that boots the firmware:
- * a bare `insmod ane_t6021.ko` runs the whole sequence (fw_load=1
- * fw_start=1 legacy_only=1 legacy_query=1 scratch3_ack=1 poll_rx=1 ...).
- * Remaining parameters are overridable from sysfs for bisection only.
- *
  * Division of labor:
  *  - CPU start: from kernel context — the m1n1 RTBuddy path stays
  *    dormant (no MGMT session comes up) and the 13.5 (22G74) selene
@@ -30,10 +25,9 @@
  *  - genpd/pmgr: Runtime PM + the DT power-domains binding owns the
  *    raise; probe verifies ACTUAL on ane_cpu (pmgr window) before
  *    the first engine read (G1 gate). The pre-CPU engine table block
- *    is NOT written by default (preboot_table_mode = 2 = SKIP: the
- *    block has wedged the machine). The macOS-form mpm_off step is
- *    skipped: the boot-raised ane_sys_mpm stays on; the boot writes do
- *    not depend on it.
+ *    is NOT written (it has wedged the machine). The macOS-form
+ *    mpm_off step is skipped: the boot-raised ane_sys_mpm stays on; the
+ *    boot writes do not depend on it.
  *  - mailbox: ane_rtclient_validate_chman sees the 'IPC ' surface the
  *    fw published during boot; the three load-time commands travel
  *    the IO ring (channel 1) over ane_rtclient_legacy_exchange. Each
@@ -42,9 +36,8 @@
  *  - non-posted MMIO (DT "nonposted-mmio" -> IORESOURCE_MEM_NONPOSTED)
  *    is mandatory throughout the ANE aperture; posted writel hangs the
  *    machine.
- *  - Firmware alias: the staged copy (own memory, default) or, with
- *    fw_alias_reserved=1, the iBoot-reserved SEG0/SEGi phys
- *    is aliased at the latched RVBAR entry; the subsequent kernel writes
+ *  - Firmware alias: the staged copy (own memory) is aliased at the
+ *    latched RVBAR entry; the subsequent kernel writes
  *    into the entry region translate through dart-ane0 instead of
  *    faulting.
  */
@@ -77,7 +70,6 @@
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
-#include <linux/soc/apple/rtkit.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
@@ -136,60 +128,6 @@
 #define ANE_T6021_POWER_DOWN_LEN	8
 #define ANE_T6021_DISPATCH_MARK		0xa55a
 
-/* Boot-time module parameters — defaults are the configuration that
- * boots the firmware, with fw_alias_reserved defaulting to own memory.
- * fw_load, fw_extra_ram and fw_alias_reserved live in
- * ane_t6021_fwload.c and boot_prevent_nap in ane_t6021_boot.c (single
- * registration each). Remaining knobs are overridable from sysfs for
- * bisection only.
- */
-static bool fw_start = true;
-module_param(fw_start, bool, 0444);
-MODULE_PARM_DESC(fw_start,
-		 "Fenced Linux-context firmware start: stage + alias, then the boot sequence; default on.");
-
-static int fw_start_table_mode = 2;
-module_param(fw_start_table_mode, int, 0444);
-MODULE_PARM_DESC(fw_start_table_mode,
-		 "Pre-CPU engine table block: 0 abort, 1 write, 2 skip (default).");
-
-static bool fw_start_rtb_mode;
-module_param(fw_start_rtb_mode, bool, 0444);
-MODULE_PARM_DESC(fw_start_rtb_mode,
-		 "RTBuddy/RTKit-app-endpoint select; default off (legacy ChMan transport).");
-
-/* Drive RX by apple_rtkit_poll from a workqueue even though a recv
- * IRQ exists (default on: the raw recv line is not relied on, so the
- * worker is what services HELLO/EPMAP).
- */
-static bool poll_rx = true;
-module_param(poll_rx, bool, 0444);
-MODULE_PARM_DESC(poll_rx,
-		 "Drive RX by apple_rtkit_poll from a workqueue (default on).");
-
-/* STARTEP every fw-announced app endpoint (>= 0x20) after a successful
- * RTKit handshake (default on).
- */
-static bool start_app_eps = true;
-module_param(start_app_eps, bool, 0444);
-MODULE_PARM_DESC(start_app_eps,
-		 "STARTEP every fw-announced app endpoint after the handshake (default on).");
-
-static bool scratch3_ack = true;
-module_param(scratch3_ack, bool, 0444);
-MODULE_PARM_DESC(scratch3_ack,
-		 "After DONE, write SCRATCH3 = 0x08042006 (host ack). Default on; 0 withholds.");
-
-static bool legacy_only = true;
-module_param(legacy_only, bool, 0444);
-MODULE_PARM_DESC(legacy_only,
-		 "Use the pinned 13.5 legacy ChMan transport (default on).");
-
-static bool legacy_query = true;
-module_param(legacy_query, bool, 0444);
-MODULE_PARM_DESC(legacy_query,
-		 "Service bounded startup allocations and CONFIG_GET; default on.");
-
 /*
  * A job that hangs the engine leaves the ANE CPU busy: clearing RUN never
  * brings STOPPED. The vendor driver then powers the CPU off through its
@@ -209,17 +147,6 @@ unsigned int ane_t6021_hung_settle_ms = 100;
 module_param_named(hung_settle_ms, ane_t6021_hung_settle_ms, uint, 0644);
 MODULE_PARM_DESC(hung_settle_ms,
 		 "Extra wait after a hung job before the power-off (T8112: for STOPPED; H16: after RUN clear) (ms, default 100, max 60000).");
-
-/* 0 (default) skips RTKit in legacy mode, so the ANE mailbox never
- * starts: the 13.5 firmware sends no HELLO (-ETIME after
- * 1000 ms), and starting the mailbox enables AIC2 884, a level line
- * that then fires ~700,000 times/s (one CPU of hardirq time). A
- * firmware that speaks RTKit needs hello_wait_ms=1000.
- */
-static unsigned int hello_wait_ms;
-module_param(hello_wait_ms, uint, 0444);
-MODULE_PARM_DESC(hello_wait_ms,
-		 "RTKit HELLO wait in legacy mode; 0 (default) skips RTKit and leaves the mailbox stopped. A firmware that speaks RTKit needs 1000.");
 
 /*
  * Producer-side stats (ane_stats sysfs, ane_timeline debugfs), read
@@ -280,9 +207,7 @@ struct ane_rtclient {
 	u32 retired_allocated;
 	size_t retired_bytes;
 	const struct ane_t602x_soc *soc;
-	struct apple_rtkit *rtk;
 	struct reset_control *cpu_rst;
-	struct delayed_work poll_work;
 	struct ane_t6021_pm sleep_pm;
 	struct ane_rtclient_restart *sleep_restart;
 	/* A system resume left the firmware restart to sleep_work. */
@@ -291,7 +216,7 @@ struct ane_rtclient {
 	bool sleep_cycle;
 	struct work_struct sleep_work;
 
-	/* fw_start=1 view over the shared boot/fwload helpers. */
+	/* View over the shared boot/fwload helpers. */
 	struct ane_t6021 *fw;
 
 	/* A CPU we released is (or may be) running: state HELD — surfaces,
@@ -299,8 +224,6 @@ struct ane_rtclient {
 	 * (wedged-pin rule).
 	 */
 	bool held;
-
-	bool boot_done;
 
 	/* ChMan descriptor table validated against the 'IPC ' surface. */
 	bool chman_ok;
@@ -1008,31 +931,14 @@ out:
 }
 
 /*
- * Extra sleep after a CALL's finish event. 0 by default: the finish event
- * already marks the output in DRAM (ane_rtclient_call_wait). The 1 ms
- * default it replaces dated from a wait on dispatch signals; set it only
- * to test a suspected late output write.
- */
-static unsigned int call_settle_us;
-module_param(call_settle_us, uint, 0644);
-MODULE_PARM_DESC(call_settle_us,
-		 "Microseconds to sleep after a CALL's finish event (default 0: the event marks the output in DRAM)");
-
-/*
  * The finish-event wait polls the coherent IO_T2H ring, so the poll cadence is
  * the whole detection lag: a uniform 50..100 us sleep adds 0..100 us of pure
- * wait to every CALL. call_poll_us is how long the head of the wait sleeps
- * only 1..2 us between looks (the real period is the hrtimer wake latency)
- * before it falls back to the 50..100 us sleep, which keeps long programs (the
- * Parakeet encoder, about 254 ms) from spending the wait on hrtimer wakeups.
- * 0 restores the uniform 50..100 us cadence. A very large value makes the
- * whole wait 1..2 us sleeps. Writable at run time (0644), so both cadences can
- * be compared in one boot.
+ * wait to every CALL. The head of the wait sleeps only 1..2 us between looks
+ * (the real period is the hrtimer wake latency) before it falls back to the
+ * 50..100 us sleep, which keeps long programs (the Parakeet encoder, about
+ * 254 ms) from spending the wait on hrtimer wakeups.
  */
-static unsigned int call_poll_us = 1000;
-module_param(call_poll_us, uint, 0644);
-MODULE_PARM_DESC(call_poll_us,
-		 "Microseconds at the head of the CALL finish-event wait that sleep only 1..2 us between looks, then 50..100 us (default 1000; 0 = uniform 50..100 us; a very large value makes the whole wait 1..2 us sleeps)");
+#define ANE_CALL_TIGHT_POLL_US	1000
 
 /* trace_td: a read-only timeline of each CALL for performance work. Off
  * by default; switch it at runtime with
@@ -1345,9 +1251,7 @@ static int ane_rtclient_call_wait_traced(struct ane_rtclient *ane,
 static int ane_rtclient_call_wait(struct ane_rtclient *ane,
 				  unsigned long deadline)
 {
-	unsigned int poll_us = ane->soc->platform ? 0 : READ_ONCE(call_poll_us);
-	ktime_t tight_end = ktime_add_ns(ktime_get(),
-					 (u64)poll_us * NSEC_PER_USEC);
+	ktime_t tight_end = ktime_add_us(ktime_get(), ANE_CALL_TIGHT_POLL_US);
 
 	if (ane_t6021_tracing)
 		return ane_rtclient_call_wait_traced(ane, deadline);
@@ -1371,7 +1275,7 @@ static int ane_rtclient_call_wait(struct ane_rtclient *ane,
 			 */
 			return -EPROTO;
 		}
-		if (poll_us && ktime_before(ktime_get(), tight_end))
+		if (ktime_before(ktime_get(), tight_end))
 			usleep_range(1, 2);
 		else
 			usleep_range(50, 100);
@@ -1456,8 +1360,6 @@ static int ane_rtclient_command(struct ane_rtclient *ane,
 		ane_t6021_tracing = false;
 		if (!ret)
 			dma_rmb();
-		if (!ret && !ane->soc->platform && call_settle_us)
-			usleep_range(call_settle_us, call_settle_us + 100);
 		if (ret) {
 			if (stats_call)
 				ane_stats_complete(&ane->stats_ctrs,
@@ -2877,120 +2779,6 @@ static const struct drm_driver ane_t6021_drm_driver = {
 	.desc = "Apple Neural Engine (T6021/M2)",
 };
 
-/* ---- RTKit ops (kept on the boot path; the legacy ChMan transport
- * is used by the ioctls once probe confirms legacy_only / chman_ok).
- */
-
-static void ane_rtclient_recv(void *cookie, u8 ep, u64 message)
-{
-	struct ane_rtclient *ane = cookie;
-
-	dev_dbg(ane->dev,
-		"rtkit app msg: ep=%#x msg=%016llx\n", ep, message);
-}
-
-static void ane_rtclient_crashed(void *cookie, const void *crashlog,
-				 size_t size)
-{
-	struct ane_rtclient *ane = cookie;
-
-	dev_err(ane->dev, "rtkit: coprocessor crashed (crashlog %zu bytes)\n",
-		size);
-	print_hex_dump(KERN_ERR, "ANE crashlog: ", DUMP_PREFIX_OFFSET, 16, 1,
-		       crashlog, min_t(size_t, size, 256), false);
-}
-
-static int ane_rtclient_shmem_setup(void *cookie,
-				    struct apple_rtkit_shmem *bfr)
-{
-	struct ane_rtclient *ane = cookie;
-
-	if (bfr->iova) {
-		dev_warn(ane->dev,
-			 "rtkit: fw-provided shmem iova=%pad size=%#zx — refused\n",
-			 &bfr->iova, bfr->size);
-		return -EINVAL;
-	}
-	bfr->buffer = dma_alloc_coherent(ane->dev, bfr->size, &bfr->iova,
-					 GFP_KERNEL);
-	if (!bfr->buffer)
-		return -ENOMEM;
-	if (ane->fw && !ane_t6021_fw_alias_iova_ok(ane->fw, bfr->iova,
-						   bfr->size)) {
-		dev_err(ane->dev,
-			"rtkit: shmem grant %pad+%#zx overlaps the fw alias — refusing\n",
-			&bfr->iova, bfr->size);
-		dma_free_coherent(ane->dev, bfr->size, bfr->buffer, bfr->iova);
-		bfr->buffer = NULL;
-		return -EBUSY;
-	}
-	return 0;
-}
-
-static void ane_rtclient_shmem_destroy(void *cookie,
-				       struct apple_rtkit_shmem *bfr)
-{
-	struct ane_rtclient *ane = cookie;
-
-	if (!bfr->buffer)
-		return;
-	if (ane->held) {
-		dev_warn(ane->dev,
-			 "rtkit: shmem %pad HELD (CPU started) — not freed\n",
-			 &bfr->iova);
-		return;
-	}
-	dma_free_coherent(ane->dev, bfr->size, bfr->buffer, bfr->iova);
-}
-
-static const struct apple_rtkit_ops ane_rtclient_rtkit_ops = {
-	.crashed = ane_rtclient_crashed,
-	.recv_message = ane_rtclient_recv,
-	.shmem_setup = ane_rtclient_shmem_setup,
-	.shmem_destroy = ane_rtclient_shmem_destroy,
-};
-
-/* ---- poll worker: RX fallback, the recv line is not relied on ----
- * Runs every 10 ms until the handshake completes,
- * then every second while poll_rx stays on. Armed BEFORE the host ack
- * so the fw's HELLO is never missed.
- */
-static void ane_rtclient_post_boot(struct work_struct *w)
-{
-	struct ane_rtclient *ane =
-		container_of(to_delayed_work(w), struct ane_rtclient,
-			     poll_work);
-
-	apple_rtkit_poll(ane->rtk);
-
-	if (!ane->boot_done) {
-		schedule_delayed_work(&ane->poll_work, msecs_to_jiffies(10));
-		return;
-	}
-
-	if (poll_rx)
-		schedule_delayed_work(&ane->poll_work, HZ);
-}
-
-/* STARTEP every fw-announced app endpoint (>= 0x20; the fw mgmt
- * dispatcher starts an endpoint on flag bit 1). Same call every Asahi
- * RTKit client makes.
- */
-static void ane_rtclient_start_app_eps(struct ane_rtclient *ane)
-{
-	int ep;
-
-	for (ep = 0x20; ep < 0x100; ep++) {
-		int ret;
-
-		if (!apple_rtkit_has_endpoint(ane->rtk, ep))
-			continue;
-		ret = apple_rtkit_start_ep(ane->rtk, ep);
-		dev_dbg(ane->dev, "rtkit: STARTEP app ep %#x -> %pe\n",
-			ep, ERR_PTR(ret));
-	}
-}
-
 /* Multi-domain genpd attach, ownership-correct and idempotent. */
 struct ane_rtclient_pd {
 	struct list_head list;
@@ -3632,7 +3420,7 @@ static int ane_rtclient_rs_boot(void *ctx)
 	ret = ane_t6021_fwload_reload(a);
 	if (ret)
 		return ret;
-	ret = ane_t6021_boot_start(a, 0, fw_start_table_mode, 0);
+	ret = ane_t6021_boot_start(a);
 	ane->held = a->cpu_started;
 	if (ret || !a->fw_alive || !a->booted)
 		return ret ?: -ETIMEDOUT;
@@ -3689,11 +3477,9 @@ static int ane_rtclient_rs_prepare(struct ane_rtclient_restart *rs)
 	if (!ane->registered)
 		return -EOPNOTSUPP;
 	/* Only the qualified, Linux-owned legacy boot profile can restart.
-	 * Borrowed firmware, RTKit and later-generation ownership stay fenced.
+	 * Borrowed firmware stays fenced.
 	 */
-	if (ane->soc->platform || !a || ane->rtk ||
-	    !legacy_only || !scratch3_ack || !legacy_query || fw_start_rtb_mode ||
-	    fw_start_table_mode != 2 || !ane_t6021_fwload_recoverable(a))
+	if (!a || !ane_t6021_fwload_recoverable(a))
 		return -EOPNOTSUPP;
 	/* Keep failed-boot retention bounded and charged against existing caps. */
 	if (ane->retired_count >= 2 || ane_t6021_bo_epoch == U64_MAX)
@@ -3716,7 +3502,6 @@ static int ane_rtclient_rs_prepare(struct ane_rtclient_restart *rs)
 	}
 
 	WRITE_ONCE(ane->recovering, true);
-	cancel_delayed_work_sync(&ane->poll_work);
 	return 0;
 }
 
@@ -4079,47 +3864,21 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 	struct ane_t6021 *a;
 	u32 cpu_status, ps_cpu;
 	u64 rvbar;
+	int cfg_err = 0;
 	int ret;
 
-	if (!ane_t6021_fwload_options_ok()) {
-		dev_err(dev,
-			"invalid firmware RAM-grant options; refusing before power access\n");
-		return -EINVAL;
-	}
-
-	if (!ane_t6021_fwload_placement_ok(dev)) {
-		dev_err(dev,
-			"fw_alias_reserved=1, but no no-map /reserved-memory node covers the iBoot firmware windows (this aura does not reserve them); refusing before power access, ANE off\n");
-		return -ENODEV;
-	}
-
-	/* Early, BEFORE any allocation/power: legacy_only must never be
-	 * rejected after the CPU release, where an unwind could drop
-	 * domains under a running ASC.
+	ret = ane_t6021_fwload_check(dev);
+	/*
+	 * Missing firmware is normal before omarchy-ane-firmware-fetch
+	 * has run. ane_t6021_fwload_check() already logged an info
+	 * note and touched no hardware; bind quietly with NULL drvdata
+	 * so fw_devlink lets our PMGR power-domain suppliers reach
+	 * sync_state() instead of keeping boot-on domains pinned on.
 	 */
-	if (legacy_only && (!fw_start || fw_start_rtb_mode)) {
-		dev_err(dev,
-			"legacy_only=1 requires fw_start=1 and fw_start_rtb_mode=0\n");
-		return -EINVAL;
-	}
-	if (legacy_query && !legacy_only) {
-		dev_err(dev, "legacy_query requires legacy_only=1\n");
-		return -EINVAL;
-	}
-	if (fw_start && ane_t6021_fwload_requested()) {
-		ret = ane_t6021_fwload_check(dev);
-		/*
-		 * Missing firmware is normal before omarchy-ane-firmware-fetch
-		 * has run. ane_t6021_fwload_check() already logged an info
-		 * note and touched no hardware; bind quietly with NULL drvdata
-		 * so fw_devlink lets our PMGR power-domain suppliers reach
-		 * sync_state() instead of keeping boot-on domains pinned on.
-		 */
-		if (ret == -ENODEV)
-			return 0;
-		if (ret)
-			return dev_err_probe(dev, ret, "firmware preflight failed\n");
-	}
+	if (ret == -ENODEV)
+		return 0;
+	if (ret)
+		return dev_err_probe(dev, ret, "firmware preflight failed\n");
 
 	ane = devm_kzalloc(dev, sizeof(*ane), GFP_KERNEL);
 	if (!ane)
@@ -4133,7 +3892,6 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 	INIT_LIST_HEAD(&ane->h16_processes);
 	ane->soc = of_device_get_match_data(dev);
 	platform_set_drvdata(pdev, ane);
-	INIT_DELAYED_WORK(&ane->poll_work, ane_rtclient_post_boot);
 	INIT_WORK(&ane->sleep_work, ane_rtclient_sleep_work);
 	ane->sleep_pm = (struct ane_t6021_pm) {
 		.fw_lock = &ane_t6021_fw_lock,
@@ -4225,25 +3983,9 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 		cpu_status, rvbar, (u32)(rvbar & 1));
 
 	if (!(cpu_status & ANE_ASC_CPU_STATUS_RUNNING)) {
-		if (!fw_start) {
-			dev_err(dev,
-				"ANE firmware not alive (CPU_STATUS 0x%x) — start it from a quiesce context, or retry with fw_start=1\n",
-				cpu_status);
-			pm_runtime_put_sync_suspend(dev);
-			pm_runtime_disable(dev);
-			return -EPROBE_DEFER;
-		}
-
-		/* fw_start order: staging requires fw_load and an
-		 * IOMMU-mapped device BEFORE any allocation/staging.
+		/* Staging requires an IOMMU-mapped device BEFORE any
+		 * allocation/staging.
 		 */
-		if (!ane_t6021_fwload_requested()) {
-			dev_err(dev,
-				"fw_start: requires fw_load=1 (no staged firmware)\n");
-			pm_runtime_put_sync_suspend(dev);
-			pm_runtime_disable(dev);
-			return -EINVAL;
-		}
 		if (!device_iommu_mapped(dev)) {
 			dev_err(dev,
 				"fw_start: device not IOMMU-mapped — a staged DVA/entry alias would be untranslated; refusing\n");
@@ -4260,8 +4002,6 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 		}
 		a->dev = dev;
 		a->base[ANE_T6021_REG_ENGINE] = ane->engine;
-		a->irq = -1;
-		a->power_gated = true;
 		ane->fw = a;
 
 		dev_dbg(dev, "BOOT-PHASE fwload stage+alias begin\n");
@@ -4284,12 +4024,9 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 			return -EINVAL;
 		}
 
-		dev_dbg(dev, "BOOT-PHASE dispatch (table_mode=%d)\n",
-			fw_start_table_mode);
-		ret = ane_t6021_boot_start(a, 0, fw_start_table_mode,
-					   fw_start_rtb_mode);
-		if (ret == -ENODATA || ret == -EAGAIN ||
-		    ret == -EBUSY || ret == -ECANCELED) {
+		dev_dbg(dev, "BOOT-PHASE dispatch\n");
+		ret = ane_t6021_boot_start(a);
+		if (ret) {
 			ane_t6021_fwload_remove(a);
 			ane->fw = NULL;
 			pm_runtime_put_sync_suspend(dev);
@@ -4303,182 +4040,101 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 			 "BOOT-PHASE sequence returned %pe (cpu_started=%u fw_alive=%u booted=%u) CPU_STATUS=0x%x\n",
 			 ERR_PTR(ret), a->cpu_started, a->fw_alive, a->booted,
 			 cpu_status);
-		if (!a->fw_alive && !fw_start_rtb_mode) {
+		if (!a->fw_alive) {
 			dev_err(dev,
-				"fw_start: poll A timeout, no READY — HELD until reboot, RTKit handshake skipped\n");
+				"fw_start: poll A timeout, no READY — HELD until reboot\n");
 			return 0;
 		}
 	}
 
-	if (legacy_only) {
-		int cfg_err = 0;
+	ane_rtclient_validate_chman(ane);
+	if (ane->fw && ane->fw->booted && ane->chman_ok &&
+	    ane_t6021_chman_host_init(ane->fw->boot_ipc,
+				      ane->fw->boot_ipc_size,
+				     ane->fw->boot_ipc_iova)) {
+		dma_wmb();
+		dev_dbg(dev,
+			"LEGACY P8 host ack: SCRATCH3 <- %08x\n",
+			ANE_T6021_BOOT_ACK);
+		writel(ANE_T6021_BOOT_ACK,
+		       ane->engine + ANE_MBI_SCRATCH0 + 4 * 3);
+	} else {
+		dev_warn(dev,
+			 "LEGACY ack withheld (booted=%u chman_ok=%u)\n",
+			 ane->fw ? ane->fw->booted : 0, ane->chman_ok);
+	}
+	if (ane->chman_ok) {
+		/* One reusable command buffer for the transport
+		 * (CONFIG_GET + every ioctl); reuse is legal
+		 * because each exchange completes with the slot
+		 * host-owned again. The rest of the table is
+		 * for fw MALLOC replies only.
+		 */
+		int slot = ane_rtclient_legacy_alloc(ane, SZ_16K);
 
-		ane_rtclient_validate_chman(ane);
-		if (ane->fw && ane->fw->booted && scratch3_ack &&
-		    ane->chman_ok &&
-		    ane_t6021_chman_host_init(ane->fw->boot_ipc,
-					      ane->fw->boot_ipc_size,
-					     ane->fw->boot_ipc_iova)) {
-			int hello_ret = 0;
+		if (slot >= 0)
+			ane->cmd_buf = &ane->legacy_buffers[slot];
+		else
+			cfg_err = -ENOMEM;
+	}
+	if (!cfg_err && ane->chman_ok) {
+		/* CONFIG_GET (opcode 0x03) keeps the legacy ChMan
+		 * transport armed for the ioctls; the reply's
+		 * word +0x08 must be nonzero. The
+		 * boot heap + 'IPC ' allocations stay HELD until
+		 * reboot.
+		 */
+		struct ane_legacy_buffer *command = ane->cmd_buf;
+		unsigned long query_deadline = jiffies + msecs_to_jiffies(3000);
+		int qret;
 
-			dma_wmb();
+		if (command) {
+			memset(command->cpu, 0, SZ_16K);
+			qret = ane_rtclient_legacy_exchange(ane, command, 16, 0x03, 1,
+							    query_deadline);
 			dev_dbg(dev,
-				"LEGACY P8 host ack: SCRATCH3 <- %08x\n",
-				ANE_T6021_BOOT_ACK);
-			/* hello_wait_ms > 0 only: init rtkit and arm the RX
-			 * poll worker BEFORE writing the ack, so a HELLO
-			 * after the ack is not missed. The 13.5 fw sends none.
-			 */
-			if (hello_wait_ms && !ane->rtk) {
-				ane->rtk = devm_apple_rtkit_init(dev, ane,
-								 NULL, 0,
-								&ane_rtclient_rtkit_ops);
-				if (IS_ERR(ane->rtk)) {
-					dev_err(dev,
-						"LEGACY hello: rtkit init %pe\n",
-						ane->rtk);
-					ane->rtk = NULL;
-				} else {
-					schedule_delayed_work(&ane->poll_work,
-							      msecs_to_jiffies(10));
-				}
-			}
-			writel(ANE_T6021_BOOT_ACK,
-			       ane->engine + ANE_MBI_SCRATCH0 + 4 * 3);
-			if (ane->rtk) {
-				unsigned long hello_deadline =
-					jiffies + msecs_to_jiffies(hello_wait_ms);
-
-				dev_dbg(dev, "LEGACY hello: boot begin (%u ms)\n",
-					hello_wait_ms);
-				do {
-					hello_ret = apple_rtkit_boot(ane->rtk);
-				} while (hello_ret == -ETIME &&
-					 time_before(jiffies, hello_deadline));
-				dev_info(dev,
-					 "LEGACY hello: boot %pe running=%d crashed=%d\n",
-					 ERR_PTR(hello_ret),
-					 apple_rtkit_is_running(ane->rtk),
-					 apple_rtkit_is_crashed(ane->rtk));
-				if (!hello_ret) {
-					ane->boot_done = true;
-					if (start_app_eps)
-						ane_rtclient_start_app_eps(ane);
-				} else {
-					cancel_delayed_work_sync(&ane->poll_work);
-				}
+				"LEGACY CONFIG_GET words %08x %08x result=%d (DMA remains held)\n",
+				READ_ONCE(((u32 *)command->cpu)[1]),
+				READ_ONCE(((u32 *)command->cpu)[2]),
+				qret);
+			if (qret) {
+				cfg_err = qret;
+			} else if (!READ_ONCE(((u32 *)command->cpu)[2])) {
+				dev_err(dev,
+					"LEGACY CONFIG_GET reply word +0x08 zero\n");
+				cfg_err = -EPROTO;
+			} else if (perf_mode_at_boot &&
+				   ane->soc == &ane_t8112_soc) {
+				/* As macOS at power-on; restarts send it
+				 * again (desired_perf). A refusal leaves
+				 * the ring usable and the default mode.
+				 */
+				qret = ane_rtclient_send_perf_mode(ane, query_deadline);
+				if (!qret)
+					dev_info(dev, "fw perf mode set at power-on\n");
+				else if (qret == -EREMOTEIO)
+					dev_warn(dev, "fw perf mode refused; default mode kept\n");
+				else
+					cfg_err = qret;
 			}
 		} else {
-			dev_warn(dev,
-				 "LEGACY ack withheld (booted=%u scratch3_ack=%u chman_ok=%u)\n",
-				 ane->fw ? ane->fw->booted : 0,
-				 scratch3_ack, ane->chman_ok);
+			cfg_err = -ENOMEM;
 		}
-		if (ane->chman_ok) {
-			/* One reusable command buffer for the transport
-			 * (CONFIG_GET + every ioctl); reuse is legal
-			 * because each exchange completes with the slot
-			 * host-owned again. The rest of the table is
-			 * for fw MALLOC replies only.
-			 */
-			int slot = ane_rtclient_legacy_alloc(ane, SZ_16K);
-
-			if (slot >= 0)
-				ane->cmd_buf = &ane->legacy_buffers[slot];
-			else
-				cfg_err = -ENOMEM;
+	}
+	if (cfg_err) {
+		dev_err(dev,
+			"install: CONFIG_GET failed (%d) — refusing to register DRM device (ioctls would run on an unproven ring)\n",
+			cfg_err);
+		if (!ane->held) {
+			pm_runtime_put_sync_suspend(dev);
+			pm_runtime_disable(dev);
 		}
-		if (!cfg_err && legacy_query && ane->chman_ok) {
-			/* CONFIG_GET (opcode 0x03) keeps the legacy ChMan
-			 * transport armed for the ioctls; the reply's
-			 * word +0x08 must be nonzero. The
-			 * boot heap + 'IPC ' allocations stay HELD until
-			 * reboot.
-			 */
-			struct ane_legacy_buffer *command = ane->cmd_buf;
-			unsigned long query_deadline = jiffies + msecs_to_jiffies(3000);
-			int qret;
-
-			if (command) {
-				memset(command->cpu, 0, SZ_16K);
-				qret = ane_rtclient_legacy_exchange(ane, command, 16, 0x03, 1,
-								    query_deadline);
-				dev_dbg(dev,
-					"LEGACY CONFIG_GET words %08x %08x result=%d (DMA remains held)\n",
-					READ_ONCE(((u32 *)command->cpu)[1]),
-					READ_ONCE(((u32 *)command->cpu)[2]),
-					qret);
-				if (qret) {
-					cfg_err = qret;
-				} else if (!READ_ONCE(((u32 *)command->cpu)[2])) {
-					dev_err(dev,
-						"LEGACY CONFIG_GET reply word +0x08 zero\n");
-					cfg_err = -EPROTO;
-				} else if (perf_mode_at_boot &&
-					   ane->soc == &ane_t8112_soc) {
-					/* As macOS at power-on; restarts send it
-					 * again (desired_perf). A refusal leaves
-					 * the ring usable and the default mode.
-					 */
-					qret = ane_rtclient_send_perf_mode(ane, query_deadline);
-					if (!qret)
-						dev_info(dev, "fw perf mode set at power-on\n");
-					else if (qret == -EREMOTEIO)
-						dev_warn(dev, "fw perf mode refused; default mode kept\n");
-					else
-						cfg_err = qret;
-				}
-			} else {
-				cfg_err = -ENOMEM;
-			}
-		}
-		ane->boot_done = true;
-		if (cfg_err) {
-			dev_err(dev,
-				"install: CONFIG_GET failed (%d) — refusing to register DRM device (ioctls would run on an unproven ring)\n",
-				cfg_err);
-			if (!ane->held) {
-				pm_runtime_put_sync_suspend(dev);
-				pm_runtime_disable(dev);
-			}
-			return cfg_err;
-		}
-	} else {
-		unsigned long deadline;
-		int boot_ret;
-
-		ane->rtk = devm_apple_rtkit_init(dev, ane, NULL, 0,
-						 &ane_rtclient_rtkit_ops);
-		if (IS_ERR(ane->rtk)) {
-			ret = PTR_ERR(ane->rtk);
-			ane->rtk = NULL;
-			dev_err_probe(dev, ret, "apple_rtkit_init failed\n");
-			goto err_pm_or_hold;
-		}
-		/* RX fallback worker first: the fw's HELLO must not be
-		 * missed, and the recv line is not relied on.
-		 */
-		schedule_delayed_work(&ane->poll_work, msecs_to_jiffies(10));
-		deadline = jiffies + msecs_to_jiffies(hello_wait_ms);
-		do {
-			boot_ret = apple_rtkit_boot(ane->rtk);
-		} while (boot_ret == -ETIME && time_before(jiffies, deadline));
-		if (boot_ret) {
-			dev_err(dev, "rtkit boot handshake failed: %pe\n",
-				ERR_PTR(boot_ret));
-			cancel_delayed_work_sync(&ane->poll_work);
-			ret = boot_ret;
-			goto err_pm_or_hold;
-		}
-		ane->boot_done = true;
-		if (start_app_eps)
-			ane_rtclient_start_app_eps(ane);
+		return cfg_err;
 	}
 
 	if (!ane->chman_ok) {
 		dev_err(dev,
 			"install: ChMan table not validated — refusing to register DRM device (ioctls would stall the ring)\n");
-		cancel_delayed_work_sync(&ane->poll_work);
 		if (!ane->held) {
 			pm_runtime_put_sync_suspend(dev);
 			pm_runtime_disable(dev);
@@ -4540,9 +4196,9 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 		WRITE_ONCE(ane_t6021_perf_ane, ane);
 		mutex_unlock(&ane_t6021_fw_lock);
 		dev_info(dev,
-			 "loaded ane_t6021 (DRM major %d minor %d; ABI 2; legacy_only=%u chman_ok=%u booted=%u; state %s; BO cap %u MiB)\n",
+			 "loaded ane_t6021 (DRM major %d minor %d; ABI 2; chman_ok=%u booted=%u; state %s; BO cap %u MiB)\n",
 			 DRM_ANE_ABI_V2, 0,
-			 legacy_only, ane->chman_ok,
+			 ane->chman_ok,
 			 ane->fw ? ane->fw->booted : 0,
 			 ane->held ? "HELD" : "ready", bo_total_max_mb);
 	}
@@ -4615,8 +4271,6 @@ static int ane_rtclient_probe(struct platform_device *pdev)
 	if (ret) {
 		struct ane_rtclient *ane = platform_get_drvdata(pdev);
 
-		if (ane)
-			cancel_delayed_work_sync(&ane->poll_work);
 		if (hardware_touched) {
 			ane_rtclient_probe_failed_dirty = true;
 			dev_err(&pdev->dev,
@@ -4649,7 +4303,6 @@ static void ane_rtclient_remove(struct platform_device *pdev)
 	}
 	mutex_unlock(&ane_t6021_fw_lock);
 
-	cancel_delayed_work_sync(&ane->poll_work);
 	cancel_work_sync(&ane->sleep_work);
 
 	if (ane->held) {
@@ -5065,7 +4718,6 @@ static void ane_t6021_remove_serializes_perf_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
 	KUNIT_ASSERT_NOT_NULL(test, ane);
 
-	INIT_DELAYED_WORK(&ane->poll_work, ane_t6021_test_noop_work);
 	INIT_WORK(&ane->sleep_work, ane_t6021_test_noop_work);
 	pdev->dev.driver = &ane_rtclient_driver.driver;
 	platform_set_drvdata(pdev, ane);
@@ -5137,7 +4789,6 @@ static void ane_t6021_remove_unmaps_nonheld_engine_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
 	KUNIT_ASSERT_NOT_NULL(test, ane);
 
-	INIT_DELAYED_WORK(&ane->poll_work, ane_t6021_test_noop_work);
 	INIT_WORK(&ane->sleep_work, ane_t6021_test_noop_work);
 	pdev->dev.driver = &ane_rtclient_driver.driver;
 	platform_set_drvdata(pdev, ane);
@@ -5379,7 +5030,6 @@ static void ane_t6021_remove_clears_active_and_sleep_restart_test(struct kunit *
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
 	KUNIT_ASSERT_NOT_NULL(test, ane);
 
-	INIT_DELAYED_WORK(&ane->poll_work, ane_t6021_test_noop_work);
 	INIT_WORK(&ane->sleep_work, ane_t6021_test_noop_work);
 	pdev->dev.driver = &ane_rtclient_driver.driver;
 	platform_set_drvdata(pdev, ane);
