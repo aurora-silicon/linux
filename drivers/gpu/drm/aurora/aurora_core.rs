@@ -56,7 +56,7 @@ kernel::module_platform_driver! {
     params: {
         soft_faults: u8 {
             default: 2,
-            description: "Soft faults (0=off, 1=on, 2=auto: on for M3, M3 Pro and M4 or later)",
+            description: "Soft faults (0=off, 1=on, 2=auto: on for M2, M3, M3 Pro and M4 or later)",
         },
         hang_timeout_ms: u32 {
             default: 5000,
@@ -520,9 +520,9 @@ mod tests {
             g15g.has_flag(chip::CHIP_F_ADT_OPPS),
             g15g.has_flag(chip::CHIP_F_NO_VERTEX_CLUSTERING),
             g15g.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT));
-        /* Soft faults are on by default on the M3, the M3 Pro and every part from the M4 on. */
+        /* Soft faults are on by default on M2, M3, M3 Pro and every part from M4 on. */
         for spec in chip::CHIPS.iter() {
-            let on = spec.gpu_gen >= 16 || matches!(spec.chip_id, 0x8122 | 0x6030);
+            let on = spec.gpu_gen >= 16 || matches!(spec.chip_id, 0x8112 | 0x8122 | 0x6030);
             eqs!(spec.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT) => on);
         }
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
