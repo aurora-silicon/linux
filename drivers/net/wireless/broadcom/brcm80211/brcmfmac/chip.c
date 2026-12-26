@@ -459,8 +459,11 @@ static void brcmf_chip_ai_resetcore(struct brcmf_core_priv *core, u32 prereset,
 	       BCMA_RESET_CTL_RESET) {
 		ci->ops->write32(ci->ctx, core->wrapbase + BCMA_RESET_CTL, 0);
 		count++;
-		if (count > 50)
+		if (count > 50) {
+			brcmf_err("core 0x%x reset clear timed out\n",
+				  core->pub.id);
 			break;
+		}
 		usleep_range(40, 60);
 	}
 
@@ -570,6 +573,10 @@ static bool brcmf_chip_socram_banksize(struct brcmf_core_priv *core, u8 idx,
 	bankidx |= idx;
 	brcmf_chip_core_write32(core, SOCRAMREGOFFS(bankidx), bankidx);
 	bankinfo = brcmf_chip_core_read32(core, SOCRAMREGOFFS(bankinfo));
+	if (bankinfo == ~0U) {
+		*banksize = 0;
+		return false;
+	}
 	*banksize = (bankinfo & SOCRAM_BANKINFO_SZMASK) + 1;
 	*banksize *= SOCRAM_BANKINFO_SZBASE;
 	return !!(bankinfo & SOCRAM_BANKINFO_RETNTRAM_MASK);
@@ -614,6 +621,11 @@ static void brcmf_chip_socram_ramsize(struct brcmf_core_priv *sr, u32 *ramsize,
 		}
 		for (i = 0; i < nb; i++) {
 			retent = brcmf_chip_socram_banksize(sr, i, &banksize);
+			if (!banksize) {
+				*ramsize = 0;
+				*srsize = 0;
+				return;
+			}
 			*ramsize += banksize;
 			if (retent)
 				*srsize += banksize;
@@ -648,10 +660,19 @@ static u32 brcmf_chip_sysmem_ramsize(struct brcmf_core_priv *sysmem)
 	u32 nb;
 	u32 banksize;
 
-	if (!brcmf_chip_iscoreup(&sysmem->pub))
+	if (!brcmf_chip_iscoreup(&sysmem->pub)) {
 		brcmf_chip_resetcore(&sysmem->pub, 0, 0, 0);
+		if (!brcmf_chip_iscoreup(&sysmem->pub)) {
+			brcmf_err("SYSMEM core is down after reset\n");
+			return 0;
+		}
+	}
 
 	coreinfo = brcmf_chip_core_read32(sysmem, SYSMEMREGOFFS(coreinfo));
+	if (coreinfo == ~0U) {
+		brcmf_err("failed to read SYSMEM coreinfo\n");
+		return 0;
+	}
 	if (sysmem->pub.rev >= 12) {
 		nrb = (coreinfo & SYSMEM_SRCI_NEW_ROMNB_MASK) >> SYSMEM_SRCI_NEW_ROMNB_SHIFT;
 		nb = (coreinfo & SYSMEM_SRCI_NEW_SRNB_MASK) >> SYSMEM_SRCI_NEW_SRNB_SHIFT;
@@ -667,6 +688,11 @@ static u32 brcmf_chip_sysmem_ramsize(struct brcmf_core_priv *sysmem)
 
 	for (idx = 0; idx < nb; idx++) {
 		brcmf_chip_socram_banksize(sysmem, idx + nrb, &banksize);
+		if (!banksize) {
+			brcmf_err("failed to read SYSMEM bank %u info\n",
+				  idx + nrb);
+			return 0;
+		}
 		memsize += banksize;
 	}
 
@@ -830,8 +856,10 @@ static int brcmf_chip_dmp_get_desc(struct brcmf_chip_priv *ci, u32 *eromaddr,
 }
 
 static int brcmf_chip_dmp_get_regaddr(struct brcmf_chip_priv *ci, u32 *eromaddr,
-				      u32 eromend, u32 *regbase, u32 *wrapbase)
+				      u32 eromend, u32 *regbase, u32 *wrapbase,
+				      u8 nmw, u8 nsw)
 {
+	bool need_wrap = (nmw + nsw != 0);
 	u8 desc;
 	u32 val, szdesc;
 	u8 stype, sztype, wraptype;
@@ -844,11 +872,11 @@ static int brcmf_chip_dmp_get_regaddr(struct brcmf_chip_priv *ci, u32 *eromaddr,
 	if (err)
 		return err;
 	if (desc == DMP_DESC_MASTER_PORT) {
-		wraptype = DMP_SLAVE_TYPE_MWRAP;
+		wraptype = nmw ? DMP_SLAVE_TYPE_MWRAP : DMP_SLAVE_TYPE_SWRAP;
 	} else if (desc == DMP_DESC_ADDRESS) {
 		/* revert erom address */
 		*eromaddr -= 4;
-		wraptype = DMP_SLAVE_TYPE_SWRAP;
+		wraptype = nsw ? DMP_SLAVE_TYPE_SWRAP : DMP_SLAVE_TYPE_MWRAP;
 	} else {
 		*eromaddr -= 4;
 		return -EILSEQ;
@@ -864,6 +892,8 @@ static int brcmf_chip_dmp_get_regaddr(struct brcmf_chip_priv *ci, u32 *eromaddr,
 			/* unexpected table end */
 			if (desc == DMP_DESC_EOT) {
 				*eromaddr -= 4;
+				if (*regbase && (!need_wrap || *wrapbase))
+					return 0;
 				return -EFAULT;
 			}
 		} while (desc != DMP_DESC_ADDRESS &&
@@ -872,6 +902,8 @@ static int brcmf_chip_dmp_get_regaddr(struct brcmf_chip_priv *ci, u32 *eromaddr,
 		/* stop if we crossed current component border */
 		if (desc == DMP_DESC_COMPONENT) {
 			*eromaddr -= 4;
+			if (!*regbase || (need_wrap && !*wrapbase))
+				return -EILSEQ;
 			return 0;
 		}
 
@@ -913,7 +945,7 @@ static int brcmf_chip_dmp_get_regaddr(struct brcmf_chip_priv *ci, u32 *eromaddr,
 			*regbase = val & DMP_SLAVE_ADDR_BASE;
 		if (*wrapbase == 0 && stype == wraptype)
 			*wrapbase = val & DMP_SLAVE_ADDR_BASE;
-	} while (*regbase == 0 || *wrapbase == 0);
+	} while (*regbase == 0 || (need_wrap && *wrapbase == 0));
 
 	return 0;
 }
@@ -977,7 +1009,7 @@ int brcmf_chip_dmp_erom_scan(struct brcmf_chip_priv *ci)
 
 		/* try to obtain register address info */
 		err = brcmf_chip_dmp_get_regaddr(ci, &eromaddr, eromend, &base,
-						 &wrap);
+						 &wrap, nmw, nsw);
 		if (err) {
 			if (err == -EFAULT && eromaddr >= eromend)
 				return err;
@@ -1152,12 +1184,20 @@ static int brcmf_chip_setup(struct brcmf_chip_priv *chip)
 	pub->cc_caps_ext = chip->ops->read32(chip->ctx,
 					     CORE_CC_REG(base,
 							 capabilities_ext));
+	if (pub->cc_caps == ~0U || pub->cc_caps_ext == ~0U) {
+		brcmf_err("failed to read chipcommon capabilities\n");
+		return -EIO;
+	}
 
 	/* get pmu caps & rev */
 	pmu = brcmf_chip_get_pmu(pub); /* after reading cc_caps_ext */
 	if ((pub->cc_caps & CC_CAP_PMU) && pmu) {
 		val = chip->ops->read32(chip->ctx,
 					CORE_CC_REG(pmu->base, pmucapabilities));
+		if (val == ~0U) {
+			brcmf_err("failed to read PMU capabilities\n");
+			return -EIO;
+		}
 		pub->pmurev = val & PCAP_REV_MASK;
 		pub->pmucaps = val;
 	}
@@ -1177,6 +1217,9 @@ struct brcmf_chip *brcmf_chip_attach(void *ctx, u16 devid,
 {
 	struct brcmf_chip_priv *chip;
 	int err = 0;
+
+	if (!ops)
+		return ERR_PTR(-EINVAL);
 
 	if (WARN_ON(!ops->read32))
 		err = -EINVAL;
@@ -1349,15 +1392,22 @@ static bool brcmf_chip_cm3_set_active(struct brcmf_chip_priv *chip)
 	struct brcmf_core *core;
 
 	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_INTERNAL_MEM);
-	if (!brcmf_chip_iscoreup(core)) {
+	if (!core || !brcmf_chip_iscoreup(core)) {
 		brcmf_err("SOCRAM core is down after reset?\n");
 		return false;
 	}
 
+	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_ARM_CM3);
+	if (!core)
+		return false;
+
 	chip->ops->activate(chip->ctx, &chip->pub, 0);
 
-	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_ARM_CM3);
 	brcmf_chip_resetcore(core, 0, 0, 0);
+	if (!brcmf_chip_iscoreup(core)) {
+		brcmf_err("ARM CM3 core is down after reset\n");
+		return false;
+	}
 
 	return true;
 }
@@ -1383,11 +1433,18 @@ static bool brcmf_chip_cr4_set_active(struct brcmf_chip_priv *chip, u32 rstvec)
 {
 	struct brcmf_core *core;
 
+	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_ARM_CR4);
+	if (!core)
+		return false;
+
 	chip->ops->activate(chip->ctx, &chip->pub, rstvec);
 
 	/* restore ARM */
-	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_ARM_CR4);
 	brcmf_chip_resetcore(core, ARMCR4_BCMA_IOCTL_CPUHALT, 0, 0);
+	if (!brcmf_chip_iscoreup(core)) {
+		brcmf_err("ARM CR4 core is down after reset\n");
+		return false;
+	}
 
 	return true;
 }
@@ -1411,11 +1468,18 @@ static bool brcmf_chip_ca7_set_active(struct brcmf_chip_priv *chip, u32 rstvec)
 {
 	struct brcmf_core *core;
 
+	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_ARM_CA7);
+	if (!core)
+		return false;
+
 	chip->ops->activate(chip->ctx, &chip->pub, rstvec);
 
 	/* restore ARM */
-	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_ARM_CA7);
 	brcmf_chip_resetcore(core, ARMCR4_BCMA_IOCTL_CPUHALT, 0, 0);
+	if (!brcmf_chip_iscoreup(core)) {
+		brcmf_err("ARM CA7 core is down after reset\n");
+		return false;
+	}
 
 	return true;
 }
@@ -1546,16 +1610,31 @@ bool brcmf_chip_sr_capable(struct brcmf_chip *pub)
 #define BRCMF_CHIP_KUNIT_CA7_WRAP	0x18102000
 #define BRCMF_CHIP_KUNIT_SYSMEM_BASE	0x18003000
 #define BRCMF_CHIP_KUNIT_SYSMEM_WRAP	0x18103000
+#define BRCMF_CHIP_KUNIT_CR4_BASE	0x18004000
+#define BRCMF_CHIP_KUNIT_CR4_WRAP	0x18104000
+#define BRCMF_CHIP_KUNIT_PMU_BASE	0x18012000
+#define BRCMF_CHIP_KUNIT_GCI_BASE	0x18013000
 
 struct brcmf_chip_kunit_ctx {
 	u32 chipid;
 	u32 eromptr;
-	u32 erom[32];
+	u32 erom[48];
 	unsigned int erom_len;
 	u32 erom_fill;
 	unsigned int erom_reads;
 	bool erom_oob_read;
+	u32 cc_caps;
+	u32 cc_caps_ext;
+	u32 pmucaps;
+	u32 ca7_ioctl;
 	u32 ca7_reset_ctl;
+	bool ca7_reset_stuck;
+	u32 cr4_ioctl;
+	u32 cr4_reset_ctl;
+	bool cr4_reset_stuck;
+	u32 cr4_cap;
+	u32 cr4_bankinfo;
+	bool sysmem_down;
 	u32 sysmem_coreinfo;
 	u32 sysmem_bankinfo;
 	unsigned int bankidx_writes;
@@ -1586,6 +1665,13 @@ static u32 brcmf_chip_kunit_read32(void *data, u32 addr)
 
 	if (addr == CORE_CC_REG(SI_ENUM_BASE_DEFAULT, chipid))
 		return ctx->chipid;
+	if (addr == CORE_CC_REG(SI_ENUM_BASE_DEFAULT, capabilities))
+		return ctx->cc_caps;
+	if (addr == CORE_CC_REG(SI_ENUM_BASE_DEFAULT, capabilities_ext))
+		return ctx->cc_caps_ext;
+	if (addr == CORE_CC_REG(SI_ENUM_BASE_DEFAULT, pmucapabilities) ||
+	    addr == CORE_CC_REG(BRCMF_CHIP_KUNIT_PMU_BASE, pmucapabilities))
+		return ctx->pmucaps;
 	if (addr == CORE_CC_REG(SI_ENUM_BASE_DEFAULT, eromptr))
 		return ctx->eromptr;
 
@@ -1601,12 +1687,24 @@ static u32 brcmf_chip_kunit_read32(void *data, u32 addr)
 			ctx->erom[(addr - ctx->eromptr) / 4] : ctx->erom_fill;
 	}
 
+	if (addr == BRCMF_CHIP_KUNIT_CA7_WRAP + BCMA_IOCTL)
+		return ctx->ca7_ioctl;
 	if (addr == BRCMF_CHIP_KUNIT_CA7_WRAP + BCMA_RESET_CTL)
-		return ctx->ca7_reset_ctl;
+		return ctx->ca7_reset_stuck ? BCMA_RESET_CTL_RESET :
+			ctx->ca7_reset_ctl;
+	if (addr == BRCMF_CHIP_KUNIT_CR4_WRAP + BCMA_IOCTL)
+		return ctx->cr4_ioctl;
+	if (addr == BRCMF_CHIP_KUNIT_CR4_WRAP + BCMA_RESET_CTL)
+		return ctx->cr4_reset_stuck ? BCMA_RESET_CTL_RESET :
+			ctx->cr4_reset_ctl;
+	if (addr == BRCMF_CHIP_KUNIT_CR4_BASE + ARMCR4_CAP)
+		return ctx->cr4_cap;
+	if (addr == BRCMF_CHIP_KUNIT_CR4_BASE + ARMCR4_BANKINFO)
+		return ctx->cr4_bankinfo;
 	if (addr == BRCMF_CHIP_KUNIT_SYSMEM_WRAP + BCMA_IOCTL)
-		return BCMA_IOCTL_CLK;
+		return ctx->sysmem_down ? 0 : BCMA_IOCTL_CLK;
 	if (addr == BRCMF_CHIP_KUNIT_SYSMEM_WRAP + BCMA_RESET_CTL)
-		return 0;
+		return ctx->sysmem_down ? BCMA_RESET_CTL_RESET : 0;
 	if (addr == BRCMF_CHIP_KUNIT_SYSMEM_BASE + SYSMEMREGOFFS(coreinfo))
 		return ctx->sysmem_coreinfo;
 	if (addr == BRCMF_CHIP_KUNIT_SYSMEM_BASE + SYSMEMREGOFFS(bankinfo))
@@ -1619,8 +1717,16 @@ static void brcmf_chip_kunit_write32(void *data, u32 addr, u32 val)
 {
 	struct brcmf_chip_kunit_ctx *ctx = data;
 
-	if (addr == BRCMF_CHIP_KUNIT_CA7_WRAP + BCMA_RESET_CTL) {
-		ctx->ca7_reset_ctl = val;
+	if (addr == BRCMF_CHIP_KUNIT_CA7_WRAP + BCMA_IOCTL) {
+		ctx->ca7_ioctl = val;
+	} else if (addr == BRCMF_CHIP_KUNIT_CA7_WRAP + BCMA_RESET_CTL) {
+		if (!ctx->ca7_reset_stuck)
+			ctx->ca7_reset_ctl = val;
+	} else if (addr == BRCMF_CHIP_KUNIT_CR4_WRAP + BCMA_IOCTL) {
+		ctx->cr4_ioctl = val;
+	} else if (addr == BRCMF_CHIP_KUNIT_CR4_WRAP + BCMA_RESET_CTL) {
+		if (!ctx->cr4_reset_stuck)
+			ctx->cr4_reset_ctl = val;
 	} else if (addr == BRCMF_CHIP_KUNIT_SYSMEM_BASE + SYSMEMREGOFFS(bankidx)) {
 		if (ctx->bankidx_writes < ARRAY_SIZE(ctx->written_bankidx))
 			ctx->written_bankidx[ctx->bankidx_writes] = val;
@@ -1781,10 +1887,244 @@ static void brcmf_chip_sysmem_bankidx_bounds_test(struct kunit *test)
 	brcmf_chip_detach(chip);
 }
 
+static void brcmf_chip_kunit_emit_aob_core(struct brcmf_chip_kunit_ctx *ctx,
+					   u16 id, u8 rev, u32 base)
+{
+	ctx->erom[ctx->erom_len++] = DMP_DESC_COMPONENT |
+				     ((u32)id << DMP_COMP_PARTNUM_S);
+	ctx->erom[ctx->erom_len++] = DMP_DESC_COMPONENT |
+				     ((u32)rev << DMP_COMP_REVISION_S);
+	if (base)
+		ctx->erom[ctx->erom_len++] = DMP_DESC_ADDRESS |
+					     (DMP_SLAVE_TYPE_SLAVE << DMP_SLAVE_TYPE_S) |
+					     (DMP_SLAVE_SIZE_4K << DMP_SLAVE_SIZE_TYPE_S) |
+					     (base & DMP_SLAVE_ADDR_BASE);
+}
+
+static void brcmf_chip_erom_base_wrap_and_aob_test(struct kunit *test)
+{
+	struct brcmf_chip_kunit_ctx ctx;
+	struct brcmf_chip *chip;
+	struct brcmf_core *pmu, *gci;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.chipid = brcmf_chip_kunit_axi_chipid();
+	ctx.eromptr = BRCMF_CHIP_KUNIT_EROM_BASE;
+	ctx.cc_caps = CC_CAP_PMU;
+	ctx.cc_caps_ext = BCMA_CC_CAP_EXT_AOB_PRESENT;
+	ctx.pmucaps = 38;
+	ctx.sysmem_coreinfo = 1U << SYSMEM_SRCI_NEW_SRNB_SHIFT;
+	ctx.sysmem_bankinfo = 7;
+
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_CHIPCOMMON, 54,
+				   BRCMF_CHIP_KUNIT_CC_BASE,
+				   BRCMF_CHIP_KUNIT_CC_WRAP);
+	/* Wrapped core missing its wrapper before next component must be skipped. */
+	ctx.erom[ctx.erom_len++] = DMP_DESC_COMPONENT |
+				   ((u32)BCMA_CORE_80211 << DMP_COMP_PARTNUM_S);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_COMPONENT |
+				   (1U << DMP_COMP_NUM_SWRAP_S);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_ADDRESS |
+				   (DMP_SLAVE_TYPE_SLAVE << DMP_SLAVE_TYPE_S) |
+				   (DMP_SLAVE_SIZE_4K << DMP_SLAVE_SIZE_TYPE_S) |
+				   0x18005000;
+	/* Core missing its slave base (wrapper only) must also be skipped. */
+	ctx.erom[ctx.erom_len++] = DMP_DESC_COMPONENT |
+				   ((u32)BCMA_CORE_PCIE2 << DMP_COMP_PARTNUM_S);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_COMPONENT |
+				   (1U << DMP_COMP_NUM_SWRAP_S);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_ADDRESS |
+				   (DMP_SLAVE_TYPE_SWRAP << DMP_SLAVE_TYPE_S) |
+				   (DMP_SLAVE_SIZE_4K << DMP_SLAVE_SIZE_TYPE_S) |
+				   0x18106000;
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_ARM_CA7, 1,
+				   BRCMF_CHIP_KUNIT_CA7_BASE,
+				   BRCMF_CHIP_KUNIT_CA7_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_SYS_MEM, 12,
+				   BRCMF_CHIP_KUNIT_SYSMEM_BASE,
+				   BRCMF_CHIP_KUNIT_SYSMEM_WRAP);
+	/* Trailing wrapperless AOB GCI and PMU right before EOT must be kept. */
+	brcmf_chip_kunit_emit_aob_core(&ctx, BCMA_CORE_GCI, 1,
+				       BRCMF_CHIP_KUNIT_GCI_BASE);
+	brcmf_chip_kunit_emit_aob_core(&ctx, BCMA_CORE_PMU, 38,
+				       BRCMF_CHIP_KUNIT_PMU_BASE);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_EOT;
+
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(chip));
+	KUNIT_EXPECT_PTR_EQ(test, brcmf_chip_get_core(chip, BCMA_CORE_80211), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, brcmf_chip_get_core(chip, BCMA_CORE_PCIE2), NULL);
+
+	gci = brcmf_chip_get_core(chip, BCMA_CORE_GCI);
+	KUNIT_ASSERT_NOT_NULL(test, gci);
+	KUNIT_EXPECT_EQ(test, gci->base, (u32)BRCMF_CHIP_KUNIT_GCI_BASE);
+
+	pmu = brcmf_chip_get_core(chip, BCMA_CORE_PMU);
+	KUNIT_ASSERT_NOT_NULL(test, pmu);
+	KUNIT_EXPECT_EQ(test, pmu->base, (u32)BRCMF_CHIP_KUNIT_PMU_BASE);
+	KUNIT_EXPECT_PTR_EQ(test, brcmf_chip_get_pmu(chip), pmu);
+	KUNIT_EXPECT_EQ(test, chip->pmurev, 38U);
+	brcmf_chip_detach(chip);
+
+	/* Trailing wrapperless AOB PMU without a slave address must not be added. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.chipid = brcmf_chip_kunit_axi_chipid();
+	ctx.eromptr = BRCMF_CHIP_KUNIT_EROM_BASE;
+	ctx.sysmem_coreinfo = 1U << SYSMEM_SRCI_NEW_SRNB_SHIFT;
+	ctx.sysmem_bankinfo = 7;
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_CHIPCOMMON, 54,
+				   BRCMF_CHIP_KUNIT_CC_BASE,
+				   BRCMF_CHIP_KUNIT_CC_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_ARM_CA7, 1,
+				   BRCMF_CHIP_KUNIT_CA7_BASE,
+				   BRCMF_CHIP_KUNIT_CA7_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_SYS_MEM, 12,
+				   BRCMF_CHIP_KUNIT_SYSMEM_BASE,
+				   BRCMF_CHIP_KUNIT_SYSMEM_WRAP);
+	brcmf_chip_kunit_emit_aob_core(&ctx, BCMA_CORE_PMU, 38, 0);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_EOT;
+
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(chip));
+	KUNIT_EXPECT_PTR_EQ(test, brcmf_chip_get_core(chip, BCMA_CORE_PMU), NULL);
+	brcmf_chip_detach(chip);
+}
+
+static void brcmf_chip_arm_set_active_test(struct kunit *test)
+{
+	struct brcmf_chip_kunit_ctx ctx;
+	struct brcmf_chip_priv empty_ci = {};
+	struct brcmf_chip *chip;
+
+	/* Missing ARM cores must return false safely. */
+	INIT_LIST_HEAD(&empty_ci.cores);
+	empty_ci.ops = &brcmf_chip_kunit_ops;
+	KUNIT_EXPECT_FALSE(test, brcmf_chip_ca7_set_active(&empty_ci, 0));
+	KUNIT_EXPECT_FALSE(test, brcmf_chip_cr4_set_active(&empty_ci, 0));
+
+	/* CA7 wake succeeds when reset clears, fails when stuck in reset. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.chipid = brcmf_chip_kunit_axi_chipid();
+	ctx.eromptr = BRCMF_CHIP_KUNIT_EROM_BASE;
+	ctx.sysmem_coreinfo = 1U << SYSMEM_SRCI_NEW_SRNB_SHIFT;
+	ctx.sysmem_bankinfo = 7;
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_CHIPCOMMON, 54,
+				   BRCMF_CHIP_KUNIT_CC_BASE,
+				   BRCMF_CHIP_KUNIT_CC_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_ARM_CA7, 1,
+				   BRCMF_CHIP_KUNIT_CA7_BASE,
+				   BRCMF_CHIP_KUNIT_CA7_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_SYS_MEM, 12,
+				   BRCMF_CHIP_KUNIT_SYSMEM_BASE,
+				   BRCMF_CHIP_KUNIT_SYSMEM_WRAP);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_EOT;
+
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(chip));
+	KUNIT_EXPECT_TRUE(test, brcmf_chip_set_active(chip, 0));
+	ctx.ca7_reset_stuck = true;
+	KUNIT_EXPECT_FALSE(test, brcmf_chip_set_active(chip, 0));
+	brcmf_chip_detach(chip);
+
+	/* CR4 wake succeeds when reset clears, fails when stuck in reset. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.chipid = BRCM_CC_4377_CHIP_ID | (SOCI_AI << CID_TYPE_SHIFT);
+	ctx.eromptr = BRCMF_CHIP_KUNIT_EROM_BASE;
+	ctx.cr4_cap = 1;
+	ctx.cr4_bankinfo = 7;
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_CHIPCOMMON, 54,
+				   BRCMF_CHIP_KUNIT_CC_BASE,
+				   BRCMF_CHIP_KUNIT_CC_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_ARM_CR4, 1,
+				   BRCMF_CHIP_KUNIT_CR4_BASE,
+				   BRCMF_CHIP_KUNIT_CR4_WRAP);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_EOT;
+
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(chip));
+	KUNIT_EXPECT_TRUE(test, brcmf_chip_set_active(chip, 0));
+	ctx.cr4_reset_stuck = true;
+	KUNIT_EXPECT_FALSE(test, brcmf_chip_set_active(chip, 0));
+	brcmf_chip_detach(chip);
+}
+
+static void brcmf_chip_null_ops_and_link_drop_test(struct kunit *test)
+{
+	struct brcmf_chip_kunit_ctx ctx;
+	struct brcmf_chip *chip;
+
+	/* NULL ops must fail cleanly with -EINVAL without dereferencing ops. */
+	chip = brcmf_chip_attach(&ctx, 0, NULL);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(chip));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(chip), -EINVAL);
+
+	/* 0xFFFFFFFF chipcommon/PMU capability reads must fail with -EIO. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.chipid = brcmf_chip_kunit_axi_chipid();
+	ctx.eromptr = BRCMF_CHIP_KUNIT_EROM_BASE;
+	ctx.sysmem_coreinfo = 1U << SYSMEM_SRCI_SRNB_SHIFT;
+	ctx.sysmem_bankinfo = 7;
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_CHIPCOMMON, 54,
+				   BRCMF_CHIP_KUNIT_CC_BASE,
+				   BRCMF_CHIP_KUNIT_CC_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_ARM_CA7, 1,
+				   BRCMF_CHIP_KUNIT_CA7_BASE,
+				   BRCMF_CHIP_KUNIT_CA7_WRAP);
+	brcmf_chip_kunit_emit_core(&ctx, BCMA_CORE_SYS_MEM, 10,
+				   BRCMF_CHIP_KUNIT_SYSMEM_BASE,
+				   BRCMF_CHIP_KUNIT_SYSMEM_WRAP);
+	ctx.erom[ctx.erom_len++] = DMP_DESC_EOT;
+
+	ctx.cc_caps = ~0U;
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(chip));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(chip), -EIO);
+
+	ctx.cc_caps = 0;
+	ctx.cc_caps_ext = ~0U;
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(chip));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(chip), -EIO);
+
+	ctx.cc_caps = CC_CAP_PMU;
+	ctx.cc_caps_ext = 0;
+	ctx.pmucaps = ~0U;
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(chip));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(chip), -EIO);
+
+	/* SYSMEM stuck down, ~0U coreinfo (rev < 12), or ~0U bankinfo must fail. */
+	ctx.cc_caps = 0;
+	ctx.pmucaps = 0;
+	ctx.sysmem_down = true;
+	ctx.bankidx_writes = 0;
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(chip));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(chip), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ctx.bankidx_writes, 0U);
+
+	ctx.sysmem_down = false;
+	ctx.sysmem_coreinfo = ~0U;
+	ctx.bankidx_writes = 0;
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(chip));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(chip), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ctx.bankidx_writes, 0U);
+
+	ctx.sysmem_coreinfo = 1U << SYSMEM_SRCI_SRNB_SHIFT;
+	ctx.sysmem_bankinfo = ~0U;
+	chip = brcmf_chip_attach(&ctx, 0, &brcmf_chip_kunit_ops);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(chip));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(chip), -ENOMEM);
+}
+
 static struct kunit_case brcmf_chip_kunit_cases[] = {
 	KUNIT_CASE(brcmf_chip_erom_bounds_test),
 	KUNIT_CASE(brcmf_chip_missing_chipcommon_test),
 	KUNIT_CASE(brcmf_chip_sysmem_bankidx_bounds_test),
+	KUNIT_CASE(brcmf_chip_erom_base_wrap_and_aob_test),
+	KUNIT_CASE(brcmf_chip_arm_set_active_test),
+	KUNIT_CASE(brcmf_chip_null_ops_and_link_drop_test),
 	{}
 };
 
