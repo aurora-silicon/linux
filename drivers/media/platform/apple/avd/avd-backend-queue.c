@@ -9,9 +9,11 @@
  * VP FIFO from SRAM, starts PP itself when the VP is done, and posts a tagged
  * completion. No PIODMA (and so no second DART stream) is involved.
  */
+#include <kunit/static_stub.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
+#include <linux/limits.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 
@@ -74,6 +76,7 @@ struct avd_qfw {
 	bool multi_vp;
 	bool vp_done;
 	bool usable;		/* last boot found a matching ABI 2 image */
+	bool failed;		/* fatal error seen; hold off until reset */
 };
 
 static bool avd_qfw_pool_valid(const u32 *pool, u32 limit, u32 codecs)
@@ -119,7 +122,7 @@ static unsigned int avd_qfw_bank_limit(struct avd_qfw *q, unsigned int codec)
 
 	/* Old queue firmware and VP9 retain the two-bank overlap path. */
 	if (!q->multi_vp || codec == AVD_CODEC_VP9 || codec > AVD_CODEC_AV1)
-		return 2;
+		return min_t(unsigned int, 2, q->fifo_slots);
 	/* One bank per VP plus one retained by PP. No SoC counts in the host. */
 	for (pool = q->vp_pool[codec]; pool; pool &= pool - 1)
 		banks++;
@@ -130,6 +133,16 @@ static void __iomem *avd_qfw_desc(struct avd_qfw *q, unsigned int idx)
 {
 	return q->sram + AVDQ_RING_OFFSET + idx * AVDQ_DESC_BYTES;
 }
+
+#ifdef __KERNEL__
+static bool avd_qfw_pop(struct avd_dev *avd, u32 *msg)
+{
+	KUNIT_STATIC_STUB_REDIRECT(avd_qfw_pop, avd, msg);
+	return avd_mbox_pop(avd, msg);
+}
+#else
+#define avd_qfw_pop(avd, msg) avd_mbox_pop(avd, msg)
+#endif
 
 /* Arguments of dev_dbg() are evaluated only when dynamic debug is enabled. */
 void avd_qfw_debug(struct avd_dev *avd, struct avd_frame *f, const char *where)
@@ -157,6 +170,7 @@ int avd_qfw_probe(struct avd_dev *avd)
 	code = platform_get_resource_byname(avd->pdev, IORESOURCE_MEM, "code");
 	sram = platform_get_resource_byname(avd->pdev, IORESOURCE_MEM, "sram");
 	if (!code || !sram || sram->start < code->start ||
+	    sram->start - code->start > U32_MAX - AVDQ_CM3_APERTURE(0x80000) ||
 	    resource_size(sram) < AVDQ_RING_OFFSET + AVDQ_COUNT * AVDQ_DESC_BYTES)
 		return 0;	/* no queue mode on this node: legacy transport only */
 	q = devm_kzalloc(avd->dev, sizeof(*q), GFP_KERNEL);
@@ -184,6 +198,7 @@ int avd_qfw_probe(struct avd_dev *avd)
 static bool avd_qfw_check(struct avd_dev *avd)
 {
 	struct avd_qfw *q = avd->qfw;
+	unsigned long flags;
 	u32 info[16];
 	unsigned int i;
 
@@ -191,6 +206,9 @@ static bool avd_qfw_check(struct avd_dev *avd)
 		return false;
 	for (i = 0; i < ARRAY_SIZE(info); i++)
 		info[i] = readl(q->sram + AVDQ_INFO + 4 * i);
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	q->failed = false;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	q->usable = false;
 	q->vp_done = false;
 	q->multi_vp = false;
@@ -253,10 +271,16 @@ static bool avd_qfw_check(struct avd_dev *avd)
 
 static int avd_qfw_boot(struct avd_dev *avd)
 {
+	unsigned long flags;
 	int ret = avd_boot(avd);
 
 	if (ret)
 		return ret;
+	if (avd->qfw) {
+		spin_lock_irqsave(&avd->queue_lock, flags);
+		avd->qfw->failed = false;
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
+	}
 	/* AP -> CM3 doorbells use mailbox 0; completions stay on mailbox 1. */
 	writel_relaxed(AVD_MBOX_ENABLE, avd->mbox + AVD_REG_MBOX0_STATUS);
 	return 0;
@@ -270,12 +294,16 @@ static unsigned int avd_qfw_max_inflight(struct avd_dev *avd)
 
 static void avd_qfw_fail_all(struct avd_dev *avd)
 {
+	unsigned long flags;
 	unsigned int i;
 
 	/* ABI: any fatal word or I/O status needs a whole-queue reset. */
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	avd->qfw->failed = true;
 	for (i = 0; i < AVD_MAX_FRAMES; i++)
 		if (avd->frames[i].state == AVD_FRAME_SUBMITTED)
 			avd->frames[i].deadline = jiffies;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 }
 
@@ -337,12 +365,15 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 	u32 codec = f->cmd[0], vp = 0, kick, cont, mask, extra = f->cmd[1];
 	u32 *words = f->prog->cpu;
 	void __iomem *d = avd_qfw_desc(q, f->idx);
+	unsigned long flags;
 	unsigned int i;
+	bool failed;
 	int ret;
 
 	if (ctx->coded_fmt_desc->frame_ops && !ctx->coded_fmt_desc->ops)
 		return -EOPNOTSUPP;
 	if (codec > AVD_CODEC_AV1 || !words || !f->prog_words ||
+	    (u64)f->prog_words > (u32)~0U ||
 	    f->prog_words > f->prog->size / sizeof(u32))
 		return -EINVAL;
 	if (!(avd->capabilities & BIT(codec)))
@@ -353,6 +384,16 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 	/* The prepared picture owns this FIFO, including across inbox retries. */
 	if (!f->fifo_iova)
 		return -EINVAL;
+	/* Once fatal/stream recovery is pending, do not jam more frames into SRAM. */
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	failed = q->failed;
+	if (failed)
+		f->deadline = jiffies;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	if (failed) {
+		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+		return -EBUSY;
+	}
 	/* A busy inbox owns nothing; retry this same prepared frame later. */
 	if (!(readl(avd->mbox + AVD_REG_MBOX0_STATUS) & AVDQ_MBOX_STATUS_EMPTY))
 		return -EBUSY;
@@ -411,7 +452,14 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 	if (ret) {
 		dev_err_ratelimited(avd->dev, "queue: program stream failed: %d\n", ret);
 		/* The descriptor is already posted: only a reset releases it. */
+		spin_lock_irqsave(&avd->queue_lock, flags);
+		q->failed = true;
 		f->deadline = jiffies;
+		for (i = 0; i < AVD_MAX_FRAMES; i++)
+			if (avd->frames[i].state == AVD_FRAME_SUBMITTED)
+				avd->frames[i].deadline = jiffies;
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
+		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 	}
 	return 0;
 }
@@ -419,15 +467,25 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 {
 	struct avd_qfw *q = avd->qfw;
+	unsigned long flags;
 	unsigned int n;
+	bool failed;
 	u32 word;
 
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	failed = q->failed;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+
 	/* At most one VP and PP token per slot, plus one fatal token. */
-	for (n = 0; n < 2 * AVDQ_COUNT + 1 && avd_mbox_pop(avd, &word); n++) {
+	for (n = 0; n < 2 * AVDQ_COUNT + 1 && avd_qfw_pop(avd, &word); n++) {
 		struct avd_frame *f;
 		void __iomem *d;
 		u32 state, status, ctag;
 		unsigned int idx;
+		bool match;
+
+		if (failed)
+			continue;
 
 		if ((word & AVDQ_NOTIFY_MASK) == AVDQ_VP_NOTIFY && q->vp_done) {
 			idx = word & 15;
@@ -436,15 +494,22 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 			state = readl(d + D_RSVD1);
 			ctag = readl(d + D_RSVD0);
 			f = &avd->frames[idx];
-			if (state == 1 && !((ctag ^ word) & 0xfff0) &&
-			    f->state == AVD_FRAME_SUBMITTED && ctag == f->tag)
-				avd_frame_vp_complete(avd, ctag);
+			if (state == 1 && !((ctag ^ word) & 0xfff0)) {
+				spin_lock_irqsave(&avd->queue_lock, flags);
+				match = !q->failed &&
+					f->state == AVD_FRAME_SUBMITTED &&
+					ctag == f->tag;
+				spin_unlock_irqrestore(&avd->queue_lock, flags);
+				if (match)
+					avd_frame_vp_complete(avd, ctag);
+			}
 			continue;
 		}
 		if ((word & AVDQ_NOTIFY_MASK) != AVDQ_NOTIFY) {
 			dev_err_ratelimited(avd->dev,
 					    "queue: firmware reported %#x, resetting\n", word);
 			avd_qfw_fail_all(avd);
+			failed = true;
 			continue;
 		}
 		idx = word & 15;
@@ -454,8 +519,22 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 		ctag = readl(d + D_CTAG);
 		f = &avd->frames[idx];
 		avd_qfw_debug(avd, f, "completion");
-		if (state != AVDQ_STATE_COMPLETE || ((ctag ^ word) & 0xfff0) ||
-		    f->state != AVD_FRAME_SUBMITTED || ctag != f->tag) {
+		if (state != AVDQ_STATE_COMPLETE || ((ctag ^ word) & 0xfff0)) {
+			dev_warn_ratelimited(avd->dev, "queue: stale completion %#x (state %u tag %#x)\n",
+					     word, state, ctag);
+			continue;
+		}
+		spin_lock_irqsave(&avd->queue_lock, flags);
+		if (q->failed) {
+			failed = true;
+			spin_unlock_irqrestore(&avd->queue_lock, flags);
+			continue;
+		}
+		match = f->state == AVD_FRAME_SUBMITTED && ctag == f->tag;
+		if (match && status <= 1)
+			writel(0, d + D_STATE);
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
+		if (!match) {
 			dev_warn_ratelimited(avd->dev, "queue: stale completion %#x (state %u tag %#x)\n",
 					     word, state, ctag);
 			continue;
@@ -463,9 +542,9 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 		if (status > 1) {
 			/* An I/O error is not proof of quiescence, even for one frame. */
 			avd_qfw_fail_all(avd);
+			failed = true;
 			continue;
 		}
-		writel(0, d + D_STATE);
 		avd_frame_complete(avd, ctag, status ? -EINVAL : 0);
 	}
 	return IRQ_HANDLED;
@@ -504,8 +583,14 @@ unsigned int avd_qfw_picture_banks(const struct avd_dev *avd, unsigned int codec
  */
 void avd_qfw_prepare_boot(struct avd_dev *avd)
 {
-	if (avd->qfw)
+	unsigned long flags;
+
+	if (avd->qfw) {
+		spin_lock_irqsave(&avd->queue_lock, flags);
+		avd->qfw->failed = false;
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
 		writel(0, avd->qfw->sram + AVDQ_INFO);
+	}
 }
 
 /*
@@ -578,4 +663,303 @@ int avd_qfw_kunit_submit_flags(struct avd_dev *avd, struct avd_frame *f,
 	kfree(sram);
 	return ret;
 }
+
+#if IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct avd_qfw_kunit_mbox {
+	u32 words[8];
+	unsigned int read;
+	unsigned int count;
+};
+
+static struct avd_qfw_kunit_mbox *avd_qfw_kunit_cur_mbox;
+
+static bool avd_qfw_kunit_pop(struct avd_dev *avd, u32 *msg)
+{
+	struct avd_qfw_kunit_mbox *mb = avd_qfw_kunit_cur_mbox;
+
+	if (!mb || mb->read >= mb->count)
+		return false;
+	*msg = mb->words[mb->read++];
+	return true;
+}
+
+static void avd_qfw_kunit_dummy_work(struct work_struct *work)
+{
+}
+
+static void avd_qfw_kunit_configure_stream(struct avd_dev *avd, dma_addr_t addr,
+					   u8 fifo_idx, u32 vp_slot)
+{
+}
+
+static void avd_qfw_kunit_cancel_work(void *data)
+{
+	cancel_delayed_work_sync(data);
+}
+
+static struct avd_dev *avd_qfw_kunit_alloc(struct kunit *test)
+{
+	static const struct avd_variant variant = {
+		.revision = 4,
+		.fifo_slots = 7,
+		.vp_slots = { 4, 4, 1, 0 },
+		.configure_stream = avd_qfw_kunit_configure_stream,
+	};
+	struct avd_dev *avd;
+	struct avd_qfw *q;
+	void *sram, *mbox;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	avd->dev = kunit_device_register(test, "apple-avd-qfw-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	spin_lock_init(&avd->queue_lock);
+	INIT_DELAYED_WORK(&avd->queue_work, avd_qfw_kunit_dummy_work);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, avd_qfw_kunit_cancel_work,
+						  &avd->queue_work),
+			0);
+	avd->variant = &variant;
+	avd->capabilities = AVD_CAPABILITY_H264;
+
+	q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
+	sram = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
+	mbox = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, q);
+	KUNIT_ASSERT_NOT_NULL(test, sram);
+	KUNIT_ASSERT_NOT_NULL(test, mbox);
+
+	q->sram = (__force void __iomem *)sram;
+	q->sram_size = 0x10000;
+	q->aperture = 0x01090000;
+	q->ring_off = 0;
+	q->ring_words = 0x1800;
+	q->fifo_slots = 7;
+	q->usable = true;
+	writel(AVDQ_MBOX_STATUS_EMPTY,
+	       (__force void __iomem *)mbox + AVD_REG_MBOX0_STATUS);
+
+	avd->qfw = q;
+	avd->mbox = (__force void __iomem *)mbox;
+	for (unsigned int i = 0; i < AVD_MAX_FRAMES; i++)
+		avd->frames[i].idx = i;
+	return avd;
+}
+
+static void avd_qfw_kunit_fatal_irq_stops_completions(struct kunit *test)
+{
+	struct avd_dev *avd = avd_qfw_kunit_alloc(test);
+	struct avd_qfw *q = avd->qfw;
+	struct avd_qfw_kunit_mbox mb = {};
+	void __iomem *d0 = avd_qfw_desc(q, 0);
+	void __iomem *d1 = avd_qfw_desc(q, 1);
+	unsigned long future = jiffies + msecs_to_jiffies(5000);
+
+	avd->frames[0].state = AVD_FRAME_SUBMITTED;
+	avd->frames[0].tag = 0x10;
+	avd->frames[0].deadline = future;
+	avd->frames[1].state = AVD_FRAME_SUBMITTED;
+	avd->frames[1].tag = 0x21;
+	avd->frames[1].deadline = future;
+
+	/* Slot 1 has a valid completion queued behind a fatal mailbox token. */
+	writel(AVDQ_STATE_COMPLETE, d1 + D_STATE);
+	writel(0, d1 + D_STATUS);
+	writel(0x21, d1 + D_CTAG);
+
+	mb.words[0] = 0xdead0000;
+	mb.words[1] = AVDQ_NOTIFY | 0x21;
+	mb.count = 2;
+	avd_qfw_kunit_cur_mbox = &mb;
+	kunit_activate_static_stub(test, avd_qfw_pop, avd_qfw_kunit_pop);
+
+	KUNIT_EXPECT_EQ(test, avd_qfw_irq(avd), IRQ_HANDLED);
+	KUNIT_EXPECT_TRUE(test, q->failed);
+	KUNIT_EXPECT_EQ(test, mb.read, 2U);
+	KUNIT_EXPECT_EQ(test, avd->frames[0].state, AVD_FRAME_SUBMITTED);
+	KUNIT_EXPECT_EQ(test, avd->frames[1].state, AVD_FRAME_SUBMITTED);
+	KUNIT_EXPECT_TRUE(test, time_after_eq(jiffies, avd->frames[0].deadline));
+	KUNIT_EXPECT_TRUE(test, time_after_eq(jiffies, avd->frames[1].deadline));
+	KUNIT_EXPECT_EQ(test, readl(d1 + D_STATE), AVDQ_STATE_COMPLETE);
+
+	/* A follow-up IRQ before firmware reset must also refuse completions. */
+	mb.words[0] = AVDQ_NOTIFY | 0x21;
+	mb.read = 0;
+	mb.count = 1;
+	KUNIT_EXPECT_EQ(test, avd_qfw_irq(avd), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, mb.read, 1U);
+	KUNIT_EXPECT_EQ(test, avd->frames[1].state, AVD_FRAME_SUBMITTED);
+
+	/* Rebooting clears q->failed; status > 1 also stops trailing completions. */
+	avd_qfw_prepare_boot(avd);
+	KUNIT_EXPECT_FALSE(test, q->failed);
+	avd->frames[0].deadline = future;
+	avd->frames[1].deadline = future;
+	writel(AVDQ_STATE_COMPLETE, d0 + D_STATE);
+	writel(2, d0 + D_STATUS);
+	writel(0x10, d0 + D_CTAG);
+
+	mb.words[0] = AVDQ_NOTIFY | 0x10;
+	mb.words[1] = AVDQ_NOTIFY | 0x21;
+	mb.read = 0;
+	mb.count = 2;
+	KUNIT_EXPECT_EQ(test, avd_qfw_irq(avd), IRQ_HANDLED);
+	KUNIT_EXPECT_TRUE(test, q->failed);
+	KUNIT_EXPECT_EQ(test, avd->frames[0].state, AVD_FRAME_SUBMITTED);
+	KUNIT_EXPECT_EQ(test, avd->frames[1].state, AVD_FRAME_SUBMITTED);
+	KUNIT_EXPECT_EQ(test, readl(d0 + D_STATE), AVDQ_STATE_COMPLETE);
+	KUNIT_EXPECT_EQ(test, readl(d1 + D_STATE), AVDQ_STATE_COMPLETE);
+
+	/* Stale completion with mismatched tag must not clear D_STATE. */
+	avd_qfw_prepare_boot(avd);
+	writel(AVDQ_STATE_COMPLETE, d0 + D_STATE);
+	writel(0, d0 + D_STATUS);
+	writel(0x30, d0 + D_CTAG);
+	mb.words[0] = AVDQ_NOTIFY | 0x30;
+	mb.read = 0;
+	mb.count = 1;
+	KUNIT_EXPECT_EQ(test, avd_qfw_irq(avd), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, readl(d0 + D_STATE), AVDQ_STATE_COMPLETE);
+	KUNIT_EXPECT_EQ(test, avd->frames[0].state, AVD_FRAME_SUBMITTED);
+
+	/* Matching valid completion clears D_STATE and completes the slot. */
+	writel(0x10, d0 + D_CTAG);
+	mb.words[0] = AVDQ_NOTIFY | 0x10;
+	mb.read = 0;
+	mb.count = 1;
+	KUNIT_EXPECT_EQ(test, avd_qfw_irq(avd), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, readl(d0 + D_STATE), 0U);
+	KUNIT_EXPECT_EQ(test, avd->frames[0].state, AVD_FRAME_DONE);
+	KUNIT_EXPECT_EQ(test, avd->frames[0].status, 0);
+	avd_qfw_kunit_cur_mbox = NULL;
+}
+
+static void avd_qfw_kunit_stream_error_latches_and_bounds(struct kunit *test)
+{
+	static const struct avd_coded_fmt_ops fmt_ops = {};
+	static const struct avd_coded_fmt_desc fmt_desc = { .ops = &fmt_ops };
+	struct avd_dev *avd = avd_qfw_kunit_alloc(test);
+	struct avd_qfw *q = avd->qfw;
+	struct avd_ctx *ctx;
+	u32 prog_words[4] = { 0x11, 0x22, 0x33, 0x44 };
+	struct avd_buf prog = {
+		.cpu = prog_words,
+		.size = sizeof(prog_words),
+	};
+	unsigned long future = jiffies + msecs_to_jiffies(5000);
+	struct avd_frame *f0 = &avd->frames[0];
+	struct avd_frame *f1 = &avd->frames[1];
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->dev = avd;
+	ctx->coded_fmt_desc = &fmt_desc;
+
+	/* Bank limit clamps legacy/VP9 two-bank path by fifo_slots. */
+	q->fifo_slots = 1;
+	KUNIT_EXPECT_EQ(test, avd_qfw_bank_limit(q, AVD_CODEC_H264), 1U);
+	KUNIT_EXPECT_EQ(test, avd_qfw_bank_limit(q, AVD_CODEC_VP9), 1U);
+	q->fifo_slots = 7;
+	KUNIT_EXPECT_EQ(test, avd_qfw_bank_limit(q, AVD_CODEC_H264), 2U);
+
+	/* Reject prog_words exceeding U32_MAX before truncating to u32. */
+	if (sizeof(size_t) > sizeof(u32)) {
+		struct avd_buf huge_prog = {
+			.cpu = prog_words,
+			.size = ((size_t)U32_MAX + 2) * sizeof(u32),
+		};
+		struct avd_frame *bad;
+
+		bad = kunit_kzalloc(test, sizeof(*bad), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, bad);
+		bad->idx = 0;
+		bad->ctx = ctx;
+		bad->prog = &huge_prog;
+		bad->prog_words = (size_t)U32_MAX + 1;
+		bad->fifo_iova = 0x100000;
+		bad->cmd[0] = AVD_CODEC_H264;
+
+		KUNIT_EXPECT_EQ(test, avd_qfw_submit(avd, bad), -EINVAL);
+	}
+
+	/* Force avd_qfw_stream() to fail immediately with -EIO (used > ring_words). */
+	writel(0x10000, q->sram + AVDQ_INFO_RP);
+	f0->ctx = ctx;
+	f0->prog = &prog;
+	f0->prog_words = ARRAY_SIZE(prog_words);
+	f0->fifo_iova = 0x100000;
+	f0->cmd[0] = AVD_CODEC_H264;
+	f0->tag = 0x10;
+	f0->state = AVD_FRAME_SUBMITTED;
+	f0->deadline = future;
+
+	f1->ctx = ctx;
+	f1->prog = &prog;
+	f1->prog_words = ARRAY_SIZE(prog_words);
+	f1->fifo_iova = 0x200000;
+	f1->cmd[0] = AVD_CODEC_H264;
+	f1->tag = 0x21;
+	f1->state = AVD_FRAME_RESERVED;
+	f1->deadline = future;
+
+	/* First frame was doorbelled -> returns 0, latches failed, expires deadline. */
+	KUNIT_EXPECT_EQ(test, avd_qfw_submit(avd, f0), 0);
+	KUNIT_EXPECT_TRUE(test, q->failed);
+	KUNIT_EXPECT_TRUE(test, time_after_eq(jiffies, f0->deadline));
+
+	/* Second frame must immediately fail with -EBUSY without ringing doorbell. */
+	writel(0, avd->mbox + AVD_REG_MBOX0_SEND);
+	KUNIT_EXPECT_EQ(test, avd_qfw_submit(avd, f1), -EBUSY);
+	KUNIT_EXPECT_EQ(test, readl(avd->mbox + AVD_REG_MBOX0_SEND), 0U);
+	KUNIT_EXPECT_TRUE(test, time_after_eq(jiffies, f1->deadline));
+}
+
+static void avd_qfw_kunit_probe_sram_offset_overflow(struct kunit *test)
+{
+	struct avd_dev *avd = avd_qfw_kunit_alloc(test);
+	resource_size_t max_off = U32_MAX - AVDQ_CM3_APERTURE(0x80000);
+	struct resource res[2] = {
+		{
+			.name = "code",
+			.flags = IORESOURCE_MEM,
+			.start = 0x100000,
+			.end = 0x1fffff,
+		},
+		{
+			.name = "sram",
+			.flags = IORESOURCE_MEM,
+			.start = 0x100000 + max_off + 1,
+			.end = 0x100000 + max_off + 0x10000,
+		},
+	};
+	struct platform_device *pdev;
+
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	pdev->num_resources = ARRAY_SIZE(res);
+	pdev->resource = res;
+
+	avd->qfw = NULL;
+	avd->pdev = pdev;
+	KUNIT_EXPECT_EQ(test, avd_qfw_probe(avd), 0);
+	KUNIT_EXPECT_NULL(test, avd->qfw);
+}
+
+static struct kunit_case avd_qfw_kunit_cases[] = {
+	KUNIT_CASE(avd_qfw_kunit_fatal_irq_stops_completions),
+	KUNIT_CASE(avd_qfw_kunit_stream_error_latches_and_bounds),
+	KUNIT_CASE(avd_qfw_kunit_probe_sram_offset_overflow),
+	{}
+};
+
+static struct kunit_suite avd_qfw_kunit_suite = {
+	.name = "apple-avd-qfw",
+	.test_cases = avd_qfw_kunit_cases,
+};
+
+kunit_test_suite(avd_qfw_kunit_suite);
+#endif
 #endif
