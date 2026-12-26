@@ -721,19 +721,21 @@ static int iboot_dptx_set_hpd(struct t8152_display *disp, bool hpd)
  * (through the fbdev client), and with it udev and the root file system. So
  * hpd_work looks again, and its hotplug event announces the sink.
  *
- * With the CRTC on, wait: a monitor that wakes up drops HPD for a moment, and
- * userspace should not see its output go away for that. Also wait where
+ * With a working CRTC, wait: a monitor that wakes up drops HPD for a moment,
+ * and userspace should not see its output go away for that. After a failed
+ * HDR switch, report the loss until the sink has fresh modes. Also wait where
  * hpd_work does not look at this connector.
  */
 static int iboot_poll_sink(struct dcp_iboot *ib, bool again)
 {
 	unsigned long poll = msecs_to_jiffies(DCP_IBOOT_HPD_POLL_MS);
+	bool recovering = ib->hdr_failed && ib->disp.usbc && !ib->disp.on_hdmi;
 	int ret = -EAGAIN;
 
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 	KUNIT_STATIC_STUB_REDIRECT(iboot_poll_sink, ib, again);
 #endif
-	if (ib->enabled || !READ_ONCE(ib->ready) ||
+	if ((ib->enabled && !recovering) || !READ_ONCE(ib->ready) ||
 	    !(ib->connector.polled & DRM_CONNECTOR_POLL_HPD))
 		return dcp_iboot_wait_hpd(ib);
 	/* Userspace may ask in between. */
@@ -824,6 +826,23 @@ static void iboot_hdmi_mark_reprobe(struct dcp_iboot *ib)
 			iboot_schedule_hdmi_reprobe(ib,
 						    IBOOT_HDMI_REPROBE_DELAY);
 	}
+}
+
+/*
+ * A USB-C sink that stopped answering AUX may need a cold start. Share
+ * one retry per minute between detection and SET_MODE. Called with ib->lock.
+ */
+static bool iboot_queue_relink(struct dcp_iboot *ib)
+{
+	lockdep_assert_held(&ib->lock);
+	if (!ib->disp.usbc || ib->disp.on_hdmi || !ib->disp.hpd ||
+	    time_before_eq(jiffies, ib->relink_time + 60 * HZ))
+		return false;
+
+	ib->relink_time = jiffies;
+	ib->relink_pending = true;
+	schedule_work(&ib->relink_work);
+	return true;
 }
 
 static enum drm_connector_status
@@ -924,6 +943,7 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		}
 	}
 	if (hpd != disp->hpd || hdmi_recover) {
+		ib->relink_pending = false;
 		ib->restore_hbr3 = false;
 		t8152_hbr3_reset(disp, !hpd);
 		iboot_clear_dp_caps(disp);
@@ -1075,14 +1095,10 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			dev_err(dcp->dev, "no modes from the new sink\n");
 			ib->nr_tmodes = 0;
 			ib->nr_cmodes = 0;
-			if (disp->hdmi) {
+			if (disp->hdmi)
 				iboot_hdmi_mark_reprobe(ib);
-			} else if (disp->usbc && !disp->on_hdmi &&
-				   time_after(jiffies, ib->relink_time + 60 * HZ)) {
-				/* A sleeping EIZO may need its link started anew. */
-				ib->relink_time = jiffies;
-				schedule_work(&ib->relink_work);
-			}
+			else
+				iboot_queue_relink(ib);
 		} else if (hpd && disp->hdmi) {
 			if (iboot_has_usable_modes(ib)) {
 				ib->hdmi_link_needs_recovery = false;
@@ -1573,6 +1589,8 @@ static void iboot_blank_transition(struct dcp_iboot *ib)
 /* Ask userspace for a fresh modeset once, outside the atomic commit. */
 static void iboot_mode_error(struct dcp_iboot *ib)
 {
+	/* Fast reconnect must not replay a failed HDR commit as SDR. */
+	ib->cur_mode.valid = 0;
 	ib->mode_set = false;
 	ib->restore_hbr3 = false;
 	iboot_cancel_swap_locked(ib);
@@ -1580,6 +1598,21 @@ static void iboot_mode_error(struct dcp_iboot *ib)
 		ib->hdr_failed = true;
 		WRITE_ONCE(ib->hdr_notify, true);
 		dcp_iboot_hpd_event(ib);
+	}
+}
+
+static void iboot_set_mode_failed(struct dcp_iboot *ib, const struct iboot_timing_mode *t,
+				  bool hdr, int ret)
+{
+	t8152_block_hbr3(&ib->disp, "mode failed");
+	dev_err(ib->dcp->dev, "set_mode failed: %d\n", ret);
+	if (ib->hdr_active || hdr) {
+		iboot_mode_error(ib);
+		/* Only a SET_MODE that exhausted its retries needs a cold link. */
+		if (ret == -EIO)
+			iboot_queue_relink(ib);
+	} else if (iboot_queue_relink(ib)) {
+		ib->cur_mode = *t;
 	}
 }
 
@@ -1617,28 +1650,10 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 		msleep(200);
 	}
 	if (ret) {
-		t8152_block_hbr3(&ib->disp, "mode failed");
-		dev_err(ib->dcp->dev, "set_mode failed: %d\n", ret);
-		if (ib->hdr_active || hdr) {
-			iboot_mode_error(ib);
-			return ret;
-		}
-		/*
-		 * USB-C: a sink that no longer answers AUX (seen after the
-		 * monitor's deep sleep) is connected anew: its link is
-		 * released, and the plug that follows starts the PHY cold
-		 * and sets the mode again. At most once a minute, so a dead
-		 * sink does not loop.
-		 */
-		if (ib->disp.usbc && !ib->disp.on_hdmi &&
-		    time_after(jiffies, ib->relink_time + 60 * HZ)) {
-			ib->cur_mode = *t;
-			ib->mode_failed = true;
-			ib->relink_time = jiffies;
-			schedule_work(&ib->relink_work);
-		}
+		iboot_set_mode_failed(ib, t, hdr, ret);
 		return ret;
 	}
+	ib->relink_pending = false;
 	ib->cur_mode = *t;
 	WRITE_ONCE(ib->hdr_active, hdr);
 	if (hdr) {
@@ -1650,7 +1665,6 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 		}
 	}
 	ib->mode_set = true;
-	ib->mode_failed = false;
 	/* The buffers hold the old geometry: the next frame is copied whole. */
 	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++)
 		ib->stale[i] = DRM_RECT_INIT(0, 0, INT_MAX / 2, INT_MAX / 2);
@@ -1870,6 +1884,7 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 	dcp_hdcp_quiesce(ib->dcp);
 	mutex_lock(&ib->lock);
 	ib->enabled = false;
+	ib->relink_pending = false;
 	iboot_cancel_swap_locked(ib);
 	if (ib->powered) {
 		ib->restore_hbr3 = ib->mode_set && ib->hdr_active && !ib->hdr_failed &&
@@ -2073,8 +2088,14 @@ static void iboot_relink_work(struct work_struct *work)
 	struct t8152_display *disp = &ib->disp;
 	int ret;
 
-	dev_info(ib->dcp->dev, "USB-C sink does not answer, connecting it again\n");
 	mutex_lock(&ib->lock);
+	/* A modeset, power-off or hotplug may have overtaken the work. */
+	if (!ib->relink_pending) {
+		mutex_unlock(&ib->lock);
+		return;
+	}
+	ib->relink_pending = false;
+	dev_info(ib->dcp->dev, "USB-C sink does not answer, connecting it again\n");
 	iboot_cancel_swap_locked(ib);
 	ret = iboot_relink_release_hw(ib);
 	if (ret) {
@@ -2626,7 +2647,10 @@ static void iboot_test_hdr_transition(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ib->hdr_failed);
 	KUNIT_EXPECT_TRUE(test, ib->hdr_notify);
 	ib->hdr_notify = false;
+	/* A retry during sink_wait can save the timing again. */
+	ib->cur_mode.valid = cpu_to_le32(1);
 	iboot_mode_error(ib);
+	KUNIT_EXPECT_FALSE(test, ib->cur_mode.valid);
 	KUNIT_EXPECT_FALSE(test, ib->hdr_notify);
 	KUNIT_EXPECT_EQ(test, ib->pending, -1);
 }
@@ -2839,6 +2863,93 @@ static int iboot_test_slow_relink_release(struct dcp_iboot *ib)
 	return 0;
 }
 
+static void iboot_test_relink_init(struct iboot_test_ctx *tctx)
+{
+	struct dcp_iboot *ib = tctx->ib;
+
+	init_completion(&tctx->relink_entered);
+	ib->pending = -1;
+	INIT_WORK(&ib->swap_work, iboot_swap_work);
+	INIT_WORK(&ib->relink_work, iboot_relink_work);
+	INIT_DELAYED_WORK(&ib->hpd_work, iboot_hpd_work);
+	hrtimer_setup(&ib->swap_timer, iboot_swap_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS);
+	ib->kms_work_ready = true;
+
+	WRITE_ONCE(iboot_test_target, ib);
+	WRITE_ONCE(iboot_test_active, tctx);
+	/* Publish target and active context before arming the KUnit hook. */
+	smp_store_release(&iboot_test_relink_release_hw,
+			  iboot_test_slow_relink_release);
+}
+
+/* A failed SDR to HDR switch must reconnect without replaying it as SDR. */
+static void iboot_test_hdr_relink(struct kunit *test)
+{
+	struct iboot_test_ctx *ctx = iboot_test_alloc_ctx(test, "iboot-hdr-relink");
+	struct iboot_timing_mode mode = { .valid = cpu_to_le32(1), .width = cpu_to_le32(3840) };
+	struct dcp_iboot *ib = ctx->ib;
+	struct t8152_display *d = &ib->disp;
+
+	iboot_test_relink_init(ctx);
+	d->usbc = true;
+	d->hpd = 1;
+	d->hbr3 = T8152_HBR3_SET;
+	ib->enabled = true;
+	ib->powered = true;
+	ib->mode_set = true;
+	ib->cur_mode.valid = cpu_to_le32(1);
+	ib->relink_time = jiffies - 61 * HZ;
+	mutex_lock(&ib->lock);
+	iboot_set_mode_failed(ib, &mode, true, -EIO);
+	mutex_unlock(&ib->lock);
+	flush_work(&ib->relink_work);
+	KUNIT_EXPECT_TRUE(test, completion_done(&ctx->relink_entered));
+	KUNIT_EXPECT_FALSE(test, d->hpd);
+	KUNIT_EXPECT_TRUE(test, ib->hdr_notify);
+	KUNIT_EXPECT_FALSE(test, ib->mode_set);
+	KUNIT_EXPECT_FALSE(test, ib->cur_mode.valid);
+	t8152_hbr3_reset(d, false);
+	KUNIT_EXPECT_EQ(test, d->hbr3, T8152_HBR3_FAILED);
+
+	/* A second refusal within the same minute cannot loop. */
+	d->hpd = 1;
+	reinit_completion(&ctx->relink_entered);
+	mutex_lock(&ib->lock);
+	iboot_set_mode_failed(ib, &mode, true, -EIO);
+	mutex_unlock(&ib->lock);
+	flush_work(&ib->relink_work);
+	KUNIT_EXPECT_FALSE(test, completion_done(&ctx->relink_entered));
+}
+
+static void iboot_test_relink_limits(struct kunit *test)
+{
+	struct iboot_test_ctx *ctx = iboot_test_alloc_ctx(test, "iboot-relink-limits");
+	struct iboot_timing_mode mode = { .valid = cpu_to_le32(1), .width = cpu_to_le32(2560) };
+	struct dcp_iboot *ib = ctx->ib;
+
+	iboot_test_relink_init(ctx);
+	ib->relink_time = jiffies - 61 * HZ;
+	ib->disp.usbc = true;
+	mutex_lock(&ib->lock);
+	KUNIT_EXPECT_FALSE(test, iboot_queue_relink(ib));
+	ib->disp.hpd = 1;
+	ib->disp.on_hdmi = true;
+	KUNIT_EXPECT_FALSE(test, iboot_queue_relink(ib));
+	ib->disp.on_hdmi = false;
+	iboot_set_mode_failed(ib, &mode, true, -EINVAL);
+	KUNIT_EXPECT_FALSE(test, ib->relink_pending);
+
+	/* SDR still saves the timing. A newer mode can cancel the worker. */
+	iboot_set_mode_failed(ib, &mode, false, -EIO);
+	KUNIT_EXPECT_TRUE(test, ib->relink_pending);
+	KUNIT_EXPECT_EQ(test, ib->cur_mode.width, mode.width);
+	ib->relink_pending = false;
+	mutex_unlock(&ib->lock);
+	flush_work(&ib->relink_work);
+	KUNIT_EXPECT_FALSE(test, completion_done(&ctx->relink_entered));
+}
+
 static void iboot_test_boot_mode(struct kunit *test)
 {
 	/* What a J873g's converter lists for a 4K TV, rates in 16.16 */
@@ -2879,22 +2990,9 @@ static void iboot_test_kms_stop_drains_relink_and_hpd(struct kunit *test)
 
 	bool ready, hpd_pending;
 
-	init_completion(&tctx->relink_entered);
-	ib->pending = -1;
-	INIT_WORK(&ib->swap_work, iboot_swap_work);
-	INIT_WORK(&ib->relink_work, iboot_relink_work);
-	INIT_DELAYED_WORK(&ib->hpd_work, iboot_hpd_work);
-	hrtimer_setup(&ib->swap_timer, iboot_swap_timer, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_ABS);
-	ib->kms_work_ready = true;
+	iboot_test_relink_init(tctx);
 	WRITE_ONCE(ib->ready, true);
-
-	WRITE_ONCE(iboot_test_target, ib);
-	WRITE_ONCE(iboot_test_active, tctx);
-	/* Publish target and active context before arming the KUnit hook. */
-	smp_store_release(&iboot_test_relink_release_hw,
-			  iboot_test_slow_relink_release);
-
+	ib->relink_pending = true;
 	schedule_work(&ib->relink_work);
 	KUNIT_ASSERT_NE(test,
 			wait_for_completion_timeout(&tctx->relink_entered,
@@ -4724,6 +4822,8 @@ static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_hdr_pixels),
 	KUNIT_CASE(iboot_test_hdr_crop),
 	KUNIT_CASE(iboot_test_hdr_transition),
+	KUNIT_CASE(iboot_test_hdr_relink),
+	KUNIT_CASE(iboot_test_relink_limits),
 	KUNIT_CASE(iboot_test_dp_mode_filter),
 	KUNIT_CASE(iboot_test_hbr3_budget),
 	KUNIT_CASE(iboot_test_dp_budget),

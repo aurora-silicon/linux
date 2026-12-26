@@ -129,9 +129,8 @@ struct dcp_iboot {
 	unsigned long sink_deadline;
 	/* detect() closed the audio service of a sink that is gone */
 	bool audio_closed;
-	/* SET_MODE of cur_mode failed; the next plug sets it again */
-	bool mode_failed;
 	/* USB-C: connect the sink anew when it stopped answering */
+	bool relink_pending;
 	struct work_struct relink_work;
 	unsigned long relink_time;
 	/* USB-C: rate-limit reconnects on active-stream HPD bounces */
