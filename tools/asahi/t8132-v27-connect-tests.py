@@ -87,6 +87,7 @@ FUNCTIONS = [
     ('fabric', 'dcp_t8132_ext_m4_node'), ('fabric', 'dcp_is_t8132_ext'),
     ('fabric', 'dcp_t8132_ext_hw'), ('fabric', 'dcp_t8132_late_release'),
     ('fabric', 'dcp_t8132_link_report_late'),
+    ('fabric', 'dcp_fabric_hdmi_hpd_notified'),
     ('dcp', 'dcp_session_locked'), ('dcp', 'dcp_session_valid_locked'),
     ('dcp', 'dcp_connect_session_valid_locked'), ('dcp', 'dcp_connect_session_valid'),
     ('dcp', 'dcp_typec_sessionless'), ('dcp', 'dcp_queue_typec_reconnect_locked'),
@@ -238,6 +239,28 @@ MUTATIONS = {
                                                '\t\tif (!dcp->dptxport[port].release_timed_out ||\n'
                                                '\t\t    dcp->dptxport[port].release_owed)\n',
                                                '\t\tif (!dcp->dptxport[port].release_timed_out)\n'),
+    # A cancelled HPD blink hold is dropped while typec_blink_wq can still run and apply it.
+    'blink-drop-before-disable': ('dcp',
+                                  '\tdisable_delayed_work_sync(&dcp->typec_blink_wq);\n'
+                                  '\t/* A hold cancelled here is over: the next report is applied in full. */\n'
+                                  '\tdcp_typec_blink_drop(dcp);\n',
+                                  '\tdcp_typec_blink_drop(dcp);\n'
+                                  '\tdisable_delayed_work_sync(&dcp->typec_blink_wq);\n'),
+    # The HDMI HPD-high goes to any output with the flag set, a tunnel's too.
+    'hdmi-hpd-high-any-output': ('dcp',
+                                 '\t} else if (!port && READ_ONCE(dcp->hdmi_fw_hpd_low) &&\n'
+                                 '\t\t   dcp_fabric_hdmi_hpd_notified(dcp)) {\n',
+                                 '\t} else if (!port && READ_ONCE(dcp->hdmi_fw_hpd_low)) {\n'),
+    # A connect keeps the drop latch of the display before it: its drop is never told.
+    'connect-keeps-drop-latch': ('dcp',
+                                 '\tif (!port)\n\t\tWRITE_ONCE(dcp->hdmi_hpd_drop_notified, false);\n'
+                                 '\tret = dcp_assert_hpd_before_link_wait(',
+                                 '\tret = dcp_assert_hpd_before_link_wait('),
+    # A release keeps the drop latch.
+    'release-keeps-drop-latch': ('dcp',
+                                 '\t\tif (!port)\n\t\t\tWRITE_ONCE(dcp->hdmi_hpd_drop_notified, false);\n'
+                                 '\t\tdcp->dptxport[port].release_owed = false;\n',
+                                 '\t\tdcp->dptxport[port].release_owed = false;\n'),
 }
 
 
@@ -448,6 +471,9 @@ struct apple_dcp {
 	     ext_idle_paused;
 	unsigned char missing_edid_retries;
 	bool desktop_external, ext272_pipe_off;
+	/* A fixed HDMI output's HPD drop told to the firmware (dcp_hdmi_hpd_notify()) */
+	bool hdmi_hpd_drop_notified, hdmi_fw_hpd_low;
+	void *dp2hdmi_pwren;
 	struct dcp_ext272 *ext272;
 	struct apple_dcp_typec_route *active_typec_route;
 	int fixed_connector_type;
@@ -461,6 +487,8 @@ struct apple_dcp {
 	bool typec_reconnect_recovery, typec_unplug_pending;
 	struct dcp_fabric_session typec_reconnect_session;
 	struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq;
+	/* Ends a Type-C sink's held HPD low (dcp_typec_blink_work()) */
+	struct delayed_work typec_blink_wq;
 	struct afk_ticket t8132_release;
 	struct work_struct t8132_port_work;
 	/* What dcp_disable_typec_work() and dcp_enable_typec_work() also stop and start */
@@ -773,6 +801,13 @@ static void dpavservep_detach(struct apple_dcp *d) { (void)d; abort(); }
 static void dcp_relink_enable(void *r, bool on) { (void)r; (void)on; }
 static void dcp_hdmi_disable(struct apple_dcp *d) { (void)d; }
 static void dcp_hdmi_enable(struct apple_dcp *d) { (void)d; }
+/* A hold that disabling typec_blink_wq cancelled: dropped only once the work cannot run. */
+static unsigned int blink_drops;
+static void dcp_typec_blink_drop(struct apple_dcp *d)
+{
+	assert(d->typec_blink_wq.work.disabled && !d->typec_blink_wq.pending);
+	blink_drops++;
+}
 static void dcp_announce_arm(struct apple_dcp *d) { (void)d; abort(); }
 static bool dcp_announce_owed(void *a) { (void)a; abort(); }
 '''
@@ -1762,6 +1797,46 @@ static void compact_cases(void)
 	puts("ok compact: a live binding's calls go out, waiting for ring space outside the admission");
 }
 
+/*
+ * A Type-C sink's HPD blink hold: its work stops and starts with the other
+ * Type-C work, and a hold its disable cancelled is dropped, not applied.
+ */
+static void blink_cases(void)
+{
+	setup(&j713_27);
+	blink_drops = 0;
+	dcp->typec_blink_wq.pending = true;
+	dcp_disable_typec_work(dcp, false);
+	assert(dcp->typec_blink_wq.work.disabled == 1 && !dcp->typec_blink_wq.pending);
+	assert(blink_drops == 1);
+	dcp_enable_typec_work(dcp);
+	assert(!dcp->typec_blink_wq.work.disabled);
+	puts("ok blink: the hold's work stops and starts with the Type-C work; a cancelled hold is dropped");
+}
+
+/*
+ * The HPD-drop notify is a fixed DP-to-HDMI output's (dcp_fabric_hdmi_hpd_notified()):
+ * a tunnel's connect raises HPD once, as before, even with the HDMI flag left set,
+ * and port 0's connect and release clear the drop latch, so a new drop is told again.
+ */
+static void hdmi_hpd_cases(void)
+{
+	setup(&j713_27);
+	dcp->hdmi_hpd = dcp->dp2hdmi_pwren = dcp;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	assert(!dcp_fabric_hdmi_hpd_notified(dcp));
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hdmi_fw_hpd_low = dcp->hdmi_hpd_drop_notified = true;
+	dcp_typec_attach_deferred(dcp);
+	run_work();
+	assert(nrpcs == 4 && rpc_seen("hpd1") && hpd_high && dcp->dptxport[0].connected && !warns);
+	assert(!dcp->hdmi_hpd_drop_notified);
+	dcp->hdmi_hpd_drop_notified = true;
+	assert(dcp_dptx_disconnect(dcp, 0) == 0 && !dcp->dptxport[0].connected);
+	assert(!dcp->hdmi_hpd_drop_notified);
+	puts("ok hdmi hpd: a tunnel connects as before; its connect and release clear the drop latch");
+}
+
 int main(void)
 {
 	connect_cases();
@@ -1772,6 +1847,8 @@ int main(void)
 	resume_cases();
 	lifetime_cases();
 	compact_cases();
+	blink_cases();
+	hdmi_hpd_cases();
 	puts("PASS firmware-27.2 T8132 dcpext deferred connect, revocation, DPMS, release and its fence");
 	return 0;
 }

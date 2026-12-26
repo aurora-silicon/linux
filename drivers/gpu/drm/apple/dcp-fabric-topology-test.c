@@ -677,6 +677,221 @@ static void topology_sleep_release_tunnel_test(struct kunit *test)
 	}
 }
 
+struct topology_hdmi_notify_ctx {
+	unsigned int calls;
+	bool last_hpd;
+	int raw_ret;
+};
+
+static struct topology_hdmi_notify_ctx *topology_hdmi_notify_cur;
+
+static void topology_hdmi_notify_restore(void *data)
+{
+	topology_hdmi_notify_cur = NULL;
+}
+
+static void topology_hdmi_notify_stub(struct apple_dcp *dcp, bool hpd)
+{
+	if (!topology_hdmi_notify_cur)
+		return;
+	topology_hdmi_notify_cur->calls++;
+	topology_hdmi_notify_cur->last_hpd = hpd;
+}
+
+static int topology_hdmi_set_hpd_raw_stub(struct apple_epic_service *service,
+					  bool hpd)
+{
+	if (!topology_hdmi_notify_cur)
+		return -ENODEV;
+	topology_hdmi_notify_cur->calls++;
+	topology_hdmi_notify_cur->last_hpd = hpd;
+	return topology_hdmi_notify_cur->raw_ret;
+}
+
+static void topology_hdmi_hpd_notified_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct apple_dcp_typec_route route = {};
+	struct gpio_desc *fake_gpio = (struct gpio_desc *)1;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	dcp->hdmi_hpd = fake_gpio;
+	dcp->dp2hdmi_pwren = fake_gpio;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_EXPECT_TRUE(test, dcp_fabric_hdmi_hpd_notified(dcp));
+
+	/* 13.5 firmware with an adopted session still qualifies. */
+	dcp->rtkit_adopted = true;
+	KUNIT_EXPECT_TRUE(test, dcp_fabric_hdmi_hpd_notified(dcp));
+	dcp->rtkit_adopted = false;
+
+	/* Missing converter power or HPD GPIO opts out. */
+	dcp->hdmi_hpd = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_hpd_notified(dcp));
+	dcp->hdmi_hpd = fake_gpio;
+
+	dcp->dp2hdmi_pwren = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_hpd_notified(dcp));
+	dcp->dp2hdmi_pwren = fake_gpio;
+
+	/* Native external, desktop 26.x, and non-13.5 firmware opt out. */
+	dcp->external_native = true;
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_hpd_notified(dcp));
+	dcp->external_native = false;
+
+	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_hpd_notified(dcp));
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_hpd_notified(dcp));
+	dcp->rtkit_adopted = true;
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_hpd_notified(dcp));
+	dcp->rtkit_adopted = false;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+
+	/* A Type-C pipeline or borrowed hybrid opts out. */
+	dcp->active_typec_route = &route;
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_hpd_notified(dcp));
+	dcp->active_typec_route = NULL;
+
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_hpd_notified(dcp));
+}
+
+static void topology_hdmi_hpd_observed_notify_test(struct kunit *test)
+{
+	struct topology_hdmi_notify_ctx *ctx;
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	pdev = kunit_platform_device_alloc(test, "dcp-hdmi-notify", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	dcp->dev = &pdev->dev;
+
+	topology_hdmi_notify_cur = ctx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, topology_hdmi_notify_restore, ctx), 0);
+	kunit_activate_static_stub(test, dcp_hdmi_hpd_notify, topology_hdmi_notify_stub);
+
+	/* HPD low with no active DPTX connection does not notify. */
+	dcp->hdmi_link_settled = true;
+	dcp_hdmi_observed(dcp, false, false);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_link_settled);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_hpd_drop_notified);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+
+	/* HPD low while connected notifies firmware once and latches hdmi_hpd_drop_notified. */
+	dcp->dptxport[0].connected = true;
+	dcp->hdmi_link_settled = true;
+	dcp_hdmi_observed(dcp, false, false);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_link_settled);
+	KUNIT_EXPECT_TRUE(test, dcp->hdmi_hpd_drop_notified);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->last_hpd);
+
+	/* A repeated low before reconnect does not notify a second time. */
+	dcp_hdmi_observed(dcp, false, true);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+
+	/* HPD rise alone does not notify from dcp_hdmi_observed(). */
+	dcp_hdmi_observed(dcp, true, false);
+	dcp_hdmi_observed(dcp, true, true);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+}
+
+static void topology_hdmi_fw_hpd_low_test(struct kunit *test)
+{
+	struct topology_hdmi_notify_ctx *ctx;
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+	struct apple_epic_service *svc;
+	struct gpio_desc *fake_gpio = (struct gpio_desc *)1;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	svc = kunit_kzalloc(test, sizeof(*svc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, svc);
+
+	pdev = kunit_platform_device_alloc(test, "dcp-hdmi-fw-low", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	dcp->dev = &pdev->dev;
+	mutex_init(&dcp->hpd_mutex);
+
+	topology_hdmi_notify_cur = ctx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, topology_hdmi_notify_restore, ctx), 0);
+	kunit_activate_static_stub(test, dcp_hdmi_set_hpd_raw,
+				   topology_hdmi_set_hpd_raw_stub);
+
+	dcp->hdmi_hpd = fake_gpio;
+	dcp->dp2hdmi_pwren = fake_gpio;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->dptxport[0].service = svc;
+	dcp->dptxport[0].enabled = true;
+
+	/* Fresh connect (boot/plug/resume/reclaim): flag is false, connect must not raise HPD. */
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_fw_hpd_low);
+
+	/* Hard error on notify(false) does not set hdmi_fw_hpd_low. */
+	ctx->raw_ret = -EIO;
+	dcp_hdmi_hpd_notify(dcp, false);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->last_hpd);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_fw_hpd_low);
+
+	/* Successful notify(false) latches hdmi_fw_hpd_low. */
+	ctx->raw_ret = 0;
+	dcp_hdmi_hpd_notify(dcp, false);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 2U);
+	KUNIT_EXPECT_FALSE(test, ctx->last_hpd);
+	KUNIT_EXPECT_TRUE(test, dcp->hdmi_fw_hpd_low);
+
+	/* Timed-out notify(true) keeps hdmi_fw_hpd_low set so connect can still raise it. */
+	ctx->raw_ret = -ETIMEDOUT;
+	dcp_hdmi_hpd_notify(dcp, true);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 3U);
+	KUNIT_EXPECT_TRUE(test, ctx->last_hpd);
+	KUNIT_EXPECT_TRUE(test, dcp->hdmi_fw_hpd_low);
+
+	/* Successful notify(true) clears hdmi_fw_hpd_low (no second raise on reconnect). */
+	ctx->raw_ret = 0;
+	dcp_hdmi_hpd_notify(dcp, true);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 4U);
+	KUNIT_EXPECT_TRUE(test, ctx->last_hpd);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_fw_hpd_low);
+
+	/* Quiet timeout on notify(false) latches hdmi_fw_hpd_low; shutdown clears it. */
+	ctx->raw_ret = -ETIMEDOUT;
+	dcp_hdmi_hpd_notify(dcp, false);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 5U);
+	KUNIT_EXPECT_FALSE(test, ctx->last_hpd);
+	KUNIT_EXPECT_TRUE(test, dcp->hdmi_fw_hpd_low);
+
+	dcp_fabric_shutdown_dptx(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_fw_hpd_low);
+
+	/* Adopted fw-27 M4/M5 output never calls set_hpd or latches hdmi_fw_hpd_low. */
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->rtkit_adopted = true;
+	ctx->raw_ret = 0;
+	dcp_hdmi_hpd_notify(dcp, false);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 5U);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_fw_hpd_low);
+}
+
 static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
@@ -687,6 +902,9 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_route_disable_cleanup_test),
 	KUNIT_CASE(topology_rgb8_only_test),
 	KUNIT_CASE(topology_sleep_release_tunnel_test),
+	KUNIT_CASE(topology_hdmi_hpd_notified_test),
+	KUNIT_CASE(topology_hdmi_hpd_observed_notify_test),
+	KUNIT_CASE(topology_hdmi_fw_hpd_low_test),
 	{}
 };
 

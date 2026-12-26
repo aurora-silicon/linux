@@ -1599,6 +1599,7 @@ struct apple_dcp {
     struct delayed_work external_retry_wq;
     struct delayed_work typec_relink_wq;
     struct delayed_work typec_dropped_wq;
+    struct delayed_work typec_blink_wq;
     struct delayed_work announce_wq;
     struct delayed_work external_stop_retry_wq;
     struct delayed_work hdmi_settle_wq;
@@ -1671,6 +1672,7 @@ static bool dcp_fabric_unplug_pending(bool pending, bool unplugged, int ret)
 { (void)pending; return unplugged && ret != 0; }
 static void dpavservep_detach(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_relink_enable(int *relink, bool en) { *relink = en ? 1 : 0; }
+static void dcp_typec_blink_drop(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_hdmi_disable(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_fabric_pmp_stop(struct apple_dcp *dcp, const char *why) { (void)dcp; (void)why; }
 

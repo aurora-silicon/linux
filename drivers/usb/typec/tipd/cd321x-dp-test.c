@@ -345,6 +345,38 @@ static void cd321x_dp_retry_after_teardown_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cd321x_dp_event(&u, true), CD321X_DP_EVENT_CONNECTED);
 }
 
+/*
+ * Releasing the display before the port changes (SN201202x): HPD low, no
+ * IRQ_HPD, and EXIT_DP_MODE, so that the display route does not hold it as
+ * an HPD blink. The rest is kept. dp_status keeps the partner's own bits:
+ * its own EXIT_DP_MODE, never the one the port adds.
+ */
+static void cd321x_dp_release_status_test(struct kunit *test)
+{
+	u32 held = DP_STATUS_ENABLED | DP_STATUS_CON_UFP_D;
+
+	KUNIT_EXPECT_EQ(test,
+			cd321x_dp_release_status(held | DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD),
+			held | DP_STATUS_EXIT_DP_MODE);
+	KUNIT_EXPECT_EQ(test, cd321x_dp_release_status(held | DP_STATUS_HPD_STATE),
+			held | DP_STATUS_EXIT_DP_MODE);
+	KUNIT_EXPECT_FALSE(test, cd321x_dp_release_status(DP_STATUS_HPD_STATE) &
+				 (DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD));
+	/* the partner's own exit request stays set on the low */
+	KUNIT_EXPECT_EQ(test,
+			cd321x_dp_release_status(held | DP_STATUS_EXIT_DP_MODE |
+						 DP_STATUS_HPD_STATE),
+			held | DP_STATUS_EXIT_DP_MODE);
+
+	KUNIT_EXPECT_EQ(test,
+			cd321x_dp_released_status(held | DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD),
+			held);
+	KUNIT_EXPECT_EQ(test,
+			cd321x_dp_released_status(held | DP_STATUS_EXIT_DP_MODE |
+						  DP_STATUS_HPD_STATE),
+			held | DP_STATUS_EXIT_DP_MODE);
+}
+
 static struct kunit_case cd321x_dp_cases[] = {
 	KUNIT_CASE(cd321x_dp_first_hpd_connects_test),
 	KUNIT_CASE(cd321x_dp_route_without_hpd_test),
@@ -366,6 +398,7 @@ static struct kunit_case cd321x_dp_cases[] = {
 	KUNIT_CASE(cd321x_dp_irq_hpd_with_link_reset_test),
 	KUNIT_CASE(cd321x_dp_retrain_needs_live_sink_test),
 	KUNIT_CASE(cd321x_dp_retry_after_teardown_test),
+	KUNIT_CASE(cd321x_dp_release_status_test),
 	{}
 };
 

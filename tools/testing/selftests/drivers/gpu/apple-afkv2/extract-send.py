@@ -88,7 +88,7 @@ static void mock_mutex_unlock(int *lock);
 #define mutex_unlock(l) mock_mutex_unlock(l)
 #define dma_rmb() do {} while(0)
 #define dma_wmb() do {} while(0)
-#define dev_warn(...) do {} while(0)
+#define dev_warn(...) do { warnings++; } while(0)
 #define dev_err(...) do {} while(0)
 #define dev_dbg_once(...) do {} while(0)
 #define trace_afk_send_rwptr_pre(...) do {} while(0)
@@ -129,7 +129,9 @@ struct epic_sub_hdr_h17p {
 #define DECLARE_COMPLETION_ONSTACK(n) int n=0
 #define init_completion(p) (*(p)=0)
 #define msecs_to_jiffies(x) (x)
-#define wait_for_completion_timeout(p,t) ((void)(t),deliver_reply(),*(p))
+static unsigned int warnings;
+static unsigned long waited;
+#define wait_for_completion_timeout(p,t) (waited=(t),deliver_reply(),*(p))
 typedef u64 dma_addr_t;
 struct epic_cmd { u32 retcode; u64 rxbuf,txbuf; u32 rxlen,txlen; u8 rxcookie,txcookie; };
 /* AFK_TICKET */
@@ -427,6 +429,26 @@ int main(void)
  complete_before_doorbell_fail=false;wire_fail=0;dcp.fw_compat=DCP_FIRMWARE_M4;
  assert(!afk_send_command_timeout_len(&s,0xc0,request,112,output,32888,&status,1000,&received));
  assert(received==32888 && status==0);
+#ifdef AFK_TIMEOUT_QUIET
+ /*
+  * A caller that copes with no answer (AFK_TIMEOUT_QUIET) times out as any other:
+  * the wait without the flag, the slot kept for the late reply, but no warning.
+  */
+ {
+  struct epic_cmd late={.retcode=0};
+  warnings=0;timeout=1;
+  assert(afk_send_command_timeout_len(&s,0xc0,request,112,output,32888,&status,
+         1000|AFK_TIMEOUT_QUIET,&received)==-ETIMEDOUT);
+  assert(!warnings && waited==1000 && s.cmd_map[0] && s.cmds[0].free_on_ack && s.users==1);
+  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&late,sizeof(late));
+  assert(!s.cmd_map[0] && s.users==1);
+  assert(afk_send_command_timeout_len(&s,0xc0,request,112,output,32888,&status,1000,&received)==-ETIMEDOUT);
+  assert(warnings && waited==1000 && s.cmd_map[0] && s.cmds[0].free_on_ack);
+  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&late,sizeof(late));
+  assert(!s.cmd_map[0] && s.users==1);
+  timeout=0;
+ }
+#endif
  /* Length-aware owned OOB callers copy only the bounded actual reply. */
  owned_reply_size=4;memset(output,0x19,32888);
  assert(!afk_send_command_timeout_len(&s,0xc0,request,112,output,32888,&status,1000,&received));
@@ -852,4 +874,10 @@ prefix = prefix.replace("@@RING_HELPERS@@",
                         header_inline("afk_ring_tx_has_space") +
                         header_inline("afk_ring_ptrs_valid"))
 prefix = prefix.replace("/* AFK_TICKET */", ticket)
+quiet = re.search(r"^#define AFK_TIMEOUT_QUIET\b.*$", header, re.M)
+if quiet:
+    # A caller's quiet flag rides in the timeout (afk.h); the sender takes it off.
+    prefix = "#ifndef BIT\n#define BIT(n) (1UL << (n))\n#endif\n" + quiet.group(0) + "\n" + prefix
+elif "AFK_TIMEOUT_QUIET" in source:
+    raise RuntimeError("AFK_TIMEOUT_QUIET used in afk.c but not defined in afk.h")
 pathlib.Path(sys.argv[2]).write_text(prefix + "".join(bodies) + suffix)

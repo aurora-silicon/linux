@@ -579,6 +579,7 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 			return -EINVAL;
 		}
 
+		/* As it comes, DP_STATUS_EXIT_DP_MODE too: see cd321x-dp.h. */
 		dp_data.status = le32_to_cpu(st->dp_sid_status.status_rx);
 		dp_data.conf = le32_to_cpu(st->dp_sid_status.configure);
 		if (cd321x_dp_hpd(cd321x, st))
@@ -717,6 +718,11 @@ static int cd321x_dp_sid_replay(struct cd321x *cd321x,
  * or the partner leaving DP). Tell it HPD is low first, while the PHY still
  * runs the link, so that the display is released and its link taken down
  * before the PHY stops. The update that follows moves the PHY.
+ *
+ * The low carries DP_STATUS_EXIT_DP_MODE: the DP configuration in use ends,
+ * as when the partner asks to leave DP alt mode, so it is not held as a sink's
+ * HPD blink (cd321x_dp_release_status()). dp_status keeps the partner's own
+ * status bits only.
  */
 static int cd321x_dp_release_first(struct cd321x *cd321x, bool *held)
 {
@@ -728,7 +734,7 @@ static int cd321x_dp_release_first(struct cd321x *cd321x, bool *held)
 	    !cd321x->state_valid || cd321x->state.alt != cd321x->port_altmode_dp ||
 	    !(cd321x->dp_status & DP_STATUS_HPD_STATE))
 		return 0;
-	dp_data.status = cd321x->dp_status & ~(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD);
+	dp_data.status = cd321x_dp_release_status(cd321x->dp_status);
 	dp_data.conf = cd321x->dp_conf;
 	state = cd321x->state;
 	state.data = &dp_data;
@@ -738,7 +744,7 @@ static int cd321x_dp_release_first(struct cd321x *cd321x, bool *held)
 		cd321x_mux_failed(cd321x, "display not released before the port changes", ret,
 				  *held);
 	else
-		cd321x->dp_status = dp_data.status;
+		cd321x->dp_status = cd321x_dp_released_status(cd321x->dp_status);
 	return ret;
 }
 

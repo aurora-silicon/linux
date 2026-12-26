@@ -2,6 +2,7 @@
 #ifndef __APPLE_DCP_RELINK_H__
 #define __APPLE_DCP_RELINK_H__
 
+#include <linux/errno.h>
 #include <linux/jiffies.h>
 #include <linux/types.h>
 
@@ -248,6 +249,67 @@ static inline void dcp_relink_enable(struct dcp_relink_state *s, bool enable)
 		s->dropped = false;
 		s->drop_probes = 0;
 	}
+}
+
+/*
+ * A Type-C sink's HPD blink: with a VG278 on a Chrontel CH7213 USB-C-to-DP
+ * cable the connector goes down about 1.5 s after it came up and up again
+ * about 1.9 s later, expected (not yet measured on the port controller) to
+ * be either the sink or the DP-to-HDMI/DP converter taking HPD low and
+ * asserting it again. Reported as it comes, that is a whole unplug and plug:
+ * the desktop sees the output go and come back. An HPD low within
+ * DCP_TYPEC_BLINK_WINDOW_MS of HPD going high is held for
+ * DCP_TYPEC_BLINK_HOLD_MS instead, once per HPD rise: HPD back within it
+ * is a sink request (IRQ_HPD) to the firmware; still low then, the unplug
+ * goes on as before. The port leaving DP alt mode is never held, nor a low
+ * that ends the DP configuration in use (DP_STATUS_EXIT_DP_MODE): the partner
+ * asking to leave DP alt mode, or the port controller releasing the display
+ * before it ends or changes the configuration. HPD back on another pin
+ * assignment or configuration is an unplug and a new connect, not an IRQ_HPD.
+ */
+#define DCP_TYPEC_BLINK_WINDOW_MS	5000
+#define DCP_TYPEC_BLINK_HOLD_MS		3000
+
+/*
+ * Hold an HPD low @now? @up: when HPD last went high (0: unknown), @spent:
+ * that rise already had its hold, @held: a hold is running, @release: the low
+ * ends the DP configuration in use (DP_STATUS_EXIT_DP_MODE: the partner's exit
+ * request, or the port controller's release), which is never a blink.
+ */
+static inline bool dcp_typec_blink_holds(unsigned long up, bool spent, bool held,
+					 bool release, unsigned long now)
+{
+	return up && !spent && !held && !release &&
+	       time_before(now, up + msecs_to_jiffies(DCP_TYPEC_BLINK_WINDOW_MS));
+}
+
+/*
+ * Same DP link: used both before holding an HPD low (a pin-assignment or
+ * configuration change on a controller that does not set
+ * DP_STATUS_EXIT_DP_MODE is never a blink) and when HPD comes back during a
+ * hold (IRQ_HPD only on the held link; another pin assignment or configuration
+ * is a new link, and the held low an unplug).
+ */
+static inline bool dcp_typec_blink_back(unsigned long held_mode, u32 held_conf,
+					unsigned long mode, u32 conf)
+{
+	return mode == held_mode && conf == held_conf;
+}
+
+/* Bounded retry of a held HPD low's unplug on transient firmware error. */
+#define DCP_TYPEC_BLINK_RETRIES		3
+#define DCP_TYPEC_BLINK_RETRY_MS	500
+
+/*
+ * Retry a held HPD low's unplug after a transient failure (@ret): the pipe may
+ * still be tearing down (-ETIMEDOUT, -EAGAIN, -EBUSY) with no further mux
+ * update coming while HPD stays low. Bounded to DCP_TYPEC_BLINK_RETRIES so a
+ * wedged firmware does not spin.
+ */
+static inline bool dcp_typec_blink_retry(int ret, unsigned int retries)
+{
+	return (ret == -ETIMEDOUT || ret == -EAGAIN || ret == -EBUSY) &&
+	       retries < DCP_TYPEC_BLINK_RETRIES;
 }
 
 #endif /* __APPLE_DCP_RELINK_H__ */
