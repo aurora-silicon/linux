@@ -4043,6 +4043,380 @@ static void v27_notification_callbacks_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(600, 0x2, 0x0));
 }
 
+static bool v27_plane_has_format(const struct drm_plane *plane, u32 fmt)
+{
+	unsigned int i;
+
+	for (i = 0; i < plane->format_count; i++)
+		if (plane->format_types[i] == fmt)
+			return true;
+	return false;
+}
+
+static bool v27_plane_has_modifier(const struct drm_plane *plane, u64 mod)
+{
+	unsigned int i;
+
+	for (i = 0; i < plane->modifier_count; i++)
+		if (plane->modifiers[i] == mod)
+			return true;
+	return false;
+}
+
+/*
+ * Two-surface layouts (<1 1 0 0>) map surface 0 to PRIMARY (zpos 0) and
+ * surface 1 to linear-only CURSOR (zpos 1). Three-surface firmware-27 layouts
+ * (<1 1 1 0>, J616c) advertise true hardware blend order: surface 2 as a
+ * linear-only OVERLAY underlay (zpos 0), surface 0 as PRIMARY (zpos 1,
+ * Interchange), and surface 1 as linear-only CURSOR (zpos 2) below the camera
+ * indicator on surface 3. When no cursor plane is enabled, surface 2 is
+ * dropped so two-surface behavior is preserved. Auxiliary slot 2 is only bound
+ * into swap commits when it carries an active visible framebuffer or retires
+ * one (never due to a detached cursor commit).
+ */
+static void v27_3plane_overlay_and_cursor_test(struct kunit *test)
+{
+	DECLARE_BITMAP(surfaces, DCP_MAX_PLANES);
+	struct drm_device *drm;
+	struct device *dev;
+	struct apple_dcp *dcp;
+	struct drm_plane *overlay, *cursor_plane;
+	struct {
+		struct drm_crtc crtc;
+		struct drm_crtc_state cs;
+		struct __drm_crtcs_state crtcs;
+		struct apple_plane p[3];
+		struct apple_plane_state old_ps[3], new_ps[3];
+		struct __drm_planes_state pstates[3];
+		struct drm_framebuffer fb_primary, fb_cursor, fb_overlay;
+		struct drm_atomic_commit commit;
+		struct iomfb_atomic_input in;
+	} *f;
+	enum drm_plane_type type;
+	unsigned int zpos;
+	bool cursor, ix;
+	unsigned int i;
+
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	drm = __drm_kunit_helper_alloc_drm_device(test, dev, sizeof(*drm), 0,
+						  DRIVER_GEM | DRIVER_MODESET |
+						  DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+
+	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
+	dcp->camera_ind.has_surf = true;
+	dcp->camera_ind.surf = 3;
+
+	/* <1 1 0 0> with cursor: PRIMARY=0 (zpos 0, ix) + CURSOR=1 (zpos 1, linear). */
+	bitmap_zero(surfaces, DCP_MAX_PLANES);
+	set_bit(0, surfaces);
+	set_bit(1, surfaces);
+	cursor = apple_dcp_cursor_plane(dev, dcp, surfaces,
+					find_last_bit(surfaces, DCP_MAX_PLANES));
+	KUNIT_EXPECT_TRUE(test, cursor);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_dcp_plane_config_for_surf(cursor, surfaces, 0, 0,
+							  true, &type, &zpos, &ix));
+	KUNIT_EXPECT_EQ(test, type, DRM_PLANE_TYPE_PRIMARY);
+	KUNIT_EXPECT_EQ(test, zpos, 0U);
+	KUNIT_EXPECT_TRUE(test, ix);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_dcp_plane_config_for_surf(cursor, surfaces, 1, 1,
+							  true, &type, &zpos, &ix));
+	KUNIT_EXPECT_EQ(test, type, DRM_PLANE_TYPE_CURSOR);
+	KUNIT_EXPECT_EQ(test, zpos, 1U);
+	KUNIT_EXPECT_FALSE(test, ix);
+
+	/*
+	 * <1 1 1 0> with cursor: true hardware z-order
+	 * OVERLAY=2 (zpos 0, linear) < PRIMARY=0 (zpos 1, ix) < CURSOR=1 (zpos 2, linear).
+	 */
+	set_bit(2, surfaces);
+	cursor = apple_dcp_cursor_plane(dev, dcp, surfaces,
+					find_last_bit(surfaces, DCP_MAX_PLANES));
+	KUNIT_EXPECT_TRUE(test, cursor);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_dcp_plane_config_for_surf(cursor, surfaces, 0, 0,
+							  true, &type, &zpos, &ix));
+	KUNIT_EXPECT_EQ(test, type, DRM_PLANE_TYPE_PRIMARY);
+	KUNIT_EXPECT_EQ(test, zpos, 1U);
+	KUNIT_EXPECT_TRUE(test, ix);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_dcp_plane_config_for_surf(cursor, surfaces, 1, 1,
+							  true, &type, &zpos, &ix));
+	KUNIT_EXPECT_EQ(test, type, DRM_PLANE_TYPE_CURSOR);
+	KUNIT_EXPECT_EQ(test, zpos, 2U);
+	KUNIT_EXPECT_FALSE(test, ix);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_dcp_plane_config_for_surf(cursor, surfaces, 2, 2,
+							  true, &type, &zpos, &ix));
+	KUNIT_EXPECT_EQ(test, type, DRM_PLANE_TYPE_OVERLAY);
+	KUNIT_EXPECT_EQ(test, zpos, 0U);
+	KUNIT_EXPECT_FALSE(test, ix);
+
+	/*
+	 * <1 1 1 0> without cursor: drop surface 2 so two-surface behavior stays
+	 * intact (prevents Interchange surface 1 over a third surface).
+	 */
+	KUNIT_EXPECT_TRUE(test,
+			  apple_dcp_plane_config_for_surf(false, surfaces, 0, 0,
+							  true, &type, &zpos, &ix));
+	KUNIT_EXPECT_EQ(test, type, DRM_PLANE_TYPE_PRIMARY);
+	KUNIT_EXPECT_EQ(test, zpos, 0U);
+	KUNIT_EXPECT_TRUE(test, ix);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_dcp_plane_config_for_surf(false, surfaces, 1, 1,
+							  true, &type, &zpos, &ix));
+	KUNIT_EXPECT_EQ(test, type, DRM_PLANE_TYPE_OVERLAY);
+	KUNIT_EXPECT_EQ(test, zpos, 1U);
+	KUNIT_EXPECT_TRUE(test, ix);
+	KUNIT_EXPECT_FALSE(test,
+			   apple_dcp_plane_config_for_surf(false, surfaces, 2, 2,
+							   true, &type, &zpos, &ix));
+
+	/* Legacy <1 1 0 1> without cursor keeps surface 3 as linear overlay at zpos 2. */
+	clear_bit(2, surfaces);
+	set_bit(3, surfaces);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_dcp_plane_config_for_surf(false, surfaces, 3, 2,
+							  true, &type, &zpos, &ix));
+	KUNIT_EXPECT_EQ(test, type, DRM_PLANE_TYPE_OVERLAY);
+	KUNIT_EXPECT_EQ(test, zpos, 2U);
+	KUNIT_EXPECT_FALSE(test, ix);
+	clear_bit(3, surfaces);
+	set_bit(2, surfaces);
+
+	/* Verify initialized CURSOR=1 and OVERLAY=2 capabilities directly. */
+	cursor_plane = apple_plane_init_cursor(drm, 1U, 1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cursor_plane);
+	KUNIT_EXPECT_EQ(test, cursor_plane->type, DRM_PLANE_TYPE_CURSOR);
+	KUNIT_EXPECT_EQ(test, to_apple_plane(cursor_plane)->iomfb_surf, 1U);
+	KUNIT_EXPECT_FALSE(test, v27_plane_has_modifier(cursor_plane,
+							DRM_FORMAT_MOD_APPLE_INTERCHANGE));
+	KUNIT_EXPECT_TRUE(test, v27_plane_has_modifier(cursor_plane,
+						       DRM_FORMAT_MOD_LINEAR));
+
+	overlay = apple_plane_init(drm, 1U, 2, true, true, true, false,
+				   DRM_PLANE_TYPE_OVERLAY, false, true, false, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, overlay);
+	KUNIT_EXPECT_EQ(test, overlay->type, DRM_PLANE_TYPE_OVERLAY);
+	KUNIT_EXPECT_EQ(test, to_apple_plane(overlay)->iomfb_surf, 2U);
+	KUNIT_EXPECT_TRUE(test, v27_plane_has_format(overlay, DRM_FORMAT_NV12));
+	KUNIT_EXPECT_TRUE(test, v27_plane_has_format(overlay, DRM_FORMAT_P010));
+	KUNIT_EXPECT_FALSE(test, v27_plane_has_modifier(overlay,
+							DRM_FORMAT_MOD_APPLE_INTERCHANGE));
+	KUNIT_EXPECT_TRUE(test, v27_plane_has_modifier(overlay, DRM_FORMAT_MOD_LINEAR));
+
+	/* Missing slot 1, indicator at slot 2, or top_surf > 2 must refuse cursor. */
+	clear_bit(1, surfaces);
+	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 2));
+	set_bit(1, surfaces);
+	dcp->camera_ind.surf = 2;
+	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 2));
+	dcp->camera_ind.has_surf = false;
+	set_bit(3, surfaces);
+	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 3));
+
+	/*
+	 * Verify slot-2 binding in iomfb_atomic_input_get(): inactive overlay
+	 * stays out of in.slots (including during detached-cursor commits);
+	 * active overlay binds BIT(2); retiring an active overlay sends BIT(2)
+	 * with in.shown cleared.
+	 */
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	kref_init(&f->fb_primary.base.refcount);
+	kref_init(&f->fb_cursor.base.refcount);
+	kref_init(&f->fb_overlay.base.refcount);
+	drm->mode_config.num_total_plane = 3;
+	drm->mode_config.num_crtc = 1;
+	f->crtc.dev = drm;
+	f->crtc.index = 0;
+	f->crtc.primary = &f->p[0].base;
+	f->cs.crtc = &f->crtc;
+	f->cs.enable = true;
+	f->cs.active = true;
+	f->crtcs.ptr = &f->crtc;
+	f->crtcs.new_state = &f->cs;
+	for (i = 0; i < 3; i++) {
+		f->p[i].base.dev = drm;
+		f->p[i].base.index = i;
+		f->p[i].base.possible_crtcs = 1U;
+		f->p[i].iomfb_surf = i;
+		f->old_ps[i].base.plane = &f->p[i].base;
+		f->new_ps[i].base.plane = &f->p[i].base;
+		f->pstates[i].ptr = &f->p[i].base;
+		f->pstates[i].old_state = &f->old_ps[i].base;
+		f->pstates[i].new_state = &f->new_ps[i].base;
+	}
+	f->p[0].base.type = DRM_PLANE_TYPE_PRIMARY;
+	f->p[1].base.type = DRM_PLANE_TYPE_CURSOR;
+	f->p[1].cursor = true;
+	f->p[2].base.type = DRM_PLANE_TYPE_OVERLAY;
+	f->commit.dev = drm;
+	f->commit.crtcs = &f->crtcs;
+	f->commit.planes = f->pstates;
+
+	/* Primary + Cursor active, Overlay inactive (even if attached to CRTC): no BIT(2). */
+	f->new_ps[0].base.crtc = &f->crtc;
+	f->new_ps[0].base.fb = &f->fb_primary;
+	f->new_ps[0].base.visible = true;
+	f->new_ps[1].base.crtc = &f->crtc;
+	f->new_ps[1].base.fb = &f->fb_cursor;
+	f->new_ps[1].base.visible = true;
+	f->new_ps[1].direct = true;
+	f->new_ps[2].base.crtc = &f->crtc;
+	f->new_ps[2].base.fb = NULL;
+	f->new_ps[2].base.visible = false;
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit), 0);
+	KUNIT_EXPECT_EQ(test, f->in.slots, (u32)(BIT(0) | BIT(1)));
+	KUNIT_EXPECT_EQ(test, f->in.shown, (u32)(BIT(0) | BIT(1)));
+	iomfb_atomic_input_put(&f->in);
+
+	/* Detached cursor commit must not accidentally bind inactive slot 2. */
+	f->old_ps[1].base.crtc = NULL;
+	f->new_ps[1].base.crtc = NULL;
+	f->new_ps[1].base.fb = NULL;
+	f->new_ps[1].base.visible = false;
+	f->new_ps[1].publish = true;
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit), 0);
+	KUNIT_EXPECT_EQ(test, f->in.slots, (u32)(BIT(0) | BIT(1)));
+	KUNIT_EXPECT_EQ(test, f->in.shown, (u32)BIT(0));
+	iomfb_atomic_input_put(&f->in);
+	f->new_ps[1].publish = false;
+	f->new_ps[1].base.crtc = &f->crtc;
+	f->new_ps[1].base.fb = &f->fb_cursor;
+	f->new_ps[1].base.visible = true;
+
+	/* Overlay active: binds BIT(2) in both slots and shown. */
+	f->new_ps[2].base.fb = &f->fb_overlay;
+	f->new_ps[2].base.visible = true;
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit), 0);
+	KUNIT_EXPECT_EQ(test, f->in.slots, (u32)(BIT(0) | BIT(1) | BIT(2)));
+	KUNIT_EXPECT_EQ(test, f->in.shown, (u32)(BIT(0) | BIT(1) | BIT(2)));
+	iomfb_atomic_input_put(&f->in);
+
+	/* Overlay retiring (was active -> now disabled): binds BIT(2) to clear it. */
+	f->old_ps[2].base.crtc = &f->crtc;
+	f->old_ps[2].base.fb = &f->fb_overlay;
+	f->old_ps[2].base.visible = true;
+	f->new_ps[2].base.crtc = NULL;
+	f->new_ps[2].base.fb = NULL;
+	f->new_ps[2].base.visible = false;
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit), 0);
+	KUNIT_EXPECT_EQ(test, f->in.slots, (u32)(BIT(0) | BIT(1) | BIT(2)));
+	KUNIT_EXPECT_EQ(test, f->in.shown, (u32)(BIT(0) | BIT(1)));
+	KUNIT_EXPECT_NULL(test, f->in.fb[2]);
+	iomfb_atomic_input_put(&f->in);
+}
+
+/*
+ * An auxiliary slot-2 overlay detached while the CRTC is off must be nulled on
+ * wake/brightness replays and retired from dcp->iomfb.scanout on completion so
+ * no stale video frame replays on wake and subsequent primary-only swaps leave
+ * slot 2 untouched.
+ */
+static void v27_3plane_overlay_retire_on_wake_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
+						 DCP_IOMFB_METHODS_DEFAULT);
+	struct drm_framebuffer *fb_primary, *fb_overlay;
+	struct iomfb_scanout_h17p *retained, *next;
+
+	fb_primary = kunit_kzalloc(test, sizeof(*fb_primary), GFP_KERNEL);
+	fb_overlay = kunit_kzalloc(test, sizeof(*fb_overlay), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fb_primary);
+	KUNIT_ASSERT_NOT_NULL(test, fb_overlay);
+	kref_init(&fb_primary->base.refcount);
+	kref_init(&fb_overlay->base.refcount);
+
+	dcp->cursor_has_surf = true;
+	dcp->cursor_surf = 1;
+	dcp->cursor_off = true;
+	dcp->overlay_has_surf = true;
+	dcp->overlay_surf = 2;
+	dcp->overlay_off = false;
+
+	retained = kzalloc_obj(*retained);
+	KUNIT_ASSERT_NOT_NULL(test, retained);
+	INIT_LIST_HEAD(&retained->link);
+	retained->fb[0] = fb_primary;
+	drm_framebuffer_get(fb_primary);
+	retained->fb[2] = fb_overlay;
+	drm_framebuffer_get(fb_overlay);
+	retained->request.surf_null[0] = false;
+	retained->request.surf_null[1] = true;
+	retained->request.surf_null[2] = false;
+	retained->request.surf_null[3] = true;
+	retained->request.swap.swap_enabled = BIT(0) | BIT(2);
+	retained->request.swap.swap_completed = BIT(0) | BIT(2);
+	dcp->iomfb.scanout = retained;
+
+	/* Slot 2 detached while CRTC is off -> overlay_off becomes true. */
+	iomfb_overlay_off_h17p(dcp, 2, true);
+	KUNIT_EXPECT_TRUE(test, dcp->overlay_off);
+
+	/* Wake/brightness replay must null slot 2 instead of replaying stale video. */
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->swap.h17p = retained->request;
+	iomfb_prepare_cursor_h17p(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->swap.h17p.surf_null[2]);
+	KUNIT_EXPECT_TRUE(test, !!(dcp->swap.h17p.swap.swap_enabled & BIT(2)));
+
+	/*
+	 * Next primary-only commit after wake copies retained->fb[2] into
+	 * next_scanout: slot 2 does not count as keeping a surface on screen,
+	 * iomfb_prepare_cursor_h17p() nulls slot 2, and completion retires it.
+	 */
+	next = kzalloc_obj(*next);
+	KUNIT_ASSERT_NOT_NULL(test, next);
+	INIT_LIST_HEAD(&next->link);
+	next->fb[0] = fb_primary;
+	drm_framebuffer_get(fb_primary);
+	next->fb[2] = fb_overlay;
+	drm_framebuffer_get(fb_overlay);
+	dcp->iomfb.next_scanout = next;
+
+	KUNIT_EXPECT_FALSE(test, iomfb_scanout_keeps_surface_h17p(dcp, BIT(0)));
+
+	memset(&dcp->swap.h17p, 0, sizeof(dcp->swap.h17p));
+	dcp->swap.h17p.surf_null[0] = false;
+	dcp->swap.h17p.surf_null[1] = true;
+	dcp->swap.h17p.surf_null[2] = true;
+	dcp->swap.h17p.surf_null[3] = true;
+	dcp->swap.h17p.swap.swap_enabled = BIT(0);
+	dcp->swap.h17p.swap.swap_completed = BIT(0);
+
+	iomfb_prepare_cursor_h17p(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->swap.h17p.surf_null[2]);
+	KUNIT_EXPECT_TRUE(test, !!(dcp->swap.h17p.swap.swap_enabled & BIT(2)));
+
+	iomfb_scanout_complete_h17p(dcp, true);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->iomfb.scanout, next);
+	KUNIT_EXPECT_NULL(test, dcp->iomfb.scanout->fb[2]);
+	KUNIT_EXPECT_FALSE(test,
+			   !!(dcp->iomfb.scanout->request.swap.swap_enabled & BIT(2)));
+	KUNIT_EXPECT_EQ(test, kref_read(&fb_overlay->base.refcount), 1U);
+
+	/* Once retired, subsequent primary-only commits leave slot 2 untouched. */
+	memset(&dcp->swap.h17p, 0, sizeof(dcp->swap.h17p));
+	dcp->swap.h17p.surf_null[0] = false;
+	dcp->swap.h17p.surf_null[1] = true;
+	dcp->swap.h17p.surf_null[2] = true;
+	dcp->swap.h17p.surf_null[3] = true;
+	dcp->swap.h17p.swap.swap_enabled = BIT(0);
+	dcp->swap.h17p.swap.swap_completed = BIT(0);
+
+	iomfb_prepare_cursor_h17p(dcp);
+	KUNIT_EXPECT_FALSE(test, !!(dcp->swap.h17p.swap.swap_enabled & BIT(2)));
+
+	drm_framebuffer_put(dcp->iomfb.scanout->fb[0]);
+	kfree(dcp->iomfb.scanout);
+	dcp->iomfb.scanout = NULL;
+	mutex_unlock(&dcp->iomfb.lock);
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -4107,6 +4481,8 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_overlay_over_xrgb_test),
 	KUNIT_CASE(v27_dfb_register_reply_test),
 	KUNIT_CASE(v27_notification_callbacks_test),
+	KUNIT_CASE(v27_3plane_overlay_and_cursor_test),
+	KUNIT_CASE(v27_3plane_overlay_retire_on_wake_test),
 	{}
 };
 

@@ -93,6 +93,7 @@ struct apple_dcp {
  unsigned ext26_epochs;u64 ext26_retained_bytes;struct list_head ext26_retained;
  int fw_compat;bool boot_surface_pending;struct work_struct vblank_wq,bl_update_wq;
  bool cursor_has_surf,cursor_off,cursor_resync;u32 cursor_surf;u64 cursor_seq_done;
+ bool overlay_has_surf,overlay_off;u32 overlay_surf;u64 overlay_seq_done;
  u8 cursor_retries;struct apple_crtc *crtc;
 };
 static unsigned cursor_resyncs;
@@ -146,7 +147,8 @@ names = ['ext26_scanout_bytes', 'iomfb_scanout_release_h17p',
          'iomfb_ext26_retain_epoch', 'iomfb_discard_pending',
          'iomfb_queue_advance', 'iomfb_start_next_locked', 'iomfb_queue_work',
          'iomfb_admit_locked', 'iomfb_queue_admit', 'iomfb_queue',
-         'iomfb_cursor_record_h17p', 'iomfb_cursor_skipped_h17p']
+         'iomfb_cursor_record_h17p', 'iomfb_cursor_skipped_h17p',
+         'iomfb_overlay_record_h17p', 'iomfb_overlay_skipped_h17p']
 code = pre + h + '\n' + '\n'.join(function(n) for n in names)
 a = s.index('struct iomfb_atomic_transaction {')
 b = s.index('\n}', s.index('static void iomfb_atomic_release(')) + 2
@@ -170,7 +172,7 @@ int main(void){
  struct drm_atomic_commit s={.refs=1,.count=1,.new={{.crtc=&c,.visible=true,.fb=&fb}}};
  d.s2r_scanout_stale=d.s2r_scanout_hold=true;
  for(unsigned i=0;i<30;i++){
-  iomfb_queue_atomic(&d,&c,&s,0,false);assert(s.refs==2&&d.iomfb.queued==1);
+  iomfb_queue_atomic(&d,&c,&s,0,false,0,false);assert(s.refs==2&&d.iomfb.queued==1);
   iomfb_queue_work(&d.iomfb.work);assert(d.present_state_h17p.pending&&flushed==i+1);
   assert(!d.s2r_scanout_stale&&!d.s2r_scanout_hold);
   /* Mock the firmware completion publication; the queue/release bodies are real. */
@@ -181,27 +183,27 @@ int main(void){
  }
  assert(d.ext26_epochs==30&&d.ext26_retained_bytes==(960ULL<<20));
  d.s2r_scanout_stale=d.s2r_scanout_hold=true;
- iomfb_queue_atomic(&d,&c,&s,0,false);iomfb_queue_work(&d.iomfb.work);
+ iomfb_queue_atomic(&d,&c,&s,0,false,0,false);iomfb_queue_work(&d.iomfb.work);
  assert(!d.crashed&&!d.iomfb.active&&!d.iomfb.next_scanout&&!d.iomfb.queued);
  assert(s.refs==1&&fb.refs==31&&flushed==30&&d.vblank_wq.scheduled);
  assert(d.s2r_scanout_stale&&d.s2r_scanout_hold); /* refusal is not a new frame */
  /* Partial prepare replaces inherited refs, then rejects without exposing. */
  struct iomfb_scanout_h17p *old=calloc(1,sizeof(*old));INIT_LIST_HEAD(&old->link);
  old->fb[0]=&fb;drm_framebuffer_get(&fb);d.iomfb.scanout=old;
- iomfb_queue_atomic(&d,&c,&s,0,false);iomfb_queue_work(&d.iomfb.work);
+ iomfb_queue_atomic(&d,&c,&s,0,false,0,false);iomfb_queue_work(&d.iomfb.work);
  assert(!d.crashed&&fb.refs==32&&s.refs==1&&d.iomfb.scanout==old&&flushed==30);
  d.iomfb.scanout=NULL;iomfb_scanout_release_h17p(old);
  /* Allocation failure at preparation: native survives; classic retains fatal policy. */
  for(unsigned native=0;native<2;native++){
   struct apple_dcp x={0};setup(&x);x.native=native;
-  iomfb_queue_atomic(&x,&c,&s,0,false);fail_alloc=1;iomfb_queue_work(&x.iomfb.work);
+  iomfb_queue_atomic(&x,&c,&s,0,false,0,false);fail_alloc=1;iomfb_queue_work(&x.iomfb.work);
   assert(x.crashed==!native&&x.vblank_wq.scheduled&&!x.iomfb.next_scanout);
   if(x.iomfb.active){x.iomfb.active->release(x.iomfb.active);x.iomfb.active=NULL;}
   assert(s.refs==1&&fb.refs==31);
  }
  /* Exposed failed presents remain retained, not put. */
  struct apple_dcp x={0};setup(&x);
- iomfb_queue_atomic(&x,&c,&s,0,false);iomfb_queue_work(&x.iomfb.work);
+ iomfb_queue_atomic(&x,&c,&s,0,false,0,false);iomfb_queue_work(&x.iomfb.work);
  x.present_state_h17p.pending=false;iomfb_queue_advance(&x);
  assert(x.ext26_retained_bytes==(32ULL<<20)&&fb.refs==32&&!x.iomfb.next_scanout);
  /* Paired modeset carries doubled budget into iomfb_peer_fit_h17p: 9th FB survives at 8 held. */
@@ -212,7 +214,7 @@ int main(void){
   struct iomfb_reservation *r=calloc(1,sizeof(*r));
   INIT_LIST_HEAD(&r->link);r->dcp=&p;r->budget=2*IOMFB_DROPPED_MAX;
   mock_peers=1;mock_held_count=IOMFB_DROPPED_MAX;mock_resv=r;
-  iomfb_queue_atomic(&p,&c,&ms,0,false);iomfb_queue_work(&p.iomfb.work);
+  iomfb_queue_atomic(&p,&c,&ms,0,false,0,false);iomfb_queue_work(&p.iomfb.work);
   assert(p.iomfb.next_scanout && p.iomfb.next_scanout->fb[0]==&fb9);
   p.present_state_h17p.pending=false;iomfb_queue_advance(&p);
   iomfb_scanout_put_h17p(&p,p.iomfb.next_scanout);p.iomfb.next_scanout=NULL;
@@ -220,7 +222,7 @@ int main(void){
   struct iomfb_reservation *r2=calloc(1,sizeof(*r2));
   INIT_LIST_HEAD(&r2->link);r2->dcp=&p;r2->budget=IOMFB_DROPPED_MAX;
   mock_resv=r2;
-  iomfb_queue_atomic(&p,&c,&ms,0,false);iomfb_queue_work(&p.iomfb.work);
+  iomfb_queue_atomic(&p,&c,&ms,0,false,0,false);iomfb_queue_work(&p.iomfb.work);
   assert(p.iomfb.next_scanout && p.iomfb.next_scanout->fb[0]==NULL);
   p.present_state_h17p.pending=false;iomfb_queue_advance(&p);
   iomfb_scanout_put_h17p(&p,p.iomfb.next_scanout);p.iomfb.next_scanout=NULL;
@@ -237,7 +239,7 @@ int main(void){
  /* A cursor change its present carried is done; one no present carried is owed. */
  struct apple_dcp y={0};setup(&y);y.cursor_has_surf=true;
  struct apple_crtc yc={0};y.crtc=&yc;
- iomfb_queue_atomic(&y,&c,&s,1,false);iomfb_queue_work(&y.iomfb.work);
+ iomfb_queue_atomic(&y,&c,&s,1,false,0,false);iomfb_queue_work(&y.iomfb.work);
  assert(y.cursor_seq_done==1&&!y.cursor_off&&!y.cursor_resync);
  y.iomfb.active->completed=y.iomfb.active->shown=true;
  y.iomfb.scanout=y.iomfb.next_scanout;y.iomfb.next_scanout=NULL;
@@ -245,18 +247,20 @@ int main(void){
  assert(!iomfb_ext26_retain_epoch(&y));
  assert(!y.iomfb.active&&s.refs==1&&!y.cursor_resync&&!cursor_resyncs);
  /* Completed but not shown on every engine: sent again by a commit of its own. */
- iomfb_queue_atomic(&y,&c,&s,2,false);iomfb_queue_work(&y.iomfb.work);
+ iomfb_queue_atomic(&y,&c,&s,2,false,0,false);iomfb_queue_work(&y.iomfb.work);
  y.iomfb.active->completed=true;
  y.iomfb.scanout=y.iomfb.next_scanout;y.iomfb.next_scanout=NULL;
  y.present_state_h17p.pending=false;iomfb_queue_advance(&y);
  assert(!iomfb_ext26_retain_epoch(&y));
  assert(y.cursor_resync&&cursor_resyncs==1&&y.cursor_retries==1);
  y.iomfb.presentation_paused=true;
- iomfb_queue_atomic(&y,&c,&s,3,false);
+ iomfb_queue_atomic(&y,&c,&s,3,false,1,true);
  assert(y.cursor_seq_done==3&&y.cursor_resync);
+ assert(y.overlay_seq_done==1&&y.overlay_off);
  /* An older order cannot undo a newer one. */
- iomfb_queue_atomic(&y,&c,&s,1,true);
+ iomfb_queue_atomic(&y,&c,&s,1,true,1,false);
  assert(y.cursor_seq_done==3&&!y.cursor_off);
+ assert(y.overlay_seq_done==1&&y.overlay_off);
  assert(!y.iomfb.active&&!y.iomfb.queued);
  list_for_each_entry_safe(f,n,&y.ext26_retained,link){list_del(&f->link);iomfb_scanout_release_h17p(f);}
  /* Cursor slot 1: paired modeset preserves 9th cursor FB; non-modeset peer drop resyncs. */
@@ -269,7 +273,7 @@ int main(void){
   INIT_LIST_HEAD(&r->link);r->dcp=&p;r->budget=2*IOMFB_DROPPED_MAX;
   mock_peers=1;mock_held_count=IOMFB_DROPPED_MAX;mock_resv=r;
   unsigned prev_resyncs=cursor_resyncs;
-  iomfb_queue_atomic(&p,&c,&cm,1,false);iomfb_queue_work(&p.iomfb.work);
+  iomfb_queue_atomic(&p,&c,&cm,1,false,0,false);iomfb_queue_work(&p.iomfb.work);
   assert(p.iomfb.next_scanout && p.iomfb.next_scanout->fb[1]==&fb9 && !p.cursor_resync);
   p.iomfb.active->completed=p.iomfb.active->shown=true;
   p.present_state_h17p.pending=false;iomfb_queue_advance(&p);
@@ -279,7 +283,7 @@ int main(void){
   struct iomfb_reservation *r2=calloc(1,sizeof(*r2));
   INIT_LIST_HEAD(&r2->link);r2->dcp=&p;r2->budget=IOMFB_DROPPED_MAX;
   mock_resv=r2;
-  iomfb_queue_atomic(&p,&c,&cm,2,false);iomfb_queue_work(&p.iomfb.work);
+  iomfb_queue_atomic(&p,&c,&cm,2,false,0,false);iomfb_queue_work(&p.iomfb.work);
   assert(p.iomfb.next_scanout && p.iomfb.next_scanout->fb[1]==NULL && p.cursor_resync);
   p.iomfb.active->completed=p.iomfb.active->shown=true;
   p.present_state_h17p.pending=false;iomfb_queue_advance(&p);

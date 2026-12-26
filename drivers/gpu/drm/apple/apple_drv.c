@@ -1181,10 +1181,11 @@ static int apple_reserve_scanouts(struct drm_atomic_commit *state)
  * Firmware 27 blends swap surface 1 above the desktop in surface 0 and below
  * the camera indicator; surface 2 blends below surface 0, so a cursor there
  * would show only where the desktop is transparent. A DCP that can scan out
- * a cursor gets its cursor plane on surface 1 (apple_dcp_cursor_plane()).
+ * a cursor always keeps its cursor plane on surface 1
+ * (apple_dcp_cursor_plane()), leaving surface 2 (when listed in DT below the
+ * indicator) as an optional linear underlay plane (zpos 0 < primary zpos 1 <
+ * cursor zpos 2).
  */
-#define APPLE_CURSOR_SURF	1
-
 /* Copies cursor images into their shadows, and puts what a copy held (plane.c). */
 static struct workqueue_struct *apple_cursor_copy_wq;
 
@@ -1737,6 +1738,21 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 			continue;
 		/* After the fence wait, before the swap: see plane.c. */
 		apple_cursor_commit_tail(plane, state, old, new);
+		if (plane->type == DRM_PLANE_TYPE_OVERLAY) {
+			struct drm_crtc *crtc = new->crtc ?: old->crtc;
+			struct drm_crtc_state *crtc_state =
+				crtc ? drm_atomic_get_new_crtc_state(state, crtc) : NULL;
+
+			if (crtc_state && !crtc_state->active) {
+				struct apple_dcp *dcp =
+					platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+
+				iomfb_overlay_off_h17p(dcp,
+						       to_apple_plane(plane)->iomfb_surf,
+						       !(new->crtc && new->visible &&
+							 apple_plane_scanout_fb(new)));
+			}
+		}
 		apple_state = to_apple_plane_state(new);
 		entry = apple_state->retirement;
 		if (!entry)
@@ -3013,13 +3029,14 @@ err_free:
 }
 
 /*
- * Whether @dcp scans out a cursor plane on APPLE_CURSOR_SURF, in place of the
- * overlay plane there. It takes an engine on firmware 27 with the present
- * queue: the cursor's shadows are held by the queue's scanouts (plane.c),
- * and surface 1 blends above surface 0 in that firmware's swap. The device
- * tree must give surfaces 0 and APPLE_CURSOR_SURF as the userspace surfaces,
- * with none above the cursor's but the camera indicator, so that the cursor
- * sits between the primary plane and the indicator.
+ * Whether @dcp scans out a cursor plane on APPLE_CURSOR_SURF (surface 1),
+ * keeping surface 1 above surface 0 on both two-surface (<1 1 0 0>) and
+ * three-surface (<1 1 1 0>) firmware-27 layouts while leaving surface 2 as an
+ * optional linear overlay/underlay plane. It takes an engine on firmware 27
+ * with the present queue: the cursor's shadows are held by the queue's
+ * scanouts (plane.c). The device tree must give surfaces 0 and
+ * APPLE_CURSOR_SURF, with @top_surf in [APPLE_CURSOR_SURF,
+ * APPLE_V27_MAX_USER_SURF] and strictly below any camera indicator.
  *
  * Putting a second surface into a firmware 27 swap makes DCP blend an 8-bit
  * XRGB/XBGR primary's fourth byte as straight alpha (linux#7089), which turns
@@ -3044,18 +3061,68 @@ VISIBLE_IF_KUNIT bool apple_dcp_cursor_plane(struct device *dev,
 		dev_dbg(dev, "no cursor plane: primary offers XRGB without verified opaque-X\n");
 		return false;
 	}
-	/* Only a layout the device tree gives: surface 1 must be listed there. */
+	/* Only a layout the device tree gives: primary and cursor must be listed. */
 	if (dcp->iomfb_surfaces_synth) {
 		dev_dbg(dev, "no cursor plane: no surface layout in the device tree\n");
 		return false;
 	}
-	if (!test_bit(0, iomfb_surfaces) || !test_bit(APPLE_CURSOR_SURF, iomfb_surfaces) ||
-	    top_surf != APPLE_CURSOR_SURF ||
-	    (dcp->camera_ind.has_surf && dcp->camera_ind.surf <= APPLE_CURSOR_SURF)) {
-		dev_dbg(dev, "no cursor plane: surface %d is off or not the top userspace surface\n",
-			APPLE_CURSOR_SURF);
+	if (!test_bit(0, iomfb_surfaces) ||
+	    !test_bit(APPLE_CURSOR_SURF, iomfb_surfaces) ||
+	    top_surf < APPLE_CURSOR_SURF || top_surf > APPLE_V27_MAX_USER_SURF ||
+	    top_surf >= SWAP_SURFACES || !test_bit(top_surf, iomfb_surfaces) ||
+	    (dcp->camera_ind.has_surf && dcp->camera_ind.surf <= top_surf)) {
+		dev_dbg(dev, "no cursor plane: surface layout invalid or not below indicator (top %lu)\n",
+			top_surf);
 		return false;
 	}
+	return true;
+}
+
+/*
+ * Describe the DRM plane to create for @surf in @iomfb_surfaces. Returns
+ * false when @surf must not be exposed: dropping surface 2 whenever no
+ * firmware-27 cursor plane is enabled keeps two-surface behavior and avoids
+ * pairing an Interchange surface 1 above a third surface.
+ *
+ * On three-surface firmware-27 cursor layouts (<1 1 1 0>), hardware blends
+ * surface 2 below surface 0 and surface 1 above surface 0, so advertise true
+ * z-order: surface 2 (OVERLAY, linear-only) at zpos 0, surface 0 (PRIMARY,
+ * Interchange) at zpos 1, and surface 1 (CURSOR, linear-only) at zpos 2.
+ * Two-surface cursor layouts (<1 1 0 0>) keep PRIMARY at zpos 0 and CURSOR at
+ * zpos 1 unchanged.
+ */
+VISIBLE_IF_KUNIT bool
+apple_dcp_plane_config_for_surf(bool cursor,
+				const unsigned long *iomfb_surfaces,
+				u32 surf, int plane_idx,
+				bool supports_interchange,
+				enum drm_plane_type *type_out,
+				unsigned int *zpos_out,
+				bool *interchange_out)
+{
+	bool has_underlay = cursor && test_bit(APPLE_UNDERLAY_SURF, iomfb_surfaces);
+
+	if (!cursor && surf == APPLE_UNDERLAY_SURF)
+		return false;
+
+	if (cursor && surf == APPLE_CURSOR_SURF) {
+		*type_out = DRM_PLANE_TYPE_CURSOR;
+		*zpos_out = has_underlay ? 2 : 1;
+		*interchange_out = false;
+		return true;
+	}
+
+	if (has_underlay && surf == APPLE_UNDERLAY_SURF) {
+		*type_out = DRM_PLANE_TYPE_OVERLAY;
+		*zpos_out = 0;
+		*interchange_out = false;
+		return true;
+	}
+
+	*type_out = (plane_idx == 0) ? DRM_PLANE_TYPE_PRIMARY :
+				       DRM_PLANE_TYPE_OVERLAY;
+	*zpos_out = (has_underlay && plane_idx == 0) ? 1 : plane_idx;
+	*interchange_out = supports_interchange && plane_idx <= 1;
 	return true;
 }
 
@@ -3069,11 +3136,13 @@ static int apple_probe_per_dcp(struct device *dev,
 	struct apple_crtc *crtc;
 	struct apple_encoder *enc;
 	struct drm_plane *planes[DCP_MAX_PLANES];
+	struct drm_plane *primary_plane = NULL;
 	unsigned long *iomfb_surfaces = dcp_get_iomfb_surfaces(dcp);
 	int ret;
 	int connector_type;
 	u32 surf;
-	int zpos = 0;
+	int plane_idx = 0;
+	unsigned int zpos;
 	bool supports_l10r = !dcp_fw_compat_is_12_x(dcp);
 	struct apple_dcp *dcp_data = platform_get_drvdata(dcp);
 	bool supports_xrgb2101010;
@@ -3082,6 +3151,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	bool interchange;
 	bool supports_interchange;
 	bool element_geometry = dcp_surface_element_geometry(dcp_data);
+	unsigned long top_surf;
 	bool cursor;
 
 	supports_xrgb2101010 = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
@@ -3091,8 +3161,8 @@ static int apple_probe_per_dcp(struct device *dev,
 	supports_premultiplied = dcp_data->fw_compat != DCP_FIRMWARE_H17P;
 	if (bitmap_empty(iomfb_surfaces, DCP_MAX_PLANES))
 		return dev_err_probe(dev, -EINVAL, "No usable display surfaces\n");
-	cursor = apple_dcp_cursor_plane(dev, dcp_data, iomfb_surfaces,
-					find_last_bit(iomfb_surfaces, DCP_MAX_PLANES));
+	top_surf = find_last_bit(iomfb_surfaces, DCP_MAX_PLANES);
+	cursor = apple_dcp_cursor_plane(dev, dcp_data, iomfb_surfaces, top_surf);
 
 	if (dcp_fw_compat_is_14_7(dcp)) {
 		planes[0] = apple_plane_init_v14_7(drm, 1U << num, 0,
@@ -3103,7 +3173,8 @@ static int apple_probe_per_dcp(struct device *dev,
 		ret = drm_plane_create_zpos_immutable_property(planes[0], 0);
 		if (ret)
 			return ret;
-		zpos = 1;
+		primary_plane = planes[0];
+		plane_idx = 1;
 	}
 
 	/*
@@ -3113,22 +3184,26 @@ static int apple_probe_per_dcp(struct device *dev,
 	 * is cleared *while content is being scanned out on the middle one*.
 	 * They do not do this with linear framebuffers, nor do they do this
 	 * when the middle surface is not in use. Restrict Interchange to
-	 * zpos <= 1 so higher planes (zpos >= 2) stay on linear framebuffers.
+	 * plane_idx <= 1 (and never on cursor or underlay) so three-surface
+	 * layouts keep non-primary layers on linear framebuffers.
 	 */
 	for_each_set_bit(surf, iomfb_surfaces, DCP_MAX_PLANES) {
 		if (dcp_fw_compat_is_14_7(dcp))
 			break;
-		plane_type = (zpos == 0) ? DRM_PLANE_TYPE_PRIMARY : DRM_PLANE_TYPE_OVERLAY;
-		if (cursor && surf == APPLE_CURSOR_SURF) {
-			planes[zpos] = apple_plane_init_cursor(drm, 1U << num, surf);
+		if (!apple_dcp_plane_config_for_surf(cursor, iomfb_surfaces,
+						     surf, plane_idx,
+						     supports_interchange,
+						     &plane_type, &zpos,
+						     &interchange))
+			continue;
+		if (plane_type == DRM_PLANE_TYPE_CURSOR) {
+			planes[plane_idx] = apple_plane_init_cursor(drm, 1U << num, surf);
 		} else if (iomfb_is_m4(dcp_data)) {
-			if (zpos || surf)
+			if (plane_idx || surf)
 				return dev_err_probe(dev, -EINVAL,
 						     "T8132 panel needs surface 0 only\n");
-			planes[zpos] = apple_plane_init_v26_6(drm, 1U << num, surf);
+			planes[plane_idx] = apple_plane_init_v26_6(drm, 1U << num, surf);
 		} else {
-			interchange = supports_interchange && zpos <= 1;
-
 			/*
 			 * Primaries whose firmware blends XRGB's X byte as
 			 * alpha offer only alpha formats (dcp->xrgb_alpha_only),
@@ -3139,31 +3214,41 @@ static int apple_probe_per_dcp(struct device *dev,
 			bool xrgb_is_alpha = dcp_data->xrgb_alpha_only;
 			bool xrgb_opaque_x = iomfb_v27_opaque_x_offers_xrgb(dcp_data);
 
-			planes[zpos] = apple_plane_init(drm, 1U << num, surf,
-							supports_l10r,
-							supports_xrgb2101010,
-							xrgb_is_alpha,
-							xrgb_opaque_x,
-							plane_type, interchange,
-							supports_premultiplied,
-							dcp_is_ext26(dcp_data),
-							element_geometry);
+			planes[plane_idx] = apple_plane_init(drm, 1U << num, surf,
+							     supports_l10r,
+							     supports_xrgb2101010,
+							     xrgb_is_alpha,
+							     xrgb_opaque_x,
+							     plane_type, interchange,
+							     supports_premultiplied,
+							     dcp_is_ext26(dcp_data),
+							     element_geometry);
 		}
-		if (IS_ERR(planes[zpos]))
-			return PTR_ERR(planes[zpos]);
+		if (IS_ERR(planes[plane_idx]))
+			return PTR_ERR(planes[plane_idx]);
 
-		ret = drm_plane_create_zpos_immutable_property(planes[zpos], zpos);
+		ret = drm_plane_create_zpos_immutable_property(planes[plane_idx], zpos);
 		if (ret)
 			return ret;
 
-		/* The swap path nulls it while off (iomfb_prepare_cursor_h17p()). */
-		if (cursor && surf == APPLE_CURSOR_SURF) {
+		if (plane_type == DRM_PLANE_TYPE_PRIMARY)
+			primary_plane = planes[plane_idx];
+		/* Null cursor/underlay slots while off (iomfb_prepare_cursor_h17p()). */
+		if (plane_type == DRM_PLANE_TYPE_CURSOR) {
 			dcp_data->cursor_surf = surf;
 			dcp_data->cursor_has_surf = true;
+		} else if (plane_type == DRM_PLANE_TYPE_OVERLAY &&
+			   surf == APPLE_UNDERLAY_SURF) {
+			dcp_data->overlay_surf = surf;
+			dcp_data->overlay_has_surf = true;
+			dcp_data->overlay_off = true;
 		}
 
-		zpos++;
+		plane_idx++;
 	}
+
+	if (!primary_plane)
+		return dev_err_probe(dev, -EINVAL, "No usable display surfaces\n");
 
 	/*
 	 * The indicator is a driver-internal swap surface, not a plane (see
@@ -3182,7 +3267,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
 	if (!crtc)
 		return -ENOMEM;
-	ret = drm_crtc_init_with_planes(drm, &crtc->base, planes[0], NULL,
+	ret = drm_crtc_init_with_planes(drm, &crtc->base, primary_plane, NULL,
 					&apple_crtc_funcs, NULL);
 	if (ret) {
 		kfree(crtc);

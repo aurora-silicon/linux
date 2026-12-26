@@ -1631,7 +1631,7 @@ static void atomic_sleep_v27_closed_race_no_crash_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, iomfb_queue(dcp, &pres), -EAGAIN);
 	KUNIT_EXPECT_EQ(test, iomfb_queue(dcp, &ctrl), -EBUSY);
 
-	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false);
+	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false, 0, false);
 	flush_work(&dcp->vblank_wq);
 
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
@@ -1643,7 +1643,7 @@ static void atomic_sleep_v27_closed_race_no_crash_test(struct kunit *test)
 		WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_LIVE);
 		dcp->iomfb.stopped = true;
 	}
-	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false);
+	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false, 0, false);
 	flush_work(&dcp->vblank_wq);
 
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));

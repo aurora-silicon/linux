@@ -61,6 +61,9 @@
 #define DCP_MAX_PLANES 4
 /* Bounds the CRTC power cycles a rebuilt T6020 tunnel may trigger. */
 #define DCP_TUNNEL_POWER_CYCLES 2
+#define APPLE_CURSOR_SURF	1
+#define APPLE_UNDERLAY_SURF	2
+#define APPLE_V27_MAX_USER_SURF	APPLE_UNDERLAY_SURF
 
 struct apple_dcp;
 struct iomfb_m4;
@@ -924,6 +927,12 @@ struct apple_dcp {
 	bool cursor_resync;
 	/* Cursor presents sent again since one was displayed (iomfb.lock). */
 	u8 cursor_retries;
+	/* Auxiliary overlay plane's swap surface, and whether it is off (iomfb.lock). */
+	bool overlay_has_surf;
+	u32 overlay_surf;
+	bool overlay_off;
+	atomic64_t overlay_seq;
+	u64 overlay_seq_done;
 	/* Generation-specific wire/transaction state, sharing the common KMS owner. */
 	struct iomfb_m4 *v26_6;
 	/* An adopted session has no confirmed firmware DMA stop boundary. */
@@ -2415,6 +2424,7 @@ bool iomfb_scanout_set_indicator_h17p(struct apple_dcp *dcp,
 				      struct dcp_indicator_frame *frame, bool *was_shown);
 void iomfb_prepare_cursor_h17p(struct apple_dcp *dcp);
 void iomfb_cursor_off_h17p(struct apple_dcp *dcp, bool off);
+void iomfb_overlay_off_h17p(struct apple_dcp *dcp, u32 slot, bool off);
 bool iomfb_scanout_keeps_surface_h17p(struct apple_dcp *dcp, u32 swap_enabled);
 void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown);
 void iomfb_present_backlight_h17p(struct apple_dcp *dcp);
@@ -2538,11 +2548,18 @@ int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
 			    const unsigned long *iomfb_surfaces,
 			    unsigned long top_surf);
+bool apple_dcp_plane_config_for_surf(bool cursor,
+				     const unsigned long *iomfb_surfaces,
+				     u32 surf, int plane_idx,
+				     bool supports_interchange,
+				     enum drm_plane_type *type_out,
+				     unsigned int *zpos_out,
+				     bool *interchange_out);
 void iomfb_queue_timeout(struct work_struct *work);
 void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret);
 void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			struct drm_atomic_commit *state, u64 cursor_seq,
-			bool cursor_off);
+			bool cursor_off, u64 overlay_seq, bool overlay_off);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
