@@ -104,6 +104,24 @@
 			};
 		};
 
+		connector-switch {
+			port {
+				conn_switch: endpoint {
+					remote-endpoint = <&switch_provider>;
+				};
+			};
+		};
+
+		switch-provider {
+			orientation-switch;
+
+			port {
+				switch_provider: endpoint {
+					remote-endpoint = <&conn_switch>;
+				};
+			};
+		};
+
 		processor-off {
 			status = "disabled";
 
