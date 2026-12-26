@@ -389,6 +389,23 @@ static const struct hw_info t602x_hw = {
 	.port_msimap		= PORT_T602X_MSIMAP,
 	/* 16 on t602x, guess for autodetect on future HW */
 	.max_rid2sid		= 512,
+	/* The sleep driver has the root complex powered again before the noirq resume */
+	.s2r_noirq		= true,
+};
+
+/*
+ * T8122: the T602x layout, but its ports are set up again in the normal resume.
+ * Doing that in the noirq resume has not been qualified on it.
+ */
+static const struct hw_info t8122_hw = {
+	.phy_lane_ctl		= 0,
+	.port_msiaddr		= PORT_T602X_MSIADDR,
+	.port_msiaddr_hi	= PORT_T602X_MSIADDR_HI,
+	.port_refclk		= 0,
+	.port_perst		= PORT_T602X_PERST,
+	.port_rid2sid		= PORT_T602X_RID2SID,
+	.port_msimap		= PORT_T602X_MSIMAP,
+	.max_rid2sid		= 512,
 };
 
 static const struct hw_info t6030_hw = {
@@ -12323,6 +12340,7 @@ static const struct of_device_id apple_pcie_of_match[] = {
 	{ .compatible = "apple,t6041-pcie",	.data = &t6041_hw },
 	{ .compatible = "apple,t6030-pcie",	.data = &t6030_hw },
 	{ .compatible = "apple,t6031-pcie",	.data = &t6030_hw },
+	{ .compatible = "apple,t8122-pcie",	.data = &t8122_hw },
 	{ .compatible = "apple,t6020-pcie",	.data = &t602x_hw },
 	{ .compatible = "apple,t8140-pcie",	.data = &t8140_hw },
 	{ .compatible = "apple,t6050-pcie",	.data = &t6050_hw },
