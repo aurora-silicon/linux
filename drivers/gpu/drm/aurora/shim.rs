@@ -8,6 +8,9 @@ use kernel::error::{from_err_ptr, to_result, Result};
 use kernel::mm::{Mm, RssCounter};
 use kernel::prelude::*;
 
+mod fence;
+pub(crate) use fence::{fence_is_signaled, Progress};
+
 macro_rules! opaque_types {
     ($($name:ident),* $(,)?) => {
         $(#[repr(C)] pub(crate) struct $name { _opaque: [u8; 0] })*
@@ -242,13 +245,6 @@ extern "C" {
     ) -> bool;
     fn aurora_shim_backlog_stop(backlog: *mut c_void);
     fn aurora_shim_backlog_free(backlog: *mut c_void);
-    fn aurora_shim_progress_alloc() -> *mut c_void;
-    fn aurora_shim_progress_observe(progress: *mut c_void) -> u64;
-    fn aurora_shim_progress_wait(
-        progress: *mut c_void, observed: u64, slice_ns: u64, out: *mut *mut bindings::dma_fence,
-    ) -> c_int;
-    fn aurora_shim_progress_notify(progress: *mut c_void);
-    fn aurora_shim_progress_free(progress: *mut c_void);
     fn aurora_shim_memcg_get() -> *mut c_void;
     fn aurora_shim_memcg_put(memcg: *mut c_void);
     fn aurora_shim_memcg_enter(memcg: *mut c_void) -> *mut c_void;
@@ -409,9 +405,6 @@ shim_pass!(
     fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
     fn work_flush => aurora_shim_work_flush(work_ctx: *mut WorkCtx);
     fn work_enable => aurora_shim_work_enable(work_ctx: *mut WorkCtx);
-    fn fence_is_signaled => aurora_shim_fence_is_signaled(
-        fence: *mut bindings::dma_fence,
-    ) -> bool;
     #[cfg(CONFIG_KUNIT = "y")] fn memcg_active => aurora_shim_memcg_active() -> *mut c_void;
     fn tlbi_vmalle1os => aurora_shim_tlbi_vmalle1os();
     fn tlbi_aside1os => aurora_shim_tlbi_aside1os(asid: u32);
@@ -601,7 +594,7 @@ shim_nonnull!(
 );
 unsafe_send_sync!(
     PmGuard, ReservedRegion, IoRegion, PinnedPages, ProgressTimeline,
-    Backlog, Progress, MemCgroup, ClpcGuard, CoolingGuard, UserptrPin,
+    Backlog, MemCgroup, ClpcGuard, CoolingGuard, UserptrPin,
 );
 
 pub(crate) fn psd_set(dev: *mut bindings::device, name: &CStr, target: u32) -> Result {
@@ -1462,52 +1455,6 @@ impl Backlog {
                 kernel::dma_fence::RawDmaFence::raw(fence),
             )
         }
-    }
-}
-
-pub(crate) struct Progress(core::ptr::NonNull<c_void>);
-
-impl Progress {
-    pub(crate) fn new() -> Result<Self> {
-        // SAFETY: allocates an object `Drop` frees.
-        core::ptr::NonNull::new(unsafe { aurora_shim_progress_alloc() })
-            .map(Self)
-            .ok_or(ENOMEM)
-    }
-
-    pub(crate) fn observe(&self) -> u64 {
-        // SAFETY: a live progress object.
-        unsafe { aurora_shim_progress_observe(self.0.as_ptr()) }
-    }
-
-    pub(crate) fn wait(
-        &self,
-        observed: u64,
-        slice_ns: u64,
-    ) -> Result<Option<kernel::dma_fence::Fence>> {
-        let mut f: *mut bindings::dma_fence = core::ptr::null_mut();
-        // SAFETY: a live progress object; `f` is valid for the call.
-        let ret = unsafe { aurora_shim_progress_wait(self.0.as_ptr(), observed, slice_ns, &mut f) };
-        if ret < 0 {
-            return Err(Error::from_errno(ret));
-        }
-        if ret != 0 || f.is_null() {
-            return Ok(None);
-        }
-        // SAFETY: `f` is a live fence whose reference the call took for us.
-        Ok(Some(unsafe { kernel::dma_fence::Fence::from_raw(f) }))
-    }
-
-    pub(crate) fn notify(&self) {
-        // SAFETY: a live progress object.
-        unsafe { aurora_shim_progress_notify(self.0.as_ptr()) }
-    }
-}
-
-impl Drop for Progress {
-    fn drop(&mut self) {
-        // SAFETY: a live progress object; nothing uses it after this.
-        unsafe { aurora_shim_progress_free(self.0.as_ptr()) }
     }
 }
 

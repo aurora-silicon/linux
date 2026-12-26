@@ -197,8 +197,7 @@ void aurora_shim_uat_stat_add(u32 id, s64 delta);
 s64 aurora_shim_uat_stat_get(u32 id);
 void aurora_shim_huge_mnt_create(struct drm_device *ddev);
 
-/* shim_fence.c: output fences, timelines, backlogs and progress fences */
-bool aurora_shim_fence_is_signaled(struct dma_fence *fence);
+/* shim_fence.c: output fences, timelines and backlogs */
 int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity);
 void *aurora_shim_out_alloc(void);
@@ -239,12 +238,6 @@ int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online)
 bool aurora_shim_backlog_arm(void *backlog, u32 slot, struct dma_fence *fence);
 void aurora_shim_backlog_stop(void *backlog);
 void aurora_shim_backlog_free(void *backlog);
-void *aurora_shim_progress_alloc(void);
-u64 aurora_shim_progress_observe(void *progress);
-int aurora_shim_progress_wait(void *progress, u64 observed, u64 slice_ns,
-			      struct dma_fence **out);
-void aurora_shim_progress_notify(void *progress);
-void aurora_shim_progress_free(void *progress);
 void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n);
 
 /* shim_work.c: work items, timers and CPU selection */

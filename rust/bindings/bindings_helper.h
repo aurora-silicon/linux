@@ -61,6 +61,7 @@
 #include <linux/dma-direction.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-fence-chain.h>
+#include <linux/dma-fence-unwrap.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
 #include <linux/errname.h>
@@ -85,8 +86,10 @@
 #include <linux/iommu.h>
 #include <linux/ioport.h>
 #include <linux/iosys-map.h>
+#include <linux/irq_work.h>
 #include <linux/jiffies.h>
 #include <linux/jump_label.h>
+#include <linux/kthread.h>
 #include <linux/mdio.h>
 #include <linux/mm.h>
 #include <linux/miscdevice.h>
@@ -95,6 +98,7 @@
 #include <linux/of_device.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/pci.h>
+#include <linux/percpu.h>
 #include <linux/phy.h>
 #include <linux/pid_namespace.h>
 #include <linux/platform_device.h>
