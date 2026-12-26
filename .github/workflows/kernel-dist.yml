@@ -34,6 +34,8 @@ on:
       - '.github/kernel-dist/**'
       - 'arch/arm64/configs/aurora_dist_defconfig'
       - 'arch/arm64/configs/aurora-dist.config'
+      - 'arch/arm64/configs/aurora-hotplug.config'
+      - 'scripts/ci/check-hotplug-config.py'
 
 permissions:
   contents: read
@@ -132,7 +134,8 @@ jobs:
           if [[ ! -e .github/kernel-dist/build.sh ]]; then
             git fetch -q --depth=1 --filter=blob:none origin "$GITHUB_WORKFLOW_SHA"
             git restore --source=FETCH_HEAD --worktree -- .github/kernel-dist \
-              arch/arm64/configs/aurora_dist_defconfig arch/arm64/configs/aurora-dist.config
+              arch/arm64/configs/aurora_dist_defconfig arch/arm64/configs/aurora-dist.config \
+              arch/arm64/configs/aurora-hotplug.config scripts/ci/check-hotplug-config.py
             echo "::notice::the build script and configuration come from $GITHUB_WORKFLOW_SHA"
           fi
 

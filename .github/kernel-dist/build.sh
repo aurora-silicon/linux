@@ -46,9 +46,12 @@ mkdir -p "$O" "$D"
 rm -f "$O/.config"
 
 echo "::group::config"
-mk aurora_dist_defconfig asahi.config aurora-dist.config
+mk aurora_dist_defconfig asahi.config aurora-dist.config aurora-hotplug.config
 python3 "$S/.github/kernel-dist/check-config.py" "$O/.config" \
-	"$S/arch/arm64/configs/asahi.config" "$S/arch/arm64/configs/aurora-dist.config"
+	"$S/arch/arm64/configs/asahi.config" "$S/arch/arm64/configs/aurora-dist.config" \
+	"$S/arch/arm64/configs/aurora-hotplug.config"
+python3 "$S/scripts/ci/check-hotplug-config.py" \
+	"$S/arch/arm64/configs/aurora-hotplug.config" "$O/.config"
 echo "::endgroup::"
 
 # The private signing key exists only while this script runs.
