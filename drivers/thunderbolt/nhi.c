@@ -569,7 +569,7 @@ void tb_ring_poll_complete(struct tb_ring *ring)
 
 	spin_lock_irqsave(&ring->nhi->lock, flags);
 	spin_lock(&ring->lock);
-	if (ring->start_poll)
+	if (ring->running && !ring->nhi->going_away && ring->start_poll)
 		nhi_ring_interrupt_mask(ring, false);
 	spin_unlock(&ring->lock);
 	spin_unlock_irqrestore(&ring->nhi->lock, flags);
@@ -578,17 +578,14 @@ EXPORT_SYMBOL_GPL(tb_ring_poll_complete);
 
 static void ring_clear_msix(const struct tb_ring *ring)
 {
-	int bit;
+	int index;
 
 	if (ring->nhi->quirks & QUIRK_AUTO_CLEAR_INT)
 		return;
 
-	bit = ring_interrupt_index(ring) & 31;
-	if (ring->is_tx)
-		iowrite32(BIT(bit), ring->nhi->iobase + REG_RING_INT_CLEAR);
-	else
-		iowrite32(BIT(bit), ring->nhi->iobase + REG_RING_INT_CLEAR +
-			  4 * (ring->nhi->hop_count / 32));
+	index = ring_interrupt_index(ring);
+	iowrite32(BIT(index & 31), ring->nhi->iobase + REG_RING_INT_CLEAR +
+		  4 * (index / 32));
 }
 
 irqreturn_t ring_msix(int irq, void *data)
@@ -913,8 +910,13 @@ void tb_ring_stop(struct tb_ring *ring)
 	spin_lock(&ring->lock);
 	dev_dbg(ring->nhi->dev, "stopping %s %d\n",
 		RING_TYPE(ring), ring->hop);
-	if (ring->nhi->going_away)
+	if (ring->nhi->going_away) {
+		ring->head = 0;
+		ring->tail = 0;
+		ring->notify_pending = false;
+		ring->running = false;
 		goto err;
+	}
 	if (!ring->running) {
 		dev_WARN(ring->nhi->dev, "%s %d already stopped\n",
 			 RING_TYPE(ring), ring->hop);
@@ -1080,7 +1082,7 @@ enum nhi_fw_mode nhi_mailbox_mode(struct tb_nhi *nhi)
 void nhi_interrupt_work(struct work_struct *work)
 {
 	struct tb_nhi *nhi = container_of(work, typeof(*nhi), interrupt_work);
-	int value = 0; /* Suppress uninitialized usage warning. */
+	u32 value = 0; /* Suppress uninitialized usage warning. */
 	int bit;
 	int hop = -1;
 	int type = 0; /* current interrupt type 0: TX, 1: RX, 2: RX overflow */
@@ -1102,7 +1104,7 @@ void nhi_interrupt_work(struct work_struct *work)
 			hop = 0;
 			type++;
 		}
-		if ((value & (1 << (bit % 32))) == 0)
+		if ((value & BIT(bit % 32)) == 0)
 			continue;
 		if (type == 2) {
 			dev_warn(nhi->dev, "RX overflow for ring %d\n", hop);
@@ -1404,6 +1406,8 @@ int nhi_probe(struct tb_nhi *nhi)
 
 	nhi->hop_count = ioread32(nhi->iobase + REG_CAPS) & 0x3ff;
 	dev_dbg(dev, "total paths: %d\n", nhi->hop_count);
+	if (!nhi->hop_count)
+		return dev_err_probe(dev, -EINVAL, "invalid hop count 0\n");
 
 	nhi->tx_rings = devm_kzalloc_objs(dev, *nhi->tx_rings, nhi->hop_count);
 	nhi->rx_rings = devm_kzalloc_objs(dev, *nhi->rx_rings, nhi->hop_count);
@@ -1412,33 +1416,37 @@ int nhi_probe(struct tb_nhi *nhi)
 	if (!nhi->tx_rings || !nhi->rx_rings || !nhi->interrupt_mask)
 		return -ENOMEM;
 
+	spin_lock_init(&nhi->lock);
+
 	nhi_reset(nhi);
 
 	/* In case someone left them on. */
 	nhi_disable_interrupts(nhi);
 
-	res = nhi->ops->init_interrupts(nhi);
-	if (res)
-		return dev_err_probe(dev, res, "cannot enable interrupts, aborting\n");
-
-	spin_lock_init(&nhi->lock);
-
 	res = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
 	if (res)
 		return dev_err_probe(dev, res, "failed to set DMA mask\n");
 
+	res = nhi->ops->init_interrupts(nhi);
+	if (res)
+		return dev_err_probe(dev, res, "cannot enable interrupts, aborting\n");
+
 	if (nhi->ops->init) {
 		res = nhi->ops->init(nhi);
-		if (res)
+		if (res) {
+			nhi_shutdown(nhi);
 			return dev_err_probe(dev, res, "NHI specific init failed\n");
+		}
 	}
 
 	init_completion(&nhi->domain_released);
 
 	tb = nhi_select_cm(nhi);
-	if (!tb)
+	if (!tb) {
+		nhi_shutdown(nhi);
 		return dev_err_probe(dev, -ENODEV,
 			"failed to determine connection manager, aborting\n");
+	}
 
 	dev_dbg(dev, "NHI initialized, starting thunderbolt\n");
 
@@ -1488,3 +1496,350 @@ const struct dev_pm_ops nhi_pm_ops = {
 	.runtime_suspend = nhi_runtime_suspend,
 	.runtime_resume = nhi_runtime_resume,
 };
+
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/vmalloc.h>
+
+#define TB_NHI_TEST_MMIO_SIZE	(REG_RESET + 4)
+
+static void tb_nhi_test_kvfree(void *ptr)
+{
+	kvfree(ptr);
+}
+
+static void *tb_nhi_test_alloc_mmio(struct kunit *test)
+{
+	void *mmio = kvzalloc(TB_NHI_TEST_MMIO_SIZE, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, mmio);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, tb_nhi_test_kvfree, mmio), 0);
+	return mmio;
+}
+
+struct tb_nhi_test_cb_state {
+	unsigned int calls;
+	unsigned int canceled;
+};
+
+struct tb_nhi_test_frame {
+	struct ring_frame frame;
+	struct tb_nhi_test_cb_state *st;
+};
+
+static void tb_nhi_test_frame_cb(struct tb_ring *ring, struct ring_frame *frame,
+				 bool canceled)
+{
+	struct tb_nhi_test_frame *tf =
+		container_of(frame, struct tb_nhi_test_frame, frame);
+
+	tf->st->calls++;
+	if (canceled)
+		tf->st->canceled++;
+}
+
+static void tb_nhi_test_ring_stop_going_away(struct kunit *test)
+{
+	struct tb_nhi_test_cb_state cb = {};
+	struct device *dev = kunit_device_register(test, "tb_nhi_stop_test");
+	struct tb_nhi *nhi;
+	struct tb_ring *ring;
+	struct tb_nhi_test_frame f_inflight = {
+		.frame = { .callback = tb_nhi_test_frame_cb },
+		.st = &cb,
+	};
+	struct tb_nhi_test_frame f_queued = {
+		.frame = { .callback = tb_nhi_test_frame_cb },
+		.st = &cb,
+	};
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	ring = kunit_kzalloc(test, sizeof(*ring), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	KUNIT_ASSERT_NOT_NULL(test, ring);
+
+	spin_lock_init(&nhi->lock);
+	nhi->dev = dev;
+	nhi->going_away = true;
+	/* Keep iobase NULL to ensure going_away performs no MMIO writes. */
+	nhi->iobase = NULL;
+
+	spin_lock_init(&ring->lock);
+	INIT_LIST_HEAD(&ring->queue);
+	INIT_LIST_HEAD(&ring->in_flight);
+	INIT_WORK(&ring->work, ring_work);
+	init_waitqueue_head(&ring->wait);
+	ring->nhi = nhi;
+	ring->is_tx = true;
+	ring->hop = 1;
+	ring->size = 4;
+	ring->head = 2;
+	ring->tail = 1;
+	ring->notify_pending = true;
+	ring->running = true;
+
+	list_add_tail(&f_inflight.frame.list, &ring->in_flight);
+	list_add_tail(&f_queued.frame.list, &ring->queue);
+
+	tb_ring_stop(ring);
+
+	KUNIT_EXPECT_FALSE(test, ring->running);
+	KUNIT_EXPECT_FALSE(test, ring->notify_pending);
+	KUNIT_EXPECT_EQ(test, ring->head, 0);
+	KUNIT_EXPECT_EQ(test, ring->tail, 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ring->in_flight));
+	KUNIT_EXPECT_TRUE(test, list_empty(&ring->queue));
+	KUNIT_EXPECT_EQ(test, cb.calls, 2U);
+	KUNIT_EXPECT_EQ(test, cb.canceled, 2U);
+}
+
+struct tb_nhi_test_poll_host {
+	struct tb_nhi nhi;
+	unsigned int mask_calls;
+	bool last_mask;
+	unsigned int start_poll_calls;
+};
+
+static void tb_nhi_test_ring_interrupt_mask(struct tb_ring *ring, bool mask)
+{
+	struct tb_nhi_test_poll_host *host =
+		container_of(ring->nhi, struct tb_nhi_test_poll_host, nhi);
+
+	host->mask_calls++;
+	host->last_mask = mask;
+}
+
+static void tb_nhi_test_start_poll(void *data)
+{
+	struct tb_nhi_test_poll_host *host = data;
+
+	host->start_poll_calls++;
+}
+
+static void tb_nhi_test_poll_complete_guards(struct kunit *test)
+{
+	static const struct tb_nhi_ops ops = {
+		.ring_interrupt_mask = tb_nhi_test_ring_interrupt_mask,
+	};
+	struct tb_nhi_test_poll_host *host;
+	struct tb_ring *ring;
+
+	host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	ring = kunit_kzalloc(test, sizeof(*ring), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, ring);
+
+	spin_lock_init(&host->nhi.lock);
+	host->nhi.ops = &ops;
+	spin_lock_init(&ring->lock);
+	ring->nhi = &host->nhi;
+	ring->start_poll = tb_nhi_test_start_poll;
+	ring->poll_data = host;
+
+	/* Stopped ring must not unmask interrupt. */
+	ring->running = false;
+	host->nhi.going_away = false;
+	tb_ring_poll_complete(ring);
+	KUNIT_EXPECT_EQ(test, host->mask_calls, 0U);
+
+	/* Running ring on a going_away controller must not unmask interrupt. */
+	ring->running = true;
+	host->nhi.going_away = true;
+	tb_ring_poll_complete(ring);
+	KUNIT_EXPECT_EQ(test, host->mask_calls, 0U);
+
+	/* Running ring on a live controller unmasks interrupt. */
+	host->nhi.going_away = false;
+	tb_ring_poll_complete(ring);
+	KUNIT_EXPECT_EQ(test, host->mask_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, host->last_mask);
+}
+
+static void tb_nhi_test_ring_clear_msix_offsets(struct kunit *test)
+{
+	void *mmio = tb_nhi_test_alloc_mmio(test);
+	u32 *clear_regs = mmio + REG_RING_INT_CLEAR;
+	struct tb_nhi *nhi;
+	struct tb_ring *ring;
+
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	ring = kunit_kzalloc(test, sizeof(*ring), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	KUNIT_ASSERT_NOT_NULL(test, ring);
+
+	nhi->iobase = (__force void __iomem *)mmio;
+	ring->nhi = nhi;
+
+	/* RX ring with hop_count=20, hop=15 -> index=35 -> dword 1, bit 3. */
+	nhi->hop_count = 20;
+	ring->is_tx = false;
+	ring->hop = 15;
+	ring_clear_msix(ring);
+	KUNIT_EXPECT_EQ(test, clear_regs[0], 0U);
+	KUNIT_EXPECT_EQ(test, clear_regs[1], (u32)BIT(3));
+	clear_regs[1] = 0;
+
+	/* TX ring with hop_count=40, hop=33 -> index=33 -> dword 1, bit 1. */
+	nhi->hop_count = 40;
+	ring->is_tx = true;
+	ring->hop = 33;
+	ring_clear_msix(ring);
+	KUNIT_EXPECT_EQ(test, clear_regs[0], 0U);
+	KUNIT_EXPECT_EQ(test, clear_regs[1], (u32)BIT(1));
+	clear_regs[1] = 0;
+
+	/* RX ring with hop_count=40, hop=30 -> index=70 -> dword 2, bit 6. */
+	ring->is_tx = false;
+	ring->hop = 30;
+	ring_clear_msix(ring);
+	KUNIT_EXPECT_EQ(test, clear_regs[0], 0U);
+	KUNIT_EXPECT_EQ(test, clear_regs[1], 0U);
+	KUNIT_EXPECT_EQ(test, clear_regs[2], (u32)BIT(6));
+	clear_regs[2] = 0;
+
+	/* QUIRK_AUTO_CLEAR_INT must skip MMIO clear writes. */
+	nhi->quirks = QUIRK_AUTO_CLEAR_INT;
+	ring_clear_msix(ring);
+	KUNIT_EXPECT_EQ(test, clear_regs[0], 0U);
+	KUNIT_EXPECT_EQ(test, clear_regs[1], 0U);
+	KUNIT_EXPECT_EQ(test, clear_regs[2], 0U);
+}
+
+static void tb_nhi_test_interrupt_work_bit31(struct kunit *test)
+{
+	static const struct tb_nhi_ops ops = {
+		.ring_interrupt_mask = tb_nhi_test_ring_interrupt_mask,
+	};
+	void *mmio = tb_nhi_test_alloc_mmio(test);
+	u32 *notify = mmio + REG_RING_NOTIFY_BASE;
+	struct tb_nhi_test_poll_host *host;
+	struct tb_ring **tx_rings, **rx_rings;
+	struct tb_ring *ring;
+
+	host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	ring = kunit_kzalloc(test, sizeof(*ring), GFP_KERNEL);
+	tx_rings = kunit_kcalloc(test, 16, sizeof(*tx_rings), GFP_KERNEL);
+	rx_rings = kunit_kcalloc(test, 16, sizeof(*rx_rings), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, ring);
+	KUNIT_ASSERT_NOT_NULL(test, tx_rings);
+	KUNIT_ASSERT_NOT_NULL(test, rx_rings);
+
+	spin_lock_init(&host->nhi.lock);
+	INIT_WORK(&host->nhi.interrupt_work, nhi_interrupt_work);
+	host->nhi.ops = &ops;
+	host->nhi.iobase = (__force void __iomem *)mmio;
+	host->nhi.hop_count = 16;
+	host->nhi.tx_rings = tx_rings;
+	host->nhi.rx_rings = rx_rings;
+
+	spin_lock_init(&ring->lock);
+	ring->nhi = &host->nhi;
+	ring->is_tx = false;
+	ring->hop = 15;
+	ring->running = true;
+	ring->start_poll = tb_nhi_test_start_poll;
+	ring->poll_data = host;
+	rx_rings[15] = ring;
+
+	/* Bit 31 in dword 0 corresponds to RX hop 15 when hop_count == 16. */
+	notify[0] = BIT(31);
+	nhi_interrupt_work(&host->nhi.interrupt_work);
+
+	KUNIT_EXPECT_EQ(test, host->start_poll_calls, 1U);
+	KUNIT_EXPECT_EQ(test, host->mask_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, host->last_mask);
+}
+
+struct tb_nhi_test_probe_host {
+	struct tb_nhi nhi;
+	unsigned int init_irqs_calls;
+	unsigned int init_calls;
+	unsigned int shutdown_calls;
+	int init_ret;
+};
+
+static int tb_nhi_test_init_irqs(struct tb_nhi *nhi)
+{
+	struct tb_nhi_test_probe_host *host =
+		container_of(nhi, struct tb_nhi_test_probe_host, nhi);
+	unsigned long flags;
+
+	/* Verify nhi->lock was already initialized before init_interrupts(). */
+	spin_lock_irqsave(&nhi->lock, flags);
+	host->init_irqs_calls++;
+	spin_unlock_irqrestore(&nhi->lock, flags);
+	return 0;
+}
+
+static int tb_nhi_test_ops_init(struct tb_nhi *nhi)
+{
+	struct tb_nhi_test_probe_host *host =
+		container_of(nhi, struct tb_nhi_test_probe_host, nhi);
+
+	host->init_calls++;
+	return host->init_ret;
+}
+
+static void tb_nhi_test_ops_shutdown(struct tb_nhi *nhi)
+{
+	struct tb_nhi_test_probe_host *host =
+		container_of(nhi, struct tb_nhi_test_probe_host, nhi);
+
+	host->shutdown_calls++;
+}
+
+static void tb_nhi_test_probe_validation_and_cleanup(struct kunit *test)
+{
+	static const struct tb_nhi_ops ops = {
+		.init_interrupts = tb_nhi_test_init_irqs,
+		.init = tb_nhi_test_ops_init,
+		.shutdown = tb_nhi_test_ops_shutdown,
+	};
+	void *mmio = tb_nhi_test_alloc_mmio(test);
+	u32 *caps = mmio + REG_CAPS;
+	struct device *dev = kunit_device_register(test, "tb_nhi_probe_test");
+	struct tb_nhi_test_probe_host *host;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev->dma_mask = &dev->coherent_dma_mask;
+
+	host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	host->nhi.dev = dev;
+	host->nhi.ops = &ops;
+	host->nhi.iobase = (__force void __iomem *)mmio;
+
+	/* hop_count == 0 must fail before allocating rings or enabling IRQs. */
+	*caps = 0;
+	KUNIT_EXPECT_EQ(test, nhi_probe(&host->nhi), -EINVAL);
+	KUNIT_EXPECT_EQ(test, host->init_irqs_calls, 0U);
+	KUNIT_EXPECT_EQ(test, host->shutdown_calls, 0U);
+
+	/* ops->init failure must run nhi_shutdown() after lock + IRQ init. */
+	*caps = 12;
+	host->init_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, nhi_probe(&host->nhi), -EIO);
+	KUNIT_EXPECT_EQ(test, host->init_irqs_calls, 1U);
+	KUNIT_EXPECT_EQ(test, host->init_calls, 1U);
+	KUNIT_EXPECT_EQ(test, host->shutdown_calls, 1U);
+}
+
+static struct kunit_case tb_nhi_test_cases[] = {
+	KUNIT_CASE(tb_nhi_test_ring_stop_going_away),
+	KUNIT_CASE(tb_nhi_test_poll_complete_guards),
+	KUNIT_CASE(tb_nhi_test_ring_clear_msix_offsets),
+	KUNIT_CASE(tb_nhi_test_interrupt_work_bit31),
+	KUNIT_CASE(tb_nhi_test_probe_validation_and_cleanup),
+	{}
+};
+
+static struct kunit_suite tb_nhi_test_suite = {
+	.name = "thunderbolt_nhi",
+	.test_cases = tb_nhi_test_cases,
+};
+
+kunit_test_suite(tb_nhi_test_suite);
+#endif

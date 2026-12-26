@@ -305,6 +305,8 @@ pub(crate) struct StageAQuiescence {
     pub(crate) quarantined_classic_render: u32,
     pub(crate) quarantined_sksm_comp: u32,
     pub(crate) quarantined_sksm_render: u32,
+    /// Of the quarantined SKSM graphs, those whose context firmware has killed. They stay mapped.
+    pub(crate) settled_sksm: u32,
     pub(crate) held_kills: u32,
     pub(crate) address_space_leaked: bool,
     pub(crate) recovery_active: bool,
@@ -323,12 +325,19 @@ impl StageAQuiescence {
             + self.held_kills
     }
 
-    /// True only when zero active/quarantined work, no leaked address spaces, no active
-    /// recovery, and live healthy firmware are confirmed (live DRM clients and VMs allowed).
+    /// Quarantined pipes/graphs and held kills firmware may still act on.
+    #[inline]
+    pub(crate) const fn unsettled_total(&self) -> u32 {
+        self.quarantined_total().saturating_sub(self.settled_sksm)
+    }
+
+    /// True only when zero active work, nothing unsettled in quarantine, no leaked address
+    /// spaces, no active recovery, and live healthy firmware are confirmed (live DRM clients
+    /// and VMs allowed). A settled graph may never leave the quarantine, so it must not refuse.
     #[inline]
     pub(crate) const fn is_quiescent_live(&self) -> bool {
         self.active_kicks == 0
-            && self.quarantined_total() == 0
+            && self.unsettled_total() == 0
             && !self.address_space_leaked
             && !self.recovery_active
             && self.healthy
@@ -339,7 +348,10 @@ impl StageAQuiescence {
     /// spaces, no active recovery, and live healthy firmware are confirmed.
     #[inline]
     pub(crate) const fn is_quiescent(&self) -> bool {
-        self.open_files == 0 && self.live_vms == 0 && self.is_quiescent_live()
+        self.open_files == 0
+            && self.live_vms == 0
+            && self.quarantined_total() == 0
+            && self.is_quiescent_live()
     }
 }
 

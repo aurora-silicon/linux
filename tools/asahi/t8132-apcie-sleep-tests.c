@@ -467,7 +467,7 @@ static void msleep(unsigned int ms)
 #define mutex_lock(...) ((void)0)
 #define mutex_unlock(...) ((void)0)
 #define apple_radio_writer_closed(p) ((void)(p), false)
-#define apple_radio_terminal() assert(0)
+#define apple_pcie_radio_terminal() assert(0)
 #define dev_dbg(...) ((void)0)
 #define for_each_set_bit(i, map, size) \
 	for ((i) = 0; (i) < (size); (i)++) \

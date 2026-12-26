@@ -1484,6 +1484,9 @@ struct AopData {
     setup_queue: Option<OwnedQueue>,
     /// A setup-port message could not be queued from the interrupt handler.
     setup_lost: Atomic<bool>,
+    /// The ambient light sensor's calibration file is missing, so the sensor
+    /// cannot report until the AOP starts again.
+    als_uncalibrated: Atomic<bool>,
     #[pin]
     setup: Mutex<SetupState>,
     /// Signalled after every setup-port message.
@@ -1708,6 +1711,7 @@ impl AopData {
                     required_endpoints: cfg.required_endpoints,
                     setup_queue,
                     setup_lost: Atomic::new(false),
+                    als_uncalibrated: Atomic::new(false),
                     setup <- new_mutex!(SetupState::new(
                         cfg.setup_epmap_endpoints,
                         cfg.setup_wait_system_endpoints
@@ -1820,6 +1824,11 @@ impl AopData {
         channel: u32,
         name: &[u8],
     ) -> Result<()> {
+        // A sensor that cannot report gets no device: userspace would offer
+        // automatic brightness and poll it for a first reading forever.
+        if name == b"als" && self.als_uncalibrated.load(Acquire) {
+            return Ok(());
+        }
         let svc = EPICService {
             channel,
             endpoint: ep.index,
@@ -3432,7 +3441,8 @@ impl AopData {
     /// node's firmware-name, before the AFK endpoints start. Without it the
     /// sensor answers property reads and accepts its reporting interval but
     /// never reports; the trusted side does not start it. A missing file is
-    /// not an error: the AOP's other services work without it.
+    /// not an error: the AOP's other services work without it, and the sensor
+    /// gets no device.
     ///
     /// Only firmware that asks for the ALS endpoint's setup buffer takes its
     /// calibration this way: T8140's fixed endpoint set includes it, and where
@@ -3469,6 +3479,7 @@ impl AopData {
                     &*name,
                     e
                 );
+                self.als_uncalibrated.store(true, Release);
                 return Ok(());
             }
         };

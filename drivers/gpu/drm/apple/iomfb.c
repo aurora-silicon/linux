@@ -1290,7 +1290,8 @@ struct iomfb_v27_sleep_rpc {
 	struct dcp_method_entry method;
 	u8 data[16];
 	u32 input, output, status, power_state;
-	bool oob, flags_form, any_reply, status_u32, inout, a442;
+	bool flags_form, any_reply, status_u32, inout;
+	bool a442;	/* the display's power-on: A442 rides this call, with key 0x41 */
 	u8 a442_key;	/* an external processor's A442 rides this call, with this key */
 };
 
@@ -1337,10 +1338,14 @@ static void iomfb_v27_sleep_start(struct apple_dcp *dcp,
 
 	if (rpc->inout)
 		dcp->push_out_prefill = rpc->data;
-	dcp_push(dcp, rpc->oob, &rpc->method, rpc->input, rpc->output,
+	/*
+	 * macOS sends every A484 of a V27 sleep and wake, both forms, on the command context, and
+	 * its power-on callbacks come back on the callback context. Its A442 goes out-of-band.
+	 */
+	dcp_push(dcp, false, &rpc->method, rpc->input, rpc->output,
 		 rpc->data, iomfb_v27_sleep_done, rpc);
 	dcp->push_out_prefill = NULL;
-	if ((rpc->a442 || rpc->a442_key) && !rpc->oob) {
+	if (rpc->a442 || rpc->a442_key) {
 		struct dcp_method_entry a442 = { .name = "v27_a442" };
 		u8 in[92];
 
@@ -1407,19 +1412,6 @@ bool iomfb_v27_display_described(struct apple_dcp *dcp)
 	return !iomfb_v27_display_args(dcp, false, args) &&
 	       !iomfb_v27_display_args(dcp, true, args);
 }
-
-/*
- * macOS sends every A484 of a V27 sleep and wake, both forms, on the command context, and its
- * power-on callbacks come back on the callback context.
- */
-static bool v27_sleep_power_oob;
-module_param(v27_sleep_power_oob, bool, 0644);
-MODULE_PARM_DESC(v27_sleep_power_oob, "V27 sleep: the power state calls on the out-of-band context (0, default: the command context)");
-
-/* macOS's A442 (key 0x41) on the out-of-band context alongside the display's power-on. */
-static bool v27_a442 = true;
-module_param(v27_a442, bool, 0644);
-MODULE_PARM_DESC(v27_a442, "Firmware 27 wake: macOS's out-of-band A442 alongside the plain A484(1)");
 
 static int iomfb_v27_call_status(struct apple_dcp *dcp, const char *tag,
 				 const void *in, u32 in_len, u32 out_len,
@@ -1509,9 +1501,8 @@ static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags)
 	} else {
 		rpc->input = 16;
 		rpc->output = sizeof(struct dcp_set_power_state_resp);
-		rpc->oob = READ_ONCE(v27_sleep_power_oob);
 		rpc->power_state = on;
-		rpc->a442 = on && !flags && READ_ONCE(v27_a442);
+		rpc->a442 = on && !flags;
 		put_unaligned_le64(on, rpc->data);
 		/*
 		 * The firmware keeps a hard and a soft power state, and the flags move the hard one,
@@ -8992,6 +8983,22 @@ bool iomfb_present_has_surface_h17p(const struct dcp_swap_submit_req_h17p *reque
 	return false;
 }
 
+/*
+ * The fade waits for compositor frames that can carry a new level. A
+ * partial swap retaining a PQ plane skips preparation, and a replay must
+ * not hold off the next step of its own fade.
+ */
+static int iomfb_prepare_backlight(struct apple_dcp *dcp, bool have_surface,
+				   struct dcp_backlight_present *present)
+{
+	int ret = dcp_backlight_prepare(dcp, have_surface, present);
+
+	if (have_surface && (!ret || ret == -EALREADY) &&
+	    !iomfb_present_brightness_only_h17p(dcp))
+		WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
+	return ret;
+}
+
 bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 				const struct dcp_swap_submit_req_h17p *request,
 				struct dcp_present_h17p *wire)
@@ -9051,7 +9058,7 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 		iomfb_encode_backlight_h17p(wire, 0, dcp->brightness.maximum, false);
 		return true;
 	}
-	ret = dcp_backlight_prepare(dcp, have_surface, &present);
+	ret = iomfb_prepare_backlight(dcp, have_surface, &present);
 	if (ret && ret != -EALREADY) {
 		dev_warn_ratelimited(dcp->dev,
 				     "present dropped: backlight prepare %d\n", ret);
@@ -9117,13 +9124,14 @@ bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
 	/*
 	 * Firmware 27 takes a swap with no surface of its own (a plane removed
 	 * alone, every plane off) with the brightness block idle, as macOS sends
-	 * its cursor and clear swaps. The level waits for a present of a surface.
+	 * its cursor and clear swaps. A partial update also waits: a retained
+	 * PQ surface still carries the ratio for the previous headroom.
 	 */
-	if (!have_surface && dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+	if (!have_surface || iomfb_v27_retains_pq(dcp, request->swap.swap_enabled)) {
 		dcp->edr_present_sdr = 0;
 		return true;
 	}
-	ret = dcp_backlight_prepare(dcp, have_surface, &present);
+	ret = iomfb_prepare_backlight(dcp, have_surface, &present);
 	if (ret && ret != -EALREADY) {
 		dev_warn_ratelimited(dcp->dev,
 				     "present dropped: backlight prepare %d\n", ret);
@@ -10356,7 +10364,9 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		return;
 	}
 
-	if (!to_apple_atomic_state(commit)->brightness_only)
+	/* Queued panel presents can only tell at submission which planes are retained. */
+	if (!to_apple_atomic_state(commit)->brightness_only &&
+	    !(iomfb_uses_queue(dcp) && dcp_backlight_active(dcp)))
 		WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
 
 	/* Before the present is queued, in the order of the commit tails. */
@@ -10470,31 +10480,61 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	}
 }
 
+/*
+ * How each IOMFB interface starts and shuts down, one row per firmware
+ * version. A version with a lifecycle of its own (14.7 and 26.6 over DCPLink,
+ * the retained M4 session, iBoot's interface) has no row: iomfb_start() and
+ * iomfb_shutdown() warn about it and do nothing.
+ */
+struct iomfb_lifecycle_ops {
+	void (*start)(struct apple_dcp *dcp);
+	void (*shutdown)(struct apple_dcp *dcp);
+};
+
+static const struct iomfb_lifecycle_ops iomfb_lifecycle[] = {
+	[DCP_FIRMWARE_V_12_3] = {
+		.start = iomfb_start_v12_3,
+		.shutdown = iomfb_shutdown_v12_3,
+	},
+	[DCP_FIRMWARE_V_13_5] = {
+		.start = iomfb_start_v13_3,
+		.shutdown = iomfb_shutdown_v13_3,
+	},
+	[DCP_FIRMWARE_V_14_7_TEMPLATE] = {
+		.start = iomfb_start_v14_7_0,
+		.shutdown = iomfb_shutdown_v14_7_0,
+	},
+	[DCP_FIRMWARE_H17P] = {
+		.start = iomfb_start_h17p,
+		.shutdown = iomfb_shutdown_h17p,
+	},
+	[DCP_FIRMWARE_V_26_6_DESKTOP] = {
+		.start = iomfb_start_v26_6_desktop,
+		.shutdown = iomfb_shutdown_v26_6_desktop,
+	},
+	[DCP_FIRMWARE_V_27_0] = {
+		.start = iomfb_start_v27,
+		.shutdown = iomfb_shutdown_v27,
+	},
+};
+
+/* NULL for a firmware version without a row. */
+static const struct iomfb_lifecycle_ops *iomfb_lifecycle_ops(const struct apple_dcp *dcp)
+{
+	unsigned int version = dcp->fw_compat;
+
+	if (version >= ARRAY_SIZE(iomfb_lifecycle) || !iomfb_lifecycle[version].start)
+		return NULL;
+	return &iomfb_lifecycle[version];
+}
+
 static void iomfb_start(struct apple_dcp *dcp)
 {
-	switch (dcp->fw_compat) {
-	case DCP_FIRMWARE_V_12_3:
-		iomfb_start_v12_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_13_5:
-		iomfb_start_v13_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_14_7_TEMPLATE:
-		iomfb_start_v14_7_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_26_6_DESKTOP:
-		iomfb_start_v26_6_desktop(dcp);
-		break;
-	case DCP_FIRMWARE_H17P:
-		iomfb_start_h17p(dcp);
-		break;
-	case DCP_FIRMWARE_V_27_0:
-		iomfb_start_v27(dcp);
-		break;
-	default:
-		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
-		break;
-	}
+	const struct iomfb_lifecycle_ops *ops = iomfb_lifecycle_ops(dcp);
+
+	if (WARN_ONCE(!ops, "Unexpected firmware version: %u\n", dcp->fw_compat))
+		return;
+	ops->start(dcp);
 }
 
 bool dcp_boot_surface_pending(struct platform_device *pdev)
@@ -10685,33 +10725,15 @@ int iomfb_start_rtkit(struct apple_dcp *dcp)
 
 void iomfb_shutdown(struct apple_dcp *dcp)
 {
+	const struct iomfb_lifecycle_ops *ops = iomfb_lifecycle_ops(dcp);
+
 	/* We're going down */
 	dcp->active = false;
 	dcp_mode_invalidate(&dcp->mode_state);
 
-	switch (dcp->fw_compat) {
-	case DCP_FIRMWARE_V_12_3:
-		iomfb_shutdown_v12_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_13_5:
-		iomfb_shutdown_v13_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_14_7_TEMPLATE:
-		iomfb_shutdown_v14_7_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_26_6_DESKTOP:
-		iomfb_shutdown_v26_6_desktop(dcp);
-		break;
-	case DCP_FIRMWARE_H17P:
-		iomfb_shutdown_h17p(dcp);
-		break;
-	case DCP_FIRMWARE_V_27_0:
-		iomfb_shutdown_v27(dcp);
-		break;
-	default:
-		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
-		break;
-	}
+	if (WARN_ONCE(!ops, "Unexpected firmware version: %u\n", dcp->fw_compat))
+		return;
+	ops->shutdown(dcp);
 }
 
 void iomfb_free_shmem(struct apple_dcp *dcp)

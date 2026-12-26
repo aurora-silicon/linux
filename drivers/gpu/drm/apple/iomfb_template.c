@@ -680,11 +680,17 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 		dcp->present_v27.swap.brightness_update = brightness_update;
 		dcp->present_v27.swap.brightness_nits = brightness_nits;
 		dcp_external_stamp_submit(dcp, &dcp->present_v27.swap);
-		/* A swap with no surface of its own carries no EDR step either. */
-		if (dcp_has_panel(dcp) && iomfb_present_has_surface_h17p(request))
-			dcp_edr_prepare_v27(dcp, &dcp->present_v27.swap,
-					    dcp->present_v27.swap.brightness_update,
-					    dcp->edr_present_sdr);
+		if (dcp_has_panel(dcp) && iomfb_present_has_surface_h17p(request)) {
+			struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+			bool scaled;
+
+			/* A partial update keeps the standing frame's headroom. */
+			if (dcp->edr_present_sdr)
+				dcp_edr_prepare_v27(dcp, &wire->swap, brightness_update,
+						    dcp->edr_present_sdr);
+			scaled = iomfb_v27_scale_pq(dcp, wire);
+			apple_panel_publish_headroom(dcp, scaled);
+		}
 		dcp_flip_clock_start(dcp, request->swap.swap_id);
 		data = &dcp->present_v27;
 #else
@@ -745,18 +751,15 @@ DCP_THUNK_INOUT(dcp_set_power_state, dcpep_set_power_state,
 
 /*
  * Firmware 27 changes a fixed internal panel's picture through the swap
- * geometry; the panel iBoot lit keeps its timing.  J815 rejects
- * set_digital_out_mode for its single timing (0x8000000b) and never scans out
- * afterwards, so keep the boot mode there (appledrm.fw27_panel_boot_mode).
+ * geometry; the panel iBoot lit keeps its timing.  J815 advertises a single
+ * fixed timing and rejects set_digital_out_mode for it (0x8000000b,
+ * "create_default_fb_surface failed"); the pipe then never scans out and the
+ * panel stays black.  So keep the boot mode on a panel with one timing.
  */
 static bool __maybe_unused DCP_FW_NAME(dcp_fw27_keep_panel_mode)(struct apple_dcp *dcp)
 {
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	int policy = READ_ONCE(fw27_panel_boot_mode);
-
-	if (policy == 0 || !dcp->main_display || !dcp_has_panel(dcp))
-		return false;
-	return policy > 0 || dcp_nr_timings(dcp) == 1;
+	return dcp->main_display && dcp_has_panel(dcp) && dcp_nr_timings(dcp) == 1;
 #else
 	return false;
 #endif
@@ -4591,7 +4594,7 @@ void iomfb_present_matrix_h17p(struct apple_dcp *dcp)
 		.location = 9,
 	};
 
-	dcp_ctm_to_fw(mat.matrix, NULL);
+	dcp_ctm_to_fw(mat.matrix, dcp->ctm_active ? &dcp->ctm_cached : NULL);
 	iomfb_set_matrix(dcp, false, &mat, dcp_set_matrix_done, NULL);
 }
 #endif
@@ -6033,6 +6036,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			.location = 9,
 		};
 
+		dcp->ctm_active = !!ctm;
+		if (ctm)
+			dcp->ctm_cached = *ctm;
 		dcp_ctm_to_fw(mat.matrix, ctm);
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))

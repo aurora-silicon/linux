@@ -43,6 +43,10 @@ struct dcp_iboot_dma {
  */
 #define DCP_IBOOT_SCANOUT_BUFS 3
 
+/* A new sink's modes: how long to wait for them, and how often to look. */
+#define DCP_IBOOT_HPD_TIMEOUT_MS	10000
+#define DCP_IBOOT_HPD_POLL_MS		100
+
 struct dcp_iboot {
 	struct drm_device drm;
 	struct apple_dcp *dcp;
@@ -52,6 +56,8 @@ struct dcp_iboot {
 	bool ready;
 	bool kms_work_ready;
 	bool dormant;
+	/* The main DCP as iBoot quiesced it: to be woken, not adopted */
+	bool untouched;
 	bool s2r_stopped;
 	bool s2r_was_ready;
 	/*
@@ -104,6 +110,13 @@ struct dcp_iboot {
 	unsigned int nr_cmodes;
 	struct iboot_timing_mode cur_mode;
 	bool mode_set;
+	/*
+	 * The sink's modes are awaited since a plug: hpd_work looks again at
+	 * sink_next, until sink_deadline.
+	 */
+	bool sink_wait;
+	unsigned long sink_next;
+	unsigned long sink_deadline;
 	/* SET_MODE of cur_mode failed; the next plug sets it again */
 	bool mode_failed;
 	/* USB-C: connect the sink anew when it stopped answering */
@@ -153,6 +166,7 @@ void dcp_iboot_remove(struct apple_dcp *dcp);
 int dcp_iboot_suspend(struct apple_dcp *dcp);
 int dcp_iboot_resume(struct apple_dcp *dcp);
 int dcp_iboot_wait_audio_dma_idle(struct apple_dcp *dcp);
+int dcp_iboot_poll_hpd(struct dcp_iboot *ib, bool again);
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib);
 int dcp_iboot_get_modes(struct dcp_iboot *ib);
 
