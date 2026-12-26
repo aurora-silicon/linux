@@ -3373,6 +3373,10 @@ static void connect_worker(struct work_struct *work)
 	}
 	host_setup_commands(wifi);
 	drain(wifi);
+	/* 5 GHz joins do not need it, and 6 GHz reuses the channel numbers. */
+	if (wifi->connect_channel->band == NL80211_BAND_2GHZ)
+		centauri_awdl_follow_station(wifi->awdl,
+					     wifi->connect_channel->hw_value);
 	wifi->connect_event = false;
 	wifi->disconnect_event = false;
 	slot = wifi->command_head;
@@ -3527,8 +3531,11 @@ static void connect_worker(struct work_struct *work)
 		/* A restore the firmware refused while the link was down. */
 		if (wifi->ps_suppressed)
 			mod_delayed_work(system_percpu_wq, &wifi->ps_work, 0);
-		centauri_awdl_station_joined(wifi->awdl);
 	}
+	/* After a failed join there is no station channel to stay on. */
+	if (!READ_ONCE(wifi->stopping))
+		centauri_awdl_follow_station(wifi->awdl,
+					     centauri_wifi_station_channel(wifi));
 	mutex_unlock(&wifi->lock);
 }
 

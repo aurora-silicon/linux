@@ -1087,15 +1087,14 @@ static void cen_awdl_build_station_chanseq(struct cen_awdl_chanseq *seq, u8 ch)
 }
 
 /*
- * The channel sequence at start, unless one was written to debugfs: with the
- * station on the lower channel of a 5 GHz 40 MHz pair, that channel but for
- * channel 6 in slot 8 (as traced); on a 2.4 GHz station channel, that channel
- * only; else 6 and 149.
+ * The channel sequence for a station on channel @c (0: none), unless one was
+ * written to debugfs: with the station on the lower channel of a 5 GHz 40 MHz
+ * pair, that channel but for channel 6 in slot 8 (as traced); on a 2.4 GHz
+ * station channel, that channel only; else 6 and 149.
  */
-static void cen_awdl_follow_station_chanseq(struct centauri_awdl *awdl)
+static void cen_awdl_follow_station_chanseq(struct centauri_awdl *awdl,
+					    unsigned int c)
 {
-	unsigned int c = centauri_wifi_station_channel(awdl->wifi);
-
 	if (awdl->chanseq_written)
 		return;
 	if (c && c <= 14) {
@@ -1112,12 +1111,13 @@ static void cen_awdl_follow_station_chanseq(struct centauri_awdl *awdl)
 }
 
 /* Follow the station again; true when the sequence or the master channel changed. */
-static bool cen_awdl_refollow_station(struct centauri_awdl *awdl)
+static bool cen_awdl_refollow_station(struct centauri_awdl *awdl,
+				      unsigned int c)
 {
 	struct cen_awdl_chanseq old = awdl->chanseq;
 	u8 old_master = awdl->master_channel;
 
-	cen_awdl_follow_station_chanseq(awdl);
+	cen_awdl_follow_station_chanseq(awdl, c);
 	return memcmp(&old, &awdl->chanseq, sizeof(old)) ||
 	       old_master != awdl->master_channel;
 }
@@ -1590,7 +1590,8 @@ static int cen_awdl_start_locked(struct centauri_awdl *awdl)
 		return ret;
 	}
 
-	cen_awdl_follow_station_chanseq(awdl);
+	cen_awdl_follow_station_chanseq(awdl,
+					centauri_wifi_station_channel(awdl->wifi));
 	if (awdl->sync_params_len >= 4)
 		awdl->sync_params[3] = awdl->master_channel;
 	start_size = cen_awdl_build_start_payload(awdl, awdl->start_buf,
@@ -2817,7 +2818,8 @@ static ssize_t cen_awdl_chanseq_write(struct file *file,
 		awdl->master_channel = ch0 ?: 6;
 	} else {
 		awdl->chanseq_written = false;
-		cen_awdl_follow_station_chanseq(awdl);
+		cen_awdl_follow_station_chanseq(awdl,
+						centauri_wifi_station_channel(awdl->wifi));
 	}
 	if (awdl->sync_params_len >= 4)
 		awdl->sync_params[3] = awdl->master_channel;
@@ -3180,24 +3182,41 @@ void centauri_awdl_scan_end(struct centauri_awdl *awdl)
 }
 
 /*
- * The station joined after AWDL started (after a wake AWDL comes back first):
- * move the channel sequence to the station's channel so the radio does not
- * split its time over a third one. Called with the Wi-Fi lock held.
+ * Move the channel sequence to station channel @c, 0 for none, so the radio
+ * does not split its time over a third one. For a 2.4 GHz channel this has to
+ * come before the join too: the firmware rejects a join on one that is not in
+ * the sequence. Called with the Wi-Fi lock held.
  */
-void centauri_awdl_station_joined(struct centauri_awdl *awdl)
+void centauri_awdl_follow_station(struct centauri_awdl *awdl, unsigned int c)
 {
+	struct cen_awdl_chanseq old;
+	u8 old_master;
 	int ret;
 
 	if (!awdl)
 		return;
 	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
-	if (!awdl->active || !cen_awdl_refollow_station(awdl))
+	old = awdl->chanseq;
+	old_master = awdl->master_channel;
+	if (!awdl->active || !cen_awdl_refollow_station(awdl, c))
 		return;
 	ret = cen_awdl_push_chanseq_locked(awdl);
 	awdl->station_follows++;
-	dev_info(centauri_wifi_dev(awdl->wifi),
-		 "AWDL channel sequence follows the station to channel %u: %d\n",
-		 centauri_wifi_station_channel(awdl->wifi), ret);
+	if (c)
+		dev_info(centauri_wifi_dev(awdl->wifi),
+			 "AWDL channel sequence follows the station to channel %u: %d\n",
+			 c, ret);
+	else
+		dev_info(centauri_wifi_dev(awdl->wifi),
+			 "AWDL channel sequence without a station channel: %d\n",
+			 ret);
+	/* Not taken: the next call has to see a change and send it again. */
+	if (ret) {
+		awdl->chanseq = old;
+		awdl->master_channel = old_master;
+		if (awdl->sync_params_len >= 4)
+			awdl->sync_params[3] = old_master;
+	}
 }
 
 void centauri_awdl_unregister(struct centauri_awdl *awdl)
@@ -3343,12 +3362,40 @@ static void centauri_awdl_scan_spares_transfer_test(struct kunit *test)
 	cancel_delayed_work_sync(&awdl->idle_work);
 }
 
+/*
+ * The sequence has the channel of a join, for a 2.4 GHz one as the master
+ * channel, and goes back to 6 and 149 without a station. One that was written
+ * to debugfs stays.
+ */
+static void centauri_awdl_follow_station_test(struct kunit *test)
+{
+	struct centauri_awdl *awdl = cen_awdl_test_alloc(test);
+
+	KUNIT_EXPECT_TRUE(test, cen_awdl_refollow_station(awdl, 44));
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[0]) & 0xff, 44);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[8]) & 0xff, 6);
+	KUNIT_EXPECT_EQ(test, awdl->master_channel, 6);
+
+	KUNIT_EXPECT_TRUE(test, cen_awdl_refollow_station(awdl, 1));
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[0]) & 0xff, 1);
+	KUNIT_EXPECT_EQ(test, awdl->master_channel, 1);
+	KUNIT_EXPECT_FALSE(test, cen_awdl_refollow_station(awdl, 1));
+
+	KUNIT_EXPECT_TRUE(test, cen_awdl_refollow_station(awdl, 0));
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(awdl->chanseq.channels[0]) & 0xff, 6);
+	KUNIT_EXPECT_EQ(test, awdl->master_channel, 6);
+
+	awdl->chanseq_written = true;
+	KUNIT_EXPECT_FALSE(test, cen_awdl_refollow_station(awdl, 1));
+}
+
 static struct kunit_case centauri_awdl_test_cases[] = {
 	KUNIT_CASE(centauri_awdl_data_seen_ignores_inactive_test),
 	KUNIT_CASE(centauri_awdl_data_seen_arms_when_active_test),
 	KUNIT_CASE(centauri_awdl_idle_work_stops_when_inactive_test),
 	KUNIT_CASE(centauri_awdl_queue_peer_respects_active_test),
 	KUNIT_CASE(centauri_awdl_scan_spares_transfer_test),
+	KUNIT_CASE(centauri_awdl_follow_station_test),
 	{}
 };
 

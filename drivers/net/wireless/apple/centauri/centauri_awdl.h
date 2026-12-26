@@ -321,7 +321,7 @@ int centauri_awdl_register(struct centauri_wifi *wifi, struct centauri_awdl **ou
 void centauri_awdl_unregister(struct centauri_awdl *awdl);
 void centauri_awdl_suspend(struct centauri_awdl *awdl);
 void centauri_awdl_resume(struct centauri_awdl *awdl);
-void centauri_awdl_station_joined(struct centauri_awdl *awdl);
+void centauri_awdl_follow_station(struct centauri_awdl *awdl, unsigned int c);
 void centauri_awdl_scan_begin(struct centauri_awdl *awdl);
 void centauri_awdl_scan_end(struct centauri_awdl *awdl);
 bool centauri_awdl_is_active(const struct centauri_awdl *awdl);
