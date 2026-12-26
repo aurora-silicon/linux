@@ -2192,6 +2192,7 @@ static struct platform_driver apple_isp_driver = {
 		.of_match_table	= apple_isp_of_match,
 		.pm		= pm_ptr(&apple_isp_pm_ops),
 		.dev_groups	= apple_isp_groups,
+		.probe_type	= PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe	= apple_isp_probe,
 	.remove	= apple_isp_remove,

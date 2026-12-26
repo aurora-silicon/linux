@@ -2056,6 +2056,7 @@ static struct platform_driver aj_driver = {
 		.name = AJ_NAME,
 		.of_match_table = aj_of_match,
 		.pm = pm_ptr(&aj_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(aj_driver);

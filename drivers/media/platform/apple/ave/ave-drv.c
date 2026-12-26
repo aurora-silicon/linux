@@ -1364,6 +1364,7 @@ static struct platform_driver ave_driver = {
 		.dev_groups = ave_groups,
 		/* A started coprocessor keeps its memory; do not unbind at will. */
 		.suppress_bind_attrs = true,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(ave_driver);

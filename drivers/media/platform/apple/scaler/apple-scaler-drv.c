@@ -3660,6 +3660,7 @@ static struct platform_driver asc_driver = {
 		.name = ASC_NAME,
 		.of_match_table = asc_of_match,
 		.pm = pm_ptr(&asc_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(asc_driver);

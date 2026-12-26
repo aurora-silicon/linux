@@ -4564,6 +4564,7 @@ static struct platform_driver apr_driver = {
 		.name = APR_NAME,
 		.of_match_table = apr_of_match,
 		.pm = pm_ptr(&apr_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(apr_driver);

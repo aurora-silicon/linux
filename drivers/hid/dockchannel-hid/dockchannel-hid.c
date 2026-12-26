@@ -3180,6 +3180,7 @@ static struct platform_driver dockchannel_hid_driver = {
 		/* The coprocessor announces its interfaces only once per boot. */
 		.suppress_bind_attrs = true,
 		.pm = pm_sleep_ptr(&dockchannel_hid_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = dockchannel_hid_probe,
 	.remove = dockchannel_hid_remove,
