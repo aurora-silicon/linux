@@ -125,7 +125,10 @@ fn scrd_transact_with(
             .find(|m| scrd::decode_scrd_reply(m).request == request),
     };
 
-    let raw = correlating?;
+    let Some(raw) = correlating else {
+        let _ = zero_buffers();
+        return None;
+    };
     let reply = scrd::decode_scrd_reply(&raw);
     let response = if reply.response_size > 0 {
         match read_ool(usize::from(reply.response_size)) {
@@ -140,6 +143,71 @@ fn scrd_transact_with(
     };
     let _ = zero_buffers();
     Some((reply, response))
+}
+
+/// Appends a live cold-match ACM handle to `contexts`. When the backing
+/// buffer must grow, allocates a fresh buffer, copies existing handles plus
+/// `handle` into it, and volatile-wipes every handle in the replaced buffer
+/// before returning it so live ACM handles never linger in freed slab memory.
+fn push_cold_match_handle_retiring(
+    contexts: &mut KVec<[u8; scrd::SCRD_ACM_HANDLE_LEN]>,
+    mut handle: [u8; scrd::SCRD_ACM_HANDLE_LEN],
+) -> core::result::Result<(usize, Option<KVec<[u8; scrd::SCRD_ACM_HANDLE_LEN]>>), usize> {
+    if contexts.len() < contexts.capacity() {
+        let pushed = contexts.push(handle, GFP_KERNEL).is_ok();
+        image::wipe(&mut handle);
+        if !pushed {
+            return Err(contexts.len());
+        }
+        return Ok((contexts.len(), None));
+    }
+    let Some(needed) = contexts.len().checked_add(1) else {
+        image::wipe(&mut handle);
+        return Err(contexts.len());
+    };
+    let max_elems = (isize::MAX as usize) / scrd::SCRD_ACM_HANDLE_LEN;
+    let next_cap = match contexts.capacity().checked_mul(2) {
+        Some(doubled) if doubled >= needed && doubled <= max_elems => doubled,
+        _ => needed,
+    };
+    let mut next = match KVec::with_capacity(next_cap, GFP_KERNEL) {
+        Ok(v) => v,
+        Err(_) => {
+            image::wipe(&mut handle);
+            return Err(contexts.len());
+        }
+    };
+    for existing in contexts.iter() {
+        if next.push(*existing, GFP_KERNEL).is_err() {
+            for entry in next.iter_mut() {
+                image::wipe(entry);
+            }
+            image::wipe(&mut handle);
+            return Err(contexts.len());
+        }
+    }
+    if next.push(handle, GFP_KERNEL).is_err() {
+        for entry in next.iter_mut() {
+            image::wipe(entry);
+        }
+        image::wipe(&mut handle);
+        return Err(contexts.len());
+    }
+    image::wipe(&mut handle);
+    let mut old = core::mem::replace(contexts, next);
+    for entry in old.iter_mut() {
+        image::wipe(entry);
+    }
+    Ok((contexts.len(), Some(old)))
+}
+
+fn push_cold_match_handle_wiped(
+    contexts: &mut KVec<[u8; scrd::SCRD_ACM_HANDLE_LEN]>,
+    handle: [u8; scrd::SCRD_ACM_HANDLE_LEN],
+) -> core::result::Result<usize, usize> {
+    let (len, old) = push_cold_match_handle_retiring(contexts, handle)?;
+    drop(old);
+    Ok(len)
 }
 
 fn store_cold_match_handle_with(
@@ -465,10 +533,7 @@ impl SepData {
                 &mut handle,
                 |h| {
                     let mut contexts = self.cold_match_contexts.lock();
-                    if contexts.push(h, GFP_KERNEL).is_err() {
-                        return Err(contexts.len());
-                    }
-                    Ok(contexts.len())
+                    push_cold_match_handle_wiped(&mut contexts, h)
                 },
                 |h| {
                     dev_warn_ratelimited!(
@@ -565,8 +630,10 @@ impl SepData {
             }
             let cmd = crate::scrd::scrd_verify_unlock_policy(handle.as_bytes(), user.value(), true);
             let request_len = cmd.payload().len();
-            let (status, out) = self.scrd_command(&cmd)?;
+            let (status, mut out) = self.scrd_command(&cmd)?;
+            let out_len = out.len();
             let answer = crate::scrd::parse_policy_answer(&out);
+            image::wipe(&mut out);
             let generation = self.match_context_generation.load(Relaxed).wrapping_add(1);
             match answer {
                 Some(a) => dev_dbg!(
@@ -583,7 +650,7 @@ impl SepData {
                     self.dev,
                     "scrd: unlock preflight: status {}, malformed answer of {} bytes\n",
                     status,
-                    out.len()
+                    out_len
                 ),
             }
             let a = answer?;
@@ -623,7 +690,11 @@ impl SepData {
                 user.value(),
                 false,
             ))
-            .map(|(status, out)| (status, crate::scrd::parse_policy_answer(&out)));
+            .map(|(status, mut out)| {
+                let parsed = crate::scrd::parse_policy_answer(&out);
+                image::wipe(&mut out);
+                (status, parsed)
+            });
         let satisfied = matches!(answer, Some((0, Some(a))) if a.satisfied);
         dev_info_ratelimited!(
             self.dev,
@@ -955,5 +1026,83 @@ mod tests {
         for h in handles {
             assert_eq!(h, [0u8; scrd::SCRD_ACM_HANDLE_LEN]);
         }
+    }
+
+    #[test]
+    fn scrd_transact_wipes_ool_on_timeout_and_non_matching_reply() {
+        // Timeout with no captured replies must wipe OOL buffers before returning None.
+        let zeros = core::cell::Cell::new(0u32);
+        let res = scrd_transact_with(
+            scrd::SCRD_REQUEST_COMMAND,
+            b"secret-handle",
+            SCRD_TIMEOUT_MS,
+            || {
+                zeros.set(zeros.get() + 1);
+                Ok(())
+            },
+            |_| Ok(()),
+            || {},
+            |_| Ok(()),
+            |_, _| {},
+            |_| None,
+            || KVec::new(),
+            |_| Ok(KVec::new()),
+            || 0,
+        );
+        assert!(res.is_none());
+        assert_eq!(zeros.get(), 2);
+
+        // Only stray non-matching replies before timeout must also wipe OOL buffers.
+        let zeros = core::cell::Cell::new(0u32);
+        let stray = reply_msg(0x99, 0, 0);
+        let res = scrd_transact_with(
+            scrd::SCRD_REQUEST_COMMAND,
+            b"secret-handle",
+            500,
+            || {
+                zeros.set(zeros.get() + 1);
+                Ok(())
+            },
+            |_| Ok(()),
+            || {},
+            |_| Ok(()),
+            |_, _| {},
+            |idx| (idx == 0).then_some(stray),
+            || KVec::new(),
+            |_| Ok(KVec::new()),
+            || 0,
+        );
+        assert!(res.is_none());
+        assert_eq!(zeros.get(), 2);
+    }
+
+    #[test]
+    fn push_cold_match_handle_wipes_retired_buffer_on_growth() {
+        let mut contexts = KVec::with_capacity(1, GFP_KERNEL).unwrap();
+        let h1 = [0x11u8; scrd::SCRD_ACM_HANDLE_LEN];
+        let h2 = [0x22u8; scrd::SCRD_ACM_HANDLE_LEN];
+        let h3 = [0x33u8; scrd::SCRD_ACM_HANDLE_LEN];
+
+        let (len, retired) = push_cold_match_handle_retiring(&mut contexts, h1).unwrap();
+        assert_eq!(len, 1);
+        assert!(retired.is_none());
+
+        // Growing from capacity 1 -> 2 must wipe the retired buffer containing h1.
+        let (len, retired1) = push_cold_match_handle_retiring(&mut contexts, h2).unwrap();
+        assert_eq!(len, 2);
+        let retired1 = retired1.expect("expected reallocation on first growth");
+        assert_eq!(retired1.len(), 1);
+        assert_eq!(retired1[0], [0u8; scrd::SCRD_ACM_HANDLE_LEN]);
+
+        // Growing from capacity 2 -> 4 must wipe both h1 and h2 in the retired buffer.
+        let (len, retired2) = push_cold_match_handle_retiring(&mut contexts, h3).unwrap();
+        assert_eq!(len, 3);
+        let retired2 = retired2.expect("expected reallocation on second growth");
+        assert_eq!(retired2.len(), 2);
+        for entry in retired2.iter() {
+            assert_eq!(*entry, [0u8; scrd::SCRD_ACM_HANDLE_LEN]);
+        }
+
+        assert_eq!(contexts.as_slice(), &[h1, h2, h3]);
     }
 }
