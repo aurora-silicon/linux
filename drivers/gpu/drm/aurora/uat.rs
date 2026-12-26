@@ -323,6 +323,10 @@ pub(crate) struct PgTable {
     last_clean_addr: usize,
     #[cfg(CONFIG_KUNIT = "y")]
     last_clean_len: usize,
+    #[cfg(CONFIG_KUNIT = "y")]
+    bbm_tlbi_calls: usize,
+    #[cfg(CONFIG_KUNIT = "y")]
+    bbm_tlbi_hook: Option<(*const (), fn(*const (), &PgTable))>,
 }
 
 /// An L3 table every entry of which is one user leaf, `MAP_ZERO`'s or `MAP_SCRATCH`'s. A sparse
@@ -346,6 +350,29 @@ pub(crate) const CONST_SCRATCH: usize = 1;
 /// Emptied tables a client VM keeps for reuse: one 1 GiB range's L3 tables, so that mapping and
 /// unmapping a range again allocates, zeroes and cleans no table.
 const SPARE_TABLES: usize = 32;
+
+/// Maximum `PTE_CONT` groups broken before a single shared BBM TLBI in `reprot_cont_range`
+/// (64 × 2 MiB = 128 MiB per BBM TLBI, while keeping the outlined stack frame well under 2 KiB).
+const BBM_CONT_BATCH: usize = 64;
+
+/// A partial `PTE_CONT` boundary group broken in Phase 1 whose untouched sibling pages must be
+/// rewritten without `PTE_CONT` after `bbm_tlbi()`.
+#[derive(Copy, Clone)]
+struct PartialContSplit {
+    tbl: *mut u64,
+    l1: usize,
+    l2: usize,
+    g_base: usize,
+    pos: usize,
+    g_end: usize,
+    old0: u64,
+}
+
+#[derive(Copy, Clone)]
+enum ReprotContOp {
+    SetLeaf(u64),
+    DowngradeCached,
+}
 
 /// Page-table resources a batch needs to allocate before entering a lock-held update.
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
@@ -553,6 +580,10 @@ impl PgTable {
             last_clean_addr: 0,
             #[cfg(CONFIG_KUNIT = "y")]
             last_clean_len: 0,
+            #[cfg(CONFIG_KUNIT = "y")]
+            bbm_tlbi_calls: 0,
+            #[cfg(CONFIG_KUNIT = "y")]
+            bbm_tlbi_hook: None,
         })
     }
 
@@ -572,9 +603,18 @@ impl PgTable {
         core::mem::take(&mut self.need_full_tlbi)
     }
 
-    /// Break-Before-Make TLB invalidation for a live user ASID.
+    /// Break-Before-Make TLB invalidation for a live user ASID. Both arms begin with `dsb sy`
+    /// (`tlbi_aside1os` emits `dsb sy; tlbi aside1os; dsb sy`), so callers do not need a
+    /// separate `dsb_sy()` before calling this after cleaning broken PTEs.
     #[inline]
-    fn bbm_tlbi(&self) {
+    fn bbm_tlbi(&mut self) {
+        #[cfg(CONFIG_KUNIT = "y")]
+        {
+            self.bbm_tlbi_calls += 1;
+            if let Some((ctx, f)) = self.bbm_tlbi_hook {
+                f(ctx, self);
+            }
+        }
         if self.live_asid != 0 {
             shim::tlbi_aside1os(u32::from(self.live_asid));
             shim::uat_stat_add(UAT_STAT_BBM_TLBI, 1);
@@ -583,48 +623,59 @@ impl PgTable {
         }
     }
 
-    /// Break all 128 entries of a `PTE_CONT` group to invalid, clean, barrier, and TLBI.
-    fn bbm_break_cont_group(&mut self, tbl: *mut u64, base: usize) {
+    /// Break all 128 entries of a `PTE_CONT` group to invalid and queue cache clean without
+    /// issuing a barrier or TLBI. Callers must issue `bbm_tlbi()` before writing replacement
+    /// PTEs into any broken group.
+    fn break_cont_group_nodsb(&mut self, tbl: *mut u64, base: usize) {
         for k in 0..CONT_PAGES {
             // SAFETY: `base + k < PT_ENTRIES` and `tbl` is a valid L3 page.
             unsafe { core::ptr::write_volatile(tbl.add(base + k), 0) };
         }
         if self.clean_tables {
             // SAFETY: `[base .. base + CONT_PAGES)` lies within the L3 page.
-            shim::clean_range_nodsb(
-                unsafe { tbl.add(base).cast::<u8>() },
-                CONT_PAGES * 8,
-            );
+            self.clean_leaves(unsafe { tbl.add(base).cast::<u8>() }, CONT_PAGES * 8);
         }
-        shim::dsb_sy();
-        self.bbm_tlbi();
     }
 
-    /// Split a 2 MiB `PTE_CONT` group into 128 independent 16 KiB PTEs using Break-Before-Make.
-    /// Every `PTE_CONT` group this table emits is physically contiguous with identical attributes,
-    /// so `tbl[base] & !PTE_CONT` suffices to reconstruct all 128 entries without allocation.
-    fn bbm_split_cont_group(&mut self, tbl: *mut u64, base: usize) {
-        // SAFETY: `base < PT_ENTRIES` and `tbl` is a valid L3 page.
-        let p0 = unsafe { core::ptr::read_volatile(tbl.add(base)) } & !PTE_CONT;
-        self.bbm_break_cont_group(tbl, base);
-        for k in 0..CONT_PAGES {
-            // SAFETY: `base + k < PT_ENTRIES` and `tbl` is a valid L3 page.
-            unsafe {
-                core::ptr::write_volatile(tbl.add(base + k), p0 + (k as u64) * (PAGE_SIZE as u64))
-            };
-        }
-        if self.clean_tables {
-            // SAFETY: `[base .. base + CONT_PAGES)` lies within the L3 page.
-            shim::clean_range_nodsb(
-                unsafe { tbl.add(base).cast::<u8>() },
-                CONT_PAGES * 8,
-            );
+    /// Restore the untouched non-`PTE_CONT` sibling entries of partial `PTE_CONT` groups that
+    /// were broken in Phase 1 and TLB-invalidated by `bbm_tlbi()`.
+    fn restore_partial_cont_splits(&mut self, splits: &[Option<PartialContSplit>]) {
+        let pg = PAGE_SIZE as u64;
+        for s in splits.iter().flatten() {
+            let mut restored = 0u16;
+            for k in 0..CONT_PAGES {
+                let slot = s.g_base + k;
+                if slot < s.pos || slot >= s.g_end {
+                    // SAFETY: `slot < PT_ENTRIES` and `s.tbl` is a valid L3 page.
+                    unsafe {
+                        core::ptr::write_volatile(s.tbl.add(slot), s.old0 + (k as u64) * pg)
+                    };
+                    restored += 1;
+                }
+            }
+            if restored != 0 {
+                if let Some(ref mut entry) = self.l2[s.l1] {
+                    entry.l3_mapped[s.l2] = entry.l3_mapped[s.l2].saturating_add(restored);
+                }
+                if self.clean_tables {
+                    if s.pos > s.g_base {
+                        // SAFETY: `[s.g_base .. s.pos)` lies within the L3 page.
+                        self.clean_leaves(
+                            unsafe { s.tbl.add(s.g_base).cast::<u8>() },
+                            (s.pos - s.g_base) * 8,
+                        );
+                    }
+                    if s.g_end < s.g_base + CONT_PAGES {
+                        // SAFETY: `[s.g_end .. s.g_base + CONT_PAGES)` lies within the L3 page.
+                        self.clean_leaves(
+                            unsafe { s.tbl.add(s.g_end).cast::<u8>() },
+                            (s.g_base + CONT_PAGES - s.g_end) * 8,
+                        );
+                    }
+                }
+            }
         }
         shim::dsb_sy();
-        self.cont_blocks = self.cont_blocks.saturating_sub(1);
-        shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
-        shim::uat_stat_add(UAT_STAT_CONT_SPLITS, 1);
-        self.need_full_tlbi = true;
     }
 
     /// The constant table slot `(tbl, dma)` links, if it links one.
@@ -1277,128 +1328,200 @@ impl PgTable {
         self.write_leaves(va, size, Some(c), false, |_| c.pte);
     }
 
-    /// Outlined 2 MiB `PTE_CONT` leaf-write path so the default `uat_cont_pte == 0` frame of
-    /// `write_leaves` does not reserve the 1 KiB `vals` buffer on the stack.
+    /// Outlined two-phase 2 MiB `PTE_CONT` leaf-write path over `[va, va + total_pages * PAGE_SIZE)`.
+    ///
+    /// Phase 1 breaks every live `PTE_CONT` group (and any live 16 KiB entries in a whole 2 MiB
+    /// group that may promote to `PTE_CONT`) across the entire range, then executes a single
+    /// `bbm_tlbi()` before restoring untouched siblings of any partial head/tail split and
+    /// writing all replacement PTEs in Phase 2. Fresh/previously-unmapped `PTE_CONT` regions
+    /// issue zero BBM TLBIs and do not set `need_full_tlbi`, preserving caller `defer_tlbi`.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn write_leaves_cont(
+    fn write_leaves_cont_range(
         &mut self,
-        tbl: *mut u64,
-        l1: usize,
-        l2: usize,
-        l3: usize,
-        run: usize,
-        prev_mapped: u16,
-        idx: usize,
+        va: u64,
+        total_pages: usize,
         cont_en: bool,
         pte: &mut dyn FnMut(usize) -> u64,
     ) {
         let pg = PAGE_SIZE as u64;
-        if cont_en && run >= CONT_PAGES && (l3 & (CONT_PAGES - 1)) != 0 {
-            shim::uat_stat_add(UAT_STAT_MISS_ALIGN, 1);
-        }
-        let mut pos = l3;
-        let end = l3 + run;
-        let mut newly_mapped = 0u16;
-        let mut vals = [0u64; CONT_PAGES];
-        while pos < end {
-            let g_base = pos & !(CONT_PAGES - 1);
-            let g_end = (g_base + CONT_PAGES).min(end);
-            let seg = g_end - pos;
-            let whole = pos == g_base && seg == CONT_PAGES;
-            // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
-            let g0 = if prev_mapped != 0 {
-                unsafe { core::ptr::read_volatile(tbl.add(g_base)) }
-            } else {
-                0
-            };
-            let was_cont =
-                prev_mapped != 0 && (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT);
-            if !whole && was_cont {
-                self.bbm_split_cont_group(tbl, g_base);
+        let mut splits: [Option<PartialContSplit>; 2] = [None; 2];
+        let mut split_count = 0usize;
+        let mut broke_any = false;
+
+        /* Phase 1 (Break): break any live entries/groups that require ARM64 BBM before Make. */
+        let mut idx = 0usize;
+        while idx < total_pages {
+            if idx != 0 && !broke_any {
+                shim::cond_resched();
             }
-            if whole && cont_en {
-                let base_i = idx + (pos - l3);
-                for k in 0..CONT_PAGES {
-                    vals[k] = pte(base_i + k);
-                }
-                let v0 = vals[0];
-                let pa_aligned = (v0 & PTE_ADDR_MASK & CONT_MASK) == 0;
-                let is_cont =
-                    pa_aligned && (1..CONT_PAGES).all(|k| vals[k] == v0 + (k as u64) * pg);
-                if prev_mapped != 0 {
-                    let mut had_valid = false;
-                    let mut added = 0u16;
+            let cur = va + (idx as u64) * pg;
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            idx += run;
+            let (tbl, prev_mapped) = match self.l2[l1].as_ref() {
+                Some(entry) => (entry.l3_cpu[l2], entry.l3_mapped[l2]),
+                None => (core::ptr::null_mut(), 0),
+            };
+            if tbl.is_null() || prev_mapped == 0 {
+                continue;
+            }
+            let mut pos = l3;
+            let end = l3 + run;
+            let mut broken_in_l3 = 0u16;
+            while pos < end {
+                let g_base = pos & !(CONT_PAGES - 1);
+                let g_end = (g_base + CONT_PAGES).min(end);
+                let whole = pos == g_base && g_end == g_base + CONT_PAGES;
+                // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
+                let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
+                let was_cont = (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT);
+                if !whole {
                     if was_cont {
-                        had_valid = true;
-                    } else {
-                        for k in 0..CONT_PAGES {
-                            // SAFETY: `g_base + k < PT_ENTRIES`.
-                            let old = unsafe { core::ptr::read_volatile(tbl.add(g_base + k)) };
-                            if (old & PTE_VALID) != 0 {
-                                had_valid = true;
-                            } else {
-                                added += 1;
-                            }
+                        self.break_cont_group_nodsb(tbl, g_base);
+                        broken_in_l3 = broken_in_l3.saturating_add(CONT_PAGES as u16);
+                        self.cont_blocks = self.cont_blocks.saturating_sub(1);
+                        shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
+                        shim::uat_stat_add(UAT_STAT_CONT_SPLITS, 1);
+                        if split_count < splits.len() {
+                            splits[split_count] = Some(PartialContSplit {
+                                tbl,
+                                l1,
+                                l2,
+                                g_base,
+                                pos,
+                                g_end,
+                                old0: g0 & !PTE_CONT,
+                            });
+                            split_count += 1;
                         }
+                        broke_any = true;
                     }
-                    if had_valid {
-                        self.bbm_break_cont_group(tbl, g_base);
-                        if was_cont {
-                            self.cont_blocks = self.cont_blocks.saturating_sub(1);
-                            shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
-                        }
-                    }
-                    newly_mapped = newly_mapped.saturating_add(added);
-                } else {
-                    newly_mapped = newly_mapped.saturating_add(CONT_PAGES as u16);
-                }
-                let cont_bit = if is_cont { PTE_CONT } else { 0 };
-                for (k, &v) in vals.iter().enumerate() {
-                    // SAFETY: `g_base + k < PT_ENTRIES` and `tbl` is valid.
-                    unsafe { core::ptr::write_volatile(tbl.add(g_base + k), v | cont_bit) };
-                }
-                if is_cont {
-                    self.cont_blocks += 1;
-                    shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, 1);
-                    self.need_full_tlbi = true;
-                } else if !pa_aligned {
-                    shim::uat_stat_add(UAT_STAT_MISS_PA_ALIGN, 1);
-                } else {
-                    shim::uat_stat_add(UAT_STAT_MISS_CONTIG, 1);
-                }
-            } else {
-                if whole && was_cont {
-                    self.bbm_break_cont_group(tbl, g_base);
+                } else if was_cont {
+                    self.break_cont_group_nodsb(tbl, g_base);
+                    broken_in_l3 = broken_in_l3.saturating_add(CONT_PAGES as u16);
                     self.cont_blocks = self.cont_blocks.saturating_sub(1);
                     shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
+                    broke_any = true;
+                } else if cont_en {
+                    let mut valid_cnt = 0u16;
+                    for k in 0..CONT_PAGES {
+                        // SAFETY: `g_base + k < PT_ENTRIES` and `tbl` is valid.
+                        let old = unsafe { core::ptr::read_volatile(tbl.add(g_base + k)) };
+                        if (old & PTE_VALID) != 0 {
+                            valid_cnt += 1;
+                        }
+                    }
+                    if valid_cnt != 0 {
+                        self.break_cont_group_nodsb(tbl, g_base);
+                        broken_in_l3 = broken_in_l3.saturating_add(valid_cnt);
+                        broke_any = true;
+                    }
                 }
+                pos = g_end;
+            }
+            if broken_in_l3 != 0 {
+                if let Some(ref mut entry) = self.l2[l1] {
+                    entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_sub(broken_in_l3);
+                }
+            }
+        }
+
+        if broke_any {
+            self.bbm_tlbi();
+            if self.live_asid == 0 {
+                self.need_full_tlbi = true;
+            }
+            if split_count != 0 {
+                self.restore_partial_cont_splits(&splits[..split_count]);
+            }
+        }
+
+        /* Phase 2 (Make): install replacement leaves (calling `pte(i)` once in order). */
+        let mut vals = [0u64; CONT_PAGES];
+        let mut idx = 0usize;
+        while idx < total_pages {
+            if idx != 0 {
+                shim::cond_resched();
+            }
+            let cur = va + (idx as u64) * pg;
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            let (tbl, prev_mapped) = match self.l2[l1].as_ref() {
+                Some(entry) => (entry.l3_cpu[l2], entry.l3_mapped[l2]),
+                None => (core::ptr::null_mut(), 0),
+            };
+            if tbl.is_null() {
+                kernel::pr_warn_once!("drm_aurora: page-table write over an unprepared range\n");
+                idx += run;
+                continue;
+            }
+            if cont_en && run >= CONT_PAGES && (l3 & (CONT_PAGES - 1)) != 0 {
+                shim::uat_stat_add(UAT_STAT_MISS_ALIGN, 1);
+            }
+            let mut pos = l3;
+            let end = l3 + run;
+            let mut newly_mapped = 0u16;
+            while pos < end {
+                let g_base = pos & !(CONT_PAGES - 1);
+                let g_end = (g_base + CONT_PAGES).min(end);
+                let seg = g_end - pos;
+                let whole = pos == g_base && seg == CONT_PAGES;
                 let base_i = idx + (pos - l3);
-                for j in 0..seg {
-                    let val = pte(base_i + j);
-                    if prev_mapped != 0 && !(whole && was_cont) {
-                        // SAFETY: `pos + j < PT_ENTRIES` and `tbl` is valid.
-                        let old = unsafe { core::ptr::read_volatile(tbl.add(pos + j)) };
-                        if (old & PTE_VALID) == 0 {
+                if whole && cont_en {
+                    for k in 0..CONT_PAGES {
+                        vals[k] = pte(base_i + k);
+                    }
+                    let v0 = vals[0];
+                    let pa_aligned = (v0 & PTE_ADDR_MASK & CONT_MASK) == 0;
+                    let is_cont =
+                        pa_aligned && (1..CONT_PAGES).all(|k| vals[k] == v0 + (k as u64) * pg);
+                    let cont_bit = if is_cont { PTE_CONT } else { 0 };
+                    for (k, &v) in vals.iter().enumerate() {
+                        // SAFETY: `g_base + k < PT_ENTRIES` and `tbl` is valid.
+                        unsafe { core::ptr::write_volatile(tbl.add(g_base + k), v | cont_bit) };
+                    }
+                    /* Phase 1 guaranteed every slot of a whole group when `cont_en` is 0. */
+                    newly_mapped = newly_mapped.saturating_add(CONT_PAGES as u16);
+                    if is_cont {
+                        self.cont_blocks += 1;
+                        shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, 1);
+                    } else if !pa_aligned {
+                        shim::uat_stat_add(UAT_STAT_MISS_PA_ALIGN, 1);
+                    } else {
+                        shim::uat_stat_add(UAT_STAT_MISS_CONTIG, 1);
+                    }
+                } else {
+                    for j in 0..seg {
+                        let val = pte(base_i + j);
+                        if prev_mapped != 0 {
+                            // SAFETY: `pos + j < PT_ENTRIES` and `tbl` is valid.
+                            let old = unsafe { core::ptr::read_volatile(tbl.add(pos + j)) };
+                            if (old & PTE_VALID) == 0 {
+                                newly_mapped = newly_mapped.saturating_add(1);
+                            }
+                        } else {
                             newly_mapped = newly_mapped.saturating_add(1);
                         }
-                    } else if prev_mapped == 0 {
-                        newly_mapped = newly_mapped.saturating_add(1);
+                        // SAFETY: `pos + j < PT_ENTRIES` and `tbl` is valid.
+                        unsafe { core::ptr::write_volatile(tbl.add(pos + j), val) };
                     }
-                    // SAFETY: `pos + j < PT_ENTRIES` and `tbl` is valid.
-                    unsafe { core::ptr::write_volatile(tbl.add(pos + j), val) };
+                }
+                pos = g_end;
+            }
+            if newly_mapped != 0 {
+                if let Some(ref mut entry) = self.l2[l1] {
+                    entry.l3_mapped[l2] = prev_mapped.saturating_add(newly_mapped);
                 }
             }
-            pos = g_end;
-        }
-        if newly_mapped != 0 {
-            if let Some(ref mut entry) = self.l2[l1] {
-                entry.l3_mapped[l2] = prev_mapped.saturating_add(newly_mapped);
+            if self.clean_tables {
+                // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
+                self.clean_leaves(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
             }
-        }
-        if self.clean_tables {
-            // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
-            self.clean_leaves(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+            idx += run;
         }
     }
 
@@ -1418,10 +1541,15 @@ impl PgTable {
         mut pte: impl FnMut(usize) -> u64,
     ) {
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        let cont_en = allow_cont && self.accounted && self.cont_enabled();
+        /* Fast 2 MiB PTE_CONT path for accounted user VMs (leaves kernel FW tables on 16 KiB). */
+        if allow_cont && link.is_none() && (cont_en || self.cont_blocks != 0) {
+            self.write_leaves_cont_range(va, total_pages, cont_en, &mut pte);
+            return;
+        }
         let mut idx = 0usize;
         /* The L2 entries linked and not yet cleaned: L2 table, first and last index. */
         let mut linked: Option<(usize, usize, usize)> = None;
-        let cont_en = allow_cont && self.accounted && self.cont_enabled();
         while idx < total_pages {
             if idx != 0 {
                 shim::cond_resched();
@@ -1461,12 +1589,6 @@ impl PgTable {
             if tbl.is_null() {
                 /* `prepare` allocated every table of the range. */
                 kernel::pr_warn_once!("drm_aurora: page-table write over an unprepared range\n");
-                idx += run;
-                continue;
-            }
-            /* Fast 2 MiB PTE_CONT path for accounted user VMs (leaves kernel FW tables on 16 KiB). */
-            if allow_cont && link.is_none() && (cont_en || self.cont_blocks != 0) {
-                self.write_leaves_cont(tbl, l1, l2, l3, run, prev_mapped, idx, cont_en, &mut pte);
                 idx += run;
                 continue;
             }
@@ -1678,6 +1800,214 @@ impl PgTable {
         n
     }
 
+    /// Flush a batch of broken `PTE_CONT` groups with one `bbm_tlbi()`, then rewrite every
+    /// entry in Phase 2 (preserving `PTE_CONT` on whole groups, splitting partial groups into
+    /// non-`PTE_CONT` 16 KiB entries with the updated attributes applied only to `[pos .. g_end)`).
+    fn flush_reprot_cont_batch(
+        &mut self,
+        op: ReprotContOp,
+        tbls: &[*mut u64],
+        g0s: &[u64],
+        spans: &[u32],
+    ) {
+        const ATTR_MASK: u64 = 3 << 2;
+        let pg = PAGE_SIZE as u64;
+        self.bbm_tlbi();
+
+        let mut clean_tbl: *mut u64 = core::ptr::null_mut();
+        let mut clean_lo = 0usize;
+        let mut clean_hi = 0usize;
+
+        for i in 0..tbls.len() {
+            let tbl = tbls[i];
+            let g0 = g0s[i];
+            let pos = (spans[i] & 0xffff) as usize;
+            let g_end = (spans[i] >> 16) as usize;
+            let g_base = pos & !(CONT_PAGES - 1);
+            let whole = pos == g_base && g_end == g_base + CONT_PAGES;
+            if whole {
+                let new0 = match op {
+                    ReprotContOp::SetLeaf(leaf_template) => {
+                        (g0 & (PTE_ADDR_MASK | PTE_CONT)) | leaf_template
+                    }
+                    ReprotContOp::DowngradeCached => (g0 & !ATTR_MASK) | PTE_ATTR_UNCACHED,
+                };
+                for k in 0..CONT_PAGES {
+                    // SAFETY: `g_base + k < PT_ENTRIES` and `tbl` is valid.
+                    unsafe { core::ptr::write_volatile(tbl.add(g_base + k), new0 + (k as u64) * pg) };
+                }
+            } else {
+                let old0 = g0 & !PTE_CONT;
+                let new0 = match op {
+                    ReprotContOp::SetLeaf(leaf_template) => (g0 & PTE_ADDR_MASK) | leaf_template,
+                    ReprotContOp::DowngradeCached => (old0 & !ATTR_MASK) | PTE_ATTR_UNCACHED,
+                };
+                for k in 0..CONT_PAGES {
+                    let slot = g_base + k;
+                    let base = if slot >= pos && slot < g_end { new0 } else { old0 };
+                    // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
+                    unsafe { core::ptr::write_volatile(tbl.add(slot), base + (k as u64) * pg) };
+                }
+                self.cont_blocks = self.cont_blocks.saturating_sub(1);
+                shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
+                shim::uat_stat_add(UAT_STAT_CONT_SPLITS, 1);
+            }
+            if self.clean_tables {
+                if tbl == clean_tbl && g_base == clean_hi {
+                    clean_hi = g_base + CONT_PAGES;
+                } else {
+                    if !clean_tbl.is_null() {
+                        // SAFETY: `[clean_lo .. clean_hi)` lies within `clean_tbl`.
+                        self.clean_leaves(
+                            unsafe { clean_tbl.add(clean_lo).cast::<u8>() },
+                            (clean_hi - clean_lo) * 8,
+                        );
+                    }
+                    clean_tbl = tbl;
+                    clean_lo = g_base;
+                    clean_hi = g_base + CONT_PAGES;
+                }
+            }
+        }
+        if self.clean_tables && !clean_tbl.is_null() {
+            // SAFETY: `[clean_lo .. clean_hi)` lies within `clean_tbl`.
+            self.clean_leaves(
+                unsafe { clean_tbl.add(clean_lo).cast::<u8>() },
+                (clean_hi - clean_lo) * 8,
+            );
+        }
+        shim::dsb_sy();
+        self.need_full_tlbi = true;
+    }
+
+    /// Outlined two-phase BBM path for `reprot_user` and `downgrade_cached_range` when
+    /// `self.cont_blocks != 0`. Breaks up to `BBM_CONT_BATCH` (128 MiB) affected `PTE_CONT`
+    /// groups before issuing one shared `bbm_tlbi()` and writing all replacement entries.
+    #[inline(never)]
+    fn reprot_cont_range(&mut self, va: u64, total_pages: usize, op: ReprotContOp) -> u64 {
+        const ATTR_MASK: u64 = 3 << 2;
+        let mut batch_tbl = [core::ptr::null_mut::<u64>(); BBM_CONT_BATCH];
+        let mut batch_g0 = [0u64; BBM_CONT_BATCH];
+        let mut batch_span = [0u32; BBM_CONT_BATCH];
+        let mut batch_len = 0usize;
+
+        let mut idx = 0usize;
+        let mut rewritten = 0u64;
+        while idx < total_pages {
+            if idx != 0 && batch_len == 0 {
+                shim::cond_resched();
+            }
+            let cur = va + (idx as u64) * (PAGE_SIZE as u64);
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            idx += run;
+            let Some((tbl, prev_mapped)) = self.l2[l1]
+                .as_ref()
+                .map(|entry| (entry.l3_cpu[l2], entry.l3_mapped[l2]))
+            else {
+                continue;
+            };
+            if tbl.is_null() || prev_mapped == 0 {
+                continue;
+            }
+            let mut pos = l3;
+            let end = l3 + run;
+            while pos < end {
+                let g_base = pos & !(CONT_PAGES - 1);
+                let g_end = (g_base + CONT_PAGES).min(end);
+                // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
+                let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
+                if (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
+                    let needs_change = match op {
+                        ReprotContOp::SetLeaf(leaf_template) => {
+                            ((g0 & (PTE_ADDR_MASK | PTE_CONT)) | leaf_template) != g0
+                        }
+                        ReprotContOp::DowngradeCached => (g0 & ATTR_MASK) == PTE_ATTR_CACHED,
+                    };
+                    if !needs_change {
+                        if matches!(op, ReprotContOp::SetLeaf(_)) {
+                            rewritten += (g_end - pos) as u64;
+                        }
+                        pos = g_end;
+                        continue;
+                    }
+                    if batch_len == BBM_CONT_BATCH {
+                        self.flush_reprot_cont_batch(
+                            op,
+                            &batch_tbl[..batch_len],
+                            &batch_g0[..batch_len],
+                            &batch_span[..batch_len],
+                        );
+                        batch_len = 0;
+                        shim::cond_resched();
+                    }
+                    self.break_cont_group_nodsb(tbl, g_base);
+                    batch_tbl[batch_len] = tbl;
+                    batch_g0[batch_len] = g0;
+                    batch_span[batch_len] = (pos as u32) | ((g_end as u32) << 16);
+                    batch_len += 1;
+                    rewritten += (g_end - pos) as u64;
+                    pos = g_end;
+                    continue;
+                }
+                let mut dirty = 0u16;
+                let mut first_dirty = 0usize;
+                let mut last_dirty = 0usize;
+                for slot in pos..g_end {
+                    // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
+                    let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
+                    let new_pte = match op {
+                        ReprotContOp::SetLeaf(leaf_template) => {
+                            if (old & PTE_VALID) != 0 {
+                                Some((old & PTE_ADDR_MASK) | leaf_template)
+                            } else {
+                                None
+                            }
+                        }
+                        ReprotContOp::DowngradeCached => {
+                            if (old & PTE_VALID) != 0 && (old & ATTR_MASK) == PTE_ATTR_CACHED {
+                                Some((old & !ATTR_MASK) | PTE_ATTR_UNCACHED)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(pte) = new_pte {
+                        // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
+                        unsafe { core::ptr::write_volatile(tbl.add(slot), pte) };
+                        if dirty == 0 {
+                            first_dirty = slot;
+                        }
+                        last_dirty = slot;
+                        dirty += 1;
+                    }
+                }
+                if dirty != 0 {
+                    rewritten += u64::from(dirty);
+                    if self.clean_tables {
+                        // SAFETY: inside L3 page.
+                        self.clean_leaves(
+                            unsafe { tbl.add(first_dirty).cast::<u8>() },
+                            (last_dirty - first_dirty + 1) * 8,
+                        );
+                    }
+                }
+                pos = g_end;
+            }
+        }
+        if batch_len != 0 {
+            self.flush_reprot_cont_batch(
+                op,
+                &batch_tbl[..batch_len],
+                &batch_g0[..batch_len],
+                &batch_span[..batch_len],
+            );
+        }
+        rewritten
+    }
+
     /// Rewrite the valid user leaves of `[va, va + size)` with `prot`, keeping the pages they map,
     /// as stock's `reprot_pages` (pgtable.rs:1338-1360) does for the uncached downgrade of a
     /// GPU-cached leaf before it is unmapped. Each L3 table's modified span is cleaned once,
@@ -1690,6 +2020,9 @@ impl PgTable {
         }
         let leaf_template = self.store_pte(encode_user_pte(0, prot));
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        if self.cont_blocks != 0 {
+            return self.reprot_cont_range(va, total_pages, ReprotContOp::SetLeaf(leaf_template));
+        }
         let mut idx = 0usize;
         let mut rewritten = 0u64;
         while idx < total_pages {
@@ -1709,76 +2042,6 @@ impl PgTable {
                 continue;
             };
             if tbl.is_null() || prev_mapped == 0 {
-                continue;
-            }
-            if self.cont_blocks != 0 {
-                let mut pos = l3;
-                let end = l3 + run;
-                while pos < end {
-                    let g_base = pos & !(CONT_PAGES - 1);
-                    let g_end = (g_base + CONT_PAGES).min(end);
-                    let whole = pos == g_base && g_end == g_base + CONT_PAGES;
-                    // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
-                    let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
-                    if (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
-                        if whole {
-                            let new0 = (g0 & (PTE_ADDR_MASK | PTE_CONT)) | leaf_template;
-                            if new0 != g0 {
-                                self.bbm_break_cont_group(tbl, g_base);
-                                for k in 0..CONT_PAGES {
-                                    // SAFETY: `g_base + k < PT_ENTRIES`.
-                                    unsafe {
-                                        core::ptr::write_volatile(
-                                            tbl.add(g_base + k),
-                                            new0 + (k as u64) * (PAGE_SIZE as u64),
-                                        )
-                                    };
-                                }
-                                if self.clean_tables {
-                                    // SAFETY: inside L3 page.
-                                    self.clean_leaves(
-                                        unsafe { tbl.add(g_base).cast::<u8>() },
-                                        CONT_PAGES * 8,
-                                    );
-                                }
-                                shim::dsb_sy();
-                                self.need_full_tlbi = true;
-                            }
-                            rewritten += CONT_PAGES as u64;
-                            pos = g_end;
-                            continue;
-                        }
-                        self.bbm_split_cont_group(tbl, g_base);
-                    }
-                    let mut dirty = 0u16;
-                    let mut first_dirty = 0usize;
-                    let mut last_dirty = 0usize;
-                    for slot in pos..g_end {
-                        // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
-                        let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
-                        if (old & PTE_VALID) != 0 {
-                            let pte = (old & PTE_ADDR_MASK) | leaf_template;
-                            // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
-                            unsafe { core::ptr::write_volatile(tbl.add(slot), pte) };
-                            if dirty == 0 {
-                                first_dirty = slot;
-                            }
-                            last_dirty = slot;
-                            dirty += 1;
-                        }
-                    }
-                    if dirty != 0 {
-                        rewritten += u64::from(dirty);
-                        if self.clean_tables {
-                            // SAFETY: inside L3 page.
-                            self.clean_leaves(
-                                unsafe { tbl.add(first_dirty).cast::<u8>() },
-                                (last_dirty - first_dirty + 1) * 8,
-                            );
-                        }
-                    }
-                    pos = g_end;
-                }
                 continue;
             }
             let mut rewritten_in_l3 = 0u16;
@@ -1826,6 +2089,9 @@ impl PgTable {
             return 0;
         }
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        if self.cont_blocks != 0 {
+            return self.reprot_cont_range(va, total_pages, ReprotContOp::DowngradeCached);
+        }
         let mut idx = 0usize;
         let mut rewritten = 0u64;
         while idx < total_pages {
@@ -1845,78 +2111,6 @@ impl PgTable {
                 continue;
             };
             if tbl.is_null() || prev_mapped == 0 {
-                continue;
-            }
-            if self.cont_blocks != 0 {
-                let mut pos = l3;
-                let end = l3 + run;
-                while pos < end {
-                    let g_base = pos & !(CONT_PAGES - 1);
-                    let g_end = (g_base + CONT_PAGES).min(end);
-                    let whole = pos == g_base && g_end == g_base + CONT_PAGES;
-                    // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
-                    let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
-                    if (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
-                        if (g0 & ATTR_MASK) != PTE_ATTR_CACHED {
-                            pos = g_end;
-                            continue;
-                        }
-                        if whole {
-                            let new0 = (g0 & !ATTR_MASK) | PTE_ATTR_UNCACHED;
-                            self.bbm_break_cont_group(tbl, g_base);
-                            for k in 0..CONT_PAGES {
-                                // SAFETY: `g_base + k < PT_ENTRIES`.
-                                unsafe {
-                                    core::ptr::write_volatile(
-                                        tbl.add(g_base + k),
-                                        new0 + (k as u64) * (PAGE_SIZE as u64),
-                                    )
-                                };
-                            }
-                            if self.clean_tables {
-                                // SAFETY: inside L3 page.
-                                self.clean_leaves(
-                                    unsafe { tbl.add(g_base).cast::<u8>() },
-                                    CONT_PAGES * 8,
-                                );
-                            }
-                            shim::dsb_sy();
-                            self.need_full_tlbi = true;
-                            rewritten += CONT_PAGES as u64;
-                            pos = g_end;
-                            continue;
-                        }
-                        self.bbm_split_cont_group(tbl, g_base);
-                    }
-                    let mut dirty = 0u16;
-                    let mut first_dirty = 0usize;
-                    let mut last_dirty = 0usize;
-                    for slot in pos..g_end {
-                        // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
-                        let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
-                        if (old & PTE_VALID) != 0 && (old & ATTR_MASK) == PTE_ATTR_CACHED {
-                            let pte = (old & !ATTR_MASK) | PTE_ATTR_UNCACHED;
-                            // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
-                            unsafe { core::ptr::write_volatile(tbl.add(slot), pte) };
-                            if dirty == 0 {
-                                first_dirty = slot;
-                            }
-                            last_dirty = slot;
-                            dirty += 1;
-                        }
-                    }
-                    if dirty != 0 {
-                        rewritten += u64::from(dirty);
-                        if self.clean_tables {
-                            // SAFETY: inside L3 page.
-                            self.clean_leaves(
-                                unsafe { tbl.add(first_dirty).cast::<u8>() },
-                                (last_dirty - first_dirty + 1) * 8,
-                            );
-                        }
-                    }
-                    pos = g_end;
-                }
                 continue;
             }
             let mut seen_valid = 0u16;
@@ -1959,6 +2153,171 @@ impl PgTable {
         rewritten
     }
 
+    /// Outlined `clear_range` path when `self.cont_blocks != 0`: breaks any partial head/tail
+    /// `PTE_CONT` boundary groups together under one `bbm_tlbi()`, restores only their untouched
+    /// sibling pages, then clears all remaining whole `PTE_CONT` groups and non-`PTE_CONT` leaves.
+    #[inline(never)]
+    fn clear_range_cont(&mut self, va: u64, total_pages: usize) -> u64 {
+        let pg = PAGE_SIZE as u64;
+        let mut unmapped = 0u64;
+
+        /* Check at most two partial boundary groups (head and tail) upfront so both share one
+         * `bbm_tlbi()` and untouched siblings are restored before clearing the interior. */
+        let mut splits: [Option<PartialContSplit>; 2] = [None; 2];
+        let mut split_count = 0usize;
+
+        let head_l1 = ((va >> L1_SHIFT) as usize) & (self.l1_count - 1);
+        let head_l2 = ((va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+        let head_l3 = ((va >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+        let head_g_base = head_l3 & !(CONT_PAGES - 1);
+        let head_g_end = head_l3 + (head_g_base + CONT_PAGES - head_l3).min(total_pages);
+        let head_partial = head_l3 != head_g_base || head_g_end != head_g_base + CONT_PAGES;
+
+        let last_va = va + ((total_pages - 1) as u64) * pg;
+        let tail_l1 = ((last_va >> L1_SHIFT) as usize) & (self.l1_count - 1);
+        let tail_l2 = ((last_va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+        let tail_l3 = ((last_va >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+        let tail_g_base = tail_l3 & !(CONT_PAGES - 1);
+        let tail_g_end = tail_l3 + 1;
+        let tail_distinct = (tail_l1, tail_l2, tail_g_base) != (head_l1, head_l2, head_g_base);
+        let tail_partial = tail_distinct && tail_g_end != tail_g_base + CONT_PAGES;
+
+        let candidates = [
+            head_partial.then_some((head_l1, head_l2, head_g_base, head_l3, head_g_end)),
+            tail_partial.then_some((tail_l1, tail_l2, tail_g_base, tail_g_base, tail_g_end)),
+        ];
+        for (l1, l2, g_base, pos, g_end) in candidates.into_iter().flatten() {
+            let (tbl, prev_mapped) = match self.l2[l1].as_ref() {
+                Some(entry) => (entry.l3_cpu[l2], entry.l3_mapped[l2]),
+                None => (core::ptr::null_mut(), 0),
+            };
+            if tbl.is_null() || prev_mapped == 0 {
+                continue;
+            }
+            // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
+            let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
+            if (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
+                self.break_cont_group_nodsb(tbl, g_base);
+                if let Some(entry) = self.l2[l1].as_mut() {
+                    entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_sub(CONT_PAGES as u16);
+                }
+                self.cont_blocks = self.cont_blocks.saturating_sub(1);
+                shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
+                shim::uat_stat_add(UAT_STAT_CONT_SPLITS, 1);
+                unmapped += (g_end - pos) as u64;
+                splits[split_count] = Some(PartialContSplit {
+                    tbl,
+                    l1,
+                    l2,
+                    g_base,
+                    pos,
+                    g_end,
+                    old0: g0 & !PTE_CONT,
+                });
+                split_count += 1;
+            }
+        }
+        if split_count != 0 {
+            self.bbm_tlbi();
+            self.restore_partial_cont_splits(&splits[..split_count]);
+            self.need_full_tlbi = true;
+        }
+
+        let mut idx = 0usize;
+        while idx < total_pages {
+            if idx != 0 {
+                shim::cond_resched();
+            }
+            let cur = va + (idx as u64) * pg;
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            idx += run;
+            let consts = self.const_l3;
+            let Some(entry) = self.l2[l1].as_mut() else {
+                continue;
+            };
+            let tbl = entry.l3_cpu[l2];
+            if tbl.is_null() {
+                if Self::const_of(&consts, tbl, entry.l3_dma(l2)).is_none() {
+                    continue;
+                }
+                if run != PT_ENTRIES {
+                    kernel::pr_warn_once!("drm_aurora: partial clear of a constant slot\n");
+                    continue;
+                }
+                // SAFETY: `l2 < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
+                unsafe { core::ptr::write_volatile(entry.cpu.add(l2), 0) };
+                if self.clean_tables {
+                    // SAFETY: inside the L2 page.
+                    shim::clean_range_nodsb(unsafe { entry.cpu.add(l2).cast::<u8>() }, 8);
+                }
+                entry.active_l3 = entry.active_l3.saturating_sub(1);
+                unmapped += u64::from(entry.l3_mapped[l2]);
+                entry.l3_mapped[l2] = 0;
+                continue;
+            }
+            let prev_mapped = entry.l3_mapped[l2];
+            if prev_mapped == 0 {
+                continue;
+            }
+            let mut pos = l3;
+            let end = l3 + run;
+            while pos < end {
+                let g_base = pos & !(CONT_PAGES - 1);
+                let g_end = (g_base + CONT_PAGES).min(end);
+                let whole = pos == g_base && g_end == g_base + CONT_PAGES;
+                // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
+                let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
+                if whole && (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
+                    self.break_cont_group_nodsb(tbl, g_base);
+                    if let Some(entry) = self.l2[l1].as_mut() {
+                        entry.l3_mapped[l2] =
+                            entry.l3_mapped[l2].saturating_sub(CONT_PAGES as u16);
+                    }
+                    unmapped += CONT_PAGES as u64;
+                    self.cont_blocks = self.cont_blocks.saturating_sub(1);
+                    shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
+                    self.need_full_tlbi = true;
+                    pos = g_end;
+                    continue;
+                }
+                let mut cleared = 0u16;
+                let mut first_dirty = 0usize;
+                let mut last_dirty = 0usize;
+                for slot in pos..g_end {
+                    // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
+                    let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
+                    if (old & PTE_VALID) != 0 {
+                        // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
+                        unsafe { core::ptr::write_volatile(tbl.add(slot), 0) };
+                        if cleared == 0 {
+                            first_dirty = slot;
+                        }
+                        last_dirty = slot;
+                        cleared += 1;
+                    }
+                }
+                if cleared != 0 {
+                    if let Some(entry) = self.l2[l1].as_mut() {
+                        entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_sub(cleared);
+                    }
+                    unmapped += u64::from(cleared);
+                    if self.clean_tables {
+                        // SAFETY: inside L3 page.
+                        self.clean_leaves(
+                            unsafe { tbl.add(first_dirty).cast::<u8>() },
+                            (last_dirty - first_dirty + 1) * 8,
+                        );
+                    }
+                }
+                pos = g_end;
+            }
+        }
+        unmapped
+    }
+
     /// `unmap_range` without freeing empty tables: within a VM_BIND batch a later op may
     /// write into a table an earlier one emptied (`bind_batch` reclaims once at the end).
     pub(crate) fn clear_range(&mut self, va: u64, size: u64) -> u64 {
@@ -1967,6 +2326,9 @@ impl PgTable {
             return 0;
         }
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        if self.cont_blocks != 0 {
+            return self.clear_range_cont(va, total_pages);
+        }
         let mut idx = 0usize;
         let mut unmapped = 0u64;
         while idx < total_pages {
@@ -2007,74 +2369,6 @@ impl PgTable {
             }
             let prev_mapped = entry.l3_mapped[l2];
             if prev_mapped == 0 {
-                continue;
-            }
-            if self.cont_blocks != 0 {
-                let mut pos = l3;
-                let end = l3 + run;
-                while pos < end {
-                    let g_base = pos & !(CONT_PAGES - 1);
-                    let g_end = (g_base + CONT_PAGES).min(end);
-                    let whole = pos == g_base && g_end == g_base + CONT_PAGES;
-                    // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
-                    let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
-                    if (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
-                        if whole {
-                            for k in 0..CONT_PAGES {
-                                // SAFETY: `g_base + k < PT_ENTRIES`.
-                                unsafe { core::ptr::write_volatile(tbl.add(g_base + k), 0) };
-                            }
-                            if self.clean_tables {
-                                // SAFETY: inside L3 page.
-                                self.clean_leaves(
-                                    unsafe { tbl.add(g_base).cast::<u8>() },
-                                    CONT_PAGES * 8,
-                                );
-                            }
-                            if let Some(entry) = self.l2[l1].as_mut() {
-                                entry.l3_mapped[l2] =
-                                    entry.l3_mapped[l2].saturating_sub(CONT_PAGES as u16);
-                            }
-                            unmapped += CONT_PAGES as u64;
-                            self.cont_blocks = self.cont_blocks.saturating_sub(1);
-                            shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
-                            self.need_full_tlbi = true;
-                            pos = g_end;
-                            continue;
-                        }
-                        self.bbm_split_cont_group(tbl, g_base);
-                    }
-                    let mut cleared = 0u16;
-                    let mut first_dirty = 0usize;
-                    let mut last_dirty = 0usize;
-                    for slot in pos..g_end {
-                        // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
-                        let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
-                        if (old & PTE_VALID) != 0 {
-                            // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
-                            unsafe { core::ptr::write_volatile(tbl.add(slot), 0) };
-                            if cleared == 0 {
-                                first_dirty = slot;
-                            }
-                            last_dirty = slot;
-                            cleared += 1;
-                        }
-                    }
-                    if cleared != 0 {
-                        if let Some(entry) = self.l2[l1].as_mut() {
-                            entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_sub(cleared);
-                        }
-                        unmapped += u64::from(cleared);
-                        if self.clean_tables {
-                            // SAFETY: inside L3 page.
-                            self.clean_leaves(
-                                unsafe { tbl.add(first_dirty).cast::<u8>() },
-                                (last_dirty - first_dirty + 1) * 8,
-                            );
-                        }
-                    }
-                    pos = g_end;
-                }
                 continue;
             }
             if prev_mapped == PT_ENTRIES as u16 {
@@ -3887,7 +4181,9 @@ mod tests {
             crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS),
             base_blocks + 2
         );
-        assert!(pt.take_need_full_tlbi());
+        /* Fresh invalid -> valid PTE_CONT map must not force full TLBI (preserves defer_tlbi). */
+        assert!(!pt.take_need_full_tlbi());
+        assert_eq!(pt.bbm_tlbi_calls, 0);
         assert_ne!(pt.lookup(va) & PTE_CONT, 0);
         assert_ne!(pt.lookup(va + (CONT_PAGES as u64 - 1) * PG) & PTE_CONT, 0);
 
@@ -3930,15 +4226,23 @@ mod tests {
             crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS),
             base_blocks + 1
         );
+        assert!(pt.take_need_full_tlbi());
         assert_eq!(pt.lookup(va) & PTE_CONT, 0);
         assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, pa3);
         assert_ne!(pt.lookup(va + CONT_SIZE) & PTE_CONT, 0);
 
-        /* Re-enable and re-establish group 0, then verify partial reprot splits group 0 only. */
+        /* Re-enable and re-establish group 0, then verify no-op partial reprot does not split,
+         * while attribute-changing partial reprot splits group 0 only. */
         pt.force_cont = Some(true);
         pt.write_user(va, CONT_SIZE, VM_RW | VM_CA, |i| pa + (i as u64) * PG);
         assert_eq!(pt.cont_blocks, 2);
         assert!(pt.take_need_full_tlbi());
+        let before_noop = pt.bbm_tlbi_calls;
+        assert_eq!(pt.reprot_user(va, PG, VM_RW | VM_CA), 1);
+        assert_eq!(pt.bbm_tlbi_calls, before_noop);
+        assert_eq!(pt.cont_blocks, 2);
+        assert_ne!(pt.lookup(va) & PTE_CONT, 0);
+        assert!(!pt.take_need_full_tlbi());
         assert_eq!(pt.reprot_user(va, PG, VM_RO | VM_CA), 1);
         assert_eq!(pt.cont_blocks, 1);
         assert_eq!(pt.lookup(va) & PTE_CONT, 0);
@@ -4022,6 +4326,274 @@ mod tests {
             crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS),
             base_blocks
         );
+    }
+
+    #[test]
+    fn test_cont_pte_bbm_batching_and_defer_tlbi() {
+        use super::{
+            CONT_PAGES, CONT_SIZE, PTE_ADDR_MASK, PTE_ATTR_CACHED, PTE_ATTR_UNCACHED, PTE_CONT,
+            UAT_STAT_BBM_TLBI,
+        };
+        use core::cell::Cell;
+
+        const ATTR_MASK: u64 = 3 << 2;
+        const GROUPS: u64 = 20; /* 40 MiB: spans two 32 MiB L3 tables. */
+
+        struct HookCtx {
+            base_va: u64,
+            groups: u64,
+            sentinel_va: u64,
+            saw_all_broken: Cell<bool>,
+            saw_sentinel_intact: Cell<bool>,
+            invocations: Cell<usize>,
+        }
+
+        fn check_broken_at_tlbi(raw: *const (), pt: &PgTable) {
+            // SAFETY: `raw` points to a live stack `HookCtx` for the duration of the call.
+            let ctx = unsafe { &*raw.cast::<HookCtx>() };
+            ctx.invocations.set(ctx.invocations.get() + 1);
+            let mut all_broken = true;
+            for g in 0..ctx.groups {
+                let gva = ctx.base_va + g * CONT_SIZE;
+                if pt.lookup(gva) != 0 || pt.lookup(gva + (CONT_PAGES as u64 - 1) * PG) != 0 {
+                    all_broken = false;
+                }
+            }
+            ctx.saw_all_broken.set(ctx.saw_all_broken.get() && all_broken);
+            let sent = pt.lookup(ctx.sentinel_va);
+            ctx.saw_sentinel_intact
+                .set(ctx.saw_sentinel_intact.get() && (sent & PTE_CONT) != 0);
+        }
+
+        let mut pt = PgTable::new_user(core::ptr::null_mut()).unwrap();
+        pt.native_gpu = true;
+        pt.force_cont = Some(true);
+        pt.live_asid = 3;
+
+        /* Layout: [sentinel (2 MiB)] [20 contiguous groups (40 MiB)] */
+        let sentinel_va = 0x10_0000_0000u64;
+        let va = sentinel_va + CONT_SIZE;
+        let sentinel_pa = 0x4000_0000u64;
+        let pa = 0x4400_0000u64;
+        let pa2 = 0x4800_0000u64;
+        let scratch_pa = 0x5000_0000u64;
+
+        assert!(pt.prepare(sentinel_va, (GROUPS + 1) * CONT_SIZE).is_ok());
+
+        /* 1. Fresh PTE_CONT map (including into a shared L3 that already holds sentinel):
+         *    0 BBM TLBIs, need_full_tlbi remains false (preserves defer_tlbi). */
+        let stat0 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        pt.write_user(sentinel_va, CONT_SIZE, VM_RW | VM_CA, |i| {
+            sentinel_pa + (i as u64) * PG
+        });
+        assert_eq!(pt.bbm_tlbi_calls, 0);
+        assert!(!pt.take_need_full_tlbi());
+
+        pt.write_user(va, GROUPS * CONT_SIZE, VM_RW | VM_CA, |i| {
+            pa + (i as u64) * PG
+        });
+        assert_eq!(pt.cont_blocks, (GROUPS + 1) as u32);
+        assert_eq!(pt.bbm_tlbi_calls, 0);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), stat0);
+        assert!(!pt.take_need_full_tlbi());
+
+        /* 2. Batched reprot_user across 20 groups spanning 2 L3 tables:
+         *    exactly 1 BBM TLBI, all 20 groups observed broken (0) at the TLBI point,
+         *    sentinel group intact throughout. */
+        let ctx = HookCtx {
+            base_va: va,
+            groups: GROUPS,
+            sentinel_va,
+            saw_all_broken: Cell::new(true),
+            saw_sentinel_intact: Cell::new(true),
+            invocations: Cell::new(0),
+        };
+        pt.bbm_tlbi_hook = Some(((&ctx as *const HookCtx).cast::<()>(), check_broken_at_tlbi));
+        let stat_before = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        assert_eq!(
+            pt.reprot_user(va, GROUPS * CONT_SIZE, VM_RO | VM_CA),
+            GROUPS * (CONT_PAGES as u64)
+        );
+        pt.bbm_tlbi_hook = None;
+        assert_eq!(ctx.invocations.get(), 1);
+        assert!(ctx.saw_all_broken.get());
+        assert!(ctx.saw_sentinel_intact.get());
+        assert_eq!(pt.bbm_tlbi_calls, 1);
+        assert_eq!(
+            crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI),
+            stat_before + 1
+        );
+        assert_eq!(pt.cont_blocks, (GROUPS + 1) as u32);
+        assert!(pt.take_need_full_tlbi());
+        let want_ro_ca = pt.store_pte(encode_user_pte(0, VM_RO | VM_CA)) | PTE_CONT;
+        for g in 0..GROUPS {
+            let gva = va + g * CONT_SIZE;
+            let gpa = pa + g * CONT_SIZE;
+            assert_eq!(pt.lookup(gva), gpa | want_ro_ca);
+            assert_eq!(
+                pt.lookup(gva + (CONT_PAGES as u64 - 1) * PG),
+                (gpa + (CONT_PAGES as u64 - 1) * PG) | want_ro_ca
+            );
+        }
+
+        /* 3. Batched downgrade_cached_range with partial head + 18 whole interior + partial tail
+         *    spanning 2 L3 tables: exactly 1 BBM TLBI, all 20 groups broken at TLBI point. */
+        let ctx = HookCtx {
+            base_va: va,
+            groups: GROUPS,
+            sentinel_va,
+            saw_all_broken: Cell::new(true),
+            saw_sentinel_intact: Cell::new(true),
+            invocations: Cell::new(0),
+        };
+        pt.bbm_tlbi_hook = Some(((&ctx as *const HookCtx).cast::<()>(), check_broken_at_tlbi));
+        let dg_calls_before = pt.bbm_tlbi_calls;
+        let dg_size = GROUPS * CONT_SIZE - 2 * PG;
+        assert_eq!(
+            pt.downgrade_cached_range(va + PG, dg_size),
+            GROUPS * (CONT_PAGES as u64) - 2
+        );
+        pt.bbm_tlbi_hook = None;
+        assert_eq!(ctx.invocations.get(), 1);
+        assert!(ctx.saw_all_broken.get());
+        assert!(ctx.saw_sentinel_intact.get());
+        assert_eq!(pt.bbm_tlbi_calls, dg_calls_before + 1);
+        /* Head and tail groups split; 18 interior + 1 sentinel stay PTE_CONT. */
+        assert_eq!(pt.cont_blocks, (GROUPS - 1) as u32);
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & ATTR_MASK, PTE_ATTR_CACHED);
+        assert_eq!(pt.lookup(va + PG) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + PG) & ATTR_MASK, PTE_ATTR_UNCACHED);
+        assert_ne!(pt.lookup(va + CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + CONT_SIZE) & ATTR_MASK, PTE_ATTR_UNCACHED);
+        let tail_last = va + GROUPS * CONT_SIZE - PG;
+        assert_eq!(pt.lookup(tail_last - PG) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(tail_last - PG) & ATTR_MASK, PTE_ATTR_UNCACHED);
+        assert_eq!(pt.lookup(tail_last) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(tail_last) & ATTR_MASK, PTE_ATTR_CACHED);
+        assert!(pt.take_need_full_tlbi());
+
+        /* 4. Batched live write_user overwrite across all 20 groups (mixing non-cont head/tail
+         *    and 18 live PTE_CONT interior groups): exactly 1 BBM TLBI, live_asid != 0 leaves
+         *    need_full_tlbi false because inline BBM TLBI already flushed the ASID. */
+        let ctx = HookCtx {
+            base_va: va,
+            groups: GROUPS,
+            sentinel_va,
+            saw_all_broken: Cell::new(true),
+            saw_sentinel_intact: Cell::new(true),
+            invocations: Cell::new(0),
+        };
+        pt.bbm_tlbi_hook = Some(((&ctx as *const HookCtx).cast::<()>(), check_broken_at_tlbi));
+        let wr_calls_before = pt.bbm_tlbi_calls;
+        pt.write_user(va, GROUPS * CONT_SIZE, VM_RW | VM_CA, |i| {
+            pa2 + (i as u64) * PG
+        });
+        pt.bbm_tlbi_hook = None;
+        assert_eq!(ctx.invocations.get(), 1);
+        assert!(ctx.saw_all_broken.get());
+        assert!(ctx.saw_sentinel_intact.get());
+        assert_eq!(pt.bbm_tlbi_calls, wr_calls_before + 1);
+        assert_eq!(pt.cont_blocks, (GROUPS + 1) as u32);
+        assert!(!pt.take_need_full_tlbi());
+        assert_eq!(pt.l3_mapped_of(sentinel_va), PT_ENTRIES as u16);
+        assert_eq!(pt.l3_mapped_of(va + 15 * CONT_SIZE), (5 * CONT_PAGES) as u16);
+
+        /* 5. Batched live scratch eviction (repeated single PA across 20 PTE_CONT groups):
+         *    exactly 1 BBM TLBI instead of 20. */
+        let ctx = HookCtx {
+            base_va: va,
+            groups: GROUPS,
+            sentinel_va,
+            saw_all_broken: Cell::new(true),
+            saw_sentinel_intact: Cell::new(true),
+            invocations: Cell::new(0),
+        };
+        pt.bbm_tlbi_hook = Some(((&ctx as *const HookCtx).cast::<()>(), check_broken_at_tlbi));
+        let ev_calls_before = pt.bbm_tlbi_calls;
+        pt.write_user(va, GROUPS * CONT_SIZE, VM_RW, |_| scratch_pa);
+        pt.bbm_tlbi_hook = None;
+        assert_eq!(ctx.invocations.get(), 1);
+        assert!(ctx.saw_all_broken.get());
+        assert!(ctx.saw_sentinel_intact.get());
+        assert_eq!(pt.bbm_tlbi_calls, ev_calls_before + 1);
+        assert_eq!(pt.cont_blocks, 1); /* Only sentinel remains PTE_CONT. */
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, scratch_pa);
+        assert_eq!(pt.lookup(va + (GROUPS - 1) * CONT_SIZE) & PTE_ADDR_MASK, scratch_pa);
+
+        /* 6. Batched write_user partial overwrite (partial head + 2 whole interior + partial tail
+         *    over 4 live PTE_CONT groups): exactly 1 BBM TLBI, untouched head/tail siblings kept
+         *    without PTE_CONT, interior groups promoted to PTE_CONT with pa2. */
+        pt.write_user(va, 4 * CONT_SIZE, VM_RW | VM_CA, |i| pa + (i as u64) * PG);
+        assert_eq!(pt.cont_blocks, 5);
+        let ctx = HookCtx {
+            base_va: va,
+            groups: 4,
+            sentinel_va,
+            saw_all_broken: Cell::new(true),
+            saw_sentinel_intact: Cell::new(true),
+            invocations: Cell::new(0),
+        };
+        pt.bbm_tlbi_hook = Some(((&ctx as *const HookCtx).cast::<()>(), check_broken_at_tlbi));
+        let pwr_calls_before = pt.bbm_tlbi_calls;
+        pt.write_user(va + PG, 4 * CONT_SIZE - 2 * PG, VM_RW | VM_CA, |i| {
+            pa2 + PG + (i as u64) * PG
+        });
+        pt.bbm_tlbi_hook = None;
+        assert_eq!(ctx.invocations.get(), 1);
+        assert!(ctx.saw_all_broken.get());
+        assert!(ctx.saw_sentinel_intact.get());
+        assert_eq!(pt.bbm_tlbi_calls, pwr_calls_before + 1);
+        /* 2 interior groups + sentinel stay PTE_CONT; head and tail groups split. */
+        assert_eq!(pt.cont_blocks, 3);
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, pa);
+        assert_eq!(pt.lookup(va + PG) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + PG) & PTE_ADDR_MASK, pa2 + PG);
+        assert_ne!(pt.lookup(va + CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + CONT_SIZE) & PTE_ADDR_MASK, pa2 + CONT_SIZE);
+        assert_eq!(pt.lookup(va + 4 * CONT_SIZE - 2 * PG) & PTE_CONT, 0);
+        assert_eq!(
+            pt.lookup(va + 4 * CONT_SIZE - 2 * PG) & PTE_ADDR_MASK,
+            pa2 + 4 * CONT_SIZE - 2 * PG
+        );
+        assert_eq!(pt.lookup(va + 4 * CONT_SIZE - PG) & PTE_CONT, 0);
+        assert_eq!(
+            pt.lookup(va + 4 * CONT_SIZE - PG) & PTE_ADDR_MASK,
+            pa + 4 * CONT_SIZE - PG
+        );
+
+        /* 7. Batched clear_range with BOTH partial head and partial tail PTE_CONT splits:
+         *    re-establish 4 PTE_CONT groups and clear [va + PG, va + 4*CONT_SIZE - PG) ->
+         *    exactly 1 BBM TLBI for both boundary splits, untouched siblings preserved. */
+        pt.write_user(va, 4 * CONT_SIZE, VM_RW | VM_CA, |i| pa + (i as u64) * PG);
+        assert_eq!(pt.cont_blocks, 5);
+        let _ = pt.take_need_full_tlbi();
+        let cl_calls_before = pt.bbm_tlbi_calls;
+        assert_eq!(
+            pt.clear_range(va + PG, 4 * CONT_SIZE - 2 * PG),
+            4 * (CONT_PAGES as u64) - 2
+        );
+        assert_eq!(pt.bbm_tlbi_calls, cl_calls_before + 1);
+        assert_eq!(pt.cont_blocks, 1); /* Only sentinel remains PTE_CONT. */
+        assert!(pt.take_need_full_tlbi());
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, pa);
+        assert_eq!(pt.lookup(va + PG), 0);
+        assert_eq!(pt.lookup(va + CONT_SIZE), 0);
+        assert_eq!(pt.lookup(va + 4 * CONT_SIZE - 2 * PG), 0);
+        assert_eq!(pt.lookup(va + 4 * CONT_SIZE - PG) & PTE_CONT, 0);
+        assert_eq!(
+            pt.lookup(va + 4 * CONT_SIZE - PG) & PTE_ADDR_MASK,
+            pa + 4 * CONT_SIZE - PG
+        );
+
+        assert_eq!(
+            pt.unmap_range(sentinel_va, (GROUPS + 1) * CONT_SIZE),
+            (GROUPS - 3) * (CONT_PAGES as u64) + 2
+        );
+        free_pt(&mut pt);
     }
 
     #[test]
