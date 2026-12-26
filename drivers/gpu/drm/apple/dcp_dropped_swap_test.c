@@ -1651,6 +1651,46 @@ static void atomic_sleep_v27_closed_race_no_crash_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&f->state.base.ref), 1U);
 }
 
+/*
+ * Completing a compositor presentation refreshes backlight.last_frame so
+ * dcp_backlight_frames_flow() measures idle time from vblank completion rather
+ * than commit submit, while a brightness-only swap leaves last_frame alone.
+ */
+static void present_complete_refreshes_last_frame_test(struct kunit *test)
+{
+	struct dropped_test *t = dropped_test_init(test, DCP_FIRMWARE_V_27_0,
+						   DCP_IOMFB_METHODS_DEFAULT);
+	struct apple_dcp *dcp = &t->dcp;
+	ktime_t stale = ktime_sub_ms(ktime_get(), 500);
+	ktime_t after_frame;
+
+	WRITE_ONCE(dcp->backlight.last_frame, stale);
+	t->present[0].transaction.presentation = true;
+	dropped_test_present(test, t, 0, &t->fb[1]);
+	KUNIT_ASSERT_EQ(test, iomfb_queue_callback(dcp, stalled_late_deliver_cb,
+						   &t->present[0].swap_id,
+						   sizeof(t->present[0].swap_id),
+						   NULL), 0);
+	flush_work(&dcp->iomfb.callback_work);
+	after_frame = READ_ONCE(dcp->backlight.last_frame);
+	KUNIT_EXPECT_GT(test, ktime_to_ns(after_frame), ktime_to_ns(stale));
+	KUNIT_EXPECT_TRUE(test, t->present[0].released);
+
+	/* Brightness-only swaps must not keep frames_flow alive on a still screen. */
+	WRITE_ONCE(dcp->backlight.last_frame, stale);
+	t->present[1].transaction.presentation = true;
+	t->present[1].transaction.brightness_only = true;
+	dropped_test_present(test, t, 1, &t->fb[2]);
+	KUNIT_ASSERT_EQ(test, iomfb_queue_callback(dcp, stalled_late_deliver_cb,
+						   &t->present[1].swap_id,
+						   sizeof(t->present[1].swap_id),
+						   NULL), 0);
+	flush_work(&dcp->iomfb.callback_work);
+	KUNIT_EXPECT_EQ(test, ktime_to_ns(READ_ONCE(dcp->backlight.last_frame)),
+			ktime_to_ns(stale));
+	KUNIT_EXPECT_TRUE(test, t->present[1].released);
+}
+
 static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(desktop_present_completion_test),
 	KUNIT_CASE(takeover_adopt_watched_test),
@@ -1686,6 +1726,7 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(stalled_present_full_late_completion_test),
 	KUNIT_CASE(unplugged_combined_retire_guards_test),
 	KUNIT_CASE(atomic_sleep_v27_closed_race_no_crash_test),
+	KUNIT_CASE(present_complete_refreshes_last_frame_test),
 	{}
 };
 
