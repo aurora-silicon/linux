@@ -313,6 +313,7 @@ struct hibernation_backstop {
 	void (*disarm)(void);
 };
 static const struct hibernation_backstop *mock_backstop;
+/* Set while a restore is pending (resume= or a /sys/power/resume write in flight). */
 static bool mock_resume_pending;
 static inline bool pm_hibernate_resume_pending(void) { return mock_resume_pending; }
 static inline void hibernation_set_backstop(const struct hibernation_backstop *b)
@@ -610,14 +611,6 @@ static void *dev_get_drvdata(struct device *dev)
 static bool is_kdump_kernel(void)
 {
 	return mock_kdump;
-}
-
-/* Set while a restore is pending (resume= or a /sys/power/resume write in flight). */
-static bool mock_resume_pending;
-
-static bool pm_hibernate_resume_pending(void)
-{
-	return mock_resume_pending;
 }
 
 static bool pm_hibernate_backstop_pending(void)
