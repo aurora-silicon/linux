@@ -65,17 +65,27 @@ struct tb_dma_port {
 static bool dma_port_match(const struct tb_cfg_request *req,
 			   const struct ctl_pkg *pkg)
 {
-	u64 route;
+	u64 route, req_route, mask;
 
 	if (pkg->frame.size < sizeof(struct tb_cfg_header))
 		return false;
 
 	route = tb_cfg_get_route(pkg->buffer) & ~BIT_ULL(63);
-	if (route != tb_cfg_get_route(req->request))
-		return false;
+	req_route = tb_cfg_get_route(req->request);
 
-	if (pkg->frame.eof == TB_CFG_PKG_ERROR)
-		return pkg->frame.size >= sizeof(struct cfg_error_pkg);
+	/*
+	 * An error may come from the target or from a router on the way to
+	 * it: if the target was unplugged or its port is locked, the router
+	 * above it answers with its own route.
+	 */
+	if (pkg->frame.eof == TB_CFG_PKG_ERROR) {
+		mask = BIT_ULL(tb_route_length(route) * TB_ROUTE_SHIFT) - 1;
+		return pkg->frame.size >= sizeof(struct cfg_error_pkg) &&
+		       route == (req_route & mask);
+	}
+
+	if (route != req_route)
+		return false;
 	if (pkg->frame.eof != req->response_type)
 		return false;
 	if (pkg->frame.size != req->response_size)
@@ -689,7 +699,24 @@ static void tb_dma_port_test_match_and_copy(struct kunit *test)
 	pkg.frame.size = sizeof(*err_pkg);
 	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
 
+	/* Neither must one from a router behind the target. */
+	err_pkg->header = tb_cfg_make_header(0x10301);
+	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
+
+	/* Unplugged target: the router above it reports the error. */
+	err_pkg->header = tb_cfg_make_header(0x1);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->error = TB_CFG_ERROR_PORT_NOT_CONNECTED;
+	err_pkg->port = 3;
+	KUNIT_EXPECT_TRUE(test, dma_port_match(&req, &pkg));
+
+	/* The host router is on the way to every target. */
+	err_pkg->header = tb_cfg_make_header(0);
+	KUNIT_EXPECT_TRUE(test, dma_port_match(&req, &pkg));
+
 	/* Truncated packets must NOT match. */
+	err_pkg->error = TB_CFG_ERROR_LOCK;
+	err_pkg->port = 2;
 	err_pkg->header = tb_cfg_make_header(0x301);
 	err_pkg->header.unknown = BIT(9);
 	pkg.frame.size = sizeof(struct tb_cfg_header) - 1;
