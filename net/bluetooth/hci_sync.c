@@ -23,17 +23,18 @@
 static void hci_cmd_sync_complete(struct hci_dev *hdev, u8 result, u16 opcode,
 				  struct sk_buff *skb)
 {
+	struct sk_buff *old_rsp = NULL;
+	unsigned long flags;
+
 	bt_dev_dbg(hdev, "result 0x%2.2x", result);
 
 	if (READ_ONCE(hdev->req_status) != HCI_REQ_PEND)
 		return;
 
-	hdev->req_result = result;
-	WRITE_ONCE(hdev->req_status, HCI_REQ_DONE);
-
 	/* Free the request command so it is not used as response, and drop
 	 * the reference hci_cmd_sync_alloc() took on its sk, if set: the
-	 * response skb doesn't carry it.
+	 * response skb doesn't carry it. Keep req_status at HCI_REQ_PEND
+	 * until req_rsp and req_result are published under req_wait_q.lock.
 	 */
 	hci_dev_lock(hdev);
 	if (hdev->req_skb) {
@@ -46,10 +47,17 @@ static void hci_cmd_sync_complete(struct hci_dev *hdev, u8 result, u16 opcode,
 	hdev->req_skb = NULL;
 	hci_dev_unlock(hdev);
 
-	if (skb)
-		hdev->req_rsp = skb_get(skb);
+	spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+	if (hdev->req_status == HCI_REQ_PEND) {
+		hdev->req_result = result;
+		old_rsp = hdev->req_rsp;
+		hdev->req_rsp = skb ? skb_get(skb) : NULL;
+		WRITE_ONCE(hdev->req_status, HCI_REQ_DONE);
+		wake_up_locked(&hdev->req_wait_q);
+	}
+	spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
 
-	wake_up_interruptible(&hdev->req_wait_q);
+	kfree_skb(old_rsp);
 }
 
 struct sk_buff *hci_cmd_sync_alloc(struct hci_dev *hdev, u16 opcode, u32 plen,
@@ -162,7 +170,9 @@ struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
 				  struct sock *sk)
 {
 	struct hci_request req;
-	struct sk_buff *skb;
+	struct sk_buff *skb, *old_rsp;
+	unsigned long flags;
+	u32 status, result;
 	int err = 0;
 
 	bt_dev_dbg(hdev, "Opcode 0x%4.4x", opcode);
@@ -171,37 +181,57 @@ struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
 
 	hci_cmd_sync_add(&req, opcode, plen, param, event, sk);
 
+	spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+	old_rsp = hdev->req_rsp;
+	hdev->req_rsp = NULL;
+	hdev->req_result = 0;
 	WRITE_ONCE(hdev->req_status, HCI_REQ_PEND);
+	spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
+	kfree_skb(old_rsp);
 
 	err = hci_req_sync_run(&req);
-	if (err < 0)
+	if (err < 0) {
+		spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+		WRITE_ONCE(hdev->req_status, 0);
+		hdev->req_result = 0;
+		skb = hdev->req_rsp;
+		hdev->req_rsp = NULL;
+		spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
+		kfree_skb(skb);
 		return ERR_PTR(err);
+	}
 
 	err = wait_event_interruptible_timeout(hdev->req_wait_q,
 					       READ_ONCE(hdev->req_status) != HCI_REQ_PEND,
 					       timeout);
 
-	if (err == -ERESTARTSYS)
-		return ERR_PTR(-EINTR);
+	spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+	status = hdev->req_status;
+	result = hdev->req_result;
+	skb = hdev->req_rsp;
+	WRITE_ONCE(hdev->req_status, 0);
+	hdev->req_result = 0;
+	hdev->req_rsp = NULL;
+	spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
 
-	switch (READ_ONCE(hdev->req_status)) {
+	if (err == -ERESTARTSYS) {
+		kfree_skb(skb);
+		return ERR_PTR(-EINTR);
+	}
+
+	switch (status) {
 	case HCI_REQ_DONE:
-		err = -bt_to_errno(hdev->req_result);
+		err = -bt_to_errno(result);
 		break;
 
 	case HCI_REQ_CANCELED:
-		err = -hdev->req_result;
+		err = -result;
 		break;
 
 	default:
 		err = -ETIMEDOUT;
 		break;
 	}
-
-	WRITE_ONCE(hdev->req_status, 0);
-	hdev->req_result = 0;
-	skb = hdev->req_rsp;
-	hdev->req_rsp = NULL;
 
 	bt_dev_dbg(hdev, "end: err %d", err);
 
@@ -702,14 +732,21 @@ void hci_cmd_sync_clear(struct hci_dev *hdev)
 
 void hci_cmd_sync_cancel(struct hci_dev *hdev, int err)
 {
+	unsigned long flags;
+	bool queue = false;
+
 	bt_dev_dbg(hdev, "err 0x%2.2x", err);
 
-	if (READ_ONCE(hdev->req_status) == HCI_REQ_PEND) {
-		hdev->req_result = err;
+	spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+	if (hdev->req_status == HCI_REQ_PEND) {
+		hdev->req_result = err < 0 ? -err : err;
 		WRITE_ONCE(hdev->req_status, HCI_REQ_CANCELED);
-
-		queue_work(hdev->workqueue, &hdev->cmd_sync_cancel_work);
+		queue = true;
 	}
+	spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
+
+	if (queue)
+		queue_work(hdev->workqueue, &hdev->cmd_sync_cancel_work);
 }
 EXPORT_SYMBOL(hci_cmd_sync_cancel);
 
@@ -720,17 +757,21 @@ EXPORT_SYMBOL(hci_cmd_sync_cancel);
  */
 void hci_cmd_sync_cancel_sync(struct hci_dev *hdev, int err)
 {
+	unsigned long flags;
+
 	bt_dev_dbg(hdev, "err 0x%2.2x", err);
 
-	if (READ_ONCE(hdev->req_status) == HCI_REQ_PEND) {
+	spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+	if (hdev->req_status == HCI_REQ_PEND) {
 		/* req_result is __u32 so error must be positive to be properly
 		 * propagated.
 		 */
 		hdev->req_result = err < 0 ? -err : err;
 		WRITE_ONCE(hdev->req_status, HCI_REQ_CANCELED);
 
-		wake_up_interruptible(&hdev->req_wait_q);
+		wake_up_locked(&hdev->req_wait_q);
 	}
+	spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
 }
 EXPORT_SYMBOL(hci_cmd_sync_cancel_sync);
 
