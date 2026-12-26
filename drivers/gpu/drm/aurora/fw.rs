@@ -15734,6 +15734,7 @@ impl Firmware {
             &self.quarantined_sksm_comp,
             |_| true,
             |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(false); }
                 self.sksm_quarantine_waiting.left(g.held_until_stop);
                 crate::queue::SksmComputeGraph::leave_quarantine(g, self, true)
             },
@@ -15742,6 +15743,7 @@ impl Firmware {
             &self.quarantined_sksm_render,
             |_| true,
             |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(true); }
                 self.sksm_quarantine_waiting.left(g.held_until_stop);
                 crate::queue::SksmRenderGraph::leave_quarantine(g, self, true)
             },
