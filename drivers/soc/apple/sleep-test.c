@@ -1061,6 +1061,57 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
 }
 
+static void apple_sleep_test_t8112_dcpext(struct kunit *test)
+{
+	const struct apple_sleep_soc *soc = &t8112_sleep_soc;
+	const struct apple_sleep_gate_coproc *g = NULL;
+	struct apple_sleep *s;
+	unsigned int i;
+	u32 *ps, *asc;
+
+	for (i = 0; i < soc->ngate_coprocs; i++) {
+		const char *path = soc->gate_coprocs[i].path;
+
+		if (path && !strcmp(path, "/soc/dcp@271c00000")) {
+			g = &soc->gate_coprocs[i];
+			break;
+		}
+	}
+	KUNIT_ASSERT_NOT_NULL(test, g);
+	KUNIT_ASSERT_EQ(test, g->ps, (u32)T8112_PS_DISPEXT_CPU0);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	ps = kunit_kzalloc(test, g->ps + sizeof(*ps), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ps);
+	asc = kunit_kzalloc(test, ASC_CPU_STATUS + sizeof(*asc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+
+	s->soc = soc;
+	s->ps = (void __iomem __force *)ps;
+	s->gate_count = 1;
+	s->gate[0] = (struct apple_sleep_gate){
+		.name = g->path,
+		.bound = true,
+		.must_stop = g->must_stop,
+		.ps = g->ps,
+		.asc = (void __iomem __force *)asc,
+	};
+
+	/* A stale RUN bit below full power must never be sampled. */
+	asc[ASC_CPU_CONTROL / sizeof(*asc)] = ASC_CPU_CONTROL_RUN;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
+	ps[g->ps / sizeof(*ps)] = FIELD_PREP(PS_ACTUAL, 1);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
+	ps[g->ps / sizeof(*ps)] = PS_ACTUAL;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+	s->gate[0].bound = false;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+	asc[ASC_CPU_CONTROL / sizeof(*asc)] = 0;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
+	s->gate[0].bound = true;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
+}
+
 /*
  * T8103 and T8112 both support 13.5.0 DCP S2R (gated on apple,display-power)
  * and legacy GPU commit-stop S2R, while older (< 13.5) stubs remain demoted
@@ -4328,6 +4379,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6040_gp_port_stop),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
+	KUNIT_CASE(apple_sleep_test_t8112_dcpext),
 	KUNIT_CASE(apple_sleep_test_t8103_legacy_fw_policy),
 	KUNIT_CASE(apple_sleep_test_coproc_lowers),
 	KUNIT_CASE(apple_sleep_test_coproc_quiesced),

@@ -4844,9 +4844,9 @@ static bool apple_sleep_gate_failed(struct apple_sleep *s, bool sep_prepared)
 			}
 			/* Nothing will stop it, and a commit over a running CPU resets the SoC. */
 			if (g->must_stop && sleep_asc_running(s, g->ps, g->asc)) {
-				dev_err(s->dev, "%s runs unbound: control %#x status %#x\n", g->name,
-					readl(g->asc + ASC_CPU_CONTROL),
-					readl(g->asc + ASC_CPU_STATUS));
+				dev_err(s->dev, "%s runs unbound: control %#x status %#x (%pOF)\n",
+					g->name, readl(g->asc + ASC_CPU_CONTROL),
+					readl(g->asc + ASC_CPU_STATUS), g->np);
 				running++;
 			} else if (g->must_stop && s->soc->gate_fail_closed &&
 				   (!g->asc || !g->ps)) {
@@ -4877,16 +4877,17 @@ static bool apple_sleep_gate_failed(struct apple_sleep *s, bool sep_prepared)
 		    apple_sleep_dry(s))
 			continue;
 		if (g->asc && g->ps && (g->allow_unstarted || s->soc->regions))
-			dev_err(s->dev, "%s didn't stop: control %#x\n", g->name,
-				readl(g->asc + ASC_CPU_CONTROL));
+			dev_err(s->dev, "%s didn't stop: control %#x (%pOF)\n", g->name,
+				readl(g->asc + ASC_CPU_CONTROL), g->np);
 		else if (g->asc && g->ps)
 			/* At full power (sleep_asc_running): its registers answer. */
-			dev_err(s->dev, "%s didn't stop: control %#x status %#x\n", g->name,
-				readl(g->asc + ASC_CPU_CONTROL), readl(g->asc + ASC_CPU_STATUS));
+			dev_err(s->dev, "%s didn't stop: control %#x status %#x (%pOF)\n",
+				g->name, readl(g->asc + ASC_CPU_CONTROL),
+				readl(g->asc + ASC_CPU_STATUS), g->np);
 		else
-			dev_err(s->dev, "%s didn't stop: %s\n", g->name,
+			dev_err(s->dev, "%s didn't stop: %s (%pOF)\n", g->name,
 				g->asc ? "no power word says its registers can be read" :
-					 "no CPU registers mapped");
+					 "no CPU registers mapped", g->np);
 		bad++;
 		running++;
 	}

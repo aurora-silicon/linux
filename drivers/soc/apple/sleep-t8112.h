@@ -1168,6 +1168,7 @@ static void t8112_sleep_cpu_restore(u64 mpidr)
 
 static const struct apple_sleep_gate_coproc t8112_gate_coprocs[] = {
 	{ "/soc/dcp@231c00000", true, T8112_PS_DISP0_CPU0 },
+	{ "/soc/dcp@271c00000", true, T8112_PS_DISPEXT_CPU0 },
 	{ "/soc/pmp@23b500000", true },
 	{ "/soc/gpu@206400000", true, T8112_PS_GFX },
 	{ "/soc/sep@25e400000" },
