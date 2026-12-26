@@ -2307,6 +2307,19 @@ static void v27_panel_curve_clear_active_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
 	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
 	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+
+	/* Firmware 27.0 carries the same A119/A120 block methods. */
+	WRITE_ONCE(dcp->panel_curve_checked, false);
+	w->get_calls = 0;
+	w->set_calls = 0;
+	memset(w->set_masks, 0, sizeof(w->set_masks));
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_masks[0], 7ULL);
+	KUNIT_EXPECT_EQ(test, w->set_masks[1], 1ULL);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->panel_curve_checked));
 }
 
 static void v27_panel_curve_clear_absent_test(struct kunit *test)
@@ -2331,9 +2344,9 @@ static void v27_panel_curve_clear_absent_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->panel_curve_checked));
 
-	/* A table without the block methods (27.0) sends nothing. */
+	/* A table without the block methods (27.3) sends nothing. */
 	WRITE_ONCE(dcp->panel_curve_checked, false);
-	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	dcp->v27_methods = iomfb_v27_methods("27.3.0");
 	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
 	KUNIT_EXPECT_EQ(test, w->get_calls, 2U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->panel_curve_checked));

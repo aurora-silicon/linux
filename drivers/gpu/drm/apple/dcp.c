@@ -5549,10 +5549,10 @@ static const char * const dcp_panel_hdr_seen[] = {
 	"apple,j716c",		/* firmware 27.2 */
 };
 
-/* A listed Mac on firmware that the driver can take that curve from. */
+/* A listed Mac on the firmware build it was checked on (27.2). */
 static bool dcp_panel_hdr_known(const struct apple_dcp *dcp)
 {
-	if (!dcp->v27_methods || !dcp->v27_methods[dcpep_v27_get_block_a120].tag[0])
+	if (!dcp->v27_methods || dcp->v27_methods != iomfb_v27_methods("27.2.0"))
 		return false;
 	for (unsigned int i = 0; i < ARRAY_SIZE(dcp_panel_hdr_seen); i++)
 		if (of_machine_is_compatible(dcp_panel_hdr_seen[i]))

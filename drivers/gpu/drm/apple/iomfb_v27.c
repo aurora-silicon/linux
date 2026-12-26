@@ -301,6 +301,9 @@ static const struct dcp_method_entry dcp_methods_27_0[dcpep_num_methods] = {
 	IOMFB_METHOD("A372", dcpep_v27_peer_a372),
 	IOMFB_METHOD("A373", dcpep_v27_peer_a373),
 	IOMFB_METHOD("A449", dcpep_v27_peer_a449),
+	/* Block set/get: dcp_panel_clear_layer0_curve(). */
+	IOMFB_METHOD("A119", dcpep_v27_set_block_a119),
+	IOMFB_METHOD("A120", dcpep_v27_get_block_a120),
 };
 
 /*

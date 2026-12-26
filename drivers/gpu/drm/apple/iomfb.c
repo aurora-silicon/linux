@@ -6568,7 +6568,7 @@ int dcp_set_pq_curves(struct apple_dcp *dcp)
  *
  * Done once per firmware session (dcp->panel_curve_checked), so a failing
  * call is not repeated on every frame.  Only queue pipes serialise the
- * calls against swaps, and only the 27.2 table names them.
+ * calls against swaps, and the 27.0 and 27.2 tables name them.
  */
 VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 {
