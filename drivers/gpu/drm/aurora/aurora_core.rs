@@ -64,7 +64,7 @@ kernel::module_platform_driver! {
         },
         g13_g14_support: i32 {
             default: -1,
-            description: "M1/M2 (G13/G14) binding (-1=auto: off with DRM_ASAHI, 0=off, 1=on)",
+            description: "M1/M2 (G13/G14) binding (-1=auto: on with firmware 27.2, 0=off, 1=on)",
         },
         g15_plus_support: i32 {
             default: -1,
@@ -6970,11 +6970,12 @@ mod tests {
                     checks!(matches!(base.chip_id, 0x8140 | 0x8142), ver == [27, 3, 0]);
                     continue;
                 };
-                let eligible = driver::should_bind_generation(spec.gpu_gen, true, -1, -1)
+                let asahi_needed = ver != [27, 2, 0];
+                let eligible = driver::should_bind_generation(spec.gpu_gen, asahi_needed, -1, -1)
                     && !abi::firmware_predates_profile(spec, prof, ver)
                     && !(spec.chip_id == 0x8142 && crate::fw_compat::legacy_m5(false, Some(ver)));
                 let expected = match spec.gpu_gen {
-                    13 | 14 => false,
+                    13 | 14 => ver == [27, 2, 0],
                     15 | 16 => ver >= [27, 2, 0],
                     _ if spec.chip_id == 0x8142 => ver >= [27, 0, 0],
                     _ => true,
@@ -21078,6 +21079,25 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_layout_marker() {
+        let cells = |v: [u32; 3]| {
+            let mut raw = [0u8; 12];
+            for (dst, cell) in raw.chunks_exact_mut(4).zip(v) {
+                dst.copy_from_slice(&cell.to_be_bytes());
+            }
+            raw
+        };
+        for old in [[12, 3, 0], [12, 4, 0], [13, 5, 0], [27, 0, 0], [0, 0, 0]] {
+            checks!(!crate::fw_compat::is_tier3_layout(Some(&cells(old))));
+        }
+        checks!(
+            crate::fw_compat::is_tier3_layout(Some(&cells([27, 2, 0]))),
+            !crate::fw_compat::is_tier3_layout(Some(&cells([27, 2, 0])[..8])),
+            !crate::fw_compat::is_tier3_layout(None),
+        );
+    }
+
+    #[test]
     fn test_coexistence_default_binding_policy() {
         let mut g13_g14 = 0usize;
         let mut g15_plus = 0usize;
@@ -21085,13 +21105,13 @@ mod tests {
             if spec.gpu_gen < 15 {
                 g13_g14 += 1;
                 checks!(
-                    /* Coexistence default: drm/asahi owns M1/M2 (G13/G14). */
+                    /* Coexistence default: drm/asahi owns M1/M2 on firmware before 27.2. */
                     !driver::should_bind_generation(spec.gpu_gen, true, -1, -1),
                     !driver::should_bind_generation(spec.gpu_gen, true, -2, -1),
                     /* Coexistence explicit opt-in via drm_aurora.g13_g14_support=1. */
                     driver::should_bind_generation(spec.gpu_gen, true, 1, -1),
                     driver::should_bind_generation(spec.gpu_gen, true, 2, 0),
-                    /* Standalone CONFIG_DRM_AURORA=m, CONFIG_DRM_ASAHI=n binds G13/G14. */
+                    /* Firmware 27.2, or a kernel without drm/asahi. */
                     driver::should_bind_generation(spec.gpu_gen, false, -1, -1),
                     /* Explicit disable overrides standalone default. */
                     !driver::should_bind_generation(spec.gpu_gen, false, 0, -1),

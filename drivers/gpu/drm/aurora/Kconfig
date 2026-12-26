@@ -27,10 +27,10 @@ config DRM_AURORA
 	  (G18G / t8152, J873g/J804/J833ct).
 
 	  DRM_AURORA and DRM_ASAHI may both be enabled in the same kernel.
-	  When both are enabled, drm_aurora is the default driver on M3 and
-	  later (G15/G16/G17/G18). The aurora driver (drm/asahi) remains
-	  the default on M1/M2 and handles older M3/M4 firmware
-	  and the M5 25G76 firmware when those backends are enabled.
+	  When both are enabled, drm_aurora is the default driver on all of
+	  them. The aurora driver (drm/asahi) handles M1/M2 with firmware
+	  older than 27.2, older M3/M4 firmware and the M5 25G76 firmware
+	  when those backends are enabled.
 	  Standalone builds require compatible firmware for each GPU.
 	  The drm_aurora.g13_g14_support and
 	  drm_aurora.g15_plus_support module parameters override the default
