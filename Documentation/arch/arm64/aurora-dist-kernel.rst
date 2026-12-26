@@ -12,17 +12,23 @@ Configuration
 =============
 
 The configuration is ``make aurora_dist_defconfig asahi.config
-aurora-dist.config``, all in ``arch/arm64/configs/``:
+aurora-dist.config aurora-hotplug.config``, all in ``arch/arm64/configs/``:
 
 ``aurora_dist_defconfig``
   The base: file systems, networking and peripheral drivers. Regenerate it with
-  ``make savedefconfig`` after merging the two fragments.
+  ``make savedefconfig`` after merging the fragments.
 
 ``asahi.config``
   Apple silicon hardware. Every configuration for these Macs uses it.
 
 ``aurora-dist.config``
   Policy for all distributions, with the reason for each choice.
+
+``aurora-hotplug.config``
+  Loadable module drivers (``=m``) for hot-pluggable USB, Thunderbolt/USB4,
+  PCIe, FireWire and SD peripherals plus foreign disk file systems. Checked
+  during builds by ``scripts/ci/check-hotplug-config.py`` so newly enabled
+  drivers cannot be dropped or accidentally built into ``Image``.
 
 There is no fragment for a single distribution. A difference belongs in the
 distribution's boot arguments or packaging:
