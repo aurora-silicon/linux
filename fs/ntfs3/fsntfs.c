@@ -1596,6 +1596,51 @@ int ntfs_read_write_run(struct ntfs_sb_info *sbi, const struct runs_tree *run,
 }
 
 /*
+ * ntfs_bio_write_pages - Write pages of a file straight to its clusters.
+ *
+ * Does not go through the page cache of the block device, so nothing is left
+ * there to be written over a later change, and nothing next to the clusters is
+ * touched.  @vbo is aligned to a page.
+ */
+int ntfs_bio_write_pages(struct ntfs_sb_info *sbi, const struct runs_tree *run,
+			 struct page **pages, u64 vbo, u32 bytes)
+{
+	struct block_device *bdev = sbi->sb->s_bdev;
+	u32 pos = 0;
+	int err = 0;
+
+	bytes = ALIGN(bytes, bdev_logical_block_size(bdev));
+
+	while (pos < bytes && !err) {
+		u32 nr = DIV_ROUND_UP(bytes, PAGE_SIZE) - (pos >> PAGE_SHIFT);
+		struct bio *bio;
+		u64 lbo, len;
+
+		err = ntfs_vbo_to_lbo(sbi, run, vbo + pos, &lbo, &len);
+		if (err)
+			break;
+		if (lbo == -1)
+			return -EINVAL;
+
+		len = min_t(u64, len, bytes - pos);
+		bio = bio_alloc(bdev, nr, REQ_OP_WRITE, GFP_NOFS);
+		bio->bi_iter.bi_sector = lbo >> SECTOR_SHIFT;
+		while (len) {
+			u32 off = offset_in_page(pos);
+			u32 add = min_t(u64, len, PAGE_SIZE - off);
+
+			__bio_add_page(bio, pages[pos >> PAGE_SHIFT], add, off);
+			pos += add;
+			len -= add;
+		}
+		err = submit_bio_wait(bio);
+		bio_put(bio);
+	}
+
+	return err;
+}
+
+/*
  * ntfs_bio_fill_1 - Helper for ntfs_loadlog_and_replay().
  *
  * Fill on-disk logfile range by (-1)
