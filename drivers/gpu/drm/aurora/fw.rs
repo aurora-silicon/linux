@@ -4387,19 +4387,29 @@ pub(crate) struct FeedDetector {
     min_run_ticks: u64,
     turnaround_busy_sum_ticks: u64,
     last_end: AtomicU64,
+    prev_end: AtomicU64,
+    covered_lo: AtomicU64,
     last_start: AtomicU64,
+    global_run_start: AtomicU64,
+    global_run_busy: AtomicU64,
     exec_ticks: AtomicU64,
     unmeasured_pass: AtomicBool,
     context_tag: [AtomicU32; crate::chip::MAX_ASIDS],
     context_end: [AtomicU64; crate::chip::MAX_ASIDS],
+    context_covered_lo: [AtomicU64; crate::chip::MAX_ASIDS],
     context_streak: [AtomicU32; crate::chip::MAX_ASIDS],
     context_run_start: [AtomicU64; crate::chip::MAX_ASIDS],
+    context_run_busy: [AtomicU64; crate::chip::MAX_ASIDS],
     overlap_until: AtomicU64,
     idle: AtomicU64,
     busy: AtomicU64,
     streak: AtomicU32,
     until: AtomicU64,
     bound_until: AtomicU64,
+    sustained_until: AtomicU64,
+    duty_hold: AtomicBool,
+    was_ultra_light: AtomicBool,
+    ultra_light_exit_ts: AtomicU64,
     active: AtomicBool,
     pending: AtomicBool,
     stopping: AtomicBool,
@@ -4417,35 +4427,51 @@ impl FeedDetector {
     const TURNAROUND_ENTER_DIV: u64 = 16;
     const TURNAROUND_HOLD_DIV: u64 = Self::TURNAROUND_ENTER_DIV * 3;
     const OVERLAP_CONCURRENT_DIV: u64 = 4;
+    const DUTY_ENTER_PERMILLE: u64 = 120;
+    const DUTY_ENTER_ULTRA_LIGHT_PERMILLE: u64 = 200;
+    const DUTY_HOLD_PERMILLE: u64 = 40;
 
-    const fn new_inner(counter_hz: u64, min_run_ticks: u64) -> Self {
-        Self {
-            counter_hz,
-            max_refill_ticks: counter_hz / Self::MAX_REFILL_PER_SEC, min_run_ticks,
-            turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
-                * Self::EWMA_WINDOW,
-            last_end: AtomicU64::new(0),
-            last_start: AtomicU64::new(0),
-            exec_ticks: AtomicU64::new(0),
-            unmeasured_pass: AtomicBool::new(false),
-            context_tag: [const { AtomicU32::new(u32::MAX) }; crate::chip::MAX_ASIDS],
-            context_end: [const { AtomicU64::new(0) }; crate::chip::MAX_ASIDS],
-            context_streak: [const { AtomicU32::new(0) }; crate::chip::MAX_ASIDS],
-            context_run_start: [const { AtomicU64::new(0) }; crate::chip::MAX_ASIDS],
-            overlap_until: AtomicU64::new(0),
-            idle: AtomicU64::new(0),
-            busy: AtomicU64::new(0),
-            streak: AtomicU32::new(0),
-            until: AtomicU64::new(0),
-            bound_until: AtomicU64::new(0),
-            active: AtomicBool::new(false),
-            pending: AtomicBool::new(false),
-            stopping: AtomicBool::new(false),
-        }
-    }
-
-    pub(crate) const fn new_gated(counter_hz: u64) -> Self {
-        Self::new_inner(counter_hz, counter_hz / Self::FEED_MIN_RUN_PER_SEC)
+    pub(crate) fn new_boxed(counter_hz: u64) -> Result<KBox<Self>> {
+        let max_refill_ticks = counter_hz / Self::MAX_REFILL_PER_SEC;
+        let min_run_ticks = counter_hz / Self::FEED_MIN_RUN_PER_SEC;
+        let turnaround_busy_sum_ticks =
+            (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC) * Self::EWMA_WINDOW;
+        KBox::init(
+            init!(Self {
+                counter_hz,
+                max_refill_ticks,
+                min_run_ticks,
+                turnaround_busy_sum_ticks,
+                last_end: AtomicU64::new(0),
+                prev_end: AtomicU64::new(0),
+                covered_lo: AtomicU64::new(0),
+                last_start: AtomicU64::new(0),
+                global_run_start: AtomicU64::new(0),
+                global_run_busy: AtomicU64::new(0),
+                exec_ticks: AtomicU64::new(0),
+                unmeasured_pass: AtomicBool::new(false),
+                context_tag <- pin_init::init_array_from_fn(|_| AtomicU32::new(u32::MAX)),
+                context_end <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
+                context_covered_lo <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
+                context_streak <- pin_init::init_array_from_fn(|_| AtomicU32::new(0)),
+                context_run_start <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
+                context_run_busy <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
+                overlap_until: AtomicU64::new(0),
+                idle: AtomicU64::new(0),
+                busy: AtomicU64::new(0),
+                streak: AtomicU32::new(0),
+                until: AtomicU64::new(0),
+                bound_until: AtomicU64::new(0),
+                sustained_until: AtomicU64::new(0),
+                duty_hold: AtomicBool::new(false),
+                was_ultra_light: AtomicBool::new(false),
+                ultra_light_exit_ts: AtomicU64::new(0),
+                active: AtomicBool::new(false),
+                pending: AtomicBool::new(false),
+                stopping: AtomicBool::new(false),
+            }),
+            GFP_KERNEL,
+        )
     }
 
     fn decay_add(sum: &AtomicU64, add: u64) -> u64 {
@@ -4459,46 +4485,152 @@ impl FeedDetector {
 
     #[cfg(CONFIG_KUNIT)]
     pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
-        self.note_pass(context, start, end, now_ns, true);
+        self.note_pass_tier(context, start, end, now_ns, true, false);
     }
 
+    #[cfg(CONFIG_KUNIT)]
     pub(crate) fn note_pass(
         &self, context: u32, start: u64, end: u64, now_ns: u64, measured: bool,
+    ) {
+        self.note_pass_tier(context, start, end, now_ns, measured, false);
+    }
+
+    #[cfg(CONFIG_KUNIT)]
+    pub(crate) fn note_with_tier(
+        &self, context: u32, start: u64, end: u64, now_ns: u64, ultra_light: bool,
+    ) {
+        self.note_pass_tier(context, start, end, now_ns, true, ultra_light);
+    }
+
+    pub(crate) fn note_pass_tier(
+        &self,
+        context: u32,
+        start: u64,
+        end: u64,
+        now_ns: u64,
+        measured: bool,
+        ultra_light: bool,
     ) {
         if !measured {
             self.unmeasured_pass.store(true, Ordering::Release);
         }
         if start == 0 || end <= start || self.max_refill_ticks == 0 { return; }
+        let pass = end - start;
+        let prev_start = if measured {
+            self.last_start.fetch_max(start, Ordering::AcqRel)
+        } else {
+            0
+        };
         let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
+        let old_covered_lo = self.covered_lo.load(Ordering::Acquire);
+        let old_prev_end = self.prev_end.load(Ordering::Acquire);
         let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
+        let (u_lo, u_hi, prefix, suffix) = if global_prev == 0 {
+            self.prev_end.store(0, Ordering::Release);
+            self.covered_lo.store(start, Ordering::Release);
+            (0u64, 0u64, 0u64, pass)
+        } else if end <= global_prev {
+            let u_lo = start.max(old_prev_end);
+            let u_hi = end.min(old_covered_lo);
+            let p = u_hi.saturating_sub(u_lo);
+            if p > 0 {
+                self.covered_lo.fetch_min(u_lo, Ordering::AcqRel);
+            }
+            (u_lo, u_hi, p, 0u64)
+        } else if start >= global_prev {
+            self.prev_end.store(global_prev, Ordering::Release);
+            self.covered_lo.store(start, Ordering::Release);
+            (0u64, 0u64, 0u64, pass)
+        } else {
+            let u_lo = start.max(old_prev_end);
+            let u_hi = end.min(old_covered_lo);
+            let p = u_hi.saturating_sub(u_lo);
+            if p > 0 {
+                self.covered_lo.fetch_min(u_lo, Ordering::AcqRel);
+            }
+            (u_lo, u_hi, p, end - global_prev)
+        };
+        let union_add = prefix.saturating_add(suffix);
         if global_prev != 0 && end <= global_prev {
             if measured {
-                self.unmeasured_pass.store(true, Ordering::Release);
+                self.exec_ticks.fetch_add(pass, Ordering::Relaxed);
+            }
+            if prefix > 0 {
+                let mut g_rs = self.global_run_start.load(Ordering::Acquire);
+                if g_rs != 0 {
+                    if start < g_rs && g_rs - start < self.max_refill_ticks {
+                        self.global_run_start.store(start, Ordering::Release);
+                        g_rs = start;
+                    }
+                    if u_hi > g_rs {
+                        let g_add = u_hi.saturating_sub(u_lo.max(g_rs));
+                        let _ = self.global_run_busy.try_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |v| Some(v.saturating_add(g_add)),
+                        );
+                    }
+                }
+                if self.context_tag[slot].load(Ordering::Acquire) == context {
+                    let mut rs = self.context_run_start[slot].load(Ordering::Acquire);
+                    if rs != 0 {
+                        if start < rs && rs - start < self.max_refill_ticks {
+                            self.context_run_start[slot].store(start, Ordering::Release);
+                            rs = start;
+                        }
+                        if u_hi > rs {
+                            let add_lo = u_lo.max(rs);
+                            let add = u_hi.saturating_sub(add_lo);
+                            self.context_covered_lo[slot].fetch_min(add_lo, Ordering::AcqRel);
+                            let _ = self.context_run_busy[slot].try_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |v| Some(v.saturating_add(add)),
+                            );
+                        }
+                    }
+                }
+                let _ = self.idle.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(prefix))
+                });
+                let _ = self.busy.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_add(prefix))
+                });
             }
             return;
         }
+        let ooo_start = prev_start != 0 && start < prev_start;
         if measured {
-            let prev_start = self.last_start.fetch_max(start, Ordering::AcqRel);
-            if prev_start != 0 && start < prev_start {
-                self.unmeasured_pass.store(true, Ordering::Release);
+            let add = if ooo_start {
+                pass
             } else {
-                let eff_start = start.max(global_prev);
-                self.exec_ticks.fetch_add(end - eff_start, Ordering::Relaxed);
-            }
+                end - start.max(global_prev)
+            };
+            self.exec_ticks.fetch_add(add, Ordering::Relaxed);
         }
+        let was_ultra = self.was_ultra_light.swap(ultra_light, Ordering::AcqRel);
+        let hold_now = self.duty_hold.load(Ordering::Acquire);
+        if was_ultra && !ultra_light && !hold_now {
+            self.ultra_light_exit_ts.store(start, Ordering::Release);
+        }
+        let ultra_exit = self.ultra_light_exit_ts.load(Ordering::Acquire);
         let prev_tag = self.context_tag[slot].swap(context, Ordering::AcqRel);
-        let ctx_prev = if prev_tag == context {
-            self.context_end[slot].fetch_max(end, Ordering::AcqRel)
+        let (ctx_prev, old_ctx_lo) = if prev_tag == context {
+            let lo = self.context_covered_lo[slot].load(Ordering::Acquire);
+            (self.context_end[slot].fetch_max(end, Ordering::AcqRel), lo)
         } else {
             self.context_end[slot].store(end, Ordering::Release);
-            0
+            self.context_covered_lo[slot].store(start, Ordering::Release);
+            (0, start)
         };
         let ctx_paced = ctx_prev == 0
             || (start >= ctx_prev && start - ctx_prev >= self.max_refill_ticks);
-        let (ctx_streak, ctx_run_start) = if ctx_paced {
+        let (ctx_streak, ctx_run_span, ctx_eval_span, ctx_eval_busy) = if ctx_paced {
             self.context_streak[slot].store(1, Ordering::Release);
             self.context_run_start[slot].store(start, Ordering::Release);
-            (1u32, start)
+            self.context_run_busy[slot].store(pass, Ordering::Release);
+            self.context_covered_lo[slot].store(start, Ordering::Release);
+            (1u32, pass, 0u64, 0u64)
         } else {
             let s = match self.context_streak[slot].try_update(
                 Ordering::AcqRel,
@@ -4508,18 +4640,161 @@ impl FeedDetector {
                 Ok(v) => (v + 1).min(Self::STREAK_MAX),
                 Err(_) => 1,
             };
-            let rs = self.context_run_start[slot].load(Ordering::Acquire);
-            let rs = if rs == 0 {
+            let mut rs = self.context_run_start[slot].load(Ordering::Acquire);
+            if rs == 0 || (!ultra_light && !hold_now && rs < ultra_exit) {
                 self.context_run_start[slot].store(start, Ordering::Release);
-                start
-            } else { rs };
-            (s, rs)
+                self.context_run_busy[slot].store(pass, Ordering::Release);
+                self.context_covered_lo[slot].store(start, Ordering::Release);
+                (s, pass, 0u64, 0u64)
+            } else {
+                let mut ctx_prefix = 0u64;
+                let ctx_busy_add = if prefix > 0 {
+                    if start < rs && rs - start < self.max_refill_ticks {
+                        self.context_run_start[slot].store(start, Ordering::Release);
+                        rs = start;
+                    }
+                    ctx_prefix = u_hi.min(ctx_prev).saturating_sub(u_lo.max(rs));
+                    ctx_prefix.saturating_add(end.saturating_sub(start.max(ctx_prev)))
+                } else if ctx_prev == 0 || start >= ctx_prev {
+                    pass
+                } else {
+                    end.saturating_sub(ctx_prev)
+                };
+                if start >= ctx_prev && start > rs {
+                    self.context_covered_lo[slot].store(start, Ordering::Release);
+                    let pre_span = start - rs;
+                    let pre_busy = self.context_run_busy[slot].load(Ordering::Acquire);
+                    if self.min_run_ticks != 0
+                        && pre_span >= self.min_run_ticks.saturating_mul(2)
+                    {
+                        let half_span = pre_span / 2;
+                        let clamped_busy = pre_busy.min(pre_span);
+                        rs = rs.saturating_add(half_span);
+                        self.context_run_start[slot].store(rs, Ordering::Release);
+                        self.context_run_busy[slot].store(
+                            (clamped_busy / 2).saturating_add(ctx_busy_add),
+                            Ordering::Release,
+                        );
+                    } else {
+                        let _ = self.context_run_busy[slot].try_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |v| Some(v.saturating_add(ctx_busy_add)),
+                        );
+                    }
+                    (s, end.saturating_sub(rs), pre_span, pre_busy)
+                } else {
+                    let mut next_busy = 0;
+                    let _ = self.context_run_busy[slot].try_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |v| {
+                            next_busy = v.saturating_add(ctx_busy_add);
+                            Some(next_busy)
+                        },
+                    );
+                    let run_span = end.saturating_sub(rs);
+                    if self.min_run_ticks != 0
+                        && run_span >= self.min_run_ticks.saturating_mul(2)
+                    {
+                        let half_span = run_span / 2;
+                        let clamped_busy = next_busy.min(run_span);
+                        self.context_run_start[slot]
+                            .store(rs.saturating_add(half_span), Ordering::Release);
+                        self.context_run_busy[slot].store(clamped_busy / 2, Ordering::Release);
+                    }
+                    let ctx_lo = if ctx_prefix > 0 {
+                        let lo = u_lo.max(rs).min(old_ctx_lo);
+                        self.context_covered_lo[slot].fetch_min(lo, Ordering::AcqRel);
+                        lo
+                    } else {
+                        old_ctx_lo
+                    };
+                    if ctx_lo > rs {
+                        (
+                            s,
+                            run_span,
+                            ctx_lo.saturating_sub(rs),
+                            next_busy.saturating_sub(end.saturating_sub(ctx_lo)),
+                        )
+                    } else {
+                        (s, run_span, run_span, next_busy)
+                    }
+                }
+            }
         };
         let ctx_sustained =
-            ctx_streak >= Self::STREAK_ON && end.saturating_sub(ctx_run_start) >= self.min_run_ticks;
+            ctx_streak >= Self::STREAK_ON && ctx_run_span >= self.min_run_ticks;
         let paced = global_prev == 0
             || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
-        let pass = end - start;
+        let (global_eval_span, global_eval_busy) = if paced {
+            self.global_run_start.store(start, Ordering::Release);
+            self.global_run_busy.store(union_add, Ordering::Release);
+            (0u64, 0u64)
+        } else {
+            let mut g_rs = self.global_run_start.load(Ordering::Acquire);
+            if g_rs == 0 || (!ultra_light && !hold_now && g_rs < ultra_exit) {
+                self.global_run_start.store(start, Ordering::Release);
+                self.global_run_busy.store(union_add, Ordering::Release);
+                (0u64, 0u64)
+            } else {
+                if prefix > 0 && start < g_rs && g_rs - start < self.max_refill_ticks {
+                    self.global_run_start.store(start, Ordering::Release);
+                    g_rs = start;
+                }
+                if start >= global_prev && start > g_rs {
+                    let pre_span = start - g_rs;
+                    let pre_busy = self.global_run_busy.load(Ordering::Acquire);
+                    if self.min_run_ticks != 0
+                        && pre_span >= self.min_run_ticks.saturating_mul(2)
+                    {
+                        let half_g = pre_span / 2;
+                        let clamped_g = pre_busy.min(pre_span);
+                        self.global_run_start
+                            .store(g_rs.saturating_add(half_g), Ordering::Release);
+                        self.global_run_busy
+                            .store((clamped_g / 2).saturating_add(union_add), Ordering::Release);
+                    } else {
+                        let _ = self.global_run_busy.try_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |v| Some(v.saturating_add(union_add)),
+                        );
+                    }
+                    (pre_span, pre_busy)
+                } else {
+                    let mut next_g_busy = 0;
+                    let _ = self.global_run_busy.try_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |v| {
+                            next_g_busy = v.saturating_add(union_add);
+                            Some(next_g_busy)
+                        },
+                    );
+                    let g_span = end.saturating_sub(g_rs);
+                    if self.min_run_ticks != 0
+                        && g_span >= self.min_run_ticks.saturating_mul(2)
+                    {
+                        let half_g = g_span / 2;
+                        let clamped_g = next_g_busy.min(g_span);
+                        self.global_run_start
+                            .store(g_rs.saturating_add(half_g), Ordering::Release);
+                        self.global_run_busy.store(clamped_g / 2, Ordering::Release);
+                    }
+                    let cur_lo = if prefix > 0 {
+                        u_lo.min(old_covered_lo)
+                    } else {
+                        old_covered_lo.min(start)
+                    };
+                    if cur_lo > g_rs {
+                        (cur_lo - g_rs, next_g_busy.saturating_sub(end.saturating_sub(cur_lo)))
+                    } else {
+                        (g_span, next_g_busy)
+                    }
+                }
+            }
+        };
         let overlap = if global_prev > ctx_prev && start < global_prev {
             end.min(global_prev) - start
         } else { 0 };
@@ -4535,10 +4810,51 @@ impl FeedDetector {
         } else if start >= prev {
             let gap = start - prev;
             if gap < self.max_refill_ticks { (gap, pass) } else { (0, pass) }
+        } else if prefix > 0 {
+            (0, union_add)
         } else if end > prev { (0, end - prev) } else { (0, 0) };
         let (idle_sum, busy_sum) = if idle == 0 && busy == 0 {
             (self.idle.load(Ordering::Acquire), self.busy.load(Ordering::Acquire))
-        } else { (Self::decay_add(&self.idle, idle), Self::decay_add(&self.busy, busy)) };
+        } else {
+            if prefix > 0 {
+                let _ = self.idle.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(prefix))
+                });
+            }
+            (Self::decay_add(&self.idle, idle), Self::decay_add(&self.busy, busy))
+        };
+        if paced || !self.force_full_effort(now_ns) {
+            self.duty_hold.store(false, Ordering::Release);
+        }
+        let duty_threshold = if self.duty_hold.load(Ordering::Acquire) {
+            Self::DUTY_HOLD_PERMILLE
+        } else if ultra_light {
+            Self::DUTY_ENTER_ULTRA_LIGHT_PERMILLE
+        } else {
+            Self::DUTY_ENTER_PERMILLE
+        };
+        let ctx_duty_ok = ctx_sustained
+            && ctx_eval_span != 0
+            && ctx_eval_busy != 0
+            && ctx_eval_busy.saturating_mul(1000) >= ctx_eval_span.saturating_mul(duty_threshold);
+        let burst_duty_ok = global_eval_span >= self.min_run_ticks
+            && global_eval_span != 0
+            && global_eval_busy != 0
+            && global_eval_busy.saturating_mul(1000)
+                >= global_eval_span.saturating_mul(duty_threshold);
+        /*
+         * Duty gates:
+         * - ctx_duty_ok: per-context sliding window (8-16 ms) passes the enter/hold duty floor.
+         * - burst_duty_ok: run-scoped global burst window (>= 8 ms) passes the enter/hold floor.
+         * - streak: consecutive non-paced passes across all contexts (>= STREAK_ON) required
+         *   alongside duty_ok before arming wanted() or bound_until.
+         */
+        let duty_ok = burst_duty_ok || ctx_duty_ok;
+        if ctx_sustained && duty_ok {
+            self.sustained_until
+                .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
+            self.duty_hold.store(true, Ordering::Release);
+        }
         let streak = if paced {
             self.streak.store(0, Ordering::Release);
             0
@@ -4550,7 +4866,7 @@ impl FeedDetector {
                 Err(_) => 0,
             }
         };
-        if streak < Self::STREAK_ON { return; }
+        if streak < Self::STREAK_ON || !duty_ok { return; }
         let refill_bound = idle_sum.saturating_mul(4) >= busy_sum;
         let turnaround_div = if self.active.load(Ordering::Acquire) {
             Self::TURNAROUND_HOLD_DIV
@@ -4560,6 +4876,7 @@ impl FeedDetector {
         if refill_bound || turnaround_exposed {
             if ctx_sustained {
                 self.until.fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
+                self.duty_hold.store(true, Ordering::Release);
                 if !self.active.swap(true, Ordering::AcqRel) {
                     self.pending.store(true, Ordering::Release);
                 }
@@ -4567,6 +4884,7 @@ impl FeedDetector {
         } else {
             self.bound_until
                 .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
+            self.duty_hold.store(true, Ordering::Release);
         }
     }
 
@@ -4586,6 +4904,17 @@ impl FeedDetector {
     #[inline]
     pub(crate) fn sustained(&self, now_ns: u64) -> bool {
         self.bound(now_ns) || self.wanted(now_ns)
+    }
+
+    #[inline]
+    pub(crate) fn sustained(&self, now_ns: u64) -> bool {
+        !self.stopping.load(Ordering::Acquire)
+            && now_ns < self.sustained_until.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn force_full_effort(&self, now_ns: u64) -> bool {
+        self.wanted(now_ns) || self.bound(now_ns) || self.sustained(now_ns)
     }
 
     #[inline]
@@ -6019,7 +6348,7 @@ pub(crate) struct Firmware {
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
     #[pin]
     pmp_floor_busy: SpinLockIrq<bool>,
-    feed: FeedDetector,
+    feed: KBox<FeedDetector>,
     feed_qos: AtomicU64,
     feed_work: AtomicU64,
     rx_util_applied: AtomicI32,
@@ -6751,6 +7080,7 @@ impl Firmware {
                 let w = crate::queue::g17p_pool_window(spec, topo.num_clusters_total);
                 (w[0].start, w[0].end, w[1].start, w[1].end)
             };
+        let feed = FeedDetector::new_boxed(crate::fence::COMMAND_TIMESTAMP_HZ)?;
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
@@ -6790,8 +7120,7 @@ impl Firmware {
                 m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
-                // Avoid staging the per-ASID arrays on the stack before pinning.
-                feed: const { FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ) },
+                feed,
                 feed_qos: AtomicU64::new(0), feed_work: AtomicU64::new(0),
                 rx_util_applied: AtomicI32::new(-1),
                 wait_util_min, backlog_util_min,
@@ -8397,8 +8726,9 @@ impl Firmware {
                 & 0x00ff_ffff;
             if delta == 0 || delta >= 0x0080_0000 { continue; }
             let asid = ent.asid;
+            let ultra_light = self.clpc_is_ultra_light();
             let r = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end, measured| {
-                self.feed.note_pass(asid, start, end, now_ns, measured);
+                self.feed.note_pass_tier(asid, start, end, now_ns, measured, ultra_light);
             });
             retired += r;
             if r != 0 && is_sksm_render_qid(idx as u32) { render_retired = true; }
@@ -9569,9 +9899,10 @@ impl Firmware {
                     return;
                 }
                 let asid = ent.asid;
+                let ultra_light = self.clpc_is_ultra_light();
                 let retired = ent.slot.retire_hardirq_with_feed(
                     hw_stamp, gpu_ts, |start, end, measured| {
-                        self.feed.note_pass(asid, start, end, now_ns, measured);
+                        self.feed.note_pass_tier(asid, start, end, now_ns, measured, ultra_light);
                     },
                 );
                 if ent.slot.in_flight() == 0 {
@@ -9608,9 +9939,10 @@ impl Firmware {
             let hw_stamp = Self::completion_stamp(ent);
             let now_ns = crate::fence::now_ns();
             let asid = ent.asid;
+            let ultra_light = self.clpc_is_ultra_light();
             let retired = ent.slot.retire_hardirq_with_feed(
                 hw_stamp, gpu_ts, |start, end, measured| {
-                    self.feed.note_pass(asid, start, end, now_ns, measured);
+                    self.feed.note_pass_tier(asid, start, end, now_ns, measured, ultra_light);
                 },
             );
             let left = ent.slot.in_flight();
@@ -11265,6 +11597,11 @@ impl Firmware {
             action
         };
         self.apply_classic_clpc_busy(action);
+    }
+
+    #[inline]
+    fn clpc_is_ultra_light(&self) -> bool {
+        false
     }
 
     fn sksm_clpc_busy_drained(&self) {
