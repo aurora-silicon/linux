@@ -26,6 +26,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/types.h>
 #if IS_ENABLED(CONFIG_PHY_APPLE_DPTX_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 #include <kunit/static_stub.h>
@@ -1198,11 +1199,12 @@ static int t8152_probe(struct platform_device *pdev, struct apple_dptx_phy *phy)
 	phy->tunable_len /= sizeof(__be32);
 
 	/*
-	 * Do not touch the PHY aperture if its PMGR state is gated (cold/USB-C-only
-	 * boot); if already powered and PLL-locked for our source, inherit the
-	 * live boot link without resetting it on the first activate.
+	 * Do not touch the PHY aperture if its PMGR/PSD state is gated (cold or
+	 * USB-C-only boot); if already powered and PLL-locked for our source,
+	 * inherit the live boot link without resetting it on the first activate.
 	 */
 	if ((readl(phy->regs.ps) & GENMASK(7, 0)) == GENMASK(7, 0) &&
+	    !(readl(phy->regs.psd + T8152_PSD_STATE) & 7) &&
 	    (readl(phy->regs.dptx + 0x438) & BIT(30)) &&
 	    (readl(phy->regs.core + 0x10) & 0xf) == phy->source_select) {
 		phy->active = true;
@@ -1594,10 +1596,47 @@ static const struct of_device_id dptx_phy_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dptx_phy_match);
 
+static int dptx_phy_suspend(struct device *dev)
+{
+	struct apple_dptx_phy *phy = dev_get_drvdata(dev);
+
+	/*
+	 * Deep sleep powers down the T8152 lpdptx PHY and clears its tunables,
+	 * PLL, and impedance calibration. Clear ->active and ->rate so the
+	 * first post-wake activate runs the full cold bring-up sequence.
+	 */
+	if (phy->hw.type == DPTX_PHY_T8152 && pm_suspend_via_firmware()) {
+		mutex_lock(&phy->lock);
+		phy->active = false;
+		phy->rate = 0;
+		mutex_unlock(&phy->lock);
+	}
+
+	return 0;
+}
+
+static int dptx_phy_resume(struct device *dev)
+{
+	struct apple_dptx_phy *phy = dev_get_drvdata(dev);
+
+	if (phy->hw.type == DPTX_PHY_T8152 && pm_resume_via_firmware()) {
+		mutex_lock(&phy->lock);
+		phy->active = false;
+		phy->rate = 0;
+		mutex_unlock(&phy->lock);
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dptx_phy_pm_ops, dptx_phy_suspend,
+				dptx_phy_resume);
+
 static struct platform_driver dptx_phy_driver = {
 	.driver = {
 		.name = "phy-apple-dptx",
 		.of_match_table = dptx_phy_match,
+		.pm = pm_sleep_ptr(&dptx_phy_pm_ops),
 	},
 	.probe = dptx_phy_probe,
 };
