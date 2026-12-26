@@ -206,33 +206,16 @@
 	apple,no-biometric-sensor;
 };
 
-/* The headphone jack's CS42L84 on i2c2 (its pinctrl_ap reserves no ranges) */
-#include "t6050-jack.dtsi"
-
 /*
- * The jack's sound card. The speaker amplifier is left out, so the card
- * carries the jack alone and nothing here can drive the speaker.
+ * The headphone jack (CS42L84 on i2c2) and built-in speaker (one SN012776 on
+ * i2c1, AID48, no V/I sense; governed under "Speaker Protection" by
+ * speakerguardd v2). Its pinctrl_ap reserves no ranges.
  */
-/ {
-	sound-jack {
-		compatible = "apple,j873s-macaudio-jack", "apple,macaudio";
-		model = "Mac mini J873s Jack";
-		#address-cells = <1>;
-		#size-cells = <0>;
+#include "t6050-studio-audio.dtsi"
 
-		dai-link@0 {
-			reg = <0>;
-			link-name = "Headphone Jack";
-
-			cpu {
-				sound-dai = <&aop_audio 0>;
-			};
-
-			codec {
-				sound-dai = <&jack_codec>;
-			};
-		};
-	};
+&sound {
+	compatible = "apple,j873-macaudio", "apple,macaudio";
+	model = "Mac mini J873";
 };
 
 /*
@@ -258,10 +241,11 @@
 	status = "okay";
 };
 
-/* The jack's channels alone: the speaker's stay out until it is supported. */
+/* The jack and single speaker channel; ADT audio-speaker has no RX sense slots. */
 &aop_audio {
-	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>;
-	dma-names = "cout", "cin";
+	apple,speaker-amps = <1>;
+	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>, <&admac_base_ns 0>;
+	dma-names = "cout", "cin", "spkr";
 };
 
 /*
@@ -383,6 +367,65 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 	};
+};
+
+/*
+ * HDMI and DisplayPort audio for dcpext0..2 (t6050-j714s-dpaudio.dtsi) and
+ * dcpext3 (dp-audio4 / admac-dispext3): J873s drives up to three displays
+ * across HDMI-A (dcpext0) and the three rear USB-C ports (dcpext1..3).
+ */
+#include "t6050-j714s-dpaudio.dtsi"
+
+/ {
+	aliases {
+		admac-dispext3-control = &admac_dispext3_ced_ssw;
+	};
+
+	dpaudio4: audio-controller-4 {
+		compatible = "apple,t6050-dpaudio", "apple,dpaudio";
+		dmas = <&admac_dispext3 0>;
+		dma-names = "tx";
+		power-domains = <&ps_dispext3_adma>;
+		status = "okay";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio4_dcpext3: endpoint {
+					remote-endpoint = <&dcpext3_audio>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext3 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext3_audio: endpoint {
+				remote-endpoint = <&dpaudio4_dcpext3>;
+			};
+		};
+	};
+};
+
+&ps_dispext3_adma {
+	status = "okay";
+};
+
+&dispext3_isoc_dart {
+	status = "okay";
+};
+
+&admac_dispext3 {
+	status = "okay";
 };
 
 /*

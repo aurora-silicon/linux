@@ -1341,6 +1341,18 @@ static HW_CFG_T6050: HwConfig = HwConfig {
     ap_leap: false,
 };
 
+/// J873s / J775c / J775d (T6050 desktop): one amplifier in one 32-bit slot,
+/// nothing sent back; the firmware powers the MCA leaves as on the other
+/// T6050 boards. Selected by `apple,speaker-amps = <1>` on the audio node.
+static HW_CFG_T6050_1AMP: HwConfig = HwConfig {
+    spkr_channels: 1,
+    sense_channels: 2,
+    sense_formats: FORMATS,
+    sense_ring: false,
+    ap_mca: false,
+    ap_leap: false,
+};
+
 /// J815 (MacBook Air 15-inch, M5): the same T8142 speaker stream with six
 /// amplifiers (ADT audio-speaker reg: 6 slots, mask 0x3f; 12 sense words,
 /// mask 0xfff), in ADT speaker-config order: left woofer 1, right woofer 1,
@@ -1354,6 +1366,18 @@ static HW_CFG_T8142_6AMP: HwConfig = HwConfig {
     ap_mca: true,
     ap_leap: true,
 };
+
+fn select_hw_cfg(base: &'static HwConfig, amps: Option<u32>) -> Result<&'static HwConfig> {
+    match amps {
+        None => Ok(base),
+        Some(1) if ptr::eq(base, &HW_CFG_T8152) => Ok(&HW_CFG_T8152),
+        Some(4) if ptr::eq(base, &HW_CFG_T8142) => Ok(&HW_CFG_T8142),
+        Some(6) if ptr::eq(base, &HW_CFG_T8142) => Ok(&HW_CFG_T8142_6AMP),
+        Some(1) if ptr::eq(base, &HW_CFG_T6050) => Ok(&HW_CFG_T6050_1AMP),
+        Some(6) if ptr::eq(base, &HW_CFG_T6050) => Ok(&HW_CFG_T6050),
+        Some(_) => Err(EINVAL),
+    }
+}
 
 /// # Safety
 ///
@@ -2514,23 +2538,20 @@ impl platform::Driver for T8152AopAudioDriver {
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let dev = ARef::<device::Device>::from(pdev.as_ref());
-        let mut cfg: &'static HwConfig = info.copied().unwrap_or(&HW_CFG_T8152);
-        // A machine whose speaker stream has more amplifiers than its SoC's
-        // default says so in its DT. Only shapes this driver knows are
-        // accepted: the firmware's stream must match the PCM exactly.
-        if let Some(amps) = dev
+        let base_cfg: &'static HwConfig = info.copied().unwrap_or(&HW_CFG_T8152);
+        // A machine whose speaker stream differs from its SoC's default says
+        // so in its DT. Only shapes this driver knows are accepted: the
+        // firmware's stream must match the PCM exactly.
+        let amps = dev
             .fwnode()
-            .and_then(|n| n.property_read::<u32>(c_str!("apple,speaker-amps")).optional())
-        {
-            cfg = match (amps, ptr::eq(cfg, &HW_CFG_T8142)) {
-                (4, true) => &HW_CFG_T8142,
-                (6, true) => &HW_CFG_T8142_6AMP,
-                _ => {
-                    dev_err!(dev, "unsupported apple,speaker-amps {}\n", amps);
-                    return Err(EINVAL);
-                }
-            };
-        }
+            .and_then(|n| n.property_read::<u32>(c_str!("apple,speaker-amps")).optional());
+        let cfg = match select_hw_cfg(base_cfg, amps) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                dev_err!(dev, "unsupported apple,speaker-amps {:?}\n", amps);
+                return Err(e);
+            }
+        };
         // SAFETY: this is a service device the AOP core registered.
         let adata = unsafe { <dyn AOP>::from_child(pdev.as_ref()) }?;
         // SAFETY: the AOP core sets the child's platform data to its EPIC service.
@@ -3161,5 +3182,25 @@ mod tests {
         assert!(!st.pw0_verified);
         assert!(!st.resume_run);
         assert!(spkr_running.load(Relaxed));
+    }
+
+    #[test]
+    fn select_hw_cfg_speaker_amps() {
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T6050, None).unwrap(), &HW_CFG_T6050));
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T6050, Some(6)).unwrap(), &HW_CFG_T6050));
+        let t6050_1 = select_hw_cfg(&HW_CFG_T6050, Some(1)).unwrap();
+        assert!(ptr::eq(t6050_1, &HW_CFG_T6050_1AMP));
+        assert_eq!(t6050_1.spkr_channels, 1);
+        assert!(!t6050_1.sense_ring);
+        assert!(!t6050_1.ap_mca);
+        assert!(!t6050_1.ap_leap);
+        assert_eq!(select_hw_cfg(&HW_CFG_T6050, Some(4)).err(), Some(EINVAL));
+
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T8142, Some(4)).unwrap(), &HW_CFG_T8142));
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T8142, Some(6)).unwrap(), &HW_CFG_T8142_6AMP));
+        assert_eq!(select_hw_cfg(&HW_CFG_T8142, Some(1)).err(), Some(EINVAL));
+
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T8152, Some(1)).unwrap(), &HW_CFG_T8152));
+        assert_eq!(select_hw_cfg(&HW_CFG_T8152, Some(6)).err(), Some(EINVAL));
     }
 }
