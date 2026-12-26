@@ -4035,11 +4035,12 @@ brcmf_msgbuf_delete_flowring_ctrl_fail_quarantines_test(struct kunit *test)
 struct brcmf_msgbuf_replace_ctx {
 	struct work_struct work;
 	struct brcmf_msgbuf *msgbuf;
-	struct device *dev;
 	void *new_buf;
 	dma_addr_t new_handle;
+	u32 dma_sz;
 	u8 mac[ETH_ALEN];
 	bool set_bus_down;
+	bool replaced;
 };
 
 static void brcmf_msgbuf_kunit_replace_ring_work(struct work_struct *work)
@@ -4049,23 +4050,57 @@ static void brcmf_msgbuf_kunit_replace_ring_work(struct work_struct *work)
 	struct brcmf_msgbuf *msgbuf = ctx->msgbuf;
 	struct brcmf_flowring *flow = msgbuf->flow;
 	struct brcmf_commonring *ring0 = msgbuf->flowrings[0];
+	unsigned long flags;
+	unsigned int tries;
+	bool closing = false;
 	u32 flowid;
 
-	/* Let brcmf_msgbuf_delete_flowring() enter its drain usleep_range loop. */
-	usleep_range(2000, 4000);
+	/*
+	 * Wait explicitly until brcmf_msgbuf_delete_flowring() marks ring 0 as
+	 * RING_CLOSING. Subsequent brcmf_msgbuf_remove_flowring() acquires
+	 * ring0->lock, serializing strictly after delete_flowring() snapshots
+	 * closing_ring and enters its outstanding_tx drain loop.
+	 */
+	for (tries = 0; tries < 2000; tries++) {
+		spin_lock_irqsave(&flow->block_lock, flags);
+		closing = flow->rings[0] &&
+			  flow->rings[0]->status == RING_CLOSING;
+		spin_unlock_irqrestore(&flow->block_lock, flags);
+		if (closing)
+			break;
+		usleep_range(500, 1000);
+	}
+	if (!closing) {
+		dma_free_coherent(msgbuf->drvr->bus_if->dev, ctx->dma_sz,
+				  ctx->new_buf, ctx->new_handle);
+		ctx->new_buf = NULL;
+		atomic_set(&ring0->outstanding_tx, 0);
+		return;
+	}
+
 	brcmf_msgbuf_remove_flowring(msgbuf, 0);
 	flowid = brcmf_flowring_create(flow, ctx->mac, 0, 0);
 	if (flowid == 0) {
+		brcmf_commonring_lock(ring0);
 		msgbuf->flowring_dma_handle[0] = ctx->new_handle;
 		brcmf_commonring_config(ring0,
 					BRCMF_H2D_TXFLOWRING_MAX_ITEM,
 					BRCMF_H2D_TXFLOWRING_ITEMSIZE,
 					ctx->new_buf);
+		brcmf_commonring_unlock(ring0);
+		ctx->new_buf = NULL;
 		brcmf_flowring_open(flow, 0);
+		ctx->replaced = true;
+	} else {
+		if (flowid < flow->nrofrings)
+			brcmf_flowring_delete(flow, flowid);
+		dma_free_coherent(msgbuf->drvr->bus_if->dev, ctx->dma_sz,
+				  ctx->new_buf, ctx->new_handle);
+		ctx->new_buf = NULL;
 	}
 	if (ctx->set_bus_down)
-		msgbuf->drvr->bus_if->state = BRCMF_BUS_DOWN;
-	atomic_set(&ring0->outstanding_tx, 0);
+		WRITE_ONCE(msgbuf->drvr->bus_if->state, BRCMF_BUS_DOWN);
+	atomic_set_release(&ring0->outstanding_tx, 0);
 }
 
 static void
@@ -4080,7 +4115,7 @@ brcmf_msgbuf_delete_flowring_spares_replaced_ring_test(struct kunit *test)
 	u8 mac2[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x92 };
 	u32 dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
 	dma_addr_t old_handle = 0, new_handle = 0, new_handle2 = 0;
-	void *old_buf, *new_buf, *new_buf2;
+	void *old_buf, *new_buf;
 	int pass;
 
 	env = brcmf_msgbuf_flowring_kunit_setup(test, 1);
@@ -4111,14 +4146,14 @@ brcmf_msgbuf_delete_flowring_spares_replaced_ring_test(struct kunit *test)
 					     pass == 0 ? &new_handle : &new_handle2,
 					     GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, new_buf);
-		new_buf2 = new_buf;
 
 		rctx->msgbuf = msgbuf;
-		rctx->dev = &env->pdev->dev;
-		rctx->new_buf = new_buf2;
+		rctx->new_buf = new_buf;
 		rctx->new_handle = pass == 0 ? new_handle : new_handle2;
+		rctx->dma_sz = dma_sz;
 		memcpy(rctx->mac, pass == 0 ? mac1 : mac2, ETH_ALEN);
 		rctx->set_bus_down = (pass == 1);
+		rctx->replaced = false;
 		INIT_WORK(&rctx->work, brcmf_msgbuf_kunit_replace_ring_work);
 		schedule_work(&rctx->work);
 
@@ -4126,9 +4161,10 @@ brcmf_msgbuf_delete_flowring_spares_replaced_ring_test(struct kunit *test)
 		flush_work(&rctx->work);
 
 		/* Replacement ring must remain untouched with zero FLOW_RING_DELETE sent. */
-		KUNIT_EXPECT_NOT_NULL(test, flow->rings[0]);
+		KUNIT_ASSERT_TRUE(test, rctx->replaced);
+		KUNIT_ASSERT_NOT_NULL(test, flow->rings[0]);
 		KUNIT_EXPECT_EQ(test, flow->rings[0]->status, RING_OPEN);
-		KUNIT_EXPECT_PTR_EQ(test, msgbuf->flowrings[0]->buf_addr, new_buf2);
+		KUNIT_EXPECT_PTR_EQ(test, msgbuf->flowrings[0]->buf_addr, new_buf);
 		KUNIT_EXPECT_EQ(test, env->ctrl_ring.w_ptr, (u16)0);
 
 		brcmf_msgbuf_remove_flowring(msgbuf, 0);
