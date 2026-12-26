@@ -1663,10 +1663,10 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		{ "t8142", &apple_dcp_hw_t8142, DCP_IOMFB_METHODS_H17G,
 		  DCP_FIRMWARE_H17P, NULL, true, true, 0, false },
 		/*
-		 * T8140 on firmware 27.2 (H17P table): sends 0x4f, stays
-		 * alpha-only until verified.
+		 * T8140 on firmware 27.2 (H17P table): sends 0x4f and keeps
+		 * offering XRGB8888, like T6050 and T8152.
 		 */
-		{ "t8140", &apple_dcp_hw_t8140, DEF, V27, "27.2.0", true, true, 0x4f, false },
+		{ "t8140", &apple_dcp_hw_t8140, DEF, V27, "27.2.0", false, true, 0x4f, false },
 		/* T8140 on 26.x H17P firmware: keeps H17P's own opaque-X path. */
 		{ "t8140", &apple_dcp_hw_t8140, DEF, DCP_FIRMWARE_H17P, NULL,
 		  false, false, 0, false },
