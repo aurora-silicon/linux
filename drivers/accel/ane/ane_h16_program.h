@@ -3,10 +3,15 @@
 #define __ANE_H16_PROGRAM_H__
 
 #include <linux/bitmap.h>
+#include <linux/dma-direction.h>
 #include <linux/refcount.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/spinlock.h>
+
+struct dma_buf;
+struct dma_buf_attachment;
+struct sg_table;
 
 #include "ane_fw_transport.h"
 #include "ane_h16_load.h"
@@ -228,6 +233,20 @@ struct ane_h16_session_ops {
 	 * session lock held.
 	 */
 	void (*unmap)(void *ctx, const struct ane_fw_surface *surface);
+	/*
+	 * Optional. Map a caller-supplied scatter-gather table (for a foreign
+	 * dma-buf) into the engine's private program window. Returns a surface
+	 * with cpu == NULL, dva != 0 and size == @size.
+	 */
+	int (*map_sgt)(void *ctx, struct sg_table *sgt, size_t size,
+		       bool device_write, struct ane_fw_surface *surface);
+	/*
+	 * Optional. Unmap a foreign surface mapped by map_sgt() from the engine
+	 * and release its DVA range without freeing exporter pages. Returns
+	 * true after DART TLB invalidation succeeds (caller may detach and put
+	 * the dma-buf), or false on a short unmap (exporter pages stay pinned).
+	 */
+	bool (*unmap_sgt)(void *ctx, const struct ane_fw_surface *surface);
 	void (*log)(void *ctx, const char *item, u64 a, u64 b);
 	/*
 	 * Optional. For a surface with a handle: before the engine uses it
@@ -293,6 +312,13 @@ struct ane_h16_export {
 	/* Protected by session->lock: latest async job fence or chain touching this surface. */
 	struct dma_fence *last_fence;
 	u64 fence_seqno;
+	/* Foreign (non-ANE) dma-buf imported directly into the ANE DART. */
+	bool foreign;
+	struct dma_buf *foreign_dmabuf;
+	struct dma_buf_attachment *foreign_attach;
+	struct sg_table *foreign_sgt;
+	size_t foreign_size;
+	enum dma_data_direction foreign_dir;
 	struct list_head node;
 };
 

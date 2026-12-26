@@ -644,7 +644,9 @@ static void ane_h16_exec_pad_tail_test(struct kunit *test)
 		ane_h16_test_submit.submits = 0;
 
 		ane_h16_test_dirty_tail(n, in_cpu, socs[i]);
-		KUNIT_EXPECT_EQ(test, ane_h16_exec_in_place(&n->a, &n->f, 2, 0, false, NULL),
+		KUNIT_EXPECT_EQ(test, ane_h16_exec_in_place(&n->a, &n->f, 2, 0, false,
+							    &n->p, n->f.program_gen,
+							    NULL, NULL),
 				-EINVAL);
 		KUNIT_EXPECT_EQ(test, ane_h16_test_submit.submits, 1U);
 		KUNIT_EXPECT_FALSE(test, memchr_inv(ane_h16_test_submit.seen, h14 ? 0 : 0xa5, 128));
@@ -3830,6 +3832,712 @@ static void ane_h16_external_surface_cancel_chain_test(struct kunit *test)
 	mutex_unlock(n->s.lock);
 }
 
+struct ane_h16_test_foreign_buf {
+	struct page **pages;
+	unsigned int nr_pages;
+	size_t size;
+	unsigned int maps;
+	unsigned int unmaps;
+	unsigned int releases;
+	enum dma_data_direction last_dir;
+};
+
+static struct sg_table *
+ane_h16_test_foreign_real_map(struct dma_buf_attachment *attach,
+			      enum dma_data_direction dir)
+{
+	struct ane_h16_test_foreign_buf *fb = attach->dmabuf->priv;
+	struct sg_table *sgt;
+	int ret;
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+	ret = sg_alloc_table_from_pages(sgt, fb->pages, fb->nr_pages,
+					0, fb->size, GFP_KERNEL);
+	if (ret) {
+		kfree(sgt);
+		return ERR_PTR(ret);
+	}
+	fb->maps++;
+	fb->last_dir = dir;
+	return sgt;
+}
+
+static void ane_h16_test_foreign_real_unmap(struct dma_buf_attachment *attach,
+					    struct sg_table *sgt,
+					    enum dma_data_direction dir)
+{
+	struct ane_h16_test_foreign_buf *fb = attach->dmabuf->priv;
+
+	fb->unmaps++;
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static void ane_h16_test_foreign_real_release(struct dma_buf *dmabuf)
+{
+	struct ane_h16_test_foreign_buf *fb = dmabuf->priv;
+
+	fb->releases++;
+}
+
+static const struct dma_buf_ops ane_h16_test_foreign_real_ops = {
+	.map_dma_buf = ane_h16_test_foreign_real_map,
+	.unmap_dma_buf = ane_h16_test_foreign_real_unmap,
+	.release = ane_h16_test_foreign_real_release,
+};
+
+struct ane_h16_test_sgt_backend {
+	struct ane_h16_test_surf_backend base;
+	unsigned int sgt_maps;
+	unsigned int sgt_unmaps;
+	bool last_write;
+};
+
+static int ane_h16_test_map_sgt(void *ctx, struct sg_table *sgt, size_t size,
+				bool write, struct ane_fw_surface *out)
+{
+	struct ane_h16_test_sgt_backend *b = ctx;
+
+	if (!sgt || !size || !IS_ALIGNED(size, SZ_16K))
+		return -EINVAL;
+	*out = (struct ane_fw_surface) {
+		.cpu = NULL,
+		.dva = b->base.next_dva,
+		.size = size,
+	};
+	b->base.next_dva += size;
+	b->sgt_maps++;
+	b->last_write = write;
+	return 0;
+}
+
+static bool ane_h16_test_unmap_sgt(void *ctx, const struct ane_fw_surface *s)
+{
+	struct ane_h16_test_sgt_backend *b = ctx;
+
+	b->sgt_unmaps++;
+	return true;
+}
+
+static const struct ane_h16_session_ops ane_h16_test_foreign_session_ops = {
+	.map = ane_h16_test_surf_map,
+	.unmap = ane_h16_test_surf_unmap,
+	.map_sgt = ane_h16_test_map_sgt,
+	.unmap_sgt = ane_h16_test_unmap_sgt,
+	.log = ane_h16_test_dummy_log,
+	.sync = ane_h16_test_surf_sync,
+	.wake = ane_h16_test_surf_wake,
+};
+
+static struct ane_h16_test_foreign_buf *
+ane_h16_test_alloc_foreign_buf(struct kunit *test, size_t size)
+{
+	struct ane_h16_test_foreign_buf *fb;
+	unsigned int nr_pages = DIV_ROUND_UP(size, PAGE_SIZE);
+	unsigned int i;
+
+	fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fb);
+	fb->pages = kunit_kcalloc(test, nr_pages, sizeof(*fb->pages), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fb->pages);
+	fb->nr_pages = nr_pages;
+	fb->size = size;
+	for (i = 0; i < nr_pages; i++) {
+		void *mem = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, mem);
+		fb->pages[i] = virt_to_page(mem);
+	}
+	return fb;
+}
+
+static int ane_h16_test_export_foreign_fd(struct kunit *test,
+					  struct ane_h16_test_foreign_buf *fb,
+					  int flags, struct dma_buf **out_db)
+{
+	struct dma_buf_export_info info = {
+		.exp_name = "ane-foreign-test",
+		.owner = THIS_MODULE,
+		.ops = &ane_h16_test_foreign_real_ops,
+		.size = fb->size,
+		.flags = flags | O_CLOEXEC,
+		.priv = fb,
+	};
+	struct dma_buf *db;
+	int fd;
+
+	db = dma_buf_export(&info);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, db);
+	if (out_db) {
+		get_dma_buf(db);
+		*out_db = db;
+	}
+	fd = dma_buf_fd(db, O_CLOEXEC);
+	KUNIT_ASSERT_GE(test, fd, 0);
+	return fd;
+}
+
+/*
+ * Direct import of foreign (non-ANE) dma-buf fds via H16_LOAD_EXTERNAL_SURFACES:
+ * capability advertisement, alignment/size/permission/aliasing checks, DART
+ * map_sgt/unmap_sgt, CPU-less surface guards (copy-mode EXEC and EXPORT_DMABUF),
+ * dma_resv wait + signal fencing on H16_EXEC_SYNC, and quarantine deferred unmap.
+ */
+static void ane_h16_foreign_dmabuf_import_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	struct ane_fw_transport *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct ane_h16_test_sgt_backend *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	struct ane_h16_hwx *hwx = kunit_kzalloc(test, sizeof(*hwx), GFP_KERNEL);
+	struct device *dev = drm_kunit_helper_alloc_device(test);
+	struct ane_h16_test_foreign_buf *in_fb, *out_fb, *unaligned_fb, *small_fb;
+	struct dma_buf *in_db = NULL, *out_db = NULL;
+	struct drm_ane_get_caps caps = {};
+	struct drm_ane_h16_load load_args = {};
+	struct drm_ane_h16_buffer copy_bufs[2] = {};
+	struct ane_h16_user_buffer copy_user[2] = {};
+	struct ane_h16_external_surface *ext = NULL;
+	unsigned int ext_count = 0;
+	struct dma_fence *gpu_fence, *ane_fence = NULL, *resv_f = NULL;
+	u64 ctx = dma_fence_context_alloc(1);
+	unsigned long user;
+	s32 fds[2];
+	int in_ro_fd, out_rw_fd, out_ro_fd, unaligned_fd, small_fd;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	KUNIT_ASSERT_NOT_NULL(test, hwx);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, kunit_attach_mm(), 0);
+
+	t->soc = &ane_h16_test_soc;
+	t->ops = &ane_h16_test_submit_transport;
+	t->armed = true;
+	b->base.test = test;
+	b->base.s = &n->s;
+	b->base.next_dva = 0x600000000ULL;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_init(&n->s, t,
+						   &ane_h16_test_foreign_session_ops,
+						   b, NSEC_PER_SEC), 0);
+	mutex_init(&n->s.own_lock);
+	n->s.lock = &n->s.own_lock;
+	n->a.soc = &ane_h16_test_soc;
+	n->a.drm.dev = dev;
+	n->a.sync_wq = alloc_ordered_workqueue("ane-foreign-sync",
+					       WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
+							n->a.sync_wq), 0);
+
+	/* 1. GET_CAPS advertises DRM_ANE_CAP_H16_FOREIGN_DMABUF when map_sgt/unmap_sgt exist. */
+	KUNIT_ASSERT_EQ(test, ane_h16_get_caps_ioctl(&n->a.drm, &caps, &n->file), 0);
+	KUNIT_EXPECT_TRUE(test, !!(caps.cap_flags & DRM_ANE_CAP_H16_FOREIGN_DMABUF));
+
+	user = kunit_vm_mmap(test, NULL, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
+			     MAP_ANONYMOUS | MAP_PRIVATE, 0);
+	KUNIT_ASSERT_TRUE(test, user && !IS_ERR_VALUE(user));
+
+	in_fb = ane_h16_test_alloc_foreign_buf(test, SZ_64K);
+	out_fb = ane_h16_test_alloc_foreign_buf(test, SZ_64K);
+	unaligned_fb = ane_h16_test_alloc_foreign_buf(test, SZ_16K + SZ_4K);
+	small_fb = ane_h16_test_alloc_foreign_buf(test, SZ_16K);
+
+	in_ro_fd = ane_h16_test_export_foreign_fd(test, in_fb, O_RDONLY, &in_db);
+	out_rw_fd = ane_h16_test_export_foreign_fd(test, out_fb, O_RDWR, &out_db);
+	out_ro_fd = ane_h16_test_export_foreign_fd(test, out_fb, O_RDONLY, NULL);
+	unaligned_fd = ane_h16_test_export_foreign_fd(test, unaligned_fb, O_RDWR, NULL);
+	small_fd = ane_h16_test_export_foreign_fd(test, small_fb, O_RDWR, NULL);
+
+	hwx->surface_count = 2;
+	hwx->surfaces[0].direction = 1;
+	hwx->surfaces[0].allocation = SZ_32K;
+	hwx->surfaces[1].direction = 2;
+	hwx->surfaces[1].allocation = SZ_32K;
+
+	load_args.flags = DRM_ANE_H16_LOAD_EXTERNAL_SURFACES;
+	load_args.external_surfaces_ptr = user;
+	load_args.external_surface_count = 2;
+
+	/* 2. Negative checks: RO output, unaligned size, undersized, and intra-program aliasing. */
+	fds[0] = -1;
+	fds[1] = out_ro_fd;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, sizeof(fds)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EACCES);
+
+	fds[0] = unaligned_fd;
+	fds[1] = -1;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, sizeof(fds)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EINVAL);
+
+	fds[0] = small_fd;
+	fds[1] = -1;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, sizeof(fds)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EINVAL);
+
+	fds[0] = out_rw_fd;
+	fds[1] = out_rw_fd;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, sizeof(fds)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EINVAL);
+	ane_h16_session_flush_exports(&n->s);
+	KUNIT_EXPECT_EQ(test, out_fb->maps, out_fb->unmaps);
+
+	/* 3. Positive import: RO foreign input + RW foreign output (64 KiB prefix-sliced to 32 KiB). */
+	fds[0] = in_ro_fd;
+	fds[1] = out_rw_fd;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, sizeof(fds)), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), 0);
+	KUNIT_EXPECT_EQ(test, ext_count, 2U);
+	KUNIT_ASSERT_NOT_NULL(test, ext[0].export);
+	KUNIT_ASSERT_NOT_NULL(test, ext[1].export);
+	KUNIT_EXPECT_TRUE(test, ext[0].export->foreign);
+	KUNIT_EXPECT_FALSE(test, ext[0].export->write);
+	KUNIT_EXPECT_EQ(test, in_fb->last_dir, DMA_TO_DEVICE);
+	KUNIT_EXPECT_TRUE(test, ext[1].export->foreign);
+	KUNIT_EXPECT_TRUE(test, ext[1].export->write);
+	KUNIT_EXPECT_EQ(test, out_fb->last_dir, DMA_BIDIRECTIONAL);
+
+	/* Map both foreign scatter-gather tables into the mock ANE DART. */
+	KUNIT_ASSERT_EQ(test, ane_h16_test_map_sgt(b, ext[0].export->foreign_sgt,
+						   ext[0].export->foreign_size, false,
+						   &ext[0].export->surface), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_test_map_sgt(b, ext[1].export->foreign_sgt,
+						   ext[1].export->foreign_size, true,
+						   &ext[1].export->surface), 0);
+	KUNIT_EXPECT_NULL(test, ext[0].export->surface.cpu);
+	KUNIT_EXPECT_NE(test, ext[0].export->surface.dva, 0ULL);
+	KUNIT_EXPECT_EQ(test, b->sgt_maps, 2U);
+
+	/* Bind foreign exports to mock program and verify CPU-less surface guards. */
+	n->p.session = &n->s;
+	n->p.created = true;
+	n->p.plan.count = 2;
+	n->p.regions[0] = ext[0].export->surface;
+	n->p.regions[1] = ext[1].export->surface;
+	n->p.exports[0] = ext[0].export;
+	n->p.exports[1] = ext[1].export;
+	n->p.surfaces[0] = &n->p.regions[0];
+	n->p.surfaces[1] = &n->p.regions[1];
+	n->p.resources[0].permissions = 1;
+	n->p.resources[0].buffer.size = SZ_32K;
+	n->p.resources[1].permissions = 2;
+	n->p.resources[1].buffer.size = SZ_32K;
+	n->p.resource_count = 2;
+	n->f.program = &n->p;
+
+	copy_bufs[0].size = SZ_32K;
+	copy_bufs[1].size = SZ_32K;
+	copy_user[0].write = false;
+	copy_user[1].write = true;
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_fits(&n->f, 2, false, copy_bufs, copy_user),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_fits(&n->f, 2, true, NULL, NULL), 0);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(ane_h16_dmabuf_export_surface(&n->a, &n->f, false,
+								     0, 0, DRM_CLOEXEC)));
+
+	/* 4. dma_resv synchronization: ANE waits on prior GPU write fence and publishes its fence. */
+	gpu_fence = ane_h16_test_fence_create(test, ctx, 1);
+	dma_resv_lock(in_db->resv, NULL);
+	KUNIT_ASSERT_EQ(test, dma_resv_reserve_fences(in_db->resv, 1), 0);
+	dma_resv_add_fence(in_db->resv, gpu_fence, DMA_RESV_USAGE_WRITE);
+	dma_resv_unlock(in_db->resv);
+
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, NULL,
+						       &ane_fence, NULL), 0);
+	KUNIT_ASSERT_NOT_NULL(test, ane_fence);
+	flush_workqueue(n->a.sync_wq);
+	usleep_range(2000, 4000);
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(ane_fence));
+
+	/* Verify ANE published its completion fence into out_db's dma_resv as a WRITE fence. */
+	dma_resv_lock(out_db->resv, NULL);
+	KUNIT_ASSERT_EQ(test, dma_resv_get_singleton(out_db->resv, DMA_RESV_USAGE_WRITE,
+						     &resv_f), 0);
+	dma_resv_unlock(out_db->resv);
+	KUNIT_ASSERT_NOT_NULL(test, resv_f);
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(resv_f));
+	dma_fence_put(resv_f);
+
+	/* Signaling GPU write fence unblocks ANE execution and signals ane_fence. */
+	dma_fence_signal(gpu_fence);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(ane_fence, false, HZ * 2), 0L);
+	flush_workqueue(n->a.sync_wq);
+	dma_fence_put(gpu_fence);
+	dma_fence_put(ane_fence);
+
+	/* 5. Quarantine deferred unmap keeps foreign exporter pages pinned until recovery. */
+	n->f.program = NULL;
+	n->p.exports[0] = NULL;
+	n->p.exports[1] = NULL;
+	WRITE_ONCE(n->s.quarantined, true);
+	ane_h16_release_external_surfaces(ext, ext_count);
+	ext = NULL;
+	ane_h16_session_flush_exports(&n->s);
+	KUNIT_EXPECT_EQ(test, b->sgt_unmaps, 0U);
+	KUNIT_EXPECT_LT(test, in_fb->unmaps, in_fb->maps);
+
+	/* Recovery unmaps both foreign DART entries and detaches/puts the dma-bufs outside s->lock. */
+	ane_h16_session_recovered(&n->s);
+	KUNIT_EXPECT_EQ(test, b->sgt_unmaps, 2U);
+	KUNIT_EXPECT_EQ(test, in_fb->unmaps, in_fb->maps);
+	KUNIT_EXPECT_EQ(test, out_fb->unmaps, out_fb->maps);
+
+	dma_buf_put(in_db);
+	dma_buf_put(out_db);
+	close_fd(in_ro_fd);
+	close_fd(out_rw_fd);
+	close_fd(out_ro_fd);
+	close_fd(unaligned_fd);
+	close_fd(small_fd);
+	flush_delayed_fput();
+	KUNIT_EXPECT_EQ(test, in_fb->releases, 1U);
+	KUNIT_EXPECT_GE(test, out_fb->releases, 1U);
+}
+
+struct ane_h16_test_foreign_sync_ctx {
+	struct ane_h16_accel_file *f;
+	struct ane_h16_program *last_prog;
+	u32 last_banks;
+	atomic_t submits;
+};
+
+static void ane_h16_test_foreign_sync_busy(void *ctx, bool busy)
+{
+	struct ane_h16_test_foreign_sync_ctx *c = ctx;
+
+	if (busy) {
+		c->last_prog = c->f->program;
+		c->last_banks = c->last_prog ? c->last_prog->executing_banks : 0;
+		atomic_inc(&c->submits);
+		if (c->last_prog)
+			c->last_prog->created = false;
+	} else if (c->last_prog) {
+		c->last_prog->created = true;
+	}
+}
+
+static const struct ane_h16_session_ops ane_h16_test_foreign_blocking_ops = {
+	.map = ane_h16_test_dummy_map,
+	.log = ane_h16_test_dummy_log,
+	.busy = ane_h16_test_foreign_sync_busy,
+};
+
+struct ane_h16_test_blocking_exec_args {
+	struct ane_h16_load_node *n;
+	unsigned int bank;
+	bool use_exec_ioctl;
+	struct completion started;
+	struct completion done;
+	int ret;
+};
+
+static int ane_h16_test_blocking_exec_thread(void *data)
+{
+	struct ane_h16_test_blocking_exec_args *t = data;
+
+	complete(&t->started);
+	if (t->use_exec_ioctl) {
+		struct drm_ane_h16_exec args = {
+			.count = 2,
+			.flags = DRM_ANE_H16_EXEC_IN_PLACE,
+		};
+
+		t->ret = ane_h16_exec_ioctl(&t->n->a.drm, &args, &t->n->file);
+	} else {
+		t->ret = ane_h16_exec_sync_blocking(&t->n->a.drm, &t->n->f,
+						    2, t->bank, false, NULL);
+	}
+	complete(&t->done);
+	return 0;
+}
+
+static struct ane_h16_export *
+ane_h16_test_make_foreign_export(struct kunit *test, struct ane_h16_session *s,
+				 struct dma_buf *db, u64 dva, bool write)
+{
+	struct ane_h16_export *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	refcount_set(&e->ref, 1);
+	e->session = s;
+	e->surface = (struct ane_fw_surface) {
+		.cpu = NULL,
+		.dva = dva,
+		.size = SZ_32K,
+	};
+	e->write = write;
+	e->foreign = true;
+	e->foreign_dmabuf = db;
+	e->foreign_size = SZ_32K;
+	INIT_LIST_HEAD(&e->node);
+	return e;
+}
+
+/*
+ * Blocking EXEC_SYNC / EXEC_TIMELINE (ane_h16_exec_sync_blocking) and in-place
+ * EXEC must wait on foreign dma-buf dma_resv fences (WRITE for inputs, READ for
+ * outputs) for the target bank outside drm_dev_enter(), and must re-verify
+ * program identity (pointer + generation) after re-acquiring f->lock so a
+ * concurrent reload with matching resource_count cannot bypass the wait.
+ */
+static void ane_h16_foreign_dmabuf_blocking_sync_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	struct ane_fw_transport *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct ane_h16_test_foreign_sync_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct ane_h16_bank *bank1 = kunit_kzalloc(test, sizeof(*bank1), GFP_KERNEL);
+	struct ane_h16_program *p2 = kunit_kzalloc(test, sizeof(*p2), GFP_KERNEL);
+	struct ane_h16_test_foreign_buf *fb_in1, *fb_out1, *fb_in2, *fb_out2;
+	struct dma_buf *in1_db = NULL, *out1_db = NULL, *in2_db = NULL, *out2_db = NULL;
+	int in1_fd, out1_fd, in2_fd, out2_fd;
+	struct ane_h16_export *e_in1, *e_out1, *e_in2, *e_out2;
+	struct dma_fence *gpu_write, *gpu_read, *f1, *f2, *f1_b, *f2_b;
+	struct ane_h16_test_blocking_exec_args *thr;
+	struct task_struct *task;
+	u64 fctx = dma_fence_context_alloc(1);
+	bool recheck = false;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, bank1);
+	KUNIT_ASSERT_NOT_NULL(test, p2);
+
+	t->soc = &ane_h16_test_soc;
+	t->ops = &ane_h16_test_submit_transport;
+	t->armed = true;
+	ctx->f = &n->f;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_init(&n->s, t,
+						   &ane_h16_test_foreign_blocking_ops,
+						   ctx, NSEC_PER_SEC), 0);
+	mutex_init(&n->s.own_lock);
+	n->s.lock = &n->s.own_lock;
+	n->a.soc = &ane_h16_test_soc;
+
+	fb_in1 = ane_h16_test_alloc_foreign_buf(test, SZ_32K);
+	fb_out1 = ane_h16_test_alloc_foreign_buf(test, SZ_32K);
+	fb_in2 = ane_h16_test_alloc_foreign_buf(test, SZ_32K);
+	fb_out2 = ane_h16_test_alloc_foreign_buf(test, SZ_32K);
+	in1_fd = ane_h16_test_export_foreign_fd(test, fb_in1, O_RDONLY, &in1_db);
+	out1_fd = ane_h16_test_export_foreign_fd(test, fb_out1, O_RDWR, &out1_db);
+	in2_fd = ane_h16_test_export_foreign_fd(test, fb_in2, O_RDONLY, &in2_db);
+	out2_fd = ane_h16_test_export_foreign_fd(test, fb_out2, O_RDWR, &out2_db);
+
+	e_in1 = ane_h16_test_make_foreign_export(test, &n->s, in1_db, 0x610000000ULL, false);
+	e_out1 = ane_h16_test_make_foreign_export(test, &n->s, out1_db, 0x610010000ULL, true);
+	e_in2 = ane_h16_test_make_foreign_export(test, &n->s, in2_db, 0x620000000ULL, false);
+	e_out2 = ane_h16_test_make_foreign_export(test, &n->s, out2_db, 0x620010000ULL, true);
+
+	/* Program 1: 2 banks; bank 0 and bank 1 bind foreign dma-bufs in1/out1. */
+	n->p.session = &n->s;
+	n->p.created = true;
+	n->p.plan.count = 2;
+	n->p.regions[0] = e_in1->surface;
+	n->p.regions[1] = e_out1->surface;
+	n->p.exports[0] = e_in1;
+	n->p.exports[1] = e_out1;
+	n->p.surfaces[0] = &n->p.regions[0];
+	n->p.surfaces[1] = &n->p.regions[1];
+	n->p.resources[0].permissions = 1;
+	n->p.resources[0].buffer.size = SZ_32K;
+	n->p.resources[1].permissions = 2;
+	n->p.resources[1].buffer.size = SZ_32K;
+	n->p.resource_count = 2;
+	n->p.bank_count = 2;
+	n->p.extra_banks = bank1;
+	bank1->surfaces[0] = e_in1->surface;
+	bank1->surfaces[1] = e_out1->surface;
+	bank1->exports[0] = e_in1;
+	bank1->exports[1] = e_out1;
+	bank1->resources[0] = n->p.resources[0];
+	bank1->resources[1] = n->p.resources[1];
+
+	/* Program 2: same resource_count == 2, bound to distinct foreign dma-bufs in2/out2. */
+	p2->session = &n->s;
+	p2->created = true;
+	p2->plan.count = 2;
+	p2->regions[0] = e_in2->surface;
+	p2->regions[1] = e_out2->surface;
+	p2->exports[0] = e_in2;
+	p2->exports[1] = e_out2;
+	p2->surfaces[0] = &p2->regions[0];
+	p2->surfaces[1] = &p2->regions[1];
+	p2->resources[0].permissions = 1;
+	p2->resources[0].buffer.size = SZ_32K;
+	p2->resources[1].permissions = 2;
+	p2->resources[1].buffer.size = SZ_32K;
+	p2->resource_count = 2;
+	p2->bank_count = 1;
+
+	n->f.program = &n->p;
+	n->f.program_gen = 1;
+
+	/*
+	 * 1. Blocking EXEC_SYNC on bank 1 waits on both input WRITE and output
+	 * READ exporter fences; O_NONBLOCK returns -EAGAIN without executing.
+	 */
+	gpu_write = ane_h16_test_fence_create(test, fctx, 1);
+	gpu_read = ane_h16_test_fence_create(test, fctx, 2);
+	dma_resv_lock(in1_db->resv, NULL);
+	KUNIT_ASSERT_EQ(test, dma_resv_reserve_fences(in1_db->resv, 1), 0);
+	dma_resv_add_fence(in1_db->resv, gpu_write, DMA_RESV_USAGE_WRITE);
+	dma_resv_unlock(in1_db->resv);
+	dma_resv_lock(out1_db->resv, NULL);
+	KUNIT_ASSERT_EQ(test, dma_resv_reserve_fences(out1_db->resv, 1), 0);
+	dma_resv_add_fence(out1_db->resv, gpu_read, DMA_RESV_USAGE_READ);
+	dma_resv_unlock(out1_db->resv);
+
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_blocking(&n->a.drm, &n->f, 2, 1, true, NULL),
+			-EAGAIN);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->submits), 0);
+
+	thr = kunit_kzalloc(test, sizeof(*thr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, thr);
+	thr->n = n;
+	thr->bank = 1;
+	init_completion(&thr->started);
+	init_completion(&thr->done);
+	task = kthread_run(ane_h16_test_blocking_exec_thread, thr, "ane-foreign-bank1");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&thr->started, HZ * 2), 0UL);
+	usleep_range(3000, 5000);
+	KUNIT_EXPECT_FALSE(test, completion_done(&thr->done));
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->submits), 0);
+
+	/* Signaling input WRITE fence still keeps execution blocked behind output READ fence. */
+	dma_fence_signal(gpu_write);
+	usleep_range(3000, 5000);
+	KUNIT_EXPECT_FALSE(test, completion_done(&thr->done));
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->submits), 0);
+
+	/* Signaling output READ fence releases bank 1 execution. */
+	dma_fence_signal(gpu_read);
+	KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&thr->done, HZ * 2), 0UL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->submits), 1);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->last_prog, &n->p);
+	KUNIT_EXPECT_EQ(test, ctx->last_banks, BIT(1));
+	dma_fence_put(gpu_write);
+	dma_fence_put(gpu_read);
+
+	/*
+	 * 2. Concurrent program reload during in-place EXEC foreign wait:
+	 * swapping f->program to p2 (same resource_count) while waiting on p1's
+	 * foreign fence must force a re-wait on p2's foreign fence before launch.
+	 */
+	f1 = ane_h16_test_fence_create(test, fctx, 3);
+	f2 = ane_h16_test_fence_create(test, fctx, 4);
+	dma_resv_lock(in1_db->resv, NULL);
+	KUNIT_ASSERT_EQ(test, dma_resv_reserve_fences(in1_db->resv, 1), 0);
+	dma_resv_add_fence(in1_db->resv, f1, DMA_RESV_USAGE_WRITE);
+	dma_resv_unlock(in1_db->resv);
+	dma_resv_lock(in2_db->resv, NULL);
+	KUNIT_ASSERT_EQ(test, dma_resv_reserve_fences(in2_db->resv, 1), 0);
+	dma_resv_add_fence(in2_db->resv, f2, DMA_RESV_USAGE_WRITE);
+	dma_resv_unlock(in2_db->resv);
+
+	thr = kunit_kzalloc(test, sizeof(*thr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, thr);
+	thr->n = n;
+	thr->use_exec_ioctl = true;
+	init_completion(&thr->started);
+	init_completion(&thr->done);
+	task = kthread_run(ane_h16_test_blocking_exec_thread, thr, "ane-foreign-exec-swap");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&thr->started, HZ * 2), 0UL);
+	usleep_range(3000, 5000);
+	KUNIT_EXPECT_FALSE(test, completion_done(&thr->done));
+
+	mutex_lock(&n->f.lock);
+	n->f.program = p2;
+	n->f.program_gen++;
+	mutex_unlock(&n->f.lock);
+
+	/* Waking p1's wait must NOT launch p2 while f2 is unsignaled. */
+	dma_fence_signal(f1);
+	usleep_range(3000, 5000);
+	KUNIT_EXPECT_FALSE(test, completion_done(&thr->done));
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->submits), 1);
+
+	dma_fence_signal(f2);
+	KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&thr->done, HZ * 2), 0UL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->submits), 2);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->last_prog, p2);
+	dma_fence_put(f1);
+	dma_fence_put(f2);
+
+	/*
+	 * 3. Same concurrent program reload check on ane_h16_exec_sync_blocking()
+	 * (swapping p2 -> p1 while waiting on p2's foreign fence).
+	 */
+	f2_b = ane_h16_test_fence_create(test, fctx, 5);
+	f1_b = ane_h16_test_fence_create(test, fctx, 6);
+	dma_resv_lock(in2_db->resv, NULL);
+	KUNIT_ASSERT_EQ(test, dma_resv_reserve_fences(in2_db->resv, 1), 0);
+	dma_resv_add_fence(in2_db->resv, f2_b, DMA_RESV_USAGE_WRITE);
+	dma_resv_unlock(in2_db->resv);
+	dma_resv_lock(in1_db->resv, NULL);
+	KUNIT_ASSERT_EQ(test, dma_resv_reserve_fences(in1_db->resv, 1), 0);
+	dma_resv_add_fence(in1_db->resv, f1_b, DMA_RESV_USAGE_WRITE);
+	dma_resv_unlock(in1_db->resv);
+
+	thr = kunit_kzalloc(test, sizeof(*thr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, thr);
+	thr->n = n;
+	thr->bank = 0;
+	init_completion(&thr->started);
+	init_completion(&thr->done);
+	task = kthread_run(ane_h16_test_blocking_exec_thread, thr, "ane-foreign-sync-swap");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&thr->started, HZ * 2), 0UL);
+	usleep_range(3000, 5000);
+	KUNIT_EXPECT_FALSE(test, completion_done(&thr->done));
+
+	mutex_lock(&n->f.lock);
+	n->f.program = &n->p;
+	n->f.program_gen++;
+	mutex_unlock(&n->f.lock);
+
+	dma_fence_signal(f2_b);
+	usleep_range(3000, 5000);
+	KUNIT_EXPECT_FALSE(test, completion_done(&thr->done));
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->submits), 2);
+
+	dma_fence_signal(f1_b);
+	KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&thr->done, HZ * 2), 0UL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->submits), 3);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->last_prog, &n->p);
+	dma_fence_put(f2_b);
+	dma_fence_put(f1_b);
+
+	/*
+	 * 4. ABA slab-reuse guard: same program pointer with a stale generation
+	 * must still force foreign re-check without executing.
+	 */
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_in_place(&n->a, &n->f, 2, 0, false,
+						    &n->p, n->f.program_gen - 1,
+						    NULL, &recheck),
+			-EAGAIN);
+	KUNIT_EXPECT_TRUE(test, recheck);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->submits), 3);
+
+	dma_buf_put(in1_db);
+	dma_buf_put(out1_db);
+	dma_buf_put(in2_db);
+	dma_buf_put(out2_db);
+	close_fd(in1_fd);
+	close_fd(out1_fd);
+	close_fd(in2_fd);
+	close_fd(out2_fd);
+	flush_delayed_fput();
+}
+
 static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_load_admission_test),
 	KUNIT_CASE(ane_h16_load_size_test),
@@ -3861,6 +4569,8 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_external_surface_import_test),
 	KUNIT_CASE(ane_h16_external_surface_sync_serialize_test),
 	KUNIT_CASE(ane_h16_external_surface_cancel_chain_test),
+	KUNIT_CASE(ane_h16_foreign_dmabuf_import_test),
+	KUNIT_CASE(ane_h16_foreign_dmabuf_blocking_sync_test),
 	{}
 };
 

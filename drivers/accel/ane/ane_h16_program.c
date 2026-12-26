@@ -3,6 +3,7 @@
 #include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #include <linux/ctype.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
 #include <linux/math64.h>
 #include <linux/freezer.h>
@@ -1103,6 +1104,30 @@ static bool h16_can_unmap(const struct ane_h16_session *s)
 	return s->ops->unmap && !s->asleep && !s->parked && !s->quarantined;
 }
 
+static bool h16_can_unmap_sgt(const struct ane_h16_session *s)
+{
+	return s->ops->unmap_sgt && !s->asleep && !s->parked && !s->quarantined;
+}
+
+/* Detach and release foreign dma-buf exports outside s->lock. */
+static void h16_release_foreign_list(struct list_head *list)
+{
+	struct ane_h16_export *e, *next;
+
+	list_for_each_entry_safe(e, next, list, node) {
+		list_del_init(&e->node);
+		if (e->foreign_attach && e->foreign_sgt)
+			dma_buf_unmap_attachment_unlocked(e->foreign_attach,
+							  e->foreign_sgt,
+							  e->foreign_dir);
+		if (e->foreign_dmabuf && e->foreign_attach)
+			dma_buf_detach(e->foreign_dmabuf, e->foreign_attach);
+		if (e->foreign_dmabuf)
+			dma_buf_put(e->foreign_dmabuf);
+		kfree(e);
+	}
+}
+
 static struct ane_fw_surface h16_spare_remove(struct ane_h16_session *s, unsigned int i)
 {
 	struct ane_fw_surface surface = s->spares[i].surface;
@@ -1175,14 +1200,39 @@ static void h16_give_spare(struct ane_h16_session *s, struct ane_fw_surface *sur
 	memset(surface, 0, sizeof(*surface));
 }
 
-/* Caller holds s->lock. Drain deferred exports once unmapping is permitted. */
-static void h16_drain_deferred_exports(struct ane_h16_session *s)
+/*
+ * Caller holds s->lock. Drain deferred exports once unmapping is permitted.
+ * Foreign exports whose DART mappings have been torn down are appended to
+ * @foreign_release so the caller detaches and puts their dma-bufs after
+ * dropping s->lock (avoiding s->lock <-> dmabuf->resv inversion).
+ */
+static void h16_drain_deferred_exports(struct ane_h16_session *s,
+				       struct list_head *foreign_release)
 {
 	struct ane_h16_export *e, *next;
 
-	if (!h16_can_unmap(s))
-		return;
 	list_for_each_entry_safe(e, next, &s->deferred_exports, node) {
+		if (e->foreign) {
+			if (!e->surface.dva) {
+				list_del_init(&e->node);
+				dma_fence_put(e->last_fence);
+				e->last_fence = NULL;
+				list_add_tail(&e->node, foreign_release);
+				continue;
+			}
+			if (!h16_can_unmap_sgt(s))
+				continue;
+			list_del_init(&e->node);
+			dma_fence_put(e->last_fence);
+			e->last_fence = NULL;
+			if (s->ops->unmap_sgt(s->ctx, &e->surface)) {
+				memset(&e->surface, 0, sizeof(e->surface));
+				list_add_tail(&e->node, foreign_release);
+			}
+			continue;
+		}
+		if (!h16_can_unmap(s))
+			continue;
 		list_del_init(&e->node);
 		dma_fence_put(e->last_fence);
 		e->last_fence = NULL;
@@ -1196,6 +1246,7 @@ static void h16_export_work(struct work_struct *work)
 	struct ane_h16_session *s = container_of(work, struct ane_h16_session, export_work);
 	struct ane_h16_export *e, *next;
 	LIST_HEAD(done);
+	LIST_HEAD(foreign_release);
 
 	spin_lock(&s->export_lock);
 	list_splice_init(&s->exports_done, &done);
@@ -1205,6 +1256,21 @@ static void h16_export_work(struct work_struct *work)
 		list_del_init(&e->node);
 		dma_fence_put(e->last_fence);
 		e->last_fence = NULL;
+		if (e->foreign) {
+			if (!e->surface.dva) {
+				list_add_tail(&e->node, &foreign_release);
+				continue;
+			}
+			if (!h16_can_unmap_sgt(s)) {
+				list_add_tail(&e->node, &s->deferred_exports);
+				continue;
+			}
+			if (s->ops->unmap_sgt(s->ctx, &e->surface)) {
+				memset(&e->surface, 0, sizeof(e->surface));
+				list_add_tail(&e->node, &foreign_release);
+			}
+			continue;
+		}
 		if (s->spare_count >= ANE_H16_SPARES && !h16_can_unmap(s)) {
 			list_add_tail(&e->node, &s->deferred_exports);
 			continue;
@@ -1212,13 +1278,14 @@ static void h16_export_work(struct work_struct *work)
 		h16_give_spare(s, &e->surface, e->write);
 		kfree(e);
 	}
-	h16_drain_deferred_exports(s);
+	h16_drain_deferred_exports(s, &foreign_release);
 	h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
 	if ((!list_empty(&s->deferred_exports) ||
 	     s->spare_bytes > ANE_H16_SPARE_BYTES) &&
 	    s->parked && !s->wake_blocked && s->schedule_close_wake)
 		s->schedule_close_wake(s);
 	mutex_unlock(s->lock);
+	h16_release_foreign_list(&foreign_release);
 }
 
 /* Return released exports now. Caller does not hold the node lock. */
@@ -1735,23 +1802,76 @@ static int h16_external_validate(const struct ane_h16_session *s,
 	for (i = 0; i < ext_count; i++) {
 		struct ane_h16_export *e = ext[i].export;
 		const struct ane_h16_hwx_surface *surf;
+		size_t size;
 
 		if (!e)
 			continue;
-		if (e->session != s || !ane_fw_surface_valid(&e->surface) ||
-		    !IS_ALIGNED(e->surface.dva, SZ_16K) ||
-		    !IS_ALIGNED(e->surface.size, SZ_16K))
-			return -EINVAL;
+		if (e->foreign) {
+			if (e->session != s || !s->ops->map_sgt || !s->ops->unmap_sgt ||
+			    !e->foreign_dmabuf || !e->foreign_sgt ||
+			    !e->foreign_size || e->foreign_size > ANE_H16_SURFACE_BYTES_MAX ||
+			    !IS_ALIGNED(e->foreign_size, SZ_16K))
+				return -EINVAL;
+			size = e->foreign_size;
+		} else {
+			if (e->session != s || !ane_fw_surface_valid(&e->surface) ||
+			    !IS_ALIGNED(e->surface.dva, SZ_16K) ||
+			    !IS_ALIGNED(e->surface.size, SZ_16K))
+				return -EINVAL;
+			size = e->surface.size;
+		}
 		surf = &hwx->surfaces[i % hwx->surface_count];
 		if (surf->direction == 2 && (!e->write || !ext[i].writable))
 			return -EACCES;
-		if (e->surface.size < surf->allocation)
+		if (size < surf->allocation)
 			return -EINVAL;
 		for (j = 0; j < i; j++) {
 			if (ext[j].export == e)
 				return -EINVAL;
+			if (e->foreign && ext[j].export && ext[j].export->foreign &&
+			    ext[j].export->foreign_dmabuf == e->foreign_dmabuf)
+				return -EINVAL;
 		}
 	}
+	return 0;
+}
+
+static int h16_map_foreign(struct ane_h16_session *s, struct ane_h16_export *e,
+			   bool unlock_session)
+{
+	struct ane_fw_surface surface = {};
+	int ret;
+
+	if (!s->ops->map_sgt || !s->ops->unmap_sgt)
+		return -EOPNOTSUPP;
+	if (!e->foreign || !e->foreign_sgt || !e->foreign_size)
+		return -EINVAL;
+	if (e->surface.dva)
+		return 0;
+	if (unlock_session)
+		mutex_unlock(s->lock);
+	ret = s->ops->map_sgt(s->ctx, e->foreign_sgt, e->foreign_size,
+			      e->write, &surface);
+	if (unlock_session)
+		mutex_lock(s->lock);
+	if ((ret == -ENOSPC || ret == -ENOMEM) && s->spare_count && h16_can_unmap(s)) {
+		h16_spares_trim(s, 0, 0);
+		if (unlock_session)
+			mutex_unlock(s->lock);
+		ret = s->ops->map_sgt(s->ctx, e->foreign_sgt, e->foreign_size,
+				      e->write, &surface);
+		if (unlock_session)
+			mutex_lock(s->lock);
+	}
+	if (ret)
+		return ret;
+	if (surface.cpu || !ane_fw_surface_has_dva(&surface) ||
+	    surface.size != e->foreign_size || !IS_ALIGNED(surface.dva, SZ_16K)) {
+		if (surface.dva && h16_can_unmap_sgt(s))
+			s->ops->unmap_sgt(s->ctx, &surface);
+		return -EPROTO;
+	}
+	e->surface = surface;
 	return 0;
 }
 
@@ -1806,6 +1926,11 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 				es = &ext[surf_idx];
 		}
 		if (es) {
+			if (es->export->foreign) {
+				ret = h16_map_foreign(s, es->export, unlock_session);
+				if (ret)
+					return ret;
+			}
 			ane_h16_export_get(es->export);
 			p->exports[i] = es->export;
 			p->regions[i] = es->export->surface;
@@ -1862,6 +1987,8 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 				if (!es->export || hwx->surfaces[i].direction != 1 ||
 				    p->declared[i] <= hwx->surfaces[i].span)
 					continue;
+				if (es->export->foreign)
+					return -EOPNOTSUPP;
 				if (!es->writable)
 					return -EACCES;
 				if (es->export->surface.size >
@@ -1909,6 +2036,12 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 				if (ext && ext[bank * count + i].export)
 					es = &ext[bank * count + i];
 				if (es) {
+					if (es->export->foreign) {
+						ret = h16_map_foreign(s, es->export,
+								      unlock_session);
+						if (ret)
+							return ret;
+					}
 					ane_h16_export_get(es->export);
 					bk->exports[i] = es->export;
 					bk->surfaces[i] = es->export->surface;
@@ -3603,16 +3736,21 @@ void ane_h16_session_sleep(struct ane_h16_session *s, bool asleep)
 		s->ops->log(s->ctx, "gate release before sleep failed", (u64)-s->error, 0);
 	WRITE_ONCE(s->asleep, asleep);
 	/* Closes that came in while asleep, now that the firmware is back. */
-	if (!asleep) {
-		list_for_each_entry_safe(p, n, &s->deferred, deferred) {
-			list_del_init(&p->deferred);
-			if (!ane_h16_session_close(s, p))
-				ane_h16_session_put(s, p);
+	{
+		LIST_HEAD(foreign_release);
+
+		if (!asleep) {
+			list_for_each_entry_safe(p, n, &s->deferred, deferred) {
+				list_del_init(&p->deferred);
+				if (!ane_h16_session_close(s, p))
+					ane_h16_session_put(s, p);
+			}
+			h16_drain_deferred_exports(s, &foreign_release);
+			h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
 		}
-		h16_drain_deferred_exports(s);
-		h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
+		mutex_unlock(s->lock);
+		h16_release_foreign_list(&foreign_release);
 	}
-	mutex_unlock(s->lock);
 	if (!asleep)
 		wake_up_all(&s->wake);
 }
@@ -3662,6 +3800,7 @@ EXPORT_SYMBOL_GPL(ane_h16_session_restart);
 void ane_h16_session_recovered(struct ane_h16_session *s)
 {
 	struct ane_h16_program *p, *n;
+	LIST_HEAD(foreign_release);
 
 	if (s->lock)
 		mutex_lock(s->lock);
@@ -3676,10 +3815,11 @@ void ane_h16_session_recovered(struct ane_h16_session *s)
 			    p->key.program, p->key.process);
 		ane_h16_session_put(s, p);
 	}
-	h16_drain_deferred_exports(s);
+	h16_drain_deferred_exports(s, &foreign_release);
 	h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
 	if (s->lock)
 		mutex_unlock(s->lock);
+	h16_release_foreign_list(&foreign_release);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_recovered);
 
