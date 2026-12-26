@@ -6,39 +6,52 @@
  * mode and picks the timing itself; the modes come from the sink's EDID, or
  * from the firmware's list built with CVT.
  *
- * Framebuffers are shadow buffers copied by the CPU into the scanout
- * buffers, and a modeset only changes their geometry, as the bootloader
- * does. Changing the surface address between Linux buffers made later
- * modesets crash the firmware (IOMFB axi_rd_err), so the scanout buffers
- * are the only surfaces the firmware gets. There is no vblank interrupt.
+ * Compatible linear XRGB8888/ARGB8888 framebuffers are mapped directly into
+ * the display pipe's DART and handed to SET_SURFACE without a CPU copy; other
+ * framebuffers fall back to copying into the persistent scanout buffers.
+ * Because changing modes while scanning a smaller or transient framebuffer
+ * triggers IOMFB axi_rd_err in the firmware, every modeset, power-off, link
+ * teardown, suspend, and detach parks the pipe back onto the persistent
+ * max-mode-sized static scanout buffer and waits for it to latch before
+ * proceeding. There is no vblank interrupt.
  */
 
 #include <kunit/static_stub.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/iosys-map.h>
+#include <linux/libnvdimm.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
+#include <linux/scatterlist.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/vmalloc.h>
 
 #include <drm/display/drm_hdcp_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_dumb_buffers.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_format_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_gem.h>
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_prime.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_vblank_helper.h>
@@ -51,19 +64,187 @@
 #include "iomfb_iboot.h"
 #include "t8152_display.h"
 
+MODULE_IMPORT_NS("DMA_BUF");
+
+struct dcp_iboot_gem_object {
+	struct drm_gem_dma_object base;
+	/* Write-combined kernel mapping for native buffers (pipe is non-coherent). */
+	void *wc_vaddr;
+};
+
+static inline struct dcp_iboot_gem_object *
+to_dcp_iboot_gem_obj(struct drm_gem_object *obj)
+{
+	return container_of(to_drm_gem_dma_obj(obj), struct dcp_iboot_gem_object,
+			    base);
+}
+
+static void iboot_gem_free(struct drm_gem_object *obj)
+{
+	struct dcp_iboot_gem_object *iobj = to_dcp_iboot_gem_obj(obj);
+
+	if (iobj->wc_vaddr) {
+		vunmap(iobj->wc_vaddr);
+		iobj->wc_vaddr = NULL;
+	}
+	drm_gem_dma_object_free(obj);
+}
+
+static int iboot_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
+{
+	struct dcp_iboot_gem_object *iobj = to_dcp_iboot_gem_obj(obj);
+	struct drm_gem_dma_object *dma_obj = &iobj->base;
+	struct sg_table sgt;
+	void *wc;
+	int ret;
+
+	if (drm_gem_is_imported(obj))
+		return dma_buf_vmap(obj->import_attach->dmabuf, map);
+
+	dma_resv_assert_held(obj->resv);
+	if (!iobj->wc_vaddr) {
+		ret = dma_get_sgtable(drm_dev_dma_dev(obj->dev), &sgt,
+				      dma_obj->vaddr, dma_obj->dma_addr,
+				      obj->size);
+		if (ret)
+			return ret;
+		wc = dcp_iboot_vmap_wc(&sgt);
+		sg_free_table(&sgt);
+		if (!wc)
+			return -ENOMEM;
+		iobj->wc_vaddr = wc;
+	}
+	iosys_map_set_vaddr(map, iobj->wc_vaddr);
+	return 0;
+}
+
+static void iboot_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
+{
+	if (drm_gem_is_imported(obj))
+		dma_buf_vunmap(obj->import_attach->dmabuf, map);
+}
+
+static int iboot_gem_mmap(struct drm_gem_object *obj,
+			  struct vm_area_struct *vma)
+{
+	struct drm_gem_dma_object *dma_obj = to_drm_gem_dma_obj(obj);
+	struct sg_page_iter iter;
+	struct sg_table sgt;
+	struct page **pages;
+	unsigned int count = 0, n = 0;
+	int ret;
+
+	if (drm_gem_is_imported(obj)) {
+		vma->vm_private_data = NULL;
+		vma->vm_ops = NULL;
+		ret = dma_buf_mmap(obj->import_attach->dmabuf, vma, 0);
+		if (!ret)
+			drm_gem_object_put(obj);
+		return ret;
+	}
+
+	if (vma_is_cow_mapping(vma))
+		return -EINVAL;
+
+	/*
+	 * The DCP device is dma-coherent so dma_mmap_wc() maps cacheable,
+	 * whereas the T8152 display pipe does not snoop CPU caches. Map the
+	 * backing pages write-combined directly so userspace writes reach
+	 * memory without per-frame CPU cache maintenance.
+	 */
+	vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
+	vm_flags_mod(vma, VM_DONTDUMP | VM_DONTEXPAND, VM_PFNMAP);
+	vma->vm_page_prot = pgprot_writecombine(vma_get_page_prot(vma));
+
+	ret = dma_get_sgtable(drm_dev_dma_dev(obj->dev), &sgt, dma_obj->vaddr,
+			      dma_obj->dma_addr, obj->size);
+	if (ret)
+		return ret;
+
+	for_each_sgtable_page(&sgt, &iter, 0)
+		count++;
+	if (!count) {
+		sg_free_table(&sgt);
+		return -EINVAL;
+	}
+	pages = kvmalloc_array(count, sizeof(*pages), GFP_KERNEL);
+	if (!pages) {
+		sg_free_table(&sgt);
+		return -ENOMEM;
+	}
+	for_each_sgtable_page(&sgt, &iter, 0)
+		pages[n++] = sg_page_iter_page(&iter);
+
+	ret = vm_map_pages(vma, pages, count);
+	kvfree(pages);
+	sg_free_table(&sgt);
+	return ret;
+}
+
+static const struct drm_gem_object_funcs iboot_gem_funcs = {
+	.free = iboot_gem_free,
+	.print_info = drm_gem_dma_object_print_info,
+	.get_sg_table = drm_gem_dma_object_get_sg_table,
+	.vmap = iboot_gem_vmap,
+	.vunmap = iboot_gem_vunmap,
+	.mmap = iboot_gem_mmap,
+	.vm_ops = &drm_gem_dma_vm_ops,
+};
+
+static struct drm_gem_object *iboot_gem_create_object(struct drm_device *drm,
+						      size_t size)
+{
+	struct dcp_iboot_gem_object *iobj;
+
+	static_assert(offsetof(struct dcp_iboot_gem_object, base) == 0);
+	iobj = kzalloc_obj(*iobj);
+	if (!iobj)
+		return ERR_PTR(-ENOMEM);
+	iobj->base.base.funcs = &iboot_gem_funcs;
+	return &iobj->base.base;
+}
+
+static int iboot_gem_dumb_create(struct drm_file *file_priv,
+				 struct drm_device *drm,
+				 struct drm_mode_create_dumb *args)
+{
+	const size_t size_align = max_t(size_t, PAGE_SIZE, SZ_16K);
+	struct drm_gem_dma_object *dma_obj;
+	int ret;
+
+	/*
+	 * 64-byte pitch and 16 KiB size alignment so native dumb buffers
+	 * satisfy the display pipe and DART directly without CPU copies.
+	 */
+	ret = drm_mode_size_dumb(drm, args, 64, size_align);
+	if (ret)
+		return ret;
+
+	dma_obj = drm_gem_dma_create(drm, args->size);
+	if (IS_ERR(dma_obj))
+		return PTR_ERR(dma_obj);
+
+	/*
+	 * Clean the allocation's zero-fill out of CPU caches once before
+	 * userspace or fbdev writes through write-combined mappings.
+	 */
+	arch_wb_cache_pmem(dma_obj->vaddr, dma_obj->base.size);
+
+	ret = drm_gem_handle_create(file_priv, &dma_obj->base, &args->handle);
+	drm_gem_object_put(&dma_obj->base);
+	return ret;
+}
+
 DEFINE_DRM_GEM_DMA_FOPS(dcp_iboot_fops);
 
 /*
- * Not the display subsystem's "apple": these DCPs take no direct scanout,
- * every frame is copied, so userspace must not treat them as that one.
+ * Distinct from the native IOMFB "apple" driver: iBoot DCPs are separate
+ * single-pipe KMS devices with their own modeset and scanout-park rules.
  */
 static const struct drm_driver dcp_iboot_drm_driver = {
-	/*
-	 * Frames are copied by the CPU, imported ones too: a compositor
-	 * driving both displays imports one device's buffers into the other.
-	 */
-	DRM_GEM_DMA_DRIVER_OPS_VMAP,
+	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(iboot_gem_dumb_create),
 	DRM_FBDEV_DMA_DRIVER_OPS,
+	.gem_create_object = iboot_gem_create_object,
 	.name = "apple-dcpib",
 	.desc = "Apple DCP (iBoot interface)",
 	.major = 1,
@@ -361,12 +542,24 @@ static const struct drm_connector_helper_funcs iboot_connector_helper = {
 static int iboot_set_mode_locked(struct dcp_iboot *ib,
 				 const struct iboot_timing_mode *t,
 				 const struct iboot_color_mode *c);
+static int iboot_swap_direct_locked(struct dcp_iboot *ib,
+				    struct dcp_iboot_direct_slot *slot,
+				    u32 w, u32 h, u32 pitch);
+static void iboot_park_scanout_locked(struct dcp_iboot *ib, bool wait_latch);
+static void iboot_arm_swap_timer(struct dcp_iboot *ib, ktime_t deadline);
+static void iboot_arm_flip_timer(struct dcp_iboot *ib, ktime_t deadline);
+static void iboot_complete_flip_event_locked(struct dcp_iboot *ib);
+static unsigned int iboot_direct_reap_locked(struct dcp_iboot *ib, bool force,
+					     struct drm_framebuffer **put_fbs);
+static void iboot_direct_put_fbs(struct drm_framebuffer **put_fbs,
+				 unsigned int count);
 
-/* With ib->lock held; queued work will observe the cleared pending slot. */
+/* With ib->lock held; queued work will observe the cleared pending state. */
 static void iboot_cancel_swap_locked(struct dcp_iboot *ib)
 {
 	hrtimer_cancel(&ib->swap_timer);
 	ib->pending = -1;
+	ib->pending_direct = NULL;
 }
 
 /* Read the sink's EDID through the PHY, if it can, and keep it. */
@@ -483,6 +676,83 @@ static int iboot_set_power(struct apple_dcp *dcp, bool on)
 	return ibootep_set_power(dcp, on);
 }
 
+static int iboot_set_surface(struct apple_dcp *dcp, dma_addr_t iova, u32 width,
+			     u32 height, u32 stride)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_set_surface, dcp, iova, width, height,
+				   stride);
+#endif
+	return ibootep_set_surface(dcp, iova, width, height, stride);
+}
+
+static int iboot_set_mode_hw(struct apple_dcp *dcp,
+			     const struct iboot_timing_mode *t,
+			     const struct iboot_color_mode *c)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_set_mode_hw, dcp, t, c);
+#endif
+	return ibootep_set_mode(dcp, t, c);
+}
+
+static int iboot_direct_map_sgt(struct dcp_iboot *ib, struct sg_table *sgt,
+				size_t size, dma_addr_t hint,
+				dma_addr_t *dva_out)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_direct_map_sgt, ib, sgt, size, hint,
+				   dva_out);
+#endif
+	return dcp_iboot_scan_map_sgt(ib, sgt, size, hint, dva_out);
+}
+
+static void iboot_direct_unmap(struct dcp_iboot *ib, dma_addr_t dva,
+			       size_t size)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_direct_unmap, ib, dva, size);
+#endif
+	dcp_iboot_scan_unmap(ib, dva, size);
+}
+
+static bool iboot_rtk_crashed(struct apple_rtkit *rtk)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_rtk_crashed, rtk);
+#endif
+	return apple_rtkit_is_crashed(rtk);
+}
+
+static void iboot_park_sleep_ns(struct dcp_iboot *ib, s64 ns)
+{
+	unsigned long us;
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_park_sleep_ns, ib, ns);
+#endif
+	if (ns <= 0)
+		return;
+	us = div_u64(ns + NSEC_PER_USEC - 1, NSEC_PER_USEC);
+	usleep_range(us, us + 1000);
+}
+
+static void iboot_arm_swap_timer(struct dcp_iboot *ib, ktime_t deadline)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_arm_swap_timer, ib, deadline);
+#endif
+	hrtimer_start(&ib->swap_timer, deadline, HRTIMER_MODE_ABS);
+}
+
+static void iboot_arm_flip_timer(struct dcp_iboot *ib, ktime_t deadline)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_arm_flip_timer, ib, deadline);
+#endif
+	hrtimer_start(&ib->flip_timer, deadline, HRTIMER_MODE_ABS);
+}
+
 static int iboot_wait_audio_idle(struct apple_dcp *dcp)
 {
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
@@ -553,6 +823,10 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	struct dcp_iboot *ib = to_dcp_iboot(connector->dev);
 	struct t8152_display *disp = &ib->disp;
 	struct apple_dcp *dcp = ib->dcp;
+	struct drm_framebuffer *put_fbs[DCP_IBOOT_DIRECT_SLOTS];
+	struct dcp_iboot_direct_slot *restore_slot = NULL;
+	u32 restore_w = 0, restore_h = 0, restore_pitch = 0;
+	unsigned int nr_put = 0;
 	enum drm_connector_status status;
 	bool flipped = false;
 	bool link_changed = false;
@@ -663,7 +937,13 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			if (!hpd || ib->powered || (disp->hdmi && prev_hpd)) {
 				int pwret = 0;
 
-				iboot_cancel_swap_locked(ib);
+				if (hpd && ib->active_direct && ib->active_direct->fb) {
+					restore_slot = ib->active_direct;
+					restore_w = restore_slot->width;
+					restore_h = restore_slot->height;
+					restore_pitch = restore_slot->pitch;
+				}
+				iboot_park_scanout_locked(ib, true);
 				if (iboot_dptx_disconnect(disp))
 					dev_err(dcp->dev, "DPTX release failed\n");
 				if (ib->powered || (!hpd && disp->usbc)) {
@@ -768,7 +1048,10 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 
 		if (ret == -EAGAIN) {
 			ib->audio_closed = false;
+			if (!ib->powered && !restore_slot)
+				nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
 			mutex_unlock(&ib->lock);
+			iboot_direct_put_fbs(put_fbs, nr_put);
 			if (link_changed)
 				iboot_hdcp_link_changed(dcp);
 			return connector_status_disconnected;
@@ -830,16 +1113,22 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 				}
 			}
 			if (t && c && !ib->powered) {
-				ret = ibootep_set_surface(dcp, ib->scan_dva[ib->front],
-							  le32_to_cpu(t->width),
-							  le32_to_cpu(t->height),
-							  ALIGN(le32_to_cpu(t->width) * 4, 64));
+				ret = iboot_set_surface(dcp, ib->scan_dva[ib->front],
+							le32_to_cpu(t->width),
+							le32_to_cpu(t->height),
+							ALIGN(le32_to_cpu(t->width) * 4, 64));
 				if (!ret)
 					ret = iboot_set_power(dcp, true);
 				ib->powered = !ret;
 			}
-			if (t && c && !ret)
-				iboot_set_mode_locked(ib, t, c);
+			if (t && c && !ret &&
+			    !iboot_set_mode_locked(ib, t, c) &&
+			    restore_slot && restore_slot->fb &&
+			    restore_w == le32_to_cpu(t->width) &&
+			    restore_h == le32_to_cpu(t->height))
+				iboot_swap_direct_locked(ib, restore_slot,
+							 restore_w, restore_h,
+							 restore_pitch);
 		}
 	}
 	status = hpd && (disp->hdmi ?
@@ -847,11 +1136,14 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			 !!ib->nr_tmodes) ?
 			connector_status_connected : connector_status_disconnected;
 out:
+	if (!ib->powered)
+		nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
 	/* Once per sink: with a HDMI port, hpd_work looks four times a second. */
 	close_audio = status == connector_status_disconnected &&
 		      (link_changed || !ib->audio_closed);
 	ib->audio_closed = status == connector_status_disconnected;
 	mutex_unlock(&ib->lock);
+	iboot_direct_put_fbs(put_fbs, nr_put);
 	if (link_changed)
 		iboot_hdcp_link_changed(dcp);
 	if (close_audio)
@@ -922,43 +1214,609 @@ static bool iboot_scanning_locked(struct dcp_iboot *ib)
 	struct apple_rtkit *rtk = READ_ONCE(ib->dcp->rtk);
 
 	return ib->powered && ib->mode_set && ib->disp.hpd && rtk &&
-	       !apple_rtkit_is_crashed(rtk);
+	       !READ_ONCE(ib->dcp->quiescing) && !iboot_rtk_crashed(rtk);
+}
+
+#define IBOOT_DIRECT_RETIRE_MIN_NS	(50LL * NSEC_PER_MSEC)
+#define IBOOT_DIRECT_IDLE_TTL_NS	(1000LL * NSEC_PER_MSEC)
+#define IBOOT_DIRECT_MAX_SIZE		SZ_256M
+
+static s64 iboot_direct_retire_grace_ns(struct dcp_iboot *ib)
+{
+	return max_t(s64, 2 * iboot_period_ns(ib), IBOOT_DIRECT_RETIRE_MIN_NS);
+}
+
+static bool iboot_direct_slot_evictable_locked(struct dcp_iboot *ib,
+					       const struct dcp_iboot_direct_slot *slot,
+					       ktime_t now, bool force)
+{
+	if (!slot->fb)
+		return false;
+	if (slot == ib->active_direct || slot == ib->pending_direct)
+		return false;
+	if (force || !ib->powered)
+		return true;
+	if (slot->pinned)
+		return false;
+	if (!slot->retired)
+		return true;
+	return ktime_to_ns(ktime_sub(now, slot->retired)) >=
+	       iboot_direct_retire_grace_ns(ib);
+}
+
+static bool iboot_direct_slot_should_reap_locked(struct dcp_iboot *ib,
+						 const struct dcp_iboot_direct_slot *slot,
+						 ktime_t now, bool force)
+{
+	ktime_t ref_time;
+
+	if (!iboot_direct_slot_evictable_locked(ib, slot, now, force))
+		return false;
+	if (force || !ib->powered)
+		return true;
+	if (kref_read(&slot->fb->base.refcount) <= 1)
+		return true;
+	ref_time = slot->retired ?: slot->last_used;
+	return ktime_to_ns(ktime_sub(now, ref_time)) >=
+	       IBOOT_DIRECT_IDLE_TTL_NS;
+}
+
+static void iboot_direct_clear_slot_locked(struct dcp_iboot *ib,
+					   struct dcp_iboot_direct_slot *slot,
+					   struct drm_framebuffer **put_fbs,
+					   unsigned int *nr_put)
+{
+	struct drm_framebuffer *fb = slot->fb;
+
+	if (!fb)
+		return;
+	if (slot->dva && slot->mapped_size)
+		iboot_direct_unmap(ib, slot->dva, slot->mapped_size);
+	memset(slot, 0, sizeof(*slot));
+	put_fbs[(*nr_put)++] = fb;
+}
+
+static void iboot_direct_put_fbs(struct drm_framebuffer **put_fbs,
+				 unsigned int count)
+{
+	for (unsigned int i = 0; i < count; i++)
+		drm_framebuffer_put(put_fbs[i]);
+}
+
+static unsigned int iboot_direct_reap_locked(struct dcp_iboot *ib, bool force,
+					     struct drm_framebuffer **put_fbs)
+{
+	ktime_t now = ktime_get();
+	unsigned int nr_put = 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(ib->direct); i++) {
+		struct dcp_iboot_direct_slot *slot = &ib->direct[i];
+
+		if (iboot_direct_slot_should_reap_locked(ib, slot, now, force))
+			iboot_direct_clear_slot_locked(ib, slot, put_fbs,
+						       &nr_put);
+	}
+	return nr_put;
+}
+
+static void iboot_clear_scan_buf_locked(struct dcp_iboot *ib, unsigned int buf)
+{
+	if (!ib->scan_dirty[buf] || !ib->scan_wc[buf] || !ib->scan[buf].size)
+		return;
+	memset(ib->scan_wc[buf], 0, ib->scan[buf].size);
+	ib->scan_dirty[buf] = false;
+	ib->stale[buf] = DRM_RECT_INIT(0, 0, INT_MAX / 2, INT_MAX / 2);
+}
+
+static void iboot_clear_retired_scans_locked(struct dcp_iboot *ib, ktime_t now)
+{
+	s64 period = iboot_period_ns(ib);
+
+	if (!ib->active_direct)
+		return;
+	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++) {
+		if (!ib->scan_dirty[i])
+			continue;
+		if (!ib->powered || !ib->retired[i] ||
+		    ktime_to_ns(ktime_sub(now, ib->retired[i])) >= period)
+			iboot_clear_scan_buf_locked(ib, i);
+	}
+}
+
+static unsigned int iboot_pick_park_buf_locked(struct dcp_iboot *ib)
+{
+	unsigned int best = ib->front;
+
+	if (!ib->scan_dirty[best])
+		return best;
+	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++) {
+		if (!ib->scan_dva[i])
+			continue;
+		if (!ib->scan_dirty[i])
+			return i;
+		if (ktime_before(ib->retired[i], ib->retired[best]))
+			best = i;
+	}
+	return best;
+}
+
+static void iboot_schedule_reap_locked(struct dcp_iboot *ib)
+{
+	ktime_t now = ktime_get();
+	s64 grace = iboot_direct_retire_grace_ns(ib);
+	s64 min_rem = S64_MAX;
+	bool any = false;
+
+	if (!ib->direct_reap_ready || !READ_ONCE(ib->ready))
+		return;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(ib->direct); i++) {
+		const struct dcp_iboot_direct_slot *slot = &ib->direct[i];
+		s64 target, elapsed, rem;
+
+		if (!slot->fb || slot == ib->active_direct ||
+		    slot == ib->pending_direct)
+			continue;
+		if (ib->powered && slot->pinned)
+			continue;
+
+		any = true;
+		if (!ib->powered) {
+			min_rem = 0;
+			break;
+		}
+		if (kref_read(&slot->fb->base.refcount) <= 1) {
+			if (!slot->retired) {
+				min_rem = 0;
+				break;
+			}
+			target = grace;
+			elapsed = ktime_to_ns(ktime_sub(now, slot->retired));
+		} else {
+			ktime_t ref_time = slot->retired ?: slot->last_used;
+
+			target = IBOOT_DIRECT_IDLE_TTL_NS;
+			elapsed = ktime_to_ns(ktime_sub(now, ref_time));
+		}
+		rem = max_t(s64, 0, target - elapsed);
+		min_rem = min(min_rem, rem);
+	}
+
+	if (ib->active_direct && min_rem > 0) {
+		s64 period = iboot_period_ns(ib);
+
+		for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++) {
+			s64 rem = 0;
+
+			if (!ib->scan_dirty[i])
+				continue;
+			any = true;
+			if (ib->powered && ib->retired[i]) {
+				s64 elapsed = ktime_to_ns(ktime_sub(now,
+								    ib->retired[i]));
+
+				rem = max_t(s64, 0, period - elapsed);
+			}
+			min_rem = min(min_rem, rem);
+		}
+	}
+
+	if (any)
+		mod_delayed_work(system_freezable_wq, &ib->direct_reap_work,
+				 nsecs_to_jiffies(min_rem) + 1);
+}
+
+static void iboot_direct_reap_work(struct work_struct *work)
+{
+	struct dcp_iboot *ib = container_of(to_delayed_work(work),
+					    struct dcp_iboot, direct_reap_work);
+	struct drm_framebuffer *put_fbs[DCP_IBOOT_DIRECT_SLOTS];
+	unsigned int nr_put;
+
+	mutex_lock(&ib->lock);
+	iboot_clear_retired_scans_locked(ib, ktime_get());
+	nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
+	iboot_schedule_reap_locked(ib);
+	mutex_unlock(&ib->lock);
+	iboot_direct_put_fbs(put_fbs, nr_put);
+}
+
+/* Called with ib->drm.event_lock held (IRQs disabled). */
+static void iboot_flip_send_event_locked(struct dcp_iboot *ib)
+{
+	struct drm_pending_vblank_event *event = ib->flip_event;
+	bool put_vblank = ib->flip_vblank_ref;
+
+	if (!event)
+		return;
+	ib->flip_event = NULL;
+	ib->flip_vblank_ref = false;
+	drm_crtc_send_vblank_event(&ib->crtc, event);
+	if (put_vblank)
+		drm_crtc_vblank_put(&ib->crtc);
+}
+
+static enum hrtimer_restart iboot_flip_timer(struct hrtimer *t)
+{
+	struct dcp_iboot *ib = container_of(t, struct dcp_iboot, flip_timer);
+	unsigned long flags;
+
+	spin_lock_irqsave(&ib->drm.event_lock, flags);
+	iboot_flip_send_event_locked(ib);
+	spin_unlock_irqrestore(&ib->drm.event_lock, flags);
+	return HRTIMER_NORESTART;
+}
+
+/*
+ * Arm the latch timer for a held page-flip event after its delayed swap has
+ * sent SET_SURFACE. If atomic_flush has not installed flip_event yet, leave
+ * flip_wait_latch set so atomic_flush arms flip_timer itself.
+ *
+ * Called with ib->lock held (and event_lock not held).
+ */
+static void iboot_arm_held_flip_locked(struct dcp_iboot *ib)
+{
+	bool arm_timer = false;
+	unsigned long flags;
+	ktime_t deadline;
+
+	if (!ib->flip_wait_latch)
+		return;
+
+	spin_lock_irqsave(&ib->drm.event_lock, flags);
+	if (ib->flip_event) {
+		deadline = ib->flip_deadline;
+		ib->flip_wait_latch = false;
+		ib->flip_pending_swap = false;
+		if (!ktime_before(ktime_get(), deadline))
+			iboot_flip_send_event_locked(ib);
+		else
+			arm_timer = true;
+	}
+	spin_unlock_irqrestore(&ib->drm.event_lock, flags);
+
+	if (arm_timer)
+		iboot_arm_flip_timer(ib, deadline);
+}
+
+/*
+ * Cancel flip_timer and deliver any held page-flip event immediately so
+ * teardown, disable, or error paths never stall a waiting commit.
+ *
+ * Called with ib->lock held (and event_lock not held).
+ */
+static void iboot_complete_flip_event_locked(struct dcp_iboot *ib)
+{
+	unsigned long flags;
+
+	hrtimer_cancel(&ib->flip_timer);
+	ib->flip_pending_swap = false;
+	ib->flip_wait_latch = false;
+	spin_lock_irqsave(&ib->drm.event_lock, flags);
+	iboot_flip_send_event_locked(ib);
+	spin_unlock_irqrestore(&ib->drm.event_lock, flags);
+}
+
+/*
+ * Park the display pipe back onto the persistent, max-mode-sized static
+ * scanout buffer before any modeset, power-off, link teardown, or KMS stop.
+ * While switching modes or idling across unbind/S2R, the firmware may continue
+ * scanning the last SET_SURFACE address with the new mode's geometry; keeping
+ * it on a clean static buffer prevents IOMFB axi_rd_err and avoids flashing an
+ * ancient copied frame.
+ *
+ * Called with ib->lock held.
+ */
+static void iboot_park_scanout_locked(struct dcp_iboot *ib, bool wait_latch)
+{
+	ktime_t now;
+
+	iboot_cancel_swap_locked(ib);
+	if (ib->active_direct) {
+		struct dcp_iboot_direct_slot *old = ib->active_direct;
+		u32 w = ib->mode_set ? le32_to_cpu(ib->cur_mode.width) : ib->boot_w;
+		u32 h = ib->mode_set ? le32_to_cpu(ib->cur_mode.height) : ib->boot_h;
+		unsigned int park_buf = iboot_pick_park_buf_locked(ib);
+		bool parked = !ib->powered;
+		u32 pitch;
+
+		if (!w || !h) {
+			w = old->width ?: 1280;
+			h = old->height ?: 720;
+		}
+		pitch = ALIGN(w * 4, 64);
+
+		if (ib->powered && iboot_scanning_locked(ib) &&
+		    ib->scan_dva[park_buf]) {
+			int ret;
+
+			iboot_clear_scan_buf_locked(ib, park_buf);
+			/* Ensure the static buffer is visible before parking. */
+			wmb();
+			ret = iboot_set_surface(ib->dcp, ib->scan_dva[park_buf],
+						w, h, pitch);
+			if (ret) {
+				dev_err(ib->dcp->dev,
+					"park set_surface failed: %d\n", ret);
+			} else {
+				ib->front = park_buf;
+				parked = true;
+			}
+		}
+
+		ib->active_direct = NULL;
+		WRITE_ONCE(ib->active_direct_fb, NULL);
+		for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++)
+			ib->stale[i] = DRM_RECT_INIT(0, 0, INT_MAX / 2,
+						     INT_MAX / 2);
+
+		if (parked) {
+			now = ktime_get();
+			old->pinned = false;
+			old->retired = now;
+			if (ib->powered) {
+				ib->direct_last_retired = now;
+				ib->last_swap = now;
+			}
+			iboot_schedule_reap_locked(ib);
+		} else {
+			/*
+			 * Parking SET_SURFACE failed or firmware crashed while
+			 * powered: the pipe may still fetch @old, so keep its
+			 * DART mapping alive until power-off or teardown.
+			 */
+			old->pinned = true;
+			old->retired = 0;
+		}
+	}
+
+	/*
+	 * Even if active_direct was cleared by a recent swap back to
+	 * scan[front], the pipe only latches SET_SURFACE at the next frame
+	 * start. Wait one refresh plus margin from the latest direct
+	 * retirement so no in-flight scanout frame can still fetch a direct
+	 * framebuffer DVA during the following modeset or unmap.
+	 */
+	if (wait_latch && ib->direct_last_retired) {
+		if (iboot_scanning_locked(ib)) {
+			s64 latch_ns = iboot_period_ns(ib) + 2 * NSEC_PER_MSEC;
+			s64 elapsed = ktime_to_ns(ktime_sub(ktime_get(),
+							    ib->direct_last_retired));
+
+			if (elapsed < latch_ns)
+				iboot_park_sleep_ns(ib, latch_ns - elapsed);
+		}
+		if (!ib->active_direct)
+			ib->direct_last_retired = 0;
+	}
+
+	iboot_complete_flip_event_locked(ib);
+}
+
+static bool iboot_direct_eligible(const struct drm_framebuffer *fb,
+				  const struct drm_gem_object *obj,
+				  const struct drm_rect *src, u32 w, u32 h)
+{
+	const size_t step = max_t(size_t, PAGE_SIZE, SZ_16K);
+	u64 min_pitch, needed;
+
+	if (!fb || !obj || !w || !h)
+		return false;
+	if (fb->modifier != DRM_FORMAT_MOD_LINEAR)
+		return false;
+	if (!fb->format || fb->format->num_planes != 1)
+		return false;
+	if (fb->format->format != DRM_FORMAT_XRGB8888 &&
+	    fb->format->format != DRM_FORMAT_ARGB8888)
+		return false;
+	if (src->x1 != 0 || src->y1 != 0 || fb->offsets[0] != 0)
+		return false;
+	min_pitch = (u64)w * 4;
+	if (fb->pitches[0] < min_pitch || !IS_ALIGNED(fb->pitches[0], 64))
+		return false;
+	if (check_mul_overflow((u64)h, (u64)fb->pitches[0], &needed))
+		return false;
+	if (!obj->size || needed > obj->size ||
+	    obj->size > IBOOT_DIRECT_MAX_SIZE ||
+	    !IS_ALIGNED(obj->size, step))
+		return false;
+	return true;
+}
+
+static void iboot_sync_sgt_range(struct sg_table *sgt, size_t start,
+				 size_t len)
+{
+	struct sg_mapping_iter miter;
+
+	if (!sgt || !len)
+		return;
+	sg_miter_start(&miter, sgt->sgl, sgt->orig_nents,
+		       SG_MITER_FROM_SG | SG_MITER_LOCAL);
+	if (start && !sg_miter_skip(&miter, start))
+		goto out;
+	while (len && sg_miter_next(&miter)) {
+		size_t chunk = min(len, miter.length);
+
+		arch_wb_cache_pmem(miter.addr, chunk);
+		len -= chunk;
+	}
+out:
+	sg_miter_stop(&miter);
+}
+
+static struct dcp_iboot_direct_slot *
+iboot_direct_find_slot_locked(struct dcp_iboot *ib,
+			      const struct drm_framebuffer *fb)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(ib->direct); i++)
+		if (ib->direct[i].fb == fb)
+			return &ib->direct[i];
+	return NULL;
+}
+
+static struct dcp_iboot_direct_slot *
+iboot_direct_alloc_slot_locked(struct dcp_iboot *ib,
+			       struct drm_framebuffer **put_fbs,
+			       unsigned int *nr_put)
+{
+	struct dcp_iboot_direct_slot *victim = NULL;
+	ktime_t now = ktime_get();
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(ib->direct); i++) {
+		struct dcp_iboot_direct_slot *slot = &ib->direct[i];
+
+		if (!slot->fb)
+			return slot;
+		if (iboot_direct_slot_evictable_locked(ib, slot, now, false) &&
+		    (!victim || ktime_before(slot->last_used, victim->last_used)))
+			victim = slot;
+	}
+	if (!victim)
+		return NULL;
+	iboot_direct_clear_slot_locked(ib, victim, put_fbs, nr_put);
+	return victim;
+}
+
+/* Show direct slot @slot. Called with ib->lock held. */
+static int iboot_swap_direct_locked(struct dcp_iboot *ib,
+				    struct dcp_iboot_direct_slot *slot,
+				    u32 w, u32 h, u32 pitch)
+{
+	struct dcp_iboot_direct_slot *prev = ib->active_direct;
+	ktime_t now;
+	int ret;
+
+	if (!iboot_scanning_locked(ib) || !slot || !slot->fb || !slot->dva)
+		return -EINVAL;
+
+	/* The pipe must see the frame before it is swapped in. */
+	wmb();
+	if (prev == slot && slot->width == w && slot->height == h &&
+	    slot->pitch == pitch) {
+		slot->last_used = ktime_get();
+		return 0;
+	}
+
+	ret = iboot_set_surface(ib->dcp, slot->dva, w, h, pitch);
+	if (ret) {
+		dev_err_ratelimited(ib->dcp->dev, "direct swap failed: %d\n",
+				    ret);
+		return ret;
+	}
+
+	now = ktime_get();
+	ib->last_swap = now;
+	if (prev && prev != slot) {
+		prev->retired = now;
+		ib->direct_last_retired = now;
+	} else if (!prev) {
+		ib->retired[ib->front] = now;
+		/* Shadow buffers no longer hold the live screen contents. */
+		for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++)
+			ib->stale[i] = DRM_RECT_INIT(0, 0, INT_MAX / 2,
+						     INT_MAX / 2);
+	}
+	slot->width = w;
+	slot->height = h;
+	slot->pitch = pitch;
+	slot->retired = 0;
+	slot->pinned = false;
+	slot->last_used = now;
+	ib->active_direct = slot;
+	WRITE_ONCE(ib->active_direct_fb, slot->fb);
+	if (prev != slot)
+		iboot_schedule_reap_locked(ib);
+	return 0;
 }
 
 /* Show scan[buf]. Called with ib->lock held. */
-static void iboot_swap_locked(struct dcp_iboot *ib, unsigned int buf, u32 w,
-			      u32 h, u32 pitch)
+static int iboot_swap_locked(struct dcp_iboot *ib, unsigned int buf, u32 w,
+			     u32 h, u32 pitch)
 {
+	ktime_t now;
 	int ret;
 
 	if (!iboot_scanning_locked(ib))
-		return;
+		return -EINVAL;
 
 	/* The pipe must see the whole frame before it is swapped in. */
 	wmb();
-	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[buf], w, h, pitch);
+	ret = iboot_set_surface(ib->dcp, ib->scan_dva[buf], w, h, pitch);
 	if (ret) {
 		/* Still on the old buffer, which misses this frame. */
 		dev_err_ratelimited(ib->dcp->dev, "swap failed: %d\n", ret);
-		ib->stale[ib->front] = DRM_RECT_INIT(0, 0, INT_MAX / 2, INT_MAX / 2);
-		return;
+		if (!ib->active_direct)
+			ib->stale[ib->front] = DRM_RECT_INIT(0, 0, INT_MAX / 2,
+							     INT_MAX / 2);
+		return ret;
 	}
-	ib->last_swap = ktime_get();
-	ib->retired[ib->front] = ib->last_swap;
+	now = ktime_get();
+	ib->last_swap = now;
+	if (ib->active_direct) {
+		ib->active_direct->retired = now;
+		ib->direct_last_retired = now;
+		ib->active_direct = NULL;
+		WRITE_ONCE(ib->active_direct_fb, NULL);
+		ib->flip_pending_swap = false;
+		ib->flip_wait_latch = true;
+		ib->flip_deadline = ktime_add_ns(now, iboot_period_ns(ib));
+		iboot_schedule_reap_locked(ib);
+	} else {
+		ib->retired[ib->front] = now;
+	}
 	ib->front = buf;
+	return 0;
 }
 
 static void iboot_swap_work(struct work_struct *work)
 {
 	struct dcp_iboot *ib = container_of(work, struct dcp_iboot, swap_work);
+	struct drm_framebuffer *put_fbs[DCP_IBOOT_DIRECT_SLOTS];
+	unsigned int nr_put = 0;
 
 	mutex_lock(&ib->lock);
-	if (ib->pending >= 0) {
-		iboot_swap_locked(ib, ib->pending, ib->pending_w,
-				  ib->pending_h, ib->pending_pitch);
+	if (ib->pending_direct) {
+		struct dcp_iboot_direct_slot *slot = ib->pending_direct;
+		int ret;
+
+		ib->pending_direct = NULL;
+		ret = iboot_swap_direct_locked(ib, slot, ib->pending_w,
+					       ib->pending_h,
+					       ib->pending_pitch);
+		if (!ret) {
+			ib->flip_pending_swap = false;
+			ib->flip_wait_latch = true;
+			ib->flip_deadline = ktime_add_ns(ib->last_swap,
+							 iboot_period_ns(ib));
+			iboot_arm_held_flip_locked(ib);
+		} else {
+			iboot_complete_flip_event_locked(ib);
+		}
+	} else if (ib->pending >= 0) {
+		bool had_flip_wait = ib->flip_pending_swap;
+		int buf = ib->pending;
+		int ret;
+
 		ib->pending = -1;
+		ret = iboot_swap_locked(ib, buf, ib->pending_w,
+					ib->pending_h, ib->pending_pitch);
+		if (!ret && had_flip_wait) {
+			ib->flip_pending_swap = false;
+			if (!ib->flip_wait_latch) {
+				ib->flip_wait_latch = true;
+				ib->flip_deadline = ktime_add_ns(ib->last_swap,
+								 iboot_period_ns(ib));
+			}
+			iboot_arm_held_flip_locked(ib);
+		} else if (had_flip_wait) {
+			iboot_complete_flip_event_locked(ib);
+		}
+	} else if (ib->flip_pending_swap) {
+		iboot_complete_flip_event_locked(ib);
 	}
+	nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
 	mutex_unlock(&ib->lock);
+	iboot_direct_put_fbs(put_fbs, nr_put);
 }
 
 static enum hrtimer_restart iboot_swap_timer(struct hrtimer *t)
@@ -970,38 +1828,212 @@ static enum hrtimer_restart iboot_swap_timer(struct hrtimer *t)
 }
 
 /*
- * Copy the frame into a scanout buffer that is not on screen and show it.
- * That buffer already holds an older frame: copy this frame's damage and
- * what changed since that buffer was last written.
+ * Fast path: present @fb directly from its own backing pages via the display
+ * pipe's DART, avoiding the CPU copy into scan[]. Returns true if handled
+ * (including when nothing is scanning), or false to fall back to the shadow
+ * CPU copy path.
+ */
+static bool iboot_try_direct_scanout(struct dcp_iboot *ib,
+				     struct drm_framebuffer *fb,
+				     struct drm_gem_object *obj,
+				     const struct drm_rect *damage,
+				     u32 w, u32 h)
+{
+	struct drm_gem_dma_object *dma_obj = to_drm_gem_dma_obj(obj);
+	struct drm_framebuffer *put_fbs[DCP_IBOOT_DIRECT_SLOTS + 1];
+	struct dcp_iboot_direct_slot *slot;
+	struct sg_table local_sgt;
+	struct sg_table *sgt = NULL;
+	unsigned int nr_put = 0;
+	u32 pitch = fb->pitches[0];
+	bool imported = drm_gem_is_imported(obj);
+	bool synced_full = false;
+	bool free_sgt = false;
+	bool new_slot = false;
+	bool handled = true;
+	s64 period, since;
+
+	if (!READ_ONCE(ib->ready))
+		return true;
+
+	/*
+	 * Native dumb buffers are mapped write-combined into CPU address space;
+	 * imported buffers may have been touched through a cacheable mapping by
+	 * the exporter or userspace, while the display pipe does not snoop CPU
+	 * caches. Validate the scatterlist and run cache writeback outside
+	 * ib->lock so swap_work, HPD, and reap paths do not stall behind it.
+	 */
+	if (imported) {
+		if (!dma_obj->sgt ||
+		    !dcp_iboot_sgt_pages_ok(dma_obj->sgt, obj->size))
+			return false;
+		if (READ_ONCE(ib->active_direct_fb) == fb) {
+			size_t start = (size_t)damage->y1 * pitch;
+			size_t len = (size_t)(damage->y2 - damage->y1) * pitch;
+
+			iboot_sync_sgt_range(dma_obj->sgt, start, len);
+		} else {
+			iboot_sync_sgt_range(dma_obj->sgt, 0,
+					     (size_t)h * pitch);
+			synced_full = true;
+		}
+	}
+
+	mutex_lock(&ib->lock);
+	if (!iboot_scanning_locked(ib) || !READ_ONCE(ib->ready))
+		goto out_unlock;
+
+	nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
+	slot = iboot_direct_find_slot_locked(ib, fb);
+	if (!slot) {
+		dma_addr_t dva = 0;
+		int ret;
+
+		slot = iboot_direct_alloc_slot_locked(ib, put_fbs, &nr_put);
+		if (!slot) {
+			handled = false;
+			goto out_unlock;
+		}
+		if (imported) {
+			sgt = dma_obj->sgt;
+		} else {
+			if (!dma_obj->vaddr) {
+				handled = false;
+				goto out_unlock;
+			}
+			ret = dma_get_sgtable(drm_dev_dma_dev(obj->dev),
+					      &local_sgt, dma_obj->vaddr,
+					      dma_obj->dma_addr, obj->size);
+			if (ret) {
+				handled = false;
+				goto out_unlock;
+			}
+			sgt = &local_sgt;
+			free_sgt = true;
+		}
+
+		ret = iboot_direct_map_sgt(ib, sgt, obj->size,
+					   dma_obj->dma_addr, &dva);
+		if (free_sgt)
+			sg_free_table(&local_sgt);
+		if (ret) {
+			handled = false;
+			goto out_unlock;
+		}
+
+		drm_framebuffer_get(fb);
+		slot->fb = fb;
+		slot->dva = dva;
+		slot->mapped_size = obj->size;
+		slot->width = w;
+		slot->height = h;
+		slot->pitch = pitch;
+		slot->retired = 0;
+		slot->pinned = false;
+		slot->last_used = ktime_get();
+		new_slot = true;
+	}
+
+	/*
+	 * If active_direct changed between the unlocked check above and taking
+	 * ib->lock, fall back to a full-frame clean before switching surfaces.
+	 */
+	if (imported && !synced_full && (new_slot || slot != ib->active_direct))
+		iboot_sync_sgt_range(dma_obj->sgt, 0, (size_t)h * pitch);
+
+	/*
+	 * Same surface and geometry already active: the pipe re-reads DRAM
+	 * continuously every refresh, so no redundant SET_SURFACE RPC is
+	 * needed. Cancel any superseded queued swap to another buffer.
+	 */
+	if (slot == ib->active_direct && slot->width == w &&
+	    slot->height == h && slot->pitch == pitch) {
+		bool cancelled_direct = !!ib->pending_direct;
+
+		if (ib->pending >= 0 || cancelled_direct) {
+			iboot_cancel_swap_locked(ib);
+			iboot_complete_flip_event_locked(ib);
+			if (cancelled_direct)
+				iboot_schedule_reap_locked(ib);
+		}
+		/* Order WC/cache writes before returning for the next refresh. */
+		wmb();
+		slot->last_used = ktime_get();
+		goto out_unlock;
+	}
+
+	period = iboot_period_ns(ib);
+	since = ktime_to_ns(ktime_sub(ktime_get(), ib->last_swap));
+	if (ib->pending < 0 && !ib->pending_direct &&
+	    (!ib->mode_set || since >= period)) {
+		if (!iboot_swap_direct_locked(ib, slot, w, h, pitch)) {
+			ib->flip_pending_swap = false;
+			ib->flip_wait_latch = true;
+			ib->flip_deadline = ktime_add_ns(ib->last_swap, period);
+		} else if (new_slot) {
+			iboot_direct_clear_slot_locked(ib, slot, put_fbs,
+						       &nr_put);
+		}
+	} else {
+		bool had_pending = ib->pending >= 0 || ib->pending_direct;
+
+		ib->pending = -1;
+		ib->pending_direct = slot;
+		ib->pending_w = w;
+		ib->pending_h = h;
+		ib->pending_pitch = pitch;
+		ib->flip_pending_swap = true;
+		ib->flip_wait_latch = false;
+		slot->last_used = ktime_get();
+		if (!had_pending)
+			iboot_arm_swap_timer(ib,
+					     ktime_add_ns(ib->last_swap, period));
+	}
+
+out_unlock:
+	mutex_unlock(&ib->lock);
+	iboot_direct_put_fbs(put_fbs, nr_put);
+	return handled;
+}
+
+/*
+ * Present the updated frame. Compatible linear framebuffers go directly to the
+ * display pipe via DART mapping with zero CPU copy. Ineligible framebuffers
+ * (e.g. non-linear, cropped, unaligned stride, or DART pressure) fall back to
+ * copying damaged regions into a triple-buffered shadow scanout buffer.
  *
  * SET_SURFACE returns before the pipe takes the buffer at its next frame
  * start, and there is no vblank interrupt. Several swaps within one refresh
  * let an older frame stay on screen (a cursor that jumps back), so swaps are
- * spaced one refresh apart: a frame that comes sooner waits in a pending
- * buffer, which a newer frame overwrites, and a timer swaps it in. The
- * commit itself never waits, so a client's next frame is not held up.
+ * spaced one refresh apart: a frame that comes sooner waits for swap_timer,
+ * which a newer frame overwrites.
  */
 static void iboot_plane_atomic_update(struct drm_plane *plane,
 				      struct drm_atomic_commit *state)
 {
 	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
 	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
-	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(new);
 	struct dcp_iboot *ib = to_dcp_iboot(plane->dev);
 	struct drm_framebuffer *fb = new->fb;
+	struct drm_framebuffer *put_fbs[DCP_IBOOT_DIRECT_SLOTS];
 	struct drm_atomic_helper_damage_iter iter;
 	struct drm_rect clip, source_clip, src, full, damage = { 0, 0, 0, 0 };
-	unsigned int pitch, back;
-	struct iosys_map dst;
+	struct drm_gem_object *obj;
+	struct iosys_map dst, src_map, src_data;
+	unsigned int pitch, back, nr_put = 0;
+	u32 w, h;
+	bool imported;
 	s64 period, since;
+	int ret;
 
 	if (!fb || !new->visible)
 		return;
 	src = DRM_RECT_INIT(new->src.x1 >> 16, new->src.y1 >> 16,
 			    drm_rect_width(&new->src) >> 16,
 			    drm_rect_height(&new->src) >> 16);
-	full = DRM_RECT_INIT(0, 0, drm_rect_width(&src), drm_rect_height(&src));
-	pitch = ALIGN(drm_rect_width(&full) * 4, 64);
+	w = drm_rect_width(&src);
+	h = drm_rect_height(&src);
+	full = DRM_RECT_INIT(0, 0, w, h);
 	drm_atomic_helper_damage_iter_init(&iter, old, new);
 	drm_atomic_for_each_plane_damage(&iter, &clip) {
 		if (!drm_rect_intersect(&clip, &src))
@@ -1011,6 +2043,32 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 	}
 	if (!drm_rect_visible(&damage))
 		return;
+
+	obj = drm_gem_fb_get_obj(fb, 0);
+	if (iboot_direct_eligible(fb, obj, &src, w, h) &&
+	    iboot_try_direct_scanout(ib, fb, obj, &damage, w, h))
+		return;
+
+	if (!obj)
+		return;
+	imported = drm_gem_is_imported(obj);
+	ret = drm_gem_vmap(obj, &src_map);
+	if (ret) {
+		dev_err_ratelimited(ib->dcp->dev,
+				    "fallback vmap failed: %d\n", ret);
+		return;
+	}
+	if (imported) {
+		ret = dma_buf_begin_cpu_access(obj->import_attach->dmabuf,
+					       DMA_FROM_DEVICE);
+		if (ret) {
+			drm_gem_vunmap(obj, &src_map);
+			return;
+		}
+	}
+	src_data = src_map;
+	iosys_map_incr(&src_data, fb->offsets[0]);
+	pitch = ALIGN(w * 4, 64);
 
 	mutex_lock(&ib->lock);
 	if (!iboot_scanning_locked(ib))
@@ -1038,35 +2096,57 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 		iosys_map_incr(&dst, drm_fb_clip_offset(pitch, fb->format, &clip));
 		source_clip = clip;
 		drm_rect_translate(&source_clip, src.x1, src.y1);
-		drm_fb_memcpy(&dst, &pitch, shadow->data, fb, &source_clip);
+		drm_fb_memcpy(&dst, &pitch, &src_data, fb, &source_clip);
+		ib->scan_dirty[back] = true;
 	}
 	ib->stale[back] = (struct drm_rect){ 0, 0, 0, 0 };
 	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++)
 		if (i != back)
 			iboot_rect_grow(&ib->stale[i], &damage);
-	if (back == ib->front)
+	if (back == ib->front && !ib->active_direct)
 		goto out;
 
 	since = ktime_to_ns(ktime_sub(ktime_get(), ib->last_swap));
-	if (ib->pending < 0 && (!ib->mode_set || since >= period)) {
-		iboot_swap_locked(ib, back, drm_rect_width(&full),
-				  drm_rect_height(&full), pitch);
+	if (ib->pending < 0 && !ib->pending_direct &&
+	    (!ib->mode_set || since >= period)) {
+		iboot_swap_locked(ib, back, w, h, pitch);
 		goto out;
 	}
-	ib->pending_w = drm_rect_width(&full);
-	ib->pending_h = drm_rect_height(&full);
-	ib->pending_pitch = pitch;
-	if (ib->pending < 0) {
+	{
+		bool had_pending = ib->pending >= 0 || ib->pending_direct;
+
+		if (ib->pending_direct) {
+			ib->pending_direct = NULL;
+			iboot_schedule_reap_locked(ib);
+		}
+		ib->pending_w = w;
+		ib->pending_h = h;
+		ib->pending_pitch = pitch;
 		ib->pending = back;
-		hrtimer_start(&ib->swap_timer, ktime_add_ns(ib->last_swap, period),
-			      HRTIMER_MODE_ABS);
+		if (ib->active_direct ||
+		    (ib->direct_last_retired &&
+		     ktime_before(ktime_get(),
+				  ktime_add_ns(ib->direct_last_retired,
+					       period)))) {
+			ib->flip_pending_swap = true;
+			ib->flip_wait_latch = false;
+		}
+		if (!had_pending)
+			iboot_arm_swap_timer(ib,
+					     ktime_add_ns(ib->last_swap, period));
 	}
 out:
+	nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
 	mutex_unlock(&ib->lock);
+	iboot_direct_put_fbs(put_fbs, nr_put);
+	if (imported)
+		dma_buf_end_cpu_access(obj->import_attach->dmabuf,
+				       DMA_FROM_DEVICE);
+	drm_gem_vunmap(obj, &src_map);
 }
 
 static const struct drm_plane_helper_funcs iboot_plane_helper = {
-	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
+	.prepare_fb = drm_gem_plane_helper_prepare_fb,
 	.atomic_check = iboot_plane_atomic_check,
 	.atomic_update = iboot_plane_atomic_update,
 };
@@ -1075,7 +2155,9 @@ static const struct drm_plane_funcs iboot_plane_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane = drm_atomic_helper_disable_plane,
 	.destroy = drm_plane_cleanup,
-	DRM_GEM_SHADOW_PLANE_FUNCS,
+	.atomic_create_state = drm_atomic_helper_plane_create_state,
+	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
 };
 
 static int iboot_crtc_atomic_check(struct drm_crtc *crtc,
@@ -1113,6 +2195,14 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 	int ret;
 
 	/*
+	 * Park back onto the persistent max-mode-sized static scanout buffer
+	 * before SET_MODE: while switching modes the pipe briefly scans the
+	 * current surface with the new mode's geometry, so scanning a smaller
+	 * or transient Linux framebuffer triggers IOMFB axi_rd_err.
+	 */
+	iboot_park_scanout_locked(ib, true);
+
+	/*
 	 * Right after power on the firmware may still train the link, and it
 	 * fails SET_MODE with an error status until the link is up. It sends
 	 * no message once it is: the DPTX calls it makes while training (link
@@ -1124,7 +2214,7 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 	 * seconds. On USB-C the DP alt mode reentry below takes over then.
 	 */
 	for (int i = 0; i < 5; i++) {
-		ret = ibootep_set_mode(ib->dcp, t, c);
+		ret = iboot_set_mode_hw(ib->dcp, t, c);
 		if (ret != -EIO)
 			break;
 		msleep(200);
@@ -1156,9 +2246,9 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 	/* A pending frame has the old geometry. */
 	iboot_cancel_swap_locked(ib);
 	/* As the bootloader swaps after a modeset. */
-	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[ib->front],
-				  le32_to_cpu(t->width), le32_to_cpu(t->height),
-				  ALIGN(le32_to_cpu(t->width) * 4, 64));
+	ret = iboot_set_surface(ib->dcp, ib->scan_dva[ib->front],
+				le32_to_cpu(t->width), le32_to_cpu(t->height),
+				ALIGN(le32_to_cpu(t->width) * 4, 64));
 	if (ret)
 		dev_err(ib->dcp->dev, "set_surface failed: %d\n", ret);
 	return ret;
@@ -1217,12 +2307,25 @@ int dcp_iboot_set_boot_mode(struct dcp_iboot *ib)
  */
 void dcp_iboot_reset_mode(struct dcp_iboot *ib)
 {
+	struct dcp_iboot_direct_slot *restore = NULL;
 	const struct iboot_color_mode *c;
+	u32 w = 0, h = 0, pitch = 0;
 
 	mutex_lock(&ib->lock);
 	c = iboot_find_color(ib);
-	if (c && ib->powered && ib->mode_set)
-		iboot_set_mode_locked(ib, &ib->cur_mode, c);
+	if (c && ib->powered && ib->mode_set) {
+		if (ib->active_direct && ib->active_direct->fb) {
+			restore = ib->active_direct;
+			w = restore->width;
+			h = restore->height;
+			pitch = restore->pitch;
+		}
+		if (!iboot_set_mode_locked(ib, &ib->cur_mode, c) &&
+		    restore && restore->fb &&
+		    w == le32_to_cpu(ib->cur_mode.width) &&
+		    h == le32_to_cpu(ib->cur_mode.height))
+			iboot_swap_direct_locked(ib, restore, w, h, pitch);
+	}
 	mutex_unlock(&ib->lock);
 }
 
@@ -1268,14 +2371,14 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 			goto out;
 		}
 		/* A pipe powered on without a surface fetches from a null base. */
-		ret = ibootep_set_surface(dcp, ib->scan_dva[ib->front],
-					  le32_to_cpu(t->width), le32_to_cpu(t->height),
-					  ALIGN(le32_to_cpu(t->width) * 4, 64));
+		ret = iboot_set_surface(dcp, ib->scan_dva[ib->front],
+					le32_to_cpu(t->width), le32_to_cpu(t->height),
+					ALIGN(le32_to_cpu(t->width) * 4, 64));
 		if (ret) {
 			dev_err(dcp->dev, "set_surface failed: %d\n", ret);
 			goto out;
 		}
-		ret = ibootep_set_power(dcp, true);
+		ret = iboot_set_power(dcp, true);
 		if (ret) {
 			dev_err(dcp->dev, "set_power failed: %d\n", ret);
 			goto out;
@@ -1323,6 +2426,8 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 {
 	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
 	struct dcp_iboot *ib = to_dcp_iboot(crtc->dev);
+	struct drm_framebuffer *put_fbs[DCP_IBOOT_DIRECT_SLOTS];
+	unsigned int nr_put = 0;
 	int ret, idx;
 
 	drm_crtc_vblank_off(crtc);
@@ -1335,8 +2440,12 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 	 * After an unbind the firmware session is retained as it is, and the
 	 * shutdown commit only releases the state.
 	 */
-	if (!drm_dev_enter(crtc->dev, &idx))
+	if (!drm_dev_enter(crtc->dev, &idx)) {
+		mutex_lock(&ib->lock);
+		iboot_complete_flip_event_locked(ib);
+		mutex_unlock(&ib->lock);
 		return;
+	}
 	/*
 	 * Display off (DPMS, blanking): end any active HDCP session before
 	 * powering down the pipe so the monitor sleeps cleanly.
@@ -1344,11 +2453,11 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 	dcp_hdcp_quiesce(ib->dcp);
 	mutex_lock(&ib->lock);
 	ib->enabled = false;
-	iboot_cancel_swap_locked(ib);
+	iboot_park_scanout_locked(ib, true);
 	if (ib->powered) {
-		ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
+		ret = iboot_wait_audio_idle(ib->dcp);
 		if (!ret)
-			ret = ibootep_set_power(ib->dcp, false);
+			ret = iboot_set_power(ib->dcp, false);
 		if (ret) {
 			dev_err(ib->dcp->dev, "set_power off failed: %d\n", ret);
 		} else {
@@ -1368,14 +2477,88 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 		ib->powered = !!ret;
 		ib->mode_set = false;
 	}
+	if (!ib->powered)
+		nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
 	mutex_unlock(&ib->lock);
-	av_service_disconnect(ib->dcp);
+	iboot_direct_put_fbs(put_fbs, nr_put);
+	iboot_av_disconnect(ib->dcp);
 	drm_dev_exit(idx);
+}
+
+static void iboot_crtc_atomic_flush(struct drm_crtc *crtc,
+				    struct drm_atomic_commit *state)
+{
+	struct drm_device *dev = crtc->dev;
+	struct dcp_iboot *ib = to_dcp_iboot(dev);
+	struct drm_crtc_state *crtc_state =
+		drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_pending_vblank_event *event;
+	bool wait_swap, wait_latch;
+	ktime_t deadline = 0;
+
+	spin_lock_irq(&dev->event_lock);
+	event = crtc_state->event;
+	crtc_state->event = NULL;
+	spin_unlock_irq(&dev->event_lock);
+
+	mutex_lock(&ib->lock);
+	if (!event) {
+		spin_lock_irq(&dev->event_lock);
+		if (!ib->flip_event) {
+			ib->flip_pending_swap = false;
+			ib->flip_wait_latch = false;
+		}
+		spin_unlock_irq(&dev->event_lock);
+		mutex_unlock(&ib->lock);
+		return;
+	}
+
+	wait_swap = ib->flip_pending_swap;
+	wait_latch = ib->flip_wait_latch;
+	if (wait_latch) {
+		deadline = ib->flip_deadline;
+		ib->flip_wait_latch = false;
+	}
+
+	/*
+	 * For direct-scanout commits and the first copied frame after a direct
+	 * one, hold the page-flip event until SET_SURFACE has been sent and
+	 * one refresh period has passed so userspace cannot reuse the previous
+	 * direct-scanout buffer while the display pipe still scans it.
+	 */
+	if (wait_swap || wait_latch) {
+		bool arm_timer = false;
+
+		hrtimer_cancel(&ib->flip_timer);
+		spin_lock_irq(&dev->event_lock);
+		iboot_flip_send_event_locked(ib);
+		if (!wait_swap && !ktime_before(ktime_get(), deadline)) {
+			drm_crtc_send_vblank_event(crtc, event);
+		} else {
+			ib->flip_vblank_ref = drm_crtc_vblank_get(crtc) == 0;
+			ib->flip_event = event;
+			arm_timer = !wait_swap;
+		}
+		spin_unlock_irq(&dev->event_lock);
+
+		if (arm_timer)
+			iboot_arm_flip_timer(ib, deadline);
+		mutex_unlock(&ib->lock);
+		return;
+	}
+	mutex_unlock(&ib->lock);
+
+	spin_lock_irq(&dev->event_lock);
+	if (drm_crtc_vblank_get(crtc) == 0)
+		drm_crtc_arm_vblank_event(crtc, event);
+	else
+		drm_crtc_send_vblank_event(crtc, event);
+	spin_unlock_irq(&dev->event_lock);
 }
 
 static const struct drm_crtc_helper_funcs iboot_crtc_helper = {
 	.atomic_check = iboot_crtc_atomic_check,
-	.atomic_flush = drm_crtc_vblank_atomic_flush,
+	.atomic_flush = iboot_crtc_atomic_flush,
 	.atomic_enable = iboot_crtc_atomic_enable,
 	.atomic_disable = iboot_crtc_atomic_disable,
 };
@@ -1406,7 +2589,7 @@ static void iboot_atomic_commit_tail(struct drm_atomic_commit *state)
 	/* Once the hardware is done, the next commit may free this state. */
 	dcp_hdcp_iboot_commit(state);
 	drm_atomic_helper_commit_hw_done(state);
-	drm_atomic_helper_wait_for_vblanks(dev, state);
+	drm_atomic_helper_wait_for_flip_done(dev, state);
 	drm_atomic_helper_cleanup_planes(dev, state);
 }
 
@@ -1494,11 +2677,13 @@ static void iboot_relink_work(struct work_struct *work)
 {
 	struct dcp_iboot *ib = container_of(work, struct dcp_iboot, relink_work);
 	struct t8152_display *disp = &ib->disp;
+	struct drm_framebuffer *put_fbs[DCP_IBOOT_DIRECT_SLOTS];
+	unsigned int nr_put = 0;
 	int ret;
 
 	dev_info(ib->dcp->dev, "USB-C sink does not answer, connecting it again\n");
 	mutex_lock(&ib->lock);
-	iboot_cancel_swap_locked(ib);
+	iboot_park_scanout_locked(ib, true);
 	ret = iboot_relink_release_hw(ib);
 	if (ret) {
 		mutex_unlock(&ib->lock);
@@ -1506,7 +2691,10 @@ static void iboot_relink_work(struct work_struct *work)
 		return;
 	}
 	disp->hpd = 0;
+	if (!ib->powered)
+		nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
 	mutex_unlock(&ib->lock);
+	iboot_direct_put_fbs(put_fbs, nr_put);
 	iboot_notify_hotplug(ib);
 	dcp_iboot_hpd_event(ib);
 }
@@ -1588,6 +2776,9 @@ static void iboot_request_hpd_irq(struct dcp_iboot *ib)
 
 void dcp_iboot_kms_stop(struct dcp_iboot *ib)
 {
+	struct drm_framebuffer *put_fbs[DCP_IBOOT_DIRECT_SLOTS];
+	unsigned int nr_put = 0;
+
 	if (!ib->kms_work_ready)
 		return;
 
@@ -1602,6 +2793,19 @@ void dcp_iboot_kms_stop(struct dcp_iboot *ib)
 	cancel_delayed_work_sync(&ib->hpd_work);
 	hrtimer_cancel(&ib->swap_timer);
 	cancel_work_sync(&ib->swap_work);
+	if (ib->direct_reap_ready)
+		cancel_delayed_work_sync(&ib->direct_reap_work);
+
+	/*
+	 * Park the live display pipe back onto the retained static scanout
+	 * buffer and wait for it to latch before unmapping direct-scanout
+	 * framebuffers and dropping their DRM references.
+	 */
+	mutex_lock(&ib->lock);
+	iboot_park_scanout_locked(ib, true);
+	nr_put = iboot_direct_reap_locked(ib, true, put_fbs);
+	mutex_unlock(&ib->lock);
+	iboot_direct_put_fbs(put_fbs, nr_put);
 }
 
 static void iboot_swap_stop(void *data)
@@ -1619,8 +2823,12 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 	INIT_WORK(&ib->swap_work, iboot_swap_work);
 	INIT_WORK(&ib->relink_work, iboot_relink_work);
 	INIT_DELAYED_WORK(&ib->hpd_work, iboot_hpd_work);
+	INIT_DELAYED_WORK(&ib->direct_reap_work, iboot_direct_reap_work);
 	hrtimer_setup(&ib->swap_timer, iboot_swap_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_ABS);
+	hrtimer_setup(&ib->flip_timer, iboot_flip_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS);
+	ib->direct_reap_ready = true;
 	ib->kms_work_ready = true;
 	ret = devm_add_action_or_reset(ib->dcp->dev, iboot_swap_stop, ib);
 	if (ret)
@@ -1706,6 +2914,7 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <drm/drm_atomic_uapi.h>
 #include <drm/drm_modeset_lock.h>
 
 static u32 iboot_test_max_lanes_4(struct t8152_display *disp)
@@ -1751,6 +2960,9 @@ static void iboot_test_cleanup_ctx(void *data)
 		cancel_delayed_work_sync(&ib->hpd_work);
 		hrtimer_cancel(&ib->swap_timer);
 		cancel_work_sync(&ib->swap_work);
+		hrtimer_cancel(&ib->flip_timer);
+		if (ib->direct_reap_ready)
+			cancel_delayed_work_sync(&ib->direct_reap_work);
 	}
 	if (!ib || READ_ONCE(iboot_test_target) == ib) {
 		WRITE_ONCE(iboot_test_relink_release_hw, NULL);
@@ -1927,8 +3139,12 @@ static void iboot_test_kms_stop_drains_relink_and_hpd(struct kunit *test)
 	INIT_WORK(&ib->swap_work, iboot_swap_work);
 	INIT_WORK(&ib->relink_work, iboot_relink_work);
 	INIT_DELAYED_WORK(&ib->hpd_work, iboot_hpd_work);
+	INIT_DELAYED_WORK(&ib->direct_reap_work, iboot_direct_reap_work);
 	hrtimer_setup(&ib->swap_timer, iboot_swap_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_ABS);
+	hrtimer_setup(&ib->flip_timer, iboot_flip_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS);
+	ib->direct_reap_ready = true;
 	ib->kms_work_ready = true;
 	WRITE_ONCE(ib->ready, true);
 
@@ -2540,6 +3756,8 @@ iboot_hdmi_test_setup(struct kunit *test, const char *name,
 	INIT_DELAYED_WORK(&ib->hpd_work, iboot_hpd_work);
 	INIT_DELAYED_WORK(&ib->av_work, iboot_hdmi_stub_av_work);
 	hrtimer_setup(&ib->swap_timer, iboot_swap_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS);
+	hrtimer_setup(&ib->flip_timer, iboot_flip_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_ABS);
 	ib->kms_work_ready = true;
 	WRITE_ONCE(ib->ready, true);
@@ -3171,6 +4389,1314 @@ static void iboot_test_hdmi_recovery_without_hpd_gpio(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, st->phy_activates, 2U + IBOOT_HDMI_REPROBE_MAX);
 }
 
+enum iboot_direct_test_ev_kind {
+	IBOOT_EV_SET_SURFACE = 1,
+	IBOOT_EV_PARK_SLEEP,
+	IBOOT_EV_SET_MODE,
+	IBOOT_EV_SET_POWER_OFF,
+	IBOOT_EV_UNMAP,
+	IBOOT_EV_FB_DESTROY,
+	IBOOT_EV_ARM_SWAP_TIMER,
+	IBOOT_EV_ARM_FLIP_TIMER,
+	IBOOT_EV_FLIP_EVENT,
+};
+
+struct iboot_direct_test_ev {
+	enum iboot_direct_test_ev_kind kind;
+	dma_addr_t dva;
+	u64 val;
+};
+
+struct iboot_direct_test_state {
+	struct dcp_iboot *ib;
+	dma_addr_t next_dva;
+	int map_ret;
+	int set_surface_ret;
+	int set_mode_ret;
+	bool rtk_crashed;
+	bool saw_dirty_park_buf;
+	unsigned int map_calls;
+	unsigned int unmap_calls;
+	unsigned int set_surface_calls;
+	unsigned int set_mode_calls;
+	unsigned int park_sleeps;
+	unsigned int power_offs;
+	unsigned int phy_deactivates;
+	unsigned int fb_destroys;
+	unsigned int swap_timer_arms;
+	unsigned int flip_timer_arms;
+	unsigned int flip_events_sent;
+	bool fb_destroy_saw_lock;
+	dma_addr_t last_surface_dva;
+	u32 last_surface_w;
+	u32 last_surface_h;
+	u32 last_surface_stride;
+	dma_addr_t last_unmap_dva;
+	size_t last_unmap_size;
+	s64 last_park_sleep_ns;
+	ktime_t last_swap_deadline;
+	ktime_t last_flip_deadline;
+	unsigned int nr_events;
+	struct iboot_direct_test_ev events[32];
+};
+
+static void iboot_direct_test_record(struct iboot_direct_test_state *st,
+				     enum iboot_direct_test_ev_kind kind,
+				     dma_addr_t dva, u64 val)
+{
+	if (st->nr_events < ARRAY_SIZE(st->events)) {
+		st->events[st->nr_events].kind = kind;
+		st->events[st->nr_events].dva = dva;
+		st->events[st->nr_events].val = val;
+		st->nr_events++;
+	}
+}
+
+static int iboot_direct_stub_map_sgt(struct dcp_iboot *ib, struct sg_table *sgt,
+				     size_t size, dma_addr_t hint,
+				     dma_addr_t *dva_out)
+{
+	struct iboot_direct_test_state *st = kunit_get_current_test()->priv;
+
+	st->map_calls++;
+	if (st->map_ret)
+		return st->map_ret;
+	*dva_out = st->next_dva;
+	st->next_dva += ALIGN(size, SZ_16K);
+	return 0;
+}
+
+static void iboot_direct_stub_unmap(struct dcp_iboot *ib, dma_addr_t dva,
+				    size_t size)
+{
+	struct iboot_direct_test_state *st = kunit_get_current_test()->priv;
+
+	st->unmap_calls++;
+	st->last_unmap_dva = dva;
+	st->last_unmap_size = size;
+	iboot_direct_test_record(st, IBOOT_EV_UNMAP, dva, size);
+}
+
+static int iboot_direct_stub_set_surface(struct apple_dcp *dcp, dma_addr_t iova,
+					 u32 width, u32 height, u32 stride)
+{
+	struct iboot_direct_test_state *st = kunit_get_current_test()->priv;
+
+	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++) {
+		if (st->ib && iova == st->ib->scan_dva[i] &&
+		    st->ib->scan_wc[i] &&
+		    memchr_inv(st->ib->scan_wc[i], 0, st->ib->scan[i].size))
+			st->saw_dirty_park_buf = true;
+	}
+	st->set_surface_calls++;
+	st->last_surface_dva = iova;
+	st->last_surface_w = width;
+	st->last_surface_h = height;
+	st->last_surface_stride = stride;
+	iboot_direct_test_record(st, IBOOT_EV_SET_SURFACE, iova, width);
+	return st->set_surface_ret;
+}
+
+static int iboot_direct_stub_set_mode_hw(struct apple_dcp *dcp,
+					 const struct iboot_timing_mode *t,
+					 const struct iboot_color_mode *c)
+{
+	struct iboot_direct_test_state *st = kunit_get_current_test()->priv;
+
+	st->set_mode_calls++;
+	iboot_direct_test_record(st, IBOOT_EV_SET_MODE, 0,
+				 le32_to_cpu(t->width));
+	return st->set_mode_ret;
+}
+
+static void iboot_direct_stub_park_sleep(struct dcp_iboot *ib, s64 ns)
+{
+	struct iboot_direct_test_state *st = kunit_get_current_test()->priv;
+
+	st->park_sleeps++;
+	st->last_park_sleep_ns = ns;
+	iboot_direct_test_record(st, IBOOT_EV_PARK_SLEEP, 0, ns);
+}
+
+static bool iboot_direct_stub_rtk_crashed(struct apple_rtkit *rtk)
+{
+	struct iboot_direct_test_state *st = kunit_get_current_test()->priv;
+
+	return st->rtk_crashed;
+}
+
+static void iboot_direct_stub_arm_swap_timer(struct dcp_iboot *ib,
+					     ktime_t deadline)
+{
+	struct iboot_direct_test_state *st = kunit_get_current_test()->priv;
+
+	st->swap_timer_arms++;
+	st->last_swap_deadline = deadline;
+	iboot_direct_test_record(st, IBOOT_EV_ARM_SWAP_TIMER, 0,
+				 ktime_to_ns(deadline));
+}
+
+static void iboot_direct_stub_arm_flip_timer(struct dcp_iboot *ib,
+					     ktime_t deadline)
+{
+	struct iboot_direct_test_state *st = kunit_get_current_test()->priv;
+
+	st->flip_timer_arms++;
+	st->last_flip_deadline = deadline;
+	iboot_direct_test_record(st, IBOOT_EV_ARM_FLIP_TIMER, 0,
+				 ktime_to_ns(deadline));
+}
+
+static int iboot_direct_stub_set_power(struct apple_dcp *dcp, bool on)
+{
+	struct iboot_direct_test_state *st = kunit_get_current_test()->priv;
+
+	if (!on) {
+		st->power_offs++;
+		iboot_direct_test_record(st, IBOOT_EV_SET_POWER_OFF, 0, 0);
+	}
+	return 0;
+}
+
+static int iboot_direct_stub_audio_idle(struct apple_dcp *dcp)
+{
+	return 0;
+}
+
+static int iboot_direct_stub_dptx_disconnect(struct t8152_display *disp)
+{
+	return 0;
+}
+
+static void iboot_direct_stub_av_disconnect(struct apple_dcp *dcp) { }
+
+static void iboot_direct_stub_rtkit_quiesce(struct apple_rtkit *rtk) { }
+static void iboot_direct_stub_darts_dark(struct dcp_iboot *ib, bool dark) { }
+static int iboot_direct_stub_rtkit_stop(struct apple_rtkit *rtk,
+					void __iomem *ctrl)
+{
+	return 0;
+}
+
+static int iboot_direct_stub_rtkit_return(struct apple_rtkit *rtk,
+					  void __iomem *ctrl)
+{
+	return 0;
+}
+
+static int iboot_direct_test_phy_deactivate(struct t8152_display *disp)
+{
+	struct iboot_direct_test_state *st = kunit_get_current_test()->priv;
+
+	st->phy_deactivates++;
+	return 0;
+}
+
+static const struct t8152_phy_ops iboot_direct_test_phy_ops = {
+	.deactivate = iboot_direct_test_phy_deactivate,
+	.max_lane_count = iboot_test_max_lanes_4,
+	.max_link_rate = 40,
+};
+
+struct iboot_direct_test_fb {
+	struct drm_framebuffer base;
+	struct iboot_direct_test_state *st;
+};
+
+static void iboot_direct_test_fb_destroy(struct drm_framebuffer *fb)
+{
+	struct iboot_direct_test_fb *tfb =
+		container_of(fb, struct iboot_direct_test_fb, base);
+	struct iboot_direct_test_state *st = tfb->st;
+
+	if (st) {
+		if (st->ib && mutex_is_locked(&st->ib->lock))
+			st->fb_destroy_saw_lock = true;
+		st->fb_destroys++;
+		iboot_direct_test_record(st, IBOOT_EV_FB_DESTROY, 0,
+					 st->fb_destroys);
+	}
+	if (fb->obj[0])
+		drm_gem_object_put(fb->obj[0]);
+	drm_framebuffer_cleanup(fb);
+	kfree(tfb);
+}
+
+static const struct drm_framebuffer_funcs iboot_direct_test_fb_funcs = {
+	.destroy = iboot_direct_test_fb_destroy,
+};
+
+static struct drm_framebuffer *
+iboot_direct_test_create_fb(struct kunit *test, struct dcp_iboot *ib,
+			    struct iboot_direct_test_state *st,
+			    u32 w, u32 h, u32 pitch, u32 fourcc, u64 modifier)
+{
+	const size_t step = max_t(size_t, PAGE_SIZE, SZ_16K);
+	struct iboot_direct_test_fb *tfb;
+	struct drm_gem_dma_object *dma_obj;
+	size_t size = ALIGN((size_t)h * pitch, step);
+	int ret;
+
+	dma_obj = drm_gem_dma_create(&ib->drm, size);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dma_obj);
+
+	tfb = kzalloc_obj(*tfb);
+	if (!tfb) {
+		drm_gem_object_put(&dma_obj->base);
+		KUNIT_FAIL(test, "alloc tfb failed");
+		return NULL;
+	}
+	tfb->st = st;
+	tfb->base.dev = &ib->drm;
+	tfb->base.format = drm_format_info(fourcc);
+	tfb->base.width = w;
+	tfb->base.height = h;
+	tfb->base.pitches[0] = pitch;
+	tfb->base.modifier = modifier;
+	tfb->base.obj[0] = &dma_obj->base;
+
+	ret = drm_framebuffer_init(&ib->drm, &tfb->base,
+				   &iboot_direct_test_fb_funcs);
+	if (ret) {
+		drm_gem_object_put(&dma_obj->base);
+		kfree(tfb);
+		KUNIT_FAIL(test, "drm_framebuffer_init failed: %d", ret);
+		return NULL;
+	}
+	return &tfb->base;
+}
+
+struct iboot_direct_test_flip {
+	struct completion done;
+	struct iboot_direct_test_state *st;
+};
+
+static void iboot_direct_test_flip_release(struct completion *done)
+{
+	struct iboot_direct_test_flip *flip =
+		container_of(done, struct iboot_direct_test_flip, done);
+	struct iboot_direct_test_state *st = flip->st;
+
+	st->flip_events_sent++;
+	iboot_direct_test_record(st, IBOOT_EV_FLIP_EVENT, 0,
+				 st->flip_events_sent);
+}
+
+static struct drm_pending_vblank_event *
+iboot_direct_test_alloc_event(struct kunit *test,
+			      struct iboot_direct_test_flip *flip,
+			      struct iboot_direct_test_state *st)
+{
+	struct drm_pending_vblank_event *e;
+
+	init_completion(&flip->done);
+	flip->st = st;
+	e = kzalloc_obj(*e);
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	e->base.completion = &flip->done;
+	e->base.completion_release = iboot_direct_test_flip_release;
+	return e;
+}
+
+static void
+iboot_direct_test_commit_with_event(struct kunit *test, struct dcp_iboot *ib,
+				    struct iboot_direct_test_state *st,
+				    struct drm_framebuffer *old_fb,
+				    struct drm_framebuffer *new_fb,
+				    const struct drm_rect *src_px,
+				    const struct drm_mode_rect *damage_clip,
+				    struct iboot_direct_test_flip *flip)
+{
+	struct drm_modeset_acquire_ctx acquire_ctx;
+	struct drm_atomic_commit *state;
+	struct drm_crtc_state *crtc_state;
+	struct drm_plane_state *new_state;
+	struct drm_property_blob *blob = NULL;
+	struct drm_rect dst = DRM_RECT_INIT(0, 0, drm_rect_width(src_px),
+					    drm_rect_height(src_px));
+	u32 src_x = (u32)src_px->x1 << 16;
+	u32 src_y = (u32)src_px->y1 << 16;
+	u32 src_w = (u32)drm_rect_width(src_px) << 16;
+	u32 src_h = (u32)drm_rect_height(src_px) << 16;
+
+	drm_modeset_acquire_init(&acquire_ctx, 0);
+	state = drm_atomic_commit_alloc(&ib->drm);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	state->acquire_ctx = &acquire_ctx;
+
+	drm_atomic_set_fb_for_plane(ib->plane.state, old_fb);
+	ib->plane.state->crtc = old_fb ? &ib->crtc : NULL;
+	ib->plane.state->visible = !!old_fb;
+	ib->plane.state->src_x = src_x;
+	ib->plane.state->src_y = src_y;
+	ib->plane.state->src_w = src_w;
+	ib->plane.state->src_h = src_h;
+	ib->plane.state->src = DRM_RECT_INIT(src_x, src_y, src_w, src_h);
+	ib->plane.state->dst = dst;
+
+	crtc_state = drm_atomic_get_crtc_state(state, &ib->crtc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, crtc_state);
+	crtc_state->active = true;
+	if (flip)
+		crtc_state->event = iboot_direct_test_alloc_event(test, flip, st);
+
+	new_state = drm_atomic_get_plane_state(state, &ib->plane);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, new_state);
+	drm_atomic_set_fb_for_plane(new_state, new_fb);
+	new_state->crtc = &ib->crtc;
+	new_state->visible = true;
+	new_state->src_x = src_x;
+	new_state->src_y = src_y;
+	new_state->src_w = src_w;
+	new_state->src_h = src_h;
+	new_state->src = DRM_RECT_INIT(src_x, src_y, src_w, src_h);
+	new_state->dst = dst;
+
+	if (damage_clip) {
+		blob = drm_property_create_blob(&ib->drm, sizeof(*damage_clip),
+						damage_clip);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, blob);
+		new_state->fb_damage_clips = blob;
+	}
+
+	iboot_plane_atomic_update(&ib->plane, state);
+	if (flip)
+		iboot_crtc_atomic_flush(&ib->crtc, state);
+
+	drm_atomic_set_fb_for_plane(ib->plane.state, NULL);
+	ib->plane.state->crtc = NULL;
+	ib->plane.state->visible = false;
+	drm_atomic_commit_put(state);
+	drm_modeset_drop_locks(&acquire_ctx);
+	drm_modeset_acquire_fini(&acquire_ctx);
+}
+
+static void iboot_direct_test_commit(struct kunit *test, struct dcp_iboot *ib,
+				     struct drm_framebuffer *old_fb,
+				     struct drm_framebuffer *new_fb,
+				     const struct drm_rect *src_px,
+				     const struct drm_mode_rect *damage_clip)
+{
+	iboot_direct_test_commit_with_event(test, ib, NULL, old_fb, new_fb,
+					    src_px, damage_clip, NULL);
+}
+
+static struct iboot_test_ctx *
+iboot_direct_test_setup(struct kunit *test, const char *name,
+			struct iboot_direct_test_state **st_out)
+{
+	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, name);
+	struct dcp_iboot *ib = tctx->ib;
+	struct iboot_direct_test_state *st;
+	static struct iboot_timing_mode tmodes[2];
+	static struct iboot_color_mode cmode;
+	size_t scan_size = 256 * 256 * 4;
+
+	KUNIT_ASSERT_EQ(test,
+			dma_coerce_mask_and_coherent(ib->dcp->dev,
+						     DMA_BIT_MASK(64)),
+			0);
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->ib = ib;
+	st->next_dva = 0x10f00000000ULL;
+	test->priv = st;
+	*st_out = st;
+
+	tmodes[0].valid = cpu_to_le32(1);
+	tmodes[0].width = cpu_to_le32(64);
+	tmodes[0].height = cpu_to_le32(64);
+	tmodes[0].fps = cpu_to_le32(60 << 16);
+	tmodes[1].valid = cpu_to_le32(1);
+	tmodes[1].width = cpu_to_le32(128);
+	tmodes[1].height = cpu_to_le32(128);
+	tmodes[1].fps = cpu_to_le32(60 << 16);
+	cmode.valid = cpu_to_le32(1);
+	cmode.bpp = cpu_to_le32(24);
+
+	ib->disp.phy = &iboot_direct_test_phy_ops;
+	ib->disp.hpd = 1;
+	ib->dcp->rtk = (struct apple_rtkit *)st;
+	ib->tmodes = tmodes;
+	ib->nr_tmodes = ARRAY_SIZE(tmodes);
+	ib->cmodes = &cmode;
+	ib->nr_cmodes = 1;
+	ib->cur_mode = tmodes[0];
+	ib->powered = true;
+	ib->mode_set = true;
+	ib->boot_w = 64;
+	ib->boot_h = 64;
+
+	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++) {
+		ib->scan[i].size = scan_size;
+		ib->scan_dva[i] = 0x10e00000000ULL + (dma_addr_t)i * 0x1000000ULL;
+		ib->scan_wc[i] = kunit_kzalloc(test, scan_size, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, ib->scan_wc[i]);
+	}
+
+	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(ib), 0);
+	WRITE_ONCE(ib->ready, true);
+
+	kunit_activate_static_stub(test, iboot_direct_map_sgt,
+				   iboot_direct_stub_map_sgt);
+	kunit_activate_static_stub(test, iboot_direct_unmap,
+				   iboot_direct_stub_unmap);
+	kunit_activate_static_stub(test, iboot_set_surface,
+				   iboot_direct_stub_set_surface);
+	kunit_activate_static_stub(test, iboot_set_mode_hw,
+				   iboot_direct_stub_set_mode_hw);
+	kunit_activate_static_stub(test, iboot_park_sleep_ns,
+				   iboot_direct_stub_park_sleep);
+	kunit_activate_static_stub(test, iboot_rtk_crashed,
+				   iboot_direct_stub_rtk_crashed);
+	kunit_activate_static_stub(test, iboot_set_power,
+				   iboot_direct_stub_set_power);
+	kunit_activate_static_stub(test, iboot_wait_audio_idle,
+				   iboot_direct_stub_audio_idle);
+	kunit_activate_static_stub(test, iboot_av_disconnect,
+				   iboot_direct_stub_av_disconnect);
+	return tctx;
+}
+
+static void iboot_test_direct_eligibility_matrix(struct kunit *test)
+{
+	const size_t step = max_t(size_t, PAGE_SIZE, SZ_16K);
+	struct drm_framebuffer fb = {};
+	struct drm_gem_object obj = {};
+	struct drm_rect src = DRM_RECT_INIT(0, 0, 1920, 1080);
+
+	fb.format = drm_format_info(DRM_FORMAT_XRGB8888);
+	fb.modifier = DRM_FORMAT_MOD_LINEAR;
+	fb.pitches[0] = 1920 * 4;
+	obj.size = ALIGN((size_t)1080 * fb.pitches[0], step);
+
+	KUNIT_EXPECT_TRUE(test, iboot_direct_eligible(&fb, &obj, &src, 1920, 1080));
+
+	/* ARGB8888 with padded 64B-aligned pitch is eligible too. */
+	fb.format = drm_format_info(DRM_FORMAT_ARGB8888);
+	src = DRM_RECT_INIT(0, 0, 1366, 768);
+	fb.pitches[0] = ALIGN(1366 * 4, 64);
+	obj.size = ALIGN((size_t)768 * fb.pitches[0], step);
+	KUNIT_EXPECT_TRUE(test, iboot_direct_eligible(&fb, &obj, &src, 1366, 768));
+
+	/* Unaligned pitch (1366 * 4 = 5464) must fall back to shadow copy. */
+	fb.pitches[0] = 1366 * 4;
+	KUNIT_EXPECT_FALSE(test, iboot_direct_eligible(&fb, &obj, &src, 1366, 768));
+	fb.pitches[0] = ALIGN(1366 * 4, 64);
+
+	/* Non-linear modifier must fall back. */
+	fb.modifier = DRM_FORMAT_MOD_INVALID;
+	KUNIT_EXPECT_FALSE(test, iboot_direct_eligible(&fb, &obj, &src, 1366, 768));
+	fb.modifier = DRM_FORMAT_MOD_LINEAR;
+
+	/* Cropped/panned source rect must fall back. */
+	src = DRM_RECT_INIT(16, 0, 1366, 768);
+	KUNIT_EXPECT_FALSE(test, iboot_direct_eligible(&fb, &obj, &src, 1366, 768));
+	src = DRM_RECT_INIT(0, 0, 1366, 768);
+
+	/* Non-zero framebuffer offset must fall back. */
+	fb.offsets[0] = 64;
+	KUNIT_EXPECT_FALSE(test, iboot_direct_eligible(&fb, &obj, &src, 1366, 768));
+	fb.offsets[0] = 0;
+
+	/* Undersized or unaligned GEM object size must fall back. */
+	obj.size = step;
+	KUNIT_EXPECT_FALSE(test, iboot_direct_eligible(&fb, &obj, &src, 1366, 768));
+	obj.size = ALIGN((size_t)768 * fb.pitches[0], step) - 64;
+	KUNIT_EXPECT_FALSE(test, iboot_direct_eligible(&fb, &obj, &src, 1366, 768));
+	obj.size = IBOOT_DIRECT_MAX_SIZE + step;
+	KUNIT_EXPECT_FALSE(test, iboot_direct_eligible(&fb, &obj, &src, 1366, 768));
+	obj.size = ALIGN((size_t)768 * fb.pitches[0], step);
+
+	/* Unsupported format must fall back. */
+	fb.format = drm_format_info(DRM_FORMAT_RGB565);
+	KUNIT_EXPECT_FALSE(test, iboot_direct_eligible(&fb, &obj, &src, 1366, 768));
+}
+
+static void iboot_test_direct_scanout_and_dirtyfb(struct kunit *test)
+{
+	struct iboot_direct_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_direct_test_setup(test, "iboot-dir", &st);
+	struct dcp_iboot *ib = tctx->ib;
+	struct drm_rect src = DRM_RECT_INIT(0, 0, 64, 64);
+	struct drm_mode_rect clip = { .x1 = 0, .y1 = 0, .x2 = 32, .y2 = 32 };
+	struct drm_framebuffer *fb0, *fb1, *fb2;
+	dma_addr_t fb0_dva, fb1_dva;
+
+	fb0 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	fb1 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	fb2 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	KUNIT_ASSERT_NOT_NULL(test, fb0);
+	KUNIT_ASSERT_NOT_NULL(test, fb1);
+	KUNIT_ASSERT_NOT_NULL(test, fb2);
+
+	/* Fill source FB0 and put sentinel zeros in shadow scan_wc[0..2]. */
+	memset(to_drm_gem_dma_obj(fb0->obj[0])->vaddr, 0x5a, 64 * 64 * 4);
+	memset(to_drm_gem_dma_obj(fb2->obj[0])->vaddr, 0xa5, 64 * 64 * 4);
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+
+	/* 1. Initial direct presentation maps once, swaps once, copies nothing. */
+	iboot_direct_test_commit(test, ib, NULL, fb0, &src, NULL);
+	KUNIT_EXPECT_EQ(test, st->map_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st->set_surface_calls, 1U);
+	KUNIT_ASSERT_NOT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_PTR_EQ(test, ib->active_direct->fb, fb0);
+	fb0_dva = ib->active_direct->dva;
+	KUNIT_EXPECT_EQ(test, st->last_surface_dva, fb0_dva);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb0->base.refcount), 2U);
+	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++)
+		KUNIT_EXPECT_EQ(test, ((u8 *)ib->scan_wc[i])[0], (u8)0);
+
+	/* 2. Same-FB dirtyfb is a zero-copy, zero-map, zero-RPC fast path. */
+	iboot_direct_test_commit(test, ib, fb0, fb0, &src, &clip);
+	KUNIT_EXPECT_EQ(test, st->map_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st->set_surface_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, ib->active_direct->fb, fb0);
+	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++)
+		KUNIT_EXPECT_EQ(test, ((u8 *)ib->scan_wc[i])[0], (u8)0);
+
+	/* 3. Flip to FB1 after one refresh retires FB0 while keeping it pinned. */
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, fb0, fb1, &src, NULL);
+	KUNIT_EXPECT_EQ(test, st->map_calls, 2U);
+	KUNIT_EXPECT_EQ(test, st->set_surface_calls, 2U);
+	KUNIT_ASSERT_NOT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_PTR_EQ(test, ib->active_direct->fb, fb1);
+	fb1_dva = ib->active_direct->dva;
+	KUNIT_EXPECT_NE(test, fb1_dva, fb0_dva);
+	KUNIT_EXPECT_EQ(test, st->unmap_calls, 0U);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb0->base.refcount), 2U);
+
+	/* 4. DART map failure cleanly falls back to shadow CPU copy. */
+	st->map_ret = -ENOSPC;
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, fb1, fb2, &src, NULL);
+	st->map_ret = 0;
+	KUNIT_EXPECT_EQ(test, st->map_calls, 3U);
+	KUNIT_EXPECT_EQ(test, st->set_surface_calls, 3U);
+	KUNIT_EXPECT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_EQ(test, st->last_surface_dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, ((u8 *)ib->scan_wc[ib->front])[0], (u8)0xa5);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb2->base.refcount), 1U);
+
+	dcp_iboot_kms_stop(ib);
+	drm_framebuffer_put(fb0);
+	drm_framebuffer_put(fb1);
+	drm_framebuffer_put(fb2);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 3U);
+	KUNIT_EXPECT_FALSE(test, st->fb_destroy_saw_lock);
+}
+
+static void iboot_test_direct_fallback_stride_and_crop(struct kunit *test)
+{
+	struct iboot_direct_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_direct_test_setup(test, "iboot-fb", &st);
+	struct dcp_iboot *ib = tctx->ib;
+	struct drm_rect src = DRM_RECT_INIT(0, 0, 34, 32);
+	struct drm_rect crop_src = DRM_RECT_INIT(16, 0, 32, 32);
+	struct drm_framebuffer *fb_unaligned, *fb_crop;
+	u32 *px;
+
+	/* Unaligned pitch: 34 * 4 = 136 bytes (not 64-byte aligned). */
+	fb_unaligned = iboot_direct_test_create_fb(test, ib, st, 34, 32, 34 * 4,
+						   DRM_FORMAT_XRGB8888,
+						   DRM_FORMAT_MOD_LINEAR);
+	fb_crop = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					      DRM_FORMAT_XRGB8888,
+					      DRM_FORMAT_MOD_LINEAR);
+	KUNIT_ASSERT_NOT_NULL(test, fb_unaligned);
+	KUNIT_ASSERT_NOT_NULL(test, fb_crop);
+
+	px = to_drm_gem_dma_obj(fb_unaligned->obj[0])->vaddr;
+	px[0] = 0x11223344U;
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+
+	iboot_direct_test_commit(test, ib, NULL, fb_unaligned, &src, NULL);
+	KUNIT_EXPECT_EQ(test, st->map_calls, 0U);
+	KUNIT_EXPECT_EQ(test, st->set_surface_calls, 1U);
+	KUNIT_EXPECT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_EQ(test, st->last_surface_dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->last_surface_stride, ALIGN(34U * 4U, 64U));
+	KUNIT_EXPECT_EQ(test, ((u32 *)ib->scan_wc[ib->front])[0], 0x11223344U);
+
+	/* Cropped source (x1 == 16) falls back and copies starting at pixel 16. */
+	px = to_drm_gem_dma_obj(fb_crop->obj[0])->vaddr;
+	px[16] = 0xdeadbeefU;
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+
+	iboot_direct_test_commit(test, ib, fb_unaligned, fb_crop, &crop_src, NULL);
+	KUNIT_EXPECT_EQ(test, st->map_calls, 0U);
+	KUNIT_EXPECT_EQ(test, st->set_surface_calls, 2U);
+	KUNIT_EXPECT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_EQ(test, ((u32 *)ib->scan_wc[ib->front])[0], 0xdeadbeefU);
+
+	dcp_iboot_kms_stop(ib);
+	drm_framebuffer_put(fb_unaligned);
+	drm_framebuffer_put(fb_crop);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 2U);
+}
+
+static void iboot_test_direct_retire_lifetime_and_reap(struct kunit *test)
+{
+	struct iboot_direct_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_direct_test_setup(test, "iboot-life", &st);
+	struct dcp_iboot *ib = tctx->ib;
+	struct drm_rect src = DRM_RECT_INIT(0, 0, 64, 64);
+	struct drm_framebuffer *put_fbs[DCP_IBOOT_DIRECT_SLOTS];
+	struct drm_framebuffer *fb0, *fb1;
+	struct dcp_iboot_direct_slot *slot0;
+	dma_addr_t fb0_dva;
+	size_t fb0_size;
+	unsigned int nr_put;
+
+	fb0 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	fb1 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	KUNIT_ASSERT_NOT_NULL(test, fb0);
+	KUNIT_ASSERT_NOT_NULL(test, fb1);
+
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, NULL, fb0, &src, NULL);
+	slot0 = ib->active_direct;
+	KUNIT_ASSERT_NOT_NULL(test, slot0);
+	fb0_dva = slot0->dva;
+	fb0_size = slot0->mapped_size;
+
+	/* Flip to FB1 so FB0 is retired, then drop userspace's ref on FB0. */
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, fb0, fb1, &src, NULL);
+	drm_framebuffer_put(fb0);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 0U);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb0->base.refcount), 1U);
+
+	/* Before grace expires, FB0 must remain pinned and mapped in DART. */
+	mutex_lock(&ib->lock);
+	nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
+	mutex_unlock(&ib->lock);
+	KUNIT_EXPECT_EQ(test, nr_put, 0U);
+	KUNIT_EXPECT_EQ(test, st->unmap_calls, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, slot0->fb, fb0);
+
+	/* After grace expires, reap unmaps FB0 and drops final ref outside lock. */
+	mutex_lock(&ib->lock);
+	slot0->retired = ktime_sub_ns(ktime_get(), 200 * NSEC_PER_MSEC);
+	nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
+	mutex_unlock(&ib->lock);
+	KUNIT_EXPECT_EQ(test, nr_put, 1U);
+	KUNIT_EXPECT_NULL(test, slot0->fb);
+	KUNIT_EXPECT_EQ(test, st->unmap_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st->last_unmap_dva, fb0_dva);
+	KUNIT_EXPECT_EQ(test, st->last_unmap_size, fb0_size);
+	iboot_direct_put_fbs(put_fbs, nr_put);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 1U);
+	KUNIT_EXPECT_FALSE(test, st->fb_destroy_saw_lock);
+
+	dcp_iboot_kms_stop(ib);
+	drm_framebuffer_put(fb1);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 2U);
+	KUNIT_EXPECT_FALSE(test, st->fb_destroy_saw_lock);
+}
+
+static void iboot_test_direct_park_modeset_and_reset(struct kunit *test)
+{
+	struct iboot_direct_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_direct_test_setup(test, "iboot-park", &st);
+	struct dcp_iboot *ib = tctx->ib;
+	struct drm_rect src = DRM_RECT_INIT(0, 0, 64, 64);
+	struct drm_framebuffer *fb0;
+	dma_addr_t fb0_dva;
+
+	fb0 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	KUNIT_ASSERT_NOT_NULL(test, fb0);
+
+	/* 1. Modeset to a larger mode must park + latch-wait BEFORE SET_MODE. */
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, NULL, fb0, &src, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, ib->active_direct);
+	fb0_dva = ib->active_direct->dva;
+
+	st->nr_events = 0;
+	mutex_lock(&ib->lock);
+	KUNIT_EXPECT_EQ(test,
+			iboot_set_mode_locked(ib, &ib->tmodes[1], &ib->cmodes[0]),
+			0);
+	mutex_unlock(&ib->lock);
+
+	KUNIT_EXPECT_NULL(test, ib->active_direct);
+	KUNIT_ASSERT_EQ(test, st->nr_events, 4U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[0].dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->events[1].kind, IBOOT_EV_PARK_SLEEP);
+	KUNIT_EXPECT_GT(test, st->events[1].val, (u64)0);
+	KUNIT_EXPECT_EQ(test, st->events[2].kind, IBOOT_EV_SET_MODE);
+	KUNIT_EXPECT_EQ(test, st->events[2].val, 128ULL);
+	KUNIT_EXPECT_EQ(test, st->events[3].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[3].dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->events[3].val, 128ULL);
+
+	/* 2. dcp_iboot_reset_mode() parks before SET_MODE then restores static FB. */
+	ib->cur_mode = ib->tmodes[0];
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, NULL, fb0, &src, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, ib->active_direct);
+
+	st->nr_events = 0;
+	dcp_iboot_reset_mode(ib);
+
+	KUNIT_ASSERT_NOT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_PTR_EQ(test, ib->active_direct->fb, fb0);
+	KUNIT_ASSERT_EQ(test, st->nr_events, 5U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[0].dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->events[1].kind, IBOOT_EV_PARK_SLEEP);
+	KUNIT_EXPECT_EQ(test, st->events[2].kind, IBOOT_EV_SET_MODE);
+	KUNIT_EXPECT_EQ(test, st->events[3].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[3].dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->events[4].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[4].dva, fb0_dva);
+
+	dcp_iboot_kms_stop(ib);
+	drm_framebuffer_put(fb0);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 1U);
+}
+
+static void iboot_test_direct_park_disable_s2r_detach(struct kunit *test)
+{
+	struct iboot_direct_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_direct_test_setup(test, "iboot-pm", &st);
+	struct dcp_iboot *ib = tctx->ib;
+	struct apple_dcp *dcp = &tctx->dcp;
+	struct drm_rect src = DRM_RECT_INIT(0, 0, 64, 64);
+	struct drm_modeset_acquire_ctx acquire_ctx;
+	struct drm_atomic_commit *state;
+	struct drm_crtc_state *crtc_state;
+	struct drm_framebuffer *fb0, *fb1, *fb2, *fb3;
+
+	dcp->iboot = ib;
+	ib->coproc = (__force void __iomem *)st;
+	INIT_DELAYED_WORK(&ib->av_work, iboot_hdmi_stub_av_work);
+
+	kunit_activate_static_stub(test, dcp_iboot_s2r_suspend_via_firmware,
+				   iboot_hdmi_stub_via_fw);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_resume_via_firmware,
+				   iboot_hdmi_stub_via_fw);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_audio_idle,
+				   iboot_direct_stub_audio_idle);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_dptx_disconnect,
+				   iboot_direct_stub_dptx_disconnect);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_set_power,
+				   iboot_direct_stub_set_power);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_quiesce,
+				   iboot_direct_stub_rtkit_quiesce);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_darts_dark,
+				   iboot_direct_stub_darts_dark);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_stop,
+				   iboot_direct_stub_rtkit_stop);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_return,
+				   iboot_direct_stub_rtkit_return);
+
+	/* 1. CRTC disable (DPMS / s2idle): park -> sleep -> power off -> unmap -> put. */
+	fb0 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	KUNIT_ASSERT_NOT_NULL(test, fb0);
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, NULL, fb0, &src, NULL);
+	drm_framebuffer_put(fb0);
+
+	drm_modeset_acquire_init(&acquire_ctx, 0);
+	state = drm_atomic_commit_alloc(&ib->drm);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	state->acquire_ctx = &acquire_ctx;
+	crtc_state = drm_atomic_get_crtc_state(state, &ib->crtc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, crtc_state);
+	crtc_state->active = false;
+
+	st->nr_events = 0;
+	iboot_crtc_atomic_disable(&ib->crtc, state);
+	drm_atomic_commit_put(state);
+	drm_modeset_drop_locks(&acquire_ctx);
+	drm_modeset_acquire_fini(&acquire_ctx);
+
+	KUNIT_EXPECT_FALSE(test, ib->powered);
+	KUNIT_EXPECT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 1U);
+	KUNIT_EXPECT_FALSE(test, st->fb_destroy_saw_lock);
+	KUNIT_ASSERT_EQ(test, st->nr_events, 5U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[0].dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->events[1].kind, IBOOT_EV_PARK_SLEEP);
+	KUNIT_EXPECT_EQ(test, st->events[2].kind, IBOOT_EV_SET_POWER_OFF);
+	KUNIT_EXPECT_EQ(test, st->events[3].kind, IBOOT_EV_UNMAP);
+	KUNIT_EXPECT_EQ(test, st->events[4].kind, IBOOT_EV_FB_DESTROY);
+
+	/* 2. S2R suspend parks, unmaps, and drops direct FB before power-off/dark. */
+	ib->powered = true;
+	ib->mode_set = true;
+	ib->disp.hpd = 1;
+	fb1 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	KUNIT_ASSERT_NOT_NULL(test, fb1);
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, NULL, fb1, &src, NULL);
+	drm_framebuffer_put(fb1);
+
+	st->nr_events = 0;
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, ib->s2r_stopped);
+	KUNIT_EXPECT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 2U);
+	KUNIT_EXPECT_FALSE(test, st->fb_destroy_saw_lock);
+	KUNIT_ASSERT_EQ(test, st->nr_events, 5U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[0].dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->events[1].kind, IBOOT_EV_PARK_SLEEP);
+	KUNIT_EXPECT_EQ(test, st->events[2].kind, IBOOT_EV_UNMAP);
+	KUNIT_EXPECT_EQ(test, st->events[3].kind, IBOOT_EV_FB_DESTROY);
+	KUNIT_EXPECT_EQ(test, st->events[4].kind, IBOOT_EV_SET_POWER_OFF);
+
+	KUNIT_EXPECT_EQ(test, dcp_iboot_resume(dcp), 0);
+	cancel_delayed_work_sync(&ib->hpd_work);
+
+	/* 3. Detach / kms_stop cancels pending direct swap, parks, and frees all. */
+	ib->powered = true;
+	ib->mode_set = true;
+	ib->disp.hpd = 1;
+	WRITE_ONCE(ib->ready, true);
+	fb2 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	fb3 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	KUNIT_ASSERT_NOT_NULL(test, fb2);
+	KUNIT_ASSERT_NOT_NULL(test, fb3);
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, NULL, fb2, &src, NULL);
+	/* Immediately commit fb3 within one refresh so it queues in pending_direct. */
+	iboot_direct_test_commit(test, ib, fb2, fb3, &src, NULL);
+	KUNIT_EXPECT_NOT_NULL(test, ib->pending_direct);
+	drm_framebuffer_put(fb2);
+	drm_framebuffer_put(fb3);
+
+	st->nr_events = 0;
+	dcp_iboot_kms_stop(ib);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ib->ready));
+	KUNIT_EXPECT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_NULL(test, ib->pending_direct);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 4U);
+	KUNIT_EXPECT_FALSE(test, st->fb_destroy_saw_lock);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[0].dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->events[1].kind, IBOOT_EV_PARK_SLEEP);
+	KUNIT_EXPECT_EQ(test, st->events[2].kind, IBOOT_EV_UNMAP);
+	KUNIT_EXPECT_EQ(test, st->events[3].kind, IBOOT_EV_UNMAP);
+}
+
+static void iboot_test_direct_flip_event_pacing(struct kunit *test)
+{
+	struct iboot_direct_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_direct_test_setup(test, "iboot-flip", &st);
+	struct dcp_iboot *ib = tctx->ib;
+	struct drm_rect src = DRM_RECT_INIT(0, 0, 64, 64);
+	struct drm_rect fallback_src = DRM_RECT_INIT(0, 0, 34, 32);
+	struct drm_display_mode mode = {
+		.crtc_clock = 600,
+		.crtc_htotal = 100,
+		.crtc_vtotal = 100,
+	};
+	struct drm_modeset_acquire_ctx acquire_ctx;
+	struct drm_atomic_commit *state;
+	struct drm_crtc_state *crtc_state;
+	struct drm_framebuffer *fb0, *fb1, *fb_copy;
+	struct iboot_direct_test_flip flip;
+	s64 period = iboot_period_ns(ib);
+	dma_addr_t fb1_dva;
+
+	kunit_activate_static_stub(test, iboot_arm_swap_timer,
+				   iboot_direct_stub_arm_swap_timer);
+	kunit_activate_static_stub(test, iboot_arm_flip_timer,
+				   iboot_direct_stub_arm_flip_timer);
+
+	ib->crtc.mode = mode;
+	drm_calc_timestamping_constants(&ib->crtc, &mode);
+	drm_crtc_vblank_on(&ib->crtc);
+
+	fb0 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	fb1 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	fb_copy = iboot_direct_test_create_fb(test, ib, st, 34, 32, 34 * 4,
+					      DRM_FORMAT_XRGB8888,
+					      DRM_FORMAT_MOD_LINEAR);
+	KUNIT_ASSERT_NOT_NULL(test, fb0);
+	KUNIT_ASSERT_NOT_NULL(test, fb1);
+	KUNIT_ASSERT_NOT_NULL(test, fb_copy);
+
+	/* 1. Immediate direct commit holds event until SET_SURFACE + 1 refresh. */
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	st->nr_events = 0;
+	iboot_direct_test_commit_with_event(test, ib, st, NULL, fb0, &src, NULL,
+					    &flip);
+	KUNIT_ASSERT_NOT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_EQ(test, st->flip_timer_arms, 1U);
+	KUNIT_EXPECT_GE(test, ktime_to_ns(st->last_flip_deadline),
+			ktime_to_ns(ktime_add_ns(ib->last_swap, period)));
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+
+	/* An unsynchronized synthetic vblank must not release the event early. */
+	drm_crtc_handle_vblank(&ib->crtc);
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+
+	iboot_flip_timer(&ib->flip_timer);
+	KUNIT_EXPECT_TRUE(test, completion_done(&flip.done));
+	KUNIT_ASSERT_EQ(test, st->nr_events, 3U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[1].kind, IBOOT_EV_ARM_FLIP_TIMER);
+	KUNIT_EXPECT_EQ(test, st->events[2].kind, IBOOT_EV_FLIP_EVENT);
+
+	/*
+	 * 2. Direct commit during swap wait: event stays held across both the
+	 * swap wait (until swap_work sends SET_SURFACE) and one refresh after.
+	 */
+	st->nr_events = 0;
+	iboot_direct_test_commit_with_event(test, ib, st, fb0, fb1, &src, NULL,
+					    &flip);
+	KUNIT_ASSERT_NOT_NULL(test, ib->pending_direct);
+	fb1_dva = ib->pending_direct->dva;
+	KUNIT_EXPECT_TRUE(test, ib->flip_pending_swap);
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+	KUNIT_ASSERT_EQ(test, st->nr_events, 1U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_ARM_SWAP_TIMER);
+
+	drm_crtc_handle_vblank(&ib->crtc);
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+
+	iboot_swap_work(&ib->swap_work);
+	KUNIT_ASSERT_NOT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_PTR_EQ(test, ib->active_direct->fb, fb1);
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+	KUNIT_EXPECT_GE(test, ktime_to_ns(st->last_flip_deadline),
+			ktime_to_ns(ktime_add_ns(ib->last_swap, period)));
+
+	drm_crtc_handle_vblank(&ib->crtc);
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+
+	iboot_flip_timer(&ib->flip_timer);
+	KUNIT_EXPECT_TRUE(test, completion_done(&flip.done));
+	KUNIT_ASSERT_EQ(test, st->nr_events, 4U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_ARM_SWAP_TIMER);
+	KUNIT_EXPECT_EQ(test, st->events[1].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[1].dva, fb1_dva);
+	KUNIT_EXPECT_EQ(test, st->events[2].kind, IBOOT_EV_ARM_FLIP_TIMER);
+	KUNIT_EXPECT_EQ(test, st->events[3].kind, IBOOT_EV_FLIP_EVENT);
+
+	/*
+	 * 3. First copied frame after a direct frame during swap wait also
+	 * holds the event until SET_SURFACE(scan_dva) + one refresh.
+	 */
+	st->nr_events = 0;
+	iboot_direct_test_commit_with_event(test, ib, st, fb1, fb_copy,
+					    &fallback_src, NULL, &flip);
+	KUNIT_EXPECT_GE(test, ib->pending, 0);
+	KUNIT_EXPECT_TRUE(test, ib->flip_pending_swap);
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+	KUNIT_ASSERT_EQ(test, st->nr_events, 1U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_ARM_SWAP_TIMER);
+
+	drm_crtc_handle_vblank(&ib->crtc);
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+
+	iboot_swap_work(&ib->swap_work);
+	KUNIT_EXPECT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+	KUNIT_EXPECT_GE(test, ktime_to_ns(st->last_flip_deadline),
+			ktime_to_ns(ktime_add_ns(ib->last_swap, period)));
+
+	iboot_flip_timer(&ib->flip_timer);
+	KUNIT_EXPECT_TRUE(test, completion_done(&flip.done));
+	KUNIT_ASSERT_EQ(test, st->nr_events, 4U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_ARM_SWAP_TIMER);
+	KUNIT_EXPECT_EQ(test, st->events[1].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[1].dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->events[2].kind, IBOOT_EV_ARM_FLIP_TIMER);
+	KUNIT_EXPECT_EQ(test, st->events[3].kind, IBOOT_EV_FLIP_EVENT);
+
+	/*
+	 * 4. Immediate first copied frame after a direct frame holds the event
+	 * for one refresh after SET_SURFACE(scan_dva).
+	 */
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit_with_event(test, ib, st, fb_copy, fb0, &src,
+					    NULL, &flip);
+	iboot_flip_timer(&ib->flip_timer);
+	KUNIT_ASSERT_TRUE(test, completion_done(&flip.done));
+
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	st->nr_events = 0;
+	iboot_direct_test_commit_with_event(test, ib, st, fb0, fb_copy,
+					    &fallback_src, NULL, &flip);
+	KUNIT_EXPECT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+	iboot_flip_timer(&ib->flip_timer);
+	KUNIT_EXPECT_TRUE(test, completion_done(&flip.done));
+	KUNIT_ASSERT_EQ(test, st->nr_events, 3U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[0].dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->events[1].kind, IBOOT_EV_ARM_FLIP_TIMER);
+	KUNIT_EXPECT_EQ(test, st->events[2].kind, IBOOT_EV_FLIP_EVENT);
+
+	/*
+	 * 5. Held event during swap wait completes cleanly AFTER park + latch
+	 * on CRTC disable and on KMS stop so commits never hang.
+	 */
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit_with_event(test, ib, st, fb_copy, fb0, &src,
+					    NULL, &flip);
+	iboot_flip_timer(&ib->flip_timer);
+	KUNIT_ASSERT_TRUE(test, completion_done(&flip.done));
+
+	iboot_direct_test_commit_with_event(test, ib, st, fb0, fb1, &src, NULL,
+					    &flip);
+	KUNIT_ASSERT_NOT_NULL(test, ib->pending_direct);
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+
+	drm_modeset_acquire_init(&acquire_ctx, 0);
+	state = drm_atomic_commit_alloc(&ib->drm);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	state->acquire_ctx = &acquire_ctx;
+	crtc_state = drm_atomic_get_crtc_state(state, &ib->crtc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, crtc_state);
+	crtc_state->active = false;
+
+	st->nr_events = 0;
+	iboot_crtc_atomic_disable(&ib->crtc, state);
+	drm_atomic_commit_put(state);
+	drm_modeset_drop_locks(&acquire_ctx);
+	drm_modeset_acquire_fini(&acquire_ctx);
+
+	KUNIT_EXPECT_TRUE(test, completion_done(&flip.done));
+	KUNIT_EXPECT_NULL(test, ib->flip_event);
+	KUNIT_ASSERT_GE(test, st->nr_events, 4U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[0].dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->events[1].kind, IBOOT_EV_PARK_SLEEP);
+	KUNIT_EXPECT_EQ(test, st->events[2].kind, IBOOT_EV_FLIP_EVENT);
+	KUNIT_EXPECT_EQ(test, st->events[3].kind, IBOOT_EV_SET_POWER_OFF);
+
+	/* Re-enable and verify dcp_iboot_kms_stop() also completes after park. */
+	ib->powered = true;
+	ib->mode_set = true;
+	ib->disp.hpd = 1;
+	ib->crtc.mode = mode;
+	drm_calc_timestamping_constants(&ib->crtc, &mode);
+	drm_crtc_vblank_on(&ib->crtc);
+
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit_with_event(test, ib, st, NULL, fb0, &src, NULL,
+					    &flip);
+	iboot_flip_timer(&ib->flip_timer);
+	KUNIT_ASSERT_TRUE(test, completion_done(&flip.done));
+
+	iboot_direct_test_commit_with_event(test, ib, st, fb0, fb1, &src, NULL,
+					    &flip);
+	KUNIT_ASSERT_NOT_NULL(test, ib->pending_direct);
+	KUNIT_EXPECT_FALSE(test, completion_done(&flip.done));
+
+	st->nr_events = 0;
+	dcp_iboot_kms_stop(ib);
+	KUNIT_EXPECT_TRUE(test, completion_done(&flip.done));
+	KUNIT_EXPECT_NULL(test, ib->flip_event);
+	KUNIT_ASSERT_GE(test, st->nr_events, 4U);
+	KUNIT_EXPECT_EQ(test, st->events[0].kind, IBOOT_EV_SET_SURFACE);
+	KUNIT_EXPECT_EQ(test, st->events[0].dva, ib->scan_dva[ib->front]);
+	KUNIT_EXPECT_EQ(test, st->events[1].kind, IBOOT_EV_PARK_SLEEP);
+	KUNIT_EXPECT_EQ(test, st->events[2].kind, IBOOT_EV_FLIP_EVENT);
+	KUNIT_EXPECT_EQ(test, st->events[3].kind, IBOOT_EV_UNMAP);
+
+	drm_crtc_vblank_off(&ib->crtc);
+	drm_framebuffer_put(fb0);
+	drm_framebuffer_put(fb1);
+	drm_framebuffer_put(fb_copy);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 3U);
+}
+
+static void iboot_test_direct_park_failure_and_clear(struct kunit *test)
+{
+	struct iboot_direct_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_direct_test_setup(test, "iboot-pin", &st);
+	struct dcp_iboot *ib = tctx->ib;
+	struct drm_rect src = DRM_RECT_INIT(0, 0, 64, 64);
+	struct drm_rect fallback_src = DRM_RECT_INIT(0, 0, 34, 32);
+	struct drm_framebuffer *put_fbs[DCP_IBOOT_DIRECT_SLOTS];
+	struct drm_framebuffer *fb_copy, *fb0, *fb1;
+	struct dcp_iboot_direct_slot *slot0, *slot1;
+	unsigned int nr_put;
+	u32 *px;
+
+	fb_copy = iboot_direct_test_create_fb(test, ib, st, 34, 32, 34 * 4,
+					      DRM_FORMAT_XRGB8888,
+					      DRM_FORMAT_MOD_LINEAR);
+	fb0 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	fb1 = iboot_direct_test_create_fb(test, ib, st, 64, 64, 64 * 4,
+					  DRM_FORMAT_XRGB8888,
+					  DRM_FORMAT_MOD_LINEAR);
+	KUNIT_ASSERT_NOT_NULL(test, fb_copy);
+	KUNIT_ASSERT_NOT_NULL(test, fb0);
+	KUNIT_ASSERT_NOT_NULL(test, fb1);
+
+	/*
+	 * 1a. Fallback copy marks scan_dirty[]; parking for a modeset clears
+	 * the chosen parking buffer to black before parking SET_SURFACE runs.
+	 */
+	px = to_drm_gem_dma_obj(fb_copy->obj[0])->vaddr;
+	px[0] = 0x55667788U;
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, NULL, fb_copy, &fallback_src, NULL);
+	KUNIT_EXPECT_TRUE(test, ib->scan_dirty[ib->front]);
+	KUNIT_EXPECT_EQ(test, ((u32 *)ib->scan_wc[ib->front])[0], 0x55667788U);
+
+	/* Dirty all three static scanout buffers to force synchronous clear. */
+	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++) {
+		memset(ib->scan_wc[i], 0x77, ib->scan[i].size);
+		ib->scan_dirty[i] = true;
+		ib->retired[i] = ktime_sub_ns(ktime_get(),
+					      (100 - (s64)i * 10) * NSEC_PER_MSEC);
+	}
+
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, fb_copy, fb0, &src, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, ib->active_direct);
+
+	st->saw_dirty_park_buf = false;
+	mutex_lock(&ib->lock);
+	KUNIT_EXPECT_EQ(test,
+			iboot_set_mode_locked(ib, &ib->tmodes[1], &ib->cmodes[0]),
+			0);
+	mutex_unlock(&ib->lock);
+
+	KUNIT_EXPECT_FALSE(test, st->saw_dirty_park_buf);
+	KUNIT_EXPECT_FALSE(test, ib->scan_dirty[ib->front]);
+	KUNIT_EXPECT_NULL(test,
+			  memchr_inv(ib->scan_wc[ib->front], 0,
+				     ib->scan[ib->front].size));
+
+	/*
+	 * 1b. Background reap clears retired dirty static buffers once direct
+	 * scanout has taken over for at least one refresh.
+	 */
+	ib->cur_mode = ib->tmodes[0];
+	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++) {
+		memset(ib->scan_wc[i], 0xaa, ib->scan[i].size);
+		ib->scan_dirty[i] = true;
+	}
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, NULL, fb0, &src, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, ib->active_direct);
+	/* Not cleared immediately while the pipe may still read scan[front]. */
+	KUNIT_EXPECT_TRUE(test, ib->scan_dirty[ib->front]);
+
+	cancel_delayed_work_sync(&ib->direct_reap_work);
+	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++)
+		ib->retired[i] = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_reap_work(&ib->direct_reap_work.work);
+	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++) {
+		KUNIT_EXPECT_FALSE(test, ib->scan_dirty[i]);
+		KUNIT_EXPECT_NULL(test,
+				  memchr_inv(ib->scan_wc[i], 0,
+					     ib->scan[i].size));
+	}
+
+	/*
+	 * 2. Failed parking SET_SURFACE (-EIO) while powered pins the active
+	 * direct slot so reap cannot unmap it until power-off.
+	 */
+	slot0 = ib->active_direct;
+	KUNIT_ASSERT_NOT_NULL(test, slot0);
+	drm_framebuffer_put(fb0);
+	KUNIT_EXPECT_EQ(test, kref_read(&fb0->base.refcount), 1U);
+
+	st->set_surface_ret = -EIO;
+	st->unmap_calls = 0;
+	mutex_lock(&ib->lock);
+	iboot_park_scanout_locked(ib, true);
+	st->set_surface_ret = 0;
+	KUNIT_EXPECT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_TRUE(test, slot0->pinned);
+	KUNIT_EXPECT_PTR_EQ(test, slot0->fb, fb0);
+
+	slot0->last_used = ktime_sub_ns(ktime_get(), 5000LL * NSEC_PER_MSEC);
+	nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
+	mutex_unlock(&ib->lock);
+	KUNIT_EXPECT_EQ(test, nr_put, 0U);
+	KUNIT_EXPECT_EQ(test, st->unmap_calls, 0U);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 0U);
+
+	/* Once powered off, the pinned slot is unmapped and released. */
+	mutex_lock(&ib->lock);
+	ib->powered = false;
+	nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
+	mutex_unlock(&ib->lock);
+	KUNIT_EXPECT_EQ(test, nr_put, 1U);
+	KUNIT_EXPECT_EQ(test, st->unmap_calls, 1U);
+	KUNIT_EXPECT_NULL(test, slot0->fb);
+	iboot_direct_put_fbs(put_fbs, nr_put);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 1U);
+
+	/*
+	 * 3. Crashed firmware while powered also pins the active direct slot
+	 * across non-forced reap until power-off or teardown (kms_stop).
+	 */
+	ib->powered = true;
+	ib->mode_set = true;
+	ib->disp.hpd = 1;
+	ib->last_swap = ktime_sub_ns(ktime_get(), 100 * NSEC_PER_MSEC);
+	iboot_direct_test_commit(test, ib, NULL, fb1, &src, NULL);
+	slot1 = ib->active_direct;
+	KUNIT_ASSERT_NOT_NULL(test, slot1);
+	drm_framebuffer_put(fb1);
+
+	st->rtk_crashed = true;
+	st->set_surface_calls = 0;
+	mutex_lock(&ib->lock);
+	iboot_park_scanout_locked(ib, true);
+	KUNIT_EXPECT_EQ(test, st->set_surface_calls, 0U);
+	KUNIT_EXPECT_NULL(test, ib->active_direct);
+	KUNIT_EXPECT_TRUE(test, slot1->pinned);
+	KUNIT_EXPECT_PTR_EQ(test, slot1->fb, fb1);
+
+	slot1->last_used = ktime_sub_ns(ktime_get(), 5000LL * NSEC_PER_MSEC);
+	nr_put = iboot_direct_reap_locked(ib, false, put_fbs);
+	mutex_unlock(&ib->lock);
+	KUNIT_EXPECT_EQ(test, nr_put, 0U);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 1U);
+
+	dcp_iboot_kms_stop(ib);
+	KUNIT_EXPECT_NULL(test, slot1->fb);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 2U);
+	KUNIT_EXPECT_FALSE(test, st->fb_destroy_saw_lock);
+
+	drm_framebuffer_put(fb_copy);
+	KUNIT_EXPECT_EQ(test, st->fb_destroys, 3U);
+}
+
 static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_refresh_u32_overflow),
 	KUNIT_CASE(iboot_test_mode_fits_overflow_and_zero),
@@ -3190,6 +5716,14 @@ static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_hdmi_unplug_closes_audio_once),
 	KUNIT_CASE(iboot_test_hdmi_partial_disconnect_s2r),
 	KUNIT_CASE(iboot_test_hdmi_recovery_without_hpd_gpio),
+	KUNIT_CASE(iboot_test_direct_eligibility_matrix),
+	KUNIT_CASE(iboot_test_direct_scanout_and_dirtyfb),
+	KUNIT_CASE(iboot_test_direct_fallback_stride_and_crop),
+	KUNIT_CASE(iboot_test_direct_retire_lifetime_and_reap),
+	KUNIT_CASE(iboot_test_direct_park_modeset_and_reset),
+	KUNIT_CASE(iboot_test_direct_park_disable_s2r_detach),
+	KUNIT_CASE(iboot_test_direct_flip_event_pacing),
+	KUNIT_CASE(iboot_test_direct_park_failure_and_clear),
 	{}
 };
 
