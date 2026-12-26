@@ -787,63 +787,11 @@
 };
 
 /*
- * HDMI audio: macOS plays the HDMI port's sound through dp-audio2, dcpext1's (the J716s ADT:
- * dp-audio2 -> dart-dispext1-isoc / admac-dispext1, power gate DISPEXT1_ADMA), fed by the
- * engine's own ADMAC as in t6050-j714s-dpaudio.dtsi. The DCP side starts unless
- * appledrm.hdmi_audio=0. The boot loader finds the ADMAC's control block by its alias and copies
- * the block's ADT tunables into it.
+ * DisplayPort audio of the external displays: the HDMI port's on dcpext1, the USB-C ports' and
+ * docks' on dcpext0 and dcpext2. Each engine takes its samples from its own ADMAC, as on the
+ * J714s and J716c.
  */
-/ {
-	aliases {
-		admac-dispext1-control = &admac_dispext1_ced_ssw;
-	};
-
-	dpaudio2: audio-controller-2 {
-		compatible = "apple,t6050-dpaudio", "apple,dpaudio";
-		dmas = <&admac_dispext1 0>;
-		dma-names = "tx";
-		power-domains = <&ps_dispext1_adma>;
-		status = "okay";
-
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			port@0 {
-				reg = <0>;
-				dpaudio2_dcpext1: endpoint {
-					remote-endpoint = <&dcpext1_audio>;
-				};
-			};
-		};
-	};
-};
-
-&dcpext1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dcpext1_audio: endpoint {
-				remote-endpoint = <&dpaudio2_dcpext1>;
-			};
-		};
-	};
-};
-
-&ps_dispext1_adma {
-	status = "okay";
-};
-
-&dispext1_isoc_dart {
-	status = "okay";
-};
-
-&admac_dispext1 {
-	status = "okay";
-};
+#include "t6050-j714s-dpaudio.dtsi"
 
 /* macOS offers High Power mode on this machine */
 &clpc {
