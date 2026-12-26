@@ -137,6 +137,8 @@ int main(void) {
               'static inline void apple_sleep_coproc_set_ready(struct device *d, bool r) { assert(!"no system sleep here"); }\n'
               'static inline bool apple_sleep_coproc_stopped(struct device *d) { assert(!"no system sleep here"); return false; }\n'
               'static inline bool apple_sleep_commit_stops_coprocs(void) { assert(!"no system sleep here"); return false; }\n'
+              'static inline int apple_sleep_coproc_set_last_check(struct device *d, int (*c)(void *))\n'
+              '{ (void)d; (void)c; return 0; }\n'
               'static inline int devm_apple_sleep_deep_veto(struct device *d, bool (*v)(struct device *))\n'
               '{ (void)d; (void)v; return 0; }\n'
               'static inline bool apple_sleep_dry_run(void) { assert(!"no system sleep here"); return false; }\n'
