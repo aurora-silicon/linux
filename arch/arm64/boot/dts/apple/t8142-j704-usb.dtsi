@@ -117,6 +117,8 @@
 		      <4 0x02200000 0 0x4000>;
 		reg-names = "dwc3-core", "dwc3-apple", "drd-cfg";
 		interrupts = <AIC_IRQ 1511 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "otg";
 		usb-role-switch;
 		snps,usb3_lpm_capable;
@@ -261,6 +263,8 @@
 		      <4 0x0a200000 0 0x4000>;
 		reg-names = "dwc3-core", "dwc3-apple", "drd-cfg";
 		interrupts = <AIC_IRQ 1574 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "otg";
 		usb-role-switch;
 		snps,usb3_lpm_capable;
@@ -424,6 +428,8 @@
 		      <4 0x1a200000 0 0x4000>;
 		reg-names = "dwc3-core", "dwc3-apple", "drd-cfg";
 		interrupts = <AIC_IRQ 1700 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "otg";
 		usb-role-switch;
 		snps,usb3_lpm_capable;
