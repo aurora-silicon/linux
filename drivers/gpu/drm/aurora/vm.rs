@@ -7377,6 +7377,42 @@ mod tests {
     }
 
     #[test]
+    fn test_sparse_bind_prealloc_per_leaf_table() -> Result {
+        use crate::uat::{PtAllocNeed, PtPrealloc};
+
+        const SLOT: u64 = 1 << L2_SHIFT;
+        const SHADOW: u64 = 1 << L1_SHIFT;
+        let p = core::ptr::null_mut();
+        let mut pt = PgTable::new_user(p)?;
+        let mut need = PtAllocNeed::default();
+        let mut seen_l1 = 0;
+
+        // Interleave 64 KiB tiles and their shadows, including slot zero. Every op
+        // sees a missing L3 during inspection, but preparation only creates two.
+        for i in 0..SLOT / (4 * PG) {
+            let va = i * 4 * PG;
+            pt.inspect_prepare(va, 4 * PG, true, &mut seen_l1, &mut need)?;
+            pt.inspect_prepare(SHADOW + va, 4 * PG, true, &mut seen_l1, &mut need)?;
+        }
+        assert_eq!((need.l2_indices, need.pages), (2, 4));
+
+        // A partial clear can need the same private table. A map crossing the
+        // boundary still needs a new one for its second half.
+        pt.inspect_prepare_clear(PG, PG, true, &mut seen_l1, &mut need)?;
+        pt.inspect_prepare(SLOT - PG, 2 * PG, true, &mut seen_l1, &mut need)?;
+        assert_eq!(need.pages, 5);
+
+        let mut pre = PtPrealloc::new(p, true, true);
+        pre.reserve(need)?;
+        pt.prepare_from(0, SLOT, &mut pre)?;
+        pt.prepare_from(SHADOW, SLOT, &mut pre)?;
+        pt.prepare_clear_from(PG, PG, true, &mut pre)?;
+        pt.prepare_from(SLOT - PG, 2 * PG, &mut pre)?;
+        assert_eq!(pre.pages_len(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn test_pt_prealloc_and_noalloc_reclaim() -> Result {
         use super::reclaim_bind_batch_pt_noalloc;
         use crate::uat::{PtAllocNeed, PtPrealloc, PTE_GPU_SHARED_RW};

@@ -2909,6 +2909,7 @@ F:	include/linux/dma/apple-admac.h
 F:	drivers/dma/apple-piodma-test.c
 F:	drivers/dma/apple-piodma.c
 F:	drivers/gpio/gpio-macsmc.c
+F:	drivers/gpu/drm/aurora/bind_tables.rs
 F:	drivers/gpu/drm/aurora/fw_compat.rs
 F:	drivers/gpu/drm/aurora/sleep.*
 F:	drivers/hwmon/apple-aon-ptd-hwmon*.c

@@ -45,6 +45,8 @@ const UAT_NPTE: usize = UAT_PGSZ / size_of::<Pte>();
 
 /// Number of address bits to address a level
 const UAT_LVBIT: usize = UAT_PGBIT - PTE_BIT;
+/// Address bits covered by one leaf table.
+pub(crate) const UAT_LEAF_SHIFT: usize = UAT_PGBIT + UAT_LVBIT;
 /// Number of entries per level
 const UAT_LVSZ: usize = UAT_NPTE;
 /// Mask of level bits
@@ -911,7 +913,7 @@ impl UatPageTable {
                 )
             }?;
 
-            let block = 1 << (UAT_PGBIT + UAT_LVBIT);
+            let block = 1 << UAT_LEAF_SHIFT;
             iova = align(iova + 1, block);
         }
 

@@ -180,13 +180,21 @@ impl Vm {
             // operation commits: failure here preserves user mappings, though empty tables
             // and tiles may remain. Later callbacks can still fail after earlier mappings
             // changed, including ENOMEM when a replacement splits a charged GPUVA.
+            let mut prepared = crate::bind_tables::RecentLeafTables::default();
             for op in batch.ops.iter() {
                 if let PreparedUserBindOp::Map(map) = op {
                     let vm = inner.unique_gpuvm.data();
                     if map.sparse_tile {
                         vm.sparse_tile(map.prot)?;
                     }
-                    vm.page_table.alloc_pages(map.addr..map.addr + map.size)?;
+                    // The VM reservation keeps each prepared table linked until commit.
+                    // Skip only redundant allocation walks within a single leaf table.
+                    // The map callback still checks and installs every leaf in order.
+                    let end = map.addr + map.size;
+                    let slot = map.addr >> pgtable::UAT_LEAF_SHIFT;
+                    if (end - 1) >> pgtable::UAT_LEAF_SHIFT != slot || prepared.insert(slot) {
+                        vm.page_table.alloc_pages(map.addr..end)?;
+                    }
                 }
             }
             for op in batch.ops.iter_mut() {
