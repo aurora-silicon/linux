@@ -163,6 +163,8 @@ struct iomfb_m4_ext_mode {
 	s64 score;
 	/* Its colour element is one the timing lists as needing DSC */
 	bool dsc;
+	/* Effective wire bits per pixel for link-budget checks (8 for DSC) */
+	u8 wire_bpp;
 };
 
 /* A scratch-only realtime bandwidth mailbox (D003) is this long */
@@ -3604,11 +3606,11 @@ int iomfb_m4_ext_detect(struct apple_dcp *owner)
 }
 
 /*
- * The sink's modes for its DRM connector: the cached 8-bpc RGB SDR timings that
- * the host can scan out and that fit the DPTX link at 24 bits per pixel, when
- * the link rate and lane count are known (8b/10b coding); the firmware's own
- * judgement is in the colour elements it marks unsafe or DSC-only, which are
- * never used. The preferred one is the highest refresh rate at the sink's
+ * The sink's modes for its DRM connector: the cached 8-bpc SDR timings that
+ * the host can scan out and that fit the DPTX link at their colour's bits per
+ * pixel, when the link rate and lane count are known (8b/10b coding). A colour
+ * element the firmware marks unsafe is used only for a timing with no safe RGB
+ * one (see struct dcp_m4_ext_pick). The preferred one is the highest refresh rate at the sink's
  * native size that fits, else the largest sink-preferred timing that fits,
  * both at 50 Hz or more (see dcp_m4_ext_pick_preferred()), else 1920x1080 at
  * 60 Hz (else the first).
@@ -3629,15 +3631,17 @@ static u64 dcp_m4_ext_capacity(struct apple_dcp *owner)
 
 /*
  * Whether a cached mode can be shown: no larger than the host can scan out
- * (DCP_M4_EXT_MAX_WIDTH x DCP_M4_EXT_MAX_HEIGHT), and within the link: at
- * 24 bpp uncompressed, at 8 bpp (the lowest DSC target) with a colour that
+ * (DCP_M4_EXT_MAX_WIDTH x DCP_M4_EXT_MAX_HEIGHT), and within the link: at its
+ * colour's bpp uncompressed (24 for RGB), at 8 bpp (the lowest DSC target) with a colour that
  * needs DSC, whose rate the firmware picks itself.
  */
 static bool dcp_m4_ext_fits(const struct iomfb_m4_ext_mode *e, u64 capacity)
 {
+	u8 bpp = e->wire_bpp ? e->wire_bpp : (e->dsc ? 8 : 24);
+
 	if (!dcp_m4_ext_size_ok(e->mode.hdisplay, e->mode.vdisplay))
 		return false;
-	return !capacity || (u64)e->mode.clock * (e->dsc ? 8 : 24) <= capacity;
+	return !capacity || (u64)e->mode.clock * bpp <= capacity;
 }
 
 /*
@@ -3706,15 +3710,16 @@ static bool dcp_m4_ext_sink_preferred(const struct iomfb_m4 *dcp,
 
 /*
  * The cached mode to mark preferred, -1 for none (the
- * 1920x1080 fallback), never one that needs DSC (the user picks those), with
- * the rule that chose it in @why:
+ * 1920x1080 fallback), one that needs DSC only by rule 3, with the rule that
+ * chose it in @why:
  * 1. the native size is the largest (pixel area) of the sink's preferred
  *    timings: its PreferredTimingElements (their own sizes too) and its
  *    IsPreferred timings;
  * 2. the mode at the native size that fits the link at 50 Hz or more with
  *    the highest refresh rate, then a sink-preferred one, then the higher
  *    firmware score;
- * 3. else the largest sink-preferred timing that fits at 50 Hz or more,
+ * 3. else the same choice among the modes at the native size that need DSC;
+ * 4. else the largest sink-preferred timing that fits at 50 Hz or more,
  *    the higher refresh rate on a tie.
  * ext_modes_lock held.
  */
@@ -3759,6 +3764,28 @@ static int dcp_m4_ext_pick_preferred(struct iomfb_m4 *dcp, u64 capacity, const c
 	}
 	if (best >= 0) {
 		*why = "native size, the highest refresh rate within the link";
+		return best;
+	}
+	for (unsigned int i = 0; native && i < n; i++) {
+		u64 mhz = dcp_m4_ext_mhz(&e[i].mode), best_mhz;
+		bool pref, best_pref;
+
+		if (!dcp_m4_ext_same_size(&e[i].mode, width, height) || !e[i].dsc ||
+		    !dcp_m4_ext_fits(&e[i], capacity) || mhz < DCP_M4_EXT_MIN_MHZ)
+			continue;
+		if (best < 0) {
+			best = i;
+			continue;
+		}
+		best_mhz = dcp_m4_ext_mhz(&e[best].mode);
+		pref = dcp_m4_ext_sink_preferred(dcp, &e[i]);
+		best_pref = dcp_m4_ext_sink_preferred(dcp, &e[best]);
+		if (mhz > best_mhz ||
+		    (mhz == best_mhz && (pref != best_pref ? pref : e[i].score > e[best].score)))
+			best = i;
+	}
+	if (best >= 0) {
+		*why = "native size with DSC, the highest refresh rate within the link";
 		return best;
 	}
 	for (unsigned int i = 0; i < n; i++) {
@@ -4836,10 +4863,17 @@ static_assert(sizeof(struct dcp_m4_mode_info_req) == 0x7c);
  * needs no DSC over one that does, then Default RGB colorimetry (the sink's
  * native gamut) over sRGB/BT.709 over others, then full range, then the higher
  * score. Never PQ or HLG.
+ * Behind a DP-to-HDMI 2.0 bridge the firmware marks every RGB element above
+ * HDMI 1.4's 340 MHz unsafe. For a timing with no element as above, take the
+ * best unsafe 8-bpc RGB one, else the best safe 8-bpc YCbCr one.
  */
 struct dcp_m4_ext_pick {
 	struct dcp_color_element best;
 	bool found;
+	struct dcp_color_element fallback_rgb;
+	bool has_fallback_rgb;
+	struct dcp_color_element fallback_ycc;
+	bool has_fallback_ycc;
 };
 
 static unsigned int dcp_m4_ext_color_rank(const struct dcp_color_element *e)
@@ -4854,26 +4888,71 @@ static unsigned int dcp_m4_ext_color_rank(const struct dcp_color_element *e)
 	return space + (e->range == DCP_COLOR_YCBCR_RANGE_FULL ? 1 : 0);
 }
 
+static bool dcp_m4_ext_is_ycc(s64 encoding)
+{
+	return encoding == DCP_COLOR_FORMAT_YCBCR444 ||
+	       encoding == DCP_COLOR_FORMAT_YCBCR422 ||
+	       encoding == DCP_COLOR_FORMAT_YCBCR422_DP ||
+	       encoding == DCP_COLOR_FORMAT_YCBCR422_HDMI ||
+	       encoding == DCP_COLOR_FORMAT_YCBCR420;
+}
+
+static unsigned int dcp_m4_ext_ycc_rank(const struct dcp_color_element *e)
+{
+	unsigned int space = 0, fmt = 0;
+
+	if (e->colorimetry == DCP_COLORIMETRY_BT709)
+		space = 4;
+	else if (e->colorimetry == DCP_COLORIMETRY_BT601)
+		space = 2;
+	if (e->encoding == DCP_COLOR_FORMAT_YCBCR444)
+		fmt = 3;
+	else if (e->encoding == DCP_COLOR_FORMAT_YCBCR422 ||
+		 e->encoding == DCP_COLOR_FORMAT_YCBCR422_DP ||
+		 e->encoding == DCP_COLOR_FORMAT_YCBCR422_HDMI)
+		fmt = 2;
+	else if (e->encoding == DCP_COLOR_FORMAT_YCBCR420)
+		fmt = 1;
+	return (space << 4) | fmt;
+}
+
+static void dcp_m4_ext_pick_best(struct dcp_color_element *best, bool *found,
+				 const struct dcp_color_element *e,
+				 unsigned int (*rank_fn)(const struct dcp_color_element *))
+{
+	unsigned int rank = rank_fn(e);
+	unsigned int best_rank = *found ? rank_fn(best) : 0;
+
+	if (*found && (e->depth > best->depth ||
+		       (e->depth == best->depth &&
+			(e->dsc_required > best->dsc_required ||
+			 (e->dsc_required == best->dsc_required &&
+			  (rank < best_rank ||
+			   (rank == best_rank && e->score <= best->score)))))))
+		return;
+	*best = *e;
+	*found = true;
+}
+
 static void dcp_m4_ext_pick_color(void *data, const struct dcp_color_element *e)
 {
 	struct dcp_m4_ext_pick *p = data;
-	unsigned int rank, best_rank;
 
-	if (e->is_virtual || e->unsafe || e->id < 0 || e->id > U32_MAX || e->score < 0 ||
-	    e->depth <= 0 || e->encoding != DCP_COLOR_FORMAT_RGB ||
-	    e->eotf != DCP_EOTF_SDR_GAMMA || (e->dsc_required && e->depth != 8))
+	if (e->is_virtual || e->id < 0 || e->id > U32_MAX || e->score < 0 ||
+	    e->depth <= 0 || e->eotf != DCP_EOTF_SDR_GAMMA ||
+	    (e->dsc_required && e->depth != 8))
 		return;
-	rank = dcp_m4_ext_color_rank(e);
-	best_rank = p->found ? dcp_m4_ext_color_rank(&p->best) : 0;
-	if (p->found && (e->depth > p->best.depth ||
-			 (e->depth == p->best.depth &&
-			  (e->dsc_required > p->best.dsc_required ||
-			   (e->dsc_required == p->best.dsc_required &&
-			    (rank < best_rank ||
-			     (rank == best_rank && e->score <= p->best.score)))))))
-		return;
-	p->best = *e;
-	p->found = true;
+	if (e->encoding == DCP_COLOR_FORMAT_RGB) {
+		if (!e->unsafe)
+			dcp_m4_ext_pick_best(&p->best, &p->found, e,
+					     dcp_m4_ext_color_rank);
+		else if (e->depth == 8)
+			dcp_m4_ext_pick_best(&p->fallback_rgb, &p->has_fallback_rgb, e,
+					     dcp_m4_ext_color_rank);
+	} else if (!e->unsafe && e->depth == 8 && dcp_m4_ext_is_ycc(e->encoding)) {
+		dcp_m4_ext_pick_best(&p->fallback_ycc, &p->has_fallback_ycc, e,
+				     dcp_m4_ext_ycc_rank);
+	}
 }
 
 static bool dcp_m4_ext_timing_color(const void *blob, u32 size, u32 timing,
@@ -4884,16 +4963,26 @@ static bool dcp_m4_ext_timing_color(const void *blob, u32 size, u32 timing,
 	int ret = dcp_parse_timing_colors(blob, size, timing, dcp_m4_ext_pick_color, &p,
 					  &interlaced);
 
-	if (!ret && interlaced)
+	if (ret || interlaced)
 		return false;
-	if (!ret && p.found)
+	if (p.found) {
 		*out = p.best;
-	return !ret && p.found;
+		return true;
+	}
+	if (p.has_fallback_rgb) {
+		*out = p.fallback_rgb;
+		return true;
+	}
+	if (p.has_fallback_ycc) {
+		*out = p.fallback_ycc;
+		return true;
+	}
+	return false;
 }
 
 /*
  * The timings of the sink's TimingElements @blob with an
- * 8-bpc RGB SDR colour element (see dcp_m4_ext_pick_color()), not
+ * 8-bpc SDR colour element (see struct dcp_m4_ext_pick), not
  * interlaced, for its DRM connector; those whose only such element needs DSC
  * are marked so. Replaces the previous list and starts
  * the sink's catalog (no PreferredTimingElements yet); not if received in
@@ -4942,6 +5031,11 @@ static bool dcp_m4_ext_cache_modes(struct iomfb_m4 *dcp, const void *blob, u32 s
 		list[kept].fw_preferred = m->firmware_preferred;
 		list[kept].score = m->score;
 		list[kept].dsc = color.dsc_required;
+		list[kept].wire_bpp = color.dsc_required ? 8 :
+			color.encoding == DCP_COLOR_FORMAT_YCBCR420 ? 12 :
+			(color.encoding == DCP_COLOR_FORMAT_YCBCR422 ||
+			 color.encoding == DCP_COLOR_FORMAT_YCBCR422_DP ||
+			 color.encoding == DCP_COLOR_FORMAT_YCBCR422_HDMI) ? 16 : 24;
 		if (color.dsc_required)
 			dev_dbg(dcp->dev, "timing %u %ux%u@%d: DSC colour %u\n",
 				m->timing_mode_id, m->mode.hdisplay, m->mode.vdisplay,
@@ -4949,6 +5043,57 @@ static bool dcp_m4_ext_cache_modes(struct iomfb_m4 *dcp, const void *blob, u32 s
 		kept++;
 	}
 	kfree(modes);
+	/*
+	 * DCP firmware can synthesize ultra-narrow horizontal blanking twins
+	 * (e.g. Hblank=58 px, htotal=3898 for 4K60) alongside the sink's
+	 * standard-blanking CEA timing (Hblank=560 px, htotal=4400 with DSC).
+	 * HDMI TVs clip left/right edges on narrow Hblank timings, so drop any
+	 * Hblank < 80 px twin when a standard-blanking twin at the same size
+	 * and refresh rate fits the link. 80 px is the CVT-RBv2 blanking, the
+	 * narrowest of the VESA CVT timings.
+	 */
+	if (!ret && kept > 1) {
+		u64 capacity = dcp_m4_ext_capacity(dcp->owner);
+		unsigned int out_n = 0;
+
+		for (unsigned int i = 0; i < kept; i++) {
+			const struct drm_display_mode *mi = &list[i].mode;
+			u64 mhz_i;
+
+			if (mi->htotal <= mi->hdisplay || mi->htotal - mi->hdisplay >= 80)
+				continue;
+			mhz_i = dcp_m4_ext_mhz(mi);
+			for (unsigned int j = 0; j < kept; j++) {
+				const struct drm_display_mode *mj = &list[j].mode;
+				u64 mhz_j, diff;
+
+				if (i == j || mj->hdisplay != mi->hdisplay ||
+				    mj->vdisplay != mi->vdisplay ||
+				    mj->htotal <= mj->hdisplay ||
+				    mj->htotal - mj->hdisplay < 80 ||
+				    !dcp_m4_ext_fits(&list[j], capacity))
+					continue;
+				mhz_j = dcp_m4_ext_mhz(mj);
+				diff = mhz_i > mhz_j ? mhz_i - mhz_j : mhz_j - mhz_i;
+				if (diff <= 100) {
+					dev_dbg(dcp->dev, "dropped narrow-Hblank timing %u (%ux%u@%d, htot=%u) in favour of timing %u (htot=%u)\n",
+						list[i].timing, mi->hdisplay, mi->vdisplay,
+						drm_mode_vrefresh(mi), mi->htotal,
+						list[j].timing, mj->htotal);
+					list[i].wire_bpp = 0;
+					break;
+				}
+			}
+		}
+		for (unsigned int i = 0; i < kept; i++) {
+			if (!list[i].wire_bpp)
+				continue;
+			if (out_n != i)
+				list[out_n] = list[i];
+			out_n++;
+		}
+		kept = out_n;
+	}
 	if (ret) {
 		kfree(list);
 		list = NULL;
@@ -4972,7 +5117,7 @@ static bool dcp_m4_ext_cache_modes(struct iomfb_m4 *dcp, const void *blob, u32 s
 	kfree(old);
 	/* A replay waiting for the sink's modes (iomfb_m4_ext_relink_wait()). */
 	wake_up_all(&dcp->ext_settle_wq);
-	dev_dbg(dcp->dev, "%u of %u timing(s) with an 8-bpc RGB SDR colour: %d\n",
+	dev_dbg(dcp->dev, "%u of %u timing(s) with a usable 8-bpc SDR colour: %d\n",
 		kept, count, ret);
 	return true;
 }
