@@ -9,6 +9,7 @@
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/component.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/device/driver.h>
@@ -43,6 +44,7 @@
 #include <linux/property.h>
 #include <linux/random.h>
 #include <linux/rwsem.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/pmc.h>
@@ -869,12 +871,21 @@ MODULE_PARM_DESC(t6041_dcpext,
 		 "T6041: drive the external display processors (default 1; 0 leaves them alone)");
 
 /*
- * An HDMI sink must be able to signal HPD with the converter rail down.
- * Keep runtime gating opt-in until that has been verified on hardware.
+ * Runtime idle gating for T6041 firmware-27 external display processors
+ * (DISPEXT0..3). Keep both parameters opt-in until physical HDMI/USB-C hotplug
+ * and S2R soak testing complete on hardware; split the DP2HDMI converter rail
+ * onto t6041_ext_idle_hdmi_rail so DISPEXT idle-off can be tested without
+ * dropping dp2hdmi_pwren.
  */
 static bool t6041_ext_idle;
 module_param(t6041_ext_idle, bool, 0444);
-MODULE_PARM_DESC(t6041_ext_idle, "Power off idle T6041 firmware-27 external displays");
+MODULE_PARM_DESC(t6041_ext_idle,
+		 "Power off idle T6041 firmware-27 external displays (default 0)");
+
+static bool t6041_ext_idle_hdmi_rail;
+module_param(t6041_ext_idle_hdmi_rail, bool, 0444);
+MODULE_PARM_DESC(t6041_ext_idle_hdmi_rail,
+		 "Power off the DP2HDMI converter rail while T6041 external display is idle (default 0)");
 
 #define DCP_EXT_IDLE_OFF_DELAY_MS	5000U
 static struct platform_driver apple_platform_driver;
@@ -13098,6 +13109,12 @@ static bool dcp_s2r_rtkit_crashed(struct apple_dcp *dcp)
 	return apple_rtkit_is_crashed(dcp->rtk);
 }
 
+static bool dcp_s2r_rtkit_running(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_rtkit_running, dcp);
+	return apple_rtkit_is_running(dcp->rtk);
+}
+
 /*
  * macOS's order up to RTKit idle. On success the firmware is idle and its run bit
  * is still set.
@@ -15282,9 +15299,6 @@ int dcp_ext_idle_suspend_v27(struct apple_dcp *dcp, bool keep_v27_dark)
 			return 0;
 		return dcp_ext_idle_wake_locked(dcp);
 	}
-	/* Host stop needs every T6041 external pipe accessible. */
-	if (dcp->t6041_ext_idle && dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
-		return dcp->ext_idle_err ?: -EIO;
 	if (dcp_ext_idle_failed_dark_locked(dcp))
 		return 0;
 	if (dcp->ext_idle_domains_off || dcp->ext_idle_power != DCP_EXT_POWER_ON)
@@ -19649,14 +19663,18 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
 	v27_ext = relink && dcp->fw_compat == DCP_FIRMWARE_V_27_0;
 	bound_d572 = relink_ext && !v27_ext;
 	/*
-	 * An external DCP stopped for an earlier sleep stays down, with its domains forced off by
-	 * the power word step: reading its registers again hung the second sleep of a boot (11 Nov).
+	 * An external DCP stopped for an earlier sleep, or already confirmed
+	 * dark after a failed runtime idle, stays down with its domains off:
+	 * reading its registers again hung the second sleep of a boot (11 Nov).
 	 */
-	if (external && dcp->t6041_ext_seen)
+	if (external && (dcp->t6041_ext_seen || dcp_ext_idle_failed_dark(dcp)))
 		return 0;
-	if (!apple_rtkit_is_running(dcp->rtk)) {
+	if (!dcp_s2r_rtkit_running(dcp) ||
+	    (external && READ_ONCE(dcp->crashed))) {
 		ret = 0;
 		if (external) {
+			if (READ_ONCE(dcp->crashed))
+				dcp_s2r_mailbox_off(dcp);
 			if (dcp->coproc_reg &&
 			    (readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
 			     APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
@@ -19680,6 +19698,11 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
 								 false, true);
 			if (!ret && dcp->s2r_dcp_dart)
 				ret = dcp_s2r_stop_streams(dcp);
+			/*
+			 * Leave s2r_fw_down clear: locked DART registers were
+			 * not saved here, so dcp_ext_start_one() leaves a
+			 * crashed or never-started pipe off across wake.
+			 */
 			if (!ret)
 				dcp->t6041_ext_seen = true;
 		}
@@ -19872,7 +19895,11 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
 	}
 	idle_attempted = true;
 	ret = apple_rtkit_idle(dcp->rtk);
-	if (ret) {
+	/*
+	 * APPLE_RTKIT_IDLE_RETAINED means AP idle already succeeded and IOP
+	 * refused idle; retrying sends a second AP idle and crashes firmware.
+	 */
+	if (ret && ret != APPLE_RTKIT_IDLE_RETAINED) {
 		poller = kthread_run(dcp_stop_poller, dcp->rtk, "dcpstop");
 		ret = apple_rtkit_idle(dcp->rtk);
 		if (!IS_ERR(poller))
@@ -20855,14 +20882,22 @@ static int dcp_ext_start_one(struct device *dev, void *data)
 	int ret;
 
 	if (!dcp || dcp == host || IS_ERR_OR_NULL(dcp->rtk) || !dcp->t6041_ext_seen ||
-	    !READ_ONCE(dcp->s2r_fw_down))
+	    !READ_ONCE(dcp->s2r_fw_down) || dcp_ext_idle_failed_dark(dcp))
 		return 0;
 	chain = dcp_ext_chain(host, dcp);
 	if (!chain)
 		return 0;
 
-	if (dcp_ext_domains_on(host, dcp, chain))
+	if (dcp_ext_domains_on(host, dcp, chain)) {
+		if (dcp->t6041_ext_idle && dcp->ext_idle_initialized) {
+			guard(mutex)(&dcp->ext_idle_lock);
+			WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_FAILED);
+			dcp->ext_idle_domains_off = true;
+			dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+			dcp->ext_idle_err = -ETIMEDOUT;
+		}
 		return 0;
+	}
 
 	piodma = of_get_child_by_name(dev->of_node, "piodma");
 	dcp_t6041_dart_dark(piodma, false);
@@ -20904,6 +20939,9 @@ static int dcp_ext_start_one(struct device *dev, void *data)
 	}
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	dcp->t6041_ext_seen = false;
+	if (dcp->t6041_ext_idle &&
+	    READ_ONCE(dcp->ext_idle_state) == DCP_EXT_IDLE_FAILED)
+		dcp_ext_idle_open(dcp);
 	/* The restarted firmware has no mode and its pipe is off. */
 	WRITE_ONCE(dcp->mode_state.valid, false);
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) {
@@ -20973,8 +21011,9 @@ static void dcp_fixed_phy_up(struct apple_dcp *dcp)
 
 static bool dcp_t6041_dp2hdmi_can_idle_off(struct apple_dcp *dcp, int hpd)
 {
-	return dcp_fixed_hdmi(dcp) && dcp->fixed_phy_off &&
-	       dcp->dp2hdmi_pwren && dcp->hdmi_hpd_irq && hpd == 0;
+	return t6041_ext_idle_hdmi_rail && dcp_fixed_hdmi(dcp) &&
+	       dcp->fixed_phy_off && dcp->dp2hdmi_pwren &&
+	       dcp->hdmi_hpd_irq && hpd == 0;
 }
 
 static bool dcp_t6041_ext_idle_can_undo(int err, u32 ctrl, bool crashed)
@@ -21514,6 +21553,105 @@ int dcp_t6041_s2idle(bool start)
 		dcp_t6041_s2idle_down = true;
 	}
 	return ret;
+}
+
+static const char *dcp_t6041_ext_idle_state_name(int state)
+{
+	switch (state) {
+	case DCP_EXT_IDLE_ON:
+		return "on";
+	case DCP_EXT_IDLE_STOPPING:
+		return "stopping";
+	case DCP_EXT_IDLE_OFF:
+		return "off";
+	case DCP_EXT_IDLE_FAILED:
+		return "failed";
+	case DCP_EXT_IDLE_CLOSED:
+		return "closed";
+	default:
+		return "unknown";
+	}
+}
+
+static const char *dcp_t6041_ext_idle_power_name(int power)
+{
+	switch (power) {
+	case DCP_EXT_POWER_ON:
+		return "on";
+	case DCP_EXT_POWER_OFF:
+		return "off";
+	case DCP_EXT_POWER_UNCERTAIN:
+		return "uncertain";
+	default:
+		return "unknown";
+	}
+}
+
+static int dcp_t6041_power_status_format(char *buf, size_t size,
+					 const char *name,
+					 const struct apple_dcp *dcp,
+					 int dp2hdmi_val)
+{
+	const char *dp2hdmi_str;
+
+	if (!dcp->dp2hdmi_pwren || dp2hdmi_val == -ENODEV)
+		dp2hdmi_str = "none";
+	else if (dp2hdmi_val < 0)
+		dp2hdmi_str = "err";
+	else
+		dp2hdmi_str = dp2hdmi_val ? "1" : "0";
+
+	return scnprintf(buf, size,
+			 "%s role=%s idx=%u ext_idle=%u state=%s power=%s err=%d unsupported=%u domains_off=%u phy_off=%u dp2hdmi_pwren=%s\n",
+			 name, dcp->main_display ? "main" : "ext", dcp->index,
+			 dcp->t6041_ext_idle,
+			 dcp_t6041_ext_idle_state_name(READ_ONCE(dcp->ext_idle_state)),
+			 dcp_t6041_ext_idle_power_name(READ_ONCE(dcp->ext_idle_power)),
+			 READ_ONCE(dcp->ext_idle_err),
+			 READ_ONCE(dcp->ext_idle_unsupported),
+			 READ_ONCE(dcp->ext_idle_domains_off),
+			 READ_ONCE(dcp->fixed_phy_off),
+			 dp2hdmi_str);
+}
+
+static int dcp_t6041_power_status_one(struct device *dev, void *data)
+{
+	struct seq_file *m = data;
+	struct apple_dcp *dcp;
+	char line[192];
+	int dp2hdmi_val;
+
+	device_lock(dev);
+	dcp = dev_get_drvdata(dev);
+	if (!dcp) {
+		device_unlock(dev);
+		return 0;
+	}
+	/* Read host RAM state and always-on SMC GPIO only; never touch DCP MMIO. */
+	dp2hdmi_val = dcp->dp2hdmi_pwren ?
+		      gpiod_get_value_cansleep(dcp->dp2hdmi_pwren) : -ENODEV;
+	dcp_t6041_power_status_format(line, sizeof(line), dev_name(dev), dcp,
+				      dp2hdmi_val);
+	device_unlock(dev);
+	seq_puts(m, line);
+	return 0;
+}
+
+static int dcp_t6041_power_status_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "t6041_ext_idle=%u t6041_ext_idle_hdmi_rail=%u\n",
+		   t6041_ext_idle, t6041_ext_idle_hdmi_rail);
+	return driver_for_each_device(&apple_platform_driver.driver, NULL, m,
+				      dcp_t6041_power_status_one);
+}
+DEFINE_SHOW_ATTRIBUTE(dcp_t6041_power_status);
+
+void dcp_t6041_debugfs_init(struct apple_dcp *dcp, struct dentry *root)
+{
+	if (!dcp || !root || !dcp->sleep_host_stop || dcp->t6041_power.relink_ext)
+		return;
+	debugfs_create_file("t6041_power_status", 0444, root, dcp,
+			    &dcp_t6041_power_status_fops);
 }
 
 #ifdef CONFIG_HIBERNATION

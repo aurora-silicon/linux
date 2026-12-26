@@ -310,6 +310,8 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
 		iomfb_m4_debugfs_init(dcp, root);
 	if (dcp && dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->main_display)
 		iomfb_v27_debugfs_init(dcp, root);
+	if (dcp && dcp->main_display)
+		dcp_t6041_debugfs_init(dcp, root);
 	if (dcp && dcp->notch_rows && dcp_notch_dynamic(dcp))
 		debugfs_create_file("notch", 0444, root, dcp, &notch_fops);
 

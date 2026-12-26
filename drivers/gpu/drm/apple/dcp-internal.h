@@ -3054,6 +3054,8 @@ dcp_scale_limits_for_mode(const struct apple_dcp *dcp,
 				     phys->hdisplay, phys->vdisplay);
 }
 
+struct dentry;
+void dcp_t6041_debugfs_init(struct apple_dcp *dcp, struct dentry *root);
 int dcpext_verify_memory(struct apple_dcp *dcp);
 
 /* How long a sent swap may stay without its completion (dcp_swap_watchdog()). */
