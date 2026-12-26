@@ -196,6 +196,7 @@ const SKSM_COMP_PRED_ID: u32 = 0x0100_01d7;
 const SKSM_COMP_CURR_ID: u32 = 0x0200_01dc;
 const SKSM_COMP_OBJ_IDS: u64 = ((SKSM_COMP_PRED_ID as u64) << 32) | (SKSM_COMP_CURR_ID as u64);
 
+#[derive(Clone, Copy)]
 pub(crate) struct SksmComputeArgs {
     pub(crate) desc_low_va: u64,
     pub(crate) preempt_gva: u64,
