@@ -23,7 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 FABRIC = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
 SESSION = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-session.h').read_text()
 NAMES = ['dcp_t8132_ext_m4_node', 'dcp_is_t8132_ext', 'dcp_t8132_ext_hw',
-         'dcp_tunnel_dpin_locked', 'dcp_t8132_tunnel_route_xbar',
+         'dcp_tunnel_dpin_locked', 'dcp_t8132_select_admitted', 'dcp_t8132_link_admitted',
+         'dcp_t8132_tunnel_route_xbar',
          'dcp_tunnel_dpin_activate', 'dcp_tb_external', 'dcp_tb_queue_reconnect']
 MUTATIONS = {
     'activate-m4-only': ('bool t8132 = dcp_t8132_ext_hw(dcp);\n\tint ret;\n\n\tguard(mutex)(&dcp->tb_lock);\n\tif (!dcp->dptx_tunnel)',
@@ -109,6 +110,15 @@ static bool apple_t8132_dcpext_v27_2(const struct device_node *n)
 #define dev_dbg(dev, ...) ((void)(dev))
 static unsigned int warns, locks, selects, set_actives, attaches, queues;
 static int select_ret;
+static bool retired;
+static int apple_dp_tunnel_binding_call(void *binding, int (*call)(void *), void *arg)
+{
+    assert(binding);
+    return retired ? -ESTALE : call(arg);
+}
+#define symbol_get(name) (&name)
+#define symbol_put(name) ((void)0)
+static int dcp_dpxbar_link(struct mux_control *mux, bool up) { return 0; }
 static bool last_active;
 static struct mux_control *selected;
 static int selected_state;
@@ -203,6 +213,17 @@ int main(void)
         dcp.active_typec_route = &route;
         dcp.tb_generation = route.tunnel_generation = 4;
         dcp.tb_dpin_set_active = set_active;
+        dcp.tb_dpin_ctx = &route;
+        if (t8132) {
+            /* ACIO has retired the tunnel before fabric detach can run. */
+            reset();
+            retired = true;
+            assert(dcp_tunnel_dpin_activate(&dcp, 0, true) == -ESTALE);
+            assert(!selects && !route.xbar_up && !set_actives);
+            assert(dcp_t8132_tunnel_route_xbar(&dcp, true) == -ESTALE);
+            assert(!selects && !route.xbar_up);
+            retired = false;
+        }
         reset();
         assert(dcp_tunnel_dpin_activate(&dcp, 0, true) == 0);
         assert(set_actives == 1 && last_active);
