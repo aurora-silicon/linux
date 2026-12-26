@@ -337,6 +337,13 @@ impl<T: FenceOps> RawDmaFence for UniqueFence<T> {
     }
 }
 
+impl<T: FenceOps> From<UniqueFence<T>> for Fence {
+    fn from(value: UniqueFence<T>) -> Self {
+        // SAFETY: `into_raw()` transfers `value`'s owned reference to `Fence`.
+        unsafe { Fence::from_raw(value.into_raw()) }
+    }
+}
+
 impl<T: FenceOps> From<UniqueFence<T>> for UserFence<T> {
     fn from(value: UniqueFence<T>) -> Self {
         let ptr = value.0;
@@ -449,6 +456,11 @@ impl FenceContexts {
         })
     }
 
+    /// Return the DMA fence context ID for a given context index.
+    pub fn context(&self, context: u32) -> Option<u64> {
+        (context < self.count).then(|| self.start + u64::from(context))
+    }
+
     /// Create a new fence in a given context index.
     pub fn new_fence<T: FenceOps>(&self, context: u32, inner: T) -> Result<UniqueFence<T>> {
         self.new_fence_with_flags(context, inner, GFP_KERNEL)
@@ -473,7 +485,7 @@ impl FenceContexts {
         inner: T,
         memory: FenceMemory<T>,
     ) -> Result<UniqueFence<T>> {
-        if context > self.count {
+        if context >= self.count {
             return Err(EINVAL);
         }
 

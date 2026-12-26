@@ -7559,8 +7559,8 @@ mod tests {
         let sig = |f: &Fence| shim::fence_is_signaled(f.raw());
         let (now, vm, other_vm) = (1_000u64, 1u32, 2u32);
         let (ring, second) = (stamp_slot!(1), stamp_slot!(2));
-        let pipe = ctx(&ok!(ring.ended_fence(EIO)));
-        let second_pipe = ctx(&ok!(second.ended_fence(EIO)));
+        let pipe = ring.fence_context();
+        let second_pipe = second.fence_context();
         checks!(pipe != second_pipe);
         let mut tr = ok!(fw::ClassicEngineTrack::new());
 
@@ -8375,6 +8375,108 @@ mod tests {
         let (_f3, s3) = ok!(slot.push(true));
         eqs!(s3 => 0x12, slot.retire_hardirq(0x12, 1) => 2, slot.in_flight() => 0);
         checks!(!slot.rollback(s3, ECANCELED));
+    }
+    #[test]
+    fn test_stamp_seqno_matches_push_order_and_ended_fence_context() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let cs = |f: &Fence| shim::fence_context_seqno(f.raw());
+        let slot = stamp_slot!(11);
+        let live_ctx = slot.fence_context();
+        checks!(live_ctx != 0);
+
+        /*
+         * Prepare A before B (outside the slot lock), then push B before A: dma_fence
+         * seqno assignment must happen at push_full() under the lock so seqnos stay
+         * strictly monotonic with stamp retirement order.
+         */
+        let mut prep_a = ok!(slot.prepare_with_flags(true, GFP_KERNEL));
+        let mut prep_b = ok!(slot.prepare_with_flags(true, GFP_KERNEL));
+        let (fence_b, stamp_b) = ok!(slot.push_full(&mut prep_b, None, fence::FwTimes::None));
+        let (fence_a, stamp_a) = ok!(slot.push_full(&mut prep_a, None, fence::FwTimes::None));
+        let ((ctx_b, seq_b), (ctx_a, seq_a)) = (cs(&fence_b), cs(&fence_a));
+        eqs!(ctx_b => live_ctx, ctx_a => live_ctx);
+        checks!(stamp_b < stamp_a, seq_b < seq_a);
+
+        /*
+         * Fence deduplication via aurora_shim_fence_leaves() must keep fence_a (the later
+         * stamp), not fence_b, so retiring stamp_b does not prematurely signal the merged wait.
+         */
+        let merged = ok!(shim::OutFence::new()).arm(&[fence_b.raw(), fence_a.raw()], None);
+        let mut leaves: [Option<Fence>; 4] = [const { None }; 4];
+        eqs!(shim::fence_leaves(&merged, &mut leaves) => Some(1));
+        let kept = ok!(leaves[0].as_ref());
+        eqs!(kept.raw() => fence_a.raw());
+
+        /*
+         * Same invariant for prepare_reserved() and aborted prepares: an unused StampPrep
+         * must not consume a seqno, and out-of-order pushes from a reserve stay monotonic.
+         */
+        let mut plan = queue::KeepPlan::new([true, true]);
+        ok!(plan.reserve_fences(3));
+        let unused = ok!(slot.prepare_reserved(true, &mut plan.fences));
+        drop(unused);
+        let mut prep_c = ok!(slot.prepare_reserved(true, &mut plan.fences));
+        let mut prep_d = ok!(slot.prepare_reserved(true, &mut plan.fences));
+        let (fence_d, stamp_d) = ok!(slot.push_full(&mut prep_d, None, fence::FwTimes::None));
+        let (fence_c, stamp_c) = ok!(slot.push_full(&mut prep_c, None, fence::FwTimes::None));
+        let ((ctx_d, seq_d), (ctx_c, seq_c)) = (cs(&fence_d), cs(&fence_c));
+        eqs!(ctx_d => live_ctx, ctx_c => live_ctx, seq_d => seq_a + 1, seq_c => seq_d + 1);
+        checks!(stamp_a < stamp_d, stamp_d < stamp_c);
+
+        /*
+         * ended_fence() must never emit or signal a seqno on the live slot context while
+         * earlier stamps are in flight, and each ended_fence uses a distinct context.
+         */
+        let ended1 = ok!(slot.ended_fence(EIO));
+        let ended2 = ok!(slot.ended_fence(ECANCELED));
+        let ((ec1, _), (ec2, _)) = (cs(&ended1), cs(&ended2));
+        checks!(
+            shim::fence_is_signaled(ended1.raw()),
+            shim::fence_is_signaled(ended2.raw()),
+            !shim::fence_is_signaled(fence_b.raw()),
+            !shim::fence_is_signaled(fence_a.raw()),
+            ec1 != live_ctx,
+            ec2 != live_ctx,
+            ec1 != ec2,
+        );
+        eqs!(
+            shim::fence_error(ended1.raw()) => EIO.to_errno(),
+            shim::fence_error(ended2.raw()) => ECANCELED.to_errno(),
+        );
+        let (fence_e, stamp_e) = ok!(slot.push(true));
+        let (ctx_e, seq_e) = cs(&fence_e);
+        eqs!(ctx_e => live_ctx, seq_e => seq_c + 1);
+        checks!(stamp_c < stamp_e);
+
+        /* Retiring stamp_b must not satisfy the deduplicated leaf (fence_a). */
+        eqs!(slot.retire_hardirq(stamp_b, 1) => 1);
+        checks!(
+            shim::fence_is_signaled(fence_b.raw()),
+            !shim::fence_is_signaled(kept.raw()),
+            !shim::fence_is_signaled(merged.raw()),
+        );
+        eqs!(slot.retire_hardirq(stamp_a, 2) => 1);
+        checks!(
+            shim::fence_is_signaled(kept.raw()),
+            shim::fence_is_signaled(merged.raw()),
+        );
+        eqs!(slot.retire_hardirq(stamp_e, 3) => 3, slot.in_flight() => 0);
+
+        /* Full-ring ENOSPC must keep StampPrep intact without consuming a seqno. */
+        let mut last_s = stamp_e;
+        let mut last_seq = seq_e;
+        for _ in 0..fence::STAMP_RING_SIZE {
+            let (f, s) = ok!(slot.push(true));
+            last_s = s;
+            last_seq = cs(&f).1;
+        }
+        let mut prep_full = ok!(slot.prepare_with_flags(true, GFP_KERNEL));
+        checks!(slot.push_full(&mut prep_full, None, fence::FwTimes::None).is_err());
+        eqs!(slot.retire_hardirq(stamp_e + 1, 4) => 1);
+        let (fence_after, stamp_after) =
+            ok!(slot.push_full(&mut prep_full, None, fence::FwTimes::None));
+        eqs!(cs(&fence_after) => (live_ctx, last_seq + 1), stamp_after => last_s + 1);
+        eqs!(slot.retire_hardirq(stamp_after, 5) => fence::STAMP_RING_SIZE as u32);
     }
     #[test]
     fn test_fault_fails_only_the_named_entry() {
