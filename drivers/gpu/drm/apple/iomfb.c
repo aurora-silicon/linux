@@ -10748,16 +10748,23 @@ void iomfb_free_shmem(struct apple_dcp *dcp)
 }
 
 /*
- * The IOMFB parameters macOS sends to an external display after each mode set,
- * in 16.16 fixed point: parameter 3 at 1.0, and parameter 6 at 1.0 for an SDR
- * colour mode or 2.0 for a PQ (HDR) one.  Fills @out[0] and @out[1].
+ * The IOMFB parameters sent to an external display after each mode set, in
+ * 16.16 fixed point: parameters 3 and 6 both at 1.0.
+ *
+ * Parameter 6 sets a linear gain factor on each layer before blending, divided
+ * by the surface's own rational scale when one is supplied.  macOS sends 2.0
+ * in PQ modes alongside its own per-surface scaling and output curves, whereas
+ * Linux compositors supply absolute-nit PQ buffers with no per-surface ratio.
+ * Sending 2.0 doubles linear luminance on external PQ outputs (including
+ * Type-C displays using dcp_set_pq_curves()), so keep it at unity for both
+ * SDR and PQ modes.  Fills @out[0] and @out[1].
  */
 void iomfb_external_hdr_hint_values(bool pq, struct iomfb_property out[2])
 {
 	out[0].id = 3;
-	out[0].value = 1U << 16;			/* 1.0 */
+	out[0].value = 1U << 16;	/* 1.0 */
 	out[1].id = 6;
-	out[1].value = pq ? (2U << 16) : (1U << 16);	/* 2.0 PQ, 1.0 SDR */
+	out[1].value = 1U << 16;	/* 1.0 (unity gain for SDR and PQ) */
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST)
