@@ -1481,6 +1481,8 @@ struct apple_dcp {
 	 * power off and sleep clear it.
 	 */
 	bool panel_curve_checked;
+	/* A failed read can be attempted on the next SDR to EDR transition. */
+	bool panel_curve_unread;
 	/*
 	 * dcp_set_pq_curves() wrote output curves that the next mode set has
 	 * to clear.  Kept over power off, sleep and firmware restarts:
@@ -2535,6 +2537,8 @@ int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
 void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 			enum dcp_firmware_version fw_compat);
 int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
+void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
+		  struct drm_atomic_commit *commit);
 bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
 			    const unsigned long *iomfb_surfaces,
 			    unsigned long top_surf);

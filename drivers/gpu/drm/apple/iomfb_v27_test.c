@@ -2161,6 +2161,7 @@ struct v27_panel_curve_wire {
 	u64 pending_ack;
 	u32 reply_version;
 	u32 reply_curve_type;
+	u32 get_status;
 	u32 set_status;
 	unsigned int get_calls;
 	unsigned int set_calls;
@@ -2214,6 +2215,7 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 		memset(out, 0, hdr->out_len);
 		put_unaligned_le32(w->reply_version, out);
 		put_unaligned_le32(w->reply_curve_type, out + 8);
+		put_unaligned_le32(w->get_status, out + DCP_IOMFB_BLOCK_MAX_DATA);
 	} else if (!memcmp(hdr->tag, "911A", 4)) {
 		if (w->set_calls < ARRAY_SIZE(w->set_masks)) {
 			w->set_masks[w->set_calls] = get_unaligned_le64(in + 0x20);
@@ -2337,6 +2339,71 @@ static void v27_panel_curve_clear_absent_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
 	KUNIT_EXPECT_EQ(test, w->get_calls, 2U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->panel_curve_checked));
+}
+
+/* Retry a failed read on the next EDR entry, never on every flush. */
+static void v27_panel_curve_read_error_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct hdr_output_metadata hdr = {
+		.hdmi_metadata_type1.eotf = HDMI_EOTF_SMPTE_ST2084,
+	};
+	struct drm_property_blob blob = { .data = &hdr, .length = sizeof(hdr) };
+	struct drm_connector_state state = {
+		.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+		.hdr_output_metadata = &blob,
+	};
+	struct drm_atomic_commit commit = {};
+
+	dcp->connector = kunit_kzalloc(test, sizeof(*dcp->connector), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->connector);
+	state.crtc = kunit_kzalloc(test, sizeof(*state.crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, state.crtc);
+	dcp->connector->base.state = &state;
+	w->reply_version = 1;
+	w->reply_curve_type = 2;
+	w->get_status = 1;
+
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_ASSERT_TRUE(test, dcp->output_edr);
+	w->get_status = 0;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+
+	state.colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_ASSERT_FALSE(test, dcp->output_edr);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+
+	state.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_masks[0], 7ULL);
+	KUNIT_EXPECT_EQ(test, w->set_masks[1], 1ULL);
+
+	/* A successful check stays cached across later toggles. */
+	state.hdr_output_metadata = NULL;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	state.hdr_output_metadata = &blob;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+
+	/* A new session accepts the first write but refuses the second. */
+	WRITE_ONCE(dcp->panel_curve_checked, false);
+	w->refuse_call = 4;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_ASSERT_EQ(test, w->set_calls, 4U);
+	state.hdr_output_metadata = NULL;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	state.hdr_output_metadata = &blob;
+	dcp_edr_sync(dcp, state.crtc, &commit);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 3U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 4U);
 }
 
 /* A refused write is not sent again until the next firmware session. */
@@ -4086,6 +4153,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_linear_fp16_scope_test),
 	KUNIT_CASE(v27_panel_curve_clear_active_test),
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),
+	KUNIT_CASE(v27_panel_curve_read_error_test),
 	KUNIT_CASE(v27_panel_curve_clear_error_once_test),
 	KUNIT_CASE(v27_pq_curves_set_clear_test),
 	KUNIT_CASE(v27_pq_curves_refused_test),

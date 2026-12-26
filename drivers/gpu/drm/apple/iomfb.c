@@ -6566,9 +6566,10 @@ int dcp_set_pq_curves(struct apple_dcp *dcp)
  * curve (version 1, non-zero type), clear it.  The firmware then uses the
  * surface's own EOTF; the panel's calibration is left alone.
  *
- * Done once per firmware session (dcp->panel_curve_checked), so a failing
- * call is not repeated on every frame.  Only queue pipes serialise the
- * calls against swaps, and only the 27.2 table names them.
+ * Cache a completed read for the firmware session, even if a subsequent
+ * write failed: the first write may already have changed the slot. A failed
+ * read is suppressed for this EDR interval only. Only queue pipes serialise
+ * the calls against swaps, and only the 27.2 table names them.
  */
 VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 {
@@ -6583,6 +6584,7 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 	    READ_ONCE(dcp->panel_curve_checked))
 		return 0;
 	WRITE_ONCE(dcp->panel_curve_checked, true);
+	dcp->panel_curve_unread = true;
 
 	req = kzalloc_obj(*req);
 	resp = kzalloc_obj(*resp);
@@ -6597,6 +6599,7 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 	if (ret)
 		goto fail;
 
+	dcp->panel_curve_unread = false;
 	curve_type = get_unaligned_le32(resp->data + 8);
 	if (get_unaligned_le32(resp->data) != DCP_IOMFB_COLOR_CURVE_VERSION ||
 	    !curve_type)
@@ -7075,9 +7078,16 @@ void iomfb_test_v13_color_state(const struct apple_dcp *dcp,
 }
 #endif
 
+static void dcp_panel_set_edr(struct apple_dcp *dcp, bool edr)
+{
+	if (!edr && dcp->panel_curve_unread)
+		WRITE_ONCE(dcp->panel_curve_checked, false);
+	WRITE_ONCE(dcp->output_edr, edr);
+}
+
 /* Follow a colour state change that dcp_edr_live() let through without a mode set. */
-static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
-			 struct drm_atomic_commit *commit)
+VISIBLE_IF_KUNIT void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
+				   struct drm_atomic_commit *commit)
 {
 	bool edr;
 
@@ -7091,7 +7101,7 @@ static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		return;
 	dcp_v13_color_retry(dcp);
 	dev_dbg(dcp->dev, "EDR %s without a mode set\n", edr ? "on" : "off");
-	WRITE_ONCE(dcp->output_edr, edr);
+	dcp_panel_set_edr(dcp, edr);
 }
 
 /*
@@ -7931,9 +7941,8 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 
 	dcp_crtc_color_request(dcp, crtc, commit, &dcp->color_req);
 	dcp->pq_requested = dcp->color_req.eotf == HDMI_EOTF_SMPTE_ST2084;
-	WRITE_ONCE(dcp->output_edr,
-		   dcp->pq_requested && dcp_panel_edr_supported(dcp) &&
-		   dcp_crtc_bt2020(dcp, crtc, commit));
+	dcp_panel_set_edr(dcp, dcp->pq_requested && dcp_panel_edr_supported(dcp) &&
+			  dcp_crtc_bt2020(dcp, crtc, commit));
 	dcp->pq_requested &= dcp_hdr_output_supported(dcp);
 	if (dcp->color_req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
 	    !dcp_hdr_output_supported(dcp))
