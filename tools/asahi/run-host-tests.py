@@ -722,7 +722,7 @@ ASAHI_TESTS = {
                            (out() + ['--old-ref', 'a0e5cf151159'], KILL)]
         + mutations('--mutation', ('ignore-sleep-handoff', 'wd1-suspend-stops', 'no-bark-in-start',
                                    'no-status-clear', 'reconfig-before-bark', 'register-after-arm',
-                                   'hwrunning-after-arm', 'no-wd1-adopt',
+                                   'hwrunning-after-arm', 'no-wd1-adopt', 'adopt-without-pending',
                                    'no-t6050-wake-restore', 'wd1-hib-no-arm',
                                    'thaw-clobbers-backstop',
                                    'no-deadline-wd1-adopt', 'deadline-sleep-keeps-wd1',
@@ -739,7 +739,12 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('writer-free-always', 'writer-ignore-map-page',
                                    'free-unchecked', 'no-flush'), out()),
     'hibernate-layout-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('hash-zero-rel', 'rel-nomap-not-kept',
+        + mutations('--mutation', ('sep-session-not-hashed',
+                                   'sep-session-presence-only',
+                                   'sep-session-iova-not-hashed',
+                                   'hash-zero-rel', 'rel-nomap-not-kept',
+                                   'release-address-by-value',
+                                   'release-address-presence-only',
                                    'mbox-nomap-not-kept', 'no-t8103-exclude',
                                    'reject-identity-dma-ranges',
                                    'layout-not-required', 'sep-handoff-ignored',
@@ -919,7 +924,7 @@ ASAHI_TESTS = {
     'bt-mgmt-le-coded-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ignore-broken-le-coded',), out()),
     'macsmc-session-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('stale-generation', 'skip-rail-check'), out()),
+        + mutations('--mutation', ('stale-generation', 'skip-rail-check', 'keep-lane'), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
     'centauri-awdl-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-awdl-suspend-tests.py': [(out(), PASS)]
@@ -1021,6 +1026,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
                                      'no-restore-crtc-off', 'no-hpd-rearm', 'skip-retained',
                                      'skip-split'), []),
+    # The external DCP's hibernation restore checks the always-on power word first.
+    'dcp-hib-ext27-power-tests.py': [([], PASS)]
+        + mutations('--mutation', ('always-on', 'stale-idle-power'), []),
     # Primary DCPs with external outputs route to dcp_s2r_ext_capable().
     'dcp-s2r-primary-ext-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
@@ -1835,7 +1843,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
                                    'panel-ignored',
-                                   'cold-restore-keeps-enclave', 'pmp-error-ignored',
+                                   'cold-restore-keeps-enclave',
+                                   'keystore-only-ignored', 'pmp-error-ignored',
                                    'pmp-stopped-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]

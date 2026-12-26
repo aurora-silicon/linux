@@ -109,7 +109,8 @@ struct magicmouse_sc { struct hid_haptic_device *haptics; bool haptic_button_dow
     struct magicmouse_haptic_motion haptic_motion;
     struct { bool read; u8 len, body[63]; } fw_click[2];
     struct magicmouse_click_work clicks[2], *active_click;
-    struct work_struct haptic_deep_work, haptic_deep_release_work, haptic_mode_work;
+    struct work_struct haptic_deep_work, haptic_deep_release_work, haptic_mode_work, haptic_rebind_work;
+    struct delayed_work haptic_verify_work; unsigned haptic_verifies;
     struct effect_job *haptic_effects; struct hid_device *hdev;
     struct delayed_work work; bool work_held; };
 typedef int pm_message_t;
@@ -169,12 +170,14 @@ static unsigned long msecs_to_jiffies(unsigned m) { return m; }
 static bool cancel_delayed_work_sync(struct delayed_work *w) { bool p = w->pending; w->pending = false; return p; }
 static bool schedule_delayed_work(struct delayed_work *w, unsigned long d) { w->queued++; w->pending = true; return true; }
 struct hid_device { struct magicmouse_sc *data; int id, type, bus; };
+/* The mode read-back after a resume: counted, not run. */
+static void magicmouse_haptic_verify_later(struct magicmouse_sc *msc) { msc->haptic_verifies++; }
 static struct hid_device *input_get_drvdata(struct input_dev *d) { return d->data; }
 struct completion { bool done; };
 static void reinit_completion(struct completion *c) { c->done = false; }
 static bool completion_done(struct completion *c) { return c->done; }
 #define DCHID_POWER_STATE_OFF 0
-struct dchid_iface { struct hid_device *hid; const char *name; void *wq;
+struct dchid_iface { struct hid_device *hid; bool rebuild; const char *name; void *wq;
     struct work_struct restart_work; struct completion ready; bool off_for_sleep;
     bool own_lines_fw; unsigned power_offs; int power_off_error; };
 struct device;
@@ -290,6 +293,8 @@ int main(void) {
     /* Suspend stops the click workers; nothing is sent until resume. */
     assert(m.haptic_suspended && m.haptic_press_work.cancels == 1 && m.haptic_deep_release_work.cancels == 1);
     assert(!dockchannel_hid_resume(&d) && !t.suspended && !m.haptic_suspended);
+    /* The resume reads the actuator's mode back once things settle. */
+    assert(m.haptic_verifies == 1);
     /* A cached host mode is not trusted: device mode is asserted once the transport is up. */
     assert(hap.mode == HID_HAPTIC_MODE_DEVICE && switches == 1 && switched_to == HID_HAPTIC_MODE_DEVICE);
     assert(!m.haptic_button_down && !m.haptic_deep_down && !m.haptic_force.button_down &&
@@ -370,6 +375,12 @@ int main(void) {
     switch_error=0;
     assert(!magicmouse_reset_resume(&h0) && !m.haptic_suspended && hap.mode == HID_HAPTIC_MODE_HOST);
     ASSERT_PALM_RESET();
+    /* Interfaces queued for a cold-restore rebuild are not resumed before replacement. */
+    i4.rebuild = true;
+    unsigned r4_before = resumes[4], r8_before = resumes[8];
+    assert(!dockchannel_hid_suspend(&d) && !dockchannel_hid_resume(&d));
+    assert(resumes[4] == r4_before && resumes[8] == r8_before + 1);
+    i4.rebuild = false;
     assert(!magicmouse_suspend(&h4,PMSG_SUSPEND) && !magicmouse_resume(&h4));
 #ifdef CHECK_DOUBLE_CLICK
     /* First press executing, first release stuck behind it. */

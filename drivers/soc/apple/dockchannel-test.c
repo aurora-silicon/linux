@@ -1335,6 +1335,13 @@ static void dct_rx_spurious_restore_window(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dockchannel_rx_spurious(&ctx->dc));
 	KUNIT_EXPECT_EQ(test, ctx->rx_thresh_writes, 0U);
 
+	/* Deep-sleep resume reprograms RX threshold without arming spurious suppression. */
+	ctx->rx_thresh_writes = 0;
+	WRITE_ONCE(ctx->dc.rx_thresh, 8);
+	KUNIT_EXPECT_EQ(test, dockchannel_resume_noirq(&dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->rx_thresh_writes, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dc.rx_restore_pending));
+
 	list_del_init(&ctx->dc.node);
 }
 

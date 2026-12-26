@@ -881,6 +881,30 @@ static void apple_wdt_test_restore_wd2_backstop_active(struct kunit *test)
 }
 
 /*
+ * On WD2 simple-reconfig, an armed backstop nobody else owns must keep ticking
+ * through the rest of the device restore: the hibernation core disarms it.
+ */
+static void apple_wdt_test_restore_wd2_backstop_armed_idle(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct apple_wdt *wdt = &ctx->wdt;
+	u32 reconfig = 0xa0000018;
+
+	wdt->reconfig = (void __iomem __force *)&reconfig;
+	wdt->hib_backstop = true;
+	apple_wdt_test_set(ctx, APPLE_WDT_WD2_CTRL, APPLE_WDT_CTRL_IRQ_EN);
+
+	KUNIT_ASSERT_EQ(test, apple_wdt_restore(ctx->dev), 0);
+
+	KUNIT_EXPECT_TRUE(test, wdt->hib_backstop);
+	KUNIT_EXPECT_TRUE(test, watchdog_hw_running(&wdt->wdd));
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CTRL, APPLE_WDT_CTRL_IRQ_EN);
+	apple_wdt_test_check(test);
+
+	wdt->reconfig = NULL;
+}
+
+/*
  * If the image saved hib_backstop + WDOG_HW_RUNNING for an idle watchdog but
  * the restore kernel left WD2 disarmed, restore must clear both rather than
  * re-arming an unowned watchdog.
@@ -931,6 +955,7 @@ static struct kunit_case apple_wdt_test_cases[] = {
 	KUNIT_CASE(apple_wdt_test_restore_smc_deadline_unflagged_idle),
 	KUNIT_CASE(apple_wdt_test_restore_smc_deadline_unflagged_active),
 	KUNIT_CASE(apple_wdt_test_restore_wd2_backstop_active),
+	KUNIT_CASE(apple_wdt_test_restore_wd2_backstop_armed_idle),
 	KUNIT_CASE(apple_wdt_test_restore_wd2_backstop_disarmed_idle),
 	{}
 };

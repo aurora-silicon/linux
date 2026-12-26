@@ -217,6 +217,8 @@ pub(super) struct InitData {
     render_pages: Option<usize>,
     render_runs: Option<usize>,
     render_blocks: core::ops::Range<usize>,
+    /// M5: what the graph's contents are encoded from, for a cold boot to encode them again.
+    m5_encode: Option<m5::M5Encode>,
     reuse: Reuse,
 }
 
@@ -446,6 +448,7 @@ impl InitData {
             render_pages: None,
             render_runs: None,
             render_blocks: 0..0,
+            m5_encode: None,
             reuse: Reuse::new(),
         }
     }

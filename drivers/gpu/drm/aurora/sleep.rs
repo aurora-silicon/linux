@@ -815,6 +815,7 @@ pub(crate) enum HibState {
     Running = 0,
     Frozen = 1,
     Contained = 2,
+    ColdPending = 3,
 }
 
 impl HibState {
@@ -822,6 +823,7 @@ impl HibState {
         match v {
             1 => Self::Frozen,
             2 => Self::Contained,
+            3 => Self::ColdPending,
             _ => Self::Running,
         }
     }
@@ -873,13 +875,16 @@ pub(crate) enum HibRestoreAction {
     Noop,
     ThawInPlace,
     ContainCold,
+    ColdRestoreInPlace,
 }
 
 /// Decide hibernation freeze/poweroff action from current state and firmware health.
 pub(crate) const fn hib_freeze_action(state: HibState, healthy: bool) -> HibFreezeAction {
     match state {
         HibState::Running if healthy => HibFreezeAction::Quiesce,
-        HibState::Running | HibState::Frozen | HibState::Contained => HibFreezeAction::Noop,
+        HibState::Running | HibState::Frozen | HibState::Contained | HibState::ColdPending => {
+            HibFreezeAction::Noop
+        }
     }
 }
 
@@ -892,20 +897,41 @@ pub(crate) const fn hib_holds_genpd_noirq(state: HibState, healthy: bool) -> boo
 pub(crate) const fn hib_thaw_action(state: HibState, healthy: bool) -> HibRestoreAction {
     match state {
         HibState::Frozen if healthy => HibRestoreAction::ThawInPlace,
-        HibState::Running | HibState::Frozen | HibState::Contained => HibRestoreAction::Noop,
+        HibState::Running | HibState::Frozen | HibState::Contained | HibState::ColdPending => {
+            HibRestoreAction::Noop
+        }
     }
 }
 
 /// Decide hibernation restore action from `pm_hibernate_restored_cold()`.
 /// Any non-zero return (cold restore `> 0` or `-ENODATA` from KASLR relocation) fails safe to
-/// cold containment; only `0` permits in-place `test_resume` thaw, and containment is sticky.
+/// cold containment unless `inplace_cold` is supported for a known cold restore (`> 0`); only `0`
+/// permits in-place `test_resume` thaw, and containment is sticky.
+pub(crate) const fn hib_restore_action_for(
+    state: HibState,
+    restored_cold: i32,
+    healthy: bool,
+    inplace_cold: bool,
+) -> HibRestoreAction {
+    if matches!(state, HibState::Contained) {
+        return HibRestoreAction::ContainCold;
+    }
+    if restored_cold > 0 && inplace_cold && healthy
+        && matches!(state, HibState::Frozen | HibState::ColdPending)
+    {
+        return HibRestoreAction::ColdRestoreInPlace;
+    }
+    if restored_cold != 0 {
+        return HibRestoreAction::ContainCold;
+    }
+    hib_thaw_action(state, healthy)
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn hib_restore_action(
     state: HibState,
     restored_cold: i32,
     healthy: bool,
 ) -> HibRestoreAction {
-    if matches!(state, HibState::Contained) || restored_cold != 0 {
-        return HibRestoreAction::ContainCold;
-    }
-    hib_thaw_action(state, healthy)
+    hib_restore_action_for(state, restored_cold, healthy, false)
 }

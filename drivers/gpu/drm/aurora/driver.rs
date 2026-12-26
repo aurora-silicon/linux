@@ -158,6 +158,9 @@ impl Drop for AuroraPlatformData<'_> {
         self.fw.set_cooling_ctx(core::ptr::null_mut());
         self.fw.set_clpc_ctx(None);
         self.fw.shutdown();
+        /* Files may keep this instance's VMs and firmware objects alive past the unbind; the DT
+         * tables they would write on release belong to the next probe. */
+        self._uat.detach();
     }
 }
 
@@ -477,6 +480,7 @@ impl platform::Driver for AuroraPlatformDriver {
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
 
     /// No manual unbind: once probed, the GPU firmware runs until reboot (see `retain_module`).
+    /// Only a resume from disk that power-cycled the GPU probes it again (`Firmware::hib_restore`).
     fn suppress_bind_attrs() -> bool {
         true
     }
@@ -859,7 +863,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 profile,
                 spec,
                 &topo,
-                &opp,
+                opp,
                 uat.clone(),
                 ledger.clone(),
                 asc,

@@ -3956,6 +3956,12 @@ unsafe extern "C" fn aop_freeze(dev: *mut bindings::device) -> c_int {
         data.hib_frozen.store(true, Release);
         return 0;
     }
+    // test_resume: this kernel is the restored one and its restore is in place; the
+    // firmware keeps its session as across a plain freeze.
+    // SAFETY: only reads flags.
+    if unsafe { bindings::pm_hibernate_is_loading_own_image() } {
+        return 0;
+    }
     data.quiesce_for_image();
     0
 }
@@ -3997,6 +4003,13 @@ unsafe extern "C" fn aop_restore(dev: *mut bindings::device) -> c_int {
     }
     // SAFETY: by this function's contract.
     let data = unsafe { aop_from_dev(dev) };
+    // test_resume: no boot, the session went on (aop_freeze() left it); nothing to restart,
+    // and no thaw follows to clear the freeze mark.
+    // SAFETY: only reads flags.
+    if unsafe { bindings::pm_hibernate_restored_in_place() } {
+        data.hib_frozen.store(false, Release);
+        return 0;
+    }
     data.hib_frozen.store(true, Release);
     if !data.cpu_started.load(Acquire) || data.removing.load(Acquire) {
         return 0;

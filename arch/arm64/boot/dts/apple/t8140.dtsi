@@ -168,6 +168,7 @@
 			reg = <0x3 0x8280000 0 0xc000>;
 			#address-cells = <1>;
 			#size-cells = <1>;
+			apple,aon-pmgr;
 			/* child nodes are added in t8140-pmgr.dtsi */
 		};
 

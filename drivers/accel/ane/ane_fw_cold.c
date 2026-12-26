@@ -28,6 +28,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/soc/apple/ane.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/clpc.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
@@ -132,6 +133,14 @@ struct ane_fw_backend {
 	struct ane_fw_surface preload[2], heap_tail;
 	u64 preload_phys[2];
 	u8 text_digest[SHA256_DIGEST_SIZE], data_digest[SHA256_DIGEST_SIZE];
+	bool have_data_pin;
+	/*
+	 * Set on cold hibernation restore: the resuming boot's iBoot wrote
+	 * fresh per-boot loader fields into the no-map preload reservations,
+	 * so the next cold cycle re-verifies TEXT against the code pin and
+	 * refreshes the stored digests.
+	 */
+	bool preload_refresh;
 	/* Powered down for system sleep; a (cold or warm) boot is due. */
 	bool slept;
 	/*
@@ -906,6 +915,10 @@ static int ane_fw_rvbar_ready(struct ane_fw_backend *b)
 	}
 }
 
+static bool ane_fw_text_pinned(const struct ane_fw_platform *soc, const u8 *text,
+			       size_t size, u8 raw[SHA256_DIGEST_SIZE],
+			       u8 code[SHA256_DIGEST_SIZE]);
+
 /* Copy one preload segment back from its reservation and check its digest. */
 static int ane_fw_reload_segment(struct ane_fw_backend *b, unsigned int i)
 {
@@ -921,6 +934,33 @@ static int ane_fw_reload_segment(struct ane_fw_backend *b, unsigned int i)
 	memcpy(s->cpu, source, s->size);
 	memunmap(source);
 	dma_wmb();
+	if (b->preload_refresh) {
+		if (!i) {
+			u8 code[SHA256_DIGEST_SIZE];
+
+			if (!ane_fw_text_pinned(b->soc, s->cpu, s->size, digest, code))
+				return -EKEYREJECTED;
+			memcpy(b->text_digest, digest, sizeof(b->text_digest));
+			return 0;
+		}
+		sha256(s->cpu, s->size, digest);
+		if (b->have_data_pin) {
+			u8 data_pin[SHA256_DIGEST_SIZE];
+			char *path = kasprintf(GFP_KERNEL, "%pOF", b->pdev->dev.of_node);
+			int n;
+
+			if (!path)
+				return -ENOMEM;
+			n = aura_hibernate_boot_node_prop(path, "apple,preload-data-sha256",
+							  data_pin, sizeof(data_pin));
+			kfree(path);
+			if (n != sizeof(data_pin) || memcmp(digest, data_pin, sizeof(digest)))
+				return -EKEYREJECTED;
+		}
+		memcpy(b->data_digest, digest, sizeof(b->data_digest));
+		b->preload_refresh = false;
+		return 0;
+	}
 	sha256(s->cpu, s->size, digest);
 	return memcmp(digest, i ? b->data_digest : b->text_digest, sizeof(digest)) ?
 	       -EKEYREJECTED : 0;
@@ -2039,6 +2079,11 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 	 */
 	if (!retained)
 		return NOTIFY_DONE;
+	if ((event == PM_POST_HIBERNATION || event == PM_POST_RESTORE) &&
+	    pm_hibernate_restored_cold() > 0) {
+		scoped_guard(mutex, &b->lock)
+			b->preload_refresh = true;
+	}
 	event = ane_fw_cold_sleep_event(event, ane_fw_sleep_warm(b));
 	if (event == PM_POST_SUSPEND) {
 		ane_fw_sleep_resume(b);
@@ -3319,6 +3364,7 @@ static int ane_fw_preload(struct ane_fw_backend *b)
 	}
 	/* Preserve every personalized DATA byte, including the iBoot TLV table. */
 	dma_wmb();
+	b->have_data_pin = have_data_pin;
 	memcpy(b->data_digest, data_pin, sizeof(b->data_digest));
 	ret = ane_fw_heap_tail(dva, size, ANE_FW_POOL_DVA, &tail, &tail_size);
 	if (ret || !tail_size)

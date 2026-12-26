@@ -4,10 +4,11 @@
 
 Extracts arm64_hibernate_layout_mix(), hibernate_mix_span(), and
 hibernate_boot_layout() from arch/arm64/kernel/hibernate.c alongside
-aura_hibernate_pfn_nosave(), aura_hibernate_range_nosave(), and
-aura_hibernate_layout() from drivers/soc/apple/aura-hibernate.c, and runs them
-against simulated T8103 and T6040 boot layouts with real KASLR shifts, EFI
-MEMBLOCK_NOMAP regions, and fail-closed negative controls.
+aura_hibernate_pfn_nosave(), aura_hibernate_range_nosave(),
+aura_hibernate_sep_layout() and aura_hibernate_layout() from
+drivers/soc/apple/aura-hibernate.c, and runs them against simulated T8103 and
+T6040 boot layouts with real KASLR shifts, EFI MEMBLOCK_NOMAP regions, a SEP
+session handed over by the boot loader, and fail-closed negative controls.
 
 Also runs aura_hibernate_block_init() with the platform check of
 kernel/power/hibernate.c: a Mac refuses images from the early initcall on, until
@@ -32,6 +33,7 @@ ARM64_NAMES = (
 AURA_NAMES = (
     'aura_hibernate_pfn_nosave',
     'aura_hibernate_range_nosave',
+    'aura_hibernate_sep_layout',
     'aura_hibernate_layout',
     'aura_fdt_read_cells',
     'aura_fdt_dma_ranges_identity',
@@ -44,6 +46,18 @@ CORE_NAMES = (
 )
 
 MUTATIONS = {
+    'sep-session-not-hashed': (
+        'return aura_hibernate_sep_layout(h);',
+        'return h;',
+    ),
+    'sep-session-presence-only': (
+        'for (i = 0; i < ARRAY_SIZE(props); i++) {\n\t\tv = of_get_property(np, props[i], &len);',
+        'for (i = 0; i < 0; i++) {\n\t\tv = of_get_property(np, props[i], &len);',
+    ),
+    'sep-session-iova-not-hashed': (
+        '"shmem-pa", "shmem-iova", "shmem-size",',
+        '"shmem-pa", "shmem-size",',
+    ),
     'hash-zero-rel': (
         'if (of_property_read_u64(np, "cpu-release-addr", &rel) || !rel)',
         'if (of_property_read_u64(np, "cpu-release-addr", &rel))',
@@ -52,6 +66,14 @@ MUTATIONS = {
         'kept = !memblock_is_map_memory(rel) ||\n'
         '\t\t       hibernate_platform_pfn_nosave(PHYS_PFN(rel));',
         'kept = hibernate_platform_pfn_nosave(PHYS_PFN(rel));',
+    ),
+    'release-address-by-value': (
+        'rel -= first_rel;',
+        ';',
+    ),
+    'release-address-presence-only': (
+        'rel -= first_rel;',
+        'rel = 1;',
     ),
     'mbox-nomap-not-kept': (
         'kept = aura_hibernate_range_nosave(mbox, mbox + 1);',
@@ -67,11 +89,11 @@ MUTATIONS = {
         'if (child != paddr || true)\n\t\t\t\treturn false;',
     ),
     'layout-not-required': (
-        '(!aura_layout_fixed || aura_sep_handoff)',
-        'aura_sep_handoff',
+        '(!aura_layout_fixed || (aura_sep_handoff && !aura_boot_dt))',
+        '(aura_sep_handoff && !aura_boot_dt)',
     ),
     'sep-handoff-ignored': (
-        '(!aura_layout_fixed || aura_sep_handoff)',
+        '(!aura_layout_fixed || (aura_sep_handoff && !aura_boot_dt))',
         '!aura_layout_fixed',
     ),
     'blocks-other-machines': (
@@ -157,8 +179,7 @@ static struct { unsigned long start, end; } aura_nosave[AURA_NOSAVE_MAX];
 static unsigned int aura_nosave_count;
 
 struct arm64_hibernate_layout {
-	bool have_base;
-	u64 base;
+	bool spin_table_moves;
 	u64 ex[2][2];
 	int nex;
 };
@@ -176,6 +197,8 @@ static bool hibernate_platform_pfn_nosave(unsigned long pfn)
 	       hibernate_platform->pfn_nosave(pfn);
 }
 
+#define AURA_SEP_HANDOFF "/chosen/aurora,sep-handoff"
+
 struct device_node {
 	bool is_chosen;
 	u64 hwid;
@@ -187,8 +210,18 @@ static struct device_node chosen_node = { .is_chosen = true };
 static bool chosen_present;
 static bool chosen_have_layout, chosen_have_dt, chosen_have_win, chosen_have_mbox;
 static u64 chosen_layout[2], chosen_dt, chosen_win[2], chosen_mbox;
-static bool mock_apple, mock_sep_handoff;
+static bool mock_apple;
 static u8 chosen_layout_be[16], chosen_dt_be[8], chosen_win_be[16];
+
+/* The session node: the buffer addresses, and what differs on every boot. */
+static struct device_node sep_node;
+static bool sep_present;
+static struct { const char *name; u64 val; } sep_props[] = {
+	{ "shmem-pa", 0x107db37c000ULL }, { "shmem-iova", 0x10000004000ULL },
+	{ "xarm-in-pa", 0x107db3bc000ULL }, { "mbl-pa", 0x107db3dc000ULL },
+	{ "sks-seq", 7 }, { "mbl-size", 1112 },
+};
+static u8 sep_prop_be[8];
 
 #define MAX_CPUS 16
 static struct device_node cpu_nodes[MAX_CPUS];
@@ -204,8 +237,8 @@ static struct device_node *of_find_node_by_path(const char *path)
 {
 	if (!strcmp(path, "/chosen") && chosen_present)
 		return &chosen_node;
-	if (!strcmp(path, "/chosen/aurora,sep-handoff") && mock_sep_handoff)
-		return &chosen_node;
+	if (!strcmp(path, AURA_SEP_HANDOFF) && sep_present)
+		return &sep_node;
 	return NULL;
 }
 
@@ -216,6 +249,17 @@ static void of_node_put(struct device_node *np)
 
 static const void *of_get_property(const struct device_node *np, const char *name, int *lenp)
 {
+	if (np == &sep_node) {
+		for (size_t i = 0; i < ARRAY_SIZE(sep_props); i++) {
+			if (strcmp(name, sep_props[i].name))
+				continue;
+			put_be64(sep_prop_be, sep_props[i].val);
+			if (lenp)
+				*lenp = sizeof(sep_prop_be);
+			return sep_prop_be;
+		}
+		return NULL;
+	}
 	if (!np || !np->is_chosen)
 		return NULL;
 	if (!strcmp(name, "aura,hibernate-layout") && chosen_have_layout) {
@@ -355,6 +399,7 @@ static const void *fdt_getprop(const void *fdt, int off, const char *name, int *
 u64 arm64_hibernate_layout_mix(u64 h, const void *p, size_t len);
 
 static bool aura_layout_fixed, aura_sep_handoff;
+static phys_addr_t aura_boot_dt;
 static bool (*hibernation_platform_blocked_fn)(void);
 static const char *hibernation_platform_blocked_reason;
 
@@ -380,6 +425,7 @@ static void reset_state(void)
 	chosen_have_dt = false;
 	chosen_have_win = false;
 	chosen_have_mbox = false;
+	sep_present = false;
 	hibernate_platform = &test_platform;
 }
 
@@ -516,9 +562,10 @@ static void setup_t6040_boot(int64_t delta, bool shift_exec_win)
 static void check_block(bool apple, bool sep_handoff)
 {
 	mock_apple = apple;
-	mock_sep_handoff = sep_handoff;
+	sep_present = sep_handoff;
 	aura_layout_fixed = false;
 	aura_sep_handoff = false;
+	aura_boot_dt = 0;
 	hibernation_platform_blocked_fn = NULL;
 	hibernation_platform_blocked_reason = NULL;
 	CHECK(aura_hibernate_block_init() == 0);
@@ -526,7 +573,7 @@ static void check_block(bool apple, bool sep_handoff)
 
 int main(void)
 {
-	u64 h0, hm1, h_nomap, h_omit_cpu0, h_bad;
+	u64 h0, hm1, h_nomap, h_omit_cpu0, h_table, h_sep, h_bad;
 
 	/* T8103 boot 0 vs boot -1 (real +0x534000 iBoot KASLR slide): must match. */
 	setup_t8103_boot(0, true, 0, false);
@@ -546,6 +593,13 @@ int main(void)
 	h_omit_cpu0 = hibernate_boot_layout();
 	CHECK(h_omit_cpu0 == h0);
 
+	/* The spin table moved as a whole against the mailbox (J815, 64 KiB): must match. */
+	setup_t8103_boot(0, true, 0, false);
+	for (int i = 1; i < 8; i++)
+		cpu_nodes[i].rel -= 0x10000;
+	h_table = hibernate_boot_layout();
+	CHECK(h_table == h0);
+
 	/* Fail closed: shifting a memblock region outside the fixed layout must mismatch. */
 	setup_t8103_boot(0, true, PAGE_SIZE, false);
 	h_bad = hibernate_boot_layout();
@@ -556,7 +610,7 @@ int main(void)
 	h_bad = hibernate_boot_layout();
 	CHECK(h_bad != h0);
 
-	/* Fail closed: changing a secondary CPU's offset from the S2R mailbox must mismatch. */
+	/* Fail closed: changing one secondary CPU's place in the spin table must mismatch. */
 	setup_t8103_boot(0, true, 0, false);
 	cpu_nodes[3].rel += 0x40;
 	h_bad = hibernate_boot_layout();
@@ -594,6 +648,25 @@ int main(void)
 	chosen_dt += 0x200000ULL;
 	h_bad = hibernate_boot_layout();
 	CHECK(h_bad != h0);
+
+	/* A session handed over on only one of the two boots must mismatch. */
+	setup_t8103_boot(0, true, 0, false);
+	sep_present = true;
+	h_sep = hibernate_boot_layout();
+	CHECK(h_sep != h0);
+
+	/* A session at the same addresses matches, whatever its counters and log say. */
+	sep_props[4].val = 12;
+	sep_props[5].val = 1240;
+	CHECK(hibernate_boot_layout() == h_sep);
+
+	/* Fail closed: a moved buffer, or the same one at another bus address, must mismatch. */
+	for (int i = 0; i < 4; i++) {
+		sep_props[i].val += PAGE_SIZE;
+		CHECK(hibernate_boot_layout() != h_sep);
+		sep_props[i].val -= PAGE_SIZE;
+	}
+	CHECK(hibernate_boot_layout() == h_sep);
 
 	/* T6040 CTXR execute window: outside-window slide matches; inside-window change fails. */
 	setup_t6040_boot(0, false);
@@ -670,13 +743,15 @@ int main(void)
 	aura_layout_fixed = true;
 	CHECK(!hibernation_platform_blocked());
 
-	/* A live SEP session keeps it refused even with a fixed layout. */
+	/* A handed-over SEP session also needs this boot's device tree, which describes it. */
 	check_block(true, true);
 	CHECK(hibernation_platform_blocked());
 	CHECK(!strcmp(hibernation_platform_blocked_reason,
-		      "the boot loader has already registered the SEP session"));
+		      "the SEP session of the resuming boot cannot be found from an image"));
 	aura_layout_fixed = true;
 	CHECK(hibernation_platform_blocked());
+	aura_boot_dt = 0x10000000000ULL;
+	CHECK(!hibernation_platform_blocked());
 
 	puts("PASS hibernate layout: KASLR-invariant inside fixed layout, fail-closed outside");
 	return 0;

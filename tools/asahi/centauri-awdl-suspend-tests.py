@@ -282,7 +282,7 @@ MUTATIONS = {
     'awdl-before-refusal': (
         "\tif (busy)\n\t\treturn -EBUSY;\n", "\t(void)busy;\n", "awdl_suspends == 0"),
     'no-recheck': (
-        "\tif (alpha_suspend_busy(wifi, wifi->wowlan_armed)) {\n"
+        "\tif (alpha_suspend_busy(wifi, allow_connected || wifi->wowlan_armed)) {\n"
         "\t\twifi->wowlan_armed = false;\n"
         "\t\twifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;\n"
         "\t\tmutex_unlock(&wifi->lock);\n"
@@ -312,7 +312,8 @@ def main():
     root = args.source_root or Path(__file__).resolve().parents[2]
     source = (root / "drivers/net/wireless/apple/centauri/centauri_wifi.c").read_text()
     production = "\n\n".join(block(source, name) for name in
-                              ("alpha_suspend_busy", "centauri_wifi_suspend_alpha",
+                              ("alpha_suspend_busy", "centauri_wifi_quiesce",
+                               "centauri_wifi_suspend_alpha",
                                "centauri_wifi_wowlan_sleeping", "centauri_wifi_suspend"))
     if args.mutation:
         old, new, _ = MUTATIONS[args.mutation]

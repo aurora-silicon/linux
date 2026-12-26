@@ -27,6 +27,9 @@ const PREBOOT_UUID_PROP: &CStr = c"apfs-preboot-uuid";
 const NO_SENSOR_PROP: &CStr = c"apple,no-biometric-sensor";
 const FIRMWARE_GATED_SENSOR_PROP: &CStr = c"apple,firmware-gated-biometric-sensor";
 
+/// Larger than any property of the session; the longest is `discovered-messages`.
+const HANDOFF_PROP_MAX: usize = 1024;
+
 pub(crate) struct DtNode(*mut bindings::device_node);
 
 impl DtNode {
@@ -641,6 +644,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_readable_tree_decides_about_the_session() {
+        assert_eq!(boot_tree(0), Ok(BootTree::Session));
+        assert_eq!(boot_tree(ENOENT.to_errno()), Ok(BootTree::NoSession));
+        assert_eq!(boot_tree(ENODEV.to_errno()), Ok(BootTree::Unavailable));
+        for e in [EINVAL, ENOMEM] {
+            assert!(boot_tree(e.to_errno()).is_err());
+        }
+    }
+
+    #[test]
     fn firmware_gated_disabled_controller_marks_sensor_absent() {
         assert!(sensor_controller_refused_for(true, false));
         assert!(biometric_sensor_absent(false, true));
@@ -669,11 +682,63 @@ mod tests {
     }
 }
 
+extern "C" {
+    fn sep_boot_handoff_prop(name: *const c_char, buf: *mut u8, size: c_int) -> c_int;
+}
+
+/// A property of the session in the running boot's own device tree.
+fn boot_handoff_prop(name: &CStr) -> Result<KVec<u8>> {
+    let mut buf = KVec::from_elem(0u8, HANDOFF_PROP_MAX, GFP_KERNEL)?;
+    // SAFETY: the name is NUL-terminated and buf is writable for its length.
+    let len =
+        unsafe { sep_boot_handoff_prop(name.as_char_ptr(), buf.as_mut_ptr(), buf.len() as c_int) };
+    // As in `DtNode::bytes`.
+    if name == c"discovered-messages" && len == -(bindings::ENODATA as c_int) {
+        buf.truncate(0);
+        return Ok(buf);
+    }
+    buf.truncate(to_result(len).map(|()| len as usize)?);
+    if buf.is_empty() && name != c"discovered-messages" {
+        return Err(EINVAL);
+    }
+    Ok(buf)
+}
+
+/// What the running boot's own device tree says about a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BootTree {
+    /// The boot loader does not leave the tree where a restored kernel finds it.
+    Unavailable,
+    /// The boot loader did not attach to the enclave.
+    NoSession,
+    Session,
+}
+
+fn boot_tree(ret: c_int) -> Result<BootTree> {
+    match -ret {
+        0 => Ok(BootTree::Session),
+        e if e == bindings::ENODEV as c_int => Ok(BootTree::Unavailable),
+        e if e == bindings::ENOENT as c_int => Ok(BootTree::NoSession),
+        // A tree that cannot be read says nothing about the enclave.
+        _ => Err(EINVAL),
+    }
+}
+
 /// Absence is the legacy boot path. Never treat a malformed handoff as absent.
 pub(crate) fn sep_handoff() -> Result<Option<crate::handoff::SepHandoff>> {
-    // A cold restore must attach from scratch, even if /chosen survived.
-    if crate::pm::handoff_invalidated() {
-        return Ok(None);
+    // After a resume from disk /chosen still describes the session of the boot
+    // that wrote the image; the one to take over is in the resuming boot's own
+    // tree. On any other boot the two agree. Where the boot loader does not
+    // leave its tree in place, hibernation is refused with a session, so
+    // /chosen is this boot's.
+    // SAFETY: a NULL name only looks for the node, and nothing is written.
+    let ret = unsafe { sep_boot_handoff_prop(core::ptr::null(), core::ptr::null_mut(), 0) };
+    match boot_tree(ret)? {
+        BootTree::Session => {
+            return crate::handoff::SepHandoff::parse(boot_handoff_prop).map(Some);
+        }
+        BootTree::NoSession => return Ok(None),
+        BootTree::Unavailable => {}
     }
     // SAFETY: the path is NUL-terminated and a returned reference belongs to us.
     let raw = unsafe {
