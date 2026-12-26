@@ -110,7 +110,7 @@ pub(crate) use sep_ool::{
 pub(crate) use sep_scrd::{ScrdProbe, SCRD_TIMEOUT_MS};
 pub(crate) use sep_work::{
     cancel_arc_delayed_work, cancel_arc_work, publish_slot, ENROL_WORK_ID, LATE_ATTACH_WORK_ID,
-    PNON_WORK_ID, SETTLE_WORK_ID, STAC_WORK_ID, VERIFY_WORK_ID,
+    PNON_WORK_ID, SCRD_CLEANUP_WORK_ID, SETTLE_WORK_ID, STAC_WORK_ID, VERIFY_WORK_ID,
 };
 use sep_xarm::XarmState;
 
@@ -888,6 +888,9 @@ struct SepData {
 
     #[pin]
     pnon_work: Work<SepData, PNON_WORK_ID>,
+
+    #[pin]
+    scrd_cleanup_work: Work<SepData, SCRD_CLEANUP_WORK_ID>,
 }
 
 impl_has_work! {
@@ -896,6 +899,7 @@ impl_has_work! {
     impl HasWork<Self, VERIFY_WORK_ID> for SepData { self.verify_work }
     impl HasWork<Self, STAC_WORK_ID> for SepData { self.stac_work }
     impl HasWork<Self, PNON_WORK_ID> for SepData { self.pnon_work }
+    impl HasWork<Self, SCRD_CLEANUP_WORK_ID> for SepData { self.scrd_cleanup_work }
 }
 
 impl_has_delayed_work! {
@@ -1267,6 +1271,7 @@ impl SepData {
                 late_attach_work <- new_delayed_work!("SepData::late_attach_work"),
                 stac_work <- new_work!("SepData::stac_work"),
                 pnon_work <- new_work!("SepData::pnon_work"),
+                scrd_cleanup_work <- new_work!("SepData::scrd_cleanup_work"),
             }),
             GFP_KERNEL,
         )
@@ -1598,7 +1603,7 @@ impl SepData {
         mbox.send(msg, false)
     }
 
-    fn drain(&self) -> u32 {
+    fn drain(self: &Arc<Self>) -> u32 {
         let mut n: u32 = 0;
         while let Some(msg) = self.rx.pop() {
             // Stamp before dispatch so a settle tick that observes an endpoint
@@ -1623,7 +1628,7 @@ impl SepData {
         self.endpoints.lock().eps.len()
     }
 
-    fn dispatch(&self, msg: Message) {
+    fn dispatch(self: &Arc<Self>, msg: Message) {
         let f = proto::decode(&msg);
 
         match f.ep {
@@ -1775,9 +1780,10 @@ impl SepData {
         // running work can re-queue a downstream item or publish a chardev /
         // hwrng after teardown:
         //   mbox (dropped above) -> rx_work -> settle_work -> stac_work, pnon_work
+        //   mbox (dropped above) -> rx_work -> scrd_cleanup_work
         //   bio_dev (dropped above) -> enrol_work, verify_work, late_attach_work
         //   pm (unregistered above) -> stac_work
-        // SAFETY: all seven pointers refer to pinned work fields inside `self`
+        // SAFETY: all eight pointers refer to pinned work fields inside `self`
         // that are only enqueued with `Arc<SepData>`; the caller holds a live
         // `Arc<SepData>` across `remove()`.
         let owner = core::ptr::from_ref(self);
@@ -1810,7 +1816,12 @@ impl SepData {
                 owner,
                 DelayedWork::raw_as_work(core::ptr::addr_of!(self.late_attach_work)).cast(),
             );
+            cancel_arc_work(
+                owner,
+                Work::raw_get(core::ptr::addr_of!(self.scrd_cleanup_work)).cast(),
+            );
         }
+        self.scrd_probe.lock().wipe_pending_deletes();
 
         // Unregister hwrng and any chardev that `settle_work` could have
         // published before `shutting_down` was observed; no producer can run
