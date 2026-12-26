@@ -56,6 +56,14 @@ void *apple_dart_dcp_dispext_scanout_alloc(struct device *piodma, size_t size, u
 /* Map an existing SID0 scanout surface's pages into a peer external display DART's SID0. */
 int apple_dart_dcp_dispext_scanout_map_peer(struct device *src_piodma, u64 src_dva,
 					    struct device *peer_piodma, u64 *peer_dva);
+/* Reserve/unreserve SID0 arena slices without allocating backing pages yet. */
+int apple_dart_dcp_dispext_scanout_reserve(struct device *piodma, size_t size, u64 *dva);
+int apple_dart_dcp_dispext_scanout_unreserve(struct device *piodma, u64 dva);
+/* Populate a reserved SID0 arena slot with zeroed pages (Normal-NC CPU view). */
+void *apple_dart_dcp_dispext_scanout_populate(struct device *piodma, u64 dva, size_t size);
+/* Map an existing SID0 scanout surface's pages into a peer's reserved SID0 slot. */
+int apple_dart_dcp_dispext_scanout_map_peer_reserved(struct device *src_piodma, u64 src_dva,
+						     struct device *peer_piodma, u64 peer_dva);
 /* An adopted external display DART's state after its power-up; reads only. */
 int apple_dart_dcp_dispext_state(struct device_node *consumer);
 /*
@@ -161,6 +169,31 @@ static inline void *apple_dart_dcp_dispext_scanout_alloc(struct device *piodma, 
 static inline int apple_dart_dcp_dispext_scanout_map_peer(struct device *src_piodma, u64 src_dva,
 							  struct device *peer_piodma,
 							  u64 *peer_dva)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_dart_dcp_dispext_scanout_reserve(struct device *piodma, size_t size,
+							 u64 *dva)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_dart_dcp_dispext_scanout_unreserve(struct device *piodma, u64 dva)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void *apple_dart_dcp_dispext_scanout_populate(struct device *piodma, u64 dva,
+							    size_t size)
+{
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
+static inline int apple_dart_dcp_dispext_scanout_map_peer_reserved(struct device *src_piodma,
+								   u64 src_dva,
+								   struct device *peer_piodma,
+								   u64 peer_dva)
 {
 	return -EOPNOTSUPP;
 }

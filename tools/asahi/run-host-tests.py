@@ -766,7 +766,8 @@ ASAHI_TESTS = {
     'apple-dart-dispext-window-tests.py': [([], PASS)]
         + mutations('--mutation', ('single-slice-only', 'allow-second-slice-dva',
                                    'skip-second-slice-unmap', 'claim-before-alloc',
-                                   'peer-allow-same-dart'), []),
+                                   'peer-allow-same-dart', 'reserve-no-claim',
+                                   'populate-clears-reserved-on-oom'), []),
     'apple-dcp-m4-peer-tests.py': [([], PASS)]
         + mutations('--mutation', ('width-only', 'no-concurrent-oob'), []),
     'apple-dcp-m4-peer-idle-tests.py': [([], PASS)]

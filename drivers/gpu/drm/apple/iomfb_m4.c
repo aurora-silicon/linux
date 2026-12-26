@@ -1124,11 +1124,12 @@ struct dcp_m4_runtime {
 	struct dcp_m4_frame ext_buf[2];
 	bool ext_buf_stale[2];
 	bool ext_buf_pending; /* the mode is set, its surfaces are not yet */
-	/* Dual-pipe peer SID0 mappings of primary's ext_buf[0..1] (same physical pages). */
+	/* Dual-pipe peer SID0 reservations/mappings of primary's ext_buf[0..1]. */
 	u64 ext_peer_buf_dva[2];
 	u64 ext_peer_buf_src[2];
+	size_t ext_peer_buf_size[2];
 	bool ext_peer_buf_pending;
-	bool ext_peer_buf_ready; /* set on peer runtime once copy fallback slices are mapped */
+	bool ext_peer_buf_ready; /* set on peer runtime once copy fallback slices are reserved */
 	struct dcp_m4_peer_dsc *peer_dsc;
 	bool peer_dsc_trigger;
 	unsigned int ext_back;
@@ -5271,13 +5272,14 @@ static int dcp_m4_ext_scanout_gate(struct iomfb_m4 *dcp)
 }
 
 /*
- * Two host-written XRGB8888 surfaces in the display DART's SID0: sized once
- * for 3840x2160 (one 32-MiB slice) for modes up to 4K, or 5120x2880 (two
- * contiguous 32-MiB slices) once a larger mode is requested, and reused for
- * every smaller mode so that mode changes do not exhaust the SID0 arena. Both
- * are stale: the next two frames are copied whole.
+ * Reserve two SID0 arena slots for XRGB8888 copy fallback without allocating
+ * backing pages yet: sized once for 3840x2160 (one 32-MiB slice) for modes up
+ * to 4K, or 5120x2880 (two contiguous 32-MiB slices) once a larger mode is
+ * requested, and reused for every smaller mode so that mode changes do not
+ * exhaust the SID0 arena. Backing pages are allocated lazily in
+ * dcp_m4_ext_drm_buffers() only if a copy-fallback frame is presented.
  */
-static int dcp_m4_ext_drm_buffers(struct dcp_m4_runtime *r)
+static int dcp_m4_ext_drm_reserve(struct dcp_m4_runtime *r)
 {
 	struct iomfb_m4 *dcp = r->dcp;
 	u32 width = r->ext_width, height = r->ext_height;
@@ -5297,16 +5299,22 @@ static int dcp_m4_ext_drm_buffers(struct dcp_m4_runtime *r)
 	for (unsigned int i = 0; i < 2; i++) {
 		struct dcp_m4_frame *f = &r->ext_buf[i];
 
-		if (!r->ext_buf_cpu[i] || f->backing_size < (u64)stride * height) {
+		if (!f->dva || f->backing_size < (u64)stride * height) {
 			u64 dva = 0;
-			void *cpu = apple_dart_dcp_dispext_scanout_alloc(&dcp->piodma->dev, size,
-									 &dva);
 
-			dev_dbg(dcp->dev, "copy surface %u: %zu bytes in SID0 at IOVA %#llx: %d\n",
-				i, size, dva, PTR_ERR_OR_ZERO(cpu));
-			if (IS_ERR(cpu))
-				return PTR_ERR(cpu);
-			r->ext_buf_cpu[i] = cpu;
+			if (f->dva && !r->ext_buf_cpu[i]) {
+				apple_dart_dcp_dispext_scanout_unreserve(&dcp->piodma->dev,
+									 f->dva);
+				f->dva = 0;
+				f->backing_size = 0;
+			}
+			ret = apple_dart_dcp_dispext_scanout_reserve(&dcp->piodma->dev, size,
+								     &dva);
+			dev_dbg(dcp->dev, "copy slot %u: %zu bytes in SID0 at IOVA %#llx: %d\n",
+				i, size, dva, ret);
+			if (ret)
+				return ret;
+			r->ext_buf_cpu[i] = NULL;
 			f->dva = dva;
 			f->backing_size = size;
 		}
@@ -5321,6 +5329,37 @@ static int dcp_m4_ext_drm_buffers(struct dcp_m4_runtime *r)
 		r->ext_buf_stale[i] = true;
 	}
 	r->ext_prev_damage = DRM_RECT_INIT(0, 0, width, height);
+	return 0;
+}
+
+/* Populate the reserved SID0 copy-surface slots on first copy fallback. */
+static int dcp_m4_ext_drm_buffers(struct dcp_m4_runtime *r)
+{
+	struct iomfb_m4 *dcp = r->dcp;
+	int ret;
+
+	if (r->ext_buf_cpu[0] && r->ext_buf_cpu[1])
+		return 0;
+	ret = dcp_m4_ext_scanout_ok(dcp, "DRM copy buffers");
+	if (ret)
+		return ret;
+	for (unsigned int i = 0; i < 2; i++) {
+		struct dcp_m4_frame *f = &r->ext_buf[i];
+		void *cpu;
+
+		if (r->ext_buf_cpu[i])
+			continue;
+		if (!f->dva || !f->backing_size)
+			return -ENODEV;
+		cpu = apple_dart_dcp_dispext_scanout_populate(&dcp->piodma->dev, f->dva,
+							      f->backing_size);
+		dev_dbg(dcp->dev, "copy surface %u: %llu bytes in SID0 at IOVA %#llx: %d\n",
+			i, f->backing_size, f->dva, PTR_ERR_OR_ZERO(cpu));
+		if (IS_ERR(cpu))
+			return PTR_ERR(cpu);
+		r->ext_buf_cpu[i] = cpu;
+		r->ext_buf_stale[i] = true;
+	}
 	return 0;
 }
 
@@ -5529,7 +5568,7 @@ int iomfb_m4_ext_enable(struct apple_dcp *owner, const struct iomfb_m4_ext_ids *
 	r->ext_hold_probe = !!r->ext_hold_id;
 	/* Without the display DART now (D572(0)), the first frame prepares them. */
 	r->ext_buf_pending = true;
-	ret = dcp_m4_ext_drm_buffers(r);
+	ret = dcp_m4_ext_drm_reserve(r);
 	if (!ret)
 		r->ext_buf_pending = false;
 	else if (dcp_m4_ext_scanout_gate(dcp))
@@ -5537,7 +5576,7 @@ int iomfb_m4_ext_enable(struct apple_dcp *owner, const struct iomfb_m4_ext_ids *
 	if (!ret && peer && READ_ONCE(dcp->peer_active)) {
 		r->ext_peer_buf_pending = true;
 		if (!r->ext_buf_pending) {
-			ret = dcp_m4_peer_drm_buffers(r, peer_r);
+			ret = dcp_m4_peer_drm_reserve(r, peer_r);
 			if (!ret)
 				r->ext_peer_buf_pending = false;
 			else if (dcp_m4_ext_scanout_gate(peer))
@@ -5664,7 +5703,7 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 	 * display DART is on, PIODMA included. Only a DART still off retries.
 	 */
 	if (r->ext_buf_pending) {
-		ret = READ_ONCE(dcp->ext_dart_down) ? -EAGAIN : dcp_m4_ext_drm_buffers(r);
+		ret = READ_ONCE(dcp->ext_dart_down) ? -EAGAIN : dcp_m4_ext_drm_reserve(r);
 		if (ret != -EAGAIN || !READ_ONCE(dcp->ext_dart_down))
 			r->ext_buf_pending = false;
 		if (ret)
@@ -5676,7 +5715,7 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 	if (peer) {
 		if (r->ext_peer_buf_pending) {
 			ret = READ_ONCE(peer->ext_dart_down) ? -EAGAIN :
-				dcp_m4_peer_drm_buffers(r, peer_r);
+				dcp_m4_peer_drm_reserve(r, peer_r);
 			if (ret != -EAGAIN || !READ_ONCE(peer->ext_dart_down))
 				r->ext_peer_buf_pending = false;
 			if (ret)
@@ -5730,11 +5769,21 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 		r->ext_buf_stale[1] = true;
 		back = r->ext_back;
 	}
+	/* Copy fallback: populate reserved copy-surface backing only now. */
+	ret = dcp_m4_ext_drm_buffers(r);
+	if (ret)
+		goto out;
+	if (peer) {
+		ret = dcp_m4_peer_drm_buffers(r, peer_r);
+		if (ret)
+			goto out;
+	}
 	f = &r->ext_buf[back];
 	cpu = r->ext_buf_cpu[back];
 	ret = -ENODEV;
 	if (!cpu || f->width != r->ext_width || f->height != r->ext_height ||
-	    pitch < f->width * 4 || (peer && !r->ext_peer_buf_dva[back]))
+	    pitch < f->width * 4 ||
+	    (peer && (!r->ext_peer_buf_dva[back] || r->ext_peer_buf_src[back] != f->dva)))
 		goto out;
 	full = DRM_RECT_INIT(0, 0, f->width, f->height);
 	cur = *damage;
@@ -5960,10 +6009,10 @@ static int dcp_m4_ext_win_get(struct dcp_m4_runtime *r, const struct iomfb_m4_ex
 		    (pick < 0 || r->ext_win[i].cap < r->ext_win[pick].cap))
 			pick = i;
 	/*
-	 * A new slice only once the copy surfaces have theirs: the copy
+	 * A new slice only once the copy surfaces have reserved theirs: the copy
 	 * fallback must never find the arena used up by windows.
 	 */
-	for (int i = 0; pick < 0 && ((r->ext_buf_cpu[0] && r->ext_buf_cpu[1]) ||
+	for (int i = 0; pick < 0 && ((r->ext_buf[0].dva && r->ext_buf[1].dva) ||
 				     r->ext_peer_buf_ready) &&
 	     i < DCP_M4_EXT_WINDOWS; i++) {
 		u64 dva;
@@ -6264,17 +6313,18 @@ int iomfb_m4_ext_present_direct(struct apple_dcp *owner, const struct iomfb_m4_e
 			goto out;
 	}
 	/*
-	 * The copy surfaces an enable deferred (D572(0) then), before any
-	 * window takes a slice: the copy fallback keeps its own.
+	 * The copy-surface IOVA slots an enable deferred (D572(0) then), before
+	 * any window takes a slice: the copy fallback keeps its own without
+	 * allocating backing pages while scanout stays direct.
 	 */
 	if (r->ext_buf_pending) {
-		ret = dcp_m4_ext_drm_buffers(r);
+		ret = dcp_m4_ext_drm_reserve(r);
 		r->ext_buf_pending = !!ret;
 		if (ret)
 			goto out;
 	}
 	if (peer && r->ext_peer_buf_pending) {
-		ret = dcp_m4_peer_drm_buffers(r, peer_r);
+		ret = dcp_m4_peer_drm_reserve(r, peer_r);
 		r->ext_peer_buf_pending = !!ret;
 		if (ret)
 			goto out;
