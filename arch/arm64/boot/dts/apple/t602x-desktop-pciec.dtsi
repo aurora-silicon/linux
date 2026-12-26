@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * All four die 0 ports can start without a loader handoff. PCIe-C
+ * preserves a successful handoff and checks the DART before a cold
+ * start. Ports 0 to 2 already have the DART data in t602x-dieX.dtsi.
+ */
+
+&apciec0 {
+	apple,pciec-kernel-init;
+};
+
+&apciec1 {
+	apple,pciec-kernel-init;
+};
+
+&apciec2 {
+	apple,pciec-kernel-init;
+};
+
+&apciec3_dart {
+#include "t602x-pciec-dart-tunables.dtsi"
+};
+
+&apciec3 {
+	apple,pciec-kernel-init;
+};
