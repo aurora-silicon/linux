@@ -444,6 +444,7 @@ static void port_power_test_hold(struct kunit *test)
 
 	usb_lock_device(t->ss_root);
 	KUNIT_EXPECT_EQ(test, usb_hub_port_power_off(t->ss_root, 1), 0);
+	KUNIT_EXPECT_TRUE(test, ss->ss_handover_seen);
 	KUNIT_EXPECT_EQ(test, ss->ss_handover_generation, handover + 1);
 	KUNIT_EXPECT_FALSE(test, port_power_test_powered(t->shared_hcd));
 
@@ -1332,7 +1333,252 @@ static void port_power_test_late_ss_handover(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, usb_port_may_queue_ss_reconnect(port, next));
 }
 
+/*
+ * Replay of the Neo (J700) VIA VL822 dock storms (klog.txt 2026-12-24/25):
+ *  - Storm 2 (25 Dec 18:34..18:37, 38 cycles at 5 s): one late-SS reconnect on
+ *    a physical connection, followed 1 s later by both SS and USB2 dropping,
+ *    USB2 bouncing twice, and SS re-enumerating at t+3s/t+4s/t+5s. Must fire
+ *    at most once on that physical connection (not 38 times).
+ *  - Storm 1 (24 Dec 21:58..22:00): dock had already done its boot reconnect;
+ *    a brownout drops both halves without a physical unplug, then SS flaps
+ *    multiple times. Must fire 0 times during the storm.
+ */
+static void port_power_test_late_ss_storm_replay(struct kunit *test)
+{
+	struct usb_port *port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	struct usb_port *peer = kunit_kzalloc(test, sizeof(*peer), GFP_KERNEL);
+	struct usb_device *hs = kunit_kzalloc(test, sizeof(*hs), GFP_KERNEL);
+	struct usb_device *ss = kunit_kzalloc(test, sizeof(*ss), GFP_KERNEL);
+	struct device_node *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	unsigned long t = 1000 * HZ;
+	unsigned int reconnects = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, peer);
+	KUNIT_ASSERT_NOT_NULL(test, hs);
+	KUNIT_ASSERT_NOT_NULL(test, ss);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
+
+	hs->state = USB_STATE_CONFIGURED;
+	hs->speed = USB_SPEED_HIGH;
+	hs->descriptor.bDeviceClass = USB_CLASS_HUB;
+	ss->state = USB_STATE_CONFIGURED;
+	ss->speed = USB_SPEED_SUPER_PLUS;
+	ss->descriptor.bDeviceClass = USB_CLASS_HUB;
+
+	port->child = hs;
+	port->peer = peer;
+	port->connector_node = connector;
+	peer->child = ss;
+	peer->is_superspeed = true;
+	peer->connector_node = connector;
+	peer->peer = port;
+	peer->ss_handover_seen = true;
+	peer->ss_handover_generation = 1;
+
+	/* Storm 2 replay: 38 consecutive 5-second cycles on one physical plug. */
+	for (int cycle = 0; cycle < 38; cycle++) {
+		if (usb_port_may_queue_ss_reconnect_at(port, ss, t) &&
+		    usb_port_needs_ss_reconnect_at(port, hs, ss, t)) {
+			reconnects++;
+			usb_port_ss_reconnect_record(port, peer->ss_handover_generation, t, t);
+			/* t+0.5s: USB2 returns from our power-on, consuming pending. */
+			usb_port_ss_reconnect_event_at(port, USB_PORT_STAT_CONNECTION,
+						       USB_PORT_STAT_C_CONNECTION, t + HZ / 2);
+		}
+		/* t+1s: dock drops both SS and USB2, USB2 immediately bounces. */
+		usb_port_ss_disconnect_event(peer, t + HZ);
+		usb_port_ss_reconnect_event_at(port, 0, USB_PORT_STAT_C_CONNECTION, t + HZ);
+		usb_port_ss_reconnect_event_at(port, USB_PORT_STAT_CONNECTION,
+					       USB_PORT_STAT_C_CONNECTION, t + HZ);
+		/* t+2s: USB2 drops a second time. */
+		usb_port_ss_reconnect_event_at(port, 0, USB_PORT_STAT_C_CONNECTION, t + 2 * HZ);
+		/* t+3s: USB2 returns; SS connects and immediately drops again. */
+		usb_port_ss_reconnect_event_at(port, USB_PORT_STAT_CONNECTION,
+					       USB_PORT_STAT_C_CONNECTION, t + 3 * HZ);
+		usb_port_ss_disconnect_event(peer, t + 3 * HZ);
+		/* t+5s: SS finishes HUB_INIT3 and probes hub_reconnect_ss_peer(). */
+		t += 5 * HZ;
+	}
+	KUNIT_EXPECT_EQ(test, reconnects, 1U);
+	KUNIT_EXPECT_FALSE(test, usb_port_may_queue_ss_reconnect_at(port, ss, t));
+	KUNIT_EXPECT_FALSE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t));
+
+	/* After 60 s quiet + a real physical unplug/replug, one reconnect works again. */
+	t += USB_SS_RECONNECT_STABLE_TIME;
+	peer->ss_handover_generation++;
+	KUNIT_EXPECT_TRUE(test, usb_port_may_queue_ss_reconnect_at(port, ss, t));
+	KUNIT_EXPECT_TRUE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t));
+	usb_port_ss_reconnect_record(port, peer->ss_handover_generation, t, t);
+	usb_port_ss_reconnect_event_at(port, USB_PORT_STAT_CONNECTION,
+				       USB_PORT_STAT_C_CONNECTION, t + HZ / 2);
+
+	/* Storm 1 replay: 27 min later dock browns out on the same physical plug. */
+	t += 27 * 60 * HZ;
+	usb_port_ss_disconnect_event(peer, t);
+	usb_port_ss_reconnect_event_at(port, 0, USB_PORT_STAT_C_CONNECTION, t);
+	usb_port_ss_reconnect_event_at(port, USB_PORT_STAT_CONNECTION,
+				       USB_PORT_STAT_C_CONNECTION, t + 2 * HZ);
+	KUNIT_EXPECT_FALSE(test, usb_port_may_queue_ss_reconnect_at(port, ss, t + 3 * HZ));
+	KUNIT_EXPECT_FALSE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t + 3 * HZ));
+}
+
+/* Flapping SS link blocks reconnects even across new PHY handovers. */
+static void port_power_test_late_ss_flapping(struct kunit *test)
+{
+	struct usb_port *port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	struct usb_port *peer = kunit_kzalloc(test, sizeof(*peer), GFP_KERNEL);
+	struct usb_device *hs = kunit_kzalloc(test, sizeof(*hs), GFP_KERNEL);
+	struct usb_device *ss = kunit_kzalloc(test, sizeof(*ss), GFP_KERNEL);
+	struct device_node *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	unsigned long t = 500 * HZ;
+
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, peer);
+	KUNIT_ASSERT_NOT_NULL(test, hs);
+	KUNIT_ASSERT_NOT_NULL(test, ss);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
+
+	hs->state = USB_STATE_CONFIGURED;
+	hs->speed = USB_SPEED_HIGH;
+	hs->descriptor.bDeviceClass = USB_CLASS_HUB;
+	ss->state = USB_STATE_CONFIGURED;
+	ss->speed = USB_SPEED_SUPER_PLUS;
+	ss->descriptor.bDeviceClass = USB_CLASS_HUB;
+
+	port->child = hs;
+	port->peer = peer;
+	port->connector_node = connector;
+	peer->child = ss;
+	peer->is_superspeed = true;
+	peer->connector_node = connector;
+	peer->peer = port;
+	peer->ss_handover_seen = true;
+	peer->ss_handover_generation = 1;
+
+	/* An intentional PHY power-off (held_off) does not count as flapping. */
+	peer->held_off = true;
+	usb_port_ss_disconnect_event(peer, t);
+	usb_port_ss_disconnect_event(peer, t + HZ);
+	peer->held_off = false;
+	KUNIT_EXPECT_FALSE(test, usb_port_ss_is_flapping(peer, t + HZ));
+
+	/* A single unexpected SS drop (e.g. unplug racing tipd) is not flapping yet. */
+	usb_port_ss_disconnect_event(peer, t + 2 * HZ);
+	KUNIT_EXPECT_FALSE(test, usb_port_ss_is_flapping(peer, t + 3 * HZ));
+	KUNIT_EXPECT_TRUE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t + 3 * HZ));
+
+	/* A second unexpected SS drop inside 30 s declares flapping and blocks reconnect. */
+	usb_port_ss_disconnect_event(peer, t + 4 * HZ);
+	KUNIT_EXPECT_TRUE(test, usb_port_ss_is_flapping(peer, t + 5 * HZ));
+	peer->ss_handover_generation++;
+	KUNIT_EXPECT_FALSE(test, usb_port_may_queue_ss_reconnect_at(port, ss, t + 5 * HZ));
+	KUNIT_EXPECT_FALSE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t + 5 * HZ));
+
+	/* Still blocked 29 s after the last drop; clears at 30 s. */
+	KUNIT_EXPECT_TRUE(test, usb_port_ss_is_flapping(peer, t + 4 * HZ + USB_SS_FLAP_WINDOW - 1));
+	KUNIT_EXPECT_FALSE(test, usb_port_ss_is_flapping(peer, t + 4 * HZ + USB_SS_FLAP_WINDOW));
+	KUNIT_EXPECT_TRUE(test, usb_port_needs_ss_reconnect_at(port, hs, ss,
+							       t + 4 * HZ + USB_SS_FLAP_WINDOW));
+
+	/* A single SS drop within 5 s of our own reconnect immediately marks SS flapping. */
+	t += 100 * HZ;
+	usb_port_ss_reconnect_record(port, peer->ss_handover_generation, t, t);
+	usb_port_ss_disconnect_event(peer, t + HZ);
+	KUNIT_EXPECT_TRUE(test, usb_port_ss_is_flapping(peer, t + 2 * HZ));
+
+	/* An SS drop during the 200 ms USB2 power-off window also marks SS flapping. */
+	t += 100 * HZ;
+	peer->ss_handover_generation++;
+	peer->ss_disconnect_seen = false;
+	peer->ss_flap_count = 0;
+	usb_port_ss_disconnect_event(peer, t + HZ / 10);
+	usb_port_ss_reconnect_record(port, peer->ss_handover_generation, t, t + HZ / 5);
+	KUNIT_EXPECT_TRUE(test, usb_port_ss_is_flapping(peer, t + HZ));
+}
+
+/* Exponential backoff bounds repeated handovers and resets after stability. */
+static void port_power_test_late_ss_backoff(struct kunit *test)
+{
+	struct usb_port *port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	struct usb_port *peer = kunit_kzalloc(test, sizeof(*peer), GFP_KERNEL);
+	struct usb_device *hs = kunit_kzalloc(test, sizeof(*hs), GFP_KERNEL);
+	struct usb_device *ss = kunit_kzalloc(test, sizeof(*ss), GFP_KERNEL);
+	struct device_node *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	unsigned long t = ULONG_MAX - 15 * HZ; /* Exercise jiffies wraparound too. */
+	const unsigned long expected[] = {
+		10 * HZ, 20 * HZ, 40 * HZ, 80 * HZ, 160 * HZ, 300 * HZ, 300 * HZ
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, peer);
+	KUNIT_ASSERT_NOT_NULL(test, hs);
+	KUNIT_ASSERT_NOT_NULL(test, ss);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
+
+	hs->state = USB_STATE_CONFIGURED;
+	hs->speed = USB_SPEED_HIGH;
+	hs->descriptor.bDeviceClass = USB_CLASS_HUB;
+	ss->state = USB_STATE_CONFIGURED;
+	ss->speed = USB_SPEED_SUPER_PLUS;
+	ss->descriptor.bDeviceClass = USB_CLASS_HUB;
+
+	port->child = hs;
+	port->peer = peer;
+	port->connector_node = connector;
+	peer->child = ss;
+	peer->is_superspeed = true;
+	peer->connector_node = connector;
+	peer->peer = port;
+	peer->ss_handover_seen = true;
+	peer->ss_handover_generation = 1;
+
+	/* Cold boot (gen 0) secondary bounce inside 5 s must not clear ss_reconnected. */
+	peer->ss_handover_seen = false;
+	peer->ss_handover_generation = 0;
+	usb_port_ss_reconnect_record(port, 0, t, t);
+	usb_port_ss_reconnect_event_at(port, USB_PORT_STAT_CONNECTION,
+				       USB_PORT_STAT_C_CONNECTION, t + HZ / 2);
+	usb_port_ss_reconnect_event_at(port, 0, USB_PORT_STAT_C_CONNECTION, t + HZ);
+	KUNIT_EXPECT_TRUE(test, port->ss_reconnected);
+	KUNIT_EXPECT_TRUE(test, usb_port_ss_reconnect_backed_off(port, t + 5 * HZ));
+
+	/* Reset to test full exponential backoff ladder across repeated handovers. */
+	port->ss_reconnected = false;
+	port->ss_reconnect_attempted = false;
+	port->ss_reconnect_backoff = 0;
+	peer->ss_handover_seen = true;
+	peer->ss_handover_generation = 1;
+
+	for (size_t i = 0; i < ARRAY_SIZE(expected); i++) {
+		KUNIT_EXPECT_TRUE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t));
+		usb_port_ss_reconnect_record(port, peer->ss_handover_generation, t, t);
+		KUNIT_EXPECT_EQ(test, port->ss_reconnect_backoff, expected[i]);
+
+		/* A new handover before backoff expires stays suppressed. */
+		peer->ss_handover_generation++;
+		KUNIT_EXPECT_FALSE(test, usb_port_may_queue_ss_reconnect_at(port, ss,
+									    t + expected[i] - 1));
+		/* At >= 60 s, keep a single SS drop in window so backoff reaches the cap. */
+		if (expected[i] >= USB_SS_RECONNECT_STABLE_TIME) {
+			peer->ss_last_disconnect = t + expected[i] - 10 * HZ;
+			peer->ss_disconnect_seen = true;
+			peer->ss_flap_count = 1;
+		}
+		t += expected[i];
+	}
+
+	/* Once quiet for >= 60 s (no recent reconnect or SS drop), backoff resets to 10 s. */
+	t += USB_SS_RECONNECT_STABLE_TIME;
+	KUNIT_EXPECT_TRUE(test, usb_port_needs_ss_reconnect_at(port, hs, ss, t));
+	usb_port_ss_reconnect_record(port, peer->ss_handover_generation, t, t);
+	KUNIT_EXPECT_EQ(test, port->ss_reconnect_backoff, USB_SS_RECONNECT_MIN_BACKOFF);
+}
+
 static struct kunit_case port_power_test_cases[] = {
+	KUNIT_CASE(port_power_test_late_ss_storm_replay),
+	KUNIT_CASE(port_power_test_late_ss_flapping),
+	KUNIT_CASE(port_power_test_late_ss_backoff),
 	KUNIT_CASE(port_power_test_late_ss_handover),
 	KUNIT_CASE(port_power_test_retrain_warm),
 	KUNIT_CASE(port_power_test_retrain_detect),
