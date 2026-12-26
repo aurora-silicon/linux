@@ -280,6 +280,15 @@ static bool dcp_present_was_retired_h17p(void *s, u32 id) { (void)s; (void)id; a
 static bool iomfb_present_complete_h17p(struct apple_dcp *d, u32 id, bool shown) { (void)d; (void)id; (void)shown; abort(); }
 static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; abort(); }
 static void apple_mcc_boot_scanout_retired(void *np) { (void)np; abort(); }
+static bool dcp_retire_boot_scanout(struct apple_dcp *d)
+{
+    if (!d->boot_surface_pending)
+        return false;
+    d->boot_surface_pending = false;
+    if (d->boot_scanout_reserved)
+        apple_mcc_boot_scanout_retired(d->dev->of_node);
+    return true;
+}
 static void iomfb_queue_crc_h17p(struct apple_dcp *d, u32 id) { (void)d; (void)id; abort(); }
 static bool dcp_is_ext26(struct apple_dcp *dcp) { return dcp->ext26; }
 static bool iomfb_ext26_control_complete(struct apple_dcp *dcp, u32 id, bool a) { (void)dcp; (void)id; (void)a; return false; }
@@ -467,21 +476,26 @@ def backlight(root):
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint8_t u8;
+#define U16_MAX 65535U
 #define min(a,b) ((a)<(b)?(a):(b))
-#define mul_u32_u32(a,b) ((u64)(a)*(b))
 #define div_u64(a,b) ((a)/(b))
 ''' + header + r'''
+/* A request at @now, and the level @ms into the 250 of a fade that began with it. */
+static inline __attribute__((unused)) int request(struct dcp_backlight_state *s,u32 nits,u64 now)
+{dcp_bl_fade_step(s,now);return dcp_bl_request(s,nits,false,false);}
+static inline __attribute__((unused)) bool step(struct dcp_backlight_state *s,u64 start,u32 ms)
+{return dcp_bl_fade_step(s,start-DCP_BL_STEP_US+ms*1000);}
 static void completed(struct dcp_backlight_state *s, struct dcp_backlight_swap *p,
                       u32 id, bool early)
 {
-    u32 old=s->actual;
+    u32 old=s->actual_q16;
     if(early) {
         assert(!dcp_bl_swap_finish(s,p,id,false,true));
-        assert(s->actual==old && s->in_flight);
+        assert(s->actual_q16==old && s->in_flight);
         assert(dcp_bl_swap_finish(s,p,id,true,true));
     } else {
         assert(!dcp_bl_swap_finish(s,p,id,true,true));
-        assert(s->actual==old && s->in_flight);
+        assert(s->actual_q16==old && s->in_flight);
         assert(dcp_bl_swap_finish(s,p,id,false,true));
     }
     assert(!dcp_bl_swap_finish(s,p,id,false,true));
@@ -491,6 +505,7 @@ int main(void)
     struct dcp_backlight_state s;
     struct dcp_backlight_swap p={0};
     u32 id=1, nits;
+    u64 now=1000000;
     assert(!dcp_bl_takeover_nits(600,600000,&nits) && nits==600);
     /* A registration default must never change the loader's visible level. */
     assert(!dcp_bl_init(&s,600,false,0,true,300)); s.fade=true;s.preserve_inherited=true;
@@ -499,42 +514,47 @@ int main(void)
     assert(!dcp_bl_request(&s,300,false,false));
     assert(!s.controlled && !s.dirty && dcp_bl_actual(&s)==300);
     assert(dcp_bl_swap_prepare(&s,&p,id,true)==-EALREADY);
-    assert(!dcp_bl_request(&s,250,false,false));
-    assert(s.fading && !s.dirty);
-    assert(dcp_bl_fade_step(&s,125,250) && s.level==275);
-    assert(!dcp_bl_fade_step(&s,250,250) && s.level==250);
+    assert(!request(&s,250,now));
+    assert(s.ramp.running && !s.dirty);
+    /* Halfway in lightness, the cube root of the level. */
+    assert(step(&s,now,125) && dcp_bl_effective(&s)==274);
+    assert(!step(&s,now,250) && s.level_q16==250*DCP_BL_NIT);
     assert(dcp_bl_swap_prepare(&s,&p,id,false)==-ENODATA);
     assert(!dcp_bl_swap_prepare(&s,&p,id,true));
     completed(&s,&p,id++,true);
-    assert(s.actual==250 && s.level_known && dcp_bl_actual(&s)==250);
+    assert(s.actual_q16==250*DCP_BL_NIT && s.level_known && dcp_bl_actual(&s)==250);
     assert(!dcp_bl_seed(&s,300));
     /* Same state as a slider request or an ALS retarget through backlight. */
-    assert(!dcp_bl_request(&s,600,false,false) && s.fading);
+    now+=1000000;
+    assert(!request(&s,600,now) && s.ramp.running);
     for(u32 t=16;t<250;t+=16) {
-        u32 before=s.level;
-        assert(dcp_bl_fade_step(&s,t,250));
-        assert(s.level>=before && s.level<600);
+        u32 before=s.level_q16;
+        assert(step(&s,now,t));
+        assert(s.level_q16>=before && s.level_q16<600*DCP_BL_NIT);
         if(t==16) {
             assert(!dcp_bl_swap_prepare(&s,&p,id,true));
             assert(dcp_bl_swap_finish(&s,&p,id++,true,false));
-            assert(s.actual==250 && s.dirty && dcp_bl_retry_delay(&s)==100);
+            assert(dcp_bl_actual(&s)==250 && s.dirty && dcp_bl_retry_delay(&s)==100);
         }
     }
-    assert(!dcp_bl_fade_step(&s,250,250));
+    assert(!step(&s,now,250));
     assert(!dcp_bl_swap_prepare(&s,&p,id,true));
     assert(!dcp_bl_swap_finish(&s,&p,id+100,false,true));
-    completed(&s,&p,id++,false); assert(s.actual==600);
+    completed(&s,&p,id++,false); assert(s.actual_q16==600*DCP_BL_NIT);
     assert(dcp_bl_request(&s,601,false,false)==-ERANGE);
-    assert(!dcp_bl_request(&s,0,false,false));
-    assert(dcp_bl_fade_step(&s,125,250) && s.level==300);
-    assert(!dcp_bl_request(&s,100,false,false) && s.fade_from==300);
-    assert(dcp_bl_fade_step(&s,125,250) && s.level==200);
+    now+=1000000;
+    assert(!request(&s,0,now));
+    assert(step(&s,now,125) && dcp_bl_effective(&s)==75);
+    /* A new level turns the fade round where it is. */
+    now+=117000;
+    assert(!request(&s,100,now) && dcp_bl_effective(&s)==75);
+    assert(dcp_bl_fade_step(&s,now+88000) && dcp_bl_effective(&s)==87);
     assert(!dcp_bl_request(&s,100,true,false));
-    assert(!s.fading && dcp_bl_effective(&s)==0);
+    assert(!s.ramp.running && dcp_bl_effective(&s)==0);
     assert(!dcp_bl_request(&s,450,true,false) && dcp_bl_effective(&s)==0);
-    assert(!dcp_bl_request(&s,450,false,false) && s.level==450);
+    assert(!dcp_bl_request(&s,450,false,false) && s.level_q16==450*DCP_BL_NIT);
     assert(!dcp_bl_request(&s,0,false,true) && dcp_bl_effective(&s)==0);
-    assert(!dcp_bl_request(&s,450,false,false) && s.level==450);
+    assert(!dcp_bl_request(&s,450,false,false) && s.level_q16==450*DCP_BL_NIT);
     assert(!dcp_bl_dpms(&s,false) && dcp_bl_effective(&s)==0);
     assert(!dcp_bl_dpms(&s,true) && dcp_bl_effective(&s)==450);
     assert(!dcp_bl_resend(&s));
@@ -564,7 +584,7 @@ int main(void)
 
 
 def dac_words(root):
-    """The production DAC tables, interpolate() and calculate_dac() at every level."""
+    """The production DAC tables, interpolate() and calculate_dac() at every level and between them."""
     import re
     source = (root / 'drivers/gpu/drm/apple/dcp_backlight.c').read_text()
     defines = '\n'.join(re.findall(r'^#define (?:MIN|MAX)_BRIGHTNESS_PART[12]\s.*$', source, re.M))
@@ -581,6 +601,8 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define WARN(c, ...) (c)
 #define SCALE_FACTOR (1 << 10)
+#define DCP_BL_NIT (1U << 16)
+#define NITS(n) ((n) * DCP_BL_NIT)
 struct apple_dcp;
 """ + defines + '\n' + tables + '\n' + functions + r"""
 /* Every word is two 16-bit DAC halves, each a table value times 16. */
@@ -606,12 +628,12 @@ int main(void)
     gap = widest(brightness_part12, ARRAY_SIZE(brightness_part12), gap);
     gap = widest(brightness_part2, ARRAY_SIZE(brightness_part2), gap);
     /* The table points themselves, as before. */
-    assert(calculate_dac(NULL, 2) == 0);
+    assert(calculate_dac(NULL, NITS(2)) == 0);
     assert(calculate_dac(NULL, MAX_BRIGHTNESS_PART1) == 16 * brightness_part1[ARRAY_SIZE(brightness_part1) - 1]);
     assert(calculate_dac(NULL, MIN_BRIGHTNESS_PART2) == 16 * brightness_part2[0]);
     assert(calculate_dac(NULL, MAX_BRIGHTNESS_PART2) == 16 * brightness_part2[ARRAY_SIZE(brightness_part2) - 1]);
-    for (int nits = 0; nits <= (int)MAX_BRIGHTNESS_PART2; nits++) {
-        check_word(calculate_dac(NULL, nits), &hi, &lo);
+    for (u32 level = 0; level <= MAX_BRIGHTNESS_PART2 + NITS(1); level += DCP_BL_NIT / 64) {
+        check_word(calculate_dac(NULL, level), &hi, &lo);
         /* Both halves rise with the level; neither picks up the other's fraction. */
         assert(hi >= prev_hi && lo >= prev_lo);
         /* The lower half stays the half step below, as in the table. */
@@ -619,8 +641,11 @@ int main(void)
         prev_hi = hi;
         prev_lo = lo;
     }
+    /* From 10 to 15 nits, a tenth of a nit is a step of its own. */
+    for (u32 tenths = 100; tenths < 150; tenths++)
+        assert(calculate_dac(NULL, NITS(tenths + 1) / 10) > calculate_dac(NULL, NITS(tenths) / 10));
     /* 370 nits (J313): the lower half was 0x10a0, a 4 to 5 nit value. */
-    check_word(calculate_dac(NULL, 370), &hi, &lo);
+    check_word(calculate_dac(NULL, NITS(370)), &hi, &lo);
     assert(hi > 0x7800 && lo > 0x7800);
     return 0;
 }
@@ -1047,6 +1072,9 @@ static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
 static bool iomfb_is_m4(const struct apple_dcp *dcp) { return dcp->m4; }
 static int kicks;
 static void schedule_work(struct work_struct *w) { w->scheduled++; kicks++; }
+/* The client's own notch choice: apple_notch_client_test.c. */
+static void apple_drm_notch_take(struct drm_device *d, struct drm_file *f) { (void)d; (void)f; }
+static void apple_drm_notch_leave(struct drm_device *d, struct drm_file *f) { (void)d; (void)f; }
 static int probes;
 static int drm_fbdev_dma_driver_fbdev_probe(struct drm_fb_helper *h,
                                             struct drm_fb_helper_surface_size *s)
@@ -1364,7 +1392,7 @@ def watchdog(root):
         'static inline bool dcp_fw_vrr_live(',
         'static inline bool dcp_vrr_live(',
         'static inline bool dcp_vrr_live_armed('))
-    definitions='\n'.join(line for line in source.splitlines()
+    definitions='\n'.join(line for line in (source+'\n'+internal).splitlines()
                           if line.startswith('#define DCP_SWAP_WATCHDOG_'))
     return r'''
 #include <assert.h>
@@ -1501,22 +1529,26 @@ struct drm_crtc_state {bool active,color_mgmt_changed,planes_changed;void *gamma
 struct drm_crtc {void *dev;int mutex;};
 struct drm_modeset_acquire_ctx {int unused;};
 struct drm_atomic_commit {struct drm_modeset_acquire_ctx *acquire_ctx;};
+struct apple_atomic_state {struct drm_atomic_commit base;bool brightness_only;};
+#define to_apple_atomic_state(c) ((struct apple_atomic_state *)(c))
 struct apple_dcp {bool desktop,pending;struct {bool update;} brightness;struct {struct drm_crtc base;} *crtc;};
-static struct drm_atomic_commit commit;
+static struct apple_atomic_state commit;
 static struct drm_crtc_state state;
 static unsigned allocations,commits,planes;
 static bool fail_alloc;
 static bool dcp_backlight_desktop(struct apple_dcp *d) {return d->desktop;}
 static bool dcp_backlight_pending(struct apple_dcp *d) {return d->pending;}
 static struct drm_atomic_commit *drm_atomic_commit_alloc(void *dev)
-{allocations++;return fail_alloc?NULL:&commit;}
+{allocations++;commit.brightness_only=false;return fail_alloc?NULL:&commit.base;}
 static void drm_modeset_acquire_init(struct drm_modeset_acquire_ctx *c,int flags) {}
 static int drm_modeset_lock(int *m,struct drm_modeset_acquire_ctx *c) {assert(!*m);*m=1;return 0;}
 static struct drm_crtc_state *drm_atomic_get_crtc_state(struct drm_atomic_commit *a,struct drm_crtc *c)
 {assert(c->mutex);return &state;}
 static int drm_atomic_add_affected_planes(struct drm_atomic_commit *a,struct drm_crtc *c)
 {assert(c->mutex);planes++;return 0;}
-static int drm_atomic_commit(struct drm_atomic_commit *a) {commits++;return 0;}
+/* Its flush must not pass for a frame of the compositor's. */
+static int drm_atomic_commit(struct drm_atomic_commit *a)
+{assert(to_apple_atomic_state(a)->brightness_only);commits++;return 0;}
 static void drm_atomic_commit_clear(struct drm_atomic_commit *a) {assert(false);}
 static int drm_modeset_backoff(struct drm_modeset_acquire_ctx *c) {assert(false);return 0;}
 static void drm_atomic_commit_put(struct drm_atomic_commit *a) {}
@@ -2119,6 +2151,106 @@ int main(void)
     /* Explicit PQ 4:2:2 on MSI 1440p60 picks plain 4:2:2 (105) over DP tunnel (107) */
     req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422; req.colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC;
     assert(!dcp_select_color_mode(&msi, &req, &out) && out.id == 105);
+    /* MSI 1440p60 PQ 4:2:2 (105) is admitted as PQ fallback at max_bpc=10, rejected at max_bpc=8 */
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&msi, &req, &out) && out.id == 105 && out.depth == 12);
+    req.max_bpc = 8;
+    assert(dcp_select_color_mode(&msi, &req, &out) == -EINVAL);
+    /* DP-tunnel-only 12-bit 4:2:2 (107) stays strictly capped at max_bpc=10; 10-bit RGB PQ still wins on acer */
+    msi.colors[0].flags = DCP_COLOR_FLAG_DSC;
+    req.max_bpc = 10;
+    assert(dcp_select_color_mode(&msi, &req, &out) == -EINVAL);
+    msi.colors[0].flags = 0;
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 113 && out.depth == 10);
+    /* HDMI 2.0 310 MHz sink (LG 2560x1440@75 on J416s PS190): safe PQ is 12-bit YCBCR422 (85) + YCBCR422_DP (86) */
+    struct dcp_display_mode lg1440p75 = { .sdr_rgb = acer.sdr_rgb, .color_mode_id = 74,
+        .pq = { .score = 10, .id = 85, .eotf = DCP_EOTF_ST_2084,
+        .format = DCP_COLOR_FORMAT_YCBCR422, .colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+        .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 12 } };
+    add_entry(&lg1440p75, 74, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, 0);
+    add_entry(&lg1440p75, 85, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 86, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422_DP, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 115, DCP_EOTF_BT_2100, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 116, DCP_EOTF_HDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422_HDMI, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 119, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422_HDMI, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 16, 0);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.format == DCP_COLOR_FORMAT_YCBCR422 && out.depth == 12);
+    /* YCBCR422_HDMI (format 7) is also admitted by the PQ fallback */
+    lg1440p75.colors[1].format = DCP_COLOR_FORMAT_YCBCR422_HDMI;
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.format == DCP_COLOR_FORMAT_YCBCR422_HDMI && out.depth == 12);
+    lg1440p75.colors[1].format = DCP_COLOR_FORMAT_YCBCR422;
+    req.max_bpc = 11;
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.depth == 12);
+    req.max_bpc = 10;
+    /* Explicit BT2020_YCC + YCbCr 4:2:2 at max_bpc=10 succeeds for YCBCR422 PQ */
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC,
+        .color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422, .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.depth == 12);
+    /* HLG and HDR_GAMMA stay strictly capped at max_bpc=10 */
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO; req.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB;
+    req.eotf = HDMI_EOTF_BT_2100_HLG;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    req.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_HDR;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    /* Below 10 bpc, even YCBCR422 12-bit PQ is rejected */
+    req.eotf = HDMI_EOTF_SMPTE_ST2084;
+    req.max_bpc = 8;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    req.max_bpc = 6;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    /* DSC-flagged 12-bit YCBCR422 stays rejected when allow_dsc=false (YCBCR422_DP 86 and 16-bit 119 also rejected) */
+    lg1440p75.colors[1].flags = DCP_COLOR_FLAG_DSC;
+    req.max_bpc = 10;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    lg1440p75.colors[1].flags = 0;
+    /* Safe 12-bit 4:2:2 fallback (pass 0) beats unsafe <= max_bpc PQ (pass 1) */
+    struct dcp_display_mode lg_safe_over_unsafe = lg1440p75;
+    lg_safe_over_unsafe.sdr_usable = false; lg_safe_over_unsafe.sdr_unsafe = true;
+    add_entry(&lg_safe_over_unsafe, 120, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_UNSAFE);
+    req.allow_unsafe_sdr = true;
+    assert(!dcp_select_color_mode(&lg_safe_over_unsafe, &req, &out) && out.id == 85 && out.depth == 12);
+    req.allow_unsafe_sdr = false;
+    /* Fallback never overrides a compliant 10-bit 4:2:0 or 10-bit 4:2:2 entry */
+    struct dcp_display_mode lg_with_10b = lg1440p75;
+    add_entry(&lg_with_10b, 88, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR420, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    assert(!dcp_select_color_mode(&lg_with_10b, &req, &out) && out.id == 88 && out.depth == 10);
+    add_entry(&lg_with_10b, 89, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422; req.colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC;
+    assert(!dcp_select_color_mode(&lg_with_10b, &req, &out) && out.id == 89 && out.depth == 10);
+    /* Unsafe-only timing respects sdr_unsafe_max_bpp on the 4:2:2 PQ fallback */
+    struct dcp_display_mode lg_unsafe = { .sdr_rgb = acer.sdr_rgb, .color_mode_id = 74,
+        .sdr_usable = false, .sdr_unsafe = true, .sdr_unsafe_max_bpp = 24,
+        .pq = { .score = 10, .id = 85, .eotf = DCP_EOTF_ST_2084,
+        .format = DCP_COLOR_FORMAT_YCBCR422, .colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+        .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 12 } };
+    add_entry(&lg_unsafe, 74, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, DCP_COLOR_FLAG_UNSAFE);
+    add_entry(&lg_unsafe, 85, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, DCP_COLOR_FLAG_UNSAFE);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true, .allow_unsafe_sdr = true };
+    assert(!dcp_select_color_mode(&lg_unsafe, &req, &out) && out.id == 85 && out.depth == 12);
+    lg_unsafe.sdr_unsafe_max_bpp = 20;
+    assert(dcp_select_color_mode(&lg_unsafe, &req, &out) == -EINVAL);
+    /* SDR regression: 8-bit DOWNSTREAM_420 must outrank 12-bit 4:2:2 (native/DP/HDMI) under max_bpc=8 and 10 */
+    struct dcp_display_mode sdr_cap = { .color_mode_id = 201,
+        .sdr_rgb = { .score = -1 }, .sdr_444 = { .score = -1 }, .best = { .score = -1 },
+        .sdr = { .score = 1, .id = 201, .eotf = DCP_EOTF_SDR_GAMMA,
+        .format = DCP_COLOR_FORMAT_YCBCR420, .colorimetry = DCP_COLORIMETRY_BT709,
+        .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 8 } };
+    add_entry(&sdr_cap, 201, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 8, DCP_COLOR_FLAG_DOWNSTREAM_420);
+    add_entry(&sdr_cap, 202, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422_DP, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&sdr_cap, 203, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422_HDMI, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&sdr_cap, 204, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    for (u8 bpc = 8; bpc <= 10; bpc += 2) {
+        req = (struct dcp_color_request){ .eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+            .colorspace = DRM_MODE_COLORIMETRY_DEFAULT, .max_bpc = bpc };
+        assert(!dcp_select_color_mode(&sdr_cap, &req, &out) && out.id == 201 && out.depth == 8);
+        req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422;
+        assert(dcp_select_color_mode(&sdr_cap, &req, &out) == -EINVAL);
+    }
 
     /* Unsafe-only >340 MHz HDMI 2.0 timing (e.g. 1080p180 / 1440p144): SDR already uses unsafe
      * elements (sdr_usable=false, sdr_unsafe=true), so non-DSC unsafe PQ within sdr_unsafe_max_bpp

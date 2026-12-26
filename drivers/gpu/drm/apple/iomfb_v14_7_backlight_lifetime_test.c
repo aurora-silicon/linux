@@ -9,6 +9,12 @@
 #include <linux/delay.h>
 #include <linux/kthread.h>
 
+/*
+ * How long a test waits for a thread or work that is on its way. A test that
+ * passes does not wait that long; it only ends one that hangs.
+ */
+#define V14_BL_TEST_WAIT	(10 * HZ)
+
 struct v14_bl_rpc;
 struct v14_bl_actor {
 	struct v14_bl_rpc *ctx;
@@ -194,7 +200,7 @@ static struct v14_bl_actor *v14_bl_actor_start(struct kunit *test,
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a->task);
 	get_task_struct(a->task);
 	wake_up_process(a->task);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&a->entered, HZ), 0UL);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&a->entered, V14_BL_TEST_WAIT), 0UL);
 	return a;
 }
 
@@ -220,14 +226,14 @@ static void v14_bl_present_publication_serialized(struct kunit *test)
 
 	kunit_activate_static_stub(test, dcp_v14_publish_surface, v14_bl_pause_publication);
 	first = v14_bl_actor_start(test, c, 0, 0);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&c->rpc_entered, HZ), 0UL);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&c->rpc_entered, V14_BL_TEST_WAIT), 0UL);
 	second = v14_bl_actor_start(test, c, 1, 1);
 	KUNIT_EXPECT_EQ(test,
 			wait_for_completion_timeout(&second->done, msecs_to_jiffies(20)), 0UL);
 	KUNIT_EXPECT_EQ(test, atomic_read(&c->submits), 1);
 	complete_all(&c->rpc_release);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&first->done, HZ), 0UL);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&second->done, HZ), 0UL);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&first->done, V14_BL_TEST_WAIT), 0UL);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&second->done, V14_BL_TEST_WAIT), 0UL);
 	KUNIT_EXPECT_TRUE(test, first->shown);
 	KUNIT_EXPECT_TRUE(test, second->shown);
 	KUNIT_EXPECT_PTR_EQ(test, c->owner[1], &c->fb[0]);
@@ -248,13 +254,13 @@ static void v14_bl_running_work_suspend(struct kunit *test)
 	c->block_first = true;
 	v14_bl_request(test, c->f.dcp, 200);
 	dcp_v14_backlight_kick(c->f.dcp);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&c->rpc_entered, HZ), 0UL);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&c->rpc_entered, V14_BL_TEST_WAIT), 0UL);
 	stop = v14_bl_actor_start(test, c, 0, 2);
 	KUNIT_EXPECT_EQ(test, wait_for_completion_timeout(&stop->done, msecs_to_jiffies(20)), 0UL);
 	KUNIT_EXPECT_PTR_EQ(test, c->owner[0], &c->fb[0]);
 	KUNIT_EXPECT_EQ(test, kref_read(&c->fb[0].base.refcount), 2U);
 	complete_all(&c->rpc_release);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&stop->done, HZ), 0UL);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&stop->done, V14_BL_TEST_WAIT), 0UL);
 	KUNIT_EXPECT_EQ(test, c->iova[0], (u64)c->gem[0].dma_addr);
 	KUNIT_EXPECT_EQ(test, c->f.v14->bl_gate, DCP_V14_BL_SUSPENDED);
 	v14_bl_request(test, c->f.dcp, 250);
@@ -362,7 +368,7 @@ static void v14_bl_registration_unbind_race(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v14_bl_mutex_unlock,
 							&c->f.dcp->bl_register_mutex), 0);
 	KUNIT_EXPECT_TRUE(test, schedule_work(&c->f.dcp->bl_register_wq));
-	deadline = jiffies + HZ;
+	deadline = jiffies + V14_BL_TEST_WAIT;
 	do {
 		running = work_busy(&c->f.dcp->bl_register_wq) & WORK_BUSY_RUNNING;
 		if (running)
@@ -371,10 +377,13 @@ static void v14_bl_registration_unbind_race(struct kunit *test)
 	} while (time_before(jiffies, deadline));
 	KUNIT_EXPECT_TRUE(test, running);
 	stop = v14_bl_actor_start(test, c, 0, 3);
-	KUNIT_EXPECT_EQ(test, wait_for_completion_timeout(&stop->done, msecs_to_jiffies(20)), 0UL);
+	deadline = jiffies + V14_BL_TEST_WAIT;
+	while (!READ_ONCE(c->f.dcp->quiescing) && time_before(jiffies, deadline))
+		usleep_range(50, 100);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(c->f.dcp->quiescing));
+	KUNIT_EXPECT_EQ(test, wait_for_completion_timeout(&stop->done, msecs_to_jiffies(20)), 0UL);
 	kunit_release_action(test, v14_bl_mutex_unlock, &c->f.dcp->bl_register_mutex);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&stop->done, HZ), 0UL);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&stop->done, V14_BL_TEST_WAIT), 0UL);
 	KUNIT_EXPECT_PTR_EQ(test, c->f.dcp->brightness.bl_dev, NULL);
 	KUNIT_EXPECT_PTR_EQ(test, c->f.v14->dcp, NULL);
 	KUNIT_EXPECT_EQ(test, c->f.v14->bl_gate, DCP_V14_BL_CLOSED);

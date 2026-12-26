@@ -172,6 +172,8 @@
  * @warned: the fast limit has been reported unavailable
  * @per_cpu: the per-CPU deferrable timers sample while the limit is at @max
  * @stopping: ->exit() is tearing the limit down; do not arm @poll again
+ * @suspended: system sleep or ->offline() paused sampling; do not sample or
+ *	arm @poll
  * @max: frequency of the fastest state, in kHz
  * @fallback: limit while the PMP is not running, in kHz
  * @start: jiffies when the limit was set up
@@ -195,6 +197,7 @@ struct apple_fast_die {
 	bool warned;
 	bool per_cpu;
 	bool stopping;
+	bool suspended;
 	unsigned int max;
 	unsigned int fallback;
 	unsigned long start;
@@ -264,6 +267,7 @@ struct apple_cpu_priv {
 	struct apple_fast_die *fast_die;
 	struct device *cpu_dev;
 	void __iomem *reg_base;
+	struct cpumask opp_cpus;
 	const struct apple_soc_cpufreq_info *info;
 	bool transition_failed;
 	unsigned int expected_pstate;
@@ -310,9 +314,12 @@ struct apple_cpu_priv {
 	 * Idle parking, see "Idle parking": the cluster's CPUs, set at init,
 	 * when each has its next timer due, and the CPUs idling in a parking
 	 * state with the wakeups since (APPLE_PARK_*). Under @lock: whether
-	 * the cluster is parked, when it parked, whether a failure has stopped
-	 * it parking, that failure if the verify timer has yet to report it,
-	 * and the counts of park and restore commands and of failures.
+	 * the cluster is parked, when it parked, when it last wrote a restore,
+	 * whether an active verify timer is for a restore (kept for at least
+	 * APPLE_PARK_MIN_IDLE_NS so rapid wakeups do not thrash park/restore),
+	 * whether a failure has stopped it parking, that failure if the verify
+	 * timer has yet to report it, and the counts of park and restore
+	 * commands and of failures.
 	 */
 	struct cpumask park_cpus;
 	unsigned int park_nr_cpus;
@@ -321,6 +328,8 @@ struct apple_cpu_priv {
 	atomic64_t park_idle;
 	bool parked;
 	ktime_t park_time;
+	ktime_t unpark_time;
+	bool verify_from_restore;
 	bool park_failed;
 	bool park_unreported;
 	u64 park_failure_command;
@@ -558,6 +567,14 @@ static u32 apple_soc_cpufreq_timeout(const struct apple_soc_cpufreq_info *info)
 	return info->transition_timeout_us ?: APPLE_DVFS_TRANSITION_TIMEOUT;
 }
 
+/* An OPP level is a hardware ID, not the frequency-table array index. */
+static inline bool
+apple_soc_cpufreq_pstate_valid(const struct apple_soc_cpufreq_info *info,
+			       unsigned int pstate)
+{
+	return pstate >= info->min_pstate && pstate <= info->max_pstate;
+}
+
 static int apple_soc_cpufreq_drop_pending(struct apple_cpu_priv *priv);
 
 static unsigned int apple_soc_cpufreq_read_pstate(struct apple_cpu_priv *priv)
@@ -719,8 +736,7 @@ static int apple_soc_cpufreq_request(struct cpufreq_policy *policy,
 	struct apple_cpu_priv *priv = policy->driver_data;
 	unsigned int pstate = policy->freq_table[index].driver_data;
 
-	/* OPP level is a hardware ID, not the frequency-table array index. */
-	if (pstate < priv->info->min_pstate || pstate > priv->info->max_pstate)
+	if (!apple_soc_cpufreq_pstate_valid(priv->info, pstate))
 		return -EINVAL;
 
 	return apple_soc_cpufreq_set_pstate(priv, pstate);
@@ -867,6 +883,32 @@ static unsigned int apple_soc_cpufreq_pstate_freq(struct cpufreq_policy *policy,
 	return pos ? pos->frequency : 0;
 }
 
+/*
+ * Returns the frequency to report for a cluster in @pstate, or 0: that of its
+ * frequency-table entry, or, for a state without one, that of the fast
+ * die-temperature limit if @pstate is the limit. Called with priv->lock held.
+ */
+static unsigned int apple_soc_cpufreq_state_freq(struct apple_cpu_priv *priv,
+						 unsigned int pstate)
+{
+	unsigned int freq = apple_soc_cpufreq_pstate_freq(priv->policy, pstate);
+
+	if (!freq && pstate == priv->cap_pstate)
+		freq = priv->cap_freq;
+	return freq;
+}
+
+/*
+ * Returns the P-state last requested: the pending one, else the one last
+ * written. Called with priv->lock held.
+ */
+static inline unsigned int
+apple_soc_cpufreq_requested_pstate(const struct apple_cpu_priv *priv)
+{
+	return priv->pending_pstate >= 0 ? priv->pending_pstate :
+					   priv->expected_pstate;
+}
+
 static void apple_soc_cpufreq_record_cur(struct cpufreq_policy *policy,
 					 unsigned int cur, bool record_stats)
 {
@@ -893,9 +935,7 @@ static void apple_soc_cpufreq_publish_cur(struct apple_cpu_priv *priv,
 	if (!policy || !policy->freq_table)
 		return;
 
-	cur = apple_soc_cpufreq_pstate_freq(policy, pstate);
-	if (!cur && pstate == priv->cap_pstate)
-		cur = priv->cap_freq;
+	cur = apple_soc_cpufreq_state_freq(priv, pstate);
 	if (cur)
 		apple_soc_cpufreq_record_cur(policy, cur, record_stats);
 }
@@ -1088,14 +1128,20 @@ static enum hrtimer_restart apple_soc_cpufreq_verify(struct hrtimer *timer)
 	} else if (priv->pending_pstate >= 0) {
 		if (priv->policy && !READ_ONCE(priv->policy->fast_switch_enabled)) {
 			apple_soc_cpufreq_drop_pending(priv);
+			if (!hrtimer_is_queued(timer))
+				priv->verify_from_restore = false;
 			if (FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate)
 				apple_soc_cpufreq_fail(priv, reg);
 		} else {
 			unsigned int pstate =
 				apple_soc_cpufreq_clamp_pstate(priv, priv->pending_pstate);
 
-			if (apple_soc_cpufreq_lazy_write(priv, reg, pstate))
+			if (apple_soc_cpufreq_lazy_write(priv, reg, pstate)) {
+				priv->verify_from_restore = false;
 				apple_soc_cpufreq_verify_later(priv);
+			} else if (!hrtimer_is_queued(timer)) {
+				priv->verify_from_restore = false;
+			}
 			if (!priv->transition_failed) {
 				priv->pending_pstate = -1;
 				apple_soc_cpufreq_publish_cur(priv, pstate, true);
@@ -1104,6 +1150,8 @@ static enum hrtimer_restart apple_soc_cpufreq_verify(struct hrtimer *timer)
 	} else if (FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate) {
 		apple_soc_cpufreq_fail(priv, reg);
 	} else {
+		if (!hrtimer_is_queued(timer))
+			priv->verify_from_restore = false;
 		apple_soc_cpufreq_try_park_idle(priv, true);
 	}
 out:
@@ -1159,6 +1207,7 @@ static int apple_soc_cpufreq_lazy_set(struct apple_cpu_priv *priv,
 
 	/* An idle cluster has accepted, or refused, the previous request. */
 	if (apple_soc_cpufreq_lazy_write(priv, reg, pstate)) {
+		priv->verify_from_restore = false;
 		if (!hrtimer_is_queued(&priv->verify_timer))
 			apple_soc_cpufreq_verify_later(priv);
 	} else if (priv->transition_failed) {
@@ -1187,21 +1236,15 @@ static unsigned int apple_soc_cpufreq_lazy_request(struct cpufreq_policy *policy
 	bool accepted;
 	int ret;
 
-	if (pstate < priv->info->min_pstate || pstate > priv->info->max_pstate)
+	if (!apple_soc_cpufreq_pstate_valid(priv->info, pstate))
 		return 0;
 
 	raw_spin_lock_irqsave(&priv->lock, flags);
 	priv->waited = false;
 	priv->asked_pstate = pstate;
 	pstate = apple_soc_cpufreq_clamp_pstate_freq(priv, pstate, freq);
-	if (pstate != priv->asked_pstate) {
-		unsigned int clamped_freq = apple_soc_cpufreq_pstate_freq(policy, pstate);
-
-		if (clamped_freq)
-			freq = clamped_freq;
-		else if (pstate == priv->cap_pstate && priv->cap_freq)
-			freq = priv->cap_freq;
-	}
+	if (pstate != priv->asked_pstate)
+		freq = apple_soc_cpufreq_state_freq(priv, pstate) ?: freq;
 	/*
 	 * A request supersedes parking, see "Idle parking": the restore
 	 * writes it, and records it as accepted then.
@@ -1246,8 +1289,7 @@ static int apple_soc_cpufreq_lazy_reconcile(struct apple_cpu_priv *priv,
 	    (priv->policy && !READ_ONCE(priv->policy->fast_switch_enabled)))
 		return -1;
 
-	requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
-						priv->expected_pstate;
+	requested = apple_soc_cpufreq_requested_pstate(priv);
 	pstate = apple_soc_cpufreq_clamp_pstate(priv, target);
 	if (priv->parked && !apple_soc_cpufreq_park_allowed(priv)) {
 		if (pstate != requested)
@@ -1345,6 +1387,7 @@ static int apple_soc_cpufreq_drain(struct apple_cpu_priv *priv)
 	hrtimer_cancel(&priv->verify_timer);
 
 	raw_spin_lock_irqsave(&priv->lock, flags);
+	priv->verify_from_restore = false;
 	pstate = apple_soc_cpufreq_drop_pending(priv);
 	if (pstate >= 0)
 		pstate = apple_soc_cpufreq_clamp_pstate(priv, pstate);
@@ -1395,7 +1438,16 @@ static int apple_soc_cpufreq_drain(struct apple_cpu_priv *priv)
  * restore owed to the verify timer and goes on at the slowest state, and
  * the timer writes the restore once the park request has finished, unless a
  * fast switch does first. A cluster parks only with the verify timer idle,
- * so a parked cluster's timer runs only for an owed restore. A park request
+ * so a parked cluster's timer runs only for an owed restore; if the last
+ * transition has already settled in hardware with no follow-up switch pending,
+ * the parking path verifies it inline and cancels the queued verify timer
+ * (bailing out if its callback is already running or if another cluster CPU
+ * already has a wakeup due by the timer's expiry, since cancelling a remote
+ * hrtimer does not reprogram that CPU's clockevent) so a short burst after a
+ * fast-switch write can park at once instead of waiting for the lazy verify
+ * timer. After an unpark restore, however, the verify timer is kept for at
+ * least APPLE_PARK_MIN_IDLE_NS so rapid wakeups (such as 100-300 us IRQ, IPI,
+ * or futex traffic) do not thrash park/restore pairs. A park request
  * still busy a transition timeout after it was written is a transition
  * failure like any other: requests stop. Each park and restore command is
  * read back before the lock is dropped, so the next holder of the lock
@@ -1448,8 +1500,8 @@ static void apple_soc_cpufreq_park_flush(struct apple_cpu_priv *priv)
 static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
 				       bool from_verify)
 {
-	ktime_t next = KTIME_MAX;
-	unsigned int cpu;
+	ktime_t now, next = KTIME_MAX, other_next = KTIME_MAX;
+	unsigned int cpu, self = smp_processor_id();
 	u64 reg;
 
 	if (priv->parked || priv->park_failed || priv->transition_failed ||
@@ -1458,18 +1510,24 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
 	    priv->pending_pstate >= 0 ||
 	    priv->expected_pstate == priv->park_pstate ||
 	    !apple_soc_cpufreq_park_allowed(priv) ||
-	    (from_verify ? hrtimer_is_queued(&priv->verify_timer) :
-			   hrtimer_active(&priv->verify_timer)))
+	    (from_verify && hrtimer_is_queued(&priv->verify_timer)))
 		return;
+
+	now = ktime_get();
 
 	/*
 	 * Each CPU wrote its next timer before its fully ordered count, which
 	 * @idle includes. A CPU that has written again since has woken first:
 	 * the check of park_idle below then calls the park off.
 	 */
-	for_each_cpu(cpu, &priv->park_cpus)
-		next = min(next, READ_ONCE(*per_cpu_ptr(priv->park_next, cpu)));
-	if (ktime_before(next, ktime_add_ns(ktime_get(), APPLE_PARK_MIN_IDLE_NS)))
+	for_each_cpu(cpu, &priv->park_cpus) {
+		ktime_t cpu_next = READ_ONCE(*per_cpu_ptr(priv->park_next, cpu));
+
+		next = min(next, cpu_next);
+		if (cpu != self)
+			other_next = min(other_next, cpu_next);
+	}
+	if (ktime_before(next, ktime_add_ns(now, APPLE_PARK_MIN_IDLE_NS)))
 		return;
 
 	/* The last request still running or refused: the verify timer's. */
@@ -1477,6 +1535,60 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
 	if ((reg & APPLE_DVFS_CMD_BUSY) ||
 	    FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate)
 		return;
+
+	if (!from_verify && hrtimer_active(&priv->verify_timer)) {
+		/*
+		 * Keep the lazy verify timer as a minimum dwell after an unpark
+		 * restore so rapid IRQ/IPI/futex wakes every 100-300 us cannot
+		 * thrash park/restore pairs faster than once per millisecond.
+		 * Normal fast-switch writes clear verify_from_restore and can
+		 * still verify inline and park immediately.
+		 */
+		if (priv->verify_from_restore &&
+		    ktime_before(now, ktime_add_ns(priv->unpark_time,
+						   APPLE_PARK_MIN_IDLE_NS)))
+			return;
+
+		/*
+		 * hrtimer_try_to_cancel() only reprograms the calling CPU's
+		 * clockevent; removing a timer queued on another CPU leaves
+		 * that CPU's clockevent armed to fire anyway. If any other
+		 * cluster CPU already has an event due at or before
+		 * verify_timer's expiry (including verify_timer itself on that
+		 * CPU), leave verify_timer queued rather than parking only to
+		 * be unparked by the stale clockevent wakeup.
+		 */
+		if (ktime_compare(other_next,
+				  hrtimer_get_expires(&priv->verify_timer)) <= 0)
+			return;
+
+		/*
+		 * The last request has already settled with no pending
+		 * follow-up and no unreported failure, so verify it inline and
+		 * cancel any queued lazy verify timer before parking. If its
+		 * callback is already running on another CPU, bail out
+		 * conservatively; if it has not taken priv->lock yet it will
+		 * re-check parking when it does, whereas in the narrow window
+		 * after it drops priv->lock before the hrtimer core clears its
+		 * running state nothing retries and the cluster stays unparked
+		 * until the next wake (same window as the old hrtimer_active
+		 * check).
+		 */
+		int ret = hrtimer_try_to_cancel(&priv->verify_timer);
+
+		if (ret < 0)
+			return;
+		/*
+		 * The calling CPU's recorded park_next may have been the timer
+		 * just cancelled. Renew it to KTIME_MAX so a stale past expiry
+		 * does not block later parks when another cluster CPU wakes and
+		 * idles while this CPU stays asleep.
+		 */
+		if (ret > 0 && cpumask_test_cpu(self, &priv->park_cpus))
+			WRITE_ONCE(*per_cpu_ptr(priv->park_next, self),
+				   KTIME_MAX);
+		priv->verify_from_restore = false;
+	}
 
 	WRITE_ONCE(priv->parked, true);
 	/* Either a CPU waking now sees the flag, or this sees it wake. */
@@ -1486,6 +1598,7 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
 		return;
 	}
 
+	priv->verify_from_restore = false;
 	apple_soc_cpufreq_write(priv, reg, priv->park_pstate);
 	apple_soc_cpufreq_park_flush(priv);
 	priv->park_time = ktime_get();
@@ -1548,13 +1661,15 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
 		apple_soc_cpufreq_park_fail(priv, reg);
 
 	/* The limits may have changed since the request was clamped. */
-	pstate = apple_soc_cpufreq_clamp_pstate(priv, priv->pending_pstate >= 0 ?
-						priv->pending_pstate : expected);
+	pstate = apple_soc_cpufreq_clamp_pstate(priv,
+						apple_soc_cpufreq_requested_pstate(priv));
 	if (FIELD_GET(APPLE_DVFS_CMD_PS1, reg) == pstate) {
 		priv->expected_pstate = pstate;
 	} else {
 		apple_soc_cpufreq_lazy_issue(priv, reg, pstate);
 		apple_soc_cpufreq_park_flush(priv);
+		priv->unpark_time = priv->write_time;
+		priv->verify_from_restore = true;
 		priv->restores++;
 		restored = true;
 	}
@@ -1785,7 +1900,6 @@ static int apple_soc_cpufreq_verify_policy(struct cpufreq_policy_data *data)
 	priv = policy->driver_data;
 	if (priv && priv->info->verify_transition) {
 		unsigned long flags;
-		unsigned int requested;
 
 		raw_spin_lock_irqsave(&priv->lock, flags);
 		priv->policy_min_freq = data->min;
@@ -1796,9 +1910,8 @@ static int apple_soc_cpufreq_verify_policy(struct cpufreq_policy_data *data)
 		 * fast_switch_enabled is set, so reconcile the active or
 		 * pending P-state immediately if new bounds clamp it.
 		 */
-		requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
-							priv->expected_pstate;
-		apple_soc_cpufreq_lazy_reconcile(priv, requested);
+		apple_soc_cpufreq_lazy_reconcile(priv,
+						 apple_soc_cpufreq_requested_pstate(priv));
 		raw_spin_unlock_irqrestore(&priv->lock, flags);
 	}
 	return 0;
@@ -1816,6 +1929,9 @@ static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 	return apple_soc_cpufreq_request(policy, index);
 }
 
+static void apple_fast_die_suspend(struct apple_fast_die *fd);
+static void apple_fast_die_resume(struct apple_fast_die *fd);
+
 /*
  * On a verify_transition SoC policy->cur is the last fast-switch request,
  * which the cluster may not hold: it may still be pending, be lost to a
@@ -1829,6 +1945,9 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 {
 	struct apple_cpu_priv *priv = policy->driver_data;
 	struct apple_fast_die *fd = priv->fast_die;
+	int ret;
+
+	apple_fast_die_suspend(fd);
 
 	/*
 	 * A firmware-driven sleep stops the PMP, and its driver starts it again only after the
@@ -1846,7 +1965,6 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 		int pstate = apple_soc_cpufreq_drain(priv);
 		unsigned int old_freq, freq;
 		unsigned long flags;
-		int ret;
 
 		if (policy->suspend_freq && policy->freq_table) {
 			int idx = cpufreq_table_find_index_h(policy,
@@ -1859,10 +1977,7 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 		if (pstate < 0)
 			pstate = priv->expected_pstate;
 		pstate = apple_soc_cpufreq_clamp_pstate(priv, pstate);
-		old_freq = apple_soc_cpufreq_pstate_freq(policy,
-							 priv->expected_pstate);
-		if (!old_freq && priv->expected_pstate == priv->cap_pstate)
-			old_freq = priv->cap_freq;
+		old_freq = apple_soc_cpufreq_state_freq(priv, priv->expected_pstate);
 		raw_spin_unlock_irqrestore(&priv->lock, flags);
 
 		ret = apple_soc_cpufreq_set_pstate(priv, pstate);
@@ -1874,6 +1989,7 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 							      false);
 				raw_spin_unlock_irqrestore(&priv->lock, flags);
 			}
+			apple_fast_die_resume(fd);
 			return ret;
 		}
 		freq = apple_soc_cpufreq_pstate_freq(policy, pstate);
@@ -1891,7 +2007,10 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 		return 0;
 	}
 
-	return cpufreq_generic_suspend(policy);
+	ret = cpufreq_generic_suspend(policy);
+	if (ret)
+		apple_fast_die_resume(fd);
+	return ret;
 }
 
 /* True between PM_HIBERNATION_PREPARE and PM_POST_HIBERNATION. */
@@ -1924,18 +2043,43 @@ static int apple_soc_cpufreq_hibernate_restored_cold(void)
 }
 
 /*
+ * Takes the state the cluster is in as the expected one, before the governor
+ * starts, and lets requests that had stopped start again. A cluster that is
+ * still busy has no state to take yet: the next request then follows it, and
+ * stops if it does not end in the expected state. The verify timer is idle.
+ */
+static void apple_soc_cpufreq_adopt_state(struct apple_cpu_priv *priv)
+{
+	unsigned long flags;
+	u64 reg;
+
+	raw_spin_lock_irqsave(&priv->lock, flags);
+	reg = readq_relaxed(priv->reg_base + APPLE_DVFS_CMD);
+	if (!(reg & APPLE_DVFS_CMD_BUSY)) {
+		unsigned int now = FIELD_GET(APPLE_DVFS_CMD_PS1, reg);
+
+		if (now != priv->expected_pstate)
+			dev_info(priv->cpu_dev,
+				 "DVFS state %u after sleep or hotplug, %u before\n",
+				 now, priv->expected_pstate);
+		priv->expected_pstate = now;
+		priv->transition_failed = false;
+	}
+	raw_spin_unlock_irqrestore(&priv->lock, flags);
+}
+
+/*
  * A firmware-driven sleep or cold hibernation restore powers the cluster down,
  * and it comes back in a performance state of the hardware's choosing, not the
- * one asked for at suspend. Take what it reads as the expected state again,
- * before the governor starts, rather than stopping every request as if someone
- * else owned it.
+ * one asked for at suspend. Adopt that state, rather than stopping every
+ * request as if someone else owned the cluster. The core skips a cluster that
+ * is offline, see apple_soc_cpufreq_online().
  */
 static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 {
 	struct apple_cpu_priv *priv = policy->driver_data;
 	bool hibernation = READ_ONCE(apple_soc_cpufreq_hibernation);
 	unsigned long flags;
-	u64 reg;
 
 	if (hibernation && apple_soc_cpufreq_hibernate_is_restored() &&
 	    priv->fast_die) {
@@ -1947,23 +2091,12 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 		spin_unlock_irqrestore(&fd->lock, flags);
 	}
 
-	if (!priv->info->verify_transition ||
-	    (!pm_resume_via_firmware() &&
-	     !(hibernation && apple_soc_cpufreq_hibernate_restored_cold())))
-		return 0;
+	if (priv->info->verify_transition &&
+	    (pm_resume_via_firmware() ||
+	     (hibernation && apple_soc_cpufreq_hibernate_restored_cold())))
+		apple_soc_cpufreq_adopt_state(priv);
 
-	raw_spin_lock_irqsave(&priv->lock, flags);
-	reg = readq_relaxed(priv->reg_base + APPLE_DVFS_CMD);
-	if (!(reg & APPLE_DVFS_CMD_BUSY)) {
-		unsigned int now = FIELD_GET(APPLE_DVFS_CMD_PS1, reg);
-
-		if (now != priv->expected_pstate)
-			dev_info(priv->cpu_dev, "DVFS state %u after the sleep, %u before\n",
-				 now, priv->expected_pstate);
-		priv->expected_pstate = now;
-		priv->transition_failed = false;
-	}
-	raw_spin_unlock_irqrestore(&priv->lock, flags);
+	apple_fast_die_resume(priv->fast_die);
 
 	return 0;
 }
@@ -2070,7 +2203,7 @@ static ktime_t apple_fast_die_interval(const struct apple_fast_die *fd)
 /* Arm the non-deferrable timer if the limit needs it.  Call with @lock held. */
 static void apple_fast_die_arm(struct apple_fast_die *fd)
 {
-	if (fd->stopping || fd->polling ||
+	if (fd->stopping || fd->suspended || fd->polling ||
 	    (fd->per_cpu && fd->limit >= fd->max))
 		return;
 
@@ -2190,8 +2323,14 @@ static enum hrtimer_restart apple_fast_die_poll(struct hrtimer *t)
 	enum hrtimer_restart restart = HRTIMER_NORESTART;
 
 	spin_lock(&fd->lock);
+	if (fd->stopping || fd->suspended) {
+		fd->polling = false;
+		spin_unlock(&fd->lock);
+		return HRTIMER_NORESTART;
+	}
 	apple_fast_die_sample(fd);
-	if (!fd->stopping && (!fd->per_cpu || fd->limit < fd->max)) {
+	if (!fd->stopping && !fd->suspended &&
+	    (!fd->per_cpu || fd->limit < fd->max)) {
 		hrtimer_forward_now(t, apple_fast_die_interval(fd));
 		restart = HRTIMER_RESTART;
 	} else {
@@ -2234,7 +2373,7 @@ static void apple_fast_die_tick(struct timer_list *t)
 	 * the sample, unless the non-deferrable timer is sampling.
 	 */
 	if (claimed && spin_trylock(&fd->lock)) {
-		if (!fd->polling) {
+		if (!fd->polling && !fd->stopping && !fd->suspended) {
 			apple_fast_die_sample(fd);
 			apple_fast_die_arm(fd);
 		}
@@ -2413,6 +2552,49 @@ err_put:
 	return ret;
 }
 
+/*
+ * Pause the non-deferrable sampling timer and pending QoS work across sleep,
+ * and while the cluster is offline.
+ */
+static void apple_fast_die_suspend(struct apple_fast_die *fd)
+{
+	if (!fd)
+		return;
+
+	spin_lock_bh(&fd->lock);
+	fd->suspended = true;
+	fd->polling = false;
+	spin_unlock_bh(&fd->lock);
+
+	hrtimer_cancel(&fd->poll);
+	if (cancel_work_sync(&fd->work)) {
+		/*
+		 * Resync fd->req on the next sample after resume (or failed
+		 * suspend rollback) so a cancelled QoS update cannot leave
+		 * fd->limit ahead of fd->req.
+		 */
+		spin_lock_bh(&fd->lock);
+		fd->limit = 0;
+		spin_unlock_bh(&fd->lock);
+	}
+}
+
+/* Resume fast die-temperature sampling after sleep, offline or a failed suspend. */
+static void apple_fast_die_resume(struct apple_fast_die *fd)
+{
+	if (!fd)
+		return;
+
+	spin_lock_bh(&fd->lock);
+	if (!fd->suspended) {
+		spin_unlock_bh(&fd->lock);
+		return;
+	}
+	fd->suspended = false;
+	apple_fast_die_arm(fd);
+	spin_unlock_bh(&fd->lock);
+}
+
 static void apple_fast_die_exit(struct apple_cpu_priv *priv)
 {
 	struct apple_fast_die *fd = priv->fast_die;
@@ -2550,6 +2732,12 @@ static int apple_soc_cpufreq_init_state(const struct apple_soc_cpufreq_info *inf
 	return 0;
 }
 
+static void apple_soc_cpufreq_remove_opp_table(const struct cpumask *cpumask)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_soc_cpufreq_remove_opp_table, cpumask);
+	dev_pm_opp_of_cpumask_remove_table(cpumask);
+}
+
 static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 {
 	struct cpufreq_frequency_table *p;
@@ -2591,6 +2779,7 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 		dev_err(cpu_dev, "%s: failed to add OPP table: %d\n", __func__, ret);
 		goto out_iounmap;
 	}
+	cpumask_copy(&priv->opp_cpus, policy->cpus);
 
 	ret = dev_pm_opp_get_opp_count(cpu_dev);
 	if (ret <= 0) {
@@ -2616,8 +2805,7 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 		}
 		freq_table[i].driver_data = dev_pm_opp_get_level(opp);
 		dev_pm_opp_put(opp);
-		if (freq_table[i].driver_data < info->min_pstate ||
-		    freq_table[i].driver_data > info->max_pstate) {
+		if (!apple_soc_cpufreq_pstate_valid(info, freq_table[i].driver_data)) {
 			dev_err(cpu_dev, "OPP level %u is not a valid P-state\n",
 				freq_table[i].driver_data);
 			ret = -EINVAL;
@@ -2711,7 +2899,7 @@ out_clear_policy:
 out_free_cpufreq_table:
 	dev_pm_opp_free_cpufreq_table(cpu_dev, &freq_table);
 out_free_table:
-	dev_pm_opp_of_cpumask_remove_table(policy->cpus);
+	apple_soc_cpufreq_remove_opp_table(&priv->opp_cpus);
 out_iounmap:
 	iounmap(reg_base);
 	of_node_put(cluster);
@@ -2742,27 +2930,58 @@ static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
 	mutex_unlock(&apple_soc_thermal_owner_lock);
 	dev_pm_opp_free_cpufreq_table(priv->cpu_dev, &policy->freq_table);
 	/*
-	 * The core clears the last CPU from policy->cpus before calling
-	 * ->exit(), so remove the tables of every CPU the policy covered.
+	 * Remove the OPP tables of every CPU they were added to during ->init().
+	 * Early core teardown (before cpumask_copy(related_cpus, cpus)) leaves
+	 * policy->related_cpus empty, while last-CPU offline clears policy->cpus
+	 * before calling ->exit().
 	 */
-	dev_pm_opp_of_cpumask_remove_table(policy->related_cpus);
+	apple_soc_cpufreq_remove_opp_table(&priv->opp_cpus);
 	iounmap(priv->reg_base);
 	kfree(priv);
 }
 
 /*
- * T8132 thermal consumers own QoS requests and a cooling device for the whole
- * policy lifetime. Last-CPU offline must therefore retain the frequency table,
- * MMIO and thermal ownership until the policy itself is removed. Other SoCs
- * retain their existing init/exit lifecycle, including fast-die timer teardown.
+ * Where a cluster needs a thermal owner, the thermal consumer owns QoS requests
+ * and a cooling device for the whole policy lifetime, and takes ownership only
+ * once. Last-CPU offline must therefore retain the frequency table, MMIO and
+ * thermal ownership until the policy itself is removed. Other SoCs retain their
+ * existing init/exit lifecycle, including fast-die timer teardown.
  */
 static int apple_soc_cpufreq_online(struct cpufreq_policy *policy)
 {
+	struct apple_cpu_priv *priv = policy->driver_data;
+	u64 reg;
+
+	if (!priv)
+		return 0;
+
+	/*
+	 * The cluster may have been through a deep sleep that ->resume() did
+	 * not see, and be in another state than the last one asked for: read it
+	 * again, as ->init() does on other SoCs, with the same time to settle.
+	 * No request or sample runs yet. If the CPUs were offline only for the
+	 * sleep itself, ->resume() still follows and reads the state once more.
+	 */
+	if (priv->info->verify_transition) {
+		readq_poll_timeout_atomic(priv->reg_base + APPLE_DVFS_CMD, reg,
+					  !(reg & APPLE_DVFS_CMD_BUSY), 2,
+					  apple_soc_cpufreq_timeout(priv->info));
+		apple_soc_cpufreq_adopt_state(priv);
+	}
+	apple_fast_die_resume(priv->fast_die);
 	return 0;
 }
 
+/*
+ * The governor has stopped, as for ->exit(). ->suspend() skips a cluster that
+ * is offline, so leave no timer or work running for it.
+ */
 static int apple_soc_cpufreq_offline(struct cpufreq_policy *policy)
 {
+	struct apple_cpu_priv *priv = policy->driver_data;
+
+	apple_soc_cpufreq_drain(priv);
+	apple_fast_die_suspend(priv->fast_die);
 	return 0;
 }
 
@@ -2784,6 +3003,23 @@ static struct cpufreq_driver apple_soc_cpufreq_driver = {
 	.suspend	= apple_soc_cpufreq_suspend,
 	.resume		= apple_soc_cpufreq_resume,
 };
+
+static bool __init apple_soc_cpufreq_needs_thermal_owner(void)
+{
+	const struct apple_soc_cpufreq_info *info;
+	const struct of_device_id *match;
+	struct device_node *np;
+
+	for_each_matching_node_and_match(np, apple_soc_cpufreq_of_match, &match) {
+		info = match->data;
+		if (info->needs_thermal_owner) {
+			of_node_put(np);
+			return true;
+		}
+	}
+
+	return false;
+}
 
 static int __init apple_soc_cpufreq_module_init(void)
 {
@@ -2808,7 +3044,7 @@ static int __init apple_soc_cpufreq_module_init(void)
 		apple_soc_cpufreq_driver.set_boost = NULL;
 	}
 
-	if (of_machine_is_compatible("apple,t8132")) {
+	if (apple_soc_cpufreq_needs_thermal_owner()) {
 		apple_soc_cpufreq_driver.online = apple_soc_cpufreq_online;
 		apple_soc_cpufreq_driver.offline = apple_soc_cpufreq_offline;
 	}

@@ -20,12 +20,10 @@
 #include <linux/reboot.h>
 #include <linux/suspend.h>
 
-#define LID_WAKE_SETTLE_MS_J716S	2000
-
 static int lid_wake_settle_ms = -1;
 module_param(lid_wake_settle_ms, int, 0444);
 MODULE_PARM_DESC(lid_wake_settle_ms,
-		 "A lid-open report this many ms or less after system sleep starts does not wake the system (0 = always wake, default: 2000 on the J716s, 0 elsewhere)");
+		 "A lid-open report this many ms or less after system sleep starts does not wake the system (0 = always wake, default: device tree apple,lid-wake-settle-ms or 0)");
 
 /**
  * struct macsmc_input
@@ -216,11 +214,20 @@ static bool macsmc_input_lid_wake_ok(struct macsmc_input *smcin, unsigned long e
 	return true;
 }
 
-static void macsmc_input_event_lid(struct macsmc_input *smcin, unsigned long event)
+static void macsmc_input_event_lid(struct macsmc_input *smcin, unsigned long event,
+				   const u64 *received_ns)
 {
 	u8 lid_state = !!((event >> 8) & 0xff);
 
 	guard(mutex)(&smcin->lid_lock);
+
+	/*
+	 * A lid notification received before wakeup_mode closed is stale once
+	 * full resume has resynchronised SW_LID from live MSLD.
+	 */
+	if (!smcin->wakeup_mode &&
+	    macsmc_input_is_wake_event(smcin, received_ns))
+		return;
 
 	if (smcin->wakeup_mode && !lid_state &&
 	    !macsmc_input_lid_wake_ok(smcin, event)) {
@@ -248,7 +255,7 @@ static int macsmc_input_event(struct notifier_block *nb, unsigned long event, vo
 		macsmc_input_event_button(smcin, event, data);
 		return NOTIFY_OK;
 	case SMC_EV_LID:
-		macsmc_input_event_lid(smcin, event);
+		macsmc_input_event_lid(smcin, event, data);
 		return NOTIFY_OK;
 	default:
 		/* SMC event meant for another driver */
@@ -313,6 +320,18 @@ static void macsmc_input_unregister_notifier(void *data)
 	blocking_notifier_chain_unregister(&smcin->smc->event_handlers, &smcin->nb);
 }
 
+static unsigned int macsmc_input_lid_settle_ms(int param_ms,
+					       const struct device_node *smc_np)
+{
+	u32 settle_ms = 0;
+
+	if (param_ms >= 0)
+		return param_ms;
+	if (!of_property_read_u32(smc_np, "apple,lid-wake-settle-ms", &settle_ms))
+		return settle_ms;
+	return 0;
+}
+
 static int macsmc_input_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
@@ -338,11 +357,8 @@ static int macsmc_input_probe(struct platform_device *pdev)
 	if (error)
 		return error;
 
-	/* No OF node of its own: the false report has been seen on the J716s only. */
-	if (lid_wake_settle_ms >= 0)
-		smcin->lid_settle_ms = lid_wake_settle_ms;
-	else if (of_machine_is_compatible("apple,j716s"))
-		smcin->lid_settle_ms = LID_WAKE_SETTLE_MS_J716S;
+	smcin->lid_settle_ms = macsmc_input_lid_settle_ms(lid_wake_settle_ms,
+							  pdev->dev.parent->of_node);
 
 	smcin->input = devm_input_allocate_device(&pdev->dev);
 	if (!smcin->input)
@@ -446,9 +462,9 @@ static int macsmc_input_pm_prepare(struct device *dev)
 			return -EBUSY;
 		}
 	}
-	smcin->sleep_start = ktime_get_boottime();
-	smcin->lid_held = false;
 	if (!smcin->wakeup_mode) {
+		smcin->sleep_start = ktime_get_boottime();
+		smcin->lid_held = false;
 		smcin->power_wake_held = false;
 		smcin->wake_end_ns = 0;
 	}
@@ -466,7 +482,8 @@ static void macsmc_input_pm_complete(struct device *dev)
 	guard(mutex)(&smcin->lid_lock);
 	/* Keep the wake window and held lid event through an automatic dark re-sleep. */
 	if (pm_dark_wake()) {
-		smcin->dark = apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &lid) < 0 || lid;
+		smcin->dark = apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &lid) < 0 ||
+			      lid || test_bit(SW_LID, smcin->input->sw);
 		return;
 	}
 	macsmc_input_end_wakeup(smcin);

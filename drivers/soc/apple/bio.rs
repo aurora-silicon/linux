@@ -83,7 +83,7 @@ const STATUS_LOCAL: u32 = 0;
 pub(crate) const ENROL_POLL_RETRY: u32 = 5;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Zeroable)]
 pub(crate) struct Identity {
     uuid: [u8; UUID_LEN],
     label: [u8; LABEL_LEN],
@@ -108,6 +108,7 @@ struct Info {
 }
 
 #[repr(C)]
+#[derive(Zeroable)]
 struct List {
     count: u32,
     reserved: u32,
@@ -731,12 +732,12 @@ fn get_info(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
 /// (without a label: the account's records are fprintd's, by identity).
 /// fprintd deletes any of its prints a list lacks, so a list without the
 /// accounts' identities would delete prints a match still answers.
-fn listed(index: &IdentityIndex, accounts: &[[u8; UUID_LEN]]) -> List {
-    let mut out = List {
-        count: 0,
-        reserved: 0,
-        id: [Identity::ZERO; MAX_IDENTITIES],
-    };
+///
+/// A list is 4.5 KiB: it is built in a zeroed allocation, not on the ioctl's
+/// kernel stack.
+fn listed(index: &IdentityIndex, accounts: &[[u8; UUID_LEN]]) -> Result<KBox<List>> {
+    let mut boxed = KBox::<List>::zeroed(GFP_KERNEL)?;
+    let out: &mut List = &mut boxed;
     for entry in index.entries.iter() {
         if out.count as usize >= MAX_IDENTITIES {
             break;
@@ -754,15 +755,15 @@ fn listed(index: &IdentityIndex, accounts: &[[u8; UUID_LEN]]) -> List {
         out.id[out.count as usize] = Identity { uuid: *uuid, label: [0; LABEL_LEN] };
         out.count += 1;
     }
-    out
+    Ok(boxed)
 }
 
 fn list(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
-    let out = listed(ctx.index, ctx.account_identities);
+    let out = listed(ctx.index, ctx.account_identities)?;
 
     UserSlice::new(user, core::mem::size_of::<List>())
         .writer()
-        .write(&out)?;
+        .write(&*out)?;
     ok()
 }
 
@@ -800,14 +801,14 @@ mod list_accounts_tests {
         let shared = Identity { uuid: [1; UUID_LEN], label: [b'x'; LABEL_LEN] };
         assert!(index.insert(shared).is_ok());
         let accounts = [[2; UUID_LEN], [1; UUID_LEN], [0; UUID_LEN], [2; UUID_LEN], [3; UUID_LEN]];
-        let out = listed(&index, &accounts);
+        let out = listed(&index, &accounts).unwrap();
         assert_eq!(out.count, 3);
         assert_eq!(out.id[0].uuid, [1; UUID_LEN]);
         assert_eq!(out.id[0].label, [b'x'; LABEL_LEN]);
         assert_eq!(out.id[1].uuid, [2; UUID_LEN]);
         assert_eq!(out.id[1].label, [0; LABEL_LEN]);
         assert_eq!(out.id[2].uuid, [3; UUID_LEN]);
-        assert_eq!(listed(&index, &[]).count, 1);
+        assert_eq!(listed(&index, &[]).unwrap().count, 1);
     }
 }
 

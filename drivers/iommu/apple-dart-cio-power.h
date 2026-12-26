@@ -17,7 +17,7 @@ struct dart_cio_power {
 	bool valid;
 };
 
-static bool dart_cio_fault(void __iomem *regs, const struct dart_cio_power *s)
+static inline bool dart_cio_fault(void __iomem *regs, const struct dart_cio_power *s)
 {
 	for (unsigned int i = 0; i < DIV_ROUND_UP(s->streams, 32); i++)
 		if (readl(regs + 0x4000 + 4 * i))
@@ -25,7 +25,7 @@ static bool dart_cio_fault(void __iomem *regs, const struct dart_cio_power *s)
 	return readl(regs + 0x704) & 0x777;
 }
 
-static int dart_cio_idle(void __iomem *regs, const struct dart_cio_power *s)
+static inline int dart_cio_idle(void __iomem *regs, const struct dart_cio_power *s)
 {
 	unsigned int rports = FIELD_GET(GENMASK(18, 16), s->params[1]);
 	unsigned int wports = FIELD_GET(GENMASK(22, 20), s->params[1]);
@@ -57,7 +57,7 @@ static int dart_cio_idle(void __iomem *regs, const struct dart_cio_power *s)
 #define DART_CIO_VERSION_MIN 0x202
 #define DART_CIO_VERSION_T6050 0x204
 
-static int dart_cio_admit(void __iomem *regs, u32 *params, unsigned int streams,
+static inline int dart_cio_admit(void __iomem *regs, u32 *params, unsigned int streams,
 			  bool partitions)
 {
 	u32 version;
@@ -81,7 +81,7 @@ static int dart_cio_admit(void __iomem *regs, u32 *params, unsigned int streams,
  * while its sleep can still be refused with everything running. @quiesced adds the checks
  * that need the requesters stopped. Uses @s as scratch: only before a capture.
  */
-static int dart_cio_check(void __iomem *regs, struct dart_cio_power *s,
+static inline int dart_cio_check(void __iomem *regs, struct dart_cio_power *s,
 			  unsigned int streams, bool partitions, bool quiesced)
 {
 	int ret;
@@ -102,7 +102,7 @@ static int dart_cio_check(void __iomem *regs, struct dart_cio_power *s,
 	return readl(regs + DART_POWER_ERROR_MASK) ? -EBUSY : 0;
 }
 
-static int dart_cio_capture(void __iomem *regs, struct dart_cio_power *s,
+static inline int dart_cio_capture(void __iomem *regs, struct dart_cio_power *s,
 			    unsigned int streams, bool partitions)
 {
 	struct dart_power_state *p = &s->common;
@@ -152,7 +152,7 @@ static int dart_cio_capture(void __iomem *regs, struct dart_cio_power *s,
 }
 
 /* One command per SID; DISABLE_STREAMS has no readback equality contract. */
-static void dart_cio_disable_streams(void __iomem *regs, const struct dart_cio_power *s)
+static inline void dart_cio_disable_streams(void __iomem *regs, const struct dart_cio_power *s)
 {
 	for (unsigned int sid = 0; sid < s->streams; sid++)
 		if (s->enabled[sid / 32] & BIT(sid % 32))
@@ -161,7 +161,7 @@ static void dart_cio_disable_streams(void __iomem *regs, const struct dart_cio_p
 	mb();
 }
 
-static int dart_cio_disable(void __iomem *regs, const struct dart_cio_power *s)
+static inline int dart_cio_disable(void __iomem *regs, const struct dart_cio_power *s)
 {
 	int ret;
 
@@ -187,7 +187,7 @@ static int dart_cio_disable(void __iomem *regs, const struct dart_cio_power *s)
 }
 
 /* GAPF is already on; all requesters remain stopped until this returns zero. */
-static int dart_cio_restore(void __iomem *regs, const struct dart_cio_power *s)
+static inline int dart_cio_restore(void __iomem *regs, const struct dart_cio_power *s)
 {
 	const struct dart_power_state *p = &s->common;
 	u32 protect, lock;

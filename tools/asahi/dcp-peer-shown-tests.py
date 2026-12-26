@@ -9,7 +9,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = (ROOT / 'drivers/gpu/drm/apple/dcp-peer-frames-v27.h').read_text()
 H17P = (ROOT / 'drivers/gpu/drm/apple/iomfb_h17p.h').read_text()
-V26 = (ROOT / 'drivers/gpu/drm/apple/dcp-peer-v26_6.inc').read_text()
+V26 = (ROOT / 'drivers/gpu/drm/apple/dcp-peer-v26_6.c').read_text()
 RUNTIME = (ROOT / 'drivers/gpu/drm/apple/dcp-peer-runtime-v27.inc').read_text()
 SHOWN = '''	*shown = s->have_shown[0] && s->shown[0] == done &&
 		 s->have_shown[1] && s->shown[1] == done;
@@ -37,7 +37,9 @@ def extract_fn(src: str, name: str) -> str:
 
 
 h17p_slice = H17P[H17P.index('#define IOMFB_DROPPED_MAX'):H17P.index('\n/* The H17P swap boundary')]
-forget_fn = extract_fn(V26, 'dcp_peer_forget')
+forget_fn = '\n'.join(extract_fn(V26, name) for name in (
+    'dcp_peer_recall_end_locked', 'dcp_peer_unpark_locked',
+    'dcp_peer_recall_forget_locked', 'dcp_peer_forget'))
 sync_fn = extract_fn(V26, 'dcp_peer_retire_sync')
 record_fn = extract_fn(RUNTIME, 'dcp_peer_record_retired_v27')
 transition_end_fn = extract_fn(RUNTIME, 'dcp_peer_transition_end')
@@ -233,6 +235,13 @@ static void mutex_unlock_guard(struct mutex_guard *g)
 
 ''' + HEADER.replace('#include <linux/types.h>', '') + '\n' + h17p_slice + r'''
 
+/* The recall of a lent engine is not under test: nothing here is lent. */
+struct delayed_work { int unused; };
+static int system_freezable_wq;
+#define mod_delayed_work(wq, work, delay) \
+	((void)(wq), (void)(work), (void)(delay), assert(!"nothing is recalled here"))
+#define lockdep_assert_held(lock) ((void)(lock), assert(tls_holding_peer_lock))
+
 struct dcp_peer_tiling {
 	bool active;
 };
@@ -244,6 +253,10 @@ struct apple_dcp {
 	struct apple_dcp *peer_owner;
 	struct dcp_peer_tiling peer_tiling;
 	struct dcp_peer_frames_v27 peer_frames;
+	struct apple_dcp *peer_recalled, *peer_recaller;
+	struct apple_dcp *peer_parked, *peer_parker;
+	bool peer_replug, peer_replug_back;
+	struct delayed_work peer_recall_wq;
 	bool peer_unbinding;
 	bool peer_transition_active;
 	u32 peer_transition_seq;

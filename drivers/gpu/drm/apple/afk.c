@@ -2241,6 +2241,12 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 			 */
 			epic_name = NULL;
 			epic_class = NULL;
+		} else if (ret == -ENOENT && ep->endpoint == SYSTEM_ENDPOINT) {
+			/* Firmware 27 on T8112 and T600x reports services without one. */
+			dev_dbg(ep->dcp->dev,
+				"AFK[ep:%02x]: %s has no EPIC identity; ignored\n",
+				ep->endpoint, name);
+			return;
 		} else if (ret) {
 			dev_err(ep->dcp->dev,
 				"AFK[ep:%02x]: failed to extract init props: %d\n",

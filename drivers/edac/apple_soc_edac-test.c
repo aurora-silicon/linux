@@ -1896,6 +1896,170 @@ static void edac_test_wake_cancels_pending_rearm(struct kunit *test)
 	enable_irq(sim->virq[0]);
 }
 
+#if IS_ENABLED(CONFIG_PM_SLEEP)
+/*
+ * System suspend must pause pending backoff rearm timers across all sources
+ * so non-freezable system_wq timers cannot wake CPUs or unmask sticky lines
+ * during s2idle; resume restores non-wake-latched rearms while wake-latched
+ * sources already unmasked by resume_noirq stay clear.
+ */
+static void edac_test_suspend_pauses_rearm_and_resume_restores(struct kunit *test)
+{
+	struct edac_test_wake_sim *sim = edac_test_wake_sim_setup(test);
+	struct irq_data *d0 = irq_get_irq_data(sim->virq[0]);
+	struct irq_data *d1 = irq_get_irq_data(sim->virq[1]);
+
+	KUNIT_ASSERT_NOT_NULL(test, d0);
+	KUNIT_ASSERT_NOT_NULL(test, d1);
+	dev_set_drvdata(sim->edac.dev, &sim->edac);
+
+	/* Arm pending backoff rearms on both wake-latched (0) and normal (1). */
+	sim->irqs[0].wake_window = true;
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim->virq[0],
+					      IRQCHIP_STATE_PENDING, true),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim->virq[1],
+					      IRQCHIP_STATE_PENDING, true),
+			0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim->exited[0],
+						    msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim->exited[1],
+						    msecs_to_jiffies(2000)),
+			0UL);
+	synchronize_irq(sim->virq[0]);
+	synchronize_irq(sim->virq[1]);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&sim->irqs[0].rearm));
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&sim->irqs[1].rearm));
+
+	KUNIT_ASSERT_NOT_NULL(test, apple_soc_edac_pm_ops.suspend);
+	KUNIT_ASSERT_NOT_NULL(test, apple_soc_edac_pm_ops.resume);
+	KUNIT_ASSERT_EQ(test, apple_soc_edac_pm_ops.suspend(sim->edac.dev), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim->irqs[0].rearm));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim->irqs[1].rearm));
+
+	/* Late IRQ thread during suspend must not arm a timer while asleep. */
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_edac_irq_thread(sim->virq[1], &sim->irqs[1]),
+			IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim->irqs[1].rearm));
+
+	/* Full sleep/wake cycle: resume_noirq unmasks wake-latched source 0. */
+	KUNIT_ASSERT_NOT_NULL(test, apple_soc_edac_pm_ops.resume_noirq);
+	KUNIT_ASSERT_EQ(test, apple_soc_edac_pm_ops.resume_noirq(sim->edac.dev), 0);
+	KUNIT_EXPECT_TRUE(test, sim->irqs[0].irq_enabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(d0));
+	KUNIT_EXPECT_FALSE(test, sim->irqs[1].irq_enabled);
+
+	/* Resume restores pending rearm on normal source 1, not source 0. */
+	KUNIT_ASSERT_EQ(test, apple_soc_edac_pm_ops.resume(sim->edac.dev), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim->irqs[0].rearm));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&sim->irqs[1].rearm));
+	KUNIT_EXPECT_TRUE(test, sim->irqs[0].irq_enabled);
+	KUNIT_EXPECT_FALSE(test, sim->irqs[1].irq_enabled);
+}
+
+/*
+ * An aborted suspend (suspend followed by resume without resume_noirq) must
+ * restore pending rearms on all sources, while idle/exhausted sources without
+ * pending rearms must not schedule spurious rearm work.
+ */
+static void edac_test_aborted_suspend_restores_rearms(struct kunit *test)
+{
+	struct edac_test_wake_sim *sim = edac_test_wake_sim_setup(test);
+
+	dev_set_drvdata(sim->edac.dev, &sim->edac);
+	KUNIT_ASSERT_NOT_NULL(test, apple_soc_edac_pm_ops.suspend);
+	KUNIT_ASSERT_NOT_NULL(test, apple_soc_edac_pm_ops.resume);
+
+	/* Source 0 has a pending rearm; source 1 is idle (enabled, no rearm). */
+	sim->irqs[0].wake_window = true;
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim->virq[0],
+					      IRQCHIP_STATE_PENDING, true),
+			0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim->exited[0],
+						    msecs_to_jiffies(2000)),
+			0UL);
+	synchronize_irq(sim->virq[0]);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&sim->irqs[0].rearm));
+	KUNIT_ASSERT_FALSE(test, delayed_work_pending(&sim->irqs[1].rearm));
+
+	KUNIT_ASSERT_EQ(test, apple_soc_edac_pm_ops.suspend(sim->edac.dev), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim->irqs[0].rearm));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim->irqs[1].rearm));
+
+	/* Aborted suspend skips resume_noirq and goes straight to resume. */
+	KUNIT_ASSERT_EQ(test, apple_soc_edac_pm_ops.resume(sim->edac.dev), 0);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&sim->irqs[0].rearm));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim->irqs[1].rearm));
+}
+
+/*
+ * An in-flight apple_soc_edac_rearm() racing with suspend must not unmask
+ * the IRQ line once suspended is set; instead it latches deferred_backoff_ms
+ * so resume reschedules the pending backoff delay cleanly without skipping
+ * the first 1 s backoff step.
+ */
+static void edac_test_inflight_rearm_and_suspended_backoff(struct kunit *test)
+{
+	struct edac_test_wake_sim *sim = edac_test_wake_sim_setup(test);
+	struct irq_data *d1 = irq_get_irq_data(sim->virq[1]);
+
+	KUNIT_ASSERT_NOT_NULL(test, d1);
+	dev_set_drvdata(sim->edac.dev, &sim->edac);
+	KUNIT_ASSERT_NOT_NULL(test, apple_soc_edac_pm_ops.suspend);
+	KUNIT_ASSERT_NOT_NULL(test, apple_soc_edac_pm_ops.resume);
+
+	/*
+	 * Simulate an IRQ arriving while suspended: deferred_backoff_ms must
+	 * preserve the first 1 s delay (not skip to 2 s) while backoff_ms
+	 * advances to 2 s for the subsequent retry.
+	 */
+	KUNIT_ASSERT_EQ(test, apple_soc_edac_pm_ops.suspend(sim->edac.dev), 0);
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim->virq[1],
+					      IRQCHIP_STATE_PENDING, true),
+			0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim->exited[1],
+						    msecs_to_jiffies(2000)),
+			0UL);
+	synchronize_irq(sim->virq[1]);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim->irqs[1].rearm));
+	KUNIT_EXPECT_EQ(test, sim->irqs[1].deferred_backoff_ms,
+			APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, sim->irqs[1].backoff_ms,
+			2 * APPLE_SOC_EDAC_BACKOFF_MS);
+
+	/*
+	 * Simulate an in-flight rearm worker acquiring irq_lock after suspend
+	 * set suspended=true: it must keep the line masked and preserve
+	 * deferred_backoff_ms.
+	 */
+	sim->irqs[1].deferred_backoff_ms = 0;
+	sim->irqs[1].pending_backoff_ms = APPLE_SOC_EDAC_BACKOFF_MS;
+	apple_soc_edac_rearm(&sim->irqs[1].rearm.work);
+	KUNIT_EXPECT_FALSE(test, sim->irqs[1].irq_enabled);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(d1));
+	KUNIT_EXPECT_EQ(test, sim->irqs[1].deferred_backoff_ms,
+			APPLE_SOC_EDAC_BACKOFF_MS);
+
+	/* Resume re-enables and schedules rearm with the deferred 1 s delay. */
+	KUNIT_ASSERT_EQ(test, apple_soc_edac_pm_ops.resume(sim->edac.dev), 0);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&sim->irqs[1].rearm));
+	KUNIT_EXPECT_EQ(test, sim->irqs[1].pending_backoff_ms,
+			APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, sim->irqs[1].deferred_backoff_ms, 0U);
+	KUNIT_EXPECT_FALSE(test, sim->irqs[1].irq_enabled);
+}
+#endif
+
 static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_source_t6041),
 	KUNIT_CASE(edac_test_irq_wake_window),
@@ -1946,6 +2110,11 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_teardown_enabled_and_pending),
 	KUNIT_CASE(edac_test_wake_reenables_exhausted_source),
 	KUNIT_CASE(edac_test_wake_cancels_pending_rearm),
+#if IS_ENABLED(CONFIG_PM_SLEEP)
+	KUNIT_CASE(edac_test_suspend_pauses_rearm_and_resume_restores),
+	KUNIT_CASE(edac_test_aborted_suspend_restores_rearms),
+	KUNIT_CASE(edac_test_inflight_rearm_and_suspended_backoff),
+#endif
 	{}
 };
 

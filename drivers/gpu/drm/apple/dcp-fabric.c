@@ -431,6 +431,7 @@ static bool dcp_typec_route_available(struct apple_dcp_typec_route *route)
 					    .hybrid_first = dcp_typec_hybrid_first() };
 
 	pipeline.presence = dcp_hdmi_presence(route->dcp);
+	pipeline.lent = dcp_peer_lent_v27(route->dcp, &pipeline.lent_active);
 	return dcp_fabric_available(&pipeline, &policy);
 }
 
@@ -613,6 +614,8 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 				struct phy *phy, unsigned int dpin, u8 rate)
 {
 	bool t8132 = dcp_t8132_ext_hw(route->dcp);
+	bool t6030 = dcp_fabric_t6030_xbar();
+	const struct apple_atc_dp_ops *atc;
 	int ret;
 
 	/*
@@ -620,13 +623,12 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 	 * crossbar's pixel clock n + 1. Each clock has its own source.
 	 */
 	if (dcp_fabric_t6050_xbar()) {
-		typeof(apple_t6050_dp_tunnel_clock) *fn =
-			symbol_get(apple_t6050_dp_tunnel_clock);
+		const struct apple_t6050_dp_ops *ops = apple_t6050_dp_get_ops();
 
-		if (!fn)
+		if (!ops)
 			return rate ? -EOPNOTSUPP : 0;
-		ret = fn(phy, dpin + 1, rate);
-		symbol_put(apple_t6050_dp_tunnel_clock);
+		ret = ops->tunnel_clock(phy, dpin + 1, rate);
+		apple_t6050_dp_put_ops();
 		if (!ret)
 			route->tunnel_rate = rate;
 		return ret;
@@ -641,31 +643,18 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 	}
 
 	/* A T8132 dcpext names its source (2 or 4), as T6030 does. */
-	if (dcp_fabric_t6030_xbar() || t8132) {
-		typeof(apple_atc_dp_tunnel_rate_source) *fn;
-
-		if (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
-			    dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0)
-			return -EOPNOTSUPP;
-		fn = symbol_get(apple_atc_dp_tunnel_rate_source);
-		if (fn) {
-			ret = fn(phy, route->mux_index, dpin, rate);
-			symbol_put(apple_atc_dp_tunnel_rate_source);
-			return ret;
-		}
-		/* An older ATC provider clocks source 0 only, as before. */
-		if (route->mux_index != 0)
-			return -ENOENT;
-	}
-	{
-		typeof(apple_atc_dp_tunnel_rate) *fn;
-
-		fn = symbol_get(apple_atc_dp_tunnel_rate);
-		if (!fn)
-			return -ENOENT;
-		ret = fn(phy, dpin, rate);
-		symbol_put(apple_atc_dp_tunnel_rate);
-	}
+	if ((t6030 || t8132) &&
+	    (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
+		     dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0))
+		return -EOPNOTSUPP;
+	atc = apple_atc_dp_get_ops();
+	if (!atc)
+		return -ENOENT;
+	if (t6030 || t8132)
+		ret = atc->tunnel_rate_source(phy, route->mux_index, dpin, rate);
+	else
+		ret = atc->tunnel_rate(phy, dpin, rate);
+	apple_atc_dp_put_ops();
 	return ret;
 }
 
@@ -707,14 +696,13 @@ static bool dcp_xbar_t6041(struct mux_control *mux);
 
 static int dcp_dpxbar_tunnel_select_source(struct mux_control *mux, int state)
 {
-	typeof(&apple_dpxbar_tunnel_select_source) select =
-		symbol_get(apple_dpxbar_tunnel_select_source);
+	const struct apple_dpxbar_ops *ops = apple_dpxbar_get_ops();
 	int ret;
 
-	if (!select)
+	if (!ops)
 		return -ENOENT;
-	ret = select(mux, state);
-	symbol_put(apple_dpxbar_tunnel_select_source);
+	ret = ops->tunnel_select_source(mux, state);
+	apple_dpxbar_put_ops();
 	return ret;
 }
 
@@ -812,8 +800,8 @@ bool dcp_typec_phy_release(struct apple_dcp *dcp)
 	return true;
 }
 
-static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
-				    struct mux_control *xbar)
+static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
+				struct mux_control *xbar)
 {
 	struct apple_dcp *dcp = route->dcp;
 	struct apple_connector *connector =
@@ -983,6 +971,19 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	return 0;
 }
 
+/* -EBUSY while the pipeline helps another display and is still in use there. */
+static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
+				    struct mux_control *xbar)
+{
+	int ret;
+
+	if (!dcp_peer_claim_v27(route->dcp))
+		return -EBUSY;
+	ret = dcp_typec_route_take(route, xbar);
+	dcp_peer_claim_done_v27(route->dcp);
+	return ret;
+}
+
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
@@ -1087,6 +1088,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	ended_attachment = dcp_modes_end_typec(dcp, route);
 	if (dcp->active_typec_route == route)
 		WRITE_ONCE(dcp->active_typec_route, NULL);
+	dcp_peer_route_left_v27(dcp);
 	dcp_ext_idle_kick(dcp);
 
 	if (connector && connector->dcp == to_platform_device(dcp->dev)) {
@@ -2029,16 +2031,22 @@ static void dcp_hdmi_hpd_notify(struct apple_dcp *dcp, bool hpd)
 /*
  * A converter whose power this driver holds, on a connector with its own HPD
  * line, and whose connect copes with a converter still booting: the 13.5
- * firmware line, where the converter holds HPD itself and the connect needs
- * no link configuration. Elsewhere, an adopted session on newer firmware
- * included, the connect raises AP HPD before its link wait and needs that
- * wait, so the converter stays powered there. The desktop 26.x output
- * connects through dcp_desktop_dptx_connect(), which does not power it up.
+ * firmware line (where the converter holds HPD itself and the connect needs no
+ * link configuration) and the firmware 27 line (where the converter boots
+ * within DPTX_CONNECT_TIMEOUT and a cold connect treats a missing link
+ * configuration as non-fatal). T6041 opt-in ext-idle manages the rail itself,
+ * and the desktop 26.x output connects through dcp_desktop_dptx_connect(),
+ * which does not power it up.
  */
 static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
 {
-	return dcp->dp2hdmi_pwren && dcp->hdmi_hpd_irq && !dcp->external_native &&
-	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	if (!dcp->dp2hdmi_pwren || !dcp->hdmi_hpd || !dcp->hdmi_hpd_irq ||
+	    dcp->external_native || dcp->t6041_ext_idle ||
+	    dcp_is_typec_output(dcp))
+		return false;
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		return true;
+	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
 	       dcp_dp2hdmi_link_optional(dcp);
 }
 
@@ -2160,6 +2168,41 @@ static void dcp_hdmi_converter_off_work(struct work_struct *work)
 	}
 	if (dcp_hdmi_converter_down(dcp))
 		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
+	dcp_ext_idle_kick(dcp);
+}
+
+/*
+ * A USB-C display asked for the engine that helps @dcp's display. Once the pair
+ * has stopped, hand it over; when nobody needs it any more, take it back.
+ */
+static void dcp_peer_recall_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     peer_recall_wq);
+	struct apple_dcp *lent = READ_ONCE(dcp->peer_recalled);
+	struct apple_dcp_typec_port *port;
+	struct apple_dcp_typec_route *route;
+	bool waited = false, freed, again;
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		list_for_each_entry(port, &dcp_typec_ports, link) {
+			if (port->owner || !port->dp_wanted || !port->dp_hpd ||
+			    port->typec_yielded)
+				continue;
+			list_for_each_entry(route, &port->routes, port_link)
+				waited |= route->dcp == lent;
+		}
+		again = dcp_peer_recall_run_v27(dcp, waited, &freed);
+		if (freed)
+			dcp_typec_pipeline_freed();
+	}
+	/* Not under the fabric lock: these take the modeset locks. */
+	again |= dcp_peer_replug_run_v27(dcp);
+	if (dcp->crtc)
+		dcp_peer_limit_update_v27(dcp->crtc->base.dev);
+	if (again)
+		queue_delayed_work(system_freezable_wq, &dcp->peer_recall_wq,
+				   msecs_to_jiffies(DCP_PEER_RECALL_POLL_MS));
 }
 
 void dcp_fabric_init(struct apple_dcp *dcp)
@@ -2175,10 +2218,12 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	mutex_init(&dcp->hdmi_converter_lock);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
+	INIT_DELAYED_WORK(&dcp->peer_recall_wq, dcp_peer_recall_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
 	disable_delayed_work(&dcp->hdmi_converter_off_wq);
 	disable_delayed_work(&dcp->hybrid_wq);
+	disable_delayed_work(&dcp->peer_recall_wq);
 }
 
 /* Caller enables the HPD IRQ first; a later edge invalidates this sample. */
@@ -2313,6 +2358,7 @@ static void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 		pipeline->fixed_busy = dcp_typec_route_busy(route);
 		pipeline->owned = !!dcp->active_typec_route ||
 				  dcp_typec_safe_held(dcp);
+		pipeline->lent = dcp_peer_lent_v27(dcp, &pipeline->lent_active);
 		pipeline->tunnel_held = dcp_typec_tunnel_held(dcp);
 		pipeline->presence = dcp_hdmi_presence(dcp);
 		pipeline->services_ready = tunnel ? dcp_tb_services_ready(dcp) :
@@ -2419,7 +2465,8 @@ static bool dcp_typec_port_handback(struct apple_dcp_typec_port *port)
  * best-ranked free one.  Without dual-stream docks a free Type-C-only
  * pipeline comes first even when the port last had the hybrid, which an HDMI
  * display needs, unless the route would only follow its CRTC to the hybrid
- * (see dcp_fabric_score()).
+ * (see dcp_fabric_score()).  With none free, one that only helps another
+ * display is asked back, and taken here if that display does not use it.
  */
 static struct apple_dcp_typec_route *
 dcp_typec_free_route(struct apple_dcp_typec_port *port)
@@ -2429,13 +2476,18 @@ dcp_typec_free_route(struct apple_dcp_typec_port *port)
 		.follow = dcp_typec_port_follows(port),
 		.hybrid_first = dcp_typec_hybrid_first(),
 	};
+	struct apple_dcp_typec_route *route;
 
 	/* Its display would come up before the panel does. */
 	if (dcp_typec_port_handback(port))
 		return NULL;
 	dcp_fabric_snapshot_port(port, false);
-	return dcp_fabric_real_route(dcp_fabric_free_route(&port->core,
-							   &policy));
+	route = dcp_fabric_real_route(dcp_fabric_free_route(&port->core, &policy));
+	if (route)
+		return route;
+	policy.recall = true;
+	route = dcp_fabric_real_route(dcp_fabric_free_route(&port->core, &policy));
+	return route && dcp_peer_recall_v27(route->dcp) ? route : NULL;
 }
 
 /*
@@ -3645,43 +3697,37 @@ static bool dcp_t602x_tunnel_route(struct apple_dcp_typec_route *route)
  */
 int dcp_dpxbar_link(struct mux_control *mux, bool up)
 {
-	typeof(&apple_dpxbar_link_up) fn;
+	const struct apple_dpxbar_ops *ops = apple_dpxbar_get_ops();
 	int ret;
 
-	fn = up ? symbol_get(apple_dpxbar_link_up) :
-		  symbol_get(apple_dpxbar_link_down);
-	if (!fn)
+	if (!ops)
 		return -ENOENT;
-	ret = fn(mux);
-	if (up)
-		symbol_put(apple_dpxbar_link_up);
-	else
-		symbol_put(apple_dpxbar_link_down);
+	ret = up ? ops->link_up(mux) : ops->link_down(mux);
+	apple_dpxbar_put_ops();
 	return ret;
 }
 
 static int dcp_dpxbar_preselect(struct mux_control *mux, int state)
 {
-	typeof(&apple_dpxbar_preselect) fn = symbol_get(apple_dpxbar_preselect);
+	const struct apple_dpxbar_ops *ops = apple_dpxbar_get_ops();
 	int ret;
 
-	if (!fn)
+	if (!ops)
 		return -ENOENT;
-	ret = fn(mux, state);
-	symbol_put(apple_dpxbar_preselect);
+	ret = ops->preselect(mux, state);
+	apple_dpxbar_put_ops();
 	return ret;
 }
 
 static bool dcp_dpxbar_idle_unselected(struct mux_control *mux)
 {
-	typeof(&apple_dpxbar_idle_unselected) fn =
-		symbol_get(apple_dpxbar_idle_unselected);
+	const struct apple_dpxbar_ops *ops = apple_dpxbar_get_ops();
 	bool idle;
 
-	if (!fn)
+	if (!ops)
 		return false;
-	idle = fn(mux);
-	symbol_put(apple_dpxbar_idle_unselected);
+	idle = ops->idle_unselected(mux);
+	apple_dpxbar_put_ops();
 	return idle;
 }
 
@@ -3696,7 +3742,7 @@ static bool dcp_dpxbar_idle_unselected(struct mux_control *mux)
 static int dcp_tunnel_prepare(struct apple_dcp_typec_route *route,
 			      struct mux_control *xbar)
 {
-	typeof(&apple_atc_dp_tunnel_open) open;
+	const struct apple_atc_dp_ops *atc;
 	struct apple_dcp *dcp = route->dcp;
 	bool preselected = false;
 	int ret;
@@ -3712,11 +3758,11 @@ static int dcp_tunnel_prepare(struct apple_dcp_typec_route *route,
 	/* The clock call starts everything on a PHY that clocks the tunnel. */
 	if (dcp_phy_clocks_tunnel(route->phy))
 		return 0;
-	open = symbol_get(apple_atc_dp_tunnel_open);
-	if (!open)
+	atc = apple_atc_dp_get_ops();
+	if (!atc)
 		return 0;
-	ret = open(route->phy);
-	symbol_put(apple_atc_dp_tunnel_open);
+	ret = atc->tunnel_open(route->phy);
+	apple_atc_dp_put_ops();
 	if (ret && ret != -EOPNOTSUPP) {
 		dev_warn(dcp->dev, "DP tunnel PHY open failed: %d\n", ret);
 		if (preselected)
@@ -3887,17 +3933,17 @@ static int dcp_t8132_crossbar_up_locked(struct apple_dcp *dcp, u32 unit)
  */
 static int dcp_tunnel_xbar_configure(struct apple_dcp_typec_route *route)
 {
-	typeof(&apple_dpxbar_link_configure) configure;
+	const struct apple_dpxbar_ops *ops;
 	int ret;
 
 	if (!dcp_xbar_t8142(route->active_xbar))
 		return 0;
-	configure = symbol_get(apple_dpxbar_link_configure);
-	if (!configure)
+	ops = apple_dpxbar_get_ops();
+	if (!ops)
 		return -ENODEV;
-	ret = configure(route->active_xbar, route->tunnel_dpin + 1,
-			route->tunnel_rate == 0x81 || route->tunnel_rate == 0x82);
-	symbol_put(apple_dpxbar_link_configure);
+	ret = ops->link_configure(route->active_xbar, route->tunnel_dpin + 1,
+				  route->tunnel_rate == 0x81 || route->tunnel_rate == 0x82);
+	apple_dpxbar_put_ops();
 	return ret == -EBUSY ? 0 : ret;
 }
 
@@ -4003,8 +4049,8 @@ int dcp_tunnel_crossbar_down(struct apple_dcp *dcp, u32 unit)
  */
 static int dcp_direct_crossbar_link_t6050(struct apple_dcp *dcp, bool up)
 {
-	typeof(&apple_dp_phy_link_config) get_config;
-	typeof(&apple_dpxbar_link_configure) configure;
+	const struct apple_t6050_dp_ops *phy_ops;
+	const struct apple_dpxbar_ops *ops;
 	struct mux_control *xbar;
 	unsigned int pclk;
 	bool uhbr;
@@ -4024,11 +4070,11 @@ static int dcp_direct_crossbar_link_t6050(struct apple_dcp *dcp, bool up)
 			return 0;
 		if (!up)
 			return dcp_dpxbar_link(xbar, false);
-		configure = symbol_get(apple_dpxbar_link_configure);
-		if (!configure)
+		ops = apple_dpxbar_get_ops();
+		if (!ops)
 			return -ENODEV;
-		ret = configure(xbar, 1, false);
-		symbol_put(apple_dpxbar_link_configure);
+		ret = ops->link_configure(xbar, 1, false);
+		apple_dpxbar_put_ops();
 		/* A link that is already up keeps its configuration. */
 		if (ret == -EBUSY)
 			return 0;
@@ -4036,11 +4082,11 @@ static int dcp_direct_crossbar_link_t6050(struct apple_dcp *dcp, bool up)
 	}
 	if (dcp->dptx_tunnel || !dcp->phy || !xbar)
 		return 0;
-	get_config = symbol_get(apple_dp_phy_link_config);
-	if (!get_config)
+	phy_ops = apple_t6050_dp_get_ops();
+	if (!phy_ops)
 		return dcp->fw_compat == DCP_FIRMWARE_V_27_0 ? -ENODEV : 0;
-	ret = get_config(dcp->phy, &pclk, &uhbr);
-	symbol_put(apple_dp_phy_link_config);
+	ret = phy_ops->link_config(dcp->phy, &pclk, &uhbr);
+	apple_t6050_dp_put_ops();
 	if (ret == -EOPNOTSUPP)
 		return 0;
 	if (!up && ret == -ENOLINK)
@@ -4049,11 +4095,11 @@ static int dcp_direct_crossbar_link_t6050(struct apple_dcp *dcp, bool up)
 		return ret;
 	if (!up)
 		return dcp_dpxbar_link(xbar, false);
-	configure = symbol_get(apple_dpxbar_link_configure);
-	if (!configure)
+	ops = apple_dpxbar_get_ops();
+	if (!ops)
 		return -ENODEV;
-	ret = configure(xbar, pclk, uhbr);
-	symbol_put(apple_dpxbar_link_configure);
+	ret = ops->link_configure(xbar, pclk, uhbr);
+	apple_dpxbar_put_ops();
 	return ret ? ret : dcp_dpxbar_link(xbar, true);
 }
 
@@ -4065,7 +4111,7 @@ static int dcp_direct_crossbar_link_t6050(struct apple_dcp *dcp, bool up)
  */
 static bool dcp_typec_xbar_clocks_on_link(struct apple_dcp *dcp)
 {
-	typeof(&apple_dpxbar_clocks_on_link) fn;
+	const struct apple_dpxbar_ops *ops;
 	struct apple_dcp_typec_route *route;
 	struct mux_control *xbar = NULL;
 	bool ret;
@@ -4080,11 +4126,11 @@ static bool dcp_typec_xbar_clocks_on_link(struct apple_dcp *dcp)
 		xbar = dcp->fixed_xbar;
 	if (!xbar)
 		return false;
-	fn = symbol_get(apple_dpxbar_clocks_on_link);
-	if (!fn)
+	ops = apple_dpxbar_get_ops();
+	if (!ops)
 		return false;
-	ret = fn(xbar);
-	symbol_put(apple_dpxbar_clocks_on_link);
+	ret = ops->clocks_on_link(xbar);
+	apple_dpxbar_put_ops();
 	return ret;
 }
 
@@ -4387,7 +4433,7 @@ static int dcp_tb_candidate(void *data)
 	 * dcp_typec_ordered_dual_stream()).
 	 */
 	unsigned int stream = dcp_fabric_dpin_slot(dpin);
-	bool ordered;
+	bool ordered, lent_active;
 	int ret;
 
 	/*
@@ -4405,8 +4451,11 @@ static int dcp_tb_candidate(void *data)
 	 * (DCP_TB_STICKY_MS of running time from its teardown), and waits for it to be free and
 	 * ready meanwhile, rather than take another: after a deep sleep the dock's dpin0 came back
 	 * first, took the pipeline of a DP-alt display on another port, and both displays came
-	 * back on other connectors.
+	 * back on other connectors. Not for one lent to another display meanwhile, which would
+	 * lose its fast mode while other pipelines may be free.
 	 */
+	if (port->tb_last[stream] && dcp_peer_lent_v27(port->tb_last[stream]->dcp, &lent_active))
+		port->tb_last[stream] = NULL;
 	if (!ordered && port->tb_last[stream] && time_before(jiffies, port->tb_last_until[stream])) {
 		struct dcp_fabric_policy policy = {
 			.dual_stream = dcp_typec_ordered_dual_stream(),
@@ -4455,6 +4504,19 @@ static int dcp_tb_candidate(void *data)
 						     ordered, dpin,
 						     connector_present,
 						     &ret);
+		if (!chosen && ret == -EBUSY) {
+			/* None is free: ask for one that only helps another display. */
+			policy.recall = true;
+			chosen = dcp_fabric_tunnel_candidate(&port->core, &policy,
+							     planned ? &planned->core : NULL,
+							     ordered, dpin, connector_present,
+							     &ret);
+			if (chosen &&
+			    !dcp_peer_recall_v27(dcp_fabric_real_route(chosen)->dcp)) {
+				chosen = NULL;
+				ret = -EBUSY;
+			}
+		}
 		best = dcp_fabric_real_route(chosen);
 		if (!best) {
 			/* The tunnel retries every few seconds: debug only. */
@@ -4656,12 +4718,11 @@ static int dcp_tb_split_teardown_locked(struct apple_dcp_typec_port *port,
 			if (dcp_phy_clocks_tunnel(dcp->split.phy)) {
 				dcp_phy_tunnel_rate(dcp->split.phy, 1, 0);
 			} else {
-				typeof(apple_atc_dp_tunnel_rate) *stop =
-					symbol_get(apple_atc_dp_tunnel_rate);
+				const struct apple_atc_dp_ops *atc = apple_atc_dp_get_ops();
 
-				if (stop) {
-					stop(dcp->split.phy, 1, 0);
-					symbol_put(apple_atc_dp_tunnel_rate);
+				if (atc) {
+					atc->tunnel_rate(dcp->split.phy, 1, 0);
+					apple_atc_dp_put_ops();
 				}
 			}
 		}
@@ -4907,8 +4968,8 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 		}
 		return ret;
 	}
-	/* T6050: the stream's pipeline, held for its tunnel's return */
-	if (of_machine_is_compatible("apple,t6050")) {
+	/* Fixed CRTCs: the stream's pipeline, held for its tunnel's return */
+	if (dcp_typec_fixed_crtcs()) {
 		port->tb_last[dcp_fabric_dpin_slot(dpin)] = *slot;
 		port->tb_last_until[dcp_fabric_dpin_slot(dpin)] = jiffies + msecs_to_jiffies(DCP_TB_STICKY_MS);
 	}
@@ -5985,17 +6046,6 @@ unsigned int dcp_typec_nr_ports(void)
 	return n;
 }
 
-struct device_node *dcp_typec_port_of_node(unsigned int idx)
-{
-	struct apple_dcp_typec_port *port;
-
-	guard(mutex)(&dcp_typec_fabric_lock);
-
-	port = dcp_typec_port_by_index(idx);
-
-	return port ? port->connector_np : NULL;
-}
-
 bool dcp_typec_port_has_candidate(unsigned int idx, struct platform_device *pdev)
 {
 	struct apple_dcp_typec_port *port;
@@ -7007,7 +7057,7 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 		WRITE_ONCE(dcp->hdmi_hpd_drop_notified, true);
 		dcp_hdmi_hpd_notify(dcp, false);
 	}
-	if (!high && dcp->t6041_ext_idle)
+	if (!high)
 		dcp_ext_idle_kick(dcp);
 }
 
@@ -7032,12 +7082,10 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 		dcp_hdmi_connect_failed(dcp, ret);
 		return false;
 	}
-	if (dcp->t6041_ext_idle) {
-		ret = dcp_ext_idle_wake(dcp);
-		if (ret) {
-			dcp_fabric_pmp_idle(dcp);
-			return false;
-		}
+	ret = dcp_ext_idle_wake(dcp);
+	if (ret) {
+		dcp_fabric_pmp_idle(dcp);
+		return false;
 	}
 	ret = dcp_fixed_output_select(dcp);
 
@@ -7053,8 +7101,7 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 	was_connected = READ_ONCE(dcp->dptxport[0].connected);
 	if (ret) {
 		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
-		if (dcp->t6041_ext_idle)
-			dcp_ext_idle_kick(dcp);
+		dcp_ext_idle_kick(dcp);
 	} else {
 		/*
 		 * HPD is back and the port still holds its connection: the CRTC

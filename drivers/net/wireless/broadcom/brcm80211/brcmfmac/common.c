@@ -57,12 +57,14 @@ module_param_named(p2pon, brcmf_p2p_enable, int, 0);
 MODULE_PARM_DESC(p2pon, "Enable legacy p2p management functionality");
 
 /* AWDL interface creation through the vendor command is on by default.
- * awdl=0 at module load turns it off: the AWDL vendor command is then not
- * registered, and nothing in the driver creates or drives an AWDL interface.
+ * awdl=0 turns creation off (BRCMF_VNDR_AWDL_OP_CREATE returns -EOPNOTSUPP),
+ * while teardown (BRCMF_VNDR_AWDL_OP_DESTROY) remains allowed. Writable at
+ * runtime so systems booted with awdl=0 can enable AWDL on demand without
+ * reloading the module.
  */
-static int brcmf_awdl_enable = 1;
-module_param_named(awdl, brcmf_awdl_enable, int, 0444);
-MODULE_PARM_DESC(awdl, "AWDL interface creation through the vendor command (default 1, 0 turns it off)");
+int brcmf_awdl_enable = 1;
+module_param_named(awdl, brcmf_awdl_enable, int, 0644);
+MODULE_PARM_DESC(awdl, "AWDL interface creation through the vendor command (default 1, 0 turns it off, writable at runtime)");
 
 static int brcmf_feature_disable;
 module_param_named(feature_disable, brcmf_feature_disable, int, 0);
@@ -93,12 +95,13 @@ MODULE_PARM_DESC(ignore_probe_fail, "always succeed probe for debugging");
 #endif
 
 static struct brcmfmac_platform_data *brcmfmac_pdata;
+static bool brcmf_pd_registered;
 struct brcmf_mp_global_t brcmf_mp_global;
 
 void brcmf_c_set_joinpref_default(struct brcmf_if *ifp)
 {
 	struct brcmf_pub *drvr = ifp->drvr;
-	struct brcmf_join_pref_params join_pref_params[2];
+	struct brcmf_join_pref_params join_pref_params[2] = { };
 	int err;
 
 	/* Setup join_pref to select target by RSSI (boost on 5GHz) */
@@ -154,11 +157,12 @@ static int brcmf_c_download_blob(struct brcmf_if *ifp,
 
 	brcmf_dbg(TRACE, "Enter\n");
 
+	if (!data || !size || size > U32_MAX)
+		return -EINVAL;
+
 	chunk_buf = kzalloc_flex(*chunk_buf, data, MAX_CHUNK_LEN);
-	if (!chunk_buf) {
-		err = -ENOMEM;
+	if (!chunk_buf)
 		return -ENOMEM;
-	}
 
 	datalen = size;
 	cumulative_len = 0;
@@ -169,7 +173,8 @@ static int brcmf_c_download_blob(struct brcmf_if *ifp,
 			chunk_len = datalen;
 			dl_flag |= DL_END;
 		}
-		memcpy(chunk_buf->data, data + cumulative_len, chunk_len);
+		memcpy(chunk_buf->data, (const u8 *)data + cumulative_len,
+		       chunk_len);
 
 		err = brcmf_c_download(ifp, dl_flag, chunk_buf, chunk_len,
 				       loadvar);
@@ -196,7 +201,7 @@ static int brcmf_c_download_blob(struct brcmf_if *ifp,
 	return err;
 }
 
-static int brcmf_c_process_clm_blob(struct brcmf_if *ifp)
+static int brcmf_c_process_clm_blob(struct brcmf_if *ifp, bool *loaded)
 {
 	struct brcmf_pub *drvr = ifp->drvr;
 	struct brcmf_bus *bus = drvr->bus_if;
@@ -205,6 +210,7 @@ static int brcmf_c_process_clm_blob(struct brcmf_if *ifp)
 
 	brcmf_dbg(TRACE, "Enter\n");
 
+	*loaded = false;
 	err = brcmf_bus_get_blob(bus, &fw, BRCMF_BLOB_CLM);
 	if (err || !fw) {
 		brcmf_info("no clm_blob available (err=%d), device may have limited channels available\n",
@@ -214,6 +220,7 @@ static int brcmf_c_process_clm_blob(struct brcmf_if *ifp)
 
 	err = brcmf_c_download_blob(ifp, fw->data, fw->size,
 				    "clmload", "clmload_status");
+	*loaded = !err;
 
 	release_firmware(fw);
 	return err;
@@ -277,6 +284,8 @@ static int brcmf_c_process_cal_blob(struct brcmf_if *ifp)
 
 	if (!settings->cal_blob || !settings->cal_size)
 		return 0;
+	if (settings->cal_size < 0)
+		return -EINVAL;
 
 	brcmf_info("Calibration blob provided by platform, loading\n");
 	err = brcmf_c_download_blob(ifp, settings->cal_blob, settings->cal_size,
@@ -284,13 +293,35 @@ static int brcmf_c_process_cal_blob(struct brcmf_if *ifp)
 	return err;
 }
 
+/* On BCM4387, 5 GHz channel 52 (DFS) joins get no ACK until the radio has
+ * been cycled UP and DOWN once after a CLM download.
+ */
+static void brcmf_c_cycle_radio(struct brcmf_if *ifp)
+{
+	int err;
+
+	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+	if (err) {
+		bphy_err(ifp->drvr, "BRCMF_C_UP after CLM download failed, %d\n",
+			 err);
+		return;
+	}
+
+	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
+	if (err)
+		bphy_err(ifp->drvr,
+			 "BRCMF_C_DOWN after CLM download failed, radio left up, %d\n",
+			 err);
+}
+
 int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 {
 	struct brcmf_pub *drvr = ifp->drvr;
 	u8 buf[BRCMF_DCMD_SMLEN];
 	struct brcmf_bus *bus;
-	struct brcmf_rev_info_le revinfo;
+	struct brcmf_rev_info_le revinfo = { };
 	struct brcmf_rev_info *ri;
+	bool clm_loaded;
 	char *clmver;
 	char *ptr;
 	s32 err;
@@ -312,7 +343,8 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 		if (ether_addr_equal_unaligned(ifp->mac_addr, brcmf_default_mac_address)) {
 			bphy_err(drvr, "Default MAC is used, replacing with random MAC to avoid conflicts\n");
 			eth_random_addr(ifp->mac_addr);
-			ifp->ndev->addr_assign_type = NET_ADDR_RANDOM;
+			if (ifp->ndev)
+				ifp->ndev->addr_assign_type = NET_ADDR_RANDOM;
 			err = brcmf_c_set_cur_etheraddr(ifp, ifp->mac_addr);
 			if (err < 0)
 				goto done;
@@ -360,7 +392,7 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 				ri->chipname, sizeof(ri->chipname));
 
 	/* Do any CLM downloading */
-	err = brcmf_c_process_clm_blob(ifp);
+	err = brcmf_c_process_clm_blob(ifp, &clm_loaded);
 	if (err < 0) {
 		bphy_err(drvr, "download CLM blob file failed, %d\n", err);
 		goto done;
@@ -380,6 +412,10 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 		goto done;
 	}
 
+	/* Cycle after TxCap and cal load so the radio never comes up without them */
+	if (clm_loaded)
+		brcmf_c_cycle_radio(ifp);
+
 	/* query for 'ver' to get version info from firmware */
 	memset(buf, 0, sizeof(buf));
 	err = brcmf_fil_iovar_data_get(ifp, "ver", buf, sizeof(buf));
@@ -398,7 +434,8 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 	/* locate firmware version number for ethtool */
 	ptr = strrchr(buf, ' ');
 	if (!ptr) {
-		bphy_err(drvr, "Retrieving version number failed");
+		bphy_err(drvr, "Retrieving version number failed\n");
+		err = -EPROTO;
 		goto done;
 	}
 	strscpy(ifp->drvr->fwver, ptr + 1, sizeof(ifp->drvr->fwver));
@@ -418,7 +455,8 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 		strreplace(clmver, '\n', ' ');
 
 		/* store CLM version for adding it to revinfo debugfs file */
-		memcpy(ifp->drvr->clmver, clmver, sizeof(ifp->drvr->clmver));
+		strscpy((char *)ifp->drvr->clmver, clmver,
+			sizeof(ifp->drvr->clmver));
 
 		brcmf_dbg(INFO, "CLM version = %s\n", clmver);
 	}
@@ -526,7 +564,6 @@ struct brcmf_mp_device *brcmf_get_module_param(struct device *dev,
 
 	/* start by using the module parameters */
 	settings->p2p_enable = !!brcmf_p2p_enable;
-	settings->awdl_enable = !!brcmf_awdl_enable;
 	settings->feature_disable = brcmf_feature_disable;
 	settings->fcmode = brcmf_fcmode;
 	settings->roamoff = !!brcmf_roamoff;
@@ -576,11 +613,16 @@ void brcmf_release_module_param(struct brcmf_mp_device *module_param)
 	kfree(module_param);
 }
 
-static int __init brcmf_common_pd_probe(struct platform_device *pdev)
+static int brcmf_common_pd_probe(struct platform_device *pdev)
 {
+	struct brcmfmac_platform_data *pdata = dev_get_platdata(&pdev->dev);
+
 	brcmf_dbg(INFO, "Enter\n");
 
-	brcmfmac_pdata = dev_get_platdata(&pdev->dev);
+	if (!pdata)
+		return -EINVAL;
+
+	brcmfmac_pdata = pdata;
 
 	if (brcmfmac_pdata->power_on)
 		brcmfmac_pdata->power_on();
@@ -590,10 +632,13 @@ static int __init brcmf_common_pd_probe(struct platform_device *pdev)
 
 static void brcmf_common_pd_remove(struct platform_device *pdev)
 {
+	struct brcmfmac_platform_data *pdata = brcmfmac_pdata;
+
 	brcmf_dbg(INFO, "Enter\n");
 
-	if (brcmfmac_pdata->power_off)
-		brcmfmac_pdata->power_off();
+	brcmfmac_pdata = NULL;
+	if (pdata && pdata->power_off)
+		pdata->power_off();
 }
 
 static struct platform_driver brcmf_pd = {
@@ -611,6 +656,7 @@ static int __init brcmfmac_module_init(void)
 	err = platform_driver_probe(&brcmf_pd, brcmf_common_pd_probe);
 	if (err == -ENODEV)
 		brcmf_dbg(INFO, "No platform data available.\n");
+	brcmf_pd_registered = !err;
 
 	/* Initialize global module parameters */
 	brcmf_mp_attach();
@@ -618,8 +664,10 @@ static int __init brcmfmac_module_init(void)
 	/* Continue the initialization by registering the different busses */
 	err = brcmf_core_init();
 	if (err) {
-		if (brcmfmac_pdata)
+		if (brcmf_pd_registered) {
 			platform_driver_unregister(&brcmf_pd);
+			brcmf_pd_registered = false;
+		}
 	}
 
 	return err;
@@ -628,10 +676,314 @@ static int __init brcmfmac_module_init(void)
 static void __exit brcmfmac_module_exit(void)
 {
 	brcmf_core_exit();
-	if (brcmfmac_pdata)
+	if (brcmf_pd_registered) {
 		platform_driver_unregister(&brcmf_pd);
+		brcmf_pd_registered = false;
+	}
 }
 
 module_init(brcmfmac_module_init);
 module_exit(brcmfmac_module_exit);
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/test.h>
+#include "proto.h"
+
+struct brcmf_common_test_state {
+	unsigned int set_calls;
+	unsigned int query_calls;
+	unsigned int mpc_sets;
+	u16 chunk_flags[4];
+	u32 chunk_lens[4];
+	u8 chunk_first_byte[4];
+	bool revinfo_input_zeroed;
+	bool saw_revinfo;
+	const u8 *mac_reply;
+	const char *ver_reply;
+	const char *clmver_reply;
+};
+
+static int brcmf_common_test_set_dcmd(struct brcmf_pub *drvr, int ifidx,
+				      uint cmd, void *buf, uint len,
+				      int *fwerr)
+{
+	struct brcmf_common_test_state *st = drvr->proto->pd;
+
+	*fwerr = 0;
+	if (cmd == BRCMF_C_SET_VAR && buf && len) {
+		const char *name = buf;
+
+		if (!strcmp(name, "clmload") && st->set_calls < 4) {
+			size_t nmlen = strlen(name) + 1;
+
+			if (len >= nmlen + sizeof(struct brcmf_dload_data_le)) {
+				const struct brcmf_dload_data_le *dl =
+					(const void *)((const u8 *)buf + nmlen);
+
+				st->chunk_flags[st->set_calls] =
+					le16_to_cpu(dl->flag);
+				st->chunk_lens[st->set_calls] =
+					le32_to_cpu(dl->len);
+				if (le32_to_cpu(dl->len) > 0)
+					st->chunk_first_byte[st->set_calls] =
+						dl->data[0];
+			}
+		} else if (!strcmp(name, "mpc")) {
+			st->mpc_sets++;
+		}
+	}
+	st->set_calls++;
+	return 0;
+}
+
+static int brcmf_common_test_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+					uint cmd, void *buf, uint len,
+					int *fwerr)
+{
+	struct brcmf_common_test_state *st = drvr->proto->pd;
+
+	*fwerr = 0;
+	st->query_calls++;
+
+	if (cmd == BRCMF_C_GET_REVINFO && buf &&
+	    len >= sizeof(struct brcmf_rev_info_le)) {
+		st->saw_revinfo = true;
+		st->revinfo_input_zeroed =
+			!memchr_inv(buf, 0, sizeof(struct brcmf_rev_info_le));
+		memset(buf, 0, sizeof(struct brcmf_rev_info_le));
+		return 0;
+	}
+
+	if (cmd == BRCMF_C_GET_VAR && buf && len) {
+		const char *name = buf;
+
+		if (!strcmp(name, "cur_etheraddr") && st->mac_reply &&
+		    len >= ETH_ALEN) {
+			memcpy(buf, st->mac_reply, ETH_ALEN);
+			return 0;
+		}
+		if (!strcmp(name, "ver") && st->ver_reply) {
+			strscpy(buf, st->ver_reply, len);
+			return 0;
+		}
+		if (!strcmp(name, "clmver") && st->clmver_reply) {
+			strscpy(buf, st->clmver_reply, len);
+			return 0;
+		}
+	}
+
+	return 0;
+}
+
+static int brcmf_common_test_get_blob_missing(struct device *dev,
+					      const struct firmware **fw,
+					      enum brcmf_blob_type type)
+{
+	return -ENOENT;
+}
+
+static const struct brcmf_bus_ops brcmf_common_test_bus_ops = {
+	.get_blob = brcmf_common_test_get_blob_missing,
+};
+
+struct brcmf_common_test_env {
+	struct brcmf_common_test_state st;
+	struct brcmf_proto proto;
+	struct brcmf_bus bus_if;
+	struct wiphy wiphy;
+	struct brcmf_mp_device settings;
+	struct brcmf_pub drvr;
+	struct brcmf_if ifp;
+};
+
+static struct brcmf_common_test_env *
+brcmf_common_test_alloc_env(struct kunit *test)
+{
+	struct brcmf_common_test_env *env;
+
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+	mutex_init(&env->drvr.proto_block);
+
+	env->proto.set_dcmd = brcmf_common_test_set_dcmd;
+	env->proto.query_dcmd = brcmf_common_test_query_dcmd;
+	env->proto.pd = &env->st;
+
+	env->bus_if.state = BRCMF_BUS_UP;
+	env->bus_if.ops = &brcmf_common_test_bus_ops;
+
+	env->drvr.bus_if = &env->bus_if;
+	env->drvr.proto = &env->proto;
+	env->drvr.wiphy = &env->wiphy;
+	env->drvr.settings = &env->settings;
+	env->ifp.drvr = &env->drvr;
+	return env;
+}
+
+static void brcmf_common_download_blob_validation_test(struct kunit *test)
+{
+	struct brcmf_common_test_env *env;
+	u8 *blob;
+	const size_t blob_len = MAX_CHUNK_LEN + 16;
+
+	env = brcmf_common_test_alloc_env(test);
+
+	blob = kunit_kzalloc(test, blob_len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	blob[0] = 0x11;
+	blob[MAX_CHUNK_LEN] = 0x22;
+
+	/* NULL data, zero size, and >U32_MAX size must fail without IOCTL. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_c_download_blob(&env->ifp, NULL, 16, "clmload",
+					      "clmload_status"),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_c_download_blob(&env->ifp, blob, 0, "clmload",
+					      "clmload_status"),
+			-EINVAL);
+	if (sizeof(size_t) > sizeof(u32)) {
+		KUNIT_EXPECT_EQ(test,
+				brcmf_c_download_blob(&env->ifp, blob,
+						      (size_t)U32_MAX + 1,
+						      "clmload",
+						      "clmload_status"),
+				-EINVAL);
+	}
+
+	/* Negative platform cal_size must also be rejected cleanly. */
+	env->settings.cal_blob = blob;
+	env->settings.cal_size = -16;
+	KUNIT_EXPECT_EQ(test, brcmf_c_process_cal_blob(&env->ifp), -EINVAL);
+	KUNIT_EXPECT_EQ(test, env->st.set_calls, 0U);
+
+	/* Valid two-chunk download sets DL_BEGIN on chunk 0 and DL_END on chunk 1. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_c_download_blob(&env->ifp, blob, blob_len,
+					      "clmload", "clmload_status"),
+			0);
+	KUNIT_EXPECT_EQ(test, env->st.set_calls, 2U);
+	KUNIT_EXPECT_NE(test, env->st.chunk_flags[0] & DL_BEGIN, 0U);
+	KUNIT_EXPECT_EQ(test, env->st.chunk_flags[0] & DL_END, 0U);
+	KUNIT_EXPECT_EQ(test, env->st.chunk_lens[0], (u32)MAX_CHUNK_LEN);
+	KUNIT_EXPECT_EQ(test, env->st.chunk_first_byte[0], (u8)0x11);
+	KUNIT_EXPECT_EQ(test, env->st.chunk_flags[1] & DL_BEGIN, 0U);
+	KUNIT_EXPECT_NE(test, env->st.chunk_flags[1] & DL_END, 0U);
+	KUNIT_EXPECT_EQ(test, env->st.chunk_lens[1], 16U);
+	KUNIT_EXPECT_EQ(test, env->st.chunk_first_byte[1], (u8)0x22);
+}
+
+static void brcmf_common_preinit_malformed_ver_fails_test(struct kunit *test)
+{
+	static const u8 valid_mac[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	struct brcmf_common_test_env *env;
+
+	env = brcmf_common_test_alloc_env(test);
+	env->st.mac_reply = valid_mac;
+	env->st.ver_reply = "malformed_ver_without_space";
+
+	/* Missing space in ver string must fail with -EPROTO, not return 0. */
+	KUNIT_EXPECT_EQ(test, brcmf_c_preinit_dcmds(&env->ifp), -EPROTO);
+	KUNIT_EXPECT_EQ(test, env->st.mpc_sets, 0U);
+}
+
+static void brcmf_common_preinit_default_mac_null_ndev_test(struct kunit *test)
+{
+	struct brcmf_common_test_env *env;
+
+	env = brcmf_common_test_alloc_env(test);
+	env->st.mac_reply = brcmf_default_mac_address;
+	env->st.ver_reply = "wl0: May 13 2023 version 18.20.1\nignored";
+	env->st.clmver_reply = "API: 12.2\nData: test";
+	env->ifp.ndev = NULL;
+
+	KUNIT_EXPECT_EQ(test, brcmf_c_preinit_dcmds(&env->ifp), 0);
+	KUNIT_EXPECT_TRUE(test, env->st.saw_revinfo);
+	KUNIT_EXPECT_TRUE(test, env->st.revinfo_input_zeroed);
+	KUNIT_EXPECT_TRUE(test, is_valid_ether_addr(env->ifp.mac_addr));
+	KUNIT_EXPECT_FALSE(test, ether_addr_equal_unaligned(env->ifp.mac_addr,
+							    brcmf_default_mac_address));
+	KUNIT_EXPECT_STREQ(test, env->drvr.fwver, "18.20.1");
+	KUNIT_EXPECT_STREQ(test, (const char *)env->drvr.clmver,
+			   "API: 12.2 Data: test");
+	KUNIT_EXPECT_EQ(test, env->st.mpc_sets, 1U);
+}
+
+static unsigned int brcmf_common_test_power_on_calls;
+static unsigned int brcmf_common_test_power_off_calls;
+
+static void brcmf_common_test_power_on(void)
+{
+	brcmf_common_test_power_on_calls++;
+}
+
+static void brcmf_common_test_power_off(void)
+{
+	brcmf_common_test_power_off_calls++;
+}
+
+static void brcmf_common_test_restore_pdata(void *data)
+{
+	struct brcmfmac_platform_data **saved = data;
+
+	brcmfmac_pdata = *saved;
+}
+
+static void brcmf_common_pd_probe_remove_guards_test(struct kunit *test)
+{
+	struct brcmfmac_platform_data **saved;
+	struct brcmfmac_platform_data pdata = {
+		.power_on = brcmf_common_test_power_on,
+		.power_off = brcmf_common_test_power_off,
+	};
+	struct platform_device pdev = { };
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	*saved = brcmfmac_pdata;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  brcmf_common_test_restore_pdata,
+						  saved),
+			0);
+	brcmfmac_pdata = NULL;
+	brcmf_common_test_power_on_calls = 0;
+	brcmf_common_test_power_off_calls = 0;
+
+	/* NULL platform_data must return -EINVAL without dereferencing it. */
+	KUNIT_EXPECT_EQ(test, brcmf_common_pd_probe(&pdev), -EINVAL);
+	KUNIT_EXPECT_NULL(test, brcmfmac_pdata);
+	KUNIT_EXPECT_EQ(test, brcmf_common_test_power_on_calls, 0U);
+
+	/* Valid platform_data powers on and remove clears brcmfmac_pdata. */
+	pdev.dev.platform_data = &pdata;
+	KUNIT_EXPECT_EQ(test, brcmf_common_pd_probe(&pdev), 0);
+	KUNIT_EXPECT_PTR_EQ(test, brcmfmac_pdata, &pdata);
+	KUNIT_EXPECT_EQ(test, brcmf_common_test_power_on_calls, 1U);
+
+	brcmf_common_pd_remove(&pdev);
+	KUNIT_EXPECT_NULL(test, brcmfmac_pdata);
+	KUNIT_EXPECT_EQ(test, brcmf_common_test_power_off_calls, 1U);
+
+	/* Repeated remove with NULL brcmfmac_pdata must be a safe no-op. */
+	brcmf_common_pd_remove(&pdev);
+	KUNIT_EXPECT_EQ(test, brcmf_common_test_power_off_calls, 1U);
+}
+
+static struct kunit_case brcmf_common_test_cases[] = {
+	KUNIT_CASE(brcmf_common_download_blob_validation_test),
+	KUNIT_CASE(brcmf_common_preinit_malformed_ver_fails_test),
+	KUNIT_CASE(brcmf_common_preinit_default_mac_null_ndev_test),
+	KUNIT_CASE(brcmf_common_pd_probe_remove_guards_test),
+	{}
+};
+
+static struct kunit_suite brcmf_common_test_suite = {
+	.name = "brcmfmac-common",
+	.test_cases = brcmf_common_test_cases,
+};
+
+kunit_test_suite(brcmf_common_test_suite);
+#endif
 

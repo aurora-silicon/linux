@@ -4,6 +4,8 @@
 #include <kunit/of.h>
 #include <kunit/test.h>
 
+#include "dcp-sleep-internal.h"
+
 static void dcp_firmware_13_5_compat(struct kunit *test)
 {
 	static const char primary[] = "apple,t8112-dcp\0apple,dcp";
@@ -804,6 +806,33 @@ static void dcp_ext_idle_s2r_disp_dart_gate(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
 }
 
+static void dcp_ext_idle_hdmi_busy_guards(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	struct gpio_desc *sentinel = (struct gpio_desc *)0x1000UL;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+
+	/* No fixed HDMI HPD line: guard never blocks Type-C pipes. */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_ext_idle_busy(dcp));
+
+	/* Fixed HDMI without an active HPD IRQ must never idle off. */
+	dcp->hdmi_hpd = sentinel;
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_ext_idle_busy(dcp));
+
+	/* Active mode or connected fixed connector also blocks idle. */
+	dcp->hdmi_hpd_irq = 42;
+	dcp->mode_state.valid = true;
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_ext_idle_busy(dcp));
+
+	dcp->mode_state.valid = false;
+	dcp->fixed_connector = con;
+	con->connected = true;
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_ext_idle_busy(dcp));
+}
+
 static void dcp_ext_idle_audio_domains(struct kunit *test)
 {
 	struct device_node *root __free(device_node) = NULL;
@@ -1287,7 +1316,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		v27_dcp->ext_idle_err = 0;
 		v27_dcp->crashed = false;
 		v27_dcp->s2r_fw_down = true;
-		v27_dcp->sleep_v27->closed = GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0);
+		v27_dcp->sleep_v27->closed = GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0);
 
 		KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_dark(v27_dcp));
 		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), 0);
@@ -1295,7 +1324,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, v27_dcp->sleep_v27->ext_idle_dark);
 		KUNIT_EXPECT_FALSE(test, v27_dcp->sleep_v27->ext_failed_dark);
 		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
-				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
+				GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0));
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(v27_dcp->sleep_v27), 0);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_check(v27_dcp->sleep_v27, true), 0);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_stop(v27_dcp->sleep_v27), 0);
@@ -1309,7 +1338,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_power, (int)DCP_EXT_POWER_OFF);
 		KUNIT_EXPECT_TRUE(test, v27_dcp->s2r_fw_down);
 		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
-				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
+				GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0));
 
 		/* Refused sleep before stop also resumes cleanly in idle-off state. */
 		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), 0);
@@ -1318,7 +1347,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
 		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
-				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
+				GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0));
 	}
 #endif
 }
@@ -1668,6 +1697,9 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		/* T6050: XRGB offered, property sent on 27.2. */
 		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.2.0", false, true, 0x4f },
 		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.0.0", false, true, 0 },
+		/* T8152: as T6050. */
+		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.2.0", false, true, 0x4f },
+		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.0.0", false, true, 0 },
 		/* Other 27.2 panels: untouched. */
 		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.2.0", false, false, 0 },
 		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0 },
@@ -1799,6 +1831,64 @@ static void dcp_firmware_27_h17p_variant(struct kunit *test)
 	fx->props[0].value = compat_27_2;
 	fx->props[1].value = compat_27_3;
 	KUNIT_EXPECT_FALSE(test, dcp_h17p_external_v27(&fx->node));
+}
+
+/*
+ * The H17P pin is for 26.x firmware only: the 0.0.0 the boot loader writes for
+ * a release it does not know, a malformed and a missing version are refused.
+ */
+static void dcp_firmware_h17p_pin_needs_26(struct kunit *test)
+{
+	static const char * const compatibles[] = {
+		"apple,t8140-dcp", "apple,t8140-dcpext", "apple,t8142-dcp",
+	};
+	__be32 fw_26_6[] = { cpu_to_be32(26), cpu_to_be32(6), cpu_to_be32(2) };
+	__be32 fw_unknown[] = { 0, 0, 0 };
+	struct {
+		struct property props[3];
+		struct device_node node;
+		struct device dev;
+	} *fx;
+	unsigned int i;
+
+	fx = kunit_kzalloc(test, sizeof(*fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx);
+	fx->props[0].name = "compatible";
+	fx->props[0].next = &fx->props[1];
+	fx->props[1].name = "apple,firmware-version";
+	fx->props[1].next = &fx->props[2];
+	fx->props[2].name = "apple,firmware-compat";
+	fx->node.properties = fx->props;
+	fx->dev.init_name = "dcp-firmware-test";
+	fx->dev.of_node = &fx->node;
+	fx->dev.driver = &apple_platform_driver.driver;
+
+	for (i = 0; i < ARRAY_SIZE(compatibles); i++) {
+		fx->props[0].value = (void *)compatibles[i];
+		fx->props[0].length = strlen(compatibles[i]) + 1;
+		fx->props[1].value = fw_26_6;
+		fx->props[1].length = sizeof(fw_26_6);
+		fx->props[2].value = fw_26_6;
+		fx->props[2].length = sizeof(fw_26_6);
+		fx->props[1].next = &fx->props[2];
+		KUNIT_EXPECT_EQ_MSG(test, dcp_check_firmware_version(&fx->dev),
+				    DCP_FIRMWARE_H17P, "%s 26.6.2", compatibles[i]);
+
+		/* Two cells are no version. */
+		fx->props[2].length = 2 * sizeof(__be32);
+		KUNIT_EXPECT_EQ_MSG(test, dcp_check_firmware_version(&fx->dev),
+				    DCP_FIRMWARE_UNKNOWN, "%s malformed", compatibles[i]);
+
+		fx->props[1].value = fw_unknown;
+		fx->props[2].value = fw_unknown;
+		fx->props[2].length = sizeof(fw_unknown);
+		KUNIT_EXPECT_EQ_MSG(test, dcp_check_firmware_version(&fx->dev),
+				    DCP_FIRMWARE_UNKNOWN, "%s 0.0.0", compatibles[i]);
+
+		fx->props[1].next = NULL;
+		KUNIT_EXPECT_EQ_MSG(test, dcp_check_firmware_version(&fx->dev),
+				    DCP_FIRMWARE_UNKNOWN, "%s missing", compatibles[i]);
+	}
 }
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
@@ -2148,6 +2238,95 @@ static void dcp_firmware_t6034_ext_admission(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_ext_firmware_admitted(&node));
 }
 
+static int dcp_test_idle_phy_on_ret;
+
+static int dcp_test_idle_phy_power_on(struct phy *phy)
+{
+	return dcp_test_idle_phy_on_ret;
+}
+
+static const struct phy_ops dcp_test_idle_phy_ops = {
+	.power_on = dcp_test_idle_phy_power_on,
+};
+
+static void dcp_test_idle_phy_destroy(void *data)
+{
+	phy_destroy(data);
+}
+
+/*
+ * Idle-off, idle-wake and unbind keep the fixed PHY's init and power counts
+ * paired, also after a wake that failed.
+ */
+static void dcp_ext_idle_fixed_phy_balance(struct kunit *test)
+{
+	struct dcp_test_legacy_wake_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct device *dev = kunit_device_register(test, "dcp-idle-phy-test");
+	struct dcp_desktop_phy_hold hold;
+	struct apple_dcp *dcp;
+	struct phy *phy;
+
+	if (!IS_ENABLED(CONFIG_GENERIC_PHY))
+		kunit_skip(test, "needs CONFIG_GENERIC_PHY");
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	phy = phy_create(dev, NULL, &dcp_test_idle_phy_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, phy);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_test_idle_phy_destroy, phy), 0);
+
+	dcp_test_legacy_wake_cur = ctx;
+	dcp_test_legacy_wake_init(test, ctx, NULL);
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_test_legacy_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_test_legacy_put_darts);
+	dcp = &ctx->dcp;
+	dcp->fixed_phy = phy;
+	dcp->fixed_phy_idle_pm = true;
+	hold.dcp = dcp;
+	hold.phy = phy;
+
+	/* As probe leaves it. */
+	dcp_test_idle_phy_on_ret = 0;
+	KUNIT_ASSERT_EQ(test, phy_init(phy), 0);
+	KUNIT_ASSERT_EQ(test, phy_power_on(phy), 0);
+
+	/* Unbind while idle-off: nothing is left held, nothing is dropped twice. */
+	dcp_ext_idle_phy_off(dcp);
+	dcp_ext_idle_phy_off(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->fixed_phy_off);
+	dcp_desktop_phy_off(&hold);
+	KUNIT_EXPECT_EQ(test, phy->init_count, 0);
+	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
+
+	/* A PHY that does not power on stays off and exited. */
+	dcp_test_idle_phy_on_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_phy_on(dcp), -EIO);
+	KUNIT_EXPECT_TRUE(test, dcp->fixed_phy_off);
+	KUNIT_EXPECT_EQ(test, phy->init_count, 0);
+	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
+	dcp_test_idle_phy_on_ret = 0;
+
+	/* The firmware wake fails (no sleep state here) with the firmware down. */
+	dcp->ext_idle_v27 = true;
+	scoped_guard(mutex, &dcp->ext_idle_lock)
+		KUNIT_EXPECT_NE(test, dcp_ext_idle_wake_locked(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->fixed_phy_off);
+	KUNIT_EXPECT_EQ(test, phy->init_count, 0);
+	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
+
+	/* It fails with the firmware possibly running: the PHY stays on. */
+	dcp->s2r_fw_down = false;
+	scoped_guard(mutex, &dcp->ext_idle_lock)
+		KUNIT_EXPECT_NE(test, dcp_ext_idle_wake_locked(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->fixed_phy_off);
+	KUNIT_EXPECT_EQ(test, phy->init_count, 1);
+	KUNIT_EXPECT_EQ(test, phy->power_count, 1);
+
+	/* Unbind while on releases both. */
+	dcp_desktop_phy_off(&hold);
+	KUNIT_EXPECT_EQ(test, phy->init_count, 0);
+	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
@@ -2155,6 +2334,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
 	KUNIT_CASE(dcp_firmware_27_h17p_variant),
+	KUNIT_CASE(dcp_firmware_h17p_pin_needs_26),
 	KUNIT_CASE(dcp_firmware_27_t8140_external_profile),
 	KUNIT_CASE(dcp_firmware_clock_disp_bases),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
@@ -2165,12 +2345,14 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_typec_routes_available_children),
 	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
+	KUNIT_CASE(dcp_ext_idle_hdmi_busy_guards),
 	KUNIT_CASE(dcp_ext_idle_audio_domains),
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
 	KUNIT_CASE(dcp_v27_ext_wake_transport_errors),
 	KUNIT_CASE(dcp_ext_idle_failed_suspend),
 	KUNIT_CASE(dcp_ext_idle_legacy_wake_failures),
 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
+	KUNIT_CASE(dcp_ext_idle_fixed_phy_balance),
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),

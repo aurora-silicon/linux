@@ -91,22 +91,6 @@
 };
 
 /*
- * SoC-invariant ATC3 PMGR domain wiring matching t604x-extdisp.dtsi.
- * All three domains remain disabled on J773s until ATC3 bring-up.
- */
-&ps_atc3_common {
-	apple,always-on;
-};
-
-&ps_atc3_usb_aon {
-	apple,always-on;
-};
-
-&ps_atc3_common_dp {
-	power-domains = <&ps_atc3_phymxwrap>;
-};
-
-/*
  * SMC WKTP sleep-commit protocol shared with T6040/T6041 laptop siblings
  * (only exercised during suspend-to-RAM commit when sleep is enabled).
  */

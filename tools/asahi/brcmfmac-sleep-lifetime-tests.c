@@ -31,7 +31,7 @@ struct work_struct {
 };
 
 struct brcmf_pciedev_info {
-	bool setup_complete, sleep_reset_blocked, mbdata_completed, reset_wanted;
+	bool setup_complete, sleep_reset_blocked, mbdata_completed, d3_unacked, reset_wanted;
 	bool wowl_irq, wowl_enabled, fwseed, d3_suspended, irq_allocated, wowl_deep;
 	int state, mbdata_resp_wait;
 	struct work_struct l1_hold_work;
@@ -57,6 +57,12 @@ struct brcmf_bus {
 static struct pci_driver brcmf_pciedrvr;
 static struct device_driver foreign_driver;
 static struct pci_dev endpoint_pdev;
+
+/* Every D3 message is answered here, so the sleep never has to stop the DMA. */
+static void pci_clear_master(struct pci_dev *pdev)
+{
+	assert(!pdev);
+}
 static struct device endpoint = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static _Thread_local bool endpoint_locked;
 static bool owned, dark_wake;

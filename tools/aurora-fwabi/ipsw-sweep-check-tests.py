@@ -212,7 +212,7 @@ def main():
         # policy cannot stand in for this driver's shared extent.
         name = 'ABI_ALLOCATION_SIZES_26B123_G17P'
         chips = sweep['gpu_abi']['26B123']
-        slots = json.loads((ROOT / 'drivers/gpu/drm/asahi/gpu-fw-facts.json').read_text())['allocation_index']
+        slots = json.loads((ROOT / 'tools/aurora-fwabi/facts/asahi/gpu-fw-facts.json').read_text())['allocation_index']
         policy = slots.index('POLICY')
         common = chips['G18G']['sizes'][policy]
         for size in (chips['G17P']['sizes'][policy], common - 8, common + 8):

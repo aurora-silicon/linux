@@ -47,3 +47,11 @@
 0x00000000c00fac30,v1,ampere/ampereone,core
 0x00000000c00fac40,v1,ampere/ampereonex,core
 0x000000004e0f0100,v1,nvidia/t410,core
+0x00000000610f0620,v1,apple/m5,core
+0x00000000610f0630,v1,apple/m5,core
+0x00000000610f0640,v1,apple/m5,core
+0x00000000610f0650,v1,apple/m5,core
+0x00000000610f0680,v1,apple/m5,core
+0x00000000610f0690,v1,apple/m5,core
+0x00000000610f06c0,v1,apple/m5,core
+0x00000000610f06d0,v1,apple/m5,core

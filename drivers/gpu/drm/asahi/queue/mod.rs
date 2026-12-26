@@ -512,6 +512,16 @@ pub(crate) struct QueueInner {
     counter: AtomicU64,
 }
 
+/// Decrement a job fence pending counter without underflowing below zero.
+///
+/// Returns `Some(remaining)` on success, or `None` if the counter was already `0`.
+fn decrement_pending(pending: &AtomicU64) -> Option<u64> {
+    pending
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_sub(1))
+        .ok()
+        .map(|prev| prev - 1)
+}
+
 #[versions(AGX)]
 pub(crate) struct JobFence {
     id: u64,
@@ -549,7 +559,13 @@ impl JobFence::ver {
     }
 
     fn command_complete(self: &FenceObject<Self>) {
-        let remain = self.pending.fetch_sub(1, Ordering::AcqRel) - 1;
+        let Some(remain) = decrement_pending(&self.pending) else {
+            pr_warn!(
+                "JobFence[{}]: command_complete called with pending == 0\n",
+                self.id
+            );
+            return;
+        };
         mod_pr_debug!(
             "JobFence[{}]: Command complete (remain: {})\n",
             self.id,
@@ -987,27 +1003,36 @@ impl sched::JobImpl for QueueJob::ver {
                 job.sleep_admit = Some(admit);
             }
 
-            let has_work = job.sj_frag.is_some() || job.sj_vtx.is_some() || job.sj_comp.is_some();
-
-            // Confirm display and non-tiered fabric/DCS rails and record GPU
-            // activity in apple-pmgr-misc only once dependencies have resolved,
-            // before taking workqueue locks or exposing commands to firmware.
-            let pmgr_busy = if has_work {
-                Some(gpu.acquire_pmgr_busy()?)
-            } else {
-                None
-            };
-
-            if job.op_guard.is_none() {
-                job.op_guard = Some(gpu.start_op()?);
-            }
-
             // Take all subqueue jobs together before calling any fallible
             // submit(), so an early error aborts every subqueue synchronously
             // instead of splitting cleanup between run() and QueueJob::drop().
             let mut frag_job = job.sj_frag.as_mut().and_then(|sj| sj.job.take());
             let mut vtx_job = job.sj_vtx.as_mut().and_then(|sj| sj.job.take());
             let mut comp_job = job.sj_comp.as_mut().and_then(|sj| sj.job.take());
+            let has_work = frag_job.is_some() || vtx_job.is_some() || comp_job.is_some();
+
+            // Confirm display and non-tiered fabric/DCS rails, record GPU
+            // activity in apple-pmgr-misc, and populate the pre-allocated fence
+            // ownership slot BEFORE entering `SignallingGuard` or taking any
+            // `WorkQueue::inner` lock. Reverse declaration drop order then
+            // guarantees any rollback (including `submit()` error or
+            // `gpu.is_crashed()`) releases workqueue locks and exits the
+            // signalling scope before dropping `PublishedPmgrGuard`.
+            let published_guard = if has_work {
+                let busy = gpu.acquire_pmgr_busy()?;
+                let slot = job.pmgr_guard_slot.take().ok_or(ENOMEM)?;
+                Some(KBox::write(
+                    slot,
+                    gpu::PublishedPmgrGuard::new(busy, job.sleep_admit.take()),
+                ))
+            } else {
+                job.sleep_admit = None;
+                None
+            };
+
+            if job.op_guard.is_none() {
+                job.op_guard = Some(gpu.start_op()?);
+            }
 
             // Annotate the publication critical section identically across both
             // drm_sched worker and inline-submit callers so lockdep enforces the
@@ -1034,25 +1059,6 @@ impl sched::JobImpl for QueueJob::ver {
                 mod_dev_dbg!(job.dev, "QueueJob {}: Submit compute\n", job.id);
                 Some(wqjob.submit()?)
             } else {
-                None
-            };
-
-            // Populate the pre-allocated fence ownership slot without allocating
-            // while rollback is still safe.
-            let published_guard = if let Some(busy) = pmgr_busy {
-                if frag_sub.is_some() || vtx_sub.is_some() || comp_sub.is_some() {
-                    let slot = job.pmgr_guard_slot.take().ok_or(ENOMEM)?;
-                    Some(KBox::write(
-                        slot,
-                        gpu::PublishedPmgrGuard::new(busy, job.sleep_admit.take()),
-                    ))
-                } else {
-                    drop(busy);
-                    job.sleep_admit = None;
-                    None
-                }
-            } else {
-                job.sleep_admit = None;
                 None
             };
 
@@ -1485,6 +1491,88 @@ fn build_attachments(reader: &mut Reader<'_>, size: usize) -> Result<microseq::A
     Ok(attachments)
 }
 
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+struct Pass1Summary {
+    nr_commands: u32,
+    last_compute: u32,
+    last_render: u32,
+    nr_render: u32,
+    nr_compute: u32,
+    max_tvb_blocks: usize,
+}
+
+fn command_allows_barriers(cmd_type: u32) -> bool {
+    matches!(
+        cmd_type,
+        uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER
+            | uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE
+    )
+}
+
+fn header_has_barriers(header: &uapi::drm_asahi_cmd_header) -> bool {
+    header.vdm_barrier != uapi::DRM_ASAHI_BARRIER_NONE as u16
+        || header.cdm_barrier != uapi::DRM_ASAHI_BARRIER_NONE as u16
+}
+
+fn scan_pass1_commands<F>(cmdbuf: &mut Reader<'_>, mut render_tvb_blocks: F) -> Result<Pass1Summary>
+where
+    F: FnMut(&uapi::drm_asahi_cmd_render) -> Result<usize>,
+{
+    let mut out = Pass1Summary::default();
+
+    while !cmdbuf.is_empty() {
+        let header: uapi::drm_asahi_cmd_header = cmdbuf.read()?;
+        let payload_size = header.size as usize;
+        let cmd_type = u32::from(header.cmd_type);
+
+        if !command_allows_barriers(cmd_type) && header_has_barriers(&header) {
+            return Err(EINVAL);
+        }
+
+        match cmd_type {
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER => {
+                let render: uapi::drm_asahi_cmd_render = cmdbuf
+                    .read_supported(payload_size, RENDER_SUPPORTED_SIZE)
+                    .inspect_err(|_| {
+                        cls_pr_debug!(Errors, "Unsupported render command fields\n")
+                    })?;
+                out.max_tvb_blocks = out.max_tvb_blocks.max(render_tvb_blocks(&render)?);
+            }
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => {
+                let _compute: uapi::drm_asahi_cmd_compute = cmdbuf
+                    .read_supported(payload_size, COMPUTE_SUPPORTED_SIZE)
+                    .inspect_err(|_| {
+                        cls_pr_debug!(Errors, "Unsupported compute command fields\n")
+                    })?;
+            }
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS
+            | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS
+            | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS => {
+                let _ = build_attachments(cmdbuf, payload_size)?;
+            }
+            _ => {
+                cls_pr_debug!(Errors, "Unknown command type {}\n", header.cmd_type);
+                return Err(EINVAL);
+            }
+        }
+        out.nr_commands += 1;
+
+        match cmd_type {
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER => {
+                out.last_render = out.nr_commands;
+                out.nr_render += 1;
+            }
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => {
+                out.last_compute = out.nr_commands;
+                out.nr_compute += 1;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(out)
+}
+
 /// Status of `fence`: 0 while pending, 1 once signalled without error, a negative errno once
 /// signalled with an error.
 fn fence_status(fence: &dyn RawDmaFence) -> i32 {
@@ -1659,61 +1747,16 @@ impl Queue for Queue::ver {
         // generate. We could calculate that in the second pass since we don't
         // need until much later, but it's convenient to gather everything at
         // the same time.
-        let mut nr_commands = 0;
-        let mut last_compute = 0;
-        let mut last_render = 0;
-        let mut nr_render = 0;
-        let mut nr_compute = 0;
-        let mut max_tvb_blocks = 0usize;
-
-        while !cmdbuf.is_empty() {
-            let header: uapi::drm_asahi_cmd_header = cmdbuf.read()?;
-            let payload_size = header.size as usize;
-            match u32::from(header.cmd_type) {
-                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER => {
-                    let render: uapi::drm_asahi_cmd_render = cmdbuf.read_up_to(payload_size)?;
-                    if render
-                        .ts_frag_end_copies
-                        .iter()
-                        .any(|ts| ts.handle != 0 || ts.offset != 0)
-                    {
-                        return Err(EINVAL);
-                    }
-                    max_tvb_blocks = max_tvb_blocks
-                        .max(QueueInner::ver::render_min_tvb_blocks(&gpu, &render)?);
-                }
-                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => {
-                    let compute: uapi::drm_asahi_cmd_compute = cmdbuf.read_up_to(payload_size)?;
-                    if compute
-                        .ts_end_copies
-                        .iter()
-                        .any(|ts| ts.handle != 0 || ts.offset != 0)
-                    {
-                        return Err(EINVAL);
-                    }
-                }
-                uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS
-                | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS
-                | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS => {
-                    attachment_count(payload_size)?;
-                    cmdbuf.skip(payload_size);
-                }
-                _ => cmdbuf.skip(payload_size),
-            }
-            nr_commands += 1;
-
-            match u32::from(header.cmd_type) {
-                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER => {
-                    last_render = nr_commands;
-                    nr_render += 1;
-                }
-                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => {
-                    last_compute = nr_commands;
-                    nr_compute += 1;
-                }
-                _ => {}
-            }
-        }
+        let Pass1Summary {
+            nr_commands: _,
+            last_compute,
+            last_render,
+            nr_render,
+            nr_compute,
+            max_tvb_blocks,
+        } = scan_pass1_commands(&mut cmdbuf, |render| {
+            QueueInner::ver::render_min_tvb_blocks(&gpu, render)
+        })?;
 
         // Validate the number of hardware commands, ignoring software commands
         let nr_hw_commands = nr_render + nr_compute;
@@ -1939,6 +1982,14 @@ impl Queue for Queue::ver {
             for (queue_idx, index) in [header.vdm_barrier, header.cdm_barrier].iter().enumerate() {
                 if *index == uapi::DRM_ASAHI_BARRIER_NONE as u16 {
                     continue;
+                }
+                if !command_allows_barriers(u32::from(header.cmd_type)) {
+                    cls_pr_debug!(
+                        Errors,
+                        "Barriers are not allowed on command type {}\n",
+                        header.cmd_type
+                    );
+                    return Err(EINVAL);
                 }
                 if let Some(event) = events[queue_idx].get(*index as usize).ok_or_else(|| {
                     cls_pr_debug!(Errors, "Invalid barrier #{}: {}\n", queue_idx, index);
@@ -2248,21 +2299,22 @@ impl Queue for Queue::ver {
 mod tests {
     use super::{
         aggregate_previous_status, attachment_count, build_attachments, can_submit_inline,
-        fence_status, init_was_lost, prune_tvb_uses, run_committed_subqueues, PublishFence,
-        SubmitKind, TvbJob, TvbShared, TvbUse, FENCE_CTX_COUNT,
+        command_allows_barriers, decrement_pending, fence_status, init_was_lost, prune_tvb_uses,
+        run_committed_subqueues, scan_pass1_commands, PublishFence, SubmitKind, TvbJob, TvbShared,
+        TvbUse, FENCE_CTX_COUNT, RENDER_SUPPORTED_SIZE,
     };
     use crate::util::Reader;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-    use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence, UserFence};
+    use kernel::dma_fence::{
+        Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence, SignallingGuard, UserFence,
+    };
     use kernel::drm::sched;
     use kernel::prelude::*;
-    use kernel::sync::{Arc, LockClassKey};
+    use kernel::sync::Arc;
     use kernel::time::{delay::fsleep, Delta};
     use kernel::{c_str, faux, uapi};
 
     use TvbUse::{Done, FailedPublished as FailPub, FailedUnpublished as FailUnpub, Pending};
-
-    static TEST_FENCE_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
 
     struct DummyHwFence(SubmitKind);
 
@@ -2554,7 +2606,7 @@ mod tests {
         let contexts = FenceContexts::new(
             FENCE_CTX_COUNT,
             c_str!("asahi_pub_kunit"),
-            TEST_FENCE_KEY,
+            kernel::static_lock_class!(),
         )?;
 
         // Producer R1 commits event_seq = 1, then aborts before publishing.
@@ -2591,8 +2643,11 @@ mod tests {
     fn separate_timelines_preserve_contexts_and_independent_progress() -> Result {
         let reg = faux::Registration::new(c_str!("asahi-queue-ctx-kunit"), None)?;
         let dev: &kernel::device::Device<kernel::device::Bound> = reg.as_ref().as_ref();
-        let contexts =
-            FenceContexts::new(FENCE_CTX_COUNT, c_str!("asahi_ctx_kunit"), TEST_FENCE_KEY)?;
+        let contexts = FenceContexts::new(
+            FENCE_CTX_COUNT,
+            c_str!("asahi_ctx_kunit"),
+            kernel::static_lock_class!(),
+        )?;
         let submit_wq = Arc::new(
             kernel::workqueue::OwnedQueue::new_ordered_reclaim(c_str!("asahi_kunit_sched"))?,
             GFP_KERNEL,
@@ -2632,7 +2687,11 @@ mod tests {
         let mut ent_m = sched::Entity::new(&sched_m, sched::Priority::Kernel)?;
 
         // External blocker holds Render #1 in drm_sched before run().
-        let ext_ctx = FenceContexts::new(1, c_str!("asahi_ext_kunit"), TEST_FENCE_KEY)?;
+        let ext_ctx = FenceContexts::new(
+            1,
+            c_str!("asahi_ext_kunit"),
+            kernel::static_lock_class!(),
+        )?;
         let ext_blocker: UserFence<DummyHwFence> =
             ext_ctx.new_fence(0, DummyHwFence(SubmitKind::Render))?.into();
 
@@ -2913,6 +2972,158 @@ mod tests {
         );
         assert_eq!(err, None);
         assert_eq!(steps.get(), 10_111);
+    }
+
+    #[test]
+    fn decrement_pending_guards_zero_underflow() {
+        let pending = AtomicU64::new(2);
+        assert_eq!(decrement_pending(&pending), Some(1));
+        assert_eq!(decrement_pending(&pending), Some(0));
+        assert_eq!(decrement_pending(&pending), None);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn pass1_rejects_unknown_cmd_truncated_attachments_and_barriers() -> Result {
+        fn push_bytes<T: Copy>(buf: &mut KVec<u8>, val: &T) -> Result {
+            let ptr = core::ptr::from_ref(val).cast::<u8>();
+            // SAFETY: `val` is a valid plain-old-data UAPI struct of `size_of::<T>()` bytes.
+            let slice = unsafe { core::slice::from_raw_parts(ptr, core::mem::size_of::<T>()) };
+            for &b in slice {
+                buf.push(b, GFP_KERNEL)?;
+            }
+            Ok(())
+        }
+
+        let none = uapi::DRM_ASAHI_BARRIER_NONE as u16;
+
+        // Unknown command type must be rejected in Pass 1 before any TVB side effects.
+        let mut raw = KVec::new();
+        let bad_cmd = uapi::drm_asahi_cmd_header {
+            cmd_type: 99,
+            size: 4,
+            vdm_barrier: none,
+            cdm_barrier: none,
+        };
+        push_bytes(&mut raw, &bad_cmd)?;
+        for _ in 0..4 {
+            raw.push(0, GFP_KERNEL)?;
+        }
+        let mut reader = Reader::new(&raw);
+        assert_eq!(scan_pass1_commands(&mut reader, |_| Ok(1)), Err(EINVAL));
+
+        // Truncated SET_FRAGMENT_ATTACHMENTS payload must fail in Pass 1 instead of
+        // being skipped past EOF.
+        let mut raw = KVec::new();
+        let att_hdr = uapi::drm_asahi_cmd_header {
+            cmd_type: uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS as u16,
+            size: core::mem::size_of::<uapi::drm_asahi_attachment>() as u16,
+            vdm_barrier: none,
+            cdm_barrier: none,
+        };
+        push_bytes(&mut raw, &att_hdr)?;
+        raw.push(0, GFP_KERNEL)?;
+        let mut reader = Reader::new(&raw);
+        assert_eq!(scan_pass1_commands(&mut reader, |_| Ok(1)), Err(EINVAL));
+
+        // SET_*_ATTACHMENTS with a non-NONE barrier (including index 0) must be rejected.
+        let mut raw = KVec::new();
+        let att_bar_hdr = uapi::drm_asahi_cmd_header {
+            cmd_type: uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS as u16,
+            size: 0,
+            vdm_barrier: 0,
+            cdm_barrier: none,
+        };
+        push_bytes(&mut raw, &att_bar_hdr)?;
+        let mut reader = Reader::new(&raw);
+        assert_eq!(scan_pass1_commands(&mut reader, |_| Ok(1)), Err(EINVAL));
+        assert!(!command_allows_barriers(
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS
+        ));
+        assert!(!command_allows_barriers(
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS
+        ));
+        assert!(!command_allows_barriers(
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS
+        ));
+        assert!(command_allows_barriers(
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER
+        ));
+        assert!(command_allows_barriers(
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE
+        ));
+
+        // Valid attachment record followed by a valid render command passes Pass 1.
+        let mut raw = KVec::new();
+        push_bytes(&mut raw, &att_hdr)?;
+        let att = uapi::drm_asahi_attachment {
+            pointer: 0x10000,
+            size: 256,
+            flags: 0,
+            pad: 0,
+        };
+        push_bytes(&mut raw, &att)?;
+        let render_hdr = uapi::drm_asahi_cmd_header {
+            cmd_type: uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER as u16,
+            size: RENDER_SUPPORTED_SIZE as u16,
+            vdm_barrier: 0,
+            cdm_barrier: none,
+        };
+        push_bytes(&mut raw, &render_hdr)?;
+        for _ in 0..RENDER_SUPPORTED_SIZE {
+            raw.push(0, GFP_KERNEL)?;
+        }
+        let mut reader = Reader::new(&raw);
+        let summary = scan_pass1_commands(&mut reader, |_| Ok(4))?;
+        assert_eq!(summary.nr_commands, 2);
+        assert_eq!(summary.nr_render, 1);
+        assert_eq!(summary.last_render, 2);
+        assert_eq!(summary.nr_compute, 0);
+        assert_eq!(summary.max_tvb_blocks, 4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn published_guard_drops_outside_signalling_and_subqueue_locks() {
+        struct DropRecorder<'a> {
+            log: &'a core::cell::RefCell<[u8; 3]>,
+            pos: &'a core::cell::Cell<usize>,
+            tag: u8,
+        }
+        impl Drop for DropRecorder<'_> {
+            fn drop(&mut self) {
+                let idx = self.pos.get();
+                self.log.borrow_mut()[idx] = self.tag;
+                self.pos.set(idx + 1);
+            }
+        }
+
+        let log = core::cell::RefCell::new([0u8; 3]);
+        let pos = core::cell::Cell::new(0usize);
+        let res: Result = (|| {
+            let _published_guard = DropRecorder {
+                log: &log,
+                pos: &pos,
+                tag: 3,
+            };
+            let _signalling_scope = DropRecorder {
+                log: &log,
+                pos: &pos,
+                tag: 2,
+            };
+            let _signalling = SignallingGuard::new();
+            let _wq_sub = DropRecorder {
+                log: &log,
+                pos: &pos,
+                tag: 1,
+            };
+            Err(ENODEV)
+        })();
+
+        assert_eq!(res, Err(ENODEV));
+        // WorkQueue lock (1) and SignallingGuard (2) drop strictly before PublishedPmgrGuard (3).
+        assert_eq!(*log.borrow(), [1, 2, 3]);
     }
 }
 

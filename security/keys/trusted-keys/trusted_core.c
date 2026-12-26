@@ -578,6 +578,24 @@ trusted_key_core_init(const struct trusted_key_source *sources, size_t n)
 		if (!get_random)
 			get_random = kernel_get_random;
 
+		/*
+		 * Point the dispatch at the source before ->init(): init
+		 * registers the key type, and a key added right after must not
+		 * reach an unset static call (upstream f8b462c49754). Only the
+		 * first call (init_trusted()) can take the slot; later calls
+		 * end in -EBUSY and leave the dispatch and the __ro_after_init
+		 * migratable alone. On failure roll back to the absent stubs,
+		 * never NULL.
+		 */
+		if (!trusted_key_core_done) {
+			static_call_update(trusted_key_seal, sources[i].ops->seal);
+			static_call_update(trusted_key_unseal, sources[i].ops->unseal);
+			static_call_update(trusted_key_get_random, get_random);
+			migratable = sources[i].ops->migratable;
+			WRITE_ONCE(trusted_key_source_importable,
+				   sources[i].ops->importable);
+		}
+
 		ret = sources[i].ops->init();
 		if (!ret && trusted_key_core_done) {
 			if (sources[i].ops->exit)
@@ -586,14 +604,16 @@ trusted_key_core_init(const struct trusted_key_source *sources, size_t n)
 			goto out;
 		}
 		if (!ret) {
-			static_call_update(trusted_key_seal, sources[i].ops->seal);
-			static_call_update(trusted_key_unseal, sources[i].ops->unseal);
-			static_call_update(trusted_key_get_random, get_random);
-
 			trusted_key_exit = sources[i].ops->exit;
-			migratable = sources[i].ops->migratable;
-			WRITE_ONCE(trusted_key_source_importable,
-				   sources[i].ops->importable);
+		} else if (!trusted_key_core_done) {
+			static_call_update(trusted_key_seal,
+					   trusted_key_absent_seal);
+			static_call_update(trusted_key_unseal,
+					   trusted_key_absent_unseal);
+			static_call_update(trusted_key_get_random,
+					   trusted_key_absent_get_random);
+			migratable = 0;
+			WRITE_ONCE(trusted_key_source_importable, false);
 		}
 
 		if (!ret || ret != -ENODEV)
@@ -637,6 +657,7 @@ static void __exit cleanup_trusted(void)
 {
 	if (trusted_key_exit)
 		(*trusted_key_exit)();
+	rcu_barrier();
 }
 
 late_initcall(init_trusted);

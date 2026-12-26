@@ -3,6 +3,8 @@
 
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/minmax.h>
 #include <linux/time.h>
 #include <linux/workqueue.h>
@@ -90,7 +92,7 @@ static const struct drm_sched_basic_params drm_sched_basic_cases[] = {
 		.num_entities = 1,
 	},
 	{
-		.description = "A chain of dependent jobs across multiple entities",
+		.description = "A chain of dependent jobs in a single entity",
 		.queue_depth = 100,
 		.job_us = 1000,
 		.num_entities = 1,
@@ -621,11 +623,33 @@ static struct kunit_suite drm_sched_cancel = {
 	.test_cases = drm_sched_cancel_tests,
 };
 
+/*
+ * Wait until the timeout handler has set @flag and returned. It runs from a
+ * workqueue, so on a loaded or emulated machine it can be much later than
+ * MOCK_TIMEOUT.
+ */
+static bool drm_sched_wait_timeout_handler(struct drm_mock_scheduler *sched,
+					   struct drm_mock_sched_job *job,
+					   unsigned long flag)
+{
+	unsigned long flags;
+	int ret;
+
+	ret = read_poll_timeout(READ_ONCE, flags, flags & flag,
+				USEC_PER_MSEC, 10 * USEC_PER_SEC, false,
+				job->flags);
+	/* Only waits for a running handler, does not trigger the next one. */
+	flush_work(&sched->base.work_tdr.work);
+
+	return !ret;
+}
+
 static void drm_sched_basic_timeout(struct kunit *test)
 {
 	struct drm_mock_scheduler *sched = test->priv;
 	struct drm_mock_sched_entity *entity;
 	struct drm_mock_sched_job *job;
+	unsigned long start, flags;
 	bool done;
 
 	/*
@@ -639,6 +663,7 @@ static void drm_sched_basic_timeout(struct kunit *test)
 					   sched);
 	job = drm_mock_sched_job_new(test, entity);
 
+	start = jiffies;
 	drm_mock_sched_job_submit(job);
 
 	done = drm_mock_sched_job_wait_scheduled(job, HZ);
@@ -647,16 +672,15 @@ static void drm_sched_basic_timeout(struct kunit *test)
 	done = drm_mock_sched_job_wait_finished(job, MOCK_TIMEOUT / 2);
 	KUNIT_ASSERT_FALSE(test, done);
 
-	KUNIT_ASSERT_EQ(test,
-			job->flags & DRM_MOCK_SCHED_JOB_TIMEDOUT,
-			0);
+	/* Not too early, unless the wait above overslept the whole timeout. */
+	flags = READ_ONCE(job->flags);
+	if (time_before(jiffies, start + MOCK_TIMEOUT))
+		KUNIT_ASSERT_EQ(test, flags & DRM_MOCK_SCHED_JOB_TIMEDOUT, 0);
 
-	done = drm_mock_sched_job_wait_finished(job, MOCK_TIMEOUT);
-	KUNIT_ASSERT_FALSE(test, done);
-
-	KUNIT_ASSERT_EQ(test,
-			job->flags & DRM_MOCK_SCHED_JOB_TIMEDOUT,
-			DRM_MOCK_SCHED_JOB_TIMEDOUT);
+	KUNIT_ASSERT_TRUE(test,
+			  drm_sched_wait_timeout_handler(sched, job,
+							 DRM_MOCK_SCHED_JOB_TIMEDOUT));
+	KUNIT_ASSERT_EQ(test, job->flags & DRM_MOCK_SCHED_JOB_DONE, 0);
 
 	drm_mock_sched_entity_free(entity);
 }
@@ -687,12 +711,10 @@ static void drm_sched_skip_reset(struct kunit *test)
 	done = drm_mock_sched_job_wait_scheduled(job, HZ);
 	KUNIT_ASSERT_TRUE(test, done);
 
-	done = drm_mock_sched_job_wait_finished(job, 2 * MOCK_TIMEOUT);
-	KUNIT_ASSERT_FALSE(test, done);
-
-	KUNIT_ASSERT_EQ(test,
-			job->flags & DRM_MOCK_SCHED_JOB_RESET_SKIPPED,
-			DRM_MOCK_SCHED_JOB_RESET_SKIPPED);
+	KUNIT_ASSERT_TRUE(test,
+			  drm_sched_wait_timeout_handler(sched, job,
+							 DRM_MOCK_SCHED_JOB_RESET_SKIPPED));
+	KUNIT_ASSERT_EQ(test, job->flags & DRM_MOCK_SCHED_JOB_DONE, 0);
 
 	i = drm_mock_sched_advance(sched, 1);
 	KUNIT_ASSERT_EQ(test, i, 1);

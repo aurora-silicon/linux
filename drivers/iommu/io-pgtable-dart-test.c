@@ -185,6 +185,7 @@ static const struct dart_test_layout dart_test_layouts[] = {
 	{ "dart1-4k-ias30", APPLE_DART, SZ_4K, 30, 36, 1, 3, 9 },
 	{ "dart1-4k-ias36", APPLE_DART, SZ_4K, 36, 36, 1, 4, 9 },
 	{ "dart1-16k-ias36", APPLE_DART, SZ_16K, 36, 36, 1, 3, 11 },
+	{ "dart2-16k-ias36-oas36", APPLE_DART2, SZ_16K, 36, 36, 1, 3, 11 },
 	{ "dart2-16k-ias36", APPLE_DART2, SZ_16K, 36, 42, 1, 3, 11 },
 	{ "dart2-16k-ias37", APPLE_DART2, SZ_16K, 37, 42, 1, 4, 11 },
 	{ "dart2-16k-ias42", APPLE_DART2, SZ_16K, 42, 42, 1, 4, 11 },
@@ -245,6 +246,10 @@ static const struct dart_test_bad_cfg dart_test_bad_cfgs[] = {
 	{ "ias-zero", APPLE_DART, SZ_4K, 0, 36 },
 	{ "4k-ias-eq-pgshift", APPLE_DART, SZ_4K, 12, 36 },
 	{ "16k-ias-eq-pgshift", APPLE_DART2, SZ_16K, 14, 42 },
+	{ "dart1-16k-oas42", APPLE_DART, SZ_16K, 36, 42 },
+	{ "dart1-4k-oas42", APPLE_DART, SZ_4K, 32, 42 },
+	{ "dart2-4k-oas42", APPLE_DART2, SZ_4K, 32, 42 },
+	{ "dart2-4k-oas36", APPLE_DART2, SZ_4K, 32, 36 },
 };
 
 static void dart_test_bad_cfg_desc(const struct dart_test_bad_cfg *b, char *desc)

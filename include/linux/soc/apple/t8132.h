@@ -9,18 +9,6 @@
 #include <linux/types.h>
 
 /*
- * The M4 MacBook Airs, J713 (13-inch) and J715 (15-inch): one board design
- * and boot loader handoff. Their ADTs differ in the panel, the speakers, the
- * radio's firmware island and per-machine trims, all of which their device
- * trees describe.
- */
-static inline bool apple_t8132_air(void)
-{
-	return of_machine_is_compatible("apple,j713") ||
-	       of_machine_is_compatible("apple,j715");
-}
-
-/*
  * The OS firmware the M4 PMP, PMGR ownership, display and GPU paths are
  * qualified on, as the boot loader reports it: macOS 26.6.2 (iBoot
  * mBoot-18000.161.10). These paths depend on the firmware, not the board.
@@ -32,15 +20,6 @@ static inline bool apple_t8132_qualified_firmware(void)
 	return of_machine_is_compatible("apple,t8132") &&
 	       !aurora_chosen_read_string(of_chosen, "os-fw-version", &version) &&
 	       !strcmp(version, "26.6.2");
-}
-
-/*
- * The firmware-dependent M4 paths: every M4 Mac on the qualified firmware,
- * and the Airs on any firmware, as before.
- */
-static inline bool apple_t8132_firmware_path(void)
-{
-	return apple_t8132_air() || apple_t8132_qualified_firmware();
 }
 
 /*

@@ -23,7 +23,16 @@ properties:
   compatible:
     oneOf:
       - const: apple,t6050-sleep
-      - items:
+      - description: |
+          The M5 Max, which has a second video encoder, 32 memory controller
+          channels and its own cluster order.
+        items:
+          - const: apple,t6050-max-sleep
+          - const: apple,t6050-j716c-sleep
+          - const: apple,t6050-sleep
+      - description: The M5 Max, in older device trees.
+        deprecated: true
+        items:
           - const: apple,t6050-j716c-sleep
           - const: apple,t6050-sleep
 

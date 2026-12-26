@@ -164,7 +164,7 @@ def build_source(mutation):
     assert len(defines) == 4, defines
     words = re.search(r'^#define APPLE_RTKIT_ADOPTED_EPMAP_WORDS.*$', header, re.M)
     session = re.search(r'^struct apple_rtkit_adopted_session \{.*?^\};', header, re.M | re.S)
-    endpoints = re.search(r'enum \{\s*APPLE_RTKIT_EP_MGMT = 0,.*?\};', driver, re.S)
+    endpoints = re.search(r'enum \{\s*APPLE_RTKIT_EP_MGMT = 0,.*?\};', internal + driver, re.S)
     assert words and session and endpoints
     imported = function(driver, 'apple_rtkit_inherit_endpoints')
     if mutation:

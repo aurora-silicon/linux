@@ -132,6 +132,25 @@ Description:
 		           mean, rounded down. Reads do not consume samples.
 		           A packet with any value above 100 invalidates the whole
 		           utilisation capability. Zero is a valid sample.
+		           While the GPU cores are gated, the last values stay
+		           valid until they are too old. After that all three read
+		           0 and utilisation_status still reads valid: the GPU is
+		           idle.
+
+		utilisation_source
+		           The firmware record that the util_*_percent values come
+		           from, for example firmware-statistics-tag-0x13, or
+		           unsupported.
+
+		utilisation_samples
+		           u64; number of samples in the current average. 0 when the
+		           average has ended, for example on an idle GPU. With
+		           firmware-statistics-tag-0x04 there is no average, and it
+		           counts all samples so far.
+
+		utilisation_host_ns
+		           u64; when the newest sample arrived, in ns of
+		           CLOCK_MONOTONIC. 0 before the first sample.
 
 		pstate     Logical selector 0..10 from tag 0x10 word 6, on a
 		           firmware whose match data says it emits tag 0x10
@@ -229,8 +248,9 @@ Description:
 		remains valid until a replacement or an epoch boundary; its
 		host receive time is retained in diagnostics, not used to invent
 		a periodic-report deadline.
-		Suspend/resume, restart, statistics-ring quarantine, observed
-		core gating and teardown end validity. After an epoch boundary,
+		Suspend/resume, restart, statistics-ring quarantine and teardown
+		end validity. Observed core gating ends the average, and the GPU
+		then reads as idle (see util_*_percent). After an epoch boundary,
 		each ring's already queued records are discarded before new
 		baselines are accepted; where busy_ns is integrated, those a
 		power boundary kept out still reach it, as described there. A

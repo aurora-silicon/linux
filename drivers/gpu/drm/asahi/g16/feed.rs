@@ -17,7 +17,7 @@ use core::{
 use kernel::{
     prelude::*,
     sync::Arc,
-    time::{delay::fsleep, ClockSource, Delta, Monotonic},
+    time::{delay::fsleep, ClockId, Delta, Monotonic},
 };
 
 #[cfg(CONFIG_CPU_FREQ)]

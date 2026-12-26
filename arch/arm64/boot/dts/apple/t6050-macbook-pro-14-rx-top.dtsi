@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The left ports' CIO80 RX_TOP tunables of the 14-inch boards (J714c, J714s, K114c, K114s): 0x200,
+ * the J714sAP and K114sAP ADTs' atc-phy0 and atc-phy1 tunable_LN0/LN1_RX_TOP_CIO_DFLT. The J714c
+ * and K114c use these boards' value, not one from their own ADT. The right port's is 0x0
+ * (t6050-max-atc2-router.dtsi).
+ */
+&atc0_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
+};
+
+&atc1_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
+};

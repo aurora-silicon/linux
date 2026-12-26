@@ -34,8 +34,14 @@ static unsigned int warnings;
 #define GFP_KERNEL 0
 #define lockdep_assert_held(p) assert(req_locked)
 #define BCM4377_BAR0_SLEEP_CONTROL 0
-#define BCM4377_BAR0_SLEEP_CONTROL_QUIESCE 1
 #define BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE 0
+#define BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP 1
+#define BCM4377_BAR0_SLEEP_CONTROL_AWAKE 2
+#define BCM4377_BAR0_SLEEP_CONTROL_QUIESCE 3
+#define BCM4377_PERIPH_WAKE_TIMEOUT 50
+static unsigned long jiffies;
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+#define wait_event_timeout(wq, cond, timeout) ({ (void)(wq); (void)(timeout); (cond) ? 1UL : 0UL; })
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x02
 #define U16_MAX UINT16_MAX
@@ -74,12 +80,20 @@ struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
 	bool wake_armed, quiesced, hci_quiesced, unquiesce_pending, dark_held, needs_reset, cal_needed, cal_loaded;
+	bool running, rpm_enabled, rpm_suspended, hci_rpm_held;
 	bool irq_blocked, own_reset, rom_ready, windows_reset, reset_with_pci_lock, power_lost_booting, removing;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	struct delayed_work setup_retry_work;
 	bdaddr_t bdaddr;
 	char *bar0, *bar2;
-	pthread_mutex_t resume_lock;
+	pthread_mutex_t resume_lock, sleep_lock;
+	u32 sleep_state;
+	bool periph_wake_pending;
+	bool periph_sleep_pinned;
+	unsigned long periph_wake_jiffies;
+	unsigned char pending_doorbells;
+	void *peripheral_info;
+	int event;
 	uint64_t resume_epoch, resume_pending;
 	bool resume_armed, resume_blocked, resume_powered;
 	uint64_t dma_window_base;
@@ -222,7 +236,7 @@ static bool flush_delayed_work(struct delayed_work *w) { flush_work(&w->work); r
 #define disable_delayed_work_sync cancel_delayed_work_sync
 static struct pci_dev *to_pci_dev(struct device *d) {return d->pci;}
 static void *pci_get_drvdata(struct pci_dev *p) {return p->data;}
-static unsigned int unquiesces;
+static unsigned int unquiesces, periph_wakes;
 /* bcm4377_hci_close() may quiesce the firmware while a recovery request
  * is still queued; controls.c increments in_close around every close. */
 static int in_close;
@@ -233,10 +247,18 @@ static void iowrite32(int val, void *addr)
 		quiesces++;
 	} else if (val == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE) {
 		unquiesces++;
+	} else if (val == BCM4377_BAR0_SLEEP_CONTROL_AWAKE) {
+		periph_wakes++;
+		active->sleep_state = BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE;
+		active->periph_wake_pending = false;
 	}
 }
 static bool fixture_wakeup;
 static bool device_may_wakeup(struct device *d) { return fixture_wakeup; }
+static bool pm_runtime_suspended(struct device *d) { return false; }
+static int pm_runtime_resume_and_get(struct device *d) { return 0; }
+static void pm_runtime_mark_last_busy(struct device *d) {}
+static void pm_runtime_put_autosuspend(struct device *d) {}
 /* Not a J713 sleep: the radio sleep hooks do nothing, as on every other board. */
 static bool apple_radio_sleep_owned(struct device *d) { return false; }
 static int apple_radio_sleep_endpoint_prepare(struct device *d,

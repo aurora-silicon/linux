@@ -33,6 +33,22 @@ static const struct mcc_test_layout mcc_test_layouts[] = {
 
 KUNIT_ARRAY_PARAM_DESC(mcc_test_dcs, mcc_test_layouts, name);
 
+struct mcc_test_amcc_layout {
+	const char *name;
+	unsigned int slot;
+	/* Written out, so that a change of the slots does not change the test. */
+	unsigned int read;
+	unsigned int write;
+	u64 enable[2];
+};
+
+static const struct mcc_test_amcc_layout mcc_test_amcc_layouts[] = {
+	{ "t6050", T6050_AMCC_SLOT, 0x1020, 0x1028, { BIT_ULL(4), BIT_ULL(5) } },
+	{ "t8142", T8142_AMCC_SLOT, 0x1028, 0x1030, { BIT_ULL(5), BIT_ULL(6) } },
+};
+
+KUNIT_ARRAY_PARAM_DESC(mcc_test_amcc, mcc_test_amcc_layouts, name);
+
 static u32 *mcc_test_reg32(struct apple_mcc_pmu *mcc, unsigned int offset)
 {
 	return (u32 *)((__force u8 *)mcc->regs + offset);
@@ -77,6 +93,7 @@ static struct apple_mcc_pmu *mcc_test_pmu(struct kunit *test, const struct dcs_l
 	mcc->pmu.type = MCC_TEST_TYPE;
 	mcc->regs = (__force void __iomem *)regs;
 	mcc->dcs = dcs;
+	mcc->amcc_slot = T6050_AMCC_SLOT;
 	mcc->scale = scale;
 	mcc->retry = jiffies;
 	mcc_test_idle_regs(mcc);
@@ -117,8 +134,8 @@ static void mcc_test_set_counts(struct apple_mcc_pmu *mcc, u64 read, u64 write)
 		*mcc_test_reg64(mcc, DCS_COUNT(mcc->dcs->first_slot)) = read;
 		*mcc_test_reg64(mcc, DCS_COUNT(mcc->dcs->first_slot + 1)) = write;
 	} else {
-		*mcc_test_reg64(mcc, AMCC_DCS_READ) = read;
-		*mcc_test_reg64(mcc, AMCC_DCS_WRITE) = write;
+		*mcc_test_reg64(mcc, AMCC_COUNT(mcc->amcc_slot)) = read;
+		*mcc_test_reg64(mcc, AMCC_COUNT(mcc->amcc_slot + 1)) = write;
 	}
 }
 
@@ -382,25 +399,30 @@ static void mcc_test_reboot(struct kunit *test)
 	mcc_test_put(mcc);
 }
 
-/* T6050: the driver only owns the enable bits it set itself. */
+/* The driver only owns the enable bits it set itself. */
 static void mcc_test_amcc_enable(struct kunit *test)
 {
-	static const u64 preset[] = { 0, BIT_ULL(4), BIT_ULL(5), BIT_ULL(4) | BIT_ULL(5) };
+	const struct mcc_test_amcc_layout *layout = test->param_value;
+	const u64 mask = layout->enable[0] | layout->enable[1];
+	const u64 preset[] = { 0, layout->enable[0], layout->enable[1], mask };
 	const u64 other = BIT_ULL(0) | BIT_ULL(9) | BIT_ULL(40);
 	struct apple_mcc_pmu *mcc = mcc_test_pmu(test, NULL, 32);
 	unsigned int i;
 
+	mcc->amcc_slot = layout->slot;
 	for (i = 0; i < ARRAY_SIZE(preset); i++) {
 		mcc_test_idle_regs(mcc);
 		*mcc_test_reg64(mcc, 0) = other | preset[i];
-		mcc_test_set_counts(mcc, 7, 9);
+		*mcc_test_reg64(mcc, layout->read) = 7;
+		*mcc_test_reg64(mcc, layout->write) = 9;
 
 		mcc_test_get(mcc);
 		KUNIT_EXPECT_TRUE(test, mcc->running);
-		KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), other | AMCC_DCS_MASK);
-		KUNIT_EXPECT_EQ(test, mcc->owned, AMCC_DCS_MASK & ~preset[i]);
+		KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), other | mask);
+		KUNIT_EXPECT_EQ(test, mcc->owned, mask & ~preset[i]);
 
-		mcc_test_set_counts(mcc, 8, 11);
+		*mcc_test_reg64(mcc, layout->read) = 8;
+		*mcc_test_reg64(mcc, layout->write) = 11;
 		mcc_test_update(mcc);
 
 		mcc_test_put(mcc);
@@ -437,7 +459,7 @@ static void mcc_test_amcc_disabled(struct kunit *test)
 	mcc->retry = jiffies;
 	mcc_test_update(mcc);
 	KUNIT_EXPECT_TRUE(test, mcc->running);
-	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), AMCC_DCS_MASK);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), amcc_mask(mcc));
 
 	mcc_test_set_counts(mcc, 31, 30);
 	mcc_test_update(mcc);
@@ -475,7 +497,7 @@ static void mcc_test_amcc_lost(struct kunit *test)
 	*mcc_test_reg64(mcc, 0) = U64_MAX;
 	mcc_test_update(mcc);
 	KUNIT_EXPECT_FALSE(test, mcc->running);
-	KUNIT_EXPECT_EQ(test, mcc->owned, AMCC_DCS_MASK);
+	KUNIT_EXPECT_EQ(test, mcc->owned, amcc_mask(mcc));
 	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_READ], 3 * 32ULL);
 	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), U64_MAX);
 
@@ -483,9 +505,9 @@ static void mcc_test_amcc_lost(struct kunit *test)
 	mcc_test_update(mcc);
 	KUNIT_EXPECT_FALSE(test, mcc->running);
 	KUNIT_EXPECT_TRUE(test, mcc->failed);
-	KUNIT_EXPECT_EQ(test, mcc->owned, AMCC_DCS_MASK);
+	KUNIT_EXPECT_EQ(test, mcc->owned, amcc_mask(mcc));
 
-	*mcc_test_reg64(mcc, 0) = AMCC_DCS_MASK;
+	*mcc_test_reg64(mcc, 0) = amcc_mask(mcc);
 	mcc_test_set_counts(mcc, 40, 40);
 	mcc->retry = jiffies;
 	mcc_test_update(mcc);
@@ -499,6 +521,123 @@ static void mcc_test_amcc_lost(struct kunit *test)
 	mcc_test_put(mcc);
 	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), 0);
 	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+}
+
+static struct apple_mcc_pmu *mcc_test_two_dies(struct kunit *test, u64 **die1)
+{
+	struct apple_mcc_pmu *mcc = mcc_test_pmu(test, NULL, 64);
+
+	*die1 = kunit_kzalloc(test, MCC_TEST_REGS, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, *die1);
+	mcc->regs_die1 = (__force void __iomem *)*die1;
+	return mcc;
+}
+
+/* Traffic on either die counts. Each die keeps the enables it had. */
+static void mcc_test_amcc_two_dies(struct kunit *test)
+{
+	struct apple_mcc_pmu *mcc;
+	u64 *die1;
+
+	mcc = mcc_test_two_dies(test, &die1);
+	die1[0] = BIT_ULL(4) | BIT_ULL(9);
+	die1[AMCC_COUNT(T6050_AMCC_SLOT) / 8] = 500;
+	mcc_test_get(mcc);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), amcc_mask(mcc));
+	KUNIT_EXPECT_EQ(test, die1[0], amcc_mask(mcc) | BIT_ULL(9));
+
+	die1[AMCC_COUNT(T6050_AMCC_SLOT) / 8] = 507;
+	die1[AMCC_COUNT(T6050_AMCC_SLOT + 1) / 8] = 2;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_READ], 7 * 64ULL);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_WRITE], 2 * 64ULL);
+
+	mcc_test_set_counts(mcc, 3, 4);
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_READ], 10 * 64ULL);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_WRITE], 6 * 64ULL);
+
+	mcc_test_put(mcc);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), 0);
+	KUNIT_EXPECT_EQ(test, die1[0], BIT_ULL(4) | BIT_ULL(9));
+	KUNIT_EXPECT_EQ(test, mcc->owned | mcc->owned_die1, 0);
+}
+
+/* Half of the traffic is no estimate. Without the second die, do not count. */
+static void mcc_test_amcc_die1_lost(struct kunit *test)
+{
+	struct apple_mcc_pmu *mcc;
+	u64 *die1;
+
+	mcc = mcc_test_two_dies(test, &die1);
+	die1[0] = U64_MAX;
+	mcc_test_get(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_TRUE(test, mcc->failed);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), 0);
+	KUNIT_EXPECT_EQ(test, mcc->owned | mcc->owned_die1, 0);
+
+	die1[0] = 0;
+	mcc->retry = jiffies;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	mcc_test_set_counts(mcc, 5, 5);
+	mcc_test_update(mcc);
+
+	/* An all-ones count on one die must not vanish in the sum. */
+	mcc_test_set_counts(mcc, 9, 9);
+	die1[AMCC_COUNT(T6050_AMCC_SLOT) / 8] = U64_MAX;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_READ], 5 * 64ULL);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), 0);
+	KUNIT_EXPECT_EQ(test, die1[0], 0);
+
+	mcc_test_put(mcc);
+}
+
+/* Something else enabled the first die's counters. Release only the second's. */
+static void mcc_test_amcc_die1_owned(struct kunit *test)
+{
+	struct apple_mcc_pmu *mcc;
+	u64 *die1;
+
+	mcc = mcc_test_two_dies(test, &die1);
+	*mcc_test_reg64(mcc, 0) = amcc_mask(mcc);
+	mcc_test_get(mcc);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_EQ(test, mcc->owned_die1, amcc_mask(mcc));
+
+	mcc_test_put(mcc);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), amcc_mask(mcc));
+	KUNIT_EXPECT_EQ(test, die1[0], 0);
+	KUNIT_EXPECT_EQ(test, mcc->owned_die1, 0);
+}
+
+/* The second die turns unreadable while in use. Release it once it reads again. */
+static void mcc_test_amcc_die1_unpowered(struct kunit *test)
+{
+	struct apple_mcc_pmu *mcc;
+	u64 *die1;
+
+	mcc = mcc_test_two_dies(test, &die1);
+	mcc_test_get(mcc);
+	KUNIT_ASSERT_TRUE(test, mcc->running);
+
+	die1[0] = U64_MAX;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), 0);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_EQ(test, die1[0], U64_MAX);
+	KUNIT_EXPECT_EQ(test, mcc->owned_die1, amcc_mask(mcc));
+
+	die1[0] = amcc_mask(mcc);
+	mcc_test_put(mcc);
+	KUNIT_EXPECT_EQ(test, die1[0], 0);
+	KUNIT_EXPECT_EQ(test, mcc->owned_die1, 0);
 }
 
 static struct perf_event *mcc_test_event(struct kunit *test, struct apple_mcc_pmu *mcc, u64 config)
@@ -618,10 +757,14 @@ static struct kunit_case mcc_test_cases[] = {
 	KUNIT_CASE_PARAM(mcc_test_all_ones, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_suspend, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_reboot, mcc_test_dcs_gen_params),
-	KUNIT_CASE(mcc_test_amcc_enable),
+	KUNIT_CASE_PARAM(mcc_test_amcc_enable, mcc_test_amcc_gen_params),
 	KUNIT_CASE(mcc_test_amcc_disabled),
 	KUNIT_CASE(mcc_test_amcc_unpowered),
 	KUNIT_CASE(mcc_test_amcc_lost),
+	KUNIT_CASE(mcc_test_amcc_two_dies),
+	KUNIT_CASE(mcc_test_amcc_die1_lost),
+	KUNIT_CASE(mcc_test_amcc_die1_owned),
+	KUNIT_CASE(mcc_test_amcc_die1_unpowered),
 	KUNIT_CASE_PARAM(mcc_test_event_init, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_events, mcc_test_dcs_gen_params),
 	{}

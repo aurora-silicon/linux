@@ -14,6 +14,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/string_choices.h>
 #include <linux/uaccess.h>
+#include <kunit/static_stub.h>
 
 #include "tb.h"
 #include "sb_regs.h"
@@ -36,6 +37,9 @@
 #define PATH_LEN		2
 
 #define COUNTER_SET_LEN		3
+
+#define HW_MARGINING_DWORDS		3
+#define SW_MARGINING_DWORDS		4
 
 /*
  * USB4 spec doesn't specify dwell range, the range of 100 ms to 500 ms
@@ -124,31 +128,50 @@ static const struct file_operations __space ## _fops = {		\
 
 static struct dentry *tb_debugfs_root;
 
+static int tb_debugfs_copy_from_user(void *dst, const void __user *src,
+				     size_t len)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_debugfs_copy_from_user, dst, src, len);
+	if (!access_ok(src, len))
+		return -EFAULT;
+	if (copy_from_user(dst, src, len))
+		return -EFAULT;
+	return 0;
+}
+
 static void *validate_and_copy_from_user(const void __user *user_buf,
 					 size_t *count)
 {
 	size_t nbytes;
-	void *buf;
+	char *buf;
+	int ret;
 
 	if (!*count)
 		return ERR_PTR(-EINVAL);
-
-	if (!access_ok(user_buf, *count))
-		return ERR_PTR(-EFAULT);
 
 	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
 	if (!buf)
 		return ERR_PTR(-ENOMEM);
 
-	nbytes = min_t(size_t, *count, PAGE_SIZE);
-	if (copy_from_user(buf, user_buf, nbytes)) {
+	nbytes = min_t(size_t, *count, PAGE_SIZE - 1);
+	ret = tb_debugfs_copy_from_user(buf, user_buf, nbytes);
+	if (ret) {
 		kfree(buf);
-		return ERR_PTR(-EFAULT);
+		return ERR_PTR(ret);
 	}
 
+	buf[nbytes] = '\0';
 	*count = nbytes;
 	return buf;
 }
+
+#if IS_ENABLED(CONFIG_USB4_DEBUGFS_MARGINING) || IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+static void strip_trailing_newline(char *buf, size_t count)
+{
+	if (count && buf[count - 1] == '\n')
+		buf[count - 1] = '\0';
+}
+#endif
 
 static bool parse_line(char **line, u32 *offs, u32 *val, int short_fmt_len,
 		       int long_fmt_len)
@@ -297,11 +320,22 @@ static ssize_t switch_regs_write(struct file *file, const char __user *user_buf,
 	return regs_write(sw, NULL, TB_CFG_SWITCH, user_buf, count, ppos);
 }
 
+static int tb_debugfs_sb_write(struct tb_port *port,
+			       enum usb4_sb_target target, u8 index, u8 reg,
+			       const void *buf, u8 size)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_debugfs_sb_write, port, target, index,
+				   reg, buf, size);
+	return usb4_port_sb_write(port, target, index, reg, buf, size);
+}
+
 static bool parse_sb_line(char **line, u8 *reg, u8 *data, size_t data_size,
 			  size_t *bytes_read)
 {
 	char *field, *token;
 	int i;
+
+	memset(data, 0, data_size);
 
 	token = strsep(line, "\n");
 	if (!token)
@@ -331,7 +365,7 @@ static ssize_t sb_regs_write(struct tb_port *port, const struct sb_reg *sb_regs,
 			     size_t size, enum usb4_sb_target target, u8 index,
 			     char *buf, size_t count, loff_t *ppos)
 {
-	u8 reg, data[SB_MAX_SIZE];
+	u8 reg, data[SB_MAX_SIZE] = {};
 	size_t bytes_read;
 	char *line = buf;
 
@@ -369,8 +403,8 @@ static ssize_t sb_regs_write(struct tb_port *port, const struct sb_reg *sb_regs,
 		if (bytes_read > sb_reg->size)
 			return -E2BIG;
 
-		ret = usb4_port_sb_write(port, target, index, sb_reg->reg, data,
-					 bytes_read);
+		ret = tb_debugfs_sb_write(port, target, index, sb_reg->reg,
+					  data, bytes_read);
 		if (ret)
 			return ret;
 	}
@@ -494,7 +528,7 @@ struct tb_margining {
 	unsigned int gen;
 	bool asym_rx;
 	u32 caps[3];
-	u32 results[3];
+	u32 results[5];
 	enum usb4_margining_lane lanes;
 	unsigned int min_ber_level;
 	unsigned int max_ber_level;
@@ -515,6 +549,55 @@ struct tb_margining {
 	bool upper_eye;
 };
 
+static int tb_debugfs_port_get_link_generation(struct tb_port *port)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_debugfs_port_get_link_generation, port);
+	return tb_port_get_link_generation(port);
+}
+
+static bool tb_debugfs_port_width_supported(struct tb_port *port,
+					    enum tb_link_width width)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_debugfs_port_width_supported, port,
+				   width);
+	return tb_port_width_supported(port, width);
+}
+
+static int tb_debugfs_port_get_link_width(struct tb_port *port)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_debugfs_port_get_link_width, port);
+	return tb_port_get_link_width(port);
+}
+
+static int tb_debugfs_port_margining_caps(struct tb_port *port,
+					  enum usb4_sb_target target, u8 index,
+					  u32 *caps, size_t ncaps)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_debugfs_port_margining_caps, port, target,
+				   index, caps, ncaps);
+	return usb4_port_margining_caps(port, target, index, caps, ncaps);
+}
+
+static int tb_debugfs_port_sw_margin(struct tb_port *port,
+				     enum usb4_sb_target target, u8 index,
+				     struct usb4_port_margining_params *params,
+				     u32 *results)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_debugfs_port_sw_margin, port, target,
+				   index, params, results);
+	return usb4_port_sw_margin(port, target, index, params, results);
+}
+
+static int tb_debugfs_port_sw_margin_errors(struct tb_port *port,
+					    enum usb4_sb_target target,
+					    u8 index, u32 *errors,
+					    size_t dwords)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tb_debugfs_port_sw_margin_errors, port,
+				   target, index, errors, dwords);
+	return usb4_port_sw_margin_errors(port, target, index, errors, dwords);
+}
+
 static int margining_modify_error_counter(struct tb_margining *margining,
 	u32 lanes, enum usb4_margin_sw_error_counter error_counter)
 {
@@ -529,8 +612,8 @@ static int margining_modify_error_counter(struct tb_margining *margining,
 	params.error_counter = error_counter;
 	params.lanes = lanes;
 
-	return usb4_port_sw_margin(port, margining->target, margining->index,
-				   &params, &result);
+	return tb_debugfs_port_sw_margin(port, margining->target,
+					 margining->index, &params, &result);
 }
 
 static bool supports_software(const struct tb_margining *margining)
@@ -612,6 +695,11 @@ supports_optional_voltage_offset_range(const struct tb_margining *margining)
 	return margining->caps[0] & USB4_MARGIN_CAP_0_OPT_VOLTAGE_SUPPORT;
 }
 
+static bool supports_extended_error_counter(const struct tb_margining *margining)
+{
+	return margining->caps[0] & USB4_MARGIN_CAP_0_EXT_ERR_COUNTER;
+}
+
 static ssize_t
 margining_ber_level_write(struct file *file, const char __user *user_buf,
 			   size_t count, loff_t *ppos)
@@ -637,7 +725,7 @@ margining_ber_level_write(struct file *file, const char __user *user_buf,
 		goto out_unlock;
 	}
 
-	buf[count - 1] = '\0';
+	strip_trailing_newline(buf, count);
 
 	ret = kstrtouint(buf, 10, &val);
 	if (ret)
@@ -701,6 +789,8 @@ static int margining_caps_show(struct seq_file *s, void *not_used)
 		ber_level_show(s, margining->max_ber_level);
 	} else {
 		seq_puts(s, "# hardware margining: no\n");
+		seq_printf(s, "# extended error counter: %s\n",
+			   str_yes_no(supports_extended_error_counter(margining)));
 	}
 
 	seq_printf(s, "# all lanes simultaneously: %s\n",
@@ -820,7 +910,7 @@ margining_lanes_write(struct file *file, const char __user *user_buf,
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
 
-	buf[count - 1] = '\0';
+	strip_trailing_newline(buf, count);
 
 	for (int i = 0; i < ARRAY_SIZE(lane_names); i++) {
 		if (!strcmp(buf, lane_names[i].name)) {
@@ -945,7 +1035,7 @@ margining_error_counter_write(struct file *file, const char __user *user_buf,
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
 
-	buf[count - 1] = '\0';
+	strip_trailing_newline(buf, count);
 
 	if (!strcmp(buf, "nop"))
 		error_counter = USB4_MARGIN_SW_ERROR_COUNTER_NOP;
@@ -1092,7 +1182,7 @@ static ssize_t margining_mode_write(struct file *file,
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
 
-	buf[count - 1] = '\0';
+	strip_trailing_newline(buf, count);
 
 	if (mutex_lock_interruptible(&tb->lock)) {
 		ret = -ERESTARTSYS;
@@ -1150,36 +1240,95 @@ static int margining_mode_show(struct seq_file *s, void *not_used)
 }
 DEBUGFS_ATTR_RW(margining_mode);
 
+static u32 margining_get_lane_error(const u32 *results, unsigned int lane, bool extended)
+{
+	u32 error_count;
+
+	switch (lane) {
+	case USB4_MARGINING_LANE_RX0:
+		error_count = FIELD_GET(USB4_MARGIN_SW_ERR_COUNTER_LANE_0_MASK, results[0]);
+		break;
+	case USB4_MARGINING_LANE_RX1:
+		error_count = FIELD_GET(USB4_MARGIN_SW_ERR_COUNTER_LANE_1_MASK, results[0]);
+		break;
+	case USB4_MARGINING_LANE_RX2:
+		error_count = FIELD_GET(USB4_MARGIN_SW_ERR_COUNTER_LANE_2_MASK, results[0]);
+		break;
+	default:
+		return 0;
+	}
+
+	if (extended)
+		error_count |= FIELD_PREP(USB4_MARGIN_SW_EXT_ERR_COUNTER_MASK, results[1 + lane]);
+
+	return error_count;
+}
+
 static int margining_run_sw(struct tb_margining *margining,
 			    struct usb4_port_margining_params *params)
 {
+	bool extended_err = supports_extended_error_counter(margining);
 	u32 nsamples = margining->dwell_time / DWELL_SAMPLE_INTERVAL;
-	int ret, i;
+	int ret = 0, err, i;
+	u32 dwords;
 
-	ret = usb4_port_sw_margin(margining->port, margining->target, margining->index,
-				  params, margining->results);
+	if (params->error_counter != USB4_MARGIN_SW_ERROR_COUNTER_START)
+		goto out_stop_or_clear;
+
+	if (extended_err)
+		dwords = SW_MARGINING_DWORDS;
+	else
+		dwords = 1;
+
+	ret = tb_debugfs_port_sw_margin(margining->port, margining->target,
+					margining->index, params,
+					margining->results);
 	if (ret)
-		goto out_stop;
+		return ret;
 
 	for (i = 0; i <= nsamples; i++) {
 		u32 errors = 0;
 
-		ret = usb4_port_sw_margin_errors(margining->port, margining->target,
-						 margining->index, &margining->results[1]);
-		if (ret)
+		ret = tb_debugfs_port_sw_margin_errors(margining->port,
+						       margining->target,
+						       margining->index,
+						       &margining->results[1],
+						       dwords);
+		if (ret) {
+			tb_port_warn(margining->port, "failed to read margining error counters\n");
 			break;
+		}
 
-		if (margining->lanes == USB4_MARGINING_LANE_RX0)
-			errors = FIELD_GET(USB4_MARGIN_SW_ERR_COUNTER_LANE_0_MASK,
-					   margining->results[1]);
-		else if (margining->lanes == USB4_MARGINING_LANE_RX1)
-			errors = FIELD_GET(USB4_MARGIN_SW_ERR_COUNTER_LANE_1_MASK,
-					   margining->results[1]);
-		else if (margining->lanes == USB4_MARGINING_LANE_RX2)
-			errors = FIELD_GET(USB4_MARGIN_SW_ERR_COUNTER_LANE_2_MASK,
-					   margining->results[1]);
-		else if (margining->lanes == USB4_MARGINING_LANE_ALL)
-			errors = margining->results[1];
+		if (margining->lanes == USB4_MARGINING_LANE_ALL) {
+			if (extended_err) {
+				/* Extended counters with all lanes: check each active lane */
+				int width = tb_debugfs_port_get_link_width(margining->port);
+				unsigned int lane, max_lane = 2;
+
+				if (width == TB_LINK_WIDTH_ASYM_TX) {
+					max_lane = 1;
+				} else if ((width == TB_LINK_WIDTH_ASYM_RX) && margining->asym_rx) {
+					max_lane = 3;
+				} else if (width < 0) {
+					tb_port_warn(margining->port, "failed to read link width\n");
+					ret = width;
+					break;
+				}
+
+				for (lane = 0; lane < max_lane; lane++) {
+					errors = margining_get_lane_error(&margining->results[1],
+									  lane, extended_err);
+					if (errors)
+						break;
+				}
+			} else {
+				/* Standard counters: all lane errors fit in results[1]*/
+				errors = margining->results[1];
+			}
+		} else {
+			errors = margining_get_lane_error(&margining->results[1],
+							  margining->lanes, extended_err);
+		}
 
 		/* Any errors stop the test */
 		if (errors)
@@ -1187,15 +1336,16 @@ static int margining_run_sw(struct tb_margining *margining,
 
 		fsleep(DWELL_SAMPLE_INTERVAL * USEC_PER_MSEC);
 	}
+	params->error_counter = USB4_MARGIN_SW_ERROR_COUNTER_STOP;
 
-out_stop:
+out_stop_or_clear:
 	/*
-	 * Stop the counters but don't clear them to allow the
+	 * Stop the counters or clear them as per the
 	 * different error counter configurations.
 	 */
-	margining_modify_error_counter(margining, margining->lanes,
-				       USB4_MARGIN_SW_ERROR_COUNTER_STOP);
-	return ret;
+	err = margining_modify_error_counter(margining, margining->lanes,
+					     params->error_counter);
+	return ret ?: err;
 }
 
 static int validate_margining(struct tb_margining *margining)
@@ -1272,7 +1422,7 @@ static int margining_run_write(void *data, u64 val)
 
 	if (margining->software) {
 		struct usb4_port_margining_params params = {
-			.error_counter = USB4_MARGIN_SW_ERROR_COUNTER_CLEAR,
+			.error_counter = margining->error_counter,
 			.lanes = margining->lanes,
 			.time = margining->time,
 			.voltage_time_offset = margining->voltage_time_offset,
@@ -1303,7 +1453,7 @@ static int margining_run_write(void *data, u64 val)
 			    margining->lanes);
 
 		ret = usb4_port_hw_margin(port, margining->target, margining->index, &params,
-					  margining->results, ARRAY_SIZE(margining->results));
+					  margining->results, HW_MARGINING_DWORDS);
 	}
 
 	if (down_sw)
@@ -1325,23 +1475,33 @@ static ssize_t margining_results_write(struct file *file,
 {
 	struct seq_file *s = file->private_data;
 	struct tb_margining *margining = s->private;
+	struct device *dev = margining->dev;
 	struct tb *tb = margining->port->sw->tb;
+	int ret = 0;
 
-	if (mutex_lock_interruptible(&tb->lock))
-		return -ERESTARTSYS;
+	pm_runtime_get_sync(dev);
+
+	if (mutex_lock_interruptible(&tb->lock)) {
+		ret = -ERESTARTSYS;
+		goto out_rpm_put;
+	}
 
 	/* Just clear the results */
 	memset(margining->results, 0, sizeof(margining->results));
 
 	if (margining->software) {
 		/* Clear the error counters */
-		margining_modify_error_counter(margining,
-					       USB4_MARGINING_LANE_ALL,
-					       USB4_MARGIN_SW_ERROR_COUNTER_CLEAR);
+		ret = margining_modify_error_counter(margining,
+						     USB4_MARGINING_LANE_ALL,
+						     USB4_MARGIN_SW_ERROR_COUNTER_CLEAR);
 	}
 
 	mutex_unlock(&tb->lock);
-	return count;
+out_rpm_put:
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+
+	return ret < 0 ? ret : count;
 }
 
 static void voltage_margin_show(struct seq_file *s,
@@ -1350,8 +1510,13 @@ static void voltage_margin_show(struct seq_file *s,
 	unsigned int tmp, voltage;
 
 	tmp = FIELD_GET(USB4_MARGIN_HW_RES_MARGIN_MASK, val);
-	voltage = tmp * margining->max_voltage_offset / margining->voltage_steps;
-	seq_printf(s, "%u mV (%u)", voltage, tmp);
+	if (!margining->voltage_steps) {
+		seq_printf(s, "unknown (%u)", tmp);
+	} else {
+		voltage = tmp * margining->max_voltage_offset /
+			  margining->voltage_steps;
+		seq_printf(s, "%u mV (%u)", voltage, tmp);
+	}
 	if (val & USB4_MARGIN_HW_RES_EXCEEDS)
 		seq_puts(s, " exceeds maximum");
 	seq_puts(s, "\n");
@@ -1365,8 +1530,13 @@ static void time_margin_show(struct seq_file *s,
 	unsigned int tmp, interval;
 
 	tmp = FIELD_GET(USB4_MARGIN_HW_RES_MARGIN_MASK, val);
-	interval = tmp * margining->max_time_offset / margining->time_steps;
-	seq_printf(s, "%u mUI (%u)", interval, tmp);
+	if (!margining->time_steps) {
+		seq_printf(s, "unknown (%u)", tmp);
+	} else {
+		interval = tmp * margining->max_time_offset /
+			   margining->time_steps;
+		seq_printf(s, "%u mUI (%u)", interval, tmp);
+	}
 	if (val & USB4_MARGIN_HW_RES_EXCEEDS)
 		seq_puts(s, " exceeds maximum");
 	seq_puts(s, "\n");
@@ -1425,7 +1595,7 @@ static int margining_results_show(struct seq_file *s, void *not_used)
 	seq_printf(s, "0x%08x\n", margining->results[0]);
 	/* Only the hardware margining has two result dwords */
 	if (!margining->software) {
-		for (int i = 1; i < ARRAY_SIZE(margining->results); i++)
+		for (int i = 1; i < HW_MARGINING_DWORDS; i++)
 			seq_printf(s, "0x%08x\n", margining->results[i]);
 
 		if (margining->lanes == USB4_MARGINING_LANE_ALL) {
@@ -1444,18 +1614,30 @@ static int margining_results_show(struct seq_file *s, void *not_used)
 		u32 lane_errors, result;
 
 		seq_printf(s, "0x%08x\n", margining->results[1]);
+		if (supports_extended_error_counter(margining)) {
+			seq_printf(s, "0x%08x\n", margining->results[2]);
+			seq_printf(s, "0x%08x\n", margining->results[3]);
+			seq_printf(s, "0x%08x\n", margining->results[4]);
+		}
+
 
 		result = FIELD_GET(USB4_MARGIN_SW_LANES_MASK, margining->results[0]);
 		if (result == USB4_MARGINING_LANE_RX0 ||
 		    result == USB4_MARGINING_LANE_ALL) {
 			lane_errors = FIELD_GET(USB4_MARGIN_SW_ERR_COUNTER_LANE_0_MASK,
 						margining->results[1]);
+			if (supports_extended_error_counter(margining))
+				lane_errors |= FIELD_PREP(USB4_MARGIN_SW_EXT_ERR_COUNTER_MASK,
+							  margining->results[2]);
 			seq_printf(s, "# lane 0 errors: %u\n", lane_errors);
 		}
 		if (result == USB4_MARGINING_LANE_RX1 ||
 		    result == USB4_MARGINING_LANE_ALL) {
 			lane_errors = FIELD_GET(USB4_MARGIN_SW_ERR_COUNTER_LANE_1_MASK,
 						margining->results[1]);
+			if (supports_extended_error_counter(margining))
+				lane_errors |= FIELD_PREP(USB4_MARGIN_SW_EXT_ERR_COUNTER_MASK,
+							  margining->results[3]);
 			seq_printf(s, "# lane 1 errors: %u\n", lane_errors);
 		}
 		if (margining->asym_rx &&
@@ -1463,6 +1645,9 @@ static int margining_results_show(struct seq_file *s, void *not_used)
 		     result == USB4_MARGINING_LANE_ALL)) {
 			lane_errors = FIELD_GET(USB4_MARGIN_SW_ERR_COUNTER_LANE_2_MASK,
 						margining->results[1]);
+			if (supports_extended_error_counter(margining))
+				lane_errors |= FIELD_PREP(USB4_MARGIN_SW_EXT_ERR_COUNTER_MASK,
+							  margining->results[4]);
 			seq_printf(s, "# lane 2 errors: %u\n", lane_errors);
 		}
 	}
@@ -1486,7 +1671,7 @@ static ssize_t margining_test_write(struct file *file,
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
 
-	buf[count - 1] = '\0';
+	strip_trailing_newline(buf, count);
 
 	if (mutex_lock_interruptible(&tb->lock)) {
 		ret = -ERESTARTSYS;
@@ -1543,7 +1728,7 @@ static ssize_t margining_margin_write(struct file *file,
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
 
-	buf[count - 1] = '\0';
+	strip_trailing_newline(buf, count);
 
 	if (mutex_lock_interruptible(&tb->lock)) {
 		ret = -ERESTARTSYS;
@@ -1603,9 +1788,8 @@ static ssize_t margining_eye_write(struct file *file,
 				   size_t count, loff_t *ppos)
 {
 	struct seq_file *s = file->private_data;
-	struct tb_port *port = s->private;
-	struct usb4_port *usb4 = port->usb4;
-	struct tb *tb = port->sw->tb;
+	struct tb_margining *margining = s->private;
+	struct tb *tb = margining->port->sw->tb;
 	int ret = 0;
 	char *buf;
 
@@ -1613,13 +1797,13 @@ static ssize_t margining_eye_write(struct file *file,
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
 
-	buf[count - 1] = '\0';
+	strip_trailing_newline(buf, count);
 
 	scoped_cond_guard(mutex_intr, ret = -ERESTARTSYS, &tb->lock) {
 		if (!strcmp(buf, "lower"))
-			usb4->margining->upper_eye = false;
+			margining->upper_eye = false;
 		else if (!strcmp(buf, "upper"))
-			usb4->margining->upper_eye = true;
+			margining->upper_eye = true;
 		else
 			ret = -EINVAL;
 	}
@@ -1630,12 +1814,11 @@ static ssize_t margining_eye_write(struct file *file,
 
 static int margining_eye_show(struct seq_file *s, void *not_used)
 {
-	struct tb_port *port = s->private;
-	struct usb4_port *usb4 = port->usb4;
-	struct tb *tb = port->sw->tb;
+	struct tb_margining *margining = s->private;
+	struct tb *tb = margining->port->sw->tb;
 
 	scoped_guard(mutex_intr, &tb->lock) {
-		if (usb4->margining->upper_eye)
+		if (margining->upper_eye)
 			seq_puts(s, "lower [upper]\n");
 		else
 			seq_puts(s, "[lower] upper\n");
@@ -1657,7 +1840,10 @@ static struct tb_margining *margining_alloc(struct tb_port *port,
 	unsigned int val;
 	int ret;
 
-	ret = tb_port_get_link_generation(port);
+	if (IS_ERR_OR_NULL(parent))
+		return NULL;
+
+	ret = tb_debugfs_port_get_link_generation(port);
 	if (ret < 0) {
 		tb_port_warn(port, "failed to read link generation\n");
 		return NULL;
@@ -1672,10 +1858,12 @@ static struct tb_margining *margining_alloc(struct tb_port *port,
 	margining->index = index;
 	margining->dev = dev;
 	margining->gen = ret;
-	margining->asym_rx = tb_port_width_supported(port, TB_LINK_WIDTH_ASYM_RX);
+	margining->asym_rx = tb_debugfs_port_width_supported(port,
+							     TB_LINK_WIDTH_ASYM_RX);
 
-	ret = usb4_port_margining_caps(port, target, index, margining->caps,
-				       ARRAY_SIZE(margining->caps));
+	ret = tb_debugfs_port_margining_caps(port, target, index,
+					     margining->caps,
+					     ARRAY_SIZE(margining->caps));
 	if (ret) {
 		kfree(margining);
 		return NULL;
@@ -1759,7 +1947,8 @@ static struct tb_margining *margining_alloc(struct tb_port *port,
 	}
 
 	if (margining->gen >= 4)
-		debugfs_create_file("eye", 0600, dir, port, &margining_eye_fops);
+		debugfs_create_file("eye", 0600, dir, margining,
+				    &margining_eye_fops);
 
 	return margining;
 }
@@ -1769,14 +1958,18 @@ static void margining_port_init(struct tb_port *port)
 	struct dentry *parent;
 	char dir_name[10];
 
-	if (!port->usb4)
+	if (!port->usb4 || IS_ERR_OR_NULL(port->sw->debugfs_dir))
 		return;
 
 	snprintf(dir_name, sizeof(dir_name), "port%d", port->port);
 	parent = debugfs_lookup(dir_name, port->sw->debugfs_dir);
+	if (IS_ERR_OR_NULL(parent))
+		return;
+
 	port->usb4->margining = margining_alloc(port, &port->usb4->dev,
 						USB4_SB_TARGET_ROUTER, 0,
 						parent);
+	dput(parent);
 }
 
 static void margining_port_remove(struct tb_port *port)
@@ -1784,15 +1977,17 @@ static void margining_port_remove(struct tb_port *port)
 	struct dentry *parent;
 	char dir_name[10];
 
-	if (!port->usb4)
-		return;
-	if (!port->usb4->margining)
+	if (!port->usb4 || !port->usb4->margining)
 		return;
 
-	snprintf(dir_name, sizeof(dir_name), "port%d", port->port);
-	parent = debugfs_lookup(dir_name, port->sw->debugfs_dir);
-	if (parent)
-		debugfs_lookup_and_remove("margining", parent);
+	if (!IS_ERR_OR_NULL(port->sw->debugfs_dir)) {
+		snprintf(dir_name, sizeof(dir_name), "port%d", port->port);
+		parent = debugfs_lookup(dir_name, port->sw->debugfs_dir);
+		if (!IS_ERR_OR_NULL(parent)) {
+			debugfs_lookup_and_remove("margining", parent);
+			dput(parent);
+		}
+	}
 
 	kfree(port->usb4->margining);
 	port->usb4->margining = NULL;
@@ -1880,8 +2075,7 @@ static int port_clear_all_counters(struct tb_port *port)
 	u32 *buf;
 	int ret;
 
-	buf = kcalloc(COUNTER_SET_LEN * port->config.max_counters, sizeof(u32),
-		      GFP_KERNEL);
+	buf = kzalloc_objs(u32, COUNTER_SET_LEN * port->config.max_counters);
 	if (!buf)
 		return -ENOMEM;
 
@@ -2561,3 +2755,434 @@ void tb_debugfs_exit(void)
 {
 	debugfs_remove_recursive(tb_debugfs_root);
 }
+
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+#include <linux/dcache.h>
+#include <kunit/test.h>
+
+static int tb_debugfs_test_copy_stub(void *dst, const void __user *src,
+				     size_t len)
+{
+	memcpy(dst, (const void __force *)src, len);
+	return 0;
+}
+
+static void tb_debugfs_test_copy_from_user_nul_and_trim(struct kunit *test)
+{
+	char *src, *buf, *line;
+	size_t count;
+	u32 offs = 0, val = 0;
+
+	kunit_activate_static_stub(test, tb_debugfs_copy_from_user,
+				   tb_debugfs_test_copy_stub);
+
+	/* Zero count is rejected with -EINVAL. */
+	count = 0;
+	buf = validate_and_copy_from_user((const void __user __force *)"x",
+					  &count);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(buf));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(buf), -EINVAL);
+
+	/* PAGE_SIZE write without NUL must clamp to PAGE_SIZE - 1 and NUL-terminate. */
+	src = kunit_kmalloc(test, PAGE_SIZE + 16, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	memset(src, 'A', PAGE_SIZE + 16);
+
+	count = PAGE_SIZE;
+	buf = validate_and_copy_from_user((const void __user __force *)src,
+					  &count);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(buf));
+	KUNIT_EXPECT_EQ(test, count, (size_t)(PAGE_SIZE - 1));
+	KUNIT_EXPECT_EQ(test, buf[PAGE_SIZE - 1], '\0');
+	KUNIT_EXPECT_EQ(test, strlen(buf), (size_t)(PAGE_SIZE - 1));
+
+	/* strsep inside parse_line must terminate safely without slab OOB. */
+	line = buf;
+	KUNIT_EXPECT_FALSE(test, parse_line(&line, &offs, &val, 2, 5));
+	kfree(buf);
+
+	/* Oversized write (> PAGE_SIZE) also clamps and NUL-terminates. */
+	count = PAGE_SIZE + 16;
+	buf = validate_and_copy_from_user((const void __user __force *)src,
+					  &count);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(buf));
+	KUNIT_EXPECT_EQ(test, count, (size_t)(PAGE_SIZE - 1));
+	KUNIT_EXPECT_EQ(test, buf[PAGE_SIZE - 1], '\0');
+	kfree(buf);
+
+	/* strip_trailing_newline preserves non-newline writes and strips '\n'. */
+	{
+		char s1[] = "1";
+		char s2[] = "1\n";
+		char s3[] = "upper";
+		char s4[] = "upper\n";
+
+		strip_trailing_newline(s1, 1);
+		KUNIT_EXPECT_STREQ(test, s1, "1");
+		strip_trailing_newline(s2, 2);
+		KUNIT_EXPECT_STREQ(test, s2, "1");
+		strip_trailing_newline(s3, 5);
+		KUNIT_EXPECT_STREQ(test, s3, "upper");
+		strip_trailing_newline(s4, 6);
+		KUNIT_EXPECT_STREQ(test, s4, "upper");
+	}
+}
+
+#if IS_ENABLED(CONFIG_USB4_DEBUGFS_WRITE)
+struct tb_debugfs_sb_capture {
+	unsigned int calls;
+	u8 reg[2];
+	u8 size[2];
+	u8 data[2][SB_MAX_SIZE];
+};
+
+static struct tb_debugfs_sb_capture *tb_debugfs_sb_ctx;
+
+static int tb_debugfs_test_sb_write_stub(struct tb_port *port,
+					 enum usb4_sb_target target, u8 index,
+					 u8 reg, const void *buf, u8 size)
+{
+	if (tb_debugfs_sb_ctx->calls < 2) {
+		unsigned int idx = tb_debugfs_sb_ctx->calls;
+
+		tb_debugfs_sb_ctx->reg[idx] = reg;
+		tb_debugfs_sb_ctx->size[idx] = size;
+		memcpy(tb_debugfs_sb_ctx->data[idx], buf, SB_MAX_SIZE);
+	}
+	tb_debugfs_sb_ctx->calls++;
+	return 0;
+}
+
+static void tb_debugfs_test_sb_regs_write_zero_pad(struct kunit *test)
+{
+	struct tb_debugfs_sb_capture cap = {};
+	struct tb_port port = {};
+	char input[] = "0x00 0x11 0x22 0x33 0x44\n0x00 0xaa\n";
+	loff_t pos = 0;
+
+	tb_debugfs_sb_ctx = &cap;
+	kunit_activate_static_stub(test, tb_debugfs_sb_write,
+				   tb_debugfs_test_sb_write_stub);
+
+	KUNIT_EXPECT_EQ(test,
+			sb_regs_write(&port, port_sb_regs,
+				      ARRAY_SIZE(port_sb_regs),
+				      USB4_SB_TARGET_ROUTER, 0, input,
+				      strlen(input), &pos),
+			(ssize_t)0);
+	KUNIT_EXPECT_EQ(test, cap.calls, 2U);
+	KUNIT_EXPECT_EQ(test, cap.size[0], (u8)4);
+	KUNIT_EXPECT_EQ(test, cap.size[1], (u8)1);
+	KUNIT_EXPECT_EQ(test, cap.data[1][0], (u8)0xaa);
+
+	/* Tail bytes after 1-byte write must be zero (no stack/prior-line leak). */
+	for (unsigned int i = 1; i < SB_MAX_SIZE; i++)
+		KUNIT_EXPECT_EQ(test, cap.data[1][i], (u8)0);
+
+	tb_debugfs_sb_ctx = NULL;
+}
+#endif /* IS_ENABLED(CONFIG_USB4_DEBUGFS_WRITE) */
+
+#if IS_ENABLED(CONFIG_USB4_DEBUGFS_MARGINING)
+struct tb_debugfs_margin_state {
+	int gen;
+	int sw_margin_ret;
+	int sw_errors_ret;
+	unsigned int sw_margin_calls;
+	unsigned int sw_errors_calls;
+	bool saw_rpm_active;
+	struct device *rpm_dev;
+};
+
+static struct tb_debugfs_margin_state *tb_debugfs_margin_ctx;
+
+static int tb_debugfs_test_gen_stub(struct tb_port *port)
+{
+	return tb_debugfs_margin_ctx->gen;
+}
+
+static bool tb_debugfs_test_width_stub(struct tb_port *port,
+				       enum tb_link_width width)
+{
+	return false;
+}
+
+static int tb_debugfs_test_caps_stub(struct tb_port *port,
+				     enum usb4_sb_target target, u8 index,
+				     u32 *caps, size_t ncaps)
+{
+	memset(caps, 0, ncaps * sizeof(*caps));
+	caps[0] = USB4_MARGIN_CAP_0_MODES_SW | USB4_MARGIN_CAP_0_MODES_HW |
+		  USB4_MARGIN_CAP_0_TIME;
+	caps[2] = USB4_MARGIN_CAP_2_MODES_SW | USB4_MARGIN_CAP_2_MODES_HW |
+		  USB4_MARGIN_CAP_2_TIME;
+	return 0;
+}
+
+static int tb_debugfs_test_sw_margin_stub(struct tb_port *port,
+					  enum usb4_sb_target target, u8 index,
+					  struct usb4_port_margining_params *p,
+					  u32 *results)
+{
+	tb_debugfs_margin_ctx->sw_margin_calls++;
+	if (tb_debugfs_margin_ctx->rpm_dev &&
+	    atomic_read(&tb_debugfs_margin_ctx->rpm_dev->power.usage_count) > 0)
+		tb_debugfs_margin_ctx->saw_rpm_active = true;
+	return tb_debugfs_margin_ctx->sw_margin_ret;
+}
+
+static int tb_debugfs_test_sw_errors_stub(struct tb_port *port,
+					  enum usb4_sb_target target, u8 index,
+					  u32 *errors, size_t dwords)
+{
+	tb_debugfs_margin_ctx->sw_errors_calls++;
+	return tb_debugfs_margin_ctx->sw_errors_ret;
+}
+
+static void tb_debugfs_test_margining_dput_and_eye_private(struct kunit *test)
+{
+	struct tb_debugfs_margin_state st = { .gen = 4 };
+	struct tb_switch *sw;
+	struct tb_port *port;
+	struct usb4_port *usb4;
+	struct dentry *root_dir, *port_dir, *margin_dir, *eye_dentry, *orphan;
+	unsigned int refs_before;
+
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	usb4 = kunit_kzalloc(test, sizeof(*usb4), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, usb4);
+
+	port->sw = sw;
+	port->port = 1;
+	port->usb4 = usb4;
+
+	tb_debugfs_margin_ctx = &st;
+	kunit_activate_static_stub(test, tb_debugfs_port_get_link_generation,
+				   tb_debugfs_test_gen_stub);
+	kunit_activate_static_stub(test, tb_debugfs_port_width_supported,
+				   tb_debugfs_test_width_stub);
+	kunit_activate_static_stub(test, tb_debugfs_port_margining_caps,
+				   tb_debugfs_test_caps_stub);
+
+	/* Missing port dir must not allocate or create /sys/kernel/debug/margining. */
+	root_dir = debugfs_create_dir("tb_kunit_margin_test", NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(root_dir));
+	sw->debugfs_dir = root_dir;
+
+	margining_port_init(port);
+	KUNIT_EXPECT_NULL(test, usb4->margining);
+	orphan = debugfs_lookup("margining", NULL);
+	KUNIT_EXPECT_NULL(test, orphan);
+	if (orphan)
+		dput(orphan);
+
+	/* Existing port dir: init + remove must preserve d_count and pass margining to eye. */
+	port_dir = debugfs_create_dir("port1", root_dir);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(port_dir));
+	refs_before = d_count(port_dir);
+
+	margining_port_init(port);
+	KUNIT_ASSERT_NOT_NULL(test, usb4->margining);
+	/* Child "margining" holds 1 parent ref; lookup ref must be released. */
+	KUNIT_EXPECT_EQ(test, d_count(port_dir), refs_before + 1);
+
+	margin_dir = debugfs_lookup("margining", port_dir);
+	KUNIT_ASSERT_NOT_NULL(test, margin_dir);
+	eye_dentry = debugfs_lookup("eye", margin_dir);
+	KUNIT_ASSERT_NOT_NULL(test, eye_dentry);
+	KUNIT_EXPECT_PTR_EQ(test, d_inode(eye_dentry)->i_private,
+			    usb4->margining);
+	dput(eye_dentry);
+	dput(margin_dir);
+
+	margining_port_remove(port);
+	KUNIT_EXPECT_NULL(test, usb4->margining);
+	KUNIT_EXPECT_EQ(test, d_count(port_dir), refs_before);
+
+	debugfs_remove_recursive(root_dir);
+	tb_debugfs_margin_ctx = NULL;
+}
+
+static void tb_debugfs_test_margining_eye_and_no_newline(struct kunit *test)
+{
+	struct tb *tb;
+	struct tb_switch *sw;
+	struct tb_port *port;
+	struct tb_margining *margining;
+	struct seq_file s = {};
+	struct file file = { .private_data = &s };
+	char seq_buf[64] = {};
+	loff_t pos = 0;
+
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	margining = kunit_kzalloc(test, sizeof(*margining), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, margining);
+
+	sw->tb = tb;
+	port->sw = sw;
+	margining->port = port;
+	s.private = margining;
+
+	mutex_init(&tb->lock);
+	kunit_activate_static_stub(test, tb_debugfs_copy_from_user,
+				   tb_debugfs_test_copy_stub);
+
+	/* Retimer margining (port->usb4 == NULL) with no trailing newline. */
+	KUNIT_EXPECT_EQ(test,
+			margining_eye_write(&file,
+					    (const char __user __force *)"upper",
+					    5, &pos),
+			(ssize_t)5);
+	KUNIT_EXPECT_TRUE(test, margining->upper_eye);
+
+	s.buf = seq_buf;
+	s.size = sizeof(seq_buf);
+	s.count = 0;
+	KUNIT_EXPECT_EQ(test, margining_eye_show(&s, NULL), 0);
+	seq_buf[s.count] = '\0';
+	KUNIT_EXPECT_STREQ(test, seq_buf, "lower [upper]\n");
+
+	/* Trailing newline still works. */
+	KUNIT_EXPECT_EQ(test,
+			margining_eye_write(&file,
+					    (const char __user __force *)"lower\n",
+					    6, &pos),
+			(ssize_t)6);
+	KUNIT_EXPECT_FALSE(test, margining->upper_eye);
+
+	/* Single-byte write without newline to lanes must not truncate to "". */
+	KUNIT_EXPECT_EQ(test,
+			margining_lanes_write(&file,
+					      (const char __user __force *)"1",
+					      1, &pos),
+			(ssize_t)1);
+	KUNIT_EXPECT_EQ(test, margining->lanes, USB4_MARGINING_LANE_RX1);
+
+	mutex_destroy(&tb->lock);
+}
+
+static void tb_debugfs_test_dev_release(struct device *dev)
+{
+}
+
+static void tb_debugfs_test_margining_zero_steps_pm_and_run_sw(struct kunit *test)
+{
+	struct tb_debugfs_margin_state st = {};
+	struct tb_nhi *nhi;
+	struct tb *tb;
+	struct tb_switch *sw;
+	struct tb_port *port;
+	struct device *dev;
+	struct tb_margining *margining;
+	struct usb4_port_margining_params params = {
+		.error_counter = USB4_MARGIN_SW_ERROR_COUNTER_START,
+	};
+	struct seq_file s = {};
+	struct file file = { .private_data = &s };
+	char seq_buf[128] = {};
+	loff_t pos = 0;
+
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	margining = kunit_kzalloc(test, sizeof(*margining), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, margining);
+
+	nhi->dev = dev;
+	tb->nhi = nhi;
+	sw->tb = tb;
+	port->sw = sw;
+	margining->port = port;
+	margining->software = true;
+	margining->dwell_time = MIN_DWELL_TIME;
+	margining->voltage_steps = 0;
+	margining->max_voltage_offset = 100;
+	margining->time_steps = 0;
+	margining->max_time_offset = 200;
+
+	device_initialize(dev);
+	dev->release = tb_debugfs_test_dev_release;
+	pm_runtime_no_callbacks(dev);
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+	margining->dev = dev;
+	st.rpm_dev = dev;
+
+	mutex_init(&tb->lock);
+	tb_debugfs_margin_ctx = &st;
+	kunit_activate_static_stub(test, tb_debugfs_port_sw_margin,
+				   tb_debugfs_test_sw_margin_stub);
+	kunit_activate_static_stub(test, tb_debugfs_port_sw_margin_errors,
+				   tb_debugfs_test_sw_errors_stub);
+
+	/* Zero steps must format safely without divide-by-zero. */
+	s.buf = seq_buf;
+	s.size = sizeof(seq_buf);
+	s.count = 0;
+	voltage_margin_show(&s, margining, 0x05);
+	seq_buf[s.count] = '\0';
+	KUNIT_EXPECT_STREQ(test, seq_buf, "unknown (5)\n");
+
+	s.count = 0;
+	time_margin_show(&s, margining, 0x07);
+	seq_buf[s.count] = '\0';
+	KUNIT_EXPECT_STREQ(test, seq_buf, "unknown (7)\n");
+
+	/* margining_results_write must hold runtime PM and balance usage_count. */
+	s.private = margining;
+	margining->results[0] = 0xdeadbeef;
+	KUNIT_EXPECT_EQ(test,
+			margining_results_write(&file, NULL, 1, &pos),
+			(ssize_t)1);
+	KUNIT_EXPECT_EQ(test, margining->results[0], 0U);
+	KUNIT_EXPECT_TRUE(test, st.saw_rpm_active);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+
+	/* margining_run_sw must preserve error when counter stop returns 0. */
+	st.sw_margin_ret = 0;
+	st.sw_errors_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, margining_run_sw(margining, &params), -EIO);
+	KUNIT_EXPECT_EQ(test, st.sw_errors_calls, 1U);
+
+	pm_runtime_disable(dev);
+	put_device(dev);
+	mutex_destroy(&tb->lock);
+	tb_debugfs_margin_ctx = NULL;
+}
+#endif /* IS_ENABLED(CONFIG_USB4_DEBUGFS_MARGINING) */
+
+static struct kunit_case tb_debugfs_test_cases[] = {
+	KUNIT_CASE(tb_debugfs_test_copy_from_user_nul_and_trim),
+#if IS_ENABLED(CONFIG_USB4_DEBUGFS_WRITE)
+	KUNIT_CASE(tb_debugfs_test_sb_regs_write_zero_pad),
+#endif
+#if IS_ENABLED(CONFIG_USB4_DEBUGFS_MARGINING)
+	KUNIT_CASE(tb_debugfs_test_margining_dput_and_eye_private),
+	KUNIT_CASE(tb_debugfs_test_margining_eye_and_no_newline),
+	KUNIT_CASE(tb_debugfs_test_margining_zero_steps_pm_and_run_sw),
+#endif
+	{}
+};
+
+static struct kunit_suite tb_debugfs_test_suite = {
+	.name = "thunderbolt_debugfs",
+	.test_cases = tb_debugfs_test_cases,
+};
+
+kunit_test_suite(tb_debugfs_test_suite);
+#endif /* IS_ENABLED(CONFIG_USB4_KUNIT_TEST) */

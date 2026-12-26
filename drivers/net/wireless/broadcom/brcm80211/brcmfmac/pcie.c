@@ -448,6 +448,8 @@ struct brcmf_pciedev_info {
 	struct brcmf_pcie_shared_info shared;
 	wait_queue_head_t mbdata_resp_wait;
 	bool mbdata_completed;
+	/* The last sleep went on without the firmware's D3 answer. */
+	bool d3_unacked;
 	bool irq_allocated;
 	bool irq_ready;
 	bool have_msi;
@@ -2216,6 +2218,8 @@ static int brcmf_pcie_reset(struct device *dev)
 	if (apple_radio_sleep_owned(dev))
 		return -EBUSY;
 
+	/* brcmf_pcie_setup_done() ends it, or an error below. */
+	brcmf_bus_setup_begin(bus_if);
 	WRITE_ONCE(devinfo->reset_wanted, false);
 	WRITE_ONCE(devinfo->setup_complete, false);
 	WRITE_ONCE(devinfo->setup_failed, false);
@@ -2268,6 +2272,7 @@ static int brcmf_pcie_reset(struct device *dev)
 		/* Pairs with smp_load_acquire() in brcmf_pcie_pm_prepare(). */
 		smp_store_release(&devinfo->setup_failed, true);
 		wake_up_all(&devinfo->setup_wait);
+		brcmf_bus_setup_end(bus_if);
 		return -ENOMEM;
 	}
 
@@ -2278,6 +2283,7 @@ static int brcmf_pcie_reset(struct device *dev)
 		/* Pairs with smp_load_acquire() in brcmf_pcie_pm_prepare(). */
 		smp_store_release(&devinfo->setup_failed, true);
 		wake_up_all(&devinfo->setup_wait);
+		brcmf_bus_setup_end(bus_if);
 	}
 
 	return err;
@@ -3030,7 +3036,7 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
 			  sromctl | BCMA_CC_SROM_CONTROL_OTPSEL);
 	}
 
-	otp = kcalloc(words, sizeof(u16), GFP_KERNEL);
+	otp = kzalloc_objs(u16, words);
 	if (!otp)
 		return -ENOMEM;
 
@@ -3059,6 +3065,20 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
 #define BRCMF_PCIE_FW_CLM	2
 #define BRCMF_PCIE_FW_TXCAP	3
 #define BRCMF_PCIE_FW_SIG	4
+
+static void brcmf_pcie_setup_done(struct brcmf_pciedev_info *devinfo,
+				  struct brcmf_bus *bus)
+{
+	/* Publish completed firmware setup before suspend admission. */
+	smp_store_release(&devinfo->setup_complete, true);
+	wake_up_all(&devinfo->setup_wait);
+
+	/* From here on a reset can start, which clears setup_complete again. */
+	brcmf_bus_setup_end(bus);
+	/* The reset of a firmware that died during the setup had to wait. */
+	if (READ_ONCE(devinfo->reset_wanted))
+		brcmf_bus_schedule_reset(bus);
+}
 
 static void brcmf_pcie_setup(struct device *dev, int ret,
 			     struct brcmf_fw_request *fwreq)
@@ -3158,9 +3178,7 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	brcmf_pcie_bus_console_read(devinfo, false);
 
 	brcmf_pcie_fwcon_timer(devinfo, true);
-	/* Publish completed firmware setup before suspend admission. */
-	smp_store_release(&devinfo->setup_complete, true);
-	wake_up_all(&devinfo->setup_wait);
+	brcmf_pcie_setup_done(devinfo, bus);
 
 	return;
 
@@ -3509,6 +3527,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto fail;
 	}
 	mutex_init(&bus->bus_reset_lock);
+	bus->setup_running = true;
 	bus->msgbuf = kzalloc_obj(*bus->msgbuf);
 	if (!bus->msgbuf) {
 		ret = -ENOMEM;
@@ -3919,18 +3938,29 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 		return brcmf_pcie_s2idle_sleep(dev);
 
 	devinfo->mbdata_completed = false;
+	devinfo->d3_unacked = false;
 	brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D3_INFORM);
 
 	wait_event_timeout(devinfo->mbdata_resp_wait, devinfo->mbdata_completed,
 			   BRCMF_PCIE_MBDATA_TIMEOUT);
 	if (!devinfo->mbdata_completed) {
 		brcmf_err(bus, "Timeout on response for entering D3 substate\n");
-		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
-		brcmf_msgbuf_resume(bus->drvr);
-		brcmf_pcie_fwcon_timer(devinfo, true);
-		if (!apple_radio_sleep_owned(dev))
-			brcmf_pcie_unblock_reset(bus, devinfo);
-		return -EIO;
+		/* WoWLAN and a retained radio both need a working firmware. */
+		if (devinfo->wowl_enabled || apple_radio_sleep_owned(dev)) {
+			brcmf_bus_change_state(bus, BRCMF_BUS_UP);
+			brcmf_msgbuf_resume(bus->drvr);
+			brcmf_pcie_fwcon_timer(devinfo, true);
+			if (!apple_radio_sleep_owned(dev))
+				brcmf_pcie_unblock_reset(bus, devinfo);
+			return -EIO;
+		}
+		/*
+		 * Otherwise a stuck firmware must not keep the machine awake.
+		 * It may still be running, so stop its DMA; the resume resets
+		 * the chip and loads the firmware again.
+		 */
+		devinfo->d3_unacked = true;
+		pci_clear_master(devinfo->pdev);
 	}
 
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
@@ -4039,6 +4069,20 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 
 	/* Check if device is still up and running, if so we are ready */
 	intmask = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask);
+	if (devinfo->d3_unacked) {
+		/*
+		 * No hot resume into a firmware that had stopped answering. The
+		 * reprobe doesn't reset the chip before it frees the rings, so
+		 * do it here if the chip kept its power.
+		 */
+		devinfo->d3_unacked = false;
+		if (intmask && intmask != 0xffffffff) {
+			/* IRQ and MSI go first, see brcmf_pcie_reset(). */
+			brcmf_pcie_release_irq(devinfo);
+			brcmf_pcie_reset_device(devinfo);
+		}
+		goto cleanup;
+	}
 	if (intmask != 0) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
 		/* Set the device up, so we can write the MB data message in ring mode */
@@ -4086,13 +4130,19 @@ cleanup:
 static int brcmf_pcie_pm_restore(struct device *dev)
 {
 	struct brcmf_bus *bus = dev_get_drvdata(dev);
-	struct brcmf_pciedev_info *devinfo = bus->bus_priv.pcie->devinfo;
-	struct pci_dev *pdev = devinfo->pdev;
+	struct brcmf_pciedev_info *devinfo;
+	struct pci_dev *pdev;
 	int err;
 
 	err = apple_radio_sleep_endpoint_resume(dev);
 	if (err)
 		return err;
+
+	/* The probe after an earlier resume failed; nothing is left to restore. */
+	if (!bus)
+		return 0;
+	devinfo = bus->bus_priv.pcie->devinfo;
+	pdev = devinfo->pdev;
 
 	if (apple_radio_sleep_owned(dev)) {
 		/* Lost firmware/rings violate retention; reset/reprobe is not recovery. */
@@ -4364,6 +4414,8 @@ static void brcmf_pcie_pm_poweroff_wired(struct kunit *test)
 
 	/* Unbound device returns 0 without touching hardware. */
 	KUNIT_EXPECT_EQ(test, brcmf_pciedrvr_pm.poweroff(&dev), 0);
+	KUNIT_EXPECT_EQ(test, brcmf_pciedrvr_pm.restore(&dev), 0);
+	brcmf_pciedrvr.driver.coredump(&dev);
 
 	devinfo = kunit_kzalloc(test, sizeof(*devinfo), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, devinfo);
@@ -4390,8 +4442,70 @@ static void brcmf_pcie_pm_poweroff_wired(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, bus.removing);
 }
 
+struct brcmf_pcie_kunit_env {
+	struct brcmf_pciedev_info devinfo;
+	struct brcmf_pciedev pciedev;
+	struct brcmf_bus bus;
+	struct brcmf_pub drvr;
+	struct completion reset;
+};
+
+static void brcmf_pcie_kunit_reset(struct work_struct *work)
+{
+	struct brcmf_pcie_kunit_env *env =
+		container_of(work, struct brcmf_pcie_kunit_env, drvr.bus_reset);
+
+	complete(&env->reset);
+}
+
+/* A bound device whose firmware is being loaded again. */
+static struct brcmf_pcie_kunit_env *brcmf_pcie_kunit_reload(struct kunit *test)
+{
+	struct brcmf_pcie_kunit_env *env;
+
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+	init_completion(&env->reset);
+	init_waitqueue_head(&env->devinfo.setup_wait);
+	mutex_init(&env->bus.bus_reset_lock);
+	env->pciedev.bus = &env->bus;
+	env->pciedev.devinfo = &env->devinfo;
+	env->bus.bus_priv.pcie = &env->pciedev;
+	env->bus.drvr = &env->drvr;
+	env->drvr.bus_if = &env->bus;
+	INIT_WORK(&env->drvr.bus_reset, brcmf_pcie_kunit_reset);
+	brcmf_bus_setup_begin(&env->bus);
+	return env;
+}
+
+static void brcmf_pcie_setup_done_reset(struct kunit *test)
+{
+	struct brcmf_pcie_kunit_env *env = brcmf_pcie_kunit_reload(test);
+
+	/* A setup that went well resets nothing. */
+	brcmf_pcie_setup_done(&env->devinfo, &env->bus);
+	KUNIT_EXPECT_TRUE(test, env->devinfo.setup_complete);
+	KUNIT_EXPECT_EQ(test, wait_for_completion_timeout(&env->reset, HZ / 5), 0);
+
+	/* The next crash resets the chip at once. */
+	WRITE_ONCE(env->devinfo.reset_wanted, true);
+	brcmf_bus_schedule_reset(&env->bus);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&env->reset, 5 * HZ), 0);
+	flush_work(&env->drvr.bus_reset);
+
+	/* A crash during the setup is dealt with after it, not beside it. */
+	brcmf_bus_setup_begin(&env->bus);
+	brcmf_bus_schedule_reset(&env->bus);
+	KUNIT_EXPECT_EQ(test, wait_for_completion_timeout(&env->reset, HZ / 5), 0);
+	brcmf_pcie_setup_done(&env->devinfo, &env->bus);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&env->reset, 5 * HZ), 0);
+
+	brcmf_bus_cancel_reset_work(&env->bus);
+}
+
 static struct kunit_case brcmf_pcie_pm_cases[] = {
 	KUNIT_CASE(brcmf_pcie_pm_poweroff_wired),
+	KUNIT_CASE(brcmf_pcie_setup_done_reset),
 	{}
 };
 

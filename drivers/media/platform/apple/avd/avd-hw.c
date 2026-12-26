@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
-#include "linux/dev_printk.h"
+#include <kunit/static_stub.h>
+#include <linux/dev_printk.h>
 #include <linux/iopoll.h>
 
 #include "avd.h"
@@ -54,20 +55,29 @@ int avd_boot(struct avd_dev *avd)
 				readl_relaxed(avd->ctrl));
 
 	memcpy_toio(avd->code, avd->fw->data, avd->fw->size);
+	/* Order the unbarriered ITCM firmware copy before releasing CM3 reset. */
+	wmb();
 
 	writel_relaxed(AVD_MBOX_ENABLE, avd->mbox + AVD_REG_MBOX1_STATUS);
 	writel_relaxed(AVD_MBOX1_NOT_EMPTY, avd->mbox + AVD_REG_MBOX_IRQ_ENABLE);
-	writel_relaxed(AVD_RUN_CTRL_UNK_RUN, avd->mbox + AVD_REG_RUN_CTRL);
+	writel(AVD_RUN_CTRL_UNK_RUN, avd->mbox + AVD_REG_RUN_CTRL);
 
 	/* wait for cm3 to boot */
 	ret = readl_poll_timeout(avd->mbox + AVD_REG_FLAG0_SET,
 			val, val == 1, 10, 10000);
 	if (ret) {
 		dev_err(avd->dev, "cm3 did not start: flag0 %#x\n", val);
+		avd_shutdown(avd);
 		return ret;
 	}
 
 	return 0;
+}
+
+static void avd_mbox_write_irq_clr(struct avd_dev *avd)
+{
+	KUNIT_STATIC_STUB_REDIRECT(avd_mbox_write_irq_clr, avd);
+	writel(AVD_MBOX1_NOT_EMPTY, avd->mbox + AVD_REG_MBOX_IRQ_CLR);
 }
 
 /*
@@ -75,28 +85,32 @@ int avd_boot(struct avd_dev *avd)
  * previous message again, and a repeated PP DONE completes the next frame
  * before its PP has run. An interrupt can also come just before its message
  * is readable, so allow 10 us; after that treat the interrupt as spurious.
- * Always acknowledges the interrupt. Returns false when there is no message.
+ * Acknowledge NOT_EMPTY before polling MBOX1_STATUS so a token pushed after
+ * the final empty check cannot have its interrupt swallowed by a late clear.
+ * Returns false when there is no message.
  */
 bool avd_mbox_pop(struct avd_dev *avd, u32 *msg)
 {
 	u32 st;
 	int ret;
 
+	avd_mbox_write_irq_clr(avd);
 	ret = readl_poll_timeout_atomic(avd->mbox + AVD_REG_MBOX1_STATUS, st,
 					!(st & AVD_MBOX1_STATUS_EMPTY), 1, 10);
-	if (!ret)
+	if (!ret) {
 		*msg = readl(avd->mbox + AVD_REG_MBOX1_RETRIEVE);
-	writel(AVD_MBOX1_NOT_EMPTY, avd->mbox + AVD_REG_MBOX_IRQ_CLR);
-	if (ret)
-		dev_dbg_ratelimited(avd->dev, "spurious interrupt, mailbox empty\n");
-	return !ret;
+		avd_mbox_write_irq_clr(avd);
+		return true;
+	}
+	dev_dbg_ratelimited(avd->dev, "spurious interrupt, mailbox empty\n");
+	return false;
 }
 
 void avd_shutdown(struct avd_dev *avd)
 {
-	writel_relaxed(AVD_RUN_CTRL_UNK_STOP, avd->mbox + AVD_REG_RUN_CTRL);
+	writel(AVD_RUN_CTRL_UNK_STOP, avd->mbox + AVD_REG_RUN_CTRL);
 	writel_relaxed(1, avd->mbox + AVD_REG_FLAG0_CLR);
-	writel_relaxed(0, avd->mbox + AVD_REG_MBOX_IRQ_ENABLE);
+	writel(0, avd->mbox + AVD_REG_MBOX_IRQ_ENABLE);
 }
 
 #define w32(reg, val) (writel_relaxed(val, avd->ctrl + (reg)))
@@ -180,3 +194,158 @@ void avd_status(struct avd_dev *avd, u32 vp)
 #undef w32
 #undef r32
 #undef m32
+
+#if IS_REACHABLE(CONFIG_VIDEO_APPLE_AVD_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/firmware.h>
+#include <linux/platform_device.h>
+
+struct avd_hw_mbox_stub_ctx {
+	unsigned int clr_calls;
+	bool inject_on_first_clr;
+	u32 token;
+};
+
+static struct avd_hw_mbox_stub_ctx *avd_hw_stub_ctx;
+
+static void avd_hw_restore_stub_ctx(void *data)
+{
+	avd_hw_stub_ctx = NULL;
+}
+
+static void avd_hw_mbox_irq_clr_stub(struct avd_dev *avd)
+{
+	struct avd_hw_mbox_stub_ctx *ctx = avd_hw_stub_ctx;
+
+	writel(AVD_MBOX1_NOT_EMPTY, avd->mbox + AVD_REG_MBOX_IRQ_CLR);
+	if (!ctx)
+		return;
+	ctx->clr_calls++;
+	if (ctx->inject_on_first_clr && ctx->clr_calls == 1) {
+		writel(ctx->token, avd->mbox + AVD_REG_MBOX1_RETRIEVE);
+		writel(AVD_MBOX_ENABLE, avd->mbox + AVD_REG_MBOX1_STATUS);
+	}
+}
+
+static struct avd_dev *avd_hw_test_alloc_dev(struct kunit *test)
+{
+	struct avd_dev *avd;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "apple-avd-hw-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	avd->dev = dev;
+	avd->mbox = (__force void __iomem *)kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, (__force void *)avd->mbox);
+	return avd;
+}
+
+static void avd_hw_mbox_pop_race_and_empty_test(struct kunit *test)
+{
+	struct avd_dev *avd = avd_hw_test_alloc_dev(test);
+	struct avd_hw_mbox_stub_ctx ctx = {
+		.inject_on_first_clr = true,
+		.token = 0x12345678U,
+	};
+	u32 msg = 0xdeadbeefU;
+
+	avd_hw_stub_ctx = &ctx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, avd_hw_restore_stub_ctx, NULL),
+			0);
+	kunit_activate_static_stub(test, avd_mbox_write_irq_clr,
+				   avd_hw_mbox_irq_clr_stub);
+
+	/*
+	 * 1. Token arrives right at the IRQ_CLR boundary: because IRQ_CLR runs
+	 * before polling MBOX1_STATUS, the token is retrieved instead of having
+	 * its interrupt swallowed while returning false.
+	 */
+	writel(AVD_MBOX1_STATUS_EMPTY, avd->mbox + AVD_REG_MBOX1_STATUS);
+	writel(0xfeedfaceU, avd->mbox + AVD_REG_MBOX1_RETRIEVE);
+	writel(0, avd->mbox + AVD_REG_MBOX_IRQ_CLR);
+	KUNIT_EXPECT_TRUE(test, avd_mbox_pop(avd, &msg));
+	KUNIT_EXPECT_EQ(test, msg, 0x12345678U);
+	KUNIT_EXPECT_EQ(test, ctx.clr_calls, 2U);
+	KUNIT_EXPECT_EQ(test, readl(avd->mbox + AVD_REG_MBOX_IRQ_CLR),
+			(u32)AVD_MBOX1_NOT_EMPTY);
+
+	/*
+	 * 2. Truly empty mailbox: IRQ_CLR runs exactly once before the poll
+	 * timeout, and RETRIEVE is never read.
+	 */
+	memset(&ctx, 0, sizeof(ctx));
+	msg = 0xdeadbeefU;
+	writel(AVD_MBOX1_STATUS_EMPTY, avd->mbox + AVD_REG_MBOX1_STATUS);
+	writel(0xfeedfaceU, avd->mbox + AVD_REG_MBOX1_RETRIEVE);
+	writel(0, avd->mbox + AVD_REG_MBOX_IRQ_CLR);
+	KUNIT_EXPECT_FALSE(test, avd_mbox_pop(avd, &msg));
+	KUNIT_EXPECT_EQ(test, msg, 0xdeadbeefU);
+	KUNIT_EXPECT_EQ(test, ctx.clr_calls, 1U);
+	KUNIT_EXPECT_EQ(test, readl(avd->mbox + AVD_REG_MBOX_IRQ_CLR),
+			(u32)AVD_MBOX1_NOT_EMPTY);
+}
+
+static void avd_hw_boot_timeout_shutdown_test(struct kunit *test)
+{
+	static const struct avd_variant variant = {
+		.revision = 3,
+	};
+	static const u8 image[16] = {
+		0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+		0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+	};
+	struct firmware fw = {
+		.data = image,
+		.size = sizeof(image),
+	};
+	struct resource res = {
+		.name = "code",
+		.flags = IORESOURCE_MEM,
+		.start = 0,
+		.end = 0xff,
+	};
+	struct platform_device *pdev;
+	struct avd_dev *avd = avd_hw_test_alloc_dev(test);
+	u8 observed[sizeof(image)];
+
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	pdev->resource = &res;
+	pdev->num_resources = 1;
+
+	avd->pdev = pdev;
+	avd->variant = &variant;
+	avd->fw = &fw;
+	avd->code = (__force void __iomem *)kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, (__force void *)avd->code);
+
+	/* FLAG0 never raises -> avd_boot() times out and stops CM3 via avd_shutdown(). */
+	writel(0, avd->mbox + AVD_REG_FLAG0_SET);
+	writel(0, avd->mbox + AVD_REG_FLAG0_CLR);
+	KUNIT_EXPECT_EQ(test, avd_boot(avd), -ETIMEDOUT);
+
+	memcpy_fromio(observed, avd->code, sizeof(observed));
+	KUNIT_EXPECT_MEMEQ(test, observed, image, sizeof(image));
+	KUNIT_EXPECT_EQ(test, readl(avd->mbox + AVD_REG_RUN_CTRL),
+			(u32)(AVD_RUN_CTRL_UNK_STOP));
+	KUNIT_EXPECT_EQ(test, readl(avd->mbox + AVD_REG_FLAG0_CLR), 1U);
+	KUNIT_EXPECT_EQ(test, readl(avd->mbox + AVD_REG_MBOX_IRQ_ENABLE), 0U);
+}
+
+static struct kunit_case apple_avd_hw_test_cases[] = {
+	KUNIT_CASE(avd_hw_mbox_pop_race_and_empty_test),
+	KUNIT_CASE(avd_hw_boot_timeout_shutdown_test),
+	{}
+};
+
+static struct kunit_suite apple_avd_hw_test_suite = {
+	.name = "apple-avd-hw",
+	.test_cases = apple_avd_hw_test_cases,
+};
+
+kunit_test_suite(apple_avd_hw_test_suite);
+#endif

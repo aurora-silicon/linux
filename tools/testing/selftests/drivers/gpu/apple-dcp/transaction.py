@@ -95,6 +95,9 @@ def controls(ROOT):
     static struct mux_control *tunnel_source_reset_mux;
     static int dcp_dpxbar_tunnel_select_source(struct mux_control *m,int s) { if (s == -1) { tunnel_source_resets++; tunnel_source_reset_mux = m; } return 0; }
     static int __attribute__((unused)) apple_atc_dp_tunnel_rate(void *p,unsigned n,unsigned rate) { (void)p;(void)n;(void)rate;return 0; }
+    struct apple_atc_dp_ops { int (*tunnel_rate)(void *p,unsigned n,unsigned rate); };
+    static const struct apple_atc_dp_ops * __attribute__((unused)) apple_atc_dp_get_ops(void) { static const struct apple_atc_dp_ops ops={ .tunnel_rate=apple_atc_dp_tunnel_rate };return &ops; }
+    static void __attribute__((unused)) apple_atc_dp_put_ops(void) { }
     static int xbar_error __attribute__((unused)),xbar_calls;
 static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar_calls++;return xbar_error; }
     static int mux_control_select(struct mux_control *m,unsigned n) { (void)m;(void)n;return 0; }
@@ -887,7 +890,7 @@ static int connect_error,irq_error,register_error,node_puts,mux_get_error,role_g
 #define EPROBE_DEFER 517
 /* Real OF/profile combinations are covered by j613-mux-order-tests.py. */
 static bool gate_pending;
-static bool cd321x_display_gate_pending(struct tps6598x *tps) { return gate_pending; }
+static bool tipd_apple_display_gate_pending(struct tps6598x *tps) { return gate_pending; }
 static void *devm_gpiod_get_optional(void *d,const char *s,int v) { (void)d;(void)s;(void)v;return NULL; }
 static void msleep(unsigned ms) { (void)ms; }
 static bool device_is_compatible(void *d,const char *s) { (void)d;(void)s;return false; }
@@ -910,18 +913,17 @@ static unsigned msecs_to_jiffies(unsigned ms) { return ms; }
 static void queue_delayed_work(int wq,int *work,unsigned delay) { (void)wq;(void)work;(void)delay; }
 static bool device_property_read_bool(void *d,const char *p) { (void)d;(void)p;return false; }
 static void tipd_debugfs_register(struct tps6598x *t) { (void)t; }
-static void tipd_port_list_add(struct tps6598x *t) { (void)t; }
-static void cd321x_replug_kept_attach(struct tps6598x *t) { (void)t; }
+static void tipd_apple_port_add(struct tps6598x *t) { (void)t; }
 static int register_port(struct tps6598x *t,struct fwnode_handle *f) { (void)t;(void)f;return register_error; }
 static bool read_data_status(struct tps6598x *t) { (void)t;return true; }
 static int connect(struct tps6598x *t,u32 status) { (void)t;(void)status;return connect_error; }
-static int cd321x_reset_inherited_connection(struct tps6598x *t,u32 *s) { (void)t;(void)s;return 0; }
+static int tipd_apple_reset_inherited_connection(struct tps6598x *t,u32 *s) { (void)t;(void)s;return 0; }
 /* J714s only: this fixture's controller never keeps its boot power state. */
-static bool __attribute__((unused)) tipd_boot_power_kept(struct tps6598x *t) { (void)t;return false; }
-static int __attribute__((unused)) tipd_boot_power_on(struct tps6598x *t,u32 *s) { (void)t;(void)s;return 0; }
+static bool __attribute__((unused)) tipd_apple_boot_power_kept(struct tps6598x *t) { (void)t;return false; }
+static int __attribute__((unused)) tipd_apple_boot_power_on(struct tps6598x *t,u32 *s) { (void)t;(void)s;return 0; }
 """
     helpers += '\n#define of_machine_is_compatible(name) (!strcmp((name), \"apple,t8140\"))\n#define BIT_ULL(n) (1ULL << (n))\n#define SN201202X_INT_DP_SID_UPDATE BIT_ULL(37)\n'
-    helpers += block(core, 'static bool cd321x_uses_dp_sid(') + '\n' + block(core, 'static u64 cd321x_irq_mask(') + '\n'
+    helpers += block(core, 'static bool cd321x_uses_dp_sid(') + '\n' + block(core, 'u64 tipd_apple_irq_mask(') + '\n'
     helpers += ''.join(line + '\n' for line in core.splitlines() if line.startswith('#define TIPD_PROBE_READ_'))
     helpers += block(core, 'static int tipd_read_plug_state(') + '\n'
     helpers += 'struct usb_role_switch;\n' + block(core, 'static int tipd_suppliers_ready(') + '\n'
@@ -1058,7 +1060,7 @@ struct typec_displayport_data { u32 status, conf; };
 struct tps6598x { const char *dev; };
 struct cd321x {
  struct tps6598x tps; bool display_route_active, state_valid;
- struct typec_mux_state state; void *port_altmode_dp; u32 dp_status, dp_conf; void *mux;
+ struct typec_mux_state state; void *port_altmode_dp; u32 dp_status, dp_conf; void *mux, *tbt_switch;
 };
 #define device_is_compatible(dev, name) (!strcmp((dev), (name)))
 #define device_property_read_bool(dev, name) ((void)(dev), (void)(name), false)

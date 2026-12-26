@@ -34,6 +34,11 @@
 #define DIE_HI(hi)		((hi) + 0x40 * DIE_NO)
 #define DIE_ATC1_LABEL(suffix)	__stringify(__concat(DIE_ATC1, suffix))
 
+/* Die 0's bus. A board whose tree names it differently defines this first. */
+#ifndef T6050_DIE0_BUS
+#define T6050_DIE0_BUS		soc@200000000
+#endif
+
 /*
  * CPU nodes. Die d, cluster c, core n has MPIDR Aff2 4 for the two M-tier
  * (apple,sawtooth) clusters and 1 for the P-tier (apple,everest) cluster,
@@ -72,8 +77,9 @@
  * /cpus/cpuN l2-cache-size is 8 MiB on those cores in the J714c/s, J716c/s, J775c/d and J873s
  * ADTs, and macOS reports hw.perflevelN.cpusperl2 = 6. A P-tier (apple,everest) core has one
  * more level: CLIDR_EL1 reports three cache levels there and two on an M-tier core. Each P core
- * has a private unified L2 (its size is not established) in front of a 16 MiB unified L3 shared
- * by the cluster, which is the cluster cache the ADT lists as the P cores' l2-cache-size. On
+ * has a private unified 1 MiB L2 in front of a 16 MiB unified L3 shared by the cluster, which
+ * is the cluster cache the ADT lists as the P cores' l2-cache-size. On J714c, a dependent load
+ * on a P core takes 2.6 ns up to a working set of 1024 KiB and 7.0 ns from 1152 KiB on. On
  * J775c, a dependent-load sweep on one P core is not slowed by a second P core of the same
  * cluster running the same sweep up to 512 KiB (private), but is from 8 MiB on (shared, half
  * of 16 MiB); a core of an M-tier cluster slows neither. Describing all three levels matches the
@@ -98,6 +104,7 @@
 		compatible = "cache";	\
 		cache-level = <2>;	\
 		cache-unified;		\
+		cache-size = <0x100000>; \
 		next-level-cache = <&l3>; \
 	}
 #define T6050_P_L3(label, name)	\
@@ -132,219 +139,11 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 	};
+};
 
-	/*
-	 * CPU OPPs, from the ADT: /arm-io/pmgr acc-clusters maps clusters 0, 1 and 2 of each die to
-	 * voltage-states 22, 23 and 5, and their -sram tables give the frequencies (kHz). 22 and 23
-	 * list the same frequencies, so the two M clusters share one table. Levels are DVFS command
-	 * states: state 1 is 300 MHz and state k the table's (k-1)-th entry from state 2, as on T8142
-	 * (measured on J775D: every state's clock from a dependent-add chain). iBoot leaves M cluster
-	 * 0 of each die in state 6 (2652 MHz), the other clusters in state 2.
-	 *
-	 * The clusters' controllers (t6050-dieX.dtsi) assert apple,firmware-managed-thermal, which the
-	 * T6050 profile requires: the firmware keeps the voltage and PLL control. It does not lower a
-	 * cluster's requested state on its own: on J714s, under a sustained all-core load, the PMP's
-	 * fast-die effort reaches its maximum while the clusters stay at their top state (also seen
-	 * on K116s), so each cluster gets apple,fast-die-effort (t6050-peripherals.dtsi), which
-	 * applies on every board that runs the PMP.
-	 */
-	mcluster_opp: opp-table-mcluster {
-		compatible = "operating-points-v2";
-		opp-shared;
+#include "t6050-cpu-opp.dtsi"
 
-		opp01 {
-			opp-hz = /bits/ 64 <300000000>;
-			opp-level = <1>;
-			clock-latency-ns = <120000>;
-		};
-		opp02 {
-			opp-hz = /bits/ 64 <1344000000>;
-			opp-level = <2>;
-			clock-latency-ns = <120000>;
-		};
-		opp03 {
-			opp-hz = /bits/ 64 <1644000000>;
-			opp-level = <3>;
-			clock-latency-ns = <120000>;
-		};
-		opp04 {
-			opp-hz = /bits/ 64 <1992000000>;
-			opp-level = <4>;
-			clock-latency-ns = <120000>;
-		};
-		opp05 {
-			opp-hz = /bits/ 64 <2304000000>;
-			opp-level = <5>;
-			clock-latency-ns = <120000>;
-		};
-		opp06 {
-			opp-hz = /bits/ 64 <2652000000>;
-			opp-level = <6>;
-			clock-latency-ns = <120000>;
-		};
-		opp07 {
-			opp-hz = /bits/ 64 <2964000000>;
-			opp-level = <7>;
-			clock-latency-ns = <120000>;
-		};
-		opp08 {
-			opp-hz = /bits/ 64 <3240000000>;
-			opp-level = <8>;
-			clock-latency-ns = <120000>;
-		};
-		opp09 {
-			opp-hz = /bits/ 64 <3504000000>;
-			opp-level = <9>;
-			clock-latency-ns = <120000>;
-		};
-		opp10 {
-			opp-hz = /bits/ 64 <3696000000>;
-			opp-level = <10>;
-			clock-latency-ns = <120000>;
-		};
-		opp11 {
-			opp-hz = /bits/ 64 <3876000000>;
-			opp-level = <11>;
-			clock-latency-ns = <120000>;
-		};
-		opp12 {
-			opp-hz = /bits/ 64 <4044000000>;
-			opp-level = <12>;
-			clock-latency-ns = <120000>;
-		};
-		opp13 {
-			opp-hz = /bits/ 64 <4176000000>;
-			opp-level = <13>;
-			clock-latency-ns = <120000>;
-		};
-		opp14 {
-			opp-hz = /bits/ 64 <4284000000>;
-			opp-level = <14>;
-			clock-latency-ns = <120000>;
-		};
-		opp15 {
-			opp-hz = /bits/ 64 <4308000000>;
-			opp-level = <15>;
-			clock-latency-ns = <120000>;
-		};
-		opp16 {
-			opp-hz = /bits/ 64 <4380000000>;
-			opp-level = <16>;
-			clock-latency-ns = <120000>;
-		};
-	};
-
-	pcluster_opp: opp-table-pcluster {
-		compatible = "operating-points-v2";
-		opp-shared;
-
-		opp01 {
-			opp-hz = /bits/ 64 <300000000>;
-			opp-level = <1>;
-			clock-latency-ns = <120000>;
-		};
-		opp02 {
-			opp-hz = /bits/ 64 <1308000000>;
-			opp-level = <2>;
-			clock-latency-ns = <120000>;
-		};
-		opp03 {
-			opp-hz = /bits/ 64 <1620000000>;
-			opp-level = <3>;
-			clock-latency-ns = <120000>;
-		};
-		opp04 {
-			opp-hz = /bits/ 64 <1980000000>;
-			opp-level = <4>;
-			clock-latency-ns = <120000>;
-		};
-		opp05 {
-			opp-hz = /bits/ 64 <2292000000>;
-			opp-level = <5>;
-			clock-latency-ns = <120000>;
-		};
-		opp06 {
-			opp-hz = /bits/ 64 <2580000000>;
-			opp-level = <6>;
-			clock-latency-ns = <120000>;
-		};
-		opp07 {
-			opp-hz = /bits/ 64 <2880000000>;
-			opp-level = <7>;
-			clock-latency-ns = <120000>;
-		};
-		opp08 {
-			opp-hz = /bits/ 64 <3180000000>;
-			opp-level = <8>;
-			clock-latency-ns = <120000>;
-		};
-		opp09 {
-			opp-hz = /bits/ 64 <3432000000>;
-			opp-level = <9>;
-			clock-latency-ns = <120000>;
-		};
-		opp10 {
-			opp-hz = /bits/ 64 <3648000000>;
-			opp-level = <10>;
-			clock-latency-ns = <120000>;
-		};
-		opp11 {
-			opp-hz = /bits/ 64 <3828000000>;
-			opp-level = <11>;
-			clock-latency-ns = <120000>;
-		};
-		opp12 {
-			opp-hz = /bits/ 64 <3984000000>;
-			opp-level = <12>;
-			clock-latency-ns = <120000>;
-		};
-		opp13 {
-			opp-hz = /bits/ 64 <4104000000>;
-			opp-level = <13>;
-			clock-latency-ns = <120000>;
-		};
-		t6050_p_opp_4188: opp14 {
-			opp-hz = /bits/ 64 <4188000000>;
-			opp-level = <14>;
-			clock-latency-ns = <120000>;
-		};
-		opp15 {
-			opp-hz = /bits/ 64 <4236000000>;
-			opp-level = <15>;
-			clock-latency-ns = <120000>;
-		};
-		opp16 {
-			opp-hz = /bits/ 64 <4284000000>;
-			opp-level = <16>;
-			clock-latency-ns = <120000>;
-		};
-		opp17 {
-			opp-hz = /bits/ 64 <4308000000>;
-			opp-level = <17>;
-			clock-latency-ns = <120000>;
-		};
-		opp18 {
-			opp-hz = /bits/ 64 <4332000000>;
-			opp-level = <18>;
-			clock-latency-ns = <120000>;
-		};
-		opp19 {
-			opp-hz = /bits/ 64 <4428000000>;
-			opp-level = <19>;
-			clock-latency-ns = <120000>;
-		};
-		opp20 {
-			opp-hz = /bits/ 64 <4512000000>;
-			opp-level = <20>;
-			clock-latency-ns = <120000>;
-		};
-		opp21 {
-			opp-hz = /bits/ 64 <4608000000>;
-			opp-level = <21>;
-			clock-latency-ns = <120000>;
-		};
-	};
-
+/ {
 	/* The 24 MHz reference clock of the watchdog */
 	clkref: clock-ref {
 		compatible = "fixed-clock";
@@ -379,7 +178,7 @@
 	};
 
 	/* Die 0 MMIO */
-	die0: soc@200000000 {
+	die0: T6050_DIE0_BUS {
 		compatible = "simple-bus";
 		#address-cells = <2>;
 		#size-cells = <2>;

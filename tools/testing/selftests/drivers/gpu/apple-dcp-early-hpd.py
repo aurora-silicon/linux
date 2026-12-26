@@ -75,7 +75,7 @@ int main(void)
 }
 '''
 # Check real call ordering/error unwind and adopted fixed-HDMI HPD ownership in the caller.
-start = source.index('static int dcp_dptx_connect_raw(')
+start = source.index('\nint dcp_dptx_connect_raw(')
 caller = source[start:source.index('\n}\n', start)]
 request = caller.index('dptxport_request_display(')
 hpd = caller.index('dcp_assert_hpd_before_link_wait(')

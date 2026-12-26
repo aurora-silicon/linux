@@ -33,6 +33,7 @@
 #include <linux/bitfield.h>
 
 #include <linux/usb/ch9.h>
+#include <linux/usb/dwc3-pipe.h>
 #include <linux/usb/gadget.h>
 #include <linux/usb/of.h>
 #include <linux/usb/otg.h>
@@ -135,6 +136,36 @@ void dwc3_enable_susphy(struct dwc3 *dwc, bool enable)
 	}
 }
 EXPORT_SYMBOL_GPL(dwc3_enable_susphy);
+
+/**
+ * dwc3_reset_usb3_pipe - reset the PIPE side of a running controller
+ * @dev: the controller's device, bound to a driver whose data is its struct
+ *	 dwc3, powered and with its device lock held
+ *
+ * For a PHY driver that has put another PHY behind the PIPE while the
+ * controller runs. The core does not pick up the new PHY by itself: it needs
+ * the PIPE reset that its own initialisation gives the PHY it starts with.
+ * Nothing may be connected to the SuperSpeed ports. USB2 is not affected.
+ */
+void dwc3_reset_usb3_pipe(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	u32 reg;
+	int i;
+
+	device_lock_assert(dev);
+
+	for (i = 0; i < dwc->num_usb3_ports; i++) {
+		reg = dwc3_readl(dwc, DWC3_GUSB3PIPECTL(i));
+		dwc3_writel(dwc, DWC3_GUSB3PIPECTL(i), reg | DWC3_GUSB3PIPECTL_PHYSOFTRST);
+	}
+	usleep_range(1000, 1500);
+	for (i = 0; i < dwc->num_usb3_ports; i++) {
+		reg = dwc3_readl(dwc, DWC3_GUSB3PIPECTL(i));
+		dwc3_writel(dwc, DWC3_GUSB3PIPECTL(i), reg & ~DWC3_GUSB3PIPECTL_PHYSOFTRST);
+	}
+}
+EXPORT_SYMBOL_GPL(dwc3_reset_usb3_pipe);
 
 void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode, bool ignore_susphy)
 {
@@ -490,7 +521,7 @@ static struct dwc3_event_buffer *dwc3_alloc_one_event_buffer(struct dwc3 *dwc,
 {
 	struct dwc3_event_buffer	*evt;
 
-	evt = devm_kzalloc(dwc->dev, sizeof(*evt), GFP_KERNEL);
+	evt = devm_kzalloc_obj(dwc->dev, *evt);
 	if (!evt)
 		return ERR_PTR(-ENOMEM);
 
@@ -1148,7 +1179,7 @@ static void dwc3_set_incr_burst_type(struct dwc3 *dwc)
 	if (ntype <= 0)
 		return;
 
-	vals = kcalloc(ntype, sizeof(u32), GFP_KERNEL);
+	vals = kzalloc_objs(u32, ntype);
 	if (!vals)
 		return;
 
@@ -1215,10 +1246,15 @@ static void dwc3_set_incr_burst_type(struct dwc3 *dwc)
 
 static void dwc3_set_power_down_clk_scale(struct dwc3 *dwc)
 {
+	unsigned long rate;
 	u32 scale;
 	u32 reg;
 
-	if (!dwc->susp_clk)
+	if (dwc->susp_clk)
+		rate = clk_get_rate(dwc->susp_clk);
+	else if (dwc->susp_clk_rate)
+		rate = dwc->susp_clk_rate;
+	else
 		return;
 
 	/*
@@ -1234,7 +1270,7 @@ static void dwc3_set_power_down_clk_scale(struct dwc3 *dwc)
 	 * clk_get_rate() or if the default is questionably high
 	 * (3x or more) to be within the requirement.
 	 */
-	scale = DIV_ROUND_UP(clk_get_rate(dwc->susp_clk), 16000);
+	scale = DIV_ROUND_UP(rate, 16000);
 	reg = dwc3_readl(dwc, DWC3_GCTL);
 	if ((reg & DWC3_GCTL_PWRDNSCALE_MASK) < DWC3_GCTL_PWRDNSCALE(scale) ||
 	    (reg & DWC3_GCTL_PWRDNSCALE_MASK) > DWC3_GCTL_PWRDNSCALE(scale*3)) {
@@ -1704,6 +1740,11 @@ static void dwc3_get_software_properties(struct dwc3 *dwc,
 
 	if (properties->xhci_run_in_s2idle)
 		dwc->xhci_run_in_s2idle = true;
+
+	if (properties->usb3_hub_no_u1)
+		dwc->usb3_hub_no_u1 = true;
+
+	dwc->susp_clk_rate = properties->susp_clk_rate;
 
 	dwc->gsbuscfg0_reqinfo = DWC3_GSBUSCFG0_REQINFO_UNSPECIFIED;
 
@@ -2434,6 +2475,7 @@ int dwc3_core_probe(const struct dwc3_probe_data *data)
 	}
 
 	mutex_init(&dwc->mutex);
+	mutex_init(&dwc->connect_mutex);
 
 	pm_runtime_get_noresume(dev);
 	pm_runtime_set_active(dev);
@@ -2525,7 +2567,7 @@ static int dwc3_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
-	dwc = devm_kzalloc(&pdev->dev, sizeof(*dwc), GFP_KERNEL);
+	dwc = devm_kzalloc_obj(&pdev->dev, *dwc);
 	if (!dwc)
 		return -ENOMEM;
 

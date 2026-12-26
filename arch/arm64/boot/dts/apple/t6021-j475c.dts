@@ -11,6 +11,7 @@
 
 #include "t6021.dtsi"
 #include "t602x-j474-j475.dtsi"
+#include "mac-studio-sd.dtsi"
 
 / {
 	compatible = "apple,j475c", "apple,t6021", "apple,arm-platform";
@@ -70,7 +71,6 @@
 / {
 	aliases {
 		dcpext0 = &dcpext0;
-		/delete-property/ dcp;
 	};
 };
 

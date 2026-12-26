@@ -175,14 +175,14 @@ def disconnect(root):
 
     def function(file, name):
         s = (r / file).read_text()
-        m = re.search(r'^[\w* \t]+\b' + name + r'\([^;{}]*\)\s*\{', s, re.M)
+        m = re.search(r'^(?:VISIBLE_IF_KUNIT )?([\w* \t]+\b' + name + r'\([^;{}]*\)\s*\{)', s, re.M)
         assert m, name
         pos = m.end()
         depth = 1
         while depth:
             depth += (s[pos] == '{') - (s[pos] == '}')
             pos += 1
-        return s[m.start():pos]
+        return s[m.start(1):pos]
 
     pm = tipd_pm_header(r)
     core = 'drivers/usb/typec/tipd/core.c'
@@ -197,9 +197,13 @@ def disconnect(root):
     # Whether a partner identity has been received, when the update checks that
     late = [n for n in ('cd321x_identity_known',)
             if re.search(r'^static \w+ ' + n + r'\(', (r / core).read_text(), re.M)]
+    # USB role selection from the debounced data_status snapshot, when factored out
+    usb_role = [n for n in ('cd321x_usb_role',)
+                if re.search(r'^(?:static|VISIBLE_IF_KUNIT) [\w ]+\b' + n + r'\(',
+                             (r / core).read_text(), re.M)]
     # The DPTX withdrawal of an external stop, separate so that KUnit can stub it
     withdraw = [n for n in ('dcp_external_withdraw_dptx_locked',)
-                if re.search(r'^static \w+ ' + n + r'\(', (r / dcp).read_text(), re.M)]
+                if re.search(r'^(?:static|VISIBLE_IF_KUNIT) \w+ ' + n + r'\(', (r / dcp).read_text(), re.M)]
     # The DisplayPort hotplug decisions live in cd321x-dp.h when present.
     dp_header = r / 'drivers/usb/typec/tipd/cd321x-dp.h'
     dp = ''
@@ -242,6 +246,7 @@ def disconnect(root):
         *((core, n) for n in ('cd321x_uses_dp_sid', 'cd321x_dp_hpd',
                               'cd321x_dp_sid_replay', 'cd321x_dp_release_first')),
         *((core, n) for n in late),
+        *((core, n) for n in usb_role),
         (core, 'cd321x_update_work')))
     prefix = r'''
 #include <assert.h>
@@ -317,6 +322,7 @@ struct apple_dcp {
  bool external_cable, typec_cable_connected, typec_crtc_off, pipe_enabled_h17p;
  int typec_iomfb_hpd_ready;
  bool external_physically_absent, external_prepared, placeholder_retried;
+ unsigned char missing_edid_retries;
  int typec_reconnect_tries;
  bool external_hotplug_pending, external_hotplug_connected, quiescing;
  u64 external_generation, external_rx_generation, external_crtc_generation;
@@ -396,7 +402,7 @@ struct tps6598x { void *partner, *dev, *port, *psy; int lock; u32 data_status; e
  void *partner_altmode_dp; bool no_hpd_synthesis; };
 struct cd321x { struct tps6598x tps; struct cd321x_status update_status;
  struct cd321x_pm_state pm; struct delayed_work update_work, resume_work;
- struct typec_mux_state state; bool state_valid, display_route_active, cur_partner_is_pd;
+ struct typec_mux_state state; bool state_valid, safe_due, display_route_active, cur_partner_is_pd;
  /* A wake's first port state, applied without the debounce until a retry clears it */
  bool sleep_plug, wake_apply;
  bool dp_irq_hpd, dp_sink_reported,dp_sid_valid;
@@ -462,7 +468,7 @@ static void __attribute__((unused)) typec_unregister_altmode(void *a)
 #define typec_set_orientation(...) ((void)0)
 #define typec_set_data_role(...) ((void)0)
 #define power_supply_changed(...) ((void)0)
-/* J714s only (tipd_boot_power_on()): this fixture's machine never keeps the boot power state. */
+/* J714s only (tipd_apple_boot_power_on()): this fixture's machine never keeps the boot power state. */
 static void __attribute__((unused)) tipd_boot_host_started(struct tps6598x *t, enum usb_role r)
 { (void)t; (void)r; }
 static void __attribute__((unused)) tipd_boot_order_done(struct tps6598x *t) { (void)t; }
@@ -781,7 +787,7 @@ def bounce(root):
     """
     unit = disconnect(root)
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
-    m = re.search(r'^static int dcp_dptx_connect_raw\(', dcp, re.M)
+    m = re.search(r'^(?:static )?int dcp_dptx_connect_raw\(', dcp, re.M)
     assert m, 'dcp_dptx_connect_raw'
     raw = block(dcp, m.start())
     # Compact DPTX is the desktop 26.x wire; this scenario's endpoint is not.
@@ -797,7 +803,7 @@ def bounce(root):
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
          ' bool external, external_link_ready, crashed, rtkit_adopted, clamshell;\n'
-         ' bool ext_idle_paused, ext272;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
+         ' bool ext_idle_paused, ext272, dptx_tunnel;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
          ' bool hdmi_hpd;')
@@ -812,6 +818,7 @@ def bounce(root):
     swap('static int dptxport_set_hpd(void *p, bool on)\n{ (void)p; assert(!on); return hpd_error; }',
          '/* The route powers a desktop 26.x PHY at connect: nothing to do for this scenario. */\n'
          'static int __attribute__((unused)) dcp_typec_phy_on(struct apple_dcp *d) { (void)d; return 0; }\n'
+         'static void __attribute__((unused)) dcp_boot_scanout_clear_unplugged(struct apple_dcp *d) { (void)d; }\n'
          'static bool fw_hpd, fw_display, link_trains;\n'
          'static int hpd_drops, connects, release_error_once, assert_error;\n'
          '/* A request that times out may still be carried out; a refused one is not. */\n'
@@ -831,8 +838,14 @@ typedef uint8_t u8;
 #define DRM_MODE_CONNECTOR_DisplayPort 10
 #define DCP_FIRMWARE_H17P 17
 #define DCP_FIRMWARE_V_13_5 2
+#define DCP_FIRMWARE_V_27_0 9
 #define DPTX_CONNECT_TIMEOUT 2000
 #define DPTX_TUNNEL_CONNECT_TIMEOUT 8000
+#define DPTX_ALTMODE_CONNECT_TIMEOUT 8000
+/* These connects run outside the reconnect work. */
+static void *current_work(void) { return NULL; }
+/* An H17P link has no session. */
+static bool dcp_typec_sessionless(struct apple_dcp *d) { (void)d; return true; }
 static void mutex_lock(int *m) { (void)m; }
 static void mutex_unlock(int *m) { (void)m; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { (void)d; return false; }
@@ -1332,14 +1345,14 @@ def converter(root):
     release = apple_function(root, 'dcp_typec_route_deactivate')
     back = 'dcp->connector_type = dcp->fixed_connector_type;'
     assert back in release and idle in release[release.index(back):], 'dcp_typec_route_deactivate'
-    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.inc'
+    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.c'
     sleep = v27.read_text() if v27.exists() else ''
     replug_call = 'dcp_v27_hdmi_replug(dcp, '
     if replug_call in sleep:
         replug = block(sleep, 'static void dcp_v27_ext_replug(')
         assert replug_call in replug and idle in replug[replug.index(replug_call):], \
             'dcp_v27_ext_replug'
-    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.inc'
+    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.c'
     native = ext272.read_text() if ext272.exists() else ''
     reinit_call = 'dcp_fabric_hdmi_reinit(dcp, '
     if reinit_call in native:
@@ -1384,13 +1397,14 @@ struct apple_dcp {
  void *dev;
  struct gpio *dp2hdmi_pwren, *hdmi_hpd;
  int hdmi_hpd_irq, fw_compat, hdmi_converter_lock;
- bool external_native, rtkit_adopted, typec, hdmi_converter_on;
+ bool external_native, t6041_ext_idle, rtkit_adopted, typec, hdmi_converter_on;
  struct delayed_work hdmi_converter_off_wq;
  void *active_typec_route;
  struct { bool connected; } dptxport[1];
 };
 static struct workqueue_struct *system_freezable_wq;
-static int dcp_typec_fabric_lock, disconnects, disconnect_error;
+static int dcp_typec_fabric_lock, disconnects, disconnect_error, ext_idle_kicks;
+static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; ext_idle_kicks++; }
 /* The PMP request: withdrawn while no display is there (dcp_pmp_work()). */
 static int pmp_asserted, pmp_error, pmp_asserts, pmp_idles;
 static void (*during_release)(void);
@@ -1427,7 +1441,7 @@ static void init(int fw, bool adopted)
  pwren = (struct gpio){ .level = 1 }; hpd = (struct gpio){ 0 };
  dcp = (struct apple_dcp){ .dp2hdmi_pwren = &pwren, .hdmi_hpd = &hpd, .hdmi_hpd_irq = 42,
                            .fw_compat = fw, .rtkit_adopted = adopted, .hdmi_converter_on = true };
- disconnects = disconnect_error = 0;
+ disconnects = disconnect_error = ext_idle_kicks = 0;
  pmp_asserted = pmp_error = pmp_asserts = pmp_idles = 0;
  during_release = NULL;
 }
@@ -1512,15 +1526,23 @@ int main(void)
  /* A session a boot stage handed over on 13.5: managed as any 13.5. */
  init(DCP_FIRMWARE_V_13_5, true);
  dcp_fabric_hdmi_converter_idle(&dcp); run_off();
- assert(pwren.level == 0);
- /* On firmware 27 its connect raises AP HPD before a link wait it needs: powered as before. */
- init(DCP_FIRMWARE_V_27_0, true); kept();
- /* Nor is an adopted session on any firmware other than 13.5. */
+ assert(pwren.level == 0 && ext_idle_kicks == 1);
+ /* Firmware 27: managed whether adopted or booted unplugged, and kicks ext-idle. */
+ init(DCP_FIRMWARE_V_27_0, true);
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on && ext_idle_kicks == 1);
+ hpd.level = 1;
+ assert(dcp_fabric_hdmi_converter_wake(&dcp) && pwren.level == 1);
+ init(DCP_FIRMWARE_V_27_0, false);
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on && ext_idle_kicks == 1);
+ /* Opt-in T6041 ext-idle owns the rail itself. */
+ init(DCP_FIRMWARE_V_27_0, false); dcp.t6041_ext_idle = true; kept();
+ /* Nor is an adopted session on firmware 12.3. */
  init(DCP_FIRMWARE_V_12_3, true); kept();
  puts("case adopted complete");
 
  /* Firmware whose cold connect would time out: powered as before. */
- init(DCP_FIRMWARE_V_27_0, false); kept();
  init(DCP_FIRMWARE_V_12_3, false); kept();
  puts("case cold-connect-unhandled complete");
 
@@ -1576,10 +1598,10 @@ def dropped(root):
     """
     unit = disconnect(root)
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
-    extra = block(dcp, dcp.index('static int dcp_external_start_locked('))
+    extra = block(dcp, 'static int dcp_external_start_locked(')
     # Without a retry of its own, a deferred stop of a CRTC that is off waits.
     retry = 'static void dcp_external_stop_retry('
-    extra += '\n' + (block(dcp, dcp.index(retry)) if retry in dcp else
+    extra += '\n' + (block(dcp, retry) if retry[len('static '):] in dcp else
                       retry + 'struct work_struct *work) { (void)work; }')
 
     def swap(old, new):
@@ -1761,8 +1783,7 @@ def teardown(root):
 
     files = {n: (root / f).read_text() for n, f in {
         'atc': 'drivers/phy/apple/atc.c',
-        'dp': 'drivers/phy/apple/atc-j700-dp.h',
-        'tunnel': 'drivers/phy/apple/atc-tunnel.h',
+        'dp': 'drivers/phy/apple/atc-t8140-dp.c',
         'phy': 'drivers/phy/phy-core.c',
         'core': 'drivers/usb/dwc3/core.c',
         'apple': 'drivers/usb/dwc3/dwc3-apple.c',
@@ -1775,7 +1796,7 @@ def teardown(root):
         normalized = n == 'atc' and name == 'atcphy_mux_set' and 'static int atcphy_mux_set_locked(' in s
         if normalized:
             return atc_mux_without_pm(s)
-        m = re.search(r'^(?:static [^\n]*\b|(?:int|void) )' + name + r'\([^;{}]*\)\s*\{', s, re.M)
+        m = re.search(r'^(?:static [^\n]*\b|(?:int|void) |const struct \w+ \*)' + name + r'\([^;{}]*\)\s*\{', s, re.M)
         assert m, (n, name)
         result = block(s, m.start())
         if n == 'atc' and name == 'atcphy_usb3_set_mode':
@@ -1838,7 +1859,7 @@ def teardown(root):
     context = (fn('atc', 'core_read32') + '\n' + fn('atc', 'atcphy_get_mode_config') + '\n' + fn('atc', 'j700_field_update') + '\n' + files['dp'][files['dp'].index('/* Masks are the union'):files['dp'].index('/* Retry only the idle operations')])
     functions = atc_cio_helpers(files['atc']) + atc_cfg_helpers(files['atc']) + '\n\n'.join(fn(n, name) for n, group in names.items() for name in group)
     definitions = []
-    lines = iter((files['atc'] + '\n' + files['tunnel']).splitlines())
+    lines = iter(files['atc'].splitlines())
     for line in lines:
         if not line.startswith('#define '):
             continue
@@ -1943,7 +1964,7 @@ struct apple_dcp_hw_data {
     int iomfb_method_profile,firmware_compat,v27_variant;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
-    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,surface_element_geometry;
+    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,linear_scanout_only,single_full_frame,surface_element_geometry;
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;
@@ -2069,20 +2090,9 @@ typedef uint32_t __le32;
 #define dev_err(...) ((void)0)
 #define dev_warn_once(...) ((void)0)
 #define dev_info_once(...) ((void)0)
-struct device_node { bool internal, external, present; int length; };
+struct device_node { bool present; int length; };
 struct device { struct device_node *of_node; };
 struct apple_dcp { struct { int iomfb_method_profile; } hw; struct device *dev; bool crashed; };
-static bool j700 = true;
-static bool of_machine_is_compatible(const char *name)
-{
-	assert(!strcmp(name, "apple,j700"));
-	return j700;
-}
-static bool of_device_is_compatible(struct device_node *n, const char *name)
-{
-	return (!strcmp(name, "apple,t8140-dcp") && n->internal) ||
-	       (!strcmp(name, "apple,t8140-dcpext") && n->external);
-}
 static bool of_property_present(struct device_node *n, const char *name)
 {
 	(void)name;
@@ -2111,7 +2121,7 @@ static const void *memchr_inv(const void *p, int value, size_t size)
     suffix = r'''
 int main(void)
 {
-	struct device_node node = { .external = true };
+	struct device_node node = { 0 };
 	struct device dev = { .of_node = &node };
 	struct apple_dcp dcp = { .dev = &dev, .hw.iomfb_method_profile = 2 };
 	struct dcp_h17p_provider_request req = { .scope = { 'V', 'O', 'R', 'P' }, .capacity = 0xc00 };
@@ -2120,28 +2130,42 @@ int main(void)
 	for (unsigned int i = 0; i < ARRAY_SIZE(provider_properties); i++) {
 		memset(&reply, 0xff, sizeof(reply));
 		strcpy(req.name, provider_properties[i].name);
-		assert(trampoline_provider_property_h17p(&dcp, 400, &reply, &req));
-		assert(!dcp.crashed && reply.length == provider_properties[i].length);
-		if (reply.length)
-			assert(!memcmp(reply.data, provider_properties[i].legacy_data, reply.length));
+		dcp.crashed = false;
+		if (provider_properties[i].length) {
+			/* Absent required DT property must fail closed. */
+			node.present = false;
+			node.length = 0;
+			assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
+
+			/* Present DT property with wrong length must fail closed. */
+			dcp.crashed = false;
+			node.present = true;
+			node.length = (int)provider_properties[i].length - 1;
+			assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
+
+			/* Present DT property with exact length succeeds. */
+			dcp.crashed = false;
+			node.length = (int)provider_properties[i].length;
+			assert(trampoline_provider_property_h17p(&dcp, 400, &reply, &req));
+			assert(!dcp.crashed && reply.length == provider_properties[i].length);
+			assert(reply.data[0] == 0x5a && reply.data[reply.length - 1] == 0x5a);
+		} else {
+			/* Known-absent empty property succeeds when absent and fails if present. */
+			node.present = false;
+			node.length = 0;
+			assert(trampoline_provider_property_h17p(&dcp, 400, &reply, &req));
+			assert(!dcp.crashed && reply.length == 0);
+
+			node.present = true;
+			node.length = 4;
+			assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
+		}
 		cases++;
 	}
-	strcpy(req.name, "power-lut-data-x");
-	j700 = false;
-	assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
-	j700 = true; dcp.crashed = false; dcp.hw.iomfb_method_profile = 3;
-	assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
-	node.external = false; node.internal = true; dcp.crashed = false;
-	assert(trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && !dcp.crashed);
-	node.internal = false; node.external = true; node.present = true; node.length = 3;
-	dcp.hw.iomfb_method_profile = 2; dcp.crashed = false;
-	assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
-	node.length = 4; dcp.crashed = false;
-	assert(trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && !dcp.crashed);
-	assert(reply.length == 4 && reply.data[0] == 0x5a);
+	dcp.crashed = false;
 	strcpy(req.name, "unqualified-property");
-	assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req));
-	printf("PASS %u provider payloads and scope/length rejection cases\n", cases);
+	assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
+	printf("PASS %u provider payloads and missing/length rejection cases\n", cases);
 	return 0;
 }
 '''
@@ -2265,8 +2289,6 @@ static int __attribute__((unused)) iomfb_v14_7_external_prepare(struct apple_dcp
 static bool __attribute__((unused)) dcp_t6041_ext_enabled(void)
 { assert(!"T6041 dcpext in a J700 scenario"); return false; }
 /* Nor a T8132 processor of either backend. */
-static bool __attribute__((unused)) apple_t8132_firmware_path(void)
-{ assert(!"T8132 DCP in a J700 scenario"); return false; }
 static bool __attribute__((unused)) apple_t8132_dcp_m4_ready(const struct device_node *n)
 { (void)n; assert(!"T8132 DCP in a J700 scenario"); return false; }
 static bool __attribute__((unused)) apple_t8132_dcpext_m4_ready(const struct device_node *n)
@@ -2648,6 +2670,12 @@ static unsigned int peer_checks;
 static int dcp_peer_check_v27(struct apple_dcp *d, struct drm_atomic_commit *s,
     struct drm_crtc_state *c)
 { (void)s; (void)c; assert(d->fw_compat == DCP_FIRMWARE_V_27_0); peer_checks++; return d->peer_check; }
+/* An overlay over an XRGB primary, refused where its X byte becomes alpha. */
+static bool opaque_x, overlays_xrgb;
+static bool iomfb_v27_opaque_x_offers_xrgb(struct apple_dcp *d)
+{ assert(d->fw_compat == DCP_FIRMWARE_V_27_0); return opaque_x; }
+static bool apple_crtc_overlays_xrgb8888(const struct drm_crtc_state *c)
+{ (void)c; return overlays_xrgb; }
 static int iomfb_m4_error(struct apple_dcp *d) { (void)d; assert(false); return -ENODEV; }
 static bool iomfb_m4_has_ctm(struct apple_dcp *d) { (void)d; assert(false); return false; }
 static int iomfb_m4_get_mode(struct apple_dcp *d,struct drm_display_mode *m)
@@ -2847,6 +2875,21 @@ FW27_VRR    dcp.crashed = true;
     dcp.vrr_enabled = false;
     dcp.vrr_failed = false;
     dcp.peer_check = 0;
+    /* An overlay over XRGB: only firmware 27 without opaque-X refuses it. */
+    state.crtc.enable = true;
+    state.crtc.vrr_enabled = false;
+    state.old_crtc.vrr_enabled = false;
+    for (unsigned int fw27 = 0; fw27 < 2; fw27++)
+    for (unsigned int opaque = 0; opaque < 2; opaque++)
+    for (unsigned int over = 0; over < 2; over++) {
+        dcp.fw_compat = fw27 ? DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_V_13_5;
+        opaque_x = opaque;
+        overlays_xrgb = over;
+        assert(dcp_crtc_atomic_check(&crtc, &state) ==
+               (fw27 && !opaque && over ? -EINVAL : 0));
+        cases++;
+    }
+    opaque_x = overlays_xrgb = false;
     dcp.fw_compat = DCP_FIRMWARE_UNKNOWN;
     /* Template-driven 12.3/13.5/14.7_tpl DCPs program VRR inside iomfb_modeset(). */
     const enum dcp_firmware_version tpl_fws[] = {

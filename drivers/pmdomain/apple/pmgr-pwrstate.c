@@ -1417,10 +1417,10 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	 * access. The platform handoff supplies the explicit status and
 	 * ownership of every one before population, on any firmware: fail
 	 * closed on a state it did not mark. Keep the same protection for
-	 * qualified firmware and the Airs even without the handoff.
+	 * qualified firmware even without the handoff.
 	 */
 	if (t8132 && (IS_ENABLED(CONFIG_APPLE_T8132_PLATFORM_HANDOFF) ||
-		      apple_t8132_firmware_path()) &&
+		      apple_t8132_qualified_firmware()) &&
 	    !of_property_present(node, "status"))
 		return dev_err_probe(dev, -ENODEV, "missing M4 power-domain policy\n");
 
@@ -1429,7 +1429,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 		strict_state = of_device_is_compatible(tvm, "apple,t8132-gfx-tvm");
 	of_node_put(tvm);
 
-	ps = devm_kzalloc(dev, sizeof(*ps), GFP_KERNEL);
+	ps = devm_kzalloc_obj(dev, *ps);
 	if (!ps)
 		return -ENOMEM;
 

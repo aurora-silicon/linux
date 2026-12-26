@@ -650,7 +650,7 @@ static void t8152_wake(struct apple_sleep *s)
 	 * iBoot leaves the T8152 APCIe block with the AUS5 PHY gated/cold,
 	 * PHY tunables cleared, and RC lane-cfg reset to 0x103 (all lanes on
 	 * port 0). Re-run the Gen5/AUS5 PHY and RC bring-up (matching Aura's
-	 * j873_pcie_prep() / pcie_t6050 stage_s()) so pcie-apple can retrain
+	 * t8152_pcie_prep() / pcie_t6050 stage_s()) so pcie-apple can retrain
 	 * every port (N1, Ethernet, SD reader) on resume.
 	 */
 	t8152_apcie_prep_ret = -ENODEV;

@@ -13,7 +13,6 @@
 #include <linux/blk-crypto.h>
 #include <linux/blk-crypto-profile.h>
 #include <linux/blkdev.h>
-#include <linux/part_stat.h>
 #include <linux/blk-mq.h>
 #include <linux/crash_dump.h>
 #include <linux/debugfs.h>
@@ -29,6 +28,7 @@
 #include <linux/ioport.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
+#include <linux/kernel.h>
 #include <linux/kref.h>
 #include <linux/ktime.h>
 #include <linux/mempool.h>
@@ -50,18 +50,17 @@
 #include <linux/reset.h>
 #include <linux/time64.h>
 
-#include "nvme.h"
-#include "apple-m5-policy.h"
-#include <linux/soc/apple/sleep-ans.h>
+#include <kunit/static_stub.h>
+
 #include <linux/panic_notifier.h>
+
+#include "nvme.h"
+#include "apple-internal.h"
 
 #define APPLE_ANS_BOOT_TIMEOUT	  USEC_PER_SEC
 /* RTKit handshake timeout for ANS, see apple_nvme_alloc() */
 #define APPLE_NVME_HANDSHAKE_TIMEOUT_MS 10000
 
-#define APPLE_ANS_COPROC_CPU_CONTROL	 0x44
-#define APPLE_ANS_COPROC_CPU_CONTROL_RUN BIT(4)
-#define APPLE_ANS_COPROC_CPU_STATUS	 0x48
 /*
  * A word of the NVMe block that gates its SART (measured on M1). The boot loader leaves 1
  * here, and a firmware sleep, which takes ANS's power, leaves 0: put back before ANS runs again.
@@ -74,9 +73,6 @@
 #define APPLE_ANS_IOSQ_REGISTER      0x1200
 #define APPLE_ANS_IOCQ_REGISTER      0x1208
 #define APPLE_ANS_MAX_PEND_CMDS_CTRL 0x1210
-
-#define APPLE_ANS_BOOT_STATUS	 0x1300
-#define APPLE_ANS_BOOT_STATUS_OK 0xde71ce55
 
 #define APPLE_ANS_LINEAR_SQ_CTRL 0x24908
 #define APPLE_ANS_LINEAR_SQ_EN	 BIT(0)
@@ -92,12 +88,6 @@
  */
 #define APPLE_ANS_SECURE_QREG_SHIFT	 0x4000
 #define APPLE_ANS_SECURE_LINEAR_SQ_CTRL	 0x2813c
-
-#define APPLE_NVMMU_NUM_TCBS	  0x28100
-#define APPLE_NVMMU_ASQ_TCB_BASE  0x28108
-#define APPLE_NVMMU_IOSQ_TCB_BASE 0x28110
-#define APPLE_NVMMU_TCB_INVAL	  0x28118
-#define APPLE_NVMMU_TCB_STAT	  0x28120
 
 /*
  * This controller is a bit weird in the way command tags works: Both the
@@ -160,65 +150,6 @@ struct apple_nvmmu_tcb {
 	u8 _aes_unk[64];
 };
 
-/* Packed CQ consumer cursor: low 16 bits = cq_head, bit 16 = cq_phase. */
-#define APPLE_NVME_CQ_HEAD_MASK		GENMASK(15, 0)
-#define APPLE_NVME_CQ_PHASE_SHIFT	16
-
-/*
- * The Apple NVMe controller only supports a single admin and a single IO queue
- * which are both limited to 64 entries and share a single interrupt.
- *
- * The completion queue works as usual. The submission "queue" instead is
- * an array indexed by the command tag on this hardware. Commands must also be
- * present in the NVMMU's tcb array. They are triggered by writing their tag to
- * a MMIO register.
- */
-struct apple_nvme_queue {
-	struct nvme_command *sqes;
-	struct nvme_completion *cqes;
-	struct apple_nvmmu_tcb *tcbs;
-
-	dma_addr_t sq_dma_addr;
-	dma_addr_t cq_dma_addr;
-	dma_addr_t tcb_dma_addr;
-
-	u32 __iomem *sq_db;
-	u32 __iomem *cq_db;
-
-	u16 sq_tail;
-	u32 cq_state;
-
-	bool is_adminq;
-	bool enabled;
-};
-
-static inline u32 apple_nvme_cq_state(u16 head, u8 phase)
-{
-	return head | ((u32)(phase & 1) << APPLE_NVME_CQ_PHASE_SHIFT);
-}
-
-static inline u16 apple_nvme_cq_head(u32 state)
-{
-	return state & APPLE_NVME_CQ_HEAD_MASK;
-}
-
-static inline u8 apple_nvme_cq_phase(u32 state)
-{
-	return (state >> APPLE_NVME_CQ_PHASE_SHIFT) & 1;
-}
-
-static inline bool apple_nvme_queue_enabled(struct apple_nvme_queue *q)
-{
-	/* Pair with apple_nvme_enable_queue(). */
-	return smp_load_acquire(&q->enabled);
-}
-
-static inline void apple_nvme_enable_queue(struct apple_nvme_queue *q)
-{
-	/* Publish queue initialization before setting q->enabled. */
-	smp_store_release(&q->enabled, true);
-}
-
 /*
  * The apple_nvme_iod describes the data in an I/O.
  *
@@ -252,185 +183,15 @@ struct apple_nvme_iod {
 	unsigned int tcb_stale_stops;
 };
 
-struct apple_nvme_hw {
-	const struct apple_nvme_m5_policy *m5_sleep;
-	bool has_lsq_nvmmu;
-	bool has_queue_count;
-	blk_features_t ns_features;
-	bool has_separate_nvmmu;
-	/*
-	 * T6040: the linear submission queue doorbells are in the NVMMU block
-	 * (the "nvme" block ends at 0x10000), and LINEAR_SQ_CTRL is left as the
-	 * firmware set it.
-	 */
-	bool lsq_in_nvmmu;
-	bool needs_ioq_registers;
-	/* T8132 needs a PMGR reset when starting a stopped coprocessor. */
-	bool cold_reset;
-	/* Firmware-driven suspend has been traced on this controller. */
-	bool sleep_traced;
-	/* ... or derived and never run: only with nvme_apple.sleep_untested */
-	bool sleep_untested;
-	/* The last endpoint map reply from that trace */
-	u32 sleep_epmap_last_mask;
-	/* Higher namespaces are the firmware's, and a Flush to one faults the controller. */
-	u32 sleep_flush_max_nsid;
-	/* CC.SHN for a sleep, as read back from the OS the sleep was traced on. */
-	u32 sleep_shn;
-	/* The ANS is never reset through PMGR here, so no reset is named. */
-	bool reset_optional;
-	/* Pre-M4 controller that warm-idles and warm-restarts across deep sleep. */
-	bool warm_sleep;
-	bool secure_reg_layout;
-	/* Also send the NVMe shutdown notification (CC.SHN) on removal. */
-	bool shutdown_notify;
-	/* A reset with the controller enabled wedges ANS: disable it at a panic. */
-	bool panic_quiesce;
-	u32 max_queue_depth;
-	unsigned long quirks;
-};
-
-#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
-struct apple_nvme;
-
-struct apple_nvme_late_cqe_ops {
-	ktime_t (*now)(struct apple_nvme *anv);
-	void (*delay)(struct apple_nvme *anv);
-	void (*before_relock)(struct apple_nvme *anv);
-	void (*arm_timer)(struct apple_nvme *anv, ktime_t delay);
-	unsigned int wait_iters;
-	unsigned int lock_roundtrips;
-};
-#endif
-
-struct apple_nvme {
-	struct device *dev;
-	struct apple_nvme_m5_sleep m5;
-	struct kref ref;
-	/* Serializes the post-M4 controller disable with reset and teardown. */
-	struct mutex disable_lock;
-	/* Protects reset_ready against RTKit crash callbacks. */
-	spinlock_t event_lock;
-	bool reset_ready;
-	bool handoff_disabled;
-	struct list_head quarantine_node;
-	resource_size_t controller_start;
-	/* The linear SQ doorbells are in the NVMMU block. */
-	bool lsq_in_nvmmu;
-	bool quarantined;
-	bool detached;
-	bool removing;
-	bool abort_reset;
-	bool recover_to_live;
-	bool suspended;
-	bool final_shutdown;
-	/* This suspend is firmware-driven: ANS will lose power at its end. */
-	bool sleep_stop;
-	bool s2idle_power_off;
-	bool sleep_idled;
-	u32 sleep_csts;
-	/* ANS came back across a sleep, or failed to. reset_work picks these up. */
-	bool sleep_restarted;
-	/* A firmware sleep took ANS's power: its next start is from that power-on */
-	bool fw_sleep_restart;
-	/* This suspend idled ANS for a firmware sleep, whether or not the sleep happened */
-	bool fw_sleep_idled;
-	/* The SART power word as it was before that sleep */
-	u32 sart_power;
-	bool sleep_failed;
-	/* Run bit set after a sleep, and not yet reported on. */
-	bool sleep_restarting;
-	ktime_t sleep_run_time;
-	bool sleep_registered;
-	bool t8122_warm_sleep;
-	/* A refused warm sleep: the session's buffers are still mapped in the SART. */
-	bool t8122_warm_refused;
-	/*
-	 * After a refused warm sleep ANS comes back on its old session's buffers and
-	 * asks for none: they are kept, allocated and in the SART, until ANS has been
-	 * shut down cleanly (apple_nvme_rtkit_shutdown()).
-	 */
-	bool shmem_defer;
-	struct list_head kept_shmem;
-	/* Disables the controller at a panic, as the final shutdown does (panic_quiesce). */
-	struct notifier_block panic_nb;
-	unsigned long recovery_flags;
-
-	void __iomem *mmio_coproc;
-	void __iomem *mmio_nvme;
-	void __iomem *mmio_nvmmu;
-	const struct apple_nvme_hw *hw;
-
-	struct device **pd_dev;
-	struct device_link **pd_link;
-	int pd_count;
-
-	struct apple_sart *sart;
-	struct apple_rtkit *rtk;
-	struct reset_control *reset;
-	bool owns_rtkit;
-	bool inherited_rtkit;
-
-	struct dma_pool *prp_page_pool;
-	struct dma_pool *prp_small_pool;
-	mempool_t *iod_mempool;
-
-	struct nvme_ctrl ctrl;
-	struct work_struct remove_work;
-	struct work_struct recovery_work;
-
-	struct apple_nvme_queue adminq;
-	struct apple_nvme_queue ioq;
-
-	struct blk_mq_tag_set admin_tagset;
-	struct blk_mq_tag_set tagset;
-
-	int irq;
-	spinlock_t lock;
-	/* Non-polled (admin + interrupt I/O) requests submitted to hardware. */
-	unsigned int irq_inflight;
-	/* Admin requests submitted to hardware (subset of irq_inflight). */
-	unsigned int admin_inflight;
-	/* Deferred fallback timer for late I/O CQEs when a poller claimed the IRQ. */
-	struct hrtimer late_cqe_timer;
-	/*
-	 * Controller stops that completed: a cleared CC.EN the controller
-	 * acknowledged, or, pre-M4, ANS held in reset.
-	 */
-	atomic_t stops;
-	/* A poller consumed completions the CQ interrupt was raised for. */
-	bool polled_cqes;
-#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
-	struct apple_nvme_late_cqe_ops *late_cqe_ops;
-#endif
-
-	/*
-	 * Delayed cache flush handling state
-	 */
-	struct nvme_ns *flush_ns;
-	unsigned long flush_interval;
-	unsigned long last_flush;
-	struct delayed_work flush_dwork;
-	struct blk_crypto_profile crypto_profile;
-};
-
-/* Bit in recovery_flags: recovery_work owns the next controller stop. */
-#define APPLE_NVME_RECOVERY_PENDING 0
-
 /*
  * Controllers that failed to stop. Unknown DMA ownership survives driver
  * unbind; never admit the same controller again until the platform has
  * reset. Entries retain their owner.
  */
-static DEFINE_MUTEX(apple_nvme_quarantine_lock);
-static LIST_HEAD(apple_nvme_quarantines);
+DEFINE_MUTEX(apple_nvme_quarantine_lock);
+LIST_HEAD(apple_nvme_quarantines);
 
 /* Only the M5 Pro's firmware sleep is fenced; s2idle is unchanged. */
-static bool apple_nvme_m5_retained(struct apple_nvme *anv)
-{
-	return READ_ONCE(anv->quarantined) || READ_ONCE(anv->m5.rebuild_aborted);
-}
-
 static bool apple_nvme_m5_fenced(struct apple_nvme *anv)
 {
 	enum apple_nvme_m5_phase phase = READ_ONCE(anv->m5.phase);
@@ -438,8 +199,6 @@ static bool apple_nvme_m5_fenced(struct apple_nvme *anv)
 	return READ_ONCE(anv->m5.rebuild_aborted) || phase == APPLE_M5_ANS_PREPARED || phase == APPLE_M5_ANS_FINAL ||
 	       phase == APPLE_M5_ANS_STARTING || phase == APPLE_M5_ANS_FAILED;
 }
-
-static void apple_nvme_m5_fail_locked(struct apple_nvme *anv, int error);
 
 static inline void apple_nvme_writeq(struct apple_nvme *anv, u64 value,
 				     void __iomem *addr)
@@ -514,18 +273,43 @@ static void apple_nvme_put_resource_owner(void *data)
 		kref_put(&anv->ref, apple_nvme_release);
 }
 
-static bool apple_nvme_can_adopt_rtkit(struct apple_nvme *anv)
+/* What a running ANS and its NVMe controller look like to a kernel that didn't start them. */
+enum apple_nvme_readiness {
+	/* The coprocessor is stopped, or its firmware hasn't booted. */
+	APPLE_NVME_NOT_BOOTED,
+	/* The controller reports a fatal status. */
+	APPLE_NVME_FATAL,
+	/* CC.EN and CSTS.RDY disagree: the controller is starting or stopping. */
+	APPLE_NVME_CHANGING,
+	APPLE_NVME_DISABLED,
+	APPLE_NVME_ENABLED,
+};
+
+/* Only reads registers. What each state means for an adoption is up to the caller. */
+static enum apple_nvme_readiness apple_nvme_readiness(struct apple_nvme *anv)
 {
+	bool enabled, ready;
 	u32 cc, csts;
 
-	if (!anv->hw->needs_ioq_registers ||
-	    !(readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL) &
+	if (!(readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL) &
 	      APPLE_ANS_COPROC_CPU_CONTROL_RUN) ||
 	    readl(anv->mmio_nvme + APPLE_ANS_BOOT_STATUS) != APPLE_ANS_BOOT_STATUS_OK)
-		return false;
+		return APPLE_NVME_NOT_BOOTED;
 	cc = readl(anv->mmio_nvme + NVME_REG_CC);
 	csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
 	if (csts & NVME_CSTS_CFS)
+		return APPLE_NVME_FATAL;
+
+	enabled = cc & NVME_CC_ENABLE;
+	ready = csts & NVME_CSTS_RDY;
+	if (enabled != ready)
+		return APPLE_NVME_CHANGING;
+	return enabled ? APPLE_NVME_ENABLED : APPLE_NVME_DISABLED;
+}
+
+static bool apple_nvme_can_adopt_rtkit(struct apple_nvme *anv)
+{
+	if (!anv->hw->needs_ioq_registers)
 		return false;
 
 	/*
@@ -533,9 +317,8 @@ static bool apple_nvme_can_adopt_rtkit(struct apple_nvme *anv)
 	 * controller requires the producer's explicit live-session contract.
 	 * Borrowed buffers still require reserved RAM and protected SART ranges.
 	 */
-	if (anv->handoff_disabled)
-		return !(cc & NVME_CC_ENABLE) && !(csts & NVME_CSTS_RDY);
-	return (cc & NVME_CC_ENABLE) && (csts & NVME_CSTS_RDY);
+	return apple_nvme_readiness(anv) ==
+	       (anv->handoff_disabled ? APPLE_NVME_DISABLED : APPLE_NVME_ENABLED);
 }
 
 static int apple_nvme_read_handoff(struct apple_nvme *anv)
@@ -573,7 +356,7 @@ static inline struct apple_nvme *queue_to_apple_nvme(struct apple_nvme_queue *q)
 	return container_of(q, struct apple_nvme, ioq);
 }
 
-static inline void apple_nvme_disable_queue(struct apple_nvme_queue *q)
+void apple_nvme_disable_queue(struct apple_nvme_queue *q)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
 	unsigned long flags;
@@ -627,7 +410,7 @@ static unsigned int apple_nvme_queue_depth(struct apple_nvme_queue *q)
 	return anv->hw->max_queue_depth;
 }
 
-static void apple_nvme_set_reset_ready(struct apple_nvme *anv, bool ready)
+void apple_nvme_set_reset_ready(struct apple_nvme *anv, bool ready)
 {
 	unsigned long flags;
 
@@ -656,19 +439,62 @@ static void apple_nvme_rtkit_crashed(void *cookie, const void *crashlog, size_t 
 	spin_unlock_irqrestore(&anv->event_lock, flags);
 }
 
-static bool apple_nvme_in_inherited_rtkit_range(struct apple_nvme *anv,
-						struct apple_rtkit_shmem *bfr)
+static bool apple_nvme_sart_inherited(struct apple_nvme *anv, phys_addr_t paddr,
+				      size_t size)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_sart_inherited, anv, paddr, size);
+
+	return apple_sart_is_inherited_region(anv->sart, paddr, size);
+}
+
+/* The coprocessor chose this range: nothing about it can be trusted. */
+static bool apple_nvme_inherited_range_valid(struct apple_nvme *anv,
+					     struct apple_rtkit_shmem *bfr)
 {
 	phys_addr_t last;
-	unsigned long pfn, last_pfn;
 
-	if (!anv->inherited_rtkit || !bfr->size ||
-	    check_add_overflow((phys_addr_t)bfr->iova,
-			       (phys_addr_t)bfr->size - 1, &last) ||
-	    !IS_ALIGNED(bfr->iova, dma_get_cache_alignment()) ||
-	    !IS_ALIGNED(bfr->size, dma_get_cache_alignment()) ||
-	    !apple_sart_is_inherited_region(anv->sart, bfr->iova, bfr->size))
-		return false;
+	return anv->inherited_rtkit && bfr->size &&
+	       !check_add_overflow((phys_addr_t)bfr->iova,
+				   (phys_addr_t)bfr->size - 1, &last) &&
+	       IS_ALIGNED(bfr->iova, dma_get_cache_alignment()) &&
+	       IS_ALIGNED(bfr->size, dma_get_cache_alignment()) &&
+	       apple_nvme_sart_inherited(anv, bfr->iova, bfr->size);
+}
+
+/* DRAM the kernel knows of, but neither maps nor allocates from. */
+static bool apple_nvme_pfn_is_nomap(unsigned long pfn)
+{
+	phys_addr_t page = PFN_PHYS(pfn);
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_pfn_is_nomap, pfn);
+
+	return pfn_valid(pfn) && PageReserved(pfn_to_page(pfn)) &&
+	       region_intersects(page, PAGE_SIZE, IORESOURCE_SYSTEM_RAM,
+				 IORES_DESC_NONE) == REGION_DISJOINT &&
+	       region_intersects(page, PAGE_SIZE, IORESOURCE_MEM,
+				 IORES_DESC_NONE) == REGION_INTERSECTS;
+}
+
+/*
+ * With EFI, the boot loader's reservations are nomap: outside System RAM and the
+ * linear map. A mapping covers whole pages, so each page touched must be nomap.
+ */
+static bool apple_nvme_inherited_range_nomap(struct apple_rtkit_shmem *bfr)
+{
+	unsigned long last_pfn = PHYS_PFN(bfr->iova + bfr->size - 1);
+	unsigned long pfn;
+
+	for (pfn = PHYS_PFN(bfr->iova); pfn <= last_pfn; pfn++) {
+		if (!apple_nvme_pfn_is_nomap(pfn))
+			return false;
+	}
+	return true;
+}
+
+static bool apple_nvme_inherited_range_ram(struct apple_rtkit_shmem *bfr)
+{
+	unsigned long last_pfn = PHYS_PFN(bfr->iova + bfr->size - 1);
+	unsigned long pfn;
 
 	/*
 	 * A range property or a partial System RAM intersection does not prove
@@ -678,7 +504,6 @@ static bool apple_nvme_in_inherited_rtkit_range(struct apple_nvme *anv,
 	if (region_intersects(bfr->iova, bfr->size, IORESOURCE_SYSTEM_RAM,
 			      IORES_DESC_NONE) != REGION_INTERSECTS)
 		return false;
-	last_pfn = PHYS_PFN(last);
 	for (pfn = PHYS_PFN(bfr->iova); pfn <= last_pfn; pfn++) {
 		struct page *page;
 
@@ -695,6 +520,8 @@ static bool apple_nvme_in_inherited_rtkit_range(struct apple_nvme *anv,
 /* A retained DMA mapping must also retain its device context. */
 struct apple_nvme_rtkit_mapping {
 	struct device *dev;
+	/* Outside the linear map: no DMA mapping, and nothing to synchronize. */
+	bool nomap;
 };
 
 static int apple_nvme_sart_dma_setup(void *cookie,
@@ -711,12 +538,26 @@ static int apple_nvme_sart_dma_setup(void *cookie,
 		struct apple_nvme_rtkit_mapping *mapping;
 		dma_addr_t dma;
 		void *buffer;
+		bool nomap;
 
-		if (!apple_nvme_in_inherited_rtkit_range(anv, bfr))
+		if (!apple_nvme_inherited_range_valid(anv, bfr))
+			return -EINVAL;
+		nomap = apple_nvme_inherited_range_nomap(bfr);
+		if (!nomap && !apple_nvme_inherited_range_ram(bfr))
 			return -EINVAL;
 		mapping = kzalloc_obj(*mapping);
 		if (!mapping)
 			return -ENOMEM;
+		if (nomap) {
+			/* Uncached: the DMA API cannot do cache maintenance here. */
+			buffer = memremap(bfr->iova, bfr->size, MEMREMAP_WC);
+			if (!buffer) {
+				kfree(mapping);
+				return -ENOMEM;
+			}
+			mapping->nomap = true;
+			goto mapped;
+		}
 		buffer = memremap(bfr->iova, bfr->size, MEMREMAP_WB);
 		if (!buffer) {
 			kfree(mapping);
@@ -741,10 +582,11 @@ static int apple_nvme_sart_dma_setup(void *cookie,
 			goto unmap_buffer;
 		}
 		dma_sync_single_for_device(anv->dev, dma, bfr->size, DMA_FROM_DEVICE);
+mapped:
 		mapping->dev = get_device(anv->dev);
 		bfr->buffer = buffer;
 		bfr->is_mapped = true;
-		bfr->needs_dma_sync = true;
+		bfr->needs_dma_sync = !nomap;
 		bfr->private = mapping;
 		return 0;
 
@@ -779,7 +621,9 @@ static void apple_nvme_shmem_free(struct apple_nvme *anv,
 	struct apple_nvme_rtkit_mapping *mapping = bfr->private;
 
 	if (mapping) {
-		dma_unmap_single(mapping->dev, bfr->iova, bfr->size, DMA_FROM_DEVICE);
+		if (!mapping->nomap)
+			dma_unmap_single(mapping->dev, bfr->iova, bfr->size,
+					 DMA_FROM_DEVICE);
 		memunmap(bfr->buffer);
 		put_device(mapping->dev);
 		kfree(mapping);
@@ -812,10 +656,18 @@ static void apple_nvme_sart_dma_destroy(void *cookie,
  * Shut ANS down and free the buffers kept for it: once it acknowledges the shutdown it
  * no longer uses them, the same point at which its session's own buffers are freed.
  */
+static bool apple_nvme_ans_running(struct apple_nvme *anv)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_ans_running, anv);
+	return apple_rtkit_is_running(anv->rtk);
+}
+
 static int apple_nvme_rtkit_shutdown(struct apple_nvme *anv)
 {
 	struct apple_nvme_kept_shmem *kept, *tmp;
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_rtkit_shutdown, anv);
 
 	ret = apple_rtkit_shutdown(anv->rtk);
 	if (ret)
@@ -1440,15 +1292,6 @@ static void apple_nvme_finish_completions(struct io_comp_batch *iob,
 	apple_nvme_complete_direct(direct);
 }
 
-static inline bool apple_nvme_cqe_pending(struct apple_nvme_queue *q)
-{
-	u32 state = READ_ONCE(q->cq_state);
-	struct nvme_completion *hcqe = &q->cqes[apple_nvme_cq_head(state)];
-
-	return (le16_to_cpu(READ_ONCE(hcqe->status)) & 1) ==
-	       apple_nvme_cq_phase(state);
-}
-
 static inline struct blk_mq_tags *
 apple_nvme_queue_tagset(struct apple_nvme *anv, struct apple_nvme_queue *q)
 {
@@ -1824,14 +1667,15 @@ static int apple_nvme_create_cq(struct apple_nvme *anv)
 	return nvme_submit_sync_cmd(anv->ctrl.admin_q, &c, NULL, 0);
 }
 
-static int apple_nvme_remove_cq(struct apple_nvme *anv)
+static int apple_nvme_remove_cq(struct apple_nvme *anv, nvme_submit_flags_t flags)
 {
 	struct nvme_command c = {};
 
 	c.delete_queue.opcode = nvme_admin_delete_cq;
 	c.delete_queue.qid = cpu_to_le16(1);
 
-	return nvme_submit_sync_cmd(anv->ctrl.admin_q, &c, NULL, 0);
+	return __nvme_submit_sync_cmd(anv->ctrl.admin_q, &c, NULL, NULL, 0,
+				      NVME_QID_ANY, flags);
 }
 
 static int apple_nvme_create_sq(struct apple_nvme *anv)
@@ -1852,14 +1696,29 @@ static int apple_nvme_create_sq(struct apple_nvme *anv)
 	return nvme_submit_sync_cmd(anv->ctrl.admin_q, &c, NULL, 0);
 }
 
-static int apple_nvme_remove_sq(struct apple_nvme *anv)
+static int apple_nvme_remove_sq(struct apple_nvme *anv, nvme_submit_flags_t flags)
 {
 	struct nvme_command c = {};
 
 	c.delete_queue.opcode = nvme_admin_delete_sq;
 	c.delete_queue.qid = cpu_to_le16(1);
 
-	return nvme_submit_sync_cmd(anv->ctrl.admin_q, &c, NULL, 0);
+	return __nvme_submit_sync_cmd(anv->ctrl.admin_q, &c, NULL, NULL, 0,
+				      NVME_QID_ANY, flags);
+}
+
+/*
+ * Delete the I/O queues of a controller that is about to be disabled. The
+ * admin queue has one tag. In a disable after a timeout, the command that
+ * timed out may hold it until the cancel at the end of that disable, so do
+ * not wait for it: clearing CC.EN drops the queues as well.
+ */
+static void apple_nvme_remove_ioq(struct apple_nvme *anv, bool wait)
+{
+	nvme_submit_flags_t flags = wait ? 0 : NVME_SUBMIT_NOWAIT;
+
+	apple_nvme_remove_sq(anv, flags);
+	apple_nvme_remove_cq(anv, flags);
 }
 
 static bool apple_nvme_delayed_flush(struct apple_nvme *anv, struct nvme_ns *ns,
@@ -1888,6 +1747,19 @@ out:
 	return false;
 }
 
+static bool apple_nvme_crypto_key_supported(const struct blk_crypto_key *key)
+{
+	const struct blk_crypto_config *cfg = &key->crypto_cfg;
+
+	if (WARN_ON_ONCE(cfg->crypto_mode != BLK_ENCRYPTION_MODE_AES_256_XTS ||
+			 cfg->key_type != BLK_CRYPTO_KEY_TYPE_HW_WRAPPED ||
+			 cfg->data_unit_size != APPLE_NVME_CRYPTO_DATA_UNIT_SIZE))
+		return false;
+
+	/* The blk-crypto profile cannot advertise a wrapped key size. */
+	return key->size == APPLE_NVME_CRYPTO_KEY_SIZE;
+}
+
 /*
  * Sets up the command of req, maps its data and starts it. The caller issues
  * it with apple_nvme_submit_cmd(), or apple_nvme_fill_tcb() and
@@ -1910,19 +1782,10 @@ static blk_status_t apple_nvme_prep_rq(struct apple_nvme *anv,
 	ret = nvme_setup_cmd(req->q->queuedata, req);
 	if (ret)
 		return ret;
-	if (unlikely(req->crypt_ctx)) {
-		const struct blk_crypto_key *key = req->crypt_ctx->bc_key;
-
-		if (WARN_ON_ONCE(key->size != APPLE_NVME_CRYPTO_KEY_SIZE ||
-				 key->crypto_cfg.crypto_mode !=
-					 BLK_ENCRYPTION_MODE_AES_256_XTS ||
-				 key->crypto_cfg.key_type !=
-					 BLK_CRYPTO_KEY_TYPE_HW_WRAPPED ||
-				 key->crypto_cfg.data_unit_size !=
-					 APPLE_NVME_CRYPTO_DATA_UNIT_SIZE)) {
-			ret = BLK_STS_NOTSUPP;
-			goto out_free_cmd;
-		}
+	if (unlikely(req->crypt_ctx) &&
+	    !apple_nvme_crypto_key_supported(req->crypt_ctx->bc_key)) {
+		ret = BLK_STS_NOTSUPP;
+		goto out_free_cmd;
 	}
 
 	if (blk_rq_nr_phys_segments(req)) {
@@ -2102,11 +1965,23 @@ static void apple_nvme_reset_fenced(struct apple_nvme *anv)
 	apple_nvme_cancel_tagsets(anv);
 }
 
-static void apple_nvme_disable_legacy(struct apple_nvme *anv, bool shutdown)
+/*
+ * Freeze the I/O queues for a disable. The reset that follows unfreezes them
+ * once, so a second disable before that must not freeze them again.
+ */
+static void apple_nvme_start_freeze(struct apple_nvme *anv)
 {
 	enum nvme_ctrl_state state = nvme_ctrl_state(&anv->ctrl);
+
+	if ((state == NVME_CTRL_LIVE || state == NVME_CTRL_RESETTING) &&
+	    !test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags))
+		nvme_start_freeze(&anv->ctrl);
+}
+
+static void apple_nvme_disable_legacy(struct apple_nvme *anv, bool shutdown)
+{
 	u32 csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
-	bool dead = false, freeze = false, stopped = false;
+	bool dead = false, stopped = false;
 	unsigned long flags;
 
 	if (apple_rtkit_is_crashed(anv->rtk))
@@ -2116,26 +1991,20 @@ static void apple_nvme_disable_legacy(struct apple_nvme *anv, bool shutdown)
 	if (csts & NVME_CSTS_CFS)
 		dead = true;
 
-	if (state == NVME_CTRL_LIVE ||
-	    state == NVME_CTRL_RESETTING) {
-		freeze = true;
-		nvme_start_freeze(&anv->ctrl);
-	}
+	apple_nvme_start_freeze(anv);
 
 	/*
 	 * Give the controller a chance to complete all entered requests if
 	 * doing a safe shutdown.
 	 */
-	if (!dead && shutdown && freeze)
+	if (!dead && shutdown && test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags))
 		nvme_wait_freeze_timeout(&anv->ctrl);
 
 	nvme_quiesce_io_queues(&anv->ctrl);
 
 	if (!dead) {
-		if (apple_nvme_queue_enabled(&anv->ioq)) {
-			apple_nvme_remove_sq(anv);
-			apple_nvme_remove_cq(anv);
-		}
+		if (apple_nvme_queue_enabled(&anv->ioq))
+			apple_nvme_remove_ioq(anv, shutdown);
 
 		/*
 		 * Always disable the NVMe controller after shutdown.
@@ -2181,7 +2050,7 @@ static void apple_nvme_disable_legacy(struct apple_nvme *anv, bool shutdown)
 	}
 }
 
-static void apple_nvme_quarantine(struct apple_nvme *anv, int error)
+void apple_nvme_quarantine(struct apple_nvme *anv, int error)
 {
 	int i;
 
@@ -2228,9 +2097,154 @@ static void apple_nvme_quarantine_legacy(struct apple_nvme *anv)
 	apple_nvme_quarantine(anv, -EIO);
 }
 
+/* The effective timeout cannot distinguish an explicit 5 s from core's default. */
+#define APPLE_NVME_CORE_SHUTDOWN_DEFAULT_SECS	5
+/*
+ * The part of the poweroff budget kept for the CC.EN clear. CAP.TO is only an
+ * upper bound for it, and T6050's 120 s is more than the whole budget.
+ */
+#define APPLE_NVME_POWEROFF_STOP_MAX_SECS	5
+
+static unsigned int apple_nvme_shn_timeout_ms(struct apple_nvme *anv, bool shutdown,
+					      enum system_states state, ktime_t now)
+{
+	ktime_t start = READ_ONCE(anv->final_shutdown_start);
+	unsigned int timeout = anv->ctrl.shutdown_timeout;
+	s64 left = anv->hw->poweroff_budget_ms;
+
+	if (!shutdown || !timeout)
+		return 0;
+	if (!start && !(anv->hw->shutdown_notify && READ_ONCE(anv->removing)))
+		return 0;
+	if (!start || state != SYSTEM_POWER_OFF || !left)
+		return timeout * MSEC_PER_SEC;
+
+	/*
+	 * Only suspend owns a WD2 deadline. Charge time spent draining and
+	 * reserve the whole seconds of CAP.TO for CC.EN, up to the limit above.
+	 */
+	left -= ktime_ms_delta(now, start);
+	left -= min_t(s64, DIV_ROUND_UP(NVME_CAP_TIMEOUT(anv->ctrl.cap), 2),
+		      APPLE_NVME_POWEROFF_STOP_MAX_SECS) * MSEC_PER_SEC;
+	if (left <= 0)
+		return 0;
+
+	if (timeout == APPLE_NVME_CORE_SHUTDOWN_DEFAULT_SECS)
+		return left;
+	return min_t(s64, left, timeout * MSEC_PER_SEC);
+}
+
+static bool apple_nvme_shn_crashed(struct apple_nvme *anv)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_shn_crashed, anv);
+
+	return apple_rtkit_is_crashed(anv->rtk);
+}
+
+static int apple_nvme_shn_status(struct apple_nvme *anv)
+{
+	struct nvme_ctrl *ctrl = &anv->ctrl;
+	u32 csts;
+	int ret;
+
+	if (apple_nvme_shn_crashed(anv))
+		return -EIO;
+	ret = ctrl->ops->reg_read32(ctrl, NVME_REG_CSTS, &csts);
+	if (ret)
+		return ret;
+	if (csts & NVME_CSTS_CFS)
+		return -EIO;
+	if ((csts & NVME_CSTS_SHST_MASK) == NVME_CSTS_SHST_CMPLT)
+		return 0;
+	return fatal_signal_pending(current) ? -EINTR : -EAGAIN;
+}
+
+static int apple_nvme_send_shn(struct apple_nvme *anv, unsigned int timeout_ms)
+{
+	struct nvme_ctrl *ctrl = &anv->ctrl;
+	ktime_t start;
+	s64 elapsed_ms;
+	u32 cc, csts;
+	int ret, status;
+
+	if (!timeout_ms || apple_nvme_shn_crashed(anv))
+		return 0;
+	ret = ctrl->ops->reg_read32(ctrl, NVME_REG_CC, &cc);
+	if (ret || !(cc & NVME_CC_ENABLE) || (cc & NVME_CC_SHN_MASK))
+		return ret;
+	ret = ctrl->ops->reg_read32(ctrl, NVME_REG_CSTS, &csts);
+	if (ret || !(csts & NVME_CSTS_RDY) || (csts & (NVME_CSTS_CFS | NVME_CSTS_SHST_MASK)))
+		return ret;
+
+	start = ktime_get();
+	ctrl->ctrl_config = cc | NVME_CC_SHN_NORMAL;
+	ret = ctrl->ops->reg_write32(ctrl, NVME_REG_CC, ctrl->ctrl_config);
+	if (ret)
+		return ret;
+
+	ret = read_poll_timeout(apple_nvme_shn_status, status, status != -EAGAIN,
+				USEC_PER_MSEC, timeout_ms * USEC_PER_MSEC, false, anv);
+	elapsed_ms = ktime_ms_delta(ktime_get(), start);
+	if (!ret && !status && elapsed_ms >= MSEC_PER_SEC)
+		dev_info(anv->dev, "shutdown notification took %lld ms\n", elapsed_ms);
+	return ret ?: status;
+}
+
+/* How long a controller may still take to stop once its coprocessor has crashed. */
+#define APPLE_NVME_CRASHED_STOP_MS	1000
+
+/*
+ * nvme_disable_ctrl() for a reset, which doesn't sit out CAP.TO, up to two minutes,
+ * on firmware that has crashed. A crash alone is no proof that DMA has stopped:
+ * only a cleared CSTS.RDY returns 0.
+ */
+static int apple_nvme_stop_ctrl(struct apple_nvme *anv)
+{
+	struct nvme_ctrl *ctrl = &anv->ctrl;
+	unsigned long timeout = DIV_ROUND_UP(NVME_CAP_TIMEOUT(ctrl->cap), 2) * HZ;
+	unsigned long end = jiffies + timeout;
+	bool crashed = false;
+	u32 csts;
+	int ret;
+
+	ctrl->ctrl_config &= ~(NVME_CC_SHN_MASK | NVME_CC_ENABLE);
+	ret = ctrl->ops->reg_write32(ctrl, NVME_REG_CC, ctrl->ctrl_config);
+	if (ret)
+		return ret;
+
+	for (;;) {
+		/* Read after the time check, so that a late wakeup isn't a timeout. */
+		bool expired = time_after(jiffies, end);
+
+		ret = ctrl->ops->reg_read32(ctrl, NVME_REG_CSTS, &csts);
+		if (ret)
+			return ret;
+		if (csts == ~0)
+			return -ENODEV;
+		if (!(csts & NVME_CSTS_RDY))
+			return 0;
+		if (expired) {
+			dev_err(anv->dev, "controller not stopped%s, CSTS=0x%x\n",
+				crashed ? " after the RTKit crash" : "", csts);
+			return crashed ? -EIO : -ENODEV;
+		}
+		if (!crashed && apple_nvme_shn_crashed(anv)) {
+			unsigned long grace = jiffies +
+				msecs_to_jiffies(APPLE_NVME_CRASHED_STOP_MS);
+
+			crashed = true;
+			if (time_before(grace, end))
+				end = grace;
+		}
+		usleep_range(1000, 2000);
+		if (fatal_signal_pending(current))
+			return -EINTR;
+	}
+}
+
 static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 {
-	enum nvme_ctrl_state state;
+	unsigned int timeout_ms;
 	unsigned long flags;
 	int ret;
 
@@ -2238,10 +2252,7 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 	if (apple_nvme_m5_retained(anv) || apple_nvme_m5_fenced(anv))
 		return -EIO;
 
-	state = nvme_ctrl_state(&anv->ctrl);
-	if ((state == NVME_CTRL_LIVE || state == NVME_CTRL_RESETTING) &&
-	    !test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags))
-		nvme_start_freeze(&anv->ctrl);
+	apple_nvme_start_freeze(anv);
 	if (shutdown && test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags) &&
 	    !apple_rtkit_is_crashed(anv->rtk))
 		nvme_wait_freeze_timeout(&anv->ctrl);
@@ -2264,14 +2275,11 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 	 * removal sends it too. A failed SHN changes nothing: the CC.EN clear
 	 * below still runs.
 	 */
-	if ((READ_ONCE(anv->final_shutdown) ||
-	     (shutdown && anv->hw->shutdown_notify && READ_ONCE(anv->removing))) &&
-	    !apple_rtkit_is_crashed(anv->rtk)) {
-		ret = nvme_disable_ctrl(&anv->ctrl, true);
-		if (ret)
-			dev_warn(anv->dev, "shutdown notification failed: %d\n", ret);
-	}
-	ret = nvme_disable_ctrl(&anv->ctrl, false);
+	timeout_ms = apple_nvme_shn_timeout_ms(anv, shutdown, system_state, ktime_get());
+	ret = apple_nvme_send_shn(anv, timeout_ms);
+	if (ret)
+		dev_warn(anv->dev, "shutdown notification failed: %d\n", ret);
+	ret = apple_nvme_stop_ctrl(anv);
 	if (ret) {
 		apple_nvme_quarantine(anv, ret);
 		return ret;
@@ -2343,6 +2351,8 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 
 static int apple_nvme_disable(struct apple_nvme *anv, bool shutdown)
 {
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_disable, anv, shutdown);
+
 	if (!anv->hw->needs_ioq_registers) {
 		/* A quarantined controller keeps everything, as post-M4. */
 		if (apple_nvme_m5_retained(anv))
@@ -2761,7 +2771,7 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		anv->ctrl.ctrl_config =
 			readl(anv->mmio_nvme + NVME_REG_CC);
 		if (anv->ctrl.ctrl_config & NVME_CC_ENABLE) {
-			ret = nvme_disable_ctrl(&anv->ctrl, false);
+			ret = apple_nvme_stop_ctrl(anv);
 			if (ret)
 				goto out;
 			dev_dbg(anv->dev,
@@ -3152,7 +3162,11 @@ rtkit_ready:
 		}
 		nvme_wait_freeze(&anv->ctrl);
 	}
-	blk_mq_update_nr_hw_queues(&anv->tagset, anv->tagset.nr_hw_queues);
+	/*
+	 * The tagset queue count and map are fixed at probe (one default and
+	 * one poll context); skip blk_mq_update_nr_hw_queues() so resume/reset
+	 * does not tear down the I/O scheduler and reset queue/nr_requests.
+	 */
 	if (!READ_ONCE(anv->m5.rebuild_active)) {
 		nvme_unfreeze(&anv->ctrl);
 		if (anv->hw->m5_sleep)
@@ -3193,10 +3207,10 @@ rtkit_ready:
 
 out_remove_sq:
 	if (!anv->hw->needs_ioq_registers)
-		apple_nvme_remove_sq(anv);
+		apple_nvme_remove_sq(anv, 0);
 out_remove_cq:
 	if (!anv->hw->needs_ioq_registers)
-		apple_nvme_remove_cq(anv);
+		apple_nvme_remove_cq(anv, 0);
 out:
 	if (READ_ONCE(anv->m5.rebuild_active)) {
 		if (!phase_locked)
@@ -3494,13 +3508,11 @@ static int apple_nvme_attach_genpd(struct apple_nvme *anv)
 	if (pd_count <= 1)
 		return 0;
 
-	anv->pd_dev = devm_kcalloc(dev, pd_count, sizeof(*anv->pd_dev),
-				   GFP_KERNEL);
+	anv->pd_dev = devm_kzalloc_objs(dev, *anv->pd_dev, pd_count);
 	if (!anv->pd_dev)
 		return -ENOMEM;
 
-	anv->pd_link = devm_kcalloc(dev, pd_count, sizeof(*anv->pd_link),
-				    GFP_KERNEL);
+	anv->pd_link = devm_kzalloc_objs(dev, *anv->pd_link, pd_count);
 	if (!anv->pd_link)
 		return -ENOMEM;
 
@@ -3821,7 +3833,7 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	anv->ctrl.ns_features = anv->hw->ns_features;
 	ret = nvme_init_ctrl(&anv->ctrl, anv->dev, &nvme_ctrl_ops,
 			     NVME_QUIRK_SKIP_CID_GEN | NVME_QUIRK_IDENTIFY_CNS |
-			     NVME_QUIRK_ADMIN_PAGE_ALIGN | NVME_QUIRK_BROKEN_FUA |
+			     NVME_QUIRK_ADMIN_PAGE_ALIGN | NVME_QUIRK_NO_FUA |
 			     anv->hw->quirks);
 	if (ret) {
 		dev_err_probe(dev, ret, "Failed to initialize nvme_ctrl");
@@ -3883,10 +3895,6 @@ static int apple_nvme_sleep_last_stop(void *data)
 	return ret ? 1 : 0;
 }
 
-static void apple_nvme_keep_link_powered(struct apple_nvme *anv);
-
-#include "apple-m5-sleep.h"
-
 /*
  * A reset with the controller still enabled leaves ANS in a state the next boot stage
  * can't start again (no HELLO, warm or cold, until a power cycle). At a panic, do what
@@ -3920,10 +3928,41 @@ static int apple_nvme_panic_notify(struct notifier_block *nb, unsigned long acti
 	return NOTIFY_DONE;
 }
 
+static void apple_nvme_unlink_smc(void *data)
+{
+	device_link_del(data);
+}
+
+static void apple_nvme_link_smc(struct device *dev)
+{
+	struct device_node *smc_np;
+	struct platform_device *smc_pdev;
+	struct device_link *link;
+
+	smc_np = of_find_compatible_node(NULL, NULL, "apple,smc");
+	if (!smc_np)
+		return;
+
+	smc_pdev = of_find_device_by_node(smc_np);
+	of_node_put(smc_np);
+	if (!smc_pdev)
+		return;
+
+	link = device_link_add(dev, &smc_pdev->dev, DL_FLAG_STATELESS);
+	put_device(&smc_pdev->dev);
+	if (!link)
+		return;
+
+	if (devm_add_action_or_reset(dev, apple_nvme_unlink_smc, link))
+		dev_warn(dev, "could not register SMC device link cleanup\n");
+}
+
 static int apple_nvme_probe(struct platform_device *pdev)
 {
 	struct apple_nvme *anv;
 	int ret;
+
+	apple_nvme_link_smc(&pdev->dev);
 
 	anv = apple_nvme_alloc(pdev);
 	if (IS_ERR(anv))
@@ -4045,7 +4084,7 @@ static void apple_nvme_shutdown(struct platform_device *pdev)
 		apple_nvme_m5_fail_locked(anv, -ESHUTDOWN);
 		return;
 	}
-	WRITE_ONCE(anv->final_shutdown, true);
+	WRITE_ONCE(anv->final_shutdown_start, ktime_get());
 	apple_nvme_set_reset_ready(anv, false);
 	flush_delayed_work(&anv->flush_dwork);
 	if (apple_nvme_disable(anv, true))
@@ -4226,6 +4265,8 @@ static int apple_nvme_resume(struct device *dev)
 			apple_sleep_coproc_set_ready(dev, false);
 		if (anv->s2idle_power_off) {
 			apple_sleep_s2idle_arm_ans(dev, false);
+			if (anv->sart)
+				apple_sart_discard_early(anv->sart);
 			anv->s2idle_power_off = false;
 		}
 		anv->sleep_idled = false;
@@ -4270,7 +4311,7 @@ static int apple_nvme_resume(struct device *dev)
  * domains on the awake path so that genpd leaves those domains powered
  * until resume.
  */
-static void apple_nvme_keep_link_powered(struct apple_nvme *anv)
+void apple_nvme_keep_link_powered(struct apple_nvme *anv)
 {
 	int i;
 
@@ -4361,20 +4402,44 @@ static int apple_nvme_sleep_send_shn(struct apple_nvme *anv)
 	return ret;
 }
 
+/*
+ * Pre-M4: ANS didn't follow into the sleep, which is refused. No resume
+ * follows, and the controller is off with its queues frozen, so ANS starts
+ * again now, from its reset. @idled: it may be in IDLE, with its SART gated
+ * and its buffers kept. If it acknowledged nothing, it still counts as on, and
+ * the reset work shuts it down first: leave it running for that.
+ */
+static void apple_nvme_restart_refused(struct apple_nvme *anv, bool idled)
+{
+	if (!apple_nvme_ans_running(anv))
+		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+	if (idled) {
+		if (anv->hw->warm_sleep)
+			WRITE_ONCE(anv->t8122_warm_refused, true);
+		WRITE_ONCE(anv->fw_sleep_restart, true);
+	}
+	nvme_reset_ctrl(&anv->ctrl);
+}
+
 static int apple_nvme_suspend(struct device *dev)
 {
 	struct apple_nvme *anv = dev_get_drvdata(dev);
 	bool s2idle_pwroff = false;
 	bool do_shn = false;
+	enum nvme_ctrl_state state;
 	int ret;
 
 	if (anv->hw->m5_sleep && pm_suspend_target_state == PM_SUSPEND_MEM &&
 	    pm_suspend_via_firmware())
 		return apple_nvme_m5_prepare(anv);
 
+	/* A sleep right after a wake, as from a dark wake: let that reset finish first. */
+	flush_work(&anv->ctrl.reset_work);
+	state = nvme_ctrl_state(&anv->ctrl);
+	if (state == NVME_CTRL_RESETTING || state == NVME_CTRL_CONNECTING)
+		return -EBUSY;
+
 	if (anv->hw->needs_ioq_registers) {
-		/* A sleep right after a wake, as from a dark wake: let that reset finish first. */
-		flush_work(&anv->ctrl.reset_work);
 		anv->sleep_stop = apple_nvme_sleep_wanted(anv);
 		anv->s2idle_power_off = false;
 		s2idle_pwroff = !anv->sleep_stop && apple_nvme_s2idle_power_off_wanted(anv);
@@ -4439,7 +4504,7 @@ static int apple_nvme_suspend(struct device *dev)
 		return 0;
 	}
 
-	if (apple_rtkit_is_running(anv->rtk)) {
+	if (apple_nvme_ans_running(anv)) {
 		if (anv->hw->warm_sleep &&
 		    pm_suspend_target_state == PM_SUSPEND_MEM &&
 		    pm_suspend_via_firmware() &&
@@ -4457,9 +4522,7 @@ static int apple_nvme_suspend(struct device *dev)
 			ret = apple_rtkit_idle(anv->rtk);
 			if (ret) {
 				dev_err(dev, "ANS warm idle failed: %d\n", ret);
-				/* No resume follows: drop the snapshot, it's still live. */
-				if (anv->sart)
-					apple_sart_restore_early(anv->sart);
+				apple_nvme_restart_refused(anv, true);
 				return ret;
 			}
 			writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
@@ -4492,13 +4555,14 @@ static int apple_nvme_suspend(struct device *dev)
 			ret = apple_nvme_rtkit_shutdown(anv);
 		}
 
-		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
-		/* Refused here, so no resume follows: ANS starts again now, from its reset. */
-		if (ret && anv->fw_sleep_idled) {
+		if (ret) {
+			bool idled = anv->fw_sleep_idled;
+
 			anv->fw_sleep_idled = false;
-			WRITE_ONCE(anv->fw_sleep_restart, true);
-			nvme_reset_ctrl(&anv->ctrl);
+			apple_nvme_restart_refused(anv, idled);
+			return ret;
 		}
+		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 	}
 
 	return ret;
@@ -4527,17 +4591,7 @@ static int apple_nvme_suspend_late(struct device *dev)
  */
 static bool apple_nvme_can_adopt_restored_rtkit(struct apple_nvme *anv)
 {
-	u32 csts;
-
-	if (!(readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL) &
-	      APPLE_ANS_COPROC_CPU_CONTROL_RUN) ||
-	    readl(anv->mmio_nvme + APPLE_ANS_BOOT_STATUS) != APPLE_ANS_BOOT_STATUS_OK)
-		return false;
-	csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
-	if (csts & NVME_CSTS_CFS)
-		return false;
-	return !(readl(anv->mmio_nvme + NVME_REG_CC) & NVME_CC_ENABLE) &&
-	       !(csts & NVME_CSTS_RDY);
+	return apple_nvme_readiness(anv) == APPLE_NVME_DISABLED;
 }
 
 static int apple_nvme_restore_post_m4(struct apple_nvme *anv)
@@ -4730,6 +4784,8 @@ static const struct apple_nvme_hw apple_nvme_t6040_hw = {
  */
 static const struct apple_nvme_hw apple_nvme_t6050_hw = {
 	.m5_sleep = &apple_nvme_t6050_sleep_policy,
+	/* Leave 10 s of the default 30 s WD2 interval for platform poweroff. */
+	.poweroff_budget_ms = 20000,
 	.has_lsq_nvmmu = true,
 	.has_separate_nvmmu = true,
 	.needs_ioq_registers = true,

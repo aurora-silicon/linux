@@ -37,6 +37,7 @@ pub(crate) const ADDRESS_WINDOWS: [u64; 3] = [0xffff_0000_0000, 0x70_0000_0000, 
 
 const UMA_BLOCK_LIST_BYTES: usize = 0x4000;
 const UMA_MAX_USCS: u32 = 128;
+const UMA_MAX_DIR_LANES: u32 = 256;
 const COMPUTE_TGMEM_POLICY: u32 = 12;
 
 macro_rules! wr {
@@ -98,16 +99,17 @@ pub(crate) struct UmaPlan {
     pub(crate) dir_bytes: u64,
     pub(crate) dir_resv: u64,
     pub(crate) dir_gpu_off: u64,
-    pub(crate) init_pages: u32,
     pub(crate) block_list_off: usize,
     pub(crate) table_bytes: usize,
 }
 
 impl UmaPlan {
     /// Derive the 16 KiB-aligned sparse UMA directory and 1 MiB-aligned table span
-    /// for `uscs` live shader cores. Returns `EINVAL` if `uscs` is unsupported.
-    pub(crate) fn for_uscs(uscs: u32) -> Result<Self> {
-        if uscs == 0 || uscs > UMA_MAX_USCS {
+    /// for `uscs` live shader cores spanning `dir_lanes` SMA directory lanes
+    /// (covering sparse 16-bit cluster lanes in the hardware SMA enable mask).
+    /// Returns `EINVAL` if `uscs` or `dir_lanes` is unsupported.
+    pub(crate) fn for_topology(uscs: u32, dir_lanes: u32) -> Result<Self> {
+        if uscs == 0 || uscs > UMA_MAX_USCS || dir_lanes < uscs || dir_lanes > UMA_MAX_DIR_LANES {
             return Err(EINVAL);
         }
         let page = PAGE_SIZE as u64;
@@ -115,7 +117,7 @@ impl UmaPlan {
         let per_usc_units = units_64k.div_ceil(uscs);
         let raw_stride = u64::from(per_usc_units.checked_mul(512).ok_or(EINVAL)?);
         let dir_stride = (raw_stride.checked_add(page - 1).ok_or(EINVAL)?) & !(page - 1);
-        let dir_bytes = dir_stride.checked_mul(u64::from(uscs)).ok_or(EINVAL)?;
+        let dir_bytes = dir_stride.checked_mul(u64::from(dir_lanes)).ok_or(EINVAL)?;
         let dir_resv = dir_bytes.checked_add(page).ok_or(EINVAL)?;
         let block_list_off = usize::try_from(dir_resv).map_err(|_| EINVAL)?;
         let raw_table = block_list_off.checked_add(UMA_BLOCK_LIST_BYTES).ok_or(EINVAL)?;
@@ -129,19 +131,9 @@ impl UmaPlan {
             dir_bytes,
             dir_resv,
             dir_gpu_off: page - 0x400,
-            init_pages: uscs + 1,
             block_list_off,
             table_bytes,
         })
-    }
-
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn page_offset(&self, idx: u32) -> Option<u64> {
-        if idx >= self.init_pages {
-            return None;
-        }
-        let off = self.dir_stride.checked_mul(u64::from(idx))?;
-        (off.checked_add(PAGE_SIZE as u64)? <= self.dir_resv).then_some(off)
     }
 }
 
@@ -171,6 +163,18 @@ pub(crate) fn sma_masks_from_topology(
         words[idx / 4] |= lane << ((idx % 4) * 16);
     }
     words
+}
+
+/// Number of UMA directory lanes required to cover every active bit position in
+/// the four 64-bit HAL400 SMA enable words (`highest_set_bit + 1`, or `0` if empty).
+pub(crate) fn sma_dir_lanes(sma: [u64; 4]) -> u32 {
+    for word_idx in (0..4).rev() {
+        let w = sma[word_idx];
+        if w != 0 {
+            return (word_idx as u32) * 64 + (64 - w.leading_zeros());
+        }
+    }
+    0
 }
 
 #[inline]
@@ -210,20 +214,6 @@ pub(crate) fn pack_uma_desc(
         le64(ctrl, 0x6c),
         le64(ctrl, 0x74),
     ]
-}
-
-/// Check HAL400 parameter-buffer page-list GPU VA constraints (128-byte aligned,
-/// bit 42 clear, inside `[0x10_0000_0000, 0x80_0000_0000)`).
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) const fn pb_row_va_valid(va: u64) -> bool {
-    va >= 0x10_0000_0000 && va < 0x80_0000_0000 && (va & 0x7f) == 0 && (va & (1u64 << 42)) == 0
-}
-
-/// Decode the parameter-buffer page-list GPU VA from a hardware PB row.
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) const fn pb_row_decode_va(row: [u32; 4]) -> u64 {
-    let seg = ((row[1] >> 28) & 7) as u64;
-    ((seg + 1) << 36) | (((row[0] & !7) as u64) << 4)
 }
 
 /// Maximum render viewport width/height accepted by the HAL400 deflake buffer.
@@ -552,8 +542,9 @@ fn compute_descriptor(d: ComputeDemand) -> Option<[u32; 23]> {
 pub(crate) fn plan_compute_uapi(
     raw: &uapi::drm_aurora_g18_compute_resources,
     uscs: u32,
+    dir_lanes: u32,
 ) -> Result<crate::resources::ComputePlan> {
-    if uscs == 0 || uscs > UMA_MAX_USCS {
+    if uscs == 0 || uscs > UMA_MAX_USCS || dir_lanes < uscs || dir_lanes > UMA_MAX_DIR_LANES {
         return Err(EINVAL);
     }
     let demand = ComputeDemand::from_uapi(raw).ok_or(EINVAL)?;
@@ -613,7 +604,7 @@ pub(crate) fn plan_compute_uapi(
         return Err(EOPNOTSUPP);
     }
     let blocks = usize::try_from(ideal_bytes / (UMA_BLOCK_BYTES as u64)).map_err(|_| ENOSPC)?;
-    let geometry = crate::resources::PoolGeometry::g18(blocks, uscs)?;
+    let geometry = crate::resources::PoolGeometry::g18(blocks, uscs, dir_lanes)?;
     let header_u32 = header as u32;
     let sma_units = u32::try_from(reserved).map_err(|_| ENOSPC)?;
     Ok(crate::resources::ComputePlan {
@@ -630,7 +621,65 @@ pub(crate) fn plan_compute_uapi(
     })
 }
 
-const G18_RENDER_SCRATCH_MAX_TILE_BYTES: u32 = 8192;
+/// Add per-USC Gen2 ray-query SCS storage to an already-planned HAL400 compute plan.
+#[inline(never)]
+pub(crate) fn add_compute_scs_to_plan(
+    plan: &mut crate::resources::ComputePlan,
+    scs_pages: u16,
+    auxiliary_pages: u32,
+    uscs: u32,
+    dir_lanes: u32,
+) -> Result {
+    if scs_pages == 0 {
+        return Ok(());
+    }
+    if uscs == 0 || uscs > UMA_MAX_USCS || dir_lanes < uscs || dir_lanes > UMA_MAX_DIR_LANES
+        || auxiliary_pages > 0x3ff || scs_pages.div_ceil(256) > 0xf
+    {
+        return Err(EINVAL);
+    }
+    let small = u64::from(scs_pages);
+    let per_core_pages = small
+        .checked_add(small.div_ceil(256))
+        .and_then(|v| v.checked_add(u64::from(auxiliary_pages.max(8))))
+        .ok_or(ENOSPC)?;
+    let scs_kib = per_core_pages.checked_mul(4).ok_or(ENOSPC)?;
+    let uscs64 = u64::from(uscs);
+    let max_chunks = (UMA_MAX_BYTES / 0x1_0000 / uscs64) * 64;
+    let chunk_demand = u64::from(plan.g18.chunk_demand)
+        .checked_add(scs_kib)
+        .ok_or(ENOSPC)?;
+    let reserved = u64::from(plan.g18.sma_units);
+    let header = u64::from(plan.g18.register_pair[1]);
+    let chunks = chunk_demand
+        .checked_add(reserved)
+        .and_then(|v| v.checked_add(header))
+        .and_then(|v| v.checked_add(3 + 63))
+        .map(|v| v & !63)
+        .ok_or(ENOSPC)?;
+    if chunks > max_chunks {
+        return Err(ENOSPC);
+    }
+    let bytes = chunks
+        .checked_mul(uscs64 * 1024)
+        .and_then(|v| v.checked_add(COMPUTE_PLAN_ALIGN_BYTES - 1))
+        .map(|v| v & !(COMPUTE_PLAN_ALIGN_BYTES - 1))
+        .ok_or(ENOSPC)?;
+    if bytes == 0 || bytes > UMA_MAX_BYTES {
+        return Err(ENOSPC);
+    }
+    let blocks = usize::try_from(bytes / (UMA_BLOCK_BYTES as u64)).map_err(|_| ENOSPC)?;
+    plan.geometry = crate::resources::PoolGeometry::g18(blocks, uscs, dir_lanes)?;
+    plan.ideal_bytes = plan.ideal_bytes.max(bytes);
+    plan.minimum_bytes = plan
+        .minimum_bytes
+        .max(per_core_pages.checked_mul(4096 * uscs64).ok_or(ENOSPC)?);
+    plan.g18.chunk_demand = u32::try_from(chunk_demand).map_err(|_| ENOSPC)?;
+    Ok(())
+}
+
+const G18_RENDER_SCRATCH_MAX_TILE_BYTES: u32 = 131072;
+const G18_RENDER_SCRATCH_MAX_MSAA_TILE_BYTES: u32 = 98304;
 
 #[derive(Clone, Copy)]
 struct GraphicsProgram {
@@ -677,20 +726,23 @@ fn size_render_stage(
     desc: &[u32; 23],
     minimum: bool,
     uscs: u32,
+    floor_word: u64,
 ) -> Result<RenderStageSizing> {
     let d = desc.map(u64::from);
     let h = &d[8..16];
-    let header = h.iter().sum::<u64>()
+    let header = (h.iter().sum::<u64>()
         + d[16]
         + ((h[1] + 131) >> 7)
         + ((h[2] + h[3] + 127) >> 7)
         + ((h[4] + h[5] + 127) >> 7)
-        + ((h[6] + h[2] + h[7] + d[16] + 127) >> 7);
+        + ((h[6] + h[2] + h[7] + d[16] + 127) >> 7))
+        .max(floor_word >> 16);
     let (first, counter) = if minimum {
         (d[1], d[0] + d[19])
     } else {
         (d[5], d[4] + d[1] + d[19])
     };
+    let first = first.max(floor_word & 0xffff);
     let uscs64 = u64::from(uscs);
     let max_chunks = (UMA_MAX_BYTES / 0x1_0000 / uscs64) * 64;
     let chunks = (counter + header + 3 + 63) & !63;
@@ -726,8 +778,8 @@ fn render_scratch_descriptors(
             *a = (*a).max(*b);
         }
     }
-    let kib = (tile_bytes + 1023) / 1024;
-    let pages = (tile_bytes + 8191) / 8192;
+    let kib = tile_bytes.div_ceil(1024);
+    let pages = tile_bytes.div_ceil(8192);
     let mut passed = main;
     passed[0x44 / 4] = passed[0x44 / 4].checked_add(kib)?;
     passed[0x84 / 4] = passed[0x84 / 4].checked_add(kib.checked_mul(11)?)?;
@@ -755,19 +807,30 @@ pub(crate) fn plan_render_scratch_uapi(
     if uscs == 0 || uscs > UMA_MAX_USCS {
         return Err(EINVAL);
     }
-    if pkt.samples != 1
-        || pkt.layers != 1
-        || pkt.utile_width_px != 32
-        || pkt.utile_height_px != 32
+    if !matches!(pkt.samples, 1 | 2 | 4)
+        || pkt.layers == 0
+        || !matches!(
+            (pkt.utile_width_px, pkt.utile_height_px),
+            (16, 16) | (32, 16) | (32, 32)
+        )
     {
-        return Err(EOPNOTSUPP);
+        return Err(EINVAL);
     }
-    let tile_bytes = 32u32 * 32u32 * u32::from(pkt.sample_size_bytes);
+    let tile_bytes = u32::from(pkt.utile_width_px)
+        .checked_mul(u32::from(pkt.utile_height_px))
+        .and_then(|v| v.checked_mul(u32::from(pkt.samples)))
+        .and_then(|v| v.checked_mul(u32::from(pkt.sample_size_bytes)))
+        .ok_or(EINVAL)?;
+    let max_tile_bytes = if pkt.samples > 1 {
+        G18_RENDER_SCRATCH_MAX_MSAA_TILE_BYTES
+    } else {
+        G18_RENDER_SCRATCH_MAX_TILE_BYTES
+    };
     if raw.version != 1
         || raw.flags != 3
         || raw.reserved != [0; 4]
         || tile_bytes == 0
-        || tile_bytes > G18_RENDER_SCRATCH_MAX_TILE_BYTES
+        || tile_bytes > max_tile_bytes
     {
         return Err(EINVAL);
     }
@@ -806,13 +869,23 @@ pub(crate) fn plan_render_scratch_uapi(
     }
     let (ta_desc, d3_desc) =
         render_scratch_descriptors(vertex, fragment, &tiles, tile_bytes).ok_or(EINVAL)?;
+    /*
+     * Multisampled renders require at least the native MSAA4 fragment size
+     * class/count floor (`MSAA4_FRAGMENT_RESOURCE_WORD`); below it small
+     * 8B/16B MSAA passes fault into firmware recovery.
+     */
+    let fs_floor = if pkt.samples > 1 {
+        MSAA4_FRAGMENT_RESOURCE_WORD
+    } else {
+        0
+    };
     let ideal = [
-        size_render_stage(&ta_desc, false, uscs)?,
-        size_render_stage(&d3_desc, false, uscs)?,
+        size_render_stage(&ta_desc, false, uscs, 0)?,
+        size_render_stage(&d3_desc, false, uscs, fs_floor)?,
     ];
     let minimum = [
-        size_render_stage(&ta_desc, true, uscs)?,
-        size_render_stage(&d3_desc, true, uscs)?,
+        size_render_stage(&ta_desc, true, uscs, 0)?,
+        size_render_stage(&d3_desc, true, uscs, fs_floor)?,
     ];
     let owned_bytes = (DEFAULT_RENDER_BLOCKS as u64) * (UMA_BLOCK_BYTES as u64);
     let owned_chunks = RENDER_CHUNK_COUNTERS[1];

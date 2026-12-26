@@ -10,12 +10,12 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def body(file, name):
     s = (ROOT / file).read_text()
-    pos = re.search(r'^(?:static )?(?:void|bool|int) ' + name + r'\(', s, re.M).start()
+    pos = re.search(r'^(?:static |VISIBLE_IF_KUNIT )?(?:void|bool|int) ' + name + r'\(', s, re.M).start()
     pos = s.index(name + '(', pos)
     start = s.rfind('\n', 0, s.rfind('\n', 0, pos)) + 1
     # Return types of these routines live on one line with the signature.
     start = s.rfind('\n', 0, pos) + 1
-    return s[start:s.index('\n}', pos)+2]
+    return s[start:s.index('\n}', pos)+2].removeprefix('VISIBLE_IF_KUNIT ')
 
 pre = r'''
 #include <assert.h>
@@ -168,12 +168,12 @@ pre = pre.replace('struct ext26_control { struct dcpext26_exchange',life+'\nstru
 code = pre + '\n' + '\n'.join([
  body('drivers/gpu/drm/apple/afk.c','afk_host_idle'),
  body('drivers/gpu/drm/apple/iomfb.c','iomfb_ext26_backing_fresh'),
- body('drivers/gpu/drm/apple/iomfb_h17p.c','ext26_control_signal'),
- body('drivers/gpu/drm/apple/iomfb_h17p.c','iomfb_ext26_control_complete'),
- body('drivers/gpu/drm/apple/dcp.c','dcp_external_stop_locked')]) + checks
-# dcp.c has a forward declaration; select the actual definition.
-s=(ROOT/'drivers/gpu/drm/apple/dcp.c').read_text();pos=s.index('static int dcp_external_stop_locked(struct apple_dcp *dcp, u64 generation)\n{');actual=s[pos:s.index('\n}',pos)+2]
-code=code[:code.index('static int dcp_external_stop_locked')] + body('drivers/gpu/drm/apple/dcp.c','dcp_external_withdraw_dptx_locked') + '\n' + actual + '\n' + body('drivers/gpu/drm/apple/dcp.c','dcp_external_start_locked') + checks
+ body('drivers/gpu/drm/apple/iomfb_ext26.inc','ext26_control_signal'),
+ body('drivers/gpu/drm/apple/iomfb_ext26.inc','iomfb_ext26_control_complete'),
+ body('drivers/gpu/drm/apple/dcp-ext-link.c','dcp_external_withdraw_dptx_locked'),
+ body('drivers/gpu/drm/apple/dcp-ext-link.c','dcp_external_stop_locked'),
+ body('drivers/gpu/drm/apple/dcp-ext-link.c','dcp_external_start_locked')]) + checks
+s=(ROOT/'drivers/gpu/drm/apple/dcp.c').read_text()
 # Execute the native branches of the actual PM hooks, preserving their returns.
 def native_branch(name):
     pos=s.index('static '+('void' if name.endswith('complete') else 'int')+' '+name+'(')

@@ -80,6 +80,7 @@ struct dwc3 {
     struct usb_gadget *gadget;
     void *gadget_driver;
     bool dis_u3_susphy_quirk;
+    bool dis_u2_susphy_quirk;
     bool softconnect;
     bool pullups_connected;
     bool gadget_suspended;
@@ -106,7 +107,7 @@ struct dwc3_apple {
     struct completion sleep_stop_done;
     bool sleep_deep, core_active, core_exit_pending, reset_pending, shutting_down, sleep_dead;
     bool sleep_role_pending, sleep_stopped, sleep_stay_stopped, sleep_tunnel, sleep_in_place, sleep_restart, fixed_hub;
-    bool host_only, dt_dis_u3_susphy, sleep_ddr, sleep_phy_pending, sleep_phy_wait, ss_retry;
+    bool host_only, dt_dis_u3_susphy, dt_dis_u2_susphy, sleep_ddr, sleep_phy_pending, sleep_phy_wait, ss_retry;
     bool sleep_gadget_off, sleep_syscore, sleep_t6050, ss_diag_only, sleep_hibernate;
     unsigned sleep_guid;
     struct work_struct sleep_tunnel_work, sleep_stop_work;
@@ -235,6 +236,7 @@ static int udc_activate(struct usb_gadget *g)
 }
 static void dwc3_gadget_exit(struct dwc3 *d) { assert(A.lock); d->gadget->freed = true; gadget_exits++; }
 static void dwc3_host_exit(struct dwc3 *d) { (void)d; }
+static void dwc3_apple_host_exit(struct dwc3_apple *a) { a->dwc.dis_u2_susphy_quirk = a->dt_dis_u2_susphy; dwc3_host_exit(&a->dwc); }
 static void apple_sleep_usb_slp_ddr(bool on) { (void)on; }
 static int dwc3_apple_core_stop(struct dwc3_apple *a) { a->core_active = false; return 0; }
 static int dwc3_apple_init(struct dwc3_apple *a, enum dwc3_apple_state s)

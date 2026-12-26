@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
  * J716c deep sleep: the sleep controller with the J714s's T6050 entry and wake
- * (apple,t6050-j716c-sleep), enabled, and the devices' settings for the sleep
+ * (apple,t6050-max-sleep), enabled, and the devices' settings for the sleep
  * (t6050-j716c-sleep-devices.dtsi: GAPF slices, router binding, panel size, port controller
  * flags and the display coprocessors' sleep arguments).
  *
@@ -16,7 +16,6 @@
 #include "t6050-j716c-sleep-devices.dtsi"
 
 &sleep {
-	compatible = "apple,t6050-j716c-sleep", "apple,t6050-sleep";
 	status = "okay";
 	/* The commit window's schedule, in us before the sleep timer, step by step */
 	/* The commit window: from the SMC's idle notice to the timer */

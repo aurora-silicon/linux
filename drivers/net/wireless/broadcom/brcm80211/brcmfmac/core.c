@@ -25,6 +25,7 @@
 #include "p2p.h"
 #include "pno.h"
 #include "cfg80211.h"
+#include "btcoex.h"
 #include "fwil.h"
 #include "feature.h"
 #include "proto.h"
@@ -116,18 +117,13 @@ int brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
 	}
 
 	if (enable)
-		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_SNOOP |
-		       BRCMF_ARP_OL_PEER_AUTO_REPLY;
+		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_PEER_AUTO_REPLY;
 	else
 		mode = 0;
 
 	/* Try to set and enable ARP offload feature, this may fail, then it  */
 	/* is simply not supported and err 0 will be returned                 */
 	err = brcmf_fil_iovar_int_set(ifp, "arp_ol", mode);
-	if (err && (mode & BRCMF_ARP_OL_SNOOP)) {
-		mode &= ~BRCMF_ARP_OL_SNOOP;
-		err = brcmf_fil_iovar_int_set(ifp, "arp_ol", mode);
-	}
 	if (err) {
 		ret = err;
 		brcmf_dbg(TRACE, "failed to set ARP offload mode to 0x%x, err = %d\n",
@@ -254,12 +250,78 @@ static void _brcmf_set_multicast_list(struct work_struct *work)
 }
 
 #if IS_ENABLED(CONFIG_IPV6)
+static u8 brcmf_ndtable_snapshot(struct brcmf_if *ifp, struct in6_addr *addrs)
+{
+	unsigned long flags;
+	u8 count;
+
+	spin_lock_irqsave(&ifp->ndoffload_lock, flags);
+	count = min_t(u8, ifp->ipv6addr_idx, NDOL_MAX_ENTRIES);
+	memcpy(addrs, ifp->ipv6_addr_tbl, count * sizeof(*addrs));
+	spin_unlock_irqrestore(&ifp->ndoffload_lock, flags);
+
+	return count;
+}
+
+static bool brcmf_ndtable_update_addr(struct brcmf_if *ifp,
+				      const struct in6_addr *addr,
+				      unsigned long action)
+{
+	struct in6_addr *table = ifp->ipv6_addr_tbl;
+	unsigned long flags;
+	bool changed = false;
+	u8 count, i;
+
+	if (ipv6_addr_any(addr))
+		return false;
+
+	spin_lock_irqsave(&ifp->ndoffload_lock, flags);
+	count = min_t(u8, ifp->ipv6addr_idx, NDOL_MAX_ENTRIES);
+	for (i = 0; i < count; i++)
+		if (ipv6_addr_equal(addr, &table[i]))
+			break;
+
+	switch (action) {
+	case NETDEV_UP:
+		if (i == count) {
+			if (count < NDOL_MAX_ENTRIES) {
+				table[count] = *addr;
+				ifp->ipv6addr_idx = count + 1;
+			} else {
+				memmove(&table[0], &table[1],
+					(NDOL_MAX_ENTRIES - 1) * sizeof(*table));
+				table[NDOL_MAX_ENTRIES - 1] = *addr;
+				ifp->ipv6addr_idx = NDOL_MAX_ENTRIES;
+			}
+			changed = true;
+		}
+		break;
+	case NETDEV_DOWN:
+		if (i < count) {
+			if (i < count - 1)
+				memmove(&table[i], &table[i + 1],
+					(count - 1 - i) * sizeof(*table));
+			memset(&table[count - 1], 0, sizeof(table[count - 1]));
+			ifp->ipv6addr_idx = count - 1;
+			changed = true;
+		}
+		break;
+	default:
+		break;
+	}
+	spin_unlock_irqrestore(&ifp->ndoffload_lock, flags);
+
+	return changed;
+}
+
 static void _brcmf_update_ndtable(struct work_struct *work)
 {
 	struct brcmf_if *ifp = container_of(work, struct brcmf_if,
 					    ndoffload_work);
 	struct brcmf_pub *drvr = ifp->drvr;
-	int i, ret;
+	struct in6_addr addrs[NDOL_MAX_ENTRIES];
+	u8 count, i;
+	int ret;
 
 	/* clear the table in firmware */
 	ret = brcmf_fil_iovar_data_set(ifp, "nd_hostip_clear", NULL, 0);
@@ -268,9 +330,10 @@ static void _brcmf_update_ndtable(struct work_struct *work)
 		return;
 	}
 
-	for (i = 0; i < ifp->ipv6addr_idx; i++) {
+	count = brcmf_ndtable_snapshot(ifp, addrs);
+	for (i = 0; i < count; i++) {
 		ret = brcmf_fil_iovar_data_set(ifp, "nd_hostip",
-					       &ifp->ipv6_addr_tbl[i],
+					       &addrs[i],
 					       sizeof(struct in6_addr));
 		if (ret)
 			bphy_err(drvr, "add nd ip err %d\n", ret);
@@ -547,11 +610,15 @@ void brcmf_netif_mon_rx(struct brcmf_if *ifp, struct sk_buff *skb)
 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MONITOR_FMT_RADIOTAP)) {
 		/* Do nothing */
 	} else if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MONITOR_FMT_HW_RX_HDR)) {
-		struct wlc_d11rxhdr *wlc_rxhdr = (struct wlc_d11rxhdr *)skb->data;
+		struct wlc_d11rxhdr *wlc_rxhdr;
 		struct ieee80211_radiotap_header *radiotap;
 		unsigned int offset;
 		u16 RxStatus1;
 
+		if (!pskb_may_pull(skb, sizeof(*wlc_rxhdr)))
+			goto drop;
+
+		wlc_rxhdr = (struct wlc_d11rxhdr *)skb->data;
 		RxStatus1 = le16_to_cpu(wlc_rxhdr->rxhdr.RxStatus1);
 
 		offset = sizeof(struct wlc_d11rxhdr);
@@ -562,25 +629,35 @@ void brcmf_netif_mon_rx(struct brcmf_if *ifp, struct sk_buff *skb)
 			offset += 2;
 		offset += D11_PHY_HDR_LEN;
 
+		if (skb->len < offset + 4 || !pskb_may_pull(skb, offset))
+			goto drop;
 		skb_pull(skb, offset);
+
+		/* TODO: 4 bytes with receive status? */
+		if (pskb_trim(skb, skb->len - 4))
+			goto drop;
+
+		if (skb_cow_head(skb, sizeof(*radiotap)))
+			goto drop;
 
 		/* TODO: use RX header to fill some radiotap data */
 		radiotap = skb_push(skb, sizeof(*radiotap));
 		memset(radiotap, 0, sizeof(*radiotap));
 		radiotap->it_len = cpu_to_le16(sizeof(*radiotap));
-
-		/* TODO: 4 bytes with receive status? */
-		skb->len -= 4;
 	} else {
 		struct ieee80211_radiotap_header *radiotap;
+
+		/* TODO: 4 bytes with receive status? */
+		if (skb->len < 4 || pskb_trim(skb, skb->len - 4))
+			goto drop;
+
+		if (skb_cow_head(skb, sizeof(*radiotap)))
+			goto drop;
 
 		/* TODO: use RX status to fill some radiotap data */
 		radiotap = skb_push(skb, sizeof(*radiotap));
 		memset(radiotap, 0, sizeof(*radiotap));
 		radiotap->it_len = cpu_to_le16(sizeof(*radiotap));
-
-		/* TODO: 4 bytes with receive status? */
-		skb->len -= 4;
 	}
 
 	skb->dev = ifp->ndev;
@@ -589,6 +666,14 @@ void brcmf_netif_mon_rx(struct brcmf_if *ifp, struct sk_buff *skb)
 	skb->protocol = htons(ETH_P_802_2);
 
 	brcmf_netif_rx(ifp, skb);
+	return;
+
+drop:
+	if (ifp->ndev) {
+		ifp->ndev->stats.rx_errors++;
+		ifp->ndev->stats.rx_dropped++;
+	}
+	brcmu_pkt_buf_free_skb(skb);
 }
 
 static int brcmf_rx_hdrpull(struct brcmf_pub *drvr, struct sk_buff *skb,
@@ -787,7 +872,24 @@ static int brcmf_netdev_stop_awdl(struct net_device *ndev)
 	return 0;
 }
 
+/*
+ * The interface is freed once its netdev is unregistered. The notifiers for the
+ * unregistration still look it up by its index, nobody may do so after them.
+ */
+static void brcmf_netdev_uninit_unlist(struct net_device *ndev)
+{
+	struct brcmf_if *ifp = netdev_priv(ndev);
+	struct brcmf_pub *drvr = ifp->drvr;
+
+	if (drvr->iflist[ifp->bsscfgidx] != ifp)
+		return;
+	if (drvr->if2bss[ifp->ifidx] == ifp->bsscfgidx)
+		drvr->if2bss[ifp->ifidx] = BRCMF_BSSIDX_INVALID;
+	drvr->iflist[ifp->bsscfgidx] = NULL;
+}
+
 static const struct net_device_ops brcmf_netdev_ops_awdl = {
+	.ndo_uninit = brcmf_netdev_uninit_unlist,
 	.ndo_open = brcmf_netdev_open_awdl,
 	.ndo_stop = brcmf_netdev_stop_awdl,
 	.ndo_start_xmit = brcmf_netdev_start_xmit,
@@ -800,6 +902,7 @@ static void brcmf_netdev_uninit(struct net_device *ndev)
 
 	cancel_work_sync(&ifp->multicast_work);
 	cancel_work_sync(&ifp->ndoffload_work);
+	brcmf_netdev_uninit_unlist(ndev);
 }
 
 static const struct net_device_ops brcmf_netdev_ops_pri = {
@@ -878,6 +981,8 @@ int brcmf_net_attach(struct brcmf_if *ifp, bool locked)
 	return 0;
 
 fail:
+	if (drvr->if2bss[ifp->ifidx] == ifp->bsscfgidx)
+		drvr->if2bss[ifp->ifidx] = BRCMF_BSSIDX_INVALID;
 	drvr->iflist[ifp->bsscfgidx] = NULL;
 	ndev->netdev_ops = NULL;
 	return -EBADE;
@@ -1038,6 +1143,7 @@ static netdev_tx_t brcmf_net_p2p_start_xmit(struct sk_buff *skb,
 }
 
 static const struct net_device_ops brcmf_netdev_ops_p2p = {
+	.ndo_uninit = brcmf_netdev_uninit_unlist,
 	.ndo_open = brcmf_net_p2p_open,
 	.ndo_stop = brcmf_net_p2p_stop,
 	.ndo_start_xmit = brcmf_net_p2p_start_xmit
@@ -1067,6 +1173,8 @@ static int brcmf_net_p2p_attach(struct brcmf_if *ifp)
 	return 0;
 
 fail:
+	if (drvr->if2bss[ifp->ifidx] == ifp->bsscfgidx)
+		drvr->if2bss[ifp->ifidx] = BRCMF_BSSIDX_INVALID;
 	ifp->drvr->iflist[ifp->bsscfgidx] = NULL;
 	ndev->netdev_ops = NULL;
 	return -EBADE;
@@ -1128,6 +1236,7 @@ struct brcmf_if *brcmf_add_if(struct brcmf_pub *drvr, s32 bsscfgidx, s32 ifidx,
 
 	init_waitqueue_head(&ifp->pend_8021x_wait);
 	spin_lock_init(&ifp->netif_stop_lock);
+	spin_lock_init(&ifp->ndoffload_lock);
 
 	if (mac_addr != NULL)
 		memcpy(ifp->mac_addr, mac_addr, ETH_ALEN);
@@ -1152,6 +1261,9 @@ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d, ifidx=%d\n", bsscfgidx,
 		  ifp->ifidx);
 	ifidx = ifp->ifidx;
+
+	if (drvr->config && ifp->vif)
+		brcmf_btcoex_vif_removed(drvr->config, ifp->vif);
 
 	if (ifp->ndev) {
 		if (bsscfgidx == 0) {
@@ -1312,8 +1424,6 @@ static int brcmf_inet6addr_changed(struct notifier_block *nb,
 					      inet6addr_notifier);
 	struct inet6_ifaddr *ifa = data;
 	struct brcmf_if *ifp;
-	int i;
-	struct in6_addr *table;
 
 	/* Only handle primary interface */
 	ifp = drvr->iflist[0];
@@ -1322,36 +1432,8 @@ static int brcmf_inet6addr_changed(struct notifier_block *nb,
 	if (ifp->ndev != ifa->idev->dev)
 		return NOTIFY_DONE;
 
-	table = ifp->ipv6_addr_tbl;
-	for (i = 0; i < NDOL_MAX_ENTRIES; i++)
-		if (ipv6_addr_equal(&ifa->addr, &table[i]))
-			break;
-
-	switch (action) {
-	case NETDEV_UP:
-		if (i == NDOL_MAX_ENTRIES) {
-			if (ifp->ipv6addr_idx < NDOL_MAX_ENTRIES) {
-				table[ifp->ipv6addr_idx++] = ifa->addr;
-			} else {
-				for (i = 0; i < NDOL_MAX_ENTRIES - 1; i++)
-					table[i] = table[i + 1];
-				table[NDOL_MAX_ENTRIES - 1] = ifa->addr;
-			}
-		}
-		break;
-	case NETDEV_DOWN:
-		if (i < NDOL_MAX_ENTRIES) {
-			for (; i < ifp->ipv6addr_idx - 1; i++)
-				table[i] = table[i + 1];
-			memset(&table[i], 0, sizeof(table[i]));
-			ifp->ipv6addr_idx--;
-		}
-		break;
-	default:
-		break;
-	}
-
-	schedule_work(&ifp->ndoffload_work);
+	if (brcmf_ndtable_update_addr(ifp, &ifa->addr, action))
+		schedule_work(&ifp->ndoffload_work);
 
 	return NOTIFY_OK;
 }
@@ -1389,33 +1471,64 @@ static int brcmf_revinfo_read(struct seq_file *s, void *data)
 
 /*
  * Serialize arming from debugfs reset and brcmf_fw_crashed() against
- * teardown.  The remove path sets ->removing and drains the work while
- * holding bus_reset_lock, so a racing armer is either drained or skips it.
+ * teardown.  The remove path sets ->removing under bus_reset_lock and then
+ * drains the work, so a racing armer is either drained or skips it.
  * The reset runs on a freezable workqueue so that it never overlaps a system
  * sleep transition: one armed while devices suspend runs after the resume.
+ * A bus whose reset only starts an asynchronous firmware load and setup marks
+ * that time with brcmf_bus_setup_begin() and brcmf_bus_setup_end(): a second
+ * reset would tear down what the setup is still building.
  */
 void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
 {
 	mutex_lock(&bus_if->bus_reset_lock);
-	if (bus_if->drvr && bus_if->drvr->bus_reset.func && !bus_if->removing)
+	if (bus_if->drvr && bus_if->drvr->bus_reset.func &&
+	    !bus_if->removing && !bus_if->setup_running)
 		queue_work(system_freezable_wq, &bus_if->drvr->bus_reset);
 	mutex_unlock(&bus_if->bus_reset_lock);
 }
 
 void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
 {
+	struct brcmf_pub *drvr;
+
 	mutex_lock(&bus_if->bus_reset_lock);
 	bus_if->removing = true;
-	/* Set up only by brcmf_attach(), once the firmware has loaded. */
-	if (bus_if->drvr && bus_if->drvr->bus_reset.func)
-		cancel_work_sync(&bus_if->drvr->bus_reset);
+	drvr = bus_if->drvr;
 	mutex_unlock(&bus_if->bus_reset_lock);
+
+	/*
+	 * The work can't be armed any more. Wait for it without the lock: the
+	 * reset waits for the interrupt thread, which may want the lock to
+	 * report a crash.
+	 *
+	 * Set up only by brcmf_attach(), once the firmware has loaded.
+	 */
+	if (drvr && drvr->bus_reset.func)
+		cancel_work_sync(&drvr->bus_reset);
 }
 
 void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if)
 {
 	mutex_lock(&bus_if->bus_reset_lock);
 	bus_if->removing = false;
+	mutex_unlock(&bus_if->bus_reset_lock);
+}
+
+void brcmf_bus_setup_begin(struct brcmf_bus *bus_if)
+{
+	mutex_lock(&bus_if->bus_reset_lock);
+	bus_if->setup_running = true;
+	/* The reset that is starting also covers one armed since it was queued. */
+	if (bus_if->drvr && bus_if->drvr->bus_reset.func)
+		cancel_work(&bus_if->drvr->bus_reset);
+	mutex_unlock(&bus_if->bus_reset_lock);
+}
+
+void brcmf_bus_setup_end(struct brcmf_bus *bus_if)
+{
+	mutex_lock(&bus_if->bus_reset_lock);
+	bus_if->setup_running = false;
 	mutex_unlock(&bus_if->bus_reset_lock);
 }
 
@@ -1669,6 +1782,10 @@ void brcmf_dev_coredump(struct device *dev)
 {
 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
 
+	/* The device can stay bound after a failed probe at resume. */
+	if (!bus_if)
+		return;
+
 	if (brcmf_debug_create_memdump(bus_if, NULL, 0) < 0)
 		brcmf_dbg(TRACE, "failed to create coredump\n");
 }
@@ -1724,6 +1841,7 @@ void brcmf_detach(struct device *dev)
 		/* It reports joins on the primary interface removed below. */
 		brcmf_cfg80211_join_watchdog_stop(drvr->config);
 		brcmf_cfg80211_escan_stop(drvr->config);
+		brcmf_btcoex_stop(drvr->config);
 	}
 	/* make sure primary interface removed last */
 	for (i = BRCMF_MAX_IFS - 1; i > -1; i--) {
@@ -1887,6 +2005,8 @@ static void brcmf_multicast_snapshot_test(struct kunit *test)
 			    NET_NAME_UNKNOWN, ether_setup);
 	KUNIT_ASSERT_NOT_NULL(test, ndev);
 
+	/* Registering the device would do this. */
+	spin_lock_init(&ndev->addr_list_lock);
 	ndev->flags |= IFF_ALLMULTI | IFF_PROMISC;
 	KUNIT_ASSERT_EQ(test, dev_mc_add(ndev, addr1), 0);
 	KUNIT_ASSERT_EQ(test, dev_mc_add(ndev, addr2), 0);
@@ -1912,6 +2032,7 @@ static void brcmf_multicast_snapshot_test(struct kunit *test)
 static void brcmf_netdev_uninit_cancels_works_test(struct kunit *test)
 {
 	struct net_device *ndev;
+	struct brcmf_pub *drvr;
 	struct brcmf_if *ifp;
 
 	KUNIT_EXPECT_PTR_EQ(test, brcmf_netdev_ops_pri.ndo_uninit,
@@ -1920,7 +2041,10 @@ static void brcmf_netdev_uninit_cancels_works_test(struct kunit *test)
 	ndev = alloc_netdev(sizeof(struct brcmf_if), "brcmf_uninit%d",
 			    NET_NAME_UNKNOWN, ether_setup);
 	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
 	ifp = netdev_priv(ndev);
+	ifp->drvr = drvr;
 	INIT_WORK(&ifp->multicast_work, brcmf_test_noop_work);
 	INIT_WORK(&ifp->ndoffload_work, brcmf_test_noop_work);
 	schedule_work(&ifp->multicast_work);
@@ -1933,9 +2057,384 @@ static void brcmf_netdev_uninit_cancels_works_test(struct kunit *test)
 	free_netdev(ndev);
 }
 
+struct brcmf_test_unlist {
+	struct notifier_block nb;
+	struct brcmf_pub drvr;
+	struct net_device *ndev;
+	bool listed_in_notifier;
+	bool listed_at_free;
+};
+
+static struct brcmf_test_unlist *brcmf_test_unlist_cur;
+
+static int brcmf_test_unlist_event(struct notifier_block *nb,
+				   unsigned long event, void *ptr)
+{
+	struct brcmf_test_unlist *ctx =
+		container_of(nb, struct brcmf_test_unlist, nb);
+
+	if (event == NETDEV_UNREGISTER &&
+	    netdev_notifier_info_to_dev(ptr) == ctx->ndev)
+		ctx->listed_in_notifier = brcmf_get_ifp(&ctx->drvr, 1);
+	return NOTIFY_DONE;
+}
+
+static void brcmf_test_unlist_free(struct net_device *ndev)
+{
+	struct brcmf_test_unlist *ctx = brcmf_test_unlist_cur;
+
+	ctx->listed_at_free = ctx->drvr.iflist[2] || brcmf_get_ifp(&ctx->drvr, 1);
+}
+
+/* An interface can be looked up until its notifiers ran, not when it is freed. */
+static void brcmf_netdev_unlisted_before_free_test(struct kunit *test)
+{
+	static const struct net_device_ops *const ops[] = {
+		&brcmf_netdev_ops_pri,
+		&brcmf_netdev_ops_awdl,
+		&brcmf_netdev_ops_p2p,
+	};
+	struct brcmf_test_unlist *ctx;
+	struct net_device *ndev;
+	struct brcmf_if *ifp;
+	int i;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	brcmf_test_unlist_cur = ctx;
+	ctx->nb.notifier_call = brcmf_test_unlist_event;
+
+	for (i = 0; i < ARRAY_SIZE(ops); i++) {
+		ndev = alloc_netdev(sizeof(*ifp), "brcmf_unl%d", NET_NAME_UNKNOWN,
+				    ether_setup);
+		KUNIT_ASSERT_NOT_NULL(test, ndev);
+		ifp = netdev_priv(ndev);
+		ifp->ndev = ndev;
+		ifp->drvr = &ctx->drvr;
+		ifp->ifidx = 1;
+		ifp->bsscfgidx = 2;
+		INIT_WORK(&ifp->multicast_work, brcmf_test_noop_work);
+		INIT_WORK(&ifp->ndoffload_work, brcmf_test_noop_work);
+		ctx->ndev = ndev;
+		ctx->drvr.if2bss[1] = 2;
+		ctx->drvr.iflist[2] = ifp;
+		ctx->listed_in_notifier = false;
+		ctx->listed_at_free = true;
+		ndev->netdev_ops = ops[i];
+		ndev->needs_free_netdev = true;
+		ndev->priv_destructor = brcmf_test_unlist_free;
+		eth_hw_addr_random(ndev);
+		KUNIT_ASSERT_EQ(test, register_netdev(ndev), 0);
+		KUNIT_ASSERT_EQ(test, register_netdevice_notifier(&ctx->nb), 0);
+
+		brcmf_net_detach(ndev, false);
+		ctx->ndev = NULL;
+		unregister_netdevice_notifier(&ctx->nb);
+		KUNIT_EXPECT_TRUE_MSG(test, ctx->listed_in_notifier, "ops %d", i);
+		KUNIT_EXPECT_FALSE_MSG(test, ctx->listed_at_free, "ops %d", i);
+	}
+}
+
+#if IS_ENABLED(CONFIG_IPV6)
+static struct in6_addr brcmf_test_make_in6(u8 id)
+{
+	struct in6_addr addr = {};
+
+	addr.s6_addr[0] = 0xfd;
+	addr.s6_addr[1] = 0x99;
+	addr.s6_addr[15] = id;
+	return addr;
+}
+
+static void brcmf_ndtable_down_any_no_underflow_test(struct kunit *test)
+{
+	struct brcmf_if *ifp;
+	struct in6_addr addr1 = brcmf_test_make_in6(1);
+	struct in6_addr missing = brcmf_test_make_in6(99);
+
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+	spin_lock_init(&ifp->ndoffload_lock);
+
+	/* NETDEV_DOWN for :: on empty table must not underflow u8 idx to 255. */
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &in6addr_any,
+						     NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)0);
+
+	/* NETDEV_UP for :: must be ignored as well. */
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &in6addr_any,
+						     NETDEV_UP));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)0);
+
+	/* NETDEV_DOWN for :: with idx==1 must not match unused zero slot 1. */
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_ndtable_update_addr(ifp, &addr1, NETDEV_UP));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)1);
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &in6addr_any,
+						     NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)1);
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_equal(&ifp->ipv6_addr_tbl[0], &addr1));
+
+	/* NETDEV_DOWN for an absent address must leave the table intact. */
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &missing,
+						     NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)1);
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_equal(&ifp->ipv6_addr_tbl[0], &addr1));
+}
+
+static void brcmf_ndtable_fifo_and_duplicates_test(struct kunit *test)
+{
+	struct brcmf_if *ifp;
+	struct in6_addr addrs[NDOL_MAX_ENTRIES + 2];
+	int i;
+
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+	spin_lock_init(&ifp->ndoffload_lock);
+
+	for (i = 0; i < ARRAY_SIZE(addrs); i++)
+		addrs[i] = brcmf_test_make_in6(i + 1);
+
+	/* Duplicate NETDEV_UP is a no-op. */
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_ndtable_update_addr(ifp, &addrs[0], NETDEV_UP));
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &addrs[0], NETDEV_UP));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)1);
+
+	/* Insert remaining addresses past NDOL_MAX_ENTRIES to exercise FIFO eviction. */
+	for (i = 1; i < ARRAY_SIZE(addrs); i++)
+		KUNIT_EXPECT_TRUE(test,
+				  brcmf_ndtable_update_addr(ifp, &addrs[i],
+							    NETDEV_UP));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)NDOL_MAX_ENTRIES);
+	for (i = 0; i < NDOL_MAX_ENTRIES; i++)
+		KUNIT_EXPECT_TRUE(test,
+				  ipv6_addr_equal(&ifp->ipv6_addr_tbl[i],
+						  &addrs[i + 2]));
+
+	/* Unknown event is ignored. */
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &addrs[2],
+						     NETDEV_CHANGE));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)NDOL_MAX_ENTRIES);
+
+	/* Remove middle entry; trailing slot is zeroed and duplicate DOWN is a no-op. */
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_ndtable_update_addr(ifp, &addrs[5],
+						    NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)(NDOL_MAX_ENTRIES - 1));
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_any(&ifp->ipv6_addr_tbl[NDOL_MAX_ENTRIES - 1]));
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &addrs[5],
+						     NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)(NDOL_MAX_ENTRIES - 1));
+
+	/* Drain remaining entries and confirm no underflow on extra DOWN. */
+	for (i = 2; i < ARRAY_SIZE(addrs); i++) {
+		if (i == 5)
+			continue;
+		KUNIT_EXPECT_TRUE(test,
+				  brcmf_ndtable_update_addr(ifp, &addrs[i],
+							    NETDEV_DOWN));
+	}
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)0);
+	for (i = 0; i < NDOL_MAX_ENTRIES; i++)
+		KUNIT_EXPECT_TRUE(test, ipv6_addr_any(&ifp->ipv6_addr_tbl[i]));
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &addrs[2],
+						     NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)0);
+}
+
+static void brcmf_ndtable_snapshot_and_notifier_test(struct kunit *test)
+{
+	struct net_device *ndev;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+	struct inet6_dev idev = {};
+	struct inet6_ifaddr ifa = {};
+	struct in6_addr snap[NDOL_MAX_ENTRIES];
+	struct in6_addr addr1 = brcmf_test_make_in6(10);
+	struct in6_addr addr2 = brcmf_test_make_in6(11);
+	struct in6_addr addr3 = brcmf_test_make_in6(12);
+	u8 count;
+
+	ndev = alloc_netdev(sizeof(struct brcmf_if), "brcmf_nd%d",
+			    NET_NAME_UNKNOWN, ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+
+	ifp = netdev_priv(ndev);
+	ifp->ndev = ndev;
+	ifp->drvr = drvr;
+	drvr->iflist[0] = ifp;
+	spin_lock_init(&ifp->ndoffload_lock);
+	INIT_WORK(&ifp->ndoffload_work, brcmf_test_noop_work);
+
+	idev.dev = ndev;
+	ifa.idev = &idev;
+
+	/* Notifier with :: DOWN must not underflow or schedule work. */
+	ifa.addr = in6addr_any;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_inet6addr_changed(&drvr->inet6addr_notifier,
+						NETDEV_DOWN, &ifa),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)0);
+	KUNIT_EXPECT_FALSE(test, work_pending(&ifp->ndoffload_work));
+
+	/* Real address UP populates table and snapshots cleanly. */
+	ifa.addr = addr1;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_inet6addr_changed(&drvr->inet6addr_notifier,
+						NETDEV_UP, &ifa),
+			NOTIFY_OK);
+	cancel_work_sync(&ifp->ndoffload_work);
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_ndtable_update_addr(ifp, &addr2, NETDEV_UP));
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_ndtable_update_addr(ifp, &addr3, NETDEV_UP));
+
+	memset(snap, 0, sizeof(snap));
+	count = brcmf_ndtable_snapshot(ifp, snap);
+	KUNIT_EXPECT_EQ(test, count, (u8)3);
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_equal(&snap[0], &addr1));
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_equal(&snap[1], &addr2));
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_equal(&snap[2], &addr3));
+
+	/* Snapshot must clamp out-of-range idx strictly to NDOL_MAX_ENTRIES. */
+	ifp->ipv6addr_idx = U8_MAX;
+	count = brcmf_ndtable_snapshot(ifp, snap);
+	KUNIT_EXPECT_EQ(test, count, (u8)NDOL_MAX_ENTRIES);
+
+	cancel_work_sync(&ifp->ndoffload_work);
+	free_netdev(ndev);
+}
+#endif
+
+struct brcmf_test_reset {
+	struct brcmf_pub drvr;
+	struct brcmf_bus bus;
+	struct completion started;
+	bool got_lock;
+	int runs;
+};
+
+static struct brcmf_test_reset *brcmf_test_reset_init(struct kunit *test,
+						      work_func_t reset)
+{
+	struct brcmf_test_reset *ctx;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mutex_init(&ctx->bus.bus_reset_lock);
+	init_completion(&ctx->started);
+	ctx->bus.drvr = &ctx->drvr;
+	ctx->drvr.bus_if = &ctx->bus;
+	INIT_WORK(&ctx->drvr.bus_reset, reset);
+	return ctx;
+}
+
+/* Does what the interrupt thread does that a reset waits for. */
+static void brcmf_test_reset_takes_lock(struct work_struct *work)
+{
+	struct brcmf_test_reset *ctx =
+		container_of(work, struct brcmf_test_reset, drvr.bus_reset);
+	int i;
+
+	complete(&ctx->started);
+	for (i = 0; i < 100 && !READ_ONCE(ctx->bus.removing); i++)
+		msleep(20);
+	for (i = 0; i < 20 && !ctx->got_lock; i++) {
+		msleep(20);
+		ctx->got_lock = mutex_trylock(&ctx->bus.bus_reset_lock);
+	}
+	if (ctx->got_lock)
+		mutex_unlock(&ctx->bus.bus_reset_lock);
+}
+
+static void brcmf_bus_cancel_reset_drops_lock_test(struct kunit *test)
+{
+	struct brcmf_test_reset *ctx =
+		brcmf_test_reset_init(test, brcmf_test_reset_takes_lock);
+
+	brcmf_bus_schedule_reset(&ctx->bus);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->started, 5 * HZ), 0);
+	brcmf_bus_cancel_reset_work(&ctx->bus);
+	KUNIT_EXPECT_TRUE(test, ctx->got_lock);
+
+	/* Nothing may arm the work while the device goes away. */
+	brcmf_bus_schedule_reset(&ctx->bus);
+	KUNIT_EXPECT_FALSE(test, work_pending(&ctx->drvr.bus_reset));
+}
+
+/* Runs into a second reset request before it marks the setup as running. */
+static void brcmf_test_reset_begins_setup(struct work_struct *work)
+{
+	struct brcmf_test_reset *ctx =
+		container_of(work, struct brcmf_test_reset, drvr.bus_reset);
+
+	/* The limit ends the test when the requests do queue the work. */
+	if (++ctx->runs < 5) {
+		brcmf_bus_schedule_reset(&ctx->bus);
+		brcmf_bus_setup_begin(&ctx->bus);
+		brcmf_bus_schedule_reset(&ctx->bus);
+	}
+	complete(&ctx->started);
+}
+
+static void brcmf_bus_reset_waits_for_setup_test(struct kunit *test)
+{
+	struct brcmf_test_reset *ctx =
+		brcmf_test_reset_init(test, brcmf_test_reset_begins_setup);
+
+	/* One reset runs; requests until its setup has ended queue nothing. */
+	brcmf_bus_schedule_reset(&ctx->bus);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->started, 5 * HZ), 0);
+	msleep(100);
+	flush_work(&ctx->drvr.bus_reset);
+	KUNIT_EXPECT_EQ(test, ctx->runs, 1);
+	brcmf_bus_schedule_reset(&ctx->bus);
+	msleep(100);
+	KUNIT_EXPECT_EQ(test, ctx->runs, 1);
+
+	/* A crash after the setup resets the bus again. */
+	brcmf_bus_setup_end(&ctx->bus);
+	reinit_completion(&ctx->started);
+	brcmf_bus_schedule_reset(&ctx->bus);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->started, 5 * HZ), 0);
+	flush_work(&ctx->drvr.bus_reset);
+	KUNIT_EXPECT_EQ(test, ctx->runs, 2);
+
+	brcmf_bus_cancel_reset_work(&ctx->bus);
+}
+
+static struct kunit_case brcmf_bus_reset_cases[] = {
+	KUNIT_CASE(brcmf_bus_cancel_reset_drops_lock_test),
+	KUNIT_CASE(brcmf_bus_reset_waits_for_setup_test),
+	{}
+};
+
+static struct kunit_suite brcmf_bus_reset_suite = {
+	.name = "brcmfmac-bus-reset",
+	.test_cases = brcmf_bus_reset_cases,
+};
+
 static struct kunit_case brcmf_multicast_teardown_cases[] = {
 	KUNIT_CASE(brcmf_multicast_snapshot_test),
 	KUNIT_CASE(brcmf_netdev_uninit_cancels_works_test),
+	KUNIT_CASE(brcmf_netdev_unlisted_before_free_test),
+#if IS_ENABLED(CONFIG_IPV6)
+	KUNIT_CASE(brcmf_ndtable_down_any_no_underflow_test),
+	KUNIT_CASE(brcmf_ndtable_fifo_and_duplicates_test),
+	KUNIT_CASE(brcmf_ndtable_snapshot_and_notifier_test),
+#endif
 	{}
 };
 
@@ -1944,5 +2443,184 @@ static struct kunit_suite brcmf_multicast_teardown_suite = {
 	.test_cases = brcmf_multicast_teardown_cases,
 };
 
-kunit_test_suite(brcmf_multicast_teardown_suite);
+static void brcmf_mon_rx_hw_hdr_bounds_test(struct kunit *test)
+{
+	struct net_device *ndev;
+	struct brcmf_pub *drvr;
+	struct brcmf_mp_device *settings;
+	struct brcmf_if *ifp;
+	struct sk_buff *skb;
+	struct wlc_d11rxhdr *hdr;
+	const unsigned int base_off = sizeof(struct wlc_d11rxhdr) + D11_PHY_HDR_LEN;
+
+	ndev = alloc_netdev(sizeof(*ifp), "brcmf_mon%d", NET_NAME_UNKNOWN,
+			    ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	settings = kunit_kzalloc(test, sizeof(*settings), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, settings);
+
+	settings->iapp = true;
+	drvr->settings = settings;
+	drvr->feat_flags = BIT(BRCMF_FEAT_MONITOR_FMT_HW_RX_HDR);
+	ifp = netdev_priv(ndev);
+	ifp->ndev = ndev;
+	ifp->drvr = drvr;
+
+	/* Frame shorter than wlc_d11rxhdr must be dropped cleanly. */
+	skb = alloc_skb(sizeof(*hdr) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, sizeof(*hdr) - 1);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 1UL);
+
+	/* Frame shorter than offset + 4 trailer bytes must be dropped. */
+	skb = alloc_skb(base_off + 3, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, base_off + 3);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 2UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 2UL);
+
+	/* RXS_PBPRES adds 2 pad bytes; base_off + 4 is now 2 bytes too short. */
+	skb = alloc_skb(base_off + 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	hdr = skb_put_zero(skb, base_off + 4);
+	hdr->rxhdr.RxStatus1 = cpu_to_le16(RXS_PBPRES);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 3UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 3UL);
+
+	/* Valid HW RX header + PBPRES pad + payload + 4-byte trailer succeeds. */
+	skb = alloc_skb(base_off + 2 + 12 + 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	hdr = skb_put_zero(skb, base_off + 2 + 12 + 4);
+	hdr->rxhdr.RxStatus1 = cpu_to_le16(RXS_PBPRES);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 3UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 3UL);
+
+	free_netdev(ndev);
+}
+
+static void brcmf_mon_rx_default_headroom_and_trim_test(struct kunit *test)
+{
+	struct net_device *ndev;
+	struct brcmf_pub *drvr;
+	struct brcmf_mp_device *settings;
+	struct brcmf_if *ifp;
+	struct sk_buff *skb, *clone;
+
+	ndev = alloc_netdev(sizeof(*ifp), "brcmf_mon%d", NET_NAME_UNKNOWN,
+			    ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	settings = kunit_kzalloc(test, sizeof(*settings), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, settings);
+
+	settings->iapp = true;
+	drvr->settings = settings;
+	ifp = netdev_priv(ndev);
+	ifp->ndev = ndev;
+	ifp->drvr = drvr;
+
+	/* Frame shorter than 4-byte trailer must drop without underflow. */
+	skb = alloc_skb(3, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, 3);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 1UL);
+
+	/* Zero-headroom skb must expand headroom via skb_cow_head without panic. */
+	skb = alloc_skb(12, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	KUNIT_ASSERT_EQ(test, skb_headroom(skb), 0U);
+	skb_put_zero(skb, 12);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 1UL);
+
+	/* Cloned skb with headroom must cow cleanly without altering clone. */
+	skb = alloc_skb(32, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_reserve(skb, 16);
+	memset(skb_put(skb, 12), 0x5a, 12);
+	clone = skb_clone(skb, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, clone);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, clone->len, 12U);
+	KUNIT_EXPECT_EQ(test, clone->data[0], (u8)0x5a);
+	consume_skb(clone);
+
+	free_netdev(ndev);
+}
+
+static void brcmf_net_attach_fail_clears_if2bss_test(struct kunit *test)
+{
+	struct net_device *ndev;
+	struct brcmf_pub *drvr;
+	struct brcmf_cfg80211_info *cfg;
+	struct wiphy *wiphy;
+	struct brcmf_if *ifp;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+
+	wiphy_net_set(wiphy, &init_net);
+	cfg->wiphy = wiphy;
+	drvr->config = cfg;
+	drvr->wiphy = wiphy;
+
+	/* '/' in device name forces register_netdev() to fail deterministically. */
+	ndev = alloc_netdev(sizeof(*ifp), "bad/name", NET_NAME_UNKNOWN,
+			    ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	ifp = netdev_priv(ndev);
+	ifp->ndev = ndev;
+	ifp->drvr = drvr;
+	ifp->ifidx = 1;
+	ifp->bsscfgidx = 2;
+	eth_random_addr(ifp->mac_addr);
+	drvr->iflist[2] = ifp;
+	drvr->if2bss[1] = 2;
+
+	KUNIT_EXPECT_EQ(test, brcmf_net_attach(ifp, false), -EBADE);
+	KUNIT_EXPECT_NULL(test, drvr->iflist[2]);
+	KUNIT_EXPECT_EQ(test, drvr->if2bss[1], BRCMF_BSSIDX_INVALID);
+	KUNIT_EXPECT_NULL(test, ndev->netdev_ops);
+
+	/* Same cleanup invariant for brcmf_net_p2p_attach() failure path. */
+	drvr->iflist[2] = ifp;
+	drvr->if2bss[1] = 2;
+	KUNIT_EXPECT_EQ(test, brcmf_net_p2p_attach(ifp), -EBADE);
+	KUNIT_EXPECT_NULL(test, drvr->iflist[2]);
+	KUNIT_EXPECT_EQ(test, drvr->if2bss[1], BRCMF_BSSIDX_INVALID);
+	KUNIT_EXPECT_NULL(test, ndev->netdev_ops);
+
+	free_netdev(ndev);
+}
+
+static struct kunit_case brcmf_mon_rx_attach_cases[] = {
+	KUNIT_CASE(brcmf_mon_rx_hw_hdr_bounds_test),
+	KUNIT_CASE(brcmf_mon_rx_default_headroom_and_trim_test),
+	KUNIT_CASE(brcmf_net_attach_fail_clears_if2bss_test),
+	{}
+};
+
+static struct kunit_suite brcmf_mon_rx_attach_suite = {
+	.name = "brcmfmac-mon-rx-attach",
+	.test_cases = brcmf_mon_rx_attach_cases,
+};
+
+kunit_test_suites(&brcmf_multicast_teardown_suite, &brcmf_bus_reset_suite,
+		  &brcmf_mon_rx_attach_suite);
 #endif

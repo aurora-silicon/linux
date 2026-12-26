@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the H16 ANE preload identity rules against drivers/accel/ane/ane-h16-preload-facts.json.
+"""Check the H16 ANE preload identity rules against tools/aurora-fwabi/facts/ane/ane-h16-preload-facts.json.
 
 Each fact entry (SoC, macOS build) is computed from the restore image: the
 preload sizes, the TEXT range the bootloader fills (the environment
@@ -83,7 +83,7 @@ def check(rules, src):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--facts', default=str(ROOT / 'drivers/accel/ane/ane-h16-preload-facts.json'))
+    ap.add_argument('--facts', default=str(ROOT / 'tools/aurora-fwabi/facts/ane/ane-h16-preload-facts.json'))
     ap.add_argument('--check', metavar='FILE')
     a = ap.parse_args()
     rules = load(a.facts)

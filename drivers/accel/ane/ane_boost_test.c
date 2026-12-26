@@ -5,6 +5,7 @@
  * ane_boost.c when KUnit is reachable.
  */
 #include <kunit/test.h>
+#include <kunit/visibility.h>
 #include <linux/delay.h>
 #include <linux/kobject.h>
 
@@ -352,3 +353,5 @@ static struct kunit_suite ane_boost_test_suite = {
 };
 
 kunit_test_suite(ane_boost_test_suite);
+
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

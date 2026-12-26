@@ -180,7 +180,7 @@ static struct sk_buff *complete_rx(u32 idx)
 	int acq = acquires;
 	bool was = in_completion;	/* a nested one models another CPU */
 	in_completion = true;
-	s = brcmf_msgbuf_get_rx_pktid(&ids, idx, 0, 8);
+	s = brcmf_msgbuf_get_rx_pktid(&ids, idx, 0, 8, NULL);
 	in_completion = was;
 	CHECK(acquires == acq + 1);
 	return s;

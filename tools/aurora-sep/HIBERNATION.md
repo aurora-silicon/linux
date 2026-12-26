@@ -2,8 +2,10 @@
 
 Aurora has no supported hibernation path on Apple silicon yet. The J413 M2
 MacBook Air request is tracked in [#99](https://github.com/iconidentify/aurora-linux/issues/99).
-The kernel's [availability check](../../kernel/power/hibernate.c) explicitly
-refuses `apple,arm-platform`, independently of `CONFIG_HIBERNATION`.
+The kernel's [platform check](../../drivers/soc/apple/aura-hibernate.c) refuses
+images on `apple,arm-platform`, unless the boot loader keeps a fixed memory
+layout. It is built into every kernel with `CONFIG_ARCH_APPLE` and
+`CONFIG_HIBERNATION`.
 `CONFIG_ARCH_HIBERNATION_POSSIBLE` describes generic ARM64 support; it does not
 establish Apple platform support.
 

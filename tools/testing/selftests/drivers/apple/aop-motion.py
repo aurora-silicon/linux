@@ -29,6 +29,11 @@ def array_const(source, name):
     return source[start:source.index("];", start) + 2]
 
 
+def statement(source, marker):
+    start = source.index(marker)
+    return source[start:source.index("];", start) + 2]
+
+
 def main():
     root = Path(__file__).resolve().parents[5]
     motion = (root / "drivers/iio/common/aop_sensors/aop_motion.rs").read_text()
@@ -47,8 +52,13 @@ def main():
              const(motion, "PROP_INTERVAL"), const(motion, "PROP_MODE"),
              const(motion, "MODE_ON"), const(motion, "PROP_BATCH"),
              const(motion, "PROP_RAW"), "type Write = (u32, u32);",
-             array_const(motion, "START_COMPANIONS"),
              array_const(motion, "STOP_COMPANIONS"),
+             block(motion, "fn interval_us("), block(motion, "fn batch_us("),
+             "struct Batch { batch: std::sync::atomic::AtomicU32 }",
+             "impl Batch { fn companions(&self, hz: i32) -> [Write; 3] {",
+             "use std::sync::atomic::Ordering::Relaxed;",
+             statement(block(motion, "fn start_reports("), "let companions = ["),
+             "companions } }",
              "mod calibration { use super::{Error, CalStatus, cal_status};",
              block(aop, "#[derive(Default)]\nenum Calibration"),
              block(aop, "impl Calibration"),
@@ -482,8 +492,14 @@ impl Svc {
 /// The writes of a start, and the undo the driver makes: the stop's
 /// companions, then the zero interval, each best effort.
 fn start(svc: &std::cell::RefCell<Svc>, companions: bool, interval: u32) -> Result<(), Error> {
+    start_batch(svc, companions, interval, 1)
+}
+/// The same with `reports` gathered in the firmware.
+fn start_batch(svc: &std::cell::RefCell<Svc>, companions: bool, interval: u32,
+               reports: u32) -> Result<(), Error> {
+    let start_companions = Batch { batch: reports.into() }.companions(1_000_000 / interval as i32);
     let (on, off): (&[Write], &[Write]) = if companions {
-        (&START_COMPANIONS, &STOP_COMPANIONS)
+        (&start_companions, &STOP_COMPANIONS)
     } else {
         (&[], &[])
     };
@@ -507,6 +523,16 @@ fn full_start_writes_in_order_without_undo() {
     assert_eq!(start(&svc, true, 10_000), Ok(()));
     assert_eq!(svc.borrow().log, vec![(PROP_MODE, MODE_ON), (PROP_BATCH, 1),
                                       (PROP_RAW, 0), (PROP_INTERVAL, 10_000)]);
+}
+#[test]
+fn start_for_a_watermark_asks_for_a_batch() {
+    for (interval, batch) in [(10_000, 250_000), (1_250, 31_250)] {
+        let svc = Svc::new(None);
+        assert_eq!(start_batch(&svc, true, interval, 25), Ok(()));
+        assert_eq!(svc.borrow().log, vec![(PROP_MODE, MODE_ON), (PROP_BATCH, batch),
+                                          (PROP_RAW, 0), (PROP_INTERVAL, interval)]);
+        assert_eq!(interval_us(1_000_000 / interval as i32), interval);
+    }
 }
 #[test]
 fn companion_failing_after_another_is_undone() {

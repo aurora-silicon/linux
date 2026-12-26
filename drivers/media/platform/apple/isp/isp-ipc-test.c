@@ -6,7 +6,9 @@
  */
 
 #include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/delay.h>
 
 #define ISP_TEST_IOVA_MASK	0xffffffffULL
 #define ISP_TEST_IOVA_ALIAS	0x100000000ULL
@@ -338,6 +340,329 @@ static void isp_test_nv12_tx_done_and_ring_wrap(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, chan->cursor, 0);
 }
 
+struct isp_sm_vmap_ctx {
+	struct isp_surf *alloc_surf;
+	struct isp_surf *freed_surf;
+	unsigned int alloc_calls;
+	unsigned int vmap_calls;
+	unsigned int free_calls;
+	int vmap_err;
+	bool log_surf_set_at_vmap;
+	bool bt_surf_set_at_vmap;
+	u64 rsp_arg0_at_vmap;
+};
+
+static struct isp_surf *isp_test_sm_alloc_stub(struct apple_isp *isp, u64 size)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct isp_sm_vmap_ctx *ctx = test->priv;
+
+	ctx->alloc_calls++;
+	if (!ctx->alloc_surf)
+		return NULL;
+
+	ctx->alloc_surf->size = size;
+	return ctx->alloc_surf;
+}
+
+static int isp_test_sm_vmap_stub(struct apple_isp *isp, struct isp_surf *surf)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct isp_sm_vmap_ctx *ctx = test->priv;
+
+	ctx->vmap_calls++;
+	ctx->log_surf_set_at_vmap = isp->log_surf == surf;
+	ctx->bt_surf_set_at_vmap = isp->bt_surf == surf;
+	ctx->rsp_arg0_at_vmap = isp->chan_sm ? isp->chan_sm->rsp.arg0 : 0;
+	if (!ctx->vmap_err)
+		surf->virt = (void *)0xdeadbeefUL;
+	return ctx->vmap_err;
+}
+
+static void isp_test_sm_free_stub(struct apple_isp *isp, struct isp_surf *surf)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct isp_sm_vmap_ctx *ctx = test->priv;
+
+	ctx->free_calls++;
+	ctx->freed_surf = surf;
+}
+
+static void isp_test_sm_vmap_failure_cleans_up_log(struct kunit *test)
+{
+	struct isp_sm_test *t = isp_sm_test_alloc(test);
+	struct apple_isp_hw hw = { .peer_doorbell = 0x1000 };
+	struct isp_surf *new_surf = kunit_kzalloc(test, sizeof(*new_surf),
+						  GFP_KERNEL);
+	struct isp_sm_vmap_ctx ctx = {
+		.alloc_surf = new_surf,
+		.vmap_err = -ENOMEM,
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, new_surf);
+	new_surf->iova = 0x7000000;
+	t->isp->hw = &hw;
+	t->isp->chan_sm = t->chan;
+	t->isp->log_surf = t->surfs[0];
+	t->chan->req.arg0 = 0;
+	t->chan->req.arg1 = 0x4000;
+	t->chan->req.arg2 = 0x4c4f47; /* "LOG" */
+	t->chan->rsp.arg0 = 0x1234 | ISP_IPC_FLAG_ACK;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, ipc_sm_alloc_surface,
+				   isp_test_sm_alloc_stub);
+	kunit_activate_static_stub(test, ipc_sm_vmap_surface,
+				   isp_test_sm_vmap_stub);
+	kunit_activate_static_stub(test, ipc_sm_free_surface,
+				   isp_test_sm_free_stub);
+
+	KUNIT_EXPECT_EQ(test, ipc_sm_handle(t->isp, t->chan), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ctx.alloc_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.vmap_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.free_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, ctx.freed_surf, new_surf);
+	KUNIT_EXPECT_FALSE(test, ctx.log_surf_set_at_vmap);
+	KUNIT_EXPECT_PTR_EQ(test, t->isp->log_surf, t->surfs[0]);
+	KUNIT_EXPECT_EQ(test, t->isp->surf_id, 0U);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg0, 0ULL);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg1, 0ULL);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg2, 0ULL);
+}
+
+static void isp_test_sm_vmap_failure_cleans_up_misc(struct kunit *test)
+{
+	struct isp_sm_test *t = isp_sm_test_alloc(test);
+	struct apple_isp_hw hw = { .peer_doorbell = 0x1000 };
+	struct isp_surf *new_surf = kunit_kzalloc(test, sizeof(*new_surf),
+						  GFP_KERNEL);
+	struct isp_sm_vmap_ctx ctx = {
+		.alloc_surf = new_surf,
+		.vmap_err = -EINVAL,
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, new_surf);
+	new_surf->iova = 0x7100000;
+	t->isp->hw = &hw;
+	t->isp->chan_sm = t->chan;
+	t->isp->bt_surf = NULL;
+	t->chan->req.arg0 = 0;
+	t->chan->req.arg1 = 0xc000;
+	t->chan->req.arg2 = 0x4d495343; /* "MISC" */
+	t->chan->rsp.arg0 = 0x5678 | ISP_IPC_FLAG_ACK;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, ipc_sm_alloc_surface,
+				   isp_test_sm_alloc_stub);
+	kunit_activate_static_stub(test, ipc_sm_vmap_surface,
+				   isp_test_sm_vmap_stub);
+	kunit_activate_static_stub(test, ipc_sm_free_surface,
+				   isp_test_sm_free_stub);
+
+	KUNIT_EXPECT_EQ(test, ipc_sm_handle(t->isp, t->chan), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx.vmap_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.free_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, ctx.freed_surf, new_surf);
+	KUNIT_EXPECT_FALSE(test, ctx.bt_surf_set_at_vmap);
+	KUNIT_EXPECT_NULL(test, t->isp->bt_surf);
+	KUNIT_EXPECT_EQ(test, t->isp->surf_id, 0U);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg0, 0ULL);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg1, 0ULL);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg2, 0ULL);
+}
+
+static void isp_test_sm_alloc_vmap_success_publishes(struct kunit *test)
+{
+	struct isp_sm_test *t = isp_sm_test_alloc(test);
+	struct apple_isp_hw hw = { .peer_doorbell = 0x1000 };
+	struct isp_surf *log_surf = kunit_kzalloc(test, sizeof(*log_surf),
+						  GFP_KERNEL);
+	struct isp_surf *bt_surf = kunit_kzalloc(test, sizeof(*bt_surf),
+						 GFP_KERNEL);
+	struct isp_surf *other_surf = kunit_kzalloc(test, sizeof(*other_surf),
+						    GFP_KERNEL);
+	struct isp_sm_vmap_ctx ctx = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, log_surf);
+	KUNIT_ASSERT_NOT_NULL(test, bt_surf);
+	KUNIT_ASSERT_NOT_NULL(test, other_surf);
+	log_surf->iova = 0x7200000;
+	bt_surf->iova = 0x7300000;
+	other_surf->iova = 0x7400000;
+	t->isp->hw = &hw;
+	t->isp->chan_sm = t->chan;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, ipc_sm_alloc_surface,
+				   isp_test_sm_alloc_stub);
+	kunit_activate_static_stub(test, ipc_sm_vmap_surface,
+				   isp_test_sm_vmap_stub);
+	kunit_activate_static_stub(test, ipc_sm_free_surface,
+				   isp_test_sm_free_stub);
+
+	/* LOG surface: vmap runs before log_surf and ACK are published. */
+	ctx.alloc_surf = log_surf;
+	memset(&t->chan->rsp, 0, sizeof(t->chan->rsp));
+	t->chan->req.arg0 = 0;
+	t->chan->req.arg1 = 0x4000;
+	t->chan->req.arg2 = 0x4c4f47;
+	KUNIT_EXPECT_EQ(test, ipc_sm_handle(t->isp, t->chan), 0);
+	KUNIT_EXPECT_FALSE(test, ctx.log_surf_set_at_vmap);
+	KUNIT_EXPECT_EQ(test, ctx.rsp_arg0_at_vmap, 0ULL);
+	KUNIT_EXPECT_PTR_EQ(test, t->isp->log_surf, log_surf);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg0,
+			log_surf->iova | ISP_IPC_FLAG_ACK);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg2, 1ULL);
+
+	/* MISC 0xc000 surface: vmap runs before bt_surf and ACK. */
+	ctx.alloc_surf = bt_surf;
+	memset(&t->chan->rsp, 0, sizeof(t->chan->rsp));
+	t->chan->req.arg0 = 0;
+	t->chan->req.arg1 = 0xc000;
+	t->chan->req.arg2 = 0x4d495343;
+	KUNIT_EXPECT_EQ(test, ipc_sm_handle(t->isp, t->chan), 0);
+	KUNIT_EXPECT_FALSE(test, ctx.bt_surf_set_at_vmap);
+	KUNIT_EXPECT_EQ(test, ctx.rsp_arg0_at_vmap, 0ULL);
+	KUNIT_EXPECT_PTR_EQ(test, t->isp->bt_surf, bt_surf);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg0,
+			bt_surf->iova | ISP_IPC_FLAG_ACK);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg2, 2ULL);
+	KUNIT_EXPECT_EQ(test, ctx.vmap_calls, 2U);
+
+	/* Other surface types skip vmap and still ACK with an ID. */
+	ctx.alloc_surf = other_surf;
+	memset(&t->chan->rsp, 0, sizeof(t->chan->rsp));
+	t->chan->req.arg0 = 0;
+	t->chan->req.arg1 = 0x8000;
+	t->chan->req.arg2 = 0x44415441;
+	KUNIT_EXPECT_EQ(test, ipc_sm_handle(t->isp, t->chan), 0);
+	KUNIT_EXPECT_EQ(test, ctx.vmap_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.free_calls, 0U);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg0,
+			other_surf->iova | ISP_IPC_FLAG_ACK);
+	KUNIT_EXPECT_EQ(test, t->chan->rsp.arg2, 3ULL);
+}
+
+static void isp_test_sm_vmap_failure_sets_ipc_error(struct kunit *test)
+{
+	static const struct isp_chan_ops sm_ops = {
+		.handle = ipc_sm_handle,
+	};
+	struct isp_sm_test *t = isp_sm_test_alloc(test);
+	struct isp_message *slots = isp_test_command_ring(test, t);
+	struct apple_isp_hw hw = {};
+	struct isp_surf *new_surf = kunit_kzalloc(test, sizeof(*new_surf),
+						  GFP_KERNEL);
+	struct isp_sm_vmap_ctx ctx = {
+		.alloc_surf = new_surf,
+		.vmap_err = -ENOMEM,
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, new_surf);
+	new_surf->iova = 0x7500000;
+	t->isp->hw = &hw;
+	t->chan->name = "SHAREDMALLOC";
+	t->chan->ops = &sm_ops;
+	mutex_init(&t->chan->lock);
+	slots[0].arg0 = 0;
+	slots[0].arg1 = 0xc000;
+	slots[0].arg2 = 0x4d495343;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, ipc_sm_alloc_surface,
+				   isp_test_sm_alloc_stub);
+	kunit_activate_static_stub(test, ipc_sm_vmap_surface,
+				   isp_test_sm_vmap_stub);
+	kunit_activate_static_stub(test, ipc_sm_free_surface,
+				   isp_test_sm_free_stub);
+
+	KUNIT_EXPECT_EQ(test, ipc_chan_handle(t->isp, t->chan), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(t->isp->ipc_error), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ctx.free_calls, 1U);
+	KUNIT_EXPECT_NULL(test, t->isp->bt_surf);
+	/* Failed handler must neither write ACK to the ring nor ring doorbell. */
+	KUNIT_EXPECT_EQ(test, slots[0].arg0, 0ULL);
+	KUNIT_EXPECT_EQ(test, readl(t->isp->mbox2 + ISP_MBOX2_IRQ_DOORBELL),
+			0U);
+	KUNIT_EXPECT_EQ(test, t->chan->cursor, 0U);
+}
+
+static void isp_test_resync_aborts_on_preexisting_ipc_error(struct kunit *test)
+{
+	struct isp_sm_test *t = isp_sm_test_alloc(test);
+	struct isp_message *slots = isp_test_command_ring(test, t);
+	struct isp_channel *chan = t->chan;
+
+	KUNIT_EXPECT_EQ(test, ipc_chan_send(t->isp, chan, 1), -ETIME);
+	KUNIT_EXPECT_PTR_EQ(test, t->isp->ipc_stale, chan);
+
+	/* Clear doorbell and inject fatal ipc_error before resync runs. */
+	writel(0, t->isp->mbox2 + ISP_MBOX2_IRQ_DOORBELL);
+	slots[0].arg0 |= ISP_IPC_FLAG_ACK;
+	WRITE_ONCE(t->isp->ipc_error, -EPIPE);
+
+	KUNIT_EXPECT_EQ(test, isp_ipc_resync(t->isp), -EPIPE);
+	KUNIT_EXPECT_TRUE(test, t->isp->ipc_failed);
+	KUNIT_EXPECT_NULL(test, t->isp->ipc_stale);
+	KUNIT_EXPECT_EQ(test, chan->cursor, 0U);
+	KUNIT_EXPECT_EQ(test, readl(t->isp->mbox2 + ISP_MBOX2_IRQ_DOORBELL),
+			0U);
+}
+
+struct isp_resync_err_work {
+	struct work_struct work;
+	struct apple_isp *isp;
+	u32 expected_doorbell;
+	bool fired;
+};
+
+static void isp_test_resync_err_fn(struct work_struct *work)
+{
+	struct isp_resync_err_work *w =
+		container_of(work, struct isp_resync_err_work, work);
+	unsigned long deadline = jiffies + msecs_to_jiffies(500);
+
+	while (time_before(jiffies, deadline)) {
+		if (readl(w->isp->mbox2 + ISP_MBOX2_IRQ_DOORBELL) ==
+		    w->expected_doorbell)
+			break;
+		usleep_range(500, 1000);
+	}
+	usleep_range(5000, 10000);
+	WRITE_ONCE(w->isp->ipc_error, -EPIPE);
+	w->fired = true;
+	wake_up_all(&w->isp->wait);
+}
+
+static void isp_test_resync_wakes_on_concurrent_ipc_error(struct kunit *test)
+{
+	struct isp_sm_test *t = isp_sm_test_alloc(test);
+	struct isp_channel *chan = t->chan;
+	struct isp_resync_err_work *w;
+	int err;
+
+	isp_test_command_ring(test, t);
+	KUNIT_EXPECT_EQ(test, ipc_chan_send(t->isp, chan, 1), -ETIME);
+	KUNIT_EXPECT_PTR_EQ(test, t->isp->ipc_stale, chan);
+
+	writel(0, t->isp->mbox2 + ISP_MBOX2_IRQ_DOORBELL);
+	w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	w->isp = t->isp;
+	w->expected_doorbell = chan->doorbell;
+	INIT_WORK(&w->work, isp_test_resync_err_fn);
+	schedule_work(&w->work);
+
+	err = isp_ipc_resync(t->isp);
+	cancel_work_sync(&w->work);
+
+	KUNIT_EXPECT_TRUE(test, w->fired);
+	KUNIT_EXPECT_EQ(test, err, -EPIPE);
+	KUNIT_EXPECT_TRUE(test, t->isp->ipc_failed);
+	KUNIT_EXPECT_NULL(test, t->isp->ipc_stale);
+	KUNIT_EXPECT_EQ(test, chan->cursor, 0U);
+}
+
 static struct kunit_case isp_ipc_test_cases[] = {
 	KUNIT_CASE(isp_test_message_payload_copy),
 	KUNIT_CASE(isp_test_nv12_message_read_write_roundtrip),
@@ -345,11 +670,17 @@ static struct kunit_case isp_ipc_test_cases[] = {
 	KUNIT_CASE(isp_test_late_ack_keeps_cursor),
 	KUNIT_CASE(isp_test_timeout_late_answer),
 	KUNIT_CASE(isp_test_timeout_no_answer),
+	KUNIT_CASE(isp_test_resync_aborts_on_preexisting_ipc_error),
+	KUNIT_CASE(isp_test_resync_wakes_on_concurrent_ipc_error),
 	KUNIT_CASE(isp_test_command_ring_wrap),
 	KUNIT_CASE(isp_test_sm_free_releases),
 	KUNIT_CASE(isp_test_sm_free_alias),
 	KUNIT_CASE(isp_test_sm_free_unknown),
 	KUNIT_CASE(isp_test_sm_free_log_bt),
+	KUNIT_CASE(isp_test_sm_vmap_failure_cleans_up_log),
+	KUNIT_CASE(isp_test_sm_vmap_failure_cleans_up_misc),
+	KUNIT_CASE(isp_test_sm_alloc_vmap_success_publishes),
+	KUNIT_CASE(isp_test_sm_vmap_failure_sets_ipc_error),
 	{}
 };
 

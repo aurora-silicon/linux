@@ -4,8 +4,11 @@
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/anon_inodes.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/jiffies.h>
+#include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <media/v4l2-device.h>
@@ -1812,6 +1815,122 @@ static void apple_jpeg_persistent_failure_test(struct kunit *test)
 	pm_runtime_disable(dev);
 }
 
+/* A completed job: the engine reports done and the completion interrupt. */
+static u32 aj_test_stub_read_done(struct apple_jpeg *jpeg, u32 reg)
+{
+	if (reg == AJ_STATUS)
+		return AJ_STATUS_DONE;
+	if (reg == AJ_INT_STATUS)
+		return apple_jpeg_t6050.int_done_mask;
+	return 0;
+}
+
+struct aj_test_irq_thread {
+	struct kunit *test;
+	struct apple_jpeg *jpeg;
+	struct completion done;
+	irqreturn_t ret;
+};
+
+/* The job's completion interrupt, while STREAMOFF is waiting for it. */
+static int aj_test_irq_fn(void *data)
+{
+	struct aj_test_irq_thread *irq = data;
+
+	current->kunit_test = irq->test;
+	msleep(20);
+	irq->ret = aj_kunit_irq(irq->jpeg);
+	current->kunit_test = NULL;
+	complete(&irq->done);
+	return 0;
+}
+
+/*
+ * STREAMOFF with this context's job still on the engine: the job ends on its
+ * own interrupt, as the mem2mem core expects. Resetting the engine under it
+ * abandons the DMA it has in flight; the DART then cannot invalidate the
+ * buffers vb2 unmaps next (aurora-silicon/linux#7238).
+ */
+static void apple_jpeg_streamoff_waits_for_running_job_test(struct kunit *test)
+{
+	struct aj_test_wd_obs obs = {};
+	struct aj_test_irq_thread irq = { .test = test };
+	struct aj_test_m2m_ctx *tctx;
+	struct task_struct *thread;
+	struct v4l2_m2m_dev *m2m;
+	struct apple_jpeg_ctx *ctx, *active;
+	struct apple_jpeg *jpeg;
+	struct device *dev;
+	struct file *file;
+
+	dev = kunit_device_register(test, "aj-streamoff-wait");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&aj_test_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, aj_test_release_m2m_action, m2m), 0);
+	jpeg = aj_kunit_alloc_dev(dev, m2m);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg), 0);
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6050);
+	tctx = kunit_kzalloc(test, sizeof(*tctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tctx);
+	tctx->hold_job = true;
+	tctx->dev = dev;
+	tctx->m2m_dev = m2m;
+	mutex_init(&tctx->lock);
+	tctx->m2m_ctx = v4l2_m2m_ctx_init(m2m, tctx, aj_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tctx->m2m_ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, aj_test_release_m2m_ctx_action,
+							tctx->m2m_ctx), 0);
+	v4l2_m2m_set_src_buffered(tctx->m2m_ctx, true);
+	v4l2_m2m_set_dst_buffered(tctx->m2m_ctx, true);
+	v4l2_m2m_get_src_vq(tctx->m2m_ctx)->streaming = 1;
+	v4l2_m2m_get_dst_vq(tctx->m2m_ctx)->streaming = 1;
+	obs.m2m = m2m;
+	obs.m2m_ctx = tctx->m2m_ctx;
+	file = anon_inode_getfile("aj-test", &aj_test_fops, NULL, O_RDWR);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
+	ctx = aj_kunit_start_job(jpeg, file, tctx->m2m_ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	/* A job that has just started: its deadline is the full job timeout. */
+	aj_kunit_set_watchdog_state(jpeg, ctx, jiffies + msecs_to_jiffies(2000), false);
+	test->priv = &obs;
+	kunit_activate_static_stub(test, aj_write, aj_test_stub_write);
+	kunit_activate_static_stub(test, aj_read, aj_test_stub_read_done);
+	kunit_activate_static_stub(test, aj_reset, aj_test_stub_reset);
+	kunit_activate_static_stub(test, aj_verify_power_off, aj_test_stub_power_off);
+	kunit_activate_static_stub(test, aj_finish, aj_test_stub_finish);
+
+	tctx->pending = 1;
+	v4l2_m2m_try_schedule(tctx->m2m_ctx);
+	KUNIT_EXPECT_PTR_EQ(test, v4l2_m2m_get_curr_priv(m2m), tctx);
+	/* Powered, with the job's runtime PM reference: recovery could reset. */
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_active(dev), 0);
+	pm_runtime_enable(dev);
+	pm_runtime_get_noresume(dev);
+
+	init_completion(&irq.done);
+	irq.jpeg = jpeg;
+	thread = kthread_run(aj_test_irq_fn, &irq, "aj-test-irq");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(thread));
+
+	KUNIT_EXPECT_EQ(test, aj_streamoff(file, NULL, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE), 0);
+	wait_for_completion(&irq.done);
+
+	KUNIT_EXPECT_EQ(test, irq.ret, IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, obs.resets, 0U);
+	KUNIT_EXPECT_EQ(test, obs.finishes, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, obs.finished_ctx, ctx);
+	KUNIT_EXPECT_EQ(test, obs.finish_err, 0);
+	aj_kunit_get_watchdog_state(jpeg, &active, NULL);
+	KUNIT_EXPECT_NULL(test, active);
+	KUNIT_EXPECT_NULL(test, v4l2_m2m_get_curr_priv(m2m));
+	KUNIT_EXPECT_EQ(test, file_count(file), 1UL);	/* The job's reference dropped. */
+	fput(file);
+	pm_runtime_put_noidle(dev);
+	pm_runtime_disable(dev);
+}
+
 /* Unbind during a job whose DMA cannot be fenced, as after a hung engine. */
 static void apple_jpeg_unbind_job_test(struct kunit *test)
 {
@@ -2201,6 +2320,54 @@ static void apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test(struct
 	KUNIT_EXPECT_FALSE(test, cap_restart);
 }
 
+/*
+ * The decoder reads from the picture it writes, so its CAPTURE buffers are mapped
+ * for both directions. The JPEGs it reads and both queues of the encoder keep the
+ * direction of the queue.
+ */
+static void apple_jpeg_queue_dma_dir_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx = aj_test_setup_dec_m2m(test, "aj-queue-dir", &m2m_ctx);
+	struct vb2_queue *q;
+
+	/* two queues each for the encoder and the decoder */
+	q = kunit_kcalloc(test, 4, sizeof(*q), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, q);
+	KUNIT_ASSERT_EQ(test, aj_kunit_queue_init(ctx, false, &q[0], &q[1]), 0);
+	KUNIT_EXPECT_EQ(test, q[0].dma_dir, DMA_TO_DEVICE);
+	KUNIT_EXPECT_EQ(test, q[1].dma_dir, DMA_FROM_DEVICE);
+	KUNIT_ASSERT_EQ(test, aj_kunit_queue_init(ctx, true, &q[2], &q[3]), 0);
+	KUNIT_EXPECT_EQ(test, q[2].dma_dir, DMA_TO_DEVICE);
+	KUNIT_EXPECT_EQ(test, q[3].dma_dir, DMA_BIDIRECTIONAL);
+}
+
+/* 4:2:0 decodes whole 16x16 blocks: the buffer is larger than the picture. */
+static void apple_jpeg_dec_selection_test(struct kunit *test)
+{
+	static const struct {
+		u32 target, width, height;
+	} cases[] = {
+		{ V4L2_SEL_TGT_COMPOSE, 1918, 1078 },
+		{ V4L2_SEL_TGT_COMPOSE_DEFAULT, 1918, 1078 },
+		{ V4L2_SEL_TGT_COMPOSE_PADDED, 1920, 1088 },
+		{ V4L2_SEL_TGT_COMPOSE_BOUNDS, 1920, 1088 },
+	};
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx = aj_test_setup_dec_m2m(test, "aj-selection", &m2m_ctx);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct v4l2_selection s = {
+			.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+			.target = cases[i].target,
+		};
+
+		KUNIT_ASSERT_EQ(test, aj_kunit_dec_selection(ctx, 1918, 1078, &s), 0);
+		KUNIT_EXPECT_EQ_MSG(test, s.r.width, cases[i].width, "target %#x", s.target);
+		KUNIT_EXPECT_EQ_MSG(test, s.r.height, cases[i].height, "target %#x", s.target);
+	}
+}
+
 static void apple_jpeg_low_quality_quant_job_test(struct kunit *test)
 {
 	static const u32 qualities[] = { 1, 38, 43 };
@@ -2301,6 +2468,73 @@ static void apple_jpeg_decode_chroma_stride_tile_bound_test(struct kunit *test)
 	}
 }
 
+static void apple_jpeg_release_ctrl_event_cleanup(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void apple_jpeg_release_ctrl_event_dummy_run(void *priv)
+{
+}
+
+static void apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test(struct kunit *test)
+{
+	static const struct v4l2_m2m_ops dummy_ops = {
+		.device_run = apple_jpeg_release_ctrl_event_dummy_run,
+	};
+	struct device *dev = kunit_device_register(test, "apple-jpeg-rel-test");
+	struct v4l2_m2m_dev *m2m_dev;
+	struct apple_jpeg *jpeg;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m_dev = v4l2_m2m_init(&dummy_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_jpeg_release_ctrl_event_cleanup,
+						  m2m_dev),
+			0);
+
+	jpeg = aj_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg),
+			0);
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6000);
+
+	KUNIT_EXPECT_EQ(test, aj_kunit_release_with_ctrl_event(jpeg), 0);
+#ifdef CONFIG_DEBUG_MUTEXES
+	KUNIT_EXPECT_NE(test, debug_locks, 0);
+#endif
+}
+
+/* A size above the maximum gets the maximum, up to the largest value. */
+static void apple_jpeg_oversized_format_test(struct kunit *test)
+{
+	static const u32 sizes[] = { 16384, 16385, U32_MAX - 1, U32_MAX };
+	struct device *dev = kunit_device_register(test, "apple-jpeg-fmt-test");
+	struct apple_jpeg *jpeg;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	jpeg = aj_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg),
+			0);
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6000);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
+		struct v4l2_pix_format_mplane pix = {
+			.width = sizes[i],
+			.height = sizes[i],
+			.pixelformat = V4L2_PIX_FMT_NV12,
+		};
+
+		aj_fill_raw(jpeg, &pix);
+		KUNIT_EXPECT_EQ(test, pix.width, 16384U);
+		KUNIT_EXPECT_EQ(test, pix.height, 16384U);
+	}
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -2327,6 +2561,7 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_plane_bounds_and_layout_overflow_test),
 	KUNIT_CASE(apple_jpeg_watchdog_unpowered_no_mmio_test),
 	KUNIT_CASE(apple_jpeg_persistent_failure_test),
+	KUNIT_CASE(apple_jpeg_streamoff_waits_for_running_job_test),
 	KUNIT_CASE(apple_jpeg_unbind_job_test),
 	KUNIT_CASE(apple_jpeg_suspend_cancels_watchdog_test),
 	KUNIT_CASE(apple_jpeg_suspend_error_resumes_m2m_test),
@@ -2335,8 +2570,12 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_reverse_streamoff_clears_drain_after_drc_test),
 	KUNIT_CASE(apple_jpeg_output_seek_clears_empty_drc_wedge_test),
 	KUNIT_CASE(apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test),
+	KUNIT_CASE(apple_jpeg_queue_dma_dir_test),
+	KUNIT_CASE(apple_jpeg_dec_selection_test),
+	KUNIT_CASE(apple_jpeg_oversized_format_test),
 	KUNIT_CASE(apple_jpeg_low_quality_quant_job_test),
 	KUNIT_CASE(apple_jpeg_decode_chroma_stride_tile_bound_test),
+	KUNIT_CASE(apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test),
 	{ }
 };
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the macOS 27 AVE command layouts against drivers/media/platform/apple/ave/ave-command-facts.json.
+"""Check the macOS 27 AVE command layouts against tools/aurora-fwabi/facts/ave/ave-command-facts.json.
 
 The facts give, per macOS build and codec, the size of the Start and Process
 commands the macOS driver builds and the words it reads or writes in them.
@@ -29,7 +29,7 @@ LAYOUT = 'drivers/media/platform/apple/ave/ave-layout.c'
 WRITER = 'drivers/media/platform/apple/ave/ave-writer.c'
 # The AVE_LAYOUT_26A428_FIELDS(rate_copy, hevc_low_delay, dyn_rc) arguments of each build.
 ARGS = {'ave_layout_26a428': ('0x320c', '0xce4', '0'), 'ave_layout_26b123': ('0', '0', '1')}
-FACTS = 'drivers/media/platform/apple/ave/ave-command-facts.json'
+FACTS = 'tools/aurora-fwabi/facts/ave/ave-command-facts.json'
 BUILDS = {'26A428': 'ave_layout_26a428', '26B123': 'ave_layout_26b123'}
 CODECS = ('AVC', 'HEVC')
 COMMANDS = ('Start', 'Process')

@@ -136,11 +136,6 @@
 		status = "disabled";
 	};
 
-	dart_isp_companion5: filter@2ca4ac000 {
-		compatible = "apple,t6030-dapf", "apple,dapf";
-		reg = <0x2 0xca4ac000 0x0 0x4000>;
-	};
-
 	dart_ane_companion3: filter@309804000 {
 		compatible = "apple,t6030-dapf", "apple,dapf";
 		reg = <0x3 0x09804000 0x0 0x4000>;

@@ -3,7 +3,7 @@
 """Exercise the suspend-to-idle resume check of retained DARTs on the host.
 
 The actual state check, quarantine and map functions are extracted from
-apple-dart.c. A retained DART whose translation registers changed must fail
+apple-dart-core.c. A retained DART whose translation registers changed must fail
 resume and quarantine its consumers, so that later maps are refused. These CPU
 tests do not qualify physical retention on a J713.
 """
@@ -102,7 +102,7 @@ struct apple_dart_domain {
     struct io_pgtable_ops *pgtbl_ops;
     struct apple_dart_dcp *dcp;
     struct apple_dart_stream_map stream_maps[1];
-    bool retire_failed, high_bits_ignored;
+    bool retire_failed;
     u64 dma_offset, mask;
 };
 #define to_dart_domain(d) container_of(d, struct apple_dart_domain, domain)
@@ -216,7 +216,8 @@ int main(void)
 
 def main():
     root = Path(__file__).resolve().parents[5]
-    dart = (root / 'drivers/iommu/apple-dart.c').read_text()
+    dart = ''.join((root / 'drivers/iommu' / name).read_text()
+                   for name in ('apple-dart-internal.h', 'apple-dart-core.c'))
     dcp = (root / 'drivers/iommu/apple-dart-dcp.h').read_text()
     code = PRELUDE
     code += macro(dcp, 'apple_dart_dcp_fail') + '\n'

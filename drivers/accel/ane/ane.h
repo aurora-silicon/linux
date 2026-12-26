@@ -96,10 +96,11 @@ struct ane_device {
 	struct list_head bo_list;
 
 	/*
-	 * BOs whose pages are in the DART now. Between jobs this is the last
-	 * job's set; ane_submit() unmaps every other BO before the engine
-	 * starts, so a job reaches only the buffers it names. job_seq tags
-	 * the BOs of the job being set up. Both under engine_lock.
+	 * BOs whose pages are in the DART now. Before the engine starts,
+	 * ane_submit() unmaps every BO that another client created and the
+	 * job does not name, so a job reaches only its own client's buffers
+	 * and the ones it names. job_seq tags the BOs of the job being set
+	 * up. Both under engine_lock.
 	 */
 	struct list_head mapped_list;
 	u64 job_seq;
@@ -226,7 +227,8 @@ struct ane_device {
 /*
  * A BO owns its IOVA range (mm, iova) from BO_INIT to its free, but its
  * pages are in the DART only while @mapped: from the first SUBMIT that
- * names it until a SUBMIT that does not (see ane_dart_confine()).
+ * names it until another client's SUBMIT that does not (see
+ * ane_dart_confine()).
  */
 struct ane_bo {
 	struct drm_gem_object base;
@@ -237,6 +239,8 @@ struct ane_bo {
 	struct page **pages;
 	dma_addr_t iova;
 	u64 job_seq;
+	/* drm_file.client_id of the creator; ids are never reused. */
+	u64 client_id;
 	int prot;
 	bool mapped;
 };
@@ -294,6 +298,7 @@ extern const struct file_operations ane_drm_fops;
 
 u64 ane_bo_iova_size(u32 npages, unsigned int shift);
 int ane_bo_check_size(u64 size, u64 iova_span);
+bool ane_bo_stays_mapped(const struct ane_bo *bo, u64 job_seq, u64 client_id);
 struct page *ane_dart_alloc_scratch_page(void);
 int ane_dart_scratch_slot(struct ane_device *ane, u64 iova, u64 size,
 			  struct drm_mm_node **host);

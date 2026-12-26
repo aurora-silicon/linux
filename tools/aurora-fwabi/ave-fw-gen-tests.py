@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The AVE facts file must generate exactly the hand-written AVE build keys.
 
-Control: every entry of drivers/media/platform/apple/ave/ave-fw-facts.json
+Control: every entry of tools/aurora-fwabi/facts/ave/ave-fw-facts.json
 matches ave.h (the CRC define) and ave-drv.c (the build rows naming it), and
 each entry binds a build row or a fixed preload. Mutations prove the
 check reads each field: a flipped CRC bit, a wrong TEXT size, a wrong DATA
@@ -49,7 +49,7 @@ def main():
     ap.add_argument('--work')
     ap.add_argument('--mutation', choices=sorted(MUTATIONS.keys() | SOURCE_EDITS.keys()))
     a = ap.parse_args()
-    facts = json.loads((gen.AVE / 'ave-fw-facts.json').read_text())
+    facts = json.loads(gen.FACTS.read_text())
     assert facts['builds'], 'no facts'
     if a.mutation in MUTATIONS:
         for e in facts['builds']:

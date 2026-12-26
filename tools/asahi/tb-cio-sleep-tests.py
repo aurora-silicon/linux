@@ -41,16 +41,18 @@ def main():
                             'tb_free_unplugged_xdomains_sw',
                             'tb_cio_abort_cleanup',
                             'tb_complete'))
+    path_src = re.sub(r'^#include.*\n', '', src[paths[0]], flags=re.M)
+    cm_src = re.sub(r'^#include.*\n', '', src[paths[2]], flags=re.M)
     unit = Path(__file__).with_suffix('.c').read_text()
-    for key, value in [('REGS', regs), ('QUIRKS', quirks), ('PATH', src[paths[0]]),
+    for key, value in [('REGS', regs), ('QUIRKS', quirks), ('PATH', path_src),
                        ('TUNNEL_SET_ACTIVE', set_active), ('TUNNEL', methods),
-                       ('CM', src[paths[2]]), ('TB', tb_methods)]:
+                       ('CM', cm_src), ('TB', tb_methods)]:
         unit = unit.replace('/* ACTUAL_' + key + ' */', value)
     mutations = {
         'lose-partial-path': ('path->sleep_valid = true;', 'path->sleep_valid = false;'),
         'skip-hop-replay': ('&path->sleep_hops[i], TB_CFG_HOPS,', '&observed, TB_CFG_HOPS,'),
         'skip-uid-check': ('if (ret || uid != tcm->cio_host_uid)', 'if (ret)'),
-        'skip-router-restore': ('ret = apple_router_restore_sleep(tb->root_switch, &tcm->cio_router);', 'ret = 0;'),
+        'skip-router-restore': ('ret = tb->nhi->ops->router_sleep_restore ?\n\t\t      tb->nhi->ops->router_sleep_restore(tb->nhi) : -EOPNOTSUPP;', 'ret = 0;'),
         'skip-failed-suspend-unwind': ('recover = tb_cio_wake_locked(tb, NULL);', 'recover = 0;'),
         'lost-dock-fails': ('if (ret && ret != -ENOTCONN)', 'if (ret)'),
         'replay-lost-tunnel': ('if (tb_tunnel_is_invalid(tunnel)) {', 'if (false) {'),
@@ -66,14 +68,14 @@ def main():
                                     'tb_sw_read(tb->root_switch, &id, TB_CFG_SWITCH, 0, 1) > 0 ||'),
         'retire-in-unwind': ('if (!host_pci_lost ||\n', 'if (false ||\n'),
         'restart-needs-saved-state': ('restarted = tcm->cio_host_slept;',
-                                      'restarted = tcm->cio_router.valid;'),
+                                      'restarted = tcm->cio_router_saved;'),
         'unwind-unsaved-sleep': ('tb_warn(tb, "CIO router state not saved: %d\\n", ret);',
                                  'goto unwind;'),
         'keep-display-tunnels': ('tb_tunnel_is_dp(tunnel) || ', ''),
         'allow-host-callbacks': ('tunnel->sleep_replay = true;', 'tunnel->sleep_replay = false;'),
         'skip-system-work-drain': ('cancel_delayed_work_sync(&tcm->groups[i].release_work)', 'false'),
         'skip-pm-roles': ('ret = tb_switch_cio_pm_roles(port->remote->sw);', 'ret = 0;'),
-        'save-without-state': ('if (!(tb->nhi->quirks & QUIRK_CIO_NO_ROUTER_STATE)) {', 'if (true) {'),
+        'save-without-state': ('if (!(tb->nhi->quirks & QUIRK_CIO_NO_ROUTER_STATE) &&\n\t    tb->nhi->ops->router_sleep_save) {', 'if (true) {'),
         'restore-failure-fatal': ('if (ret && !(tb->nhi->quirks & QUIRK_CIO_WAKE_GIVES_UP))', 'if (ret)'),
         'wait-links-long': ('QUIRK_CIO_WAKE_GIVES_UP ? cold : 30', 'QUIRK_CIO_WAKE_GIVES_UP ? 30 : 30'),
         'wait-for-no-peer': ('else if (++unplugged == cold)', 'else if (++unplugged == cold + max)'),
@@ -102,8 +104,8 @@ def main():
                                         'tb_ctl_start(tb->ctl);'),
         'abort-keeps-child-plugged': ('if (tb_port_is_null(port) && tb_port_has_remote(port))\n\t\t\ttb_cio_mark_unplugged(port->remote->sw);',
                                       '(void)port;'),
-        'abort-keeps-changed': ('tcm->cio_router.valid = false;\n\ttcm->cio_host_slept = false;\n\ttcm->cio_changed = false;',
-                                'tcm->cio_router.valid = false;\n\ttcm->cio_host_slept = false;'),
+        'abort-keeps-changed': ('tcm->cio_router_saved = false;\n\ttcm->cio_host_slept = false;\n\ttcm->cio_changed = false;',
+                                'tcm->cio_router_saved = false;\n\ttcm->cio_host_slept = false;'),
         'abort-skip-wake-aborted-flag': ('WRITE_ONCE(tcm->cio_wake_aborted, true);', ''),
         'abort-restores-dp-at-complete': ('if (tcm->cio_wake_aborted) {', 'if (false) {'),
         'prepare-keeps-wake-aborted': ('WRITE_ONCE(tcm->cio_wake_aborted, false);', ''),

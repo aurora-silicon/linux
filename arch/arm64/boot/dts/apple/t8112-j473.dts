@@ -233,7 +233,7 @@
 #include "t8112-hwmon.dtsi"
 
 
-#include "t8112-j473-peripherals.dtsi"
+#include "t8112-nfc-d2.dtsi"
 #include "t8112-ane-fw27.dtsi"
 
 /*

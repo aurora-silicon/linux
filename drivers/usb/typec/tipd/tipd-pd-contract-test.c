@@ -133,10 +133,11 @@ static struct tipd_pd_test_ctx *tipd_pd_test_fixture(struct kunit *test,
 	struct tipd_pd_test_ctx *ctx;
 	struct device *dev;
 
-	dev = kunit_device_register(test, "tipd-pd-contract-test");
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	/* Before the device: its power supply uses ctx until it is unregistered. */
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = kunit_device_register(test, "tipd-pd-contract-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 
 	mutex_init(&ctx->cd.tps.lock);
 	ctx->cd.tps.dev = dev;
@@ -467,10 +468,10 @@ static void tipd_pd_contract_non_apple_psy_unchanged_test(struct kunit *test)
 	struct tps6598x *tps;
 	int val = 0;
 
-	dev = kunit_device_register(test, "tipd-non-apple-psy-test");
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	tps = kunit_kzalloc(test, sizeof(*tps), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, tps);
+	dev = kunit_device_register(test, "tipd-non-apple-psy-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 
 	tps->dev = dev;
 	tps->data = tipd_hw_variants[TIPD_VARIANT_TPS6598X];

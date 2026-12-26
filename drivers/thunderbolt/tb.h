@@ -278,6 +278,8 @@ struct tb_bandwidth_group {
  * @max_bw: Maximum possible bandwidth through this adapter if set to
  *	    non-zero.
  * @redrive: For DP IN, if true the adapter is in redrive mode.
+ * @pp_timeout_msec: How long a hop of this adapter is given to drain when a
+ *		     path is deactivated. %0 means a single read.
  *
  * In USB4 terminology this structure represents an adapter (protocol or
  * lane adapter).
@@ -307,6 +309,7 @@ struct tb_port {
 	struct list_head group_list;
 	unsigned int max_bw;
 	bool redrive;
+	unsigned int pp_timeout_msec;
 };
 
 /**
@@ -316,6 +319,7 @@ struct tb_port {
  * @can_offline: Does the port have necessary platform support to move
  *		 it into offline mode and back
  * @offline: The port is currently in offline mode
+ * @component_added: The port was added to the component framework
  * @margining: Pointer to margining structure if enabled
  */
 struct usb4_port {
@@ -323,6 +327,7 @@ struct usb4_port {
 	struct tb_port *port;
 	bool can_offline;
 	bool offline;
+	bool component_added;
 #ifdef CONFIG_USB4_DEBUGFS_MARGINING
 	struct tb_margining *margining;
 #endif
@@ -821,6 +826,7 @@ void tb_domain_remove(struct tb *tb);
 int tb_domain_suspend_noirq(struct tb *tb);
 int tb_domain_resume_noirq(struct tb *tb);
 int tb_domain_suspend(struct tb *tb);
+#if IS_ENABLED(CONFIG_USB4_APPLE_SOC)
 int tb_cio_sleep_prepare(struct tb *tb);
 int tb_cio_sleep(struct tb *tb);
 int tb_cio_wake(struct tb *tb, bool *host_pci_lost);
@@ -828,6 +834,7 @@ void tb_cio_wake_abort_to_lost(struct tb *tb);
 bool tb_cio_wake_aborted(struct tb *tb);
 void tb_cio_sleep_complete(struct tb *tb);
 void tb_cio_sleep_refused(struct tb *tb);
+#endif
 int tb_domain_freeze_noirq(struct tb *tb);
 int tb_domain_thaw_noirq(struct tb *tb);
 void tb_domain_complete(struct tb *tb);
@@ -906,8 +913,6 @@ void tb_switch_remove(struct tb_switch *sw);
 void tb_switch_suspend(struct tb_switch *sw, bool runtime);
 int tb_switch_suspend_cio(struct tb_switch *sw);
 int tb_switch_cio_pm_roles(struct tb_switch *sw);
-void tb_switch_cio_test_dock(u64 *route, ktime_t *bit, ktime_t *ready, int *ret);
-void tb_switch_cio_test_host(struct tb *tb, bool slept);
 int tb_switch_resume(struct tb_switch *sw, bool runtime);
 int tb_switch_reset(struct tb_switch *sw);
 int tb_switch_wait_for_bit(struct tb_switch *sw, u32 offset, u32 bit,
@@ -1134,7 +1139,6 @@ int tb_switch_clx_pm_roles(struct tb_switch *sw);
 int tb_switch_clx_macos_cycle(struct tb_switch *sw);
 void tb_clx_test_set_caller(void *caller);
 void tb_clx_test_fw_log(unsigned int from, unsigned int to);
-void tb_clx_test_sleep_report(struct tb *tb, ktime_t entry);
 
 /**
  * tb_switch_clx_is_enabled() - Checks if the CLx is enabled
@@ -1202,7 +1206,9 @@ static inline bool tb_port_is_apple_host_dpin(const struct tb_port *port)
 	return tb->nhi->host_dp_policy & TB_HOST_DP_NOTIFY;
 }
 
+#if IS_ENABLED(CONFIG_USB4_APPLE_SOC)
 bool tb_has_apple_host_dp_tunnel(struct tb *tb);
+#endif
 
 /* Host DP IN adapter whose bandwidth allocation runs as TB_HOST_DP_BW_HELD_ACK says. */
 static inline bool tb_port_dp_bw_held_ack(const struct tb_port *port)
@@ -1292,10 +1298,14 @@ struct tb_path *tb_path_alloc(struct tb *tb, struct tb_port *src, int src_hopid,
 void tb_path_free(struct tb_path *path);
 int tb_path_activate(struct tb_path *path);
 void tb_path_deactivate(struct tb_path *path);
+int __tb_path_deactivate_hop(struct tb_port *port, int hop_index,
+			     bool clear_fc);
+#if IS_ENABLED(CONFIG_USB4_APPLE_SOC)
 int tb_path_sleep_prepare(struct tb_path *path);
 int tb_path_sleep(struct tb_path *path);
 int tb_path_wake(struct tb_path *path);
 void tb_path_sleep_complete(struct tb_path *path);
+#endif
 int tb_path_deactivate_hop(struct tb_port *port, int hop_index);
 bool tb_path_is_invalid(struct tb_path *path);
 bool tb_path_port_on_path(const struct tb_path *path,
@@ -1536,7 +1546,7 @@ int usb4_port_sw_margin(struct tb_port *port, enum usb4_sb_target target,
 			u8 index, const struct usb4_port_margining_params *params,
 			u32 *results);
 int usb4_port_sw_margin_errors(struct tb_port *port, enum usb4_sb_target target,
-			       u8 index, u32 *errors);
+			       u8 index, u32 *errors, size_t dwords);
 
 int usb4_port_retimer_set_inbound_sbtx(struct tb_port *port, u8 index);
 int usb4_port_retimer_unset_inbound_sbtx(struct tb_port *port, u8 index);
@@ -1692,6 +1702,8 @@ int tb_drom_parse_host_info(const u8 *drom, size_t size, u64 *uid_out,
 			    char *vendor_buf, size_t vendor_len,
 			    char *device_buf, size_t device_len);
 
+#if IS_ENABLED(CONFIG_USB4_APPLE_SOC)
 int tb_apple_sleep_quiesce(struct tb *tb);
+#endif
 
 #endif

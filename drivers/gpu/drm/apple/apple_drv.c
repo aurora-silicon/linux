@@ -24,7 +24,9 @@
 #include <linux/of_platform.h>
 #include <linux/ratelimit.h>
 #include <linux/workqueue.h>
+#include <linux/xarray.h>
 #include <linux/soc/apple/dp-tunnel.h>
+#include <linux/soc/apple/pmgr-misc.h>
 #include <linux/soc/apple/display.h>
 #include <linux/soc/apple/t8132.h>
 
@@ -34,12 +36,12 @@
 #include <drm/drm_blend.h>
 #include <drm/drm_client_event.h>
 #include <drm/clients/drm_client_setup.h>
+#include <drm/clients/drm_fbdev_helper.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_dumb_buffers.h>
-#include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_file.h>
@@ -59,6 +61,7 @@
 
 #include "apple_boot_display.h"
 #include "apple_resume.h"
+#include "dcp-edr.h"
 #include "dcp-hdr-metadata.h"
 #include "dcp-scale.h"
 #include "dcp.h"
@@ -136,6 +139,7 @@ to_apple_connector_state(const struct drm_connector_state *state)
 
 static const struct drm_connector_funcs apple_connector_funcs;
 static const struct drm_connector_helper_funcs apple_connector_helper_funcs;
+static int apple_connector_commit_notch(struct drm_connector *connector, u8 notch);
 
 /* The internal panel pipeline behind @connector, if present. */
 static struct apple_dcp *apple_connector_panel_dcp(struct drm_connector *connector)
@@ -416,14 +420,70 @@ static void apple_drm_notch_owner(struct drm_device *drm, bool owned)
 		schedule_work(&to_apple_drm(drm)->notch_console);
 }
 
+/*
+ * "notch" is the choice of the client that set it, but connector properties
+ * outlive their client, and the next one may not know about the notch.  So a
+ * new master starts from the default, and one that had only dropped master
+ * (a VT switch) gets back what it had chosen: file->driver_priv keeps that,
+ * NULL if it was the default.
+ */
+static void apple_drm_notch_take(struct drm_device *drm, struct drm_file *file)
+{
+	struct drm_connector_list_iter iter;
+	struct drm_connector *conn;
+	int idx, ret;
+
+	if (!drm_dev_enter(drm, &idx))
+		return;
+	drm_connector_list_iter_begin(drm, &iter);
+	drm_for_each_connector_iter(conn, &iter) {
+		struct apple_dcp *dcp = apple_connector_notch_dcp(conn);
+
+		if (!dcp)
+			continue;
+		ret = apple_connector_commit_notch(conn, file->driver_priv ?
+						   xa_to_value(file->driver_priv) :
+						   READ_ONCE(dcp->notch_default));
+		if (ret)
+			drm_warn(drm, "notch choice kept after the DRM master changed (%d)\n",
+				 ret);
+	}
+	drm_connector_list_iter_end(&iter);
+	drm_dev_exit(idx);
+}
+
+static void apple_drm_notch_leave(struct drm_device *drm, struct drm_file *file)
+{
+	struct drm_connector_list_iter iter;
+	struct drm_connector *conn;
+
+	/* notch_policy can lag behind: the tail of a nonblocking commit sets it. */
+	drm_modeset_lock(&drm->mode_config.connection_mutex, NULL);
+	drm_connector_list_iter_begin(drm, &iter);
+	drm_for_each_connector_iter(conn, &iter) {
+		struct apple_dcp *dcp = apple_connector_notch_dcp(conn);
+		u8 notch;
+
+		if (!dcp)
+			continue;
+		notch = to_apple_connector_state(conn->state)->notch;
+		file->driver_priv = notch != READ_ONCE(dcp->notch_default) ?
+				    xa_mk_value(notch) : NULL;
+	}
+	drm_connector_list_iter_end(&iter);
+	drm_modeset_unlock(&drm->mode_config.connection_mutex);
+}
+
 static void apple_drm_master_set(struct drm_device *drm, struct drm_file *file,
 				 bool from_open)
 {
+	apple_drm_notch_take(drm, file);
 	apple_drm_notch_owner(drm, true);
 }
 
 static void apple_drm_master_drop(struct drm_device *drm, struct drm_file *file)
 {
+	apple_drm_notch_leave(drm, file);
 	apple_drm_notch_owner(drm, false);
 }
 
@@ -605,28 +665,27 @@ static void apple_connector_oob_hotplug(struct drm_connector *connector,
 			":0x%x in oob_hotplug event\n", (u32)status);
 }
 
-/* The fabric hold is optional at link time, see dcp.h. */
+/* Without the PMGR fabric control there is nothing to hold. */
 static int apple_drm_fabric_hold(void)
 {
-	typeof(&apple_pmgr_fabric_hold) hold = symbol_get(apple_pmgr_fabric_hold);
+	const struct apple_pmgr_fabric_ops *ops = apple_pmgr_fabric_get_ops();
 	int ret;
 
-	if (!hold)
+	if (!ops)
 		return 0;
-	ret = hold();
-	symbol_put(apple_pmgr_fabric_hold);
+	ret = ops->hold();
+	apple_pmgr_fabric_put_ops();
 	return ret;
 }
 
 static void apple_drm_fabric_release(void)
 {
-	typeof(&apple_pmgr_fabric_release) release =
-		symbol_get(apple_pmgr_fabric_release);
+	const struct apple_pmgr_fabric_ops *ops = apple_pmgr_fabric_get_ops();
 
-	if (!release)
+	if (!ops)
 		return;
-	release();
-	symbol_put(apple_pmgr_fabric_release);
+	ops->release();
+	apple_pmgr_fabric_put_ops();
 }
 
 static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
@@ -827,7 +886,7 @@ static const struct drm_crtc_funcs apple_crtc_funcs = {
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.destroy		= apple_crtc_cleanup,
 	.page_flip		= drm_atomic_helper_page_flip,
-	.reset			= drm_atomic_helper_crtc_reset,
+	.atomic_create_state	= drm_atomic_helper_crtc_create_state,
 	.set_config             = drm_atomic_helper_set_config,
 	.set_crc_source		= apple_crtc_set_crc_source,
 	.verify_crc_source	= apple_crtc_verify_crc_source,
@@ -853,6 +912,7 @@ static void apple_atomic_state_clear(struct drm_atomic_commit *state)
 {
 	drm_atomic_commit_default_clear(state);
 	to_apple_atomic_state(state)->failed_routes = 0;
+	to_apple_atomic_state(state)->brightness_only = false;
 }
 
 static void apple_atomic_state_free(struct drm_atomic_commit *state)
@@ -1366,13 +1426,22 @@ static int apple_atomic_check(struct drm_device *dev,
 	}
 
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+		struct platform_device *dcp_pdev = to_apple_crtc(crtc)->dcp;
+		struct apple_dcp *dcp = dcp_pdev ? platform_get_drvdata(dcp_pdev) : NULL;
 		struct drm_plane_state *plane_state;
 
 		if (t8132_ext_crtc(crtc) || !crtc->primary)
 			continue;
 		if (!crtc_state->enable || !crtc_state->active)
 			continue;
-		if (!dcp_boot_surface_pending(to_apple_crtc(crtc)->dcp))
+		/*
+		 * A CTM-only commit would otherwise submit an empty swap
+		 * (swap_enabled == 0), skipping EDR state and leaving idle cache
+		 * without a surface re-present. Pull the primary plane in so the
+		 * matrix latches with the standing frame.
+		 */
+		if (!dcp_boot_surface_pending(dcp_pdev) &&
+		    !dcp_v27_ctm_only_commit(dcp, crtc, crtc_state))
 			continue;
 
 		plane_state = drm_atomic_get_plane_state(state, crtc->primary);
@@ -1688,9 +1757,12 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_fake_vblank(state);
 	if (notch_changed || scaling_changed)
 		schedule_work(&to_apple_drm(state->dev)->notch_hotplug);
-	drm_atomic_helper_commit_hw_done(state);
-	/* Content Protection requests go to the display processors' queues. */
+	/*
+	 * Content Protection requests go to the display processors' queues.
+	 * Once the hardware is done, the next commit may free this state.
+	 */
 	dcp_hdcp_commit(state);
+	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_wait_for_flip_done(state->dev, state);
 	apple_fail_lost_flips(state);
 	drm_atomic_helper_cleanup_planes(state->dev, state);
@@ -1850,7 +1922,7 @@ static int apple_connector_commit_notch(struct drm_connector *connector, u8 notc
 retry:
 	cs = drm_atomic_get_connector_state(state, connector);
 	ret = PTR_ERR_OR_ZERO(cs);
-	if (!ret) {
+	if (!ret && to_apple_connector_state(cs)->notch != notch) {
 		to_apple_connector_state(cs)->notch = notch;
 		ret = drm_atomic_commit(state);
 	}
@@ -1868,7 +1940,8 @@ out_ctx:
 
 /*
  * /sys/class/drm/cardN-eDP-1/notch: "shown" or "hidden", the same policy as
- * the "notch" connector property, for scripts.
+ * the "notch" connector property, for scripts.  Unlike a client's choice, a
+ * write is also the default for the clients that come later.
  */
 static ssize_t notch_show(struct device *kdev, struct device_attribute *attr,
 			  char *buf)
@@ -1887,7 +1960,8 @@ static ssize_t notch_store(struct device *kdev, struct device_attribute *attr,
 {
 	struct drm_connector *connector = dev_get_drvdata(kdev);
 	int ret = sysfs_match_string(apple_notch_words, buf);
-	int idx;
+	struct apple_dcp *dcp;
+	int idx, notch;
 
 	if (ret < 0) {
 		bool on;
@@ -1896,11 +1970,15 @@ static ssize_t notch_store(struct device *kdev, struct device_attribute *attr,
 			return -EINVAL;
 		ret = on ? DCP_NOTCH_SHOWN : DCP_NOTCH_HIDDEN;
 	}
-	if (!apple_connector_notch_dcp(connector))
+	notch = ret;
+	dcp = apple_connector_notch_dcp(connector);
+	if (!dcp)
 		return -ENODEV;
 	if (!drm_dev_enter(connector->dev, &idx))
 		return -ENODEV;
-	ret = apple_connector_commit_notch(connector, ret);
+	ret = apple_connector_commit_notch(connector, notch);
+	if (!ret)
+		WRITE_ONCE(dcp->notch_default, notch);
 	drm_dev_exit(idx);
 	return ret ? ret : len;
 }
@@ -2091,6 +2169,74 @@ static ssize_t capture_indicator_show(struct device *kdev,
 }
 static DEVICE_ATTR_RO(capture_indicator);
 
+/*
+ * Last ratio requested on the panel in thousandths of reference white.
+ * A submitted frame is not a measurement of the panel. Serialize the
+ * notification with removal even when the pipe is temporarily unrouted.
+ */
+static DEFINE_MUTEX(apple_headroom_lock);
+
+static ssize_t fp16_headroom_milli_show(struct device *kdev,
+					struct device_attribute *attr, char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+
+	if (!dcp || dcp != apple_connector_panel_dcp(connector))
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", READ_ONCE(dcp->fp16_hm) ?: DCP_EDR_UNITY);
+}
+static DEVICE_ATTR_RO(fp16_headroom_milli);
+
+void apple_panel_publish_headroom(struct apple_dcp *dcp, bool scaled)
+{
+	u32 hm = DCP_EDR_UNITY;
+
+	if (!iomfb_v27_linear_fp16(dcp, true))
+		return;
+
+	if (dcp->output_edr && dcp->main_display && dcp->edr_sent &&
+	    !dcp->edr_restart && !READ_ONCE(dcp->edr_bl_off) &&
+	    dcp->edr_hm > DCP_EDR_UNITY && dcp->edr_hm <= dcp->panel.edr_ceiling) {
+		/* Cursor-only updates leave the standing PQ surface alone. */
+		if (!scaled)
+			return;
+		hm = dcp->edr_hm;
+	}
+	if ((READ_ONCE(dcp->fp16_hm) ?: DCP_EDR_UNITY) == hm)
+		return;
+
+	WRITE_ONCE(dcp->fp16_hm, hm);
+	mutex_lock(&apple_headroom_lock);
+	if (dcp->fp16_kdev)
+		sysfs_notify(&dcp->fp16_kdev->kobj, NULL, "fp16_headroom_milli");
+	mutex_unlock(&apple_headroom_lock);
+}
+
+static void apple_headroom_register(struct drm_connector *connector)
+{
+	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+
+	if (!dcp || device_create_file(connector->kdev, &dev_attr_fp16_headroom_milli))
+		return;
+	mutex_lock(&apple_headroom_lock);
+	dcp->fp16_kdev = connector->kdev;
+	mutex_unlock(&apple_headroom_lock);
+}
+
+static void apple_headroom_unregister(struct drm_connector *connector)
+{
+	struct apple_dcp *dcp = to_apple_connector(connector)->fp16_panel;
+
+	if (!dcp)
+		return;
+	mutex_lock(&apple_headroom_lock);
+	if (dcp->fp16_kdev == connector->kdev)
+		dcp->fp16_kdev = NULL;
+	mutex_unlock(&apple_headroom_lock);
+	device_remove_file(connector->kdev, &dev_attr_fp16_headroom_milli);
+}
+
 static int apple_connector_late_register(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
@@ -2133,8 +2279,10 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		dcp_indicator_connector_register(dcp, connector->kdev);
 	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
-	if (!ret)
+	if (!ret) {
+		apple_headroom_register(connector);
 		return 0;
+	}
 	if (dcp && dcp->camera_ind.has_surf) {
 		dcp_indicator_connector_unregister(dcp);
 		device_remove_file(connector->kdev, &dev_attr_capture_indicator);
@@ -2158,6 +2306,7 @@ static void apple_connector_early_unregister(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
 
+	apple_headroom_unregister(connector);
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
 	if (dcp)
 		dcp_indicator_connector_unregister(dcp);
@@ -2470,13 +2619,25 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 	/*
 	 * A panel that shows PQ as EDR keeps its SDR link: SDR and PQ switch
 	 * with the next swap, so a compositor turning HDR on at startup does
-	 * not blank it.  Other EOTFs still go through the mode set's check.
+	 * not blank it.  Pull affected planes in when EOTF or colorspace
+	 * changes on an active CRTC so a connector-only commit re-tags the
+	 * standing surfaces and starts or winds down EDR headroom immediately.
+	 * Other EOTFs still go through the mode set's check.
 	 */
 	if (old->crtc == new->crtc && to_apple_connector(conn)->dcp &&
 	    dcp_edr_live(to_apple_connector(conn)->dcp) &&
 	    (apple_connector_eotf(new) == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
-	     apple_connector_eotf(new) == HDMI_EOTF_SMPTE_ST2084))
+	     apple_connector_eotf(new) == HDMI_EOTF_SMPTE_ST2084)) {
+		if (crtc_state->enable && crtc_state->active &&
+		    (apple_connector_eotf(old) != apple_connector_eotf(new) ||
+		     old->colorspace != new->colorspace)) {
+			ret = drm_atomic_add_affected_planes(state, new->crtc);
+			if (ret)
+				return ret;
+			crtc_state->planes_changed = true;
+		}
 		return 0;
+	}
 	crtc_state->mode_changed = true;
 	return 0;
 }
@@ -2552,6 +2713,25 @@ static const struct drm_encoder_helper_funcs apple_encoder_helper_funcs = {
  * the brightness control in PQ.
  */
 #define DCP_EDR_PQ_REFERENCE_NITS	100
+
+/*
+ * On the 27.2 panel path DCP consumes half-float RGB as linear
+ * light for PQ output. 1.0 means PQ_REFERENCE_LUMINANCE, and values
+ * above 1.0 use the reserved headroom. This is an input convention
+ * of the panel, independent of the output EOTF. Integer planes still
+ * contain PQ codes. Leave the plane formats and calibration alone.
+ */
+static int apple_connector_attach_linear_fp16(struct drm_connector *connector)
+{
+	struct drm_property *prop;
+
+	prop = drm_property_create_range(connector->dev, DRM_MODE_PROP_IMMUTABLE,
+					 "FP16_LINEAR_IN_PQ", 0, 1);
+	if (!prop)
+		return -ENOMEM;
+	drm_object_attach_property(&connector->base, prop, 1);
+	return 0;
+}
 
 static int apple_connector_attach_pq_reference(struct drm_connector *connector)
 {
@@ -2783,10 +2963,19 @@ static int apple_connector_create(struct drm_device *drm,
 		goto err_cleanup;
 	/* As apple_typec_port_rgb8_only(): no output contract on an RGB8 pipe. */
 	if (!dcp_v14_7_is_external(dcp)) {
-		ret = apple_connector_attach_hdr(&connector->base, dcp_panel_edr(dcp),
+		struct apple_dcp *data = platform_get_drvdata(dcp);
+		bool edr = dcp_panel_edr(dcp);
+
+		ret = apple_connector_attach_hdr(&connector->base, edr,
 						 dcp_ext_color_props_supported(dcp));
 		if (ret)
 			goto err_cleanup;
+		if (iomfb_v27_linear_fp16(data, edr)) {
+			ret = apple_connector_attach_linear_fp16(&connector->base);
+			if (ret)
+				goto err_cleanup;
+			connector->fp16_panel = data;
+		}
 	}
 	if (dcp_pdev_scaling_supported(dcp)) {
 		ret = apple_connector_attach_scaling_mode(&connector->base);
@@ -2831,14 +3020,30 @@ err_free:
  * tree must give surfaces 0 and APPLE_CURSOR_SURF as the userspace surfaces,
  * with none above the cursor's but the camera indicator, so that the cursor
  * sits between the primary plane and the indicator.
+ *
+ * Putting a second surface into a firmware 27 swap makes DCP blend an 8-bit
+ * XRGB/XBGR primary's fourth byte as straight alpha (linux#7089), which turns
+ * low-red pixels black under the cursor when the GPU leaves X = R. Only expose
+ * the cursor plane when the primary either omits XRGB formats
+ * (dcp->xrgb_alpha_only) or sends the verified opaque-X property
+ * (iomfb_v27_opaque_x_offers_xrgb()). Refusing cursor commits at atomic-check
+ * time instead is not safe: compositors such as Hyprland/aquamarine keep
+ * submitting the advertised cursor plane and freeze rather than falling back
+ * to a software cursor. Surface 1 is an overlay plane then, which compositors
+ * do test: dcp_crtc_atomic_check() refuses it over an XRGB primary only.
  */
-static bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
-				   const unsigned long *iomfb_surfaces,
-				   unsigned long top_surf)
+VISIBLE_IF_KUNIT bool apple_dcp_cursor_plane(struct device *dev,
+					     struct apple_dcp *dcp,
+					     const unsigned long *iomfb_surfaces,
+					     unsigned long top_surf)
 {
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !iomfb_uses_queue(dcp) ||
 	    iomfb_is_m4(dcp) || dcp_is_ext26(dcp))
 		return false;
+	if (!dcp->xrgb_alpha_only && !iomfb_v27_opaque_x_offers_xrgb(dcp)) {
+		dev_dbg(dev, "no cursor plane: primary offers XRGB without verified opaque-X\n");
+		return false;
+	}
 	/* Only a layout the device tree gives: surface 1 must be listed there. */
 	if (dcp->iomfb_surfaces_synth) {
 		dev_dbg(dev, "no cursor plane: no surface layout in the device tree\n");
@@ -2979,8 +3184,10 @@ static int apple_probe_per_dcp(struct device *dev,
 		return -ENOMEM;
 	ret = drm_crtc_init_with_planes(drm, &crtc->base, planes[0], NULL,
 					&apple_crtc_funcs, NULL);
-	if (ret)
+	if (ret) {
+		kfree(crtc);
 		return ret;
+	}
 
 	drm_crtc_helper_add(&crtc->base, &apple_crtc_helper_funcs);
 	/*
@@ -4403,4 +4610,6 @@ void apple_test_connector_destroy_state(struct drm_connector *connector,
 {
 	apple_connector_destroy_state(connector, state);
 }
+
+#include "apple_notch_client_test.c"
 #endif

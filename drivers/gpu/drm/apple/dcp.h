@@ -4,6 +4,8 @@
 #ifndef __APPLE_DCP_H__
 #define __APPLE_DCP_H__
 
+#include <linux/of.h>
+
 #include <drm/drm_atomic.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_fourcc.h>
@@ -21,6 +23,8 @@ struct apple_atomic_state {
 	struct drm_atomic_commit base;
 	/* Failed route transactions suppress both CRTC enables in this commit. */
 	u32 failed_routes;
+	/* Presents the standing frame at a new level (drm_crtc_set_brightness()) */
+	bool brightness_only;
 	/* Of its CRTCs whose flush has not taken them (dcp_reserve_scanout()) */
 	struct list_head reservations;
 };
@@ -47,17 +51,6 @@ struct apple_crtc {
 };
 
 #define to_apple_crtc(x) container_of(x, struct apple_crtc, base)
-
-/*
- * The pmgr-misc fabric hold (linux/soc/apple/pmgr-misc.h, 010-soc). Declared
- * here until that header is in this tree; apple_drv.c resolves both with
- * symbol_get() and behaves as their !CONFIG_APPLE_PMGR_MISC stubs without a
- * provider.
- */
-#ifndef __LINUX_SOC_APPLE_PMGR_MISC_H
-int apple_pmgr_fabric_hold(void);
-void apple_pmgr_fabric_release(void);
-#endif
 
 struct apple_encoder {
 	struct drm_encoder base;
@@ -88,6 +81,14 @@ bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz);
 bool dcp_peer_may_pair_v27(struct apple_dcp *dcp);
 u32 dcp_peer_split_width_v27(struct apple_dcp *dcp);
 void dcp_peer_limit_update_v27(struct drm_device *drm);
+#define DCP_PEER_RECALL_POLL_MS	1000
+bool dcp_peer_lent_v27(struct apple_dcp *dcp, bool *active);
+bool dcp_peer_recall_v27(struct apple_dcp *lent);
+bool dcp_peer_claim_v27(struct apple_dcp *dcp);
+void dcp_peer_claim_done_v27(struct apple_dcp *dcp);
+void dcp_peer_route_left_v27(struct apple_dcp *dcp);
+bool dcp_peer_replug_run_v27(struct apple_dcp *dcp);
+bool dcp_peer_recall_run_v27(struct apple_dcp *dcp, bool waited, bool *freed);
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state);
 int dcp_peer_color_v27(struct apple_dcp *dcp, struct iomfb_set_matrix_req *matrix);
@@ -248,10 +249,42 @@ void dcp_unregister(void);
 int __init dcp_audio_register(void);
 void dcp_audio_unregister(void);
 
-int apple_j613_25g83_coldplug(void);
 unsigned int apple_j613_25g83_clock_hz(void);
-/* A J613, or a J615 whose boot loader carries the experimental opt-in. */
-bool apple_t8122_25g83_board(void);
+
+enum t8122_25g83_panel {
+	T8122_25G83_PANEL_13,
+	T8122_25G83_PANEL_15,
+};
+
+int apple_t8122_25g83_panel(struct device_node *np, enum t8122_25g83_panel *panel);
+bool apple_t8122_25g83_mapped(struct device_node *display, struct device_node *piodma,
+			      struct device_node *dcp);
+#if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
+int apple_j613_25g83_coldplug(void);
+bool apple_t8122_25g83_firmware(struct device_node *np, const char *compat,
+				enum dcp_firmware_version *version);
+bool dcp_ext26_admitted(struct device_node *np);
+#else
+static inline int apple_j613_25g83_coldplug(void)
+{
+	return 0;
+}
+
+/* Refuse the profile here, or its DCP would be driven with another ABI. */
+static inline bool apple_t8122_25g83_firmware(struct device_node *np, const char *compat,
+					      enum dcp_firmware_version *version)
+{
+	if (!of_property_present(np, "apple,j613-25g83-profile"))
+		return false;
+	*version = DCP_FIRMWARE_UNKNOWN;
+	return true;
+}
+
+static inline bool dcp_ext26_admitted(struct device_node *np)
+{
+	return false;
+}
+#endif
 
 void dcp_typec_hybrid_first_dt(void);
 void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp);
@@ -263,7 +296,7 @@ void dcp_hdmi_yield_link(struct apple_dcp *dcp);
 void dcp_link_recovery_schedule(struct apple_dcp *dcp);
 void dcp_ext_plug_done(struct apple_dcp *dcp, bool plug);
 
-/* Desktop 26.6 dual-pipe peer (dcp-peer-v26_6.inc, included from dcp.c) */
+/* Desktop 26.6 dual-pipe peer (dcp-peer-v26_6.c) */
 struct dptx_port;
 int dcp_peer_hints_26_6(struct apple_dcp *dcp, struct dptx_port *port,
 			const void *data, size_t size,
@@ -281,6 +314,7 @@ bool dcp_peer_swap_complete_26_6(struct apple_dcp *dcp, u32 swap_id);
 int dcp_peer_stop_26_6(struct apple_dcp *dcp);
 void dcp_peer_release_26_6(struct apple_dcp *dcp);
 void dcp_peer_bound_26_6(struct apple_dcp *dcp);
+void dcp_peer_drop(struct apple_dcp *dcp);
 
 bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode);
 

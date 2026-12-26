@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Displays on the Mac Studio's two front USB-C ports (die 1's ATC0 and ATC1).
+ *
+ * The crossbar joins a port only to the display engines of its own die. Die 1 has four: dcpext4
+ * drives the HDMI port, and dcpext5..7 below, die 1's dcpext1..3, drive the front ports. Each
+ * block is its die-0 counterpart (t6050-peripherals.dtsi) at the die stride, with die-local
+ * interrupts, as in this board's ADT. The bandwidth scratch is the exception: the ADT's agents are
+ * numbered across both dies (dcpext5..7 are 9..11), so each has its own slot.
+ *
+ * All of it starts disabled. The boot loader checks that an engine runs the expected firmware,
+ * writes its routes into the empty typec-routes from the ADT, and enables it with the crossbars
+ * its routes need.
+ */
+
+&pmgr2_die1 {
+	/* Die 1's ATC0 and ATC1 DP IN clock gates (ADT gates 0xee..0xf5) */
+	ps_atc4_common_dp_0: power-controller@98 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x98 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc4_common_dp_0";
+	};
+	ps_atc4_common_dp_1: power-controller@a0 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xa0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc4_common_dp_1";
+	};
+	ps_atc4_common_dp_2: power-controller@a8 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xa8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc4_common_dp_2";
+	};
+	ps_atc4_common_dp_3: power-controller@b0 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xb0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc4_common_dp_3";
+	};
+	ps_atc5_common_dp_0: power-controller@b8 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xb8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc5_common_dp_0";
+	};
+	ps_atc5_common_dp_1: power-controller@c0 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc5_common_dp_1";
+	};
+	ps_atc5_common_dp_2: power-controller@c8 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc5_common_dp_2";
+	};
+	ps_atc5_common_dp_3: power-controller@d0 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xd0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc5_common_dp_3";
+	};
+};
+
+/*
+ * The DP IN pixel clock sources and gates of the front ports' DP tunnels, as
+ * t6050-atc0-dp-tunnel.dtsi and t6050-atc1-dp-tunnel.dtsi for die 0. The routers' DP IN interrupts
+ * are in t6050-j775d-front.dtsi.
+ */
+&atc4_phy {
+	reg = <0x42 0xa3000000 0x0 0x2c000>,
+	      <0x42 0xa2a90000 0x0 0x4000>,
+	      <0x42 0xa2800000 0x0 0x4000>,
+	      <0x42 0xa3200000 0x0 0x4000>,
+	      <0x42 0xa3244000 0x0 0x4000>,
+	      <0x42 0xa0000000 0x0 0x8000>,
+	      <0x42 0xa0020000 0x0 0x4000>,
+	      <0x42 0xa3250000 0x0 0x4000>,
+	      <0x42 0xa3140000 0x0 0x4000>,
+	      <0x42 0xa30c0000 0x0 0x10000>,
+	      <0x42 0xa2a84000 0x0 0x4000>,
+	      <0x42 0x80000048 0x0 0x10>;
+	reg-names = "core", "usb2phy", "usb2-digital", "reset", "fabric", "axi2af", "lioa",
+		    "common-cfg", "usb-control", "firmware-data", "pipehandler",
+		    "dp-clock-source";
+	power-domains = <&ps_atc4_usb_aon>, <&ps_atc4_common>, <&ps_atc4_phymxwrap>,
+			<&ps_atc4_usb>, <&ps_atc4_common_dp_0>, <&ps_atc4_common_dp_1>,
+			<&ps_atc4_common_dp_2>, <&ps_atc4_common_dp_3>;
+	power-domain-names = "usb-aon", "common", "wrapper", "usb", "dp0", "dp1", "dp2", "dp3";
+};
+
+&atc1_phy_die1 {
+	reg = <0x42 0xab000000 0x0 0x2c000>,
+	      <0x42 0xaaa90000 0x0 0x4000>,
+	      <0x42 0xaa800000 0x0 0x4000>,
+	      <0x42 0xab200000 0x0 0x4000>,
+	      <0x42 0xab244000 0x0 0x4000>,
+	      <0x42 0xa8000000 0x0 0x8000>,
+	      <0x42 0xa8020000 0x0 0x4000>,
+	      <0x42 0xab250000 0x0 0x4000>,
+	      <0x42 0xab140000 0x0 0x4000>,
+	      <0x42 0xab0c0000 0x0 0x10000>,
+	      <0x42 0xaaa84000 0x0 0x4000>,
+	      <0x42 0x80000058 0x0 0x10>;
+	reg-names = "core", "usb2phy", "usb2-digital", "reset", "fabric", "axi2af", "lioa",
+		    "common-cfg", "usb-control", "firmware-data", "pipehandler",
+		    "dp-clock-source";
+	power-domains = <&ps_atc1_usb_aon_die1>, <&ps_atc1_common_die1>, <&ps_atc1_phymxwrap_die1>,
+			<&ps_atc1_usb_die1>, <&ps_atc5_common_dp_0>, <&ps_atc5_common_dp_1>,
+			<&ps_atc5_common_dp_2>, <&ps_atc5_common_dp_3>;
+	power-domain-names = "usb-aon", "common", "wrapper", "usb", "dp0", "dp1", "dp2", "dp3";
+};
+
+&die1 {
+	/* /arm-io/atc4-dpxbar */
+	atc4_dpxbar: mux@42a324c000 {
+		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
+		reg = <0x42 0xa324c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc4_usb_aon>, <&ps_atc4_common>;
+		power-domain-names = "usb-aon", "common";
+		status = "disabled";
+	};
+
+	/* /arm-io/atc5-dpxbar */
+	atc5_dpxbar: mux@42ab24c000 {
+		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
+		reg = <0x42 0xab24c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc1_usb_aon_die1>, <&ps_atc1_common_die1>;
+		power-domain-names = "usb-aon", "common";
+		status = "disabled";
+	};
+
+	dcpext5_mbox: mailbox@4392e08000 {
+		compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x43 0x92e08000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1 1195 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1196 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1197 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1198 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		status = "disabled";
+	};
+
+	dcpext5: dcp@4392e00000 {
+		compatible = "apple,t6050-dcpext", "apple,dcpext";
+		reg = <0x43 0x92e00000 0x0 0x4000>,
+		      <0x43 0x90000000 0x0 0x4000000>,
+		      <0x43 0x92240000 0x0 0x10000>,
+		      <0x43 0x923ac000 0x0 0x4000>,
+		      <0x43 0x92800000 0x0 0x800000>,
+		      <0x42 0x86700000 0x0 0x114000>,
+		      <0x43 0x92850000 0x0 0x4000>;
+		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3", "disp-4", "iop-vbar";
+		mboxes = <&dcpext5_mbox>;
+		mbox-names = "mbox";
+		iommus = <&dcpext5_dart 23>;
+		apple,connector-type = "USB-C";
+		apple,hdcp-channels = <265 266>;
+		apple,iomfb-surfaces = <1 1 0 0>;
+		apple,bw-scratch = <&dcpext0_pmc_die1 0 5 0x44000>;
+		apple,dcp-index = <2>;
+		apple,clock-ids;
+		status = "disabled";
+
+		piodma {
+			iommus = <&dispext5_dart 16>;
+		};
+
+		typec-routes {
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+
+	dcpext5_dart: iommu@4392340000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x43 0x92340000 0x0 0x20000>;
+		interrupts = <AIC_IRQ 1 1142 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
+		status = "disabled";
+	};
+
+	dispext5_dart: iommu@4392300000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		/* Scanout and PIODMA share the first register window, as on dart_dispext0 */
+		reg = <0x43 0x92300000 0x0 0xc000>;
+		interrupts = <AIC_IRQ 1 1142 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
+		status = "disabled";
+	};
+
+	dcpext6_mbox: mailbox@4302e08000 {
+		compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x43 0x2e08000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1 1267 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1268 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1269 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1270 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		status = "disabled";
+	};
+
+	dcpext6: dcp@4302e00000 {
+		compatible = "apple,t6050-dcpext", "apple,dcpext";
+		reg = <0x43 0x2e00000 0x0 0x4000>,
+		      <0x43 0x0 0x0 0x4000000>,
+		      <0x43 0x2240000 0x0 0x10000>,
+		      <0x43 0x23ac000 0x0 0x4000>,
+		      <0x43 0x2800000 0x0 0x800000>,
+		      <0x42 0x86700000 0x0 0x114000>,
+		      <0x43 0x2850000 0x0 0x4000>;
+		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3", "disp-4", "iop-vbar";
+		mboxes = <&dcpext6_mbox>;
+		mbox-names = "mbox";
+		iommus = <&dcpext6_dart 23>;
+		apple,connector-type = "USB-C";
+		apple,hdcp-channels = <267 268>;
+		apple,iomfb-surfaces = <1 1 0 0>;
+		apple,bw-scratch = <&dcpext0_pmc_die1 0 5 0x48000>;
+		apple,dcp-index = <3>;
+		apple,clock-ids;
+		status = "disabled";
+
+		piodma {
+			iommus = <&dispext6_dart 16>;
+		};
+
+		typec-routes {
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+
+	dcpext6_dart: iommu@4302340000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x43 0x2340000 0x0 0x20000>;
+		interrupts = <AIC_IRQ 1 1214 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
+		status = "disabled";
+	};
+
+	dispext6_dart: iommu@4302300000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		/* Scanout and PIODMA share the first register window, as on dart_dispext0 */
+		reg = <0x43 0x2300000 0x0 0xc000>;
+		interrupts = <AIC_IRQ 1 1214 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
+		status = "disabled";
+	};
+
+	dcpext7_mbox: mailbox@4306e08000 {
+		compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x43 0x6e08000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1 1339 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1340 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1341 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1342 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		status = "disabled";
+	};
+
+	dcpext7: dcp@4306e00000 {
+		compatible = "apple,t6050-dcpext", "apple,dcpext";
+		reg = <0x43 0x6e00000 0x0 0x4000>,
+		      <0x43 0x4000000 0x0 0x4000000>,
+		      <0x43 0x6240000 0x0 0x10000>,
+		      <0x43 0x63ac000 0x0 0x4000>,
+		      <0x43 0x6800000 0x0 0x800000>,
+		      <0x42 0x86700000 0x0 0x114000>,
+		      <0x43 0x6850000 0x0 0x4000>;
+		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3", "disp-4", "iop-vbar";
+		mboxes = <&dcpext7_mbox>;
+		mbox-names = "mbox";
+		iommus = <&dcpext7_dart 23>;
+		apple,connector-type = "USB-C";
+		apple,hdcp-channels = <269 270>;
+		apple,iomfb-surfaces = <1 1 0 0>;
+		apple,bw-scratch = <&dcpext0_pmc_die1 0 5 0x4c000>;
+		apple,dcp-index = <4>;
+		apple,clock-ids;
+		status = "disabled";
+
+		piodma {
+			iommus = <&dispext7_dart 16>;
+		};
+
+		typec-routes {
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+
+	dcpext7_dart: iommu@4306340000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x43 0x6340000 0x0 0x20000>;
+		interrupts = <AIC_IRQ 1 1286 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
+		status = "disabled";
+	};
+
+	dispext7_dart: iommu@4306300000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		/* Scanout and PIODMA share the first register window, as on dart_dispext0 */
+		reg = <0x43 0x6300000 0x0 0xc000>;
+		interrupts = <AIC_IRQ 1 1286 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
+		status = "disabled";
+	};
+};

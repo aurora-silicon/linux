@@ -34,8 +34,12 @@ typedef uint64_t resource_size_t;
 #define IORESOURCE_MEM_NONPOSTED (1UL << 7)
 #define PCI_ROM_RESOURCE 6
 
+#define TTM_PL_VRAM 2
+#define TTM_PL_PRIV 3
+#define AMDGPU_PL_NPA (TTM_PL_PRIV + 6)
+
 struct ttm_resource {
-	int dummy;
+	uint32_t mem_type;
 };
 
 struct amdgpu_res_cursor {
@@ -253,6 +257,30 @@ static void test_vm_16k_subpage_mapping(void)
 	assert(mapped_gpu_pages[3] == 0x20000000ULL);
 }
 
+/* Without system pages, VRAM adds the VRAM base and NPA maps the offset as is. */
+static void test_vm_vram_and_npa_address(void)
+{
+	const uint64_t vram_base = 0x8000000000ULL;
+	struct amdgpu_vm_update_params params = { 0 };
+	struct amdgpu_device adev = { 0 };
+	struct ttm_resource res = { .mem_type = TTM_PL_VRAM };
+
+	mapped_count = 0;
+	assert(run_vm_update_loop(&params, &adev, &res, NULL, 0x2000, 0, 1,
+				  AMDGPU_PTE_VALID, vram_base) == 0);
+	assert(mapped_count == 2);
+	assert(mapped_gpu_pages[0] == vram_base + 0x2000ULL);
+	assert(mapped_gpu_pages[1] == vram_base + 0x3000ULL);
+
+	res.mem_type = AMDGPU_PL_NPA;
+	mapped_count = 0;
+	assert(run_vm_update_loop(&params, &adev, &res, NULL, 0x2000, 0, 1,
+				  AMDGPU_PTE_VALID, vram_base) == 0);
+	assert(mapped_count == 2);
+	assert(mapped_gpu_pages[0] == 0x2000ULL);
+	assert(mapped_gpu_pages[1] == 0x3000ULL);
+}
+
 static void test_nonposted_rom_and_bar0(void)
 {
 	struct pci_dev pdev = { 0 };
@@ -284,6 +312,7 @@ static void test_nonposted_rom_and_bar0(void)
 int main(void)
 {
 	test_vm_16k_subpage_mapping();
+	test_vm_vram_and_npa_address();
 	test_nonposted_rom_and_bar0();
 	puts("amdgpu-vm-16k: pass");
 	return 0;

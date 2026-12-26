@@ -6,6 +6,9 @@
 //! This is deliberately not a general APFS implementation. Unsupported tree
 //! shapes, encryption, fragmented files, and bad metadata fail closed. In
 //! particular, finding an extent does not authorize raw writes to that file.
+//!
+//! Built only when `CONFIG_APPLE_SEP_XART_APFS` is enabled and wired into
+//! `xart_store` through [`crate::xart_store::ExtentResolver`].
 
 use crate::shim;
 use kernel::prelude::*;
@@ -44,6 +47,7 @@ const NODE_NOHEADER: u16 = 0x10;
 const OMAP_DELETED: u32 = 0x1;
 const OMAP_ENCRYPTED: u32 = 0x4;
 const KEY_TYPE_SHIFT: u32 = 60;
+const OBJ_ID_MASK: u64 = (1 << KEY_TYPE_SHIFT) - 1;
 const REC_INODE: u64 = 3;
 const REC_FILE_EXTENT: u64 = 8;
 const REC_DIR: u64 = 9;
@@ -285,6 +289,16 @@ fn omap_lookup<I: ApfsIo>(
     Ok(paddr)
 }
 
+/// The header of a file-system tree key: the record type in the top bits and
+/// the object ID below. An ID that reaches into the type bits would match a
+/// record of another type, so it is refused.
+fn fs_key(kind: u64, id: u64) -> Result<u64> {
+    if id & !OBJ_ID_MASK != 0 {
+        return Err(EINVAL);
+    }
+    Ok((kind << KEY_TYPE_SHIFT) | id)
+}
+
 fn is_gigalocker_name(name: &[u8]) -> bool {
     if name == b".gl" {
         return true;
@@ -463,7 +477,7 @@ fn xart_extent<I: ApfsIo>(
             }
         }
     }
-    let gl_file = gl_file.ok_or(ENODATA)?;
+    let inode_key = fs_key(REC_INODE, gl_file.ok_or(ENODATA)?)?;
     let mut private_id: Option<u64> = None;
     let mut inode_flags: Option<u64> = None;
     for i in 0..count {
@@ -471,7 +485,7 @@ fn xart_extent<I: ApfsIo>(
         if key.len() < 8 {
             return Err(EINVAL);
         }
-        if le64(key, 0)? != ((REC_INODE << KEY_TYPE_SHIFT) | gl_file) {
+        if le64(key, 0)? != inode_key {
             continue;
         }
         if key.len() != 8 {
@@ -484,13 +498,14 @@ fn xart_extent<I: ApfsIo>(
         inode_flags = Some(flags);
     }
     let private_id = private_id.ok_or(ENODATA)?;
+    let extent_key = fs_key(REC_FILE_EXTENT, private_id)?;
     let mut extent: Option<u64> = None;
     for i in 0..count {
         let (key, val) = node_entry(&root, i, false)?;
         if key.len() < 8 {
             return Err(EINVAL);
         }
-        if le64(key, 0)? != ((REC_FILE_EXTENT << KEY_TYPE_SHIFT) | private_id) {
+        if le64(key, 0)? != extent_key {
             continue;
         }
         if key.len() != 16 || val.len() < 24 {
@@ -613,6 +628,15 @@ fn locate_io<I: ApfsIo>(file: &I, writes_enabled: bool) -> Result<u64> {
 /// Return the byte offset of the sole contiguous 6 MiB `.gl` file extent.
 pub(crate) fn locate(file: &shim::StoreFile, writes_enabled: bool) -> Result<u64> {
     locate_io(file, writes_enabled)
+}
+
+/// In-kernel APFS [`crate::xart_store::ExtentResolver`] implementation.
+pub(crate) struct ApfsExtentResolver;
+
+impl crate::xart_store::ExtentResolver<shim::StoreFile> for ApfsExtentResolver {
+    fn resolve_extent(&self, file: &shim::StoreFile, writes_enabled: bool) -> Result<u64> {
+        locate(file, writes_enabled)
+    }
 }
 
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
@@ -763,6 +787,8 @@ mod tests {
         hashed_dir: bool,
         dir_extra_byte: bool,
         dir_kind: u16,
+        dir_file_id: u64,
+        inode_key_type: u64,
         inode_extra_key_byte: bool,
         inode_mode: u16,
         inode_bsd_flags: u32,
@@ -770,6 +796,8 @@ mod tests {
         include_dstream: bool,
         dstream_size: u64,
         dstream_crypto_id: u64,
+        inode_private_id: u64,
+        extent_key_type: u64,
         extent_extra_key_byte: bool,
         extent_paddr: u64,
         extent_crypto_id: u64,
@@ -786,6 +814,8 @@ mod tests {
                 hashed_dir: true,
                 dir_extra_byte: false,
                 dir_kind: DT_REG,
+                dir_file_id: TEST_GL_INO,
+                inode_key_type: REC_INODE,
                 inode_extra_key_byte: false,
                 inode_mode: S_IFREG | 0o600,
                 inode_bsd_flags: 0,
@@ -793,6 +823,8 @@ mod tests {
                 include_dstream: true,
                 dstream_size: FILE_SIZE,
                 dstream_crypto_id: 0,
+                inode_private_id: TEST_GL_PRIVATE_ID,
+                extent_key_type: REC_FILE_EXTENT,
                 extent_extra_key_byte: false,
                 extent_paddr: TEST_GL_EXTENT_PADDR,
                 extent_crypto_id: 0,
@@ -914,7 +946,7 @@ mod tests {
                 &mut ev,
                 &((1u64 << 60) | (FILE_SIZE / BLOCK as u64)).to_le_bytes(),
             )?;
-            push_bytes(&mut ev, &TEST_GL_PRIVATE_ID.to_le_bytes())?;
+            push_bytes(&mut ev, &self.inode_private_id.to_le_bytes())?;
             push_bytes(&mut ev, &1u32.to_le_bytes())?;
             extref_entries.push((ek, ev), GFP_KERNEL)?;
             let mut extref_tree = make_btree_node(&extref_entries, NODE_ROOT | NODE_LEAF, false)?;
@@ -967,7 +999,7 @@ mod tests {
                 dk.push(0, GFP_KERNEL)?;
             }
             let mut dv = KVec::new();
-            push_bytes(&mut dv, &TEST_GL_INO.to_le_bytes())?;
+            push_bytes(&mut dv, &self.dir_file_id.to_le_bytes())?;
             push_bytes(&mut dv, &0u64.to_le_bytes())?;
             push_bytes(&mut dv, &self.dir_kind.to_le_bytes())?;
             fs_entries.push((dk, dv), GFP_KERNEL)?;
@@ -976,7 +1008,7 @@ mod tests {
             let mut ik = KVec::new();
             push_bytes(
                 &mut ik,
-                &((REC_INODE << KEY_TYPE_SHIFT) | TEST_GL_INO).to_le_bytes(),
+                &((self.inode_key_type << KEY_TYPE_SHIFT) | TEST_GL_INO).to_le_bytes(),
             )?;
             if self.inode_extra_key_byte {
                 ik.push(0, GFP_KERNEL)?;
@@ -984,7 +1016,7 @@ mod tests {
             let mut iv = KVec::new();
             iv.resize(INODE_XFIELDS, 0, GFP_KERNEL)?;
             put64(&mut iv, 0, ROOT_DIR);
-            put64(&mut iv, 8, TEST_GL_PRIVATE_ID);
+            put64(&mut iv, 8, self.inode_private_id);
             put64(&mut iv, 48, self.inode_internal_flags);
             put32(&mut iv, 68, self.inode_bsd_flags);
             put16(&mut iv, 80, self.inode_mode);
@@ -1010,7 +1042,7 @@ mod tests {
             let mut fk = KVec::new();
             push_bytes(
                 &mut fk,
-                &((REC_FILE_EXTENT << KEY_TYPE_SHIFT) | TEST_GL_PRIVATE_ID).to_le_bytes(),
+                &((self.extent_key_type << KEY_TYPE_SHIFT) | TEST_GL_PRIVATE_ID).to_le_bytes(),
             )?;
             push_bytes(&mut fk, &0u64.to_le_bytes())?;
             if self.extent_extra_key_byte {
@@ -1157,6 +1189,44 @@ mod tests {
             Ok(TEST_GL_EXTENT_PADDR * BLOCK as u64)
         );
         assert_eq!(locate_io(&img6, true), Err(ENOTSUPP));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_ids_that_spill_into_the_key_type() -> Result<()> {
+        // The directory entry's inode number carries type bits 0x4, so its
+        // inode lookup would match a type 0x7 (REC_INODE | 0x4) record.
+        let mut cfg = FixtureCfg::valid();
+        cfg.dir_file_id = (0x4 << KEY_TYPE_SHIFT) | TEST_GL_INO;
+        cfg.inode_key_type = REC_INODE | 0x4;
+        let img = cfg.build()?;
+        assert_eq!(locate_io(&img, false), Err(EINVAL));
+        assert_eq!(locate_io(&img, true), Err(EINVAL));
+
+        // The inode's private ID carries type bit 0x1, so its extent lookup
+        // would match a REC_DIR (REC_FILE_EXTENT | 0x1) record.
+        let mut cfg2 = FixtureCfg::valid();
+        cfg2.inode_private_id = (0x1 << KEY_TYPE_SHIFT) | TEST_GL_PRIVATE_ID;
+        cfg2.extent_key_type = REC_DIR;
+        let img2 = cfg2.build()?;
+        assert_eq!(locate_io(&img2, false), Err(EINVAL));
+        assert_eq!(locate_io(&img2, true), Err(EINVAL));
+
+        // Type bits that are already set in the key type alias instead: the
+        // inode number with bit 60 still builds a REC_INODE key, and the
+        // private ID with bit 63 still builds a REC_FILE_EXTENT key, each
+        // for the valid record with the low 60 bits.
+        let mut cfg3 = FixtureCfg::valid();
+        cfg3.dir_file_id = (0x1 << KEY_TYPE_SHIFT) | TEST_GL_INO;
+        let img3 = cfg3.build()?;
+        assert_eq!(locate_io(&img3, false), Err(EINVAL));
+        assert_eq!(locate_io(&img3, true), Err(EINVAL));
+
+        let mut cfg4 = FixtureCfg::valid();
+        cfg4.inode_private_id = (0x8 << KEY_TYPE_SHIFT) | TEST_GL_PRIVATE_ID;
+        let img4 = cfg4.build()?;
+        assert_eq!(locate_io(&img4, false), Err(EINVAL));
+        assert_eq!(locate_io(&img4, true), Err(EINVAL));
         Ok(())
     }
 }

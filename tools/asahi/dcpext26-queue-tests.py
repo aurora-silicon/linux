@@ -15,7 +15,7 @@ def function(name):
     elif name == 'iomfb_scanout_prepare_h17p':
         a = s.index('\n' + name + '(struct apple_dcp') + 1
     elif name == 'iomfb_queue_atomic':
-        a = s.index('static void ' + name + '(')
+        a = s.index('VISIBLE_IF_KUNIT void ' + name + '(')
     else:
         a = s.rfind('\n', 0, a) + 1
     b = s.index('\n}', s.index('{', a)) + 2
@@ -159,9 +159,10 @@ static void setup(struct apple_dcp *d){
 }
 int main(void){
  struct apple_dcp closed={0};setup(&closed);closed.sleep_v27_closed=true;
- struct iomfb_transaction ordinary={0}, sleep={.start=iomfb_v27_sleep_start};
- INIT_LIST_HEAD(&ordinary.link);INIT_LIST_HEAD(&sleep.link);
+ struct iomfb_transaction ordinary={0}, sleep={.start=iomfb_v27_sleep_start}, pres={.presentation=true};
+ INIT_LIST_HEAD(&ordinary.link);INIT_LIST_HEAD(&sleep.link);INIT_LIST_HEAD(&pres.link);
  assert(iomfb_queue(&closed,&ordinary)==-EBUSY && closed.iomfb.queued==0);
+ assert(iomfb_queue(&closed,&pres)==-EAGAIN && closed.iomfb.queued==0);
  assert(iomfb_queue(&closed,&sleep)==0 && closed.iomfb.queued==1);
  list_del(&sleep.link);closed.iomfb.queued=0;
  struct apple_dcp d={0};setup(&d);struct drm_crtc c={0};

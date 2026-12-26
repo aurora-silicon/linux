@@ -4,6 +4,8 @@ config PHY_APPLE_ATC
 	depends on (ARM64 && ARCH_APPLE) || (COMPILE_TEST && !GENERIC_ATOMIC64)
 	depends on TYPEC
 	depends on USB || !USB
+	depends on USB_DWC3 || !USB_DWC3
+	select APPLE_DISPLAY_OPS
 	select GENERIC_PHY
 	select APPLE_TUNABLE
 	help
@@ -91,6 +93,7 @@ config PHY_APPLE_T6050_DP
 	tristate "Apple T6050 DisplayPort and Type-C combo PHY"
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on OF && PM && TYPEC
+	select APPLE_DISPLAY_OPS
 	select GENERIC_PHY
 	select APPLE_TUNABLE
 	select APPLE_RTKIT

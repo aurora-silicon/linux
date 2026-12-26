@@ -14,6 +14,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t8152-sleep",
 	"apple,t6040-sleep",
 	"apple,t6050-sleep",
+	"apple,t6050-max-sleep",
 	"apple,t6050-j716c-sleep",
 	"apple,t6000-sleep",
 	"apple,t6001-sleep",
@@ -384,7 +385,7 @@ static void apple_sleep_test_j716c_full(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, state);
 	KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(max), 0);
 	KUNIT_EXPECT_PTR_EQ(test, max->unavailable_reason, NULL);
-	KUNIT_EXPECT_STREQ(test, max->machine, "apple,j716c");
+	KUNIT_EXPECT_TRUE(test, max->check_cpu_inventory);
 	KUNIT_EXPECT_PTR_EQ(test, max->regions, &t6050_j716c_region_profile);
 	KUNIT_EXPECT_EQ(test, sleep_region_validate(max->regions), 0);
 	KUNIT_EXPECT_EQ(test, max->regions->ntables, pro->regions->ntables);
@@ -428,7 +429,7 @@ static void apple_sleep_test_j714s_unchanged(struct kunit *test)
 	const struct apple_sleep_soc *pro = &t6050_sleep_soc;
 
 	KUNIT_EXPECT_PTR_EQ(test, pro->unavailable_reason, NULL);
-	KUNIT_EXPECT_STREQ(test, pro->machine, "apple,j714s");
+	KUNIT_EXPECT_TRUE(test, pro->check_cpu_inventory);
 	KUNIT_EXPECT_PTR_EQ(test, pro->ops, &t6050_sleep_ops);
 	KUNIT_EXPECT_TRUE(test, pro->ops->map_regs == t6050_sleep_map_regs);
 	KUNIT_EXPECT_PTR_EQ(test, pro->regions, &t6050_region_profile);
@@ -671,6 +672,22 @@ static void apple_sleep_test_apcie_children(struct kunit *test, struct apple_sle
 	}
 }
 
+/* The iMacs' lane setup is 2: it outlives a later try with the block off, and 0 stays 0. */
+static void apple_sleep_test_apcie_lane_cfg(struct kunit *test)
+{
+	u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	void __iomem *rc = (__force void __iomem *)regs;
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_EXPECT_EQ(test, sleep_apcie_lane_cfg(rc, true, 0), 0U);
+	writel(2, rc + APCIE_RC_ZERO);
+	KUNIT_EXPECT_EQ(test, sleep_apcie_lane_cfg(rc, true, 0), 2U);
+	writel(0, rc + APCIE_RC_ZERO);
+	KUNIT_EXPECT_EQ(test, sleep_apcie_lane_cfg(rc, false, 2), 2U);
+	KUNIT_EXPECT_EQ(test, sleep_apcie_lane_cfg(NULL, true, 2), 2U);
+	KUNIT_EXPECT_EQ(test, sleep_apcie_lane_cfg(rc, true, 2), 0U);
+}
+
 /*
  * Ports are keyed by the PCI slot, decoded as the PERST# lookup decodes it: two functions
  * of one slot are one port, mapped and stopped once, and a second function never takes
@@ -739,6 +756,119 @@ static void apple_sleep_test_t6040_wdt_span(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t6040_wdt_resource_ok(&short_wd2));
 	KUNIT_EXPECT_FALSE(test, t6040_wdt_resource_ok(&wd0_only));
 	KUNIT_EXPECT_FALSE(test, t6040_wdt_resource_ok(&elsewhere));
+}
+
+static void apple_sleep_test_t6040_wake_masks(struct kunit *test)
+{
+	struct apple_sleep *s;
+	u32 mask[WAKE_WORDS] = {};
+	bool found_smc_outbox = false;
+	unsigned int i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &t6040_sleep_soc;
+
+	KUNIT_ASSERT_EQ(test, s->soc->wake_words, (unsigned int)AOP_WAKE_WORDS);
+	KUNIT_ASSERT_LE(test, s->soc->nwake_names, (unsigned int)WAKE_SOURCES_MAX);
+	for (i = 0; i < s->soc->nwake_names; i++) {
+		s->wake_enable[i] = s->soc->wake_names[i].id;
+		if (!strcmp(s->soc->wake_names[i].name, "SMC.OutboxNotEmpty")) {
+			found_smc_outbox = true;
+			KUNIT_EXPECT_EQ(test, s->soc->wake_names[i].id, 106U);
+		}
+	}
+	s->wake_enable_count = s->soc->nwake_names;
+	KUNIT_EXPECT_TRUE(test, found_smc_outbox);
+
+	sleep_wake_masks(s, mask);
+	for (i = 0; i < AOP_WAKE_WORDS; i++)
+		KUNIT_EXPECT_EQ_MSG(test, mask[i], t6040_wake_mask[i], "word %u", i);
+}
+
+static void apple_sleep_test_t6040_gp_port_stop(struct kunit *test)
+{
+	struct apple_sleep *core;
+	struct t6040_sleep *ts;
+	u32 *port, *phy, *gp_pins, *pins_saved;
+	unsigned long *pins_skip;
+	u32 orig_pin = FIELD_PREP(PIN_MODE, PIN_MODE_OUT) | GP_PIN_DATA;
+
+	core = kunit_kzalloc(test, sizeof(*core), GFP_KERNEL);
+	ts = kunit_kzalloc(test, sizeof(*ts), GFP_KERNEL);
+	port = kunit_kcalloc(test, 0x900 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	phy = kunit_kcalloc(test, 1, sizeof(u32), GFP_KERNEL);
+	gp_pins = kunit_kcalloc(test, 8, sizeof(u32), GFP_KERNEL);
+	pins_saved = kunit_kcalloc(test, 8, sizeof(u32), GFP_KERNEL);
+	pins_skip = kunit_kcalloc(test, BITS_TO_LONGS(8), sizeof(unsigned long), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, core);
+	KUNIT_ASSERT_NOT_NULL(test, ts);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	KUNIT_ASSERT_NOT_NULL(test, gp_pins);
+	KUNIT_ASSERT_NOT_NULL(test, pins_saved);
+	KUNIT_ASSERT_NOT_NULL(test, pins_skip);
+
+	core->pins_saved = pins_saved;
+	core->pins_skip = pins_skip;
+	core->npins = 8;
+	core->pins_saved_valid = true;
+
+	ts->core = core;
+	ts->gp_port[0] = (void __iomem *)port;
+	ts->gp_phy[0] = (void __iomem *)phy;
+	ts->gp_pins = (void __iomem *)gp_pins;
+	ts->gp_perst[0] = 4;
+	ts->gp_perst_low[0] = true;
+	ts->gp_perst_on_ap = true;
+
+	/* 1. Active link reaching L2: holds PERST# in pins_saved and clears REFCLKCGEN. */
+	port[APCIE_PORT_LINKSTS / sizeof(u32)] = APCIE_PORT_LINKSTS_UP |
+						 SLEEP_PCIE_PORT_LINKSTS_L2;
+	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
+	port[APCIE_PORT_PERST / sizeof(u32)] = 1;
+	*phy = APCIE_PHY_CTRL_CLK0REQ | APCIE_PORT_PHY_REFCLKCGEN |
+	       APCIE_PORT_PHY_EN0 | APCIE_PORT_PHY_EN1;
+	gp_pins[4] = orig_pin;
+	pins_saved[4] = orig_pin;
+
+	t6040_gp_port_stop(ts, 0);
+	KUNIT_EXPECT_EQ(test, port[APCIE_PORT_L2 / sizeof(u32)], (u32)APCIE_PORT_L2_ENTER);
+	KUNIT_EXPECT_EQ(test, ts->poll_timeouts, 1U);
+	KUNIT_EXPECT_EQ(test, gp_pins[4], orig_pin & ~GP_PIN_DATA);
+	KUNIT_EXPECT_EQ(test, pins_saved[4], orig_pin & ~GP_PIN_DATA);
+	KUNIT_EXPECT_EQ(test, *phy & APCIE_PORT_PHY_REFCLKCGEN, 0U);
+
+	/* 2. Active link without L2 status triggers the L2 poll timeout. */
+	ts->poll_timeouts = 0;
+	port[APCIE_PORT_LINKSTS / sizeof(u32)] = APCIE_PORT_LINKSTS_UP;
+	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
+	gp_pins[4] = orig_pin;
+	pins_saved[4] = orig_pin;
+	*phy = APCIE_PHY_CTRL_CLK0REQ | APCIE_PORT_PHY_REFCLKCGEN;
+	t6040_gp_port_stop(ts, 0);
+	KUNIT_EXPECT_EQ(test, ts->poll_timeouts, 2U);
+
+	/* 3. Non-AP pinctrl or skipped pin must not overwrite core->pins_saved. */
+	ts->gp_perst_on_ap = false;
+	port[APCIE_PORT_LINKSTS / sizeof(u32)] = 0;
+	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
+	*phy = APCIE_PHY_CTRL_CLK0REQ;
+	gp_pins[4] = orig_pin;
+	pins_saved[4] = orig_pin;
+	t6040_gp_port_stop(ts, 0);
+	KUNIT_EXPECT_EQ(test, gp_pins[4], orig_pin & ~GP_PIN_DATA);
+	KUNIT_EXPECT_EQ(test, pins_saved[4], orig_pin);
+
+	ts->gp_perst_on_ap = true;
+	set_bit(4, pins_skip);
+	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
+	*phy = APCIE_PHY_CTRL_CLK0REQ;
+	gp_pins[4] = orig_pin;
+	pins_saved[4] = orig_pin;
+	t6040_gp_port_stop(ts, 0);
+	KUNIT_EXPECT_EQ(test, gp_pins[4], orig_pin & ~GP_PIN_DATA);
+	KUNIT_EXPECT_EQ(test, pins_saved[4], orig_pin);
 }
 
 struct apple_sleep_test_slp_ddr_saved {
@@ -865,6 +995,8 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 	bool saw_sep = false, saw_aop = false;
 	unsigned int i;
 
+	KUNIT_EXPECT_TRUE(test, sleep_enclave_missing_for(soc, false));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(soc, true));
 	KUNIT_EXPECT_TRUE(test, soc->strict_gate_inventory);
 	KUNIT_ASSERT_EQ(test, soc->ngate_coprocs, 2u);
 	for (i = 0; i < soc->ngate_coprocs; i++) {
@@ -930,9 +1062,9 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 }
 
 /*
- * T8103 supports 13.5.0 DCP S2R (gated on apple,display-power) and legacy GPU
- * commit-stop S2R, while older (< 13.5) T8103 stubs and T8112 13.5 remain
- * demoted to s2idle.
+ * T8103 and T8112 both support 13.5.0 DCP S2R (gated on apple,display-power)
+ * and legacy GPU commit-stop S2R, while older (< 13.5) stubs remain demoted
+ * to s2idle.
  */
 static void apple_sleep_test_t8103_legacy_fw_policy(struct kunit *test)
 {
@@ -944,9 +1076,12 @@ static void apple_sleep_test_t8103_legacy_fw_policy(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_power_dt);
 	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_legacy_no_wake);
 	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_13_5_wake);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep_soc.display_13_5_ext_untested);
 
+	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_power_dt);
 	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_legacy_no_wake);
-	KUNIT_EXPECT_FALSE(test, t8112_sleep_soc.display_13_5_wake);
+	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_13_5_wake);
+	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_13_5_ext_untested);
 
 	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_legacy_no_wake);
 	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_13_5_wake);
@@ -1307,6 +1442,47 @@ static void apple_sleep_test_external_dark_wake(struct kunit *test)
 	WRITE_ONCE(pm_dark_wake_irq, 0);
 	apple_sleep_port_wake(true, 66);
 	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+}
+
+/* A plug wake is dark until a port reports a cable. With the lid closed it stays dark. */
+static void apple_sleep_test_plug_wake(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "plug-wake");
+	struct apple_sleep_test_ext_wake_saved *saved;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved->sleep = apple_sleep;
+	saved->smc_woke_alone = READ_ONCE(sleep_smc_woke_alone);
+	saved->lid_closed = READ_ONCE(sleep_lid_closed);
+	saved->radio_woke = READ_ONCE(sleep_radio_woke);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_ext_wake_restore,
+						  saved), 0);
+	apple_sleep = NULL;
+	apple_sleep_reset_wake_state();
+	pm_suspend_clear_flags();
+	pm_wakeup_clear(0);
+
+	apple_sleep_plug_wake(42);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 42U);
+	pm_end_dark_wake();
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	apple_sleep_plug_changed(dev);
+	pm_end_dark_wake();
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+
+	pm_wakeup_clear(0);
+	apple_sleep_reset_wake_state();
+	apple_sleep_set_smc_woke_alone(true);
+	apple_sleep_port_wake(true, 42);
+	apple_sleep_plug_changed(dev);
+	KUNIT_EXPECT_FALSE(test, pm_wakeup_pending());
+	pm_end_dark_wake();
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	pm_suspend_clear_flags();
 }
 
 static void apple_sleep_test_lid_closed_mtp_dock_dark_wake(struct kunit *test)
@@ -2741,6 +2917,87 @@ static void apple_sleep_test_t8103_ans_fabric(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_ans[0x38 / sizeof(u32)], 0x0000ffffU);
 }
 
+struct t6020_ans_ps_test_ctx {
+	u32 saved[4];
+	unsigned int calls;
+	int ret;
+};
+
+static int t6020_test_ans_ps_restore(void __iomem *reg, u32 saved)
+{
+	struct t6020_ans_ps_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	if (ctx->calls < ARRAY_SIZE(ctx->saved))
+		ctx->saved[ctx->calls] = saved;
+	ctx->calls++;
+	return ctx->ret;
+}
+
+static void t6020_test_ans_reset(void *unused)
+{
+	memset(&t6020_ans, 0, sizeof(t6020_ans));
+}
+
+/* ANS's bridge settings survive a sleep that resets them, and nothing is touched otherwise. */
+static void apple_sleep_test_t6020_ans(struct kunit *test)
+{
+	struct t6020_ans_ps_test_ctx ctx = {};
+	u32 *regs, word = 0x1000030f;
+	void __iomem *ps = (void __iomem *)&word;
+	unsigned int i;
+
+	regs = kunit_kzalloc(test, 0x1000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, t6020_test_ans_reset, NULL), 0);
+	t6020_test_ans_reset(NULL);
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, t6020_ans_ps_restore, t6020_test_ans_ps_restore);
+
+	/* Not mapped, then a domain that is off: nothing saved, nothing raised. */
+	t6020_ans_save(ps);
+	KUNIT_EXPECT_FALSE(test, t6020_ans.valid);
+	t6020_ans.axi2af = (void __iomem *)regs;
+	word = 0x300;
+	t6020_ans_save(ps);
+	KUNIT_EXPECT_FALSE(test, t6020_ans.valid);
+	t6020_ans_restore(ps);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+
+	/* Gated by itself: held on for the reads and the writes, AUTO_ENABLE back after each. */
+	word = 0x1000030f;
+	for (i = 0; i < ARRAY_SIZE(t6020_ans_regs); i++)
+		regs[t6020_ans_regs[i] / 4] = 0x100 + i;
+	t6020_ans_save(ps);
+	KUNIT_EXPECT_TRUE(test, t6020_ans.valid);
+	memset(regs, 0xff, 0x1000);
+	t6020_ans_restore(ps);
+	for (i = 0; i < ARRAY_SIZE(t6020_ans_regs); i++)
+		KUNIT_EXPECT_EQ(test, regs[t6020_ans_regs[i] / 4], 0x100 + i);
+	KUNIT_EXPECT_EQ(test, regs[0x4 / 4], U32_MAX);
+	KUNIT_ASSERT_EQ(test, ctx.calls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx.saved[0], 0x30fU);
+	KUNIT_EXPECT_EQ(test, ctx.saved[1], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, ctx.saved[2], 0x30fU);
+	KUNIT_EXPECT_EQ(test, ctx.saved[3], 0x1000030fU);
+
+	/* A second restore without a save does nothing. */
+	t6020_ans_restore(ps);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 4U);
+
+	/* A domain that doesn't come on at the wake: reported, and its bridge left alone. */
+	t6020_ans_save(ps);
+	KUNIT_EXPECT_TRUE(test, t6020_ans.valid);
+	memset(regs, 0xff, 0x1000);
+	ctx.ret = -ETIMEDOUT;
+	t6020_ans_restore(ps);
+	KUNIT_EXPECT_EQ(test, t6020_ans.err, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, regs[0], U32_MAX);
+
+	/* Nor at the save: nothing to put back. */
+	t6020_ans_save(ps);
+	KUNIT_EXPECT_FALSE(test, t6020_ans.valid);
+}
+
 static int apple_sleep_test_smc_checked(void *data)
 {
 	unsigned int *calls = data;
@@ -2819,6 +3076,26 @@ static void apple_sleep_test_t6031_ane(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(sys), 0x0f000b00U);
 	t6031.pcie_host_owned = owned;
 	unlock_system_sleep(flags);
+}
+
+static void apple_sleep_test_t8103_pmp_stopped(struct kunit *test)
+{
+	struct apple_sleep_coproc pmp = { .stopped = true };
+	u32 *asc;
+
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
+	asc = kunit_kzalloc(test, T8103_ASC_CPU_CONTROL + sizeof(*asc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	pmp.asc = (void __iomem __force *)asc;
+	KUNIT_EXPECT_TRUE(test, t8103_pmp_stopped(&pmp));
+	asc[T8103_ASC_CPU_CONTROL / sizeof(*asc)] = T8103_ASC_CPU_RUN;
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
+	asc[T8103_ASC_CPU_CONTROL / sizeof(*asc)] = 0;
+	pmp.stop_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
+	pmp.stop_ret = 0;
+	pmp.stopped = false;
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
 }
 
 static void apple_sleep_test_t8103_slp_ddr_policy(struct kunit *test)
@@ -3605,7 +3882,398 @@ static void apple_sleep_test_mbox_lost_veto(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_TO_IDLE), 0);
 }
 
+static bool sleep_test_vetoes;
+
+static bool apple_sleep_test_vetoes(struct device *dev)
+{
+	return sleep_test_vetoes;
+}
+
+/* What both sleep drivers ask: a driver's veto counts while it is bound and says so. */
+static void apple_sleep_test_driver_veto(struct kunit *test)
+{
+	struct device *ctl = kunit_device_register(test, "sleep-test-ctl");
+	struct device *dev = kunit_device_register(test, "sleep-test-gpu");
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctl);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_FALSE(test, apple_sleep_driver_vetoes_deep(ctl));
+	KUNIT_ASSERT_EQ(test, devm_apple_sleep_deep_veto(dev, apple_sleep_test_vetoes), 0);
+
+	sleep_test_vetoes = false;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_driver_vetoes_deep(ctl));
+	sleep_test_vetoes = true;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_driver_vetoes_deep(ctl));
+
+	kunit_device_unregister(test, dev);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_driver_vetoes_deep(ctl));
+}
+
+static void apple_sleep_test_restore_flag(void *flag)
+{
+	WRITE_ONCE(*(bool *)flag, false);
+}
+
+/* An s2idle starts without the last sleep's cut and takes its own deep request with it. */
+static void apple_sleep_test_s2idle_state(struct kunit *test)
+{
+	static const struct platform_s2idle_ops *const tables[] = {
+		&apple_sleep_s2idle_ops, &apple_sleep_s2idle_state_ops,
+	};
+	int i;
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_restore_flag,
+							&sleep_debug_link_cut), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_restore_flag,
+							&sleep_deep_requested), 0);
+
+	for (i = 0; i < ARRAY_SIZE(tables); i++) {
+		KUNIT_ASSERT_NOT_NULL(test, tables[i]->begin);
+		KUNIT_ASSERT_NOT_NULL(test, tables[i]->end);
+
+		WRITE_ONCE(sleep_debug_link_cut, true);
+		apple_sleep_lid_at_wake(true);
+		KUNIT_EXPECT_EQ(test, tables[i]->begin(), 0);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(sleep_debug_link_cut));
+		KUNIT_EXPECT_EQ(test, apple_sleep_lid_closed_at_wake(), -ENODATA);
+
+		WRITE_ONCE(sleep_deep_requested, true);
+		tables[i]->end();
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(sleep_deep_requested));
+	}
+}
+
+static void apple_sleep_test_t6040_require_enclave(struct kunit *test)
+{
+	struct apple_sleep_soc optional_enclave = {};
+
+	KUNIT_EXPECT_TRUE(test, t6040_sleep_soc.require_enclave);
+	KUNIT_EXPECT_TRUE(test, sleep_enclave_missing_for(&t6040_sleep_soc, false));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&t6040_sleep_soc, true));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, false));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, true));
+}
+
+/* The PMU's RTC as the entry reads it. */
+struct apple_sleep_test_rtc {
+	u8 control, mask;
+	u32 compare, counter;
+	unsigned int writes;
+};
+
+static int apple_sleep_test_rtc_xfer(struct apple_sleep *s, u32 mask, u8 opcode, u16 address,
+				     const u8 *wr, u8 *rd, unsigned int len)
+{
+	struct apple_sleep_test_rtc *rtc = kunit_get_current_test()->priv;
+	u8 ticks[8];
+
+	if (wr) {
+		rtc->writes++;
+		return 0;
+	}
+	switch (address) {
+	case T6050_RTC_CTL:
+		*rd = rtc->control;
+		return 0;
+	case T6050_RTC_MASK:
+		*rd = rtc->mask;
+		return 0;
+	case T6050_RTC_COMPARE:
+		put_unaligned_le32(rtc->compare, rd);
+		return 0;
+	case T6050_RTC_COUNTER:
+		put_unaligned_le64((u64)rtc->counter << 16, ticks);
+		memcpy(rd, ticks, len);
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/* T8142/T8152: only an alarm that is armed and still ahead is armed again after the timer. */
+static void apple_sleep_test_t8142_alarm(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		u8 control, mask;
+		u32 compare;
+		bool ok;
+	} cases[] = {
+		{ "armed", 0x41, 0, 2000, true },
+		{ "cancelled", 0x01, 1, 2000, false },
+		{ "disabled, not masked", 0x01, 0, 2000, false },
+		{ "enabled, masked", 0x41, 1, 2000, false },
+		{ "already passed", 0x41, 0, 1000, false },
+	};
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct apple_sleep_soc *soc = kunit_kzalloc(test, sizeof(*soc), GFP_KERNEL);
+	struct apple_sleep_test_rtc rtc = { .counter = 1000 };
+	void *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	bool saved_ok = t8142_alarm_ok, saved_param = sleep_pmu_alarm;
+	u64 saved_counter = t8142_alarm_counter;
+	int saved_ret = t8142_post_ret;
+	u8 saved_alarm[4];
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, soc);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	memcpy(saved_alarm, t8142_alarm, sizeof(saved_alarm));
+	s->soc = soc;
+	s->spmi = (void __iomem *)regs;
+	writel(M5_SPMI_RX_EMPTY, s->spmi + M5_SPMI_STATUS);
+	test->priv = &rtc;
+	sleep_pmu_alarm = true;
+	kunit_activate_static_stub(test, t8142_pmu, apple_sleep_test_rtc_xfer);
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		rtc.control = cases[i].control;
+		rtc.mask = cases[i].mask;
+		rtc.compare = cases[i].compare;
+		t8142_alarm_prepare(s);
+		KUNIT_EXPECT_EQ_MSG(test, t8142_alarm_ok, cases[i].ok, "%s", cases[i].name);
+		if (!cases[i].ok) {
+			rtc.writes = 0;
+			t8142_post_timer(s);
+			KUNIT_EXPECT_EQ_MSG(test, rtc.writes, 0U, "%s", cases[i].name);
+		}
+	}
+
+	kunit_deactivate_static_stub(test, t8142_pmu);
+	test->priv = NULL;
+	sleep_pmu_alarm = saved_param;
+	t8142_alarm_ok = saved_ok;
+	t8142_alarm_counter = saved_counter;
+	t8142_post_ret = saved_ret;
+	memcpy(t8142_alarm, saved_alarm, sizeof(saved_alarm));
+}
+
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+/* A Mac's display in the device tree, and a sleep driver that has probed on it. */
+struct apple_sleep_test_mac {
+	struct apple_sleep_test_coproc_state st;
+	struct apple_sleep_test_cs tree;
+	struct apple_sleep_test_cs handoff;
+	struct device_node *dcp;
+	struct device_node *fb;
+	suspend_state_t saved_current;
+	suspend_state_t saved_default;
+};
+
+static struct apple_sleep_test_mac *sleep_test_mac;
+
+static void apple_sleep_test_display_nodes(struct device_node **dcp, struct device_node **fb)
+{
+	*dcp = of_node_get(sleep_test_mac->dcp);
+	*fb = of_node_get(sleep_test_mac->fb);
+}
+
+static void apple_sleep_test_mac_restore(void *data)
+{
+	struct apple_sleep_test_mac *mac = data;
+
+	mem_sleep_current = mac->saved_current;
+	mem_sleep_default = mac->saved_default;
+	sleep_test_mac = NULL;
+}
+
+enum apple_sleep_test_panel {
+	SLEEP_TEST_NO_PANEL,
+	SLEEP_TEST_DCP_PANEL,
+	SLEEP_TEST_FB_PANEL,
+};
+
+/* The coprocessor is disabled, as in the trees whose display is handed over at boot. */
+static struct apple_sleep_test_mac *apple_sleep_test_mac_init(struct kunit *test,
+							      enum apple_sleep_test_panel panel,
+							      bool late_handoff)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct device_node *box, *panel_np = NULL;
+	struct apple_sleep_test_mac *mac;
+	struct of_changeset *cs;
+	char name[48];
+	u32 phandle;
+	int id;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	mac = kunit_kzalloc(test, sizeof(*mac), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mac);
+
+	cs = &mac->tree.cs;
+	of_changeset_init(cs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_cs_release,
+							&mac->tree), 0);
+	of_changeset_init(&mac->handoff.cs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_cs_release,
+							&mac->handoff), 0);
+
+	id = atomic_inc_return(&instance);
+	phandle = 0x7f300000U + id;
+	snprintf(name, sizeof(name), "kunit-sleep-mac-%d", id);
+	box = apple_sleep_test_node(test, cs, of_root, name);
+	mac->fb = apple_sleep_test_node(test, cs, box, "framebuffer@0");
+	mac->dcp = apple_sleep_test_node(test, cs, box, "dcp@7f300000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, mac->dcp, "status", "disabled"), 0);
+	if (late_handoff)
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, mac->dcp,
+								"apple,j613-25g83-profile", 1), 0);
+	/* Both kinds of panel node may be disabled themselves. */
+	if (panel != SLEEP_TEST_NO_PANEL) {
+		panel_np = apple_sleep_test_node(test, cs, panel == SLEEP_TEST_DCP_PANEL ?
+						 mac->dcp : box, "panel");
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, panel_np, "status",
+								   "disabled"), 0);
+	}
+	if (panel == SLEEP_TEST_FB_PANEL)
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, mac->fb, "panel", phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(cs), 0);
+	mac->tree.applied = true;
+	if (panel_np)
+		panel_np->phandle = phandle;
+
+	mac->saved_current = mem_sleep_current;
+	mac->saved_default = mem_sleep_default;
+	sleep_test_mac = mac;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_mac_restore,
+							mac), 0);
+	kunit_activate_static_stub(test, sleep_display_nodes, apple_sleep_test_display_nodes);
+	/* What suspend_set_ops() leaves without mem_sleep_default= on the command line */
+	mem_sleep_current = PM_SUSPEND_MEM;
+	mem_sleep_default = PM_SUSPEND_MAX;
+
+	/* Has .begin stop with -EOPNOTSUPP once it is past the panel, before any hardware */
+	mac->st.soc.unavailable_reason = "test profile";
+	scoped_guard(mutex, &apple_sleep_coprocs_lock) {
+		mac->st.saved_sleep = apple_sleep;
+		memcpy(mac->st.saved_coprocs, apple_sleep_coprocs, sizeof(apple_sleep_coprocs));
+		memset(apple_sleep_coprocs, 0, sizeof(apple_sleep_coprocs));
+		mac->st.sleep.dev = &mac->st.dummy_dev;
+		mac->st.sleep.soc = &mac->st.soc;
+		apple_sleep = &mac->st.sleep;
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_coproc_restore,
+							&mac->st), 0);
+	return mac;
+}
+
+/* What the display gate does once it has checked the boot loader's handoff. */
+static void apple_sleep_test_mac_hand_over(struct kunit *test, struct apple_sleep_test_mac *mac)
+{
+	KUNIT_ASSERT_EQ(test, of_changeset_update_prop_string(&mac->handoff.cs, mac->dcp, "status",
+							      "okay"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&mac->handoff.cs), 0);
+	mac->handoff.applied = true;
+}
+
+/* A laptop whose display handoff was refused: s2idle by default, and never a deep sleep. */
+static void apple_sleep_test_panel_refused_handoff(struct kunit *test)
+{
+	struct apple_sleep_test_mac *mac = apple_sleep_test_mac_init(test, SLEEP_TEST_DCP_PANEL,
+								     false);
+	unsigned int dcp_refs = kref_read(&mac->dcp->kobj.kref);
+	unsigned int fb_refs = kref_read(&mac->fb->kobj.kref);
+
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_TO_IDLE);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_MEM), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_TO_IDLE), 0);
+
+	/* Asked for on the command line it stays selected, and is still refused. */
+	mem_sleep_current = PM_SUSPEND_MEM;
+	mem_sleep_default = PM_SUSPEND_MEM;
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_MEM);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+
+	/* An opt-in on an untested node is the tester's to make. */
+	mac->st.sleep.untested = true;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	KUNIT_EXPECT_EQ(test, kref_read(&mac->dcp->kobj.kref), dcp_refs);
+	KUNIT_EXPECT_EQ(test, kref_read(&mac->fb->kobj.kref), fb_refs);
+}
+
+/* The same laptop with its display handed over: a deep sleep by default, and not refused. */
+static void apple_sleep_test_panel_handed_over(struct kunit *test)
+{
+	struct apple_sleep_test_mac *mac = apple_sleep_test_mac_init(test, SLEEP_TEST_DCP_PANEL,
+								     false);
+	unsigned int refs;
+
+	apple_sleep_test_mac_hand_over(test, mac);
+	refs = kref_read(&mac->dcp->kobj.kref);
+
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_MEM);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_MEM), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, kref_read(&mac->dcp->kobj.kref), refs);
+}
+
+/* A desktop keeps its internal display coprocessor disabled and has no panel to lose. */
+static void apple_sleep_test_panel_desktop(struct kunit *test)
+{
+	struct apple_sleep_test_mac *mac = apple_sleep_test_mac_init(test, SLEEP_TEST_NO_PANEL,
+								     false);
+
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_MEM);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_MEM), -EOPNOTSUPP);
+
+	/* Nor does a tree without the coprocessor say anything about a panel. */
+	mac->dcp = NULL;
+	mac->fb = NULL;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+}
+
+/* An iMac's tree has its panel on the boot framebuffer only. */
+static void apple_sleep_test_panel_framebuffer(struct kunit *test)
+{
+	struct apple_sleep_test_mac *mac = apple_sleep_test_mac_init(test, SLEEP_TEST_FB_PANEL,
+								     false);
+
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_TO_IDLE);
+
+	apple_sleep_test_mac_hand_over(test, mac);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+}
+
+/* A handoff that comes after the sleep driver's probe leaves the default to it. */
+static void apple_sleep_test_panel_late_handoff(struct kunit *test)
+{
+	struct apple_sleep_test_mac *mac = apple_sleep_test_mac_init(test, SLEEP_TEST_DCP_PANEL,
+								     true);
+
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_MEM);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+
+	apple_sleep_test_mac_hand_over(test, mac);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+}
+#endif
+
+static void apple_sleep_test_t6040_gp_port_active(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, t6040_gp_port_active(APCIE_PHY_CTRL_CLK0REQ,
+						     APCIE_PORT_APPCLK_EN));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(0, 0));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(APCIE_PHY_CTRL_RESET, 0));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(0, APCIE_PORT_APPCLK_EN));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(APCIE_PHY_CTRL_CLK0REQ, 0));
+	KUNIT_EXPECT_TRUE(test, t6040_gp_port_expect_ready(APCIE_PORT_PERST_OFF));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_expect_ready(0));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_expect_ready(BIT(16)));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
+	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
@@ -3619,9 +4287,16 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_map_apcie_fallback_and_unwind),
 	KUNIT_CASE(apple_sleep_test_map_pins_and_debug_port_unwind),
 	KUNIT_CASE(apple_sleep_test_gate_prepare_refcount_and_release),
+	KUNIT_CASE(apple_sleep_test_panel_refused_handoff),
+	KUNIT_CASE(apple_sleep_test_panel_handed_over),
+	KUNIT_CASE(apple_sleep_test_panel_desktop),
+	KUNIT_CASE(apple_sleep_test_panel_framebuffer),
+	KUNIT_CASE(apple_sleep_test_panel_late_handoff),
 #endif
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
+	KUNIT_CASE(apple_sleep_test_t6020_ans),
+	KUNIT_CASE(apple_sleep_test_t8103_pmp_stopped),
 	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
 	KUNIT_CASE(apple_sleep_test_engine_reset_power),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_eligibility),
@@ -3647,7 +4322,10 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6030_spmi_parity),
 	KUNIT_CASE(apple_sleep_test_t6050_spmi_ack),
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
+	KUNIT_CASE(apple_sleep_test_apcie_lane_cfg),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
+	KUNIT_CASE(apple_sleep_test_t6040_wake_masks),
+	KUNIT_CASE(apple_sleep_test_t6040_gp_port_stop),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
 	KUNIT_CASE(apple_sleep_test_t8103_legacy_fw_policy),
@@ -3656,11 +4334,16 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
+	KUNIT_CASE(apple_sleep_test_plug_wake),
 	KUNIT_CASE(apple_sleep_test_lid_closed_mtp_dock_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
+	KUNIT_CASE(apple_sleep_test_driver_veto),
+	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
+	KUNIT_CASE(apple_sleep_test_t8142_alarm),
+	KUNIT_CASE(apple_sleep_test_t6040_gp_port_active),
 	{}
 };
 

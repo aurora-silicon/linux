@@ -584,8 +584,8 @@ TRACE_EVENT(iomfb_brightness,
 #define show_encoding(enc)							\
 	__print_symbolic(enc, { 0, "RGB"},					\
 			      { 1, "YUV 4:2:0"},				\
-			      { 3, "YUV 4:2:2"},				\
-			      { 2, "YUV 4:4:4"},				\
+			      { 2, "YUV 4:2:2"},				\
+			      { 3, "YUV 4:4:4"},				\
 			      { 4, "DolbyVision (native)"},			\
 			      { 5, "DolbyVision (HDMI)"},			\
 			      { 6, "YCbCr 4:2:2 (DP tunnel)"},			\

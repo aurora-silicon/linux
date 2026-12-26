@@ -59,6 +59,7 @@ static const struct of_device_id *of_match_device(
 }
 static void *devm_kzalloc(struct device *dev, size_t size, int flags)
 { (void)dev; (void)size; (void)flags; effects++; return NULL; }
+#define devm_kzalloc_obj(dev, obj) devm_kzalloc(dev, sizeof(obj), 0)
 static int devm_clk_bulk_get_all(struct device *dev, struct clk_bulk_data **clks)
 { (void)dev; (void)clks; effects++; return 0; }
 static void dev_set_drvdata(struct device *dev, void *data)

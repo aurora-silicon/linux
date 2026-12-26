@@ -46,6 +46,13 @@ properties:
   "#pwm-cells":
     const: 2
 
+  apple,enable-pulse:
+    type: boolean
+    description:
+      The device driven by this output (such as a logo LED driver) only
+      starts from a wide enough pulse; when the output is turned on from off
+      at a low duty cycle, it is started at half duty for a short time first.
+
 required:
   - compatible
   - reg

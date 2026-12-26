@@ -393,6 +393,25 @@ static __always_inline void drm_fb_xfrm_line_32to32(void *dbuf, const void *sbuf
 		*dbuf32++ = cpu_to_le32(xfrm_pixel(le32_to_cpup(sbuf32++)));
 }
 
+static void drm_fb_memcpy_line(struct iosys_map *dst, const struct iosys_map *src, size_t len)
+{
+	/*
+	 * On arm64, __iowrite64_copy() groups eight consecutive stores for
+	 * write combining. Check each line as either pitch can change the
+	 * alignment after the first line of a damage clip.
+	 */
+	if (IS_ENABLED(CONFIG_ARM64) && dst->is_iomem && !src->is_iomem &&
+	    len >= 8 * sizeof(u64) && IS_ALIGNED(len, sizeof(u64)) &&
+	    IS_ALIGNED((uintptr_t)dst->vaddr_iomem, sizeof(u64)) &&
+	    IS_ALIGNED((uintptr_t)src->vaddr, sizeof(u64))) {
+		__iowrite64_copy(dst->vaddr_iomem, src->vaddr, len / sizeof(u64));
+		return;
+	}
+
+	/* TODO: handle sources in I/O memory here */
+	iosys_map_memcpy_to(dst, 0, src->vaddr, len);
+}
+
 /**
  * drm_fb_memcpy - Copy clip buffer
  * @dst: Array of destination buffers
@@ -438,8 +457,7 @@ void drm_fb_memcpy(struct iosys_map *dst, const unsigned int *dst_pitch,
 
 		iosys_map_incr(&src_i, clip_offset(clip, fb->pitches[i], cpp_i));
 		for (y = 0; y < lines; y++) {
-			/* TODO: handle src_i in I/O memory here */
-			iosys_map_memcpy_to(&dst_i, 0, src_i.vaddr, len_i);
+			drm_fb_memcpy_line(&dst_i, &src_i, len_i);
 			iosys_map_incr(&src_i, fb->pitches[i]);
 			iosys_map_incr(&dst_i, dst_pitch_i);
 		}

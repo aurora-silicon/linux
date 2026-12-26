@@ -531,9 +531,10 @@ KernelVersion:	7.3
 Contact:	Ryan Murray <ryan@aurorasilicon.org>
 Description:
 		The enclave's boot-policy service (endpoint pnon). Once the
-		bring-up ends, the driver asks it once for the SHA-384
-		digest of the nonce the blessed LocalPolicy of this boot is
-		bound to, and sends it nothing else. The nonce stays in the
+		bring-up ends, the driver asks it for the SHA-384 digest of
+		the nonce the blessed LocalPolicy of this boot is bound to,
+		a second time if no answer comes within 500 ms, and sends it
+		nothing else. The nonce stays in the
 		enclave and changes only when the policy is replaced, so the
 		digest is the enclave's account of which LocalPolicy admitted
 		this boot.

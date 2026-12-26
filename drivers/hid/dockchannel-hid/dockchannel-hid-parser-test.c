@@ -287,7 +287,11 @@ static void dchid_report_size_clamp_test(struct kunit *test)
 
 static void dchid_test_destroy_hid(void *data)
 {
-	hid_destroy_device(data);
+	struct hid_device *hid = data;
+
+	/* No driver is bound whose removal would close the report: rdesc is dev_rdesc. */
+	hid->rdesc = NULL;
+	hid_destroy_device(hid);
 }
 
 struct dchid_test_report {
@@ -512,6 +516,80 @@ static void dchid_pm2_fallback_binds_afe_reset_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, iface->reset, fake_afe_reset);
 }
 
+static void dchid_firmware_kept_after_first_load_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	static u8 image[] = { 0x10, 0x20, 0x30 };
+	void *fw = NULL;
+	size_t size = 0;
+
+	/* No node to look a name up in: only the kept image can answer. */
+	iface->of_node = NULL;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+
+	KUNIT_EXPECT_EQ(test, dchid_get_firmware(iface, &fw, &size), 0);
+	KUNIT_EXPECT_PTR_EQ(test, fw, (void *)image);
+	KUNIT_EXPECT_EQ(test, size, sizeof(image));
+}
+
+static void dchid_restart_after_sleep_selection_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct gpio_desc *fake_afe_reset = (struct gpio_desc *)0x1;
+	struct gpio_desc *fake_own_reset = (struct gpio_desc *)0x2;
+	static u8 image[] = { 0x10 };
+
+	/* Kiwi: own reset line, firmware sent, ready. */
+	iface->dchid->afe_reset = fake_afe_reset;
+	iface->power_method = DCHID_POWER_METHOD_2;
+	iface->firmware_managed_reset = false;
+	iface->reset = fake_own_reset;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+	init_completion(&iface->ready);
+	complete_all(&iface->ready);
+	KUNIT_EXPECT_TRUE(test, dchid_needs_restart_after_sleep(iface));
+
+	/* Never started: an open after the wake starts it as at boot. */
+	reinit_completion(&iface->ready);
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	complete_all(&iface->ready);
+
+	/* No firmware: nothing is lost with the power. */
+	iface->fw_data = NULL;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	iface->fw_data = image;
+
+	/* Multi-touch on the shared AFE reset keeps its own sleep handling. */
+	iface->reset = fake_afe_reset;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	iface->reset = fake_own_reset;
+
+	/* The firmware owns the reset line. */
+	iface->firmware_managed_reset = true;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	iface->firmware_managed_reset = false;
+
+	/* Power method 1 is switched by the firmware alone. */
+	iface->power_method = DCHID_POWER_METHOD_1;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+}
+
+static void dchid_restart_work_skips_when_stopping_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+
+	/* A teardown can drain the queue with a restart in it. */
+	init_completion(&iface->ready);
+	iface->off_for_sleep = true;
+	iface->dchid->stopping = true;
+	dchid_restart_work(&iface->restart_work);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->starting);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->ready));
+}
+
 static void dchid_wait_ready_timeout_clears_starting_test(struct kunit *test)
 {
 	struct dchid_iface *iface = test->priv;
@@ -525,6 +603,32 @@ static void dchid_wait_ready_timeout_clears_starting_test(struct kunit *test)
 	complete_all(&iface->ready);
 	KUNIT_EXPECT_EQ(test, dchid_wait_ready(iface, 0), 0);
 	KUNIT_EXPECT_FALSE(test, iface->starting);
+}
+
+static void dchid_stm_id_error_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	u8 pkt[] = { EVENT_READY, 1 };
+
+	iface->name = "stm";
+	iface->out_report = -1;
+	mutex_init(&iface->out_mutex);
+	mutex_init(&dchid->tx_mutex);
+	init_completion(&iface->ready);
+	/* Without an RTKit instance every command fails with -ENODEV. */
+	dchid->use_scm_mailbox = true;
+	dchid->device_id.product_id = 0xffff;
+
+	dchid_handle_ready(dchid, pkt, sizeof(pkt));
+	KUNIT_EXPECT_EQ(test, dchid->device_id.vendor_id, HOST_VENDOR_ID_APPLE);
+	KUNIT_EXPECT_EQ(test, dchid->device_id.product_id, 0);
+	KUNIT_EXPECT_TRUE(test, dchid->id_ready);
+
+	/* A later failure keeps the ID already read */
+	dchid->device_id.product_id = 0x0362;
+	dchid_handle_ready(dchid, pkt, sizeof(pkt));
+	KUNIT_EXPECT_EQ(test, dchid->device_id.product_id, 0x0362);
 }
 
 static void dchid_report_ts_wake_test(struct kunit *test)
@@ -583,6 +687,58 @@ static void dchid_report_ts_short_packet_test(struct kunit *test)
 	shdr->flags = FIELD_PREP(FLAGS_GROUP, HID_INPUT_REPORT);
 	shdr->length = 8;
 	dchid_packet_work(&work->work);
+}
+
+/* Frames the boot loader kept: all of them in order, or none. */
+static void dchid_scm_replay_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct frame {
+		struct dchid_hdr hdr;
+		struct dchid_subhdr sub;
+		u8 id;
+		u8 pad[3];
+		__le32 checksum;
+	} __packed;
+	struct {
+		u32 len, unused;
+		struct frame frames[2];
+	} *area;
+	int i;
+
+	area = kunit_kzalloc(test, sizeof(*area), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, area);
+	for (i = 0; i < 2; i++) {
+		struct frame *f = &area->frames[i];
+
+		/* Only the last one acknowledges the pending command. */
+		f->hdr = (struct dchid_hdr){ .hdr_len = sizeof(f->hdr),
+			.channel = DCHID_CHANNEL_CMD, .length = sizeof(f->sub) + 4,
+			.seq = 6 + i, .iface = 1 };
+		f->sub = (struct dchid_subhdr){ .flags = 0x80, .length = 1 };
+		f->id = 0x10;
+		f->checksum = cpu_to_le32(U32_MAX - dchid_checksum(f, sizeof(*f) - 4));
+	}
+
+	/* Nothing kept, more than fits, and a cut frame. */
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), -EPROTO);
+	area->len = sizeof(area->frames) + 4;
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), -EPROTO);
+	area->len = U32_MAX;
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), -EPROTO);
+	area->len = sizeof(area->frames) - 4;
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), -EPROTO);
+
+	/* A damaged first frame keeps the good second one from being used. */
+	area->len = sizeof(area->frames);
+	area->frames[0].id ^= 1;
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), -EPROTO);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->out_complete));
+	area->frames[0].id ^= 1;
+
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), 0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
 }
 
 static void dchid_scm_ring_write_wrap_test(struct kunit *test)
@@ -746,9 +902,14 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_ring_wrap_test),
 	KUNIT_CASE(dchid_ring_bad_header_test),
 	KUNIT_CASE(dchid_pm2_fallback_binds_afe_reset_test),
+	KUNIT_CASE(dchid_firmware_kept_after_first_load_test),
+	KUNIT_CASE(dchid_restart_after_sleep_selection_test),
+	KUNIT_CASE(dchid_restart_work_skips_when_stopping_test),
 	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
+	KUNIT_CASE(dchid_stm_id_error_test),
 	KUNIT_CASE(dchid_report_ts_wake_test),
 	KUNIT_CASE(dchid_report_ts_short_packet_test),
+	KUNIT_CASE(dchid_scm_replay_test),
 	KUNIT_CASE(dchid_scm_ring_write_wrap_test),
 	KUNIT_CASE(dchid_handle_packet_restore_resync_test),
 	{}

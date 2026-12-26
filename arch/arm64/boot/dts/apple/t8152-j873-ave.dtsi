@@ -12,3 +12,7 @@
 &ave {
 	status = "okay";
 };
+
+&pmp_report_ave {
+	status = "okay";
+};

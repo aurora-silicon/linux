@@ -58,8 +58,8 @@
 #include "cred.c"
 #include "device.c"
 #include "dma.c"
-#include "dma-fence.c"
 #ifdef CONFIG_DMA_SHARED_BUFFER
+#include "dma_fence.c"
 #include "dma-resv.c"
 #include "dma-mapping.c"
 #endif
@@ -78,6 +78,7 @@
 #include "kunit.c"
 #include "list.c"
 #include "maple_tree.c"
+#include "math.c"
 #include "mm.c"
 #include "mutex.c"
 #include "net/genetlink.c"
@@ -91,6 +92,7 @@
 #include "property.c"
 #include "pm_domain.c"
 #include "pwm.c"
+#include "ratelimit.c"
 #include "rbtree.c"
 #include "rcu.c"
 #include "refcount.c"

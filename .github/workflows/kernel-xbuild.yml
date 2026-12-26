@@ -1,0 +1,271 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Cross-compiled kernel check, phase 1 (.github/CROSS-BUILD.md).
+#
+# Builds the fleet kernel for arm64 on an x86_64 self-hosted runner with the
+# same script and pinned toolchain versions as kernel-release.yml, and uploads
+# the result with its SHA256SUMS as a workflow artifact. A GitHub-hosted job
+# then downloads it, checks every file against SHA256SUMS and against the
+# digest the build job reported, checks that the files are arm64, and records
+# the build time next to the native kernel-release build of the same commit.
+#
+# Nothing here signs, attests or publishes, and no release, package or image
+# workflow consumes these artifacts. The modules carry a throwaway signature
+# from a key generated for the run, as in every kernel-release build; it has
+# no trust value. kernel-release.yml stays the only producer of published
+# kernels until the reproducibility check described in the document passes.
+#
+# Runs on:
+#   same-repo PRs          only with the `xbuild` label (pull_request_target:
+#                          the workflow file always comes from main, the job
+#                          builds the PR merge commit, without credentials)
+#   workflow_dispatch      on main
+#   push to main           only while the repository variable AURORA_XBUILD
+#                          is `on`; one running build, the newest push waits
+# AURORA_XBUILD=off stops every new build. Fork PRs and bots never start
+# one. AURORA_SELF_HOSTED keeps its usual meaning: main builds need `on` or
+# `main`, PR builds need `on`.
+
+name: kernel-xbuild
+
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Keep in step with kernel-release.yml; the build job fails when they differ.
+env:
+  LLVM_VERSION: '22.1.6'
+  LLVM_X64_SHA256: 'c5ac8ef89ca39d30cb32e9b83772f995dd891c685ebc188d593c943a64d5f8b5'
+  RUST_VERSION: '1.97.1'
+  BINDGEN_VERSION: '0.73.2'
+  PAHOLE_VERSION: 'v1.31'
+
+jobs:
+  xbuild:
+    if: >-
+      ${{ vars.AURORA_XBUILD != 'off' &&
+          github.repository == 'aurora-silicon/linux' &&
+          !endsWith(github.actor, '[bot]') &&
+          ((github.event_name == 'pull_request_target' &&
+            vars.AURORA_SELF_HOSTED == 'on' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            contains(github.event.pull_request.labels.*.name, 'xbuild') &&
+            (github.event.action != 'labeled' || github.event.label.name == 'xbuild')) ||
+           ((github.event_name == 'workflow_dispatch' ||
+             (github.event_name == 'push' && vars.AURORA_XBUILD == 'on')) &&
+            github.ref == 'refs/heads/main' &&
+            (vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main'))) }}
+    runs-on: [self-hosted, linux, x64, aurora-buildbox]
+    timeout-minutes: 300
+    # Job level, so the skipped runs of unlabelled PR events never cancel a build.
+    concurrency:
+      group: kernel-xbuild-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+    outputs:
+      sums: ${{ steps.build.outputs.sums }}
+      seconds: ${{ steps.build.outputs.seconds }}
+      compile_seconds: ${{ steps.build.outputs.compile_seconds }}
+      source: ${{ steps.build.outputs.source }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
+
+      - name: Check the toolchain pins match kernel-release.yml
+        run: |
+          set -euo pipefail
+          for v in LLVM_VERSION RUST_VERSION BINDGEN_VERSION PAHOLE_VERSION; do
+            want=$(sed -n "s/^  $v: '\(.*\)'$/\1/p" .github/workflows/kernel-release.yml)
+            [ -n "$want" ] || { echo "::error::$v not found in kernel-release.yml"; exit 1; }
+            [ "$want" = "${!v}" ] || { echo "::error::$v is ${!v} here but $want in kernel-release.yml"; exit 1; }
+          done
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            bc bison flex libelf-dev libssl-dev libdw-dev zlib1g-dev libxml2 cmake \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            cpio kmod rsync zstd xz-utils python3 curl git build-essential \
+            fakeroot libarchive-tools bsdextrautils makepkg pacman-package-manager
+          # The arm64 C library makes Kconfig's CC_CAN_LINK probe pass, as it
+          # does on the native runner, so both builds use the same .config.
+          nproc; free -g; df -h / "$RUNNER_TEMP"
+
+      - name: Install the pinned toolchain (x86_64 host, arm64 target)
+        run: |
+          set -euo pipefail
+          started=$SECONDS
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install "$RUST_VERSION" --profile minimal -c rust-src
+          rustup default "$RUST_VERSION"
+          tc="$HOME/tc"
+          scratch="$(mktemp -d "$RUNNER_TEMP/kernel-toolchain.XXXXXX")"
+          mkdir -p "$tc/llvm"
+          curl -fsSL --retry 3 -o "$scratch/llvm.tar.xz" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-X64.tar.xz"
+          printf '%s  %s\n' "$LLVM_X64_SHA256" "$scratch/llvm.tar.xz" | sha256sum -c -
+          tar -xJf "$scratch/llvm.tar.xz" -C "$tc/llvm" --strip-components=1 --wildcards \
+            '*/bin/clang' '*/bin/clang++' '*/bin/clang-[0-9]*' '*/bin/ld.lld' '*/bin/lld' \
+            '*/bin/llvm-'{ar,config,link,nm,objcopy,objdump,readelf,readobj,strip} \
+            '*/lib/libclang.so*' '*/lib/clang/*'
+          rm "$scratch/llvm.tar.xz"
+          git clone -q --depth 1 -b "$PAHOLE_VERSION" --recurse-submodules --shallow-submodules \
+            https://git.kernel.org/pub/scm/devel/pahole/pahole.git "$scratch/pahole"
+          cmake -S "$scratch/pahole" -B "$scratch/pahole/build" -DCMAKE_INSTALL_PREFIX="$tc/pahole" \
+            -D__LIB=lib -DCMAKE_BUILD_TYPE=Release
+          make -C "$scratch/pahole/build" -j"$(nproc)" install
+          LIBCLANG_PATH="$tc/llvm/lib" cargo install --locked --root "$tc/bindgen" \
+            bindgen-cli --version "$BINDGEN_VERSION"
+          rm -rf -- "$scratch"
+          echo "Toolchain setup: $((SECONDS - started)) seconds"
+
+      # Same script as kernel-release.yml with the configuration a
+      # non-publishing build uses (-aurora-ci, linux-aurora-ci-bin), so a
+      # `publish: none` dispatch of kernel-release.yml is the native twin.
+      # No compiler cache: every run is a cold build.
+      - name: Cross-build the fleet kernel
+        id: build
+        run: |
+          set -euo pipefail
+          tc="$HOME/tc"
+          export PATH="$tc/llvm/bin:$tc/pahole/bin:$tc/bindgen/bin:$PATH"
+          export LD_LIBRARY_PATH="$tc/pahole/lib:$tc/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LIBCLANG_PATH="$tc/llvm/lib"
+          started=$SECONDS
+          .github/scripts/kernel-release-build.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/dist" -aurora-ci linux-aurora-ci-bin \
+            2>&1 | tee "$RUNNER_TEMP/build.log"
+          seconds=$((SECONDS - started))
+          compile=$(sed -n 's/^Kernel compile and link: \([0-9]*\) seconds$/\1/p' "$RUNNER_TEMP/build.log")
+          grep -qx 'CONFIG_CC_CAN_LINK=y' "$RUNNER_TEMP/out/.config" ||
+            echo '::warning::CONFIG_CC_CAN_LINK is not set: the .config differs from the native build'
+          cd "$RUNNER_TEMP/dist"
+          python3 -c 'import gzip, sys; sys.exit(gzip.open(sys.argv[1]).read(64)[56:60] != b"ARM\x64")' \
+            "Image-$(cat kernel.release).gz" || { echo '::error::Image is not an arm64 kernel image'; exit 1; }
+          {
+            echo "sums=$(sha256sum SHA256SUMS | cut -d' ' -f1)"
+            echo "seconds=$seconds"
+            echo "compile_seconds=$compile"
+            echo "source=$(cat source.commit)"
+          } | tee -a "$GITHUB_OUTPUT"
+          {
+            echo "### Cross build (x86_64 host, arm64 target)"
+            echo "- runner: $RUNNER_NAME, $(nproc) CPUs"
+            echo "- source: $(cat source.commit)"
+            echo "- kernel.release: $(cat kernel.release)"
+            echo "- build script: $seconds s, of which compile and link: ${compile:-?} s"
+            echo "- SHA256SUMS digest: $(sha256sum SHA256SUMS | cut -d' ' -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -rf "$RUNNER_TEMP/out"
+
+      - id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-xbuild-${{ steps.build.outputs.source }}
+          path: ${{ runner.temp }}/dist/
+          retention-days: 7
+          compression-level: 0
+
+  verify:
+    needs: xbuild
+    if: ${{ !cancelled() && needs.xbuild.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel-xbuild-${{ needs.xbuild.outputs.source }}
+          path: dist
+
+      # The digest comes from the build job's outputs, the files from the
+      # artifact store. Both were produced by the self-hosted build, so this
+      # proves the artifact was not changed after the build, not that the
+      # build was honest (see the threat model in the document).
+      - name: Check the artifact against SHA256SUMS and the build job's digest
+        env:
+          WANT: ${{ needs.xbuild.outputs.sums }}
+        run: |
+          set -euo pipefail
+          cd dist
+          got=$(sha256sum SHA256SUMS | cut -d' ' -f1)
+          [ "$got" = "$WANT" ] || { echo "::error::SHA256SUMS digest $got, build job reported $WANT"; exit 1; }
+          sha256sum --strict -c SHA256SUMS
+          listed=$(awk '{print $2}' SHA256SUMS | sort)
+          present=$(find . -type f ! -name SHA256SUMS -printf '%P\n' | sort)
+          [ "$listed" = "$present" ] || { echo '::error::artifact files differ from SHA256SUMS'; diff <(echo "$listed") <(echo "$present"); exit 1; }
+          krel=$(cat kernel.release)
+          for f in "Image-$krel.gz" "modules-$krel.tar.zst" "dtbs-$krel.tar.zst" "config-$krel" "System.map-$krel"; do
+            [ -s "$f" ] || { echo "::error::missing $f"; exit 1; }
+          done
+          python3 -c 'import gzip, sys; sys.exit(gzip.open(sys.argv[1]).read(64)[56:60] != b"ARM\x64")' "Image-$krel.gz" ||
+            { echo '::error::Image is not an arm64 kernel image'; exit 1; }
+          tar --zstd -tf "modules-$krel.tar.zst" > modules.list
+          tar --zstd -tf "dtbs-$krel.tar.zst" > dtbs.list
+          ko=$(awk '/\.ko$/ {print; exit}' modules.list)
+          tar --zstd -xf "modules-$krel.tar.zst" -C "$RUNNER_TEMP" "$ko"
+          # ELF64, little endian, e_machine 183 (EM_AARCH64)
+          python3 -c 'import sys; h = open(sys.argv[1], "rb").read(20); sys.exit(h[:6] != b"\x7fELF\x02\x01" or h[18:20] != b"\xb7\x00")' \
+            "$RUNNER_TEMP/$ko" || { echo "::error::$ko is not an aarch64 ELF object"; exit 1; }
+          echo "modules: $(grep -c '\.ko$' modules.list), dtbs: $(grep -c '\.dtb$' dtbs.list)"
+          rm modules.list dtbs.list
+
+      - name: Record the build time against the native build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SOURCE: ${{ needs.xbuild.outputs.source }}
+          SECONDS_X: ${{ needs.xbuild.outputs.seconds }}
+          COMPILE_X: ${{ needs.xbuild.outputs.compile_seconds }}
+        run: |
+          set -euo pipefail
+          job=$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID/jobs" \
+            -q '.jobs[] | select(.name == "xbuild") | "\(.runner_name) \(.started_at) \(.completed_at)"')
+          native=$(gh api "repos/$REPO/actions/workflows/kernel-release.yml/runs?head_sha=$SOURCE&status=success" \
+            -q '.workflow_runs[0].id // empty' || true)
+          nline='no successful kernel-release run for this commit'
+          if [ -n "$native" ]; then
+            nline=$(gh api "repos/$REPO/actions/runs/$native/jobs" \
+              -q '.jobs[] | select(.name == "build") | "run \(.run_id): \(.runner_name // "?"), \(.started_at) to \(.completed_at)"')
+          fi
+          {
+            echo "### Cross build timing"
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| cross job (runner, start, end) | $job |"
+            echo "| cross build script | $SECONDS_X s (compile and link ${COMPILE_X:-?} s) |"
+            echo "| native kernel-release build | $nline |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf '{"source":"%s","xbuild_job":"%s","xbuild_seconds":%s,"native":"%s"}\n' \
+            "$SOURCE" "$job" "$SECONDS_X" "$nline" > timing.json
+          cat timing.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-xbuild-timing-${{ needs.xbuild.outputs.source }}
+          path: timing.json
+          retention-days: 30

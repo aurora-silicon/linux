@@ -285,9 +285,9 @@ static void apple_spmi_nvmem_pmic_id_bounds_test(struct kunit *test)
 
 	/* Unclamped raw->read past the 10-byte window fails before touching the bus. */
 	KUNIT_EXPECT_EQ(test, raw->read(NULL, kobj, raw, (char *)out, 6, sizeof(out)),
-			(ssize_t)-EINVAL);
+			(ssize_t)-ERANGE);
 	KUNIT_EXPECT_EQ(test, raw->read(NULL, kobj, raw, (char *)out,
-					APPLE_SPMI_PMIC_ID_SIZE, 4), (ssize_t)-EINVAL);
+					APPLE_SPMI_PMIC_ID_SIZE, 4), (ssize_t)-ERANGE);
 	KUNIT_EXPECT_EQ(test, ctx->read_calls, 2U);
 
 	/* Sysfs write and force_ro store are always denied. */
@@ -313,10 +313,10 @@ static void apple_spmi_nvmem_pmic_id_bounds_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->read_calls, 4U);
 
 	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, 0, 0, out), -EINVAL);
-	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, APPLE_SPMI_PMIC_ID_SIZE, 1, out), -EINVAL);
-	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, 6, 5, out), -EINVAL);
-	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, UINT_MAX, 1, out), -EINVAL);
-	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, 1, SIZE_MAX, out), -EINVAL);
+	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, APPLE_SPMI_PMIC_ID_SIZE, 1, out), -ERANGE);
+	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, 6, 5, out), -ERANGE);
+	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, UINT_MAX, 1, out), -ERANGE);
+	KUNIT_EXPECT_EQ(test, nvmem_device_read(nvmem, 1, SIZE_MAX, out), -ERANGE);
 	KUNIT_EXPECT_EQ(test, ctx->read_calls, 4U);
 
 	/* Kernel writes fail under read_only and even if read_only were cleared. */

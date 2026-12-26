@@ -909,16 +909,6 @@ int sep_sensor_irq_setup(void)
 	return result;
 }
 
-void sep_sensor_irq_teardown(void)
-{
-	struct sep_sensor_lifetime *sensor = sep_lock_sensor();
-
-	if (!sensor)
-		return;
-	sep_sensor_irq_teardown_locked();
-	sep_unlock_sensor(sensor);
-}
-
 int sep_sensor_irq_available(void)
 {
 	struct sep_sensor_lifetime *sensor = sep_lock_sensor();

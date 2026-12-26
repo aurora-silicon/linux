@@ -237,6 +237,7 @@ int ave_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	sess->last_sent = jiffies;
 	sess->nudged = false;
 	sess->busy++;
+	ave_usage_frame_begin(&ave->usage);
 	sess->frames++;
 	return 0;
 }

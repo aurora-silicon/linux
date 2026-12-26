@@ -313,7 +313,7 @@ impl Firmware {
         let span = loader_span(self.profile(), data.size, descriptors.len()).ok_or(EINVAL)?;
         let node = pdev.as_ref().of_node().ok_or(ENODEV)?;
         let resource = agx_resources::reserved_resource(&node, c_str!("fw-data"))?;
-        if resource.start() != data.base || resource.size() != data.size { return Err(EINVAL); }
+        if resource.start() != data.base || resource.size().into_raw() != data.size { return Err(EINVAL); }
         // SAFETY: This exact admitted no-map reservation remains firmware-owned.
         // Only its bounded host boot slot is accessed, before root publication.
         let mapping = unsafe { Mem::try_new(resource, MemFlag::WC.into()) }?;
@@ -356,7 +356,7 @@ pub(crate) fn identify_loaded(
     }
     let node = pdev.as_ref().of_node().ok_or(ENODEV)?;
     let text = agx_resources::reserved_resource(&node, c_str!("fw-text"))?;
-    if text.start() != resources.regions[4].base || text.size() != layout.text_size {
+    if text.start() != resources.regions[4].base || text.size().into_raw() != layout.text_size {
         return Err(EINVAL);
     }
     let mapping = unsafe { Mem::try_new(text, MemFlag::WB.into()) }?;

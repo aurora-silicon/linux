@@ -203,7 +203,7 @@ impl platform::Driver for Driver<'_> {
         // after probe_g15 started firmware would return an unbound device.
         try_pin_init!(Driver {
             _driver: {
-                if !crate::driver::g15_plus_enabled() {
+                if !crate::driver::g15_g16_enabled(pdev.as_ref(), c"apple,g16-handoff-version") {
                     dev_dbg!(
                         pdev.as_ref(),
                         "G15: skipping probe by generation policy\n"
@@ -213,14 +213,15 @@ impl platform::Driver for Driver<'_> {
                 // Not EPROBE_DEFER: a deferred device stays listed in devices_deferred until the
                 // deferred-probe work runs, even after activate()'s probe fails for good. Activation
                 // reprobes every unbound device; a device added later sees MODULE_READY set.
-                if !MODULE_READY.load(Ordering::Acquire) {
+                REPROBE.store(true, Ordering::SeqCst);
+                if !MODULE_READY.load(Ordering::SeqCst) {
                     return Err(ENODEV);
                 }
                 let cfg = *info.ok_or(ENODEV)?;
                 if pdev.as_ref().of_node().is_some_and(|node| {
                     !matches!(
                         node.get_opt_property::<u32>(c_str!("apple,g16-handoff-version")),
-                        Ok(None)
+                        Ok(None | Some(1))
                     )
                 }) {
                     return Err(ENODEV);
@@ -244,14 +245,18 @@ impl platform::Driver for Driver<'_> {
 }
 
 /// Firmware starts only after every fallible module/driver registration has succeeded.
-/// A deferred probe racing the final activation sees the Release/Acquire publication.
+/// Use a single ordering for both flags so a concurrent probe either sees
+/// MODULE_READY or has its REPROBE request observed by activate().
 static MODULE_READY: AtomicBool = AtomicBool::new(false);
+// An eligible device can decline during registration even when the
+// generation default yields. Retry it after every adapter is registered.
+static REPROBE: AtomicBool = AtomicBool::new(false);
 
 /// Last, infallible module initializer: enable native probes and retry this adapter.
 /// No fallible module initialization may follow this call.
 pub(crate) fn activate() {
-    MODULE_READY.store(true, Ordering::Release);
-    if !crate::driver::g15_plus_enabled() {
+    MODULE_READY.store(true, Ordering::SeqCst);
+    if !crate::driver::g15_plus_enabled() && !REPROBE.load(Ordering::SeqCst) {
         return;
     }
     // SAFETY: The helper only reads the device tree.
@@ -558,7 +563,7 @@ impl Firmware {
         };
         let backend = (|| -> Result<_> {
             let graph = graph::Graphs::new(dev, &mut objects)?;
-            let slots = slots::Slots::new(&mut objects)?;
+            let slots = slots::Slots::new(&mut objects, cfg.num_clusters)?;
             let pools = pools::Pools::new(dev, &mut objects)?;
             let vms = vm::Registry::new()?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;

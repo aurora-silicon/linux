@@ -69,6 +69,10 @@ static const struct drm_client_funcs hotplug_observer_funcs = {
 	.hotplug = hotplug_observe,
 };
 
+static void hotplug_vblank_noop(struct work_struct *work)
+{
+}
+
 static void hotplug_cleanup(void *data)
 {
 	struct hotplug_fixture *fixture = data;
@@ -76,11 +80,14 @@ static void hotplug_cleanup(void *data)
 	mutex_lock(&fixture->drm->clientlist_mutex);
 	list_del_init(&fixture->observer.list);
 	mutex_unlock(&fixture->drm->clientlist_mutex);
+	cancel_delayed_work_sync(&fixture->dcp.iomfb.timeout);
+	cancel_work_sync(&fixture->dcp.vblank_wq);
 	cancel_work_sync(&fixture->connector.hotplug_wq);
 	cancel_work_sync(&fixture->connector.bl_sync_wq);
 	cancel_work_sync(&fixture->connector.bl_commit_wq);
 	apple_connector_invalidate_edid(&fixture->connector);
 	mutex_destroy(&fixture->connector.bl_lock);
+	mutex_destroy(&fixture->dcp.iomfb.lock);
 }
 
 static int hotplug_test_init(struct kunit *test)
@@ -110,6 +117,10 @@ static int hotplug_test_init(struct kunit *test)
 	apple_connector_edid_init(&fixture->connector);
 	apple_connector_backlight_init(&fixture->connector);
 	INIT_WORK(&fixture->connector.hotplug_wq, dcp_hotplug);
+	INIT_WORK(&fixture->dcp.vblank_wq, hotplug_vblank_noop);
+	mutex_init(&fixture->dcp.iomfb.lock);
+	INIT_LIST_HEAD(&fixture->dcp.iomfb.pending);
+	INIT_DELAYED_WORK(&fixture->dcp.iomfb.timeout, iomfb_queue_timeout);
 	fixture->dcp.dev = dev;
 	fixture->dcp.connector = &fixture->connector;
 	fixture->dcp.nr_modes = 1;
@@ -330,6 +341,123 @@ static void hotplug_disconnected_hpd_invalidates_inflight_modeset(struct kunit *
 	hotplug_expect_notification(test, connector_status_disconnected);
 }
 
+static void hotplug_crashed_disconnects(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_connector *connector = &fixture->connector;
+
+	fixture->dcp.fixed_connector = connector;
+	fixture->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	fixture->dcp.crashed = true;
+	connector->base.status = connector_status_connected;
+	connector->connected = true;
+
+	KUNIT_EXPECT_FALSE(test, dcp_connector_connected(connector));
+	KUNIT_EXPECT_EQ(test, apple_connector_detect(&connector->base, false),
+			connector_status_disconnected);
+
+	dcp_hotplug(&connector->hotplug_wq);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(connector->connected));
+	hotplug_expect_notification(test, connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
+}
+
+static void hotplug_timeout_external_disconnects(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_connector *connector = &fixture->connector;
+	struct apple_dcp *peer;
+
+	peer = kunit_kzalloc(test, sizeof(*peer), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, peer);
+	peer->dev = fixture->dcp.dev;
+
+	fixture->dcp.peer_reserved = peer;
+	fixture->dcp.peer_active = true;
+	peer->peer_owner = &fixture->dcp;
+	fixture->dcp.iomfb.active = (struct iomfb_transaction *)1;
+	fixture->dcp.iomfb.deadline = jiffies - 1;
+	connector->base.status = connector_status_connected;
+	connector->connected = true;
+	apple_connector_edid_set_live(connector, true);
+
+	iomfb_queue_timeout(&fixture->dcp.iomfb.timeout.work);
+	flush_work(&connector->hotplug_wq);
+	flush_work(&fixture->dcp.vblank_wq);
+
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(fixture->dcp.crashed));
+	KUNIT_EXPECT_FALSE(test, fixture->dcp.peer_unbinding);
+	KUNIT_EXPECT_NULL(test, fixture->dcp.peer_reserved);
+	KUNIT_EXPECT_FALSE(test, fixture->dcp.peer_active);
+	KUNIT_EXPECT_NULL(test, peer->peer_owner);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(connector->connected));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(connector->edid_live));
+	hotplug_expect_notification(test, connector_status_disconnected);
+}
+
+static void hotplug_timeout_quiescing_skips_disconnect(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_connector *connector = &fixture->connector;
+	struct apple_dcp *peer;
+
+	peer = kunit_kzalloc(test, sizeof(*peer), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, peer);
+	peer->dev = fixture->dcp.dev;
+
+	fixture->dcp.quiescing = true;
+	fixture->dcp.peer_reserved = peer;
+	peer->peer_owner = &fixture->dcp;
+	fixture->dcp.iomfb.active = (struct iomfb_transaction *)1;
+	fixture->dcp.iomfb.deadline = jiffies - 1;
+	connector->base.status = connector_status_connected;
+	connector->connected = true;
+
+	iomfb_queue_timeout(&fixture->dcp.iomfb.timeout.work);
+	flush_work(&connector->hotplug_wq);
+	flush_work(&fixture->dcp.vblank_wq);
+
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(fixture->dcp.crashed));
+	KUNIT_EXPECT_PTR_EQ(test, fixture->dcp.peer_reserved, peer);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(connector->connected));
+	KUNIT_EXPECT_EQ(test, fixture->notifications, 0U);
+}
+
+static void hotplug_timeout_panel_recovers_after_restart(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_connector *connector = &fixture->connector;
+
+	fixture->dcp.main_display = true;
+	fixture->dcp.iomfb.active = (struct iomfb_transaction *)1;
+	fixture->dcp.iomfb.deadline = jiffies - 1;
+	connector->base.status = connector_status_connected;
+	connector->connected = true;
+
+	iomfb_queue_timeout(&fixture->dcp.iomfb.timeout.work);
+	flush_work(&connector->hotplug_wq);
+	flush_work(&fixture->dcp.vblank_wq);
+
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(fixture->dcp.crashed));
+	KUNIT_EXPECT_FALSE(test, fixture->dcp.peer_unbinding);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(connector->connected));
+	KUNIT_EXPECT_FALSE(test, dcp_connector_connected(connector));
+	hotplug_expect_notification(test, connector_status_disconnected);
+
+	/* A deep sleep restarts the firmware, in this order, and the internal panel comes back. */
+	dcp_s2r_forget_crash(&fixture->dcp);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(fixture->dcp.crashed));
+	dcp_s2r_restart_done(&fixture->dcp, 0);
+	flush_work(&connector->hotplug_wq);
+
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(fixture->dcp.crashed));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(connector->connected));
+	KUNIT_EXPECT_TRUE(test, dcp_connector_connected(connector));
+	KUNIT_EXPECT_EQ(test, fixture->connector.base.status, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, fixture->observed_status, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, fixture->notifications, 2U);
+}
+
 static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_route_failure_notify),
 	KUNIT_CASE(hotplug_coalesced_ready),
@@ -337,6 +465,10 @@ static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_disconnected),
 	KUNIT_CASE(hotplug_disconnected_hpd_invalidates_mode),
 	KUNIT_CASE(hotplug_disconnected_hpd_invalidates_inflight_modeset),
+	KUNIT_CASE(hotplug_crashed_disconnects),
+	KUNIT_CASE(hotplug_timeout_external_disconnects),
+	KUNIT_CASE(hotplug_timeout_quiescing_skips_disconnect),
+	KUNIT_CASE(hotplug_timeout_panel_recovers_after_restart),
 	KUNIT_CASE(hotplug_retrain),
 	KUNIT_CASE(hotplug_hdmi_before_modeset),
 	KUNIT_CASE(hotplug_unrouted),

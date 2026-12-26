@@ -17,7 +17,11 @@ and the idle reclaim became fixed tuning constants instead of module
 parameters (four constants; the tables are unchanged), and when the two stamp
 renumbering margins became tuning constants (the tables are unchanged), and when
 the T6030/T6031 tables were gated on CONFIG_DRM_ASAHI_G15 for the T8122 runtime's
-UAT adoption (two #[cfg] lines; the tables are unchanged). Its T6030
+UAT adoption (two #[cfg] lines; the tables are unchanged),
+and when the clustered PB page count moved to the cluster layout (one constant
+removed; the tables are unchanged),
+and when four prefixes in flight took more pass slots and moved the clustering
+buffers between them (engine sizes and client placement; the tables are unchanged). Its T6030
 configuration module is
 independently pinned to the original bytes,
 except for its firmware table: the J516S and J514S B0 FirmwareBuild rows were
@@ -44,7 +48,7 @@ G15 = "drivers/gpu/drm/asahi/g15"
 GOLDEN_FILES = {
     "board/data.rs": "7c5ff1077ca3296cbfc9e7144294162b6dea78a3774c38eeed4b0f59a14d7a5c",
     "board/template.rs": "286872f5474a67534f214e83e659253299f85143f3dc59035fa80894022e2549",
-    "hw.rs": "0cabcaf3116024a778d18c32ec3c4f3d56cd85bf17f84a45345fa1a2ac7cff9e",
+    "hw.rs": "aa146777adf420f7be2d3b499b2649ea01de4b4fa40436f594aa6a672408a9ee",
     "power/idle.rs": "4928ecf7699b3ca85ff5143eb6e996efd40d47321e29a238a02c8873bc9f102c",
 }
 GOLDEN_FUNCTIONS = {

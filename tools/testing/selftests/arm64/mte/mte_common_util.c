@@ -316,6 +316,27 @@ void mte_initialize_current_context(int mode, uintptr_t ptr, ssize_t range)
 		cur_mte_cxt.trig_si_code = 0;
 }
 
+bool mte_mode_unsupported;
+
+/*
+ * Asynchronous tag check faults are optional (ID_AA64PFR1_EL1.MTE_frac), and
+ * the kernel refuses the mode without them. No hwcap says so.
+ */
+bool mte_async_supported(void)
+{
+	static int supported = -1;
+	int old;
+
+	if (supported < 0) {
+		old = prctl(PR_GET_TAGGED_ADDR_CTRL, 0, 0, 0, 0);
+		supported = !prctl(PR_SET_TAGGED_ADDR_CTRL,
+				   PR_TAGGED_ADDR_ENABLE | PR_MTE_TCF_ASYNC, 0, 0, 0);
+		if (old >= 0)
+			prctl(PR_SET_TAGGED_ADDR_CTRL, old, 0, 0, 0);
+	}
+	return supported;
+}
+
 int mte_switch_mode(int mte_option, unsigned long incl_mask, bool stonly)
 {
 	unsigned long en = 0;
@@ -332,6 +353,18 @@ int mte_switch_mode(int mte_option, unsigned long incl_mask, bool stonly)
 
 	if (incl_mask & ~MT_INCLUDE_TAG_MASK) {
 		ksft_print_msg("FAIL: Invalid incl_mask %lx\n", incl_mask);
+		return -EINVAL;
+	}
+
+	if (mte_option == MTE_ASYNC_ERR && !mte_async_supported()) {
+		/*
+		 * Most checks go on without looking at the result. Turn tag
+		 * checks off, or the mode set before faults where they expect
+		 * no fault.
+		 */
+		mte_mode_unsupported = true;
+		prctl(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE | PR_MTE_TCF_NONE,
+		      0, 0, 0);
 		return -EINVAL;
 	}
 

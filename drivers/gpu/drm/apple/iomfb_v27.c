@@ -8,6 +8,7 @@
 #include <kunit/visibility.h>
 
 #include "dcp-link.h"
+#include "dcp-edr.h"
 #include "iomfb_v27.h"
 #include "iomfb_v12_3.h"
 #include "iomfb_v13_3.h"
@@ -93,6 +94,124 @@ void iomfb_serialize_present_v27_a407(struct dcp_swap_submit_req_v27_a407 *wire,
 	wire->unkoutbool_null = request->unkoutbool_null;
 	wire->unknown_pointer_null = request->unknown_pointer_null;
 	wire->unknown_output_null = request->unknown_output_null;
+}
+
+static_assert(offsetof(struct dcp_surface, unk_num) == 0x1f5);
+static_assert(offsetof(struct dcp_surface, unk_denom) == 0x1f9);
+
+/* Capability discovery is independent of the first active PQ commit. */
+bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr)
+{
+	const struct dcp_method_entry *methods = dcp->v27_methods;
+
+	/*
+	 * Match the panel submission protocol, including variants whose
+	 * platform calls differ. A407 has a different surface layout.
+	 * The A120 readback is also required for panel curve handling.
+	 */
+	return panel_edr && !dcp->external && dcp->connector_type == DRM_MODE_CONNECTOR_eDP &&
+	       methods && !dcp->v27_a407 && methods[dcpep_v27_get_block_a120].tag[0] &&
+	       !memcmp(methods[dcpep_swap_submit].tag, "A458", 4);
+}
+
+static bool v27_surface_edr(const struct apple_dcp *dcp)
+{
+	return dcp->main_display && iomfb_v27_linear_fp16(dcp, dcp->output_edr);
+}
+
+static bool v27_pq_rgb(const struct dcp_surface *p)
+{
+	if (p->xfer_func != DCP_XFER_FUNC_PQ || p->colorspace != DCP_COLORSPACE_BT2020)
+		return false;
+
+	switch (p->format) {
+	case DCP_FORMAT_L10R:
+	case DCP_FORMAT_AhGR:
+	case DCP_FORMAT_BGRA:
+	case DCP_FORMAT_RGBA:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * A cursor move may leave the primary on screen. A change in headroom
+ * would invalidate the ratio of that retained plane. Defer the backlight
+ * reservation to the queued replay, which includes all pinned planes.
+ * Avoid pulling the primary's fences into cursor-only commits.
+ */
+bool iomfb_v27_retains_pq(const struct apple_dcp *dcp, u32 updated)
+{
+	const struct iomfb_scanout_h17p *shown;
+	unsigned int i;
+
+	if (!v27_surface_edr(dcp))
+		return false;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	shown = dcp->iomfb.scanout;
+	if (!shown)
+		return false;
+	for (i = 0; i < SWAP_SURFACES; i++)
+		if (!(updated & BIT(i)) && shown->fb[i] &&
+		    v27_pq_rgb(&shown->request.surf[i].base))
+			return true;
+	return false;
+}
+
+/*
+ * The 27.2 A458 panel path can use unit gain for PQ even with the
+ * reciprocal scale present on the swap. Its surface path divides the
+ * input scale by a rational. For a brightness request of white * H,
+ * send unit scale and H on each PQ surface. The result is 1/H whether
+ * the input scale comes from the swap or is implicitly one.
+ *
+ * Work on the serialized packet only. A fresh surface needs its ratio
+ * even when brightness did not change. Replays start with the original
+ * descriptor and follow the current ramp step without accumulating gain.
+ */
+bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req)
+{
+	struct dcp_swap_v27 *s = &req->swap;
+	u32 hm = dcp->edr_hm, slots = 0;
+	unsigned int i;
+
+	if (!v27_surface_edr(dcp) || req->swap_null || !dcp->edr_sent ||
+	    !dcp->edr_sdr || hm <= DCP_EDR_UNITY || hm > dcp->panel.edr_ceiling ||
+	    hm > S32_MAX || dcp->edr_restart || READ_ONCE(dcp->edr_bl_off))
+		return false;
+
+	for (i = 0; i < SWAP_SURFACES; i++) {
+		const struct dcp_surface *p = &req->surf[i].base;
+
+		if (req->surf_null[i])
+			continue;
+		if (!(s->swap_enabled & BIT(i)))
+			return false;
+		if (!v27_pq_rgb(p))
+			continue;
+		if (p->unk_num || p->unk_denom)
+			return false;
+		slots |= BIT(i);
+	}
+	if (!slots)
+		return false;
+
+	if (s->brightness_update) {
+		if (!s->bl_flags[2] || !s->bl_flags[4] ||
+		    s->edr_scale != dcp_binary64_ratio(DCP_EDR_UNITY, hm) ||
+		    s->edr_headroom != dcp_binary64_ratio(hm, DCP_EDR_UNITY))
+			return false;
+		s->edr_scale = dcp_binary64_ratio(1, 1);
+	}
+	for (i = 0; i < SWAP_SURFACES; i++) {
+		if (!(slots & BIT(i)))
+			continue;
+		req->surf[i].base.unk_num = hm;
+		req->surf[i].base.unk_denom = DCP_EDR_UNITY;
+	}
+	return true;
 }
 
 struct dcp_h17p_hotplug_request {
@@ -457,6 +576,17 @@ u32 iomfb_v27_prc_property(const struct dcp_method_entry *methods)
 {
 	if (methods == dcp_methods_27_2)
 		return 114;
+	return 0;
+}
+
+/*
+ * Firmware 27 runtime property id that turns the dither of the display output
+ * off (0) and on (1, the firmware's default). Only known for 27.2.
+ */
+u32 iomfb_v27_dither_property(const struct dcp_method_entry *methods)
+{
+	if (methods == dcp_methods_27_2)
+		return 31;
 	return 0;
 }
 
@@ -1092,7 +1222,7 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[132] = trampoline_apply_suppression_v27,
 	[133] = trampoline_display_identity_v27,
 	[201] = trampoline_map_piodma,
-	[202] = trampoline_unmap_piodma,
+	[202] = trampoline_unmap_piodma_v26_6,
 	[206] = iomfbep_cb_match_pmu_service_2,
 	[207] = iomfbep_cb_match_backlight_service,
 	[204] = trampoline_ideal_screen_space_v27,
@@ -1143,11 +1273,14 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[590] = trampoline_nop,
 
 	[592] = trampoline_nop,
+	/* 8-byte HDCP encryption-status notification, no reply. */
+	[593] = trampoline_nop,
 	[594] = trampoline_swap_complete,
 	[596] = trampoline_swap_complete_intent_gated,
 	[597] = trampoline_abort_swap_ap_gated,
 	[598] = trampoline_enable_backlight_message_ap_gated,
 	[599] = trampoline_nop,
+	[600] = trampoline_nop,
 	[601] = trampoline_false,
 	[602] = trampoline_false,
 	[603] = trampoline_nop,
@@ -1238,11 +1371,13 @@ static const struct {
 	[589] = { 0xe4, 0xe0 },
 	[590] = { 0x14, 0x0 },
 	[592] = { 0x0, 0x0 },
+	[593] = { 0x8, 0x0 },
 	[594] = { 0x730, 0x0 },
 	[596] = { 0x14, 0x0 },
 	[597] = { 0x4, 0x0 },
 	[598] = { 0x4, 0x0 },
 	[599] = { 0x4, 0x0 },
+	[600] = { 0x4, 0x0 },
 	[601] = { 0x0, 0x4 },
 	[602] = { 0x0, 0x4 },
 	[603] = { 0x0, 0x0 },
@@ -1264,3 +1399,7 @@ void iomfb_start_v27(struct apple_dcp *dcp)
 
 #undef DCP_FW_VER
 #undef DCP_FW
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+#include "iomfb-v27-piodma-test.c"
+#endif
