@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Safe Rust wrappers around the minimal `shim.c` FFI glue.
+//! Safe Rust wrappers around the `shim*.c` FFI glue and pure-Rust core shims.
+
+#[path = "shim/core.rs"]
+mod core_shim;
+
+pub(crate) use core_shim::{
+    classic_vertex_clustering, coarse_now_ns, cond_resched_or_fatal, display_prepare,
+    dma_resv_trylock, mbox_check_lifecycle, mbox_get, mbox_start_cpu, mbox_stop_cpu,
+    memory_sysfs_register, psd_set, rtkit_boot_with_log, rtkit_set_rx_util_min, save_crash_log,
+    stage_a_sysfs_register, stage_a_sysfs_unregister, stats_sysfs_register, timer_counter,
+    timer_freq, warn_render_target,
+};
 
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use kernel::bindings;
@@ -124,7 +135,6 @@ extern "C" {
         post_suspend: unsafe extern "C" fn(*mut c_void), data: *mut c_void,
     ) -> *mut c_void;
     fn aurora_shim_pm_post_unregister(ptr: *mut c_void);
-    fn aurora_shim_classic_vertex_clustering() -> i32;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
         dev: *mut bindings::device, name: *const c_char, phys_out: *mut u64, size_out: *mut u64,
@@ -255,12 +265,6 @@ extern "C" {
     fn aurora_shim_memcg_leave(old: *mut c_void);
     fn aurora_shim_signal_draining(fences: *mut *mut bindings::dma_fence, n: c_uint);
     fn aurora_shim_zero_wc(ptr: *mut c_void, len: usize);
-    fn aurora_shim_rtkit_boot_with_log(
-        rtk: *mut bindings::apple_rtkit, log_msg: u64,
-        shmem_ready: *const core::sync::atomic::AtomicI32,
-        crashed: *const core::sync::atomic::AtomicI32,
-    ) -> c_int;
-    fn aurora_shim_psd_set(dev: *mut bindings::device, name: *const c_char, target: u32) -> c_int;
     fn aurora_shim_of_read_u32_array(
         dev: *mut bindings::device, prop: *const c_char, out: *mut u32, count: usize,
     ) -> c_int;
@@ -340,11 +344,7 @@ extern "C" {
         release_mc: *mut i64, hot_mc: *mut i64, critical_mc: *mut i64,
         limits_valid: *mut bool, zone_reconfirm: *mut bool,
     ) -> c_int;
-    fn aurora_shim_rtkit_set_rx_util_min(
-        rtk: *mut bindings::apple_rtkit, util_min: c_int,
-    ) -> c_int;
     fn aurora_shim_cpu_capacity_bounds(max_non_top_out: *mut u32, top_out: *mut u32);
-    fn aurora_shim_module_try_get() -> bool;
     fn aurora_shim_userptr_pin(
         dev: *mut bindings::device, userptr: u64, size: u64, readonly: bool,
         pages_out: *mut *mut *mut bindings::page, nr_pages_out: *mut c_ulong,
@@ -368,11 +368,6 @@ extern "C" {
     fn aurora_shim_sg_cursor_selftest() -> c_int;
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_sg_seek_index_selftest() -> c_int;
-    fn aurora_shim_warn_render_target(
-        dev: *mut bindings::device, err: c_int, width: u32, height: u32, layers: u32,
-        samples: u32, utile_w: u32, utile_h: u32, tilemap: u64, record: u64, tpc: u64, need: u64,
-        avail: u64,
-    );
     fn aurora_trace_irq(phase: u8, is_sec: u8, ep: u8, msg: u64);
     fn aurora_trace_publish(
         engine: u8, qid: u32, stamp: u64, fence: *mut bindings::dma_fence, barriers: u8,
@@ -406,10 +401,6 @@ shim_pass!(
     fn clean_range_nodsb => aurora_shim_clean_range_nodsb(addr: *const u8, len: usize);
     fn flush_inval_range => aurora_shim_flush_inval_range(addr: *const u8, len: usize);
     fn memremap => aurora_shim_memremap(phys: u64, size: usize, is_wb: bool) -> *mut u8;
-    fn save_crash_log => aurora_shim_save_crash_log(
-        dev: *mut bindings::device, log: *const c_void, size: usize,
-    );
-    fn cond_resched_or_fatal => aurora_shim_cond_resched_or_fatal() -> bool;
     #[cfg(CONFIG_KUNIT = "y")] fn mem_live => aurora_shim_mem_live() -> core::ffi::c_long;
     fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
     fn work_flush => aurora_shim_work_flush(work_ctx: *mut WorkCtx);
@@ -428,13 +419,8 @@ shim_pass!(
     fn uat_stat_add => aurora_shim_uat_stat_add(id: u32, delta: i64);
     #[cfg(CONFIG_KUNIT = "y")] fn uat_stat_get => aurora_shim_uat_stat_get(id: u32) -> i64;
     fn huge_mnt_create => aurora_shim_huge_mnt_create(ddev: *mut bindings::drm_device);
-    fn mbox_get => aurora_shim_mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox;
-    fn mbox_stop_cpu => aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
     fn available_bytes => aurora_shim_available_bytes() -> u64;
     fn sys_ram_bytes => aurora_shim_sys_ram_bytes() -> u64;
-    fn timer_freq => aurora_shim_timer_freq() -> u64;
-    fn timer_counter => aurora_shim_timer_counter() -> u64;
-    fn coarse_now_ns => aurora_shim_coarse_now_ns() -> u64;
     fn feed_qos_alloc => aurora_shim_feed_qos_alloc(floor_pct: u32) -> *mut FeedQosCtx;
     fn feed_qos_apply => aurora_shim_feed_qos_apply(ctx: *mut FeedQosCtx, enabled: bool) -> bool;
     fn feed_qos_begin_stop => aurora_shim_feed_qos_begin_stop(ctx: *mut FeedQosCtx);
@@ -463,9 +449,6 @@ shim_pass!(
     fn clpc_quiesce => aurora_shim_clpc_quiesce(ctx: *mut ClpcCtx);
     fn clpc_set_busy => aurora_shim_clpc_set_busy(ctx: *mut ClpcCtx, permille: u32);
     fn clpc_clear_busy => aurora_shim_clpc_clear_busy(ctx: *mut ClpcCtx);
-    fn stage_a_sysfs_unregister => aurora_shim_stage_a_sysfs_unregister(
-        dev: *mut bindings::device,
-    );
 );
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -525,15 +508,8 @@ pub(crate) fn dsb_ld() {
 }
 
 shim_result!(
-    fn mbox_check_lifecycle => aurora_shim_mbox_check_lifecycle(
-        dev: *mut bindings::device, idx: i32,
-    ): c_int;
-    fn mbox_start_cpu => aurora_shim_mbox_start_cpu(mbox: *mut AppleMbox): c_int;
     fn vma_allow => aurora_shim_vma_allow(
         obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file,
-    ): c_int;
-    fn display_prepare => aurora_shim_display_prepare(
-        dev: *mut bindings::device, compat: *const c_char,
     ): c_int;
     fn sleep_pd_init => aurora_shim_sleep_pd_init(dev: *mut bindings::device): i32;
     fn sleep_deep_veto => aurora_shim_sleep_deep_veto(
@@ -562,15 +538,6 @@ shim_result!(
     fn sleep_pmp_restore => aurora_shim_sleep_pmp_restore(
         dev: *mut bindings::device, required: bool,
     ): i32;
-    fn memory_sysfs_register => aurora_shim_memory_sysfs_register(
-        dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn,
-    ): i32;
-    fn stats_sysfs_register => aurora_shim_stats_sysfs_register(
-        dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn,
-    ): i32;
-    fn stage_a_sysfs_register => aurora_shim_stage_a_sysfs_register(
-        dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn, store: StageAStoreFn,
-    ): i32;
 );
 shim_nonnull!(
     fn mem_unmap => aurora_shim_mem_unmap(cpu: *mut u8, is_wb: bool);
@@ -593,7 +560,6 @@ shim_nonnull!(
 );
 shim_nonnull!(
     fn work_queue => aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
-    fn dma_resv_trylock => aurora_shim_dma_resv_trylock(resv: *mut bindings::dma_resv) -> bool;
     fn delayed_work_arm => aurora_shim_delayed_work_arm(
         dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32,
     ) -> bool;
@@ -608,11 +574,6 @@ unsafe_send_sync!(
     PmGuard, ReservedRegion, IoRegion, PinnedPages, ProgressTimeline,
     Backlog, Progress, MemCgroup, ClpcGuard, CoolingGuard, UserptrPin,
 );
-
-pub(crate) fn psd_set(dev: *mut bindings::device, name: &CStr, target: u32) -> Result {
-    // SAFETY: `dev` is a live platform device pointer and `name` is NUL-terminated.
-    to_result(unsafe { aurora_shim_psd_set(dev, name.as_char_ptr(), target) })
-}
 
 pub(crate) struct PmGuard(*mut PmCtx);
 
@@ -1585,22 +1546,6 @@ pub(crate) fn zero_region(ptr: *mut u8, len: usize, is_wb: bool) {
     }
 }
 
-#[inline]
-pub(crate) fn rtkit_boot_with_log(
-    rtk: *mut bindings::apple_rtkit, log_msg: u64, shmem_ready: &core::sync::atomic::AtomicI32,
-    crashed: &core::sync::atomic::AtomicI32,
-) -> Result {
-    // SAFETY: `rtk` is a live apple_rtkit handle and atomics outlive the synchronous call.
-    to_result(unsafe {
-        aurora_shim_rtkit_boot_with_log(
-            rtk,
-            log_msg,
-            core::ptr::from_ref(shmem_ready),
-            core::ptr::from_ref(crashed),
-        )
-    })
-}
-
 static MODULE_RETAINED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Turns PMGR automatic PM on the GPU's power domain on or off. Off powers the domain up and
@@ -1619,8 +1564,7 @@ pub(crate) fn retain_module() -> Result {
     if MODULE_RETAINED.load(Ordering::Acquire) {
         return Ok(());
     }
-    // SAFETY: takes a reference to this module unless its removal has begun.
-    if !unsafe { aurora_shim_module_try_get() } {
+    if !core_shim::module_try_get() {
         return Err(ENODEV);
     }
     MODULE_RETAINED.store(true, Ordering::Release);
@@ -2042,11 +1986,6 @@ pub(crate) fn fans_request(dev: *mut bindings::device, permille: u32, min_step_r
     unsafe { aurora_shim_fans_request(dev, permille, min_step_rpm) }
 }
 
-pub(crate) fn rtkit_set_rx_util_min(rtk: *mut bindings::apple_rtkit, util_min: i32) -> i32 {
-    // SAFETY: NULL is ignored; valid RTKit handle is live while caller holds it.
-    unsafe { aurora_shim_rtkit_set_rx_util_min(rtk, util_min) }
-}
-
 pub(crate) fn cpu_capacity_bounds() -> (u32, u32) {
     let (mut max_non_top, mut top) = (0u32, 0u32);
     // SAFETY: both out-pointers are valid for the duration of the call.
@@ -2252,30 +2191,6 @@ pub(crate) struct RenderTargetBytes {
     pub(crate) avail: u64,
 }
 
-pub(crate) fn warn_render_target(
-    dev: *mut bindings::device, err: Error, pkt: &kernel::uapi::drm_aurora_pkt_render,
-    bytes: &RenderTargetBytes,
-) {
-    // SAFETY: `dev` is the live GPU device; the call only formats its integer arguments and the
-    unsafe {
-        aurora_shim_warn_render_target(
-            dev,
-            err.to_errno(),
-            pkt.width_px,
-            pkt.height_px,
-            u32::from(pkt.layers),
-            u32::from(pkt.samples),
-            u32::from(pkt.utile_width_px),
-            u32::from(pkt.utile_height_px),
-            bytes.tilemap,
-            bytes.record,
-            bytes.tpc,
-            bytes.need,
-            bytes.avail,
-        )
-    };
-}
-
 #[inline]
 pub(crate) fn trace_irq(phase: u8, is_sec: bool, ep: u8, msg: u64) {
     // SAFETY: static-key tracepoint helper with plain scalar arguments.
@@ -2424,10 +2339,4 @@ pub(crate) unsafe fn pm_post_register(
 pub(crate) unsafe fn pm_post_unregister(ptr: *mut c_void) {
     // SAFETY: as above.
     unsafe { aurora_shim_pm_post_unregister(ptr) }
-}
-
-#[inline]
-pub(crate) fn classic_vertex_clustering() -> i32 {
-    // SAFETY: Reads a module parameter via READ_ONCE; no other effect.
-    unsafe { aurora_shim_classic_vertex_clustering() }
 }
