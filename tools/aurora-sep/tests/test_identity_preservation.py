@@ -181,6 +181,52 @@ fn main(){
 }
 '''
 
+# Every step of a rewrite is taken as the last one that reached the disk.
+KEYBAG_CUTS = r'''
+const STATE_COMMITTED_BAG_UUID:u32=3;const ENOSPC:i32=28;
+thread_local!{
+ static DISK:RefCell<Vec<Vec<u8>>>=const{RefCell::new(Vec::new())};
+ static FAIL_WRITE:Cell<bool>=const{Cell::new(false)};
+}
+fn step(change:impl FnOnce(&mut Vec<u8>)){
+ IMAGE.with(|v|{change(&mut v.borrow_mut());DISK.with(|d|d.borrow_mut().push(v.borrow().clone()))})
+}
+impl shim::StoreFile{
+ pub fn open(_: &CStr)->Result<Self>{Ok(Self)}
+ pub fn open_trunc(_: &CStr)->Result<Self>{step(|v|v.clear());Ok(Self)}
+ pub fn write_all(&self,at:u64,b:&[u8])->Result<()>{
+  if FAIL_WRITE.with(|f|f.get()){return Err(ENOSPC);}
+  let at=at as usize;
+  step(|v|{if v.len()<at+b.len(){v.resize(at+b.len(),0);}v[at..at+b.len()].copy_from_slice(b)});Ok(())
+ }
+ pub fn set_size(&self,n:u64)->Result<()>{step(|v|v.resize(n as usize,0));Ok(())}
+ pub fn sync(&self)->Result<()>{Ok(())}
+}
+fn save(wrapped:&[u8])->Result<()>{write_record(Slot::Identity,STATE_COMMITTED_BAG_UUID,wrapped,&[6;16],&[4,5])}
+fn stored()->Option<Vec<u8>>{match read(Slot::Identity){
+ Ok(State::Present(bag))=>{assert_eq!(&*bag.secret,&[4,5]);Some(bag.wrapped.0)},_=>None}}
+fn main(){
+ let old=vec![1;40];
+ for new in [vec![2;40],vec![2;60],vec![2;20]] {
+  IMAGE.with(|v|v.borrow_mut().clear());save(&old).unwrap();
+  DISK.with(|d|d.borrow_mut().clear());save(&new).unwrap();
+  assert_eq!(stored(),Some(new.clone()),"the new record is not readable");
+  for cut in DISK.with(|d|d.take()) {
+   // A shorter record keeps the old tail until the size is set. read()
+   // refuses it then, but the whole new record is there.
+   let tail=new.len()<old.len()&&cut.len()==HEADER+old.len()+2;
+   IMAGE.with(|v|*v.borrow_mut()=if tail{cut[..HEADER+new.len()+2].to_vec()}else{cut});
+   let got=stored();
+   assert!(got.as_ref()==Some(&old)||got.as_ref()==Some(&new),"a cut lost the key bag");
+  }
+  IMAGE.with(|v|v.borrow_mut().clear());save(&old).unwrap();
+  FAIL_WRITE.with(|f|f.set(true));assert_eq!(save(&new),Err(ENOSPC));FAIL_WRITE.with(|f|f.set(false));
+  assert_eq!(stored(),Some(old.clone()),"a failed write lost the key bag");
+ }
+ println!("keybag cut cases passed");
+}
+'''
+
 CATACOMB = r'''
 const MAGIC:[u8;8]=*b"SEPCTMB1";const HEADER:usize=16;const MAX_CATACOMB:usize=1<<20;
 struct CString(std::ffi::CString);
@@ -350,6 +396,19 @@ class Preservation(unittest.TestCase):
         start=method.index('    if state == STATE_REFUSED {')
         stop=start+len(body(method[start:],'    if state == STATE_REFUSED {'))
         old=method[:start]+'    if state == STATE_REFUSED { return Ok(State::Absent(NoStoredKeyBag { slot })); }'+method[stop:]
+        self.run_rust(make(old),should_pass=False)
+
+    def test_keybag_rewrite_survives_a_cut(self):
+        text=(ROOT/'keybag.rs').read_text()
+        crc=body((ROOT/'store.rs').read_text(),'pub(crate) const fn crc16_ccitt_false(')
+        methods='\n'.join(body(text,item) for item in (
+            'pub(crate) fn read(slot:','fn write_record(','fn header('))
+        start,_=KEYBAG.split('fn refused()',1)
+        make=lambda m:(start+KEYBAG_CUTS).replace('METHOD',m).replace(
+            'CHECKSUM',body(text,'fn checksum_input(')).replace('@@CRC@@',crc)
+        self.run_rust(make(methods))
+        old=methods.replace('StoreFile::open(slot','StoreFile::open_trunc(slot')
+        self.assertNotEqual(old,methods)
         self.run_rust(make(old),should_pass=False)
 
     def test_catacomb_read_error_is_not_absence(self):

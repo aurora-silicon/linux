@@ -17,6 +17,7 @@ extern "C" {
     fn sep_store_size(handle: *mut c_void) -> i64;
     fn sep_store_read(handle: *mut c_void, off: i64, buf: *mut c_void, len: usize) -> c_long;
     fn sep_store_write(handle: *mut c_void, off: i64, buf: *const c_void, len: usize) -> c_long;
+    fn sep_store_set_size(handle: *mut c_void, size: i64) -> c_int;
     fn sep_store_sync(handle: *mut c_void) -> c_int;
     fn sep_store_sync_parent(handle: *mut c_void) -> c_int;
     fn sep_random_bytes(buf: *mut c_void, len: usize) -> c_int;
@@ -197,6 +198,11 @@ impl StoreFile {
             return Err(EIO);
         }
         Ok(())
+    }
+
+    pub(crate) fn set_size(&self, size: u64) -> Result<()> {
+        // SAFETY: `handle` is live per the type invariant.
+        kernel::error::to_result(unsafe { sep_store_set_size(self.handle, size as i64) })
     }
 
     pub(crate) fn sync(&self) -> Result<()> {

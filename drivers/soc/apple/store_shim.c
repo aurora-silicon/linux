@@ -254,6 +254,24 @@ long sep_store_write(void *handle, long long off, const void *buf,
 	return kernel_write(f, buf, len, &pos);
 }
 
+/* Under kernel credentials, as the open was: the caller may be any task. */
+int sep_store_set_size(void *handle, long long size)
+{
+	struct file *f = handle;
+	const struct cred *old;
+	struct cred *kern;
+	int ret;
+
+	kern = prepare_kernel_cred(&init_task);
+	if (!kern)
+		return -ENOMEM;
+
+	old = override_creds(kern);
+	ret = vfs_truncate(&f->f_path, size);
+	put_cred(revert_creds(old));
+	return ret;
+}
+
 int sep_store_sync(void *handle)
 {
 	return vfs_fsync((struct file *)handle, 0);
