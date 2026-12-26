@@ -167,10 +167,37 @@ const struct ave_variant ave_t8112 = {
 };
 
 /*
+ * The M2 Pro (T6020, J414s/J416s/J474s) with the macOS 27.2 (26B123) stub:
+ * TEXT 0x13c000 (CRC c600702e, constant across boots) and DATA 0x134000.
+ * Uses the 6070 coprocessor register layout, device 13 (handshake type 13),
+ * and the shared 26B123 command layout. DATA is restored from the boot
+ * snapshot before every start.
+ */
+static const struct ave_fw_build ave_t6020_26b123_builds[] = {
+	{ "26B123", 0x13c000, 0x134000, AVE_FW_TEXT_CRC_T6020_26B123 },
+};
+
+static const struct ave_variant ave_t6020_26b123 = {
+	.regs = &ave_coproc_6070,
+	.builds = ave_t6020_26b123_builds,
+	.build_count = ARRAY_SIZE(ave_t6020_26b123_builds),
+	.boot_device_id = 13,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = GENMASK_ULL(41, 11),
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 13,
+	.lfs_ref_scale = 2,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+	.boot_qualified = true,
+};
+
+/*
  * The M2 Pro's H14S 22G74 build uses the H14C 6070.11.1 command
  * layout. The embedded build UUID distinguishes their TEXT images.
  */
-static const struct ave_variant ave_t6020 = {
+const struct ave_variant ave_t6020 = {
 	.regs = &ave_coproc_6070,
 	.fw_text_size = 0xf0000,
 	.fw_data_size = 0x134000,
@@ -187,6 +214,7 @@ static const struct ave_variant ave_t6020 = {
 	.map_power_control = true,
 	.boot_qualified = true,
 	.config_shared = true,
+	.next_build = &ave_t6020_26b123,
 };
 
 /*

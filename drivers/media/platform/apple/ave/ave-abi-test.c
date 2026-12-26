@@ -1657,6 +1657,48 @@ static void ave_26b123_process_dyn_rc(struct kunit *test)
 	}
 }
 
+static void ave_t6020_26b123_build(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	const struct ave_variant *n = ave_t6020.next_build;
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6020, 0xf0000, 0x134000),
+			    &ave_t6020);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6020, 0x13c000, 0x134000), n);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6020, 0x13c000, 0x128000),
+			    &ave_t6020);
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x13c000, 0x128000));
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x13c000, 0x134000));
+	KUNIT_EXPECT_NULL(test, n->next_build);
+	KUNIT_EXPECT_TRUE(test, n->boot_qualified);
+	KUNIT_EXPECT_PTR_EQ(test, n->regs, ave_t6020.regs);
+	KUNIT_EXPECT_EQ(test, n->boot_device_id, 13U);
+	KUNIT_EXPECT_EQ(test, n->device_type, 13U);
+	KUNIT_EXPECT_EQ(test, n->boot_arg_value, 0x10000U);
+	KUNIT_EXPECT_EQ(test, n->timebase_multiplier, 1U);
+	KUNIT_EXPECT_EQ(test, n->mbox_idle, 0x38U);
+	KUNIT_EXPECT_TRUE(test, n->restore_data_first);
+	KUNIT_EXPECT_EQ(test, n->text_link_cell, 0U);
+	KUNIT_EXPECT_EQ(test, n->lfs_ref_scale, 2U);
+	KUNIT_EXPECT_FALSE(test, n->map_power_control);
+	KUNIT_EXPECT_FALSE(test, n->config_shared);
+	KUNIT_EXPECT_EQ(test, n->vcbar_flags, (u64)AVE_COPROC_VCBAR_VALID);
+	KUNIT_ASSERT_EQ(test, n->build_count, 1U);
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_boot_word, 0U);
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_crc, AVE_FW_TEXT_CRC_T6020_26B123);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6020_26B123));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6020_26B123),
+			    &ave_layout_26b123);
+
+	ave->variant = n;
+	ave->text_crc = AVE_FW_TEXT_CRC_T6020_26B123;
+	ave->layout = ave_layout_for_crc(ave->text_crc);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), 0);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_build(ave), 0);
+}
+
 /*
  * The M2 with the 27.2 stub: the reserved segment sizes select the 27.2
  * build's own start (device 12, handshake type 12) and the 26B123 layout;
@@ -3447,6 +3489,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t6031_rejects_and_guards),
 	KUNIT_CASE(ave_26b123_layout),
 	KUNIT_CASE(ave_26b123_process_dyn_rc),
+	KUNIT_CASE(ave_t6020_26b123_build),
 	KUNIT_CASE(ave_t8112_26b123_build),
 	KUNIT_CASE(ave_t8122_25g83_build),
 	KUNIT_CASE(ave_t8132_25g83_build),
