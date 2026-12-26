@@ -1182,6 +1182,8 @@ static void dcp_ext_idle_kick(struct apple_dcp *d)
  idle_kicks++;
 }
 static int gpiod_get_value_cansleep(void *gpio) { return *(int *)gpio; }
+static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *d)
+{ return gpiod_get_value_cansleep(d->hdmi_hpd); }
 static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
 /* The CRTC turned off, under hpd_mutex, for a display still attached. */
 static void dcp_typec_crtc_turned_off(struct apple_dcp *d)
@@ -1256,16 +1258,22 @@ int main(void)
  dcp_poweroff(&pdev);
  assert(dpms_offs == 1 && poweroffs == 1);
  /* An HDMI unplug can precede CRTC shutdown. Rearm idle only after
-  * releasing DPTX, with a confirmed low HPD and runtime idle enabled. */
+  * releasing DPTX, with a confirmed low HPD and runtime idle enabled.
+  * When a present is in flight, keep the swap watchdog only when HPD is
+  * confirmed low (0); high (1) and read errors (-1) still cancel it. */
  for (int enabled = 0; enabled <= 1; enabled++) {
   for (int hpd = -1; hpd <= 1; hpd++) {
    init(0, 0);
    dcp.typec_output = false;
    dcp.hdmi_hpd = &hpd;
    dcp.t6041_ext_idle = enabled;
+   dcp.swap_watchdog_wq.pending = true;
+   present_in_flight = true;
    dcp_poweroff(&pdev);
    assert(poweroffs == 1 && disconnects == (hpd == 0));
    assert(idle_kicks == (enabled && hpd == 0));
+   assert(watchdog_keeps == (hpd == 0));
+   assert(dcp.swap_watchdog_wq.pending == (hpd == 0));
   }
  }
  puts("stale CRTC power-off ownership passed");

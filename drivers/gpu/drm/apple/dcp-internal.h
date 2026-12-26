@@ -2524,6 +2524,9 @@ void dcp_work_register_backlight(struct work_struct *work);
 void dcp_comp_unbind(struct device *dev, struct device *main, void *data);
 void dcp_platform_shutdown(struct platform_device *pdev);
 void dcp_swap_watchdog(struct work_struct *work);
+#if IS_ENABLED(CONFIG_KUNIT)
+int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp);
+#endif
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
