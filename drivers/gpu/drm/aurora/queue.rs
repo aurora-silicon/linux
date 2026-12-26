@@ -9845,13 +9845,16 @@ impl Queue {
                 SKSM_PB_FIRST_SCENE + ((ordinal as usize) % (SKSM_PB_SCENES - SKSM_PB_FIRST_SCENE))
             } else { SKSM_PB_FIRST_SCENE + rslot };
             let scene_table_off: usize = if is_m5 { 0x400 } else { 0x38000 };
-            let scene_off = scene_table_off + scene_idx * 0x80;
-            // SAFETY: `scene_off + 0x80` and `0x0c` lie inside `pb_graph`.
+            let scene_off = scene_table_off + scene_idx * cmd::SKSM_PB_SCENE_BYTES;
+            // SAFETY: `scene_off + SKSM_PB_SCENE_BYTES` and `0x0c` lie inside `pb_graph`,
+            // and `scene_idx` is retired and exclusively owned until ring publication.
             unsafe {
-                core::ptr::write_volatile(sr.pb_graph.cpu.add(scene_off + 0x48).cast::<u32>(), 0);
-                core::ptr::copy_nonoverlapping(
-                    1u64.to_le_bytes().as_ptr(), sr.pb_graph.cpu.add(scene_off + 0x4c), 8,
-                );
+                let scene = &mut *sr
+                    .pb_graph
+                    .cpu
+                    .add(scene_off)
+                    .cast::<[u8; cmd::SKSM_PB_SCENE_BYTES]>();
+                cmd::reset_sksm_pb_scene(scene, 1);
                 core::ptr::write_volatile(sr.pb_graph.cpu.add(0x0c).cast::<u32>(), sr.pb_slot.to_le());
             }
             let scene_va = pb_va + (scene_off as u64);
