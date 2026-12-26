@@ -26,8 +26,10 @@
 struct apple_dcp;
 struct device;
 struct drm_edid;
+struct drm_framebuffer;
 struct iommu_domain;
 struct platform_device;
+struct sg_table;
 
 struct dcp_iboot_dma {
 	void *cpu;
@@ -36,12 +38,32 @@ struct dcp_iboot_dma {
 };
 
 /*
- * Scanout buffers, each for the largest mode: a frame is copied into one not
- * on screen, which SET_SURFACE then shows. Copying into the buffer being
- * scanned out tore every frame. Three, so the one written next left the
- * screen a frame ago.
+ * Persistent scanout buffers, each for the largest mode: used for boot
+ * handoff, fallback CPU copies when a framebuffer cannot be scanned out
+ * directly, and as a safe parking surface across modesets, power-off,
+ * suspend, and detach.
  */
 #define DCP_IBOOT_SCANOUT_BUFS 3
+
+/*
+ * Direct-scanout mappings of userspace framebuffers in the display pipe's
+ * DART. Kept pinned and mapped across swaps and retired only after the pipe
+ * has switched away for at least two refresh periods (no vblank IRQ).
+ */
+#define DCP_IBOOT_DIRECT_SLOTS 8
+
+struct dcp_iboot_direct_slot {
+	struct drm_framebuffer *fb;
+	dma_addr_t dva;
+	size_t mapped_size;
+	u32 width;
+	u32 height;
+	u32 pitch;
+	ktime_t retired;
+	ktime_t last_used;
+	/* Park failed or skipped while powered: keep mapped until power-off. */
+	bool pinned;
+};
 
 /* A new sink's modes: how long to wait for them, and how often to look. */
 #define DCP_IBOOT_HPD_TIMEOUT_MS	10000
@@ -80,6 +102,8 @@ struct dcp_iboot {
 	void *scan_wc[DCP_IBOOT_SCANOUT_BUFS];
 	/* their addresses in the display pipe's DART */
 	dma_addr_t scan_dva[DCP_IBOOT_SCANOUT_BUFS];
+	/* scan[i] holds a copied frame and should be cleared before parking */
+	bool scan_dirty[DCP_IBOOT_SCANOUT_BUFS];
 	/* scan[front] is on screen (or set as the surface at the next power on) */
 	unsigned int front;
 	/* the part of the current picture scan[i] does not hold yet */
@@ -90,13 +114,35 @@ struct dcp_iboot {
 	ktime_t last_swap;
 	/*
 	 * A frame written within one refresh of the last swap waits in
-	 * scan[pending] (-1: none) for swap_timer, at most one swap per
-	 * refresh; a newer frame overwrites it.
+	 * scan[pending] (-1: none) or pending_direct for swap_timer, at most
+	 * one swap per refresh; a newer frame overwrites it.
 	 */
 	int pending;
 	u32 pending_w, pending_h, pending_pitch;
 	struct hrtimer swap_timer;
 	struct work_struct swap_work;
+	struct dcp_iboot_direct_slot direct[DCP_IBOOT_DIRECT_SLOTS];
+	/* Currently requested direct-scanout slot, or NULL when on scan[front]. */
+	struct dcp_iboot_direct_slot *active_direct;
+	/* Active direct framebuffer, read locklessly for cache-sync sizing. */
+	struct drm_framebuffer *active_direct_fb;
+	/* Queued direct-scanout slot waiting on swap_timer, or NULL. */
+	struct dcp_iboot_direct_slot *pending_direct;
+	/* When the last direct slot stopped being the requested surface. */
+	ktime_t direct_last_retired;
+	/*
+	 * Page-flip event held until the commit's SET_SURFACE has been sent
+	 * and one refresh has passed so userspace cannot reuse the previous
+	 * direct-scanout buffer while the display pipe still scans it.
+	 */
+	struct drm_pending_vblank_event *flip_event;
+	struct hrtimer flip_timer;
+	bool flip_vblank_ref;
+	bool flip_pending_swap;
+	bool flip_wait_latch;
+	ktime_t flip_deadline;
+	struct delayed_work direct_reap_work;
+	bool direct_reap_ready;
 	u32 boot_w, boot_h, boot_stride;
 
 	/* the sink's EDID, read through the PHY (NULL if unavailable) */
@@ -173,6 +219,11 @@ int dcp_iboot_wait_audio_dma_idle(struct apple_dcp *dcp);
 int dcp_iboot_poll_hpd(struct dcp_iboot *ib, bool again);
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib);
 int dcp_iboot_get_modes(struct dcp_iboot *ib);
+void *dcp_iboot_vmap_wc(struct sg_table *sgt);
+bool dcp_iboot_sgt_pages_ok(const struct sg_table *sgt, size_t size);
+int dcp_iboot_scan_map_sgt(struct dcp_iboot *ib, struct sg_table *sgt,
+			   size_t size, dma_addr_t hint, dma_addr_t *dva_out);
+void dcp_iboot_scan_unmap(struct dcp_iboot *ib, dma_addr_t dva, size_t size);
 
 /* iboot_drm.c */
 struct dcp_iboot *dcp_iboot_alloc(struct device *dev);
