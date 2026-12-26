@@ -106,10 +106,15 @@ static int macsmc_led_brightness_set(struct led_classdev *cdev, enum led_brightn
 static int macsmc_led_trigger_activate(struct led_classdev *cdev)
 {
 	struct macsmc_led *led = macsmc_led_from_cdev(cdev);
+	int ret;
 
 	guard(mutex)(&led->lock);
 	led->automatic = true;
-	return macsmc_led_sync(led);
+	ret = macsmc_led_sync(led);
+	/* The LED core drops the trigger then, without a call to deactivate() */
+	if (ret)
+		led->automatic = false;
+	return ret;
 }
 
 /* Writes nothing: the LED core sets the brightness next */

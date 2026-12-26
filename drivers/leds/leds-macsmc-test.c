@@ -185,6 +185,25 @@ static void macsmc_led_test_failed_write(struct kunit *test)
 	EXPECT_ACLC(test, ctx, 2, ACLC_AMBER);
 }
 
+/* The LED core drops a trigger that fails to activate: the LED stays usable */
+static void macsmc_led_test_failed_trigger(struct kunit *test)
+{
+	struct macsmc_led_test *ctx = macsmc_led_test_setup(test);
+	struct led_classdev *cdev = &ctx->led->mc.led_cdev;
+
+	macsmc_led_trigger_deactivate(cdev);
+	KUNIT_EXPECT_EQ(test, macsmc_led_test_set(ctx, 0, 1, 1), 0);
+	EXPECT_ACLC(test, ctx, 1, ACLC_AMBER);
+
+	ctx->write_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, macsmc_led_trigger_activate(cdev), -ETIMEDOUT);
+	EXPECT_ACLC(test, ctx, 2, ACLC_FIRMWARE);
+
+	ctx->write_ret = 0;
+	KUNIT_EXPECT_EQ(test, macsmc_led_test_set(ctx, 1, 0, 1), 0);
+	EXPECT_ACLC(test, ctx, 3, ACLC_GREEN);
+}
+
 static struct kunit_case macsmc_led_test_cases[] = {
 	KUNIT_CASE(macsmc_led_test_no_key),
 	KUNIT_CASE(macsmc_led_test_probe_writes_nothing),
@@ -192,6 +211,7 @@ static struct kunit_case macsmc_led_test_cases[] = {
 	KUNIT_CASE(macsmc_led_test_trigger),
 	KUNIT_CASE(macsmc_led_test_sleep),
 	KUNIT_CASE(macsmc_led_test_failed_write),
+	KUNIT_CASE(macsmc_led_test_failed_trigger),
 	{}
 };
 
