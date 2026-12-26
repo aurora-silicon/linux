@@ -397,6 +397,10 @@
 		 */
 		apple,pinctrl = <&pinctrl>;
 		apple,pinctrl-skip-pins = <190 191 192>;
+		/* ADT /arm-io/pmgr ap-wake-sources unmasked across S2R */
+		apple,wake-enable = <13 15 25 27 28 41 44 48 50 51 52 53 55
+				     101 106 126 127 128 129 130 131 132 133
+				     155 167>;
 		/* Only on a board whose sleep has been tested. */
 		status = "disabled";
 	};
@@ -607,7 +611,10 @@
 	/*
 	 * The DebugUSB DockChannel serial channel. Binding it disturbs the
 	 * speaker amplifiers (I2C timeouts, TDM clock faults), so it stays
-	 * disabled outside the tether variant.
+	 * disabled. For a debug console, set it to "okay" in the board's .dts
+	 * and disable the nodes of USB-C port 0, which the debug host then
+	 * owns: hpm0, atcphy0, atcphy0_mbox, dwc3_0, dwc3_0_dart_0 and
+	 * dwc3_0_dart_1.
 	 */
 	dcuart: serial@50883c000 {
 		compatible = "apple,dockchannel-uart";

@@ -26,7 +26,7 @@
 #include "iomfb_m4.h"
 #include "t8132_ext_drm.h"
 
-#include "dptx-j700-training.h"
+#include "dptx-training.h"
 
 struct dcpdptx_connection_cmd {
 	__le32 unk;

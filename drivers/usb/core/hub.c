@@ -45,8 +45,7 @@
 #include "trace.h"
 
 #define USB_VENDOR_APPLE			0x05ac
-#define USB_PRODUCT_APPLE_USB2_HUB		0x800f
-#define USB_PRODUCT_APPLE_USB3_HUB		0x8010
+#define USB_PRODUCT_APPLE_FRONT_HUB		0x800f
 #define USB_VENDOR_GENESYS_LOGIC		0x05e3
 #define USB_VENDOR_SMSC				0x0424
 #define USB_PRODUCT_USB5534B			0x5534
@@ -81,6 +80,15 @@
  */
 #define USB_SS_PORT_U0_WAKE_TIME	200  /* ms */
 #define USB_SS_RH_PORT_U0_WAKE_TIME     120 /* ms */
+
+/*
+ * A hub with HUB_QUIRK_SLOW_WAKEUP starts a countdown of up to 2.05 seconds
+ * when it is suspended, and signals no wakeup before that is over. But if the
+ * countdown runs out while the hub is awake, its next suspend has none. So
+ * suspend the hub briefly, then keep it awake that long before it may sleep.
+ */
+#define HUB_PRIME_SUSPEND_TIME		50   /* ms */
+#define HUB_PRIME_AWAKE_TIME		2100 /* ms */
 
 /* Protect struct usb_device->state and ->children members
  * Note: Both are also protected by ->dev.sem, except that ->state can
@@ -1460,6 +1468,20 @@ static void hub_post_resume(struct work_struct *ws)
 	hub_put(hub);
 }
 
+static void hub_prime_wakeup(struct work_struct *ws)
+{
+	struct usb_hub *hub = container_of(ws, struct usb_hub, prime_work.work);
+
+	if (usb_autopm_get_interface(to_usb_interface(hub->intfdev))) {
+		hub_put(hub);
+		return;
+	}
+	hub->wakeup_primed = true;
+	/* hub_post_resume() drops both references */
+	queue_delayed_work(system_power_efficient_wq, &hub->post_resume_work,
+			   msecs_to_jiffies(HUB_PRIME_AWAKE_TIME));
+}
+
 enum hub_quiescing_type {
 	HUB_DISCONNECT, HUB_PRE_RESET, HUB_SUSPEND
 };
@@ -1883,6 +1905,9 @@ static void hub_disconnect(struct usb_interface *intf)
 	 */
 	hub->disconnected = 1;
 
+	if (cancel_delayed_work_sync(&hub->prime_work))
+		hub_put(hub);
+
 	/* Disconnect all children and quiesce the hub */
 	hub->error = 0;
 	hub_quiesce(hub, HUB_DISCONNECT);
@@ -2045,6 +2070,7 @@ static int hub_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	INIT_DELAYED_WORK(&hub->leds, led_work);
 	INIT_DELAYED_WORK(&hub->init_work, NULL);
 	INIT_DELAYED_WORK(&hub->post_resume_work, hub_post_resume);
+	INIT_DELAYED_WORK(&hub->prime_work, hub_prime_wakeup);
 	INIT_WORK(&hub->events, hub_event);
 	INIT_LIST_HEAD(&hub->onboard_devs);
 	spin_lock_init(&hub->irq_urb_lock);
@@ -2061,6 +2087,9 @@ static int hub_probe(struct usb_interface *intf, const struct usb_device_id *id)
 
 	if (id->driver_info & HUB_QUIRK_CHECK_PORT_AUTOSUSPEND)
 		hub->quirk_check_port_auto_suspend = 1;
+
+	if (id->driver_info & HUB_QUIRK_SLOW_WAKEUP)
+		hub->quirk_slow_wakeup = 1;
 
 	if (id->driver_info & HUB_QUIRK_DISABLE_AUTOSUSPEND) {
 		hub->quirk_disable_autosuspend = 1;
@@ -4425,6 +4454,18 @@ static int hub_suspend(struct usb_interface *intf, pm_message_t msg)
 
 	/* stop hub_wq and related activity */
 	hub_quiesce(hub, HUB_SUSPEND);
+
+	if (hub->quirk_slow_wakeup) {
+		if (PMSG_IS_AUTO(msg) && !hub->wakeup_primed) {
+			hub_get(hub);
+			/* Freezable, to not resume the hub in a system sleep */
+			if (!queue_delayed_work(system_freezable_power_efficient_wq,
+						&hub->prime_work,
+						msecs_to_jiffies(HUB_PRIME_SUSPEND_TIME)))
+				hub_put(hub);
+		}
+		hub->wakeup_primed = false;
+	}
 	return 0;
 }
 
@@ -4912,6 +4953,18 @@ int usb_unlocked_disable_lpm(struct usb_device *udev)
 EXPORT_SYMBOL_GPL(usb_unlocked_disable_lpm);
 
 /*
+ * A link that may use U1 and U2 moves from U1 to U2 on a timer that both ends
+ * run without telling each other. Some hubs do not follow while a device behind
+ * them may use U1 only, and that link does not wake again. U2 alone is asked
+ * for, and such a hub can refuse it.
+ */
+static bool usb_link_may_use_u1(struct usb_hcd *hcd, struct usb_device *udev)
+{
+	return !hcd->usb3_hub_no_u1 ||
+	       udev->descriptor.bDeviceClass != USB_CLASS_HUB;
+}
+
+/*
  * Attempt to enable device-initiated and hub-initiated U1 and U2 entry.  The
  * xHCI host policy may prevent U1 or U2 from being enabled.
  *
@@ -4949,7 +5002,7 @@ void usb_enable_lpm(struct usb_device *udev)
 
 	port_dev = hub->ports[udev->portnum - 1];
 
-	if (port_dev->usb3_lpm_u1_permit)
+	if (port_dev->usb3_lpm_u1_permit && usb_link_may_use_u1(hcd, udev))
 		if (usb_enable_link_state(hcd, udev, USB3_LPM_U1))
 			return;
 
@@ -6508,19 +6561,14 @@ static const struct usb_device_id hub_id_table[] = {
       .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
     { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
 			| USB_DEVICE_ID_MATCH_PRODUCT,
-      .idVendor = USB_VENDOR_APPLE,
-      .idProduct = USB_PRODUCT_APPLE_USB2_HUB,
-      .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
-    { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
-			| USB_DEVICE_ID_MATCH_PRODUCT,
-      .idVendor = USB_VENDOR_APPLE,
-      .idProduct = USB_PRODUCT_APPLE_USB3_HUB,
-      .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
-    { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
-			| USB_DEVICE_ID_MATCH_PRODUCT,
       .idVendor = USB_VENDOR_VIA_LABS,
       .idProduct = USB_PRODUCT_VL122,
       .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
+	{ .match_flags = USB_DEVICE_ID_MATCH_VENDOR
+			| USB_DEVICE_ID_MATCH_PRODUCT,
+	  .idVendor = USB_VENDOR_APPLE,
+	  .idProduct = USB_PRODUCT_APPLE_FRONT_HUB,
+	  .driver_info = HUB_QUIRK_SLOW_WAKEUP},
 	{ .match_flags = USB_DEVICE_ID_MATCH_VENDOR
 			| USB_DEVICE_ID_MATCH_PRODUCT,
 	  .idVendor = USB_VENDOR_MICROCHIP,

@@ -75,6 +75,8 @@
 			default-state = "keep";
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 35 % duty */
+			max-duty-cycle-bp = <3500>;
 			pwms = <&fpwm0 0 40000>;
 		};
 	};

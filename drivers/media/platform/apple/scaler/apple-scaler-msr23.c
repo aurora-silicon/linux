@@ -17,6 +17,7 @@
  */
 
 #include <linux/array_size.h>
+#include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
 #include <linux/export.h>
@@ -24,6 +25,7 @@
 #include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/overflow.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 
 #include <kunit/visibility.h>
@@ -44,9 +46,67 @@ const struct msr23_block msr23_blocks[MSR23_NBLOCKS] = {
 EXPORT_SYMBOL_IF_KUNIT(msr23_blocks);
 
 #define MSR23_B3	0x1e00
+#define MSR23_B4	0x1e80
 #define MSR23_B8	0x9080
 #define MSR23_B11	0xa600
 #define MSR23_B12	0xed80
+
+/*
+ * Block 0 +0x64, bits 21:17: the film grain stage of the pipe. With bit 17
+ * clear the stage is bypassed; such a job keeps bits 21:19 set, as every
+ * job did before the stage was driven.
+ */
+#define MSR23_FG_PIPE_ENABLE	BIT(17)
+#define MSR23_FG_PIPE_CB	BIT(19)
+#define MSR23_FG_PIPE_CR	BIT(20)
+#define MSR23_FG_PIPE_C_FROM_Y	BIT(21)
+#define MSR23_FG_PIPE_BYPASS	(MSR23_FG_PIPE_CB | MSR23_FG_PIPE_CR | MSR23_FG_PIPE_C_FROM_Y)
+
+/*
+ * Block 4, the film grain stage. Three 64x64 grain templates of s16, two per
+ * word (Y, Cb, Cr), three 256-entry scaling LUTs of u8, four per word, then
+ * the parameters. The fields are the AV1 film_grain_params() syntax elements
+ * they are named after.
+ */
+#define MSR23_FG_TPL_Y		0x0000
+#define MSR23_FG_TPL_CB		0x2000
+#define MSR23_FG_TPL_CR		0x4000
+#define MSR23_FG_LUT_Y		0x6000
+#define MSR23_FG_LUT_CB		0x6100
+#define MSR23_FG_LUT_CR		0x6200
+#define MSR23_FG_CFG		0x6300
+#define   MSR23_FG_CFG_SCALING_SHIFT	GENMASK(1, 0)	/* grain_scaling_minus_8 */
+#define   MSR23_FG_CFG_ON		BIT(3)		/* set in the reset value too */
+#define   MSR23_FG_CFG_CB_OFFSET	GENMASK(14, 6)
+#define   MSR23_FG_CFG_CR_OFFSET	GENMASK(23, 15)
+#define   MSR23_FG_CFG_Y		BIT(25)		/* num_y_points > 0 */
+#define MSR23_FG_MULT		0x6304
+#define   MSR23_FG_MULT_CB_LUMA		GENMASK(7, 0)
+#define   MSR23_FG_MULT_CR_LUMA		GENMASK(15, 8)
+#define   MSR23_FG_MULT_CB		GENMASK(23, 16)
+#define   MSR23_FG_MULT_CR		GENMASK(31, 24)
+/* the clipping range of the result, samples in the top bits of 16 */
+#define MSR23_FG_CLIP_Y		0x6308
+#define MSR23_FG_CLIP_C_MAX	0x630c
+#define MSR23_FG_CLIP_C_MIN	0x6310
+#define   MSR23_FG_CLIP_LO		GENMASK(15, 0)	/* Y: min; C: Cb */
+#define   MSR23_FG_CLIP_HI		GENMASK(31, 16)	/* Y: max; C: Cr */
+#define MSR23_FG_SEED		0x6314
+#define   MSR23_FG_SEED_DEPTH		GENMASK(2, 0)	/* 15 - BitDepth */
+#define   MSR23_FG_SEED_VALUE		GENMASK(19, 4)	/* grain_seed */
+#define   MSR23_FG_SEED_OVERLAP		BIT(20)		/* overlap_flag */
+#define MSR23_FG_GRAIN_CLAMP	0x6318
+#define   MSR23_FG_GRAIN_MIN		GENMASK(15, 0)	/* GrainMin, s16 */
+#define   MSR23_FG_GRAIN_MAX		GENMASK(31, 16)	/* GrainMax */
+
+/* AV1 7.18.3.5: the restricted range at any depth, in the top bits of 16 */
+#define MSR23_FG_TV_MIN		(16 << 8)
+#define MSR23_FG_TV_Y_MAX	(235 << 8)
+#define MSR23_FG_TV_C_MAX	(240 << 8)
+
+/* AV1 7.18.3.3: the luma and chroma grain blocks, and the chroma seeds */
+#define AV1_GRAIN_CB_SEED	0xb524
+#define AV1_GRAIN_CR_SEED	0x49d8
 
 struct msr23_default {
 	u8 block;
@@ -282,6 +342,7 @@ static const u32 msr23_dither[16] = { 0, 2, 0, 2, 3, 1, 3, 1, 0, 2, 0, 2, 3, 1, 
  * @rgb: R'G'B' (else Y'CbCr or grey)
  * @grey: luma only
  * @lossless: Apple lossless compressed 4:2:0 tile layout
+ * @interchange: Apple Interchange compressed 4:2:0 tile layout
  * @sub: chroma subsampling code (0 4:4:4, 1 4:2:2, 3 4:2:0)
  * @code: memory format code of plane 0 and of the chroma plane
  * @swizzle: component order (0 identity, else CbCr)
@@ -291,7 +352,7 @@ static const u32 msr23_dither[16] = { 0, 2, 0, 2, 3, 1, 3, 1, 0, 2, 0, 2, 3, 1, 
  */
 struct msr23_fmt {
 	u32 fourcc;
-	bool rgb, grey, lossless;
+	bool rgb, grey, lossless, interchange;
 	u8 sub;
 	u8 code[2];
 	u8 swizzle, hs, vs;
@@ -310,6 +371,10 @@ static const struct msr23_fmt msr23_fmts[] = {
 	{ V4L2_PIX_FMT_GREY, .grey = true, .code = { 1 }, .swizzle = 2 },
 	{ V4L2_PIX_FMT_APPLE_L8V0, .sub = 3, .code = { 0x78, 0x46 }, .swizzle = 2,
 	  .hs = 2, .vs = 2, .lossless = true },
+	{ V4L2_PIX_FMT_APPLE_AX12, .interchange = true, .sub = 3,
+	  .code = { 0x78, 0x46 }, .swizzle = 2, .hs = 2, .vs = 2 },
+	{ V4L2_PIX_FMT_APPLE_AX03, .interchange = true, .sub = 3,
+	  .code = { 0x7c, 0x61 }, .swizzle = 2, .hs = 2, .vs = 2, .bits = { 10, 10, 10, 0 } },
 };
 
 static const struct msr23_fmt *msr23_fmt(u32 fourcc)
@@ -353,7 +418,7 @@ static void msr23_side(u32 *img, const struct msr23_pic *p, const struct v4l2_re
 
 	for (i = 0; i < 2; i++)
 		W(img, b + 4 + 4 * i, (dst ? 0x8000 : 0) | f->code[i]);
-	if (f->lossless) {
+	if (f->lossless || f->interchange) {
 		W(img, b + 0xc, (dst ? 0x8000 : 0) | 0x40);
 		if (!dst)
 			W(img, b + 0x10, 0x40);
@@ -496,6 +561,12 @@ static bool msr23_strides_ok(const struct msr23_pic *p, const struct msr23_fmt *
 		asc_lossless_geom(p->width, p->height, &g);
 		return p->stride[0] == g.y_pitch && p->stride[1] == g.c_pitch;
 	}
+	if (f->interchange) {
+		struct asc_interchange_geom g;
+
+		asc_interchange_geom(p->width, p->height, msr23_bits(f, 0) > 8, &g);
+		return p->stride[0] == g.y_pitch && p->stride[1] == g.c_pitch;
+	}
 	if (p->stride[0] < p->width * ybpp ||
 	    check_mul_overflow(p->height, p->stride[0], &plane_bytes))
 		return false;
@@ -587,7 +658,8 @@ int msr23_check(const struct msr23_job *job)
 	s = msr23_fmt(sp->fourcc);
 	d = msr23_fmt(dp->fourcc);
 
-	if (!s || !d || !msr23_size_ok(sp) || !msr23_size_ok(dp) || s->grey != d->grey ||
+	if (!s || !d ||
+	    !msr23_size_ok(sp) || !msr23_size_ok(dp) || s->grey != d->grey ||
 	    !msr23_strides_ok(sp, s) || !msr23_strides_ok(dp, d))
 		return -EINVAL;
 	if (job->rotate % 90 || job->rotate > 270)
@@ -600,7 +672,7 @@ int msr23_check(const struct msr23_job *job)
 	if (!msr23_region_ok(sp, &c) || !msr23_region_ok(dp, &o))
 		return -EINVAL;
 	/* Compressed tiles cannot be addressed at an arbitrary pixel compose offset. */
-	if (d->lossless &&
+	if ((d->lossless || d->interchange) &&
 	    (o.left || o.top || o.width != dp->width || o.height != dp->height))
 		return -EINVAL;
 	msr23_turned(job, &c, &sw, &sh);
@@ -625,9 +697,391 @@ int msr23_check(const struct msr23_job *job)
 				    !s->rgb, &csc))
 			return -EINVAL;
 	}
+	if (job->film_grain_en && msr23_check_film_grain(&job->film_grain))
+		return -EINVAL;
 	return 0;
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_check);
+
+int msr23_check_film_grain(const struct v4l2_ctrl_av1_film_grain *fg)
+{
+	unsigned int i;
+
+	if (!(fg->flags & V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN))
+		return 0;
+
+	/* the AV1 ranges; the scaling points strictly increase (7.18.3.4) */
+	if (fg->ar_coeff_lag > 3 || fg->grain_scaling_minus_8 > 3 ||
+	    fg->ar_coeff_shift_minus_6 > 3 || fg->grain_scale_shift > 3 ||
+	    fg->cb_offset > 511 || fg->cr_offset > 511 ||
+	    fg->num_y_points > V4L2_AV1_MAX_NUM_Y_POINTS ||
+	    fg->num_cb_points > V4L2_AV1_MAX_NUM_CB_POINTS ||
+	    fg->num_cr_points > V4L2_AV1_MAX_NUM_CR_POINTS)
+		return -EINVAL;
+	for (i = 1; i < fg->num_y_points; i++)
+		if (fg->point_y_value[i] <= fg->point_y_value[i - 1])
+			return -EINVAL;
+	for (i = 1; i < fg->num_cb_points; i++)
+		if (fg->point_cb_value[i] <= fg->point_cb_value[i - 1])
+			return -EINVAL;
+	for (i = 1; i < fg->num_cr_points; i++)
+		if (fg->point_cr_value[i] <= fg->point_cr_value[i - 1])
+			return -EINVAL;
+	return 0;
+}
+
+/*
+ * MSR23 adds the random block offsets to template pixel (0, 0).
+ * AV1 starts at the AR border plus three offset steps: 3 + 2*3
+ * for Y and 3 + 1*3 for subsampled Cb/Cr. Keep the AR filter at 3.
+ * The last packed row is 72 for Y and 37 for chroma.
+ */
+#define AV1_TPL_Y_ORIGIN 9
+#define AV1_TPL_C_ORIGIN 6
+static_assert(AV1_TPL_Y_ORIGIN + MSR23_FG_TPL_DIM <= AV1_GRAIN_Y_H);
+static_assert(AV1_TPL_Y_ORIGIN + MSR23_FG_TPL_DIM <= AV1_GRAIN_Y_W);
+static_assert(AV1_TPL_C_ORIGIN + MSR23_FG_TPL_DIM / 2 <= AV1_GRAIN_C_H);
+static_assert(AV1_TPL_C_ORIGIN + MSR23_FG_TPL_DIM / 2 <= AV1_GRAIN_C_W);
+
+/* AV1 7.18.3.3 get_random_number() */
+static u16 av1_get_random_number(unsigned int bits, u16 *seed)
+{
+	u16 r = *seed;
+	u16 bit = ((r >> 0) ^ (r >> 1) ^ (r >> 3) ^ (r >> 12)) & 1;
+
+	r = (r >> 1) | (bit << 15);
+	*seed = r;
+	return (r >> (16 - bits)) & ((1U << bits) - 1);
+}
+
+static s32 av1_round2(s32 x, unsigned int n)
+{
+	if (!n)
+		return x;
+	return (x + (1 << (n - 1))) >> n;
+}
+
+/* one white noise sample of generate_grain() */
+static s16 av1_gaussian(u16 *seed, unsigned int shift)
+{
+	return av1_round2(msr23_av1_gaussian_seq[av1_get_random_number(11, seed)], shift);
+}
+
+/* AV1 7.18.3.4 scaling_lookup_init(), at 8 bits */
+static void av1_build_scaling_lut(const u8 *vals, const u8 *scales, u8 npts, u8 lut[256])
+{
+	unsigned int i, x;
+
+	memset(lut, 0, 256);
+	if (!npts)
+		return;
+	for (x = 0; x < vals[0]; x++)
+		lut[x] = scales[0];
+	for (i = 0; i + 1 < npts; i++) {
+		s32 dx = (s32)vals[i + 1] - (s32)vals[i];
+		s32 dy = (s32)scales[i + 1] - (s32)scales[i];
+		s32 delta;
+
+		if (dx <= 0)
+			continue;
+		delta = dy * ((65536 + (dx >> 1)) / dx);
+
+		for (x = 0; x < (unsigned int)dx; x++) {
+			s32 v = (s32)scales[i] +
+				(s32)(((s64)x * delta + 32768) >> 16);
+
+			lut[vals[i] + x] = clamp_t(s32, v, 0, 255);
+		}
+	}
+	for (x = vals[npts - 1]; x < 256; x++)
+		lut[x] = scales[npts - 1];
+}
+
+static void msr23_pack_fg_lut(u32 dst[MSR23_FG_LUT_WORDS], const u8 lut[256])
+{
+	unsigned int i;
+
+	for (i = 0; i < MSR23_FG_LUT_WORDS; i++)
+		dst[i] = (u32)lut[4 * i] | ((u32)lut[4 * i + 1] << 8) |
+			 ((u32)lut[4 * i + 2] << 16) | ((u32)lut[4 * i + 3] << 24);
+}
+
+/*
+ * Fill block 4 for a job with film grain and return its block 0 +0x64 bits
+ * in @fg_pipe. The grain templates follow AV1 7.18.3.3 (generate_grain());
+ * the stage takes 64x64 of each, so the 4:2:0 Cb and Cr blocks are repeated
+ * 2x2. The stage adds the grain (7.18.3.5) itself.
+ */
+static int msr23_film_grain(u32 *img, const struct msr23_job *job,
+			    const struct msr23_fmt *s, u32 *fg_pipe,
+			    struct msr23_fg_cache *fg_cache,
+			    struct msr23_fg_scratch *fg_scratch)
+{
+	const struct v4l2_ctrl_av1_film_grain *fg = &job->film_grain;
+	bool c_from_y = !!(fg->flags & V4L2_AV1_FILM_GRAIN_FLAG_CHROMA_SCALING_FROM_LUMA);
+	bool overlap = !!(fg->flags & V4L2_AV1_FILM_GRAIN_FLAG_OVERLAP);
+	bool clip_tv = (fg->flags & V4L2_AV1_FILM_GRAIN_FLAG_CLIP_TO_RESTRICTED_RANGE) &&
+		       !job->full;
+	bool y_en = fg->num_y_points > 0;
+	bool cb_en = fg->num_cb_points > 0 || c_from_y;
+	bool cr_en = fg->num_cr_points > 0 || c_from_y;
+	u8 bd = msr23_bits(s, 0);
+	s32 g_min = -(1 << (bd - 1)), g_max = (1 << (bd - 1)) - 1;
+	unsigned int shift = (12 - bd) + fg->grain_scale_shift;
+	unsigned int ar_shift = fg->ar_coeff_shift_minus_6 + 6;
+	int lag = fg->ar_coeff_lag;
+	struct msr23_fg_scratch *sc = NULL;
+	bool owns_sc = false;
+	struct msr23_fg_tpl_key tpl_key;
+	struct msr23_fg_lut_key lut_key;
+	int n_ar = 2 * lag * (lag + 1);
+	u16 seed;
+	u32 y_min, y_max, c_min, c_max, pipe_bits;
+	int y, x, dy, dx;
+
+	if (!job->film_grain_en || s->rgb || s->grey ||
+	    !(fg->flags & V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN)) {
+		*fg_pipe = MSR23_FG_PIPE_BYPASS;
+		return 0;
+	}
+
+	if (fg_cache) {
+		memset(&tpl_key, 0, sizeof(tpl_key));
+		tpl_key.grain_seed = fg->grain_seed;
+		tpl_key.bd = bd;
+		tpl_key.y_en = y_en;
+		tpl_key.cb_en = cb_en;
+		tpl_key.cr_en = cr_en;
+		tpl_key.grain_scale_shift = fg->grain_scale_shift;
+		tpl_key.ar_coeff_lag = lag;
+		tpl_key.ar_coeff_shift_minus_6 = fg->ar_coeff_shift_minus_6;
+		memcpy(tpl_key.ar_coeffs_y_plus_128, fg->ar_coeffs_y_plus_128, n_ar);
+		memcpy(tpl_key.ar_coeffs_cb_plus_128, fg->ar_coeffs_cb_plus_128, n_ar + 1);
+		memcpy(tpl_key.ar_coeffs_cr_plus_128, fg->ar_coeffs_cr_plus_128, n_ar + 1);
+	}
+
+	if (fg_cache && fg_cache->tpl_valid &&
+	    !memcmp(&fg_cache->tpl_key, &tpl_key, sizeof(tpl_key))) {
+		memcpy(&img[(MSR23_B4 + MSR23_FG_TPL_Y) / 4], fg_cache->tpl[0],
+		       sizeof(fg_cache->tpl[0]));
+		memcpy(&img[(MSR23_B4 + MSR23_FG_TPL_CB) / 4], fg_cache->tpl[1],
+		       sizeof(fg_cache->tpl[1]));
+		memcpy(&img[(MSR23_B4 + MSR23_FG_TPL_CR) / 4], fg_cache->tpl[2],
+		       sizeof(fg_cache->tpl[2]));
+		goto tpl_done;
+	}
+
+	if (fg_scratch) {
+		sc = fg_scratch;
+		memset(sc, 0, sizeof(*sc));
+	} else {
+		sc = kzalloc_obj(*sc);
+		if (!sc)
+			return -ENOMEM;
+		owns_sc = true;
+	}
+
+	/* luma: white noise, then the autoregressive filter */
+	seed = fg->grain_seed;
+	for (y = 0; y < AV1_GRAIN_Y_H; y++)
+		for (x = 0; x < AV1_GRAIN_Y_W; x++)
+			if (y_en)
+				sc->y[y][x] = av1_gaussian(&seed, shift);
+	for (y = 3; y < AV1_GRAIN_Y_H; y++) {
+		for (x = 3; x < AV1_GRAIN_Y_W - 3; x++) {
+			s32 s_ar = 0;
+			int pos = 0;
+
+			for (dy = -lag; dy <= 0; dy++)
+				for (dx = -lag; dx <= lag; dx++) {
+					if (dy == 0 && dx == 0)
+						break;
+					s_ar += sc->y[y + dy][x + dx] *
+						((s32)fg->ar_coeffs_y_plus_128[pos++] - 128);
+				}
+			sc->y[y][x] = clamp_t(s32, sc->y[y][x] + av1_round2(s_ar, ar_shift),
+					      g_min, g_max);
+		}
+	}
+
+	/* chroma: the same, with the luma average as one more input */
+	seed = fg->grain_seed ^ AV1_GRAIN_CB_SEED;
+	for (y = 0; y < AV1_GRAIN_C_H; y++)
+		for (x = 0; x < AV1_GRAIN_C_W; x++)
+			if (cb_en)
+				sc->cb[y][x] = av1_gaussian(&seed, shift);
+	seed = fg->grain_seed ^ AV1_GRAIN_CR_SEED;
+	for (y = 0; y < AV1_GRAIN_C_H; y++)
+		for (x = 0; x < AV1_GRAIN_C_W; x++)
+			if (cr_en)
+				sc->cr[y][x] = av1_gaussian(&seed, shift);
+	for (y = 3; y < AV1_GRAIN_C_H; y++) {
+		for (x = 3; x < AV1_GRAIN_C_W - 3; x++) {
+			s32 scb = 0, scr = 0;
+			int pos = 0;
+
+			for (dy = -lag; dy <= 0; dy++)
+				for (dx = -lag; dx <= lag; dx++) {
+					if (dy == 0 && dx == 0)
+						break;
+					scb += sc->cb[y + dy][x + dx] *
+					       ((s32)fg->ar_coeffs_cb_plus_128[pos] - 128);
+					scr += sc->cr[y + dy][x + dx] *
+					       ((s32)fg->ar_coeffs_cr_plus_128[pos] - 128);
+					pos++;
+				}
+			if (y_en) {
+				int ly_y = (y - 3) * 2 + 3, ly_x = (x - 3) * 2 + 3;
+				const s16 *l0 = &sc->y[ly_y][ly_x], *l1 = &sc->y[ly_y + 1][ly_x];
+				s32 ly = av1_round2(l0[0] + l0[1] + l1[0] + l1[1], 2);
+
+				scb += ly * ((s32)fg->ar_coeffs_cb_plus_128[pos] - 128);
+				scr += ly * ((s32)fg->ar_coeffs_cr_plus_128[pos] - 128);
+			}
+			if (cb_en)
+				sc->cb[y][x] = clamp_t(s32,
+						       sc->cb[y][x] + av1_round2(scb, ar_shift),
+						       g_min, g_max);
+			if (cr_en)
+				sc->cr[y][x] = clamp_t(s32,
+						       sc->cr[y][x] + av1_round2(scr, ar_shift),
+						       g_min, g_max);
+		}
+	}
+
+	/* Chroma samples repeat across 2x2 luma pixels. */
+	for (y = 0; y < MSR23_FG_TPL_DIM; y++) {
+		for (x = 0; x < MSR23_FG_TPL_DIM; x += 2) {
+			u32 woff = 4 * (y * MSR23_FG_TPL_DIM / 2 + x / 2);
+			s16 cbs = sc->cb[y / 2 + AV1_TPL_C_ORIGIN][x / 2 + AV1_TPL_C_ORIGIN];
+			s16 crs = sc->cr[y / 2 + AV1_TPL_C_ORIGIN][x / 2 + AV1_TPL_C_ORIGIN];
+
+			W(img, MSR23_B4 + MSR23_FG_TPL_Y + woff,
+			  (u16)sc->y[y + AV1_TPL_Y_ORIGIN][x + AV1_TPL_Y_ORIGIN] |
+			  ((u32)(u16)sc->y[y + AV1_TPL_Y_ORIGIN][x + AV1_TPL_Y_ORIGIN + 1] << 16));
+			W(img, MSR23_B4 + MSR23_FG_TPL_CB + woff,
+			  (u16)cbs | ((u32)(u16)cbs << 16));
+			W(img, MSR23_B4 + MSR23_FG_TPL_CR + woff,
+			  (u16)crs | ((u32)(u16)crs << 16));
+		}
+	}
+	if (fg_cache) {
+		memcpy(fg_cache->tpl[0], &img[(MSR23_B4 + MSR23_FG_TPL_Y) / 4],
+		       sizeof(fg_cache->tpl[0]));
+		memcpy(fg_cache->tpl[1], &img[(MSR23_B4 + MSR23_FG_TPL_CB) / 4],
+		       sizeof(fg_cache->tpl[1]));
+		memcpy(fg_cache->tpl[2], &img[(MSR23_B4 + MSR23_FG_TPL_CR) / 4],
+		       sizeof(fg_cache->tpl[2]));
+		fg_cache->tpl_key = tpl_key;
+		fg_cache->tpl_valid = true;
+	}
+	if (owns_sc)
+		kfree(sc);
+
+tpl_done:
+	if (fg_cache) {
+		memset(&lut_key, 0, sizeof(lut_key));
+		lut_key.bd = bd;
+		lut_key.c_from_y = c_from_y;
+		lut_key.num_y_points = fg->num_y_points;
+		memcpy(lut_key.point_y_value, fg->point_y_value, fg->num_y_points);
+		memcpy(lut_key.point_y_scaling, fg->point_y_scaling, fg->num_y_points);
+		if (!c_from_y) {
+			lut_key.num_cb_points = fg->num_cb_points;
+			lut_key.num_cr_points = fg->num_cr_points;
+			memcpy(lut_key.point_cb_value, fg->point_cb_value, fg->num_cb_points);
+			memcpy(lut_key.point_cb_scaling, fg->point_cb_scaling, fg->num_cb_points);
+			memcpy(lut_key.point_cr_value, fg->point_cr_value, fg->num_cr_points);
+			memcpy(lut_key.point_cr_scaling, fg->point_cr_scaling, fg->num_cr_points);
+		}
+	}
+
+	if (fg_cache && fg_cache->lut_valid &&
+	    !memcmp(&fg_cache->lut_key, &lut_key, sizeof(lut_key))) {
+		memcpy(&img[(MSR23_B4 + MSR23_FG_LUT_Y) / 4], fg_cache->lut[0],
+		       sizeof(fg_cache->lut[0]));
+		memcpy(&img[(MSR23_B4 + MSR23_FG_LUT_CB) / 4], fg_cache->lut[1],
+		       sizeof(fg_cache->lut[1]));
+		memcpy(&img[(MSR23_B4 + MSR23_FG_LUT_CR) / 4], fg_cache->lut[2],
+		       sizeof(fg_cache->lut[2]));
+	} else {
+		u8 lut_y[256], lut_cb[256], lut_cr[256];
+
+		av1_build_scaling_lut(fg->point_y_value, fg->point_y_scaling,
+				      fg->num_y_points, lut_y);
+		if (c_from_y) {
+			memcpy(lut_cb, lut_y, sizeof(lut_cb));
+			memcpy(lut_cr, lut_y, sizeof(lut_cr));
+		} else {
+			av1_build_scaling_lut(fg->point_cb_value, fg->point_cb_scaling,
+					      fg->num_cb_points, lut_cb);
+			av1_build_scaling_lut(fg->point_cr_value, fg->point_cr_scaling,
+					      fg->num_cr_points, lut_cr);
+		}
+		if (fg_cache) {
+			msr23_pack_fg_lut(fg_cache->lut[0], lut_y);
+			msr23_pack_fg_lut(fg_cache->lut[1], lut_cb);
+			msr23_pack_fg_lut(fg_cache->lut[2], lut_cr);
+			fg_cache->lut_key = lut_key;
+			fg_cache->lut_valid = true;
+			memcpy(&img[(MSR23_B4 + MSR23_FG_LUT_Y) / 4], fg_cache->lut[0],
+			       sizeof(fg_cache->lut[0]));
+			memcpy(&img[(MSR23_B4 + MSR23_FG_LUT_CB) / 4], fg_cache->lut[1],
+			       sizeof(fg_cache->lut[1]));
+			memcpy(&img[(MSR23_B4 + MSR23_FG_LUT_CR) / 4], fg_cache->lut[2],
+			       sizeof(fg_cache->lut[2]));
+		} else {
+			msr23_pack_fg_lut(&img[(MSR23_B4 + MSR23_FG_LUT_Y) / 4], lut_y);
+			msr23_pack_fg_lut(&img[(MSR23_B4 + MSR23_FG_LUT_CB) / 4], lut_cb);
+			msr23_pack_fg_lut(&img[(MSR23_B4 + MSR23_FG_LUT_CR) / 4], lut_cr);
+		}
+	}
+
+	if (clip_tv) {
+		y_min = MSR23_FG_TV_MIN;
+		y_max = MSR23_FG_TV_Y_MAX;
+		c_min = MSR23_FG_TV_MIN;
+		c_max = MSR23_FG_TV_C_MAX;
+	} else {
+		y_min = 0;
+		y_max = (((1U << bd) - 1) << (16 - bd)) & 0xffff;
+		c_min = 0;
+		c_max = y_max;
+	}
+	W(img, MSR23_B4 + MSR23_FG_CFG,
+	  FIELD_PREP(MSR23_FG_CFG_SCALING_SHIFT, fg->grain_scaling_minus_8) |
+	  MSR23_FG_CFG_ON |
+	  FIELD_PREP(MSR23_FG_CFG_CB_OFFSET, fg->cb_offset) |
+	  FIELD_PREP(MSR23_FG_CFG_CR_OFFSET, fg->cr_offset) |
+	  (y_en ? MSR23_FG_CFG_Y : 0));
+	W(img, MSR23_B4 + MSR23_FG_MULT,
+	  FIELD_PREP(MSR23_FG_MULT_CB_LUMA, fg->cb_luma_mult) |
+	  FIELD_PREP(MSR23_FG_MULT_CR_LUMA, fg->cr_luma_mult) |
+	  FIELD_PREP(MSR23_FG_MULT_CB, fg->cb_mult) |
+	  FIELD_PREP(MSR23_FG_MULT_CR, fg->cr_mult));
+	W(img, MSR23_B4 + MSR23_FG_CLIP_Y,
+	  FIELD_PREP(MSR23_FG_CLIP_LO, y_min) | FIELD_PREP(MSR23_FG_CLIP_HI, y_max));
+	W(img, MSR23_B4 + MSR23_FG_CLIP_C_MAX,
+	  FIELD_PREP(MSR23_FG_CLIP_LO, c_max) | FIELD_PREP(MSR23_FG_CLIP_HI, c_max));
+	W(img, MSR23_B4 + MSR23_FG_CLIP_C_MIN,
+	  FIELD_PREP(MSR23_FG_CLIP_LO, c_min) | FIELD_PREP(MSR23_FG_CLIP_HI, c_min));
+	W(img, MSR23_B4 + MSR23_FG_SEED,
+	  FIELD_PREP(MSR23_FG_SEED_DEPTH, 15 - bd) |
+	  FIELD_PREP(MSR23_FG_SEED_VALUE, fg->grain_seed) |
+	  (overlap ? MSR23_FG_SEED_OVERLAP : 0));
+	W(img, MSR23_B4 + MSR23_FG_GRAIN_CLAMP,
+	  FIELD_PREP(MSR23_FG_GRAIN_MIN, (u16)g_min) | FIELD_PREP(MSR23_FG_GRAIN_MAX, (u16)g_max));
+
+	pipe_bits = MSR23_FG_PIPE_ENABLE;
+	if (cb_en)
+		pipe_bits |= MSR23_FG_PIPE_CB;
+	if (cr_en)
+		pipe_bits |= MSR23_FG_PIPE_CR;
+	if (c_from_y)
+		pipe_bits |= MSR23_FG_PIPE_C_FROM_Y;
+	*fg_pipe = pipe_bits;
+	return 0;
+}
 
 /**
  * msr23_build - the register image of a job
@@ -638,9 +1092,12 @@ EXPORT_SYMBOL_IF_KUNIT(msr23_check);
  * The pointers and the frame id are left zero: the caller writes them
  * (MSR23_PTR_*, MSR23_FRAME_ID).
  *
- * Return: 0, or -EINVAL for a job the builder does not cover.
+ * Return: 0, -EINVAL for a job the builder does not cover, or -ENOMEM when
+ * the film grain templates cannot be built.
  */
-int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
+int msr23_build_cached(const struct msr23_job *job, u32 *img, struct msr23_built *out,
+		       struct msr23_fg_cache *fg_cache,
+		       struct msr23_fg_scratch *fg_scratch)
 {
 	const struct msr23_pic *sp, *dp;
 	const struct msr23_fmt *s, *d;
@@ -649,7 +1106,7 @@ int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
 	u32 sw, sh, dw, dh, ybpp;
 	bool yuv_src, yuv_dst, csc_on, scaled, csc_pre, ups, wide;
 	u64 px;
-	u32 cds, k, rows;
+	u32 cds, k, rows, fg_pipe;
 	unsigned int i;
 	int ret;
 
@@ -696,11 +1153,16 @@ int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
 		W(img, b->off + msr23_defaults[i].off, msr23_defaults[i].val);
 	}
 
+	ret = msr23_film_grain(img, job, s, &fg_pipe, fg_cache, fg_scratch);
+	if (ret)
+		return ret;
+
 	/* Block 0: the pipe. */
 	W(img, MSR23_B0 + 0xc, 0xffff | (yuv_src && csc_on ? BIT(31) : 0));
 	/* a time budget: 40e6 (80e6 above 1080p) + 8/15 per pixel of the larger side */
 	W(img, MSR23_B0 + 0x18, 40000000U * (px > 1920 * 1080 ? 2 : 1) + (u32)div_u64(px * 8, 15));
-	W(img, MSR23_B0 + 0x64, 0x38d800 | s->rgb | s->sub << 1 | d->rgb << 7 | d->sub << 8 |
+	W(img, MSR23_B0 + 0x64, 0xd800 | fg_pipe |
+	  s->rgb | s->sub << 1 | d->rgb << 7 | d->sub << 8 |
 	  (csc_pre ? BIT(16) : 0) | (ups ? BIT(13) : 0) | msr23_orient(job));
 	/* scaler enables per axis: off at 1:1, the low 3 bits upscaling, all 5 downscaling */
 	W(img, MSR23_B0 + 0x68, (sw == dw ? 0 : (dw > sw ? 0x7 : 0x1f) << 11) |
@@ -722,7 +1184,7 @@ int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
 	whole = (struct v4l2_rect){ 0, 0, o.width, o.height };
 	msr23_side(img, &sub, &whole, d, true);
 	ybpp = msr23_ybpp(d);
-	if (d->lossless) {
+	if (d->lossless || d->interchange) {
 		out->dst_off[0] = 0;
 		out->dst_off[1] = 0;
 	} else {
@@ -780,5 +1242,11 @@ int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
 	out->planes[0] = s->code[1] ? 2 : 1;
 	out->planes[1] = d->code[1] ? 2 : 1;
 	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(msr23_build_cached);
+
+int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
+{
+	return msr23_build_cached(job, img, out, NULL, NULL);
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_build);

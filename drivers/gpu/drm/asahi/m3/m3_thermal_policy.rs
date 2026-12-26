@@ -13,9 +13,9 @@ pub(crate) fn required_zones(compatible: &[u8]) -> u32 {
         return 3;
     }
     let has = |name: &[u8]| compatible.split(|b| *b == 0).any(|s| s == name);
-    if has(b"apple,j514s") || has(b"apple,j516s") {
+    if has(b"apple,t6030") {
         3
-    } else if has(b"apple,t8122") || has(b"apple,j613") || has(b"apple,j615") {
+    } else if has(b"apple,t8122") {
         1
     } else {
         0
@@ -269,18 +269,21 @@ mod zone_tests {
             let compatible = format!("apple,{board}\0apple,t8122\0apple,arm-platform\0");
             assert_eq!(required_zones(compatible.as_bytes()), 1);
         }
-        assert_eq!(required_zones(b"apple,j613\0"), 1);
-        assert_eq!(required_zones(b"apple,j615\0"), 1);
+        assert_eq!(required_zones(b"apple,t8122\0"), 1);
         assert_eq!(required_zones(b"apple,j504\0apple,t8122\0"), 1);
     }
 
     #[test]
     fn pro_and_malformed_lists_keep_both_zone_requirement() {
-        assert_eq!(required_zones(b"apple,j514s\0apple,t6030\0"), 3);
-        assert_eq!(required_zones(b"apple,j516s\0apple,t6030\0"), 3);
+        for board in ["j514s", "j516s"] {
+            let compatible = format!("apple,{board}\0apple,t6030\0apple,arm-platform\0");
+            assert_eq!(required_zones(compatible.as_bytes()), 3);
+        }
+        assert_eq!(required_zones(b"apple,t6030\0"), 3);
         assert_eq!(required_zones(b""), 3);
         assert_eq!(required_zones(b"apple,t8122"), 3);
         assert_eq!(required_zones(b"apple,j274\0apple,t8103\0"), 0);
         assert_eq!(required_zones(b"apple,t81220\0"), 0);
+        assert_eq!(required_zones(b"apple,t60300\0"), 0);
     }
 }

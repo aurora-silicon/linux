@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* Included by dcp-fabric.c to test idle PMP request withdrawal and error paths. */
+/* Included by dcp-fabric-pm.c to test idle PMP request withdrawal and error paths. */
 #include <kunit/platform_device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
@@ -202,6 +202,9 @@ static void dcp_pmp_retained_stop_pending_keeps_vote_test(struct kunit *test)
 {
 	struct dcp_pmp_test_ctx *ctx = dcp_pmp_test_init(test, false);
 	struct apple_dcp *dcp = &ctx->dcp;
+
+	if (!IS_ENABLED(CONFIG_APPLE_T8122_FW26))
+		kunit_skip(test, "needs CONFIG_APPLE_T8122_FW26");
 
 	/* A retained session whose stop is outstanding is still owned: keep the vote. */
 	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;

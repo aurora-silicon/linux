@@ -59,7 +59,7 @@ def extract_line(source, prefix):
 
 def strip_ver_attrs(text):
     text = re.sub(r'#\[cfg\(CONFIG_[^)]+\)\]\s*pub\(crate\) fn (?:raw|current_noncoherent)\b[\s\S]*?\n    \}', '', text)
-    text = re.sub(r'#\[cfg\(CONFIG_KUNIT\)\]\s*', '', text)
+    text = re.sub(r'#\[cfg\(CONFIG_KUNIT = "y"\)\]\s*', '', text)
     return text
 
 

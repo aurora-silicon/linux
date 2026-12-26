@@ -448,6 +448,7 @@ impl State {
         self.sustained = saved;
         slot
     }
+    #[cfg(CONFIG_KUNIT = "y")]
     fn acquire_for(&mut self, owner: u64, pairs: usize, open_queues: usize) -> Option<u8> {
         self.acquire_for_burst(owner, pairs, open_queues, false)
     }
@@ -1103,6 +1104,7 @@ impl State {
         slot
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     fn pick_for(
         &mut self,
         owner: u64,
@@ -1328,6 +1330,7 @@ impl Pool {
     pub(crate) fn new(max_queues: u32) -> Result<Arc<Self>> {
         Self::with_waiters(max_queues, None, None)
     }
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn with_waiters(
         max_queues: u32,
         waiters: Option<Arc<crate::g17::availability::Availability>>,

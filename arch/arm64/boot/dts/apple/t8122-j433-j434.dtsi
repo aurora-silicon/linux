@@ -10,7 +10,9 @@
  */
 
 #include "t8122-usbpd-i2c.dtsi"
+#include "t8122-usbpd-i2c-aurora.dtsi"
 #include "t8122-jxxx.dtsi"
+#include "t8122-jxxx-aurora.dtsi"
 #include "t8122-j613-qspi.dtsi"
 
 / {
@@ -152,4 +154,11 @@
 /* CPU memory floor, class 0x25 at 4 and 0x21 at 2, as on J613 and J615. */
 &pmp_report {
 	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
+/* The SMC PMU's event names (J433 and J434 ADTs, smc-pmu event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 9 10 13 16 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "codec", "enet", "wifibt", "usb3",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
 };

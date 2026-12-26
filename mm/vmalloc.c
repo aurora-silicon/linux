@@ -4876,13 +4876,20 @@ int remap_vmalloc_range_partial(struct vm_area_struct *vma, unsigned long uaddr,
 	struct vm_struct *area;
 	unsigned long off;
 	unsigned long end_index;
+	unsigned long user_size, len;
 
 	if (check_shl_overflow(pgoff, PAGE_SHIFT, &off))
 		return -EINVAL;
 
-	size = PAGE_ALIGN(size);
+	/* A user page can be smaller than a native page: count in user pages. */
+	user_size = mm_user_fragment_size(vma->vm_mm);
+	size = ALIGN(size, user_size);
 
-	if (!PAGE_ALIGNED(uaddr) || !PAGE_ALIGNED(kaddr))
+	if (!IS_ALIGNED(uaddr, user_size) || !PAGE_ALIGNED(kaddr))
+		return -EINVAL;
+
+	/* @pgoff counts native pages and cannot carry the rest of the offset. */
+	if (vma_subpage_offset(vma))
 		return -EINVAL;
 
 	area = find_vm_area(kaddr);
@@ -4901,13 +4908,17 @@ int remap_vmalloc_range_partial(struct vm_area_struct *vma, unsigned long uaddr,
 		struct page *page = vmalloc_to_page(kaddr);
 		int ret;
 
-		ret = vm_insert_page(vma, uaddr, page);
+		len = min(size, PAGE_SIZE);
+		if (user_size == PAGE_SIZE)
+			ret = vm_insert_page(vma, uaddr, page);
+		else
+			ret = vm_insert_pages_range(vma, uaddr, &page, 1, 0, len);
 		if (ret)
 			return ret;
 
-		uaddr += PAGE_SIZE;
-		kaddr += PAGE_SIZE;
-		size -= PAGE_SIZE;
+		uaddr += len;
+		kaddr += len;
+		size -= len;
 	} while (size > 0);
 
 	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);

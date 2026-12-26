@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 BOARDS = (
     "t6040-j614s",
     "t6040-j616s",
-    "t6040-j616s-tether",
     "t6040-j773s",
     "t6041-j575c",
     "t6041-j614c",

@@ -1604,6 +1604,45 @@ static int centauri_t6050_alpha_set_irq_wake(struct centauri_t6050 *c, bool enab
 	return 0;
 }
 
+static void centauri_t6050_s2idle_wake(struct centauri_t6050 *c)
+{
+	int ret;
+
+	centauri_t6050_alpha_set_irq_wake(c, false);
+	ret = centauri_t6050_wifi_resume(c);
+	if (!ret)
+		return;
+	dev_err(&c->pdev->dev,
+		"Alpha host wake failed after s2idle (%d); scheduling warm-reset recovery\n",
+		ret);
+	apple_centauri_sleep_recovery_needed(c->pdev, ret);
+}
+
+/*
+ * Every Alpha MSI ends a WoWLAN-armed s2idle, so the firmware must first know that the host
+ * sleeps: for an awake host it also signals routine events and data. If it can't be told,
+ * sleep with the MSIs unarmed: that costs the wake, not the sleep.
+ */
+static int centauri_t6050_s2idle_sleep(struct centauri_t6050 *c)
+{
+	int ret;
+
+	ret = centauri_t6050_wifi_suspend(c);
+	if (ret) {
+		dev_warn(&c->pdev->dev, "Alpha host sleep failed (%d); s2idle without WoWLAN\n",
+			 ret);
+		return 0;
+	}
+	ret = centauri_t6050_alpha_set_irq_wake(c, true);
+	/* Set the wake flag before reading the rings: an earlier event raised no wake. */
+	smp_mb();
+	if (!ret && centauri_t6050_wifi_event_pending(c))
+		ret = -EBUSY;
+	if (ret)
+		centauri_t6050_s2idle_wake(c);
+	return ret;
+}
+
 static int centauri_t6050_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
@@ -1618,14 +1657,15 @@ static int centauri_t6050_suspend(struct device *dev)
 			if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 			    device_may_wakeup(dev) &&
 			    centauri_t6050_wifi_wowlan_armed(c)) {
-				ret = centauri_t6050_alpha_set_irq_wake(c, true);
+				ret = centauri_t6050_s2idle_sleep(c);
 				if (ret)
 					return ret;
-				device_set_awake_path(dev);
+				if (c->alpha_irq_wake)
+					device_set_awake_path(dev);
 			}
 			ret = pci_save_state(pdev);
-			if (ret)
-				centauri_t6050_alpha_set_irq_wake(c, false);
+			if (ret && c->alpha_irq_wake)
+				centauri_t6050_s2idle_wake(c);
 			return ret;
 		case CEN_BOOT_FAILED:
 		case CEN_BOOT_STOPPED:
@@ -1849,7 +1889,8 @@ static int centauri_t6050_resume(struct device *dev)
 	}
 
 	if (!c->firmware_sleep) {
-		centauri_t6050_alpha_set_irq_wake(c, false);
+		if (c->alpha_irq_wake)
+			centauri_t6050_s2idle_wake(c);
 		/*
 		 * Across s2idle Alpha stays running while suspend_device_irqs()
 		 * disables its MSI vectors. Kick NAPI and the link worker on

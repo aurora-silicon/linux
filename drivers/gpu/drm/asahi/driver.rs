@@ -875,7 +875,14 @@ impl platform::Driver for AsahiPlatformDriver {
             ProbeConfig::M3(chip) => return Err(crate::m3::refuse_probe(pdev, *chip)),
             ProbeConfig::M5 if legacy_m5 => return AsahiPlatformDriver::probe_m5(pdev),
             ProbeConfig::M5 => {
-                return AsahiPlatformDriver::probe_g17(pdev, Some(hw::t8142::config()))
+                let cfg = hw::t8142::config(pdev.as_ref()).ok_or_else(|| {
+                    dev_err!(
+                        pdev.as_ref(),
+                        "No T8142 GPU configuration matches the operating-points-v2 table\n"
+                    );
+                    ENODEV
+                })?;
+                return AsahiPlatformDriver::probe_g17(pdev, Some(cfg));
             }
         };
 
@@ -1042,6 +1049,17 @@ impl AsahiPlatformDriver {
             "{:?} firmware 27.2 running; DRM device registered\n",
             cfg.gpu_gen
         );
+        // This backend has no statistics snapshot: `agx_stats` reads "unsupported".
+        // `gpu_memory` and `gpu_mem_limit_pct` show and set the memory ledger, which does
+        // not depend on the backend.
+        let raw_dev = pdev.as_ref().as_raw();
+        let raw_stats = match crate::sysfs_exports::register(raw_dev, core::ptr::null(), false) {
+            Ok(handle) => handle,
+            Err(error) => {
+                backend.stop();
+                return Err(error);
+            }
+        };
         Ok(AsahiPlatformDriverData {
             binding,
             _device: reg.device().into(),
@@ -1054,8 +1072,8 @@ impl AsahiPlatformDriver {
             g16: None,
             m3: None,
             g14_v27_2: Some(backend),
-            raw_dev: core::ptr::null_mut(),
-            raw_stats: core::ptr::null_mut(),
+            raw_dev,
+            raw_stats,
             stats: None,
         })
     }

@@ -1,12 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Included by apple-dart.c: owner-driven ACIO, PCIe-C and external display DART power cycles. */
+/* Owner-driven ACIO, PCIe-C and external display DART power cycles. */
+#include <kunit/visibility.h>
+#include <linux/bitfield.h>
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/mfd/syscon.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/pm_runtime.h>
+#include <linux/regmap.h>
+#include <linux/soc/apple/dart.h>
+#include <linux/soc/apple/dart-cio.h>
+#include <linux/suspend.h>
+
+#include "apple-dart-cio-owner.h"
+#include "apple-dart-internal.h"
+
 /*
  * Called before publishing the IOMMU: writer accounting cannot start mid-map.
  * A DART whose host can power-cycle it names its clock protection slice in the
  * device tree. The internal display DARTs (@skip) name theirs for their DCP's
  * own power-down instead.
  */
-static int apple_dart_cio_init(struct apple_dart *dart, resource_size_t size, bool skip)
+int apple_dart_cio_init(struct apple_dart *dart, resource_size_t size, bool skip)
 {
 	struct device_node *np = dart->dev->of_node;
 	struct apple_dart_cio *s;
@@ -49,8 +67,8 @@ bool apple_dart_cio_is_owner(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_dart_cio_is_owner);
 
-static int apple_dart_cio_claim(struct device *owner, struct apple_dart *dart,
-				struct apple_dart_cio **state)
+VISIBLE_IF_KUNIT int apple_dart_cio_claim(struct device *owner, struct apple_dart *dart,
+					  struct apple_dart_cio **state)
 {
 	struct apple_dart_cio *s = dart->cio;
 	struct apple_dart_cio **res;
@@ -195,7 +213,7 @@ int apple_dart_cio_prepare_runtime(struct apple_dart_cio *s)
 }
 EXPORT_SYMBOL_GPL(apple_dart_cio_prepare_runtime);
 
-static int apple_dart_cio_gapf(struct apple_dart_cio *s, bool on)
+VISIBLE_IF_KUNIT int apple_dart_cio_gapf(struct apple_dart_cio *s, bool on)
 {
 	u32 value;
 	int ret;
@@ -271,7 +289,7 @@ int apple_dart_cio_off(struct apple_dart_cio *s)
 {
 	struct apple_dart *dart;
 	unsigned int streams;
-	bool partitions;
+	bool partitions, gapf_raised = false;
 	u32 value;
 	int ret;
 
@@ -291,8 +309,11 @@ int apple_dart_cio_off(struct apple_dart_cio *s)
 	if (!ret)
 		s->gapf_saved = value;
 	/* A display DART's firmware may have left its clock protection off. */
-	if (!ret && !(value & APPLE_PS_PROT_SLICE_ON))
+	if (!ret && !(value & APPLE_PS_PROT_SLICE_ON)) {
 		ret = apple_dart_cio_gapf(s, true);
+		if (!ret)
+			gapf_raised = true;
+	}
 	/*
 	 * PCIe-C allocates from only 64 SIDs, but its register bank has 256.
 	 * Preserve the entire bank, including the reserved bypass SIDs.
@@ -300,13 +321,33 @@ int apple_dart_cio_off(struct apple_dart_cio *s)
 	if (!ret)
 		ret = dart_cio_capture(dart->regs, &s->saved, streams, partitions);
 	if (ret) {
+		bool dead = false;
+
 		dev_err(dart->dev, "CIO DART snapshot failed: %d, params=%08x/%08x/%08x/%08x, TLB %08x/%08x, queue %08x\n",
 			ret, s->saved.params[0], s->saved.params[1],
 			s->saved.params[2], s->saved.params[3], readl(dart->regs + 0x80),
 			readl(dart->regs + 0x604), readl(dart->regs + 0x230));
+		/*
+		 * Drop clock protection raised only for the failed snapshot
+		 * before reopening, so a later PMGR domain power-off does not
+		 * fault with a stuck guard bit.
+		 */
+		if (gapf_raised) {
+			int gapf_ret = apple_dart_cio_gapf(s, false);
+
+			if (gapf_ret) {
+				dev_err(dart->dev,
+					"CIO DART slice %u release failed after snapshot error: %d\n",
+					s->slice, gapf_ret);
+				dead = true;
+			}
+		}
 		/* Its registers were not changed: reopen it, flushing what changed meanwhile. */
-		if (apple_dart_cio_reopen(s)) {
-			s->dead = true;
+		if (!dead && apple_dart_cio_reopen(s))
+			dead = true;
+		if (dead) {
+			scoped_guard(spinlock_irqsave, &dart->managed_lock)
+				s->dead = true;
 			dev_err(dart->dev, "CIO DART not reopened: closed until reboot\n");
 		}
 		return ret;
@@ -449,7 +490,7 @@ EXPORT_SYMBOL_GPL(apple_dart_cio_finish);
  * and its requesters stopped first (its commands are gated). A slice still on is said, since the
  * domain's power-off would not complete.
  */
-static void apple_dart_cio_release(struct apple_dart *dart)
+void apple_dart_cio_release(struct apple_dart *dart)
 {
 	struct apple_dart_cio *s = dart->cio;
 	u32 before = 0, after = 0;

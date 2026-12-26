@@ -520,15 +520,21 @@ dcp_resolve_modeset_color(struct dcp_display_mode *mode,
 /*
  * Whether a T6050 external engine without firmware clocks (@unclocked) keeps
  * off the color elements the firmware lists as DSC required
- * (dcp_color_request.no_dsc).  On a Type-C output such a mode stays black
- * (J716s, 2560x1600@240 over USB-C).  The fixed HDMI port, while it is not
- * lent to a Type-C display, runs them: the K114s drives a Samsung S90F at
- * 3840x2160@120 with DSC, and the firmware gives that timing no other element.
+ * (dcp_color_request.no_dsc).  On a DisplayPort alt mode output such a mode
+ * stays black (J716s, 2560x1600@240 over USB-C).  Two outputs run them:
+ *
+ *  - a Thunderbolt DP tunnel (@tunnel): a J775d runs 4K displays behind a
+ *    dock with DSC, on one engine at 120 Hz and on a pair at 240 Hz.  The
+ *    firmware lists every RGB element of a tunnelled 4K timing as DSC required
+ *    there, so without DSC only YCbCr 4:2:2 is left;
+ *  - the fixed HDMI port, while it is not lent to a Type-C display: the K114s
+ *    drives a Samsung S90F at 3840x2160@120 with DSC, and the firmware gives
+ *    that timing no other element.
  */
 static inline bool dcp_unclocked_refuses_dsc(bool unclocked, bool fixed_hdmi,
-					     bool typec_route)
+					     bool typec_route, bool tunnel)
 {
-	return unclocked && (typec_route || !fixed_hdmi);
+	return unclocked && !tunnel && (typec_route || !fixed_hdmi);
 }
 
 /*
@@ -546,12 +552,16 @@ static inline bool dcp_unclocked_refuses_dsc(bool unclocked, bool fixed_hdmi,
  * link's rate and lanes.  On 27.2 those processors run the firmware-27
  * backend, which parses their timings as any other and offered every one, so
  * refuse such a timing on its Type-C outputs (@fw27_typec: DisplayPort alt
- * mode or a Thunderbolt tunnel).  Two exceptions keep what works today:
+ * mode or a Thunderbolt tunnel).  Three exceptions keep what works today:
  *
  *  - the timing the driver made the default (@is_default, its
  *    DRM_MODE_TYPE_PREFERRED): a Dell S2725QS behind a USB-C to HDMI cable
  *    gets every 3840x2160@60 element listed unsafe, yet runs it, as on
  *    macOS (see dcp_external_default());
+ *  - a timing the firmware prefers and that does not need DSC, so one that
+ *    could have been the default: an LG UltraGear behind a USB-C to HDMI
+ *    cable has two preferred timings, 3840x2160@60 and its own unsafe
+ *    2560x1440@120, and only one can be the default;
  *  - the fixed HDMI port, which is not a Type-C output: behind its on-board
  *    DP-to-HDMI converter the firmware lists 1080p180 and 1440p144 as unsafe
  *    above HDMI 1.4's 340 MHz, and they run.
@@ -559,7 +569,8 @@ static inline bool dcp_unclocked_refuses_dsc(bool unclocked, bool fixed_hdmi,
 static inline bool dcp_mode_beyond_link(const struct dcp_display_mode *mode,
 					bool is_default, bool fw27_typec)
 {
-	return fw27_typec && mode->sdr_link_unsafe && !is_default;
+	return fw27_typec && mode->sdr_link_unsafe && !is_default &&
+	       !(mode->sdr_unsafe && mode->firmware_preferred);
 }
 
 #endif /* __APPLE_DCP_COLOR_H__ */

@@ -221,6 +221,7 @@ static struct {
 		u32 lane_saved[ARRAY_SIZE(t8122_phy_ip_words)];
 	} apcie_port[T8122_APCIE_PORTS];
 	unsigned long apcie_failed;
+	u32 apcie_lane_cfg;	/* See sleep_apcie_lane_cfg() */
 	u32 apcie_axi_ports;	/* The AXI bridge's word with each port's bits */
 	u32 notify_saved[2];
 	bool notify_staged;
@@ -1124,6 +1125,8 @@ static void t8122_apcie_down(struct apple_sleep *s)
 		return;
 	}
 
+	t8122.apcie_lane_cfg = sleep_apcie_lane_cfg(t8122.apcie_rc, true, t8122.apcie_lane_cfg);
+
 	axi600 = t8122.apcie_axi + 0x600;
 	clk = t8122.apcie_clkgen + APCIE_CLK_CTRL;
 	ctrl = t8122.apcie_phy + APCIE_PHY_CTRL;
@@ -1429,7 +1432,7 @@ static int t8122_raise_apcie(struct apple_sleep *s)
 		if (t8122.apcie_port[i].saved)
 			writel(t8122.apcie_axi_ports, t8122.apcie_axi + 0x600);
 
-	writel(0, t8122.apcie_rc + APCIE_RC_ZERO);
+	writel(t8122.apcie_lane_cfg, t8122.apcie_rc + APCIE_RC_ZERO);
 
 	writel(0x239, t8122.apcie_clkgen + APCIE_CLK_CTRL);
 	writel(0x80000030, t8122.apcie_clkgen + APCIE_CLK_START);

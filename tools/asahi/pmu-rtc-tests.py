@@ -42,6 +42,7 @@ MUTATIONS = {
                       'if (0) {'),
     'init-wall-sentinel': ('if (alarm_sec >= APPLE_PMU_RTC_WALL_SENTINEL_MIN &&\n\t\t\t    alarm_sec <= APPLE_PMU_RTC_WALL_SENTINEL_MAX)',
                            'if (0)'),
+    'due-without-smc': ('(APPLE_PMU_RTC_ENTRY_MS + smc_ms)', '(APPLE_PMU_RTC_ENTRY_MS + 0 * smc_ms)'),
 }
 
 PRELUDE = r'''
@@ -72,6 +73,8 @@ typedef uint64_t __le64;
 #define kfree free
 #define guard(x) (void)
 #define dev_err(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define MSEC_PER_SEC 1000
 #define PM_SUSPEND_ON 0
 #define PM_SUSPEND_TO_IDLE 1
 #define RTC_IRQF 0x80
@@ -101,6 +104,8 @@ static int devres_count;
 static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 static bool firmware_suspend;
 static bool pm_suspend_via_firmware(void) { return firmware_suspend; }
+static unsigned int smc_entry_ms;
+static unsigned int apple_sleep_smc_entry_ms(void) { return smc_entry_ms; }
 static inline __attribute__((unused)) s64 sign_extend64(u64 v, int bit) { return (s64)(v << (63 - bit)) >> (63 - bit); }
 static u64 get_unaligned_le64(const void *p) { u64 v; memcpy(&v, p, 8); return v; }
 static void mutex_lock(struct mutex *m) { (void)m; }
@@ -276,6 +281,7 @@ static void reset(int v) {
     set_offset(a ? 1000LL * 32768 + 16384 : 1000);
 }
 static u32 comparator(void) { u32 v; memcpy(&v, map.bytes + map.compare, 4); return v; }
+static void set_comparator(u32 v) { memcpy(map.bytes + map.compare, &v, 4); }
 static void run_variant(int v) {
     bool a = v != BAKU;
     struct rtc_time time;
@@ -750,7 +756,15 @@ static void run_variant(int v) {
     /* A firmware-driven suspend programs the wake itself. */
     firmware_suspend = true;
     assert(!apple_pmu_rtc_prepare(&dev));
+    /* The commit loses an alarm that fires during the entry: the counter is at 100 s. */
+    set_comparator(101); map.bytes[map.mask] &= ~1; map.bytes[map.ctrl] |= 0x40;
+    assert(apple_pmu_rtc_suspend(&dev) == -EBUSY);
+    set_comparator(102); assert(!apple_pmu_rtc_suspend(&dev));
+    smc_entry_ms = 500; assert(apple_pmu_rtc_suspend(&dev) == -EBUSY);
+    set_comparator(103); assert(!apple_pmu_rtc_suspend(&dev));
+    smc_entry_ms = 0;
     firmware_suspend = false;
+    set_comparator(101); assert(!apple_pmu_rtc_suspend(&dev));
     /* Hibernation has no suspend target: a cold boot wakes it. */
     pm_suspend_target_state = PM_SUSPEND_ON;
     assert(!apple_pmu_rtc_prepare(&dev));

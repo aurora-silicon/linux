@@ -2134,6 +2134,7 @@ L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 T:	git git://anongit.freedesktop.org/drm/drm-misc
 F:	Documentation/ABI/testing/sysfs-class-drm-apple-cutout
+F:	Documentation/ABI/testing/sysfs-class-drm-apple-fp16-headroom
 F:	Documentation/ABI/testing/sysfs-driver-apple-dcp
 F:	Documentation/devicetree/bindings/display/apple,dcp-typec-routes.yaml
 F:	Documentation/gpu/apple-dcp-*.rst
@@ -2155,8 +2156,11 @@ APPLE PCIE CONTROLLER DRIVER
 M:	Marc Zyngier <maz@kernel.org>
 L:	linux-pci@vger.kernel.org
 S:	Maintained
+F:	drivers/pci/controller/pcie-apple-cio.c
+F:	drivers/pci/controller/pcie-apple-core.c
+F:	drivers/pci/controller/pcie-apple-internal.h
 F:	drivers/pci/controller/pcie-apple-radio.c
-F:	drivers/pci/controller/pcie-apple.c
+F:	drivers/pci/controller/pcie-apple-test.c
 F:	include/linux/soc/apple/radio-sleep.h
 F:	tools/asahi/radio-*-tests.*
 
@@ -2199,7 +2203,7 @@ F:	Documentation/devicetree/bindings/media/apple,t8132-isp.yaml
 F:	Documentation/devicetree/bindings/media/apple,t8140-isp.yaml
 F:	Documentation/devicetree/bindings/mux/apple,display-crossbar.yaml
 F:	Documentation/devicetree/bindings/reserved-memory/apple,asc-mem.yaml
-F:	Documentation/devicetree/bindings/rtc/apple,j700-pmu-rtc.yaml
+F:	Documentation/devicetree/bindings/rtc/apple,t8140-pmu-rtc.yaml
 F:	Documentation/devicetree/bindings/serial/apple,dockchannel-uart.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,dockchannel.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,rtk-helper-asc4.yaml
@@ -2213,7 +2217,7 @@ F:	Documentation/devicetree/bindings/sound/apple,t6041-aop-audio.yaml
 F:	Documentation/devicetree/bindings/sound/apple,t8140-aop-audio.yaml
 F:	Documentation/devicetree/bindings/usb/vialab,vl122.yaml
 F:	Documentation/gpu/apple-dcp-backlight.rst
-F:	Documentation/hid/apple-j700-multitouch.rst
+F:	Documentation/hid/apple-c1fe-multitouch.rst
 F:	Documentation/iio/aop-sensors.rst
 F:	Documentation/networking/device_drivers/wifi/mt7932-j700-antenna.rst
 F:	Documentation/networking/device_drivers/wifi/mt7932-neo.rst
@@ -2225,14 +2229,14 @@ F:	drivers/hid/dockchannel-hid/dockchannel-hid-parser-test.c
 F:	drivers/hid/dockchannel-hid/dockchannel-hid-protocol*
 F:	drivers/hid/dockchannel-hid/dockchannel-hid.kunitconfig
 F:	drivers/iio/common/aop_sensors/
+F:	drivers/memory/apple/mcc.c
 F:	drivers/net/wireless/mediatek/mt7932/
 F:	drivers/pci/controller/pcie-apple-t8140-bootstrap*
-F:	drivers/phy/apple/atc-j700-dp.h
+F:	drivers/phy/apple/atc-t8140-dp.c
 F:	drivers/rtc/rtc-apple-pmu.c
 F:	drivers/soc/apple/aop.rs
 F:	drivers/soc/apple/aop_voicetrigger*
 F:	drivers/soc/apple/aura-hibernate.c
-F:	drivers/soc/apple/mcc.c
 F:	drivers/soc/apple/rtkit-hib-handoff.c
 F:	drivers/soc/apple/sleep*.c
 F:	drivers/soc/apple/sleep.kunitconfig
@@ -2243,6 +2247,8 @@ F:	include/linux/soc/apple/sleep.h
 F:	rust/kernel/iio/common/aop_sensors.rs
 F:	rust/kernel/soc/apple/aop.rs
 F:	sound/soc/apple/aop_t8140.rs
+F:	sound/soc/apple/aop_t8140/
+F:	tools/asahi/aop-voicetrigger-tests.py
 F:	tools/asahi/hibernate-layout-tests.py
 F:	tools/asahi/hibernate-signature-tests.py
 F:	tools/asahi/mt7932*
@@ -2900,6 +2906,7 @@ F:	tools/asahi/bcm4377-sleep-config-tests.*
 F:	drivers/clk/clk-apple-nco.c
 F:	drivers/cpufreq/apple-soc-cpufreq.c
 F:	drivers/dma/apple-admac.c
+F:	include/linux/dma/apple-admac.h
 F:	drivers/dma/apple-piodma-test.c
 F:	drivers/dma/apple-piodma.c
 F:	drivers/gpio/gpio-macsmc.c
@@ -2916,21 +2923,23 @@ F:	drivers/i2c/busses/i2c-pasemi-core.c
 F:	drivers/i2c/busses/i2c-pasemi-platform.c
 F:	drivers/input/misc/macsmc-input.c
 F:	drivers/input/touchscreen/apple_z2.c
+F:	drivers/iommu/apple-dart-cio*
+F:	drivers/iommu/apple-dart-core.c
+F:	drivers/iommu/apple-dart-internal.h
 F:	drivers/iommu/apple-dart-power.h
 F:	drivers/iommu/apple-dart-sleep.c
 F:	drivers/iommu/apple-dart-test.c
-F:	drivers/iommu/apple-dart.c
 F:	drivers/iommu/apple-dart.kunitconfig
 F:	drivers/iommu/apple_dart_ave_text_test.dtso
 F:	drivers/iommu/apple_dart_clients_test.dtso
+F:	drivers/iommu/apple_dart_crash_display_test.dtso
 F:	drivers/iommu/io-pgtable-dart.c
 F:	drivers/irqchip/irq-apple-aic.c
+F:	drivers/memory/apple/
 F:	drivers/mfd/macsmc*.c
 F:	drivers/nfc/.kunitconfig
 F:	drivers/nfc/apple-stockholm*.c
-F:	drivers/nvme/host/apple-kunit.c
-F:	drivers/nvme/host/apple.c
-F:	drivers/nvme/host/apple.kunitconfig
+F:	drivers/nvme/host/apple*
 F:	drivers/nvmem/apple-efuses.c
 F:	drivers/nvmem/apple-spmi-nvmem-test.c
 F:	drivers/nvmem/apple-spmi-nvmem.c
@@ -2954,6 +2963,7 @@ F:	tools/asahi/m3-uapi-*
 F:	tools/asahi/macsmc-session-tests.py
 F:	drivers/soc/apple/clpc.kunitconfig
 F:	tools/asahi/pmp-bootargs-tests.rs
+F:	tools/asahi/t8132-air-pmp-dt-tests.py
 F:	drivers/spi/spi-apple-test.c
 F:	tools/asahi/test-m3-uapi.py
 F:	drivers/spi/spi-apple.c
@@ -2961,12 +2971,15 @@ F:	tools/spi/apple-spi-clock-test.py
 F:	drivers/spmi/spmi-apple-controller.c
 F:	drivers/thermal/apple-pmp*
 F:	drivers/thunderbolt/.kunitconfig.apple-dpin
+F:	drivers/thunderbolt/apple-cio*
 F:	drivers/thunderbolt/apple-dpin*
+F:	drivers/thunderbolt/apple-router-sleep.*
 F:	drivers/thunderbolt/apple.c
 F:	tools/asahi/tb-ctl-match-tests.py
 F:	drivers/usb/dwc3/dwc3-apple-state-test.c
 F:	drivers/usb/dwc3/dwc3-apple-state.h
 F:	drivers/usb/dwc3/dwc3-apple.c
+F:	drivers/usb/typec/tipd/apple.*
 F:	drivers/usb/typec/tipd/spmi.c
 F:	drivers/video/backlight/apple_dwi_bl.c
 F:	drivers/watchdog/apple_wdt.c
@@ -2994,6 +3007,7 @@ M:	Ryan Murray <ryan@aurorasilicon.org>
 L:	linux-media@vger.kernel.org
 S:	Maintained
 W:	https://aurora-silicon.github.io
+F:	Documentation/ABI/testing/sysfs-platform-apple-ave
 F:	Documentation/admin-guide/media/apple-ave.rst
 F:	Documentation/devicetree/bindings/media/apple,t8140-ave.yaml
 F:	drivers/media/platform/apple/ave/

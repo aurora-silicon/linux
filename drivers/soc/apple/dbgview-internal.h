@@ -14,6 +14,7 @@ struct dbgview {
 };
 
 #if IS_ENABLED(CONFIG_APPLE_DBGVIEW_KUNIT_TEST)
+int dbgview_validate_resource(const struct resource *res);
 ssize_t dbgview_regs_read(struct file *file, char __user *ubuf,
 			  size_t count, loff_t *ppos);
 int dbgview_snapshot(struct seq_file *s, unsigned int bytes);

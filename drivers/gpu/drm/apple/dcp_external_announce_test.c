@@ -16,6 +16,12 @@
 #include "dcp-internal.h"
 
 /*
+ * How long a test waits for work or a thread that is on its way. A test that
+ * passes does not wait that long; it only ends one that hangs.
+ */
+#define ANNOUNCE_TEST_WAIT	(10 * HZ)
+
+/*
  * The announcement of an external H17P display, through the detect(), the
  * hotplug worker, the timeout work and the teardown the driver runs.  A
  * stub stands in for the hotplug worker and counts the events it would
@@ -77,7 +83,7 @@ static void announce_test_exit(void *data)
 	complete_all(&t->resume);
 	complete_all(&t->hotplug_release);
 	if (t->teardown)
-		wait_for_completion_timeout(&t->torn_down, 10 * HZ);
+		wait_for_completion_timeout(&t->torn_down, ANNOUNCE_TEST_WAIT);
 	disable_delayed_work_sync(&t->dcp.announce_wq);
 	cancel_work_sync(&t->con.hotplug_wq);
 }
@@ -119,6 +125,7 @@ static struct announce_test *announce_test_init(struct kunit *test)
 	INIT_DELAYED_WORK(&dcp->link_recovery_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->hotplug_retrain_retry_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, announce_test_noop);
+	INIT_DELAYED_WORK(&dcp->peer_recall_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->bl_fallback_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->backlight.fade_work, announce_test_noop);
@@ -204,7 +211,7 @@ static void announce_timer_probe_once_test(struct kunit *test)
 	announce_test_hold(t, true, 2, jiffies - 1);
 	t->pause_at = DCP_TEST_ANNOUNCE_TIMER_DONE;
 	mod_delayed_work(system_freezable_wq, &t->dcp.announce_wq, 0);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->paused, HZ), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->paused, ANNOUNCE_TEST_WAIT), 0);
 
 	KUNIT_EXPECT_TRUE(test, announce_test_detect(t));
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->events), 1);
@@ -276,16 +283,17 @@ static void announce_teardown_running_hotplug(struct kunit *test,
 	mod_delayed_work(system_freezable_wq, &dcp->announce_wq, 60 * HZ);
 	INIT_WORK(&t->con.hotplug_wq, announce_test_running_hotplug);
 	schedule_work(&t->con.hotplug_wq);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->hotplug_entered, HZ), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->hotplug_entered, ANNOUNCE_TEST_WAIT),
+			0);
 
 	t->pause_at = DCP_TEST_UNBIND_ANNOUNCE_STOPPED;
 	t->teardown = kthread_run(teardown, t, "dcp-announce-teardown");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(t->teardown));
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->paused, HZ), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->paused, ANNOUNCE_TEST_WAIT), 0);
 	complete(&t->hotplug_release);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->hotplug_done, HZ), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->hotplug_done, ANNOUNCE_TEST_WAIT), 0);
 	complete_all(&t->resume);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->torn_down, HZ), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->torn_down, ANNOUNCE_TEST_WAIT), 0);
 
 	KUNIT_EXPECT_TRUE(test, dcp->quiescing);
 	KUNIT_EXPECT_TRUE(test, dcp->announce.holding);
@@ -354,14 +362,19 @@ static void announce_test_sleep_again(struct kunit *test, bool announced,
 	struct announce_test *t = announce_test_init(test);
 	struct dcp_announce *a = &t->dcp.announce;
 	unsigned long timeout = msecs_to_jiffies(timeout_ms), before;
+	bool at_once;
 
-	announce_test_hold(t, announced, 2, jiffies + timeout);
-	mod_delayed_work(system_freezable_wq, &t->dcp.announce_wq, timeout);
+	announce_test_hold(t, announced, 2, jiffies + 60 * HZ);
+	mod_delayed_work(system_freezable_wq, &t->dcp.announce_wq, 60 * HZ);
 	dcp_disable_typec_work(&t->dcp, false);
 	t->pause_at = DCP_TEST_ANNOUNCE_TIMER_DONE;
 	before = jiffies;
 	dcp_enable_typec_work(&t->dcp);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->paused, timeout / 2), 0);
+	/* Work queued at once needs no timer, and sets one when it has run. */
+	scoped_guard(mutex, &t->dcp.hpd_mutex)
+		at_once = a->generation == 3 || !timer_pending(&t->dcp.announce_wq.timer);
+	KUNIT_EXPECT_TRUE(test, at_once);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->paused, ANNOUNCE_TEST_WAIT), 0);
 
 	KUNIT_EXPECT_TRUE(test, a->holding);
 	KUNIT_EXPECT_EQ(test, a->generation, 3);

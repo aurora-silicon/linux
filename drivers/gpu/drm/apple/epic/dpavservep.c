@@ -734,6 +734,30 @@ void dcpavserv_edid_retry_reset(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp->dcpavserv.lock);
 	dcp->dcpavserv.edid_retries = 0;
+	dcp->dcpavserv.edid_failures = 0;
+}
+
+bool dcpavserv_edid_failed(struct apple_dcp *dcp, u64 epoch)
+{
+	lockdep_assert_held(&dcp->dcpavserv.lock);
+	return dcp->dcpavserv.edid_fail_epoch == epoch &&
+	       dcp->dcpavserv.edid_failures >= DCPAVSERV_EDID_RETRIES;
+}
+
+void dcpavserv_edid_record_failure(struct apple_dcp *dcp, u64 epoch)
+{
+	lockdep_assert_held(&dcp->dcpavserv.lock);
+	if (dcp->dcpavserv.edid_fail_epoch != epoch) {
+		dcp->dcpavserv.edid_fail_epoch = epoch;
+		dcp->dcpavserv.edid_failures = 0;
+	}
+	if (dcp->dcpavserv.edid_failures < DCPAVSERV_EDID_RETRIES) {
+		dcp->dcpavserv.edid_failures++;
+		if (dcp->dcpavserv.edid_failures == DCPAVSERV_EDID_RETRIES)
+			dev_warn(dcp->dev,
+				 "EDID read failed %u times on this link; suppressing retries until the AV service restarts\n",
+				 dcp->dcpavserv.edid_failures);
+	}
 }
 
 const struct drm_edid *dcpavserv_copy_edid(struct apple_dcp *dcp, u64 generation,
@@ -744,6 +768,9 @@ const struct drm_edid *dcpavserv_copy_edid(struct apple_dcp *dcp, u64 generation
 	const struct drm_edid *edid;
 	bool open = false;
 	u64 gen = 0;
+
+	if (READ_ONCE(dcp->crashed))
+		return ERR_PTR(-ENODEV);
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		if (!dcpavserv_edid_current(dcp, generation))

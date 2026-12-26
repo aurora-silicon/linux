@@ -74,6 +74,7 @@ pub(crate) struct Attachments {
 }
 
 impl Attachments {
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const EMPTY: Self = Self {
         ranges: [WriteRange { va: 0, size: 0 }; MAX_ATTACHMENTS],
         count: 0,

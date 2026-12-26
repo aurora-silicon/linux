@@ -1542,8 +1542,10 @@ void pcie_aspm_init_link_state(struct pci_dev *pdev)
 	if (!aspm_support_enabled)
 		return;
 
-	if (pdev->link_state)
+	if (pdev->link_state) {
+		WRITE_ONCE(pdev->aspm_l1ss_resync, 1);
 		return;
+	}
 
 	/*
 	 * We allocate pcie_link_state for the component on the upstream

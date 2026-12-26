@@ -13,6 +13,7 @@
 /dts-v1/;
 
 #include "t8132.dtsi"
+#include "t8132-aurora.dtsi"
 #include "t8132-desktop.dtsi"
 #include "t8132-atc23.dtsi"
 #include "t8132-hdmi-pcon.dtsi"
@@ -701,16 +702,10 @@
  * with no valid root and none is enabled. The managed radio contract only
  * admits a SID16 left in its static bypass or disabled, so the DART would
  * refuse the handover (-EBUSY) and port 0 would never probe. Linux owns the
- * radio DART and trains port 0 itself instead.
+ * radio DART and trains port 0 itself instead, so t8132-managed-radio.dtsi is
+ * not included here.
  */
-&dart_apcie0 {
-	/delete-property/ apple,managed-sids;
-	/delete-property/ apple,sid16-page;
-	/delete-property/ apple,dma-range;
-};
-
 &pcie0 {
-	/delete-property/ apple,managed-sids;
 	/* ADT mapper-apcie2 maps the Ethernet requester to DART2 stream 1. */
 	iommu-map = <0x100 &dart_apcie0 1 2>,
 		    <0x200 &dart_apcie2 1 1>;
@@ -871,11 +866,6 @@
 
 &ave {
 	status = "okay";
-};
-
-/* The J773g ADT has no DP855 on spi4. */
-&spi4 {
-	/delete-node/ panel-timing-controller@0;
 };
 
 #include "t8132-j713-j715-dpaudio.dtsi"

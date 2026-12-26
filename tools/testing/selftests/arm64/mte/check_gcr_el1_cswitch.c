@@ -38,7 +38,7 @@ void *execute_thread(void *x)
 
 	prctl_tag_mask = rand() & 0xffff;
 
-	if (prctl_tag_mask % 2)
+	if (prctl_tag_mask % 2 || !mte_async_supported())
 		prctl_tcf = PR_MTE_TCF_SYNC;
 	else
 		prctl_tcf = PR_MTE_TCF_ASYNC;
@@ -133,6 +133,9 @@ int main(int argc, char *argv[])
 
 	ksft_print_header();
 	ksft_set_plan(1);
+
+	/* Probe before there are threads: they only read the result. */
+	mte_async_supported();
 
 	evaluate_test(mte_gcr_fork_test(),
 		"Verify that GCR_EL1 is set correctly on context switch\n");

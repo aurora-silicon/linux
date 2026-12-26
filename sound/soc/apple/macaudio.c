@@ -187,14 +187,6 @@ struct macaudio_platform_cfg {
 	/* The speaker links' DAI format, if not dai_fmt */
 	unsigned int spk_dai_fmt;
 	/*
-	 * Policy, not a hardware fact: a ceiling on each amp's level from the
-	 * ADT, for a machine whose speaker-config rows have not been read on
-	 * real hardware yet. The amp then runs at the lower of its row and
-	 * this value, never above the gain the driver gave it before. Zero:
-	 * no ceiling, the ADT row alone.
-	 */
-	int gain_policy_max;
-	/*
 	 * The speakers can only be fed from the secondary front-end: each
 	 * front-end owns the DMA channel of one serializer (AOP-fed models).
 	 */
@@ -1161,6 +1153,11 @@ static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 			 * for the next resume.
 			 */
 			macaudio_vlimit_unlock(ma, false);
+			if (ma->cfg->amp == AMP_MAX98360A) {
+				/* Samples converted during the partial ramp must not play */
+				atomic_inc(&ma->sw_gain_lock_epoch);
+				schedule_work(&ma->sw_gain_stop_work);
+			}
 			return;
 		}
 		if (!unlock && ma->cfg->amp == AMP_MAX98360A) {
@@ -3004,16 +3001,6 @@ static int macaudio_tas5770_level(struct device_node *amp)
 }
 
 /*
- * The amp level after the machine's policy ceiling (gain_policy_max), if it
- * has one. Errors and levels at or below the ceiling pass through.
- */
-static int macaudio_amp_level_policy(const struct macaudio_platform_cfg *cfg, int level)
-{
-	return cfg->gain_policy_max && level > cfg->gain_policy_max ?
-		cfg->gain_policy_max : level;
-}
-
-/*
  * A fixed ceiling holds only at the amp level it was computed for.
  */
 static bool macaudio_amp_level_allowed(const struct macaudio_platform_cfg *cfg, int level)
@@ -3085,11 +3072,6 @@ static int macaudio_limit_amp_levels(struct snd_soc_card *card)
 		level = tas ? macaudio_tas5770_level(np) : macaudio_sn012776_level(np);
 		if (level < 0)
 			return dev_err_probe(card->dev, level, "%pOF: no amp level\n", np);
-		if (macaudio_amp_level_policy(ma->cfg, level) != level) {
-			dev_info(card->dev, "%pOF: amp level %d from the ADT, held at the policy ceiling %d\n",
-				 np, level, ma->cfg->gain_policy_max);
-			level = ma->cfg->gain_policy_max;
-		}
 		snprintf(name, sizeof(name), "%s%sAmp Gain Volume",
 			 component->name_prefix ?: "",
 			 component->name_prefix ? " " : "");
@@ -5043,15 +5025,8 @@ static struct macaudio_platform_cfg macaudio_j274_cfg = {
 	true,	AMP_TAS5770,	SPKR_1W,	false,	-20,
 };
 
-/*
- * gain_policy_max 15 is the cap this driver gave the J293 before the gains
- * came from the ADT, not a value read from the Mac. Nobody has read a
- * J293's four speaker-config rows on hardware yet, so no J293 amp runs above
- * its old gain. Drop it once a J293 owner has posted the rows.
- */
 static struct macaudio_platform_cfg macaudio_j293_cfg = {
 	true,	AMP_TAS5770,	SPKR_2W,	true,	-20,
-	.gain_policy_max = 15,
 };
 
 static struct macaudio_platform_cfg macaudio_j313_cfg = {
@@ -5444,6 +5419,18 @@ static struct macaudio_platform_cfg macaudio_j616_jack_cfg = {
 	.route_only_fes = BIT(1),
 };
 
+/*
+ * J804, J833ct (T8152) and J873s (T6050): the J873g's and J775c's jack on a
+ * card without speakers. The speakers are not described there and the second
+ * front-end only satisfies the fixed routes, so the card has the jack's PCM
+ * device and no other.
+ */
+static struct macaudio_platform_cfg macaudio_j873_jack_cfg = {
+	.fe_dai_names = { "j873-pcm-0", "j873-pcm-1", "j873-pcm-2" },
+	.dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_IB_NF,
+	.route_only_fes = BIT(1),
+};
+
 static struct macaudio_platform_cfg macaudio_fallback_cfg = {
 	false,	AMP_NONE,	SPKR_NONE,	false,	0,
 };
@@ -5548,6 +5535,10 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	{ .compatible = "apple,j773g-macaudio", .data = &macaudio_j773g_cfg },
 	/* j873    AID48   sn012776    15      1x 1W    (AOP-fed, no V/I sense) */
 	{ .compatible = "apple,j873-macaudio", .data = &macaudio_j873_cfg },
+	/* j873s, j804, j833ct - cs42l84  -       the jack only (AOP-fed) */
+	{ .compatible = "apple,j873s-macaudio-jack", .data = &macaudio_j873_jack_cfg },
+	{ .compatible = "apple,j804-macaudio-jack", .data = &macaudio_j873_jack_cfg },
+	{ .compatible = "apple,j833ct-macaudio-jack", .data = &macaudio_j873_jack_cfg },
 	/* j775c   -       sn012776    -       1x 1W    (AOP-fed, no sense: speaker off) */
 	{ .compatible = "apple,j775c-macaudio", .data = &macaudio_j775_cfg },
 	/* j775d   -       sn012776    -       1x 1W    (AOP-fed, no sense: speaker off) */

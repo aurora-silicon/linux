@@ -355,9 +355,43 @@ static void h17p_interchange_policy_test(struct kunit *test)
 
 	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
 	KUNIT_EXPECT_TRUE(test, dcp_supports_interchange(dcp));
+
+	/* The T8140 external pipe runs the firmware 27 ABI but is linear-only. */
+	dcp->camera_ind.has_surf = false;
+	clear_bit(1, dcp->iomfb_surfaces);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.linear_scanout_only = true;
+	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+	dcp->hw.supports_interchange = true;
+	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+}
+
+/* A pipe that cannot blend keeps surface 0 only, whatever the device tree lists. */
+static void h17p_single_full_frame_surfaces_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	/* apple,iomfb-surfaces = <1 1 0 0>, as on the T8140 dcpext */
+	set_bit(0, dcp->iomfb_surfaces);
+	set_bit(1, dcp->iomfb_surfaces);
+	dcp_limit_iomfb_surfaces(dcp);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(dcp->iomfb_surfaces, DCP_MAX_PLANES), 2);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_TRUE(test, dcp_scaling_supported(dcp));
+
+	dcp->hw.single_full_frame = true;
+	dcp_limit_iomfb_surfaces(dcp);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, dcp->iomfb_surfaces));
+	KUNIT_EXPECT_EQ(test, bitmap_weight(dcp->iomfb_surfaces, DCP_MAX_PLANES), 1);
+	/* Underscan and aspect scaling would shrink the image below the frame. */
+	KUNIT_EXPECT_FALSE(test, dcp_scaling_supported(dcp));
 }
 
 static struct kunit_case h17p_present_cases[] = {
+	KUNIT_CASE(h17p_single_full_frame_surfaces_test),
 	KUNIT_CASE(h17p_surface_wire_test),
 	KUNIT_CASE(h17p_interchange_surface_wire_test),
 	KUNIT_CASE(h17p_surface_element_geometry_hw_data_test),

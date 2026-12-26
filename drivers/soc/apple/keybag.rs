@@ -93,6 +93,13 @@ impl NoStoredKeyBag {
     pub(crate) fn slot(&self) -> Slot {
         self.slot
     }
+
+    #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+    pub(crate) fn for_test() -> Self {
+        NoStoredKeyBag {
+            slot: Slot::Identity,
+        }
+    }
 }
 
 pub(crate) struct StoredKeyBag {

@@ -2110,7 +2110,18 @@ static int __maybe_unused tb_xdomain_suspend(struct device *dev)
 
 static int __maybe_unused tb_xdomain_resume(struct device *dev)
 {
-	start_handshake(tb_to_xdomain(dev));
+	struct tb_xdomain *xd = tb_to_xdomain(dev);
+
+	/*
+	 * The domain's noirq resume removes a host that went away during the
+	 * sleep, but unregisters it only later. Queuing @state_work here would
+	 * leave its timer pending in freed memory.
+	 */
+	mutex_lock(&xd->lock);
+	if (!xd->removing)
+		start_handshake(xd);
+	mutex_unlock(&xd->lock);
+
 	return 0;
 }
 

@@ -105,7 +105,8 @@ def main():
             bodies['isp_submit_buffers'] = function(old, 'isp_submit_buffers')
     if args.suite == 'returns':
         bodies = {n: function(inputs['isp-v4l2.c'], n) for n in
-                  ['apple_isp_stream_broken', 'isp_returned_surface',
+                  ['apple_isp_stream_broken', 'apple_isp_resume_broken',
+                   'isp_returned_surface',
                    'ipc_bt_handle', 'isp_submit_buffers',
                    'apple_isp_start_streaming', 'apple_isp_stop_streaming_hw',
                    'apple_isp_stop_streaming', 'isp_vb2_release_buffers',

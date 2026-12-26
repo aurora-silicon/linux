@@ -46,7 +46,7 @@ PRELUDE = r'''
 typedef uint32_t u32;
 typedef uint64_t u64;
 struct clk { int refs; };
-struct device { void *data; int refs; bool active, rpm; };
+struct device { void *data; int refs; bool active, rpm; void *of_node; };
 struct platform_device { struct device dev; };
 struct pwm_chip { struct device *parent; void *data; const void *ops; };
 struct pwm_device { int unused; };
@@ -75,6 +75,8 @@ static int clk_prepare_enable(struct clk *c) {
 }
 static void clk_disable_unprepare(struct clk *c) { assert(c->refs == 1); --c->refs; }
 static u64 clk_get_rate(struct clk *c) { return 24000000; }
+static bool of_property_read_bool(const void *np, const char *name) { return false; }
+static void msleep(unsigned int ms) { (void)ms; }
 static void pm_runtime_get_noresume(struct device *d) { ++d->refs; }
 static void pm_runtime_put_noidle(struct device *d) { assert(d->refs > 0); --d->refs; }
 static int pm_runtime_resume_and_get(struct device *d) {
@@ -230,7 +232,8 @@ def main():
         source = source.replace(old, '\tif (driving && !fpwm->enabled)\n\t\t; /* missing output reference */', 1)
     defines = '\n'.join(re.findall(r'^#define APPLE_PWM_.*$', source, re.M))
     struct = re.search(r'struct apple_pwm \{.*?\n\};', source, re.S).group()
-    callbacks = '\n'.join(function(source, name) for name in (
+    helpers = ('apple_pwm_needs_enable_pulse',) if 'apple_pwm_needs_enable_pulse(' in source else ()
+    callbacks = '\n'.join(function(source, name) for name in helpers + (
         'to_apple_pwm', 'apple_pwm_apply', 'apple_pwm_get_state',
         'apple_pwm_runtime_suspend', 'apple_pwm_runtime_resume',
         'apple_pwm_runtime_disable', 'apple_pwm_probe'))

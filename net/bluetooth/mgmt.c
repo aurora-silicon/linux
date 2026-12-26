@@ -723,7 +723,7 @@ static u32 get_supported_phys(struct hci_dev *hdev)
 			supported_phys |= MGMT_PHY_LE_2M_RX;
 		}
 
-		if (hdev->le_features[1] & HCI_LE_PHY_CODED) {
+		if (le_coded_capable(hdev)) {
 			supported_phys |= MGMT_PHY_LE_CODED_TX;
 			supported_phys |= MGMT_PHY_LE_CODED_RX;
 		}
@@ -1052,7 +1052,10 @@ static void rpa_expired(struct work_struct *work)
 	hci_cmd_sync_queue(hdev, rpa_expired_sync, NULL, NULL);
 }
 
-static int set_discoverable_sync(struct hci_dev *hdev, void *data);
+static int discov_off_sync(struct hci_dev *hdev, void *data)
+{
+	return hci_update_discoverable_sync(hdev);
+}
 
 static void discov_off(struct work_struct *work)
 {
@@ -1072,7 +1075,7 @@ static void discov_off(struct work_struct *work)
 	hci_dev_clear_flag(hdev, HCI_DISCOVERABLE);
 	hdev->discov_timeout = 0;
 
-	hci_cmd_sync_queue(hdev, set_discoverable_sync, NULL, NULL);
+	hci_cmd_sync_queue(hdev, discov_off_sync, NULL, NULL);
 
 	mgmt_new_settings(hdev);
 

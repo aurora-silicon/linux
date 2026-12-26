@@ -1373,6 +1373,16 @@ void dpm_complete(pm_message_t state)
 }
 
 /**
+ * dpm_resume_complete - Complete system transition after dpm_resume().
+ * @state: PM transition of the system being carried out.
+ */
+void dpm_resume_complete(pm_message_t state)
+{
+	pm_restore_gfp_mask();
+	dpm_complete(state);
+}
+
+/**
  * dpm_resume_end - Execute "resume" callbacks and complete system transition.
  * @state: PM transition of the system being carried out.
  *
@@ -1382,8 +1392,7 @@ void dpm_complete(pm_message_t state)
 void dpm_resume_end(pm_message_t state)
 {
 	dpm_resume(state);
-	pm_restore_gfp_mask();
-	dpm_complete(state);
+	dpm_resume_complete(state);
 }
 EXPORT_SYMBOL_GPL(dpm_resume_end);
 

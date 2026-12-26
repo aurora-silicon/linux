@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The four speaker amplifiers of the 13-inch M5 MacBook Air (J813), which the
+ * 15-inch one (J815) has too, next to a second pair of woofers of its own.
+ */
+
+/ {
+	/* The shutdown line (SDZ, low = shutdown) that all speaker amps share. */
+	speaker_sdz: regulator-sn012776-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "sn012776-sdz";
+		gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+/*
+ * Four SN012776: left woofer (0x38), left tweeter, right woofer, right
+ * tweeter. They share the shutdown line and the fault interrupt: a fault in
+ * one amplifier shuts the whole group down. The AOP keeps the speaker bus
+ * running for a while after a stream's end, so they shut down late. The ADT
+ * speaker-config lists them as 0x38, then its speaker1..3 (right
+ * woofer, left tweeter, right tweeter): playback slots 0-3 and V/I
+ * sense in 8-bit slots 0/2, 4/6, 8/10, 12/14 in that order. The sense
+ * returns on two lines, the left pair and the right pair; the woofers
+ * drive the other pair's slots to zero (ADT amp-tx-zd-config, see the
+ * idle masks of the Speaker link in t8142-j813-audio.dtsi). The
+ * firmware's speaker frame is 250 BCLKs of 12 MHz (ADT audio-speaker
+ * stream), which the amplifiers' ratio detection rejects.
+ */
+&i2c3 {
+	speaker_left_woofer: codec@38 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x38>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		apple,deferred-shutdown;
+		interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer";
+		ti,imon-slot-no = <2>;
+		ti,vmon-slot-no = <0>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_left_tweeter: codec@39 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x39>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		apple,deferred-shutdown;
+		interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Tweeter";
+		ti,imon-slot-no = <10>;
+		ti,vmon-slot-no = <8>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_right_woofer: codec@3b {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3b>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		apple,deferred-shutdown;
+		interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer";
+		ti,imon-slot-no = <6>;
+		ti,vmon-slot-no = <4>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_right_tweeter: codec@3c {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3c>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		apple,deferred-shutdown;
+		interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Tweeter";
+		ti,imon-slot-no = <14>;
+		ti,vmon-slot-no = <12>;
+		ti,bclk-ratio = <250>;
+	};
+};
+
+&aop_audio {
+	apple,speaker-amps = <4>;
+};
+
+/ {
+	sound {
+		dai-link@1 {
+			/*
+			 * Codecs in ADT speaker-config order, so that macaudio
+			 * gives them playback slots 0-3 as macOS does (left
+			 * channels in slots 0 and 2, right in 1 and 3).
+			 */
+			codec {
+				sound-dai = <&speaker_left_woofer>, <&speaker_right_woofer>,
+					    <&speaker_left_tweeter>, <&speaker_right_tweeter>;
+			};
+		};
+	};
+};

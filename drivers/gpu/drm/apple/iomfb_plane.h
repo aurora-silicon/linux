@@ -62,15 +62,19 @@ enum dcp_colorspace {
  * default SDR output is sRGB (BT.709 primaries); on firmware 27 the display
  * coprocessor maps a BT.709-tagged surface into the panel's gamut, as macOS
  * tags its SDR desktop on these panels. Older firmware keeps the panel's own
- * primaries (P3-D65), which it shows unconverted. External displays and YCbCr
- * surfaces keep their tag; the HDR paths re-tag what they encode later.
+ * primaries (P3-D65), which it shows unconverted. A firmware-27 desktop that
+ * draws natively in Display P3 can opt into the older pass-through behaviour
+ * with the fw27_panel_p3_passthrough module option. External displays and
+ * YCbCr surfaces keep their tag; the HDR paths re-tag what they encode later.
  */
-static inline u32 dcp_panel_sdr_colorspace(bool internal, bool fw27, bool yuv, u32 colorspace)
+static inline u32 dcp_panel_sdr_colorspace(bool internal, bool fw27, bool yuv,
+					   u32 colorspace, bool p3_passthrough)
 {
 	if (!internal || yuv)
 		return colorspace;
-	if (fw27 && (colorspace == DCP_COLORSPACE_UNSPECIFIED ||
-		     colorspace == DCP_COLORSPACE_P3_D65))
+	if (fw27 && !p3_passthrough &&
+	    (colorspace == DCP_COLORSPACE_UNSPECIFIED ||
+	     colorspace == DCP_COLORSPACE_P3_D65))
 		return DCP_COLORSPACE_BT709;
 	if (colorspace == DCP_COLORSPACE_UNSPECIFIED)
 		return DCP_COLORSPACE_P3_D65;

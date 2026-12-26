@@ -157,8 +157,11 @@
 	};
 
 };
-/* Only the three router LSTX pins are available to GPIO clients. */
-&pinctrl_aop { gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>; };
+/*
+ * Only the HDMI converter's hotplug (14) and the three router LSTX pins are available to GPIO
+ * clients. Pin 15, the converter's force-dpfu, stays reserved.
+ */
+&pinctrl_aop { gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>; };
 
 /* ATC0 router and PCIe tunnel. */
 &ps_atc0_cio {

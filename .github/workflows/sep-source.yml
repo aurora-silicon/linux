@@ -31,6 +31,7 @@ concurrency:
 jobs:
   source:
     runs-on: ${{ github.repository == 'aurora-silicon/linux' && 'do-aurora-x64-16x32' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,6 +104,38 @@ jobs:
           python3 -m unittest discover -s tools/aurora-sep/tests -p test_collect_handover.py -v
           python3 -m unittest discover -s tools/aurora-sep/tests -p test_touchid_package.py -v
           python3 -m unittest discover -s tools/aurora-sep/tests -p test_root_staging.py -v
+      - name: Install vercmp, zstd and bsdtar
+        run: |
+          if command -v vercmp && command -v zstd && command -v bsdtar; then exit 0; fi
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/' | \
+              sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          fi
+          sudo apt-get update -q -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+          # vercmp is in makepkg.
+          sudo apt-get install -y -q --no-install-recommends -o Acquire::Retries=3 libarchive-tools makepkg zstd
+      # Every file in tests/, so a new one needs no line here; the ones named above run again. Not test_t[0-9]*: those
+      # read the device trees, which are not checked out here, and tools/asahi/run-host-tests.py runs them.
+      - name: Run every tools/aurora-sep test
+        run: |
+          run_one() {
+            log=$RUNNER_TEMP/${1##*/}.log
+            case $1 in
+              *.sh) sh "$1" ;;
+              */tests/test_*) python3 -m unittest discover -s "${1%/*}" -p "${1##*/}" ;;
+              *) python3 "$1" ;;
+            esac > "$log" 2>&1 || { echo "FAIL $1"; cat "$log"; return 1; }
+            echo "ok $1: $(tail -n 1 "$log")"
+          }
+          export -f run_one
+          cd tools/aurora-sep
+          # Some tests send Ctrl-C to what they start: that must work even if the runner itself ignores it.
+          printf '%s\n' tests/test_[!t]*.py tests/test_t[!0-9]*.py keys/tests/*.py \
+            recipes/mesa-m3/tests/test-{system-provider.py,session-env.sh,udev-rule.sh,uwsm.sh} |
+            xargs -P "$(nproc)" -I{} env --default-signal=INT bash -c 'cd ../.. && run_one tools/aurora-sep/{}'
 
   dwc3-atc-compile:
     name: DWC3/ATC

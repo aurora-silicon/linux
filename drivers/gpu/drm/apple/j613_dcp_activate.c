@@ -316,10 +316,21 @@ enum {
 	J613_NR_NODES,
 };
 
+static const struct of_device_id t8122_25g83_pmp_report_match[] = {
+	{ .compatible = "apple,t8122-pmp-25g83-report" },
+	{ .compatible = "apple,j613-25g83-pmp-report" },
+	{}
+};
+
+static bool t8122_25g83_pmp_report_compatible(const struct device_node *np)
+{
+	return np && of_match_node(t8122_25g83_pmp_report_match, np);
+}
+
 /*
  * The node named by the single entry of @list in @np, if it is compatible
- * with @compat and, for a DART (@stream >= 0), is that DART's stream @stream.
- * Returns NULL otherwise.
+ * with @compat (when non-NULL) and, for a DART (@stream >= 0), is that DART's
+ * stream @stream. Returns NULL otherwise.
  */
 static struct device_node *j613_target(const struct device_node *np,
 				       const char *list, const char *cells,
@@ -332,7 +343,7 @@ static struct device_node *j613_target(const struct device_node *np,
 		return NULL;
 	if (args.args_count != (stream < 0 ? 0 : 1) ||
 	    (stream >= 0 && args.args[0] != (u32)stream) ||
-	    !of_device_is_compatible(args.np, compat)) {
+	    (compat && !of_device_is_compatible(args.np, compat))) {
 		of_node_put(args.np);
 		return NULL;
 	}
@@ -371,8 +382,11 @@ static void j613_resolve(struct device_node **nodes)
 	nodes[J613_PMP] = pmp;
 	if (!pmp)
 		return;
-	nodes[J613_PMP_REPORT] = j613_target(pmp, "apple,pmp-report", NULL, -1,
-					     "apple,j613-25g83-pmp-report");
+	nodes[J613_PMP_REPORT] = j613_target(pmp, "apple,pmp-report", NULL, -1, NULL);
+	if (nodes[J613_PMP_REPORT] && !t8122_25g83_pmp_report_compatible(nodes[J613_PMP_REPORT])) {
+		of_node_put(nodes[J613_PMP_REPORT]);
+		nodes[J613_PMP_REPORT] = NULL;
+	}
 	nodes[J613_PMP_DART] = j613_target(pmp, "iommus", "#iommu-cells", 0,
 					   "apple,t8122-dart");
 	nodes[J613_PMP_MBOX] = j613_target(pmp, "mboxes", "#mbox-cells", -1,
@@ -508,7 +522,7 @@ static int __init j613_external_gate(struct device_node *display)
 		goto out;
 	reason = "PMP report compatible";
 	report = of_get_parent(nodes[4]);
-	if (!report || !of_device_is_compatible(report, "apple,j613-25g83-pmp-report"))
+	if (!t8122_25g83_pmp_report_compatible(report))
 		goto out;
 	reason = "DISPEXT CPU power domain";
 	cpu = of_parse_phandle(ext, "power-domains", 0);

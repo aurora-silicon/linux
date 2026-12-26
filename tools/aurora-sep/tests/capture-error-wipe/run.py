@@ -39,7 +39,10 @@ def main():
             raise SystemExit('Fixture constant differs from production: ' + name)
     start = text.index('pub(crate) struct Capture(')
     end = text.index('pub(crate) fn read_capture(', start)
-    production = (function(text, 'fn crc16_ansi(') + '\n' + text[start:end] +
+    helpers = [function(text, 'fn crc16_ansi(')]
+    if 'fn wipe_bytes(' in text and 'fn wipe_bytes(' not in text[start:end]:
+        helpers.append(function(text, 'fn wipe_bytes('))
+    production = ('\n'.join(helpers) + '\n' + text[start:end] +
                   function(text, 'pub(crate) fn read_capture('))
     harness = header + '\n' + production + '\n' + (here / 'cases.rs').read_text()
     with tempfile.TemporaryDirectory(prefix='sep-capture-regression-') as name:

@@ -577,13 +577,18 @@ static void mt_startup_work(struct work_struct *work)
 		 * calibration and TX-free remain alive until ownership is retired.
 		 */
 		if (m->netdev) {
-			mt_disconnect(m->wiphy, m->netdev, WLAN_REASON_DEAUTH_LEAVING);
+			mt_disconnect_for_pass(m);
 			/* Prefer natural completion: CID1b has no guaranteed stop ACK.
 			 * reg_pending prevents another band batch being submitted.
+			 * Wait for the longest batch: one that is cut short leaves
+			 * its sequence behind, and the pass fails until its end.
 			 */
 			if (READ_ONCE(m->scan_request) || READ_ONCE(m->retired_scan_seq))
-				wait_for_completion_timeout(&m->scan_done, msecs_to_jiffies(5000));
-			mt_abort_scan(m->wiphy, &m->wdev);
+				wait_for_completion_timeout(&m->scan_done,
+							    msecs_to_jiffies(MT7932_SCAN_BATCH_MS));
+			/* A scan whose batch ended is held for after the pass. */
+			flush_work(&m->scan_finish_work);
+			mt_abort_active_scan(m);
 			flush_work(&m->scan_finish_work);
 			flush_work(&m->cal_work);
 		}
@@ -623,8 +628,14 @@ static void mt_startup_work(struct work_struct *work)
 		spin_lock_irqsave(&m->response_lock, flags);
 		if (!ret && (m->stopping || m->link_failed || m->cal_state.error))
 			ret = m->cal_state.error ?: -EIO;
-		if (ret && submitted)
+		if (ret && submitted) {
 			WRITE_ONCE(m->policy_failed, true);
+			/* The firmware holds half a country. Not when the first
+			 * pass of a load fails, which would restart it forever.
+			 */
+			if (READ_ONCE(m->rf_ready))
+				mt_request_recovery_locked(m, "a country was only partly loaded");
+		}
 		if (generation == m->reg_generation)
 			m->reg_retryable = ret == -ENOENT && !submitted &&
 				!m->stopping && !m->policy_failed && !m->link_failed &&
@@ -648,6 +659,7 @@ static void mt_startup_work(struct work_struct *work)
 				reg->domain[1], generation, !m->reg_pending);
 		spin_unlock_irqrestore(&m->response_lock, flags);
 next:
+		mt_rf_settled(m);
 		mutex_unlock(&m->command_mutex);
 		if (file.handle)
 			mt_policy_put(m, &file);
@@ -739,11 +751,13 @@ static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request 
 		return;
 	}
 	if (!m->reg_pending &&
-	    ((m->connected && !m->disconnecting) || m->roam_moving) &&
+	    (((m->connected || (m->connecting && !m->connect_held)) &&
+	      !m->disconnecting) || m->roam_moving) &&
 	    mt7932_reg_only_relaxes(&m->reg_desired, &reg) &&
 	    memcmp(&reg, &m->reg_desired, sizeof(reg))) {
-		/* A pass would end the connection, or the move to another AP
-		 * under way, only to permit more than the firmware now allows.
+		/* A pass would end the connection, or the join or move to
+		 * another AP under way, only to permit more than the firmware
+		 * now allows. iwd doesn't repeat a join that failed.
 		 * Keep the stricter applied domain and run the pass once the
 		 * connection has ended.
 		 */
@@ -784,7 +798,7 @@ static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request 
 			mt_data_kick_locked(m);
 			spin_unlock(&m->data_lock);
 		}
-		if (m->connecting) {
+		if (m->connecting && !m->connect_held) {
 			m->connect_error = -ECANCELED;
 			complete(&m->assoc_start);
 			complete(&m->assoc_done);

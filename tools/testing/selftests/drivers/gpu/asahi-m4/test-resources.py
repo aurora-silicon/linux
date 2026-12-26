@@ -37,6 +37,8 @@ graph_source = (production/'graph.rs').read_text()
 # Qualified J713 noncached read/write leaf attributes, pinned independently
 # of the production allocator and page-table implementation.
 private_rw = 0x00c0000000000c8b
+# The PB heap, which only the GPU touches, has the same leaf with the cached attribute.
+heap_rw = 0x00c0000000000c83
 source = r'''
 #![allow(dead_code, unused_imports, private_interfaces)]
 extern crate self as kernel;
@@ -533,8 +535,8 @@ pub mod g16 {
                 device::Device,
                 driver::AsahiDrmDevice,
                 g16::{budget::Budget, object::Factory, pools::{PbEpoch, Pools}, slots::Slots, vm::{MockVm, VmState}},
-                sync::{Arc, CondVar, Mutex, SetOnce},
-                EINVAL, KVec, Result,
+                sync::{Arc, CondVar, CondVarTimeoutResult, Mutex, SetOnce},
+                E2BIG, EBUSY, EINVAL, EIO, ERESTARTSYS, GFP_KERNEL, KVec, Result,
             };
             use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -571,6 +573,8 @@ pub mod g16 {
                 closed: AtomicBool,
                 active_render_passes: AtomicU32,
                 render_idle_since_ns: AtomicU64,
+                factory: Factory,
+                budget: Arc<Budget>,
                 shared: Arc<Shared>,
             }
             impl Standby {
@@ -591,6 +595,8 @@ pub mod g16 {
                         closed: AtomicBool::new(false),
                         active_render_passes: AtomicU32::new(0),
                         render_idle_since_ns: AtomicU64::new(0),
+                        factory: Factory,
+                        budget: Budget::new().unwrap(),
                         shared,
                     }
                 }
@@ -644,6 +650,8 @@ pub mod g16 {
                     closed: AtomicBool::new(false),
                     active_render_passes: AtomicU32::new(credits),
                     render_idle_since_ns: AtomicU64::new(0),
+                    factory: Factory,
+                    budget: Budget::new().unwrap(),
                     shared: shared.clone(),
                 }, 0).unwrap();
                 let (vm, released) = MockVm::tracked(cache.clone());
@@ -822,6 +830,194 @@ pub mod g16 {
                 cache.release_reserved(1, 512);
                 assert_eq!(cache.standby.lock().epochs.len(), 0);
             }
+
+            std::thread_local! {
+                // Runs in `Cache::prepare()`'s reservation loop with the pool unlocked, before it allocates.
+                static ON_ALLOC: core::cell::RefCell<Option<Box<dyn FnMut(&Cache)>>> =
+                    const { core::cell::RefCell::new(None) };
+            }
+            #[derive(Default)]
+            struct Status(AtomicU32);
+            impl Status {
+                fn get(&self) -> u32 {
+                    self.0.load(Ordering::Acquire)
+                }
+            }
+            impl Cache {
+                fn on_alloc(&self) {
+                    ON_ALLOC.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().as_mut() {
+                            hook(self);
+                        }
+                    });
+                }
+                /// The reservation loop of the production `Cache::prepare()`.
+                fn prepare_standby(
+                    &self,
+                    vm: &Arc<VmState>,
+                    vm_status: &Status,
+                    render: bool,
+                    render_count: u32,
+                    target_heap_blocks: u32,
+                ) -> Result {
+                    __PREPARE_STANDBY__
+                    Ok(())
+                }
+            }
+
+            fn pool_of(epochs: usize, reserved: u32) -> Arc<Cache> {
+                let shared = Arc::new(Shared::default(), 0).unwrap();
+                let cache = Arc::new(Cache::test_new(shared), 0).unwrap();
+                let vm = crate::resources::vm(342);
+                let mut res = Budget::try_reserve(&cache.budget, epochs as u32).unwrap();
+                // `Cache::new()` allocates room for every permit.
+                cache.standby.lock().epochs =
+                    KVec::with_capacity(crate::g16::budget::LIMIT as usize, 0).unwrap();
+                for _ in 0..epochs {
+                    let credit = res.take().unwrap();
+                    let epoch = PbEpoch::new_for(&Factory, &vm, credit, Some(512)).unwrap();
+                    cache.standby.lock().push_epoch(epoch);
+                }
+                cache.standby.lock().add_reserved(512, reserved);
+                cache
+            }
+
+            fn reserve(cache: &Cache, count: u32) -> Result {
+                let vm = crate::resources::vm(341);
+                cache.prepare_standby(&vm, &Status::default(), true, count, 512)
+            }
+
+            fn wait_until(what: &str, done: impl Fn() -> bool) {
+                let start = std::time::Instant::now();
+                while !done() {
+                    assert!(start.elapsed().as_secs() < 5, "{what}");
+                    std::thread::yield_now();
+                }
+            }
+
+            #[test]
+            fn multi_render_reservation_finishes_while_surplus_is_trimmed() {
+                // 100 reserved, 7 surplus: 8 renders are one epoch short, and each trimmed epoch
+                // takes the place of the one just allocated.
+                let cache = pool_of(107, 100);
+                let mut passes = 0;
+                ON_ALLOC.set(Some(Box::new(move |cache: &Cache| {
+                    passes += 1;
+                    assert!(passes <= 8, "prepare lost epochs to the trim");
+                    let mut s = cache.standby.lock();
+                    if s.epochs.len() > (s.reserved as usize).max(SPARE_EPOCHS) {
+                        drop(s.pop_evictable(None));
+                    }
+                })));
+                reserve(&cache, 8).unwrap();
+                ON_ALLOC.set(None);
+                let s = cache.standby.lock();
+                assert_eq!((s.reserved, s.reserved_for(512), s.epochs.len()), (108, 108, 108));
+            }
+
+            // The mock tracks an epoch's mapping per thread: only the second submission, which
+            // creates and drops none, runs on another one.
+            #[test]
+            fn waiting_for_standby_room_holds_no_fresh_epochs() {
+                let cache = pool_of(156, 156);
+                let mut passes = 0;
+                ON_ALLOC.set(Some(Box::new(move |cache: &Cache| {
+                    passes += 1;
+                    if passes == 1 {
+                        // Another submission takes the room while this one allocates its epochs.
+                        cache.standby.lock().add_reserved(512, 1);
+                    }
+                })));
+                std::thread::scope(|scope| {
+                    let (standby, budget) = (&cache.standby, &cache.budget);
+                    let other = scope.spawn(|| {
+                        wait_until("prepare must wait for room", || standby.lock().waiters == 1);
+                        let free = Budget::try_reserve(budget, 100).is_ok();
+                        cache.release_reserved(1, 512);
+                        free
+                    });
+                    reserve(&cache, 100).unwrap();
+                    assert!(other.join().unwrap(), "prepare waited with fresh epochs");
+                });
+                ON_ALLOC.set(None);
+                assert_eq!(cache.standby.lock().reserved, 256);
+            }
+
+            #[test]
+            fn waiting_for_permits_holds_no_fresh_epochs() {
+                let cache = pool_of(107, 100);
+                let rest = Arc::new(Mutex::new(None), 0).unwrap();
+                let (mut passes, hook_rest) = (0, rest.clone());
+                ON_ALLOC.set(Some(Box::new(move |cache: &Cache| {
+                    passes += 1;
+                    if passes == 1 {
+                        // Makes the first allocation fall one epoch short.
+                        drop(cache.standby.lock().pop_evictable(None));
+                    } else if passes == 2 {
+                        // Another submission takes the other permits: 106 in the pool, 1 fresh.
+                        *hook_rest.lock() = Some(Budget::try_reserve(&cache.budget, 149).unwrap());
+                    }
+                })));
+                std::thread::scope(|scope| {
+                    let other = scope.spawn(|| {
+                        wait_until("the other submission must run", || rest.lock().is_some());
+                        let start = std::time::Instant::now();
+                        let mut free = false;
+                        while !free && start.elapsed().as_secs() < 2 {
+                            free = Budget::try_reserve(&cache.budget, 1).is_ok();
+                            std::thread::yield_now();
+                        }
+                        drop(rest.lock().take());
+                        free
+                    });
+                    reserve(&cache, 8).unwrap();
+                    assert!(other.join().unwrap(), "prepare waited with fresh epochs");
+                });
+                ON_ALLOC.set(None);
+                assert_eq!(cache.standby.lock().reserved, 108);
+            }
+
+            #[test]
+            fn failed_reservation_frees_fresh_epochs() {
+                let cache = pool_of(10, 10);
+                ON_ALLOC.set(Some(Box::new(|cache: &Cache| {
+                    cache.closed.store(true, Ordering::Release);
+                })));
+                assert_eq!(reserve(&cache, 4), Err(EIO));
+                ON_ALLOC.set(None);
+                assert_eq!(cache.standby.lock().reserved, 10);
+                assert!(Budget::try_reserve(&cache.budget, 246).is_ok());
+            }
+
+            #[test]
+            fn reservation_replaces_unreserved_epochs_of_another_heap_size() {
+                let cache = pool_of(4, 1);
+                let vm = crate::resources::vm(341);
+                cache.prepare_standby(&vm, &Status::default(), true, 2, 1024).unwrap();
+                let s = cache.standby.lock();
+                assert_eq!((s.reserved_for(512), s.reserved_for(1024)), (1, 2));
+                assert!(s.bound_count(512) + s.bound_count(0) + s.bound_count(1024) >= 3);
+            }
+
+            #[test]
+            fn reserve_with_keeps_unneeded_fresh_epochs_and_changes_nothing_when_short() {
+                let cache = pool_of(3, 2);
+                let vm = crate::resources::vm(343);
+                let budget = crate::g16::budget::Budget::new().unwrap();
+                let mut res = crate::g16::budget::Budget::reserve(&budget, 4).unwrap();
+                let mut fresh = KVec::new();
+                let mut s = cache.standby.lock();
+                assert_eq!(s.reserve_with(&mut fresh, 512, 3), 2);
+                for _ in 0..4 {
+                    let credit = res.take().unwrap();
+                    let epoch = PbEpoch::new_for(&Factory, &vm, credit, Some(512)).unwrap();
+                    fresh.push(epoch, 0).unwrap();
+                }
+                assert_eq!(s.reserve_with(&mut fresh, 512, 6), 1);
+                assert_eq!((s.reserved, s.epochs.len(), fresh.len()), (2, 3, 4));
+                assert_eq!(s.reserve_with(&mut fresh, 512, 3), 0);
+                assert_eq!((s.reserved, s.epochs.len(), fresh.len()), (5, 5, 2));
+            }
         }
     }
     pub mod boot {pub fn eproto()->crate::Error{crate::Error(71)}}
@@ -925,10 +1121,10 @@ pub mod g16 {
         let mut o=Objects::new();let slots=Slots::new().unwrap();let arena=arenas(&mut o);
         let pools=PoolSet::new(&mut o,&g16::object::Factory).unwrap();
         let mut aliases=Vec::new();
-        for a in &o.objects{if let Some(g)=a.gva{assert_eq!(a.client_leaf,Some(__PRIVATE_RW__),"private GPU alias must match qualified J713 NC RW PTE");let base=g-a.offset as u64;assert_eq!(base&0x3fff,0);assert_eq!(a.mapped&0x3fff,0);assert!(base>=0x7000000000);assert!(base+a.mapped as u64<=0x7100000000);aliases.push((base,base+a.mapped as u64));}}
+        for a in &o.objects{if let Some(g)=a.gva{let heap=a.gva==pools.heap().gva;assert_eq!(a.client_leaf,Some(if heap{__HEAP_RW__}else{__PRIVATE_RW__}),"private GPU alias must match qualified J713 NC RW PTE, or the cached one for the PB heap");assert!(!heap||a.data.lock().unwrap().is_empty(),"the cached PB heap must have no CPU mapping");let base=g-a.offset as u64;assert_eq!(base&0x3fff,0);assert_eq!(a.mapped&0x3fff,0);assert!(base>=0x7000000000);assert!(base+a.mapped as u64<=0x7100000000);aliases.push((base,base+a.mapped as u64));}}
         aliases.push((0x1000000000,0x1000010000)); // Per-VM context store.
         aliases.sort();for a in aliases.windows(2){assert!(a[0].1<=a[1].0,"overlap {:x?} {:x?}",a[0],a[1]);}
-        for (k,s) in arena.compute.compute.iter().enumerate(){let u=s.private_uma().unwrap();assert_eq!(s.work.lower_gva.unwrap()&0x3fff,0);assert_eq!(s.work.size,0x2000);assert_eq!(u.pool.size,0x2000000);assert_eq!(u.pool_state.size,0x20000);assert_eq!(u.page_list.size,0x4000);assert_eq!(s.context_store.size,0x40000);assert_eq!(u.pool_state.r32(0).unwrap()as u64 |((u.pool_state.r32(4).unwrap()as u64)<<32),u.pool.gva.unwrap());assert_eq!(pools.allocator_refs_for(k).unwrap().parameter_id,k as u32);}
+        for (k,s) in arena.compute.compute.iter().enumerate(){let u=s.private_uma().unwrap();assert_eq!(s.work.lower_gva.unwrap()&0x3fff,0);assert_eq!(s.work.size,0x2000);assert_eq!(u._pool.size,0x2000000);assert_eq!(u.pool_state.size,0x20000);assert_eq!(u.page_list.size,0x4000);assert_eq!(s.context_store.size,0x40000);assert_eq!(u.pool_state.r32(0).unwrap()as u64 |((u.pool_state.r32(4).unwrap()as u64)<<32),u._pool.gva.unwrap());assert_eq!(pools.allocator_refs_for(k).unwrap().parameter_id,k as u32);}
         // One PB heap per VM, shared by both render allocators.
         assert_eq!(aliases.len(),42);
     }
@@ -1118,7 +1314,7 @@ pub mod g16 {
         }
         for s in arena.compute.compute.iter() {
             let u = s.private_uma().unwrap();
-            for object in [&s.preempt,&u.pool,&u.pool_state,&u.page_list,&s.context_store,&s.aux] {
+            for object in [&s.preempt,&u._pool,&u.pool_state,&u.page_list,&s.context_store,&s.aux] {
                 assert_eq!(object.client_leaf,Some(0x00c0000000000c8b));
                 assert!(object.gva.is_some());
             }
@@ -3771,6 +3967,8 @@ pub mod g16 {
         assert_eq!(tier0.size, 512 * buffer::BLOCK_BYTES as usize);
         assert_eq!(tier1.gva, Some(client::pb_heap(0) + 1024 * buffer::BLOCK_BYTES));
         assert_eq!(tier1.size, 1024 * buffer::BLOCK_BYTES as usize);
+        // The tiler sees one range, so they have the base heap's leaf.
+        assert_eq!((tier0.client_leaf, tier1.client_leaf), (Some(__HEAP_RW__), Some(__HEAP_RW__)));
         assert!(alloc_pb_heap_chunk(&mut o, 512, 0).is_err());
         assert!(alloc_pb_heap_chunk(&mut o, 1024, 1025).is_err());
 
@@ -7117,6 +7315,16 @@ for placeholder, source_text, declaration in (
         method = method.replace('fn take_standby_for(', 'pub(crate) fn take_standby_for(', 1)
     # The host Arc wrapper uses Deref without the kernel's arbitrary self types.
     source = source.replace(placeholder, method.replace('self: &Arc<Self>', '&self'))
+standby_loop = item(item(resources_source, 'pub(crate) fn prepare(\n        self: &Arc<Self>,'),
+                    'if render {\n            if render_count > super::budget::LIMIT {')
+for old, new in (
+    ('super::budget::', 'crate::g16::budget::'),
+    ('vm.status.get()', 'vm_status.get()'),
+    ('StandbyStep::Alloc(missing) => {', 'StandbyStep::Alloc(missing) => { self.on_alloc();'),
+):
+    assert old in standby_loop, old
+    standby_loop = standby_loop.replace(old, new)
+source = source.replace('__PREPARE_STANDBY__', standby_loop)
 source = source.replace('__MAX_PB_HEAP_SIZES__', next(
     line for line in resources_source.splitlines() if line.startswith('const MAX_PB_HEAP_SIZES:')))
 source = source.replace('__SPARE_EPOCHS__', next(
@@ -7386,7 +7594,7 @@ graph_types = '\n'.join(
 ).replace('fn new(', 'pub(crate) fn new(').replace('fn init(', 'pub(crate) fn init(')
 source = source.replace('__GRAPH_TYPES__', graph_types)
 source = source.replace('__ALLOC__',item(graph_source,'pub(crate) fn alloc(')).replace('__ALLOC_WORK__',item(graph_source,'pub(crate) fn alloc_work('))
-source = source.replace('__HW__','\n'.join([module(hw,n) for n in ('client','sizes','engine','tuning','pte')] + [l for l in hw.splitlines() if l.startswith('pub(crate) const PAGE: u64')])).replace('__ROOT__',str(production)).replace('__PRIVATE_RW__',hex(private_rw)+'u64').replace('__CLIENT__', '#[derive(Copy,Clone)]\n'+item(graph_source, 'pub(crate) struct Client {')+'\n'+item(graph_source, 'impl Client {'))
+source = source.replace('__HW__','\n'.join([module(hw,n) for n in ('client','sizes','engine','tuning','pte')] + [l for l in hw.splitlines() if l.startswith('pub(crate) const PAGE: u64')])).replace('__ROOT__',str(production)).replace('__PRIVATE_RW__',hex(private_rw)+'u64').replace('__HEAP_RW__',hex(heap_rw)+'u64').replace('__CLIENT__', '#[derive(Copy,Clone)]\n'+item(graph_source, 'pub(crate) struct Client {')+'\n'+item(graph_source, 'impl Client {'))
 vm_rs = (production/'vm.rs').read_text()
 max_vms_per_file = next(line for line in vm_rs.splitlines() if line.startswith('const MAX_VMS_PER_FILE: u32 = ')).split('=')[1].strip().rstrip(';')
 source = source.replace('__MAX_VMS_PER_FILE__', max_vms_per_file)

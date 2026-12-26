@@ -149,12 +149,13 @@ drm_mock_sched_hw_fence_timeline_name(struct dma_fence *fence)
 
 static void drm_mock_sched_hw_fence_release(struct dma_fence *fence)
 {
-	struct drm_mock_sched_job *job =
-		container_of(fence, typeof(*job), hw_fence);
-
-	hrtimer_cancel(&job->timer);
-
-	/* Containing job is freed by the kunit framework */
+	/*
+	 * The last reference can be dropped while the fence is signaled, from
+	 * the timer callback and with the mock scheduler lock held. Waiting for
+	 * a timer here would deadlock.
+	 *
+	 * Containing job is freed by the kunit framework.
+	 */
 }
 
 static const struct dma_fence_ops drm_mock_sched_hw_fence_ops = {
@@ -225,6 +226,8 @@ mock_sched_timedout_job(struct drm_sched_job *sched_job)
 		return DRM_GPU_SCHED_STAT_NO_HANG;
 	}
 
+	hrtimer_cancel(&job->timer);
+
 	spin_lock_irqsave(&sched->lock, flags);
 	if (!dma_fence_is_signaled_locked(&job->hw_fence)) {
 		list_del(&job->link);
@@ -244,6 +247,9 @@ mock_sched_timedout_job(struct drm_sched_job *sched_job)
 static void mock_sched_free_job(struct drm_sched_job *sched_job)
 {
 	struct drm_mock_sched_job *job = drm_sched_job_to_mock_job(sched_job);
+
+	/* The timer must be idle before the kunit framework frees the job. */
+	hrtimer_cancel(&job->timer);
 
 	dma_fence_put(&job->hw_fence);
 	drm_sched_job_cleanup(sched_job);

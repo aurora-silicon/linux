@@ -1125,17 +1125,31 @@ static void h16_spares_trim(struct ane_h16_session *s, unsigned int count, size_
 	}
 }
 
+static bool h16_spare_holds(const struct ane_fw_surface *spare, const void *data, size_t bytes)
+{
+	return !memcmp(spare->cpu, data, bytes) &&
+	       !memchr_inv((const u8 *)spare->cpu + bytes, 0, spare->size - bytes);
+}
+
+/*
+ * With @data, only memory that already holds exactly those bytes: the H17
+ * firmware can still have what it read at an address before, and asserts in
+ * LOAD when the code there has changed since.
+ */
 static bool h16_take_spare(struct ane_h16_session *s, size_t size, bool write,
-			   struct ane_fw_surface *out)
+			   const void *data, size_t bytes, struct ane_fw_surface *out)
 {
 	unsigned int i;
 
 	for (i = 0; i < s->spare_count; i++) {
 		if (s->spares[i].surface.size != size || s->spares[i].write != write)
 			continue;
+		if (data && !h16_spare_holds(&s->spares[i].surface, data, bytes))
+			continue;
 		*out = h16_spare_remove(s, i);
 		/* Zeroed like new memory; LOAD writes it back after filling it. */
-		memset(out->cpu, 0, size);
+		if (!data)
+			memset(out->cpu, 0, size);
 		return true;
 	}
 	return false;
@@ -1389,12 +1403,14 @@ static void h16_give_back(struct ane_h16_session *s, struct ane_h16_program *p)
 	h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
 }
 
+/* @data: the @bytes the caller will fill the start of the mapping with, or NULL. */
 static int h16_map(struct ane_h16_session *s, size_t size, bool write,
-		   bool unlock_session, struct ane_fw_surface *out)
+		   const void *data, size_t bytes, bool unlock_session,
+		   struct ane_fw_surface *out)
 {
 	int ret = 0;
 
-	if (!h16_take_spare(s, size, write, out)) {
+	if (!h16_take_spare(s, size, write, data, bytes, out)) {
 		if (unlock_session)
 			mutex_unlock(s->lock);
 		ret = s->ops->map(s->ctx, size, write, out);
@@ -1470,7 +1486,7 @@ static int h16_session_surface_create(struct ane_h16_session *s, size_t size,
 		goto free_e;
 	}
 
-	if (!h16_take_spare(s, size, write, &surface)) {
+	if (!h16_take_spare(s, size, write, NULL, 0, &surface)) {
 		if (!ane_h16_surface_has_headroom(size)) {
 			if (!s->spare_count || !h16_can_unmap(s)) {
 				ret = -ENOMEM;
@@ -1797,7 +1813,9 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 				p->ext_ro |= BIT(surf_idx);
 		} else {
 			ret = h16_map(s, p->plan.allocation[i], r->permissions & 2,
-				      unlock_session, &p->regions[i]);
+				      r->file_size ? (const u8 *)snapshot->bytes +
+						     r->file_offset : NULL,
+				      r->file_size, unlock_session, &p->regions[i]);
 			if (ret)
 				return ret;
 			if (r->file_size)
@@ -1816,7 +1834,7 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 	layout->region_count = p->plan.count;
 	for (i = 0; i < ANE_H16_AUX_COUNT; i++) {
 		ret = h16_map(s, ALIGN(aux_size[i], SZ_16K), false,
-			      unlock_session, &p->aux[i]);
+			      aux[i], aux_size[i], unlock_session, &p->aux[i]);
 		if (ret)
 			return ret;
 		memcpy(p->aux[i].cpu, aux[i], aux_size[i]);
@@ -1899,7 +1917,7 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 				} else {
 					ret = h16_map(s, p->plan.allocation[j],
 						      r->permissions & 2,
-						      unlock_session,
+						      NULL, 0, unlock_session,
 						      &bk->surfaces[i]);
 					if (ret)
 						return ret;

@@ -4,22 +4,50 @@
 from pathlib import Path
 import hashlib, json, os, re, shlex, subprocess
 
-# The Type-C display fabric moved from dcp.c to dcp-fabric.c; extract from
-# them as one unit so a function is found whichever file holds it.
+# The Type-C display fabric moved from dcp.c to dcp-fabric*.c, and the external
+# link to dcp-ext-link.c; the ATC PHY's types and register helpers moved from
+# atc.c to atc-internal.h. Extract from each group as one unit so a definition is
+# found whichever file holds it.
+FABRIC_UNITS = (
+    'dcp-fabric-route.c',
+    'dcp-fabric-tunnel.c',
+    'dcp-fabric-hdmi.c',
+    'dcp-fabric-pm.c',
+)
+DCP_UNITS = ('dcp-fabric.c', *FABRIC_UNITS, 'dcp-ext-link.c')
 _read_text = Path.read_text
 
 
 def _read_dcp_unit(self, *args, **kwargs):
     text = _read_text(self, *args, **kwargs)
-    fabric = self.with_name('dcp-fabric.c')
-    if self.name == 'dcp.c' and self.parent.name == 'apple' and fabric.exists():
-        text += '\n' + _read_text(fabric, *args, **kwargs)
+    if self.name == 'dcp.c' and self.parent.name == 'apple':
+        for unit in map(self.with_name, DCP_UNITS):
+            if unit.exists():
+                text += '\n' + _read_text(unit, *args, **kwargs)
+    elif self.name == 'dcp-fabric.c' and self.parent.name == 'apple':
+        for unit in map(self.with_name, FABRIC_UNITS):
+            if unit.exists():
+                text += '\n' + _read_text(unit, *args, **kwargs)
+    internal = self.with_name('atc-internal.h')
+    if self.name == 'atc.c' and self.parent.name == 'apple' and internal.exists():
+        text = _read_text(internal, *args, **kwargs) + '\n' + text
+    # Likewise the CD321x/SN201202x variants, split from tipd/core.c to apple.c.
+    apple = self.with_name('apple.c')
+    if self.name == 'core.c' and self.parent.name == 'tipd' and apple.exists():
+        text += '\n' + _read_text(apple, *args, **kwargs)
     return text
 
 
 Path.read_text = _read_dcp_unit
 
 def block(source, marker):
+    # A function that another unit of the driver calls too is not static.
+    if isinstance(marker, str) and marker.startswith('static ') and marker not in source:
+        for prefix in ('\nVISIBLE_IF_KUNIT ', '\n'):
+            at = source.find(prefix + marker[len('static '):])
+            if at >= 0:
+                marker = at + len(prefix)
+                break
     start = source.index(marker) if isinstance(marker, str) else marker
     opening = source.index('{', start)
     if isinstance(marker, str) and marker.startswith('static ') and '(' in marker:
@@ -168,7 +196,7 @@ def atc_function(source, name):
     The fixed-hub SuperSpeed handover splits helpers out of the functions that the
     fixtures extract; older sources keep that code inline.
     """
-    marker = re.search(r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M)
+    marker = re.search(r'^[a-z][^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M)
     return block(source, marker.start()) + '\n' if marker else ''
 
 
@@ -345,6 +373,8 @@ def fabric_rebalance(dcp):
     loop inline.
     """
     marker = 'static struct apple_dcp_typec_route *\ndcp_typec_rebalance_locked('
+    if marker not in dcp:
+        marker = 'struct apple_dcp_typec_route *\ndcp_typec_rebalance_locked('
     end = dcp.index(marker)
     end += len(block(dcp, end))
     start = dcp.find('struct dcp_rebalance_context {')

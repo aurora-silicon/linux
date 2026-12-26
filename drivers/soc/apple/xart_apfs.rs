@@ -6,6 +6,9 @@
 //! This is deliberately not a general APFS implementation. Unsupported tree
 //! shapes, encryption, fragmented files, and bad metadata fail closed. In
 //! particular, finding an extent does not authorize raw writes to that file.
+//!
+//! Built only when `CONFIG_APPLE_SEP_XART_APFS` is enabled and wired into
+//! `xart_store` through [`crate::xart_store::ExtentResolver`].
 
 use crate::shim;
 use kernel::prelude::*;
@@ -625,6 +628,15 @@ fn locate_io<I: ApfsIo>(file: &I, writes_enabled: bool) -> Result<u64> {
 /// Return the byte offset of the sole contiguous 6 MiB `.gl` file extent.
 pub(crate) fn locate(file: &shim::StoreFile, writes_enabled: bool) -> Result<u64> {
     locate_io(file, writes_enabled)
+}
+
+/// In-kernel APFS [`crate::xart_store::ExtentResolver`] implementation.
+pub(crate) struct ApfsExtentResolver;
+
+impl crate::xart_store::ExtentResolver<shim::StoreFile> for ApfsExtentResolver {
+    fn resolve_extent(&self, file: &shim::StoreFile, writes_enabled: bool) -> Result<u64> {
+        locate(file, writes_enabled)
+    }
 }
 
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]

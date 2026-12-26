@@ -90,6 +90,7 @@ struct cp_panel {
 	spinlock_t lock;
 	wait_queue_head_t wq;
 	struct cp_sm sm;
+	/* Updated under ctl + lock (WRITE_ONCE); read under ctl, lock, or READ_ONCE. */
 	struct capture_privacy_provider *provider;
 	struct list_head handles;
 	/* Provider events, under lock; handled by event under ctl. */
@@ -523,11 +524,12 @@ static void cp_event(struct work_struct *work)
 			spin_lock_irqsave(&panel->lock, flags);
 		}
 	}
-	if (raise != panel->raise_done) {
+	/* Defer a mode raise until any in-flight admission settles in cp_finish(). */
+	if (raise != panel->raise_done && !panel->sm.pending) {
 		panel->raise_done = raise;
 		raised = true;
 		/* Only captures admitted while the mode was off need a confirmation now. */
-		if (panel->sm.uncovered && cp_sm_want(&panel->sm) == panel->sm.active)
+		if (panel->sm.uncovered)
 			rearm |= cp_sm_mode_raised(&panel->sm);
 	}
 	if (ready != panel->ready_done && lit) {
@@ -628,10 +630,10 @@ int capture_privacy_provider_register(struct capture_privacy_provider *p)
 		kref_put(&panel->ref, cp_panel_release);
 		return -EBUSY;
 	}
-	panel->provider = p;
 	/* Dark until the provider says its panel is lit. */
 	spin_lock_irqsave(&panel->lock, flags);
-	panel->lit = false;
+	WRITE_ONCE(panel->provider, p);
+	WRITE_ONCE(panel->lit, false);
 	spin_unlock_irqrestore(&panel->lock, flags);
 	spin_lock_irqsave(&cp_prov_lock, flags);
 	p->priv = panel;
@@ -660,12 +662,14 @@ void capture_privacy_provider_unregister(struct capture_privacy_provider *p)
 		return;
 	scoped_guard(mutex, &panel->ctl) {
 		spin_lock_irqsave(&panel->lock, flags);
-		panel->lit = false;
+		WRITE_ONCE(panel->lit, false);
 		revoked = cp_sm_lost(&panel->sm, cp_revoke_blank());
 		spin_unlock_irqrestore(&panel->lock, flags);
 		cp_revoke(panel, revoked);
 		cp_dark(panel, true);
-		panel->provider = NULL;
+		spin_lock_irqsave(&panel->lock, flags);
+		WRITE_ONCE(panel->provider, NULL);
+		spin_unlock_irqrestore(&panel->lock, flags);
 		panel->rearming = false;
 		/* Admissions waiting on this provider give up now. */
 		wake_up_all(&panel->wq);
@@ -714,7 +718,7 @@ void capture_privacy_output_lost(struct capture_privacy_provider *p)
 	panel = p->priv;
 	if (panel) {
 		spin_lock(&panel->lock);
-		panel->lit = false;
+		WRITE_ONCE(panel->lit, false);
 		panel->lost_seq++;
 		spin_unlock(&panel->lock);
 		wake_up_all(&panel->wq);
@@ -762,7 +766,7 @@ void capture_privacy_output_ready(struct capture_privacy_provider *p)
 	panel = p->priv;
 	if (panel) {
 		spin_lock(&panel->lock);
-		panel->lit = true;
+		WRITE_ONCE(panel->lit, true);
 		panel->ready_seq++;
 		spin_unlock(&panel->lock);
 		cp_queue_event(panel);
@@ -778,7 +782,7 @@ static bool cp_admission_settled(struct cp_panel *panel)
 
 	spin_lock_irqsave(&panel->lock, flags);
 	done = cp_sm_confirmed(&panel->sm) || panel->sm.state == CP_SM_LOST ||
-	       panel->sm.state == CP_SM_OFF || !panel->provider;
+	       panel->sm.state == CP_SM_OFF || !READ_ONCE(panel->provider);
 	spin_unlock_irqrestore(&panel->lock, flags);
 	return done;
 }
@@ -788,19 +792,24 @@ static int cp_finish(struct cp_panel *panel, struct capture_privacy_handle *h, b
 		     enum capture_privacy_cover cover, int err)
 {
 	unsigned long flags;
-	bool admitted;
+	bool admitted, raise_pending;
 
 	spin_lock_irqsave(&panel->lock, flags);
 	admitted = cp_sm_finish(&panel->sm, ok, (enum cp_cover)cover);
+	raise_pending = panel->raise_done != panel->raise_seq;
 	spin_unlock_irqrestore(&panel->lock, flags);
 	if (admitted) {
 		h->cover = cover;
 		list_add_tail(&h->node, &panel->handles);
+		if (raise_pending)
+			cp_queue_event(panel);
 		return 0;
 	}
 	/* Back to what the running captures need (or nothing). */
 	if (panel->provider)
 		cp_show(panel, NULL);
+	if (raise_pending)
+		cp_queue_event(panel);
 	return err ?: -ETIMEDOUT;
 }
 

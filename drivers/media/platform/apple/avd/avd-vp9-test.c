@@ -4,6 +4,7 @@
  */
 
 #include <kunit/test.h>
+#include <linux/unaligned.h>
 #include <media/v4l2-mem2mem.h>
 
 #include "avd.h"
@@ -335,12 +336,62 @@ static void avd_vp9_bad_ref_preserves_state_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, seg_preserved);
 }
 
+static void avd_vp9_max_tiles_walk_test(struct kunit *test)
+{
+	const unsigned int max_tiles = 4 * 16;
+	u8 *buf;
+	u32 *exp_off, *exp_size;
+	u32 pos = 4, offset = 4, size = 0;
+
+	buf = kunit_kzalloc(test, 1024, GFP_KERNEL);
+	exp_off = kunit_kcalloc(test, max_tiles, sizeof(*exp_off), GFP_KERNEL);
+	exp_size = kunit_kcalloc(test, max_tiles, sizeof(*exp_size), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, exp_off);
+	KUNIT_ASSERT_NOT_NULL(test, exp_size);
+
+	for (unsigned int i = 0; i < max_tiles; i++) {
+		u32 tsz = (i % 5) + 1;
+
+		if (i < max_tiles - 1) {
+			put_unaligned_be32(tsz, buf + pos);
+			pos += 4;
+		}
+		exp_off[i] = pos;
+		exp_size[i] = tsz;
+		pos += tsz;
+	}
+
+	for (unsigned int i = 0; i < max_tiles; i++) {
+		KUNIT_ASSERT_EQ(test,
+				avd_vp9_next_tile(buf, pos, i == max_tiles - 1,
+						  &offset, &size),
+				0);
+		KUNIT_EXPECT_EQ(test, offset, exp_off[i]);
+		KUNIT_EXPECT_EQ(test, size, exp_size[i]);
+		KUNIT_EXPECT_LE(test, (u64)offset + size, (u64)pos);
+		offset += size;
+	}
+	KUNIT_EXPECT_EQ(test, offset, pos);
+
+	/* Corrupting a mid-stream tile size word must fail cleanly. */
+	put_unaligned_be32(U32_MAX, buf + exp_off[10] - 4);
+	offset = exp_off[10] - 4;
+	KUNIT_EXPECT_EQ(test, avd_vp9_next_tile(buf, pos, false, &offset, &size),
+			-EINVAL);
+	put_unaligned_be32(0, buf + exp_off[10] - 4);
+	offset = exp_off[10] - 4;
+	KUNIT_EXPECT_EQ(test, avd_vp9_next_tile(buf, pos, false, &offset, &size),
+			-EINVAL);
+}
+
 static struct kunit_case avd_vp9_test_cases[] = {
 	KUNIT_CASE(avd_vp9_frame_fits_test),
 	KUNIT_CASE(avd_vp9_seg_map_size_test),
 	KUNIT_CASE(avd_vp9_try_frame_size_test),
 	KUNIT_CASE_PARAM(avd_vp9_tiling_test, avd_vp9_tiling_gen_params),
 	KUNIT_CASE_PARAM(avd_vp9_tiles_test, avd_vp9_tiles_gen_params),
+	KUNIT_CASE(avd_vp9_max_tiles_walk_test),
 	KUNIT_CASE(avd_vp9_inter_prob_adapt_test),
 	KUNIT_CASE(avd_vp9_error_done_preserves_last_test),
 	KUNIT_CASE(avd_vp9_bad_tiles_preserves_state_test),

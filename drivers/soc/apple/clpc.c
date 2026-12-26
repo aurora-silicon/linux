@@ -169,6 +169,11 @@ enum apple_clpc_rail {
  *	the first. A cluster in the upper half asks on its first busy sample.
  * @map: state of each rail for a busy cluster below 25, 50, 75 and 100
  *	percent of its maximum frequency
+ * @e_cluster_max_capacity: opt-in upper bound on DT capacity-dmips-mhz for
+ *	true efficiency clusters on this SoC to use the gentler low-capacity
+ *	DCS/fabric table and keep the full @sustain streak; 0 disables the
+ *	low-capacity table (leaving M-core and symmetric clusters on @map and
+ *	apple,cpu-busy-floor)
  * @gpu_demand: streaming GPU work requests @gpu
  * @gpu: state of each rail for streaming GPU work
  * @gpu_max: optional per-rail ceiling for DT GPU busy-share ladders when
@@ -212,14 +217,12 @@ enum apple_clpc_rail {
  * @low_power_mw: power (the SMC reading of apple,power-key-id, PHPC by
  *	default) the low-power profile holds the CPU clusters (and, with
  *	apple,low-power-gpu-cap, the GPU) to; 0 for none
- * @high_power_machine: the machine compatible that had High Power mode from
- *	this table before the board DT carried "apple,high-power-mode"; kept so
- *	that a DTB without the property keeps High Power mode. NULL for none
  */
 struct apple_clpc_hw {
 	unsigned int rail[APPLE_CLPC_RAILS];
 	unsigned int sustain;
 	u8 map[APPLE_CLPC_RAILS][APPLE_CLPC_LEVELS];
+	u32 e_cluster_max_capacity;
 	bool gpu_demand;
 	u8 gpu[APPLE_CLPC_RAILS];
 	u8 gpu_max[APPLE_CLPC_RAILS];
@@ -239,7 +242,6 @@ struct apple_clpc_hw {
 	bool idle_on_time;
 	unsigned int low_power_khz;
 	unsigned int low_power_mw;
-	const char *high_power_machine;
 };
 
 struct apple_clpc_cluster {
@@ -275,6 +277,8 @@ struct apple_clpc_vote {
 	unsigned long last_demand;
 };
 
+struct apple_clpc_ane;
+
 /* Independent lifetime: a late consumer put never dereferences a removed provider. */
 struct apple_clpc_gpu {
 	struct kref ref;
@@ -290,6 +294,16 @@ struct apple_clpc_gpu {
 	unsigned long level_since;
 	struct delayed_work *wake;
 	unsigned long wake_delay;
+	/*
+	 * Zero-demand fast-path state populated by apple_clpc_gpu_wake_init()
+	 * while @wake is non-NULL: when the DT busy-share ladder requests
+	 * (0, 0) at level 0 and ANE is idle, a cold active edge below
+	 * @wake_busy_mid at level 0 changes no floor and skips waking the
+	 * sampler. @ane is only read while @wake is non-NULL under @lock.
+	 */
+	unsigned int wake_busy_mid;
+	bool wake_zero_l0;
+	struct apple_clpc_ane *ane;
 	/* Power cap in mW for the GPU's own budget, 0 for none (READ_ONCE) */
 	unsigned int cap_mw;
 	/* Live GPU power draw in mW reported by the GPU driver (READ_ONCE) */
@@ -342,9 +356,14 @@ struct apple_clpc {
 	u8 cpu_top[APPLE_CLPC_RAILS];
 	bool cpu_top_set;
 	unsigned int agent;
-	/* Samples while a vote is held; idle_work or per-CPU idle_timers defer to busy CPUs. */
+	/*
+	 * Samples while a vote is held; idle_work or per-CPU idle_timers defer
+	 * to busy CPUs, and slow_work paces 100 ms / 1000 ms limiters while the
+	 * fast PMC path is idle.
+	 */
 	struct delayed_work work;
 	struct delayed_work idle_work;
+	struct delayed_work slow_work;
 	struct apple_clpc_idle_timer __percpu *idle_timers;
 	struct mutex idle_lock;
 	cpumask_t idle_online_cpus;
@@ -418,6 +437,7 @@ struct apple_clpc {
 	unsigned int low_power_khz;
 	unsigned int low_power_mw;
 	struct device_node *smc_np;
+	bool profile_registered;
 	struct apple_smc *smc;
 	/* The SMC key of the power reading the low-power profile holds */
 	smc_key power_key;
@@ -488,6 +508,22 @@ static void apple_clpc_gpu_free(struct kref *ref)
 	kfree(container_of(ref, struct apple_clpc_gpu, ref));
 }
 
+/*
+ * True when an active GPU publication would evaluate to a (0, 0) ladder floor
+ * and ANE is idle (so GPU+ANE overlap cannot lift fabric either), making an
+ * immediate sampler wake a no-op. Called with gpu->lock held and gpu->wake set.
+ */
+static bool apple_clpc_gpu_wake_noop(const struct apple_clpc_gpu *gpu)
+{
+	if (!gpu->wake_zero_l0)
+		return false;
+	if (!gpu->busy_valid || gpu->busy >= gpu->wake_busy_mid || gpu->level)
+		return false;
+	if (gpu->ane && READ_ONCE(gpu->ane->active))
+		return false;
+	return true;
+}
+
 void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
 {
 	unsigned long flags;
@@ -502,11 +538,13 @@ void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
 	 * submit edge: queue_delayed_work() is a no-op if sampling is already
 	 * queued, avoids catching a frame-paced client's submit burst as busy
 	 * CPU work, and still wakes sampling for low-CPU GPU streams or dense
-	 * submissions.
+	 * submissions. When wake_delay is 0 and the busy-share ladder demands
+	 * (0, 0) at level 0 with ANE idle, skip the no-op wake until demand
+	 * becomes non-zero.
 	 */
 	if (active && gpu->wake) {
 		if (!gpu->wake_delay) {
-			if (!gpu->active)
+			if (!gpu->active && !apple_clpc_gpu_wake_noop(gpu))
 				mod_delayed_work(system_freezable_power_efficient_wq,
 						 gpu->wake, 0);
 		} else {
@@ -531,12 +569,18 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_active);
 void apple_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille)
 {
 	unsigned long flags;
+	bool was_noop;
 
 	if (!gpu)
 		return;
 	spin_lock_irqsave(&gpu->lock, flags);
+	was_noop = gpu->active && gpu->wake && !gpu->wake_delay &&
+		   apple_clpc_gpu_wake_noop(gpu);
 	gpu->busy = min(permille, 1000U);
 	gpu->busy_valid = true;
+	if (was_noop && !apple_clpc_gpu_wake_noop(gpu))
+		mod_delayed_work(system_freezable_power_efficient_wq,
+				 gpu->wake, 0);
 	spin_unlock_irqrestore(&gpu->lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_busy);
@@ -551,11 +595,17 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_busy);
 void apple_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu)
 {
 	unsigned long flags;
+	bool was_noop;
 
 	if (!gpu)
 		return;
 	spin_lock_irqsave(&gpu->lock, flags);
+	was_noop = gpu->active && gpu->wake && !gpu->wake_delay &&
+		   apple_clpc_gpu_wake_noop(gpu);
 	gpu->busy_valid = false;
+	if (was_noop)
+		mod_delayed_work(system_freezable_power_efficient_wq,
+				 gpu->wake, 0);
 	spin_unlock_irqrestore(&gpu->lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_clear_busy);
@@ -669,6 +719,29 @@ static const struct of_device_id apple_clpc_pmc_providers[] = {
 	{ .compatible = "apple,t8152-clpc" },
 	{}
 };
+
+/**
+ * apple_clpc_smc_profile() - Sample the platform profile for an SMC
+ * @smc: SMC node referenced by the provider
+ *
+ * Return: The active platform profile, or -ENODEV without a registered
+ * profile. The caller may sleep. No provider reference survives the lookup.
+ */
+int apple_clpc_smc_profile(const struct device_node *smc)
+{
+	struct apple_clpc *clpc;
+
+	if (!smc)
+		return -ENODEV;
+
+	guard(mutex)(&apple_clpc_clients_lock);
+	list_for_each_entry(clpc, &apple_clpc_providers, list)
+		if (clpc->smc_np == smc && clpc->profile_registered)
+			return READ_ONCE(clpc->profile);
+
+	return -ENODEV;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_smc_profile);
 
 static struct apple_clpc *apple_clpc_find_locked(const struct device_node *np)
 {
@@ -874,7 +947,7 @@ void apple_clpc_ane_set_active(struct apple_clpc_ane *ane, bool active)
 		if (ane->wake)
 			mod_delayed_work(system_freezable_power_efficient_wq, ane->wake, 0);
 	}
-	ane->active = active;
+	WRITE_ONCE(ane->active, active);
 	ane->updated_ns = ktime_get_mono_fast_ns();
 	ane->sequence++;
 	spin_unlock_irqrestore(&ane->lock, flags);
@@ -1180,6 +1253,14 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 				    struct apple_clpc_cluster *cl,
 				    unsigned int busy, unsigned int level)
 {
+	static const u8 low_cap_map[APPLE_CLPC_RAILS][APPLE_CLPC_LEVELS] = {
+		[APPLE_CLPC_DCS] = { 1, 2, 3, 3 },
+		[APPLE_CLPC_SOC] = { 0, 0, 1, 1 },
+	};
+	bool low_cap = clpc->hw->e_cluster_max_capacity &&
+		       cl->capacity_dmips && clpc->max_capacity_dmips &&
+		       cl->capacity_dmips < clpc->max_capacity_dmips &&
+		       cl->capacity_dmips <= clpc->hw->e_cluster_max_capacity;
 	unsigned int q, rail, sustain = clpc->hw->sustain;
 
 	cl->busy = busy;
@@ -1187,20 +1268,31 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 	q = min_t(unsigned int, level / (100 / APPLE_CLPC_LEVELS),
 		  APPLE_CLPC_LEVELS - 1);
 	/*
-	 * cpufreq takes a cluster to the upper half of its range for a burst,
+	 * cpufreq takes a P-cluster to the upper half of its range for a burst,
 	 * not for background wakeups: such a cluster asks on its first busy
-	 * sample. Lower clocks, and the low-power profile, keep the streak.
+	 * sample. Lower clocks, low-capacity E-clusters, and the low-power
+	 * profile keep the sustain streak.
 	 */
-	if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))
-		sustain = min(sustain, 1U);
+	if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power)) {
+		if (!low_cap)
+			sustain = min(sustain, 1U);
+	}
 	if (busy < APPLE_CLPC_BUSY_PCT)
 		cl->streak = 0;
 	else if (cl->streak < clpc->hw->sustain)
 		cl->streak++;
-	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
-		cl->request[rail] = busy >= APPLE_CLPC_BUSY_PCT &&
-				    cl->streak >= sustain ?
-				    apple_clpc_cpu_state(clpc, rail, q) : 0;
+	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
+		unsigned int state;
+
+		if (busy < APPLE_CLPC_BUSY_PCT || cl->streak < sustain) {
+			cl->request[rail] = 0;
+			continue;
+		}
+		state = low_cap ? min_t(unsigned int, low_cap_map[rail][q],
+					clpc->hw->map[rail][q]) :
+				  apple_clpc_cpu_state(clpc, rail, q);
+		cl->request[rail] = state;
+	}
 }
 
 static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
@@ -1251,9 +1343,14 @@ static u32 apple_clpc_floor(struct apple_clpc *clpc, const unsigned int *state)
 
 static enum cpuhp_state apple_clpc_cpuhp_state;
 
+/*
+ * The timer wheel runs a timer on the first tick past its expiry. A timer
+ * re-armed from its own tick one jiffy short of a sample is thus due one
+ * sample later, which is the next tick at HZ=250 and below.
+ */
 static unsigned long apple_clpc_idle_step(void)
 {
-	return max_t(unsigned long, msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS), 2);
+	return msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS) - 1;
 }
 
 static void apple_clpc_idle_timer_fn(struct timer_list *timer)
@@ -1276,7 +1373,8 @@ static void apple_clpc_idle_timer_fn(struct timer_list *timer)
 		return;
 	}
 	dw = wall - t->last_wall;
-	if (dw < APPLE_CLPC_SAMPLE_MS * 1000ULL) {
+	/* Ticks one sample apart can read as slightly less than a sample. */
+	if (dw < APPLE_CLPC_SAMPLE_MS * 1000ULL / 2) {
 		mod_timer(&t->timer, jiffies + step);
 		return;
 	}
@@ -1482,7 +1580,50 @@ static unsigned int apple_clpc_adapter_interval_ms(const struct apple_clpc *clpc
 	return APPLE_CLPC_ADAPTER_IDLE_MS;
 }
 
-static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
+static void apple_clpc_cancel_slow_work(struct apple_clpc *clpc)
+{
+	if (clpc->slow_work.work.func)
+		cancel_delayed_work(&clpc->slow_work);
+}
+
+static void apple_clpc_cancel_slow_work_sync(struct apple_clpc *clpc)
+{
+	if (clpc->slow_work.work.func)
+		cancel_delayed_work_sync(&clpc->slow_work);
+}
+
+/*
+ * Delay until the next slow-cadence power, board, or adapter limiter deadline
+ * when the fast 4 ms PMC path is idle, or 0 when no slow limiter needs timed
+ * polling.
+ */
+static unsigned long apple_clpc_slow_delay(const struct apple_clpc *clpc,
+					   unsigned long now)
+{
+	unsigned long target, max_delay;
+
+	if (apple_clpc_board_limited(clpc) || apple_clpc_power_limited(clpc)) {
+		target = clpc->power_next;
+		max_delay = max(msecs_to_jiffies(APPLE_CLPC_POWER_MS), 1UL);
+	} else if (apple_clpc_adapter_limited(clpc)) {
+		/*
+		 * apple_clpc_profile_limit() gates adapter polling on both
+		 * power_next and adapter_next, so wake once both are due.
+		 */
+		target = time_after(clpc->power_next, clpc->adapter_next) ?
+			 clpc->power_next : clpc->adapter_next;
+		max_delay = max(msecs_to_jiffies(APPLE_CLPC_ADAPTER_STEP_MS), 1UL);
+	} else {
+		return 0;
+	}
+
+	if (!time_before(now, target))
+		return 1;
+	return clamp(target - now, 1UL, max_delay);
+}
+
+static void apple_clpc_queue_ex(struct apple_clpc *clpc, bool idle,
+				unsigned long slow_delay)
 {
 	if (READ_ONCE(clpc->stopped))
 		return;
@@ -1490,6 +1631,7 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 	if (!clpc->has_pmc) {
 		unsigned long delay;
 
+		apple_clpc_cancel_slow_work(clpc);
 		if (apple_clpc_power_limited(clpc)) {
 			delay = msecs_to_jiffies(APPLE_CLPC_POWER_MS);
 		} else if (apple_clpc_adapter_limited(clpc)) {
@@ -1516,6 +1658,7 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 
 	if (idle && atomic_read(&clpc->policy_recreated)) {
 		cancel_delayed_work(&clpc->idle_work);
+		apple_clpc_cancel_slow_work(clpc);
 		mod_delayed_work(system_freezable_power_efficient_wq, &clpc->work,
 				 msecs_to_jiffies(20));
 		return;
@@ -1527,14 +1670,22 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 	 * anyway rather than waking an idle one every period. On SoCs with
 	 * @idle_on_time (and without nohz_full, which can stop ticks on busy
 	 * CPUs), arm a per-CPU deferrable timer across online CPUs so an idle
-	 * system takes zero CLPC wakeups. Preserve any fresh client demand
-	 * already queued on clpc->work.
+	 * system takes zero CLPC wakeups, and wake slow_work only on the next
+	 * 100 ms / 1000 ms limiter deadline when a slow limiter is active.
+	 * Preserve any fresh client demand already queued on clpc->work.
 	 */
 	if (idle && clpc->idle_timers && !tick_nohz_full_enabled()) {
 		cancel_delayed_work(&clpc->idle_work);
-		if (delayed_work_pending(&clpc->work))
+		if (delayed_work_pending(&clpc->work)) {
+			apple_clpc_cancel_slow_work(clpc);
 			return;
+		}
 		apple_clpc_arm_idle(clpc);
+		if (slow_delay && clpc->slow_work.work.func)
+			mod_delayed_work(system_freezable_power_efficient_wq,
+					 &clpc->slow_work, slow_delay);
+		else
+			apple_clpc_cancel_slow_work(clpc);
 		return;
 	}
 
@@ -1545,10 +1696,28 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 	/* A demand edge can queue work while the deferrable pass is pending.
 	 * Keep one sampling cadence once the serialized pass settles.
 	 */
-	cancel_delayed_work(idle ? &clpc->work : &clpc->idle_work);
-	queue_delayed_work(system_freezable_power_efficient_wq,
-			   idle ? &clpc->idle_work : &clpc->work,
-			   msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS));
+	if (idle) {
+		cancel_delayed_work(&clpc->work);
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &clpc->idle_work,
+				   msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS));
+		if (slow_delay && clpc->slow_work.work.func)
+			mod_delayed_work(system_freezable_power_efficient_wq,
+					 &clpc->slow_work, slow_delay);
+		else
+			apple_clpc_cancel_slow_work(clpc);
+	} else {
+		cancel_delayed_work(&clpc->idle_work);
+		apple_clpc_cancel_slow_work(clpc);
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &clpc->work,
+				   msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS));
+	}
+}
+
+static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
+{
+	apple_clpc_queue_ex(clpc, idle, 0);
 }
 
 /*
@@ -3211,6 +3380,8 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 	u32 reason = 0, floor = 0;
 	bool ramping = false;
 	bool ane_running = false;
+	bool pmc_idle;
+	unsigned long slow_delay;
 
 	apple_clpc_seed_wake(clpc);
 	clpc->samples++;
@@ -3294,20 +3465,19 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 	apple_clpc_profile_limit(clpc);
 
 	/*
-	 * Sample on time while graphics is powered (to see it power off), while
-	 * a dense GPU submission streak is building, while a board ceiling is
-	 * held, and in low power when an SMC package power target is active. A
-	 * static ceiling is applied synchronously on profile change and a High
-	 * Power only profile has nothing to poll at idle, so both stay
-	 * deferrable. A busy CPU cluster building its streak is sampled on time
-	 * too.
+	 * Sample at 4 ms while graphics is powered (to see it power off), while
+	 * a dense GPU submission streak is building, while a PMC floor or ANE
+	 * QoS request is held, or while a busy CPU cluster is building its
+	 * streak. When only slow-cadence board (100 ms), low-power (100 ms), or
+	 * low-battery adapter (1000 ms) limiters remain active, arm the idle
+	 * path for burst detection and wake slow_work on the next controller
+	 * deadline instead of waking at 250 Hz.
 	 */
-	apple_clpc_queue(clpc, !floor && !ramping && !clpc->cpg_keepalive_active &&
-			 !clpc->gpu_on && !clpc->gpu_dense_streak &&
-			 !READ_ONCE(clpc->ane_qos_khz) &&
-			 !apple_clpc_board_limited(clpc) &&
-			 !apple_clpc_power_limited(clpc) &&
-			 !apple_clpc_adapter_limited(clpc));
+	pmc_idle = !floor && !ramping && !clpc->cpg_keepalive_active &&
+		   !clpc->gpu_on && !clpc->gpu_dense_streak &&
+		   !READ_ONCE(clpc->ane_qos_khz);
+	slow_delay = pmc_idle ? apple_clpc_slow_delay(clpc, jiffies) : 0;
+	apple_clpc_queue_ex(clpc, pmc_idle, slow_delay);
 }
 
 static void apple_clpc_run(struct apple_clpc *clpc)
@@ -3326,6 +3496,11 @@ static void apple_clpc_work(struct work_struct *work)
 static void apple_clpc_idle_work(struct work_struct *work)
 {
 	apple_clpc_run(container_of(to_delayed_work(work), struct apple_clpc, idle_work));
+}
+
+static void apple_clpc_slow_work(struct work_struct *work)
+{
+	apple_clpc_run(container_of(to_delayed_work(work), struct apple_clpc, slow_work));
 }
 
 /*
@@ -3616,14 +3791,16 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
 	unsigned int rail, i, cpu;
 
 	/*
-	 * Each pass queues one of the two works (or arms per-CPU deferrable
-	 * timers) unless stopped. Cancel any in-flight pass first, drain every
-	 * per-CPU idle timer so none can re-queue work, then cancel once more.
+	 * Each pass queues work (or arms per-CPU deferrable timers and slow
+	 * limiter work) unless stopped. Cancel any in-flight pass first, drain
+	 * every per-CPU idle timer so none can re-queue work, then cancel once
+	 * more.
 	 */
 	WRITE_ONCE(clpc->stopped, true);
 	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_OFF);
 	cancel_delayed_work_sync(&clpc->work);
 	cancel_delayed_work_sync(&clpc->idle_work);
+	apple_clpc_cancel_slow_work_sync(clpc);
 	if (clpc->idle_timers) {
 		scoped_guard(mutex, &clpc->idle_lock) {
 			for_each_possible_cpu(cpu) {
@@ -3637,6 +3814,7 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
 	for (i = 0; i < 2; i++) {
 		cancel_delayed_work_sync(&clpc->work);
 		cancel_delayed_work_sync(&clpc->idle_work);
+		apple_clpc_cancel_slow_work_sync(clpc);
 	}
 	if (clpc->has_pmc)
 		apple_pmc_floor_update(clpc->pmc, clpc->agent, clpc->mask,
@@ -3715,6 +3893,7 @@ static void apple_clpc_stop(void *data)
 		cpufreq_unregister_notifier(&clpc->policy_nb, CPUFREQ_POLICY_NOTIFIER);
 	/* Drain any work a concurrent CPUFREQ_CREATE_POLICY queued before unregistering. */
 	cancel_delayed_work_sync(&clpc->work);
+	apple_clpc_cancel_slow_work_sync(clpc);
 	apple_clpc_free_clusters(clpc);
 }
 
@@ -3874,13 +4053,16 @@ static int apple_clpc_send_mode(struct apple_clpc *clpc, bool low, bool high)
 
 static int apple_clpc_profile_probe(void *drvdata, unsigned long *choices)
 {
-	const struct apple_clpc *clpc = drvdata;
-
-	/* Low Power also adjusts PMC policy without a CPU ceiling. */
+	/*
+	 * Always advertise all three profiles: desktop power stacks expect
+	 * performance alongside low-power and balanced. Low Power also adjusts
+	 * PMC policy without a CPU ceiling. Without SMC High Power mode,
+	 * performance still lifts low-power limits (effectively balanced on
+	 * fanless Macs) and selects the full active fan curve where present.
+	 */
 	set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
 	set_bit(PLATFORM_PROFILE_BALANCED, choices);
-	if (clpc->high_power)
-		set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
+	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
 	return 0;
 }
 
@@ -3903,10 +4085,11 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 
 	mutex_lock(&clpc->sample_lock);
 	/*
-	 * Performance is macOS's High Power mode, low-power its Low Power Mode,
-	 * balanced its Automatic. High Power mode is the SMC's alone, so without
-	 * the write the profile change fails; the Low Power notice is advisory,
-	 * and the profile's ceilings and limit apply without it.
+	 * Performance is macOS's High Power mode when supported, low-power its
+	 * Low Power Mode, balanced its Automatic. High Power mode is the SMC's
+	 * alone, so without the write the profile change fails; the Low Power
+	 * notice is advisory, and the profile's ceilings and limit apply
+	 * without it.
 	 */
 	if (high != clpc->high_power_sent || low != clpc->low_power_sent) {
 		int ret = apple_clpc_send_mode(clpc, low, high);
@@ -4205,47 +4388,29 @@ static void apple_clpc_init_energy_monitor(struct apple_clpc *clpc, struct devic
  */
 static void apple_clpc_gpu_wake_init(struct apple_clpc *clpc)
 {
+	const struct apple_clpc_hw *hw = clpc->hw;
+
 	if (!clpc->has_pmc || !clpc->gpu)
 		return;
-	if (!clpc->hw->gpu_demand) {
+	if (!hw->gpu_demand) {
+		bool has_busy = hw->gpu_busy[APPLE_CLPC_DCS][APPLE_CLPC_LEVELS - 1];
+		bool zero_l0 = has_busy &&
+			       !hw->gpu_busy[APPLE_CLPC_DCS][0] &&
+			       !hw->gpu_busy[APPLE_CLPC_SOC][0];
+
 		clpc->gpu->wake = &clpc->work;
 		clpc->gpu->wake_delay = 0;
+		clpc->gpu->wake_zero_l0 = zero_l0;
+		clpc->gpu->wake_busy_mid = zero_l0 ? hw->gpu_busy_mid : 0;
+		clpc->gpu->ane = clpc->ane;
 	} else if (clpc->idle_timers) {
 		clpc->gpu->wake = &clpc->work;
 		clpc->gpu->wake_delay = max_t(unsigned long,
 					      msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS), 1);
+		clpc->gpu->wake_zero_l0 = false;
+		clpc->gpu->wake_busy_mid = 0;
+		clpc->gpu->ane = NULL;
 	}
-}
-
-/*
- * Standalone T6031 (M3 Max) Low Power Mode defaults from the 26B123 ADT
- * tables (pmgr/clpc cpu-low-power-frequency-max and pkg-lpm-power-target).
- * DCS and fabric floors on T6031 are managed by PMP, so these tables carry no
- * PMC floor map. T6034 boards (J514m/J516m) share apple,t6031-clpc via
- * t6031.dtsi and stay on apple_clpc_hw_generic unless the boot loader injects
- * DT properties.
- */
-static const struct apple_clpc_hw apple_clpc_hw_j514c = {
-	.low_power_khz = 2616000,
-	.low_power_mw = 23000,
-};
-
-static const struct apple_clpc_hw apple_clpc_hw_t6031 = {
-	.low_power_khz = 2808000,
-	.low_power_mw = 30000,
-};
-
-static const struct apple_clpc_hw *
-apple_clpc_resolve_t6031_hw(const struct apple_clpc_hw *soc,
-			    bool is_t6031, bool is_j514c, bool is_j516c)
-{
-	if (!is_t6031)
-		return soc;
-	if (is_j514c)
-		return &apple_clpc_hw_j514c;
-	if (is_j516c)
-		return &apple_clpc_hw_t6031;
-	return soc;
 }
 
 static int apple_clpc_init_profile(struct apple_clpc *clpc, bool *has_profile)
@@ -4281,12 +4446,6 @@ static int apple_clpc_init_profile(struct apple_clpc *clpc, bool *has_profile)
 	 * own low-power CPU budget.
 	 */
 	high_power = of_property_read_bool(dev->of_node, "apple,high-power-mode");
-	/*
-	 * A DTB from before the property (the ESP copy can lag the kernel)
-	 * keeps High Power mode where this table already gave it.
-	 */
-	if (!high_power && clpc->hw->high_power_machine)
-		high_power = of_machine_is_compatible(clpc->hw->high_power_machine);
 	want_profile = (clpc->low_power_khz || high_power) &&
 		       IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE);
 	if (want_profile || clpc->nr_sustained_keys) {
@@ -4437,6 +4596,7 @@ static int apple_clpc_init_sampler(struct apple_clpc *clpc)
 	cpumask_clear(&clpc->idle_online_cpus);
 	INIT_DELAYED_WORK(&clpc->work, apple_clpc_work);
 	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_idle_work);
+	INIT_DELAYED_WORK(&clpc->slow_work, apple_clpc_slow_work);
 	if (clpc->has_pmc && clpc->hw->idle_on_time) {
 		unsigned int cpu;
 
@@ -4484,11 +4644,6 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&clpc->list);
 	clpc->dev = dev;
 	clpc->pmc = dev->parent;
-	soc = apple_clpc_resolve_t6031_hw(soc,
-					  of_device_is_compatible(dev->of_node,
-								  "apple,t6031-clpc"),
-					  of_machine_is_compatible("apple,j514c"),
-					  of_machine_is_compatible("apple,j516c"));
 	clpc->hw = apple_clpc_dt_hw(dev, soc);
 	if (IS_ERR(clpc->hw))
 		return PTR_ERR(clpc->hw);
@@ -4609,6 +4764,8 @@ static int apple_clpc_probe(struct platform_device *pdev)
 			if (!clpc->has_pmc)
 				return PTR_ERR(ppdev);
 			dev_warn(dev, "no platform profile: %pe\n", ppdev);
+		} else {
+			clpc->profile_registered = true;
 		}
 	}
 
@@ -4723,6 +4880,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 4, 5 },
 		[APPLE_CLPC_SOC] = { 0, 0, 1, 3 },
 	},
+	.e_cluster_max_capacity = 760,
 	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
@@ -4743,7 +4901,12 @@ static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
 /*
  * T8140: DCS states 0-4 on rail 0, fabric states 0-3 on rail 1. A busy
  * cluster raises the DCS one state per frequency quartile and leaves the
- * fabric alone.
+ * fabric alone. Leave e_cluster_max_capacity unset (0) so the 4-core
+ * E-cluster (capacity-dmips-mhz 712, two-thirds of the 2P+4E cores) stays on
+ * this table: map[SOC] is already zero, lower-half bursts still require the
+ * 3-sample sustain streak, and under sustained GPU load pmp_backoff releases
+ * the GPU floor, leaving a busy top-quartile E-cluster to hold DCS 4 for full
+ * 64-bit LPDDR5X bandwidth.
  *
  * GPU work needs both rails at their top states: the GPU firmware takes up
  * and completes every command over the fabric. With the fabric left at
@@ -4817,6 +4980,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 5, 5 },
 		[APPLE_CLPC_SOC] = { 0, 1, 2, 2 },
 	},
+	.e_cluster_max_capacity = 700,
 	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
@@ -4869,6 +5033,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 4, 5 },
 		[APPLE_CLPC_SOC] = { 0, 1, 2, 3 },
 	},
+	.e_cluster_max_capacity = 700,
 	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
@@ -4902,6 +5067,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8142 = {
 		[APPLE_CLPC_DCS] = { 1, 3, 6, 7 },
 		[APPLE_CLPC_SOC] = { 0, 1, 3, 4 },
 	},
+	.e_cluster_max_capacity = 700,
 	.sustain = 3,
 	.gpu_input = true,
 	.idle_on_time = true,
@@ -5024,11 +5190,6 @@ static const struct apple_clpc_hw apple_clpc_hw_t6050 = {
 	.idle_on_time = true,
 	.low_power_khz = 2808000,
 	.low_power_mw = 15000,
-	/*
-	 * Only for DTBs without apple,high-power-mode: the 14-inch M5 Pro had
-	 * High Power mode here first. The record is as macOS 27.0 writes it there.
-	 */
-	.high_power_machine = "apple,j714s",
 };
 
 static const struct of_device_id apple_clpc_of_match[] = {
@@ -5039,7 +5200,6 @@ static const struct of_device_id apple_clpc_of_match[] = {
 	{ .compatible = "apple,t8152-clpc", .data = &apple_clpc_hw_t8152 },
 	{ .compatible = "apple,t6041-max-clpc", .data = &apple_clpc_hw_t6041 },
 	{ .compatible = "apple,t6041-clpc", .data = &apple_clpc_hw_t6040 },
-	{ .compatible = "apple,t6031-clpc", .data = &apple_clpc_hw_generic },
 	{ .compatible = "apple,clpc", .data = &apple_clpc_hw_generic },
 	{}
 };

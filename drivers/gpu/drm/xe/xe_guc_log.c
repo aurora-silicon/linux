@@ -659,8 +659,30 @@ int xe_guc_log_init(struct xe_guc_log *log)
 
 	return 0;
 }
-
 ALLOW_ERROR_INJECTION(xe_guc_log_init, ERRNO); /* See xe_pci_probe() */
+
+/**
+ * xe_guc_log_reset - Clear GuC log buffer and overflow counters on resume
+ * @log: The log object.
+ *
+ * The GuC log BO is marked XE_BO_FLAG_PINNED_NORESTORE and relocated to VRAM
+ * on discrete GPUs. After D3cold or PCIe reset wipes VRAM, clear its headers
+ * and reset overflow tracking before restarting GuC.
+ */
+void xe_guc_log_reset(struct xe_guc_log *log)
+{
+	struct xe_device *xe = log_to_xe(log);
+	int i;
+
+	if (!log->bo || iosys_map_is_null(&log->bo->vmap))
+		return;
+
+	xe_map_memset(xe, &log->bo->vmap, 0, 0, xe_bo_size(log->bo));
+	for (i = 0; i < GUC_LOG_BUFFER_TYPE_MAX; i++) {
+		log->stats[i].overflow = 0;
+		log->stats[i].sampled_overflow = 0;
+	}
+}
 
 /**
  * xe_guc_check_log_buf_overflow - Check if log buffer overflowed

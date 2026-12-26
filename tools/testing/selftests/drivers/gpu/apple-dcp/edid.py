@@ -108,7 +108,7 @@ struct apple_dcp {
     bool dptx_tunnel;
     void *dev;int fw_compat;struct apple_dcp_afkep *dcpavservep,*dptxep;struct apple_connector *connector;
     void *desktop;
-    bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
+    bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
     struct { int iomfb_method_profile,firmware_compat; bool fw_14_7_endpoints,afk_announced_names,afk_name_fallback; unsigned int num_dptx_ports; unsigned char dptx_endpoint; } hw; bool ext_dead,external_native;
     struct { bool lock,enabled;u64 epoch;int enable_completion;struct apple_epic_service *service,*opened;
              u64 opened_epoch,close_gen,terminated_epoch,close_epoch;bool opening,late_notify;struct work_struct close_wq; } dcpavserv;
@@ -196,7 +196,7 @@ static int skip(struct dcp_parse_ctx *h) { assert(!h->key);h->index++;h->key=tru
            '{ (void)ep; (void)name; (void)cut; return NULL; }\n',
            function('afk.c','static const struct apple_epic_service_ops *\nafk_match_service('),
            function('afk.c','static struct apple_epic_service *afk_epic_find_service('),
-           function('afk.h','static inline bool afk_service_retired('),function('afk.h','static inline void afk_service_abort_waiters_locked('),function('afk.h','static inline void afk_service_abort_waiters('),function('afk.h','static inline bool afk_service_supersede('),function('afk.h','static inline bool afk_service_held('),function('afk.c','static bool afk_epic_channel_retired('),
+           function('afk.h','static inline bool afk_service_retired('),function('afk.h','static inline void afk_service_abort_waiters_locked('),function('afk.h','static inline void afk_service_replaced_locked('),function('afk.h','static inline void afk_service_abort_waiters('),function('afk.h','static inline bool afk_service_supersede('),function('afk.h','static inline bool afk_service_held('),function('afk.c','static bool afk_epic_channel_retired('),
            function('afk.c','static void afk_discard_pending_open('),function('afk.c','static void afk_retry_service_init('),function('afk.c','static void afk_service_worker('),function('dcp-internal.h','static inline bool dcp_has_external_output('),function('afk.c','static void afk_recv_handle_init('),
            function('epic/dpavservep.c','static int dcpdpserv_prepare('),
            function('epic/dpavservep.c','static void dcpdpserv_teardown('),function('afk.c','static void afk_recv_handle_teardown('),
@@ -806,7 +806,7 @@ static int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
              '/* No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */\n'
              'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
              '{ (void)dcp; (void)endpoint; return NULL; }\n',
-             function('dcp.c', 'static struct apple_dcp_afkep *dcp_afkep('),
+             function('dcp.c', 'struct apple_dcp_afkep *dcp_afkep('),
              function('dcp.c', 'static void dcp_recv_msg('),
              function('epic/dpavservep.c', 'static bool dcpavserv_hdr_class('),
              function('epic/dpavservep.c', 'static bool dcpavserv_identity('),
@@ -1107,7 +1107,7 @@ rx_unused(apple_rtkit_oslog_rx)
               '/* No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */\n'
               'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
               '{ (void)dcp; (void)endpoint; return NULL; }\n',
-              function(dcp,'static struct apple_dcp_afkep *dcp_afkep('),
+              function(dcp,'struct apple_dcp_afkep *dcp_afkep('),
               function(dcp,'static void dcp_recv_msg(')]
     # The RX work's dispatch, shared with the messages a firmware sleep holds.
     if 'static void apple_rtkit_rx_dispatch(' in rtkit:
@@ -1468,7 +1468,7 @@ def missing_edid_hpd_retry(root):
         block(dcp_c, 'static int dcp_dptx_drop_oob('),
         block(dcp_c, 'int dcp_dptx_disconnect_oob('),
         block(dcp_c, 'int dcp_dptx_unplug_oob('),
-        block(dcp_c, 'VISIBLE_IF_KUNIT void dcp_disable_typec_work('),
+        block(dcp_c, 'void dcp_disable_typec_work('),
     ])
 
     prefix = r"""
@@ -1571,6 +1571,8 @@ struct dcpavserv {
     struct delayed_work edid_retry_wq;
     u64 edid_retry_epoch;
     unsigned int edid_retries;
+    u64 edid_failure_epoch;
+    unsigned int edid_failures;
 };
 struct dcp_announce { bool stopped; };
 struct dcp_desktop { bool ext_pipe_off; };
@@ -1605,6 +1607,7 @@ struct apple_dcp {
     struct delayed_work hotplug_retrain_retry_wq;
     struct delayed_work hybrid_wq;
     struct delayed_work hdmi_converter_off_wq;
+    struct delayed_work peer_recall_wq;
     struct work_struct t8132_port_work;
     struct work_struct external_stop_work;
     struct work_struct tb_event_work;
@@ -1638,6 +1641,7 @@ static bool dcp_is_typec_output(struct apple_dcp *dcp) { return dcp->is_typec; }
 static bool dcp_has_panel(struct apple_dcp *dcp) { return dcp->has_panel; }
 static bool dcp_is_retained_external(struct apple_dcp *dcp) { (void)dcp; return false; }
 static bool dcp_is_t8132_ext(struct apple_dcp *dcp) { (void)dcp; return false; }
+static bool dcp_typec_sessionless(struct apple_dcp *dcp) { (void)dcp; return false; }
 static bool dcp_sink_metadata(struct apple_dcp *dcp) { (void)dcp; return false; }
 static bool dptx_service_available(struct dcp_dptxport *p) { return p->available && p->service; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *dcp, u64 gen, bool conn)

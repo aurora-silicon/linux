@@ -25,8 +25,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FABRIC = "drivers/gpu/drm/apple/dcp-fabric.c"
-V27 = "drivers/gpu/drm/apple/dcp-v27-sleep.inc"
+FABRIC = "drivers/gpu/drm/apple/dcp-fabric-pm.c"
+V27 = "drivers/gpu/drm/apple/dcp-v27-sleep.c"
 
 MUTATIONS = {
     # Release a USB-C route's display here too (it is dcp_fabric_sleep_release()'s).

@@ -2158,6 +2158,7 @@ config RTC_DRV_APPLE_PMU_KUNIT_TEST
 	  teardown: devres LIFO ordering relative to RTC device registration,
 	  probe rollback before enabling the IRQ, and single-disable balance
 	  when an SPMI interrupt error races with or precedes device removal.
+	  Also the refusal of a sleep whose alarm is due before its commit.
 
 config RTC_DRV_MACSMC
 	tristate "Apple Mac System Management Controller RTC"

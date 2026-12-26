@@ -2,6 +2,7 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
 #include <linux/kthread.h>
@@ -32,12 +33,36 @@ static void avd_slots_and_tags(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, avd_slot_complete(&pool[i], pool[i].tag, -EIO));
 	}
 	pool[0].state = AVD_FRAME_FREE;
-	KUNIT_EXPECT_EQ(test, avd_slot_reserve(&pool[0], ctx, 0), -EOVERFLOW);
-	KUNIT_EXPECT_EQ(test, avd_slot_reserve(&pool[0], ctx, (u64)(U32_MAX >> 4) + 1),
-			-EOVERFLOW);
+	KUNIT_EXPECT_EQ(test, avd_slot_reserve(&pool[0], ctx, 0), -EINVAL);
 	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[0], ctx, 100), 0);
 	pool[0].state = AVD_FRAME_SUBMITTED;
 	KUNIT_EXPECT_FALSE(test, avd_slot_complete(&pool[0], 16, 0));
+}
+
+/* The decoder keeps taking frames, in order, once the tag's counter wraps. */
+static void avd_tag_wrap(struct kunit *test)
+{
+	struct avd_ctx *ctx = (void *)test;
+	struct avd_frame *pool;
+	u64 seq = (U32_MAX >> 4) - 1;
+
+	pool = kunit_kcalloc(test, AVD_MAX_FRAMES, sizeof(*pool), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pool);
+	pool[1].idx = 1;
+
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[0], ctx, avd_seq_next(&seq)), 0);
+	KUNIT_EXPECT_EQ(test, pool[0].tag, 0xfffffff0U);
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[1], ctx, avd_seq_next(&seq)), 0);
+	KUNIT_EXPECT_EQ(test, pool[1].tag, 0x11U);
+
+	/* Order follows the full number, not the tag. */
+	KUNIT_EXPECT_TRUE(test, avd_slot_first(pool, &pool[0]));
+	KUNIT_EXPECT_FALSE(test, avd_slot_first(pool, &pool[1]));
+	pool[0].state = AVD_FRAME_SUBMITTED;
+	pool[1].state = AVD_FRAME_SUBMITTED;
+	KUNIT_EXPECT_FALSE(test, avd_slot_complete(&pool[1], 0xfffffff1U, 0));
+	KUNIT_EXPECT_TRUE(test, avd_slot_complete(&pool[1], 0x11U, 0));
+	KUNIT_EXPECT_TRUE(test, avd_slot_complete(&pool[0], 0xfffffff0U, 0));
 }
 
 static void avd_retirement_order(struct kunit *test)
@@ -103,31 +128,48 @@ static void avd_watchdog_and_retry(struct kunit *test)
 
 static void avd_completion_parser(struct kunit *test)
 {
-	/* Synthetic layout for parser testing; never a claimed Borage wire ABI. */
-	struct avd_apple_reply_layout layout = {
-		.type_word = 0, .type_mask = 0x1f,
-		.client_word = 1, .client_shift = 16, .client_mask = 0x3ff,
-		.frame_word = 3, .status_word = 4, .done_type = 8, .verified = true,
-	};
+	struct avd_apple_reply_layout layout = avd_t6040_apple_hw.reply;
 	struct avd_apple_reply reply;
-	u32 record[AVD_APPLE_RESULT_WORDS] = { 7, 5 << 16, 0, 0x12340 };
+	u32 record[AVD_APPLE_RESULT_WORDS] = {
+		AVD_APPLE_CMD_VP_DONE | (5U << 22),
+		0x12340,
+		0x9999, /* Cycle counter word must not be treated as error status */
+	};
+
+	KUNIT_EXPECT_TRUE(test, avd_t6040_apple_hw.reply.verified);
+	KUNIT_EXPECT_TRUE(test, avd_borage_hw.reply.verified);
+	KUNIT_EXPECT_FALSE(test, avd_t6040_apple_hw.verified);
+	KUNIT_EXPECT_FALSE(test, avd_borage_hw.verified);
 
 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 19, &layout, &reply), -EMSGSIZE);
 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -EINPROGRESS);
-	record[0] = 8;
+	record[0] = AVD_APPLE_CMD_FRAME_DONE | (5U << 22);
 	KUNIT_ASSERT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), 0);
 	KUNIT_EXPECT_EQ(test, reply.client, 5U);
 	KUNIT_EXPECT_EQ(test, reply.frame, 0x12340U);
+	KUNIT_EXPECT_EQ(test, reply.ack, 0U);
 	KUNIT_EXPECT_EQ(test, reply.status, 0);
-	record[4] = 1;
+	record[0] = AVD_APPLE_CMD_FRAME_DONE | (2U << 5) | (5U << 22);
 	KUNIT_ASSERT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), 0);
+	KUNIT_EXPECT_EQ(test, reply.ack, 2U);
 	KUNIT_EXPECT_EQ(test, reply.status, -EIO);
+	record[0] = AVD_APPLE_CMD_START_SESSION | (5U << 22);
+	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -ENOMSG);
+	KUNIT_EXPECT_TRUE(test, avd_apple_reply_is_cmd_ack(reply.type));
 	record[0] = 3;
 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -ENOMSG);
+	KUNIT_EXPECT_FALSE(test, avd_apple_reply_is_cmd_ack(reply.type));
 	layout.frame_word = 20;
 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -EINVAL);
 	layout.verified = false;
 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -EOPNOTSUPP);
+
+	/* Direct DMEM offset validation for completion mailbox records. */
+	KUNIT_EXPECT_TRUE(test, avd_apple_result_offset_valid(0x01094000, 0x01094000, 0x12000));
+	KUNIT_EXPECT_TRUE(test, avd_apple_result_offset_valid(0x010a5fb0, 0x01094000, 0x12000));
+	KUNIT_EXPECT_FALSE(test, avd_apple_result_offset_valid(0x010a5fb4, 0x01094000, 0x12000));
+	KUNIT_EXPECT_FALSE(test, avd_apple_result_offset_valid(0x01094002, 0x01094000, 0x12000));
+	KUNIT_EXPECT_FALSE(test, avd_apple_result_offset_valid(0x01093ffc, 0x01094000, 0x12000));
 }
 
 static void avd_command_builders(struct kunit *test)
@@ -142,19 +184,27 @@ static void avd_command_builders(struct kunit *test)
 
 	for (i = 0; i < ARRAY_SIZE(config); i++)
 		KUNIT_EXPECT_EQ(test, get_unaligned_le64(avd_borage_config + i * 8), config[i]);
-	KUNIT_ASSERT_EQ(test, avd_apple_decode_prefix(&f, 1023, 15, 3), 0);
+	KUNIT_EXPECT_EQ(test, avd_t6040_apple_hw.inbox_base, 0x01096cf8U);
+	KUNIT_EXPECT_EQ(test, avd_t6040_apple_hw.work_seq_mod, 6);
+	KUNIT_EXPECT_EQ(test, avd_borage_hw.inbox_base, 0x01482cf8U);
+	KUNIT_EXPECT_EQ(test, avd_borage_hw.work_seq_mod, 4);
+	KUNIT_ASSERT_EQ(test, avd_apple_decode_prefix(&f, 1023, 15, 5), 0);
 	KUNIT_EXPECT_EQ(test, f.cmd[0], 1U | (15U << 10) | (1023U << 22));
-	KUNIT_EXPECT_EQ(test, f.cmd[1], 15U | (3U << 16));
+	KUNIT_EXPECT_EQ(test, f.cmd[1], 15U | (5U << 16));
 	KUNIT_EXPECT_EQ(test, f.cmd[3], 0x1234U);
 	KUNIT_EXPECT_EQ(test, f.cmd[23], 0U);
 	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 1024, 0, 0), -EINVAL);
 	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 0, 16, 0), -EINVAL);
-	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 0, 0, 4), -EINVAL);
+	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 0, 0, 6), -EINVAL);
 	KUNIT_ASSERT_EQ(test, avd_apple_session_command(cmd, 2, 6, 17, 42), 0);
-	KUNIT_EXPECT_EQ(test, cmd[0], 6U | (2U << 16));
+	KUNIT_EXPECT_EQ(test, cmd[0], 6U | (2U << 22));
 	KUNIT_EXPECT_EQ(test, cmd[1], 17U);
 	KUNIT_EXPECT_EQ(test, cmd[2], 42U);
 	KUNIT_EXPECT_EQ(test, cmd[23], 0U);
+	KUNIT_ASSERT_EQ(test, avd_apple_session_command(cmd, 9, 0, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, cmd[0], 9U << 22);
+	KUNIT_ASSERT_EQ(test, avd_apple_session_command(cmd, 9, 5, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, cmd[0], 5U | (9U << 22));
 	KUNIT_EXPECT_EQ(test, avd_apple_session_command(cmd, 2, 3, 0, 0), -EINVAL);
 }
 
@@ -645,8 +695,354 @@ static void avd_dst_fence_ww_contention_and_lock_order(struct kunit *test)
 	dma_buf_put(dbuf0);
 }
 
+struct avd_test_retire_worker {
+	struct avd_dev *avd;
+	struct completion done;
+	void *prog_cpu_during_retire;
+	bool timed_out;
+};
+
+static int avd_test_retire_thread(void *data)
+{
+	struct avd_test_retire_worker *w = data;
+	struct avd_dev *avd = w->avd;
+	unsigned long deadline = jiffies + msecs_to_jiffies(2000);
+	unsigned long flags;
+
+	while (!READ_ONCE(avd->stopping)) {
+		if (time_after(jiffies, deadline)) {
+			w->timed_out = true;
+			complete(&w->done);
+			return 0;
+		}
+		usleep_range(2000, 5000);
+	}
+
+	/*
+	 * Model avd_queue_submit_work() returning from avd_create_dst_fence():
+	 * acquire queue_mutex, transition PREPARING -> DONE, then run
+	 * avd_retire() while holding queue_mutex before marking the slot FREE.
+	 */
+	mutex_lock(&avd->queue_mutex);
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	avd->frames[0].state = AVD_FRAME_DONE;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	avd_pm_queue_changed(avd);
+
+	msleep(50);
+	w->prog_cpu_during_retire = READ_ONCE(avd->frames[0].prog->cpu);
+
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	avd->frames[0].state = AVD_FRAME_FREE;
+	avd->inflight = 0;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	avd_pm_queue_changed(avd);
+	mutex_unlock(&avd->queue_mutex);
+	complete(&w->done);
+	return 0;
+}
+
+static void avd_cleanup_serializes_retiring_frame(struct kunit *test)
+{
+	static const struct avd_backend_ops backend = { .name = "test" };
+	struct avd_dev *avd;
+	struct avd_test_retire_worker w;
+	struct task_struct *t;
+	bool returned_early;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+
+	avd->dev = kunit_device_register(test, "avd-cleanup-retire");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	avd_pm_init(avd, &backend, NULL);
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+
+	avd->faulted = true;
+	avd->inflight = 1;
+	avd->frames[0].state = AVD_FRAME_PREPARING;
+	avd->frames[0].prog->cpu = (void *)0x1234;
+
+	w.avd = avd;
+	w.prog_cpu_during_retire = NULL;
+	w.timed_out = false;
+	init_completion(&w.done);
+
+	t = kthread_run(avd_test_retire_thread, &w, "avd-retire-test");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t));
+
+	avd_queue_cleanup(avd);
+	returned_early = !completion_done(&w.done);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&w.done,
+							  msecs_to_jiffies(3000)),
+			0UL);
+	KUNIT_EXPECT_FALSE(test, w.timed_out);
+	KUNIT_EXPECT_FALSE(test, returned_early);
+	KUNIT_EXPECT_PTR_EQ(test, w.prog_cpu_during_retire, (void *)0x1234);
+	KUNIT_EXPECT_NULL(test, avd->frames[0].prog->cpu);
+}
+
+static unsigned int avd_test_apple_pack_calls;
+
+static int avd_test_apple_pack_cmd(struct avd_ctx *ctx, struct avd_frame *f)
+{
+	avd_test_apple_pack_calls++;
+	return -EAGAIN;
+}
+
+static void avd_apple_submit_validates_fp(struct kunit *test)
+{
+	static const struct avd_codec_frame_ops frame_ops = {
+		.pack_cmd = avd_test_apple_pack_cmd,
+	};
+	static const struct avd_coded_fmt_desc desc = {
+		.frame_ops = &frame_ops,
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_frame *f;
+	struct avd_buf *fp;
+	u32 *words;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	fp = kunit_kzalloc(test, sizeof(*fp), GFP_KERNEL);
+	words = kunit_kcalloc(test, 2, sizeof(*words), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, fp);
+	KUNIT_ASSERT_NOT_NULL(test, words);
+
+	ctx->dev = avd;
+	ctx->coded_fmt_desc = &desc;
+	f->ctx = ctx;
+	fp->cpu = words;
+	fp->size = 4;
+	f->fp = fp;
+	avd_test_apple_pack_calls = 0;
+
+	/* Undersized fp buffer must be rejected before reading selector at +4. */
+	KUNIT_ASSERT_EQ(test, avd_apple_backend.submit(avd, f), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, avd_test_apple_pack_calls, 0U);
+
+	/* NULL fp pointer must be rejected without dereferencing f->fp->cpu. */
+	f->fp = NULL;
+	KUNIT_EXPECT_EQ(test, avd_apple_backend.submit(avd, f), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, avd_test_apple_pack_calls, 0U);
+}
+
+static void avd_apple_complete_reply_skips_null_ctx(struct kunit *test)
+{
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_apple_reply reply = {
+		.client = 5,
+		.frame = 0x42,
+		.status = -EIO,
+	};
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	spin_lock_init(&avd->queue_lock);
+	ctx->client_id = 5;
+
+	/* Slot 0 models a torn/retired slot with NULL ctx; slot 1 matches reply. */
+	avd->frames[0].idx = 0;
+	avd->frames[0].state = AVD_FRAME_SUBMITTED;
+	avd->frames[0].frame_num = 0x42;
+	avd->frames[0].ctx = NULL;
+
+	avd->frames[1].idx = 1;
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&avd->frames[1], ctx, 1), 0);
+	avd->frames[1].state = AVD_FRAME_SUBMITTED;
+	avd->frames[1].frame_num = 0x42;
+
+	KUNIT_EXPECT_TRUE(test, avd_apple_complete_reply(avd, &reply));
+	KUNIT_EXPECT_EQ(test, avd->frames[0].state, AVD_FRAME_SUBMITTED);
+	KUNIT_EXPECT_EQ(test, avd->frames[1].state, AVD_FRAME_DONE);
+	KUNIT_EXPECT_EQ(test, avd->frames[1].status, -EIO);
+
+	/* Duplicate or unmatched replies must not report completion. */
+	KUNIT_EXPECT_FALSE(test, avd_apple_complete_reply(avd, &reply));
+}
+
+static void avd_test_qfw_configure_stream(struct avd_dev *avd, dma_addr_t addr,
+					  u8 fifo_idx, u32 vp_slot)
+{
+}
+
+static unsigned int avd_test_qfw_vp_done_calls;
+
+static void avd_test_qfw_vp_done_cb(struct avd_ctx *ctx,
+				    struct vb2_v4l2_buffer *dst)
+{
+	avd_test_qfw_vp_done_calls++;
+}
+
+static void avd_qfw_vp_done_flag_test(struct kunit *test)
+{
+	static const struct avd_coded_fmt_ops ops = {
+		.vp_done = avd_test_qfw_vp_done_cb,
+	};
+	static const struct avd_codec_frame_ops frame_ops = {};
+	static const struct avd_coded_fmt_desc desc = {
+		.ops = &ops,
+	};
+	static const struct avd_coded_fmt_desc frame_ops_desc = {
+		.frame_ops = &frame_ops,
+	};
+	static const struct avd_coded_fmt_desc dual_ops_desc = {
+		.ops = &ops,
+		.frame_ops = &frame_ops,
+	};
+	static const struct avd_variant variant = {
+		.revision = 4,
+		.fifo_slots = 15,
+		.vp_slots = { 4, 4, 1, 3 },
+		.configure_stream = avd_test_qfw_configure_stream,
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_frame *f;
+	struct avd_buf *prog;
+	unsigned long lock_flags;
+	u32 *words;
+	u32 flags = 0;
+	unsigned int hold = 0;
+	unsigned int i;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	prog = kunit_kzalloc(test, sizeof(*prog), GFP_KERNEL);
+	words = kunit_kcalloc(test, 4, sizeof(*words), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, prog);
+	KUNIT_ASSERT_NOT_NULL(test, words);
+
+	spin_lock_init(&avd->queue_lock);
+	avd->variant = &variant;
+	avd->capabilities = BIT(AVD_CODEC_VP9) | BIT(AVD_CODEC_AV1);
+	ctx->dev = avd;
+	ctx->coded_fmt_desc = &desc;
+	prog->cpu = words;
+	prog->size = 4 * sizeof(*words);
+	f = &avd->frames[0];
+	f->idx = 0;
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(f, ctx, 1), 0);
+	f->prog = prog;
+	f->prog_words = 1;
+	f->fifo_iova = 0x200000000ULL;
+	f->cmd[0] = AVD_CODEC_VP9;
+
+	/* Single-frame solo submit omits AVDQ_FLAG_VP_DONE (BIT(1)). */
+	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 1, 1, &hold);
+	KUNIT_EXPECT_TRUE(test, f->skip_vp_done);
+	KUNIT_EXPECT_EQ(test, hold, 0U);
+	KUNIT_ASSERT_EQ(test, avd_qfw_kunit_submit_flags(avd, f, true, &flags), 0);
+	KUNIT_EXPECT_EQ(test, flags, (u32)BIT(0));
+
+	/*
+	 * Single-frame PP completion without AVDQ_VP_NOTIFY still runs ops->vp_done()
+	 * once before retirement, skips duplicate calls, and skips error completions.
+	 */
+	avd_test_qfw_vp_done_calls = 0;
+	f->state = AVD_FRAME_DONE;
+	f->vp_done = false;
+	f->vp_retired = false;
+	f->status = 0;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
+
+	f->state = AVD_FRAME_SUBMITTED;
+	f->vp_done = false;
+	f->vp_retired = false;
+	f->status = 0;
+	spin_lock_irqsave(&avd->queue_lock, lock_flags);
+	KUNIT_EXPECT_TRUE(test, avd_slot_complete(f, f->tag, -EIO));
+	spin_unlock_irqrestore(&avd->queue_lock, lock_flags);
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+
+	/* frame_ops-only codecs have no legacy ops->vp_done and must not dereference ops. */
+	ctx->coded_fmt_desc = &frame_ops_desc;
+	f->state = AVD_FRAME_DONE;
+	f->vp_done = false;
+	f->vp_retired = false;
+	f->status = 0;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+
+	/*
+	 * Codecs exposing both legacy ops and frame_ops still run ops->vp_done()
+	 * on non-Apple backends, and skip it only on the Apple native backend.
+	 */
+	ctx->coded_fmt_desc = &dual_ops_desc;
+	f->state = AVD_FRAME_DONE;
+	f->vp_done = false;
+	f->vp_retired = false;
+	f->status = 0;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+
+	avd->backend = &avd_apple_backend;
+	f->state = AVD_FRAME_DONE;
+	f->vp_done = false;
+	f->vp_retired = false;
+	f->status = 0;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+	avd->backend = NULL;
+	ctx->coded_fmt_desc = &desc;
+
+	/* Pipelined 2-frame queued submit keeps AVDQ_FLAG_VP_DONE and arms hold. */
+	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 1, 2, &hold);
+	KUNIT_EXPECT_FALSE(test, f->skip_vp_done);
+	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
+	KUNIT_ASSERT_EQ(test, avd_qfw_kunit_submit_flags(avd, f, true, &flags), 0);
+	KUNIT_EXPECT_EQ(test, flags, (u32)(BIT(0) | BIT(1)));
+
+	/* Hold drains cleanly over AVD_VP_OVERLAP_HOLD solo frames before skipping again. */
+	for (i = 0; i < AVD_VP_OVERLAP_HOLD; i++)
+		KUNIT_EXPECT_FALSE(test, avd_slot_should_skip_vp_done(true, 1, 1, &hold));
+	KUNIT_EXPECT_EQ(test, hold, 0U);
+	KUNIT_EXPECT_TRUE(test, avd_slot_should_skip_vp_done(true, 1, 1, &hold));
+
+	/*
+	 * Contrasting 2-frame async pipeline: frame 2 arrives while frame 1 is in
+	 * flight; retire sees ready_src_bufs > 0 and arms hold so frame 2 enables
+	 * AVDQ_FLAG_VP_DONE and restores VP/PP overlap immediately.
+	 */
+	avd_slot_note_retire_queue(1, &hold);
+	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
+	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 1, 1, &hold);
+	KUNIT_EXPECT_FALSE(test, f->skip_vp_done);
+	KUNIT_ASSERT_EQ(test, avd_qfw_kunit_submit_flags(avd, f, true, &flags), 0);
+	KUNIT_EXPECT_EQ(test, flags, (u32)(BIT(0) | BIT(1)));
+
+	/* Multi-stream (inflight > 1) also keeps AVDQ_FLAG_VP_DONE armed. */
+	hold = 0;
+	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 2, 1, &hold);
+	KUNIT_EXPECT_FALSE(test, f->skip_vp_done);
+	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
+	KUNIT_CASE(avd_tag_wrap),
 	KUNIT_CASE(avd_retirement_order),
 	KUNIT_CASE(avd_watchdog_and_retry),
 	KUNIT_CASE(avd_completion_parser),
@@ -659,6 +1055,10 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_preparing_state_invariants),
 	KUNIT_CASE(avd_dst_fence_multiplane_and_dedup),
 	KUNIT_CASE(avd_dst_fence_ww_contention_and_lock_order),
+	KUNIT_CASE(avd_cleanup_serializes_retiring_frame),
+	KUNIT_CASE(avd_apple_submit_validates_fp),
+	KUNIT_CASE(avd_apple_complete_reply_skips_null_ctx),
+	KUNIT_CASE(avd_qfw_vp_done_flag_test),
 	{}
 };
 

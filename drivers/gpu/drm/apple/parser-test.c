@@ -260,18 +260,24 @@ static void parser_tiled_size_keeps_dsc_modes(struct kunit *test)
 }
 
 /*
- * A clockless T6050 external engine refuses DSC-required elements on Type-C,
- * but not on the fixed HDMI port, where 3840x2160@100/120 has only those.
+ * A clockless T6050 external engine refuses DSC-required elements on
+ * DisplayPort alt mode, but not on the fixed HDMI port, where 3840x2160@100/120
+ * has only those, nor on a Thunderbolt DP tunnel, where every RGB element of a
+ * 4K timing is one.
  */
 static void color_unclocked_dsc_refusal_port(struct kunit *test)
 {
 	/* Fixed HDMI port: DSC modes stay. */
-	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(true, true, false));
+	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(true, true, false, false));
 	/* Lent to a Type-C display, or a Type-C/DP output: refused. */
-	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, true, true));
-	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, false, false));
+	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, true, true, false));
+	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, false, false, false));
+	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, false, true, false));
+	/* A DP tunnel, on a Type-C engine or the lent HDMI one: DSC modes stay. */
+	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(true, false, true, true));
+	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(true, true, true, true));
 	/* An engine with its provider clock never refuses. */
-	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(false, false, true));
+	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(false, false, true, false));
 }
 
 /*
@@ -1799,6 +1805,54 @@ static void parser_attributes_backlight_range(struct kunit *test)
 			blob_int(blob, "BacklightLuminanceMin", cases[i].min);
 		if (cases[i].has_max)
 			blob_int(blob, "BacklightLuminanceMax", cases[i].max);
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		KUNIT_ASSERT_EQ(test, dcp_attributes_replace(dcp, &ctx, 0), 0);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_min, cases[i].want_min, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_max, cases[i].want_max, "case %u", i);
+	}
+	dcp_modes_release(dcp);
+}
+
+/*
+ * A display that reports SupportsBacklightControl and a Luminance block but no
+ * BacklightLuminanceMin/Max gets DCP_EXT_BL_FALLBACK_MIN up to its
+ * frame-average luminance; a reported range still wins, and without control
+ * there is no range at all.
+ */
+static void parser_attributes_backlight_luminance_fallback(struct kunit *test)
+{
+	static const struct {
+		bool control, has_range;
+		s64 max_fall;
+		u32 want_min, want_max;
+	} cases[] = {
+		{ true, false, 500 << 16, 4 << 16, 500 << 16 },
+		{ true, true, 500 << 16, 4 << 16, 600 << 16 },
+		{ false, false, 500 << 16, 0, 0 },
+		/* a frame average at or below the policy bottom gives no range */
+		{ true, false, 4 << 16, 0, 0 },
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_parse_ctx ctx;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	parser_modes_init(dcp);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		put_unaligned_le32(0xd3, blob->data);
+		blob->size = 4;
+		blob_tag(blob, 1, 2 + 2 * cases[i].has_range);
+		blob_bool(blob, "SupportsBacklightControl", cases[i].control);
+		if (cases[i].has_range) {
+			blob_int(blob, "BacklightLuminanceMin", 4 << 16);
+			blob_int(blob, "BacklightLuminanceMax", 600 << 16);
+		}
+		blob_key(blob, "Luminance");
+		blob_tag(blob, 1, 2);
+		blob_int(blob, "Max", 1000 << 16);
+		blob_int(blob, "MaxFrameAverage", cases[i].max_fall);
 		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
 		KUNIT_ASSERT_EQ(test, dcp_attributes_replace(dcp, &ctx, 0), 0);
 		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_min, cases[i].want_min, "case %u", i);
@@ -3723,6 +3777,45 @@ static void parser_unsafe_beyond_link(struct kunit *test)
 }
 
 /*
+ * An LG UltraGear 1440p monitor behind a USB-C to HDMI cable (K114s): the
+ * firmware prefers both its own 2560x1440@120, unsafe above 340 MHz, and a
+ * 3840x2160@60 with one safe element.  Only the latter can be the default;
+ * the other stays on offer.  Unsafe timings the firmware does not prefer, or
+ * that only DSC can carry, are still over the link.
+ */
+static void parser_unsafe_preferred_offered(struct kunit *test)
+{
+	static const struct parser_unsafe_timing timings[] = {
+		{ 111, 16598, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 60, true, true,
+		  false, true },
+		{ 40, 6442, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 120, true, true },
+		{ 132, 6440, 2560, 2720, 48, 32, 1440, 1481, 3, 5, 60, false, false },
+		{ 78, 6441, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 144, false, true },
+		{ 79, 6439, 2560, 2720, 48, 32, 1440, 1525, 3, 5, 165, true, true, true },
+	};
+	static const bool over[] = { false, false, false, true, true };
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	const struct dcp_display_mode *def;
+	struct dcp_display_mode *modes;
+	unsigned int count, i;
+
+	static_assert(ARRAY_SIZE(over) == ARRAY_SIZE(timings));
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	modes = parser_unsafe_modes(test, blob, timings, ARRAY_SIZE(timings),
+				    false, &count);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, (unsigned int)ARRAY_SIZE(timings));
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 111);
+	for (i = 0; i < count; i++) {
+		KUNIT_EXPECT_EQ(test, modes[i].timing_mode_id, timings[i].id);
+		KUNIT_EXPECT_EQ(test, parser_beyond_link(&modes[i], true), over[i]);
+	}
+	kfree(modes);
+}
+
+/*
  * On a DSC-capable external pipe (ctx.dsc_default), a safe DSC-required
  * native timing such as 3840x2160@120 Hz beats 3840x2160@60 Hz as the default
  * mode.  Unsafe DSC timings stay excluded, and pipes without ctx.dsc_default
@@ -3863,6 +3956,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_rejected_replacement),
 	KUNIT_CASE(parser_attribute_epoch),
 	KUNIT_CASE(parser_attributes_backlight_range),
+	KUNIT_CASE(parser_attributes_backlight_luminance_fallback),
 	KUNIT_CASE(parser_attributes_malformed),
 	KUNIT_CASE(parser_optional_flag_extent),
 	KUNIT_CASE(parser_attribute_deferred),
@@ -3875,6 +3969,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_external_sdr),
 	KUNIT_CASE(parser_unsafe_preferred_usable_wins),
 	KUNIT_CASE(parser_unsafe_beyond_link),
+	KUNIT_CASE(parser_unsafe_preferred_offered),
 	KUNIT_CASE(parser_dsc_default_prefers_higher_refresh),
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
 	KUNIT_CASE(parser_scaling_mode_mask),

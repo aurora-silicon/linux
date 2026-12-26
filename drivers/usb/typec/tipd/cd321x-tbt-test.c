@@ -411,6 +411,8 @@ static struct cd321x *cd321x_tbt_test_port(struct kunit *test, bool pd_ordered_s
 	cd321x_tbt_test_add_router_ordered(test, &cd321x_test_router, pd_ordered_stop);
 	flush_work(&cd->tbt_attach_work);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cd->tbt_switch);
+	/* Taking the router queued a cable read: let it stop while still initializing. */
+	flush_delayed_work(&cd->resume_work);
 	scoped_guard(mutex, &cd->tps.lock)
 		cd->pm.phase = CD321X_PM_RUNNING;
 	return cd;

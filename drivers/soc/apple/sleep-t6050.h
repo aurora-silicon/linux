@@ -753,6 +753,12 @@ static int t6050_sleep_pmu_xfer(struct apple_sleep *s, u8 opcode, u16 address,
 					 len);
 }
 
+/* The PMU's RTC alarm can fire: enabled, and its interrupt not masked. */
+static bool t6050_rtc_alarm_armed(u8 control, u8 mask)
+{
+	return (control & T6050_RTC_CTL_ARMED) && !(mask & BIT(0));
+}
+
 /* Before the shared last-stop/enclave boundary: failure must leave ANS running. */
 static int t6050_sleep_check_alarm(struct apple_sleep *s)
 {
@@ -765,7 +771,7 @@ static int t6050_sleep_check_alarm(struct apple_sleep *s)
 	if (!ret)
 		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_MASK, NULL, &mask, 1);
 	/* No armed alarm is no refusal: the SMC's wake sources (lid, keys) do not need it */
-	if (!ret && (!(control & T6050_RTC_CTL_ARMED) || (mask & BIT(0))))
+	if (!ret && !t6050_rtc_alarm_armed(control, mask))
 		return 0;
 	if (!ret)
 		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL,
@@ -1125,6 +1131,34 @@ static void t6050_sleep_boot_auto(struct apple_sleep *s)
 		r->spmi_runtime_mask = readl(s->spmi + M5_SPMI_IRQ_EN);
 }
 
+static void __iomem *t6050_ioremap(struct device *dev, resource_size_t start,
+				   resource_size_t size)
+{
+	void __iomem *base = ioremap(start, size);
+
+	if (base && devm_add_action_or_reset(dev, apple_sleep_iounmap, (void __force *)base))
+		return NULL;
+	return base;
+}
+
+static void __iomem *t6050_of_iomap(struct device *dev, struct device_node *np, int index)
+{
+	void __iomem *base = of_iomap(np, index);
+
+	if (base && devm_add_action_or_reset(dev, apple_sleep_iounmap, (void __force *)base))
+		return NULL;
+	return base;
+}
+
+static struct platform_device *t6050_find_device(struct device *dev, struct device_node *np)
+{
+	struct platform_device *pdev = of_find_device_by_node(np);
+
+	if (pdev && devm_add_action_or_reset(dev, apple_sleep_put_device, &pdev->dev))
+		return NULL;
+	return pdev;
+}
+
 /* A block an op names: the radio's and the PHY's, an SPMI bus, or one of this node's reg entries */
 static bool t6050_ops_block(struct apple_sleep *s, u32 b)
 {
@@ -1146,7 +1180,7 @@ static bool t6050_ops_block(struct apple_sleep *s, u32 b)
 		of_node_put(bus);
 	} else if (b >= T6050_RBLK_NODE && !of_address_to_resource(np, b - T6050_RBLK_NODE, &res)) {
 		/* Shared with the drivers of those blocks: not claimed */
-		r->rblk[b] = of_iomap(np, b - T6050_RBLK_NODE);
+		r->rblk[b] = t6050_of_iomap(s->dev, np, b - T6050_RBLK_NODE);
 		r->rblk_size[b] = r->rblk[b] ? resource_size(&res) : 0;
 	}
 	return r->rblk[b];
@@ -1447,7 +1481,9 @@ static void __iomem *t6050_radio_block(struct apple_sleep *s, struct device_node
 	if (idx < 0 || of_address_to_resource(np, idx, &res))
 		return NULL;
 	r->rblk_size[blk] = size ?: resource_size(&res);
-	r->rblk[blk] = ioremap(res.start, r->rblk_size[blk]);
+	r->rblk[blk] = t6050_ioremap(s->dev, res.start, r->rblk_size[blk]);
+	if (!r->rblk[blk])
+		r->rblk_size[blk] = 0;
 	return r->rblk[blk];
 }
 
@@ -1476,12 +1512,12 @@ static int t6050_sleep_map_radio(struct apple_sleep *s)
 	/* The four ports' PHY words from phy0, and the PHY's common page below them */
 	if (!of_address_to_resource(np, of_property_match_string(np, "reg-names", "phy0"), &res) &&
 	    (res.start & 0xfffff) == 0x10000) {
-		r->rblk[T6050_RBLK_LANES] = ioremap(res.start, 0x10000);
-		r->rblk_size[T6050_RBLK_LANES] = 0x10000;
-		r->rblk[T6050_RBLK_PHY_CMN] = ioremap(res.start - 0xc000, 0x4000);
-		r->rblk_size[T6050_RBLK_PHY_CMN] = 0x4000;
+		r->rblk[T6050_RBLK_LANES] = t6050_ioremap(s->dev, res.start, 0x10000);
+		r->rblk_size[T6050_RBLK_LANES] = r->rblk[T6050_RBLK_LANES] ? 0x10000 : 0;
+		r->rblk[T6050_RBLK_PHY_CMN] = t6050_ioremap(s->dev, res.start - 0xc000, 0x4000);
+		r->rblk_size[T6050_RBLK_PHY_CMN] = r->rblk[T6050_RBLK_PHY_CMN] ? 0x4000 : 0;
 	}
-	r->radio_host = of_find_device_by_node(np);
+	r->radio_host = t6050_find_device(s->dev, np);
 	port = of_get_next_child(np, NULL);
 	if (port && !of_parse_phandle_with_args(port, "reset-gpios", "#gpio-cells", 0, &args)) {
 		r->n1_perst = args.args[0];
@@ -1490,12 +1526,18 @@ static int t6050_sleep_map_radio(struct apple_sleep *s)
 	of_node_put(port);
 	if (!of_map_iommu_id(np, 0x100, &dart)) {
 		pdev = of_find_device_by_node(dart.np);
-		r->dart[T6050_DART_APCIE0] = of_iomap(dart.np, 0);
-		of_node_put(dart.np);
 		if (!pdev) {
+			of_node_put(dart.np);
 			ret = -EPROBE_DEFER;
 			goto out;
 		}
+		ret = devm_add_action_or_reset(s->dev, apple_sleep_put_device, &pdev->dev);
+		if (ret) {
+			of_node_put(dart.np);
+			goto out;
+		}
+		r->dart[T6050_DART_APCIE0] = t6050_of_iomap(s->dev, dart.np, 0);
+		of_node_put(dart.np);
 		r->radio_dart = pdev;
 	}
 	if (!r->n1_ecam || !r->n1_port || !r->n1_phy || !r->n1_perst)
@@ -1563,8 +1605,8 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 	if (ret)
 		return ret;
 	/*
-	 * Attach the ANE genpd guard before any raw of_iomap()/of_find_device_by_node()
-	 * mappings so an -EPROBE_DEFER unwinds cleanly through devm without leaks.
+	 * Attach the ANE genpd guard early so -EPROBE_DEFER unwinds before
+	 * mapping the remaining register blocks and radio devices.
 	 */
 	ret = t6050_cluster_ane_preinit(s);
 	if (ret)
@@ -1592,7 +1634,7 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 		if (!np)
 			break;
 		/* Shared with the DART driver, so not claimed. */
-		s->region->dart[i] = of_iomap(np, 0);
+		s->region->dart[i] = t6050_of_iomap(s->dev, np, 0);
 		of_node_put(np);
 	}
 	for (i = 0; i < ARRAY_SIZE(s->region->spmi_bus); i++) {
@@ -1601,7 +1643,7 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 		if (!np)
 			break;
 		/* Each has its own driver, or none: not claimed. */
-		s->region->spmi_bus[i] = of_iomap(np, 0);
+		s->region->spmi_bus[i] = t6050_of_iomap(s->dev, np, 0);
 		of_node_put(np);
 	}
 	{
@@ -1615,7 +1657,7 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 		for_each_compatible_node(np, NULL, "apple,t8142-spmi") {
 			if (!own || of_address_to_resource(np, 0, &res) || res.start != own->start)
 				continue;
-			bus = of_find_device_by_node(np);
+			bus = t6050_find_device(s->dev, np);
 			if (bus)
 				s->region->pmu_bus = &bus->dev;
 			of_node_put(np);
@@ -1649,14 +1691,14 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 			idx = of_property_match_string(s->dev->of_node, "reg-names", opt[i].name);
 			if (idx >= 0)
 				*(void __iomem **)((u8 *)s->region + opt[i].off) =
-					of_iomap(s->dev->of_node, idx);
+					t6050_of_iomap(s->dev, s->dev->of_node, idx);
 		}
 	}
 	{
 		struct device_node *np = of_parse_phandle(s->dev->of_node, "apple,pinctrl", 0);
 
 		if (np) {
-			s->region->ap_gpio = of_iomap(np, 0);
+			s->region->ap_gpio = t6050_of_iomap(s->dev, np, 0);
 			of_node_put(np);
 		}
 	}
@@ -5280,7 +5322,7 @@ static const struct apple_sleep_soc t6050_sleep_soc = {
 	.smc_policy = &t6050_smc_policy,
 	.early_context = true,
 	.own_wake = true,
-	.machine = "apple,j714s",
+	.check_cpu_inventory = true,
 	/* The interrupt mask every SPMI bus has through the sleep, as on T8140 and T8132 */
 	.spmi_notify_sleep = 0x2000001,
 	.boot_mpidr = 0x040000,
@@ -5416,7 +5458,7 @@ static const struct apple_sleep_soc t6050_j716c_sleep_soc = {
 	.pmp_unstarted = true,
 	.clusters_down_first = true,
 	.lower_venc0 = true,
-	.machine = "apple,j716c",
+	.check_cpu_inventory = true,
 	.spmi_notify_sleep = 0x2000001,
 	.boot_mpidr = 0x040000,
 	.cpu_count = 18,

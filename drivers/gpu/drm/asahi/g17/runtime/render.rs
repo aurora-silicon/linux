@@ -276,6 +276,7 @@ impl RenderState {
             return Err(EIO);
         }
         entry.pair = pair.take();
+        note_returned_quarantine(entry.pair.as_deref());
         entry.clear_dependencies();
         entry.borrowed_replay = None;
         entry.borrowed_switch = None;
@@ -297,6 +298,17 @@ impl RenderState {
             self.pools.save(init, pool)?;
         }
         Ok(())
+    }
+}
+
+/// Notes the quarantine of a pair put back into its entry after a loan off the device mutex.
+/// A quarantine that began while the pair was lent was noted before its return, and an idle
+/// check in between kept the slot's earlier state (`Registry::quarantined_qids`): noted again
+/// here, the next idle check finds the pair in place. The caller of every such return queues an
+/// event pass once unlocked (`Shared::queue_events_for_quarantine`).
+fn note_returned_quarantine(pair: Option<&Pair>) {
+    if pair.is_some_and(Pair::quarantined) {
+        crate::g17::qos::note_quarantine();
     }
 }
 
@@ -1771,6 +1783,34 @@ impl Registry {
                 parked.forget_registration();
             }
         }
+    }
+
+    /// The QIDs of quarantined render pairs and compute queues, and those of render slots whose
+    /// pair is lent out, for `Port::qos_set_quarantined`. Like `render_in_flight` and
+    /// `compute::Queue::in_flight`, which leave quarantined work out of the idle check.
+    pub(in crate::g17) fn quarantined_qids(&self) -> (u128, u128) {
+        let qid_bit = |qid: u8| 1u128.checked_shl(u32::from(qid)).unwrap_or(0);
+        let (mut quarantined, mut lent) = (0u128, 0u128);
+        for entry in self.render.entries.iter().flatten() {
+            let qids = entry
+                .reservation
+                .ids
+                .iter()
+                .fold(0u128, |mask, id| mask | qid_bit(id.qid()));
+            match entry.pair.as_ref() {
+                Some(pair) if pair.quarantined() => quarantined |= qids,
+                Some(_) => {}
+                None => lent |= qids,
+            }
+        }
+        for entry in self.compute.iter().flatten() {
+            if let Some(queue) = entry.queue.as_deref() {
+                if queue.quarantined() {
+                    quarantined |= qid_bit(queue.qid());
+                }
+            }
+        }
+        (quarantined, lent)
     }
 
     pub(in crate::g17) fn render_in_flight(&self) -> bool {

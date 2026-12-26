@@ -639,6 +639,32 @@ static void isp_test_power_line_frequency(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0x003c0000);
 }
 
+static void isp_test_sharpness_control(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	int i;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	isp->sharpness = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
+					   V4L2_CID_SHARPNESS, 0, 255, 1, 0x80);
+	KUNIT_ASSERT_NOT_NULL(test, isp->sharpness);
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0x80);
+
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->sharpness, 0xc0), 0);
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0xc0);
+}
+
 static int isp_test_config_reply(struct apple_isp *isp, void *args, u32 insize,
 				 u32 outsize, int timeout)
 {
@@ -2058,6 +2084,14 @@ static void isp_test_desk_view_commands(struct kunit *test)
 		.scl1 = true,
 		.meta_size = ISP_META_SIZE_T8140,
 		.desk_view = true,
+		.tile_gdc = true,
+	};
+	static const struct apple_isp_hw hw_t8142 = {
+		.gen = ISP_GEN_T8140,
+		.fw_abi = ISP_FW_ABI_H17,
+		.scl1 = true,
+		.meta_size = ISP_META_SIZE_T8140,
+		.desk_view = true,
 	};
 	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
 	struct isp_test_nv12_trace *trace;
@@ -2083,7 +2117,7 @@ static void isp_test_desk_view_commands(struct kunit *test)
 	isp->frame_rate = 30;
 	isp->desk_frame_rate = 25;
 
-	/* Desk View stream sends desk mode, tile GDC, and its own 25 fps rate. */
+	/* Desk View stream with tile_gdc sends desk mode, tile GDC, and its own 25 fps rate. */
 	isp->active_vbq = &isp->desk_vbq;
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
 	KUNIT_EXPECT_TRUE(test, isp->fw_desk_dirty);
@@ -2096,6 +2130,20 @@ static void isp_test_desk_view_commands(struct kunit *test)
 	i = isp_test_find(trace, CISP_CMD_CH_AE_FRAME_RATE_MAX_SET);
 	KUNIT_ASSERT_GE(test, i, 0);
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 25U * ISP_FRAME_RATE_SCALE);
+
+	/* T8142 (no BesProc tile GDC) sends desk mode only and omits tile GDC commands. */
+	memset(trace, 0, sizeof(*trace));
+	isp->hw = &hw_t8142;
+	isp->fw_desk_dirty = false;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_TRUE(test, isp->fw_desk_dirty);
+	i = isp_test_find(trace, CISP_CMD_CH_DESKVIEW_MODE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1U);
+	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_TILE_GDC_ENABLE), 0);
+	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_MAX_GDC_STRENGTH_GET), 0);
+	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_GDC_STRENGTH_SET), 0);
+	isp->hw = &hw_t8132;
 
 	/* Main stream does not send desk view commands and uses its own 30 fps rate. */
 	memset(trace, 0, sizeof(*trace));
@@ -2176,6 +2224,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_mlvnr_config_switch),
 	KUNIT_CASE(isp_test_face_detection_gate),
 	KUNIT_CASE(isp_test_power_line_frequency),
+	KUNIT_CASE(isp_test_sharpness_control),
 	KUNIT_CASE(isp_test_snf_radial),
 	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),

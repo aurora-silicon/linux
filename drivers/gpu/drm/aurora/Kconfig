@@ -15,6 +15,7 @@ config DRM_AURORA
 	select RUST_DRM_GEM_SHMEM_HELPER
 	select APPLE_PMP_REPORT if OF && PM
 	select APPLE_T6030_GPU_PMP_LINK if APPLE_DISPLAY_GATE
+	select WANT_DEV_COREDUMP
 	help
 	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs. Binds M1 and
 	  M2 families on firmware 27.2 (G13 / t8103, t6000, t6001 and G14 /

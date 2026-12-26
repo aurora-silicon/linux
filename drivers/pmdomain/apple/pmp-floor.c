@@ -924,8 +924,9 @@ static int pmp_floor_probe(struct apple_pmp_report *rep)
 	u64 on;
 
 	if (!of_property_present(dev->of_node, "apple,cpu-memory-floor")) {
-		dev_warn_once(dev,
-			      "DT missing apple,cpu-memory-floor; CPU memory floor disabled\n");
+		if (!rep->offsets->clpc_memory_floor)
+			dev_warn_once(dev,
+				      "DT missing apple,cpu-memory-floor; CPU memory floor disabled\n");
 		return 0;
 	}
 	/* A bad floor description costs the floor only, never the report. */

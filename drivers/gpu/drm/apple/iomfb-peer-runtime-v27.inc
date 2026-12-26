@@ -60,16 +60,19 @@ static void dcp_peer_started_on_owner(struct apple_dcp *owner, void *data, void 
 	struct dcp_swap_start_resp_h17p *resp = data;
 	struct apple_dcp *peer = dcp_peer_scanout_v27(owner);
 	u32 id = owner->swap.h17p.swap.swap_id;
+	u8 brightness_update;
+	u64 brightness_nits;
 
 	lockdep_assert_held(&owner->iomfb.lock);
 	if (IS_ERR_OR_NULL(peer) || peer != cookie || resp->ret || resp->swap_id != id) {
 		dcp_peer_swap_error(owner, "start/ID", resp->ret ?: -EPROTO);
 		return;
 	}
+
 	/* Keep the logical atomic input intact. Both split wire records are
 	 * primary-owned; dcp_push copies the peer's record into its own queue. */
-	iomfb_serialize_present_h17p(&owner->present_h17p, &owner->swap.h17p);
-	if (!iomfb_apply_backlight_h17p(owner, &owner->swap.h17p, &owner->present_h17p)) {
+	if (!iomfb_apply_backlight_v27(owner, &owner->swap.h17p,
+				       &brightness_update, &brightness_nits)) {
 		dcp_peer_swap_error(owner, "surface preparation", -EINVAL);
 		return;
 	}
@@ -77,10 +80,8 @@ static void dcp_peer_started_on_owner(struct apple_dcp *owner, void *data, void 
 	if (owner->v27_a407) {
 		/* The statements below on the A407 records, for both engines. */
 		iomfb_serialize_present_v27_a407(&owner->present_v27_a407, &owner->swap.h17p);
-		owner->present_v27_a407.swap.brightness_update =
-			owner->present_h17p.swap[0x354] & 1;
-		owner->present_v27_a407.swap.brightness_nits =
-			get_unaligned_le64(owner->present_h17p.swap + 0x35e);
+		owner->present_v27_a407.swap.brightness_update = brightness_update;
+		owner->present_v27_a407.swap.brightness_nits = brightness_nits;
 		dcp_external_stamp_submit(owner, &owner->present_v27_a407.swap);
 		dcp_peer_split_swap_v27_a407(&owner->present_v27_a407,
 					     &owner->peer_present_v27_a407,
@@ -104,8 +105,8 @@ static void dcp_peer_started_on_owner(struct apple_dcp *owner, void *data, void 
 		return;
 	}
 	iomfb_serialize_present_v27(&owner->present_v27, &owner->swap.h17p);
-	owner->present_v27.swap.brightness_update = owner->present_h17p.swap[0x354] & 1;
-	owner->present_v27.swap.brightness_nits = get_unaligned_le64(owner->present_h17p.swap + 0x35e);
+	owner->present_v27.swap.brightness_update = brightness_update;
+	owner->present_v27.swap.brightness_nits = brightness_nits;
 	dcp_external_stamp_submit(owner, &owner->present_v27.swap);
 	dcp_peer_split_swap_v27(&owner->present_v27, &owner->peer_present_v27,
 				owner->peer_tiling.width);

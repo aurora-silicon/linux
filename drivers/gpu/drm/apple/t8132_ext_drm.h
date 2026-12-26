@@ -33,9 +33,6 @@ void t8132_ext_drm_backlight(struct device *dcpext);
 int t8132_ext_drm_sink_eld(struct device *dcpext, u8 *eld, size_t size);
 /* The swap of @dcpext's last direct frame is done (shown or lost). */
 void t8132_ext_drm_flip_done(struct device *dcpext);
-/* Whether @state has one of these CRTCs, and wait for their flips. */
-bool t8132_ext_drm_in_commit(struct drm_atomic_commit *state);
-void t8132_ext_drm_wait_flips(struct drm_atomic_commit *state);
 /* System-sleep event from appledrm's PM notifier: a notifier return value. */
 int t8132_ext_drm_pm_event(unsigned long event);
 #else
@@ -51,8 +48,6 @@ static inline int t8132_ext_drm_sink_eld(struct device *dcpext, u8 *eld, size_t 
 	return -ENODEV;
 }
 static inline void t8132_ext_drm_flip_done(struct device *dcpext) { }
-static inline bool t8132_ext_drm_in_commit(struct drm_atomic_commit *state) { return false; }
-static inline void t8132_ext_drm_wait_flips(struct drm_atomic_commit *state) { }
 static inline int t8132_ext_drm_pm_event(unsigned long event) { return NOTIFY_DONE; }
 #endif
 

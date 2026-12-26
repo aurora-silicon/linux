@@ -88,8 +88,8 @@ enum dwc3_apple_state {DWC3_APPLE_PROBE_PENDING,DWC3_APPLE_NO_CABLE,DWC3_APPLE_H
  (DWC3_VER_IS(_ip, _ver) && (dwc)->version_type >= _ip##_VERSIONTYPE_##_from && \
   (!(_ip##_VERSIONTYPE_##_to) || (dwc)->version_type <= _ip##_VERSIONTYPE_##_to))
 enum usb_device_speed {USB_SPEED_UNKNOWN,USB_SPEED_LOW,USB_SPEED_FULL,USB_SPEED_HIGH,USB_SPEED_WIRELESS,USB_SPEED_SUPER,USB_SPEED_SUPER_PLUS};
-struct dwc3 {int num_usb3_ports,num_usb2_ports;int usb3_generic_phy[2],usb2_generic_phy[2],usb3_phy,usb2_phy;int current_dr_role;unsigned int ip,revision,version_type;bool dis_u3_susphy_quirk,gadget_suspended,usb2_gadget_lpm_disable,int_ep_as_bulk_quirk;enum usb_device_speed maximum_speed;};
-struct dwc3_apple {struct device*dev;struct dwc3 dwc;int lock,reset;enum dwc3_apple_state state;bool fixed_hub,host_only,rpm_held,core_active,core_exit_pending,reset_pending,dt_dis_u3_susphy,sleep_ddr,sleep_gadget_off,sleep_dead;unsigned usb3_power_off_pending,usb2_power_off_pending;int usb2_phy;
+struct dwc3 {int num_usb3_ports,num_usb2_ports;int usb3_generic_phy[2],usb2_generic_phy[2],usb3_phy,usb2_phy;int current_dr_role;unsigned int ip,revision,version_type;bool dis_u3_susphy_quirk,dis_u2_susphy_quirk,gadget_suspended,usb2_gadget_lpm_disable,int_ep_as_bulk_quirk;enum usb_device_speed maximum_speed;};
+struct dwc3_apple {struct device*dev;struct dwc3 dwc;int lock,reset;enum dwc3_apple_state state;bool fixed_hub,host_only,rpm_held,core_active,core_exit_pending,reset_pending,dt_dis_u3_susphy,dt_dis_u2_susphy,sleep_ddr,sleep_gadget_off,sleep_dead;unsigned usb3_power_off_pending,usb2_power_off_pending;int usb2_phy;
  int sleep_pm_lock;enum dwc3_apple_sleep_phase sleep_phase;bool sleep_syscore;enum usb_device_speed maximum_speed;};
 static void apple_sleep_usb_slp_ddr(bool on){(void)on;}
 static int core_error,host_error,gadget_error,reset_error,role_error,start_role;
@@ -104,6 +104,7 @@ static int dwc3_host_init(struct dwc3*d){return host_error;}
 static int dwc3_apple_host_start(struct dwc3_apple*a){return dwc3_host_init(&a->dwc);}
 static int dwc3_gadget_init(struct dwc3*d){return gadget_error;}
 static void dwc3_host_exit(struct dwc3*d){role_exits++;}
+static void dwc3_apple_host_exit(struct dwc3_apple*a){a->dwc.dis_u2_susphy_quirk=a->dt_dis_u2_susphy;dwc3_host_exit(&a->dwc);}
 static void dwc3_gadget_exit(struct dwc3*d){role_exits++;}
 static void dwc3_enable_susphy(struct dwc3*d,bool v){assert(v);}
 static void dwc3_core_exit(struct dwc3*d){core_exits++;}
@@ -149,7 +150,7 @@ static void rcu_leave(int*depth){assert(rcu_depth--==(unsigned)*depth);}
 #define __guard() int __attribute__((cleanup(rcu_leave),unused)) rcu_scope=rcu_enter()
 static void wiphy_lock(struct wiphy*w){assert(!wiphy_depth++);}
 static void wiphy_unlock(struct wiphy*w){assert(wiphy_depth--==1);}
-struct mt7932 {struct ieee80211_channel channels[MT7932_CHANNELS_2G],channels5[MT7932_CHANNELS_5G],channels6[MT7932_CHANNELS_6G];struct wiphy*wiphy;struct net_device*netdev;struct {struct device dev;}*pdev;struct mt7932_reg_snapshot reg_desired,reg_deferred;unsigned reg_generation,response_lock,startup_work;bool reg_pending,stopping,interface_registered,connecting,connected,disconnecting,reg_deferral,data_ready,six_ap_valid,roam_moving;int data_lock;int connect_error,assoc_start,assoc_done,discovery_done;struct {bool requested,filtering,match_enabled;} idle;uint64_t policy_disabled[(MT7932_CHANNELS+63)/64];};
+struct mt7932 {struct ieee80211_channel channels[MT7932_CHANNELS_2G],channels5[MT7932_CHANNELS_5G],channels6[MT7932_CHANNELS_6G];struct wiphy*wiphy;struct net_device*netdev;struct {struct device dev;}*pdev;struct mt7932_reg_snapshot reg_desired,reg_deferred;unsigned reg_generation,response_lock,startup_work;bool reg_pending,stopping,interface_registered,connecting,connect_held,connected,disconnecting,reg_deferral,data_ready,six_ap_valid,roam_moving;int data_lock;int connect_error,assoc_start,assoc_done,discovery_done;struct {bool requested,filtering,match_enabled;} idle;uint64_t policy_disabled[(MT7932_CHANNELS+63)/64];};
 #define spin_lock(l) ((void)(l))
 #define spin_unlock(l) ((void)(l))
 static void mt_data_kick_locked(struct mt7932*m){assert(0 && "unexpected TX boundary");}
@@ -280,7 +281,12 @@ int main(int argc,char**argv){
   /* A move to another AP carries the connection on: still deferred. */
   m.connected=false;m.roam_moving=true;m.reg_deferral=false;reg_notify(&w,&request);
   assert(m.reg_generation==applied&&!m.reg_pending&&m.reg_deferral&&get_unaligned_le32(m.reg_desired.domain+16)==IEEE80211_CHAN_NO_IR);
-  m.roam_moving=false;
+  /* So does a join that has started, but not one that is being cancelled. */
+  m.roam_moving=false;m.connecting=true;m.reg_deferral=false;reg_notify(&w,&request);
+  assert(m.reg_generation==applied&&!m.reg_pending&&m.reg_deferral);
+  m.disconnecting=true;m.reg_deferral=false;reg_notify(&w,&request);
+  assert(m.reg_generation==applied+1&&m.reg_pending&&!m.reg_deferral);
+  m.connecting=m.disconnecting=m.reg_pending=false;
   m.stopping=true;unsigned n=m.reg_generation;request.alpha2[0]='U';reg_notify(&w,&request);assert(m.reg_generation==n);
  }
  puts("PASS");return 0;

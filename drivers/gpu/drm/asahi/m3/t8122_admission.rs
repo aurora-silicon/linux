@@ -54,25 +54,28 @@ pub(crate) fn validate_identity_for(
 }
 
 /// Firmware-interface selection is exact and does not change physical GPU encodings.
-pub(crate) fn profile_for(compat:&[u32],j613:bool)->Option<Profile> {
+pub(crate) fn profile_for(compat: &[u32], t8122_gpu: bool) -> Option<Profile> {
     match compat {
-        [14,8,3]=>Some(Profile::Legacy),
-        [26,6,2] if j613=>Some(Profile::Extended),
-        _=>None,
+        [14, 8, 3] => Some(Profile::Legacy),
+        [26, 6, 2] if t8122_gpu => Some(Profile::Extended),
+        _ => None,
     }
 }
 
 #[cfg(not(test))]
-pub(crate) fn loaded_profile(pdev:&kernel::platform::Device<kernel::device::Core<'_>>)
-    ->kernel::error::Result<Profile> {
-    use kernel::{c_str,prelude::*};
-    let node=pdev.as_ref().of_node().ok_or(ENODEV)?;
-    let compat:KVec<u32>=node.get_property(c_str!("apple,firmware-compat"))?;
-    #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
-    let j613 = super::m3_board::board_is(b"apple,j613");
-    #[cfg(not(CONFIG_DRM_ASAHI_M3_T8122))]
-    let j613 = false;
-    profile_for(&compat, j613).ok_or(ENODEV)
+pub(crate) fn loaded_profile(
+    pdev: &kernel::platform::Device<kernel::device::Core<'_>>,
+) -> kernel::error::Result<Profile> {
+    use kernel::{c_str, prelude::*};
+    let node = pdev.as_ref().of_node().ok_or(ENODEV)?;
+    let compat: KVec<u32> = node.get_property(c_str!("apple,firmware-compat"))?;
+    #[cfg(all(CONFIG_DRM_ASAHI_M3_T8122, CONFIG_APPLE_T8122_FW26))]
+    let t8122_gpu = node
+        .get_property::<KVec<u8>>(c_str!("compatible"))
+        .is_ok_and(|list| list.split(|b| *b == 0).any(|s| s == b"apple,agx-t8122"));
+    #[cfg(not(all(CONFIG_DRM_ASAHI_M3_T8122, CONFIG_APPLE_T8122_FW26)))]
+    let t8122_gpu = false;
+    profile_for(&compat, t8122_gpu).ok_or(ENODEV)
 }
 
 /// Shape of the voltage-sorted running-state tables: one entry per distinct millivolt,
@@ -334,12 +337,22 @@ mod tests {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
-    #[test] fn extended_admission_requires_exact_firmware_and_j613() {
-        for board in [false,true] {
-            assert_eq!(profile_for(&[14,8,3],board),Some(Profile::Legacy));
-            assert_eq!(profile_for(&[26,6,2],board),if board{Some(Profile::Extended)}else{None});
-            for wrong in [&[][..],&[26,6][..],&[26,6,1][..],&[26,6,2,0][..],&[14,8,4][..]] {
-                assert_eq!(profile_for(wrong,board),None);
+    #[test]
+    fn extended_admission_requires_exact_firmware_and_t8122_gpu() {
+        for t8122_gpu in [false, true] {
+            assert_eq!(profile_for(&[14, 8, 3], t8122_gpu), Some(Profile::Legacy));
+            assert_eq!(
+                profile_for(&[26, 6, 2], t8122_gpu),
+                if t8122_gpu { Some(Profile::Extended) } else { None }
+            );
+            for wrong in [
+                &[][..],
+                &[26, 6][..],
+                &[26, 6, 1][..],
+                &[26, 6, 2, 0][..],
+                &[14, 8, 4][..],
+            ] {
+                assert_eq!(profile_for(wrong, t8122_gpu), None);
             }
         }
     }

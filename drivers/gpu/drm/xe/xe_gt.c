@@ -41,6 +41,7 @@
 #include "xe_gt_sysfs.h"
 #include "xe_gt_topology.h"
 #include "xe_guc_exec_queue_types.h"
+#include "xe_guc_log.h"
 #include "xe_guc_pc.h"
 #include "xe_guc_rc.h"
 #include "xe_guc_submit.h"
@@ -894,12 +895,12 @@ static int do_gt_restart(struct xe_gt *gt)
 	if (IS_SRIOV_VF(gt_to_xe(gt)))
 		return vf_gt_restart(gt);
 
+	xe_gt_mcr_set_implicit_defaults(gt);
 	xe_pat_init(gt);
 
 	xe_gt_enable_host_l2_vram(gt);
 	xe_gt_enable_comp_1wcoh(gt);
 
-	xe_gt_mcr_set_implicit_defaults(gt);
 	xe_reg_sr_apply_mmio(&gt->reg_sr, gt);
 
 	err = xe_wopcm_init(&gt->uc.wopcm);
@@ -913,6 +914,18 @@ static int do_gt_restart(struct xe_gt *gt)
 	if (err)
 		return err;
 
+	/*
+	 * Program MOCS, engine save/restore WAs, and CCS mode before GuC
+	 * upload so GuC boots with the same hardware state as probe.
+	 */
+	xe_mocs_init(gt);
+
+	for_each_hw_engine(hwe, gt, id)
+		xe_reg_sr_apply_mmio(&hwe->reg_sr, gt);
+
+	/* Get CCS mode in sync between sw/hw */
+	xe_gt_apply_ccs_mode(gt);
+
 	err = xe_uc_load_hw(&gt->uc);
 	if (err)
 		return err;
@@ -921,14 +934,6 @@ static int do_gt_restart(struct xe_gt *gt)
 		xe_lmtt_init_hw(gt);
 		xe_gt_sriov_pf_init_hw(gt);
 	}
-
-	xe_mocs_init(gt);
-
-	for_each_hw_engine(hwe, gt, id)
-		xe_reg_sr_apply_mmio(&hwe->reg_sr, gt);
-
-	/* Get CCS mode in sync between sw/hw */
-	xe_gt_apply_ccs_mode(gt);
 
 	err = xe_uc_start(&gt->uc);
 	if (err)
@@ -1102,6 +1107,8 @@ int xe_gt_resume(struct xe_gt *gt)
 		xe_gt_err(gt, "resume failed (%pe)\n", ERR_PTR(-ETIMEDOUT));
 		return -ETIMEDOUT;
 	}
+
+	xe_guc_log_reset(&gt->uc.guc.log);
 
 	err = do_gt_restart(gt);
 	if (err)

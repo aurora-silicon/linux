@@ -321,6 +321,11 @@ impl PmpData {
         // SAFETY: `apple_pmp_restore()` holds `pmp_lock`, preventing `teardown()`
         // from calling `stop_rtkit()` and dropping `RtKit` during this restore.
         to_result(unsafe { bindings::apple_rtkit_reinit(rtk_raw) })?;
+        // Non-counted-FIFO mailboxes (e.g. T8112 asc-mailbox-v4) do not set
+        // I2A_CONTROL bit 0 in `apple_mbox_enable_hw()`; enable RX explicitly
+        // before releasing the ASC CPU so the firmware's HELLO is not dropped.
+        // SAFETY: `rtk_raw` is valid under `pmp_lock` and the mailbox is active.
+        unsafe { bindings::apple_rtkit_set_recv_enabled(rtk_raw, true) };
         // `apple_rtkit_reinit()` synchronously flushed the old RX workqueue and
         // restarted the mailbox for the new session before returning.
         {
@@ -1289,6 +1294,8 @@ impl rtkit::Operations for PmpData {
     }
 
     fn crashed(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _crashlog: Option<&[u8]>) {
+        // SAFETY: only sets a flag, from any context.
+        unsafe { bindings::apple_pmp_firmware_crashed() };
         data.fail_display(EIO);
         // SAFETY: `data.dev.as_raw()` is a live `struct device *` for the lifetime of `PmpData`.
         unsafe { bindings::apple_pmp_report_mark_crashed(data.dev.as_raw()) };
@@ -1523,6 +1530,14 @@ impl platform::Driver for PmpDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        // Do not start PMP firmware in a restore kernel while a resume-from-disk
+        // attempt is pending: a running PMP keeps DMAing through its DART while
+        // swsusp_arch_resume() overwrites boot-kernel DRAM, and leaves CPU_RUN=1
+        // so the restored kernel's PmpData::restore() skips cold restart.
+        // SAFETY: Only reads a global hibernation state flag.
+        if unsafe { bindings::pm_hibernate_resume_pending() } {
+            return Err(EPROBE_DEFER);
+        }
         // SAFETY: read-only acquire load of built-in atomic retirement flag.
         if unsafe { bindings::apple_pmp_report_is_retired() } {
             dev_err!(

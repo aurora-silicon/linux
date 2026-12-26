@@ -480,6 +480,17 @@ const GLOBAL_TAB_T602X: &[u8] = &[
     0, 2, 2, 1, 1, 90, 75, 1, 1, 1, 2, 90, 75, 1, 1, 1, 2, 90, 75, 1, 1, 1, 1, 90, 75, 1, 1,
 ];
 
+impl V27_2SocParams {
+    /// Whether all compute goes through one firmware queue. On M1 Pro, with several compute
+    /// queues busy, a command can stop making progress until the firmware's compute watchdog
+    /// kills it (linux#7359). M1 Max and Ultra share the GPU design but have not been tested.
+    /// The cost: the queue runs in order, so a job waits for all compute queued before it, other
+    /// programs' too, and a render that waits for such a job is late as well.
+    pub(crate) const fn single_compute_queue(&self) -> bool {
+        self.gpu_core_id == GPU_CORE_G13S
+    }
+}
+
 pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 8] = [
     V27_2SocParams {
         chip_id: 0x8103,

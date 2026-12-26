@@ -102,7 +102,7 @@ static int dcp_peer_limited_stop_v27(struct apple_dcp *dcp, struct apple_dcp *pe
 				  response, sizeof(response));
 	if (ret || get_unaligned_le32(response + 4))
 		return ret ?: -EIO;
-	dev_info(dcp->dev, "platform limit: pair stopped, its peer left off\n");
+	dev_info(dcp->dev, "no pair any more: stopped, its peer left off\n");
 	return -EOPNOTSUPP;
 }
 
@@ -112,6 +112,9 @@ static void dcp_peer_transition_end(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->peer_transition_seq,
 			   dcp->peer_transition_seq + 1);
 		smp_store_release(&dcp->peer_transition_active, false);
+		/* The engine a USB-C display waits for may be free now. */
+		if (dcp->peer_recalled || dcp->peer_replug)
+			mod_delayed_work(system_freezable_wq, &dcp->peer_recall_wq, 0);
 	}
 	wake_up_all(&dcp_peer_stop_wq);
 }
@@ -166,7 +169,7 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 		    READ_ONCE(peer->sleep_v27_closed) ||
 		    !dcp_peer_transport_idle(dcp) ||
 		    !dcp_peer_transport_idle(peer) || peer->fixed_phy ||
-		    peer->nr_typec_routes || !peer->crtc ||
+		    peer->active_typec_route || !peer->crtc ||
 		    !peer->crtc->base.state || peer->crtc->base.state->active ||
 		    !device_trylock(peer->dev)) {
 			ret = -EBUSY;
@@ -222,14 +225,19 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 			goto peer_unlock;
 		}
 	}
-	ret = dcp_peer_prepare_v27(dcp, peer, min_vrr);
+	/* Each engine has its own curves, from its last PQ mode. */
+	ret = dcp_clear_pq_curves(dcp) ?: dcp_clear_pq_curves(peer) ?:
+	      dcp_peer_prepare_v27(dcp, peer, min_vrr);
 	if (ret)
 		goto peer_unlock;
 	ret = dcp_peer_install_video_v27(dcp, peer, timing, color, 4);
+	if (!ret) {
+		dcp_peer_finish_v27(dcp, peer);
+		if (dcp->output_pq && dcp_is_typec_output(dcp))
+			ret = dcp_set_pq_curves(dcp) ?: dcp_set_pq_curves(peer);
+	}
 	if (ret && ret != -EOPNOTSUPP)
 		dcp_mode_invalidate(&dcp->mode_state);
-	if (!ret)
-		dcp_peer_finish_v27(dcp, peer);
 	if (!ret) {
 		guard(mutex)(&dcp_peer_lock);
 		dcp->peer_frames = (struct dcp_peer_frames_v27){
@@ -328,17 +336,18 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		/* Not even for a CRTC being enabled: the limit has no pair to give. */
 		if (dcp_peer_limited_locked(dcp, &displays, &engines)) {
 			dev_info_ratelimited(dcp->dev,
-					     "mode %ux%u@%u refused: %u external displays on %u engines leave no pair\n",
+					     "mode %ux%u@%u refused, no second engine: %s (%u external displays on %u engines)\n",
 					     phys->hdisplay,
 					     phys->vdisplay,
 					     drm_mode_vrefresh(phys),
+					     dcp->peer_recalled ? "recalled" : "platform limit",
 					     displays, engines);
 			return -EINVAL;
 		}
 		if (!peer && crtc_state->active_changed)
 			return 0;
 		if (!peer || peer->peer_owner != dcp || peer->fixed_phy ||
-		    peer->nr_typec_routes || !peer->crtc || dcp->crashed || peer->crashed)
+		    peer->active_typec_route || !peer->crtc || dcp->crashed || peer->crashed)
 			return -EINVAL;
 		peer_crtc = &peer->crtc->base;
 	}
@@ -478,7 +487,7 @@ int dcp_peer_stop_wait_v27(struct apple_dcp *dcp, unsigned int timeout_ms)
  * is waited out before giving up.
  * Returns 1 after a stop, 0 if no pair runs, or an error.
  */
-static int dcp_peer_unplug_v27(struct apple_dcp *dcp)
+int dcp_peer_unplug_v27(struct apple_dcp *dcp)
 {
 	return dcp_peer_stop_wait_v27(dcp, 1000);
 }

@@ -94,6 +94,8 @@
  * @floor_all_clients: a CPU memory floor is stored to every CPU client's
  *	entry (the E and P clusters), and no request entry is ever read
  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
+ * @clpc_memory_floor: CPU memory floors are managed by the CLPC/PMC driver,
+ *	so an absent apple,cpu-memory-floor property is expected
  * @start_at_probe: with @starts_pmp, start the PMP once it is handed over,
  *	without waiting for a consumer to ask for it
  * @floor_through_sleep_entry: publish the CPU memory floor from .prepare to .suspend
@@ -124,6 +126,7 @@ struct apple_pmp_report_offsets {
 	bool floor_ordered_slots;
 	bool floor_all_clients;
 	bool floor_confirm;
+	bool clpc_memory_floor;
 	bool start_at_probe;
 	bool floor_through_sleep_entry;
 };
@@ -1016,6 +1019,12 @@ static int apple_pmp_report_wait_t8122_14(struct device *supplier, unsigned int 
 					     timeout_ms);
 }
 
+static const struct of_device_id apple_pmp_t8122_25g83_report_match[] = {
+	{ .compatible = "apple,t8122-pmp-25g83-report" },
+	{ .compatible = "apple,j613-25g83-pmp-report" },
+	{}
+};
+
 /* The native 25G83 PMP starts through its supplier topology, after requests
  * are seeded. Its report is pinned against removal while readiness is read.
  */
@@ -1034,8 +1043,8 @@ int apple_pmp_report_wait_supplier_ready(struct device *supplier, unsigned int t
 			return apple_pmp_report_wait_t8122_14(supplier, timeout_ms);
 		return apple_pmp_report_wait_t6030_14(supplier, timeout_ms);
 	}
-	if (!np || !of_device_is_compatible(np, t8132 ?
-		"apple,t8132-pmp-v2-report" : "apple,j613-25g83-pmp-report")) {
+	if (!np || !(t8132 ? of_device_is_compatible(np, "apple,t8132-pmp-v2-report") :
+		     !!of_match_node(apple_pmp_t8122_25g83_report_match, np))) {
 		of_node_put(np);
 		return -ENODEV;
 	}
@@ -1305,14 +1314,11 @@ static int apple_pmp_native_records(struct apple_pmp_report *rep)
 
 		selected = !aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) &&
 			!strcmp(opt, "1") &&
-			of_device_is_compatible(rep->dev->of_node, "apple,j613-25g83-pmp-report");
+			of_match_node(apple_pmp_t8122_25g83_report_match, rep->dev->of_node);
 		of_node_put(chosen);
 		if (!selected)
 			return 0;
 	}
-	if (!of_machine_is_compatible("apple,j613") ||
-	    !of_device_is_compatible(rep->dev->of_node, "apple,j613-25g83-pmp-report"))
-		return -ENODEV;
 	for_each_compatible_node(pmp, NULL, "apple,t8122-pmp-v2") {
 		link = of_parse_phandle(pmp, "apple,pmp-report", 0);
 		if (link != rep->dev->of_node || !of_device_is_available(pmp)) {
@@ -2518,14 +2524,16 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8140 = {
 	.dvfs_count = 16,
 	.fast_die = PMP_FLOOR_READ(0x1c1),
 	.fast_die_lanes = 2,
+	.clpc_memory_floor = true,
 };
 
 /*
  * T6040 (M4 Pro, "t6041" die): PTD entries 1 (PMP-STATUS), 480
  * (SOC-DEV-PS-REQ), 488 (SOC-DEV-PS-ACK), 496..543 (SOC-DEV-DVFS) and 600
  * (fast die-temperature effort: E, P0, P1). Reads are 16 bytes per entry from
- * the base, writes 8 bytes per entry from base + 0x10000. Any set bit of
- * PMP-STATUS indicates running, and no request is written before the PMP starts.
+ * the base, writes 8 bytes per entry from base + 0x10000; PTD words are read
+ * 64 bits wide. Any set bit of PMP-STATUS indicates running, and no request is
+ * written before the PMP starts.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	PMP_PTD_OFFSETS(480, 488),
@@ -2534,8 +2542,10 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	.dvfs_count = 48,
 	.fast_die = PMP_FLOOR_READ(600),
 	.fast_die_lanes = 3,
+	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 /*
@@ -2558,6 +2568,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 /*
@@ -2576,9 +2587,11 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8142 = {
 	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 static const struct of_device_id apple_pmp_report_of_match[] = {
+	{ .compatible = "apple,t8122-pmp-25g83-report", .data = &apple_pmp_offsets_j613_25g83 },
 	{ .compatible = "apple,j613-25g83-pmp-report", .data = &apple_pmp_offsets_j613_25g83 },
 	{ .compatible = "apple,t6000-pmp-v2-report", .data = &apple_pmp_offsets_t600x },
 	{ .compatible = "apple,t6020-pmp-v2-report", .data = &apple_pmp_offsets_t602x },
