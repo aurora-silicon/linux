@@ -769,6 +769,7 @@ struct ane_test_iommu_domain {
 	struct iommu_domain domain;
 	unsigned int map_calls;
 	unsigned int unmap_calls;
+	int map_err;
 	bool fail_unmap;
 };
 
@@ -781,6 +782,8 @@ static int ane_test_iommu_map_pages(struct iommu_domain *domain,
 		container_of(domain, struct ane_test_iommu_domain, domain);
 
 	td->map_calls++;
+	if (td->map_err)
+		return td->map_err;
 	*mapped = pgsize * pgcount;
 	return 0;
 }
@@ -876,7 +879,7 @@ static void ane_dart_release_scratch_tlb_and_fail_closed_test(struct kunit *test
 	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
 	__free_page(page);
 
-	/* 2. Failed TLB invalidate must retain the page (proving invalidate runs before free). */
+	/* 2. Failed TLB invalidate must retain both the drm_mm node and backing page. */
 	node = kzalloc_obj(*node);
 	KUNIT_ASSERT_NOT_NULL(test, node);
 	node->start = 5 * PAGE_SIZE;
@@ -899,8 +902,11 @@ static void ane_dart_release_scratch_tlb_and_fail_closed_test(struct kunit *test
 
 	KUNIT_EXPECT_EQ(test, regs[ANE_TEST_DART_STREAM_CMD / 4],
 			(u32)ANE_TEST_DART_CMD_INV);
+	KUNIT_EXPECT_TRUE(test, drm_mm_node_allocated(node));
 	KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page)), 2);
 	ane->dart_count = 1;
+	drm_mm_remove_node(node);
+	kfree(node);
 	put_page(page);
 	__free_page(page);
 
@@ -975,15 +981,26 @@ static void ane_dart_drain_fault_shift_and_tlb_err_test(struct kunit *test)
 	ane->scratch_pages = 0;
 	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
 
-	/* TLB invalidation failure on any DART must propagate, not be masked as 0. */
+	/*
+	 * TLB invalidation failure on any DART must fail with -EIO (never 0
+	 * and never -ETIMEDOUT, which ane_tm_execute() reserves for hung jobs).
+	 */
 	ane->dart_count = 2;
 	ane->darts[1].regs = (__force void __iomem *)regs;
 	ane->darts[1].sid = 32;
-	KUNIT_EXPECT_EQ(test, ane_dart_drain_fault(ane, 5 * PAGE_SIZE), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_dart_drain_fault(ane, 5 * PAGE_SIZE), -EIO);
 	KUNIT_EXPECT_EQ(test, ane->scratch_pages, 1);
 	ane->dart_count = 1;
 	ane_dart_release_scratch(ane, ane->scratch, ane->scratch_pages);
 	ane->scratch_pages = 0;
+	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
+
+	/* iommu_map() -ETIMEDOUT must also map to -EIO and roll back cleanly. */
+	td->map_err = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, ane_dart_drain_fault(ane, 6 * PAGE_SIZE), -EIO);
+	td->map_err = 0;
+	KUNIT_EXPECT_EQ(test, ane->scratch_pages, 0);
+	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
 
 	mutex_unlock(&ane->engine_lock);
 	drm_mm_takedown(&ane->mm);

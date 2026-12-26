@@ -328,6 +328,13 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 	ret = iommu_map(ane->domain, iova, page_to_phys(page),
 			page_size, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
 	if (ret) {
+		/*
+		 * Do not return -ETIMEDOUT: ane_tm_execute() reserves it for a
+		 * hung job with no finish event, which wedges M1 until reboot
+		 * when recovery_unproven is set.
+		 */
+		if (ret == -ETIMEDOUT)
+			ret = -EIO;
 		if (node) {
 			drm_mm_remove_node(node);
 			kfree(node);
@@ -347,7 +354,7 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 		int inv_ret = ane_dart_invalidate(ane, &ane->darts[i]);
 
 		if (inv_ret && !ret)
-			ret = inv_ret;
+			ret = -EIO;
 	}
 	return ret;
 
@@ -362,8 +369,9 @@ EXPORT_SYMBOL_IF_KUNIT(ane_dart_drain_fault);
 void ane_dart_release_scratch(struct ane_device *ane,
 			      struct ane_dart_scratch *scratch, int pages)
 {
+	struct drm_mm_node *nodes_to_free[ANE_DART_SCRATCH_MAX];
 	struct page *to_free[ANE_DART_SCRATCH_MAX];
-	int i, d, nfree = 0, inv_ret = 0;
+	int i, d, nnodes = 0, nfree = 0, inv_ret = 0;
 	u64 page_size;
 
 	if (!scratch || pages <= 0 || !ane->shift || ane->shift > PAGE_SHIFT ||
@@ -379,9 +387,10 @@ void ane_dart_release_scratch(struct ane_device *ane,
 				       page_size);
 		if (unmapped != page_size) {
 			/*
-			 * Retain the drm_mm node and backing page fail-closed so
-			 * the IOVA is never reused and a live PTE cannot DMA
-			 * into freed RAM.
+			 * Retain the backing page and any dedicated scratch
+			 * drm_mm node fail-closed so a live PTE cannot DMA
+			 * into freed RAM; for host-backed entries, the host
+			 * BO owns the drm_mm node.
 			 */
 			dev_err(ane->dev,
 				"scratch unmap short at %#llx: %zu; retaining range\n",
@@ -392,10 +401,9 @@ void ane_dart_release_scratch(struct ane_device *ane,
 			continue;
 		}
 		if (scratch[i].node) {
-			drm_mm_remove_node(scratch[i].node);
-			kfree(scratch[i].node);
+			nodes_to_free[nnodes++] = scratch[i].node;
+			scratch[i].node = NULL;
 		}
-		scratch[i].node = NULL;
 		scratch[i].host = NULL;
 		if (scratch[i].page) {
 			to_free[nfree++] = scratch[i].page;
@@ -411,9 +419,17 @@ void ane_dart_release_scratch(struct ane_device *ane,
 	}
 	if (inv_ret) {
 		dev_err(ane->dev,
-			"DART TLB invalidate failed (%d) during scratch release; retaining %d page(s)\n",
-			inv_ret, nfree);
+			"DART TLB invalidate failed (%d) during scratch release; retaining %d node(s) and %d page(s)\n",
+			inv_ret, nnodes, nfree);
 		return;
+	}
+	if (nnodes) {
+		mutex_lock(&ane->iommu_lock);
+		for (i = 0; i < nnodes; i++)
+			drm_mm_remove_node(nodes_to_free[i]);
+		mutex_unlock(&ane->iommu_lock);
+		for (i = 0; i < nnodes; i++)
+			kfree(nodes_to_free[i]);
 	}
 	for (i = 0; i < nfree; i++)
 		__free_page(to_free[i]);
