@@ -22,7 +22,9 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/swap.h>
 #include <linux/vmalloc.h>
+#include <linux/vmstat.h>
 #include <drm/drm_device.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
@@ -587,6 +589,19 @@ void aurora_shim_zero_wc(void *ptr, size_t len)
 u64 aurora_shim_available_bytes(void)
 {
 	return (u64)max_t(long, 0, si_mem_available()) << PAGE_SHIFT;
+}
+
+void aurora_shim_mem_headroom(u64 *avail_out, u64 *swap_free_out,
+			      u64 *evictable_anon_out)
+{
+	u64 avail = (u64)max_t(long, 0, si_mem_available()) << PAGE_SHIFT;
+	u64 swap_free = (u64)max_t(long, 0, get_nr_swap_pages()) << PAGE_SHIFT;
+	u64 anon_pages = (u64)global_node_page_state(NR_ACTIVE_ANON) +
+			 (u64)global_node_page_state(NR_INACTIVE_ANON);
+
+	*avail_out = avail;
+	*swap_free_out = swap_free;
+	*evictable_anon_out = anon_pages << PAGE_SHIFT;
 }
 
 u64 aurora_shim_sys_ram_bytes(void)
