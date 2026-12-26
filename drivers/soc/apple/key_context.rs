@@ -113,6 +113,28 @@ impl Scope {
     }
 }
 
+/// Whether `(record, op)` is allowed by `scope` in `phase`.
+///
+/// While `phase == Phase::New` and `scope` is still unset, `Context::bind()`
+/// may still narrow the context concurrently before authentication starts.
+/// Refusing `(Phase::New, None)` with `denial` (`EKEYREVOKED`) closes the
+/// bind/execute TOCTOU window while preserving `EPERM` for out-of-scope bound
+/// requests and leaving post-`New` lifecycle checks to `register()`/`acquire()`.
+fn scope_admits(
+    phase: Phase,
+    scope: Option<&Scope>,
+    denial: Error,
+    record: &[u8],
+    op: u32,
+) -> Result {
+    match scope {
+        Some(scope) if !scope.allows(record, op) => Err(EPERM),
+        Some(_) => Ok(()),
+        None if phase == Phase::New => Err(denial),
+        None => Ok(()),
+    }
+}
+
 /// Whether a context's device domain is still live: driver not shutting down,
 /// not suspending, and still on the generation the context was created under.
 fn domain_admits(
@@ -374,12 +396,18 @@ impl Context {
         owner_admits(self.owner_euid, crate::shim::current_euid())
     }
 
-    /// Refuses a key or an operation outside a bound context's scope.
+    /// Refuses a key or an operation outside a bound context's scope, and
+    /// refuses an unbound context while still in `Phase::New` (before `bind()`
+    /// is closed by authentication).
     pub(crate) fn in_scope(&self, record: &[u8], op: u32) -> Result {
-        match &self.inner.lock().scope {
-            Some(scope) if !scope.allows(record, op) => Err(EPERM),
-            _ => Ok(()),
-        }
+        let inner = self.inner.lock();
+        scope_admits(
+            inner.life.phase,
+            inner.scope.as_ref(),
+            inner.denial_reason(),
+            record,
+            op,
+        )
     }
 
     pub(crate) fn authenticate(&self, id: u64, completion: &Arc<Completion>) -> Result {
@@ -725,6 +753,58 @@ mod tests {
         assert!(!scope.allows(b"vault ke", SCOPE_DECRYPT));
         let both = Scope::new(record(b"k"), SCOPE_SIGN | SCOPE_DECRYPT).unwrap();
         assert!(both.allows(b"k", SCOPE_SIGN) && both.allows(b"k", SCOPE_DECRYPT));
+    }
+
+    #[test]
+    fn scope_admits_rejects_unbound_phase_new_and_enforces_bound_scope() {
+        let inner = Inner::new();
+        assert_eq!(
+            scope_admits(
+                inner.life.phase,
+                inner.scope.as_ref(),
+                inner.denial_reason(),
+                b"unauthorized key",
+                SCOPE_DECRYPT,
+            ),
+            Err(EKEYREVOKED)
+        );
+
+        // Once phase leaves Phase::New, bind() is permanently closed so an
+        // unbound context passes scope_admits and defers to check_active().
+        for phase in [
+            Phase::Authenticating,
+            Phase::Authorized,
+            Phase::Revoking,
+            Phase::Dead,
+        ] {
+            assert_eq!(
+                scope_admits(phase, None, EKEYREVOKED, b"any key", SCOPE_SIGN),
+                Ok(())
+            );
+        }
+
+        // A bound scope enforces exact key record and op across all phases.
+        let scope = Scope::new(record(b"key_a"), SCOPE_DECRYPT).unwrap();
+        for phase in [
+            Phase::New,
+            Phase::Authenticating,
+            Phase::Authorized,
+            Phase::Revoking,
+            Phase::Dead,
+        ] {
+            assert_eq!(
+                scope_admits(phase, Some(&scope), EKEYREVOKED, b"key_a", SCOPE_DECRYPT),
+                Ok(())
+            );
+            assert_eq!(
+                scope_admits(phase, Some(&scope), EKEYREVOKED, b"key_a", SCOPE_SIGN),
+                Err(EPERM)
+            );
+            assert_eq!(
+                scope_admits(phase, Some(&scope), EKEYREVOKED, b"key_b", SCOPE_DECRYPT),
+                Err(EPERM)
+            );
+        }
     }
 
     fn fake_grant() -> Grant {
