@@ -58,6 +58,31 @@ struct tb_dma_port {
 	u8 buf[];
 };
 
+static bool dma_port_error_matches(u64 req_route,
+				   const struct cfg_error_pkg *err)
+{
+	u64 err_route = tb_cfg_get_route(&err->header) & ~BIT_ULL(63);
+	int err_depth;
+	u8 next_port;
+	u64 mask;
+
+	if (err_route == req_route)
+		return true;
+
+	err_depth = tb_route_length(err_route);
+	if (err_depth >= tb_route_length(req_route))
+		return false;
+
+	if (err_depth) {
+		mask = GENMASK_ULL(err_depth * TB_ROUTE_SHIFT - 1, 0);
+		if ((req_route & mask) != err_route)
+			return false;
+	}
+
+	next_port = (req_route >> (err_depth * TB_ROUTE_SHIFT)) & 0xff;
+	return !err->port || err->port == next_port;
+}
+
 /*
  * When the switch is in safe mode it supports very little functionality
  * so we don't validate that much here.
@@ -65,23 +90,25 @@ struct tb_dma_port {
 static bool dma_port_match(const struct tb_cfg_request *req,
 			   const struct ctl_pkg *pkg)
 {
+	u64 req_route;
 	u64 route;
 
-	if (pkg->frame.size < sizeof(struct tb_cfg_header))
-		return false;
+	if (pkg->frame.eof == TB_CFG_PKG_ERROR) {
+		if (pkg->frame.size < sizeof(struct cfg_error_pkg))
+			return false;
+		return dma_port_error_matches(tb_cfg_get_route(req->request),
+					      pkg->buffer);
+	}
 
-	route = tb_cfg_get_route(pkg->buffer) & ~BIT_ULL(63);
-	if (route != tb_cfg_get_route(req->request))
-		return false;
-
-	if (pkg->frame.eof == TB_CFG_PKG_ERROR)
-		return pkg->frame.size >= sizeof(struct cfg_error_pkg);
 	if (pkg->frame.eof != req->response_type)
 		return false;
-	if (pkg->frame.size != req->response_size)
+	if (pkg->frame.size < sizeof(struct tb_cfg_header) ||
+	    pkg->frame.size != req->response_size)
 		return false;
 
-	return true;
+	req_route = tb_cfg_get_route(req->request);
+	route = tb_cfg_get_route(pkg->buffer) & ~BIT_ULL(63);
+	return route == req_route;
 }
 
 static bool dma_port_copy(struct tb_cfg_request *req, const struct ctl_pkg *pkg)
@@ -848,9 +875,147 @@ static void tb_dma_port_test_flash_block_bounds(struct kunit *test)
 	tb_dma_port_test_ctx = NULL;
 }
 
+static void tb_dma_port_test_ancestor_error_match(struct kunit *test)
+{
+	struct cfg_read_pkg request = {
+		.header = tb_cfg_make_header(0x301),
+		.addr = {
+			.seq = 1,
+			.port = 3,
+			.space = TB_CFG_PORT,
+			.offset = DMA_PORT_CAP + MAIL_DATA,
+			.length = 4,
+		},
+	};
+	struct cfg_write_pkg reply = {};
+	struct tb_cfg_request req = {
+		.request = &request,
+		.request_size = sizeof(request),
+		.request_type = TB_CFG_PKG_READ,
+		.response = &reply,
+		.response_size = 12 + 4 * 4,
+		.response_type = TB_CFG_PKG_READ,
+	};
+	struct cfg_error_pkg *err_pkg;
+	struct cfg_write_pkg *ok_pkg;
+	struct ctl_pkg pkg = {};
+
+	err_pkg = kunit_kzalloc(test, sizeof(*err_pkg), GFP_KERNEL);
+	ok_pkg = kunit_kzalloc(test, sizeof(*ok_pkg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, err_pkg);
+	KUNIT_ASSERT_NOT_NULL(test, ok_pkg);
+
+	pkg.buffer = err_pkg;
+	pkg.frame.eof = TB_CFG_PKG_ERROR;
+	pkg.frame.size = sizeof(*err_pkg);
+
+	/* Parent router reports unplug on the downstream hop leading to 0x301. */
+	err_pkg->header = tb_cfg_make_header(0x1);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->error = TB_CFG_ERROR_PORT_NOT_CONNECTED;
+	err_pkg->port = 3;
+	KUNIT_EXPECT_TRUE(test, dma_port_match(&req, &pkg));
+	KUNIT_EXPECT_TRUE(test, dma_port_copy(&req, &pkg));
+	KUNIT_EXPECT_EQ(test, req.result.err, 1);
+	KUNIT_EXPECT_EQ(test, req.result.response_route, 0x1ULL);
+	KUNIT_EXPECT_EQ(test, req.result.response_port, 3U);
+	KUNIT_EXPECT_EQ(test, req.result.tb_error,
+			TB_CFG_ERROR_PORT_NOT_CONNECTED);
+	KUNIT_EXPECT_EQ(test, dma_port_cfg_err(&req.result), -ENOTCONN);
+
+	/* Parent router reports locked port on the hop leading to 0x301. */
+	memset(&req.result, 0, sizeof(req.result));
+	err_pkg->error = TB_CFG_ERROR_LOCK;
+	KUNIT_EXPECT_TRUE(test, dma_port_match(&req, &pkg));
+	KUNIT_EXPECT_TRUE(test, dma_port_copy(&req, &pkg));
+	KUNIT_EXPECT_EQ(test, dma_port_cfg_err(&req.result), -EACCES);
+
+	/* Host router (depth 0) reports error on hop 0 leading to 0x301. */
+	err_pkg->header = tb_cfg_make_header(0x0);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->error = TB_CFG_ERROR_PORT_NOT_CONNECTED;
+	err_pkg->port = 1;
+	KUNIT_EXPECT_TRUE(test, dma_port_match(&req, &pkg));
+
+	/* Ancestor router-level errors with unspecified port (0) also match. */
+	err_pkg->port = 0;
+	KUNIT_EXPECT_TRUE(test, dma_port_match(&req, &pkg));
+	err_pkg->header = tb_cfg_make_header(0x1);
+	err_pkg->header.unknown = BIT(9);
+	KUNIT_EXPECT_TRUE(test, dma_port_match(&req, &pkg));
+
+	/* Sibling port on parent or host router must NOT match 0x301. */
+	err_pkg->header = tb_cfg_make_header(0x1);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->port = 5;
+	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
+	err_pkg->header = tb_cfg_make_header(0x0);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->port = 3;
+	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
+
+	/* Sibling, other-branch, and descendant routers must NOT match 0x301. */
+	err_pkg->header = tb_cfg_make_header(0x501);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->port = 3;
+	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
+	err_pkg->header = tb_cfg_make_header(0x3);
+	err_pkg->header.unknown = BIT(9);
+	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
+	err_pkg->header = tb_cfg_make_header(0x10301);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->port = 1;
+	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
+
+	/* Deeper multi-hop target matches every ancestor hop along its path. */
+	request.header = tb_cfg_make_header(0x050301);
+	err_pkg->header = tb_cfg_make_header(0x301);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->port = 5;
+	KUNIT_EXPECT_TRUE(test, dma_port_match(&req, &pkg));
+	err_pkg->port = 2;
+	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
+	err_pkg->header = tb_cfg_make_header(0x1);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->port = 3;
+	KUNIT_EXPECT_TRUE(test, dma_port_match(&req, &pkg));
+	err_pkg->header = tb_cfg_make_header(0x0);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->port = 1;
+	KUNIT_EXPECT_TRUE(test, dma_port_match(&req, &pkg));
+	err_pkg->header = tb_cfg_make_header(0x501);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->port = 5;
+	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
+	err_pkg->header = tb_cfg_make_header(0x07050301);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->port = 1;
+	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
+
+	/* Host router request only accepts host router errors, not children. */
+	request.header = tb_cfg_make_header(0x0);
+	err_pkg->header = tb_cfg_make_header(0x0);
+	err_pkg->header.unknown = BIT(9);
+	err_pkg->port = 3;
+	KUNIT_EXPECT_TRUE(test, dma_port_match(&req, &pkg));
+	err_pkg->header = tb_cfg_make_header(0x1);
+	err_pkg->header.unknown = BIT(9);
+	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
+
+	/* Non-error replies from an ancestor must still be rejected. */
+	request.header = tb_cfg_make_header(0x301);
+	ok_pkg->header = tb_cfg_make_header(0x1);
+	ok_pkg->header.unknown = BIT(9);
+	pkg.buffer = ok_pkg;
+	pkg.frame.eof = TB_CFG_PKG_READ;
+	pkg.frame.size = req.response_size;
+	KUNIT_EXPECT_FALSE(test, dma_port_match(&req, &pkg));
+}
+
 static struct kunit_case tb_dma_port_test_cases[] = {
 	KUNIT_CASE(tb_dma_port_test_cfg_error_errno),
 	KUNIT_CASE(tb_dma_port_test_match_and_copy),
+	KUNIT_CASE(tb_dma_port_test_ancestor_error_match),
 	KUNIT_CASE(tb_dma_port_test_rw_length_bounds),
 	KUNIT_CASE(tb_dma_port_test_flash_block_bounds),
 	{}
