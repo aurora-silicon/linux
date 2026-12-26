@@ -100,43 +100,43 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 0
     maximum: 7
-    description: TX2 clock delay tap (PCI config 0x64 bits [22:20]).
+    description: TX2 clock delay tap for UHS-I SDR104 mode (PCI config 0x64 bits [22:20]).
 
   genesys,tx2-delay-uhs:
     $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 0
     maximum: 7
-    description: TX2 clock delay tap for UHS-I SDR50/SDR104 modes (PCI config 0x64 bits [22:20]).
+    description: TX2 clock delay tap override for UHS-I SDR104 mode (PCI config 0x64 bits [22:20]).
 
   genesys,tx2-invert:
     $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 0
     maximum: 1
-    description: TX2 clock phase inversion (PCI config 0x64 bit 23).
+    description: TX2 clock phase inversion for UHS-I SDR104 mode (PCI config 0x64 bit 23).
 
   genesys,rx-delay:
     $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 0
     maximum: 7
-    description: RX sampling clock delay tap (MMIO 0x544 bits [2:0]).
+    description: RX sampling clock delay tap for UHS-I SDR104 mode (MMIO 0x544 bits [2:0]).
 
   genesys,rx-invert:
     $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 0
     maximum: 1
-    description: RX sampling clock phase inversion (PCI config 0x78 bit 3).
+    description: RX sampling clock phase inversion for UHS-I SDR104 mode (PCI config 0x78 bit 3).
 
   genesys,tx1-delay:
     $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 0
     maximum: 7
-    description: TX1 clock delay tap (PCI config 0x78 bits [6:4]).
+    description: TX1 clock delay tap for UHS-I SDR104 mode (PCI config 0x78 bits [6:4]).
 
   genesys,tx1-invert:
     $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 0
     maximum: 1
-    description: TX1 clock phase inversion (PCI config 0x78 bit 2).
+    description: TX1 clock phase inversion for UHS-I SDR104 mode (PCI config 0x78 bit 2).
 
   genesys,ssc-enable:
     $ref: /schemas/types.yaml#/definitions/uint32
