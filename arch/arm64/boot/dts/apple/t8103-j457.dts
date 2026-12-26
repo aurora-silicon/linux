@@ -10,7 +10,9 @@
 /dts-v1/;
 
 #include "t8103.dtsi"
+#include "t8103-aurora.dtsi"
 #include "t8103-jxxx.dtsi"
+#include "t8103-jxxx-aurora.dtsi"
 
 / {
 	compatible = "apple,j457", "apple,t8103", "apple,arm-platform";

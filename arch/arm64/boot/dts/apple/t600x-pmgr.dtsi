@@ -103,56 +103,6 @@
 		power-domains = <&DIE_NODE(ps_pcie0_ref)>;
 	};
 
-	DIE_NODE(ps_pms_fpwm0): power-controller@158 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x158 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(pms_fpwm0);
-
-		status = "disabled";
-	};
-
-	DIE_NODE(ps_pms_fpwm1): power-controller@160 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x160 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(pms_fpwm1);
-
-		status = "disabled";
-	};
-
-	DIE_NODE(ps_pms_fpwm2): power-controller@168 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x168 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(pms_fpwm2);
-
-		status = "disabled";
-	};
-
-	DIE_NODE(ps_pms_fpwm3): power-controller@170 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x170 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(pms_fpwm3);
-
-		status = "disabled";
-	};
-
-	DIE_NODE(ps_pms_fpwm4): power-controller@178 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x178 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(pms_fpwm4);
-
-		status = "disabled";
-	};
-
 	DIE_NODE(ps_devc0_ivdmc): power-controller@180 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
 		reg = <0x180 4>;
@@ -284,8 +234,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc1_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afnc0_ioa): power-controller@1f8 {
@@ -294,8 +244,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc0_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afnc1_ls): power-controller@200 {
@@ -304,8 +254,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc1_ls);
-		power-domains = <&DIE_NODE(ps_afnc1_ioa)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc1_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc0_ls): power-controller@208 {
@@ -314,8 +264,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc0_ls);
-		power-domains = <&DIE_NODE(ps_afnc0_ioa)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc0_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc1_lw0): power-controller@210 {
@@ -324,8 +274,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc1_lw0);
-		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 	};
 
 	DIE_NODE(ps_afnc1_lw1): power-controller@218 {
@@ -334,8 +284,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc1_lw1);
-		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 	};
 
 	DIE_NODE(ps_afnc1_lw2): power-controller@220 {
@@ -344,8 +294,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc1_lw2);
-		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 	};
 
 	DIE_NODE(ps_afnc0_lw0): power-controller@228 {
@@ -354,8 +304,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc0_lw0);
-		power-domains = <&DIE_NODE(ps_afnc0_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc0_ls)>;
 	};
 
 	DIE_NODE(ps_scodec): power-controller@230 {
@@ -446,7 +396,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(dispext0_cpu0);
 		power-domains = <&DIE_NODE(ps_dispext0_fe)>;
-		apple,min-state = <4>;
 	};
 
 	DIE_NODE(ps_dispext1_cpu0): power-controller@2a8 {
@@ -456,7 +405,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(dispext1_cpu0);
 		power-domains = <&DIE_NODE(ps_dispext1_fe)>;
-		apple,min-state = <4>;
 	};
 
 	DIE_NODE(ps_ane_sys_cpu): power-controller@2c8 {
@@ -476,7 +424,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(pmp);
-		apple,always-on;
 	};
 #endif
 
@@ -486,7 +433,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(pms_sram);
-		apple,always-on;
 	};
 
 	DIE_NODE(ps_apcie_st_sys): power-controller@2e8 {
@@ -559,9 +505,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc0_pcie);
-#ifdef APPLE_T600X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc0_common)>;
 	};
 
@@ -580,9 +523,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc1_pcie);
-#ifdef APPLE_T600X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc1_common)>;
 	};
 
@@ -601,9 +541,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc2_pcie);
-#ifdef APPLE_T600X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc2_common)>;
 	};
 
@@ -622,9 +559,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc3_pcie);
-#ifdef APPLE_T600X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc3_common)>;
 	};
 
@@ -725,72 +659,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(trace_fab);
 	};
-
-#if DIE_NO == 0
-	/*
-	 * Only the die 0 ANE is enabled. Its pmgr range ends at 0xc02c,
-	 * with set4, so no set5 is described at 0xc030.
-	 */
-	DIE_NODE(ps_ane_set0): power-controller@c000 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0xc000 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(ane_set0);
-		power-domains = <&DIE_NODE(ps_ane_sys_cpu)>;
-		status = "okay";
-	};
-
-	DIE_NODE(ps_ane_base): power-controller@c008 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0xc008 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(ane_base);
-		power-domains = <&DIE_NODE(ps_ane_set0)>;
-		status = "okay";
-	};
-
-	DIE_NODE(ps_ane_set1): power-controller@c010 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0xc010 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(ane_set1);
-		power-domains = <&DIE_NODE(ps_ane_base)>;
-		status = "okay";
-	};
-
-	DIE_NODE(ps_ane_set2): power-controller@c018 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0xc018 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(ane_set2);
-		power-domains = <&DIE_NODE(ps_ane_base)>;
-		status = "okay";
-	};
-
-	DIE_NODE(ps_ane_set3): power-controller@c020 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0xc020 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(ane_set3);
-		power-domains = <&DIE_NODE(ps_ane_base)>;
-		status = "okay";
-	};
-
-	DIE_NODE(ps_ane_set4): power-controller@c028 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0xc028 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(ane_set4);
-		power-domains = <&DIE_NODE(ps_ane_base)>;
-		status = "okay";
-	};
-#endif
 };
 
 &DIE_NODE(pmgr_east) {
@@ -877,8 +745,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc2_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afnc2_ls): power-controller@150 {
@@ -887,8 +755,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc2_ls);
-		power-domains = <&DIE_NODE(ps_afnc2_ioa)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc2_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc2_lw0): power-controller@158 {
@@ -897,8 +765,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc2_lw0);
-		power-domains = <&DIE_NODE(ps_afnc2_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc2_ls)>;
 	};
 
 	DIE_NODE(ps_afnc2_lw1): power-controller@160 {
@@ -907,8 +775,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc2_lw1);
-		power-domains = <&DIE_NODE(ps_afnc2_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc2_ls)>;
 	};
 
 	DIE_NODE(ps_afnc3_ioa): power-controller@168 {
@@ -917,8 +785,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc3_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afnc3_ls): power-controller@170 {
@@ -927,8 +795,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc3_ls);
-		power-domains = <&DIE_NODE(ps_afnc3_ioa)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc3_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc3_lw0): power-controller@178 {
@@ -937,8 +805,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc3_lw0);
-		power-domains = <&DIE_NODE(ps_afnc3_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc3_ls)>;
 	};
 
 	DIE_NODE(ps_sio): power-controller@180 {
@@ -956,7 +824,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(sio_cpu);
-		power-domains = <&DIE_NODE(ps_sio) &DIE_NODE(ps_uart_p) &DIE_NODE(ps_spi_p) &DIE_NODE(ps_audio_p)>;
+		power-domains = <&DIE_NODE(ps_sio)>;
 	};
 
 	DIE_NODE(ps_fpwm0): power-controller@190 {
@@ -1245,7 +1113,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca0);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_mca1): power-controller@290 {
@@ -1255,7 +1122,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca1);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_mca2): power-controller@298 {
@@ -1265,7 +1131,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca2);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_mca3): power-controller@2a0 {
@@ -1275,7 +1140,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca3);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_dpa0): power-controller@2a8 {
@@ -1422,8 +1286,6 @@
 		apple,always-on; /* LPDDR5 interface */
 	};
 
-#if DIE_NO == 0
-	/* disp0 is only used on die 0 of the M1 Ultra */
 	DIE_NODE(ps_disp0_fe): power-controller@328 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
 		reg = <0x328 4>;
@@ -1431,6 +1293,7 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(disp0_fe);
 		power-domains = <&DIE_NODE(ps_afnc2_lw0)>;
+		apple,always-on; /* TODO: figure out if we can enable PM here */
 	};
 
 	DIE_NODE(ps_disp0_cpu0): power-controller@350 {
@@ -1440,9 +1303,9 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(disp0_cpu0);
 		power-domains = <&DIE_NODE(ps_disp0_fe)>;
+		apple,always-on; /* TODO: figure out if we can enable PM here */
 		apple,min-state = <4>;
 	};
-#endif
 
 	DIE_NODE(ps_dispdfr_fe): power-controller@378 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
@@ -1505,7 +1368,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(isp_sys);
 		power-domains = <&DIE_NODE(ps_afnc2_lw1)>;
-		status = "disabled";
 	};
 
 	DIE_NODE(ps_venc_sys): power-controller@3b0 {
@@ -1523,6 +1385,12 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(ans2);
+		/*
+		 * The ADT makes ps_apcie_st[1]_sys depend on ps_ans2 instead,
+		 * but we'd rather have a single power domain for the downstream
+		 * device to depend on, so use this node as the child.
+		 * This makes more sense anyway (since ANS2 uses APCIE_ST).
+		 */
 		power-domains = <&DIE_NODE(ps_afnc2_lw0)>;
 	};
 
@@ -1587,86 +1455,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(venc_me1);
 		power-domains = <&DIE_NODE(ps_venc_me0)>;
-	};
-
-	/* There is a dependency tree involved with these PDs,
-	 * but we do not express it here since the ISP driver
-	 * is supposed to sequence them in the right order anyway
-	 * (and we do not know the exact tree structure).
-	 *
-	 * This also works around spurious parent PD activation
-	 * on machines with ISP disabled (desktops).
-	 */
-	DIE_NODE(ps_isp_set0): power-controller@4000 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x4000 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(isp_set0);
-	};
-
-	DIE_NODE(ps_isp_set1): power-controller@4010 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x4010 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(isp_set1);
-	};
-
-	DIE_NODE(ps_isp_fe): power-controller@4008 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x4008 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(ps_isp_fe);
-	};
-
-	DIE_NODE(ps_isp_set3): power-controller@4028 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x4028 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(isp_set3);
-	};
-
-	DIE_NODE(ps_isp_set4): power-controller@4020 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x4020 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(isp_set4);
-	};
-
-	DIE_NODE(ps_isp_set5): power-controller@4030 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x4030 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(isp_set5);
-	};
-
-	DIE_NODE(ps_isp_set6): power-controller@4018 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x4018 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(isp_set6);
-	};
-
-	DIE_NODE(ps_isp_set7): power-controller@4038 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x4038 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(isp_set7);
-	};
-
-	DIE_NODE(ps_isp_set8): power-controller@4040 {
-		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x4040 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = DIE_LABEL(isp_set8);
 	};
 };
 
@@ -1857,8 +1645,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc4_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afnc4_ls): power-controller@1a8 {
@@ -1867,8 +1655,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc4_ls);
-		power-domains = <&DIE_NODE(ps_afnc4_ioa)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc4_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc4_lw0): power-controller@1b0 {
@@ -1877,8 +1665,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc4_lw0);
-		power-domains = <&DIE_NODE(ps_afnc4_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc4_ls)>;
 	};
 
 	DIE_NODE(ps_afnc5_ioa): power-controller@1b8 {
@@ -1887,8 +1675,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc5_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afnc5_ls): power-controller@1c0 {
@@ -1897,8 +1685,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc5_ls);
-		power-domains = <&DIE_NODE(ps_afnc5_ioa)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc5_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc5_lw0): power-controller@1c8 {
@@ -1907,8 +1695,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc5_lw0);
-		power-domains = <&DIE_NODE(ps_afnc5_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc5_ls)>;
 	};
 
 	DIE_NODE(ps_dispext2_fe): power-controller@1d0 {
@@ -1927,7 +1715,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(dispext2_cpu0);
 		power-domains = <&DIE_NODE(ps_dispext2_fe)>;
-		apple,min-state = <4>;
 	};
 
 	DIE_NODE(ps_dispext3_fe): power-controller@210 {
@@ -1946,7 +1733,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(dispext3_cpu0);
 		power-domains = <&DIE_NODE(ps_dispext3_fe)>;
-		apple,min-state = <4>;
 	};
 
 	DIE_NODE(ps_msr1): power-controller@250 {
@@ -1976,7 +1762,8 @@
 		power-domains = <&DIE_NODE(ps_afnc5_lw0)>, <&DIE_NODE(ps_afr)>;
 	};
 
-	/* Unqualified secondary ANE power states are described but remain off. */
+	/* Seems to be disabled on shipping hardware */
+#if 0
 	DIE_NODE(ps_ane1_sys): power-controller@268 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
 		reg = <0x268 4>;
@@ -1984,7 +1771,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(ane1_sys);
 		power-domains = <&DIE_NODE(ps_afnc5_lw0)>;
-		status = "disabled";
 	};
 
 	DIE_NODE(ps_ane1_sys_cpu): power-controller@270 {
@@ -1994,8 +1780,8 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(ane1_sys_cpu);
 		power-domains = <&DIE_NODE(ps_ane1_sys)>;
-		status = "disabled";
 	};
+#endif
 
 	DIE_NODE(ps_venc1_dma): power-controller@8000 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
@@ -2095,7 +1881,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(msg);
-		apple,always-on; /* Core AON device? */
 	};
 
 	DIE_NODE(ps_nub_gpio): power-controller@80 {
@@ -2125,8 +1910,6 @@
 		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
 
-#if DIE_NO == 0
-	/* ATC2 and ATC3 are only connected on die 0 of the M1 Ultra */
 	DIE_NODE(ps_atc2_usb_aon): power-controller@98 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
 		reg = <0x98 4>;
@@ -2144,7 +1927,6 @@
 		label = DIE_LABEL(atc3_usb_aon);
 		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
-#endif
 
 	DIE_NODE(ps_gp_usb_aon): power-controller@a8 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
@@ -2178,8 +1960,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(debug_usb);
-		power-domains = <&DIE_NODE(ps_debug)>;
 		apple,always-on; /* Core AON device */
+		power-domains = <&DIE_NODE(ps_debug)>;
 	};
 
 	DIE_NODE(ps_debug_auth): power-controller@c8 {
@@ -2188,8 +1970,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(debug_auth);
-		power-domains = <&DIE_NODE(ps_debug)>;
 		apple,always-on; /* Core AON device */
+		power-domains = <&DIE_NODE(ps_debug)>;
 	};
 
 	DIE_NODE(ps_atc0_usb): power-controller@d0 {
@@ -2210,7 +1992,6 @@
 		power-domains = <&DIE_NODE(ps_atc1_usb_aon)>, <&DIE_NODE(ps_atc1_common)>;
 	};
 
-#if DIE_NO == 0
 	DIE_NODE(ps_atc2_usb): power-controller@e0 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
 		reg = <0xe0 4>;
@@ -2226,9 +2007,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc3_usb);
-		/* The HDMI DCP keeps driving this PHY through s2idle. */
-		apple,sleep-wakeup-path;
 		power-domains = <&DIE_NODE(ps_atc3_usb_aon)>, <&DIE_NODE(ps_atc3_common)>;
 	};
-#endif
 };
