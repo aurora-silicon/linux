@@ -2349,6 +2349,7 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t8112 = {
 	.n_ufp = 4,
 	.tunable = 4278196325,
 	.ops = &apple_dpxbar_ops,
+	.runtime_pm = true,
 };
 
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t6000 = {
@@ -2992,10 +2993,50 @@ static void apple_dpxbar_t8142_sleep_rpm_underflow_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(0, &xbar->sleep_rpm_released));
 }
 
+static void apple_dpxbar_t8112_rpm_test(struct kunit *test)
+{
+	struct apple_dpxbar *xbar;
+	void *regs;
+
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t8112-rpm",
+				       &apple_dpxbar_hw_t8112, &regs);
+	KUNIT_ASSERT_TRUE(test, xbar->hw->runtime_pm);
+
+	/* Drop the helper's active probe reference; idle crossbar suspends. */
+	pm_runtime_put_sync(xbar->dev);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(xbar->dev));
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
+
+	/* Disconnecting while already idle and suspended performs no MMIO or resume. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set(&xbar->chip->mux[MUX_DPPHY],
+					       MUX_IDLE_DISCONNECT), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(xbar->dev));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE), 0U);
+
+	/* Selecting an output resumes the crossbar and holds one reference. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set(&xbar->chip->mux[MUX_DPPHY], 1), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(xbar->dev));
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 1);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_runtime_resume(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE),
+			apple_dpxbar_hw_t8112.tunable);
+
+	/* Disconnecting drops the reference and allows runtime suspend. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set(&xbar->chip->mux[MUX_DPPHY],
+					       MUX_IDLE_DISCONNECT), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(xbar->dev), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(xbar->dev));
+
+	/* Restore the helper's baseline reference for apple_dpxbar_test_rpm_cleanup(). */
+	pm_runtime_get_noresume(xbar->dev);
+}
+
 static struct kunit_case apple_dpxbar_test_cases[] = {
 	KUNIT_CASE(apple_dpxbar_hibernation_restore_test),
 	KUNIT_CASE(apple_dpxbar_t8142_aux_acquire_test),
 	KUNIT_CASE(apple_dpxbar_t8142_rpm_test),
+	KUNIT_CASE(apple_dpxbar_t8112_rpm_test),
 	KUNIT_CASE(apple_dpxbar_tunnel_select_removed_test),
 	KUNIT_CASE(apple_dpxbar_t8142_suspend_fail_rollback_test),
 	KUNIT_CASE(apple_dpxbar_t8142_sleep_rpm_underflow_test),
