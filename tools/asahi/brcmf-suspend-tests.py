@@ -457,6 +457,7 @@ static void brcmf_keepalive_start(struct brcmf_if *i,int n) {(void)i;(void)n;can
 #define cancel_delayed_work_sync(w) ((void)(w))
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
+static void brcmf_ps_nap_pause(struct brcmf_cfg80211_info *c) {(void)c;}
 static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *c,struct brcmf_if *i) {(void)c;(void)i;}
 '''
 

@@ -539,6 +539,10 @@ static netdev_tx_t brcmf_netdev_start_xmit(struct sk_buff *skb,
 		}
 	}
 
+	if (ifp->bsscfgidx == 0 && !ifp->is_awdl &&
+	    !is_multicast_ether_addr(eh->h_dest))
+		brcmf_ps_nap_tx_kick(drvr->config);
+
 	ret = brcmf_proto_tx_queue_data(drvr, ifp->ifidx, skb);
 	if (ret < 0)
 		brcmf_txfinalize(ifp, skb, false);
@@ -600,6 +604,10 @@ void brcmf_netif_rx(struct brcmf_if *ifp, struct sk_buff *skb)
 
 	ifp->ndev->stats.rx_bytes += skb->len;
 	ifp->ndev->stats.rx_packets++;
+
+	if (ifp->bsscfgidx == 0 && !ifp->is_awdl &&
+	    skb->pkt_type == PACKET_HOST)
+		brcmf_ps_nap_note_rx(ifp->drvr->config);
 
 	brcmf_dbg(DATA, "rx proto=0x%X\n", ntohs(skb->protocol));
 	netif_rx(skb);
