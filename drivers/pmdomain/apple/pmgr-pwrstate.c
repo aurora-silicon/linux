@@ -11,6 +11,7 @@
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
@@ -65,6 +66,7 @@
 #define APPLE_PMGR_PS_PARENT_TIMEOUT 10000
 #define APPLE_PMGR_T8122_PMS_C1PPT 0x160
 #define APPLE_PMGR_T6030_ATC3_USB 0xf0
+#define APPLE_PMGR_T8112_ANE_BASE 0xc018
 #define APPLE_PMGR_RESET_TIME 1
 #define APPLE_PMGR_T8132_RESET_TIME 10
 
@@ -98,6 +100,8 @@ struct apple_pmgr_ps {
 	bool needs_reset_idle_wait;
 	bool strict_state;
 	bool wait_parent;
+	/* Power-on gets APPLE_PMGR_PS_PARENT_TIMEOUT: T8112 ane_base after a deep sleep. */
+	bool slow_power_on;
 	u32 reset_time_us;
 	/* Off in genpd but on in hardware as the system slept: someone else raised it. */
 	bool sleep_raised_by_other;
@@ -247,6 +251,12 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
 	u32 reg, cur;
 	u32 timeout = ps->strict_state ? 10000 : APPLE_PMGR_PS_SET_TIMEOUT;
+	ktime_t start = 0;
+
+	if (ps->slow_power_on && pstate == APPLE_PMGR_PS_ACTIVE) {
+		timeout = APPLE_PMGR_PS_PARENT_TIMEOUT;
+		start = ktime_get();
+	}
 
 	ret = regmap_read(ps->regmap, ps->offset, &reg);
 	if (ret < 0)
@@ -409,6 +419,13 @@ report:
 		dev_err_ratelimited(ps->dev,
 				    "PS %s: Failed to reach power state 0x%x (requested 0x%x, now: 0x%x)\n",
 				    genpd->name, pstate, reg, cur);
+	else if (start) {
+		s64 us = ktime_us_delta(ktime_get(), start);
+
+		if (us > APPLE_PMGR_PS_SET_TIMEOUT)
+			dev_info_ratelimited(ps->dev, "PS %s: slow power-on: %lld us\n",
+					     genpd->name, us);
+	}
 
 	if (!ret && auto_enable) {
 		if (ps->auto_pm_opt_in && !FIELD_GET(APPLE_PMGR_PS_AUTO, cur)) {
@@ -1456,6 +1473,14 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 
 	ps->wait_parent = of_device_is_compatible(node, "apple,t6000-pmgr-pwrstate") &&
 			  ps->offset == 0x3c0;
+	/*
+	 * After a deep sleep the T8112 ane_base switch closes slowly: 30-60 us
+	 * before any deep sleep, 0.15-1.7 ms after one, and it missed 5 ms 33 s
+	 * and 83 s after one (linux#4532). Give its power-on the parent budget
+	 * and log how long a slow one takes.
+	 */
+	ps->slow_power_on = of_device_is_compatible(node, "apple,t8112-pmgr-pwrstate") &&
+			    ps->offset == APPLE_PMGR_T8112_ANE_BASE;
 
 	ps->genpd.flags |= GENPD_FLAG_IRQ_SAFE;
 	ps->genpd.name = name;

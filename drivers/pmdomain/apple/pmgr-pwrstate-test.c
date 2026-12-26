@@ -311,6 +311,37 @@ static void pmgr_ps_power_on_slow_actual_test(struct kunit *test)
 	}
 }
 
+/*
+ * T8112 ane_base after a deep sleep: a switch that closes past
+ * APPLE_PMGR_PS_SET_TIMEOUT completes within the parent budget, at runtime
+ * and in a noirq resume, and is not rolled back.
+ */
+static void pmgr_ps_power_on_slow_power_on_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	bool system_sleep;
+
+	for (system_sleep = false; ; system_sleep = true) {
+		ps = pmgr_ps_test_named_domain(test,
+					       system_sleep ? "apple-pmgr-ps-ane-base-sleep"
+							    : "apple-pmgr-ps-ane-base-runtime",
+					       APPLE_PMGR_PS_PWRGATE, false, &r);
+		ps->slow_power_on = true;
+		ps->system_sleep = system_sleep;
+		r->active_delay_us = PMGR_PS_TEST_LATE_US;
+		KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+		KUNIT_EXPECT_EQ(test, r->active_delay_us, 0U);
+		KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val),
+				APPLE_PMGR_PS_ACTIVE);
+		KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val),
+				APPLE_PMGR_PS_ACTIVE);
+		KUNIT_EXPECT_EQ(test, r->auto_writes, 1U);
+		if (system_sleep)
+			break;
+	}
+}
+
 /* An unavailable parent is a bounded failure, including during noirq resume. */
 static void pmgr_ps_power_on_parent_stuck_test(struct kunit *test)
 {
@@ -2279,6 +2310,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_other_domain_test),
 	KUNIT_CASE(pmgr_ps_power_on_actual_delayed_test),
 	KUNIT_CASE(pmgr_ps_power_on_slow_actual_test),
+	KUNIT_CASE(pmgr_ps_power_on_slow_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_stuck_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_only_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_read_error_test),
