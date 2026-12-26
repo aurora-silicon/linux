@@ -147,6 +147,8 @@ pub(crate) struct QueueRender {
     binding: Pin<KBox<Mutex<Option<Binding>>>>,
     /// Runtime publication turn when a packet of this queue was last published, for priority aging.
     last_served: AtomicU64,
+    /// The engine time of the DRM file that owns the queue (fdinfo `drm-engine-*`).
+    usage: Arc<crate::usage::Client>,
 }
 
 pub(crate) struct Prep {
@@ -212,6 +214,7 @@ impl QueueRender {
         graph: Arc<crate::gpu::GpuManagerG14V13_5>,
         ualloc: Arc<Mutex<crate::alloc::DefaultAllocator>>,
         ualloc_priv: Arc<Mutex<crate::alloc::DefaultAllocator>>,
+        usage: Arc<crate::usage::Client>,
     ) -> Result<Self> {
         let buffer = graph.new_render_buffer(ualloc.clone(), ualloc_priv)?;
         Ok(Self {
@@ -220,7 +223,15 @@ impl QueueRender {
             ualloc,
             binding: KBox::pin_init(new_mutex!(None), GFP_KERNEL)?,
             last_served: AtomicU64::new(0),
+            usage,
         })
+    }
+
+    /// Charges one retired stage to the queue's file. The commands of one engine share a
+    /// firmware queue, which can overlap them, so the file counts the union of its stages.
+    pub(crate) fn charge(&self, engine: crate::usage::Engine, [start, end]: [u64; 2]) {
+        let hz = <crate::gpu::GpuManagerG14V13_5 as crate::gpu::Gpu>::base_clock_hz(&self.graph);
+        self.usage.add_union(engine, start, end, hz);
     }
 
     pub(crate) fn last_served(&self) -> u64 {
