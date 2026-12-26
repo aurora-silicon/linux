@@ -1256,7 +1256,9 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 		/* The PHY starts cold first; the firmware then trains. */
 		ret = ib->disp.phy->activate(&ib->disp);
 		if (ret) {
-			dev_err(dcp->dev, "PHY activation failed: %d\n", ret);
+			/* As in detect(): another DCP drives the HDMI port. */
+			if (ret != -EBUSY)
+				dev_err(dcp->dev, "PHY activation failed: %d\n", ret);
 			goto out;
 		}
 		/* A pipe powered on without a surface fetches from a null base. */
