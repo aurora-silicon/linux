@@ -8,6 +8,15 @@ use kernel::error::{from_err_ptr, to_result, Result};
 use kernel::mm::{Mm, RssCounter};
 use kernel::prelude::*;
 
+mod of;
+
+pub(crate) use of::{
+    adt_read_gpu_classic_into, adt_read_gpu_opps, of_read_adt_sram, of_read_aux_opps,
+    of_read_chosen_string, of_read_opp_cells, of_read_opps, of_read_u32_array,
+    of_read_u32_array_exact, of_read_u32_var, of_read_u64_array_exact, of_read_v27_2_opps,
+    pmp_t602x_agx_vote, AdtGpuClassic,
+};
+
 macro_rules! opaque_types {
     ($($name:ident),* $(,)?) => {
         $(#[repr(C)] pub(crate) struct $name { _opaque: [u8; 0] })*
@@ -126,14 +135,6 @@ extern "C" {
     fn aurora_shim_pm_post_unregister(ptr: *mut c_void);
     fn aurora_shim_classic_vertex_clustering() -> i32;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
-    fn aurora_shim_of_mem_region(
-        dev: *mut bindings::device, name: *const c_char, phys_out: *mut u64, size_out: *mut u64,
-        cpu_out: *mut *mut c_void, is_wb_out: *mut bool,
-    ) -> c_int;
-    fn aurora_shim_of_mem_region_count(dev: *mut bindings::device) -> c_int;
-    fn aurora_shim_of_mem_region_at(
-        dev: *mut bindings::device, idx: c_int, phys_out: *mut u64, size_out: *mut u64,
-    ) -> c_int;
     fn aurora_shim_ioremap_res(
         pdev: *mut bindings::platform_device, idx: c_int, name: *const c_char, phys_out: *mut u64,
         size_out: *mut u64,
@@ -261,62 +262,6 @@ extern "C" {
         crashed: *const core::sync::atomic::AtomicI32,
     ) -> c_int;
     fn aurora_shim_psd_set(dev: *mut bindings::device, name: *const c_char, target: u32) -> c_int;
-    fn aurora_shim_of_read_u32_array(
-        dev: *mut bindings::device, prop: *const c_char, out: *mut u32, count: usize,
-    ) -> c_int;
-    fn aurora_shim_of_read_u32_array_exact(
-        dev: *mut bindings::device,
-        prop: *const c_char,
-        out: *mut u32,
-        count: usize,
-    ) -> c_int;
-    fn aurora_shim_of_read_u64_array_exact(
-        dev: *mut bindings::device,
-        prop: *const c_char,
-        out: *mut u64,
-        count: usize,
-    ) -> c_int;
-    fn aurora_shim_of_read_chosen_string(
-        prop: *const c_char,
-        out: *mut u8,
-        max_len: usize,
-    ) -> c_int;
-    fn aurora_shim_of_read_opps(
-        dev: *mut bindings::device, freq_mhz: *mut u32, volt_mv: *mut u32, sram_mv: *mut u32,
-        volt1_mv: *mut u32, sram1_mv: *mut u32, lanes_out: *mut u32, max_count: usize,
-    ) -> c_int;
-    fn aurora_shim_of_read_aux_opps(
-        dev: *mut bindings::device, freq_mhz: *mut u32, volt0_mv: *mut u32, volt1_mv: *mut u32,
-        sram_floor_mv_out: *mut u32, lanes_out: *mut u32, max_count: usize,
-    ) -> c_int;
-    fn aurora_shim_of_read_opp_cells(
-        dev: *mut bindings::device, table: *const c_char, hz: *mut u64, core_uv: *mut u32,
-        sram_uv: *mut u32, cells: *mut u32, sram_cells: *mut u32, max_cells: usize,
-        max_count: usize,
-    ) -> c_int;
-    fn aurora_shim_of_read_v27_2_opps(
-        dev: *mut bindings::device,
-        table: *const c_char,
-        hz: *mut u64,
-        pwr_mw: *mut u32,
-        volt_mv: *mut u32,
-        cells: *mut u32,
-        max_cells: usize,
-        max_count: usize,
-    ) -> c_int;
-    fn aurora_shim_of_read_adt_sram(out: *mut u8, max_bytes: usize) -> c_int;
-    fn aurora_shim_of_read_u32_var(
-        dev: *mut bindings::device,
-        prop: *const c_char,
-        out: *mut u32,
-        max_count: usize,
-    ) -> c_int;
-    fn aurora_shim_pmp_t602x_agx_vote(enable: bool) -> c_int;
-    fn aurora_shim_adt_read_gpu_classic(out: *mut AdtGpuClassic) -> c_int;
-    fn aurora_shim_adt_read_gpu_opps(
-        freq_mhz: *mut u32, aux_freq_mhz: *mut u32, volt_mv: *mut u32, sram_mv: *mut u32,
-        max_count: usize,
-    ) -> c_int;
     fn aurora_shim_clpc_get(dev: *mut bindings::device, out: *mut *mut ClpcCtx) -> c_int;
     fn aurora_shim_clpc_has_gpu(ctx: *const ClpcCtx) -> bool;
     fn aurora_shim_clpc_power_cap_level(ctx: *const ClpcCtx, max_level: *mut u32) -> u32;
@@ -653,50 +598,21 @@ pub(crate) struct ReservedRegion {
 
 impl ReservedRegion {
     pub(crate) fn count(dev: *mut bindings::device) -> usize {
-        // SAFETY: `dev` is a valid platform device pointer (or null, handled in C).
-        let n = unsafe { aurora_shim_of_mem_region_count(dev) };
-        if n > 0 { n as usize } else { 0 }
+        of::mem_region_count(dev)
     }
 
     pub(crate) fn bounds_at(dev: *mut bindings::device, idx: usize) -> Result<Option<(u64, u64)>> {
-        let idx = c_int::try_from(idx).map_err(|_| EINVAL)?;
-        let mut phys = 0u64;
-        let mut size = 0u64;
-        // SAFETY: `dev` is a valid device pointer; output pointers are valid stack locals.
-        let ret = unsafe { aurora_shim_of_mem_region_at(dev, idx, &mut phys, &mut size) };
-        if ret == -(bindings::ENODEV as c_int) {
-            return Ok(None);
-        }
-        to_result(ret)?;
-        Ok(Some((phys, size)))
+        of::mem_region_bounds_at(dev, idx)
     }
 
     pub(crate) fn map(dev: *mut bindings::device, name: &CStr) -> Option<Self> {
-        let mut phys = 0u64;
-        let mut size = 0u64;
-        let mut cpu = core::ptr::null_mut();
-        let mut is_wb = false;
-        // SAFETY: `dev` and `name` are valid; output pointers are valid stack locals.
-        let ret = unsafe {
-            aurora_shim_of_mem_region(
-                dev,
-                name.as_char_ptr(),
-                &mut phys,
-                &mut size,
-                &mut cpu,
-                &mut is_wb,
-            )
-        };
-        if ret == 0 && !cpu.is_null() {
-            Some(Self {
-                phys,
-                size,
-                cpu: cpu.cast::<u8>(),
-                is_wb,
-            })
-        } else {
-            None
-        }
+        let (phys, size, cpu, is_wb) = of::mem_region_map(dev, name)?;
+        Some(Self {
+            phys,
+            size,
+            cpu,
+            is_wb,
+        })
     }
 }
 
@@ -1647,230 +1563,6 @@ pub(crate) const fn ns_to_counter(ns: u64, freq: u64) -> u64 {
     (ns / NSEC_PER_SEC)
         .saturating_mul(freq)
         .saturating_add((ns % NSEC_PER_SEC).saturating_mul(freq) / NSEC_PER_SEC)
-}
-
-#[inline]
-pub(crate) fn of_read_u32_array(dev: *mut bindings::device, prop: &CStr, out: &mut [u32]) -> i32 {
-    // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.
-    unsafe { aurora_shim_of_read_u32_array(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len()) }
-}
-
-#[inline]
-pub(crate) fn of_read_u32_array_exact(
-    dev: *mut bindings::device,
-    prop: &CStr,
-    out: &mut [u32],
-) -> i32 {
-    // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.
-    unsafe {
-        aurora_shim_of_read_u32_array_exact(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len())
-    }
-}
-
-#[inline]
-pub(crate) fn of_read_u64_array_exact(
-    dev: *mut bindings::device,
-    prop: &CStr,
-    out: &mut [u64],
-) -> i32 {
-    // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.
-    unsafe {
-        aurora_shim_of_read_u64_array_exact(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len())
-    }
-}
-
-#[inline]
-pub(crate) fn of_read_chosen_string(prop: &CStr, out: &mut [u8]) -> i32 {
-    // SAFETY: `prop` is a valid NUL-terminated C string and `out` is valid for `out.len()` bytes.
-    unsafe { aurora_shim_of_read_chosen_string(prop.as_char_ptr(), out.as_mut_ptr(), out.len()) }
-}
-
-#[inline]
-pub(crate) fn of_read_opps(
-    dev: *mut bindings::device, freq: &mut [u32], volt: &mut [u32], sram: &mut [u32],
-    volt1: &mut [u32], sram1: &mut [u32],
-) -> (usize, usize) {
-    let max_n = freq.len().min(volt.len()).min(sram.len()).min(volt1.len()).min(sram1.len());
-    let mut lanes = 1u32;
-    // SAFETY: all slices have length >= `max_n`.
-    let n = unsafe {
-        aurora_shim_of_read_opps(
-            dev,
-            freq.as_mut_ptr(),
-            volt.as_mut_ptr(),
-            sram.as_mut_ptr(),
-            volt1.as_mut_ptr(),
-            sram1.as_mut_ptr(),
-            &mut lanes,
-            max_n,
-        )
-    };
-    if n < 0 {
-        (0, 1)
-    } else {
-        (n as usize, (lanes as usize).clamp(1, 2))
-    }
-}
-
-pub(crate) fn of_read_opp_cells<const N: usize>(
-    dev: *mut bindings::device, table: &CStr, hz: &mut [u64], core_uv: &mut [[u32; N]],
-    sram_uv: &mut [[u32; N]], cells: &mut [u32], sram_cells: &mut [u32],
-) -> Result<usize> {
-    let max_n = hz
-        .len()
-        .min(core_uv.len())
-        .min(sram_uv.len())
-        .min(cells.len())
-        .min(sram_cells.len());
-    // SAFETY: every slice holds `max_n` entries; `[[u32; N]]` is `max_n * N` contiguous `u32`s.
-    let n = unsafe {
-        aurora_shim_of_read_opp_cells(
-            dev,
-            table.as_char_ptr(),
-            hz.as_mut_ptr(),
-            core_uv.as_mut_ptr().cast::<u32>(),
-            sram_uv.as_mut_ptr().cast::<u32>(),
-            cells.as_mut_ptr(),
-            sram_cells.as_mut_ptr(),
-            N,
-            max_n,
-        )
-    };
-    if n < 0 {
-        Err(Error::from_errno(n))
-    } else {
-        Ok(n as usize)
-    }
-}
-
-#[inline]
-pub(crate) fn of_read_aux_opps(
-    dev: *mut bindings::device, freq: &mut [u32], volt0: &mut [u32], volt1: &mut [u32],
-) -> (usize, usize, u32) {
-    let max_n = freq.len().min(volt0.len()).min(volt1.len());
-    let mut floor_mv = 0u32;
-    let mut lanes = 1u32;
-    // SAFETY: all slices have length >= `max_n`.
-    let n = unsafe {
-        aurora_shim_of_read_aux_opps(
-            dev,
-            freq.as_mut_ptr(),
-            volt0.as_mut_ptr(),
-            volt1.as_mut_ptr(),
-            &mut floor_mv,
-            &mut lanes,
-            max_n,
-        )
-    };
-    if n < 0 {
-        (0, 1, 0)
-    } else {
-        (n as usize, (lanes as usize).clamp(1, 2), floor_mv)
-    }
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-pub(crate) struct AdtGpuClassic {
-    pub(crate) rows: u32,
-    pub(crate) tables: u32,
-    pub(crate) freq_mhz: [u32; 16],
-    pub(crate) aux_freq_mhz: [u32; 16],
-    pub(crate) volt_mv: [[u32; 16]; 8],
-    pub(crate) sram_mv: [[u32; 16]; 8],
-    pub(crate) cs_dies: u32,
-    pub(crate) cs_count: u32,
-    pub(crate) cs_sram_floor_mv: [u32; 2],
-    pub(crate) cs_freq_mhz: [u32; 16],
-    pub(crate) cs_volt_mv: [[u32; 16]; 2],
-    pub(crate) afr_dies: u32,
-    pub(crate) afr_count: u32,
-    pub(crate) afr_sram_floor_mv: [u32; 2],
-    pub(crate) afr_freq_mhz: [u32; 16],
-    pub(crate) afr_volt_mv: [[u32; 16]; 2],
-    pub(crate) memory_controllers: u32,
-    pub(crate) power_sample_clks: u32,
-    pub(crate) avg_power_filter_tc_ms: u32,
-}
-
-// SAFETY: `AdtGpuClassic` consists solely of integer fields and fixed integer arrays.
-unsafe impl pin_init::Zeroable for AdtGpuClassic {}
-
-#[inline]
-pub(crate) fn adt_read_gpu_classic_into(out: &mut AdtGpuClassic) -> bool {
-    // SAFETY: `out` is a valid `#[repr(C)]` struct matching `struct aurora_adt_gpu_classic`.
-    let n = unsafe { aurora_shim_adt_read_gpu_classic(out) };
-    n >= 2 && out.tables >= 1 && out.tables <= 8
-}
-
-#[inline]
-pub(crate) fn of_read_v27_2_opps(
-    dev: *mut bindings::device,
-    table: &CStr,
-    hz: &mut [u64],
-    pwr_mw: &mut [u32],
-    volt_mv: &mut [u32],
-    cells: &mut [u32],
-    max_cells: usize,
-) -> i32 {
-    let max_count = hz
-        .len()
-        .min(pwr_mw.len())
-        .min(cells.len())
-        .min(volt_mv.len() / max_cells.max(1));
-    // SAFETY: slices have capacity for `max_count` entries and `max_count * max_cells` volts.
-    unsafe {
-        aurora_shim_of_read_v27_2_opps(
-            dev,
-            table.as_char_ptr(),
-            hz.as_mut_ptr(),
-            pwr_mw.as_mut_ptr(),
-            volt_mv.as_mut_ptr(),
-            cells.as_mut_ptr(),
-            max_cells,
-            max_count,
-        )
-    }
-}
-
-#[inline]
-pub(crate) fn of_read_adt_sram(out: &mut [u8]) -> i32 {
-    // SAFETY: `out` is a valid writable byte slice of length `out.len()`.
-    unsafe { aurora_shim_of_read_adt_sram(out.as_mut_ptr(), out.len()) }
-}
-
-#[inline]
-pub(crate) fn of_read_u32_var(dev: *mut bindings::device, prop: &CStr, out: &mut [u32]) -> i32 {
-    // SAFETY: `out` is a valid writable u32 slice of length `out.len()`.
-    unsafe { aurora_shim_of_read_u32_var(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len()) }
-}
-
-#[inline]
-pub(crate) fn pmp_t602x_agx_vote(enable: bool) -> Result {
-    // SAFETY: delegates to PMP driver's synchronized T602x AGX vote bridge.
-    kernel::error::to_result(unsafe { aurora_shim_pmp_t602x_agx_vote(enable) })
-}
-
-#[inline]
-pub(crate) fn adt_read_gpu_opps(
-    freq: &mut [u32], aux_freq: &mut [u32], volt: &mut [u32], sram: &mut [u32],
-) -> usize {
-    let max_n = freq.len().min(aux_freq.len()).min(volt.len()).min(sram.len());
-    // SAFETY: all slices have length >= `max_n`.
-    let n = unsafe {
-        aurora_shim_adt_read_gpu_opps(
-            freq.as_mut_ptr(),
-            aux_freq.as_mut_ptr(),
-            volt.as_mut_ptr(),
-            sram.as_mut_ptr(),
-            max_n,
-        )
-    };
-    if n < 0 {
-        0
-    } else {
-        n as usize
-    }
 }
 
 pub(crate) struct ClpcGuard(*mut ClpcCtx);
