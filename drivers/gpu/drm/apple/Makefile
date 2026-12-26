@@ -3,7 +3,7 @@
 CFLAGS_trace.o = -I$(src)
 
 appledrm-y := apple_drv.o apple_resume.o
-appledrm-y += afk.o dcp.o dcp-fabric.o dcp-fabric-route.o dcp-fabric-tunnel.o dcp-fabric-hdmi.o dcp-fabric-pm.o dcp_backlight.o dptxep.o iomfb.o parser.o systemep.o
+appledrm-y += afk.o afk-cmd.o afk-compact.o afk-epic.o dcp.o dcp-fabric.o dcp-fabric-route.o dcp-fabric-tunnel.o dcp-fabric-hdmi.o dcp-fabric-pm.o dcp_backlight.o dptxep.o iomfb.o parser.o systemep.o
 appledrm-y += dcp-ext-link.o
 appledrm-y += dcp-peer-v26_6.o dcp-peer-v27.o dcp-peer-probe-v27.o
 appledrm-$(CONFIG_APPLE_SOC_SLEEP) += dcp-v27-sleep.o dcp-t6030-ext272.o
@@ -73,7 +73,7 @@ obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp_cec_test.o
 obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp_scale_test.o
 
 obj-$(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST) += afkv2-test.o
-appledrm-$(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST) += parser-bounds-test.o
+appledrm-$(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST) += afk-parser-test.o parser-bounds-test.o
 
 appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += parser-test.o
 appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += hotplug-test.o
