@@ -2,9 +2,12 @@
 
 //! Safe Rust wrappers around the minimal `shim.c` FFI glue.
 
+mod pm;
+pub(crate) use pm::*;
+
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use kernel::bindings;
-use kernel::error::{from_err_ptr, to_result, Result};
+use kernel::error::{to_result, Result};
 use kernel::mm::{Mm, RssCounter};
 use kernel::prelude::*;
 
@@ -94,38 +97,13 @@ macro_rules! shim_nonnull {
 }
 
 opaque_types!(
-    PmCtx, AppleMbox, ClpcCtx, CoolingCtx, FeedQosCtx, FwMemHandle,
+    AppleMbox, ClpcCtx, CoolingCtx, FeedQosCtx, FwMemHandle,
     RtWorkerCtx, WorkCtx, DelayedWorkCtx, HrtimerCtx, GemVmapCookie,
 );
 
 #[allow(improper_ctypes)]
 extern "C" {
-    fn aurora_shim_pm_attach(
-        dev: *mut bindings::device, is_classic: bool, prepare_pmp: bool,
-    ) -> *mut PmCtx;
-    fn aurora_shim_pm_post_fw_ready(ctx: *mut PmCtx);
-    fn aurora_shim_set_auto_pm(dev: *mut bindings::device, enable: bool) -> c_int;
-    fn aurora_shim_stage_a_supported(
-        dev: *mut bindings::device, flags: u32, peers: *const SleepPeer,
-    ) -> bool;
-    fn aurora_shim_sleep_commit_prepare(
-        dev: *mut bindings::device, flags: u32, peers: *const SleepPeer, bridge: *mut u8,
-        gating: *mut u8,
-    ) -> *mut c_void;
-    fn aurora_shim_sleep_stop_now(
-        dev: *mut bindings::device, flags: u32, peers: *const SleepPeer,
-    ) -> *mut c_void;
-    fn aurora_shim_readq(ptr: *const u8) -> u64;
-    fn aurora_shim_writeq(val: u64, ptr: *mut u8);
-    fn aurora_shim_sleep_commit_finish(
-        ptr: *mut c_void, saved: *mut u32, ok_out: *mut bool,
-    ) -> bool;
-    fn aurora_shim_pm_post_register(
-        post_suspend: unsafe extern "C" fn(*mut c_void), data: *mut c_void,
-    ) -> *mut c_void;
-    fn aurora_shim_pm_post_unregister(ptr: *mut c_void);
     fn aurora_shim_classic_vertex_clustering() -> i32;
-    fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
         dev: *mut bindings::device, name: *const c_char, phys_out: *mut u64, size_out: *mut u64,
         cpu_out: *mut *mut c_void, is_wb_out: *mut bool,
@@ -450,16 +428,6 @@ shim_pass!(
         phase: u8, ops: u32, pages: u64, value: u64, result: i32,
     );
     fn trace_complete_enabled => aurora_trace_complete_enabled() -> bool;
-    fn sleep_pd_suspend_noirq_hold => aurora_shim_sleep_pd_suspend_noirq_hold(
-        dev: *mut bindings::device, hold_firmware: bool,
-    ) -> i32;
-    fn sleep_pd_resume_noirq_release => aurora_shim_sleep_pd_resume_noirq_release(
-        dev: *mut bindings::device,
-    ) -> i32;
-    fn pm_suspend_via_firmware => aurora_shim_pm_suspend_via_firmware() -> bool;
-    fn pm_resume_via_firmware => aurora_shim_pm_resume_via_firmware() -> bool;
-    fn pm_dark_wake => aurora_shim_pm_dark_wake() -> bool;
-    fn sleep_resume_count => aurora_shim_sleep_resume_count() -> u64;
     fn clpc_quiesce => aurora_shim_clpc_quiesce(ctx: *mut ClpcCtx);
     fn clpc_set_busy => aurora_shim_clpc_set_busy(ctx: *mut ClpcCtx, permille: u32);
     fn clpc_clear_busy => aurora_shim_clpc_clear_busy(ctx: *mut ClpcCtx);
@@ -535,33 +503,6 @@ shim_result!(
     fn display_prepare => aurora_shim_display_prepare(
         dev: *mut bindings::device, compat: *const c_char,
     ): c_int;
-    fn sleep_pd_init => aurora_shim_sleep_pd_init(dev: *mut bindings::device): i32;
-    fn sleep_deep_veto => aurora_shim_sleep_deep_veto(
-        dev: *mut bindings::device,
-        vetoes: unsafe extern "C" fn(*mut bindings::device) -> bool,
-    ): i32;
-    fn g16_tvm_enable => aurora_shim_g16_tvm_enable(dev: *mut bindings::device): i32;
-    fn g16_hold_for_snapshot => aurora_shim_g16_hold_for_snapshot(
-        dev: *mut bindings::device,
-    ): i32;
-    fn sleep_power_lower => aurora_shim_sleep_power_lower(
-        dev: *mut bindings::device, flags: u32,
-    ): i32;
-    fn sleep_power_raise => aurora_shim_sleep_power_raise(
-        dev: *mut bindings::device, saved: u32, flags: u32,
-    ): i32;
-    fn sleep_power_auto_on => aurora_shim_sleep_power_auto_on(
-        dev: *mut bindings::device, saved: u32,
-    ): i32;
-    fn rtkit_sleep_return => aurora_shim_rtkit_sleep_return(
-        rtk: *mut bindings::apple_rtkit, cpu: *mut u8,
-    ): i32;
-    fn rtkit_prepare_restart => aurora_shim_rtkit_prepare_restart(
-        rtk: *mut bindings::apple_rtkit, cpu: *mut u8,
-    ): i32;
-    fn sleep_pmp_restore => aurora_shim_sleep_pmp_restore(
-        dev: *mut bindings::device, required: bool,
-    ): i32;
     fn memory_sysfs_register => aurora_shim_memory_sysfs_register(
         dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn,
     ): i32;
@@ -605,43 +546,13 @@ shim_nonnull!(
     ) -> bool;
 );
 unsafe_send_sync!(
-    PmGuard, ReservedRegion, IoRegion, PinnedPages, ProgressTimeline,
+    ReservedRegion, IoRegion, PinnedPages, ProgressTimeline,
     Backlog, Progress, MemCgroup, ClpcGuard, CoolingGuard, UserptrPin,
 );
 
 pub(crate) fn psd_set(dev: *mut bindings::device, name: &CStr, target: u32) -> Result {
     // SAFETY: `dev` is a live platform device pointer and `name` is NUL-terminated.
     to_result(unsafe { aurora_shim_psd_set(dev, name.as_char_ptr(), target) })
-}
-
-pub(crate) struct PmGuard(*mut PmCtx);
-
-impl PmGuard {
-    pub(crate) fn attach(
-        dev: *mut bindings::device,
-        is_classic: bool,
-        prepare_pmp: bool,
-    ) -> Result<Self> {
-        // SAFETY: `dev` is a valid platform device pointer during probe.
-        let p = from_err_ptr(unsafe { aurora_shim_pm_attach(dev, is_classic, prepare_pmp) })?;
-        Ok(Self(p))
-    }
-
-    pub(crate) fn post_fw_ready(&self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` is live until `Drop`.
-            unsafe { aurora_shim_pm_post_fw_ready(self.0) };
-        }
-    }
-}
-
-impl Drop for PmGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was returned by `aurora_shim_pm_attach`.
-            unsafe { aurora_shim_pm_detach(self.0) };
-        }
-    }
 }
 
 pub(crate) struct ReservedRegion {
@@ -1603,17 +1514,6 @@ pub(crate) fn rtkit_boot_with_log(
 
 static MODULE_RETAINED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Turns PMGR automatic PM on the GPU's power domain on or off. Off powers the domain up and
-/// waits for it. Process context; `EOPNOTSUPP` where PMGR does not manage automatic PM on the
-/// domain, `EBUSY` while the domain is not on.
-pub(crate) fn set_auto_pm(dev: *mut bindings::device, enable: bool) -> Result {
-    if dev.is_null() {
-        return Err(ENODEV);
-    }
-    // SAFETY: `dev` is the bound GPU device.
-    to_result(unsafe { aurora_shim_set_auto_pm(dev, enable) })
-}
-
 pub(crate) fn retain_module() -> Result {
     use core::sync::atomic::Ordering;
     if MODULE_RETAINED.load(Ordering::Acquire) {
@@ -2353,78 +2253,6 @@ pub(crate) fn trace_memory_refused(
 
 pub(crate) type StageAShowFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> isize;
 pub(crate) type StageAStoreFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32;
-
-pub(crate) fn stage_a_supported(
-    dev: *mut bindings::device,
-    flags: u32,
-    peers: [SleepPeer; 2],
-) -> bool {
-    // SAFETY: the bound device owns both records' handles. The check retains no pointers.
-    unsafe { aurora_shim_stage_a_supported(dev, flags, peers.as_ptr()) }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct SleepPeer {
-    pub(crate) rtk: *mut bindings::apple_rtkit,
-    pub(crate) mbox: *mut AppleMbox,
-}
-
-pub(crate) fn sleep_commit_prepare(
-    dev: *mut bindings::device, flags: u32, peers: [SleepPeer; 2], bridge: *mut u8,
-    gating: *mut u8,
-) -> Result<*mut c_void> {
-    // SAFETY: copies both records. The bound GPU owns the handles and optional SGX mappings.
-    let ptr = unsafe {
-        aurora_shim_sleep_commit_prepare(dev, flags, peers.as_ptr(), bridge, gating)
-    };
-    kernel::error::from_err_ptr(ptr)
-}
-
-pub(crate) fn sleep_stop_now(
-    dev: *mut bindings::device, flags: u32, peers: [SleepPeer; 2],
-) -> Result<*mut c_void> {
-    // SAFETY: copies both records. The bound GPU owns the RTKit handle.
-    let ptr = unsafe { aurora_shim_sleep_stop_now(dev, flags, peers.as_ptr()) };
-    kernel::error::from_err_ptr(ptr)
-}
-
-#[inline]
-pub(crate) unsafe fn readq(ptr: *const u8) -> u64 {
-    // SAFETY: caller guarantees `ptr` is a valid 8-byte aligned MMIO address.
-    unsafe { aurora_shim_readq(ptr) }
-}
-
-#[inline]
-pub(crate) unsafe fn writeq(val: u64, ptr: *mut u8) {
-    // SAFETY: caller guarantees `ptr` is a valid 8-byte aligned MMIO address.
-    unsafe { aurora_shim_writeq(val, ptr) }
-}
-
-pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, bool) {
-    let mut ok = false;
-    // SAFETY: `ptr` came from `sleep_commit_prepare` and is finished at most once.
-    let stopped = unsafe { aurora_shim_sleep_commit_finish(ptr, saved, &mut ok) };
-    (stopped, ok)
-}
-
-/// # Safety
-///
-/// `data` must stay valid for `post_suspend` until `pm_post_unregister` has returned.
-pub(crate) unsafe fn pm_post_register(
-    post_suspend: unsafe extern "C" fn(*mut c_void), data: *mut c_void,
-) -> Result<*mut c_void> {
-    // SAFETY: the caller keeps `data` valid for as long as the notifier is registered.
-    kernel::error::from_err_ptr(unsafe { aurora_shim_pm_post_register(post_suspend, data) })
-}
-
-/// # Safety
-///
-/// `ptr` must come from `pm_post_register` and be unregistered once.
-pub(crate) unsafe fn pm_post_unregister(ptr: *mut c_void) {
-    // SAFETY: as above.
-    unsafe { aurora_shim_pm_post_unregister(ptr) }
-}
 
 #[inline]
 pub(crate) fn classic_vertex_clustering() -> i32 {

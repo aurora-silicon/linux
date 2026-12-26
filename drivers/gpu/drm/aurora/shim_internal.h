@@ -23,7 +23,6 @@ struct apple_mbox;
 struct apple_rtkit;
 struct aurora_adt_gpu_classic;
 struct aurora_clpc_ctx;
-struct aurora_pm_ctx;
 struct aurora_sg_cursor;
 struct aurora_sg_seek_cache;
 struct cpumask;
@@ -335,14 +334,5 @@ void aurora_shim_feed_qos_begin_stop(void *ctx);
 void aurora_shim_feed_qos_destroy(void *ctx);
 void aurora_shim_clpc_set_busy(struct aurora_clpc_ctx *ctx, u32 permille);
 void aurora_shim_clpc_clear_busy(struct aurora_clpc_ctx *ctx);
-
-/* shim_pm.c: power domains, system sleep and Stage A restart */
-struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
-					    bool is_classic, bool prepare_pmp);
-void aurora_shim_pm_post_fw_ready(struct aurora_pm_ctx *ctx);
-int aurora_shim_set_auto_pm(struct device *dev, bool enable);
-void aurora_shim_pm_detach(struct aurora_pm_ctx *ctx);
-void *aurora_shim_pm_post_register(void (*post_suspend)(void *data), void *data);
-void aurora_shim_pm_post_unregister(void *ptr);
 
 #endif /* DRM_AURORA_SHIM_INTERNAL_H */
