@@ -2,6 +2,7 @@
 #ifndef __APPLE_DCP_RELINK_H__
 #define __APPLE_DCP_RELINK_H__
 
+#include <linux/errno.h>
 #include <linux/jiffies.h>
 #include <linux/types.h>
 
@@ -283,14 +284,32 @@ static inline bool dcp_typec_blink_holds(unsigned long up, bool spent, bool held
 }
 
 /*
- * HPD back while a low is held: the sink's request (IRQ_HPD) only on the held
- * link, with its @held_mode (pin assignment) and @held_conf. A link with
- * another one is new, and the held low an unplug.
+ * Same DP link: used both before holding an HPD low (a pin-assignment or
+ * configuration change on a controller that does not set
+ * DP_STATUS_EXIT_DP_MODE is never a blink) and when HPD comes back during a
+ * hold (IRQ_HPD only on the held link; another pin assignment or configuration
+ * is a new link, and the held low an unplug).
  */
 static inline bool dcp_typec_blink_back(unsigned long held_mode, u32 held_conf,
 					unsigned long mode, u32 conf)
 {
 	return mode == held_mode && conf == held_conf;
+}
+
+/* Bounded retry of a held HPD low's unplug on transient firmware error. */
+#define DCP_TYPEC_BLINK_RETRIES		3
+#define DCP_TYPEC_BLINK_RETRY_MS	500
+
+/*
+ * Retry a held HPD low's unplug after a transient failure (@ret): the pipe may
+ * still be tearing down (-ETIMEDOUT, -EAGAIN, -EBUSY) with no further mux
+ * update coming while HPD stays low. Bounded to DCP_TYPEC_BLINK_RETRIES so a
+ * wedged firmware does not spin.
+ */
+static inline bool dcp_typec_blink_retry(int ret, unsigned int retries)
+{
+	return (ret == -ETIMEDOUT || ret == -EAGAIN || ret == -EBUSY) &&
+	       retries < DCP_TYPEC_BLINK_RETRIES;
 }
 
 #endif /* __APPLE_DCP_RELINK_H__ */

@@ -159,7 +159,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         # owner's typec_blink_wq; deactivation and HPD back both cancel it.
         relink=(ROOT/'drivers/gpu/drm/apple/dcp-relink.h').read_text()
         actual=actual.replace('struct apple_dcp { int external_lock,external_error;','struct apple_dcp { int external_lock,external_error;\n     struct delayed_work typec_blink_wq;',1)
-        actual=actual.replace('struct apple_dcp_typec_port { int link,routes; bool typec_yielded;','struct apple_dcp_typec_port { int link,routes; bool typec_yielded; unsigned long hpd_up_at; bool blink_spent,blink_held;',1)
+        actual=actual.replace('struct apple_dcp_typec_port { int link,routes; bool typec_yielded;','struct apple_dcp_typec_port { int link,routes; bool typec_yielded; unsigned long hpd_up_at; bool blink_spent,blink_held; unsigned int blink_retries;',1)
         actual=actual.replace('struct apple_dcp {','struct delayed_work { bool pending; };\nstruct apple_dcp {',1)
         extra+='''
     static unsigned long jiffies=100;
@@ -181,6 +181,8 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
             # A held low ends on its own link only: the real helpers replace the
             # base fixture's no-hold stubs, the hold's work runs as in production.
             extra+=block(relink,'static inline bool dcp_typec_blink_back(')+'\n'
+            if 'dcp_typec_blink_retry(' in dcp and 'static inline bool dcp_typec_blink_retry(' in relink:
+                extra+=block(relink,'static inline bool dcp_typec_blink_retry(')+'\n'
             helpers=dcp[dcp.index('static struct typec_altmode dcp_typec_held_dp_alt'):dcp.index('static int dcp_typec_route_prepare(')]
             stubs=actual[actual.index('static void __attribute__((unused)) dcp_typec_blink_cancel('):]
             stubs=stubs[:stubs.index('\n',stubs.index('dcp_typec_blink_release_locked('))+1]
@@ -192,7 +194,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
             extra+='''
     /* The hold's work says why a release it applied failed. */
     static int blink_warns, blink_warn_ret;
-    #define blink_warn(dev,fmt,ret) ((void)(dev),blink_warns++,blink_warn_ret=(ret))
+    #define blink_warn(dev,fmt,ret,...) ((void)(dev),blink_warns++,blink_warn_ret=(ret))
     #define HAVE_BLINK_WORK 1
     '''
             blink_work_fn=blink_work
@@ -378,6 +380,33 @@ static void blink_work_now(void)
       assert(ret==0&&!port.hpd&&!port.blink_held&&!display.typec_blink_wq.pending&&stops==before+1);
       puts("PASS a sink's exit request (DP_STATUS_EXIT_DP_MODE) with HPD low releases the display at once");
       /*
+       * (a2) A non-SN201202x controller dropping HPD while changing pin
+       * assignment or DP configuration without DP_STATUS_EXIT_DP_MODE: never
+       * held as a blink, even inside the hold window; a retried unplug after a
+       * transient failure is not held either.
+       */
+      for(int change=0;change<2;change++) {
+       blink_dp.mode=TYPEC_DP_STATE_A+2;blink_data.conf=0x0405;
+       blink_rise(7000+1000*change);before=stops;
+       if(change==0) blink_dp.mode=TYPEC_DP_STATE_A+3;
+       else blink_data.conf=0x0805;
+       blink_data.status=0;jiffies+=100;
+       ret=typec_mux_set(&mux,&blink_dp);
+       assert(ret==0&&!port.hpd&&!port.blink_held&&!port.blink_spent&&!display.typec_blink_wq.pending&&stops==before+1);
+      }
+      blink_dp.mode=TYPEC_DP_STATE_A+2;blink_data.conf=0x0405;
+      blink_rise(9000);before=stops;
+      {
+       bool was_external=display.external;
+       display.external=false;power_error=-ETIMEDOUT;
+       blink_data.conf=0x0805;blink_data.status=0;jiffies+=100;
+       assert(typec_mux_set(&mux,&blink_dp)==-ETIMEDOUT&&port.hpd&&!port.blink_held&&!display.typec_blink_wq.pending&&stops==before+1);
+       power_error=0;display.external_error=0;jiffies+=100;
+       assert(typec_mux_set(&mux,&blink_dp)==0&&!port.hpd&&!port.blink_held&&!display.typec_blink_wq.pending&&stops==before+2);
+       display.external=was_external;
+      }
+      puts("PASS an HPD low with a changed pin assignment or configuration is never held as a blink");
+      /*
        * (b) HPD back on another pin assignment, or configuration: an unplug and
        * a new connect. The display route's prepare ends the hold; its set does
        * too, for a set without the prepare (change 3).
@@ -417,7 +446,9 @@ static void blink_work_now(void)
       /*
        * (d) The hold runs out after the port controller's altmode is gone
        * (typec_unregister_altmode() on removal), and the firmware refuses the
-       * release: no use of the altmode (ASan), the error is logged.
+       * release transiently: no use of the altmode (ASan), the hold stays
+       * armed and re-queues with DCP_TYPEC_BLINK_RETRY_MS, then completes the
+       * unplug once the transient error clears.
        */
       struct typec_altmode *gone=malloc(sizeof(*gone));
       assert(gone);*gone=alt;blink_dp.alt=gone;
@@ -426,16 +457,55 @@ static void blink_work_now(void)
       power_error=-ETIMEDOUT;blink_warns=0;
       /* A pipe without H17P's own stop recovery returns the refused release. */
       bool was_external=display.external;display.external=false;
+      before=stops;
       dcp_typec_blink_work(&display.typec_blink_wq);
-      display.external=was_external;
-      assert(!port.blink_held&&blink_warns==1&&blink_warn_ret==-ETIMEDOUT);
+      assert(port.blink_held&&port.blink_retries==1&&display.typec_blink_wq.pending&&blink_delay==DCP_TYPEC_BLINK_RETRY_MS);
+      assert(blink_warns==1&&blink_warn_ret==-ETIMEDOUT&&port.hpd&&stops==before+1);
       power_error=0;blink_warns=0;
-      blink_rise(80000);blink_hold();before=stops;
       dcp_typec_blink_work(&display.typec_blink_wq);
-      assert(!port.blink_held&&!port.hpd&&blink_warns==0&&stops==before+1);
+      assert(!port.blink_held&&!port.blink_retries&&!display.typec_blink_wq.pending&&!port.hpd&&blink_warns==0&&stops==before+2);
       dcp_typec_blink_work(&display.typec_blink_wq);
-      assert(stops==before+1);
-      puts("PASS the hold's work applies no borrowed altmode and logs a refused release");
+      assert(stops==before+2);
+      /*
+       * (e) Bounded retry cap and non-transient errors: persistent -ETIMEDOUT
+       * retries DCP_TYPEC_BLINK_RETRIES times and stops cleanly without
+       * spinning; a non-transient error (-EIO) never re-arms; HPD-high or
+       * SAFE during a pending retry clears retry state.
+       */
+      blink_rise(80000);blink_hold();
+      power_error=-ETIMEDOUT;blink_warns=0;
+      for(unsigned int r=1;r<=DCP_TYPEC_BLINK_RETRIES;r++) {
+       dcp_typec_blink_work(&display.typec_blink_wq);
+       assert(port.blink_held&&port.blink_retries==r&&display.typec_blink_wq.pending&&blink_warns==(int)r&&blink_warn_ret==-ETIMEDOUT);
+      }
+      dcp_typec_blink_work(&display.typec_blink_wq);
+      assert(!port.blink_held&&!port.blink_retries&&!display.typec_blink_wq.pending&&blink_warns==DCP_TYPEC_BLINK_RETRIES+1);
+      power_error=0;
+      blink_rise(90000);blink_hold();
+      power_error=-EIO;blink_warns=0;
+      dcp_typec_blink_work(&display.typec_blink_wq);
+      assert(!port.blink_held&&!port.blink_retries&&!display.typec_blink_wq.pending&&blink_warns==1&&blink_warn_ret==-EIO);
+      /* HPD back while retrying a failed unplug finishes the unplug first and clears blink_retries. */
+      power_error=0;
+      blink_rise(100000);blink_hold();
+      power_error=-ETIMEDOUT;blink_warns=0;
+      dcp_typec_blink_work(&display.typec_blink_wq);
+      assert(port.blink_held&&port.blink_retries==1&&display.typec_blink_wq.pending);
+      power_error=0;before=stops;irqs=sink_irqs;conns=connect_calls;
+      blink_data.status=DP_STATUS_HPD_STATE;
+      ret=typec_mux_set(&mux,&blink_dp);
+      assert(ret==0&&port.hpd&&!port.blink_held&&!port.blink_retries&&!display.typec_blink_wq.pending);
+      assert(stops==before+1&&sink_irqs==irqs&&connect_calls==conns+1);
+      /* Deactivation while retrying clears blink_retries too. */
+      blink_rise(110000);blink_hold();
+      power_error=-ETIMEDOUT;
+      dcp_typec_blink_work(&display.typec_blink_wq);
+      assert(port.blink_held&&port.blink_retries==1&&display.typec_blink_wq.pending);
+      power_error=0;display.external_error=0;
+      dcp_typec_route_deactivate(&route);
+      assert(!port.blink_held&&!port.blink_retries&&!display.typec_blink_wq.pending);
+      display.external=was_external;
+      puts("PASS the hold's work applies no borrowed altmode, retries transient unplug failures up to cap, and clears retry state");
      }
      #endif
      if(argv[1][0]=='w') {
@@ -642,7 +712,7 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
     struct platform_device { struct device dev; };
     struct apple_dcp { struct device *dev; struct apple_crtc *crtc; void *typec_connector; bool typec_cable_connected; };
     struct apple_dcp_typec_route { struct list_head port_link; struct apple_dcp *dcp; void *xbar; struct dcp_fabric_route core; bool selected; };
-    struct apple_dcp_typec_port { struct list_head link, routes; struct apple_dcp_typec_route *owner; void *connector_np; bool dp_wanted, dp_hpd, hpd, typec_yielded, busy_noted; };
+    struct apple_dcp_typec_port { struct list_head link, routes; struct apple_dcp_typec_route *owner; void *connector_np; bool dp_wanted, dp_hpd, hpd, typec_yielded, busy_noted; unsigned int blink_retries; };
     static struct list_head dcp_typec_ports = LIST_HEAD_INIT(dcp_typec_ports);
     static int dcp_typec_fabric_lock;
     static struct platform_device *to_platform_device(struct device *d) { return container_of(d, struct platform_device, dev); }

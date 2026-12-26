@@ -2815,6 +2815,27 @@ static void typec_blink_back_test(struct kunit *test)
 						      TYPEC_DP_STATE_C, conf_c_uhbr));
 }
 
+/* Transient unplug failures in dcp_typec_blink_work() retry up to DCP_TYPEC_BLINK_RETRIES. */
+static void typec_blink_retry_test(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < DCP_TYPEC_BLINK_RETRIES; i++) {
+		KUNIT_EXPECT_TRUE(test, dcp_typec_blink_retry(-ETIMEDOUT, i));
+		KUNIT_EXPECT_TRUE(test, dcp_typec_blink_retry(-EAGAIN, i));
+		KUNIT_EXPECT_TRUE(test, dcp_typec_blink_retry(-EBUSY, i));
+	}
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-ETIMEDOUT, DCP_TYPEC_BLINK_RETRIES));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-EAGAIN, DCP_TYPEC_BLINK_RETRIES));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-EBUSY, DCP_TYPEC_BLINK_RETRIES));
+	/* non-transient errors and success never re-arm */
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(0, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-EIO, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-ENODEV, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_typec_blink_retry(-EINVAL, 0));
+	KUNIT_EXPECT_GT(test, DCP_TYPEC_BLINK_RETRY_MS, 0);
+}
+
 /* DCP dropping a sink right after its link came up, and only then. */
 static void relink_unplug_test(struct kunit *test)
 {
@@ -3953,6 +3974,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(relink_unplug_test),
 	KUNIT_CASE(typec_blink_hold_test),
 	KUNIT_CASE(typec_blink_back_test),
+	KUNIT_CASE(typec_blink_retry_test),
 	KUNIT_CASE(relink_first_enable_test),
 	KUNIT_CASE(relink_running_test),
 	KUNIT_CASE(relink_budget_test),
