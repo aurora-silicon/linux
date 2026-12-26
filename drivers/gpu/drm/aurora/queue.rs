@@ -2242,6 +2242,7 @@ fn pages_span(pages: &[u64]) -> u64 { (pages.len() as u64) * (PAGE_SIZE as u64) 
 pub(crate) enum ClientPerm {
     None,
     Rw,
+    CachedRw,
     Ro,
     FwRw,
     PoolSplit,
@@ -2251,6 +2252,7 @@ pub(crate) enum ClientPerm {
 pub(crate) enum LowerMap {
     None,
     SharedRw,
+    CachedRw,
     PoolSplit,
 }
 
@@ -2280,6 +2282,8 @@ impl<O: Copy> GraphMap<O> {
             LowerMap::None
         } else if matches!(self.perm(is_m5), ClientPerm::PoolSplit) {
             LowerMap::PoolSplit
+        } else if matches!(self.perm(is_m5), ClientPerm::CachedRw) {
+            LowerMap::CachedRw
         } else {
             LowerMap::SharedRw
         }
@@ -2323,6 +2327,7 @@ fn map_pages_at(
     match perm {
         ClientPerm::None => {}
         ClientPerm::Rw => vm.ok_or(EINVAL)?.map_internal_pages(gva, pages)?,
+        ClientPerm::CachedRw => vm.ok_or(EINVAL)?.map_internal_cached_pages(gva, pages)?,
         ClientPerm::Ro => vm.ok_or(EINVAL)?.map_internal_ro_pages(gva, pages)?,
         ClientPerm::FwRw => vm.ok_or(EINVAL)?.map_internal_fw_pages(gva, pages)?,
         ClientPerm::PoolSplit => return Err(EINVAL),
@@ -2330,6 +2335,7 @@ fn map_pages_at(
     match lower {
         LowerMap::None => {}
         LowerMap::SharedRw => fw.map_lower_pages(gva, pages)?,
+        LowerMap::CachedRw => fw.map_lower_cached_pages(gva, pages)?,
         LowerMap::PoolSplit => return Err(EINVAL),
     }
     Ok(())
@@ -2514,7 +2520,7 @@ pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
     GraphMap::retained(RendObj::Metrics, ClientPerm::Rw, ClientPerm::Rw, false),
     GraphMap::bulk(RendObj::PbScratch, ClientPerm::Rw, ClientPerm::Rw, true),
     GraphMap::bulk(RendObj::PbDiscard, ClientPerm::Rw, ClientPerm::Rw, true),
-    GraphMap::bulk(RendObj::Tvb, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::bulk(RendObj::Tvb, ClientPerm::CachedRw, ClientPerm::CachedRw, true),
     GraphMap::bulk(RendObj::TargetRec, ClientPerm::Rw, ClientPerm::Rw, false),
     GraphMap::bulk(RendObj::Tpc, ClientPerm::Rw, ClientPerm::Rw, true),
     GraphMap::bulk(RendObj::Pool, ClientPerm::PoolSplit, ClientPerm::PoolSplit, true),
