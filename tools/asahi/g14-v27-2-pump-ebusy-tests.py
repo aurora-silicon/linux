@@ -492,7 +492,7 @@ mod event {{
 
 mod gpu {{
     use super::*;
-    pub const POOL_SLOTS: usize = 8;
+    pub const POOL_SLOTS: usize = 16;
     pub const TILER: usize = 0;
     pub const FRAGMENT: usize = 1;
     pub const COMPUTE_KICK: u64 = 1;
@@ -1082,6 +1082,7 @@ mod g14_v27_2_abi {{
     {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
 {clpc_ceiling_fn}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn render_pool_budget(')}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
     {extract_item(abi, 'pub(crate) enum TimeoutAction', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn command_timeout_action(')}
@@ -1207,6 +1208,7 @@ struct State {{
     published: u64,
     late: u64,
     busy: u64,
+    render_slots: u64,
     skipped: u64,
     unacked: u64,
     deferred: u64,
@@ -1287,6 +1289,7 @@ impl Runtime {{
                 published: 0,
                 late: 0,
                 busy: 0,
+                render_slots: 0,
                 skipped: 0,
                 unacked: 0,
                 deferred: 0,
@@ -2279,17 +2282,19 @@ fn test_pmp_floor_follows_work_in_flight() {{
 }}
 
 fn test_last_free_pool_slot_waits_for_the_rest_to_settle() {{
-    // linux#7122: every slot but one is still linked by the firmware and another slot is
-    // running. Taking the last free slot now could leave all 48 linked for good; the pump
-    // waits until the running slot has retired, without failing the device.
+    // linux#7122: every compute-budget slot but one is linked by the firmware and another
+    // compute slot is running. Taking the last compute slot now could leave the compute
+    // budget wedged; the pump waits until the running slot has retired, without failing
+    // the device. Meanwhile, paired renders retain their own disjoint pool budget.
     reset_clock();
     let rt = Runtime::new();
-    let last = POOL_SLOTS - 1;
+    let compute_cap = POOL_SLOTS - g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+    let last = compute_cap - 1;
     let running = 0;
     {{
         let mut g = rt.state.lock();
         let s = g.as_mut().unwrap();
-        s.pool.registered_mask = ((1u64 << POOL_SLOTS) - 1) & !(1u64 << last) & !(1u64 << running);
+        s.pool.registered_mask = ((1u64 << compute_cap) - 1) & !(1u64 << last) & !(1u64 << running);
         s.busy = 1u64 << running;
     }}
     let pkt = Packet::compute(mmu::Vm::new(3), 1);
@@ -2319,9 +2324,35 @@ fn test_last_free_pool_slot_waits_for_the_rest_to_settle() {{
     assert!(rt.healthy());
 }}
 
+fn test_compute_burst_leaves_budget_for_paired_render() {{
+    // linux#7122 follow-up: a compute burst must stop at its budget so a paired render
+    // arriving after compute settles still has free slots even if all compute slots stay linked.
+    reset_clock();
+    let rt = Runtime::new();
+    let compute_cap = POOL_SLOTS - g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+    {{
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        // Every compute-budget slot is linked (settled) on the compute queue.
+        s.pool.registered_mask = (1u64 << compute_cap) - 1;
+    }}
+    let vm = mmu::Vm::new(4);
+    let rq = render::QueueRender::new();
+    let r = Packet::render(vm, rq);
+    assert_eq!(rt.submit(r), Ok(()));
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.rendering.len(), 1, "paired render must publish using its disjoint budget");
+        assert!(s.render_slots != 0);
+    }}
+    assert!(rt.healthy());
+}}
+
 fn main() {{
     test_pmp_floor_follows_work_in_flight();
     test_last_free_pool_slot_waits_for_the_rest_to_settle();
+    test_compute_burst_leaves_budget_for_paired_render();
     test_clpc_cap_holds_the_performance_ceiling();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
@@ -2343,7 +2374,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 23 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 24 cases passed");
 }}
 '''
 

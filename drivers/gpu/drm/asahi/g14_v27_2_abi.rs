@@ -1011,6 +1011,20 @@ pub(crate) enum PoolAdmission {
 /// scan runs, and the pool is wedged for good (linux#7122: 48/48 linked, busy = unacked =
 /// inflight = 0). So the last free slots are taken only once every other slot has settled:
 /// the scan of that work then unlinks all of them.
+/// Pool slots reserved for paired renders (`tiler` + `fragment`); the rest belong to compute.
+///
+/// Compute (`count = 1`) and paired render (`count = 2`) share the command pool, while the
+/// firmware keeps separate retirement tracking lists per queue. Without disjoint budgets, a
+/// compute burst can leave 47 of 48 slots linked on the compute queue and strand a single free
+/// slot that a paired render cannot claim (`linux#7122`), or linked slots on one queue can
+/// exhaust the free slots the other queue needs to trigger its own retirement scan.
+///
+/// With 48 slots, 8 slots for render cover two overlapping paired renders (4 slots) plus
+/// retirement headroom, leaving 40 slots for compute.
+pub(crate) const fn render_pool_budget(pool_slots: usize) -> usize {
+    if pool_slots >= 16 { 8 } else { 6 }
+}
+
 pub(crate) const fn pool_admission(free: usize, count: usize, unsettled: bool) -> PoolAdmission {
     if free < count {
         PoolAdmission::Unlink
@@ -3958,6 +3972,175 @@ mod tests {
         assert!(wedged_before > 0);
         for seed in 1..=64u64 {
             assert!(pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, 20_000).is_none());
+        }
+    }
+
+    /// Mixed compute (`count = 1`) and paired render (`count = 2`) sharing the 48-slot pool
+    /// with separate per-queue firmware retirement lists (linux#7122 follow-up: 47/48 linked).
+    fn mixed_pool_run(seed: u64, disjoint: bool, steps: usize) -> Option<(usize, usize, usize)> {
+        const SLOTS: usize = 48;
+        let render_cap = render_pool_budget(SLOTS);
+        let compute_cap = SLOTS - render_cap;
+        let (mut linked_c, mut linked_r) = (0u64, 0u64);
+        let (mut busy_c, mut busy_r) = (0u64, 0u64);
+        let (mut fin_c, mut fin_r) = (0u64, 0u64);
+        let (mut unack_c, mut unack_r) = (0u64, 0u64);
+        let mut rec = 0u64;
+        let mut order_c = [0usize; 64];
+        let (mut hc, mut tc) = (0usize, 0usize);
+        let mut order_r = [(0usize, 0usize); 8];
+        let (mut hr, mut tr) = (0usize, 0usize);
+        let mut next_slot = 0usize;
+        let mut want_render = false;
+        let mut x = seed | 1;
+
+        let service = |want_r: bool,
+                       linked_c: &mut u64, linked_r: &mut u64,
+                       busy_c: &mut u64, busy_r: &mut u64,
+                       fin_c: &mut u64, fin_r: &mut u64,
+                       unack_c: &mut u64, unack_r: &mut u64,
+                       rec: &mut u64,
+                       order_c: &mut [usize; 64], hc: usize, tc: &mut usize,
+                       order_r: &mut [(usize, usize); 8], hr: usize, tr: &mut usize,
+                       next_slot: &mut usize| -> bool {
+            let mut d = *fin_c;
+            while d != 0 {
+                let s = d.trailing_zeros() as usize; d &= d - 1;
+                *busy_c &= !(1u64 << s);
+                if *rec & (1u64 << s) == 0 { *unack_c |= 1u64 << s; }
+            }
+            *fin_c = 0;
+            let mut d = *fin_r;
+            while d != 0 {
+                let s = d.trailing_zeros() as usize; d &= d - 1;
+                *busy_r &= !(1u64 << s);
+                if *rec & (1u64 << s) == 0 { *unack_r |= 1u64 << s; }
+            }
+            *fin_r = 0;
+            let mut u = *unack_c;
+            while u != 0 {
+                let s = u.trailing_zeros() as usize; u &= u - 1;
+                if *rec & (1u64 << s) != 0 { *unack_c &= !(1u64 << s); }
+            }
+            let mut u = *unack_r;
+            while u != 0 {
+                let s = u.trailing_zeros() as usize; u &= u - 1;
+                if *rec & (1u64 << s) != 0 { *unack_r &= !(1u64 << s); }
+            }
+            if want_r && (hc != *tc || (*tr - hr) >= 2) { return false; }
+            if !want_r && hr != *tr { return false; }
+            let taken_c = *busy_c | *unack_c | *linked_c;
+            let taken_r = *busy_r | *unack_r | *linked_r;
+            let taken = taken_c | taken_r;
+            let total_free = (0..SLOTS).filter(|s| taken & (1u64 << s) == 0).count();
+            let count = if want_r { 2 } else { 1 };
+            let adm = if disjoint {
+                if want_r {
+                    let free_r = render_cap.saturating_sub(taken_r.count_ones() as usize).min(total_free);
+                    pool_admission(free_r, 2, (*busy_r | *unack_r) != 0)
+                } else {
+                    let free_c = compute_cap.saturating_sub(taken_c.count_ones() as usize).min(total_free);
+                    pool_admission(free_c, 1, (*busy_c | *unack_c) != 0)
+                }
+            } else {
+                pool_admission(total_free, count, (*busy_c | *busy_r | *unack_c | *unack_r) != 0)
+            };
+            if adm != PoolAdmission::Take { return false; }
+            let mut picked = [0usize; 2];
+            let mut found = 0;
+            for k in 0..SLOTS {
+                let s = (*next_slot + k) % SLOTS;
+                if taken & (1u64 << s) == 0 {
+                    picked[found] = s;
+                    found += 1;
+                    if found == count { break; }
+                }
+            }
+            if want_r {
+                for s in picked {
+                    *linked_r |= 1u64 << s;
+                    *busy_r |= 1u64 << s;
+                    *rec &= !(1u64 << s);
+                }
+                order_r[*tr % 8] = (picked[0], picked[1]);
+                *tr += 1;
+                *next_slot = (picked[1] + 1) % SLOTS;
+            } else {
+                let s = picked[0];
+                *linked_c |= 1u64 << s;
+                *busy_c |= 1u64 << s;
+                *rec &= !(1u64 << s);
+                order_c[*tc % 64] = s;
+                *tc += 1;
+                *next_slot = (s + 1) % SLOTS;
+            }
+            true
+        };
+
+        for step in 0..steps {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            match x % 10 {
+                0..=3 => {
+                    if hc != tc {
+                        let s = order_c[hc % 64]; hc += 1;
+                        let settled = linked_c & !busy_c & !unack_c & !fin_c;
+                        linked_c &= !(settled & !(1u64 << s));
+                        fin_c |= 1u64 << s;
+                    }
+                    if hr != tr {
+                        let (s0, s1) = order_r[hr % 8]; hr += 1;
+                        let settled = linked_r & !busy_r & !unack_r & !fin_r;
+                        linked_r &= !(settled & !(1u64 << s0) & !(1u64 << s1));
+                        fin_r |= (1u64 << s0) | (1u64 << s1);
+                    }
+                }
+                4 | 5 => {
+                    let waiting = (((fin_c | unack_c) & linked_c) | ((fin_r | unack_r) & linked_r)) & !rec;
+                    if waiting != 0 {
+                        let mut bits = waiting;
+                        for _ in 0..((x >> 8) as usize % waiting.count_ones() as usize) { bits &= bits - 1; }
+                        rec |= 1u64 << bits.trailing_zeros();
+                    }
+                }
+                _ => {
+                    want_render = ((x >> 16) % 25) == 0;
+                    for _ in 0..4 {
+                        if !service(want_render, &mut linked_c, &mut linked_r, &mut busy_c, &mut busy_r,
+                                    &mut fin_c, &mut fin_r, &mut unack_c, &mut unack_r, &mut rec,
+                                    &mut order_c, hc, &mut tc, &mut order_r, hr, &mut tr, &mut next_slot) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if hc == tc && hr == tr {
+                loop {
+                    let waiting = (((fin_c | unack_c) & linked_c) | ((fin_r | unack_r) & linked_r)) & !rec;
+                    if waiting == 0 { break; }
+                    rec |= 1u64 << waiting.trailing_zeros();
+                }
+                let progressed = service(want_render, &mut linked_c, &mut linked_r, &mut busy_c, &mut busy_r,
+                                         &mut fin_c, &mut fin_r, &mut unack_c, &mut unack_r, &mut rec,
+                                         &mut order_c, hc, &mut tc, &mut order_r, hr, &mut tr, &mut next_slot);
+                if !progressed && busy_c == 0 && busy_r == 0 && unack_c == 0 && unack_r == 0
+                    && fin_c == 0 && fin_r == 0 && hc == tc && hr == tr
+                {
+                    return Some((step, linked_c.count_ones() as usize, linked_r.count_ones() as usize));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn pool_admission_never_wedges_mixed_compute_and_render() {
+        let wedged_shared = (1..=64u64)
+            .filter(|seed| mixed_pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), false, 20_000).is_some())
+            .count();
+        // The shared budget must reproduce the 47/48 mixed wedge.
+        assert!(wedged_shared > 0);
+        for seed in 1..=64u64 {
+            assert!(mixed_pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, 20_000).is_none());
         }
     }
 }
