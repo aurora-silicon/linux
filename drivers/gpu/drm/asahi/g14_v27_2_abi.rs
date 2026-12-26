@@ -1005,7 +1005,8 @@ pub(crate) enum PoolAdmission {
 /// exhaust the free slots the other queue needs to trigger its own retirement scan.
 ///
 /// With 48 slots, 8 slots for render cover two overlapping paired renders (4 slots) plus
-/// retirement headroom, leaving 40 slots for compute.
+/// retirement headroom, leaving 40 slots for compute. The pool must have more slots than this
+/// returns (at least 7), or nothing is left for compute.
 pub(crate) const fn render_pool_budget(pool_slots: usize) -> usize {
     if pool_slots >= 16 { 8 } else { 6 }
 }
@@ -4149,7 +4150,7 @@ mod tests {
             let wedged = (1..=64u64)
                 .filter(|seed| mixed_pool_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), true, render_every, 20_000).is_some())
                 .count();
-            assert_eq!(wedged, 0, "one render in {render_every}");
+            assert_eq!(wedged, 0);
         }
     }
 }
