@@ -1193,6 +1193,200 @@ const CHANNEL_ACK_RETRY_MS: u32 = 10;
 const CHANNEL_ACK_IDLE_POLL_MS: u32 = 1000;
 const CHANNEL_ACK_IDLE_LIMIT_S: u64 = 600;
 
+fn encode_channel_error_ack(r: &mut [u8], ack: ChannelAck) {
+    put_u32(r, 0x00, abi::DEVCTL_CHANNEL_ERROR_ACK);
+    put_u32(r, 0x04, ack.engine);
+    put_u64(r, 0x08, ack.queue_va);
+    put_u64(r, 0x10, u64::from(ack.stamp));
+}
+
+#[inline(never)]
+fn sksm_event7_dispatch(
+    spec: &ChipSpec,
+    slots: &SpinLockIrq<KBox<[Option<SlotEntry>; MAX_QIDS as usize]>>,
+    active_slots: &ActiveSlotMask,
+    sksm_queue_va: &[AtomicU64; MAX_QIDS as usize],
+    channel_acks: &SpinLockIrq<KBox<ChannelAcks>>,
+    words: &[u32; 17],
+    gpu_ts: u64,
+) -> (bool, bool) {
+    let (class, qid, stamp, engine) = match abi::decode_sksm_event7(
+        words, spec.is_m5_family() || spec.is_sksm_v26b123(),
+    ) {
+        abi::SksmEvent7::ComputeFault { qid, stamp } => (0, qid, stamp, None),
+        abi::SksmEvent7::ChannelError {
+            class, engine, qid, stamp,
+        } => (class, qid, stamp, Some(engine)),
+        abi::SksmEvent7::Unknown => return (false, false),
+    };
+    let compute = (SKSM_COMP_QID_BASE..SKSM_COMP_QID_BASE + SKSM_COMP_GRAPH_SLOTS as u32)
+        .contains(&qid) && engine.is_none_or(|e| e == abi::ENGINE_COMPUTE);
+    let render = is_sksm_render_qid(qid) && engine.is_some_and(|e| e < abi::ENGINE_COMPUTE);
+    let mut matched_slot = false;
+    if compute || render {
+        let err = if render && class == 1 { ETIMEDOUT } else { EIO };
+        let slots = slots.lock();
+        let found = if compute {
+            slots[qid as usize].as_ref().map(|ent| (qid, ent))
+        } else {
+            slots.iter().enumerate().find_map(|(i, e)| {
+                e.as_ref()
+                    .filter(|ent| i as u32 == qid || ent.aux_qid == qid)
+                    .map(|ent| (i as u32, ent))
+            })
+        };
+        if let Some((slot_ev, ent)) = found {
+            matched_slot = true;
+            if compute {
+                ent.slot.note_compute_fault(stamp);
+            }
+            let hw_stamp = Firmware::completion_stamp(ent);
+            ent.slot.retire_hardirq(hw_stamp, gpu_ts);
+            if ent.slot.fail_entry(u64::from(stamp / 0x100), err) {
+                ent.slot.note_fault_errno_hardirq(
+                    kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+                    err.to_errno(),
+                );
+                for o in slots.iter().flatten().filter(|o| o.asid == ent.asid) {
+                    o.slot.kick_worker();
+                }
+            }
+            if ent.slot.in_flight() == 0 {
+                let _ = active_slots.clear_if_idle(slot_ev, || ent.slot.in_flight());
+            }
+        }
+    }
+    let Some(engine) = engine else { return (matched_slot, false); };
+    let queue_va = sksm_queue_va[qid as usize].load(Ordering::Acquire);
+    if queue_va == 0 { return (matched_slot, false); }
+    let ack = ChannelAck { engine, queue_va, stamp };
+    let mut q = channel_acks.lock();
+    let mut i = q.tail;
+    while i != q.head {
+        if q.ring[i].ack == ack { return (matched_slot, false); }
+        i = (i + 1) % q.ring.len();
+    }
+    let next = (q.head + 1) % q.ring.len();
+    if next == q.tail {
+        q.overflow[qid as usize] =
+            (1u64 << 63) | (u64::from(engine) << 32) | u64::from(stamp);
+    } else {
+        let h = q.head;
+        q.ring[h] = ChannelAckEntry { ack, qid, cursor: None, refused: false };
+        q.head = next;
+    }
+    (matched_slot, true)
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+#[pin_data]
+pub(crate) struct SksmEvent7Harness {
+    spec: &'static ChipSpec,
+    #[pin]
+    slots: SpinLockIrq<KBox<[Option<SlotEntry>; MAX_QIDS as usize]>>,
+    active_slots: ActiveSlotMask,
+    sksm_queue_va: KBox<[AtomicU64; MAX_QIDS as usize]>,
+    #[pin]
+    channel_acks: SpinLockIrq<KBox<ChannelAcks>>,
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+impl SksmEvent7Harness {
+    pub(crate) fn new(spec: &'static ChipSpec) -> Result<Pin<KBox<Self>>> {
+        let slots_init = KBox::init(pin_init::init_array_from_fn(|_| None), GFP_KERNEL)?;
+        let sksm_queue_va =
+            KBox::init(pin_init::init_array_from_fn(|_| AtomicU64::new(0)), GFP_KERNEL)?;
+        let channel_acks_init = KBox::init(
+            init!(ChannelAcks {
+                ring <- pin_init::init_array_from_fn(|_| ChannelAckEntry::default()),
+                head: 0,
+                tail: 0,
+                overflow <- pin_init::init_array_from_fn(|_| 0u64),
+                consumed_at: 0,
+                next_report_s: 0,
+            }),
+            GFP_KERNEL,
+        )?;
+        KBox::pin_init(
+            pin_init!(Self {
+                spec,
+                slots <- new_spinlock_irq!(slots_init),
+                active_slots: ActiveSlotMask::new(),
+                sksm_queue_va,
+                channel_acks <- new_spinlock_irq!(channel_acks_init),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    pub(crate) fn register_slot(
+        &self,
+        ev: u32,
+        slot: Arc<StampSlot>,
+        user_stamp_cpu: usize,
+        asid: u32,
+        aux_qid: u32,
+        tiling_stamp_cpu: usize,
+    ) {
+        let watch = (tiling_stamp_cpu != 0).then_some(ProgressWatch {
+            timeout_ms: 0,
+            tiling_stamp_cpu,
+            unit: ev,
+            sksm: Some(SksmWatch { render: true, kill_ctx: None }),
+        });
+        let mut slots = self.slots.lock();
+        let active = slot.in_flight() > 0;
+        slots[ev as usize] = Some(SlotEntry {
+            slot,
+            m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX,
+            user_stamp_cpu,
+            asid,
+            aux_qid,
+            reg_gen: 1,
+            watch,
+            tiling_seen: 0,
+            head: HeadWatch::default(),
+        });
+        if active {
+            self.active_slots.set(ev);
+        } else {
+            self.active_slots.clear(ev);
+        }
+    }
+
+    pub(crate) fn register_queue_va(&self, qid: u32, queue_va: u64) {
+        self.sksm_queue_va[qid as usize].store(queue_va, Ordering::Release);
+    }
+
+    pub(crate) fn feed_event7(&self, words: &[u32; 17], gpu_ts: u64) -> (bool, bool) {
+        sksm_event7_dispatch(
+            self.spec,
+            &self.slots,
+            &self.active_slots,
+            &self.sksm_queue_va,
+            &self.channel_acks,
+            words,
+            gpu_ts,
+        )
+    }
+
+    pub(crate) fn slot_active(&self, ev: u32) -> bool {
+        self.active_slots.is_set(ev)
+    }
+
+    pub(crate) fn pop_encoded_ack(&self) -> Option<[u8; 24]> {
+        let mut q = self.channel_acks.lock();
+        if q.tail == q.head {
+            return None;
+        }
+        let ack = q.ring[q.tail].ack;
+        q.tail = (q.tail + 1) % q.ring.len();
+        let mut buf = [0u8; 24];
+        encode_channel_error_ack(&mut buf, ack);
+        Some(buf)
+    }
+}
+
 struct SksmRenderGraphPool {
     in_use: u32,
     graphs: IdlePool<KBox<crate::queue::SksmRenderGraph>, SKSM_RENDER_GRAPH_SLOTS>,
@@ -9032,58 +9226,21 @@ impl Firmware {
                 );
             }
         }
-        let (qid, stamp, engine) = match abi::decode_sksm_event7(
-            words, self.spec.is_m5_family() || self.spec.is_sksm_v26b123(),
-        ) {
-            abi::SksmEvent7::ComputeFault { qid, stamp } => (qid, stamp, None),
-            abi::SksmEvent7::ChannelError {
-                engine, qid, stamp, ..
-            } => (qid, stamp, Some(engine)),
-            abi::SksmEvent7::Unknown => return,
-        };
-        let compute = (SKSM_COMP_QID_BASE..SKSM_COMP_QID_BASE + SKSM_COMP_GRAPH_SLOTS as u32)
-            .contains(&qid) && engine.is_none_or(|e| e == abi::ENGINE_COMPUTE);
-        if compute {
-            let slots = self.slots.lock();
-            if let Some(ent) = slots[qid as usize].as_ref() {
-                ent.slot.note_compute_fault(stamp);
-                // SAFETY: as in `retire_qid_hardirq`.
-                let hw_stamp = unsafe { Self::read_user_stamp(ent) };
-                ent.slot.retire_hardirq(hw_stamp, gpu_ts);
-                if ent.slot.fail_entry(u64::from(stamp / 0x100), EIO) {
-                    ent.slot.note_fault_hardirq(
-                        kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
-                    );
-                    for o in slots.iter().flatten().filter(|o| o.asid == ent.asid) {
-                        o.slot.kick_worker();
-                    }
-                }
-            }
-            drop(slots);
+        let (matched_slot, queued_ack) = sksm_event7_dispatch(
+            self.spec,
+            &self.slots,
+            &self.active_slots,
+            &self.sksm_queue_va,
+            &self.channel_acks,
+            words,
+            gpu_ts,
+        );
+        if matched_slot {
             self.maybe_clear_pmp_gpu_busy();
         }
-        let Some(engine) = engine else { return; };
-        let queue_va = self.sksm_queue_va[qid as usize].load(Ordering::Acquire);
-        if queue_va == 0 { return; }
-        let ack = ChannelAck { engine, queue_va, stamp };
-        {
-            let mut q = self.channel_acks.lock();
-            let mut i = q.tail;
-            while i != q.head {
-                if q.ring[i].ack == ack { return; }
-                i = (i + 1) % q.ring.len();
-            }
-            let next = (q.head + 1) % q.ring.len();
-            if next == q.tail {
-                q.overflow[qid as usize] =
-                    (1u64 << 63) | (u64::from(engine) << 32) | u64::from(stamp);
-            } else {
-                let h = q.head;
-                q.ring[h] = ChannelAckEntry { ack, qid, cursor: None, refused: false };
-                q.head = next;
-            }
+        if queued_ack {
+            queue_work(&self.sksm_event_work);
         }
-        queue_work(&self.sksm_event_work);
     }
 
     pub(crate) fn post_channel_error_acks(&self) {
@@ -9108,12 +9265,7 @@ impl Firmware {
                     None => break,
                 }
             };
-            let posted = self.sksm_devctl_post_waiting(true, |r| {
-                put_u32(r, 0x00, abi::DEVCTL_CHANNEL_ERROR_ACK);
-                put_u32(r, 0x04, ack.engine);
-                put_u64(r, 0x08, ack.queue_va);
-                put_u64(r, 0x10, u64::from(ack.stamp));
-            });
+            let posted = self.sksm_devctl_post_waiting(true, |r| encode_channel_error_ack(r, ack));
             let first_refusal = {
                 let mut q = self.channel_acks.lock();
                 match posted {

@@ -8964,6 +8964,221 @@ mod tests {
         ] { eqs!(abi::decode_sksm_event7(w, m5) => Ev::Unknown); }
     }
 
+    #[test]
+    fn test_sksm_render_event7_channel_error() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use kernel::dma_fence::RawDmaFence;
+        use kernel::time::{delay::fsleep, Delta};
+
+        const FAULT: u32 = uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT;
+        const TA_QID: u32 = 0;
+        const FS_QID: u32 = 1;
+        const COMP_QID: u32 = fw::SKSM_COMP_QID_BASE;
+        const OTHER_QID: u32 = fw::SKSM_COMP_QID_BASE + 1;
+        const TA_QVA: u64 = 0xffff_fc20_0040_0000;
+        const FS_QVA: u64 = 0xffff_fc20_0040_4000;
+        const COMP_QVA: u64 = 0xffff_fc20_0050_0000;
+
+        /// # Safety
+        /// `ctx` points to the test's `AtomicU32`, which outlives the backlog.
+        unsafe extern "C" fn kicked(ctx: *mut core::ffi::c_void) {
+            // SAFETY: `ctx` is the test's counter, which outlives the backlog.
+            unsafe { &*ctx.cast::<AtomicU32>() }.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let spec = ok!(chip::lookup_by_id(0x6041));
+        checks!(spec.is_sksm_v26b123());
+        let fs_stamp_cell = AtomicU32::new(0);
+        let comp_stamp_cell = AtomicU32::new(0);
+        let other_stamp_cell = AtomicU32::new(0);
+        let mut vm_st: uapi::drm_aurora_vm_status_page = Default::default();
+        let mut other_vm_st: uapi::drm_aurora_vm_status_page = Default::default();
+        let same_kicks = AtomicU32::new(0);
+        let other_kicks = AtomicU32::new(0);
+        let same_bl = ok!(shim::Backlog::new(
+            kicked,
+            (&raw const same_kicks).cast_mut().cast(),
+        ));
+        let other_bl = ok!(shim::Backlog::new(
+            kicked,
+            (&raw const other_kicks).cast_mut().cast(),
+        ));
+
+        let rend_slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(FS_QID, core::ptr::from_mut(&mut vm_st)),
+            GFP_KERNEL,
+        ));
+        let comp_slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(COMP_QID, core::ptr::from_mut(&mut vm_st)),
+            GFP_KERNEL,
+        ));
+        let other_slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(OTHER_QID, core::ptr::from_mut(&mut other_vm_st)),
+            GFP_KERNEL,
+        ));
+        comp_slot.set_replay_worker(same_bl.as_raw());
+        other_slot.set_replay_worker(other_bl.as_raw());
+
+        let (f_r1, s_r1) = ok!(rend_slot.push(false));
+        let (f_r2, s_r2) = ok!(rend_slot.push(false));
+        let (f_r3, s_r3) = ok!(rend_slot.push(false));
+        let (f_c1, s_c1) = ok!(comp_slot.push(true));
+
+        let harness = ok!(fw::SksmEvent7Harness::new(spec));
+        harness.register_slot(
+            FS_QID,
+            rend_slot.clone(),
+            fs_stamp_cell.as_ptr() as usize,
+            7,
+            TA_QID,
+            0,
+        );
+        harness.register_slot(
+            COMP_QID,
+            comp_slot.clone(),
+            comp_stamp_cell.as_ptr() as usize,
+            7,
+            u32::MAX,
+            0,
+        );
+        harness.register_slot(
+            OTHER_QID,
+            other_slot.clone(),
+            other_stamp_cell.as_ptr() as usize,
+            9,
+            u32::MAX,
+            0,
+        );
+        harness.register_queue_va(TA_QID, TA_QVA);
+        harness.register_queue_va(FS_QID, FS_QVA);
+        harness.register_queue_va(COMP_QID, COMP_QVA);
+
+        let ev = |class: u32, engine: u32, qid: u32, stamp: u32| -> [u32; 17] {
+            let mut w = [0u32; 17];
+            w[0] = class;
+            w[1] = engine;
+            w[2] = qid;
+            w[3] = stamp;
+            w
+        };
+
+        /*
+         * Render #1 completed on FS; render #2 timed out on TA (engine 0, aux_qid match).
+         * Expect #1 to retire cleanly, #2 to fail immediately with -ETIMEDOUT, VM faulted
+         * with -ETIMEDOUT, sibling slot on ASID 7 kicked, and DEVCTL_CHANNEL_ERROR_ACK queued.
+         */
+        fs_stamp_cell.store(((s_r1 as u32) * 0x100).to_le(), Ordering::Release);
+        let ta_stamp = (s_r2 as u32) * 0x100;
+        eqs!(harness.feed_event7(&ev(1, 0, TA_QID, ta_stamp), 10) => (true, true));
+        checks!(
+            shim::fence_is_signaled(f_r1.raw()),
+            shim::fence_is_signaled(f_r2.raw()),
+            !shim::fence_is_signaled(f_r3.raw()),
+            harness.slot_active(FS_QID),
+        );
+        eqs!(
+            shim::fence_error(f_r1.raw()) => 0,
+            shim::fence_error(f_r2.raw()) => ETIMEDOUT.to_errno(),
+            vm_st.status => FAULT,
+            vm_st.error => ETIMEDOUT.to_errno(),
+            other_vm_st.status => 0,
+        );
+        let ack = ok!(harness.pop_encoded_ack());
+        eqs!(
+            rd32(&ack, 0x00) => abi::DEVCTL_CHANNEL_ERROR_ACK,
+            rd32(&ack, 0x04) => 0,
+            rd64(&ack, 0x08) => TA_QVA,
+            rd64(&ack, 0x10) => u64::from(ta_stamp),
+        );
+        for _ in 0..500 {
+            if same_kicks.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        checks!(same_kicks.load(Ordering::Acquire) > 0);
+        eqs!(other_kicks.load(Ordering::Acquire) => 0);
+
+        /*
+         * Render #3 faults on FS (engine 1, class 0): fails immediately with -EIO, clears
+         * active slot once drained, and queues DEVCTL_CHANNEL_ERROR_ACK for FS_QVA.
+         */
+        let fs_stamp = (s_r3 as u32) * 0x100;
+        eqs!(harness.feed_event7(&ev(0, 1, FS_QID, fs_stamp), 20) => (true, true));
+        checks!(shim::fence_is_signaled(f_r3.raw()), !harness.slot_active(FS_QID));
+        eqs!(shim::fence_error(f_r3.raw()) => EIO.to_errno());
+        /* Duplicate event must not enqueue a second identical ACK. */
+        eqs!(harness.feed_event7(&ev(0, 1, FS_QID, fs_stamp), 21) => (true, false));
+        let ack = ok!(harness.pop_encoded_ack());
+        eqs!(
+            rd32(&ack, 0x00) => abi::DEVCTL_CHANNEL_ERROR_ACK,
+            rd32(&ack, 0x04) => 1,
+            rd64(&ack, 0x08) => FS_QVA,
+            rd64(&ack, 0x10) => u64::from(fs_stamp),
+        );
+        checks!(harness.pop_encoded_ack().is_none());
+
+        /*
+         * Compute ChannelError preserves existing -EIO reporting even on class 1.
+         */
+        let comp_stamp = (s_c1 as u32) * 0x100;
+        eqs!(
+            harness.feed_event7(&ev(1, abi::ENGINE_COMPUTE, COMP_QID, comp_stamp), 30)
+                => (true, true)
+        );
+        checks!(shim::fence_is_signaled(f_c1.raw()), !harness.slot_active(COMP_QID));
+        eqs!(
+            shim::fence_error(f_c1.raw()) => EIO.to_errno(),
+            comp_slot.compute_fault() => Some(comp_stamp),
+        );
+        let ack = ok!(harness.pop_encoded_ack());
+        eqs!(
+            rd32(&ack, 0x00) => abi::DEVCTL_CHANNEL_ERROR_ACK,
+            rd32(&ack, 0x04) => abi::ENGINE_COMPUTE,
+            rd64(&ack, 0x08) => COMP_QVA,
+            rd64(&ack, 0x10) => u64::from(comp_stamp),
+        );
+
+        /*
+         * M5 render with in-progress low byte (0x101) in FS stamp cell must not prematurely
+         * retire stamp 1 as succeeded before failing it on ChannelError.
+         */
+        let m5_spec = ok!(chip::lookup_by_id(0x6050));
+        let m5_ta_cell = AtomicU32::new(0x100u32.to_le());
+        let m5_fs_cell = AtomicU32::new(0x101u32.to_le());
+        let m5_slot = stamp_slot!(FS_QID);
+        let (f_m5, s_m5) = ok!(m5_slot.push(false));
+        let m5_harness = ok!(fw::SksmEvent7Harness::new(m5_spec));
+        m5_harness.register_slot(
+            FS_QID,
+            m5_slot.clone(),
+            m5_fs_cell.as_ptr() as usize,
+            11,
+            TA_QID,
+            m5_ta_cell.as_ptr() as usize,
+        );
+        m5_harness.register_queue_va(FS_QID, FS_QVA);
+        let m5_stamp = (s_m5 as u32) * 0x100 + 1;
+        eqs!(m5_harness.feed_event7(&ev(0, 1, FS_QID, m5_stamp), 40) => (true, true));
+        checks!(shim::fence_is_signaled(f_m5.raw()));
+        eqs!(shim::fence_error(f_m5.raw()) => EIO.to_errno());
+        let ack = ok!(m5_harness.pop_encoded_ack());
+        eqs!(
+            rd32(&ack, 0x00) => abi::DEVCTL_CHANNEL_ERROR_ACK,
+            rd32(&ack, 0x04) => 1,
+            rd64(&ack, 0x08) => FS_QVA,
+            rd64(&ack, 0x10) => u64::from(m5_stamp),
+        );
+
+        drop(m5_harness);
+        drop(harness);
+        comp_slot.set_replay_worker(core::ptr::null_mut());
+        other_slot.set_replay_worker(core::ptr::null_mut());
+        rend_slot.detach_pages();
+        comp_slot.detach_pages();
+        other_slot.detach_pages();
+    }
+
     fn render_target(
         w: u32, h: u32, layers: u16, utile: u8, few: bool,
     ) -> uapi::drm_aurora_pkt_render {
