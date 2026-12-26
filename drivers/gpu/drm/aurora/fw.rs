@@ -11731,12 +11731,22 @@ impl Firmware {
         ok
     }
 
-    pub(crate) fn map_lower_pages(&self, lower_gva: u64, pages: &[u64]) -> Result {
+    fn map_lower_pages_with_prot(&self, lower_gva: u64, pages: &[u64], attrs: u64) -> Result {
         if !pages.is_empty() {
-            self.uat.map_lower_fw_pages(lower_gva, pages, PTE_GPU_SHARED_RW)?;
+            self.uat.map_lower_fw_pages(lower_gva, pages, attrs)?;
         }
         self.uat.sync_and_mirror();
         Ok(())
+    }
+
+    pub(crate) fn map_lower_pages(&self, lower_gva: u64, pages: &[u64]) -> Result {
+        self.map_lower_pages_with_prot(lower_gva, pages, PTE_GPU_SHARED_RW)
+    }
+
+    /// Map GPU-only backing pages in `kernel_lower_pt` with GPU L2 + SLC write-back caching
+    /// (`PTE_GPU_CACHED_RW`), matching the client VM's cached attributes.
+    pub(crate) fn map_lower_cached_pages(&self, lower_gva: u64, pages: &[u64]) -> Result {
+        self.map_lower_pages_with_prot(lower_gva, pages, PTE_GPU_CACHED_RW)
     }
 
     /// Map a contiguous SKSM USC pool backing in `kernel_lower_pt` split at `table_bytes`

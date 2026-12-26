@@ -3851,6 +3851,87 @@ mod tests {
     }
 
     #[test]
+    fn test_unmap_lower_two_step_cached() {
+        for native_gpu in [false, true] {
+            let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+            pt.native_gpu = native_gpu;
+            let pt = RefCell::new(pt);
+
+            let va_cached = 0x10_0200_0000u64;
+            let va_uncached = 0x10_0208_0000u64;
+            let cached_pages = [0x4000_0000u64, 0x4000_4000u64];
+            let uncached_pages = [0x5000_0000u64, 0x5000_4000u64];
+
+            assert!(pt
+                .borrow_mut()
+                .map_fw_pages(va_cached, &cached_pages, PTE_GPU_CACHED_RW)
+                .is_ok());
+            assert!(pt
+                .borrow_mut()
+                .map_fw_pages(va_uncached, &uncached_pages, PTE_GPU_SHARED_RW)
+                .is_ok());
+
+            let exp_downgraded = [
+                pt.borrow()
+                    .store_pte(encode_fw_pte(cached_pages[0], PTE_GPU_SHARED_RW)),
+                pt.borrow()
+                    .store_pte(encode_fw_pte(cached_pages[1], PTE_GPU_SHARED_RW)),
+            ];
+            let exp_uncached = [
+                pt.borrow()
+                    .store_pte(encode_fw_pte(uncached_pages[0], PTE_GPU_SHARED_RW)),
+                pt.borrow()
+                    .store_pte(encode_fw_pte(uncached_pages[1], PTE_GPU_SHARED_RW)),
+            ];
+
+            let mut tlbis = 0u32;
+            let freed = unmap_pt_ranges_two_step(
+                &[(va_cached, 2 * PG), (va_uncached, 2 * PG)],
+                |step| step(&mut *pt.borrow_mut()),
+                || {
+                    tlbis += 1;
+                    let tbl = pt.borrow();
+                    if tlbis == 1 {
+                        /* First TLBI must happen after downgrade and before clear. */
+                        assert_eq!(tbl.lookup(va_cached), exp_downgraded[0]);
+                        assert_eq!(tbl.lookup(va_cached + PG), exp_downgraded[1]);
+                        assert_eq!(tbl.lookup(va_uncached), exp_uncached[0]);
+                        assert_eq!(tbl.lookup(va_uncached + PG), exp_uncached[1]);
+                    } else {
+                        /* Second TLBI must happen after every leaf is cleared. */
+                        assert_eq!(tbl.lookup(va_cached), 0);
+                        assert_eq!(tbl.lookup(va_cached + PG), 0);
+                        assert_eq!(tbl.lookup(va_uncached), 0);
+                        assert_eq!(tbl.lookup(va_uncached + PG), 0);
+                    }
+                },
+            );
+            assert_eq!(tlbis, 2);
+            PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+
+            /* Uncached-only unmap skips the downgrade TLBI and issues one TLBI after clear. */
+            assert!(pt
+                .borrow_mut()
+                .map_fw_pages(va_uncached, &uncached_pages, PTE_GPU_SHARED_RW)
+                .is_ok());
+            let mut tlbis = 0u32;
+            let freed = unmap_pt_ranges_two_step(
+                &[(va_uncached, 2 * PG)],
+                |step| step(&mut *pt.borrow_mut()),
+                || {
+                    tlbis += 1;
+                    let tbl = pt.borrow();
+                    assert_eq!(tbl.lookup(va_uncached), 0);
+                    assert_eq!(tbl.lookup(va_uncached + PG), 0);
+                },
+            );
+            assert_eq!(tlbis, 1);
+            PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+            free_pt(&mut *pt.borrow_mut());
+        }
+    }
+
+    #[test]
     fn test_cont_pte_bbm() {
         use super::{
             CONT_PAGES, CONT_SIZE, PTE_ADDR_MASK, PTE_ATTR_CACHED, PTE_ATTR_UNCACHED, PTE_CONT,
