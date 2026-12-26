@@ -1784,6 +1784,9 @@ ASAHI_TESTS = {
     't6040-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-dpin-irqs', 'swap-dpin-irqs'),
                     out('--output') + ['--dtc', '{dtc}']),
+    't604x-dual-stream-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-dpin1', 'wrong-dpin1-cell', 'drop-pinned-dual-stream'),
+                    out('--output') + ['--dtc', '{dtc}']),
     # 403bd959de38 skips GP PCIe save/stop/restore when apcie_sys_gp is auto-clock-gated (ACTUAL 4).
     't6041-sleep-apcie-auto-tests.py': [([], PASS),
                                         (['--ref', '403bd959de3818734301c445d1b524a853caa348'], KILL)]

@@ -19253,6 +19253,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6041_dcpext = {
 	.external_processor = true,
+	.pinned_dual_stream = true,
 	.num_dptx_ports = 2,
 	.sink_metadata_edid = true,
 	.fw27_xrgb_alpha_only = true,
