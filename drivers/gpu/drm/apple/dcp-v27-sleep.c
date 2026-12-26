@@ -2867,7 +2867,7 @@ struct dcp_v27_early {
 	bool min_saved;
 	/* When the last domain read off */
 	ktime_t off_at;
-	bool closed, workers_off, soft_off;
+	bool closed, workers_off, bl_work_off, soft_off;
 	/* RUN off by this sleep, and the domains lowered by it: the resume undoes both. */
 	bool stopped, powered_off;
 	/* Include a domain whose request timed out. Its parent can still be live. */
@@ -2889,10 +2889,15 @@ bool dcp_v27_early_selected(struct apple_dcp *dcp)
 	       of_property_present(dcp->dev->of_node, "apple,display-power");
 }
 
-/* Stopped by a suspend: its resume starts it, and nothing else talks to it until then. */
+/* Stopped by a suspend or DPMS: its resume or DPMS-on starts it, and nothing else talks to it until then. */
 bool dcp_v27_early_held(struct apple_dcp *dcp)
 {
 	return dcp->v27_early && (dcp->v27_early->closed || dcp->v27_early->stopped);
+}
+
+bool dcp_v27_early_dpms_capable(struct apple_dcp *dcp)
+{
+	return dcp_v27_early_selected(dcp) && dcp_has_panel(dcp);
 }
 
 /*
@@ -3504,7 +3509,7 @@ static void dcp_v27_early_inventory(struct apple_dcp *dcp)
  * Nothing may reach the firmware from here: the IOMFB queue takes only the sleep's own calls,
  * EPIC only replies, presentation waits, and the workers that call the firmware are off.
  */
-static void dcp_v27_early_close(struct apple_dcp *dcp, struct dcp_v27_early *e)
+static void dcp_v27_early_close(struct apple_dcp *dcp, struct dcp_v27_early *e, bool dpms)
 {
 	WRITE_ONCE(dcp->v27_keep_mode, false);
 	iomfb_pause_presentation(dcp, true);
@@ -3517,7 +3522,10 @@ static void dcp_v27_early_close(struct apple_dcp *dcp, struct dcp_v27_early *e)
 		disable_delayed_work_sync(&dcp->rate_retry_wq);
 	disable_delayed_work_sync(&dcp->swap_watchdog_wq);
 	disable_work_sync(&dcp->dimensions_wq);
-	disable_work_sync(&dcp->bl_update_wq);
+	if (!dpms) {
+		disable_work_sync(&dcp->bl_update_wq);
+		e->bl_work_off = true;
+	}
 	e->workers_off = true;
 }
 
@@ -3535,7 +3543,10 @@ static void dcp_v27_early_reopen(struct apple_dcp *dcp, struct dcp_v27_early *e)
 			enable_delayed_work(&dcp->rate_retry_wq);
 		enable_delayed_work(&dcp->swap_watchdog_wq);
 		enable_work(&dcp->dimensions_wq);
-		enable_work(&dcp->bl_update_wq);
+		if (e->bl_work_off) {
+			enable_work(&dcp->bl_update_wq);
+			e->bl_work_off = false;
+		}
 		dcp_enable_typec_work(dcp);
 		e->workers_off = false;
 	}
@@ -3979,7 +3990,7 @@ static int dcp_v27_early_calls_on(struct apple_dcp *dcp, struct dcp_v27_early *e
  * left closed, and taken as crashed, which resumes its CRTC disabled (dcp_crtc_mode_fixup());
  * the next sleep starts it from a power cycle again. Returns the first failure.
  */
-static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
+static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e, bool dpms)
 {
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	const char *step = "DART";
@@ -4048,7 +4059,9 @@ static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
 		iomfb_v27_wake_present(dcp);
 	dcp_s2r_put_darts(dcp);
 	dev_info(dcp->dev, "V27 wake: firmware %s:%s\n",
-		 pm_resume_via_firmware() ? "back after the sleep" : "restarted, the sleep given up",
+		 dpms ? "back after DPMS" :
+		 pm_resume_via_firmware() ? "back after the sleep" :
+		 "restarted, the sleep given up",
 		 e->steps);
 	return 0;
 stop:
@@ -4068,7 +4081,7 @@ lost:
 	return ret;
 }
 
-int dcp_v27_early_suspend(struct apple_dcp *dcp)
+static int dcp_v27_early_stop_locked(struct apple_dcp *dcp, bool dpms)
 {
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	struct dcp_v27_early *e = dcp->v27_early;
@@ -4080,9 +4093,9 @@ int dcp_v27_early_suspend(struct apple_dcp *dcp)
 	int ret = 0;
 
 	/*
-	 * Left stopped by a restart that failed: it stays so, RUN off and its domains down, so
-	 * that the next resume starts it from a power cycle again. Without that power-down the
-	 * sleep is refused.
+	 * Left stopped by DPMS off or a restart that failed: it stays so, RUN off and its
+	 * domains down, so that the next resume or DPMS-on starts it from a power cycle again.
+	 * Without that power-down a deep sleep is refused.
 	 */
 	if (e && e->stopped) {
 		if (!e->powered_off) {
@@ -4095,24 +4108,27 @@ int dcp_v27_early_suspend(struct apple_dcp *dcp)
 			if (ret)
 				return ret;
 		}
-		device_set_wakeup_path(dcp->dev);
+		if (!dpms)
+			device_set_wakeup_path(dcp->dev);
 		return 0;
 	}
 	/* Each refusal before anything changes. */
 	if (IS_ERR_OR_NULL(dcp->rtk) || !dcp->active || READ_ONCE(dcp->crashed) ||
 	    dcp->quiescing || !apple_rtkit_is_running(dcp->rtk) ||
 	    !(readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
-		dev_info(dcp->dev, "V27 sleep: refused, the firmware is not live\n");
+		dev_info(dcp->dev, "V27 %s: refused, the firmware is not live\n",
+			 dpms ? "DPMS" : "sleep");
 		return -EBUSY;
 	}
-	/* The DRM device has suspended: nothing commits to the CRTC until it resumes. */
-	if (!dcp->crtc || !dcp->crtc->base.dev->mode_config.suspend_state) {
+	/* For deep sleep, the DRM device has suspended so nothing commits to the CRTC. */
+	if (!dpms && (!dcp->crtc || !dcp->crtc->base.dev->mode_config.suspend_state)) {
 		dev_info(dcp->dev, "V27 sleep: refused, no saved mode-config state\n");
 		return -EBUSY;
 	}
 	/* The pipe goes off by the display's own power state: its arguments from the DT. */
 	if (iomfb_v27_display_args(dcp, false, args)) {
-		dev_info(dcp->dev, "V27 sleep: refused, no arguments in the DT to turn the panel off\n");
+		dev_info(dcp->dev, "V27 %s: refused, no arguments in the DT to turn the panel off\n",
+			 dpms ? "DPMS" : "sleep");
 		return -EOPNOTSUPP;
 	}
 	/*
@@ -4126,18 +4142,21 @@ int dcp_v27_early_suspend(struct apple_dcp *dcp)
 		ret = dcp_v27_early_chain(dcp, np);
 	dcp_v27_early_chain_put(np);
 	if (ret) {
-		dev_info(dcp->dev, "V27 sleep: refused, no display power words to stop it with\n");
+		dev_info(dcp->dev, "V27 %s: refused, no display power words to stop it with\n",
+			 dpms ? "DPMS" : "sleep");
 		return ret;
 	}
-	/* The sleep turns the panel's backlight off: without a level it stays off after it. */
+	/* Stopping turns the panel's backlight off: without a level it stays off after it. */
 	if (dcp_has_panel(dcp) && !dcp_backlight_level_known(dcp)) {
-		dev_info(dcp->dev, "V27 sleep: refused, no backlight level to light the panel again\n");
+		dev_info(dcp->dev, "V27 %s: refused, no backlight level to light the panel again\n",
+			 dpms ? "DPMS" : "sleep");
 		return -EBUSY;
 	}
 	dcp_s2r_find_darts(dcp);
 	if (!dcp->s2r_dcp_dart || !dcp->s2r_disp_dart) {
 		dcp_s2r_put_darts(dcp);
-		dev_info(dcp->dev, "V27 sleep: refused, its DARTs are not bound\n");
+		dev_info(dcp->dev, "V27 %s: refused, its DARTs are not bound\n",
+			 dpms ? "DPMS" : "sleep");
 		return -ENODEV;
 	}
 	if (!e) {
@@ -4153,9 +4172,13 @@ int dcp_v27_early_suspend(struct apple_dcp *dcp)
 	e->steps_start = ktime_get();
 	dcp_v27_early_inventory(dcp);
 
-	dcp_drain_for_sleep(dcp);
+	/*
+	 * dpms=true skips flushing/disabling bl_update_wq to avoid a crtc->mutex
+	 * deadlock while the caller holds the modeset lock for a blocking DPMS commit.
+	 */
+	dcp_drain_for_sleep_opts(dcp, !dpms);
 	iomfb_edr_wind_down_v27(dcp);
-	dcp_v27_early_close(dcp, e);
+	dcp_v27_early_close(dcp, e, dpms);
 	ret = dcp_v27_early_step(e, "settle", iomfb_queue_settle(dcp, msecs_to_jiffies(500)));
 	if (ret)
 		goto reopen;
@@ -4171,7 +4194,8 @@ int dcp_v27_early_suspend(struct apple_dcp *dcp)
 		flush_workqueue(dcp->panelav_wq);
 	busy = dcp_v27_early_endpoints_busy(dcp, 250);
 	if (busy) {
-		dev_warn(dcp->dev, "V27 sleep: endpoint %#x has a command unanswered\n", busy);
+		dev_warn(dcp->dev, "V27 %s: endpoint %#x has a command unanswered\n",
+			 dpms ? "DPMS" : "sleep", busy);
 		ret = dcp_v27_early_step(e, "endpoints", -EBUSY);
 		goto undo;
 	}
@@ -4187,35 +4211,39 @@ int dcp_v27_early_suspend(struct apple_dcp *dcp)
 	if (dcp_v27_early_step(e, "idle", ret)) {
 		/* The AP's idle may have taken: on again, so the endpoints answer. */
 		if (apple_rtkit_ap_power(dcp->rtk, true))
-			dev_warn(dcp->dev, "V27 sleep: AP on after the refused idle failed\n");
+			dev_warn(dcp->dev, "V27 %s: AP on after the refused idle failed\n",
+				 dpms ? "DPMS" : "sleep");
 		goto undo;
 	}
 	ret = dcp_v27_early_stop(dcp, e);
-	dev_info(dcp->dev, "V27 sleep: internal DCP stop:%s; result %d\n", e->steps, ret);
+	dev_info(dcp->dev, "V27 %s: internal DCP stop:%s; result %d\n",
+		 dpms ? "DPMS" : "sleep", e->steps, ret);
 	if (ret && !e->stopped) {
 		/* Nothing stopped and no DART touched: woken from its idle, as a stopped CPU is. */
 		ret = dcp_v27_early_step(e, "wake", apple_rtkit_wake(dcp->rtk));
 		goto undo;
 	}
 	if (ret) {
-		/* A device whose suspend fails gets no resume: back up here, the sleep refused. */
-		dcp_v27_early_restart(dcp, e);
+		/* A device whose stop fails gets no resume: back up here, the stop refused. */
+		dcp_v27_early_restart(dcp, e, false);
 		return -EBUSY;
 	}
-	/* The domains it powers are its own until its resume. */
-	device_set_wakeup_path(dcp->dev);
+	/* For deep sleep, the domains it powers are its own until its resume. */
+	if (!dpms)
+		device_set_wakeup_path(dcp->dev);
 	return 0;
 undo:
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_PANEL_OPEN);
-	dev_info(dcp->dev, "V27 sleep: internal DCP stop refused:%s\n", e->steps);
+	dev_info(dcp->dev, "V27 %s: internal DCP stop refused:%s\n",
+		 dpms ? "DPMS" : "sleep", e->steps);
 	ret = dcp_v27_early_calls_on(dcp, e, false);
 	if (!ret)
 		ret = iomfb_queue_settle(dcp, msecs_to_jiffies(1000));
 	if (ret) {
 		WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
 		/* No answer, or the wrong one: nothing more is sent to it, its CRTC resumes off. */
-		dev_err(dcp->dev, "V27 sleep: the firmware not back from the refused stop: %d:%s\n",
-			ret, e->steps);
+		dev_err(dcp->dev, "V27 %s: the firmware not back from the refused stop: %d:%s\n",
+			dpms ? "DPMS" : "sleep", ret, e->steps);
 		WRITE_ONCE(dcp->crashed, true);
 		dcp_s2r_put_darts(dcp);
 		return -EBUSY;
@@ -4229,12 +4257,49 @@ reopen:
 	return -EBUSY;
 }
 
-int dcp_v27_early_resume(struct apple_dcp *dcp)
+int dcp_v27_early_suspend(struct apple_dcp *dcp)
+{
+	return dcp_v27_early_stop_locked(dcp, false);
+}
+
+int dcp_v27_early_dpms_off_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->s2r_prewarm_lock);
+	return dcp_v27_early_stop_locked(dcp, true);
+}
+
+int dcp_v27_early_dpms_on_locked(struct apple_dcp *dcp)
 {
 	struct dcp_v27_early *e = dcp->v27_early;
 
+	lockdep_assert_held(&dcp->s2r_prewarm_lock);
+	if (!e)
+		return 0;
 	if (e->stopped || e->domains_touched || e->firmware || e->display)
-		return dcp_v27_early_restart(dcp, e);
+		return dcp_v27_early_restart(dcp, e, true);
 	dcp_v27_early_reopen(dcp, e);
 	return 0;
+}
+
+int dcp_v27_early_resume(struct apple_dcp *dcp)
+{
+	struct dcp_v27_early *e = dcp->v27_early;
+	int ret;
+
+	/*
+	 * Stopped by DPMS before an s2idle: stay powered off so DPMS-on (or
+	 * DRM resume when the display was active) restarts it on demand.
+	 */
+	if (dcp->dpms_powered_off && !pm_resume_via_firmware())
+		return 0;
+
+	if (e->stopped || e->domains_touched || e->firmware || e->display)
+		ret = dcp_v27_early_restart(dcp, e, false);
+	else {
+		dcp_v27_early_reopen(dcp, e);
+		ret = 0;
+	}
+	if (!ret)
+		dcp->dpms_powered_off = false;
+	return ret;
 }
