@@ -12,7 +12,9 @@
 #define NO_T600X_HWMON
 
 #include "t6021.dtsi"
+#include "t6021-aurora.dtsi"
 #include "t602x-j414-j416.dtsi"
+#include "t602x-j414-j416-aurora.dtsi"
 #include "t6021-j414-j416-hwmon.dtsi"
 #include "t6021-display2.dtsi"
 
