@@ -956,40 +956,6 @@ static u32 drm_format_to_dcp(u32 drm, enum drm_color_range range)
 	return 0;
 }
 
-static enum dcp_xfer_func get_xfer_func(bool is_yuv, enum drm_color_encoding enc)
-{
-	if (!is_yuv)
-		return DCP_XFER_FUNC_SRGB;
-
-	switch (enc) {
-	case DRM_COLOR_YCBCR_BT601:
-		return DCP_XFER_FUNC_BT601;
-	case DRM_COLOR_YCBCR_BT709:
-	case DRM_COLOR_YCBCR_BT2020:
-		return DCP_XFER_FUNC_BT1886;
-	default:
-		return DCP_XFER_FUNC_SRGB;
-	}
-}
-
-static enum dcp_colorspace get_colorspace(bool is_yuv,
-					  enum drm_color_encoding enc)
-{
-	if (!is_yuv)
-		return DCP_COLORSPACE_P3_D65;
-
-	switch (enc) {
-	case DRM_COLOR_YCBCR_BT601:
-		return DCP_COLORSPACE_BT601;
-	case DRM_COLOR_YCBCR_BT709:
-		return DCP_COLORSPACE_BT709;
-	case DRM_COLOR_YCBCR_BT2020:
-		return DCP_COLORSPACE_BT2020;
-	default:
-		return DCP_COLORSPACE_P3_D65;
-	}
-}
-
 /* Describe @fb, whose layout apple_plane_get_fb_layout() gave, as a DCP surface. */
 static void apple_surface_describe_layout(struct drm_framebuffer *fb, bool premultiplied,
 					  enum drm_color_encoding encoding,
@@ -1017,8 +983,9 @@ static void apple_surface_describe_layout(struct drm_framebuffer *fb, bool premu
 		.plane_cnt = fb->format->num_planes,
 		.plane_cnt2 = fb->format->num_planes,
 		.format = drm_format_to_dcp(fmt->format, range),
-		.xfer_func = get_xfer_func(fmt->is_yuv, encoding),
-		.colorspace = get_colorspace(fmt->is_yuv, encoding),
+		.ycbcr_matrix = dcp_surface_ycbcr_matrix(fmt->is_yuv, encoding),
+		.xfer_func = DCP_XFER_FUNC_SRGB,
+		.colorspace = DCP_COLORSPACE_P3_D65,
 		.stride = apple_plane_dcp_stride(fb, layouts),
 		.width = fb->width,
 		.height = fb->height,

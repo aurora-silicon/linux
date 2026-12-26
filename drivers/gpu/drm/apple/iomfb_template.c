@@ -5761,61 +5761,58 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->surf[l].base.colorspace = dcp_panel_sdr_colorspace(
 			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
 			dcp->fw_compat == DCP_FIRMWARE_V_27_0,
-			fb->format->is_yuv,
 			req->surf[l].base.colorspace,
 			READ_ONCE(fw27_panel_p3_passthrough));
 
 		/*
-		 * On an HDR output the compositor has already encoded RGB
+		 * On an HDR output the compositor has already encoded its
 		 * surfaces for the sink: BT.2020 primaries, PQ or HLG code
 		 * values.  An EDR panel takes PQ and maps it into its headroom.
-		 * Wide-gamut SDR outputs tag RGB surfaces with their target
+		 * Wide-gamut SDR outputs tag surfaces with their target
 		 * primaries so DCP passes them through without sRGB gamut
-		 * remapping.
+		 * remapping.  YCbCr surfaces hold the same values once
+		 * converted to RGB.
 		 */
-		if (!fb->format->is_yuv) {
-			if (dcp->output_pq || dcp->output_edr) {
+		if (dcp->output_pq || dcp->output_edr) {
+			req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
+			req->surf[l].base.xfer_func = DCP_XFER_FUNC_PQ;
+			/*
+			 * In colour manager mode 0, firmware 27.2
+			 * shrinks the primaries of BT.2020 tagged
+			 * surfaces a second time (orange shows as
+			 * red). Untagged, the compositor's BT.2020
+			 * values reach the sink unchanged.
+			 */
+			if (!dcp_has_panel(dcp) && dcp->output_pq &&
+			    READ_ONCE(dcp->pq_cm_mode0))
+				req->surf[l].base.colorspace =
+					DCP_COLORSPACE_UNSPECIFIED;
+		} else if (dcp->output_hdr &&
+			   dcp->active_color.eotf == DCP_EOTF_BT_2100) {
+			req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
+			req->surf[l].base.xfer_func = DCP_XFER_FUNC_HLG;
+		} else if (!dcp_has_panel(dcp) &&
+			   dcp->active_color.score >= 0) {
+			switch (dcp->active_color.colorimetry) {
+			case DCP_COLORIMETRY_BT2020_RGB:
+			case DCP_COLORIMETRY_BT2020_YCC:
+			case DCP_COLORIMETRY_BT2020_CYCC:
 				req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
-				req->surf[l].base.xfer_func = DCP_XFER_FUNC_PQ;
-				/*
-				 * In colour manager mode 0, firmware 27.2
-				 * shrinks the primaries of BT.2020 tagged
-				 * surfaces a second time (orange shows as
-				 * red). Untagged, the compositor's BT.2020
-				 * values reach the sink unchanged.
-				 */
-				if (!dcp_has_panel(dcp) && dcp->output_pq &&
-				    READ_ONCE(dcp->pq_cm_mode0))
-					req->surf[l].base.colorspace =
-						DCP_COLORSPACE_UNSPECIFIED;
-			} else if (dcp->output_hdr &&
-				   dcp->active_color.eotf == DCP_EOTF_BT_2100) {
-				req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
-				req->surf[l].base.xfer_func = DCP_XFER_FUNC_HLG;
-			} else if (!dcp_has_panel(dcp) &&
-				   dcp->active_color.score >= 0) {
-				switch (dcp->active_color.colorimetry) {
-				case DCP_COLORIMETRY_BT2020_RGB:
-				case DCP_COLORIMETRY_BT2020_YCC:
-				case DCP_COLORIMETRY_BT2020_CYCC:
-					req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
-					break;
-				case DCP_COLORIMETRY_DCI_P3_RGB_D65:
-					req->surf[l].base.colorspace = DCP_COLORSPACE_P3_D65;
-					break;
-				case DCP_COLORIMETRY_DCI_P3_RGB_THEATER:
-					req->surf[l].base.colorspace = DCP_COLORSPACE_DCI_P3;
-					break;
-				default:
-					break;
-				}
+				break;
+			case DCP_COLORIMETRY_DCI_P3_RGB_D65:
+				req->surf[l].base.colorspace = DCP_COLORSPACE_P3_D65;
+				break;
+			case DCP_COLORIMETRY_DCI_P3_RGB_THEATER:
+				req->surf[l].base.colorspace = DCP_COLORSPACE_DCI_P3;
+				break;
+			default:
+				break;
 			}
 		}
 
 #if DCP_FW_H17(DCP_FW_VER)
 		req->surf[l].base.colorspace = dcp_h17p_ext_sdr_colorspace(
 			dcp_hw_is_h17p_external(&dcp->hw),
-			fb->format->is_yuv,
 			req->surf[l].base.colorspace,
 			dcp->active_color.score >= 0 &&
 				dcp->active_color.colorimetry ==
@@ -5878,7 +5875,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 		req->surf[l].base.colorspace = dcp_panel_sdr_colorspace(
 			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
-			dcp->fw_compat == DCP_FIRMWARE_V_27_0, false,
+			dcp->fw_compat == DCP_FIRMWARE_V_27_0,
 			req->surf[l].base.colorspace,
 			READ_ONCE(fw27_panel_p3_passthrough));
 		has_surface = 1;
