@@ -9208,6 +9208,12 @@ impl Queue {
                     .wait_for_room_while(|| self.fw.is_healthy() && !self.vm.is_faulted())?;
                 continue;
             }
+            /* A partial KICK keeps the ASID it began with (`idle_for_lending`). */
+            if kick_state.pending.is_none() && self.vm.asid_turn_over() {
+                drop(kick_state);
+                self.vm.yield_asid(&KickAsids(self, ddev))?;
+                continue;
+            }
             break kick_state;
         };
         let _resident = enter_kick(

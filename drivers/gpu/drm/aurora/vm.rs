@@ -1776,6 +1776,25 @@ impl AsidAsk<'_> {
     }
 }
 
+/// How long a VM keeps its ASID while submits of others wait for one.
+const ASID_TURN_NS: u64 = 20_000_000;
+
+/// Counts a submit in `Uat::asid_waiters`.
+struct AsidWaiter<'a>(&'a AtomicU32);
+
+impl<'a> AsidWaiter<'a> {
+    fn new(waiters: &'a AtomicU32) -> Self {
+        waiters.fetch_add(1, Ordering::Relaxed);
+        Self(waiters)
+    }
+}
+
+impl Drop for AsidWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// A HIGH queue of a VM (`AsidAsk::may_take`).
 pub(crate) struct HighQueue(Arc<Vm>);
 
@@ -2155,6 +2174,8 @@ pub(crate) struct Vm {
     high_queues: AtomicU32,
     residency: Residency,
     last_submit: AtomicU64,
+    /// When this VM's turn with its ASID began, by `fence::now_ns`.
+    asid_since: AtomicU64,
     ledger: Arc<gem::Ledger>,
     file_mem: Arc<gem::FileMem>,
     quarantined: AtomicBool,
@@ -2306,6 +2327,7 @@ impl Vm {
                 high_queues: AtomicU32::new(0),
                 residency: Residency::new(),
                 last_submit: AtomicU64::new(0),
+                asid_since: AtomicU64::new(0),
                 ledger: ledger.clone(),
                 file_mem: file_mem.clone(),
                 quarantined: AtomicBool::new(false),
@@ -2490,12 +2512,19 @@ impl Vm {
         let deadline = crate::fence::now_ns().saturating_add(wait_ns);
         /* The claim of an ASID that another VM of the process gave back for this one. */
         let mut claim = None;
+        let mut waiter = None;
         loop {
             let own_only = match self.bind_asid(&process, &mut claim, asids.pick_state()) {
                 Err(e) if e == ENOSPC => false,
                 Err(e) if e == EDQUOT => true,
                 bound => return bound,
             };
+            /* VMs of other processes cannot help one that is at its share. */
+            if own_only {
+                waiter = None;
+            } else if waiter.is_none() {
+                waiter = Some(AsidWaiter::new(&self.uat.asid_waiters));
+            }
             let high = self.high_queues.load(Ordering::Acquire) != 0;
             if let Some(lent) = asids.lend(&AsidAsk { process: &process, high, own_only }) {
                 if lent.is_of(&process) { claim = Some(lent); }
@@ -2507,6 +2536,36 @@ impl Vm {
             if kernel::current!().signal_pending() { return Err(ERESTARTSYS); }
             fsleep(Delta::from_micros(500));
         }
+    }
+
+    /// Whether the next submit should let this VM drain first (`yield_asid`).
+    #[inline]
+    pub(crate) fn asid_turn_over(&self) -> bool {
+        self.uat.asid_waiters.load(Ordering::Relaxed) != 0
+            && self.asid() != 0
+            && self.high_queues.load(Ordering::Acquire) == 0
+            && crate::fence::now_ns().saturating_sub(self.asid_since.load(Ordering::Relaxed))
+                >= ASID_TURN_NS
+    }
+
+    /// Holds a submit back while others wait for an ASID. A VM that keeps work queued is never
+    /// idle, so it could not lend its own. Ends once it has, or nobody waits. The caller holds no
+    /// lock or lease that would keep the VM from lending.
+    #[inline(never)]
+    pub(crate) fn yield_asid(&self, asids: &dyn AsidSource) -> Result {
+        let wait_ns = u64::from(asids.wait_ms()) * 1_000_000;
+        let deadline = crate::fence::now_ns().saturating_add(wait_ns);
+        while self.uat.asid_waiters.load(Ordering::Relaxed) != 0
+            && self.asid() != 0
+            && !self.is_faulted()
+            && crate::fence::now_ns() < deadline
+        {
+            asids.check()?;
+            if kernel::current!().signal_pending() { return Err(ERESTARTSYS); }
+            fsleep(Delta::from_micros(500));
+        }
+        self.asid_since.store(crate::fence::now_ns(), Ordering::Relaxed);
+        Ok(())
     }
 
     fn bind_asid(
@@ -2872,6 +2931,7 @@ impl Vm {
         self.asid_generation.store(asid_generation, Ordering::Release);
         self.binding_generation.store(binding_generation, Ordering::Release);
         pt.live_asid = asid as u8;
+        self.asid_since.store(crate::fence::now_ns(), Ordering::Relaxed);
         self.asid.store(asid, Ordering::Release);
         Ok(asid)
     }
@@ -7444,6 +7504,41 @@ pub(crate) mod asid_tests {
         assert_eq!((rig.asid(small + 2), rig.check()), (0, 63));
         rig.submit(small + 2, 0)?;
         assert_eq!((rig.asid(other), rig.check()), (0, 63));
+        Ok(())
+    }
+
+    #[test]
+    fn test_busy_vm_gives_way() -> Result {
+        let rig = Rig::all_busy()?;
+        let vm = &rig.clients[0].vm;
+        let waiters = &rig.uat.asid_waiters;
+        /* Without a waiter, a turn has no end. */
+        vm.asid_since.store(0, Ordering::Relaxed);
+        assert!(!vm.asid_turn_over());
+        /* One that gave up is not counted any more. */
+        assert_eq!(rig.submit(63, 0).err(), Some(ENOSPC));
+        assert_eq!(waiters.load(Ordering::Relaxed), 0);
+
+        let waiter = AsidWaiter::new(waiters);
+        assert!(vm.asid_turn_over());
+        /* A VM with a HIGH queue, and one without an ASID, have nothing to give. */
+        let high = HighQueue::new(vm.clone());
+        assert!(!vm.asid_turn_over());
+        drop(high);
+        assert!(!rig.clients[63].vm.asid_turn_over());
+        /* It could not drain in time: it keeps the ASID and has another turn. */
+        assert_eq!(vm.yield_asid(&TestAsids(&rig, 1)).err(), None);
+        assert!(vm.asid() != 0 && !vm.asid_turn_over());
+        /* Drained, it lends to the waiter, and takes another one for its next submit. */
+        rig.clients[0].busy_until.set(0);
+        assert_eq!(rig.submit(63, 1_000).err(), None);
+        assert_eq!((vm.asid(), rig.check()), (0, 63));
+        assert!(!vm.asid_turn_over());
+        rig.clients[5].busy_until.set(0);
+        assert_eq!(rig.submit(0, 0).err(), None);
+        assert!(vm.asid() != 0 && !vm.asid_turn_over());
+        drop(waiter);
+        assert_eq!(waiters.load(Ordering::Relaxed), 0);
         Ok(())
     }
 

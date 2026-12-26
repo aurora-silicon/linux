@@ -2444,6 +2444,8 @@ pub(crate) struct Uat {
     empty_ttb1_dma: u64,
     #[pin]
     asids: SpinLockIrq<AsidState>,
+    /// Submits that wait for an ASID which any VM without a HIGH queue could lend them.
+    pub(crate) asid_waiters: AtomicU32,
     #[pin]
     pub(crate) kernel_pt: Mutex<KBox<PgTable>>,
     #[pin]
@@ -2794,6 +2796,7 @@ impl Uat {
                 ppl_ap_lock <- new_spinlock_irq!(()),
                 empty_ttb1_cpu,
                 empty_ttb1_dma,
+                asid_waiters: AtomicU32::new(0),
                 asids <- new_spinlock_irq!(AsidState {
                     bitmap,
                     generations: [0; MAX_ASIDS],
