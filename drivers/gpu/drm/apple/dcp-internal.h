@@ -1247,7 +1247,6 @@ struct apple_dcp {
 	bool ext26_power_sent;
 	bool ext26_normal;
 	struct completion ext26_ready;
-	iomfb_cb_handler *ext26_handlers;
 	u8 ext26_present[0x1bd8];
 
 	/* CoreAnalytics events dumped in full (dcpep_cb_core_analytics_v27). */
@@ -1901,9 +1900,7 @@ struct apple_dcp {
 	struct completion dptx_controller_ready;
 
 	struct apple_dcp_afkep *dpavctrlep;
-	struct apple_epic_service *dpav_ctrl;
 	struct completion dpav_ctrl_ready;
-	bool dpav_ctrl_open;
 
 	struct dptx_port dptxport[2];
 	/* The last link report, and the connection it was for; DSC as the firmware last named it */

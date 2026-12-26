@@ -1086,9 +1086,7 @@ struct dcp_m4_runtime {
 	unsigned long deadline;
 	bool done;
 	bool background_started, background_done;
-	u32 background_id;
-	bool power_started, power_done;
-	bool scanout_started, scanout_done;
+	bool power_done, scanout_done;
 	bool qualified; /* full checks passed; see dcp_m4_runtime_live() */
 	void *scanout_cpu;
 	struct dcp_m4_frame scanout_frame;
@@ -2799,10 +2797,8 @@ static int dcp_m4_runtime_background(struct dcp_m4_runtime *r)
 		return -EBUSY;
 	r->background_started = true;
 	ret = dcp_m4_runtime_swap(r, NULL);
-	if (!ret) {
-		r->background_id = r->swap.id;
+	if (!ret)
 		smp_store_release(&r->background_done, true);
-	}
 	return ret;
 }
 
@@ -2955,7 +2951,6 @@ static int dcp_m4_prepare_scanout(struct iomfb_m4 *dcp)
 	ret = dcp_m4_dart_check(dcp->scanout);
 	if (ret)
 		return ret;
-	r->scanout_started = true;
 	r->scanout_frame = (struct dcp_m4_frame) {
 		.width = DCP_M4_PANEL_WIDTH, .height = DCP_M4_PANEL_HEIGHT,
 		.stride = DCP_M4_PANEL_WIDTH * 4,
@@ -3500,7 +3495,6 @@ int iomfb_m4_activate(struct apple_dcp *owner)
 	ret = dcp_m4_runtime_background(r);
 	if (ret)
 		goto failed;
-	r->power_started = true;
 	ret = dcp_m4_runtime_health(r);
 	if (!ret)
 		ret = dcp_m4_pmp_get(dcp->dev);

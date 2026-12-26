@@ -66,7 +66,7 @@ struct dcp_backlight_state {
  u64 sequence;
  unsigned retries;
  bool ready,controlled,preserve_inherited,dpms_off,core_blank,suspended,
- dirty,in_flight,fade,level_known,report_valid;
+ dirty,in_flight,fade,level_known;
  struct dcp_bl_ramp ramp;
 };
 struct desktop { bool trial_powered,ext_pipe_off; };
