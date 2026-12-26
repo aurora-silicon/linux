@@ -138,7 +138,6 @@ static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
 	bool is_p2pdev;
 	bool armed = false;
 	bool has_handler = false;
-	s32 prev_if2bss = -1;
 	int err;
 
 	if (emsg->datalen < sizeof(*ifevent)) {
@@ -180,7 +179,6 @@ static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
 			  emsg->addr);
 		has_handler = fwcode < drvr->fweh->num_event_codes &&
 			      drvr->fweh->evt_handler[fwcode];
-		prev_if2bss = drvr->if2bss[ifevent->ifidx];
 		ifp = brcmf_add_if(drvr, ifevent->bsscfgidx, ifevent->ifidx,
 				   is_p2pdev, emsg->ifname, emsg->addr);
 		if (IS_ERR(ifp))
@@ -212,15 +210,17 @@ static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
 	    err < 0) {
 		brcmf_dbg(EVENT, "rolling back failed IF_ADD for %s (err=%d)\n",
 			  emsg->ifname, err);
+		if (drvr->iflist[ifevent->bsscfgidx] == ifp) {
+			drvr->iflist[ifevent->bsscfgidx] = NULL;
+			if (drvr->if2bss[ifevent->ifidx] == ifevent->bsscfgidx)
+				drvr->if2bss[ifevent->ifidx] =
+					BRCMF_BSSIDX_INVALID;
+		}
+		synchronize_net();
 		if (!is_p2pdev)
 			brcmf_proto_del_if(drvr, ifp);
-		if (drvr->iflist[ifevent->bsscfgidx] == ifp)
-			drvr->iflist[ifevent->bsscfgidx] = NULL;
-		if (prev_if2bss < 0 &&
-		    drvr->if2bss[ifevent->ifidx] == ifevent->bsscfgidx)
-			drvr->if2bss[ifevent->ifidx] = prev_if2bss;
 		if (ifp->ndev)
-			free_netdev(ifp->ndev);
+			brcmf_net_detach(ifp->ndev, false);
 		else
 			kfree(ifp);
 		return;
@@ -737,6 +737,10 @@ struct brcmf_fweh_test_ctx {
 	u32 mapped_if_bit_idx;
 	bool disarm_and_free_on_event;
 	bool disarm_only_on_event;
+	bool del_if_saw_unpublished;
+	bool fail_attach_ndev;
+	int fail_attach_err;
+	struct brcmf_if *fail_replace_ifp;
 };
 
 static struct brcmf_fweh_test_ctx *brcmf_fweh_test_cur;
@@ -753,8 +757,11 @@ static void brcmf_fweh_test_proto_add_if(struct brcmf_if *ifp)
 
 static void brcmf_fweh_test_proto_del_if(struct brcmf_if *ifp)
 {
-	if (brcmf_fweh_test_cur)
+	if (brcmf_fweh_test_cur) {
 		brcmf_fweh_test_cur->del_if_calls++;
+		brcmf_fweh_test_cur->del_if_saw_unpublished =
+			ifp->drvr->iflist[ifp->bsscfgidx] != ifp;
+	}
 }
 
 static void brcmf_fweh_test_proto_reset_if(struct brcmf_if *ifp)
@@ -1280,10 +1287,17 @@ static int brcmf_fweh_test_fail_handler(struct brcmf_if *ifp,
 					const struct brcmf_event_msg *evtmsg,
 					void *data)
 {
-	if (brcmf_fweh_test_cur) {
-		brcmf_fweh_test_cur->handler_calls++;
-		brcmf_fweh_test_cur->last_event_code = evtmsg->event_code;
-		brcmf_fweh_test_cur->last_ifp = ifp;
+	struct brcmf_fweh_test_ctx *ctx = brcmf_fweh_test_cur;
+
+	if (ctx) {
+		ctx->handler_calls++;
+		ctx->last_event_code = evtmsg->event_code;
+		ctx->last_ifp = ifp;
+		if (ctx->fail_attach_ndev && ifp && ifp->ndev)
+			ctx->fail_attach_err = brcmf_net_attach(ifp, false);
+		if (ctx->fail_replace_ifp && ifp)
+			ifp->drvr->iflist[ifp->bsscfgidx] =
+				ctx->fail_replace_ifp;
 	}
 	return -EBADF;
 }
@@ -1295,6 +1309,8 @@ static void brcmf_fweh_if_add_handler_fail_rollback_test(struct kunit *test)
 	struct brcmf_cfg80211_info *cfg;
 	struct brcmf_mp_device *settings;
 	struct brcmf_proto *proto;
+	struct brcmf_if *existing_ifp;
+	struct brcmf_if *other_ifp;
 	struct brcmf_event_msg emsg = {
 		.event_code = BRCMF_E_IF,
 		.datalen = sizeof(struct brcmf_if_event),
@@ -1309,9 +1325,11 @@ static void brcmf_fweh_if_add_handler_fail_rollback_test(struct kunit *test)
 	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
 	settings = kunit_kzalloc(test, sizeof(*settings), GFP_KERNEL);
 	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	other_ifp = kunit_kzalloc(test, sizeof(*other_ifp), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cfg);
 	KUNIT_ASSERT_NOT_NULL(test, settings);
 	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, other_ifp);
 
 	wiphy_net_set(&ctx->wiphy, &init_net);
 	cfg->wiphy = &ctx->wiphy;
@@ -1327,14 +1345,16 @@ static void brcmf_fweh_if_add_handler_fail_rollback_test(struct kunit *test)
 					    brcmf_fweh_test_fail_handler),
 			0);
 
-	/* 1. Netdev IF_ADD with failing handler rolls back proto, iflist, if2bss, ndev. */
-	ctx->drvr.if2bss[1] = -1;
+	/* 1. Netdev IF_ADD with failing handler unpublishes before del_if and frees ndev. */
+	ctx->drvr.if2bss[1] = BRCMF_BSSIDX_INVALID;
+	ctx->del_if_saw_unpublished = false;
 	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
 	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->add_if_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->del_if_saw_unpublished);
 	KUNIT_EXPECT_NULL(test, ctx->drvr.iflist[2]);
-	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[1], -1);
+	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[1], BRCMF_BSSIDX_INVALID);
 
 	/* 2. Existing if2bss mapping on shared ifidx must not be clobbered on rollback. */
 	ctx->drvr.if2bss[1] = 0;
@@ -1345,27 +1365,67 @@ static void brcmf_fweh_if_add_handler_fail_rollback_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, ctx->drvr.iflist[2]);
 	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[1], 0);
 
-	/* 3. Non-netdev P2P_DEVICE IF_ADD rollback skips proto del_if and frees ifp. */
+	/* 3. Replacing an existing interface on the same (ifidx, bsscfgidx) clears if2bss. */
+	ctx->drvr.if2bss[1] = BRCMF_BSSIDX_INVALID;
+	existing_ifp = brcmf_add_if(&ctx->drvr, 2, 1, false, emsg.ifname,
+				    emsg.addr);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(existing_ifp));
+	KUNIT_ASSERT_EQ(test, ctx->drvr.if2bss[1], 2);
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->add_if_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 3U);
+	KUNIT_EXPECT_NULL(test, ctx->drvr.iflist[2]);
+	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[1], BRCMF_BSSIDX_INVALID);
+
+	/* 4. If iflist[bsscfgidx] no longer points to ifp, leave iflist and if2bss intact. */
+	ctx->drvr.if2bss[1] = BRCMF_BSSIDX_INVALID;
+	ctx->fail_replace_ifp = other_ifp;
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
+	ctx->fail_replace_ifp = NULL;
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->add_if_calls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 4U);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->drvr.iflist[2], other_ifp);
+	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[1], 2);
+	ctx->drvr.iflist[2] = NULL;
+	ctx->drvr.if2bss[1] = BRCMF_BSSIDX_INVALID;
+
+	/* 5. Registered netdev created by a failing handler is detached via brcmf_net_detach. */
+	ctx->fail_attach_ndev = true;
+	ctx->fail_attach_err = -EINVAL;
+	ctx->del_if_saw_unpublished = false;
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
+	ctx->fail_attach_ndev = false;
+	KUNIT_EXPECT_EQ(test, ctx->fail_attach_err, 0);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->add_if_calls, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 5U);
+	KUNIT_EXPECT_TRUE(test, ctx->del_if_saw_unpublished);
+	KUNIT_EXPECT_NULL(test, ctx->drvr.iflist[2]);
+	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[1], BRCMF_BSSIDX_INVALID);
+
+	/* 6. Non-netdev P2P_DEVICE IF_ADD rollback skips proto del_if and frees ifp. */
 	ifev.ifidx = 2;
 	ifev.bsscfgidx = 3;
 	ifev.flags = BRCMF_E_IF_FLAG_NOIF;
 	ifev.role = BRCMF_E_IF_ROLE_P2P_CLIENT;
-	ctx->drvr.if2bss[2] = -1;
+	ctx->drvr.if2bss[2] = BRCMF_BSSIDX_INVALID;
 	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
-	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 3U);
-	KUNIT_EXPECT_EQ(test, ctx->add_if_calls, 2U);
-	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 6U);
+	KUNIT_EXPECT_EQ(test, ctx->add_if_calls, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 5U);
 	KUNIT_EXPECT_NULL(test, ctx->drvr.iflist[3]);
-	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[2], -1);
+	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[2], BRCMF_BSSIDX_INVALID);
 
-	/* 4. Succeeding handler keeps the newly added interface installed. */
+	/* 7. Succeeding handler keeps the newly added interface installed. */
 	brcmf_fweh_unregister(&ctx->drvr, BRCMF_E_IF);
 	KUNIT_ASSERT_EQ(test,
 			brcmf_fweh_register(&ctx->drvr, BRCMF_E_IF,
 					    brcmf_fweh_test_handler),
 			0);
 	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
-	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 7U);
 	KUNIT_ASSERT_NOT_NULL(test, ctx->drvr.iflist[3]);
 	kfree(ctx->drvr.iflist[3]);
 	ctx->drvr.iflist[3] = NULL;
