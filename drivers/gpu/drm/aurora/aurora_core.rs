@@ -13079,6 +13079,36 @@ mod tests {
         }
     }
 
+    /// Commit-stop GPUs parked across a dark wake keep their genpd held through `suspend_noirq`
+    /// on re-entry so genpd never powers the PMP entry off and re-asserts it on a refused sleep
+    /// while `ps_gfx` is lowered. Prepare-stop GPUs still leave genpd unheld.
+    #[test]
+    fn test_dark_wake_reentry_holds_genpd_noirq() {
+        use sleep::{CompleteAction as CA, PrepareAction as PA, StageAController as Ctl};
+        use sleep::{StageAQuiescence as Q, StageAState as St};
+        let live = Q { open_files: 2, live_vms: 1, healthy: true, ..Default::default() };
+
+        /* Commit-stop dark wake -> KeepParked -> refused re-entry -> WarmRestart. */
+        let mut ctl = Ctl::new();
+        eqs!(ctl.begin_prepare_live(true, live, 5, true)
+                 => Ok(PA::ArmCommitStop { generation: 1 }));
+        checks!(ctl.holds_genpd_noirq_for(true, false));
+        eqs!(ctl.on_complete_for(true, true, true, 6, true, false) => CA::DeferDarkWake);
+        checks!(matches!(ctl.state(), St::Stopped { refused: false, .. }),
+                ctl.holds_genpd_noirq_for(true, false),
+                !ctl.holds_genpd_noirq_for(true, true));
+        eqs!(ctl.begin_prepare_live(true, live, 6, true) => Ok(PA::KeepParked));
+        checks!(ctl.holds_genpd_noirq_for(true, false),
+                !ctl.holds_genpd_noirq_for(true, true));
+        /* Refused dark-wake re-entry (via_fw=false, resume_count unchanged) restarts GPU. */
+        eqs!(ctl.on_complete_for(false, false, false, 6, false, false)
+                 => CA::WarmRestart { generation: 1 });
+        ctl.finish_restart(true);
+        eqs!(ctl.state() => St::Running);
+        checks!(!ctl.holds_genpd_noirq_for(true, false),
+                ctl.holds_genpd_noirq_for(false, false));
+    }
+
     #[test]
     fn test_kick_gate_during_sleep() {
         use fw::{kick_gate_sleep_step as s, AtSleep as A, KickGateStep as K};
