@@ -1116,6 +1116,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 
 	err = of_property_read_u32(dev->of_node, "apple,temporal-filter",
 				   &isp->temporal_filter);
+	isp->has_temporal_filter_strength = !err;
 	if (err)
 		isp->temporal_filter = 0;
 

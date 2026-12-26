@@ -425,6 +425,7 @@ struct apple_isp {
 	bool capture_indicator_asserted;
 	/* The indicator can no longer be shown: no frame is delivered. */
 	bool privacy_revoked;
+	bool has_temporal_filter_strength;
 	enum isp_firmware_version fw_compat;
 	u32 platform_id;
 	u32 temporal_filter;

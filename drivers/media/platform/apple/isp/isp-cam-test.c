@@ -604,6 +604,52 @@ static void isp_test_temporal_filter_off(struct kunit *test)
 	KUNIT_EXPECT_LT(test, isp_test_find(trace, 0xc113), 0);
 }
 
+static void isp_test_imx558_temporal_filter(struct kunit *test)
+{
+	static const u32 start[][2] = {
+		{ CISP_CMD_APPLE_CH_TEMPORAL_FILTER_START, 0x14 },
+		{ CISP_CMD_APPLE_CH_MOTION_HISTORY_START, 0x0c },
+		{ CISP_CMD_APPLE_CH_TEMPORAL_FILTER_ENABLE, 0x0c },
+	};
+	static const u32 stop[][2] = {
+		{ CISP_CMD_APPLE_CH_TEMPORAL_FILTER_DISABLE, 0x0c },
+		{ CISP_CMD_APPLE_CH_MOTION_HISTORY_STOP, 0x0c },
+		{ CISP_CMD_APPLE_CH_TEMPORAL_FILTER_STOP, 0x0c },
+	};
+	static const struct {
+		enum isp_sensor_id id;
+		bool present;
+		u32 strength;
+		bool enable;
+	} cases[] = {
+		{ ISP_IMX558_1921_01, true, 0, true },
+		{ ISP_IMX558_1921_01, true, 1, false },
+		{ ISP_IMX558_1921_01, false, 0, false },
+		{ ISP_IMX558_1922_02, true, 0, false },
+		{ ISP_IMX558_1925_03, true, 0, false },
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX558_1921_01);
+	struct isp_test_nv12_trace *trace;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		memset(trace, 0, sizeof(*trace));
+		isp_get_current_format(isp)->id = cases[i].id;
+		isp->has_temporal_filter_strength = cases[i].present;
+		isp->temporal_filter = cases[i].strength;
+		KUNIT_ASSERT_EQ(test, isp_ch_configure_temporal_filter(isp, 0), 0);
+		KUNIT_ASSERT_EQ(test, trace->count, 3);
+		if (cases[i].enable) {
+			isp_test_expect_run(test, trace, start, ARRAY_SIZE(start));
+			KUNIT_EXPECT_EQ(test, trace->word[0][1], 0);
+		} else {
+			isp_test_expect_run(test, trace, stop, ARRAY_SIZE(stop));
+		}
+	}
+}
+
 static void isp_test_power_line_frequency(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
@@ -2221,6 +2267,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_h17_ae_and_lifecycle),
 	KUNIT_CASE(isp_test_h17_p010_and_legacy_unchanged),
 	KUNIT_CASE(isp_test_temporal_filter_off),
+	KUNIT_CASE(isp_test_imx558_temporal_filter),
 	KUNIT_CASE(isp_test_mlvnr_config_switch),
 	KUNIT_CASE(isp_test_face_detection_gate),
 	KUNIT_CASE(isp_test_power_line_frequency),
