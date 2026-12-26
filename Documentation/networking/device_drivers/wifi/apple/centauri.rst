@@ -178,6 +178,9 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   message (opcode ``0x0003``) before ``CEN_AWDL_CMD_STOP`` or reopening
   the ring.
 
+  Received data goes through a NAPI instance of ``awdl0``, so GRO merges
+  the segments of a TCP stream before they reach the stack.
+
   When the firmware reports ``fw_llc_encap == 0`` the driver adds the
   16-byte LLC/SNAP + AWDL data header on TX and removes it on RX (also
   accepting 8-byte RFC1042 frames). Received data is demultiplexed by the

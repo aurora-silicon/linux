@@ -860,6 +860,8 @@ static void drain_data_rx(struct centauri_wifi *wifi)
 	 */
 	if (processed >= DATA_RX_BUDGET)
 		centauri_wifi_kick(wifi->control);
+	/* Only now: this runs the stack, and the firmware waits for buffers. */
+	centauri_awdl_rx_flush(wifi->awdl);
 	if (!skb_queue_empty(&frames)) {
 		/* Station frames only: power save here is interface 0's. */
 		ps_note(wifi, &wifi->ps_rx, skb_queue_len(&frames));

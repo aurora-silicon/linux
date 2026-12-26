@@ -141,6 +141,9 @@ struct centauri_awdl;
 #define CEN_AWDL_TX_BUF_SIZE		2048U
 #define CEN_AWDL_TX_RING_BUF_SPAN	(CEN_AWDL_TX_SLOTS * CEN_AWDL_TX_BUF_SIZE)
 
+/* Received frames the stack has not taken yet; the station's bound. */
+#define CEN_AWDL_RX_QUEUE_LIMIT		4096U
+
 struct cen_awdl_tlv_hdr {
 	__le16 tag;
 	__le16 length;
@@ -326,6 +329,7 @@ bool centauri_awdl_is_active(const struct centauri_awdl *awdl);
 bool centauri_awdl_data_busy(struct centauri_awdl *awdl);
 void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 			    unsigned int length);
+void centauri_awdl_rx_flush(struct centauri_awdl *awdl);
 void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
 			   size_t size);
 bool centauri_awdl_tx_complete(struct centauri_awdl *awdl, u16 ring,

@@ -92,6 +92,8 @@ struct centauri_awdl {
 	struct centauri_wifi *wifi;
 	struct net_device *netdev;
 	struct sk_buff_head tx_queue;
+	struct napi_struct rx_napi;
+	struct sk_buff_head rx_queue;
 	struct cen_awdl_tx_ring rings[CEN_AWDL_TOTAL_TX_RINGS];
 	struct work_struct peer_work;
 	/*
@@ -2091,11 +2093,16 @@ static int cen_awdl_net_open(struct net_device *netdev)
 	struct centauri_awdl *awdl = *(struct centauri_awdl **)netdev_priv(netdev);
 	int ret;
 
+	/* A frame can arrive as soon as AWDL is started. */
+	napi_enable(&awdl->rx_napi);
 	mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
 	ret = cen_awdl_start_locked(awdl);
 	mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
-	if (ret)
+	if (ret) {
+		napi_disable(&awdl->rx_napi);
+		skb_queue_purge(&awdl->rx_queue);
 		return ret;
+	}
 	netif_carrier_on(netdev);
 	netif_start_queue(netdev);
 	return 0;
@@ -2110,6 +2117,9 @@ static int cen_awdl_net_stop(struct net_device *netdev)
 	mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
 	cen_awdl_stop_locked(awdl);
 	mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
+	/* Stopped: centauri_awdl_rx_frame() queues nothing more. */
+	napi_disable(&awdl->rx_napi);
+	skb_queue_purge(&awdl->rx_queue);
 	cancel_work_sync(&awdl->peer_work);
 	cancel_delayed_work_sync(&awdl->follow_work);
 	cancel_delayed_work_sync(&awdl->refresh_work);
@@ -2222,6 +2232,37 @@ bool centauri_awdl_data_busy(struct centauri_awdl *awdl)
 	return busy;
 }
 
+static int cen_awdl_rx_poll(struct napi_struct *napi, int budget)
+{
+	struct centauri_awdl *awdl =
+		container_of(napi, struct centauri_awdl, rx_napi);
+	struct sk_buff *skb;
+	int done = 0;
+
+	while (done < budget && (skb = skb_dequeue(&awdl->rx_queue))) {
+		napi_gro_receive(napi, skb);
+		done++;
+	}
+	if (done < budget && napi_complete_done(napi, done) &&
+	    !skb_queue_empty(&awdl->rx_queue))
+		napi_schedule(napi);
+	return done;
+}
+
+/*
+ * Hand the frames taken from the receive rings to the stack, called once per
+ * pass over them so that GRO sees a burst at once: TCP then acknowledges the
+ * burst and not every second frame of it, which leaves the air to the peer.
+ */
+void centauri_awdl_rx_flush(struct centauri_awdl *awdl)
+{
+	if (!awdl || skb_queue_empty(&awdl->rx_queue))
+		return;
+	local_bh_disable();
+	napi_schedule(&awdl->rx_napi);
+	local_bh_enable();
+}
+
 void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 			    unsigned int length)
 {
@@ -2234,7 +2275,8 @@ void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 			awdl->rx_dropped++;
 		return;
 	}
-	if (!frame || length < ETH_HLEN || length > CEN_AWDL_TX_BUF_SIZE) {
+	if (!frame || length < ETH_HLEN || length > CEN_AWDL_TX_BUF_SIZE ||
+	    skb_queue_len_lockless(&awdl->rx_queue) >= CEN_AWDL_RX_QUEUE_LIMIT) {
 		awdl->rx_dropped++;
 		awdl->netdev->stats.rx_dropped++;
 		return;
@@ -2264,7 +2306,7 @@ void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 		awdl->rx_decap++;
 	awdl->netdev->stats.rx_packets++;
 	awdl->netdev->stats.rx_bytes += eth_len;
-	netif_rx(skb);
+	skb_queue_tail(&awdl->rx_queue, skb);
 }
 
 void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
@@ -2978,6 +3020,8 @@ int centauri_awdl_register(struct centauri_wifi *wifi,
 	awdl->wifi = wifi;
 	awdl->netdev = netdev;
 	skb_queue_head_init(&awdl->tx_queue);
+	skb_queue_head_init(&awdl->rx_queue);
+	netif_napi_add(netdev, &awdl->rx_napi, cen_awdl_rx_poll);
 	spin_lock_init(&awdl->peer_lock);
 	INIT_WORK(&awdl->peer_work, cen_awdl_peer_work);
 	INIT_DELAYED_WORK(&awdl->follow_work, cen_awdl_follow_work);
