@@ -1566,7 +1566,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
  *   48       section tag, 0x02
  *   49       section header size (8)
  *   50       contact record size (48)
- *   51       section payload size, header + count * record size
+ *   51       section payload size (le16), header + count * record size
  *   53       number of contact records
  *   59       bit 4: physical button
  *   52       section header, 8 bytes, then count records of 48 bytes:
@@ -1607,7 +1607,7 @@ static int magicmouse_raw_event_mtp_v2(struct hid_device *hdev, u8 *data, int si
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 	struct input_dev *input = msc->input;
 	struct magicmouse_haptic_contact haptic_contacts[MAX_CONTACTS];
-	int count, i, n = 0;
+	int count, len, i, n = 0;
 	unsigned int n_haptic = 0;
 	int major[MAX_CONTACTS], minor[MAX_CONTACTS], force[MAX_CONTACTS];
 	struct magicmouse_force_sample force_sample = {};
@@ -1618,10 +1618,11 @@ static int magicmouse_raw_event_mtp_v2(struct hid_device *hdev, u8 *data, int si
 		return 0;
 
 	count = data[MTP_V2_COUNT];
+	/* Six records already need more than one byte of length. */
+	len = get_unaligned_le16(data + MTP_V2_SECTION + 3);
 	if (count > MAX_CONTACTS ||
-	    data[MTP_V2_SECTION + 3] !=
-	    data[MTP_V2_SECTION + 1] + count * data[MTP_V2_SECTION + 2] ||
-	    size < MTP_V2_SECTION + 4 + data[MTP_V2_SECTION + 3])
+	    len != data[MTP_V2_SECTION + 1] + count * data[MTP_V2_SECTION + 2] ||
+	    size < MTP_V2_SECTION + 4 + len)
 		return 0;
 
 	for (i = 0; i < count; i++) {
@@ -4604,6 +4605,60 @@ static void test_tp26_input_streams(struct kunit *test)
 	}
 }
 
+/* Every contact count the driver accepts must come through, not just five. */
+static void test_mtp_v2_contact_counts(struct kunit *test)
+{
+	const int max_len = 8 + MAX_CONTACTS * MTP_V2_RECORD_SIZE;
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+	int count, i, len, active;
+	u8 *data;
+
+	st = magicmouse_lifecycle_setup(test, BUS_HOST, HOST_VENDOR_ID_APPLE,
+					0, HID_TYPE_SPI_MOUSE);
+	msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	msc->hdev = st->hdev;
+	hid_set_drvdata(st->hdev, msc);
+	st->input = input_allocate_device();
+	KUNIT_ASSERT_NOT_NULL(test, st->input);
+	msc->input = st->input;
+	KUNIT_ASSERT_EQ(test, magicmouse_setup_input_mtp(st->input, st->hdev), 0);
+
+	data = kunit_kzalloc(test, MTP_V2_COUNT + max_len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+
+	for (count = 0; count <= MAX_CONTACTS; count++) {
+		len = 8 + count * MTP_V2_RECORD_SIZE;
+		memset(data, 0, MTP_V2_COUNT + max_len);
+		data[0] = MTP_V2_REPORT_ID;
+		data[MTP_V2_SECTION] = MTP_V2_SECTION_TAG;
+		data[MTP_V2_SECTION + 1] = 8;
+		data[MTP_V2_SECTION + 2] = MTP_V2_RECORD_SIZE;
+		put_unaligned_le16(len, data + MTP_V2_SECTION + 3);
+		data[MTP_V2_COUNT] = count;
+		for (i = 0; i < count; i++) {
+			u8 *rec = data + MTP_V2_PAYLOAD + 8 + i * MTP_V2_RECORD_SIZE;
+
+			rec[1] = i + 1;
+			rec[2] = MTP_V2_PHASE_TOUCH + 1;
+			/* From 10000.0 um up, each contact further right. */
+			put_unaligned_le32(0x461c4000 + (i << 19), rec + MTP_V2_X);
+		}
+
+		/* One byte short: refused, whatever the count. */
+		KUNIT_EXPECT_EQ_MSG(test, magicmouse_raw_event_mtp_v2(st->hdev, data,
+								      MTP_V2_PAYLOAD + len - 1),
+				    0, "count %d", count);
+		KUNIT_EXPECT_EQ_MSG(test, magicmouse_raw_event_mtp_v2(st->hdev, data,
+								      MTP_V2_COUNT + len),
+				    1, "count %d", count);
+		for (i = 0, active = 0; i < st->input->mt->num_slots; i++)
+			active += input_mt_is_active(&st->input->mt->slots[i]);
+		KUNIT_EXPECT_EQ_MSG(test, active, count, "count %d", count);
+	}
+}
+
 static void test_tp26_palm_force(struct kunit *test)
 {
 	struct magicmouse_sc *msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
@@ -4914,6 +4969,7 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 	KUNIT_CASE(test_mtp_default_landing),
 #endif
 	KUNIT_CASE(test_mtp_tool_resolution),
+	KUNIT_CASE(test_mtp_v2_contact_counts),
 	KUNIT_CASE(test_tp26_input_streams),
 	KUNIT_CASE(test_tp26_palm_force),
 #if IS_BUILTIN(CONFIG_HID_APPLE_MTP_HAPTIC)
