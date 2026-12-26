@@ -15,11 +15,13 @@
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/spmi.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
+#include <linux/usb/typec.h>
 
 #include "tps6598x.h"
 
@@ -46,19 +48,40 @@ struct sn201202x_test {
 	unsigned int wakeups;
 	bool irq_enabled_at_wakeup;
 	suspend_state_t saved_target;
+	unsigned int saved_global_flags;
 	/* The event registers and the port status, as the controller keeps them */
 	bool events;
 	__le64 event, mask;
 	__le32 status;
 	/* The controller refuses every command */
 	bool cmd_refused;
+	/* Extended register model for macOS-style prepare/resume/complete tests */
+	bool sys_state_model;
+	u8 sys_pwr_state;
+	u8 cmd_data[8];
+	__le32 data_status;
+	u8 wake_event[CD321X_WAKE_EVENT_LEN];
+	u8 wake_cleared[CD321X_WAKE_EVENT_LEN];
+	unsigned int wake_clears;
+	unsigned int ssps_s3_count;
+	unsigned int ssps_s0_count;
+	bool ssps_refused;
+	bool ssps_s3_irq_enabled;
+	bool ssps_s0_irq_enabled;
+	bool sleep_irq_enabled;
+	unsigned int ldcm_reads;
+	u8 ldcm_status[SN201202X_LDCM_STATUS_LEN];
 };
 
 #define SN201202X_TEST_CMD1		0x08
+#define SN201202X_TEST_DATA1		0x09
 #define SN201202X_TEST_INT_EVENT1	0x14
 #define SN201202X_TEST_INT_MASK1	0x16
 #define SN201202X_TEST_INT_CLEAR1	0x18
 #define SN201202X_TEST_STATUS		0x1a
+#define SN201202X_TEST_SYS_PWR_STATE	0x20
+#define SN201202X_TEST_DATA_STATUS	0x5f
+#define SN201202X_TEST_LDCM_STATUS	0x74
 /* The mask that the driver sets */
 #define SN201202X_TEST_MASK	(tipd_hw_variants[TIPD_VARIANT_SN201202X]->irq_mask1)
 
@@ -74,6 +97,7 @@ static int sn201202x_test_cmd(struct spmi_controller *ctrl, u8 opcode, u8 sid)
 	switch (opcode) {
 	case SPMI_CMD_SLEEP:
 		t->sleeps++;
+		t->sleep_irq_enabled = sn201202x_test_irq_enabled(t);
 		if (t->sleep_error)
 			return t->sleep_error;
 		t->asleep = true;
@@ -111,7 +135,28 @@ static int sn201202x_test_read_cmd(struct spmi_controller *ctrl, u8 opcode, u8 s
 	else if (opcode == SPMI_CMD_EXT_READ && addr == 0x20 &&
 		 t->selected == TPS_REG_MODE)
 		memcpy(buf, "APP ", min(len, 4));
-	else if (opcode == SPMI_CMD_EXT_READ && addr == 0x20 && t->events) {
+	else if (opcode == SPMI_CMD_EXT_READ && addr == 0x20 && t->sys_state_model) {
+		if (t->selected == SN201202X_TEST_SYS_PWR_STATE)
+			buf[0] = t->sys_pwr_state;
+		else if (t->selected == SN201202X_TEST_CMD1 &&
+			 (t->ssps_refused || t->cmd_refused))
+			memcpy(buf, "!CMD", min(len, 4));
+		else if (t->selected == SN201202X_TEST_INT_EVENT1 &&
+			 len == CD321X_WAKE_EVENT_LEN)
+			memcpy(buf, t->wake_event, len);
+		else if (t->selected == SN201202X_TEST_INT_EVENT1)
+			memcpy(buf, &t->event, min(len, sizeof(t->event)));
+		else if (t->selected == SN201202X_TEST_INT_MASK1)
+			memcpy(buf, &t->mask, min(len, sizeof(t->mask)));
+		else if (t->selected == SN201202X_TEST_STATUS)
+			memcpy(buf, &t->status, min(len, sizeof(t->status)));
+		else if (t->selected == SN201202X_TEST_DATA_STATUS)
+			memcpy(buf, &t->data_status, min(len, sizeof(t->data_status)));
+		else if (t->selected == SN201202X_TEST_LDCM_STATUS) {
+			t->ldcm_reads++;
+			memcpy(buf, t->ldcm_status, min(len, sizeof(t->ldcm_status)));
+		}
+	} else if (opcode == SPMI_CMD_EXT_READ && addr == 0x20 && t->events) {
 		if (t->selected == SN201202X_TEST_INT_EVENT1)
 			memcpy(buf, &t->event, min(len, sizeof(t->event)));
 		else if (t->selected == SN201202X_TEST_INT_MASK1)
@@ -132,6 +177,31 @@ static int sn201202x_test_write_cmd(struct spmi_controller *ctrl, u8 opcode, u8 
 
 	if (opcode == SPMI_CMD_ZERO_WRITE && !t->asleep)
 		t->selected = buf[0];
+	if (opcode == SPMI_CMD_EXT_WRITE && addr == 0xa0 && !t->asleep &&
+	    t->sys_state_model) {
+		if (t->selected == SN201202X_TEST_DATA1) {
+			memcpy(t->cmd_data, buf, min(len, sizeof(t->cmd_data)));
+		} else if (t->selected == SN201202X_TEST_CMD1 &&
+			   len >= 4 && !memcmp(buf, "SSPS", 4) && !t->ssps_refused) {
+			t->sys_pwr_state = t->cmd_data[0];
+			if (t->cmd_data[0] == TPS_SYSTEM_POWER_STATE_S3) {
+				t->ssps_s3_count++;
+				t->ssps_s3_irq_enabled = sn201202x_test_irq_enabled(t);
+			} else if (t->cmd_data[0] == TPS_SYSTEM_POWER_STATE_S0) {
+				t->ssps_s0_count++;
+				t->ssps_s0_irq_enabled = sn201202x_test_irq_enabled(t);
+			}
+		} else if (t->selected == SN201202X_TEST_INT_CLEAR1 &&
+			   len == CD321X_WAKE_EVENT_LEN) {
+			unsigned int i;
+
+			for (i = 0; i < CD321X_WAKE_EVENT_LEN; i++) {
+				t->wake_cleared[i] |= buf[i];
+				t->wake_event[i] &= ~buf[i];
+			}
+			t->wake_clears++;
+		}
+	}
 	if (opcode == SPMI_CMD_EXT_WRITE && addr == 0xa0 && t->events && !t->asleep &&
 	    len == sizeof(u64)) {
 		if (t->selected == SN201202X_TEST_INT_MASK1)
@@ -2358,6 +2428,383 @@ static void sn201202x_select_irq_test(struct kunit *test)
 #endif
 }
 
+static void sn201202x_test_noop_work(struct work_struct *work)
+{
+}
+
+static void sn201202x_test_cancel_macos_work(void *data)
+{
+	struct sn201202x_test *t = data;
+
+	cancel_delayed_work_sync(&t->sn.ldcm_work);
+	cancel_delayed_work_sync(&t->sn.cd.resume_work);
+	cancel_delayed_work_sync(&t->sn.cd.update_work);
+	cancel_delayed_work_sync(&t->sn.cd.rearm_work);
+	cancel_delayed_work_sync(&t->sn.cd.tps.wq_poll);
+}
+
+static void sn201202x_test_restore_pm(void *data)
+{
+	struct sn201202x_test *t = data;
+
+	pm_suspend_global_flags = t->saved_global_flags;
+	pm_suspend_target_state = t->saved_target;
+}
+
+static void sn201202x_test_unregister_port(void *data)
+{
+	typec_unregister_port(data);
+}
+
+static const struct property_entry sn201202x_test_sleep_at_prepare_props[] = {
+	PROPERTY_ENTRY_BOOL("apple,sleep-ssps"),
+	PROPERTY_ENTRY_BOOL("apple,sleep-ssps-rules"),
+	PROPERTY_ENTRY_BOOL("apple,sleep-at-prepare"),
+	{}
+};
+
+static const struct property_entry sn201202x_test_ssps_only_props[] = {
+	PROPERTY_ENTRY_BOOL("apple,sleep-ssps"),
+	PROPERTY_ENTRY_BOOL("apple,sleep-ssps-rules"),
+	{}
+};
+
+static const struct property_entry sn201202x_test_usb_remote_wake_props[] = {
+	PROPERTY_ENTRY_BOOL("apple,sleep-ssps"),
+	PROPERTY_ENTRY_BOOL("apple,sleep-at-prepare"),
+	PROPERTY_ENTRY_BOOL("apple,usb-remote-wake"),
+	{}
+};
+
+static struct sn201202x_test *
+sn201202x_test_macos_port(struct kunit *test, const struct property_entry *props)
+{
+	struct sn201202x_test *t = sn201202x_test_port(test);
+	struct typec_capability cap = {};
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	INIT_DELAYED_WORK(&t->sn.ldcm_work, sn201202x_test_noop_work);
+	INIT_DELAYED_WORK(&t->sn.cd.resume_work, sn201202x_test_noop_work);
+	INIT_DELAYED_WORK(&t->sn.cd.update_work, sn201202x_test_noop_work);
+	INIT_DELAYED_WORK(&t->sn.cd.rearm_work, sn201202x_test_noop_work);
+	INIT_DELAYED_WORK(&tps->wq_poll, sn201202x_test_noop_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							sn201202x_test_cancel_macos_work,
+							t), 0);
+
+	t->saved_global_flags = pm_suspend_global_flags;
+	t->saved_target = pm_suspend_target_state;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_restore_pm,
+							t), 0);
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	pm_suspend_global_flags |= PM_SUSPEND_FLAG_FW_SUSPEND;
+
+	if (props)
+		KUNIT_ASSERT_EQ(test, device_create_managed_software_node(t->dev, props, NULL), 0);
+
+	cap.driver_data = tps;
+	tps->port = typec_register_port(t->dev, &cap);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tps->port);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_unregister_port,
+							tps->port), 0);
+	tps->contaminant_ops = &sn201202x_contaminant_ops;
+	tps->contaminant = TYPEC_CONTAMINANT_NONE;
+
+	t->sys_state_model = true;
+	t->sys_pwr_state = TPS_SYSTEM_POWER_STATE_S0;
+	t->mask = cpu_to_le64(SN201202X_TEST_MASK);
+	return t;
+}
+
+/* Keyed on DT properties and sleep mode: wired controllers need apple,sleep-at-prepare. */
+static void sn201202x_macos_entry_gating_test(struct kunit *test)
+{
+	struct sn201202x_test *t;
+
+	/* Wired with apple,sleep-ssps + apple,sleep-at-prepare in firmware sleep -> enabled. */
+	t = sn201202x_test_macos_port(test, sn201202x_test_sleep_at_prepare_props);
+	KUNIT_EXPECT_TRUE(test, sn201202x_macos_entry(&t->sn));
+
+	/* Suspend-to-idle (not firmware sleep) -> disabled. */
+	pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_FW_SUSPEND;
+	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
+	pm_suspend_global_flags |= PM_SUSPEND_FLAG_FW_SUSPEND;
+
+	/* Wakeup source (DT flag or PM wakeup enabled) -> disabled. */
+	t->sn.cd.tps.wakeup = true;
+	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
+	t->sn.cd.tps.wakeup = false;
+
+	KUNIT_ASSERT_EQ(test, device_init_wakeup(t->dev, true), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_wakeup_off,
+							t->dev), 0);
+	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
+}
+
+/* Wired without apple,sleep-at-prepare -> disabled; polled with apple,sleep-ssps -> enabled. */
+static void sn201202x_macos_entry_ssps_only_test(struct kunit *test)
+{
+	struct sn201202x_test *t =
+		sn201202x_test_macos_port(test, sn201202x_test_ssps_only_props);
+
+	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
+	t->sn.polled = true;
+	KUNIT_EXPECT_TRUE(test, sn201202x_macos_entry(&t->sn));
+}
+
+/* apple,usb-remote-wake -> disabled. */
+static void sn201202x_macos_entry_remote_wake_test(struct kunit *test)
+{
+	struct sn201202x_test *t =
+		sn201202x_test_macos_port(test, sn201202x_test_usb_remote_wake_props);
+
+	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
+}
+
+/* Missing apple,sleep-ssps -> disabled even when polled. */
+static void sn201202x_macos_entry_no_ssps_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_macos_port(test, NULL);
+
+	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
+	t->sn.polled = true;
+	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
+}
+
+/* Wired-IRQ macOS entry: IRQ disabled and SLEEP confirmed at prepare, S0 + IRQ back at resume. */
+static void sn201202x_macos_irq_sleep_cycle_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_macos_port(test,
+							     sn201202x_test_sleep_at_prepare_props);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_prepare(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->sn.macos_sleep);
+	KUNIT_EXPECT_TRUE(test, t->sn.entry_asleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_suspended);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 1U);
+	KUNIT_EXPECT_EQ(test, t->ssps_s3_count, 1U);
+	KUNIT_EXPECT_EQ(test, t->sys_pwr_state, TPS_SYSTEM_POWER_STATE_S3);
+	KUNIT_EXPECT_EQ(test, t->ldcm_reads, 0U);
+	KUNIT_EXPECT_FALSE(test, t->ssps_s3_irq_enabled);
+	KUNIT_EXPECT_FALSE(test, t->sleep_irq_enabled);
+	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_enabled(t));
+
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->sn.entry_suspended);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 1U);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 0U);
+	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_enabled(t));
+
+	t->wake_event[0] = 0x08;
+	t->wake_event[CD321X_WAKE_EVENT_LEN - 1] = 0x01;
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 1U);
+	KUNIT_EXPECT_FALSE(test, t->irq_enabled_at_wakeup);
+	KUNIT_EXPECT_EQ(test, t->wake_clears, 1U);
+	KUNIT_EXPECT_EQ(test, t->wake_cleared[0], 0x08);
+	KUNIT_EXPECT_EQ(test, t->wake_cleared[CD321X_WAKE_EVENT_LEN - 1], 0x01);
+	KUNIT_EXPECT_EQ(test, t->ssps_s0_count, 1U);
+	KUNIT_EXPECT_FALSE(test, t->ssps_s0_irq_enabled);
+	KUNIT_EXPECT_EQ(test, t->sys_pwr_state, TPS_SYSTEM_POWER_STATE_S0);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_asleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_suspended);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+
+	sn201202x_complete(t->dev);
+	KUNIT_EXPECT_EQ(test, t->ssps_s0_count, 1U);
+	KUNIT_EXPECT_EQ(test, t->ldcm_reads, 2U);
+	KUNIT_EXPECT_FALSE(test, t->sn.macos_sleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.irq_disabled);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_rpm_held);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
+}
+
+/* Starting from idle sleep, prepare wakes once, sends S3+SLEEP, and suspend does not wake it. */
+static void sn201202x_macos_irq_from_idle_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_macos_port(test,
+							     sn201202x_test_sleep_at_prepare_props);
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_suspend(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 1U);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_prepare(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 1U);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(t->dev));
+	KUNIT_EXPECT_EQ(test, t->sleeps, 2U);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+	KUNIT_EXPECT_TRUE(test, t->sn.entry_asleep);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 1U);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 2U);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 2U);
+	KUNIT_EXPECT_FALSE(test, t->asleep);
+	KUNIT_EXPECT_EQ(test, t->sys_pwr_state, TPS_SYSTEM_POWER_STATE_S0);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+
+	sn201202x_complete(t->dev);
+	KUNIT_EXPECT_FALSE(test, t->sn.macos_sleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.irq_disabled);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_rpm_held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
+}
+
+/* Sleep aborted after prepare: complete wakes the controller, restores S0 and re-enables IRQ. */
+static void sn201202x_macos_irq_aborted_after_prepare_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_macos_port(test,
+							     sn201202x_test_sleep_at_prepare_props);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_prepare(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_enabled(t));
+
+	sn201202x_complete(t->dev);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 1U);
+	KUNIT_EXPECT_FALSE(test, t->irq_enabled_at_wakeup);
+	KUNIT_EXPECT_FALSE(test, t->asleep);
+	KUNIT_EXPECT_EQ(test, t->ssps_s0_count, 1U);
+	KUNIT_EXPECT_FALSE(test, t->ssps_s0_irq_enabled);
+	KUNIT_EXPECT_EQ(test, t->sys_pwr_state, TPS_SYSTEM_POWER_STATE_S0);
+	KUNIT_EXPECT_FALSE(test, t->sn.macos_sleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_asleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.irq_disabled);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_rpm_held);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
+}
+
+/* Refused S3 or failed idle wake at prepare rolls back IRQ and runtime PM cleanly. */
+static void sn201202x_macos_irq_prepare_s3_fail_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_macos_port(test,
+							     sn201202x_test_sleep_at_prepare_props);
+
+	t->ssps_refused = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_prepare(t->dev), -EBUSY);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 0U);
+	KUNIT_EXPECT_FALSE(test, t->asleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.macos_sleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_asleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.irq_disabled);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_rpm_held);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+	KUNIT_EXPECT_EQ(test, t->ldcm_reads, 2U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
+
+	/* Failed wakeup from idle sleep at prepare also rolls back cleanly. */
+	t->ssps_refused = false;
+	KUNIT_ASSERT_EQ(test, pm_runtime_suspend(t->dev), 0);
+	t->wakeup_error = -EIO;
+	KUNIT_EXPECT_EQ(test, sn201202x_prepare(t->dev), -EIO);
+	KUNIT_EXPECT_EQ(test, t->ssps_s3_count, 0U);
+	KUNIT_EXPECT_FALSE(test, t->sn.macos_sleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.irq_disabled);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_rpm_held);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
+	t->wakeup_error = 0;
+}
+
+/* Unconfirmed SLEEP at prepare wakes the controller and falls back to suspend's SLEEP. */
+static void sn201202x_macos_irq_unconfirmed_prepare_sleep_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_macos_port(test,
+							     sn201202x_test_sleep_at_prepare_props);
+
+	/* Unconfirmed once: prepare wakes it, suspend sends SLEEP again and confirms. */
+	t->sleep_unconfirmed_once = true;
+	KUNIT_ASSERT_EQ(test, sn201202x_prepare(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 1U);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 1U);
+	KUNIT_EXPECT_FALSE(test, t->asleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_asleep);
+	KUNIT_EXPECT_TRUE(test, t->sn.macos_sleep);
+	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_enabled(t));
+
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 2U);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 2U);
+	KUNIT_EXPECT_EQ(test, t->sys_pwr_state, TPS_SYSTEM_POWER_STATE_S0);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+
+	sn201202x_complete(t->dev);
+	KUNIT_EXPECT_FALSE(test, t->sn.macos_sleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.irq_disabled);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_rpm_held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
+
+	/* Permanently unconfirmed: suspend fails cleanly and complete balances IRQ + RPM. */
+	t->sleep_unconfirmed = true;
+	KUNIT_ASSERT_EQ(test, sn201202x_prepare(t->dev), 0);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_asleep);
+	KUNIT_EXPECT_EQ(test, sn201202x_suspend(t->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, t->asleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.irq_disabled);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+
+	sn201202x_complete(t->dev);
+	KUNIT_EXPECT_EQ(test, t->ssps_s0_count, 2U);
+	KUNIT_EXPECT_EQ(test, t->sys_pwr_state, TPS_SYSTEM_POWER_STATE_S0);
+	KUNIT_EXPECT_FALSE(test, t->sn.macos_sleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.irq_disabled);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_rpm_held);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
+}
+
+/* Wet unmitigated port falls back from macOS entry with IRQ re-enabled and runs LDCM. */
+static void sn201202x_macos_irq_wet_fallback_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_macos_port(test,
+							     sn201202x_test_sleep_at_prepare_props);
+
+	t->sn.cd.tps.contaminant = TYPEC_CONTAMINANT_LIQUID;
+	t->sn.ldcm_mitigated = false;
+	t->ldcm_status[0] = BIT(2);
+	t->ldcm_status[1] = BIT(4);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_prepare(t->dev), 0);
+	KUNIT_EXPECT_FALSE(test, t->sn.macos_sleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_asleep);
+	KUNIT_EXPECT_FALSE(test, t->sn.irq_disabled);
+	KUNIT_EXPECT_FALSE(test, t->sn.entry_rpm_held);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+	KUNIT_EXPECT_GE(test, t->ldcm_reads, 1U);
+	KUNIT_EXPECT_TRUE(test, t->sn.ldcm_mitigated);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 0U);
+	KUNIT_EXPECT_EQ(test, t->ssps_s3_count, 1U);
+	KUNIT_EXPECT_TRUE(test, t->ssps_s3_irq_enabled);
+
+	sn201202x_complete(t->dev);
+	KUNIT_EXPECT_EQ(test, t->sys_pwr_state, TPS_SYSTEM_POWER_STATE_S0);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
+}
+
+/* On a 4-IRQ controller (!polled && !select_polled), atomic access polls register selection. */
+static void sn201202x_atomic_select_4irq_test(struct kunit *test)
+{
+	struct sn201202x_test *t = __sn201202x_test_port(test, false);
+
+	t->sn.polled = false;
+	t->sn.select_polled = false;
+	t->sn.atomic = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_test_access(t), 0);
+	t->sn.atomic = false;
+}
+
 static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_cycle_test),
 	KUNIT_CASE(sn201202x_failed_wakeup_test),
@@ -2425,6 +2872,17 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_mask_failure_test),
 	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
 	KUNIT_CASE(sn201202x_select_irq_test),
+	KUNIT_CASE(sn201202x_macos_entry_gating_test),
+	KUNIT_CASE(sn201202x_macos_entry_ssps_only_test),
+	KUNIT_CASE(sn201202x_macos_entry_remote_wake_test),
+	KUNIT_CASE(sn201202x_macos_entry_no_ssps_test),
+	KUNIT_CASE(sn201202x_macos_irq_sleep_cycle_test),
+	KUNIT_CASE(sn201202x_macos_irq_from_idle_test),
+	KUNIT_CASE(sn201202x_macos_irq_aborted_after_prepare_test),
+	KUNIT_CASE(sn201202x_macos_irq_prepare_s3_fail_test),
+	KUNIT_CASE(sn201202x_macos_irq_unconfirmed_prepare_sleep_test),
+	KUNIT_CASE(sn201202x_macos_irq_wet_fallback_test),
+	KUNIT_CASE(sn201202x_atomic_select_4irq_test),
 	{}
 };
 

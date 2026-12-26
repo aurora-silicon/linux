@@ -60,10 +60,10 @@ static int sn201202x_select_reg(struct spmi_device *sdev, u8 reg,
 	if (err)
 		return err;
 
-	if (sn->polled || sn->select_polled) {
+	if (READ_ONCE(sn->atomic) || sn->polled || sn->select_polled) {
 		int poll_err;
 
-		if (sn->atomic) {
+		if (READ_ONCE(sn->atomic)) {
 			unsigned int atomic_us = min_t(unsigned int, timeout_us,
 						       SN201202X_ATOMIC_SELECT_MS * 1000);
 
@@ -1456,6 +1456,34 @@ static void sn201202x_wake_macos(struct sn201202x *sn, int wake_err)
 		 ktime_ms_delta(ktime_get(), start), sn->entry_strays);
 }
 
+static void sn201202x_irq_disable(struct sn201202x *sn)
+{
+	struct tps6598x *tps = &sn->cd.tps;
+
+	if (tps->irq && !sn->irq_disabled) {
+		disable_irq(tps->irq);
+		sn->irq_disabled = true;
+	}
+}
+
+static void sn201202x_irq_enable(struct sn201202x *sn)
+{
+	struct tps6598x *tps = &sn->cd.tps;
+
+	if (tps->irq && sn->irq_disabled) {
+		sn->irq_disabled = false;
+		enable_irq(tps->irq);
+	}
+}
+
+static void sn201202x_entry_rpm_put(struct sn201202x *sn)
+{
+	if (sn->entry_rpm_held) {
+		sn->entry_rpm_held = false;
+		pm_runtime_put_autosuspend(sn->cd.tps.dev);
+	}
+}
+
 VISIBLE_IF_KUNIT int __maybe_unused sn201202x_resume(struct device *dev)
 {
 	struct tps6598x *tps = dev_get_drvdata(dev);
@@ -1464,7 +1492,7 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_resume(struct device *dev)
 
 	if (READ_ONCE(sn->sleep_watch)) {
 		/* Waits for a running sleep_event() */
-		disable_irq(tps->irq);
+		sn201202x_irq_disable(sn);
 		WRITE_ONCE(sn->sleep_watch, false);
 	}
 	/* J714s: asleep since the prepare, until the WAKEUP below */
@@ -1490,8 +1518,7 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_resume(struct device *dev)
 		apple_sleep_plug_changed(dev);
 	}
 	/* The resume revalidation acknowledges events latched while asleep. */
-	if (tps->irq)
-		enable_irq(tps->irq);
+	sn201202x_irq_enable(sn);
 	pm_runtime_put_autosuspend(dev);
 	return err;
 }
@@ -1526,8 +1553,7 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_suspend(struct device *dev)
 	 * handled until it is awake again. An interrupt arriving meanwhile is
 	 * replayed when it is enabled.
 	 */
-	if (tps->irq)
-		disable_irq(tps->irq);
+	sn201202x_irq_disable(sn);
 	/* Awake, also from idle sleep, until resume */
 	err = pm_runtime_resume_and_get(dev);
 	if (err) {
@@ -1582,7 +1608,7 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_suspend(struct device *dev)
 	}
 	if (watch) {
 		WRITE_ONCE(sn->sleep_watch, true);
-		enable_irq(tps->irq);
+		sn201202x_irq_enable(sn);
 	}
 	return 0;
 
@@ -1597,8 +1623,7 @@ out_resume:
 	tipd_resume(tps);
 out_put:
 	pm_runtime_put_autosuspend(dev);
-	if (tps->irq)
-		enable_irq(tps->irq);
+	sn201202x_irq_enable(sn);
 	return err;
 }
 EXPORT_SYMBOL_IF_KUNIT(sn201202x_suspend);
@@ -1667,25 +1692,29 @@ static int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_as
  * complete. Outside tipd only apple-sleep's debug link cut talks to a port controller during a
  * sleep, at the noirq suspend, and it sends its own WAKEUP first.
  */
-static bool sn201202x_macos_entry(struct sn201202x *sn)
+VISIBLE_IF_KUNIT bool __maybe_unused sn201202x_macos_entry(struct sn201202x *sn)
 {
 	struct device *dev = sn->cd.tps.dev;
 
 	/*
-	 * Keyed on what the controller presents: polled (no interrupt), following the system's
-	 * power state, for a firmware sleep. A port that arms USB wake itself (none on the J714s)
-	 * needs the controller at the suspend.
+	 * Keyed on what the controller presents: following the system's power
+	 * state for a firmware sleep, either polled or opted into prepare-time
+	 * sleep (apple,sleep-at-prepare), without being a wakeup source or
+	 * arming USB remote wake at the suspend.
 	 */
-	return sn->polled &&
-	       pm_suspend_via_firmware() &&
+	return pm_suspend_via_firmware() &&
 	       device_property_read_bool(dev, "apple,sleep-ssps") &&
-	       !device_property_read_bool(dev, "apple,usb-remote-wake");
+	       (sn->polled || device_property_read_bool(dev, "apple,sleep-at-prepare")) &&
+	       !device_property_read_bool(dev, "apple,usb-remote-wake") &&
+	       !sn->cd.tps.wakeup &&
+	       !device_may_wakeup(dev);
 }
+EXPORT_SYMBOL_IF_KUNIT(sn201202x_macos_entry);
 
 /*
  * The detector isn't read at the macOS entry, so it is taken only from a port last known dry or
- * mitigated, read once the poll (whose events can change that) has stopped; any other enters as
- * before, whose reading or mitigation can refuse the sleep.
+ * mitigated, read once events (which can change that) have stopped; any other enters as before,
+ * whose reading or mitigation can refuse the sleep.
  */
 static bool sn201202x_macos_dry(struct sn201202x *sn)
 {
@@ -1699,36 +1728,79 @@ static bool sn201202x_macos_dry(struct sn201202x *sn)
 static int sn201202x_prepare_macos(struct sn201202x *sn)
 {
 	struct tps6598x *tps = &sn->cd.tps;
+	bool sleep_confirmed = false;
 	ktime_t start, s3_end;
 	int ret, err;
 
-	/* The poll stopped already, then the port's work and S3: woken, read, commanded, its end read */
+	/*
+	 * Wake an idle-slept controller and keep runtime PM active across the
+	 * sleep entry so autosuspend cannot race before suspend() and suspend()
+	 * does not wake a controller already put to sleep here.
+	 */
+	ret = pm_runtime_resume_and_get(tps->dev);
+	if (ret) {
+		sn->macos_sleep = false;
+		tipd_poll_start(tps);
+		sn201202x_irq_enable(sn);
+		dev_warn(tps->dev, "sleep entry: wakeup from idle sleep failed: %d\n", ret);
+		return ret;
+	}
+	sn->entry_rpm_held = true;
+
+	/*
+	 * Events stopped already, then the port's work and S3: woken, read,
+	 * commanded, its end read.
+	 */
 	start = ktime_get();
 	ret = tipd_prepare(tps->dev);
 	s3_end = ktime_get();
 	if (ret) {
-		/* Completed again there, and no complete follows: poll back, detector read */
+		/* Completed again there, and no complete follows: events back, detector read */
 		sn->macos_sleep = false;
-		tipd_poll_start(tps);
 		scoped_guard(mutex, &tps->lock)
 			sn201202x_ldcm_refresh(tps);
-		dev_info(tps->dev, "sleep entry: poll and port work stopped, LDCM skipped; S3 refused the sleep: %d after %lld ms; no SLEEP, poll started again\n",
-			 ret, ktime_ms_delta(s3_end, start));
+		tipd_poll_start(tps);
+		sn201202x_irq_enable(sn);
+		sn201202x_entry_rpm_put(sn);
+		dev_info(tps->dev, "sleep entry: %s and port work stopped, LDCM skipped; S3 refused the sleep: %d after %lld ms; no SLEEP, %s started again\n",
+			 sn->polled ? "poll" : "irq", ret, ktime_ms_delta(s3_end, start),
+			 sn->polled ? "poll" : "irq");
 		return ret;
 	}
 	scoped_guard(mutex, &tps->lock) {
+		reinit_completion(&sn->sleep_completion);
 		err = spmi_command_sleep(sn->sdev);
+		if (!err && !sn->polled) {
+			if (wait_for_completion_timeout(&sn->sleep_completion,
+							msecs_to_jiffies(100))) {
+				sleep_confirmed = true;
+			} else if (sn201202x_wake(sn)) {
+				/*
+				 * It accepted SLEEP, so it may be asleep without having
+				 * confirmed it; not waking, treat it as asleep as runtime
+				 * suspend does.
+				 */
+				dev_warn(tps->dev,
+					 "sleep entry: SLEEP unconfirmed and wake failed; treating as asleep\n");
+			} else {
+				err = -ETIMEDOUT;
+			}
+		}
 		WRITE_ONCE(sn->entry_asleep, !err);
 	}
 	/* The S3 command's own line comes just before this one */
-	dev_info(tps->dev, "sleep entry: poll and port work stopped, LDCM skipped (last result %d); S3 at the prepare, %lld ms; SLEEP: %d, %lld us after it%s; no sleep confirmation on the polled bus\n",
+	dev_info(tps->dev, "sleep entry: %s and port work stopped, LDCM skipped (last result %d); S3 at the prepare, %lld ms; SLEEP: %d, %lld us after it%s%s\n",
+		 sn->polled ? "poll" : "irq",
 		 tps->contaminant_ops ? (int)tps->contaminant : -1,
 		 ktime_ms_delta(s3_end, start), err, ktime_us_delta(ktime_get(), s3_end),
-		 err ? ", sent again at the suspend" : "");
+		 err ? ", sent again at the suspend" : "",
+		 sn->polled ? "; no sleep confirmation on the polled bus" :
+		 sleep_confirmed ? "; sleep confirmed" :
+		 err ? "" : "; sleep unconfirmed");
 	return 0;
 }
 
-static int sn201202x_prepare(struct device *dev)
+VISIBLE_IF_KUNIT int __maybe_unused sn201202x_prepare(struct device *dev)
 {
 	struct tps6598x *tps = dev_get_drvdata(dev);
 	struct sn201202x *sn = tps_to_sn(tps);
@@ -1739,11 +1811,14 @@ static int sn201202x_prepare(struct device *dev)
 	WRITE_ONCE(sn->entry_suspended, false);
 	sn->macos_sleep = sn201202x_macos_entry(sn);
 	if (sn->macos_sleep) {
+		sn201202x_irq_disable(sn);
 		tipd_poll_stop(tps);
+		cancel_delayed_work_sync(&sn->ldcm_work);
 		if (sn201202x_macos_dry(sn))
 			return sn201202x_prepare_macos(sn);
 		sn->macos_sleep = false;
 		tipd_poll_start(tps);
+		sn201202x_irq_enable(sn);
 	}
 	mutex_lock(&tps->lock);
 	ret = sn201202x_ldcm_update(tps);
@@ -1785,8 +1860,9 @@ static int sn201202x_prepare(struct device *dev)
 	}
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(sn201202x_prepare);
 
-static void sn201202x_complete(struct device *dev)
+VISIBLE_IF_KUNIT void __maybe_unused sn201202x_complete(struct device *dev)
 {
 	struct tps6598x *tps = dev_get_drvdata(dev);
 	struct sn201202x *sn = tps_to_sn(tps);
@@ -1811,12 +1887,15 @@ static void sn201202x_complete(struct device *dev)
 	scoped_guard(mutex, &tps->lock)
 		sn201202x_ldcm_refresh(tps);
 	tipd_complete(dev);
-	/* J714s: the poll stopped at the prepare, if no resume started it again */
+	/* The poll or event IRQ stopped at the prepare, if no resume started it again */
 	if (sn->macos_sleep) {
 		sn->macos_sleep = false;
 		tipd_poll_start(tps);
+		sn201202x_irq_enable(sn);
 	}
+	sn201202x_entry_rpm_put(sn);
 }
+EXPORT_SYMBOL_IF_KUNIT(sn201202x_complete);
 
 MODULE_DEVICE_TABLE(of, sn201202x_of_match);
 
