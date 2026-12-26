@@ -1214,6 +1214,7 @@ static int apple_dart_hw_set_ttbr(struct apple_dart_stream_map *stream_map,
 	return 0;
 }
 
+/* A later hard refusal must take precedence over a busy queue on resume. */
 static int apple_dart_hw_clear_ttbr(struct apple_dart_stream_map *stream_map,
 				    u8 idx)
 {
@@ -1224,7 +1225,8 @@ static int apple_dart_hw_clear_ttbr(struct apple_dart_stream_map *stream_map,
 		int err = apple_dart_hw_write_ttbr_retry(dart, 0,
 							 DART_TTBR(dart, sid, idx));
 
-		ret = ret ?: err;
+		if (err && (!ret || ret == -EAGAIN))
+			ret = err;
 	}
 	return ret;
 }
@@ -1237,7 +1239,8 @@ apple_dart_hw_clear_all_ttbrs(struct apple_dart_stream_map *stream_map)
 	for (i = 0; i < stream_map->dart->hw->ttbr_count; ++i) {
 		int err = apple_dart_hw_clear_ttbr(stream_map, i);
 
-		ret = ret ?: err;
+		if (err && (!ret || ret == -EAGAIN))
+			ret = err;
 	}
 	return ret;
 }
@@ -3378,6 +3381,17 @@ static int apple_dart_reset(struct apple_dart *dart, bool *finishing)
 	if (ret)
 		return ret;
 	ret = apple_dart_hw_clear_all_ttbrs(&stream_map);
+	/*
+	 * An early TTBR clear can exhaust its retry before later streams
+	 * drain the GL2 queue. On resume, complete a drain and replay the
+	 * clears once. Keep DMA disabled if either step still fails.
+	 */
+	if (ret == -EAGAIN && finishing && dart->state_saved &&
+	    apple_gl2_dma_dart_active() && !dart->gl2_unmediated) {
+		ret = apple_dart_invalidate_each_stream(dart);
+		if (!ret)
+			ret = apple_dart_hw_clear_all_ttbrs(&stream_map);
+	}
 	if (ret)
 		return ret;
 	ret = apple_dart_hw_apply_remaps(dart);

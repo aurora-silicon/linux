@@ -4906,6 +4906,10 @@ struct apple_dart_gl2_mock {
 	void __iomem *last_addr;
 	u32 last_val;
 	void __iomem *refuse_root;
+	void __iomem *busy_clear;
+	void __iomem *refuse_clear;
+	unsigned int busy_clears;
+	unsigned int slow_flushes;
 	int inject_mmio_err;
 	int inject_register_err;
 	bool eagain_once;
@@ -4927,6 +4931,14 @@ static int apple_dart_mock_write_mmio32(void __iomem *addr, u32 val)
 	if (m->eagain_once) {
 		m->eagain_once = false;
 		return -EAGAIN;
+	}
+	if (!val && addr == m->busy_clear && m->busy_clears) {
+		m->busy_clears--;
+		return -EAGAIN;
+	}
+	if (!val && addr == m->refuse_clear) {
+		m->refuse_clear = NULL;
+		return -EACCES;
 	}
 	if (addr == m->refuse_root && val)
 		return -EACCES;
@@ -5008,24 +5020,33 @@ static void apple_dart_gl2_unregister_action(void *ctx)
 	apple_dart_gl2_active_mock = NULL;
 }
 
-static void apple_dart_test_gl2_resume_reset_retry(struct kunit *test)
+static struct apple_dart *
+apple_dart_test_gl2_sleeping(struct kunit *test, struct apple_dart_hw *hw,
+			     struct apple_dart_gl2_mock *mock)
 {
-	struct apple_dart_hw hw = apple_dart_hw_t8103;
-	struct apple_dart_gl2_mock mock = {};
 	struct apple_dart *dart;
 
 	if (apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active())
 		kunit_skip(test, "live GL2 DMA mediation active");
 
 	dart = apple_dart_test_sleeping(test);
-	hw.invalidate_tlb = apple_dart_test_flush_once_late;
-	dart->hw = &hw;
-	apple_dart_gl2_active_mock = &mock;
+	dart->hw = hw;
+	apple_dart_gl2_active_mock = mock;
 	KUNIT_ASSERT_EQ(test, apple_gl2_dma_ops_register(&apple_dart_mock_gl2_ops,
 							true, false), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 				apple_dart_gl2_unregister_action, NULL), 0);
+	return dart;
+}
 
+static void apple_dart_test_gl2_resume_reset_retry(struct kunit *test)
+{
+	struct apple_dart_hw hw = apple_dart_hw_t8103;
+	struct apple_dart_gl2_mock mock = {};
+	struct apple_dart *dart;
+
+	hw.invalidate_tlb = apple_dart_test_flush_once_late;
+	dart = apple_dart_test_gl2_sleeping(test, &hw, &mock);
 	apple_dart_test_flush_calls = 0;
 	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
 	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
@@ -5040,6 +5061,76 @@ static void apple_dart_test_gl2_resume_reset_retry(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), -EACCES);
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 2)), hw.tcr_disabled);
 	KUNIT_EXPECT_TRUE(test, dart->reset_incomplete);
+}
+
+static int apple_dart_test_gl2_clear_flush(struct apple_dart_stream_map *stream_map)
+{
+	struct apple_dart_gl2_mock *mock = apple_dart_gl2_active_mock;
+
+	if (!mock->slow_flushes)
+		return 0;
+	mock->slow_flushes--;
+	return -ETIMEDOUT;
+}
+
+static void apple_dart_test_gl2_resume_clear_retry(struct kunit *test)
+{
+	struct apple_dart_hw hw = apple_dart_hw_t8103;
+	struct apple_dart_gl2_mock mock = {};
+	struct apple_dart *dart;
+	void __iomem *refused[2];
+	unsigned int i;
+
+	hw.invalidate_tlb = apple_dart_test_gl2_clear_flush;
+	dart = apple_dart_test_gl2_sleeping(test, &hw, &mock);
+	mock.busy_clear = dart->regs + DART_TTBR(dart, 0, 0);
+
+	/* Both the pre-reset drain and the first clear's flush time out. */
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	dart->gl2_tlbi_pending = true;
+	mock.slow_flushes = 2;
+	mock.busy_clears = 2;
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, mock.slow_flushes, 0U);
+	KUNIT_EXPECT_EQ(test, mock.busy_clears, 0U);
+	KUNIT_EXPECT_FALSE(test, dart->reset_incomplete);
+	KUNIT_EXPECT_FALSE(test, dart->gl2_tlbi_pending);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + hw.enable_streams), U32_MAX);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 2)), 0x82U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 2, 0)),
+			hw.ttbr_valid | 0x1000);
+
+	/* A second failure leaves all streams disabled. */
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	mock.busy_clears = 4;
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, mock.busy_clears, 0U);
+	KUNIT_EXPECT_TRUE(test, dart->reset_incomplete);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + hw.enable_streams), 0U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 2)), hw.tcr_disabled);
+
+	/* A drain that never completes cannot justify replay either. */
+	mock.slow_flushes = 2;
+	mock.busy_clears = 2;
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, mock.slow_flushes, 0U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + hw.enable_streams), 0U);
+
+	/* A later hard refusal on another stream or root must win. */
+	refused[0] = dart->regs + DART_TTBR(dart, 1, 0);
+	refused[1] = dart->regs + DART_TTBR(dart, 0, 1);
+	for (i = 0; i < ARRAY_SIZE(refused); i++) {
+		mock.busy_clears = 2;
+		mock.refuse_clear = refused[i];
+		KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), -EACCES);
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + hw.enable_streams), 0U);
+		KUNIT_EXPECT_TRUE(test, dart->reset_incomplete);
+	}
+
+	/* Normal resets keep their existing retry limit. */
+	mock.busy_clears = 2;
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_reset(dart), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + hw.enable_streams), 0U);
 }
 
 static int apple_dart_gl2_stub_map_pages(struct io_pgtable_ops *ops,
@@ -6106,6 +6197,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_mtp_narrow_transition),
 #ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
 	KUNIT_CASE(apple_dart_test_gl2_resume_reset_retry),
+	KUNIT_CASE(apple_dart_test_gl2_resume_clear_retry),
 	KUNIT_CASE(apple_dart_test_gl2_dma_mediation),
 	KUNIT_CASE(apple_dart_test_gl2_release_shared_sid),
 #endif
