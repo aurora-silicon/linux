@@ -843,6 +843,26 @@ impl Refusal {
     }
 }
 
+/// Time limits shared by the configured user and per-account bags. The
+/// callers own the separate boot and failed-match policies.
+pub(crate) fn biometry_time_allowed(
+    now_s: u64,
+    unlock: u64,
+    password: u64,
+    last_biometry_s: Option<u64>,
+) -> core::result::Result<(), Refusal> {
+    if now_s.saturating_sub(unlock) > NO_UNLOCK_LIMIT_S {
+        return Err(Refusal::NoUnlockIn48h);
+    }
+    let no_password = now_s.saturating_sub(password) > NO_PASSWORD_LIMIT_S;
+    let no_biometry = last_biometry_s
+        .map_or(true, |t| now_s.saturating_sub(t) > NO_BIOMETRY_LIMIT_S);
+    if no_password && no_biometry {
+        return Err(Refusal::NoPasswordIn156hAndNoBiometryIn4h);
+    }
+    Ok(())
+}
+
 /// What the driver must tell the enclave after a policy step.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum EnclaveAction {
@@ -1019,17 +1039,7 @@ impl Policy {
             return Err(Refusal::FailedMatches);
         }
         let unlock = self.last_unlock_s.unwrap_or(password);
-        if now_s.saturating_sub(unlock) > NO_UNLOCK_LIMIT_S {
-            return Err(Refusal::NoUnlockIn48h);
-        }
-        let no_password = now_s.saturating_sub(password) > NO_PASSWORD_LIMIT_S;
-        let no_biometry = self
-            .last_biometry_s
-            .map_or(true, |t| now_s.saturating_sub(t) > NO_BIOMETRY_LIMIT_S);
-        if no_password && no_biometry {
-            return Err(Refusal::NoPasswordIn156hAndNoBiometryIn4h);
-        }
-        Ok(())
+        biometry_time_allowed(now_s, unlock, password, self.last_biometry_s)
     }
 
     /// The enclave accepted the password: the only way out of every refusal,
