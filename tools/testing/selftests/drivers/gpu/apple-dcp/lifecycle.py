@@ -197,6 +197,10 @@ def disconnect(root):
     # Whether a partner identity has been received, when the update checks that
     late = [n for n in ('cd321x_identity_known',)
             if re.search(r'^static \w+ ' + n + r'\(', (r / core).read_text(), re.M)]
+    # USB role selection from the debounced data_status snapshot, when factored out
+    usb_role = [n for n in ('cd321x_usb_role',)
+                if re.search(r'^(?:static|VISIBLE_IF_KUNIT) [\w ]+\b' + n + r'\(',
+                             (r / core).read_text(), re.M)]
     # The DPTX withdrawal of an external stop, separate so that KUnit can stub it
     withdraw = [n for n in ('dcp_external_withdraw_dptx_locked',)
                 if re.search(r'^(?:static|VISIBLE_IF_KUNIT) \w+ ' + n + r'\(', (r / dcp).read_text(), re.M)]
@@ -239,6 +243,7 @@ def disconnect(root):
         *((core, n) for n in ('cd321x_uses_dp_sid', 'cd321x_dp_hpd',
                               'cd321x_dp_sid_replay', 'cd321x_dp_release_first')),
         *((core, n) for n in late),
+        *((core, n) for n in usb_role),
         (core, 'cd321x_update_work')))
     prefix = r'''
 #include <assert.h>
