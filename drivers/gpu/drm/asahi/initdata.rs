@@ -58,7 +58,27 @@ const MAX_CURVE_T3_SERIES: usize = 8;
 struct HwDataAParams {
     period_ms: u32,
     ppm_filter_tc_periods: u32,
+    ppm_filter_tc_periods_x4: u32,
+    #[allow(dead_code)]
+    ppm_filter_tc_clks: u32,
     avg_power_filter_tc_periods: u32,
+    avg_power_filter_tc_periods_x4: u32,
+    #[allow(dead_code)]
+    avg_power_filter_tc_clks: u32,
+    avg_power_target_filter_tc_x4: u32,
+    avg_power_target_filter_tc_xperiod: u32,
+    #[allow(dead_code)]
+    avg_power_target_filter_tc_clks: u32,
+    fast_die0_release_temp_cc: u32,
+    fast_die0_prop_tgt_delta_cc: u32,
+    #[allow(dead_code)]
+    se_filter_tc_ms: u32,
+    #[allow(dead_code)]
+    se_filter_tc_1_ms: u32,
+    #[allow(dead_code)]
+    se_filter_tc_clks: u64,
+    #[allow(dead_code)]
+    se_filter_tc_1_clks: u64,
     base_ps_scaled: u32,
     max_ps_scaled: u32,
     boost_ps_count: u32,
@@ -70,12 +90,16 @@ struct HwDataBParams {
     base_freq: u32,
     max_pstate: u32,
     boost_step: Option<u32>,
+    num_frags: u32,
+    num_cores: u32,
 }
 
 struct GlobalsParams {
     period_ms: u32,
     avg_power_filter_tc_periods: u32,
     max_ps_scaled: u32,
+    fast_die0_release_temp_cc: u32,
+    fast_die0_prop_tgt_delta_cc: u32,
 }
 
 fn fill_curve(
@@ -201,6 +225,69 @@ fn validate_hwdata_a_params(
     if period_ms == 0 || pwr.max_power_mw == 0 {
         return Err(EINVAL);
     }
+    let ppm_filter_tc_periods = pwr.ppm_filter_time_constant_ms / period_ms;
+    let avg_power_filter_tc_periods = pwr.avg_power_filter_tc_ms / period_ms;
+    if ppm_filter_tc_periods == 0
+        || avg_power_filter_tc_periods == 0
+        || pwr.perf_filter_time_constant == 0
+        || pwr.perf_filter_time_constant2 == 0
+        || pwr.avg_power_target_filter_tc == 0
+        || pwr.pwr_filter_time_constant == 0
+        || pwr.se_filter_time_constant == 0
+        || pwr.se_filter_time_constant_1 == 0
+    {
+        return Err(EINVAL);
+    }
+    let base_clock_khz = cfg.base_clock_hz / 1000;
+    let ppm_filter_tc_ms_rounded = ppm_filter_tc_periods
+        .checked_mul(period_ms)
+        .ok_or(EINVAL)?;
+    let ppm_filter_tc_periods_x4 = ppm_filter_tc_periods.checked_mul(4).ok_or(EINVAL)?;
+    let ppm_filter_tc_clks = ppm_filter_tc_ms_rounded
+        .checked_mul(base_clock_khz)
+        .ok_or(EINVAL)?;
+    let avg_power_filter_tc_ms_rounded = avg_power_filter_tc_periods
+        .checked_mul(period_ms)
+        .ok_or(EINVAL)?;
+    let avg_power_filter_tc_periods_x4 = avg_power_filter_tc_periods
+        .checked_mul(4)
+        .ok_or(EINVAL)?;
+    let avg_power_filter_tc_clks = avg_power_filter_tc_ms_rounded
+        .checked_mul(base_clock_khz)
+        .ok_or(EINVAL)?;
+    let avg_power_target_filter_tc_x4 = pwr
+        .avg_power_target_filter_tc
+        .checked_mul(4)
+        .ok_or(EINVAL)?;
+    let avg_power_target_filter_tc_xperiod = period_ms
+        .checked_mul(pwr.avg_power_target_filter_tc)
+        .ok_or(EINVAL)?;
+    let avg_power_target_filter_tc_clks = avg_power_target_filter_tc_xperiod
+        .checked_mul(base_clock_khz)
+        .ok_or(EINVAL)?;
+    let fast_die0_release_temp_cc = pwr
+        .fast_die0_release_temp
+        .checked_mul(100)
+        .ok_or(EINVAL)?;
+    let fast_die0_prop_tgt_delta_cc = pwr
+        .fast_die0_prop_tgt_delta
+        .checked_mul(100)
+        .ok_or(EINVAL)?;
+    let se_filter_tc_ms = pwr
+        .se_filter_time_constant
+        .checked_mul(period_ms)
+        .ok_or(EINVAL)?;
+    let se_filter_tc_1_ms = pwr
+        .se_filter_time_constant_1
+        .checked_mul(period_ms)
+        .ok_or(EINVAL)?;
+    let clocks_per_period_coarse = u64::from(base_clock_khz) * u64::from(period_ms);
+    let se_filter_tc_clks = u64::from(pwr.se_filter_time_constant)
+        .checked_mul(clocks_per_period_coarse)
+        .ok_or(EINVAL)?;
+    let se_filter_tc_1_clks = u64::from(pwr.se_filter_time_constant_1)
+        .checked_mul(clocks_per_period_coarse)
+        .ok_or(EINVAL)?;
     if pwr.perf_states.is_empty() || pwr.perf_states.len() > MAX_PSTATES {
         return Err(EINVAL);
     }
@@ -249,12 +336,30 @@ fn validate_hwdata_a_params(
     }
     for pz in &pwr.power_zones {
         pz.target.checked_sub(pz.target_offset).ok_or(EINVAL)?;
+        if pz.filter_tc == 0 {
+            return Err(EINVAL);
+        }
+        pz.filter_tc.checked_mul(4).ok_or(EINVAL)?;
+        period_ms.checked_mul(pz.filter_tc).ok_or(EINVAL)?;
     }
 
     Ok(HwDataAParams {
         period_ms,
-        ppm_filter_tc_periods: pwr.ppm_filter_time_constant_ms / period_ms,
-        avg_power_filter_tc_periods: pwr.avg_power_filter_tc_ms / period_ms,
+        ppm_filter_tc_periods,
+        ppm_filter_tc_periods_x4,
+        ppm_filter_tc_clks,
+        avg_power_filter_tc_periods,
+        avg_power_filter_tc_periods_x4,
+        avg_power_filter_tc_clks,
+        avg_power_target_filter_tc_x4,
+        avg_power_target_filter_tc_xperiod,
+        avg_power_target_filter_tc_clks,
+        fast_die0_release_temp_cc,
+        fast_die0_prop_tgt_delta_cc,
+        se_filter_tc_ms,
+        se_filter_tc_1_ms,
+        se_filter_tc_clks,
+        se_filter_tc_1_clks,
         base_ps_scaled,
         max_ps_scaled,
         boost_ps_count,
@@ -299,11 +404,24 @@ fn validate_hwdata_b_params(dyncfg: &hw::DynConfig) -> Result<HwDataBParams> {
         }
     }
 
+    let num_frags = dyncfg
+        .id
+        .num_frags
+        .checked_mul(dyncfg.id.num_clusters)
+        .ok_or(EINVAL)?;
+    let num_cores = dyncfg
+        .id
+        .num_cores
+        .checked_mul(dyncfg.id.num_clusters)
+        .ok_or(EINVAL)?;
+
     Ok(HwDataBParams {
         base_ps,
         base_freq,
         max_pstate: (pwr.perf_states.len() - 1) as u32,
         boost_step,
+        num_frags,
+        num_cores,
     })
 }
 
@@ -340,12 +458,27 @@ fn validate_globals_params(
     if period_ms == 0 {
         return Err(EINVAL);
     }
+    let avg_power_filter_tc_periods = pwr.avg_power_filter_tc_ms / period_ms;
+    if avg_power_filter_tc_periods == 0 || pwr.avg_power_target_filter_tc == 0 {
+        return Err(EINVAL);
+    }
     let max_ps_scaled = pwr.perf_max_pstate.checked_mul(100).ok_or(EINVAL)?;
+    let fast_die0_release_temp_cc = pwr
+        .fast_die0_release_temp
+        .checked_mul(100)
+        .ok_or(EINVAL)?;
+    let fast_die0_prop_tgt_delta_cc = pwr
+        .fast_die0_prop_tgt_delta
+        .checked_mul(100)
+        .ok_or(EINVAL)?;
     if pwr.power_zones.len() > MAX_POWER_ZONES {
         return Err(EINVAL);
     }
     for pz in &pwr.power_zones {
         pz.target.checked_sub(pz.target_offset).ok_or(EINVAL)?;
+        if pz.filter_tc == 0 {
+            return Err(EINVAL);
+        }
     }
     if let Some(tab) = cfg.global_tab {
         if tab.len() > MAX_GLOBAL_TAB {
@@ -355,8 +488,10 @@ fn validate_globals_params(
 
     Ok(GlobalsParams {
         period_ms,
-        avg_power_filter_tc_periods: pwr.avg_power_filter_tc_ms / period_ms,
+        avg_power_filter_tc_periods,
         max_ps_scaled,
+        fast_die0_release_temp_cc,
+        fast_die0_prop_tgt_delta_cc,
     })
 }
 
@@ -465,12 +600,7 @@ impl<'a> InitDataBuilder::ver<'a> {
     }
 
     /// Create an unknown T81xx-specific data structure.
-    fn t81xx_data(
-        cfg: &'static hw::HwConfig,
-        dyncfg: &'a hw::DynConfig,
-    ) -> impl Init<raw::T81xxData> {
-        let _perf_max_pstate = dyncfg.pwr.perf_max_pstate;
-
+    fn t81xx_data(cfg: &'static hw::HwConfig, _max_ps_scaled: u32) -> impl Init<raw::T81xxData> {
         pin_init::init_zeroed::<raw::T81xxData>().chain(move |_ret| {
             match cfg.chip_id {
                 0x8103 | 0x8112 => {
@@ -483,7 +613,7 @@ impl<'a> InitDataBuilder::ver<'a> {
                         _ret.unk_dac = f32!(0.38552);
                         _ret.unk_db8 = f32!(65536.0);
                         _ret.unk_dbc = f32!(13.56);
-                        _ret.max_pstate_scaled = 100 * _perf_max_pstate;
+                        _ret.max_pstate_scaled = _max_ps_scaled;
                     }
                 }
                 _ => (),
@@ -509,15 +639,11 @@ impl<'a> InitDataBuilder::ver<'a> {
             let period_ms = params.period_ms;
             let period_s = F32::from(period_ms) / f32!(1000.0);
             let ppm_filter_tc_periods = params.ppm_filter_tc_periods;
-            #[ver(V >= V13_0B4)]
-            let ppm_filter_tc_ms_rounded = ppm_filter_tc_periods * period_ms;
             let ppm_filter_a = f32!(1.0) / ppm_filter_tc_periods.into();
             let perf_filter_a = f32!(1.0) / pwr.perf_filter_time_constant.into();
             let perf_filter_a2 = f32!(1.0) / pwr.perf_filter_time_constant2.into();
             let avg_power_target_filter_a = f32!(1.0) / pwr.avg_power_target_filter_tc.into();
             let avg_power_filter_tc_periods = params.avg_power_filter_tc_periods;
-            #[ver(V >= V13_0B4)]
-            let avg_power_filter_tc_ms_rounded = avg_power_filter_tc_periods * period_ms;
             let avg_power_filter_a = f32!(1.0) / avg_power_filter_tc_periods.into();
             let pwr_filter_a = f32!(1.0) / pwr.pwr_filter_time_constant.into();
 
@@ -525,12 +651,7 @@ impl<'a> InitDataBuilder::ver<'a> {
             let max_ps_scaled = params.max_ps_scaled;
             let boost_ps_count = params.boost_ps_count;
 
-            #[allow(unused_variables)]
-            let base_clock_khz = cfg.base_clock_hz / 1000;
             let v_clocks_per_period = pwr.pwr_sample_period_aic_clks;
-
-            #[allow(unused_variables)]
-            let clocks_per_period_coarse = cfg.base_clock_hz / 1000 * period_ms;
 
             Ok(try_init!(raw::HwDataA::ver {
                     clocks_per_period: v_clocks_per_period,
@@ -556,7 +677,7 @@ impl<'a> InitDataBuilder::ver<'a> {
                     max_pstate_scaled_2: max_ps_scaled,
                     max_power_2: pwr.max_power_mw,
                     max_pstate_scaled_3: max_ps_scaled,
-                    ppm_filter_tc_periods_x4: ppm_filter_tc_periods * 4,
+                    ppm_filter_tc_periods_x4: params.ppm_filter_tc_periods_x4,
                     ppm_filter_a_neg: f32!(1.0) - ppm_filter_a,
                     ppm_filter_a: ppm_filter_a,
                     ppm_ki_dt: pwr.ppm_ki * period_s,
@@ -569,7 +690,7 @@ impl<'a> InitDataBuilder::ver<'a> {
                     cur_power_mw_2: 0x0,
                     ppm_filter_tc_ms: pwr.ppm_filter_time_constant_ms,
                     #[ver(V >= V13_0B4)]
-                    ppm_filter_tc_clks: ppm_filter_tc_ms_rounded * base_clock_khz,
+                    ppm_filter_tc_clks: params.ppm_filter_tc_clks,
                     perf_tgt_utilization: pwr.perf_tgt_utilization,
                     perf_boost_min_util: pwr.perf_boost_min_util,
                     perf_boost_ce_step: pwr.perf_boost_ce_step,
@@ -605,7 +726,7 @@ impl<'a> InitDataBuilder::ver<'a> {
                     fast_die0_sensor_mask: U64(cfg.fast_sensor_mask[0]),
                     #[ver(G >= G14X)]
                     fast_die1_sensor_mask: U64(cfg.fast_sensor_mask[1]),
-                    fast_die0_release_temp_cc: 100 * pwr.fast_die0_release_temp,
+                    fast_die0_release_temp_cc: params.fast_die0_release_temp_cc,
                     unk_87c: cfg.da.unk_87c,
                     unk_880: 0x4,
                     unk_894: f32!(1.0),
@@ -616,7 +737,7 @@ impl<'a> InitDataBuilder::ver<'a> {
                     pwr_min_duty_cycle_4: pwr.pwr_min_duty_cycle,
                     max_pstate_scaled_8: max_ps_scaled,
                     max_pstate_scaled_9: max_ps_scaled,
-                    fast_die0_prop_tgt_delta: 100 * pwr.fast_die0_prop_tgt_delta,
+                    fast_die0_prop_tgt_delta: params.fast_die0_prop_tgt_delta_cc,
                     unk_8cc: cfg.da.unk_8cc,
                     max_pstate_scaled_10: max_ps_scaled,
                     max_pstate_scaled_11: max_ps_scaled,
@@ -627,13 +748,11 @@ impl<'a> InitDataBuilder::ver<'a> {
                     max_power_6: pwr.max_power_mw,
                     avg_power_target_filter_a_neg: f32!(1.0) - avg_power_target_filter_a,
                     avg_power_target_filter_a: avg_power_target_filter_a,
-                    avg_power_target_filter_tc_x4: 4 * pwr.avg_power_target_filter_tc,
-                    avg_power_target_filter_tc_xperiod: period_ms * pwr.avg_power_target_filter_tc,
+                    avg_power_target_filter_tc_x4: params.avg_power_target_filter_tc_x4,
+                    avg_power_target_filter_tc_xperiod: params.avg_power_target_filter_tc_xperiod,
                     #[ver(V >= V13_0B4)]
-                    avg_power_target_filter_tc_clks: period_ms
-                        * pwr.avg_power_target_filter_tc
-                        * base_clock_khz,
-                    avg_power_filter_tc_periods_x4: 4 * avg_power_filter_tc_periods,
+                    avg_power_target_filter_tc_clks: params.avg_power_target_filter_tc_clks,
+                    avg_power_filter_tc_periods_x4: params.avg_power_filter_tc_periods_x4,
                     avg_power_filter_a_neg: f32!(1.0) - avg_power_filter_a,
                     avg_power_filter_a: avg_power_filter_a,
                     avg_power_ki_dt: pwr.avg_power_ki_only * period_s,
@@ -646,9 +765,9 @@ impl<'a> InitDataBuilder::ver<'a> {
                     max_power_8: pwr.max_power_mw,
                     avg_power_filter_tc_ms: pwr.avg_power_filter_tc_ms,
                     #[ver(V >= V13_0B4)]
-                    avg_power_filter_tc_clks: avg_power_filter_tc_ms_rounded * base_clock_khz,
+                    avg_power_filter_tc_clks: params.avg_power_filter_tc_clks,
                     max_pstate_scaled_14: max_ps_scaled,
-                    t81xx_data <- Self::t81xx_data(cfg, dyncfg),
+                    t81xx_data <- Self::t81xx_data(cfg, max_ps_scaled),
                     #[ver(V >= V13_0B4)]
                     unk_e10_0 <- {
                         let filter_a = f32!(1.0) / pwr.se_filter_time_constant.into();
@@ -679,16 +798,10 @@ impl<'a> InitDataBuilder::ver<'a> {
                             max_pstate_scaled_1: max_ps_scaled,
                             unk_9c: f32!(8000.0),
                             unk_a0: 1400,
-                            gpu_se_filter_time_constant_ms: pwr.se_filter_time_constant * period_ms,
-                            gpu_se_filter_time_constant_1_ms: pwr.se_filter_time_constant_1
-                                * period_ms,
-                            gpu_se_filter_time_constant_clks: U64((pwr.se_filter_time_constant
-                                * clocks_per_period_coarse)
-                                .into()),
-                            gpu_se_filter_time_constant_1_clks: U64((pwr
-                                .se_filter_time_constant_1
-                                * clocks_per_period_coarse)
-                                .into()),
+                            gpu_se_filter_time_constant_ms: params.se_filter_tc_ms,
+                            gpu_se_filter_time_constant_1_ms: params.se_filter_tc_1_ms,
+                            gpu_se_filter_time_constant_clks: U64(params.se_filter_tc_clks),
+                            gpu_se_filter_time_constant_1_clks: U64(params.se_filter_tc_1_clks),
                             unk_c4: f32!(65536.0),
                             unk_114: f32!(65536.0),
                             unk_124: 40,
@@ -755,8 +868,10 @@ impl<'a> InitDataBuilder::ver<'a> {
                         raw.power_zones[i].target = pz.target;
                         raw.power_zones[i].target_off =
                             pz.target.checked_sub(pz.target_offset).ok_or(EINVAL)?;
-                        raw.power_zones[i].filter_tc_x4 = 4 * pz.filter_tc;
-                        raw.power_zones[i].filter_tc_xperiod = period_ms * pz.filter_tc;
+                        raw.power_zones[i].filter_tc_x4 =
+                            pz.filter_tc.checked_mul(4).ok_or(EINVAL)?;
+                        raw.power_zones[i].filter_tc_xperiod =
+                            period_ms.checked_mul(pz.filter_tc).ok_or(EINVAL)?;
                         let filter_a = f32!(1.0) / pz.filter_tc.into();
                         raw.power_zones[i].filter_a = filter_a;
                         raw.power_zones[i].filter_a_neg = f32!(1.0) - filter_a;
@@ -868,12 +983,12 @@ impl<'a> InitDataBuilder::ver<'a> {
                     unk_504: 0x31,
                     unk_524: 0x1, // use_secure_cache_flush
                     unk_534: cfg.db.unk_534,
-                    num_frags: dyncfg.id.num_frags * dyncfg.id.num_clusters,
+                    num_frags: params.num_frags,
                     unk_554: 0x1,
                     uat_ttb_base: U64(dyncfg.uat_ttb_base),
                     gpu_core_id: cfg.gpu_core as u32,
                     gpu_rev_id: dyncfg.id.gpu_rev_id as u32,
-                    num_cores: dyncfg.id.num_cores * dyncfg.id.num_clusters,
+                    num_cores: params.num_cores,
                     max_pstate: params.max_pstate,
                     #[ver(V < V13_0B4)]
                     num_pstates: dyncfg.pwr.perf_states.len() as u32,
@@ -1055,9 +1170,9 @@ impl<'a> InitDataBuilder::ver<'a> {
                     avg_power_min_duty_cycle: pwr.avg_power_min_duty_cycle,
                     avg_power_target_filter_tc: pwr.avg_power_target_filter_tc,
                     unk_89bc: cfg.da.unk_8cc,
-                    fast_die0_release_temp: 100 * pwr.fast_die0_release_temp,
+                    fast_die0_release_temp: params.fast_die0_release_temp_cc,
                     unk_89c4: cfg.da.unk_87c,
-                    fast_die0_prop_tgt_delta: 100 * pwr.fast_die0_prop_tgt_delta,
+                    fast_die0_prop_tgt_delta: params.fast_die0_prop_tgt_delta_cc,
                     fast_die0_kp: pwr.fast_die0_proportional_gain,
                     fast_die0_ki_dt: pwr.fast_die0_integral_gain * period_s,
                     unk_89e0: 1,
@@ -1824,5 +1939,104 @@ mod tests {
             .push(make_pstate(1_000, &[1], 1_000), GFP_KERNEL)
             .unwrap();
         assert!(compute_shared2_curve_tables(&overflow_cfg, &small).is_err());
+    }
+
+    #[test]
+    fn hwdata_a_rejects_zero_filter_tcs_and_mul_overflows_with_u64_se_clks() {
+        let cfg = &hw::t8103::HWCONFIG;
+
+        // All 9 filter time constants must reject zero (avoiding +Inf/-Inf IIR coefficients).
+        let zero_cases: [fn(&mut hw::DynConfig); 9] = [
+            |d| d.pwr.ppm_filter_time_constant_ms = d.pwr.power_sample_period - 1,
+            |d| d.pwr.avg_power_filter_tc_ms = d.pwr.power_sample_period - 1,
+            |d| d.pwr.perf_filter_time_constant = 0,
+            |d| d.pwr.perf_filter_time_constant2 = 0,
+            |d| d.pwr.avg_power_target_filter_tc = 0,
+            |d| d.pwr.pwr_filter_time_constant = 0,
+            |d| d.pwr.se_filter_time_constant = 0,
+            |d| d.pwr.se_filter_time_constant_1 = 0,
+            |d| d.pwr.power_zones[0].filter_tc = 0,
+        ];
+        for mutate in zero_cases {
+            let mut bad = make_valid_dyncfg();
+            mutate(&mut bad);
+            assert!(validate_hwdata_a_params(cfg, &bad, 8).is_err());
+        }
+
+        // Checked u32 multiplications must reject overflow instead of panicking or wrapping.
+        let overflow_cases: [fn(&mut hw::DynConfig); 10] = [
+            |d| d.pwr.ppm_filter_time_constant_ms = u32::MAX,
+            |d| d.pwr.avg_power_filter_tc_ms = u32::MAX,
+            |d| d.pwr.avg_power_target_filter_tc = (u32::MAX / 4) + 1,
+            |d| d.pwr.avg_power_target_filter_tc = (u32::MAX / 24_000) + 1,
+            |d| d.pwr.fast_die0_release_temp = (u32::MAX / 100) + 1,
+            |d| d.pwr.fast_die0_prop_tgt_delta = (u32::MAX / 100) + 1,
+            |d| d.pwr.se_filter_time_constant = (u32::MAX / 10) + 1,
+            |d| d.pwr.se_filter_time_constant_1 = (u32::MAX / 10) + 1,
+            |d| d.pwr.power_zones[0].filter_tc = (u32::MAX / 4) + 1,
+            |d| d.pwr.power_zones[0].filter_tc = (u32::MAX / 10) + 1,
+        ];
+        for mutate in overflow_cases {
+            let mut bad = make_valid_dyncfg();
+            mutate(&mut bad);
+            assert!(validate_hwdata_a_params(cfg, &bad, 8).is_err());
+        }
+
+        // SE filter clock fields are U64 wire fields: values exceeding u32::MAX must widen
+        // cleanly in u64 without premature u32 truncation or overflow.
+        let mut wide = make_valid_dyncfg();
+        wide.pwr.se_filter_time_constant = 20_000;
+        wide.pwr.se_filter_time_constant_1 = 25_000;
+        let params = validate_hwdata_a_params(cfg, &wide, 8).unwrap();
+        let expected_coarse =
+            u64::from(cfg.base_clock_hz / 1000) * u64::from(wide.pwr.power_sample_period);
+        assert_eq!(params.se_filter_tc_ms, 200_000);
+        assert_eq!(params.se_filter_tc_1_ms, 250_000);
+        assert_eq!(params.se_filter_tc_clks, 20_000u64 * expected_coarse);
+        assert_eq!(params.se_filter_tc_1_clks, 25_000u64 * expected_coarse);
+        assert!(params.se_filter_tc_clks > u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn hwdata_b_and_globals_reject_mul_overflow_and_zero_filter_tcs() {
+        let cfg = &hw::t8103::HWCONFIG;
+
+        let valid = make_valid_dyncfg();
+        let b_params = validate_hwdata_b_params(&valid).unwrap();
+        assert_eq!((b_params.num_frags, b_params.num_cores), (8, 8));
+
+        let mut bad_frags = make_valid_dyncfg();
+        bad_frags.id.num_clusters = 2;
+        bad_frags.id.num_frags = (u32::MAX / 2) + 1;
+        assert!(validate_hwdata_b_params(&bad_frags).is_err());
+
+        let mut bad_cores = make_valid_dyncfg();
+        bad_cores.id.num_clusters = 2;
+        bad_cores.id.num_cores = (u32::MAX / 2) + 1;
+        assert!(validate_hwdata_b_params(&bad_cores).is_err());
+
+        let g_params = validate_globals_params(cfg, &valid).unwrap();
+        assert_eq!(g_params.fast_die0_release_temp_cc, 8_000);
+        assert_eq!(g_params.fast_die0_prop_tgt_delta_cc, 0);
+
+        let mut bad_g = make_valid_dyncfg();
+        bad_g.pwr.avg_power_filter_tc_ms = bad_g.pwr.power_sample_period - 1;
+        assert!(validate_globals_params(cfg, &bad_g).is_err());
+
+        let mut bad_g = make_valid_dyncfg();
+        bad_g.pwr.avg_power_target_filter_tc = 0;
+        assert!(validate_globals_params(cfg, &bad_g).is_err());
+
+        let mut bad_g = make_valid_dyncfg();
+        bad_g.pwr.power_zones[0].filter_tc = 0;
+        assert!(validate_globals_params(cfg, &bad_g).is_err());
+
+        let mut bad_g = make_valid_dyncfg();
+        bad_g.pwr.fast_die0_release_temp = (u32::MAX / 100) + 1;
+        assert!(validate_globals_params(cfg, &bad_g).is_err());
+
+        let mut bad_g = make_valid_dyncfg();
+        bad_g.pwr.fast_die0_prop_tgt_delta = (u32::MAX / 100) + 1;
+        assert!(validate_globals_params(cfg, &bad_g).is_err());
     }
 }
