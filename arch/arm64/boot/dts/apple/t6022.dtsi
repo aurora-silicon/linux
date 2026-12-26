@@ -23,6 +23,8 @@
 # define GPU_DIE_REPEAT(x) <x x>
 #endif
 
+#define APPLE_USE_PMP
+
 #include "t602x-common.dtsi"
 
 / {
@@ -378,23 +380,66 @@
 	power-domains = <&ps_afr>, <&ps_afr_die1>;
 };
 
+/*
+ * The PMP on die 0 serves both dies. Its request bits follow the order of the
+ * records in the ADT's iop-pmp-nub soc-device table, not their IDs: records
+ * 0x2d, 0x2e and 0x33 are DISPEXT4, DISPEXT5 and AVD1, die 1's first two
+ * external display coprocessors and its video decoder.
+ *
+ * No M2 Ultra has run with the PMP yet, and its displays and video decoders work
+ * without one: apple,no-ack makes their requests without waiting for the answer, so a
+ * PMP that does not acknowledge them cannot keep one from starting. Only the GPU,
+ * which needs the PMP's grant, waits.
+ */
+&pmp_report_dispext0 {
+	apple,no-ack;
+};
+
+&pmp_report_dispext1 {
+	apple,no-ack;
+};
+
+&pmp_report_avd_sys {
+	apple,no-ack;
+};
+
+&pmp_report_afnc4_ioa {
+	apple,no-ack;
+};
+
+&pmp_report_afnc5_ioa {
+	apple,no-ack;
+};
+
 &pmp_report {
-	pmp_report_dispext0_die1: report@1f {
+	pmp_report_dispext0_die1: report@2d {
 		compatible = "apple,t6020-pmp-v2-report-entry",
 			"apple,t6000-pmp-v2-report-entry";
-		reg = <0x1f>;
+		reg = <0x2d>;
 		label = "pmp-dispext0_die1";
 		#power-domain-cells = <0>;
+		apple,no-ack;
 		power-domains = <&ps_dispext0_cpu0_die1>;
 	};
 
-	pmp_report_dispext1_die1: report@20 {
+	pmp_report_dispext1_die1: report@2e {
 		compatible = "apple,t6020-pmp-v2-report-entry",
 			"apple,t6000-pmp-v2-report-entry";
-		reg = <0x20>;
+		reg = <0x2e>;
 		label = "pmp-dispext1_die1";
 		#power-domain-cells = <0>;
+		apple,no-ack;
 		power-domains = <&ps_dispext1_cpu0_die1>;
+	};
+
+	pmp_report_avd_sys_die1: report@33 {
+		compatible = "apple,t6020-pmp-v2-report-entry",
+			"apple,t6000-pmp-v2-report-entry";
+		reg = <0x33>;
+		label = "pmp-avd-sys_die1";
+		#power-domain-cells = <0>;
+		apple,no-ack;
+		power-domains = <&ps_avd_sys_die1>;
 	};
 };
 
