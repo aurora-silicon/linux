@@ -1931,6 +1931,55 @@ static void apple_nvme_test_remove_ioq_no_tag(struct kunit *test)
 	flush_work(&r->work);
 }
 
+struct apple_nvme_test_m5_freeze {
+	struct work_struct work;
+	struct apple_nvme *anv;
+	int depth_before;
+	int depth_after;
+};
+
+static void apple_nvme_test_m5_freeze_work(struct work_struct *work)
+{
+	struct apple_nvme_test_m5_freeze *f =
+		container_of(work, struct apple_nvme_test_m5_freeze, work);
+
+	f->depth_before = lockdep_depth(current);
+	apple_nvme_m5_freeze_admin(f->anv);
+	f->depth_after = lockdep_depth(current);
+}
+
+/*
+ * M5 suspend freezes admin_q inside an async PM workqueue and resume unfreezes
+ * it from another task. Freezing without an owner avoids leaking lockdep's
+ * queue usage lock out of the workqueue worker.
+ */
+static void apple_nvme_test_m5_admin_freeze_non_owner(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct apple_nvme_test_m5_freeze *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	ctx->anv->ctrl.admin_q = ctx->admin_q;
+	f->anv = ctx->anv;
+	INIT_WORK(&f->work, apple_nvme_test_m5_freeze_work);
+
+	queue_work(system_dfl_wq, &f->work);
+	flush_work(&f->work);
+
+	KUNIT_EXPECT_EQ(test, f->depth_after, f->depth_before);
+	KUNIT_EXPECT_EQ(test, ctx->admin_q->mq_freeze_depth, 1);
+#ifdef CONFIG_LOCKDEP
+	KUNIT_EXPECT_NE(test, debug_locks, 0);
+#endif
+
+	apple_nvme_m5_unfreeze_admin(ctx->anv);
+	KUNIT_EXPECT_EQ(test, ctx->admin_q->mq_freeze_depth, 0);
+#ifdef CONFIG_LOCKDEP
+	KUNIT_EXPECT_NE(test, debug_locks, 0);
+#endif
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
 	KUNIT_CASE(apple_nvme_test_shn_skip),
@@ -1961,6 +2010,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_suspend_waits_for_reset),
 	KUNIT_CASE(apple_nvme_test_refused_sleep_restarts),
 	KUNIT_CASE(apple_nvme_test_remove_ioq_no_tag),
+	KUNIT_CASE(apple_nvme_test_m5_admin_freeze_non_owner),
 	{}
 };
 
