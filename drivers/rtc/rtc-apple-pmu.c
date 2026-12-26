@@ -21,6 +21,7 @@
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <linux/nvmem-provider.h>
 #include <linux/workqueue.h>
 #endif
 
@@ -190,6 +191,12 @@ static int apple_pmu_rtc_offset(struct apple_pmu_rtc *rtc, s64 *ticks)
 	memcpy(&raw, value, bytes);
 	kfree(value);
 	offset = le64_to_cpu(raw);
+	/*
+	 * Nothing has been stored yet: the counter alone is the time since
+	 * the PMU first powered up, not the wall-clock time.
+	 */
+	if (!offset)
+		return -EINVAL;
 	if (rtc->hw->offset_in_seconds) {
 		if (offset > RTC_TIMESTAMP_END_9999 - U32_MAX)
 			return -ERANGE;
@@ -237,7 +244,8 @@ static int apple_pmu_rtc_set_time(struct device *dev, struct rtc_time *time)
 		return error;
 	offset = rtc_tm_to_time64(time) -
 		 (s64)((counter + BIT(APPLE_PMU_RTC_HZ_SHIFT - 1)) >> APPLE_PMU_RTC_HZ_SHIFT);
-	if (offset < 0 || offset > RTC_TIMESTAMP_END_9999 - U32_MAX)
+	/* Zero is the unset sentinel, so refuse to store it. */
+	if (offset <= 0 || offset > RTC_TIMESTAMP_END_9999 - U32_MAX)
 		return -ERANGE;
 	value = cpu_to_le64(offset);
 	error = nvmem_cell_write(rtc->offset, &value, sizeof(value));
@@ -524,7 +532,7 @@ static int apple_pmu_rtc_init_alarm(struct apple_pmu_rtc *rtc)
 		error = apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator), NULL);
 		if (!error)
 			return 0;
-		if (error != -ETIME && error != -ERANGE)
+		if (error != -ETIME && error != -ERANGE && error != -EINVAL)
 			return error;
 	}
 	return apple_pmu_rtc_stop_alarm(rtc);
@@ -832,6 +840,8 @@ struct apple_pmu_rtc_test_ctx {
 	struct device *dev;
 	struct apple_pmu_rtc *rtc;
 	u8 regs[0x100];
+	u8 nvmem[8];
+	struct nvmem_cell_lookup lookup;
 	int reg_error;
 	int reg_dev_error;
 	int irq_depth;
@@ -1206,6 +1216,151 @@ static void apple_pmu_rtc_test_suspend_alarm_due(struct kunit *test)
 	pm_suspend_clear_flags();
 }
 
+static int apple_pmu_rtc_test_nvmem_read(void *priv, unsigned int offset,
+					 void *val, size_t bytes)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = priv;
+
+	if (offset + bytes > sizeof(ctx->nvmem))
+		return -EINVAL;
+	memcpy(val, ctx->nvmem + offset, bytes);
+	return 0;
+}
+
+static int apple_pmu_rtc_test_nvmem_write(void *priv, unsigned int offset,
+					  void *val, size_t bytes)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = priv;
+
+	if (offset + bytes > sizeof(ctx->nvmem))
+		return -EINVAL;
+	memcpy(ctx->nvmem + offset, val, bytes);
+	return 0;
+}
+
+static void apple_pmu_rtc_test_del_lookup(void *data)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = data;
+
+	nvmem_del_cell_lookups(&ctx->lookup, 1);
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(apple_pmu_rtc_test_cell_put, nvmem_cell_put,
+			    struct nvmem_cell *);
+
+static struct apple_pmu_rtc_test_ctx *
+apple_pmu_rtc_test_setup_nvmem(struct kunit *test,
+			       const struct apple_pmu_rtc_hw *hw)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
+	struct nvmem_cell_info *cell;
+	struct nvmem_config cfg = {};
+	struct nvmem_device *nvmem;
+	struct device *provider;
+
+	memset(ctx->regs, 0, sizeof(ctx->regs));
+	ctx->rtc->hw = hw;
+	ctx->rtc->base = hw->base;
+
+	cell = kunit_kzalloc(test, sizeof(*cell), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cell);
+	cell->name = "rtc_offset";
+	cell->offset = 0;
+	cell->bytes = hw->offset_in_seconds ? 8 : 6;
+
+	provider = kunit_device_register(test, "apple-pmu-rtc-nvmem");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, provider);
+	cfg.dev = provider;
+	cfg.name = "apple-pmu-rtc-test";
+	cfg.id = NVMEM_DEVID_AUTO;
+	cfg.cells = cell;
+	cfg.ncells = 1;
+	cfg.ignore_wp = true;
+	cfg.reg_read = apple_pmu_rtc_test_nvmem_read;
+	cfg.reg_write = apple_pmu_rtc_test_nvmem_write;
+	cfg.size = sizeof(ctx->nvmem);
+	cfg.priv = ctx;
+
+	nvmem = devm_nvmem_register(provider, &cfg);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, nvmem);
+
+	ctx->lookup.nvmem_name = nvmem_dev_name(nvmem);
+	ctx->lookup.cell_name = "rtc_offset";
+	ctx->lookup.dev_id = dev_name(ctx->dev);
+	ctx->lookup.con_id = "rtc_offset";
+	nvmem_add_cell_lookups(&ctx->lookup, 1);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							apple_pmu_rtc_test_del_lookup,
+							ctx), 0);
+
+	ctx->rtc->offset = nvmem_cell_get(ctx->dev, "rtc_offset");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->rtc->offset);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							apple_pmu_rtc_test_cell_put,
+							ctx->rtc->offset), 0);
+	return ctx;
+}
+
+static void apple_pmu_rtc_test_unset_offset_tick(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx =
+		apple_pmu_rtc_test_setup_nvmem(test, &apple_pmu_rtc_abbey);
+	const struct apple_pmu_rtc_hw *hw = ctx->rtc->hw;
+	const time64_t now = 1700000000LL;
+	struct rtc_wkalrm alrm = { .enabled = 1 };
+	struct rtc_time tm = {};
+	u8 le[8];
+
+	put_unaligned_le64(1000ULL << APPLE_PMU_RTC_HZ_SHIFT, &ctx->regs[hw->counter]);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_read_time(ctx->dev, &tm), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_read_alarm(ctx->dev, &alrm), -EINVAL);
+	rtc_time64_to_tm(now, &alrm.time);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_set_alarm(ctx->dev, &alrm), -EINVAL);
+
+	/* Unset offset with a firmware-armed sentinel disarms instead of failing probe. */
+	ctx->regs[hw->control] = APPLE_PMU_RTC_ARM;
+	ctx->regs[hw->mask] = 0;
+	apple_pmu_rtc_test_set_alarm(ctx, 0xfffeae80U);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_init_alarm(ctx->rtc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs[hw->control] & APPLE_PMU_RTC_ARM, 0U);
+
+	/* Once a non-zero 48-bit 32768 Hz offset is stored, read_time() succeeds. */
+	put_unaligned_le64((u64)(now - 1000) << 15, le);
+	memcpy(ctx->nvmem, le, 6);
+	KUNIT_ASSERT_EQ(test, apple_pmu_rtc_read_time(ctx->dev, &tm), 0);
+	KUNIT_EXPECT_EQ(test, rtc_tm_to_time64(&tm), now);
+}
+
+static void apple_pmu_rtc_test_unset_offset_secs(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx =
+		apple_pmu_rtc_test_setup_nvmem(test, &apple_pmu_rtc_baku);
+	const struct apple_pmu_rtc_hw *hw = ctx->rtc->hw;
+	const time64_t now = 1700000000LL;
+	struct rtc_time tm = {};
+
+	put_unaligned_le64(1000ULL << APPLE_PMU_RTC_HZ_SHIFT, &ctx->regs[hw->counter]);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_read_time(ctx->dev, &tm), -EINVAL);
+
+	/* Unset offset with Baku's boot sentinel disarms instead of failing probe. */
+	ctx->regs[hw->control] = APPLE_PMU_RTC_ARM;
+	ctx->regs[hw->mask] = 0;
+	apple_pmu_rtc_test_set_alarm(ctx, 0xfffeae80U);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_init_alarm(ctx->rtc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs[hw->control] & APPLE_PMU_RTC_ARM, 0U);
+
+	/* set_time() refuses to store the zero unset sentinel. */
+	rtc_time64_to_tm(1000, &tm);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_set_time(ctx->dev, &tm), -ERANGE);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(ctx->nvmem), 0ULL);
+
+	/* Storing a valid wall-clock time makes read_time() succeed. */
+	rtc_time64_to_tm(now, &tm);
+	KUNIT_ASSERT_EQ(test, apple_pmu_rtc_set_time(ctx->dev, &tm), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmu_rtc_read_time(ctx->dev, &tm), 0);
+	KUNIT_EXPECT_EQ(test, rtc_tm_to_time64(&tm), now);
+}
+
 static struct kunit_case apple_pmu_rtc_test_cases[] = {
 	KUNIT_CASE(apple_pmu_rtc_test_lifo_teardown),
 	KUNIT_CASE(apple_pmu_rtc_test_register_fail_no_disable),
@@ -1213,6 +1368,8 @@ static struct kunit_case apple_pmu_rtc_test_cases[] = {
 	KUNIT_CASE(apple_pmu_rtc_test_release_irq_race),
 	KUNIT_CASE(apple_pmu_rtc_test_no_irq_lifecycle),
 	KUNIT_CASE(apple_pmu_rtc_test_suspend_alarm_due),
+	KUNIT_CASE(apple_pmu_rtc_test_unset_offset_tick),
+	KUNIT_CASE(apple_pmu_rtc_test_unset_offset_secs),
 	{}
 };
 
