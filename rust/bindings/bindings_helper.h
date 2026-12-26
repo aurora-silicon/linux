@@ -98,6 +98,7 @@
 #include <linux/phy.h>
 #include <linux/pid_namespace.h>
 #include <linux/platform_device.h>
+#include <linux/platform_profile.h>
 #include <linux/pm_opp.h>
 #include <linux/poll.h>
 #include <linux/property.h>
@@ -120,6 +121,7 @@
 #include <linux/suspend.h>
 #include <linux/sys_soc.h>
 #include <linux/task_work.h>
+#include <linux/thermal.h>
 #include <linux/tracepoint.h>
 #include <linux/usb.h>
 #include <linux/wait.h>

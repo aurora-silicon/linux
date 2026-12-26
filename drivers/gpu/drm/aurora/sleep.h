@@ -21,7 +21,6 @@ struct aurora_sleep_peer {
 	struct apple_mbox *mbox;
 };
 
-struct aurora_clpc_ctx;
 struct device;
 
 typedef ssize_t (*aurora_stage_a_show_fn)(void *ctx, char *buf, size_t cap);
@@ -45,7 +44,6 @@ int aurora_shim_sleep_power_auto_on(struct device *dev, u32 saved);
 int aurora_shim_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu);
 bool aurora_shim_stage_a_supported(struct device *dev, u32 flags,
 				   const struct aurora_sleep_peer *peers);
-void aurora_shim_clpc_quiesce(struct aurora_clpc_ctx *ctx);
 void aurora_shim_stage_a_sysfs_unregister(struct device *dev);
 int aurora_shim_sleep_pmp_restore(struct device *dev, bool required);
 void *aurora_shim_sleep_commit_prepare(struct device *dev, u32 flags,
