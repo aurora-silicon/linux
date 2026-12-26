@@ -1141,12 +1141,15 @@ impl sched::JobImpl for QueueJob::ver {
             if let Some(err) = post_commit_err {
                 dev_err!(
                     job.dev.as_ref(),
-                    "QueueJob {}: Post-commit doorbell failed: {:?}\n",
+                    "QueueJob {}: Post-commit submission failed: {:?}\n",
                     job.id,
                     err
                 );
             }
             if gpu.is_crashed() {
+                if post_commit_err.is_some() {
+                    gpu.fail_all_workqueues();
+                }
                 if had_frag {
                     if let Some(sj) = job.sj_frag.as_ref() {
                         sj.fail_all(workqueue::WorkError::NoDevice);

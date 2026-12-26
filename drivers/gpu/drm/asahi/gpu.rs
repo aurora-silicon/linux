@@ -1978,6 +1978,11 @@ impl GpuManager::ver {
     pub(crate) fn run_job(&self, job: workqueue::JobSubmission::ver<'_>) -> Result {
         mod_dev_dbg!(self.dev, "GPU: run_job\n");
 
+        if self.is_crashed() {
+            job.abort_with_error(workqueue::WorkError::NoDevice);
+            return Err(ENODEV);
+        }
+
         let pipe_type = job.pipe_type();
         mod_dev_dbg!(self.dev, "GPU: run_job: pipe_type={:?}\n", pipe_type);
 
@@ -1988,16 +1993,36 @@ impl GpuManager::ver {
         };
 
         let index: usize = job.priority() as usize;
-        let mut pipe = pipes.get(index).ok_or(EIO)?.lock();
+        let Some(pipe) = pipes.get(index) else {
+            job.abort_with_error(workqueue::WorkError::Unknown);
+            return Err(EIO);
+        };
+        let mut pipe = pipe.lock();
 
         mod_dev_dbg!(self.dev, "GPU: run_job: run()\n");
-        job.run(&mut pipe);
+        if let Err(err) = job.run(&mut pipe) {
+            self.crashed.store(true, Ordering::Release);
+            dev_err!(
+                self.dev.as_ref(),
+                "GPU: pipe {:?} TX send failed ({:?}), marking GPU crashed\n",
+                pipe_type,
+                err
+            );
+            return Err(err);
+        }
         mod_dev_dbg!(self.dev, "GPU: run_job: ring doorbell\n");
 
         self.ring_doorbell(MSG_TX_DOORBELL | pipe_type as u64 | ((index as u64) << 2))?;
         mod_dev_dbg!(self.dev, "GPU: run_job: done\n");
 
         Ok(())
+    }
+
+    /// Fail all active workqueues after the GPU has been marked crashed.
+    ///
+    /// Callers must not hold any `WorkQueue::inner` lock.
+    pub(crate) fn fail_all_workqueues(&self) {
+        self.event_manager.fail_all(workqueue::WorkError::NoDevice);
     }
 
     pub(crate) fn track_queued_job(self: &Arc<GpuManager::ver>) -> Result<QueuedJobGuard> {
@@ -2190,7 +2215,7 @@ impl GpuManager::ver {
         let mut guard = self.rtkit.lock();
         let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
         self.sleep_gate(rtk.as_mut())?;
-        let token = txch.device_control.send(msg);
+        let token = txch.device_control.send(msg)?;
         rtk.send_message(EP_DOORBELL, MSG_TX_DOORBELL | DOORBELL_DEVCTRL)?;
         Ok(token)
     }
@@ -2240,7 +2265,7 @@ impl Gpu for GpuManager::ver {
     fn init(&self) -> Result {
         self.tx_channels.lock().device_control.send(
             &fw::channels::DeviceControlMsg::ver::Initialize(Default::default()),
-        );
+        )?;
 
         let initdata = self.initdata.gpu_va().get();
         let mut guard = self.rtkit.lock();
@@ -3105,7 +3130,7 @@ impl GpuManager::ver {
             txch.device_control.reset();
             txch.device_control.send(
                 &fw::channels::DeviceControlMsg::ver::Initialize(Default::default()),
-            )
+            )?
         };
         mem::sync();
 
@@ -3610,7 +3635,7 @@ impl GpuManager for GpuManager::ver {
             let mut guard = self.rtkit.lock();
             let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
             self.sleep_gate(rtk.as_mut())?;
-            let token = fwctl.send(&msg);
+            let token = fwctl.send(&msg)?;
             rtk.send_message(EP_DOORBELL, MSG_FWCTL)?;
             token
         };

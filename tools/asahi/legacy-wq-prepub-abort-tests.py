@@ -72,7 +72,7 @@ def build_harness(mutation=None):
     # Structural assertions against the real production source files before extraction.
     wq_job_drop = extract_item(wq_src, 'impl Drop for Job::ver {')
     wq_sub_drop = extract_item(wq_src, "impl<'a> Drop for JobSubmission::ver<'a> {")
-    wq_sub_run = extract_item(wq_src, 'pub(crate) fn run(mut self, channel: &mut channel::PipeChannel::ver) {')
+    wq_sub_run = extract_item(wq_src, 'pub(crate) fn run(mut self, channel: &mut channel::PipeChannel::ver) -> Result {')
     wq_job_submit = extract_item(wq_src, "pub(crate) fn submit(&mut self) -> Result<JobSubmission::ver<'_>> {")
     wq_event_info = extract_item(wq_src, 'pub(crate) fn event_info(&self) -> Option<QueueEventInfo::ver> {')
     q_job_impl = extract_item(queue_src, 'impl QueueJob::ver {')
