@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * External display blocks of the T604x: the external display processors and
+ * their mailboxes, and the display crossbars of ATC0-2. Every node is
+ * disabled. The board adds the wiring and the power it runs on, and describes
+ * what ATC3 is on it (t604x-atc3-dp.dtsi where it is the HDMI port's PHY).
+ */
+
+/ {
+	dcpext0: dcp@3a2e00000 {
+		compatible = "apple,t6041-dcpext", "apple,dcpext";
+		reg = <0x3 0xa2e00000 0x0 0x4000>,
+		      <0x3 0xa0000000 0x0 0x4000000>,
+		      <0x3 0xa2240000 0x0 0x10000>,
+		      <0x3 0xa23a8000 0x0 0x4000>,
+		      <0x3 0xa2800000 0x0 0x800000>;
+		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
+		mboxes = <&dcpext0_mbox>;
+		mbox-names = "mbox";
+		iommus = <&dcpext0_dart 23>;
+		apple,hdcp-channels = <7 8>;
+		/* guessed: the internal DCP uses 0x20000, J700 DISPEXT0 is +0x8000 */
+		apple,bw-scratch = <&pmgr_dcp 0 4 0x28000>;
+		/* firmware Disp_Index, the dual-pipe endpoint ID */
+		apple,dcp-endpoint = <1>;
+		/* the only pipe that can be the primary of a two-pipe display */
+		apple,typec-hybrid-first;
+		status = "disabled";
+
+		dispext0_piodma: piodma {
+			iommus = <&dispext0_dart 16>;
+		};
+	};
+
+	dcpext0_mbox: mailbox@3a2e08000 {
+		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0xa2e08000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1218 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1219 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1220 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1221 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		status = "disabled";
+	};
+
+	dcpext1: dcp@602e00000 {
+		compatible = "apple,t6041-dcpext", "apple,dcpext";
+		reg = <0x6 0x02e00000 0x0 0x4000>,
+		      <0x6 0x00000000 0x0 0x4000000>,
+		      <0x6 0x02240000 0x0 0x10000>,
+		      <0x6 0x023a8000 0x0 0x4000>,
+		      <0x6 0x02800000 0x0 0x800000>;
+		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
+		mboxes = <&dcpext1_mbox>;
+		mbox-names = "mbox";
+		iommus = <&dcpext1_dart 23>;
+		apple,hdcp-channels = <9 10>;
+		/* guessed, as dcpext0 */
+		apple,bw-scratch = <&pmgr_dcp 0 4 0x30000>;
+		apple,dcp-endpoint = <2>;
+		status = "disabled";
+
+		dispext1_piodma: piodma {
+			iommus = <&dispext1_dart 16>;
+		};
+	};
+
+	dcpext1_mbox: mailbox@602e08000 {
+		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x6 0x02e08000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1290 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1291 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1292 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1293 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		status = "disabled";
+	};
+
+	/* Display crossbars (ADT atcN-dpxbar, atc-dpxbar,t604x). */
+	atcphy0_xbar: mux@38324c000 {
+		compatible = "apple,t6041-display-crossbar";
+		reg = <0x3 0x8324c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc0_usb>;
+		status = "disabled";
+	};
+
+	atcphy1_xbar: mux@38b24c000 {
+		compatible = "apple,t6041-display-crossbar";
+		reg = <0x3 0x8b24c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc1_usb>;
+		status = "disabled";
+	};
+
+	atcphy2_xbar: mux@39324c000 {
+		compatible = "apple,t6041-display-crossbar";
+		reg = <0x3 0x9324c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc2_usb>;
+		status = "disabled";
+	};
+};

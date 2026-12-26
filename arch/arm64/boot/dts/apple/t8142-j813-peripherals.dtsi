@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+
+#include "t8142-laptop.dtsi"
+
+/ {
+	led-controller {
+		led-0 {
+			default-state = "keep";
+		};
+	};
+};
+
+&pmgr {
+	/* As on T8140: up to the ISP17a slots at +0x4000..+0x4060. */
+	reg = <3 0x80700000 0 0x14000>;
+	status = "okay";
+};
+
+&mtp_dart {
+	reg = <3 0x94800000 0 0xc000>;
+	/delete-property/ reg-names;
+};

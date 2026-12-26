@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * MacBook Pro (14-inch, M4 Pro)
+ *
+ * target-type: J614s
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t6040.dtsi"
+#include "t604x-j614-j616.dtsi"
+
+/ {
+	compatible = "apple,j614s", "apple,t6040", "apple,arm-platform";
+	model = "Apple MacBook Pro (14-inch, M4 Pro)";
+};
+
+/* ADT /arm-io/wlan module-instance */
+&wifi0 {
+	brcm,board-type = "apple,mriya";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,mriya";
+};
+
+&smc {
+	apple,sleep-wake-type;
+	/* VDD_CIO: bit 8 set, bit 0 keeps port 0's CIO rail powered across sleep. */
+	apple,sleep-pmvc = <0x101>;
+};
+
+&panel {
+	compatible = "apple,panel-j614", "apple,panel-mini-led", "apple,panel";
+	width-mm = <302>;
+	height-mm = <196>;
+	adj-height-mm = <189>;
+};
+
+&aop_audio {
+	apple,chassis-name = "J614";
+};
+
+/*
+ * The speakers, as on the J616s: the same six amps, slots and frame (the
+ * boot loader copies each amp's ADT speaker-config row). Playback waits for
+ * a protection lease, which speakerguardd v2 takes only after compiling and
+ * self-checking this Mac's own tuning; the legacy protection has no J614
+ * profile, so without v2 the amps stay at the kernel's floor.
+ */
+&sound {
+	compatible = "apple,j614-macaudio", "apple,macaudio";
+	model = "MacBook Pro J614";
+};
+
+&sound_jack {
+	compatible = "apple,j614-macaudio-jack", "apple,macaudio";
+	model = "MacBook Pro J614 Jack";
+};
+
+&mtp_mt {
+	firmware-name = "apple/tpmtfw-j614s.bin";
+};
+
+/*
+ * Per-device factory data from this Mac's own iBoot system container: the
+ * sealed calibration and the sealed root key.
+ */
+&mesa {
+	firmware-name = "apple/mesacal-j614s.bin", "apple/msrk-j614s.bin";
+};
+
+/* The loader reserves this boot's ISP firmware before enabling the camera. */
+&isp {
+	status = "disabled";
+};
+
+/ {
+	reserved-memory {
+		isp_fw_text: isp-firmware-text { };
+		isp_fw_data: isp-firmware-data { };
+	};
+};
+
+&isp_dart0 {
+	status = "disabled";
+};
+
+&isp_dart1 {
+	status = "disabled";
+};
+
+&isp_dart2 {
+	status = "disabled";
+};
+
+#include "t6040-j614s-extdisp-hdmi.dtsi"
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

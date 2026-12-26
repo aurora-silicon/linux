@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config WLAN_VENDOR_APPLE
+	bool "Apple wireless devices"
+	default y
+	help
+	  Support for Apple's wireless network devices.
+
+if WLAN_VENDOR_APPLE
+config APPLE_CENTAURI
+	tristate "Apple N1 Centauri Wi-Fi on T8142 and T8152 (experimental)"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on PCI && CFG80211
+	depends on MFD_MACSMC
+	select FW_LOADER
+	help
+	  Experimental Wi-Fi support for the Apple N1 in Macs with a T8142 or
+	  T8152 (J813, J815, J873g, J804 and J833ct). The driver starts the N1's
+	  firmware when it probes, then registers a cfg80211 station interface.
+
+	  The firmware image, which includes the per-device calibration, is not
+	  part of the kernel: it is loaded from apple/centauri/ in the firmware
+	  directory. Bluetooth is a separate driver, BT_CENTAURI, which needs
+	  this one to start the firmware.
+
+	  With DEBUG_FS the driver also provides files to repeat the startup
+	  steps by hand, read its counters and keep the firmware's crash data.
+
+	  To build as a module, choose M; the module is apple_centauri.
+
+config APPLE_CENTAURI_KUNIT_TEST
+	bool "KUnit tests for the N1 Centauri Wi-Fi reply parsing" if !KUNIT_ALL_TESTS
+	depends on APPLE_CENTAURI && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests that pass statistics replies to the Centauri Wi-Fi
+	  reply handler and check the recorded counter lengths. They need no
+	  N1 hardware.
+
+	  If unsure, say N.
+
+config APPLE_CENTAURI_T6050
+	tristate "Apple N1 Centauri T6050 firmware and IPC transport"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on PCI && CFG80211 && PCIE_APPLE
+	select FW_LOADER
+	help
+	  Boot the N1 firmware on a T6050 host that provides root-port reset.
+	  The transport starts automatically from its device-tree firmware,
+	  platform and protocol properties. It binds only behind a T6050 host;
+	  the J813/J873 transport remains available independently.
+
+config APPLE_CENTAURI_T6050_KUNIT_TEST
+	bool "KUnit tests for the T6050 N1 transport and Wi-Fi checks" if !KUNIT_ALL_TESTS
+	depends on APPLE_CENTAURI_T6050 && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests for the decision that lets a failed or stopped N1
+	  startup allow system sleep only when no boot DMA can be in flight.
+
+	  With APPLE_CENTAURI_T6050_WIFI, also build tests that pass connect
+	  requests to the T6050 Centauri Wi-Fi admission checks and compare
+	  the result: a network without security is admitted only for
+	  open-system or automatic authentication, contradictory security
+	  settings are refused, and 6 GHz stays limited to WPA3-Personal.
+
+	  They need no N1 hardware. If unsure, say N.
+
+config APPLE_CENTAURI_T6050_WIFI
+	bool "T6050 N1 Centauri cfg80211 station interface"
+	depends on APPLE_CENTAURI_T6050
+	default y
+	help
+	  Add scanning and station connections for the T6050 protocol profile.
+
+endif

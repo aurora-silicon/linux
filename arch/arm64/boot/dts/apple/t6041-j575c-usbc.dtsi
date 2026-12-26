@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * USB-C DisplayPort on the J575c's four back Type-C ports (typec0-3), driven
+ * by hpm0-3. The first three are as on the J614c and J616c: dcpext1, dcpext2
+ * and dcpext3 with a route to each port, so three USB-C displays run at the
+ * same time, one on each processor, beside HDMI on dcpext0. This file adds the
+ * fourth port to all three.
+ *
+ * The J575c ADT has atc0-3-dpxbar, dcpext2 and dcpext3 at the J616c's
+ * addresses (dcpext3 with interrupts +0x48, external-index 4, bwr-agent
+ * DISP_EXT3 slot 6, dp-switch-ufp-endpoint 3), and iBoot preloads and starts
+ * the processors here too. The adapters it was tested with negotiate pin
+ * assignment D, whose two DP lanes run on the USB3 PHY, so this needs
+ * t6041-j575c-usb3.dtsi.
+ *
+ * The processors, their DARTs, mailboxes, crossbars and Type-C routes are
+ * disabled: the display gate enables them once the boot loader has filled
+ * their firmware memory. A disabled route is no mode switch, so the ports then
+ * keep USB and PD as before.
+ */
+
+#include "t6041-j616c-usbc.dtsi"
+#include "t6041-j616c-usbc-dcpext2.dtsi"
+#include "t6041-j616c-usbc-dcpext3.dtsi"
+
+/* Crossbar state = 2 * dp-switch-ufp-endpoint + port (0), on every crossbar. */
+&dcpext1 {
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+	apple,typec-dptx-phys = <0 1 2 3>;
+	apple,typec-mux-indices = <2 2 2 2>;
+
+	typec-routes {
+		route@3 {
+			reg = <3>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec3: endpoint {
+					remote-endpoint = <&typec3_dcpext1>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext2 {
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+	apple,typec-dptx-phys = <0 1 2 3>;
+	apple,typec-mux-indices = <4 4 4 4>;
+
+	typec-routes {
+		route@3 {
+			reg = <3>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext2_typec3: endpoint {
+					remote-endpoint = <&typec3_dcpext2>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext3 {
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+	apple,typec-dptx-phys = <0 1 2 3>;
+	apple,typec-mux-indices = <6 6 6 6>;
+
+	typec-routes {
+		route@3 {
+			reg = <3>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext3_typec3: endpoint {
+					remote-endpoint = <&typec3_dcpext3>;
+				};
+			};
+		};
+	};
+};
+
+&typec3 {
+	ports {
+		port@3 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			reg = <3>;
+
+			typec3_dcpext1: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext1_typec3>;
+			};
+
+			typec3_dcpext2: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext2_typec3>;
+			};
+
+			typec3_dcpext3: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext3_typec3>;
+			};
+		};
+	};
+};
+
+&atcphy3 {
+	mode-switch;
+	orientation-switch;
+};
+
+/*
+ * Port controllers' system power state (S3 before sleep, S0 on wake),
+ * matching sibling T6041 boards in t6041-j614c-j616c.dtsi.
+ */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+};
+
+&hpm2 {
+	apple,sleep-ssps;
+};
+
+&hpm3 {
+	apple,sleep-ssps;
+};

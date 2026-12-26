@@ -1,0 +1,52 @@
+[
+    {
+        "EventCode": "0x01d4",
+        "EventName": "L1I_TLB_MISS_DEMAND",
+        "BriefDescription": "Instruction fetches that missed the L1 instruction TLB, prefetches not included."
+    },
+    {
+        "EventCode": "0x0404",
+        "EventName": "L1I_TLB_FILL",
+        "BriefDescription": "Translations filled into the L1 instruction TLB."
+    },
+    {
+        "EventCode": "0x0405",
+        "EventName": "L1D_TLB_FILL",
+        "BriefDescription": "Translations filled into the L1 data TLB."
+    },
+    {
+        "EventCode": "0x0407",
+        "EventName": "MMU_TABLE_WALK_INSTRUCTION",
+        "BriefDescription": "Memory requests of page table walks for instruction fetches."
+    },
+    {
+        "EventCode": "0x0408",
+        "EventName": "MMU_TABLE_WALK_DATA",
+        "BriefDescription": "Memory requests of page table walks for data accesses."
+    },
+    {
+        "EventCode": "0x040a",
+        "EventName": "L2_TLB_MISS_INSTRUCTION",
+        "BriefDescription": "Instruction fetches that missed the L2 TLB."
+    },
+    {
+        "EventCode": "0x040b",
+        "EventName": "L2_TLB_MISS_DATA",
+        "BriefDescription": "Loads and stores that missed the L2 TLB."
+    },
+    {
+        "EventCode": "0x05a0",
+        "EventName": "L1D_TLB_ACCESS",
+        "BriefDescription": "Loads and stores that looked up the L1 data TLB."
+    },
+    {
+        "EventCode": "0x05a1",
+        "EventName": "L1D_TLB_MISS",
+        "BriefDescription": "Loads and stores that missed the L1 data TLB."
+    },
+    {
+        "EventCode": "0x08c1",
+        "EventName": "L1D_TLB_MISS_NONSPEC",
+        "BriefDescription": "Retired loads and stores that missed the L1 data TLB."
+    }
+]

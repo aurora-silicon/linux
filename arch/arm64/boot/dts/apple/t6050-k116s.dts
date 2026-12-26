@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * MacBook Pro (16-inch PROLED XDR, M5 Pro, 2026)
+ *
+ * target-type: K116s (Mac17,12)
+ *
+ * Preliminary: described from the ADT only, not yet booted on the hardware.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
+#define T6050_ATC2_USB4_ROUTER
+/* ADT /arm-io/acio1: the left-front port's USB4/Thunderbolt router (t6050-k114-usb.dtsi) */
+#define T6050_ATC1_USB4_ROUTER
+/* The N1's firmware and this board's ADT board-id, for t6050-k114-k116.dtsi */
+#define T6050_K_N1_FIRMWARE	"apple/centauri/k116s-ftab.bin"
+#define T6050_K_BOARD_ID	0x16
+#include "t6050-k114-k116.dtsi"
+
+/ {
+	compatible = "apple,k116s", "apple,t6050", "apple,arm-platform";
+	model = "Apple MacBook Pro (16-inch PROLED XDR, M5 Pro, 2026)";
+};
+
+&mtp_multitouch {
+	firmware-name = "apple/tpmtfw-k116s.bin";
+};
+
+#define T6050_K116S
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-atc0-enable.dtsi) */
+#define T6050_ATC0_USB4_ROUTER
+#include "t6050-peripherals.dtsi"
+#include "t6050-media.dtsi"
+
+&pinctrl_ap {
+	/*
+	 * Pin 112 takes an SError when read, so only the pins a node names are
+	 * exposed: 80/81 (PCIe ports 0 and 1's PERST#), 106/107 (amp fault, amp
+	 * shutdown), 134/139 (jack codec interrupt, reset), 136/137 (speaker ID)
+	 * and 138 (Touch ID data ready).
+	 */
+	gpio-reserved-ranges = <0 80>, <82 24>, <108 26>, <135 1>, <140 81>;
+};
+
+/*
+ * PCIe port 0 (the N1) and port 1 (the SD card reader) are in t6050-k114-k116.dtsi.
+ * The reader's power is SMC pcIO output 2 (below).
+ */
+&port01 {
+	pwren-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;
+};
+
+/*
+ * The trackpad's AFE reset. The ADT names the SMC pcIO template (0x10000,
+ * 0x11c0000), the same line as SMC GPIO gp1c, active low, which gpio-macsmc
+ * drives; through the pcIO outputs the multi-touch interface never comes up.
+ * As on J714s: gp1c. The keyboard alias lets the loader fill the layout from
+ * the ADT.
+ *
+ * The SMC pcIO outputs this board drives, as pKW8('pcIO', lo, hi) templates
+ * written (hi << 32) | lo with the level in the low bits; this replaces the
+ * list of t6050-k114-k116.dtsi, without its trackpad AFE reset:
+ *   0 dp2hdmi_pwr_en (0x0, 0x1a0000) and 1 hdmi_pwr_en (0x800000, 0xf0000):
+ *     the HDMI converter's, as t6050-k114-usb.dtsi expects
+ *   2 sd_pwr_en (0x0, 0x190000): ADT pcie-sdreader function-sd_pwr_en (and
+ *     /pcie-sdreader-helper), the SD reader's power on PCIe port 1
+ */
+&smc_pcio {
+	apple,output-commands = /bits/ 64 <0x001a000000000000 0x000f000000800000
+					   0x0019000000000000>;
+};
+
+&mtp_hid {
+	apple,afe-reset-gpios = <&smc_gpio_low 28 GPIO_ACTIVE_LOW>;
+
+	keyboard: keyboard {
+	};
+
+	/*
+	 * The touchscreen's MTP interface. Its GPIO functions (reset, power, clock,
+	 * display sync) are not described yet, so the interface stays off until
+	 * they are, as a pending GPIO request from the firmware stalls the others.
+	 */
+	kiwi {
+		status = "disabled";
+	};
+};
+
+/ {
+	aliases {
+		keyboard = &keyboard;
+	};
+};
+
+/*
+ * The PMP (ADT pmp0, /chosen, /arm-io/pmgr), as on the J714s: iBoot loads its firmware and
+ * the driver starts it with these boot arguments and the firmware properties in the tunables
+ * file. Its report tells it which devices are on; the PMC honours its votes next to the CLPC.
+ * The AOP's audio firmware needs it too: its LEAP cluster enable goes through PMP-managed
+ * power domains (every AOP and AUDIO domain of this ADT is "no_ps"), and without the PMP it
+ * fails and the audio controller never reaches systemReady, so the audio service is not
+ * announced. The sensor services do not wait for it (the K114c announced its ALS without the PMP).
+ */
+&ps_pms {
+	status = "okay";
+};
+
+&ps_pmp {
+	status = "okay";
+};
+
+&ps_pms_sram {
+	status = "okay";
+};
+
+&pmp0_dart {
+	status = "okay";
+};
+
+&pmp0_mbox {
+	status = "okay";
+};
+
+&pmp0 {
+	/* ADT /chosen board-id, dram-vendor-id */
+	apple,board-id = <22>;
+	apple,dram-vendor-id = <1>;
+	/* ADT /arm-io/pmgr pmc, pmc-pmgr */
+	apple,pmc = <1>;
+	apple,pmc-pmgr = <63>;
+	status = "okay";
+};
+
+&pmp0_report {
+	status = "okay";
+};
+
+&pmc {
+	/* PMP, CLPC and AP agents, once the PMP runs */
+	apple,static-voters = <0 1 3>;
+	apple,pmp = <&pmp0>;
+	apple,pmp-voter = <0>;
+};
+
+#include "t6050-pro-pmp-tunables.dtsi"
+#include "t6050-pro-dram.dtsi"
+
+/* This board's own PMP properties, from the K116sAP 27.2 ADT */
+&pmp0 {
+	apple,tunable-agx-dvfs-state-voltages = [
+		7d 00 00 00 58 02 00 00 80 02 00 00 94 02 00 00
+		c6 02 00 00 d0 02 00 00 ee 02 00 00 07 03 00 00
+		25 03 00 00 4d 03 00 00 66 03 00 00 93 03 00 00
+		d9 03 00 00 01 04 00 00 7d 00 00 00 7d 00 00 00
+	];
+	apple,tunable-segment-ranges = [
+		00 00 50 84 02 00 00 00 00 00 00 01 00 00 00 00
+		00 00 50 84 02 00 00 00 00 60 05 00 03 00 00 00
+		00 60 55 84 02 00 00 00 00 60 05 01 00 00 00 00
+		00 60 55 84 02 00 00 00 00 b0 09 00 06 00 00 00
+		00 c0 d2 01 00 01 00 00 00 00 10 01 00 00 00 00
+		00 00 00 00 00 01 00 00 00 20 01 00 01 00 00 00
+	];
+	apple,tunable-uuid = [
+		37 46 38 41 43 45 44 35 2d 33 36 39 32 2d 33 33
+		32 38 2d 39 31 33 32 2d 44 31 30 41 32 41 45 46
+		35 36 41 33 00
+	];
+};
+
+#include "t6050-jack.dtsi"
+
+/*
+ * The AOP, its sensors and the microphone array (t6050-aop.dtsi). The chassis name is the
+ * microphone card's identity (AppleK116Mic).
+ */
+&aop_audio {
+	apple,chassis-name = "K116";
+};
+
+#include "t6050-aop.dtsi"
+
+/ {
+	sound: sound {
+		compatible = "apple,k116-macaudio", "apple,macaudio";
+		model = "MacBook Pro K116";
+		/* ADT audio-speaker function-speaker-id0 and -id1: gpio0 0x88, 0x89 */
+		speaker-id-gpios = <&pinctrl_ap 136 GPIO_ACTIVE_HIGH>,
+				   <&pinctrl_ap 137 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				/* T8152-style driver: DAI 0 is the jack ("cout"/"cin") back-end */
+				sound-dai = <&aop_audio 0>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
+};
+
+#include "t6050-sn012776-speakers.dtsi"
+
+/* The GPU, handed over by the boot loader */
+#include "t6050-k114-k116-gpu.dtsi"
+
+/* The internal panel, handed over by the boot loader */
+#include "t6050-k116-display.dtsi"
+
+/*
+ * As t6050-j714s.dts: the GPU on the PMP's GFX report entry (report@f, on ps_gfx), so the PMP
+ * is told the GPU is on only while it is powered. This board runs the PMP with its report
+ * (&pmp0_report above).
+ */
+&sgx {
+	power-domains = <&pmp0_gfx>;
+};
+
+#include "t6050-g17s-gpu-opp.dtsi"
+
+/*
+ * The camera: the T6050 ISP as J716c and J714s describe it. From the K116sAP ADT (27.2):
+ *  - isp0 reg[0] 0x380000000 (+ the arm-io range, 0x580000000) + 0x3ff0000 holds the windows
+ *    the include names; reg[1] 0x280900000 + 0x3f4 ends at the last ISP power state (0x3f0);
+ *    interrupts 513..516, 526; EIC mmio-wd-isp 0x5c3b50000 + 0x8000.
+ *  - dart-isp0: three instances at 0x5828c0000, 0x5828e0000 and 0x582900000 (0xc000 each),
+ *    the address filter at 0x5828d0000, interrupt 531, host streams 0 and 12 (sid), exclave
+ *    streams 4/5 and 8/9, remap 1, 6, 7, 10, 11, DAPF stream mask 0xcc3.
+ *  - pmgr: FAB9_SOC 0x398, ISP_SYS 0x3a0 and ISPSENS0 0x100 in the second register block
+ *    (0x280900000); ISP_CPU, ISP_FE, DPRX, ISP_SECURE, ISP_BE and ISP_CLR are devices 0xdc,
+ *    0xdd and 0xe1..0xe4 with no register of their own in the table, eight bytes per device
+ *    from ISP_SYS (0xda): 0x3b0, 0x3b8 and 0x3d8..0x3f0, the range the DAPF opens.
+ *  - two firmware segments, 0xc1c000 and 0x13d0000 bytes at DART address 0x10000000000.
+ * The firmware (uuid 980F533B-34EA-3FBA-878C-809F6AF57345) runs one "FrontRGB" IMX958 here,
+ * J714s's sensor. The sensor type is 0xbc and the connection scheme 0x10; the loader passes
+ * both. Everything stays disabled until the loader has reserved the firmware.
+ */
+#include "t6050-isp.dtsi"
+
+/*
+ * The CPU PMU the shared T6050 files turn on for every board (t6050-base.dtsi, measured on
+ * the J714s) is held back here until it has been tried on the K116s. To try it, remove
+ * this block.
+ */
+&cpu_pmu {
+	status = "disabled";
+};
+
+/* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
+#define T6050_TOUCHID_FIRMWARE	"apple/mesacal-k116s.bin", "apple/msrk-k116s.bin"
+#include "t6050-touchid.dtsi"
+
+/*
+ * The USB-C ports ATC1 and ATC2, the USB4 routers and the HDMI port (ATC3 on dcpext0), as on
+ * the other K boards.
+ */
+#include "t6050-k114-k116-usb.dtsi"
+#include "t6050-k114-usb.dtsi"
+
+/*
+ * The left ports' CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy0 and atc-phy1
+ * tunable_LN0/LN1_RX_TOP_CIO_DFLT (as J716c's ports), not the 14-inch boards' 0x200.
+ */
+&atc0_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
+};
+
+&atc1_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
+};
+
+/*
+ * Right port (ATC2): nub-spmi-a1 takes the first register window only, as on
+ * J714s.
+ */
+&nub_spmi_a1 {
+	reg = <0x2 0x8a1a8000 0x0 0x4000>;
+};
+
+/* Deep sleep, as on the K114s */
+#include "t6050-k114-k116-sleep.dtsi"
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
+};

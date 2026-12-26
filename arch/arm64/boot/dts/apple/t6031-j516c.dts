@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * MacBook Pro (16-inch, M3 Max, 16 CPU cores, Nov 2023)
+ *
+ * target-type: J516c
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t6031.dtsi"
+#include "t6031-dcp.dtsi"
+#include "t6031-dpaudio.dtsi"
+#include "t603x-j514-j516.dtsi"
+#include "qspi-nvram.dtsi"
+#include "t6031-spi1-nvram.dtsi"
+#include "t6031-j514c-j516c.dtsi"
+#include "t6031-hdmi.dtsi"
+
+/ {
+	compatible = "apple,j516c", "apple,t6031", "apple,arm-platform";
+	model = "Apple MacBook Pro (16-inch, M3 Max, 16 CPU cores, Nov 2023)";
+
+	aliases {
+		sep = &sep;
+	};
+};
+
+&t6031_sleep {
+	apple,debug-port = <&hpm0>;
+	apple,sleep-tested;
+	status = "okay";
+};
+
+/* macOS's Low Power Mode limits. The boot loader replaces them with this Mac's ADT values. */
+&clpc {
+	apple,low-power-frequency-max-mhz = <2808>;
+	apple,low-power-mw = <30000>;
+};
+
+&mtp_mt {
+	firmware-name = "apple/tpmtfw-j516c.bin";
+};
+
+&sep_dart {
+	/* Live J516c ADT /arm-io/dart-sep vm-base and vm-size. */
+	apple,dma-range = /bits/ 64 <0x10000004000 0x3ff00000>;
+	apple,dma-offset = /bits/ 64 <0x0>;
+	/* DART-SEP wake restore order for firmware 27.2. */
+	apple,sleep-restore = <0x210 0x0>, <0x20c 0x9e0001ff>,
+			      <0x220 0xf0f0f>, <0x224 0x80808>,
+			      <0x300 0x1>, <0x308 0x10000000>,
+			      <0x310 0x3fffffff>, <0x318 0x1>,
+			      <0x320 0x1f00000>, <0x328 0x1f0bfff>;
+	apple,sleep-restore-late = <0x80 0x0>, <0x228 0x3f3f3f3f>,
+				   <0x22c 0x1010101>, <0x104 0x0>;
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
+};
+
+/* Touch ID sensor (M3 Max ADT /arm-io/spi2/mesa; t6031-peripheral-buses.dtsi). */
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j516c.bin";
+	status = "okay";
+};
+
+&wifi0 {
+	brcm,board-type = "apple,jura";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,jura";
+};
+
+&dcp {
+	/* J516c on 27.2, A534 (system), A550, A534 (panel), A464 and A537. */
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
+	apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
+						   0x01 0x00 0x00 0x00>;
+
+	/* Panel dimensions from J516s, which has the same chassis. */
+	panel: panel {
+		compatible = "apple,panel-j516", "apple,panel-mini-led", "apple,panel";
+		width-mm = <346>;
+		height-mm = <223>;
+		adj-height-mm = <216>;
+		apple,max-brightness = <500>;
+	};
+};
+
+&framebuffer0 {
+	panel = <&panel>;
+	post-init-providers = <&panel>;
+};
+
+&aop_audio {
+	apple,chassis-name = "J516";
+};
+
+&sound {
+	compatible = "apple,j516-macaudio", "apple,j316-macaudio", "apple,macaudio";
+	model = "MacBook Pro J516";
+};
+
+
+#include "t603x-t604x-laptop-wake-reasons.dtsi"
+
+&smc {
+	apple,sleep-wake-type;
+	apple,sleep-low-pins = <25>;
+};
+
+&jack_codec {
+	cirrus,sleep-quiesce;
+};
+
+&speaker_left_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof2 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof2 {
+	ti,sleep-keep-sdz;
+};
+
+&hpm0 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm1 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm2 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm5 {
+	apple,irq-status-update;
+	apple,no-liquid-detection;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&mtp_hid {
+	actuator {
+		apple,sleep-report = /bits/ 8 <0x21 0x00>;
+	};
+};
+
+&dcpext0 {
+	/* J516c on 27.2, DCPEXT0's own A534, A550, and ext272 sleep power. */
+	apple,ext-idle-power = <&dispext_power 0xab4 0xad8>;
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+};
+
+&ane0_dart0 {
+	status = "okay";
+};
+
+&ane0_dart1 {
+	status = "okay";
+};
+
+&ane0_dart2 {
+	status = "okay";
+};
+
+&ane0 {
+	status = "okay";
+};
+
+&aop {
+	apple,sleep-endpoints = <0x2b 0x2a 0x27 0x24 0x26 0x29 0x20 0x28 0x23 0x21 0x25 0x22>;
+	apple,wake-endpoints = <0x22 0x25 0x21 0x23 0x28 0x20 0x29 0x26 0x24 0x27 0x2a 0x2b>;
+};
+
+&smc_gpio {
+	/* NFC (0xe), WLAN (19) and the HDMI converter's two power lines (t6031-hdmi.dtsi). */
+	apple,output-templates = <0xe 0x00800000>, <0xf 0x00800000>,
+				 <19 0x00800000>, <0x1a 0>;
+};
+
+&nub_spmi {
+	apple,keep-pending-irqs;
+};
+
+&nub_spmi_a0 {
+	apple,keep-pending-irqs;
+};
+
+&nub_spmi_a1 {
+	apple,keep-pending-irqs;
+};
+
+&ps_atc0_usb {
+	apple,sleep-retained;
+};
+
+&ps_ans {
+	apple,sleep-retained;
+};
+
+&ps_apcie_st {
+	apple,sleep-retained;
+};
+
+&ps_apcie_sys_st {
+	apple,sleep-retained;
+};
+
+&ps_apcie_sys_st1 {
+	apple,sleep-retained;
+};
+
+&ps_apcie_ge {
+	apple,always-on;
+};
+
+&ps_apcie_sys_ge {
+	apple,always-on;
+};
+
+&ps_apcie_sys_gp {
+	apple,no-auto-pm;
+};
+
+&ps_spi2 {
+	apple,always-on;
+	apple,no-auto-pm;
+};
+
+&ps_i2c6 {
+	apple,always-on;
+	apple,no-auto-pm;
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

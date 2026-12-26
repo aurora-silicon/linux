@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The chip-level internal display and GPU (G17S) nodes of the J714s and J716s, for the
+ * boot loader's display and GPU handoff. Each board's t6050-<board>-gpu-panel.dtsi
+ * includes this and adds its panel. Everything here stays disabled: the loader
+ * checks the ADT and the live DCP, DART and GPU firmware state, publishes the
+ * DCP's firmware properties and fills the GPU reservations, and only then
+ * enables the nodes, the GPU last. A loader without the handoff, or one whose
+ * checks fail, leaves the boot framebuffer to simpledrm and the GPU off.
+ *
+ * Values are from the J714sAP 27.0 ADT (dcp, dart-dcp, dart-disp0, sgx, gfx-asc,
+ * gfx1-asc, pmgr) and the GPU firmware's own boot arguments (dArW, the two ASC
+ * wrappers). The J716sAP 27.2 ADT has the same sgx, gfx-asc, gfx1-asc, dart-dcp
+ * and dart-disp0 values.
+ */
+
+/ {
+	aliases {
+		/* The loader writes apple,notch-height into the "dcp" alias */
+		dcp = &dcp;
+		disp0 = &display;
+	};
+
+	/* As on t6050-ultra.dtsi, with the internal display's DART (disp0, SID 0) */
+	display: display-subsystem {
+		compatible = "apple,display-subsystem";
+		iommus = <&disp0_dart 0>;
+		status = "disabled";
+	};
+};
+
+/* ADT dart-dcp and dart-disp0: vm-base 1 TiB, vm-size 3 TiB */
+&dcp_dart {
+	apple,dma-range = <0x100 0x0 0x300 0x0>;
+};
+
+&disp0_dart {
+	apple,dma-range = <0x100 0x0 0x300 0x0>;
+};
+
+#include "t6050-gpu.dtsi"
+
+/* Placeholders for the ranges the loader fills in */
+&gpu_fw_text {
+	reg = <0 0 0 0>;
+};
+
+&gpu_fw_data {
+	reg = <0 0 0 0>;
+};
+
+&uat_ttbs {
+	reg = <0 0 0 0>;
+};
+
+&uat_pagetables {
+	reg = <0 0 0 0>;
+};
+
+&uat_l2_pagetables {
+	reg = <0 0 0 0>;
+};
+
+&uat_handoff {
+	reg = <0 0 0 0>;
+};

@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/apple,t8132-gfx-tvm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple T8132 GFX TVM gate
+
+maintainers:
+  - Eryk Wieliczko <github@wieliczko.ninja>
+
+description: |
+  The T8132 GFX TVM enable bit must be set before powering the PMGR GFX
+  domain. It is described as a parent domain so the generic power-domain
+  framework orders power-on and power-off around PMGR and its consumers.
+  The primary resource ("gfx") covers the GFX control word; optional "dcs",
+  "disp", and "soc" resources cover the T8132 DCS, display, and SoC TVM
+  control and status windows (whose lookup tables are pre-loaded by iBoot).
+
+allOf:
+  - $ref: power-domain.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8122-gfx-tvm
+    then:
+      properties:
+        reg:
+          maxItems: 1
+        reg-names:
+          maxItems: 1
+  - oneOf:
+      - properties:
+          reg:
+            maxItems: 1
+          reg-names:
+            maxItems: 1
+      - properties:
+          reg:
+            minItems: 2
+            maxItems: 2
+          reg-names:
+            minItems: 2
+            maxItems: 2
+        required:
+          - reg-names
+      - properties:
+          reg:
+            minItems: 3
+            maxItems: 3
+          reg-names:
+            minItems: 3
+            maxItems: 3
+        required:
+          - reg-names
+      - properties:
+          reg:
+            minItems: 4
+            maxItems: 4
+          reg-names:
+            minItems: 4
+            maxItems: 4
+        required:
+          - reg-names
+
+properties:
+  compatible:
+    oneOf:
+      - const: apple,t8132-gfx-tvm
+      - items:
+          - const: apple,t8122-gfx-tvm
+          - const: apple,t8132-gfx-tvm
+
+  reg:
+    minItems: 1
+    maxItems: 4
+
+  reg-names:
+    minItems: 1
+    items:
+      - const: gfx
+      - const: dcs
+      - const: disp
+      - const: soc
+
+  '#power-domain-cells':
+    const: 0
+
+required:
+  - compatible
+  - reg
+  - '#power-domain-cells'
+
+additionalProperties: false

@@ -1,0 +1,447 @@
+{
+ "comment": "CPU and GPU core counts of every Mac variant. clusters (slots per die, in hardware order) come from the macOS 27.2 restore-image device trees (adt-collection extracted/27.2); cpu (cores enabled per cluster), gpu and memory_gbs from the Apple specification page in source, which gives totals: P cores are split evenly over the P clusters, as in every live device tree of adt-collection. The M6 iMac pages name Mac18,3 and Mac18,4; the image has one M6 iMac, j833ct (Mac18,2), so both are listed there. seen_running: public evidence of Linux on exactly that variant.",
+ "image": "27.2 (26B123)",
+ "socs": {
+  "t8103": {
+   "chip_id": "0x8103",
+   "name": "M1",
+   "dies": 1,
+   "clusters": [["E", 4], ["P", 4]],
+   "gpu_slots": 8,
+   "boards": {
+    "j274": [
+     {"cpu": [4, 4], "gpu": 8, "source": "https://support.apple.com/en-us/111894"}
+    ],
+    "j293": [
+     {"cpu": [4, 4], "gpu": 8, "source": "https://support.apple.com/en-us/111893"}
+    ],
+    "j313": [
+     {"cpu": [4, 4], "gpu": 7, "source": "https://support.apple.com/en-us/111883"},
+     {"cpu": [4, 4], "gpu": 8, "source": "https://support.apple.com/en-us/111883"}
+    ],
+    "j456": [
+     {"cpu": [4, 4], "gpu": 8, "source": "https://support.apple.com/en-us/111895"}
+    ],
+    "j457": [
+     {"cpu": [4, 4], "gpu": 7, "source": "https://support.apple.com/en-us/111895"}
+    ]
+   }
+  },
+  "t6000": {
+   "chip_id": "0x6000",
+   "name": "M1 Pro",
+   "dies": 1,
+   "clusters": [["E", 2], ["P", 4], ["P", 4]],
+   "gpu_slots": 16,
+   "boards": {
+    "j314s": [
+     {"cpu": [2, 3, 3], "gpu": 14, "source": "https://support.apple.com/en-us/111902"},
+     {"cpu": [2, 4, 4], "gpu": 14, "source": "https://support.apple.com/en-us/111902"},
+     {"cpu": [2, 4, 4], "gpu": 16, "source": "https://support.apple.com/en-us/111902"}
+    ],
+    "j316s": [
+     {"cpu": [2, 4, 4], "gpu": 16, "source": "https://support.apple.com/en-us/111901"}
+    ]
+   }
+  },
+  "t6001": {
+   "chip_id": "0x6001",
+   "name": "M1 Max",
+   "dies": 1,
+   "clusters": [["E", 2], ["P", 4], ["P", 4]],
+   "gpu_slots": 32,
+   "boards": {
+    "j314c": [
+     {"cpu": [2, 4, 4], "gpu": 24, "source": "https://support.apple.com/en-us/111902"},
+     {"cpu": [2, 4, 4], "gpu": 32, "source": "https://support.apple.com/en-us/111902"}
+    ],
+    "j316c": [
+     {"cpu": [2, 4, 4], "gpu": 24, "source": "https://support.apple.com/en-us/111901"},
+     {"cpu": [2, 4, 4], "gpu": 32, "source": "https://support.apple.com/en-us/111901"}
+    ],
+    "j375c": [
+     {"cpu": [2, 4, 4], "gpu": 24, "source": "https://support.apple.com/en-us/111900"},
+     {"cpu": [2, 4, 4], "gpu": 32, "source": "https://support.apple.com/en-us/111900"}
+    ]
+   }
+  },
+  "t6002": {
+   "chip_id": "0x6002",
+   "name": "M1 Ultra",
+   "dies": 2,
+   "clusters": [["E", 2], ["P", 4], ["P", 4]],
+   "gpu_slots": 64,
+   "boards": {
+    "j375d": [
+     {"cpu": [2, 4, 4, 2, 4, 4], "gpu": 48, "source": "https://support.apple.com/en-us/111900"},
+     {"cpu": [2, 4, 4, 2, 4, 4], "gpu": 64, "source": "https://support.apple.com/en-us/111900"}
+    ]
+   }
+  },
+  "t8112": {
+   "chip_id": "0x8112",
+   "name": "M2",
+   "dies": 1,
+   "clusters": [["E", 4], ["P", 4]],
+   "gpu_slots": 10,
+   "boards": {
+    "j413": [
+     {"cpu": [4, 4], "gpu": 8, "source": "https://support.apple.com/en-us/111867"},
+     {"cpu": [4, 4], "gpu": 10, "source": "https://support.apple.com/en-us/111867"}
+    ],
+    "j415": [
+     {"cpu": [4, 4], "gpu": 10, "source": "https://support.apple.com/en-us/111346"}
+    ],
+    "j473": [
+     {"cpu": [4, 4], "gpu": 10, "source": "https://support.apple.com/en-us/111837"}
+    ],
+    "j493": [
+     {"cpu": [4, 4], "gpu": 10, "source": "https://support.apple.com/en-us/111869"}
+    ]
+   }
+  },
+  "t6020": {
+   "chip_id": "0x6020",
+   "name": "M2 Pro",
+   "dies": 1,
+   "clusters": [["E", 4], ["P", 4], ["P", 4]],
+   "gpu_slots": 20,
+   "boards": {
+    "j414s": [
+     {"cpu": [4, 3, 3], "gpu": 16, "source": "https://support.apple.com/en-us/111340"},
+     {"cpu": [4, 4, 4], "gpu": 19, "source": "https://support.apple.com/en-us/111340"}
+    ],
+    "j416s": [
+     {"cpu": [4, 4, 4], "gpu": 19, "source": "https://support.apple.com/en-us/111838"}
+    ],
+    "j474s": [
+     {"cpu": [4, 3, 3], "gpu": 16, "source": "https://support.apple.com/en-us/111837"},
+     {"cpu": [4, 4, 4], "gpu": 19, "source": "https://support.apple.com/en-us/111837"}
+    ]
+   }
+  },
+  "t6021": {
+   "chip_id": "0x6021",
+   "name": "M2 Max",
+   "dies": 1,
+   "clusters": [["E", 4], ["P", 4], ["P", 4]],
+   "gpu_slots": 40,
+   "boards": {
+    "j414c": [
+     {"cpu": [4, 4, 4], "gpu": 30, "source": "https://support.apple.com/en-us/111340"},
+     {"cpu": [4, 4, 4], "gpu": 38, "source": "https://support.apple.com/en-us/111340"}
+    ],
+    "j416c": [
+     {"cpu": [4, 4, 4], "gpu": 30, "source": "https://support.apple.com/en-us/111838"},
+     {"cpu": [4, 4, 4], "gpu": 38, "source": "https://support.apple.com/en-us/111838"}
+    ],
+    "j475c": [
+     {"cpu": [4, 4, 4], "gpu": 30, "source": "https://support.apple.com/en-us/111835"},
+     {"cpu": [4, 4, 4], "gpu": 38, "source": "https://support.apple.com/en-us/111835"}
+    ]
+   }
+  },
+  "t6022": {
+   "chip_id": "0x6022",
+   "name": "M2 Ultra",
+   "dies": 2,
+   "clusters": [["E", 4], ["P", 4], ["P", 4]],
+   "gpu_slots": 80,
+   "boards": {
+    "j475d": [
+     {"cpu": [4, 4, 4, 4, 4, 4], "gpu": 60, "source": "https://support.apple.com/en-us/111835"},
+     {"cpu": [4, 4, 4, 4, 4, 4], "gpu": 76, "source": "https://support.apple.com/en-us/111835"}
+    ],
+    "j180d": [
+     {"cpu": [4, 4, 4, 4, 4, 4], "gpu": 60, "source": "https://support.apple.com/en-us/111343"},
+     {"cpu": [4, 4, 4, 4, 4, 4], "gpu": 76, "source": "https://support.apple.com/en-us/111343"}
+    ]
+   }
+  },
+  "t8122": {
+   "chip_id": "0x8122",
+   "name": "M3",
+   "dies": 1,
+   "clusters": [["E", 4], ["P", 4]],
+   "gpu_slots": 10,
+   "boards": {
+    "j433": [
+     {"cpu": [4, 4], "gpu": 8, "source": "https://support.apple.com/en-us/117733"}
+    ],
+    "j434": [
+     {"cpu": [4, 4], "gpu": 10, "source": "https://support.apple.com/en-us/117734"}
+    ],
+    "j504": [
+     {"cpu": [4, 4], "gpu": 10, "source": "https://support.apple.com/en-us/117735"}
+    ],
+    "j613": [
+     {"cpu": [4, 4], "gpu": 8, "source": "https://support.apple.com/en-us/118551"},
+     {"cpu": [4, 4], "gpu": 10, "source": "https://support.apple.com/en-us/118551"}
+    ],
+    "j615": [
+     {"cpu": [4, 4], "gpu": 10, "source": "https://support.apple.com/en-us/118552"}
+    ]
+   }
+  },
+  "t6030": {
+   "chip_id": "0x6030",
+   "name": "M3 Pro",
+   "dies": 1,
+   "clusters": [["E", 6], ["P", 6]],
+   "gpu_slots": 18,
+   "boards": {
+    "j514s": [
+     {"cpu": [6, 5], "gpu": 14, "source": "https://support.apple.com/en-us/117736"},
+     {"cpu": [6, 6], "gpu": 18, "source": "https://support.apple.com/en-us/117736"}
+    ],
+    "j516s": [
+     {"cpu": [6, 6], "gpu": 18, "source": "https://support.apple.com/en-us/117737"}
+    ]
+   }
+  },
+  "t6031": {
+   "chip_id": "0x6031",
+   "name": "M3 Max",
+   "dies": 1,
+   "clusters": [["E", 4], ["P", 6], ["P", 6]],
+   "gpu_slots": 40,
+   "boards": {
+    "j514c": [
+     {"cpu": [4, 6, 6], "gpu": 40, "source": "https://support.apple.com/en-us/117736", "memory_gbs": 400}
+    ],
+    "j516c": [
+     {"cpu": [4, 6, 6], "gpu": 40, "source": "https://support.apple.com/en-us/117737", "memory_gbs": 400}
+    ]
+   }
+  },
+  "t6034": {
+   "chip_id": "0x6034",
+   "name": "M3 Max",
+   "dies": 1,
+   "clusters": [["E", 4], ["P", 6], ["P", 6]],
+   "gpu_slots": 40,
+   "boards": {
+    "j514m": [
+     {"cpu": [4, 5, 5], "gpu": 30, "source": "https://support.apple.com/en-us/117736", "memory_gbs": 300}
+    ],
+    "j516m": [
+     {"cpu": [4, 5, 5], "gpu": 30, "source": "https://support.apple.com/en-us/117737", "memory_gbs": 300}
+    ]
+   }
+  },
+  "t6032": {
+   "chip_id": "0x6032",
+   "name": "M3 Ultra",
+   "dies": 2,
+   "clusters": [["E", 4], ["P", 6], ["P", 6]],
+   "gpu_slots": 80,
+   "boards": {
+    "j575d": [
+     {"cpu": [4, 5, 5, 4, 5, 5], "gpu": 60, "source": "https://support.apple.com/en-us/122211"},
+     {"cpu": [4, 6, 6, 4, 6, 6], "gpu": 80, "source": "https://support.apple.com/en-us/122211"}
+    ]
+   }
+  },
+  "t8132": {
+   "chip_id": "0x8132",
+   "name": "M4",
+   "dies": 1,
+   "clusters": [["E", 6], ["P", 4]],
+   "gpu_slots": 10,
+   "boards": {
+    "j604": [
+     {"cpu": [6, 4], "gpu": 10, "source": "https://support.apple.com/en-us/121552"}
+    ],
+    "j623": [
+     {"cpu": [4, 4], "gpu": 8, "source": "https://support.apple.com/en-us/121556"}
+    ],
+    "j624": [
+     {"cpu": [6, 4], "gpu": 10, "source": "https://support.apple.com/en-us/121557"}
+    ],
+    "j713": [
+     {"cpu": [6, 4], "gpu": 8, "source": "https://support.apple.com/en-us/122209"},
+     {"cpu": [6, 4], "gpu": 10, "source": "https://support.apple.com/en-us/122209"}
+    ],
+    "j715": [
+     {"cpu": [6, 4], "gpu": 10, "source": "https://support.apple.com/en-us/122210"}
+    ],
+    "j773g": [
+     {"cpu": [6, 4], "gpu": 10, "source": "https://support.apple.com/en-us/121555"}
+    ]
+   }
+  },
+  "t6040": {
+   "chip_id": "0x6040",
+   "name": "M4 Pro",
+   "dies": 1,
+   "clusters": [["E", 4], ["P", 6], ["P", 6]],
+   "gpu_slots": 20,
+   "boards": {
+    "j614s": [
+     {"cpu": [4, 4, 4], "gpu": 16, "source": "https://support.apple.com/en-us/121553"},
+     {"cpu": [4, 5, 5], "gpu": 20, "source": "https://support.apple.com/en-us/121553"}
+    ],
+    "j616s": [
+     {"cpu": [4, 5, 5], "gpu": 20, "source": "https://support.apple.com/en-us/121554"}
+    ],
+    "j773s": [
+     {"cpu": [4, 4, 4], "gpu": 16, "source": "https://support.apple.com/en-us/121555"},
+     {"cpu": [4, 5, 5], "gpu": 20, "source": "https://support.apple.com/en-us/121555"}
+    ]
+   }
+  },
+  "t6041": {
+   "chip_id": "0x6041",
+   "name": "M4 Max",
+   "dies": 1,
+   "clusters": [["E", 4], ["P", 6], ["P", 6]],
+   "gpu_slots": 40,
+   "boards": {
+    "j614c": [
+     {"cpu": [4, 5, 5], "gpu": 32, "source": "https://support.apple.com/en-us/121553", "memory_gbs": 410},
+     {"cpu": [4, 6, 6], "gpu": 40, "source": "https://support.apple.com/en-us/121553", "memory_gbs": 546}
+    ],
+    "j616c": [
+     {"cpu": [4, 5, 5], "gpu": 32, "source": "https://support.apple.com/en-us/121554", "memory_gbs": 410},
+     {"cpu": [4, 6, 6], "gpu": 40, "source": "https://support.apple.com/en-us/121554", "memory_gbs": 546}
+    ],
+    "j575c": [
+     {"cpu": [4, 5, 5], "gpu": 32, "source": "https://support.apple.com/en-us/122211", "memory_gbs": 410},
+     {"cpu": [4, 6, 6], "gpu": 40, "source": "https://support.apple.com/en-us/122211", "memory_gbs": 546}
+    ]
+   }
+  },
+  "t8140": {
+   "chip_id": "0x8140",
+   "name": "A18 Pro",
+   "dies": 1,
+   "clusters": [["E", 4], ["P", 2]],
+   "gpu_slots": 6,
+   "gpu_board": "J700",
+   "boards": {
+    "j700": [
+     {"cpu": [4, 2], "gpu": 5, "source": "https://support.apple.com/en-us/126322", "extra": {"touch_id": false}},
+     {"cpu": [4, 2], "gpu": 5, "source": "https://support.apple.com/en-us/126322", "extra": {"touch_id": true}}
+    ]
+   }
+  },
+  "t8142": {
+   "chip_id": "0x8142",
+   "name": "M5",
+   "dies": 1,
+   "clusters": [["E", 6], ["P", 4]],
+   "gpu_slots": 10,
+   "gpu_board": "J813",
+   "boards": {
+    "j704": [
+     {"cpu": [6, 4], "gpu": 10, "source": "https://support.apple.com/en-us/125405"}
+    ],
+    "j813": [
+     {"cpu": [6, 4], "gpu": 8, "source": "https://support.apple.com/en-us/126320"},
+     {"cpu": [6, 4], "gpu": 10, "source": "https://support.apple.com/en-us/126320"}
+    ],
+    "j815": [
+     {"cpu": [6, 4], "gpu": 10, "source": "https://support.apple.com/en-us/126321"}
+    ]
+   }
+  },
+  "t6050-pro": {
+   "chip_id": "0x6050",
+   "name": "M5 Pro",
+   "dies": 1,
+   "clusters": [["M", 6], ["M", 6], ["P", 6]],
+   "gpu_slots": 20,
+   "gpu_board": "J714",
+   "boards": {
+    "j714s": [
+     {"cpu": [5, 5, 5], "gpu": 16, "source": "https://support.apple.com/en-us/126318"},
+     {"cpu": [6, 6, 6], "gpu": 20, "source": "https://support.apple.com/en-us/126318"}
+    ],
+    "k114s": [
+     {"cpu": [5, 5, 5], "gpu": 16, "source": "https://support.apple.com/en-us/148301"},
+     {"cpu": [6, 6, 6], "gpu": 20, "source": "https://support.apple.com/en-us/148301"}
+    ],
+    "j873s": [
+     {"cpu": [5, 5, 5], "gpu": 16, "source": "https://support.apple.com/en-us/128108"},
+     {"cpu": [6, 6, 6], "gpu": 20, "source": "https://support.apple.com/en-us/128108"}
+    ],
+    "j716s": [
+     {"cpu": [6, 6, 6], "gpu": 20, "source": "https://support.apple.com/en-us/126319"}
+    ],
+    "k116s": [
+     {"cpu": [6, 6, 6], "gpu": 20, "source": "https://support.apple.com/en-us/148302"}
+    ]
+   }
+  },
+  "t6050-max": {
+   "chip_id": "0x6050",
+   "name": "M5 Max",
+   "dies": 1,
+   "clusters": [["M", 6], ["M", 6], ["P", 6]],
+   "gpu_slots": 40,
+   "gpu_board": "J716C",
+   "boards": {
+    "j714c": [
+     {"cpu": [6, 6, 6], "gpu": 32, "source": "https://support.apple.com/en-us/126318", "memory_gbs": 460},
+     {"cpu": [6, 6, 6], "gpu": 40, "source": "https://support.apple.com/en-us/126318", "memory_gbs": 614}
+    ],
+    "k114c": [
+     {"cpu": [6, 6, 6], "gpu": 32, "source": "https://support.apple.com/en-us/148301", "memory_gbs": 460},
+     {"cpu": [6, 6, 6], "gpu": 40, "source": "https://support.apple.com/en-us/148301", "memory_gbs": 614}
+    ],
+    "j716c": [
+     {"cpu": [6, 6, 6], "gpu": 32, "source": "https://support.apple.com/en-us/126319", "memory_gbs": 460},
+     {"cpu": [6, 6, 6], "gpu": 40, "source": "https://support.apple.com/en-us/126319", "memory_gbs": 614}
+    ],
+    "k116c": [
+     {"cpu": [6, 6, 6], "gpu": 32, "source": "https://support.apple.com/en-us/148302", "memory_gbs": 460},
+     {"cpu": [6, 6, 6], "gpu": 40, "source": "https://support.apple.com/en-us/148302", "memory_gbs": 614}
+    ],
+    "j775c": [
+     {"cpu": [6, 6, 6], "gpu": 32, "source": "https://support.apple.com/en-us/128107", "memory_gbs": 460},
+     {"cpu": [6, 6, 6], "gpu": 40, "source": "https://support.apple.com/en-us/128107", "memory_gbs": 614}
+    ]
+   }
+  },
+  "t6050-ultra": {
+   "chip_id": "0x6050",
+   "name": "M5 Ultra",
+   "dies": 2,
+   "clusters": [["M", 6], ["M", 6], ["P", 6]],
+   "gpu_slots": 80,
+   "gpu_board": "J775D",
+   "boards": {
+    "j775d": [
+     {"cpu": [5, 5, 5, 5, 5, 5], "gpu": 64, "source": "https://support.apple.com/en-us/128107"},
+     {"cpu": [6, 6, 6, 6, 6, 6], "gpu": 80, "source": "https://support.apple.com/en-us/128107"}
+    ]
+   }
+  },
+  "t8152": {
+   "chip_id": "0x8152",
+   "name": "M6",
+   "dies": 1,
+   "clusters": [["E", 6], ["P", 6]],
+   "gpu_slots": 12,
+   "gpu_board": "J873",
+   "boards": {
+    "j804": [
+     {"cpu": [6, 6], "gpu": 12, "source": "https://support.apple.com/en-us/148300"}
+    ],
+    "j873g": [
+     {"cpu": [6, 6], "gpu": 12, "source": "https://support.apple.com/en-us/128108"}
+    ],
+    "j833ct": [
+     {"cpu": [5, 5], "gpu": 10, "source": "https://support.apple.com/en-us/148298"},
+     {"cpu": [6, 6], "gpu": 12, "source": "https://support.apple.com/en-us/148299"}
+    ]
+   }
+  }
+ },
+ "seen_running": [
+  {"board": "k114s", "variant": "15c-16g", "source": "https://github.com/aurora-silicon/linux/pull/6848"},
+  {"board": "j775d", "variant": "30c-64g", "source": "https://github.com/aurora-silicon/linux/pull/4656"},
+  {"board": "j775d", "variant": "36c-80g", "source": "https://github.com/aurora-silicon/linux/pull/4952"},
+  {"board": "j873g", "variant": "12c-12g", "source": "https://github.com/aurora-silicon/linux/pull/5280"}
+ ]
+}

@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The T6050 laptops' left-back USB-C port (ATC0), next to MagSafe, enabled: USB 2/3, the PD
+ * controller (hpm0, SN201202x on nub-spmi-a0 at 0xc, port-number 1, acio-parent acio0), the
+ * USB4/Thunderbolt router and its PCIe tunnel, and its DisplayPort tunnels, as the left-front and
+ * right ports are. The nodes are in t6050-atc0.dtsi; the K114sAP and K116sAP ADTs have the
+ * J714sAP's values for every ATC0 node except the PHY's PLL calibration tables, which the boot
+ * loader exports for this machine, and the CIO RX_TOP tunables, which the board files set where
+ * they are known.
+ *
+ * This is also Apple's debug (DFU) port and the boot loader's debug link (the DockChannel
+ * console and, on request, its USB proxy). On a debug boot the boot loader keeps the port for
+ * the debug host and exports no PHY tables, so the PHY driver does not bind and the port stays
+ * as the loader left it. A peer Mac's VDMs reach the PD controller's own firmware either way.
+ */
+#include "t6050-atc0.dtsi"
+#include "t6050-atc0-dp-tunnel.dtsi"
+
+/ {
+	aliases {
+		atcphy0 = &atc0_phy;
+	};
+};
+
+&ps_atc0_common {
+	status = "okay";
+};
+
+&ps_atc0_usb_aon {
+	status = "okay";
+};
+
+&ps_atc0_usb {
+	status = "okay";
+};
+
+&ps_atc0_phymxwrap {
+	status = "okay";
+};
+
+&ps_atc0_cio {
+	status = "okay";
+};
+
+&ps_atc0_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc0_cio_usb {
+	status = "okay";
+};
+
+&ps_atc0_cio_auss {
+	status = "okay";
+};
+
+&ps_atc0_pcie {
+	status = "okay";
+};
+
+&atc0_phy_mbox {
+	status = "okay";
+};
+
+/* The boot loader decides per boot whether the port is the host's (see above) */
+&atc0_phy {
+	apple,guest-port-reserved;
+	status = "okay";
+};
+
+&usb0_dart {
+	status = "okay";
+};
+
+&usb0_dart1 {
+	status = "okay";
+};
+
+&usb_drd0 {
+	status = "okay";
+};
+
+&hpm0 {
+	status = "okay";
+};
+
+&acio0_mbox {
+	status = "okay";
+};
+
+&acio0 {
+	status = "okay";
+};
+
+&acio0_dart {
+	status = "okay";
+};
+
+&acio0_nhi {
+	status = "okay";
+};
+
+&acio0_pcie_tunnel {
+	status = "okay";
+};
+
+&apciec0_dart {
+	status = "okay";
+};
+
+&apciec0 {
+	status = "okay";
+};
+
+&atc0_dpxbar {
+	status = "okay";
+};
+
+/*
+ * The router's LSTX pin, AOP GPIO 77. Nothing else enables the AOP GPIO controller on the K116
+ * boards, so this does, exposing only pin 77; t6050-k114-usb.dtsi (included later on the boards
+ * with the ATC1 and ATC2 routers) also exposes their pins 79 and 81.
+ */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 77>, <78 7>;
+	status = "okay";
+};

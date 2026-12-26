@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+
+&{/soc} {
+	atc3_dpin0: displayport@419e50000 {
+		compatible = "apple,t8142-dpin", "apple,dpin";
+		reg = <0x4 0x19e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1732 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	atc3_dpin1: displayport@419e58000 {
+		compatible = "apple,t8142-dpin", "apple,dpin";
+		reg = <0x4 0x19e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1733 IRQ_TYPE_LEVEL_HIGH>;
+	};
+};
+
+#include "t8142-laptop.dtsi"
+#include "t8142-mtp-hid.dtsi"
+
+/ {
+	led-controller {
+		led-0 {
+			default-brightness = <127>;
+			default-state = "on";
+		};
+	};
+};
+
+&mtp_hid {
+	multi-touch {
+		firmware-name = "apple/tpmtfw-j704.bin";
+		/* Touch states verified from J704 hid-recorder traces (#4850). */
+		apple,touch-states;
+		apple,tool-resolution = <100>;
+	};
+};

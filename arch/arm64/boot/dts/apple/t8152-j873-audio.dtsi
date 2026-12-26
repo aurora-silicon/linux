@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * J873g audio, on the AOP's audio fabric (t8152-aop-audio.dtsi). The jack
+ * codec (CS42L84) and the speaker amp (SN012776) are on AP I2C buses.
+ * Resources are from the 26A434 ADT: iop-audio-controller, i2c1, i2c3, pmgr.
+ */
+#include <dt-bindings/gpio/gpio.h>
+
+#include "t8152-aop-audio.dtsi"
+
+/ {
+	soc {
+		/* ADT i2c1: the CS42L84 jack codec (and the aqc NIC's EEPROM). */
+		i2c1: i2c@331014000 {
+			compatible = "apple,t8152-i2c", "apple,t8103-i2c";
+			reg = <0x3 0x31014000 0x0 0x4000>;
+			clocks = <&clkref>;
+			interrupts = <AIC_IRQ 1414 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			power-domains = <&ps_i2c1>;
+
+			/*
+			 * ADT audio-codec-output: function-reset GPIO 0xcc,
+			 * interrupt on gpio0 pin 203.
+			 */
+			jack_codec: codec@4b {
+				compatible = "cirrus,cs42l84";
+				reg = <0x4b>;
+				reset-gpios = <&pinctrl_ap 204 GPIO_ACTIVE_HIGH>;
+				interrupts-extended = <&pinctrl_ap 203 IRQ_TYPE_LEVEL_LOW>;
+				#sound-dai-cells = <0>;
+				sound-name-prefix = "Jack";
+			};
+		};
+
+		/* ADT i2c3: the SN012776 speaker amplifier. */
+		i2c3: i2c@33101c000 {
+			compatible = "apple,t8152-i2c", "apple,t8103-i2c";
+			reg = <0x3 0x3101c000 0x0 0x4000>;
+			clocks = <&clkref>;
+			interrupts = <AIC_IRQ 1416 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			power-domains = <&ps_i2c3>;
+
+			/*
+			 * ADT audio-speaker: function-reset GPIO 0xca, interrupt
+			 * on gpio0 pin 193, speaker-config rx_slot 0,
+			 * vsense_slot 0, isense_slot 2.
+			 */
+			speaker_amp: codec@38 {
+				compatible = "ti,sn012776", "ti,tas2764";
+				reg = <0x38>;
+				shutdown-gpios = <&pinctrl_ap 202 GPIO_ACTIVE_HIGH>;
+				interrupts-extended = <&pinctrl_ap 193 IRQ_TYPE_LEVEL_LOW>;
+				#sound-dai-cells = <0>;
+				ti,imon-slot-no = <2>;
+				ti,vmon-slot-no = <0>;
+				/* the AOP's speaker frame: 250 BCLKs at 12 MHz */
+				ti,bclk-ratio = <250>;
+			};
+		};
+	};
+
+	sound {
+		compatible = "apple,j873-macaudio", "apple,macaudio";
+		model = "Mac mini J873";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 0>;
+			};
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+
+		dai-link@1 {
+			reg = <1>;
+			link-name = "Speaker";
+
+			cpu {
+				sound-dai = <&aop_audio 3>;
+			};
+			codec {
+				sound-dai = <&speaker_amp>;
+			};
+		};
+	};
+};
+
+/*
+ * The speaker's channel, base-ns TX1. ADT audio-speaker has
+ * speaker-protection = 0 and zero RX sense slots, so no "sense" DMA channel.
+ */
+&aop_audio {
+	dmas = <&admac_base_ns 10>, <&admac_base_ns 11>, <&admac_base_ns 2>;
+	dma-names = "cout", "cin", "spkr";
+};
+
+/* The I2C power states (PMGR, parent SIO_CPU is always on). */
+&pmgr {
+	ps_i2c1: power-controller@cc0 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0xcc0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "i2c1";
+	};
+
+	ps_i2c3: power-controller@d00 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0xd00 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "i2c3";
+	};
+};

@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	kunit-ave-bus {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		dma-ranges;
+
+		ave: encoder {
+			compatible = "apple,t6031-ave", "apple,ave";
+			status = "disabled";
+			memory-region = <&text>, <&data>;
+			aurora,ave-text-crc32 = "d9f7ebdf";
+			dma-coherent;
+		};
+		text: firmware@120000000 {
+			compatible = "apple,asc-mem";
+			reg = <1 0x20000000 0 0x154000>;
+			no-map;
+			iommu-addresses = <&ave 0x100 0 0 0x154000>;
+		};
+		data: firmware@120154000 {
+			compatible = "apple,asc-mem";
+			reg = <1 0x20154000 0 0x134000>;
+			no-map;
+			iommu-addresses = <&ave 0x100 0x154000 0 0x134000>;
+		};
+
+		ave_shared0: encoder-shared0 {
+			compatible = "apple,t6031-ave", "apple,ave";
+			status = "disabled";
+			memory-region = <&shared_text>, <&shared_data0>;
+			aurora,ave-text-crc32 = "d9f7ebdf";
+			dma-coherent;
+		};
+		ave_shared1: encoder-shared1 {
+			compatible = "apple,t6031-ave", "apple,ave";
+			status = "disabled";
+			memory-region = <&shared_text>, <&shared_data1>;
+			aurora,ave-text-crc32 = "d9f7ebdf";
+			dma-coherent;
+		};
+		shared_text: firmware@121000000 {
+			compatible = "apple,asc-mem";
+			reg = <1 0x21000000 0 0x154000>;
+			no-map;
+			iommu-addresses = <&ave_shared0 0x100 0 0 0x154000>,
+					  <&ave_shared1 0x101 0 0 0x154000>;
+		};
+		shared_data0: firmware@121154000 {
+			compatible = "apple,asc-mem";
+			reg = <1 0x21154000 0 0x134000>;
+			no-map;
+			iommu-addresses = <&ave_shared0 0x100 0x154000 0 0x134000>;
+		};
+		shared_data1: firmware@121288000 {
+			compatible = "apple,asc-mem";
+			reg = <1 0x21288000 0 0x134000>;
+			no-map;
+			iommu-addresses = <&ave_shared1 0x101 0x154000 0 0x134000>;
+		};
+
+		ave_dup: encoder-dup {
+			compatible = "apple,t6031-ave", "apple,ave";
+			status = "disabled";
+			memory-region = <&dup_text>;
+			aurora,ave-text-crc32 = "d9f7ebdf";
+			dma-coherent;
+		};
+		dup_text: firmware@122000000 {
+			compatible = "apple,asc-mem";
+			reg = <1 0x22000000 0 0x154000>;
+			no-map;
+			iommu-addresses = <&ave_dup 0x102 0 0 0x154000>,
+					  <&ave_dup 0x103 0 0 0x154000>;
+		};
+	};
+};

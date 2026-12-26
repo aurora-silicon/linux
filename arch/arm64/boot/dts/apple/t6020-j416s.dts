@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * MacBook Pro (16-inch, M2 Pro, 2023)
+ *
+ * target-type: J416s
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t6020.dtsi"
+#include "t602x-j414-j416.dtsi"
+
+/ {
+	compatible = "apple,j416s", "apple,t6020", "apple,arm-platform";
+	model = "Apple MacBook Pro (16-inch, M2 Pro, 2023)";
+};
+
+&wifi0 {
+	brcm,board-type = "apple,amami";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,amami";
+};
+
+&panel {
+	compatible = "apple,panel-j416", "apple,panel-mini-led", "apple,panel";
+	width-mm = <346>;
+	height-mm = <223>;
+	adj-height-mm = <216>;
+};
+
+&aop_audio {
+	apple,chassis-name = "J416";
+	apple,machine-kind = "MacBook Pro";
+};
+
+&sound {
+	compatible = "apple,j416-macaudio", "apple,j316-macaudio", "apple,macaudio";
+	model = "MacBook Pro J416";
+};
+
+&mtp_mt {
+	firmware-name = "apple/tpmtfw-j416s.bin";
+};
+
+/*
+ * Wake sources from t6021.dtsi, the same list as this board's ADT pmgr
+ * ap-wake-sources: AOP, NUB (the PMU's RTC alarm is 54), SMC, ATC, MTP.
+ * Through full sleeps and wakes: deep sleep by default on J416s.
+ */
+&sleep {
+	apple,sleep-tested;
+	status = "okay";
+};
+
+/*
+ * This SMC has no Ftst unlock key. It accepts manual fan targets directly and
+ * takes both fans back on release, but does not regulate a fan while it is in
+ * manual mode. Watch TCMz (SoC die) meanwhile: the GPU sensor keys used on
+ * J416c read back -EIO on this SoC and are hidden, and TCMz follows GPU load.
+ *
+ * The 100 C limit sits 5 C below the 105 C control trip of the J416s CPU
+ * thermal zones (matching J416c), with 10 C hysteresis.
+ */
+&smc_hwmon {
+	apple,fan-guard-keys = "TCMz";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
+};
+
+#include "t6020-peripherals.dtsi"
+
+#include "t6020-j414s-j416s-peripherals.dtsi"
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

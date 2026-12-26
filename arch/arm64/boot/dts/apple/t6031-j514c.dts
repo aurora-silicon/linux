@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * MacBook Pro (14-inch, M3 Max, 16 CPU cores, Nov 2023)
+ *
+ * target-type: J514c
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t6031.dtsi"
+#include "t6031-dcp.dtsi"
+#include "t6031-dpaudio.dtsi"
+#include "t603x-j514-j516.dtsi"
+#include "t6031-j514-j516-sleep.dtsi"
+#include "qspi-nvram.dtsi"
+#include "t6031-spi1-nvram.dtsi"
+#include "t6031-j514c-j516c.dtsi"
+#include "t6031-hdmi.dtsi"
+
+/ {
+	compatible = "apple,j514c", "apple,t6031", "apple,arm-platform";
+	model = "Apple MacBook Pro (14-inch, M3 Max, 16 CPU cores, Nov 2023)";
+
+};
+
+/* macOS's Low Power Mode limits. The boot loader replaces them with this Mac's ADT values. */
+&clpc {
+	apple,low-power-frequency-max-mhz = <2616>;
+	apple,low-power-mw = <23000>;
+};
+
+&mtp_mt {
+	firmware-name = "apple/tpmtfw-j514c.bin";
+};
+
+&mesa {
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j514c.bin";
+};
+
+&wifi0 {
+	brcm,board-type = "apple,texa";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,texa";
+};
+
+/* The J514S panel: the same chassis. Not yet read from a J514C. */
+&dcp {
+	panel: panel {
+		compatible = "apple,panel-j514", "apple,panel-mini-led", "apple,panel";
+		width-mm = <302>;
+		height-mm = <196>;
+		adj-height-mm = <189>;
+		apple,max-brightness = <500>;
+	};
+};
+
+&framebuffer0 {
+	panel = <&panel>;
+	post-init-providers = <&panel>;
+};
+
+&aop_audio {
+	apple,chassis-name = "J514";
+};
+
+&sound {
+	compatible = "apple,j514-macaudio", "apple,j314-macaudio", "apple,macaudio";
+	model = "MacBook Pro J514";
+};
+
+&ane0_dart0 {
+	status = "okay";
+};
+
+&ane0_dart1 {
+	status = "okay";
+};
+
+&ane0_dart2 {
+	status = "okay";
+};
+
+&ane0 {
+	status = "okay";
+};
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

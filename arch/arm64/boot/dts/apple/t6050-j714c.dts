@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * MacBook Pro (14-inch, M5 Max, 2026)
+ *
+ * target-type: J714c
+ *
+ * The M5 Max is one T6050 die, die 0 (t6050-max.dtsi). This file enables
+ * and configures what has been brought up on this board, the same set as
+ * t6050-j716c.dts; the SoC's other ports and buses stay disabled until each
+ * is described for it.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/dts-v1/;
+
+#define T6050_J714C
+/* The M5 Max die-0 blocks (nub-spmi1, nub-spmi4) */
+#include "t6050-soc-max.dtsi"
+/* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
+#define T6050_ATC2_USB4_ROUTER
+/* ADT /arm-io/acio1: the left-front port's USB4/Thunderbolt router (end of file) */
+#define T6050_ATC1_USB4_ROUTER
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (end of file) */
+#define T6050_ATC0_USB4_ROUTER
+#include <dt-bindings/leds/common.h>
+/* The GPU in the M5 Max layout (t6050-gpu-g17c.dtsi), under its own bus */
+#define T6050_GPU_BUS
+#include "t6050-max.dtsi"
+
+/ {
+	compatible = "apple,j714c", "apple,t6050", "apple,arm-platform";
+	model = "Apple MacBook Pro (14-inch, M5 Max, 2026)";
+	chassis-type = "laptop";
+
+	aliases {
+		dcp = &dcp;
+		disp0 = &display;
+		serial0 = &dockchannel;
+		/* kboot fills the N1's factory addresses from /chosen through these */
+		wifi0 = &n1_alpha;
+		bluetooth0 = &n1_beta;
+	};
+
+	display: display-subsystem {
+		compatible = "apple,display-subsystem";
+		iommus = <&disp0_dart 0>;
+		status = "disabled"; /* The loader enables it with the DCP. */
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		framebuffer0: framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* To be filled by the loader */
+			/* Format properties will be added by the loader */
+			/* Scanned out by the internal DCP, handed off or not. */
+			display = <&dcp>;
+			status = "disabled";
+			panel = <&panel>;
+			post-init-providers = <&panel>;
+		};
+	};
+};
+
+/*
+ * PCIe port 0: the N1 (Wi-Fi and Bluetooth). The registers, interrupt, DART streams
+ * and PERST# pin are the J716c's: the J714c's ADT has the same port. The boot loader
+ * trains the link after the SMC releases the N1's reset and keeps power, clocks, the
+ * PHY and PERST; Linux owns the routing, MSI and the DART. Disabled with its DART
+ * until the boot loader trains it, which also renumbers the bus here to the PCI
+ * core's order.
+ *
+ * PCIe port 1: the SD card reader (t6050-sdreader.dtsi), as on J714s. From this
+ * board's ADT: port1, phy1 and intr2axi1 are apcie0 reg[22], reg[24] and
+ * reg[25], phy-shared reg[3], its interrupt 1531 (apcie0 interrupts[1]). The
+ * boot loader leaves the port down and the kernel trains it.
+ */
+&pcie0 {
+	reg = <0x1c 0xb0000000 0x0 0x10000000>,
+	      <0x4 0x14000000 0x0 0x4000>,
+	      <0x4 0x10028000 0x0 0x8000>,
+	      <0x4 0x17010000 0x0 0x4000>,
+	      <0x4 0x10024000 0x0 0x4000>,
+	      <0x4 0x11028000 0x0 0x8000>,
+	      <0x4 0x17014000 0x0 0x4000>,
+	      <0x4 0x11024000 0x0 0x4000>,
+	      <0x4 0x17020000 0x0 0x4000>;
+	reg-names = "config", "rc", "port0", "phy0", "intr2axi0", "port1", "phy1", "intr2axi1",
+		    "phy-shared";
+	interrupts = <AIC_IRQ 0 1523 IRQ_TYPE_LEVEL_HIGH>,
+		     <AIC_IRQ 0 1531 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "port0", "port1";
+
+	/* The N1's three functions are on DART streams 1-3, the SD reader on stream 1 */
+	iommu-map = <0x100 &dart_apcie0 1 3>,
+		    <0x200 &dart_apcie1 1 1>;
+	bus-range = <0 4>;
+	/* dart_apcie1 probes only once port 1 is up: the host must not wait for it */
+	post-init-providers = <&dart_apcie1>;
+
+	port00: pci@0,0 {
+		device_type = "pci";
+		reg = <0x0 0 0 0 0>;
+		bus-range = <1 1>;
+		apple,link-trained-by-bootloader;
+		/* PERST#, driven only by the root-port reset after the N1's ROM stage */
+		reset-gpios = <&pinctrl_ap 80 GPIO_ACTIVE_LOW>;
+		status = "disabled";
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &port00 0 0 0 0>,
+				<0 0 0 2 &port00 0 0 0 1>,
+				<0 0 0 3 &port00 0 0 0 2>,
+				<0 0 0 4 &port00 0 0 0 3>;
+
+		/* platform ID (board 0x0a << 16) | chip 0x6050 */
+		n1_control: control@0,0 {
+			compatible = "pci106b,1900";
+			reg = <0x10000 0x0 0x0 0x0 0x0>;
+			firmware-name = "apple/centauri/j714c-ftab.bin";
+			apple,centauri-platform-id = <0x000a6050>;
+			apple,centauri-protocol = <27>;
+		};
+
+		n1_alpha: wifi@0,1 {
+			compatible = "pci106b,1902";
+			reg = <0x10100 0x0 0x0 0x0 0x0>;
+			local-mac-address = [00 00 00 00 00 00];
+		};
+
+		n1_beta: bluetooth@0,2 {
+			compatible = "pci106b,1903";
+			reg = <0x10200 0x0 0x0 0x0 0x0>;
+			local-bd-address = [00 00 00 00 00 00];
+		};
+	};
+};
+
+#include "t6050-sdreader.dtsi"
+
+/* The SD reader's power: SMC pcIO output 0 below (ADT pcie-sdreader function-sd_pwr_en) */
+&port01 {
+	pwren-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+};
+
+/* ATC3 and the PD controller bus nub-spmi-a2: not on this board's ports */
+&nub_spmi_a2 {
+	status = "disabled";
+};
+
+&atc3_phy_mbox {
+	status = "disabled";
+};
+
+&atc3_phy {
+	status = "disabled";
+};
+
+&usb_drd3 {
+	status = "disabled";
+};
+
+&usb_drd3_dart_0 {
+	status = "disabled";
+};
+
+&usb_drd3_dart_1 {
+	status = "disabled";
+};
+
+/* The headphone jack's CS42L84 on i2c2 */
+#include "t6050-jack.dtsi"
+
+/*
+ * Only the pins a node here names are exposed, as on the J716c: pin 112's register
+ * takes an SError when read. 80 and 81 are PCIe ports 0 and 1's PERST#, 106 the amps'
+ * fault interrupt, 107 their shutdown line, 134 and 139 the jack codec's interrupt and
+ * reset, and 138 the Touch ID sensor's data-ready interrupt (t6050-touchid.dtsi). AP
+ * pins 136 and 137 are the speaker ID inputs.
+ */
+&pinctrl_ap {
+	gpio-reserved-ranges = <0 80>, <82 24>, <108 26>, <135 1>, <140 81>;
+};
+
+/*
+ * The one SMC pcIO output this board drives, as a pKW8('pcIO', lo, hi) template
+ * written (hi << 32) | lo with the level in the low bits:
+ *   0 sd_pwr_en (0x0, 0x190000): ADT pcie-sdreader function-sd_pwr_en, the SD
+ *     reader's power on PCIe port 1
+ */
+&smc_pcio {
+	apple,output-commands = /bits/ 64 <0x0019000000000000>;
+};
+
+/*
+ * The keyboard backlight, as on J714s: ADT arm-io/pwm0/kbd-backlight, the
+ * fpwm s5l8920x at 0x3_05040000 (0x5_05040000 here), default-hz 25000, so a
+ * 40000 ns period on channel 0.
+ */
+/ {
+	led-controller {
+		compatible = "pwm-leds";
+
+		led-0 {
+			pwms = <&fpwm0 0 40000>;
+			label = "kbd_backlight";
+			function = LED_FUNCTION_KBD_BACKLIGHT;
+			color = <LED_COLOR_ID_WHITE>;
+			max-brightness = <255>;
+			/* Apple's brightness table tops out at 35 % duty */
+			max-duty-cycle-bp = <3500>;
+			default-state = "keep";
+		};
+	};
+};
+
+&fpwm0 {
+	status = "okay";
+};
+
+/*
+ * SMC sensors, as on J714s: the J714cAP SMC has the same two fans (F0Ac/F1Ac,
+ * 2317..7826 rpm, mode keys F0md/F1md), power, voltage and current keys, plus
+ * temperature key discovery in t6050-die0.dtsi.
+ */
+#include "t6050-hwmon-laptop.dtsi"
+#include "t6050-j714c-hwmon-rails.dtsi"
+
+&smc_hwmon {
+	/*
+	 * With one CPU loaded at a time for 10 seconds, its listed probe
+	 * warmed by 20 to 33 C, 14 to 25 C more than any other probe.
+	 * TVD0 responded to both CPU and GPU load; TVDG showed the
+	 * strongest response to GPU load.
+	 * Keep TCMb as the SoC temperature source; TVD0 is a separate probe.
+	 */
+	apple,temperature-labels = "TCMb:SoC Temperature",
+				   "Tm00:Core 0", "Tm0C:Core 1", "Tm0O:Core 2",
+				   "Tm0X:Core 3", "Tm0g:Core 4", "Tm0p:Core 5",
+				   "Tm1M:Core 6", "Tm1Y:Core 7", "Tm1k:Core 8",
+				   "Tm1x:Core 9", "Tm29:Core 10", "Tm2L:Core 11",
+				   "Tp00:Core 12", "Tp0C:Core 13", "Tp0O:Core 14",
+				   "Tp0X:Core 15", "Tp0g:Core 16", "Tp0p:Core 17",
+				   "TVD0:SoC Die Probe", "TVDG:GPU Temperature";
+
+	/*
+	 * Fan guard, as on the J716s: the CPU cluster maximum (TCMb) and the
+	 * TVD* die sensors, all present on this SMC. Under Linux the J714cAP
+	 * SMC keeps both fans at about their 2317 rpm minimum even under a
+	 * sustained all-core load, so the kernel's cooling device sets them and
+	 * its curve ends at this limit. At the limit every fan runs at its
+	 * maximum until the hottest guard key is 10 C below it. 90 C as the
+	 * limit made loads of a few seconds trip the guard again and again, and
+	 * did not keep a sustained load cooler or faster.
+	 *
+	 * A manual fan is not under the SMC thermal loop, so the driver also
+	 * ends a target set by userspace after fan_lease_s seconds without a
+	 * rewrite.
+	 */
+	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+};
+
+/*
+ * The console is on the USB debug link, which drains only while a host reads
+ * it; the machine also boots with nothing attached there.
+ */
+&dockchannel {
+	apple,tx-never-wait;
+	status = "okay";
+};
+
+/* The MTP and its DockChannel FIFO, which carry the keyboard and trackpad */
+&mtp_mbox {
+	status = "okay";
+};
+
+&mtp_dart {
+	status = "okay";
+};
+
+&mtp {
+	status = "okay";
+};
+
+/*
+ * The keyboard and trackpad: the HID transport on the MTP's DockChannel FIFO.
+ * The J714c's MTP firmware does not reset the trackpad AFE, so the host does
+ * it through an SMC GPIO, as on the J714s.
+ */
+&mtp_dockchannel {
+	status = "okay";
+
+	mtp_hid: input@8000 {
+		compatible = "apple,dockchannel-hid";
+		reg = <0x8000 0x1000>, <0xc000 0x1000>,
+		      <0x0 0x1000>, <0x4000 0x1000>;
+		reg-names = "config", "data", "rmt-config", "rmt-data";
+		iommus = <&mtp_dart 0>;
+		interrupt-parent = <&mtp_dockchannel>;
+		interrupts = <2 IRQ_TYPE_LEVEL_HIGH>,
+			     <3 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "tx", "rx";
+		apple,fifo-size = <0x800>;
+		apple,helper-cpu = <&mtp>;
+		/*
+		 * ADT mtp function-afe-reset is the SMC pcIO template (0x10000, 0x11c0000),
+		 * the same line as SMC GPIO gp1c, active low, which gpio-macsmc drives, as
+		 * on the J714s.
+		 */
+		apple,afe-reset-gpios = <&smc_gpio_low 28 GPIO_ACTIVE_LOW>;
+
+		multi-touch {
+			apple,power-method = <2>;
+			firmware-name = "apple/tpmtfw-j714c.bin";
+		};
+
+		keyboard {
+		};
+
+		stm {
+		};
+	};
+};
+
+/*
+ * J714c ADT pcIO outputs, in GPIO order: the SD power line (unused here),
+ * the DP-to-HDMI converter's power, and HDMI power. Keep the SD line at
+ * index 0 as on J714s; no SD reader is enabled here.
+ */
+&smc_pcio {
+	apple,output-commands = /bits/ 64 <0x0019000000000000 0x001a000000000000
+					   0x000f000000800000>;
+};
+
+#include "t6050-peripherals.dtsi"
+#include "t6050-gpu-g17c.dtsi"
+
+/* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
+#define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714c.bin", "apple/msrk-j714c.bin"
+#include "t6050-touchid.dtsi"
+#include "t6050-media.dtsi"
+#include "t6050-max-media.dtsi"
+
+/* ADT dart-dcp and dart-disp0: 1 TiB vm-base, 3 TiB vm-size. */
+&dcp_dart {
+	apple,dma-range = <0x100 0x0 0x300 0x0>;
+};
+
+&disp0_dart {
+	apple,dma-range = <0x100 0x0 0x300 0x0>;
+};
+
+&dcp {
+	/* Physical dimensions from the 14.2-inch J714s panel. */
+	panel: panel {
+		compatible = "apple,panel-j714", "apple,panel-mini-led", "apple,panel";
+		width-mm = <302>;
+		height-mm = <196>;
+		adj-height-mm = <189>;
+	};
+};
+
+/*
+ * The PMP (ADT pmp0, /chosen, /arm-io/pmgr), as on the J714s. iBoot loads its firmware and the
+ * driver starts it with these boot arguments and the firmware properties below. Its report
+ * tells it which devices are on; it then votes DCS and the fabric for GPU load itself, and the
+ * PMC honours that next to the CLPC. The report, the PMP's vote and the GPU's request are
+ * enabled together, so the GPU never waits on a disabled report.
+ */
+&ps_pms {
+	status = "okay";
+};
+
+&ps_pmp {
+	status = "okay";
+};
+
+&ps_pms_sram {
+	status = "okay";
+};
+
+&pmp0_dart {
+	status = "okay";
+};
+
+&pmp0_mbox {
+	status = "okay";
+};
+
+&pmp0 {
+	/* The J714c's board ID (0x0a, as in the N1 platform ID above) and the dram-vendor-id a J716c reports */
+	apple,board-id = <10>;
+	apple,dram-vendor-id = <255>;
+	/* ADT /arm-io/pmgr pmc, pmc-pmgr, as read on a J716c */
+	apple,pmc = <1>;
+	apple,pmc-pmgr = <63>;
+	status = "okay";
+};
+
+&pmp0_report {
+	status = "okay";
+};
+
+&pmc {
+	/* PMP, CLPC and AP agents, once the PMP runs */
+	apple,static-voters = <0 1 3>;
+	apple,pmp = <&pmp0>;
+	apple,pmp-voter = <0>;
+};
+
+&gpu {
+	power-domains = <&pmp0_gfx>;
+};
+
+#include "t6050-max-pmp-tunables.dtsi"
+
+#include "t6050-max-atc2.dtsi"
+
+#include "t6050-magsafe.dtsi"
+
+/*
+ * ==== The left-front USB-C port (ATC1) ====
+ *
+ * ADT /arm-io/nub-spmi-a0/hpm1 (SN201202x, SPMI address 0xa, port-number 2, port-location
+ * "left-front", acio-parent acio1), with atc-phy1, usb-drd1 and dart-usb1. The PHY, the DWC3 and
+ * their DARTs and mailbox are the ATC1 template of t6050-dieX.dtsi; only the links to the PD
+ * controller are the board's. The port's USB4/Thunderbolt router (/arm-io/acio1) and its
+ * DisplayPort routes are not described yet; the PHY runs in USB mode.
+ *
+ * The left-back port (ATC0, hpm0) is the boot link's debug port. The combo PHY binding and
+ * driver exclude it on purpose (apple,port-index 0), so it is not described either.
+ */
+/ {
+	aliases {
+		atcphy1 = &atc1_phy;
+	};
+};
+
+&atc1_phy {
+	port {
+		atc1_phy_ep: endpoint {
+			remote-endpoint = <&hpm1_ss>;
+		};
+	};
+};
+
+&usb_drd1 {
+	port {
+		usb_drd1_hs: endpoint {
+			remote-endpoint = <&hpm1_hs>;
+		};
+	};
+};
+
+&nub_spmi_a0 {
+	hpm1: usb-pd@a {
+		compatible = "apple,sn201202x";
+		reg = <0xa SPMI_USID>;
+
+		typec1: connector {
+			compatible = "usb-c-connector";
+			label = "USB-C Left Front";
+			power-role = "dual";
+			data-role = "dual";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					hpm1_hs: endpoint {
+						remote-endpoint = <&usb_drd1_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					hpm1_ss: endpoint {
+						remote-endpoint = <&atc1_phy_ep>;
+					};
+				};
+			};
+		};
+	};
+};
+
+/* The host DROM from the J714cAP ADT (/arm-io/acio2 thunderbolt-drom); the boot loader replaces it */
+&acio2_nhi {
+	apple,thunderbolt-drom = [fd 02 00 00 00 00 00 00 00 90 19 c3 8c 00 5c 00
+			00 00 00 00 00 00 08 81 82 02 82 00 00 00 08 82
+			92 01 82 00 00 00 03 83 20 08 84 00 00 00 00 00
+			00 08 85 00 00 00 00 00 00 05 86 09 01 00 08 87
+			00 00 00 00 00 00 05 88 09 01 00 05 89 09 01 00
+			05 8a 09 01 00 0e 01 41 70 70 6c 65 2c 20 49 6e
+			63 2e 00 06 02 69 4f 53 00 00 00 00];
+};
+
+/*
+ * The J714c ADT matches the J714s for the six SN012776 amps: I2C addresses,
+ * playback and sense slots, idle masks, shared shutdown and fault lines,
+ * and speaker ID GPIOs. Use the same AOP-fed card and speaker link.
+ */
+/ {
+	sound: sound {
+		compatible = "apple,j714-macaudio", "apple,macaudio";
+		model = "MacBook Pro J714";
+		speaker-id-gpios = <&pinctrl_ap 136 GPIO_ACTIVE_HIGH>,
+				   <&pinctrl_ap 137 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 0>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
+};
+
+#include "t6050-sn012776-speakers.dtsi"
+
+/* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x73). */
+#include "t6050-isp.dtsi"
+
+/* This camera has a hardware in-use light. */
+&isp0 {
+	apple,camera-privacy-led;
+};
+
+/*
+ * The left-front port's USB4/Thunderbolt router (acio1) with its PCIe and DP tunnels, and the
+ * left-back port (ATC0: USB 2/3, hpm0, router, tunnels), as on the K114c: the J714cAP ADT's
+ * acio0-1, acio-cpu0-1, dart-acio0-1, apciec0-1, dart-apciec0-1, atc0/1-dpin0..3, atc-phy0-1 and
+ * usb-drd0-1 have the K114cAP's interrupts, and its PD controllers sit as on the K boards (hpm0
+ * 0xc and hpm1 0xa on nub-spmi-a0). The ATC0 PHY's tables come from the boot loader (aura#574) on
+ * a normal boot; the CIO RX_TOP values are the 14-inch boards' (J714s, K114s).
+ */
+#include "t6050-j714s-left-usb4.dtsi"
+#include "t6050-atc1-dp-tunnel.dtsi"
+#include "t6050-atc0-enable.dtsi"
+#include "t6050-macbook-pro-14-rx-top.dtsi"
+
+/* HDMI HPD on pin 14, and router LSTX on 77 (acio0), 79 (acio1), 81 (acio2). */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>;
+};
+
+/* macOS offers High Power mode on this machine */
+&clpc {
+	apple,high-power-mode;
+	apple,low-power-smc-notice;
+	apple,power-key-id = "PHPC";
+};
+
+&aop_accel {
+	label = "accel-base";
+};
+
+/* The SD card reader DART's power states (t6050-sdreader.dtsi) */
+#include "t6050-sdreader-power.dtsi"
+/* The AOP, its sensors and the microphone array (t6050-aop.dtsi) */
+&aop_audio {
+	apple,chassis-name = "J714";
+};
+
+#include "t6050-aop.dtsi"
+
+/*
+ * External displays, on all three ports: the J714s's routes. The J714cAP ADT has the
+ * J714sAP's dcpext0..3, display crossbars, atc0..2 DP IN controllers and PD controller
+ * ports, so the J714s file applies for the Type-C routes (dcpext1..3). dcpext0 drives
+ * the fixed HDMI port instead (below). The engines stay disabled until the boot loader
+ * hands them over.
+ */
+#include "t6050-j714s-display.dtsi"
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"
+
+/*
+ * The J714c ADT routes dcpext0 (crossbar source 0) to the HDMI converter
+ * through atc3-dpphy. Its dp2hdmi-gpio0 supplies HPD (AOP GPIO 14) and
+ * the converter power enables (SMC pcIO lines 2 and 1).
+ */
+#define T6050_HDMI_PWREN_LINE		2
+#define T6050_DP2HDMI_PWREN_LINE		1
+#include "t6050-atc3-hdmi.dtsi"
+
+/* With no Type-C routes on this engine, aura hands off the fixed output, on die 0's PHY. */
+&dcpext0 {
+	apple,dptx-die = <0>;
+};
+
+/* The sleep overlays refer to the port controllers defined above. */
+#include "t6050-j714c-sleep.dtsi"
+#include "t6050-j714c-sleep-devices.dtsi"
+#include "t6050-laptop-wake-reasons.dtsi"
+
+/* Keep the 14-inch panel dimensions after the Max device overlay. */
+&panel {
+	apple,max-brightness = <600>;
+	width-mm = <302>;
+	height-mm = <196>;
+	adj-height-mm = <189>;
+};
+
+#include "t6050-qspi-nvram.dtsi"

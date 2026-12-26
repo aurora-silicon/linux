@@ -1,0 +1,2628 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Apple AVD VPU codec driver
+ *
+ * Copyright The Asahi Linux Contributors
+ * Copyright 2023 Eileen Yoon <eyn@gmx.com>
+ *
+ * Copyright (c) 2014 Rockchip Electronics Co., Ltd.
+ *	Hertz Wong <hertz.wong@rock-chips.com>
+ *	Herman Chen <herman.chen@rock-chips.com>
+ *
+ * Copyright (C) 2014 Google, Inc.
+ *	Tomasz Figa <tfiga@chromium.org>
+ */
+
+#include <kunit/visibility.h>
+#include <media/videobuf2-dma-contig.h>
+
+#include "avd.h"
+#include "avd-apple-t6040.h"
+#include "avd-inst.h"
+
+#define NEW_TILE_ID	BIT(0)
+#define NEW_SLICE	BIT(1)
+
+#define HEVC_PCM_EN(v)		FIELD_PREP(BIT(12), !!(v))
+#define HEVC_PCM_BD_LUMA(v)	FIELD_PREP(GENMASK(11, 8), v)
+#define HEVC_PCM_BD_CHROMA(v)	FIELD_PREP(GENMASK(7, 4), v)
+#define HEVC_PCM_CB_MIN_LUMA(v)	FIELD_PREP(GENMASK(3, 2), v)
+#define HEVC_PCM_CB_LUMA(v)	FIELD_PREP(GENMASK(1, 0), v)
+
+#define HEVC_UNK_ISM_EN(v)	FIELD_PREP(BIT(9), !!(v))
+#define HEVC_UNK_FLAG		FIELD_PREP(BIT(3), 1)
+
+#define HEVC_CTB_SIZE(v)	FIELD_PREP(GENMASK(8, 3), v)
+#define HEVC_MERGE_LV(v)	FIELD_PREP(GENMASK(11, 9), v)
+#define HEVC_FLAG_ENTROPY_EN(v)	FIELD_PREP(BIT(12), !!(v))
+#define HEVC_FLAG_TILES_EN(v)	FIELD_PREP(BIT(13), !!(v))
+#define HEVC_FLAG_TQB_EN(v)	FIELD_PREP(BIT(14), !!(v))
+#define HEVC_CU_QP_DD(v)	FIELD_PREP(GENMASK(16, 15), v)
+#define HEVC_FLAG_CU_QP_EN(v)	FIELD_PREP(BIT(17), !!(v))
+#define HEVC_FLAG_TSKIP_EN(v)	FIELD_PREP(BIT(18), !!(v))
+#define HEVC_FLAG_CI_PRED(v)	FIELD_PREP(BIT(19), !!(v))
+#define HEVC_FLAG_SDH_EN(v)	FIELD_PREP(BIT(20), !!(v))
+#define HEVC_FLAG_TMVP_EN(v)	FIELD_PREP(BIT(21), !!(v))
+
+#define HEVC_SCL_DIMS	0x127ffff
+#define HEVC_DMA_CONFIG	BIT(26)
+
+static inline u32 mv_color_size(u32 w, u32 h)
+{
+	/* this will waste some memory when max cu size != 64 */
+	return DIV_ROUND_UP(w, 64) * DIV_ROUND_UP(h, 64) * 256;
+}
+
+struct avd_hevc_tile_info {
+	u16 col_width[22];
+	u16 row_height[22];
+	u32 col_bd[23];
+	u32 row_bd[23];
+	u32 *ctb_addr_rs_to_ts;
+	u32 *tile_ids;
+};
+
+struct avd_hevc_run {
+	struct avd_run base;
+	const struct v4l2_ctrl_hevc_slice_params *sl;
+	const struct v4l2_ctrl_hevc_decode_params *decode;
+	const struct v4l2_ctrl_hevc_sps *sps;
+	const struct v4l2_ctrl_hevc_pps *pps;
+	const struct v4l2_ctrl_hevc_scaling_matrix *scaling_matrix;
+	const u32 *entry_point_offsets;
+
+	int num_entry_point_offsets;
+	int num_slices;
+
+	struct run_addr {
+		dma_addr_t mv_color;
+	} addresses;
+
+	struct avd_hevc_tile_info tile_info;
+};
+
+/* See avd-h264.c: one bank per picture in flight on the queued transport. */
+#define AVD_HEVC_BANKS	AVD_MAX_FRAMES
+
+struct avd_hevc_bank {
+	bool busy;
+	struct avd_h264_bufs {
+		/* VP to PP instruction FIFO for pictures of this bank */
+		struct avd_buf inst;
+		struct avd_buf mv_above_info;
+		struct avd_buf az_above;
+		struct avd_buf ip_above;
+		struct avd_buf lf_above;
+		struct avd_buf lf_above_info;
+		struct avd_buf lf_left;
+		struct avd_buf lf_left_info;
+		struct avd_buf sw_left;
+		struct avd_buf pipe_state;
+	} bufs;
+};
+
+struct avd_hevc_ctx {
+	struct v4l2_ctrl_hevc_scaling_matrix scaling_matrix_cache;
+
+	unsigned int nbanks;
+	struct avd_hevc_bank bank[AVD_HEVC_BANKS];
+	/* bank of the picture being built */
+	struct avd_hevc_bank *b;
+
+	int submit_num;
+
+	/* Reusable per-context control and tile-map scratch for avd_hevc_run(). */
+	struct {
+		struct v4l2_ctrl_hevc_decode_params decode;
+		struct v4l2_ctrl_hevc_sps sps;
+		struct v4l2_ctrl_hevc_pps pps;
+		struct v4l2_ctrl_hevc_scaling_matrix scaling_matrix;
+		struct v4l2_ctrl_hevc_slice_params *sl;
+		unsigned int sl_cap;
+		u32 *ep;
+		unsigned int ep_cap;
+		u32 *ctb_addr_rs_to_ts;
+		u32 *tile_ids;
+		size_t tile_ctbs_cap;
+	} scratch;
+};
+
+static void stream_refs(struct avd_ctx *ctx, struct avd_hevc_run *run)
+{
+	const struct v4l2_ctrl_hevc_decode_params *decode = run->decode;
+	const struct v4l2_ctrl_hevc_slice_params *sl = &run->sl[0];
+	const struct v4l2_hevc_dpb_entry *dpb;
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+	struct avd_decoded_buffer *dst, *ref_buf;
+
+	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
+
+	push(ctx->dev->variant->quirks & AVD_QUIRK_HEVC_V5_HEADER ?
+		     HEVC_DMA_CONFIG : 0, "reference_dma_config");
+	pusha(hevc_ctx->b->bufs.mv_above_info.addr, "mv_above_info", 7);
+	pusha(run->addresses.mv_color, "mv_color", 0);
+
+	push(0, "");
+	push(0, "");
+	push(0, "");
+	push(0, "");
+
+	for (int i = 0; i < decode->num_active_dpb_entries; i++) {
+		dpb = &decode->dpb[i];
+
+		ref_buf = avd_get_ref_buf(ctx, &dst->base.vb, dpb->timestamp);
+
+		dma_addr_t comp_addr = vb2_dma_contig_plane_dma_addr(
+					       &ref_buf->base.vb.vb2_buf, 0) +
+				       ref_buf->comp.start_offset;
+
+		push(AVD_REF_NUM(decode->num_active_dpb_entries - 1) |
+			     AVD_REF_FLAG_CONST |
+			     AVD_REF_FLAG_LONG(
+				     dpb->flags &
+				     V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE) |
+			     AVD_REF_DELTA_POC(sl->slice_pic_order_cnt -
+					       dpb->pic_order_cnt_val),
+		     "hdr_d0_ref_hdr");
+
+		push_comp(ctx, comp_addr, ref_buf->comp.offsets);
+	}
+}
+
+static void set_scaling_lists(struct avd_ctx *ctx, struct avd_hevc_run *run)
+{
+	const struct v4l2_ctrl_hevc_scaling_matrix *s = run->scaling_matrix;
+	int i, j, k;
+
+	u8 (*dc_16x16)[3] = (u8(*)[3])s->scaling_list_dc_coef_16x16;
+	u8 (*sc_4x4)[4][4] = (u8(*)[4][4])s->scaling_list_4x4;
+	u8 (*sc_8x8)[2][4][8] = (u8(*)[2][4][8])s->scaling_list_8x8;
+	u8 (*sc_16x16)[2][4][8] = (u8(*)[2][4][8])s->scaling_list_16x16;
+	u8 (*sc_32x32)[2][4][8] = (u8(*)[2][4][8])s->scaling_list_32x32;
+
+	/*
+	 * this should presumably be how many of each are enabled?
+	 * or some other scaling related thing
+	 */
+	push(HEVC_SCL_DIMS, "hdr_7c_pps_scl_dims");
+
+	for (i = 0; i < 2; i++)
+		push(AVD_SCALING_I2(dc_16x16[i][0]) |
+			     AVD_SCALING_I1(dc_16x16[i][1]) |
+			     AVD_SCALING_I0(dc_16x16[i][2]),
+		     "dc_16x16");
+
+	for (i = 0; i < 2; i++)
+		push(AVD_SCALING_I2(s->scaling_list_dc_coef_32x32[i]),
+		     "dc_32x32");
+
+	/* transposed in stride 4 */
+	for (i = 0; i < 6; i++)
+		for (j = 0; j < 4; j++)
+			push(AVD_SCALING_I3(sc_4x4[i][0][j]) |
+				     AVD_SCALING_I2(sc_4x4[i][1][j]) |
+				     AVD_SCALING_I1(sc_4x4[i][2][j]) |
+				     AVD_SCALING_I0(sc_4x4[i][3][j]),
+			     "scaling_4x4");
+
+	/* transposed in stride 8 */
+	for (i = 0; i < 6; i++)
+		for (j = 0; j < 2; j++)
+			for (k = 0; k < 8; k++)
+				push(AVD_SCALING_I3(sc_8x8[i][j][0][k]) |
+					     AVD_SCALING_I2(
+						     sc_8x8[i][j][1][k]) |
+					     AVD_SCALING_I1(
+						     sc_8x8[i][j][2][k]) |
+					     AVD_SCALING_I0(sc_8x8[i][j][3][k]),
+				     "scaling_8x8");
+
+	for (i = 0; i < 6; i++)
+		for (j = 0; j < 2; j++)
+			for (k = 0; k < 8; k++)
+				push(AVD_SCALING_I3(sc_16x16[i][j][0][k]) |
+					     AVD_SCALING_I2(
+						     sc_16x16[i][j][1][k]) |
+					     AVD_SCALING_I1(
+						     sc_16x16[i][j][2][k]) |
+					     AVD_SCALING_I0(
+						     sc_16x16[i][j][3][k]),
+				     "scaling_16x16");
+
+	for (i = 0; i < 2; i++)
+		for (j = 0; j < 2; j++)
+			for (k = 0; k < 8; k++)
+				push(AVD_SCALING_I3(sc_32x32[i][j][0][k]) |
+					     AVD_SCALING_I2(
+						     sc_32x32[i][j][1][k]) |
+					     AVD_SCALING_I1(
+						     sc_32x32[i][j][2][k]) |
+					     AVD_SCALING_I0(
+						     sc_32x32[i][j][3][k]),
+				     "scaling_32x32");
+}
+
+static void hevc_set_flags(struct avd_ctx *ctx, struct avd_hevc_run *run)
+{
+	const struct v4l2_ctrl_hevc_decode_params *decode = run->decode;
+	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+
+	u32 log2_ctb_size = ((sps->log2_min_luma_coding_block_size_minus3) +
+			     sps->log2_diff_max_min_luma_coding_block_size);
+
+	push(HEVC_PCM_EN(sps->flags & V4L2_HEVC_SPS_FLAG_PCM_ENABLED) |
+		     HEVC_PCM_BD_LUMA(sps->pcm_sample_bit_depth_luma_minus1) |
+		     HEVC_PCM_BD_CHROMA(
+			     sps->pcm_sample_bit_depth_chroma_minus1) |
+		     HEVC_PCM_CB_MIN_LUMA(
+			     sps->log2_min_pcm_luma_coding_block_size_minus3) |
+		     HEVC_PCM_CB_LUMA(
+			     sps->log2_diff_max_min_pcm_luma_coding_block_size +
+			     sps->log2_min_pcm_luma_coding_block_size_minus3),
+	     "hdr_30_sps_pcm");
+
+	/*
+	 * RExt sets a few new flags here
+	 */
+	push(HEVC_UNK_FLAG |
+		     HEVC_UNK_ISM_EN(
+			     sps->flags &
+			     V4L2_HEVC_SPS_FLAG_STRONG_INTRA_SMOOTHING_ENABLED),
+	     "hdr_34_sps_flags");
+
+	push(HEVC_CTB_SIZE(log2_ctb_size) |
+		     HEVC_MERGE_LV(pps->log2_parallel_merge_level_minus2) |
+		     HEVC_FLAG_ENTROPY_EN(
+			     pps->flags &
+			     V4L2_HEVC_PPS_FLAG_ENTROPY_CODING_SYNC_ENABLED) |
+		     HEVC_FLAG_TILES_EN(pps->flags &
+					V4L2_HEVC_PPS_FLAG_TILES_ENABLED) |
+		     HEVC_FLAG_TQB_EN(
+			     pps->flags &
+			     V4L2_HEVC_PPS_FLAG_TRANSQUANT_BYPASS_ENABLED) |
+		     HEVC_CU_QP_DD(log2_ctb_size -
+				   pps->diff_cu_qp_delta_depth) |
+		     HEVC_FLAG_CU_QP_EN(
+			     pps->flags &
+			     V4L2_HEVC_PPS_FLAG_CU_QP_DELTA_ENABLED) |
+		     HEVC_FLAG_TSKIP_EN(
+			     pps->flags &
+			     V4L2_HEVC_PPS_FLAG_TRANSFORM_SKIP_ENABLED) |
+		     HEVC_FLAG_CI_PRED(
+			     pps->flags &
+			     V4L2_HEVC_PPS_FLAG_CONSTRAINED_INTRA_PRED) |
+		     HEVC_FLAG_SDH_EN(
+			     pps->flags &
+			     V4L2_HEVC_PPS_FLAG_SIGN_DATA_HIDING_ENABLED) |
+		     HEVC_FLAG_TMVP_EN(
+			     !(decode->flags &
+			       V4L2_HEVC_DECODE_PARAM_FLAG_IDR_PIC) &&
+			     sps->flags &
+				     V4L2_HEVC_SPS_FLAG_SPS_TEMPORAL_MVP_ENABLED),
+	     "hdr_5c_pps_flags");
+
+	push(AVD_HDR_H26X_QP_OFFSET_CB(pps->pps_cb_qp_offset) |
+		     AVD_HDR_H26X_QP_OFFSET_CR(pps->pps_cr_qp_offset),
+	     "hdr_60_pps_qp");
+
+	/*
+	 * something like segment features?
+	 */
+	push(0, "hdr_64_zero");
+	push(0, "hdr_68_zero");
+	push(0, "hdr_6c_zero");
+	push(0, "hdr_70_zero");
+	push(0, "hdr_74_zero");
+	push(0, "hdr_78_zero");
+}
+
+static void set_header(struct avd_ctx *ctx, struct avd_hevc_run *run)
+{
+	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	struct avd_dev *avd = ctx->dev;
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+	u32 bytesperline;
+	u32 width = sps->pic_width_in_luma_samples;
+	u32 height = sps->pic_height_in_luma_samples;
+	u32 dma_config = avd->variant->quirks & AVD_QUIRK_HEVC_V5_HEADER ?
+			 HEVC_DMA_CONFIG : 0;
+
+	bool is_intra = run->sl[0].slice_type == V4L2_HEVC_SLICE_TYPE_I;
+
+	push(AVD_OP_HDR | AVD_OP_HDR_FLAG_DECOMP(ctx->decomp) |
+		     AVD_OP_HDR_FLAG_INTRA(is_intra) | AVD_OP_HDR_CONST |
+		     AVD_OP_HDR_FLAG_PIPE_STATE(
+			     !(avd->variant->quirks & AVD_QUIRK_NO_PIPE_STATE)),
+	     "hdr_34_start_hdr");
+
+	push(AVD_HDR_CODEC_MODE(AVD_CODEC_HEVC), "hdr_50_mode");
+	push(AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1),
+	     "hdr_54_height_width");
+	push(0, "hdr_58_pixfmt_zero");
+
+	push(AVD_HDR_HEIGHT((height - 1) >> 3) |
+		     AVD_HDR_WIDTH((width - 1) >> 3),
+	     "hdr_28_height_width_shift3");
+
+	push(AVD_HDR_COMMON_CHROMA_FORMAT(sps->chroma_format_idc) |
+		     AVD_HDR_COMMON_BIT_DEPTH_C(sps->bit_depth_chroma_minus8) |
+		     AVD_HDR_COMMON_BIT_DEPTH_L(sps->bit_depth_luma_minus8) |
+		     AVD_HDR_COMMON_MIN_LUMA_CBS(
+			     sps->log2_min_luma_coding_block_size_minus3) |
+		     AVD_HDR_COMMON_LUMA_CBS(
+			     sps->log2_diff_max_min_luma_coding_block_size +
+			     sps->log2_min_luma_coding_block_size_minus3) |
+		     AVD_HDR_COMMON_MIN_LUMA_TBS(
+			     sps->log2_min_luma_transform_block_size_minus2) |
+		     AVD_HDR_COMMON_LUMA_TBS(
+			     sps->log2_diff_max_min_luma_transform_block_size +
+			     +sps->log2_min_luma_transform_block_size_minus2) |
+		     AVD_HDR_COMMON_TR_INTER(
+			     sps->max_transform_hierarchy_depth_inter) |
+		     AVD_HDR_COMMON_TR_INTRA(
+			     sps->max_transform_hierarchy_depth_intra) |
+		     AVD_HDR_COMMON_FLAG0(sps->flags &
+					  V4L2_HEVC_SPS_FLAG_AMP_ENABLED),
+	     "hdr_2c_sps_txfm");
+
+	hevc_set_flags(ctx, run);
+
+	push(AVD_HDR_FEAT_H26X | AVD_HDR_FEAT_COMMON |
+		     AVD_HDR_FEAT_PIPE_STATE_EN(
+			     !(avd->variant->quirks & AVD_QUIRK_NO_PIPE_STATE)),
+	     "hdr_98_const_30");
+
+	push(dma_config, "dma_config");
+	push(0, "");
+
+	if (avd->variant->revision == 3)
+		push(0, "zero");
+
+	push(dma_config, "dma_config");
+	push(dma_config, "dma_config");
+
+	if (avd->variant->revision == 3)
+		push(0, "zero");
+	else if (!(avd->variant->quirks & AVD_QUIRK_NO_PIPE_STATE))
+		pusha(hevc_ctx->b->bufs.pipe_state.addr, "pipe_state", 0);
+
+	pusha(hevc_ctx->b->bufs.ip_above.addr, "scratch_addr", 0);
+	pusha(hevc_ctx->b->bufs.lf_above.addr, "scratch_addr", 1);
+	pusha(hevc_ctx->b->bufs.lf_above_info.addr, "scratch_addr", 2);
+
+	if ((pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) ||
+	    !(avd->variant->quirks & AVD_QUIRK_HEVC_V5_HEADER)) {
+		pusha(hevc_ctx->b->bufs.lf_left.addr,
+		      "scratch_addr", 3);
+		pusha(hevc_ctx->b->bufs.lf_left_info.addr,
+		      "scratch_addr", 4);
+		if (avd->variant->quirks & AVD_QUIRK_HEVC_V5_HEADER)
+			pusha(0, "reserved_scratch", 0);
+		pusha(hevc_ctx->b->bufs.az_above.addr,
+		      "scratch_addr", 8);
+		pusha(hevc_ctx->b->bufs.sw_left.addr,
+		      "scratch_addr", 9);
+	} else {
+		pusha(0, "", 3);
+		pusha(0, "", 4);
+		if (avd->variant->quirks & AVD_QUIRK_HEVC_V5_HEADER)
+			pusha(0, "reserved_scratch", 0);
+		pusha(hevc_ctx->b->bufs.az_above.addr,
+		      "scratch_addr", 8);
+		pusha(0, "", 9);
+	}
+
+	push(0, "");
+
+	push_comp(ctx, run->base.comp_out, ctx->comp.offsets);
+
+	pusha((u64)0, "packed_fmt_scratch", 0);
+
+	bytesperline = ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+	if (avd->variant->quirks & AVD_QUIRK_LSR)
+		bytesperline = bytesperline >> 4;
+
+	pusha(run->base.y_out, "hdr_1b4_y_addr_lsb8", 0);
+	push(bytesperline, "hdr_1bc_width_align");
+	pusha(run->base.uv_out, "hdr_1b8_uv_addr_lsb8", 0);
+	push(bytesperline, "hdr_1c0_width_align");
+	push(0, "");
+	push(AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1),
+	     "hdr_54_height_width");
+
+	if (!is_intra)
+		stream_refs(ctx, run);
+
+	if ((sps->flags & V4L2_HEVC_SPS_FLAG_SCALING_LIST_ENABLED))
+		set_scaling_lists(ctx, run);
+	else
+		push(0, "cm3_mark_end_section");
+}
+
+static bool avd_hevc_slice_weighted(const struct v4l2_ctrl_hevc_pps *pps,
+				    const struct v4l2_ctrl_hevc_slice_params *sl)
+{
+	return ((pps->flags & V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED) &&
+		sl->slice_type == V4L2_HEVC_SLICE_TYPE_P) ||
+	       ((pps->flags & V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED) &&
+		sl->slice_type == V4L2_HEVC_SLICE_TYPE_B);
+}
+
+static void stream_weights(struct avd_ctx *ctx, struct avd_hevc_run *run,
+			   const struct v4l2_ctrl_hevc_slice_params *sl)
+{
+	int luma_weight_denom, chroma_weight_denom;
+	u8 chroma_log2_weight_denom;
+	const struct v4l2_hevc_pred_weight_table *pred = &sl->pred_weight_table;
+	bool has_luma_weights = avd_hevc_slice_weighted(run->pps, sl);
+
+	const s8(*delta_chroma_weights)[2];
+	const s8(*chroma_offsets)[2];
+	const s8 *delta_luma_weights;
+	const s8 *luma_offsets;
+
+	if (!has_luma_weights) {
+		push(AVD_OP_WEIGHTS_HDR, "slc_76c_cmd_weights_denom");
+		return;
+	}
+
+	chroma_log2_weight_denom = pred->luma_log2_weight_denom +
+				   pred->delta_chroma_log2_weight_denom;
+
+	push(AVD_OP_WEIGHTS_HDR | AVD_OP_WEIGHTS_HDR_FLAG1(!has_luma_weights) |
+		     AVD_OP_WEIGHTS_HDR_FLAG0(has_luma_weights) |
+		     AVD_OP_WEIGHTS_HDR_LUMA(pred->luma_log2_weight_denom) |
+		     AVD_OP_WEIGHTS_HDR_CHROMA(chroma_log2_weight_denom),
+	     "slc_76c_cmd_weights_denom");
+
+	luma_weight_denom = 1 << pred->luma_log2_weight_denom;
+	chroma_weight_denom = 1 << chroma_log2_weight_denom;
+
+	/* comes from 7.4.7.3 */
+
+	for (int y = 0; y < 2; y++) {
+		if (y == 1 && sl->slice_type != V4L2_HEVC_SLICE_TYPE_B)
+			break;
+		luma_offsets = y == 0 ? pred->luma_offset_l0 :
+					pred->luma_offset_l1;
+		delta_luma_weights =
+			(s8(*))(y == 0 ? pred->delta_luma_weight_l0 :
+					 pred->delta_luma_weight_l1);
+		chroma_offsets = (s8(*)[2])(y == 0 ? pred->chroma_offset_l0 :
+						     pred->chroma_offset_l1);
+		delta_chroma_weights =
+			(s8(*)[2])(y == 0 ? pred->delta_chroma_weight_l0 :
+					    pred->delta_chroma_weight_l1);
+
+		int to = y == 0 ? sl->num_ref_idx_l0_active_minus1 :
+				  sl->num_ref_idx_l1_active_minus1;
+		for (int i = 0; i < to + 1; i++) {
+			/* Avd only expects offsets/weights if they are not the default
+			 * ones, otherwise we get artifacts */
+			if ((delta_luma_weights[i] != 0) ||
+			    (luma_offsets[i] != 0)) {
+				push(AVD_OP_WEIGHTS | AVD_OP_WEIGHTS_IDENT(1) |
+					     AVD_OP_WEIGHTS_LIST_IDX(y) |
+					     AVD_OP_WEIGHTS_INDEX(i) |
+					     AVD_OP_WEIGHTS_WEIGHT(
+						     delta_luma_weights[i] +
+						     luma_weight_denom),
+				     "slc_luma_weights");
+				push(AVD_OP_OFFSETS | AVD_OP_OFFSETS_OFFSET(
+							      luma_offsets[i]),
+				     "slc_luma_offsets");
+			}
+
+			if ((delta_chroma_weights[i][0] != 0) ||
+			    (chroma_offsets[i][0] != 0) ||
+			    (delta_chroma_weights[i][1] != 0) ||
+			    (chroma_offsets[i][1] != 0)) {
+				push(AVD_OP_WEIGHTS | AVD_OP_WEIGHTS_IDENT(2) |
+					     AVD_OP_WEIGHTS_LIST_IDX(y) |
+					     AVD_OP_WEIGHTS_INDEX(i) |
+					     AVD_OP_WEIGHTS_WEIGHT(
+						     delta_chroma_weights[i][0] +
+						     chroma_weight_denom),
+				     "slc_chroma_weights[0]");
+				push(AVD_OP_OFFSETS |
+					     AVD_OP_OFFSETS_OFFSET(
+						     chroma_offsets[i][0]),
+				     "slc_chroma_offsets[0]");
+				push(AVD_OP_WEIGHTS | AVD_OP_WEIGHTS_IDENT(3) |
+					     AVD_OP_WEIGHTS_LIST_IDX(y) |
+					     AVD_OP_WEIGHTS_INDEX(i) |
+					     AVD_OP_WEIGHTS_WEIGHT(
+						     delta_chroma_weights[i][1] +
+						     chroma_weight_denom),
+				     "slc_chroma_weights[1]");
+				push(AVD_OP_OFFSETS |
+					     AVD_OP_OFFSETS_OFFSET(
+						     chroma_offsets[i][1]),
+				     "slc_chroma_offsets[1]");
+			}
+		}
+	}
+}
+
+static void stream_slice_dqtblk(struct avd_ctx *ctx, struct avd_hevc_run *run,
+				const struct v4l2_ctrl_hevc_slice_params *sl)
+{
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
+
+	push(AVD_OP_QP |
+		     AVD_OP_QP_VAL(pps->init_qp_minus26 + 26 +
+				   sl->slice_qp_delta) |
+		     AVD_OP_QP_CB_OFF(pps->pps_cb_qp_offset +
+				      sl->slice_cb_qp_offset) |
+		     AVD_OP_QP_CR_OFF(pps->pps_cr_qp_offset +
+				      sl->slice_cr_qp_offset),
+	     "slc_bcc_cmd_quantization");
+
+	push(AVD_OP_DBLK |
+		     AVD_OP_DBLK_FLAG_SAO_CHROMA(
+			     sl->flags &
+			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_CHROMA) |
+		     AVD_OP_DBLK_FLAG_SAO_LUMA(
+			     sl->flags &
+			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA) |
+		     AVD_OP_DBLK_OFF0(sl->slice_tc_offset_div2) |
+		     AVD_OP_DBLK_OFF1(sl->slice_beta_offset_div2) |
+		     /* i wonder what this should actually be */
+		     AVD_OP_DBLK_FLAG_EN(
+			     !(sl->flags &
+			       V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED) &&
+			     (sps->flags &
+				      V4L2_HEVC_SPS_FLAG_STRONG_INTRA_SMOOTHING_ENABLED ||
+			      sl->flags &
+				      V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA ||
+			      pps->flags &
+				      (V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_OVERRIDE_ENABLED |
+				       V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT))) |
+		     AVD_OP_DBLK_FLAG_FULL_EN(
+			     sl->flags &
+			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED) |
+		     AVD_OP_DBLK_FLAG_TILES_EN(
+			     !(pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) ||
+			     (pps->flags &
+			      V4L2_HEVC_PPS_FLAG_LOOP_FILTER_ACROSS_TILES_ENABLED)) |
+		     AVD_OP_DBLK_FLAG_PCM_EN(
+			     (sps->flags & V4L2_HEVC_SPS_FLAG_PCM_ENABLED) &&
+			     !(sps->flags &
+			       V4L2_HEVC_SPS_FLAG_PCM_LOOP_FILTER_DISABLED)),
+	     "slc_bd0_cmd_deblocking_filter");
+
+	if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B ||
+	    sl->slice_type == V4L2_HEVC_SLICE_TYPE_P) {
+		for (int i = 0; i < sl->num_ref_idx_l0_active_minus1 + 1; i++)
+			push(AVD_OP_REF | AVD_OP_REF_LIST_IDX(0) |
+				     AVD_OP_REF_LOOP_IDX(i) |
+				     AVD_OP_REF_DBP_IDX(sl->ref_idx_l0[i]),
+			     "reference_frames_l0");
+		if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B)
+			for (int i = 0;
+			     i < sl->num_ref_idx_l1_active_minus1 + 1; i++)
+				push(AVD_OP_REF | AVD_OP_REF_LIST_IDX(1) |
+					     AVD_OP_REF_LOOP_IDX(i) |
+					     AVD_OP_REF_DBP_IDX(
+						     sl->ref_idx_l1[i]),
+				     "reference_frames_l1");
+
+		stream_weights(ctx, run, sl);
+	}
+}
+static void stream_slice_mv(struct avd_ctx *ctx, struct avd_hevc_run *run,
+			    const struct v4l2_ctrl_hevc_slice_params *sl,
+			    bool is_first)
+{
+	const struct v4l2_ctrl_hevc_decode_params *decode = run->decode;
+	struct avd_decoded_buffer *dst, *ref;
+	bool ref_valid, col_in_dpb;
+	const u8 *ref_list;
+	u8 col;
+
+	if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_I) {
+		push(AVD_OP_SL_REF |
+			     AVD_OP_SL_REF_SLICE_I(sl->slice_type ==
+						   V4L2_HEVC_SLICE_TYPE_I),
+		     "slc_a8c_cmd_ref_type");
+		return;
+	}
+	/* bidirectional prediction */
+
+	ref_list = sl->slice_type == V4L2_HEVC_SLICE_TYPE_P ? sl->ref_idx_l0 :
+		   sl->flags & V4L2_HEVC_SLICE_PARAMS_FLAG_COLLOCATED_FROM_L0 ?
+							      sl->ref_idx_l0 :
+							      sl->ref_idx_l1;
+
+	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
+	/*
+	 * Clients mark a reference they do not have with an index past the
+	 * DPB (0xff); there is no collocated picture to take MVs from then.
+	 */
+	col = ref_list[sl->collocated_ref_idx];
+	col_in_dpb = col < ARRAY_SIZE(decode->dpb);
+	ref = col_in_dpb ?
+		avd_get_ref_buf(ctx, &dst->base.vb, decode->dpb[col].timestamp) :
+		dst;
+
+	ref_valid = col_in_dpb && !(sl->flags &
+		      V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT) &&
+		    (sl->flags &
+		     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_TEMPORAL_MVP_ENABLED) &&
+		    is_first && !ref->hevc.is_intra;
+
+	push(AVD_OP_SL_REF |
+		     AVD_OP_SL_REF_MAX_MERGE(
+			     5 - sl->five_minus_max_num_merge_cand) |
+		     AVD_OP_SL_REF_FLAG_CABAC(
+			     sl->flags &
+			     V4L2_HEVC_SLICE_PARAMS_FLAG_CABAC_INIT) |
+		     AVD_OP_SL_REF_FLAG0(
+			     (sl->flags &
+			      V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_TEMPORAL_MVP_ENABLED) &&
+			     !(sl->flags &
+			       V4L2_HEVC_SLICE_PARAMS_FLAG_COLLOCATED_FROM_L0)) |
+		     AVD_OP_SL_REF_FLAG1(
+			     sl->slice_type == V4L2_HEVC_SLICE_TYPE_B &&
+			     !(sl->flags &
+			       V4L2_HEVC_SLICE_PARAMS_FLAG_MVD_L1_ZERO)) |
+		     AVD_OP_SL_REF_FLAG2(
+			     (sl->flags &
+			      V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_TEMPORAL_MVP_ENABLED) ||
+			     (sl->flags &
+			      V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT)) |
+		     AVD_OP_SL_REF_NUM_L0(sl->num_ref_idx_l0_active_minus1) |
+		     AVD_OP_SL_REF_NUM_L1(sl->num_ref_idx_l1_active_minus1) |
+		     AVD_OP_SL_REF_SLICE_P(sl->slice_type ==
+					   V4L2_HEVC_SLICE_TYPE_P) |
+		     AVD_OP_SL_REF_SLICE_B(ref_valid),
+	     "slc_a8c_cmd_ref_type");
+
+	if (ref_valid) {
+		dma_addr_t mv_color_addr =
+			vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf,
+						      0) +
+			round_down(vb2_plane_size(&ref->base.vb.vb2_buf, 0) -
+				   mv_color_size(fmt_width(ctx), fmt_height(ctx)),
+				   AVD_ALIGN);
+		pusha(mv_color_addr, "slc_bd4_sps_tile_addr2_lsb8",
+		      decode->dpb[col].pic_order_cnt_val);
+	}
+}
+
+static void set_slice(struct avd_ctx *ctx, struct avd_hevc_run *run,
+		      const struct v4l2_ctrl_hevc_slice_params *sl, u32 size,
+		      u32 offset, u32 flags)
+{
+	dma_addr_t slc_addr =
+		run->base.coded_in + offset + sl->data_byte_offset;
+	push_coded_data(ctx, slc_addr, flags);
+	push(size, "slc_bdc_slice_size");
+}
+
+static int submit_slice_segment(struct avd_ctx *ctx, struct avd_hevc_run *run,
+				const struct v4l2_ctrl_hevc_slice_params *sl,
+				int row, int col, u32 col_bd[23],
+				u32 row_bd[23], u32 pic_in_cts_width,
+				u32 pic_in_cts_height, bool first_slice,
+				bool hflip, bool vflip, u32 coded_flags,
+				u32 last_tile_block)
+{
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	u32 tb_x, tb_y, tile_block, tile_boundary;
+
+	if (coded_flags & NEW_SLICE) {
+		tb_x = sl->slice_segment_addr % pic_in_cts_width;
+		tb_y = sl->slice_segment_addr / pic_in_cts_width;
+
+		tile_block = AVD_OP_SL_LOC_Y(tb_y) | AVD_OP_SL_LOC_X(tb_x);
+
+		if (!(sl->flags &
+		      V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT))
+			last_tile_block = tile_block;
+
+		/*
+		 * tile block start
+		 * CABAC window
+		 */
+		push(AVD_OP_SL_LOC | last_tile_block, "cm3_cmd_set_cabac_xy");
+
+		stream_slice_dqtblk(ctx, run, sl);
+	} else {
+		tile_boundary = AVD_OP_SL_LOC_Y(row_bd[row]) |
+				AVD_OP_SL_LOC_X(col_bd[col]);
+	}
+
+	if (coded_flags & NEW_TILE_ID) {
+		push(AVD_OP_SL_DIM_START |
+			     (coded_flags & NEW_SLICE ? tile_block :
+							tile_boundary),
+		     "cm3_cmd_set_ctb_xy");
+
+		/* tile boundary end */
+		if (pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED)
+			push(AVD_SL_DIM_END_ROW((hflip ? 4 : 0) |
+						(vflip ? 8 : 0)) |
+				     AVD_SL_DIM_END_COL(col) |
+				     AVD_SL_DIM_END_Y(row_bd[row + 1] - 1) |
+				     AVD_SL_DIM_END_X(col_bd[col + 1] - 1),
+			     "cm3_set_ctb_xy");
+		else /* first slice, one CTB */
+			push(AVD_SL_DIM_END_Y(pic_in_cts_height - 1) |
+				     AVD_SL_DIM_END_X(pic_in_cts_width - 1),
+			     "cm3_set_ctb_xy");
+	}
+
+	if (coded_flags & NEW_SLICE)
+		stream_slice_mv(ctx, run, sl, first_slice);
+
+	/* current tile block / boundary ?? */
+	/* Unlike entropy, motion vector window resets every time */
+	push(AVD_SL_DIM_END_COL(1) |
+		     (coded_flags & NEW_SLICE ? tile_block : tile_boundary),
+	     "cm3_set_mv_xy");
+
+	return last_tile_block;
+}
+
+static void compute_tiles_uniform(struct avd_hevc_run *run,
+				  u16 log2_min_cb_size, u16 width, u16 height,
+				  s32 pic_in_cts_width, s32 pic_in_cts_height,
+				  u16 *column_width, u16 *row_height)
+{
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	int i;
+
+	for (i = 0; i < pps->num_tile_columns_minus1 + 1; i++)
+		column_width[i] = ((i + 1) * pic_in_cts_width) /
+					  (pps->num_tile_columns_minus1 + 1) -
+				  (i * pic_in_cts_width) /
+					  (pps->num_tile_columns_minus1 + 1);
+
+	for (i = 0; i < pps->num_tile_rows_minus1 + 1; i++)
+		row_height[i] = ((i + 1) * pic_in_cts_height) /
+					(pps->num_tile_rows_minus1 + 1) -
+				(i * pic_in_cts_height) /
+					(pps->num_tile_rows_minus1 + 1);
+}
+
+static void compute_tiles_non_uniform(struct avd_hevc_run *run,
+				      u16 log2_min_cb_size, u16 width,
+				      u16 height, s32 pic_in_cts_width,
+				      s32 pic_in_cts_height, u16 *column_width,
+				      u16 *row_height)
+{
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	s32 sum = 0;
+	int i;
+
+	for (i = 0; i < pps->num_tile_columns_minus1; i++) {
+		column_width[i] = pps->column_width_minus1[i] + 1;
+		sum += column_width[i];
+	}
+	column_width[i] = pic_in_cts_width - sum;
+
+	sum = 0;
+	for (i = 0; i < pps->num_tile_rows_minus1; i++) {
+		row_height[i] = pps->row_height_minus1[i] + 1;
+		sum += row_height[i];
+	}
+	row_height[i] = pic_in_cts_height - sum;
+}
+
+static void compute_bd(struct avd_hevc_run *run, u32 *col_bd, u32 *row_bd,
+		       u16 *column_width, u16 *row_height)
+{
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	int i;
+
+	for (col_bd[0] = 0, i = 0; i <= pps->num_tile_columns_minus1; i++)
+		col_bd[i + 1] = col_bd[i] + column_width[i];
+
+	for (row_bd[0] = 0, i = 0; i <= pps->num_tile_rows_minus1; i++)
+		row_bd[i + 1] = row_bd[i] + row_height[i];
+}
+
+static void compute_rs_to_ts(struct avd_hevc_run *run, u32 pic_in_ctbs_size,
+			     u32 pic_in_ctbs_width, u32 *col_bd, u32 *row_bd,
+			     u16 *col_width, u16 *row_height,
+			     u32 *ctb_addr_rs_to_ts)
+{
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	int i, j, tb_x, tb_y, tile_x = 0, tile_y = 0;
+	u32 ctb_addr_rs;
+
+	for (ctb_addr_rs = 0; ctb_addr_rs < pic_in_ctbs_size; ctb_addr_rs++) {
+		tb_x = ctb_addr_rs % pic_in_ctbs_width;
+		tb_y = ctb_addr_rs / pic_in_ctbs_width;
+		for (i = 0; i <= pps->num_tile_columns_minus1; i++)
+			if (tb_x >= col_bd[i])
+				tile_x = i;
+		for (j = 0; j <= pps->num_tile_rows_minus1; j++)
+			if (tb_y >= row_bd[j])
+				tile_y = j;
+		ctb_addr_rs_to_ts[ctb_addr_rs] = 0;
+		for (i = 0; i < tile_x; i++)
+			ctb_addr_rs_to_ts[ctb_addr_rs] +=
+				row_height[tile_y] * col_width[i];
+		for (j = 0; j < tile_y; j++)
+			ctb_addr_rs_to_ts[ctb_addr_rs] +=
+				pic_in_ctbs_width * row_height[j];
+		ctb_addr_rs_to_ts[ctb_addr_rs] +=
+			(tb_y - row_bd[tile_y]) * col_width[tile_x] + tb_x -
+			col_bd[tile_x];
+	}
+}
+
+static void compute_tile_ids(struct avd_hevc_run *run, u32 pic_in_ctbs_size,
+			     u32 pic_in_ctbs_width, u32 *col_bd, u32 *row_bd,
+			     u32 *ctb_addr_rs_to_ts, u32 *tile_ids)
+{
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	int j, i, y, x;
+	u32 tile_idx, rs, ts;
+
+	for (j = 0, tile_idx = 0; j <= pps->num_tile_rows_minus1; j++)
+		for (i = 0; i <= pps->num_tile_columns_minus1; i++, tile_idx++)
+			for (y = row_bd[j]; y < row_bd[j + 1]; y++)
+				for (x = col_bd[i]; x < col_bd[i + 1]; x++) {
+					rs = y * pic_in_ctbs_width + x;
+					if (rs >= pic_in_ctbs_size)
+						continue;
+					ts = ctb_addr_rs_to_ts[rs];
+					if (ts < pic_in_ctbs_size)
+						tile_ids[ts] = tile_idx;
+				}
+}
+
+struct sl_ctx {
+	u32 ctx_col;
+	u32 ctx_row;
+	s32 q1_col;
+	s32 q1_row;
+};
+
+/* TODO */
+static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
+{
+	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+	const struct v4l2_ctrl_hevc_slice_params *sl;
+	struct avd_hevc_tile_info *tile_info = &run->tile_info;
+	bool tiles_enabled, first_slice, first_segment;
+	bool hflip, vflip;
+	int slice_segment_offset, entry_point_idx = 0, pos = 0, offset = 0;
+	int row, col, i, s, to;
+	int slice_flag, size, new_offset;
+	int tile_id, last_tile_id;
+	u16 log2_min_cb_size, width, height;
+	s32 max_cu_width, pic_in_ctbs_width, pic_in_ctbs_height;
+	u32 num_cols, last_tile_block = 0;
+	struct sl_ctx last = {
+		.q1_col = -1,
+		.q1_row = -1,
+	};
+
+	width = sps->pic_width_in_luma_samples;
+	height = sps->pic_height_in_luma_samples;
+
+	tiles_enabled = !!(pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED);
+
+	log2_min_cb_size = sps->log2_min_luma_coding_block_size_minus3 + 3;
+
+	num_cols = pps->num_tile_columns_minus1 + 1;
+
+	max_cu_width = 1 << (sps->log2_diff_max_min_luma_coding_block_size +
+			     log2_min_cb_size);
+	pic_in_ctbs_width = (width + max_cu_width - 1) / max_cu_width;
+	pic_in_ctbs_height = (height + max_cu_width - 1) / max_cu_width;
+
+	for (s = 0; s < run->num_slices; s++) {
+		sl = &run->sl[s];
+		slice_segment_offset = 0;
+		to = tiles_enabled ? sl->num_entry_point_offsets + 1 : 1;
+		if (tiles_enabled &&
+		    sl->num_entry_point_offsets + entry_point_idx >
+			    run->num_entry_point_offsets) {
+			dev_err(ctx->dev->dev,
+				"too few entry points: has %d, needs %d",
+				run->num_entry_point_offsets,
+				sl->num_entry_point_offsets + entry_point_idx);
+			return -EINVAL;
+		}
+		for (i = 0; i < to; i++) {
+			first_segment = i == 0;
+			first_slice = s == 0;
+
+			ctx->job.num++;
+
+			if (tiles_enabled && to > 1) {
+				if (i < sl->num_entry_point_offsets) {
+					size = run->entry_point_offsets
+						       [entry_point_idx++];
+					new_offset = size;
+				} else {
+					size = sl->bit_size / 8 -
+					       sl->data_byte_offset -
+					       slice_segment_offset;
+					new_offset =
+						size + sl->data_byte_offset;
+				}
+			} else {
+				size = (sl->bit_size) / 8 -
+				       sl->data_byte_offset;
+				new_offset = size + sl->data_byte_offset;
+			}
+
+			if (tiles_enabled) {
+				tile_id = tile_info->tile_ids
+						  [tile_info->ctb_addr_rs_to_ts
+							   [sl->slice_segment_addr]];
+				last_tile_id =
+					first_slice ?
+						-1 :
+						tile_info->tile_ids
+							[tile_info->ctb_addr_rs_to_ts
+								 [run->sl[s - 1]
+									  .slice_segment_addr]];
+			} else {
+				tile_id = 0;
+				last_tile_id = first_slice ? -1 : 0;
+			}
+
+			slice_flag = 0;
+			if (first_slice || tile_id != last_tile_id ||
+			    !first_segment)
+				slice_flag |= NEW_TILE_ID;
+
+			if (first_segment)
+				slice_flag |= NEW_SLICE;
+
+			vflip = false;
+			hflip = false;
+
+			row = pos / num_cols;
+			col = pos % num_cols;
+			/* More tiles than the boundary tables describe */
+			if (tiles_enabled && (slice_flag & NEW_TILE_ID) &&
+			    row > pps->num_tile_rows_minus1)
+				return -EINVAL;
+
+			/*
+			 * not a fan of this, in JCT-VC-HEVC_V1 only TILES_B_Cisco_1
+			 * seems affected and it only seems to need hflip.
+			 */
+			if (slice_flag & NEW_TILE_ID) {
+				if ((col >= last.ctx_col &&
+				     row > last.ctx_row) ||
+				    (col <= last.q1_col && row > last.q1_row))
+					vflip = true;
+
+				if (!(slice_flag & NEW_SLICE)) {
+					if (row && row == last.ctx_row + 1) {
+						hflip = true;
+						if (!vflip) {
+							last.q1_row = row;
+							last.q1_col = col;
+						}
+					}
+				} else {
+					last.ctx_row = row;
+					last.ctx_col = col;
+					last.q1_row = -1;
+					last.q1_col = -1;
+				}
+			}
+
+			set_slice(
+				ctx, run, sl, size,
+				offset + slice_segment_offset,
+				/* makes WPP more reliable? But not really ?? */
+				(sl->flags & V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT ?
+					 slice_flag & ~NEW_SLICE :
+					 slice_flag)
+					<< 13);
+
+			last_tile_block = submit_slice_segment(
+				ctx, run, sl, row, col, tile_info->col_bd,
+				tile_info->row_bd, pic_in_ctbs_width,
+				pic_in_ctbs_height, first_slice, hflip, vflip,
+				slice_flag, last_tile_block);
+
+			if (slice_flag & NEW_TILE_ID)
+				pos++;
+
+			slice_segment_offset += new_offset;
+		}
+		offset += sl->bit_size / 8;
+	}
+
+	hevc_ctx->submit_num = pos;
+
+	return 0;
+}
+
+static void update_dec_buf_info(struct avd_decoded_buffer *buf,
+				const struct v4l2_ctrl_hevc_slice_params *sl)
+{
+	buf->hevc.is_intra = sl->slice_type == V4L2_HEVC_SLICE_TYPE_I;
+}
+
+static void avd_hevc_adjust_decoded_fmt(struct avd_ctx *ctx,
+					struct v4l2_pix_format_mplane *pix_mp)
+{
+	/* Keep the MV table outside 128-byte-aligned compressed storage. */
+	pix_mp->plane_fmt[0].sizeimage =
+		ALIGN(pix_mp->plane_fmt[0].sizeimage, AVD_ALIGN) +
+		mv_color_size(pix_mp->width, pix_mp->height);
+}
+
+static enum avd_image_fmt
+avd_hevc_sps_image_fmt(const struct v4l2_ctrl_hevc_sps *sps)
+{
+	/* avd_hevc_validate_sps() refuses 4:4:4 and depths other than 8/10. */
+	return avd_sps_image_fmt(sps->bit_depth_luma_minus8,
+				 sps->chroma_format_idc);
+}
+
+static enum avd_image_fmt avd_hevc_get_image_fmt(struct avd_ctx *ctx,
+						 struct v4l2_ctrl *ctrl)
+{
+	if (ctrl->id != V4L2_CID_STATELESS_HEVC_SPS)
+		return AVD_IMG_FMT_ANY;
+
+	return avd_hevc_sps_image_fmt(ctrl->p_new.p_hevc_sps);
+}
+
+/*
+ * The picture must have at least one sample in each direction and the CTB
+ * size must be one of those H.265 allows (CtbLog2SizeY 4 to 6, 7.4.3.2.1):
+ * the picture size in CTBs sizes the tile tables and divides slice addresses.
+ */
+VISIBLE_IF_KUNIT int
+avd_hevc_check_sps_geometry(const struct v4l2_ctrl_hevc_sps *sps)
+{
+	unsigned int ctb_log2 = sps->log2_min_luma_coding_block_size_minus3 + 3 +
+				sps->log2_diff_max_min_luma_coding_block_size;
+
+	if (!sps->pic_width_in_luma_samples || !sps->pic_height_in_luma_samples)
+		return -EINVAL;
+	if (ctb_log2 < 4 || ctb_log2 > 6)
+		return -EINVAL;
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_check_sps_geometry);
+
+static void avd_hevc_pic_in_ctbs(const struct v4l2_ctrl_hevc_sps *sps,
+				 u32 *width, u32 *height)
+{
+	u32 ctb = 1 << (sps->log2_min_luma_coding_block_size_minus3 + 3 +
+			sps->log2_diff_max_min_luma_coding_block_size);
+
+	*width = DIV_ROUND_UP(sps->pic_width_in_luma_samples, ctb);
+	*height = DIV_ROUND_UP(sps->pic_height_in_luma_samples, ctb);
+}
+
+/*
+ * The tile columns and rows must cover the picture, each at least one CTB
+ * wide or high (H.265 7.4.3.3.1). Explicitly sized tiles give all but the
+ * last width and height; the last one takes the rest and must not be empty.
+ * avd_hevc_check_sps_geometry() must have accepted the SPS.
+ */
+VISIBLE_IF_KUNIT int avd_hevc_check_tiles(const struct v4l2_ctrl_hevc_sps *sps,
+					  const struct v4l2_ctrl_hevc_pps *pps)
+{
+	u32 width, height, sum;
+	int i;
+
+	if (!(pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED))
+		return 0;
+
+	if (pps->num_tile_columns_minus1 >= ARRAY_SIZE(pps->column_width_minus1) ||
+	    pps->num_tile_rows_minus1 >= ARRAY_SIZE(pps->row_height_minus1))
+		return -EINVAL;
+
+	avd_hevc_pic_in_ctbs(sps, &width, &height);
+	if (pps->num_tile_columns_minus1 >= width ||
+	    pps->num_tile_rows_minus1 >= height)
+		return -EINVAL;
+	if (pps->flags & V4L2_HEVC_PPS_FLAG_UNIFORM_SPACING)
+		return 0;
+
+	for (i = 0, sum = 0; i < pps->num_tile_columns_minus1; i++)
+		sum += pps->column_width_minus1[i] + 1;
+	if (sum >= width)
+		return -EINVAL;
+
+	for (i = 0, sum = 0; i < pps->num_tile_rows_minus1; i++)
+		sum += pps->row_height_minus1[i] + 1;
+	if (sum >= height)
+		return -EINVAL;
+
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_check_tiles);
+
+/*
+ * Check what the slice builder takes from the slice parameters before it
+ * uses them: the slice address must be a CTB of the picture, the collocated
+ * reference must be an entry of its reference list (H.265 7.4.7.1), and
+ * every slice segment's data must lie in the payload. The
+ * segment layout is the one stream_slices() programs.
+ * avd_hevc_check_sps_geometry() must have accepted the SPS.
+ */
+VISIBLE_IF_KUNIT int
+avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
+		      const struct v4l2_ctrl_hevc_pps *pps,
+		      const struct v4l2_ctrl_hevc_decode_params *decode,
+		      const struct v4l2_ctrl_hevc_slice_params *slices,
+		      u32 num_slices, const u32 *entry_points,
+		      u32 num_entry_points, u32 payload)
+{
+	bool tiles = pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED;
+	u32 num_tiles = (u32)(pps->num_tile_columns_minus1 + 1) *
+			(pps->num_tile_rows_minus1 + 1);
+	u32 width, height, ep = 0, s, i, to;
+	s64 offset = 0, seg_offset, size, next;
+
+	if (!num_slices || payload > INT_MAX)
+		return -EINVAL;
+	avd_hevc_pic_in_ctbs(sps, &width, &height);
+
+	for (s = 0; s < num_slices; s++) {
+		const struct v4l2_ctrl_hevc_slice_params *sl = &slices[s];
+		s64 bytes = sl->bit_size / 8;
+
+		if (sl->slice_segment_addr >= width * height)
+			return -EINVAL;
+
+		if (sl->slice_type != V4L2_HEVC_SLICE_TYPE_I) {
+			bool l0 = sl->slice_type == V4L2_HEVC_SLICE_TYPE_P ||
+				  sl->flags &
+				  V4L2_HEVC_SLICE_PARAMS_FLAG_COLLOCATED_FROM_L0;
+			u8 last = l0 ? sl->num_ref_idx_l0_active_minus1 :
+				       sl->num_ref_idx_l1_active_minus1;
+
+			if (sl->collocated_ref_idx >= ARRAY_SIZE(sl->ref_idx_l0))
+				return -EINVAL;
+			if ((sl->flags &
+			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_TEMPORAL_MVP_ENABLED) &&
+			    sl->collocated_ref_idx > last)
+				return -EINVAL;
+		}
+
+		/* Both denominators are 0 to 7 (7.4.7.3); the core does not check. */
+		if (avd_hevc_slice_weighted(pps, sl)) {
+			const struct v4l2_hevc_pred_weight_table *pred =
+				&sl->pred_weight_table;
+			int chroma = pred->luma_log2_weight_denom +
+				     pred->delta_chroma_log2_weight_denom;
+
+			if (pred->luma_log2_weight_denom > 7 || chroma < 0 ||
+			    chroma > 7)
+				return -EINVAL;
+		}
+
+		to = tiles ? sl->num_entry_point_offsets + 1 : 1;
+		if (tiles && (sl->num_entry_point_offsets >
+				      num_entry_points - ep ||
+			      sl->num_entry_point_offsets >= num_tiles - ep))
+			return -EINVAL;
+
+		seg_offset = 0;
+		for (i = 0; i < to; i++) {
+			if (to > 1 && i < sl->num_entry_point_offsets) {
+				size = entry_points[ep++];
+				next = size;
+			} else if (to > 1) {
+				size = bytes - sl->data_byte_offset - seg_offset;
+				next = size + sl->data_byte_offset;
+			} else {
+				size = bytes - sl->data_byte_offset;
+				next = size + sl->data_byte_offset;
+			}
+			/*
+			 * No valid segment is empty. The slice control starts
+			 * as one zeroed slice, so this is also what a client
+			 * that never sets it asks for.
+			 */
+			if (size <= 0 ||
+			    offset + seg_offset + sl->data_byte_offset + size >
+				    payload)
+				return -EINVAL;
+			seg_offset += next;
+		}
+		offset += bytes;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_check_slices);
+
+VISIBLE_IF_KUNIT int
+avd_hevc_validate_sps_fmt(struct avd_ctx *ctx,
+			  const struct v4l2_ctrl_hevc_sps *sps)
+{
+	/*
+	 * 0x0 is the value the control starts with. A client may write it
+	 * back; avd_hevc_check_sps_geometry() refuses to decode with it.
+	 */
+	if (!sps->pic_width_in_luma_samples != !sps->pic_height_in_luma_samples)
+		return -EINVAL;
+	if (sps->pic_width_in_luma_samples > ctx->coded_fmt.fmt.pix_mp.width ||
+	    sps->pic_height_in_luma_samples > ctx->coded_fmt.fmt.pix_mp.height)
+		return -EINVAL;
+	if (sps->bit_depth_luma_minus8 != sps->bit_depth_chroma_minus8) {
+		dev_err_ratelimited(ctx->dev->dev,
+				    "HEVC unequal luma/chroma bit depths (%u/%u) are unsupported\n",
+				    sps->bit_depth_luma_minus8 + 8,
+				    sps->bit_depth_chroma_minus8 + 8);
+		return -EINVAL;
+	}
+	if (sps->bit_depth_luma_minus8 != 0 && sps->bit_depth_luma_minus8 != 2)
+		/* Only 8 and 10 bit have capture formats */
+		return -EINVAL;
+	if (sps->chroma_format_idc > 2)
+		/*
+		 * 4:4:4 has no capture format, and its frames are never
+		 * completed: each times out and resets the whole decoder.
+		 * The capture formats cover 4:0:0, 4:2:0 and 4:2:2.
+		 */
+		return -EINVAL;
+
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_validate_sps_fmt);
+
+static int avd_hevc_validate_sps(struct avd_ctx *ctx,
+				 const struct v4l2_ctrl_hevc_sps *sps)
+{
+	if (avd_hevc_check_sps_geometry(sps))
+		return -EINVAL;
+
+	return avd_hevc_validate_sps_fmt(ctx, sps);
+}
+
+static int avd_hevc_alloc_bufs(struct avd_ctx *ctx, struct avd_hevc_bank *bank)
+{
+	struct avd_dev *avd = ctx->dev;
+	int ret;
+
+	ret = avd_buf_alloc(avd, &bank->bufs.inst, ctx->fifo_size);
+	if (ret)
+		return ret;
+
+	ret = avd_buf_alloc(avd, &bank->bufs.pipe_state, 0x200);
+	if (ret)
+		return ret;
+
+	return 0;
+}
+
+static void avd_hevc_stop(struct avd_ctx *ctx)
+{
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+	struct avd_dev *avd = ctx->dev;
+	unsigned int i;
+
+	ctx->max_frames = 1;
+	if (!hevc_ctx)
+		return;
+
+	for (i = 0; i < AVD_HEVC_BANKS; i++) {
+		struct avd_h264_bufs *bufs = &hevc_ctx->bank[i].bufs;
+
+		avd_buf_free(avd, &bufs->pipe_state);
+		avd_buf_free(avd, &bufs->inst);
+		avd_buf_free(avd, &bufs->mv_above_info);
+		avd_buf_free(avd, &bufs->az_above);
+		avd_buf_free(avd, &bufs->ip_above);
+		avd_buf_free(avd, &bufs->lf_above);
+		avd_buf_free(avd, &bufs->lf_above_info);
+		avd_buf_free(avd, &bufs->lf_left);
+		avd_buf_free(avd, &bufs->lf_left_info);
+		avd_buf_free(avd, &bufs->sw_left);
+	}
+
+	kfree(hevc_ctx->scratch.sl);
+	kfree(hevc_ctx->scratch.ep);
+	kfree(hevc_ctx->scratch.ctb_addr_rs_to_ts);
+	kfree(hevc_ctx->scratch.tile_ids);
+	kfree(hevc_ctx);
+	ctx->priv = NULL;
+}
+
+static int avd_hevc_start(struct avd_ctx *ctx)
+{
+	struct avd_hevc_ctx *hevc_ctx;
+	unsigned int i;
+	int ret;
+
+	hevc_ctx = kzalloc(sizeof(*hevc_ctx), GFP_KERNEL);
+	if (!hevc_ctx)
+		return -ENOMEM;
+
+	ctx->priv = hevc_ctx;
+	/* Overlap pictures only where the firmware chains VP to PP itself. */
+	hevc_ctx->nbanks = avd_qfw_picture_banks(ctx->dev, AVD_CODEC_HEVC);
+	hevc_ctx->b = &hevc_ctx->bank[0];
+	for (i = 0; i < hevc_ctx->nbanks; i++) {
+		ret = avd_hevc_alloc_bufs(ctx, &hevc_ctx->bank[i]);
+		if (ret)
+			goto err_free_ctx;
+	}
+	ctx->max_frames = hevc_ctx->nbanks;
+
+	return 0;
+
+err_free_ctx:
+	avd_hevc_stop(ctx);
+	return ret;
+}
+
+/* Take a bank no unretired picture uses; record it in the CAPTURE buffer. */
+static int avd_hevc_pick_bank(struct avd_ctx *ctx, struct avd_decoded_buffer *dst)
+{
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+	unsigned int i;
+
+	for (i = 0; i < hevc_ctx->nbanks; i++) {
+		if (hevc_ctx->bank[i].busy)
+			continue;
+		hevc_ctx->bank[i].busy = true;
+		hevc_ctx->b = &hevc_ctx->bank[i];
+		dst->bank = i + 1;
+		return 0;
+	}
+	return -EBUSY;
+}
+
+static void avd_hevc_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
+			  struct vb2_v4l2_buffer *dst_buf,
+			  enum vb2_buffer_state result)
+{
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+	struct avd_decoded_buffer *buf;
+
+	if (!dst_buf || !hevc_ctx)
+		return;
+	buf = vb2_to_avd_decoded_buf(&dst_buf->vb2_buf);
+	if (buf->bank && buf->bank <= hevc_ctx->nbanks)
+		hevc_ctx->bank[buf->bank - 1].busy = false;
+	buf->bank = 0;
+}
+
+static int avd_hevc_alloc_work_buf(struct avd_dev *avd, struct avd_buf *buf,
+				   size_t size)
+{
+	if (size && buf->cpu && buf->size >= size) {
+		memset(buf->cpu, 0, size);
+		return 0;
+	}
+	return avd_buf_alloc(avd, buf, size);
+}
+
+/*
+ * Sizes of the scratch buffers that depend on the tile layout. tile_height is
+ * that of the tallest tile, in luma samples of whole CTBs.
+ *
+ * sw_left holds samples and grows with the bit depth. lf_left and az_above are
+ * taken to do the same, as lf_left does for VP9 and AV1 and az_above does for a
+ * picture without tiles. lf_left_info is the same at every depth, like
+ * lf_above_info.
+ */
+VISIBLE_IF_KUNIT void
+avd_hevc_tile_scratch_sizes(u32 width, u32 cols, u32 tile_height, u32 bit_depth,
+			    struct avd_hevc_tile_scratch *size)
+{
+	/* one block of 16 rows more than the tile has */
+	size->lf_left = (tile_height / 16 + 1) * 18 * bit_depth;
+	size->lf_left_info = (tile_height / 4) * 9;
+	/* not sure if its cols or rows */
+	size->az_above = DIV_ROUND_UP(width, 64) * 18 * bit_depth +
+			 (cols - 1) * 128;
+	size->sw_left = (tile_height / 4) * 27 * bit_depth;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_tile_scratch_sizes);
+
+static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
+{
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+	struct avd_dev *avd = ctx->dev;
+	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	struct avd_hevc_tile_info *tile_info = &run->tile_info;
+	int i, ret, w, bit_depth, max_col = 0, max_row = 0, cols, rows;
+	int log2_min_cb_size, max_cu_width;
+	cols = pps->num_tile_columns_minus1 + 1;
+	rows = pps->num_tile_rows_minus1 + 1;
+
+	if (sps->bit_depth_chroma_minus8 > sps->bit_depth_luma_minus8)
+		bit_depth = sps->bit_depth_chroma_minus8;
+	else
+		bit_depth = sps->bit_depth_luma_minus8;
+
+	bit_depth += 8;
+
+	w = sps->pic_width_in_luma_samples;
+
+	log2_min_cb_size = sps->log2_min_luma_coding_block_size_minus3 + 3;
+	max_cu_width = 1 << (sps->log2_diff_max_min_luma_coding_block_size +
+			     log2_min_cb_size);
+
+	for (i = 0; i < cols; i++)
+		max_col = tile_info->col_width[i] > max_col ?
+				  tile_info->col_width[i] :
+				  max_col;
+
+	for (i = 0; i < rows; i++)
+		max_row = tile_info->row_height[i] > max_row ?
+				  tile_info->row_height[i] :
+				  max_row;
+
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.ip_above,
+				      ((max_col * max_cu_width) / 4) * bit_depth);
+	if (ret)
+		return ret;
+
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.mv_above_info,
+				      ((max_col * max_cu_width) / 16) * 20);
+	if (ret)
+		return ret;
+
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_above,
+				      DIV_ROUND_UP(w, 16) * bit_depth * (10 + 6) +
+					      (cols - 1) * 256);
+	if (ret)
+		return ret;
+
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_above_info,
+				      DIV_ROUND_UP(w + 7, 16) * 36 + cols * 128);
+	if (ret)
+		return ret;
+
+	if (pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) {
+		struct avd_hevc_tile_scratch size;
+
+		avd_hevc_tile_scratch_sizes(w, cols, max_row * max_cu_width,
+					    bit_depth, &size);
+
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_left,
+					      size.lf_left);
+		if (ret)
+			return ret;
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_left_info,
+					      size.lf_left_info);
+		if (ret)
+			return ret;
+
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.az_above,
+					      size.az_above);
+		if (ret)
+			return ret;
+
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.sw_left,
+					      size.sw_left);
+		if (ret)
+			return ret;
+	} else {
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.az_above,
+					      DIV_ROUND_UP(w + 7, 16) * 4 * bit_depth);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int avd_hevc_compute_tiles(struct avd_ctx *ctx, struct avd_hevc_run *run)
+{
+	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	bool tiles_enabled;
+	struct avd_hevc_tile_info *tile_info = &run->tile_info;
+	u16 log2_min_cb_size, width, height;
+	s32 max_cu_width, pic_in_ctbs_width, pic_in_ctbs_height,
+		pic_in_ctbs_size;
+
+	width = sps->pic_width_in_luma_samples;
+	height = sps->pic_height_in_luma_samples;
+
+	log2_min_cb_size = sps->log2_min_luma_coding_block_size_minus3 + 3;
+
+	max_cu_width = 1 << (sps->log2_diff_max_min_luma_coding_block_size +
+			     log2_min_cb_size);
+	pic_in_ctbs_width = (width + max_cu_width - 1) / max_cu_width;
+	pic_in_ctbs_height = (height + max_cu_width - 1) / max_cu_width;
+	pic_in_ctbs_size = pic_in_ctbs_height * pic_in_ctbs_width;
+
+	tiles_enabled = !!(pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED);
+
+	if (avd_hevc_check_tiles(sps, pps))
+		return -EINVAL;
+
+	if (!tiles_enabled) {
+		tile_info->col_width[0] = pic_in_ctbs_width;
+		tile_info->row_height[0] = pic_in_ctbs_height;
+		return 0;
+	}
+
+	if (ctx) {
+		struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+
+		if ((size_t)pic_in_ctbs_size > hevc_ctx->scratch.tile_ctbs_cap) {
+			u32 *rs_to_ts, *tile_ids;
+
+			rs_to_ts = krealloc_array(hevc_ctx->scratch.ctb_addr_rs_to_ts,
+						  pic_in_ctbs_size, sizeof(*rs_to_ts),
+						  GFP_KERNEL);
+			if (!rs_to_ts)
+				return -ENOMEM;
+			hevc_ctx->scratch.ctb_addr_rs_to_ts = rs_to_ts;
+
+			tile_ids = krealloc_array(hevc_ctx->scratch.tile_ids,
+						  pic_in_ctbs_size, sizeof(*tile_ids),
+						  GFP_KERNEL);
+			if (!tile_ids)
+				return -ENOMEM;
+			hevc_ctx->scratch.tile_ids = tile_ids;
+			hevc_ctx->scratch.tile_ctbs_cap = pic_in_ctbs_size;
+		}
+		memset(hevc_ctx->scratch.tile_ids, 0,
+		       sizeof(*tile_info->tile_ids) * pic_in_ctbs_size);
+		tile_info->ctb_addr_rs_to_ts = hevc_ctx->scratch.ctb_addr_rs_to_ts;
+		tile_info->tile_ids = hevc_ctx->scratch.tile_ids;
+	} else {
+		tile_info->ctb_addr_rs_to_ts =
+			kcalloc(pic_in_ctbs_size,
+				sizeof(*tile_info->ctb_addr_rs_to_ts),
+				GFP_KERNEL);
+		if (!tile_info->ctb_addr_rs_to_ts)
+			return -ENOMEM;
+
+		tile_info->tile_ids =
+			kcalloc(pic_in_ctbs_size, sizeof(*tile_info->tile_ids),
+				GFP_KERNEL);
+		if (!tile_info->tile_ids)
+			return -ENOMEM;
+	}
+
+	if (pps->flags & V4L2_HEVC_PPS_FLAG_UNIFORM_SPACING) {
+		compute_tiles_uniform(run, log2_min_cb_size, width,
+				      height, pic_in_ctbs_width,
+				      pic_in_ctbs_height,
+				      tile_info->col_width,
+				      tile_info->row_height);
+	} else {
+		compute_tiles_non_uniform(run, log2_min_cb_size, width,
+					  height, pic_in_ctbs_width,
+					  pic_in_ctbs_height,
+					  tile_info->col_width,
+					  tile_info->row_height);
+	}
+
+	compute_bd(run, tile_info->col_bd, tile_info->row_bd,
+		   tile_info->col_width, tile_info->row_height);
+
+	/*
+	 * 6.5.1 CTB raster and tile scanning conversion process
+	 * (6-7) and (6-9)
+	 *
+	 * we really only need to know if tileidx != last tileidx
+	 * so doing all this is stupid
+	 */
+	compute_rs_to_ts(run, pic_in_ctbs_size, pic_in_ctbs_width,
+			 tile_info->col_bd, tile_info->row_bd,
+			 tile_info->col_width, tile_info->row_height,
+			 tile_info->ctb_addr_rs_to_ts);
+	compute_tile_ids(run, pic_in_ctbs_size, pic_in_ctbs_width,
+			 tile_info->col_bd,
+			 tile_info->row_bd,
+			 tile_info->ctb_addr_rs_to_ts,
+			 tile_info->tile_ids);
+
+	return 0;
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/* Build the tile tables of a picture and copy out tile_ids in tile scan order. */
+int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
+				 const struct v4l2_ctrl_hevc_pps *pps,
+				 u32 *tile_ids, size_t n)
+{
+	struct avd_hevc_run *run;
+	u32 width, height;
+	int ret;
+
+	run = kzalloc(sizeof(*run), GFP_KERNEL);
+	if (!run)
+		return -ENOMEM;
+	run->sps = sps;
+	run->pps = pps;
+	ret = avd_hevc_compute_tiles(NULL, run);
+	if (!ret) {
+		size_t count;
+
+		avd_hevc_pic_in_ctbs(sps, &width, &height);
+		count = min_t(size_t, n, (size_t)width * height);
+		if (run->tile_info.tile_ids)
+			memcpy(tile_ids, run->tile_info.tile_ids,
+			       count * sizeof(*tile_ids));
+		else
+			memset(tile_ids, 0, count * sizeof(*tile_ids));
+	}
+	kfree(run->tile_info.ctb_addr_rs_to_ts);
+	kfree(run->tile_info.tile_ids);
+	kfree(run);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_kunit_compute_tiles);
+#endif
+
+/*
+ * The slice builder below expects the GStreamer layout: the slices tile the
+ * OUTPUT buffer as whole NALs, bit_size covers the whole NAL and
+ * data_byte_offset is the slice data's offset inside it. FFmpeg's request
+ * API backend instead gives each slice's data_byte_offset from the start of
+ * the buffer and a bit_size of the slice data only, so every slice was given
+ * a wrong address and size and the VP raised its error interrupt on every
+ * frame. Detect the absolute layout (complete and unambiguous) and rewrite
+ * the run's private copy into the equivalent NAL-relative description.
+ */
+static void avd_hevc_normalize_slices(struct avd_hevc_run *run, u32 payload)
+{
+	struct v4l2_ctrl_hevc_slice_params *sl =
+		(struct v4l2_ctrl_hevc_slice_params *)run->sl;
+	u64 nal_end = 0, data_end = 0, prev_end = 0;
+	bool nal = true, absolute = true;
+	int i;
+
+	if (!run->num_slices || !payload)
+		return;
+	for (i = 0; i < run->num_slices; i++) {
+		u64 bytes = DIV_ROUND_UP((u64)sl[i].bit_size, 8);
+		u64 start = sl[i].data_byte_offset;
+
+		if (!bytes || start >= bytes || nal_end + bytes > payload)
+			nal = false;
+		nal_end += bytes;
+		if (!bytes || start < data_end || start + bytes > payload)
+			absolute = false;
+		data_end = start + bytes;
+	}
+	nal &= nal_end == payload;
+	absolute &= data_end == payload;
+	if (!absolute || nal)
+		return;
+	for (i = 0; i < run->num_slices; i++) {
+		u64 bytes = DIV_ROUND_UP((u64)sl[i].bit_size, 8);
+		u64 start = sl[i].data_byte_offset;
+
+		sl[i].data_byte_offset = start - prev_end;
+		sl[i].bit_size = (start - prev_end + bytes) * 8;
+		prev_end = start + bytes;
+	}
+}
+
+static int avd_hevc_copy_ctrls(struct avd_ctx *ctx, struct avd_hevc_run *run)
+{
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+	struct v4l2_ctrl *sl, *ep, *decode, *sps, *pps, *scaling;
+	u32 dst_len, mv_color_len;
+	int ret = 0;
+
+	sl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_HEVC_SLICE_PARAMS);
+	ep = v4l2_ctrl_find(&ctx->ctrl_hdl,
+			    V4L2_CID_STATELESS_HEVC_ENTRY_POINT_OFFSETS);
+	if (!sl || !ep)
+		return -EINVAL;
+	decode = v4l2_ctrl_find(&ctx->ctrl_hdl,
+				V4L2_CID_STATELESS_HEVC_DECODE_PARAMS);
+	sps = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_HEVC_SPS);
+	pps = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_HEVC_PPS);
+	scaling = v4l2_ctrl_find(&ctx->ctrl_hdl,
+				 V4L2_CID_STATELESS_HEVC_SCALING_MATRIX);
+
+	if (!decode || !sps || !pps || !scaling)
+		return -ENOMEM;
+
+	/*
+	 * Setting a larger dynamic array on a queued request reallocates the
+	 * array's storage, which this run would otherwise keep using. Copy what
+	 * the run needs while holding the control lock.
+	 */
+	v4l2_ctrl_lock(sl);
+	/*
+	 * A plain VIDIOC_S_EXT_CTRLS can also change the picture controls
+	 * while the job is built. The checks below and the builder must see
+	 * the same values, so take copies of those too.
+	 */
+	memcpy(&hevc_ctx->scratch.decode, decode->p_cur.p,
+	       sizeof(hevc_ctx->scratch.decode));
+	memcpy(&hevc_ctx->scratch.sps, sps->p_cur.p,
+	       sizeof(hevc_ctx->scratch.sps));
+	memcpy(&hevc_ctx->scratch.pps, pps->p_cur.p,
+	       sizeof(hevc_ctx->scratch.pps));
+	memcpy(&hevc_ctx->scratch.scaling_matrix, scaling->p_cur.p,
+	       sizeof(hevc_ctx->scratch.scaling_matrix));
+	run->decode = &hevc_ctx->scratch.decode;
+	run->sps = &hevc_ctx->scratch.sps;
+	run->pps = &hevc_ctx->scratch.pps;
+	run->scaling_matrix = &hevc_ctx->scratch.scaling_matrix;
+
+	if (sl->elems > hevc_ctx->scratch.sl_cap) {
+		struct v4l2_ctrl_hevc_slice_params *tmp;
+
+		tmp = krealloc_array(hevc_ctx->scratch.sl, sl->elems,
+				     sl->elem_size, GFP_KERNEL);
+		if (!tmp) {
+			ret = -ENOMEM;
+			goto unlock;
+		}
+		hevc_ctx->scratch.sl = tmp;
+		hevc_ctx->scratch.sl_cap = sl->elems;
+	}
+	if (sl->elems)
+		memcpy(hevc_ctx->scratch.sl, sl->p_cur.p,
+		       sl->elems * sl->elem_size);
+	run->num_slices = sl->elems;
+	run->sl = hevc_ctx->scratch.sl;
+
+	if (ep->elems > hevc_ctx->scratch.ep_cap) {
+		u32 *tmp;
+
+		tmp = krealloc_array(hevc_ctx->scratch.ep, ep->elems,
+				     ep->elem_size, GFP_KERNEL);
+		if (!tmp) {
+			ret = -ENOMEM;
+			goto unlock;
+		}
+		hevc_ctx->scratch.ep = tmp;
+		hevc_ctx->scratch.ep_cap = ep->elems;
+	}
+	if (ep->elems)
+		memcpy(hevc_ctx->scratch.ep, ep->p_cur.p,
+		       ep->elems * ep->elem_size);
+	run->num_entry_point_offsets = ep->elems;
+	run->entry_point_offsets = hevc_ctx->scratch.ep;
+unlock:
+	v4l2_ctrl_unlock(sl);
+	if (ret)
+		return ret;
+
+	dst_len = run->base.bufs.dst->vb2_buf.planes[0].length;
+	mv_color_len = mv_color_size(fmt_width(ctx), fmt_height(ctx));
+	run->addresses.mv_color =
+		run->base.y_out + round_down(dst_len - mv_color_len, AVD_ALIGN);
+	return 0;
+}
+
+static int avd_hevc_run_preamble(struct avd_ctx *ctx, struct avd_hevc_run *run)
+{
+	/*
+	 * Apply the request's controls before reading them. Until then the
+	 * element counts of the dynamic arrays belong to the previous request
+	 * (elems) or to whoever set controls last (new_elems), and setting a
+	 * larger array can move their storage.
+	 */
+	avd_run_preamble(ctx, &run->base);
+	if (run->base.setup_err)
+		return run->base.setup_err;
+
+	return avd_hevc_copy_ctrls(ctx, run);
+}
+
+static int avd_hevc_run(struct avd_ctx *ctx)
+{
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+	struct avd_hevc_run run = {};
+	struct avd_decoded_buffer *dst;
+	u32 payload;
+	int ret;
+
+	ret = avd_hevc_run_preamble(ctx, &run);
+	if (ret)
+		goto complete;
+
+	/* Also validate controls applied from a queued request before submission. */
+	ret = avd_hevc_validate_sps(ctx, run.sps);
+	if (!ret)
+		ret = avd_check_run_image_fmt(ctx,
+					      avd_hevc_sps_image_fmt(run.sps));
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, run.sps->pic_width_in_luma_samples,
+					run.sps->pic_height_in_luma_samples);
+	/* Interchange images are 4:2:0; 4:0:0 and 4:2:2 have other planes. */
+	if (!ret && run.sps->chroma_format_idc != 1 &&
+	    avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
+		ret = -EINVAL;
+	if (ret)
+		goto complete;
+
+	payload = vb2_get_plane_payload(&run.base.bufs.src->vb2_buf, 0);
+	avd_hevc_normalize_slices(&run, payload);
+	ret = avd_hevc_check_slices(run.sps, run.pps, run.decode, run.sl,
+				    run.num_slices, run.entry_point_offsets,
+				    run.num_entry_point_offsets, payload);
+	if (ret)
+		goto complete;
+	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
+	update_dec_buf_info(dst, &run.sl[0]);
+
+	ret = avd_hevc_pick_bank(ctx, dst);
+	if (ret)
+		goto complete;
+
+	ret = avd_hevc_compute_tiles(ctx, &run);
+	if (ret)
+		goto complete;
+
+	ret = avd_hevc_alloc_scratch(ctx, &run);
+	if (ret)
+		goto complete;
+
+	ret = avd_init_job(ctx, AVD_CODEC_HEVC,
+			   run.num_slices + run.num_entry_point_offsets + 1);
+	if (ret)
+		goto complete;
+
+	set_header(ctx, &run);
+	ret = stream_slices(ctx, &run);
+	avd_run_postamble(ctx, &run.base);
+	if (!ret) {
+		ctx->job_fifo = hevc_ctx->b->bufs.inst.addr;
+		ret = avd_submit_job(ctx);
+	}
+	goto done;
+
+complete:
+	/* The request was applied; complete it on every way out. */
+	avd_run_postamble(ctx, &run.base);
+done:
+	return ret;
+}
+
+static int avd_hevc_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
+{
+	if (ctrl->id == V4L2_CID_STATELESS_HEVC_SPS) {
+		const struct v4l2_ctrl_hevc_sps *sps = ctrl->p_new.p_hevc_sps;
+		struct vb2_queue *vq =
+			ctx->fh.m2m_ctx ?
+				v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
+						V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) :
+				NULL;
+
+		/*
+		 * Pre-streaming format negotiation (e.g. Chromium
+		 * SetExtCtrlsInit) populates dimensions, chroma format and bit
+		 * depth while leaving CTB size fields zeroed. Defer the CTB
+		 * geometry check until streaming / avd_hevc_run().
+		 */
+		if ((!vq || !vb2_is_streaming(vq)) &&
+		    !sps->log2_min_luma_coding_block_size_minus3 &&
+		    !sps->log2_diff_max_min_luma_coding_block_size)
+			return avd_hevc_validate_sps_fmt(ctx, sps);
+
+		return avd_hevc_validate_sps(ctx, sps);
+	}
+
+	return 0;
+}
+
+static unsigned int avd_hevc_pp_kicks(struct avd_ctx *ctx)
+{
+	struct avd_hevc_ctx *priv = ctx->priv;
+
+	return max_t(int, priv->submit_num, 1);
+}
+
+static void avd_hevc_submit(struct avd_ctx *ctx)
+{
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+	struct avd_dev *avd = ctx->dev;
+
+	writel(AVD_OP_EXEC |
+		       AVD_OP_EXEC_FLAG_START_REV4(avd->variant->revision ==
+						   4) |
+		       AVD_OP_EXEC_FLAG_START_REV3(avd->variant->revision ==
+						   3) |
+		       AVD_OP_EXEC_FIFO_IDX(ctx->fifo_idx) |
+		       AVD_OP_EXEC_FIFO_MASK(avd->variant->fifo_slots),
+	       avd->ctrl + avd->variant->submit_offset);
+	for (int i = 0; i < hevc_ctx->submit_num - 1; i++) {
+		writel(AVD_OP_EXEC | AVD_OP_EXEC_FIFO_IDX(ctx->fifo_idx) |
+			       AVD_OP_EXEC_FIFO_MASK(avd->variant->fifo_slots),
+		       avd->ctrl + avd->variant->submit_offset);
+	}
+}
+
+static void avd_hevc_t6040_fill_scaling(u8 *hdr, u8 *scl,
+					const struct v4l2_ctrl_hevc_scaling_matrix *s)
+{
+	u8 (*dc_16x16)[3] = (u8(*)[3])s->scaling_list_dc_coef_16x16;
+	u8 (*sc_4x4)[4][4] = (u8(*)[4][4])s->scaling_list_4x4;
+	u8 (*sc_8x8)[2][4][8] = (u8(*)[2][4][8])s->scaling_list_8x8;
+	u8 (*sc_16x16)[2][4][8] = (u8(*)[2][4][8])s->scaling_list_16x16;
+	u8 (*sc_32x32)[2][4][8] = (u8(*)[2][4][8])s->scaling_list_32x32;
+	size_t off = 4;
+	int i, j, k;
+
+	avd_t6040_put_le32(hdr, 0x30, HEVC_SCL_DIMS | BIT(24));
+	for (i = 0; i < 2; i++)
+		avd_t6040_put_le32(hdr, 0x34 + i * 4,
+				   AVD_SCALING_I2(dc_16x16[i][0]) |
+				   AVD_SCALING_I1(dc_16x16[i][1]) |
+				   AVD_SCALING_I0(dc_16x16[i][2]));
+	for (i = 0; i < 2; i++)
+		avd_t6040_put_le32(hdr, 0x3c + i * 4,
+				   AVD_SCALING_I2(s->scaling_list_dc_coef_32x32[i]));
+
+	for (i = 0; i < 6; i++)
+		for (j = 0; j < 4; j++, off += 4)
+			avd_t6040_put_le32(scl, off,
+					   AVD_SCALING_I3(sc_4x4[i][0][j]) |
+					   AVD_SCALING_I2(sc_4x4[i][1][j]) |
+					   AVD_SCALING_I1(sc_4x4[i][2][j]) |
+					   AVD_SCALING_I0(sc_4x4[i][3][j]));
+	for (i = 0; i < 6; i++)
+		for (j = 0; j < 2; j++)
+			for (k = 0; k < 8; k++, off += 4)
+				avd_t6040_put_le32(scl, off,
+						   AVD_SCALING_I3(sc_8x8[i][j][0][k]) |
+						   AVD_SCALING_I2(sc_8x8[i][j][1][k]) |
+						   AVD_SCALING_I1(sc_8x8[i][j][2][k]) |
+						   AVD_SCALING_I0(sc_8x8[i][j][3][k]));
+	for (i = 0; i < 6; i++)
+		for (j = 0; j < 2; j++)
+			for (k = 0; k < 8; k++, off += 4)
+				avd_t6040_put_le32(scl, off,
+						   AVD_SCALING_I3(sc_16x16[i][j][0][k]) |
+						   AVD_SCALING_I2(sc_16x16[i][j][1][k]) |
+						   AVD_SCALING_I1(sc_16x16[i][j][2][k]) |
+						   AVD_SCALING_I0(sc_16x16[i][j][3][k]));
+	for (i = 0; i < 2; i++)
+		for (j = 0; j < 2; j++)
+			for (k = 0; k < 8; k++, off += 4)
+				avd_t6040_put_le32(scl, off,
+						   AVD_SCALING_I3(sc_32x32[i][j][0][k]) |
+						   AVD_SCALING_I2(sc_32x32[i][j][1][k]) |
+						   AVD_SCALING_I1(sc_32x32[i][j][2][k]) |
+						   AVD_SCALING_I0(sc_32x32[i][j][3][k]));
+}
+
+static int avd_hevc_t6040_fill_weights(u8 *dst_sl,
+				       const struct v4l2_ctrl_hevc_pps *pps,
+				       const struct v4l2_ctrl_hevc_slice_params *sl)
+{
+	const struct v4l2_hevc_pred_weight_table *pred = &sl->pred_weight_table;
+	bool has_weights =
+		((pps->flags & V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED) &&
+		 sl->slice_type == V4L2_HEVC_SLICE_TYPE_P) ||
+		((pps->flags & V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED) &&
+		 sl->slice_type == V4L2_HEVC_SLICE_TYPE_B);
+	u8 chroma_log2;
+	int luma_denom, chroma_denom;
+	unsigned int wp = 0;
+
+	if (!has_weights) {
+		avd_t6040_put_le32(dst_sl, 0x84, AVD_OP_WEIGHTS_HDR);
+		return 0;
+	}
+
+	chroma_log2 = pred->luma_log2_weight_denom + pred->delta_chroma_log2_weight_denom;
+	luma_denom = 1 << pred->luma_log2_weight_denom;
+	chroma_denom = 1 << chroma_log2;
+
+	avd_t6040_put_le32(dst_sl, 0x84,
+			   AVD_OP_WEIGHTS_HDR | AVD_OP_WEIGHTS_HDR_FLAG0(1) |
+			   AVD_OP_WEIGHTS_HDR_LUMA(pred->luma_log2_weight_denom) |
+			   AVD_OP_WEIGHTS_HDR_CHROMA(chroma_log2));
+
+	for (int y = 0; y < (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B ? 2 : 1); y++) {
+		const s8 *lo = y == 0 ? pred->luma_offset_l0 : pred->luma_offset_l1;
+		const s8 *dl = (const s8 *)(y == 0 ? pred->delta_luma_weight_l0 :
+						     pred->delta_luma_weight_l1);
+		const s8 (*co)[2] = (const s8 (*)[2])(y == 0 ? pred->chroma_offset_l0 :
+							       pred->chroma_offset_l1);
+		const s8 (*dc)[2] = (const s8 (*)[2])(y == 0 ? pred->delta_chroma_weight_l0 :
+							       pred->delta_chroma_weight_l1);
+		int to = y == 0 ? sl->num_ref_idx_l0_active_minus1 :
+				  sl->num_ref_idx_l1_active_minus1;
+
+		for (int i = 0; i < to + 1; i++) {
+			if (dl[i] || lo[i]) {
+				if (wp >= AVD_T6040_HEVC_MAX_WEIGHTS)
+					return -EINVAL;
+				avd_t6040_put_le32(dst_sl, 0x88 + wp * 4,
+						   AVD_OP_WEIGHTS | AVD_OP_WEIGHTS_IDENT(1) |
+						   AVD_OP_WEIGHTS_LIST_IDX(y) |
+						   AVD_OP_WEIGHTS_INDEX(i) |
+						   AVD_OP_WEIGHTS_WEIGHT(dl[i] + luma_denom));
+				avd_t6040_put_le32(dst_sl, 0xe8 + wp * 4,
+						   AVD_OP_OFFSETS | AVD_OP_OFFSETS_OFFSET(lo[i]));
+				wp++;
+			}
+			if (dc[i][0] || co[i][0] || dc[i][1] || co[i][1]) {
+				if (wp + 2 > AVD_T6040_HEVC_MAX_WEIGHTS)
+					return -EINVAL;
+				avd_t6040_put_le32(dst_sl, 0x88 + wp * 4,
+						   AVD_OP_WEIGHTS | AVD_OP_WEIGHTS_IDENT(2) |
+						   AVD_OP_WEIGHTS_LIST_IDX(y) |
+						   AVD_OP_WEIGHTS_INDEX(i) |
+						   AVD_OP_WEIGHTS_WEIGHT(dc[i][0] + chroma_denom));
+				avd_t6040_put_le32(dst_sl, 0xe8 + wp * 4,
+						   AVD_OP_OFFSETS |
+						   AVD_OP_OFFSETS_OFFSET(co[i][0]));
+				wp++;
+				avd_t6040_put_le32(dst_sl, 0x88 + wp * 4,
+						   AVD_OP_WEIGHTS | AVD_OP_WEIGHTS_IDENT(3) |
+						   AVD_OP_WEIGHTS_LIST_IDX(y) |
+						   AVD_OP_WEIGHTS_INDEX(i) |
+						   AVD_OP_WEIGHTS_WEIGHT(dc[i][1] + chroma_denom));
+				avd_t6040_put_le32(dst_sl, 0xe8 + wp * 4,
+						   AVD_OP_OFFSETS |
+						   AVD_OP_OFFSETS_OFFSET(co[i][1]));
+				wp++;
+			}
+		}
+	}
+	avd_t6040_put_le32(dst_sl, 0x80, wp);
+	return 0;
+}
+
+static int avd_hevc_t6040_fill_slice(struct avd_ctx *ctx,
+				     struct avd_hevc_run *run,
+				     const struct v4l2_ctrl_hevc_slice_params *sl,
+				     bool is_first, u8 *dst_sl)
+{
+	const struct v4l2_ctrl_hevc_decode_params *decode = run->decode;
+	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
+	struct avd_decoded_buffer *dst, *ref;
+	u32 qp, dblk, sl_ref;
+	unsigned int ref_pos = 0;
+
+	qp = AVD_OP_QP |
+	     AVD_OP_QP_VAL(pps->init_qp_minus26 + 26 + sl->slice_qp_delta) |
+	     AVD_OP_QP_CB_OFF(pps->pps_cb_qp_offset + sl->slice_cb_qp_offset) |
+	     AVD_OP_QP_CR_OFF(pps->pps_cr_qp_offset + sl->slice_cr_qp_offset);
+	{
+		u64 sl_fl = sl->flags;
+		bool dblk_en = !(sl_fl &
+				 V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED) &&
+			       ((sps->flags & V4L2_HEVC_SPS_FLAG_STRONG_INTRA_SMOOTHING_ENABLED) ||
+				(sl_fl & V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA) ||
+				(pps->flags &
+				 (V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_OVERRIDE_ENABLED |
+				  V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT)));
+		bool lf_slices =
+			!!(sl_fl &
+			   V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED);
+
+		bool lf_tiles =
+			!(pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) ||
+			!!(pps->flags & V4L2_HEVC_PPS_FLAG_LOOP_FILTER_ACROSS_TILES_ENABLED);
+
+		dblk = AVD_OP_DBLK |
+		       AVD_OP_DBLK_FLAG_SAO_CHROMA(sl_fl &
+						   V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_CHROMA) |
+		       AVD_OP_DBLK_FLAG_SAO_LUMA(sl_fl &
+						 V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA) |
+		       AVD_OP_DBLK_OFF0(sl->slice_tc_offset_div2) |
+		       AVD_OP_DBLK_OFF1(sl->slice_beta_offset_div2) |
+		       AVD_OP_DBLK_FLAG_EN(dblk_en) |
+		       AVD_OP_DBLK_FLAG_FULL_EN(lf_slices) |
+		       AVD_OP_DBLK_FLAG_TILES_EN(lf_tiles) |
+		       AVD_OP_DBLK_FLAG_PCM_EN((sps->flags & V4L2_HEVC_SPS_FLAG_PCM_ENABLED) &&
+					       !(sps->flags &
+						 V4L2_HEVC_SPS_FLAG_PCM_LOOP_FILTER_DISABLED));
+	}
+	avd_t6040_put_le32(dst_sl, 0x148, qp);
+	avd_t6040_put_le32(dst_sl, 0x14c, dblk);
+
+	if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_I) {
+		avd_t6040_put_le32(dst_sl, 0x04,
+				   AVD_OP_SL_REF | AVD_OP_SL_REF_SLICE_I(1));
+		return 0;
+	}
+
+	for (int i = 0; i < sl->num_ref_idx_l0_active_minus1 + 1; i++) {
+		if (ref_pos >= 30)
+			return -EINVAL;
+		avd_t6040_put_le32(dst_sl, 0x08 + ref_pos++ * 4,
+				   AVD_OP_REF | AVD_OP_REF_LIST_IDX(0) |
+				   AVD_OP_REF_LOOP_IDX(i) |
+				   AVD_OP_REF_DBP_IDX(sl->ref_idx_l0[i]));
+	}
+	if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B) {
+		for (int i = 0; i < sl->num_ref_idx_l1_active_minus1 + 1; i++) {
+			if (ref_pos >= 30)
+				return -EINVAL;
+			avd_t6040_put_le32(dst_sl, 0x08 + ref_pos++ * 4,
+					   AVD_OP_REF | AVD_OP_REF_LIST_IDX(1) |
+					   AVD_OP_REF_LOOP_IDX(i) |
+					   AVD_OP_REF_DBP_IDX(sl->ref_idx_l1[i]));
+		}
+	}
+
+	{
+		int ret = avd_hevc_t6040_fill_weights(dst_sl, pps, sl);
+
+		if (ret)
+			return ret;
+	}
+
+	{
+		const u8 *ref_list =
+			sl->slice_type == V4L2_HEVC_SLICE_TYPE_P ? sl->ref_idx_l0 :
+			(sl->flags & V4L2_HEVC_SLICE_PARAMS_FLAG_COLLOCATED_FROM_L0 ?
+			 sl->ref_idx_l0 : sl->ref_idx_l1);
+		u8 col = ref_list[sl->collocated_ref_idx];
+		bool col_in_dpb = col < ARRAY_SIZE(decode->dpb);
+		bool tmvp = !!(sl->flags & V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_TEMPORAL_MVP_ENABLED);
+		bool dep_sl = !!(sl->flags &
+				 V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT);
+		bool ref_valid;
+
+		dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
+		ref = col_in_dpb ?
+			avd_get_ref_buf(ctx, &dst->base.vb, decode->dpb[col].timestamp) :
+			dst;
+		ref_valid = col_in_dpb && !dep_sl && tmvp && is_first && !ref->hevc.is_intra;
+
+		sl_ref = AVD_OP_SL_REF |
+			 AVD_OP_SL_REF_MAX_MERGE(5 - sl->five_minus_max_num_merge_cand) |
+			 AVD_OP_SL_REF_FLAG_CABAC(sl->flags &
+						  V4L2_HEVC_SLICE_PARAMS_FLAG_CABAC_INIT) |
+			 AVD_OP_SL_REF_FLAG0(tmvp &&
+					     !(sl->flags &
+					       V4L2_HEVC_SLICE_PARAMS_FLAG_COLLOCATED_FROM_L0)) |
+			 AVD_OP_SL_REF_FLAG1(sl->slice_type == V4L2_HEVC_SLICE_TYPE_B &&
+					     !(sl->flags &
+					       V4L2_HEVC_SLICE_PARAMS_FLAG_MVD_L1_ZERO)) |
+			 AVD_OP_SL_REF_FLAG2(tmvp || dep_sl) |
+			 AVD_OP_SL_REF_NUM_L0(sl->num_ref_idx_l0_active_minus1) |
+			 AVD_OP_SL_REF_NUM_L1(sl->num_ref_idx_l1_active_minus1) |
+			 AVD_OP_SL_REF_SLICE_P(sl->slice_type == V4L2_HEVC_SLICE_TYPE_P) |
+			 AVD_OP_SL_REF_SLICE_B(ref_valid);
+		avd_t6040_put_le32(dst_sl, 0x04, sl_ref);
+
+		if (ref_valid) {
+			dma_addr_t mv_addr =
+				vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf, 0) +
+				round_down(vb2_plane_size(&ref->base.vb.vb2_buf, 0) -
+					   mv_color_size(fmt_width(ctx), fmt_height(ctx)),
+					   AVD_ALIGN);
+
+			avd_t6040_put_iova_split(dst_sl, 0x150, 0x16c, mv_addr);
+		}
+	}
+
+	return 0;
+}
+
+static int avd_hevc_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
+{
+	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+	struct avd_hevc_run run = {};
+	const struct v4l2_ctrl_hevc_decode_params *decode;
+	const struct v4l2_ctrl_hevc_sps *sps;
+	const struct v4l2_ctrl_hevc_pps *pps;
+	struct avd_hevc_tile_info *tile_info;
+	struct avd_decoded_buffer *dst;
+	struct sl_ctx last = { .q1_col = -1, .q1_row = -1 };
+	u8 *fp, *dim, *hdr, *bufs, *tdims;
+	u32 payload, width, height, log2_ctb, bytesperline, num_cols, num_rows;
+	u32 pic_in_ctbs_width, pic_in_ctbs_height, last_cabac_addr = 0;
+	u32 work_idx = 0;
+	int entry_point_idx = 0, pos = 0, offset = 0;
+	bool is_intra, tiles_enabled;
+	unsigned int i;
+	int s, ret;
+
+	if (!f->fp || !f->fp->cpu || f->fp->size < AVD_T6040_HEVC_END)
+		return -EOPNOTSUPP;
+
+	avd_frame_run_init(ctx, f, &run.base);
+	if (run.base.setup_err)
+		return run.base.setup_err;
+
+	ret = avd_hevc_copy_ctrls(ctx, &run);
+	if (ret)
+		return ret;
+
+	ret = avd_hevc_validate_sps(ctx, run.sps);
+	if (!ret)
+		ret = avd_check_run_image_fmt(ctx,
+					      avd_hevc_sps_image_fmt(run.sps));
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, run.sps->pic_width_in_luma_samples,
+					run.sps->pic_height_in_luma_samples);
+	if (!ret && run.sps->chroma_format_idc != 1 &&
+	    avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
+		ret = -EINVAL;
+	if (ret)
+		return ret;
+
+	payload = vb2_get_plane_payload(&run.base.bufs.src->vb2_buf, 0);
+	avd_hevc_normalize_slices(&run, payload);
+	ret = avd_hevc_check_slices(run.sps, run.pps, run.decode, run.sl,
+				    run.num_slices, run.entry_point_offsets,
+				    run.num_entry_point_offsets, payload);
+	if (ret)
+		return ret;
+
+	decode = run.decode;
+	sps = run.sps;
+	pps = run.pps;
+	tiles_enabled = !!(pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED);
+	num_cols = tiles_enabled ? pps->num_tile_columns_minus1 + 1 : 1;
+	num_rows = tiles_enabled ? pps->num_tile_rows_minus1 + 1 : 1;
+
+	if (run.num_slices > AVD_T6040_HEVC_MAX_SLICES ||
+	    decode->num_active_dpb_entries > AVD_T6040_HEVC_MAX_REFS ||
+	    num_cols > 21 || num_rows > 21)
+		return -EINVAL;
+
+	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
+	update_dec_buf_info(dst, &run.sl[0]);
+
+	ret = avd_hevc_pick_bank(ctx, dst);
+	if (ret)
+		return ret;
+
+	ret = avd_hevc_compute_tiles(ctx, &run);
+	if (ret)
+		return ret;
+
+	ret = avd_hevc_alloc_scratch(ctx, &run);
+	if (ret)
+		return ret;
+
+	fp = f->fp->cpu;
+	memset(fp, 0, AVD_T6040_HEVC_SLICES_OFF +
+	       run.num_slices * AVD_T6040_HEVC_SLICE_STRIDE);
+
+	width = sps->pic_width_in_luma_samples;
+	height = sps->pic_height_in_luma_samples;
+	log2_ctb = sps->log2_min_luma_coding_block_size_minus3 +
+		   sps->log2_diff_max_min_luma_coding_block_size;
+	avd_hevc_pic_in_ctbs(sps, &pic_in_ctbs_width, &pic_in_ctbs_height);
+	is_intra = run.sl[0].slice_type == V4L2_HEVC_SLICE_TYPE_I;
+
+	avd_t6040_put_le32(fp, AVD_T6040_FP_CODEC, AVD_T6040_CODEC_HEVC);
+	avd_t6040_put_le32(fp, AVD_T6040_FP_FRAME_NUM, f->frame_num);
+	fp[AVD_T6040_FP_FLAG0] = 1;
+	avd_t6040_put_le16(fp, AVD_T6040_HEVC_NUM_SLICES, run.num_slices);
+	avd_t6040_put_le32(fp, AVD_T6040_HEVC_WORK_OFF, AVD_T6040_HEVC_WORKS_OFF);
+
+	dim = fp + AVD_T6040_HEVC_DIM_OFF;
+	avd_t6040_put_le32(dim, 0x00,
+			   AVD_HDR_HEIGHT((height - 1) >> 3) |
+			   AVD_HDR_WIDTH((width - 1) >> 3));
+	{
+		u32 min_cbs = sps->log2_min_luma_coding_block_size_minus3;
+		u32 min_tbs = sps->log2_min_luma_transform_block_size_minus2;
+		u32 max_tbs = sps->log2_diff_max_min_luma_transform_block_size + min_tbs;
+		u32 common = AVD_HDR_COMMON_CHROMA_FORMAT(sps->chroma_format_idc) |
+			     AVD_HDR_COMMON_BIT_DEPTH_C(sps->bit_depth_chroma_minus8) |
+			     AVD_HDR_COMMON_BIT_DEPTH_L(sps->bit_depth_luma_minus8) |
+			     AVD_HDR_COMMON_MIN_LUMA_CBS(min_cbs) |
+			     AVD_HDR_COMMON_LUMA_CBS(log2_ctb) |
+			     AVD_HDR_COMMON_MIN_LUMA_TBS(min_tbs) |
+			     AVD_HDR_COMMON_LUMA_TBS(max_tbs) |
+			     AVD_HDR_COMMON_TR_INTER(sps->max_transform_hierarchy_depth_inter) |
+			     AVD_HDR_COMMON_TR_INTRA(sps->max_transform_hierarchy_depth_intra) |
+			     AVD_HDR_COMMON_FLAG0(sps->flags & V4L2_HEVC_SPS_FLAG_AMP_ENABLED);
+
+		avd_t6040_put_le32(dim, 0x04, common);
+	}
+	avd_t6040_put_le32(dim, 0x08,
+			   HEVC_PCM_EN(sps->flags & V4L2_HEVC_SPS_FLAG_PCM_ENABLED) |
+			   HEVC_PCM_BD_LUMA(sps->pcm_sample_bit_depth_luma_minus1) |
+			   HEVC_PCM_BD_CHROMA(sps->pcm_sample_bit_depth_chroma_minus1) |
+			   HEVC_PCM_CB_MIN_LUMA(sps->log2_min_pcm_luma_coding_block_size_minus3) |
+			   HEVC_PCM_CB_LUMA(sps->log2_diff_max_min_pcm_luma_coding_block_size +
+					    sps->log2_min_pcm_luma_coding_block_size_minus3));
+	avd_t6040_put_le32(dim, 0x0c,
+			   HEVC_UNK_FLAG |
+			   HEVC_UNK_ISM_EN(sps->flags &
+					   V4L2_HEVC_SPS_FLAG_STRONG_INTRA_SMOOTHING_ENABLED));
+
+	hdr = fp + AVD_T6040_HEVC_HDR_OFF;
+	avd_t6040_put_le32(hdr, 0x00,
+			   AVD_OP_HDR | AVD_OP_HDR_FLAG_DECOMP(ctx->decomp) |
+			   AVD_OP_HDR_FLAG_INTRA(is_intra) |
+			   AVD_OP_HDR_CONST | AVD_OP_HDR_FLAG_PIPE_STATE(1));
+	avd_t6040_put_le32(hdr, 0x04, AVD_HDR_CODEC_MODE(AVD_CODEC_HEVC));
+	avd_t6040_put_le32(hdr, 0x08,
+			   AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1));
+	avd_t6040_put_le32(hdr, 0x10,
+			   HEVC_CTB_SIZE(log2_ctb) |
+			   HEVC_MERGE_LV(pps->log2_parallel_merge_level_minus2) |
+			   HEVC_FLAG_ENTROPY_EN(pps->flags &
+						V4L2_HEVC_PPS_FLAG_ENTROPY_CODING_SYNC_ENABLED) |
+			   HEVC_FLAG_TILES_EN(tiles_enabled) |
+			   HEVC_FLAG_TQB_EN(pps->flags &
+					    V4L2_HEVC_PPS_FLAG_TRANSQUANT_BYPASS_ENABLED) |
+			   HEVC_CU_QP_DD(log2_ctb - pps->diff_cu_qp_delta_depth) |
+			   HEVC_FLAG_CU_QP_EN(pps->flags &
+					      V4L2_HEVC_PPS_FLAG_CU_QP_DELTA_ENABLED) |
+			   HEVC_FLAG_TSKIP_EN(pps->flags &
+					      V4L2_HEVC_PPS_FLAG_TRANSFORM_SKIP_ENABLED) |
+			   HEVC_FLAG_CI_PRED(pps->flags &
+					     V4L2_HEVC_PPS_FLAG_CONSTRAINED_INTRA_PRED) |
+			   HEVC_FLAG_SDH_EN(pps->flags &
+					    V4L2_HEVC_PPS_FLAG_SIGN_DATA_HIDING_ENABLED) |
+			   HEVC_FLAG_TMVP_EN(!(decode->flags &
+					       V4L2_HEVC_DECODE_PARAM_FLAG_IDR_PIC) &&
+					     (sps->flags &
+					      V4L2_HEVC_SPS_FLAG_SPS_TEMPORAL_MVP_ENABLED)));
+	avd_t6040_put_le32(hdr, 0x14,
+			   AVD_HDR_H26X_QP_OFFSET_CB(pps->pps_cb_qp_offset) |
+			   AVD_HDR_H26X_QP_OFFSET_CR(pps->pps_cr_qp_offset));
+	avd_t6040_put_le32(hdr, 0x48,
+			   AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1));
+	avd_t6040_put_le32(hdr, 0x4c,
+			   AVD_HDR_FEAT_H26X | AVD_HDR_FEAT_COMMON |
+			   AVD_HDR_FEAT_PIPE_STATE_EN(1));
+
+	if (sps->flags & V4L2_HEVC_SPS_FLAG_SCALING_LIST_ENABLED)
+		avd_hevc_t6040_fill_scaling(hdr, fp + AVD_T6040_HEVC_SCL1_OFF,
+					    run.scaling_matrix);
+
+	bufs = fp + AVD_T6040_HEVC_BUFS_OFF;
+	for (i = 0; i < AVD_T6040_FIFO_SLOTS; i++)
+		avd_t6040_put_iova_split(bufs, i * 4, 0x168 + i * 4,
+					 hevc_ctx->b->bufs.inst.addr);
+
+	avd_t6040_put_iova_split(bufs, 0x78, 0x1a4, hevc_ctx->b->bufs.pipe_state.addr);
+	avd_t6040_put_iova_split(bufs, 0x7c, 0x1a8, hevc_ctx->b->bufs.ip_above.addr);
+	avd_t6040_put_iova_split(bufs, 0x80, 0x1ac, hevc_ctx->b->bufs.lf_above.addr);
+	avd_t6040_put_iova_split(bufs, 0x84, 0x1b0, hevc_ctx->b->bufs.lf_above_info.addr);
+	if (tiles_enabled) {
+		avd_t6040_put_iova_split(bufs, 0x88, 0x1b4, hevc_ctx->b->bufs.lf_left.addr);
+		avd_t6040_put_iova_split(bufs, 0x8c, 0x1b8, hevc_ctx->b->bufs.lf_left_info.addr);
+		avd_t6040_put_iova_split(bufs, 0xa0, 0x1cc, hevc_ctx->b->bufs.sw_left.addr);
+	}
+	avd_t6040_put_iova_split(bufs, 0x94, 0x1c0, hevc_ctx->b->bufs.mv_above_info.addr);
+	avd_t6040_put_iova_split(bufs, 0x98, 0x1c4, run.addresses.mv_color);
+	avd_t6040_put_iova_split(bufs, 0x9c, 0x1c8, hevc_ctx->b->bufs.az_above.addr);
+
+	for (i = 0; i < 4; i++)
+		avd_t6040_put_iova_split(bufs, 0xa8 + i * 4, 0x1d4 + i * 4,
+					 run.base.comp_out + ctx->comp.offsets[i]);
+
+	bytesperline = ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+	avd_t6040_put_iova_split(bufs, 0x158, 0x264, run.base.y_out);
+	avd_t6040_put_iova_split(bufs, 0x15c, 0x268, run.base.uv_out);
+	avd_t6040_put_le32(bufs, 0x160, bytesperline);
+	avd_t6040_put_le32(bufs, 0x164, bytesperline);
+
+	if (!is_intra) {
+		for (i = 0; i < decode->num_active_dpb_entries; i++) {
+			const struct v4l2_hevc_dpb_entry *dpb = &decode->dpb[i];
+			struct avd_decoded_buffer *ref_buf =
+				avd_get_ref_buf(ctx, &dst->base.vb, dpb->timestamp);
+			dma_addr_t comp_addr =
+				vb2_dma_contig_plane_dma_addr(&ref_buf->base.vb.vb2_buf, 0) +
+				ref_buf->comp.start_offset;
+
+			bool is_lt = !!(dpb->flags &
+					V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE);
+
+			avd_t6040_put_le32(bufs, 0xb8 + i * 4,
+					   AVD_REF_NUM(decode->num_active_dpb_entries - 1) |
+					   AVD_REF_FLAG_CONST |
+					   AVD_REF_FLAG_LONG(is_lt) |
+					   AVD_REF_DELTA_POC(run.sl[0].slice_pic_order_cnt -
+							     dpb->pic_order_cnt_val));
+			avd_t6040_put_iova_split(bufs, 0xd8 + i * 4, 0x1e4 + i * 4,
+						 comp_addr + ref_buf->comp.offsets[0]);
+			avd_t6040_put_iova_split(bufs, 0xf8 + i * 4, 0x204 + i * 4,
+						 comp_addr + ref_buf->comp.offsets[1]);
+			avd_t6040_put_iova_split(bufs, 0x118 + i * 4, 0x224 + i * 4,
+						 comp_addr + ref_buf->comp.offsets[2]);
+			avd_t6040_put_iova_split(bufs, 0x138 + i * 4, 0x244 + i * 4,
+						 comp_addr + ref_buf->comp.offsets[3]);
+		}
+	}
+
+	tile_info = &run.tile_info;
+	tdims = fp + AVD_T6040_HEVC_TILE_DIMS_OFF;
+	avd_t6040_put_le16(tdims, 0x00, num_cols);
+	avd_t6040_put_le16(tdims, 0x02, num_rows);
+	if (tiles_enabled) {
+		for (i = 0; i < num_cols; i++)
+			avd_t6040_put_le16(tdims, 0x04 + i * 2, tile_info->col_bd[i]);
+		for (i = 0; i < num_rows; i++)
+			avd_t6040_put_le16(tdims, 0x2e + i * 2, tile_info->row_bd[i]);
+	}
+
+	for (s = 0; s < run.num_slices; s++) {
+		const struct v4l2_ctrl_hevc_slice_params *sl = &run.sl[s];
+		u8 *dst_sl = fp + AVD_T6040_HEVC_SLICES_OFF +
+			     s * AVD_T6040_HEVC_SLICE_STRIDE;
+		int slice_segment_offset = 0;
+		int to = tiles_enabled ? sl->num_entry_point_offsets + 1 : 1;
+
+		if (tiles_enabled &&
+		    sl->num_entry_point_offsets + entry_point_idx >
+		    run.num_entry_point_offsets)
+			return -EINVAL;
+
+		ret = avd_hevc_t6040_fill_slice(ctx, &run, sl, s == 0, dst_sl);
+		if (ret)
+			return ret;
+
+		for (int seg = 0; seg < to; seg++) {
+			bool first_seg = seg == 0;
+			bool first_slice = s == 0;
+			bool hflip = false, vflip = false;
+			int size, new_offset, tile_id, last_tile_id;
+			int row, col, slice_flag;
+			u32 coded_flags, ctb_start, tile_end;
+			u16 wflags;
+			dma_addr_t slc_addr;
+			u8 *w;
+
+			if (work_idx >= AVD_T6040_HEVC_MAX_WORKS)
+				return -EINVAL;
+
+			if (tiles_enabled && to > 1) {
+				if (seg < sl->num_entry_point_offsets) {
+					size = run.entry_point_offsets[entry_point_idx++];
+					new_offset = size;
+				} else {
+					size = sl->bit_size / 8 -
+					       sl->data_byte_offset -
+					       slice_segment_offset;
+					new_offset = size + sl->data_byte_offset;
+				}
+			} else {
+				size = sl->bit_size / 8 - sl->data_byte_offset;
+				new_offset = size + sl->data_byte_offset;
+			}
+
+			if (tiles_enabled) {
+				u32 cur_ts = tile_info->ctb_addr_rs_to_ts[sl->slice_segment_addr];
+
+				tile_id = tile_info->tile_ids[cur_ts];
+				if (first_slice) {
+					last_tile_id = -1;
+				} else {
+					u32 prev_addr = run.sl[s - 1].slice_segment_addr;
+					u32 prev_ts = tile_info->ctb_addr_rs_to_ts[prev_addr];
+
+					last_tile_id = tile_info->tile_ids[prev_ts];
+				}
+			} else {
+				tile_id = 0;
+				last_tile_id = first_slice ? -1 : 0;
+			}
+
+			slice_flag = 0;
+			if (first_slice || tile_id != last_tile_id || !first_seg)
+				slice_flag |= NEW_TILE_ID;
+			if (first_seg)
+				slice_flag |= NEW_SLICE;
+
+			row = pos / num_cols;
+			col = pos % num_cols;
+			if (tiles_enabled && (slice_flag & NEW_TILE_ID) &&
+			    row > pps->num_tile_rows_minus1)
+				return -EINVAL;
+
+			if (slice_flag & NEW_TILE_ID) {
+				if ((col >= last.ctx_col && row > last.ctx_row) ||
+				    (col <= last.q1_col && row > last.q1_row))
+					vflip = true;
+				if (slice_flag & NEW_SLICE) {
+					last.ctx_row = row;
+					last.ctx_col = col;
+					last.q1_row = -1;
+					last.q1_col = -1;
+				} else if (row && row == last.ctx_row + 1) {
+					hflip = true;
+					if (!vflip) {
+						last.q1_row = row;
+						last.q1_col = col;
+					}
+				}
+			}
+
+			if ((slice_flag & NEW_SLICE) &&
+			    !(sl->flags & V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT))
+				last_cabac_addr = sl->slice_segment_addr;
+
+			coded_flags = (sl->flags &
+				       V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT) ?
+				      (slice_flag & ~NEW_SLICE) : slice_flag;
+			ctb_start = (slice_flag & NEW_SLICE) ?
+				    sl->slice_segment_addr :
+				    (tile_info->row_bd[row] * pic_in_ctbs_width +
+				     tile_info->col_bd[col]);
+			tile_end = tiles_enabled ?
+				   ((tile_info->row_bd[row + 1] - 1) * pic_in_ctbs_width +
+				    (tile_info->col_bd[col + 1] - 1)) :
+				   ((pic_in_ctbs_height - 1) * pic_in_ctbs_width +
+				    (pic_in_ctbs_width - 1));
+
+			wflags = 0;
+			if (coded_flags & NEW_TILE_ID)
+				wflags |= BIT(2);
+			if (hflip)
+				wflags |= BIT(4);
+			if (vflip)
+				wflags |= BIT(5);
+			if (slice_flag & NEW_TILE_ID)
+				wflags |= BIT(6);
+			if (coded_flags & NEW_SLICE)
+				wflags |= BIT(8);
+
+			w = fp + AVD_T6040_HEVC_WORKS_OFF +
+			    work_idx * AVD_T6040_HEVC_WORK_STRIDE;
+			memset(w, 0, AVD_T6040_HEVC_WORK_STRIDE);
+			slc_addr = run.base.coded_in + offset +
+				   slice_segment_offset + sl->data_byte_offset;
+			avd_t6040_put_le16(w, 0x04, work_idx);
+			avd_t6040_put_le16(w, 0x08, s);
+			avd_t6040_put_le16(w, 0x0c, row * num_cols + col);
+			avd_t6040_put_le16(w, 0x0e, wflags);
+			avd_t6040_put_le16(w, 0x16, avd_t6040_hi10(slc_addr));
+			avd_t6040_put_le32(w, 0x18, (u32)slc_addr);
+			avd_t6040_put_le32(w, 0x1c, size);
+			avd_t6040_put_le32(w, 0x20, ctb_start);
+			avd_t6040_put_le32(w, 0x24, last_cabac_addr);
+			avd_t6040_put_le32(w, 0x2c, tile_end);
+
+			work_idx++;
+			if (slice_flag & NEW_TILE_ID)
+				pos++;
+			slice_segment_offset += new_offset;
+		}
+		offset += sl->bit_size / 8;
+	}
+
+	if (!work_idx)
+		return -EINVAL;
+	avd_t6040_put_le16(fp, AVD_T6040_HEVC_NUM_WORKS, work_idx);
+	f->dep = AVD_DEP_PREV_DONE;
+	return 0;
+}
+
+static int avd_hevc_frame_pack_cmd(struct avd_ctx *ctx, struct avd_frame *f)
+{
+	u32 work_seq = (f->cmd[1] >> 16) & 0x3fU;
+
+	return avd_t6040_pack_hevc_cmd(f->fp->cpu, f->fp->size, f->fp->addr,
+				       work_seq, f->cmd);
+}
+
+static void avd_hevc_frame_retire(struct avd_ctx *ctx, struct avd_frame *f,
+				  enum vb2_buffer_state result)
+{
+	avd_hevc_done(ctx, f->src, f->dst, result);
+}
+
+const struct avd_codec_frame_ops avd_hevc_frame_ops = {
+	.prepare = avd_hevc_frame_prepare,
+	.pack_cmd = avd_hevc_frame_pack_cmd,
+	.retire = avd_hevc_frame_retire,
+};
+
+const struct avd_coded_fmt_ops avd_hevc_fmt_ops = {
+	.adjust_decoded_fmt = avd_hevc_adjust_decoded_fmt,
+	.start = avd_hevc_start,
+	.stop = avd_hevc_stop,
+	.run = avd_hevc_run,
+	.done = avd_hevc_done,
+	.submit = avd_hevc_submit,
+	.pp_kicks = avd_hevc_pp_kicks,
+	.try_ctrl = avd_hevc_try_ctrl,
+	.get_image_fmt = avd_hevc_get_image_fmt,
+};

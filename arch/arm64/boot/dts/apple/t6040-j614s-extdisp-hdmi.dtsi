@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * J614s external HDMI/Type-C dcpext2 chain: dcpext2 -> atc3 display crossbar ->
+ * atcphy3 (fixed DP PHY) -> on-board DP-to-HDMI converter, plus Type-C routes
+ * to typec0-2.
+ *
+ * J614s ships with two display-pipe harvesting layouts: some units have
+ * dcpext0 + dcpext1 (like J616s, with DISPEXT2_* virtual/no_ps), while others
+ * have dcpext1 + dcpext2 (with no dcpext0 and DISPEXT0_* virtual/no_ps).
+ * t604x-j614-j616.dtsi already describes dcpext0; this file adds dcpext2
+ * (t604x-dcpext2.dtsi) alongside it while leaving dcpext0 intact.
+ *
+ * As the other external chains, everything here is DISABLED. The boot loader
+ * fills firmware memory from this boot's live ADT only for the processor that
+ * exists on this Mac (aura t6041_exts), and the enable gate
+ * (drivers/soc/apple/display-gate.c) selects and powers only that HDMI chain
+ * once the PMP is bound.
+ */
+
+#include "t604x-dcpext2.dtsi"
+#include "t6040-dispext2-power.dtsi"
+
+&dcpext2 {
+	/* HDMI port: as the J616s dcpext0 (same ADT dp2hdmi-gpio0). */
+	apple,connector-type = "HDMI-A";
+	apple,hdmi-cec;
+	hdmi-hpd-gpios = <&pinctrl_aop 36 GPIO_ACTIVE_HIGH>;
+	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+	/*
+	 * The fixed HDMI path, and a route to every Type-C port beside
+	 * it, as the J616s dcpext0 (a hybrid pipeline): two USB-C
+	 * displays then use dcpext1 and dcpext2. Crossbar state =
+	 * 2 * dp-switch-ufp-endpoint (2) + port (0) on every crossbar.
+	 */
+	phys = <&atcphy3 PHY_TYPE_DP>,
+	       <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "dp-phy", "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy3_xbar 0>,
+		       <&atcphy0_xbar 0>, <&atcphy1_xbar 0>, <&atcphy2_xbar 0>;
+	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2";
+	mux-index = <4>;
+	apple,dptx-phy = <3>;
+};
+
+/*
+ * Keep &dcpext0 (including its memory-region placeholders and typec-routes)
+ * intact for J614s units whose live ADT has dcpext0 + dcpext1, and add
+ * dcpext2's Type-C endpoints alongside them. Only the HDMI processor handed
+ * over by the boot loader has its routes enabled by display-gate; the Type-C
+ * core passes over routes whose nodes stay disabled.
+ */
+&typec0 {
+	ports {
+		port@3 {
+			typec0_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			typec1_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			typec2_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec2>;
+			};
+		};
+	};
+};
+
+/*
+ * HDMI audio: dcpext2's audio is ADT dp-audio3 (DPA3: SIO DMA channel 0x6a,
+ * power state DPA3 at 0x502280248 under DPA_P), while dcpext0's DPA1 (0x66)
+ * and dcpext1's DPA2 (0x68) remain wired in t6040-j616s-dpaudio.dtsi so
+ * whichever HDMI processor is present on a given J614s has its audio path.
+ */
+/ {
+	dpaudio3: audio-controller-3 {
+		compatible = "apple,t6041-dpaudio", "apple,dpaudio";
+		dmas = <&sio 0x6a>;
+		dma-names = "tx";
+		power-domains = <&ps_dpa3>;
+		status = "okay";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio3_dcpext: endpoint {
+					remote-endpoint = <&dcpext2_audio>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext2 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext2_audio: endpoint {
+				remote-endpoint = <&dpaudio3_dcpext>;
+			};
+		};
+	};
+};
+
+&ps_dpa3 {
+	status = "okay";
+};

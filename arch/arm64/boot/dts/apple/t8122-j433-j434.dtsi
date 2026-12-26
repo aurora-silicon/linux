@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iMac (24-inch, M3, 2023)
+ *
+ * This file contains the parts common to J433 and J434 devices with t8122.
+ *
+ * target-type: J433, J434
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+#include "t8122-usbpd-i2c.dtsi"
+#include "t8122-usbpd-i2c-aurora.dtsi"
+#include "t8122-jxxx.dtsi"
+#include "t8122-jxxx-aurora.dtsi"
+#include "t8122-j613-qspi.dtsi"
+
+/ {
+	chassis-type = "all-in-one";
+
+	aliases {
+		ethernet0 = &ethernet0;
+		sep = &sep;
+	};
+};
+
+&port01 {
+	bus-range = <2 2>;
+	status = "okay";
+	ethernet0: ethernet@0,0 {
+		reg = <0x20000 0x0 0x0 0x0 0x0>;
+		/* To be filled by the loader */
+		local-mac-address = [00 10 18 00 00 00];
+	};
+};
+
+&pcie1_dart {
+	status = "okay";
+};
+
+&apcie1_piodma {
+	status = "okay";
+};
+
+/* The mics and the ambient light sensor, as on the M1 iMacs; untested here. */
+&aop_mbox {
+	status = "okay";
+};
+
+&aop_dart {
+	status = "okay";
+};
+
+&aop_admac {
+	status = "okay";
+};
+
+&aop {
+	status = "okay";
+};
+
+&aop_audio {
+	apple,machine-kind = "iMac";
+};
+
+&i2c1 {
+	jack_codec: codec@4b {
+		compatible = "cirrus,cs42l84";
+		reg = <0x4b>;
+		reset-gpios = <&pinctrl_nub 17 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&pinctrl_ap>;
+		interrupts = <173 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		cirrus,ts-inv = <1>;
+		sound-name-prefix = "Jack";
+	};
+};
+
+/ {
+	sound: sound {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@1 {
+			reg = <1>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&mca 2>;
+			};
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
+};
+
+#include "isp-imx364.dtsi"
+
+&dcp {
+	apple,camera-indicator-surface = <3>;
+	apple,panel-size = <4480 2520>;
+	apple,panel-corner-radius = <0 0>;
+};
+
+&isp {
+	apple,platform-id = <10>;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
+};
+
+#include "hwmon-fan-dual.dtsi"
+
+&mcc {
+	apple,boot-dma-devices = <&pmp>;
+	status = "okay";
+};
+
+&dcp {
+	/*
+	 * Firmware 27.2's display sleep calls, as on the J613 and J615 with the
+	 * same internal DCP ABI (A534, A550, A534, A464, A537).
+	 */
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
+	apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
+						   0x01 0x00 0x00 0x00>;
+	apple,panel-video-open-delay-us = <10000>;
+	apple,panel-hdcp-open-arg = <3>;
+};
+
+/* No NVRAM write entry exists for this board yet: keep it read-only. */
+&nvram_qspi {
+	read-only;
+};
+
+&ane_dart0 {
+	status = "okay";
+};
+
+&ane_dart1 {
+	status = "okay";
+};
+
+&ane_dart2 {
+	status = "okay";
+};
+
+&ane {
+	status = "okay";
+};
+
+/* CPU memory floor, class 0x25 at 4 and 0x21 at 2, as on J613 and J615. */
+&pmp_report {
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
+/* The SMC PMU's event names (J433 and J434 ADTs, smc-pmu event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 9 10 13 16 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "codec", "enet", "wifibt", "usb3",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+};

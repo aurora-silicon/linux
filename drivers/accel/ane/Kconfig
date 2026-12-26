@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config DRM_ACCEL_ANE
+	tristate "Apple Neural Engine (ANE)"
+	depends on DRM_ACCEL
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on APPLE_RTKIT
+	depends on APPLE_DART || COMPILE_TEST
+	depends on APPLE_PMGR_PWRSTATE || !APPLE_PMGR_PWRSTATE
+	depends on MMU
+	select INTERCONNECT
+	select PM_OPP
+	select CRYPTO_LIB_SHA256
+	select SYNC_FILE
+	select DRM_ACCEL_ANE_H16_VALIDATION
+	help
+	  Choose this option if you have an Apple SoC with a Neural Engine:
+	  M1 (T8103), M1 Pro, Max and Ultra (T6000, T6001, T6002), M2
+	  (T8112) and M2 Pro, Max and Ultra (T6020, T6021, T6022), M3
+	  (T8122) and M3 Pro, Max and Ultra (T6030, T6031, T6032, T6034),
+	  M4 (T8132) and M4 Pro and Max (T6040, T6041), MacBook Neo
+	  (T8140), M5 (T8142) and M5 Pro and Max (T6050), or M6 (T8152).
+	  On M3, M4, A18 Pro, M5 and M6 the driver runs the engine firmware
+	  that iBoot left in memory. It needs a hand-off from the boot loader
+	  for that and leaves the engine alone without one. An M2 (T8112)
+	  whose boot loader handed over a known firmware works the same way.
+	  The accel node then has ABI version 3 and loads original HWX
+	  programs. The driver starts the firmware at boot on M2, M3 and M4,
+	  and with the first request to the accel node on A18 Pro, M5 and M6.
+	  Documentation/accel/apple-ane.rst describes the hand-off.
+
+	  The interface exposed to userspace is described in
+	  include/uapi/drm/ane_accel.h.
+
+	  If unsure, say N.
+
+	  To compile this driver as modules, choose M here: the module for
+	  the M1 family will be called ane, and the module for the M2 and
+	  later families will be called ane_t6021.
+
+config DRM_ACCEL_ANE_KUNIT_TEST
+	tristate "KUnit tests for the Apple Neural Engine driver" if !KUNIT_ALL_TESTS
+	depends on DRM_ACCEL_ANE && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the Apple Neural Engine driver. They check
+	  the buffer sizes that DRM_IOCTL_ANE_SUBMIT accepts against the
+	  task descriptor layout that userspace builds, at the limits, one
+	  past them and with a size product that overflows.
+
+	  If unsure, say N.
+
+config DRM_ACCEL_ANE_H16_VALIDATION
+	tristate
+	select CRYPTO_LIB_SHA256
+
+config DRM_ACCEL_ANE_FW_KUNIT_TEST
+	tristate "KUnit tests for ANE firmware validation" if !KUNIT_ALL_TESTS
+	depends on DRM_ACCEL && KUNIT
+	select DRM_ACCEL_ANE_H16_VALIDATION
+	select DRM_KUNIT_TEST_HELPERS
+	select SYNC_FILE
+	default KUNIT_ALL_TESTS
+	help
+	  Check preload identity/ranges, 27.x channel and reply validation,
+	  RTKit management ordering, H16 HWX/resource bounds, UUID retirement,
+	  shared transport and bounded allocation, staged H16 cold boot, the H16
+	  program lifecycle, opening the H16 accel node, and the H14 firmware
+	  allocation and program lifetime without hardware.
+	  These tests can run on architectures other than Apple arm64.
+
+	  If unsure, say N.
+
+config DRM_ACCEL_ANE_PM_KUNIT_TEST
+	tristate "KUnit tests for ANE recovery" if !KUNIT_ALL_TESTS
+	depends on DRM_ACCEL && KUNIT && PM
+	default KUNIT_ALL_TESTS
+	help
+	  Exercise supplier suspension, power-off verification failure and
+	  runtime resume errors against the runtime-PM and device-link core.
+	  Also check H14 system-sleep callback ordering, serialization and
+	  failed stop/restart submission fencing with a fake lifetime backend.
+	  No ANE hardware is required. These tests can run independently of
+	  the ANE driver on non-Apple platforms.
+
+	  If unsure, say N.

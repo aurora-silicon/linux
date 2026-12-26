@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/apple/apple,sep.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Secure Enclave Processor
+
+maintainers:
+  - Ryan Murray <ryan@aurorasilicon.org>
+
+description: |
+  The Secure Enclave Processor (SEP) is a coprocessor on Apple SoCs that
+  holds device keys, provides a hardware random number generator and runs
+  the Touch ID matcher. The bootloader starts it. The operating system talks
+  to it through an ASC mailbox and through shared memory that the SEP
+  reaches via its own DART.
+
+  A bootloader which has already attached to the running SEP must preserve
+  the session. It MUST omit /chosen/aurora,sep-handoff when live SEP attach
+  did not run. An absent node selects normal attach. An invalid descriptor
+  cannot be treated as absent because repeating registration may strand the
+  enclave. A cold hibernation restore invalidates the saved tree's session.
+
+  Version 1 of /chosen/aurora,sep-handoff (aurora,sep-handoff.yaml) carries
+  version and flags, shmem-pa, shmem-iova and shmem-size, xarm-in-pa,
+  xarm-in-iova, xarm-out-pa, xarm-out-iova and xarm-size, sks-in-pa,
+  sks-in-iova, sks-out-pa, sks-out-iova and sks-size, discovered-endpoints,
+  discovered-messages and sks-seq. The measured boot log and its sealed
+  slot are described by mbl-pa, mbl-size, csr-slot-uuid, csr-slot-flags
+  and csr-digest. All addresses and raw discovery words are big-endian
+  u64. Sizes in bytes, counters, version and flags are big-endian u32.
+  Endpoint IDs, UUID and SHA-384 digest are raw byte arrays.
+
+  Provide six disjoint, 16 KiB-aligned /reserved-memory children, each
+  with reg and no-map, without reusable. The five DMA reservations
+  aurora-sep-shmem, aurora-sep-xarm-in, aurora-sep-xarm-out,
+  aurora-sep-sks-in and aurora-sep-sks-out each have iommu-addresses
+  containing the SEP phandle, the corresponding bus IOVA and the size.
+  The reg address and length must match the physical address and buffer
+  size in the descriptor. Preserve each read/write DART translation.
+  The sixth reservation, aurora-sep-mbl, covers the entire log and has
+  no iommu-addresses or SEP memory-region reference. Its reg length can
+  include padding beyond mbl-size.
+
+properties:
+  compatible:
+    oneOf:
+      - const: apple,sep
+      - items:
+          - enum:
+              - apple,t6030-sep
+              - apple,t6031-sep
+              - apple,t6050-sep
+          - const: apple,sep
+
+  reg:
+    minItems: 1
+    items:
+      - description: Coprocessor control registers
+      - description: Coprocessor boot interface
+
+  mboxes:
+    maxItems: 1
+
+  mbox-names:
+    const: mbox
+
+  clocks:
+    maxItems: 1
+
+  iommus:
+    maxItems: 1
+
+  power-domains:
+    minItems: 1
+    items:
+      - description: The SEP's own power state.
+      - description:
+          A power state the SEP depends on while it runs. On T8140 this is
+          the GPIO power state; the SEP stops servicing its mailbox for good
+          once that is switched off.
+
+  memory-region:
+    minItems: 1
+    maxItems: 6
+    description:
+      Optional firmware carveout first, followed for live handoff by
+      the shmem, xarm-in, xarm-out, sks-in and sks-out reservations in
+      that order.
+
+  memory-region-names:
+    minItems: 1
+    maxItems: 6
+    description:
+      When supplied, preserve the firmware region name and append shmem,
+      xarm-in, xarm-out, sks-in and sks-out in memory-region order.
+
+  apple,sep-boot-timeout-ms:
+    description:
+      How long, in milliseconds, the enclave may take to finish booting its
+      firmware before the operating system gives up and leaves it unused. It
+      bounds both the first boot and a re-boot after a hibernation resume.
+      Depends on the SoC and the signed firmware; when absent the driver uses
+      a built-in default.
+    default: 5000
+
+  aurora,sep-handoff-version:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description:
+      Highest /chosen/aurora,sep-handoff version that the kernel shipped with
+      this devicetree can take over. A bootloader may attach to the running
+      SEP and publish a handoff only when this is present and covers the
+      version it writes; otherwise it must leave the SEP for the operating
+      system's own attach, because a kernel that cannot read the handoff
+      registers again and the key store stays closed for that boot.
+
+  iboot-manifest:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    description:
+      The signed iBoot manifest of the running boot, added by the bootloader.
+      The SEP needs it to open the machine's secure storage.
+
+  local-policy-manifest:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    description:
+      The signed local boot policy of the running boot, added by the
+      bootloader, for the same purpose.
+
+  apple,no-biometric-sensor:
+    type: boolean
+    description:
+      The machine has no fingerprint sensor for the SEP, though the SoC has
+      the sensor's SPI bus (a desktop without built-in Touch ID). The SEP
+      runs without biometrics.
+
+  apple,firmware-gated-biometric-sensor:
+    type: boolean
+    description:
+      The board's devicetree enables the fingerprint sensor's SPI controller
+      by default and the bootloader disables that controller when the hardware
+      SKU has no built-in sensor. When present, a disabled sensor controller
+      at handoff means the sensor is physically absent and must not be
+      re-enabled by the SEP driver.
+
+  status: true
+
+required:
+  - compatible
+  - reg
+  - iommus
+  - mboxes
+  - mbox-names
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6050-sep
+    then:
+      properties:
+        reg:
+          minItems: 2
+    else:
+      properties:
+        clocks: false
+
+additionalProperties: false
+
+examples:
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        sep@282600000 {
+            compatible = "apple,sep";
+            reg = <0x2 0x82600000 0x0 0x88000>;
+            mboxes = <&sep_mbox>;
+            mbox-names = "mbox";
+            iommus = <&sep_dart 0>;
+            power-domains = <&ps_sep>;
+        };
+    };
