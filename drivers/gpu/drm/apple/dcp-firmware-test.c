@@ -2327,6 +2327,114 @@ static void dcp_ext_idle_fixed_phy_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
 }
 
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+static void dcp_v27_early_dpms_power_cycles_test(struct kunit *test)
+{
+	static const u8 power_args[8] = {
+		0x01, 0x00, 0x00, 0x01, 0x01, 0xaa, 0xaa, 0xaa
+	};
+	static const u8 a500_args[8] = {
+		0x00, 0x01, 0xaa, 0xaa, 0x00, 0x00, 0xaa, 0xaa
+	};
+	struct property props[] = {
+		{ .name = "apple,display-power", .next = &props[1] },
+		{ .name = "apple,sleep-power-args", .length = sizeof(power_args),
+		  .value = (void *)power_args, .next = &props[2] },
+		{ .name = "apple,sleep-a500-args", .length = sizeof(a500_args),
+		  .value = (void *)a500_args },
+	};
+	struct device_node node = { .properties = props };
+	struct device dev = {
+		.init_name = "dcp-v27-early-dpms-test",
+		.of_node = &node,
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	suspend_state_t saved_target = pm_suspend_target_state;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+	dcp->hw = apple_dcp_hw_t8122;
+	dcp->hw.adopt_live_session = true;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->panel.width_mm = 300;
+
+	/* Awake DPMS off and s2idle power-cycle the V27-early internal DCP. */
+	KUNIT_EXPECT_TRUE(test, dcp_v27_early_dpms_capable(dcp));
+	pm_suspend_target_state = PM_SUSPEND_ON;
+	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_cycles(dcp));
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_cycles(dcp));
+
+	/* External or panel-less nodes are not admitted to V27-early DPMS cycling. */
+	dcp->external = true;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_early_dpms_capable(dcp));
+	pm_suspend_target_state = PM_SUSPEND_ON;
+	KUNIT_EXPECT_FALSE(test, dcp_dpms_power_cycles(dcp));
+
+	dcp->external = false;
+	dcp->panel.width_mm = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_early_dpms_capable(dcp));
+
+	pm_suspend_target_state = saved_target;
+}
+
+/*
+ * Display off -> deep sleep -> wake with CRTC still off: the firmware was
+ * already stopped and powered off by DPMS off, so deep-sleep suspend keeps it
+ * stopped (marking wakeup_path) and wake leaves it stopped and dark until
+ * DPMS-on restarts it, avoiding lighting the blanked panel with a stale frame.
+ */
+static void dcp_v27_early_dpms_deep_sleep_wake_dark_test(struct kunit *test)
+{
+	struct device dev = {
+		.init_name = "dcp-v27-early-dpms-deep-dark-test",
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_v27_early *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+	suspend_state_t saved_target = pm_suspend_target_state;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	dcp->dev = &dev;
+	dcp->hw = apple_dcp_hw_t8122;
+	dcp->hw.adopt_live_session = true;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->panel.width_mm = 300;
+	dcp->v27_early = e;
+
+	/* State left by awake DPMS off before entering deep sleep. */
+	e->closed = true;
+	e->stopped = true;
+	e->powered_off = true;
+	dcp->dpms_powered_off = true;
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+
+	/* Deep-sleep suspend preserves the stopped/powered-off state. */
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, dcp_v27_early_suspend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dev.power.wakeup_path);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_early_held(dcp));
+	KUNIT_EXPECT_TRUE(test, e->stopped);
+	KUNIT_EXPECT_TRUE(test, e->powered_off);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+
+	/* Wake with CRTC still off keeps the firmware stopped and panel dark. */
+	KUNIT_EXPECT_EQ(test, dcp_v27_early_resume(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_early_held(dcp));
+	KUNIT_EXPECT_TRUE(test, e->stopped);
+	KUNIT_EXPECT_TRUE(test, e->powered_off);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_keep_mode));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+
+	pm_suspend_target_state = saved_target;
+}
+#endif
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
@@ -2356,6 +2464,8 @@ static struct kunit_case dcp_firmware_cases[] = {
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
+	KUNIT_CASE(dcp_v27_early_dpms_power_cycles_test),
+	KUNIT_CASE(dcp_v27_early_dpms_deep_sleep_wake_dark_test),
 #endif
 	{}
 };

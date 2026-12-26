@@ -3145,6 +3145,7 @@ void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable);
 void dcp_enable_typec_work(struct apple_dcp *dcp);
 int dcp_ext_pmp_wait_ready(struct device_node *entry,
 			   unsigned long timeout);
+void dcp_drain_for_sleep_opts(struct apple_dcp *dcp, bool flush_bl);
 void dcp_drain_for_sleep(struct apple_dcp *dcp);
 void dcp_edr_tick_stop(struct apple_dcp *dcp);
 const struct dcp_s2r_layout *dcp_s2r_layout(struct apple_dcp *dcp);
@@ -3183,6 +3184,9 @@ void dcp_v27_dpms_off_locked(struct apple_dcp *dcp);
 int dcp_v27_dpms_on_locked(struct apple_dcp *dcp, bool present);
 bool dcp_v27_early_selected(struct apple_dcp *dcp);
 bool dcp_v27_early_held(struct apple_dcp *dcp);
+bool dcp_v27_early_dpms_capable(struct apple_dcp *dcp);
+int dcp_v27_early_dpms_off_locked(struct apple_dcp *dcp);
+int dcp_v27_early_dpms_on_locked(struct apple_dcp *dcp);
 int dcp_v27_early_services_start(struct apple_dcp *dcp);
 int dcp_v27_early_pmp_wait(struct apple_dcp *dcp);
 int dcp_v27_early_suspend(struct apple_dcp *dcp);
@@ -3214,6 +3218,9 @@ static inline void dcp_v27_dpms_off_locked(struct apple_dcp *dcp) { }
 static inline int dcp_v27_dpms_on_locked(struct apple_dcp *dcp, bool present) { return 0; }
 static inline bool dcp_v27_early_selected(struct apple_dcp *dcp) { return false; }
 static inline bool dcp_v27_early_held(struct apple_dcp *dcp) { return false; }
+static inline bool dcp_v27_early_dpms_capable(struct apple_dcp *dcp) { return false; }
+static inline int dcp_v27_early_dpms_off_locked(struct apple_dcp *dcp) { return -EOPNOTSUPP; }
+static inline int dcp_v27_early_dpms_on_locked(struct apple_dcp *dcp) { return 0; }
 static inline int dcp_v27_early_services_start(struct apple_dcp *dcp) { return 0; }
 static inline int dcp_v27_early_pmp_wait(struct apple_dcp *dcp) { return 0; }
 static inline int dcp_v27_early_suspend(struct apple_dcp *dcp) { return -EOPNOTSUPP; }
