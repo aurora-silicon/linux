@@ -33,6 +33,7 @@
 #include <linux/io.h>
 #include <linux/libfdt.h>
 #include <linux/memblock.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_fdt.h>
@@ -51,6 +52,9 @@
 
 static bool aura_layout_fixed;
 static bool aura_sep_handoff __ro_after_init;
+static bool aura_restored_cold;
+/* This boot took over the enclave or its DART. Written under lock_system_sleep(). */
+static bool aura_sep_claimed;
 static u64 aura_layout[2];
 /* Where aura puts the device tree on every boot; 0 when it does not. */
 static phys_addr_t aura_boot_dt;
@@ -81,8 +85,75 @@ static unsigned int aura_nosave_count;
 static bool aura_hibernate_blocked(void)
 {
 	return of_machine_is_compatible("apple,arm-platform") &&
-		(!aura_layout_fixed || aura_sep_handoff);
+		(!aura_layout_fixed || (aura_sep_handoff && !aura_boot_dt));
 }
+
+/*
+ * apple_sep leaves this marker on the enclave's node once it has registered its buffers or taken
+ * over the boot loader's session, and it stays there when the module is unloaded.
+ */
+static bool aura_hibernate_sep_used(void)
+{
+	struct device_node *sep = of_find_compatible_node(NULL, NULL, "apple,sep");
+	bool used = of_property_present(sep, "apple,sep-shmem-registered-iova");
+
+	of_node_put(sep);
+	return used;
+}
+
+static int aura_hibernate_pm_notify(struct notifier_block *nb, unsigned long action,
+				    void *data)
+{
+	/* An image restored now would find the enclave using memory of this kernel. */
+	if (action == PM_RESTORE_PREPARE &&
+	    (READ_ONCE(aura_sep_claimed) || aura_hibernate_sep_used())) {
+		pr_err("not resuming from hibernation: this boot already used the secure enclave\n");
+		return notifier_from_errno(-EBUSY);
+	}
+	if (action == PM_POST_HIBERNATION && pm_hibernate_restored_cold())
+		WRITE_ONCE(aura_restored_cold, true);
+	return NOTIFY_OK;
+}
+
+/**
+ * aura_hibernate_claim_sep - Ask to take over the secure enclave in this boot.
+ *
+ * To be called before anything of the enclave is touched, its DART included: that DART
+ * translates for the running enclave, and an image restored later overwrites the page tables
+ * this kernel gives it. The transition lock orders the claim against a restore: either the
+ * restore sees the claim and is refused, or the claim waits and fails.
+ *
+ * Does not refuse on pm_hibernate_resume_pending(): if resume= names a device that never
+ * appears, that flag never clears, which would strand apple_sep for the whole boot on any
+ * distribution that loads the module normally. Recording the claim here ensures any later
+ * restore is refused cleanly instead.
+ *
+ * Return: 0, or -EBUSY while an image is actively being loaded.
+ */
+int aura_hibernate_claim_sep(void)
+{
+	unsigned int flags = lock_system_sleep();
+	int ret = 0;
+
+	if (pm_hibernate_is_loading())
+		ret = -EBUSY;
+	else
+		WRITE_ONCE(aura_sep_claimed, true);
+	unlock_system_sleep(flags);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(aura_hibernate_claim_sep);
+
+static struct notifier_block aura_hibernate_pm_nb = {
+	.notifier_call = aura_hibernate_pm_notify,
+};
+
+bool aura_hibernate_was_restored_cold(void)
+{
+	return READ_ONCE(aura_restored_cold);
+}
+EXPORT_SYMBOL_GPL(aura_hibernate_was_restored_cold);
 
 static bool aura_hibernate_pfn_nosave(unsigned long pfn)
 {
@@ -306,6 +377,74 @@ out:
 }
 EXPORT_SYMBOL_GPL(aura_hibernate_boot_chosen_u64);
 
+struct aura_boot_fdt_node {
+	const void *fdt;
+	int node;
+};
+
+const void *aura_hibernate_boot_prop(void *handle, const char *name, int *lenp)
+{
+	struct aura_boot_fdt_node *h = handle;
+	const void *prop;
+	int len = 0;
+
+	if (!h || !h->fdt || h->node < 0 || !name) {
+		if (lenp)
+			*lenp = -EINVAL;
+		return NULL;
+	}
+	prop = fdt_getprop(h->fdt, h->node, name, &len);
+	if (!prop && len == -FDT_ERR_NOTFOUND)
+		len = -ENOENT;
+	if (lenp)
+		*lenp = len;
+	return prop;
+}
+EXPORT_SYMBOL_GPL(aura_hibernate_boot_prop);
+
+/*
+ * Visits /chosen/@subnode in the device tree of the running boot, which after a
+ * resume from disk is not the one the kernel was started with. Returns -ENODEV
+ * when aura does not hand the tree over at a fixed address, -EINVAL when the
+ * slot holds no tree for this layout, -ENOENT when @subnode is absent, or @cb's
+ * return value (0 if @cb is NULL).
+ */
+int aura_hibernate_boot_chosen_subnode_visit(const char *subnode,
+					     int (*cb)(void *handle, void *ctx),
+					     void *ctx)
+{
+	struct aura_boot_fdt_node handle;
+	int chosen, node, ret;
+	void *fdt;
+
+	if (!subnode)
+		return -EINVAL;
+	if (!aura_boot_dt)
+		return -ENODEV;
+	fdt = memremap(aura_boot_dt, AURA_BOOT_DT_MAX, MEMREMAP_WB);
+	if (!fdt)
+		return -ENOMEM;
+	ret = -EINVAL;
+	if (!aura_slot_tree_valid(fdt, aura_boot_dt, aura_layout))
+		goto out;
+	ret = -ENOENT;
+	chosen = fdt_path_offset(fdt, "/chosen");
+	if (chosen < 0)
+		goto out;
+	node = fdt_subnode_offset(fdt, chosen, subnode);
+	if (node < 0) {
+		ret = node == -FDT_ERR_NOTFOUND ? -ENOENT : -EINVAL;
+		goto out;
+	}
+	handle.fdt = fdt;
+	handle.node = node;
+	ret = cb ? cb(&handle, ctx) : 0;
+out:
+	memunmap(fdt);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(aura_hibernate_boot_chosen_subnode_visit);
+
 static bool aura_fw_region_kept(u64 start, u64 size)
 {
 	u64 end = start + size, a;
@@ -334,6 +473,83 @@ static u64 aura_fdt_read_cells(const fdt32_t *cells, int count)
 		val = (val << 32) | fdt32_to_cpu(cells[1]);
 	return val;
 }
+
+static bool aura_fdt_node_available(const void *fdt, int node)
+{
+	int len = 0;
+	const char *status = fdt_getprop(fdt, node, "status", &len);
+
+	if (!status)
+		return true;
+	return len > 0 && status[len - 1] == '\0' &&
+	       (!strcmp(status, "okay") || !strcmp(status, "ok"));
+}
+
+/*
+ * Whether [pa, pa + size) is backed by an available, non-reusable (and no-map
+ * when @require_nomap is set) /reserved-memory node in the running boot's
+ * device tree and is kept out of Linux-mapped/saved RAM.
+ */
+bool aura_hibernate_boot_reserved_mem_check(u64 pa, size_t size, bool require_nomap)
+{
+	int root, node, ac, sc, plen;
+	const fdt32_t *p, *reg;
+	bool found = false;
+	u64 end = pa + size, a;
+	void *fdt;
+
+	if (!size || end < pa || !aura_boot_dt)
+		return false;
+	if (require_nomap) {
+		for (a = pa & PAGE_MASK; a < end; a += PAGE_SIZE) {
+			if (memblock_is_map_memory(a))
+				return false;
+			if (a > U64_MAX - PAGE_SIZE)
+				break;
+		}
+	} else if (!aura_fw_region_kept(pa, size)) {
+		return false;
+	}
+
+	fdt = memremap(aura_boot_dt, AURA_BOOT_DT_MAX, MEMREMAP_WB);
+	if (!fdt)
+		return false;
+	if (!aura_slot_tree_valid(fdt, aura_boot_dt, aura_layout))
+		goto out;
+	root = fdt_path_offset(fdt, "/reserved-memory");
+	if (root < 0)
+		goto out;
+	p = fdt_getprop(fdt, root, "ranges", &plen);
+	if (p && plen)
+		goto out;
+	ac = fdt_address_cells(fdt, root);
+	sc = fdt_size_cells(fdt, root);
+	if (ac < 1 || ac > 2 || sc < 1 || sc > 2)
+		goto out;
+
+	fdt_for_each_subnode(node, fdt, root) {
+		u64 base, rsize;
+
+		if (!aura_fdt_node_available(fdt, node) ||
+		    fdt_getprop(fdt, node, "reusable", NULL) ||
+		    (require_nomap && !fdt_getprop(fdt, node, "no-map", NULL)))
+			continue;
+		reg = fdt_getprop(fdt, node, "reg", &plen);
+		if (!reg || plen < (int)((ac + sc) * sizeof(*reg)))
+			continue;
+		base = aura_fdt_read_cells(reg, ac);
+		rsize = aura_fdt_read_cells(reg + ac, sc);
+		if (rsize && base <= U64_MAX - rsize &&
+		    pa >= base && size <= rsize && pa - base <= rsize - size) {
+			found = true;
+			break;
+		}
+	}
+out:
+	memunmap(fdt);
+	return found;
+}
+EXPORT_SYMBOL_GPL(aura_hibernate_boot_reserved_mem_check);
 
 /*
  * Whether @parent and its ancestors impose no non-identity DMA translation on
@@ -576,15 +792,15 @@ static int __init aura_hibernate_block_init(void)
 		return 0;
 
 	/*
-	 * A restored image cannot adopt the new boot's live SEP session.
-	 * Rebinding from the saved tree would register a second time. Keep
-	 * both image creation and restore closed even with a fixed layout.
+	 * A restored image must read the resuming boot's live SEP session from
+	 * aura's fixed device tree slot instead of the saved tree. Refuse
+	 * hibernation if a live SEP handoff is present without that slot.
 	 */
 	handoff = of_find_node_by_path("/chosen/aurora,sep-handoff");
 	aura_sep_handoff = !!handoff;
 	of_node_put(handoff);
 	hibernation_set_platform_check(aura_hibernate_blocked, aura_sep_handoff ?
-			"the boot loader has already registered the SEP session" :
+			"SEP handoff requires a fixed boot device tree slot" :
 			"coprocessor firmware state is not restored from an image");
 	return 0;
 }
@@ -677,6 +893,8 @@ static int __init aura_hibernate_init(void)
 	aura_layout[0] = layout[0];
 	aura_layout[1] = layout[1];
 	aura_layout_fixed = true;
+	if (register_pm_notifier(&aura_hibernate_pm_nb))
+		pr_warn("could not register cold-restore PM notifier\n");
 	pr_info("fixed boot layout [%#llx, %#llx), %u reserved ranges kept out of the image%s\n",
 		layout[0], layout[1], count,
 		aura_boot_dt ? ", device tree at a fixed address" : "");

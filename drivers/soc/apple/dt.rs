@@ -667,13 +667,127 @@ mod tests {
         assert!(!sensor_controller_refused_for(false, true));
         assert!(biometric_sensor_absent(true, false));
     }
+
+    #[test]
+    fn boot_dt_handoff_absent_falls_back_and_malformed_fails() {
+        let absent = parse_boot_dt_handoff_with(
+            |_, _| -(bindings::ENOENT as c_int),
+            |_| Err(EINVAL),
+        );
+        assert!(matches!(absent, Ok(None)));
+
+        let no_slot = parse_boot_dt_handoff_with(
+            |_, _| -(bindings::ENODEV as c_int),
+            |_| Err(EINVAL),
+        );
+        assert!(matches!(no_slot, Ok(None)));
+
+        let bad_slot = parse_boot_dt_handoff_with(
+            |_, _| -(bindings::EINVAL as c_int),
+            |_| Err(ENOMEM),
+        );
+        assert!(bad_slot.is_err());
+
+        let bad_desc = parse_boot_dt_handoff_with(
+            |cb, ctx| {
+                // SAFETY: `trampoline` accepts a non-null context and opaque handle.
+                unsafe { cb(core::ptr::null_mut(), ctx) }
+            },
+            |_| Err(EINVAL),
+        );
+        assert!(bad_desc.is_err());
+    }
+}
+
+extern "C" {
+    fn sep_boot_dt_handoff(
+        cb: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+        ctx: *mut c_void,
+    ) -> c_int;
+    fn sep_boot_dt_prop(
+        handle: *mut c_void,
+        name: *const c_char,
+        lenp: *mut c_int,
+    ) -> *const c_void;
+}
+
+fn boot_dt_bytes<'a>(handle: *mut c_void, name: &CStr) -> Result<&'a [u8]> {
+    let mut len: c_int = 0;
+    // SAFETY: `handle` is live for the duration of the visitor callback, `name`
+    // is NUL-terminated, and `len` is writable.
+    let data = unsafe { sep_boot_dt_prop(handle, name.as_char_ptr(), &mut len) };
+    // Early v1 producers saved only IDs. Missing or empty is equivalent
+    // to no messages; the parser validates every nonempty array.
+    if name == c"discovered-messages"
+        && (len == 0 || (data.is_null() && len == -(bindings::ENOENT as c_int)))
+    {
+        return Ok(&[]);
+    }
+    if data.is_null() || len <= 0 {
+        return Err(EINVAL);
+    }
+    // SAFETY: the visitor keeps the mapped FDT alive until the callback
+    // returns, and `data` points to `len` readable property bytes inside it.
+    Ok(unsafe { core::slice::from_raw_parts(data.cast(), len as usize) })
+}
+
+fn parse_boot_dt_handoff_with(
+    visit: impl FnOnce(
+        unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+        *mut c_void,
+    ) -> c_int,
+    parse_node: fn(*mut c_void) -> Result<crate::handoff::SepHandoff>,
+) -> Result<Option<crate::handoff::SepHandoff>> {
+    struct Ctx {
+        parse_node: fn(*mut c_void) -> Result<crate::handoff::SepHandoff>,
+        result: Option<Result<crate::handoff::SepHandoff>>,
+    }
+
+    // SAFETY: `ctx` points to a valid `Ctx` on the caller's stack for the
+    // synchronous duration of `visit`.
+    unsafe extern "C" fn trampoline(handle: *mut c_void, ctx: *mut c_void) -> c_int {
+        // SAFETY: per above.
+        let ctx = unsafe { &mut *ctx.cast::<Ctx>() };
+        let res = (ctx.parse_node)(handle);
+        let rc = match &res {
+            Ok(_) => 0,
+            Err(e) => e.to_errno(),
+        };
+        ctx.result = Some(res);
+        rc
+    }
+
+    let mut ctx = Ctx {
+        parse_node,
+        result: None,
+    };
+    let rc = visit(trampoline, core::ptr::addr_of_mut!(ctx).cast());
+    if let Some(res) = ctx.result {
+        return res.map(Some);
+    }
+    if rc == -(bindings::ENOENT as c_int) || rc == -(bindings::ENODEV as c_int) {
+        return Ok(None);
+    }
+    Err(Error::from_errno(if rc < 0 {
+        rc
+    } else {
+        -(bindings::EINVAL as c_int)
+    }))
+}
+
+fn sep_handoff_from_boot_dt() -> Result<Option<crate::handoff::SepHandoff>> {
+    parse_boot_dt_handoff_with(
+        // SAFETY: `sep_boot_dt_handoff` invokes `cb` synchronously with `ctx`
+        // before returning.
+        |cb, ctx| unsafe { sep_boot_dt_handoff(cb, ctx) },
+        |handle| crate::handoff::SepHandoff::parse(|name| boot_dt_bytes(handle, name)),
+    )
 }
 
 /// Absence is the legacy boot path. Never treat a malformed handoff as absent.
-pub(crate) fn sep_handoff() -> Result<Option<crate::handoff::SepHandoff>> {
-    // A cold restore must attach from scratch, even if /chosen survived.
-    if crate::pm::handoff_invalidated() {
-        return Ok(None);
+pub(crate) fn sep_handoff(from_boot_dt: bool) -> Result<Option<crate::handoff::SepHandoff>> {
+    if from_boot_dt {
+        return sep_handoff_from_boot_dt();
     }
     // SAFETY: the path is NUL-terminated and a returned reference belongs to us.
     let raw = unsafe {

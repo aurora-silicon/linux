@@ -104,6 +104,10 @@ struct regmap { u32 value; int error; unsigned reads, writes; };
 static struct regmap map;
 static unsigned init_count, provider_count, reset_count;
 static bool initialized_off;
+static bool apple_pmgr_sep_handoff_domain(struct device_node *n) { (void)n; return false; }
+struct apple_pmgr_ps;
+static bool restoring;
+static bool apple_pmgr_ps_restoring(const struct apple_pmgr_ps *ps) { (void)ps; return restoring; }
 static int apple_pmgr_reset_ops;
 static int (*apple_pmgr_genpd_runtime_suspend)(struct device *dev);
 static unsigned parent_attach_count;
@@ -298,6 +302,13 @@ int main(void)
     sleep_offset=0x428; ps->system_sleep=false;
     assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==6);
     apple_sleep=NULL;
+    /* A restore keeps the domains of an enclave handed over running, and no others. */
+    restoring=true;
+    assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==7);
+    ps->sep_handoff_domain=true;
+    assert(apple_pmgr_ps_power_off(&ps->genpd)==-EBUSY && map.writes==7);
+    restoring=false;
+    assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==8);
     puts("ok 4 - a domain the sleep provider keeps stays on through firmware sleep only");
     map.error = -EIO;
     map.writes = 0;

@@ -2037,6 +2037,9 @@ impl kernel::InPlaceModule for SepModule {
             _dt: {
                 match profile::detect() {
                     Ok(p) => {
+                        // The DART probes as soon as it is enabled below, whether or
+                        // not the SEP's own probe then succeeds.
+                        pm::claim()?;
                         if matches!(p.bootstrap, profile::Bootstrap::WarmRegister) {
                             dt::enable_sep_and_dart(p.dart_window)?;
                         }

@@ -67,11 +67,11 @@ MUTATIONS = {
         'if (child != paddr || true)\n\t\t\t\treturn false;',
     ),
     'layout-not-required': (
-        '(!aura_layout_fixed || aura_sep_handoff)',
-        'aura_sep_handoff',
+        '(!aura_layout_fixed || (aura_sep_handoff && !aura_boot_dt))',
+        '(aura_sep_handoff && !aura_boot_dt)',
     ),
     'sep-handoff-ignored': (
-        '(!aura_layout_fixed || aura_sep_handoff)',
+        '(!aura_layout_fixed || (aura_sep_handoff && !aura_boot_dt))',
         '!aura_layout_fixed',
     ),
     'blocks-other-machines': (
@@ -355,6 +355,7 @@ static const void *fdt_getprop(const void *fdt, int off, const char *name, int *
 u64 arm64_hibernate_layout_mix(u64 h, const void *p, size_t len);
 
 static bool aura_layout_fixed, aura_sep_handoff;
+static u64 aura_boot_dt;
 static bool (*hibernation_platform_blocked_fn)(void);
 static const char *hibernation_platform_blocked_reason;
 
@@ -519,6 +520,7 @@ static void check_block(bool apple, bool sep_handoff)
 	mock_sep_handoff = sep_handoff;
 	aura_layout_fixed = false;
 	aura_sep_handoff = false;
+	aura_boot_dt = 0;
 	hibernation_platform_blocked_fn = NULL;
 	hibernation_platform_blocked_reason = NULL;
 	CHECK(aura_hibernate_block_init() == 0);
@@ -670,13 +672,15 @@ int main(void)
 	aura_layout_fixed = true;
 	CHECK(!hibernation_platform_blocked());
 
-	/* A live SEP session keeps it refused even with a fixed layout. */
+	/* A live SEP session keeps it refused without a fixed boot DT slot, and lifts with one. */
 	check_block(true, true);
 	CHECK(hibernation_platform_blocked());
 	CHECK(!strcmp(hibernation_platform_blocked_reason,
-		      "the boot loader has already registered the SEP session"));
+		      "SEP handoff requires a fixed boot device tree slot"));
 	aura_layout_fixed = true;
 	CHECK(hibernation_platform_blocked());
+	aura_boot_dt = 0x800800000ULL;
+	CHECK(!hibernation_platform_blocked());
 
 	puts("PASS hibernate layout: KASLR-invariant inside fixed layout, fail-closed outside");
 	return 0;

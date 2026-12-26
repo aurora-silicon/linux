@@ -26,6 +26,30 @@ MUTATIONS = {
     "panel-ignored": ("sleep_panel_refuses", "apple_sleep_panel_not_handed_over()", "false"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
+    # A restore over a kernel whose buffers the enclave holds.
+    "restore-over-enclave": ("sep_pm_notify", "return notifier_from_errno(-EBUSY);", "return NOTIFY_OK;"),
+    "restore-over-unloaded": (
+        "aura_hibernate_pm_notify",
+        "return notifier_from_errno(-EBUSY);",
+        "return NOTIFY_OK;",
+    ),
+    # A stale resume= device never clears pm_hibernate_resume_pending(); blocking
+    # on it would strand apple_sep for the whole boot.
+    "claim-blocked-while-pending": (
+        "aura_hibernate_claim_sep",
+        "if (pm_hibernate_is_loading())",
+        "if (pm_hibernate_is_loading() || pm_hibernate_resume_pending())",
+    ),
+    "claim-while-loading": (
+        "aura_hibernate_claim_sep",
+        "pm_hibernate_is_loading()",
+        "(0 && pm_hibernate_is_loading())",
+    ),
+    # The driver failed to bind after its DART was taken over.
+    "claim-not-recorded": ("aura_hibernate_claim_sep", "WRITE_ONCE(aura_sep_claimed, true);", ";"),
+    "restore-over-claimed": ("aura_hibernate_pm_notify", "READ_ONCE(aura_sep_claimed)", "false"),
+    # An image the next boot will refuse to restore.
+    "hibernate-keystore-only": ("sep_pm_notify", "if (sep_keystore_only())", "if (0 && sep_keystore_only())"),
     # A failed M1 PMP recovery is known before tasks freeze.
     "pmp-error-ignored": ("t8103_pmp_sleep_error", "READ_ONCE(p->error)", "0"),
     "pmp-stopped-ignored": ("t8103_pmp_sleep_error", "? 0 : -EIO", "? 0 : 0"),
@@ -69,6 +93,9 @@ functions |= {
         "sep_pm_unregister",
     )
 }
+aura = (root / "drivers/soc/apple/aura-hibernate.c").read_text()
+for name in ("aura_hibernate_pm_notify", "aura_hibernate_claim_sep"):
+    functions[name] = function(aura, name)
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
 for name in ("t8103_pmp_sleep_error", "t8103_pmp_deep_vetoed"):
     functions[name] = function(pmp, name)
@@ -79,6 +106,16 @@ if args.mutation:
     name, old, new = MUTATIONS[args.mutation]
     assert functions[name].count(old) == 1, args.mutation
     functions[name] = functions[name].replace(old, new)
+
+# The module claims the enclave before it enables the DART, and cannot be built
+# into a kernel with hibernation enabled.
+sep = (root / "drivers/soc/apple/sep.rs").read_text()
+init = sep[sep.index("impl kernel::InPlaceModule for SepModule") :]
+assert 0 < init.index("pm::claim()?;") < init.index("dt::enable_sep_and_dart(")
+assert "aura_hibernate_claim_sep()" in function(pm_shim, "sep_pm_claim")
+kconfig = (root / "drivers/soc/apple/Kconfig").read_text()
+sep_kconfig = kconfig[kconfig.index("config APPLE_SEP\n") : kconfig.index("config APPLE_SEP_KUNIT_TEST\n")]
+assert "depends on m || !HIBERNATION" in sep_kconfig
 
 # Both of the sleep driver's tables answer the PM core.
 for table in ("apple_sleep_ops", "apple_sleep_early_ops"):

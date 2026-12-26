@@ -2271,6 +2271,38 @@ static void pmgr_ps_census_null_consumer_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
 }
 
+static bool pmgr_ps_test_restoring(const struct apple_pmgr_ps *ps)
+{
+	return true;
+}
+
+/* A running enclave's domain stays on for a restore, and only for that. */
+static void pmgr_ps_sep_handoff_restore_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	/* No restore: off as ever, awake or in a system sleep. */
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_ACTIVE, false, &r);
+	ps->sep_handoff_domain = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	ps->system_sleep = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+
+	kunit_activate_static_stub(test, apple_pmgr_ps_restoring, pmgr_ps_test_restoring);
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_ACTIVE, true, &r);
+	ps->sep_handoff_domain = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), -EBUSY);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	/* Any other domain still goes off for the restore. */
+	ps->sep_handoff_domain = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
@@ -2287,6 +2319,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_latch_sleep_test),
 	KUNIT_CASE(pmgr_ps_power_on_no_reset_test),
 	KUNIT_CASE(pmgr_ps_power_off_busy_macos_lower_only_test),
+	KUNIT_CASE(pmgr_ps_sep_handoff_restore_test),
 	KUNIT_CASE(pmgr_ps_consumer_native_test),
 	KUNIT_CASE(pmgr_ps_consumer_retention_mask_test),
 	KUNIT_CASE(pmgr_ps_consumer_plain_test),

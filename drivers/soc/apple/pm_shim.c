@@ -28,6 +28,7 @@
 #include <linux/pm_domain.h>
 #include <linux/reboot.h>
 #include <linux/regmap.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/sleep.h>
@@ -83,13 +84,28 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
+		/*
+		 * This boot started the enclave's driver before its root was there, so the boot
+		 * that resumes would too, and the restore refuses that (below). Say so while
+		 * nothing is lost yet.
+		 */
+		if (sep_keystore_only()) {
+			pr_err("apple_sep: not hibernating: the initramfs of this system uses the enclave (keystore_only), so the image could not be resumed\n");
+			return notifier_from_errno(-EOPNOTSUPP);
+		}
 		sep_diag_sleep(true);
 		event(true);
 		if (hib)
 			hib(0);
 		return NOTIFY_OK;
-	case PM_SUSPEND_PREPARE:
 	case PM_RESTORE_PREPARE:
+		/*
+		 * The enclave holds the addresses of this kernel's buffers, which the image would
+		 * overwrite, and the restored kernel cannot take over the same handoff again.
+		 */
+		pr_err("apple_sep: not resuming from hibernation: this boot already uses the enclave\n");
+		return notifier_from_errno(-EBUSY);
+	case PM_SUSPEND_PREPARE:
 		sep_diag_sleep(true);
 		event(true);
 		return NOTIFY_OK;
@@ -687,6 +703,20 @@ void sep_pm_unregister(void)
 	WRITE_ONCE(sep_pm_wake, NULL);
 	WRITE_ONCE(sep_pm_told, NULL);
 	WRITE_ONCE(sep_pm_shutdown, NULL);
+}
+
+/*
+ * Before the module touches the enclave or its DART. Refuses while a hibernation
+ * image is actively loading; otherwise records the claim so any later restore is
+ * refused rather than overwriting live DART page tables.
+ */
+int sep_pm_claim(void)
+{
+	int ret = aura_hibernate_claim_sep();
+
+	if (ret)
+		pr_info("apple_sep: not loading: a hibernation image is being restored\n");
+	return ret;
 }
 
 static void sep_pm_release_domains(void *data)

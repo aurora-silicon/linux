@@ -20,9 +20,12 @@
 
 struct device;
 
-int sep_copy_mbl(u64 pa, u8 *out, size_t size);
-int sep_check_dma(struct device *dev, u64 pa, u64 iova, size_t size);
-u8 *sep_map_ool(struct device *dev, u64 pa, size_t size);
+bool sep_was_restored_cold(void);
+int sep_boot_dt_handoff(int (*cb)(void *handle, void *ctx), void *ctx);
+const void *sep_boot_dt_prop(void *handle, const char *name, int *lenp);
+int sep_copy_mbl(u64 pa, u8 *out, size_t size, bool from_boot_dt);
+int sep_check_dma(struct device *dev, u64 pa, u64 iova, size_t size, bool from_boot_dt);
+u8 *sep_map_ool(struct device *dev, u64 pa, size_t size, bool from_boot_dt);
 void sep_unmap_ool(u8 *ptr);
 int sep_handoff_publish(struct device *dev, const u8 *log, size_t size);
 void sep_handoff_unpublish(struct device *dev);
@@ -59,6 +62,7 @@ int sep_pm_register(void *dev, void (*event)(bool entering),
 		    void (*wake)(void), bool (*told)(void),
 		    void (*shutdown)(void));
 void sep_pm_unregister(void);
+int sep_pm_claim(void);
 int sep_pm_keep_domains(void *dev);
 int sep_pm_wait_gated(void *dev, unsigned int timeout_ms);
 int sep_pm_clear_dev_disable(void *dev);

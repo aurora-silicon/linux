@@ -402,6 +402,8 @@ config APPLE_SEP
 	tristate "Apple SEP (Secure Enclave Processor)"
 	default m if ARCH_APPLE
 	depends on ARCH_APPLE
+	# Built-in init claims the enclave before any hibernation restore can run.
+	depends on m || !HIBERNATION
 	depends on PM
 	depends on RUST
 	depends on DMA_SHARED_BUFFER
