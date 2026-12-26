@@ -37,6 +37,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/seq_file.h>
+#include <linux/spinlock.h>
 #include <linux/soc/apple/clpc.h>
 #include <linux/soc/apple/cpufreq-thermal.h>
 #include <linux/soc/apple/pmp-telemetry.h>
@@ -107,6 +108,10 @@ struct macsmc_hwmon_sensor {
 	/* Readings below no_data_below are powered-down placeholders, not temperatures. */
 	bool has_no_data_below;
 	s32 no_data_below;
+	/* Short per-sensor temperature TTL cache (protected by hwmon->cache_lock). */
+	unsigned long cache_jiffies;
+	long cache_val;
+	bool cache_valid;
 };
 
 /* The binding limits apple,soc-die-keys to 32 entries. */
@@ -179,6 +184,7 @@ struct macsmc_hwmon_sensors {
 #define MACSMC_DIE_MIN_MC		-40000
 #define MACSMC_DIE_MAX_MC		150000
 #define MACSMC_DIE_CACHE_MS		200
+#define MACSMC_HWMON_CACHE_TTL		msecs_to_jiffies(300)
 
 struct macsmc_hwmon_fans {
 	struct hwmon_channel_info channel_info;
@@ -236,6 +242,9 @@ struct macsmc_hwmon {
 	struct macsmc_hwmon_fans fan;
 	struct macsmc_hwmon_sensor pressure;
 	bool register_thermal_zones;
+	/* Protects per-sensor temperature TTL cache fields and cache_gen. */
+	spinlock_t cache_lock;
+	unsigned int cache_gen;
 	/* Serialises SoC die sampling, its TTL cache, and die_seen/die_warned state. */
 	struct mutex die_lock;
 	/* Cached hottest SoC die temperature (mC) and timestamp (MACSMC_DIE_CACHE_MS). */
@@ -473,6 +482,74 @@ static int macsmc_hwmon_read_key(struct apple_smc *smc,
 		return -EOPNOTSUPP;
 	}
 
+	return 0;
+}
+
+static void macsmc_hwmon_invalidate_cache(struct macsmc_hwmon *hwmon)
+{
+	u32 i;
+
+	guard(spinlock)(&hwmon->cache_lock);
+
+	hwmon->cache_gen++;
+	for (i = 0; i < hwmon->temp.count; i++)
+		hwmon->temp.sensors[i].cache_valid = false;
+}
+
+/*
+ * Serve repeated reads of a temperature sensor within MACSMC_HWMON_CACHE_TTL
+ * from a per-sensor cache so OF thermal zones, die_hottest, die-group channels,
+ * and userspace hwmon readers share fresh SMC samples. Voltage, current, and
+ * power channels stay uncached so power tools always observe live SMC rails.
+ *
+ * Stamp entries with the pre-read timestamp and guard stores with cache_gen so
+ * older concurrent reads cannot overwrite newer samples and in-flight reads
+ * across resume cannot repopulate invalidated entries. Errors are never cached
+ * and only clear entries no newer than the failed read.
+ */
+static int macsmc_hwmon_read_temp_cached(struct macsmc_hwmon *hwmon,
+					 struct macsmc_hwmon_sensor *sensor,
+					 long *val,
+					 unsigned long *sample_jiffies)
+{
+	unsigned long now = jiffies;
+	unsigned int gen;
+	long value;
+	int ret;
+
+	scoped_guard(spinlock, &hwmon->cache_lock) {
+		gen = hwmon->cache_gen;
+		if (sensor->cache_valid &&
+		    time_before(now, sensor->cache_jiffies + MACSMC_HWMON_CACHE_TTL)) {
+			*val = sensor->cache_val;
+			if (sample_jiffies)
+				*sample_jiffies = sensor->cache_jiffies;
+			return 0;
+		}
+	}
+
+	ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, &value);
+	if (ret) {
+		scoped_guard(spinlock, &hwmon->cache_lock) {
+			if (hwmon->cache_gen == gen && sensor->cache_valid &&
+			    time_before_eq(sensor->cache_jiffies, now))
+				sensor->cache_valid = false;
+		}
+		return ret;
+	}
+
+	scoped_guard(spinlock, &hwmon->cache_lock) {
+		if (hwmon->cache_gen == gen &&
+		    (!sensor->cache_valid || time_after(now, sensor->cache_jiffies))) {
+			sensor->cache_val = value;
+			sensor->cache_jiffies = now;
+			sensor->cache_valid = true;
+		}
+	}
+
+	*val = value;
+	if (sample_jiffies)
+		*sample_jiffies = now;
 	return 0;
 }
 
@@ -1732,7 +1809,7 @@ static void macsmc_hwmon_fans_restore_action(void *data)
  * A partial maximum can hide the hottest member. Require every sample,
  * including on the first read, without changing the thermal zone's history.
  */
-static int macsmc_hwmon_read_group(struct apple_smc *smc,
+static int macsmc_hwmon_read_group(struct macsmc_hwmon *hwmon,
 				   const struct macsmc_hwmon_die_group *group, long *val)
 {
 	long hottest = LONG_MIN;
@@ -1743,7 +1820,7 @@ static int macsmc_hwmon_read_group(struct apple_smc *smc,
 		long value;
 		int ret;
 
-		ret = macsmc_hwmon_read_key(smc, sensor, 1000, &value);
+		ret = macsmc_hwmon_read_temp_cached(hwmon, sensor, &value, NULL);
 		if (ret)
 			return ret;
 		if (sensor->has_no_data_below && value < sensor->no_data_below)
@@ -1771,7 +1848,7 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			channel -= hwmon->temp.count;
 			if (channel >= hwmon->group_count || attr != hwmon_temp_input)
 				return -EOPNOTSUPP;
-			return macsmc_hwmon_read_group(hwmon->smc, &hwmon->groups[channel], val);
+			return macsmc_hwmon_read_group(hwmon, &hwmon->groups[channel], val);
 		}
 		sensor = &hwmon->temp.sensors[channel];
 
@@ -1785,7 +1862,7 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			*val = macsmc_hwmon_guard_release(hwmon);
 			return 0;
 		}
-		ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, val);
+		ret = macsmc_hwmon_read_temp_cached(hwmon, sensor, val, NULL);
 		/* A powered-down sensor's placeholder is not a temperature. */
 		if (!ret && sensor->has_no_data_below && *val < sensor->no_data_below)
 			ret = -ENODATA;
@@ -2555,6 +2632,7 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
 {
 	bool found = false;
 	long hottest = 0, value;
+	unsigned long oldest_jiffies = 0, sample_jiffies;
 	int first_err = 0;
 	u32 i;
 	int ret;
@@ -2574,7 +2652,8 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
 
 		if (!sensor->die)
 			continue;
-		ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, &value);
+		ret = macsmc_hwmon_read_temp_cached(hwmon, sensor, &value,
+						    &sample_jiffies);
 		if (!ret) {
 			/* A powered-down sensor (a GPU key while the GPU is off) has no say. */
 			if (sensor->has_no_data_below && value < sensor->no_data_below)
@@ -2601,13 +2680,15 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
 		sensor->die_seen = true;
 		if (!found || value > hottest)
 			hottest = value;
+		if (!found || time_before(sample_jiffies, oldest_jiffies))
+			oldest_jiffies = sample_jiffies;
 		found = true;
 	}
 	if (!found)
 		return first_err ?: -ENODATA;
 
 	hwmon->die_cache_temp = hottest;
-	hwmon->die_cache_jiffies = jiffies;
+	hwmon->die_cache_jiffies = oldest_jiffies;
 	hwmon->die_cache_valid = true;
 	*temp = hottest;
 	return 0;
@@ -3615,6 +3696,7 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(&pdev->dev, &hwmon->die_lock);
 	if (ret)
 		return ret;
+	spin_lock_init(&hwmon->cache_lock);
 
 	ret = macsmc_hwmon_populate_sensors(hwmon, hwmon->dev->of_node);
 	if (ret) {
@@ -3759,6 +3841,7 @@ static int macsmc_hwmon_resume(struct device *dev)
 
 	scoped_guard(mutex, &hwmon->die_lock)
 		hwmon->die_cache_valid = false;
+	macsmc_hwmon_invalidate_cache(hwmon);
 
 	guard(mutex)(&hwmon->fan.lock);
 	hwmon->fan.stopped = false;
