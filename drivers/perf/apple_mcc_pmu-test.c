@@ -198,6 +198,86 @@ static void mcc_test_dcs_counts(struct kunit *test)
 	mcc_test_put(mcc);
 }
 
+/* Counters another driver already configured the same way are shared, not owned. */
+static void mcc_test_dcs_shared(struct kunit *test)
+{
+	struct apple_mcc_pmu *mcc = mcc_test_dcs_pmu(test);
+	const struct dcs_layout *dcs = mcc->dcs;
+	unsigned int second = dcs->selector + dcs->stride;
+	void *before = kunit_kzalloc(test, MCC_TEST_REGS, GFP_KERNEL);
+	u32 enabled = (3U << dcs->first_slot) | BIT(0);
+
+	KUNIT_ASSERT_NOT_NULL(test, before);
+	*mcc_test_reg32(mcc, dcs->selector) = DCS_TRANSFER;
+	*mcc_test_reg32(mcc, dcs->selector + DCS_FILTER) = DCS_FILTER_RD;
+	*mcc_test_reg32(mcc, second) = DCS_TRANSFER;
+	*mcc_test_reg32(mcc, second + DCS_FILTER) = DCS_FILTER_WR;
+	*mcc_test_reg32(mcc, DCS_CONTROL) = dcs->control;
+	*mcc_test_reg32(mcc, DCS_ENABLE) = enabled;
+	memcpy(before, (__force void *)mcc->regs, MCC_TEST_REGS);
+
+	mcc_test_set_counts(mcc, 200, 300);
+	mcc_test_get(mcc);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	KUNIT_EXPECT_FALSE(test, mcc->failed);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_MEMEQ(test, (__force void *)mcc->regs, before, DCS_COUNT(0));
+
+	mcc_test_set_counts(mcc, 210, 305);
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_READ], 10ULL * mcc->scale);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_WRITE], 5ULL * mcc->scale);
+
+	/* Owner temporarily disables them: stop counting without clearing its config. */
+	*mcc_test_reg32(mcc, DCS_ENABLE) = BIT(0);
+	mcc_test_set_counts(mcc, 250, 350);
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, DCS_ENABLE), BIT(0));
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, DCS_CONTROL), dcs->control);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, dcs->selector), DCS_TRANSFER);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, second + DCS_FILTER), DCS_FILTER_WR);
+
+	/* Preconfigured but disabled counters are still refused on retry. */
+	mcc->retry = jiffies;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_TRUE(test, mcc->failed);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, DCS_ENABLE), BIT(0));
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg32(mcc, DCS_CONTROL), dcs->control);
+
+	/* Owner re-enables them: retry shares again without taking ownership. */
+	*mcc_test_reg32(mcc, DCS_ENABLE) = enabled;
+	mcc->retry = jiffies;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	KUNIT_EXPECT_FALSE(test, mcc->failed);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+
+	/* Suspend, resume, reboot, and last event removal all leave them intact. */
+	mcc_test_set_counts(mcc, 255, 353);
+	apple_mcc_pmu_pm(&mcc->pm, PM_SUSPEND_PREPARE, NULL);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_READ], 15ULL * mcc->scale);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_WRITE], 8ULL * mcc->scale);
+	KUNIT_EXPECT_MEMEQ(test, (__force void *)mcc->regs, before, DCS_COUNT(0));
+
+	mcc_test_set_counts(mcc, 400, 500);
+	apple_mcc_pmu_pm(&mcc->pm, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+
+	apple_mcc_pmu_reboot(&mcc->reboot, SYS_RESTART, NULL);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_MEMEQ(test, (__force void *)mcc->regs, before, DCS_COUNT(0));
+
+	mcc_test_put(mcc);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_MEMEQ(test, (__force void *)mcc->regs, before, DCS_COUNT(0));
+}
+
 /* Counters that something else has configured are not ours to take. */
 static void mcc_test_dcs_busy(struct kunit *test)
 {
@@ -751,6 +831,7 @@ static void mcc_test_events(struct kunit *test)
 static struct kunit_case mcc_test_cases[] = {
 	KUNIT_CASE_PARAM(mcc_test_dcs_start, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_dcs_counts, mcc_test_dcs_gen_params),
+	KUNIT_CASE_PARAM(mcc_test_dcs_shared, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_dcs_busy, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_dcs_takeover, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_dcs_disabled, mcc_test_dcs_gen_params),

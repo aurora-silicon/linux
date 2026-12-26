@@ -152,8 +152,10 @@ static bool dcs_slots_match(struct apple_mcc_pmu *mcc, bool active)
 static bool dcs_counting(struct apple_mcc_pmu *mcc)
 {
 	const struct dcs_layout *dcs = mcc->dcs;
+	u32 enabled = readl(mcc->regs + DCS_ENABLE);
 
-	return readl(mcc->regs + DCS_ENABLE) == dcs_mask(dcs) &&
+	return enabled != U32_MAX &&
+	       (enabled & dcs_mask(dcs)) == dcs_mask(dcs) &&
 	       readl(mcc->regs + DCS_CONTROL) == dcs->control &&
 	       dcs_slots_match(mcc, true);
 }
@@ -197,6 +199,10 @@ static int dcs_start(struct apple_mcc_pmu *mcc)
 	const struct dcs_layout *dcs = mcc->dcs;
 	void __iomem *base = mcc->regs + dcs->selector;
 
+	/* Share counters another driver already configured the same way. */
+	if (dcs_counting(mcc))
+		return 0;
+
 	/* Leave preconfigured counters alone, even when disabled. */
 	if (readl(mcc->regs + DCS_ENABLE) || readl(mcc->regs + DCS_CONTROL) ||
 	    !dcs_slots_match(mcc, false))
@@ -224,10 +230,8 @@ static int dcs_read(struct apple_mcc_pmu *mcc, u64 *raw)
 {
 	const struct dcs_layout *dcs = mcc->dcs;
 
-	if (!dcs_counting(mcc)) {
-		dcs_stop(mcc, false);
+	if (!dcs_counting(mcc))
 		return -EBUSY;
-	}
 	raw[MCC_PMU_READ] = readq(mcc->regs + DCS_COUNT(dcs->first_slot));
 	raw[MCC_PMU_WRITE] = readq(mcc->regs + DCS_COUNT(dcs->first_slot + 1));
 	return 0;
