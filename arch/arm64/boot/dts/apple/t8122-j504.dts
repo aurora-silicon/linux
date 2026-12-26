@@ -10,8 +10,11 @@
 /dts-v1/;
 
 #include "t8122.dtsi"
+#include "t8122-aurora.dtsi"
 #include "t8122-usbpd-i2c.dtsi"
+#include "t8122-usbpd-i2c-aurora.dtsi"
 #include "t8122-jxxx.dtsi"
+#include "t8122-jxxx-aurora.dtsi"
 #include "t8122-j613-qspi.dtsi"
 #include <dt-bindings/leds/common.h>
 
@@ -325,7 +328,7 @@
 	apple,camera-privacy-led;
 };
 
-/* Touch ID; its data-ready line (AP GPIO 199) is left out, so it polls. */
+/* Touch ID; data-ready line is on AP GPIO 199. */
 &spi2 {
 	status = "okay";
 };
@@ -334,6 +337,9 @@
 	status = "okay";
 	/* Sensor power is an AP GPIO here, not the Airs' nub GPIO 29. */
 	enable-gpios = <&pinctrl_ap 200 GPIO_ACTIVE_HIGH>;
+	/* ADT spi2/mesa: data ready on AP GPIO 199 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <199 IRQ_TYPE_EDGE_RISING>;
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 	/* Per-device factory data from this Mac's own iBoot system container. */

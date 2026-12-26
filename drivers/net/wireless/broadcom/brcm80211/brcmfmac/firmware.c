@@ -109,6 +109,21 @@ proceed:
 	return IDLE;
 }
 
+static bool brcmf_nvram_key_eq(const u8 *key, size_t key_len, const char *name)
+{
+	size_t name_len = strlen(name);
+
+	return key_len == name_len && memcmp(key, name, name_len) == 0;
+}
+
+static bool brcmf_nvram_key_has_prefix(const u8 *key, size_t key_len,
+				       const char *prefix)
+{
+	size_t prefix_len = strlen(prefix);
+
+	return key_len >= prefix_len && memcmp(key, prefix, prefix_len) == 0;
+}
+
 static enum nvram_parser_state brcmf_nvram_handle_key(struct nvram_parser *nvp)
 {
 	enum nvram_parser_state st = nvp->state;
@@ -116,20 +131,23 @@ static enum nvram_parser_state brcmf_nvram_handle_key(struct nvram_parser *nvp)
 
 	c = nvp->data[nvp->pos];
 	if (c == '=') {
+		const u8 *key = &nvp->data[nvp->entry];
+		size_t key_len = nvp->pos - nvp->entry;
+
 		/* ignore RAW1 by treating as comment */
-		if (strncmp(&nvp->data[nvp->entry], "RAW1", 4) == 0)
+		if (brcmf_nvram_key_eq(key, key_len, "RAW1"))
 			st = COMMENT;
 		else
 			st = VALUE;
-		if (strncmp(&nvp->data[nvp->entry], "devpath", 7) == 0)
+		if (brcmf_nvram_key_has_prefix(key, key_len, "devpath"))
 			nvp->multi_dev_v1 = true;
-		if (strncmp(&nvp->data[nvp->entry], "pcie/", 5) == 0)
+		if (brcmf_nvram_key_has_prefix(key, key_len, "pcie/"))
 			nvp->multi_dev_v2 = true;
-		if (strncmp(&nvp->data[nvp->entry], "boardrev", 8) == 0)
+		if (brcmf_nvram_key_eq(key, key_len, "boardrev"))
 			nvp->boardrev_found = true;
 		/* strip macaddr if platform MAC overrides */
 		if (nvp->strip_mac &&
-		    strncmp(&nvp->data[nvp->entry], "macaddr", 7) == 0)
+		    brcmf_nvram_key_eq(key, key_len, "macaddr"))
 			st = COMMENT;
 	} else if (!is_nvram_char(c) || c == ' ') {
 		brcmf_dbg(INFO, "warning: ln=%d:col=%d: '=' expected, skip invalid key entry\n",
@@ -142,30 +160,32 @@ static enum nvram_parser_state brcmf_nvram_handle_key(struct nvram_parser *nvp)
 	return st;
 }
 
+static bool brcmf_nvram_commit_value(struct nvram_parser *nvp)
+{
+	const u8 *skv = &nvp->data[nvp->entry];
+	const u8 *ekv = &nvp->data[nvp->pos];
+	size_t cplen = ekv - skv;
+
+	if (cplen >= BRCMF_FW_MAX_NVRAM_SIZE ||
+	    nvp->nvram_len + cplen + 1 >= BRCMF_FW_MAX_NVRAM_SIZE)
+		return false;
+
+	/* copy to output buffer */
+	memcpy(&nvp->nvram[nvp->nvram_len], skv, cplen);
+	nvp->nvram_len += cplen;
+	nvp->nvram[nvp->nvram_len] = '\0';
+	nvp->nvram_len++;
+	return true;
+}
+
 static enum nvram_parser_state
 brcmf_nvram_handle_value(struct nvram_parser *nvp)
 {
 	char c;
-	const u8 *skv;
-	const u8 *ekv;
-	size_t cplen;
 
 	c = nvp->data[nvp->pos];
-	if (!is_nvram_char(c)) {
-		/* key,value pair complete */
-		ekv = &nvp->data[nvp->pos];
-		skv = &nvp->data[nvp->entry];
-		cplen = ekv - skv;
-		if (cplen >= BRCMF_FW_MAX_NVRAM_SIZE ||
-		    nvp->nvram_len + cplen + 1 >= BRCMF_FW_MAX_NVRAM_SIZE)
-			return END;
-		/* copy to output buffer */
-		memcpy(&nvp->nvram[nvp->nvram_len], skv, cplen);
-		nvp->nvram_len += cplen;
-		nvp->nvram[nvp->nvram_len] = '\0';
-		nvp->nvram_len++;
-		return IDLE;
-	}
+	if (!is_nvram_char(c))
+		return brcmf_nvram_commit_value(nvp) ? IDLE : END;
 	nvp->pos++;
 	nvp->column++;
 	return VALUE;
@@ -215,6 +235,8 @@ static size_t brcmf_fw_nvram_alloc_size(size_t base_len)
 {
 	size_t size = base_len;
 
+	/* Space for NUL terminator when final entry ends at EOF */
+	size += 1;
 	/* Add space for properties we may add */
 	size += strlen(BRCMF_FW_DEFAULT_BOARDREV) + 1;
 	size += BRCMF_FW_MACADDR_LEN + 1;
@@ -323,7 +345,8 @@ static void brcmf_fw_strip_multi_v1(struct nvram_parser *nvp, u16 domain_nr,
 		if (i + 2 < nvp->nvram_len &&
 		    (nvp->nvram[i] - '0' == id) && (nvp->nvram[i + 1] == ':')) {
 			i += 2;
-			if (strncmp(&nvp->nvram[i], "boardrev", 8) == 0)
+			if (nvp->nvram_len - i >= 9 &&
+			    memcmp(&nvp->nvram[i], "boardrev=", 9) == 0)
 				nvp->boardrev_found = true;
 			while (i < nvp->nvram_len && nvp->nvram[i] != 0) {
 				nvram[j] = nvp->nvram[i];
@@ -383,7 +406,8 @@ static void brcmf_fw_strip_multi_v2(struct nvram_parser *nvp, u16 domain_nr,
 	while (i + len < nvp->nvram_len) {
 		if (strncmp(&nvp->nvram[i], prefix, len) == 0) {
 			i += len;
-			if (strncmp(&nvp->nvram[i], "boardrev", 8) == 0)
+			if (nvp->nvram_len - i >= 9 &&
+			    memcmp(&nvp->nvram[i], "boardrev=", 9) == 0)
 				nvp->boardrev_found = true;
 			while (i < nvp->nvram_len && nvp->nvram[i] != 0) {
 				nvram[j] = nvp->nvram[i];
@@ -444,6 +468,8 @@ static void *brcmf_fw_nvram_strip_mac(const u8 *data, size_t data_len,
 		if (nvp.state == END)
 			break;
 	}
+	if (nvp.state == VALUE)
+		brcmf_nvram_commit_value(&nvp);
 	if (nvp.multi_dev_v1) {
 		nvp.boardrev_found = false;
 		brcmf_fw_strip_multi_v1(&nvp, domain_nr, bus_nr);
@@ -804,22 +830,43 @@ static bool brcmf_fw_request_is_valid(struct brcmf_fw_request *req)
 	return true;
 }
 
-int brcmf_fw_get_firmwares(struct device *dev, struct brcmf_fw_request *req,
-			   void (*fw_cb)(struct device *dev, int err,
-					 struct brcmf_fw_request *req))
+static int brcmf_fw_request_nowait(struct brcmf_fw *fwctx,
+				   const char *path, bool nowarn,
+				   void (*cont)(const struct firmware *fw,
+						void *ctx))
 {
-	struct brcmf_fw_item *first = &req->items[0];
+	if (nowarn)
+		return firmware_request_nowait_nowarn(THIS_MODULE, path,
+						      fwctx->dev, GFP_KERNEL,
+						      fwctx, cont);
+
+	return request_firmware_nowait(THIS_MODULE, true, path, fwctx->dev,
+				       GFP_KERNEL, fwctx, cont);
+}
+
+static int
+brcmf_fw_get_firmwares_submit(struct device *dev, struct brcmf_fw_request *req,
+			      void (*fw_cb)(struct device *dev, int err,
+					    struct brcmf_fw_request *req),
+			      int (*submit)(struct brcmf_fw *fwctx,
+					    const char *path, bool nowarn,
+					    void (*cont)(const struct firmware *fw,
+							 void *ctx)))
+{
+	struct brcmf_fw_item *first;
 	struct brcmf_fw *fwctx;
 	char *alt_path = NULL;
 	int ret;
 
-	brcmf_dbg(TRACE, "enter: dev=%s\n", dev_name(dev));
-	if (!fw_cb)
+	if (!dev || !req || !fw_cb)
 		return -EINVAL;
+
+	brcmf_dbg(TRACE, "enter: dev=%s\n", dev_name(dev));
 
 	if (!brcmf_fw_request_is_valid(req))
 		return -EINVAL;
 
+	first = &req->items[0];
 	fwctx = kzalloc_obj(*fwctx);
 	if (!fwctx)
 		return -ENOMEM;
@@ -834,20 +881,26 @@ int brcmf_fw_get_firmwares(struct device *dev, struct brcmf_fw_request *req,
 					    fwctx->req->board_types[0]);
 	if (alt_path) {
 		fwctx->board_index++;
-		ret = firmware_request_nowait_nowarn(THIS_MODULE,
-						     alt_path, fwctx->dev,
-						     GFP_KERNEL, fwctx,
-						     brcmf_fw_request_done_alt_path);
+		ret = submit(fwctx, alt_path, true,
+			     brcmf_fw_request_done_alt_path);
 		kfree(alt_path);
 	} else {
-		ret = request_firmware_nowait(THIS_MODULE, true, first->path,
-					      fwctx->dev, GFP_KERNEL, fwctx,
-					      brcmf_fw_request_done);
+		ret = submit(fwctx, first->path, false, brcmf_fw_request_done);
 	}
-	if (ret < 0)
-		brcmf_fw_request_done(NULL, fwctx);
+	if (ret < 0) {
+		kfree(fwctx);
+		return ret;
+	}
 
 	return 0;
+}
+
+int brcmf_fw_get_firmwares(struct device *dev, struct brcmf_fw_request *req,
+			   void (*fw_cb)(struct device *dev, int err,
+					 struct brcmf_fw_request *req))
+{
+	return brcmf_fw_get_firmwares_submit(dev, req, fw_cb,
+					     brcmf_fw_request_nowait);
 }
 
 struct brcmf_fw_request *
@@ -1193,12 +1246,282 @@ static void brcm_alt_fw_path_long_and_null_test(struct kunit *test)
 	kfree(alt);
 }
 
+static void brcmf_nvram_eof_value_and_headroom_test(struct kunit *test)
+{
+	static const char single_eof[] = "a=1";
+	static const char boardrev_eof[] = "a=1\nboardrev=0x1102";
+	static const char empty_val_eof[] = "a=";
+	static const char v1_eof[] = "devpath0=pcie/0/1/\n0:a=1";
+	static const char v2_eof[] = "pcie/0/1/a=1";
+	static const u8 mac[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	u8 *in;
+	void *out;
+	u32 nvram_len = 0;
+
+	/*
+	 * Exact-sized EOF-terminated entry with strip_mac=true hits the +1 byte
+	 * NUL headroom boundary (roundup + 4-byte token).
+	 */
+	in = kunit_kmalloc(test, sizeof(single_eof) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, single_eof, sizeof(single_eof) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(single_eof) - 1, &nvram_len,
+				       0, 0, mac);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "a=1"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "boardrev=0xff"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "macaddr=02:11:22:33:44:55"));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	/* Final boardrev entry at EOF must be kept instead of dropped. */
+	in = kunit_kmalloc(test, sizeof(boardrev_eof) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, boardrev_eof, sizeof(boardrev_eof) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(boardrev_eof) - 1, &nvram_len,
+				       0, 0, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "a=1"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "boardrev=0x1102"));
+	KUNIT_EXPECT_FALSE(test, brcmf_nvram_has_entry(out, nvram_len,
+						       "boardrev=0xff"));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	/* Empty value at EOF behaves like an empty value before newline. */
+	in = kunit_kmalloc(test, sizeof(empty_val_eof) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, empty_val_eof, sizeof(empty_val_eof) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(empty_val_eof) - 1, &nvram_len,
+				       0, 0, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "a="));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	/* Multi-dev v1 and v2 final entries at EOF must also be preserved. */
+	in = kunit_kmalloc(test, sizeof(v1_eof) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, v1_eof, sizeof(v1_eof) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(v1_eof) - 1, &nvram_len,
+				       0, 1, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "a=1"));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	in = kunit_kmalloc(test, sizeof(v2_eof) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, v2_eof, sizeof(v2_eof) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(v2_eof) - 1, &nvram_len,
+				       0, 1, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "a=1"));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+}
+
+static void brcmf_nvram_key_bounds_and_exact_match_test(struct kunit *test)
+{
+	static const char prefix_keys[] =
+		"RAW1=drop\nRAW10=keep\nboardrev2=foo\n"
+		"macaddr=aa:bb:cc:dd:ee:ff\nmacaddr2=11:22:33:44:55:66\n";
+	static const char short_buf[] = "bo=1";
+	static const char v1_brev2[] = "devpath0=pcie/0/1/\n0:boardrev2=1\n";
+	static const char v2_brev2[] = "pcie/0/1/boardrev2=1\n";
+	static const u8 mac[ETH_ALEN] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+	u8 *in;
+	void *out;
+	u32 nvram_len = 0;
+
+	/* Exact keys RAW1/boardrev/macaddr must not collide with longer keys. */
+	in = kunit_kmalloc(test, sizeof(prefix_keys) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, prefix_keys, sizeof(prefix_keys) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(prefix_keys) - 1, &nvram_len,
+				       0, 0, mac);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_FALSE(test, brcmf_nvram_has_entry(out, nvram_len,
+						       "RAW1=drop"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "RAW10=keep"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "boardrev2=foo"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "boardrev=0xff"));
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_nvram_has_entry(out, nvram_len,
+						 "macaddr=aa:bb:cc:dd:ee:ff"));
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_nvram_has_entry(out, nvram_len,
+						"macaddr2=11:22:33:44:55:66"));
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_nvram_has_entry(out, nvram_len,
+						"macaddr=02:aa:bb:cc:dd:ee"));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	/* Exact-sized short non-NUL buffer must not read past key_len. */
+	in = kunit_kmalloc(test, sizeof(short_buf) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, short_buf, sizeof(short_buf) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(short_buf) - 1, &nvram_len,
+				       0, 0, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len, "bo=1"));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	/* Multi-dev v1/v2 boardrev detection must require exact 'boardrev='. */
+	in = kunit_kmalloc(test, sizeof(v1_brev2) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, v1_brev2, sizeof(v1_brev2) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(v1_brev2) - 1, &nvram_len,
+				       0, 1, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "boardrev2=1"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "boardrev=0xff"));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+
+	in = kunit_kmalloc(test, sizeof(v2_brev2) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memcpy(in, v2_brev2, sizeof(v2_brev2) - 1);
+	out = brcmf_fw_nvram_strip_mac(in, sizeof(v2_brev2) - 1, &nvram_len,
+				       0, 1, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "boardrev2=1"));
+	KUNIT_EXPECT_TRUE(test, brcmf_nvram_has_entry(out, nvram_len,
+						      "boardrev=0xff"));
+	brcmf_nvram_check_token(test, out, nvram_len);
+	brcmf_fw_nvram_free(out);
+}
+
+struct brcmf_fw_submit_test_state {
+	int ret;
+	unsigned int submit_calls;
+	unsigned int cb_calls;
+	bool last_nowarn;
+	char last_path[64];
+	void (*last_cont)(const struct firmware *fw, void *ctx);
+	struct brcmf_fw *captured_fwctx;
+};
+
+static struct brcmf_fw_submit_test_state *brcmf_fw_submit_state;
+
+static int brcmf_fw_test_submit(struct brcmf_fw *fwctx, const char *path,
+				bool nowarn,
+				void (*cont)(const struct firmware *fw,
+					     void *ctx))
+{
+	struct brcmf_fw_submit_test_state *st = brcmf_fw_submit_state;
+
+	st->submit_calls++;
+	st->last_nowarn = nowarn;
+	st->last_cont = cont;
+	strscpy(st->last_path, path, sizeof(st->last_path));
+	if (st->ret == 0)
+		st->captured_fwctx = fwctx;
+	return st->ret;
+}
+
+static void brcmf_fw_test_done_cb(struct device *dev, int err,
+				  struct brcmf_fw_request *req)
+{
+	brcmf_fw_submit_state->cb_calls++;
+}
+
+static void brcmf_fw_get_firmwares_submit_error_test(struct kunit *test)
+{
+	struct brcmf_fw_submit_test_state st = {};
+	struct device dev = { .init_name = "brcmf-fw-test" };
+	struct brcmf_fw_request *req;
+
+	brcmf_fw_submit_state = &st;
+
+	req = kunit_kzalloc(test, struct_size(req, items, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	req->n_items = 1;
+	req->items[0].path = "brcm/brcmfmac4378b1-pcie.bin";
+	req->items[0].type = BRCMF_FW_TYPE_BINARY;
+
+	/* Invalid arguments must fail before touching dev or req. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fw_get_firmwares_submit(NULL, req,
+						      brcmf_fw_test_done_cb,
+						      brcmf_fw_test_submit),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fw_get_firmwares_submit(&dev, NULL,
+						      brcmf_fw_test_done_cb,
+						      brcmf_fw_test_submit),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fw_get_firmwares_submit(&dev, req, NULL,
+						      brcmf_fw_test_submit),
+			-EINVAL);
+
+	/*
+	 * When async submission fails synchronously, return the error without
+	 * invoking fw_cb synchronously or freeing caller-owned req.
+	 */
+	st.ret = -ENOMEM;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fw_get_firmwares_submit(&dev, req,
+						      brcmf_fw_test_done_cb,
+						      brcmf_fw_test_submit),
+			-ENOMEM);
+	KUNIT_EXPECT_EQ(test, st.submit_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.cb_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, st.last_nowarn);
+	KUNIT_EXPECT_STREQ(test, st.last_path, "brcm/brcmfmac4378b1-pcie.bin");
+	KUNIT_EXPECT_TRUE(test, st.last_cont == brcmf_fw_request_done);
+	KUNIT_EXPECT_EQ(test, req->n_items, 1U);
+
+	/* Same behavior on the board-specific alt_path submission error path. */
+	req->board_types[0] = "apple,j313";
+	st.ret = -EFAULT;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fw_get_firmwares_submit(&dev, req,
+						      brcmf_fw_test_done_cb,
+						      brcmf_fw_test_submit),
+			-EFAULT);
+	KUNIT_EXPECT_EQ(test, st.submit_calls, 2U);
+	KUNIT_EXPECT_EQ(test, st.cb_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, st.last_nowarn);
+	KUNIT_EXPECT_STREQ(test, st.last_path,
+			   "brcm/brcmfmac4378b1-pcie.apple,j313.bin");
+	KUNIT_EXPECT_TRUE(test,
+			  st.last_cont == brcmf_fw_request_done_alt_path);
+
+	/* Success path transfers fwctx ownership to the async callback. */
+	st.ret = 0;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fw_get_firmwares_submit(&dev, req,
+						      brcmf_fw_test_done_cb,
+						      brcmf_fw_test_submit),
+			0);
+	KUNIT_ASSERT_NOT_NULL(test, st.captured_fwctx);
+	KUNIT_EXPECT_EQ(test, st.cb_calls, 0U);
+	kfree(st.captured_fwctx);
+	brcmf_fw_submit_state = NULL;
+}
+
 static struct kunit_case brcmf_nvram_parse_cases[] = {
 	KUNIT_CASE(brcmf_nvram_unterminated_comment_test),
 	KUNIT_CASE(brcmf_nvram_multi_v1_headroom_test),
 	KUNIT_CASE(brcmf_nvram_multi_v2_bounds_and_headroom_test),
 	KUNIT_CASE(brcmf_nvram_multi_v1_bus_prefix_and_bounds_test),
 	KUNIT_CASE(brcm_alt_fw_path_long_and_null_test),
+	KUNIT_CASE(brcmf_nvram_eof_value_and_headroom_test),
+	KUNIT_CASE(brcmf_nvram_key_bounds_and_exact_match_test),
+	KUNIT_CASE(brcmf_fw_get_firmwares_submit_error_test),
 	{}
 };
 

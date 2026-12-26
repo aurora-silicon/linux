@@ -457,11 +457,121 @@ unsafe extern "C" fn context_ioctl(pointer: *mut c_void, cmd: c_uint, arg: c_ulo
     }
 }
 
+/// Holds an active SEP capture slot across synchronous password
+/// authentication so `sleep_prepare()` drains it before `drain_key_contexts()`.
+struct CaptureGuard<'a>(&'a SepData);
+
+impl<'a> CaptureGuard<'a> {
+    fn enter(sep: &'a SepData) -> Result<Self> {
+        if sep.shutting_down.load(Relaxed) {
+            return Err(ENODEV);
+        }
+        if !sep.capture_begin() {
+            return Err(EBUSY);
+        }
+        let guard = Self(sep);
+        if sep.shutting_down.load(Relaxed) {
+            return Err(ENODEV);
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for CaptureGuard<'_> {
+    fn drop(&mut self) {
+        self.0.capture_end();
+    }
+}
+
+trait PasswordExecOps {
+    type Credential<'a>
+    where
+        Self: 'a;
+
+    fn check_ready(&self) -> Result;
+    fn userbag_generation(&self, bag: crate::sks::DesignateUser) -> Option<u64>;
+    fn key_context_for(
+        &self,
+        bag: crate::sks::DesignateUser,
+        pw: &[u8],
+    ) -> Result<(Self::Credential<'_>, i32)>;
+    fn refresh_touch(&self, bag: crate::sks::DesignateUser, pw: &[u8], gen: Option<u64>);
+}
+
+fn run_password_auth<'a, E: PasswordExecOps>(
+    exec: &'a E,
+    bag: crate::sks::DesignateUser,
+    pw: &[u8],
+) -> Result<E::Credential<'a>> {
+    exec.check_ready()?;
+    // Before the password goes to the enclave: a lock after this
+    // drops the Touch ID preparation made below.
+    let gen = exec.userbag_generation(bag);
+    let (credential, verify) = exec.key_context_for(bag, pw)?;
+    if verify != 0 {
+        return Err(EACCES);
+    }
+    // Re-check domain, sleep state, and request liveness before Touch ID
+    // refresh; returning an error drops `credential` to dispose of the handle.
+    exec.check_ready()?;
+    // The password also renews this user's Touch ID, as a bag unlock does.
+    exec.refresh_touch(bag, pw, gen);
+    Ok(credential)
+}
+
+struct ContextPasswordExec<'a> {
+    context: &'a Arc<Context>,
+    request: &'a Arc<Request>,
+}
+
+impl PasswordExecOps for ContextPasswordExec<'_> {
+    type Credential<'a>
+        = crate::key_context::Credential
+    where
+        Self: 'a;
+
+    fn check_ready(&self) -> Result {
+        self.context.check_domain()?;
+        if self.context.sep.key_context_failed.load(Relaxed) {
+            return Err(EIO);
+        }
+        self.request.check_live()
+    }
+
+    fn userbag_generation(&self, bag: crate::sks::DesignateUser) -> Option<u64> {
+        self.context.sep.userbag_generation(bag)
+    }
+
+    fn key_context_for(
+        &self,
+        bag: crate::sks::DesignateUser,
+        pw: &[u8],
+    ) -> Result<(Self::Credential<'_>, i32)> {
+        let (handle, verify) = self.context.sep.key_context_for(
+            -bag.special_handle().value(),
+            Some((bag.special_handle(), pw)),
+        )?;
+        // Dropped on refusal: the credential deletes its context.
+        Ok((
+            crate::key_context::Credential::new(self.context.sep.clone(), handle),
+            verify,
+        ))
+    }
+
+    fn refresh_touch(&self, bag: crate::sks::DesignateUser, pw: &[u8], gen: Option<u64>) {
+        self.context.sep.userbag_refresh_touch_13(bag, pw, gen);
+    }
+}
+
 trait PasswordAuthOps {
     type Request;
+    type Capture<'a>
+    where
+        Self: 'a;
 
     fn bag(&self) -> Option<u32>;
     fn new_request(&self, id: u64, deadline_ns: u64) -> Result<Self::Request>;
+    fn begin_capture(&self) -> Result<Self::Capture<'_>>;
     fn authenticate(&self, request: &Self::Request) -> Result;
     fn execute_auth(
         &self,
@@ -474,6 +584,7 @@ trait PasswordAuthOps {
 
 impl PasswordAuthOps for Arc<Context> {
     type Request = Arc<Request>;
+    type Capture<'a> = CaptureGuard<'a>;
 
     fn bag(&self) -> Option<u32> {
         self.bag
@@ -490,6 +601,15 @@ impl PasswordAuthOps for Arc<Context> {
         )
     }
 
+    fn begin_capture(&self) -> Result<Self::Capture<'_>> {
+        let capture = CaptureGuard::enter(&self.sep)?;
+        self.check_domain()?;
+        if self.sep.key_context_failed.load(Relaxed) {
+            return Err(EIO);
+        }
+        Ok(capture)
+    }
+
     fn authenticate(&self, request: &Self::Request) -> Result {
         Context::authenticate(self, request.id, &request.completion)
     }
@@ -500,29 +620,17 @@ impl PasswordAuthOps for Arc<Context> {
         pw: &[u8],
         request: &Self::Request,
     ) -> Result {
-        let made = (|| {
-            // Before the password goes to the enclave: a lock after this
-            // drops the Touch ID preparation made below.
-            let gen = self.sep.userbag_generation(bag);
-            let (handle, verify) = self.sep.key_context_for(
-                -bag.special_handle().value(),
-                Some((bag.special_handle(), pw)),
-            )?;
-            // Dropped on refusal: the credential deletes its context.
-            let credential = crate::key_context::Credential::new(self.sep.clone(), handle);
-            if verify != 0 {
-                return Err(EACCES);
-            }
-            // The password also renews this user's Touch ID, as a bag
-            // unlock does.
-            self.sep.userbag_refresh_touch_13(bag, pw, gen);
-            Ok(credential)
-        })();
+        let exec = ContextPasswordExec {
+            context: self,
+            request,
+        };
+        let made = run_password_auth(&exec, bag, pw);
         self.finish_auth(
             &request.completion,
             made.map(|credential| (credential, Ok(()))),
         );
-        // No capture is held, so the result is deliverable at once.
+        // Hardware work has finished; the capture guard stays held until
+        // revocation is queued, so the result is deliverable at once.
         request.retire();
         let result = request
             .completion
@@ -547,24 +655,30 @@ fn auth_password_req<O: PasswordAuthOps>(
     mut write_out: impl FnMut(&AuthPassword) -> Result,
 ) -> Result {
     let mut admitted = false;
-    let status = (|| {
-        if req.id == 0 || req.outcome != 0 {
-            return Err(EINVAL);
+    let status = {
+        let mut capture = None;
+        let status = (|| {
+            if req.id == 0 || req.outcome != 0 {
+                return Err(EINVAL);
+            }
+            let uid = ops.bag().ok_or(EOPNOTSUPP)?;
+            let bag = keys::bag_user(uid)?;
+            let deadline_ns = deadline(req.timeout_ms)?;
+            let pw = keys::check_password(&req.password)?;
+            let request = ops.new_request(req.id, deadline_ns)?;
+            capture = Some(ops.begin_capture()?);
+            ops.authenticate(&request)?;
+            admitted = true;
+            ops.execute_auth(bag, pw, &request)
+        })();
+        if admitted {
+            if let Err(error) = status {
+                ops.revoke(error);
+            }
         }
-        let uid = ops.bag().ok_or(EOPNOTSUPP)?;
-        let bag = keys::bag_user(uid)?;
-        let deadline_ns = deadline(req.timeout_ms)?;
-        let pw = keys::check_password(&req.password)?;
-        let request = ops.new_request(req.id, deadline_ns)?;
-        ops.authenticate(&request)?;
-        admitted = true;
-        ops.execute_auth(bag, pw, &request)
-    })();
-    if admitted {
-        if let Err(error) = status {
-            ops.revoke(error);
-        }
-    }
+        drop(capture);
+        status
+    };
     req.outcome = match status {
         Ok(()) => OUTCOME_OK,
         Err(error) if error == EACCES => OUTCOME_NOT_MATCHED,
@@ -618,12 +732,32 @@ mod tests {
         life: State,
         ids: RequestIds,
         new_request_err: Option<Error>,
+        suspending: bool,
+        shutting_down: bool,
+        domain_err: Option<Error>,
+        key_context_failed: bool,
+        captures_running: u32,
+        capture_begins: u32,
+        capture_ends: u32,
+        capture_held_on_authenticate: Option<bool>,
+        capture_held_on_execute: Option<bool>,
+        capture_held_on_revoke: Option<bool>,
         execute_result: Result,
         execute_calls: u32,
         revoke_calls: u32,
     }
 
     struct FakeAuthContext(RefCell<FakeInner>);
+
+    struct FakeCapture<'a>(&'a RefCell<FakeInner>);
+
+    impl Drop for FakeCapture<'_> {
+        fn drop(&mut self) {
+            let mut inner = self.0.borrow_mut();
+            inner.captures_running -= 1;
+            inner.capture_ends += 1;
+        }
+    }
 
     impl FakeAuthContext {
         fn new(bag: Option<u32>) -> Self {
@@ -632,6 +766,16 @@ mod tests {
                 life: State::new(),
                 ids: RequestIds::new(),
                 new_request_err: None,
+                suspending: false,
+                shutting_down: false,
+                domain_err: None,
+                key_context_failed: false,
+                captures_running: 0,
+                capture_begins: 0,
+                capture_ends: 0,
+                capture_held_on_authenticate: None,
+                capture_held_on_execute: None,
+                capture_held_on_revoke: None,
                 execute_result: Ok(()),
                 execute_calls: 0,
                 revoke_calls: 0,
@@ -641,6 +785,7 @@ mod tests {
 
     impl PasswordAuthOps for FakeAuthContext {
         type Request = u64;
+        type Capture<'a> = FakeCapture<'a>;
 
         fn bag(&self) -> Option<u32> {
             self.0.borrow().bag
@@ -653,8 +798,32 @@ mod tests {
             Ok(id)
         }
 
+        fn begin_capture(&self) -> Result<Self::Capture<'_>> {
+            let (domain_err, failed) = {
+                let mut inner = self.0.borrow_mut();
+                if inner.shutting_down {
+                    return Err(ENODEV);
+                }
+                if inner.suspending {
+                    return Err(EBUSY);
+                }
+                inner.captures_running += 1;
+                inner.capture_begins += 1;
+                (inner.domain_err, inner.key_context_failed)
+            };
+            let capture = FakeCapture(&self.0);
+            if let Some(error) = domain_err {
+                return Err(error);
+            }
+            if failed {
+                return Err(EIO);
+            }
+            Ok(capture)
+        }
+
         fn authenticate(&self, request: &Self::Request) -> Result {
             let mut inner = self.0.borrow_mut();
+            inner.capture_held_on_authenticate = Some(inner.captures_running > 0);
             inner.ids.check(*request)?;
             inner.life.authenticate()?;
             inner.ids.admit(*request)
@@ -667,6 +836,7 @@ mod tests {
             _request: &Self::Request,
         ) -> Result {
             let mut inner = self.0.borrow_mut();
+            inner.capture_held_on_execute = Some(inner.captures_running > 0);
             inner.execute_calls += 1;
             let result = inner.execute_result;
             let _ = inner.life.authenticated(result);
@@ -675,6 +845,7 @@ mod tests {
 
         fn revoke(&self, reason: Error) {
             let mut inner = self.0.borrow_mut();
+            inner.capture_held_on_revoke = Some(inner.captures_running > 0);
             inner.revoke_calls += 1;
             inner.life.revoke(reason);
         }
@@ -1027,5 +1198,290 @@ mod tests {
         assert!(inner.life.phase == Phase::Revoking);
         assert_eq!(inner.life.reason, Some(EFAULT));
         assert_eq!(inner.revoke_calls, 1);
+    }
+
+    #[test]
+    fn capture_gate_rejects_sleep_and_shutdown_with_password_wipe() {
+        let ctx = FakeAuthContext::new(Some(1000));
+        let mut writes = 0u32;
+
+        // Suspending refuses pre-admission with EBUSY, wipes password, leaves New usable.
+        ctx.0.borrow_mut().suspending = true;
+        let mut req = make_req(1, b"secret");
+        assert_eq!(
+            auth_password_req(&ctx, &mut req, |out| {
+                writes += 1;
+                assert_eq!(ctx.0.borrow().captures_running, 0);
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EBUSY)
+        );
+        {
+            let inner = ctx.0.borrow();
+            assert!(inner.life.phase == Phase::New);
+            assert_eq!(inner.capture_begins, 0);
+            assert_eq!(inner.capture_ends, 0);
+            assert_eq!(inner.execute_calls, 0);
+            assert_eq!(inner.revoke_calls, 0);
+        }
+
+        // Shutting down refuses pre-admission with ENODEV, wipes password.
+        {
+            let mut inner = ctx.0.borrow_mut();
+            inner.suspending = false;
+            inner.shutting_down = true;
+        }
+        let mut req = make_req(1, b"secret");
+        assert_eq!(
+            auth_password_req(&ctx, &mut req, |out| {
+                writes += 1;
+                assert_eq!(ctx.0.borrow().captures_running, 0);
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(ENODEV)
+        );
+        assert_eq!(ctx.0.borrow().capture_begins, 0);
+
+        // Domain loss or latched failure after capture_begin releases the guard before copyout.
+        {
+            let mut inner = ctx.0.borrow_mut();
+            inner.shutting_down = false;
+            inner.domain_err = Some(ENODEV);
+        }
+        let mut req = make_req(1, b"secret");
+        assert_eq!(
+            auth_password_req(&ctx, &mut req, |out| {
+                writes += 1;
+                assert_eq!(ctx.0.borrow().captures_running, 0);
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(ENODEV)
+        );
+        {
+            let inner = ctx.0.borrow();
+            assert!(inner.life.phase == Phase::New);
+            assert_eq!(inner.captures_running, 0);
+            assert_eq!(inner.capture_begins, 1);
+            assert_eq!(inner.capture_ends, 1);
+            assert_eq!(inner.revoke_calls, 0);
+        }
+
+        {
+            let mut inner = ctx.0.borrow_mut();
+            inner.domain_err = None;
+            inner.key_context_failed = true;
+        }
+        let mut req = make_req(1, b"secret");
+        assert_eq!(
+            auth_password_req(&ctx, &mut req, |out| {
+                writes += 1;
+                assert_eq!(ctx.0.borrow().captures_running, 0);
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EIO)
+        );
+        assert_eq!(ctx.0.borrow().capture_begins, 2);
+        assert_eq!(ctx.0.borrow().capture_ends, 2);
+
+        // Once awake and healthy, the same New context authenticates while holding
+        // the capture guard and drops it before copyout.
+        ctx.0.borrow_mut().key_context_failed = false;
+        let mut req = make_req(1, b"secret");
+        assert_eq!(
+            auth_password_req(&ctx, &mut req, |out| {
+                writes += 1;
+                assert_eq!(ctx.0.borrow().captures_running, 0);
+                assert_wiped(out, OUTCOME_OK);
+                Ok(())
+            }),
+            Ok(())
+        );
+        {
+            let inner = ctx.0.borrow();
+            assert!(inner.life.phase == Phase::Authorized);
+            assert_eq!(inner.captures_running, 0);
+            assert_eq!(inner.capture_begins, 3);
+            assert_eq!(inner.capture_ends, 3);
+            assert_eq!(inner.capture_held_on_authenticate, Some(true));
+            assert_eq!(inner.capture_held_on_execute, Some(true));
+            assert_eq!(inner.revoke_calls, 0);
+        }
+        assert_eq!(writes, 5);
+
+        // Post-admission error revokes while capture is still held and drops before copyout.
+        let ctx_err = FakeAuthContext::new(Some(1000));
+        ctx_err.0.borrow_mut().execute_result = Err(EACCES);
+        let mut req_err = make_req(1, b"wrong");
+        assert_eq!(
+            auth_password_req(&ctx_err, &mut req_err, |out| {
+                assert_eq!(ctx_err.0.borrow().captures_running, 0);
+                assert_wiped(out, OUTCOME_NOT_MATCHED);
+                Ok(())
+            }),
+            Err(EACCES)
+        );
+        let inner = ctx_err.0.borrow();
+        assert_eq!(inner.captures_running, 0);
+        assert_eq!(inner.capture_begins, 1);
+        assert_eq!(inner.capture_ends, 1);
+        assert_eq!(inner.capture_held_on_revoke, Some(true));
+    }
+
+    struct FakeExecInner {
+        pre_ready: Result,
+        post_ready: Result,
+        generation: Option<u64>,
+        key_context_err: Option<Error>,
+        verify_status: i32,
+        check_calls: u32,
+        key_context_calls: u32,
+        refresh_calls: u32,
+        last_refresh_gen: Option<u64>,
+        cred_drops: u32,
+    }
+
+    struct FakeExec(RefCell<FakeExecInner>);
+
+    struct FakeCredential<'a>(&'a RefCell<FakeExecInner>);
+
+    impl Drop for FakeCredential<'_> {
+        fn drop(&mut self) {
+            self.0.borrow_mut().cred_drops += 1;
+        }
+    }
+
+    impl FakeExec {
+        fn new() -> Self {
+            Self(RefCell::new(FakeExecInner {
+                pre_ready: Ok(()),
+                post_ready: Ok(()),
+                generation: Some(42),
+                key_context_err: None,
+                verify_status: 0,
+                check_calls: 0,
+                key_context_calls: 0,
+                refresh_calls: 0,
+                last_refresh_gen: None,
+                cred_drops: 0,
+            }))
+        }
+    }
+
+    impl PasswordExecOps for FakeExec {
+        type Credential<'a> = FakeCredential<'a>;
+
+        fn check_ready(&self) -> Result {
+            let mut inner = self.0.borrow_mut();
+            inner.check_calls += 1;
+            if inner.check_calls == 1 {
+                inner.pre_ready
+            } else {
+                inner.post_ready
+            }
+        }
+
+        fn userbag_generation(&self, _bag: crate::sks::DesignateUser) -> Option<u64> {
+            self.0.borrow().generation
+        }
+
+        fn key_context_for(
+            &self,
+            _bag: crate::sks::DesignateUser,
+            _pw: &[u8],
+        ) -> Result<(Self::Credential<'_>, i32)> {
+            let verify = {
+                let mut inner = self.0.borrow_mut();
+                inner.key_context_calls += 1;
+                if let Some(error) = inner.key_context_err {
+                    return Err(error);
+                }
+                inner.verify_status
+            };
+            Ok((FakeCredential(&self.0), verify))
+        }
+
+        fn refresh_touch(&self, _bag: crate::sks::DesignateUser, _pw: &[u8], gen: Option<u64>) {
+            let mut inner = self.0.borrow_mut();
+            inner.refresh_calls += 1;
+            inner.last_refresh_gen = gen;
+        }
+    }
+
+    #[test]
+    fn run_password_auth_skips_rpc_when_sleeping_or_cancelled_before_enclave() {
+        let bag = keys::bag_user(1000).unwrap();
+        for error in [ENODEV, EIO, ECANCELED, ETIMEDOUT] {
+            let exec = FakeExec::new();
+            exec.0.borrow_mut().pre_ready = Err(error);
+            assert_eq!(run_password_auth(&exec, bag, b"secret").err(), Some(error));
+            let inner = exec.0.borrow();
+            assert_eq!(inner.check_calls, 1);
+            assert_eq!(inner.key_context_calls, 0);
+            assert_eq!(inner.refresh_calls, 0);
+            assert_eq!(inner.cred_drops, 0);
+        }
+    }
+
+    #[test]
+    fn run_password_auth_skips_refresh_and_drops_credential_on_error_sleep_or_cancel() {
+        let bag = keys::bag_user(1000).unwrap();
+
+        // Enclave RPC error skips refresh.
+        let rpc_err = FakeExec::new();
+        rpc_err.0.borrow_mut().key_context_err = Some(EIO);
+        assert_eq!(run_password_auth(&rpc_err, bag, b"secret").err(), Some(EIO));
+        {
+            let inner = rpc_err.0.borrow();
+            assert_eq!(inner.check_calls, 1);
+            assert_eq!(inner.key_context_calls, 1);
+            assert_eq!(inner.refresh_calls, 0);
+            assert_eq!(inner.cred_drops, 0);
+        }
+
+        // Wrong password (verify != 0) drops credential and skips refresh.
+        let bad_pw = FakeExec::new();
+        bad_pw.0.borrow_mut().verify_status = 1;
+        assert_eq!(
+            run_password_auth(&bad_pw, bag, b"wrong").err(),
+            Some(EACCES)
+        );
+        {
+            let inner = bad_pw.0.borrow();
+            assert_eq!(inner.check_calls, 1);
+            assert_eq!(inner.key_context_calls, 1);
+            assert_eq!(inner.refresh_calls, 0);
+            assert_eq!(inner.cred_drops, 1);
+        }
+
+        // Suspend, latched failure, cancel, or timeout racing with key_context_for
+        // drops the new credential and skips userbag_refresh_touch_13().
+        for error in [ENODEV, EIO, ECANCELED, ETIMEDOUT] {
+            let exec = FakeExec::new();
+            exec.0.borrow_mut().post_ready = Err(error);
+            assert_eq!(run_password_auth(&exec, bag, b"secret").err(), Some(error));
+            let inner = exec.0.borrow();
+            assert_eq!(inner.check_calls, 2);
+            assert_eq!(inner.key_context_calls, 1);
+            assert_eq!(inner.refresh_calls, 0);
+            assert_eq!(inner.cred_drops, 1);
+        }
+
+        // Healthy live auth invokes refresh once and hands back the credential.
+        let ok = FakeExec::new();
+        let cred = run_password_auth(&ok, bag, b"secret").unwrap();
+        {
+            let inner = ok.0.borrow();
+            assert_eq!(inner.check_calls, 2);
+            assert_eq!(inner.key_context_calls, 1);
+            assert_eq!(inner.refresh_calls, 1);
+            assert_eq!(inner.last_refresh_gen, Some(42));
+            assert_eq!(inner.cred_drops, 0);
+        }
+        drop(cred);
+        assert_eq!(ok.0.borrow().cred_drops, 1);
     }
 }

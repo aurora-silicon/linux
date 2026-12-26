@@ -53,6 +53,48 @@ bool apple_adt_header_valid(const void *buf, size_t size)
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_adt_header_valid);
 
+/*
+ * Computed test trees carry an "aurora,synthetic" property on the root node so
+ * nothing on a running Mac mistakes them for a real unit's ADT.
+ *
+ * Return: 1 if the root node has APPLE_ADT_SYNTHETIC_PROP, 0 if not, or
+ * -EINVAL if the header or root properties are malformed.
+ */
+int apple_adt_is_synthetic(const void *buf, size_t size)
+{
+	const u8 *base = buf;
+	size_t pos = APPLE_ADT_HEADER_SIZE;
+	u32 nprops;
+
+	if (!apple_adt_header_valid(buf, size))
+		return -EINVAL;
+
+	nprops = get_unaligned_le32(base);
+	for (u32 i = 0; i < nprops; i++) {
+		const u8 *prop;
+		u32 len;
+		size_t aligned;
+
+		if (pos > size || size - pos < APPLE_ADT_PROP_HDR_SIZE)
+			return -EINVAL;
+		prop = base + pos;
+		pos += APPLE_ADT_PROP_HDR_SIZE;
+		if (!memchr(prop, 0, APPLE_ADT_PROP_NAME_SIZE))
+			return -EINVAL;
+		len = get_unaligned_le32(prop + APPLE_ADT_PROP_NAME_SIZE) &
+		      APPLE_ADT_PROP_SIZE_MASK;
+		aligned = ALIGN((size_t)len, APPLE_ADT_ALIGN);
+		if (aligned < len || aligned > size - pos)
+			return -EINVAL;
+		pos += aligned;
+		if (!strcmp((const char *)prop, APPLE_ADT_SYNTHETIC_PROP))
+			return 1;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_adt_is_synthetic);
+
 struct apple_adt_cursor {
 	u8 *buf;
 	size_t pos, size;
@@ -244,6 +286,18 @@ static int __init apple_adt_sysfs_init(void)
 
 	if (!apple_adt_header_valid(mapping, size)) {
 		pr_warn("apple-adt: reserved ADT header check failed\n");
+		memunmap(mapping);
+		return 0;
+	}
+
+	ret = apple_adt_is_synthetic(mapping, size);
+	if (ret) {
+		if (ret > 0)
+			pr_warn_once("apple-adt: refusing to export synthetic ADT (%s)\n",
+				     APPLE_ADT_SYNTHETIC_PROP);
+		else
+			pr_warn("apple-adt: root property check failed (%d), not exporting the ADT\n",
+				ret);
 		memunmap(mapping);
 		return 0;
 	}

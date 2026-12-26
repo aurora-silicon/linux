@@ -158,6 +158,28 @@ static const struct dcp_v14_board dcp_v14_board_j615 = {
 };
 
 /*
+ * J433 (iMac 24-inch, 2x USB-C, M3): the same T8122 14.7 DCP image, already
+ * scanning the 4480x2520 panel iBoot handed over. There is no notch, and the
+ * panel is 60 Hz only, so swaps stay unstamped. The level block is the
+ * image's (nothing is sent until userspace sets a level). The first boots
+ * log every timing the firmware offers and the display clock it is told.
+ * J434 names apple,panel-j434 and still has no record.
+ */
+static const struct dcp_v14_board dcp_v14_board_j433 = {
+	.name = "J433",
+	.debugfs = "dcp-j433",
+	.dcp_compatible = "apple,t8122-dcp",
+	.panel = "apple,panel-j433",
+	.firmware_uuid = DCP_V14_J613_FIRMWARE_UUID,
+	.handoff = "apple,t8122-handoff",
+	.panel_width = 4480,
+	.panel_height = 2520,
+	.promotion = false,
+	.log_bringup = true,
+	.panel_nits = true,
+};
+
+/*
  * J504 (MacBook Pro 14", M3): the J613 DCP image on the same T8122 DCP (the
  * J504 ADT names it), driving the 14" mini-LED panel of the J514S: 3024x1964
  * with 74 notch rows above the 3024x1890 boot framebuffer, at 60 or 120 Hz.
@@ -244,6 +266,7 @@ static const struct dcp_v14_board *const dcp_v14_boards[] = {
 	&dcp_v14_board_t6030,
 	&dcp_v14_board_j613,
 	&dcp_v14_board_j615,
+	&dcp_v14_board_j433,
 	&dcp_v14_board_j504,
 	&dcp_v14_board_j516c,
 	&dcp_v14_board_j514c,

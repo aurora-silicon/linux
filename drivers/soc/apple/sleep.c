@@ -747,6 +747,8 @@ struct apple_sleep_soc {
 	bool display_legacy_no_wake;
 	/* Internal DCP firmware 13.5.0 has a deep-sleep wake restart path on this SoC. */
 	bool display_13_5_wake;
+	/* Primary DCP with external apple,connector-type is untested on 13.5.0. */
+	bool display_13_5_ext_untested;
 	bool strict_gate_inventory;
 	/* Fail closed if a gate_coprocs DT entry is missing or an unbound must_stop runs. */
 	bool gate_fail_closed;
@@ -6336,7 +6338,7 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 /*
  * The radio port's stop: APCIECoreRCGen4Port::disablePortHardware in macOS 27.2.1's
  * AppleT8142PCIe, the same class (APCIECoreRCGen4Port.cpp) the M5 Pro's AppleT6050PCIe
- * builds and pcie-apple.c's apple_pcie_t6050_port_disable() follows.
+ * builds and pcie-apple-core.c's apple_pcie_t6050_port_disable() follows.
  */
 #define RADIO_PORT_INTSTAT	0x100
 #define RADIO_PORT_PERST_GUARD	0x13c
@@ -10638,12 +10640,16 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	/*
 	 * On SoCs whose legacy 12.x/13.x display firmware has no deep-sleep wake restart path,
 	 * the commit stops the coprocessor cold and the panel stays off until reboot.
-	 * SoCs with display_13_5_wake support 13.5.0 restart (gated on apple,display-power).
+	 * SoCs with display_13_5_wake support 13.5.0 restart (gated on apple,display-power);
+	 * display_13_5_ext_untested keeps primary-DCP external-connector machines (e.g. J473
+	 * HDMI-A) defaulting to s2idle on 13.5.0 until hardware-verified.
 	 */
 	if (disp && of_device_is_available(disp) && s->soc->display_legacy_no_wake &&
 	    !of_property_read_u32_array(disp, "apple,firmware-compat", fw, 3) &&
 	    fw[0] < 14 &&
-	    !(s->soc->display_13_5_wake && sleep_dcp_is_13_5(disp, fw))) {
+	    (!(s->soc->display_13_5_wake && sleep_dcp_is_13_5(disp, fw)) ||
+	     (s->soc->display_13_5_ext_untested &&
+	      of_property_present(disp, "apple,connector-type")))) {
 		dev_warn(s->dev, "deep sleep: %pOF firmware-compat %u.%u.%u has no deep-sleep wake path\n",
 			 disp, fw[0], fw[1], fw[2]);
 		missing++;
@@ -11917,8 +11923,8 @@ static void t8142_lower_io(struct apple_sleep *s)
  * 0x41. T6050's post-timer step at the same addresses (apple,pmu-alarm-rearm 0x43 0x41). The
  * opcode carries the byte count (his follow-up fix). The compare and the counter are read here,
  * before the cores' window, with the notes, and the compare is written back as read: a sleep
- * lasts until a key, the trackpad, the lid, the power button or an alarm already in the
- * compare wakes it.
+ * lasts until a key, the trackpad, the lid, the power button or an alarm still armed in the
+ * PMU wakes it.
  * J813 still resets with it (PMU took all four commands), so this is parity, not the fix.
  */
 static bool sleep_pmu_alarm = true;
@@ -11932,20 +11938,28 @@ static u64 t8142_alarm_counter;
 static int t8142_pmu(struct apple_sleep *s, u32 mask, u8 opcode, u16 address, const u8 *wr,
 		     u8 *rd, unsigned int len)
 {
+	KUNIT_STATIC_STUB_REDIRECT(t8142_pmu, s, mask, opcode, address, wr, rd, len);
 	return t6050_sleep_pmu_xfer_post(s, mask, opcode | (len - 1), address, wr, rd, len);
 }
 
 static void t8142_alarm_prepare(struct apple_sleep *s)
 {
 	u32 mask = s->soc->spmi_notify_sleep;
-	u8 ticks[8] = {};
+	u8 ticks[8] = {}, control, masked;
 
 	t8142_alarm_ok = false;
 	t8142_post_ret = -ENODATA;
 	if (!s->spmi || !READ_ONCE(sleep_pmu_alarm))
 		return;
 	t6050_sleep_pmu_drain(s);
-	if (!t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL, t8142_alarm, 4) &&
+	/*
+	 * A cancelled alarm keeps its compare: only the control and the mask say that it is off.
+	 * Armed again after the timer, it would wake the Mac at a time nobody asked for.
+	 */
+	if (!t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_CTL, NULL, &control, 1) &&
+	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_MASK, NULL, &masked, 1) &&
+	    t6050_rtc_alarm_armed(control, masked) &&
+	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL, t8142_alarm, 4) &&
 	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COUNTER, NULL, ticks, 6)) {
 		t8142_alarm_counter = get_unaligned_le64(ticks) >> 16;
 		t8142_alarm_ok = true;
@@ -12148,7 +12162,7 @@ static void t8142_commit_note(struct apple_sleep *s)
 		flags |= 0x20;
 	t8142_commit_digest(s);
 	t8142_alarm_prepare(s);
-	/* +20: the alarm read (1 = ready, 0 = off or failed) */
+	/* +20: the alarm read (1 = ready, 0 = none armed, off or failed) */
 	sleep_note_at(s, 20, t8142_alarm_ok);
 	/* +21: mem_boot (bit 0 asked, bit 1 replayed, bit 2 floor stepped), +22 fingerprint mismatches */
 	sleep_note_at(s, 21, (READ_ONCE(sleep_mem_boot) ? 1 : 0) | (s->mem_boot_done ? 2 : 0) |

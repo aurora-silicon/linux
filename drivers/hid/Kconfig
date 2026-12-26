@@ -160,10 +160,9 @@ config HID_APPLE_MTP_KIWI
 	tristate "Apple MTP touch screen (kiwi) support"
 	depends on HID
 	help
-	  Support for the touch screen of the 14 inch M5 Max MacBook Pro
-	  (K114c). The driver turns the raw capacitance image of the touch
-	  interface into multi-touch contacts. The sensor grid and the panel
-	  size are fixed in the driver, and it ignores frames of any other size.
+	  Support for Apple MTP touch screens with an 82 by 54 or 94 by 62
+	  sensor grid. The driver identifies the grid from the raw report
+	  length and maps contacts to the panel size in the device tree.
 
 	  This driver can also be built as a module. If so, it will be called
 	  hid-apple-mtp-kiwi.
@@ -1409,7 +1408,8 @@ config HID_PULSAR
 	  Provides battery level, voltage, and charging status
 	  monitoring via the power supply framework.
 
-	  Additional supported devices: Kysona M600, ATK VXE R1 SE+
+	  Additional supported devices: Kysona M600, ATK VXE R1 SE+,
+	  Akko Gaming Mouse.
 
 config HID_WACOM
 	tristate "Wacom Intuos/Graphire tablet support (USB)"

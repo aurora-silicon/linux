@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Included by apple-dart.c before its writer gate, which reads this state. */
+/* The writer gate in apple-dart-core.c reads this state. */
 #ifndef __APPLE_DART_CIO_OWNER_H
 #define __APPLE_DART_CIO_OWNER_H
 

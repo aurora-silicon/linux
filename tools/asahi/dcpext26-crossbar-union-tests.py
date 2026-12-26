@@ -81,15 +81,19 @@ static bool apple_t8132_dcpext_v27_2(const struct device_node *n) {
     return of_device_is_compatible(n, "apple,t8132-dcpext") && n->v27_2;
 }
 static void mock_guard(int *lock) { (void)lock; locks++; }
-/* The crossbar's export, include/linux/soc/apple/dp-tunnel.h, behind symbol_get(). */
+/* The crossbar's operations, include/linux/soc/apple/dp-tunnel.h. */
 static bool xbar_clocks_on_link, xbar_module = true;
-static unsigned queries, symbol_puts;
+static unsigned queries, ops_puts;
 static struct mux_control *queried;
 static bool apple_dpxbar_clocks_on_link(struct mux_control *mux) {
     queries++; queried = mux; return xbar_clocks_on_link;
 }
-#define symbol_get(sym) (xbar_module ? &(sym) : NULL)
-#define symbol_put(sym) do { symbol_puts++; } while (0)
+struct apple_dpxbar_ops { bool (*clocks_on_link)(struct mux_control *mux); };
+static const struct apple_dpxbar_ops *apple_dpxbar_get_ops(void) {
+    static const struct apple_dpxbar_ops ops = { apple_dpxbar_clocks_on_link };
+    return xbar_module ? &ops : NULL;
+}
+static void apple_dpxbar_put_ops(void) { ops_puts++; }
 #define guard(kind) mock_guard
 #define dev_warn(...) ((void)0)
 static int dcp_dpxbar_link(struct mux_control *xbar, bool up) {
@@ -101,7 +105,7 @@ static int dcp_direct_crossbar_link_t6050(struct apple_dcp *dcp, bool up) {
 '''
 cases = r'''
 static void reset(void) {
-    links = v27 = locks = queries = symbol_puts = 0; last = queried = NULL; last_up = false; fault = 0;
+    links = v27 = locks = queries = ops_puts = 0; last = queried = NULL; last_up = false; fault = 0;
 }
 int main(void) {
     struct device_node node = { .compatible = "apple,other-dcp" };
@@ -194,7 +198,7 @@ int main(void) {
                              .fw_compat = DCP_FIRMWARE_V_27_0 };
     xbar_clocks_on_link = true;
     reset(); assert(dcp_direct_crossbar_link(&air, true) == 0);
-    assert(queries == 1 && queried == &a && symbol_puts == 1);
+    assert(queries == 1 && queried == &a && ops_puts == 1);
     assert(v27 == 0 && links == 1 && last == &a && last_up && air.direct_xbar_up == &a);
     /* Brought up that way, it is taken down that way without asking again. */
     reset(); assert(dcp_direct_crossbar_link(&air, false) == 0);
@@ -208,11 +212,11 @@ int main(void) {
 
     xbar_clocks_on_link = false;
     reset(); assert(dcp_direct_crossbar_link(&air, true) == 37);
-    assert(queries == 1 && symbol_puts == 1 && v27 == 1 && links == 0 && !air.direct_xbar_up);
+    assert(queries == 1 && ops_puts == 1 && v27 == 1 && links == 0 && !air.direct_xbar_up);
     /* No crossbar module, or a tunnel: not asked, the T6050 path. */
     xbar_clocks_on_link = true; xbar_module = false;
     reset(); assert(dcp_direct_crossbar_link(&air, true) == 37);
-    assert(queries == 0 && symbol_puts == 0 && v27 == 1 && links == 0);
+    assert(queries == 0 && ops_puts == 0 && v27 == 1 && links == 0);
     xbar_module = true; route.tunnel = true;
     reset(); assert(dcp_direct_crossbar_link(&air, true) == 37);
     assert(queries == 0 && v27 == 1 && links == 0);

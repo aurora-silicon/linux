@@ -6,7 +6,9 @@ Each check announces services to AopData::register_service and runs
 AopServiceRegisterWork::run to count the child-device registrations it queues
 and completes. A service gets one device however often, and under whatever
 other channel or name, it is announced again, and any registration failure
-releases the claim so the next announcement tries again.
+releases the claim so the next announcement tries again. An ambient light
+sensor whose calibration file AopData::setup_als_calibration did not find gets
+no device, and the other services keep theirs.
 """
 import argparse
 from pathlib import Path
@@ -41,6 +43,12 @@ MUTATIONS = {
             'platform device registration error releases the claim',
             'null platform device return releases the claim',
         ],
+    ),
+    'als-always-off': (
+        'register',
+        ' && self.als_uncalibrated.load(Acquire)',
+        0,
+        ['the light sensor with its calibration file'],
     ),
 }
 
@@ -106,7 +114,10 @@ def program(ref, mutation=None):
         else:
             run_fn = drop_occurrence(run_fn, needle, which, 2)
     parts.append('impl AopServiceRegisterWork {\n' + run_fn + '\n}\n')
-    parts.append('impl AopData {\n' + reg_fn + '\n}\n')
+    setup_marker = '    fn setup_als_calibration('
+    setup_fn = (block(aop, setup_marker) if setup_marker in aop else
+                'fn setup_als_calibration(&self) -> Result<()> { Ok(()) }')
+    parts.append('impl AopData {\n' + reg_fn + '\n' + setup_fn + '\n}\n')
     parts.append(CHECKS)
     return '\n'.join(parts)
 
@@ -114,20 +125,22 @@ def program(ref, mutation=None):
 STUBS = r'''
 #![allow(dead_code, non_camel_case_types, unused_imports, unused_macros)]
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{
     AtomicBool, AtomicUsize,
-    Ordering::{Acquire, SeqCst},
+    Ordering::{Acquire, Release, SeqCst},
 };
 use std::sync::Arc;
 type KBox<T> = Box<T>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(i32);
 const ENOMEM: Error = Error(-12);
+const ENOENT: Error = Error(-2);
+const EIO: Error = Error(-5);
 const EEXIST: Error = Error(-17);
 const EINVAL: Error = Error(-22);
 const ENOSPC: Error = Error(-28);
@@ -189,6 +202,8 @@ macro_rules! dev_err {
         DEV_ERRS.lock().unwrap().push(format!($($arg)+));
     }};
 }
+macro_rules! dev_warn { ($($t:tt)*) => { dev_err!($($t)*) }; }
+macro_rules! dev_info { ($($t:tt)*) => { dev_err!($($t)*) }; }
 trait CStrExt { fn as_char_ptr(&self) -> *const c_char; }
 impl CStrExt for CStr { fn as_char_ptr(&self) -> *const c_char { self.as_ptr() } }
 struct GateMutex<T>(std::sync::Mutex<T>);
@@ -218,7 +233,10 @@ impl<T> SubdevMutex<T> {
     }
 }
 struct Atomic<T>(std::sync::Mutex<T>);
-impl<T: Copy> Atomic<T> { fn load(&self, _: std::sync::atomic::Ordering) -> T { *self.0.lock().unwrap() } }
+impl<T: Copy> Atomic<T> {
+    fn load(&self, _: std::sync::atomic::Ordering) -> T { *self.0.lock().unwrap() }
+    fn store(&self, v: T, _: std::sync::atomic::Ordering) { *self.0.lock().unwrap() = v; }
+}
 mod bindings {
     use super::*;
     pub const PLATFORM_DEVID_AUTO: i32 = -2;
@@ -261,9 +279,14 @@ struct ChildDevice(NonNull<bindings::platform_device>);
 impl ChildDevice {
     fn unregister(self) { UNREGISTER_CALLS.fetch_add(1, SeqCst); }
 }
+struct Property<T>(T);
+impl<T> Property<T> { fn optional(self) -> Option<T> { Some(self.0) } }
 struct FwNode;
 impl FwNode {
-    fn get_child_by_name(&self, _name: &CStr) -> Option<FwNode> { None }
+    fn get_child_by_name(&self, _name: &CStr) -> Option<FwNode> { Some(FwNode) }
+    fn property_read<T: From<CString>>(&self, _name: &CStr) -> Property<T> {
+        Property(c_str!("apple/als-cal.bin").to_owned().into())
+    }
     fn as_raw(&self) -> *mut c_void { ptr::null_mut() }
 }
 struct Queue(std::sync::Mutex<Vec<Pin<Box<AopServiceRegisterWork>>>>);
@@ -301,9 +324,24 @@ impl std::fmt::Display for BStr<'_> {
 }
 struct Device;
 impl Device {
-    fn fwnode(&self) -> Option<FwNode> { None }
+    fn fwnode(&self) -> Option<FwNode> { Some(FwNode) }
     fn as_raw(&self) -> *mut bindings::device { ptr::null_mut() }
 }
+static CALIBRATION_FILE: AtomicBool = AtomicBool::new(true);
+struct Firmware;
+impl Firmware {
+    fn request_nowarn(_name: &CStr, _dev: &Device) -> Result<Self> {
+        if CALIBRATION_FILE.load(SeqCst) { Ok(Firmware) } else { Err(ENOENT) }
+    }
+    fn data(&self) -> &[u8] { &[0; ALS_CALIBRATION_LEN] }
+}
+const SETUP_ALS_EP: u8 = 0x21;
+const SETUP_REPLY_READY: u64 = 1;
+const SETUP_REPLY_READY_ALT: u64 = 4;
+const ALS_CALIBRATION_LEN: usize = 80;
+const ALS_SENSOR_BLOB_LEN: usize = 193;
+fn als_calibration_message(data: &[u8]) -> Option<([u8; 216], usize)> { Some(([0; 216], data.len())) }
+struct SetupState { expected: [u8; 2], expected_count: usize }
 struct AFKEndpoint { index: u8, dropped: Vec<String> }
 impl AFKEndpoint {
     fn drop_message(&mut self, _dev: &Device, why: std::fmt::Arguments<'_>) { self.dropped.push(why.to_string()); }
@@ -314,6 +352,15 @@ struct AopData {
     removing: Atomic<bool>,
     registration_queue: Queue,
     subdevices: SubdevMutex<KVec<ChildDevice>>,
+    setup: GateMutex<SetupState>,
+    setup_requests: AtomicUsize,
+    als_uncalibrated: Atomic<bool>,
+}
+impl AopData {
+    fn setup_request(&self, _ep: u8, _message: &[u8], _ready: &[u64]) -> Result<u64> {
+        self.setup_requests.fetch_add(1, SeqCst);
+        Ok(0)
+    }
 }
 '''
 
@@ -326,7 +373,21 @@ fn data(removing: bool) -> Arc<AopData> {
         removing: Atomic(std::sync::Mutex::new(removing)),
         registration_queue: Queue(std::sync::Mutex::new(Vec::new())),
         subdevices: SubdevMutex(std::sync::Mutex::new(KVec::new())),
+        setup: GateMutex(std::sync::Mutex::new(SetupState { expected: [0x20, 0x21], expected_count: 2 })),
+        setup_requests: AtomicUsize::new(0),
+        als_uncalibrated: Atomic(std::sync::Mutex::new(false)),
     })
+}
+/// The devices after a boot with or without the calibration file, and the
+/// calibrations sent. `asks` is whether the firmware wants one at all.
+fn boot(file: bool, asks: bool, names: &[&[u8]]) -> (usize, usize) {
+    let d = data(false);
+    if !asks { d.setup.lock().expected_count = 1; }
+    CALIBRATION_FILE.store(file, SeqCst);
+    d.setup_als_calibration().unwrap();
+    for (i, name) in names.iter().enumerate() { announce(&d, 0x23, i as u32, name); }
+    drain(&d);
+    (registered(&d), d.setup_requests.load(SeqCst))
 }
 fn announce_result(d: &Arc<AopData>, endpoint: u8, channel: u32, name: &[u8]) -> (Result<()>, Vec<String>) {
     let mut ep = AFKEndpoint { index: endpoint, dropped: Vec::new() };
@@ -448,6 +509,13 @@ fn main() {
     announce(&d, 0x23, 2, b"als");
     drain(&d);
     fixed.push(("repeats stay refused after failed registrations retry and succeed", registered(&d), 2));
+
+    fixed.push(("the light sensor without its calibration file", boot(false, true, &[b"als"]).0, 0));
+    fixed.push(("every service but the light sensor without its calibration file",
+                boot(false, true, &NAMES).0, NAMES.len() - 1));
+    let (devices, sent) = boot(true, true, &[b"als"]);
+    control.push(("the light sensor with its calibration file", devices * 10 + sent, 11));
+    control.push(("the light sensor of firmware that asks for no calibration", boot(false, false, &[b"als"]).0, 1));
 
     let mut out = String::new();
     let mut fixed_failed = 0;

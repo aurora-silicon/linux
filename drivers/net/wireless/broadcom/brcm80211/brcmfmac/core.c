@@ -25,6 +25,7 @@
 #include "p2p.h"
 #include "pno.h"
 #include "cfg80211.h"
+#include "btcoex.h"
 #include "fwil.h"
 #include "feature.h"
 #include "proto.h"
@@ -116,18 +117,13 @@ int brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
 	}
 
 	if (enable)
-		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_SNOOP |
-		       BRCMF_ARP_OL_PEER_AUTO_REPLY;
+		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_PEER_AUTO_REPLY;
 	else
 		mode = 0;
 
 	/* Try to set and enable ARP offload feature, this may fail, then it  */
 	/* is simply not supported and err 0 will be returned                 */
 	err = brcmf_fil_iovar_int_set(ifp, "arp_ol", mode);
-	if (err && (mode & BRCMF_ARP_OL_SNOOP)) {
-		mode &= ~BRCMF_ARP_OL_SNOOP;
-		err = brcmf_fil_iovar_int_set(ifp, "arp_ol", mode);
-	}
 	if (err) {
 		ret = err;
 		brcmf_dbg(TRACE, "failed to set ARP offload mode to 0x%x, err = %d\n",
@@ -614,11 +610,15 @@ void brcmf_netif_mon_rx(struct brcmf_if *ifp, struct sk_buff *skb)
 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MONITOR_FMT_RADIOTAP)) {
 		/* Do nothing */
 	} else if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MONITOR_FMT_HW_RX_HDR)) {
-		struct wlc_d11rxhdr *wlc_rxhdr = (struct wlc_d11rxhdr *)skb->data;
+		struct wlc_d11rxhdr *wlc_rxhdr;
 		struct ieee80211_radiotap_header *radiotap;
 		unsigned int offset;
 		u16 RxStatus1;
 
+		if (!pskb_may_pull(skb, sizeof(*wlc_rxhdr)))
+			goto drop;
+
+		wlc_rxhdr = (struct wlc_d11rxhdr *)skb->data;
 		RxStatus1 = le16_to_cpu(wlc_rxhdr->rxhdr.RxStatus1);
 
 		offset = sizeof(struct wlc_d11rxhdr);
@@ -629,25 +629,35 @@ void brcmf_netif_mon_rx(struct brcmf_if *ifp, struct sk_buff *skb)
 			offset += 2;
 		offset += D11_PHY_HDR_LEN;
 
+		if (skb->len < offset + 4 || !pskb_may_pull(skb, offset))
+			goto drop;
 		skb_pull(skb, offset);
+
+		/* TODO: 4 bytes with receive status? */
+		if (pskb_trim(skb, skb->len - 4))
+			goto drop;
+
+		if (skb_cow_head(skb, sizeof(*radiotap)))
+			goto drop;
 
 		/* TODO: use RX header to fill some radiotap data */
 		radiotap = skb_push(skb, sizeof(*radiotap));
 		memset(radiotap, 0, sizeof(*radiotap));
 		radiotap->it_len = cpu_to_le16(sizeof(*radiotap));
-
-		/* TODO: 4 bytes with receive status? */
-		skb->len -= 4;
 	} else {
 		struct ieee80211_radiotap_header *radiotap;
+
+		/* TODO: 4 bytes with receive status? */
+		if (skb->len < 4 || pskb_trim(skb, skb->len - 4))
+			goto drop;
+
+		if (skb_cow_head(skb, sizeof(*radiotap)))
+			goto drop;
 
 		/* TODO: use RX status to fill some radiotap data */
 		radiotap = skb_push(skb, sizeof(*radiotap));
 		memset(radiotap, 0, sizeof(*radiotap));
 		radiotap->it_len = cpu_to_le16(sizeof(*radiotap));
-
-		/* TODO: 4 bytes with receive status? */
-		skb->len -= 4;
 	}
 
 	skb->dev = ifp->ndev;
@@ -656,6 +666,14 @@ void brcmf_netif_mon_rx(struct brcmf_if *ifp, struct sk_buff *skb)
 	skb->protocol = htons(ETH_P_802_2);
 
 	brcmf_netif_rx(ifp, skb);
+	return;
+
+drop:
+	if (ifp->ndev) {
+		ifp->ndev->stats.rx_errors++;
+		ifp->ndev->stats.rx_dropped++;
+	}
+	brcmu_pkt_buf_free_skb(skb);
 }
 
 static int brcmf_rx_hdrpull(struct brcmf_pub *drvr, struct sk_buff *skb,
@@ -963,6 +981,8 @@ int brcmf_net_attach(struct brcmf_if *ifp, bool locked)
 	return 0;
 
 fail:
+	if (drvr->if2bss[ifp->ifidx] == ifp->bsscfgidx)
+		drvr->if2bss[ifp->ifidx] = BRCMF_BSSIDX_INVALID;
 	drvr->iflist[ifp->bsscfgidx] = NULL;
 	ndev->netdev_ops = NULL;
 	return -EBADE;
@@ -1153,6 +1173,8 @@ static int brcmf_net_p2p_attach(struct brcmf_if *ifp)
 	return 0;
 
 fail:
+	if (drvr->if2bss[ifp->ifidx] == ifp->bsscfgidx)
+		drvr->if2bss[ifp->ifidx] = BRCMF_BSSIDX_INVALID;
 	ifp->drvr->iflist[ifp->bsscfgidx] = NULL;
 	ndev->netdev_ops = NULL;
 	return -EBADE;
@@ -1239,6 +1261,9 @@ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d, ifidx=%d\n", bsscfgidx,
 		  ifp->ifidx);
 	ifidx = ifp->ifidx;
+
+	if (drvr->config && ifp->vif)
+		brcmf_btcoex_vif_removed(drvr->config, ifp->vif);
 
 	if (ifp->ndev) {
 		if (bsscfgidx == 0) {
@@ -1816,6 +1841,7 @@ void brcmf_detach(struct device *dev)
 		/* It reports joins on the primary interface removed below. */
 		brcmf_cfg80211_join_watchdog_stop(drvr->config);
 		brcmf_cfg80211_escan_stop(drvr->config);
+		brcmf_btcoex_stop(drvr->config);
 	}
 	/* make sure primary interface removed last */
 	for (i = BRCMF_MAX_IFS - 1; i > -1; i--) {
@@ -2417,5 +2443,184 @@ static struct kunit_suite brcmf_multicast_teardown_suite = {
 	.test_cases = brcmf_multicast_teardown_cases,
 };
 
-kunit_test_suites(&brcmf_multicast_teardown_suite, &brcmf_bus_reset_suite);
+static void brcmf_mon_rx_hw_hdr_bounds_test(struct kunit *test)
+{
+	struct net_device *ndev;
+	struct brcmf_pub *drvr;
+	struct brcmf_mp_device *settings;
+	struct brcmf_if *ifp;
+	struct sk_buff *skb;
+	struct wlc_d11rxhdr *hdr;
+	const unsigned int base_off = sizeof(struct wlc_d11rxhdr) + D11_PHY_HDR_LEN;
+
+	ndev = alloc_netdev(sizeof(*ifp), "brcmf_mon%d", NET_NAME_UNKNOWN,
+			    ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	settings = kunit_kzalloc(test, sizeof(*settings), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, settings);
+
+	settings->iapp = true;
+	drvr->settings = settings;
+	drvr->feat_flags = BIT(BRCMF_FEAT_MONITOR_FMT_HW_RX_HDR);
+	ifp = netdev_priv(ndev);
+	ifp->ndev = ndev;
+	ifp->drvr = drvr;
+
+	/* Frame shorter than wlc_d11rxhdr must be dropped cleanly. */
+	skb = alloc_skb(sizeof(*hdr) - 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, sizeof(*hdr) - 1);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 1UL);
+
+	/* Frame shorter than offset + 4 trailer bytes must be dropped. */
+	skb = alloc_skb(base_off + 3, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, base_off + 3);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 2UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 2UL);
+
+	/* RXS_PBPRES adds 2 pad bytes; base_off + 4 is now 2 bytes too short. */
+	skb = alloc_skb(base_off + 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	hdr = skb_put_zero(skb, base_off + 4);
+	hdr->rxhdr.RxStatus1 = cpu_to_le16(RXS_PBPRES);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 3UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 3UL);
+
+	/* Valid HW RX header + PBPRES pad + payload + 4-byte trailer succeeds. */
+	skb = alloc_skb(base_off + 2 + 12 + 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	hdr = skb_put_zero(skb, base_off + 2 + 12 + 4);
+	hdr->rxhdr.RxStatus1 = cpu_to_le16(RXS_PBPRES);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 3UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 3UL);
+
+	free_netdev(ndev);
+}
+
+static void brcmf_mon_rx_default_headroom_and_trim_test(struct kunit *test)
+{
+	struct net_device *ndev;
+	struct brcmf_pub *drvr;
+	struct brcmf_mp_device *settings;
+	struct brcmf_if *ifp;
+	struct sk_buff *skb, *clone;
+
+	ndev = alloc_netdev(sizeof(*ifp), "brcmf_mon%d", NET_NAME_UNKNOWN,
+			    ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	settings = kunit_kzalloc(test, sizeof(*settings), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, settings);
+
+	settings->iapp = true;
+	drvr->settings = settings;
+	ifp = netdev_priv(ndev);
+	ifp->ndev = ndev;
+	ifp->drvr = drvr;
+
+	/* Frame shorter than 4-byte trailer must drop without underflow. */
+	skb = alloc_skb(3, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_put_zero(skb, 3);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 1UL);
+
+	/* Zero-headroom skb must expand headroom via skb_cow_head without panic. */
+	skb = alloc_skb(12, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	KUNIT_ASSERT_EQ(test, skb_headroom(skb), 0U);
+	skb_put_zero(skb, 12);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_dropped, 1UL);
+
+	/* Cloned skb with headroom must cow cleanly without altering clone. */
+	skb = alloc_skb(32, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	skb_reserve(skb, 16);
+	memset(skb_put(skb, 12), 0x5a, 12);
+	clone = skb_clone(skb, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, clone);
+	brcmf_netif_mon_rx(ifp, skb);
+	KUNIT_EXPECT_EQ(test, ndev->stats.rx_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, clone->len, 12U);
+	KUNIT_EXPECT_EQ(test, clone->data[0], (u8)0x5a);
+	consume_skb(clone);
+
+	free_netdev(ndev);
+}
+
+static void brcmf_net_attach_fail_clears_if2bss_test(struct kunit *test)
+{
+	struct net_device *ndev;
+	struct brcmf_pub *drvr;
+	struct brcmf_cfg80211_info *cfg;
+	struct wiphy *wiphy;
+	struct brcmf_if *ifp;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+
+	wiphy_net_set(wiphy, &init_net);
+	cfg->wiphy = wiphy;
+	drvr->config = cfg;
+	drvr->wiphy = wiphy;
+
+	/* '/' in device name forces register_netdev() to fail deterministically. */
+	ndev = alloc_netdev(sizeof(*ifp), "bad/name", NET_NAME_UNKNOWN,
+			    ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	ifp = netdev_priv(ndev);
+	ifp->ndev = ndev;
+	ifp->drvr = drvr;
+	ifp->ifidx = 1;
+	ifp->bsscfgidx = 2;
+	eth_random_addr(ifp->mac_addr);
+	drvr->iflist[2] = ifp;
+	drvr->if2bss[1] = 2;
+
+	KUNIT_EXPECT_EQ(test, brcmf_net_attach(ifp, false), -EBADE);
+	KUNIT_EXPECT_NULL(test, drvr->iflist[2]);
+	KUNIT_EXPECT_EQ(test, drvr->if2bss[1], BRCMF_BSSIDX_INVALID);
+	KUNIT_EXPECT_NULL(test, ndev->netdev_ops);
+
+	/* Same cleanup invariant for brcmf_net_p2p_attach() failure path. */
+	drvr->iflist[2] = ifp;
+	drvr->if2bss[1] = 2;
+	KUNIT_EXPECT_EQ(test, brcmf_net_p2p_attach(ifp), -EBADE);
+	KUNIT_EXPECT_NULL(test, drvr->iflist[2]);
+	KUNIT_EXPECT_EQ(test, drvr->if2bss[1], BRCMF_BSSIDX_INVALID);
+	KUNIT_EXPECT_NULL(test, ndev->netdev_ops);
+
+	free_netdev(ndev);
+}
+
+static struct kunit_case brcmf_mon_rx_attach_cases[] = {
+	KUNIT_CASE(brcmf_mon_rx_hw_hdr_bounds_test),
+	KUNIT_CASE(brcmf_mon_rx_default_headroom_and_trim_test),
+	KUNIT_CASE(brcmf_net_attach_fail_clears_if2bss_test),
+	{}
+};
+
+static struct kunit_suite brcmf_mon_rx_attach_suite = {
+	.name = "brcmfmac-mon-rx-attach",
+	.test_cases = brcmf_mon_rx_attach_cases,
+};
+
+kunit_test_suites(&brcmf_multicast_teardown_suite, &brcmf_bus_reset_suite,
+		  &brcmf_mon_rx_attach_suite);
 #endif

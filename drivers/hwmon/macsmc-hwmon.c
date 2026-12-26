@@ -21,6 +21,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
 #include <linux/ctype.h>
@@ -129,12 +130,16 @@ struct macsmc_hwmon_fan {
 	bool manual;
 	/* The request ended, but the hardware mode is uncertain. */
 	bool release_pending;
-	/* The device tree allows a manual speed from userspace. */
+	/* The device tree says that the SMC takes a manual speed for this fan. */
 	bool manual_control;
+	/* Userspace may set it: manual_control, on a machine with guard keys. */
+	bool user_control;
 	/* Manual for a kernel thermal policy (macsmc_hwmon_fans_request()). */
 	bool kernel;
 	/* Both GPU request APIs address the same policy, with different masks. */
 	unsigned int gpu_permille;
+	/* Its step in rpm: a target that moves by less is kept, also by the watch. */
+	unsigned int gpu_step;
 	/* SMC target/speed floor captured before taking manual control. */
 	long smc_floor;
 	/* A userspace target lapses here unless it is written again. */
@@ -248,11 +253,13 @@ struct macsmc_hwmon {
 	int die_hot_mc;
 	bool die_limits_valid;
 	/*
-	 * The device tree die zone's latest reading, and the reading its
-	 * previous trend was taken from (die_lock).
+	 * The device tree die zone's latest reading, whether a trend was
+	 * taken from it, and the reading the trend before that was taken
+	 * from (die_lock).
 	 */
 	int die_sample;
 	bool die_sample_valid;
+	bool die_sample_judged;
 	int die_trend_ref;
 	bool die_trend_ref_valid;
 	/* CPU clusters (policy->cpu) whose higher states these zones own */
@@ -886,11 +893,32 @@ mode_result:
 
 /*
  * Whether userspace may set this fan's speed: only fans whose device tree
- * node has apple,fan-manual-control. On other fans fanX_target is read-only.
+ * node has apple,fan-manual-control, and only with apple,fan-guard-keys. On
+ * other fans fanX_target is read-only.
  */
 static bool macsmc_hwmon_fan_user_control(const struct macsmc_hwmon_fan *fan)
 {
-	return fan->mode.macsmc_key && fan->manual_control;
+	return fan->mode.macsmc_key && fan->user_control;
+}
+
+/*
+ * The SMC does no thermal management of a manual fan, so without guard keys
+ * nothing would raise a fan that userspace holds low on a hot machine. Kernel
+ * requests only ever add cooling and don't need the guard.
+ */
+static void macsmc_hwmon_fans_init_user_control(struct macsmc_hwmon *hwmon)
+{
+	bool refused = false;
+	u32 i;
+
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+		fan->user_control = fan->manual_control && hwmon->fan.guard_listed;
+		refused |= fan->manual_control && !fan->user_control;
+	}
+	if (refused)
+		dev_info(hwmon->dev, "no apple,fan-guard-keys: fan speeds are read-only\n");
 }
 
 /*
@@ -1296,7 +1324,7 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 		}
 		if (!fan->manual && !macsmc_hwmon_fan_wanted(hwmon, fan))
 			continue;
-		if (macsmc_hwmon_fan_apply(hwmon, fan, 0) < 0 ||
+		if (macsmc_hwmon_fan_apply(hwmon, fan, fan->gpu_permille ? fan->gpu_step : 0) < 0 ||
 		    macsmc_hwmon_fan_ramping(hwmon, fan))
 			retry = true;
 	}
@@ -1414,6 +1442,7 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 			continue;
 
 		macsmc_hwmon_fan_set_gpu(hwmon, fan, permille);
+		fan->gpu_step = min_step_rpm;
 		err = macsmc_hwmon_fan_apply(hwmon, fan, min_step_rpm);
 		if (err < 0) {
 			fan->gpu_permille = 0;
@@ -2614,9 +2643,10 @@ static const struct thermal_zone_device_ops macsmc_hwmon_die_ops = {
  *    cooling states hold.
  *
  * The reading is the one the core took for this update: the zone lock spans
- * the core's get_temp and the governor's get_trend calls, and only get_trend
- * moves the reference, so reads of the zone from user space do not change the
- * trend.
+ * the core's get_temp and the governor's get_trend calls. The governor asks
+ * once per trip, and every trip has to see the same step, so a reading becomes
+ * the reference when the next one replaces it, and only if a trend was taken
+ * from it: reads of the zone from user space do not change the trend.
  */
 #define MACSMC_DIE_TREND_URGENT_MC	5000
 #define MACSMC_DIE_TREND_ABOVE_MC	1000
@@ -2638,17 +2668,40 @@ static enum thermal_trend macsmc_hwmon_die_trend_rule(int temp, int ref, bool re
 	return THERMAL_TREND_STABLE;
 }
 
+static void macsmc_hwmon_die_store(struct macsmc_hwmon *hwmon, int ret, int temp)
+{
+	guard(mutex)(&hwmon->die_lock);
+	hwmon->die_sample_valid = !ret;
+	if (ret)
+		return;
+	if (hwmon->die_sample_judged) {
+		hwmon->die_trend_ref = hwmon->die_sample;
+		hwmon->die_trend_ref_valid = true;
+		hwmon->die_sample_judged = false;
+	}
+	hwmon->die_sample = temp;
+}
+
+static int macsmc_hwmon_die_trend(struct macsmc_hwmon *hwmon, int trip,
+				  enum thermal_trend *trend)
+{
+	guard(mutex)(&hwmon->die_lock);
+	if (!hwmon->die_sample_valid)
+		return -ENODATA;
+
+	*trend = macsmc_hwmon_die_trend_rule(hwmon->die_sample, hwmon->die_trend_ref,
+					     hwmon->die_trend_ref_valid, trip);
+	hwmon->die_sample_judged = true;
+	return 0;
+}
+
 static int macsmc_hwmon_die_of_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
 	int ret;
 
 	ret = macsmc_hwmon_die_hottest(hwmon, temp);
-
-	guard(mutex)(&hwmon->die_lock);
-	hwmon->die_sample_valid = !ret;
-	if (!ret)
-		hwmon->die_sample = *temp;
+	macsmc_hwmon_die_store(hwmon, ret, ret ? 0 : *temp);
 	return ret;
 }
 
@@ -2656,17 +2709,7 @@ static int macsmc_hwmon_die_get_trend(struct thermal_zone_device *tz,
 				      const struct thermal_trip *trip,
 				      enum thermal_trend *trend)
 {
-	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
-
-	guard(mutex)(&hwmon->die_lock);
-	if (!hwmon->die_sample_valid)
-		return -ENODATA;
-
-	*trend = macsmc_hwmon_die_trend_rule(hwmon->die_sample, hwmon->die_trend_ref,
-					     hwmon->die_trend_ref_valid, trip->temperature);
-	hwmon->die_trend_ref = hwmon->die_sample;
-	hwmon->die_trend_ref_valid = true;
-	return 0;
+	return macsmc_hwmon_die_trend(thermal_zone_device_priv(tz), trip->temperature, trend);
 }
 
 static const struct thermal_zone_device_ops macsmc_hwmon_die_of_ops = {
@@ -3137,14 +3180,20 @@ static void macsmc_hwmon_cpu_release(void *data)
 	int cpu;
 
 	cancel_delayed_work_sync(&hwmon->cpu_owner_work);
+	/*
+	 * cpufreq_cpu_get() finds no policy for a CPU that is offline. Look it
+	 * up without that check, and without a reference: the lock keeps it.
+	 * cpufreq frees a policy only when its cluster fails to come online,
+	 * or with its driver, which this module's use of it keeps loaded.
+	 */
+	cpus_read_lock();
 	for_each_cpu(cpu, &hwmon->cpu_owned) {
-		struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+		struct cpufreq_policy *policy = cpufreq_cpu_policy(cpu);
 
-		if (policy) {
+		if (policy)
 			apple_soc_cpufreq_set_thermal_owner(policy, false);
-			cpufreq_cpu_put(policy);
-		}
 	}
+	cpus_read_unlock();
 	cpumask_clear(&hwmon->cpu_owned);
 }
 
@@ -3604,8 +3653,10 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	}
 
 	/* Before the channels are described: the guard keys gain a tempN_crit. */
-	if (hwmon->fan.count)
+	if (hwmon->fan.count) {
 		macsmc_hwmon_parse_guard_keys(hwmon);
+		macsmc_hwmon_fans_init_user_control(hwmon);
+	}
 
 	macsmc_hwmon_parse_groups(hwmon);
 	ret = macsmc_hwmon_create_infos(hwmon);

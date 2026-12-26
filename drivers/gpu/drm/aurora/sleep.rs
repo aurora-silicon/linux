@@ -110,6 +110,12 @@ pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
     supported(spec)
 }
 
+/// Whether a GPU that is `supported` can be stopped for a deep sleep now. Firmware that crashed or
+/// was given up can't be drained, so `.prepare` refuses every deep sleep until a reboot.
+pub(crate) const fn can_stop_for_deep(supported: bool, healthy: bool, stopped: bool) -> bool {
+    supported && healthy && !stopped
+}
+
 /// Missing mappings have size zero. Dual ASC CPU control lives in the mailbox providers.
 pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
     if spec.is_tier3() {
@@ -299,6 +305,8 @@ pub(crate) struct StageAQuiescence {
     pub(crate) quarantined_classic_render: u32,
     pub(crate) quarantined_sksm_comp: u32,
     pub(crate) quarantined_sksm_render: u32,
+    /// Of the quarantined SKSM graphs, those whose context firmware has killed. They stay mapped.
+    pub(crate) settled_sksm: u32,
     pub(crate) held_kills: u32,
     pub(crate) address_space_leaked: bool,
     pub(crate) recovery_active: bool,
@@ -317,12 +325,19 @@ impl StageAQuiescence {
             + self.held_kills
     }
 
-    /// True only when zero active/quarantined work, no leaked address spaces, no active
-    /// recovery, and live healthy firmware are confirmed (live DRM clients and VMs allowed).
+    /// Quarantined pipes/graphs and held kills firmware may still act on.
+    #[inline]
+    pub(crate) const fn unsettled_total(&self) -> u32 {
+        self.quarantined_total().saturating_sub(self.settled_sksm)
+    }
+
+    /// True only when zero active work, nothing unsettled in quarantine, no leaked address
+    /// spaces, no active recovery, and live healthy firmware are confirmed (live DRM clients
+    /// and VMs allowed). A settled graph may never leave the quarantine, so it must not refuse.
     #[inline]
     pub(crate) const fn is_quiescent_live(&self) -> bool {
         self.active_kicks == 0
-            && self.quarantined_total() == 0
+            && self.unsettled_total() == 0
             && !self.address_space_leaked
             && !self.recovery_active
             && self.healthy
@@ -333,7 +348,10 @@ impl StageAQuiescence {
     /// spaces, no active recovery, and live healthy firmware are confirmed.
     #[inline]
     pub(crate) const fn is_quiescent(&self) -> bool {
-        self.open_files == 0 && self.live_vms == 0 && self.is_quiescent_live()
+        self.open_files == 0
+            && self.live_vms == 0
+            && self.quarantined_total() == 0
+            && self.is_quiescent_live()
     }
 }
 
@@ -558,9 +576,9 @@ impl StageAController {
     }
 
     /// Whether [`Self::begin_prepare_live`] would refuse every deep sleep, and s2idle not:
-    /// `can_stop` is its `allow_auto_live`.
+    /// `can_stop` is its `allow_auto_live` on a GPU that hasn't crashed, see [`can_stop_for_deep`].
     pub(crate) const fn vetoes_deep(&self, can_stop: bool) -> bool {
-        self.allows_open() && !can_stop
+        matches!(self.state, StageAState::Running | StageAState::FailedPinned { .. }) && !can_stop
     }
 
     /// Called from `.prepare`: when `allow_auto_live` is true on `Running` during genuine
@@ -623,6 +641,8 @@ impl StageAController {
                     Err(EBUSY)
                 }
             }
+            // The GPU is lost until the next boot. s2idle leaves it and its power domain alone.
+            StageAState::FailedPinned { .. } if !via_firmware => Ok(PrepareAction::SkipNonFirmware),
             StageAState::Quiesced { .. }
             | StageAState::Restarting { .. }
             | StageAState::FailedPinned { .. } => Err(EBUSY),

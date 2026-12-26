@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Check the G14G 27.2 compute and render stream records in drivers/gpu/drm/asahi/g14_v27_2_abi.rs
-and g14_v27_2_render.rs against drivers/gpu/drm/asahi/gpu-g14-stream-records.json.
+and g14_v27_2_render.rs against tools/aurora-fwabi/facts/asahi/gpu-g14-stream-records.json.
 
 The facts list, per build, the StartCompute, Timestamp and FinishCompute
 records and the StartVertex/FinalizeVertex and StartFragment/FinalizeFragment
@@ -50,7 +50,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'drivers/gpu/drm/asahi/g14_v27_2_abi.rs'
 RENDER_SOURCE = ROOT / 'drivers/gpu/drm/asahi/g14_v27_2_render.rs'
-FACTS = ROOT / 'drivers/gpu/drm/asahi/gpu-g14-stream-records.json'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/asahi/gpu-g14-stream-records.json'
 ENCODER = 'encode_compute'
 OPCODES = [('START_COMPUTE', 'start_compute'), ('TIMESTAMP', 'timestamp'),
            ('FINISH_COMPUTE', 'finish_compute'), ('STREAM_END', 'stream_end')]
