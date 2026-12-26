@@ -1402,6 +1402,23 @@ static void dcp_hdcp_stop_ep(struct apple_dcp_afkep **slot, bool quiesce_only)
 	WRITE_ONCE(*slot, NULL);
 }
 
+static void dcp_hdcp_drain_queue(struct dcp_hdcp *h)
+{
+	unsigned long flags;
+
+	for (;;) {
+		struct apple_epic_service *ev_srv = NULL;
+
+		spin_lock_irqsave(&h->svc_lock, flags);
+		if (h->q_head != h->q_tail)
+			ev_srv = h->queue[h->q_tail++ % DCP_HDCP_QUEUE].service;
+		spin_unlock_irqrestore(&h->svc_lock, flags);
+		if (!ev_srv)
+			break;
+		afk_service_put(ev_srv);
+	}
+}
+
 /*
  * Component unbind: the state is device-managed and goes with the bind, so
  * nothing may reach it afterwards. Stop all work, end what is open, shut the
@@ -1421,17 +1438,7 @@ void dcp_hdcp_fini(struct apple_dcp *dcp)
 	spin_unlock_irqrestore(&h->svc_lock, flags);
 	wake_up_all(&h->ev_wq);
 	disable_work_sync(&h->event_work);
-	for (;;) {
-		struct apple_epic_service *ev_srv = NULL;
-
-		spin_lock_irqsave(&h->svc_lock, flags);
-		if (h->q_head != h->q_tail)
-			ev_srv = h->queue[h->q_tail++ % DCP_HDCP_QUEUE].service;
-		spin_unlock_irqrestore(&h->svc_lock, flags);
-		if (!ev_srv)
-			break;
-		afk_service_put(ev_srv);
-	}
+	dcp_hdcp_drain_queue(h);
 	disable_work_sync(&h->teardown_work);
 	disable_delayed_work_sync(&h->reauth_work);
 	disable_work_sync(&h->prop_work);
@@ -1443,6 +1450,65 @@ void dcp_hdcp_fini(struct apple_dcp *dcp)
 	dcp_hdcp_stop_ep(&h->if_ep, quiesce_only);
 	dcp_hdcp_stop_ep(&h->dpdev_ep, quiesce_only);
 	WRITE_ONCE(dcp->hdcp, NULL);
+}
+
+/*
+ * Hibernation cold restore: dcp_hib_quiesce() quiesced the old firmware's
+ * endpoints without calling service teardown callbacks, and dcp_hib_restore_work()
+ * is about to boot a new firmware session. Drop all stale service pointers and
+ * queued events so the restarted firmware's interfaces register into clean slots
+ * instead of firing calls on dead endpoints or exhausting h->iface[].
+ *
+ * Neither dead DCP endpoints nor SEP are called here: the old session died
+ * across the S4 cold boot (and SEP may not have resumed yet during restore_early).
+ */
+void dcp_hdcp_hib_reset(struct apple_dcp *dcp)
+{
+	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
+	unsigned long flags;
+
+	if (!h)
+		return;
+	dcp_hdcp_stop_ep(&h->if_ep, true);
+	dcp_hdcp_stop_ep(&h->dpdev_ep, true);
+	spin_lock_irqsave(&h->svc_lock, flags);
+	h->cancel = true;
+	h->closed = true;
+	h->authed = false;
+	h->ev_bits = 0;
+	h->relay = NULL;
+	memset(h->iface, 0, sizeof(h->iface));
+	h->session = NULL;
+	h->hdcp1 = NULL;
+	h->hdcp1_channel = 0;
+	h->hdcp2 = NULL;
+	h->hdcp2_channel = 0;
+	h->hdcp2_sibling = NULL;
+	h->hdcp2_sibling_channel = 0;
+	spin_unlock_irqrestore(&h->svc_lock, flags);
+	WRITE_ONCE(h->dev_begun, false);
+	wake_up_all(&h->ev_wq);
+
+	cancel_work_sync(&h->event_work);
+	dcp_hdcp_drain_queue(h);
+	cancel_work_sync(&h->teardown_work);
+	cancel_delayed_work_sync(&h->reauth_work);
+	cancel_work_sync(&h->relay_work);
+	cancel_work_sync(&h->caps_work);
+
+	h->tx.sep_open = false;
+	h->tx.encrypting = false;
+
+	spin_lock_irqsave(&h->svc_lock, flags);
+	h->cancel = false;
+	spin_unlock_irqrestore(&h->svc_lock, flags);
+
+	mutex_lock(&h->lock);
+	h->gen++;
+	dcp_hdcp_bind(&h->link, false, false, jiffies);
+	dcp_hdcp_link_event(&h->link, h->gen, jiffies);
+	mutex_unlock(&h->lock);
+	schedule_work(&h->prop_work);
 }
 
 /*

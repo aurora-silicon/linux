@@ -17834,6 +17834,7 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 		d->dpavctrl_av_controller[1] = NULL;
 		d->dpavctrl_late_service = NULL;
 	}
+	dcp_hdcp_hib_reset(dcp);
 	dcp_cec_hib_reset(dcp);
 	av_audiosrv_hib_reset(dcp);
 
@@ -17949,6 +17950,8 @@ static void dcp_hib_release_ext_link(struct apple_dcp *dcp)
 		!(typec && READ_ONCE(dcp->typec_crtc_off));
 	if (shown)
 		disconnected_hpd_event(con);
+	/* End HDCP encryption and close the SEP session before tearing down the link. */
+	dcp_hdcp_quiesce(dcp);
 	/* A crashed session answers nothing: only the PHYs are given back. */
 	if (READ_ONCE(dcp->crashed))
 		goto phys;

@@ -872,6 +872,147 @@ static void glue_flush_endpoints_drains_wq(struct kunit *test)
 	dcp_hdcp_flush_endpoints(&g->dcp);
 }
 
+/*
+ * Hibernation cold restore quiesces desktop graph endpoints without running
+ * service teardown callbacks. dcp_hdcp_hib_reset() must drop stale service
+ * pointers, drain queued events, clear host-side SEP flags, and drop the link
+ * policy while keeping HDCP live so repeated hibernation restores register new
+ * dcpdptx-hdcp-interface services without leaking or exhausting h->iface[].
+ */
+static void glue_hib_reset_clears_stale_services_and_reaccepts_ifaces(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	struct apple_epic_service *ifaces[6];
+	struct apple_epic_service *ev_srv;
+	struct apple_epic_service *relay;
+	struct apple_epic_service *sess;
+	unsigned int cycle, i;
+	u32 prev_gen;
+
+	glue_init_fini_fixture(g);
+	g->h.wq = alloc_ordered_workqueue("hdcp-hib-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, g->h.wq);
+
+	relay = kunit_kzalloc(test, sizeof(*relay), GFP_KERNEL);
+	sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	ev_srv = kunit_kzalloc(test, sizeof(*ev_srv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, relay);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, ev_srv);
+	relay->ep = &g->ep;
+	sess->ep = &g->ep;
+	ev_srv->ep = &g->ep;
+	spin_lock_init(&ev_srv->lock);
+	ev_srv->enabled = true;
+	for (i = 0; i < ARRAY_SIZE(ifaces); i++) {
+		ifaces[i] = kunit_kzalloc(test, sizeof(*ifaces[i]), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, ifaces[i]);
+		ifaces[i]->ep = &g->ep;
+		spin_lock_init(&ifaces[i]->lock);
+	}
+
+	/* Initial boot announces 2 interfaces, a relay, and an active session. */
+	dcp_hdcp_iface_init(ifaces[0], "dcpdptx-hdcp-interface", NULL, 0);
+	dcp_hdcp_iface_init(ifaces[1], "dcpdptx-hdcp-interface", NULL, 0);
+	flush_workqueue(g->h.wq);
+	KUNIT_EXPECT_PTR_EQ(test, g->h.iface[0], ifaces[0]);
+	KUNIT_EXPECT_PTR_EQ(test, g->h.iface[1], ifaces[1]);
+
+	g->h.relay = relay;
+	g->h.session = sess;
+	g->h.hdcp1 = sess;
+	g->h.hdcp1_channel = 1;
+	g->h.hdcp2 = sess;
+	g->h.hdcp2_channel = 2;
+	g->h.hdcp2_sibling = sess;
+	g->h.hdcp2_sibling_channel = 3;
+	g->h.dev_begun = true;
+	g->h.authed = true;
+	g->h.tx.sep_open = true;
+	g->h.tx.encrypting = true;
+	g->h.link.state = DCP_HDCP_ENABLED;
+	g->h.link.relay = true;
+	g->h.link.sep = true;
+	ev_srv->users = 1;
+	g->h.queue[0] = (struct dcp_hdcp_event){ DCP_HDCP_AUTH_START, ev_srv };
+	g->h.q_head = 1;
+	g->h.q_tail = 0;
+	prev_gen = g->h.gen;
+
+	/* Cycle 1..2: each restore drops stale state and registers 2 fresh interfaces. */
+	for (cycle = 1; cycle <= 2; cycle++) {
+		dcp_hdcp_hib_reset(&g->dcp);
+
+		KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(g->dcp.hdcp), &g->h);
+		KUNIT_EXPECT_FALSE(test, g->h.stopping);
+		KUNIT_EXPECT_FALSE(test, g->h.cancel);
+		KUNIT_EXPECT_NULL(test, g->h.relay);
+		KUNIT_EXPECT_NULL(test, g->h.session);
+		KUNIT_EXPECT_NULL(test, g->h.hdcp1);
+		KUNIT_EXPECT_NULL(test, g->h.hdcp2);
+		KUNIT_EXPECT_NULL(test, g->h.hdcp2_sibling);
+		KUNIT_EXPECT_FALSE(test, g->h.dev_begun);
+		KUNIT_EXPECT_FALSE(test, g->h.authed);
+		KUNIT_EXPECT_FALSE(test, g->h.tx.sep_open);
+		KUNIT_EXPECT_FALSE(test, g->h.tx.encrypting);
+		KUNIT_EXPECT_EQ(test, g->h.q_head, g->h.q_tail);
+		KUNIT_EXPECT_EQ(test, g->h.gen, prev_gen + cycle);
+		KUNIT_EXPECT_EQ(test, g->h.link.state, DCP_HDCP_DESIRED);
+		KUNIT_EXPECT_FALSE(test, g->h.link.relay);
+		KUNIT_EXPECT_FALSE(test, g->h.link.sep);
+		for (i = 0; i < DCP_HDCP_IFACES; i++)
+			KUNIT_EXPECT_NULL(test, g->h.iface[i]);
+		if (cycle == 1)
+			KUNIT_EXPECT_EQ(test, ev_srv->users, 0U);
+
+		dcp_hdcp_iface_init(ifaces[cycle * 2], "dcpdptx-hdcp-interface", NULL, 0);
+		dcp_hdcp_iface_init(ifaces[cycle * 2 + 1], "dcpdptx-hdcp-interface", NULL, 0);
+		flush_workqueue(g->h.wq);
+		KUNIT_EXPECT_PTR_EQ(test, g->h.iface[0], ifaces[cycle * 2]);
+		KUNIT_EXPECT_PTR_EQ(test, g->h.iface[1], ifaces[cycle * 2 + 1]);
+		KUNIT_EXPECT_NULL(test, g->h.iface[2]);
+		KUNIT_EXPECT_NULL(test, g->h.iface[3]);
+	}
+
+	cancel_work_sync(&g->h.prop_work);
+	destroy_workqueue(g->h.wq);
+}
+
+static void glue_hib_reset_quiesces_owned_endpoints_without_shutdown(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	struct apple_dcp_afkep *if_ep = kunit_kzalloc(test, sizeof(*if_ep), GFP_KERNEL);
+	struct apple_dcp_afkep *dpdev_ep = kunit_kzalloc(test, sizeof(*dpdev_ep), GFP_KERNEL);
+	struct glue_ep_teardown_log log = { .test = test };
+
+	KUNIT_ASSERT_NOT_NULL(test, if_ep);
+	KUNIT_ASSERT_NOT_NULL(test, dpdev_ep);
+	glue_init_fini_fixture(g);
+	if_ep->dcp = &g->dcp;
+	if_ep->endpoint = DPTX_HDCP_ENDPOINT;
+	dpdev_ep->dcp = &g->dcp;
+	dpdev_ep->endpoint = DPDEV_ENDPOINT;
+	g->h.if_ep = if_ep;
+	g->h.dpdev_ep = dpdev_ep;
+
+	glue_teardown_log = &log;
+	kunit_activate_static_stub(test, dcp_hdcp_ep_teardown, glue_ep_teardown_stub);
+	dcp_hdcp_hib_reset(&g->dcp);
+	glue_teardown_log = NULL;
+
+	KUNIT_ASSERT_EQ(test, log.count, 2U);
+	KUNIT_EXPECT_TRUE(test, log.quiesce_only[0]);
+	KUNIT_EXPECT_TRUE(test, log.quiesce_only[1]);
+	KUNIT_EXPECT_NULL(test, g->h.if_ep);
+	KUNIT_EXPECT_NULL(test, g->h.dpdev_ep);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(g->dcp.hdcp), &g->h);
+	cancel_work_sync(&g->h.prop_work);
+
+	/* Safe no-op without HDCP state. */
+	g->dcp.hdcp = NULL;
+	dcp_hdcp_hib_reset(&g->dcp);
+}
+
 static const struct drm_connector *glue_t8132_ext_conn;
 
 static bool glue_is_t8132_ext_stub(const struct drm_connector *conn)
@@ -976,6 +1117,8 @@ static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_fini_keeps_endpoints_routed_during_shutdown),
 	KUNIT_CASE(glue_fini_quiesce_only_when_retained_or_stopped),
 	KUNIT_CASE(glue_flush_endpoints_drains_wq),
+	KUNIT_CASE(glue_hib_reset_clears_stale_services_and_reaccepts_ifaces),
+	KUNIT_CASE(glue_hib_reset_quiesces_owned_endpoints_without_shutdown),
 	KUNIT_CASE(glue_commit_and_check_skip_t8132_ext),
 	KUNIT_CASE(glue_run_without_relay_skips_stale_session),
 	KUNIT_CASE(glue_adopted_relay_gets_no_info_call),
