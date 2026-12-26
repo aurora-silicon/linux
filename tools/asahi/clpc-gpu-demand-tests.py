@@ -848,7 +848,7 @@ static void check_t8152_sustain(void) {
  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
  apple_clpc_cluster_step(&c, &cl, 80, 25);
  assert(cl.request[APPLE_CLPC_DCS] == 4 && cl.request[APPLE_CLPC_SOC] == 2);
- /* Upper-half burst outside low-power lifts on the first busy sample. */
+ /* Top-quartile burst outside low-power lifts on the first busy sample. */
  cl.streak = 0;
  apple_clpc_cluster_step(&c, &cl, 80, 75);
  assert(cl.request[APPLE_CLPC_DCS] == 7 && cl.request[APPLE_CLPC_SOC] == 4);
@@ -1158,7 +1158,7 @@ static void check_t8140_sustain(void) {
  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 2);
  assert(cl.request[APPLE_CLPC_SOC] == 0);
- /* Upper-half burst on T8140's 4-core E-cluster reaches DCS 4 / SOC 0. */
+ /* Top-quartile burst on T8140's 4-core E-cluster lifts on the first busy sample. */
  cl.streak = 0;
  apple_clpc_cluster_step(&c, &cl, 80, 75);
  assert(cl.request[APPLE_CLPC_DCS] == 4 && cl.request[APPLE_CLPC_SOC] == 0);
@@ -1289,7 +1289,7 @@ static void check_t6050_cold_wake(void) {
  struct apple_clpc c;
  u64 seeded;
 
- // Upper half: the first sample after the kick asks.
+ // Top quartile (75-100%): the first sample after the kick asks.
  cold_start(&c, 80, false);
  apple_clpc_sample(&c);
  assert(c.clusters[0].busy == 100 && c.clusters[0].streak == 1);
@@ -1297,6 +1297,21 @@ static void check_t6050_cold_wake(void) {
  // A wake left over from before the last sample never moves the baselines back.
  seeded = cold_wall[0]; atomic_set(&c.idle_armed, APPLE_CLPC_IDLE_WOKEN + 0);
  apple_clpc_seed_wake(&c); assert(cold_wall[0] == seeded);
+
+ // Third quartile (50-74%): a single 4 ms spike stays suppressed (while
+ // staying sampled on time) and lifts on the second consecutive busy sample.
+ cold_start(&c, 60, false);
+ apple_clpc_sample(&c);
+ assert(c.clusters[0].busy == 100 && c.clusters[0].streak == 1 && published == 0 && !queued_idle);
+ cold_busy_sample(&c);
+ assert(published == 0x25 && c.clusters[0].streak == 2 && c.last_reason == 1);
+ // A single q=2 spike followed by quiet resets without lifting.
+ cold_start(&c, 60, false);
+ apple_clpc_sample(&c);
+ assert(c.clusters[0].streak == 1 && published == 0 && !queued_idle);
+ fake_wall[0] += 4000; fake_idle[0] += 4000; fake_wall[1] += 4000; fake_idle[1] += 4000;
+ jiffies += 4; apple_clpc_sample(&c);
+ assert(published == 0 && c.clusters[0].streak == 0 && queued_idle);
 
  // Lower half: three busy samples, each queued on time while the cluster ramps.
  cold_start(&c, 20, false);
@@ -1609,6 +1624,9 @@ int main(void) {
                                                'if (q >= APPLE_CLPC_LEVELS / 2)')),
             ('lift-never', code.replace('if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))',
                                         'if (false)')),
+            ('q2-lifts-on-first-sample', code.replace('q == APPLE_CLPC_LEVELS - 1 ? 1U : 2U', '1U')),
+            ('q2-needs-full-sustain', code.replace('if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))',
+                                                   'if (q == APPLE_CLPC_LEVELS - 1 && !READ_ONCE(clpc->low_power))')),
             ('t8140-no-sustain', code.replace('\t.sustain = 3,\n\t.gpu_demand = true,', '\t.gpu_demand = true,')),
             ('t8140-ecluster-cap', code.replace('\t.sustain = 3,\n\t.gpu_demand = true,',
                                                 '\t.e_cluster_max_capacity = 720,\n\t.sustain = 3,\n\t.gpu_demand = true,')),

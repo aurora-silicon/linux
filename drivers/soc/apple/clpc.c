@@ -166,7 +166,10 @@ enum apple_clpc_rail {
  * @rail: PMC rail of the DCS and of the fabric
  * @sustain: consecutive busy samples before a cluster in the lower half of
  *	its range, or in the low-power profile, requests a state; 0 or 1 for
- *	the first. A cluster in the upper half asks on its first busy sample.
+ *	the first. Outside the low-power profile, a cluster not covered by
+ *	@e_cluster_max_capacity asks after two consecutive busy samples in the
+ *	third quartile (50-74%) and on its first busy sample in the top quartile
+ *	(75-100%).
  * @map: state of each rail for a busy cluster below 25, 50, 75 and 100
  *	percent of its maximum frequency
  * @e_cluster_max_capacity: opt-in upper bound on DT capacity-dmips-mhz for
@@ -1268,14 +1271,18 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 	q = min_t(unsigned int, level / (100 / APPLE_CLPC_LEVELS),
 		  APPLE_CLPC_LEVELS - 1);
 	/*
-	 * cpufreq takes a P-cluster to the upper half of its range for a burst,
-	 * not for background wakeups: such a cluster asks on its first busy
-	 * sample. Lower clocks, low-capacity E-clusters, and the low-power
-	 * profile keep the sustain streak.
+	 * cpufreq takes a P-cluster to the top quartile of its range for a
+	 * heavy burst, not for background wakeups: such a cluster asks on its
+	 * first busy sample. The third quartile (50-74%) still sees brief
+	 * mid-clock wakes that would otherwise hold the rails for HOLD_MS, so
+	 * require two consecutive busy samples (8 ms) there. Lower clocks,
+	 * low-capacity E-clusters, and the low-power profile keep the full
+	 * sustain streak.
 	 */
 	if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power)) {
 		if (!low_cap)
-			sustain = min(sustain, 1U);
+			sustain = min(sustain,
+				      q == APPLE_CLPC_LEVELS - 1 ? 1U : 2U);
 	}
 	if (busy < APPLE_CLPC_BUSY_PCT)
 		cl->streak = 0;
@@ -4968,7 +4975,8 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
  * A cluster below half of its range requests only after three busy samples
  * in a row (12 ms). At idle a single busy sample raised the floor about 60 %
  * of the time, from short bursts of background work; three in a row bring
- * that to about 11 %. A cluster in the upper half asks on its first sample.
+ * that to about 11 %. A P-cluster asks after two busy samples in the third
+ * quartile and on its first in the top quartile.
  * GPU demand bypasses the CPU streak and uses the board DT busy-share memory
  * states where present, or the qualified DCS 5 / fabric 2 states otherwise,
  * until publication/in-flight demand ends and HOLD_MS expires. GFX supplier
@@ -5142,9 +5150,10 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
  * T6050 (M5 Pro/Max): DCS states 0-6 on rail 0, fabric states 0-3 on rail 1.
  * The boot loader enables no agent on either rail, so without this floor
  * the DRAM controller and the fabric stay at state 0: CPU memcpy caps at
- * about 34 GB/s on the M5 Pro. A busy cluster in the upper half of its range
- * asks for DCS 5 and fabric 2 on its first busy sample; the lower half needs
- * three in a row (12 ms), as on T6040. macOS's CLPC votes from memory stalls instead, which
+ * about 34 GB/s on the M5 Pro. A busy cluster asks for DCS 5 and fabric 2 on
+ * its first busy sample in the top quartile and after two in a row (8 ms) in
+ * the third quartile; the lower half needs three in a row (12 ms), as on
+ * T6040. macOS's CLPC votes from memory stalls instead, which
  * this driver doesn't see (J714sAP, 26A428: no vote for one CPU-bound thread,
  * DCS 6 and fabric 2 for memcpy); DCS 5 and fabric 2 keep pointer chasing at
  * 110 ns against 300 ns at state 0. Without a DT GPU busy-share ladder, the
