@@ -76,6 +76,14 @@ instead, so that the trackers, which take the newest ``dist-<release>``, stay on
 ``main``. Pin it by hand. A branch without ``.github/kernel-dist`` is built with
 the script and configuration on ``main``.
 
+The ``kernel-dist-repackage`` workflow builds the package of every distribution
+from one archive and keeps them as artifacts of the run. That shows that the
+packaging accepts a kernel before it is pinned. Every ``kernel-dist`` run calls it
+with its own archive. Started by hand it takes a published kernel, by default the
+newest.
+The packages are not signed: each distribution builds, signs and publishes its
+own in its own repository.
+
 Contents of the archive, below ``kernel-dist-<release>/``:
 
 ===========================  ==================================================
