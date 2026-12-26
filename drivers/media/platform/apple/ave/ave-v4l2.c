@@ -539,6 +539,38 @@ static int ave_subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subsc
 	}
 }
 
+struct ave_src_buffer {
+	struct v4l2_m2m_buffer m2m;
+	bool force_key;
+};
+
+/*
+ * FORCE_KEY_FRAME applies to the next OUTPUT QBUF. Older frames may
+ * still be waiting for a slot, and vb2 can defer buf_queue until STREAMON.
+ * Snapshot before QBUF can schedule the worker. Both ioctls hold vdev_lock.
+ */
+static int ave_qbuf(struct file *file, void *priv, struct v4l2_buffer *b)
+{
+	struct ave_ctx *ctx = ave_file_to_ctx(file);
+	struct vb2_buffer *vb;
+	struct ave_src_buffer *src;
+	int ret;
+
+	if (!V4L2_TYPE_IS_OUTPUT(b->type))
+		return v4l2_m2m_ioctl_qbuf(file, priv, b);
+
+	vb = vb2_get_buffer(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx), b->index);
+	if (!vb || READ_ONCE(vb->state) != VB2_BUF_STATE_DEQUEUED)
+		return -EINVAL;
+
+	src = container_of(vb, struct ave_src_buffer, m2m.vb.vb2_buf);
+	src->force_key = ctx->force_key_frame;
+	ret = v4l2_m2m_ioctl_qbuf(file, priv, b);
+	if (!ret)
+		ctx->force_key_frame = false;
+	return ret;
+}
+
 static const struct v4l2_ioctl_ops ave_ioctl_ops = {
 	.vidioc_querycap = ave_querycap,
 	.vidioc_enum_fmt_vid_cap = ave_enum_fmt_cap,
@@ -557,7 +589,7 @@ static const struct v4l2_ioctl_ops ave_ioctl_ops = {
 
 	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
-	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
+	.vidioc_qbuf = ave_qbuf,
 	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
 	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
@@ -600,7 +632,7 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 
 		if (!fw || !fw->process[codec - 1].force_key)
 			return -EOPNOTSUPP;
-		WRITE_ONCE(ctx->force_key_frame, true);
+		ctx->force_key_frame = true;
 		break;
 	}
 	case V4L2_CID_MPEG_VIDEO_B_FRAMES:
@@ -1287,7 +1319,7 @@ static int ave_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *d
 	src->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	src->io_modes = VB2_MMAP | VB2_DMABUF;
 	src->drv_priv = ctx;
-	src->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	src->buf_struct_size = sizeof(struct ave_src_buffer);
 	src->ops = &ave_qops;
 	src->mem_ops = &ave_vb2_memops;
 	src->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
@@ -1434,7 +1466,8 @@ static int ave_encode_one(struct ave_ctx *ctx)
 	if (!ret)
 		ret = ave_cmd_process(ctx, slot, src, input_y, input_uv,
 				      READ_ONCE(ctx->bitrate),
-				      xchg(&ctx->force_key_frame, false), last);
+				      container_of(src, struct ave_src_buffer, m2m.vb)->force_key,
+				      last);
 	if (ret) {
 		v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);
 		return ret;
