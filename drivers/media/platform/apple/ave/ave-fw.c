@@ -794,6 +794,15 @@ static int ave_fw_map_extra0(struct ave_dev *ave)
 void ave_fw_remove(struct ave_dev *ave)
 {
 	ave_fw_release_boot(ave);
+	/*
+	 * The copy taken at probe is the only clean DATA left once the
+	 * firmware has run. Write it back before dropping it, so that the
+	 * next probe (a module reload) finds DATA as the loader left it.
+	 * Callers get here only with the coprocessor off, as before a start.
+	 */
+	if (ave->data_pristine && ave->data_dirty && ave_fw_restore_data(ave))
+		dev_warn(ave->dev,
+			 "firmware DATA not restored; probing again needs a reboot\n");
 	vfree(ave->data_pristine);
 	ave->data_pristine = NULL;
 }
