@@ -298,13 +298,22 @@ pass on the kernel command line:
 - **FileVault SEP ANS root:** `aurora.sep.ans.uuid=<UUID> aurora.sep.ans.name=root`
 - **Software LUKS2 root with SEP verified-boot unlock:** `aurora.sep.luks.uuid=<UUID> aurora.sep.luks.name=root`
 
-Both hooks run the installed `aurora-sep-luks open` for ANS and software
-LUKS2, and call `aurora-sep-luks lock-unseal` right after unlocking (or
-falling back to passphrase) and before any emergency shell or failing exit.
-They share the same PIN prompt and key derivation. Rebuild the
-initramfs after upgrading the tool. Keep the PIN out of the image and the
-kernel command line. Use a terminal for PIN entry and retain a passphrase
-or recovery key for fallback.
+Both hooks bundle the Mac's read-only SEP key store copies (`0600`) and
+`64-aurora-sep-store.rules`, override dracut's default `omit_drivers` for
+`apple_sep` only when the target kernel supports `keystore_only`, wait for
+`/dev/disk/by-id/aurora-sep-store`, and load `apple_sep` strictly with
+`keystore_only=1` (and only when an encrypted root or staged conversion needs
+it) so Touch ID attach on the real root is preserved and zero xART writes
+occur in initrd. On dracut, `aurora-sep-luks.service` runs before
+`dracut-initqueue.service` with `TimeoutStartSec=infinity` and `KeyringMode=shared`,
+and when Plymouth is active it uses `aurora-sep-luks open --no-fallback --no-prompt`
+with `systemd-ask-password` for SEP Policy PIN and passphrase/recovery prompts
+so nothing blocks behind a graphical splash. Both hooks call
+`aurora-sep-luks lock-unseal` right after unlocking (or falling back to
+passphrase) and before any emergency shell or failing exit. Rebuild the
+initramfs after upgrading the tool or re-provisioning `/var/lib/aurora-sep-*.bin`.
+Keep the PIN out of the image and the kernel command line. Use a terminal or
+Plymouth prompt for PIN entry and retain a passphrase or recovery key for fallback.
 
 ## Threat model and security boundaries
 

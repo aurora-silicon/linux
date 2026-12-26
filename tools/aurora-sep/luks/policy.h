@@ -82,7 +82,7 @@ bool policy_has_verified_tokens(struct crypt_device *cd);
 
 /* Try verified-boot tokens only. Returns a negative errno on failure. */
 int policy_try_unlock_volume_key(struct crypt_device *cd, const char *pin_file,
-				 uint8_t *vk, size_t *vk_len);
+				 bool no_prompt, uint8_t *vk, size_t *vk_len);
 
 int cmd_enroll(const struct policy_enroll_options *options);
 int cmd_unenroll(const struct policy_unenroll_options *options);

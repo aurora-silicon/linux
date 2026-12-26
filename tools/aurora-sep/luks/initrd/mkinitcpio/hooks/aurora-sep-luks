@@ -2,6 +2,48 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # mkinitcpio runtime hook for SEP verified-boot LUKS2 / FileVault ANS root unlock and staged migration.
 
+_aurora_load_sep_initrd() {
+	local line
+
+	if [ -e /sys/module/apple_sep ]; then
+		return 0
+	fi
+
+	case "$(modinfo -F parm apple_sep 2>/dev/null)" in
+	*keystore_only:*) ;;
+	*)
+		echo "aurora-sep-luks: apple_sep lacks keystore_only; skipping early SEP attach" >&2
+		return 0
+		;;
+	esac
+
+	udevadm wait --timeout=10 /dev/disk/by-id/aurora-sep-store 2>/dev/null || \
+		udevadm settle --timeout=10 2>/dev/null || true
+
+	modprobe -q apple_sep keystore_only=1 2>/dev/null || true
+
+	if [ -e /sys/module/apple_sep ] && [ -r /usr/lib/aurora-sep/initrd-keystore.sha256 ] && \
+	   [ ! -s /run/aurora-sep/initrd-keystore.sha256 ]; then
+		if mkdir -p /run/aurora-sep 2>/dev/null; then
+			while IFS= read -r line; do
+				printf '%s\n' "$line"
+			done </usr/lib/aurora-sep/initrd-keystore.sha256 \
+				>/run/aurora-sep/initrd-keystore.sha256 || true
+		fi
+	fi
+}
+
+_aurora_load_modules() {
+	_aurora_load_sep_initrd
+	# apple_sep_ans depends on apple_sep; never let it auto-pull apple_sep
+	# without keystore_only=1.
+	if [ -e /sys/module/apple_sep ]; then
+		modprobe -q apple_sep_ans 2>/dev/null || true
+	fi
+	modprobe -q dm_inlinecrypt 2>/dev/null || true
+	modprobe -q dm_crypt 2>/dev/null || true
+}
+
 _aurora_sep_unlock() {
 	local vol_uuid="$1" vol_name="$2" allow_discards="$3"
 	local dev="/dev/disk/by-uuid/$vol_uuid" i=0
@@ -37,6 +79,7 @@ _aurora_stage_failed() {
 _aurora_execute_stage() {
 	local boot="$1" line decrypt=""
 
+	_aurora_load_modules
 	while IFS= read -r line; do
 		[ "$line" != action=disable-root ] || decrypt=yes
 	done < "$boot/aurora-sep-luks/stage.conf"
@@ -63,11 +106,6 @@ run_hook() {
 		esac
 	done
 
-	modprobe -q apple_sep 2>/dev/null || true
-	modprobe -q apple_sep_ans 2>/dev/null || true
-	modprobe -q dm_inlinecrypt 2>/dev/null || true
-	modprobe -q dm_crypt 2>/dev/null || true
-
 	mkdir -p "$mnt" || _aurora_stage_failed
 	if [ -f /boot/aurora-sep-luks/stage.conf ]; then
 		_aurora_execute_stage /boot
@@ -93,6 +131,10 @@ run_hook() {
 		done
 	fi
 	rmdir "$mnt" 2>/dev/null || true
+
+	if [ -n "$ans_uuid" ] || [ -n "$luks_uuid" ]; then
+		_aurora_load_modules
+	fi
 
 	if [ -n "$ans_uuid" ]; then
 		if ! _aurora_sep_unlock "$ans_uuid" "$ans_name" "$allow_discards"; then

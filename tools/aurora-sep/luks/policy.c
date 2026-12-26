@@ -946,7 +946,7 @@ out:
 }
 
 int policy_try_unlock_volume_key(struct crypt_device *cd, const char *pin_file,
-				 uint8_t *vk, size_t *vk_len)
+				 bool no_prompt, uint8_t *vk, size_t *vk_len)
 {
 	int max_tok = crypt_token_max(CRYPT_LUKS2);
 	struct passphrase pin = {};
@@ -967,7 +967,7 @@ int policy_try_unlock_volume_key(struct crypt_device *cd, const char *pin_file,
 		*vk_len = cap;
 		ret = unlock_policy_token(cd, &tok, pin_file ? &pin : NULL, vk, vk_len);
 		/* Only prompt after the kernel has checked the boot policy. */
-		if (ret == -ENOANO && tok.has_pin && !pin_file) {
+		if (ret == -ENOANO && tok.has_pin && !pin_file && !no_prompt) {
 			for (int tries = 0; tries < 3; tries++) {
 				struct passphrase entered = {};
 
@@ -1650,7 +1650,7 @@ int cmd_enroll(const struct policy_enroll_options *options)
 	}
 	if (!preserve_pin || unseal_locked || options->key_file)
 		ret = get_volume_key_opts(cd, options->key_file, NULL, !unseal_locked,
-					  false, vk, &vk_len, NULL);
+					  false, false, vk, &vk_len, NULL);
 	if (ret || vk_len != vk_size) {
 		complain("%s: cannot unlock volume to add SEP policy keyslot", options->device);
 		status = EXIT_PASSPHRASE;
@@ -1882,7 +1882,8 @@ int cmd_recovery_key(const struct policy_recovery_options *options)
 	if (!vk)
 		goto out;
 	vk_len = vk_size;
-	ret = get_volume_key_opts(cd, options->key_file, NULL, false, false, vk, &vk_len, NULL);
+	ret = get_volume_key_opts(cd, options->key_file, NULL, false, false, false,
+				  vk, &vk_len, NULL);
 	if (ret || vk_len != vk_size) {
 		complain("%s: cannot unlock volume to add recovery key", options->device);
 		status = EXIT_PASSPHRASE;
@@ -2046,6 +2047,10 @@ int cmd_lock_unseal(void)
 {
 	int ret = sep_policy_lock_unseal();
 
+	if (ret == -ENOENT &&
+	    access("/etc/initrd-release", F_OK) == 0 &&
+	    access("/sys/module/apple_sep", F_OK) != 0)
+		return EXIT_SUCCESS;
 	if (ret) {
 		complain("cannot latch SEP policy unseal: %s", policy_why(ret));
 		return EXIT_ENCLAVE;
