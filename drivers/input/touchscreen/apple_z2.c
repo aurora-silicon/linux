@@ -478,6 +478,26 @@ static int apple_z2_probe(struct spi_device *spi)
 	return 0;
 }
 
+/*
+ * The controller is reset with fingers possibly down. The rebooted firmware
+ * never reports those fingers lifted, so release their slots here.
+ */
+static void apple_z2_release_touches(struct apple_z2 *z2)
+{
+	struct input_dev *input = z2->input_dev;
+	int slot;
+
+	if (!input || !input->mt)
+		return;
+
+	for (slot = 0; slot < input->mt->num_slots; slot++) {
+		input_mt_slot(input, slot);
+		input_mt_report_slot_inactive(input);
+	}
+	input_mt_sync_frame(input);
+	input_sync(input);
+}
+
 static void apple_z2_shutdown(struct spi_device *spi)
 {
 	struct apple_z2 *z2 = spi_get_drvdata(spi);
@@ -488,6 +508,7 @@ static void apple_z2_shutdown(struct spi_device *spi)
 	}
 	gpiod_direction_output(z2->reset_gpio, 1);
 	WRITE_ONCE(z2->booted, false);
+	apple_z2_release_touches(z2);
 }
 
 static int apple_z2_suspend(struct device *dev)
