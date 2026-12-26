@@ -1085,18 +1085,19 @@ impl Manager {
     pub(crate) fn prepare_scene(&mut self, ordinal: u64) -> Result<usize> {
         let scene = self.scenes.select(ordinal)?;
         let offset = self.layout.scenes + scene * size_of::<fw::Scene>();
-        let entry = self.graph.pointer(offset, size_of::<fw::Scene>())?;
+        let used = self
+            .graph
+            .word(offset + core::mem::offset_of!(fw::Scene, used))?;
+        let generation = self
+            .graph
+            .pointer(offset + core::mem::offset_of!(fw::Scene, generation), 8)?;
         let id = self
             .graph
             .word(core::mem::offset_of!(fw::State, buffer_id))?;
-        // SAFETY: The complete scene entry was bounds-checked above.
+        used.store(0, Ordering::Relaxed);
+        // SAFETY: The complete packed field was checked before any write.
         // This scene is exclusively retained or still unclaimed.
-        unsafe {
-            fw::reset_scene(
-                &mut *entry.cast::<[u8; size_of::<fw::Scene>()]>(),
-                self.generation,
-            );
-        }
+        unsafe { generation.cast::<u64>().write_unaligned(self.generation) };
         id.store(u32::from(self.buffer_id), Ordering::Relaxed);
         fence(Ordering::SeqCst);
         Ok(scene)

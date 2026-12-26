@@ -124,31 +124,7 @@ static_assert!(core::mem::offset_of!(Graph, blocks) == BLOCK_TABLE);
 static_assert!(core::mem::offset_of!(State, cluster_affinity) == 0x10);
 static_assert!(core::mem::offset_of!(State, block_table) == 0x44);
 static_assert!(core::mem::offset_of!(State, discard) == 0x84);
-static_assert!(core::mem::offset_of!(Scene, unk_10) == 0x10);
-static_assert!(core::mem::offset_of!(Scene, scratch) == 0x28);
-static_assert!(core::mem::offset_of!(Scene, unk_30) == 0x30);
-static_assert!(core::mem::offset_of!(Scene, statistics) == 0x40);
-static_assert!(core::mem::offset_of!(Scene, used) == 0x48);
 static_assert!(core::mem::offset_of!(Scene, generation) == 0x4c);
-static_assert!(core::mem::offset_of!(Scene, unk_54) == 0x54);
-
-/// Resets the firmware-mutable fields of one `0x80`-byte parameter-buffer scene
-/// entry while preserving the four host-initialized static pointers
-/// (`metric_client`, `metric_fw`, `scratch`, `statistics`).
-///
-/// Firmware writes per-render state into `+0x10` (scene page count), `+0x48`
-/// (`used`), and `+0x54` (bit 3 = `0x08`, partial-render flag). Leaving that
-/// state behind across scene slot reuse causes the next overflowing render on
-/// the same slot to dispatch the partial-reload path instead of clearing.
-#[inline]
-pub(crate) fn reset_scene(scene: &mut [u8; size_of::<Scene>()], generation: u64) {
-    scene[core::mem::offset_of!(Scene, unk_10)..core::mem::offset_of!(Scene, scratch)].fill(0);
-    scene[core::mem::offset_of!(Scene, unk_30)..core::mem::offset_of!(Scene, statistics)].fill(0);
-    scene[core::mem::offset_of!(Scene, used)..core::mem::offset_of!(Scene, generation)].fill(0);
-    scene[core::mem::offset_of!(Scene, generation)..core::mem::offset_of!(Scene, unk_54)]
-        .copy_from_slice(&generation.to_le_bytes());
-    scene[core::mem::offset_of!(Scene, unk_54)..].fill(0);
-}
 
 /// The same metrics storage in the firmware and application address spaces.
 #[derive(Clone, Copy, Default)]
