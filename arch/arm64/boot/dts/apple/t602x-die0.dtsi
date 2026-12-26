@@ -453,7 +453,7 @@
 			compatible = "apple,smc-hwmon";
 		};
 
-		rtc {
+		smc_rtc: rtc {
 			compatible = "apple,smc-rtc";
 			nvmem-cells = <&rtc_offset>;
 			nvmem-cell-names = "rtc_offset";
