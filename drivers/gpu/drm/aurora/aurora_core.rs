@@ -20704,9 +20704,57 @@ mod tests {
             tbl.slot(4) => IdleFlSlot::Inactive,
         );
 
+        /* clear_non_posting clears Armed/Queued/Posted while preserving Posting exclusion. */
+        let e5 = entry(10, 11, 15, 7, 9, 9);
+        let e6 = entry(12, 13, 17, 8, 12, 12);
+        let e7 = entry(14, 15, 19, 9, 15, 15);
+        let e8 = entry(16, 17, 21, 10, 18, 18);
+        tbl.arm(5, e5);
+        tbl.arm(6, e6);
+        tbl.arm(7, e7);
+        tbl.arm(8, e8);
+        checks!(tbl.queue_armed_if(|q| q == 11 || q == 13 || q == 15));
+        eqs!(
+            tbl.begin_next_queued() => Some((5, e5)),
+            tbl.begin_next_queued() => Some((6, e6)),
+        );
+        tbl.finish_posting(5, Some(77));
+        /* Slot 5: Posted, Slot 6: Posting, Slot 7: Queued, Slot 8: Armed. */
+        tbl.clear_non_posting();
+        eqs!(
+            tbl.slot(5) => IdleFlSlot::Inactive,
+            tbl.slot(6) => IdleFlSlot::Posting,
+            tbl.slot(7) => IdleFlSlot::Inactive,
+            tbl.slot(8) => IdleFlSlot::Inactive,
+            tbl.begin_next_queued() => None,
+            tbl.claim_fast(6) => IdleFlClaim::WaitPosting,
+            tbl.slot(6) => IdleFlSlot::Posting,
+        );
+        checks!(tbl.has_pending());
+        tbl.finish_posting(6, None);
+        checks!(!tbl.has_pending());
+        eqs!(
+            tbl.slot(6) => IdleFlSlot::Inactive,
+            tbl.claim_fast(6) => IdleFlClaim::StillActive,
+        );
+
+        /* Posting that published before fail-stop still clears cleanly via clear_slot. */
+        tbl.arm(6, e6);
+        checks!(tbl.queue_armed_if(|q| q == 13));
+        eqs!(tbl.begin_next_queued() => Some((6, e6)));
+        tbl.clear_non_posting();
+        eqs!(tbl.claim_fast(6) => IdleFlClaim::WaitPosting);
+        tbl.finish_posting(6, Some(99));
+        eqs!(tbl.slot(6) => IdleFlSlot::Posted { posted_seq: 99 });
+        tbl.clear_slot(6);
+        eqs!(
+            tbl.slot(6) => IdleFlSlot::Inactive,
+            tbl.claim_fast(6) => IdleFlClaim::StillActive,
+        );
+
         /* clear_slot and clear_all reset slots cleanly. */
         tbl.arm(1, entry(2, 3, 2, 1, 3, 3));
-        tbl.arm(5, entry(10, 11, 15, 7, 9, 9));
+        tbl.arm(5, e5);
         tbl.clear_slot(1);
         eqs!(tbl.slot(1) => IdleFlSlot::Inactive);
         tbl.clear_all();
