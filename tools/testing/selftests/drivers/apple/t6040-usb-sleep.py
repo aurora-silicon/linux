@@ -270,7 +270,8 @@ static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
 struct usb_role_switch { struct dwc3_apple *data; };
 static struct usb_role_switch sw = { .data = &A };
 #define usb_role_switch_get_drvdata(sw) ((sw)->data)
-#define dwc3_apple_init(a, s) (assert(0), -EINVAL)
+static bool live_start;
+#define dwc3_apple_init(a, s) (assert(live_start), dwc3_apple_start_after_sleep(a, s))
 static bool router_present;
 static unsigned tunnel_requests;
 static bool apple_t6050_sleep_described(void) { return router_present; }
@@ -378,8 +379,11 @@ static int dwc3_apple_exit(struct dwc3_apple *a)
     a->dwc.xhci = NULL; a->state = DWC3_APPLE_NO_CABLE;
     return 0;
 }
+static bool fail_start;
 static int dwc3_apple_start_after_sleep(struct dwc3_apple *a, enum dwc3_apple_state s)
 {
+    if (fail_start)
+        return -EIO;
     hw.usb2 = true; hw.core_reset = false; hw.guid = 0;
     T.powered = T.usb3_on = T.usb3_pipe = T.dwc3_running = true;
     if (!T.dp_up && !(T.dp_alt && !T.dp_two_lanes))
@@ -688,7 +692,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..35");
+    puts("TAP version 13\n1..37");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -1517,6 +1521,44 @@ int main(void)
     if (dwc3_apple_suspend(&glue_dev) != -EIO || !hw.core_reset || lost)
         failed = true;
     result(35, "a failed T6050 sleep can leave the host in reset");
+    /* Reset release succeeds but the following host start fails. */
+    for (int wake = 0; wake < 2; wake++) {
+        plug_hub(false);
+        A.sleep_phase = DWC3_APPLE_SLEEP_PREPARED;
+        A.dev->wakeup = wake;
+        A.sleep_dead = T.sleep_reset = hw.core_reset = true;
+        fail_start = true;
+        scoped_guard(mutex, &A.lock) {
+            if (dwc3_apple_recover(&A) != -EIO)
+                failed = true;
+        }
+        fail_start = false;
+        if (!A.sleep_stopped || A.sleep_dead || A.dwc.xhci)
+            failed = true;
+        live_start = true;
+        A.sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+        if (dwc3_usb_role_switch_get(&sw) != USB_ROLE_HOST ||
+            dwc3_usb_role_switch_set(&sw, USB_ROLE_HOST) || A.sleep_stopped ||
+            A.dwc.xhci != &xhci || A.dev->wakeup != wake || A.lock)
+            failed = true;
+        live_start = false;
+        if (dwc3_usb_role_switch_set(&sw, USB_ROLE_NONE) || A.dwc.xhci ||
+            dwc3_usb_role_switch_get(&sw) != USB_ROLE_NONE || A.sleep_stopped || A.lock)
+            failed = true;
+    }
+    result(36, "a live host request retries a failed start without another sleep");
+    /* The port controller checks the current role before sending an unplug. */
+    plug_hub(false);
+    A.sleep_phase = DWC3_APPLE_SLEEP_PREPARED;
+    assert(!dwc3_usb_role_switch_set(&sw, USB_ROLE_NONE));
+    assert(dwc3_usb_role_switch_get(&sw) == USB_ROLE_NONE);
+    A.sleep_dead = T.sleep_reset = hw.core_reset = true;
+    A.sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+    if (dwc3_usb_role_switch_get(&sw) != USB_ROLE_HOST ||
+        dwc3_usb_role_switch_set(&sw, USB_ROLE_NONE) || A.dwc.xhci ||
+        A.sleep_dead || A.sleep_role_pending || lost != 1 || A.lock)
+        failed = true;
+    result(37, "a deferred unplug cannot hide the old host after a failed wake");
     return any_failed;
 }
 '''
@@ -1574,6 +1616,7 @@ def main():
     program += block(states, "enum dwc3_apple_state {") + USB_MOCKS + GLUE_MOCKS
     program += functions(states, ["dwc3_apple_state_for_role"])
     program += functions(glue, [
+        "dwc3_apple_role_set", "dwc3_apple_role_get",
         "dwc3_usb_role_switch_set", "dwc3_apple_role_locked", "dwc3_usb_role_switch_get",
         "dwc3_apple_sleep_role",
         "dwc3_apple_tunnel_keep", "dwc3_apple_tunnel_resume",
@@ -1589,7 +1632,6 @@ def main():
         "dwc3_apple_sleep_prepare_work", "dwc3_apple_pm_prepare", "dwc3_apple_suspend",
     ])
     program += functions(glue, ["dwc3_apple_ss_check"])
-    program += "#undef dwc3_apple_init\n#define dwc3_apple_init(a,s) dwc3_apple_start_after_sleep(a,s)\n"
     program += functions(glue, ["dwc3_apple_hub_present", "dwc3_apple_hub_check"])
     program += DISPLAY_MOCKS
     program += functions(fabric, ["dcp_typec_route_phy_on", "dcp_typec_route_phy_off",
@@ -1603,6 +1645,10 @@ def main():
     program += TESTS
 
     mutants = {
+        "swallow-live-role": ("if (appledwc->sleep_stopped)\n\t\tappledwc->sleep_state = dwc3_apple_state_for_role(role);",
+                              "if (appledwc->sleep_stopped) return 0;", "not ok 36 "),
+        "stale-unplug": ("sleep_active && appledwc->sleep_role_pending ?",
+                         "(void)sleep_active, appledwc->sleep_role_pending ?", "not ok 37 "),
         "drop-early-role": ("appledwc->sleep_tunnel_role = dwc3_apple_role_locked(appledwc);",
                             "appledwc->sleep_tunnel_role = USB_ROLE_HOST;", "not ok 27 "),
         "forget-queued-role": ("appledwc->sleep_tunnel_pending = true;", "", "not ok 26 "),
