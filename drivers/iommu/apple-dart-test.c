@@ -3211,6 +3211,9 @@ static void apple_dart_test_t8132_dcp_handoff(struct kunit *test)
 	KUNIT_EXPECT_EQ(test,
 			apple_dart_classify_t8132_dcp(APPLE_DART_T8132_DCP_INT_FW, &np),
 			APPLE_DART_T8132_DCP_MODE_REFUSED);
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_classify_t8132_dcp(APPLE_DART_T8132_DCP_INT_DISP, &np),
+			APPLE_DART_T8132_DCP_MODE_REFUSED);
 
 	/* External DCP: dcpext-firmware-ready=1 without clocks -> borrowed M4 path. */
 	prop_compat.value = (void *)ext_compat;
@@ -3270,6 +3273,27 @@ static void apple_dart_test_t8132_dcp_handoff(struct kunit *test)
 			apple_dart_classify_t8132_dcp(APPLE_DART_T8132_DCP_EXT_FW, &np),
 			APPLE_DART_T8132_DCP_MODE_V27_MIRROR);
 	KUNIT_EXPECT_FALSE(test, apple_dart_dcp_firmware(&np));
+}
+
+/*
+ * A T8132 display frontend is offered by the status of the node its alias
+ * names. No other property is needed: apple,j713-inherited-mappings is only
+ * for older kernels.
+ */
+static void apple_dart_test_t8132_frontend_enabled(struct kunit *test)
+{
+	struct property okay = { .name = "status", .value = "okay", .length = sizeof("okay") };
+	struct property disabled = {
+		.name = "status", .value = "disabled", .length = sizeof("disabled"),
+	};
+	struct device_node node = { .properties = &okay };
+	struct device_node other = { .properties = &okay };
+
+	KUNIT_EXPECT_TRUE(test, apple_dart_frontend_enabled(&node, &node));
+	KUNIT_EXPECT_FALSE(test, apple_dart_frontend_enabled(&other, &node));
+	KUNIT_EXPECT_FALSE(test, apple_dart_frontend_enabled(&node, NULL));
+	node.properties = &disabled;
+	KUNIT_EXPECT_FALSE(test, apple_dart_frontend_enabled(&node, &node));
 }
 
 /*
@@ -5765,6 +5789,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_firmware_roots),
 	KUNIT_CASE(apple_dart_test_t8132_fw_mirror_selection),
 	KUNIT_CASE(apple_dart_test_t8132_dcp_handoff),
+	KUNIT_CASE(apple_dart_test_t8132_frontend_enabled),
 	KUNIT_CASE(apple_dart_test_fw_mirror_prot),
 	KUNIT_CASE(apple_dart_test_fw_resv_regions_pm_guard),
 	KUNIT_CASE(apple_dart_test_four_level_live_import),

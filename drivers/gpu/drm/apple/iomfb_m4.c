@@ -879,8 +879,7 @@ static int dcp_m4_create_piodma(struct iomfb_m4 *dcp)
 
 	node = of_get_child_by_name(dcp->dev->of_node, "piodma");
 	alias = of_find_node_by_path("disp0_piodma");
-	if (!node || node != alias || !of_device_is_available(node) ||
-	    !of_property_read_bool(node, "apple,j713-inherited-mappings"))
+	if (!node || node != alias || !of_device_is_available(node))
 		goto out;
 	existing = of_find_device_by_node(node);
 	if (existing) {
