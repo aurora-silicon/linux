@@ -2838,7 +2838,7 @@ mod tests {
                 }
             };
             for qid in 32..64u32 {
-                let lay = CLay::new(is_m5, qid);
+                let lay = ok!(CLay::new_for_spec(is_m5, false, false, 2, 0, 0, qid));
                 check(&lay.client_ranges(), &lay.lower_ranges());
                 eqs!(lay.pinned_bytes() => ckib * 1024);
             }
@@ -8141,7 +8141,10 @@ mod tests {
         };
         for is_m5 in [false, true] {
             for qid in 32..64u32 {
-                let (lay, mut k) = (queue::SksmComputeLayout::new(is_m5, qid), KVec::new());
+                let lay = ok!(queue::SksmComputeLayout::new_for_spec(
+                    is_m5, false, false, 2, 0, 0, qid,
+                ));
+                let mut k = KVec::new();
                 for m in CM.iter().filter(|m| !m.bulk) {
                     ok!(k.push(lay.range(m.obj), GFP_KERNEL));
                 }
@@ -8161,7 +8164,8 @@ mod tests {
         }
         /* 4-cluster non-M5 SKSM (T6041) 0x80000 operand state stays disjoint from CompObj::Pool. */
         for qid in 32..64u32 {
-            let lay = queue::SksmComputeLayout::new_for_clusters(false, true, 4, qid);
+            let lay =
+                ok!(queue::SksmComputeLayout::new_for_spec(false, true, false, 4, 0, 0, qid));
             let mut k = KVec::new();
             for m in CM.iter().filter(|m| !m.bulk) {
                 ok!(k.push(lay.range(m.obj), GFP_KERNEL));
@@ -9352,13 +9356,14 @@ mod tests {
         let arena = vm::M5_CANONICAL_RESV_END - target::M5_POOL_ARENA_START;
         let bof = |b, n| ok!(ok!(PoolGeometry::g17s(b, n)).backing_bytes());
         let (full_pro, full_max, def_u) = (bof(j714, 0x400), bof(j716c, 0x400), bof(ultra, DEF_B));
+        let comp = ok!(queue::SksmComputeLayout::new_for_spec(true, false, false, 2, 0, 0, 32));
         eqs!(
             full_pro => 0x80_0000 + 0x4000 + 0x1_0000_0000,
             full_max => 0x100_0000 + 0x4000 + 0x2_0000_0000,
             bof(j714, DEF_B) => 0x80_0000 + 0x4000 + 8 * 0x40_0000,
             bof(j716c, DEF_B) => 0x100_0000 + 0x4000 + 8 * 0x80_0000,
             def_u => 0x3f_f000 * 8 + 0x4000 + 8 * 0x100_0000,
-            queue::SksmComputeLayout::new(true, 32).pinned_bytes() => bof(chip::m5_board(), DEF_B),
+            comp.pinned_bytes() => bof(chip::m5_board(), DEF_B),
         );
         checks!(
             full_pro as u64 * 8 <= arena, full_max as u64 * 4 <= arena,
@@ -14239,7 +14244,7 @@ mod tests {
         let mut pb = [0xffu8; 0x80];
         cmd::encode_sksm_pointer_block_v25g83(&mut pb);
         check_words!(rd32, &pb; 0x40 => 0, 0x50 => 0, 0x60 => cmd::SKSM_ITEM_RING_ENTRIES);
-        let clay = queue::SksmComputeLayout::new_for(false, true, 32);
+        let clay = ok!(queue::SksmComputeLayout::new_for_spec(false, true, false, 2, 0, 0, 32));
         let ((op_va, op_sz), (cpool_va, _)) =
             (clay.range(queue::CompObj::Operand), clay.range(queue::CompObj::Pool));
         let rlay = queue::SksmRenderLayout::new_for(cmd::PbLayout::new(false, 24 << 30), true, 0);
@@ -18734,8 +18739,9 @@ mod tests {
         checks!(!v::v26b123_check_aon_keys(&aon_tbl));
 
         /* 4-cluster compute operand layout (0x80000) stays disjoint from Pool and next slot. */
-        let clay = queue::SksmComputeLayout::new_for_clusters(false, true, 4, 32);
-        let clay_next = queue::SksmComputeLayout::new_for_clusters(false, true, 4, 33);
+        let layout =
+            |qid| queue::SksmComputeLayout::new_for_spec(false, true, false, 4, 0, 0, qid);
+        let (clay, clay_next) = (ok!(layout(32)), ok!(layout(33)));
         let (op_va, op_sz) = clay.range(queue::CompObj::Operand);
         let (pool_va, pool_sz) = clay.range(queue::CompObj::Pool);
         let (next_va, _) = clay_next.range(queue::CompObj::KickRing);
