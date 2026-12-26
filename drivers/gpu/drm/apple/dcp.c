@@ -15713,6 +15713,24 @@ static void dcp_s2r_dark_finish(struct apple_dcp *dcp)
 	dcp_s2r_restart_done(dcp, ret);
 }
 
+/*
+ * An external display processor that has crashed cannot take its sleep calls, and the SoC
+ * cannot power down around it.
+ */
+static bool dcp_s2r_ext_crashed(struct apple_dcp *dcp)
+{
+	return dcp->hw.external_processor && !dcp->ext272 && READ_ONCE(dcp->crashed) &&
+	       !dcp_ext_idle_failed_dark(dcp);
+}
+
+/* Asked by pm_suspend() first: the sleep then goes to s2idle, not refused below. */
+static bool dcp_s2r_vetoes_deep(struct device *dev)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	return dcp && dcp_s2r_ext_crashed(dcp);
+}
+
 static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
 	struct apple_dcp *dcp = container_of(nb, struct apple_dcp, s2r_pm_nb);
@@ -15733,14 +15751,12 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 			dcp_ext_idle_kick(dcp);
 	}
 	/*
-	 * An external display processor that has crashed cannot take its sleep calls, and
-	 * the SoC cannot power down around it: the sleep is refused here, before the tasks
-	 * freeze and before any device or port controller is told of it, so nothing has to be
-	 * brought back. The processor stays as it is until a reboot.
+	 * A deep sleep that didn't ask dcp_s2r_vetoes_deep(), or a crash since: it is refused
+	 * here, before the tasks freeze and before any device or port controller is told of
+	 * it, so nothing has to be brought back. The processor stays as it is until a reboot.
 	 */
-	if (action == PM_SUSPEND_PREPARE && dcp->hw.external_processor &&
-	    !pm_suspend_default_s2idle() && !pm_suspend_no_platform() &&
-	    READ_ONCE(dcp->crashed) && !dcp_ext_idle_failed_dark(dcp)) {
+	if (action == PM_SUSPEND_PREPARE && !pm_suspend_default_s2idle() &&
+	    !pm_suspend_no_platform() && dcp_s2r_ext_crashed(dcp)) {
 		dev_warn(dcp->dev, "the external display processor has crashed: sleep refused before anything is stopped (a reboot brings it back)\n");
 		return notifier_from_errno(-EBUSY);
 	}
@@ -15767,6 +15783,11 @@ int dcp_s2r_pm_register(struct apple_dcp *dcp)
 	if (!dcp_s2r_ext_capable(dcp) && !dcp->hw.external_processor &&
 	    !dcp->ext272)
 		return 0;
+	if (dcp->hw.external_processor && !dcp->ext272) {
+		ret = devm_apple_sleep_deep_veto(dcp->dev, dcp_s2r_vetoes_deep);
+		if (ret)
+			return ret;
+	}
 	dcp->s2r_pm_nb.notifier_call = dcp_s2r_pm_notify;
 	ret = register_pm_notifier(&dcp->s2r_pm_nb);
 	if (ret)

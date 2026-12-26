@@ -1266,6 +1266,37 @@ static void dcp_s2r_pipe_off_since_start(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
 }
 
+/*
+ * A crashed external processor turns a deep sleep into s2idle, and the notifier lets that
+ * s2idle through. It still refuses a deep sleep that comes past the veto.
+ */
+static void dcp_s2r_crashed_ext_sleeps_lightly(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t6020_dcpext);
+	struct apple_dcp *dcp = ctx->dcp;
+	struct notifier_block *nb = &dcp->s2r_pm_nb;
+
+	/* Nothing to refuse for. */
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_vetoes_deep(&ctx->dev));
+	dev_set_drvdata(&ctx->dev, dcp);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_vetoes_deep(&ctx->dev));
+
+	dcp->crashed = true;
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_vetoes_deep(&ctx->dev));
+
+	pm_suspend_clear_flags();
+	if (!pm_suspend_default_s2idle())
+		KUNIT_EXPECT_EQ(test, dcp_s2r_pm_notify(nb, PM_SUSPEND_PREPARE, NULL),
+				notifier_from_errno(-EBUSY));
+	pm_set_suspend_no_platform();
+	KUNIT_EXPECT_EQ(test, dcp_s2r_pm_notify(nb, PM_SUSPEND_PREPARE, NULL), NOTIFY_DONE);
+	pm_suspend_clear_flags();
+
+	/* The internal display's own crash is its stop's to handle. */
+	dcp->hw.external_processor = false;
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_vetoes_deep(&ctx->dev));
+}
+
 #ifdef CONFIG_HIBERNATION
 struct dcp_hib_restore_test_work {
 	struct apple_dcp dcp;
@@ -1642,6 +1673,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_call_pending),
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
 	KUNIT_CASE(dcp_s2r_remove_unregisters_pm_notifiers),
+	KUNIT_CASE(dcp_s2r_crashed_ext_sleeps_lightly),
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),
 	KUNIT_CASE(dcp_hib_t8103_13_5_can_restart_and_freeze),
