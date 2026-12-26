@@ -259,10 +259,9 @@ impl super::QueueInner::ver {
 
         let sampler_max = validate_compute_cmd(cmdbuf)?;
 
-        let mut alloc = gpu.alloc();
-        let kalloc = &mut *alloc;
-
         let user_timestamps = common::get_timestamp_pair(objects, cmdbuf.ts.start, cmdbuf.ts.end)?;
+        // Validate user timestamp firmware mappings before acquiring gpu.alloc().
+        let _ = user_timestamps.pointers()?;
 
         // This sequence number increases per new client/VM? assigned to some slot,
         // but it's unclear *which* slot...
@@ -305,12 +304,6 @@ impl super::QueueInner::ver {
             ev_comp.value.next(),
         );
 
-        let timestamps = Arc::new(
-            kalloc.shared.new_default::<fw::job::JobTimestamps>()?,
-            GFP_KERNEL,
-        )?;
-
-        let usage_timestamps = timestamps.clone();
         let usage = self.usage.clone();
         let timestamp_hz = gpu.get_cfg().base_clock_hz;
 
@@ -321,15 +314,29 @@ impl super::QueueInner::ver {
         #[ver(V >= V13_0B4)]
         let count = self.counter.fetch_add(1, Ordering::Relaxed);
 
+        // Declare `preempt_buf` and `user_timestamps` ahead of `alloc` so Rust's
+        // reverse drop order releases `gpu.alloc()` before any early error unwinds
+        // user-VM mappings or returns preemption buffers to `preempt_pool`.
+        let mut preempt_buf = Some(preempt_buf);
+        let mut user_timestamps = Some(user_timestamps);
+
+        let mut alloc = gpu.alloc();
+        let kalloc = &mut *alloc;
+
+        let timestamps = Arc::new(
+            kalloc.shared.new_default::<fw::job::JobTimestamps>()?,
+            GFP_KERNEL,
+        )?;
+
+        let usage_timestamps = timestamps.clone();
+
         let comp = GpuObject::new_init_prealloc(
             kalloc.gpu_ro.alloc_object()?,
             |ptr: GpuWeakPointer<fw::compute::RunCompute::ver>| {
                 let notifier = notifier.clone();
                 let vm_bind = vm_bind.clone();
-                try_init!(fw::compute::RunCompute::ver {
-                    preempt_buf: preempt_buf,
-                    micro_seq: {
-                        let mut builder = microseq::Builder::with_capacity(512)?;
+                let micro_seq = (|| -> Result<_> {
+                    let mut builder = microseq::Builder::with_capacity(512)?;
 
                         let stats = gpu.initdata.runtime_pointers.stats.comp.weak_pointer();
 
@@ -434,12 +441,15 @@ impl super::QueueInner::ver {
                         builder.add(microseq::RetireStamp {
                             header: microseq::op::RetireStamp::HEADER,
                         })?;
-                        builder.build(&mut kalloc.private)?
-                    },
+                        builder.build(&mut kalloc.private)
+                })();
+                try_init!(fw::compute::RunCompute::ver {
+                    micro_seq: micro_seq?,
+                    preempt_buf: preempt_buf.take().ok_or(EINVAL)?,
                     notifier,
                     vm_bind,
                     timestamps,
-                    user_timestamps,
+                    user_timestamps: user_timestamps.take().ok_or(EINVAL)?,
                 })
             },
             |inner, _ptr| {
@@ -807,5 +817,61 @@ mod tests {
         assert_eq!(pending.load(Ordering::Relaxed), 1);
         assert_eq!(add_cb_step.load(Ordering::Relaxed), 1);
         assert_eq!(add_cmd_step.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn alloc_guard_drops_before_preempt_unwind_on_error() -> Result {
+        use core::sync::atomic::AtomicBool;
+
+        struct AllocGuard<'a>(&'a AtomicBool);
+        impl Drop for AllocGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        struct CheckedBuf {
+            alloc_held: Arc<AtomicBool>,
+            dropped_while_alloc_held: Arc<AtomicBool>,
+        }
+        impl PreemptBuffer for CheckedBuf {
+            fn byte_len(&self) -> usize {
+                64
+            }
+            fn zero(&mut self) {}
+        }
+        impl Drop for CheckedBuf {
+            fn drop(&mut self) {
+                if self.alloc_held.load(Ordering::Acquire) {
+                    self.dropped_while_alloc_held.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let pool = PreemptPool::<CheckedBuf>::new()?;
+        let alloc_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let dropped_while_held = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+
+        let submit_err = || -> Result {
+            let (_preempt_done, preempt_buf) = take_preempt_ordered(&pool, 64, |_| {
+                assert!(!alloc_held.load(Ordering::Acquire));
+                Ok(CheckedBuf {
+                    alloc_held: alloc_held.clone(),
+                    dropped_while_alloc_held: dropped_while_held.clone(),
+                })
+            })?;
+            let mut preempt_buf = Some(preempt_buf);
+            alloc_held.store(true, Ordering::Release);
+            let alloc = AllocGuard(&alloc_held);
+            // Simulate kernel GPU allocation error before preempt_buf.take().
+            let _ = &mut preempt_buf;
+            let _ = &alloc;
+            Err(ENOMEM)
+        };
+
+        assert_eq!(submit_err(), Err(ENOMEM));
+        assert!(!alloc_held.load(Ordering::Acquire));
+        assert!(!dropped_while_held.load(Ordering::Acquire));
+        Ok(())
     }
 }
