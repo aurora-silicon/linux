@@ -148,11 +148,6 @@ const STAC_WORK_ID: u64 = 5;
 static_assert!(STAC_WORK_ID != LATE_ATTACH_WORK_ID && STAC_WORK_ID != VERIFY_WORK_ID);
 static_assert!(STAC_WORK_ID != ENROL_WORK_ID && STAC_WORK_ID != SETTLE_WORK_ID);
 static_assert!(STAC_WORK_ID != 0);
-/// The boot-policy digest read; see `pnon`.
-const PNON_WORK_ID: u64 = 6;
-static_assert!(PNON_WORK_ID != STAC_WORK_ID && PNON_WORK_ID != LATE_ATTACH_WORK_ID);
-static_assert!(PNON_WORK_ID != VERIFY_WORK_ID && PNON_WORK_ID != ENROL_WORK_ID);
-static_assert!(PNON_WORK_ID != SETTLE_WORK_ID && PNON_WORK_ID != 0);
 
 // When an attach-time sensor bring-up falls short, one more round runs this
 // long after Touch ID was activated. A round that cannot run yet, because the
@@ -217,6 +212,11 @@ const SCRD_TIMEOUT_MS: time::Msecs = 2000;
 const SKS_TIMEOUT_MS: time::Msecs = 2000;
 /// The per-try wait for the 13.5 key store.
 const SKS_TIMEOUT_13_MS: time::Msecs = 6000;
+/// Floor for boot-time ref-key `PERFORM_OPERATION` (`oc` create and `oecd`
+/// unseal) so a slow first enclave operation under Variant5 does not time out
+/// at 2 s and wedge the key store until the next reboot
+/// (https://github.com/aurora-silicon/linux/issues/7193).
+const SKS_TIMEOUT_REFKEY_MS: time::Msecs = SKS_TIMEOUT_13_MS;
 
 const SKS_TIMEOUT_PER_KIB_MS: time::Msecs = 6000;
 
@@ -1345,9 +1345,6 @@ struct SepData {
 
     #[pin]
     stac_work: Work<SepData, STAC_WORK_ID>,
-
-    #[pin]
-    pnon_work: Work<SepData, PNON_WORK_ID>,
 }
 
 impl_has_work! {
@@ -1355,7 +1352,6 @@ impl_has_work! {
     impl HasWork<Self, ENROL_WORK_ID> for SepData { self.enrol_work }
     impl HasWork<Self, VERIFY_WORK_ID> for SepData { self.verify_work }
     impl HasWork<Self, STAC_WORK_ID> for SepData { self.stac_work }
-    impl HasWork<Self, PNON_WORK_ID> for SepData { self.pnon_work }
 }
 
 impl_has_delayed_work! {
@@ -1719,7 +1715,6 @@ impl SepData {
                 settle_work <- new_delayed_work!("SepData::settle_work"),
                 late_attach_work <- new_delayed_work!("SepData::late_attach_work"),
                 stac_work <- new_work!("SepData::stac_work"),
-                pnon_work <- new_work!("SepData::pnon_work"),
             }),
             GFP_KERNEL,
         )
@@ -3781,17 +3776,21 @@ impl SepData {
         // Attach-only endpoints: checked and sent nothing (`sse` and `hibe`
         // send nothing at boot on macOS; `skdl` has no Linux receipt or
         // Apple Pay/FairPlay consumer; `srep` has no Linux consumer). Reported before and after the
-        // `PHASE_READY` store, see `ready`. The summary reads the key-store
-        // state `finish_bringup()` sets, so it follows the store.
-        ready::publish(&**this, keystore_open, keystore_only, || {});
-        diag::log_summary(&this.dev);
-        // As macOS does once the enclave is up.
-        Self::queue_stac_online(this.clone());
-        // The enclave's account of the LocalPolicy that admitted this boot.
-        Self::queue_pnon_digest(this.clone());
-        // Record xars availability; OOL is registered lazily at shutdown.
-        this.xars_attach();
-        Self::arm_settle(this);
+        // `PHASE_READY` store, see `ready`. Complete the `stac` online report
+        // and the `pnon` boot-policy digest read before publishing `PHASE_READY`
+        // so their OOL registrations and first requests never overlap with
+        // `aurora-sep-load`'s key-store traffic or `tick_ready()`'s `hwrng`
+        // survey.
+        finish_exchange_with(
+            || this.run_stac_online(),
+            || this.run_pnon_digest(),
+            || this.xars_attach(),
+            || {
+                ready::publish(&**this, keystore_open, keystore_only, || {});
+                diag::log_summary(&this.dev);
+            },
+            || Self::arm_settle(this),
+        );
     }
 
     /// Finalizes per-endpoint diagnostics when bring-up ends early (no
@@ -4119,10 +4118,10 @@ impl SepData {
         // Cancel and disable work items in producer -> consumer order so no
         // running work can re-queue a downstream item or publish a chardev /
         // hwrng after teardown:
-        //   mbox (dropped above) -> rx_work -> settle_work -> stac_work, pnon_work
+        //   mbox (dropped above) -> rx_work -> settle_work
         //   bio_dev (dropped above) -> enrol_work, verify_work, late_attach_work
         //   pm (unregistered above) -> stac_work
-        // SAFETY: all seven pointers refer to pinned work fields inside `self`
+        // SAFETY: all six pointers refer to pinned work fields inside `self`
         // that are only enqueued with `Arc<SepData>`; the caller holds a live
         // `Arc<SepData>` across `remove()`.
         let owner = core::ptr::from_ref(self);
@@ -4135,10 +4134,6 @@ impl SepData {
             cancel_arc_work(
                 owner,
                 Work::raw_get(core::ptr::addr_of!(self.stac_work)).cast(),
-            );
-            cancel_arc_work(
-                owner,
-                Work::raw_get(core::ptr::addr_of!(self.pnon_work)).cast(),
             );
             cancel_arc_work(
                 owner,
@@ -4398,14 +4393,6 @@ impl WorkItem<LATE_ATTACH_WORK_ID> for SepData {
 
     fn run(this: Arc<SepData>) {
         SepData::run_late_attach(&this);
-    }
-}
-
-impl WorkItem<PNON_WORK_ID> for SepData {
-    type Pointer = Arc<SepData>;
-
-    fn run(this: Arc<SepData>) {
-        this.run_pnon_digest();
     }
 }
 
@@ -4675,6 +4662,31 @@ module! {
             description: "Opt-in J414s enrollment test: export owner from the fresh context, then save user before master at completion",
         },
     },
+}
+
+/// Run the post-discovery startup steps in strict order:
+/// 1. `stac` online report (OOL registration + `POWER_STATE_ONLINE`)
+/// 2. `pnon` boot-policy digest read (OOL registration + `OP_READ_BLESSED_DIGEST`)
+/// 3. `xars` availability record
+/// 4. Publish `PHASE_READY` (waking `aurora-sep-load` and SKS callers)
+/// 5. Arm the `PHASE_READY` settle timer (`hwrng` survey)
+///
+/// Running `stac` and `pnon` before publishing `PHASE_READY` removes the
+/// boot-time overlap between their control/OOL traffic and `aurora-sep-load`'s
+/// first key-store requests, and keeps a 2 s `pnon` timeout off the global
+/// `key_construction_mutex` (https://github.com/aurora-silicon/linux/issues/7193).
+fn finish_exchange_with(
+    stac_online: impl FnOnce(),
+    pnon_digest: impl FnOnce(),
+    xars_attach: impl FnOnce(),
+    publish_ready: impl FnOnce(),
+    arm_hwrng: impl FnOnce(),
+) {
+    stac_online();
+    pnon_digest();
+    xars_attach();
+    publish_ready();
+    arm_hwrng();
 }
 
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
@@ -5037,5 +5049,31 @@ mod teardown_tests {
         live.remove();
         drop(live);
         assert_eq!(drops_ok.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn exchange_completes_stac_and_pnon_before_publishing_ready() {
+        let order = [
+            core::cell::Cell::new(0u8),
+            core::cell::Cell::new(0u8),
+            core::cell::Cell::new(0u8),
+            core::cell::Cell::new(0u8),
+            core::cell::Cell::new(0u8),
+        ];
+        let n = core::cell::Cell::new(0usize);
+        let record = |step: u8| {
+            let idx = n.get();
+            order[idx].set(step);
+            n.set(idx + 1);
+        };
+        finish_exchange_with(
+            || record(1),
+            || record(2),
+            || record(3),
+            || record(4),
+            || record(5),
+        );
+        assert_eq!(n.get(), 5);
+        assert_eq!(order.map(core::cell::Cell::into_inner), [1, 2, 3, 4, 5]);
     }
 }
