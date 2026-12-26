@@ -1651,8 +1651,57 @@ static void dart_audit_before_mailbox(void)
 	assert(ave.fw_ever_ran && ave.boot_unanswered);
 }
 
+#ifdef TEST_AVE_MPLANE
+/* Queue two requests before the worker gets to the older input. */
+static void queued_keyframes(void)
+{
+	struct ave_src_buffer src[3] = {};
+	struct ave_session sess = {};
+	struct file file = { .ctx = &ctx[0] };
+	struct v4l2_buffer b = { .type = 1 };
+	unsigned int i;
+
+	init();
+	ctx[0].sess = &sess;
+	for (i = 0; i < 3; i++)
+		test_src[i] = &src[i].m2m.vb.vb2_buf;
+	assert(!ave_qbuf(&file, NULL, &b));
+	ctx[0].force_key_frame = true;
+	assert(ave_qbuf(&file, NULL, &b) == -EINVAL);
+	b.type = 2;
+	assert(!ave_qbuf(&file, NULL, &b));
+	b.type = 1;
+	b.index = 1;
+	file.reject = true;
+	assert(ave_qbuf(&file, NULL, &b) == -EINVAL);
+	file.reject = false;
+	assert(!ave_qbuf(&file, NULL, &b));
+	ctx[0].force_key_frame = true;
+	b.index = 2;
+	assert(!ave_qbuf(&file, NULL, &b));
+
+	for (i = 0; i < 3; i++) {
+		m2m[0].input[0] = &src[i].m2m.vb;
+		m2m[0].nsrc = 1;
+		assert(!ave_encode_one(&ctx[0]));
+		assert(process_key == (i != 0));
+	}
+
+	/* Reuse a previously forced index without another button press. */
+	test_src[2]->state = VB2_BUF_STATE_DEQUEUED;
+	assert(!ave_qbuf(&file, NULL, &b));
+	m2m[0].input[0] = &src[2].m2m.vb;
+	m2m[0].nsrc = 1;
+	assert(!ave_encode_one(&ctx[0]));
+	assert(!process_key);
+}
+#endif
+
 int main(void)
 {
+#ifdef TEST_AVE_MPLANE
+	queued_keyframes();
+#endif
 	cpu_dart_filter();
 	quarantine_churn();
 	quarantine_no_witness();

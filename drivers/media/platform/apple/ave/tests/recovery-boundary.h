@@ -51,13 +51,18 @@ static void *dev_get_drvdata(struct device *dev)
 struct vb2_queue { unsigned int type; bool error, streaming; void *priv; };
 
 struct vb2_buffer {
+	int state;
 	struct vb2_queue *vb2_queue;
 	void *priv;
 	unsigned int num_planes;
 	struct { void *mem_priv; } planes[2];
 };
 
-struct vb2_v4l2_buffer { struct vb2_buffer vb2_buf; unsigned int completions; int state; };
+struct vb2_v4l2_buffer {
+	struct vb2_buffer vb2_buf;
+	unsigned int completions, sequence;
+	int state;
+};
 
 struct v4l2_m2m_ctx {
 	struct vb2_queue src, dst;
@@ -75,6 +80,8 @@ struct ave_ctx {
 	struct mutex queue_lock;
 	int ready;
 	bool failed, draining, flush_pending, stopped, mctf;
+	bool force_key_frame;
+	u32 src_sequence, bitrate;
 	struct vb2_v4l2_buffer *drain_src;
 };
 
