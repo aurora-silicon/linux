@@ -2042,6 +2042,8 @@ static struct apple_pmgr_ps *pmgr_ps_test_census_domain(struct kunit *test, cons
 {
 	struct apple_pmgr_ps *ps = pmgr_ps_test_named_domain(test, name, 0, false, r);
 
+	spin_lock_init(&ps->genpd.slock);
+	ps->genpd.flags |= GENPD_FLAG_IRQ_SAFE;
 	ps->genpd.name = name;
 	(*r)->val = reg;
 	KUNIT_ASSERT_GE(test, apple_pmgr_ps_is_active(ps), 0);
@@ -2271,6 +2273,233 @@ static void pmgr_ps_census_null_consumer_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
 }
 
+/* Clean boot-CLKGATE candidate lowers to PWRGATE=0 with terminal ACK, once. */
+static void pmgr_ps_boot_clkgate_lower_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_census_domain(test, "fpwm1", PMGR_PS_TEST_CLKGATE, &r);
+	ps->genpd.status = GENPD_STATE_OFF;
+	INIT_LIST_HEAD(&ps->genpd.parent_links);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE), 1);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 1U);
+	KUNIT_EXPECT_EQ(test, r->val, 0U);
+	KUNIT_EXPECT_TRUE(test, ps->boot_clkgate_claimed);
+
+	/* Second invocation is a one-shot no-op. */
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 1U);
+}
+
+/* Bookkeeping-only attach_dev reserves the domain with zero MMIO and blocks cleanup. */
+static void pmgr_ps_boot_clkgate_attach_reserves_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_census_domain(test, "fpwm1", PMGR_PS_TEST_CLKGATE, &r);
+	ps->genpd.status = GENPD_STATE_OFF;
+	INIT_LIST_HEAD(&ps->genpd.parent_links);
+	INIT_LIST_HEAD(&ps->genpd.child_links);
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_attach_dev(&ps->genpd, ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, r->val, PMGR_PS_TEST_CLKGATE);
+	KUNIT_EXPECT_TRUE(test, ps->boot_clkgate_claimed);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, r->val, PMGR_PS_TEST_CLKGATE);
+}
+
+/* Non-candidate, non-allowlisted, active consumer, subdomain, and drift are never lowered. */
+static void pmgr_ps_boot_clkgate_guards_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	struct gpd_link link = {};
+
+	/* Non-allowlisted label skips with zero MMIO even if census is candidate. */
+	ps = pmgr_ps_test_census_domain(test, "isp_set4", PMGR_PS_TEST_CLKGATE, &r);
+	ps->genpd.status = GENPD_STATE_OFF;
+	INIT_LIST_HEAD(&ps->genpd.parent_links);
+	INIT_LIST_HEAD(&ps->genpd.child_links);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	/* Non-candidate census classification skips with zero MMIO. */
+	ps = pmgr_ps_test_census_domain(test, "fpwm2", PMGR_PS_TEST_CLKGATE, &r);
+	ps->genpd.status = GENPD_STATE_OFF;
+	INIT_LIST_HEAD(&ps->genpd.parent_links);
+	INIT_LIST_HEAD(&ps->genpd.child_links);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_VETOED), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	/* Attached consumer count or GENPD_STATE_ON blocks lowering. */
+	ps->genpd.device_count = 1;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	ps->genpd.device_count = 0;
+
+	ps->genpd.status = GENPD_STATE_ON;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	ps->genpd.status = GENPD_STATE_OFF;
+
+	/* Attached subdomain link blocks lowering. */
+	list_add(&link.parent_node, &ps->genpd.parent_links);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	list_del(&link.parent_node);
+
+	/* Live hardware drift (BUSY / AUTO_ENABLE / non-CLKGATE) blocks lowering. */
+	r->val = PMGR_PS_TEST_CLKGATE | APPLE_PMGR_BUSY;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_TRUE(test, ps->boot_clkgate_claimed);
+
+	/* power_on() before cleanup also reserves the domain. */
+	ps = pmgr_ps_test_census_domain(test, "i2c5", PMGR_PS_TEST_CLKGATE, &r);
+	ps->genpd.status = GENPD_STATE_OFF;
+	INIT_LIST_HEAD(&ps->genpd.parent_links);
+	INIT_LIST_HEAD(&ps->genpd.child_links);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_TRUE(test, ps->boot_clkgate_claimed);
+	r->val = PMGR_PS_TEST_CLKGATE;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE), 0);
+}
+
+/* A child whose parent domain is off or not ACTIVE=0xf is never lowered. */
+static void pmgr_ps_boot_clkgate_parent_off_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *pr, *cr;
+	struct apple_pmgr_ps *parent, *child;
+	struct gpd_link link = {};
+
+	parent = pmgr_ps_test_census_domain(test, "dpa_p", PMGR_PS_TEST_LEVELS(0, 0), &pr);
+	parent->genpd.power_off = apple_pmgr_ps_power_off;
+	parent->genpd.status = GENPD_STATE_OFF;
+
+	child = pmgr_ps_test_census_domain(test, "dpa0", PMGR_PS_TEST_CLKGATE, &cr);
+	child->genpd.status = GENPD_STATE_OFF;
+	INIT_LIST_HEAD(&child->genpd.parent_links);
+	INIT_LIST_HEAD(&child->genpd.child_links);
+
+	link.parent = &parent->genpd;
+	link.child = &child->genpd;
+	list_add(&link.child_node, &child->genpd.child_links);
+
+	/* Parent genpd OFF -> skipped. */
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(child, APPLE_PMGR_CENSUS_CANDIDATE),
+			0);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 0U);
+	KUNIT_EXPECT_FALSE(test, child->boot_clkgate_claimed);
+
+	/* Parent genpd ON but hardware ACTUAL != ACTIVE -> skipped. */
+	parent->genpd.status = GENPD_STATE_ON;
+	pr->val = PMGR_PS_TEST_CLKGATE;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(child, APPLE_PMGR_CENSUS_CANDIDATE),
+			0);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 0U);
+
+	/* Parent hardware ACTIVE but BUSY -> skipped. */
+	pr->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_BUSY;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(child, APPLE_PMGR_CENSUS_CANDIDATE),
+			0);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 0U);
+
+	/* Parent genpd ON and hardware cleanly ACTIVE -> child lowers cleanly. */
+	pr->val = APPLE_PMGR_PS_ALL_ON;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(child, APPLE_PMGR_CENSUS_CANDIDATE),
+			1);
+	KUNIT_EXPECT_EQ(test, cr->nwrites, 1U);
+	KUNIT_EXPECT_EQ(test, cr->val, 0U);
+}
+
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+/* An enabled DT consumer node referencing the domain blocks lowering. */
+static void pmgr_ps_boot_clkgate_absent_consumer_test(struct kunit *test)
+{
+	struct pmgr_ps_test_cs *tree, *links;
+	struct of_changeset *cs;
+	struct device_node *box, *provider, *consumer;
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	cs = pmgr_ps_test_cs(test, &tree);
+	box = pmgr_ps_test_node(test, cs, of_root, "boot-clkgate-consumer");
+	provider = pmgr_ps_test_node(test, cs, box, "provider");
+	consumer = pmgr_ps_test_node(test, cs, box, "consumer");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, provider, "#power-domain-cells", 0), 0);
+	pmgr_ps_test_cs_apply(test, tree);
+
+	provider->phandle = pmgr_ps_test_free_phandle(0x7fff4000);
+	cs = pmgr_ps_test_cs(test, &links);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, consumer, "power-domains",
+							provider->phandle), 0);
+	pmgr_ps_test_cs_apply(test, links);
+
+	ps = pmgr_ps_test_census_domain(test, "i2c7", PMGR_PS_TEST_CLKGATE, &r);
+	ps->genpd.status = GENPD_STATE_OFF;
+	INIT_LIST_HEAD(&ps->genpd.parent_links);
+	INIT_LIST_HEAD(&ps->genpd.child_links);
+	ps->dev->of_node = provider;
+
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	ps->dev->of_node = NULL;
+}
+#endif
+
+/* Missing terminal hardware ACK or latched BUSY returns -ETIMEDOUT and stays claimed. */
+static void pmgr_ps_boot_clkgate_ack_timeout_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_census_domain(test, "dpa0", PMGR_PS_TEST_CLKGATE, &r);
+	ps->genpd.status = GENPD_STATE_OFF;
+	INIT_LIST_HEAD(&ps->genpd.parent_links);
+	r->stuck = true;
+
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 1U);
+	KUNIT_EXPECT_TRUE(test, ps->boot_clkgate_claimed);
+
+	ps = pmgr_ps_test_census_domain(test, "dpa4", PMGR_PS_TEST_CLKGATE, &r);
+	ps->genpd.status = GENPD_STATE_OFF;
+	INIT_LIST_HEAD(&ps->genpd.parent_links);
+	r->latched = true;
+
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_ps_lower_boot_clkgate_one(ps, APPLE_PMGR_CENSUS_CANDIDATE),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 1U);
+	KUNIT_EXPECT_TRUE(test, ps->boot_clkgate_claimed);
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
@@ -2320,6 +2549,14 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_census_no_mmio_test),
 	KUNIT_CASE(pmgr_ps_census_j413_isp_test),
 	KUNIT_CASE(pmgr_ps_census_null_consumer_test),
+	KUNIT_CASE(pmgr_ps_boot_clkgate_lower_test),
+	KUNIT_CASE(pmgr_ps_boot_clkgate_attach_reserves_test),
+	KUNIT_CASE(pmgr_ps_boot_clkgate_guards_test),
+	KUNIT_CASE(pmgr_ps_boot_clkgate_parent_off_test),
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+	KUNIT_CASE(pmgr_ps_boot_clkgate_absent_consumer_test),
+#endif
+	KUNIT_CASE(pmgr_ps_boot_clkgate_ack_timeout_test),
 	{}
 };
 
