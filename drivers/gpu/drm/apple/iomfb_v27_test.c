@@ -2178,6 +2178,7 @@ struct v27_panel_curve_wire {
 	u32 last_write;
 	bool submit_wire;
 	bool accept_wire;
+	bool cursor_only;
 	bool drop;
 	u32 drop_id;
 	struct completion replayed;
@@ -2355,9 +2356,15 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 		struct dcp_swap_submit_resp_h17p resp = { .ret = 1 };
 
 		if (!w->reservation || w->reservation != wire->swap.swap_id ||
-		    hdr->in_len != sizeof(*wire) || hdr->out_len != sizeof(resp) ||
-		    wire->surf_null[0] || !(wire->swap.swap_enabled & BIT(0)))
+		    hdr->in_len != sizeof(*wire) || hdr->out_len != sizeof(resp))
 			w->bad_request = true;
+		if (w->cursor_only) {
+			if (!wire->surf_null[0] || wire->surf_null[1] ||
+			    wire->swap.swap_enabled != BIT(1))
+				w->bad_request = true;
+		} else if (wire->surf_null[0] || !(wire->swap.swap_enabled & BIT(0))) {
+			w->bad_request = true;
+		}
 		w->hm_at_submit = dcp->edr_hm;
 		if (w->poweroff_on_submit)
 			iomfb_edr_poweroff_v27(dcp);
@@ -3803,6 +3810,54 @@ static void v27_trc_replay_space_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp->output_edr, !pq);
 		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_ramping));
 	}
+}
+
+static void v27_trc_retained_pq_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct dcp_swap_submit_req_h17p *req = &dcp->swap.h17p;
+	struct iomfb_scanout_h17p *shown;
+
+	v27_trc_lit_panel(w);
+	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, v27_edr_test_noop_tick);
+	/* The first lit PQ frame carries unity. Reject the switch back to SDR. */
+	dcp->edr_restart = true;
+	v27_trc_present(test, w, true, 0);
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	KUNIT_ASSERT_EQ(test, dcp->edr_hm, DCP_EDR_UNITY);
+	shown = kunit_kzalloc(test, sizeof(*shown), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown);
+	shown->fb[0] = kunit_kzalloc(test, sizeof(*shown->fb[0]), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown->fb[0]);
+	shown->request = *req;
+	dcp->iomfb.scanout = shown;
+	dcp->output_edr = false;
+	w->accept_wire = false;
+	v27_trc_present(test, w, false, 0);
+
+	/* A cursor cannot refresh the retained primary's reciprocal scale. */
+	dcp->edr_step = 0;
+	req->swap.swap_enabled = BIT(1);
+	req->surf_null[0] = 1;
+	req->surf_null[1] = 0;
+	req->surf[1].base.format = DCP_FORMAT_BGRA;
+	w->accept_wire = true;
+	w->cursor_only = true;
+	v27_trc_present(test, w, false, 0);
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	KUNIT_EXPECT_EQ(test, w->completed, w->submitted);
+	KUNIT_EXPECT_EQ(test, dcp->present_v27.swap.brightness_update, 0);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, DCP_EDR_UNITY);
+
+	/* A replay with the PQ primary can advance both together. */
+	w->cursor_only = false;
+	*req = shown->request;
+	v27_trc_present(test, w, true, 0);
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	KUNIT_EXPECT_GT(test, dcp->edr_hm, DCP_EDR_UNITY);
+	KUNIT_EXPECT_EQ(test, dcp->present_v27.surf[0].base.unk_num, dcp->edr_hm);
+	dcp->iomfb.scanout = NULL;
 }
 
 static void v27_trc_dropped_tick_test(struct kunit *test)
@@ -5565,6 +5620,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_trc_wire_accept_test),
 	KUNIT_CASE(v27_trc_dropped_handoff_test),
 	KUNIT_CASE(v27_trc_replay_space_test),
+	KUNIT_CASE(v27_trc_retained_pq_test),
 	KUNIT_CASE(v27_trc_local_abort_test),
 	KUNIT_CASE(v27_trc_first_timeout_test),
 	KUNIT_CASE(v27_trc_block_timeout_test),

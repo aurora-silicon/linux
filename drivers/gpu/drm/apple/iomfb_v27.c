@@ -129,9 +129,14 @@ static bool v27_panel_boosted(const struct apple_dcp *dcp)
 	return dcp->panel_trc && dcp->edr_sent && dcp->edr_hm > DCP_EDR_UNITY;
 }
 
-static bool v27_surface_edr(const struct apple_dcp *dcp, bool edr)
+static bool v27_surface_gain(const struct apple_dcp *dcp)
 {
-	return dcp->main_display && v27_panel_pq(dcp, edr || v27_panel_boosted(dcp));
+	/*
+	 * Native input follows the primary on screen. A rejected SDR swap
+	 * can leave PQ at unity even after the connector has requested SDR.
+	 * Only the legacy path takes its EDR state from the connector.
+	 */
+	return dcp->main_display && v27_panel_pq(dcp, dcp->panel_trc || dcp->output_edr);
 }
 
 static bool v27_scaled_rgb(const struct apple_dcp *dcp, const struct dcp_surface *p,
@@ -170,7 +175,7 @@ bool iomfb_v27_retains_gain(const struct apple_dcp *dcp, u32 updated)
 	const struct iomfb_scanout_h17p *shown;
 	unsigned int i;
 
-	if (!v27_surface_edr(dcp, dcp->output_edr))
+	if (!v27_surface_gain(dcp))
 		return false;
 
 	lockdep_assert_held(&dcp->iomfb.lock);
@@ -196,13 +201,13 @@ bool iomfb_v27_retains_gain(const struct apple_dcp *dcp, u32 updated)
  * descriptor and follow the current ramp step without accumulating gain.
  */
 static bool v27_scale_rgb(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req,
-			  bool edr, u32 hm)
+			  u32 hm)
 {
 	struct dcp_swap_v27 *s = &req->swap;
 	unsigned int i;
 	u32 slots = 0;
 
-	if (!v27_surface_edr(dcp, edr) || req->swap_null || hm <= DCP_EDR_UNITY ||
+	if (!v27_surface_gain(dcp) || req->swap_null || hm <= DCP_EDR_UNITY ||
 	    hm > dcp->panel.edr_ceiling || hm > S32_MAX || READ_ONCE(dcp->edr_bl_off))
 		return false;
 
@@ -241,7 +246,7 @@ static bool v27_scale_rgb(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 
 bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req)
 {
 	return dcp->edr_sent && dcp->edr_sdr && !dcp->edr_restart &&
-	       v27_scale_rgb(dcp, req, dcp->output_edr, dcp->edr_hm);
+	       v27_scale_rgb(dcp, req, dcp->edr_hm);
 }
 
 /*
@@ -376,7 +381,7 @@ bool iomfb_v27_plan_panel(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 
 	v27_plan_edr(dcp, &wire->swap, wire->swap.brightness_update, dcp->edr_present_sdr,
 		     edr, plan);
 	if (plan->sent && !plan->restart)
-		v27_scale_rgb(dcp, wire, edr, plan->hm);
+		v27_scale_rgb(dcp, wire, plan->hm);
 	return true;
 }
 
