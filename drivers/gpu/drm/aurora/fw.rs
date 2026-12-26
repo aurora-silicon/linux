@@ -5193,6 +5193,13 @@ pub(crate) fn devctl_witnessed(prod: u32, cons: u32, posted: u64) -> u64 {
 
 pub(crate) fn devctl_fence(posted: u64) -> u64 { posted + 1 }
 
+/// `Firmware::asid_pick_state` on `spec`. Tier 3 firmware has neither the SKSM control ring nor
+/// graphs that name an ASID, whose state `sksm` reads: that ring's count stands still there, and
+/// the driver drains a VM before its ASID goes back, which leaves nothing to wait for.
+pub(crate) fn asid_pick_state_on(spec: &ChipSpec, sksm: impl FnOnce() -> (u64, u64)) -> (u64, u64) {
+    if spec.is_tier3() { (u64::MAX, 0) } else { sksm() }
+}
+
 struct QidPool {
     bitmap: [u64; 2], /* 128 QIDs: [0..32) and [64..96) render TA/FS pairs, [32..64) compute */
 }
@@ -9379,14 +9386,16 @@ impl Firmware {
     pub(crate) fn control_fence(&self) -> u64 { devctl_fence(self.sksm_tx.lock().devctl_posted) }
 
     pub(crate) fn asid_pick_state(&self) -> (u64, u64) {
-        let comp = {
-            let pool = self.sksm_comp_graphs.lock();
-            let a = self.sksm_comp_scrub_asid.load(Ordering::Acquire);
-            let scrub_bit = if a != 0 && a < u64::BITS { 1u64 << a } else { 0 };
-            pool.named_asids() | scrub_bit
-        };
-        let names = comp | self.sksm_render_graphs.lock().graphs.named_asids();
-        (self.sksm_control_witnessed(), names)
+        asid_pick_state_on(self.spec, || {
+            let comp = {
+                let pool = self.sksm_comp_graphs.lock();
+                let a = self.sksm_comp_scrub_asid.load(Ordering::Acquire);
+                let scrub_bit = if a != 0 && a < u64::BITS { 1u64 << a } else { 0 };
+                pool.named_asids() | scrub_bit
+            };
+            let names = comp | self.sksm_render_graphs.lock().graphs.named_asids();
+            (self.sksm_control_witnessed(), names)
+        })
     }
 
     pub(crate) fn sksm_qos_release_id(&self, id: u8, seen: bool) {
