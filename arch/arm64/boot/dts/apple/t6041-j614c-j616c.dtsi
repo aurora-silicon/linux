@@ -2829,3 +2829,32 @@
 &ps_nub_ocla {
 	status = "okay";
 };
+
+/*
+ * Enable Apple's SN012776 hidden-page software-shutdown sequence on all six
+ * speaker amps (keeping SDZ-supply and apple,sdz-group-fail-closed from
+ * t604x-j614-j616.dtsi intact) so idle amps enter full software shutdown.
+ */
+&speaker_left_woof1 {
+	apple,shutdown-dance;
+};
+
+&speaker_left_woof2 {
+	apple,shutdown-dance;
+};
+
+&speaker_left_tweet {
+	apple,shutdown-dance;
+};
+
+&speaker_right_woof1 {
+	apple,shutdown-dance;
+};
+
+&speaker_right_woof2 {
+	apple,shutdown-dance;
+};
+
+&speaker_right_tweet {
+	apple,shutdown-dance;
+};
