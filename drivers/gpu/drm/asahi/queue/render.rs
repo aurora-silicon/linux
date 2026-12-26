@@ -54,6 +54,17 @@ fn samples_to_log2(samples: u32) -> Result<u32> {
 }
 
 /// Accounts a render command on the job fence only after `add_cb` succeeds.
+/// Acquires blocking event slots and per-VM auxiliary framebuffer resources
+/// before taking the global `GpuManager::alloc()` mutex.
+fn pre_alloc_render_resources<E, A>(
+    get_events: impl FnOnce() -> Result<E>,
+    get_aux: impl FnOnce() -> Result<A>,
+) -> Result<(E, A)> {
+    let events = get_events()?;
+    let aux = get_aux()?;
+    Ok((events, aux))
+}
+
 fn enqueue_command(add_cb: impl FnOnce() -> Result, add_command: impl FnOnce()) -> Result {
     add_cb()?;
     add_command();
@@ -273,6 +284,8 @@ impl super::QueueInner::ver {
 
         let (vtx_user_timestamps, frg_user_timestamps) =
             common::get_render_timestamps(objects, &cmdbuf.ts_vtx, &cmdbuf.ts_frag)?;
+        let mut vtx_user_timestamps = Some(vtx_user_timestamps);
+        let mut frg_user_timestamps = Some(frg_user_timestamps);
 
         let nclusters = gpu.get_dyncfg().id.num_clusters;
 
@@ -298,14 +311,37 @@ impl super::QueueInner::ver {
             tiling_control
         };
 
-        let mut alloc = gpu.alloc();
-        let kalloc = &mut *alloc;
-
         // This sequence number increases per new client/VM? assigned to some slot,
         // but it's unclear *which* slot...
         let slot_client_seq: u8 = (self.id & 0xff) as u8;
 
         let tile_info = Self::get_tiling_params(cmdbuf, if clustering { nclusters } else { 1 })?;
+        let samples_log2 = samples_to_log2(u32::from(cmdbuf.samples))?;
+
+        let vm_bind = job.vm_bind.as_ref().clone();
+
+        mod_dev_dbg!(
+            self.dev,
+            "[Submission {}] VM slot = {}\n",
+            id,
+            vm_bind.slot()
+        );
+
+        // Acquire event slots (which may block in EventManager::get()) and the
+        // per-VM aux_fb buffer before taking global `gpu.alloc()`, keeping
+        // `aux_fb_done` ahead of `aux_fb` and `alloc` so an early error drops
+        // `alloc` first, then `aux_fb`, then `aux_fb_done`.
+        let ((ev_vtx, ev_frag), (aux_fb_done, aux_fb)) = pre_alloc_render_resources(
+            || Ok((job.get_vtx()?.event_info(), job.get_frag()?.event_info())),
+            || {
+                let (buf, done) = self.aux_fb_pool.get(&self.ualloc, 0x8000, b"AXFB")?;
+                Ok((done, buf))
+            },
+        )?;
+        let mut aux_fb = Some(aux_fb);
+
+        let mut alloc = gpu.alloc();
+        let kalloc = &mut *alloc;
 
         let buffer = &self.buffer;
         let notifier = self.notifier.clone();
@@ -322,18 +358,6 @@ impl super::QueueInner::ver {
         let (vtx_scratch_done, frag_scratch_done) =
             scratch_done.expect("pooled scene without completion handles");
         let scene = Arc::new(scene, GFP_KERNEL)?;
-
-        let vm_bind = job.vm_bind.as_ref().clone();
-
-        mod_dev_dbg!(
-            self.dev,
-            "[Submission {}] VM slot = {}\n",
-            id,
-            vm_bind.slot()
-        );
-
-        let ev_vtx = job.get_vtx()?.event_info();
-        let ev_frag = job.get_frag()?.event_info();
 
         mod_dev_dbg!(
             self.dev,
@@ -408,8 +432,6 @@ impl super::QueueInner::ver {
             tile_config |= 0x10000;
         }
 
-        let samples_log2 = samples_to_log2(u32::from(cmdbuf.samples))?;
-
         let utile_config = ((tile_info.utile_width / 16) << 12)
             | ((tile_info.utile_height / 16) << 14)
             | samples_log2;
@@ -469,13 +491,6 @@ impl super::QueueInner::ver {
 
         // Always allow preemption at the UAPI level
         let no_preemption = false;
-
-        // Bind `aux_fb_done` ahead of `aux_fb` and `frag` so an early error before
-        // `frag_job.add_cb()` drops `aux_fb` while its completion handle is still alive.
-        let (aux_fb_done, aux_fb) = {
-            let (buf, done) = self.aux_fb_pool.get(&self.ualloc, 0x8000, b"AXFB")?;
-            (done, buf)
-        };
 
         mod_dev_dbg!(self.dev, "[Submission {}] Create Frag\n", id);
         let frag = GpuObject::new_init_prealloc(
@@ -615,9 +630,11 @@ impl super::QueueInner::ver {
                     notifier,
                     scene,
                     vm_bind,
-                    aux_fb,
+                    aux_fb: aux_fb.take().expect("aux_fb taken once"),
                     timestamps,
-                    user_timestamps: frg_user_timestamps,
+                    user_timestamps: frg_user_timestamps
+                        .take()
+                        .expect("fragment timestamps taken once"),
                 })
             },
             |inner, _ptr| {
@@ -1136,7 +1153,9 @@ impl super::QueueInner::ver {
                     scene,
                     vm_bind,
                     timestamps,
-                    user_timestamps: vtx_user_timestamps,
+                    user_timestamps: vtx_user_timestamps
+                        .take()
+                        .expect("vertex timestamps taken once"),
                 })
             },
             |inner, _ptr| {
@@ -1441,6 +1460,7 @@ mod tests {
     use super::super::QueueInnerG13V12_3 as Inner;
     use super::{
         enqueue_command,
+        pre_alloc_render_resources,
         samples_to_log2, //
     };
     use core::sync::atomic::{
@@ -1548,5 +1568,83 @@ mod tests {
         assert_eq!(pending.load(Ordering::Relaxed), 1);
         assert_eq!(add_cb_step.load(Ordering::Relaxed), 1);
         assert_eq!(add_cmd_step.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn pre_alloc_render_resources_orders_events_and_aux_before_alloc_drop() {
+        struct DropOrder<'a> {
+            seq: &'a AtomicUsize,
+            slot: &'a AtomicUsize,
+        }
+        impl Drop for DropOrder<'_> {
+            fn drop(&mut self) {
+                self.slot
+                    .store(self.seq.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            }
+        }
+
+        // Acquire order must be events -> aux_fb before alloc.
+        let step = AtomicUsize::new(0);
+        let events_step = AtomicUsize::new(0);
+        let aux_step = AtomicUsize::new(0);
+        let res = pre_alloc_render_resources(
+            || {
+                events_step.store(step.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                Ok((1u32, 2u32))
+            },
+            || {
+                aux_step.store(step.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                Ok(3u32)
+            },
+        );
+        assert_eq!(res, Ok(((1, 2), 3)));
+        assert_eq!(events_step.load(Ordering::Relaxed), 1);
+        assert_eq!(aux_step.load(Ordering::Relaxed), 2);
+
+        // Early error in event acquisition skips aux_fb allocation.
+        let aux_called = AtomicUsize::new(0);
+        let err = pre_alloc_render_resources(
+            || Err::<(u32, u32), _>(ERESTARTSYS),
+            || {
+                aux_called.fetch_add(1, Ordering::Relaxed);
+                Ok(3u32)
+            },
+        );
+        assert_eq!(err, Err(ERESTARTSYS));
+        assert_eq!(aux_called.load(Ordering::Relaxed), 0);
+
+        // On early kalloc error, reverse drop order drops alloc -> aux_fb -> aux_fb_done.
+        let drop_seq = AtomicUsize::new(0);
+        let alloc_drop = AtomicUsize::new(0);
+        let aux_drop = AtomicUsize::new(0);
+        let done_drop = AtomicUsize::new(0);
+        let err: Result<()> = (|| {
+            let (_events, (_aux_fb_done, aux_fb)) = pre_alloc_render_resources(
+                || Ok(((), ())),
+                || {
+                    Ok((
+                        DropOrder {
+                            seq: &drop_seq,
+                            slot: &done_drop,
+                        },
+                        DropOrder {
+                            seq: &drop_seq,
+                            slot: &aux_drop,
+                        },
+                    ))
+                },
+            )?;
+            let mut aux_fb = Some(aux_fb);
+            let _alloc = DropOrder {
+                seq: &drop_seq,
+                slot: &alloc_drop,
+            };
+            let _ = &mut aux_fb;
+            Err(ENOMEM)
+        })();
+        assert_eq!(err, Err(ENOMEM));
+        assert_eq!(alloc_drop.load(Ordering::Relaxed), 1);
+        assert_eq!(aux_drop.load(Ordering::Relaxed), 2);
+        assert_eq!(done_drop.load(Ordering::Relaxed), 3);
     }
 }
