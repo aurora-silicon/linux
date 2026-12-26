@@ -67,7 +67,6 @@ struct ane_fw_platform {
 	u16 chip_family;
 	u16 ane_type;
 	u8 hwx_subtype;
-	u8 task_generation;
 	u8 interrupt_count;
 	enum ane_fw_irq_role irq_role;
 	enum ane_fw_owner owner;
@@ -116,11 +115,6 @@ struct ane_fw_platform {
 	bool dart_reattach;
 	u64 preload_dva[2];
 	u64 preload_size[2];
-	u16 stream_mask;
-	/* Boot qualification is platform-specific, never implied by generation. */
-	bool boot_qualified;
-	bool firmware_preloaded;
-	bool safe_reset;
 	/*
 	 * Require /chosen/apple,ane-cold-boot raw-boot evidence in preflight
 	 * before registering the driver or acquiring ANE power (T603x: an EL1
