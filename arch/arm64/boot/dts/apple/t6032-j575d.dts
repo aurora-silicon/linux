@@ -30,6 +30,7 @@
 		atcphy5 = &atcphy1_die1;
 		bluetooth0 = &bluetooth0;
 		ethernet0 = &ethernet0;
+		sep = &sep;
 		serial0 = &serial0;
 		wifi0 = &wifi0;
 
@@ -261,3 +262,108 @@
 
 /* The NVRAM is on the QSPIMC boot NOR (ADT /arm-io/qspi/spinor, 25 MHz). */
 #include "qspi-nvram.dtsi"
+
+/*
+ * Secure Enclave (die 0): J575d 27.2 ADT /arm-io/dart-sep vm-base and vm-size
+ * match T6031 (0x10000004000, 0x3ff00000). Aura hands off the SEP firmware
+ * window through the sep alias.
+ */
+&sep_dart {
+	apple,dma-range = /bits/ 64 <0x10000004000 0x3ff00000>;
+	apple,dma-offset = /bits/ 64 <0x0>;
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
+};
+
+/*
+ * Die 0 PMP: Aura matches the register window (0x290700000) to /arm-io/pmp0
+ * and populates this unit's tunables and bootargs. Die 1 PMP stays disabled
+ * because apple_pmp_register() is single-instance.
+ */
+&pmp {
+	status = "okay";
+};
+
+/*
+ * Die 0 Neural Engine (ADT /arm-io/ane0). Die 1 (ultra_ane1) stays disabled
+ * until Aura's dt_set_ane_firmware() hands off a second preloaded ANE and the
+ * driver handles ultra_ane1 without die 0's aux-1 window.
+ */
+&ultra_ane0_dart0 {
+	status = "okay";
+};
+
+&ultra_ane0_dart1 {
+	status = "okay";
+};
+
+&ultra_ane0_dart2 {
+	status = "okay";
+};
+
+&ultra_ane0_mbox {
+	status = "okay";
+};
+
+&ultra_ane0 {
+	status = "okay";
+};
+
+/*
+ * Quad video encoders (ADT /arm-io/ave0..3 across both dies). Aura hands off
+ * each encoder whose firmware iBoot preloaded and disables any that are absent.
+ */
+&ultra_dart_ave00 {
+	status = "okay";
+};
+
+&ultra_dart_ave01 {
+	status = "okay";
+};
+
+&ultra_ave0 {
+	status = "okay";
+};
+
+&ultra_dart_ave10 {
+	status = "okay";
+};
+
+&ultra_dart_ave11 {
+	status = "okay";
+};
+
+&ultra_ave1 {
+	status = "okay";
+};
+
+&ultra_dart_ave20 {
+	status = "okay";
+};
+
+&ultra_dart_ave21 {
+	status = "okay";
+};
+
+&ultra_ave2 {
+	status = "okay";
+};
+
+&ultra_dart_ave30 {
+	status = "okay";
+};
+
+&ultra_dart_ave31 {
+	status = "okay";
+};
+
+&ultra_ave3 {
+	status = "okay";
+};
