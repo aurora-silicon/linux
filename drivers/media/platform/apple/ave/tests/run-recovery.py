@@ -52,7 +52,8 @@ def main():
     dual_engine = not args.ref or 'struct ave_complete_pending {' in recovery
     if dual_engine:
         code += '#define TEST_AVE_DUAL_ENGINE 1\n'
-    if 'input_mem[2]' in header:
+    mplane = not args.ref or 'input_mem[2]' in header
+    if mplane:
         code += '#define TEST_AVE_MPLANE 1\n'
     code += source(recovery)
     for name in ('AVE_MAX_SLOTS', 'AVE_MAX_REFS', 'AVE_TILE_BUFS',
@@ -122,6 +123,19 @@ def main():
             code += function(text, name)
     if has_data_alias_helper:
         code += '#define TEST_AVE_DATA_ALIAS_HELPER 1\n'
+    # The stopped-session control predates the separate Y and UV arguments
+    # used by the keyframe boundary. Keep testing pre-QBUF-fix drivers
+    # with that interface, even when they lack struct ave_src_buffer.
+    if mplane:
+        video = (src / 'ave-v4l2.c').read_text()
+        code += (here / 'keyframe-boundary.h').read_text()
+        if 'struct ave_src_buffer {' in video:
+            code += declaration(video, 'ave_src_buffer')
+            code += function(video, 'ave_qbuf')
+        else:
+            code += 'struct ave_src_buffer { struct v4l2_m2m_buffer m2m; };\n#define ave_qbuf v4l2_m2m_ioctl_qbuf\n'
+        code += function(video, 'ave_encode_one')
+        code += '#undef ave_cmd_process\n#undef ave_ipc_pump\n'
     code += (here / 'recovery-test.c').read_text()
     with tempfile.TemporaryDirectory(prefix='ave-recovery-') as tmp:
         path = Path(tmp)
