@@ -202,6 +202,8 @@ struct apple_cio {
 	/* T8132: plans the CIO sleep for a suspend-to-idle (apple_cio_s2idle_pm_notify()) */
 	struct notifier_block pm_notifier_s2idle;
 	bool s2idle_asked; /* protected by lock: asked at this sleep's PM_SUSPEND_PREPARE */
+	struct work_struct pm_post_work;
+	atomic_long_t pm_post_pending;
 	struct notifier_block reboot_notifier;
 	/*
 	 * T6050: the displays behind this port go at the start of the sleep's entry, before any
@@ -393,7 +395,7 @@ void apple_nhi_link_lost(struct tb_nhi *nhi);
 u32 apple_nhi_cable_info(struct apple_nhi *anhi, u32 info);
 
 int apple_nhi_cio_router_sleep(struct tb_nhi *nhi);
-void apple_nhi_cio_s2idle_plan(struct apple_nhi *anhi, bool plan);
+int apple_nhi_cio_s2idle_plan(struct apple_nhi *anhi, bool plan);
 int apple_nhi_cio_bind(struct apple_nhi *anhi);
 int apple_nhi_cio_prepare(struct apple_nhi *anhi);
 int apple_nhi_cio_suspend(struct apple_nhi *anhi);

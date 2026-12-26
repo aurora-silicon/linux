@@ -134,7 +134,7 @@ static void apple_nhi_cio_router_sleep_discard(struct tb_nhi *nhi)
  * the dock and what is behind it. A port with no PCIe tunnel keeps its link up through the
  * suspend-to-idle as before. The same test as apple_cio_check_pcie_sleep(), under the same locks.
  */
-static bool apple_nhi_cio_s2idle_wanted(struct apple_nhi *anhi)
+static int apple_nhi_cio_s2idle_wanted(struct apple_nhi *anhi)
 {
 	struct apple_cio *acio = anhi->acio;
 	struct platform_device *pcie;
@@ -143,13 +143,18 @@ static bool apple_nhi_cio_s2idle_wanted(struct apple_nhi *anhi)
 	if (!anhi->cio_dart || acio->removing || acio->resume_recovery_failed ||
 	    READ_ONCE(acio->wake_restart_owed) || tb_cio_wake_aborted(anhi->tb) ||
 	    !acio->current_cable_info)
-		return false;
-	scoped_guard(mutex, &acio->pcie_tunnel_lock)
+		return 0;
+	/*
+	 * Called from PM_SUSPEND_PREPARE under pm_chain_head.rwsem: never block
+	 * on pcie_tunnel_lock while PCIe-C probe/remove may wait to register or
+	 * unregister a PM notifier.
+	 */
+	scoped_cond_guard(mutex_try, return -EBUSY, &acio->pcie_tunnel_lock)
 		pcie = apple_cio_find_pcie_tunnel(acio);
 	if (!pcie)
-		return false;
+		return 0;
 	put_device(&pcie->dev);
-	return true;
+	return 1;
 }
 
 /*
@@ -160,17 +165,24 @@ static bool apple_nhi_cio_s2idle_wanted(struct apple_nhi *anhi)
  * too (pm_suspend_no_platform() is already set for it). The plan ends at PM_POST_SUSPEND,
  * refused or not, or with this NHI if it goes first (apple_nhi_cio_s2idle_drop()).
  */
-void apple_nhi_cio_s2idle_plan(struct apple_nhi *anhi, bool plan)
+int apple_nhi_cio_s2idle_plan(struct apple_nhi *anhi, bool plan)
 {
 	if (!anhi->cio_cycles)
-		return;
-	plan = plan && apple_nhi_cio_s2idle_wanted(anhi);
+		return 0;
+	if (plan) {
+		int wanted = apple_nhi_cio_s2idle_wanted(anhi);
+
+		if (wanted < 0)
+			return wanted;
+		plan = wanted > 0;
+	}
 	if (!plan && !anhi->cio_s2idle)
-		return;
+		return 0;
 	WRITE_ONCE(anhi->cio_s2idle, plan);
 	apple_atcphy_cio_sleep_plan(anhi->cio_phy, plan);
 	if (plan)
 		dev_info(anhi->dev, "suspend-to-idle with a PCIe tunnel up: the port takes its CIO sleep, as for a deep sleep\n");
+	return 0;
 }
 
 /*
