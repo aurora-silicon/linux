@@ -472,7 +472,8 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     program = PREAMBLE + block(states, "enum dwc3_apple_state {")
     program += block(states, "enum dwc3_apple_sleep_phase {")
-    program += function(states, "dwc3_apple_state_for_role") + MOCKS
+    program += function(states, "dwc3_apple_state_for_role")
+    program += function(states, "dwc3_apple_s2idle_should_stop") + MOCKS
     for name in ["dwc3_gadget_pullup", "dwc3_err_recovery_work",
                  "dwc3_gadget_suspend", "dwc3_gadget_resume"]:
         program += function(gadget, name)

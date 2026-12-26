@@ -2471,17 +2471,19 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 			return ret;
 		}
 		if (!appledwc->sleep_deep) {
+			bool host_has_devices = appledwc->state == DWC3_APPLE_HOST &&
+						dwc3_apple_host_has_devices(appledwc);
+
 			/*
 			 * Suspend-to-idle keeps a gadget controller started; taking a
 			 * connected gadget off the bus happens post-freezer in
 			 * dwc3_apple_pm_prepare() so userspace cannot soft-connect or
 			 * bind a gadget back onto the bus before suspend.
 			 */
-			if (!READ_ONCE(s2idle_stop) || appledwc->fixed_hub ||
-			    (appledwc->state != DWC3_APPLE_HOST &&
-			     appledwc->state != DWC3_APPLE_NO_CABLE) ||
-			    (appledwc->state == DWC3_APPLE_HOST &&
-			     dwc3_apple_host_has_devices(appledwc)))
+			if (!dwc3_apple_s2idle_should_stop(READ_ONCE(s2idle_stop),
+							   appledwc->fixed_hub,
+							   appledwc->state,
+							   host_has_devices))
 				return 0;
 			ret = dwc3_apple_sleep_stop(appledwc);
 			dwc3_apple_sleep_take_role(appledwc);
