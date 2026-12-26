@@ -190,12 +190,12 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_khz, 2808000u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_mw, 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.low_power_khz, 0u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][0], 1u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][1], 2u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][2], 4u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][0], 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][1], 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][2], 3u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][3], 5u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][0], 0u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][1], 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][1], 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][2], 2u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][3], 3u);
 
@@ -225,20 +225,56 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 20);
 	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 20);
 	KUNIT_EXPECT_EQ(test, cl.streak, 3u);
-	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
 
 	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 40);
-	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 2u);
-	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 1u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
+	KUNIT_EXPECT_FALSE(test, cl.full_hold);
+
+	/* min_freq maps to level 0 (q=0 -> DCS 0) on T6041 unless capped to min_freq. */
+	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6041.min_freq_q0);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6040.min_freq_q0);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t8132.min_freq_q0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_level(&apple_clpc_hw_t6041,
+						       1020000, 1020000,
+						       2592000, 2592000), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_level(&apple_clpc_hw_t6041,
+						       1260000, 1260000,
+						       4512000, 4512000), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_level(&apple_clpc_hw_t6041,
+						       1020000, 1020000,
+						       1020000, 2592000), 39u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_level(&apple_clpc_hw_t6041,
+						       1512000, 1260000,
+						       4512000, 4512000), 33u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_level(&apple_clpc_hw_t6041,
+						       2808000, 1260000,
+						       4512000, 4512000), 62u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_level(&apple_clpc_hw_t6041,
+						       3468000, 1260000,
+						       4512000, 4512000), 76u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_level(&apple_clpc_hw_t6041,
+						       1020000, 1020000,
+						       1020000, 1020000), 100u);
+	/* T6040 (min_freq_q0=false) keeps raw frequency percentage at min_freq. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_level(&apple_clpc_hw_t6040,
+						       1020000, 1020000,
+						       2592000, 2592000), 39u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_level(&apple_clpc_hw_t6040,
+						       1260000, 1260000,
+						       4512000, 4512000), 27u);
 
 	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 60);
-	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 3u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 2u);
+	KUNIT_EXPECT_FALSE(test, cl.full_hold);
 
 	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 80);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 5u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 3u);
+	KUNIT_EXPECT_TRUE(test, cl.full_hold);
 
 	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT - 1, 80);
 	KUNIT_EXPECT_EQ(test, cl.streak, 0u);
@@ -282,18 +318,18 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 4u);
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 3u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, demand[APPLE_CLPC_DCS], now), 4u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, demand[APPLE_CLPC_DCS], now, true), 4u);
 	/* Demand continues across samples, without another publication. */
 	now += hold;
 	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, demand[APPLE_CLPC_DCS], now), 4u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, demand[APPLE_CLPC_DCS], now, true), 4u);
 	apple_clpc_ane_set_active(&ane, false);
 	memset(demand, 0, sizeof(demand));
 	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, demand[APPLE_CLPC_DCS],
-					      now + hold - 1), 4u);
+					      now + hold - 1, false), 4u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, demand[APPLE_CLPC_DCS],
-					      now + hold), 0u);
+					      now + hold, false), 0u);
 	/* A request completing before the worker runs still earns the hold. */
 	apple_clpc_ane_set_active(&ane, true);
 	apple_clpc_ane_set_active(&ane, false);
@@ -1229,19 +1265,19 @@ static void apple_clpc_vote_test(struct kunit *test)
 
 	KUNIT_ASSERT_GT(test, hold, 1ul);
 	KUNIT_ASSERT_EQ(test, t0 + hold - 1, ULONG_MAX);
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0), 0u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 5, t0), 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0, false), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 5, t0, true), 5u);
 	/* No demand: the state holds for APPLE_CLPC_HOLD_MS, then drops. */
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0 + hold - 1), 5u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0 + hold), 0u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0 + 2 * hold), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0 + hold - 1, false), 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0 + hold, false), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0 + 2 * hold, false), 0u);
 
 	/* A new demand replaces the state at once, down as well as up. */
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 7, t0 + 2 * hold), 7u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 2, t0 + 2 * hold + 1), 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 7, t0 + 2 * hold, true), 7u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 2, t0 + 2 * hold + 1, true), 2u);
 	/* and restarts the hold. */
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0 + 3 * hold), 2u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0 + 3 * hold + 1), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0 + 3 * hold, false), 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, 0, t0 + 3 * hold + 1, false), 0u);
 }
 
 static void apple_clpc_floor_test(struct kunit *test)
@@ -2837,14 +2873,14 @@ static void apple_clpc_ecluster_map_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
 
-	/* On the 3rd busy sample, E-cluster uses gentler DCS {1,2,3,3} / SOC {0,0,1,1}. */
+	/* On the 3rd busy sample, E-cluster uses gentler DCS {0,1,3,3} / SOC {0,0,1,1}. */
 	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 20);
 	KUNIT_EXPECT_EQ(test, cl->streak, 3u);
-	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
 
 	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 40);
-	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 1u);
 	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
 
 	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 60);
@@ -3268,6 +3304,196 @@ static void apple_clpc_slow_idle_queue_test(struct kunit *test)
 	free_cpumask_var(clpc->covered);
 }
 
+static void apple_clpc_t6041_stepped_hold_test(struct kunit *test)
+{
+	unsigned long hold = msecs_to_jiffies(APPLE_CLPC_HOLD_MS);
+	unsigned long initial = max_t(unsigned long,
+				      msecs_to_jiffies(APPLE_CLPC_HOLD_INITIAL_MS),
+				      1);
+	unsigned long step = max_t(unsigned long,
+				   msecs_to_jiffies(APPLE_CLPC_HOLD_STEP_MS), 1);
+	unsigned long t0 = ULONG_MAX - (initial - 1);
+	unsigned long t1, t2;
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_cluster p_cl = { .capacity_dmips = 1024 };
+	struct apple_clpc_cluster e_cl = { .capacity_dmips = 668 };
+	struct apple_clpc_vote dcs_vote = {}, soc_vote = {};
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_GT(test, hold, initial);
+	KUNIT_ASSERT_GT(test, initial, step);
+
+	/* Only T6041 opts into stepped hold and sustained q=2 DCS promotion. */
+	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6041.stepped_hold);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.sustained_q2_dcs, 4u);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t8132.stepped_hold);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t8140.stepped_hold);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6040.stepped_hold);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t8142.stepped_hold);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t8152.stepped_hold);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6050.stepped_hold);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.sustained_q2_dcs, 0u);
+
+	/* T6040 q=2 keeps the full flat 32 ms hold (stepped_hold=false). */
+	clpc->hw = &apple_clpc_hw_t6040;
+	clpc->max_capacity_dmips = 1024;
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 55);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 2u);
+	KUNIT_EXPECT_TRUE(test, p_cl.full_hold);
+	KUNIT_EXPECT_EQ(test,
+			apple_clpc_vote(&dcs_vote, 5, t0,
+					p_cl.full_hold || !clpc->hw->stepped_hold),
+			5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial, false), 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial + step, false), 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + hold - 1, false), 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + hold, false), 0u);
+
+	/*
+	 * T6041 brief q=2 P-cluster spike (DCS 3, SOC 2): holds flat for
+	 * APPLE_CLPC_HOLD_INITIAL_MS (12 ms, > 120 Hz frame) across jiffies
+	 * wrap-around, then steps down by one rail state every
+	 * APPLE_CLPC_HOLD_STEP_MS (8 ms).
+	 */
+	clpc->hw = &apple_clpc_hw_t6041;
+	memset(&p_cl, 0, sizeof(p_cl));
+	p_cl.capacity_dmips = 1024;
+	memset(&dcs_vote, 0, sizeof(dcs_vote));
+	memset(&soc_vote, 0, sizeof(soc_vote));
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 55);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 2u);
+	KUNIT_EXPECT_FALSE(test, p_cl.full_hold);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 3, t0, p_cl.full_hold), 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&soc_vote, 2, t0, p_cl.full_hold), 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial - 1, false), 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&soc_vote, 0, t0 + initial - 1, false), 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial, false), 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&soc_vote, 0, t0 + initial, false), 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial + step - 1, false), 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&soc_vote, 0, t0 + initial + step - 1, false), 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial + step, false), 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&soc_vote, 0, t0 + initial + step, false), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial + 2 * step, false), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&soc_vote, 0, t0 + initial + 2 * step, false), 0u);
+
+	/* q=1 (120 Hz scroll): DCS 1 / SOC 0, flat for 12 ms then 1 -> 0. */
+	p_cl.streak = 0;
+	p_cl.heavy_streak = 0;
+	p_cl.sustained = false;
+	for (i = 0; i < 3; i++)
+		apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 40);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
+	KUNIT_EXPECT_FALSE(test, p_cl.full_hold);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 1, t0, p_cl.full_hold), 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial - 1, false), 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial, false), 0u);
+
+	/*
+	 * Contrasting q=3 peak-preservation test: a single busy sample in the
+	 * top quartile (>= 75%) requests DCS 5 / SOC 3 with full_hold=true and
+	 * never dips until the full APPLE_CLPC_HOLD_MS has elapsed.
+	 */
+	p_cl.streak = 0;
+	p_cl.heavy_streak = 0;
+	p_cl.sustained = false;
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 3u);
+	KUNIT_EXPECT_TRUE(test, p_cl.full_hold);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 5, t0, p_cl.full_hold), 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&soc_vote, 3, t0, p_cl.full_hold), 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial, false), 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&soc_vote, 0, t0 + initial, false), 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + hold - 1, false), 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&soc_vote, 0, t0 + hold - 1, false), 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + hold, false), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&soc_vote, 0, t0 + hold, false), 0u);
+
+	/*
+	 * q=3 ramp-down preservation: a lower-frequency busy sample (q=1 or
+	 * q=2) arriving while q=3's original full_hold window has not expired
+	 * preserves flat hold until that window expires, without extending it
+	 * permanently for later q=1 scrolling.
+	 */
+	t1 = t0 + 1;
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 5, t0, true), 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 3, t1, false), 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t1 + initial, false), 3u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + hold - 1, false), 3u);
+	/* Same for q=3 -> q=1 ramp-down; once t0 + hold passes, stepped decay resumes. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 5, t0, true), 5u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 2, t1, false), 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t1 + initial, false), 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + hold - 1, false), 2u);
+	t2 = t0 + hold;
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 2, t2, false), 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t2 + initial, false), 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t2 + initial + step, false), 0u);
+
+	/*
+	 * Sustained heavy q=2 load (APPLE_CLPC_HEAVY_STREAK busy samples):
+	 * promotes DCS 3 -> DCS 4 and earns full_hold=true. A single idle dip
+	 * halves heavy_streak instead of zeroing it (busy x 8, idle, busy, idle)
+	 * so async/lock gaps keep DCS 4 and flat hold without sagging.
+	 */
+	p_cl.streak = 0;
+	p_cl.heavy_streak = 0;
+	p_cl.sustained = false;
+	for (i = 0; i < APPLE_CLPC_HEAVY_STREAK - 1; i++) {
+		apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
+		KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 3u);
+		KUNIT_EXPECT_FALSE(test, p_cl.full_hold);
+	}
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 2u);
+	KUNIT_EXPECT_TRUE(test, p_cl.full_hold);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 4, t0, p_cl.full_hold), 4u);
+
+	/* Single idle dip halves heavy_streak (8 -> 4), keeping sustained=true. */
+	apple_clpc_cluster_step(clpc, &p_cl, 0, 60);
+	KUNIT_EXPECT_EQ(test, p_cl.heavy_streak, APPLE_CLPC_HEAVY_STREAK / 2);
+	KUNIT_EXPECT_TRUE(test, p_cl.sustained);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + 1, false), 4u);
+
+	/* Resuming busy stays sustained (4 -> 5) with DCS 4 and full_hold=true. */
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, p_cl.heavy_streak, APPLE_CLPC_HEAVY_STREAK / 2 + 1);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_TRUE(test, p_cl.full_hold);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 4, t0 + 2, p_cl.full_hold), 4u);
+
+	/* Next idle dip still holds DCS 4 flat for the full APPLE_CLPC_HOLD_MS. */
+	apple_clpc_cluster_step(clpc, &p_cl, 0, 60);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + 2 + initial, false), 4u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + 2 + hold - 1, false), 4u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + 2 + hold, false), 0u);
+
+	/* Low-Power mode (2808 MHz = 62%, q=2) also promotes sustained load to DCS 4. */
+	WRITE_ONCE(clpc->low_power, true);
+	p_cl.streak = 0;
+	p_cl.heavy_streak = 0;
+	p_cl.sustained = false;
+	for (i = 0; i < APPLE_CLPC_HEAVY_STREAK - 1; i++)
+		apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 62);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 3u);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 62);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_TRUE(test, p_cl.full_hold);
+	WRITE_ONCE(clpc->low_power, false);
+
+	/* Low-capacity E-cluster always uses stepped decay and never promotes DCS 4. */
+	for (i = 0; i < APPLE_CLPC_HEAVY_STREAK; i++)
+		apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 1u);
+	KUNIT_EXPECT_FALSE(test, e_cl.full_hold);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -3297,6 +3523,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_gpu_noop_wake_test),
 	KUNIT_CASE(apple_clpc_slow_delay_test),
 	KUNIT_CASE(apple_clpc_slow_idle_queue_test),
+	KUNIT_CASE(apple_clpc_t6041_stepped_hold_test),
 	{}
 };
 

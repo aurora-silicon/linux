@@ -83,6 +83,21 @@ enum apple_clpc_rail {
 /* Time a rail keeps its last request after demand stops */
 #define APPLE_CLPC_HOLD_MS	32
 /*
+ * Stepped decay parameters for SoCs with @stepped_hold enabled (T6041):
+ * after demand stops for non-peak CPU demand (q <= 2 brief bursts or
+ * low-capacity E-clusters), hold flat for APPLE_CLPC_HOLD_INITIAL_MS (12 ms,
+ * exceeding a single 120 Hz 8.33 ms frame to prevent inter-frame dips and
+ * PMP churn), then step down by one rail state every APPLE_CLPC_HOLD_STEP_MS
+ * (8 ms) until zero or APPLE_CLPC_HOLD_MS. Top-quartile P-cluster bursts
+ * (q == 3), sustained upper-half P-cluster load (APPLE_CLPC_HEAVY_STREAK
+ * busy samples, decaying via halving on dips with hysteresis down to
+ * APPLE_CLPC_HEAVY_STREAK / 2), GPU, and ANE keep the full
+ * APPLE_CLPC_HOLD_MS flat hold.
+ */
+#define APPLE_CLPC_HOLD_INITIAL_MS	12
+#define APPLE_CLPC_HOLD_STEP_MS		8
+#define APPLE_CLPC_HEAVY_STREAK		(APPLE_CLPC_HOLD_MS / APPLE_CLPC_SAMPLE_MS)
+/*
  * Time the GPU floor stays released after the PMP last limited the DCS. Under
  * sustained heavy rendering the PMP limits the DCS again well within this, so
  * the floor stays released; light submissions that follow get the floor back
@@ -217,6 +232,13 @@ enum apple_clpc_rail {
  * @low_power_mw: power (the SMC reading of apple,power-key-id, PHPC by
  *	default) the low-power profile holds the CPU clusters (and, with
  *	apple,low-power-gpu-cap, the GPU) to; 0 for none
+ * @stepped_hold: step non-peak CPU votes down after APPLE_CLPC_HOLD_INITIAL_MS
+ *	instead of holding flat for APPLE_CLPC_HOLD_MS
+ * @min_freq_q0: treat a cluster running at or below its hardware minimum
+ *	frequency as quartile 0 when not capped to that minimum by policy->max
+ * @sustained_q2_dcs: optional DCS floor promoted for sustained quartile-2
+ *	P-cluster load once @heavy_streak reaches APPLE_CLPC_HEAVY_STREAK
+ *	(0 for none)
  */
 struct apple_clpc_hw {
 	unsigned int rail[APPLE_CLPC_RAILS];
@@ -242,6 +264,9 @@ struct apple_clpc_hw {
 	bool idle_on_time;
 	unsigned int low_power_khz;
 	unsigned int low_power_mw;
+	bool stepped_hold;
+	bool min_freq_q0;
+	u8 sustained_q2_dcs;
 };
 
 struct apple_clpc_cluster {
@@ -264,6 +289,9 @@ struct apple_clpc_cluster {
 	unsigned int slow_busy_khz;
 	unsigned int sustained_min_khz;
 	unsigned int streak;
+	unsigned int heavy_streak;
+	bool sustained;
+	bool full_hold;
 	unsigned int level;
 	unsigned int request[APPLE_CLPC_RAILS];
 	/* The platform profile's frequency ceiling (0 for none) and its top */
@@ -274,7 +302,10 @@ struct apple_clpc_cluster {
 
 struct apple_clpc_vote {
 	unsigned int state;
+	unsigned int peak;
 	unsigned long last_demand;
+	unsigned long full_hold_until;
+	bool full_hold;
 };
 
 struct apple_clpc_ane;
@@ -1277,10 +1308,31 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 		if (!low_cap)
 			sustain = min(sustain, 1U);
 	}
-	if (busy < APPLE_CLPC_BUSY_PCT)
+	if (busy < APPLE_CLPC_BUSY_PCT) {
 		cl->streak = 0;
-	else if (cl->streak < clpc->hw->sustain)
-		cl->streak++;
+		cl->heavy_streak >>= 1;
+	} else {
+		if (cl->streak < clpc->hw->sustain)
+			cl->streak++;
+		if (q >= APPLE_CLPC_LEVELS / 2 && !low_cap) {
+			if (cl->heavy_streak < APPLE_CLPC_HEAVY_STREAK)
+				cl->heavy_streak++;
+		} else {
+			cl->heavy_streak >>= 1;
+		}
+	}
+	if (low_cap)
+		cl->sustained = false;
+	else if (cl->heavy_streak >= APPLE_CLPC_HEAVY_STREAK)
+		cl->sustained = true;
+	else if (cl->heavy_streak < APPLE_CLPC_HEAVY_STREAK / 2)
+		cl->sustained = false;
+
+	cl->full_hold = busy >= APPLE_CLPC_BUSY_PCT && cl->streak >= sustain &&
+			(!clpc->hw->stepped_hold ||
+			 (!low_cap &&
+			  (q == APPLE_CLPC_LEVELS - 1 ||
+			   (q >= APPLE_CLPC_LEVELS / 2 && cl->sustained))));
 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
 		unsigned int state;
 
@@ -1291,8 +1343,27 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 		state = low_cap ? min_t(unsigned int, low_cap_map[rail][q],
 					clpc->hw->map[rail][q]) :
 				  apple_clpc_cpu_state(clpc, rail, q);
+		if (!low_cap && rail == APPLE_CLPC_DCS &&
+		    q == APPLE_CLPC_LEVELS / 2 && cl->sustained &&
+		    clpc->hw->sustained_q2_dcs)
+			state = max_t(unsigned int, state,
+				      clpc->hw->sustained_q2_dcs);
 		cl->request[rail] = state;
 	}
+}
+
+static unsigned int apple_clpc_cluster_level(const struct apple_clpc_hw *hw,
+					     unsigned int cur,
+					     unsigned int min_freq,
+					     unsigned int policy_max,
+					     unsigned int max_freq)
+{
+	if (!max_freq)
+		return 0;
+	if (hw->min_freq_q0 && cur <= min_freq &&
+	    min_freq < policy_max && min_freq < max_freq)
+		return 0;
+	return cur * 100 / max_freq;
 }
 
 static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
@@ -1306,8 +1377,12 @@ static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 	policy = apple_clpc_cluster_policy_get(cl);
 	if (policy) {
 		down_read(&policy->rwsem);
-		if (!policy_is_inactive(policy) && policy->cpuinfo.max_freq)
-			level = READ_ONCE(policy->cur) * 100 / policy->cpuinfo.max_freq;
+		if (!policy_is_inactive(policy))
+			level = apple_clpc_cluster_level(clpc->hw,
+							 READ_ONCE(policy->cur),
+							 policy->cpuinfo.min_freq,
+							 policy->max,
+							 policy->cpuinfo.max_freq);
 		up_read(&policy->rwsem);
 		cpufreq_cpu_put(policy);
 	}
@@ -1316,14 +1391,49 @@ static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 }
 
 static unsigned int apple_clpc_vote(struct apple_clpc_vote *vote,
-				    unsigned int demand, unsigned long now)
+				    unsigned int demand, unsigned long now,
+				    bool full_hold)
 {
+	unsigned long hold = msecs_to_jiffies(APPLE_CLPC_HOLD_MS);
+
 	if (demand) {
 		vote->last_demand = now;
 		vote->state = demand;
-	} else if (time_after_eq(now, vote->last_demand +
-					      msecs_to_jiffies(APPLE_CLPC_HOLD_MS))) {
+		vote->peak = demand;
+		if (full_hold) {
+			vote->full_hold = true;
+			vote->full_hold_until = now + hold;
+		} else if (vote->full_hold &&
+			   time_after_eq(now, vote->full_hold_until)) {
+			vote->full_hold = false;
+		}
+	} else if (time_after_eq(now, vote->last_demand + hold)) {
 		vote->state = 0;
+		vote->peak = 0;
+		vote->full_hold = false;
+	} else {
+		unsigned long initial = max_t(unsigned long,
+					      msecs_to_jiffies(APPLE_CLPC_HOLD_INITIAL_MS),
+					      1);
+
+		if (vote->full_hold &&
+		    time_after_eq(now, vote->full_hold_until))
+			vote->full_hold = false;
+		if (!vote->full_hold && vote->peak &&
+		    time_after_eq(now, vote->last_demand + initial)) {
+			unsigned long step = max_t(unsigned long,
+						   msecs_to_jiffies(APPLE_CLPC_HOLD_STEP_MS),
+						   1);
+			unsigned long steps =
+				1 + (now - (vote->last_demand + initial)) / step;
+
+			if (steps >= vote->peak) {
+				vote->state = 0;
+				vote->peak = 0;
+			} else {
+				vote->state = vote->peak - steps;
+			}
+		}
 	}
 
 	return vote->state;
@@ -3392,17 +3502,27 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 	}
 
 	if (clpc->has_pmc) {
+		unsigned int cpu_demand[APPLE_CLPC_RAILS] = {};
+		bool full_hold[APPLE_CLPC_RAILS] = {};
+
 		for (i = 0; i < clpc->nr_clusters; i++) {
 			struct apple_clpc_cluster *cl = &clpc->clusters[i];
 
 			apple_clpc_sample_cluster(clpc, cl);
 			/* A busy cluster may ask on a later sample. */
 			ramping |= cl->busy >= APPLE_CLPC_BUSY_PCT;
-			for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
-				demand[rail] = max(demand[rail], cl->request[rail]);
+			for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
+				if (cl->request[rail] > cpu_demand[rail]) {
+					cpu_demand[rail] = cl->request[rail];
+					full_hold[rail] = cl->full_hold;
+				} else if (cl->request[rail] &&
+					   cl->request[rail] == cpu_demand[rail]) {
+					full_hold[rail] |= cl->full_hold;
+				}
+			}
 		}
 		for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
-			if (demand[rail])
+			if (cpu_demand[rail])
 				reason |= APPLE_CLPC_REASON_CPU;
 		if (apple_clpc_gpu_input_demand(clpc->hw, clpc->gpu, demand))
 			reason |= APPLE_CLPC_REASON_HOST_GPU;
@@ -3445,9 +3565,15 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 			}
 		}
 
-		for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
-			state[rail] = apple_clpc_vote(&clpc->vote[rail], demand[rail],
-						      now);
+		for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
+			if (demand[rail] && demand[rail] >= cpu_demand[rail])
+				full_hold[rail] = true;
+			demand[rail] = max(demand[rail], cpu_demand[rail]);
+			state[rail] = apple_clpc_vote(&clpc->vote[rail],
+						      demand[rail], now,
+						      full_hold[rail] ||
+						      !clpc->hw->stepped_hold);
+		}
 
 		floor = apple_clpc_floor(clpc, state);
 		for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
@@ -3822,7 +3948,7 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
 	apple_clpc_cpg_keepalive_set(clpc, false, true);
 	clpc->cpg_keepalive_synced = false;
 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
-		clpc->vote[rail].state = 0;
+		memset(&clpc->vote[rail], 0, sizeof(clpc->vote[rail]));
 	mutex_lock(&clpc->qos_lock);
 	if (clpc->ane_qos_khz && freq_qos_request_active(&clpc->ane_qos) &&
 	    freq_qos_update_request(&clpc->ane_qos, FREQ_QOS_MIN_DEFAULT_VALUE) >= 0)
@@ -5011,8 +5137,16 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
  * fabric 2 to ~297 GB/s. Step the CPU memory floor by frequency quartile and
  * require three busy samples in a row (12 ms) below half of a cluster's
  * range, matching T6040/T8132/T8142, so brief background wakeups and
- * low-clocked E-core bursts do not lift DCS/SOC to their top states;
- * top-quartile CPU work still requests DCS 5 / fabric 3.
+ * low-clocked E-core bursts do not lift DCS/SOC to their top states; keep
+ * quartile 0 (including idle/min_freq clusters) at DCS 0 / fabric 0 and
+ * quartile 1 at DCS 1 / fabric 0, and step brief quartile 2 bursts through
+ * DCS 3 instead of skipping directly to DCS 4 so 120 Hz scrolling and
+ * mid-clock interactive load avoid high 24-channel LPDDR5X/fabric overhead,
+ * while promoting sustained quartile 2 P-cluster load (e.g. Low Power mode or
+ * thermally limited all-core work) to DCS 4 and preserving DCS 5 / fabric 3
+ * for top-quartile CPU work. Enable stepped_hold so brief q <= 2 and E-cluster
+ * votes hold flat for 12 ms (> one 120 Hz frame) before stepping down by one
+ * state every 8 ms.
  *
  * G17 GPU demand uses the same host publication/idle input as T6040 and
  * holds DCS 5 / fabric 3 while GPU work is in flight (~230 GB/s vs ~43 GB/s
@@ -5030,8 +5164,8 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
 static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 	.rail = { [APPLE_CLPC_DCS] = 0, [APPLE_CLPC_SOC] = 1 },
 	.map = {
-		[APPLE_CLPC_DCS] = { 1, 2, 4, 5 },
-		[APPLE_CLPC_SOC] = { 0, 1, 2, 3 },
+		[APPLE_CLPC_DCS] = { 0, 1, 3, 5 },
+		[APPLE_CLPC_SOC] = { 0, 0, 2, 3 },
 	},
 	.e_cluster_max_capacity = 700,
 	.sustain = 3,
@@ -5040,6 +5174,9 @@ static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 	.ane = { [APPLE_CLPC_DCS] = 5, [APPLE_CLPC_SOC] = 3 },
 	.idle_on_time = true,
 	.low_power_khz = 2808000,
+	.stepped_hold = true,
+	.min_freq_q0 = true,
+	.sustained_q2_dcs = 4,
 };
 
 /*
