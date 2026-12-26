@@ -4900,6 +4900,91 @@ mod tests {
         eqs!(slot.in_flight() => 1); slot.retire_hardirq(c, 0);
     }
 
+    #[test] fn test_m5_comp_visibility_barrier_when_cost_zero() {
+        use queue::{ComputeChannelPick, ComputeVisibility, COMPUTE_CHANNELS_MAX};
+
+        let m5_max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
+        let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+        let m5_j813 = ok!(chip::select_t8142_for_opp_count(13));
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        for spec in [m5_max, m5_j813, g18] {
+            eqs!(spec.compute_channels() => 1);
+            checks!(spec.compute_visible_completion());
+        }
+        eqs!(m5_pro.compute_channels() => 3);
+        checks!(m5_pro.compute_visible_completion(), !g17p.compute_visible_completion());
+
+        let sib = stamp_slot!(32);
+        let (_, s1) = ok!(sib.push(true));
+        let mut vis = [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX];
+        vis[1].publish(s1, false);
+
+        /* Dependent compute with cost == 0 on a compute_channels() == 1 M5/M6 chip
+         * must still hit the sibling visibility barrier without invoking channel pick. */
+        let mut cmd = ring::DecodedCmd::zeroed();
+        cmd.compute.prior_compute = 1;
+        eqs!(cmd.compute.compute_flags & ring::COST_MASK => 0);
+        for spec in [m5_max, m5_j813, g18] {
+            let mut picked = false;
+            let res = queue::select_sksm_compute_channel(
+                spec, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+                || { picked = true; 1 },
+            );
+            checks!(matches!(res, ComputeChannelPick::VisibilityBarrier(_)), !picked);
+        }
+
+        /* Single-channel fast path (no siblings): no barrier and no channel pick. */
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &cmd, false, &vis, |_| None,
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+
+        /* Independent compute (prior_compute == 0) with cost == 0: no barrier and stays on ch 0
+         * when compute_channels() == 1, while compute_channels() > 1 invokes channel pick. */
+        let mut indep = ring::DecodedCmd::zeroed();
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_pro, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(1)), picked);
+
+        /* Independent heavy compute (cost != 0) invokes channel pick to fan out. */
+        indep.compute.compute_flags = ring::COST_HEAVY;
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(1)), picked);
+
+        /* Non-visible-completion chip (G17P) does not trigger the M5 visibility barrier. */
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            g17p, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+
+        /* Once the sibling retires, dependent cost == 0 compute proceeds on ch 0 without pick. */
+        sib.retire_hardirq(s1, 0);
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+    }
+
     #[test] fn test_compute_channel() {
         use queue::compute_channel as pick;
         eqs!(pick(false, &[(5, 1), (0, 0)], true) => Some(0),
