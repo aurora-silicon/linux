@@ -3251,7 +3251,7 @@
 				<0 0 0 4 &port01 0 0 0 3>;
 		status = "okay";
 
-		mmc@0,0 {
+		sdhci0: mmc@0,0 {
 			compatible = "pci17a0,9755";
 			reg = <0x20000 0 0 0 0>;
 			cd-inverted;

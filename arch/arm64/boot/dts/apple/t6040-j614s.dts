@@ -96,6 +96,28 @@
 	status = "disabled";
 };
 
+/*
+ * Board-specific GL9755 pad drive strength, clock delay/phase,
+ * spread-spectrum, and UHS-II link tuning for J614s.
+ */
+&sdhci0 {
+	genesys,cmd-drive-strength = <0xd>;
+	genesys,tx2-delay = <2>;
+	genesys,tx2-invert = <0>;
+	genesys,rx-delay = <6>;
+	genesys,rx-invert = <0>;
+	genesys,tx1-delay = <2>;
+	genesys,tx1-invert = <1>;
+	genesys,ssc-enable = <1>;
+	genesys,ssc-step = <0x16>;
+	genesys,ssc-max-freq-dev = <1>;
+	genesys,uhs2-layer-ver = <2>;
+	genesys,uhs2-disable-decoding = <1>;
+	genesys,uhs2-enable-transition = <1>;
+	genesys,uhs2-dir-count-recv = <3>;
+	genesys,uhs2-dir-count-trans = <3>;
+};
+
 #include "t6040-j614s-extdisp-hdmi.dtsi"
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
