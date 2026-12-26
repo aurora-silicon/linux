@@ -179,6 +179,9 @@ static int apple_pmu_rtc_offset(struct apple_pmu_rtc *rtc, s64 *ticks)
 	size_t bytes;
 	void *value;
 
+#if IS_ENABLED(CONFIG_RTC_DRV_APPLE_PMU_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmu_rtc_offset, rtc, ticks);
+#endif
 	/* The SMC RTC can update this cell, so do not cache it at probe. */
 	value = nvmem_cell_read(rtc->offset, &bytes);
 	if (IS_ERR(value))
@@ -205,7 +208,7 @@ static int apple_pmu_rtc_read_time(struct device *dev, struct rtc_time *time)
 {
 	struct apple_pmu_rtc *rtc = dev_get_drvdata(dev);
 	u64 counter;
-	s64 epoch;
+	s64 epoch, secs;
 	int error;
 
 	guard(mutex)(&rtc->transaction);
@@ -215,7 +218,10 @@ static int apple_pmu_rtc_read_time(struct device *dev, struct rtc_time *time)
 	error = apple_pmu_rtc_counter(rtc, &counter);
 	if (error)
 		return error;
-	rtc_time64_to_tm(((s64)counter + epoch) >> APPLE_PMU_RTC_HZ_SHIFT, time);
+	secs = ((s64)counter + epoch) >> APPLE_PMU_RTC_HZ_SHIFT;
+	if (secs < 0 || secs > RTC_TIMESTAMP_END_9999)
+		return -ERANGE;
+	rtc_time64_to_tm(secs, time);
 	return 0;
 }
 
@@ -378,7 +384,7 @@ static int apple_pmu_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm
 	struct apple_pmu_rtc *rtc = dev_get_drvdata(dev);
 	unsigned int control, event, mask;
 	__le32 comparator;
-	s64 epoch;
+	s64 epoch, secs;
 	int error;
 
 	guard(mutex)(&rtc->transaction);
@@ -395,8 +401,10 @@ static int apple_pmu_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm
 		error = regmap_read(rtc->map, apple_pmu_rtc_reg(rtc, rtc->hw->mask), &mask);
 	if (error)
 		return error;
-	rtc_time64_to_tm((epoch >> APPLE_PMU_RTC_HZ_SHIFT) +
-			le32_to_cpu(comparator), &alarm->time);
+	secs = (epoch >> APPLE_PMU_RTC_HZ_SHIFT) + le32_to_cpu(comparator);
+	if (secs < 0 || secs > RTC_TIMESTAMP_END_9999)
+		return -ERANGE;
+	rtc_time64_to_tm(secs, &alarm->time);
 	alarm->enabled = (control & APPLE_PMU_RTC_ARM) && !(mask & APPLE_PMU_RTC_ALARM);
 	alarm->pending = !!(event & rtc->hw->event_bit);
 	return 0;
@@ -546,10 +554,37 @@ static const struct rtc_class_ops apple_pmu_rtc_seconds_ops = {
 	.alarm_irq_enable = apple_pmu_rtc_alarm_enable,
 };
 
+static bool apple_pmu_rtc_restored_cold(void)
+{
+#if IS_ENABLED(CONFIG_RTC_DRV_APPLE_PMU_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmu_rtc_restored_cold);
+#endif
+	return pm_hibernate_restored_cold() > 0;
+}
+
+static int apple_pmu_rtc_restore(struct device *dev)
+{
+	struct apple_pmu_rtc *rtc = dev_get_drvdata(dev);
+	int error;
+
+	if (!apple_pmu_rtc_restored_cold())
+		return 0;
+
+	guard(mutex)(&rtc->transaction);
+	if (rtc->io_failed)
+		return 0;
+	error = apple_pmu_rtc_init_alarm(rtc);
+	if (error)
+		dev_err(dev, "cannot reinitialize RTC alarm after hibernation restore: %d\n",
+			error);
+	return error;
+}
+
 static int apple_pmu_rtc_prepare(struct device *dev)
 {
 	struct apple_pmu_rtc *rtc = dev_get_drvdata(dev);
 
+	guard(mutex)(&rtc->transaction);
 	if (rtc->io_failed)
 		return -EBUSY;
 	/*
@@ -573,6 +608,8 @@ static int apple_pmu_rtc_check_due(struct apple_pmu_rtc *rtc, unsigned int smc_m
 	int error;
 
 	guard(mutex)(&rtc->transaction);
+	if (rtc->io_failed)
+		return -EBUSY;
 	error = regmap_read(rtc->map, apple_pmu_rtc_reg(rtc, rtc->hw->control), &control);
 	if (!error)
 		error = regmap_read(rtc->map, apple_pmu_rtc_reg(rtc, rtc->hw->mask), &mask);
@@ -600,11 +637,18 @@ static int apple_pmu_rtc_check_due(struct apple_pmu_rtc *rtc, unsigned int smc_m
  */
 static int apple_pmu_rtc_suspend(struct device *dev)
 {
+	struct apple_pmu_rtc *rtc = dev_get_drvdata(dev);
+	bool io_failed;
 	int error;
 
+	mutex_lock(&rtc->transaction);
+	io_failed = rtc->io_failed;
+	mutex_unlock(&rtc->transaction);
+	if (io_failed)
+		return -EBUSY;
 	if (!pm_suspend_via_firmware() || !device_may_wakeup(dev))
 		return 0;
-	error = apple_pmu_rtc_check_due(dev_get_drvdata(dev), apple_sleep_smc_entry_ms());
+	error = apple_pmu_rtc_check_due(rtc, apple_sleep_smc_entry_ms());
 	if (error == -EBUSY)
 		dev_info(dev, "sleep refused: the alarm may be due before it is entered\n");
 	return error;
@@ -613,6 +657,7 @@ static int apple_pmu_rtc_suspend(struct device *dev)
 static const struct dev_pm_ops apple_pmu_rtc_pm = {
 	.prepare = apple_pmu_rtc_prepare,
 	.suspend = apple_pmu_rtc_suspend,
+	.restore = apple_pmu_rtc_restore,
 };
 
 static void apple_pmu_rtc_irq_enable(int irq)
@@ -844,6 +889,9 @@ struct apple_pmu_rtc_test_ctx {
 	size_t log_len;
 	struct work_struct irq_work;
 	bool race_irq_on_disable;
+	bool restored_cold;
+	unsigned int reg_ops;
+	s64 offset_ticks;
 };
 
 static struct apple_pmu_rtc_test_ctx *apple_pmu_rtc_test_active;
@@ -862,6 +910,7 @@ static int apple_pmu_rtc_test_reg_read(void *context, unsigned int reg,
 	struct apple_pmu_rtc_test_ctx *ctx = context;
 	unsigned int off = reg - ctx->rtc->base;
 
+	ctx->reg_ops++;
 	if (ctx->reg_error)
 		return ctx->reg_error;
 	if (off >= sizeof(ctx->regs))
@@ -876,11 +925,16 @@ static int apple_pmu_rtc_test_reg_write(void *context, unsigned int reg,
 	struct apple_pmu_rtc_test_ctx *ctx = context;
 	unsigned int off = reg - ctx->rtc->base;
 
+	ctx->reg_ops++;
 	if (ctx->reg_error)
 		return ctx->reg_error;
 	if (off >= sizeof(ctx->regs))
 		return -EINVAL;
-	ctx->regs[off] = val;
+	if (off == ctx->rtc->hw->event)
+		ctx->regs[off] = (val & ~ctx->rtc->hw->event_bit) |
+				 (ctx->regs[off] & ctx->rtc->hw->event_bit & ~val);
+	else
+		ctx->regs[off] = val;
 	return 0;
 }
 
@@ -953,6 +1007,17 @@ static void apple_pmu_rtc_test_unreg_rtc(void *data)
 	apple_pmu_rtc_test_log(ctx, "rtc_unreg");
 }
 
+static bool apple_pmu_rtc_test_stub_restored_cold(void)
+{
+	return apple_pmu_rtc_test_active->restored_cold;
+}
+
+static int apple_pmu_rtc_test_stub_offset(struct apple_pmu_rtc *rtc, s64 *ticks)
+{
+	*ticks = apple_pmu_rtc_test_active->offset_ticks;
+	return 0;
+}
+
 static int apple_pmu_rtc_test_stub_reg_dev(struct rtc_device *rtc)
 {
 	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_active;
@@ -1019,6 +1084,8 @@ static struct apple_pmu_rtc_test_ctx *apple_pmu_rtc_test_setup(struct kunit *tes
 				   apple_pmu_rtc_test_stub_sync);
 	kunit_activate_static_stub(test, apple_pmu_rtc_register_device,
 				   apple_pmu_rtc_test_stub_reg_dev);
+	kunit_activate_static_stub(test, apple_pmu_rtc_restored_cold,
+				   apple_pmu_rtc_test_stub_restored_cold);
 	return ctx;
 }
 
@@ -1206,6 +1273,103 @@ static void apple_pmu_rtc_test_suspend_alarm_due(struct kunit *test)
 	pm_suspend_clear_flags();
 }
 
+static void apple_pmu_rtc_test_hibernate_restore(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
+	const struct apple_pmu_rtc_hw *hw = ctx->rtc->hw;
+
+	put_unaligned_le64(100ULL << APPLE_PMU_RTC_HZ_SHIFT, &ctx->regs[hw->counter]);
+	apple_pmu_rtc_test_set_alarm(ctx, U32_MAX);
+	ctx->regs[hw->control] = APPLE_PMU_RTC_ARM | hw->monitor_bit;
+	ctx->regs[hw->mask] = 0;
+	ctx->regs[hw->event] = hw->event_bit;
+
+	/* Non-cold restore performs no I/O and keeps the alarm untouched. */
+	ctx->restored_cold = false;
+	ctx->reg_ops = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_pm.restore(ctx->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->reg_ops, 0U);
+	KUNIT_EXPECT_NE(test, ctx->regs[hw->control] & APPLE_PMU_RTC_ARM, 0U);
+
+	/* Cold hibernation restore disarms firmware boot sentinels and clears latched events. */
+	ctx->restored_cold = true;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_pm.restore(ctx->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs[hw->control] & APPLE_PMU_RTC_ARM, 0U);
+	KUNIT_EXPECT_NE(test, ctx->regs[hw->mask] & APPLE_PMU_RTC_ALARM, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->regs[hw->event] & hw->event_bit, 0U);
+
+	/* Cold restore preserves a valid near-term pending alarm. */
+	apple_pmu_rtc_test_set_alarm(ctx, 200);
+	ctx->regs[hw->control] = APPLE_PMU_RTC_ARM | hw->monitor_bit;
+	ctx->regs[hw->mask] = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_pm.restore(ctx->dev), 0);
+	KUNIT_EXPECT_NE(test, ctx->regs[hw->control] & APPLE_PMU_RTC_ARM, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->regs[hw->mask] & APPLE_PMU_RTC_ALARM, 0U);
+
+	/* Cold restore propagates SPMI errors. */
+	ctx->reg_error = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_pm.restore(ctx->dev), -EIO);
+	ctx->reg_error = 0;
+
+	/* After a fatal IRQ I/O error, restore does not touch the broken bus. */
+	ctx->rtc->io_failed = true;
+	ctx->reg_ops = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_pm.restore(ctx->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->reg_ops, 0U);
+}
+
+static void apple_pmu_rtc_test_suspend_io_failed(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
+
+	ctx->rtc->io_failed = true;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_prepare(ctx->dev), -EBUSY);
+
+	/* Must refuse s2idle / non-firmware suspend and !device_may_wakeup too. */
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), -EBUSY);
+	device_set_wakeup_enable(ctx->dev, false);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), -EBUSY);
+
+	/* Must refuse firmware suspend and direct check_due as well. */
+	device_set_wakeup_enable(ctx->dev, true);
+	pm_set_suspend_via_firmware();
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_check_due(ctx->rtc, 0), -EBUSY);
+	pm_suspend_clear_flags();
+}
+
+static void apple_pmu_rtc_test_wall_range(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
+	struct rtc_time tm;
+	struct rtc_wkalrm alarm;
+
+	kunit_activate_static_stub(test, apple_pmu_rtc_offset,
+				   apple_pmu_rtc_test_stub_offset);
+
+	put_unaligned_le64(100ULL << APPLE_PMU_RTC_HZ_SHIFT,
+			   &ctx->regs[ctx->rtc->hw->counter]);
+	apple_pmu_rtc_test_set_alarm(ctx, 100);
+
+	/* Negative offset pushing wall-clock time below 0 -> -ERANGE. */
+	ctx->offset_ticks = -200LL << APPLE_PMU_RTC_HZ_SHIFT;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_read_time(ctx->dev, &tm), -ERANGE);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_read_alarm(ctx->dev, &alarm), -ERANGE);
+
+	/* Large positive offset pushing wall-clock time past 9999 -> -ERANGE. */
+	ctx->offset_ticks = (RTC_TIMESTAMP_END_9999 - 50LL) << APPLE_PMU_RTC_HZ_SHIFT;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_read_time(ctx->dev, &tm), -ERANGE);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_read_alarm(ctx->dev, &alarm), -ERANGE);
+
+	/* In-range offset succeeds in both read_time and read_alarm. */
+	ctx->offset_ticks = 1000LL << APPLE_PMU_RTC_HZ_SHIFT;
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_read_time(ctx->dev, &tm), 0);
+	KUNIT_EXPECT_EQ(test, rtc_tm_to_time64(&tm), 1100LL);
+	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_read_alarm(ctx->dev, &alarm), 0);
+	KUNIT_EXPECT_EQ(test, rtc_tm_to_time64(&alarm.time), 1100LL);
+}
+
 static struct kunit_case apple_pmu_rtc_test_cases[] = {
 	KUNIT_CASE(apple_pmu_rtc_test_lifo_teardown),
 	KUNIT_CASE(apple_pmu_rtc_test_register_fail_no_disable),
@@ -1213,6 +1377,9 @@ static struct kunit_case apple_pmu_rtc_test_cases[] = {
 	KUNIT_CASE(apple_pmu_rtc_test_release_irq_race),
 	KUNIT_CASE(apple_pmu_rtc_test_no_irq_lifecycle),
 	KUNIT_CASE(apple_pmu_rtc_test_suspend_alarm_due),
+	KUNIT_CASE(apple_pmu_rtc_test_hibernate_restore),
+	KUNIT_CASE(apple_pmu_rtc_test_suspend_io_failed),
+	KUNIT_CASE(apple_pmu_rtc_test_wall_range),
 	{}
 };
 
