@@ -10,6 +10,7 @@
 
 #include <kunit/static_stub.h>
 #include <linux/blkdev.h>
+#include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
@@ -171,6 +172,7 @@ struct dwc3_apple_hw {
  * @mmio_resource: Resource to be passed to dwc3_core_probe
  * @apple_regs: Apple-specific DWC3 registers
  * @reset: Reset control
+ * @susp_clk_rate: Rate of the suspend clock, for the core's power-down scale; 0 if unknown
  * @usb2_phy: USB2 PHY, set to device mode before the core is brought up; the xHCI root hub
  *	      sets host mode
  * @usb3_phy: USB3 PHY, configured after the core is brought up
@@ -205,6 +207,7 @@ struct dwc3_apple {
 	void __iomem *apple_regs;
 
 	struct reset_control *reset;
+	u32 susp_clk_rate;
 	struct phy *usb2_phy;
 	struct phy *usb3_phy;
 	struct usb_role_switch *role_sw;
@@ -918,6 +921,7 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc, enum dwc3_apple_st
 	probe_data.properties.xhci_run_in_s2idle = true;
 	/* The link to a Realtek 0bda:0423 hub dies with U1 and U2 both on (T6040). */
 	probe_data.properties.usb3_hub_no_u1 = true;
+	probe_data.properties.susp_clk_rate = appledwc->susp_clk_rate;
 
 	/*
 	 * This runs from the role switch callback, so a failure leaves the glue
@@ -2970,6 +2974,7 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct dwc3_apple *appledwc;
+	struct clk *susp_clk;
 	int ret;
 
 	appledwc = devm_kzalloc_obj(&pdev->dev, *appledwc);
@@ -3000,6 +3005,13 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	if (IS_ERR(appledwc->reset))
 		return dev_err_probe(&pdev->dev, PTR_ERR(appledwc->reset),
 				     "Failed to get reset control\n");
+
+	/* It runs while a port is suspended too, so it stays on as long as the glue is bound. */
+	susp_clk = devm_clk_get_optional_enabled(dev, "suspend");
+	if (IS_ERR(susp_clk))
+		return dev_err_probe(dev, PTR_ERR(susp_clk),
+				     "Failed to get the suspend clock\n");
+	appledwc->susp_clk_rate = clk_get_rate(susp_clk);
 
 	appledwc->usb2_phy = devm_phy_get(dev, "usb2-phy");
 	if (IS_ERR(appledwc->usb2_phy))
