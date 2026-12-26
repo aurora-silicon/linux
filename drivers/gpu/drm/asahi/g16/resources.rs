@@ -8,6 +8,7 @@
 
 use super::{
     command::Command,
+    hw::client::PassStorage,
     object::{Factory, FwObject, Objects},
     pools::{idle_ext, PbEpoch, PoolSet},
     slots::{ComputeSlot, PassCmds, PassSlot, Placement, UnitCmds},
@@ -1261,8 +1262,8 @@ const OPTIONAL_EXT_MEM_RESERVE_MIN: u64 = 512 * 1024 * 1024;
 /// Minimum private `FW_ALLOC` VA headroom (bytes) kept clear of best-effort render and PB heap
 /// extensions so new VMs and recovery PB slots do not exhaust the firmware aperture.
 const OPTIONAL_EXT_FW_VA_RESERVE: u64 = 512 * 1024 * 1024;
-/// Mapped backing bytes of one extension [`PassSlot`] (`k >= BASE_RENDER_SLOTS`): 2 MiB TPC,
-/// 1 MiB tilemap, and 448 KiB of page-aligned metadata and scratch objects.
+/// Mapped backing bytes of one [`PassStorage::Slot`] [`PassSlot`]: 2 MiB TPC, 1 MiB tilemap, and
+/// 448 KiB of page-aligned metadata and scratch objects.
 const EXT_PASS_SLOT_BYTES: u64 = super::hw::client::TPC_SLOT_SIZE
     + super::hw::client::TILEMAP_SLOT_SIZE
     + 0x20000
@@ -1464,7 +1465,7 @@ fn should_expand_compute_ext(
 ///
 /// Steady 60/120 Hz single-pass depth-1 clients finish each frame before the next arrives
 /// (`active_passes == 0`, `render_count == 1`, inter-frame gap >= `BURST_GAP_NS`) and stay
-/// on the two base pass slots (~48.9 MiB). Extension tiers grow on demand: Tier 0 (`2..8`,
+/// on the two base pass slots (~6.9 MiB). Extension tiers grow on demand: Tier 0 (`2..8`,
 /// +20.6 MiB) allocates when a base pass slot is quarantined, a VM overlaps an in-flight render,
 /// submits a multi-pass command stream (`render_count >= BASE_RENDER_SLOTS`), or sustains a
 /// sub-2 ms back-to-back burst; higher tiers allocate only when live passes plus this submission
@@ -1862,7 +1863,8 @@ impl RenderArena {
 }
 
 /// One demand-grown tier of extension render pass slots (`slots`), allocated lazily so idle,
-/// single-pass, and shallow multi-pass VMs back only the tiers their concurrency requires.
+/// single-pass, and shallow multi-pass VMs back only the tiers their concurrency requires. Or
+/// the full-size storage of the base ones ([`Cache::back_full_passes`]).
 pub(crate) struct RenderExtArena(crate::cleanup::Deferred<RenderExtInner>);
 impl core::ops::Deref for RenderExtArena {
     type Target = RenderExtInner;
@@ -1890,6 +1892,7 @@ impl RenderExtArena {
         vm: &mmu::Vm,
         live: &Arc<super::vm::LiveToken>,
         slots: core::ops::Range<usize>,
+        storage: PassStorage,
     ) -> Result<Arc<Self>> {
         let count = slots.len();
         let mut objects = factory.objects(vm);
@@ -1903,7 +1906,13 @@ impl RenderExtArena {
         for k in slots.clone() {
             let cmds = factory.pass_cmds(k)?;
             passes.push(
-                PassSlot::new(&mut objects, k as u64, 1, &cmds, factory.cluster_meta_size)?,
+                PassSlot::with_storage(
+                    &mut objects,
+                    k as u64,
+                    &cmds,
+                    factory.cluster_meta_size,
+                    storage,
+                )?,
                 GFP_KERNEL,
             )?;
             tpc_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
@@ -2093,6 +2102,9 @@ struct Ready {
     /// SCS-capable units, for jobs with compute scratch.
     compute_scs: Option<Arc<ComputeUnitSet>>,
     render: Option<Arc<RenderArena>>,
+    /// Full-size storage of the base pass slots, from the VM's first render that needs it on
+    /// ([`Cache::back_full_passes`]). Every later render on those slots uses it.
+    render_full: Option<Arc<RenderExtArena>>,
     /// Demand-grown extension render pass tiers (`EXT_RENDER_TIERS`).
     render_ext: [Option<Arc<RenderExtArena>>; EXT_RENDER_TIERS.len()],
     /// Demand-grown contiguous PB heap extension tiers (`PB_HEAP_EXT_TIERS`).
@@ -2639,6 +2651,7 @@ impl Cache {
                 ready.compute_uma_occ.take(),
                 ready.compute_scs.take(),
                 ready.render.take(),
+                ready.render_full.take(),
                 core::mem::take(&mut ready.render_ext),
                 core::mem::take(&mut ready.pb_heap_ext),
                 pb_ext,
@@ -2812,9 +2825,16 @@ impl Cache {
                     return None;
                 }
                 let slots = start..end;
-                RenderExtArena::new(&self.factory, &self.bind, &vm.vm, &self.live, slots)
-                    .ok()
-                    .map(GrownTier::Slots)
+                RenderExtArena::new(
+                    &self.factory,
+                    &self.bind,
+                    &vm.vm,
+                    &self.live,
+                    slots,
+                    PassStorage::Slot,
+                )
+                .ok()
+                .map(GrownTier::Slots)
             }
             (_, idx) => {
                 let (start, end) = PB_HEAP_EXT_TIERS[idx];
@@ -2839,6 +2859,27 @@ impl Cache {
             Some(client) => client.charging(build),
             None => build(),
         }
+    }
+
+    /// Backs full-size storage for the base pass slots once `commands` hold a render that needs
+    /// it. Not best effort: no other slot can run that render. The storage stays with the VM. Out
+    /// of line so [`Self::prepare`] keeps its stack frame small.
+    #[inline(never)]
+    fn back_full_passes(&self, ready: &mut Ready, vm: &VmState, commands: &[Command]) -> Result {
+        let needed = commands
+            .iter()
+            .any(|c| matches!(c, Command::Render(r) if r.storage == PassStorage::Full));
+        if needed && ready.render_full.is_none() {
+            ready.render_full = Some(RenderExtArena::new(
+                &self.factory,
+                &self.bind,
+                &vm.vm,
+                &self.live,
+                0..BASE_RENDER_SLOTS,
+                PassStorage::Full,
+            )?);
+        }
+        Ok(())
     }
 
     pub(crate) fn prepare(
@@ -2878,7 +2919,16 @@ impl Cache {
         let compute_scs = compute_seeds.needed != 0;
         let render_scs = render_seeds.needed != 0;
         let mut _render_prep: Option<RenderPrepGuard<'_>> = None;
-        let (compute, compute_ext, compute_uma, render_arena, render_ext, pb_heap_ext, pb_ext) = {
+        let (
+            compute,
+            compute_ext,
+            compute_uma,
+            render_arena,
+            render_full,
+            render_ext,
+            pb_heap_ext,
+            pb_ext,
+        ) = {
             // Never held by publication, completion, recovery or standby waits, so close() and
             // SUBMITs never block. A held render waits for it (add_late_pb): no GPU wait under it.
             let mut ready = self.ready.lock();
@@ -3001,6 +3051,7 @@ impl Cache {
                     ready.render_vm_counter = Some(hints.active_render_vms.clone());
                 }
             }
+            self.back_full_passes(&mut ready, vm, commands)?;
             if render_scs {
                 ready.render.as_ref().ok_or(EINVAL)?.ensure_scs(
                     &self.factory,
@@ -3080,6 +3131,7 @@ impl Cache {
                                 &vm.vm,
                                 &self.live,
                                 start..end,
+                                PassStorage::Slot,
                             )
                             .ok();
                             if state.render_ext[idx].is_none() {
@@ -3184,6 +3236,7 @@ impl Cache {
                     None
                 },
                 if render { ready.render.clone() } else { None },
+                ready.render_full.clone().filter(|_| render),
                 render_ext,
                 pb_heap_ext,
                 pb_ext,
@@ -3330,6 +3383,7 @@ impl Cache {
             compute_scs,
             render: render_arena,
             render_scs,
+            render_full,
             render_ext,
             pb_heap_ext,
             pb_ext: pb_ext.map(|ext| {
@@ -3359,6 +3413,9 @@ pub(crate) struct Prepared {
     pub(crate) render: Option<Arc<RenderArena>>,
     /// The job's renders use the arena's SCS-capable allocators (`render.scs`).
     render_scs: bool,
+    /// The base pass slots' full-size storage, if the VM had it when the job was prepared. They
+    /// use it instead of `render`'s.
+    render_full: Option<Arc<RenderExtArena>>,
     /// The VM's demand-grown extension render pass tiers when the job was prepared.
     pub(crate) render_ext: [Option<Arc<RenderExtArena>>; EXT_RENDER_TIERS.len()],
     /// The VM's demand-grown contiguous PB heap extension tiers when the job was prepared.
@@ -3614,8 +3671,10 @@ impl Prepared {
             .ok()
             .map(super::pools::Allocator::uma_lease)
     }
+    /// The arena holding pass slot `k` and its index there, unless that is `render`.
     fn render_ext_for(&self, k: usize) -> Option<(&Arc<RenderExtArena>, usize)> {
-        for tier in self.render_ext.iter().take_while(|t| t.is_some()).flatten() {
+        let ext = self.render_ext.iter().take_while(|t| t.is_some()).flatten();
+        for tier in Iterator::chain(self.render_full.iter(), ext) {
             if let Some(idx) = k.checked_sub(tier.start) {
                 if idx < tier.passes.len() {
                     return Some((tier, idx));
@@ -3637,29 +3696,15 @@ impl Prepared {
     }
     /// Render pass slot `k`: the VM's base slots, then its demand-grown extension tiers.
     pub(crate) fn render_pass(&self, k: usize) -> Result<&PassSlot> {
-        let base = &self.render()?.passes;
-        match base.get(k) {
-            Some(pass) => Ok(pass),
-            None => self
-                .render_ext_for(k)
-                .and_then(|(tier, idx)| tier.passes.get(idx))
-                .ok_or(EINVAL),
+        match self.render_ext_for(k) {
+            Some((tier, idx)) => tier.passes.get(idx),
+            None => self.render()?.passes.get(k),
         }
+        .ok_or(EINVAL)
     }
     /// The dirty high-water marks and clean prefix trackers for pass slot `k`.
     pub(crate) fn render_pass_dirty(&self, k: usize) -> Result<PassDirty<'_>> {
-        let base = self.render()?;
-        if k < base.passes.len() {
-            Ok(PassDirty {
-                tpc: &base.tpc_dirty[k],
-                tilemap: &base.tilemap_dirty[k],
-                tilemap_last: &base.tilemap_last[k],
-                tilemap_clean: &base.tilemap_clean[k],
-                heap: &base.heap_dirty[k],
-                ct_meta: &base.ct_meta_dirty[k],
-            })
-        } else {
-            let (tier, idx) = self.render_ext_for(k).ok_or(EINVAL)?;
+        if let Some((tier, idx)) = self.render_ext_for(k) {
             Ok(PassDirty {
                 tpc: &tier.tpc_dirty[idx],
                 tilemap: &tier.tilemap_dirty[idx],
@@ -3667,6 +3712,19 @@ impl Prepared {
                 tilemap_clean: &tier.tilemap_clean[idx],
                 heap: &tier.heap_dirty[idx],
                 ct_meta: &tier.ct_meta_dirty[idx],
+            })
+        } else {
+            let base = self.render()?;
+            if k >= base.passes.len() {
+                return Err(EINVAL);
+            }
+            Ok(PassDirty {
+                tpc: &base.tpc_dirty[k],
+                tilemap: &base.tilemap_dirty[k],
+                tilemap_last: &base.tilemap_last[k],
+                tilemap_clean: &base.tilemap_clean[k],
+                heap: &base.heap_dirty[k],
+                ct_meta: &base.ct_meta_dirty[k],
             })
         }
     }
@@ -3702,12 +3760,21 @@ impl Prepared {
     }
     /// The arena owning render pass slot `k`.
     pub(crate) fn pass_owner_arena(&self, k: usize) -> Option<PassOwnerArena> {
+        if let Some((tier, _)) = self.render_ext_for(k) {
+            return Some(PassOwnerArena::Ext(tier.clone()));
+        }
         let base = self.render.as_ref()?;
-        if k < base.passes.len() {
-            Some(PassOwnerArena::Base(base.clone()))
-        } else {
-            self.render_ext_for(k)
-                .map(|(tier, _)| PassOwnerArena::Ext(tier.clone()))
+        (k < base.passes.len()).then(|| PassOwnerArena::Base(base.clone()))
+    }
+    /// Whether `arena` is the one holding this job's render pass slot `k`.
+    pub(crate) fn pass_in(&self, k: usize, arena: &PassOwnerArena) -> bool {
+        match (self.render_ext_for(k), arena) {
+            (Some((tier, _)), PassOwnerArena::Ext(arena)) => Arc::ptr_eq(tier, arena),
+            (None, PassOwnerArena::Base(arena)) => self
+                .render
+                .as_ref()
+                .is_some_and(|base| Arc::ptr_eq(base, arena)),
+            _ => false,
         }
     }
     /// Compute unit `k`: the VM's base/SCS units, then its extension units.

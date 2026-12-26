@@ -519,6 +519,7 @@ pub mod g16 {
             pub fn render_pass_dirty(&self,k:usize)->Result<PassDirty<'_>>{let r=self.render.as_deref().ok_or(EINVAL)?;if k>=r.passes.len(){return Err(EINVAL);}Ok(PassDirty{tpc:&r.tpc_dirty[k],tilemap:&r.tilemap_dirty[k],tilemap_last:&r.tilemap_last[k],tilemap_clean:&r.tilemap_clean[k],heap:&r.heap_dirty[k],ct_meta:&r.ct_meta_dirty[k]})}
             pub fn set_pass_dirty(&self,k:usize,tpc:u64,tilemap:u64,heap:u64)->Result{let p=self.render_pass(k)?;if tpc>p.tpc.size as u64||tilemap>p.tilemap.size as u64||heap>p.heap.size as u64{return Err(E2BIG);}let d=self.render_pass_dirty(k)?;d.tpc.fetch_max(tpc,Ordering::Relaxed);d.tilemap.fetch_max(tilemap,Ordering::Relaxed);d.tilemap_last.store(tilemap,Ordering::Relaxed);d.tilemap_clean.store(0,Ordering::Relaxed);d.heap.fetch_max(heap,Ordering::Relaxed);Ok(())}
             pub fn pass_owner_arena(&self,_k:usize)->Option<PassOwnerArena>{self.render.as_ref().map(|r|PassOwnerArena::Base(r.clone()))}
+            pub fn pass_in(&self,_k:usize,arena:&PassOwnerArena)->bool{let PassOwnerArena::Base(a)=arena;self.render.as_ref().is_some_and(|r|crate::sync::Arc::ptr_eq(r,a))}
         }
         pub struct RenderArena{pub passes:KVec<super::slots::PassSlot>,pub tpc_dirty:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub tilemap_dirty:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub tilemap_last:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub tilemap_clean:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub heap_dirty:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub ct_meta_dirty:[AtomicU64;super::hw::sizes::RENDER_SLOTS]}
         impl RenderArena{ __SET_DIRTY__ }
@@ -687,6 +688,7 @@ pub mod g16 {
                     compute_scs: false,
                     render: None,
                     render_scs: false,
+                    render_full: None,
                     render_ext: [],
                     pb_heap_ext: [],
                     pb_ext: [{
@@ -1789,13 +1791,16 @@ pub mod g16 {
         assert!(c::scs_compute_records(count) <= c::PB_HEAP);
         assert_eq!((sizes::BASE_RENDER_SLOTS, sizes::RENDER_SLOTS), (2, 48));
         for i in 0..sizes::RENDER_SLOTS as u64 {
-            let (tpc, map) = if i < sizes::BASE_RENDER_SLOTS as u64 {
-                (c::TPC_SIZE, c::TILEMAP_SIZE)
-            } else {
-                (c::TPC_SLOT_SIZE, c::TILEMAP_SLOT_SIZE)
-            };
-            assert!(c::TPC + c::pass_off(i) + tpc <= c::pass_tilemap(i));
-            assert!(c::pass_tilemap(i) + map <= c::pass_base(i + 1));
+            let slot = c::PassStorage::Slot;
+            assert!(slot.tpc(i) + c::TPC_SLOT_SIZE <= slot.tilemap(i));
+            let mut end = slot.tilemap(i) + c::TILEMAP_SLOT_SIZE;
+            if i < sizes::BASE_RENDER_SLOTS as u64 {
+                let full = c::PassStorage::Full;
+                assert!(end <= full.tpc(i));
+                assert!(full.tpc(i) + c::TPC_SIZE <= full.tilemap(i));
+                end = full.tilemap(i) + c::TILEMAP_SIZE;
+            }
+            assert!(end <= c::pass_base(i + 1));
             assert!(c::pass_base(i + 1) <= c::DYNAMIC.start);
         }
 
@@ -2196,13 +2201,8 @@ pub mod g16 {
         let mut passes=KVec::new();
         for k in 0..g16::hw::sizes::RENDER_SLOTS as u64 {
             let pass=g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64), 0).unwrap();
-            if k < g16::hw::sizes::BASE_RENDER_SLOTS as u64 {
-                assert_eq!(pass.tpc.size as u64, g16::hw::client::TPC_SIZE);
-                assert_eq!(pass.tilemap.size as u64, g16::hw::client::TILEMAP_SIZE);
-            } else {
-                assert_eq!(pass.tpc.size as u64, g16::hw::client::TPC_SLOT_SIZE);
-                assert_eq!(pass.tilemap.size as u64, g16::hw::client::TILEMAP_SLOT_SIZE);
-            }
+            assert_eq!(pass.tpc.size as u64, g16::hw::client::TPC_SLOT_SIZE);
+            assert_eq!(pass.tilemap.size as u64, g16::hw::client::TILEMAP_SLOT_SIZE);
             passes.push(pass,0).unwrap();
         }
         let arena=render_arena(passes);
@@ -3315,12 +3315,28 @@ pub mod g16 {
         assert_eq!(target_render_slots(&mut last, &mut burst, 50_000_000, 20, 0, false, BASE_RENDER_SLOTS), tier2_end);
         assert_eq!(target_render_slots(&mut last, &mut burst, 60_000_000, 32, 0, false, BASE_RENDER_SLOTS), full_end);
 
-        // Verify exact per-slot mapped backing bytes for Base vs Ext slots.
+        // Verify exact mapped backing bytes per slot: base slots start at the size of an
+        // extension slot, and only they can have full-size storage, beside the other one.
+        use g16::{hw::client::PassStorage, slots::PassSlot};
         let mut o_base = Objects::new();
-        g16::slots::PassSlot::new(&mut o_base, 0, 1, &crate::g16::object::test_cmds((0) as u64), 0).unwrap();
+        PassSlot::new(&mut o_base, 0, 1, &crate::g16::object::test_cmds(0), 0).unwrap();
         let base_slot_bytes: usize = o_base.objects.iter().map(|obj| obj.mapped).sum();
         // Microsequences and barrier records are the device-lifetime records of the index.
-        assert_eq!(base_slot_bytes, (16 * 1024 + 8 * 1024 + 448) * 1024);
+        assert_eq!(base_slot_bytes, (2 * 1024 + 1024 + 448) * 1024);
+        let mut o_full = Objects::new();
+        PassSlot::with_storage(&mut o_full, 0, &crate::g16::object::test_cmds(0), 0, PassStorage::Full).unwrap();
+        let full_slot_bytes: usize = o_full.objects.iter().map(|obj| obj.mapped).sum();
+        assert_eq!(full_slot_bytes, (16 * 1024 + 8 * 1024 + 448) * 1024);
+        assert_eq!(BASE_RENDER_SLOTS * (full_slot_bytes - base_slot_bytes), 42 << 20);
+        for a in o_base.objects.iter().filter(|a| a.gva.is_some()) {
+            for b in o_full.objects.iter().filter(|b| b.gva.is_some()) {
+                let (a0, b0) = (a.gva.unwrap(), b.gva.unwrap());
+                assert!(a0 + a.mapped as u64 <= b0 || b0 + b.mapped as u64 <= a0);
+            }
+        }
+        let refused = PassSlot::with_storage(
+            &mut Objects::new(), 2, &crate::g16::object::test_cmds(2), 0, PassStorage::Full);
+        assert_eq!(refused.err(), Some(EINVAL));
         let mut o_ext = Objects::new();
         g16::slots::PassSlot::new(&mut o_ext, 2, 1, &crate::g16::object::test_cmds((2) as u64), 0).unwrap();
         let ext_slot_bytes: usize = o_ext.objects.iter().map(|obj| obj.mapped).sum();
@@ -7694,15 +7710,18 @@ mod render_scs {
         for i in 0..z::RENDER_SLOTS as u64 {
             let mut o = Objects::new();
             let pass = PassSlot::new(&mut o, i, 1, &test_cmds(i), 0).unwrap();
-            let (stride, tpc, tilemap) = if i < 2 { (32, 16, 8) } else { (8, 2, 1) };
+            let stride = if i < 2 { 32 } else { 8 };
             let slot = c::pass_base(i)..c::pass_base(i + 1);
             assert_eq!(slot.end - slot.start, stride << 20);
-            assert_eq!(
-                (pass.tpc.size, pass.tilemap.size),
-                (tpc << 20, tilemap << 20)
-            );
+            assert_eq!((pass.tpc.size, pass.tilemap.size), (2 << 20, 1 << 20));
+            // Full-size storage of a base slot is mapped beside its slot-size one.
+            let full = PassSlot::with_storage(&mut o, i, &test_cmds(i), 0, c::PassStorage::Full);
+            match full {
+                Ok(full) => assert_eq!((full.tpc.size, full.tilemap.size), (16 << 20, 8 << 20)),
+                Err(e) => assert_eq!((e, i >= 2), (EINVAL, true)),
+            }
             let mut records = objects(&o);
-            assert_eq!(records.len(), 10);
+            assert_eq!(records.len(), if i < 2 { 20 } else { 10 });
             // The work pages are hints for dynamic lower aliases. Reserve them here too.
             records.push(c::FS_WORK_PAGE + c::pass_off(i)..c::FS_WORK_PAGE + c::pass_off(i) + PAGE);
             records.push(c::TA_WORK_PAGE + c::pass_off(i)..c::TA_WORK_PAGE + c::pass_off(i) + PAGE);

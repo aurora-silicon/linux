@@ -99,7 +99,13 @@ zls_predicate = hardware[hardware.index('pub(crate) const fn supports_zls_depth_
 zls_predicate = zls_predicate[:zls_predicate.index('}') + 1]
 variants = (SOURCE.parent.parent / 'hw/mod.rs').read_text()
 variants = re.search(r'pub\(crate\) enum GpuVariant \{.*?^\}', variants, re.M | re.S)[0]
-capacities = '\n'.join(re.findall(r'pub\(crate\) const (?:TPC_SIZE|TILEMAP_SIZE|SCS_POOL_WINDOW): u64 = .*?;', hardware))
+capacities = '\n'.join(re.findall(
+    r'pub\(crate\) const (?:SCS_POOL_WINDOW|FS_WORK_PAGE|WORK_STRIDE|PASS_STRIDE|EXT_PASS_STRIDE|EXT_PASS_BASE|TPC|'
+    r'TPC_SIZE|TILEMAP_SIZE|TPC_SLOT_SIZE|TILEMAP_SLOT_SIZE|TILEMAP_SLOT_OFF|FULL_META_OFF|FULL_TPC_OFF|'
+    r'FULL_TILEMAP_OFF): u64 =[^;]*;', hardware))
+capacities += '\n' + '\n'.join(re.search(rf'^    {item} \{{.*?^    \}}', hardware, re.M | re.S)[0] for item in (
+    r'#\[derive\([^)]*\)\]\n    pub\(crate\) enum PassStorage', 'impl PassStorage',
+    r'pub\(crate\) const fn pass_base\(i: u64\) -> u64', r'pub\(crate\) const fn pass_off\(i: u64\) -> u64'))
 names = ['drm_asahi_cmd_header', 'drm_asahi_attachment', 'drm_asahi_cmd_render',
          'drm_asahi_cmd_compute', 'drm_asahi_bg_eot', 'drm_asahi_zls_buffer',
          'drm_asahi_timestamp', 'drm_asahi_timestamps', 'drm_asahi_helper_program',
@@ -180,7 +186,7 @@ mod hw {
     }
 
     pub const USER_RANGE: core::ops::Range<u64> = 0x4000..((1u64 << 42) - 0x8000);
-    pub mod sizes { pub const MAX_ATTACHMENTS: usize = 16; }
+    pub mod sizes { pub const MAX_ATTACHMENTS: usize = 16; pub const BASE_RENDER_SLOTS: usize = 2; }
     pub mod client { pub const PB_HEAP_SIZE:u64=0x10000000; CAPACITIES }
 }
 mod fw {

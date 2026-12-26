@@ -1131,6 +1131,7 @@ ASAHI_TESTS = {
     'g15-zero-words-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-compute-receipt-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-late-pb-spare-tests.py': [([], PASS), (['--mutations'], PASS)],
+    'g16-pass-storage-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ('drop-g16-sparse-tiles', 'drop-tracked-route', 'allow-non-single-page'), out()),
     'g16-submit-refusal-tests.py': [([], PASS)] +

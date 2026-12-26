@@ -617,8 +617,7 @@ pub(crate) struct PassSlot {
 }
 
 impl PassSlot {
-    /// Allocates pass slot `i`'s objects, with their client leaf classes, around the
-    /// device-lifetime command records `cmds` of index `i`.
+    /// Allocates pass slot `i` with slot-size storage ([`Self::with_storage`]).
     pub(crate) fn new(
         o: &mut Objects,
         i: u64,
@@ -626,19 +625,25 @@ impl PassSlot {
         cmds: &PassCmds,
         ct_meta_size: usize,
     ) -> Result<Self> {
-        let sh = Class::Shared;
-        let off = client::pass_off(i);
-        let tpc = if i >= sizes::BASE_RENDER_SLOTS as u64 {
-            client::TPC_SLOT_SIZE
-        } else {
-            client::TPC_SIZE
-        };
-        let tilemap = if i >= sizes::BASE_RENDER_SLOTS as u64 {
-            client::TILEMAP_SLOT_SIZE
-        } else {
-            client::TILEMAP_SIZE
-        };
         let _ = pre_records;
+        Self::with_storage(o, i, cmds, ct_meta_size, client::PassStorage::Slot)
+    }
+
+    /// Allocates pass slot `i`'s objects, with their client leaf classes, around the
+    /// device-lifetime command records `cmds` of index `i`. Only a base slot has room for
+    /// full-size `storage`.
+    pub(crate) fn with_storage(
+        o: &mut Objects,
+        i: u64,
+        cmds: &PassCmds,
+        ct_meta_size: usize,
+        storage: client::PassStorage,
+    ) -> Result<Self> {
+        if storage == client::PassStorage::Full && i >= sizes::BASE_RENDER_SLOTS as u64 {
+            return Err(EINVAL);
+        }
+        let sh = Class::Shared;
+        let off = storage.meta_off(i);
 
         let aux = alloc(o, 0x20000, sh, Client::nc(client::AUX + off), 0, false)?;
         let mut pre = KVec::with_capacity(3, GFP_KERNEL)?;
@@ -656,17 +661,17 @@ impl PassSlot {
         )?;
         let tpc = alloc(
             o,
-            tpc as usize,
+            storage.tpc_size() as usize,
             sh,
-            Client::nc(client::TPC + off),
+            Client::nc(storage.tpc(i)),
             0,
             false,
         )?;
         let tilemap = alloc(
             o,
-            tilemap as usize,
+            storage.tilemap_size() as usize,
             sh,
-            Client::nc(client::pass_tilemap(i)),
+            Client::nc(storage.tilemap(i)),
             0,
             false,
         )?;
@@ -2083,9 +2088,7 @@ impl Slots {
                 });
                 let full_clean = clean && sync_bytes == 0;
                 if let Some(id) = vm_id {
-                    let same_vm = !self.render.scrub_full[k]
-                        && self.render.owner[k].as_ref().is_some_and(|o| o.id == id);
-                    if same_vm {
+                    if self.pass_is_warm(resources, k, id) {
                         if full_clean {
                             return Some(k);
                         }
@@ -2135,6 +2138,17 @@ impl Slots {
             }
         }
         None
+    }
+    /// Whether render pass slot `k` last ran a render of VM `vm_id` in the storage `resources`
+    /// has for it, and no full scrub is due: its next claim may reset the active spans only.
+    fn pass_is_warm(&self, resources: &super::resources::Prepared, k: usize, vm_id: u64) -> bool {
+        !self.render.scrub_full[k]
+            && self.render.owner[k]
+                .as_ref()
+                .is_some_and(|vm| vm.id == vm_id)
+            && self.render.arena[k]
+                .as_ref()
+                .is_some_and(|arena| resources.pass_in(k, arena))
     }
     /// Whether the most recent claim of render pass slot `k` requires writing the entire
     /// TA/FS work images (first use, cross-VM switch, cancelled preparation, error, or
@@ -2217,12 +2231,7 @@ impl Slots {
             return Err(EBUSY);
         }
         self.fold_scrub_stats();
-        let full = self.render.scrub_full[k]
-            || vm_id.is_none_or(|id| {
-                self.render.owner[k]
-                    .as_ref()
-                    .is_none_or(|prev| prev.id != id)
-            });
+        let full = vm_id.is_none_or(|id| !self.pass_is_warm(resources, k, id));
         let pre_cleaned = self.scrub.take_clean(k);
         let p = resources.render_pass(k)?;
         let d = resources.render_pass_dirty(k)?;
