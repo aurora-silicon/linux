@@ -1,0 +1,1784 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! KUnit tests: Submission rings, packet decoding, limits, and hostile input validation.
+
+#[kernel::macros::kunit_tests(aurora_gpu_ring)]
+mod suite {
+    use super::super::helpers::*;
+    use crate::*;
+    use kernel::init::InPlaceInit;
+    use kernel::prelude::*;
+    use kernel::uapi;
+
+    fn pkt_hdr_put(buf: &mut [u8], ty: u32, psz: usize) -> (usize, usize) {
+        let sz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>() + psz;
+        let hdr = uapi::drm_aurora_pkt_hdr { type_: ty as u16, flags: 0, size_bytes: sz as u32 };
+        (put_pod(buf, 0, &hdr), sz)
+    }
+
+    fn pkt_decode_render(
+        r: &uapi::drm_aurora_pkt_render, lim: &ring::RenderLimits,
+    ) -> kernel::error::Result {
+        let mut b = [0u8; 512];
+        let (o, sz) = pkt_hdr_put(&mut b, uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER,
+            core::mem::size_of_val(r));
+        put_pod(&mut b, o, r);
+        ring::decode_packet(b.get(..sz).ok_or(EFAULT)?, lim, None).map(|_| ())
+    }
+
+    fn pkt_decode_compute(
+        c: &uapi::drm_aurora_pkt_compute, lim: &ring::RenderLimits,
+    ) -> kernel::error::Result {
+        let mut b = [0u8; 128];
+        let (o, sz) = pkt_hdr_put(&mut b, uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE,
+            core::mem::size_of_val(c));
+        put_pod(&mut b, o, c);
+        ring::decode_packet(b.get(..sz).ok_or(EFAULT)?, lim, None).map(|_| ())
+    }
+
+    fn compute_resources_packet(
+        buf: &mut [u8], progs: &[uapi::drm_aurora_compute_program],
+        edit: impl FnOnce(&mut uapi::drm_aurora_sub_hdr),
+    ) -> usize {
+        use core::mem::{size_of, size_of_val};
+        let sub_b = size_of::<uapi::drm_aurora_sub_hdr>() + size_of_val(progs);
+        let tot = size_of::<uapi::drm_aurora_pkt_hdr>()
+            + size_of::<uapi::drm_aurora_pkt_compute>() + sub_b;
+        ok!(buf.get_mut(..tot)).fill(0);
+        let hdr = uapi::drm_aurora_pkt_hdr {
+            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+            flags: 0, size_bytes: tot as u32,
+        };
+        let body = uapi::drm_aurora_pkt_compute {
+            cdm_ctrl_stream_base: 0x40_0000_4000, cdm_ctrl_stream_end: 0x40_0000_8000,
+            ..Default::default()
+        };
+        let mut sub = uapi::drm_aurora_sub_hdr {
+            type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES as u16,
+            count: progs.len() as u16, size_bytes: sub_b as u32,
+        };
+        edit(&mut sub);
+        let mut off = put_pod(buf, 0, &hdr);
+        off = put_pod(buf, off, &body);
+        off = put_pod(buf, off, &sub);
+        for p in progs { off = put_pod(buf, off, p); }
+        off
+    }
+
+    #[inline(never)]
+    fn mixed_kick_packet(buf: &mut [u8], render: bool) -> usize {
+        if render {
+            let pkt = uapi::drm_aurora_pkt_render {
+                width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 8,
+                utile_width_px: 32, utile_height_px: 32, vdm_ctrl_stream_base: 0x10_1000_0000,
+                isp_scissor_base: 0x10_1000_1000, ..Default::default()
+            };
+            let (off, _) = pkt_hdr_put(buf, uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER,
+                core::mem::size_of_val(&pkt));
+            put_pod(buf, off, &pkt)
+        } else {
+            let pkt = uapi::drm_aurora_pkt_compute {
+                cdm_ctrl_stream_base: 0x10_0000_4000, cdm_ctrl_stream_end: 0x10_0000_8000,
+                ..Default::default()
+            };
+            let (off, _) = pkt_hdr_put(buf, uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE,
+                core::mem::size_of_val(&pkt));
+            put_pod(buf, off, &pkt)
+        }
+    }
+
+    #[test]
+    fn test_ring_wrap_and_decode() {
+        let (mut buf, mut pkt, mut pkt_buf) = ([0u8; 256], [0u8; 256], [0u8; 256]);
+        let hdr = pkt_hdr(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+            core::mem::size_of::<uapi::drm_aurora_pkt_hdr>()
+                + core::mem::size_of::<uapi::drm_aurora_pkt_compute>());
+        let off = put_pod(&mut pkt, 0, &hdr);
+        put_pod(&mut pkt, off, &uapi::drm_aurora_pkt_compute {
+            cdm_ctrl_stream_base: 0x10_0000_4000, cdm_ctrl_stream_end: 0x10_0000_8000,
+            ..Default::default()
+        });
+        for i in 0..hdr.size_bytes as usize {
+            *ok!(buf.get_mut((240 + i) & 255)) = *ok!(pkt.get(i));
+        }
+        let mut cons = 240u32;
+        let res = ok!(ring::read_next(
+            ring::RingView::from_slice(&buf), 255, &mut cons, 240 + hdr.size_bytes,
+            &mut pkt_buf, &ring::RenderLimits::KUNIT, None,
+        ));
+        checks!(res.is_some());
+        let (decoded, is_nop) = ok!(res);
+        checks!(!is_nop);
+        eqs!(decoded.compute.cdm_ctrl_stream_base => 0x10_0000_4000, cons => 240 + hdr.size_bytes);
+    }
+
+    #[test]
+    fn test_ring_hostile_packets_rejected() {
+        checks!(decode_kunit(&[0u8; 4]).is_err());
+        let mut raw = [0u8; 8];
+        for (ty, want_ok) in [
+            (0xdead, false), (uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16, false),
+            (uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP as u16, true),
+        ] {
+            put_pod(&mut raw, 0, &pkt_hdr(ty, 8));
+            eqs!(decode_kunit(&raw).is_ok() => want_ok);
+        }
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let mut rbuf = [0u8; 512];
+        let rhdr = pkt_hdr(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16, hsz + rsz);
+        for (width_px, samples) in [(65536, 1), (64, 3)] {
+            let o = put_pod(&mut rbuf, 0, &rhdr);
+            let n = put_pod(&mut rbuf, o, &uapi::drm_aurora_pkt_render {
+                width_px, height_px: 64, layers: 1, samples, ..Default::default()
+            });
+            checks!(decode_kunit(ok!(rbuf.get(..n))).is_err());
+        }
+    }
+
+    #[test]
+    fn test_tier3_scratch_helpers() {
+        use uapi::drm_aurora_scratch_helper as Helper;
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH as SCRATCH;
+        let limits = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8103)));
+        let classic = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
+        let decode = |lim: &ring::RenderLimits, render: bool, flags, list: &[Helper], copies| {
+            let mut buf = [0u8; 512];
+            let start = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+            let (ty, mut off) = if render {
+                (uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER,
+                    put_pod(&mut buf, start, &uapi::drm_aurora_pkt_render {
+                        width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 8,
+                        utile_width_px: 32, utile_height_px: 32, render_flags: flags,
+                        vdm_ctrl_stream_base: 0x10_1000_0000, isp_scissor_base: 0x10_1000_1000,
+                        ..Default::default()
+                    }))
+            } else {
+                (uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE,
+                    put_pod(&mut buf, start, &uapi::drm_aurora_pkt_compute {
+                        cdm_ctrl_stream_base: 0x10_0000_4000, cdm_ctrl_stream_end: 0x10_0000_8000,
+                        ..Default::default()
+                    }))
+            };
+            for _ in 0..copies {
+                let size = core::mem::size_of::<uapi::drm_aurora_sub_hdr>()
+                    + core::mem::size_of_val(list);
+                off = put_pod(&mut buf, off, &uapi::drm_aurora_sub_hdr {
+                    type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_SCRATCH_HELPERS as u16,
+                    count: list.len() as u16, size_bytes: size as u32,
+                });
+                for h in list { off = put_pod(&mut buf, off, h); }
+            }
+            put_pod(&mut buf, 0, &pkt_hdr(ty as u16, off));
+            ring::decode_packet(buf.get(..off).ok_or(EFAULT)?, lim, None)
+        };
+        let h = Helper { binary: 0x4001, config: 1 << 16, data: 0x10_0000_4000 };
+        let none = Helper::default();
+        let fs = ok!(decode(&limits, true, 0, &[none, h], 1));
+        let vs = ok!(decode(&limits, true, SCRATCH, &[h, none], 1));
+        let cs = ok!(decode(&limits, false, 0, &[h], 1));
+        eqs!(fs.helpers[0].binary => 0, fs.helpers[1].data => h.data,
+            vs.helpers[0].config => h.config, cs.helpers[0].binary => h.binary,
+            decode(&classic, true, 0, &[none, h], 1).err() => Some(EOPNOTSUPP),
+            decode(&limits, true, 0, &[h, none], 1).err() => Some(EINVAL),
+            decode(&limits, true, SCRATCH, &[], 0).err() => Some(EINVAL),
+            decode(&limits, true, 0, &[h], 1).err() => Some(EINVAL),
+            decode(&limits, false, 0, &[h], 2).err() => Some(EINVAL));
+        for bad in [none, Helper { binary: 2, ..h }, Helper { config: 1, ..h },
+                    Helper { data: 1, ..h }, Helper { data: 1 << 39, ..h }] {
+            eqs!(decode(&limits, false, 0, &[bad], 1).err() => Some(EINVAL));
+        }
+    }
+
+    #[test]
+    fn test_render_attachments_decode() {
+        let (hsz, rsz, ssz) = (
+            core::mem::size_of::<uapi::drm_aurora_pkt_hdr>(),
+            core::mem::size_of::<uapi::drm_aurora_pkt_render>(),
+            core::mem::size_of::<uapi::drm_aurora_sub_hdr>(),
+        );
+        let att = |pointer, size| uapi::drm_aurora_attachment { pointer, size, pad: 0, flags: 0 };
+        let decode = |list: &[uapi::drm_aurora_attachment], count, lim: &ring::RenderLimits| {
+            let (mut buf, sub_b) = ([0u8; 1024], ssz + core::mem::size_of_val(list));
+            let off = put_pod(&mut buf, 0, &pkt_hdr(
+                uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16, hsz + rsz + sub_b,
+            ));
+            let off = put_pod(&mut buf, off, &uapi::drm_aurora_pkt_render {
+                width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 8,
+                utile_width_px: 32, utile_height_px: 32, vdm_ctrl_stream_base: 0x10_1000_0000,
+                isp_scissor_base: 0x10_1000_1000, ..Default::default()
+            });
+            let mut off = put_pod(&mut buf, off, &uapi::drm_aurora_sub_hdr {
+                type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_ATTACHMENTS as u16,
+                count, size_bytes: sub_b as u32,
+            });
+            for a in list { off = put_pod(&mut buf, off, a); }
+            ring::decode_packet(buf.get(..off).ok_or(EFAULT)?, lim, None)
+        };
+        let (two, list) = (
+            ring::RenderLimits::KUNIT,
+            [att(0x40_0000_0000, 0x10_0000), att(0x40_0100_0000, 0x1000)],
+        );
+        let one = ring::RenderLimits { attachments: false, ..two };
+        let (cmd, full) = (ok!(decode(&list, 2, &two)), [att(0x1000, 0x1000); 17]);
+        checks!(decode(&full[..16], 16, &two).is_ok());
+        eqs!(ok!(cmd.attachments.ranges.get(..cmd.attachments.count))
+                => &[(0x40_0000_0000, 0x40_0010_0000), (0x40_0100_0000, 0x40_0100_1000)],
+            decode(&list, 2, &one).err() => Some(EOPNOTSUPP),
+            decode(&list, 1, &two).err() => Some(EINVAL),
+            decode(&[], 0, &two).err() => Some(EINVAL),
+            decode(&full, 17, &two).err() => Some(EINVAL));
+        for a in [
+            att(0x1000, 0), att(u64::MAX, 2),
+            uapi::drm_aurora_attachment { pad: 1, ..att(0x1000, 0x1000) },
+            uapi::drm_aurora_attachment { flags: 1, ..att(0x1000, 0x1000) },
+        ] { eqs!(decode(&[a], 1, &two).err() => Some(EINVAL)); }
+    }
+
+    #[test]
+    fn test_render_limits_match_stock() {
+        use uapi::drm_aurora_pkt_render as Pkt;
+        let dr = pkt_decode_render;
+        let good = Pkt {
+            width_px: 64, height_px: 64, layers: 1, samples: 4, sample_size_bytes: 8,
+            utile_width_px: 32, utile_height_px: 16, vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000, zls_ctrl: 0x0400_0022, ppp_ctrl: 0x203,
+            ..Default::default()
+        };
+        let m5 = ring::RenderLimits::KUNIT;
+        let g17p = ring::RenderLimits { samples8: false, ..m5 };
+        let classic = ring::RenderLimits { samples8: false, classic: true, ..m5 };
+        let single = ring::RenderLimits { render_prior: false, ..m5 };
+        let lims = [&m5, &g17p, &classic];
+        for (w, h) in [(16, 16), (32, 16), (32, 32)] {
+            let r = Pkt { utile_width_px: w, utile_height_px: h, ..good };
+            for lim in lims { checks!(dr(&r, lim).is_ok()); }
+        }
+        let older = Pkt { ta_prior_render: 2, frag_prior_render: 3, ..good };
+        let prior = Pkt { ta_prior_render: 1, ta_prior_compute: 2,
+            frag_prior_render: 1, frag_prior_compute: 3, ..good };
+        checks!(dr(&older, &m5).is_ok(), dr(&prior, &m5).is_ok());
+        eqs!(dr(&older, &single).err() => Some(EINVAL));
+        for id in [0x8122, 0x6030, 0x8132, 0x6040, 0x8140] {
+            let one = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(id)), 1);
+            checks!(dr(&older, &one).is_ok());
+        }
+        /* The M5 command set takes exact counts only on two render pairs. */
+        let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
+        let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+        for spec in [ok!(chip::lookup_by_id(0x8142)), m5_pro, a18] {
+            eqs!(spec.render_pairs() => 1);
+            let one = ring::RenderLimits::for_queue(spec, 1);
+            checks!(spec.m5.is_some(), dr(&prior, &one).is_ok());
+            eqs!(dr(&older, &one).err() => Some(EINVAL));
+        }
+        for bad in [
+            Pkt { ta_prior_render: 1 << 32, ..good }, Pkt { ta_prior_compute: 1 << 32, ..good },
+            Pkt { frag_prior_render: u64::MAX, ..good },
+            Pkt { frag_prior_compute: 1 << 32, ..good },
+        ] { eqs!(dr(&bad, &m5).err() => Some(EINVAL)); }
+        let bad: [fn(&mut Pkt); 10] = [
+            |r| { r.utile_width_px = 16; r.utile_height_px = 32; }, |r| r.utile_width_px = 8,
+            |r| r.samples = 0, |r| r.samples = 3, |r| r.layers = 0, |r| r.sample_size_bytes = 64,
+            |r| r.vdm_ctrl_stream_base = 0, |r| r.vdm_ctrl_stream_base |= 2,
+            |r| r.isp_scissor_base = 0, |r| r.isp_scissor_base |= 1,
+        ];
+        for edit in bad {
+            let mut r = good; edit(&mut r);
+            for lim in lims { eqs!(dr(&r, lim).err() => Some(EINVAL)); }
+        }
+        let r8 = Pkt { samples: 8, sample_size_bytes: 4, ..good };
+        let r4 = Pkt { isp_scissor_base: good.isp_scissor_base + 4, ..good };
+        checks!(dr(&r8, &m5).is_ok(), dr(&r4, &classic).is_ok());
+        eqs!(dr(&r8, &g17p).err() => Some(EINVAL), dr(&r4, &m5).err() => Some(EINVAL));
+        let cbad: [fn(&mut Pkt); 5] = [
+            |r| r.zls_ctrl = 0x2, |r| r.zls_ctrl |= 1,
+            |r| r.zls_ctrl = (r.zls_ctrl & !(3 << 25)) | (1 << 25),
+            |r| r.ppp_ctrl = 0x4, |r| r.isp_zls_pixels = 0x8000_0000,
+        ];
+        for edit in cbad {
+            let mut r = good; edit(&mut r);
+            eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
+        }
+        /* Stock's tile buffers: 128 KiB on M6 (G18G), 64 KiB on M5,
+         * 32 KiB on G13/G14, G15G and G15C, 48 KiB on G15S, G16G, G16S, G16C and G17P. */
+        for c in crate::chip::CHIPS.iter() {
+            let want = if c.is_hal400() {
+                131072
+            } else if c.m5.is_some() && !c.is_g17p_silicon() {
+                65536
+            } else if c.is_tier3()
+                || (c.is_classic() && !c.classic_layout().supports_render_scs)
+                || c.chip_id == 0x8122
+            {
+                32768
+            } else {
+                49152
+            };
+            assert_eq!(c.max_tile_buffer_bytes, want);
+        }
+        /* G18G (HAL400) admits up to 128 KiB single-sample utiles and 96 KiB 2x/4x MSAA utiles. */
+        let g18 = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8152)));
+        let g18_1x_128 = Pkt {
+            samples: 1, utile_width_px: 32, utile_height_px: 32, sample_size_bytes: 128, ..good
+        };
+        let g18_1x_136 = Pkt { sample_size_bytes: 136, ..g18_1x_128 };
+        let g18_4x_48 = Pkt {
+            samples: 4, utile_width_px: 32, utile_height_px: 16, sample_size_bytes: 48, ..good
+        };
+        let g18_4x_64 = Pkt { sample_size_bytes: 64, ..g18_4x_48 };
+        let g18_2x_48 = Pkt {
+            samples: 2, utile_width_px: 32, utile_height_px: 32, sample_size_bytes: 48, ..good
+        };
+        let g18_2x_64 = Pkt { sample_size_bytes: 64, ..g18_2x_48 };
+        checks!(
+            dr(&g18_1x_128, &g18).is_ok(),
+            dr(&g18_4x_48, &g18).is_ok(),
+            dr(&g18_2x_48, &g18).is_ok(),
+        );
+        eqs!(
+            dr(&g18_1x_136, &g18).err() => Some(EINVAL),
+            dr(&g18_4x_64, &g18).err() => Some(EINVAL),
+            dr(&g18_2x_64, &g18).err() => Some(EINVAL),
+        );
+    }
+
+    #[test]
+    fn test_compute_stream_bounds_match_stock() {
+        use uapi::drm_aurora_pkt_compute as Pkt;
+        let base = 0x10_0000_4000u64;
+        let dc = |b, e, lim| pkt_decode_compute(&Pkt {
+            cdm_ctrl_stream_base: b, cdm_ctrl_stream_end: e, ..Default::default() }, lim);
+        let df = |r, c, f, lim| pkt_decode_compute(&Pkt {
+            prior_render: r, prior_compute: c, compute_flags: f,
+            cdm_ctrl_stream_base: base, cdm_ctrl_stream_end: base + 4, ..Default::default() }, lim);
+        let sksm = ring::RenderLimits::KUNIT;
+        let classic = ring::RenderLimits {
+            classic: true, compute_flags: sksm.compute_flags & !ring::COST_MASK, ..sksm };
+        let tier3 = ring::RenderLimits {
+            scratch_va: Some((0x10_0000_0000, 0x70_0000_0000)), ..classic };
+        for lim in [&sksm, &classic] {
+            checks!(dc(base, base + 4, lim).is_ok());
+            for (b, e) in [(0, 0x100), (base | 2, base + 0x100), (base, base + 0x102),
+                (base, base), (base + 0x100, base)] { eqs!(dc(b, e, lim).err() => Some(EINVAL)); }
+        }
+        checks!(dc(base, base, &tier3).is_ok(), dc(base, base + 4, &tier3).is_ok());
+        for (b, e) in [(0, 0), (0, 0x100), (base | 2, base | 2), (base, base + 2),
+            (base + 4, base)] { eqs!(dc(b, e, &tier3).err() => Some(EINVAL)); }
+        let huge = base + (1 << 31) + 4;
+        checks!(dc(base, huge, &sksm).is_ok(), dc(base, huge - 4, &classic).is_ok(),
+            dc(base, huge - 4, &tier3).is_ok());
+        eqs!(dc(base, huge, &classic).err() => Some(EINVAL),
+            dc(base, huge, &tier3).err() => Some(EINVAL));
+        for f in [ring::COST_AUTO, ring::COST_LIGHT, ring::COST_HEAVY] {
+            checks!(df(0, u64::from(u32::MAX), f, &sksm).is_ok());
+            eqs!(df(0, 1 << 32, f, &sksm).err() => Some(EINVAL),
+                df(0, 1, f, &classic).err() => Some(EINVAL));
+        }
+        checks!(df(1, 1, 0, &sksm).is_ok(), df(2, 0, 0, &sksm).is_ok(),
+            df(u64::from(u32::MAX), 0, 0, &sksm).is_ok());
+        for (r, c, f) in [(0, 1, ring::COST_LIGHT | ring::COST_HEAVY),
+            (1 << 32, 0, 0), (0, 2, 0), (0, 1 << 40, 0)] {
+            eqs!(df(r, c, f, &sksm).err() => Some(EINVAL));
+        }
+    }
+
+    #[test]
+    fn test_compute_waits_for_the_named_render_only() {
+        use crate::queue::{fs_kick_through as fkt, RenderLog, RenderMark, Through, RENDER_LOG};
+        let rt = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER;
+        let ct = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE;
+        let (mut renders, mut computes, mut targets) = (0, 0, [None; 10]);
+        for (&(t, prior), dst) in [(rt, 0), (rt, 0), (rt, 0), (ct, 2), (rt, 0),
+            (rt, 0), (ct, 4), (ct, 1), (ct, 6), (ct, 0)].iter().zip(targets.iter_mut()) {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = t as u16; c.compute.prior_render = prior;
+            ring::number(&mut c, &mut renders, &mut computes);
+            *dst = ring::render_target(&c);
+        }
+        eqs!(renders => 5,
+            targets => [None, None, None, Some(2), None, None, Some(2), Some(5), None, None]);
+        let (mut log, mut replay) = (ok!(RenderLog::new()), ok!(RenderLog::new()));
+        let mk = |seq, pair, kick| RenderMark { seq, kick, stamp: seq, pair, initbm: false };
+        for seq in 1..=5u64 { log.note(mk(seq, 0, 100 + seq)); }
+        for (s, k) in [(2, 105), (4, 104)] { replay.note(mk(s, 0, k)); }
+        let (last, ov) = (Some((44u32, 105u64)), Some((44, 104)));
+        eqs!(log.through(2, 0) => Through::At(mk(2, 0, 102)),
+            fkt(last, log.through(2, 0)) => Some((44, 102)),
+            fkt(last, log.through(5, 0)) => Some((44, 105)),
+            log.render_wait(2, 0, last, ov) => ov, log.render_wait(2, 0, last, last) => last,
+            replay.render_wait(2, 0, last, ov) => last,
+            log.through(5, 1) => Through::Nothing, fkt(None, log.through(5, 1)) => None,
+            fkt(Some((44, 103)), log.through(5, 0)) => Some((44, 103)),
+            fkt(None, log.through(5, 0)) => None);
+        for (s, p, k) in [(6, 1, 201), (7, 0, 106)] { log.note(mk(s, p, k)); }
+        eqs!(log.through(6, 1) => Through::At(mk(6, 1, 201)),
+            log.through(6, 0) => Through::At(mk(5, 0, 105)),
+            log.through(7, 0) => Through::At(mk(7, 0, 106)));
+        log.note(mk(4, 0, 107));
+        eqs!(log.through(4, 0) => Through::At(mk(4, 0, 107)),
+            log.through(3, 0) => Through::At(mk(3, 0, 103)));
+        let mut classic = ok!(RenderLog::new());
+        for seq in 1..=3 { classic.note(mk(seq, 0, (1 << 24) - 2 + seq)); }
+        for (seq, tgt) in [(1, 0xffff_ff00), (2, 0), (3, 0x100)] {
+            let exp = mk(seq, 0, (1 << 24) - 2 + seq);
+            eqs!(classic.through(seq, 0) => Through::At(exp), exp.classic_target() => tgt);
+        }
+        let (mut long, n) = (ok!(RenderLog::new()), RENDER_LOG as u64 + 3);
+        for seq in 1..=n { long.note(mk(seq, 0, 1000 + seq)); }
+        long.note(mk(2, 0, 9999));
+        eqs!(long.through(n, 0) => Through::At(mk(n, 0, 1000 + n)),
+            long.through(3, 0) => Through::Newest,
+            long.through(4, 0) => Through::At(mk(4, 0, 1004)),
+            long.through(n, 1) => Through::Newest);
+    }
+
+    #[test]
+    fn test_g17p_render_waits_for_compute_replay() {
+        use crate::queue::{render_compute_hold, CompThrough, ComputeLog, ComputeMark, KeepReason};
+        let mut r = ring::DecodedCmd::zeroed();
+        r.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16; r.cseq = 5;
+        let mut log = ok!(ComputeLog::new());
+        let mk = |seq, kick| ComputeMark { seq, kick, stamp: kick, ch: 0 };
+        for (s, k) in [(2, 9), (3, 10), (4, 11)] { log.note(mk(s, k)); }
+        let hold = |r: &ring::DecodedCmd, first| render_compute_hold(r, 4, first);
+        eqs!(hold(&r, Some(3)) => None);
+        r.render.ta_prior_compute = 4; eqs!(hold(&r, Some(3)) => None);
+        r.render.frag_prior_compute = 3;
+        eqs!(hold(&r, None) => None, hold(&r, Some(3)) => Some(KeepReason::Replay));
+        r.render.ta_prior_compute = 1; eqs!(hold(&r, Some(3)) => Some(KeepReason::Barrier));
+        log.note(mk(3, 12)); r.render.ta_prior_compute = 3;
+        eqs!(hold(&r, Some(4)) => None, log.through(2, 0) => CompThrough::At(mk(2, 9)),
+            log.through(3, 0) => CompThrough::At(mk(3, 12)));
+        r.render.ta_prior_compute = 2;
+        eqs!(hold(&r, Some(4)) => Some(KeepReason::Replay), hold(&r, None) => None);
+    }
+
+    #[test]
+    fn test_render_exact_compute_prior_and_log() {
+        use crate::queue::{
+            comp_kick_through as ckt, resolve_render_compute_deps as rdeps, CompThrough,
+            ComputeLog, ComputeMark, RenderLog, RenderMark, Through, COMPUTE_LOG, RENDER_LOG,
+        };
+        let (mut renders, mut computes) = (0u64, 0u64);
+        for _ in 0..4 {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+            ring::number(&mut c, &mut renders, &mut computes);
+        }
+        let mut r = ring::DecodedCmd::zeroed();
+        r.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        (r.render.ta_prior_compute, r.render.frag_prior_compute) = (3, 1);
+        ring::number(&mut r, &mut renders, &mut computes);
+        eqs!(computes => 4, ring::render_compute_targets(&r) => (Some(2), Some(4)));
+        (r.render.ta_prior_compute, r.render.frag_prior_compute) = (5, 0);
+        eqs!(ring::render_compute_targets(&r) => (None, None));
+        let mut log = ok!(ComputeLog::new());
+        let mk = |seq, ch, kick| ComputeMark { seq, kick, stamp: seq, ch };
+        for (s, c, k) in [(1, 0, 10), (2, 1, 20), (3, 0, 11), (4, 2, 30)] { log.note(mk(s, c, k)); }
+        let pk = [Some((50u32, 11u64)), Some((51, 20)), Some((52, 30))];
+        eqs!(ckt(pk[0], log.through(2, 0)) => Some((50, 10)),
+            ckt(pk[1], log.through(2, 1)) => Some((51, 20)),
+            ckt(pk[2], log.through(2, 2)) => None);
+        let (mut ta, mut fs) = ([(0u32, 0u64, 0u64); 8], [(0u32, 0u64, 0u64); 4]);
+        type Dep = (u32, u64, u64);
+        type Case<'a> = (Option<u64>, Option<u64>, bool, &'a [Dep], &'a [Dep]);
+        let cases: [Case<'_>; 3] = [
+            (Some(2), Some(4), false, &[(50, 10, 1), (51, 20, 1)], &[(50, 11, 1), (52, 30, 1)]),
+            (None, Some(2), true, &[(50, 10, 1), (51, 20, 1)], &[]),
+            (Some(2), Some(4), true, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
+        ];
+        for (tt, ft, prom, wta, wfs) in cases {
+            let (tn, fn_) = rdeps(&log, &pk, tt, ft, prom, 1, &mut ta, &mut fs);
+            eqs!(tn => wta.len(), &ta[..tn] => wta, fn_ => wfs.len(), &fs[..fn_] => wfs);
+        }
+        let (mut long, n) = (ok!(ComputeLog::new()), COMPUTE_LOG as u64 + 3);
+        for seq in 1..=n { long.note(mk(seq, 0, 500 + seq)); }
+        eqs!(long.through(3, 0) => CompThrough::Newest,
+            long.through(4, 0) => CompThrough::At(mk(4, 0, 504)),
+            long.through(n, 1) => CompThrough::Newest);
+        // Stale-slot hole guard: skipping seq LOG+1 must ignore 128-stale slot 1.
+        let (mut ch, mut rh) = (ok!(ComputeLog::new()), ok!(RenderLog::new()));
+        let rmk = |seq, pair, kick| RenderMark { seq, kick, stamp: seq, pair, initbm: false };
+        for (s, k) in [(1, 10), (2, 11)] { ch.note(mk(s, 0, k)); rh.note(rmk(s, 0, k)); }
+        for seq in 3..=(COMPUTE_LOG as u64) { ch.note(mk(seq, 1, 100 + seq)); }
+        for seq in 3..=(RENDER_LOG as u64) { rh.note(rmk(seq, 1, 100 + seq)); }
+        ch.note(mk(COMPUTE_LOG as u64 + 2, 1, 900));
+        rh.note(rmk(RENDER_LOG as u64 + 2, 1, 900));
+        eqs!(ch.through(5, 0) => CompThrough::Newest, ch.through(1, 0) => CompThrough::Newest,
+            ch.through(5, 1) => CompThrough::At(mk(5, 1, 105)),
+            rh.through(5, 0) => Through::Newest, rh.through(1, 0) => Through::Newest,
+            rh.through(5, 1) => Through::At(rmk(5, 1, 105)));
+    }
+
+    #[test]
+    fn test_progress_timeline_ordering() {
+        use uapi::drm_aurora_queue_progress as Prog;
+        let mut page = Prog { ring_cons: 0, pad: 0, completed_timeline: 0 };
+        let (sa, sb) = (stamp_slot!(21, 0), stamp_slot!(22, 0));
+        let ((f5, s5), (f6, _), (f7, s7), (f8, s8)) = (
+            ok!(sa.push(false)), ok!(sb.push(true)), ok!(sb.push(true)), ok!(sa.push(false)),
+        );
+        // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
+        let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+        let so = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        for (f, v) in [(&f5, 5), (&f6, 6), (&f7, 7), (&f8, 8)] {
+            tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, f, f, v);
+        }
+        eqs!(page.completed_timeline => 0, sb.retire_hardirq(s7, 1) => 2,
+            page.completed_timeline => 0, sa.retire_hardirq(s5, 1) => 1,
+            page.completed_timeline => 7);
+        tl.detach(); eqs!(sa.retire_hardirq(s8, 1) => 1, page.completed_timeline => 7);
+    }
+
+    #[test]
+    fn test_packet_flags_match_stock() {
+        use uapi::{
+            drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD as AS_BUILD,
+            drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS as NO_QUERY,
+            drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX as MATRIX,
+            drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION as VISIBLE,
+            drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT as DBIAS,
+            drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES as FEW,
+            drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT as MESH,
+            drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING as NO_CLUSTER,
+            drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES as EMPTY,
+            drm_aurora_render_flags_DRM_AURORA_RENDER_SHADER_WRITES as WRITES,
+            drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES as SPLIT,
+            drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH as SCRATCH,
+            drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS as WHOLE,
+        };
+        const BASE_COMMON: u32 = EMPTY | DBIAS | FEW;
+        const COMMON: u32 = BASE_COMMON | MESH;
+        let render = |flags, lim: &ring::RenderLimits| pkt_decode_render(
+            &uapi::drm_aurora_pkt_render {
+                render_flags: flags, width_px: 64, height_px: 64, layers: 1, samples: 1,
+                sample_size_bytes: 8, utile_width_px: 32, utile_height_px: 32,
+                vdm_ctrl_stream_base: 0x10_1000_0000, isp_scissor_base: 0x10_1000_1000,
+                ..Default::default()
+            },
+            lim,
+        );
+        let compute = |flags, lim: &ring::RenderLimits| pkt_decode_compute(
+            &uapi::drm_aurora_pkt_compute {
+                cdm_ctrl_stream_base: 0x10_0000_4000, cdm_ctrl_stream_end: 0x10_0000_8000,
+                compute_flags: flags, ..Default::default()
+            },
+            lim,
+        );
+        for (id, takes, ctakes) in [
+            (0x8122, COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6030, COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6031, BASE_COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6032, BASE_COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6034, BASE_COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x8132, COMMON | SPLIT, AS_BUILD | NO_QUERY),
+            (0x8140, COMMON | SPLIT, AS_BUILD | NO_QUERY),
+            (
+                0x6050, COMMON | SPLIT | WRITES | WHOLE,
+                MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK,
+            ),
+        ] {
+            let spec = ok!(chip::lookup_by_id(id));
+            let lim = ring::RenderLimits::of(spec);
+            checks!(render(takes, &lim).is_ok());
+            for bit in 0..32 {
+                let f = 1u32 << bit;
+                let rexp = if takes & f != 0 { Ok(()) }
+                    else if f == SCRATCH && spec.is_classic() { Err(EOPNOTSUPP) }
+                    else { Err(EINVAL) };
+                eqs!(render(f, &lim) => rexp,
+                    compute(f, &lim) => if ctakes & f != 0 { Ok(()) } else { Err(EINVAL) });
+            }
+        }
+        /* M1 and M2 refuse `SPLIT_EMPTY_TILES`; M3 and later and A18 Pro take it on every firmware.
+         * `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` is reported exactly where it is taken. */
+        let refuse = [0x8103, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022];
+        let take = [
+            0x8122, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050, 0x8142,
+            0x8152,
+        ];
+        for spec in &chip::CHIPS {
+            let takes = take.contains(&spec.chip_id);
+            checks!(takes != refuse.contains(&spec.chip_id));
+            let lim = ring::RenderLimits::of(spec);
+            eqs!(render(SPLIT, &lim) => if takes { Ok(()) } else { Err(EINVAL) },
+                lim.takes_split_empty_tiles() => takes);
+        }
+    }
+
+    #[test] fn test_fw_wait_transitive_host_ts_and_settle() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{deferred_no_query_access, ForeignTsWriters, FwWaits, FOREIGN_TS_MAX};
+        const VM: u32 = 12;
+        let (slot_p, slot_q) = (stamp_slot!(31), stamp_slot!(32));
+        let (f_p, s_p) = ok!(slot_p.push(true));
+        let src_p = make_fw_src(31, 0x300, false, VM, 7, true);
+        fence::export_source(&f_p, src_p);
+        let (mut q_w, mut q_for) = (FwWaits::new(), ForeignTsWriters::new());
+        let mut deps = [(0, 0, 0); 8];
+        checks!(q_w.adopt(&f_p, VM, true), q_w.has_host_ts(), q_w.settled(false, 0, src_p.gen),
+            q_for.can_record(&q_w));
+        eqs!(q_w.take(false, 0, &mut deps) => 1);
+        q_for.record(&q_w);
+        let pending = q_for.first_pending();
+        checks!(pending.is_some(), !slot_q.host_timestamps_pending());
+        eqs!(pending.as_ref().map(|f| f.raw()) => Some(f_p.raw()));
+        let (f_q1, s_q1) = ok!(slot_q.push(false));
+        let exp_q = |f: &kernel::dma_fence::Fence, ts| {
+            let s = make_fw_src(32, ts, true, VM, 7, slot_q.host_timestamps_pending());
+            fence::export_source(f, s);
+        };
+        exp_q(&f_q1, 0x400);
+        let snap = q_for.snapshot_pending();
+        let foreign_f = ok!(snap[0].as_ref());
+        eqs!(foreign_f.raw() => f_p.raw());
+        let out_q1 = ok!(shim::OutFence::new()).arm(&[f_q1.raw(), foreign_f.raw()], None);
+        eqs!(slot_q.retire_hardirq(s_q1, 1) => 1);
+        let (mut r_w, mut q2_w, mut untaken) = (FwWaits::new(), FwWaits::new(), FwWaits::new());
+        checks!(shim::fence_is_signaled(f_q1.raw()), !shim::fence_is_signaled(out_q1.raw()),
+            !r_w.adopt(&out_q1, VM, false), q2_w.adopt(&out_q1, VM, true), q2_w.has_host_ts(),
+            untaken.adopt(&f_p, VM, true), untaken.has_host_ts());
+        let (f_q2, s_q2) = ok!(slot_q.push(false));
+        exp_q(&f_q2, 0x401);
+        let out_q2 = ok!(shim::OutFence::new()).arm(&[f_q2.raw(), f_p.raw()], None);
+        eqs!(slot_p.retire_hardirq(s_p, 1) => 1);
+        checks!(shim::fence_is_signaled(out_q1.raw()), !shim::fence_is_signaled(out_q2.raw()),
+            q_for.first_pending().is_none(),
+            untaken.settled(true, 0, src_p.gen), !untaken.has_host_ts(),
+            q_w.settled(false, 0, src_p.gen), !q_w.has_host_ts(),
+            r_w.adopt(&out_q2, VM, false), !r_w.has_host_ts());
+        let mut cap_for = ForeignTsWriters::new();
+        let mut cap_slots: KVec<kernel::sync::Arc<fence::StampSlot>> = KVec::new();
+        let mut cap_stamps: KVec<u64> = KVec::new();
+        for i in 0..=FOREIGN_TS_MAX {
+            let slot = stamp_slot!(40 + i as u32);
+            let (f, s) = ok!(slot.push(true));
+            let src = make_fw_src(40 + i as u32, 0x500 + i as u64, false, VM, 7, true);
+            fence::export_source(&f, src);
+            let mut w = FwWaits::new();
+            checks!(w.adopt(&f, VM, true));
+            if i < FOREIGN_TS_MAX {
+                checks!(cap_for.can_record(&w));
+            } else {
+                checks!(!cap_for.can_record(&w), w.first_host_ts_fence().is_some());
+                eqs!(ok!(cap_slots.first()).retire_hardirq(*ok!(cap_stamps.first()), 1) => 1);
+                checks!(cap_for.can_record(&w));
+            }
+            cap_for.record(&w);
+            ok!(cap_slots.push(slot, GFP_KERNEL)); ok!(cap_stamps.push(s, GFP_KERNEL));
+        }
+        for (slot, s) in cap_slots.iter().zip(cap_stamps.iter()).skip(1) {
+            eqs!(slot.retire_hardirq(*s, 1) => 1);
+        }
+        let mk_cmd = |ty, fl| {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = ty as u16; c.compute.compute_flags = fl; c
+        };
+        let r_cmd = mk_cmd(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER, 0);
+        let c_nqa = mk_cmd(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE,
+            uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS);
+        let c_qa = mk_cmd(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE, 0);
+        checks!(!deferred_no_query_access(false, core::slice::from_ref(&r_cmd)),
+            deferred_no_query_access(true, &[r_cmd.clone(), c_nqa.clone()]),
+            !deferred_no_query_access(true, &[r_cmd, c_nqa, c_qa]));
+        eqs!(slot_q.retire_hardirq(s_q2, 1) => 1);
+    }
+
+    #[test] fn test_compute_placement() {
+        use queue::{compute_spread as sp, CompThrough as C, ComputeLog, ComputeMark};
+        checks!(sp(ring::COST_HEAVY, false), !sp(ring::COST_LIGHT, true));
+        for c in [0, ring::COST_AUTO] { checks!(!sp(c, false), sp(c, true)); }
+        let mut log = ok!(ComputeLog::new());
+        let mk = |seq, ch| ComputeMark { seq, ch, kick: 10 + seq, stamp: seq };
+        for (seq, ch) in [(1, 1), (2, 0), (3, 1), (4, 2)] { log.note(mk(seq, ch)); }
+        for (back, ch, exp) in [
+            (3, 1, C::At(mk(1, 1))), (3, 2, C::Nothing), (2, 1, C::At(mk(3, 1))),
+            (1, 2, C::Newest), (5, 1, C::Nothing), (0, 1, C::Nothing),
+        ] { eqs!(log.compute_prior(5, back, ch) => exp); }
+        log.note(mk(130, 0));
+        eqs!(log.compute_prior(131, 130, 1) => C::Newest);
+    }
+
+    #[test] fn test_backlog_signal_during_arm_retry() {
+        use queue::{backlog_arm_action as act, BacklogArmAction as A};
+        eqs!(act(true, true, false, 1) => A::Done, act(true, true, false, 0) => A::Done,
+            act(true, false, false, 1) => A::RetryNow, act(true, false, false, 0) => A::Kick,
+            act(false, false, true, 1) => A::Kick, act(false, false, false, 1) => A::Done);
+    }
+
+    #[test]
+    fn test_keep_plan_command_limit() {
+        use queue::{After, KeepPlan, KeepReason, BUDGET_COMMANDS, LANES};
+        let (cmd, why) = (ok!(ring::DecodedCmd::new_boxed()), (KeepReason::Barrier, 0));
+        let mut plan = KeepPlan::new([true; LANES]);
+        // Alternating lanes that wait for each other: one part per command.
+        for i in 0..BUDGET_COMMANDS {
+            let after = i.checked_sub(1).map(After::Part);
+            ok!(plan.keep(i % LANES, &cmd, None, why, after));
+        }
+        eqs!(plan.parts.len() => BUDGET_COMMANDS,
+            plan.keep(0, &cmd, None, why, None).err() => Some(EINVAL));
+    }
+
+    #[test]
+    fn test_sksm_ring_room_on_worker() {
+        use queue::{
+            consume_wait as w, install_slice_ns as sl, ConsumeWait as W, RING_ROOM_LIMIT_NS as B,
+        };
+        eqs!(B => 40 * 250_000, w(false, true, 0, B) => W::KeepForWorker,
+            w(false, false, B - 1, B) => W::RetryLater, w(false, false, B, B) => W::TimedOut,
+            sl(0, B) => B, sl(B - 1_000, B) => 1_000);
+    }
+
+    #[test]
+    fn test_classic_ring_room_on_worker() {
+        use fw::SubmitRing::Classic;
+        use queue::{
+            classic_room_rings as r, consume_wait as w, ConsumeWait as W, RING_ROOM_LIMIT_NS as B,
+        };
+        checks!(r(true) == (Classic(2), None), r(false) == (Classic(1), Some(Classic(0))));
+        eqs!(w(false, true, 0, B) => W::KeepForWorker,
+            w(false, false, B - 1, B) => W::RetryLater, w(false, false, B, B) => W::TimedOut);
+    }
+
+    #[test]
+    fn test_m5_compute_fanout() {
+        use queue::pick_compute_channel as p;
+        let mut c = ring::DecodedCmd::zeroed();
+        let (two, three) = ([(2, 1), (1, 2)], [(2, 1), (1, 2), (0, 0)]);
+        eqs!(c.compute.compute_flags => 0, p(&c, false, true, &two[..1], true, true) => None,
+            p(&c, false, true, &two, false, true) => Some(1),
+            p(&c, false, true, &two, true, true) => None,
+            p(&c, false, true, &three, false, false) => Some(2),
+            p(&c, false, true, &two, true, false) => Some(1),
+            p(&c, true, true, &two, true, true) => Some(0),
+            p(&c, false, false, &two, true, true) => Some(0));
+        c.compute.prior_compute = 1;
+        eqs!(p(&c, false, true, &two, true, true) => Some(0));
+    }
+
+    #[test]
+    fn test_hal200_render_topology() {
+        let mut wide = *ok!(chip::lookup_by_id(0x6041));
+        wide.flags |= chip::CHIP_F_RENDER_ATTACHMENTS;
+        for (clusters, cores, pairs) in [(4, 32, 2), (4, 40, 1), (2, 20, 1), (4, 0, 1)] {
+            eqs!(wide.queue_render_pairs(clusters, cores) => pairs);
+            let lim = ring::RenderLimits::for_queue(&wide, pairs);
+            eqs!(lim.render_prior => true, lim.attachments => pairs == 2);
+        }
+        wide.flags &= !chip::CHIP_F_RENDER_CROSS_WAITS;
+        eqs!(wide.queue_render_pairs(4, 32) => 1);
+        for id in [0x8122, 0x8132, 0x6040, 0x8140] {
+            eqs!(ok!(chip::lookup_by_id(id)).queue_render_pairs(4, 32) => 1);
+        }
+    }
+
+    #[test]
+    fn test_classic_fragment_attachments() {
+        for (id, classic) in [(0x8122, true), (0x8132, true), (0x6030, true), (0x8140, false)] {
+            eqs!(ring::RenderLimits::of(ok!(chip::lookup_by_id(id))).attachments => classic);
+        }
+        let ranges = [(0x10_d700_0040u64, 0x10_d700_0040 + 0x7e_9000),
+            (0x10_d500_0000, 0x10_d500_0000 + 0x80), (0x10_d600_0000, 0x10_d600_0000 + 0x1f_a400)];
+        for (g15, fin) in [(false, 0x288usize), (true, 0x280)] {
+            let mut q = [0u8; 0x380];
+            cmd::encode_classic_fs_attachments(&mut q, g15, &ranges);
+            check_words!(rd64, &q; 0xa8 => 0x10_d700_0000, 0xb8 => 0x10_d500_0000);
+            check_words!(rd32, &q; 0xb0 => 0x7e_9080 / 128, 0xb4 => 0x0001_0018, 0xc0 => 1,
+                0xd0 => 0x1f_a400 / 128, 0x1a8 => 3);
+            eqs!(q.get(fin + 0xa4).copied() => Some(1));
+            q = [0u8; 0x380]; cmd::encode_classic_fs_attachments(&mut q, g15, &[]);
+            eqs!(rd32(&q, 0x1a8) => 0, q.get(fin + 0xa4).copied() => Some(0));
+        }
+    }
+
+    #[test]
+    fn test_render_pair_independent_burst() {
+        use queue::{cross_pair_prior, independent_render_burst as irb, render_pair};
+        let d = queue::render_depth(true, 2);
+        let mk = |rseq: u64, prior: u64, att: u64| {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+            (c.rseq, c.render.ta_prior_render, c.render.frag_prior_render) = (rseq, prior, prior);
+            (c.attachments.ranges[0], c.attachments.count) = ((att, att + 0x1000), 1); c
+        };
+        let (mut burst, mut chain) = (KVec::new(), KVec::new());
+        for i in 0..6u64 {
+            ok!(burst.push(mk(11 + i, 1 + i, 0x10_0000 + i * 0x10000), GFP_KERNEL));
+            ok!(chain.push(mk(11 + i, 1, 0x10_0000 + i * 0x10000), GFP_KERNEL));
+        }
+        let (mut pairs, mut seq, mut picked) = ([(0usize, 0u64, false); 2], 0u64, [0usize; 6]);
+        for ci in 0..6usize {
+            checks!(irb(&burst, ci), burst[ci].render.ta_prior_render != 0);
+            let p = render_pair(&pairs, d, None, true);
+            picked[ci] = p; seq += 1; pairs[p].0 += 1; pairs[p].1 = seq;
+            if ci > 0 { eqs!(cross_pair_prior(&burst[ci], true) => Some(10)); }
+        }
+        eqs!(picked => [0, 1, 0, 1, 0, 1], (pairs[0].0, pairs[1].0) => (3, 3));
+        let (mut dep, mut dseq) = ([(0usize, 0u64, false); 2], 0u64);
+        for ci in 0..6usize {
+            checks!(!irb(&chain, ci));
+            let p = render_pair(&dep, d, None, false);
+            eqs!(p => 0); dseq += 1; dep[p].0 += 1; dep[p].1 = dseq;
+        }
+        let (mut ov, mut med) = (KVec::new(), KVec::new());
+        for c in [mk(11, 1, 0x10_0000), mk(12, 2, 0x10_0800)] { ok!(ov.push(c, GFP_KERNEL)); }
+        eqs!((dep[0].0, dep[1].0) => (6, 0),
+            render_pair(&[(1, 1, false), (0, 0, false)], d, Some(0), true) => 0);
+        let mut comp = ring::DecodedCmd::zeroed();
+        comp.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        (comp.rseq, comp.cseq, comp.compute.prior_render) = (11, 1, 1);
+        let mut r1 = mk(12, 2, 0x20_0000); (r1.cseq, r1.render.ta_prior_compute) = (1, 1);
+        for c in [mk(11, 1, 0x10_0000), comp, r1] { ok!(med.push(c, GFP_KERNEL)); }
+        checks!(!irb(&ov, 0), !irb(&ov, 1), !irb(&med, 0), !irb(&med, 2));
+    }
+
+    #[test]
+    fn test_render_live_pair_indexing() {
+        use queue::{clear_live_render_pair as clr, find_live_render_overlap as find};
+        use queue::LiveRender as LR;
+        let mut cmd = ring::DecodedCmd::zeroed();
+        (cmd.attachments.ranges[0], cmd.attachments.count) = ((0x10_0000, 0x10_1000), 1);
+        let a = ok!(queue::Footprint::of(&cmd));
+        let mk = |stamp, seq, ord, fs_kick| Some(LR { stamp, seq, ord, fs_kick, footprint: a });
+        let (mut l1, mut l2) = (KVVec::new(), KVVec::new());
+        ok!(l1.resize(64, None, GFP_KERNEL)); ok!(l2.resize(64, None, GFP_KERNEL));
+        l1[45] = mk(45, 10, 45, (7, 0x4500));
+        eqs!(find(&l1, 1, [0, u64::MAX], &a, Some(0), 0) => Some((0, (7, 0x4500), 45)),
+            find(&l1, 1, [0, u64::MAX], &a, None, 0) => Some((0, (7, 0x4500), 45)));
+        clr(&mut l1, 1, 1); checks!(l1[45].is_some());
+        clr(&mut l1, 0, 1); checks!(l1[45].is_none());
+        (l2[5], l2[32 + 9]) = (mk(5, 1, 5, (3, 0x500)), mk(9, 2, 12, (4, 0x900)));
+        eqs!(find(&l2, 2, [0, 0], &a, Some(0), 0) => Some((0, (3, 0x500), 5)),
+            find(&l2, 2, [0, 0], &a, Some(1), 0) => Some((1, (4, 0x900), 12)));
+        clr(&mut l2, 0, 2); checks!(l2[5].is_none(), l2[32 + 9].is_some());
+        clr(&mut l2, 1, 2); checks!(l2[32 + 9].is_none());
+    }
+
+    #[test]
+    fn test_render_join() {
+        use queue::{render_join as rj, render_pair as rp, Footprint};
+        let fp = |start: u64, whole: bool| {
+            let mut c = ring::DecodedCmd::zeroed();
+            (c.attachments.ranges[0], c.attachments.count) = ((start, start + 0x1000), 1);
+            if whole {
+                c.render.render_flags =
+                    uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
+            }
+            Footprint::of(&c)
+        };
+        checks!(Footprint::of(&ring::DecodedCmd::zeroed()).is_none());
+        let (mine, near) = (ok!(fp(0, false)), ok!(fp(0x800, false)));
+        let (nearer, far) = (ok!(fp(0x400, false)), ok!(fp(0x10000, false)));
+        let (whole, d) = (ok!(fp(0, true)), queue::render_depth(true, 2));
+        eqs!(rj(&mine, [(1, 3, &near)]) => Some(1), rj(&mine, [(1, 3, &far)]) => None,
+            rj(&mine, [(0, 5, &near), (1, 9, &nearer)]) => Some(1),
+            rj(&mine, [(0, 9, &near), (1, 5, &nearer)]) => Some(0),
+            rj(&whole, [(0, 3, &ok!(fp(0xfff, true)))]) => Some(0),
+            rj(&whole, [(0, 3, &ok!(fp(0x1000, true)))]) => None,
+            rj(&whole, [(0, 3, &near)]) => Some(0),
+            rp(&[(3, 5, false), (1, 6, false)], d, Some(0), false) => 0,
+            rp(&[(d, 5, false), (1, 6, false)], d, Some(0), false) => 1,
+            rp(&[(d, 5, false), (d, 6, false)], d, Some(0), false) => 0);
+    }
+
+    /// Two queues of a VM on one pipe never wait on the host for each other, and complete in
+    /// ring order; on two pipes the firmware limit still holds one of them back.
+    #[test]
+    fn test_classic_shared_compute_ring() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let ctx = |f: &Fence| shim::fence_context_seqno(f.raw()).0;
+        let sig = |f: &Fence| shim::fence_is_signaled(f.raw());
+        let (now, vm, other_vm) = (1_000u64, 1u32, 2u32);
+        let (ring, second) = (stamp_slot!(1), stamp_slot!(2));
+        let pipe = ctx(&ok!(ring.ended_fence(EIO)));
+        let second_pipe = ctx(&ok!(second.ended_fence(EIO)));
+        checks!(pipe != second_pipe);
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+
+        /* Queues A and B in turn: nothing blocks the next one, though A's work is in flight. */
+        let ((a1, sa1), (b1, sb1)) = (ok!(ring.push(true)), ok!(ring.push(true)));
+        ok!(tr.note_compute_for_test(vm, a1.clone(), false));
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        ok!(tr.note_compute_for_test(vm, b1.clone(), false));
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        let (a2, sa2) = ok!(ring.push(true));
+        ok!(tr.note_compute_for_test(vm, a2.clone(), false));
+
+        /* A pipe of its own would wait for them, except where the VM may run two. */
+        checks!(tr.compute_local_blocker(vm, second_pipe, false, 1, now).flatten().is_some(),
+                tr.compute_local_blocker(vm, second_pipe, false, 2, now).is_none());
+        /* Another VM is not held back. */
+        checks!(tr.compute_local_blocker(other_vm, second_pipe, false, 1, now).is_none());
+
+        /* The stamps rise over both queues, and the fences signal in that order. */
+        checks!(sa1 < sb1, sb1 < sa2, ctx(&a1) == ctx(&b1), ctx(&b1) == ctx(&a2));
+        let seq = |f: &Fence| shim::fence_context_seqno(f.raw()).1;
+        checks!(seq(&a1) < seq(&b1), seq(&b1) < seq(&a2));
+        eqs!(ring.retire_hardirq(sa1, 1) => 1);
+        checks!(sig(&a1), !sig(&b1), !sig(&a2));
+        eqs!(ring.retire_hardirq(sa2, 1) => 2);
+        checks!(sig(&b1), sig(&a2));
+
+        /* Ray tracing and other compute of a VM still do not overlap, whichever queue sends it. */
+        let (plain, _) = ok!(ring.push(true));
+        ok!(tr.note_compute_for_test(vm, plain.clone(), false));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, true, 1, now)));
+        eqs!(wait.raw() => plain.raw());
+        ring.abort_all(ECANCELED);
+        let (traced, _) = ok!(ring.push(true));
+        ok!(tr.note_compute_for_test(vm, traced.clone(), true));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, false, 1, now)));
+        eqs!(wait.raw() => traced.raw());
+        ring.abort_all(ECANCELED);
+    }
+
+    /// Waits for one ring merge to the latest, which must not lose the timestamps that the host
+    /// has yet to write for a command of another queue before it.
+    #[test]
+    fn test_classic_shared_ring_host_ts() {
+        use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
+        const VM: u32 = 9;
+        let ring = stamp_slot!(1);
+        let submit = |own: &mut queue::OwnCompute, ts: bool| {
+            let mut prep = Value::value(ring.prepare(true))?;
+            let writes = if ts {
+                Some(Value::value(fence::TsDropNode::new(KVec::new()))?)
+            } else { None };
+            let (f, stamp) = Value::value(ring.push_full(&mut prep, writes, fence::FwTimes::None))?;
+            own.publish(stamp, ts);
+            fence::export_source(&f, own.source(&ring, 15, VM, 4));
+            Some((f, stamp))
+        };
+        /* Whether a new command takes a wait for `f` in firmware, and with timestamps pending. */
+        let takes = |f: &Fence, no_query_access: bool| {
+            let mut w = queue::FwWaits::new();
+            (w.adopt(f, VM, no_query_access), w.has_host_ts())
+        };
+
+        let (mut a, mut b) = (queue::OwnCompute::default(), queue::OwnCompute::default());
+        let ((a1, sa1), (b1, _)) = (ok!(submit(&mut a, true)), ok!(submit(&mut b, false)));
+        checks!(b.timestamps_writer(&ring).is_none(), ring.host_timestamps_pending());
+        let src = ok!(sksm_fw_src(&b1));
+        eqs!((src.qid, src.ts, src.vm, src.gen) => (15, u64::from(b.target()), VM, 4));
+
+        /* C waits for B1, which came after A1 on the ring; for both in one fence; and for a
+         * timeline of both. If it reads queries, it must wait for the host each time. */
+        let both = ok!(shim::OutFence::new()).arm(&[a1.raw(), b1.raw()], None);
+        let tl = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        tl.add_point(ok!(FenceChain::new()), &a1, 1);
+        tl.add_point(ok!(FenceChain::new()), &b1, 2);
+        let line = ok!(tl.fence_get());
+        for f in [&b1, &both, &line] {
+            eqs!(takes(f, false) => (false, false), takes(f, true) => (true, true));
+        }
+
+        /* With them written, the ring's commands are waited for in firmware again. */
+        eqs!(ring.retire_hardirq(sa1, 1) => 1);
+        let (b2, _) = ok!(submit(&mut b, false));
+        eqs!(takes(&b2, false) => (true, false));
+        ring.abort_all(ECANCELED);
+    }
+
+    /// A failed command cancels one that waits for it from another queue on the same ring, and
+    /// no other command there or on another VM's ring.
+    #[test]
+    fn test_classic_shared_ring_failure() {
+        use kernel::dma_fence::RawDmaFence;
+        let (ring, other) = (stamp_slot!(1), stamp_slot!(2));
+        let ((a, sa), (o, so)) = (ok!(ring.push(true)), ok!(other.push(true)));
+        let ((b, sb), (c, sc)) = (ok!(ring.push(true)), ok!(ring.push(true)));
+        ring.set_producer(sb, &a);
+        checks!(ring.fail_entry(sa, EIO));
+        eqs!(ring.retire_hardirq(sc, 1) => 2, other.retire_hardirq(so, 1) => 1);
+        eqs!(shim::fence_error(a.raw()) => EIO.to_errno(),
+             shim::fence_error(b.raw()) => ECANCELED.to_errno(),
+             shim::fence_error(c.raw()) => 0, shim::fence_error(o.raw()) => 0);
+    }
+
+    #[test]
+    fn test_leaf_error_during_signal_check() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
+
+        struct LateError(AtomicU32);
+
+        #[vtable]
+        impl FenceOps for LateError {
+            fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+                c"aurora-test"
+            }
+
+            fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+                c"late-error"
+            }
+
+            fn signaled(self: &FenceObject<Self>) -> bool {
+                if self.0.fetch_sub(1, Ordering::Relaxed) != 1 {
+                    return false;
+                }
+                self.set_error(EIO);
+                true
+            }
+        }
+
+        let ctx = ok!(FenceContexts::new(1, c"aurora-test", kernel::static_lock_class!()));
+        for poll in [1, 2] {
+            let obj = ok!(ctx.new_fence(0, LateError(AtomicU32::new(poll))));
+            let f = Fence::from_fence(&obj);
+            eqs!(shim::fence_leaves(&f, &mut [None]) => None,
+                 shim::fence_error(f.raw()) => EIO.to_errno());
+        }
+    }
+
+    #[test]
+    fn test_sksm_event7_decode() {
+        use abi::SksmEvent7 as Ev;
+        let fault = [1, 2, 0x39, 0x300, 0xffff_fc00, 1];
+        eqs!(
+            abi::decode_sksm_event7(&fault, false) => Ev::ComputeFault { qid: 0x39, stamp: 0x300 },
+            abi::decode_sksm_event7(&fault, true) =>
+                Ev::ChannelError { class: 1, engine: abi::ENGINE_COMPUTE, qid: 0x39, stamp: 0x300 },
+            abi::decode_sksm_event7(&[0, 1, 46, 0x301], true) =>
+                Ev::ChannelError { class: 0, engine: 1, qid: 46, stamp: 0x301 },
+        );
+        for (w, m5) in [
+            (&[1u32, 2, 128, 0x300][..], false), (&[1, 2, 128, 0x300][..], true),
+            (&[1, 2][..], false), (&[1, 2][..], true), (&[1, 2, 9, 0x301][..], false),
+            (&[5, 0, 1, 0x301][..], true), (&[0, 3, 1, 0x301][..], true),
+        ] { eqs!(abi::decode_sksm_event7(w, m5) => Ev::Unknown); }
+    }
+
+    #[test]
+    fn test_m5_compute_resources_decode() {
+        use core::mem::size_of;
+        let policy = ok!(j714s_policy());
+        let res = ring::PlanResources {
+            policy: &policy, priority: 2, render: true, render_v2: false,
+        };
+        let dec = |b: &[u8], r: Option<&ring::PlanResources<'_>>| {
+            ring::decode_packet(b, &ring::RenderLimits::KUNIT, r)
+        };
+        let mixed = [program(0, 0, 0, 0, 0, 64), program(512, 128, 64, 256, 16384, 256)];
+        let mut buf = kbuf!(uapi::DRM_AURORA_MAX_PKT_BYTES as usize);
+
+        let n = compute_resources_packet(&mut buf, &mixed, |_| {});
+        let cmd = ok!(dec(ok!(buf.get(..n)), Some(&res)));
+        let want_c =
+            ok!(plan_of(&policy, &[[0, 0, 0, 0, 0, 64], [512, 128, 64, 256, 16384, 256]], 2));
+        checks!(cmd.has_resources);
+        eqs!(cmd.compute_plan => want_c, dec(ok!(buf.get(..n)), None).err() => Some(EOPNOTSUPP));
+        for cnt in [1u16, 0, 3] {
+            let n = compute_resources_packet(&mut buf, &mixed, |h| h.count = cnt);
+            eqs!(dec(ok!(buf.get(..n)), Some(&res)).err() => Some(EINVAL));
+        }
+        let (mut flagged, mut padded) = (mixed, mixed);
+        flagged[1].flags = 1;
+        padded[0].pad = 1;
+        for bad in [
+            &flagged[..], &padded[..], &[program(0, 0, 0, 0, 0, 0)][..],
+            &[program(0x80_0000, 0, 0, 0, 0, 64)][..],
+        ] {
+            let n = compute_resources_packet(&mut buf, bad, |_| {});
+            eqs!(dec(ok!(buf.get(..n)), Some(&res)).err() => Some(EINVAL));
+        }
+        let n = compute_resources_packet(&mut buf, &mixed, |h| h.size_bytes += 8);
+        ok!(buf.get_mut(4..8)).copy_from_slice(&((n + 8) as u32).to_le_bytes());
+        ok!(buf.get_mut(n..n + 8)).fill(0);
+        eqs!(dec(ok!(buf.get(..n + 8)), Some(&res)).err() => Some(EINVAL));
+
+        let n = compute_resources_packet(&mut buf, &mixed[..1], |_| {});
+        let ssz = size_of::<uapi::drm_aurora_sub_hdr>();
+        let sub_len = ssz + size_of::<uapi::drm_aurora_compute_program>();
+        let (head, tail) = buf.split_at_mut(n);
+        ok!(tail.get_mut(..sub_len)).copy_from_slice(ok!(head.get(n - sub_len..n)));
+        ok!(buf.get_mut(4..8)).copy_from_slice(&((n + sub_len) as u32).to_le_bytes());
+        eqs!(dec(ok!(buf.get(..n + sub_len)), Some(&res)).err() => Some(EINVAL));
+
+        let hdr_sz = size_of::<uapi::drm_aurora_pkt_hdr>()
+            + size_of::<uapi::drm_aurora_pkt_render>();
+        let render = uapi::drm_aurora_pkt_render {
+            width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 8,
+            utile_width_px: 32, utile_height_px: 32,
+            vdm_ctrl_stream_base: 0x10_1000_0000, isp_scissor_base: 0x10_1000_1000,
+            ..Default::default()
+        };
+        let rpkt = |b: &mut [u8], sub_ty: u16, ent: &[u8], count: u16| {
+            let sub_b = ssz + ent.len();
+            let rhdr = uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
+                flags: 0, size_bytes: (hdr_sz + sub_b) as u32,
+            };
+            let sub = uapi::drm_aurora_sub_hdr { type_: sub_ty, count, size_bytes: sub_b as u32 };
+            b.fill(0);
+            let mut off = put_pod(b, 0, &rhdr);
+            off = put_pod(b, off, &render);
+            off = put_pod(b, off, &sub);
+            ok!(b.get_mut(off..off + ent.len())).copy_from_slice(ent);
+            off + ent.len()
+        };
+        let sub_res = uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES as u16;
+        let sub_v2 = uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RENDER_PROGRAMS_V2 as u16;
+        let entry = |stage, aux| uapi::drm_aurora_render_program {
+            secondary_bytes: 128, linked_bytes: 64, minimum_primary_bytes: 256,
+            ..rprog(stage, 512, aux, 0, if stage == 1 { 128 } else { 0 }, 0)
+        };
+        let entries = [entry(0, 0), entry(1, 2)];
+        const R1_SZ: usize = size_of::<uapi::drm_aurora_render_program>();
+        let mut bytes = [0u8; 2 * R1_SZ];
+        let o0 = put_pod(&mut bytes, 0, &entries[0]);
+        put_pod(&mut bytes, o0, &entries[1]);
+        let n = rpkt(&mut buf, sub_res, &bytes, 2);
+        let cmd = ok!(dec(ok!(buf.get(..n)), Some(&res)));
+        let want_r1 = ok!(policy.plan_render(
+            entries.iter().map(resources::RenderProgram::from_uapi), 2, 0,
+        ));
+        let comp_only = ring::PlanResources { render: false, ..res };
+        checks!(cmd.has_resources);
+        eqs!(
+            cmd.render_plan => want_r1,
+            dec(ok!(buf.get(..n)), Some(&comp_only)).err() => Some(EOPNOTSUPP),
+            dec(ok!(buf.get(..n)), None).err() => Some(EOPNOTSUPP),
+        );
+        let mut cb = [0u8; size_of::<uapi::drm_aurora_compute_program>()];
+        put_pod(&mut cb, 0, &program(0, 0, 0, 0, 0, 64));
+        let mut br = [0u8; R1_SZ];
+        put_pod(&mut br, 0, &entry(2, 0));
+        for (sl, cnt) in [
+            (&bytes[..], 1u16), (&bytes[..], 3), (&[][..], 0), (&cb[..], 1), (&br[..], 1),
+        ] {
+            let n = rpkt(&mut buf, sub_res, sl, cnt);
+            eqs!(dec(ok!(buf.get(..n)), Some(&res)).err() => Some(EINVAL));
+        }
+
+        let mesh_f = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_MESH;
+        let obj_f = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_OBJECT;
+        let task_f = uapi::drm_aurora_render_program_flags_DRM_AURORA_RENDER_PROGRAM_TASK;
+        let v2 = |legacy, threads, usage_flags| uapi::drm_aurora_render_program_v2 {
+            legacy, threads, usage_flags,
+        };
+        let staged = uapi::drm_aurora_render_program { threadgroup_bytes: 0x4000, ..entry(0, 0) };
+        let entries_v2 = [
+            v2(entries[0], 0, 0), v2(entries[1], 0, 0),
+            v2(staged, 64, mesh_f), v2(staged, 32, obj_f | task_f),
+        ];
+        const V2_SZ: usize = size_of::<uapi::drm_aurora_render_program_v2>();
+        let mut bytes_v2 = [0u8; 4 * V2_SZ];
+        for (i, e) in entries_v2.iter().enumerate() { put_pod(&mut bytes_v2, i * V2_SZ, e); }
+        let res_v2 = ring::PlanResources { render_v2: true, ..res };
+        let n = rpkt(&mut buf, sub_v2, &bytes_v2, 4);
+        let cmd = ok!(dec(ok!(buf.get(..n)), Some(&res_v2)));
+        let want_v2 = ok!(policy.plan_render(
+            entries_v2.iter().map(|e| resources::RenderProgram::from_uapi_v2(e).map(|(p, _)| p)),
+            2, 0,
+        ));
+        checks!(cmd.has_resources);
+        eqs!(
+            cmd.render_plan.mesh_class => resources::MESH_CLASS_TASK,
+            cmd.render_plan =>
+                resources::RenderPlan { mesh_class: resources::MESH_CLASS_TASK, ..want_v2 },
+        );
+        let n2 = rpkt(&mut buf, sub_v2, &bytes_v2[..2 * V2_SZ], 2);
+        eqs!(
+            ok!(dec(ok!(buf.get(..n2)), Some(&res_v2))).render_plan => want_r1,
+            dec(ok!(buf.get(..n2)), Some(&res)).err() => Some(EOPNOTSUPP),
+        );
+        let n3 = rpkt(&mut buf, sub_v2, &bytes_v2[..3 * V2_SZ], 3);
+        eqs!(
+            ok!(dec(ok!(buf.get(..n3)), Some(&res_v2))).render_plan.mesh_class
+                => resources::MESH_CLASS_MESH
+        );
+        let nb = rpkt(&mut buf, sub_v2, &bytes, 2);
+        eqs!(dec(ok!(buf.get(..nb)), Some(&res_v2)).err() => Some(EINVAL));
+
+        eqs!(ring::MAX_COMPUTE_PROGRAMS => 509);
+        let mut many: KVec<uapi::drm_aurora_compute_program> = KVec::new();
+        for i in 0..ring::MAX_COMPUTE_PROGRAMS as u32 {
+            ok!(many.push(program(i * 16, 0, 0, 0, 0, 64), GFP_KERNEL));
+        }
+        let n = compute_resources_packet(&mut buf, &many, |_| {});
+        checks!(n <= uapi::DRM_AURORA_MAX_PKT_BYTES as usize, n > 512);
+        let ring_bytes = 2 * uapi::DRM_AURORA_MAX_PKT_BYTES as usize;
+        let mut ring_mem = kbuf!(ring_bytes);
+        ok!(ring_mem.get_mut(..n)).copy_from_slice(ok!(buf.get(..n)));
+        let (mut cons, mut pkt_buf) = (0u32, kbuf!(ring::MAX_PKT_BYTES as usize));
+        let (cmd, is_nop) = ok!(ok!(ring::read_next(
+            ring::RingView::from_slice(&ring_mem), ring_bytes as u32 - 1, &mut cons, n as u32,
+            &mut pkt_buf, &ring::RenderLimits::KUNIT, Some(&res),
+        )));
+        let last = (ring::MAX_COMPUTE_PROGRAMS as u32 - 1) * 16;
+        checks!(!is_nop, cmd.has_resources);
+        eqs!(cmd.compute_plan => ok!(plan_of(&policy, &[[last, 0, 0, 0, 0, 64]], 2)));
+
+        ok!(many.push(program(0, 0, 0, 0, 0, 64), GFP_KERNEL));
+        let mut big = kbuf!(ring_bytes);
+        let n = compute_resources_packet(&mut big, &many, |_| {});
+        checks!(n > uapi::DRM_AURORA_MAX_PKT_BYTES as usize);
+        eqs!(dec(ok!(big.get(..n)), Some(&res)).err() => Some(EINVAL));
+    }
+
+    #[test]
+    fn test_keep_plan_empty_kick() {
+        use queue::{KeepPlan, KeepReason, LANE_COMPUTE, LANE_RENDER};
+        let why = (KeepReason::Waits, 0);
+        let mut empty = KeepPlan::new([true, true]);
+        ok!(empty.ensure_part(why));
+        let part = ok!(empty.parts.first());
+        eqs!(empty.parts.len() => 1, part.lane => LANE_RENDER);
+        checks!(part.cmds.is_empty(), part.after.is_none());
+        let mut work = KeepPlan::new([true, true]);
+        ok!(work.keep(LANE_COMPUTE, &ring::DecodedCmd::zeroed(), None, why, None));
+        ok!(work.ensure_part(why));
+        let part = ok!(work.parts.first());
+        eqs!(work.parts.len() => 1, (part.lane, part.cmds.len()) => (LANE_COMPUTE, 1));
+    }
+
+    #[test]
+    fn test_classic_keep_mixed_kick() {
+        use queue::{KeepPlan, KeepReason, LANE_RENDER};
+
+        let limits = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
+        let mut buf = wire_buf(32768);
+        let mut pkt = wire_buf(ring::MAX_PKT_BYTES as usize);
+        let mut cmd = ok!(ring::DecodedCmd::new_boxed());
+        for (count, nr) in [(35usize, 14usize), (44, 18), (64, 18)] {
+            let mut end = 0;
+            for i in 0..count {
+                end += mixed_kick_packet(ok!(buf.get_mut(end..)), i < 2 * nr && i % 2 == 0);
+            }
+            let mut plan = KeepPlan::new([true, true]);
+            ok!(plan.reserve_classic(count));
+            let parts = plan.parts.as_ptr();
+            let reserved = ok!(plan.classic_cmds.as_ref());
+            let (ptr, cap) = (reserved.as_ptr(), reserved.capacity());
+            checks!(cap >= count, plan.parts.capacity() >= 1);
+            let (mut cons, mut renders, mut computes, mut index) = (0, 0, 0, 0);
+            while let Some(nop) = ok!(ring::read_next_into(
+                ring::RingView::from_slice(&buf), buf.len() as u32 - 1, &mut cons, end as u32,
+                &mut pkt, &limits, None, &mut cmd,
+            )) {
+                checks!(!nop);
+                ring::number(&mut cmd, &mut renders, &mut computes);
+                ok!(plan.keep(LANE_RENDER, &cmd, None, (KeepReason::Waits, index), None));
+                index += 1;
+            }
+            eqs!(cons => end as u32, plan.parts.len() => 1, index => count);
+            checks!(parts == plan.parts.as_ptr());
+            let cmds = &ok!(plan.parts.first()).cmds;
+            checks!(ptr == cmds.as_ptr(), cap == cmds.capacity());
+            for (i, c) in cmds.iter().enumerate() {
+                let n = (i + 1) as u64;
+                let render = n.div_ceil(2).min(nr as u64);
+                eqs!((c.rseq, c.cseq) => (render, n - render));
+            }
+            // A rewritten ring cannot force a growth allocation on the second scan.
+            eqs!(plan.keep(LANE_RENDER, &cmd, None, (KeepReason::Waits, count), None).err()
+                => Some(EINVAL));
+            eqs!(ok!(queue::drain_classic_for_test(ok!(plan.parts.pop()))) => (32, count));
+        }
+    }
+
+    #[test]
+    fn test_keep_plan_lanes() {
+        use queue::{After, KeepPlan, KeepReason, LANE_COMPUTE, LANE_RENDER};
+        let (c, why) = (ring::DecodedCmd::zeroed(), (KeepReason::BehindEngine, 0));
+        let mut p = KeepPlan::new([true, false]);
+        ok!(p.keep(LANE_RENDER, &c, None, why, None));
+        ok!(p.keep(LANE_RENDER, &c, None, why, None));
+        eqs!(
+            p.parts.len() => 1, p.parts.first().map(|x| x.cmds.len()) => Some(2),
+            p.held => [true, false],
+        );
+        let after = p.after_other(LANE_COMPUTE, Some(7));
+        checks!(matches!(after, Some(After::Part(0))));
+        ok!(p.keep(LANE_COMPUTE, &c, None, (KeepReason::Barrier, 2), after));
+        ok!(p.keep(LANE_RENDER, &c, None, why, None));
+        eqs!(
+            p.parts.len() => 3, p.held => [true, true],
+            p.parts.get(1).map(|x| x.lane) => Some(LANE_COMPUTE),
+            p.parts.get(2).map(|x| (x.lane, x.cmds.len())) => Some((LANE_RENDER, 1)),
+        );
+        let mut q = KeepPlan::new([true, false]);
+        checks!(
+            matches!(p.parts.get(1).and_then(|x| x.after), Some(After::Part(0))),
+            matches!(q.after_other(LANE_COMPUTE, Some(7)), Some(After::Seq(7))),
+            q.after_other(LANE_COMPUTE, None).is_none(),
+        );
+    }
+
+    #[test]
+    fn test_ring_barrier_bits() {
+        let mut c = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        eqs!(ring::barrier_bits(&c) => 0);
+        c.compute.prior_render = 1;
+        eqs!(ring::barrier_bits(&c) => 1);
+        c.compute.prior_compute = 1;
+        eqs!(ring::barrier_bits(&c) => 3);
+        let mut r = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        r.render.ta_prior_compute = 1;
+        eqs!(ring::barrier_bits(&r) => 0b00_1010);
+        r.render.frag_prior_render = 1;
+        eqs!(ring::barrier_bits(&r) => 0b01_1011);
+    }
+
+    #[test]
+    fn test_other_pair_render_prior() {
+        let mut c = ring::DecodedCmd::zeroed();
+        c.rseq = 7;
+        for (frag, ta, cross, want) in [
+            (0, 0, true, Some(0)), (4, 0, true, Some(3)), (4, 0, false, None),
+            (4, 2, true, Some(5)), (1, 2, true, None), (0, 7, true, None),
+        ] {
+            c.render.frag_prior_render = frag;
+            c.render.ta_prior_render = ta;
+            eqs!(queue::cross_pair_prior(&c, cross) => want);
+        }
+    }
+
+    /// Classic tiling that names a render waits for the later of the two stages', and for the
+    /// pair's newest whenever the log cannot name one the pair will reach.
+    #[test]
+    fn test_classic_ta_fs_wait() {
+        use queue::{RenderLog, RenderMark, TilingWaits};
+        let mut c = ring::DecodedCmd::zeroed();
+        /* No earlier tiling on the pair named a render. */
+        let mut wait = |log: &RenderLog, ta: u64, frag: u64, own: RenderMark, retired: u64,
+                        initbm: bool| {
+            c.rseq = own.seq;
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            queue::classic_ta_fs_wait(log, &c, own, &mut TilingWaits::default(), retired, initbm)
+        };
+        /* The queues of a VM share the pair: its kicks run ahead of this queue's renders. */
+        let mark = |seq, stamp| RenderMark { seq, kick: seq + 5, stamp, pair: 0, initbm: false };
+        let at = |seq: u32| Some((seq + 5) * 0x100);
+        let mut log = ok!(RenderLog::new());
+        let own = RenderMark { kick: 100, ..mark(10, 3) };
+        eqs!(wait(&log, 2, 2, own, 0, false) => None);
+        for seq in 1..=9 { log.note(mark(seq, 3)); }
+        log.note(own);
+        let newest = Some(0x6300);
+        let far = u64::from(u32::MAX);
+        for (ta, frag, retired, initbm, want) in [
+            (0, 0, 0, false, None), (0, 0, 0, true, None), (0, 1, 0, false, None),
+            (0, 3, 0, false, None), (1, 0, 0, false, newest), (1, 1, 0, false, newest),
+            (2, 0, 0, false, at(8)), (3, 3, 0, false, at(7)), (9, 9, 0, false, at(1)),
+            /* A partial render needs the fragment stage's render too. */
+            (3, 1, 0, false, newest), (3, 2, 0, false, at(8)), (2, 3, 0, false, at(8)),
+            (1, 3, 0, false, newest), (3, 1, 13, false, newest),
+            /* The named render retired (kick 13), a later one still runs. */
+            (2, 2, 12, false, at(8)), (2, 2, 13, false, None), (3, 2, 13, false, None),
+            /* InitBM in flight keeps the full wait. */
+            (2, 2, 0, true, newest), (2, 2, 13, true, newest),
+            /* Past the start of the queue. */
+            (10, 10, 0, false, newest), (far, 0, 0, false, newest), (3, 10, 0, false, newest),
+        ] {
+            eqs!(wait(&log, ta, frag, own, retired, initbm) => want);
+        }
+        /* A render of an earlier pipe, one the pair cannot have kicked, an InitBM producer. */
+        let old_kick = RenderMark { kick: 14, ..own };
+        log.note(mark(8, 4));
+        eqs!(wait(&log, 2, 2, own, 0, false) => newest, wait(&log, 3, 3, own, 0, false) => at(7),
+            wait(&log, 3, 2, own, 0, false) => newest);
+        log.note(RenderMark { kick: 14, ..mark(8, 3) });
+        eqs!(wait(&log, 2, 2, old_kick, 0, false) => Some(0xd00));
+        log.note(RenderMark { initbm: true, ..mark(8, 3) });
+        eqs!(wait(&log, 2, 2, own, 0, false) => newest);
+        /* Renders the log dropped. */
+        for seq in 11..=200 { log.note(mark(seq, 3)); }
+        let own = RenderMark { kick: 300, ..mark(200, 3) };
+        let last = Some(299 * 0x100);
+        eqs!(wait(&log, 127, 127, own, 0, false) => at(73),
+            wait(&log, 128, 128, own, 0, false) => last,
+            wait(&log, 150, 150, own, 0, false) => last,
+            wait(&log, 150, 127, own, 0, false) => at(73));
+    }
+
+    /// Classic fragment-only render dependencies (`ta_prior_render == 0`, `frag_prior_render != 0`)
+    /// emit an explicit `rrefs.fw_stamp[1]` barrier on `CL_R_FS_RING_OFF` unless TA already waited
+    /// at or past that render or the target render has retired.
+    #[test]
+    fn test_classic_fs_prior_wait() {
+        use queue::{RenderLog, RenderMark};
+        let mut c = ring::DecodedCmd::zeroed();
+        let mut wait = |log: &RenderLog, frag: u64, own: RenderMark, fs_wait: Option<u32>,
+                        retired: u64, initbm: bool| {
+            c.rseq = own.seq;
+            c.render.ta_prior_render = 0;
+            c.render.frag_prior_render = frag;
+            queue::classic_fs_prior_wait(log, &c, own, fs_wait, retired, initbm)
+        };
+        let mark = |seq, stamp| RenderMark { seq, kick: seq + 5, stamp, pair: 0, initbm: false };
+        let at = |seq: u32| Some((seq + 5) * 0x100);
+        let mut log = ok!(RenderLog::new());
+        let own = RenderMark { kick: 100, ..mark(10, 3) };
+        let newest = Some(99 * 0x100);
+        eqs!(wait(&log, 0, own, None, 0, false) => None,
+            wait(&log, 2, own, None, 0, false) => None,
+            wait(&log, 1, own, None, 0, false) => newest,
+            wait(&log, 1, own, None, 99, false) => None);
+        for seq in 1..=9 { log.note(mark(seq, 3)); }
+        log.note(own);
+        for (frag, fs_wait, retired, initbm, want) in [
+            (0, None, 0, false, None),
+            (0, None, 0, true, None),
+            (1, None, 0, false, newest),
+            (2, None, 0, false, at(8)),
+            (3, None, 0, false, at(7)),
+            (9, None, 0, false, at(1)),
+            /* Already covered by TA's fragment wait (equal or newer, including wrap). */
+            (1, newest, 0, false, None),
+            (2, at(8), 0, false, None),
+            (2, at(9), 0, false, None),
+            /* Older TA fragment wait does not cover a newer fragment dependency. */
+            (2, at(7), 0, false, at(8)),
+            (1, at(8), 0, false, newest),
+            /* Target render retired. */
+            (2, None, 12, false, at(8)),
+            (2, None, 13, false, None),
+            /* InitBM in flight conservatively waits on newest unless retired or covered. */
+            (2, None, 0, true, newest),
+            (2, newest, 0, true, None),
+            (2, None, 99, true, None),
+            /* Past the start of the queue falls back to newest. */
+            (10, None, 0, false, newest),
+        ] {
+            eqs!(wait(&log, frag, own, fs_wait, retired, initbm) => want);
+        }
+        /* Earlier pipe, invalid kick, and InitBM producer fall back to newest. */
+        log.note(mark(8, 4));
+        eqs!(wait(&log, 2, own, None, 0, false) => newest);
+        log.note(RenderMark { kick: own.kick, ..mark(8, 3) });
+        eqs!(wait(&log, 2, own, None, 0, false) => newest);
+        log.note(RenderMark { initbm: true, ..mark(8, 3) });
+        eqs!(wait(&log, 2, own, None, 0, false) => newest);
+        /* Wraparound deduplication against `fs_wait`. */
+        let wrap_own = RenderMark { seq: 10, kick: 0x0100_0001, stamp: 3, pair: 0, initbm: false };
+        eqs!(
+            wait(&log, 1, wrap_own, Some(0x0000_0100), 0, false) => None,
+            wait(&log, 1, wrap_own, Some(0xffff_ff00), 0, false) => Some(0x0000_0000)
+        );
+    }
+
+    /// Tiling that names a render on HAL200's only pair waits for the later of the two stages'.
+    #[test]
+    fn test_hal200_one_pair_ta_wait() {
+        let mut log = ok!(queue::RenderLog::new());
+        for seq in 1..=9 {
+            log.note(queue::RenderMark { seq, kick: seq * 10, stamp: seq, pair: 0, initbm: false });
+        }
+        let mut c = ring::DecodedCmd::zeroed();
+        c.rseq = 10;
+        for (ta, frag, retired, want) in [
+            (0, 0, 0, None), (0, 1, 0, None), (0, 3, 0, None), (1, 0, 0, Some(90)),
+            (1, 1, 0, Some(90)), (3, 1, 0, Some(90)), (3, 2, 0, Some(80)), (3, 0, 0, Some(70)),
+            (2, 2, 7, Some(80)), (2, 2, 8, None), (3, 0, 8, None), (10, 0, 0, Some(90)),
+            (40, 0, 0, Some(90)), (3, 40, 0, Some(90)),
+        ] {
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            let through = queue::hal200_ta_through(&log, &c, 0, retired);
+            /* No earlier tiling on the pair named a render. */
+            let mut tiling = queue::TilingWaits::default();
+            eqs!(queue::hal200_ta_fs_wait(&c, through, &mut tiling, (90, 9), retired) => want);
+        }
+    }
+
+    /// InitBM takes the place of its render's own fragment wait, so the tiling behind it keeps
+    /// what earlier tiling skipped and no more. The pair's other queues share both.
+    #[test]
+    fn test_classic_initbm_tiling_wait() {
+        use queue::{RenderMark, TilingWaits};
+        let mut c = ring::DecodedCmd::zeroed();
+        let mut wait = |log: &queue::RenderLog, tiling: &mut TilingWaits, own: RenderMark,
+                        ta: u64, frag: u64| {
+            c.rseq = own.seq;
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            queue::classic_ta_fs_wait(log, &c, own, tiling, 0, own.initbm)
+        };
+        let mark = |seq, kick, initbm| RenderMark { seq, kick, stamp: 3, pair: 0, initbm };
+        let mut log = ok!(queue::RenderLog::new());
+        for seq in 1..=2 { log.note(mark(seq, seq, false)); }
+        for (ta, frag, want) in [(0, 0, None), (0, 1, Some(0x200)), (2, 2, Some(0x200))] {
+            let mut tiling = TilingWaits::default();
+            eqs!(wait(&log, &mut tiling, mark(3, 3, true), 2, 2) => None,
+                tiling => TilingWaits::default(),
+                wait(&log, &mut tiling, mark(3, 3, false), 2, 2) => Some(0x100),
+                wait(&log, &mut tiling, mark(4, 4, true), ta, frag) => want);
+        }
+        /* Kicks 1 to 3 are another queue's. */
+        let mut tiling = TilingWaits::default();
+        let mut other = ok!(queue::RenderLog::new());
+        eqs!(wait(&log, &mut tiling, mark(3, 3, false), 2, 2) => Some(0x100));
+        other.note(mark(1, 4, false));
+        eqs!(wait(&other, &mut tiling, mark(2, 5, false), 0, 1) => Some(0x200));
+    }
+
+    #[test]
+    fn test_doorbell_idle_after_other_engine_rings_at_once() {
+        let (mb, rend, comp) = (FakeMailbox::new(), doorbell(false, 0), doorbell(true, 0));
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, true);
+            eqs!(mb.rang_len.get() => 0);
+            db.publish(comp, false);
+            checks!(!db.is_pending());
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((comp, 1)));
+        }
+        eqs!(mb.rang_len.get() => 1);
+    }
+
+    #[test]
+    fn test_doorbell_idle_rings_at_once() {
+        let (mb, key) = (FakeMailbox::new(), doorbell(true, 0));
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(key, false);
+            checks!(!db.is_pending());
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((key, 0)));
+            mb.hold_ok.set(false);
+            db.publish(key, true);
+            checks!(!db.is_pending());
+            eqs!(mb.rh() => (2, 0));
+        }
+        eqs!(mb.rang_len.get() => 2);
+    }
+
+    #[test]
+    fn test_doorbell_mismatch_rings_older_first() {
+        let (mb, p0, p2) = (FakeMailbox::new(), doorbell(false, 0), doorbell(false, 2));
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(p0, true);
+            db.publish(p2, false);
+        }
+        eqs!(mb.rh() => (2, 0), mb.rang(0) => Some((p0, 1)), mb.rang(1) => Some((p2, 0)));
+        let (mb, c1, r2) = (FakeMailbox::new(), doorbell(true, 1), doorbell(false, 2));
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(c1, true);
+            db.publish(r2, true);
+            checks!(db.is_pending());
+            eqs!(mb.rh() => (1, 1), mb.rang(0) => Some((c1, 2)));
+            db.flush();
+        }
+        eqs!(mb.rh() => (2, 0), mb.rang(1) => Some((r2, 1)));
+        let (mb, a, b) = (FakeMailbox::new(), doorbell(true, 0), doorbell(false, 1));
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            for (k, d) in [(a, true), (b, true), (a, true), (b, false)] { db.publish(k, d); }
+        }
+        eqs!(
+            mb.rh() => (4, 0), mb.rang(0).map(|r| r.0) => Some(a),
+            mb.rang(1).map(|r| r.0) => Some(b), mb.rang(2).map(|r| r.0) => Some(a),
+            mb.rang(3) => Some((b, 0)),
+        );
+    }
+
+    #[test]
+    fn test_doorbell_last_rings_after_unlock() {
+        let (mb, key) = (FakeMailbox::new(), doorbell(false, 1));
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(key, queue::may_defer_doorbell(true, false, None, true));
+            checks!(db.is_pending());
+            eqs!(mb.rh() => (0, 1));
+            queue::unlock_then_ring(g, &mut db);
+            checks!(!db.is_pending(), !mb.locked.get(), !mb.rang_locked(0));
+            eqs!(
+                mb.holds_at_unlock.get() => Some(1), mb.rh() => (1, 0),
+                mb.rang(0) => Some((key, 1)),
+            );
+        }
+        eqs!(mb.rang_len.get() => 1, mb.refused_len.get() => 0);
+    }
+
+    #[test]
+    fn test_g17p_split_doorbell_coalesces() {
+        use queue::{may_defer_doorbell as defer, next_shares_split_doorbell as shares};
+        let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        checks!(
+            shares(true, Some(&cc)), !shares(true, Some(&rc)), !shares(true, None),
+            shares(false, Some(&rc)), !shares(false, Some(&cc)), !shares(false, None),
+        );
+        let comp = doorbell(true, 1);
+        let rend = queue::DoorbellKey { compute: false, dm: 0, prio: 1 };
+        let kick = |busy: bool, compute: bool, next: Option<&ring::DecodedCmd>| {
+            defer(true, busy && shares(compute, next), next, false)
+        };
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(rend, kick(false, false, None));
+            checks!(!db.is_pending(), mb.rang_locked(0));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 0)));
+            drop(g);
+        }
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            eqs!(mb.rh() => (0, 1));
+            db.publish(rend, kick(true, false, None));
+            checks!(!db.is_pending(), mb.rang_locked(0));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 1)));
+            drop(g);
+        }
+        eqs!(mb.rang_len.get() => 1, mb.refused_len.get() => 0);
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(comp, kick(true, true, Some(&cc)));
+            db.publish(comp, kick(true, true, Some(&rc)));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((comp, 1)));
+            db.publish(rend, kick(true, false, Some(&cc)));
+            db.publish(comp, kick(true, true, None));
+        }
+        eqs!(
+            mb.rh() => (3, 0), mb.rang(1) => Some((rend, 0)), mb.rang(2) => Some((comp, 0)),
+        );
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, kick(true, false, Some(&rc)));
+            db.flush();
+            eqs!(mb.rh() => (1, 0));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            mb.fail.set(true);
+        }
+        eqs!(mb.ref_st() => (1, Some((rend, EIO)), 0), mb.rang_len.get() => 1);
+    }
+
+    #[test]
+    fn test_doorbell_error_exit_rings_under_lock() {
+        let (mb, key) = (FakeMailbox::new(), doorbell(true, 1));
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(key, true);
+            db.flush();
+            checks!(mb.rang_locked(0));
+            eqs!(mb.rh() => (1, 0));
+            queue::unlock_then_ring(g, &mut db);
+        }
+        eqs!(mb.rang_len.get() => 1);
+        let mb = FakeMailbox::new();
+        { let (_db, _g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb)); }
+        eqs!(mb.rh() => (0, 0));
+    }
+
+    #[test]
+    fn test_classic_16k_target() {
+        let mut pkt = ring::DecodedCmd::zeroed().render;
+        pkt.width_px = 16384;
+        pkt.height_px = 16384;
+        pkt.samples = 1;
+        for (layers, uw, uh, clusters, entries) in [
+            (1, 32, 32, 1, 0x4_0000),
+            (1, 32, 16, 1, 0x8_0000),
+            (1, 16, 16, 1, 0x10_0000),
+            (2, 32, 32, 1, 0x8_0000),
+            (1, 32, 32, 2, 0x4_0000),
+        ] {
+            pkt.layers = layers;
+            pkt.utile_width_px = uw;
+            pkt.utile_height_px = uh;
+            let geo = cmd::ClassicGeometry::new(&pkt, 0, clusters, 16);
+            eqs!(geo.tilemap_bytes => entries * 5,
+                geo.tpc_bytes => entries * 8 * u64::from(clusters));
+            let mut limit = None;
+            let result = queue::check_classic_target(&geo, |b| limit = Some((b.need, b.avail)));
+            if entries > 0x4_0000 {
+                eqs!(result => Err(E2BIG), limit => Some((geo.tilemap_bytes, 0x14_0000)));
+            } else if clusters > 1 {
+                eqs!(result => Err(E2BIG), limit => Some((geo.tpc_bytes, 0x20_0000)));
+            } else {
+                eqs!(result => Ok(()), limit => None);
+            }
+        }
+    }
+
+    #[test]
+    fn test_g16g_zls_depth_only_admission() {
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let decode = |r: &uapi::drm_aurora_pkt_render, lim: &ring::RenderLimits| {
+            let mut buf = [0u8; 512];
+            let hdr = pkt_hdr(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16, hsz + rsz);
+            let off = put_pod(&mut buf, 0, &hdr);
+            put_pod(&mut buf, off, r);
+            ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
+        };
+        /* Every Classic G15 and G16 advertises and admits depth-only ZLS control bit 0. */
+        let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
+        let prior_bits =
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR)
+                | u64::from(
+                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
+                )
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
+        eqs!(zls_bit => 1u64 << 21, zls_bit & prior_bits => 0);
+        let supported = [0x8122, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132];
+        for spec in &chip::CHIPS {
+            let want = supported.contains(&spec.chip_id);
+            eqs!(
+                spec.supports_zls_depth_only() => want,
+                ring::RenderLimits::of(spec).zls_depth_only => want,
+            );
+        }
+        let g16g = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
+        let g15s = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x6030)));
+        let g15g = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8122)));
+        let depth_only = uapi::drm_aurora_pkt_render {
+            width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 0,
+            utile_width_px: 32, utile_height_px: 32, vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000, depth_base: 0x10_2000_0000, stencil_base: 0,
+            zls_ctrl: 1 | (1 << 19), ..Default::default()
+        };
+        /* Exercise depth store, depth load and both together on each advertised layout. */
+        for id in supported {
+            let lim = ring::RenderLimits::of(ok!(chip::lookup_by_id(id)));
+            for ctrl in [1 | (1 << 19), 1 | (1 << 15), 1 | (1 << 15) | (1 << 19)] {
+                let p = uapi::drm_aurora_pkt_render { zls_ctrl: ctrl, ..depth_only };
+                checks!(decode(&p, &lim).is_ok());
+            }
+        }
+        /* G15S also refuses every depth-only precondition violation with EINVAL. */
+        eqs!(
+            decode(
+                &uapi::drm_aurora_pkt_render { sample_size_bytes: 4, ..depth_only },
+                &g15s
+            ).err() => Some(EINVAL)
+        );
+        /* Every depth-only precondition violation is refused with EINVAL on G15G and G16G. */
+        let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 6] = [
+            &|r| r.samples = 2, &|r| r.sample_size_bytes = 4, &|r| r.depth_base = 0,
+            &|r| r.stencil_base = 0x10_3000_0000, &|r| r.zls_ctrl = 1,
+            &|r| r.zls_ctrl = 1 | (1 << 19) | (1 << 20),
+        ];
+        for edit in bad {
+            let mut pkt = depth_only;
+            edit(&mut pkt);
+            eqs!(decode(&pkt, &g15g).err() => Some(EINVAL),
+                decode(&pkt, &g16g).err() => Some(EINVAL));
+        }
+    }
+
+    #[test]
+    fn test_classic_mesh_output_flag_gated_by_bound() {
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT as MESH;
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        assert!(g16g.is_classic() && g16g.max_mesh_workgroups > 0);
+        assert!(ring::RenderLimits::of(g16g).render_flags & MESH != 0);
+        let g15c = ok!(chip::lookup_by_id(0x6031));
+        assert!(g15c.is_classic() && g15c.max_mesh_workgroups == 0);
+        assert_eq!(ring::RenderLimits::of(g15c).render_flags & MESH, 0);
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        assert!(m5.is_m5_family() && m5.max_mesh_workgroups == 0);
+        assert!(ring::RenderLimits::of(m5).render_flags & MESH != 0);
+    }
+}
