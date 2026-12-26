@@ -160,7 +160,8 @@ pub(crate) struct Store<I: XartIo = shim::StoreFile> {
     duplicate_records: usize,
     repaired_records: usize,
     /// Set with `xart_guard`: refuses writes to records Linux did not create.
-    guard: Option<crate::xart_guard::Guard>,
+    /// Boxed, as the store is built on the stack.
+    guard: Option<KBox<crate::xart_guard::Guard>>,
     /// Live keys whose reads were delivered to the enclave while this store is
     /// read-only (initrd bring-up or read-only retry before `finish_attach()`).
     /// Writable stores leave this empty and forward directly to `guard`.
@@ -580,6 +581,9 @@ impl<I: XartIo> Store<I> {
         };
         match saved {
             Ok(()) => {
+                if let Some(guard) = self.guard.as_mut() {
+                    guard.note_saved(key, why);
+                }
                 pr_notice_ratelimited!(
                     "xART guard: allowed one rewrite of kind-{} record {} {}; its previous value is in {}\n",
                     key.kind,
@@ -652,8 +656,16 @@ impl<I: XartIo> Store<I> {
         let mut guard = crate::xart_guard::Guard::open(level, keys);
         let prior = self.delivered_reads.take();
         guard.note_reads(prior.as_slice());
-        self.guard = Some(guard);
+        self.guard = Some(KBox::new(guard, GFP_KERNEL)?);
         Ok(())
+    }
+
+    /// Pins the shared records the new identity keybag's copy rewrote. See
+    /// [`crate::xart_guard::Guard::pin_setup_lockers`].
+    pub(crate) fn pin_setup_lockers(&mut self) -> Result<()> {
+        self.guard
+            .as_mut()
+            .map_or(Ok(()), |guard| guard.pin_setup_lockers())
     }
 
     /// Entries in the guard's list now, or `None` without a guarded list.

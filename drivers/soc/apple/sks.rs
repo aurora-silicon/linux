@@ -60,6 +60,17 @@ impl Drop for KeybagCreateIntent<'_> {
     }
 }
 
+/// The xART guard window a key-store request runs in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardWindow {
+    /// Whatever the caller holds open, if anything.
+    Unchanged,
+    /// A boot-policy request from root (the owner proof of `/dev/sep-pnon`).
+    BootPolicy,
+    /// A copy of the designated identity keybag.
+    Snapshot,
+}
+
 enum SksRxAction {
     Wake,
     LateAnswer { abandoned: Abandoned, lifted: bool },
@@ -217,13 +228,12 @@ impl SepData {
         msg: Message,
         img: &image::RequestImage,
     ) -> Option<SksOutcome> {
-        self.sks_exchange_patient(label, msg, img, 0, true, false)
+        self.sks_exchange_patient(label, msg, img, 0, true, GuardWindow::Unchanged)
     }
 
-    /// `boot_policy`: hold the xART guard's boot-policy window open while
-    /// this request is in flight (the owner proof of `/dev/sep-pnon`). It is
-    /// opened under the exchange lock, so no other keystore request runs in
-    /// it.
+    /// `window`: the xART guard window to hold open while this request is in
+    /// flight. It is opened under the exchange lock, so no other keystore
+    /// request runs in it.
     fn sks_exchange_patient(
         &self,
         label: &'static CStr,
@@ -231,7 +241,7 @@ impl SepData {
         img: &image::RequestImage,
         floor_ms: time::Msecs,
         condemn: bool,
-        boot_policy: bool,
+        window: GuardWindow,
     ) -> Option<SksOutcome> {
         let _exchange = self.sks_exchange_lock.lock();
         if !self.ool_registered(&self.ool_sks) {
@@ -264,8 +274,10 @@ impl SepData {
         } else {
             sized_ms
         };
-        let _window = boot_policy
+        let _boot_policy = (window == GuardWindow::BootPolicy)
             .then(|| crate::xart_guard::BootPolicyWindow::open(timeout_ms.saturating_mul(2)));
+        let _snapshot =
+            (window == GuardWindow::Snapshot).then(crate::xart_guard::SnapshotWindow::open);
         self.sks_arm();
         if self.send(msg).is_err() {
             self.sks_disarm();
@@ -753,7 +765,7 @@ impl SepData {
             &request.img,
             SKS_TIMEOUT_13_MS,
             true,
-            false,
+            GuardWindow::Unchanged,
         );
         let Some(out) = exchanged else {
             dev_err_ratelimited!(
@@ -890,6 +902,15 @@ impl SepData {
             dev_err_ratelimited!(self.dev, "sks: cannot commit identity keybag: {:?}\n", e);
             return false;
         }
+        // Every later copy of this keybag rewrites the shared records the
+        // copy above did. The keybag itself is good without the pins.
+        if let Some(Err(e)) = self.with_store(|store| store.pin_setup_lockers()) {
+            dev_warn_ratelimited!(
+                self.dev,
+                "sks: cannot list the xART records the new identity keybag shares ({:?}); the xART guard will refuse to save enrolments and matches\n",
+                e
+            );
+        }
         let _ = self.sks_send(self.sks_req_unload_keybag(handle));
         if let Some(window) = setup_window.as_mut() {
             window.arm_first_activation();
@@ -908,7 +929,22 @@ impl SepData {
     /// As [`SepData::sks_send`], in the xART guard's boot-policy window.
     pub(crate) fn sks_send_boot_policy(&self, req: Result<SksRequest>) -> Option<SksOutcome> {
         let r = req.ok()?;
-        self.sks_exchange_patient(r.name, r.msg, &r.img, 0, true, true)
+        self.sks_exchange_patient(r.name, r.msg, &r.img, 0, true, GuardWindow::BootPolicy)
+    }
+
+    /// COPY_KEYBAG of the designated identity keybag, in the xART guard's
+    /// snapshot window. The window's host writes and flushes land inside the
+    /// exchange, so it gets the 13.5 key store's longer wait.
+    fn sks_send_snapshot(&self, special: crate::sks::SpecialHandle) -> Option<SksOutcome> {
+        let r = self.sks_req_copy_keybag_special(special).ok()?;
+        self.sks_exchange_patient(
+            r.name,
+            r.msg,
+            &r.img,
+            SKS_TIMEOUT_13_MS,
+            true,
+            GuardWindow::Snapshot,
+        )
     }
 
     pub(crate) fn sks_designate_user_keybag(
@@ -1194,7 +1230,7 @@ impl SepData {
             (material.special, identity)
         };
 
-        let Some(out) = self.sks_send(self.sks_req_copy_keybag_special(special)) else {
+        let Some(out) = self.sks_send_snapshot(special) else {
             return false;
         };
         let Some(wrapped) = self.wrapped_from_copy_reply(&out, c"the designated identity bag")

@@ -133,5 +133,47 @@ class PolicyWindowTests(unittest.TestCase):
             r"\}")
 
 
+class SnapshotWindowTests(unittest.TestCase):
+    """Copying the identity keybag rewrites the locker its setup did.
+
+    https://github.com/aurora-silicon/linux/issues/7745: the guard refused the
+    copy that ends an enrolment, because only the setup's copy had a window.
+    """
+
+    def setUp(self):
+        self.sks = (APPLE / "sks.rs").read_text()
+
+    def test_the_identity_keybag_is_copied_in_the_snapshot_window(self):
+        resnapshot = function(self.sks, "resnapshot_identity_keybag")
+        self.assertIn("self.sks_send_snapshot(special)", resnapshot)
+        self.assertNotIn("sks_req_copy_keybag_special(", resnapshot)
+        send = function(self.sks, "sks_send_snapshot")
+        self.assertIn("sks_req_copy_keybag_special(special)", send)
+        self.assertIn("GuardWindow::Snapshot", send)
+
+    def test_nothing_else_runs_in_the_snapshot_window(self):
+        self.assertEqual({(f, outer) for f, outer, _b, _a in calls("sks_send_snapshot(")},
+                         {("sks.rs", "resnapshot_identity_keybag")})
+        self.assertEqual({(f, outer) for f, outer, _b, _a in calls("SnapshotWindow::open")}
+                         - {("xart_guard.rs",
+                             "the_snapshot_window_closes_and_keeps_the_boots_one_window")},
+                         {("sks.rs", "sks_exchange_patient")})
+
+    def test_the_window_opens_under_the_exchange_lock(self):
+        # Two copies at once would otherwise close each other's window.
+        exchange = function(self.sks, "sks_exchange_patient")
+        self.assertLess(exchange.index("self.sks_exchange_lock.lock()"),
+                        exchange.index("SnapshotWindow::open"))
+
+    def test_lockers_are_pinned_only_once_the_keybag_is_saved(self):
+        self.assertEqual({(f, outer) for f, outer, _b, _a in calls("store.pin_setup_lockers(")},
+                         {("sks.rs", "sks_provision_identity_keybag")})
+        provision = function(self.sks, "sks_provision_identity_keybag")
+        self.assertLess(provision.index("cannot commit identity keybag"),
+                        provision.index("store.pin_setup_lockers("))
+        self.assertLess(provision.index("store.pin_setup_lockers("),
+                        provision.index("arm_first_activation()"))
+
+
 if __name__ == "__main__":
     unittest.main()

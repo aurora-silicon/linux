@@ -96,8 +96,11 @@ another finger into an existing keybag does not create one.
 | M3 (T8122) | warm attach | Untested. |
 | MacBook Neo (T8140) | warm attach | Guard off by default. |
 
-Whether the enclave writes xART records while enrolling a finger has not
-been measured on a guarded Mac; a refused write fails the enrolment closed.
+Enrolling a finger ends with a copy of the identity keybag, which rewrites
+the record the keybag's creation did (J414s, 2026-12-22,
+https://github.com/aurora-silicon/linux/issues/7745). See "The identity
+keybag snapshot window" below. Any other refused write fails the enrolment
+closed.
 
 The 13.5 key store (M1, M1 Pro/Max, M2 Pro/Max before system firmware 26.3)
 is first asked for a keybag the enclave keeps. It can refuse with status -1
@@ -119,6 +122,13 @@ the kernel log names the refused kind. What to do depends on the case:
   until it has been checked there.
 - A warm-attach Mac set up under the guard whose verify is refused: report
   the log line. `xart_guard=0` restores use at the cost of the protection.
+- An enrolment or a match that ends in "identity-bag snapshot failed" on a
+  Mac whose keybag was created under the guard by a kernel without the
+  snapshot window: nothing recorded which record that keybag shares, so the
+  guard keeps refusing it. `xart_guard=0` restores use at the cost of the
+  protection. `install-aurora-sep.sh --reset-touchid --force` creates a new
+  keybag that has the record pinned, but it removes every enrolled finger,
+  and trusted keys sealed with the enclave can no longer be unsealed.
 - After a boot policy change (a new Stage 1, another boot object), see
   "Boot policy changes" below: one record, one boot, with a backup first.
 - A keybag create that never answered ("identity keybag state is
@@ -290,6 +300,38 @@ record stays refused, including any record another Linux install made.
 Another install's keybag, ref-key and fingerprints are files on its own
 root file system.
 
+### The identity keybag snapshot window
+
+After every enrolment, match, template update and deletion the driver copies
+the identity keybag out of the enclave (COPY_KEYBAG in
+`resnapshot_identity_keybag`, `sks.rs`) and saves it on the host. The enclave
+rewrites a shared kind-4 record for each copy. The first copy is part of the
+keybag's setup and runs in the setup window. The later ones, on that boot and
+on every boot after it, used to run in none, so the guard refused the same
+record it had let through seconds earlier: the enrolment was reported as
+failed although the finger was enrolled.
+
+So once the new keybag is saved on the host, the driver pins the records that
+its first copy rewrote in Linux's list. Each later copy runs in a window
+(`SnapshotWindow` in `xart_guard.rs`) on these terms:
+
+- only while that one COPY_KEYBAG is in flight, under the key store's
+  exchange lock, so no other key-store request runs in it;
+- only a pinned record, and only once the enclave has read it since the
+  driver opened the gigalocker; never a delete, and every other record stays
+  refused, including one the enclave rewrote only at CREATE_KEYBAG or during
+  the first activation;
+- the first rewrite of a pinned record in a boot goes ahead only once its
+  previous value, which another OS may have written, is durable in
+  `/var/lib/aurora-sep-xart-policy-previous.bin`. Later ones in that boot
+  replace a value the enclave wrote under Linux;
+- outside the window a pinned record is refused like any other, and it is
+  never listed as Linux's.
+
+It uses up neither the boot's one window nor a one-time allowance. The kernel
+log names the record when it is pinned ("Linux's identity keybag shares
+kind-4 record ...") and at its first rewrite in a boot.
+
 ### An unfinished keybag create
 
 The driver writes an intent to `/var/lib/aurora-sep-keybag.bin` before it
@@ -354,6 +396,13 @@ it:
   `install-aurora-sep.sh --reset-touchid`), which creates a new keybag.
 - A torn last entry, from a crash while appending, is ignored at the next
   probe and overwritten by the next new record.
+
+The list also holds the pins of "The identity keybag snapshot window", at
+most three. A pin is an entry with byte 5 set to 1. A kernel without that
+window counts it as an unreadable entry and ignores it, so it protects the
+record. A rollback that loses a pin, or a deleted list, makes the guard refuse
+the copies again. A pin is added only after the keybag is saved, so it never
+makes an unfinished create look as if it had left a record.
 
 The file holds only record kinds and session ids, no key material.
 
