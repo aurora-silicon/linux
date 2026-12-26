@@ -23,6 +23,7 @@
 #include <linux/parser.h>
 #include <linux/random.h>
 #include <linux/rcupdate.h>
+#include <linux/rwsem.h>
 #include <linux/security.h>
 #include <linux/slab.h>
 #include <linux/static_call.h>
@@ -70,6 +71,11 @@ static void (*trusted_key_exit)(void);
 static unsigned char migratable __ro_after_init;
 
 static DEFINE_MUTEX(trusted_key_source_lock);
+/*
+ * Leaf rwsem serializing static-call/policy updates against in-flight
+ * seal/unseal/get_random calls. Never held across src->ops->init()/exit().
+ */
+static DECLARE_RWSEM(trusted_key_dispatch_lock);
 static bool trusted_key_source_active;
 static struct trusted_key_source *trusted_key_source_registered;
 /*
@@ -145,17 +151,28 @@ int register_trusted_key_source(struct trusted_key_source *src)
 	if (!get_random)
 		get_random = kernel_get_random;
 
-	ret = src->ops->init();
-	if (ret) {
-		mutex_unlock(&trusted_key_source_lock);
-		return ret;
-	}
-
+	down_write(&trusted_key_dispatch_lock);
 	static_call_update(trusted_key_seal, src->ops->seal);
 	static_call_update(trusted_key_unseal, src->ops->unseal);
 	static_call_update(trusted_key_get_random, get_random);
 	WRITE_ONCE(trusted_key_source_migratable, src->ops->migratable);
 	WRITE_ONCE(trusted_key_source_importable, src->ops->importable);
+	up_write(&trusted_key_dispatch_lock);
+
+	ret = src->ops->init();
+	if (ret) {
+		down_write(&trusted_key_dispatch_lock);
+		static_call_update(trusted_key_seal, trusted_key_absent_seal);
+		static_call_update(trusted_key_unseal, trusted_key_absent_unseal);
+		static_call_update(trusted_key_get_random,
+				   trusted_key_absent_get_random);
+		WRITE_ONCE(trusted_key_source_migratable, -1);
+		WRITE_ONCE(trusted_key_source_importable, false);
+		up_write(&trusted_key_dispatch_lock);
+		mutex_unlock(&trusted_key_source_lock);
+		return ret;
+	}
+
 	trusted_key_source_active = true;
 	trusted_key_source_registered = src;
 
@@ -182,14 +199,16 @@ void unregister_trusted_key_source(struct trusted_key_source *src)
 		return;
 	}
 
+	down_write(&trusted_key_dispatch_lock);
 	static_call_update(trusted_key_seal, trusted_key_absent_seal);
 	static_call_update(trusted_key_unseal, trusted_key_absent_unseal);
 	static_call_update(trusted_key_get_random, trusted_key_absent_get_random);
+	WRITE_ONCE(trusted_key_source_migratable, -1);
+	WRITE_ONCE(trusted_key_source_importable, false);
+	up_write(&trusted_key_dispatch_lock);
 
 	if (src->ops->exit)
 		src->ops->exit();
-	WRITE_ONCE(trusted_key_source_migratable, -1);
-	WRITE_ONCE(trusted_key_source_importable, false);
 	trusted_key_source_active = false;
 	trusted_key_source_registered = NULL;
 
@@ -222,6 +241,7 @@ static int datablob_parse(char **datablob, struct trusted_key_payload *p)
 {
 	substring_t args[MAX_OPT_ARGS];
 	long keylen;
+	size_t len;
 	int ret = -EINVAL;
 	int key_cmd;
 	char *c;
@@ -272,7 +292,12 @@ static int datablob_parse(char **datablob, struct trusted_key_payload *p)
 		c = strsep(datablob, " \t");
 		if (!c)
 			return -EINVAL;
-		p->blob_len = strlen(c) / 2;
+		len = strlen(c);
+		if (len && c[len - 1] == '\n')
+			len--;
+		if (!len || len % 2)
+			return -EINVAL;
+		p->blob_len = len / 2;
 		if (p->blob_len > MAX_BLOB_SIZE)
 			return -EINVAL;
 		ret = hex2bin(p->blob, c, p->blob_len);
@@ -356,6 +381,7 @@ static int trusted_instantiate(struct key *key,
 
 	dump_payload(payload);
 
+	down_read(&trusted_key_dispatch_lock);
 	switch (key_cmd) {
 	case Opt_load:
 		ret = static_call(trusted_key_unseal)(payload, datablob);
@@ -368,12 +394,12 @@ static int trusted_instantiate(struct key *key,
 		ret = static_call(trusted_key_get_random)(payload->key,
 							  key_len);
 		if (ret < 0)
-			goto out;
+			break;
 
 		if (ret != key_len) {
 			pr_info("key_create failed (%d)\n", ret);
 			ret = -EIO;
-			goto out;
+			break;
 		}
 
 		ret = static_call(trusted_key_seal)(payload, datablob);
@@ -388,6 +414,7 @@ static int trusted_instantiate(struct key *key,
 	default:
 		ret = -EINVAL;
 	}
+	up_read(&trusted_key_dispatch_lock);
 out:
 	kfree_sensitive(orig_datablob);
 	if (!ret)
@@ -450,7 +477,9 @@ static int trusted_update(struct key *key, struct key_preparsed_payload *prep)
 	dump_payload(p);
 	dump_payload(new_p);
 
+	down_read(&trusted_key_dispatch_lock);
 	ret = static_call(trusted_key_seal)(new_p, datablob);
+	up_read(&trusted_key_dispatch_lock);
 	if (ret < 0) {
 		pr_info("key_seal failed (%d)\n", ret);
 		kfree_sensitive(new_p);
@@ -551,8 +580,7 @@ trusted_key_core_init(const struct trusted_key_source *sources, size_t n)
 
 	for (i = 0; i < n; i++) {
 		if (trusted_key_source &&
-		    strncmp(trusted_key_source, sources[i].name,
-			    strlen(sources[i].name)))
+		    strcmp(trusted_key_source, sources[i].name))
 			continue;
 
 		/*
@@ -588,12 +616,14 @@ trusted_key_core_init(const struct trusted_key_source *sources, size_t n)
 		 * never NULL.
 		 */
 		if (!trusted_key_core_done) {
+			down_write(&trusted_key_dispatch_lock);
 			static_call_update(trusted_key_seal, sources[i].ops->seal);
 			static_call_update(trusted_key_unseal, sources[i].ops->unseal);
 			static_call_update(trusted_key_get_random, get_random);
 			migratable = sources[i].ops->migratable;
 			WRITE_ONCE(trusted_key_source_importable,
 				   sources[i].ops->importable);
+			up_write(&trusted_key_dispatch_lock);
 		}
 
 		ret = sources[i].ops->init();
@@ -606,6 +636,7 @@ trusted_key_core_init(const struct trusted_key_source *sources, size_t n)
 		if (!ret) {
 			trusted_key_exit = sources[i].ops->exit;
 		} else if (!trusted_key_core_done) {
+			down_write(&trusted_key_dispatch_lock);
 			static_call_update(trusted_key_seal,
 					   trusted_key_absent_seal);
 			static_call_update(trusted_key_unseal,
@@ -614,6 +645,7 @@ trusted_key_core_init(const struct trusted_key_source *sources, size_t n)
 					   trusted_key_absent_get_random);
 			migratable = 0;
 			WRITE_ONCE(trusted_key_source_importable, false);
+			up_write(&trusted_key_dispatch_lock);
 		}
 
 		if (!ret || ret != -ENODEV)
@@ -630,10 +662,12 @@ trusted_key_core_init(const struct trusted_key_source *sources, size_t n)
 		 * fails rather than at NULL, so a seal attempted before any
 		 * module registers returns an error instead of faulting.
 		 */
+		down_write(&trusted_key_dispatch_lock);
 		static_call_update(trusted_key_seal, trusted_key_absent_seal);
 		static_call_update(trusted_key_unseal, trusted_key_absent_unseal);
 		static_call_update(trusted_key_get_random,
 				   trusted_key_absent_get_random);
+		up_write(&trusted_key_dispatch_lock);
 		ret = 0;
 		goto out;
 	}
