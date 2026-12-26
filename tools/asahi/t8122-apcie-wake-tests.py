@@ -10,13 +10,15 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
+from pcie_apple_source import pcie_source  # noqa: E402
 from sleep_test_utils import function  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SLEEP = (ROOT / "drivers/soc/apple/sleep.c").read_text()
 T8122 = (ROOT / "drivers/soc/apple/sleep-t8122.h").read_text()
-DART = (ROOT / "drivers/iommu/apple-dart.c").read_text()
-PCIE = (ROOT / "drivers/pci/controller/pcie-apple.c").read_text()
+DART = dart_source()
+PCIE = pcie_source()
 
 DEFINES = re.findall(
     r"^#define (?:APCIE_PHY_CTRL_CLK\w+|APCIE_PHY_CTRL_RESET|"

@@ -11,10 +11,11 @@ import tempfile
 
 # python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 from sleep_test_utils import function  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-PCIE = "drivers/pci/controller/pcie-apple.c"
+PCIE = "pcie-apple"
 SLEEP = "drivers/soc/apple/sleep.c"
 T6040 = "drivers/soc/apple/sleep-t6040.h"
 TUNABLE = "drivers/soc/apple/tunable.c"
@@ -40,7 +41,8 @@ def main() -> None:
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
-    src = {name: (ROOT / name).read_text() for name in (PCIE, SLEEP, T6040, TUNABLE)}
+    src = {name: (ROOT / name).read_text() for name in (SLEEP, T6040, TUNABLE)}
+    src[PCIE] = pcie_source()
     if args.mutation:
         name, old, new = MUTATIONS[args.mutation]
         assert src[name].count(old) == 1, f"mutation target {args.mutation} not found"
@@ -63,7 +65,15 @@ def main() -> None:
             "apple_pcie_hib_port_start",
         )
     ]
-    actual += [function(t6040, name) for name in ("t6040_gp_port_stop", "t6040_gp_pcie_clk")]
+    actual += [
+        function(t6040, name)
+        for name in (
+            "t6040_gp_port_active",
+            "t6040_gp_port_expect_ready",
+            "t6040_gp_port_stop",
+            "t6040_gp_pcie_clk",
+        )
+    ]
 
     code = Path(__file__).with_suffix(".c").read_text()
     code = code.replace("/* ACTUAL_DEFINES */", "\n".join(defines))

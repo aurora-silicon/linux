@@ -9,7 +9,7 @@ import sys
 
 APPLE = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/apple'
 src = {f: (APPLE / f).read_text()
-       for f in ('apple_drv.c', 'dcp.c', 'dcp-fabric.c', 'dcp-relink.h', 'dcp-fabric-effects.h', 'iomfb.c')}
+       for f in ('apple_drv.c', 'dcp.c', 'dcp-ext-link.c', 'dcp-fabric.c', 'dcp-relink.h', 'dcp-fabric-effects.h', 'iomfb.c')}
 
 
 def function(f, name):
@@ -347,7 +347,7 @@ static void dcp_external_retry(struct apple_dcp *d, const char *why, int err, in
 dcp_src = src['dcp.c']
 body += dcp_src[dcp_src.index('static int dcp_sink_irq_forward('):
                 dcp_src.index('};', dcp_src.index('static const struct dcp_fabric_sink_irq_ops dcp_sink_irq_ops')) + 2]
-for f, name in (('dcp.c', sink_irq), ('dcp.c', 'dcp_link_recovery_work'),
+for f, name in (('dcp.c', sink_irq), ('dcp-ext-link.c', 'dcp_link_recovery_work'),
                 ('dcp.c', 'dcp_typec_relink_work'),
                 ('dcp-fabric.c', 'dcp_fabric_pm_notify'),
                 ('dcp-fabric.c', 'dcp_tb_release_locked'),

@@ -844,16 +844,25 @@ mod tests {
         let mut brk = vm::BindBreaks::default();
         let (pg, va) = (0x4000, 0x200_0000 - 0x4000);
         ok!(pt.prepare(va, 3 * pg));
-        eqs!(brk.clear(&mut pt, va, 3 * pg, false) => None);
+        let run_one = |brk: &mut vm::BindBreaks, pt: &mut uat::PgTable, va, sz, unmap| {
+            let mut make = vm::TlbiSpans::new();
+            let mut flush = false;
+            brk.break_op(pt, va, sz, unmap, &mut make, &mut flush);
+            brk.finish_break_run(&mut make, flush);
+            make
+        };
+        checks!(run_one(&mut brk, &mut pt, va, 3 * pg, false).is_empty());
         pt.write_user(va, 3 * pg, VM_RO, |_| 0x4000_0000);
-        eqs!(brk.clear(&mut pt, va, 2 * pg, false) => Some((va, 2 * pg)),
+        let make = run_one(&mut brk, &mut pt, va, 2 * pg, false);
+        eqs!(make.as_slice() => &[(va, va + 2 * pg)],
             pt.lookup(va) => 0, pt.lookup(va + pg) => 0);
         checks!(pt.lookup(va + 2 * pg) != 0);
         pt.write_user(va, 2 * pg, VM_RO, |_| 0x5000_0000);
-        eqs!(pt.lookup(va) & uat::PTE_ADDR_MASK => 0x5000_0000,
-            brk.clear(&mut pt, va, pg, true) => None,
-            brk.clear(&mut pt, va, pg, false) => Some((va, pg)),
-            brk.clear(&mut pt, va, pg, false) => None);
+        eqs!(pt.lookup(va) & uat::PTE_ADDR_MASK => 0x5000_0000);
+        checks!(run_one(&mut brk, &mut pt, va, pg, true).is_empty(), brk.has_pending());
+        let make = run_one(&mut brk, &mut pt, va, pg, false);
+        eqs!(make.as_slice() => &[(va, va + pg)]);
+        checks!(!brk.has_pending(), run_one(&mut brk, &mut pt, va, pg, false).is_empty());
     }
 
     #[test]
@@ -1256,6 +1265,61 @@ mod tests {
         cmd::put_sksm_queue_record_new_owner(&mut m5, true, 0x2222_8100, 0x2222_0000);
         check_words!(rd32, &m5; 0x38 => 2);
         check_words!(rd64, &m5; 0x70 => 0x2222_0000);
+    }
+
+    #[test]
+    fn test_sksm_render_owner_change_and_unpublished_reuse() {
+        let mut g17 = wire_buf(6 * 0xc0);
+        for qid in [2usize, 3, 4] {
+            let off = qid * 0xc0;
+            abi::put_u64(&mut g17, off + 0x10, 0x1111_8100);
+            abi::put_u32(&mut g17, off + 0x38, 7);
+            abi::put_u64(&mut g17, off + 0x9c, 0x1111_0000);
+        }
+        queue::rebind_sksm_render_queue_records(&mut g17, false, [2, 3], 0x2222_8100, 0x2222_0000);
+        for qid in [2usize, 3] {
+            let off = qid * 0xc0;
+            check_words!(rd32, &g17; off + 0x38 => 0);
+            check_words!(rd64, &g17; off + 0x10 => 0x2222_8100, off + 0x9c => 0x2222_0000);
+        }
+        check_words!(rd32, &g17; 4 * 0xc0 + 0x38 => 7);
+        check_words!(rd64, &g17; 4 * 0xc0 + 0x10 => 0x1111_8100, 4 * 0xc0 + 0x9c => 0x1111_0000);
+
+        let mut m5 = wire_buf(6 * 0x80);
+        for qid in [2usize, 3, 4] {
+            let off = qid * 0x80;
+            abi::put_u64(&mut m5, off + 0x10, 0x1111_8100);
+            abi::put_u32(&mut m5, off + 0x38, 2);
+            abi::put_u64(&mut m5, off + 0x70, 0x1111_0000);
+        }
+        queue::rebind_sksm_render_queue_records(&mut m5, true, [2, 3], 0x2222_8100, 0x2222_0000);
+        for qid in [2usize, 3] {
+            let off = qid * 0x80;
+            check_words!(rd32, &m5; off + 0x38 => 2);
+            check_words!(rd64, &m5; off + 0x10 => 0x2222_8100, off + 0x70 => 0x2222_0000);
+        }
+        check_words!(rd64, &m5; 4 * 0x80 + 0x70 => 0x1111_0000);
+
+        eqs!(
+            queue::sksm_owner_published(0, 0, false) => false,
+            queue::sksm_owner_published(572_692, 572_692, false) => false,
+            queue::sksm_owner_published(572_693, 572_692, false) => true,
+            queue::sksm_owner_published(572_692, 572_692, true) => true,
+            queue::sksm_owner_published(0, u64::MAX, false) => true,
+            queue::sksm_quarantine_releases_bound_ctx(false, true) => false,
+            queue::sksm_quarantine_releases_bound_ctx(false, false) => false,
+            queue::sksm_quarantine_releases_bound_ctx(true, false) => false,
+            queue::sksm_quarantine_releases_bound_ctx(true, true) => true,
+        );
+
+        let mut bind = queue::ContextBinding::new(1u32);
+        eqs!(bind.rebind(2) => None);
+        let pub_owner2 = queue::sksm_owner_published(572_692, 572_692, false);
+        checks!(!queue::sksm_quarantine_releases_bound_ctx(pub_owner2, true));
+        eqs!(bind.rebind(3) => Some(2));
+        let pub_owner3 = queue::sksm_owner_published(572_693, 572_692, false);
+        checks!(queue::sksm_quarantine_releases_bound_ctx(pub_owner3, true));
+        eqs!(bind.consumed() => Some(1));
     }
 
     #[test]
@@ -3415,7 +3479,15 @@ mod tests {
         s: &fence::StampSlot, out: &mut KVec<fence::SetMember>,
     ) -> fence::ReplayDecision {
         out.clear();
-        s.restart_set(out);
+        s.restart_set(out, true);
+        fence::decide_replay(out.iter().map(|m| m.group))
+    }
+
+    fn g17p_decide_undrained(
+        s: &fence::StampSlot, out: &mut KVec<fence::SetMember>,
+    ) -> fence::ReplayDecision {
+        out.clear();
+        s.restart_set(out, false);
         fence::decide_replay(out.iter().map(|m| m.group))
     }
 
@@ -3789,7 +3861,7 @@ mod tests {
         checks!(ok!(members.first()).group.lost); rend.abort_all(ENODATA);
         eqs!(sksm_fence_err(&r1) => ENODATA.to_errno(),
             g17p_decide(&comp, &mut members) => D::Wait);
-        checks!(ok!(members.first()).group.ran); comp.release_kept(ok!(members.first()).published);
+        checks!(ok!(members.first()).group.ran); comp.release_kept(ok!(members.first()).published, false);
         checks!(shim::fence_is_signaled(c1.raw()));
         eqs!(sksm_fence_err(&c1) => ECANCELED.to_errno());
         let (rend, comp) = (worker_slot!(3, worker), worker_slot!(34, worker));
@@ -3801,12 +3873,12 @@ mod tests {
         c2_words = [30, 40]; core::hint::black_box(&c2_words);
         comp.note_compute_record(0x302, 30, 40); eqs!(comp.retire_hardirq(cs2, 1) => 0);
         let mut joint = g17p_vec(2 * fence::STAMP_RING_SIZE);
-        rend.restart_set(&mut joint); comp.restart_set(&mut joint);
+        rend.restart_set(&mut joint, false); comp.restart_set(&mut joint, false);
         joint.sort_unstable_by_key(|m| m.published);
         eqs!(decide_replay(joint.iter().map(|m| m.group)) => D::Fail,
             g17p_decide(&rend, &mut members) => D::Replay,
             g17p_decide(&comp, &mut members) => D::Wait);
-        comp.release_kept(ok!(members.first()).published); eqs!(sksm_fence_err(&c2) => 0);
+        comp.release_kept(ok!(members.first()).published, false); eqs!(sksm_fence_err(&c2) => 0);
         checks!(!shim::fence_is_signaled(r2.raw()) && !shim::fence_is_signaled(r3.raw()));
         rend.abort_all(ENODATA);
     }
@@ -3860,7 +3932,7 @@ mod tests {
         eqs!(slot.mark_g17p_restart(false) => (0, 1));
         later = [100, 200]; core::hint::black_box(&later);
         eqs!(slot.retire_hardirq(s5, 1) => 0, g17p_decide(&slot, &mut members) => D::Wait);
-        slot.release_kept(ok!(members.first()).published);
+        slot.release_kept(ok!(members.first()).published, false);
         checks!(sig(&f5)); eqs!(sksm_fence_err(&f5) => 0);
 
         let mut ran = [0u64; 2];
@@ -3879,6 +3951,521 @@ mod tests {
         comp.fail_kept_compute(ECANCELED); eqs!(sksm_fence_err(&c2) => ECANCELED.to_errno());
         slot.set_replay_worker(core::ptr::null_mut());
         comp.set_replay_worker(core::ptr::null_mut()); drop(worker);
+    }
+
+    #[test] fn test_g17p_recovery_table_cancel_parse() {
+        use kernel::sync::Arc;
+        use fw::{
+            apply_g17p_recovery_records, decode_g17p_recovery_record, G17pRecoveryRecord as Rec,
+            G17P_RECOVERY_CANCELLED, G17P_RECOVERY_VALID,
+        };
+        /* Real T6041 26B123 recovery-table encodings: guilty+cancelled, cancelled, TA-qid cancelled. */
+        eqs!(
+            decode_g17p_recovery_record(0x157, 0x6565_6600)
+                => Rec::Listed { qid: 21, stamp_seq: 0x65_6566, cancelled: true },
+            decode_g17p_recovery_record(0x155, 0x6565_6700)
+                => Rec::Listed { qid: 21, stamp_seq: 0x65_6567, cancelled: true },
+            decode_g17p_recovery_record(0x1cd, 0x780e_3800)
+                => Rec::Listed { qid: 28, stamp_seq: 0x78_0e38, cancelled: true },
+            decode_g17p_recovery_record(G17P_RECOVERY_VALID | (28 << 4), 0x780e_3900)
+                => Rec::Listed { qid: 28, stamp_seq: 0x78_0e39, cancelled: false },
+            decode_g17p_recovery_record(0, 0x780e_3a00) => Rec::End
+        );
+
+        struct MockSlot {
+            slot: Arc<fence::StampSlot>,
+            aux_qid: u32,
+            reg_gen: u64,
+        }
+        let unrun = [0u64; 2];
+        let s29 = stamp_slot!(29);
+        let s25 = stamp_slot!(25);
+        let s27 = stamp_slot!(27);
+        let s28_new = stamp_slot!(28);
+        let s31 = stamp_slot!(31);
+        let (_, r29_a) = ok!(g17p_push_r(&s29, &unrun));
+        let (_, r29_b) = ok!(g17p_push_r(&s29, &unrun));
+        let (_, r29_c) = ok!(g17p_push_r(&s29, &unrun));
+        let (_, r25_a) = ok!(g17p_push_r(&s25, &unrun));
+        let (_, r27_a) = ok!(g17p_push_r(&s27, &unrun));
+        let (_, r28_new) = ok!(g17p_push_r(&s28_new, &unrun));
+        let (_, r31_a) = ok!(g17p_push_r(&s31, &unrun));
+        let mut slots: [Option<MockSlot>; 32] = [const { None }; 32];
+        /* fault_gen = 3, recov_before (sampled after kick-gate drain) = 5. */
+        slots[29] = Some(MockSlot { slot: s29.clone(), aux_qid: 28, reg_gen: 1 });
+        slots[25] = Some(MockSlot { slot: s25.clone(), aux_qid: 24, reg_gen: 1 });
+        /* Registered after fault_gen (3) but before recov_before (5): MUST match. */
+        slots[27] = Some(MockSlot { slot: s27.clone(), aux_qid: 26, reg_gen: 4 });
+        /* Newer slot reusing primary qid 28 at reg_gen >= recov_before: must be skipped so
+         * TA qid 28 falls back to older slots[29] (aux_qid = 28, reg_gen = 1). */
+        slots[28] = Some(MockSlot { slot: s28_new.clone(), aux_qid: u32::MAX, reg_gen: 6 });
+        /* Registered at reg_gen == recov_before (5): must not match records from before recovery. */
+        slots[31] = Some(MockSlot { slot: s31.clone(), aux_qid: 30, reg_gen: 5 });
+
+        let mk = |qid: u32, cancelled: bool| {
+            G17P_RECOVERY_VALID | (if cancelled { G17P_RECOVERY_CANCELLED } else { 0 }) | (qid << 4)
+        };
+        let records = [
+            /* TA qid 28 skips newer slots[28] (reg_gen = 6) and matches slots[29] (aux_qid = 28). */
+            (mk(28, true) | 0x8, (r29_a as u32) << 8),
+            /* Duplicate record on FS qid 29 for the same stamp is idempotent (not double-counted). */
+            (mk(29, true), (r29_a as u32) << 8),
+            /* FS qid 29 matches slots[29] directly. */
+            (mk(29, true), (r29_b as u32) << 8),
+            /* VALID without CANCELLED must not mark r29_c cancelled. */
+            (mk(28, false), (r29_c as u32) << 8),
+            /* TA qid 24 matches slots[25] (aux_qid = 24). */
+            (mk(24, true), (r25_a as u32) << 8),
+            /* Slot registered between fault_gen and recov_before matches via TA qid 26. */
+            (mk(26, true), (r27_a as u32) << 8),
+            /* Reused slot with reg_gen >= recov_before must be ignored. */
+            (mk(31, true), (r31_a as u32) << 8),
+            /* First invalid record terminates the G17P packed walk. */
+            (0, 0),
+            /* Leftover entry past the first invalid record must not be parsed. */
+            (mk(28, true), (r29_c as u32) << 8),
+        ];
+        let mut seen = 0usize;
+        let (listed, cancelled) = apply_g17p_recovery_records(
+            records,
+            &slots,
+            5,
+            |e| e.reg_gen,
+            |e| e.aux_qid,
+            |e, seq| e.slot.note_recovery_cancelled(seq),
+            |_, _, _| seen += 1,
+        );
+        eqs!(listed => 7, seen => 7, cancelled => 4);
+
+        /* Verify exact cancellation states on all five slots without advancing user_stamp. */
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        for sl in [&s29, &s25, &s27, &s28_new, &s31] { sl.set_replay_worker(worker.as_raw()); }
+        eqs!(s29.mark_g17p_restart(false) => (0, 3), s25.mark_g17p_restart(false) => (0, 1),
+            s27.mark_g17p_restart(false) => (0, 1), s28_new.mark_g17p_restart(false) => (0, 1),
+            s31.mark_g17p_restart(false) => (0, 1));
+        let mut members = g17p_vec(fence::STAMP_RING_SIZE);
+        /* s29 has [cancelled, cancelled, NOT cancelled] -> Wait (r29_c still live). */
+        eqs!(g17p_decide(&s29, &mut members) => fence::ReplayDecision::Wait);
+        checks!(members[0].group.abandoned, members[1].group.abandoned, !members[2].group.abandoned);
+        /* s25 and s27 have [cancelled] -> Replay without any user_stamp advance. */
+        eqs!(g17p_decide(&s25, &mut members) => fence::ReplayDecision::Replay,
+            g17p_decide(&s27, &mut members) => fence::ReplayDecision::Replay);
+        /* s28_new (reg_gen 6) and s31 (reg_gen 5) had reg_gen >= recov_before -> still Wait. */
+        eqs!(g17p_decide(&s28_new, &mut members) => fence::ReplayDecision::Wait,
+            g17p_decide(&s31, &mut members) => fence::ReplayDecision::Wait);
+        checks!(!s28_new.has_recovery_cancelled(), !s31.has_recovery_cancelled(), r28_new != 0);
+
+        for sl in [&s29, &s25, &s27, &s28_new, &s31] {
+            sl.set_replay_worker(core::ptr::null_mut());
+            sl.abort_all(ECANCELED);
+        }
+        drop(worker);
+    }
+
+    #[test] fn test_g17p_recovery_stampless_cancel_settles() {
+        use fence::{FwTimes, Parked, ReplayDecision as D};
+        use kernel::dma_fence::RawDmaFence;
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        let slot = worker_slot!(29, worker);
+        let sig = |f: &kernel::dma_fence::Fence| shim::fence_is_signaled(f.raw());
+        let mut members = g17p_vec(fence::STAMP_RING_SIZE);
+        let mut parked = g17p_vec::<Parked>(fence::STAMP_RING_SIZE);
+        let unrun = [0u64; 2];
+
+        /* (1) Stampless cancelled kept renders settle to Replay without user_stamp advancing. */
+        let (f1, s1) = ok!(g17p_push_r(&slot, &unrun));
+        slot.set_kick(s1, 0x200_0000_0010);
+        let (f2, s2) = ok!(g17p_push_r(&slot, &unrun));
+        slot.set_kick(s2, 0x200_0000_0011);
+        eqs!(slot.mark_g17p_restart(false) => (0, 2), slot.surviving_kick() => Some(0x200_0000_0011),
+            g17p_decide(&slot, &mut members) => D::Wait);
+        checks!(slot.note_recovery_cancelled(s1 as u32), !slot.note_recovery_cancelled(s1 as u32));
+        /* Only s1 cancelled so far -> s2 still live -> Wait. */
+        eqs!(g17p_decide(&slot, &mut members) => D::Wait,
+            slot.surviving_kick() => Some(0x200_0000_0011));
+        checks!(slot.note_recovery_cancelled(s2 as u32));
+        /* Before firmware drains the item ring (done != prod), must stay Wait + waiting_ring_drain. */
+        eqs!(g17p_decide_undrained(&slot, &mut members) => D::Wait);
+        checks!(ok!(members.first()).waiting_ring_drain, !ok!(members.first()).group.abandoned);
+        /* Once item ring is drained -> Replay without user_stamp advancing; surviving_kick/front cleared. */
+        eqs!(g17p_decide(&slot, &mut members) => D::Replay, slot.surviving_kick() => None,
+            slot.running_start() => None, slot.g17p_front() => None);
+        /* retire_hardirq with stale user_stamp holds kept entries for settle_engine, not failing. */
+        eqs!(slot.retire_hardirq(0, 1) => 0);
+        checks!(!sig(&f1) && !sig(&f2));
+        slot.take_set(&mut parked);
+        eqs!(slot.in_flight() => 0, parked.len() => 2);
+        checks!(slot.settled_unfinished(s2));
+        /* Replayed command starts fresh (recovery_cancelled cleared) and completes normally. */
+        let mut done = [100u64, 200];
+        let p1 = ok!(parked.first());
+        let mut pr = slot.prepare_replay(&p1.fence, false, p1.replays + 1, p1.watch);
+        let (again, s3) = ok!(slot.push_full(&mut pr, None, FwTimes::G17pRender(done.as_ptr())));
+        eqs!(again.raw() => f1.raw(), slot.retire_hardirq(s3, 1) => 1, sksm_fence_err(&f1) => 0);
+        checks!(sig(&f1));
+        ok!(parked.get(1)).fence.set_error(ECANCELED);
+        ok!(parked.get(1)).fence.signal();
+        done = [0, 0]; core::hint::black_box(&done);
+
+        /* (2) Late ticks becoming visible on a recovery-cancelled entry must Fail (never ran/replay). */
+        let mut late = [0u64; 2];
+        let (f_late, s_late) = ok!(g17p_push_r(&slot, &late));
+        eqs!(slot.mark_g17p_restart(false) => (0, 1));
+        checks!(slot.note_recovery_cancelled(s_late as u32));
+        late = [500, 600]; core::hint::black_box(&late);
+        eqs!(g17p_decide(&slot, &mut members) => D::Fail);
+        checks!(ok!(members.first()).group.lost, !ok!(members.first()).group.ran);
+        slot.abort_all(ENODATA);
+        eqs!(sksm_fence_err(&f_late) => ENODATA.to_errno());
+
+        /* (3) Firmware consumer on a recovery-cancelled render forces Fail (never Replay). */
+        let (f_cons, s_cons) = ok!(g17p_push_r(&slot, &unrun));
+        slot.note_firmware_consumer(&f_cons);
+        eqs!(slot.mark_g17p_restart(false) => (0, 1));
+        checks!(slot.note_recovery_cancelled(s_cons as u32));
+        eqs!(g17p_decide(&slot, &mut members) => D::Fail);
+        slot.abort_all(ENODATA);
+        eqs!(sksm_fence_err(&f_cons) => ENODATA.to_errno());
+
+        /* (4) Refuse (cancelled entry ahead of a failed entry) settles via release_kept without hanging. */
+        let started = [700u64, 0];
+        let ((f_ref1, s_ref1), (f_ref2, _)) =
+            (ok!(g17p_push_r(&slot, &unrun)), ok!(g17p_push_r(&slot, &started)));
+        eqs!(slot.mark_g17p_restart(false) => (1, 1));
+        checks!(slot.note_recovery_cancelled(s_ref1 as u32));
+        eqs!(g17p_decide(&slot, &mut members) => D::Refuse);
+        slot.release_kept(u64::MAX, true);
+        eqs!(slot.in_flight() => 0, sksm_fence_err(&f_ref1) => ECANCELED.to_errno(),
+            sksm_fence_err(&f_ref2) => ECANCELED.to_errno());
+        checks!(slot.settled_unfinished(s_ref1));
+
+        /* (5) Non-kept entry ([start, end] already set) listed cancelled retires immediately as ECANCELED,
+         * without prematurely advancing settled_unfinished before ring drain is confirmed. */
+        let finished = [800u64, 900];
+        let (f_fin, s_fin) = ok!(g17p_push_r(&slot, &finished));
+        eqs!(slot.mark_g17p_restart(false) => (0, 0));
+        checks!(slot.note_recovery_cancelled(s_fin as u32));
+        eqs!(slot.retire_hardirq(0, 1) => 1, sksm_fence_err(&f_fin) => ECANCELED.to_errno());
+        checks!(!slot.settled_unfinished(s_fin));
+
+        /* (6) Closed worker (null) retires a stampless cancelled entry immediately as ECANCELED. */
+        let (f_cls, s_cls) = ok!(g17p_push_r(&slot, &unrun));
+        eqs!(slot.mark_g17p_restart(false) => (0, 1));
+        checks!(slot.note_recovery_cancelled(s_cls as u32));
+        slot.set_replay_worker(core::ptr::null_mut());
+        eqs!(slot.retire_hardirq(0, 1) => 1, sksm_fence_err(&f_cls) => ECANCELED.to_errno());
+        checks!(!slot.settled_unfinished(s_cls));
+        drop(worker);
+    }
+
+    #[test] fn test_g17p_recovery_non_cancelled_waits_and_preserves_order() {
+        use fence::ReplayDecision as D;
+        use kernel::dma_fence::RawDmaFence;
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        let slot = worker_slot!(25, worker);
+        let sig = |f: &kernel::dma_fence::Fence| shim::fence_is_signaled(f.raw());
+        let mut members = g17p_vec(fence::STAMP_RING_SIZE);
+        let unrun = [0u64; 2];
+
+        /* (1) Non-cancelled kept render waits until user_stamp covers it, then retires OK if it ran. */
+        let mut live = [0u64; 2];
+        let (f1, s1) = ok!(g17p_push_r(&slot, &live));
+        eqs!(slot.mark_g17p_restart(false) => (0, 1), g17p_decide(&slot, &mut members) => D::Wait);
+        checks!(!sig(&f1));
+        live = [100, 200]; core::hint::black_box(&live);
+        eqs!(slot.retire_hardirq(s1, 1) => 0, g17p_decide(&slot, &mut members) => D::Wait);
+        checks!(ok!(members.first()).group.ran);
+        slot.release_kept(ok!(members.first()).published, false);
+        checks!(sig(&f1)); eqs!(sksm_fence_err(&f1) => 0);
+
+        /* (2) Cancelled predecessor + non-cancelled successor that later runs: must Fail (OkIsRight). */
+        let mut succ = [0u64; 2];
+        let ((f2, s2), (f3, s3)) =
+            (ok!(g17p_push_r(&slot, &unrun)), ok!(g17p_push_r(&slot, &succ)));
+        eqs!(slot.mark_g17p_restart(false) => (0, 2));
+        checks!(slot.note_recovery_cancelled(s2 as u32));
+        /* Before s3's user_stamp advances: s2 is abandoned, s3 is still live -> Wait. */
+        eqs!(g17p_decide(&slot, &mut members) => D::Wait);
+        /* s3 runs and advances user_stamp -> [abandoned, ran] -> Fail so s3 never reports OK. */
+        succ = [300, 400]; core::hint::black_box(&succ);
+        eqs!(slot.retire_hardirq(s3, 1) => 0, g17p_decide(&slot, &mut members) => D::Fail);
+        slot.abort_all(ENODATA);
+        eqs!(sksm_fence_err(&f2) => ENODATA.to_errno(), sksm_fence_err(&f3) => ENODATA.to_errno());
+
+        slot.set_replay_worker(core::ptr::null_mut());
+        drop(worker);
+    }
+
+    #[test] fn test_g17p_recovery_compute_wrap_and_multi_restart() {
+        use fence::{FwTimes, Parked, ReplayDecision as D};
+        use kernel::dma_fence::RawDmaFence;
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        let sig = |f: &kernel::dma_fence::Fence| shim::fence_is_signaled(f.raw());
+        let mut members = g17p_vec(fence::STAMP_RING_SIZE);
+        let mut parked = g17p_vec::<Parked>(fence::STAMP_RING_SIZE);
+        let unrun = [0u64; 2];
+
+        /* (1) Cancelled compute: drained settles to Replay; undrained exposes both waiting_ring_drain
+         * and kept_compute, and fail_kept_recovery_cancelled fails it without bumping settled_unfinished. */
+        let comp = worker_slot!(44, worker);
+        let (fc1, sc1) = ok!(g17p_push_c(&comp, &unrun));
+        eqs!(comp.mark_g17p_restart(false) => (0, 1));
+        checks!(comp.note_recovery_cancelled(sc1 as u32), comp.has_recovery_cancelled());
+        eqs!(g17p_decide_undrained(&comp, &mut members) => D::Wait);
+        checks!(ok!(members.first()).waiting_ring_drain, ok!(members.first()).kept_compute);
+        eqs!(g17p_decide(&comp, &mut members) => D::Replay);
+        comp.take_set(&mut parked);
+        checks!(!comp.has_recovery_cancelled(), comp.settled_unfinished(sc1));
+        let p_c1 = ok!(parked.first());
+        let mut pr = comp.prepare_replay(&p_c1.fence, true, p_c1.replays + 1, p_c1.watch);
+        let (again_c, sc1_rep) = ok!(comp.push_full(&mut pr, None, FwTimes::G17pCompute([0; 2])));
+        comp.set_ticks(sc1_rep, unrun.as_ptr());
+        eqs!(again_c.raw() => fc1.raw());
+        /* Second restart on the replayed compute, undrained: timeout fallback fails it cleanly. */
+        eqs!(comp.mark_g17p_restart(false) => (0, 1));
+        checks!(comp.note_recovery_cancelled(sc1_rep as u32), comp.has_recovery_cancelled());
+        eqs!(g17p_decide_undrained(&comp, &mut members) => D::Wait);
+        comp.fail_kept_recovery_cancelled(ECANCELED);
+        eqs!(comp.in_flight() => 0, sksm_fence_err(&fc1) => ECANCELED.to_errno());
+        checks!(sig(&fc1), !comp.has_recovery_cancelled(), !comp.settled_unfinished(sc1_rep));
+        parked.clear();
+
+        /* (2) 24-bit stamp wraparound across 0x00ff_ffff -> 0x0100_0000 (masked seq == 0). */
+        let wrap = worker_slot!(21, worker);
+        wrap.set_base(0x00ff_fffe);
+        let ((fw1, sw1), (fw2, sw2)) =
+            (ok!(g17p_push_r(&wrap, &unrun)), ok!(g17p_push_r(&wrap, &unrun)));
+        eqs!(sw1 => 0x00ff_ffff, sw2 => 0x0100_0000, wrap.mark_g17p_restart(false) => (0, 2));
+        let rec1 = fw::decode_g17p_recovery_record(
+            fw::G17P_RECOVERY_VALID | fw::G17P_RECOVERY_CANCELLED | (21 << 4),
+            0xffff_ff00,
+        );
+        let rec2 = fw::decode_g17p_recovery_record(
+            fw::G17P_RECOVERY_VALID | fw::G17P_RECOVERY_CANCELLED | (21 << 4),
+            0x0000_0000,
+        );
+        eqs!(
+            rec1 => fw::G17pRecoveryRecord::Listed { qid: 21, stamp_seq: 0x00ff_ffff, cancelled: true },
+            rec2 => fw::G17pRecoveryRecord::Listed { qid: 21, stamp_seq: 0x0000_0000, cancelled: true }
+        );
+        checks!(wrap.note_recovery_cancelled(0x00ff_ffff), wrap.note_recovery_cancelled(0x0000_0000));
+        eqs!(g17p_decide(&wrap, &mut members) => D::Replay);
+        wrap.abort_all(ECANCELED);
+        checks!(sig(&fw1), sig(&fw2), !wrap.has_recovery_cancelled());
+
+        /* (3) Two consecutive restarts with recovery-table records before settling: first restart
+         * cancels r1 (r2 still live), second restart cancels r2 -> both settle to Replay cleanly. */
+        let multi = worker_slot!(23, worker);
+        let ((fm1, sm1), (fm2, sm2)) =
+            (ok!(g17p_push_r(&multi, &unrun)), ok!(g17p_push_r(&multi, &unrun)));
+        eqs!(multi.mark_g17p_restart(false) => (0, 2));
+        checks!(multi.note_recovery_cancelled(sm1 as u32), multi.has_recovery_cancelled());
+        eqs!(g17p_decide(&multi, &mut members) => D::Wait);
+        /* Second restart while still kept: sm1 remains marked cancelled; sm2 now cancelled too. */
+        eqs!(multi.mark_g17p_restart(false) => (0, 2));
+        checks!(!multi.note_recovery_cancelled(sm1 as u32), multi.note_recovery_cancelled(sm2 as u32));
+        eqs!(g17p_decide(&multi, &mut members) => D::Replay);
+        multi.abort_all(ECANCELED);
+        checks!(sig(&fm1), sig(&fm2), !multi.has_recovery_cancelled());
+
+        for sl in [&comp, &wrap, &multi] { sl.set_replay_worker(core::ptr::null_mut()); }
+        drop(worker);
+    }
+
+    #[test] fn test_g17p_recovery_cancelled_producer_waits() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{
+            g17p_uncovered_compute_fence, g17p_uncovered_render_fence, next_wait_gated,
+            CompThrough, ComputeMark, RenderMark, Through,
+        };
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        let rend = worker_slot!(29, worker);
+        let comp = worker_slot!(44, worker);
+        let unrun = [0u64; 2];
+
+        /* (1) Mixed [R1 live (k1), R2 recovery-cancelled (k2)] on render slot:
+         * surviving_kick() drops to k1, so a compute targeting R2 (k2 > k1) MUST get host wait
+         * on f_r2, while a compute targeting R1 (k1 <= k1) still uses the firmware wait (None). */
+        let (k1, k2) = (0x200_0000_0010u64, 0x200_0000_0011u64);
+        let (f_r1, s_r1) = ok!(g17p_push_r(&rend, &unrun));
+        rend.set_kick(s_r1, k1);
+        let (f_r2, s_r2) = ok!(g17p_push_r(&rend, &unrun));
+        rend.set_kick(s_r2, k2);
+        eqs!(rend.mark_g17p_restart(false) => (0, 2));
+        checks!(rend.note_recovery_cancelled(s_r2 as u32), rend.has_recovery_cancelled());
+        let last_fs = queue::surviving_kick(Some((29, k2)), rend.surviving_kick());
+        eqs!(last_fs => Some((29, k1)));
+        let m1 = RenderMark { seq: 1, kick: k1, stamp: s_r1, pair: 0, initbm: false };
+        let m2 = RenderMark { seq: 2, kick: k2, stamp: s_r2, pair: 0, initbm: false };
+        eqs!(
+            g17p_uncovered_render_fence(&rend, last_fs, Through::At(m1)).map(|f| f.raw()) => None,
+            g17p_uncovered_render_fence(&rend, last_fs, Through::At(m2)).map(|f| f.raw())
+                => Some(f_r2.raw()),
+            g17p_uncovered_render_fence(&rend, last_fs, Through::Newest).map(|f| f.raw())
+                => Some(f_r2.raw()),
+            rend.latest_recovery_cancelled_fence().map(|f| f.raw()) => Some(f_r2.raw())
+        );
+
+        /* (2) All-cancelled render slot: surviving_kick() is None; Through::At(m1) also blocks. */
+        checks!(rend.note_recovery_cancelled(s_r1 as u32));
+        let last_fs_none = queue::surviving_kick(last_fs, rend.surviving_kick());
+        eqs!(
+            last_fs_none => None,
+            g17p_uncovered_render_fence(&rend, last_fs_none, Through::At(m1)).map(|f| f.raw())
+                => Some(f_r1.raw()),
+            g17p_uncovered_render_fence(&rend, last_fs_none, Through::Nothing).map(|f| f.raw())
+                => None
+        );
+
+        /* (3) Cancelled compute slot: surviving_kick() is None; render targeting C1 gets host wait. */
+        let (f_c1, s_c1) = ok!(g17p_push_c(&comp, &unrun));
+        let kc1 = 0x300_0000_0001u64;
+        comp.set_kick(s_c1, kc1);
+        eqs!(comp.mark_g17p_restart(false) => (0, 1));
+        checks!(comp.note_recovery_cancelled(s_c1 as u32), comp.has_recovery_cancelled());
+        let last_comp = queue::surviving_kick(Some((44, kc1)), comp.surviving_kick());
+        let cm1 = ComputeMark { seq: 1, kick: kc1, stamp: s_c1, ch: 0 };
+        eqs!(
+            last_comp => None,
+            g17p_uncovered_compute_fence(&comp, last_comp, CompThrough::At(cm1)).map(|f| f.raw())
+                => Some(f_c1.raw()),
+            g17p_uncovered_compute_fence(&comp, last_comp, CompThrough::Newest).map(|f| f.raw())
+                => Some(f_c1.raw()),
+            comp.latest_recovery_cancelled_fence().map(|f| f.raw()) => Some(f_c1.raw())
+        );
+
+        /* (4) Mixed [R1 cancelled (k1), R2 live (k2)] on BOTH render and compute slots:
+         * surviving_kick() stays at k2, but barriers are prefixes so targeting EITHER R1/C1 OR
+         * R2/C2 MUST still return a host wait because an earlier entry (stamp <= m.stamp) is
+         * recovery-cancelled. */
+        let rend_mix = worker_slot!(31, worker);
+        let (f_rm1, s_rm1) = ok!(g17p_push_r(&rend_mix, &unrun));
+        rend_mix.set_kick(s_rm1, k1);
+        let (f_rm2, s_rm2) = ok!(g17p_push_r(&rend_mix, &unrun));
+        rend_mix.set_kick(s_rm2, k2);
+        eqs!(rend_mix.mark_g17p_restart(false) => (0, 2));
+        checks!(rend_mix.note_recovery_cancelled(s_rm1 as u32));
+        let last_rm = queue::surviving_kick(Some((31, k2)), rend_mix.surviving_kick());
+        let rm1 = RenderMark { seq: 1, kick: k1, stamp: s_rm1, pair: 0, initbm: false };
+        let rm2 = RenderMark { seq: 2, kick: k2, stamp: s_rm2, pair: 0, initbm: false };
+        eqs!(
+            last_rm => Some((31, k2)),
+            g17p_uncovered_render_fence(&rend_mix, last_rm, Through::At(rm1)).map(|f| f.raw())
+                => Some(f_rm1.raw()),
+            g17p_uncovered_render_fence(&rend_mix, last_rm, Through::At(rm2)).map(|f| f.raw())
+                => Some(f_rm2.raw())
+        );
+
+        let comp_mix = worker_slot!(45, worker);
+        let (kc2, kc3) = (0x300_0000_0002u64, 0x300_0000_0003u64);
+        let (f_cm1, s_cm1) = ok!(g17p_push_c(&comp_mix, &unrun));
+        comp_mix.set_kick(s_cm1, kc2);
+        let (f_cm2, s_cm2) = ok!(g17p_push_c(&comp_mix, &unrun));
+        comp_mix.set_kick(s_cm2, kc3);
+        eqs!(comp_mix.mark_g17p_restart(false) => (0, 2));
+        checks!(comp_mix.note_recovery_cancelled(s_cm1 as u32));
+        let last_cm = queue::surviving_kick(Some((45, kc3)), comp_mix.surviving_kick());
+        let cm_a = ComputeMark { seq: 1, kick: kc2, stamp: s_cm1, ch: 0 };
+        let cm_b = ComputeMark { seq: 2, kick: kc3, stamp: s_cm2, ch: 0 };
+        eqs!(
+            last_cm => Some((45, kc3)),
+            g17p_uncovered_compute_fence(&comp_mix, last_cm, CompThrough::At(cm_a)).map(|f| f.raw())
+                => Some(f_cm1.raw()),
+            g17p_uncovered_compute_fence(&comp_mix, last_cm, CompThrough::At(cm_b)).map(|f| f.raw())
+                => Some(f_cm2.raw())
+        );
+
+        /* (5) g17p_wait_action deadline gating for mixed vs all-cancelled rings:
+         * - Mixed render ([live, cancelled] or [cancelled, live]) MUST Watch (never fire the
+         *   300 ms drain deadline while live_uncovered is true).
+         * - Once live_uncovered clears (e.g. R1 retired after 500 ms), drain_since starts fresh
+         *   at now and only times out 300 ms later.
+         * - Stale drain_since (< kept_at) resets cleanly on a new restart.
+         * - Compute (kept_compute = true) keeps its 300 ms KEPT_COMPUTE_NS deadline from kept_at. */
+        use queue::{g17p_wait_action, G17pWaitAction as W};
+        const MS: u64 = 1_000_000;
+        let mut drain_since = 0u64;
+        let kept_at = 1_000 * MS;
+        /* Mixed render past 300 ms from kept_at: stays Watch, drain_since stays 0. */
+        eqs!(
+            g17p_wait_action(true, true, false, kept_at + 500 * MS, kept_at, &mut drain_since)
+                => W::Watch,
+            drain_since => 0
+        );
+        /* Live render finishes at kept_at + 500 ms -> drain_since starts fresh at 1500 ms. */
+        eqs!(
+            g17p_wait_action(true, false, false, kept_at + 500 * MS, kept_at, &mut drain_since)
+                => W::PollLater,
+            drain_since => kept_at + 500 * MS
+        );
+        /* 299 ms later: still PollLater; at 300 ms: FailCancelledDrain and resets drain_since. */
+        eqs!(
+            g17p_wait_action(true, false, false, kept_at + 799 * MS, kept_at, &mut drain_since)
+                => W::PollLater,
+            g17p_wait_action(true, false, false, kept_at + 800 * MS, kept_at, &mut drain_since)
+                => W::FailCancelledDrain,
+            drain_since => 0
+        );
+        /* Stale drain_since from an earlier recovery (< new kept_at) resets rather than firing early. */
+        drain_since = 500 * MS;
+        eqs!(
+            g17p_wait_action(true, false, false, kept_at + 10 * MS, kept_at, &mut drain_since)
+                => W::PollLater,
+            drain_since => kept_at + 10 * MS
+        );
+        /* Undrained cancelled compute: PollLater before 300 ms, FailKeptCompute at 300 ms. */
+        eqs!(
+            g17p_wait_action(true, false, true, kept_at + 299 * MS, kept_at, &mut drain_since)
+                => W::PollLater,
+            g17p_wait_action(true, false, true, kept_at + 300 * MS, kept_at, &mut drain_since)
+                => W::FailKeptCompute,
+            drain_since => 0
+        );
+        /* Verify restart_set sets live_uncovered properly on BOTH mixed render orders. */
+        let mut members = g17p_vec(fence::STAMP_RING_SIZE);
+        eqs!(g17p_decide_undrained(&rend_mix, &mut members) => fence::ReplayDecision::Wait);
+        checks!(
+            members[0].waiting_ring_drain, !members[0].live_uncovered,
+            !members[1].waiting_ring_drain, members[1].live_uncovered
+        );
+        /* [live, cancelled] order: live_uncovered on entry 0, waiting_ring_drain on entry 1. */
+        let rend_mix2 = worker_slot!(33, worker);
+        let ((_, s_lc1), (_, s_lc2)) =
+            (ok!(g17p_push_r(&rend_mix2, &unrun)), ok!(g17p_push_r(&rend_mix2, &unrun)));
+        eqs!(rend_mix2.mark_g17p_restart(false) => (0, 2));
+        checks!(rend_mix2.note_recovery_cancelled(s_lc2 as u32));
+        eqs!(g17p_decide_undrained(&rend_mix2, &mut members) => fence::ReplayDecision::Wait);
+        checks!(
+            !members[0].waiting_ring_drain, members[0].live_uncovered,
+            members[1].waiting_ring_drain, !members[1].live_uncovered, s_lc1 != 0
+        );
+
+        /* (6) next_wait_gated propagates producer fence error when gate_fails = true (KeepReason::Replay),
+         * while preserving non-failing gate semantics when gate_fails = false. */
+        let mut waits = KVec::new();
+        let mut gate_fail = Some(f_c1.clone());
+        let mut gate_nofail = Some(f_c1.clone());
+        let (mut failed_yes, mut failed_no) = (false, false);
+        eqs!(
+            next_wait_gated(&mut gate_fail, true, &mut waits, &mut failed_yes).map(|f| f.raw())
+                => Some(f_c1.raw()),
+            next_wait_gated(&mut gate_nofail, false, &mut waits, &mut failed_no).map(|f| f.raw())
+                => Some(f_c1.raw())
+        );
+        for sl in [&comp, &rend, &rend_mix, &comp_mix, &rend_mix2] {
+            sl.abort_all(ECANCELED);
+            sl.set_replay_worker(core::ptr::null_mut());
+        }
+        eqs!(
+            next_wait_gated(&mut gate_fail, true, &mut waits, &mut failed_yes).map(|f| f.raw()) => None,
+            next_wait_gated(&mut gate_nofail, false, &mut waits, &mut failed_no).map(|f| f.raw()) => None
+        );
+        checks!(failed_yes, !failed_no, gate_fail.is_none(), gate_nofail.is_none(),
+            !rend.has_recovery_cancelled(), !comp.has_recovery_cancelled(),
+            !rend_mix.has_recovery_cancelled(), !comp_mix.has_recovery_cancelled(),
+            !rend_mix2.has_recovery_cancelled());
+
+        drop(worker);
     }
 
     #[test] fn test_graph_release_kills_once() {
@@ -4112,12 +4699,12 @@ mod tests {
         let (mut ins, mut host, mut failed) = (KVec::new(), KVec::new(), false);
         ok!(ins.push(f.clone(), GFP_KERNEL));
         let (mut fw_nqa, mut fw_qa, mut pubs) = (FwWaits::new(), FwWaits::new(), KVec::new());
-        ok!(settle_inputs(&mut ins, &mut host, &mut failed, true, true, &mut fw_nqa, VM, src.gen));
+        settle_inputs(&mut ins, &mut host, &mut failed, true, true, &mut fw_nqa, VM, src.gen);
         checks!(host.is_empty() && !failed && fw_nqa.untaken() && fw_nqa.has_host_ts());
-        ok!(settle_inputs(&mut ins, &mut host, &mut failed, true, false, &mut fw_qa, VM, src.gen));
+        settle_inputs(&mut ins, &mut host, &mut failed, true, false, &mut fw_qa, VM, src.gen);
         eqs!((host.len(), ins.len()) => (1, 0));
         checks!(!fw_qa.untaken() && !fw_qa.has_host_ts(),
-            !ok!(publication_waits(&f, VM, false, &mut pubs)), pubs.is_empty());
+            !ok!(publication_waits(&f, VM, false, &mut pubs, GFP_KERNEL)), pubs.is_empty());
         slot.abort_all(ECANCELED);
     }
 
@@ -4230,6 +4817,8 @@ mod tests {
             pick(true, &[(0, 3), (2, 1)], true) => Some(0),
             pick(true, &[(1, 3)], true) => Some(0), pick(true, &[(2, 3)], true) => None,
             pick(true, &[(1, 3), (1, 2)], true) => None,
+            pick(true, &[(1, 3), (0, 1)], true) => Some(1),
+            pick(true, &[(1, 3), (0, 1)], false) => Some(1),
             pick(true, &[(2, 3), (0, 1)], true) => Some(1),
             pick(true, &[(1, 3), (1, 2), (1, 4)], false) => Some(1),
             pick(true, &[(2, 3)], false) => Some(0));
@@ -5620,6 +6209,23 @@ mod tests {
         push(&mut f, 210); f.trim(); eqs!(f.pop_front() => Some(210));
     }
 
+    #[test] fn test_unbox_keeps_memory() {
+        struct Part<'a>(u32, &'a core::cell::Cell<u32>);
+        impl Drop for Part<'_> { fn drop(&mut self) { self.1.set(self.1.get() + 1); } }
+        let drops = core::cell::Cell::new(0);
+        let mut slot = ok!(KBox::<Part<'_>>::new_uninit(GFP_KERNEL));
+        let at = slot.as_ptr();
+        for n in 1..=3u32 {
+            let (part, back) = queue::unbox(slot.write(Part(n, &drops)));
+            eqs!(part.0 => n, drops.get() => n - 1, back.as_ptr() => at);
+            drop(part);
+            eqs!(drops.get() => n);
+            slot = back;
+        }
+        drop(slot);
+        eqs!(drops.get() => 3);
+    }
+
     fn c4_fence_err(f: &kernel::dma_fence::Fence) -> i32 {
         use kernel::dma_fence::RawDmaFence;
         // SAFETY: `f` holds a live reference to the `dma_fence`.
@@ -5654,23 +6260,23 @@ mod tests {
         shim::out_keep(&kept, VM, 0x1000, 1);
         let (mut fw, mut waits) = (FwWaits::new(), KVec::new());
         checks!(shim::out_published(&kept, VM + 1).is_none(), !fw.adopt(&kept, VM, false),
-            ok!(pub_w(&kept, VM, false, &mut waits)));
+            ok!(pub_w(&kept, VM, false, &mut waits, GFP_KERNEL)));
         let published = ok!(waits.as_slice().first()).clone();
         let (mut inputs, mut failed, mut before) = (KVec::new(), false, KVec::new());
         ok!(inputs.push(kept.clone(), GFP_KERNEL));
-        ok!(settle(&mut inputs, &mut before, &mut failed, true, false, &mut fw, VM, 0));
+        settle(&mut inputs, &mut before, &mut failed, true, false, &mut fw, VM, 0);
         checks!(!is_sig(published.raw()), !fw.untaken());
         eqs!((before.len(), inputs.len()) => (1, 1));
         shim::out_resolve(&kept, &[child.raw()], None);
         checks!(is_sig(published.raw()), shim::out_published(&kept, VM).is_none());
         let (mut after, mut fw2, mut host) = (KVec::new(), FwWaits::new(), KVec::new());
-        ok!(settle(&mut inputs, &mut after, &mut failed, true, false, &mut fw, VM, 0));
+        settle(&mut inputs, &mut after, &mut failed, true, false, &mut fw, VM, 0);
         checks!(after.is_empty(), fw.untaken(), !failed);
-        ok!(settle(&mut inputs, &mut host, &mut failed, false, false, &mut fw2, VM, 0));
+        settle(&mut inputs, &mut host, &mut failed, false, false, &mut fw2, VM, 0);
         eqs!((host.len(), inputs.len()) => (1, 0));
         let (dropped, mut waits) = (ok!(shim::OutFence::new()).defer(), KVec::new());
         shim::out_keep(&dropped, VM, 0x1000, 2);
-        checks!(ok!(pub_w(&dropped, VM, false, &mut waits)));
+        checks!(ok!(pub_w(&dropped, VM, false, &mut waits, GFP_KERNEL)));
         shim::out_resolve(&dropped, &[], Some(ECANCELED));
         let mut gate = None;
         checks!(next_wait(&mut gate, &mut waits, &mut failed).is_none(), failed);
@@ -6742,7 +7348,7 @@ mod tests {
         let (mut fw, mut waits, mut lv) = (FwWaits::new(), KVec::new(), [const { None }; 8]);
         eqs!(leaves(&point, &mut lv) => Some(1), raw(&lv[0]) => Some(ok!(kept.get(11)).raw()));
         checks!(!fw.adopt(&point, VM, false), !fw.untaken(),
-            ok!(pub_w(&point, VM, false, &mut waits)));
+            ok!(pub_w(&point, VM, false, &mut waits, GFP_KERNEL)));
         eqs!(waits.len() => 1); let last = ok!(waits.first()).clone();
         let (mut ch, (c, s)) = (KVec::<(Fence, u64)>::new(), ok!(slot.push(true)));
         fence::export_source(&c, c4_fw_src(6, 0x100 + 12, VM));
@@ -6751,12 +7357,12 @@ mod tests {
         let want = [Some(ok!(ch.first()).0.raw()), Some(ok!(kept.get(10)).raw())];
         checks!(is_sig(last.raw())); eqs!(leaves(&point, &mut lv) => Some(2));
         checks!(want.contains(&raw(&lv[0])) && want.contains(&raw(&lv[1])),
-            !fw.adopt(&point, VM, false), ok!(pub_w(&point, VM, false, &mut waits)));
+            !fw.adopt(&point, VM, false), ok!(pub_w(&point, VM, false, &mut waits, GFP_KERNEL)));
         eqs!(waits.len() => 1);
         let mut inputs = KVec::new(); ok!(inputs.push(point.clone(), GFP_KERNEL));
         for i in 0..11usize {
             let (mut before, mut failed, mut fw2) = (KVec::new(), false, FwWaits::new());
-            ok!(settle(&mut inputs, &mut before, &mut failed, true, false, &mut fw2, VM, 0));
+            settle(&mut inputs, &mut before, &mut failed, true, false, &mut fw2, VM, 0);
             eqs!((before.len(), inputs.len()) => (1, 1)); checks!(!fw2.untaken(), !failed);
             let (c, s) = ok!(slot.push(true));
             fence::export_source(&c, c4_fw_src(6, 0x100 + i as u64, VM));
@@ -6765,21 +7371,21 @@ mod tests {
         }
         let (mut lv, mut after, mut failed) = ([const { None }; 8], KVec::new(), false);
         eqs!(leaves(&point, &mut lv) => Some(1), raw(&lv[0]) => Some(ok!(ch.last()).0.raw()));
-        ok!(settle(&mut inputs, &mut after, &mut failed, true, false, &mut fw, VM, 0));
+        settle(&mut inputs, &mut after, &mut failed, true, false, &mut fw, VM, 0);
         checks!(after.is_empty(), !failed, fw.untaken());
         let (two, point) = ok!(mk_tl(12, &|p| Some(if p % 2 == 0 { (B, p) } else { (A, 13 - p) })));
         let (mut lv, mut pubs) = ([const { None }; 8], KVec::new());
         let want = [Some(ok!(two.get(11)).raw()), Some(ok!(two.first()).raw())];
         eqs!(leaves(&point, &mut lv) => Some(2));
         checks!(want.contains(&raw(&lv[0])) && want.contains(&raw(&lv[1])),
-            raw(&lv[0]) != raw(&lv[1]), ok!(pub_w(&point, VM, false, &mut pubs)));
-        eqs!(pubs.len() => 2); checks!(!ok!(pub_w(&point, VM + 1, false, &mut pubs)));
+            raw(&lv[0]) != raw(&lv[1]), ok!(pub_w(&point, VM, false, &mut pubs, GFP_KERNEL)));
+        eqs!(pubs.len() => 2); checks!(!ok!(pub_w(&point, VM + 1, false, &mut pubs, GFP_KERNEL)));
         eqs!(pubs.len() => 2);
         let (loose, point) = ok!(mk_tl(9, &|_| None));
         let (mut lv, mut waits) = ([const { None }; 8], KVec::new());
         eqs!(leaves(&point, &mut lv) => None);
-        checks!(lv.iter().all(Option::is_none), !ok!(pub_w(&point, VM, false, &mut waits)),
-            waits.is_empty());
+        checks!(lv.iter().all(Option::is_none),
+            !ok!(pub_w(&point, VM, false, &mut waits, GFP_KERNEL)), waits.is_empty());
         for o in Iterator::chain(two.iter(), loose.iter()) { res(o, &[], Some(ECANCELED)); }
         let (mut gate, mut failed) = (None, false);
         checks!(is_sig(point.raw()),
@@ -7146,11 +7752,13 @@ mod tests {
             }
         }
         let mut failed = false;
-        ok!(queue::settle_inputs_max(
+        let list = inputs.as_ptr();
+        queue::settle_inputs_max(
             &mut inputs, &mut waits, &mut failed, 0, None, false, &mut fw, 7, 1,
-        ));
+        );
         checks!(inputs.is_empty(), !failed);
-        eqs!(waits.len() => 65);
+        // The list moves over as it is: the backlog worker needs no memory for it.
+        eqs!(waits.len() => 65, waits.as_ptr() => list);
         let mut gate = None;
         let waiting = ok!(queue::next_wait(&mut gate, &mut waits, &mut failed));
         eqs!(waiting.raw() => ok!(waits.last()).raw());
@@ -8860,6 +9468,29 @@ mod tests {
         let part = ok!(work.parts.first());
         eqs!(work.parts.len() => 1, (part.lane, part.cmds.len()) => (LANE_COMPUTE, 1));
     }
+    #[test]
+    fn test_kick_fences_reserved_unlocked() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let seqno = |f: &Fence| shim::fence_context_seqno(f.raw()).1;
+        let slot = stamp_slot!(9);
+        let mut plan = queue::KeepPlan::new([true, true]);
+        ok!(plan.reserve_fences(3));
+        eqs!(plan.fences.len() => 3);
+        // The backlog worker can publish on the same slot before the kick takes the queue mutex.
+        let (f, mut stamp) = ok!(slot.push(true));
+        let mut last = seqno(&f);
+        for left in [2usize, 1, 0] {
+            let mut prep = ok!(slot.prepare_reserved(true, &mut plan.fences));
+            eqs!(plan.fences.len() => left);
+            let (f, s) = ok!(slot.push_full(&mut prep, None, fence::FwTimes::None));
+            checks!(seqno(&f) > last);
+            (last, stamp) = (seqno(&f), s);
+        }
+        eqs!(slot.retire_hardirq(stamp, 1) => 4);
+        // Not one for each command of a ring full of small ones.
+        ok!(plan.reserve_fences(4096));
+        checks!(plan.fences.len() >= fence::STAMP_RING_SIZE, plan.fences.len() < 4096);
+    }
     #[inline(never)]
     fn mixed_kick_packet(buf: &mut [u8], render: bool) -> usize {
         if render {
@@ -9194,8 +9825,9 @@ mod tests {
     }
     /// `DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS` is advertised on Classic (where
     /// `classic_fs_prior_wait()` orders fragment-only render priors on `CL_R_FS_RING_OFF` and
-    /// firmware serializes OOM partial renders) and HAL300/HAL400, and withheld on HAL200 and
-    /// Tier 3.
+    /// firmware serializes OOM partial renders), HAL300/HAL400, and HAL200 firmware that honors
+    /// the TA `fragment_busy` interlock (`!is_sksm_v26b123()`); withheld on `V26B123` HAL200
+    /// firmware and Tier 3.
     #[test]
     fn test_ordered_partial_renders_feature_tiers() {
         const BIT: u64 =
@@ -9206,7 +9838,8 @@ mod tests {
                 | uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES as u64;
         eqs!(BIT => 1u64 << 30, BIT & PRIOR => 0);
 
-        let (mut classic, mut hal300_400, mut hal200, mut tier3) = (0usize, 0usize, 0usize, 0usize);
+        let (mut classic, mut hal300_400, mut hal200_ordered, mut hal200_v26b123, mut tier3) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
         for spec in &chip::CHIPS {
             let want = if spec.is_classic() {
                 classic += 1;
@@ -9218,8 +9851,13 @@ mod tests {
                 hal300_400 += 1;
                 true
             } else if spec.cmd_abi == chip::CmdAbi::SksmHal200 {
-                hal200 += 1;
-                false
+                if spec.is_sksm_v26b123() {
+                    hal200_v26b123 += 1;
+                    false
+                } else {
+                    hal200_ordered += 1;
+                    true
+                }
             } else {
                 checks!(spec.is_tier3());
                 tier3 += 1;
@@ -9230,16 +9868,22 @@ mod tests {
                 file::ordered_partial_renders_feat(spec) => if want { BIT } else { 0 },
             );
         }
-        checks!(classic >= 6, hal300_400 >= 7, hal200 >= 3, tier3 >= 8);
+        checks!(
+            classic >= 6,
+            hal300_400 >= 7,
+            hal200_ordered >= 1,
+            hal200_v26b123 >= 2,
+            tier3 >= 8,
+        );
         eqs!(
             file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8132))) => BIT,
             file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6030))) => BIT,
             file::ordered_partial_renders_feat(j700_27_2()) => BIT,
             file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6050))) => BIT,
             file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8152))) => BIT,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8140))) => BIT,
             file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6040))) => 0,
             file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6041))) => 0,
-            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8140))) => 0,
             file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8103))) => 0,
         );
     }
@@ -9384,26 +10028,31 @@ mod tests {
             }
         };
         let (no, nw, at) = (Through::Nothing, Through::Newest, Through::At(older));
-        for ((ps, pt, busy, ta, frag, haz, tt, ft), want) in [
+        for ((ps, pt, busy, ta, frag, haz, tt, ft, ret), want) in [
             /* First render on a pair: no same-pair wait, default class 3 + 0x0a741=3. */
-            ((0, 0, false, 0, 1, false, no, nw), ord(None, false, 3, 3)),
+            ((0, 0, false, 0, 1, false, no, nw, 0), ord(None, false, 3, 3)),
             /* Independent render: TA free, 3D keeps class 3 + 0x0a741=3 pipelining. */
-            ((10, 105, true, 0, 0, false, no, no), ord(None, true, 3, 3)),
+            ((10, 105, true, 0, 0, false, no, no, 0), ord(None, true, 3, 3)),
             /* Fragment-only barrier (ta=0, frag=1): TA free, 3D class 1 + 0x0a741=0. */
-            ((10, 105, true, 0, 1, false, no, nw), ord(None, true, 1, 0)),
+            ((10, 105, true, 0, 1, false, no, nw, 0), ord(None, true, 1, 0)),
             /* Exact older TA render (ta=3 -> kick 100 < prev_ts 105, frag=1):
              * TA waits on older kick 100 (overlaps prev_ts 105), 3D uses class 1 + 0x0a741=0. */
-            ((10, 105, true, 3, 1, false, at, nw), ord(Some(100), true, 1, 0)),
+            ((10, 105, true, 3, 1, false, at, nw, 7), ord(Some(100), true, 1, 0)),
             /* Evicted TA render (Through::Newest): conservatively waits on prev_ts. */
-            ((10, 105, true, 80, 1, false, nw, nw), ord(Some(105), true, 1, 0)),
+            ((10, 105, true, 80, 1, false, nw, nw, 8), ord(Some(105), true, 1, 0)),
             /* Unbarriered same-pair attachment hazard: TA free, 3D class 1 + 0x0a741=0. */
-            ((10, 105, true, 0, 0, true, no, no), ord(None, true, 1, 0)),
+            ((10, 105, true, 0, 0, true, no, no, 8), ord(None, true, 1, 0)),
             /* Exact disjoint frag suffix (ta=3, frag=3 -> kick 100 < prev_ts 105):
-             * when prev is retired, 3D keeps class 3; when prev is in flight, conservatively class 1. */
-            ((10, 105, false, 3, 3, false, at, at), ord(Some(100), true, 3, 3)),
-            ((10, 105, true, 3, 3, false, at, at), ord(Some(100), true, 1, 0)),
+             * live older prior keeps class 1 while prev is in flight; retired older prior
+             * (stamp <= retired) drops both TA wait and strict class-1 drain. */
+            ((10, 105, false, 3, 3, false, at, at, 7), ord(Some(100), true, 3, 3)),
+            ((10, 105, true, 3, 3, false, at, at, 7), ord(Some(100), true, 1, 0)),
+            ((10, 105, true, 3, 3, false, at, at, 8), ord(None, true, 3, 3)),
+            ((10, 105, true, 0, 3, false, no, at, 8), ord(None, true, 3, 3)),
+            /* Same-pair attachment hazard still forces class 1 even when older prior retired. */
+            ((10, 105, true, 3, 3, true, at, at, 8), ord(None, true, 1, 0)),
         ] {
-            eqs!(m5_same_pair_order(ps, pt, busy, ta, frag, haz, tt, ft) => want);
+            eqs!(m5_same_pair_order(ps, pt, busy, ta, frag, haz, tt, ft, ret) => want);
         }
         /* Exact log lookup glue: counts at or past queue start keep full wait (`Newest`);
          * valid in-range counts resolve the newest render on the same pair up to `rseq - prior`. */
@@ -10791,6 +11440,25 @@ mod tests {
         eqs!(cl4.segment_control => 0x0028_0540, cl4.segment_index => 4, cl4.pb_pages => 0x5c);
         assert!(cl4.meta_bytes <= cmd::CLASSIC_CT_META_4C_BYTES as u64);
 
+        /* Grown Classic G15 PB heaps (128 MiB / 256 MiB) must stay within 2C and 4C meta caps. */
+        for blocks in [vm::PB_HEAP_TIER1_BLOCKS, vm::PB_HEAP_MAX_BLOCKS] {
+            let pb_bytes = u64::from(blocks) * vm::PB_HEAP_BLOCK_BYTES as u64;
+            let cl2_grown = ok!(cmd::ClassicClusterLayout::new_for(
+                &geo, 0x70_8000_0000, 0x70_2006_0000, 2, pb_bytes,
+            )
+            .ok_or(EINVAL));
+            eqs!(cl2_grown.pb_pages => 0x3c, cl2_grown.m1 - cl2_grown.m4 => 0x1c00);
+            assert!(cl2_grown.ct_bytes <= vm::CLASSIC_CT_BYTES as u64);
+            assert!(cl2_grown.meta_bytes <= cmd::CLASSIC_CT_META_2C_BYTES as u64);
+
+            let cl4_grown = ok!(cmd::ClassicClusterLayout::new_for(
+                &geo, 0x70_8000_0000, 0x70_2006_0000, 4, pb_bytes,
+            )
+            .ok_or(EINVAL));
+            eqs!(cl4_grown.pb_pages => 0x5c);
+            assert!(cl4_grown.meta_bytes <= cmd::CLASSIC_CT_META_4C_BYTES as u64);
+        }
+
         let (mut w, mut q) = (kbuf!(0xca0), kbuf!(0x380));
         let (r, p) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default());
         let none = rt::StageRay::default();
@@ -11262,8 +11930,8 @@ mod tests {
             let (mut ins, mut ws) = (KVec::new(), KVec::new());
             let (mut fail, mut fw) = (false, queue::FwWaits::new());
             checks!(ins.push(f, GFP_KERNEL).is_ok());
-            ok!(queue::settle_inputs_max(
-                &mut ins, &mut ws, &mut fail, 1, own, false, &mut fw, 7, gen));
+            queue::settle_inputs_max(
+                &mut ins, &mut ws, &mut fail, 1, own, false, &mut fw, 7, gen);
             checks!(ins.is_empty(), !fw.has_pending(), !fail);
             assert_eq!(ws.len(), 1);
         };
@@ -13260,6 +13928,52 @@ mod tests {
         eqs!(v::v26b123_register_slot(25) => None, v::v26b123_register_slot(43) => Some(48));
     }
 
+    /// The rules the probe holds the loader's core mask and operating points to.
+    #[test]
+    fn test_v26b123_loader_calibration_rules() {
+        checks!(
+            v::v26b123_check_cores(0xfffff, &[0x3ff, 0x3ff]).is_ok(),
+            v::v26b123_check_cores(0xfffff, &[0x3ff, 0x1ff]).is_err(),
+            v::v26b123_check_cores(0xf6_fdbf_6fdb, &[0x3db; 4]).is_ok(),
+            v::v26b123_check_cores(0x3_fdbf_6fdb, &[0x3db; 4]).is_err()
+        );
+
+        /* Operating point `i` runs at `i` * 100 MHz. The map leaves out 5, 7, 9, 11 and 13. */
+        let map = [0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15];
+        let mut hz: [u64; v::V26B123_RAW_OPPS] = core::array::from_fn(|i| i as u64 * 100_000_000);
+        let mut uv: [[u32; chip::M5_PERF_TABLES]; v::V26B123_RAW_OPPS] =
+            core::array::from_fn(|i| [600_000 + i as u32 * 25_000; chip::M5_PERF_TABLES]);
+        checks!(v::v26b123_check_states(&map, &hz, &uv, 2).is_ok());
+        /* Only selected points count, and only the clusters that exist. */
+        hz[5] = 0;
+        uv[5] = [0; chip::M5_PERF_TABLES];
+        uv[1][2] = 0;
+        checks!(
+            v::v26b123_check_states(&map, &hz, &uv, 2).is_ok(),
+            v::v26b123_check_states(&map, &hz, &uv, 4).is_err()
+        );
+        uv[1][0] = 400_000;
+        uv[15][1] = 1_300_000;
+        checks!(v::v26b123_check_states(&map, &hz, &uv, 2).is_ok());
+        uv[1][0] = 399_999;
+        checks!(v::v26b123_check_states(&map, &hz, &uv, 2).is_err());
+        uv[1][0] = 400_000;
+        uv[15][1] = 1_300_001;
+        checks!(v::v26b123_check_states(&map, &hz, &uv, 2).is_err());
+        uv[15][1] = 1_300_000;
+        hz[6] = hz[4];
+        checks!(v::v26b123_check_states(&map, &hz, &uv, 2).is_err());
+
+        let mut relative = [0, 0, 7, 14, 21, 35, 50, 64, 78, 92, 100];
+        let mhz: [u32; v::V26B123_RAW_OPPS] = core::array::from_fn(|i| i as u32 * 100);
+        checks!(
+            v::v26b123_check_relative(&map, &relative, &mhz).is_ok(),
+            v::v26b123_check_relative(&map, &relative, &[100; v::V26B123_RAW_OPPS]).is_err()
+        );
+        relative[5] = 36;
+        checks!(v::v26b123_check_relative(&map, &relative, &mhz).is_err());
+    }
+
     #[test]
     fn test_v26b123_hwdata_and_power_config() {
         let pm = |m: &[u32; 16]| ok!(v::v26b123_parse_perf_map(m));
@@ -13274,7 +13988,6 @@ mod tests {
             states_a, states_b, relative_a: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
             relative_b: [0, 0, 7, 14, 21, 35, 50, 64, 78, 92, 100], sram_min_mv: 810, leakage,
             max_power_mw: 70_000, active_mcc_mask: None, aon_table: None, clusters: 2,
-            core_mask: 0xfffff, base_pstate: 1,
         };
         let mut opps = ok!(KVVec::from_elem(v::V26b123Opp::default(), 16, GFP_KERNEL));
         for (i, o) in opps.iter_mut().enumerate() {
@@ -13284,8 +13997,6 @@ mod tests {
                 o.volt_uv[1] = 605_000 + i as u32 * 25_000;
             }
         }
-        checks!(cal.check_opps(&opps).is_ok(), cal.check_cores(&[0x3ff, 0x3ff]).is_ok(),
-                cal.check_cores(&[0x3ff, 0x1ff]).is_err());
         let mut aux_opps = ok!(KVVec::from_elem(v::V26b123Opp::default(), 4, GFP_KERNEL));
         for (i, o) in aux_opps.iter_mut().enumerate() {
             o.cells = 1; o.freq_hz = (i as u64 + 1) * 300_000_000;
@@ -13382,7 +14093,10 @@ mod tests {
         checks!(spec.is_sksm_v26b123(), spec.has_sksm_gtp_slices(), !spec.is_m5_family(),
                 !spec.is_classic(), spec.has_flag(chip::CHIP_F_CLEAN_TABLES),
                 spec.has_flag(chip::CHIP_F_PAGE_TLBI),
-                spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS));
+                spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS),
+                spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS),
+                spec.firmware_render_cross_waits(),
+                spec.firmware_cross_waits());
         let rw = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RW);
         let ro = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RO);
         eqs!(spec.max_tile_buffer_bytes => 49152, spec.max_mesh_workgroups => 256,
@@ -13748,7 +14462,7 @@ mod tests {
         assert!(e.note_waiters(t1 + EFFORT_IDLE_HOLD_NS, (0, 2)));
         assert_eq!(m5_submission_effort(true, &e), 0);
 
-        // Pure-compute waiter lifts M5 effort independently and decays after 16 ms.
+        // Pure-compute waiter lifts M5 effort independently and decays after EFFORT_IDLE_HOLD_NS.
         let t2 = t1 + 50_000_000;
         assert!(e.note_compute_waiters(t2, (1, 1)));
         assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
@@ -13769,6 +14483,39 @@ mod tests {
         assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
         e.reset();
         assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Active-work keepalive preserves FULL_EFFORT across long (> 20 ms / > 50 ms) in-flight
+        // passes after linger windows expire, while keeping light unwaited passes at 0.
+        let t3 = t2 + 200_000_000;
+        e.note_bound(false);
+        e.note_waiters(t3, (0, 3));
+        e.note_compute_waiters(t3, (0, 1));
+        let light = m5_submission_effort(true, &e);
+        assert_eq!(light, 0);
+        e.note_published(light);
+        assert_eq!(e.keepalive_effort(), 0);
+        // Host waiter boost mid-pass lifts and latches FULL_EFFORT for subsequent keepalives.
+        e.note_waiters(t3 + 25_000_000, (0, 4));
+        assert_eq!(e.keepalive_effort(), FULL_EFFORT);
+        e.note_waiters(t3 + 25_000_000 + EFFORT_IDLE_HOLD_NS, (0, 4));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+        assert_eq!(e.keepalive_effort(), FULL_EFFORT);
+        // Bound pass keeps FULL_EFFORT on keepalive after FeedDetector linger drops.
+        e.note_bound(true);
+        let heavy = m5_submission_effort(true, &e);
+        assert_eq!(heavy, FULL_EFFORT);
+        e.note_published(heavy);
+        e.note_bound(false);
+        assert_eq!(e.keepalive_effort(), FULL_EFFORT);
+        // Next light submission clears the latch cleanly.
+        let next_light = m5_submission_effort(true, &e);
+        assert_eq!(next_light, 0);
+        e.note_published(next_light);
+        assert_eq!(e.keepalive_effort(), 0);
+        // Reset also clears the active-run latch.
+        e.note_published(FULL_EFFORT);
+        e.reset();
+        assert_eq!(e.keepalive_effort(), 0);
     }
 
     /// The A18 Pro runs the M5 firmware protocol from 27.2 on, but its GPU stalls at effort 0.
@@ -13784,6 +14531,92 @@ mod tests {
         for id in [0x6040, 0x6041, 0x8132] {
             assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
         }
+    }
+
+    #[test]
+    fn test_m5_demand_effort_sustained_and_sub60_hold() {
+        use power::{m5_submission_effort, M5Effort, EFFORT_IDLE_HOLD_NS, FULL_EFFORT};
+
+        const HZ: u64 = 24_000_000;
+        const US: u64 = HZ / 1_000_000;
+
+        // Hold window bridges 30 FPS (33.3 ms) and 60 FPS (16.7 ms) once-per-frame waits
+        // without exceeding AURORA_CLPC_IDLE_MS (50 ms).
+        assert!(EFFORT_IDLE_HOLD_NS >= 33_333_334);
+        assert!(EFFORT_IDLE_HOLD_NS < 50_000_000);
+
+        let mut e = M5Effort::new();
+        let t0 = 1_000_000_000u64;
+        assert!(e.note_waiters(t0, (1, 1)));
+        assert!(!e.note_waiters(t0 + 33_333_333, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_waiters(t0 + EFFORT_IDLE_HOLD_NS, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Sustained single-context stream in the turnaround/refill-exposed regime sets
+        // wanted() while skipping bound_until; sustained() must still keep M5 at FULL_EFFORT.
+        let exposed = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 2_000_000_000u64;
+        for _ in 0..16 {
+            exposed.note(3, t, t + 400 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(exposed.wanted(last_now));
+        assert!(!exposed.bound(last_now));
+        assert!(exposed.sustained(last_now));
+        assert!(e.note_bound(exposed.sustained(last_now)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
+        assert!(!exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS));
+        assert!(e.note_bound(exposed.sustained(last_now + fw::FeedDetector::FEED_LINGER_NS)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Sustained GPU-bound stream sets bound() while leaving wanted() false.
+        let bound = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 3_000_000_000u64;
+        for _ in 0..16 {
+            bound.note(5, t, t + 950 * US, now);
+            t += 1000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(!bound.wanted(last_now));
+        assert!(bound.bound(last_now));
+        assert!(bound.sustained(last_now));
+        assert!(e.note_bound(bound.sustained(last_now)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_bound(false));
+
+        // Paced 60 Hz desktop compositing (gap >= 2 ms) leaves sustained() false -> effort 0.
+        let paced = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 4_000_000_000u64;
+        for _ in 0..16 {
+            paced.note(1, t, t + 500 * US, now);
+            t += 16_667 * US;
+            now += 16_667_000;
+        }
+        let last_now = now - 16_667_000;
+        assert!(!paced.sustained(last_now));
+        assert!(!e.note_bound(paced.sustained(last_now)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Short single-context burst (< 8 ms min run) leaves sustained() false -> effort 0.
+        let burst = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 5_000_000_000u64;
+        for _ in 0..8 {
+            burst.note(2, t, t + 200 * US, now);
+            t += 400 * US;
+            now += 400_000;
+        }
+        let last_now = now - 400_000;
+        assert!(!burst.sustained(last_now));
+        assert_eq!(m5_submission_effort(true, &e), 0);
     }
 
     #[test]
@@ -15136,6 +15969,313 @@ mod tests {
         s_inf.record_exec(2_000_000, false);
         eqs!(s_inf.on_drain(t_post + 115_000_000) => None);
         eqs!(s_inf.on_service(t_post + WIN, false) => Some(A::Set(20)));
+    }
+
+    #[test]
+    fn test_clpc_busy_next_check_and_sksm_schedule() {
+        use power::{
+            sksm_clpc_schedule, ClassicPowerSchedule as S, ClpcBusyAction as A, ClpcBusyShare,
+            CLPC_BUSY_IDLE_RESET_NS as IDLE_RST, CLPC_BUSY_LONG_NS as LONG_NS,
+            CLPC_BUSY_WINDOW_NS as WIN,
+        };
+        const T0: u64 = 4_000_000_000;
+        const MS: u64 = 1_000_000;
+
+        // 1. Light 60 Hz paced workload (2 ms busy every 16 ms) while below_top:
+        //    next_check() must NOT collapse to 1 ms during [LONG_NS, WIN).
+        let mut s = ClpcBusyShare::new();
+        eqs!(s.on_publish(T0) => None);
+        eqs!(s.on_drain(T0 + 2 * MS) => None);
+        eqs!(s.on_publish(T0 + 100 * MS) => None);
+        eqs!(s.on_drain(T0 + 102 * MS) => None);
+        eqs!(s.on_publish(T0 + 180 * MS) => None);
+        eqs!(s.on_drain(T0 + 182 * MS) => None);
+        eqs!(s.on_service(T0 + WIN, false) => Some(A::Set(30)));
+        // Now below_top == true in new window starting at T0 + WIN.
+        let w1 = T0 + WIN;
+        let mut wakeups = 0u32;
+        let mut t = w1 + 16 * MS;
+        for _ in 0..10 {
+            eqs!(s.on_publish(t) => None);
+            let nxt = s.next_check(t).unwrap();
+            let win_rem = (w1 + WIN).saturating_sub(t).max(MS);
+            // Must equal min(win_rem, LONG_NS) — never a spurious 1 ms spin-poll.
+            eqs!(nxt => win_rem.min(LONG_NS));
+            checks!(nxt >= 20 * MS || win_rem < 20 * MS);
+            eqs!(s.on_drain(t + 2 * MS) => None);
+            wakeups += 1;
+            t += 16 * MS;
+        }
+        eqs!(wakeups => 10);
+
+        // 2. Exact high_duty earliest-lift math boundaries:
+        //    (a) elapsed = 50 ms, busy = 35 ms (70%): exact lift dt = 25 ms -> at 75 ms, 60/75 = 800 permille.
+        let mut s_hd = ClpcBusyShare::new();
+        eqs!(s_hd.on_publish(T0) => None);
+        eqs!(s_hd.on_drain(T0 + 10 * MS) => None);
+        eqs!(s_hd.on_publish(T0 + 105 * MS) => None);
+        eqs!(s_hd.on_drain(T0 + 110 * MS) => None);
+        eqs!(s_hd.on_service(T0 + WIN, false) => Some(A::Set(75)));
+        let w = T0 + WIN;
+        eqs!(s_hd.on_publish(w) => None);
+        eqs!(s_hd.on_drain(w + 35 * MS) => None);
+        eqs!(s_hd.on_publish(w + 50 * MS) => None);
+        eqs!(s_hd.next_check(w + 50 * MS) => Some(25 * MS));
+        // 1 ns before exact lift: must NOT lift yet.
+        eqs!(s_hd.on_service(w + 75 * MS - 1, true) => None);
+        // At exact lift timestamp: lifts immediately to 1000.
+        eqs!(s_hd.on_service(w + 75 * MS, true) => Some(A::Set(1000)));
+
+        //    (b) elapsed = 40 ms, busy = 35 ms (87.5%): duty already >= 800, waits only 10 ms to reach LONG_NS.
+        let mut s_early = ClpcBusyShare::new();
+        eqs!(s_early.on_publish(T0) => None);
+        eqs!(s_early.on_drain(T0 + 10 * MS) => None);
+        eqs!(s_early.on_publish(T0 + 105 * MS) => None);
+        eqs!(s_early.on_drain(T0 + 110 * MS) => None);
+        eqs!(s_early.on_service(T0 + WIN, false) => Some(A::Set(75)));
+        eqs!(s_early.on_publish(w) => None);
+        eqs!(s_early.on_drain(w + 35 * MS) => None);
+        eqs!(s_early.on_publish(w + 40 * MS) => None);
+        eqs!(s_early.next_check(w + 40 * MS) => Some(10 * MS));
+        eqs!(s_early.on_service(w + 50 * MS, true) => Some(A::Set(1000)));
+
+        //    (c) Overflow/saturation safety near u64::MAX: at elapsed = 10 ms, busy = 0,
+        //    high_duty reaches 800 permille after exactly 40 ms (40 / 50 = 800) < LONG_NS (50 ms).
+        let mut s_max = ClpcBusyShare::new();
+        let big = u64::MAX - 300 * MS;
+        eqs!(s_max.on_publish(big) => None);
+        eqs!(s_max.on_drain(big + 5 * MS) => None);
+        eqs!(s_max.on_publish(big + 100 * MS) => None);
+        eqs!(s_max.on_drain(big + 105 * MS) => None);
+        eqs!(s_max.on_publish(big + 180 * MS) => None);
+        eqs!(s_max.on_drain(big + 185 * MS) => None);
+        eqs!(s_max.on_service(big + WIN, false) => Some(A::Set(75)));
+        eqs!(s_max.on_publish(big + WIN + 10 * MS) => None);
+        eqs!(s_max.next_check(big + WIN + 10 * MS) => Some(40 * MS));
+        //    When elapsed >= WIN (both at the exact boundary and at u64::MAX), next_check()
+        //    short-circuits to 1 ms cleanly without overflow.
+        let mut s_over = ClpcBusyShare::new();
+        eqs!(s_over.on_publish(T0) => None);
+        eqs!(s_over.on_drain(T0 + 5 * MS) => None);
+        eqs!(s_over.on_publish(T0 + 100 * MS) => None);
+        eqs!(s_over.on_drain(T0 + 105 * MS) => None);
+        eqs!(s_over.on_publish(T0 + 180 * MS) => None);
+        eqs!(s_over.on_drain(T0 + 185 * MS) => None);
+        eqs!(s_over.on_service(T0 + WIN, false) => Some(A::Set(75)));
+        eqs!(s_over.on_publish(w + 10 * MS) => None);
+        eqs!(s_over.next_check(w + WIN) => Some(MS));
+        eqs!(s_over.next_check(u64::MAX) => Some(MS));
+
+        // 3. sksm_clpc_schedule() stale-deadline pull-forward and steady-state non-thrashing:
+        //    (a) Cold idle -> first arm.
+        eqs!(sksm_clpc_schedule(None, T0, Some(WIN), false) => (S::ArmMs(200), Some(T0 + WIN)));
+        //    (b) Drain wants IDLE_RST (100 ms) while 200 ms window timer is pending -> ModMs(100).
+        eqs!(
+            sksm_clpc_schedule(Some(T0 + WIN), T0 + 10 * MS, Some(IDLE_RST), false)
+                => (S::ModMs(100), Some(T0 + 110 * MS))
+        );
+        //    (c) Heavy burst publishes while below_top with 100 ms idle timer pending -> ModMs(50).
+        eqs!(
+            sksm_clpc_schedule(Some(T0 + 110 * MS), T0 + 20 * MS, Some(LONG_NS), false)
+                => (S::ModMs(50), Some(T0 + 70 * MS))
+        );
+        //    (d) Steady-state follow-up submit whose deadline is >= pending future timer -> None.
+        eqs!(
+            sksm_clpc_schedule(Some(T0 + 70 * MS), T0 + 25 * MS, Some(LONG_NS), false)
+                => (S::None, Some(T0 + 70 * MS))
+        );
+        //    (e) Deadline already reached/passed (now >= cur) -> ArmMs guarantees fresh backing.
+        eqs!(
+            sksm_clpc_schedule(Some(T0 + 70 * MS), T0 + 70 * MS, Some(WIN), false)
+                => (S::ArmMs(200), Some(T0 + 270 * MS))
+        );
+        //    (f) Service firing 1 ms early (jiffy slack: cur > now) MUST still re-arm, never None.
+        eqs!(
+            sksm_clpc_schedule(Some(T0 + 70 * MS), T0 + 69 * MS, Some(MS), true)
+                => (S::ArmMs(1), Some(T0 + 70 * MS))
+        );
+        //    (g) Service seeing genuine idle clear (next = None) clears tracked deadline.
+        eqs!(sksm_clpc_schedule(Some(T0 + 70 * MS), T0 + 70 * MS, None, true) => (S::None, None));
+
+        // 4. Contrasting adversarial stress: 1000 rapid back-to-back submits in steady state
+        //    must produce zero ModMs churn and still lift in <= LONG_NS after a light window.
+        let mut s_adv = ClpcBusyShare::new();
+        let mut armed: Option<u64> = None;
+        let mut mod_count = 0u32;
+        let mut arm_count = 0u32;
+        // Put s_adv into below_top with an armed 100 ms idle timer.
+        eqs!(s_adv.on_publish(T0) => None);
+        eqs!(s_adv.on_drain(T0 + 5 * MS) => None);
+        eqs!(s_adv.on_publish(T0 + 100 * MS) => None);
+        eqs!(s_adv.on_drain(T0 + 105 * MS) => None);
+        eqs!(s_adv.on_service(T0 + WIN, false) => Some(A::Set(50)));
+        let (sc0, d0) = sksm_clpc_schedule(armed, T0 + WIN, s_adv.next_check(T0 + WIN), true);
+        eqs!(sc0 => S::ArmMs(5)); // 105 + 100 - 200 = 5 ms to idle reset
+        armed = d0;
+        // Sudden heavy gaming burst starts 1 ms later: 1000 rapid submits over 50 ms (every 50 us).
+        let burst_t0 = T0 + WIN + MS;
+        let mut lifted_at = None;
+        for i in 0..1000u64 {
+            let now = burst_t0 + i * 50_000;
+            if let Some(A::Set(1000)) = s_adv.on_publish(now) {
+                lifted_at = Some(now);
+            }
+            let (sc, nd) = sksm_clpc_schedule(armed, now, s_adv.next_check(now), false);
+            match sc {
+                S::ModMs(_) => mod_count += 1,
+                S::ArmMs(_) => arm_count += 1,
+                S::None => {}
+            }
+            armed = nd;
+        }
+        // Exactly at burst_t0 + LONG_NS, on_publish or service lifts with 0 ms added latency.
+        let lift_end = burst_t0 + LONG_NS;
+        let final_act = lifted_at.map(|_| A::Set(1000)).or_else(|| s_adv.on_service(lift_end, true));
+        eqs!(final_act => Some(A::Set(1000)));
+        // Zero ModMs thrashing during the 1000-submit burst (deadline already earlier than 50 ms).
+        eqs!(mod_count => 0);
+        checks!(arm_count <= 2);
+
+        // 5. Sub-millisecond phase-wobble adversarial test: rapid 50 us submits starting at an
+        //    unaligned 50 us phase while armed is already set to the same window-close / lift
+        //    deadline must produce ZERO redundant ModMs calls.
+        let mut s_phase = ClpcBusyShare::new();
+        let p0 = T0 + 50_000; // 0.05 ms phase past integer ms
+        eqs!(s_phase.on_publish(p0) => None);
+        let (sc_init, mut armed_p) = sksm_clpc_schedule(None, p0, s_phase.next_check(p0), false);
+        eqs!(sc_init => S::ArmMs(200));
+        let mut wobble_mods = 0u32;
+        let mut wobble_arms = 0u32;
+        for i in 1..1000u64 {
+            let now = p0 + i * 50_000;
+            let _ = s_phase.on_publish(now);
+            let (sc, nd) = sksm_clpc_schedule(armed_p, now, s_phase.next_check(now), false);
+            match sc {
+                S::ModMs(_) => wobble_mods += 1,
+                S::ArmMs(_) => wobble_arms += 1,
+                S::None => {}
+            }
+            armed_p = nd;
+        }
+        eqs!(wobble_mods => 0);
+        eqs!(wobble_arms => 0);
+
+        // Same phase-wobble check while below_top on a lift deadline (50 ms).
+        let mut s_lift_phase = ClpcBusyShare::new();
+        eqs!(s_lift_phase.on_publish(p0) => None);
+        eqs!(s_lift_phase.on_drain(p0 + 5 * MS) => None);
+        eqs!(s_lift_phase.on_publish(p0 + 100 * MS) => None);
+        eqs!(s_lift_phase.on_drain(p0 + 105 * MS) => None);
+        eqs!(s_lift_phase.on_service(p0 + WIN, false) => Some(A::Set(50)));
+        let lp0 = p0 + WIN + 50_000;
+        eqs!(s_lift_phase.on_publish(lp0) => None);
+        let (sc_l0, mut armed_l) =
+            sksm_clpc_schedule(Some(lp0 + IDLE_RST), lp0, s_lift_phase.next_check(lp0), false);
+        eqs!(sc_l0 => S::ModMs(50)); // Exactly ONE ModMs pulls 100 ms idle timer forward to 50 ms.
+        let mut lift_wobble_mods = 0u32;
+        for i in 1..900u64 {
+            let now = lp0 + i * 50_000; // 45 ms span at 50 us spacing
+            let _ = s_lift_phase.on_publish(now);
+            let (sc, nd) =
+                sksm_clpc_schedule(armed_l, now, s_lift_phase.next_check(now), false);
+            if matches!(sc, S::ModMs(_)) {
+                lift_wobble_mods += 1;
+            }
+            armed_l = nd;
+        }
+        eqs!(lift_wobble_mods => 0);
+
+        // 6. SKSM active-work CLPC keepalive caps busy deadlines at SKSM_CLPC_KEEPALIVE_NS
+        //    (25 ms, half of AURORA_CLPC_IDLE_MS = 50 ms) while leaving idle deadlines unchanged
+        //    so idle wakeups drop to 0 Hz once drained and cleared.
+        use power::{sksm_clpc_next_check, SKSM_CLPC_KEEPALIVE_NS as KEEPALIVE_NS};
+        eqs!(
+            KEEPALIVE_NS => 25 * MS,
+            sksm_clpc_next_check(Some(WIN), true) => Some(KEEPALIVE_NS),
+            sksm_clpc_next_check(Some(10 * MS), true) => Some(10 * MS),
+            sksm_clpc_next_check(None, true) => Some(KEEPALIVE_NS),
+            sksm_clpc_next_check(Some(IDLE_RST), false) => Some(IDLE_RST),
+            sksm_clpc_next_check(None, false) => None
+        );
+        // A single 80 ms pass refreshes at 25 ms, 50 ms, 75 ms, then drains cleanly to 0 Hz.
+        let mut s_ka = ClpcBusyShare::new();
+        eqs!(s_ka.on_publish(T0) => None);
+        let (sc_k0, mut ka_armed) = sksm_clpc_schedule(
+            None, T0, sksm_clpc_next_check(s_ka.next_check(T0), true), false,
+        );
+        eqs!(sc_k0 => S::ArmMs(25), ka_armed => Some(T0 + KEEPALIVE_NS));
+        // Rapid submits within the 25 ms window must not thrash ModMs.
+        for i in 1..200u64 {
+            let now = T0 + i * 100_000;
+            let _ = s_ka.on_publish(now);
+            let (sc, nd) = sksm_clpc_schedule(
+                ka_armed, now, sksm_clpc_next_check(s_ka.next_check(now), true), false,
+            );
+            eqs!(sc => S::None);
+            ka_armed = nd;
+        }
+        // Service ticks at 25 ms, 50 ms, 75 ms keep re-arming 25 ms while active.
+        for step in 1..=3u64 {
+            let now = T0 + step * KEEPALIVE_NS;
+            let _ = s_ka.on_service(now, true);
+            let (sc, nd) = sksm_clpc_schedule(
+                ka_armed, now, sksm_clpc_next_check(s_ka.next_check(now), true), true,
+            );
+            eqs!(sc => S::ArmMs(25), nd => Some(now + KEEPALIVE_NS));
+            ka_armed = nd;
+        }
+        // Drain at 80 ms, then idle service past IDLE_RST drops to None (0 Hz).
+        eqs!(s_ka.on_drain(T0 + 80 * MS) => None);
+        let idle_clear = T0 + 80 * MS + IDLE_RST;
+        eqs!(s_ka.on_service(idle_clear, false) => Some(A::Clear));
+        eqs!(
+            sksm_clpc_schedule(
+                ka_armed, idle_clear, sksm_clpc_next_check(s_ka.next_check(idle_clear), false),
+                true,
+            ) => (S::None, None)
+        );
+    }
+
+    #[test]
+    fn test_sksm_clpc_steady_until_fast_path() {
+        use power::{
+            sksm_clpc_schedule, sksm_clpc_steady_until, ClpcBusyAction as A, ClpcBusyShare,
+            CLPC_BUSY_WINDOW_NS as WIN,
+        };
+        const T0: u64 = 10_000_000_000;
+        const MS: u64 = 1_000_000;
+
+        let mut s = ClpcBusyShare::new();
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // Initial publish starts a busy window at top; steady fast path arms only once the
+        // periodic service timer is armed.
+        eqs!(s.on_publish(T0) => None);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), false) => 0);
+        let (_, armed) = sksm_clpc_schedule(None, T0, s.next_check(T0), false);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), armed.is_some()) => T0 + WIN);
+
+        // Window close at 100% busy (active) advances the steady deadline by another window;
+        // an inactive service tick must not arm the fast path.
+        eqs!(s.on_service(T0 + WIN, true) => Some(A::Set(1000)));
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => T0 + 2 * WIN);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), false) => 0);
+
+        // Drain clears busy_since -> steady_until() drops to None -> 0. Keep the idle tail
+        // below `CLPC_BUSY_IDLE_RESET_NS` (100 ms) so the window closes below top (55% busy)
+        // instead of clearing on idle.
+        eqs!(s.on_drain(T0 + WIN + 110 * MS) => None);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // A below-top window (55% busy) keeps steady_until() at None -> 0 so early-lift checks
+        // still take the slow path until lifted back to top.
+        eqs!(s.on_service(T0 + 2 * WIN, false) => Some(A::Set(550)));
+        eqs!(s.on_publish(T0 + 2 * WIN + MS) => None);
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // Clear drops steady back to 0.
+        s.clear_active();
+        eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
     }
 
     #[test]
@@ -16842,6 +17982,90 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_render_handover_fairness() {
+        use v27_2_rt::{Tier3RenderHandover, TIER3_HANDOVER_GRACE_NS};
+
+        let mut ho = Tier3RenderHandover::new();
+        let t0 = 10_000_000u64;
+
+        /* Single-VM fast path: empty queue never yields. */
+        checks!(
+            ho.is_empty(),
+            ho.head().is_none(),
+            !ho.should_yield(1, false, t0),
+            !ho.should_yield(1, true, t0)
+        );
+
+        /* VM 2 blocked behind VM 1's active renders: VM 1 must yield even across a long
+         * in-flight frame (> grace), because the grace timer only runs once the pipe is idle. */
+        ho.note_waiting(2);
+        ho.note_waiting(2);
+        ho.note_waiting(0);
+        eqs!(ho.head() => Some(2));
+        checks!(
+            !ho.is_empty(),
+            ho.should_yield(1, false, t0),
+            ho.should_yield(1, false, t0 + TIER3_HANDOVER_GRACE_NS * 4)
+        );
+
+        /* Pipe drains (idle = true): VM 1 starts VM 2's grace window and yields throughout it,
+         * while VM 2 enters immediately and clears its reservation on commit. */
+        let t_idle = t0 + TIER3_HANDOVER_GRACE_NS * 5;
+        checks!(
+            ho.should_yield(1, true, t_idle),
+            ho.should_yield(1, true, t_idle + TIER3_HANDOVER_GRACE_NS - 1),
+            !ho.should_yield(2, true, t_idle + TIER3_HANDOVER_GRACE_NS - 1)
+        );
+        ho.remove(2);
+        checks!(ho.is_empty(), !ho.should_yield(2, false, t_idle + TIER3_HANDOVER_GRACE_NS));
+
+        /* 3-VM FIFO order: VM 2 and VM 3 queue; VM 3 yields to VM 2 while idle. */
+        ho.note_waiting(2);
+        ho.note_waiting(3);
+        ho.note_waiting(2);
+        eqs!(ho.head() => Some(2));
+        checks!(
+            ho.should_yield(1, true, t_idle),
+            ho.should_yield(3, true, t_idle + 1_000),
+            !ho.should_yield(2, true, t_idle + 2_000)
+        );
+        /* VM 2 commits -> head advances to VM 3 with a fresh idle grace window. */
+        ho.remove(2);
+        eqs!(ho.head() => Some(3));
+        checks!(
+            ho.should_yield(2, false, t_idle + 3_000),
+            ho.should_yield(2, true, t_idle + 4_000),
+            !ho.should_yield(3, true, t_idle + 5_000)
+        );
+        ho.remove(3);
+        checks!(ho.is_empty());
+
+        /* Abandoned head waiter expires after TIER3_HANDOVER_GRACE_NS while idle and advances
+         * to the next waiter with a fresh grace window, then clears when that also expires. */
+        ho.note_waiting(4);
+        ho.note_waiting(5);
+        checks!(
+            ho.should_yield(1, true, t0),
+            ho.should_yield(1, true, t0 + TIER3_HANDOVER_GRACE_NS - 1),
+            ho.should_yield(1, true, t0 + TIER3_HANDOVER_GRACE_NS)
+        );
+        eqs!(ho.head() => Some(5));
+        checks!(
+            ho.should_yield(1, true, t0 + TIER3_HANDOVER_GRACE_NS * 2 - 1),
+            !ho.should_yield(1, true, t0 + TIER3_HANDOVER_GRACE_NS * 2),
+            ho.is_empty()
+        );
+
+        /* Queue teardown (drain_vm) and abort_in_flight clear waiting entries immediately. */
+        ho.note_waiting(6);
+        ho.note_waiting(7);
+        ho.remove(6);
+        eqs!(ho.head() => Some(7));
+        ho.clear();
+        checks!(ho.is_empty(), ho.head().is_none());
+    }
+
+    #[test]
     fn test_tier3_vm_switch_and_drain_cursor_gate() {
         /* Same VM pipelines freely even with active flights or undrained DM cursor. */
         checks!(
@@ -17223,6 +18447,109 @@ mod tests {
     }
 
     #[test]
+    fn test_g17p_render_pool_reinstall_and_settle() {
+        use queue::{
+            compute_quarantine_pool_settled, encode_g17p_reinstall_ctrl, freelist_counters_match,
+            g17p_open_compute_pool_vacate_due, sksm_idle_shrink_claimed, sksm_pool_settled,
+            sksm_render_pool_rgen_on_kick, sksm_render_pool_settled, OpenComputePoolVacateState,
+            OpenPoolVacate,
+        };
+        /* Fresh wide render pool reinstall carries submitted=0 identically to initial install. */
+        let mut fresh_ctrl = [0u8; 0x80];
+        let mut init_ctrl = [0u8; 0x80];
+        let mut init_state = [0u8; 0x40];
+        encode_g17p_reinstall_ctrl(
+            &mut fresh_ctrl, 7, 0x70_4400_0000, 0xffff_8000_0010_0000, 96, true, [0; 8],
+        );
+        cmd::encode_sksm_freelist_g17p(
+            &mut init_ctrl, &mut init_state, 7, 0x70_4400_0000,
+            0x70_4400_0000 + queue::G17P_POOL_PAGE_LIST_BYTES as u64,
+            0xffff_8000_0010_0000, 96, true,
+        );
+        eqs!(fresh_ctrl => init_ctrl);
+
+        /* Reinstall after vacate/bulk-reclaim/rebind preserves monotonic submitted counter
+         * and cleanly re-encodes all control bytes outside 0x54..0x5c. */
+        let submitted: u64 = 2 * 572_692;
+        let mut reused_ctrl = [0xffu8; 0x80];
+        let mut expected_reused = [0u8; 0x80];
+        let mut expected_state = [0u8; 0x40];
+        encode_g17p_reinstall_ctrl(
+            &mut reused_ctrl, 7, 0x70_5000_0000, 0xffff_8000_0010_0000, 96, true,
+            submitted.to_le_bytes(),
+        );
+        cmd::encode_sksm_freelist_g17p(
+            &mut expected_reused, &mut expected_state, 7, 0x70_5000_0000,
+            0x70_5000_0000 + queue::G17P_POOL_PAGE_LIST_BYTES as u64,
+            0xffff_8000_0010_0000, 96, true,
+        );
+        expected_reused[0x54..0x5c].copy_from_slice(&submitted.to_le_bytes());
+        eqs!(reused_ctrl => expected_reused);
+
+        /* Freelist counter settlement rejects lag, ahead, upper-32 mismatch, and torn reads. */
+        let s_le = submitted.to_le_bytes();
+        let lag_le = (submitted - 2).to_le_bytes();
+        let ahead_le = (submitted + 2).to_le_bytes();
+        let hi_le = (submitted ^ (1u64 << 32)).to_le_bytes();
+        let calls = core::cell::Cell::new(0u32);
+        let count_false = || { calls.set(calls.get() + 1); false };
+        checks!(
+            freelist_counters_match(submitted, s_le, s_le),
+            !freelist_counters_match(submitted, lag_le, lag_le),
+            !freelist_counters_match(submitted, ahead_le, ahead_le),
+            !freelist_counters_match(submitted, hi_le, hi_le),
+            !freelist_counters_match(submitted, s_le, lag_le),
+            !freelist_counters_match(submitted, lag_le, s_le),
+            !freelist_counters_match(submitted, s_le, hi_le),
+            /* Short-circuit paths must not invoke the DMA counter readback closure. */
+            sksm_pool_settled(false, false, 3, 3, count_false),
+            sksm_pool_settled(true, true, 3, 3, count_false),
+            sksm_pool_settled(false, true, 4, 3, count_false),
+            sksm_render_pool_settled(false, false, 3, 3, count_false),
+            sksm_render_pool_settled(true, true, 3, 3, count_false),
+            sksm_render_pool_settled(false, true, 4, 3, count_false)
+        );
+        eqs!(calls.get() => 0);
+
+        checks!(
+            sksm_pool_settled(false, true, 3, 3, || true),
+            !sksm_pool_settled(false, true, 3, 3, || false),
+            /* Same reset generation enforces freelist counter settlement; a GPU recovery
+             * (cur_rgen != fl_synced_rgen) must not wedge surviving compute or render graphs
+             * whose interrupted kick never advanced fl_ctrl + 0x54. */
+            !sksm_render_pool_settled(false, true, 3, 3, || false),
+            sksm_render_pool_settled(false, true, 3, 3, || true),
+            /* Surviving idle graphs resync fl_synced_rgen on their first post-recovery kick
+             * while graphs with lagged counters stay unsynced until reinstall. */
+            sksm_render_pool_rgen_on_kick(false, false, 3, 4, count_false) == 4,
+            sksm_render_pool_rgen_on_kick(true, true, 3, 4, count_false) == 3,
+            sksm_render_pool_rgen_on_kick(false, true, 3, 4, || true) == 4,
+            sksm_render_pool_rgen_on_kick(false, true, 3, 4, || false) == 3,
+            /* Killed G17P render graph must still require freelist_counters_settled or
+             * post-kill restart (cannot short-circuit via stale fl_synced_rgen). */
+            !compute_quarantine_pool_settled(false, true, || false, false, false),
+            compute_quarantine_pool_settled(false, true, || true, false, false),
+            compute_quarantine_pool_settled(false, true, || false, true, false),
+            /* Idle shrink checks render_claimed for render graphs and comp_claimed for compute. */
+            !sksm_idle_shrink_claimed(false, true, false),
+            sksm_idle_shrink_claimed(false, true, true),
+            sksm_idle_shrink_claimed(true, false, false),
+            !sksm_idle_shrink_claimed(true, false, true)
+        );
+        eqs!(calls.get() => 0);
+
+        /* Unsettled G17P render pool blocks vacate until completed == submitted. */
+        let mut vacate = OpenComputePoolVacateState {
+            has_grown_pool: true, open: true, claimed: false, has_backlog: false, drained: true,
+            pool_settled: false, killed: false, channel_ack_pending: false,
+            traversal_running: false, restart_pending: false,
+        };
+        eqs!(g17p_open_compute_pool_vacate_due(vacate, 0, 0, false) => OpenPoolVacate::Skip);
+        vacate.pool_settled = true;
+        eqs!(g17p_open_compute_pool_vacate_due(vacate, 0, 0, false) => OpenPoolVacate::VacateNow);
+    }
+
+    #[test]
     fn test_t6041_m4max_v26b123_and_4cluster_features() {
         let spec = ok!(chip::lookup_by_id(0x6041));
         eqs!(
@@ -17249,7 +18576,7 @@ mod tests {
         eqs!(prof.aon_sensors.len() => 5, prof.power_overlay.len() => 4);
         let mut wins = *prof.windows;
         eqs!(wins[1].instances => 8, wins[2].va => v::V26B123_MMIO_APERTURE + 0x2c_c000);
-        let mut cal = v::V26b123Calibration {
+        let cal = v::V26b123Calibration {
             states_a: [0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15],
             states_b: [0, 1, 2, 3, 4, 6, 7, 9, 11, 13, 15],
             relative_a: [0, 10, 18, 25, 31, 40, 50, 62, 70, 78, 100],
@@ -17260,14 +18587,9 @@ mod tests {
             active_mcc_mask: Some(0x3f),
             aon_table: None,
             clusters: 4,
-            core_mask: 0xf6_fdbf_6fdb,
-            base_pstate: 1,
         };
         ok!(cal.apply_mcc(&mut wins, v::T6040_DEFAULT_SGX_PHYS));
         eqs!(wins[1].instances => 6, wins[2].va => v::V26B123_MMIO_APERTURE + 0x29_c000);
-        ok!(cal.check_cores(&[0x3db, 0x3db, 0x3db, 0x3db]));
-        cal.core_mask = 0;
-        checks!(cal.check_cores(&[0x3db, 0x3db, 0x3db, 0x3db]).is_err());
 
         let mut aon_tbl = [0u32; 15];
         for (i, &k) in v::T6041_AON_KEYS.iter().enumerate() {
@@ -18062,6 +19384,45 @@ mod tests {
             rd32(&pp, 1024 * 4 * 4) => (base + 1024 * 4) as u32,
             rd32(&pp, 8191 * 4) => (base + 8191) as u32
         );
+
+        /* Verify PB manager encoding across all tiers for both G15 (s=0) and G16G (s=4). */
+        let mut mgr = [0u8; 0xc0];
+        for (is_g15s, s) in [(true, 0usize), (false, 4usize)] {
+            for &blocks in &PB_HEAP_TIER_BLOCKS {
+                let pages = blocks * 4;
+                cmd::encode_classic_pb_manager(
+                    &mut mgr,
+                    is_g15s,
+                    0x21,
+                    0x10_1100_0000,
+                    0x70_1204_0000,
+                    0x10_1200_0000,
+                    0x10_1300_0000,
+                    0x10_1400_0000,
+                    blocks,
+                );
+                if is_g15s {
+                    eqs!(rd32(&mgr, 0x08) => 0x21);
+                } else {
+                    eqs!(rd32(&mgr, 0x0c) => 0x21, rd32(&mgr, 0x10) => 0x21);
+                }
+                eqs!(
+                    rd64(&mgr, 0x1c + s) => 0x10_1100_0000,
+                    rd64(&mgr, 0x24 + s) => 0x70_1204_0000,
+                    rd32(&mgr, 0x2c + s) => 0x8000,
+                    rd32(&mgr, 0x30 + s) => pages,
+                    rd32(&mgr, 0x34 + s) => 4096,
+                    rd32(&mgr, 0x38 + s) => blocks,
+                    rd64(&mgr, 0x40 + s) => 0x10_1200_0000,
+                    rd64(&mgr, 0x48 + s) => 0x10_1300_0000,
+                    rd32(&mgr, 0x50 + s) => pages - 1,
+                    rd32(&mgr, 0x54 + s) => 0x20000,
+                    rd64(&mgr, 0x60 + s) => 0x10_1400_0000,
+                    rd32(&mgr, 0x78 + s) => pages,
+                    rd32(&mgr, 0x7c + s) => pages
+                );
+            }
+        }
     }
 
     #[test]
@@ -18167,6 +19528,191 @@ mod tests {
             ok!(wakes[0].as_ref()).signal();
             assert!(shim::fence_is_signaled(gate_b.raw()));
             assert!(!shim::fence_is_signaled(gate_a.raw()));
+        }
+    }
+
+    #[test]
+    fn test_classic_render_yields_to_peer_and_same_vm_long() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let now = 5_000_000u64;
+        let rend = fw::ClassicWaitKind::Render { mesh: false, initbm: false };
+        let mesh = fw::ClassicWaitKind::Render { mesh: true, initbm: false };
+        let comp = fw::ClassicWaitKind::Compute { rt: false };
+        let long = fw::ClassicWaitKind::LongCompute { rt: false };
+        let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
+
+        /* 1. Equal-priority peer compute waiter must not sit out CLASSIC_AGE_TURNS renders:
+         *    VM 1 render yields immediately once contended, stays blocked in waiter_blocked
+         *    while its own active renders drain, and VM 2 compute wakes first. */
+        {
+            let mut tr = ok!(fw::ClassicEngineTrack::new());
+            let slot_r = stamp_slot!(20);
+            let (r1, _) = ok!(slot_r.push(false));
+            let (r2, _) = ok!(slot_r.push(false));
+            ok!(tr.note_render_for_test(1, r1, false, false));
+            ok!(tr.note_render_for_test(1, r2, false, false));
+            let q1 = fw::ClassicTurn { queue: 1, prio: 2 };
+            let q2 = fw::ClassicTurn { queue: 2, prio: 2 };
+            tr.note_contention(now);
+            let gate_c = ok!(tr.register_waiter(q2, 2, comp, None, now));
+
+            assert!(tr.render_yields_to_waiter(q1, 1, false, false, now));
+            assert!(!tr.render_yields_to_waiter(
+                q1,
+                1,
+                false,
+                false,
+                now + fw::CLASSIC_SHARE_WINDOW_NS,
+            ));
+            let gate_r = ok!(tr.register_waiter(q1, 1, rend, None, now + 1_000));
+
+            /* Both renders active, then 1 active: VM 1 render must NOT wake ahead of VM 2 compute. */
+            assert_eq!(tr.take_next_wakes(now + 2_000, &mut wakes).0, 0);
+            assert_eq!(slot_r.retire_hardirq(1, 1), 1);
+            assert_eq!(tr.take_next_wakes(now + 3_000, &mut wakes).0, 0);
+            assert!(!shim::fence_is_signaled(gate_r.raw()));
+            assert!(!shim::fence_is_signaled(gate_c.raw()));
+
+            /* Final in-flight render retires: VM 2 compute wakes first, VM 1 stays parked. */
+            assert_eq!(slot_r.retire_hardirq(2, 2), 1);
+            let (n, delay) = tr.take_next_wakes(now + 4_000, &mut wakes);
+            assert_eq!(n, 1);
+            assert!(delay.is_some());
+            ok!(wakes[0].take()).signal();
+            assert!(shim::fence_is_signaled(gate_c.raw()));
+            assert!(!shim::fence_is_signaled(gate_r.raw()));
+
+            /* Expired unpruned woken waiter no longer blocks fresh renders. */
+            assert!(!tr.render_yields_to_waiter(
+                fw::ClassicTurn { queue: 9, prio: 2 },
+                1,
+                false,
+                false,
+                now + 4_000 + fw::CLASSIC_WAITER_GRACE_NS,
+            ));
+
+            /* Passing baton from VM 2 wakes VM 1 render. */
+            let (_, n, _) = tr.forget_waiter_batch(q2.queue, now + 5_000, &mut wakes);
+            assert_eq!(n, 1);
+            ok!(wakes[0].take()).signal();
+            assert!(shim::fence_is_signaled(gate_r.raw()));
+        }
+
+        /* 2. Priority order and non-mesh render concurrency preserved under contention;
+         *    mesh renders yield to/from conflicting peer renders. */
+        {
+            let mut tr2 = ok!(fw::ClassicEngineTrack::new());
+            tr2.note_contention(now);
+            let _g_low_c = ok!(tr2.register_waiter(
+                fw::ClassicTurn { queue: 10, prio: 2 },
+                2,
+                comp,
+                None,
+                now,
+            ));
+            let hi_r = fw::ClassicTurn { queue: 11, prio: 1 };
+            assert!(!tr2.render_yields_to_waiter(hi_r, 1, false, false, now));
+            tr2.advance_pub_turn_for_test(fw::CLASSIC_AGE_TURNS - 1);
+            assert!(!tr2.render_yields_to_waiter(hi_r, 1, false, false, now));
+            tr2.advance_pub_turn_for_test(1);
+            assert!(tr2.render_yields_to_waiter(hi_r, 1, false, false, now));
+        }
+        {
+            let mut tr3 = ok!(fw::ClassicEngineTrack::new());
+            tr3.note_contention(now);
+            let _g_peer_r = ok!(tr3.register_waiter(
+                fw::ClassicTurn { queue: 20, prio: 2 },
+                2,
+                rend,
+                None,
+                now,
+            ));
+            assert!(!tr3.render_yields_to_waiter(
+                fw::ClassicTurn { queue: 21, prio: 2 },
+                1,
+                false,
+                false,
+                now,
+            ));
+            assert!(tr3.render_yields_to_waiter(
+                fw::ClassicTurn { queue: 21, prio: 2 },
+                1,
+                true,
+                false,
+                now,
+            ));
+            let _g_peer_m = ok!(tr3.register_waiter(
+                fw::ClassicTurn { queue: 22, prio: 2 },
+                3,
+                mesh,
+                None,
+                now + 1_000,
+            ));
+            assert!(tr3.render_yields_to_waiter(
+                fw::ClassicTurn { queue: 21, prio: 2 },
+                1,
+                false,
+                false,
+                now + 1_000,
+            ));
+        }
+
+        /* 3. Concurrent non-mesh renders queued ahead of a compute waiter still batch-wake. */
+        {
+            let mut tr4 = ok!(fw::ClassicEngineTrack::new());
+            let slot_c = stamp_slot!(21);
+            let (fc, _) = ok!(slot_c.push(true));
+            ok!(tr4.note_compute_for_test(9, fc, false));
+            tr4.note_contention(now);
+            let g_r1 = ok!(tr4.register_waiter(fw::ClassicTurn { queue: 30, prio: 2 }, 1, rend, None, now));
+            let g_r2 = ok!(tr4.register_waiter(fw::ClassicTurn { queue: 31, prio: 2 }, 2, rend, None, now + 1_000));
+            let g_c3 = ok!(tr4.register_waiter(fw::ClassicTurn { queue: 32, prio: 2 }, 3, comp, None, now + 2_000));
+            assert_eq!(slot_c.retire_hardirq(1, 1), 1);
+            let (n, _) = tr4.take_next_wakes(now + 3_000, &mut wakes);
+            assert_eq!(n, 2);
+            for f in wakes[..n].iter_mut().filter_map(Option::take) {
+                f.signal();
+            }
+            checks!(
+                shim::fence_is_signaled(g_r1.raw()),
+                shim::fence_is_signaled(g_r2.raw()),
+                !shim::fence_is_signaled(g_c3.raw())
+            );
+        }
+
+        /* 4. Same-VM LongCompute when sep_long is true: higher priority yields immediately,
+         *    equal/lower priority yields once aged by CLASSIC_AGE_TURNS. */
+        for (r_prio, l_prio, age_turns) in [
+            (2u8, 1u8, 0u64),
+            (2, 2, fw::CLASSIC_AGE_TURNS),
+            (0, 0, fw::CLASSIC_AGE_TURNS),
+            (2, 3, fw::CLASSIC_AGE_TURNS),
+        ] {
+            let mut tr5 = ok!(fw::ClassicEngineTrack::new());
+            tr5.set_sep_long_for_test(true);
+            tr5.note_contention(now);
+            let slot_sr = stamp_slot!(22);
+            let (fr, _) = ok!(slot_sr.push(false));
+            ok!(tr5.note_render_for_test(1, fr, false, false));
+            let r_turn = fw::ClassicTurn { queue: 40, prio: r_prio };
+            let l_turn = fw::ClassicTurn { queue: 41, prio: l_prio };
+            let g_long = ok!(tr5.register_waiter(l_turn, 1, long, None, now));
+            if age_turns > 0 {
+                assert!(!tr5.render_yields_to_waiter(r_turn, 1, false, false, now));
+                tr5.advance_pub_turn_for_test(age_turns - 1);
+                assert!(!tr5.render_yields_to_waiter(r_turn, 1, false, false, now));
+                tr5.advance_pub_turn_for_test(1);
+            }
+            assert!(tr5.render_yields_to_waiter(r_turn, 1, false, false, now));
+            let g_rend = ok!(tr5.register_waiter(r_turn, 1, rend, None, now + 1_000));
+            assert_eq!(tr5.take_next_wakes(now + 2_000, &mut wakes).0, 0);
+            assert_eq!(slot_sr.retire_hardirq(1, 1), 1);
+            let (n, _) = tr5.take_next_wakes(now + 3_000, &mut wakes);
+            assert_eq!(n, 1);
+            ok!(wakes[0].take()).signal();
+            assert!(shim::fence_is_signaled(g_long.raw()));
+            assert!(!shim::fence_is_signaled(g_rend.raw()));
         }
     }
 
@@ -19672,17 +21218,91 @@ mod tests {
             heavy_plan.ideal_bytes <= (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64),
         );
 
-        /* Envelope outside single-sample, single-layer 32x32 is refused EOPNOTSUPP. */
-        let msaa_pkt = uapi::drm_aurora_pkt_render { samples: 4, ..rpkt };
-        eqs!(hal400::plan_render_scratch_uapi(&base_res, &msaa_pkt, 12).err() => Some(EOPNOTSUPP));
-        let layered_pkt = uapi::drm_aurora_pkt_render { layers: 2, ..rpkt };
-        eqs!(hal400::plan_render_scratch_uapi(&base_res, &layered_pkt, 12).err() => Some(EOPNOTSUPP));
-        let utile16_pkt = uapi::drm_aurora_pkt_render { utile_width_px: 16, ..rpkt };
-        eqs!(hal400::plan_render_scratch_uapi(&base_res, &utile16_pkt, 12).err() => Some(EOPNOTSUPP));
+        /* Multi-MRT single-sample tiles up to 128 KiB and multi-layer renders. */
+        let owned_bytes =
+            (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64);
+        for ssz in [16u16, 32, 64, 128] {
+            let mrt_pkt = uapi::drm_aurora_pkt_render { sample_size_bytes: ssz, ..rpkt };
+            let mrt_plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &mrt_pkt, 12));
+            checks!(
+                mrt_plan.stages[0].resource_flags != 0,
+                mrt_plan.stages[1].resource_flags != 0,
+                mrt_plan.ideal_bytes <= owned_bytes,
+            );
+        }
+        let max_mrt_pkt = uapi::drm_aurora_pkt_render { sample_size_bytes: 128, ..rpkt };
+        let heavy_mrt = uapi::drm_aurora_g18_render_resources {
+            fragment_registers_16: 128,
+            fragment_scratch_bytes: 4096,
+            ..base_res
+        };
+        let heavy_mrt_plan = ok!(hal400::plan_render_scratch_uapi(&heavy_mrt, &max_mrt_pkt, 12));
+        checks!(
+            heavy_mrt_plan.stages[1].resource_flags != 0,
+            heavy_mrt_plan.ideal_bytes <= owned_bytes,
+        );
+
+        /* Layered renders (layers >= 1) and 2x/4x MSAA with 32x16 / 16x16 utiles. */
+        let layered_pkt = uapi::drm_aurora_pkt_render { layers: 4, ..rpkt };
+        let layered_plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &layered_pkt, 12));
+        eqs!(layered_plan => plan);
+
+        let msaa_min_first = hal400::MSAA4_FRAGMENT_RESOURCE_WORD & 0xffff;
+        let msaa_min_hdr = hal400::MSAA4_FRAGMENT_RESOURCE_WORD >> 16;
+        for (samples, uw, uh, ssz) in [
+            (2u16, 32u8, 32u8, 8u16),
+            (2, 32, 32, 48),
+            (2, 32, 16, 16),
+            (4, 32, 16, 8),
+            (4, 32, 16, 16),
+            (4, 32, 16, 48),
+            (4, 16, 16, 8),
+            (4, 16, 16, 48),
+        ] {
+            let msaa_pkt = uapi::drm_aurora_pkt_render {
+                samples,
+                utile_width_px: uw,
+                utile_height_px: uh,
+                sample_size_bytes: ssz,
+                ..rpkt
+            };
+            let msaa_plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &msaa_pkt, 12));
+            let fs_rw = msaa_plan.stages[1].resource_flags;
+            checks!(
+                msaa_plan.stages[0].resource_flags != 0,
+                (fs_rw & 0xffff) >= msaa_min_first,
+                (fs_rw >> 16) >= msaa_min_hdr,
+                msaa_plan.ideal_bytes <= owned_bytes,
+            );
+        }
+
+        /* Negative envelope boundary checks are refused EINVAL. */
+        for bad_pkt in [
+            uapi::drm_aurora_pkt_render { samples: 0, ..rpkt },
+            uapi::drm_aurora_pkt_render { samples: 3, ..rpkt },
+            uapi::drm_aurora_pkt_render { samples: 8, ..rpkt },
+            uapi::drm_aurora_pkt_render { layers: 0, ..rpkt },
+            uapi::drm_aurora_pkt_render { utile_width_px: 16, utile_height_px: 32, ..rpkt },
+            uapi::drm_aurora_pkt_render { utile_width_px: 8, utile_height_px: 8, ..rpkt },
+            uapi::drm_aurora_pkt_render { utile_width_px: 64, utile_height_px: 32, ..rpkt },
+            uapi::drm_aurora_pkt_render { sample_size_bytes: 0, ..rpkt },
+            /* 1x > 128 KiB (32 * 32 * 1 * 136 = 139264). */
+            uapi::drm_aurora_pkt_render { sample_size_bytes: 136, ..rpkt },
+            /* 4x MSAA > 96 KiB (32 * 16 * 4 * 52 = 106496). */
+            uapi::drm_aurora_pkt_render {
+                samples: 4,
+                utile_width_px: 32,
+                utile_height_px: 16,
+                sample_size_bytes: 52,
+                ..rpkt
+            },
+            /* 2x MSAA > 96 KiB (32 * 32 * 2 * 52 = 106496). */
+            uapi::drm_aurora_pkt_render { samples: 2, sample_size_bytes: 52, ..rpkt },
+        ] {
+            eqs!(hal400::plan_render_scratch_uapi(&base_res, &bad_pkt, 12).err() => Some(EINVAL));
+        }
 
         /* Malformed metadata or zero scratch on both stages is refused EINVAL. */
-        let zero_tile = uapi::drm_aurora_pkt_render { sample_size_bytes: 0, ..rpkt };
-        eqs!(hal400::plan_render_scratch_uapi(&base_res, &zero_tile, 12).err() => Some(EINVAL));
         for bad in [
             uapi::drm_aurora_g18_render_resources { version: 2, ..base_res },
             uapi::drm_aurora_g18_render_resources { flags: 1, ..base_res },
@@ -19694,6 +21314,11 @@ mod tests {
         ] {
             eqs!(hal400::plan_render_scratch_uapi(&bad, &rpkt, 12).err() => Some(EINVAL));
         }
+
+        eqs!(
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE)
+                => 1u64 << 31
+        );
 
         /* Packet decode: accepted on HAL400 render, refused EOPNOTSUPP on M5. */
         let g18_spec = ok!(chip::lookup_by_id(0x8152));
@@ -19746,6 +21371,29 @@ mod tests {
         checks!(
             ta_regs.iter().any(|&(r, v)| r == 0xa5e9 && v == plan.stages[0].resource_flags),
             fs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == plan.stages[1].resource_flags),
+        );
+
+        /* MSAA4 + g18_has_resources programs 0xa5f1 from planned stage word (with MSAA floor). */
+        let msaa4_pkt = uapi::drm_aurora_pkt_render {
+            samples: 4,
+            utile_width_px: 32,
+            utile_height_px: 16,
+            sample_size_bytes: 48,
+            ..rpkt
+        };
+        let msaa4_plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &msaa4_pkt, 12));
+        let margs = cmd::SksmRenderArgs {
+            num_clusters: 2,
+            j813: true,
+            stages: msaa4_plan.stages,
+            g18_has_resources: true,
+            ..render_args(&msaa4_pkt)
+        };
+        let _ = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &margs, true);
+        let mfs_regs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+        checks!(
+            mfs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == msaa4_plan.stages[1].resource_flags),
+            mfs_regs.iter().any(|&(r, v)| r == 0x10051 && v == 0x8_0000),
         );
     }
 
@@ -19892,6 +21540,170 @@ mod tests {
                 => Some(M5FanRequest { permille: 0, immediate: true }),
         );
         checks!(!st.fans_active);
+    }
+
+    /// The first engage takes off the power that is heating the die, never more than 2/5 of the
+    /// draw, and a power reading between passes does not lower the draw.
+    #[test]
+    fn test_m5_thermal_cold_engage() {
+        use fw::{M5PowerProfile::Performance, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const MAX_MW: u32 = 196_098;
+
+        /* Approach 96 C at `rise` mC/s for 30 s and return the first budget. Every eighth power
+         * reading is the 80 W draw, the others are `low`. */
+        let engage = |rise: i32, low: u32, peak: u32| {
+            let mut st = M5ThermalState::new();
+            let mut first = None;
+            for i in 0..=30i32 {
+                let power = if i % 8 == 0 { peak } else { low };
+                first = st.step(
+                    Some(100_000), MAX_MW, MAX_MW, power, false, 0, Performance,
+                    Some(96_000 - (30 - i) * rise), false, (i as u64 + 1) * T,
+                ).0;
+                checks!(i == 30 || first.is_none());
+            }
+            first
+        };
+        eqs!(
+            /* Barely rising: the budget starts at the draw. */
+            engage(100, 2_000, 80_000) => Some(80_000),
+            /* 1 C/s: 80 W - 18 W, + 6 W proportional, + 0.4 W integral, - 2 W for the rise. */
+            engage(1_000, 2_000, 80_000) => Some(66_250),
+            /* 3 C/s: the lowest start, 48 W + 6 W + 0.4 W - 6 W. */
+            engage(3_000, 2_000, 80_000) => Some(48_250),
+            /* No power reading: the lowest start of the 40 W minimum ceiling. */
+            engage(100, 0, 0) => Some(30_000),
+        );
+
+        /* Engaging without a temperature history uses the lowest start too. */
+        let mut st = M5ThermalState::new();
+        eqs!(
+            st.step(
+                Some(100_000), MAX_MW, MAX_MW, 80_000, false, 0, Performance, Some(96_000), false,
+                T,
+            ).0 => Some(54_250),
+        );
+    }
+
+    /// Closed loop on a one-pole die (0.56 C/W, 10 s) with the budget followed one tick late:
+    /// strong cooling keeps most of the draw, and weak cooling still settles at the target.
+    #[test]
+    fn test_m5_thermal_closed_loop() {
+        use fw::{M5PowerProfile::Performance, M5ThermalState};
+
+        const MAX_MW: u32 = 196_098;
+        const DRAW_MW: i64 = 80_000;
+
+        /* (ambient mC, lowest budget allowed while the die settles, highest temperature). */
+        for (ambient_mc, min_mw, peak_mc) in [
+            (57_000i64, 66_000, 101_000),
+            (75_000, 40_000, 102_000),
+        ] {
+            let mut st = M5ThermalState::new();
+            let mut temp_mc = 60_000i64.max(ambient_mc);
+            let (mut budget, mut power, mut lowest) = (i64::from(MAX_MW), DRAW_MW, DRAW_MW);
+            for i in 1..=180u64 {
+                let word = if i % 5 == 0 { power } else { power / 10 };
+                let live = budget as u32;
+                if let Some(mw) = st.step(
+                    Some(100_000), live, MAX_MW, word as u32, false, 0, Performance,
+                    Some(temp_mc as i32), false, i * 1_000_000_000,
+                ).0 { budget = i64::from(mw); }
+                temp_mc += (ambient_mc + power * 56 / 100 - temp_mc) / 10;
+                power = budget.min(DRAW_MW);
+                lowest = lowest.min(power);
+                checks!(temp_mc <= peak_mc);
+            }
+            checks!(lowest >= min_mw, (99_000..=100_500).contains(&temp_mc));
+        }
+    }
+
+    /// Re-engaging after learning a high budget under strong cooling must still respect the heat
+    /// balance if cooling later weakens, and out-of-range power glitches must not poison the draw.
+    #[test]
+    fn test_m5_thermal_warm_reengage_weak_cooling() {
+        use fw::{M5PowerProfile::{Balanced, Performance}, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const MAX_MW: u32 = 196_098;
+        let mut st = M5ThermalState::new();
+        let mut now = 0u64;
+
+        /* 1. Learn a high steady-state budget (~70 W) under strong cooling (Performance). */
+        let mut temp_mc = 70_000i32;
+        let mut budget_mw = 80_000i64;
+        for _ in 0..90 {
+            now += 1;
+            let draw = budget_mw.min(80_000);
+            let eq = 60_000 + (draw * 560 / 1000) as i32;
+            temp_mc += (eq - temp_mc) / 10;
+            if let Some(b) = st.step(
+                Some(100_000), MAX_MW, MAX_MW, draw as u32, false, 0, Performance, Some(temp_mc),
+                false, now * T,
+            ).0 {
+                budget_mw = i64::from(b);
+            }
+        }
+        checks!(st.converged_mw() >= 65_000);
+
+        /* 2. Go idle so the die cools and recent_power_mw clears. */
+        now += 1;
+        let _ = st.step(
+            Some(100_000), MAX_MW, MAX_MW, 0, false, 0, Balanced, Some(75_000), true, now * T,
+        );
+
+        /* 3. Re-engage under much weaker cooling (75 C ambient, Balanced) with a bogus u32::MAX
+         *    power glitch mixed in: heat-balance cap must prevent > 103 C overshoot. */
+        temp_mc = 75_000;
+        budget_mw = 80_000;
+        let mut peak_mc = temp_mc;
+        for i in 0..90 {
+            now += 1;
+            let draw = budget_mw.min(80_000);
+            let eq = 75_000 + (draw * 560 / 1000) as i32;
+            temp_mc += (eq - temp_mc) / 10;
+            peak_mc = peak_mc.max(temp_mc);
+            let reported = if i == 4 { u32::MAX } else { draw as u32 };
+            if let Some(b) = st.step(
+                Some(100_000), MAX_MW, MAX_MW, reported, false, 0, Balanced, Some(temp_mc), false,
+                now * T,
+            ).0 {
+                budget_mw = i64::from(b);
+            }
+        }
+        checks!(peak_mc <= 103_000, (99_000..=101_000).contains(&temp_mc));
+    }
+
+    /// J704 describes a low-power cap but no passive trip: the cap applies while the GPU is
+    /// busy, no temperature engages the PI controller, and idle restores the maximum.
+    #[test]
+    fn test_m5_cap_without_passive_trip() {
+        use fw::{M5PowerProfile::{Balanced, LowPower}, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        let max = ok!(chip::select_t8142_for_opp_count(14)).max_power_budget;
+        let mut st = M5ThermalState::new();
+        let mut step = |live, cap, profile, idle, now| {
+            let (budget, fans) = st.step(
+                None, live, max, 0, false, cap, profile, None, idle, now * T,
+            );
+            checks!(fans.is_none());
+            budget
+        };
+        eqs!(
+            step(max, 0, Balanced, false, 1) => None,
+            step(max, 25_000, LowPower, false, 2) => Some(25_000),
+            step(25_000, 25_000, LowPower, false, 3) => None,
+            step(max, 25_000, LowPower, false, 4) => Some(25_000),
+            step(25_000, 25_000, LowPower, true, 5) => Some(max),
+            step(max, 25_000, LowPower, false, 6) => Some(25_000),
+            step(25_000, 0, Balanced, false, 7) => Some(max),
+            step(max, 0, Balanced, false, 8) => None,
+            step(max, 7_875, LowPower, false, 9) => Some(7_750),
+            step(7_750, 2_250, LowPower, false, 10) => Some(2_250),
+        );
     }
 
     #[test]
@@ -20381,5 +22193,467 @@ mod tests {
             m4.barriers.get() => 2,
             m4.run_sets.get() => 0,
         );
+    }
+
+    #[test]
+    fn test_classic_governor_out_of_order_timestamp_no_wrap() {
+        use power::{ClpcBusyShare, Governor, FLOOR, WINDOW_NS as W};
+
+        const TOP: u32 = 10;
+        const T: u64 = 1_000_000_000;
+
+        /* 1. Busy at TOP: a stale timestamp older than `window_ns` must never underflow
+         *    `now - window_ns` to ~u64::MAX, wipe `average`, or drop `demand` to FLOOR. */
+        let mut g = Governor::new(TOP);
+        eqs!(g.govern(T, TOP, false) => FLOOR);
+        g.busy(T);
+        for n in 1..=8 {
+            eqs!(g.govern(T + n * W, TOP, true) => TOP);
+        }
+        let win = T + 8 * W;
+        let avg_before = g.average;
+        eqs!(g.demand => TOP, avg_before => 88);
+
+        let stale = win - 1_000;
+        eqs!(
+            g.govern(stale, TOP, true) => TOP,
+            g.demand => TOP,
+            g.average => avg_before,
+            g.steady_until(TOP) => Some(win + W),
+            g.next_check(stale, TOP) => Some(W)
+        );
+        /* Subsequent normal window close stays at TOP and advances the EMA cleanly. */
+        eqs!(g.govern(win + W, TOP, true) => TOP, g.average => 91);
+
+        /* 2. Idle at FLOOR with non-zero smoothed average: an out-of-order `busy(stale)`
+         *    must not treat `stale - window_ns` as a stale empty idle window and wipe `average`. */
+        let mut g2 = Governor::new(TOP);
+        eqs!(g2.govern(T, TOP, false) => FLOOR);
+        g2.busy(T);
+        g2.idle(T + W / 4);
+        eqs!(g2.govern(T + W, TOP, false) => FLOOR, g2.average => 6);
+        g2.busy(T + W - 1_000);
+        checks!(g2.is_busy());
+        eqs!(g2.average => 6);
+
+        /* 3. `steady_until` saturates instead of wrapping near `u64::MAX`. */
+        let mut g3 = Governor::new(TOP);
+        let near_max = u64::MAX - 1_000;
+        eqs!(g3.govern(near_max - 2 * W, TOP, false) => FLOOR);
+        g3.busy(near_max - 2 * W);
+        eqs!(g3.govern(near_max - W, TOP, true) => TOP);
+        eqs!(g3.govern(near_max, TOP, true) => TOP);
+        eqs!(g3.steady_until(TOP) => Some(u64::MAX));
+
+        let mut clpc = ClpcBusyShare::new();
+        eqs!(clpc.on_publish(near_max) => None);
+        eqs!(clpc.steady_until() => Some(u64::MAX));
+    }
+
+    #[test]
+    fn test_sksm_v26b123_killed_undrained_and_queue_rebind() {
+        use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use queue::{
+            graph_release, quarantine_exit, sksm_finish_kill_escalation, sksm_graph_can_reclaim,
+            sksm_owner_published, sksm_quarantine_releases_bound_ctx, sksm_rebind_queues_action,
+            sksm_render_rebinds_fresh_queues, sksm_replace_queues_slot,
+            sksm_take_retired_previous_queues, sksm_undrained_quarantine_reclaim,
+            sksm_v26b123_hold_until_stop, sksm_v26b123_needs_kill_escalation, GraphRelease,
+            QuarantineExit, RebindQueuesAction,
+        };
+
+        /*
+         * 1. Killed-undrained v26b123 lifecycle through the shared `sksm_graph_can_reclaim()`
+         *    entry point: quarantine -> late stamp arrives -> unrelated recovery restart ->
+         *    stays quarantined -> kill acked -> transitions once to `held_until_stop` (dropping
+         *    `sweep_due`) -> stays held until final stop -> frees.
+         */
+        let waiting = fw::QuarantineWaiting::new();
+        let route = graph_release(true, false, false, false, false, true, false);
+        eqs!(route => GraphRelease::Quarantine { kill: true });
+        let mut held_until_stop = false;
+        let kill_acked = AtomicBool::new(false);
+        let kill_ack_rgen = AtomicU64::new(0);
+        let cookie = 0x101u64;
+        waiting.entered(held_until_stop);
+        checks!(
+            waiting.sweep_due(),
+            !sksm_graph_can_reclaim(
+                false, true, true, held_until_stop, true, cookie, true, &kill_acked,
+                &kill_ack_rgen, 1, 1, false, true, true, || false, || false, || false, |_| false,
+            ),
+        );
+        /* Late stamp + settled counters + kill ack + unrelated recovery gen 2 still must hold. */
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, true, held_until_stop, true, cookie, true, &kill_acked,
+                &kill_ack_rgen, 1, 1, false, true, true, || true, || true, || true,
+                |c| c == cookie,
+            ),
+            !sksm_graph_can_reclaim(
+                false, true, true, held_until_stop, true, cookie, true, &kill_acked,
+                &kill_ack_rgen, 1, 2, false, true, true, || true, || true, || true,
+                |c| c == cookie,
+            ),
+            kill_acked.load(Ordering::Acquire),
+            !sksm_v26b123_hold_until_stop(true, false, true, false, true, true),
+            sksm_v26b123_hold_until_stop(true, false, true, false, true, false),
+        );
+        checks!(waiting.hold(&mut held_until_stop));
+        checks!(held_until_stop, !waiting.sweep_due(), !waiting.hold(&mut held_until_stop));
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, true, held_until_stop, true, cookie, true, &kill_acked,
+                &kill_ack_rgen, 1, 3, false, true, true, || true, || true, || true,
+                |c| c == cookie,
+            ),
+            sksm_graph_can_reclaim(
+                false, true, true, held_until_stop, true, cookie, true, &kill_acked,
+                &kill_ack_rgen, 1, 3, true, true, true, || false, || false, || false, |_| false,
+            ),
+        );
+        eqs!(quarantine_exit(true, || false) => QuarantineExit::Free);
+
+        /*
+         * 2. Unkilled-undrained v26b123 lifecycle (compute ray traversal active on close):
+         *    must NEVER recycle on an unrelated restart alone while still undrained; escalates
+         *    via post-restart ContextKill, then holds until final stop. If it naturally drains
+         *    with settled counters while still unkilled, it reclaims cleanly.
+         */
+        eqs!(
+            graph_release(true, false, false, false, false, false, true)
+                => GraphRelease::Quarantine { kill: false },
+        );
+        let unkilled_acked = AtomicBool::new(false);
+        let unkilled_rgen = AtomicU64::new(0);
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, false, &unkilled_acked, &unkilled_rgen, 4, 4,
+                false, true, false, || false, || false, || false, |_| false,
+            ),
+            /* Unrelated recovery gen 5 must NOT recycle an undrained unkilled graph. */
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, false, &unkilled_acked, &unkilled_rgen, 4, 5,
+                false, true, false, || false, || true, || false, |_| false,
+            ),
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, false, &unkilled_acked, &unkilled_rgen, 4, 5,
+                false, true, false, || true, || true, || false, |_| false,
+            ),
+            sksm_v26b123_needs_kill_escalation(true, false, false, false, false, false, 5, 4),
+            sksm_v26b123_needs_kill_escalation(true, false, false, false, true, false, 5, 4),
+            !sksm_v26b123_needs_kill_escalation(true, false, false, false, false, false, 4, 4),
+            !sksm_v26b123_needs_kill_escalation(true, false, false, false, true, true, 5, 4),
+            /* Natural drain with settled counters while still unkilled reclaims cleanly. */
+            sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, false, &unkilled_acked, &unkilled_rgen, 4, 4,
+                false, true, false, || true, || true, || true, |_| false,
+            ),
+        );
+        /*
+         * 3. Sibling-killed shared SksmContext + pick-time reservation race:
+         *    An unkilled undrained graph (`kill_cookie == 0`) whose shared `SksmContext` was
+         *    killed by a sibling (`ctx_killed == true`) must NEVER recycle on a late stamp or
+         *    restart while firmware is live. Escalation picks it immediately at any reset gen
+         *    and attaches the sibling cookie; once acked it holds until final stop. A graph that
+         *    entered drained (`quarantined_undrained == false`) blocks while `kill_cookie == 0`
+         *    and reclaims cleanly once the sibling cookie is attached and acked.
+         */
+        let sib_acked = AtomicBool::new(false);
+        let sib_rgen = AtomicU64::new(0);
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, true, &sib_acked, &sib_rgen, 4, 4, false,
+                true, false, || true, || true, || true, |_| false,
+            ),
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, true, &sib_acked, &sib_rgen, 4, 5, false,
+                true, false, || true, || true, || true, |_| false,
+            ),
+            sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, true, &sib_acked, &sib_rgen, 4, 4, true,
+                true, false, || false, || false, || false, |_| false,
+            ),
+            sksm_v26b123_needs_kill_escalation(true, false, false, true, true, true, 4, 4),
+            !sksm_v26b123_needs_kill_escalation(true, false, true, true, true, true, 4, 4),
+        );
+        /* Pick-time seed blocks concurrent reclaim; reconciling to sibling cookie or 0 works. */
+        let mut graph_cookie = 0x202u64;
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, graph_cookie, false, &sib_acked, &sib_rgen, 4, 5,
+                false, true, false, || true, || true, || true, |c| c == 0x303,
+            ),
+        );
+        sib_acked.store(true, Ordering::Release);
+        sib_rgen.store(9, Ordering::Release);
+        /* Mismatched seed is ignored; matching seed updates to sibling cookie & resets ack/rgen. */
+        sksm_finish_kill_escalation(&mut graph_cookie, &sib_acked, &sib_rgen, 0x999, 0x303);
+        eqs!(graph_cookie => 0x202);
+        sksm_finish_kill_escalation(&mut graph_cookie, &sib_acked, &sib_rgen, 0x202, 0x303);
+        eqs!(
+            graph_cookie => 0x303,
+            sib_acked.load(Ordering::Acquire) => false,
+            sib_rgen.load(Ordering::Acquire) => 0,
+        );
+        /* Once escalated to sibling cookie and acked, undrained graph still holds until stop. */
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, graph_cookie, true, &sib_acked, &sib_rgen, 4, 6,
+                false, true, false, || true, || true, || true, |c| c == 0x303,
+            ),
+            sksm_graph_can_reclaim(
+                false, true, false, false, true, graph_cookie, true, &sib_acked, &sib_rgen, 4, 6,
+                true, true, false, || false, || false, || false, |_| false,
+            ),
+        );
+        /* Returning actual == 0 clears the tentative seed cleanly. */
+        sksm_finish_kill_escalation(&mut graph_cookie, &sib_acked, &sib_rgen, 0x303, 0);
+        eqs!(graph_cookie => 0);
+        /* Drained graph whose context was sibling-killed waits for cookie + ack, then reclaims. */
+        let drained_sib_acked = AtomicBool::new(false);
+        let drained_sib_rgen = AtomicU64::new(0);
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, false, false, false, 0, true, &drained_sib_acked, &drained_sib_rgen,
+                4, 4, false, true, false, || true, || true, || true, |_| false,
+            ),
+            sksm_graph_can_reclaim(
+                false, true, false, false, false, 0x303, true, &drained_sib_acked,
+                &drained_sib_rgen, 4, 4, false, true, false, || true, || true, || true,
+                |c| c == 0x303,
+            ),
+        );
+
+        /*
+         * 4. Render post-recovery unsettled counters: `v26_settled` uses real freelist counters
+         *    rather than `pool_settled()` (`cur_rgen != fl_synced_rgen` bypass), while M5/M6
+         *    keeps its acked+restarted reclaim and non-v26b123 G17P falls through.
+         */
+        let m5_acked = AtomicBool::new(false);
+        let m5_rgen = AtomicU64::new(0);
+        checks!(
+            !sksm_graph_can_reclaim(
+                true, false, true, false, true, 0x404, true, &m5_acked, &m5_rgen, 1, 1, false,
+                true, true, || false, || false, || false, |c| c == 0x404,
+            ),
+            sksm_graph_can_reclaim(
+                true, false, true, false, true, 0x404, true, &m5_acked, &m5_rgen, 1, 2, false,
+                true, true, || false, || false, || false, |c| c == 0x404,
+            ),
+        );
+        let m5_unacked = AtomicBool::new(false);
+        let m5_unacked_rgen = AtomicU64::new(0);
+        checks!(sksm_graph_can_reclaim(
+            true, false, true, false, true, 0x404, true, &m5_unacked, &m5_unacked_rgen, 1, 1, true,
+            true, true, || false, || false, || false, |_| false,
+        ));
+        eqs!(
+            sksm_undrained_quarantine_reclaim(
+                false, true, true, true, false, false, true, true, false,
+            ) => Some(false),
+            sksm_undrained_quarantine_reclaim(
+                false, false, true, false, true, false, true, true, false,
+            ) => None,
+        );
+
+        /*
+         * 5. All non-M5 SKSM chips (including T6040/T6041 v26b123 and T8140 HAL200) rebind render
+         *    graphs with fresh seeded queue objects; only M5/M6 rebinds in place.
+         */
+        for id in [0x6040u32, 0x6041, 0x8140] {
+            let spec = ok!(chip::lookup_by_id(id));
+            checks!(sksm_render_rebinds_fresh_queues(spec));
+        }
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            checks!(!sksm_render_rebinds_fresh_queues(spec));
+        }
+
+        /*
+         * 6. Rebind state machine driven through the shared `sksm_rebind_queues_action()`,
+         *    `sksm_replace_queues_slot()`, and `sksm_take_retired_previous_queues()` helpers:
+         *    owner A publishes -> releases -> owner A re-checks out and closes unpublished ->
+         *    owner B checks out (foreign rebind) -> owner C replaces unpublished owner B ->
+         *    owner C publishes -> releases. Keeping `binding_start` intact on the same-owner
+         *    early return guarantees Q1 stays retained in `previous_queues` until owner C
+         *    publishes on Q3.
+         */
+        let mut submitted = 0u64;
+        let mut binding_start = 0u64;
+        let mut current_q = 1u32;
+        let mut prev_q: Option<u32> = None;
+        let mut retired_qs = [0u32; 4];
+        let mut retired_n = 0usize;
+        /* Owner A publishes 5 kicks on Q1 and closes cleanly. */
+        submitted += 5;
+        checks!(sksm_owner_published(submitted, binding_start, false));
+        /* Owner A re-checks out same binding: KeepCurrent preserves binding_start and Q1. */
+        let a_same = sksm_rebind_queues_action(true, submitted, binding_start);
+        eqs!(a_same => RebindQueuesAction::KeepCurrent);
+        eqs!(sksm_replace_queues_slot(a_same, &mut prev_q, current_q) => None);
+        checks!(sksm_owner_published(submitted, binding_start, false));
+        /* Owner B checks out (foreign rebind): RetainOld keeps Q1 in previous_queues. */
+        let a_b = sksm_rebind_queues_action(false, submitted, binding_start);
+        eqs!(a_b => RebindQueuesAction::RetainOld);
+        eqs!(sksm_replace_queues_slot(a_b, &mut prev_q, current_q) => None);
+        current_q = 2;
+        binding_start = submitted;
+        checks!(
+            !sksm_owner_published(submitted, binding_start, false),
+            !sksm_quarantine_releases_bound_ctx(false, prev_q.is_none()),
+        );
+        eqs!(sksm_take_retired_previous_queues(submitted != binding_start, &mut prev_q) => None);
+        /* Owner C replaces owner B before Q2 publishes: RetireOld retires unused Q2, keeps Q1! */
+        let a_c = sksm_rebind_queues_action(false, submitted, binding_start);
+        eqs!(a_c => RebindQueuesAction::RetireOld);
+        if let Some(r) = sksm_replace_queues_slot(a_c, &mut prev_q, current_q) {
+            retired_qs[retired_n] = r;
+            retired_n += 1;
+        }
+        current_q = 3;
+        binding_start = submitted;
+        eqs!(prev_q => Some(1), retired_n => 1, retired_qs[0] => 2);
+        /* Owner C publishes its first kick on Q3; closing cleanly now retires Q1. */
+        submitted += 1;
+        checks!(sksm_owner_published(submitted, binding_start, false));
+        if let Some(old) = sksm_take_retired_previous_queues(
+            submitted != binding_start, &mut prev_q,
+        ) {
+            retired_qs[retired_n] = old;
+            retired_n += 1;
+        }
+        eqs!(
+            prev_q => None,
+            current_q => 3,
+            retired_n => 2,
+            retired_qs[1] => 1,
+        );
+        checks!(sksm_quarantine_releases_bound_ctx(true, prev_q.is_none()));
+    }
+
+    #[test]
+    fn test_sksm_wide_pool_reinstall_and_diagnostics() {
+        /*
+         * 1. G17P render pool reinstall rewrites the complete 16 KiB `fl_ctrl` control page
+         *    (zeroing stale firmware state beyond 0x80) while preserving the monotonic submitted
+         *    counter at +0x54..+0x5c, and preserves firmware-owned `page_pool_desc` word 3
+         *    (+0x18). Compute pools zero word 3.
+         */
+        let va_old = 0x70_9a00_0000u64;
+        let va_new = 0x70_a600_0000u64;
+        let state_va = 0xffff_8000_0020_0000u64;
+        let fw_word3 = 0xdead_beef_cafe_1234u64;
+        let pages = 96u64 * 0x100;
+        let submitted = 2u64 * 42;
+
+        let mut fl_ctrl = ok!(KVVec::from_elem(0xa5u8, 0x4000, GFP_KERNEL));
+        let mut rrow = [0u8; 0x20];
+        abi::put_u64(&mut rrow, 0x18, fw_word3);
+
+        /* Initial install on VA_OLD, then vacate -> reinstall on VA_NEW. */
+        queue::encode_g17p_reinstall_ctrl(
+            &mut fl_ctrl, 129, va_old, state_va, 96, true, [0; 8],
+        );
+        fw::encode_g17p_page_pool_desc(&mut rrow, va_old, 96, true);
+        /* Simulate firmware dirtying tail bytes beyond 0x80 while active. */
+        fl_ctrl[0x80] = 0x5a;
+        fl_ctrl[0x100] = 0x7e;
+        fl_ctrl[0x2000] = 0xee;
+        fl_ctrl[0x3ff8] = 0xcc;
+        queue::encode_g17p_reinstall_ctrl(
+            &mut fl_ctrl, 129, va_new, state_va, 96, true, submitted.to_le_bytes(),
+        );
+        fw::encode_g17p_page_pool_desc(&mut rrow, va_new, 96, true);
+
+        let mut expected_hdr = [0u8; 0x80];
+        let mut expected_state = [0u8; 0x40];
+        cmd::encode_sksm_freelist_g17p(
+            &mut expected_hdr, &mut expected_state, 129, va_new,
+            va_new + queue::G17P_POOL_PAGE_LIST_BYTES as u64, state_va, 96, true,
+        );
+        expected_hdr[0x54..0x5c].copy_from_slice(&submitted.to_le_bytes());
+        eqs!(&fl_ctrl[..0x80] => &expected_hdr[..]);
+        checks!(fl_ctrl[0x80..].iter().all(|&b| b == 0));
+        check_words!(
+            rd64, &rrow;
+            0x00 => (0x4_0000u64 << 41) | (va_new >> 7),
+            0x08 => pages << 33,
+            0x10 => pages,
+            0x18 => fw_word3,
+        );
+
+        let mut crow = [0u8; 0x20];
+        abi::put_u64(&mut crow, 0x18, fw_word3);
+        fw::encode_g17p_page_pool_desc(&mut crow, va_new, 96, false);
+        check_words!(
+            rd64, &crow;
+            0x00 => (0x4_0000u64 << 41) | (va_new >> 7),
+            0x08 => pages << 33,
+            0x10 => pages,
+            0x18 => 0,
+        );
+
+        /*
+         * 2. Wide pool window fault detection + vacated-pool history ring buffer (wrap-around,
+         *    newest-first ordering, and fault-VA hit matching).
+         */
+        checks!(
+            fw::fault_va_in_g17p_wide_pool(false, 0x70_5ac7_9b40),
+            fw::fault_va_in_g17p_wide_pool(false, 0x70_9a08_9c40),
+            fw::fault_va_in_g17p_wide_pool(false, 0x70_a667_a100),
+            !fw::fault_va_in_g17p_wide_pool(false, cmd::COMPACT_USER_BASE),
+            !fw::fault_va_in_g17p_wide_pool(false, 0x70_6000_0000),
+            !fw::fault_va_in_g17p_wide_pool(false, 0x1000),
+            !fw::fault_va_in_g17p_wide_pool(true, 0x70_9a08_9c40),
+        );
+        let mut hist = fw::VacatedPoolHistory::new();
+        for i in 0u64..(fw::VACATED_POOL_HISTORY as u64 + 3) {
+            hist.push(fw::VacatedPoolRecord {
+                gva: 0x70_9a00_0000 + i * 0x0620_0000,
+                bytes: 0x0620_0000,
+                fl_gen: 10 + i,
+                at_ns: 1_000_000 * (i + 1),
+                asid: (i as u32) + 1,
+                fl_slot: 129,
+                kind: fw::VacatedPoolKind::RenderIdleVacate,
+            });
+        }
+        let mut snap = [fw::VacatedPoolRecord::default(); fw::VACATED_POOL_HISTORY];
+        let n = hist.snapshot_newest(&mut snap);
+        eqs!(
+            n => fw::VACATED_POOL_HISTORY,
+            snap[0].fl_gen => 10 + fw::VACATED_POOL_HISTORY as u64 + 2,
+            snap[n - 1].fl_gen => 13,
+        );
+        hist.push(fw::VacatedPoolRecord {
+            gva: va_old,
+            bytes: 0x0620_0000,
+            fl_gen: 99,
+            at_ns: 50_000_000,
+            asid: 7,
+            fl_slot: 129,
+            kind: fw::VacatedPoolKind::RenderBulkReclaim,
+        });
+        let n = hist.snapshot_newest(&mut snap);
+        checks!(
+            n == fw::VACATED_POOL_HISTORY,
+            snap[0].contains(0x70_9a08_9c40),
+            !snap[0].contains(va_new),
+            snap[0].kind == fw::VacatedPoolKind::RenderBulkReclaim,
+        );
+
+        /*
+         * 3. Sibling vacate requires items_consumed, drained, AND pool_settled.
+         */
+        for consumed in [false, true] {
+            for drained in [false, true] {
+                for settled in [false, true] {
+                    eqs!(
+                        queue::render_sibling_vacatable(consumed, drained, settled)
+                            => consumed && drained && settled,
+                    );
+                }
+            }
+        }
     }
 }

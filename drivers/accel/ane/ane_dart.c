@@ -20,7 +20,7 @@
 
 /*
  * T8103 DART is the T8020 register block (apple_dart_hw_t8103 in
- * drivers/iommu/apple-dart.c), pagesized 0x4000. Containment policy:
+ * drivers/iommu/apple-dart-core.c), pagesized 0x4000. Containment policy:
  * during a job the apple-dart fault IRQ is masked so the latch survives
  * for this driver to read, the completion poll checks that latch before
  * every engine access (engine reads hang the SoC once a fault has

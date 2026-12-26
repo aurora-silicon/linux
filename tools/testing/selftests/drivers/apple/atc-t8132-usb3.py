@@ -76,7 +76,7 @@ def main():
     if not source.exists():
         print("# SKIP: requires the matching kernel source tree")
         return 4
-    source = source.read_text()
+    source = source.with_name("atc-internal.h").read_text() + source.read_text()
     print("TAP version 13\n1..15", flush=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     preamble = r'''
@@ -244,7 +244,7 @@ static u32 core_read32(struct apple_atcphy *a, u32 off) { return readl(a->regs.c
         (v) = readl(p); if (condition) { poll_ret=0; break; } \
     } poll_ret; })
 static int atcphy_disable_dp_aux(struct apple_atcphy *a) { (void)a; assert(0); return -1; }
-static int j700_usb_restore(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
+static int atcphy_j700_usb_restore(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 /* No DP tunnel clock, DP alt mode or CIO runs on this port: the stops are no-ops. */
 static int atc_t8122_tunnel_stop(struct apple_atcphy *a) { (void)a; tunnel_stops++; return 0; }
 static void atcphy_dp_stop_t8122(struct apple_atcphy *a) { (void)a; dp_stops++; }

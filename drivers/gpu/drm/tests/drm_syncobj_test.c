@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * KUnit tests for drm_syncobj timeline direct-wait fence unwrapping.
+ * KUnit tests for drm_syncobj timeline direct-wait fence unwrapping and
+ * wait hints.
  */
 
 #include <kunit/test.h>
 #include <linux/dma-fence-chain.h>
+#include <linux/jiffies.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/xarray.h>
 
 #include <drm/drm_file.h>
 #include <drm/drm_syncobj.h>
+
+#include "../drm_internal.h"
 
 struct test_fence {
 	struct dma_fence base;
@@ -48,6 +52,7 @@ static struct drm_file *alloc_test_file(struct kunit *test)
 	struct drm_file *file = kunit_kzalloc(test, sizeof(*file), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, file);
+	spin_lock_init(&file->table_lock);
 	xa_init_flags(&file->syncobj_xa, XA_FLAGS_ALLOC1);
 	return file;
 }
@@ -218,7 +223,91 @@ static struct kunit_suite drm_syncobj_test_suite = {
 	.test_cases = drm_syncobj_test_cases,
 };
 
-kunit_test_suite(drm_syncobj_test_suite);
+/* Set a hint that cannot expire while the test runs, however slow the host. */
+static void set_live_hint(struct drm_file *file, unsigned int util_min)
+{
+	drm_syncobj_set_wait_hint(file, util_min, 1000);
+	file->syncobj_wait_hint_until = jiffies + 3600 * HZ;
+}
 
-MODULE_DESCRIPTION("KUnit tests for drm_syncobj direct-wait fence unwrapping");
+/* A lookup that takes table_lock deadlocks here instead of returning. */
+static unsigned int wait_hint_table_locked(struct drm_file *file)
+{
+	unsigned int hint;
+
+	spin_lock(&file->table_lock);
+	hint = drm_syncobj_wait_hint(file);
+	spin_unlock(&file->table_lock);
+	return hint;
+}
+
+static void drm_syncobj_test_wait_hint_unhinted(struct kunit *test)
+{
+	struct drm_file *file = alloc_test_file(test);
+
+	KUNIT_EXPECT_EQ(test, wait_hint_table_locked(file), 0);
+
+	/* A zero hint is no hint, even with an expiry in the future. */
+	file->syncobj_wait_hint_until = jiffies + 3600 * HZ;
+	KUNIT_EXPECT_EQ(test, wait_hint_table_locked(file), 0);
+}
+
+static void drm_syncobj_test_wait_hint_active(struct kunit *test)
+{
+	struct drm_file *file = alloc_test_file(test);
+
+	set_live_hint(file, 512);
+	KUNIT_EXPECT_EQ(test, drm_syncobj_wait_hint(file), 512);
+
+	set_live_hint(file, 768);
+	KUNIT_EXPECT_EQ(test, drm_syncobj_wait_hint(file), 768);
+
+	set_live_hint(file, 4096);
+	KUNIT_EXPECT_EQ(test, drm_syncobj_wait_hint(file), 1024);
+}
+
+static void drm_syncobj_test_wait_hint_expired(struct kunit *test)
+{
+	struct drm_file *file = alloc_test_file(test);
+
+	/* The hint is valid strictly before its expiry. */
+	drm_syncobj_set_wait_hint(file, 512, 0);
+	KUNIT_EXPECT_EQ(test, wait_hint_table_locked(file), 0);
+
+	file->syncobj_wait_hint_until = jiffies - HZ;
+	KUNIT_EXPECT_EQ(test, wait_hint_table_locked(file), 0);
+
+	/* The next submission arms it again. */
+	set_live_hint(file, 512);
+	KUNIT_EXPECT_EQ(test, drm_syncobj_wait_hint(file), 512);
+}
+
+static void drm_syncobj_test_wait_hint_cleared(struct kunit *test)
+{
+	struct drm_file *file = alloc_test_file(test);
+
+	set_live_hint(file, 512);
+	KUNIT_EXPECT_EQ(test, drm_syncobj_wait_hint(file), 512);
+
+	set_live_hint(file, 0);
+	KUNIT_EXPECT_EQ(test, wait_hint_table_locked(file), 0);
+}
+
+static struct kunit_case drm_syncobj_wait_hint_test_cases[] = {
+	KUNIT_CASE(drm_syncobj_test_wait_hint_unhinted),
+	KUNIT_CASE(drm_syncobj_test_wait_hint_active),
+	KUNIT_CASE(drm_syncobj_test_wait_hint_expired),
+	KUNIT_CASE(drm_syncobj_test_wait_hint_cleared),
+	{}
+};
+
+static struct kunit_suite drm_syncobj_wait_hint_test_suite = {
+	.name = "drm_syncobj_wait_hint",
+	.test_cases = drm_syncobj_wait_hint_test_cases,
+};
+
+kunit_test_suites(&drm_syncobj_test_suite, &drm_syncobj_wait_hint_test_suite);
+
+MODULE_DESCRIPTION("KUnit tests for drm_syncobj direct-wait fence unwrapping and wait hints");
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
 MODULE_LICENSE("GPL");

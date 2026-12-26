@@ -224,7 +224,7 @@ def harness(tree, source):
                      'dcp_bl_report', 'dcp_bl_jump', 'dcp_bl_dpms'))
     active = '\n'.join(function(backlight, n) for n in
                        ('dcp_backlight_presents_nits', 'dcp_backlight_active', 'dcp_backlight_level_known'))
-    sleep = (tree / 'drivers/gpu/drm/apple/dcp-v27-sleep.inc').read_text()
+    sleep = (tree / 'drivers/gpu/drm/apple/dcp-v27-sleep.c').read_text()
     prepare = function(sleep, 'dcp_v27_sleep_prepare')
     guard = re.search(r'^\tif \(!dcp_v27_external\(dcp\) && dcp_has_panel\(dcp\).*?^\t}', prepare, re.M | re.S)
     assert guard, 'missing production V27 backlight guard'

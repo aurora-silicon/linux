@@ -39,7 +39,7 @@ SOURCE_MUTATIONS = {
 
 
 def run(mutation):
-    facts = gen.load(gen.ISP / 'isp-fw-facts.json')
+    facts = gen.load(gen.FACTS)
     with tempfile.TemporaryDirectory() as t:
         d = Path(t)
         for f in ('isp-cmd.h', 'isp-cmd.c', 'isp-drv.c', 'isp-drv.h'):

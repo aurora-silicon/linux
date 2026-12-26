@@ -4,6 +4,9 @@ CFLAGS_trace.o = -I$(src)
 
 appledrm-y := apple_drv.o apple_resume.o
 appledrm-y += afk.o dcp.o dcp-fabric.o dcp_backlight.o dptxep.o iomfb.o parser.o systemep.o
+appledrm-y += dcp-ext-link.o
+appledrm-y += dcp-peer-v26_6.o dcp-peer-v27.o dcp-peer-probe-v27.o
+appledrm-$(CONFIG_APPLE_SOC_SLEEP) += dcp-v27-sleep.o dcp-t6030-ext272.o
 appledrm-y += dcp-hdmi.o
 appledrm-$(CONFIG_DRM_APPLE_CEC) += cec.o
 appledrm-$(CONFIG_DRM_APPLE_AUDIO) += audio.o

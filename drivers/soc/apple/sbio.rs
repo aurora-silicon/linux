@@ -2861,16 +2861,18 @@ impl SepData {
                     "Touch ID: the keybag was made by the 13.5 key store, but this enclave speaks variant 5; if macOS was updated past 26.2, start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n"
                 );
             }
-            // Only the variant-5 key store records the UUID read back from
-            // the bag on a warm-registration Mac. Firmware that selects the
-            // 13.5 key store for a bag variant 5 made is worth a report.
+            // On a warm-registration Mac the UUID read back from the bag is
+            // recorded by the variant-5 key store, and by the 13.5 one only
+            // after it refused to keep a bag (see crate::identity_create).
+            // Firmware that selects the 13.5 key store for a bag variant 5
+            // made is worth a report.
             if matches!(self.profile.key_store, profile::KeyStore::Sepos13 { .. })
                 && self.profile.bootstrap == profile::Bootstrap::WarmRegister
                 && stored.uuid_provenance() == crate::keybag::UuidProvenance::ReadBackFromBag
             {
                 dev_err_ratelimited!(
                     self.dev,
-                    "Touch ID: the keybag was made by the variant-5 key store, but this firmware selects the 13.5 one; please report this with the \"M2 Pro/Max on system firmware\" line\n"
+                    "Touch ID: failed to load the host-stored keybag (created either by the 13.5 fallback or by the variant-5 key store; if on M2 Pro/Max, please report this with the \"M2 Pro/Max on system firmware\" line)\n"
                 );
             }
             diag::keybag(diag::Keybag::Failed);

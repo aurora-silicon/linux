@@ -16,7 +16,6 @@
 #include <linux/sched/signal.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
-#include <linux/soc/apple/sleep.h>
 #include <linux/string_helpers.h>
 
 #include "tb.h"
@@ -3868,7 +3867,7 @@ static int tb_switch_sleep_cio_frames(struct tb_switch *sw)
 	if (ret)
 		return ret;
 	ret = usb4_switch_set_sleep(sw);
-	if (!ret && apple_t6050_sleep_described())
+	if (!ret)
 		msleep(TB_CIO_MACOS_HOST_AFTER_DOCK_MS);
 	return ret;
 }
@@ -4015,7 +4014,7 @@ int tb_switch_cio_pm_roles(struct tb_switch *sw)
 
 	if (!parent || tb_route(parent) || !(parent->quirks & QUIRK_NO_CLX) ||
 	    !(sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) || !tb_switch_is_usb4(parent) ||
-	    !tb_switch_is_usb4(sw) || !apple_t6050_sleep_described())
+	    !tb_switch_is_usb4(sw))
 		return 0;
 	/* TEST (sv6u3) */
 	tb_cio_test_roles_words(sw, &tb_cio_test_roles.down_was, &tb_cio_test_roles.up_was);
@@ -4053,7 +4052,7 @@ int tb_switch_suspend_cio(struct tb_switch *sw)
 	if (ret)
 		return ret;
 	if ((sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) && tb_switch_is_usb4(sw) &&
-	    !tb_route(sw) && apple_t6050_sleep_described()) {
+	    !tb_route(sw)) {
 		ret = tb_switch_cio_macos_host_state(sw);
 		if (ret)
 			return ret;
