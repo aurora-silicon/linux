@@ -1392,6 +1392,7 @@ mod tests {
         let (ssz, rsz) = (core::mem::size_of::<uapi::drm_aurora_sub_hdr>(), 40usize);
         let comp = |sampler_count| uapi::drm_aurora_pkt_compute {
             cdm_ctrl_stream_base: 0x10_0000_4000, cdm_ctrl_stream_end: 0x10_0000_8000,
+            sampler_heap: if sampler_count != 0 { 0x10_0001_0000 } else { 0 },
             sampler_count, ..Default::default()
         };
         let mut pkt = [0u8; 256];
@@ -1870,7 +1871,7 @@ mod tests {
             [att(0x40_0000_0000, 0x10_0000), att(0x40_0100_0000, 0x1000)],
         );
         let one = ring::RenderLimits { attachments: false, ..two };
-        let (cmd, full) = (ok!(decode(&list, 2, &two)), [att(0x1000, 0x1000); 17]);
+        let (cmd, full) = (ok!(decode(&list, 2, &two)), [att(0x10_0000_4000, 0x1000); 17]);
         checks!(decode(&full[..16], 16, &two).is_ok());
         eqs!(ok!(cmd.attachments.ranges.get(..cmd.attachments.count))
                 => &[(0x40_0000_0000, 0x40_0010_0000), (0x40_0100_0000, 0x40_0100_1000)],
@@ -1879,9 +1880,12 @@ mod tests {
             decode(&[], 0, &two).err() => Some(EINVAL),
             decode(&full, 17, &two).err() => Some(EINVAL));
         for a in [
-            att(0x1000, 0), att(u64::MAX, 2),
-            uapi::drm_aurora_attachment { pad: 1, ..att(0x1000, 0x1000) },
-            uapi::drm_aurora_attachment { flags: 1, ..att(0x1000, 0x1000) },
+            att(0x10_0000_4000, 0), att(u64::MAX, 2),
+            att(0x1000, 0x1000),
+            att(two.vm_end - 0x1000, 0x2000),
+            att(0xffff_fc00_0000_0000, 0x1000),
+            uapi::drm_aurora_attachment { pad: 1, ..att(0x10_0000_4000, 0x1000) },
+            uapi::drm_aurora_attachment { flags: 1, ..att(0x10_0000_4000, 0x1000) },
         ] { eqs!(decode(&[a], 1, &two).err() => Some(EINVAL)); }
     }
 
@@ -22783,6 +22787,239 @@ mod tests {
                             => consumed && drained && settled,
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_dumb_create_disabled_for_render_only_driver() {
+        use kernel::drm::driver::AllocImpl;
+        use kernel::drm::gem::DriverObject;
+
+        checks!(
+            <gem::AuroraGemData as DriverObject>::HAS_CORE_OBJECT_ARGS,
+            !<gem::AuroraGemData as DriverObject>::HAS_DUMB_BUFFERS,
+            !<gem::AuroraBo as AllocImpl>::ALLOC_OPS.has_dumb_create(),
+        );
+    }
+
+    #[test]
+    fn test_user_gpu_va_bounds_and_compact_vdm_window() {
+        use uapi::drm_aurora_pkt_compute as Comp;
+        use uapi::drm_aurora_pkt_render as Rend;
+
+        let sksm = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x6041)));
+        let classic = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
+        let tier3 = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8103)));
+
+        let good_r = Rend {
+            width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 8,
+            utile_width_px: 32, utile_height_px: 16,
+            vdm_ctrl_stream_base: cmd::COMPACT_USER_BASE + 0x1000,
+            isp_scissor_base: 0x10_1000_1000,
+            isp_dbias_base: 0x10_1000_2000,
+            isp_oclqry_base: 0x10_1000_3000,
+            depth_base: 0x10_2000_0000,
+            depth_comp_base: 0x10_2100_0000,
+            stencil_base: 0x10_2200_0000,
+            stencil_comp_base: 0x10_2300_0000,
+            sampler_heap: 0x10_2400_0000,
+            sampler_count: 4,
+            ..Default::default()
+        };
+        for lim in [&sksm, &classic, &tier3] {
+            checks!(pkt_decode_render(&good_r, lim).is_ok());
+        }
+
+        /* TTB1 addresses and out-of-range user VAs must be rejected on every render VA field. */
+        let ttb1_42 = 0xffff_fc00_0000_0000u64;
+        let ttb1_39 = 0xffff_ff80_0000_0000u64;
+        let fields: [fn(&mut Rend, u64); 9] = [
+            |r, va| r.vdm_ctrl_stream_base = va,
+            |r, va| r.isp_scissor_base = va,
+            |r, va| r.isp_dbias_base = va,
+            |r, va| r.isp_oclqry_base = va,
+            |r, va| r.depth_base = va,
+            |r, va| r.depth_comp_base = va,
+            |r, va| r.stencil_base = va,
+            |r, va| r.stencil_comp_base = va,
+            |r, va| { r.sampler_heap = va; r.sampler_count = 1; },
+        ];
+        for (lim, ttb1) in [(&sksm, ttb1_42), (&classic, ttb1_42), (&tier3, ttb1_39)] {
+            for set in fields {
+                for bad_va in [
+                    0x1000u64, lim.vm_end, lim.vm_end + 0x4000, ttb1, ttb1 + 0x2000_0000,
+                ] {
+                    let mut r = good_r;
+                    set(&mut r, bad_va);
+                    eqs!(pkt_decode_render(&r, lim).err() => Some(EINVAL));
+                }
+            }
+        }
+
+        /* Compact-VA bounds on VDM: non-Tier-3 requires [COMPACT_USER_BASE, +VDM_OFFSET_LIMIT). */
+        let vdm_low = Rend { vdm_ctrl_stream_base: 0x0200_0000, ..good_r };
+        let vdm_just_below = Rend { vdm_ctrl_stream_base: cmd::COMPACT_USER_BASE - 4, ..good_r };
+        let vdm_at_base = Rend { vdm_ctrl_stream_base: cmd::COMPACT_USER_BASE, ..good_r };
+        let vdm_max_ok = Rend {
+            vdm_ctrl_stream_base: cmd::COMPACT_USER_BASE + ring::VDM_OFFSET_LIMIT - 4, ..good_r
+        };
+        let vdm_overflow = Rend {
+            vdm_ctrl_stream_base: cmd::COMPACT_USER_BASE + ring::VDM_OFFSET_LIMIT, ..good_r
+        };
+        for lim in [&sksm, &classic] {
+            eqs!(
+                pkt_decode_render(&vdm_low, lim).err() => Some(EINVAL),
+                pkt_decode_render(&vdm_just_below, lim).err() => Some(EINVAL),
+                pkt_decode_render(&vdm_overflow, lim).err() => Some(EINVAL),
+            );
+            checks!(
+                pkt_decode_render(&vdm_at_base, lim).is_ok(),
+                pkt_decode_render(&vdm_max_ok, lim).is_ok(),
+            );
+        }
+        /* Tier 3 encodes full 64-bit VDM VAs without compact_va(), so low user VAs are valid. */
+        checks!(pkt_decode_render(&vdm_low, &tier3).is_ok());
+
+        /* Alignment on isp_dbias_base (4B Classic/Tier3, 8B SKSM) and
+         * isp_oclqry_base (16B Classic, 8B SKSM/Tier3). */
+        let dbias4 = Rend { isp_dbias_base: 0x10_1000_2004, ..good_r };
+        let dbias2 = Rend { isp_dbias_base: 0x10_1000_2002, ..good_r };
+        let ocl8 = Rend { isp_oclqry_base: 0x10_1000_3008, ..good_r };
+        let ocl4 = Rend { isp_oclqry_base: 0x10_1000_3004, ..good_r };
+        checks!(
+            pkt_decode_render(&dbias4, &classic).is_ok(),
+            pkt_decode_render(&dbias4, &tier3).is_ok(),
+            pkt_decode_render(&ocl8, &sksm).is_ok(),
+            pkt_decode_render(&ocl8, &tier3).is_ok(),
+        );
+        eqs!(
+            pkt_decode_render(&dbias4, &sksm).err() => Some(EINVAL),
+            pkt_decode_render(&dbias2, &classic).err() => Some(EINVAL),
+            pkt_decode_render(&ocl8, &classic).err() => Some(EINVAL),
+            pkt_decode_render(&ocl4, &sksm).err() => Some(EINVAL),
+            pkt_decode_render(&ocl4, &tier3).err() => Some(EINVAL),
+        );
+
+        /* (sampler_heap == 0) == (sampler_count == 0) on both render and compute. */
+        let r_heap_no_cnt = Rend { sampler_heap: 0x10_2400_0000, sampler_count: 0, ..good_r };
+        let r_cnt_no_heap = Rend { sampler_heap: 0, sampler_count: 2, ..good_r };
+        eqs!(
+            pkt_decode_render(&r_heap_no_cnt, &sksm).err() => Some(EINVAL),
+            pkt_decode_render(&r_cnt_no_heap, &sksm).err() => Some(EINVAL),
+        );
+
+        let good_c = Comp {
+            cdm_ctrl_stream_base: 0x10_0000_4000,
+            cdm_ctrl_stream_end: 0x10_0000_8000,
+            sampler_heap: 0x10_0001_0000,
+            sampler_count: 4,
+            ..Default::default()
+        };
+        for lim in [&sksm, &classic, &tier3] {
+            checks!(pkt_decode_compute(&good_c, lim).is_ok());
+        }
+        for (lim, ttb1) in [(&sksm, ttb1_42), (&classic, ttb1_42), (&tier3, ttb1_39)] {
+            for bad_c in [
+                Comp { cdm_ctrl_stream_base: ttb1, cdm_ctrl_stream_end: ttb1 + 0x100, ..good_c },
+                Comp {
+                    cdm_ctrl_stream_base: lim.vm_end - 0x100,
+                    cdm_ctrl_stream_end: lim.vm_end + 4,
+                    ..good_c
+                },
+                Comp { cdm_ctrl_stream_base: 0x1000, cdm_ctrl_stream_end: 0x8000, ..good_c },
+                Comp { sampler_heap: ttb1, sampler_count: 1, ..good_c },
+                Comp { sampler_heap: lim.vm_end, sampler_count: 1, ..good_c },
+                Comp { sampler_heap: 0x10_0001_0000, sampler_count: 0, ..good_c },
+                Comp { sampler_heap: 0, sampler_count: 1, ..good_c },
+            ] {
+                eqs!(pkt_decode_compute(&bad_c, lim).err() => Some(EINVAL));
+            }
+            let at_end = Comp {
+                cdm_ctrl_stream_base: lim.vm_end - 4,
+                cdm_ctrl_stream_end: lim.vm_end,
+                ..good_c
+            };
+            checks!(pkt_decode_compute(&at_end, lim).is_ok());
+        }
+        /* Tier 3 allows base == end, but base == vm_end must still be rejected. */
+        eqs!(
+            pkt_decode_compute(&Comp {
+                cdm_ctrl_stream_base: tier3.vm_end,
+                cdm_ctrl_stream_end: tier3.vm_end,
+                ..good_c
+            }, &tier3).err() => Some(EINVAL),
+        );
+
+        /* QUEUE_CREATE usc_exec_base 4 GiB alignment and [vm_start, vm_end) window bounds. */
+        let win = file::USC_WINDOW_SIZE;
+        for lim in [&sksm, &classic, &tier3] {
+            let max_ok = (lim.vm_end - win) & !(win - 1);
+            checks!(
+                file::usc_exec_base_valid(0x11_0000_0000, lim.vm_start, lim.vm_end),
+                file::usc_exec_base_valid(max_ok, lim.vm_start, lim.vm_end),
+                !file::usc_exec_base_valid(0, lim.vm_start, lim.vm_end),
+                !file::usc_exec_base_valid(0x11_0000_4000, lim.vm_start, lim.vm_end),
+                !file::usc_exec_base_valid(max_ok + 0x4000, lim.vm_start, lim.vm_end),
+                !file::usc_exec_base_valid(max_ok + win, lim.vm_start, lim.vm_end),
+                !file::usc_exec_base_valid(
+                    lim.vm_end - u64::from(u32::MAX), lim.vm_start, lim.vm_end,
+                ),
+                !file::usc_exec_base_valid(lim.vm_end, lim.vm_start, lim.vm_end),
+                !file::usc_exec_base_valid(ttb1_42, lim.vm_start, lim.vm_end),
+                !file::usc_exec_base_valid(u64::MAX - 0x1000, lim.vm_start, lim.vm_end),
+            );
+        }
+
+        /* Ray-query intersection_pool and intersection_default_program VA bounds & TTB1 guard. */
+        let decode_comp_ray = |q: &uapi::drm_aurora_ray_query, lim: &ring::RenderLimits| {
+            let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+            let csz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
+            let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
+            let qsz = core::mem::size_of::<uapi::drm_aurora_ray_query>();
+            let total = hsz + csz + ssz + qsz;
+            let mut buf = [0u8; 256];
+            let mut o = put_pod(
+                &mut buf, 0,
+                &pkt_hdr(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16, total),
+            );
+            o = put_pod(&mut buf, o, &good_c);
+            o = put_pod(&mut buf, o, &uapi::drm_aurora_sub_hdr {
+                type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY as u16,
+                count: 1,
+                size_bytes: (ssz + qsz) as u32,
+            });
+            let end = put_pod(&mut buf, o, q);
+            ring::decode_packet(&buf[..end], lim, None).map(|_| ())
+        };
+        let good_rq = mesa_ray_query(0x0130_0000_6001_0070, 0x10_0040_0000);
+        checks!(
+            decode_comp_ray(&good_rq, &sksm).is_ok(),
+            decode_comp_ray(&good_rq, &classic).is_ok(),
+        );
+        for lim in [&sksm, &classic] {
+            for bad_rq in [
+                uapi::drm_aurora_ray_query { intersection_pool: lim.vm_end, ..good_rq },
+                uapi::drm_aurora_ray_query {
+                    intersection_pool: lim.vm_end - 0x4000,
+                    intersection_pool_bytes: 0x8000,
+                    ..good_rq
+                },
+                uapi::drm_aurora_ray_query { intersection_pool: ttb1_42, ..good_rq },
+                uapi::drm_aurora_ray_query {
+                    intersection_default_program: ttb1_42 + 0x20_0000_0000, ..good_rq
+                },
+                uapi::drm_aurora_ray_query {
+                    intersection_default_program: (1u64 << 63) | 0x100_1002_0000, ..good_rq
+                },
+                uapi::drm_aurora_ray_query {
+                    intersection_default_program: lim.vm_end, ..good_rq
+                },
+                uapi::drm_aurora_ray_query {
+                    intersection_default_program: 0x1000, ..good_rq
+                },
+            ] {
+                eqs!(decode_comp_ray(&bad_rq, lim).err() => Some(EINVAL));
             }
         }
     }

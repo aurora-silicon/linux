@@ -97,12 +97,18 @@ const _: () = {
     assert!(G18_RENDER_RESOURCES_SIZE == 80);
 };
 
+/// 39-bit offset window above [`crate::cmd::COMPACT_USER_BASE`] encoded by VDM register `0x1c880`.
+pub(crate) const VDM_OFFSET_LIMIT: u64 = 1 << 39;
+
 /// What a render or compute packet may ask of the chip (stock `g17/command.rs:850-880` and
 /// `1012-1020` for SKSM, `g16/command.rs:1260-1290` and `1413-1421` for Classic).
 #[derive(Clone, Copy)]
 pub(crate) struct RenderLimits {
     /// Tile buffer bytes a utile may use: sample size x utile area x samples.
     pub(crate) max_tile_buffer: u32,
+    /// User GPU virtual address range `[vm_start, vm_end)` for this chip.
+    pub(crate) vm_start: u64,
+    pub(crate) vm_end: u64,
     /// 8 samples per pixel (M5).
     pub(crate) samples8: bool,
     /// Classic: the ISP scissor base is 4-byte aligned, `ppp_ctrl`, `zls_ctrl` and
@@ -185,6 +191,8 @@ impl RenderLimits {
         };
         Self {
             max_tile_buffer: spec.max_tile_buffer_bytes,
+            vm_start: spec.vm_start,
+            vm_end: spec.vm_end,
             samples8: spec.has_flag(crate::chip::CHIP_F_SAMPLES8),
             classic: spec.cmd_abi == crate::chip::CmdAbi::Classic,
             scratch_va: spec.is_tier3().then_some((spec.vm_start, spec.vm_end)),
@@ -239,6 +247,29 @@ impl RenderLimits {
         self.render_flags & SPLIT_EMPTY_TILES != 0
     }
 
+    #[inline]
+    fn in_user_va(&self, va: u64) -> bool {
+        va >= self.vm_start && va < self.vm_end
+    }
+
+    #[inline]
+    fn opt_user_va(&self, va: u64) -> bool {
+        va == 0 || self.in_user_va(va)
+    }
+
+    #[inline]
+    fn vdm_va_ok(&self, va: u64) -> bool {
+        if !self.in_user_va(va) {
+            return false;
+        }
+        if self.scratch_va.is_none() {
+            va >= crate::cmd::COMPACT_USER_BASE
+                && va - crate::cmd::COMPACT_USER_BASE < VDM_OFFSET_LIMIT
+        } else {
+            true
+        }
+    }
+
     fn check(&self, r: &uapi::drm_aurora_pkt_render) -> Result {
         let samples_ok = matches!(r.samples, 1 | 2 | 4) || (self.samples8 && r.samples == 8);
         let utile_ok = matches!(
@@ -256,14 +287,31 @@ impl RenderLimits {
             self.max_tile_buffer
         };
         let scissor_align = if self.classic { 3 } else { 7 };
+        let oclqry_align = if self.classic && self.scratch_va.is_none() {
+            15
+        } else {
+            7
+        };
         if !samples_ok
             || !utile_ok
             || r.layers == 0
             || tile_buffer > u64::from(max_tile_buffer)
             || r.vdm_ctrl_stream_base == 0
             || r.vdm_ctrl_stream_base & 3 != 0
+            || !self.vdm_va_ok(r.vdm_ctrl_stream_base)
             || r.isp_scissor_base == 0
             || r.isp_scissor_base & scissor_align != 0
+            || !self.in_user_va(r.isp_scissor_base)
+            || !self.opt_user_va(r.isp_dbias_base)
+            || r.isp_dbias_base & scissor_align != 0
+            || !self.opt_user_va(r.isp_oclqry_base)
+            || r.isp_oclqry_base & oclqry_align != 0
+            || !self.opt_user_va(r.depth_base)
+            || !self.opt_user_va(r.depth_comp_base)
+            || !self.opt_user_va(r.stencil_base)
+            || !self.opt_user_va(r.stencil_comp_base)
+            || (r.sampler_heap == 0) != (r.sampler_count == 0)
+            || !self.opt_user_va(r.sampler_heap)
         {
             return Err(EINVAL);
         }
@@ -311,9 +359,35 @@ impl RenderLimits {
             || base & 3 != 0
             || end & 3 != 0
             || empty_bad
+            || !self.in_user_va(base)
+            || end > self.vm_end
             || (self.classic && end - base > 1 << 31)
+            || (c.sampler_heap == 0) != (c.sampler_count == 0)
+            || !self.opt_user_va(c.sampler_heap)
         {
             return Err(EINVAL);
+        }
+        Ok(())
+    }
+
+    /// Bound ray-query intersection pool and default program VAs to `[vm_start, vm_end)`
+    /// and reject TTB1 addresses (`bit 63` set).
+    fn check_ray_tables(&self, t: &rt::Tables) -> Result {
+        if !t.enabled() {
+            return Ok(());
+        }
+        let end = t.pool.checked_add(t.pool_bytes).ok_or(EINVAL)?;
+        if t.pool < self.vm_start || end > self.vm_end {
+            return Err(EINVAL);
+        }
+        if t.default_program != 0 {
+            let code = t.default_program & 0x0000_ffff_ffff_ffff;
+            if (t.default_program & (1u64 << 63)) != 0
+                || code < self.vm_start
+                || code.checked_add(64).is_none_or(|e| e > self.vm_end)
+            {
+                return Err(EINVAL);
+            }
         }
         Ok(())
     }
@@ -324,6 +398,8 @@ impl RenderLimits {
     /// An M5-like chip, for tests.
     pub(crate) const KUNIT: Self = Self {
         max_tile_buffer: 65536,
+        vm_start: 0x0000_0000_0000_4000,
+        vm_end: 0x0000_02ff_fff8_0000,
         samples8: true,
         classic: false,
         scratch_va: None,
@@ -577,6 +653,8 @@ fn decode_attachments(
     pay_off: usize,
     pay_len: usize,
     count: u16,
+    vm_start: u64,
+    vm_end: u64,
 ) -> Result<Attachments> {
     let count = usize::from(count);
     if count == 0 || count > MAX_ATTACHMENTS || pay_len != count * ATTACHMENT_SIZE {
@@ -590,7 +668,7 @@ fn decode_attachments(
         let a: uapi::drm_aurora_attachment =
             read_pod(pkt, pay_off + i * ATTACHMENT_SIZE).ok_or(EINVAL)?;
         let end = a.pointer.checked_add(a.size).ok_or(EINVAL)?;
-        if a.pad != 0 || a.flags != 0 || a.size == 0 {
+        if a.pad != 0 || a.flags != 0 || a.size == 0 || a.pointer < vm_start || end > vm_end {
             return Err(EINVAL);
         }
         *range = (a.pointer, end);
@@ -848,7 +926,9 @@ pub(crate) fn decode_packet_into(
                 if is_compute && usize::from(sub.count) > crate::cmd::G17P_MCACHE_MAX_RANGES {
                     return Err(EINVAL);
                 }
-                out.attachments = decode_attachments(pkt, pay_off, pay_len, sub.count)?;
+                out.attachments = decode_attachments(
+                    pkt, pay_off, pay_len, sub.count, limits.vm_start, limits.vm_end,
+                )?;
                 if is_compute {
                     for &(start, end) in &out.attachments.ranges[..out.attachments.count] {
                         let sl = start / 0x80;
@@ -911,12 +991,15 @@ pub(crate) fn decode_packet_into(
                     read_pod(pkt, pay_off + i * rt::RAY_QUERY_SIZE).ok_or(EINVAL)
                 };
                 if compute {
-                    out.compute_ray = rt::ComputeRay::new(&entry(0)?, limits.ray)?;
+                    let ray = rt::ComputeRay::new(&entry(0)?, limits.ray)?;
+                    limits.check_ray_tables(&ray.tables)?;
+                    out.compute_ray = ray;
                 } else {
-                    out.render_ray = [
-                        rt::StageRay::new(&entry(0)?, limits.ray)?,
-                        rt::StageRay::new(&entry(1)?, limits.ray)?,
-                    ];
+                    let r0 = rt::StageRay::new(&entry(0)?, limits.ray)?;
+                    let r1 = rt::StageRay::new(&entry(1)?, limits.ray)?;
+                    limits.check_ray_tables(&r0.tables)?;
+                    limits.check_ray_tables(&r1.tables)?;
+                    out.render_ray = [r0, r1];
                 }
                 out.has_ray = true;
             }
