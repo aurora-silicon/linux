@@ -358,8 +358,20 @@ static int __spmi_raw_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid, u16 para
 			apple_spmi_irq_ack_raw(spmi, spmi->num_irqs);
 			/* Flush posted writes before synchronizing any in-flight IRQ. */
 			readl(spmi->regs + spmi->hw->status);
-			if (READ_ONCE(spmi->notify_irq) && spmi->irq > 0)
+			if (READ_ONCE(spmi->notify_irq) && spmi->irq > 0) {
 				apple_spmi_irq_sync(spmi->irq);
+				/*
+				 * Chained flow handlers run in hardirq context
+				 * without setting IRQD_IRQ_INPROGRESS and Apple
+				 * AIC lacks IRQCHIP_STATE_ACTIVE, so
+				 * synchronize_irq() alone cannot join a peer CPU
+				 * still inside apple_spmi_irq_handler(). Wait an
+				 * RCU grace period before reinit_completion() so
+				 * a stale notify completion cannot wake the next
+				 * command prematurely.
+				 */
+				synchronize_rcu();
+			}
 		}
 		spmi->prev_fail = false;
 	}
@@ -2097,6 +2109,115 @@ static void apple_spmi_gen1_prev_fail_flush_sync_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ctx->saw_notify_ack);
 }
 
+struct apple_spmi_prev_fail_rcu_ctx {
+	struct apple_spmi *spmi;
+	int target_irq;
+	call_single_data_t csd;
+	atomic_t handler_entered;
+	atomic_t handler_exited;
+	unsigned int sync_calls;
+};
+
+static void apple_spmi_test_prev_fail_ipi(void *data)
+{
+	struct apple_spmi_prev_fail_rcu_ctx *ctx = data;
+	u64 deadline;
+
+	atomic_set_release(&ctx->handler_entered, 1);
+	deadline = ktime_get_mono_fast_ns() + 5ULL * NSEC_PER_MSEC;
+	while (ktime_get_mono_fast_ns() < deadline)
+		cpu_relax();
+	/* Simulate a stale chained notify handler completing fifo_rx on a peer CPU. */
+	complete(&ctx->spmi->fifo_rx);
+	atomic_set_release(&ctx->handler_exited, 1);
+}
+
+static void apple_spmi_test_prev_fail_sync_stub(unsigned int irq)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_spmi_prev_fail_rcu_ctx *ctx = test ? test->priv : NULL;
+
+	if (!ctx || (int)irq != ctx->target_irq) {
+		synchronize_irq(irq);
+		return;
+	}
+	/* Mirror synchronize_irq() returning immediately on a chained flow handler. */
+	ctx->sync_calls++;
+}
+
+static void apple_spmi_gen1_prev_fail_drains_inflight_rcu_test(struct kunit *test)
+{
+	struct apple_spmi_prev_fail_rcu_ctx *ctx;
+	struct spmi_controller *ctrl;
+	struct apple_spmi *spmi;
+	u32 *regs;
+	unsigned int cpu, other_cpu = nr_cpu_ids;
+	u64 deadline;
+	u8 buf[1] = {};
+	int ret;
+
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "requires >= 2 online CPUs for cross-CPU hardirq drain test");
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctrl = apple_spmi_test_alloc_ctrl(test, &regs);
+	spmi = spmi_controller_get_drvdata(ctrl);
+
+	regs[apple_spmi_gen1.status / 4] = apple_spmi_gen1.rx_empty;
+	spmi->irq = 780;
+	WRITE_ONCE(spmi->notify_irq, true);
+	spmi->prev_fail = true;
+
+	ctx->spmi = spmi;
+	ctx->target_irq = spmi->irq;
+	INIT_CSD(&ctx->csd, apple_spmi_test_prev_fail_ipi, ctx);
+	test->priv = ctx;
+	kunit_activate_static_stub(test, apple_spmi_irq_sync,
+				   apple_spmi_test_prev_fail_sync_stub);
+
+	migrate_disable();
+	for_each_online_cpu(cpu) {
+		if (cpu != smp_processor_id()) {
+			other_cpu = cpu;
+			break;
+		}
+	}
+	if (other_cpu >= nr_cpu_ids) {
+		migrate_enable();
+		kunit_skip(test, "no peer online CPU found");
+	}
+
+	ret = smp_call_function_single_async(other_cpu, &ctx->csd);
+	if (ret) {
+		migrate_enable();
+		KUNIT_FAIL_AND_ABORT(test, "smp_call_function_single_async failed: %d", ret);
+	}
+
+	deadline = ktime_get_mono_fast_ns() + 500ULL * NSEC_PER_MSEC;
+	while (!atomic_read_acquire(&ctx->handler_entered) &&
+	       ktime_get_mono_fast_ns() < deadline)
+		cpu_relax();
+
+	/*
+	 * Must drain the peer-CPU hardirq completion via synchronize_rcu()
+	 * before reinit_completion(&spmi->fifo_rx), returning -ETIMEDOUT
+	 * instead of waking prematurely with -EIO on an empty RX FIFO.
+	 */
+	ret = spmi_read_cmd(ctrl, SPMI_CMD_READ, 1, 0, buf, 1);
+
+	deadline = ktime_get_mono_fast_ns() + 500ULL * NSEC_PER_MSEC;
+	while (!atomic_read_acquire(&ctx->handler_exited) &&
+	       ktime_get_mono_fast_ns() < deadline)
+		cpu_relax();
+	migrate_enable();
+
+	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->sync_calls, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->handler_entered), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->handler_exited), 1);
+}
+
 struct apple_spmi_fw_pm_ctx {
 	unsigned int resume_calls;
 	bool saw_irqs_disabled;
@@ -2206,6 +2327,7 @@ static struct kunit_case apple_spmi_test_cases[] = {
 	KUNIT_CASE(apple_spmi_irq_handler_notify_parked_test),
 	KUNIT_CASE(apple_spmi_irq_handler_gen4_notify_ack_test),
 	KUNIT_CASE(apple_spmi_gen1_prev_fail_flush_sync_test),
+	KUNIT_CASE(apple_spmi_gen1_prev_fail_drains_inflight_rcu_test),
 	KUNIT_CASE(apple_spmi_restore_noirq_unparks_and_drains_test),
 	KUNIT_CASE(apple_spmi_fifo_lock_guards_test),
 	{}
