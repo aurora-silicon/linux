@@ -97,31 +97,65 @@ static void brcmf_fwvid_drain_drvr_list(enum brcmf_fwvendor fwvid)
 }
 #endif
 
-#if IS_MODULE(CONFIG_BRCMFMAC)
-static int brcmf_fwvid_request_module(enum brcmf_fwvendor fwvid)
+#define BRCMF_FWVID_REG_TIMEOUT (10 * HZ)
+
+#if IS_MODULE(CONFIG_BRCMFMAC) || \
+	(IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
+	 !defined(MODULE))
+static int brcmf_fwvid_load_and_wait(const char *name,
+				     struct completion *reg_done,
+				     int (*req_fn)(const char *name),
+				     unsigned long timeout)
 {
+	long wait_ret;
 	int ret;
 
-	if (!fwvid_list[fwvid].vmod) {
-		struct completion *reg_done = &fwvid_list[fwvid].reg_done;
+	lockdep_assert_held(&fwvid_list_lock);
+	mutex_unlock(&fwvid_list_lock);
 
-		mutex_unlock(&fwvid_list_lock);
-
-		ret = request_module("brcmfmac-%s", fwvid_list[fwvid].name);
-		if (ret)
-			goto fail;
-
-		ret = wait_for_completion_interruptible(reg_done);
-		if (ret)
-			goto fail;
-
-		mutex_lock(&fwvid_list_lock);
+	ret = req_fn(name);
+	if (ret) {
+		if (ret > 0)
+			ret = -ENOENT;
+		goto fail;
 	}
+
+	wait_ret = wait_for_completion_interruptible_timeout(reg_done, timeout);
+	if (wait_ret == 0) {
+		ret = -ETIMEDOUT;
+		goto fail;
+	}
+	if (wait_ret < 0) {
+		ret = (int)wait_ret;
+		goto fail;
+	}
+
+	mutex_lock(&fwvid_list_lock);
 	return 0;
 
 fail:
-	brcmf_err("mod=%s: failed %d\n", fwvid_list[fwvid].name, ret);
+	brcmf_err("mod=%s: failed %d\n", name, ret);
 	return ret;
+}
+#endif
+
+#if IS_MODULE(CONFIG_BRCMFMAC)
+static int brcmf_fwvid_modprobe(const char *name)
+{
+	return request_module("brcmfmac-%s", name);
+}
+
+static int brcmf_fwvid_request_module(enum brcmf_fwvendor fwvid)
+{
+	lockdep_assert_held(&fwvid_list_lock);
+
+	if (!fwvid_list[fwvid].vmod)
+		return brcmf_fwvid_load_and_wait(fwvid_list[fwvid].name,
+						 &fwvid_list[fwvid].reg_done,
+						 brcmf_fwvid_modprobe,
+						 BRCMF_FWVID_REG_TIMEOUT);
+
+	return 0;
 }
 
 int brcmf_fwvid_register_vendor(enum brcmf_fwvendor fwvid, struct module *vmod,
@@ -189,9 +223,13 @@ static inline int brcmf_fwvid_request_module(enum brcmf_fwvendor fwvid)
 
 int brcmf_fwvid_attach(struct brcmf_pub *drvr)
 {
-	enum brcmf_fwvendor fwvid = drvr->bus_if->fwvid;
+	enum brcmf_fwvendor fwvid;
 	int ret;
 
+	if (!drvr || !drvr->bus_if)
+		return -EINVAL;
+
+	fwvid = drvr->bus_if->fwvid;
 	if (!brcmf_fwvid_is_valid(fwvid))
 		return -ERANGE;
 
@@ -200,9 +238,19 @@ int brcmf_fwvid_attach(struct brcmf_pub *drvr)
 
 	mutex_lock(&fwvid_list_lock);
 
+	if (drvr->vops) {
+		mutex_unlock(&fwvid_list_lock);
+		return -EBUSY;
+	}
+
 	ret = brcmf_fwvid_request_module(fwvid);
 	if (ret)
 		return ret;
+
+	if (drvr->vops) {
+		mutex_unlock(&fwvid_list_lock);
+		return -EBUSY;
+	}
 
 	if (!fwvid_list[fwvid].vops) {
 		mutex_unlock(&fwvid_list_lock);
@@ -219,7 +267,12 @@ int brcmf_fwvid_attach(struct brcmf_pub *drvr)
 
 void brcmf_fwvid_detach(struct brcmf_pub *drvr)
 {
-	enum brcmf_fwvendor fwvid = drvr->bus_if->fwvid;
+	enum brcmf_fwvendor fwvid;
+
+	if (!drvr || !drvr->bus_if)
+		return;
+
+	fwvid = drvr->bus_if->fwvid;
 
 	if (!brcmf_fwvid_is_valid(fwvid))
 		return;
@@ -522,11 +575,118 @@ static void brcmf_fwvid_drain_concurrent_detach_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ctx->tdev3->released);
 }
 
+static struct completion *brcmf_fwvid_test_complete_target;
+
+static int brcmf_fwvid_test_req_pos_status(const char *name)
+{
+	return 256;
+}
+
+static int brcmf_fwvid_test_req_neg_errno(const char *name)
+{
+	return -ENOMEM;
+}
+
+static int brcmf_fwvid_test_req_no_complete(const char *name)
+{
+	return 0;
+}
+
+static int brcmf_fwvid_test_req_completes(const char *name)
+{
+	complete_all(brcmf_fwvid_test_complete_target);
+	return 0;
+}
+
+static void brcmf_fwvid_load_wait_and_guards_test(struct kunit *test)
+{
+	struct completion done;
+	struct brcmf_fwvid_test_dev *tdev;
+	struct brcmf_bus *bus;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+	drvr->bus_if = bus;
+	ifp->drvr = drvr;
+
+	/* Positive request_module() wait status must normalize to -ENOENT. */
+	init_completion(&done);
+	mutex_lock(&fwvid_list_lock);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fwvid_load_and_wait("wcc", &done,
+						  brcmf_fwvid_test_req_pos_status,
+						  msecs_to_jiffies(20)),
+			-ENOENT);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&fwvid_list_lock));
+
+	/* Negative request_module() errno must pass through unchanged. */
+	init_completion(&done);
+	mutex_lock(&fwvid_list_lock);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fwvid_load_and_wait("wcc", &done,
+						  brcmf_fwvid_test_req_neg_errno,
+						  msecs_to_jiffies(20)),
+			-ENOMEM);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&fwvid_list_lock));
+
+	/* Missing vendor registration completion must time out with -ETIMEDOUT. */
+	init_completion(&done);
+	mutex_lock(&fwvid_list_lock);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fwvid_load_and_wait("wcc", &done,
+						  brcmf_fwvid_test_req_no_complete,
+						  msecs_to_jiffies(20)),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&fwvid_list_lock));
+
+	/* Completed registration succeeds and returns with fwvid_list_lock held. */
+	init_completion(&done);
+	brcmf_fwvid_test_complete_target = &done;
+	mutex_lock(&fwvid_list_lock);
+	KUNIT_ASSERT_EQ(test,
+			brcmf_fwvid_load_and_wait("wcc", &done,
+						  brcmf_fwvid_test_req_completes,
+						  msecs_to_jiffies(200)),
+			0);
+	KUNIT_EXPECT_TRUE(test, mutex_is_locked(&fwvid_list_lock));
+	mutex_unlock(&fwvid_list_lock);
+	brcmf_fwvid_test_complete_target = NULL;
+
+	/* NULL drvr/bus_if guards and NULL vops in brcmf_fwvid_feat_attach(). */
+	KUNIT_EXPECT_EQ(test, brcmf_fwvid_attach(NULL), -EINVAL);
+	drvr->bus_if = NULL;
+	KUNIT_EXPECT_EQ(test, brcmf_fwvid_attach(drvr), -EINVAL);
+	brcmf_fwvid_detach(NULL);
+	brcmf_fwvid_detach(drvr);
+	drvr->vops = NULL;
+	brcmf_fwvid_feat_attach(ifp);
+
+	/* Double brcmf_fwvid_attach() must return -EBUSY without corrupting drvr_list. */
+	tdev = brcmf_fwvid_test_alloc_dev(test, "fwvid-double-attach");
+	drvr->bus_if = bus;
+	bus->fwvid = BRCMF_FWVENDOR_WCC;
+	bus->dev = &tdev->dev;
+	KUNIT_ASSERT_EQ(test, brcmf_fwvid_attach(drvr), 0);
+	KUNIT_EXPECT_EQ(test, brcmf_fwvid_attach(drvr), -EBUSY);
+	brcmf_fwvid_detach(drvr);
+	KUNIT_EXPECT_TRUE(test,
+			  list_empty(&fwvid_list[BRCMF_FWVENDOR_WCC].drvr_list));
+	put_device(&tdev->dev);
+	KUNIT_EXPECT_TRUE(test, tdev->released);
+}
+
 static struct kunit_case brcmf_fwvid_test_cases[] = {
 	KUNIT_CASE(brcmf_fwvid_bounds_and_vendor_name_test),
 	KUNIT_CASE(brcmf_fwvid_null_vops_rejected_test),
 	KUNIT_CASE(brcmf_fwvid_attach_detach_idempotent_test),
 	KUNIT_CASE(brcmf_fwvid_drain_concurrent_detach_test),
+	KUNIT_CASE(brcmf_fwvid_load_wait_and_guards_test),
 	{}
 };
 

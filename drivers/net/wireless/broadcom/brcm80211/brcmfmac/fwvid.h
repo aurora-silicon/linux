@@ -35,7 +35,7 @@ static inline void brcmf_fwvid_feat_attach(struct brcmf_if *ifp)
 {
 	const struct brcmf_fwvid_ops *vops = ifp->drvr->vops;
 
-	if (!vops->feat_attach)
+	if (!vops || !vops->feat_attach)
 		return;
 
 	vops->feat_attach(ifp);
