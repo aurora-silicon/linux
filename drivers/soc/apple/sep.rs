@@ -425,6 +425,11 @@ struct SepData {
     /// The enclave didn't answer a sleep request or a wake this boot: no deep sleep until a
     /// reboot, as a commit over a running enclave resets the SoC.
     sleep_unanswered: Atomic<bool>,
+    /// A key-store, Touch ID, boot-policy or control request got no answer this boot, so a deep
+    /// sleep asks first whether the enclave still answers.
+    left_unanswered: Atomic<bool>,
+    /// The enclave answered a NOP at bring-up.
+    nop_answered: Atomic<bool>,
 
     #[pin]
     ool_xarm: Mutex<Option<OolPair>>,
@@ -1139,6 +1144,8 @@ impl SepData {
                 sleep_rx_held: Atomic::new(false),
                 sleep_at_suspend: Atomic::new(false),
                 sleep_unanswered: Atomic::new(false),
+                left_unanswered: Atomic::new(false),
+                nop_answered: Atomic::new(false),
                 ool_xarm <- new_mutex!(Some(ool_xarm)),
                 ool_sbio <- new_mutex!(Some(ool_sbio)),
                 ool_sks <- new_mutex!(Some(ool_sks)),

@@ -51,6 +51,7 @@ impl SepData {
                 break (Err(ECANCELED), control::EntropyEnd::Abandoned);
             }
             if remaining == 0 {
+                self.left_unanswered.store(true, Relaxed);
                 break (Err(ETIMEDOUT), control::EntropyEnd::TimedOut);
             }
             // A reply wait sleeps uninterruptibly: with a signal pending an

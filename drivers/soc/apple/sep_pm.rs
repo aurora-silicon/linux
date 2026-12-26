@@ -227,6 +227,23 @@ impl SepData {
         }
     }
 
+    /// Before a deep sleep, with nothing suspended yet: whether the enclave stopped answering.
+    pub(crate) fn silent_before_sleep(&self) -> bool {
+        let silent = pm::silent(
+            self.left_unanswered.load(Relaxed),
+            self.nop_answered.load(Relaxed),
+            self.sleep_gate(),
+            || !pm::unanswered(&self.control_request(&proto::op_nop(0))),
+        );
+        if silent {
+            dev_warn_ratelimited!(
+                self.dev,
+                "the enclave left a request unanswered and doesn't answer now either: no deep sleep\n"
+            );
+        }
+        silent
+    }
+
     /// Whether the enclave takes messages: its receive FIFO drains within `MAILBOX_DRAIN_MS`. A
     /// FIFO that stays full means it stopped reading, and a sleep request would only time out.
     pub(crate) fn mailbox_drains(&self) -> bool {

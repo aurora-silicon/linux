@@ -656,6 +656,7 @@ impl SepData {
         };
         let Some(outcome) = outcome else {
             rx.end();
+            self.left_unanswered.store(true, Relaxed);
             return Ok((Outcome::NoReply, KVec::new()));
         };
         let reply = rx.take_reply();
