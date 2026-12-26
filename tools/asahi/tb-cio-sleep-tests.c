@@ -769,6 +769,11 @@ static void tb_dp_relink_replay(struct tb *t)
 	assert(tb.lock);
 	dp_relink_replays++;
 }
+
+static void tb_free_offline_retimers(struct tb_switch *s)
+{
+	assert(tb.lock);
+}
 /* ACTUAL_CM */
 /* ACTUAL_TB */
 static int pre_activate(struct tb_tunnel *t)

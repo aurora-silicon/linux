@@ -4811,6 +4811,21 @@ static void tb_free_unplugged_xdomains_sw(struct tb_switch *sw)
 	}
 }
 
+static void tb_free_offline_retimers(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	if (!sw)
+		return;
+
+	tb_switch_for_each_port(sw, port) {
+		if (port->usb4)
+			usb4_port_device_remove_retimers(port->usb4);
+		if (tb_port_has_remote(port))
+			tb_free_offline_retimers(port->remote->sw);
+	}
+}
+
 /*
  * After a failed CIO wake, the host router is unresponsive and queued for a
  * full port restart. Retire tunnels and downstream routers in software only
@@ -4821,6 +4836,7 @@ static void tb_cio_abort_cleanup(struct tb *tb)
 	tb_retire_invalid_tunnels_sw(tb);
 	tb_free_unplugged_children_sw(tb->root_switch);
 	tb_free_unplugged_xdomains_sw(tb->root_switch);
+	tb_free_offline_retimers(tb->root_switch);
 }
 
 void tb_resume_cleanup(struct tb *tb)
@@ -4828,6 +4844,7 @@ void tb_resume_cleanup(struct tb *tb)
 	tb_free_invalid_tunnels(tb);
 	tb_free_unplugged_children(tb->root_switch);
 	tb_free_unplugged_xdomains(tb->root_switch);
+	tb_free_offline_retimers(tb->root_switch);
 }
 
 static int tb_resume_noirq(struct tb *tb)
@@ -5045,6 +5062,7 @@ static void tb_remove_work(struct work_struct *work)
 	if (tb->root_switch && !tcm->stopping) {
 		tb_free_unplugged_children(tb->root_switch);
 		tb_free_unplugged_xdomains(tb->root_switch);
+		tb_free_offline_retimers(tb->root_switch);
 	}
 	mutex_unlock(&tb->lock);
 }
@@ -5662,12 +5680,96 @@ static void tb_cm_test_deinit_cancels_remove_work_and_resume_checks_stopping(str
 	destroy_workqueue(tb->wq);
 }
 
+static void tb_cm_test_deferred_offline_retimer_cleanup(struct kunit *test)
+{
+	struct tb_nhi nhi = {};
+	struct tb *tb = tb_cm_test_alloc_tb(test, &nhi);
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_switch *root, *child;
+	struct tb_port *rports, *cports;
+	struct usb4_port *rusb4, *cusb4;
+
+	root = kunit_kzalloc(test, sizeof(*root), GFP_KERNEL);
+	child = kunit_kzalloc(test, sizeof(*child), GFP_KERNEL);
+	rports = kunit_kcalloc(test, 3, sizeof(*rports), GFP_KERNEL);
+	cports = kunit_kcalloc(test, 3, sizeof(*cports), GFP_KERNEL);
+	rusb4 = kunit_kzalloc(test, sizeof(*rusb4), GFP_KERNEL);
+	cusb4 = kunit_kzalloc(test, sizeof(*cusb4), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, root);
+	KUNIT_ASSERT_NOT_NULL(test, child);
+	KUNIT_ASSERT_NOT_NULL(test, rports);
+	KUNIT_ASSERT_NOT_NULL(test, cports);
+	KUNIT_ASSERT_NOT_NULL(test, rusb4);
+	KUNIT_ASSERT_NOT_NULL(test, cusb4);
+
+	root->tb = tb;
+	root->config.max_port_number = 2;
+	root->ports = rports;
+	rports[1].sw = root;
+	rports[1].port = 1;
+	rports[1].usb4 = rusb4;
+	rports[2].sw = root;
+	rports[2].port = 2;
+	rports[2].remote = &cports[1];
+
+	child->tb = tb;
+	child->config.route_lo = 2;
+	child->config.max_port_number = 2;
+	child->config.upstream_port_number = 1;
+	child->ports = cports;
+	cports[1].sw = child;
+	cports[1].port = 1;
+	cports[1].remote = &rports[2];
+	cports[2].sw = child;
+	cports[2].port = 2;
+	cports[2].usb4 = cusb4;
+
+	device_initialize(&rusb4->dev);
+	rusb4->port = &rports[1];
+	device_initialize(&cusb4->dev);
+	cusb4->port = &cports[2];
+
+	tb->root_switch = root;
+
+	/* tb_remove_work() cleans up root and downstream ports when active. */
+	rusb4->remove_retimers = true;
+	cusb4->remove_retimers = true;
+	tb_remove_work(&tcm->remove_work.work);
+	KUNIT_EXPECT_FALSE(test, rusb4->remove_retimers);
+	KUNIT_EXPECT_FALSE(test, cusb4->remove_retimers);
+
+	/* tb_remove_work() skips cleanup once domain is stopping. */
+	rusb4->remove_retimers = true;
+	tcm->stopping = true;
+	tb_remove_work(&tcm->remove_work.work);
+	KUNIT_EXPECT_TRUE(test, rusb4->remove_retimers);
+	tcm->stopping = false;
+
+	/* System sleep resume cleanup cleans pending offline retimers. */
+	cusb4->remove_retimers = true;
+	mutex_lock(&tb->lock);
+	tb_resume_cleanup(tb);
+	mutex_unlock(&tb->lock);
+	KUNIT_EXPECT_FALSE(test, rusb4->remove_retimers);
+	KUNIT_EXPECT_FALSE(test, cusb4->remove_retimers);
+
+	/* Aborted CIO wake cleanup also clears pending offline retimers. */
+	rusb4->remove_retimers = true;
+	mutex_lock(&tb->lock);
+	tb_cio_abort_cleanup(tb);
+	mutex_unlock(&tb->lock);
+	KUNIT_EXPECT_FALSE(test, rusb4->remove_retimers);
+
+	tb_cm_test_destroy_tb(tb);
+}
+
 static struct kunit_case tb_cm_test_cases[] = {
 	KUNIT_CASE(tb_cm_test_stop_cleans_tunnels_groups_and_dp_resources),
 	KUNIT_CASE(tb_cm_test_disconnect_xdomain_guards_null_root),
 	KUNIT_CASE(tb_cm_test_dp_bandwidth_retry_refcounts_domain),
 	KUNIT_CASE(tb_cm_test_alloc_dp_bandwidth_accounting_and_reclaim),
 	KUNIT_CASE(tb_cm_test_deinit_cancels_remove_work_and_resume_checks_stopping),
+	KUNIT_CASE(tb_cm_test_deferred_offline_retimer_cleanup),
 	{}
 };
 
