@@ -8,6 +8,15 @@ use kernel::error::{from_err_ptr, to_result, Result};
 use kernel::mm::{Mm, RssCounter};
 use kernel::prelude::*;
 
+mod fence;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) use fence::backlog_selftest;
+pub(crate) use fence::{
+    backlog_kick_raw, fence_is_signaled, fence_leaves, out_compute_waiters, out_keep,
+    out_mark_exported, out_published, out_resolve, out_waiters, signal_draining, Backlog,
+    BacklogPool, OutFence, Progress, ProgressTimeline, TimelineNode,
+};
+
 macro_rules! opaque_types {
     ($($name:ident),* $(,)?) => {
         $(#[repr(C)] pub(crate) struct $name { _opaque: [u8; 0] })*
@@ -173,55 +182,6 @@ extern "C" {
         obj: *mut bindings::drm_gem_object, cookie_out: *mut *mut GemVmapCookie,
     ) -> *mut c_void;
     fn aurora_shim_gem_vunmap(obj: *mut bindings::drm_gem_object, cookie: *mut GemVmapCookie);
-    fn aurora_shim_fence_leaves(
-        head: *mut bindings::dma_fence, out: *mut *mut bindings::dma_fence, capacity: i32,
-    ) -> i32;
-    fn aurora_shim_out_alloc() -> *mut c_void;
-    fn aurora_shim_out_free(prealloc: *mut c_void);
-    fn aurora_shim_out_init(prealloc: *mut c_void, error: c_int) -> *mut bindings::dma_fence;
-    fn aurora_shim_out_resolve(
-        fence: *mut bindings::dma_fence, fences: *const *mut bindings::dma_fence, count: u32,
-        error: c_int,
-    );
-    fn aurora_shim_out_arm(
-        prealloc: *mut c_void, fences: *const *mut bindings::dma_fence, count: u32, error: c_int,
-    ) -> *mut bindings::dma_fence;
-    fn aurora_shim_out_arm_exported(
-        prealloc: *mut c_void, fences: *const *mut bindings::dma_fence, count: u32, error: c_int,
-        compute_only: bool,
-    ) -> *mut bindings::dma_fence;
-    fn aurora_shim_out_mark_exported(fence: *mut bindings::dma_fence, compute_only: bool);
-    fn aurora_shim_out_waiters(waiters_out: *mut u32, waits_out: *mut u64);
-    fn aurora_shim_out_compute_waiters(waiters_out: *mut u32, waits_out: *mut u64);
-    fn aurora_shim_out_keep(fence: *mut bindings::dma_fence, vm: u32, backlog: u64, seq: u64);
-    fn aurora_shim_out_published(
-        fence: *mut bindings::dma_fence, vm: u32,
-    ) -> *mut bindings::dma_fence;
-    fn aurora_shim_timeline_alloc(completed_ptr: *mut u64) -> *mut c_void;
-    fn aurora_shim_timeline_detach(timeline: *mut c_void);
-    fn aurora_shim_timeline_node_alloc() -> *mut c_void;
-    fn aurora_shim_timeline_node_free(node: *mut c_void);
-    fn aurora_shim_timeline_arm_syncobj(
-        timeline: *mut c_void, node: *mut c_void, syncobj: *mut bindings::drm_syncobj,
-        chain_fence: *mut bindings::dma_fence, cb_fence: *mut bindings::dma_fence, point: u64,
-    );
-    fn aurora_shim_timeline_scope_prev(
-        timeline: *mut c_void, prev: *mut bindings::dma_fence,
-    ) -> *mut bindings::dma_fence;
-    fn aurora_shim_backlog_pool_alloc() -> *mut c_void;
-    fn aurora_shim_backlog_pool_destroy(pool: *mut c_void);
-    fn aurora_shim_backlog_alloc_pooled(
-        pool: *mut c_void, fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
-        util_min: u32,
-    ) -> *mut c_void;
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_backlog_alloc(
-        fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void, util_min: u32,
-    ) -> *mut c_void;
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_backlog_selftest(
-        cpus: *mut c_int, policy: *mut c_int, prio: *mut c_int, online: *mut c_int,
-    ) -> c_int;
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_mbox_irq_selftest(
         fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
@@ -236,24 +196,10 @@ extern "C" {
         nr: u32,
         mask_out: *mut u64,
     ) -> bool;
-    fn aurora_shim_backlog_kick(backlog: *mut c_void);
-    fn aurora_shim_backlog_arm(
-        backlog: *mut c_void, slot: u32, fence: *mut bindings::dma_fence,
-    ) -> bool;
-    fn aurora_shim_backlog_stop(backlog: *mut c_void);
-    fn aurora_shim_backlog_free(backlog: *mut c_void);
-    fn aurora_shim_progress_alloc() -> *mut c_void;
-    fn aurora_shim_progress_observe(progress: *mut c_void) -> u64;
-    fn aurora_shim_progress_wait(
-        progress: *mut c_void, observed: u64, slice_ns: u64, out: *mut *mut bindings::dma_fence,
-    ) -> c_int;
-    fn aurora_shim_progress_notify(progress: *mut c_void);
-    fn aurora_shim_progress_free(progress: *mut c_void);
     fn aurora_shim_memcg_get() -> *mut c_void;
     fn aurora_shim_memcg_put(memcg: *mut c_void);
     fn aurora_shim_memcg_enter(memcg: *mut c_void) -> *mut c_void;
     fn aurora_shim_memcg_leave(old: *mut c_void);
-    fn aurora_shim_signal_draining(fences: *mut *mut bindings::dma_fence, n: c_uint);
     fn aurora_shim_zero_wc(ptr: *mut c_void, len: usize);
     fn aurora_shim_rtkit_boot_with_log(
         rtk: *mut bindings::apple_rtkit, log_msg: u64,
@@ -414,9 +360,6 @@ shim_pass!(
     fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
     fn work_flush => aurora_shim_work_flush(work_ctx: *mut WorkCtx);
     fn work_enable => aurora_shim_work_enable(work_ctx: *mut WorkCtx);
-    fn fence_is_signaled => aurora_shim_fence_is_signaled(
-        fence: *mut bindings::dma_fence,
-    ) -> bool;
     #[cfg(CONFIG_KUNIT = "y")] fn memcg_active => aurora_shim_memcg_active() -> *mut c_void;
     fn tlbi_vmalle1os => aurora_shim_tlbi_vmalle1os();
     fn tlbi_aside1os => aurora_shim_tlbi_aside1os(asid: u32);
@@ -605,8 +548,8 @@ shim_nonnull!(
     ) -> bool;
 );
 unsafe_send_sync!(
-    PmGuard, ReservedRegion, IoRegion, PinnedPages, ProgressTimeline,
-    Backlog, Progress, MemCgroup, ClpcGuard, CoolingGuard, UserptrPin,
+    PmGuard, ReservedRegion, IoRegion, PinnedPages,
+    MemCgroup, ClpcGuard, CoolingGuard, UserptrPin,
 );
 
 pub(crate) fn psd_set(dev: *mut bindings::device, name: &CStr, target: u32) -> Result {
@@ -1045,28 +988,6 @@ pub(crate) fn gem_vunmap(obj: *mut bindings::drm_gem_object, cookie: *mut GemVma
     }
 }
 
-pub(crate) fn fence_leaves(
-    head: &kernel::dma_fence::Fence,
-    out: &mut [Option<kernel::dma_fence::Fence>],
-) -> Option<usize> {
-    let mut raw = [core::ptr::null_mut::<bindings::dma_fence>(); 8];
-    let cap = out.len().min(raw.len());
-    // SAFETY: `head` holds a reference; the helper writes at most `cap` entries of `raw`.
-    let n = unsafe {
-        aurora_shim_fence_leaves(
-            kernel::dma_fence::RawDmaFence::raw(head),
-            raw.as_mut_ptr(),
-            cap as i32,
-        )
-    };
-    let n = usize::try_from(n).ok()?;
-    for (slot, &f) in out.iter_mut().zip(raw[..n].iter()) {
-        // SAFETY: the helper took a reference on each fence it returned; it moves into `slot`.
-        *slot = Some(unsafe { kernel::dma_fence::Fence::from_raw(f) });
-    }
-    Some(n)
-}
-
 #[inline]
 fn fence_wait_inner(fence: *mut bindings::dma_fence, slice_ms: u32, intr: bool) -> Result {
     if fence_is_signaled(fence) {
@@ -1102,231 +1023,6 @@ pub(crate) fn fence_stub() -> kernel::dma_fence::Fence {
     unsafe { kernel::dma_fence::Fence::from_raw(bindings::dma_fence_get_stub()) }
 }
 
-pub(crate) fn signal_draining(fences: &mut [Option<kernel::dma_fence::Fence>]) {
-    let mut raw = [core::ptr::null_mut::<bindings::dma_fence>(); 64];
-    for chunk in fences.chunks_mut(raw.len()) {
-        let mut n = 0usize;
-        for f in chunk.iter().flatten() {
-            raw[n] = kernel::dma_fence::RawDmaFence::raw(f);
-            n += 1;
-        }
-        // SAFETY: each of the `n` pointers is a fence `chunk` holds a reference to.
-        unsafe { aurora_shim_signal_draining(raw.as_mut_ptr(), n as c_uint) };
-        for f in chunk.iter_mut() {
-            drop(f.take());
-        }
-    }
-}
-
-pub(crate) struct OutFence(core::ptr::NonNull<c_void>);
-
-// SAFETY: an unarmed output fence is plain kmalloc memory owned by this handle.
-unsafe impl Send for OutFence {}
-
-impl OutFence {
-    pub(crate) fn new() -> Option<Self> {
-        // SAFETY: no preconditions; returns an owned allocation or null.
-        core::ptr::NonNull::new(unsafe { aurora_shim_out_alloc() }).map(Self)
-    }
-
-    pub(crate) fn into_raw(self) -> *mut c_void {
-        let p = self.0.as_ptr();
-        core::mem::forget(self);
-        p
-    }
-
-    /// # Safety
-    /// `p` came from `into_raw` and is not owned by anything else.
-    pub(crate) unsafe fn from_raw(p: *mut c_void) -> Option<Self> {
-        core::ptr::NonNull::new(p).map(Self)
-    }
-
-    pub(crate) fn arm(
-        self,
-        fences: &[*mut bindings::dma_fence],
-        error: Option<Error>,
-    ) -> kernel::dma_fence::Fence {
-        let p = self.into_raw();
-        let error = error.map_or(0, |e| e.to_errno());
-        // SAFETY: `p` is an unarmed output fence from `aurora_shim_out_alloc`, which the armed
-        unsafe {
-            kernel::dma_fence::Fence::from_raw(aurora_shim_out_arm(
-                p,
-                fences.as_ptr(),
-                fences.len() as u32,
-                error,
-            ))
-        }
-    }
-    pub(crate) fn arm_exported(
-        self,
-        fences: &[*mut bindings::dma_fence],
-        error: Option<Error>,
-        compute_only: bool,
-    ) -> kernel::dma_fence::Fence {
-        let p = self.into_raw();
-        let error = error.map_or(0, |e| e.to_errno());
-        // SAFETY: `p` is an unarmed output fence from `aurora_shim_out_alloc`, which the armed
-        unsafe {
-            kernel::dma_fence::Fence::from_raw(aurora_shim_out_arm_exported(
-                p,
-                fences.as_ptr(),
-                fences.len() as u32,
-                error,
-                compute_only,
-            ))
-        }
-    }
-}
-
-pub(crate) fn out_mark_exported(fence: &kernel::dma_fence::Fence, compute_only: bool) {
-    // SAFETY: `fence` is a live `dma_fence` reference; C verifies `ops == &aurora_out_ops`.
-    unsafe {
-        aurora_shim_out_mark_exported(kernel::dma_fence::RawDmaFence::raw(fence), compute_only)
-    };
-}
-
-pub(crate) fn out_waiters() -> (u32, u64) {
-    let (mut waiters, mut waits) = (0u32, 0u64);
-    // SAFETY: both output pointers are valid stack locals.
-    unsafe { aurora_shim_out_waiters(&raw mut waiters, &raw mut waits) };
-    (waiters, waits)
-}
-
-pub(crate) fn out_compute_waiters() -> (u32, u64) {
-    let (mut waiters, mut waits) = (0u32, 0u64);
-    // SAFETY: both output pointers are valid stack locals.
-    unsafe { aurora_shim_out_compute_waiters(&raw mut waiters, &raw mut waits) };
-    (waiters, waits)
-}
-
-impl OutFence {
-    pub(crate) fn defer(self) -> kernel::dma_fence::Fence {
-        let p = self.into_raw();
-        // SAFETY: `p` is an unarmed output fence from `aurora_shim_out_alloc`, which the fence
-        unsafe { kernel::dma_fence::Fence::from_raw(aurora_shim_out_init(p, 0)) }
-    }
-}
-
-pub(crate) struct TimelineNode(core::ptr::NonNull<c_void>);
-
-// SAFETY: an unarmed node is plain kmalloc memory owned by this handle.
-unsafe impl Send for TimelineNode {}
-
-impl TimelineNode {
-    pub(crate) fn new() -> Option<Self> {
-        // SAFETY: no preconditions; returns an owned allocation or null.
-        core::ptr::NonNull::new(unsafe { aurora_shim_timeline_node_alloc() }).map(Self)
-    }
-}
-
-impl Drop for TimelineNode {
-    fn drop(&mut self) {
-        // SAFETY: unarmed node owned by this handle.
-        unsafe { aurora_shim_timeline_node_free(self.0.as_ptr()) };
-    }
-}
-
-pub(crate) struct ProgressTimeline(core::sync::atomic::AtomicPtr<c_void>);
-
-impl ProgressTimeline {
-    /// # Safety
-    /// `completed_ptr` must remain valid until [`Self::detach`] or [`Drop`] completes.
-    pub(crate) unsafe fn new(completed_ptr: *mut u64) -> Option<Self> {
-        // SAFETY: caller guarantees `completed_ptr` stays valid until `detach()`.
-        let p = unsafe { aurora_shim_timeline_alloc(completed_ptr) };
-        (!p.is_null()).then(|| Self(core::sync::atomic::AtomicPtr::new(p)))
-    }
-
-    pub(crate) fn arm_syncobj(
-        &self, node: TimelineNode, obj: &kernel::drm::syncobj::SyncObj,
-        chain_fence: &kernel::dma_fence::Fence, cb_fence: &kernel::dma_fence::Fence, point: u64,
-    ) {
-        let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
-        if tl.is_null() {
-            return;
-        }
-        let raw_node = node.0.as_ptr();
-        core::mem::forget(node);
-        // SAFETY: `tl` is live until `detach()`, `raw_node` transfers ownership to C,
-        unsafe {
-            aurora_shim_timeline_arm_syncobj(
-                tl,
-                raw_node,
-                obj.as_raw(),
-                kernel::dma_fence::RawDmaFence::raw(chain_fence),
-                kernel::dma_fence::RawDmaFence::raw(cb_fence),
-                point,
-            )
-        };
-    }
-
-    pub(crate) fn scope_prev(
-        &self, prev: &kernel::dma_fence::Fence,
-    ) -> Option<kernel::dma_fence::Fence> {
-        let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
-        if tl.is_null() {
-            return None;
-        }
-        // SAFETY: `tl` is live until `detach()` and `prev` is a valid `dma_fence`.
-        let raw = unsafe {
-            aurora_shim_timeline_scope_prev(tl, kernel::dma_fence::RawDmaFence::raw(prev))
-        };
-        if raw.is_null() {
-            None
-        } else {
-            // SAFETY: `aurora_shim_timeline_scope_prev` returns an owned `dma_fence` reference.
-            Some(unsafe { kernel::dma_fence::Fence::from_raw(raw) })
-        }
-    }
-
-    pub(crate) fn detach(&self) {
-        let tl = self.0.swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);
-        if !tl.is_null() {
-            // SAFETY: owns the queue's reference to `tl`.
-            unsafe { aurora_shim_timeline_detach(tl) };
-        }
-    }
-}
-
-impl Drop for ProgressTimeline {
-    fn drop(&mut self) {
-        self.detach();
-    }
-}
-
-pub(crate) fn out_resolve(
-    fence: &kernel::dma_fence::Fence,
-    fences: &[*mut bindings::dma_fence],
-    error: Option<Error>,
-) {
-    let error = error.map_or(0, |e| e.to_errno());
-    // SAFETY: `fence` came from `OutFence::defer` and is resolved once; the caller passes live
-    unsafe {
-        aurora_shim_out_resolve(
-            kernel::dma_fence::RawDmaFence::raw(fence),
-            fences.as_ptr(),
-            fences.len() as u32,
-            error,
-        )
-    }
-}
-
-pub(crate) fn out_keep(fence: &kernel::dma_fence::Fence, vm: u32, backlog: u64, seq: u64) {
-    // SAFETY: `fence` came from `OutFence::defer` and is not resolved yet; once per fence.
-    unsafe { aurora_shim_out_keep(kernel::dma_fence::RawDmaFence::raw(fence), vm, backlog, seq) }
-}
-
-pub(crate) fn out_published(
-    fence: &kernel::dma_fence::Fence,
-    vm: u32,
-) -> Option<kernel::dma_fence::Fence> {
-    // SAFETY: `fence` holds a reference.
-    let p = unsafe { aurora_shim_out_published(kernel::dma_fence::RawDmaFence::raw(fence), vm) };
-    // SAFETY: a non-null return carries a reference, which moves into the `Fence`.
-    (!p.is_null()).then(|| unsafe { kernel::dma_fence::Fence::from_raw(p) })
-}
-
 pub(crate) fn fence_context_seqno(fence: *mut bindings::dma_fence) -> (u64, u64) {
     // SAFETY: the caller holds a reference to `fence`.
     unsafe { ((*fence).context, (*fence).seqno) }
@@ -1335,47 +1031,6 @@ pub(crate) fn fence_context_seqno(fence: *mut bindings::dma_fence) -> (u64, u64)
 pub(crate) fn fence_error(fence: *mut bindings::dma_fence) -> i32 {
     // SAFETY: the caller holds a reference to `fence`, which has signalled.
     unsafe { (*fence).error }
-}
-
-pub(crate) struct BacklogPool(core::ptr::NonNull<c_void>);
-
-// SAFETY: `aurora_backlog_pool` serializes all pool operations with its internal mutex.
-unsafe impl Send for BacklogPool {}
-// SAFETY: `aurora_backlog_pool` serializes all pool operations with its internal mutex.
-unsafe impl Sync for BacklogPool {}
-
-impl BacklogPool {
-    pub(crate) fn new() -> Result<Self> {
-        // SAFETY: allocates a pool object freed in `Drop`.
-        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_pool_alloc() })
-            .map(Self)
-            .ok_or(ENOMEM)
-    }
-}
-
-impl Drop for BacklogPool {
-    fn drop(&mut self) {
-        // SAFETY: every `Backlog` that borrowed this pool holds an `Arc<BacklogPool>` and has
-        // already stopped and released its worker before this runs.
-        unsafe { aurora_shim_backlog_pool_destroy(self.0.as_ptr()) }
-    }
-}
-
-pub(crate) struct Backlog {
-    raw: core::ptr::NonNull<c_void>,
-    _pool: Option<kernel::sync::Arc<BacklogPool>>,
-}
-
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn backlog_selftest() -> Result<(i32, i32, i32, i32)> {
-    let (mut cpus, mut policy, mut prio, mut online) = (0, 0, 0, 0);
-    // SAFETY: the four out-pointers are valid for the call.
-    let ret =
-        unsafe { aurora_shim_backlog_selftest(&mut cpus, &mut policy, &mut prio, &mut online) };
-    if ret < 0 {
-        return Err(Error::from_errno(ret));
-    }
-    Ok((cpus, policy, prio, online))
 }
 
 /// Runs `f`, which handles a message in the mailbox's interrupt handler, and tells lockdep that the
@@ -1414,116 +1069,6 @@ pub(crate) fn max_cap_selftest(caps: &[core::ffi::c_ulong]) -> (bool, u64) {
     (restricted, mask)
 }
 
-impl Backlog {
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new(fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void) -> Option<Self> {
-        Self::new_with_util_min(fn_cb, ctx, 0)
-    }
-
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new_with_util_min(
-        fn_cb: unsafe extern "C" fn(*mut c_void),
-        ctx: *mut c_void,
-        util_min: u32,
-    ) -> Option<Self> {
-        // SAFETY: the caller keeps `ctx` valid until `stop` returns.
-        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx, util_min) })
-            .map(|raw| Self { raw, _pool: None })
-    }
-
-    pub(crate) fn new_pooled(
-        pool: &kernel::sync::Arc<BacklogPool>,
-        fn_cb: unsafe extern "C" fn(*mut c_void),
-        ctx: *mut c_void,
-        util_min: u32,
-    ) -> Option<Self> {
-        // SAFETY: `pool` stays alive via `_pool: Some(pool.clone())` until after
-        // `aurora_shim_backlog_stop` returns in `Drop`, and the caller keeps `ctx` valid until
-        // `Drop`.
-        core::ptr::NonNull::new(unsafe {
-            aurora_shim_backlog_alloc_pooled(pool.0.as_ptr(), fn_cb, ctx, util_min)
-        })
-        .map(|raw| Self {
-            raw,
-            _pool: Some(pool.clone()),
-        })
-    }
-
-    pub(crate) fn kick(&self) {
-        // SAFETY: a live backlog object.
-        unsafe { aurora_shim_backlog_kick(self.raw.as_ptr()) }
-    }
-
-    pub(crate) fn as_raw(&self) -> *mut c_void {
-        self.raw.as_ptr()
-    }
-
-    pub(crate) fn arm(&self, slot: u32, fence: &kernel::dma_fence::Fence) -> bool {
-        // SAFETY: a live backlog object; `fence` holds a reference.
-        unsafe {
-            aurora_shim_backlog_arm(
-                self.raw.as_ptr(),
-                slot,
-                kernel::dma_fence::RawDmaFence::raw(fence),
-            )
-        }
-    }
-}
-
-pub(crate) struct Progress(core::ptr::NonNull<c_void>);
-
-impl Progress {
-    pub(crate) fn new() -> Result<Self> {
-        // SAFETY: allocates an object `Drop` frees.
-        core::ptr::NonNull::new(unsafe { aurora_shim_progress_alloc() })
-            .map(Self)
-            .ok_or(ENOMEM)
-    }
-
-    pub(crate) fn observe(&self) -> u64 {
-        // SAFETY: a live progress object.
-        unsafe { aurora_shim_progress_observe(self.0.as_ptr()) }
-    }
-
-    pub(crate) fn wait(
-        &self,
-        observed: u64,
-        slice_ns: u64,
-    ) -> Result<Option<kernel::dma_fence::Fence>> {
-        let mut f: *mut bindings::dma_fence = core::ptr::null_mut();
-        // SAFETY: a live progress object; `f` is valid for the call.
-        let ret = unsafe { aurora_shim_progress_wait(self.0.as_ptr(), observed, slice_ns, &mut f) };
-        if ret < 0 {
-            return Err(Error::from_errno(ret));
-        }
-        if ret != 0 || f.is_null() {
-            return Ok(None);
-        }
-        // SAFETY: `f` is a live fence whose reference the call took for us.
-        Ok(Some(unsafe { kernel::dma_fence::Fence::from_raw(f) }))
-    }
-
-    pub(crate) fn notify(&self) {
-        // SAFETY: a live progress object.
-        unsafe { aurora_shim_progress_notify(self.0.as_ptr()) }
-    }
-}
-
-impl Drop for Progress {
-    fn drop(&mut self) {
-        // SAFETY: a live progress object; nothing uses it after this.
-        unsafe { aurora_shim_progress_free(self.0.as_ptr()) }
-    }
-}
-
-/// # Safety
-///
-/// `raw` is a live backlog object: its owner clears every copy of it before it stops it.
-pub(crate) unsafe fn backlog_kick_raw(raw: *mut c_void) {
-    // SAFETY: a live backlog object, as the caller guarantees; queueing its work takes an
-    unsafe { aurora_shim_backlog_kick(raw) }
-}
-
 pub(crate) struct MemCgroup(*mut c_void);
 
 impl MemCgroup {
@@ -1553,24 +1098,6 @@ impl Drop for MemCgroup {
             // SAFETY: drops the reference `aurora_shim_memcg_get` took.
             unsafe { aurora_shim_memcg_put(self.0) }
         }
-    }
-}
-
-impl Drop for Backlog {
-    fn drop(&mut self) {
-        // SAFETY: a live backlog object, stopped first so nothing runs or calls back after;
-        // `_pool` drops after this body finishes, keeping the pool alive across `stop`.
-        unsafe {
-            aurora_shim_backlog_stop(self.raw.as_ptr());
-            aurora_shim_backlog_free(self.raw.as_ptr());
-        }
-    }
-}
-
-impl Drop for OutFence {
-    fn drop(&mut self) {
-        // SAFETY: an unarmed output fence from `aurora_shim_out_alloc` that this handle owns.
-        unsafe { aurora_shim_out_free(self.0.as_ptr()) }
     }
 }
 

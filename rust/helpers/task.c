@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 
 #include <linux/kernel.h>
+#include <linux/kthread.h>
 #include <linux/sched/task.h>
+#include <uapi/linux/sched/types.h>
 
 __rust_helper void rust_helper_might_resched(void)
 {
@@ -54,4 +56,34 @@ __rust_helper pid_t rust_helper_task_tgid_nr_ns(struct task_struct *tsk,
 						struct pid_namespace *ns)
 {
 	return task_tgid_nr_ns(tsk, ns);
+}
+
+__rust_helper struct kthread_worker *
+rust_helper_kthread_create_worker(unsigned int flags, const char *name)
+{
+	return kthread_create_worker(flags, "%s", name);
+}
+
+__rust_helper void
+rust_helper_sched_set_fifo_uclamp_min(struct task_struct *task,
+				      unsigned int util_min)
+{
+#ifdef CONFIG_UCLAMP_TASK
+	unsigned int floor = min_t(unsigned int, util_min, SCHED_CAPACITY_SCALE);
+
+	if (task->uclamp_req[UCLAMP_MIN].value != floor) {
+		struct sched_attr attr = {
+			.sched_policy = SCHED_FIFO,
+			.sched_priority = 1,
+			.sched_flags = SCHED_FLAG_KEEP_ALL |
+				       SCHED_FLAG_UTIL_CLAMP_MIN,
+			.sched_util_min = floor,
+		};
+
+		sched_setattr_nocheck(task, &attr);
+	}
+#else
+	(void)task;
+	(void)util_min;
+#endif
 }

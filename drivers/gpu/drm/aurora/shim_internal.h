@@ -39,7 +39,7 @@ struct platform_device;
 struct sg_table;
 
 /*
- * Host waiters on output fences, in shim_fence.c. The CLPC effort code reads
+ * Host waiters on output fences, in shim/fence.rs. The CLPC effort code reads
  * them with a barrier that pairs with aurora_out_enable_signaling().
  */
 extern atomic_t aurora_out_waiters;
@@ -49,14 +49,6 @@ extern atomic64_t aurora_out_waits;
 extern atomic_t aurora_m5_below_full;
 
 void __aurora_clpc_boost_for_waiter(void);
-
-/* Runs under dma_fence->lock for each new waiter, so the usual case is inline. */
-static inline void aurora_clpc_boost_for_waiter(void)
-{
-	if (likely(!atomic_read(&aurora_m5_below_full)))
-		return;
-	__aurora_clpc_boost_for_waiter();
-}
 
 bool aurora_max_capacity_cpus(struct cpumask *mask);
 
@@ -198,56 +190,6 @@ bool aurora_shim_uat_cont_enabled(void);
 void aurora_shim_uat_stat_add(u32 id, s64 delta);
 s64 aurora_shim_uat_stat_get(u32 id);
 void aurora_shim_huge_mnt_create(struct drm_device *ddev);
-
-/* shim_fence.c: output fences, timelines, backlogs and progress fences */
-bool aurora_shim_fence_is_signaled(struct dma_fence *fence);
-int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
-			     int capacity);
-void *aurora_shim_out_alloc(void);
-void aurora_shim_out_free(void *prealloc);
-struct dma_fence *aurora_shim_out_init(void *prealloc, int error);
-void aurora_shim_out_resolve(struct dma_fence *fence,
-			     struct dma_fence *const *in, u32 count, int error);
-struct dma_fence *aurora_shim_out_arm(void *prealloc,
-				      struct dma_fence *const *in, u32 count,
-				      int error);
-struct dma_fence *aurora_shim_out_arm_exported(void *prealloc,
-					       struct dma_fence *const *in,
-					       u32 count, int error,
-					       bool compute_only);
-void aurora_shim_out_mark_exported(struct dma_fence *fence, bool compute_only);
-void aurora_shim_out_waiters(u32 *waiters_out, u64 *waits_out);
-void aurora_shim_out_compute_waiters(u32 *waiters_out, u64 *waits_out);
-void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
-			  u64 seq);
-struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm);
-void *aurora_shim_timeline_alloc(u64 *completed_ptr);
-void aurora_shim_timeline_detach(void *timeline);
-void *aurora_shim_timeline_node_alloc(void);
-void aurora_shim_timeline_node_free(void *node);
-void aurora_shim_timeline_arm_syncobj(void *timeline, void *node,
-				      struct drm_syncobj *syncobj,
-				      struct dma_fence *chain_fence,
-				      struct dma_fence *cb_fence, u64 point);
-struct dma_fence *aurora_shim_timeline_scope_prev(void *timeline,
-						  struct dma_fence *prev);
-void *aurora_shim_backlog_pool_alloc(void);
-void aurora_shim_backlog_pool_destroy(void *pool_ptr);
-void *aurora_shim_backlog_alloc_pooled(void *pool_ptr, void (*fn)(void *),
-				       void *ctx, u32 util_min);
-void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, u32 util_min);
-void aurora_shim_backlog_kick(void *backlog);
-int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
-bool aurora_shim_backlog_arm(void *backlog, u32 slot, struct dma_fence *fence);
-void aurora_shim_backlog_stop(void *backlog);
-void aurora_shim_backlog_free(void *backlog);
-void *aurora_shim_progress_alloc(void);
-u64 aurora_shim_progress_observe(void *progress);
-int aurora_shim_progress_wait(void *progress, u64 observed, u64 slice_ns,
-			      struct dma_fence **out);
-void aurora_shim_progress_notify(void *progress);
-void aurora_shim_progress_free(void *progress);
-void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n);
 
 /* shim_work.c: work items, timers and CPU selection */
 void *aurora_shim_rt_worker_alloc(void);
