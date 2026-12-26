@@ -5,6 +5,7 @@
 use kernel::prelude::*;
 use kernel::uapi;
 
+use crate::abi::{put_u32, put_u64};
 use crate::cmd::{self, KickSlots, SksmRenderArgs};
 
 pub(crate) const TA_BYTES: usize = 0x9a0;
@@ -305,19 +306,9 @@ impl FragOffsets {
 }
 
 #[inline(always)]
-fn put32(out: &mut [u8], at: usize, value: u32) {
-    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline(always)]
-fn put64(out: &mut [u8], at: usize, value: u64) {
-    out[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline(always)]
-fn put64_all(out: &mut [u8], offs: &[u16], value: u64) {
+fn put_u64_all(out: &mut [u8], offs: &[u16], value: u64) {
     for &o in offs {
-        put64(out, usize::from(o), value);
+        put_u64(out, usize::from(o), value);
     }
 }
 
@@ -336,153 +327,153 @@ fn patch_pair(
     let p = a.pkt;
     let at = usize::from;
 
-    put64(ta, 0x04, v.ta_sequence);
-    put64(ta, 0x10, a.kick_record_va);
-    put64(ta, 0x28, a.scene_va);
+    put_u64(ta, 0x04, v.ta_sequence);
+    put_u64(ta, 0x10, a.kick_record_va);
+    put_u64(ta, 0x28, a.scene_va);
     if !is_m5 {
-        put32(ta, 0x48, v.ta_ordinal_term);
+        put_u32(ta, 0x48, v.ta_ordinal_term);
     }
-    put64(ta, TA_PROGRAM + PROGRAM_AREA, a.ta_desc_low_va + TA_PROGRAM as u64);
-    put64_all(ta, &ta_off.tilemap, v.tilemap);
-    put64_all(ta, &ta_off.heapmeta, v.heapmeta);
-    put64_all(ta, &ta_off.deflake_stream, v.deflake_stream);
-    put64_all(ta, &ta_off.deflake_aux, v.deflake_aux);
-    put64(ta, at(ta_off.deflake), v.deflake);
-    put64(ta, at(ta_off.vdm), v.vdm);
+    put_u64(ta, TA_PROGRAM + PROGRAM_AREA, a.ta_desc_low_va + TA_PROGRAM as u64);
+    put_u64_all(ta, &ta_off.tilemap, v.tilemap);
+    put_u64_all(ta, &ta_off.heapmeta, v.heapmeta);
+    put_u64_all(ta, &ta_off.deflake_stream, v.deflake_stream);
+    put_u64_all(ta, &ta_off.deflake_aux, v.deflake_aux);
+    put_u64(ta, at(ta_off.deflake), v.deflake);
+    put_u64(ta, at(ta_off.vdm), v.vdm);
     if is_v26b123 {
-        put64(ta, at(ta_off.gtp4), cmd::compact_va(a.gtp_va[4]));
-        put64(ta, at(ta_off.gtp5), cmd::compact_va(a.gtp_va[5]));
-        put64_all(ta, &ta_off.gtp6, cmd::compact_va(a.gtp_va[6]) & !127);
-        put64(ta, at(ta_off.gtp7), cmd::compact_va(a.gtp_va[7]));
+        put_u64(ta, at(ta_off.gtp4), cmd::compact_va(a.gtp_va[4]));
+        put_u64(ta, at(ta_off.gtp5), cmd::compact_va(a.gtp_va[5]));
+        put_u64_all(ta, &ta_off.gtp6, cmd::compact_va(a.gtp_va[6]) & !127);
+        put_u64(ta, at(ta_off.gtp7), cmd::compact_va(a.gtp_va[7]));
     }
-    put64_all(ta, &ta_off.layermeta, v.ta_layermeta);
-    put64_all(ta, &ta_off.pm_scratch, a.pm_scratch);
-    put64(ta, at(ta_off.pm_metric), a.pm_metric);
-    put64_all(ta, &ta_off.ids, a.ta_ids);
-    put64_all(ta, &ta_off.key, v.key);
-    put64(ta, at(ta_off.ta_status), a.ta_status_va | 1);
-    put32(ta, 0x7a0, a.stamp_val);
-    put32(ta, 0x7a4, u32::from(!is_v26b123 && a.fragment_busy));
-    put64(ta, 0x7a8, a.fs_kick_ts & 0x00ff_ffff_ffff);
+    put_u64_all(ta, &ta_off.layermeta, v.ta_layermeta);
+    put_u64_all(ta, &ta_off.pm_scratch, a.pm_scratch);
+    put_u64(ta, at(ta_off.pm_metric), a.pm_metric);
+    put_u64_all(ta, &ta_off.ids, a.ta_ids);
+    put_u64_all(ta, &ta_off.key, v.key);
+    put_u64(ta, at(ta_off.ta_status), a.ta_status_va | 1);
+    put_u32(ta, 0x7a0, a.stamp_val);
+    put_u32(ta, 0x7a4, u32::from(!is_v26b123 && a.fragment_busy));
+    put_u64(ta, 0x7a8, a.fs_kick_ts & 0x00ff_ffff_ffff);
     ta[0x7b0] = a.pass_seq;
     ta[0x7b1] = a.pass_seq;
     if is_m5 {
-        put64(ta, 0x7d6, v.deflake_stream);
+        put_u64(ta, 0x7d6, v.deflake_stream);
     } else {
-        put32(ta, 0x7d6, v.deflake_stream as u32);
+        put_u32(ta, 0x7d6, v.deflake_stream as u32);
     }
-    put32(ta, 0x86e, (a.ta_ids >> 32) as u32);
+    put_u32(ta, 0x86e, (a.ta_ids >> 32) as u32);
     if !is_m5 {
-        put64(ta, 0x87a, p.sampler_heap);
-        put32(ta, 0x882, p.sampler_count);
-        put32(ta, 0x886, v.sampler_max);
+        put_u64(ta, 0x87a, p.sampler_heap);
+        put_u32(ta, 0x882, p.sampler_count);
+        put_u32(ta, 0x886, v.sampler_max);
     }
-    put32(ta, 0x8b6, a.stamp_val);
+    put_u32(ta, 0x8b6, a.stamp_val);
     if is_m5 {
-        put32(ta, 0x8be, a.render_channel);
-        put32(ta, 0x8c2, 0);
+        put_u32(ta, 0x8be, a.render_channel);
+        put_u32(ta, 0x8c2, 0);
     } else {
-        put32(ta, 0x8c2, u32::from(a.ta_notify));
+        put_u32(ta, 0x8c2, u32::from(a.ta_notify));
     }
-    put64(ta, 0x8c6, v.ta_completion);
-    put64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
+    put_u64(ta, 0x8c6, v.ta_completion);
+    put_u64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
     if !is_m5 {
-        put32(ta, 0x8d6, a.ordinal as u32);
+        put_u32(ta, 0x8d6, a.ordinal as u32);
     }
-    put64(ta, 0x8fe, a.timestamp_va);
+    put_u64(ta, 0x8fe, a.timestamp_va);
     let tail_shift = if a.j813 { 6 } else { 0 };
     if is_m5 {
-        put64(ta, 0x906, a.timestamp_va + 8);
-        put64(ta, 0x937 + tail_shift, v.tail_descriptor);
-        put64(ta, 0x93f + tail_shift, a.ta_usage_fw_va);
+        put_u64(ta, 0x906, a.timestamp_va + 8);
+        put_u64(ta, 0x937 + tail_shift, v.tail_descriptor);
+        put_u64(ta, 0x93f + tail_shift, a.ta_usage_fw_va);
     } else {
         let (b0, b1) = if a.ordinal == 0 { (0xd0, 0x91) } else { (0, 0) };
         ta[0x93e] = b0;
         ta[0x93f] = b1;
-        put64(ta, 0x945, a.ta_status_va);
+        put_u64(ta, 0x945, a.ta_status_va);
     }
 
-    put64(fs, 0x04, v.fs_sequence);
-    put64(fs, 0x20, a.kick_record_va);
-    put64(fs, 0x30, a.scene_va);
-    put64(fs, 0x40, a.tilemap_va);
+    put_u64(fs, 0x04, v.fs_sequence);
+    put_u64(fs, 0x20, a.kick_record_va);
+    put_u64(fs, 0x30, a.scene_va);
+    put_u64(fs, 0x40, a.tilemap_va);
     fs[0x90] = a.pass_seq;
     for base in FRAGMENT_PROGRAMS {
-        put64(fs, base + PROGRAM_AREA, a.fs_desc_low_va + base as u64);
+        put_u64(fs, base + PROGRAM_AREA, a.fs_desc_low_va + base as u64);
     }
-    put64(fs, at(fs_off.eot_va), v.eot_va);
+    put_u64(fs, at(fs_off.eot_va), v.eot_va);
     if fs_off.store_pipeline_2 != 0 {
-        put64(fs, at(fs_off.store_pipeline_2), v.eot_va);
+        put_u64(fs, at(fs_off.store_pipeline_2), v.eot_va);
     }
-    put64(fs, at(fs_off.bg_va), v.bg_va);
-    put64(fs, at(fs_off.heapmeta), a.heapmeta_va);
+    put_u64(fs, at(fs_off.bg_va), v.bg_va);
+    put_u64(fs, at(fs_off.heapmeta), a.heapmeta_va);
     if fs_off.scissor != 0 {
-        put64(fs, at(fs_off.scissor), p.isp_scissor_base);
+        put_u64(fs, at(fs_off.scissor), p.isp_scissor_base);
     }
     if fs_off.dbias != 0 {
-        put64(fs, at(fs_off.dbias), p.isp_dbias_base);
+        put_u64(fs, at(fs_off.dbias), p.isp_dbias_base);
     }
-    put64(fs, at(fs_off.depth_clear), u64::from(p.depth_clear_value));
-    put64(fs, at(fs_off.stencil_clear), v.stencil_word);
-    put64(fs, at(fs_off.occlusion), p.isp_oclqry_base);
-    put64(fs, at(fs_off.tilemap), a.tilemap_va);
-    put64(fs, at(fs_off.layermeta), v.fs_layermeta);
-    put64_all(fs, &fs_off.aux_fb, a.aux_fb_va);
-    put64_all(fs, &fs_off.ids, a.fs_ids);
-    put64(fs, at(fs_off.pm_scratch), a.pm_scratch);
+    put_u64(fs, at(fs_off.depth_clear), u64::from(p.depth_clear_value));
+    put_u64(fs, at(fs_off.stencil_clear), v.stencil_word);
+    put_u64(fs, at(fs_off.occlusion), p.isp_oclqry_base);
+    put_u64(fs, at(fs_off.tilemap), a.tilemap_va);
+    put_u64(fs, at(fs_off.layermeta), v.fs_layermeta);
+    put_u64_all(fs, &fs_off.aux_fb, a.aux_fb_va);
+    put_u64_all(fs, &fs_off.ids, a.fs_ids);
+    put_u64(fs, at(fs_off.pm_scratch), a.pm_scratch);
     if fs_off.aux_control != 0 {
-        put64(fs, at(fs_off.aux_control), if a.j813 { 0 } else { a.fs_aux_control });
+        put_u64(fs, at(fs_off.aux_control), if a.j813 { 0 } else { a.fs_aux_control });
     }
-    put64_all(fs, &fs_off.key, v.key);
-    put64(fs, at(fs_off.frag_status), a.fs_status_va | 1);
+    put_u64_all(fs, &fs_off.key, v.key);
+    put_u64(fs, at(fs_off.frag_status), a.fs_status_va | 1);
     let po = &fs_off.partial;
-    put64(fs, at(po.store_eot_va), v.peot_va);
-    put64(fs, at(po.resume_eot_va), v.peot_va);
-    put64(fs, at(po.resume_bg_va), v.pbg_va);
-    put64(fs, at(po.resume_stencil), v.stencil_word);
-    put64(fs, at(po.load_bg_va), v.pbg_va);
-    put64(fs, at(po.load_stencil), v.stencil_word);
+    put_u64(fs, at(po.store_eot_va), v.peot_va);
+    put_u64(fs, at(po.resume_eot_va), v.peot_va);
+    put_u64(fs, at(po.resume_bg_va), v.pbg_va);
+    put_u64(fs, at(po.resume_stencil), v.stencil_word);
+    put_u64(fs, at(po.load_bg_va), v.pbg_va);
+    put_u64(fs, at(po.load_stencil), v.stencil_word);
     if po.store_pipeline_2 != 0 {
-        put64(fs, at(po.store_pipeline_2), v.peot_va);
+        put_u64(fs, at(po.store_pipeline_2), v.peot_va);
     }
     if po.resume_pipeline_2 != 0 {
-        put64(fs, at(po.resume_pipeline_2), v.peot_va);
+        put_u64(fs, at(po.resume_pipeline_2), v.peot_va);
     }
     if po.load_pipeline_2 != 0 {
-        put64(fs, at(po.load_pipeline_2), v.eot_va);
+        put_u64(fs, at(po.load_pipeline_2), v.eot_va);
     }
-    put64(fs, 0x1d20, p.isp_dbias_base);
-    put64(fs, 0x1d30, p.isp_scissor_base);
-    put64(fs, 0x1d40, p.isp_oclqry_base);
-    put64(fs, 0x1e80, v.bg_va);
-    put64(fs, 0x1eb0, v.pbg_va);
-    put64(fs, 0x1f7c, v.eot_va);
-    put64(fs, 0x1f9c, v.peot_va);
+    put_u64(fs, 0x1d20, p.isp_dbias_base);
+    put_u64(fs, 0x1d30, p.isp_scissor_base);
+    put_u64(fs, 0x1d40, p.isp_oclqry_base);
+    put_u64(fs, 0x1e80, v.bg_va);
+    put_u64(fs, 0x1eb0, v.pbg_va);
+    put_u64(fs, 0x1f7c, v.eot_va);
+    put_u64(fs, 0x1f9c, v.peot_va);
     if is_m5 {
-        put64(fs, 0x1fa8, v.zs_clear);
+        put_u64(fs, 0x1fa8, v.zs_clear);
     } else {
-        put32(fs, 0x1fa8, p.depth_clear_value);
+        put_u32(fs, 0x1fa8, p.depth_clear_value);
     }
-    put32(fs, 0x2108, (a.fs_ids >> 32) as u32);
-    put32(fs, 0x2150, a.stamp_val);
+    put_u32(fs, 0x2108, (a.fs_ids >> 32) as u32);
+    put_u32(fs, 0x2150, a.stamp_val);
     if is_m5 {
-        put32(fs, 0x2158, a.render_channel);
-        put32(fs, 0x215c, 0);
+        put_u32(fs, 0x2158, a.render_channel);
+        put_u32(fs, 0x215c, 0);
     } else if is_v26b123 {
-        put32(fs, 0x215c, u32::from(a.ordinal == 0));
+        put_u32(fs, 0x215c, u32::from(a.ordinal == 0));
     }
-    put64(fs, 0x2160, v.fs_completion);
-    put64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
+    put_u64(fs, 0x2160, v.fs_completion);
+    put_u64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
     if is_m5 {
-        put64(fs, 0x2198, a.timestamp_va + 16);
-        put64(fs, 0x21a0, a.timestamp_va + 24);
-        put64(fs, 0x21d9 + tail_shift, a.fs_usage_fw_va);
+        put_u64(fs, 0x2198, a.timestamp_va + 16);
+        put_u64(fs, 0x21a0, a.timestamp_va + 24);
+        put_u64(fs, 0x21d9 + tail_shift, a.fs_usage_fw_va);
     } else {
-        put32(fs, 0x2170, a.ordinal as u32);
-        put64(fs, 0x2198, a.timestamp_va);
-        put64(fs, 0x21a0, a.timestamp_va + 8);
-        put64(fs, 0x21d7, a.fs_status_va);
-        put64(fs, 0x21df, a.fs_status_fw_va);
+        put_u32(fs, 0x2170, a.ordinal as u32);
+        put_u64(fs, 0x2198, a.timestamp_va);
+        put_u64(fs, 0x21a0, a.timestamp_va + 8);
+        put_u64(fs, 0x21d7, a.fs_status_va);
+        put_u64(fs, 0x21df, a.fs_status_fw_va);
     }
 }
 
@@ -853,25 +844,25 @@ impl ClassicComputeTemplate {
     fn patch_compute(w: &mut [u8], s: &mut [u8], cdm_off: usize, p: &cmd::ComputeEncodeParams) {
         let cmd_id = (u64::from(p.compute_index) << 32) | 1;
         let sampler_n1 = if p.sampler_count == 0 { 0 } else { p.sampler_count.saturating_add(1) };
-        put64(w, cdm_off, p.cdm_base_va);
+        put_u64(w, cdm_off, p.cdm_base_va);
         // Zero full firmware-writable spans inside the already-dirty ranges.
         w[0x76c..0x798].fill(0);
         w[0x7dc..0x7e8].fill(0);
-        put64(w, 0x7ec, p.sampler_heap_va);
-        put32(w, 0x7f4, p.sampler_count);
-        put32(w, 0x7f8, sampler_n1);
-        put64(w, 0x7a0, p.cdm_end_va.saturating_sub(4));
-        put32(w, 0x810, p.stamp_val);
-        put64(w, 0x820, cmd_id);
+        put_u64(w, 0x7ec, p.sampler_heap_va);
+        put_u32(w, 0x7f4, p.sampler_count);
+        put_u32(w, 0x7f8, sampler_n1);
+        put_u64(w, 0x7a0, p.cdm_end_va.saturating_sub(4));
+        put_u32(w, 0x810, p.stamp_val);
+        put_u64(w, 0x820, cmd_id);
         w[0x82c..0x834].fill(0);
-        put64(w, 0x834, p.its_fw_va);
-        put64(w, 0x83c, p.its_fw_va + 8);
-        put64(w, 0x88b, u64::from(p.binding_generation));
+        put_u64(w, 0x834, p.its_fw_va);
+        put_u64(w, 0x83c, p.its_fw_va + 8);
+        put_u64(w, 0x88b, u64::from(p.binding_generation));
         w[0x893..0x8c0].fill(0);
-        put32(w, 0x900 + 0x038, p.compute_index);
-        put32(w, 0x900 + 0x28c, p.stamp_val);
-        put32(s, 0x038, p.compute_index);
-        put32(s, 0x28c, p.stamp_val);
+        put_u32(w, 0x900 + 0x038, p.compute_index);
+        put_u32(w, 0x900 + 0x28c, p.stamp_val);
+        put_u32(s, 0x038, p.compute_index);
+        put_u32(s, 0x28c, p.stamp_val);
     }
 
     #[inline(never)]
@@ -1160,62 +1151,62 @@ impl ClassicRenderTemplate {
         cmd::encode_classic_barrier(
             &mut sc[0x340..0x380], r.fw_stamp[0], target, r.event[0], target, false,
         );
-        put64(sc, 0x500, r.uma_submitted);
+        put_u64(sc, 0x500, r.uma_submitted);
         sc[0x600..0x640].fill(0);
 
-        put64(ta_w, 0x04, r.counter[0]);
-        put64(ta_w, o.ta_vdm as usize, cmd::compact_va(pkt.vdm_ctrl_stream_base) & !3);
+        put_u64(ta_w, 0x04, r.counter[0]);
+        put_u64(ta_w, o.ta_vdm as usize, cmd::compact_va(pkt.vdm_ctrl_stream_base) & !3);
         for &at in &o.ta_uuid {
-            put64(ta_w, at as usize, uuid64);
+            put_u64(ta_w, at as usize, uuid64);
         }
-        put32(ta_w, 0x780, target);
+        put_u32(ta_w, 0x780, target);
         ta_w[0x784..0x7a8].fill(0);
         ta_w[0x7b0..0x878].fill(0);
-        put32(ta_w, 0x878 + 0x10, target);
-        put32(ta_w, 0x878 + 0x20, r.uuid);
+        put_u32(ta_w, 0x878 + 0x10, target);
+        put_u32(ta_w, 0x878 + 0x20, r.uuid);
         ta_w[0x8a8..0x8c8].fill(0);
-        put64(ta_w, 0x8c8, prefs.scene + 0x600);
-        put64(ta_w, 0x8d0, prefs.scene + 0x608);
-        put64(ta_w, 0x917, u64::from(r.binding_generation));
+        put_u64(ta_w, 0x8c8, prefs.scene + 0x600);
+        put_u64(ta_w, 0x8d0, prefs.scene + 0x608);
+        put_u64(ta_w, 0x917, u64::from(r.binding_generation));
         ta_w[0x91f..0x940].fill(0);
 
-        put32(ta_s, 0x07c, r.uuid);
-        put64(ta_s, 0x190 + 0x28, r.counter[0]);
-        put64(ta_s, 0x1cc + 0x44, uuid64);
-        put64(ta_s, 0x1cc + 0x50 + 0x44, uuid64);
-        put32(ta_s, 0x268 + 0x40, r.uuid);
-        put32(ta_s, 0x268 + 0x50, target);
+        put_u32(ta_s, 0x07c, r.uuid);
+        put_u64(ta_s, 0x190 + 0x28, r.counter[0]);
+        put_u64(ta_s, 0x1cc + 0x44, uuid64);
+        put_u64(ta_s, 0x1cc + 0x50 + 0x44, uuid64);
+        put_u32(ta_s, 0x268 + 0x40, r.uuid);
+        put_u32(ta_s, 0x268 + 0x50, target);
 
-        put64(fs_w, 0x04, r.counter[1]);
-        put64(fs_w, o.fs_sc as usize, pkt.isp_scissor_base & !3);
-        put64(fs_w, o.fs_db as usize, pkt.isp_dbias_base & !3);
-        put64(fs_w, o.fs_dclear as usize, u64::from(pkt.depth_clear_value));
-        put64(fs_w, o.fs_bgobj as usize, bgobjvals);
-        put64(fs_w, o.fs_oc as usize, pkt.isp_oclqry_base & !15);
+        put_u64(fs_w, 0x04, r.counter[1]);
+        put_u64(fs_w, o.fs_sc as usize, pkt.isp_scissor_base & !3);
+        put_u64(fs_w, o.fs_db as usize, pkt.isp_dbias_base & !3);
+        put_u64(fs_w, o.fs_dclear as usize, u64::from(pkt.depth_clear_value));
+        put_u64(fs_w, o.fs_bgobj as usize, bgobjvals);
+        put_u64(fs_w, o.fs_oc as usize, pkt.isp_oclqry_base & !15);
         for &at in &o.fs_uuid {
-            put64(fs_w, at as usize, uuid64);
+            put_u64(fs_w, at as usize, uuid64);
         }
-        put64(fs_w, 0x7a0, pkt.isp_dbias_base);
-        put64(fs_w, 0x7b0, pkt.isp_scissor_base);
-        put64(fs_w, 0x7c0, pkt.isp_oclqry_base);
-        put64(fs_w, 0xa28, (bgobjvals << 32) | u64::from(pkt.depth_clear_value));
+        put_u64(fs_w, 0x7a0, pkt.isp_dbias_base);
+        put_u64(fs_w, 0x7b0, pkt.isp_scissor_base);
+        put_u64(fs_w, 0x7c0, pkt.isp_oclqry_base);
+        put_u64(fs_w, 0xa28, (bgobjvals << 32) | u64::from(pkt.depth_clear_value));
         fs_w[0xa58..0xbc0].fill(0);
         cmd::classic_put_segment_empty_tiles(fs_w, pkt);
-        put32(fs_w, 0xbc0 + 0x10, target);
-        put32(fs_w, 0xbc0 + 0x20, r.uuid);
+        put_u32(fs_w, 0xbc0 + 0x10, target);
+        put_u32(fs_w, 0xbc0 + 0x20, r.uuid);
         fs_w[0xbf0..0xc10].fill(0);
-        put64(fs_w, 0xc10, prefs.scene + 0x620);
-        put64(fs_w, 0xc18, prefs.scene + 0x628);
-        put64(fs_w, 0xc5f, u64::from(r.binding_generation));
+        put_u64(fs_w, 0xc10, prefs.scene + 0x620);
+        put_u64(fs_w, 0xc18, prefs.scene + 0x628);
+        put_u64(fs_w, 0xc5f, u64::from(r.binding_generation));
         fs_w[0xc67..0xc8b].fill(0);
         fs_w[0xc8c..0xca0].fill(0);
 
-        put32(fs_s, 0x0a0, r.uuid);
-        put64(fs_s, 0x1b0 + 0x28, r.counter[1]);
-        put64(fs_s, ts_start + 0x44, uuid64);
-        put64(fs_s, ts_start + 0x50 + 0x44, uuid64);
-        put32(fs_s, f + 0x04, r.uuid);
-        put32(fs_s, f + 0x14, target);
+        put_u32(fs_s, 0x0a0, r.uuid);
+        put_u64(fs_s, 0x1b0 + 0x28, r.counter[1]);
+        put_u64(fs_s, ts_start + 0x44, uuid64);
+        put_u64(fs_s, ts_start + 0x50 + 0x44, uuid64);
+        put_u32(fs_s, f + 0x04, r.uuid);
+        put_u32(fs_s, f + 0x14, target);
     }
 
     #[allow(clippy::too_many_arguments)]

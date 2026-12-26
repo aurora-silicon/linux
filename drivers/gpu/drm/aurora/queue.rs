@@ -10622,16 +10622,16 @@ impl Queue {
                     qos_slot, asid, scs,
                 );
             } else {
-                cmd::encode_sksm_kick_entry_for(
+                let header = cmd::encode_sksm_kick_entry_for(
                     ke, comp_qid, prio, kick_ts, parent_ts, parent_pipelined, deps, desc_fw_va,
                     desc_low_va, queue_va, qos_slot, asid, is_m5,
                     is_m5 && crate::chip::m5_board().g17d_forms, j813, g17p_regs, matrix_ops, scs,
                 );
-            }
-            if let Some(count) = mcache_count {
-                cmd::set_sksm_kick_entry_mcache(
-                    ke, desc_low_va + cmd::G17P_MCACHE_OFFSET as u64, count,
-                );
+                if let Some(count) = mcache_count {
+                    cmd::put_sksm_kick_entry_mcache(
+                        ke, header, desc_low_va + cmd::G17P_MCACHE_OFFSET as u64, count,
+                    );
+                }
             }
         }
         // SAFETY: `rec_off + 0x840 <= records.size`; `ticks_cpu` has 0x10
