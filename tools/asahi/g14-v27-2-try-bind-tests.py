@@ -702,7 +702,7 @@ mod event {{
 
 mod gpu {{
     use super::*;
-    pub const POOL_SLOTS: usize = 8;
+    pub const POOL_SLOTS: usize = 16;
     pub const TILER: usize = 0;
     pub const FRAGMENT: usize = 1;
     pub const COMPUTE_KICK: u64 = 1;
@@ -1141,6 +1141,7 @@ mod g14_v27_2_abi {{
     {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
 {clpc_ceiling_fn}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn render_pool_budget(')}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum TimeoutAction {{
@@ -1258,6 +1259,7 @@ struct State {{
     published: u64,
     late: u64,
     busy: u64,
+    render_slots: u64,
     skipped: u64,
     unacked: u64,
     deferred: u64,
@@ -1339,6 +1341,7 @@ impl Runtime {{
                 published: 0,
                 late: 0,
                 busy: 0,
+                render_slots: 0,
                 skipped: 0,
                 unacked: 0,
                 deferred: 0,
