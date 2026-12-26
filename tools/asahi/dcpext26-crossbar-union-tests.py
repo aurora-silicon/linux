@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-source = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
+source = ((ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text() + '\n' +
+          (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-tunnel.c').read_text())
 header = (ROOT / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--drop-native26', action='store_true')
