@@ -109,6 +109,33 @@ struct dcp_ext272 {
 	ktime_t steps_start;
 };
 
+/* The DCP's power domain and its two parents, leaf first. */
+enum { V27_EARLY_PS_SYS = 2, V27_EARLY_PS_N };
+
+struct dcp_v27_early {
+	/* The firmware's DART and the display's, held while the domains are off */
+	struct apple_dart_v27_cycle *firmware, *display;
+	/*
+	 * Each DART that came back without what it held, left dark and gated: the firmware
+	 * never runs again until a reboot. Kept across sleeps, as the stopped CPU is.
+	 */
+	bool firmware_lost, display_lost;
+	/* The domains' floors, cleared for the power cycle as macOS has them, until put back */
+	u32 min[V27_EARLY_PS_N];
+	bool min_saved;
+	/* When the last domain read off */
+	ktime_t off_at;
+	bool closed, workers_off, bl_work_off, soft_off;
+	/* RUN off by this sleep, and the domains lowered by it: the resume undoes both. */
+	bool stopped, powered_off;
+	/* Include a domain whose request timed out. Its parent can still be live. */
+	unsigned int domains_touched;
+	/* The sleep's steps, each with its result and time, for one line. */
+	char steps[384];
+	unsigned int steps_len;
+	ktime_t steps_start;
+};
+
 #if IS_ENABLED(CONFIG_KUNIT)
 int dcp_v27_sessions_checked(struct apple_dcp *dcp, bool open);
 int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp);

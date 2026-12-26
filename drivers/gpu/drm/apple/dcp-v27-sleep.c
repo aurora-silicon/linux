@@ -2851,33 +2851,6 @@ void dcp_v27_dpms_handoff(struct apple_dcp *dcp)
 #define V27_EARLY_HOLD_MS	12
 #define V27_EARLY_POWER_US	50000
 
-/* The DCP's power domain and its two parents, leaf first. */
-enum { V27_EARLY_PS_SYS = 2, V27_EARLY_PS_N };
-
-struct dcp_v27_early {
-	/* The firmware's DART and the display's, held while the domains are off */
-	struct apple_dart_v27_cycle *firmware, *display;
-	/*
-	 * Each DART that came back without what it held, left dark and gated: the firmware
-	 * never runs again until a reboot. Kept across sleeps, as the stopped CPU is.
-	 */
-	bool firmware_lost, display_lost;
-	/* The domains' floors, cleared for the power cycle as macOS has them, until put back */
-	u32 min[V27_EARLY_PS_N];
-	bool min_saved;
-	/* When the last domain read off */
-	ktime_t off_at;
-	bool closed, workers_off, bl_work_off, soft_off;
-	/* RUN off by this sleep, and the domains lowered by it: the resume undoes both. */
-	bool stopped, powered_off;
-	/* Include a domain whose request timed out. Its parent can still be live. */
-	unsigned int domains_touched;
-	/* The sleep's steps, each with its result and time, for one line. */
-	char steps[384];
-	unsigned int steps_len;
-	ktime_t steps_start;
-};
-
 /* Firmware 27.2, whose ABI the DT's sleep arguments are: its method table, by identity. */
 bool dcp_v27_early_selected(struct apple_dcp *dcp)
 {
@@ -4284,22 +4257,18 @@ int dcp_v27_early_dpms_on_locked(struct apple_dcp *dcp)
 int dcp_v27_early_resume(struct apple_dcp *dcp)
 {
 	struct dcp_v27_early *e = dcp->v27_early;
-	int ret;
 
 	/*
-	 * Stopped by DPMS before an s2idle: stay powered off so DPMS-on (or
-	 * DRM resume when the display was active) restarts it on demand.
+	 * Stopped by DPMS before sleep (s2idle or firmware deep sleep): stay
+	 * powered off and dark until DPMS-on (or DRM resume when the CRTC was
+	 * active) restarts the firmware on demand. This matches dcp_s2r_resume()
+	 * and avoids lighting a blanked panel with a stale frame on wake.
 	 */
-	if (dcp->dpms_powered_off && !pm_resume_via_firmware())
+	if (dcp->dpms_powered_off)
 		return 0;
 
 	if (e->stopped || e->domains_touched || e->firmware || e->display)
-		ret = dcp_v27_early_restart(dcp, e, false);
-	else {
-		dcp_v27_early_reopen(dcp, e);
-		ret = 0;
-	}
-	if (!ret)
-		dcp->dpms_powered_off = false;
-	return ret;
+		return dcp_v27_early_restart(dcp, e, false);
+	dcp_v27_early_reopen(dcp, e);
+	return 0;
 }
