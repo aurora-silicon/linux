@@ -63,7 +63,7 @@ VISIBLE_IF_KUNIT ssize_t dbgview_regs_read(struct file *file, char __user *ubuf,
 
 	if (pos < 0 || !IS_ALIGNED(pos, 4))
 		return -EINVAL;
-	if (pos >= dv->size)
+	if (pos >= ALIGN_DOWN(dv->size, 4))
 		return 0;
 
 	len = min_t(size_t, count, dv->size - pos);
@@ -107,7 +107,7 @@ EXPORT_SYMBOL_IF_KUNIT(dbgview_regs_fops);
 VISIBLE_IF_KUNIT int dbgview_snapshot(struct seq_file *s, unsigned int bytes)
 {
 	struct dbgview *dv = s->private;
-	size_t words = min_t(size_t, bytes, dv->size) / 4;
+	size_t words = min3((size_t)bytes, dv->size, (size_t)PAGE_SIZE) / 4;
 	unsigned long flags;
 	u64 before, after;
 	u32 *val;
@@ -158,6 +158,17 @@ const struct file_operations *dbgview_test_snapshot_fops(void)
 EXPORT_SYMBOL_IF_KUNIT(dbgview_test_snapshot_fops);
 #endif
 
+VISIBLE_IF_KUNIT int dbgview_validate_resource(const struct resource *res)
+{
+	if (!res || resource_type(res) != IORESOURCE_MEM ||
+	    res->end < res->start)
+		return -EINVAL;
+	if (!IS_ALIGNED(res->start, 4) || resource_size(res) < 4)
+		return -EINVAL;
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(dbgview_validate_resource);
+
 static int dbgview_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -170,7 +181,13 @@ static int dbgview_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	dv->dev = dev;
 
-	dv->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	ret = dbgview_validate_resource(res);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "invalid or unaligned MMIO resource\n");
+
+	dv->base = devm_ioremap_resource(dev, res);
 	if (IS_ERR(dv->base))
 		return PTR_ERR(dv->base);
 	dv->size = resource_size(res);
@@ -179,14 +196,15 @@ static int dbgview_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	platform_set_drvdata(pdev, dv);
+
 	dv->dir = debugfs_create_dir(dev_name(dev), dbgview_root);
 
 	debugfs_create_file_size("regs", 0400, dv->dir, dv,
-				 &dbgview_regs_fops, dv->size);
+				 &dbgview_regs_fops, ALIGN_DOWN(dv->size, 4));
 	debugfs_create_file("snapshot", 0400, dv->dir, dv,
 			    &dbgview_snapshot_fops);
 
-	platform_set_drvdata(pdev, dv);
 	return 0;
 }
 

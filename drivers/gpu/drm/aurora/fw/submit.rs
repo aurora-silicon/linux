@@ -4,6 +4,25 @@
 
 use super::*;
 
+/// Encodes a 0x20-byte G17P `page_pool_desc` row.
+///
+/// For render pools (`preserve_word3 = true`), writes only words 0..2 so firmware-owned word 3
+/// (`+0x18`) survives every reload across all G17P chips (T8140, T6040, T6041; matching stock
+/// `asahi/g17/runtime/render/pools.rs` and `sksm_install_page_pool_m5()` on G17P silicon).
+/// For compute pools (`preserve_word3 = false`), zeroes word 3 as stock compute pool init does.
+#[inline]
+pub(crate) fn encode_g17p_page_pool_desc(
+    row: &mut [u8], page_list_gva: u64, blocks: usize, preserve_word3: bool,
+) {
+    let pages = (blocks as u64) * 0x100;
+    put_u64(row, 0x00, (0x4_0000u64 << 41) | (page_list_gva >> 7));
+    put_u64(row, 0x08, pages << 33);
+    put_u64(row, 0x10, pages);
+    if !preserve_word3 {
+        put_u64(row, 0x18, 0);
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum SubmitRing {
     Classic(usize),
@@ -416,8 +435,13 @@ impl Firmware {
     pub(crate) fn control_fence(&self) -> u64 { devctl_fence(self.sksm_tx.lock().devctl_posted) }
 
     pub(crate) fn asid_pick_state(&self) -> (u64, u64) {
-        let names = self.sksm_comp_graphs.lock().named_asids()
-            | self.sksm_render_graphs.lock().graphs.named_asids();
+        let comp = {
+            let pool = self.sksm_comp_graphs.lock();
+            let a = self.sksm_comp_scrub_asid.load(Ordering::Acquire);
+            let scrub_bit = if a != 0 && a < u64::BITS { 1u64 << a } else { 0 };
+            pool.named_asids() | scrub_bit
+        };
+        let names = comp | self.sksm_render_graphs.lock().graphs.named_asids();
         (self.sksm_control_witnessed(), names)
     }
 
@@ -1154,21 +1178,53 @@ impl Firmware {
         let _ = self.sksm_compute_active.swap(true, Ordering::AcqRel);
     }
 
-    pub(crate) fn sksm_install_page_pool_g17p(&self, slot: u32, page_list_gva: u64, blocks: usize) {
+    pub(crate) fn sksm_install_page_pool_g17p(
+        &self, slot: u32, page_list_gva: u64, blocks: usize, preserve_word3: bool,
+    ) {
         let pp_cpu = load_ptr::<u8>(&self.sksm_pp_cpu);
         let off = (slot as usize) * 0x20;
         if pp_cpu.is_null() || off + 0x20 > PAGE_SIZE { return; }
-        let pages = (blocks as u64) * 0x100;
         // SAFETY: `off + 0x20 <= PAGE_SIZE` inside `page_pool_desc`.
         unsafe {
             let p = core::slice::from_raw_parts_mut(pp_cpu.add(off), 0x20);
-            put_u64(p, 0x00, (0x4_0000u64 << 41) | (page_list_gva >> 7));
-            put_u64(p, 0x08, pages << 33);
-            put_u64(p, 0x10, pages);
-            put_u64(p, 0x18, 0);
+            encode_g17p_page_pool_desc(p, page_list_gva, blocks, preserve_word3);
         }
         // SAFETY: aligned cache clean.
         unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
+    }
+
+    pub(crate) fn read_g17p_page_pool_desc(&self, slot: u32) -> Option<[u64; 4]> {
+        let pp_cpu = load_ptr::<u8>(&self.sksm_pp_cpu);
+        let off = (slot as usize) * 0x20;
+        if pp_cpu.is_null() || off + 0x20 > PAGE_SIZE { return None; }
+        // SAFETY: `off + 0x20 <= PAGE_SIZE` inside `page_pool_desc`; aligned 64-byte invalidate.
+        unsafe {
+            shim::flush_inval_range(pp_cpu.add(off & !63), 64);
+            let p = pp_cpu.add(off);
+            Some([
+                rd_u64(p), rd_u64(p.add(0x08)), rd_u64(p.add(0x10)), rd_u64(p.add(0x18)),
+            ])
+        }
+    }
+
+    pub(crate) fn note_vacated_pool(
+        &self, asid: u32, fl_slot: u32, fl_gen: u64, gva: u64, bytes: u64, kind: VacatedPoolKind,
+    ) {
+        if self.spec.is_m5_family() || bytes == 0 { return; }
+        let rec = VacatedPoolRecord {
+            gva,
+            bytes,
+            fl_gen,
+            at_ns: shim::timer_ns(),
+            asid,
+            fl_slot: fl_slot.min(u32::from(u16::MAX)) as u16,
+            kind,
+        };
+        self.vacated_pools.lock().push(rec);
+    }
+
+    pub(crate) fn copy_vacated_pools(&self, out: &mut [VacatedPoolRecord]) -> usize {
+        self.vacated_pools.lock().snapshot_newest(out)
     }
 
     pub(crate) fn sksm_install_page_pool_m5(&self, slot: u32, row: &[u8; 0x40]) {

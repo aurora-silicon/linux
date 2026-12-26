@@ -67,8 +67,6 @@ pub(crate) trait PooledGraph {
     fn shrink(&mut self);
     fn ready(&self) -> bool { self.warm() }
     fn scrub_pending(&self) -> bool { false }
-    fn begin_scrub(&mut self) -> Option<crate::queue::BulkScrubJob> { None }
-    fn finish_scrub(&mut self, _gen: u32, _ok: bool) {}
 }
 
 impl<T: PooledGraph> PooledGraph for KBox<T> {
@@ -78,8 +76,6 @@ impl<T: PooledGraph> PooledGraph for KBox<T> {
     fn shrink(&mut self) { (**self).shrink() }
     fn ready(&self) -> bool { (**self).ready() }
     fn scrub_pending(&self) -> bool { (**self).scrub_pending() }
-    fn begin_scrub(&mut self) -> Option<crate::queue::BulkScrubJob> { (**self).begin_scrub() }
-    fn finish_scrub(&mut self, gen: u32, ok: bool) { (**self).finish_scrub(gen, ok) }
 }
 
 pub(super) struct Idle<G> {
@@ -135,22 +131,6 @@ impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
             if slot.as_ref().is_some_and(|e| f(&e.graph)) { mask |= 1u64 << i; }
         }
         mask
-    }
-
-    pub(crate) fn begin_scrub(&mut self, skip: u64) -> Option<(usize, crate::queue::BulkScrubJob)> {
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if skip & (1u64 << i) != 0 { continue; }
-            if let Some(job) = slot.as_mut().and_then(|e| e.graph.begin_scrub()) {
-                return Some((i, job));
-            }
-        }
-        None
-    }
-
-    pub(crate) fn finish_scrub(&mut self, i: usize, gen: u32, ok: bool) {
-        if let Some(e) = self.slots.get_mut(i).and_then(Option::as_mut) {
-            e.graph.finish_scrub(gen, ok);
-        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -591,6 +571,8 @@ pub(crate) struct FwPool {
     pub(super) dev: *mut bindings::device,
     pub(super) spec: &'static ChipSpec,
     pub(super) uat: Arc<Uat>,
+    pub(super) quarantine_held_comp: AtomicU32,
+    pub(super) quarantine_held_render: AtomicU32,
     #[pin]
     pub(super) inner: Mutex<FwPoolInner>,
 }
@@ -614,12 +596,29 @@ impl FwPool {
         Arc::pin_init(
             pin_init!(Self {
                 dev, spec, uat,
+                quarantine_held_comp: AtomicU32::new(0),
+                quarantine_held_render: AtomicU32::new(0),
                 inner <- new_mutex!(FwPoolInner {
                     cursor_va: start, ..Default::default()
                 }),
             }),
             GFP_KERNEL,
         )
+    }
+
+    pub(super) fn note_quarantine_held(&self, render: bool) {
+        let slot = if render { &self.quarantine_held_render } else { &self.quarantine_held_comp };
+        slot.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn note_quarantine_unheld(&self, render: bool) {
+        let slot = if render { &self.quarantine_held_render } else { &self.quarantine_held_comp };
+        let _ = slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
+
+    pub(super) fn clear_quarantine_held(&self) {
+        self.quarantine_held_comp.store(0, Ordering::Relaxed);
+        self.quarantine_held_render.store(0, Ordering::Relaxed);
     }
 
     pub(super) fn recycle(&self, gpu_va: u64, size: usize) {

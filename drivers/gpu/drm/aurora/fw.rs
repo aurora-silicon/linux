@@ -38,8 +38,8 @@ use crate::target::{
     target_arena_end, target_arena_start, tvb, VaArena, M5_POOL_ARENA_START,
 };
 use crate::uat::{
-    Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW,
-    PTE_GPU_SHARED_RW,
+    Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_CACHED_RW,
+    PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
 use crate::vm::OpenPairStep;
 
@@ -138,11 +138,14 @@ pub(crate) use self::recovery::{
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::recovery::{
-    M5Blame, m5_restart_blame, sksm_head_watch, Renewal, sksm_head_shares, sksm_renewal,
-    Progress, progress_verdict, g17p_progress_verdict,
+    fault_va_in_g17p_wide_pool, G17P_RECOVERY_VALID, G17P_RECOVERY_CANCELLED, G17pRecoveryRecord,
+    decode_g17p_recovery_record, apply_g17p_recovery_records, M5Blame, m5_restart_blame,
+    sksm_head_watch, Renewal, sksm_head_shares, sksm_renewal, Progress, progress_verdict,
+    g17p_progress_verdict,
 };
 use self::recovery::{CLASSIC_RECOVERY_PHASE_OFF, SKSM_LIVENESS_NS};
 pub(crate) use self::sksm::{
+    VACATED_POOL_HISTORY, VacatedPoolKind, VacatedPoolRecord, VacatedPoolHistory,
     SKSM_RENDER_GRAPH_SLOTS, SKSM_QUEUE_LIMIT, sksm_render_pair_qids, sksm_render_pair_of,
     sksm_idle_render_freelist_release, is_sksm_render_qid, IdleFlEntry, IdleFlSlot, IdleFlTable,
     SKSM_GRAPH_IDLE_SHRINK, TvbGrowReq, TvbGrowQueue,
@@ -158,9 +161,9 @@ pub(crate) use self::submit::{
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::submit::{
-    classic_tx_remaining_mask, ClassicRenderTxMarks, ClassicComputeTxMarks,
-    CLASSIC_COALESCE_MAX_CMDS, CLASSIC_COALESCE_MAX_ENTRIES, PendingClassicTx,
-    ClassicTxCoalescer, devctl_try_advance, devctl_witnessed, devctl_fence,
+    encode_g17p_page_pool_desc, classic_tx_remaining_mask, ClassicRenderTxMarks,
+    ClassicComputeTxMarks, CLASSIC_COALESCE_MAX_CMDS, CLASSIC_COALESCE_MAX_ENTRIES,
+    PendingClassicTx, ClassicTxCoalescer, devctl_try_advance, devctl_witnessed, devctl_fence,
 };
 use self::submit::{ClassicTxState, alloc_classic_tx, SksmTxState};
 pub(crate) use self::telemetry::{
@@ -682,6 +685,8 @@ pub(crate) struct Firmware {
     #[pin]
     sksm_comp_graphs:
         Mutex<KBox<IdlePool<KBox<crate::queue::SksmComputeGraph>, SKSM_COMP_GRAPH_SLOTS>>>,
+    /// ASID of the compute graph popped by `take_comp_scrub`, updated under `sksm_comp_graphs`.
+    sksm_comp_scrub_asid: AtomicU32,
     #[pin]
     killed_sched_pages: Mutex<KilledSchedPages>,
     #[pin]
@@ -723,6 +728,8 @@ pub(crate) struct Firmware {
     sksm_render_pool_arena: Mutex<VaArena>,
     #[pin]
     sksm_tvb_queue: SpinLockIrq<KBox<TvbGrowQueue>>,
+    #[pin]
+    vacated_pools: SpinLockIrq<KBox<VacatedPoolHistory>>,
     #[pin]
     classic_tx: SpinLockIrq<KBox<ClassicTxState>>,
     #[pin]
@@ -930,11 +937,35 @@ impl Firmware {
     }
 
     pub(crate) fn map_lower_pages(&self, lower_gva: u64, pages: &[u64]) -> Result {
-        for (i, &pa) in pages.iter().enumerate() {
-            self.uat.map_lower_fw_range(
-                lower_gva + (i as u64) * (PAGE_SIZE as u64), pa, PAGE_SIZE as u64,
-                PTE_GPU_SHARED_RW,
-            )?;
+        if !pages.is_empty() {
+            self.uat.map_lower_fw_pages(lower_gva, pages, PTE_GPU_SHARED_RW)?;
+        }
+        self.uat.sync_and_mirror();
+        Ok(())
+    }
+
+    /// Map a contiguous SKSM USC pool backing in `kernel_lower_pt` split at `table_bytes`
+    /// (page-aligned): `[0, table_bytes)` uncached (`PTE_GPU_SHARED_RW`, CPU-seeded tables) and
+    /// `[table_bytes, len)` GPU L2 + SLC write-back cached (`PTE_GPU_CACHED_RW`, GPU-only USC
+    /// scratch and RT traversal blocks), matching the client VM's split cacheability.
+    pub(crate) fn map_lower_split_pool_pages(
+        &self, lower_gva: u64, pages: &[u64], table_bytes: usize,
+    ) -> Result {
+        if table_bytes % PAGE_SIZE != 0 {
+            return Err(EINVAL);
+        }
+        let split = table_bytes / PAGE_SIZE;
+        if split > pages.len() {
+            return Err(EINVAL);
+        }
+        if !pages.is_empty() {
+            self.uat.map_lower_fw_pages_with(lower_gva, pages, |i| {
+                if i < split {
+                    PTE_GPU_SHARED_RW
+                } else {
+                    PTE_GPU_CACHED_RW
+                }
+            })?;
         }
         self.uat.sync_and_mirror();
         Ok(())
@@ -1267,6 +1298,7 @@ impl Firmware {
             if next.is_none() { break; }
         }
         self.sksm_quarantine_waiting.clear();
+        self.pool.clear_quarantine_held();
         drop(core::mem::take(&mut *self.held_kills.lock()));
         loop {
             let next = self.quarantined_classic_comp.lock().iter_mut().find_map(Option::take);

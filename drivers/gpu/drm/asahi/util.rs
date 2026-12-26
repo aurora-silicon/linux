@@ -27,9 +27,10 @@ where
     #[allow(clippy::eq_op)]
     let one: T = !def / !def;
 
-    assert!((b & (b - one)) == def);
+    assert!(b != def && (b & (b - one)) == def);
 
-    (a + b - one) & !(b - one)
+    let mask = b - one;
+    (a + mask) & !mask
 }
 
 /// Aligns an integer type down to a power of two.
@@ -47,7 +48,7 @@ where
     #[allow(clippy::eq_op)]
     let one: T = !def / !def;
 
-    assert!((b & (b - one)) == def);
+    assert!(b != def && (b & (b - one)) == def);
 
     a & !(b - one)
 }
@@ -69,7 +70,9 @@ where
     }
     fn is_superset(&self, other: Self) -> bool {
         !self.is_empty()
-            && (other.is_empty() || (other.start >= self.start && other.end <= self.end))
+            && other.start <= other.end
+            && other.start >= self.start
+            && other.end <= self.end
     }
     fn range(&self) -> T {
         if self.is_empty() {
@@ -94,6 +97,133 @@ pub(crate) fn gcd(in_n: u64, in_m: u64) -> u64 {
     }
 
     m
+}
+
+// Keep the KUnit test module ahead of `AnyBitPattern` so host selftests that
+// slice `AnyBitPattern`..EOF from this file compile cleanly without KUnit macros.
+#[kernel::macros::kunit_tests(asahi_util)]
+mod tests {
+    use super::*;
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    struct Pair {
+        first: u32,
+        second: u32,
+    }
+
+    // SAFETY: `Pair` consists solely of two `u32` fields with no padding.
+    unsafe impl AnyBitPattern for Pair {}
+    // SAFETY: All bit patterns are valid for `u32` and it has no padding.
+    unsafe impl AnyBitPattern for u32 {}
+
+    #[test]
+    fn align_and_align_down_handle_top_block_and_unit_alignment() {
+        assert_eq!(align(0u64, 0x4000), 0);
+        assert_eq!(align(1u64, 0x4000), 0x4000);
+        assert_eq!(align(0x4000u64, 0x4000), 0x4000);
+        assert_eq!(align(u64::MAX & !0x3fff, 0x4000), u64::MAX & !0x3fff);
+        assert_eq!(align(u64::MAX, 1u64), u64::MAX);
+        assert_eq!(align(u32::MAX & !0xfff, 0x1000), u32::MAX & !0xfff);
+
+        assert_eq!(align_down(u64::MAX, 0x4000), u64::MAX & !0x3fff);
+        assert_eq!(align_down(u64::MAX, 1u64), u64::MAX);
+        assert_eq!(align_down(0x4001usize, 0x4000), 0x4000);
+    }
+
+    #[test]
+    fn is_superset_rejects_inverted_and_out_of_bounds_empty_ranges() {
+        let outer = 0x1000u64..0x2000u64;
+
+        assert!(outer.is_superset(0x1000..0x2000));
+        assert!(outer.is_superset(0x1200..0x1800));
+        assert!(outer.is_superset(0x1000..0x1000));
+        assert!(outer.is_superset(0x1500..0x1500));
+        assert!(outer.is_superset(0x2000..0x2000));
+
+        assert!(!outer.is_superset(0xdead_0000..0x0));
+        assert!(!outer.is_superset(0x1800..0x1200));
+        assert!(!outer.is_superset(0xffff_0000..0xffff_0000));
+        assert!(!outer.is_superset(0..0));
+        assert!(!outer.is_superset(0x2001..0x2001));
+        assert!(!outer.is_superset(0x0800..0x1800));
+        assert!(!outer.is_superset(0x1800..0x2800));
+        assert!(!(0x1000u64..0x1000).is_superset(0x1000..0x1000));
+        assert!(!(0x2000u64..0x1000).is_superset(0x1000..0x1000));
+    }
+
+    #[test]
+    fn reader_skip_saturates_without_overflow_or_wrap() {
+        let raw = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut reader = Reader::new(&raw);
+
+        reader.skip(4);
+        assert_eq!(
+            reader.read::<u32>().unwrap(),
+            u32::from_le_bytes([5, 6, 7, 8])
+        );
+        assert!(reader.is_empty());
+
+        reader.rewind();
+        reader.skip(usize::MAX);
+        assert!(reader.is_empty());
+        assert!(reader.read::<u32>().is_err());
+
+        reader.skip(16);
+        assert!(reader.is_empty());
+        assert!(reader.read_up_to::<u32>(0).is_err());
+
+        reader.rewind();
+        assert_eq!(
+            reader.read::<u32>().unwrap(),
+            u32::from_le_bytes([1, 2, 3, 4])
+        );
+    }
+
+    #[test]
+    fn read_supported_accepts_zero_unsupported_fields_and_tail() {
+        let raw = [5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0];
+        let mut reader = Reader::new(&raw);
+        let pair: Pair = reader.read_supported(12, 4).unwrap();
+        assert_eq!(pair.first, 5);
+        assert_eq!(pair.second, 0);
+        assert_eq!(reader.read::<u32>().unwrap(), 6);
+        assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn read_supported_accepts_a_record_shorter_than_the_supported_part() {
+        let raw = [7, 0];
+        let mut reader = Reader::new(&raw);
+        let pair: Pair = reader.read_supported(2, 4).unwrap();
+        assert_eq!(pair.first, 7);
+        assert_eq!(pair.second, 0);
+        assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn read_supported_rejects_an_unsupported_field() {
+        let raw = [1, 0, 0, 0, 0, 1, 0, 0];
+        let mut reader = Reader::new(&raw);
+        assert!(reader.read_supported::<Pair>(8, 4).is_err());
+    }
+
+    #[test]
+    fn read_supported_rejects_a_nonzero_tail_beyond_the_type() {
+        let raw = [1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0x80];
+        let mut reader = Reader::new(&raw);
+        assert!(reader.read_supported::<Pair>(12, 8).is_err());
+        let mut reader = Reader::new(&raw);
+        let pair: Pair = reader.read_supported(8, 8).unwrap();
+        assert_eq!(pair.second, 2);
+    }
+
+    #[test]
+    fn read_supported_rejects_a_truncated_record() {
+        let raw = [1, 0, 0, 0];
+        let mut reader = Reader::new(&raw);
+        assert!(reader.read_supported::<Pair>(8, 8).is_err());
+    }
 }
 
 /// A value that can be populated from an untrusted byte record.
@@ -159,70 +289,10 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn skip(&mut self, size: usize) {
-        self.offset += size
+        self.offset = self.offset.saturating_add(size);
     }
 
     pub(crate) fn rewind(&mut self) {
         self.offset = 0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[repr(C)]
-    #[derive(Default, Copy, Clone)]
-    struct Pair {
-        first: u32,
-        second: u32,
-    }
-
-    unsafe impl AnyBitPattern for Pair {}
-    unsafe impl AnyBitPattern for u32 {}
-
-    #[test]
-    fn read_supported_accepts_zero_unsupported_fields_and_tail() {
-        let raw = [5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0];
-        let mut reader = Reader::new(&raw);
-        let pair: Pair = reader.read_supported(12, 4).unwrap();
-        assert_eq!(pair.first, 5);
-        assert_eq!(pair.second, 0);
-        assert_eq!(reader.read::<u32>().unwrap(), 6);
-        assert!(reader.is_empty());
-    }
-
-    #[test]
-    fn read_supported_accepts_a_record_shorter_than_the_supported_part() {
-        let raw = [7, 0];
-        let mut reader = Reader::new(&raw);
-        let pair: Pair = reader.read_supported(2, 4).unwrap();
-        assert_eq!(pair.first, 7);
-        assert_eq!(pair.second, 0);
-        assert!(reader.is_empty());
-    }
-
-    #[test]
-    fn read_supported_rejects_an_unsupported_field() {
-        let raw = [1, 0, 0, 0, 0, 1, 0, 0];
-        let mut reader = Reader::new(&raw);
-        assert!(reader.read_supported::<Pair>(8, 4).is_err());
-    }
-
-    #[test]
-    fn read_supported_rejects_a_nonzero_tail_beyond_the_type() {
-        let raw = [1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0x80];
-        let mut reader = Reader::new(&raw);
-        assert!(reader.read_supported::<Pair>(12, 8).is_err());
-        let mut reader = Reader::new(&raw);
-        let pair: Pair = reader.read_supported(8, 8).unwrap();
-        assert_eq!(pair.second, 2);
-    }
-
-    #[test]
-    fn read_supported_rejects_a_truncated_record() {
-        let raw = [1, 0, 0, 0];
-        let mut reader = Reader::new(&raw);
-        assert!(reader.read_supported::<Pair>(8, 8).is_err());
     }
 }

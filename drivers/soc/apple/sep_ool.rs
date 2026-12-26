@@ -57,6 +57,132 @@ pub(crate) fn lock_until<T>(
     }
 }
 
+/// Returns the checked half-open byte range `[off..off + len)` within `cap`,
+/// rejecting arithmetic overflow and out-of-bounds endpoints.
+fn ool_range(off: usize, len: usize, cap: usize) -> Option<core::ops::Range<usize>> {
+    let end = off.checked_add(len)?;
+    (end <= cap).then_some(off..end)
+}
+
+fn valid_ool_iova(iova: u64, len: u32) -> bool {
+    let unit = 1u64 << proto::IOVA_SHIFT;
+    if iova == 0 || (iova & (unit - 1)) != 0 {
+        return false;
+    }
+    if (iova >> proto::IOVA_SHIFT) > u64::from(u32::MAX) {
+        return false;
+    }
+    let max_end = 1u64 << (32 + proto::IOVA_SHIFT);
+    iova.checked_add(u64::from(len))
+        .is_some_and(|end| end <= max_end)
+}
+
+fn validate_ool_registration(
+    allocated: usize,
+    declared_in: usize,
+    declared_out: usize,
+    in_iova: u64,
+    out_iova: u64,
+) -> Result<(u32, u32)> {
+    if allocated == 0
+        || declared_in == 0
+        || declared_out == 0
+        || declared_in > allocated
+        || declared_out > allocated
+    {
+        return Err(EINVAL);
+    }
+    let in_len = u32::try_from(declared_in).map_err(|_| EINVAL)?;
+    let out_len = u32::try_from(declared_out).map_err(|_| EINVAL)?;
+    if !valid_ool_iova(in_iova, in_len) || !valid_ool_iova(out_iova, out_len) {
+        return Err(EINVAL);
+    }
+    Ok((in_len, out_len))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegisterFailure {
+    /// Failed before any DMA IOVA was submitted to the enclave; the pair can
+    /// remain owned by the driver and be retried or freed normally.
+    Clean(Error),
+    /// Failed at or after submitting an IOVA to the enclave; the pair must be
+    /// quarantined so teardown never frees pages SEP may still reference.
+    Exposed(Error),
+}
+
+fn run_ool_registration_ops(
+    endpoint: u8,
+    in_len: u32,
+    out_len: u32,
+    in_iova: u64,
+    out_iova: u64,
+    deadline_ms: Option<u64>,
+    mut now_ms: impl FnMut() -> u64,
+    mut send: impl FnMut(&proto::ControlOp) -> Result<()>,
+) -> core::result::Result<(), RegisterFailure> {
+    let ops = [
+        (false, proto::op_ool_inbound_size(endpoint, in_len)),
+        (true, proto::op_ool_inbound_addr(endpoint, in_iova)),
+        (false, proto::op_ool_outbound_size(endpoint, out_len)),
+        (true, proto::op_ool_outbound_addr(endpoint, out_iova)),
+    ];
+    let mut addr_exposed = false;
+
+    for (exposes_addr, op) in ops {
+        if deadline_ms.is_some_and(|d| now_ms().saturating_add(u64::from(op.timeout_ms())) > d) {
+            return Err(if addr_exposed {
+                RegisterFailure::Exposed(ETIMEDOUT)
+            } else {
+                RegisterFailure::Clean(ETIMEDOUT)
+            });
+        }
+        if exposes_addr {
+            addr_exposed = true;
+        }
+        if let Err(err) = send(&op) {
+            return Err(if addr_exposed {
+                RegisterFailure::Exposed(err)
+            } else {
+                RegisterFailure::Clean(err)
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Detaches a partially registered OOL pair from `slot` and leaks any
+/// driver-allocated coherent DMA buffers so `remove()` cannot free pages whose
+/// IOVA was already sent to SEP.
+fn quarantine_ool_pair(slot: &Mutex<Option<OolPair>>) {
+    let mut guard = slot.lock();
+    let pair: &mut Option<OolPair> = &mut guard;
+    if let Some(buffers) = pair.take() {
+        if matches!(buffers.inbound, handoff::Buffer::Allocated(_))
+            || matches!(buffers.outbound, handoff::Buffer::Allocated(_))
+        {
+            core::mem::forget(buffers);
+        }
+    }
+}
+
+fn ool_await_written_with(
+    off: usize,
+    len: usize,
+    attempts: u32,
+    mut probe_written: impl FnMut(usize, usize) -> Option<bool>,
+    mut sleep_once: impl FnMut(),
+) -> bool {
+    for _ in 0..attempts {
+        match probe_written(off, len) {
+            Some(true) => return true,
+            Some(false) => {}
+            None => return false,
+        }
+        sleep_once();
+    }
+    false
+}
+
 impl SepData {
     pub(crate) fn alloc_ool(
         dev: &device::Device<device::Core<'_>>,
@@ -64,7 +190,12 @@ impl SepData {
         allocated: usize,
         declared: (usize, usize),
     ) -> Result<OolPair> {
-        if declared.0 > allocated || declared.1 > allocated {
+        if allocated == 0
+            || declared.0 > allocated
+            || declared.1 > allocated
+            || u32::try_from(declared.0).is_err()
+            || u32::try_from(declared.1).is_err()
+        {
             return Err(EINVAL);
         }
 
@@ -114,6 +245,8 @@ impl SepData {
             || declared.1 == 0
             || declared.0 > b.allocated
             || declared.1 > b.allocated
+            || u32::try_from(declared.0).is_err()
+            || u32::try_from(declared.1).is_err()
         {
             return Err(EINVAL);
         }
@@ -158,25 +291,34 @@ impl SepData {
             )
         };
 
-        if declared_in > allocated || declared_out > allocated {
-            return Err(EINVAL);
-        }
+        let (in_len, out_len) =
+            validate_ool_registration(allocated, declared_in, declared_out, in_iova, out_iova)?;
 
         // drop the buffer lock before blocking control requests; the drain path takes it
         drop(guard);
 
-        for op in [
-            proto::op_ool_inbound_size(endpoint, declared_in as u32),
-            proto::op_ool_inbound_addr(endpoint, in_iova),
-            proto::op_ool_outbound_size(endpoint, declared_out as u32),
-            proto::op_ool_outbound_addr(endpoint, out_iova),
-        ] {
-            if deadline_ms
-                .is_some_and(|d| boottime_ms().saturating_add(u64::from(op.timeout_ms())) > d)
-            {
-                return Err(ETIMEDOUT);
+        match run_ool_registration_ops(
+            endpoint,
+            in_len,
+            out_len,
+            in_iova,
+            out_iova,
+            deadline_ms,
+            boottime_ms,
+            |op| self.control_request_required(op).map(|_| ()),
+        ) {
+            Ok(()) => {}
+            Err(RegisterFailure::Clean(err)) => return Err(err),
+            Err(RegisterFailure::Exposed(err)) => {
+                quarantine_ool_pair(slot);
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "ool: endpoint {:#04x} registration failed after exposing DMA address ({:?}); quarantining buffers\n",
+                    endpoint,
+                    err
+                );
+                return Err(err);
             }
-            self.control_request_required(&op)?;
         }
 
         {
@@ -199,19 +341,16 @@ impl SepData {
         off: usize,
         len: usize,
     ) -> Result<KVec<u8>> {
-        let mut guard = slot.lock();
-        let pair: &mut Option<OolPair> = &mut guard;
-        let buffers = pair.as_mut().ok_or(ENODEV)?;
-        if off + len > buffers.allocated {
-            return Err(EINVAL);
-        }
+        let guard = slot.lock();
+        let buffers = guard.as_ref().ok_or(ENODEV)?;
+        let range = ool_range(off, len, buffers.allocated).ok_or(EINVAL)?;
 
         let mut payload = KVec::new();
-        if len > 0 {
+        if !range.is_empty() {
             // SAFETY: the SEP fills this buffer while preparing a request and
             // then waits for the host's reply, so it is quiescent here, and the
             // driver is the only other accessor.
-            let src = unsafe { &buffers.outbound.as_ref()[off..off + len] };
+            let src = unsafe { &buffers.outbound.as_ref()[range] };
             payload.extend_from_slice(src, GFP_KERNEL)?;
         }
 
@@ -230,12 +369,14 @@ impl SepData {
         let Some(buffers) = guard.as_ref() else {
             return false;
         };
-        if off + out.len() > buffers.allocated {
+        let Some(range) = ool_range(off, out.len(), buffers.allocated) else {
             return false;
+        };
+        if !range.is_empty() {
+            // SAFETY: the region is within the allocation as checked above, and
+            // the driver is the only host-side accessor.
+            out.copy_from_slice(unsafe { &buffers.outbound.as_ref()[range] });
         }
-        // SAFETY: the region is within the allocation as checked above, and
-        // the driver is the only host-side accessor.
-        out.copy_from_slice(unsafe { &buffers.outbound.as_ref()[off..off + out.len()] });
         true
     }
 
@@ -246,15 +387,17 @@ impl SepData {
         let Some(buffers) = guard.as_ref() else {
             return;
         };
-        if off + len > buffers.allocated {
+        let Some(range) = ool_range(off, len, buffers.allocated) else {
             return;
+        };
+        if !range.is_empty() {
+            // SAFETY: the region is within the allocation as checked above, and
+            // the driver is the only host-side accessor. The enclave writes the
+            // region only to deliver a message, and the one it held has been
+            // looked at. If part of it was still landing, that part may land over
+            // the fill afterwards, as a header that has not landed yet does.
+            unsafe { buffers.outbound.as_mut()[range].fill(OOL_POISON_OUTBOUND) };
         }
-        // SAFETY: the region is within the allocation as checked above, and
-        // the driver is the only host-side accessor. The enclave writes the
-        // region only to deliver a message, and the one it held has been
-        // looked at. If part of it was still landing, that part may land over
-        // the fill afterwards, as a header that has not landed yet does.
-        unsafe { buffers.outbound.as_mut()[off..off + len].fill(OOL_POISON_OUTBOUND) };
     }
 
     pub(crate) fn ool_await_written(
@@ -263,27 +406,28 @@ impl SepData {
         off: usize,
         len: usize,
     ) -> bool {
-        for _ in 0..OOL_WRITE_POLL_ATTEMPTS {
-            {
+        ool_await_written_with(
+            off,
+            len,
+            OOL_WRITE_POLL_ATTEMPTS,
+            |off, len| {
                 let guard = slot.lock();
-                let Some(buffers) = guard.as_ref() else {
-                    return false;
-                };
-                if off + len > buffers.allocated {
-                    return true;
+                let buffers = guard.as_ref()?;
+                let range = ool_range(off, len, buffers.allocated)?;
+                if range.is_empty() {
+                    return Some(true);
                 }
                 // SAFETY: the region is within the allocation as checked above,
                 // and the driver is the only host-side accessor.
-                let region = unsafe { &buffers.outbound.as_ref()[off..off + len] };
-                if region.iter().any(|&b| b != OOL_POISON_OUTBOUND) {
-                    return true;
-                }
-            }
-            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(
-                OOL_WRITE_POLL_MS,
-            )));
-        }
-        false
+                let region = unsafe { &buffers.outbound.as_ref()[range] };
+                Some(region.iter().any(|&b| b != OOL_POISON_OUTBOUND))
+            },
+            || {
+                kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(
+                    OOL_WRITE_POLL_MS,
+                )));
+            },
+        )
     }
 
     pub(crate) fn ool_write(
@@ -294,12 +438,330 @@ impl SepData {
     ) -> Result<()> {
         let guard = slot.lock();
         let buffers = guard.as_ref().ok_or(ENODEV)?;
-        if off + bytes.len() > buffers.allocated {
+        let Some(range) = ool_range(off, bytes.len(), buffers.allocated) else {
             return Err(ENOSPC);
+        };
+        if !range.is_empty() {
+            // SAFETY: the SEP reads this buffer only after the reply message is
+            // sent, which happens after this returns; the driver is the only writer.
+            unsafe { buffers.inbound.as_mut()[range].copy_from_slice(bytes) };
         }
-        // SAFETY: the SEP reads this buffer only after the reply message is
-        // sent, which happens after this returns; the driver is the only writer.
-        unsafe { buffers.inbound.as_mut()[off..off + bytes.len()].copy_from_slice(bytes) };
         Ok(())
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_ool)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ool_range_guards_bounds_and_overflow() {
+        assert_eq!(ool_range(0, 0, 0), Some(0..0));
+        assert_eq!(ool_range(0x8000, 0, 0x8000), Some(0x8000..0x8000));
+        assert_eq!(ool_range(0x8001, 0, 0x8000), None);
+        assert_eq!(ool_range(0x4000, 0x4000, 0x8000), Some(0x4000..0x8000));
+        assert_eq!(ool_range(0x4000, 0x4001, 0x8000), None);
+        assert_eq!(ool_range(usize::MAX, 1, 0x8000), None);
+        assert_eq!(ool_range(1, usize::MAX, 0x8000), None);
+        assert_eq!(ool_range(usize::MAX, usize::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn validate_ool_registration_checks_sizes_and_iovas() {
+        let valid_in = 0x1000_0000u64;
+        let valid_out = 0x2000_0000u64;
+
+        assert_eq!(
+            validate_ool_registration(0x8000, 0x4000, 0x8000, valid_in, valid_out),
+            Ok((0x4000, 0x8000))
+        );
+        // Zero allocated or declared sizes must be rejected.
+        assert_eq!(
+            validate_ool_registration(0, 0, 0, valid_in, valid_out),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_ool_registration(0x8000, 0, 0x4000, valid_in, valid_out),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_ool_registration(0x8000, 0x4000, 0, valid_in, valid_out),
+            Err(EINVAL)
+        );
+        // Declared exceeding allocated must be rejected.
+        assert_eq!(
+            validate_ool_registration(0x4000, 0x4001, 0x4000, valid_in, valid_out),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_ool_registration(0x4000, 0x4000, 0x4001, valid_in, valid_out),
+            Err(EINVAL)
+        );
+        // Sizes above u32::MAX must not truncate silently.
+        if let Ok(over_u32) = usize::try_from(u64::from(u32::MAX) + 1) {
+            assert_eq!(
+                validate_ool_registration(over_u32, over_u32, 0x4000, valid_in, valid_out),
+                Err(EINVAL)
+            );
+            assert_eq!(
+                validate_ool_registration(over_u32, 0x4000, over_u32, valid_in, valid_out),
+                Err(EINVAL)
+            );
+        }
+        // IOVAs must be non-zero, 4 KiB-aligned, and fit in 44 bits with len.
+        assert_eq!(
+            validate_ool_registration(0x8000, 0x4000, 0x4000, 0, valid_out),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_ool_registration(0x8000, 0x4000, 0x4000, valid_in, 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_ool_registration(0x8000, 0x4000, 0x4000, valid_in + 0x100, valid_out),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_ool_registration(0x8000, 0x4000, 0x4000, valid_in, valid_out + 1),
+            Err(EINVAL)
+        );
+        let over_44bit = 1u64 << (32 + proto::IOVA_SHIFT);
+        assert_eq!(
+            validate_ool_registration(0x8000, 0x4000, 0x4000, over_44bit, valid_out),
+            Err(EINVAL)
+        );
+        // Last 4 KiB page below 1 << 44 fits a 0x1000 buffer, not a 0x2000 one.
+        let top_page = u64::from(u32::MAX) << proto::IOVA_SHIFT;
+        assert_eq!(
+            validate_ool_registration(0x2000, 0x1000, 0x1000, top_page, valid_out),
+            Ok((0x1000, 0x1000))
+        );
+        assert_eq!(
+            validate_ool_registration(0x2000, 0x2000, 0x1000, top_page, valid_out),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn register_ops_quarantine_boundary() {
+        let ep = proto::EP_XARM;
+        let in_iova = 0x1000_0000u64;
+        let out_iova = 0x2000_0000u64;
+        let timeout = u64::from(proto::CONTROL_TIMEOUT_MS);
+
+        // Full 4-op sequence succeeds and sends ops in order.
+        let mut seen = [0u8; 4];
+        let mut count = 0usize;
+        let res = run_ool_registration_ops(
+            ep,
+            0x4000,
+            0x8000,
+            in_iova,
+            out_iova,
+            Some(timeout * 4),
+            || 0,
+            |op| {
+                let f = proto::decode(&proto::encode_control(op, 1));
+                seen[count] = f.ty;
+                count += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(count, 4);
+        assert_eq!(seen, [0x04, 0x02, 0x05, 0x03]);
+
+        // Failure on OOL_IN_SIZE (op 0) has not exposed any IOVA -> Clean.
+        let res = run_ool_registration_ops(
+            ep,
+            0x4000,
+            0x8000,
+            in_iova,
+            out_iova,
+            None,
+            || 0,
+            |_| Err(ETIMEDOUT),
+        );
+        assert_eq!(res, Err(RegisterFailure::Clean(ETIMEDOUT)));
+
+        // Deadline expiring before OOL_IN_ADDR (op 1) is sent -> Clean.
+        let step = core::cell::Cell::new(0usize);
+        let res = run_ool_registration_ops(
+            ep,
+            0x4000,
+            0x8000,
+            in_iova,
+            out_iova,
+            Some(timeout + 500),
+            || if step.get() == 0 { 0 } else { 600 },
+            |_| {
+                step.set(step.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(RegisterFailure::Clean(ETIMEDOUT)));
+        assert_eq!(step.get(), 1);
+
+        // Failure on OOL_IN_ADDR (op 1) itself -> Exposed (IOVA may be in flight).
+        let mut sent = 0usize;
+        let res = run_ool_registration_ops(
+            ep,
+            0x4000,
+            0x8000,
+            in_iova,
+            out_iova,
+            None,
+            || 0,
+            |_| {
+                sent += 1;
+                if sent == 2 {
+                    Err(ETIMEDOUT)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(res, Err(RegisterFailure::Exposed(ETIMEDOUT)));
+        assert_eq!(sent, 2);
+
+        // Deadline expiring after OOL_IN_ADDR before OOL_OUT_SIZE (op 2) -> Exposed.
+        let sent = core::cell::Cell::new(0usize);
+        let res = run_ool_registration_ops(
+            ep,
+            0x4000,
+            0x8000,
+            in_iova,
+            out_iova,
+            Some(timeout + 500),
+            || if sent.get() < 2 { 0 } else { 600 },
+            |_| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(RegisterFailure::Exposed(ETIMEDOUT)));
+        assert_eq!(sent.get(), 2);
+
+        // Failure on OOL_OUT_SIZE (op 2) or OOL_OUT_ADDR (op 3) -> Exposed.
+        for fail_at in [3usize, 4usize] {
+            let mut sent = 0usize;
+            let res = run_ool_registration_ops(
+                ep,
+                0x4000,
+                0x8000,
+                in_iova,
+                out_iova,
+                None,
+                || 0,
+                |_| {
+                    sent += 1;
+                    if sent == fail_at {
+                        Err(EIO)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(res, Err(RegisterFailure::Exposed(EIO)));
+            assert_eq!(sent, fail_at);
+        }
+    }
+
+    #[test]
+    fn ool_await_written_rejects_oob_and_zero_len_fast_path() {
+        let mut buf = [OOL_POISON_OUTBOUND; 16];
+
+        // Out-of-bounds and wrapping ranges must return false immediately with 0 sleeps.
+        for (off, len) in [
+            (0usize, 17usize),
+            (16, 1),
+            (17, 0),
+            (usize::MAX, 1),
+            (1, usize::MAX),
+        ] {
+            let mut sleeps = 0u32;
+            let ready = ool_await_written_with(
+                off,
+                len,
+                10,
+                |o, l| {
+                    let range = ool_range(o, l, buf.len())?;
+                    if range.is_empty() {
+                        return Some(true);
+                    }
+                    Some(buf[range].iter().any(|&b| b != OOL_POISON_OUTBOUND))
+                },
+                || sleeps += 1,
+            );
+            assert!(!ready);
+            assert_eq!(sleeps, 0);
+        }
+
+        // In-bounds len == 0 returns true immediately without sleeping.
+        let mut sleeps = 0u32;
+        let ready = ool_await_written_with(
+            16,
+            0,
+            10,
+            |o, l| {
+                let range = ool_range(o, l, buf.len())?;
+                if range.is_empty() {
+                    return Some(true);
+                }
+                Some(buf[range].iter().any(|&b| b != OOL_POISON_OUTBOUND))
+            },
+            || sleeps += 1,
+        );
+        assert!(ready);
+        assert_eq!(sleeps, 0);
+
+        // Missing slot returns false immediately without sleeping.
+        let mut sleeps = 0u32;
+        assert!(!ool_await_written_with(
+            0,
+            4,
+            10,
+            |_, _| None,
+            || sleeps += 1
+        ));
+        assert_eq!(sleeps, 0);
+
+        // Polls until a byte differs from poison.
+        let mut polls = 0u32;
+        let mut sleeps = 0u32;
+        let ready = ool_await_written_with(
+            4,
+            4,
+            10,
+            |o, l| {
+                polls += 1;
+                if polls == 3 {
+                    buf[5] = 0x11;
+                }
+                let range = ool_range(o, l, buf.len())?;
+                Some(buf[range].iter().any(|&b| b != OOL_POISON_OUTBOUND))
+            },
+            || sleeps += 1,
+        );
+        assert!(ready);
+        assert_eq!(polls, 3);
+        assert_eq!(sleeps, 2);
+
+        // All poison exhausts attempts and returns false.
+        buf.fill(OOL_POISON_OUTBOUND);
+        let mut sleeps = 0u32;
+        let ready = ool_await_written_with(
+            0,
+            8,
+            4,
+            |o, l| {
+                let range = ool_range(o, l, buf.len())?;
+                Some(buf[range].iter().any(|&b| b != OOL_POISON_OUTBOUND))
+            },
+            || sleeps += 1,
+        );
+        assert!(!ready);
+        assert_eq!(sleeps, 4);
     }
 }

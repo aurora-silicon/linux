@@ -91,10 +91,14 @@ impl Firmware {
     fn stage_a_hold_quarantine(&self) {
         let waiting = &self.sksm_quarantine_waiting;
         for g in self.quarantined_sksm_comp.lock().iter_mut().flatten() {
-            waiting.hold(&mut g.held_until_stop);
+            if waiting.hold(&mut g.held_until_stop) {
+                self.note_quarantine_held(false);
+            }
         }
         for g in self.quarantined_sksm_render.lock().iter_mut().flatten() {
-            waiting.hold(&mut g.held_until_stop);
+            if waiting.hold(&mut g.held_until_stop) {
+                self.note_quarantine_held(true);
+            }
         }
     }
 

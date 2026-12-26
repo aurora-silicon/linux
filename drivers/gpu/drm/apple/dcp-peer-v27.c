@@ -1,4 +1,29 @@
-/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+
+#include <linux/cleanup.h>
+#include <linux/device.h>
+#include <linux/jiffies.h>
+#include <linux/lockdep.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/string.h>
+#include <linux/unaligned.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_modeset_lock.h>
+
+#include "afk.h"
+#include "connector.h"
+#include "dcp-fabric.h"
+#include "dcp-internal.h"
+#include "dcp.h"
+#include "dptx-service.h"
+#include "dptxep.h"
+#include "iomfb_internal.h"
 
 /*
  * Logical peer allocation for a merged mode. An engine without a display is
@@ -23,8 +48,8 @@ static bool dcp_peer_limit_applies(struct apple_dcp *dcp)
  * reported connected. A display whose lent engine was asked back has no pair
  * either.
  */
-static bool dcp_peer_limited_locked(struct apple_dcp *dcp, unsigned int *displays,
-				    unsigned int *engines)
+bool dcp_peer_limited_locked(struct apple_dcp *dcp, unsigned int *displays,
+			     unsigned int *engines)
 {
 	unsigned int present = 0, count = 0;
 	struct drm_crtc *crtc;
@@ -202,7 +227,7 @@ void dcp_peer_display_ids_v27(struct apple_dcp *dcp, u32 own, u32 related)
 	peer->peer_tiling.display_id_valid = true;
 }
 
-static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
+struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 {
 	struct apple_dcp *released = NULL;
 
@@ -487,7 +512,7 @@ void dcp_peer_route_left_v27(struct apple_dcp *dcp)
  * The work was off, for a sleep or an unbind: go on with a recall or a replug.
  * An engine is not lent again at once: its display may only be slower to wake.
  */
-static void dcp_peer_recall_resume(struct apple_dcp *dcp)
+void dcp_peer_recall_resume(struct apple_dcp *dcp)
 {
 	bool now;
 

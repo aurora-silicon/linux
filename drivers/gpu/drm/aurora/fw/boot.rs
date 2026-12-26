@@ -330,6 +330,7 @@ impl Firmware {
             GFP_KERNEL,
         )?;
         let slots_init = KBox::init(pin_init::init_array_from_fn(|_| None), GFP_KERNEL)?;
+        let vacated_pools_init = KBox::new(VacatedPoolHistory::new(), GFP_KERNEL)?;
         let stage_a_init = KBox::new(crate::sleep::StageAController::new(), GFP_KERNEL)?;
         let m5_thermal_init = KBox::new(M5ThermalState::new(), GFP_KERNEL)?;
         let agx_stats_init = KBox::new(
@@ -513,6 +514,7 @@ impl Firmware {
                 mesh_admission <- new_mutex!(Admission::new()),
                 mesh_busy: AtomicBool::new(false),
                 sksm_comp_graphs <- new_mutex!(sksm_comp_graphs_init),
+                sksm_comp_scrub_asid: AtomicU32::new(0),
                 killed_sched_pages <- new_mutex!(KilledSchedPages::new()),
                 sksm_render_graphs <- new_mutex!(sksm_render_graphs_init),
                 quarantined_sksm_comp <- new_mutex!(quarantined_sksm_comp_init),
@@ -535,6 +537,7 @@ impl Firmware {
                     render_pool_start, render_pool_end,
                 )),
                 sksm_tvb_queue <- new_spinlock_irq!(sksm_tvb_queue_init),
+                vacated_pools <- new_spinlock_irq!(vacated_pools_init),
                 classic_tx <- new_spinlock_irq!(classic_tx_init),
                 classic_devctl_prod <- new_mutex!(1u32),
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),

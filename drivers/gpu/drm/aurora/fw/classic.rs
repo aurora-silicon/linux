@@ -301,9 +301,14 @@ impl QuarantineWaiting {
     }
 
     /// A graph in quarantine stays there until firmware stops for good.
-    pub(crate) fn hold(&self, held_until_stop: &mut bool) {
-        self.left(*held_until_stop);
+    /// Returns `true` when this call newly transitioned the graph into the held state.
+    pub(crate) fn hold(&self, held_until_stop: &mut bool) -> bool {
+        if *held_until_stop {
+            return false;
+        }
+        self.left(false);
         *held_until_stop = true;
+        true
     }
 
     pub(crate) fn sweep_due(&self) -> bool { self.0.load(Ordering::Relaxed) != 0 }

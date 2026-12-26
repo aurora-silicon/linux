@@ -2156,8 +2156,11 @@ APPLE PCIE CONTROLLER DRIVER
 M:	Marc Zyngier <maz@kernel.org>
 L:	linux-pci@vger.kernel.org
 S:	Maintained
+F:	drivers/pci/controller/pcie-apple-cio.c
+F:	drivers/pci/controller/pcie-apple-core.c
+F:	drivers/pci/controller/pcie-apple-internal.h
 F:	drivers/pci/controller/pcie-apple-radio.c
-F:	drivers/pci/controller/pcie-apple.c
+F:	drivers/pci/controller/pcie-apple-test.c
 F:	include/linux/soc/apple/radio-sleep.h
 F:	tools/asahi/radio-*-tests.*
 
@@ -2226,14 +2229,14 @@ F:	drivers/hid/dockchannel-hid/dockchannel-hid-parser-test.c
 F:	drivers/hid/dockchannel-hid/dockchannel-hid-protocol*
 F:	drivers/hid/dockchannel-hid/dockchannel-hid.kunitconfig
 F:	drivers/iio/common/aop_sensors/
+F:	drivers/memory/apple/mcc.c
 F:	drivers/net/wireless/mediatek/mt7932/
 F:	drivers/pci/controller/pcie-apple-t8140-bootstrap*
-F:	drivers/phy/apple/atc-t8140-dp.h
+F:	drivers/phy/apple/atc-t8140-dp.c
 F:	drivers/rtc/rtc-apple-pmu.c
 F:	drivers/soc/apple/aop.rs
 F:	drivers/soc/apple/aop_voicetrigger*
 F:	drivers/soc/apple/aura-hibernate.c
-F:	drivers/soc/apple/mcc.c
 F:	drivers/soc/apple/rtkit-hib-handoff.c
 F:	drivers/soc/apple/sleep*.c
 F:	drivers/soc/apple/sleep.kunitconfig
@@ -2931,6 +2934,7 @@ F:	drivers/iommu/apple_dart_clients_test.dtso
 F:	drivers/iommu/apple_dart_crash_display_test.dtso
 F:	drivers/iommu/io-pgtable-dart.c
 F:	drivers/irqchip/irq-apple-aic.c
+F:	drivers/memory/apple/
 F:	drivers/mfd/macsmc*.c
 F:	drivers/nfc/.kunitconfig
 F:	drivers/nfc/apple-stockholm*.c

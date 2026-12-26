@@ -123,16 +123,9 @@ extern unsigned long shmem_get_unmapped_area(struct file *, unsigned long addr,
 		unsigned long len, unsigned long pgoff, unsigned long flags);
 extern int shmem_lock(struct file *file, int lock, struct ucounts *ucounts);
 #ifdef CONFIG_SHMEM
-struct folio *shmem_alloc_collapse_folio(struct mm_struct *mm, struct inode *inode,
-				       pgoff_t index, unsigned int order);
 bool shmem_file(struct file *file);
 bool shmem_mapping(const struct address_space *mapping);
 #else
-static inline struct folio *shmem_alloc_collapse_folio(struct mm_struct *mm,
-		struct inode *inode, pgoff_t index, unsigned int order)
-{
-	return ERR_PTR(-EOPNOTSUPP);
-}
 static inline bool shmem_file(struct file *file)
 {
 	return false;
@@ -143,6 +136,16 @@ static inline bool shmem_mapping(const struct address_space *mapping)
 	return false;
 }
 #endif /* CONFIG_SHMEM */
+#if defined(CONFIG_SHMEM) && defined(CONFIG_MM_SUBPAGE)
+struct folio *shmem_alloc_collapse_folio(struct mm_struct *mm, struct inode *inode,
+					 pgoff_t index, unsigned int order);
+#else
+static inline struct folio *shmem_alloc_collapse_folio(struct mm_struct *mm,
+		struct inode *inode, pgoff_t index, unsigned int order)
+{
+	return ERR_PTR(-EOPNOTSUPP);
+}
+#endif
 #if defined(CONFIG_SHMEM) && defined(CONFIG_MM_SUBPAGE) && defined(CONFIG_USERFAULTFD)
 /* Return a locked cache folio and caller reference; new backing is all missing. */
 struct folio *shmem_uffd_prepare_folio(struct vm_area_struct *vma,

@@ -831,8 +831,8 @@ struct SepData {
     rx: rxring::RxRing,
 
     rx_count: Atomic<u64>,
-    settle_mark: Atomic<u64>,
-    settle_idle_ticks: Atomic<u64>,
+    last_rx_ns: Atomic<u64>,
+    settle_start_ns: Atomic<u64>,
 
     registered: Atomic<bool>,
 
@@ -1248,8 +1248,8 @@ impl SepData {
                 rng_survey_attempts: Atomic::new(0),
                 rx: rxring::RxRing::new(),
                 rx_count: Atomic::new(0),
-                settle_mark: Atomic::new(0),
-                settle_idle_ticks: Atomic::new(0),
+                last_rx_ns: Atomic::new(0),
+                settle_start_ns: Atomic::new(shim::monotonic_ns()),
                 registered: Atomic::new(false),
                 shutting_down: Atomic::new(false),
                 capture_epoch: Atomic::new(0),
@@ -1601,6 +1601,9 @@ impl SepData {
     fn drain(&self) -> u32 {
         let mut n: u32 = 0;
         while let Some(msg) = self.rx.pop() {
+            // Stamp before dispatch so a settle tick that observes an endpoint
+            // registered by `dispatch` cannot pair it with a stale `last_rx_ns`.
+            self.last_rx_ns.store(shim::monotonic_ns(), Release);
             self.dispatch(msg);
             n += 1;
         }
@@ -1992,6 +1995,7 @@ impl platform::Driver for SepDriver {
         }
 
         if data.registered.load(Relaxed) {
+            data.settle_start_ns.store(shim::monotonic_ns(), Release);
             SepData::arm_settle(&data);
         }
 

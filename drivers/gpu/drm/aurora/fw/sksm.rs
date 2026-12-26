@@ -4,6 +4,94 @@
 
 use super::*;
 
+pub(crate) const VACATED_POOL_HISTORY: usize = 12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum VacatedPoolKind {
+    #[default]
+    RenderIdleVacate = 0,
+    RenderPressureVacate = 1,
+    RenderBulkReclaim = 2,
+    RenderReplace = 3,
+    RenderUnbind = 4,
+    ComputeVacate = 5,
+    ComputeBulkReclaim = 6,
+    ComputeReplace = 7,
+    ComputeUnbind = 8,
+}
+
+impl VacatedPoolKind {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::RenderIdleVacate => "rend_idle_vacate",
+            Self::RenderPressureVacate => "rend_press_vacate",
+            Self::RenderBulkReclaim => "rend_bulk_reclaim",
+            Self::RenderReplace => "rend_replace",
+            Self::RenderUnbind => "rend_unbind",
+            Self::ComputeVacate => "comp_vacate",
+            Self::ComputeBulkReclaim => "comp_bulk_reclaim",
+            Self::ComputeReplace => "comp_replace",
+            Self::ComputeUnbind => "comp_unbind",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VacatedPoolRecord {
+    pub(crate) gva: u64,
+    pub(crate) bytes: u64,
+    pub(crate) fl_gen: u64,
+    pub(crate) at_ns: u64,
+    pub(crate) asid: u32,
+    pub(crate) fl_slot: u16,
+    pub(crate) kind: VacatedPoolKind,
+}
+
+impl VacatedPoolRecord {
+    #[inline]
+    pub(crate) const fn contains(&self, va: u64) -> bool {
+        va >= self.gva && va < self.gva.saturating_add(self.bytes)
+    }
+}
+
+pub(crate) struct VacatedPoolHistory {
+    entries: [VacatedPoolRecord; VACATED_POOL_HISTORY],
+    head: usize,
+    len: usize,
+}
+
+impl VacatedPoolHistory {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: [VacatedPoolRecord {
+                gva: 0, bytes: 0, fl_gen: 0, at_ns: 0, asid: 0, fl_slot: 0,
+                kind: VacatedPoolKind::RenderIdleVacate,
+            }; VACATED_POOL_HISTORY],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, rec: VacatedPoolRecord) {
+        self.entries[self.head] = rec;
+        self.head = (self.head + 1) % VACATED_POOL_HISTORY;
+        if self.len < VACATED_POOL_HISTORY {
+            self.len += 1;
+        }
+    }
+
+    /// Copies up to `out.len()` recorded entries, newest first.
+    pub(crate) fn snapshot_newest(&self, out: &mut [VacatedPoolRecord]) -> usize {
+        let n = self.len.min(out.len());
+        for (i, dst) in out.iter_mut().take(n).enumerate() {
+            let idx = (self.head + VACATED_POOL_HISTORY - 1 - i) % VACATED_POOL_HISTORY;
+            *dst = self.entries[idx];
+        }
+        n
+    }
+}
+
 pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = SKSM_COMP_GRAPH_SLOTS;
 
 /// Open SKSM queues a G17P device takes. A queue holds a compute QID and a render graph only
@@ -941,12 +1029,89 @@ impl Firmware {
         }
     }
 
+    #[inline(never)]
+    fn escalate_unkilled_v26b123_quarantine(&self, cur_rgen: u64) {
+        let mut next_comp = 0usize;
+        loop {
+            let picked = {
+                let mut q = self.quarantined_sksm_comp.lock();
+                let mut found = None;
+                for (i, slot) in q.iter_mut().enumerate().skip(next_comp) {
+                    if let Some(g) = slot.as_mut() {
+                        if let Some((ctx, seed)) = g.begin_v26b123_kill_escalation(cur_rgen) {
+                            found = Some((i, ctx, seed));
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            let Some((i, ctx, seed)) = picked else { break; };
+            next_comp = i + 1;
+            let actual = ctx.kill(seed, true, false);
+            if actual != seed {
+                let mut q = self.quarantined_sksm_comp.lock();
+                if let Some(g) = q[i].as_mut() {
+                    g.finish_v26b123_kill_escalation(&ctx, seed, actual);
+                }
+            }
+        }
+        let mut next_rend = 0usize;
+        loop {
+            let picked = {
+                let mut q = self.quarantined_sksm_render.lock();
+                let mut found = None;
+                for (i, slot) in q.iter_mut().enumerate().skip(next_rend) {
+                    if let Some(g) = slot.as_mut() {
+                        if let Some((ctx, seed)) = g.begin_v26b123_kill_escalation(cur_rgen) {
+                            found = Some((i, ctx, seed));
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            let Some((i, ctx, seed)) = picked else { break; };
+            next_rend = i + 1;
+            let actual = ctx.kill(seed, true, false);
+            if actual != seed {
+                let mut q = self.quarantined_sksm_render.lock();
+                if let Some(g) = q[i].as_mut() {
+                    g.finish_v26b123_kill_escalation(&ctx, seed, actual);
+                }
+            }
+        }
+    }
+
     pub(crate) fn reclaim_quarantined_sksm(&self) {
         self.post_held_kills();
         let cur_rgen = self.reset_generation();
         let stopped = self.stopped();
         if !self.is_healthy() && !self.stopped() { return; }
         if !stopped && self.is_classic_recovering() { return; }
+        if !stopped && self.spec.is_sksm_v26b123() {
+            self.escalate_unkilled_v26b123_quarantine(cur_rgen);
+            for g in self.quarantined_sksm_comp.lock().iter_mut().flatten() {
+                let pending = self.channel_ack_pending(&[g.qid], false);
+                if g.should_hold_until_stop(pending, |c| self.was_cookie_killed(c))
+                    && self.sksm_quarantine_waiting.hold(&mut g.held_until_stop)
+                {
+                    self.note_quarantine_held(false);
+                    let (qid, asid, submitted, prod, done) = g.hold_log_info();
+                    self.log_sksm_quarantine_hold("compute", qid, asid, submitted, prod, done);
+                }
+            }
+            for g in self.quarantined_sksm_render.lock().iter_mut().flatten() {
+                let pending = self.channel_ack_pending(&g.qids(), false);
+                if g.should_hold_until_stop(pending, |c| self.was_cookie_killed(c))
+                    && self.sksm_quarantine_waiting.hold(&mut g.held_until_stop)
+                {
+                    self.note_quarantine_held(true);
+                    let (qid, asid, submitted, prod, done) = g.hold_log_info();
+                    self.log_sksm_quarantine_hold("render", qid, asid, submitted, prod, done);
+                }
+            }
+        }
         reclaim_ready(
             &self.quarantined_sksm_comp,
             |g| {
@@ -954,6 +1119,7 @@ impl Firmware {
                     && !self.channel_ack_pending(&[g.qid], false)
             },
             |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(false); }
                 self.sksm_quarantine_waiting.left(g.held_until_stop);
                 crate::queue::SksmComputeGraph::leave_quarantine(g, self, stopped)
             },
@@ -965,6 +1131,7 @@ impl Firmware {
                     && !self.channel_ack_pending(&g.qids(), false)
             },
             |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(true); }
                 self.sksm_quarantine_waiting.left(g.held_until_stop);
                 crate::queue::SksmRenderGraph::leave_quarantine(g, self, stopped)
             },
@@ -1010,6 +1177,18 @@ impl Firmware {
 
     pub(crate) fn sksm_park_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
         &self.sksm_park_owners
+    }
+
+    pub(crate) fn quarantined_sksm_comp(
+        &self,
+    ) -> &Mutex<KBox<[Option<KBox<crate::queue::SksmComputeGraph>>; SKSM_COMP_GRAPH_SLOTS]>> {
+        &self.quarantined_sksm_comp
+    }
+
+    pub(crate) fn quarantined_sksm_render(
+        &self,
+    ) -> &Mutex<KBox<[Option<KBox<crate::queue::SksmRenderGraph>>; SKSM_RENDER_GRAPH_SLOTS]>> {
+        &self.quarantined_sksm_render
     }
 
     pub(crate) fn sksm_park_turn(&self) -> &Mutex<()> { &self.sksm_park_turn }
@@ -1172,17 +1351,52 @@ impl Firmware {
         loop {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() { return; }
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
-            let begun = self.sksm_comp_graphs.lock().begin_scrub(tried);
-            if let Some((i, job)) = begun {
-                tried |= 1u64 << i;
-                let ok = job.run().is_ok();
-                self.sksm_comp_graphs.lock().finish_scrub(i, job.gen(), ok);
+            if let Some((qid, mut g)) = self.take_comp_scrub(tried) {
+                tried |= 1u64 << (qid - SKSM_COMP_QID_BASE);
+                g.scrub_given_back();
+                self.return_sksm_comp_scrub(qid, g);
                 continue;
             }
             let Some((id, mut g)) = self.take_render_scrub((tried >> 32) as u32) else { return; };
             tried |= 1u64 << (32 + id);
             g.scrub_given_back();
             self.return_sksm_render_graph(id, Some(g));
+        }
+    }
+
+    fn take_comp_scrub(&self, skip: u64) -> Option<(u32, KBox<crate::queue::SksmComputeGraph>)> {
+        const_assert!(SKSM_COMP_QID_BASE as usize + SKSM_COMP_GRAPH_SLOTS <= u64::BITS as usize);
+        let mut pool = self.sksm_comp_graphs.lock();
+        let mut q = self.qids.lock();
+        let mask = u64::MAX >> (u64::BITS as usize - SKSM_COMP_GRAPH_SLOTS);
+        let held = (q.bitmap[0] >> SKSM_COMP_QID_BASE) & mask;
+        let pick = pool.scrub_pending() & !held & !skip;
+        if pick == 0 { return None; }
+        let i = pick.trailing_zeros() as usize;
+        let g = pool.take(i)?;
+        let qid = SKSM_COMP_QID_BASE + i as u32;
+        q.bitmap[(qid / 64) as usize] |= 1u64 << (qid % 64);
+        self.sksm_comp_scrub_asid.store(g.named_asid(), Ordering::Release);
+        Some((qid, g))
+    }
+
+    fn return_sksm_comp_scrub(&self, qid: u32, g: KBox<crate::queue::SksmComputeGraph>) {
+        if let Some(idx) = qid.checked_sub(SKSM_COMP_QID_BASE) {
+            let i = idx as usize;
+            if i < SKSM_COMP_GRAPH_SLOTS {
+                let dirty = g.scrub_pending();
+                let warm = g.warm();
+                g.ctx.note_retained();
+                {
+                    let mut pool = self.sksm_comp_graphs.lock();
+                    pool.put(i, g, Instant::now());
+                    self.sksm_comp_scrub_asid.store(0, Ordering::Release);
+                    let mut q = self.qids.lock();
+                    q.bitmap[(qid / 64) as usize] &= !(1u64 << (qid % 64));
+                }
+                if warm { self.arm_sksm_idle_shrink(SKSM_GRAPH_IDLE_SHRINK); }
+                if dirty { self.arm_sksm_scrub(); }
+            }
         }
     }
 

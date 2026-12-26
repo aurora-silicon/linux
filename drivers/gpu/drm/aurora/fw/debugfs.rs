@@ -24,6 +24,8 @@ impl kernel::debugfs::Writer for CachedPoolView {
             ("queue_parked_qid", s.queue_parked_qid),
             ("queue_park_timeout", s.queue_park_timeout),
             ("render_pool_pressure_timeout", s.render_pool_pressure_timeout),
+            ("quarantine_held_comp", u64::from(self.0.quarantine_held_comp.load(Ordering::Relaxed))),
+            ("quarantine_held_render", u64::from(self.0.quarantine_held_render.load(Ordering::Relaxed))),
         ] {
             writeln!(f, "{}={}", k, v)?;
         }

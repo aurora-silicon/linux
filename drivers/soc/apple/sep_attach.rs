@@ -9,10 +9,10 @@ use kernel::{
     bindings,
     prelude::*,
     soc::apple::mailbox::Message,
-    sync::atomic::Relaxed,
+    sync::atomic::{Relaxed, Release},
 };
 
-use crate::{diag, dt, profile, proto, SepData};
+use crate::{diag, dt, profile, proto, shim, SepData};
 
 /// One mapped firmware reserved region, unmapped exactly once in `remove()`.
 pub(crate) struct FirmwareMap {
@@ -116,6 +116,7 @@ impl SepData {
                     self.dev,
                     "boot: IMG4 acknowledged; the SEP owns the shared-memory table\n"
                 );
+                self.settle_start_ns.store(shim::monotonic_ns(), Release);
                 self.registered.store(true, Relaxed);
             }
             _ => {

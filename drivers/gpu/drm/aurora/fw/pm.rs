@@ -162,6 +162,9 @@ pub(crate) struct M5ThermalState {
     integral_mw: i64,
     converged_mw: i64,
     prev_temp_mc: Option<i32>,
+    rise_avg_mc_per_s: i64,
+    recent_power_mw: [u32; Self::POWER_SAMPLES],
+    power_index: usize,
     last_step_ns: u64,
     target_offset_mc: i32,
     target_offset_ns: u64,
@@ -175,9 +178,19 @@ impl M5ThermalState {
     const FLOOR_MW: i64 = 10_000;
     const CEILING_MIN_MW: i64 = 40_000;
     const STEP_MW: i64 = 250;
+    // KP / KI is the integral time. 15 s matches the die's main thermal time constant (10-16 s).
     const KP: i64 = 1500;
-    const KI: i64 = 50;
+    const KI: i64 = 100;
     const KF: i64 = 2000;
+    // GPU power that heats the die by 1 C/s (mW per C/s), fitted on J716c: at engage, the draw
+    // less this times the rise is the budget that holds the die where it is (bounded below by 3/5
+    // of the draw and above by the draw itself).
+    const HEAT_CAPACITY: i64 = 18_000;
+    // The rise assumed before there is a history to average: fast enough for the lowest start.
+    const RISE_UNKNOWN_MC_PER_S: i64 = 4_000;
+    // The power word is an instantaneous reading that often catches a busy GPU between passes, so
+    // the draw is the largest of this many consecutive busy ticks.
+    const POWER_SAMPLES: usize = 16;
     const ENGAGE_BELOW_MC: i32 = 4_000;
     const RELEASE_HYST_MC: i32 = 3_000;
     const CLAMP_STEP_MC: i32 = 1_000;
@@ -200,7 +213,9 @@ impl M5ThermalState {
     pub(crate) const fn new() -> Self {
         Self {
             max_mw: 0, budget_mw: 0, unpublished: false, active: false, ceiling_mw: 0,
-            integral_mw: 0, converged_mw: 0, prev_temp_mc: None, last_step_ns: 0,
+            integral_mw: 0, converged_mw: 0, prev_temp_mc: None,
+            rise_avg_mc_per_s: Self::RISE_UNKNOWN_MC_PER_S,
+            recent_power_mw: [0; Self::POWER_SAMPLES], power_index: 0, last_step_ns: 0,
             target_offset_mc: 0, target_offset_ns: 0, was_clamped: false, fans_active: false,
             fans_profile: None, last_profile: M5PowerProfile::Balanced,
         }
@@ -254,6 +269,20 @@ impl M5ThermalState {
         self.converged_mw
     }
 
+    /// The integral to engage with when none has converged yet.
+    ///
+    /// Starting at the draw overshoots where cooling is weak, and a fixed cut stalls the GPU where
+    /// it is strong. The rise tells them apart, so take off only the power that is heating the die,
+    /// but never start below 3/5 of the draw. Without a power reading, start there.
+    fn cold_integral_mw(&self, draw_mw: i64) -> i64 {
+        let lowest = self.ceiling_mw * 3 / 5;
+        if draw_mw == 0 {
+            return lowest;
+        }
+        let heating = Self::HEAT_CAPACITY * self.rise_avg_mc_per_s.max(0) / 1000;
+        (self.ceiling_mw - heating).max(lowest)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self, target_mc: Option<i32>, live_budget_mw: u32, fallback_max_mw: u32, power_mw: u32,
@@ -265,6 +294,7 @@ impl M5ThermalState {
             self.was_clamped = false;
             self.active = false;
             self.prev_temp_mc = None;
+            self.recent_power_mw = [0; Self::POWER_SAMPLES];
             // Without a passive trip there is no temperature to regulate, but the low-power
             // profile's cap still applies while the GPU is busy.
             let cap_mw = if idle { 0 } else { cap_mw };
@@ -283,6 +313,9 @@ impl M5ThermalState {
         }
         self.last_profile = profile;
         self.note_live_budget(live_budget_mw, fallback_max_mw);
+        let sample_mw = if self.max_mw != 0 && power_mw > self.max_mw { 0 } else { power_mw };
+        self.recent_power_mw[self.power_index] = sample_mw;
+        self.power_index = (self.power_index + 1) % Self::POWER_SAMPLES;
         let dt_ms = if self.last_step_ns == 0 {
             1000
         } else { (now_ns.saturating_sub(self.last_step_ns) / 1_000_000).clamp(100, 5000) as i64 };
@@ -326,18 +359,24 @@ impl M5ThermalState {
                 maximum
             }
             Some(temp) => {
-                let prev = self.prev_temp_mc.replace(temp).unwrap_or(temp);
+                let prev = self.prev_temp_mc.replace(temp);
+                let slope_mc_per_s = i64::from(temp - prev.unwrap_or(temp)) * 1000 / dt_ms;
+                self.rise_avg_mc_per_s = if prev.is_some() {
+                    self.rise_avg_mc_per_s + (slope_mc_per_s - self.rise_avg_mc_per_s) / 4
+                } else { Self::RISE_UNKNOWN_MC_PER_S };
                 let error_mc = i64::from(target - temp);
-                let rise_mc_per_s = i64::from((temp - prev).max(0)) * 1000 / dt_ms;
+                let rise_mc_per_s = slope_mc_per_s.max(0);
                 let prop = Self::KP * error_mc / 1000;
                 let ff = Self::KF * rise_mc_per_s / 1000;
                 if !self.active && temp >= target - Self::ENGAGE_BELOW_MC {
                     self.active = true;
-                    self.ceiling_mw = i64::from(power_mw).max(Self::CEILING_MIN_MW)
+                    let draw_mw = self.recent_power_mw.iter().copied().max().map_or(0, i64::from);
+                    self.ceiling_mw = draw_mw.max(Self::CEILING_MIN_MW)
                         .clamp(Self::FLOOR_MW, maximum);
+                    let cold_mw = self.cold_integral_mw(draw_mw);
                     self.integral_mw = if self.converged_mw != 0 {
-                        self.converged_mw.min(self.ceiling_mw)
-                    } else { self.ceiling_mw * 3 / 5 };
+                        self.converged_mw.min(cold_mw)
+                    } else { cold_mw };
                 }
                 if self.active && clamped {
                     i64::from(self.budget_mw)
@@ -917,6 +956,7 @@ impl Firmware {
         let mut st = self.m5_thermal.lock();
         st.active = false;
         st.prev_temp_mc = None;
+        st.recent_power_mw = [0; M5ThermalState::POWER_SAMPLES];
         if st.max_mw != 0 && (st.budget_mw != st.max_mw || st.unpublished) {
             self.publish_m5_power_budget(st.max_mw);
             st.budget_mw = st.max_mw;

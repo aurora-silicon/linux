@@ -1049,6 +1049,17 @@ impl AsahiPlatformDriver {
             "{:?} firmware 27.2 running; DRM device registered\n",
             cfg.gpu_gen
         );
+        // This backend has no statistics snapshot: `agx_stats` reads "unsupported".
+        // `gpu_memory` and `gpu_mem_limit_pct` show and set the memory ledger, which does
+        // not depend on the backend.
+        let raw_dev = pdev.as_ref().as_raw();
+        let raw_stats = match crate::sysfs_exports::register(raw_dev, core::ptr::null(), false) {
+            Ok(handle) => handle,
+            Err(error) => {
+                backend.stop();
+                return Err(error);
+            }
+        };
         Ok(AsahiPlatformDriverData {
             binding,
             _device: reg.device().into(),
@@ -1061,8 +1072,8 @@ impl AsahiPlatformDriver {
             g16: None,
             m3: None,
             g14_v27_2: Some(backend),
-            raw_dev: core::ptr::null_mut(),
-            raw_stats: core::ptr::null_mut(),
+            raw_dev,
+            raw_stats,
             stats: None,
         })
     }

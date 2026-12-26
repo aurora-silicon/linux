@@ -1,9 +1,31 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Included by pcie-apple.c. T8132 BCM4388 firmware retention and host recovery, brought up on
- * the J713. A host takes it by what its device tree describes: the managed radio contract on a
- * single radio port with the radio's PERST# and CLKREQ#, and the loader's tables.
+ * T8132 BCM4388 firmware retention and host recovery, brought up on the J713. A host takes it
+ * by what its device tree describes: the managed radio contract on a single radio port with the
+ * radio's PERST# and CLKREQ#, and the loader's tables.
  */
+
+#include <linux/bitmap.h>
+#include <linux/bitops.h>
+#include <linux/delay.h>
+#include <linux/export.h>
+#include <linux/gpio/consumer.h>
+#include <linux/iopoll.h>
+#include <linux/of_address.h>
+#include <linux/of_platform.h>
+#include <linux/panic.h>
+#include <linux/platform_device.h>
+#include <linux/sched.h>
+#include <linux/slab.h>
+#include <linux/soc/apple/dart.h>
+#include <linux/soc/apple/dart-sleep.h>
+#include <linux/soc/apple/radio-sleep.h>
+#include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/tunable.h>
+#include <linux/suspend.h>
+
+#include "../pci.h"
+#include "pcie-apple-internal.h"
 
 #define RADIO_PHY_RESET BIT(4)
 #define RADIO_PORT_TIMEOUT_US 50000
@@ -11,95 +33,12 @@
 #define RADIO_DBI_LINK_CONTROL 0x710
 #define RADIO_DBI_WIDTH_SPEED 0x80c
 
-enum apple_radio_phase {
-	APPLE_RADIO_IDLE,
-	APPLE_RADIO_OPEN,
-	APPLE_RADIO_SEALING,
-	APPLE_RADIO_SEALED,
-	APPLE_RADIO_VERIFIED,
-	APPLE_RADIO_ABORTED,
-	APPLE_RADIO_FAILED,
-	APPLE_RADIO_STOPPING,
-	APPLE_RADIO_STOPPED,
-	APPLE_RADIO_RECOVERING,
-};
-
-struct apple_radio_function {
-	struct pci_dev *pdev;
-	u16 command;
-	bool attempted, held;
-	u64 suspended, resumed;
-	int error;
-	void (*finish)(struct device *dev);
-};
-
-/* Another port of the host: ordinary routing, behind a DART of its own */
-struct apple_radio_port {
-	struct apple_pcie_port *port;
-	struct device *dart;
-	bool up;
-	u32 msi[32], msicfg, msibase, msiaddr, msiaddr_hi;
-};
-
-struct apple_radio_sleep {
-	struct apple_pcie *pcie;
-	struct apple_pcie_port *port;
-	struct apple_dart_sleep dart;
-	struct apple_radio_function fn[2];
-	/* Each function's SID, in RID order, from the host's apple,managed-sids */
-	unsigned int sid[2];
-	struct task_struct *owner;
-	u64 generation;
-	enum apple_radio_phase phase;
-	bool bound, host_suspended, snapshot;
-	bool recovery_ready, config_ready;
-	struct gpio_desc *perst, *clkreq;
-	struct pci_dev *root;
-	struct apple_tunable *tables[4];
-	u32 intmask, appclk;
-	u32 rid[16], msi[32], msicfg, msibase, msiaddr, msiaddr_hi;
-	DECLARE_BITMAP(vectors, 32);
-	DECLARE_BITMAP(sids, 16);
-	struct apple_radio_port other[2];
-	unsigned int nothers;
-	/* A DART of another port had not probed at bind: bound before a sleep */
-	bool ports_pending;
-	/* ASPM control bits held off in the saved LNKCTL: root port, fn[0], fn[1] */
-	u16 aspm_held[3];
-	bool aspm_holding;
-	struct notifier_block pm_nb;
-};
-
 /* A single exact board/controller may own this publication during system PM. */
-static struct apple_radio_sleep *apple_radio_active;
+struct apple_radio_sleep *apple_pcie_radio_active;
 
-static void __noreturn apple_radio_terminal(void)
+void __noreturn apple_pcie_radio_terminal(void)
 {
 	panic("T8132 radio recovery failed; DMA remains blocked");
-}
-
-static bool apple_radio_writer_closed(struct apple_pcie *pcie)
-{
-	return READ_ONCE(pcie->radio_closed);
-}
-
-static bool apple_radio_config_allowed(struct apple_pcie *pcie)
-{
-	struct apple_radio_sleep *s = pcie->radio;
-
-	if (!s || READ_ONCE(apple_radio_active) != s)
-		return true;
-	/* Pair with publication after the complete port/DART/link recovery. */
-	switch (smp_load_acquire(&s->phase)) {
-	case APPLE_RADIO_STOPPING:
-	case APPLE_RADIO_STOPPED:
-	case APPLE_RADIO_FAILED:
-		return false;
-	case APPLE_RADIO_RECOVERING:
-		return current == s->owner && READ_ONCE(s->config_ready);
-	default:
-		return true;
-	}
 }
 
 static int apple_radio_bme_hold(struct apple_radio_function *fn)
@@ -142,7 +81,7 @@ static int apple_radio_bme_restore(struct apple_radio_function *fn)
 static struct apple_radio_function *apple_radio_endpoint(struct device *dev)
 {
 	/* Acquire the initialized generation published by begin. */
-	struct apple_radio_sleep *s = smp_load_acquire(&apple_radio_active);
+	struct apple_radio_sleep *s = smp_load_acquire(&apple_pcie_radio_active);
 	int i;
 
 	if (!s)
@@ -191,7 +130,7 @@ int apple_radio_sleep_endpoint_prepare(struct device *dev, void (*finish)(struct
 
 	if (!fn)
 		return 0;
-	s = READ_ONCE(apple_radio_active);
+	s = READ_ONCE(apple_pcie_radio_active);
 	if (READ_ONCE(s->phase) != APPLE_RADIO_OPEN || pm_suspend_target_state != PM_SUSPEND_MEM)
 		return -EPERM;
 	fn->finish = finish;
@@ -206,7 +145,7 @@ int apple_radio_sleep_endpoint_suspended(struct device *dev)
 
 	if (!fn)
 		return 0;
-	s = READ_ONCE(apple_radio_active);
+	s = READ_ONCE(apple_pcie_radio_active);
 	if (READ_ONCE(s->phase) != APPLE_RADIO_OPEN || fn->suspended)
 		return -ESTALE;
 	/* Publish the endpoint stop before seal examines the receipt. */
@@ -222,7 +161,7 @@ int apple_radio_sleep_endpoint_resume(struct device *dev)
 
 	if (!fn)
 		return 0;
-	s = READ_ONCE(apple_radio_active);
+	s = READ_ONCE(apple_pcie_radio_active);
 	switch (READ_ONCE(s->phase)) {
 	case APPLE_RADIO_OPEN: /* Device PM may undo a failed late/noirq phase. */
 	case APPLE_RADIO_ABORTED:
@@ -230,7 +169,7 @@ int apple_radio_sleep_endpoint_resume(struct device *dev)
 		return 0;
 	default:
 		/* Returning an errno would still let PM resume other DMA consumers. */
-		apple_radio_terminal();
+		apple_pcie_radio_terminal();
 	}
 }
 EXPORT_SYMBOL_GPL(apple_radio_sleep_endpoint_resume);
@@ -242,7 +181,7 @@ void apple_radio_sleep_endpoint_resumed(struct device *dev, int result)
 
 	if (!fn)
 		return;
-	s = READ_ONCE(apple_radio_active);
+	s = READ_ONCE(apple_pcie_radio_active);
 	WRITE_ONCE(fn->error, result);
 	/* Final finish must observe the endpoint result with its receipt. */
 	smp_store_release(&fn->resumed, s->generation);
@@ -252,7 +191,7 @@ EXPORT_SYMBOL_GPL(apple_radio_sleep_endpoint_resumed);
 static int apple_radio_valid(struct apple_radio_sleep *s, u64 generation)
 {
 	if (!s->bound || !generation || s->generation != generation || s->owner != current ||
-	    READ_ONCE(apple_radio_active) != s)
+	    READ_ONCE(apple_pcie_radio_active) != s)
 		return -ESTALE;
 	return s->phase == APPLE_RADIO_FAILED ? -EUCLEAN : 0;
 }
@@ -363,7 +302,7 @@ static int apple_radio_begin(struct apple_radio_sleep *s, u64 generation)
 {
 	int i, ret;
 
-	if (!s->bound || !generation || READ_ONCE(apple_radio_active) ||
+	if (!s->bound || !generation || READ_ONCE(apple_pcie_radio_active) ||
 	    s->phase != APPLE_RADIO_IDLE || irqs_disabled() || in_interrupt() ||
 	    pm_suspend_target_state != PM_SUSPEND_MEM)
 		return -EBUSY;
@@ -389,7 +328,7 @@ static int apple_radio_begin(struct apple_radio_sleep *s, u64 generation)
 	s->generation = generation;
 	s->phase = APPLE_RADIO_OPEN;
 	/* Publish fully initialized endpoint and transaction records. */
-	smp_store_release(&apple_radio_active, s);
+	smp_store_release(&apple_pcie_radio_active, s);
 	return 0;
 }
 
@@ -690,7 +629,7 @@ static int apple_radio_finish(struct apple_radio_sleep *s, u64 generation)
 	if (ret)
 		return ret;
 	/* End ownership before the endpoint finish hooks reopen normal work. */
-	smp_store_release(&apple_radio_active, NULL);
+	smp_store_release(&apple_pcie_radio_active, NULL);
 	for (i = 0; i < ARRAY_SIZE(s->fn); i++)
 		if (s->fn[i].finish)
 			s->fn[i].finish(&s->fn[i].pdev->dev);
@@ -934,7 +873,7 @@ static int apple_radio_port_relink(struct apple_radio_port *o)
 		return ret;
 	apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
 	ret = readl_relaxed_poll_timeout(port->base + PORT_LINKSTS, stat, stat & PORT_LINKSTS_UP,
-					 1000, link_up_timeout * USEC_PER_MSEC);
+					 1000, apple_pcie_link_up_timeout * USEC_PER_MSEC);
 	if (ret)
 		return ret;
 	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
@@ -975,8 +914,8 @@ static void apple_radio_put_devices(void *data)
 {
 	struct apple_radio_sleep *s = data;
 
-	if (READ_ONCE(apple_radio_active) == s)
-		apple_radio_terminal();
+	if (READ_ONCE(apple_pcie_radio_active) == s)
+		apple_pcie_radio_terminal();
 	for (unsigned int i = 0; i < ARRAY_SIZE(s->fn); i++)
 		pci_dev_put(s->fn[i].pdev);
 	if (s->pm_nb.notifier_call)
@@ -1057,7 +996,7 @@ static int apple_radio_bind(struct platform_device *pdev, struct apple_radio_sle
 	return 0;
 }
 
-static void apple_radio_register(struct platform_device *pdev, struct apple_pcie *pcie)
+void apple_pcie_radio_register(struct platform_device *pdev, struct apple_pcie *pcie)
 {
 	struct apple_pcie_port *port;
 	struct apple_radio_sleep *s;
@@ -1103,7 +1042,7 @@ static void apple_radio_register(struct platform_device *pdev, struct apple_pcie
 	dev_info(pcie->dev, "native radio sleep recovery registered\n");
 }
 
-static int apple_radio_prepare(struct device *dev)
+int apple_pcie_radio_prepare(struct device *dev)
 {
 	static const char *const drivers[] = { "brcmfmac", "hci_bcm4377" };
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
@@ -1125,14 +1064,14 @@ static int apple_radio_prepare(struct device *dev)
 	return apple_radio_begin(s, s->generation + 1);
 }
 
-static int apple_radio_suspend_noirq(struct apple_pcie *pcie)
+int apple_pcie_radio_suspend_noirq(struct apple_pcie *pcie)
 {
 	struct apple_radio_sleep *s = pcie->radio;
 	int ret;
 
 	if (!pm_suspend_via_firmware())
 		return 0;
-	if (!s || READ_ONCE(apple_radio_active) != s || s->phase != APPLE_RADIO_OPEN)
+	if (!s || READ_ONCE(apple_pcie_radio_active) != s || s->phase != APPLE_RADIO_OPEN)
 		return -EBUSY;
 	apple_pcie_port_disable_irq(s->port);
 	apple_radio_ports_irq(s, false);
@@ -1148,7 +1087,7 @@ static int apple_radio_suspend_noirq(struct apple_pcie *pcie)
 	if (ret) {
 		dev_err(pcie->dev, "native radio suspend refused: %d\n", ret);
 		if (apple_radio_abort(s, s->generation))
-			apple_radio_terminal();
+			apple_pcie_radio_terminal();
 		apple_pcie_port_enable_irq(s->port);
 		apple_radio_ports_irq(s, true);
 		return ret;
@@ -1160,12 +1099,12 @@ static int apple_radio_suspend_noirq(struct apple_pcie *pcie)
 	return 0;
 }
 
-static int apple_radio_resume_noirq(struct apple_pcie *pcie)
+int apple_pcie_radio_resume_noirq(struct apple_pcie *pcie)
 {
 	struct apple_radio_sleep *s = pcie->radio;
 	int ret;
 
-	if (!s || READ_ONCE(apple_radio_active) != s)
+	if (!s || READ_ONCE(apple_pcie_radio_active) != s)
 		return 0;
 	if (s->phase == APPLE_RADIO_OPEN || s->phase == APPLE_RADIO_ABORTED) {
 		apple_pcie_port_enable_irq(s->port);
@@ -1173,7 +1112,7 @@ static int apple_radio_resume_noirq(struct apple_pcie *pcie)
 		return 0;
 	}
 	if (s->phase != APPLE_RADIO_STOPPED || current != s->owner)
-		apple_radio_terminal();
+		apple_pcie_radio_terminal();
 	s->phase = APPLE_RADIO_RECOVERING;
 	if (pm_resume_via_firmware()) {
 		ret = apple_radio_recover(s);
@@ -1189,7 +1128,7 @@ static int apple_radio_resume_noirq(struct apple_pcie *pcie)
 		s->config_ready = false;
 		/* Config readers must see the closed gate before the failure state. */
 		smp_store_release(&s->phase, APPLE_RADIO_FAILED);
-		apple_radio_terminal();
+		apple_pcie_radio_terminal();
 	}
 	/* Publish the complete recovery before config access resumes. */
 	smp_store_release(&s->phase, APPLE_RADIO_VERIFIED);
@@ -1207,21 +1146,21 @@ static int apple_radio_resume_noirq(struct apple_pcie *pcie)
 	return 0;
 }
 
-static void apple_radio_complete(struct device *dev)
+void apple_pcie_radio_complete(struct device *dev)
 {
 	struct apple_radio_sleep *s = apple_pcie_lookup(dev)->radio;
 	int ret;
 
-	if (!s || READ_ONCE(apple_radio_active) != s)
+	if (!s || READ_ONCE(apple_pcie_radio_active) != s)
 		return;
 	if (s->phase == APPLE_RADIO_OPEN || s->phase == APPLE_RADIO_SEALING) {
 		if (apple_radio_abort(s, s->generation))
-			apple_radio_terminal();
+			apple_pcie_radio_terminal();
 	}
 	ret = apple_radio_finish(s, s->generation);
 	if (ret) {
 		dev_emerg(dev, "native radio endpoints failed to resume: %d\n", ret);
-		apple_radio_terminal();
+		apple_pcie_radio_terminal();
 	}
 	apple_radio_aspm_release(s);
 	dev_info(dev, "native radio transaction complete\n");
