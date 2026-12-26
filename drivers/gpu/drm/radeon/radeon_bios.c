@@ -128,7 +128,11 @@ static bool radeon_read_platform_bios(struct radeon_device *rdev)
 	if (!rdev->bios)
 		return false;
 
-	bios = ioremap(rom, romlen);
+	if (pci_resource_flags(rdev->pdev, PCI_ROM_RESOURCE) &
+	    IORESOURCE_MEM_NONPOSTED)
+		bios = ioremap_np(rom, romlen);
+	else
+		bios = ioremap(rom, romlen);
 	if (!bios)
 		goto free_bios;
 

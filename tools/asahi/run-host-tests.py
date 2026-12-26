@@ -1872,6 +1872,8 @@ ASAHI_TESTS = {
     'xe-egpu-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('remapped-align-page-size', 'mem-pool-short-alloc',
                                    'drop-dumb-nonposted-sys', 'dg2-force-probe-always'), out()),
+    'amd-radeon-nonposted-remnants-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-radeon-rom-np', 'drop-virt-mm-table-bo-memset'), out()),
     'bar-safe-tests.py': [(out('--output'), PASS)],
 }
 

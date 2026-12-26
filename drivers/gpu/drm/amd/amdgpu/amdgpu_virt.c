@@ -225,7 +225,8 @@ int amdgpu_virt_alloc_mm_table(struct amdgpu_device *adev)
 		return r;
 	}
 
-	memset((void *)adev->virt.mm_table.cpu_addr, 0, PAGE_SIZE);
+	amdgpu_bo_memset(adev->virt.mm_table.bo,
+			 (void *)adev->virt.mm_table.cpu_addr, 0, PAGE_SIZE);
 	dev_info(adev->dev, "MM table gpu addr = 0x%llx, cpu addr = %p.\n",
 		 adev->virt.mm_table.gpu_addr,
 		 adev->virt.mm_table.cpu_addr);
