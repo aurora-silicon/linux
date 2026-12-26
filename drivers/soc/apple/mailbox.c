@@ -2192,6 +2192,9 @@ static const struct of_device_id apple_mbox_of_match[] = {
 	{ .compatible = "apple,t6040-ascwrap-v6", .data = &apple_mbox_t6040_ascwrap_v6_hw },
 	{ .compatible = "apple,t8140-ascwrap-v6", .data = &apple_mbox_t8140_ascwrap_v6_hw },
 	{ .compatible = "apple,t8142-ascwrap-v6", .data = &apple_mbox_t8142_ascwrap_v6_hw },
+	{ .compatible = "apple,t6050-gfx-ascwrap-v6",
+	  .data = &apple_mbox_t6050_j775d_ascwrap_v6_hw },
+	/* Older device trees have only this name */
 	{ .compatible = "apple,t6050-j775d-ascwrap-v6",
 	  .data = &apple_mbox_t6050_j775d_ascwrap_v6_hw },
 	{ .compatible = "apple,t8140-asc-mailbox", .data = &apple_mbox_t8140_asc_hw },
