@@ -1592,17 +1592,6 @@ pub(crate) fn m5_board() -> &'static M5Board {
     M5_BOARDS[M5_BOARD.load(Ordering::Relaxed).min(M5_BOARDS.len() - 1)]
 }
 
-/// Render pairs an M5 board of `clusters` clusters gives one queue: two from four clusters, one
-/// below, as stock gives each owner (`pairs_for_clusters`, g17/pairs.rs:43-45; `RENDER_PAIRS_MAX`,
-/// hw/t8140.rs:445).
-pub(crate) const fn render_pairs_for_clusters(clusters: u32) -> usize {
-    if clusters >= 4 {
-        2
-    } else {
-        1
-    }
-}
-
 /// The operand state of the M5 board with `clusters` clusters (stock `CoreLayout::
 /// operand_state`), the M5 Pro's for any other count.
 pub(crate) fn m5_operand(clusters: u32) -> M5Operand {
@@ -1962,22 +1951,18 @@ impl ChipSpec {
         self.is_sksm_v26b123() && clusters >= 4 && cores <= 32
     }
 
-    /// A physical second pair needs both the firmware wait path and attachment
-    /// tracking. Keep the capability off until the complete graph is qualified.
-    pub(crate) fn queue_render_pairs(&self, clusters: u32, cores: u32) -> usize {
-        if self.cmd_abi == CmdAbi::SksmHal200 && self.firmware_render_cross_waits()
-            && self.has_flag(CHIP_F_RENDER_ATTACHMENTS) && self.wide_pb(clusters, cores)
-            && cores == 32 && clusters == 4 {
-            2
-        } else {
-            self.render_pairs()
+    /// Render pairs one command queue may run its renders on.
+    ///
+    /// Every SKSM firmware (HAL200, HAL300, HAL400) exposes 32 independent TA/FS render queue
+    /// pairs with disjoint compact-VA slices and per-pair PB/freelist slots; queues claim their
+    /// second pair lazily on concurrency demand and return it under slot pressure. Classic and
+    /// Tier 3 use separate non-SKSM command-queue ABIs (one render pair per queue here).
+    #[inline]
+    pub(crate) const fn render_pairs(&self) -> usize {
+        match self.cmd_abi {
+            CmdAbi::SksmHal200 | CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => 2,
+            CmdAbi::Classic => 1,
         }
-    }
-
-    /// Render pairs one command queue may run its renders on: its M5 board's
-    /// (`render_pairs_for_clusters`), one elsewhere.
-    pub(crate) fn render_pairs(&self) -> usize {
-        self.m5.map_or(1, |board| render_pairs_for_clusters(board.clusters))
     }
 }
 
@@ -2686,7 +2671,7 @@ const fn sksm_spec(
         host_block: HostBlockMode::None,
         sleep_stop: SleepStop::Commit,
         sleep_sram: None,
-        flags: CHIP_F_PPL_MAGIC_V3 | CHIP_F_SOFT_FAULTS_DEFAULT | flags,
+        flags: CHIP_F_PPL_MAGIC_V3 | CHIP_F_SOFT_FAULTS_DEFAULT | CHIP_F_RENDER_ATTACHMENTS | flags,
         feed_floor_pct,
         gpu_bound_rx_util_min,
         klpt_prealloc_l2,
@@ -2800,7 +2785,6 @@ const CHIP_F_M5_COMMON: u32 = CHIP_F_DUAL_ASC
     | CHIP_F_TA_TICKS
     | CHIP_F_MSAA_ZLS_COMP
     | CHIP_F_SAMPLES8
-    | CHIP_F_RENDER_ATTACHMENTS
     | CHIP_F_NONZERO_ASID_GEN;
 
 pub(crate) static CHIPS: [ChipSpec; 24] = [
@@ -3045,7 +3029,6 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_M5_COMPUTE_RESOURCES
             | CHIP_F_TA_TICKS
             | CHIP_F_MSAA_ZLS_COMP
-            | CHIP_F_RENDER_ATTACHMENTS
             | CHIP_F_NONZERO_ASID_GEN,
         100,
         None,

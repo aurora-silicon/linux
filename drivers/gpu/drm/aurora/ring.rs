@@ -215,6 +215,8 @@ impl RenderLimits {
         if spec.cmd_abi == crate::chip::CmdAbi::SksmHal200 {
             /* Without a second pair nothing tracks a HAL200 render's attachment ranges. */
             limits.attachments &= pairs > 1;
+        } else if spec.m5.is_some() {
+            limits.render_prior = pairs > 1;
         }
         limits
     }

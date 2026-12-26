@@ -1948,13 +1948,17 @@ mod tests {
             let one = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(id)), 1);
             checks!(dr(&older, &one).is_ok());
         }
-        /* The M5 command set takes exact counts only on two render pairs. */
+        /* Every SKSM firmware (HAL200/300/400) exposes two render pairs; the M5/M6 command set
+         * accepts exact prior counts on two pairs and rejects >1 if explicitly restricted to 1. */
         let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
         let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
-        for spec in [ok!(chip::lookup_by_id(0x8142)), m5_pro, a18] {
-            eqs!(spec.render_pairs() => 1);
+        let m6 = ok!(chip::lookup_by_id(0x8152));
+        for spec in [ok!(chip::lookup_by_id(0x8142)), a18, m5_pro, m6] {
+            eqs!(spec.render_pairs() => 2);
+            let two = ring::RenderLimits::for_queue(spec, spec.render_pairs());
             let one = ring::RenderLimits::for_queue(spec, 1);
-            checks!(spec.m5.is_some(), dr(&prior, &one).is_ok());
+            checks!(spec.m5.is_some(), dr(&older, &two).is_ok(), dr(&prior, &two).is_ok(),
+                dr(&prior, &one).is_ok());
             eqs!(dr(&older, &one).err() => Some(EINVAL));
         }
         for bad in [
@@ -2142,8 +2146,9 @@ mod tests {
     #[test]
     fn test_render_exact_compute_prior_and_log() {
         use crate::queue::{
-            comp_kick_through as ckt, resolve_render_compute_deps as rdeps, CompThrough,
-            ComputeLog, ComputeMark, RenderLog, RenderMark, Through, COMPUTE_LOG, RENDER_LOG,
+            comp_kick_through as ckt, comp_kick_through_live as cktl,
+            resolve_render_compute_deps as rdeps, CompThrough, ComputeLog, ComputeMark, RenderLog,
+            RenderMark, Through, COMPUTE_LOG, RENDER_LOG,
         };
         let (mut renders, mut computes) = (0u64, 0u64);
         for _ in 0..4 {
@@ -2162,19 +2167,41 @@ mod tests {
         let mk = |seq, ch, kick| ComputeMark { seq, kick, stamp: seq, ch };
         for (s, c, k) in [(1, 0, 10), (2, 1, 20), (3, 0, 11), (4, 2, 30)] { log.note(mk(s, c, k)); }
         let pk = [Some((50u32, 11u64)), Some((51, 20)), Some((52, 30))];
+        let no_ret = [0u64; queue::COMPUTE_CHANNELS_MAX];
         eqs!(ckt(pk[0], log.through(2, 0)) => Some((50, 10)),
             ckt(pk[1], log.through(2, 1)) => Some((51, 20)),
-            ckt(pk[2], log.through(2, 2)) => None);
+            ckt(pk[2], log.through(2, 2)) => None,
+            cktl(pk[0], log.through(2, 0), 1) => None,
+            cktl(pk[0], log.through(2, 0), 0) => Some((50, 10)),
+            cktl(pk[0], CompThrough::Newest, 10) => Some((50, 11)));
         let (mut ta, mut fs) = ([(0u32, 0u64, 0u64); 8], [(0u32, 0u64, 0u64); 4]);
         type Dep = (u32, u64, u64);
-        type Case<'a> = (Option<u64>, Option<u64>, bool, &'a [Dep], &'a [Dep]);
-        let cases: [Case<'_>; 3] = [
-            (Some(2), Some(4), false, &[(50, 10, 1), (51, 20, 1)], &[(50, 11, 1), (52, 30, 1)]),
-            (None, Some(2), true, &[(50, 10, 1), (51, 20, 1)], &[]),
-            (Some(2), Some(4), true, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
+        type Case<'a> = (
+            [u64; queue::COMPUTE_CHANNELS_MAX],
+            Option<u64>,
+            Option<u64>,
+            bool,
+            &'a [Dep],
+            &'a [Dep],
+        );
+        let cases: [Case<'_>; 6] = [
+            (
+                no_ret, Some(2), Some(4), false, &[(50, 10, 1), (51, 20, 1)],
+                &[(50, 11, 1), (52, 30, 1)],
+            ),
+            (no_ret, None, Some(2), true, &[(50, 10, 1), (51, 20, 1)], &[]),
+            (no_ret, Some(2), Some(4), true, &[(50, 11, 1), (51, 20, 1), (52, 30, 1)], &[]),
+            /* Channel 0 stamp 1 retired while stamp 3 is still in flight: skip retired TA dep
+             * (stamp 1) while preserving live FS dep (stamp 3) and sibling deps. */
+            ([1, 0, 0], Some(2), Some(4), false, &[(51, 20, 1)], &[(50, 11, 1), (52, 30, 1)]),
+            /* Both stamp 1 (ch0) and stamp 2 (ch1) retired: promoted frag dep skips both. */
+            ([1, 2, 0], None, Some(2), true, &[], &[]),
+            /* Stamp 1 retired on ch0 and stamp 2 on ch1; target 4 still waits on ch0 stamp 3
+             * and ch2 stamp 4. */
+            ([1, 2, 0], Some(2), Some(4), true, &[(50, 11, 1), (52, 30, 1)], &[]),
         ];
-        for (tt, ft, prom, wta, wfs) in cases {
-            let (tn, fn_) = rdeps(&log, &pk, tt, ft, prom, 1, &mut ta, &mut fs);
+        for (ret, tt, ft, prom, wta, wfs) in cases {
+            let (tn, fn_) = rdeps(&log, &pk, &ret, tt, ft, prom, 1, &mut ta, &mut fs);
             eqs!(tn => wta.len(), &ta[..tn] => wta, fn_ => wfs.len(), &fs[..fn_] => wfs);
         }
         let (mut long, n) = (ok!(ComputeLog::new()), COMPUTE_LOG as u64 + 3);
@@ -6252,17 +6279,20 @@ mod tests {
     }
     #[test]
     fn test_hal200_render_topology() {
-        let mut wide = *ok!(chip::lookup_by_id(0x6041));
-        wide.flags |= chip::CHIP_F_RENDER_ATTACHMENTS;
-        for (clusters, cores, pairs) in [(4, 32, 2), (4, 40, 1), (2, 20, 1), (4, 0, 1)] {
-            eqs!(wide.queue_render_pairs(clusters, cores) => pairs);
-            let lim = ring::RenderLimits::for_queue(&wide, pairs);
-            eqs!(lim.render_prior => true, lim.attachments => pairs == 2);
+        for id in [0x6040, 0x6041, 0x8140] {
+            let spec = ok!(chip::lookup_by_id(id));
+            eqs!(spec.render_pairs() => 2);
+            let two = ring::RenderLimits::for_queue(spec, 2);
+            let one = ring::RenderLimits::for_queue(spec, 1);
+            eqs!(two.render_prior => true, two.attachments => true,
+                one.render_prior => true, one.attachments => false);
         }
-        wide.flags &= !chip::CHIP_F_RENDER_CROSS_WAITS;
-        eqs!(wide.queue_render_pairs(4, 32) => 1);
-        for id in [0x8122, 0x8132, 0x6040, 0x8140] {
-            eqs!(ok!(chip::lookup_by_id(id)).queue_render_pairs(4, 32) => 1);
+        /* Per-graph pool sizing keeps 40-core M4 Max ray-query scratch within pool limits. */
+        let m4_max = ok!(chip::lookup_by_id(0x6041));
+        eqs!(queue::render_scs_pages(m4_max, 40, 4, [0x0130_0000_6001_0070; 2])
+            => Ok([989, 989]));
+        for id in [0x8122, 0x8132] {
+            eqs!(ok!(chip::lookup_by_id(id)).render_pairs() => 1);
         }
     }
 
@@ -6303,23 +6333,155 @@ mod tests {
     }
 
     #[test]
-    fn test_render_pairs_per_board() {
+    fn test_render_pairs_by_cmd_abi() {
         use queue::render_depth as rd;
         let pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
         let max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
-        eqs!(pro.render_pairs() => 1, max.render_pairs() => 2,
-            ok!(chip::lookup_by_id(0x8122)).render_pairs() => 1,
-            ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
-            rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
-            rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
-        checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
-            !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
-        /* Every other command set takes exact counts, M5's and later only on two pairs. */
-        for spec in &chip::CHIPS {
-            let m5 = matches!(spec.cmd_abi, chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400);
-            let lim = ring::RenderLimits::for_queue(spec, spec.render_pairs());
-            eqs!(lim.render_prior => !m5 || spec.render_pairs() > 1);
+        let m5 = ok!(chip::lookup_by_id(0x8142));
+        let m6 = ok!(chip::lookup_by_id(0x8152));
+        let a18_26 = ok!(chip::lookup_by_id(0x8140));
+        let a18_27 = chip::select_sksm_for_fw(a18_26, [27, 2, 0]);
+        for spec in [pro, max, m5, m6, a18_26, a18_27] {
+            eqs!(spec.render_pairs() => 2, rd(spec.is_m5_family(), 2) => 32);
+            let lim = ring::RenderLimits::of(spec);
+            checks!(lim.attachments, lim.render_prior);
         }
+        eqs!(
+            rd(true, 1) => queue::sksm_render_slots(true),
+            rd(false, 1) => 32
+        );
+        /* Every SKSM GPU (HAL200, HAL300, HAL400) exposes two render pairs with attachment
+         * tracking and exact render priors; Classic and Tier 3 expose one render pair here. */
+        for spec in &chip::CHIPS {
+            let sksm = !spec.is_classic_or_tier3();
+            let want_pairs = if sksm { 2 } else { 1 };
+            eqs!(spec.render_pairs() => want_pairs);
+            let lim = ring::RenderLimits::for_queue(spec, spec.render_pairs());
+            eqs!(lim.render_prior => true);
+            if sksm {
+                checks!(spec.has_flag(chip::CHIP_F_RENDER_ATTACHMENTS), lim.attachments);
+            }
+            let one = ring::RenderLimits::for_queue(spec, 1);
+            if spec.cmd_abi == chip::CmdAbi::SksmHal200 {
+                checks!(!one.attachments, one.render_prior);
+            } else if spec.m5.is_some() {
+                checks!(!one.render_prior);
+            }
+        }
+    }
+
+    #[test]
+    fn test_j813_last_fragment_cross_vm_multi_pair() {
+        let mut tracker = fw::J813LastFragment::new();
+        let mut out = [(0u32, 0u64); fw::J813_LAST_FRAG_MAX];
+        /* Empty tracker requires no wait. */
+        eqs!(tracker.waits_for(1, 10, 0, 1, &mut out) => 0);
+        /* Same VM using two render pairs overlaps freely without cross-pair serialization. */
+        tracker.record(1, 10, 1, 100);
+        eqs!(tracker.waits_for(1, 10, 2, 3, &mut out) => 0);
+        tracker.record(1, 10, 3, 101);
+        eqs!(tracker.waits_for(1, 10, 0, 1, &mut out) => 0);
+        /* Updating an active pair updates its timestamp in place. */
+        tracker.record(1, 10, 1, 200);
+        /* Cross-VM switch waits on every active fragment pair of the previous VM. */
+        let n = tracker.waits_for(1, 20, 4, 5, &mut out);
+        eqs!(n => 2, out[0] => (1, 200), out[1] => (3, 101));
+        /* Once VM 20 publishes, VM 10 waits only on VM 20's fragment kick. */
+        tracker.record(1, 20, 5, 300);
+        let n = tracker.waits_for(1, 10, 0, 1, &mut out);
+        eqs!(n => 1, out[0] => (5, 300));
+        /* GPU reset invalidates pre-reset fragment kicks. */
+        eqs!(tracker.waits_for(2, 10, 0, 1, &mut out) => 0);
+        /* Overflow past J813_LAST_FRAG_MAX distinct QIDs in one VM folds the oldest slot
+         * transitively so a subsequent VM switch still orders behind every active kick. */
+        for i in 0..fw::J813_LAST_FRAG_MAX as u32 {
+            let fs = 2 * i + 1;
+            eqs!(tracker.waits_for(2, 30, 2 * i, fs, &mut out) => 0);
+            tracker.record(2, 30, fs, 500 + u64::from(i));
+        }
+        let extra_ta = 2 * fw::J813_LAST_FRAG_MAX as u32;
+        let extra_fs = extra_ta + 1;
+        let n = tracker.waits_for(2, 30, extra_ta, extra_fs, &mut out);
+        eqs!(n => 1, out[0] => (1, 500));
+        tracker.record(2, 30, extra_fs, 600);
+        let n = tracker.waits_for(2, 40, 64, 65, &mut out);
+        eqs!(n => fw::J813_LAST_FRAG_MAX, out[0] => (3, 501),
+            out[fw::J813_LAST_FRAG_MAX - 1] => (extra_fs, 600));
+    }
+
+    #[test]
+    fn test_render_sibling_demand_and_batch_burst() {
+        use queue::{batch_has_independent_renders as has_burst, render_sibling_demand as demand};
+        /* Idle single render or joining/awaited render must not eagerly claim pair 1. */
+        checks!(
+            !demand(0, false, None, false, false),
+            !demand(0, true, None, false, false),
+            !demand(1, true, None, false, false),
+            !demand(4, false, None, false, false),
+            !demand(4, true, Some(0), true, false),
+            !demand(4, true, None, true, true),
+            /* Genuine independent burst or sustained pair-0 backlog claims pair 1. */
+            demand(0, false, None, true, false),
+            demand(1, false, None, true, false),
+            demand(2, true, None, false, false)
+        );
+        let push_rend = |cmds: &mut KVVec<ring::DecodedCmd>, ta_p, frag_p,
+                         att: Option<(u64, u64)>| -> Result {
+            let mut c = ring::DecodedCmd::new_boxed()?;
+            c.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+            c.render.ta_prior_render = ta_p;
+            c.render.frag_prior_render = frag_p;
+            if let Some(r) = att {
+                c.attachments.ranges[0] = r;
+                c.attachments.count = 1;
+            }
+            ring::DecodedCmd::push_growing(cmds, &c)
+        };
+        let push_comp = |cmds: &mut KVVec<ring::DecodedCmd>, prior_r| -> Result {
+            let mut c = ring::DecodedCmd::new_boxed()?;
+            c.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+            c.compute.prior_render = prior_r;
+            ring::DecodedCmd::push_growing(cmds, &c)
+        };
+        let mut cmds: KVVec<ring::DecodedCmd> = KVVec::new();
+        /* Single render: no burst. */
+        ok!(push_rend(&mut cmds, 0, 0, Some((0x1000, 0x2000))));
+        checks!(!has_burst(&cmds, 0, 0));
+        /* Two serial dependent renders (frag_prior = 1): no burst. */
+        ok!(push_rend(&mut cmds, 0, 1, Some((0x3000, 0x4000))));
+        checks!(!has_burst(&cmds, 0, 0));
+        /* Two independent renders with overlapping attachments: no burst. */
+        cmds.clear();
+        ok!(push_rend(&mut cmds, 0, 0, Some((0x1000, 0x2000))));
+        ok!(push_rend(&mut cmds, 0, 0, Some((0x1800, 0x3000))));
+        checks!(!has_burst(&cmds, 0, 0));
+        /* Two independent renders with disjoint attachments: burst. */
+        cmds.clear();
+        ok!(push_rend(&mut cmds, 0, 0, Some((0x1000, 0x2000))));
+        ok!(push_rend(&mut cmds, 0, 0, Some((0x3000, 0x4000))));
+        checks!(has_burst(&cmds, 0, 0));
+        /* Exact older prior (prior = 2): clamps to render 1 when base_renders = 0 (no burst),
+         * skips render 1 when base_renders = 10 (disjoint attachments -> burst). */
+        cmds.clear();
+        ok!(push_rend(&mut cmds, 0, 0, Some((0x1000, 0x2000))));
+        ok!(push_rend(&mut cmds, 2, 0, Some((0x3000, 0x4000))));
+        checks!(!has_burst(&cmds, 0, 0), has_burst(&cmds, 10, 0));
+        /* Transitive R1 -> C1 -> R2 chain: no burst; independent C1 (prior_render = 0): burst. */
+        let mut r2 = ok!(ring::DecodedCmd::new_boxed());
+        r2.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        r2.attachments.ranges[0] = (0x3000, 0x4000);
+        r2.attachments.count = 1;
+        r2.render.ta_prior_compute = 1;
+        cmds.clear();
+        ok!(push_rend(&mut cmds, 0, 0, Some((0x1000, 0x2000))));
+        ok!(push_comp(&mut cmds, 1));
+        ok!(ring::DecodedCmd::push_growing(&mut cmds, &r2));
+        checks!(!has_burst(&cmds, 0, 0));
+        cmds.clear();
+        ok!(push_rend(&mut cmds, 0, 0, Some((0x1000, 0x2000))));
+        ok!(push_comp(&mut cmds, 0));
+        ok!(ring::DecodedCmd::push_growing(&mut cmds, &r2));
+        checks!(has_burst(&cmds, 0, 0));
     }
     #[test]
     fn test_compute_ti_spill_launch_profile() {
@@ -6449,9 +6611,11 @@ mod tests {
 
     #[test]
     fn test_classic_fragment_attachments() {
-        for (id, classic) in [(0x8122, true), (0x8132, true), (0x6030, true), (0x8140, false)] {
-            eqs!(ring::RenderLimits::of(ok!(chip::lookup_by_id(id))).attachments => classic);
+        for (id, single_pair) in [(0x8122, true), (0x8132, true), (0x6030, true), (0x8140, false)] {
+            eqs!(ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(id)), 1).attachments
+                => single_pair);
         }
+        checks!(ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8140))).attachments);
         let ranges = [(0x10_d700_0040u64, 0x10_d700_0040 + 0x7e_9000),
             (0x10_d500_0000, 0x10_d500_0000 + 0x80), (0x10_d600_0000, 0x10_d600_0000 + 0x1f_a400)];
         for (g15, fin) in [(false, 0x288usize), (true, 0x280)] {
@@ -18025,7 +18189,7 @@ mod tests {
             spec.gpu_gen => 16,
             spec.gpu_variant => 'C' as u32,
             spec.hal_gen => 200,
-            spec.render_pairs() => 1,
+            spec.render_pairs() => 2,
             spec.max_tile_buffer_bytes => 49152
         );
         checks!(
@@ -19377,7 +19541,7 @@ mod tests {
                 => (0x8142, 'G' as u32, 24_240, 1),
             (j704.chip_id, j704.gpu_variant, j704.max_power_budget, j704.aon_ptd_records.len())
                 => (0x8142, 'G' as u32, 38_110, 4),
-            (j813.render_pairs(), j813.compute_channels()) => (1, 1),
+            (j813.render_pairs(), j813.compute_channels()) => (2, 1),
             chip::m5_operand(1) => chip::M5Operand { bank: 0xf000, tail: 0x1f000, size: 0x20000 },
             abi::root_version_word(j813, &abi::PROFILE_HAL300_27_0) => abi::ROOT_VER_COMMON26_27_0,
             abi::root_version_word(j704, &abi::PROFILE_HAL300_27_2) => abi::ROOT_VER_COMMON26_27_2,
@@ -19980,7 +20144,7 @@ mod tests {
         );
         eqs!(
             (g18.chip_id, g18.gpu_variant, g18.hal_gen) => (0x8152, 0x47, 400),
-            (g18.render_pairs(), g18.compute_channels()) => (1, 1),
+            (g18.render_pairs(), g18.compute_channels()) => (2, 1),
             chip::M5_J873.operand.bank => 0x18400,
             chip::M5_J873.operand.tail => 0x31800,
             chip::M5_J873.operand.size => 0x34000,
