@@ -49,12 +49,13 @@ pub const EINVAL:Error=Error(22); pub const EAGAIN:Error=Error(11); pub const E2
 pub const EBUSY:Error=Error(16); pub const EOVERFLOW:Error=Error(75); pub const EIO:Error=Error(5);
 pub const ENOMEM:Error=Error(12); pub const ENOSPC:Error=Error(28);
 pub const ETIMEDOUT:Error=Error(110);pub const ERESTARTSYS:Error=Error(512);
-pub const GFP_KERNEL:u32=0;
+pub const GFP_KERNEL:u32=0;pub const GFP_NOWAIT:u32=0;
 pub type Result<T=()> = std::result::Result<T,Error>;
 macro_rules! init { ($($tt:tt)*) => { $($tt)* }; }
-pub mod prelude {pub use crate::{Result,KVec,KBox,GFP_KERNEL,EINVAL,EAGAIN,E2BIG,EBUSY,EOVERFLOW,EIO,ENOMEM,ENOSPC,ETIMEDOUT,ERESTARTSYS};}
+pub mod prelude {pub use crate::{Result,KVec,KBox,GFP_KERNEL,GFP_NOWAIT,EINVAL,EAGAIN,E2BIG,EBUSY,EOVERFLOW,EIO,ENOMEM,ENOSPC,ETIMEDOUT,ERESTARTSYS};}
 std::thread_local!{
     pub static FAIL_KBOX_UNINIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    pub static FAIL_KVEC_PUSH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     pub static FAIL_KVEC_RESERVE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     pub static FAIL_UNIQUE_ARC_UNINIT:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub static FAIL_ARC_NEW:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
@@ -90,7 +91,10 @@ impl<T>KVec<T>{
         self.0.reserve(n);
         Ok(())
     }
-    pub fn push(&mut self,x:T,_:u32)->Result{self.0.push(x);Ok(())}
+    pub fn push(&mut self,x:T,_:u32)->Result{
+        if FAIL_KVEC_PUSH.with(|f|f.replace(false)){return Err(ENOMEM);}
+        self.0.push(x);Ok(())
+    }
     pub fn push_within_capacity(&mut self,x:T)->std::result::Result<(),T>{
         if self.0.len()==self.0.capacity(){return Err(x);}
         self.0.push(x);
@@ -744,7 +748,7 @@ pub mod g16 {
                 assert_eq!(Arc::strong_count(&old_epoch), 2);
                 assert_eq!(cache.standby.lock().reserved, 2);
 
-                fw.pools.quarantine_flight(1, Some(aborted.clone()));
+                fw.pools.quarantine_flight(1, Some(aborted.clone())).unwrap();
                 let retained = Arc::new(job, 0).unwrap();
                 retained.discard_unpublished_renders();
                 retained.discard_unpublished_renders();
@@ -1938,6 +1942,73 @@ pub mod g16 {
         assert_eq!(p.pick_slot_in_mask_blocks_mode(&vm3,false,0b10,1,0,false),Some(1));
     }
 
+    #[test]
+    fn aborted_epochs_bound_distinct_vms_across_allocator_slot_reuse() {
+        let factory = g16::object::Factory;
+        let make_epoch = |owner: &sync::Arc<g16::vm::VmState>, slot| {
+            let budget = g16::budget::Budget::new().unwrap();
+            let permit = g16::budget::Budget::reserve(&budget, 1).unwrap().take().unwrap();
+            let epoch = g16::pools::PbEpoch::new(&factory, owner, permit).unwrap();
+            epoch.prepare(slot, 0x70c0000000, 2048).unwrap();
+            epoch.check_assignment(slot).unwrap();
+            epoch.expose();
+            epoch
+        };
+        let mut pools = g16::pools::Pools::new(&driver::AsahiDrmDevice(device::Device));
+        let bystander = make_epoch(&vm(g16::hw::sizes::MAX_VMS as u64), 0);
+        let mut retained = Vec::new();
+        let mut first = None;
+        let limit = g16::hw::sizes::MAX_VMS as usize / 2;
+        for slot in 1..=limit {
+            // Distinct VMs may belong to the same file and share the public id.
+            let owner = sync::Arc::new(g16::vm::VmState {
+                id: 7, slot: slot as u32, generation: 1, vm: g16::vm::MockVm::new(),
+            }, 0).unwrap();
+            if slot == 1 { first = Some(owner.clone()); }
+            let epoch = make_epoch(&owner, 1);
+            pools.publish_flight(1);
+            pools.quarantine_flight(1, Some(epoch.clone())).unwrap();
+            let count = sync::Arc::strong_count(&epoch);
+            for _ in 0..80 {
+                pools.quarantine_flight(1, Some(epoch.clone())).unwrap();
+            }
+            assert_eq!(sync::Arc::strong_count(&epoch), count, "duplicate epoch retained again");
+            // Reuse the same physical allocator after the bystander displaces it.
+            let binding = pools.bind(0, false);
+            let seq = pools.publish_flight(0);
+            pools.retire_flight(0, seq, &bystander, binding, true).unwrap();
+            assert_eq!(pools.quarantined_mask(), 0);
+            retained.push(epoch);
+        }
+        // Another epoch of an already pinned VM still uses that VM's allowance.
+        let another = make_epoch(first.as_ref().unwrap(), 1);
+        pools.quarantine_flight(1, Some(another.clone())).unwrap();
+        retained.push(another);
+        let fresh = make_epoch(&vm(limit as u64 + 1), 1);
+        assert_eq!(pools.quarantine_flight(1, Some(fresh.clone())), Err(EIO));
+        assert_eq!(sync::Arc::strong_count(&fresh), 1, "refused epoch was forgotten");
+        drop(pools);
+        for epoch in retained {
+            assert_eq!(sync::Arc::strong_count(&epoch), 1, "epoch escaped the bounded ledger");
+        }
+    }
+
+    #[test]
+    fn aborted_epoch_allocation_failure_keeps_the_flight_as_its_owner() {
+        let factory = g16::object::Factory;
+        let owner = vm(1);
+        let budget = g16::budget::Budget::new().unwrap();
+        let permit = g16::budget::Budget::reserve(&budget, 1).unwrap().take().unwrap();
+        let epoch = g16::pools::PbEpoch::new(&factory, &owner, permit).unwrap();
+        let mut pools = g16::pools::Pools::new(&driver::AsahiDrmDevice(device::Device));
+        FAIL_KVEC_PUSH.with(|fail| fail.set(true));
+        assert_eq!(pools.quarantine_flight(1, Some(epoch.clone())), Err(ENOMEM));
+        assert_eq!(pools.quarantined_mask(), 0);
+        assert_eq!(sync::Arc::strong_count(&epoch), 1);
+        pools.quarantine_flight(1, Some(epoch.clone())).unwrap();
+        assert_eq!(sync::Arc::strong_count(&epoch), 2);
+    }
+
     #[test]fn abandoned_pb_slot_returns_after_a_later_render_retires(){
         // linux#5523: a passed abort quarantines its allocator slot only until a render
         // published after it retires normally on another slot, once none is left in flight.
@@ -1954,7 +2025,7 @@ pub mod g16 {
         let e1=mk_epoch(&vm1,1);p.bind(1,false);p.hold_alloc(1,&vm1,None,None).unwrap();
         p.publish_flight(1);p.publish_flight(1);
         // A recovery aborts the first.
-        p.quarantine_flight(1,Some(e1.clone()));
+        p.quarantine_flight(1,Some(e1.clone())).unwrap();
         assert_eq!(p.quarantined_mask(),1<<1);
         assert_eq!(p.stats().quarantined,1);
         // Published before the abort: its retirement releases nothing.
@@ -1965,7 +2036,7 @@ pub mod g16 {
         p.retire_flight(2,s2,&e2,b2,true).unwrap();
         assert_eq!(p.quarantined_mask(),1<<1);
         // The second aborts too. Only a render published after that releases the slot.
-        p.quarantine_flight(1,None);
+        p.quarantine_flight(1,None).unwrap();
         assert_eq!(p.pick_slot_in_mask_blocks_mode(&vm1,false,1<<1,1,0,false),None);
         let e3=mk_epoch(&vm2,0);let b3=p.bind(0,false);let s3=p.publish_flight(0);
         p.retire_flight(0,s3,&e3,b3,true).unwrap();
@@ -2053,7 +2124,7 @@ pub mod g16 {
         assert_eq!(p.pick_slot_within(&vm3,false,2),Some(1));
         let _=p.bind(1,false);p.publish_flight(1);
         p.invalidate();
-        p.quarantine_flight(1,Some(e3.clone()));
+        p.quarantine_flight(1,Some(e3.clone())).unwrap();
         // e2 is slot 1's prior owner and VM2's last retired epoch.
         assert_eq!(sync::Arc::strong_count(&e2),3,"prior slot owner epoch must stay mapped");
         assert_eq!(sync::Arc::strong_count(&e3),2,"aborted fresh epoch must stay mapped");
@@ -2103,7 +2174,7 @@ pub mod g16 {
             assert_eq!(slot,*expected);
             p.publish_flight(slot);
             p.invalidate();
-            p.quarantine_flight(slot,None);
+            p.quarantine_flight(slot,None).unwrap();
             assert_ne!(p.quarantined_mask() & (1u32<<slot), 0);
             assert!(!p.exhausted_for_mask_mode(&vm1,vm_mask,0,false));
             assert_eq!(p.needed_slots(),(2+i+1).min(total));
@@ -2120,7 +2191,7 @@ pub mod g16 {
         // A 5th hang, on s_a: the released slots carry every VM on.
         p.publish_flight(s_a);
         p.invalidate();
-        p.quarantine_flight(s_a,None);
+        p.quarantine_flight(s_a,None).unwrap();
         assert_eq!(p.quarantined_mask(),1u32<<s_a);
         for v in [&vm1,&vm2,&vm3] {
             assert!(!p.exhausted_for_mask_mode(v,vm_mask,0,false));
@@ -2132,7 +2203,7 @@ pub mod g16 {
         for _ in 0..(total - 1) {
             let slot=q.pick_slot(&vm1,false).unwrap();
             q.publish_flight(slot);
-            q.quarantine_flight(slot,None);
+            q.quarantine_flight(slot,None).unwrap();
             assert!(!q.exhausted());
         }
         let last=total-1;
@@ -2152,7 +2223,7 @@ pub mod g16 {
         for _ in 0..total {
             let slot=r.pick_slot(&vm1,false).unwrap();
             r.publish_flight(slot);
-            r.quarantine_flight(slot,None);
+            r.quarantine_flight(slot,None).unwrap();
         }
         assert!(r.exhausted());
         assert!(r.exhausted_for(&vm2));
@@ -3500,7 +3571,7 @@ pub mod g16 {
         ep.prepare(3, 0x70c0000000, 2048).unwrap();
         ep.expose();
         pools.publish_flight(3);
-        pools.quarantine_flight(3, Some(ep));
+        pools.quarantine_flight(3, Some(ep)).unwrap();
         let picked = pick_base_pb_slots(3, pools.quarantined_mask());
         assert_eq!(picked, [4, 5]);
         let pb_mask = (1u32 << picked[0]) | (1u32 << picked[1]);
@@ -4012,7 +4083,7 @@ pub mod g16 {
 
         // Quarantine edge case: if slot 0 is quarantined so no displaced slot remains in 0..2,
         // VM1 safely falls back to reusing its warm 1024-block slot 1 instead of deadlocking.
-        p.quarantine_flight(0, None);
+        p.quarantine_flight(0, None).unwrap();
         assert!(p.can_pipeline_within_blocks(&vm1, 2, 2048));
         assert_eq!(p.pick_slot_within_blocks(&vm1, true, 2, 2048), Some(1));
         assert!(p.reusable_for_within(1, &vm1, 2, 2048).is_some());
@@ -4729,7 +4800,7 @@ pub mod g16 {
         assert_eq!(sync::Arc::strong_count(&va), 1);
 
         // Quarantined closed-VM slots stay pinned forever AND do not keep reclaim_closed() armed.
-        let vq = vm(700);
+        let vq = vm(g16::hw::sizes::MAX_VMS as u64);
         let mut pq = g16::pools::Pools::new(&driver::AsahiDrmDevice(device::Device));
         let eq = g16::pools::PbEpoch::new(
             &factory,
@@ -4738,7 +4809,7 @@ pub mod g16 {
         ).unwrap();
         pq.hold_alloc(0, &vq, Some(PbOwnerArena::Base(sc_arena.clone())), None).unwrap();
         pq.publish_flight(0);
-        pq.quarantine_flight(0, Some(eq.clone()));
+        pq.quarantine_flight(0, Some(eq.clone())).unwrap();
         let mut cq = Claims::new();
         let qk = s2.claim_compute_for(&shared_prep_compute, &mut cq, Some(vq.id)).unwrap().unwrap();
         s2.hold_compute_slot(qk, &vq, &shared_prep_compute).unwrap();
@@ -5334,8 +5405,8 @@ pub mod g16 {
         let budget = g16::budget::Budget::new().unwrap();
         let mut p = Pools::new(&driver::AsahiDrmDevice(device::Device));
         let mut o = Objects::new();
-        let vm1 = vm(301);
-        let vm2 = vm(302);
+        let vm1 = vm(1);
+        let vm2 = vm(2);
 
         // Fresh allocator & PB epoch: descriptor/cached_records(pb_mgr+initbm)/blocks = FwCoherent,
         // pages = Shared (unique DYNAMIC pages_gpu), submitted/ring/counter/misc = Fw.
@@ -5397,7 +5468,7 @@ pub mod g16 {
         p.hold_alloc(1, &vm1, None, Some(uma_bad.clone())).unwrap();
         u_bad.publish_batch(2, 1).unwrap();
         p.publish_flight(1);
-        p.quarantine_flight(1, Some(e_bad.clone()));
+        p.quarantine_flight(1, Some(e_bad.clone())).unwrap();
         assert!(!uma_bad.settled(), "quarantined UMA lease must never recycle");
         assert!(!pb_bad.settled(), "quarantined PB lease must never recycle");
 
@@ -7178,7 +7249,7 @@ pub mod g16 {
         uma_retire(&mut fw, other, &ep_b, flight);
         assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::Shrunk);
         uma_publish(&mut fw, other, &vm_b);
-        fw.quarantine_flight(0, Some(ep_b.clone()));
+        fw.quarantine_flight(0, Some(ep_b.clone())).unwrap();
         unit.uma_regrow(&factory, &mock_vm, |f| uma_gate(&fw, unit, f)).unwrap();
         uma_assert_pages(&o, unit, uma_shrink::FULL_PAGES);
         assert_eq!(uma_shrink(&fw, other), UmaUnitShrink::FwRetained);

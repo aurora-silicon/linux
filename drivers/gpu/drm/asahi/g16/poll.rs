@@ -1853,7 +1853,23 @@ impl Firmware {
                 // Quarantine the aborted allocator slot until a later render retires
                 // (`Pools::retire_flight`) and retain the aborted flight's epoch alongside the
                 // prior slot owner.
-                self.pools.quarantine_flight(f.pb_slot as usize, f.pb.take());
+                if let Err(error) = self.pools.quarantine_flight(f.pb_slot as usize, f.pb.clone()) {
+                    dev_err!(
+                        self.dev(),
+                        "G16: cannot retain another aborted render epoch ({:?}); fail-stop\n",
+                        error
+                    );
+                    self.retain(&f.job);
+                    complete(done, &f.job, Err(error));
+                    for j2 in f.group.iter() {
+                        self.retain(j2);
+                        complete(done, j2, Err(error));
+                    }
+                    self.fail_stop(error, done);
+                    core::mem::forget(f);
+                    return;
+                }
+                f.pb = None;
             }
             self.slots.abandon(&mut f.claims);
             self.sync_quarantine_hints();

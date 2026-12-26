@@ -1048,8 +1048,11 @@ pub(crate) struct Pools {
     /// ([`Self::quarantine_flight`]): a render published after it that retires normally on
     /// another slot releases the slot ([`Self::retire_flight`]).
     abandoned: [Option<u64>; sizes::PB_SLOTS],
-    /// Fresh PB epoch retained when an aborted render had not yet replaced `owners[k]`.
-    quarantined_epochs: [Option<Arc<PbEpoch>>; sizes::PB_SLOTS],
+    /// Aborted epochs, deduplicated and bounded by VM count and per-VM admission credits.
+    quarantined_epochs: KVec<Arc<PbEpoch>>,
+    /// ASIDs of the VMs held by `quarantined_epochs`. An epoch keeps its ASID bound,
+    /// so it cannot be reassigned while its bit is set.
+    quarantined_vms: u64,
     /// Per TTBAT slot, the epoch of the last render its VM retired, kept until a newer render
     /// of the same VM retires. The parameter manager writes back to the page list of the
     /// manager a context used last, through that context, when the context's next InitBM
@@ -1061,6 +1064,10 @@ pub(crate) struct Pools {
 }
 /// Entries of [`Pools::vm_last`]: one per TTBAT user slot (ASIDs `1..=MAX_VMS`).
 const VM_LAST_ENTRIES: usize = sizes::MAX_VMS as usize + 1;
+/// Keep aborted epochs from pinning more than half the user contexts.
+const PINNED_VM_LIMIT: usize = sizes::MAX_VMS as usize / 2;
+/// Each epoch keeps its VM's admission permit, including after client close.
+const QUARANTINED_EPOCH_LIMIT: usize = PINNED_VM_LIMIT * super::budget::LIMIT as usize;
 impl Pools {
     #[allow(dead_code)]
     pub(crate) fn new(dev: &AsahiDrmDevice) -> Self {
@@ -1084,7 +1091,8 @@ impl Pools {
             inflight: [0; sizes::PB_SLOTS],
             quarantined: [false; sizes::PB_SLOTS],
             abandoned: [None; sizes::PB_SLOTS],
-            quarantined_epochs: [const { None }; sizes::PB_SLOTS],
+            quarantined_epochs: KVec::new(),
+            quarantined_vms: 0,
             vm_last: [const { None }; VM_LAST_ENTRIES],
             closed_vm_last: false,
         }
@@ -1115,7 +1123,8 @@ impl Pools {
                 inflight: [0; sizes::PB_SLOTS],
                 quarantined: [false; sizes::PB_SLOTS],
                 abandoned: [None; sizes::PB_SLOTS],
-                quarantined_epochs: [const { None }; sizes::PB_SLOTS],
+                quarantined_epochs: KVec::new(),
+                quarantined_vms: 0,
                 vm_last: [const { None }; VM_LAST_ENTRIES],
                 closed_vm_last: false,
             }),
@@ -1651,39 +1660,55 @@ impl Pools {
     /// Quarantines allocator slot `k` after a passed abort, retaining all leases including any
     /// fresh epoch published on the aborted flight alongside `owners[k]`, until a render
     /// published after this retires normally on another slot ([`Self::retire_flight`]).
+    /// The epoch itself stays in the bounded ledger until reboot. On error the caller must
+    /// fail-stop and keep the flight, including its epoch and original slot claims.
     #[allow(dead_code)]
-    pub(crate) fn quarantine_flight(&mut self, k: usize, pb: Option<Arc<PbEpoch>>) {
-        if k < sizes::PB_SLOTS {
-            self.inflight[k] = self.inflight[k].saturating_sub(1);
-            self.quarantined[k] = true;
-            self.abandoned[k] = Some(self.pub_seq);
-            self.keep[k] = false;
-            if let Some(uma) = &self.pending_uma[k] {
-                uma.quarantine();
-            }
-            if let Some(uma) = &self.retained_uma[k] {
-                uma.quarantine();
-            }
-            if let Some(records) = &self.retained_pb[k] {
-                records.quarantine();
-            }
-            if let Some(owner) = &self.owners[k] {
-                owner.quarantine();
-            }
-            if let Some(epoch) = pb {
-                epoch.quarantine();
-                if self.quarantined_epochs[k].is_none() {
-                    self.quarantined_epochs[k] = Some(epoch);
-                } else {
-                    // Already retaining an aborted epoch on this slot; never unmap an exposed
-                    // epoch or allocate under the device lock.
-                    core::mem::forget(epoch);
-                }
-            }
-        } else if let Some(epoch) = pb {
-            epoch.quarantine();
-            core::mem::forget(epoch);
+    pub(crate) fn quarantine_flight(&mut self, k: usize, pb: Option<Arc<PbEpoch>>) -> Result {
+        if k >= sizes::PB_SLOTS {
+            return Err(EINVAL);
         }
+        if let Some(epoch) = pb.as_ref() {
+            if !self
+                .quarantined_epochs
+                .iter()
+                .any(|old| Arc::ptr_eq(old, epoch))
+            {
+                let bit = 1u64
+                    .checked_shl(epoch._vm.slot)
+                    .filter(|_| epoch._vm.slot != 0)
+                    .ok_or(EINVAL)?;
+                if (self.quarantined_vms & bit == 0
+                    && self.quarantined_vms.count_ones() as usize >= PINNED_VM_LIMIT)
+                    || self.quarantined_epochs.len() >= QUARANTINED_EPOCH_LIMIT
+                {
+                    return Err(EIO);
+                }
+                // The caller still owns the flight on failure. Never forget another epoch
+                // when a displaced allocator slot is used by a later faulting client.
+                self.quarantined_epochs.push(epoch.clone(), GFP_NOWAIT)?;
+                self.quarantined_vms |= bit;
+            }
+        }
+        self.inflight[k] = self.inflight[k].saturating_sub(1);
+        self.quarantined[k] = true;
+        self.abandoned[k] = Some(self.pub_seq);
+        self.keep[k] = false;
+        if let Some(uma) = &self.pending_uma[k] {
+            uma.quarantine();
+        }
+        if let Some(uma) = &self.retained_uma[k] {
+            uma.quarantine();
+        }
+        if let Some(records) = &self.retained_pb[k] {
+            records.quarantine();
+        }
+        if let Some(owner) = &self.owners[k] {
+            owner.quarantine();
+        }
+        if let Some(epoch) = pb {
+            epoch.quarantine();
+        }
+        Ok(())
     }
     /// Slot `k` is handed to a render's epoch, `reused` or fresh (with InitBM). Returns the
     /// binding the render retires with.
@@ -1818,8 +1843,12 @@ impl Pools {
             })
             .map(|k| self.slot_seq[k]);
         let mut in_use = last.is_none_or(|e| e.heap_blocks() > base_blocks);
+        in_use |= self
+            .quarantined_epochs
+            .iter()
+            .any(|e| Arc::ptr_eq(&e._vm, vm) && e.heap_blocks() > base_blocks);
         for k in 0..sizes::PB_SLOTS {
-            in_use |= of_vm(&self.pending_vms[k]) || grown(&self.quarantined_epochs[k]);
+            in_use |= of_vm(&self.pending_vms[k]);
             if grown(&self.owners[k]) {
                 self.keep[k] = false;
                 self.binds[k] = self.binds[k].wrapping_add(1);
