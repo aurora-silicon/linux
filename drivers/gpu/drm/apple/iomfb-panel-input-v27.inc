@@ -84,6 +84,7 @@ struct dcp_panel_trc {
 	u32 sent_space;
 	u32 shown_space;
 	u32 shown_epoch;
+	u8 ramp_retries;
 	bool edr_pending;
 	bool sent_primary;
 	bool wait_primary;
@@ -245,8 +246,10 @@ static void panel_trc_retire(struct apple_dcp *dcp, bool shown)
 
 	if (shown && dcp_panel_trc_can_submit(dcp)) {
 		/* A power transition or D598 supersedes the pending ramp. */
-		if (t->edr_pending && t->edr.bl_off == READ_ONCE(dcp->edr_bl_off))
+		if (t->edr_pending && t->edr.bl_off == READ_ONCE(dcp->edr_bl_off)) {
 			iomfb_v27_commit_edr(dcp, &t->edr);
+			t->ramp_retries = 0;
+		}
 		if (t->sent_primary) {
 			t->shown_space = t->sent_space;
 			t->shown_epoch = t->epoch;
@@ -287,12 +290,44 @@ static bool panel_trc_restore(struct apple_dcp *dcp, int failure)
 	return true;
 }
 
+/*
+ * A still frame has no compositor present to replace a lost ramp tick.
+ * The brightness reservation can already be complete. Retry the tick
+ * independently, using the backlight refusal policy and the last shown
+ * gain. Only a displayed step earns a fresh retry budget.
+ */
+static void panel_trc_retry_ramp(struct apple_dcp *dcp, bool new_white)
+{
+	struct dcp_panel_trc *t = dcp->panel_trc;
+	unsigned int delay;
+
+	if (READ_ONCE(dcp->edr_wind_down) || READ_ONCE(dcp->edr_bl_off) ||
+	    READ_ONCE(dcp->s2r_scanout_hold) || !dcp_panel_trc_can_submit(dcp) ||
+	    !dcp->iomfb.scanout || !dcp->iomfb.scanout->fb[0] ||
+	    !t->shown_space || t->shown_epoch != t->epoch || t->cancel_failed ||
+	    t->wait_primary || t->recheck || t->ramp_retries >= DCP_BL_RETRY_MAX)
+		return;
+
+	delay = DCP_BL_RETRY_BASE_MS << t->ramp_retries;
+	t->ramp_retries++;
+	if (new_white)
+		WRITE_ONCE(dcp->edr_ramping, true);
+	mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick, msecs_to_jiffies(delay));
+}
+
 /* The completion callback and the command channel must both be idle. */
 static bool panel_trc_recover(struct apple_dcp *dcp)
 {
 	struct dcp_panel_trc *t = dcp->panel_trc;
+	struct iomfb_transaction *tx = dcp->iomfb.active;
+	bool restore = t->restore_pending;
+	bool new_white, tick;
 
-	if (!t->restore_pending)
+	/* A completed backlight request can change white even if its gain was dropped. */
+	new_white = tx->completed && !tx->shown && dcp->edr_sent &&
+		    dcp->edr_present_sdr && dcp->edr_present_sdr != dcp->edr_sdr;
+	tick = tx->start == iomfb_backlight_start && !tx->shown && READ_ONCE(dcp->edr_ramping);
+	if (!restore && !tick && !new_white)
 		return false;
 	t->restore_pending = false;
 	if (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused ||
@@ -300,7 +335,11 @@ static bool panel_trc_recover(struct apple_dcp *dcp)
 		return false;
 
 	/* A synchronous send failure leaves no command for the queue to await. */
-	return panel_trc_restore(dcp, -ECANCELED) && !iomfb_channels_idle(dcp);
+	if (restore && panel_trc_restore(dcp, -ECANCELED) && !iomfb_channels_idle(dcp))
+		return true;
+	if (tick || new_white)
+		panel_trc_retry_ramp(dcp, new_white);
+	return false;
 }
 
 static void panel_trc_finish(struct apple_dcp *dcp, int ret)

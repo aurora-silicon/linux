@@ -583,6 +583,8 @@ static void iomfb_discard_pending(struct apple_dcp *dcp)
 	}
 }
 
+static void iomfb_backlight_start(struct apple_dcp *dcp,
+				  struct iomfb_transaction *transaction);
 static bool panel_trc_recover(struct apple_dcp *dcp);
 
 static void iomfb_queue_advance(struct apple_dcp *dcp)

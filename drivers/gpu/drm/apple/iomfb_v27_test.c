@@ -2179,6 +2179,8 @@ struct v27_panel_curve_wire {
 	bool submit_wire;
 	bool accept_wire;
 	bool drop;
+	u32 drop_id;
+	struct completion replayed;
 	u32 complete_after_ack;
 	u32 completed;
 	bool lose_backlight;
@@ -2247,8 +2249,10 @@ static void v27_trc_shown(struct apple_dcp *dcp, void *data, void *cookie)
 		w->bad_request = true;
 		return;
 	}
-	iomfb_present_complete_h17p(dcp, id, !w->drop);
+	iomfb_present_complete_h17p(dcp, id, !w->drop && id != w->drop_id);
 	w->completed = id;
+	if (w->drop_id && id > w->drop_id)
+		complete(&w->replayed);
 }
 
 static void v27_panel_curve_ack_work(struct work_struct *work)
@@ -3799,6 +3803,53 @@ static void v27_trc_replay_space_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp->output_edr, !pq);
 		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_ramping));
 	}
+}
+
+static void v27_trc_dropped_tick_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct iomfb_scanout_h17p *shown;
+
+	v27_trc_lit_panel(w);
+	dcp->edr_hm = 7999;
+	dcp->panel.edr_ceiling = 7999;
+	v27_trc_present(test, w, true, 0);
+	shown = kunit_kzalloc(test, sizeof(*shown), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown);
+	shown->fb[0] = kunit_kzalloc(test, sizeof(*shown->fb[0]), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown->fb[0]);
+	shown->request = dcp->swap.h17p;
+
+	dcp->iomfb.scanout = shown;
+	dcp->panel.edr_ceiling = 8000;
+	init_completion(&w->replayed);
+	for (int i = 0; i < 2; i++) {
+		u32 gain = dcp->edr_hm;
+
+		w->drop_id = w->completed + 1;
+		if (!i) {
+			/* Lose the last step of an existing ramp. */
+			WRITE_ONCE(dcp->edr_ramping, true);
+			mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick, 0);
+		} else {
+			/* Lose the first gain change on a settled display. */
+			dcp->backlight.state.target = 400;
+			dcp_bl_jump(&dcp->backlight.state);
+			v27_trc_present(test, w, true, 0);
+		}
+		/* No further present or brightness request comes from the test. */
+		KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&w->replayed, HZ), 0UL);
+		guard(mutex)(&dcp->iomfb.lock);
+		KUNIT_EXPECT_EQ(test, w->completed, w->drop_id + 1);
+		KUNIT_EXPECT_EQ(test, w->hm_at_submit, gain);
+		KUNIT_EXPECT_EQ(test, dcp->edr_hm, i ? 4000U : 8000U);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_ramping));
+		KUNIT_EXPECT_FALSE(test, w->bad_request);
+	}
+	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+	guard(mutex)(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = NULL;
 }
 
 static void v27_trc_displayed_gain_test(struct kunit *test)
@@ -5522,6 +5573,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_trc_late_start_test),
 	KUNIT_CASE(v27_trc_clear_primary_test),
 	KUNIT_CASE(v27_trc_displayed_gain_test),
+	KUNIT_CASE(v27_trc_dropped_tick_test),
 	KUNIT_CASE(v27_trc_sdr_fade_test),
 	KUNIT_CASE(v27_trc_retained_sdr_test),
 	KUNIT_CASE(v27_trc_power_cycle_test),
