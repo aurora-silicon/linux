@@ -24,9 +24,6 @@ struct aurora_sleep_peer {
 struct aurora_clpc_ctx;
 struct device;
 
-typedef ssize_t (*aurora_stage_a_show_fn)(void *ctx, char *buf, size_t cap);
-typedef int (*aurora_stage_a_store_fn)(void *ctx, const char *buf, size_t len);
-
 void aurora_shim_work_flush(void *work_ctx);
 void aurora_shim_work_enable(void *work_ctx);
 int aurora_shim_sleep_pd_init(struct device *dev);
@@ -46,7 +43,6 @@ int aurora_shim_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu);
 bool aurora_shim_stage_a_supported(struct device *dev, u32 flags,
 				   const struct aurora_sleep_peer *peers);
 void aurora_shim_clpc_quiesce(struct aurora_clpc_ctx *ctx);
-void aurora_shim_stage_a_sysfs_unregister(struct device *dev);
 int aurora_shim_sleep_pmp_restore(struct device *dev, bool required);
 void *aurora_shim_sleep_commit_prepare(struct device *dev, u32 flags,
 				       const struct aurora_sleep_peer *peers,
@@ -57,14 +53,5 @@ bool aurora_shim_sleep_commit_finish(void *ptr, u32 *saved, bool *ok_out);
 int aurora_shim_rtkit_prepare_restart(struct apple_rtkit *rtk, void __iomem *cpu);
 u64 aurora_shim_readq(const void __iomem *ptr);
 void aurora_shim_writeq(u64 val, void __iomem *ptr);
-int aurora_shim_memory_sysfs_register(struct device *dev, void *ctx,
-				      aurora_stage_a_show_fn show);
-int aurora_shim_stats_sysfs_register(struct device *dev, void *ctx,
-				     aurora_stage_a_show_fn show);
-int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
-				       aurora_stage_a_show_fn show,
-				       aurora_stage_a_store_fn store);
-struct dma_resv;
-bool aurora_shim_dma_resv_trylock(struct dma_resv *resv);
 
 #endif /* DRM_AURORA_SLEEP_H */

@@ -104,30 +104,6 @@ static inline void aurora_clean_range(const void *addr, size_t len) {}
 static inline void aurora_dsb_sy(void) { smp_mb(); }
 #endif
 
-/* shim.c: RTKit, mailbox, display, timer, sysfs and module glue */
-bool aurora_shim_cond_resched_or_fatal(void);
-struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx);
-int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx);
-int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox);
-bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox);
-int aurora_shim_psd_set(struct device *dev, const char *name, u32 target);
-int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
-				    const atomic_t *shmem_ready,
-				    const atomic_t *crashed);
-int aurora_shim_display_prepare(struct device *dev, const char *compat);
-u64 aurora_shim_timer_freq(void);
-u64 aurora_shim_timer_counter(void);
-u64 aurora_shim_coarse_now_ns(void);
-int aurora_shim_rtkit_set_rx_util_min(struct apple_rtkit *rtk, int util_min);
-void aurora_shim_save_crash_log(struct device *dev, const void *log,
-				size_t size);
-bool aurora_shim_module_try_get(void);
-void aurora_shim_warn_render_target(struct device *dev, int err, u32 width,
-				    u32 height, u32 layers, u32 samples,
-				    u32 utile_w, u32 utile_h, u64 tilemap,
-				    u64 record, u64 tpc, u64 need, u64 avail);
-int aurora_shim_classic_vertex_clustering(void);
-
 /* shim_mem.c: mappings, DMA and firmware memory, cache and TLB maintenance, userptr, SG cursors */
 void *aurora_shim_memremap(u64 phys, size_t size, bool is_wb);
 void aurora_shim_mem_unmap(void *cpu, bool is_wb);
