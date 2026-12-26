@@ -22,9 +22,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 FABRIC = ((ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text() + '\n' +
           (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-tunnel.c').read_text())
+DCP = (ROOT / 'drivers/gpu/drm/apple/dcp.c').read_text()
 SESSION = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-session.h').read_text()
 NAMES = ['dcp_t8132_ext_m4_node', 'dcp_is_t8132_ext', 'dcp_t8132_ext_hw',
-         'dcp_tunnel_dpin_locked', 'dcp_t8132_tunnel_route_xbar',
+         'dcp_tunnel_dpin_locked', 'dcp_t8132_select_admitted', 'dcp_t8132_link_admitted',
+         'dcp_t8132_tunnel_route_xbar', 'dcp_t8132_crossbar_up_locked',
          'dcp_tunnel_dpin_activate', 'dcp_tb_external', 'dcp_tb_queue_reconnect']
 MUTATIONS = {
     'activate-m4-only': ('bool t8132 = dcp_t8132_ext_hw(dcp);\n\tint ret;\n\n\tguard(mutex)(&dcp->tb_lock);\n\tif (!dcp->dptx_tunnel)',
@@ -79,7 +81,7 @@ struct apple_dcp_typec_route {
 struct apple_dcp {
     struct device *dev;
     int fw_compat, tb_lock;
-    bool external, dptx_tunnel;
+    bool external, dptx_tunnel, tb_clock_ok;
     struct apple_dcp_typec_route *active_typec_route;
     u64 tb_generation;
     int (*tb_dpin_set_active)(void *binding, bool active);
@@ -110,12 +112,34 @@ static bool apple_t8132_dcpext_v27_2(const struct device_node *n)
 #define dev_dbg(dev, ...) ((void)(dev))
 static unsigned int warns, locks, selects, set_actives, attaches, queues;
 static int select_ret;
+static bool retired, admitted;
+static int links;
+static int apple_dp_tunnel_binding_call(void *binding, int (*call)(void *), void *arg)
+{
+    assert(binding);
+    if (retired)
+        return -ESTALE;
+    admitted = true;
+    int ret = call(arg);
+    admitted = false;
+    return ret;
+}
+#define symbol_get(name) (&name)
+#define symbol_put(name) ((void)0)
+static int dcp_dpxbar_link(struct mux_control *mux, bool up)
+{
+    assert(admitted && up);
+    links++;
+    return 0;
+}
+static void usleep_range(unsigned int lo, unsigned int hi) { assert(!admitted); }
 static bool last_active;
 static struct mux_control *selected;
 static int selected_state;
 static void mock_guard(int *lock) { (void)lock; locks++; }
 static int mux_control_try_select(struct mux_control *mux, int state)
 {
+    assert(admitted);
     selects++; selected = mux; selected_state = state; return select_ret;
 }
 static bool dcp_t8132_late_release(struct apple_dcp *dcp, const char *what)
@@ -131,7 +155,7 @@ static bool dcp_t602x_tunnel_route(struct apple_dcp_typec_route *route)
 }
 static int set_active(void *binding, bool active)
 {
-    (void)binding; set_actives++; last_active = active; return 0;
+    assert(!admitted); set_actives++; last_active = active; return 0;
 }
 static void dcp_typec_attach_deferred(struct apple_dcp *dcp) { (void)dcp; attaches++; }
 static void dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay)
@@ -204,6 +228,22 @@ int main(void)
         dcp.active_typec_route = &route;
         dcp.tb_generation = route.tunnel_generation = 4;
         dcp.tb_dpin_set_active = set_active;
+        dcp.tb_dpin_ctx = &route;
+        if (t8132) {
+            /* ACIO has retired the tunnel before fabric detach can run. */
+            reset();
+            dcp.tb_clock_ok = true;
+            retired = true;
+            assert(dcp_tunnel_dpin_activate(&dcp, 0, true) == -ESTALE);
+            assert(!selects && !route.xbar_up && !set_actives);
+            assert(dcp_t8132_crossbar_up_locked(&dcp, 0) == -ESTALE);
+            assert(!selects && !route.xbar_up);
+            retired = false;
+            links = 0;
+            assert(dcp_t8132_crossbar_up_locked(&dcp, 0) == 0);
+            assert(links == 1 && set_actives == 1 && route.xbar_up);
+            route.xbar_up = false;
+        }
         reset();
         assert(dcp_tunnel_dpin_activate(&dcp, 0, true) == 0);
         assert(set_actives == 1 && last_active);
@@ -241,8 +281,13 @@ int main(void)
 
 def build(tmp, name, fabric):
     unit = PRE + function(SESSION, 'dcp_fabric_callback_valid')
+    if 'dcp_tb_binding_call(' in fabric:
+        unit += function(DCP, 'dcp_tb_binding_call')
     unit += struct(fabric, 'dcp_tb_attach_context')
     for n in NAMES:
+        # Also replay the parent, before the admission callbacks existed.
+        if n.endswith('_admitted') and n not in fabric:
+            continue
         unit += function(fabric, n)
     unit += CASES
     c = Path(tmp) / (name + '.c')

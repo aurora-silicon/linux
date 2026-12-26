@@ -3273,11 +3273,25 @@ static void dcp_dptx_gate_close(struct apple_dcp *dcp)
 	mutex_unlock(&dcp->dptx_gate_lock);
 }
 
+int dcp_tb_binding_call(struct apple_dcp *dcp, int (*fn)(void *arg), void *arg)
+{
+	typeof(apple_dp_tunnel_binding_call) *call;
+	int ret;
+
+	lockdep_assert_held(&dcp->tb_lock);
+	if (!dcp->tb_dpin_ctx)
+		return -ESTALE;
+	call = symbol_get(apple_dp_tunnel_binding_call);
+	if (!call)
+		return -ESTALE;
+	ret = call(dcp->tb_dpin_ctx, fn, arg);
+	symbol_put(apple_dp_tunnel_binding_call);
+	return ret;
+}
+
 int dcp_dptx_send_gated(struct apple_dcp_afkep *ep, int (*enqueue)(void *arg), void *arg)
 {
 	struct apple_dcp *dcp = ep->dcp;
-	typeof(apple_dp_tunnel_binding_call) *call;
-	int ret;
 
 	/* Read without dereferencing: only the connect that set it matches. */
 	if (ep != dcp->dptxep || READ_ONCE(dcp->dptx_gate_task) != current)
@@ -3285,14 +3299,9 @@ int dcp_dptx_send_gated(struct apple_dcp_afkep *ep, int (*enqueue)(void *arg), v
 	lockdep_assert_held(&dcp->dptx_gate_lock);
 	guard(mutex)(&dcp->tb_lock);
 	/* The session's binding: a cookie replaced or gone is not admitted. */
-	if (!dcp->tb_dpin_ctx || dcp->tb_generation != dcp->dptx_gate_cookie)
+	if (dcp->tb_generation != dcp->dptx_gate_cookie)
 		return -ESTALE;
-	call = symbol_get(apple_dp_tunnel_binding_call);
-	if (!call)
-		return -ESTALE;
-	ret = call(dcp->tb_dpin_ctx, enqueue, arg);
-	symbol_put(apple_dp_tunnel_binding_call);
-	return ret;
+	return dcp_tb_binding_call(dcp, enqueue, arg);
 }
 
 /*
