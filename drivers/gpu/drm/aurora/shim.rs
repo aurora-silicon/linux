@@ -6,9 +6,10 @@ mod mem;
 
 pub(crate) use mem::{
     available_bytes, clean_range, clean_range_nodsb, dma_alloc, dma_free, dsb_ld, dsb_st, dsb_sy,
-    flush_inval_range, fw_free, gem_set_ro_mmap, gem_vmap, gem_vunmap, huge_mnt_create, mem_unmap,
-    memremap, pt_alloc, sys_ram_bytes, tlbi_aside1os, tlbi_pages_nodsb, tlbi_rvae1os_range_nodsb,
-    tlbi_vmalle1os, uat_cont_enabled, uat_stat_add, vma_allow, vma_revoke,
+    flush_inval_range, fw_free, gem_set_ro_mmap, gem_vmap, gem_vunmap, huge_mnt_create,
+    mem_headroom, mem_unmap, memremap, pt_alloc, sys_ram_bytes, tlbi_aside1os, tlbi_pages_nodsb,
+    tlbi_rvae1os_range_nodsb, tlbi_vmalle1os, uat_cont_enabled, uat_stat_add, vma_allow,
+    vma_revoke,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use mem::{

@@ -145,6 +145,8 @@ struct apple_mcc {
 	/* Turned off for a sleep, to be turned back on after it. */
 	bool sleep_disabled;
 	bool s2idle_disabled;
+	/* Turned off for good by removal or a boot DMA detach. */
+	bool turned_off;
 	struct apple_mcc_boot_dma_consumer boot_dma;
 };
 
@@ -506,7 +508,10 @@ static void apple_mcc_turn_off(struct apple_mcc *mcc)
 	mcc->dcs_pg_sleep_restored = false;
 	/* Without this driver nothing writes T8132's cache back before a deep sleep. */
 	if (mcc->retained) {
-		apple_mcc_disable_t8132(mcc);
+		if (mcc->sleep_disabled || mcc->s2idle_disabled)
+			mcc->turned_off = true;
+		else if (!mcc->turned_off && !apple_mcc_disable_t8132(mcc))
+			mcc->turned_off = true;
 		mcc->enabled = false;
 		return;
 	}
@@ -524,6 +529,7 @@ static void apple_mcc_boot_dma_lost(struct apple_mcc_boot_dma_consumer *consumer
 	dev_warn(mcc->dev, "boot DMA node detached: system level cache allocation off\n");
 	apple_mcc_turn_off(mcc);
 	/* Nor does a wake turn it back on. */
+	mcc->s2idle_disabled = false;
 	mcc->sleep_disabled = false;
 }
 
@@ -552,13 +558,22 @@ static void apple_mcc_t8103_enable_lp(struct apple_mcc *mcc, bool save)
 static void apple_mcc_t8103_restore_lp(struct apple_mcc *mcc)
 {
 	unsigned int ch;
+	u32 cur, next;
 
 	for (ch = 0; ch < T8103_DCS_NCHAN; ch++) {
 		void __iomem *reg = mcc->dcs + ch * mcc->dcs_stride + T8103_DCS_CTL;
 
-		writel(mcc->dcs_ctl_saved[ch], reg);
+		cur = readl(reg);
+		next = (cur & ~T8103_DCS_CTL_LP) |
+		       (mcc->dcs_ctl_saved[ch] & T8103_DCS_CTL_LP);
+		if (next != cur)
+			writel(next, reg);
 	}
-	writel(mcc->bcast_lp_saved, mcc->bcast + T8103_MCC_BCAST_LP);
+	cur = readl(mcc->bcast + T8103_MCC_BCAST_LP);
+	next = (cur & ~T8103_MCC_BCAST_LP_EN) |
+	       (mcc->bcast_lp_saved & T8103_MCC_BCAST_LP_EN);
+	if (next != cur)
+		writel(next, mcc->bcast + T8103_MCC_BCAST_LP);
 	/* Ensure restored DCS and broadcast control writes complete before unbind/shutdown. */
 	wmb();
 }

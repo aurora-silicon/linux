@@ -98,6 +98,9 @@ int avd_h264_next_nalu(const u8 *buf, u32 len, u32 *cursor,
 		switch (nal_type) {
 		case AVD_H264_NAL_SLICE:
 		case AVD_H264_NAL_IDR_SLICE:
+			if (nal_type == AVD_H264_NAL_IDR_SLICE &&
+			    !((hdr >> 5) & 0x03))
+				return -EINVAL;
 			nalu->off = nal_start;
 			nalu->len = end - nal_start;
 			nalu->nal_ref_idc = (hdr >> 5) & 0x03;
@@ -172,6 +175,8 @@ static int avd_h264_parse_raw_nalu(const u8 *buf, u32 len,
 	nal_type = hdr & 0x1f;
 	if (nal_type != AVD_H264_NAL_SLICE &&
 	    nal_type != AVD_H264_NAL_IDR_SLICE)
+		return -EINVAL;
+	if (nal_type == AVD_H264_NAL_IDR_SLICE && !((hdr >> 5) & 0x03))
 		return -EINVAL;
 
 	nalu->off = 0;
@@ -319,14 +324,6 @@ VISIBLE_IF_KUNIT u32 avd_h264_br_read_ue(struct avd_h264_br *br)
 	suffix = avd_h264_br_read_bits(br, zeros);
 	if (br->err)
 		return 0;
-
-	if (zeros == 31) {
-		if (suffix > BIT(31)) {
-			br->err = true;
-			return 0;
-		}
-		return (BIT(31) - 1) + suffix;
-	}
 
 	return ((1U << zeros) - 1) + suffix;
 }
@@ -624,10 +621,14 @@ int avd_h264_parse_slice_header(const u8 *nal, u32 nal_len,
 				u32 *slice_data_off, u8 *slice_bit_off)
 {
 	struct avd_h264_br br;
-	u32 total_mbs, slice_type, pps_id, frame_num;
+	u64 total_mbs;
+	u32 slice_type, pps_id, frame_num;
 	s32 qp_delta;
 	u8 n_init;
 	int ret;
+
+	if (!sl || !weights)
+		return -EINVAL;
 
 	memset(sl, 0, sizeof(*sl));
 	memset(weights, 0, sizeof(*weights));
@@ -636,10 +637,13 @@ int avd_h264_parse_slice_header(const u8 *nal, u32 nal_len,
 		sl->ref_pic_list1[i].index = 0xff;
 	}
 
-	if (!nal || nal_len < 2 || !slice_data_off || !slice_bit_off)
+	if (!nal || nal_len < 2 || !sps || !pps || !decode ||
+	    !slice_data_off || !slice_bit_off)
 		return -EINVAL;
 	if (nal_unit_type != AVD_H264_NAL_SLICE &&
 	    nal_unit_type != AVD_H264_NAL_IDR_SLICE)
+		return -EINVAL;
+	if (nal_unit_type == AVD_H264_NAL_IDR_SLICE && !nal_ref_idc)
 		return -EINVAL;
 	if (!(sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY))
 		return -EINVAL;
@@ -654,8 +658,8 @@ int avd_h264_parse_slice_header(const u8 *nal, u32 nal_len,
 	avd_h264_br_init(&br, nal, nal_len, 1);
 
 	sl->first_mb_in_slice = avd_h264_br_read_ue(&br);
-	total_mbs = (u32)(sps->pic_width_in_mbs_minus1 + 1) *
-		    (u32)(sps->pic_height_in_map_units_minus1 + 1);
+	total_mbs = ((u64)sps->pic_width_in_mbs_minus1 + 1) *
+		    ((u64)sps->pic_height_in_map_units_minus1 + 1);
 	if (br.err || sl->first_mb_in_slice >= total_mbs)
 		return -EINVAL;
 
@@ -676,8 +680,11 @@ int avd_h264_parse_slice_header(const u8 *nal, u32 nal_len,
 	if (br.err || pps_id > 255)
 		return -EINVAL;
 
-	if (sps->flags & V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE)
+	if (sps->flags & V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE) {
 		sl->colour_plane_id = avd_h264_br_read_bits(&br, 2);
+		if (br.err || sl->colour_plane_id > 2)
+			return -EINVAL;
+	}
 
 	frame_num = avd_h264_br_read_bits(&br, sps->log2_max_frame_num_minus4 + 4);
 
@@ -819,8 +826,11 @@ int avd_h264_parse_slice_header(const u8 *nal, u32 nal_len,
 
 	if (pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE) {
 		if (br.bit) {
-			br.pos++;
-			br.bit = 0;
+			unsigned int align = 8 - br.bit;
+
+			if (avd_h264_br_read_bits(&br, align) !=
+			    ((1U << align) - 1) || br.err)
+				return -EINVAL;
 		}
 	}
 
@@ -832,3 +842,293 @@ int avd_h264_parse_slice_header(const u8 *nal, u32 nal_len,
 	*slice_bit_off = br.bit;
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVD_KUNIT_TEST)
+#if IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/test.h>
+
+struct avd_h264_parse_bw {
+	u8 buf[64];
+	u32 pos;
+	u8 bit;
+	u8 zeros;
+};
+
+static void avd_h264_parse_bw_init(struct avd_h264_parse_bw *bw, u8 hdr)
+{
+	memset(bw, 0, sizeof(*bw));
+	bw->buf[bw->pos++] = hdr;
+}
+
+static void avd_h264_parse_bw_put_byte(struct avd_h264_parse_bw *bw, u8 b)
+{
+	if (bw->zeros == 2 && b <= 0x03) {
+		bw->buf[bw->pos++] = 0x03;
+		bw->zeros = 0;
+	}
+	bw->buf[bw->pos++] = b;
+	bw->zeros = b == 0x00 ? min_t(u8, bw->zeros + 1, 2) : 0;
+}
+
+static void avd_h264_parse_bw_put_bit(struct avd_h264_parse_bw *bw, u32 v)
+{
+	if (v & 1)
+		bw->buf[bw->pos] |= 1U << (7 - bw->bit);
+	bw->bit++;
+	if (bw->bit == 8) {
+		u8 b = bw->buf[bw->pos];
+
+		bw->buf[bw->pos] = 0;
+		bw->bit = 0;
+		avd_h264_parse_bw_put_byte(bw, b);
+	}
+}
+
+static void avd_h264_parse_bw_put_bits(struct avd_h264_parse_bw *bw,
+				       u32 v, unsigned int n)
+{
+	while (n--)
+		avd_h264_parse_bw_put_bit(bw, (v >> n) & 1);
+}
+
+static void avd_h264_parse_bw_put_ue(struct avd_h264_parse_bw *bw, u32 v)
+{
+	u32 code = v + 1;
+	unsigned int bits = fls(code);
+
+	avd_h264_parse_bw_put_bits(bw, 0, bits - 1);
+	avd_h264_parse_bw_put_bits(bw, code, bits);
+}
+
+static void avd_h264_parse_kunit_build_idr(struct avd_h264_parse_bw *bw,
+					   const struct v4l2_ctrl_h264_sps *sps,
+					   u8 colour_plane_id,
+					   bool cabac_align_ones,
+					   u8 payload_byte)
+{
+	avd_h264_parse_bw_init(bw, 0x65);
+	avd_h264_parse_bw_put_ue(bw, 0);	/* first_mb_in_slice */
+	avd_h264_parse_bw_put_ue(bw, 2);	/* I slice */
+	avd_h264_parse_bw_put_ue(bw, 0);	/* pps_id */
+	if (sps->flags & V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE)
+		avd_h264_parse_bw_put_bits(bw, colour_plane_id, 2);
+	avd_h264_parse_bw_put_bits(bw, 0, sps->log2_max_frame_num_minus4 + 4);
+	avd_h264_parse_bw_put_ue(bw, 0);	/* idr_pic_id */
+	if (sps->pic_order_cnt_type == 0)
+		avd_h264_parse_bw_put_bits(bw, 0,
+					   sps->log2_max_pic_order_cnt_lsb_minus4 + 4);
+	avd_h264_parse_bw_put_bits(bw, 0, 2);	/* dec_ref_pic_marking */
+	avd_h264_parse_bw_put_ue(bw, 0);	/* slice_qp_delta = 0 */
+	while (bw->bit != 0)
+		avd_h264_parse_bw_put_bit(bw, cabac_align_ones ? 1 : 0);
+	avd_h264_parse_bw_put_byte(bw, payload_byte);
+}
+
+struct avd_h264_parse_kunit_ctx {
+	struct v4l2_ctrl_h264_sps sps;
+	struct v4l2_ctrl_h264_pps pps;
+	struct v4l2_ctrl_h264_decode_params decode;
+	struct v4l2_ctrl_h264_slice_params sl;
+	struct v4l2_ctrl_h264_pred_weights weights;
+	struct avd_h264_parse_bw bw;
+};
+
+static struct avd_h264_parse_kunit_ctx *
+avd_h264_parse_kunit_alloc(struct kunit *test)
+{
+	struct avd_h264_parse_kunit_ctx *t;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->sps.pic_width_in_mbs_minus1 = 3;
+	t->sps.pic_height_in_map_units_minus1 = 3;
+	t->sps.flags = V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY;
+	return t;
+}
+
+static void avd_h264_parse_kunit_cabac_alignment(struct kunit *test)
+{
+	struct avd_h264_parse_kunit_ctx *t = avd_h264_parse_kunit_alloc(test);
+	u32 data_off;
+	u8 bit_off;
+
+	t->pps.flags = V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE;
+
+	/* Valid CABAC alignment bits (=1) accept payload byte 0x03 without EPB skip. */
+	avd_h264_parse_kunit_build_idr(&t->bw, &t->sps, 0, true, 0x03);
+	KUNIT_ASSERT_EQ(test,
+			avd_h264_parse_slice_header(t->bw.buf, t->bw.pos, 3, 5,
+						    &t->sps, &t->pps, &t->decode,
+						    0, NULL, NULL, NULL,
+						    &t->sl, &t->weights,
+						    &data_off, &bit_off),
+			0);
+	KUNIT_EXPECT_EQ(test, bit_off, 0);
+	KUNIT_EXPECT_EQ(test, data_off, t->bw.pos - 1);
+	KUNIT_EXPECT_EQ(test, t->bw.buf[data_off], 0x03);
+
+	/* Zero CABAC alignment bits must be rejected (ITU-T H.264 7.3.4). */
+	avd_h264_parse_kunit_build_idr(&t->bw, &t->sps, 0, false, 0x03);
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_parse_slice_header(t->bw.buf, t->bw.pos, 3, 5,
+						    &t->sps, &t->pps, &t->decode,
+						    0, NULL, NULL, NULL,
+						    &t->sl, &t->weights,
+						    &data_off, &bit_off),
+			-EINVAL);
+
+	/* Malformed 0x00 trailing alignment byte after 0x00 must not skip 0x03. */
+	{
+		static const u8 bad_cabac_epb[] = {
+			0x65, 0x88, 0x80, 0x00, 0x00, 0x03, 0xaa,
+		};
+
+		t->sps.pic_order_cnt_type = 2;
+		KUNIT_EXPECT_EQ(test,
+				avd_h264_parse_slice_header(bad_cabac_epb,
+							    sizeof(bad_cabac_epb),
+							    3, 5, &t->sps, &t->pps,
+							    &t->decode, 0, NULL,
+							    NULL, NULL, &t->sl,
+							    &t->weights, &data_off,
+							    &bit_off),
+				-EINVAL);
+	}
+}
+
+static void avd_h264_parse_kunit_idr_mbs_colour_plane(struct kunit *test)
+{
+	struct avd_h264_parse_kunit_ctx *t = avd_h264_parse_kunit_alloc(test);
+	struct avd_h264_nalu nalu;
+	u32 data_off, cursor;
+	u8 bit_off;
+
+	t->sps.pic_width_in_mbs_minus1 = U16_MAX;
+	t->sps.pic_height_in_map_units_minus1 = U16_MAX;
+	t->pps.flags = V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE;
+
+	/* 65536 * 65536 total_mbs must not overflow u32 to 0. */
+	avd_h264_parse_kunit_build_idr(&t->bw, &t->sps, 0, true, 0x55);
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_parse_slice_header(t->bw.buf, t->bw.pos, 3, 5,
+						    &t->sps, &t->pps, &t->decode,
+						    0, NULL, NULL, NULL,
+						    &t->sl, &t->weights,
+						    &data_off, &bit_off),
+			0);
+
+	/* IDR slice with nal_ref_idc == 0 violates H.264 7.4.1. */
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_parse_slice_header(t->bw.buf, t->bw.pos, 0, 5,
+						    &t->sps, &t->pps, &t->decode,
+						    0, NULL, NULL, NULL,
+						    &t->sl, &t->weights,
+						    &data_off, &bit_off),
+			-EINVAL);
+	{
+		static const u8 annexb_bad_idr[] = { 0x00, 0x00, 0x01, 0x05, 0x88 };
+		static const u8 raw_bad_idr[] = { 0x05, 0x88 };
+
+		cursor = 0;
+		KUNIT_EXPECT_EQ(test,
+				avd_h264_next_nalu(annexb_bad_idr,
+						   sizeof(annexb_bad_idr),
+						   &cursor, &nalu),
+				-EINVAL);
+		cursor = 0;
+		KUNIT_EXPECT_EQ(test,
+				avd_h264_next_frame_nalu(raw_bad_idr,
+							 sizeof(raw_bad_idr),
+							 V4L2_STATELESS_H264_START_CODE_NONE,
+							 &cursor, &nalu),
+				-EINVAL);
+	}
+
+	/* colour_plane_id allows 0..2 and rejects 3 (H.264 7.4.3). */
+	t->sps.flags |= V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE;
+	for (u8 plane = 0; plane <= 3; plane++) {
+		int ret;
+
+		avd_h264_parse_kunit_build_idr(&t->bw, &t->sps, plane, true, 0x77);
+		ret = avd_h264_parse_slice_header(t->bw.buf, t->bw.pos, 3, 5,
+						  &t->sps, &t->pps, &t->decode,
+						  0, NULL, NULL, NULL,
+						  &t->sl, &t->weights,
+						  &data_off, &bit_off);
+		if (plane <= 2) {
+			KUNIT_EXPECT_EQ(test, ret, 0);
+			KUNIT_EXPECT_EQ(test, t->sl.colour_plane_id, plane);
+		} else {
+			KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+		}
+	}
+}
+
+static void avd_h264_parse_kunit_null_and_ue_bounds(struct kunit *test)
+{
+	struct avd_h264_parse_kunit_ctx *t = avd_h264_parse_kunit_alloc(test);
+	static const u8 dummy_nal[] = { 0x65, 0x88, 0x84 };
+	/* 31 leading zero bits + 1 + 31 one bits = 0xfffffffe (with EPBs). */
+	static const u8 max_ue[] = {
+		0x65, 0x00, 0x00, 0x03, 0x00, 0x01, 0xff, 0xff, 0xff, 0xff,
+	};
+	struct avd_h264_br br;
+	u32 data_off;
+	u8 bit_off;
+
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_parse_slice_header(dummy_nal, sizeof(dummy_nal),
+						    3, 5, &t->sps, &t->pps,
+						    &t->decode, 0, NULL, NULL,
+						    NULL, NULL, &t->weights,
+						    &data_off, &bit_off),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_parse_slice_header(dummy_nal, sizeof(dummy_nal),
+						    3, 5, &t->sps, &t->pps,
+						    &t->decode, 0, NULL, NULL,
+						    NULL, &t->sl, NULL,
+						    &data_off, &bit_off),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_parse_slice_header(dummy_nal, sizeof(dummy_nal),
+						    3, 5, NULL, &t->pps,
+						    &t->decode, 0, NULL, NULL,
+						    NULL, &t->sl, &t->weights,
+						    &data_off, &bit_off),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_parse_slice_header(dummy_nal, sizeof(dummy_nal),
+						    3, 5, &t->sps, NULL,
+						    &t->decode, 0, NULL, NULL,
+						    NULL, &t->sl, &t->weights,
+						    &data_off, &bit_off),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			avd_h264_parse_slice_header(dummy_nal, sizeof(dummy_nal),
+						    3, 5, &t->sps, &t->pps,
+						    NULL, 0, NULL, NULL, NULL,
+						    &t->sl, &t->weights,
+						    &data_off, &bit_off),
+			-EINVAL);
+
+	avd_h264_br_init(&br, max_ue, sizeof(max_ue), 1);
+	KUNIT_EXPECT_EQ(test, avd_h264_br_read_ue(&br), U32_MAX - 1);
+	KUNIT_EXPECT_FALSE(test, br.err);
+}
+
+static struct kunit_case avd_h264_parse_kunit_cases[] = {
+	KUNIT_CASE(avd_h264_parse_kunit_cabac_alignment),
+	KUNIT_CASE(avd_h264_parse_kunit_idr_mbs_colour_plane),
+	KUNIT_CASE(avd_h264_parse_kunit_null_and_ue_bounds),
+	{}
+};
+
+static struct kunit_suite avd_h264_parse_kunit_suite = {
+	.name = "apple-avd-h264-parse",
+	.test_cases = avd_h264_parse_kunit_cases,
+};
+
+kunit_test_suite(avd_h264_parse_kunit_suite);
+#endif
+#endif

@@ -348,6 +348,8 @@ extern "C" {
     fn vunmap(addr: *const c_void);
     fn memset_io(addr: *mut c_void, val: c_int, count: usize);
     static param_ops_uint: bindings::kernel_param_ops;
+    #[cfg(CONFIG_SWAP)]
+    static mut nr_swap_pages: bindings::atomic_long_t;
     #[cfg(CONFIG_MEMCG)]
     fn get_mem_cgroup_from_mm(mm: *mut bindings::mm_struct) -> *mut c_void;
     #[cfg(CONFIG_SHMEM)]
@@ -735,6 +737,72 @@ pub(crate) fn available_bytes() -> u64 {
     // SAFETY: `si_mem_available()` reads global VM availability counters with no preconditions.
     let avail: c_long = unsafe { bindings::si_mem_available() };
     (avail.max(0) as u64) << bindings::PAGE_SHIFT
+}
+
+/// # Safety
+///
+/// `ptr` must point to a live, properly aligned kernel `atomic_long_t`.
+#[inline]
+unsafe fn read_atomic_long(ptr: *const bindings::atomic_long_t) -> isize {
+    const {
+        assert!(
+            core::mem::size_of::<bindings::atomic_long_t>() == core::mem::size_of::<AtomicIsize>()
+                && core::mem::align_of::<bindings::atomic_long_t>()
+                    == core::mem::align_of::<AtomicIsize>()
+        );
+    }
+    // SAFETY: caller guarantees `ptr` points to a live `atomic_long_t`; size and alignment match
+    // `AtomicIsize`, and `atomic_long_read` performs a relaxed load.
+    unsafe { AtomicIsize::from_ptr(ptr.cast_mut().cast::<isize>()).load(Ordering::Relaxed) }
+}
+
+#[inline]
+fn global_node_page_state_pages(item: bindings::node_stat_item) -> u64 {
+    const {
+        assert!(
+            (bindings::node_stat_item_NR_ACTIVE_ANON as usize)
+                < (bindings::node_stat_item_NR_VM_NODE_STAT_ITEMS as usize)
+        );
+        assert!(
+            (bindings::node_stat_item_NR_INACTIVE_ANON as usize)
+                < (bindings::node_stat_item_NR_VM_NODE_STAT_ITEMS as usize)
+        );
+    }
+    let idx = item as usize;
+    if idx >= bindings::node_stat_item_NR_VM_NODE_STAT_ITEMS as usize {
+        return 0;
+    }
+    // SAFETY: `bindings::vm_node_stat` is an exported `[atomic_long_t; NR_VM_NODE_STAT_ITEMS]`
+    // (`mm/vmstat.c`) and `idx` was bounds-checked above.
+    let x = unsafe {
+        let ptr = (&raw const bindings::vm_node_stat)
+            .cast::<bindings::atomic_long_t>()
+            .add(idx);
+        read_atomic_long(ptr)
+    };
+    let x = if cfg!(CONFIG_SMP) { x.max(0) } else { x };
+    x as c_ulong as u64
+}
+
+#[inline]
+pub(crate) fn mem_headroom() -> crate::gem::MemHeadroom {
+    let avail = available_bytes();
+    #[cfg(CONFIG_SWAP)]
+    // SAFETY: `nr_swap_pages` is an exported global `atomic_long_t` (`mm/swapfile.c`) whenever
+    // `CONFIG_SWAP` is enabled.
+    let swap_pages = unsafe { read_atomic_long(&raw mut nr_swap_pages) };
+    #[cfg(not(CONFIG_SWAP))]
+    let swap_pages: isize = 0;
+    let swap_free = (swap_pages.max(0) as u64) << bindings::PAGE_SHIFT;
+    let anon_pages = global_node_page_state_pages(bindings::node_stat_item_NR_ACTIVE_ANON)
+        .wrapping_add(global_node_page_state_pages(
+            bindings::node_stat_item_NR_INACTIVE_ANON,
+        ));
+    crate::gem::MemHeadroom {
+        avail,
+        swap_free,
+        evictable_anon: anon_pages << bindings::PAGE_SHIFT,
+    }
 }
 
 #[inline]
