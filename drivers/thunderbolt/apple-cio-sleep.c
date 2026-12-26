@@ -523,6 +523,7 @@ static int apple_nhi_cio_bind_owner_t6050(struct apple_nhi *anhi)
 {
 	struct of_phandle_args args;
 	struct platform_device *dart, *phy;
+	struct device_link *link;
 	struct device_node *np;
 	int ret;
 
@@ -535,6 +536,10 @@ static int apple_nhi_cio_bind_owner_t6050(struct apple_nhi *anhi)
 	of_node_put(np);
 	if (!phy)
 		return -EPROBE_DEFER;
+	if (!phy->dev.driver || strcmp(phy->dev.driver->name, "apple-t6050-dp-phy")) {
+		put_device(&phy->dev);
+		return -EPROBE_DEFER;
+	}
 	anhi->cio_phy_fn[CIO_PHY_PREPARE] = symbol_get(apple_t6050_phy_cio_prepare);
 	anhi->cio_phy_fn[CIO_PHY_OFF] = symbol_get(apple_t6050_phy_cio_off);
 	anhi->cio_phy_fn[CIO_PHY_ON] = symbol_get(apple_t6050_phy_cio_on);
@@ -555,10 +560,31 @@ static int apple_nhi_cio_bind_owner_t6050(struct apple_nhi *anhi)
 		ret = -EPROBE_DEFER;
 		goto put;
 	}
+	/*
+	 * Register the unbind action and managed PHY supplier link before
+	 * apple_dart_cio_bind() so OOM here cannot leak the DART claim. The
+	 * link orders system suspend/resume (apple_nhi suspends before the
+	 * combo PHY and its virtual genpd suppliers, and resumes after both)
+	 * and unbinds apple_nhi before the combo PHY can unbind.
+	 */
+	ret = devm_add_action(anhi->dev, apple_nhi_cio_unbind_t6050, anhi);
+	if (ret) {
+		put_device(&dart->dev);
+		goto put;
+	}
+	link = device_link_add(anhi->dev, &phy->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
+	if (!link) {
+		ret = -ENODEV;
+		goto remove_action;
+	}
+	if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE) {
+		ret = -EPROBE_DEFER;
+		goto remove_action;
+	}
 	ret = apple_dart_cio_bind(anhi->dev, &dart->dev, &anhi->cio_dart);
 	put_device(&dart->dev);
 	if (ret)
-		goto put;
+		goto remove_action_dart_put;
 	anhi->cio_phy_dev = &phy->dev;
 	anhi->cio_t6050 = true;
 	anhi->ops.router_sleep = apple_nhi_cio_router_sleep_t6050;
@@ -567,24 +593,14 @@ static int apple_nhi_cio_bind_owner_t6050(struct apple_nhi *anhi)
 	anhi->ops.router_sleep_restore = apple_nhi_cio_router_sleep_restore;
 	anhi->ops.router_sleep_discard = apple_nhi_cio_router_sleep_discard;
 	WRITE_ONCE(anhi->acio->sleep_in_place, true);
-	ret = devm_add_action(anhi->dev, apple_nhi_cio_unbind_t6050, anhi);
-	if (ret) {
-		/* Nothing is prepared yet: the port takes the power-off path. */
-		WRITE_ONCE(anhi->acio->sleep_in_place, false);
-		anhi->cio_t6050 = false;
-		anhi->cio_dart = NULL;
-		anhi->cio_phy_dev = NULL;
-		anhi->ops.router_sleep = NULL;
-		anhi->ops.router_wake = NULL;
-		anhi->ops.router_sleep_save = NULL;
-		anhi->ops.router_sleep_restore = NULL;
-		anhi->ops.router_sleep_discard = NULL;
-		goto put;
-	}
 	apple_nhi_cio_usb_bind(anhi, true);
 	dev_info(anhi->dev, "T6050 sleep: the router sleeps in place (PHY %s)\n",
 		 dev_name(&phy->dev));
 	return 0;
+remove_action:
+	put_device(&dart->dev);
+remove_action_dart_put:
+	devm_remove_action(anhi->dev, apple_nhi_cio_unbind_t6050, anhi);
 put:
 	apple_nhi_cio_phy_put(anhi);
 	put_device(&phy->dev);
