@@ -11,7 +11,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <libgen.h>
 #include <limits.h>
+#include <linux/magic.h>
 #include <mntent.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -20,6 +22,7 @@
 #include <sys/mount.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -32,13 +35,12 @@
 
 extern char **environ;
 
-#define BTRFS_SUPER_OFFSET	65536ULL
-#define BTRFS_SUPER_LEN		4096U
-#define BTRFS_MAGIC		"_BHRfS_M"
 #define BTRFS_FSID_OFF		0x20U
-#define BTRFS_MAGIC_OFF		0x40U
 #define BTRFS_TOTAL_BYTES_OFF	0x70U
 #define BTRFS_SECTORSIZE_OFF	0x90U
+#define STAGE_DIR		"aurora-sep-luks"
+#define STAGE_CONF		STAGE_DIR "/stage.conf"
+#define STAGE_TARGET		STAGE_DIR "/stage-target.hdr"
 #define MIN_ROOT_BYTES		(64ULL << 20)
 #define MIN_SHRINK_FREE_BYTES	(64ULL << 20)
 
@@ -50,10 +52,51 @@ struct btrfs_info {
 
 /* ------------------------------------------------------------ small helpers */
 
+bool persistent_storage(const char *path)
+{
+	struct statfs fs;
+
+	if (statfs(path, &fs)) {
+		complain("%s: cannot check filesystem: %s", path, strerror(errno));
+		return false;
+	}
+	if (fs.f_type == TMPFS_MAGIC || fs.f_type == RAMFS_MAGIC ||
+	    fs.f_type == OVERLAYFS_SUPER_MAGIC) {
+		complain("%s: refusing volatile storage for recovery files", path);
+		return false;
+	}
+	return true;
+}
+
+/* A file fsync alone need not persist its name, in particular on FAT. */
+bool sync_parent(const char *path)
+{
+	char copy[PATH_MAX];
+	int fd, err;
+
+	if (strlen(path) >= sizeof(copy))
+		return false;
+	strcpy(copy, path);
+	fd = open(dirname(copy), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	err = fsync(fd);
+	close(fd);
+	return !err;
+}
+
+static int make_dir(const char *path, mode_t mode)
+{
+	if (mkdir(path, mode))
+		return errno == EEXIST ? 0 : -errno;
+	return sync_parent(path) ? 0 : -EIO;
+}
+
 static int mkdir_p(const char *path, mode_t mode)
 {
 	char buf[PATH_MAX];
 	size_t len = strlen(path);
+	int ret;
 
 	if (!len || len >= sizeof(buf))
 		return -ENAMETOOLONG;
@@ -62,19 +105,18 @@ static int mkdir_p(const char *path, mode_t mode)
 		if (*p != '/')
 			continue;
 		*p = '\0';
-		if (mkdir(buf, mode) && errno != EEXIST)
-			return -errno;
+		ret = make_dir(buf, mode);
+		if (ret)
+			return ret;
 		*p = '/';
 	}
-	if (mkdir(buf, mode) && errno != EEXIST)
-		return -errno;
-	return 0;
+	return make_dir(buf, mode);
 }
 
-static bool shred_and_unlink(const char *path)
+bool shred_and_unlink(const char *path)
 {
 	struct stat st;
-	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
 
 	if (fd < 0)
 		return errno == ENOENT;
@@ -94,7 +136,7 @@ static bool shred_and_unlink(const char *path)
 		(void)fsync(fd);
 	}
 	close(fd);
-	return !unlink(path) || errno == ENOENT;
+	return unlink(path) ? errno == ENOENT : sync_parent(path);
 }
 
 static bool have_program(const char *name)
@@ -175,7 +217,7 @@ static bool write_text_atomic(const char *path, const char *content, mode_t mode
 
 	if ((size_t)snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid()) >= sizeof(tmp))
 		return false;
-	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
 	if (fd < 0)
 		return false;
 	if ((len && !write_all(fd, (const uint8_t *)content, len, 0)) ||
@@ -189,7 +231,7 @@ static bool write_text_atomic(const char *path, const char *content, mode_t mode
 		unlink(tmp);
 		return false;
 	}
-	return true;
+	return sync_parent(path);
 }
 
 static char *read_text_file(const char *path)
@@ -554,12 +596,24 @@ static bool update_fstab_root_uuid(const char *path, const char *btrfs_uuid)
 	return ok;
 }
 
+/* Use the same arguments for the kernel cmdline, GRUB and installed BLS entries. */
+static void unlock_args(char args[static 320], const char *name,
+			const char *luks_uuid, enum root_mode mode)
+{
+	if (mode == ROOT_MODE_ANS)
+		snprintf(args, 320, "aurora.sep.ans.uuid=%s aurora.sep.ans.name=%s",
+			 luks_uuid, name);
+	else
+		snprintf(args, 320, "rd.luks.name=%s=%s rd.luks.uuid=%s",
+			 luks_uuid, name, luks_uuid);
+}
+
 static bool update_kernel_cmdline_file(const char *path, const char *name,
 				       const char *luks_uuid, const char *btrfs_uuid,
 				       enum root_mode mode, bool enable)
 {
 	char *orig = read_text_file(path);
-	char out[4096];
+	char out[4096], args[320] = "";
 	size_t used = 0;
 	bool ok;
 
@@ -580,7 +634,7 @@ static bool update_kernel_cmdline_file(const char *path, const char *name,
 
 		if (!strncmp(p, "aurora.sep.ans.uuid=", 20) ||
 		    !strncmp(p, "aurora.sep.ans.name=", 20) ||
-		    !strncmp(p, "root=", 5))
+		    (btrfs_uuid && *btrfs_uuid && !strncmp(p, "root=", 5)))
 			drop = true;
 		if (luks_uuid && luks_uuid[0]) {
 			char pat1[128], pat2[128];
@@ -591,7 +645,11 @@ static bool update_kernel_cmdline_file(const char *path, const char *name,
 			    (tlen == strlen(pat2) && !strncmp(p, pat2, tlen)))
 				drop = true;
 		}
-		if (!drop && used + tlen + 2 < sizeof(out)) {
+		if (!drop) {
+			if (used + tlen + 2 >= sizeof(out)) {
+				free(orig);
+				return false;
+			}
 			if (used)
 				out[used++] = ' ';
 			memcpy(out + used, p, tlen);
@@ -600,39 +658,62 @@ static bool update_kernel_cmdline_file(const char *path, const char *name,
 		}
 		p = end;
 	}
-	if (enable) {
-		char add[512];
-
-		if (mode == ROOT_MODE_ANS)
-			snprintf(add, sizeof(add),
-				 "aurora.sep.ans.uuid=%s aurora.sep.ans.name=%s root=UUID=%s",
-				 luks_uuid, name, btrfs_uuid);
-		else
-			snprintf(add, sizeof(add),
-				 "rd.luks.name=%s=%s rd.luks.uuid=%s root=UUID=%s",
-				 luks_uuid, name, luks_uuid, btrfs_uuid);
-		if (used + strlen(add) + 3 < sizeof(out)) {
-			if (used)
-				out[used++] = ' ';
-			strcpy(out + used, add);
-			used += strlen(add);
-		}
-	} else if (btrfs_uuid && btrfs_uuid[0]) {
-		char add[128];
-
-		snprintf(add, sizeof(add), "root=UUID=%s", btrfs_uuid);
-		if (used + strlen(add) + 3 < sizeof(out)) {
-			if (used)
-				out[used++] = ' ';
-			strcpy(out + used, add);
-			used += strlen(add);
-		}
-	}
-	if (used + 2 < sizeof(out)) {
-		out[used++] = '\n';
-		out[used] = '\0';
+	if (enable)
+		unlock_args(args, name, luks_uuid, mode);
+	if ((size_t)snprintf(out + used, sizeof(out) - used, "%s%s%s%s%s\n",
+			     used && *args ? " " : "", args,
+			     (used || *args) && btrfs_uuid && *btrfs_uuid ? " " : "",
+			     btrfs_uuid && *btrfs_uuid ? "root=UUID=" : "",
+			     btrfs_uuid ? btrfs_uuid : "") >= sizeof(out) - used) {
+		free(orig);
+		return false;
 	}
 	ok = write_text_atomic(path, out, 0644);
+	free(orig);
+	return ok;
+}
+
+/* Some grub-mkconfig versions source only /etc/default/grub. Own one
+ * assignment there if the distribution has no drop-in directory.
+ */
+static bool update_grub_defaults(const char *path, const char *assignment)
+{
+	static const char marker[] = " # aurora-sep-luks\n";
+	char *orig = read_text_file(path);
+	char *out, *line;
+	struct stat st;
+	size_t used = 0;
+	bool ok;
+
+	if (!orig || lstat(path, &st) || !S_ISREG(st.st_mode)) {
+		free(orig);
+		return false;
+	}
+	out = malloc(strlen(orig) + strlen(assignment) + sizeof(marker) + 1);
+	if (!out) {
+		free(orig);
+		return false;
+	}
+	for (line = orig; *line; ) {
+		char *nl = strchr(line, '\n');
+		size_t n = nl ? (size_t)(nl - line + 1) : strlen(line);
+
+		if (n < strlen(marker) ||
+		    memcmp(line + n - strlen(marker), marker, strlen(marker))) {
+			memcpy(out + used, line, n);
+			used += n;
+		}
+		line += n;
+	}
+	if (*assignment && used && out[used - 1] != '\n')
+		out[used++] = '\n';
+	out[used] = '\0';
+	if (*assignment) {
+		strcat(out, assignment);
+		strcat(out, marker);
+	}
+	ok = !strcmp(orig, out) || write_text_atomic(path, out, st.st_mode & 0777);
+	free(out);
 	free(orig);
 	return ok;
 }
@@ -642,40 +723,29 @@ static bool update_grub_dropin(const char *root_dir, const char *name,
 			       enum root_mode mode, bool enable)
 {
 	char grub_file[PATH_MAX], grub_d[PATH_MAX], dropin[PATH_MAX];
+	char args[320], assignment[512] = "", body[560];
+	bool use_dropin;
 
 	join_path(grub_file, sizeof(grub_file), root_dir, "etc/default/grub");
 	join_path(grub_d, sizeof(grub_d), root_dir, "etc/default/grub.d");
 	join_path(dropin, sizeof(dropin), root_dir,
 		  "etc/default/grub.d/50-aurora-sep-luks.cfg");
-
-	if (!enable) {
-		if (unlink(dropin) && errno != ENOENT)
-			return false;
-		return true;
+	use_dropin = path_exists(grub_d);
+	if (enable) {
+		unlock_args(args, name, luks_uuid, mode);
+		snprintf(assignment, sizeof(assignment),
+			 "GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX %s root=UUID=%s\"",
+			 args, btrfs_uuid);
 	}
-	if (!path_exists(grub_d) && !path_exists(grub_file))
-		return true;
-	if (mkdir_p(grub_d, 0755))
+	if (path_exists(grub_file) &&
+	    !update_grub_defaults(grub_file, use_dropin ? "" : assignment))
 		return false;
-	{
-		char body[512];
-
-		if (mode == ROOT_MODE_ANS)
-			snprintf(body, sizeof(body),
-				 "# Managed by aurora-sep-luks\n"
-				 "GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX "
-				 "aurora.sep.ans.uuid=%s aurora.sep.ans.name=%s "
-				 "root=UUID=%s\"\n",
-				 luks_uuid, name, btrfs_uuid);
-		else
-			snprintf(body, sizeof(body),
-				 "# Managed by aurora-sep-luks\n"
-				 "GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX "
-				 "rd.luks.name=%s=%s rd.luks.uuid=%s "
-				 "root=UUID=%s\"\n",
-				 luks_uuid, name, luks_uuid, btrfs_uuid);
-		return write_text_atomic(dropin, body, 0644);
-	}
+	if (!use_dropin)
+		return true;
+	if (!enable)
+		return unlink(dropin) ? errno == ENOENT : sync_parent(dropin);
+	snprintf(body, sizeof(body), "# Managed by aurora-sep-luks\n%s\n", assignment);
+	return write_text_atomic(dropin, body, 0644);
 }
 
 static bool update_system_configs(const char *root_dir, const char *name,
@@ -713,16 +783,15 @@ static bool update_system_configs(const char *root_dir, const char *name,
 		return false;
 	}
 	if (!update_grub_dropin(root_dir, name, luks_uuid, btrfs_uuid, mode, enable)) {
-		complain("cannot update GRUB drop-in under %s/etc/default/grub.d", root_dir);
+		complain("cannot update GRUB defaults under %s/etc/default", root_dir);
 		return false;
 	}
 	return true;
 }
 
-static void rebuild_initramfs_and_boot(bool no_initramfs)
+#ifndef AURORA_SEP_LUKS_MOCK
+static void rebuild_initramfs(void)
 {
-	if (no_initramfs)
-		return;
 	if (geteuid() != 0) {
 		fprintf(stderr, "Note: non-root; skipping initramfs/bootloader rebuild.\n");
 		return;
@@ -753,47 +822,154 @@ static void rebuild_initramfs_and_boot(bool no_initramfs)
 	}
 }
 
+#endif
+
+/* Fedora's installed Boot Loader Specification entries are independent of
+ * grub.cfg. Update them on the live system, including before a staged decrypt
+ * (grubby and the installed entries are unavailable inside the initramfs).
+ */
+static bool update_boot(const struct root_options *options, const char *name,
+			const char *luks_uuid, const char *btrfs_uuid,
+			enum root_mode mode, bool enable)
+{
+	char args[320], option[448];
+	char *argv[4] = { "grubby", "--update-kernel=ALL", option, NULL };
+
+	if (options->no_initramfs)
+		return true;
+#ifdef AURORA_SEP_LUKS_MOCK
+	/* Never invoke a host bootloader from an image test. */
+	char stub[PATH_MAX];
+
+	if (!options->root_dir)
+		return true;
+	join_path(stub, sizeof(stub), options->root_dir, "usr/sbin/grubby");
+	argv[0] = stub;
+#else
+	if (options->root_dir && strcmp(options->root_dir, "/"))
+		return true;
+	rebuild_initramfs();
+#endif
+	if (!have_program(argv[0]))
+		return true;
+	unlock_args(args, name, luks_uuid, mode);
+	if (enable)
+		snprintf(option, sizeof(option), "--args=%s root=UUID=%s", args, btrfs_uuid);
+	else
+		snprintf(option, sizeof(option), "--remove-args=%s", args);
+	if (run_program(argv)) {
+		complain("grubby failed to update installed boot entries");
+		return false;
+	}
+	return true;
+}
+
 /* ------------------------------------------- cryptsetup reencrypt (SW mode) */
 
+/* A staged SW conversion belongs to cryptsetup's LUKS2 journal. Never
+ * reinitialize a device just because the Aurora journal is absent.
+ */
+static int sw_stage_status(const char *device, const char *uuid, const char *fs_uuid,
+			   bool *resume, bool *done)
+{
+	struct crypt_params_reencrypt params = {};
+	struct crypt_device *cd = NULL;
+	struct btrfs_info info;
+	crypt_reencrypt_info state;
+	int fd, ret = -EINVAL;
+
+	if (crypt_init(&cd, device))
+		return -EIO;
+	if (crypt_load(cd, CRYPT_LUKS2, NULL)) {
+		fd = open(device, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			goto out;
+		if (!read_btrfs_super(fd, &info) && !strcmp(info.uuid, fs_uuid))
+			ret = 0;
+		close(fd);
+		goto out;
+	}
+	if (strcmp(crypt_get_uuid(cd), uuid))
+		goto out;
+	state = crypt_reencrypt_status(cd, &params);
+	if (state == CRYPT_REENCRYPT_NONE) {
+		struct sw_volume sw;
+
+		/* A cut between cryptsetup exiting and stage.conf removal. */
+		*done = !header_read_sw(cd, &sw);
+		if (*done)
+			ret = 0;
+	} else if ((state == CRYPT_REENCRYPT_CLEAN || state == CRYPT_REENCRYPT_CRASH) &&
+		   params.mode == CRYPT_REENCRYPT_ENCRYPT) {
+		*resume = true;
+		ret = 0;
+	}
+out:
+	crypt_free(cd);
+	return ret;
+}
+
 static int run_sw_encrypt(const char *device, const char *key_file,
-			  const char *force_uuid, uint32_t pbkdf2_iterations,
+			  const char *force_uuid, const char *fs_uuid, uint32_t pbkdf2_iterations,
 			  char uuid_out[static 40])
 {
 	char *argv[32];
 	char iter_buf[32];
 	int argc = 0, rc;
 	struct crypt_device *cd = NULL;
+	bool resume = false, done = false;
 
+	if (force_uuid) {
+		if (sw_stage_status(device, force_uuid, fs_uuid, &resume, &done)) {
+			complain("%s: does not match staged SW encryption", device);
+			return -EINVAL;
+		}
+		if (done) {
+			snprintf(uuid_out, 40, "%s", force_uuid);
+			return 0;
+		}
+	}
 	if (!have_program("cryptsetup")) {
 		complain("cryptsetup not found");
 		return -ENOENT;
 	}
 	argv[argc++] = "cryptsetup";
 	argv[argc++] = "reencrypt";
-	argv[argc++] = "--encrypt";
-	argv[argc++] = "--type";
-	argv[argc++] = "luks2";
-	argv[argc++] = "--cipher";
-	argv[argc++] = "aes-xts-plain64";
-	argv[argc++] = "--key-size";
-	argv[argc++] = "512";
-	argv[argc++] = "--sector-size";
-	argv[argc++] = "4096";
-	argv[argc++] = "--reduce-device-size";
-	argv[argc++] = "32M";
 	argv[argc++] = "--batch-mode";
 	if (geteuid() != 0)
 		argv[argc++] = "--disable-locks";
-	if (force_uuid && force_uuid[0]) {
-		argv[argc++] = "--uuid";
-		argv[argc++] = (char *)force_uuid;
-	}
-	if (pbkdf2_iterations) {
-		snprintf(iter_buf, sizeof(iter_buf), "%u", pbkdf2_iterations);
-		argv[argc++] = "--pbkdf";
-		argv[argc++] = "pbkdf2";
-		argv[argc++] = "--pbkdf-force-iterations";
-		argv[argc++] = iter_buf;
+	if (resume) {
+		argv[argc++] = "--resume-only";
+#ifdef AURORA_SEP_LUKS_MOCK
+		/* cryptsetup cannot detect active mappings for a test image. */
+		struct stat st;
+
+		if (!stat(device, &st) && S_ISREG(st.st_mode))
+			argv[argc++] = "--force-offline-reencrypt";
+#endif
+	} else {
+		argv[argc++] = "--encrypt";
+		argv[argc++] = "--type";
+		argv[argc++] = "luks2";
+		argv[argc++] = "--cipher";
+		argv[argc++] = "aes-xts-plain64";
+		argv[argc++] = "--key-size";
+		argv[argc++] = "512";
+		argv[argc++] = "--sector-size";
+		argv[argc++] = "4096";
+		argv[argc++] = "--reduce-device-size";
+		argv[argc++] = "32M";
+		if (force_uuid && force_uuid[0]) {
+			argv[argc++] = "--uuid";
+			argv[argc++] = (char *)force_uuid;
+		}
+		if (pbkdf2_iterations) {
+			snprintf(iter_buf, sizeof(iter_buf), "%u", pbkdf2_iterations);
+			argv[argc++] = "--pbkdf";
+			argv[argc++] = "pbkdf2";
+			argv[argc++] = "--pbkdf-force-iterations";
+			argv[argc++] = iter_buf;
+		}
 	}
 	if (key_file) {
 		argv[argc++] = "--key-file";
@@ -804,10 +980,12 @@ static int run_sw_encrypt(const char *device, const char *key_file,
 
 	rc = run_program(argv);
 	if (rc) {
-		complain("%s: cryptsetup reencrypt --encrypt failed (exit %d)", device, rc);
+		complain("%s: cryptsetup reencrypt failed (exit %d)", device, rc);
 		return -EIO;
 	}
-	if (crypt_init(&cd, device) || crypt_load(cd, CRYPT_LUKS2, NULL)) {
+	if (crypt_init(&cd, device) || crypt_load(cd, CRYPT_LUKS2, NULL) ||
+	    (force_uuid && strcmp(crypt_get_uuid(cd), force_uuid)) ||
+	    crypt_reencrypt_status(cd, NULL) != CRYPT_REENCRYPT_NONE) {
 		crypt_free(cd);
 		complain("%s: encrypted volume header verification failed", device);
 		return -EIO;
@@ -819,19 +997,48 @@ static int run_sw_encrypt(const char *device, const char *key_file,
 
 /* ----------------------------------------------------------- staging config */
 
-static bool write_stage_conf(const char *boot_dir, const char *body)
+/* Never interpret paths from a previous boot in the initramfs namespace. */
+static bool stage_path(char out[static PATH_MAX], const char *boot_dir, const char *rel)
 {
-	char dir[PATH_MAX], conf[PATH_MAX];
+	struct stat st;
+	size_t base = strlen(boot_dir);
 
-	if ((size_t)snprintf(dir, sizeof(dir), "%s/aurora-sep-luks", boot_dir) >= sizeof(dir) ||
-	    (size_t)snprintf(conf, sizeof(conf), "%s/aurora-sep-luks/stage.conf", boot_dir) >= sizeof(conf)) {
-		complain("boot directory path too long: %s", boot_dir);
+	if (!*rel || *rel == '/' || strpbrk(rel, "\r\n") ||
+	    (size_t)snprintf(out, PATH_MAX, "%s/%s", boot_dir, rel) >= PATH_MAX)
+		return false;
+	for (char *part = out + base + 1; ; ) {
+		char *slash = strchr(part, '/');
+
+		if (slash)
+			*slash = '\0';
+		if (!*part || !strcmp(part, ".") || !strcmp(part, "..") ||
+		    (lstat(out, &st) ? errno != ENOENT : S_ISLNK(st.st_mode)))
+			return false;
+		if (!slash)
+			return true;
+		*slash = '/';
+		part = slash + 1;
+	}
+}
+
+static bool prepare_stage(const char *boot_dir, char conf[static PATH_MAX])
+{
+	char dir[PATH_MAX];
+
+	if (!stage_path(dir, boot_dir, STAGE_DIR) || mkdir_p(dir, 0700) ||
+	    !persistent_storage(dir) || !stage_path(conf, boot_dir, STAGE_CONF)) {
+		complain("cannot prepare staging directory under %s", boot_dir);
 		return false;
 	}
-	if (mkdir_p(dir, 0700)) {
-		complain("cannot create staging directory %s: %s", dir, strerror(errno));
+	if (path_exists(conf)) {
+		complain("%s: a staged operation is already pending", conf);
 		return false;
 	}
+	return true;
+}
+
+static bool write_stage_conf(const char *conf, const char *body)
+{
 	if (!write_text_atomic(conf, body, 0600)) {
 		complain("cannot write %s: %s", conf, strerror(errno));
 		return false;
@@ -932,12 +1139,15 @@ int cmd_enable_root(const struct root_options *options)
 	}
 
 	if (do_stage) {
-		char stage_dir[PATH_MAX], prep_hdr[PATH_MAX] = "";
+		char conf_path[PATH_MAX], prep_hdr[PATH_MAX];
 		char conf[2 * PATH_MAX + 512];
+		int n;
 
 		close(fd);
 		fd = -1;
 
+		if (!prepare_stage(boot_dir, conf_path))
+			goto out;
 		if (need_shrink) {
 			if (is_mounted) {
 				if (btrfs_resize_mounted(mnt, "-32M"))
@@ -962,22 +1172,9 @@ int cmd_enable_root(const struct root_options *options)
 			close(fd);
 			fd = -1;
 		}
-		if ((size_t)snprintf(stage_dir, sizeof(stage_dir), "%s/aurora-sep-luks",
-				     boot_dir) >= sizeof(stage_dir)) {
-			complain("boot directory path too long: %s", boot_dir);
-			goto out;
-		}
-		if (mkdir_p(stage_dir, 0700)) {
-			complain("cannot create %s: %s", stage_dir, strerror(errno));
-			goto out;
-		}
 		if (options->mode == ROOT_MODE_ANS) {
-			if ((size_t)snprintf(prep_hdr, sizeof(prep_hdr),
-					     "%s/aurora-sep-luks/stage-target.hdr",
-					     boot_dir) >= sizeof(prep_hdr)) {
-				complain("boot directory path too long: %s", boot_dir);
+			if (!stage_path(prep_hdr, boot_dir, STAGE_TARGET))
 				goto out;
-			}
 			ret = migrate_prepare_ans_header(options->device, HEADER_BYTES, NULL,
 							 options->pbkdf2_iterations,
 							 options->key_file, prep_hdr,
@@ -992,25 +1189,31 @@ int cmd_enable_root(const struct root_options *options)
 				goto out;
 			}
 		}
-		snprintf(conf, sizeof(conf),
-			 "action=enable-root\n"
-			 "mode=%s\n"
-			 "device=%s\n"
-			 "name=%s\n"
-			 "btrfs_uuid=%s\n"
-			 "luks_uuid=%s\n"
-			 "prepared_header=%s\n"
-			 "pbkdf2_iterations=%u\n"
-			 "experimental=%d\n",
-			 options->mode == ROOT_MODE_ANS ? "ans" : "sw",
-			 options->device, name, btrfs.uuid, luks_uuid, prep_hdr,
-			 options->pbkdf2_iterations, options->experimental ? 1 : 0);
-		if (!write_stage_conf(boot_dir, conf))
+		n = snprintf(conf, sizeof(conf),
+			     "action=enable-root\n"
+			     "mode=%s\n"
+			     "device=%s\n"
+			     "name=%s\n"
+			     "btrfs_uuid=%s\n"
+			     "luks_uuid=%s\n"
+			     "prepared_header=%s\n"
+			     "pbkdf2_iterations=%u\n"
+			     "experimental=%d\n",
+			     options->mode == ROOT_MODE_ANS ? "ans" : "sw",
+			     options->device, name, btrfs.uuid, luks_uuid,
+			     options->mode == ROOT_MODE_ANS ? STAGE_TARGET : "",
+			     options->pbkdf2_iterations, options->experimental ? 1 : 0);
+		if (n < 0 || (size_t)n >= sizeof(conf)) {
+			complain("staging config too long");
+			goto out;
+		}
+		if (!write_stage_conf(conf_path, conf))
 			goto out;
 		if (!update_system_configs(root_dir, name, luks_uuid, btrfs.uuid,
 					   options->mode, true))
 			goto out;
-		rebuild_initramfs_and_boot(options->no_initramfs);
+		if (!update_boot(options, name, luks_uuid, btrfs.uuid, options->mode, true))
+			goto out;
 		printf("%s: staged %s root encryption (LUKS UUID %s, Btrfs UUID %s)\n",
 		       options->device,
 		       options->mode == ROOT_MODE_ANS ? "FileVault SEP ANS" : "SW LUKS2",
@@ -1053,7 +1256,7 @@ int cmd_enable_root(const struct root_options *options)
 			goto out;
 		}
 	} else {
-		ret = run_sw_encrypt(options->device, options->key_file, NULL,
+		ret = run_sw_encrypt(options->device, options->key_file, NULL, NULL,
 				     options->pbkdf2_iterations, luks_uuid);
 		if (ret)
 			goto out;
@@ -1062,7 +1265,8 @@ int cmd_enable_root(const struct root_options *options)
 	if (!update_system_configs(root_dir, name, luks_uuid, btrfs.uuid,
 				   options->mode, true))
 		goto out;
-	rebuild_initramfs_and_boot(options->no_initramfs);
+	if (!update_boot(options, name, luks_uuid, btrfs.uuid, options->mode, true))
+		goto out;
 	printf("%s: root encryption enabled (%s, LUKS UUID %s, Btrfs UUID %s)\n",
 	       options->device,
 	       options->mode == ROOT_MODE_ANS ? "FileVault SEP ANS" : "SW LUKS2",
@@ -1081,7 +1285,8 @@ int cmd_disable_root(const struct root_options *options)
 	const char *root_dir = options->root_dir ? options->root_dir : "/";
 	const char *boot_dir = options->boot_dir ? options->boot_dir : "/boot";
 	const char *name = options->name ? options->name : "root";
-	char hdr_path[PATH_MAX];
+	char hdr_path[PATH_MAX], default_hdr[128];
+	const char *header = options->header_file;
 	struct crypt_device *cd = NULL;
 	struct volume ans_vol;
 	struct sw_volume sw_vol;
@@ -1146,13 +1351,29 @@ int cmd_disable_root(const struct root_options *options)
 	crypt_free(cd);
 	cd = NULL;
 
-	if (options->header_file)
-		snprintf(hdr_path, sizeof(hdr_path), "%s", options->header_file);
-	else
-		snprintf(hdr_path, sizeof(hdr_path), "%s/aurora-sep-luks/decrypt-%s.hdr",
-			 boot_dir, luks_uuid);
-
 	do_stage = options->stage_only || (is_busy && !options->offline);
+	snprintf(default_hdr, sizeof(default_hdr), STAGE_DIR "/decrypt-%s.hdr", luks_uuid);
+	if (!header)
+		header = default_hdr;
+	if (do_stage && *header == '/') {
+		size_t n = strlen(boot_dir);
+
+		while (n && boot_dir[n - 1] == '/')
+			n--;
+		if (strncmp(header, boot_dir, n) || header[n] != '/') {
+			complain("staged --header-file must be under %s", boot_dir);
+			goto out;
+		}
+		header += n + 1;
+	}
+	if (!do_stage && options->header_file) {
+		if (strlen(header) >= sizeof(hdr_path))
+			goto out;
+		strcpy(hdr_path, header);
+	} else if (!stage_path(hdr_path, boot_dir, header)) {
+		complain("invalid recovery header path under %s", boot_dir);
+		goto out;
+	}
 
 	if (options->dry_run) {
 		printf("plan:      disable-root (%s -> plaintext Btrfs)\n",
@@ -1173,10 +1394,16 @@ int cmd_disable_root(const struct root_options *options)
 	}
 
 	if (do_stage) {
-		char conf[2 * PATH_MAX + 512];
+		char conf[2 * PATH_MAX + 512], conf_path[PATH_MAX];
 
 		close(fd);
 		fd = -1;
+		if (!prepare_stage(boot_dir, conf_path))
+			goto out;
+		if (path_exists(hdr_path) || !strcmp(header, STAGE_CONF)) {
+			complain("%s: recovery header path is already in use", hdr_path);
+			goto out;
+		}
 		if ((size_t)snprintf(conf, sizeof(conf),
 				     "action=disable-root\n"
 				     "mode=%s\n"
@@ -1185,13 +1412,15 @@ int cmd_disable_root(const struct root_options *options)
 				     "luks_uuid=%s\n"
 				     "header_file=%s\n",
 				     is_ans ? "ans" : "sw", options->device, name,
-				     luks_uuid, hdr_path) >= sizeof(conf)) {
+				     luks_uuid, header) >= sizeof(conf)) {
 			complain("staging config too long");
 			goto out;
 		}
-		if (!write_stage_conf(boot_dir, conf))
+		if (!write_stage_conf(conf_path, conf))
 			goto out;
-		rebuild_initramfs_and_boot(options->no_initramfs);
+		if (!update_boot(options, name, luks_uuid, NULL,
+				 is_ans ? ROOT_MODE_ANS : ROOT_MODE_SW, false))
+			goto out;
 		printf("%s: staged root decryption (LUKS UUID %s)\n",
 		       options->device, luks_uuid);
 		printf("Reboot to complete decryption automatically in initramfs.\n");
@@ -1199,20 +1428,13 @@ int cmd_disable_root(const struct root_options *options)
 		goto out;
 	}
 
-	/* Ensure parent directory for detached recovery header exists. */
+	/* The only remaining copy of the source keyslots must survive a reboot. */
 	{
-		char dir_copy[PATH_MAX];
-		char *slash;
+		char copy[PATH_MAX];
+		char *dir = dirname(strcpy(copy, hdr_path));
 
-		snprintf(dir_copy, sizeof(dir_copy), "%s", hdr_path);
-		slash = strrchr(dir_copy, '/');
-		if (slash && slash != dir_copy) {
-			*slash = '\0';
-			if (mkdir_p(dir_copy, 0700)) {
-				complain("cannot create %s: %s", dir_copy, strerror(errno));
-				goto out;
-			}
-		}
+		if (mkdir_p(dir, 0700) || !persistent_storage(dir))
+			goto out;
 	}
 
 	close(fd);
@@ -1231,6 +1453,9 @@ int cmd_disable_root(const struct root_options *options)
 			goto out;
 		}
 	}
+
+	if (!options->keep_header && !shred_and_unlink(hdr_path))
+		complain("%s: failed to remove recovery header", hdr_path);
 
 	/* Verify restored Btrfs superblock and expand to full partition if root. */
 	fd = open(options->device, O_RDONLY | O_CLOEXEC);
@@ -1253,7 +1478,9 @@ int cmd_disable_root(const struct root_options *options)
 	if (!update_system_configs(root_dir, name, luks_uuid, btrfs.uuid,
 				   is_ans ? ROOT_MODE_ANS : ROOT_MODE_SW, false))
 		goto out;
-	rebuild_initramfs_and_boot(options->no_initramfs);
+	if (!update_boot(options, name, luks_uuid, btrfs.uuid,
+			 is_ans ? ROOT_MODE_ANS : ROOT_MODE_SW, false))
+		goto out;
 	printf("%s: root decryption complete (former LUKS UUID %s%s%s)\n",
 	       options->device, luks_uuid,
 	       btrfs.uuid[0] ? ", Btrfs UUID " : "", btrfs.uuid);
@@ -1282,7 +1509,7 @@ static bool parse_kv(const char *text, const char *key, char *out, size_t out_le
 			size_t vlen = len - klen - 1;
 
 			if (vlen >= out_len)
-				vlen = out_len - 1;
+				return false;
 			memcpy(out, p + klen + 1, vlen);
 			out[vlen] = '\0';
 			return true;
@@ -1300,15 +1527,23 @@ int cmd_stage_exec(const struct stage_options *options)
 	char conf_path[PATH_MAX];
 	char *text;
 	char action[64], mode[32], device[PATH_MAX], name[128];
-	char btrfs_uuid[40], luks_uuid[40], prep_hdr[PATH_MAX], hdr_file[PATH_MAX];
+	char btrfs_uuid[40], luks_uuid[40], prep_hdr[PATH_MAX] = "", hdr_file[PATH_MAX] = "";
+	char prep_rel[PATH_MAX], hdr_rel[PATH_MAX];
 	char iter_str[32], exp_str[16];
 	uint32_t pbkdf2_iter = 0;
 	int status = EXIT_FAILURE;
 
-	snprintf(conf_path, sizeof(conf_path), "%s/aurora-sep-luks/stage.conf", boot_dir);
+	if (!stage_path(conf_path, boot_dir, STAGE_CONF))
+		return EXIT_FAILURE;
+	if (access(conf_path, F_OK))
+		return errno == ENOENT ? EXIT_SUCCESS : EXIT_FAILURE;
+	if (!persistent_storage(conf_path))
+		return EXIT_FAILURE;
 	text = read_text_file(conf_path);
-	if (!text)
-		return EXIT_SUCCESS;	/* no staged task */
+	if (!text) {
+		complain("%s: cannot read staged operation", conf_path);
+		return EXIT_FAILURE;
+	}
 
 	parse_kv(text, "action", action, sizeof(action));
 	parse_kv(text, "mode", mode, sizeof(mode));
@@ -1316,13 +1551,19 @@ int cmd_stage_exec(const struct stage_options *options)
 	parse_kv(text, "name", name, sizeof(name));
 	parse_kv(text, "btrfs_uuid", btrfs_uuid, sizeof(btrfs_uuid));
 	parse_kv(text, "luks_uuid", luks_uuid, sizeof(luks_uuid));
-	parse_kv(text, "prepared_header", prep_hdr, sizeof(prep_hdr));
-	parse_kv(text, "header_file", hdr_file, sizeof(hdr_file));
+	parse_kv(text, "prepared_header", prep_rel, sizeof(prep_rel));
+	parse_kv(text, "header_file", hdr_rel, sizeof(hdr_rel));
 	parse_kv(text, "pbkdf2_iterations", iter_str, sizeof(iter_str));
 	parse_kv(text, "experimental", exp_str, sizeof(exp_str));
 	free(text);
 
-	if (!action[0] || !device[0]) {
+	if (!action[0] || !device[0] || (name[0] && !good_name(name)) ||
+	    (hdr_rel[0] && !stage_path(hdr_file, boot_dir, hdr_rel)) ||
+	    (prep_rel[0] && (!stage_path(prep_hdr, boot_dir, prep_rel) ||
+			     strcmp(prep_rel, STAGE_TARGET))) ||
+	    (!strcmp(action, "disable-root") ? !hdr_file[0] : !!hdr_file[0]) ||
+	    (!strcmp(action, "enable-root") &&
+	     (!luks_uuid[0] || !btrfs_uuid[0] || (strcmp(mode, "sw") && !prep_hdr[0])))) {
 		complain("%s: malformed stage.conf", conf_path);
 		return EXIT_FAILURE;
 	}
@@ -1336,6 +1577,7 @@ int cmd_stage_exec(const struct stage_options *options)
 			.device = device,
 			.key_file = options->key_file,
 			.header_file = hdr_file[0] ? hdr_file : NULL,
+			.keep_header = true,
 			.yes = true,
 		};
 
@@ -1367,8 +1609,7 @@ int cmd_stage_exec(const struct stage_options *options)
 			char got_uuid[40];
 
 			if (run_sw_encrypt(device, options->key_file,
-					   luks_uuid[0] ? luks_uuid : NULL,
-					   pbkdf2_iter, got_uuid))
+					   luks_uuid, btrfs_uuid, pbkdf2_iter, got_uuid))
 				goto out;
 			if (options->root_dir)
 				(void)update_system_configs(options->root_dir,
@@ -1395,6 +1636,7 @@ int cmd_stage_exec(const struct stage_options *options)
 			.name = name[0] ? name : "root",
 			.key_file = options->key_file,
 			.header_file = hdr_file[0] ? hdr_file : NULL,
+			.keep_header = true,
 			.root_dir = options->root_dir ? options->root_dir : "/nonexistent",
 			.boot_dir = boot_dir,
 			.offline = true,
@@ -1403,29 +1645,6 @@ int cmd_stage_exec(const struct stage_options *options)
 		};
 
 		status = cmd_disable_root(&ropt);
-		/* In real initramfs (root_dir unset & root user), clean configs inside decrypted root. */
-		if (!status && !options->root_dir && geteuid() == 0) {
-			char tmpl[PATH_MAX] = "/run/aurora-sep-luks-cfg-XXXXXX";
-			char *mnt = mkdtemp(tmpl);
-
-			if (mnt && !mount(device, mnt, "btrfs", 0, NULL)) {
-				struct btrfs_info bi = {};
-				int bfd = open(device, O_RDONLY | O_CLOEXEC);
-
-				if (bfd >= 0) {
-					(void)read_btrfs_super(bfd, &bi);
-					close(bfd);
-				}
-				(void)update_system_configs(mnt, ropt.name, luks_uuid, bi.uuid,
-							    !strcmp(mode, "ans") ? ROOT_MODE_ANS
-										 : ROOT_MODE_SW,
-							    false);
-				sync();
-				(void)umount(mnt);
-			}
-			if (mnt)
-				rmdir(mnt);
-		}
 	} else if (!strcmp(action, "migrate-to-ans") || !strcmp(action, "migrate-to-sw")) {
 		struct migrate_options mopt = {
 			.action = !strcmp(action, "migrate-to-ans")
@@ -1451,9 +1670,40 @@ int cmd_stage_exec(const struct stage_options *options)
 
 finish:
 	if (status == EXIT_SUCCESS) {
-		if (prep_hdr[0])
-			(void)shred_and_unlink(prep_hdr);
-		(void)unlink(conf_path);
+		/* Fresh and resumed decrypts both need the installed root updated. */
+		if (!strcmp(action, "disable-root") && !options->root_dir && geteuid() == 0) {
+			char tmpl[PATH_MAX] = "/run/aurora-sep-luks-cfg-XXXXXX";
+			char *mnt = mkdtemp(tmpl);
+
+			if (mnt && !mount(device, mnt, "btrfs", 0, NULL)) {
+				struct btrfs_info bi = {};
+				int bfd = open(device, O_RDONLY | O_CLOEXEC);
+
+				if (bfd >= 0) {
+					(void)read_btrfs_super(bfd, &bi);
+					close(bfd);
+				}
+				(void)update_system_configs(mnt, name[0] ? name : "root",
+							    luks_uuid, bi.uuid,
+							    !strcmp(mode, "ans") ? ROOT_MODE_ANS
+										 : ROOT_MODE_SW,
+							    false);
+				sync();
+				(void)umount(mnt);
+			}
+			if (mnt)
+				rmdir(mnt);
+		}
+
+		/* A pending stage must always retain its recovery checkpoint, even
+		 * across a power cut between data completion and config cleanup.
+		 */
+		if (unlink(conf_path) || !sync_parent(conf_path))
+			return EXIT_FAILURE;
+		if (!strcmp(action, "disable-root") && !shred_and_unlink(hdr_file))
+			complain("%s: failed to remove recovery header", hdr_file);
+		if (prep_hdr[0] && !shred_and_unlink(prep_hdr))
+			complain("%s: failed to remove prepared header", prep_hdr);
 	}
 out:
 	return status;

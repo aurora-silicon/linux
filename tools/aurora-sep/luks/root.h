@@ -28,6 +28,7 @@ struct root_options {
 	bool experimental;
 	bool offline;
 	bool stage_only;
+	bool keep_header;	/* stage-exec owns cleanup after stage.conf removal */
 	bool no_initramfs;
 	bool dry_run;
 	bool yes;

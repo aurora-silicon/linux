@@ -4,6 +4,7 @@ Description=Aurora FileVault SEP ANS Root Unlock and Staged Migration
 DefaultDependencies=no
 After=systemd-udev-settle.service aurora-sep-initrd.service
 Before=cryptsetup.target initrd-root-device.target sysroot.mount
+OnFailure=emergency.target
 ConditionPathExists=/etc/initrd-release
 
 [Service]
@@ -16,3 +17,4 @@ ExecStart=/usr/libexec/aurora-sep-luks-open.sh
 
 [Install]
 WantedBy=initrd.target
+RequiredBy=sysroot.mount

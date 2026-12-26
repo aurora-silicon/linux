@@ -80,6 +80,7 @@ enum migrate_state {
 	STATE_WIPE_TAIL = 6,
 	STATE_COMMIT_HEADER = 7,
 	STATE_DONE = 8,
+	STATE_RESTORE_SUPERS = 9,
 };
 
 struct migrate_checkpoint {
@@ -112,7 +113,8 @@ struct migrate_checkpoint {
 	uint8_t wrapped_key_ct[64];
 	uint8_t ans_record[APPLE_SEP_ANS_RECORD_MAX];
 	char uuid[40];
-	uint8_t reserved[CP_SIZE - 8 - 4 * 4 - 9 * 8 - 8 * 4 - 32 - 32 - 12 - 16 - 64 -
+	uint8_t btrfs_mirrors;
+	uint8_t reserved[CP_SIZE - 1 - 8 - 4 * 4 - 9 * 8 - 8 * 4 - 32 - 32 - 12 - 16 - 64 -
 			 APPLE_SEP_ANS_RECORD_MAX - 40 - 32];
 	uint8_t checksum[32];
 };
@@ -859,10 +861,11 @@ static int migrate_to_ans(const struct migrate_options *options)
 
 	if (options->prepared_header) {
 		struct stat st;
-		int hfd = open(options->prepared_header, O_RDONLY | O_CLOEXEC);
+		int hfd = open(options->prepared_header, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 		int mfd = -1;
 
-		if (hfd < 0 || fstat(hfd, &st) || st.st_size <= 0 ||
+		if (hfd < 0 || !persistent_storage(options->prepared_header) ||
+		    fstat(hfd, &st) || st.st_size <= 0 ||
 		    (size_t)st.st_size > TARGET_HDR_MAX || (st.st_size % 4096)) {
 			complain("%s: invalid prepared ANS header", options->prepared_header);
 			if (hfd >= 0)
@@ -1293,8 +1296,9 @@ int migrate_prepare_ans_header(const char *device, uint64_t data_offset,
 		complain("cannot build ANS header");
 		goto out;
 	}
-	out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-	if (out_fd < 0 || !write_all(out_fd, image, image_len, 0) || fsync(out_fd)) {
+	out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (out_fd < 0 || !write_all(out_fd, image, image_len, 0) ||
+	    fsync(out_fd) || !sync_parent(out_path)) {
 		complain("%s: cannot write prepared ANS header: %s", out_path, strerror(errno));
 		goto out;
 	}
@@ -1539,10 +1543,11 @@ int migrate_plain_to_ans(const char *device, const char *key_file,
 	}
 	if (prepared_header) {
 		struct stat st;
-		int hfd = open(prepared_header, O_RDONLY | O_CLOEXEC);
+		int hfd = open(prepared_header, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 		int mfd = -1;
 
-		if (hfd < 0 || fstat(hfd, &st) || st.st_size <= 0 ||
+		if (hfd < 0 || !persistent_storage(prepared_header) ||
+		    fstat(hfd, &st) || st.st_size <= 0 ||
 		    (size_t)st.st_size > TARGET_HDR_MAX || (st.st_size % 4096)) {
 			complain("%s: invalid prepared ANS header", prepared_header);
 			if (hfd >= 0)
@@ -1714,6 +1719,90 @@ out:
 	return status;
 }
 
+/* Btrfs superblock mirrors at 64 KiB, 64 MiB and 256 GiB. */
+static const uint64_t super_offsets[] = { BTRFS_SUPER_OFFSET, 64ULL << 20, 256ULL << 30 };
+
+#define ARRAY_SIZE(a)	(sizeof(a) / sizeof((a)[0]))
+#define SUPER_COUNT	ARRAY_SIZE(super_offsets)
+#define SUPER_BACKUP	(SUPER_COUNT * BTRFS_SUPER_LEN)
+
+static void mask_btrfs_supers(struct migrate_checkpoint *cp, uint8_t *buf,
+			      uint64_t off, uint32_t len)
+{
+	for (size_t i = 0; i < SUPER_COUNT; i++) {
+		uint64_t pos = super_offsets[i];
+		uint8_t *magic;
+
+		if (pos < off || pos - off + BTRFS_SUPER_LEN > len)
+			continue;
+		magic = buf + (pos - off) + BTRFS_MAGIC_OFF;
+		if (!memcmp(magic, BTRFS_MAGIC, 8)) {
+			memset(magic, 0, 8);
+			cp->btrfs_mirrors |= 1U << i;
+		}
+	}
+}
+
+/*
+ * Only after all ciphertext has been consumed, use the vacant tail as a
+ * redo log. Save whole masked sectors so even a torn 4 KiB write to the
+ * primary is replayable. No filesystem metadata goes to the boot partition.
+ */
+static bool restore_btrfs_supers(int fd, int hdr_fd, struct migrate_checkpoint *cp,
+				 uint8_t *buf)
+{
+	uint64_t tail = le64toh(cp->data_size);
+	uint8_t hash[32];
+
+	if (!cp->btrfs_mirrors)
+		return true;
+	if (le32toh(cp->state) == STATE_BETWEEN_CHUNKS) {
+		memset(buf, 0, SUPER_BACKUP);
+		for (size_t i = 0; i < SUPER_COUNT; i++) {
+			if ((cp->btrfs_mirrors & (1U << i)) &&
+			    !read_all(fd, buf + i * BTRFS_SUPER_LEN, BTRFS_SUPER_LEN,
+				      (off_t)super_offsets[i]))
+				return false;
+		}
+		if (!sha256_buf(buf, SUPER_BACKUP, cp->hotzone_sha256) ||
+		    !write_all(fd, buf, SUPER_BACKUP, (off_t)tail) || fdatasync(fd))
+			return false;
+		cp->state = htole32(STATE_RESTORE_SUPERS);
+		if (!checkpoint_write(hdr_fd, 0, cp))
+			return false;
+		maybe_fault("before_restore_supers", 0, -1, 0, 0);
+	}
+	if (le32toh(cp->state) == STATE_RESTORE_SUPERS) {
+		if (!read_all(fd, buf, SUPER_BACKUP, (off_t)tail) ||
+		    !sha256_buf(buf, SUPER_BACKUP, hash) ||
+		    CRYPTO_memcmp(hash, cp->hotzone_sha256, sizeof(hash)))
+			return false;
+		/* Publish the primary last, after all backup writes are durable. */
+		for (size_t i = SUPER_COUNT; i-- > 0; ) {
+			uint8_t *sb = buf + i * BTRFS_SUPER_LEN;
+
+			if (!(cp->btrfs_mirrors & (1U << i)))
+				continue;
+			memcpy(sb + BTRFS_MAGIC_OFF, BTRFS_MAGIC, 8);
+			maybe_fault("mid_super_restore", i, fd, super_offsets[i], BTRFS_SUPER_LEN);
+			if (!write_all(fd, sb, BTRFS_SUPER_LEN, (off_t)super_offsets[i]) ||
+			    fdatasync(fd))
+				return false;
+		}
+		cp->state = htole32(STATE_WIPE_TAIL);
+		if (!checkpoint_write(hdr_fd, 0, cp))
+			return false;
+		maybe_fault("after_restore_supers", 0, -1, 0, 0);
+	}
+	if (le32toh(cp->state) != STATE_WIPE_TAIL || !zero_range(fd, tail, SUPER_BACKUP))
+		return false;
+	cp->state = htole32(STATE_DONE);
+	if (!checkpoint_write(hdr_fd, 0, cp))
+		return false;
+	maybe_fault("after_decrypt_done", 0, -1, 0, 0);
+	return true;
+}
+
 static int run_to_plain_steps(const char *device, int io_raw_fd, int hdr_fd,
 			      const char *header_file, const struct disk *disk,
 			      struct migrate_checkpoint *cp,
@@ -1730,6 +1819,19 @@ static int run_to_plain_steps(const char *device, int io_raw_fd, int hdr_fd,
 	uint8_t *ct_buf = mode == MODE_SW_TO_PLAIN ? aligned_alloc_4k(chunk_size) : NULL;
 	int ret = -ENOMEM;
 
+	if (chunk_size < SUPER_BACKUP || chunk_size > data_offset ||
+	    data_size > disk->bytes || disk->bytes - data_size < data_offset ||
+	    le64toh(cp->next_offset) > data_size ||
+	    (le32toh(cp->state) != STATE_BETWEEN_CHUNKS &&
+	     le64toh(cp->next_offset) != data_size)) {
+		ret = -EINVAL;
+		goto out;
+	}
+	/* A later boot may already have expanded the filesystem into the tail. */
+	if (le32toh(cp->state) == STATE_DONE) {
+		ret = 0;
+		goto out;
+	}
 	if (!buf || (mode == MODE_SW_TO_PLAIN && !ct_buf))
 		goto out;
 	if (mode == MODE_ANS_TO_PLAIN) {
@@ -1774,6 +1876,8 @@ static int run_to_plain_steps(const char *device, int io_raw_fd, int hdr_fd,
 				goto out_io;
 			}
 		}
+		/* Only checkpoint the mask with its chunk. A retry re-reads ciphertext. */
+		mask_btrfs_supers(cp, buf, off, len);
 		if (!write_all(io_raw_fd, buf, len, (off_t)off) || fdatasync(io_raw_fd)) {
 			complain("%s: plaintext write failed at %" PRIu64, device, off);
 			ret = -EIO;
@@ -1799,21 +1903,19 @@ static int run_to_plain_steps(const char *device, int io_raw_fd, int hdr_fd,
 	}
 
 	/* Wipe old ciphertext tail [data_size, disk->bytes) cleanly. */
-	if (disk->bytes > data_size &&
+	if (le32toh(cp->state) == STATE_BETWEEN_CHUNKS &&
 	    !zero_range(io_raw_fd, data_size, disk->bytes - data_size)) {
 		complain("%s: failed wiping ciphertext tail", device);
 		ret = -EIO;
 		goto out;
 	}
-	disk_flush_cache(io_raw_fd);
-	/* Shred and remove persistent detached header file now that plaintext is complete. */
-	{
-		struct stat st;
-
-		if (!fstat(hdr_fd, &st) && st.st_size > 0)
-			(void)zero_range(hdr_fd, 0, (uint64_t)st.st_size);
-		(void)unlink(header_file);
+	if (!restore_btrfs_supers(io_raw_fd, hdr_fd, cp, buf)) {
+		complain("%s: cannot restore Btrfs superblocks, resume with %s",
+			 device, header_file);
+		ret = -EIO;
+		goto out;
 	}
+	disk_flush_cache(io_raw_fd);
 	ret = 0;
 	goto out;
 
@@ -1930,7 +2032,7 @@ int migrate_ans_to_plain(const char *device, const char *key_file,
 	memcpy(cp->ans_record, ans_key->record, ans_key->record_len);
 	snprintf(cp->uuid, sizeof(cp->uuid), "%s", uuid);
 	if (!sha256_buf(hdr_copy, saved_len, cp->target_hdr_sha256) ||
-	    !checkpoint_write(hdr_fd, 0, cp) || fsync(hdr_fd)) {
+	    !checkpoint_write(hdr_fd, 0, cp) || fsync(hdr_fd) || !sync_parent(header_file)) {
 		complain("%s: cannot commit initial decrypt checkpoint", header_file);
 		goto out;
 	}
@@ -2057,7 +2159,7 @@ int migrate_sw_to_plain(const char *device, const char *key_file,
 	cp->next_offset = 0;
 	cp->target_hdr_len = htole32((uint32_t)saved_len);
 	snprintf(cp->uuid, sizeof(cp->uuid), "%s", sw.uuid);
-	if (!checkpoint_write(hdr_fd, 0, cp)) {
+	if (!checkpoint_write(hdr_fd, 0, cp) || fsync(hdr_fd) || !sync_parent(header_file)) {
 		complain("%s: cannot write detached checkpoint", header_file);
 		goto out;
 	}
@@ -2204,8 +2306,11 @@ static int migrate_resume(const struct migrate_options *options)
 		struct crypt_device *cd = NULL;
 		struct volume vol;
 
-		hdr_fd = open(options->header_file, O_RDWR | O_CLOEXEC);
-		if (hdr_fd < 0 || !checkpoint_read_latest(hdr_fd, 0, cp)) {
+		if (!persistent_storage(options->header_file))
+			goto out;
+		hdr_fd = open(options->header_file, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+		if (hdr_fd < 0 || !checkpoint_read_latest(hdr_fd, 0, cp) ||
+		    fsync(hdr_fd) || !sync_parent(options->header_file)) {
 			complain("%s: no valid decrypt checkpoint found",
 				 options->header_file);
 			goto out;
@@ -2264,6 +2369,9 @@ static int migrate_resume(const struct migrate_options *options)
 					 dmode == MODE_ANS_TO_PLAIN ? ans_key : NULL,
 					 dmode == MODE_SW_TO_PLAIN ? sw_key : NULL);
 		if (!ret) {
+			if (!options->keep_header && !shred_and_unlink(options->header_file))
+				complain("%s: failed to remove recovery header",
+					 options->header_file);
 			printf("%s: resumed %s -> plaintext decrypt cleanly\n",
 			       options->device,
 			       dmode == MODE_ANS_TO_PLAIN ? "ANS" : "SW");

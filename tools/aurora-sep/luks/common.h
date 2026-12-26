@@ -16,6 +16,10 @@
 
 #include "kernel.h"
 
+#define BTRFS_SUPER_OFFSET	65536ULL
+#define BTRFS_SUPER_LEN		4096U
+#define BTRFS_MAGIC		"_BHRfS_M"
+#define BTRFS_MAGIC_OFF		0x40U
 #define HEADER_BYTES	(16U << 20)
 #define REDUCE_BYTES	(32U << 20)
 #define UUID_PREFIX	"AURORA-SEP-ANS-"
@@ -72,6 +76,9 @@ bool check_partition(const char *path, int fd, const struct disk *disk);
 bool check_apfs(const char *path, int fd);
 bool read_all(int fd, uint8_t *bytes, size_t len, off_t at);
 bool write_all(int fd, const uint8_t *bytes, size_t len, off_t at);
+bool shred_and_unlink(const char *path);
+bool sync_parent(const char *path);
+bool persistent_storage(const char *path);
 bool check_writable(const char *path, int fd);
 int memory_file(uint64_t bytes);
 bool write_header_buf(const char *path, int fd, const uint8_t *image, size_t len);

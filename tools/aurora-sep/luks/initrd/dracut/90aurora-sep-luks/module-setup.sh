@@ -24,6 +24,10 @@ install() {
 	inst_simple "$moddir/aurora-sep-luks.service" \
 		"$systemdsystemunitdir/aurora-sep-luks.service"
 
+	# Before= orders the jobs. Requires= also fails the mount on a failed stage.
+	mkdir -p "$initdir/$systemdsystemunitdir/sysroot.mount.requires"
+	ln_r "$systemdsystemunitdir/aurora-sep-luks.service" \
+		"$systemdsystemunitdir/sysroot.mount.requires/aurora-sep-luks.service"
 	mkdir -p "$initdir/$systemdsystemunitdir/initrd.target.wants"
 	ln_r "$systemdsystemunitdir/aurora-sep-luks.service" \
 		"$systemdsystemunitdir/initrd.target.wants/aurora-sep-luks.service"

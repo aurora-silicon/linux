@@ -155,7 +155,27 @@ the passphrase-protected LUKS2 header (`0600`) to `/boot/aurora-sep-luks/`.
 During early boot, the dracut (`initrd/dracut/90aurora-sep-luks/`) or
 mkinitcpio (`initrd/mkinitcpio/`) hook runs `aurora-sep-luks stage-exec`
 before mounting `/sysroot`, automatically resuming if a previous boot was
-interrupted by power loss.
+interrupted by power loss. Use a persistent, separately mounted boot
+filesystem with owner-only access to the headers (on FAT, mount with
+`umask=0077`). The tool rejects tmpfs, ramfs and overlayfs. Pass the current
+mount point as `--boot-dir` on each boot. Header names in `stage.conf` are
+relative to that mount, including a custom staged `--header-file`. When
+decrypting offline, keep the recovery header on separate persistent storage.
+
+During decryption the tool masks Btrfs superblock signatures until every
+ciphertext chunk is committed. It restores backup superblocks before the
+primary and keeps a checkpoint for interrupted sector writes. A failed stage
+stops the root mount. Correct the cause and retry `stage-exec` with the same
+boot filesystem. Never mount or repair a partially converted device.
+
+Staged software encryption resumes the matching LUKS2 encryption journal
+with `cryptsetup reencrypt --resume-only`. For an interrupted offline software
+encryption use that command on the unmounted block device. Regular files
+are test fixtures only. Production keeps cryptsetup's active-device checks.
+
+On systems with `grubby`, live updates also change installed kernel entries.
+A separate `--root-dir` edits the target's files without running the host
+bootloader. Rebuild the target's initramfs and boot entries before booting it.
 
 Install the initramfs hooks with:
 
