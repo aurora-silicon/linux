@@ -1426,14 +1426,16 @@ static int apple_atomic_check(struct drm_device *dev,
 	}
 
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
-		struct platform_device *dcp_pdev = to_apple_crtc(crtc)->dcp;
-		struct apple_dcp *dcp = dcp_pdev ? platform_get_drvdata(dcp_pdev) : NULL;
+		struct platform_device *dcp_pdev;
+		struct apple_dcp *dcp;
 		struct drm_plane_state *plane_state;
 
 		if (t8132_ext_crtc(crtc) || !crtc->primary)
 			continue;
 		if (!crtc_state->enable || !crtc_state->active)
 			continue;
+		dcp_pdev = to_apple_crtc(crtc)->dcp;
+		dcp = dcp_pdev ? platform_get_drvdata(dcp_pdev) : NULL;
 		/*
 		 * A CTM-only commit would otherwise submit an empty swap
 		 * (swap_enabled == 0), skipping EDR state and leaving idle cache
