@@ -13833,7 +13833,7 @@ impl Queue {
                             prio: self.policy.prio,
                         };
                         let claim = if is_compute {
-                            let pipe = shim::fence_context_seqno(self.failed.raw()).0;
+                            let pipe = self.stamp_slot.fence_context();
                             match self.fw.classic_begin_compute(
                                 self.vm.id, pipe, turn, classic_rt,
                                 self.classic_compute.as_ref().map_or(0, |c| c.owner.ewma_us()),
