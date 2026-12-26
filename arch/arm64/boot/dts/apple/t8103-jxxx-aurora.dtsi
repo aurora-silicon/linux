@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Aurora companion device tree overlay for Apple T8103 devices
+ *
+ * Included immediately after upstream t8103-jxxx.dtsi to add downstream-only
+ * aliases, board peripherals, display/USB-C wiring, and SoC die thermal keys.
+ */
+
+/ {
+	aliases {
+		dcp = &dcp;
+		dcpext = &dcpext;
+		disp0 = &display;
+		disp0_piodma = &disp0_piodma;
+		disp0-piodma = &disp0_piodma;
+		sio = &sio;
+		usb4-0-acio = &usb4_0_acio;
+		usb4-0-nhi = &usb4_0_nhi;
+		usb4-0-pcie-adapter = &usb4_0_acio;
+		usb4-0-pcie = &apciec0;
+		usb4-1-acio = &usb4_1_acio;
+		usb4-1-nhi = &usb4_1_nhi;
+
+		usb4_0_rc = &usb4_0_acio;
+		usb4_0_nhi = &usb4_0_nhi;
+		usb4_1_rc = &usb4_1_acio;
+		usb4_1_nhi = &usb4_1_nhi;
+		usb4-1-pcie-adapter = &usb4_1_acio;
+		usb4-1-pcie = &apciec1;
+	};
+};
+
+&framebuffer0 {
+	power-domains = <&ps_disp0_cpu0>;
+};
+
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&typec0 {
+	ports {
+		port@2 {
+			reg = <2>;
+			typec0_con_tbt: endpoint {
+				remote-endpoint = <&usb4_0_acio_tbt>;
+			};
+		};
+
+		port@3 {
+			reg = <3>;
+			typec0_dcp: endpoint {
+				remote-endpoint = <&dcpext_typec0>;
+			};
+		};
+	};
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+};
+
+&typec1 {
+	ports {
+		port@2 {
+			reg = <2>;
+			typec1_con_tbt: endpoint {
+				remote-endpoint = <&usb4_1_acio_tbt>;
+			};
+		};
+
+		port@3 {
+			reg = <3>;
+			typec1_dcp: endpoint {
+				remote-endpoint = <&dcpext_typec1>;
+			};
+		};
+	};
+};
+
+&display {
+	iommus = <&disp0_dart 0 0x0 0x0 0x0 0xfc000000>,
+		 <&dispext0_dart 0 0x0 0x0 0x0 0xfc000000>;
+};
+
+&dispext0_dart {
+	status = "okay";
+};
+
+&dcpext_dart {
+	status = "okay";
+};
+
+&dcpext_mbox {
+	status = "okay";
+};
+
+&dcpext {
+	status = "okay";
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>;
+	mux-control-names = "typec0", "typec1";
+	apple,typec-mux-indices = <0 0>;
+	apple,typec-dptx-phys = <0 1>;
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+
+			port {
+				dcpext_typec0: endpoint {
+					remote-endpoint = <&typec0_dcp>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+
+			port {
+				dcpext_typec1: endpoint {
+					remote-endpoint = <&typec1_dcp>;
+				};
+			};
+		};
+	};
+};
+
+&dpaudio0 {
+	status = "okay";
+};
+
+&dpaudio1 {
+	status = "okay";
+};
+
+#include "apple-typec-ports-01.dtsi"
+
+&port00 {
+	pwren-gpios = <&smc_gpio 13 GPIO_ACTIVE_HIGH>;
+};
+
+&wifi0 {
+	brcm,ccode-map-trivial;
+};
+
+/*
+ * T8103 SoC die temperature keys (E-cluster Te3b; P-cluster Tp2b..Tp9b),
+ * ADT die thermal limits, and SMC thermal pressure level key shared across
+ * all T8103 boards.
+ *
+ * Unlike PMPv2 SoCs (T6000/T8112+), T8103's /arm-io/pmp/iop-pmp-nub has no
+ * fast-die-ctrl-* or lts-config tables. Every T8103 board ADT (J274, J293,
+ * J313, J456, J457) carries the same die limits on /arm-io/sgx:
+ * gpu-fast-die0-target and gpu-fast-die0-alarm-threshold at 94 C (0x5e) and
+ * gpu-sochot-temp at 111 C (0x6f).
+ */
+&smc_hwmon {
+	apple,soc-die-keys = "Te3b", "Tp2b", "Tp3b", "Tp4b",
+			     "Tp5b", "Tp7b", "Tp8b", "Tp9b";
+	apple,soc-die-passive-millicelsius = <94000>;
+	apple,soc-die-hot-millicelsius = <111000>;
+	apple,thermal-pressure-key = "mTPL";
+};
