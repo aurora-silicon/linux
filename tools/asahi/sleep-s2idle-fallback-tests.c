@@ -326,16 +326,56 @@ static bool suspend_test(int level)
 	return false;
 }
 
+/* What each entry into sleep returns and whether it ends in a dark wake; then plain wakes. */
+struct enter_result {
+	int error;
+	bool dark;
+};
+
+static const struct enter_result *enter_script;
+static unsigned int enter_step, enter_steps;
+
+/* E: slept and resumed, C: dark-wake-end chain, F: user space thawed. */
+static char pm_events[16];
+static unsigned int pm_event_count;
+
+static void record(char event)
+{
+	assert(pm_event_count < sizeof(pm_events) - 1);
+	pm_events[pm_event_count++] = event;
+	pm_events[pm_event_count] = '\0';
+}
+
 static int suspend_devices_and_enter(suspend_state_t state)
 {
 	entered_state = state;
 	entered_no_platform = pm_suspend_no_platform();
 	entered_count++;
+	record('E');
+	if (enter_step < enter_steps) {
+		const struct enter_result *r = &enter_script[enter_step++];
+
+		if (r->dark)
+			pm_suspend_global_flags |= PM_SUSPEND_FLAG_DARK_WAKE;
+		return r->error;
+	}
 	return 0;
+}
+
+/* register_pm_dark_wake_end_notifier()'s chain: only when enter_state() calls it matters. */
+static int pm_dark_wake_end_chain;
+
+static int blocking_notifier_call_chain(int *chain, unsigned long val, void *v)
+{
+	assert(chain == &pm_dark_wake_end_chain);
+	assert(!pm_dark_wake() && !pm_dark_reentry);
+	record('C');
+	return NOTIFY_DONE;
 }
 
 static void suspend_finish(void)
 {
+	record('F');
 	for (unsigned int i = 0; i < pm_chain_len; i++)
 		pm_chain[i]->notifier_call(pm_chain[i], PM_POST_SUSPEND, NULL);
 }
@@ -376,6 +416,48 @@ static void reset_run(struct apple_cio *p0, struct apple_cio *p1)
 	entered_count = 0;
 	unrelated_err = 0;
 	mem_sleep_current = PM_SUSPEND_MEM;
+	enter_script = NULL;
+	enter_step = enter_steps = 0;
+	pm_event_count = 0;
+	pm_events[0] = '\0';
+}
+
+static void check_dark_wake_end(const char *what, const struct enter_result *script,
+				unsigned int steps, int error, const char *events)
+{
+	int ret;
+
+	enter_script = script;
+	enter_step = 0;
+	enter_steps = steps;
+	pm_event_count = 0;
+	pm_events[0] = '\0';
+	ret = enter_state(PM_SUSPEND_MEM);
+	if (ret != error || strcmp(pm_events, events))
+		fprintf(stderr, "%s: ret %d, events %s; expected %d, %s\n",
+			what, ret, pm_events, error, events);
+	assert(ret == error);
+	assert(!strcmp(pm_events, events));
+	enter_script = NULL;
+	enter_step = enter_steps = 0;
+}
+
+/* The chain runs once, after the refused sleep's resume and before the thaw, and only then. */
+static void test_dark_wake_end(void)
+{
+	static const struct enter_result refused[] = { { 0, true }, { -EIO, false } };
+	static const struct enter_result refused_later[] = {
+		{ 0, true }, { 0, true }, { -EBUSY, false },
+	};
+	static const struct enter_result slept_again[] = { { 0, true }, { 0, false } };
+	static const struct enter_result first_refused[] = { { -EIO, false } };
+
+	pm_chain_reset();
+	check_dark_wake_end("refused", refused, 2, -EIO, "EECF");
+	check_dark_wake_end("refused later", refused_later, 3, -EBUSY, "EEECF");
+	check_dark_wake_end("slept again", slept_again, 2, 0, "EEF");
+	check_dark_wake_end("first refused", first_refused, 1, -EIO, "EF");
+	check_dark_wake_end("no dark wake", NULL, 0, 0, "EF");
 }
 
 int main(void)
@@ -484,6 +566,9 @@ int main(void)
 	assert(enter_state(PM_SUSPEND_MEM) == -EBUSY);
 	assert(entered_count == 0);
 
-	puts("PASS: deep-refused s2idle fallback (eGPU, open TB disk, multi-port, errors)");
+	/* 7. A dark wake given up is finished before user space thaws. */
+	test_dark_wake_end();
+
+	puts("PASS: deep-refused s2idle fallback (eGPU, open TB disk, multi-port, errors), dark-wake end");
 	return 0;
 }

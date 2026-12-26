@@ -181,7 +181,8 @@ static void apple_drm_pm_resume_work(struct work_struct *work);
  * else is taken under it. At PM_POST_SUSPEND the notifier queues each
  * device's restore (pm_resume_work) on apple_drm_pm_wq under it; the restore
  * itself, which takes the hotplug, modeset and DCP locks, runs from the work.
- * PM_POST_SUSPEND comes after user space is thawed, as before. The next
+ * PM_POST_SUSPEND comes after user space is thawed, so a dark wake given up
+ * queues it earlier and waits for it (apple_drm_dark_wake_end()). The next
  * PM_SUSPEND_PREPARE flushes the queue, outside the lock, so a restore never
  * overlaps the next suspend, and apple_drm_uninit() cancels its device's
  * after taking it off the list.
@@ -4400,18 +4401,35 @@ static int apple_platform_restore(struct device *dev)
 }
 #endif
 
+/*
+ * A dark wake is over without a resume. The DCPs take their ports back before
+ * the outputs are restored and before user space thaws: a port controller
+ * applies its state once right after the thaw, and a port still held for the
+ * sleep would drop it and leave the display off.
+ */
+static void apple_drm_dark_wake_restore(struct apple_drm_private *apple)
+{
+	struct drm_crtc *crtc;
+
+	drm_for_each_crtc(crtc, &apple->drm)
+		if (!t8132_ext_crtc(crtc))
+			dcp_dark_wake_end(to_apple_crtc(crtc)->dcp);
+	apple_drm_resume_outputs(apple);
+}
+
 /* The suspend after a dark wake failed before it suspended this device. */
 static void apple_platform_complete(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
 	if (apple && apple->dark_held && !pm_dark_wake())
-		apple_drm_resume_outputs(apple);
+		apple_drm_dark_wake_restore(apple);
 }
 
 /*
- * Queued at PM_POST_SUSPEND: the sleep failed before ->prepare() reached this
- * device, so ->complete() didn't run either.
+ * The sleep failed before ->prepare() reached this device, so ->complete()
+ * didn't run either. Queued by apple_drm_dark_wake_end(), or at
+ * PM_POST_SUSPEND for what is still held then.
  */
 static void apple_drm_pm_resume_work(struct work_struct *work)
 {
@@ -4427,7 +4445,7 @@ static void apple_drm_pm_resume_work(struct work_struct *work)
 #endif
 	if (apple->dark_held) {
 		dev_warn(apple->drm.dev, "dark wake over without a resume: outputs back now\n");
-		apple_drm_resume_outputs(apple);
+		apple_drm_dark_wake_restore(apple);
 	}
 }
 
@@ -4455,6 +4473,26 @@ static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, 
 	return ret;
 }
 
+/*
+ * The suspend after a dark wake was given up. User space is still frozen, as in
+ * any resume, and stays so until the outputs are back. Restored after the thaw
+ * instead, the state from before the sleep, often all outputs off, could
+ * replace the one user space sets as it wakes.
+ */
+static int apple_drm_dark_wake_end(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct apple_drm_private *apple;
+
+	mutex_lock(&apple_drm_pm_lock);
+	list_for_each_entry(apple, &apple_drm_pm_list, pm_node)
+		if (apple->dark_held)
+			queue_work(apple_drm_pm_wq, &apple->pm_resume_work);
+	mutex_unlock(&apple_drm_pm_lock);
+	flush_workqueue(apple_drm_pm_wq);
+
+	return NOTIFY_DONE;
+}
+
 static const struct dev_pm_ops apple_platform_pm_ops = {
 	.suspend	= apple_platform_suspend,
 	.resume		= apple_platform_resume,
@@ -4471,7 +4509,16 @@ static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, 
 {
 	return NOTIFY_DONE;
 }
+
+static int apple_drm_dark_wake_end(struct notifier_block *nb, unsigned long action, void *data)
+{
+	return NOTIFY_DONE;
+}
 #endif
+
+static struct notifier_block apple_drm_dark_wake_end_nb = {
+	.notifier_call = apple_drm_dark_wake_end,
+};
 
 static struct platform_driver apple_platform_driver = {
 	.driver	= {
@@ -4529,13 +4576,18 @@ static int __init appledrm_register(void)
 	ret = register_pm_notifier(&apple_drm_pm_nb);
 	if (ret)
 		goto destroy_cursor_wq;
-	ret = dcp_fabric_pm_register();
+	ret = register_pm_dark_wake_end_notifier(&apple_drm_dark_wake_end_nb);
 	if (ret)
 		goto unregister_pm;
+	ret = dcp_fabric_pm_register();
+	if (ret)
+		goto unregister_dark_wake_end;
 	ret = platform_driver_register(&apple_platform_driver);
 	if (!ret)
 		return 0;
 	dcp_fabric_pm_unregister();
+unregister_dark_wake_end:
+	unregister_pm_dark_wake_end_notifier(&apple_drm_dark_wake_end_nb);
 unregister_pm:
 	unregister_pm_notifier(&apple_drm_pm_nb);
 destroy_cursor_wq:
@@ -4566,6 +4618,7 @@ static void __exit appledrm_unregister(void)
 	dcp_unregister();
 	platform_driver_unregister(&apple_platform_driver);
 	dcp_fabric_pm_unregister();
+	unregister_pm_dark_wake_end_notifier(&apple_drm_dark_wake_end_nb);
 	unregister_pm_notifier(&apple_drm_pm_nb);
 	destroy_workqueue(apple_cursor_copy_wq);
 	destroy_workqueue(apple_commit_wq);
