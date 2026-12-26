@@ -455,6 +455,7 @@ struct t6040_usb2_phy {
 	bool usb2_first;	/* USB2 was powered off: power it before the next reset release */
 	bool usb2_cold;		/* USB2 lost power with the SoC: the same, on any port */
 	bool usb2_early;	/* reset_deassert powered USB2 and power_on has not taken it over */
+	bool fixed_hub;		/* port drives an on-board fixed hub with no Type-C mux */
 
 	/* A sleep with the host kept, see apple_t6040_atcphy_sleep_prepare() */
 	bool sleep_armed;	/* taken on by the prepare, until the finish */
@@ -711,6 +712,7 @@ static int t6040_usb2_off_locked(struct t6040_usb2_phy *tphy)
 	u32 ctl, mode, tune;
 
 	lockdep_assert_held(&tphy->lock);
+	KUNIT_STATIC_STUB_REDIRECT(t6040_usb2_off_locked, tphy);
 	tphy->shutdown_failed = true;
 
 	if (!(readl(tphy->usb2 + T6040_USB2_CTL) & T6040_USB2_CTL_PORT_RESET)) {
@@ -751,6 +753,41 @@ static int t6040_usb2_off_locked(struct t6040_usb2_phy *tphy)
 		return -EIO;
 	tphy->shutdown_failed = false;
 	return 0;
+}
+
+/* A USB2 PHY held in reset or in SIDDQ, as a power-off leaves it, does not run. */
+static bool t6040_usb2_ctl_off(u32 ctl)
+{
+	return ctl != U32_MAX && (ctl & (T6040_USB2_CTL_RESET | T6040_USB2_CTL_SIDDQ));
+}
+
+/*
+ * Power down an idle eUSB2 PHY that the boot loader left running. Skips PHYs
+ * that are actively powered, already in reset/SIDDQ, or in an unclocked bank
+ * so unused ports do not keep burning power in the always-on USB AON domain.
+ */
+static void t6040_usb2_idle_off_locked(struct t6040_usb2_phy *tphy)
+{
+	u32 ctl;
+	int ret;
+
+	lockdep_assert_held(&tphy->lock);
+	if (tphy->powered || tphy->shutdown_failed)
+		return;
+	ctl = readl(tphy->usb2 + T6040_USB2_CTL);
+	if (ctl == U32_MAX || t6040_usb2_ctl_off(ctl))
+		return;
+	ret = t6040_usb2_off_locked(tphy);
+	if (ret) {
+		dev_warn(tphy->dev, "failed to power off idle USB2 PHY: %d\n", ret);
+		/*
+		 * Do not let an opportunistic idle power-off failure disable
+		 * future starts; force the next reset release to re-run
+		 * t6040_usb2_on_locked(), which validates the PHY itself.
+		 */
+		tphy->shutdown_failed = false;
+	}
+	tphy->usb2_first = true;
 }
 
 /* The wake of a sleep with the host kept has run, or won't: DP stops waiting for it. */
@@ -3430,7 +3467,7 @@ static int t6040_usb3_probe(struct t6040_usb2_phy *tphy, struct platform_device 
 		ret = devm_add_action_or_reset(dev, t6040_usb3_switch_unregister, sw);
 		if (ret)
 			return ret;
-	} else if (t6040_usb3_fixed_hub(dev)) {
+	} else if (tphy->fixed_hub) {
 		/* Nothing ever sets it again: the lanes stay where the hub is. */
 		tphy->orientation = TYPEC_ORIENTATION_NORMAL;
 	} else {
@@ -3575,6 +3612,13 @@ static int t6040_usb2_reset_assert(struct reset_controller_dev *rcdev,
 	/* A device start that failed before power_on also ends here: back to host mode. */
 	if (!tphy->powered)
 		tphy->mode = PHY_MODE_USB_HOST;
+	/*
+	 * DWC3 is safely held in reset: power off a bootloader-enabled eUSB2
+	 * PHY on unused Type-C ports. Fixed-hub ports start immediately after
+	 * probe and keep USB2 running until their first stop.
+	 */
+	if (!tphy->fixed_hub)
+		t6040_usb2_idle_off_locked(tphy);
 	if (tphy->dwc3_running) {
 		tphy->dwc3_running = false;
 		pm_runtime_put(tphy->dev);
@@ -3593,22 +3637,17 @@ static int t6040_dwc3_start_allowed(const struct t6040_usb2_phy *tphy)
 	return tphy->cio_sleep ? -ENOLINK : 0;
 }
 
-/* A USB2 PHY held in reset or in SIDDQ, as a power-off leaves it, does not run. */
-static bool t6040_usb2_ctl_off(u32 ctl)
-{
-	return ctl != U32_MAX && (ctl & (T6040_USB2_CTL_RESET | T6040_USB2_CTL_SIDDQ));
-}
-
 /*
  * The core's soft reset runs before dwc3_core_init() powers the PHY on, and
- * it times out (-110) unless USB2 runs. The boot loader leaves USB2 running
- * at boot; after a stop of the controller (which powered USB2 off) or a loss
- * of SoC power nothing has powered it again. That holds on every port, in
- * CIO or not: a USB3 or USB2 port whose partner dropped needs it as much as
- * a USB4 port. @ctl_off covers a USB2 PHY that a stop before this driver was
- * bound left off. Power it up in the mode dwc3-apple has selected before the
- * release; the power_on that dwc3_core_init() makes after its soft reset
- * then finds it powered. A start with USB2 running is unchanged.
+ * it times out (-110) unless USB2 runs. Fixed-hub ports keep the boot loader's
+ * running USB2 through probe, whereas Type-C ports power idle USB2 off on
+ * initial reset assert, and after a stop of the controller or a loss of SoC
+ * power nothing has powered it again. That holds on every port, in CIO or not:
+ * a USB3 or USB2 port whose partner dropped needs it as much as a USB4 port.
+ * @ctl_off covers a USB2 PHY that a stop before this driver was bound left
+ * off. Power it up in the mode dwc3-apple has selected before the release;
+ * the power_on that dwc3_core_init() makes after its soft reset then finds
+ * it powered. A start with USB2 already running (fixed-hub probe) is unchanged.
  */
 static bool t6040_usb2_needs_first(const struct t6040_usb2_phy *tphy, bool ctl_off)
 {
@@ -3716,6 +3755,22 @@ static int t6040_usb2_tunable(struct platform_device *pdev, const char *name,
 	return 0;
 }
 
+static void t6040_usb2_power_down_unused(struct t6040_usb2_phy *tphy)
+{
+	int ret;
+
+	PM_RUNTIME_ACQUIRE(tphy->dev, pm);
+	ret = PM_RUNTIME_ACQUIRE_ERR(&pm);
+	if (ret) {
+		dev_warn(tphy->dev,
+			 "failed to resume PHY to power off unused USB2 block: %d\n", ret);
+		return;
+	}
+
+	guard(mutex)(&tphy->lock);
+	t6040_usb2_idle_off_locked(tphy);
+}
+
 static int t6040_usb2_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -3774,6 +3829,8 @@ static int t6040_usb2_probe(struct platform_device *pdev)
 		return PTR_ERR(tphy->phy);
 	phy_set_drvdata(tphy->phy, tphy);
 
+	tphy->fixed_hub = t6040_usb3_fixed_hub(dev);
+
 	/*
 	 * The USB-C PHYs have a pipehandler and drive a dwc3 (reset provider);
 	 * the fixed HDMI DP PHY (atcphy3) has neither. Map it and register the
@@ -3811,6 +3868,13 @@ static int t6040_usb2_probe(struct platform_device *pdev)
 	ret = t6040_dp_probe(tphy);
 	if (ret)
 		return ret;
+
+	/*
+	 * A DP-only node (no pipehandler/dwc3) has no reset consumer to power
+	 * down the bootloader-enabled eUSB2 PHY block; power it off once here.
+	 */
+	if (!tphy->pipehandler)
+		t6040_usb2_power_down_unused(tphy);
 
 	provider = devm_of_phy_provider_register(dev, t6040_usb2_xlate);
 	if (IS_ERR(provider))
@@ -3970,7 +4034,11 @@ int apple_t6040_atcphy_sleep_enter(struct phy *usb2_phy)
 			"USB changed for the sleep (USB3 %d, PIPE %d, DP %d/%d, CIO %d, because:%s): refusing it\n",
 			tphy->usb3_up, tphy->pipe_switched, tphy->dp_alt, tphy->dp_up,
 			tphy->cio_up, why);
-		tphy->sleep_ret = -EBUSY;
+		/*
+		 * Nothing was touched: leave sleep_ret alone (0 on the first
+		 * suspend, APPLE_ATCPHY_SLEEP_RESET on a dark-wake re-entry)
+		 * so the suspend unwind lets xHCI resume instead of halting it.
+		 */
 		return -EBUSY;
 	}
 
