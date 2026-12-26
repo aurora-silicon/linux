@@ -773,6 +773,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-arm-hold', 'no-work-hold', 'no-wake', 'no-owner-release',
                                    'no-peer-release', 'no-forget-peer-release',
                                    'no-forget-owner-release'), []),
+    'apple-dcp-m4-idle-cache-tests.py': [([], PASS)]
+        + mutations('--mutation', ('eager-alloc', 'skip-lazy-alloc',
+                                   'ignore-disabled-retry'), []),
     'apple-dart-isp-host-tests.py': [([], PASS)],
     'apple-dart-pciec-iova32-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ignore-offset', 'drop-doorbell-clamp',
