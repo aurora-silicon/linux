@@ -120,6 +120,9 @@ struct iomfb_atomic_input {
 	bool primary_shown;
 	/* Only the primary plane is attached to the CRTC (no overlays or cursor) */
 	bool primary_only;
+	/* Primary plane FB_DAMAGE_CLIPS present and smaller than a mini-LED zone */
+	bool primary_subzone_damage;
+	u32 primary_damage_px;
 	/* Of the new CRTC state, and the mode the output scans out (dcp_crtc_phys_mode()) */
 	struct drm_display_mode mode;
 	struct drm_display_mode phys_mode;
@@ -1621,6 +1624,9 @@ struct apple_dcp {
 	dma_addr_t v27_blm_pending_iova;
 	u32 v27_blm_pending_hz;
 	bool v27_blm_pending_valid;
+	bool v27_blm_pending_skip;
+	u32 v27_blm_skipped_area;
+	bool v27_blm_needs_full_settle;
 	struct dcp_surface v27_blm_surf;
 	struct dcp_rect v27_blm_src_rect;
 	struct dcp_rect v27_blm_dst_rect;

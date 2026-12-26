@@ -615,7 +615,8 @@ static void v27_replay_reset_test(struct kunit *test)
 static void v27_blm_arm_frame(struct v27_idle_test *t, dma_addr_t iova)
 {
 	iomfb_v27_blm_on_present(&t->dcp, &t->replay_fb, iova, &v27_test_surf,
-				 &v27_test_rect, &v27_test_rect, 120, true);
+				 &v27_test_rect, &v27_test_rect, 120, true,
+				 false, 0);
 	iomfb_v27_blm_on_displayed(&t->dcp);
 }
 
@@ -3318,7 +3319,8 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	req->surf_null[0] = 0;
 
 	/* Single primary plane arms both idle cache and BLM settle. */
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
+				 false, false, 0, fb, req);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_pending_valid);
 	KUNIT_ASSERT_PTR_EQ(test, dcp->v27_blm_pending_fb, fb);
@@ -3328,7 +3330,8 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
 
 	/* Multi-plane state (primary_only == false) disarms both idle cache and BLM settle. */
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false,
+				 false, false, 0, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
@@ -3337,20 +3340,417 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
 
 	/* Re-arm single-surface, then verify surf_null[2] == false disarms both. */
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
+				 false, false, 0, fb, req);
 	iomfb_v27_idle_cache_on_displayed(dcp);
 	iomfb_v27_blm_on_displayed(dcp);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
 
 	req->surf_null[2] = 0;
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
+				 false, false, 0, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
 	KUNIT_EXPECT_NULL(test, dcp->v27_blm_pending_fb);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
 	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+}
+
+static void v27_blm_subzone_fb2_free(struct kref *ref)
+{
+}
+
+static void v27_blm_set_damage_blob(struct kunit *test, struct drm_device *drm,
+				    struct drm_plane_state *ps,
+				    const struct drm_mode_rect *clips,
+				    size_t num_clips)
+{
+	struct drm_property_blob *blob = NULL;
+
+	if (ps->fb_damage_clips) {
+		drm_property_blob_put(ps->fb_damage_clips);
+		ps->fb_damage_clips = NULL;
+	}
+	if (clips) {
+		blob = drm_property_create_blob(drm,
+						num_clips * sizeof(*clips),
+						clips);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, blob);
+		ps->fb_damage_clips = blob;
+	}
+}
+
+/*
+ * Sub-zone FB_DAMAGE_CLIPS (each clip <= 128x64 and total <= 3072 px) on an
+ * already-converged single-surface mini-LED frame must keep v27_blm_rem == 0
+ * (0 synthetic swaps) while refreshing v27_blm_fb, whereas full-width thin
+ * lines (> 128 px wide), cumulative tiny clips exceeding 3072 px, dropped/-EAGAIN
+ * commits, missing clips, large clips, multi-clip sums > 3072 px, color
+ * management changes, scrolling/src changes, and unconverged BLM states must
+ * run the full 9-swap settle.
+ */
+static void v27_blm_subzone_damage_skip_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
+	struct apple_dcp *dcp = &t->dcp;
+	struct drm_plane *plane;
+	struct dcp_swap_submit_req_h17p *req;
+	struct drm_framebuffer *fb2;
+	struct drm_crtc_state cs = {};
+	struct drm_plane_state old_ps = {}, new_ps = {};
+	const struct drm_format_info *fmt = drm_format_info(DRM_FORMAT_XRGB8888);
+	const struct drm_mode_rect caret_clip[] = {
+		{ .x1 = 100, .y1 = 200, .x2 = 102, .y2 = 220 },
+	};
+	const struct drm_mode_rect widget_clip[] = {
+		{ .x1 = 2400, .y1 = 4, .x2 = 2500, .y2 = 24 },
+	};
+	const struct drm_mode_rect full_width_line_clip[] = {
+		{ .x1 = 0, .y1 = 400, .x2 = 2560, .y2 = 404 },
+	};
+	const struct drm_mode_rect wide_129_clip[] = {
+		{ .x1 = 0, .y1 = 0, .x2 = 129, .y2 = 1 },
+	};
+	const struct drm_mode_rect tall_65_clip[] = {
+		{ .x1 = 0, .y1 = 0, .x2 = 1, .y2 = 65 },
+	};
+	const struct drm_mode_rect exact_3072_clip[] = {
+		{ .x1 = 0, .y1 = 0, .x2 = 128, .y2 = 24 },
+	};
+	const struct drm_mode_rect step_512_clip[] = {
+		{ .x1 = 10, .y1 = 10, .x2 = 42, .y2 = 26 },
+	};
+	const struct drm_mode_rect popup_clip[] = {
+		{ .x1 = 100, .y1 = 100, .x2 = 300, .y2 = 300 },
+	};
+	const struct drm_mode_rect multi_over_clips[] = {
+		{ .x1 = 0, .y1 = 0, .x2 = 32, .y2 = 32 },
+		{ .x1 = 100, .y1 = 0, .x2 = 132, .y2 = 32 },
+		{ .x1 = 200, .y1 = 0, .x2 = 232, .y2 = 32 },
+		{ .x1 = 300, .y1 = 0, .x2 = 301, .y2 = 1 },
+	};
+	const struct drm_mode_rect clamped_small_clip[] = {
+		{ .x1 = -100, .y1 = -100, .x2 = 10, .y2 = 10 },
+	};
+	const struct drm_mode_rect huge_clip[] = {
+		{ .x1 = 0, .y1 = 0, .x2 = INT_MAX, .y2 = INT_MAX },
+	};
+	struct drm_property *damage_prop;
+	unsigned long flags;
+	u64 prop_val = 0;
+	u32 damage_px;
+	unsigned int i;
+	bool subzone;
+
+	KUNIT_ASSERT_NOT_NULL(test, fmt);
+	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	fb2 = kunit_kzalloc(test, sizeof(*fb2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	KUNIT_ASSERT_NOT_NULL(test, fb2);
+
+	dcp->hw.v27_idle_cache = false;
+	plane = apple_plane_init(&t->drm, 1U, 0, true, true, false, false,
+				 DRM_PLANE_TYPE_PRIMARY, false, true, false,
+				 false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, plane);
+	damage_prop = t->drm.mode_config.prop_fb_damage_clips;
+	KUNIT_ASSERT_NOT_NULL(test, damage_prop);
+	KUNIT_EXPECT_EQ(test,
+			drm_object_property_get_default_value(&plane->base,
+							      damage_prop,
+							      &prop_val),
+			0);
+	KUNIT_EXPECT_EQ(test, prop_val, 0ULL);
+
+	t->replay_fb.width = 2560;
+	t->replay_fb.height = 1664;
+	t->replay_fb.format = fmt;
+	kref_init(&fb2->base.refcount);
+	fb2->base.free_cb = v27_blm_subzone_fb2_free;
+	fb2->width = 2560;
+	fb2->height = 1664;
+	fb2->format = fmt;
+
+	cs.mode.hdisplay = 2560;
+	cs.mode.vdisplay = 1664;
+	cs.mode.htotal = 2560;
+	cs.mode.vtotal = 1664;
+	cs.mode.clock = 511180;
+	cs.adjusted_mode = cs.mode;
+
+	old_ps.plane = plane;
+	old_ps.crtc = &t->crtc.base;
+	old_ps.fb = &t->replay_fb;
+	old_ps.visible = true;
+	old_ps.src_w = 2560 << 16;
+	old_ps.src_h = 1664 << 16;
+	old_ps.src = DRM_RECT_INIT(0, 0, 2560 << 16, 1664 << 16);
+	old_ps.dst = DRM_RECT_INIT(0, 0, 2560, 1664);
+
+	new_ps = old_ps;
+	new_ps.fb = fb2;
+
+	req->surf[0].base = v27_test_surf;
+	req->swap.src_rect[0] = v27_test_rect;
+	req->swap.dst_rect[0] = v27_test_rect;
+	req->swap.swap_enabled = BIT(0);
+	req->surf_iova[0] = 0x200000;
+	memset(req->surf_null, 1, sizeof(req->surf_null));
+	req->surf_null[0] = 0;
+
+	/* Seed an already-converged BLM frame on replay_fb. */
+	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
+				 false, false, 0, &t->replay_fb, req);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
+	KUNIT_ASSERT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_rem = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+	/* (a) 2x20 px caret on converged BLM: rem stays 0, 0 synthetic swaps. */
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, caret_clip,
+				ARRAY_SIZE(caret_clip));
+	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
+	KUNIT_EXPECT_TRUE(test, subzone);
+	KUNIT_EXPECT_EQ(test, damage_px, 40U);
+	req->surf_iova[0] = 0x210000;
+	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
+				 false, subzone, damage_px, fb2, req);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_skipped_area, 40U);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_blm_fb, fb2);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_iova, (dma_addr_t)0x210000);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 0ULL);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
+
+	/* Subsequent brightness kick still re-arms full 9-swap settle and resets area. */
+	iomfb_v27_blm_kick(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_skipped_area, 0U);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_rem = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+	/* Caret frame carrying a pending brightness update must still run full settle. */
+	{
+		struct iomfb_transaction bl_tx = {};
+		u64 bl_nits = 0;
+		u8 bl_update = 0;
+
+		dcp->brightness.maximum = 500;
+		dcp->backlight.state.ready = true;
+		dcp->backlight.state.level_q16 = 250 * DCP_BL_NIT;
+		dcp->backlight.state.target = 250;
+		dcp->backlight.state.actual_q16 = 200 * DCP_BL_NIT;
+		dcp->backlight.state.dirty = true;
+		dcp->iomfb.active = &bl_tx;
+
+		iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
+					 false, subzone, damage_px, fb2, req);
+		KUNIT_EXPECT_TRUE(test, dcp->v27_blm_pending_skip);
+		mutex_lock(&dcp->iomfb.lock);
+		KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req,
+								  &bl_update,
+								  &bl_nits));
+		mutex_unlock(&dcp->iomfb.lock);
+		KUNIT_EXPECT_EQ(test, bl_update, (u8)1);
+		KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_skip);
+		KUNIT_EXPECT_EQ(test, dcp->v27_blm_skipped_area, 0U);
+		iomfb_v27_blm_on_displayed(dcp);
+		KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem,
+				DCP_V27_PCC_STABILITY_THRESHOLD);
+		KUNIT_ASSERT_TRUE(test,
+				  dcp_backlight_complete(dcp,
+							 bl_tx.backlight.sequence,
+							 true));
+		dcp->iomfb.active = NULL;
+		dcp->backlight.state.ready = false;
+		dcp->brightness.maximum = 0;
+		cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+		dcp->v27_blm_rem = 0;
+		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	}
+
+	/* Shape & boundary checks: <= 128x64 and <= 3072 px; > 128 px wide rejected. */
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, widget_clip,
+				ARRAY_SIZE(widget_clip));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
+							    &damage_px));
+	KUNIT_EXPECT_EQ(test, damage_px, 2000U);
+
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, exact_3072_clip,
+				ARRAY_SIZE(exact_3072_clip));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
+							    &damage_px));
+	KUNIT_EXPECT_EQ(test, damage_px, DCP_V27_BLM_SUBZONE_DAMAGE_PX);
+
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, full_width_line_clip,
+				ARRAY_SIZE(full_width_line_clip));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
+							     &damage_px));
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, wide_129_clip,
+				ARRAY_SIZE(wide_129_clip));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
+							     &damage_px));
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, tall_65_clip,
+				ARRAY_SIZE(tall_65_clip));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
+							     &damage_px));
+
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, clamped_small_clip,
+				ARRAY_SIZE(clamped_small_clip));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
+							    &damage_px));
+	KUNIT_EXPECT_EQ(test, damage_px, 100U);
+
+	/* Huge overflow-hazard clip clamps to FB bounds and triggers full settle. */
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, huge_clip,
+				ARRAY_SIZE(huge_clip));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
+							     &damage_px));
+
+	/* Viewport scroll with tiny clip must trigger full settle. */
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, caret_clip,
+				ARRAY_SIZE(caret_clip));
+	new_ps.src_y = 1 << 16;
+	new_ps.src = DRM_RECT_INIT(0, 1 << 16, 2560 << 16, 1665 << 16);
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
+							     &damage_px));
+	new_ps.src_y = 0;
+	new_ps.src = old_ps.src;
+
+	/* Cumulative tiny clips: 6 x 512 px (3072 px) stays skipped, 7th forces full settle. */
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, step_512_clip,
+				ARRAY_SIZE(step_512_clip));
+	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
+	KUNIT_ASSERT_TRUE(test, subzone);
+	KUNIT_ASSERT_EQ(test, damage_px, 512U);
+	for (i = 1; i <= 6; i++) {
+		iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
+					 false, subzone, damage_px, fb2, req);
+		iomfb_v27_blm_on_displayed(dcp);
+		KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+		KUNIT_EXPECT_EQ(test, dcp->v27_blm_skipped_area, i * 512U);
+	}
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, caret_clip,
+				ARRAY_SIZE(caret_clip));
+	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
+	KUNIT_ASSERT_TRUE(test, subzone);
+	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
+				 false, subzone, damage_px, fb2, req);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_skipped_area, 0U);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_rem = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+	/* Dropped/-EAGAIN primary commit forces full settle on the next tiny clip. */
+	WRITE_ONCE(dcp->iomfb.presentation_paused, true);
+	iomfb_queue_atomic(dcp, &t->crtc.base, NULL, 0, false);
+	WRITE_ONCE(dcp->iomfb.presentation_paused, false);
+	flush_work(&dcp->vblank_wq);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_blm_needs_full_settle);
+	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
+				 false, subzone, damage_px, fb2, req);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_needs_full_settle);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_rem = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+	/* (b) Missing fb_damage_clips arms full 9-swap settle. */
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, NULL, 0);
+	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
+	KUNIT_EXPECT_FALSE(test, subzone);
+	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
+				 false, subzone, damage_px, &t->replay_fb, req);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_rem = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+	/* (c) Large 200x200 popup arms full 9-swap settle. */
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, popup_clip,
+				ARRAY_SIZE(popup_clip));
+	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
+	KUNIT_EXPECT_FALSE(test, subzone);
+	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
+				 false, subzone, damage_px, fb2, req);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_rem = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+	/* (d) Multiple small clips summing to 3073 px (> 3072) arms full 9-swap settle. */
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, multi_over_clips,
+				ARRAY_SIZE(multi_over_clips));
+	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
+	KUNIT_EXPECT_FALSE(test, subzone);
+	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
+				 false, subzone, damage_px, &t->replay_fb, req);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_rem = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+	/* (e) color_mgmt_changed == true with tiny clip arms full 9-swap settle. */
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, caret_clip,
+				ARRAY_SIZE(caret_clip));
+	cs.color_mgmt_changed = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
+							     &damage_px));
+	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
+				 true, true, 40, fb2, req);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+	cs.color_mgmt_changed = false;
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+
+	/* (f) Unconverged v27_blm_rem == 3 with tiny clip continues settling. */
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_rem = 3;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
+	KUNIT_ASSERT_TRUE(test, subzone);
+	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
+				 false, subzone, damage_px, &t->replay_fb, req);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+	v27_replay_drive_submit(t);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_next = jiffies + 60 * HZ;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	KUNIT_EXPECT_TRUE(test,
+			  iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 1ULL);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD - 1);
+
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, NULL, 0);
+	iomfb_v27_idle_cache_cancel(dcp);
+	drm_framebuffer_put(&t->replay_fb);
+	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
 }
 
 static void v27_idle_cache_disable_prc_gating_test(struct kunit *test)
@@ -4100,6 +4500,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_ctm_only_commit_test),
 	KUNIT_CASE(v27_apply_backlight_test),
 	KUNIT_CASE(v27_multi_surface_idle_blm_disarm_test),
+	KUNIT_CASE(v27_blm_subzone_damage_skip_test),
 	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),
 	KUNIT_CASE(v27_prc_cal_parse_test),
 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),

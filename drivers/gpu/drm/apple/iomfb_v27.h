@@ -178,6 +178,9 @@ int iomfb_s2r_power_v27(struct apple_dcp *dcp, bool on, bool named_calls, bool o
 #define DCP_V27_IDLE_STATE_OFF			0
 #define DCP_V27_IDLE_STATE_ACTIVE		4
 #define DCP_V27_IDLE_FENCE_REFRESH		6
+#define DCP_V27_BLM_SUBZONE_DAMAGE_PX		3072U
+#define DCP_V27_BLM_SUBZONE_CLIP_MAX_W		128U
+#define DCP_V27_BLM_SUBZONE_CLIP_MAX_H		64U
 
 void iomfb_v27_idle_cache_work(struct work_struct *work);
 void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp);
@@ -194,6 +197,7 @@ struct drm_format_info;
 struct drm_framebuffer;
 struct drm_framebuffer_funcs;
 struct drm_mode_fb_cmd2;
+struct drm_plane_state;
 
 extern const struct drm_framebuffer_funcs apple_drm_client_fb_funcs;
 
@@ -221,19 +225,28 @@ void iomfb_v27_idle_cache_on_present(struct apple_dcp *dcp,
 void iomfb_v27_idle_cache_on_displayed(struct apple_dcp *dcp);
 void iomfb_v27_idle_cache_invalidate(struct apple_dcp *dcp);
 bool iomfb_v27_idle_cache_swap_complete(struct apple_dcp *dcp, u32 swap_id);
+bool iomfb_v27_damage_is_subzone(const struct drm_crtc_state *crtc_state,
+				 const struct drm_plane_state *old_state,
+				 const struct drm_plane_state *new_state,
+				 u32 *damage_px);
 void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 			      struct drm_framebuffer *fb,
 			      dma_addr_t iova,
 			      const struct dcp_surface *surf,
 			      const struct dcp_rect *src_rect,
 			      const struct dcp_rect *dst_rect,
-			      u32 refresh_hz, bool valid);
+			      u32 refresh_hz, bool valid, bool skip_settle,
+			      u32 damage_px);
 void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp);
 void iomfb_v27_blm_kick(struct apple_dcp *dcp);
+void iomfb_v27_blm_mark_dirty(struct apple_dcp *dcp);
 void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 			      const struct drm_display_mode *mode,
 			      const struct drm_display_mode *phys_mode,
 			      bool primary_only,
+			      bool color_mgmt_changed,
+			      bool primary_subzone_damage,
+			      u32 primary_damage_px,
 			      struct drm_framebuffer *primary_fb,
 			      const struct dcp_swap_submit_req_h17p *req);
 void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root);

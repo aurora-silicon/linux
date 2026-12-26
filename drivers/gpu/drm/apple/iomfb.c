@@ -35,6 +35,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_color_mgmt.h>
+#include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
 #include "dcp-sdr-edid.h"
@@ -1884,6 +1885,84 @@ struct iomfb_v27_blm_refs {
 	struct drm_framebuffer *inflight;
 };
 
+static bool dcp_rect_equal(const struct dcp_rect *a, const struct dcp_rect *b)
+{
+	return a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h;
+}
+
+bool iomfb_v27_damage_is_subzone(const struct drm_crtc_state *crtc_state,
+				 const struct drm_plane_state *old_state,
+				 const struct drm_plane_state *new_state,
+				 u32 *damage_px)
+{
+	struct drm_atomic_helper_damage_iter iter;
+	struct drm_rect clip;
+	u64 total_px = 0;
+	int src_w, src_h, dst_w, dst_h;
+
+	if (damage_px)
+		*damage_px = 0;
+
+	if (!new_state || !new_state->plane || !new_state->plane->dev ||
+	    !new_state->crtc || !new_state->fb || !new_state->visible ||
+	    !new_state->src_w || !new_state->src_h)
+		return false;
+	if (crtc_state && (crtc_state->color_mgmt_changed ||
+			   drm_atomic_crtc_needs_modeset(crtc_state)))
+		return false;
+	if (!old_state || old_state->crtc != new_state->crtc ||
+	    !old_state->visible || !old_state->fb)
+		return false;
+	if (old_state->fb->width != new_state->fb->width ||
+	    old_state->fb->height != new_state->fb->height ||
+	    old_state->fb->format != new_state->fb->format ||
+	    old_state->rotation != new_state->rotation ||
+	    old_state->alpha != new_state->alpha ||
+	    old_state->pixel_blend_mode != new_state->pixel_blend_mode ||
+	    old_state->color_encoding != new_state->color_encoding ||
+	    old_state->color_range != new_state->color_range ||
+	    old_state->src_x != new_state->src_x ||
+	    old_state->src_y != new_state->src_y ||
+	    old_state->src_w != new_state->src_w ||
+	    old_state->src_h != new_state->src_h ||
+	    !drm_rect_equals(&new_state->src, &old_state->src) ||
+	    !drm_rect_equals(&new_state->dst, &old_state->dst))
+		return false;
+	if (new_state->ignore_damage_clips ||
+	    !drm_plane_get_damage_clips_count(new_state) ||
+	    !drm_plane_get_damage_clips(new_state))
+		return false;
+
+	if (!new_state->fb->width || !new_state->fb->height)
+		return false;
+
+	src_w = drm_rect_width(&new_state->src) >> 16;
+	src_h = drm_rect_height(&new_state->src) >> 16;
+	dst_w = drm_rect_width(&new_state->dst);
+	dst_h = drm_rect_height(&new_state->dst);
+	if (src_w > 0 && src_h > 0 && (dst_w > src_w || dst_h > src_h))
+		return false;
+
+	drm_atomic_helper_damage_iter_init(&iter, old_state, new_state);
+	if (iter.full_update)
+		return false;
+	drm_atomic_for_each_plane_damage(&iter, &clip) {
+		u64 w = (s64)clip.x2 - clip.x1;
+		u64 h = (s64)clip.y2 - clip.y1;
+
+		if (w > DCP_V27_BLM_SUBZONE_CLIP_MAX_W ||
+		    h > DCP_V27_BLM_SUBZONE_CLIP_MAX_H)
+			return false;
+		total_px += w * h;
+		if (total_px > DCP_V27_BLM_SUBZONE_DAMAGE_PX)
+			return false;
+	}
+
+	if (damage_px)
+		*damage_px = total_px;
+	return true;
+}
+
 static void iomfb_v27_blm_detach_locked(struct apple_dcp *dcp,
 					struct iomfb_v27_blm_refs *refs)
 {
@@ -1896,6 +1975,7 @@ static void iomfb_v27_blm_detach_locked(struct apple_dcp *dcp,
 	dcp->v27_blm_pending_iova = 0;
 	dcp->v27_blm_iova = 0;
 	dcp->v27_blm_pending_valid = false;
+	dcp->v27_blm_pending_skip = false;
 	dcp->v27_blm_valid = false;
 	dcp->v27_blm_rem = 0;
 }
@@ -1916,14 +1996,16 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 			      const struct dcp_surface *surf,
 			      const struct dcp_rect *src_rect,
 			      const struct dcp_rect *dst_rect,
-			      u32 refresh_hz, bool valid)
+			      u32 refresh_hz, bool valid, bool skip_settle,
+			      u32 damage_px)
 {
 	struct iomfb_v27_blm_refs refs = {};
 	unsigned long flags;
-	bool armed;
+	bool armed, was_edr, keep_converged;
 
 	if (!dcp_v27_blm_settle_supported(dcp))
 		return;
+	was_edr = READ_ONCE(dcp->v27_blm_edr);
 	/* A frame presented with EDR off may be settled again. */
 	if (!dcp->output_edr && !dcp->edr_hm)
 		WRITE_ONCE(dcp->v27_blm_edr, false);
@@ -1933,6 +2015,19 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	dcp->v27_idle_gen++;
 	dcp->v27_idle_closed = false;
+	keep_converged = armed && skip_settle && !was_edr &&
+			 !READ_ONCE(dcp->v27_blm_edr) &&
+			 !dcp->v27_blm_needs_full_settle &&
+			 damage_px <= DCP_V27_BLM_SUBZONE_DAMAGE_PX &&
+			 dcp->v27_blm_skipped_area <=
+				DCP_V27_BLM_SUBZONE_DAMAGE_PX - damage_px &&
+			 ((dcp->v27_blm_valid && !dcp->v27_blm_rem &&
+			   dcp_rect_equal(&dcp->v27_blm_src_rect, src_rect) &&
+			   dcp_rect_equal(&dcp->v27_blm_dst_rect, dst_rect)) ||
+			  (dcp->v27_blm_pending_valid &&
+			   dcp->v27_blm_pending_skip &&
+			   dcp_rect_equal(&dcp->v27_blm_pending_src, src_rect) &&
+			   dcp_rect_equal(&dcp->v27_blm_pending_dst, dst_rect)));
 	iomfb_v27_blm_detach_locked(dcp, &refs);
 	if (armed) {
 		dcp->v27_blm_pending_fb = fb;
@@ -1942,6 +2037,13 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 		dcp->v27_blm_pending_dst = *dst_rect;
 		dcp->v27_blm_pending_hz = refresh_hz;
 		dcp->v27_blm_pending_valid = true;
+		dcp->v27_blm_pending_skip = keep_converged;
+		if (keep_converged)
+			dcp->v27_blm_skipped_area += damage_px;
+		else
+			dcp->v27_blm_skipped_area = 0;
+	} else {
+		dcp->v27_blm_skipped_area = 0;
 	}
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	iomfb_v27_blm_put_refs(&refs);
@@ -1978,11 +2080,18 @@ void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp)
 		dcp->v27_blm_hz = dcp->v27_blm_pending_hz;
 		dcp->v27_blm_pending_valid = false;
 		dcp->v27_blm_valid = true;
-		dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
 		dcp->v27_idle_gen++;
-		dcp->v27_idle_deadline = jiffies + delay;
-		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
-				 delay);
+		if (dcp->v27_blm_pending_skip) {
+			dcp->v27_blm_pending_skip = false;
+			dcp->v27_blm_rem = 0;
+		} else {
+			dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
+			dcp->v27_blm_skipped_area = 0;
+			dcp->v27_blm_needs_full_settle = false;
+			dcp->v27_idle_deadline = jiffies + delay;
+			mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
+					 delay);
+		}
 	}
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	if (old_active)
@@ -2003,9 +2112,12 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp)
 	dcp->v27_blm_pending_fb = NULL;
 	dcp->v27_blm_pending_iova = 0;
 	dcp->v27_blm_pending_valid = false;
+	dcp->v27_blm_pending_skip = false;
 	dcp->v27_idle_deadline = jiffies + delay;
 	if (!dcp->v27_idle_closed && dcp->v27_blm_valid && dcp->v27_blm_fb) {
 		dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
+		dcp->v27_blm_skipped_area = 0;
+		dcp->v27_blm_needs_full_settle = false;
 		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
 				 delay);
 	}
@@ -2014,10 +2126,40 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp)
 		drm_framebuffer_put(old_pending);
 }
 
+void iomfb_v27_blm_mark_dirty(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+
+	if (!dcp_v27_blm_settle_supported(dcp))
+		return;
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_blm_pending_skip = false;
+	dcp->v27_blm_needs_full_settle = true;
+	dcp->v27_blm_skipped_area = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+}
+
+static void iomfb_v27_blm_clear_pending_skip(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+
+	if (!dcp_v27_blm_settle_supported(dcp))
+		return;
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	if (dcp->v27_blm_pending_skip) {
+		dcp->v27_blm_pending_skip = false;
+		dcp->v27_blm_skipped_area = 0;
+	}
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+}
+
 void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 			      const struct drm_display_mode *mode,
 			      const struct drm_display_mode *phys_mode,
 			      bool primary_only,
+			      bool color_mgmt_changed,
+			      bool primary_subzone_damage,
+			      u32 primary_damage_px,
 			      struct drm_framebuffer *primary_fb,
 			      const struct dcp_swap_submit_req_h17p *req)
 {
@@ -2054,10 +2196,12 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 						 &req->surf[0].base,
 						 &req->swap.src_rect[0],
 						 &req->swap.dst_rect[0],
-						 0, false);
+						 0, false, false, 0);
 		} else if (req->swap.swap_enabled & BIT(0)) {
 			bool valid = !req->surf_null[0] && primary_fb &&
 				     req->surf_iova[0];
+			bool skip_settle = valid && !color_mgmt_changed &&
+					   primary_subzone_damage;
 
 			iomfb_v27_blm_on_present(dcp, primary_fb,
 						 req->surf_iova[0],
@@ -2065,7 +2209,8 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 						 &req->swap.src_rect[0],
 						 &req->swap.dst_rect[0],
 						 drm_mode_vrefresh(mode),
-						 valid);
+						 valid, skip_settle,
+						 skip_settle ? primary_damage_px : 0);
 		} else {
 			iomfb_v27_blm_kick(dcp);
 		}
@@ -2080,6 +2225,8 @@ static void iomfb_v27_idle_invalidate_locked(struct apple_dcp *dcp,
 	dcp->v27_idle_gen++;
 	dcp->v27_idle_pending_valid = false;
 	dcp->v27_idle_template_valid = false;
+	dcp->v27_blm_skipped_area = 0;
+	dcp->v27_blm_needs_full_settle = false;
 	iomfb_v27_blm_detach_locked(dcp, refs);
 }
 
@@ -8274,7 +8421,7 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 			   struct drm_atomic_commit *commit)
 {
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
-	struct drm_plane_state *old_state, *new_state, *primary;
+	struct drm_plane_state *old_state, *new_state, *primary, *old_primary;
 	struct drm_framebuffer *fb;
 	struct drm_plane *plane;
 	bool detached = false;
@@ -8311,9 +8458,14 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 		in->iova[slot] = apple_state->iova;
 	}
 	primary = crtc->primary ? drm_atomic_get_new_plane_state(commit, crtc->primary) : NULL;
+	old_primary = crtc->primary ? drm_atomic_get_old_plane_state(commit, crtc->primary) : NULL;
 	in->primary_shown = primary && primary->crtc == crtc && primary->visible && primary->fb;
 	in->primary_only = crtc->primary &&
 			   !(crtc_state->plane_mask & ~drm_plane_mask(crtc->primary));
+	in->primary_subzone_damage =
+		in->primary_shown && in->primary_only &&
+		iomfb_v27_damage_is_subzone(crtc_state, old_primary, primary,
+					    &in->primary_damage_px);
 
 	drm_mode_copy(&in->mode, &crtc_state->mode);
 	drm_mode_copy(&in->phys_mode, dcp_crtc_phys_mode(crtc_state));
@@ -9142,6 +9294,7 @@ bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
 		transaction->backlight_reserved = true;
 		*brightness_update = 1;
 		*brightness_nits = dcp_nits_binary64(present.nits_q16);
+		iomfb_v27_blm_clear_pending_skip(dcp);
 	}
 	dcp->edr_present_sdr = present.nits_q16;
 	return true;
@@ -9869,6 +10022,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 	iomfb_reservation_drop_locked(atomic->resv);
 	atomic->resv = NULL;
 	if (!READ_ONCE(dcp->mode_state.valid) || !dcp->connector || !dcp->connector->connected) {
+		iomfb_v27_blm_mark_dirty(dcp);
 		iomfb_atomic_cursor(dcp, atomic, false);
 		schedule_work(&dcp->vblank_wq);
 		return;
@@ -9881,6 +10035,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 	}
 	atomic->scanout = iomfb_scanout_prepare_h17p(dcp, &atomic->input);
 	if (!atomic->scanout) {
+		iomfb_v27_blm_mark_dirty(dcp);
 		/* Only native26 admission refuses unexposed backing nonfatally. */
 		if (!dcp_is_ext26(dcp))
 			WRITE_ONCE(dcp->crashed, true);
@@ -9950,6 +10105,8 @@ static void iomfb_atomic_release(struct iomfb_transaction *transaction)
 			apple_cursor_resync_later(&dcp->crtc->base);
 		}
 	}
+	if (!transaction->completed || !transaction->shown)
+		iomfb_v27_blm_mark_dirty(atomic->dcp);
 	iomfb_scanout_put_h17p(atomic->dcp, atomic->scanout);
 	iomfb_atomic_input_put(&atomic->input);
 	drm_atomic_commit_put(atomic->state);
@@ -10239,6 +10396,7 @@ VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
 
 	if (READ_ONCE(dcp->iomfb.presentation_paused) ||
 	    READ_ONCE(dcp->iomfb.peer_paused)) {
+		iomfb_v27_blm_mark_dirty(dcp);
 		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
 		schedule_work(&dcp->vblank_wq);
 		return;
@@ -10280,11 +10438,13 @@ VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
 	atomic->cursor_seq = 0;
 	iomfb_atomic_release(&atomic->transaction);
 	if (ret == -EAGAIN) {
+		iomfb_v27_blm_mark_dirty(dcp);
 		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
 failed:
+	iomfb_v27_blm_mark_dirty(dcp);
 	iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
 	WRITE_ONCE(dcp->crashed, true);
 	schedule_work(&dcp->vblank_wq);
@@ -10390,6 +10550,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	 * flip without a swap; the restart re-commits the mode and the frame.
 	 */
 	if (dcp_hib_gated(dcp)) {
+		iomfb_v27_blm_mark_dirty(dcp);
 		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
 		schedule_work(&dcp->vblank_wq);
 		return;
