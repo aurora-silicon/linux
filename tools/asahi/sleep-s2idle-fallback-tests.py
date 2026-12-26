@@ -24,6 +24,10 @@ def main():
         "drop-no-platform",
         "fallback-any-error",
         "drop-precheck-priority",
+        "port-lock-waits",
+        "tunnel-lock-waits",
+        "contended-falls-back",
+        "ignore-deferred-end",
     ))
     args = parser.parse_args()
 
@@ -63,6 +67,7 @@ def main():
         function(acio, name)
         for name in (
             "apple_cio_sleep_removes_domains",
+            "apple_cio_pm_post_busy",
             "apple_cio_check_pcie_sleep",
             "apple_cio_pm_check_notify",
         )
@@ -83,6 +88,20 @@ def main():
         enter_fn = enter_fn.replace(old, "if (error && state == PM_SUSPEND_MEM) {")
     elif args.mutation == "drop-precheck-priority":
         check_prio = 20
+    elif args.mutation in ("port-lock-waits", "tunnel-lock-waits"):
+        lock = "lock" if args.mutation == "port-lock-waits" else "pcie_tunnel_lock"
+        old = f"scoped_cond_guard(mutex_try, return -EBUSY, &acio->{lock})"
+        assert acio_fns.count(old) == 1
+        acio_fns = acio_fns.replace(old, f"scoped_guard(mutex, &acio->{lock})")
+    elif args.mutation == "contended-falls-back":
+        old = "scoped_cond_guard(mutex_try, return -EBUSY, &acio->lock)"
+        assert acio_fns.count(old) == 1
+        acio_fns = acio_fns.replace(
+            old, old.replace("return -EBUSY", "{ pm_set_suspend_fallback_s2idle(); return -EBUSY; }"))
+    elif args.mutation == "ignore-deferred-end":
+        old = "\tif (apple_cio_pm_post_busy(acio))\n\t\treturn -EBUSY;\n"
+        assert acio_fns.count(old) == 1
+        acio_fns = acio_fns.replace(old, "")
 
     fixture = Path(__file__).with_suffix(".c").read_text()
     code = (

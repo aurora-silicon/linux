@@ -954,6 +954,7 @@ ASAHI_TESTS = {
     'cio-teardown-quiesce-tests.py': [(out(), PASS),
                                       (out() + ['--old-ref', 'f02aed54995d'], KILL)]
         + mutations('--mutation', ('shutdown-skips-dp-undo', 'undo-after-restart',
+                                   'shutdown-skips-pm-post', 'pm-post-after-undo',
                                    'reboot-skips-quiesce'), out()),
     'cio-wake-restart-tests.py': [(out('--output'), PASS)],
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
@@ -1829,7 +1830,9 @@ ASAHI_TESTS = {
     't8132-sleep-refuse-tests.py': [([], PASS)],
     'sleep-s2idle-fallback-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
-                                   'fallback-any-error', 'drop-precheck-priority'), []),
+                                   'fallback-any-error', 'drop-precheck-priority',
+                                   'port-lock-waits', 'tunnel-lock-waits',
+                                   'contended-falls-back', 'ignore-deferred-end'), []),
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
