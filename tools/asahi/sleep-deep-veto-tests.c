@@ -284,6 +284,17 @@ static int (*sep_pm_sleep)(void);
 static void (*sep_pm_wake)(void);
 static bool (*sep_pm_told)(void);
 static void (*sep_pm_shutdown)(void);
+static bool (*sep_pm_silent)(void);
+static DEFINE_MUTEX(sep_pm_silent_lock);
+static bool enclave_silent;
+
+/* The driver's answer is in its KUnit tests. An unbind waits for it on the lock. */
+static bool test_sep_silent(void)
+{
+	assert(sep_pm_silent_lock.held);
+	return enclave_silent;
+}
+
 static struct notifier_block sep_pm_nb, sep_reboot_nb;
 static int pm_notifier_err, reboot_notifier_err;
 static bool pm_notifier_registered, reboot_notifier_registered;
@@ -383,6 +394,7 @@ int main(void)
 	struct apple_rtkit rtk = { .running = true };
 	struct t8103_pmp m1 = { .rtk = &rtk };
 	struct device pmp_dev = { .name = "23bc00000.coprocessor", .drvdata = &m1 };
+	struct device sep = { .name = "242400000.sep" };
 	struct device port = { .name = "501ac0000.cio" };
 	struct apple_cio acio = { .current_cable_info = 0x1 };
 	struct apple_sleep s = { .soc = &other, .dev = &sleep_dev };
@@ -496,6 +508,20 @@ int main(void)
 	sep_pm_unregister();
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "enclave unregistered again: s2idle");
 	s.soc = &other;
+
+	/* An enclave that stopped answering would panic at the sleep request. */
+	assert(sep_pm_veto_register(&sep, test_sep_silent) == 0);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "enclave answers: deep");
+	enclave_silent = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "silent enclave: s2idle");
+	assert(strstr(logged, "deep sleep vetoed by 242400000.sep"));
+	enclave_silent = false;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "enclave answers again: deep");
+	enclave_silent = true;
+	sep_pm_veto_unregister();
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "driver leaving, enclave not asked: deep");
+	unbind(&sep);
+	assert(list_empty(&sleep_deep_vetoes) && !sep_pm_silent_lock.held);
 
 	/* A USB4 port asks its PCIe tunnel each time. */
 	port.drvdata = &acio;

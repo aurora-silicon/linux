@@ -68,6 +68,7 @@ impl SepData {
                 let retired = guard.retired_count();
                 drop(guard);
                 if op.expects_reply() {
+                    self.left_unanswered.store(true, Relaxed);
                     dev_warn_ratelimited!(
                         self.dev,
                         "control <- {}: no reply within {} ms; tag 0x{:02x} retired ({} retired in total)\n",
@@ -93,7 +94,10 @@ impl SepData {
 
     pub(crate) fn control_survey(&self) {
         for param in [0x00u8, 0x01, 0xff] {
-            let _ = self.control_request(&proto::op_nop(param));
+            let answered = matches!(self.control_request(&proto::op_nop(param)), Ok(Some(_)));
+            if param == 0 {
+                self.nop_answered.store(answered, Relaxed);
+            }
         }
 
         let _ = self.control_request(&proto::op_security_mode());
