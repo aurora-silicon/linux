@@ -68,6 +68,12 @@ def build_harness(mutation=None):
     assert 'Err(EBUSY) if state.running()' not in g14_src, (
         'dead Err(EBUSY) if state.running() branch remains in g14_v27_2.rs'
     )
+    # The harness stubs recover(): check here that work behind a stopped command gets its
+    # whole waits back.
+    recover = extract_item(g14_src, '    fn recover(&self, state: &mut State, error: Error, slot: i32) -> Result<bool> {')
+    restart = recover[recover.index('restart its clocks.'):recover.index('return Ok(true);')]
+    for wait in ('waiting_unlink = [None, None]', 'waiting_bind = None', 'waiting_ring = None'):
+        assert f'state.{wait};' in restart, f'recover() must reset state.{wait}'
 
     g14_consts = '\n'.join([
         extract_line(g14_src, 'const EP_DOORBELL:'),
@@ -220,6 +226,12 @@ def build_harness(mutation=None):
         old = 'let budget = usize::from(paired);'
         assert old in rt_methods['free_slots']
         rt_methods['free_slots'] = rt_methods['free_slots'].replace(old, 'let budget = 0;', 1)
+    elif mutation == 'unlink-deadline-while-busy':
+        old = 'g14_v27_2_abi::PoolAdmission::Settle | g14_v27_2_abi::PoolAdmission::Unlink\n                if own_busy != 0'
+        assert old in rt_methods['free_slots']
+        rt_methods['free_slots'] = rt_methods['free_slots'].replace(
+            old, 'g14_v27_2_abi::PoolAdmission::Settle if own_busy != 0', 1
+        )
     elif mutation == 'keep-unlink-wait-on-withdraw':
         old = '                state.drop_unlink_waits();\n'
         assert old in rt_methods['withdraw']
@@ -2458,6 +2470,41 @@ fn test_a_budget_does_not_inherit_the_other_deadline() {{
     assert!(matches!(rt.free_slots(s, 2), Ok(Some(_))), "late records do not fail the device");
 }}
 
+fn test_a_full_budget_waits_for_its_running_work() {{
+    // No slot is free while commands of the same kind run: their own timeouts bound the
+    // wait, so it neither rings doorbells nor runs into the unlink deadline.
+    let render_cap = g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+    let compute_cap = POOL_SLOTS - render_cap;
+    let render_mask = ((1u64 << render_cap) - 1) << compute_cap;
+    for (count, own_mask) in [(1, (1u64 << compute_cap) - 1), (2, render_mask)] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        s.render_slots = render_mask;
+        // Two slots run, the rest of the budget is linked.
+        s.busy = own_mask & (own_mask >> 2) ^ own_mask;
+        assert_eq!(s.busy.count_ones(), 2);
+        s.pool.registered_mask = own_mask & !s.busy;
+        for _ in 0..3 {{
+            assert!(matches!(rt.free_slots(s, count), Ok(None)));
+            advance_ms(COMMAND_TIMEOUT_MS - 1);
+        }}
+        assert!(s.peer.kicks.is_empty(), "nothing to kick while own work runs");
+        assert!(s.waiting_unlink.iter().all(|wait| wait.is_none()));
+
+        // The work has retired, but its slots stay linked: the deadline starts now.
+        s.pool.registered_mask = own_mask;
+        s.busy = 0;
+        assert!(matches!(rt.free_slots(s, count), Ok(None)));
+        assert!(!s.peer.kicks.is_empty());
+        advance_ms(COMMAND_TIMEOUT_MS - 1);
+        assert!(matches!(rt.free_slots(s, count), Ok(None)));
+        advance_ms(1);
+        assert_eq!(rt.free_slots(s, count).err(), Some(ETIMEDOUT));
+    }}
+}}
+
 fn test_unlink_deadline_ends_with_its_last_waiting_command() {{
     // The waiting command leaves the queue unpublished while work of the other kind stays
     // pending. The next command of its kind gets a full deadline of its own.
@@ -2499,6 +2546,7 @@ fn test_unlink_deadline_ends_with_its_last_waiting_command() {{
 fn main() {{
     test_taking_slots_leaves_the_other_budget_deadline_alone();
     test_a_budget_does_not_inherit_the_other_deadline();
+    test_a_full_budget_waits_for_its_running_work();
     test_unlink_deadline_ends_with_its_last_waiting_command();
     test_pmp_floor_follows_work_in_flight();
     test_last_free_pool_slot_waits_for_the_rest_to_settle();
@@ -2525,7 +2573,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 28 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 29 cases passed");
 }}
 '''
 

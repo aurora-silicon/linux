@@ -1544,7 +1544,9 @@ impl Runtime {
                 state.waiting_unlink[budget] = None;
                 return Ok(Some(slots));
             }
-            g14_v27_2_abi::PoolAdmission::Settle if own_busy != 0 => {
+            g14_v27_2_abi::PoolAdmission::Settle | g14_v27_2_abi::PoolAdmission::Unlink
+                if own_busy != 0 =>
+            {
                 // Running work retires and notifies; its own command timeout bounds it.
                 state.waiting_unlink[budget] = None;
                 self.notify.retry();
@@ -2405,6 +2407,7 @@ impl Runtime {
                     state.recoveries += 1;
                     // Work behind the stopped command waited out the recovery: restart its clocks.
                     let now = Instant::now();
+                    state.waiting_unlink = [None, None];
                     state.waiting_bind = None;
                     state.waiting_ring = None;
                     for flight in state.inflight.iter_mut() { flight.started = now; }
