@@ -27,6 +27,7 @@
 #include <linux/zswap.h>
 #include <linux/swap_ops.h>
 #include <linux/mutex.h>
+#include "internal.h"
 #include "swap.h"
 #include "swap_table.h"
 
@@ -527,46 +528,63 @@ static bool swap_read_folio_zeromap(struct folio *folio)
 	return true;
 }
 
-void swap_read_folio(struct swap_io_ctx *ctx, struct folio *folio)
+void swap_read_folio(struct swap_io_ctx *ctx, struct folio *folio, void *shadow)
 {
 	struct swap_info_struct *sis = __swap_entry_to_info(folio->swap);
 	bool synchronous = sis->flags & SWP_SYNCHRONOUS_IO;
-	bool workingset = folio_test_workingset(folio);
+	bool workingset;
 	unsigned long pflags;
 	bool in_thrashing;
+	int ret;
 
 	VM_BUG_ON_FOLIO(!folio_test_swapcache(folio) && !synchronous, folio);
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 	VM_BUG_ON_FOLIO(folio_test_uptodate(folio), folio);
+
+	delayacct_swapin_start();
+
+	if (swap_read_folio_zeromap(folio)) {
+		if (shadow && folio_test_uptodate(folio))
+			workingset_refault_in_ram(folio, shadow);
+		folio_add_lru(folio);
+		folio_unlock(folio);
+		goto finish;
+	}
+
+	ret = zswap_load(folio);
+	if (ret != -ENOENT) {
+		if (!ret && shadow)
+			workingset_refault_in_ram(folio, shadow);
+		folio_add_lru(folio);
+		folio_unlock(folio);
+		goto finish;
+	}
+
+	if (shadow)
+		workingset_refault(folio, shadow);
+	folio_add_lru(folio);
 
 	/*
 	 * Count submission time as memory stall and delay. When the device
 	 * is congested, or the submitting cgroup IO-throttled, submission
 	 * can be a significant part of overall IO time.
 	 */
+	workingset = folio_test_workingset(folio);
 	if (workingset) {
 		delayacct_thrashing_start(&in_thrashing);
 		psi_memstall_enter(&pflags);
 	}
-	delayacct_swapin_start();
-
-	if (swap_read_folio_zeromap(folio)) {
-		folio_unlock(folio);
-		goto finish;
-	}
-
-	if (zswap_load(folio) != -ENOENT)
-		goto finish;
 
 	/* We have to read from slower devices. Increase zswap protection. */
 	zswap_folio_swapin(folio);
 	swap_add_folio(ctx, folio, READ);
 
-finish:
 	if (workingset) {
 		delayacct_thrashing_end(&in_thrashing);
 		psi_memstall_leave(&pflags);
 	}
+
+finish:
 	delayacct_swapin_end();
 }
 

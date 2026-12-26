@@ -65,7 +65,13 @@ void workingset_age_nonresident(struct lruvec *lruvec, unsigned long nr_pages);
 void *workingset_eviction(struct folio *folio,
 			  struct mem_cgroup *target_memcg);
 void workingset_refault(struct folio *folio, void *shadow);
+void workingset_refault_in_ram(struct folio *folio, void *shadow);
 void workingset_activation(struct folio *folio);
+
+#if IS_ENABLED(CONFIG_KUNIT) && defined(CONFIG_LRU_GEN)
+int get_type_to_scan(struct lruvec *lruvec, int swappiness);
+long lru_gen_in_ram_refault_credit(struct lru_gen_folio *lrugen, long delta);
+#endif
 
 /* mm/folio.c */
 void folio_add_lru_vma(struct folio *folio, struct vm_area_struct *vma);

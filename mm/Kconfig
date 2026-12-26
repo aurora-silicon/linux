@@ -1531,6 +1531,17 @@ config LAZY_MMU_MODE_KUNIT_TEST
 
 	  If unsure, say N.
 
+config ZSWAP_MGLRU_KUNIT_TEST
+	tristate "KUnit tests for MGLRU and zswap reclaim helpers" if !KUNIT_ALL_TESTS
+	depends on KUNIT && LRU_GEN && ZSWAP
+	default KUNIT_ALL_TESTS
+	help
+	  Enable this option to run KUnit tests for MGLRU high-swappiness
+	  cold-start selection, in-RAM swap refault discounting, and zswap
+	  entry presence checks.
+
+	  If unsure, say N.
+
 config ARCH_HAS_CHECK_WX
 	bool
 

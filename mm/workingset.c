@@ -15,6 +15,7 @@
 #include <linux/swap.h>
 #include <linux/dax.h>
 #include <linux/fs.h>
+#include <kunit/visibility.h>
 #include <linux/mm.h>
 #include "swap_table.h"
 #include "internal.h"
@@ -289,7 +290,28 @@ static bool lru_gen_test_recent(void *shadow, struct lruvec **lruvec,
 	return abs_diff(max_seq, *token >> LRU_REFS_WIDTH) < MAX_NR_GENS;
 }
 
-static void lru_gen_refault(struct folio *folio, void *shadow)
+/*
+ * In-RAM swap-ins (zswap decompression, swap zeromap) cost microseconds
+ * rather than disk I/O latency. Discount their weight in MGLRU's PID
+ * refault controller by 1/16 so compressing cold anon into RAM does not
+ * make MGLRU protect anon as aggressively as disk-backed swap, while
+ * heavy in-RAM thrashing still feeds back to reclaim stale file cache.
+ */
+#define WORKINGSET_IN_RAM_REFAULT_SHIFT	4
+
+VISIBLE_IF_KUNIT long lru_gen_in_ram_refault_credit(struct lru_gen_folio *lrugen,
+						    long delta)
+{
+	unsigned long mask = BIT(WORKINGSET_IN_RAM_REFAULT_SHIFT) - 1;
+	unsigned long prev;
+
+	prev = (unsigned long)atomic_long_fetch_add_relaxed(delta,
+							    &lrugen->in_ram_refaults);
+	return ((prev & mask) + delta) >> WORKINGSET_IN_RAM_REFAULT_SHIFT;
+}
+EXPORT_SYMBOL_IF_KUNIT(lru_gen_in_ram_refault_credit);
+
+static void lru_gen_refault(struct folio *folio, void *shadow, bool in_ram)
 {
 	bool recent;
 	int hist, tier, refs;
@@ -299,6 +321,7 @@ static void lru_gen_refault(struct folio *folio, void *shadow)
 	struct lru_gen_folio *lrugen;
 	int type = folio_is_file_lru(folio);
 	int delta = folio_nr_pages(folio);
+	long credit;
 
 	rcu_read_lock();
 
@@ -317,7 +340,9 @@ static void lru_gen_refault(struct folio *folio, void *shadow)
 	refs = (token & (BIT(LRU_REFS_WIDTH) - 1)) + 1;
 	tier = lru_tier_from_refs(refs, workingset);
 
-	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
+	credit = in_ram ? lru_gen_in_ram_refault_credit(lrugen, delta) : delta;
+	if (credit)
+		atomic_long_add(credit, &lrugen->refaulted[hist][type][tier]);
 
 	if (workingset) {
 		/*
@@ -347,7 +372,7 @@ static bool lru_gen_test_recent(void *shadow, struct lruvec **lruvec,
 	return false;
 }
 
-static void lru_gen_refault(struct folio *folio, void *shadow)
+static void lru_gen_refault(struct folio *folio, void *shadow, bool in_ram)
 {
 }
 
@@ -536,16 +561,7 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
 	return refault_distance <= workingset_size;
 }
 
-/**
- * workingset_refault - Evaluate the refault of a previously evicted folio.
- * @folio: The freshly allocated replacement folio.
- * @shadow: Shadow entry of the evicted folio.
- *
- * Calculates and evaluates the refault distance of the previously
- * evicted folio in the context of the node and the memcg whose memory
- * pressure caused the eviction.
- */
-void workingset_refault(struct folio *folio, void *shadow)
+static void __workingset_refault(struct folio *folio, void *shadow, bool in_ram)
 {
 	bool file = folio_is_file_lru(folio);
 	struct mem_cgroup *memcg;
@@ -556,7 +572,7 @@ void workingset_refault(struct folio *folio, void *shadow)
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 
 	if (lru_gen_enabled()) {
-		lru_gen_refault(folio, shadow);
+		lru_gen_refault(folio, shadow, in_ram);
 		return;
 	}
 
@@ -588,6 +604,35 @@ void workingset_refault(struct folio *folio, void *shadow)
 	}
 out:
 	mem_cgroup_put(memcg);
+}
+
+/**
+ * workingset_refault - Evaluate the refault of a previously evicted folio.
+ * @folio: The freshly allocated replacement folio.
+ * @shadow: Shadow entry of the evicted folio.
+ *
+ * Calculates and evaluates the refault distance of the previously
+ * evicted folio in the context of the node and the memcg whose memory
+ * pressure caused the eviction.
+ */
+void workingset_refault(struct folio *folio, void *shadow)
+{
+	__workingset_refault(folio, shadow, false);
+}
+
+/**
+ * workingset_refault_in_ram - Evaluate an in-RAM swap refault.
+ * @folio: The freshly allocated replacement folio.
+ * @shadow: Shadow entry of the evicted folio.
+ *
+ * Like workingset_refault(), but for swap-ins satisfied without backing
+ * storage I/O (such as zswap decompression or the swap zeromap). Under
+ * MGLRU, refault pressure in the PID controller is discounted while
+ * preserving active/workingset promotion and userspace counters.
+ */
+void workingset_refault_in_ram(struct folio *folio, void *shadow)
+{
+	__workingset_refault(folio, shadow, true);
 }
 
 /**

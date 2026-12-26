@@ -50,6 +50,7 @@
 #include <linux/printk.h>
 #include <linux/dax.h>
 #include <linux/psi.h>
+#include <kunit/visibility.h>
 #include <linux/pagewalk.h>
 #include <linux/shmem_fs.h>
 #include <linux/ctype.h>
@@ -5054,7 +5055,7 @@ static int get_tier_idx(struct lruvec *lruvec, int type)
 	return tier - 1;
 }
 
-static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
+VISIBLE_IF_KUNIT int get_type_to_scan(struct lruvec *lruvec, int swappiness)
 {
 	struct ctrl_pos sp, pv;
 
@@ -5065,15 +5066,28 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
 		return LRU_GEN_ANON;
 	/*
 	 * Compare the sum of all tiers of anon with that of file to determine
-	 * which type to scan.
+	 * which type to scan. When swappiness > MAX_SWAPPINESS / 2, make anon
+	 * the process variable so cold start (fewer than MIN_LRU_BATCH
+	 * refaults) scans anon first instead of evicting clean file cache
+	 * before anon has been tried.
 	 */
+	if (swappiness > MAX_SWAPPINESS / 2) {
+		read_ctrl_pos(lruvec, LRU_GEN_FILE, LRU_TIER_MIN, LRU_TIER_MAX,
+			      MAX_SWAPPINESS - swappiness, &sp);
+		read_ctrl_pos(lruvec, LRU_GEN_ANON, LRU_TIER_MIN, LRU_TIER_MAX,
+			      swappiness, &pv);
+
+		return positive_ctrl_err(&sp, &pv) ? LRU_GEN_ANON : LRU_GEN_FILE;
+	}
+
 	read_ctrl_pos(lruvec, LRU_GEN_ANON, LRU_TIER_MIN, LRU_TIER_MAX,
 		      swappiness, &sp);
 	read_ctrl_pos(lruvec, LRU_GEN_FILE, LRU_TIER_MIN, LRU_TIER_MAX,
 		      MAX_SWAPPINESS - swappiness, &pv);
 
-	return positive_ctrl_err(&sp, &pv);
+	return positive_ctrl_err(&sp, &pv) ? LRU_GEN_FILE : LRU_GEN_ANON;
 }
+EXPORT_SYMBOL_IF_KUNIT(get_type_to_scan);
 
 static inline bool is_single_type_reclaim(int swappiness)
 {

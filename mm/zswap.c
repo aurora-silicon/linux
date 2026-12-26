@@ -32,11 +32,13 @@
 #include <linux/page-flags.h>
 #include <linux/swapops.h>
 #include <linux/writeback.h>
+#include <linux/blkdev.h>
 #include <linux/pagemap.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <linux/list_lru.h>
 #include <linux/zsmalloc.h>
+#include <kunit/visibility.h>
 
 #include "swap.h"
 #include "internal.h"
@@ -1003,14 +1005,14 @@ static bool zswap_decompress(struct zswap_entry *entry, struct folio *folio)
  * freed.
  */
 static int zswap_writeback_entry(struct zswap_entry *entry,
-				 swp_entry_t swpentry)
+				 swp_entry_t swpentry,
+				 struct swap_io_ctx *io_ctx)
 {
 	struct xarray *tree;
 	pgoff_t offset = swp_offset(swpentry);
 	struct folio *folio;
 	struct mempolicy *mpol;
 	struct swap_info_struct *si;
-	struct swap_io_ctx ctx = {};
 	int ret = 0;
 
 	/* try to allocate swap cache folio */
@@ -1019,8 +1021,30 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
 		return -ENOENT;
 
 	mpol = get_task_policy(current);
-	folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL, BIT(0), NULL, mpol,
-					 NO_INTERLEAVE_INDEX);
+	/*
+	 * Pending folios in @io_ctx are already marked PG_writeback and
+	 * unlocked above the block layer, so blk_schedule_flush_plug() will
+	 * not flush them if a blocking allocation enters reclaim. Try a
+	 * non-blocking allocation first and flush @io_ctx before falling
+	 * back to GFP_KERNEL.
+	 */
+	if (io_ctx->sio) {
+		folio = __swap_cache_alloc_folio(swpentry,
+						 GFP_NOWAIT | __GFP_NOWARN,
+						 BIT(0), NULL, mpol,
+						 NO_INTERLEAVE_INDEX, NULL);
+		if (folio == ERR_PTR(-ENOMEM)) {
+			swap_write_submit(io_ctx);
+			folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL,
+							 BIT(0), NULL, mpol,
+							 NO_INTERLEAVE_INDEX,
+							 NULL);
+		}
+	} else {
+		folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL, BIT(0),
+						 NULL, mpol,
+						 NO_INTERLEAVE_INDEX, NULL);
+	}
 	put_swap_device(si);
 
 	/*
@@ -1082,8 +1106,7 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
 	folio_put(folio);
 
 	/* start writeback */
-	__swap_writeout(&ctx, folio);
-	swap_write_submit(&ctx);
+	__swap_writeout(io_ctx, folio);
 
 	return 0;
 
@@ -1119,11 +1142,17 @@ err:
  *    can expect from writeback. We scale down the number of objects available
  *    for reclaim by this ratio.
  */
+struct zswap_shrink_ctx {
+	struct swap_io_ctx io_ctx;
+	bool stop_on_swapcache;
+	bool encountered_page_in_swapcache;
+};
+
 static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_one *l,
 				       void *arg)
 {
 	struct zswap_entry *entry = container_of(item, struct zswap_entry, lru);
-	bool *encountered_page_in_swapcache = (bool *)arg;
+	struct zswap_shrink_ctx *ctx = arg;
 	swp_entry_t swpentry;
 	enum lru_status ret = LRU_REMOVED_RETRY;
 	int writeback_result;
@@ -1178,7 +1207,7 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
 	 */
 	spin_unlock(&l->lock);
 
-	writeback_result = zswap_writeback_entry(entry, swpentry);
+	writeback_result = zswap_writeback_entry(entry, swpentry, &ctx->io_ctx);
 
 	if (writeback_result) {
 		zswap_reject_reclaim_fail++;
@@ -1189,9 +1218,9 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
 		 * into the warmer region. We should terminate shrinking (if we're in the dynamic
 		 * shrinker context).
 		 */
-		if (writeback_result == -EEXIST && encountered_page_in_swapcache) {
+		if (writeback_result == -EEXIST && ctx->stop_on_swapcache) {
 			ret = LRU_STOP;
-			*encountered_page_in_swapcache = true;
+			ctx->encountered_page_in_swapcache = true;
 		}
 	} else {
 		zswap_written_back_pages++;
@@ -1203,8 +1232,11 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
 static unsigned long zswap_shrinker_scan(struct shrinker *shrinker,
 		struct shrink_control *sc)
 {
+	struct zswap_shrink_ctx shrink_ctx = {
+		.stop_on_swapcache = true,
+	};
+	struct blk_plug plug;
 	unsigned long shrink_ret;
-	bool encountered_page_in_swapcache = false;
 
 	if (!zswap_shrinker_enabled ||
 			!mem_cgroup_zswap_writeback_enabled(sc->memcg)) {
@@ -1212,10 +1244,13 @@ static unsigned long zswap_shrinker_scan(struct shrinker *shrinker,
 		return SHRINK_STOP;
 	}
 
+	blk_start_plug(&plug);
 	shrink_ret = list_lru_shrink_walk(&zswap_list_lru, sc, &shrink_memcg_cb,
-		&encountered_page_in_swapcache);
+					  &shrink_ctx);
+	swap_write_submit(&shrink_ctx.io_ctx);
+	blk_finish_plug(&plug);
 
-	if (encountered_page_in_swapcache)
+	if (shrink_ctx.encountered_page_in_swapcache)
 		return SHRINK_STOP;
 
 	return shrink_ret ? shrink_ret : SHRINK_STOP;
@@ -1319,6 +1354,8 @@ static struct shrinker *zswap_alloc_shrinker(void)
  */
 static int shrink_memcg(struct mem_cgroup *memcg)
 {
+	struct zswap_shrink_ctx shrink_ctx = {};
+	struct blk_plug plug;
 	int nid, shrunk = 0, scanned = 0;
 
 	if (!mem_cgroup_zswap_writeback_enabled(memcg))
@@ -1331,13 +1368,17 @@ static int shrink_memcg(struct mem_cgroup *memcg)
 	if (memcg && !mem_cgroup_online(memcg))
 		return -ENOENT;
 
+	blk_start_plug(&plug);
 	for_each_node_state(nid, N_NORMAL_MEMORY) {
 		unsigned long nr_to_walk = SWAP_CLUSTER_MAX;
 
 		shrunk += list_lru_walk_one(&zswap_list_lru, nid, memcg,
-					    &shrink_memcg_cb, NULL, &nr_to_walk);
+					    &shrink_memcg_cb, &shrink_ctx,
+					    &nr_to_walk);
 		scanned += SWAP_CLUSTER_MAX - nr_to_walk;
 	}
+	swap_write_submit(&shrink_ctx.io_ctx);
+	blk_finish_plug(&plug);
 
 	/* Nothing was scanned: every LRU under @memcg was empty. */
 	if (!scanned)
@@ -1597,6 +1638,38 @@ check_old:
 }
 
 /**
+ * zswap_entry_present() - check whether a swap entry is currently in zswap
+ * @swp: swap entry to test
+ *
+ * Lockless hint used to skip speculative swap-in readahead when an entry is
+ * already cached in RAM. The result may race with concurrent invalidation or
+ * writeback, so callers must only use it as a non-authoritative hint.
+ *
+ * Context: Caller must keep the swap device pinned (e.g. via get_swap_device()).
+ * Return: true if an entry is present in the zswap tree for @swp.
+ */
+bool zswap_entry_present(swp_entry_t swp)
+{
+	unsigned int type = swp_type(swp);
+	pgoff_t offset = swp_offset(swp);
+	unsigned int idx = offset >> ZSWAP_ADDRESS_SPACE_SHIFT;
+	struct xarray *trees;
+
+	if (zswap_never_enabled())
+		return false;
+
+	if (unlikely(type >= MAX_SWAPFILES))
+		return false;
+
+	trees = READ_ONCE(zswap_trees[type]);
+	if (unlikely(!trees || idx >= READ_ONCE(nr_zswap_trees[type])))
+		return false;
+
+	return xa_load(&trees[idx], offset);
+}
+EXPORT_SYMBOL_IF_KUNIT(zswap_entry_present);
+
+/**
  * zswap_is_present() - is any slot in [entry, entry + nr) in zswap?
  * @entry: base swap entry of the range
  * @nr: number of contiguous slots to check
@@ -1626,18 +1699,19 @@ static bool zswap_is_present(swp_entry_t entry, unsigned int nr)
  * zswap_load() - load a folio from zswap
  * @folio: folio to load
  *
- * Return: 0 on success, with the folio unlocked and marked up-to-date, or one
- * of the following error codes:
+ * The folio remains locked on all return paths; the caller is responsible for
+ * unlocking it after handling refault accounting and LRU insertion.
+ *
+ * Return: 0 on success, with the folio marked up-to-date, or one of the
+ * following error codes:
  *
  *  -EIO: if the swapped out content was in zswap but could not be handed
  *  back, either because decompression failed or because a slot in a
  *  large-folio range is still in zswap and zswap cannot reconstruct a large
- *  folio from per-page entries. The folio is unlocked, but NOT marked
- *  up-to-date, so that an IO error is emitted (e.g. do_swap_page() will
- *  SIGBUS).
+ *  folio from per-page entries. The folio is NOT marked up-to-date, so that
+ *  an IO error is emitted (e.g. do_swap_page() will SIGBUS).
  *
- *  -ENOENT: if the swapped out content was not in zswap. The folio remains
- *  locked on return.
+ *  -ENOENT: if the swapped out content was not in zswap.
  */
 int zswap_load(struct folio *folio)
 {
@@ -1660,10 +1734,8 @@ int zswap_load(struct folio *folio)
 	 */
 	if (folio_test_large(folio)) {
 		if (WARN_ON_ONCE(zswap_is_present(swp,
-						  folio_nr_pages(folio)))) {
-			folio_unlock(folio);
+						  folio_nr_pages(folio))))
 			return -EIO;
-		}
 		return -ENOENT;
 	}
 
@@ -1671,10 +1743,8 @@ int zswap_load(struct folio *folio)
 	if (!entry)
 		return -ENOENT;
 
-	if (!zswap_decompress(entry, folio)) {
-		folio_unlock(folio);
+	if (!zswap_decompress(entry, folio))
 		return -EIO;
-	}
 
 	folio_mark_uptodate(folio);
 
@@ -1693,7 +1763,6 @@ int zswap_load(struct folio *folio)
 	xa_erase(tree, offset);
 	zswap_entry_free(entry);
 
-	folio_unlock(folio);
 	return 0;
 }
 
