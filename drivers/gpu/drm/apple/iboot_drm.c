@@ -2446,6 +2446,8 @@ static void iboot_test_hdmi_irq_hpd_confirm(struct kunit *test)
 	ib->nr_cmodes = 1;
 	st->hpd_reads = 0;
 	st->irq_hpd_waits = 0;
+	st->dptx_disconnects = 0;
+	st->phy_deactivates = 0;
 	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
 			connector_status_disconnected);
 	KUNIT_EXPECT_EQ(test, st->hpd_reads, 2U);
