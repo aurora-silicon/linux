@@ -384,6 +384,7 @@
 /* Native radio sleep recovery needs CLKREQ# (ADT pci-bridge0 function-clkreq 0xa0). */
 &port00 {
 	clkreq-gpios = <&pinctrl_ap 160 GPIO_ACTIVE_LOW>;
+	supports-clkreq;
 };
 
 /*
