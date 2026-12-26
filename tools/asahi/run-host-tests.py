@@ -556,6 +556,11 @@ ASAHI_TESTS = {
             'lower-domain-on-s2idle-while-held',
         ), out()),
     't8122-apcie-wake-tests.py': [([], PASS)],
+    't8122-apcie-wake-retry-tests.py': [([], PASS)]
+        + mutations('--mutation', ('one-try', 'drop-port0-error',
+                                   'keep-phy-domain', 'keep-port-domain',
+                                   'undo-without-clock',
+                                   'fail-the-other-ports'), []),
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'm3-batch-select-tests.py': [(out(), PASS),
