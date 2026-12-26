@@ -60,6 +60,18 @@ bool persistent_storage(const char *path)
 		complain("%s: cannot check filesystem: %s", path, strerror(errno));
 		return false;
 	}
+#ifdef AURORA_SEP_LUKS_MOCK
+	/* Container runners may only have overlayfs. Model the test's boot
+	 * mount there, keeping the storage guard for all other paths.
+	 */
+	if (fs.f_type == OVERLAYFS_SUPER_MAGIC) {
+		const char *boot = getenv("AURORA_TEST_OVERLAY_BOOT");
+		size_t len = boot ? strlen(boot) : 0;
+
+		if (len && !strncmp(path, boot, len) && (!path[len] || path[len] == '/'))
+			return true;
+	}
+#endif
 	if (fs.f_type == TMPFS_MAGIC || fs.f_type == RAMFS_MAGIC ||
 	    fs.f_type == OVERLAYFS_SUPER_MAGIC) {
 		complain("%s: refusing volatile storage for recovery files", path);
