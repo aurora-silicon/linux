@@ -11553,10 +11553,13 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * T8142 and T6041 run firmware 27 outside the H17G profile and blend
  * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
- * and cyans black on the panel): their primaries offer alpha formats only.
- * The T6050 panel blends it as alpha too but offers XRGB: the K114s blend
- * CRC of X = 0 is opaque black (linux#4453). These are the DCPs that send
- * the opaque-X property (iomfb_v27_opaque_x_id()).
+ * and cyans black on the panel): their primaries offer alpha formats only
+ * unless the opaque-X property is verified for the build
+ * (iomfb_v27_opaque_x_offers_xrgb()). The T6050 panel blends it as alpha too
+ * but offers XRGB: the K114s blend CRC of X = 0 is opaque black (linux#4453).
+ * The T8140 panel (J700, linux#8625) keeps offering XRGB and takes the
+ * property too. These are the DCPs that send the opaque-X property
+ * (iomfb_v27_opaque_x_id()).
  */
 VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 					 enum dcp_firmware_version fw_compat)
@@ -19460,6 +19463,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140 = {
 	.s2r_layout = &dcp_s2r_t8140,
 	.supports_interchange = true,
 	.surface_element_geometry = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 /* Separate from the established internal-panel H17P profile. */
