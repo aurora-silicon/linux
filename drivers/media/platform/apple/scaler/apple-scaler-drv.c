@@ -99,6 +99,7 @@ struct apple_scaler_variant {
 	bool msr20;
 	bool fw_fronted;
 	bool postoffice_mbox;
+	bool stay_on;		/* keep the engine powered once it has run a job */
 	const char *fw_name;
 	const struct msr23_wr *powerup;
 	unsigned int num_powerup;
@@ -633,8 +634,8 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 	}
 	if (asc->variant->fw_fronted) {
 		/* the builder's range: even sizes, 64 to 4096 */
-		w = clamp_t(u32, ALIGN(w, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
-		h = clamp_t(u32, ALIGN(h, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
+		w = ALIGN(clamp_t(u32, w, MSR23_MIN_SIZE, MSR23_MAX_WIDTH), 2);
+		h = ALIGN(clamp_t(u32, h, MSR23_MIN_SIZE, MSR23_MAX_WIDTH), 2);
 	} else if (ref && (f->lossless || (rf && rf->lossless))) {
 		w = ref->width;
 		h = ref->height;
@@ -647,8 +648,8 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 			h = clamp(h, DIV_ROUND_UP(ref->height, ASC_MAX_SCALE),
 				  ref->height * ASC_MAX_SCALE);
 		}
-		w = clamp_t(u32, ALIGN(w, f->hsub), ASC_MIN_SIZE, ASC_MAX_SIZE);
-		h = clamp_t(u32, ALIGN(h, f->vsub), ASC_MIN_SIZE, ASC_MAX_SIZE);
+		w = ALIGN(clamp_t(u32, w, ASC_MIN_SIZE, ASC_MAX_SIZE), f->hsub);
+		h = ALIGN(clamp_t(u32, h, ASC_MIN_SIZE, ASC_MAX_SIZE), f->vsub);
 	}
 
 	memset(pix, 0, sizeof(*pix));
@@ -964,12 +965,14 @@ static int asc_s_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selecti
 		return -EINVAL;
 	/* even: round outwards, or inwards when only V4L2_SEL_FLAG_LE is set */
 	le = (s->flags & (V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE)) == V4L2_SEL_FLAG_LE;
-	r.width = clamp_t(u32, le ? ALIGN_DOWN(s->r.width, 2) : ALIGN(s->r.width, 2),
-			  MSR23_MIN_SIZE, pix->width);
-	r.height = clamp_t(u32, le ? ALIGN_DOWN(s->r.height, 2) : ALIGN(s->r.height, 2),
-			   MSR23_MIN_SIZE, pix->height);
-	r.left = clamp_t(s32, le ? ALIGN(s->r.left, 2) : s->r.left & ~1, 0, pix->width - r.width);
-	r.top = clamp_t(s32, le ? ALIGN(s->r.top, 2) : s->r.top & ~1, 0, pix->height - r.height);
+	r.width = clamp_t(u32, s->r.width, MSR23_MIN_SIZE, pix->width);
+	r.width = le ? ALIGN_DOWN(r.width, 2) : ALIGN(r.width, 2);
+	r.height = clamp_t(u32, s->r.height, MSR23_MIN_SIZE, pix->height);
+	r.height = le ? ALIGN_DOWN(r.height, 2) : ALIGN(r.height, 2);
+	r.left = clamp_t(s32, s->r.left, 0, pix->width - r.width);
+	r.left = le ? ALIGN(r.left, 2) : ALIGN_DOWN(r.left, 2);
+	r.top = clamp_t(s32, s->r.top, 0, pix->height - r.height);
+	r.top = le ? ALIGN(r.top, 2) : ALIGN_DOWN(r.top, 2);
 	streaming = vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
 		    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
 	if (streaming) {
@@ -1397,6 +1400,7 @@ VISIBLE_IF_KUNIT int asc_runtime_resume(struct device *dev)
 EXPORT_SYMBOL_IF_KUNIT(asc_runtime_resume);
 
 static void msr23_flush_work(struct msr23 *m);
+static void msr23_unhold(struct msr23 *m);
 
 VISIBLE_IF_KUNIT int asc_force_suspend(struct device *dev)
 {
@@ -1414,8 +1418,11 @@ VISIBLE_IF_KUNIT int asc_suspend(struct device *dev)
 	if (asc->m2m_dev)
 		v4l2_m2m_suspend(asc->m2m_dev);
 	cancel_delayed_work_sync(&asc->watchdog);
-	if (asc->msr)
+	if (asc->msr) {
 		msr23_flush_work(asc->msr);
+		/* Nothing to resume at the wake: the next job turns it on. */
+		msr23_unhold(asc->msr);
+	}
 	if (asc->perf_dev)
 		pm_runtime_suspend(asc->perf_dev);
 	ret = asc_force_suspend(dev);
@@ -1690,6 +1697,7 @@ struct msr23 {
 	bool window;		/* IOVAs are inside the 1 << 40 window */
 	bool probed;		/* probe bring-up finished; runtime resume restarts the core */
 	bool started;		/* core is powered up and S3 saw LIVE/STAR */
+	bool held;		/* stay_on: a runtime PM reference is held between jobs */
 	u64 ring_wptr, sts_rptr;
 	u32 seq;
 	u32 last_hw_us;
@@ -2562,6 +2570,28 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_run);
 
+/*
+ * On T6050 the ASE core domain does not always come back after a power-off, and
+ * the job that needed it ends with an error. Why is not known. So let a job
+ * switch it on once, and off again only for a system sleep, for unbind, or to
+ * restart a core that failed.
+ */
+static void msr23_hold(struct msr23 *m)
+{
+	if (m->asc->variant->stay_on && !m->held) {
+		pm_runtime_get_noresume(m->dev);
+		m->held = true;
+	}
+}
+
+static void msr23_unhold(struct msr23 *m)
+{
+	if (m->held) {
+		m->held = false;
+		pm_runtime_put_noidle(m->dev);
+	}
+}
+
 static void msr23_work(struct work_struct *work)
 {
 	struct msr23 *m = container_of(work, struct msr23, work);
@@ -2624,9 +2654,11 @@ put_suspend:
 		 * Core is out of service (restart failed or job aborted/timed out):
 		 * power off synchronously before handing buffers back.
 		 */
+		msr23_unhold(m);
 		pm_runtime_put_sync_suspend(m->dev);
 		powered_off = true;
 	} else {
+		msr23_hold(m);
 		pm_runtime_mark_last_busy(m->dev);
 	}
 
@@ -2914,6 +2946,7 @@ VISIBLE_IF_KUNIT void asc_unbind(struct apple_scaler *asc)
 	cancel_delayed_work_sync(&asc->watchdog);
 	if (asc->msr) {
 		cancel_work_sync(&asc->msr->work);
+		msr23_unhold(asc->msr);
 		pm_runtime_dont_use_autosuspend(asc->dev);
 		pm_runtime_suspend(asc->dev);
 	}
@@ -3275,6 +3308,20 @@ static const struct apple_scaler_variant asc_kunit_fw_variant = {
 	.fw_fronted = true,
 };
 
+static const struct apple_scaler_variant asc_kunit_stay_on_variant = {
+	.hw_version = 24,
+	.num_reg = 10,
+	.msr20 = true,
+	.fw_fronted = true,
+	.stay_on = true,
+};
+
+void asc_kunit_stay_on(struct apple_scaler *asc)
+{
+	asc->variant = &asc_kunit_stay_on_variant;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_stay_on);
+
 struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
 					 struct v4l2_m2m_dev *m2m_dev,
 					 bool fw_fronted, void __iomem *regs,
@@ -3564,6 +3611,7 @@ static const struct apple_scaler_variant apple_scaler_t6050 = {
 	.num_reg = 10,
 	.msr20 = true,
 	.fw_fronted = true,
+	.stay_on = true,
 	.fw_name = "apple/msr-t6050.bin",
 	.powerup = msr23_t8142_powerup,
 	.num_powerup = ARRAY_SIZE(msr23_t8142_powerup),

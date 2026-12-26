@@ -96,7 +96,7 @@ def generated():
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-ver-layout-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
-    ave = json.loads((ROOT / 'drivers/media/platform/apple/ave/ave-fw-facts.json').read_text())
+    ave = json.loads((ROOT / 'tools/aurora-fwabi/facts/ave/ave-fw-facts.json').read_text())
     preloads = module('ave-fw-gen').FIXED_PRELOADS
     for e in ave['builds']:
         key = f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"
@@ -111,12 +111,12 @@ def generated():
         syms.add(('drivers/gpu/drm/apple/version_utils.h', label))
     isp = module('isp-fw-gen')
     rules = isp.version_rules((ROOT / 'drivers/media/platform/apple/isp/isp-drv.c').read_text())
-    for r in json.loads((ROOT / 'drivers/media/platform/apple/isp/isp-fw-facts.json').read_text())['set_file_load']:
+    for r in json.loads((ROOT / 'tools/aurora-fwabi/facts/isp/isp-fw-facts.json').read_text())['set_file_load']:
         e = isp.admitted(rules, r['release'])
         if e:
             syms.add(('drivers/media/platform/apple/isp/isp-drv.h', e))
     paths.add('drivers/accel/ane/ane_fw_platform.c')
-    for r in json.loads((ROOT / 'drivers/accel/ane/ane-h16-preload-facts.json').read_text())['rules']:
+    for r in json.loads((ROOT / 'tools/aurora-fwabi/facts/ane/ane-h16-preload-facts.json').read_text())['rules']:
         syms.add(('drivers/accel/ane/ane_h16_boot_data.h', r['rule']))
     for name in module('ane-pin-check').check(ROOT)[1]:
         syms.add(('drivers/accel/ane/ane_fw_validate.h', name))

@@ -1352,6 +1352,9 @@ static bool apple_smc_wake_reason_set(const struct apple_smc *smc,
 
 static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
 {
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_wake_irq, smc);
+
 	return apple_rtkit_rx_irq(smc->rtk);
 }
 

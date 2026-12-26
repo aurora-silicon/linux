@@ -335,7 +335,7 @@ impl Governor {
     /// The engine published work; it stays busy until [`Governor::idle`].
     pub(crate) fn busy(&mut self, now: u64) {
         if self.busy_since.is_none() {
-            let idle_window = now.wrapping_sub(self.window_ns);
+            let idle_window = now.saturating_sub(self.window_ns);
             if self.busy_ns == 0 && self.demand == FLOOR && idle_window >= WINDOW_NS {
                 /* Close a stale empty idle window on burst entry so the incoming burst is
                  * measured cleanly over `RAMP_WINDOW_NS` instead of diluted against a long
@@ -383,7 +383,7 @@ impl Governor {
                 self.burst_streak = 0;
             }
         }
-        let window = now.wrapping_sub(self.window_ns);
+        let window = now.saturating_sub(self.window_ns);
         if window >= WINDOW_NS {
             if let Some(since) = self.busy_since.as_mut() {
                 self.busy_ns += now.saturating_sub(*since);
@@ -414,11 +414,11 @@ impl Governor {
     /// publication before it can skip the service. `None` in any other state.
     pub(crate) fn steady_until(&self, limit: u32) -> Option<u64> {
         (self.is_busy() && self.demand >= self.top.min(limit))
-            .then(|| self.window_ns.wrapping_add(WINDOW_NS))
+            .then(|| self.window_ns.saturating_add(WINDOW_NS))
     }
 
     pub(crate) fn next_check(&self, now: u64, limit: u32) -> Option<u64> {
-        let into = now.wrapping_sub(self.window_ns);
+        let into = now.saturating_sub(self.window_ns);
         if self.is_busy() {
             if self.demand < self.top.min(limit) {
                 return Some(RAMP_WINDOW_NS.saturating_sub(into).max(1_000_000));
@@ -441,6 +441,9 @@ pub(crate) const CLPC_BUSY_IDLE_RESET_NS: u64 = 100_000_000;
 pub(crate) const CLPC_BUSY_LONG_NS: u64 = 50_000_000;
 /// Measured busy share required over at least `CLPC_BUSY_LONG_NS` for an early lift.
 const CLPC_BUSY_LIFT_PERMILLE: u32 = 800;
+/// Wall-time share at or above which `ClpcBusyShare` reports wall time directly,
+/// guarding heavy workloads against under-reporting from out-of-order pass retirements.
+const CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE: u32 = 500;
 
 /// Action to apply to the CLPC GPU busy-share input strictly outside `classic_power.lock()`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -521,6 +524,65 @@ pub(crate) fn classic_power_schedule(
     (sched, false)
 }
 
+/// Maximum interval between active-work CLPC keepalive refreshes on SKSM (25 ms), half of
+/// `AURORA_CLPC_IDLE_MS` (50 ms) so long-running GPU passes never trip `aurora_clpc_idle_fn`
+/// and lose CLPC active state or `RegionC` performance effort mid-frame.
+pub(crate) const SKSM_CLPC_KEEPALIVE_NS: u64 = 25_000_000;
+
+/// Combine `ClpcBusyShare::next_check` with the active-work CLPC keepalive cadence on SKSM.
+pub(crate) fn sksm_clpc_next_check(clpc_next: Option<u64>, active: bool) -> Option<u64> {
+    if active {
+        Some(clpc_next.map_or(SKSM_CLPC_KEEPALIVE_NS, |ns| ns.min(SKSM_CLPC_KEEPALIVE_NS)))
+    } else {
+        clpc_next
+    }
+}
+
+/// Decide how the SKSM CLPC busy-share path should schedule `classic_power_work` and what pending
+/// deadline to record.
+///
+/// Unlike plain `queue_delayed_work()` (which silently ignores shorter deadlines whenever a later
+/// window-close or idle-reset timer is already pending), this pulls an already-pending timer
+/// forward via `ModMs` whenever the unrounded deadline `now + next_ns` is at least 1 ms earlier
+/// than the tracked deadline (matching `mod_delayed_work()`'s millisecond resolution and avoiding
+/// sub-millisecond `div_ceil` phase-wobble churn). Steady-state submissions whose desired deadline
+/// is not meaningfully earlier than an already-pending future deadline return `None`.
+pub(crate) fn sksm_clpc_schedule(
+    armed_deadline_ns: Option<u64>,
+    now: u64,
+    next_ns: Option<u64>,
+    from_service: bool,
+) -> (ClassicPowerSchedule, Option<u64>) {
+    let Some(ns) = next_ns else {
+        return (
+            ClassicPowerSchedule::None,
+            if from_service { None } else { armed_deadline_ns },
+        );
+    };
+    let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
+    let want = now.saturating_add(ns);
+    match armed_deadline_ns {
+        Some(cur) if want.saturating_add(1_000_000) <= cur => {
+            (ClassicPowerSchedule::ModMs(delay_ms), Some(want))
+        }
+        Some(cur) if !from_service && now < cur => (ClassicPowerSchedule::None, Some(cur)),
+        _ => (ClassicPowerSchedule::ArmMs(delay_ms), Some(want)),
+    }
+}
+
+/// Steady-state deadline for the lockless SKSM/Tier-3 CLPC busy-share publish fast path.
+///
+/// Returns `0` (slow path required) unless `ClpcBusyShare::steady_until()` is active and
+/// the periodic service timer is armed so window close is guaranteed to run.
+#[inline]
+pub(crate) fn sksm_clpc_steady_until(steady: Option<u64>, armed: bool) -> u64 {
+    if armed {
+        steady.unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// Per-window Classic GPU busy-share tracker (0..=1000 permille) driving CLPC's
 /// GPU memory/fabric ladder on publication, periodic service, drain, and fail-stop.
 pub(crate) struct ClpcBusyShare {
@@ -529,6 +591,9 @@ pub(crate) struct ClpcBusyShare {
     continuous_since: Option<u64>,
     idle_since: Option<u64>,
     busy_ns: u64,
+    exec_ns: u64,
+    has_measured_exec: bool,
+    unmeasured_pass: bool,
     below_top: bool,
 }
 
@@ -540,6 +605,9 @@ impl ClpcBusyShare {
             continuous_since: None,
             idle_since: None,
             busy_ns: 0,
+            exec_ns: 0,
+            has_measured_exec: false,
+            unmeasured_pass: false,
             below_top: false,
         }
     }
@@ -550,7 +618,26 @@ impl ClpcBusyShare {
         self.continuous_since = None;
         self.idle_since = None;
         self.busy_ns = 0;
+        self.exec_ns = 0;
+        self.has_measured_exec = false;
+        self.unmeasured_pass = false;
         self.below_top = false;
+    }
+
+    /// Accumulate hardware-measured GPU execution time for the active window.
+    /// Any pass retired without hardware timestamps (`unmeasured`) forces the
+    /// current window to fall back to wall-clock busy time.
+    pub(crate) fn record_exec(&mut self, exec_ns: u64, unmeasured: bool) {
+        if self.window_start.is_none() {
+            return;
+        }
+        if exec_ns != 0 {
+            self.exec_ns = self.exec_ns.saturating_add(exec_ns);
+            self.has_measured_exec = true;
+        }
+        if unmeasured {
+            self.unmeasured_pass = true;
+        }
     }
 
     fn is_long_run(&self, now: u64) -> bool {
@@ -579,6 +666,9 @@ impl ClpcBusyShare {
             if self.window_start.is_none() {
                 self.window_start = Some(now);
                 self.busy_ns = 0;
+                self.exec_ns = 0;
+                self.has_measured_exec = false;
+                self.unmeasured_pass = false;
             }
             self.busy_since = Some(now);
             self.continuous_since = Some(now);
@@ -621,18 +711,33 @@ impl ClpcBusyShare {
             }
             return None;
         }
+        let in_flight = self.busy_since.map_or(0, |s| now.saturating_sub(s));
         if let Some(since) = self.busy_since.as_mut() {
-            self.busy_ns = self.busy_ns.saturating_add(now.saturating_sub(*since));
+            self.busy_ns = self.busy_ns.saturating_add(in_flight);
             *since = now;
         }
         let busy = self.busy_ns;
+        let exec_ns = self.exec_ns.saturating_add(in_flight);
+        let has_measured = self.has_measured_exec;
+        let unmeasured = self.unmeasured_pass;
         self.busy_ns = 0;
+        self.exec_ns = 0;
+        self.has_measured_exec = false;
+        self.unmeasured_pass = false;
         self.window_start = Some(now);
         if elapsed > CLPC_BUSY_WINDOW_MAX_NS && !long_run {
             self.below_top = false;
             return Some(ClpcBusyAction::Clear);
         }
-        let permille = if long_run { 1000 } else { permille_of(busy, elapsed) };
+        let wall = permille_of(busy, elapsed);
+        let exec = permille_of(exec_ns, elapsed);
+        let permille = if long_run {
+            1000
+        } else if wall >= CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE || unmeasured || !has_measured {
+            wall
+        } else {
+            wall.min(exec)
+        };
         self.below_top = permille < 1000;
         Some(ClpcBusyAction::Set(permille))
     }
@@ -668,14 +773,38 @@ impl ClpcBusyShare {
     pub(crate) fn next_check(&self, now: u64) -> Option<u64> {
         if self.busy_since.is_some() {
             let start = self.window_start?;
-            let win_rem = CLPC_BUSY_WINDOW_NS
-                .saturating_sub(now.saturating_sub(start))
-                .max(1_000_000);
+            let elapsed = now.saturating_sub(start);
+            let win_rem = CLPC_BUSY_WINDOW_NS.saturating_sub(elapsed).max(1_000_000);
             if self.below_top {
-                let ref_start = self.continuous_since.unwrap_or(start).min(start);
-                let lift_rem = CLPC_BUSY_LONG_NS
-                    .saturating_sub(now.saturating_sub(ref_start))
-                    .max(1_000_000);
+                // If the window has already elapsed, `win_rem` is 1 ms (the floor), which
+                // dominates `win_rem.min(lift_rem)`. Short-circuiting here also guarantees
+                // `elapsed < CLPC_BUSY_WINDOW_NS` (200 ms), keeping the `high_duty` math
+                // strictly in `u64` without overflow or emitting `__udivti3` on ARM64.
+                if elapsed >= CLPC_BUSY_WINDOW_NS {
+                    return Some(win_rem);
+                }
+                // Early lift triggers in `sample()` when either:
+                // 1) `long_run`: continuous busy run reaches `CLPC_BUSY_LONG_NS`, or
+                // 2) `high_duty`: `elapsed + dt >= CLPC_BUSY_LONG_NS` AND
+                //    `(actual_busy + dt) * 1000 / (elapsed + dt) >= CLPC_BUSY_LIFT_PERMILLE`.
+                // Compute the exact earliest `dt` where either can become true so light paced
+                // workloads during `[CLPC_BUSY_LONG_NS, CLPC_BUSY_WINDOW_NS)` do not spin-poll
+                // at 1 ms (1000 Hz) when neither lift threshold can be reached soon.
+                let long_rem = CLPC_BUSY_LONG_NS.saturating_sub(
+                    now.saturating_sub(self.continuous_since.unwrap_or(now)),
+                );
+                let in_flight = self.busy_since.map_or(0, |s| now.saturating_sub(s));
+                let actual_busy = self.busy_ns.saturating_add(in_flight);
+                let lift_p = u64::from(CLPC_BUSY_LIFT_PERMILLE);
+                let target = lift_p * elapsed;
+                let current = actual_busy.saturating_mul(1000);
+                let duty_dt = if current >= target {
+                    0
+                } else {
+                    (target - current).div_ceil(1000 - lift_p)
+                };
+                let high_duty_rem = CLPC_BUSY_LONG_NS.saturating_sub(elapsed).max(duty_dt);
+                let lift_rem = long_rem.min(high_duty_rem).max(1_000_000);
                 return Some(win_rem.min(lift_rem));
             }
             return Some(win_rem);
@@ -697,7 +826,7 @@ impl ClpcBusyShare {
     /// Timestamp until which hot-path publication can skip taking `classic_power.lock()`.
     pub(crate) fn steady_until(&self) -> Option<u64> {
         if self.busy_since.is_some() && !self.below_top {
-            self.window_start.map(|s| s.wrapping_add(CLPC_BUSY_WINDOW_NS))
+            self.window_start.map(|s| s.saturating_add(CLPC_BUSY_WINDOW_NS))
         } else {
             None
         }
@@ -706,18 +835,21 @@ impl ClpcBusyShare {
 
 /// Full firmware performance effort (16.16 fixed point, 1.0).
 pub(crate) const FULL_EFFORT: u32 = 0x10000;
-/// Hold window after the last host waiter before M5 effort drops back to 0 (16 ms).
-pub(crate) const EFFORT_IDLE_HOLD_NS: u64 = 16_000_000;
+/// Hold window after the last host waiter before M5 effort drops back to 0 (40 ms).
+///
+/// Spans 25–60+ FPS frame intervals so once-per-frame fence waits do not drop effort
+/// mid-frame, while still decaying below `AURORA_CLPC_IDLE_MS` (50 ms) when idle.
+pub(crate) const EFFORT_IDLE_HOLD_NS: u64 = 40_000_000;
 
 /// Demand-based M5 firmware performance effort tracker.
 ///
 /// Light paced work (such as desktop compositing without a blocked host waiter or sustained
-/// GPU-bound streak) publishes effort `0`, letting the M5 firmware keep the GPU at its base
+/// GPU workload) publishes effort `0`, letting the M5 firmware keep the GPU at its base
 /// operating point instead of pinning maximum clocks between frames. Any host waiter on an
 /// exported submission fence (`waited`), any host waiter on a pure-compute submission
-/// (`compute_waited`), or sustained GPU-bound execution (`bound`, from [`crate::fw::FeedDetector`])
-/// lifts effort to [`FULL_EFFORT`], held for [`EFFORT_IDLE_HOLD_NS`] after the last waiter across
-/// submit-and-wait loop turnarounds.
+/// (`compute_waited`), or sustained GPU execution (`bound`, via
+/// [`crate::fw::FeedDetector::sustained`]) lifts effort to [`FULL_EFFORT`], held for
+/// [`EFFORT_IDLE_HOLD_NS`] after the last waiter across submit-and-wait loop turnarounds.
 pub(crate) struct M5Effort {
     waited: bool,
     seen_waits: u64,
@@ -726,6 +858,7 @@ pub(crate) struct M5Effort {
     seen_compute_waits: u64,
     last_compute_wait_ns: u64,
     bound: bool,
+    run_full: bool,
 }
 
 impl M5Effort {
@@ -738,6 +871,7 @@ impl M5Effort {
             seen_compute_waits: 0,
             last_compute_wait_ns: 0,
             bound: false,
+            run_full: false,
         }
     }
 
@@ -747,6 +881,7 @@ impl M5Effort {
         self.compute_waited = false;
         self.last_compute_wait_ns = 0;
         self.bound = false;
+        self.run_full = false;
     }
 
     pub(crate) fn note_waiters(&mut self, now_ns: u64, (waiters, waits): (u32, u64)) -> bool {
@@ -785,6 +920,25 @@ impl M5Effort {
 
     pub(crate) fn desired_effort(&self) -> u32 {
         if self.waited || self.bound || self.compute_waited {
+            FULL_EFFORT
+        } else {
+            0
+        }
+    }
+
+    /// Record the effort published for the current submission so periodic active-work keepalives
+    /// preserve `FULL_EFFORT` while a heavy pass stays continuously in flight past the linger
+    /// windows, without lifting light unwaited passes.
+    pub(crate) fn note_published(&mut self, effort: u32) {
+        self.run_full = effort == FULL_EFFORT;
+    }
+
+    /// Effort to publish on an active-work SKSM CLPC keepalive tick while work remains in flight.
+    pub(crate) fn keepalive_effort(&mut self) -> u32 {
+        if self.desired_effort() == FULL_EFFORT {
+            self.run_full = true;
+        }
+        if self.run_full {
             FULL_EFFORT
         } else {
             0

@@ -27,6 +27,7 @@
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
 #include <linux/bitfield.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/fs.h>
 #include <linux/jiffies.h>
@@ -2163,7 +2164,12 @@ struct v27_panel_curve_wire {
 	u32 set_status;
 	unsigned int get_calls;
 	unsigned int set_calls;
-	u64 set_masks[4];
+	u64 set_masks[8];
+	u32 set_stages[8];
+	u32 set_types[8];
+	u32 set_params[8][5];
+	/* Refuse this A119 call, counted from 1. */
+	unsigned int refuse_call;
 	u32 last_in_len;
 	u32 last_out_len;
 	u32 last_block_type;
@@ -2209,13 +2215,19 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 		put_unaligned_le32(w->reply_version, out);
 		put_unaligned_le32(w->reply_curve_type, out + 8);
 	} else if (!memcmp(hdr->tag, "911A", 4)) {
-		if (w->set_calls < ARRAY_SIZE(w->set_masks))
+		if (w->set_calls < ARRAY_SIZE(w->set_masks)) {
 			w->set_masks[w->set_calls] = get_unaligned_le64(in + 0x20);
+			w->set_stages[w->set_calls] = get_unaligned_le64(in + 0x18);
+			w->set_types[w->set_calls] = get_unaligned_le32(in + 0x5c);
+			for (int i = 0; i < 5; i++)
+				w->set_params[w->set_calls][i] =
+					get_unaligned_le32(in + 0x60 + 4 * i);
+		}
 		w->set_calls++;
 		w->last_data_size = get_unaligned_le64(in + 0x1054);
 		w->last_curve_version = get_unaligned_le32(in + 0x54);
 		w->last_curve_type = get_unaligned_le32(in + 0x5c);
-		put_unaligned_le32(w->set_status, out);
+		put_unaligned_le32(w->set_calls == w->refuse_call ? 1 : w->set_status, out);
 	} else {
 		return 0;
 	}
@@ -2350,6 +2362,95 @@ static void v27_panel_curve_clear_error_once_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->set_calls, 3U);
 }
 
+static void v27_expect_curve(struct kunit *test, const struct v27_panel_curve_wire *w,
+			     unsigned int call, u32 stage, u64 mask, u32 type)
+{
+	KUNIT_EXPECT_EQ(test, w->set_stages[call], stage);
+	KUNIT_EXPECT_EQ(test, w->set_masks[call], mask);
+	KUNIT_EXPECT_EQ(test, w->set_types[call], type);
+}
+
+/* PQ sets the blend and output curves; the next mode set clears both once. */
+static void v27_pq_curves_set_clear_test(struct kunit *test)
+{
+	/* 2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045 */
+	static const u32 srgb[] = { 0x4019999a, 0x3f72a76e, 0x3d558919, 0x3d9e8391, 0x3d25aee6 };
+	static const u32 none[5];
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	/* No PQ mode was set: an SDR mode set sends nothing. */
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	KUNIT_ASSERT_EQ(test, w->set_calls, 2U);
+	v27_expect_curve(test, w, 0, 0xc, 7, 4);
+	KUNIT_EXPECT_MEMEQ(test, w->set_params[0], srgb, sizeof(srgb));
+	v27_expect_curve(test, w, 1, 0xf, 7, 6);
+	KUNIT_EXPECT_MEMEQ(test, w->set_params[1], none, sizeof(none));
+	KUNIT_EXPECT_EQ(test, w->last_block_type, 0x34U);
+	KUNIT_EXPECT_EQ(test, w->last_param_count, 4U);
+	KUNIT_EXPECT_EQ(test, w->last_data_size, 0x290ULL);
+	KUNIT_EXPECT_EQ(test, w->last_curve_version, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->pq_curves);
+
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_ASSERT_EQ(test, w->set_calls, 6U);
+	v27_expect_curve(test, w, 2, 0xf, 7, 0);
+	v27_expect_curve(test, w, 3, 0xf, 1, 0);
+	v27_expect_curve(test, w, 4, 0xc, 7, 0);
+	v27_expect_curve(test, w, 5, 0xc, 1, 0);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
+
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 6U);
+}
+
+/* A lone blend curve garbles the picture: a refused output curve removes it. */
+static void v27_pq_curves_refused_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	w->refuse_call = 2;
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	KUNIT_ASSERT_EQ(test, w->set_calls, 6U);
+	v27_expect_curve(test, w, 5, 0xc, 1, 0);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
+}
+
+/* Curves that may be left behind fail the mode set and are cleared later. */
+static void v27_pq_curves_clear_error_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	w->set_status = 1;
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), -EREMOTEIO);
+	KUNIT_EXPECT_TRUE(test, dcp->pq_curves);
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), -EREMOTEIO);
+
+	w->set_status = 0;
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
+}
+
+/* Without the block methods or a queue the firmware's own mode stays. */
+static void v27_pq_curves_unsupported_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->v27_methods = iomfb_v27_methods("27.3.0");
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
+}
+
 static void v27_external_backlight_update_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -2383,6 +2484,286 @@ static struct apple_dcp *v27_edr_test_dcp(struct kunit *test)
 	return dcp;
 }
 
+static void v27_surface_fixture(struct apple_dcp *dcp, struct dcp_swap_submit_req_h17p *src)
+{
+	dcp->main_display = true;
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->output_edr = true;
+	dcp->edr_sent = true;
+	memset(src->surf_null, 1, sizeof(src->surf_null));
+	src->surf_null[0] = 0;
+	src->swap.swap_enabled = BIT(0);
+	src->surf[0].base.format = DCP_FORMAT_L10R;
+	src->surf[0].base.xfer_func = DCP_XFER_FUNC_PQ;
+	src->surf[0].base.colorspace = DCP_COLORSPACE_BT2020;
+}
+
+static void v27_panel_edr_reference_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+	struct dcp_swap_submit_req_h17p *src;
+	struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+	struct dcp_swap_v27 *swap = &wire->swap;
+	struct dcp_surface *p = &wire->surf[0].base;
+	u32 i;
+
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	v27_surface_fixture(dcp, src);
+	dcp->edr_hm = 16000;
+	dcp->edr_sdr = 88 * DCP_BL_NIT;
+	for (i = 0; i < 2; ++i) {
+		iomfb_serialize_present_v27(wire, src);
+		dcp_edr_prepare_v27(dcp, swap, !i, dcp->edr_sdr);
+		KUNIT_EXPECT_EQ(test, swap->brightness_update, !i);
+		KUNIT_ASSERT_TRUE(test, iomfb_v27_scale_pq(dcp, wire));
+		KUNIT_EXPECT_EQ(test, p->unk_num, 16000U);
+		KUNIT_EXPECT_EQ(test, p->unk_denom, 1000U);
+		KUNIT_EXPECT_EQ(test, src->surf[0].base.unk_num, 0U);
+		KUNIT_EXPECT_EQ(test, swap->brightness_nits, i ? 0 : dcp_binary64_ratio(1408, 1));
+		KUNIT_EXPECT_EQ(test, swap->edr_scale, i ? 0 : dcp_binary64_ratio(1, 1));
+		KUNIT_EXPECT_EQ(test, swap->edr_headroom, i ? 0 : dcp_binary64_ratio(16, 1));
+	}
+}
+
+static void v27_surface_sweep(struct kunit *test, u32 format)
+{
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+	struct dcp_swap_submit_req_h17p *src;
+	struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+	struct dcp_swap_v27 *s = &wire->swap;
+	struct dcp_surface *p = &wire->surf[0].base;
+	u32 w;
+
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	v27_surface_fixture(dcp, src);
+	src->surf[0].base.format = format;
+	for (w = 1; w <= 600; ++w) {
+		u32 sdr = w * DCP_BL_NIT;
+		u32 hm = min(16000U, 1600000U / w);
+		u64 b = (u64)sdr * hm / 1000;
+
+		dcp->edr_hm = hm;
+		dcp->edr_sdr = sdr;
+		iomfb_serialize_present_v27(wire, src);
+		dcp_edr_prepare_v27(dcp, s, true, sdr);
+		cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+		KUNIT_ASSERT_EQ(test, dcp->edr_hm, hm);
+		KUNIT_ASSERT_TRUE(test, iomfb_v27_scale_pq(dcp, wire));
+		KUNIT_ASSERT_EQ(test, p->unk_num, hm);
+		KUNIT_ASSERT_EQ(test, p->unk_denom, 1000U);
+		KUNIT_ASSERT_EQ(test, s->edr_scale, dcp_binary64_ratio(1, 1));
+		KUNIT_ASSERT_EQ(test, s->edr_headroom, dcp_binary64_ratio(hm, 1000));
+		KUNIT_ASSERT_EQ(test, s->brightness_nits, dcp_binary64_ratio(b, DCP_BL_NIT));
+		KUNIT_ASSERT_FALSE(test, iomfb_v27_scale_pq(dcp, wire));
+	}
+}
+
+static void v27_surface_sweep_test(struct kunit *test)
+{
+	v27_surface_sweep(test, DCP_FORMAT_AhGR);
+	v27_surface_sweep(test, DCP_FORMAT_L10R);
+}
+
+static void v27_surface_formats_test(struct kunit *test)
+{
+	static const u32 formats[] = {
+		DCP_FORMAT_AhGR, DCP_FORMAT_L10R, DCP_FORMAT_BGRA, DCP_FORMAT_RGBA,
+	};
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+	struct dcp_swap_submit_req_h17p *src;
+	struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+	unsigned int i;
+
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	v27_surface_fixture(dcp, src);
+	dcp->edr_sdr = 50 * DCP_BL_NIT;
+	dcp->edr_hm = 32000;
+	dcp->panel.edr_ceiling = 32000;
+	for (i = 0; i < ARRAY_SIZE(formats); i++) {
+		src->surf[0].base.format = formats[i];
+		src->surf[1] = src->surf[0];
+		src->surf[1].base.format = DCP_FORMAT_BGRA;
+		src->surf[2] = src->surf[1];
+		src->surf[2].base.xfer_func = DCP_XFER_FUNC_SRGB;
+		src->surf_null[1] = 0;
+		src->surf_null[2] = 0;
+		src->swap.swap_enabled = BIT(0) | BIT(1) | BIT(2);
+		iomfb_serialize_present_v27(wire, src);
+		dcp_edr_prepare_v27(dcp, &wire->swap, true, dcp->edr_sdr);
+		cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+		wire->surf[1].base.unk_num = 1;
+		KUNIT_EXPECT_FALSE(test, iomfb_v27_scale_pq(dcp, wire));
+		KUNIT_EXPECT_EQ(test, wire->surf[0].base.unk_num, 0U);
+		KUNIT_EXPECT_EQ(test, wire->swap.edr_scale, dcp_binary64_ratio(1, 32));
+		wire->surf[1].base.unk_num = 0;
+		KUNIT_ASSERT_TRUE(test, iomfb_v27_scale_pq(dcp, wire));
+		KUNIT_EXPECT_EQ(test, wire->surf[0].base.unk_num, 32000U);
+		KUNIT_EXPECT_EQ(test, wire->surf[1].base.unk_num, 32000U);
+		KUNIT_EXPECT_EQ(test, wire->surf[1].base.unk_denom, 1000U);
+		KUNIT_EXPECT_MEMEQ(test, &wire->surf[2].base, &src->surf[2].base,
+				   sizeof(struct dcp_surface));
+		KUNIT_EXPECT_EQ(test, wire->swap.edr_scale, dcp_binary64_ratio(1, 1));
+		KUNIT_EXPECT_EQ(test, wire->swap.brightness_nits, dcp_binary64_ratio(1600, 1));
+	}
+}
+
+static void v27_fp16_headroom_test(struct kunit *test)
+{
+	static const u32 ramp[] = { 1066, 2035, 4000, 11594, 16000, 2395 };
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+	struct dcp_swap_submit_req_h17p *src;
+	struct dcp_swap_submit_req_v27 *wire;
+	unsigned int i;
+
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	wire = kunit_kzalloc(test, sizeof(*wire), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, wire);
+	v27_surface_fixture(dcp, src);
+	src->surf[0].base.format = DCP_FORMAT_AhGR;
+	dcp->edr_sdr = 43 * DCP_BL_NIT;
+	for (i = 0; i < ARRAY_SIZE(ramp); i++) {
+		dcp->edr_hm = ramp[i];
+		iomfb_serialize_present_v27(wire, src);
+		KUNIT_ASSERT_TRUE(test, iomfb_v27_scale_pq(dcp, wire));
+		apple_panel_publish_headroom(dcp, true);
+		KUNIT_EXPECT_EQ(test, dcp->fp16_hm, (u32)wire->surf[0].base.unk_num);
+		KUNIT_EXPECT_EQ(test, dcp->fp16_hm, ramp[i]);
+		apple_panel_publish_headroom(dcp, false);
+		KUNIT_EXPECT_EQ(test, dcp->fp16_hm, ramp[i]);
+	}
+	iomfb_serialize_present_v27(wire, src);
+	dcp->edr_bl_off = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_scale_pq(dcp, wire));
+	dcp->edr_bl_off = false;
+	dcp->edr_restart = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_scale_pq(dcp, wire));
+	apple_panel_publish_headroom(dcp, false);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_hm, 1000U);
+	dcp->edr_restart = false;
+	apple_panel_publish_headroom(dcp, true);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_hm, 2395U);
+	dcp->output_edr = false;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_scale_pq(dcp, wire));
+	apple_panel_publish_headroom(dcp, false);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_hm, 1000U);
+	dcp->output_edr = true;
+	dcp->external = true;
+	apple_panel_publish_headroom(dcp, true);
+	KUNIT_EXPECT_EQ(test, dcp->fp16_hm, 1000U);
+}
+
+static void v27_linear_fp16_scope_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+
+	/* Planes register before any PQ commit or is_main_display reply. */
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_linear_fp16(dcp, true));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_linear_fp16(dcp, false));
+	/* The same panel protocol with different platform methods. */
+	dcp->v27_methods = iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_H17P);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_linear_fp16(dcp, true));
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->external = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_linear_fp16(dcp, true));
+	dcp->external = false;
+	dcp->connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_linear_fp16(dcp, true));
+	dcp->connector_type = DRM_MODE_CONNECTOR_DisplayPort;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_linear_fp16(dcp, true));
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->v27_a407 = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_linear_fp16(dcp, true));
+	dcp->v27_a407 = false;
+	dcp->v27_methods = iomfb_v27_methods("27.3.0");
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_linear_fp16(dcp, true));
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_linear_fp16(dcp, true));
+	dcp->v27_methods = NULL;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_linear_fp16(dcp, true));
+}
+
+/*
+ * A cursor-only present must not consume a pending backlight change:
+ * the retained FP16 plane still has the old surface divisor. A full
+ * replay can change both in the same transaction.
+ */
+static void v27_fp16_retained_backlight_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+	struct iomfb_transaction tx = {};
+	struct dcp_swap_submit_req_h17p *req = &dcp->swap.h17p;
+	struct iomfb_scanout_h17p *shown;
+	u64 nits;
+	u8 update;
+
+	shown = kunit_kzalloc(test, sizeof(*shown), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown);
+	shown->fb[0] = kunit_kzalloc(test, sizeof(*shown->fb[0]), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown->fb[0]);
+	shown->request.surf[0].base.format = DCP_FORMAT_AhGR;
+	shown->request.surf[0].base.xfer_func = DCP_XFER_FUNC_PQ;
+	shown->request.surf[0].base.colorspace = DCP_COLORSPACE_BT2020;
+	dcp->dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->dev);
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->main_display = true;
+	dcp->output_edr = true;
+	dcp->edr_sent = true;
+	dcp->edr_hm = 4000;
+	dcp->edr_sdr = 200 * DCP_BL_NIT;
+	dcp->edr_present_sdr = dcp->edr_sdr;
+	dcp->brightness.maximum = 600;
+	dcp->backlight.state.ready = true;
+	dcp->backlight.state.dirty = true;
+	dcp->backlight.state.level_q16 = 250 * DCP_BL_NIT;
+	dcp->backlight.state.target = 250;
+	dcp->backlight.state.actual_q16 = dcp->edr_sdr;
+	dcp->iomfb.active = &tx;
+	dcp->iomfb.scanout = shown;
+	spin_lock_init(&dcp->backlight.lock);
+	mutex_init(&dcp->iomfb.lock);
+	guard(mutex)(&dcp->iomfb.lock);
+
+	memset(req->surf_null, 1, sizeof(req->surf_null));
+	req->swap.swap_enabled = BIT(1);
+	req->surf_null[1] = 0;
+	req->surf[1].base.format = DCP_FORMAT_BGRA;
+	KUNIT_ASSERT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	KUNIT_EXPECT_EQ(test, update, 0);
+	KUNIT_EXPECT_EQ(test, nits, 0ULL);
+	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->backlight.state.dirty);
+	KUNIT_ASSERT_FALSE(test, tx.backlight_reserved);
+	KUNIT_EXPECT_EQ(test, dcp->backlight.last_frame, 0);
+
+	/* A replay applies the level without suppressing the next fade step. */
+	tx.brightness_only = true;
+	req->swap.swap_enabled |= BIT(0);
+	req->surf_null[0] = 0;
+	req->surf[0].base = shown->request.surf[0].base;
+	KUNIT_ASSERT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	KUNIT_EXPECT_EQ(test, update, 1);
+	KUNIT_EXPECT_EQ(test, nits, dcp_binary64_ratio(250, 1));
+	KUNIT_EXPECT_TRUE(test, tx.backlight_reserved);
+	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250 * DCP_BL_NIT);
+	KUNIT_EXPECT_EQ(test, dcp->backlight.last_frame, 0);
+	KUNIT_ASSERT_TRUE(test, dcp_backlight_complete(dcp, tx.backlight.sequence, true));
+
+	/* An ordinary frame can carry the next level even if none is due yet. */
+	tx = (struct iomfb_transaction){};
+	KUNIT_ASSERT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	KUNIT_EXPECT_EQ(test, update, 0);
+	KUNIT_EXPECT_GT(test, dcp->backlight.last_frame, 0);
+}
+
 static void v27_panel_edr_wind_down_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = v27_edr_test_dcp(test);
@@ -2390,11 +2771,11 @@ static void v27_panel_edr_wind_down_test(struct kunit *test)
 
 	dcp->output_edr = true;
 	dcp->edr_hm = 11594;
-	dcp->edr_sdr = 138;
+	dcp->edr_sdr = 138 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 	WRITE_ONCE(dcp->edr_wind_down, true);
 
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_wind_down));
 	KUNIT_EXPECT_EQ(test, swap.brightness_update, 1);
@@ -2415,7 +2796,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 
 	dcp->output_edr = true;
 	dcp->edr_hm = 11594;
-	dcp->edr_sdr = 138;
+	dcp->edr_sdr = 138 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 
 	iomfb_edr_poweroff_v27(dcp);
@@ -2433,7 +2814,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 
 	/* Wake presents before D598 hold brightness at SDR white and EDR at 1.0. */
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, true, 138);
+	dcp_edr_prepare_v27(dcp, &swap, true, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_EQ(test, swap.brightness_update, 1);
 	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
 	KUNIT_EXPECT_EQ(test, swap.bl_flags[2], 1);
@@ -2455,7 +2836,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
 
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
 	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
 	KUNIT_EXPECT_EQ(test, swap.edr_scale, dcp_binary64_ratio(1, 1));
@@ -2465,7 +2846,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 
 	dcp->edr_step = ktime_sub_ms(ktime_get(), 100);
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_GT(test, dcp->edr_hm, (u32)DCP_EDR_UNITY);
 	KUNIT_EXPECT_TRUE(test, dcp->edr_sent);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->edr_ramping));
@@ -2479,7 +2860,7 @@ static void v27_panel_edr_s2idle_zero_before_d598_test(struct kunit *test)
 
 	dcp->output_edr = true;
 	dcp->edr_hm = 11594;
-	dcp->edr_sdr = 138;
+	dcp->edr_sdr = 138 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 
 	iomfb_edr_poweroff_v27(dcp);
@@ -2497,7 +2878,7 @@ static void v27_panel_edr_s2idle_zero_before_d598_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
 
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, true, 138);
+	dcp_edr_prepare_v27(dcp, &swap, true, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
 	KUNIT_EXPECT_EQ(test, swap.brightness_update, 1);
 	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
@@ -2510,7 +2891,7 @@ static void v27_panel_edr_s2idle_zero_before_d598_test(struct kunit *test)
 
 	dcp->edr_step = ktime_sub_ms(ktime_get(), 100);
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_GT(test, dcp->edr_hm, (u32)DCP_EDR_UNITY);
 	KUNIT_EXPECT_TRUE(test, dcp->edr_sent);
 	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
@@ -2529,11 +2910,203 @@ static void v27_panel_edr_poweroff_sdr_no_boost_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->edr_bl_off));
 
 	/* An SDR-only wake present leaves the EDR fields untouched. */
-	dcp_edr_prepare_v27(dcp, &swap, true, 138);
+	dcp_edr_prepare_v27(dcp, &swap, true, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
 	KUNIT_EXPECT_EQ(test, swap.bl_flags[2], 0);
 	KUNIT_EXPECT_EQ(test, swap.bl_flags[4], 0);
 	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 0U);
+}
+
+struct v27_matrix_wire {
+	struct apple_dcp dcp;
+	struct apple_crtc crtc;		/* the swap after the matrix ends in its vblank */
+	struct work_struct ack_work;
+	u64 pending_ack;
+	unsigned int calls;
+	unsigned int corrections;
+	bool bad_wire;
+	struct iomfb_set_matrix_req last_req;
+};
+
+static void v27_matrix_ack_work(struct work_struct *work)
+{
+	struct v27_matrix_wire *w = container_of(work, struct v27_matrix_wire, ack_work);
+	u64 ack = xchg(&w->pending_ack, 0);
+
+	if (ack)
+		iomfb_recv_msg(&w->dcp, ack);
+}
+
+static int v27_matrix_test_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
+{
+	struct v27_matrix_wire *w = container_of(dcp, struct v27_matrix_wire, dcp);
+	enum dcp_context_id ctx = FIELD_GET(IOMFB_MSG_CONTEXT, message);
+	u16 offset = FIELD_GET(IOMFB_MSG_OFFSET, message);
+	struct dcp_packet_header *hdr;
+	u8 *in;
+
+	if (endpoint != IOMFB_ENDPOINT || ctx != DCP_CONTEXT_CMD)
+		return 0;
+	hdr = (struct dcp_packet_header *)(dcp->shmem + offset);
+	in = (u8 *)(hdr + 1);
+	if (v27_idle_test_tag_eq(hdr->tag, dcp->v27_methods[iomfbep_set_matrix].tag) &&
+	    hdr->in_len == sizeof(struct iomfb_set_matrix_req) &&
+	    hdr->out_len == sizeof(struct iomfb_set_matrix_resp)) {
+		memcpy(&w->last_req, in, sizeof(w->last_req));
+		w->calls++;
+	} else if (v27_idle_test_tag_eq(hdr->tag,
+					dcp->v27_methods[iomfbep_set_brightness_correction].tag) &&
+		   hdr->in_len == sizeof(u32) && get_unaligned_le32(in) == 0x10000) {
+		/* The identity correction that follows every matrix */
+		w->corrections++;
+	} else {
+		w->bad_wire = true;
+	}
+	memset(in + hdr->in_len, 0, hdr->out_len);
+	WRITE_ONCE(w->pending_ack,
+		   FIELD_PREP(IOMFB_MESSAGE_TYPE, IOMFB_MESSAGE_TYPE_MSG) |
+		   FIELD_PREP(IOMFB_MSG_CONTEXT, ctx) | IOMFB_MSG_ACK);
+	schedule_work(&w->ack_work);
+	return 0;
+}
+
+static void v27_matrix_exit(void *data)
+{
+	struct v27_matrix_wire *w = data;
+	struct iomfb_transaction *active;
+
+	/* Stop the queue before cancelling the ACK it can schedule. */
+	iomfb_queue_stop(&w->dcp);
+	cancel_work_sync(&w->ack_work);
+	mutex_lock(&w->dcp.iomfb.lock);
+	active = w->dcp.iomfb.active;
+	w->dcp.iomfb.active = NULL;
+	mutex_unlock(&w->dcp.iomfb.lock);
+	if (active && active->release)
+		active->release(active);
+}
+
+/* Present the matrix and wait until the queue has sent it and taken its answer. */
+static void v27_matrix_present(struct kunit *test, struct v27_matrix_wire *w)
+{
+	struct apple_dcp *dcp = &w->dcp;
+	unsigned int calls = w->calls;
+	bool idle = false;
+
+	iomfb_present_matrix_v27(dcp);
+	for (int i = 0; i < 1000 && !idle; i++) {
+		flush_work(&dcp->iomfb.work);
+		flush_work(&w->ack_work);
+		mutex_lock(&dcp->iomfb.lock);
+		idle = !dcp->iomfb.active && list_empty(&dcp->iomfb.pending);
+		mutex_unlock(&dcp->iomfb.lock);
+		if (!idle)
+			usleep_range(1000, 2000);
+	}
+	KUNIT_ASSERT_TRUE(test, idle);
+	KUNIT_ASSERT_FALSE(test, w->bad_wire);
+	KUNIT_ASSERT_EQ(test, w->calls, calls + 1);
+	KUNIT_ASSERT_EQ(test, w->corrections, w->calls);
+}
+
+static void v27_ctm_only_commit_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct drm_crtc *crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	struct drm_plane *primary = kunit_kzalloc(test, sizeof(*primary), GFP_KERNEL);
+	struct drm_crtc_state *cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, crtc);
+	KUNIT_ASSERT_NOT_NULL(test, primary);
+	KUNIT_ASSERT_NOT_NULL(test, cs);
+	primary->index = 1;
+	crtc->primary = primary;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	cs->color_mgmt_changed = true;
+	cs->plane_mask = drm_plane_mask(primary);
+
+	/* A colour change alone takes the standing frame along. */
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ctm_only_commit(dcp, crtc, cs));
+
+	/* Not without a frame, with a plane already in, or without new colours. */
+	cs->plane_mask = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_ctm_only_commit(dcp, crtc, cs));
+	cs->plane_mask = drm_plane_mask(primary);
+	cs->planes_changed = true;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_ctm_only_commit(dcp, crtc, cs));
+	cs->planes_changed = false;
+	cs->color_mgmt_changed = false;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_ctm_only_commit(dcp, crtc, cs));
+	cs->color_mgmt_changed = true;
+
+	/* Older firmware and a CRTC without a display processor stay as they were. */
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_ctm_only_commit(dcp, crtc, cs));
+	KUNIT_EXPECT_FALSE(test, dcp_v27_ctm_only_commit(NULL, crtc, cs));
+}
+
+static void v27_present_matrix_restores_cached_ctm_test(struct kunit *test)
+{
+	struct v27_matrix_wire *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	struct apple_dcp *dcp;
+	struct drm_device *drm;
+	struct device *dev;
+	struct drm_color_ctm warm = {
+		.matrix = {
+			1ULL << 32, 0, 0,
+			0, 0xc0000000ULL, 0,
+			BIT_ULL(63) | 0x10000000ULL, 0, 0x80000000ULL,
+		},
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	drm = __drm_kunit_helper_alloc_drm_device(test, dev, sizeof(*drm), 0,
+						  DRIVER_MODESET);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+	dcp = &w->dcp;
+	dcp->dev = dev;
+	w->crtc.base.dev = drm;
+	dcp->crtc = &w->crtc;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->shmem = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->shmem);
+	v27_test_queue_init(dcp);
+	INIT_WORK(&w->ack_work, v27_matrix_ack_work);
+	dcp->test_send = v27_matrix_test_send;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v27_matrix_exit, w), 0);
+
+	/* Without a cached CTM, wake present sends the identity matrix at location 9. */
+	v27_matrix_present(test, w);
+	KUNIT_EXPECT_EQ(test, w->last_req.location, 9U);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix_null, 0);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[0], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[4], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[8], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[6], 0ULL);
+
+	/* With a cached CTM, wake present restores it in two's-complement Q32.32. */
+	dcp->ctm_active = true;
+	dcp->ctm_cached = warm;
+	v27_matrix_present(test, w);
+	KUNIT_EXPECT_EQ(test, w->last_req.location, 9U);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[0], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[4], 0xc0000000ULL);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[6], (u64)(-0x10000000LL));
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[8], 0x80000000ULL);
+
+	/* Clearing the cached CTM returns wake present to identity. */
+	dcp->ctm_active = false;
+	v27_matrix_present(test, w);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[0], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[4], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[6], 0ULL);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[8], 1ULL << 32);
 }
 
 static void v27_apply_backlight_test(struct kunit *test)
@@ -2630,9 +3203,9 @@ static void v27_apply_backlight_test(struct kunit *test)
 
 	/* Active internal policy: missing active transaction drops the present. */
 	dcp->backlight.state.ready = true;
-	dcp->backlight.state.level = 250;
+	dcp->backlight.state.level_q16 = 250 * DCP_BL_NIT;
 	dcp->backlight.state.target = 250;
-	dcp->backlight.state.actual = 200;
+	dcp->backlight.state.actual_q16 = 200 * DCP_BL_NIT;
 	dcp->backlight.state.dirty = true;
 	dcp->iomfb.active = NULL;
 	mutex_lock(&dcp->iomfb.lock);
@@ -2658,10 +3231,10 @@ static void v27_apply_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
 	mutex_unlock(&dcp->iomfb.lock);
 	KUNIT_EXPECT_EQ(test, update, (u8)1);
-	KUNIT_EXPECT_EQ(test, nits, iomfb_nits_binary64_h17p(250));
+	KUNIT_EXPECT_EQ(test, nits, dcp_binary64_ratio(250, 1));
 	KUNIT_EXPECT_TRUE(test, tx.backlight_reserved);
 	KUNIT_EXPECT_EQ(test, tx.backlight.nits, 250U);
-	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250U);
+	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250 * DCP_BL_NIT);
 
 	/* After completion, -EALREADY skips wire update while carrying actual nits. */
 	KUNIT_ASSERT_TRUE(test, dcp_backlight_complete(dcp, tx.backlight.sequence, true));
@@ -2673,7 +3246,7 @@ static void v27_apply_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, update, (u8)0);
 	KUNIT_EXPECT_EQ(test, nits, 0ULL);
 	KUNIT_EXPECT_FALSE(test, tx.backlight_reserved);
-	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250U);
+	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250 * DCP_BL_NIT);
 }
 
 static void v27_multi_surface_fb_destroy(struct drm_framebuffer *fb)
@@ -2809,6 +3382,13 @@ static void v27_idle_cache_disable_prc_gating_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(m270), 0U);
 	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(m273), 0U);
 	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(NULL), 0U);
+
+	/* So is the dither's. */
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m272), 31U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m272_h17p), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m270), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m273), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(NULL), 0U);
 
 	/* Fallback path when no calibration has been uploaded. */
 	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_disable_prc(dcp));
@@ -3499,13 +4079,25 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_vrr_reselect_test),
 	KUNIT_CASE(v27_external_backlight_apply_test),
 	KUNIT_CASE(v27_external_backlight_update_test),
+	KUNIT_CASE(v27_panel_edr_reference_test),
+	KUNIT_CASE(v27_surface_sweep_test),
+	KUNIT_CASE(v27_surface_formats_test),
+	KUNIT_CASE(v27_fp16_headroom_test),
+	KUNIT_CASE(v27_linear_fp16_scope_test),
 	KUNIT_CASE(v27_panel_curve_clear_active_test),
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),
 	KUNIT_CASE(v27_panel_curve_clear_error_once_test),
+	KUNIT_CASE(v27_pq_curves_set_clear_test),
+	KUNIT_CASE(v27_pq_curves_refused_test),
+	KUNIT_CASE(v27_pq_curves_clear_error_test),
+	KUNIT_CASE(v27_pq_curves_unsupported_test),
+	KUNIT_CASE(v27_fp16_retained_backlight_test),
 	KUNIT_CASE(v27_panel_edr_wind_down_test),
 	KUNIT_CASE(v27_panel_edr_hold_until_backlight_test),
 	KUNIT_CASE(v27_panel_edr_s2idle_zero_before_d598_test),
 	KUNIT_CASE(v27_panel_edr_poweroff_sdr_no_boost_test),
+	KUNIT_CASE(v27_present_matrix_restores_cached_ctm_test),
+	KUNIT_CASE(v27_ctm_only_commit_test),
 	KUNIT_CASE(v27_apply_backlight_test),
 	KUNIT_CASE(v27_multi_surface_idle_blm_disarm_test),
 	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),

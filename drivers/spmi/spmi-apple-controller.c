@@ -210,35 +210,73 @@ static u32 apple_spmi_fault_readl(void __iomem *reg)
 	return readl(reg);
 }
 
-/* Ack the fault interrupt, then pop and log every queued fault record */
-static void apple_spmi_drain_faults(struct device *dev, struct apple_spmi *spmi)
+static unsigned int apple_spmi_pop_faults(struct apple_spmi *spmi, u32 *faults,
+					  unsigned int max, bool count_faults,
+					  unsigned int *first_seq)
 {
-	void __iomem *ack = spmi->regs + APPLE_SPMI_GEN4_IRQ_ACK + (APPLE_SPMI_GEN4_FAULT_IRQ / 32) * 4;
-	u32 bit = BIT(APPLE_SPMI_GEN4_FAULT_IRQ % 32);
-	u32 faults[SPMI_FAULT_QUEUE_MAX];
-	unsigned int count = 0, first_seq;
+	void __iomem *ack = spmi->regs +
+			    apple_spmi_irq_reg(APPLE_SPMI_GEN4_IRQ_ACK,
+					       APPLE_SPMI_GEN4_FAULT_IRQ);
+	u32 bit = apple_spmi_irq_bit(APPLE_SPMI_GEN4_FAULT_IRQ);
+	unsigned int count = 0;
 	unsigned long flags;
 	unsigned int i;
 
 	if (!spmi->faults)
-		return;
+		return 0;
 
 	raw_spin_lock_irqsave(&spmi->fault_lock, flags);
 	if (readl(ack) & bit)
 		writel(bit, ack);
-	first_seq = spmi->nfaults;
-	for (i = 0; i < SPMI_FAULT_QUEUE_MAX; i++) {
-		if (apple_spmi_fault_readl(spmi->faults + spmi->hw->status) & spmi->hw->rx_empty)
+	if (first_seq)
+		*first_seq = spmi->nfaults;
+	for (i = 0; i < max; i++) {
+		if (apple_spmi_fault_readl(spmi->faults + spmi->hw->status) &
+		    spmi->hw->rx_empty)
 			break;
-		faults[count++] = apple_spmi_fault_readl(spmi->faults + spmi->hw->reply);
-		spmi->nfaults++;
+		faults[count++] = apple_spmi_fault_readl(spmi->faults +
+							 spmi->hw->reply);
+		if (count_faults)
+			spmi->nfaults++;
 	}
 	raw_spin_unlock_irqrestore(&spmi->fault_lock, flags);
 
+	return count;
+}
+
+/* Ack the fault interrupt, then pop and log every queued fault record */
+static void apple_spmi_drain_faults(struct device *dev, struct apple_spmi *spmi)
+{
+	u32 faults[SPMI_FAULT_QUEUE_MAX];
+	unsigned int count, first_seq = 0;
+	unsigned int i;
+
+	count = apple_spmi_pop_faults(spmi, faults, ARRAY_SIZE(faults), true,
+				      &first_seq);
 	for (i = 0; i < count; i++)
 		dev_warn_ratelimited(dev, "fault %#010x (%u so far)\n",
 				     faults[i], first_seq + i + 1);
 }
+
+/*
+ * Firmware leaves pre-boot records queued on generation 4 USB-PD controllers
+ * before Linux starts using the bus (seen under macOS too). Ack and empty the
+ * queue at probe without warning or counting them against runtime faults.
+ */
+static void apple_spmi_drain_boot_faults(struct device *dev,
+					 struct apple_spmi *spmi)
+{
+	u32 faults[SPMI_FAULT_QUEUE_MAX];
+	unsigned int count, i;
+
+	count = apple_spmi_pop_faults(spmi, faults, ARRAY_SIZE(faults), false,
+				      NULL);
+	for (i = 0; i < count; i++)
+		dev_dbg(dev, "discarded pre-boot fault %#010x (%u/%u)\n",
+			faults[i], i + 1, count);
+}
+
+static void apple_spmi_irq_sync(unsigned int irq);
 
 /* Wait for Rx FIFO to have something */
 static int apple_spmi_wait_rx_not_empty(struct spmi_controller *ctrl)
@@ -247,7 +285,7 @@ static int apple_spmi_wait_rx_not_empty(struct spmi_controller *ctrl)
 	int ret;
 	u32 status;
 
-	if (spmi->notify_irq) {
+	if (READ_ONCE(spmi->notify_irq)) {
 		ret = wait_for_completion_timeout(&spmi->fifo_rx,
 			usecs_to_jiffies(REG_POLL_TIMEOUT_US));
 		if (!ret)
@@ -318,6 +356,10 @@ static int __spmi_raw_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid, u16 para
 		} else {
 			writel(SPMI_ACT_FIFO_FLUSH, spmi->regs + SPMI_ACT_REG);
 			apple_spmi_irq_ack_raw(spmi, spmi->num_irqs);
+			/* Flush posted writes before synchronizing any in-flight IRQ. */
+			readl(spmi->regs + spmi->hw->status);
+			if (READ_ONCE(spmi->notify_irq) && spmi->irq > 0)
+				apple_spmi_irq_sync(spmi->irq);
 		}
 		spmi->prev_fail = false;
 	}
@@ -544,15 +586,24 @@ static int apple_spmi_irq_domain_alloc(struct irq_domain *irqd, unsigned int vir
 static void apple_spmi_irq_domain_free(struct irq_domain *irqd, unsigned int virq,
 				unsigned int nr_irqs)
 {
+	struct apple_spmi *spmi = irqd->host_data;
+	unsigned long flags;
 	int i;
 
 	for (i = 0; i < nr_irqs; i++) {
 		struct irq_data *d = irq_domain_get_irq_data(irqd, virq + i);
-		struct apple_spmi *spmi = irqd->host_data;
 
-		clear_bit(d->hwirq, spmi->irq_used);
+		if (d && d->hwirq < spmi->num_irqs) {
+			raw_spin_lock_irqsave(&spmi->irq_mask_lock, flags);
+			apple_spmi_irq_mask_raw(spmi, d->hwirq);
+			readl(spmi->regs + spmi->hw->irq_mask + (d->hwirq / 32) * 4);
+			clear_bit(d->hwirq, spmi->irq_mask_cache);
+			clear_bit(d->hwirq, spmi->irq_used);
+			raw_spin_unlock_irqrestore(&spmi->irq_mask_lock, flags);
+		}
 		irq_set_handler(virq + i, NULL);
-		irq_domain_reset_irq_data(d);
+		if (d)
+			irq_domain_reset_irq_data(d);
 	}
 }
 
@@ -585,9 +636,24 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 	}
 	raw_pending |= !!val;
 	if (val & BIT(notify % 32)) {
-		apple_spmi_irq_ack_raw(spmi, notify);
-		complete(&spmi->fifo_rx);
-		handled = true;
+		if (READ_ONCE(spmi->notify_irq)) {
+			apple_spmi_irq_ack_raw(spmi, notify);
+			complete(&spmi->fifo_rx);
+			handled = true;
+		} else if (spmi->hw->legacy_irqs &&
+			   !(readl(spmi->regs + spmi->hw->irq_mask +
+				   (notify / 32) * 4) & BIT(notify % 32))) {
+			held = true;
+		} else {
+			/*
+			 * Gen4 never masks the reply notification (0x420 does
+			 * not toggle) and leaves notify_irq false; ack it (and
+			 * any unmasked legacy notify bit) without completing
+			 * fifo_rx so it cannot storm the parent IRQ.
+			 */
+			apple_spmi_irq_ack_raw(spmi, notify);
+			handled = true;
+		}
 	}
 	/* Other queues' responses, such as the sleep's own commands at the debug link's cut. */
 	val &= ~BIT(notify % 32);
@@ -604,6 +670,8 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 	}
 
 	for (offset = 0; offset < notify / 8; offset += sizeof(val)) {
+		unsigned long used = READ_ONCE(spmi->irq_used[offset / sizeof(val)]);
+		unsigned long mask = READ_ONCE(spmi->irq_mask_cache[offset / sizeof(val)]);
 		unsigned long stray;
 
 		val = readq(spmi->regs + spmi->hw->irq_ack + offset);
@@ -615,12 +683,12 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 		 * A used source that is masked, as all are until the resume enables them, stays
 		 * pending for its unmask: it isn't a bad interrupt either.
 		 */
-		stray = val & ~spmi->irq_used[offset / sizeof(val)];
+		stray = val & ~used;
 		if (stray && spmi->keep_pending) {
-			void __iomem *mask = spmi->regs + spmi->hw->irq_mask + offset;
-			u64 enabled = readl(mask);
+			void __iomem *mask_reg = spmi->regs + spmi->hw->irq_mask + offset;
+			u64 enabled = readl(mask_reg);
 
-			enabled |= (u64)readl(mask + 4) << 32;
+			enabled |= (u64)readl(mask_reg + 4) << 32;
 			held |= !!(stray & ~enabled);
 			stray &= enabled;
 		}
@@ -629,8 +697,7 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 			writel(upper_32_bits(stray), spmi->regs + spmi->hw->irq_ack + offset + 4);
 			handled = true;
 		}
-		if (val & spmi->irq_used[offset / sizeof(val)] &
-		    ~spmi->irq_mask_cache[offset / sizeof(val)])
+		if (val & used & ~mask)
 			held = true;
 		/**
 		 * because of other masters in the bus, we're going to get a multitude of
@@ -638,7 +705,7 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 		 * optimized for the nonexistent path, so instead we mask with (a locally
 		 * cached version of) the IRQ mask
 		 */
-		val &= spmi->irq_mask_cache[offset / sizeof(val)];
+		val &= mask & used;
 		for_each_set_bit(bit, &val, 64) {
 			generic_handle_domain_irq(spmi->irqd, offset * 8 + bit);
 			handled = true;
@@ -724,7 +791,7 @@ static void apple_spmi_teardown_irq(void *data)
 	/* Flush posted mask writes before detaching the parent IRQ. */
 	readl(spmi->regs + spmi->hw->irq_mask);
 	bitmap_zero(spmi->irq_mask_cache, SPMI_MAX_PERIPHERAL_IRQS);
-	spmi->notify_irq = false;
+	WRITE_ONCE(spmi->notify_irq, false);
 	spmi->notify_parked = false;
 	raw_spin_unlock_irqrestore(&spmi->irq_mask_lock, flags);
 
@@ -779,8 +846,10 @@ static int apple_spmi_init_irq(struct platform_device *pdev,
 
 	irq_set_chained_handler_and_data(spmi->irq, apple_spmi_irq_handler, spmi);
 	if (spmi->hw->legacy_irqs) {
-		apple_spmi_irq_unmask_raw(spmi, spmi->num_irqs);
-		spmi->notify_irq = true;
+		WRITE_ONCE(spmi->notify_irq, true);
+		writel(BIT(spmi->num_irqs % 32),
+		       spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
+		readl(spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
 	}
 
 	return 0;
@@ -794,20 +863,61 @@ static int apple_spmi_init_irq(struct platform_device *pdev,
  * macOS clears the same enable bit at about the same point (measured under aura).
  * Any command sent from here on polls for its response.
  */
+static bool apple_spmi_suspend_via_firmware(void)
+{
+#if IS_ENABLED(CONFIG_SPMI_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(apple_spmi_suspend_via_firmware);
+#endif
+	return pm_suspend_via_firmware();
+}
+
+static bool apple_spmi_resume_via_firmware(void)
+{
+#if IS_ENABLED(CONFIG_SPMI_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(apple_spmi_resume_via_firmware);
+#endif
+	return pm_resume_via_firmware();
+}
+
+static void apple_spmi_drain_stale_rx(struct device *dev,
+				      struct apple_spmi *spmi,
+				      const char *when)
+{
+	unsigned int stale = 0;
+
+	while (!(readl(spmi->regs + spmi->hw->status) & spmi->hw->rx_empty) &&
+	       stale < 64) {
+		readl(spmi->regs + spmi->hw->reply);
+		stale++;
+	}
+	if (stale)
+		dev_info(dev, "dropped %u stale reply words after the %s\n",
+			 stale, when);
+	if (!(readl(spmi->regs + spmi->hw->status) & spmi->hw->rx_empty)) {
+		if (spmi->hw->legacy_irqs) {
+			writel(SPMI_ACT_FIFO_FLUSH, spmi->regs + SPMI_ACT_REG);
+			readl(spmi->regs + spmi->hw->status);
+		}
+		spmi->prev_fail = true;
+		dev_warn(dev, "reply FIFO did not empty after the %s\n", when);
+	}
+}
+
 static int apple_spmi_suspend_noirq(struct device *dev)
 {
 	struct apple_spmi *spmi = dev_get_drvdata(dev);
 	unsigned long flags;
 
-	if (!spmi->notify_irq || !pm_suspend_via_firmware())
+	if (!READ_ONCE(spmi->notify_irq) || !apple_spmi_suspend_via_firmware())
 		return 0;
 
 	guard(mutex)(&spmi->fifo_lock);
-	spmi->notify_irq = false;
-	spmi->notify_parked = true;
 	raw_spin_lock_irqsave(&spmi->irq_mask_lock, flags);
+	WRITE_ONCE(spmi->notify_irq, false);
+	spmi->notify_parked = true;
 	apple_spmi_irq_mask_raw(spmi, spmi->num_irqs);
 	apple_spmi_irq_ack_raw(spmi, spmi->num_irqs);
+	readl(spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
 	raw_spin_unlock_irqrestore(&spmi->irq_mask_lock, flags);
 
 	return 0;
@@ -817,51 +927,47 @@ static int apple_spmi_resume_noirq(struct device *dev)
 {
 	struct apple_spmi *spmi = dev_get_drvdata(dev);
 	u32 words[SPMI_MAX_PERIPHERAL_IRQS / 32];
+	bool fw_resume;
 	unsigned long flags;
 	size_t i;
 
 	if (!spmi->notify_parked) {
 		/* Gen 4 never parks the notification, but a firmware sleep entry writes the mask bank itself. */
-		if (spmi->hw->legacy_irqs || !spmi->irqd || !pm_resume_via_firmware())
+		if (spmi->hw->legacy_irqs || !spmi->irqd || !apple_spmi_resume_via_firmware())
 			return 0;
 		raw_spin_lock_irqsave(&spmi->irq_mask_lock, flags);
 		bitmap_to_arr32(words, spmi->irq_mask_cache, spmi->num_irqs);
 		for (i = 0; i < spmi->num_irqs / 32; i++)
 			writel(words[i], spmi->regs + spmi->hw->irq_mask + i * 4);
+		readl(spmi->regs + spmi->hw->irq_mask);
 		raw_spin_unlock_irqrestore(&spmi->irq_mask_lock, flags);
 		return 0;
 	}
 
 	guard(mutex)(&spmi->fifo_lock);
+	fw_resume = apple_spmi_resume_via_firmware();
 	/*
 	 * Firmware and the platform's sleep code use this queue while Linux is
 	 * away. Every command of ours was answered before the suspend, so any
 	 * reply waiting now is someone else's, and would be read as the reply
 	 * to our next command.
 	 */
-	if (pm_resume_via_firmware()) {
-		unsigned int stale = 0;
-
-		while (!(readl(spmi->regs + spmi->hw->status) & spmi->hw->rx_empty) &&
-		       stale < 64) {
-			readl(spmi->regs + spmi->hw->reply);
-			stale++;
-		}
-		if (stale)
-			dev_info(dev, "dropped %u stale reply words after the wake\n", stale);
-	}
+	if (fw_resume)
+		apple_spmi_drain_stale_rx(dev, spmi, "wake");
 	raw_spin_lock_irqsave(&spmi->irq_mask_lock, flags);
 	/* Whether the enables survive a real sleep has not been measured. */
-	if (pm_resume_via_firmware()) {
+	if (fw_resume) {
 		bitmap_to_arr32(words, spmi->irq_mask_cache, spmi->num_irqs);
 		for (i = 0; i < spmi->num_irqs / 32; i++)
 			writel(words[i], spmi->regs + spmi->hw->irq_mask + i * 4);
 	}
 	apple_spmi_irq_ack_raw(spmi, spmi->num_irqs);
-	apple_spmi_irq_unmask_raw(spmi, spmi->num_irqs);
-	raw_spin_unlock_irqrestore(&spmi->irq_mask_lock, flags);
 	spmi->notify_parked = false;
-	spmi->notify_irq = true;
+	WRITE_ONCE(spmi->notify_irq, true);
+	writel(BIT(spmi->num_irqs % 32),
+	       spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
+	readl(spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
+	raw_spin_unlock_irqrestore(&spmi->irq_mask_lock, flags);
 
 	return 0;
 }
@@ -875,26 +981,31 @@ static int apple_spmi_restore_noirq(struct device *dev)
 {
 	struct apple_spmi *spmi = dev_get_drvdata(dev);
 	u32 words[SPMI_MAX_PERIPHERAL_IRQS / 32];
-	unsigned int stale = 0;
+	bool restore_notify;
 	unsigned long flags;
 	size_t i;
 
 	guard(mutex)(&spmi->fifo_lock);
-	while (!(readl(spmi->regs + spmi->hw->status) & spmi->hw->rx_empty) && stale < 64) {
-		readl(spmi->regs + spmi->hw->reply);
-		stale++;
-	}
-	if (stale)
-		dev_info(dev, "dropped %u stale reply words after the restore\n", stale);
+	apple_spmi_drain_stale_rx(dev, spmi, "restore");
 	if (!spmi->irqd)
 		return 0;
 	raw_spin_lock_irqsave(&spmi->irq_mask_lock, flags);
 	bitmap_to_arr32(words, spmi->irq_mask_cache, spmi->num_irqs);
 	for (i = 0; i < spmi->num_irqs / 32; i++)
 		writel(words[i], spmi->regs + spmi->hw->irq_mask + i * 4);
-	if (spmi->notify_irq) {
+	restore_notify = READ_ONCE(spmi->notify_irq) || spmi->notify_parked;
+	if (restore_notify) {
 		apple_spmi_irq_ack_raw(spmi, spmi->num_irqs);
-		apple_spmi_irq_unmask_raw(spmi, spmi->num_irqs);
+		spmi->notify_parked = false;
+		WRITE_ONCE(spmi->notify_irq, true);
+		writel(BIT(spmi->num_irqs % 32),
+		       spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
+		readl(spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
+	} else if (spmi->hw->legacy_irqs) {
+		writel(0, spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
+		readl(spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
+	} else {
+		readl(spmi->regs + spmi->hw->irq_mask);
 	}
 	raw_spin_unlock_irqrestore(&spmi->irq_mask_lock, flags);
 
@@ -964,7 +1075,7 @@ static int apple_spmi_probe(struct platform_device *pdev)
 		spmi->faults = devm_platform_ioremap_resource(pdev, 1);
 		if (IS_ERR(spmi->faults))
 			return PTR_ERR(spmi->faults);
-		apple_spmi_drain_faults(&pdev->dev, spmi);
+		apple_spmi_drain_boot_faults(&pdev->dev, spmi);
 	}
 
 	ctrl->dev.of_node = pdev->dev.of_node;
@@ -976,7 +1087,7 @@ static int apple_spmi_probe(struct platform_device *pdev)
 	spmi->irq = platform_get_irq_optional(pdev, 0);
 	if (spmi->irq < 0 && spmi->irq != -ENXIO)
 		return spmi->irq;
-	if (spmi->irq >= 0) {
+	if (spmi->irq > 0) {
 		ret = apple_spmi_init_irq(pdev, spmi, spmi->irq);
 		if (ret)
 			return ret;
@@ -1018,17 +1129,24 @@ int apple_spmi_fifo_trylock(struct device *dev)
 {
 	struct apple_spmi *spmi;
 
-	if (dev->driver != &apple_spmi_driver.driver)
+	if (!dev || dev->driver != &apple_spmi_driver.driver)
 		return -ENODEV;
 	spmi = dev_get_drvdata(dev);
+	if (!spmi)
+		return -ENODEV;
 	return mutex_trylock(&spmi->fifo_lock) ? 0 : -EBUSY;
 }
 EXPORT_SYMBOL_GPL(apple_spmi_fifo_trylock);
 
 void apple_spmi_fifo_unlock(struct device *dev)
 {
-	struct apple_spmi *spmi = dev_get_drvdata(dev);
+	struct apple_spmi *spmi;
 
+	if (!dev || dev->driver != &apple_spmi_driver.driver)
+		return;
+	spmi = dev_get_drvdata(dev);
+	if (!spmi)
+		return;
 	mutex_unlock(&spmi->fifo_lock);
 }
 EXPORT_SYMBOL_GPL(apple_spmi_fifo_unlock);
@@ -1302,11 +1420,19 @@ struct apple_spmi_fault_test_ctx {
 	struct device *dev;
 	u32 *regs;
 	u32 *fault_regs;
+	const u32 *records;
+	unsigned int nrecords;
+	unsigned int popped;
 	unsigned int queued;
 	unsigned int underflows;
 	bool injected_reentry;
 	bool saw_irqs_disabled;
 };
+
+static void apple_spmi_test_clear_fault_stub(void *unused)
+{
+	WRITE_ONCE(apple_spmi_fault_readl_stub, NULL);
+}
 
 static u32 apple_spmi_test_fault_readl(void __iomem *reg)
 {
@@ -1340,12 +1466,17 @@ static u32 apple_spmi_test_fault_readl(void __iomem *reg)
 		return st;
 	}
 	if (off == ctx->spmi->hw->reply) {
+		u32 word = 0x12340001;
+
 		if (!ctx->queued) {
 			ctx->underflows++;
 			return 0xdeadbeef;
 		}
+		if (ctx->records && ctx->popped < ctx->nrecords)
+			word = ctx->records[ctx->popped];
+		ctx->popped++;
 		ctx->queued--;
-		return 0x12340001;
+		return word;
 	}
 	return readl(reg);
 }
@@ -1381,14 +1512,98 @@ static void apple_spmi_drain_faults_serialized_test(struct kunit *test)
 	ctx->queued = 1;
 	test->priv = ctx;
 
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_spmi_test_clear_fault_stub,
+						  NULL),
+			0);
 	WRITE_ONCE(apple_spmi_fault_readl_stub, apple_spmi_test_fault_readl);
 	apple_spmi_drain_faults(dev, spmi);
-	WRITE_ONCE(apple_spmi_fault_readl_stub, NULL);
 
 	KUNIT_EXPECT_TRUE(test, ctx->saw_irqs_disabled);
 	KUNIT_EXPECT_EQ(test, ctx->underflows, 0U);
 	KUNIT_EXPECT_EQ(test, spmi->nfaults, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->queued, 0U);
+}
+
+static void apple_spmi_drain_boot_faults_test(struct kunit *test)
+{
+	static const u32 records[] = {
+		0x6a100f00,
+		0x6a100f00,
+		0x6a100f01,
+		0x65000c60,
+	};
+	const u32 ack_idx = apple_spmi_irq_reg(APPLE_SPMI_GEN4_IRQ_ACK,
+					       APPLE_SPMI_GEN4_FAULT_IRQ) / 4;
+	const u32 fault_bit = apple_spmi_irq_bit(APPLE_SPMI_GEN4_FAULT_IRQ);
+	const u32 other_bit = BIT(0);
+	struct apple_spmi_fault_test_ctx *ctx;
+	struct apple_spmi *spmi;
+	struct device *dev;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->regs = kunit_kzalloc(test, APPLE_SPMI_TEST_REGS_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->regs);
+	ctx->fault_regs = kunit_kzalloc(test, APPLE_SPMI_TEST_FAULTS_SIZE,
+					GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->fault_regs);
+	spmi = kunit_kzalloc(test, sizeof(*spmi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, spmi);
+
+	dev = kunit_device_register(test, "apple-spmi-boot-fault-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	spmi->dev = dev;
+	spmi->regs = (__force void __iomem *)ctx->regs;
+	spmi->faults = (__force void __iomem *)ctx->fault_regs;
+	spmi->hw = &apple_spmi_gen4;
+	spmi->num_irqs = 256;
+	raw_spin_lock_init(&spmi->fault_lock);
+
+	ctx->spmi = spmi;
+	ctx->dev = dev;
+	ctx->records = records;
+	ctx->nrecords = ARRAY_SIZE(records);
+	ctx->queued = 3;
+	ctx->regs[ack_idx] = fault_bit | other_bit;
+	test->priv = ctx;
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_spmi_test_clear_fault_stub,
+						  NULL),
+			0);
+	WRITE_ONCE(apple_spmi_fault_readl_stub, apple_spmi_test_fault_readl);
+
+	/* Probe-time drain must ack and empty the FIFO without counting faults. */
+	apple_spmi_drain_boot_faults(dev, spmi);
+
+	KUNIT_EXPECT_TRUE(test, ctx->saw_irqs_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->underflows, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->queued, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->popped, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ack_idx], fault_bit);
+	KUNIT_EXPECT_EQ(test, spmi->nfaults, 0U);
+
+	/* A later runtime fault must start counting from 1, not after the boot backlog. */
+	ctx->queued = 1;
+	ctx->regs[ack_idx] = other_bit;
+	apple_spmi_drain_faults(dev, spmi);
+
+	KUNIT_EXPECT_EQ(test, ctx->underflows, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->queued, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->popped, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ack_idx], other_bit);
+	KUNIT_EXPECT_EQ(test, spmi->nfaults, 1U);
+
+	/* Controllers without a mapped fault window must be a safe no-op. */
+	spmi->faults = NULL;
+	ctx->regs[ack_idx] = fault_bit | other_bit;
+	apple_spmi_drain_boot_faults(dev, spmi);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ack_idx], fault_bit | other_bit);
+	KUNIT_EXPECT_EQ(test, spmi->nfaults, 1U);
 }
 
 struct apple_spmi_wake_test_ctx {
@@ -1596,14 +1811,403 @@ static void apple_spmi_valid_ext_read_16_test(struct kunit *test)
 			apple_spmi_pack_cmd(expected_opc, sid, 0x42));
 }
 
+static void apple_spmi_test_noop_eoi(struct irq_data *d)
+{
+}
+
+static struct irq_chip apple_spmi_test_parent_chip = {
+	.name = "apple-spmi-test-parent",
+	.irq_eoi = apple_spmi_test_noop_eoi,
+};
+
+struct apple_spmi_free_test_ctx {
+	struct fwnode_handle *fwnode;
+	struct irq_domain *irqd;
+	unsigned int virq;
+};
+
+static void apple_spmi_test_free_cleanup(void *data)
+{
+	struct apple_spmi_free_test_ctx *fctx = data;
+
+	if (fctx->virq)
+		irq_dispose_mapping(fctx->virq);
+	if (!IS_ERR_OR_NULL(fctx->irqd))
+		irq_domain_remove(fctx->irqd);
+	if (fctx->fwnode)
+		irq_domain_free_fwnode(fctx->fwnode);
+}
+
+static void apple_spmi_irq_domain_free_masks_and_clears_test(struct kunit *test)
+{
+	struct apple_spmi_free_test_ctx *fctx;
+	struct irq_domain_info info = {};
+	struct irq_fwspec fwspec = {};
+	struct apple_spmi *spmi;
+	struct irq_desc *desc;
+	struct irq_data *d;
+	u32 *regs;
+	const unsigned int hwirq = 37;
+
+	fctx = kunit_kzalloc(test, sizeof(*fctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fctx);
+	spmi = kunit_kzalloc(test, sizeof(*spmi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, spmi);
+	regs = kunit_kzalloc(test, APPLE_SPMI_TEST_REGS_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	desc = kunit_kzalloc(test, sizeof(*desc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, desc);
+
+	spmi->regs = (__force void __iomem *)regs;
+	spmi->hw = &apple_spmi_gen1;
+	spmi->num_irqs = 256;
+	raw_spin_lock_init(&spmi->irq_mask_lock);
+	init_completion(&spmi->fifo_rx);
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_spmi_test_free_cleanup,
+						  fctx),
+			0);
+
+	fctx->fwnode = irq_domain_alloc_named_fwnode("apple-spmi-free-test");
+	KUNIT_ASSERT_NOT_NULL(test, fctx->fwnode);
+
+	info.fwnode = fctx->fwnode;
+	info.hwirq_max = ~0U;
+	info.ops = &apple_spmi_irq_domain_ops;
+	info.host_data = spmi;
+	fctx->irqd = irq_domain_instantiate(&info);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(fctx->irqd));
+	spmi->irqd = fctx->irqd;
+
+	fwspec.fwnode = fctx->fwnode;
+	fwspec.param_count = 2;
+	fwspec.param[0] = hwirq;
+	fwspec.param[1] = IRQ_TYPE_EDGE_RISING;
+	fctx->virq = irq_create_fwspec_mapping(&fwspec);
+	KUNIT_ASSERT_NE(test, fctx->virq, 0U);
+
+	d = irq_domain_get_irq_data(fctx->irqd, fctx->virq);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	apple_spmi_irq_unmask(d);
+	KUNIT_EXPECT_TRUE(test, test_bit(hwirq, spmi->irq_used));
+	KUNIT_EXPECT_TRUE(test, test_bit(hwirq, spmi->irq_mask_cache));
+	KUNIT_EXPECT_EQ(test,
+			regs[(apple_spmi_gen1.irq_mask + (hwirq / 32) * 4) / 4] &
+			BIT(hwirq % 32),
+			BIT(hwirq % 32));
+
+	/* Disposing the mapping must mask HW and clear both mask cache and irq_used. */
+	irq_dispose_mapping(fctx->virq);
+	fctx->virq = 0;
+	KUNIT_EXPECT_FALSE(test, test_bit(hwirq, spmi->irq_used));
+	KUNIT_EXPECT_FALSE(test, test_bit(hwirq, spmi->irq_mask_cache));
+	KUNIT_EXPECT_EQ(test,
+			regs[(apple_spmi_gen1.irq_mask + (hwirq / 32) * 4) / 4] &
+			BIT(hwirq % 32),
+			0U);
+
+	/*
+	 * Even if irq_mask_cache had a stale bit for an unused hwirq, the chained
+	 * handler must treat it as stray and never dispatch an unmapped hwirq.
+	 */
+	set_bit(hwirq, spmi->irq_mask_cache);
+	regs[(apple_spmi_gen1.irq_ack + (hwirq / 32) * 4) / 4] = BIT(hwirq % 32);
+	desc->irq_data.common = &desc->irq_common_data;
+	desc->irq_common_data.handler_data = spmi;
+	desc->irq_data.chip = &apple_spmi_test_parent_chip;
+	apple_spmi_irq_handler(desc);
+	KUNIT_EXPECT_EQ(test, spmi->held_spurious, 0U);
+}
+
+static void apple_spmi_irq_handler_notify_parked_test(struct kunit *test)
+{
+	struct apple_spmi *spmi;
+	struct irq_desc *desc;
+	u32 *regs;
+	size_t notify_ack_idx, notify_mask_idx;
+	u32 notify_bit;
+
+	spmi = kunit_kzalloc(test, sizeof(*spmi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, spmi);
+	regs = kunit_kzalloc(test, APPLE_SPMI_TEST_REGS_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	desc = kunit_kzalloc(test, sizeof(*desc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, desc);
+
+	spmi->regs = (__force void __iomem *)regs;
+	spmi->hw = &apple_spmi_gen1;
+	spmi->num_irqs = 256;
+	spmi->keep_pending = true;
+	WRITE_ONCE(spmi->notify_irq, false);
+	spmi->notify_parked = true;
+	raw_spin_lock_init(&spmi->irq_mask_lock);
+	init_completion(&spmi->fifo_rx);
+
+	desc->irq_data.common = &desc->irq_common_data;
+	desc->irq_common_data.handler_data = spmi;
+	desc->irq_data.chip = &apple_spmi_test_parent_chip;
+
+	notify_ack_idx = (apple_spmi_gen1.irq_ack + (spmi->num_irqs / 32) * 4) / 4;
+	notify_mask_idx = (apple_spmi_gen1.irq_mask + (spmi->num_irqs / 32) * 4) / 4;
+	notify_bit = BIT(spmi->num_irqs % 32);
+
+	/*
+	 * While parked and masked in HW, a pending notify bit must be held
+	 * without acknowledging it or waking fifo_rx. BIT(1) stays masked so
+	 * the ack register changes only if notify itself is explicitly acked.
+	 */
+	regs[notify_mask_idx] = 0;
+	regs[notify_ack_idx] = notify_bit | BIT(1);
+	apple_spmi_irq_handler(desc);
+	KUNIT_EXPECT_FALSE(test, completion_done(&spmi->fifo_rx));
+	KUNIT_EXPECT_EQ(test, regs[notify_ack_idx], notify_bit | BIT(1));
+	KUNIT_EXPECT_EQ(test, spmi->held_spurious, 1U);
+
+	/*
+	 * If a legacy notify bit is unmasked in HW while !notify_irq, ack it
+	 * without completing fifo_rx so it cannot storm the parent IRQ.
+	 */
+	regs[notify_mask_idx] = notify_bit;
+	regs[notify_ack_idx] = notify_bit | BIT(1);
+	apple_spmi_irq_handler(desc);
+	KUNIT_EXPECT_FALSE(test, completion_done(&spmi->fifo_rx));
+	KUNIT_EXPECT_EQ(test, regs[notify_ack_idx], notify_bit);
+	KUNIT_EXPECT_EQ(test, spmi->held_spurious, 0U);
+
+	/* Once unparked, the notify bit must ack and complete fifo_rx. */
+	WRITE_ONCE(spmi->notify_irq, true);
+	spmi->notify_parked = false;
+	regs[notify_ack_idx] = notify_bit | BIT(1);
+	apple_spmi_irq_handler(desc);
+	KUNIT_EXPECT_TRUE(test, completion_done(&spmi->fifo_rx));
+	KUNIT_EXPECT_EQ(test, regs[notify_ack_idx], notify_bit);
+}
+
+static void apple_spmi_irq_handler_gen4_notify_ack_test(struct kunit *test)
+{
+	struct apple_spmi *spmi;
+	struct irq_desc *desc;
+	u32 *regs;
+	size_t notify_ack_idx, notify_mask_idx;
+	u32 notify_bit;
+
+	spmi = kunit_kzalloc(test, sizeof(*spmi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, spmi);
+	regs = kunit_kzalloc(test, APPLE_SPMI_TEST_REGS_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	desc = kunit_kzalloc(test, sizeof(*desc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, desc);
+
+	spmi->regs = (__force void __iomem *)regs;
+	spmi->hw = &apple_spmi_gen4;
+	spmi->num_irqs = 256;
+	WRITE_ONCE(spmi->notify_irq, false);
+	raw_spin_lock_init(&spmi->irq_mask_lock);
+	init_completion(&spmi->fifo_rx);
+
+	desc->irq_data.common = &desc->irq_common_data;
+	desc->irq_common_data.handler_data = spmi;
+	desc->irq_data.chip = &apple_spmi_test_parent_chip;
+
+	notify_ack_idx = (apple_spmi_gen4.irq_ack + (spmi->num_irqs / 32) * 4) / 4;
+	notify_mask_idx = (apple_spmi_gen4.irq_mask + (spmi->num_irqs / 32) * 4) / 4;
+	notify_bit = BIT(spmi->num_irqs % 32);
+
+	/*
+	 * On Gen4 (!legacy_irqs), notify_irq is always false and 0x420 cannot
+	 * mask the notify bit. The handler must handle and ack BIT(notify % 32)
+	 * without completing fifo_rx.
+	 */
+	spmi->held_spurious = 3;
+	regs[notify_mask_idx] = 0;
+	regs[notify_ack_idx] = notify_bit;
+	apple_spmi_irq_handler(desc);
+	KUNIT_EXPECT_FALSE(test, completion_done(&spmi->fifo_rx));
+	KUNIT_EXPECT_EQ(test, spmi->held_spurious, 0U);
+
+	/* With masked BIT(1) held, verify notify itself is explicitly acked. */
+	spmi->keep_pending = true;
+	regs[notify_mask_idx] = 0;
+	regs[notify_ack_idx] = notify_bit | BIT(1);
+	apple_spmi_irq_handler(desc);
+	KUNIT_EXPECT_FALSE(test, completion_done(&spmi->fifo_rx));
+	KUNIT_EXPECT_EQ(test, regs[notify_ack_idx], notify_bit);
+	KUNIT_EXPECT_EQ(test, spmi->held_spurious, 0U);
+}
+
+struct apple_spmi_flush_sync_ctx {
+	struct apple_spmi *spmi;
+	u32 *regs;
+	int target_irq;
+	unsigned int sync_calls;
+	bool saw_flush;
+	bool saw_notify_ack;
+};
+
+static void apple_spmi_test_flush_sync_stub(unsigned int irq)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_spmi_flush_sync_ctx *ctx = test ? test->priv : NULL;
+	size_t notify_ack_idx;
+
+	if (!ctx || (int)irq != ctx->target_irq) {
+		synchronize_irq(irq);
+		return;
+	}
+	ctx->sync_calls++;
+	ctx->saw_flush = ctx->regs[SPMI_ACT_REG / 4] == SPMI_ACT_FIFO_FLUSH;
+	notify_ack_idx = (apple_spmi_gen1.irq_ack + (ctx->spmi->num_irqs / 32) * 4) / 4;
+	ctx->saw_notify_ack = !!(ctx->regs[notify_ack_idx] & BIT(ctx->spmi->num_irqs % 32));
+	/* Simulate a late in-flight handler completing fifo_rx before sync finishes. */
+	complete(&ctx->spmi->fifo_rx);
+}
+
+static void apple_spmi_gen1_prev_fail_flush_sync_test(struct kunit *test)
+{
+	struct apple_spmi_flush_sync_ctx *ctx;
+	struct spmi_controller *ctrl;
+	struct apple_spmi *spmi;
+	u32 *regs;
+	u8 buf[1] = {};
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctrl = apple_spmi_test_alloc_ctrl(test, &regs);
+	spmi = spmi_controller_get_drvdata(ctrl);
+
+	/* Empty status so wait_rx_not_empty() times out if reinit_completion cleared stale wake. */
+	regs[apple_spmi_gen1.status / 4] = apple_spmi_gen1.rx_empty;
+	spmi->irq = 779;
+	WRITE_ONCE(spmi->notify_irq, true);
+	spmi->prev_fail = true;
+
+	ctx->spmi = spmi;
+	ctx->regs = regs;
+	ctx->target_irq = spmi->irq;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, apple_spmi_irq_sync,
+				   apple_spmi_test_flush_sync_stub);
+
+	/* Must return -ETIMEDOUT (not -EIO from stale completion) after flushing and syncing. */
+	KUNIT_EXPECT_EQ(test, spmi_read_cmd(ctrl, SPMI_CMD_READ, 1, 0, buf, 1),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->sync_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->saw_flush);
+	KUNIT_EXPECT_TRUE(test, ctx->saw_notify_ack);
+}
+
+struct apple_spmi_fw_pm_ctx {
+	unsigned int resume_calls;
+	bool saw_irqs_disabled;
+};
+
+static bool apple_spmi_test_fw_pm_true(void)
+{
+	return true;
+}
+
+static bool apple_spmi_test_fw_resume_checked(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_spmi_fw_pm_ctx *ctx = test ? test->priv : NULL;
+
+	if (ctx) {
+		ctx->resume_calls++;
+		if (irqs_disabled())
+			ctx->saw_irqs_disabled = true;
+	}
+	return true;
+}
+
+static void apple_spmi_restore_noirq_unparks_and_drains_test(struct kunit *test)
+{
+	struct apple_spmi_fw_pm_ctx *fw_ctx;
+	struct spmi_controller *ctrl;
+	struct apple_spmi *spmi;
+	u32 *regs;
+	size_t ctrl_mask_idx;
+
+	fw_ctx = kunit_kzalloc(test, sizeof(*fw_ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fw_ctx);
+	ctrl = apple_spmi_test_alloc_ctrl(test, &regs);
+	spmi = spmi_controller_get_drvdata(ctrl);
+	raw_spin_lock_init(&spmi->irq_mask_lock);
+	dev_set_drvdata(spmi->dev, spmi);
+	spmi->irqd = (struct irq_domain *)0x1;
+	WRITE_ONCE(spmi->notify_irq, true);
+	set_bit(3, spmi->irq_mask_cache);
+	test->priv = fw_ctx;
+
+	kunit_activate_static_stub(test, apple_spmi_suspend_via_firmware,
+				   apple_spmi_test_fw_pm_true);
+	kunit_activate_static_stub(test, apple_spmi_resume_via_firmware,
+				   apple_spmi_test_fw_resume_checked);
+
+	/* Park via suspend_noirq (poweroff_noirq path before hibernation restore). */
+	KUNIT_ASSERT_EQ(test, apple_spmi_suspend_noirq(spmi->dev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(spmi->notify_irq));
+	KUNIT_EXPECT_TRUE(test, spmi->notify_parked);
+
+	/* Simulate loading-kernel stray controller mask bits and stuck non-empty RX FIFO. */
+	ctrl_mask_idx = (apple_spmi_gen1.irq_mask + (spmi->num_irqs / 32) * 4) / 4;
+	regs[ctrl_mask_idx] = 0xfffffffeU;
+	regs[apple_spmi_gen1.status / 4] = 0;
+	regs[SPMI_ACT_REG / 4] = 0;
+
+	KUNIT_ASSERT_EQ(test, apple_spmi_restore_noirq(spmi->dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(spmi->notify_irq));
+	KUNIT_EXPECT_FALSE(test, spmi->notify_parked);
+	KUNIT_EXPECT_EQ(test, regs[apple_spmi_gen1.irq_mask / 4], BIT(3));
+	KUNIT_EXPECT_EQ(test, regs[ctrl_mask_idx], BIT(spmi->num_irqs % 32));
+	KUNIT_EXPECT_EQ(test, regs[SPMI_ACT_REG / 4], SPMI_ACT_FIFO_FLUSH);
+	KUNIT_EXPECT_TRUE(test, spmi->prev_fail);
+
+	/* resume_noirq with stuck RX FIFO must also flush, flag prev_fail, and clean mask word. */
+	spmi->prev_fail = false;
+	regs[SPMI_ACT_REG / 4] = 0;
+	KUNIT_ASSERT_EQ(test, apple_spmi_suspend_noirq(spmi->dev), 0);
+	regs[ctrl_mask_idx] = 0xffff0000U;
+	KUNIT_ASSERT_EQ(test, apple_spmi_resume_noirq(spmi->dev), 0);
+	KUNIT_EXPECT_EQ(test, fw_ctx->resume_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, fw_ctx->saw_irqs_disabled);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(spmi->notify_irq));
+	KUNIT_EXPECT_FALSE(test, spmi->notify_parked);
+	KUNIT_EXPECT_EQ(test, regs[ctrl_mask_idx], BIT(spmi->num_irqs % 32));
+	KUNIT_EXPECT_EQ(test, regs[SPMI_ACT_REG / 4], SPMI_ACT_FIFO_FLUSH);
+	KUNIT_EXPECT_TRUE(test, spmi->prev_fail);
+
+	spmi->irqd = NULL;
+}
+
+static void apple_spmi_fifo_lock_guards_test(struct kunit *test)
+{
+	struct device *dev;
+
+	KUNIT_EXPECT_EQ(test, apple_spmi_fifo_trylock(NULL), -ENODEV);
+	apple_spmi_fifo_unlock(NULL);
+
+	dev = kunit_device_register(test, "apple-spmi-wrong-drv");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_EXPECT_EQ(test, apple_spmi_fifo_trylock(dev), -ENODEV);
+	apple_spmi_fifo_unlock(dev);
+}
+
 static struct kunit_case apple_spmi_test_cases[] = {
 	KUNIT_CASE(apple_spmi_teardown_irq_order_test),
 	KUNIT_CASE(apple_spmi_teardown_irq_drains_inflight_test),
 	KUNIT_CASE(apple_spmi_drain_faults_serialized_test),
+	KUNIT_CASE(apple_spmi_drain_boot_faults_test),
 	KUNIT_CASE(apple_spmi_wake_armed_respects_num_irqs_test),
 	KUNIT_CASE(apple_spmi_cmd_bounds_validation_test),
 	KUNIT_CASE(apple_spmi_cmd_null_buf_test),
 	KUNIT_CASE(apple_spmi_valid_ext_read_16_test),
+	KUNIT_CASE(apple_spmi_irq_domain_free_masks_and_clears_test),
+	KUNIT_CASE(apple_spmi_irq_handler_notify_parked_test),
+	KUNIT_CASE(apple_spmi_irq_handler_gen4_notify_ack_test),
+	KUNIT_CASE(apple_spmi_gen1_prev_fail_flush_sync_test),
+	KUNIT_CASE(apple_spmi_restore_noirq_unparks_and_drains_test),
+	KUNIT_CASE(apple_spmi_fifo_lock_guards_test),
 	{}
 };
 

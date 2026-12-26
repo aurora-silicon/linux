@@ -69,7 +69,6 @@ KNOWN = {
     ("deep-sleep", "j516m"): "switched off, light sleep only",
     ("deep-sleep", "j716s"): "not described yet, light sleep only",
     ("deep-sleep", "k114c"): "not described yet, light sleep only",
-    ("deep-sleep", "k116c"): "not described yet, light sleep only",
 }
 
 

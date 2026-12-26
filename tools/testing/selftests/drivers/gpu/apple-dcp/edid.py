@@ -196,7 +196,7 @@ static int skip(struct dcp_parse_ctx *h) { assert(!h->key);h->index++;h->key=tru
            '{ (void)ep; (void)name; (void)cut; return NULL; }\n',
            function('afk.c','static const struct apple_epic_service_ops *\nafk_match_service('),
            function('afk.c','static struct apple_epic_service *afk_epic_find_service('),
-           function('afk.h','static inline bool afk_service_retired('),function('afk.h','static inline void afk_service_abort_waiters_locked('),function('afk.h','static inline void afk_service_abort_waiters('),function('afk.h','static inline bool afk_service_supersede('),function('afk.h','static inline bool afk_service_held('),function('afk.c','static bool afk_epic_channel_retired('),
+           function('afk.h','static inline bool afk_service_retired('),function('afk.h','static inline void afk_service_abort_waiters_locked('),function('afk.h','static inline void afk_service_replaced_locked('),function('afk.h','static inline void afk_service_abort_waiters('),function('afk.h','static inline bool afk_service_supersede('),function('afk.h','static inline bool afk_service_held('),function('afk.c','static bool afk_epic_channel_retired('),
            function('afk.c','static void afk_discard_pending_open('),function('afk.c','static void afk_retry_service_init('),function('afk.c','static void afk_service_worker('),function('dcp-internal.h','static inline bool dcp_has_external_output('),function('afk.c','static void afk_recv_handle_init('),
            function('epic/dpavservep.c','static int dcpdpserv_prepare('),
            function('epic/dpavservep.c','static void dcpdpserv_teardown('),function('afk.c','static void afk_recv_handle_teardown('),
@@ -806,7 +806,7 @@ static int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
              '/* No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */\n'
              'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
              '{ (void)dcp; (void)endpoint; return NULL; }\n',
-             function('dcp.c', 'static struct apple_dcp_afkep *dcp_afkep('),
+             function('dcp.c', 'struct apple_dcp_afkep *dcp_afkep('),
              function('dcp.c', 'static void dcp_recv_msg('),
              function('epic/dpavservep.c', 'static bool dcpavserv_hdr_class('),
              function('epic/dpavservep.c', 'static bool dcpavserv_identity('),
@@ -1107,7 +1107,7 @@ rx_unused(apple_rtkit_oslog_rx)
               '/* No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */\n'
               'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
               '{ (void)dcp; (void)endpoint; return NULL; }\n',
-              function(dcp,'static struct apple_dcp_afkep *dcp_afkep('),
+              function(dcp,'struct apple_dcp_afkep *dcp_afkep('),
               function(dcp,'static void dcp_recv_msg(')]
     # The RX work's dispatch, shared with the messages a firmware sleep holds.
     if 'static void apple_rtkit_rx_dispatch(' in rtkit:
@@ -1468,7 +1468,7 @@ def missing_edid_hpd_retry(root):
         block(dcp_c, 'static int dcp_dptx_drop_oob('),
         block(dcp_c, 'int dcp_dptx_disconnect_oob('),
         block(dcp_c, 'int dcp_dptx_unplug_oob('),
-        block(dcp_c, 'VISIBLE_IF_KUNIT void dcp_disable_typec_work('),
+        block(dcp_c, 'void dcp_disable_typec_work('),
     ])
 
     prefix = r"""

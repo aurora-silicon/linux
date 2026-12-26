@@ -14,12 +14,12 @@ that must fail.
 - `mt7932-join-gen.py` emits the station request lengths and RAM image
   entries from `mt7932-join.json`. Its `--check` compares them with
   `protocol.h` and `firmware.h`. Builds sharing an image must agree.
-- `ane-fw-gen.py`: `drivers/accel/ane/ane-fw-facts.json` to the ANE code pins
+- `ane-fw-gen.py`: `tools/aurora-fwabi/facts/ane/ane-fw-facts.json` to the ANE code pins
   and preload fields (`ane_fw_platform.c`).
-- `ave-fw-gen.py`: `drivers/media/platform/apple/ave/ave-fw-facts.json` to the
+- `ave-fw-gen.py`: `tools/aurora-fwabi/facts/ave/ave-fw-facts.json` to the
   build CRC defines (`ave.h`) and build rows (`ave-drv.c`); the check also
   covers variants that carry their sizes in `.fw_text_size`/`.fw_data_size`.
-- `ave-command-check.py`: `drivers/media/platform/apple/ave/ave-command-facts.json`
+- `ave-command-check.py`: `tools/aurora-fwabi/facts/ave/ave-command-facts.json`
   (per macOS 27 build and codec, the size of the Start and Process commands
   and the words the macOS driver reads or writes in them) against the
   `ave_layout_26a428` and `ave_layout_26b123` rows of `ave-layout.c`, each with
@@ -27,11 +27,11 @@ that must fail.
   with. Its OPEN list names the offsets the macOS driver only copies in bulk,
   NARROW the stores wider than the macOS access, and TRACED the offsets that
   come from a trace of another build.
-- `dcp-fw-gen.py`: `drivers/gpu/drm/apple/dcp-fw-facts.json` (method tags and
+- `dcp-fw-gen.py`: `tools/aurora-fwabi/facts/dcp/dcp-fw-facts.json` (method tags and
   payload sizes per firmware interface) to a method shape table; `--all`
   proves every tag of each driver method table (`BINDINGS`) is a method of
   its interface.
-- `gpu-fw-gen.py`: `drivers/gpu/drm/asahi/gpu-fw-facts.json` (per firmware
+- `gpu-fw-gen.py`: `tools/aurora-fwabi/facts/asahi/gpu-fw-facts.json` (per firmware
   build and GPU: the InitData allocation size table, the root
   version word, the main secondary kind) to Rust constants. The check binds
   each hand table to the fact it models (allocation arrays, version words, the
@@ -51,7 +51,7 @@ that must fail.
   contain only the root version word. The check compares that word with
   the G15G, G15S, G15C and G16G layouts in `g16/fw/initdata.rs`. The G15C
   check covers T6031. T6034 shares the image but needs its own topology.
-- `ane-pin-check.py`: `drivers/accel/ane/ane-legacy-facts.json` (the ANE
+- `ane-pin-check.py`: `tools/aurora-fwabi/facts/ane/ane-legacy-facts.json` (the ANE
   images a 13.5 boot stub preloads: payload size and SHA-256, the Mach-O
   header, both segments, the five `__rtk_patch` record addresses and the ASC
   tunables block) checked against the pinned `ane_fw_image` structs of
@@ -61,7 +61,7 @@ that must fail.
 - `mt7932-config-gen.py` emits the station configuration file check from
   the original record counts in `mt7932-config.json`. Its `--check` compares
   the guard in `mt_stock_config` before the driver adds PHY settings.
-- `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
+- `isp-fw-gen.py`: `tools/aurora-fwabi/facts/isp/isp-fw-facts.json` (the
   opcode the ISP firmware's own command table gives each command, and the
   size of the set-file-load command the macOS camera driver builds per
   release) checked against `isp-cmd.h`, the 0x14/0x18 set-file-load layout
@@ -71,7 +71,7 @@ that must fail.
   (64-bit) from 13.5 on. A release the driver does not admit is listed, not
   failed (it falls back to the 12.x layout, which such firmware refuses).
 
-- `gpu-regslot-check.py`: `drivers/gpu/drm/asahi/gpu-regslot-facts.json`
+- `gpu-regslot-check.py`: `tools/aurora-fwabi/facts/asahi/gpu-regslot-facts.json`
   (per firmware build and GPU class, the register-table slots whose window
   is an offset into the GPU's SGX block, and per chip the windows at fixed
   physical addresses and the SGX windows the host places, from the restore
@@ -95,12 +95,12 @@ that must fail.
   physical addresses, host-placed windows and access flags.
 
 - `gpu-cluster-check.py`: the `clusters` entry of
-  `drivers/gpu/drm/asahi/gpu-fw-facts.json` (the objects of the two shared
+  `tools/aurora-fwabi/facts/asahi/gpu-fw-facts.json` (the objects of the two shared
   init-data allocations in order, and their packing rule) against the
   cluster offsets and sizes in `g18/fw/`, `m5/` and `g17/fw/m5/initdata.rs`,
   and against the order in which the driver's own layout functions list the
   same objects.
-- `gpu-struct-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-fields.json`
+- `gpu-struct-check.py`: `tools/aurora-fwabi/facts/asahi/gpu-initdata-fields.json`
   (per firmware build, GPU and init-data object, the fields the macOS GPU
   driver stores to when it builds the init data, from the restore image's
   kernelcache) against the root and main-configuration encoders in
@@ -193,7 +193,7 @@ that must fail.
   tables and their write loop must cover that map. Tuning values stay out of
   the facts file.
 
-- `gpu-g14-objects-check.py`: `drivers/gpu/drm/asahi/gpu-g14-objects.json`
+- `gpu-g14-objects-check.py`: `tools/aurora-fwabi/facts/asahi/gpu-g14-objects.json`
   (per G14 family, the allocation size of every init-data object of the macOS
   27.2 GPU driver and its direct accesses to the hardware data, controller,
   Globals, control object and power record) against `g14_v27_2_abi.rs`,
@@ -202,7 +202,7 @@ that must fail.
   power, auxiliary operating-point, DPE and shared power table words, and every
   GLOBALS_PROGRESS word where each family's Globals runs put it.
 
-- `gpu-g14-records-check.py`: `drivers/gpu/drm/asahi/gpu-g14-stream-records.json`
+- `gpu-g14-records-check.py`: `tools/aurora-fwabi/facts/asahi/gpu-g14-stream-records.json`
   (per build, the StartCompute, Timestamp and FinishCompute records the macOS
   GPU driver writes into a G14G compute stream: opcode, cursor advance and
   stored fields, from the restore image's kernelcache) against
@@ -218,7 +218,7 @@ that must fail.
   bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
   timestamp_op.
 
-- `gpu-fw-access-check.py`: `drivers/gpu/drm/asahi/gpu-fw-accesses.json` (per
+- `gpu-fw-access-check.py`: `tools/aurora-fwabi/facts/asahi/gpu-fw-accesses.json` (per
   macOS build and GPU image, what the ARM GPU firmware itself loads and stores
   around its recovery state and at the end of the hardware data) against
   `g18/fw/initdata.rs`, `g17/fw/m5/initdata.rs` and `g14_v27_2_abi.rs`: the
@@ -227,7 +227,7 @@ that must fail.
   27.3 inserts. The macOS driver touches few of these, so no kext fact proves
   them.
 
-- `gpu-g14-commands-check.py`: `drivers/gpu/drm/asahi/gpu-g14-commands.json`
+- `gpu-g14-commands-check.py`: `tools/aurora-fwabi/facts/asahi/gpu-g14-commands.json`
   (per G14 family, the fields the macOS 27.2 GPU driver stores to in its
   compute, vertex and fragment commands, the G14G job parameters and the G14X
   register lists) against `g14_v27_2_abi.rs` and `g14_v27_2_render.rs`: the
@@ -235,7 +235,7 @@ that must fail.
   parameters begin, the RENDER_G14X runs, and the place, format, registers and
   order of the three G14X register lists.
 
-- `gpu-initdata-shapes-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-shapes.json`
+- `gpu-initdata-shapes-check.py`: `tools/aurora-fwabi/facts/asahi/gpu-initdata-shapes.json`
   (the InitData tables the macOS GPU driver fills in loops, which
   `gpu-initdata-fields.json` cannot list) and the object sizes of
   `gpu-fw-facts.json` against the three G17/G18 InitData encoders: the channel
@@ -244,20 +244,20 @@ that must fail.
 
 - `gpu-g14-queues-check.py`: the queue numbers, ring places, timeout record, per-command
   record, FwUtil tunables and auxiliary operating-point table shape of the M1/M2 27.2 driver
-  against `drivers/gpu/drm/asahi/gpu-g14-queues.json` (the macOS 27.2 driver and firmware).
+  against `tools/aurora-fwabi/facts/asahi/gpu-g14-queues.json` (the macOS 27.2 driver and firmware).
 
 - `gpu-g14-values-check.py`: single words the M1/M2 27.2 driver writes (two compute-command
   words, a power-policy word, the growth reply, the scene's user buffer) against
-  `drivers/gpu/drm/asahi/gpu-g14-values.json`, and the constants that name a 13.5 struct's
+  `tools/aurora-fwabi/facts/asahi/gpu-g14-values.json`, and the constants that name a 13.5 struct's
   size or offset against the layout `gpu-ver-layout-check.py` proves (the user buffer both
   ways: the 13.5 `Scene.user_buffer` offset and an 8-byte address macOS writes there).
-- `gpu-m5-layout-check.py`: `drivers/gpu/drm/asahi/gpu-m5-layout.json` (the
+- `gpu-m5-layout-check.py`: `tools/aurora-fwabi/facts/asahi/gpu-m5-layout.json` (the
   words the macOS 27.0 and 27.2 GPU drivers for the M5 Pro and Max use in the
   HW data, power policy, status B and status config objects) against
   `g17/fw/m5/initdata.rs`: the offsets in its WORDS, and the bands that move
   the 27.0 power policy and status config to 27.2.
 
-- `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
+- `gpu-image-check.py`: `tools/aurora-fwabi/facts/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
   segments of the firmware image: offset from the first segment and size,
   read from the image's own segment headers) against every driver block that
@@ -576,8 +576,8 @@ Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
 | `iomfb_v13_3.c` | 13.5 (22G74) | `dcp_methods` | 25: 17 ok, 8 no-fact |
 | `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 18 ok, 5 no-fact, 1 not-compiled |
 | `iomfb_v26_6_desktop.c` | 26.6.2 (25F84, 25G76, 25G83) | `dcp_methods` | 31: 31 ok |
-| `dcp.c` `--only dcp-peer-v26_6.inc` | 26.6.2 | `dcp_methods` (`--table-source iomfb_v26_6_desktop.c`) | 27: 25 ok, 2 not-in-table (the peer helpers' own push, tag set at run time) |
-| `dcp.c` `--only 'dcp-peer-*v27.inc'` | 27.2 (`--tag-table dcp_methods_27_0`); 27.0 (no `--tag-table`: `iomfb_v27_tag()` sends 27.0 tags unchanged) | `dcp_methods_27_2` / `_0` (`--table-source iomfb_v27.c`) | 38: 27.2 33 ok, 4 not-in-table (3 run-time tags, the helper's own push), 1 no-fact (the J714s A407 entry, sent as written; 27.2 has no A407); 27.0 34 ok, 4 not-in-table |
+| `dcp-peer-v26_6.c` | 26.6.2 | `dcp_methods` (`--table-source iomfb_v26_6_desktop.c`) | 27: 25 ok, 2 not-in-table (the peer helpers' own push, tag set at run time) |
+| `dcp-peer-probe-v27.c` | 27.2 (`--tag-table dcp_methods_27_0`); 27.0 (no `--tag-table`: `iomfb_v27_tag()` sends 27.0 tags unchanged) | `dcp_methods_27_2` / `_0` (`--table-source iomfb_v27.c`) | 38: 27.2 33 ok, 4 not-in-table (3 run-time tags, the helper's own push), 1 no-fact (the J714s A407 entry, sent as written; 27.2 has no A407); 27.0 34 ok, 4 not-in-table |
 | `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 32 ok, 11 not-in-table, 2 not-compiled |
 | `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 42 ok, 3 MISMATCH (the same three swap submissions), 1 not-in-table |
 | `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 43 ok, 3 MISMATCH (above) |

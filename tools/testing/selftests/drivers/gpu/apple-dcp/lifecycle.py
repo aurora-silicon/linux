@@ -175,14 +175,14 @@ def disconnect(root):
 
     def function(file, name):
         s = (r / file).read_text()
-        m = re.search(r'^[\w* \t]+\b' + name + r'\([^;{}]*\)\s*\{', s, re.M)
+        m = re.search(r'^(?:VISIBLE_IF_KUNIT )?([\w* \t]+\b' + name + r'\([^;{}]*\)\s*\{)', s, re.M)
         assert m, name
         pos = m.end()
         depth = 1
         while depth:
             depth += (s[pos] == '{') - (s[pos] == '}')
             pos += 1
-        return s[m.start():pos]
+        return s[m.start(1):pos]
 
     pm = tipd_pm_header(r)
     core = 'drivers/usb/typec/tipd/core.c'
@@ -197,9 +197,13 @@ def disconnect(root):
     # Whether a partner identity has been received, when the update checks that
     late = [n for n in ('cd321x_identity_known',)
             if re.search(r'^static \w+ ' + n + r'\(', (r / core).read_text(), re.M)]
+    # USB role selection from the debounced data_status snapshot, when factored out
+    usb_role = [n for n in ('cd321x_usb_role',)
+                if re.search(r'^(?:static|VISIBLE_IF_KUNIT) [\w ]+\b' + n + r'\(',
+                             (r / core).read_text(), re.M)]
     # The DPTX withdrawal of an external stop, separate so that KUnit can stub it
     withdraw = [n for n in ('dcp_external_withdraw_dptx_locked',)
-                if re.search(r'^static \w+ ' + n + r'\(', (r / dcp).read_text(), re.M)]
+                if re.search(r'^(?:static|VISIBLE_IF_KUNIT) \w+ ' + n + r'\(', (r / dcp).read_text(), re.M)]
     # The DisplayPort hotplug decisions live in cd321x-dp.h when present.
     dp_header = r / 'drivers/usb/typec/tipd/cd321x-dp.h'
     dp = ''
@@ -239,6 +243,7 @@ def disconnect(root):
         *((core, n) for n in ('cd321x_uses_dp_sid', 'cd321x_dp_hpd',
                               'cd321x_dp_sid_replay', 'cd321x_dp_release_first')),
         *((core, n) for n in late),
+        *((core, n) for n in usb_role),
         (core, 'cd321x_update_work')))
     prefix = r'''
 #include <assert.h>
@@ -460,7 +465,7 @@ static void __attribute__((unused)) typec_unregister_altmode(void *a)
 #define typec_set_orientation(...) ((void)0)
 #define typec_set_data_role(...) ((void)0)
 #define power_supply_changed(...) ((void)0)
-/* J714s only (tipd_boot_power_on()): this fixture's machine never keeps the boot power state. */
+/* J714s only (tipd_apple_boot_power_on()): this fixture's machine never keeps the boot power state. */
 static void __attribute__((unused)) tipd_boot_host_started(struct tps6598x *t, enum usb_role r)
 { (void)t; (void)r; }
 static void __attribute__((unused)) tipd_boot_order_done(struct tps6598x *t) { (void)t; }
@@ -779,7 +784,7 @@ def bounce(root):
     """
     unit = disconnect(root)
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
-    m = re.search(r'^static int dcp_dptx_connect_raw\(', dcp, re.M)
+    m = re.search(r'^(?:static )?int dcp_dptx_connect_raw\(', dcp, re.M)
     assert m, 'dcp_dptx_connect_raw'
     raw = block(dcp, m.start())
     # Compact DPTX is the desktop 26.x wire; this scenario's endpoint is not.
@@ -830,6 +835,7 @@ typedef uint8_t u8;
 #define DRM_MODE_CONNECTOR_DisplayPort 10
 #define DCP_FIRMWARE_H17P 17
 #define DCP_FIRMWARE_V_13_5 2
+#define DCP_FIRMWARE_V_27_0 9
 #define DPTX_CONNECT_TIMEOUT 2000
 #define DPTX_TUNNEL_CONNECT_TIMEOUT 8000
 #define DPTX_ALTMODE_CONNECT_TIMEOUT 8000
@@ -1311,14 +1317,14 @@ def converter(root):
     release = apple_function(root, 'dcp_typec_route_deactivate')
     back = 'dcp->connector_type = dcp->fixed_connector_type;'
     assert back in release and idle in release[release.index(back):], 'dcp_typec_route_deactivate'
-    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.inc'
+    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.c'
     sleep = v27.read_text() if v27.exists() else ''
     replug_call = 'dcp_v27_hdmi_replug(dcp, '
     if replug_call in sleep:
         replug = block(sleep, 'static void dcp_v27_ext_replug(')
         assert replug_call in replug and idle in replug[replug.index(replug_call):], \
             'dcp_v27_ext_replug'
-    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.inc'
+    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.c'
     native = ext272.read_text() if ext272.exists() else ''
     reinit_call = 'dcp_fabric_hdmi_reinit(dcp, '
     if reinit_call in native:
@@ -1363,13 +1369,14 @@ struct apple_dcp {
  void *dev;
  struct gpio *dp2hdmi_pwren, *hdmi_hpd;
  int hdmi_hpd_irq, fw_compat, hdmi_converter_lock;
- bool external_native, rtkit_adopted, typec, hdmi_converter_on;
+ bool external_native, t6041_ext_idle, rtkit_adopted, typec, hdmi_converter_on;
  struct delayed_work hdmi_converter_off_wq;
  void *active_typec_route;
  struct { bool connected; } dptxport[1];
 };
 static struct workqueue_struct *system_freezable_wq;
-static int dcp_typec_fabric_lock, disconnects, disconnect_error;
+static int dcp_typec_fabric_lock, disconnects, disconnect_error, ext_idle_kicks;
+static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; ext_idle_kicks++; }
 /* The PMP request: withdrawn while no display is there (dcp_pmp_work()). */
 static int pmp_asserted, pmp_error, pmp_asserts, pmp_idles;
 static void (*during_release)(void);
@@ -1406,7 +1413,7 @@ static void init(int fw, bool adopted)
  pwren = (struct gpio){ .level = 1 }; hpd = (struct gpio){ 0 };
  dcp = (struct apple_dcp){ .dp2hdmi_pwren = &pwren, .hdmi_hpd = &hpd, .hdmi_hpd_irq = 42,
                            .fw_compat = fw, .rtkit_adopted = adopted, .hdmi_converter_on = true };
- disconnects = disconnect_error = 0;
+ disconnects = disconnect_error = ext_idle_kicks = 0;
  pmp_asserted = pmp_error = pmp_asserts = pmp_idles = 0;
  during_release = NULL;
 }
@@ -1491,15 +1498,23 @@ int main(void)
  /* A session a boot stage handed over on 13.5: managed as any 13.5. */
  init(DCP_FIRMWARE_V_13_5, true);
  dcp_fabric_hdmi_converter_idle(&dcp); run_off();
- assert(pwren.level == 0);
- /* On firmware 27 its connect raises AP HPD before a link wait it needs: powered as before. */
- init(DCP_FIRMWARE_V_27_0, true); kept();
- /* Nor is an adopted session on any firmware other than 13.5. */
+ assert(pwren.level == 0 && ext_idle_kicks == 1);
+ /* Firmware 27: managed whether adopted or booted unplugged, and kicks ext-idle. */
+ init(DCP_FIRMWARE_V_27_0, true);
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on && ext_idle_kicks == 1);
+ hpd.level = 1;
+ assert(dcp_fabric_hdmi_converter_wake(&dcp) && pwren.level == 1);
+ init(DCP_FIRMWARE_V_27_0, false);
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on && ext_idle_kicks == 1);
+ /* Opt-in T6041 ext-idle owns the rail itself. */
+ init(DCP_FIRMWARE_V_27_0, false); dcp.t6041_ext_idle = true; kept();
+ /* Nor is an adopted session on firmware 12.3. */
  init(DCP_FIRMWARE_V_12_3, true); kept();
  puts("case adopted complete");
 
  /* Firmware whose cold connect would time out: powered as before. */
- init(DCP_FIRMWARE_V_27_0, false); kept();
  init(DCP_FIRMWARE_V_12_3, false); kept();
  puts("case cold-connect-unhandled complete");
 
@@ -1555,10 +1570,10 @@ def dropped(root):
     """
     unit = disconnect(root)
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
-    extra = block(dcp, dcp.index('static int dcp_external_start_locked('))
+    extra = block(dcp, 'static int dcp_external_start_locked(')
     # Without a retry of its own, a deferred stop of a CRTC that is off waits.
     retry = 'static void dcp_external_stop_retry('
-    extra += '\n' + (block(dcp, dcp.index(retry)) if retry in dcp else
+    extra += '\n' + (block(dcp, retry) if retry[len('static '):] in dcp else
                       retry + 'struct work_struct *work) { (void)work; }')
 
     def swap(old, new):
@@ -1740,8 +1755,7 @@ def teardown(root):
 
     files = {n: (root / f).read_text() for n, f in {
         'atc': 'drivers/phy/apple/atc.c',
-        'dp': 'drivers/phy/apple/atc-t8140-dp.h',
-        'tunnel': 'drivers/phy/apple/atc-tunnel.h',
+        'dp': 'drivers/phy/apple/atc-t8140-dp.c',
         'phy': 'drivers/phy/phy-core.c',
         'core': 'drivers/usb/dwc3/core.c',
         'apple': 'drivers/usb/dwc3/dwc3-apple.c',
@@ -1754,7 +1768,7 @@ def teardown(root):
         normalized = n == 'atc' and name == 'atcphy_mux_set' and 'static int atcphy_mux_set_locked(' in s
         if normalized:
             return atc_mux_without_pm(s)
-        m = re.search(r'^(?:static [^\n]*\b|(?:int|void) )' + name + r'\([^;{}]*\)\s*\{', s, re.M)
+        m = re.search(r'^(?:static [^\n]*\b|(?:int|void) |const struct \w+ \*)' + name + r'\([^;{}]*\)\s*\{', s, re.M)
         assert m, (n, name)
         result = block(s, m.start())
         if n == 'atc' and name == 'atcphy_usb3_set_mode':
@@ -1817,7 +1831,7 @@ def teardown(root):
     context = (fn('atc', 'core_read32') + '\n' + fn('atc', 'atcphy_get_mode_config') + '\n' + fn('atc', 'j700_field_update') + '\n' + files['dp'][files['dp'].index('/* Masks are the union'):files['dp'].index('/* Retry only the idle operations')])
     functions = atc_cio_helpers(files['atc']) + atc_cfg_helpers(files['atc']) + '\n\n'.join(fn(n, name) for n, group in names.items() for name in group)
     definitions = []
-    lines = iter((files['atc'] + '\n' + files['tunnel']).splitlines())
+    lines = iter(files['atc'].splitlines())
     for line in lines:
         if not line.startswith('#define '):
             continue

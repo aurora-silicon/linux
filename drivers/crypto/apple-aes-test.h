@@ -666,6 +666,196 @@ static void apple_aes_register_algs_duplicate_unwind(struct kunit *test)
 	mutex_unlock(&apple_sio_aes_lock);
 }
 
+static void apple_aes_run_rejects_invalid_keylen_and_params(struct kunit *test)
+{
+	struct apple_sio_aes *aes;
+	struct apple_sio_aes_ctx ctx = { };
+	struct apple_sio_aes_reqctx rctx = {
+		.mode = AES_MODE_ECB,
+		.encrypt = true,
+	};
+	u8 iv[AES_BLOCK_SIZE] = { };
+	static const unsigned int bad_keylens[] = { 0, 1, 15, 20, 33, 64 };
+	unsigned int i;
+
+	aes = apple_aes_test_alloc_dev(test, "apple-aes-bad-keylen", true);
+
+	for (i = 0; i < ARRAY_SIZE(bad_keylens); i++) {
+		ctx.keylen = bad_keylens[i];
+		KUNIT_EXPECT_EQ(test,
+				apple_sio_aes_run(aes, &ctx, &rctx, iv,
+						  AES_BLOCK_SIZE),
+				-EINVAL);
+	}
+
+	ctx.keylen = AES_KEYSIZE_128;
+	rctx.mode = AES_MODE_CBC;
+	KUNIT_EXPECT_EQ(test,
+			apple_sio_aes_run(aes, &ctx, &rctx, NULL,
+					  AES_BLOCK_SIZE),
+			-EINVAL);
+
+	rctx.mode = AES_MODE_ECB;
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_run(aes, &ctx, &rctx, NULL, 0),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_run(aes, &ctx, &rctx, NULL, 15),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			apple_sio_aes_run(aes, &ctx, &rctx, NULL,
+					  AES_BOUNCE_SIZE + AES_BLOCK_SIZE),
+			-EINVAL);
+
+	/* None of the rejected runs may touch MMIO control or IRQ registers. */
+	KUNIT_EXPECT_EQ(test, readl(aes->base + AES_REG_CONTROL), 0U);
+	KUNIT_EXPECT_EQ(test, readl(aes->base + AES_REG_IRQ_ENABLE), 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(aes->running));
+}
+
+static void apple_aes_addr_hi_bounds_and_4g_crossing(struct kunit *test)
+{
+	const struct apple_sio_aes_data d32 = { .revision = 3, .dma_bits = 32 };
+	const struct apple_sio_aes_data d42 = { .revision = 5, .dma_bits = 42 };
+	const struct apple_sio_aes_data d64 = { .revision = 6, .dma_bits = 64 };
+	const struct apple_sio_aes_data d0 = { .revision = 0, .dma_bits = 0 };
+	u32 hi = 0xdeadbeef;
+
+	/* Invalid metadata or zero length must fail with -EINVAL. */
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_addr_hi(NULL, 0, PAGE_SIZE, &hi),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_addr_hi(&d0, 0, PAGE_SIZE, &hi),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_addr_hi(&d32, 0, 0, &hi), -EINVAL);
+
+	/* 32-bit DMA: exact end of 4 GiB fits; one byte further must fail. */
+	KUNIT_EXPECT_EQ(test,
+			apple_sio_aes_addr_hi(&d32, BIT_ULL(32) - AES_BOUNCE_SIZE,
+					      AES_BOUNCE_SIZE, &hi),
+			0);
+	KUNIT_EXPECT_EQ(test, hi, 0U);
+	KUNIT_EXPECT_EQ(test,
+			apple_sio_aes_addr_hi(&d32,
+					      BIT_ULL(32) - AES_BOUNCE_SIZE + 1,
+					      AES_BOUNCE_SIZE, &hi),
+			-ERANGE);
+
+	/* 42-bit DMA: crossing a 4 GiB boundary must fail despite fitting 42 bits. */
+	KUNIT_EXPECT_EQ(test,
+			apple_sio_aes_addr_hi(&d42, BIT_ULL(32) - PAGE_SIZE,
+					      AES_BOUNCE_SIZE, &hi),
+			-ERANGE);
+
+	/* 42-bit DMA: valid windows above 4 GiB and at the 42-bit ceiling. */
+	KUNIT_EXPECT_EQ(test,
+			apple_sio_aes_addr_hi(&d42, BIT_ULL(32),
+					      AES_BOUNCE_SIZE, &hi),
+			0);
+	KUNIT_EXPECT_EQ(test, hi, 0x00010001U);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_sio_aes_addr_hi(&d42, BIT_ULL(42) - AES_BOUNCE_SIZE,
+					      AES_BOUNCE_SIZE, &hi),
+			0);
+	KUNIT_EXPECT_EQ(test, hi, 0x03ff03ffU);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_sio_aes_addr_hi(&d42, BIT_ULL(42) - PAGE_SIZE,
+					      AES_BOUNCE_SIZE, &hi),
+			-ERANGE);
+
+	/* Upper 16-bit field limit and u64 addition wrap must fail. */
+	KUNIT_EXPECT_EQ(test,
+			apple_sio_aes_addr_hi(&d64, BIT_ULL(48), PAGE_SIZE, &hi),
+			-ERANGE);
+	KUNIT_EXPECT_EQ(test,
+			apple_sio_aes_addr_hi(&d64, U64_MAX - 15, 32, &hi),
+			-ERANGE);
+}
+
+static void apple_aes_do_one_null_iv_invalid_key_and_zero_len(struct kunit *test)
+{
+	struct apple_sio_aes *aes;
+	struct apple_aes_test_comp comp;
+	struct crypto_skcipher *tfm;
+	struct apple_sio_aes_ctx *ctx;
+	struct skcipher_request *req;
+	struct scatterlist sg;
+	u8 buf[AES_BLOCK_SIZE] = { };
+	u8 iv[AES_BLOCK_SIZE] = { 0x42 };
+
+	/* Leave base and bounce NULL and pm_runtime disabled to prove no HW touch. */
+	aes = apple_aes_test_alloc_dev(test, "apple-aes-guards", false);
+	apple_aes_test_setup_engine(test, aes->dev, aes, false);
+
+	sg_init_one(&sg, buf, sizeof(buf));
+	req = apple_aes_test_alloc_req(test, &tfm, &comp, AES_MODE_CBC, true);
+	ctx = crypto_skcipher_ctx(tfm);
+	req->src = &sg;
+	req->dst = &sg;
+	req->cryptlen = AES_BLOCK_SIZE;
+
+	/* Missing IV on CBC/CTR must be rejected without dereferencing req->iv. */
+	req->iv = NULL;
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_queue_on(aes, req, AES_MODE_CBC, true),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_sio_aes_queue_on(aes, req, AES_MODE_CTR, true),
+			-EINVAL);
+	KUNIT_ASSERT_EQ(test, apple_sio_aes_do_one(aes->engine, &req->base), 0);
+	KUNIT_EXPECT_EQ(test, comp.err, -EINVAL);
+	KUNIT_EXPECT_EQ(test, aes->requests, 1ULL);
+	KUNIT_EXPECT_EQ(test, aes->errors, 1ULL);
+
+	/* Unset keylen must fail in do_one without waking hardware. */
+	reinit_completion(&comp.done);
+	comp.err = -EINPROGRESS;
+	req->iv = iv;
+	ctx->keylen = 0;
+	KUNIT_ASSERT_EQ(test, apple_sio_aes_do_one(aes->engine, &req->base), 0);
+	KUNIT_EXPECT_EQ(test, comp.err, -EINVAL);
+	KUNIT_EXPECT_EQ(test, aes->requests, 2ULL);
+	KUNIT_EXPECT_EQ(test, aes->errors, 2ULL);
+
+	/* Zero-length valid CBC request succeeds without touching PM or DMA. */
+	reinit_completion(&comp.done);
+	comp.err = -EINPROGRESS;
+	ctx->keylen = AES_KEYSIZE_128;
+	req->src = NULL;
+	req->dst = NULL;
+	req->cryptlen = 0;
+	KUNIT_ASSERT_EQ(test, apple_sio_aes_do_one(aes->engine, &req->base), 0);
+	KUNIT_EXPECT_EQ(test, comp.err, 0);
+	KUNIT_EXPECT_EQ(test, aes->requests, 3ULL);
+	KUNIT_EXPECT_EQ(test, aes->errors, 2ULL);
+}
+
+static void apple_aes_clear_dev_matches_owner_only(struct kunit *test)
+{
+	struct apple_sio_aes *aes1, *aes2;
+	unsigned long flags;
+
+	apple_aes_test_require_unregistered(test);
+
+	aes1 = apple_aes_test_alloc_dev(test, "apple-aes-clr-1", false);
+	aes2 = apple_aes_test_alloc_dev(test, "apple-aes-clr-2", false);
+
+	mutex_lock(&apple_sio_aes_lock);
+	spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
+	apple_sio_aes_dev = aes1;
+	spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);
+
+	/* Clearing a non-owner must leave apple_sio_aes_dev intact. */
+	apple_sio_aes_clear_dev(aes2);
+	spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
+	KUNIT_EXPECT_PTR_EQ(test, apple_sio_aes_dev, aes1);
+	spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);
+
+	/* Clearing the owner detaches apple_sio_aes_dev before teardown. */
+	apple_sio_aes_clear_dev(aes1);
+	spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
+	KUNIT_EXPECT_NULL(test, apple_sio_aes_dev);
+	spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);
+	mutex_unlock(&apple_sio_aes_lock);
+}
+
 static struct kunit_case apple_aes_test_cases[] = {
 	KUNIT_CASE(apple_aes_do_one_uses_engine_priv_data),
 	KUNIT_CASE(apple_aes_queue_rejects_after_clear),
@@ -675,6 +865,10 @@ static struct kunit_case apple_aes_test_cases[] = {
 	KUNIT_CASE(apple_aes_irq_stop_and_spurious),
 	KUNIT_CASE(apple_aes_dynamic_algs_rebind_with_open_tfm),
 	KUNIT_CASE(apple_aes_register_algs_duplicate_unwind),
+	KUNIT_CASE(apple_aes_run_rejects_invalid_keylen_and_params),
+	KUNIT_CASE(apple_aes_addr_hi_bounds_and_4g_crossing),
+	KUNIT_CASE(apple_aes_do_one_null_iv_invalid_key_and_zero_len),
+	KUNIT_CASE(apple_aes_clear_dev_matches_owner_only),
 	{}
 };
 

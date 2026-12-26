@@ -650,18 +650,13 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 	struct isp_buffer *buf =
 		container_of(vb, struct isp_buffer, vb.vb2_buf);
 	unsigned long flags;
-	bool empty;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
-	empty = list_empty(&isp->bufs_pending) &&
-		list_empty(&isp->bufs_submitted);
 	list_add_tail(&buf->link, &isp->bufs_pending);
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 
-	/* Userspace can hold every vb2 buffer while the ISP uses the reserve. */
 	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
-	    (!isp->active_vbq || isp->active_vbq == vb->vb2_queue) &&
-	    (isp->discard[0] || isp_supports_p010(isp) || !empty)) {
+	    (!isp->active_vbq || isp->active_vbq == vb->vb2_queue)) {
 		if (isp->discard[0] && apple_isp_stream_broken(isp))
 			return;
 		if (isp_submit_buffers(isp, false)) {
@@ -902,6 +897,7 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 	v4l2_ctrl_grab(isp->exposure_priority, true);
 	v4l2_ctrl_grab(isp->power_line_frequency, true);
 	v4l2_ctrl_grab(isp->face_detect, true);
+	v4l2_ctrl_grab(isp->sharpness, true);
 
 	err = apple_isp_start_streaming(isp);
 	if (err) {
@@ -911,6 +907,7 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		v4l2_ctrl_grab(isp->exposure_priority, false);
 		v4l2_ctrl_grab(isp->power_line_frequency, false);
 		v4l2_ctrl_grab(isp->face_detect, false);
+		v4l2_ctrl_grab(isp->sharpness, false);
 		isp_vb2_release_buffers(isp, VB2_BUF_STATE_QUEUED);
 	}
 
@@ -935,6 +932,7 @@ static void isp_vb2_stop_streaming(struct vb2_queue *q)
 	v4l2_ctrl_grab(isp->exposure_priority, false);
 	v4l2_ctrl_grab(isp->power_line_frequency, false);
 	v4l2_ctrl_grab(isp->face_detect, false);
+	v4l2_ctrl_grab(isp->sharpness, false);
 }
 
 int apple_isp_video_suspend(struct apple_isp *isp)
@@ -1777,7 +1775,7 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	 * to 15 fps in low light rather than raise the gain, which lowers
 	 * the noise; clearing exposure priority holds the frame rate.
 	 */
-	v4l2_ctrl_handler_init(&isp->ctrl_handler, 5);
+	v4l2_ctrl_handler_init(&isp->ctrl_handler, 6);
 	isp->exposure_priority =
 		v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
 				  V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0, 1, 1,
@@ -1794,6 +1792,15 @@ int apple_isp_setup_video(struct apple_isp *isp)
 					       V4L2_CID_POWER_LINE_FREQUENCY_60HZ,
 					       BIT(V4L2_CID_POWER_LINE_FREQUENCY_DISABLED),
 					       V4L2_CID_POWER_LINE_FREQUENCY_50HZ);
+	/*
+	 * The H17 firmware's sharpening, applied when a stream starts. 0x80 is
+	 * neutral and the default; above it detail lost to the noise reduction
+	 * comes back, at the cost of some residual noise in low light.
+	 */
+	if (isp->hw->fw_abi == ISP_FW_ABI_H17)
+		isp->sharpness = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
+						   V4L2_CID_SHARPNESS, 0, 255,
+						   1, 0x80);
 	if (isp->hw->meta_exposure)
 		isp_init_exposure_ctrls(isp);
 	if (isp->hw->fw_abi == ISP_FW_ABI_H17 && isp->hw->peer_doorbell &&

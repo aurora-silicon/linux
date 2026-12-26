@@ -10,6 +10,11 @@ from pathlib import Path
 import re
 import resource
 import subprocess
+import sys
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
 
 
 def function(text):
@@ -215,7 +220,7 @@ def main():
     ap.add_argument('--mutation', choices=['missing-guard', *MUTATIONS])
     a = ap.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    source = (a.source/'drivers/iommu/apple-dart.c').read_text()
+    source = dart_source(root=a.source)
     body = function(source)
     if a.mutation == 'missing-guard':
         body, count = re.subn(r'\tif \(!of_property_present\(np, "apple,dapf-ranges"\)\) \{\n.*?\n\t\}', '', body, flags=re.S)

@@ -799,12 +799,14 @@ static void dcp_t6041_start_internal_hw_resets_opaque_x(struct kunit *test)
 	kunit_activate_static_stub(test, dcp_s2r_find_darts,
 				   dcp_t6041_opaque_x_noop_find_darts);
 
-	/* Firmware 27.2 panel: restart clears READY back to WAITING. */
+	/* Firmware 27.2 panel: restart clears READY back to WAITING and resets curve check. */
 	KUNIT_ASSERT_EQ(test, iomfb_v27_opaque_x_id(host), 0x4fU);
 	atomic_set(&host->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+	WRITE_ONCE(host->panel_curve_checked, true);
 	KUNIT_EXPECT_EQ(test, dcp_t6041_start_internal_hw(host, true), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&host->iomfb.opaque_x_state),
 			IOMFB_OPAQUE_X_WAITING);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->panel_curve_checked));
 
 	/* Without a panel identity: state is left untouched. */
 	host->panel_identity = NULL;
@@ -1136,6 +1138,83 @@ static void dcp_t6041_cold_hib_restores_boot_ps(struct kunit *test)
 }
 #endif
 
+static struct {
+	int internal_ret;
+	int internal_starts;
+	int external_starts;
+	int step_starts;
+} dcp_t6041_restart;
+
+static int dcp_t6041_restart_internal_stub(bool cold)
+{
+	dcp_t6041_restart.internal_starts++;
+	return dcp_t6041_restart.internal_ret;
+}
+
+static int dcp_t6041_restart_externals_stub(bool cold)
+{
+	dcp_t6041_restart.external_starts++;
+	return 0;
+}
+
+/* The stop refuses after the external DCPs went down, the internal one still up. */
+static int dcp_t6041_restart_step_stub(enum dcp_t6041_step step)
+{
+	if (step == DCP_S2R_START)
+		dcp_t6041_restart.step_starts++;
+	return step == DCP_S2R_FW_STOP ? -ETIMEDOUT : 0;
+}
+
+static void dcp_t6041_restart_clear(void *data)
+{
+	WRITE_ONCE(dcp_t6041_host, NULL);
+	WRITE_ONCE(dcp_t6041_down, false);
+	WRITE_ONCE(dcp_sleep_host_stop, false);
+}
+
+static void dcp_t6041_restart_init(struct kunit *test)
+{
+	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NULL(test, READ_ONCE(dcp_t6041_host));
+	memset(&dcp_t6041_restart, 0, sizeof(dcp_t6041_restart));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_t6041_restart_clear, NULL), 0);
+	WRITE_ONCE(dcp_t6041_host, host);
+	WRITE_ONCE(dcp_sleep_host_stop, true);
+	kunit_activate_static_stub(test, dcp_t6041_start_internal,
+				   dcp_t6041_restart_internal_stub);
+	kunit_activate_static_stub(test, dcp_t6041_start_externals,
+				   dcp_t6041_restart_externals_stub);
+}
+
+/* A wake whose internal display fails still brings the external monitors back. */
+static void dcp_t6041_wake_error_starts_externals(struct kunit *test)
+{
+	dcp_t6041_restart_init(test);
+
+	WRITE_ONCE(dcp_t6041_down, true);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_start(false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_restart.external_starts, 1);
+
+	WRITE_ONCE(dcp_t6041_down, true);
+	dcp_t6041_restart.internal_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_start(false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_restart.internal_starts, 2);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_restart.external_starts, 2);
+}
+
+/* So does a sleep that the internal display refuses after they were stopped. */
+static void dcp_t6041_refused_sleep_starts_externals(struct kunit *test)
+{
+	dcp_t6041_restart_init(test);
+	kunit_activate_static_stub(test, dcp_t6041_s2r_step, dcp_t6041_restart_step_stub);
+
+	KUNIT_EXPECT_EQ(test, dcp_t6041_s2r_all(false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_restart.external_starts, 1);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_restart.step_starts, 0);
+}
+
 static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_dp2hdmi_idle_guards),
 	KUNIT_CASE(dcp_t6041_ext_idle_refusal),
@@ -1148,6 +1227,8 @@ static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_v26_6_desktop_dpms),
 	KUNIT_CASE(dcp_t6041_ext_relink_policy),
 	KUNIT_CASE(dcp_t6041_start_internal_hw_resets_opaque_x),
+	KUNIT_CASE(dcp_t6041_wake_error_starts_externals),
+	KUNIT_CASE(dcp_t6041_refused_sleep_starts_externals),
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_t6041_cold_hib_restores_boot_ps),
 #endif

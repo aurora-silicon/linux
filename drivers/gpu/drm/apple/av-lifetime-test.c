@@ -1232,6 +1232,79 @@ static void av_lifetime_concurrent_disconnect_single_close_test(struct kunit *te
 	av_life_classic_cur = NULL;
 }
 
+/*
+ * An audio service announced while the boot loader's adopted display is still
+ * waiting for release (adopted_dptx_up) must not be opened, even if a connect
+ * arrives after adopted_dptx_up clears before the successor is announced. Once
+ * the post-release display announces its own audio service, that successor is
+ * opened normally and the adopted instance is retired without Close.
+ */
+static void av_lifetime_adopted_display_left_alone_test(struct kunit *test)
+{
+	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
+	struct av_life_classic_ctx *c;
+	struct apple_epic_service *srv1, *srv2;
+
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	srv1 = kunit_kzalloc(test, sizeof(*srv1), GFP_KERNEL);
+	srv2 = kunit_kzalloc(test, sizeof(*srv2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, srv1);
+	KUNIT_ASSERT_NOT_NULL(test, srv2);
+
+	t->ep->dcp = t->dcp;
+	t->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	t->asrv->cmds = dcp_av_audio_cmds_v13_5;
+	spin_lock_init(&srv1->lock);
+	spin_lock_init(&srv2->lock);
+	srv1->ep = t->ep;
+	srv1->channel = 3;
+	srv1->enabled = true;
+	srv1->users = 1;
+	srv2->ep = t->ep;
+	srv2->channel = 7;
+	srv2->enabled = true;
+	srv2->users = 1;
+
+	c->dcp = t->dcp;
+	av_life_classic_cur = c;
+	kunit_activate_static_stub(test, av_audiosrv_classic_call,
+				   av_life_classic_call_stub);
+
+	/* Boot loader's adopted display announces channel 3: leave it unopened. */
+	t->dcp->adopted_dptx_up = true;
+	av_audiosrv_init(srv1, "DCPAVAudioInterface", "audio", 0);
+	KUNIT_EXPECT_PTR_EQ(test, t->asrv->srv, srv1);
+	KUNIT_EXPECT_TRUE(test, t->asrv->srv_adopted);
+	KUNIT_EXPECT_FALSE(test, t->asrv->plugged);
+	KUNIT_EXPECT_FALSE(test, work_pending(&t->asrv->start_av_service_wq));
+
+	/* Even after adopted_dptx_up clears, connect must not open the adopted instance. */
+	t->dcp->adopted_dptx_up = false;
+	av_service_connect(t->dcp);
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->open_calls), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->asrv->is_open));
+
+	/* Successor announced for the newly connected display retires channel 3 and opens. */
+	t->asrv->reports_stopped = true;
+	av_audiosrv_init(srv2, "DCPAVAudioInterface", "audio", 0);
+	KUNIT_EXPECT_PTR_EQ(test, t->asrv->srv, srv2);
+	KUNIT_EXPECT_FALSE(test, t->asrv->srv_adopted);
+	KUNIT_EXPECT_TRUE(test, t->asrv->plugged);
+	KUNIT_EXPECT_NULL(test, t->asrv->replaced);
+	KUNIT_EXPECT_FALSE(test, srv1->enabled);
+	KUNIT_EXPECT_TRUE(test, srv1->torndown);
+
+	av_service_connect(t->dcp);
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->open_calls), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->close_calls), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(t->asrv->is_open));
+
+	t->asrv->srv = NULL;
+	afk_service_put(srv2);
+	av_life_classic_cur = NULL;
+}
+
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 static void av_life_replace_wait_fn(struct work_struct *work)
 {
@@ -1367,6 +1440,7 @@ static struct kunit_case av_lifetime_cases[] = {
 	KUNIT_CASE(av_lifetime_v27_sink_needs_link),
 	KUNIT_CASE(av_lifetime_unbind_null_drvdata_test),
 	KUNIT_CASE(av_lifetime_concurrent_disconnect_single_close_test),
+	KUNIT_CASE(av_lifetime_adopted_display_left_alone_test),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	KUNIT_CASE(av_lifetime_classic_replaced_waits_for_open_test),
 #endif

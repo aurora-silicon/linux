@@ -55,7 +55,7 @@ class TrustedReadinessTests(unittest.TestCase):
 
         # Callers outside key_construction_mutex keep waiting for bring-up.
         for filename, name in [
-            ("sep.rs", "finish_attach"),
+            ("sep_bringup.rs", "finish_attach"),
             ("refkey.rs", "with_identity_bag"),
         ]:
             body = function(filename, name)
@@ -66,7 +66,7 @@ class TrustedReadinessTests(unittest.TestCase):
             )
 
     def test_phase_ready_published_before_diag_keystore_leaves_unknown(self):
-        finish = function("sep.rs", "finish_bringup")
+        finish = function("sep_bringup.rs", "finish_bringup")
         lock_pos = finish.index("self.endpoints.lock()")
         phase_pos = finish.index("self.phase.store(PHASE_READY, Release)")
         self.assertLess(
@@ -241,7 +241,7 @@ fn unseal_and_seal_error_policies() {
             harness.replace("READY_STATE", function("trusted.rs", "ready_state"))
             .replace("UNSEAL_ERRNO", function("trusted.rs", "unseal_failure_errno"))
             .replace("SEAL_WARN", function("trusted.rs", "seal_should_warn"))
-            .replace("CHECK_TRUSTED_READY", function("sep.rs", "check_trusted_ready"))
+            .replace("CHECK_TRUSTED_READY", function("sep_bringup.rs", "check_trusted_ready"))
         )
         with tempfile.TemporaryDirectory(prefix="sep-trusted-ready-") as tmp:
             path = Path(tmp)

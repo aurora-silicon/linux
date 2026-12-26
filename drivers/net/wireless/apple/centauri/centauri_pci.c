@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Apple N1 PCI/ACIPC transport backend. */
+#include <linux/apple-centauri.h>
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
@@ -21,6 +22,8 @@
 #include "centauri_ftab.h"
 
 static struct dentry *centauri_debug;
+static LIST_HEAD(centauri_owners);
+static DEFINE_MUTEX(centauri_owners_lock);
 
 static unsigned int board_word;
 module_param(board_word, uint, 0644);
@@ -118,7 +121,7 @@ static int centauri_request_firmware(struct device *dev,
 static int centauri_rom_boot(struct centauri *c)
 {
 	const struct firmware *fw;
-	const struct centauri_board *board = centauri_board();
+	const struct centauri_board *board = c->board;
 	struct device *dev = &c->pdev->dev;
 	const char *fw_name = NULL, *reason = NULL;
 	u32 stage;
@@ -237,6 +240,8 @@ static int centauri_recover(struct centauri *c)
 	if (beta)
 		device_release_driver(&beta->dev);
 	pci_dev_put(beta);
+	/* Old Beta instance is now unbound; drop any stale fault it reported. */
+	WRITE_ONCE(c->beta_fault, false);
 	/* Nothing is reset while the firmware's buffers are still its own. */
 	if (!centauri_free_boot(c))
 		return -EBUSY;
@@ -263,7 +268,7 @@ static int centauri_recover(struct centauri *c)
 	c->boot_attempted = false;
 	c->image_response = 0;
 	c->link_ready = false;
-	ret = centauri_port_cycle(c->pdev, &reset_ret);
+	ret = centauri_port_cycle(c, &reset_ret);
 	if (ret) {
 		dev_err(dev, "recovery: reset port cycle failed: %d\n", ret);
 		return ret;
@@ -284,7 +289,7 @@ static int centauri_recover(struct centauri *c)
 		return ret;
 	}
 	c->link_ready = false;
-	ret = centauri_port_cycle(c->pdev, NULL);
+	ret = centauri_port_cycle(c, NULL);
 	if (ret) {
 		dev_err(dev, "recovery: boot port cycle failed: %d\n", ret);
 		return ret;
@@ -474,6 +479,39 @@ void centauri_recovery_request(struct centauri *c, const char *why)
 		dev_warn(&c->pdev->dev, "firmware fault (%s); checking again in 2 s\n", why);
 }
 
+/*
+ * Bluetooth's transport saw Beta's firmware leave execution state 2. Beta's
+ * driver already waited 2 s before calling here, so queue recovery immediately
+ * on the matching function 0 under the same 3-restarts-in-30-min rate limit.
+ */
+void apple_centauri_n1_beta_fault(struct pci_dev *fn, const char *why)
+{
+	struct centauri *c;
+
+	if (!fn || !fn->bus)
+		return;
+	guard(mutex)(&centauri_owners_lock);
+	list_for_each_entry(c, &centauri_owners, owner_node) {
+		if (!c->pdev || c->pdev->bus != fn->bus ||
+		    PCI_SLOT(c->pdev->devfn) != PCI_SLOT(fn->devfn))
+			continue;
+		if (!c->warm_reset || READ_ONCE(c->removing))
+			return;
+		if (READ_ONCE(c->recover_gave_up)) {
+			dev_err(&c->pdev->dev,
+				"Bluetooth firmware fault (%s); N1 restart limit reached, leaving radio down\n",
+				why);
+			return;
+		}
+		WRITE_ONCE(c->beta_fault, true);
+		if (centauri_queue_recovery(c, 0))
+			dev_warn(&c->pdev->dev,
+				 "Bluetooth firmware fault (%s); restarting the N1\n", why);
+		return;
+	}
+}
+EXPORT_SYMBOL_GPL(apple_centauri_n1_beta_fault);
+
 static bool centauri_beta_up(struct centauri *c)
 {
 	bool up;
@@ -543,7 +581,8 @@ static void centauri_recover_worker(struct work_struct *work)
 		mutex_unlock(&c->boot_lock);
 		goto out;
 	}
-	if (!xchg(&c->inject_stall, false) && !c->restart_failed && !centauri_wifi_stalled(c)) {
+	if (!xchg(&c->inject_stall, false) && !xchg(&c->beta_fault, false) &&
+	    !c->restart_failed && !centauri_wifi_stalled(c)) {
 		mutex_unlock(&c->boot_lock);
 		dev_info(dev, "firmware fault cleared; no restart\n");
 		goto out;
@@ -604,11 +643,16 @@ static int centauri_boot_step(struct centauri *c, u32 value)
 		ret = centauri_start_ipc(c);
 	} else if (value == 4) {
 		ret = centauri_recover(c);
+		if (!ret) {
+			WRITE_ONCE(c->recover_gave_up, false);
+			c->restart_failed = false;
+			memset(c->recover_at, 0, sizeof(c->recover_at));
+		}
 	} else if (!c->firmware || !c->link_ready || readl(c->bar + 0x8000) != 4) {
 		ret = -EBUSY;
 	} else {
 		c->link_ready = false;
-		ret = centauri_port_cycle(c->pdev, NULL);
+		ret = centauri_port_cycle(c, NULL);
 		if (!ret) {
 			c->link_ready = true;
 			dev_info(&c->pdev->dev, "post-reset execution stage=%#x\n",
@@ -650,13 +694,21 @@ static const struct file_operations centauri_boot_fops = {
 	.write = centauri_boot_write,
 };
 
+static bool centauri_stage_needs_warm_reset(u32 stage)
+{
+	return stage != 0 && stage != 4 && stage != 1;
+}
+
 /*
- * The N1's bring-up is three debugfs writes unless it is driven automatically:
+ * The N1's bring-up is three steps, which debugfs can also run one by one:
  * ROM boot (load the FTAB image), a port cycle (stage 4 -> 1), then the IPC
  * start that enumerates functions 1 and 2 and registers the Wi-Fi netdev.
  * Run that sequence once from probe so the radio comes up without a
- * user-space helper. Failures leave the debugfs steps usable, as before, and
- * the status file keeps reporting the firmware state the Wi-Fi code reads.
+ * user-space helper or debugfs. If the chip is already past ROM/boot stage
+ * (e.g. stage 2 after a module reload or a stopped firmware) and warm reset
+ * is available, cycle back to ROM via centauri_recover() instead of failing
+ * with -EBUSY. With debugfs, a failure leaves its steps usable and its status
+ * file reports the firmware state the Wi-Fi code reads.
  */
 static void centauri_boot_worker(struct work_struct *work)
 {
@@ -682,6 +734,23 @@ static void centauri_boot_worker(struct work_struct *work)
 	if (READ_ONCE(c->removing))
 		goto out;
 	dev = &c->pdev->dev;
+	stage = readl(c->bar + 0x8000);
+	if (centauri_stage_needs_warm_reset(stage)) {
+		if (!c->warm_reset) {
+			dev_err(dev, "autoboot: firmware already at stage %#x and warm reset unavailable\n",
+				stage);
+			ret = -EBUSY;
+			goto out;
+		}
+		dev_info(dev, "autoboot: firmware already at stage %#x; warm-resetting N1\n",
+			 stage);
+		ret = centauri_recover(c);
+		if (ret) {
+			dev_err(dev, "autoboot: warm-reset recovery failed: %d\n", ret);
+			goto out;
+		}
+		goto attach_beta;
+	}
 	ret = centauri_rom_boot(c);
 	if (ret)
 		goto out;
@@ -696,7 +765,7 @@ static void centauri_boot_worker(struct work_struct *work)
 	stage = readl(c->bar + 0x8000);
 	if (stage != 1) {
 		c->link_ready = false;
-		ret = centauri_port_cycle(c->pdev, NULL);
+		ret = centauri_port_cycle(c, NULL);
 		if (ret) {
 			dev_err(dev, "autoboot: boot port cycle failed: %d\n", ret);
 			goto out;
@@ -720,6 +789,7 @@ static void centauri_boot_worker(struct work_struct *work)
 		dev_err(dev, "autoboot: IPC start failed: %d\n", ret);
 		goto out;
 	}
+attach_beta:
 	mutex_unlock(&c->boot_lock);
 
 	/* Without the boot lock, as the recovery and debugfs paths attach. */
@@ -771,7 +841,9 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	spin_lock_init(&c->recover_lock);
 	INIT_DELAYED_WORK(&c->recover_work, centauri_recover_worker);
 	INIT_DELAYED_WORK(&c->boot_work, centauri_boot_worker);
-	c->warm_reset = centauri_warm_reset_described(pdev);
+	INIT_LIST_HEAD(&c->owner_node);
+	c->board = centauri_board_lookup();
+	c->warm_reset = centauri_warm_reset_described(c);
 	c->stage_offset = id->driver_data;
 	ret = pcim_enable_device(pdev);
 	if (ret)
@@ -809,6 +881,10 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	debugfs_create_file("status", 0400, c->debug, c, &centauri_status_fops);
 	c->boot_file = debugfs_create_file("rom_boot", 0200, c->debug, c, &centauri_boot_fops);
 	if (!PCI_FUNC(pdev->devfn)) {
+		mutex_lock(&centauri_owners_lock);
+		list_add_tail(&c->owner_node, &centauri_owners);
+		c->owner_registered = true;
+		mutex_unlock(&centauri_owners_lock);
 		/* The radio's bring-up runs once, automatically (see
 		 * centauri_boot_worker), on the ordered workqueue so it
 		 * serializes with recovery and system sleep.
@@ -824,6 +900,12 @@ static void centauri_remove(struct pci_dev *pdev)
 
 	/* Disabled, not only cancelled: a request racing this remove can no longer queue it */
 	WRITE_ONCE(c->removing, true);
+	if (c->owner_registered) {
+		mutex_lock(&centauri_owners_lock);
+		list_del_init(&c->owner_node);
+		c->owner_registered = false;
+		mutex_unlock(&centauri_owners_lock);
+	}
 	if (c->pm_nb_registered) {
 		unregister_pm_notifier(&c->pm_nb);
 		c->pm_nb_registered = false;

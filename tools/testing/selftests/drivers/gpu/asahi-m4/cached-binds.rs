@@ -5,7 +5,7 @@ use core::mem::ManuallyDrop;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
+use std::sync::{Arc, Condvar as StdCondvar, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::{Duration, Instant};
 
 type Error = i32;
@@ -30,13 +30,24 @@ macro_rules! mod_dev_dbg { ($($t:tt)*) => { () }; }
 
 // ---- Locks: a lock that is not free after five seconds is a deadlock.
 struct Mutex<T>(StdMutex<T>);
-type MutexGuard<'a, T> = StdGuard<'a, T>;
+struct MutexGuard<'a, T>(Option<StdGuard<'a, T>>);
+impl<T> Deref for MutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0.as_ref().unwrap()
+    }
+}
+impl<T> DerefMut for MutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().unwrap()
+    }
+}
 impl<T> Mutex<T> {
-    fn lock(&self) -> StdGuard<'_, T> {
+    fn lock(&self) -> MutexGuard<'_, T> {
         let start = Instant::now();
         loop {
             match self.0.try_lock() {
-                Ok(guard) => return guard,
+                Ok(guard) => return MutexGuard(Some(guard)),
                 Err(std::sync::TryLockError::Poisoned(_)) => panic!("another thread failed"),
                 Err(_) => assert!(start.elapsed() < Duration::from_secs(5), "deadlock"),
             }
@@ -44,12 +55,20 @@ impl<T> Mutex<T> {
         }
     }
 }
-struct CondVar;
+struct CondVar(StdCondvar);
 impl CondVar {
-    fn wait<T>(&self, _: &mut StdGuard<'_, T>) {
-        unreachable!("these tests admit jobs through Vm::submit()")
+    fn new() -> Self {
+        Self(StdCondvar::new())
     }
-    fn notify_all(&self) {}
+    fn wait<T>(&self, guard: &mut MutexGuard<'_, T>) {
+        let g = guard.0.take().unwrap();
+        let (g, wait) = self.0.wait_timeout(g, Duration::from_secs(5)).unwrap();
+        guard.0 = Some(g);
+        assert!(!wait.timed_out(), "deadlock");
+    }
+    fn notify_all(&self) {
+        self.0.notify_all();
+    }
 }
 
 #[derive(Clone)]
@@ -447,10 +466,10 @@ struct UatInner {
     shared: Mutex<UatShared>,
 }
 impl UatInner {
-    fn lock(&self) -> StdGuard<'_, UatShared> {
+    fn lock(&self) -> MutexGuard<'_, UatShared> {
         self.shared.lock()
     }
-    fn lock_m4_upper(&self, upper: bool) -> Result<Option<StdGuard<'_, UatShared>>> {
+    fn lock_m4_upper(&self, upper: bool) -> Result<Option<MutexGuard<'_, UatShared>>> {
         Ok((upper && self.m4_adopted).then(|| self.lock()))
     }
 }
@@ -533,7 +552,7 @@ impl Mappings {
         Ok(())
     }
 }
-struct Reservation<'a>(StdGuard<'a, Mappings>);
+struct Reservation<'a>(MutexGuard<'a, Mappings>);
 impl Reservation<'_> {
     fn unmap_all(&mut self, unmap: impl Fn(&mut VmInner, &Va) -> Result) -> Result {
         self.0.unmap_where(|_| true, unmap)
@@ -621,12 +640,13 @@ mod lifetime {
                 state: Mutex(StdMutex::new(State {
                     active: 0, active_vm: None, active_residency: None, commits: 0, blocked: false,
                     quarantined: false, quarantine_gen: 0, draining: false, closed: false,
-                    cleanup_failed: false, close_ranges: None, unmaps: KVec::new(),
+                    close_drained: false, cleanup_failed: false, close_ranges: None,
+                    unmaps: KVec::new(),
                     objects: KVec::new(), held: KVec::new(),
                 })),
                 has_active: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
-                changed: CondVar,
+                changed: CondVar::new(),
             })
         }
         /* @lifetime */

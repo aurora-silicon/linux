@@ -11,7 +11,8 @@
  *
  * aura marks a boot whose layout is the same on every boot with /chosen/aura,hibernate-layout
  * (start, end of the range it keeps from Linux). On such a boot every /memreserve/ range and every
- * non-reusable /reserved-memory range is registered as nosave, except the kernel image itself.
+ * non-reusable /reserved-memory range is registered as nosave, except the kernel image itself
+ * and the MTE tag storage when the kernel uses it as RAM.
  * Without the property, hibernation and resume are refused, since the reserved ranges move.
  *
  * The boot firmware still places some firmware segments anew on every boot (the AOP __OS_LOG),
@@ -44,6 +45,9 @@
 #include <asm/sections.h>
 #include <asm/setup.h>
 #include <asm/suspend.h>
+#if IS_ENABLED(CONFIG_APPLE_AURA_HIBERNATE_KUNIT_TEST)
+#include <kunit/test.h>
+#endif
 
 static bool aura_layout_fixed;
 static bool aura_sep_handoff __ro_after_init;
@@ -548,6 +552,44 @@ int aura_hibernate_reprobe_after_thaw(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(aura_hibernate_reprobe_after_thaw);
 
+/*
+ * With MTE off, arm64_memblock_init() takes the MTE tag storage as ordinary RAM, although the
+ * device tree still lists it as reserved. The kernel's pages there belong in the image like any
+ * others: left out, the restored kernel finds the resuming boot's data in them. With MTE on the
+ * range stays unmapped.
+ */
+static bool __init aura_reservation_is_ram(const struct device_node *np, phys_addr_t start)
+{
+	return of_device_is_compatible(np, "apple,mte-tag-storage") &&
+		memblock_is_map_memory(PAGE_ALIGN(start));
+}
+
+/*
+ * Refuses images from before user space can run. aura_hibernate_init() lifts the refusal later in
+ * the boot, once it has found a fixed layout and listed the ranges to keep out of the image.
+ */
+static int __init aura_hibernate_block_init(void)
+{
+	struct device_node *handoff;
+
+	if (!of_machine_is_compatible("apple,arm-platform"))
+		return 0;
+
+	/*
+	 * A restored image cannot adopt the new boot's live SEP session.
+	 * Rebinding from the saved tree would register a second time. Keep
+	 * both image creation and restore closed even with a fixed layout.
+	 */
+	handoff = of_find_node_by_path("/chosen/aurora,sep-handoff");
+	aura_sep_handoff = !!handoff;
+	of_node_put(handoff);
+	hibernation_set_platform_check(aura_hibernate_blocked, aura_sep_handoff ?
+			"the boot loader has already registered the SEP session" :
+			"coprocessor firmware state is not restored from an image");
+	return 0;
+}
+early_initcall(aura_hibernate_block_init);
+
 static int __init aura_hibernate_init(void)
 {
 	unsigned long kstart = PFN_DOWN(__pa_symbol(_text)), kend = PFN_UP(__pa_symbol(_end));
@@ -560,17 +602,6 @@ static int __init aura_hibernate_init(void)
 	if (!of_machine_is_compatible("apple,arm-platform"))
 		return 0;
 
-	/*
-	 * A restored image cannot adopt the new boot's live SEP session.
-	 * Rebinding from the saved tree would register a second time. Keep
-	 * both image creation and restore closed even with a fixed layout.
-	 */
-	child = of_find_node_by_path("/chosen/aurora,sep-handoff");
-	aura_sep_handoff = !!child;
-	of_node_put(child);
-	hibernation_set_platform_check(aura_hibernate_blocked, aura_sep_handoff ?
-			"the boot loader has already registered the SEP session" :
-			"coprocessor firmware state is not restored from an image");
 	arm64_hibernate_set_platform(&aura_hibernate_platform);
 
 	/* Only a boot loader that keeps the layout fixed publishes it. */
@@ -630,6 +661,10 @@ static int __init aura_hibernate_init(void)
 			continue;
 		if (of_address_to_resource(child, 0, &r))
 			continue;
+		if (aura_reservation_is_ram(child, r.start)) {
+			pr_info("MTE tag storage %pR is used as RAM: saved with the image\n", &r);
+			continue;
+		}
 		aura_nosave_range(r.start, r.end + 1, kstart, kend, "reserved-memory");
 		count++;
 	}
@@ -648,3 +683,45 @@ static int __init aura_hibernate_init(void)
 	return 0;
 }
 late_initcall(aura_hibernate_init);
+
+#if IS_ENABLED(CONFIG_APPLE_AURA_HIBERNATE_KUNIT_TEST)
+static void __init aura_reservation_is_ram_test(struct kunit *test)
+{
+	static char tags[] __initdata = "apple,mte-tag-storage";
+	static char other[] __initdata = "apple,asc-mem";
+	struct property compat = { .name = "compatible" };
+	struct device_node np = { .name = "mte-tag-storage", .full_name = "mte-tag-storage",
+				  .properties = &compat };
+	phys_addr_t ram, none = memblock_end_of_DRAM();
+	void *page = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	ram = ALIGN_DOWN(virt_to_phys(page), PAGE_SIZE);
+
+	/* The kernel took the tag storage as RAM: its pages belong in the image. */
+	compat.value = tags;
+	compat.length = sizeof(tags);
+	KUNIT_EXPECT_TRUE(test, aura_reservation_is_ram(&np, ram));
+	/* The first whole page counts, as in arm64_memblock_init(). */
+	KUNIT_EXPECT_TRUE(test, aura_reservation_is_ram(&np, ram - PAGE_SIZE + 1));
+	/* MTE is on: the tag storage is no memory of Linux. */
+	KUNIT_EXPECT_FALSE(test, aura_reservation_is_ram(&np, none));
+
+	/* Any other reservation is kept out, also one that the kernel maps. */
+	compat.value = other;
+	compat.length = sizeof(other);
+	KUNIT_EXPECT_FALSE(test, aura_reservation_is_ram(&np, ram));
+	KUNIT_EXPECT_FALSE(test, aura_reservation_is_ram(&np, none));
+}
+
+static struct kunit_case __refdata aura_hibernate_test_cases[] = {
+	KUNIT_CASE(aura_reservation_is_ram_test),
+	{}
+};
+
+static struct kunit_suite aura_hibernate_test_suite = {
+	.name = "aura-hibernate",
+	.test_cases = aura_hibernate_test_cases,
+};
+kunit_test_init_section_suites(&aura_hibernate_test_suite);
+#endif

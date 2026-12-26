@@ -359,7 +359,7 @@ static void frame_l10r_and_edr_encoding(struct kunit *test)
 
 	dcp_m4_swap_set_xfer_func_abi(swap, abi, true, NULL, DCP_XFER_FUNC_PQ);
 	dcp_m4_swap_set_colorspace_abi(swap, abi, true, NULL, DCP_COLORSPACE_BT2020);
-	dcp_m4_swap_set_edr_abi(swap, abi, 1600, dcp_binary64_ratio(1000, 16000),
+	dcp_m4_swap_set_edr_abi(swap, abi, 1600 << 16, dcp_binary64_ratio(1000, 16000),
 				true, dcp_binary64_ratio(16000, 1000),
 				true, dcp_binary64_ratio(1600 * 13, 10));
 

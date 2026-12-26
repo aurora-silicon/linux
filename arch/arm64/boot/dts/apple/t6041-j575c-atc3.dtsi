@@ -154,7 +154,6 @@
  * display gate enables them for the HDMI chain. Here they power a USB port.
  */
 &ps_atc3_common {
-	apple,always-on;
 	status = "okay";
 };
 

@@ -4,7 +4,7 @@
 
 apple_rtkit_crashlog_map(), apple_rtkit_maps_placed_crashlog() from
 drivers/soc/apple/rtkit.c and apple_dart_fw_range() with its two helpers from
-drivers/iommu/apple-dart.c are taken unchanged and built with ASan and UBSan
+drivers/iommu/apple-dart-core.c are taken unchanged and built with ASan and UBSan
 against a stand-in IOMMU (4 KiB granularity) and a stand-in resource map. The
 buffer is mapped only when every IOMMU page it touches, through Linux's paging
 mappings or those the firmware kept, translates at the same offset as its first
@@ -14,17 +14,21 @@ memremap() is checked against the pages the test gave the device and must be
 write-combined.
 
 --old-ref REV runs the same checks on the driver at REV (its own walk, where
-apple-dart.c has no apple_dart_fw_range()) and requires them to fail there.
+the DART driver has no apple_dart_fw_range()) and requires them to fail there.
 """
 import argparse
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = 'drivers/soc/apple/rtkit.c'
-DART = 'drivers/iommu/apple-dart.c'
 
 
 def function(source, name):
@@ -366,7 +370,7 @@ def main():
     parser.add_argument('--cc', default='cc')
     parser.add_argument('--old-ref', help='require the driver at this revision to fail')
     args = parser.parse_args()
-    source, dart = show(args.old_ref, DRIVER), show(args.old_ref, DART)
+    source, dart = show(args.old_ref, DRIVER), dart_source(args.old_ref)
     extra = ''
     if 'int apple_dart_fw_range(' in dart:
         walk = ''.join(function(dart, name) for name in

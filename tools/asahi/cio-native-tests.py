@@ -7,7 +7,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,7 +30,7 @@ def main():
     args = parser.parse_args()
     paths = ['drivers/pci/controller/pcie-apple-cio.c',
              'drivers/thunderbolt/apple-cio-sleep.c',
-             'drivers/pci/controller/pcie-apple.c', 'drivers/thunderbolt/apple.c']
+             'drivers/thunderbolt/apple-cio.h']
     sources = {p: (ROOT / p).read_text() for p in paths}
     names = ['apple_nhi_cio_phy',
              'apple_nhi_cio_prepare', 'apple_nhi_cio_start_cpu', 'apple_nhi_cio_power_on',
@@ -35,10 +40,11 @@ def main():
     steps = re.search(r'^enum \{ CIO_PHY_PREPARE,[^\n]+', sources[paths[1]], re.M).group()
     methods = steps + '\n' + '\n'.join(function(sources[paths[1]], n) for n in names)
     defines = '\n'.join(re.findall(r'^#define\s+(?:PORT_|APPLE_CIO_M3_|APPLE_CIO_LSTX_)[^\n]+',
-                                    sources[paths[2]] + sources[paths[3]], re.M))
+                                    pcie_source() + sources[paths[2]], re.M))
     fixture = Path(__file__).with_suffix('.c').read_text()
     fixture = fixture.replace('/* ACTUAL_PORT_DEFINES */', defines)
-    fixture = fixture.replace('/* ACTUAL_PCIE */', sources[paths[0]])
+    fixture = fixture.replace('/* ACTUAL_PCIE */',
+                              re.sub(r'^#include [^\n]*\n', '', sources[paths[0]], flags=re.M))
     fixture = fixture.replace('/* ACTUAL_NHI */', methods)
     mutations = {
         'forget-local-perst-loss': ('\t\tgoto unwind;\n\tpcie->cio_port_reset = true;',

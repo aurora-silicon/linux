@@ -176,11 +176,12 @@ int pm_notifier_call_chain_robust(unsigned long val_up, unsigned long val_down)
 		hibernate_set_loading(true);
 
 	ret = blocking_notifier_call_chain_robust(&pm_chain_head, val_up, val_down, NULL);
-
+	/* The last notifier's answer: NOTIFY_OK is no refusal, the image is still loaded. */
+	ret = notifier_to_errno(ret);
 	if (ret && val_up == PM_RESTORE_PREPARE)
 		hibernate_set_loading(false);
 
-	return notifier_to_errno(ret);
+	return ret;
 }
 
 int pm_notifier_call_chain(unsigned long val)

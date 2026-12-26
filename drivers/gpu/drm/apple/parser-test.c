@@ -1813,6 +1813,54 @@ static void parser_attributes_backlight_range(struct kunit *test)
 	dcp_modes_release(dcp);
 }
 
+/*
+ * A display that reports SupportsBacklightControl and a Luminance block but no
+ * BacklightLuminanceMin/Max gets DCP_EXT_BL_FALLBACK_MIN up to its
+ * frame-average luminance; a reported range still wins, and without control
+ * there is no range at all.
+ */
+static void parser_attributes_backlight_luminance_fallback(struct kunit *test)
+{
+	static const struct {
+		bool control, has_range;
+		s64 max_fall;
+		u32 want_min, want_max;
+	} cases[] = {
+		{ true, false, 500 << 16, 4 << 16, 500 << 16 },
+		{ true, true, 500 << 16, 4 << 16, 600 << 16 },
+		{ false, false, 500 << 16, 0, 0 },
+		/* a frame average at or below the policy bottom gives no range */
+		{ true, false, 4 << 16, 0, 0 },
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_parse_ctx ctx;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	parser_modes_init(dcp);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		put_unaligned_le32(0xd3, blob->data);
+		blob->size = 4;
+		blob_tag(blob, 1, 2 + 2 * cases[i].has_range);
+		blob_bool(blob, "SupportsBacklightControl", cases[i].control);
+		if (cases[i].has_range) {
+			blob_int(blob, "BacklightLuminanceMin", 4 << 16);
+			blob_int(blob, "BacklightLuminanceMax", 600 << 16);
+		}
+		blob_key(blob, "Luminance");
+		blob_tag(blob, 1, 2);
+		blob_int(blob, "Max", 1000 << 16);
+		blob_int(blob, "MaxFrameAverage", cases[i].max_fall);
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		KUNIT_ASSERT_EQ(test, dcp_attributes_replace(dcp, &ctx, 0), 0);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_min, cases[i].want_min, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_max, cases[i].want_max, "case %u", i);
+	}
+	dcp_modes_release(dcp);
+}
+
 static void parser_attributes_malformed(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -3908,6 +3956,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_rejected_replacement),
 	KUNIT_CASE(parser_attribute_epoch),
 	KUNIT_CASE(parser_attributes_backlight_range),
+	KUNIT_CASE(parser_attributes_backlight_luminance_fallback),
 	KUNIT_CASE(parser_attributes_malformed),
 	KUNIT_CASE(parser_optional_flag_extent),
 	KUNIT_CASE(parser_attribute_deferred),

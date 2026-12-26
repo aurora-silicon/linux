@@ -441,7 +441,11 @@ impl ShrinkablePageRange {
         {
             let vma_read_guard = mm.vma_start_read_unlocked(vma_addr).ok_or(ESRCH)?;
             let vma = check_vma(&vma_read_guard, self).ok_or(ESRCH)?;
-            vma.vm_insert_page(user_page_addr, &new_page)?;
+            if let Err(err) = vma.vm_insert_page(user_page_addr, &new_page) {
+                // Nothing else is mapped here, since `page_info` has no page.
+                vma.zap_vma_range(user_page_addr, PAGE_SIZE);
+                return Err(err);
+            }
         }
 
         let inner = self.lock.lock();

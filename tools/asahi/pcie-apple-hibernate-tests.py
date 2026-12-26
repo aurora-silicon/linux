@@ -9,9 +9,13 @@ import sys
 import tempfile
 from pathlib import Path
 
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
+
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 ROOT = Path(__file__).resolve().parents[2]
-SRC = (ROOT / "drivers/pci/controller/pcie-apple.c").read_text()
+SRC = pcie_source()
 
 
 def extract_function(src: str, name: str) -> str:

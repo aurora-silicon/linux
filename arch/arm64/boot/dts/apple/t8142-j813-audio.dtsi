@@ -237,6 +237,8 @@
 		clocks = <&clkref>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1250 IRQ_TYPE_LEVEL_HIGH>;
+		/* Only speaker amps here: fast mode, 24 MHz / (16 * 4). */
+		clock-frequency = <375000>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 		power-domains = <&ps_i2c3>;
@@ -301,7 +303,16 @@
 	};
 };
 
-/* The array waits for the display indicator; no low-power capture PCM here. */
+/* The microphones reach userspace only after the panel shows their indicator. */
 &aop_audio {
 	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
+	/*
+	 * The low-power microphone's ring (ADT lp-mic-io-buffer-device):
+	 * dart-aop's exclave stream 9 (mapper-admac-base-s) with the ADT's
+	 * vm-base-9/vm-size-9, bound to the firmware over the setup port as on
+	 * T6050.
+	 */
+	iommus = <&aop_dart 9>;
+	apple,dma-range = <0x100 0x40000000 0x0 0xffff0000>;
 };

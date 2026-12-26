@@ -24,6 +24,8 @@ typedef uint16_t u16;
 #define PCI_EXP_LNKCTL2_TLS 0xf
 /* ACTUAL_DEFINES */
 #define T6040_PERST_HOLD_US 1000
+#define T6040_L2_WAIT_US 50000
+#define SLEEP_PCIE_PORT_LINKSTS_L2 BIT(6)
 #define T6040_GP_PORTS 4
 #define PS_APCIE_GP 0
 #define PS_APCIE_SYS_GP 4
@@ -59,10 +61,24 @@ struct apple_pcie_port {
 	bool saved_rc_valid;
 };
 /* ACTUAL_WORDS */
+struct apple_sleep {
+	bool pins_saved_valid;
+	int npins;
+	u32 *pins_saved;
+	unsigned long *pins_skip;
+};
+
+static inline bool test_bit(int nr, const unsigned long *addr)
+{
+	return (addr[nr / (8 * sizeof(unsigned long))] >>
+		(nr % (8 * sizeof(unsigned long)))) & 1UL;
+}
+
 struct t6040_sleep {
+	struct apple_sleep *core;
 	char *gp_port[T6040_GP_PORTS], *gp_phy[T6040_GP_PORTS], *gp_pins, *soc_east;
 	int gp_perst[T6040_GP_PORTS];
-	bool gp_perst_low[T6040_GP_PORTS], gp_saved[T6040_GP_PORTS];
+	bool gp_perst_low[T6040_GP_PORTS], gp_saved[T6040_GP_PORTS], gp_perst_on_ap;
 	u32 gp_phy_saved[T6040_GP_PORTS], gp_appclk_saved[T6040_GP_PORTS];
 	u32 gp_perst_saved[T6040_GP_PORTS];
 	u32 gp_words_saved[T6040_GP_PORTS][ARRAY_SIZE(t6040_gp_port_words)];

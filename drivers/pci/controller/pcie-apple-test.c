@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * KUnit tests for Apple PCIe host bridge sleep-recovery teardown and
- * quiesce ordering. Included by pcie-apple.c when CONFIG_PCIE_APPLE_KUNIT_TEST
+ * quiesce ordering. Included by pcie-apple-core.c when CONFIG_PCIE_APPLE_KUNIT_TEST
  * is enabled.
  */
 
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
 
 static void apple_pcie_test_noop_work(struct work_struct *work)
@@ -83,6 +84,218 @@ static void apple_pcie_remove_quiesces_t6050_sleep_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&pcie->t6050_pm_nb), -ENOENT);
 	KUNIT_EXPECT_FALSE(test, queue_work(system_freezable_wq, &pcie->t6050_unpark_work));
 }
+
+/*
+ * The disk check is registered on the hosts that set their links up again after a deep
+ * sleep, and not on a tunnelled host, whose PCIe-C sleep has its own disk handling.
+ */
+static void apple_pcie_disk_veto_hosts_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t8103 = NULL, *t8103_pciec = NULL, *t8132 = NULL, *t6050 = NULL;
+	struct apple_pcie *pcie;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+		if (!strcmp(id->compatible, "apple,t8103-pcie"))
+			t8103 = id->data;
+		else if (!strcmp(id->compatible, "apple,t8103-pciec"))
+			t8103_pciec = id->data;
+		else if (!strcmp(id->compatible, "apple,t8132-pcie"))
+			t8132 = id->data;
+		else if (!strcmp(id->compatible, "apple,t6050-pcie"))
+			t6050 = id->data;
+	}
+	KUNIT_ASSERT_NOT_NULL(test, t8103);
+	KUNIT_ASSERT_NOT_NULL(test, t8103_pciec);
+	KUNIT_ASSERT_NOT_NULL(test, t8132);
+	KUNIT_ASSERT_NOT_NULL(test, t6050);
+
+	pcie = kunit_kzalloc(test, sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pcie);
+	/* A conventional host: set up again at the wake. */
+	pcie->hw = t8103;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_s2r_reinit(pcie));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_deep_cuts_links(pcie));
+	/* A tunnelled host: its PCIe-C sleep handles its disks. */
+	pcie->hw = t8103_pciec;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_s2r_reinit(pcie));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_deep_cuts_links(pcie));
+	/* A host with managed SIDs (the radio's two): its other ports are trained again. */
+	pcie->hw = t8132;
+	pcie->managed_sids = BIT(1) | BIT(2);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_s2r_reinit(pcie));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_deep_cuts_links(pcie));
+	/* An adopted host: its own sleep parks its ports. */
+	pcie->hw = t6050;
+	pcie->managed_sids = 0;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_deep_cuts_links(pcie));
+}
+
+#ifdef CONFIG_BLOCK
+static void apple_pcie_host_disk_test_submit_bio(struct bio *bio)
+{
+	bio_io_error(bio);
+}
+
+static const struct block_device_operations apple_pcie_host_disk_test_fops = {
+	.owner = THIS_MODULE,
+	.submit_bio = apple_pcie_host_disk_test_submit_bio,
+};
+
+static void apple_pcie_host_disk_test_remove(void *data)
+{
+	struct gendisk *disk = data;
+
+	del_gendisk(disk);
+	put_disk(disk);
+}
+
+/*
+ * A disk below a function counts as in use only while something has it open, and a disk
+ * two levels down (a function below a port) counts once.
+ */
+static void apple_pcie_disk_in_use_test(struct kunit *test)
+{
+	struct apple_pcie_tunnel_use use = {};
+	struct platform_device *fn, *host, *port;
+	struct gendisk *disk;
+	struct file *file;
+
+	/* No host bridge behind the device: nothing to check */
+	host = kunit_platform_device_alloc(test, "apple-pcie-disk-host", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, host);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, host), 0);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_deep_loses_disk(&host->dev));
+
+	port = kunit_platform_device_alloc(test, "apple-pcie-disk-port", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, port);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, port), 0);
+	fn = kunit_platform_device_alloc(test, "apple-pcie-disk-test", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fn);
+	fn->dev.parent = &port->dev;
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, fn), 0);
+
+	disk = blk_alloc_disk(NULL, NUMA_NO_NODE);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(disk));
+	disk->fops = &apple_pcie_host_disk_test_fops;
+	strscpy(disk->disk_name, "applepcietest", DISK_NAME_LEN);
+	if (device_add_disk(&fn->dev, disk, NULL)) {
+		put_disk(disk);
+		KUNIT_FAIL_AND_ABORT(test, "no test disk");
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_host_disk_test_remove, disk),
+			0);
+	apple_pcie_disks_below(&port->dev, &use);
+	KUNIT_EXPECT_EQ(test, use.disks, 1);
+	KUNIT_EXPECT_EQ(test, use.open, 0);
+
+	file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	use = (struct apple_pcie_tunnel_use){};
+	apple_pcie_disks_below(&port->dev, &use);
+	KUNIT_EXPECT_EQ(test, use.disks, 1);
+	KUNIT_EXPECT_EQ(test, use.open, 1);
+
+	bdev_fput(file);
+	/* A kernel thread's last fput is deferred. */
+	flush_delayed_fput();
+	use = (struct apple_pcie_tunnel_use){};
+	apple_pcie_disks_below(&port->dev, &use);
+	KUNIT_EXPECT_EQ(test, use.open, 0);
+}
+
+static void apple_pcie_host_disk_test_bridge_release(struct device *dev)
+{
+}
+
+static void apple_pcie_host_disk_test_bridge_del(void *data)
+{
+	struct device *dev = data;
+
+	device_del(dev);
+	put_device(dev);
+}
+
+static void apple_pcie_host_disk_test_flags(void *data)
+{
+	pm_suspend_global_flags = (unsigned long)data;
+}
+
+/*
+ * The recheck as the sleep is prepared: a disk opened after the veto refuses the deep sleep
+ * and asks for the suspend-to-idle retry; with nothing open it lets the sleep go on.
+ */
+static void apple_pcie_disk_recheck_test(struct kunit *test)
+{
+	struct platform_device *fn, *host, *port;
+	struct pci_host_bridge *bridge;
+	struct apple_pcie *pcie;
+	struct gendisk *disk;
+	struct file *file;
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_host_disk_test_flags,
+				(void *)(unsigned long)pm_suspend_global_flags), 0);
+	pm_suspend_global_flags = 0;
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	device_initialize(&bridge->dev);
+	bridge->dev.release = apple_pcie_host_disk_test_bridge_release;
+	KUNIT_ASSERT_EQ(test, dev_set_name(&bridge->dev, "apple-pcie-disk-bridge"), 0);
+	KUNIT_ASSERT_EQ(test, device_add(&bridge->dev), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_host_disk_test_bridge_del,
+							&bridge->dev), 0);
+
+	host = kunit_platform_device_alloc(test, "apple-pcie-recheck-host", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, host);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, host), 0);
+	platform_set_drvdata(host, bridge);
+	pcie = kunit_kzalloc(test, sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pcie);
+	pcie->dev = &host->dev;
+
+	port = kunit_platform_device_alloc(test, "apple-pcie-recheck-port", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, port);
+	port->dev.parent = &bridge->dev;
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, port), 0);
+	fn = kunit_platform_device_alloc(test, "apple-pcie-recheck-fn", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fn);
+	fn->dev.parent = &port->dev;
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, fn), 0);
+
+	disk = blk_alloc_disk(NULL, NUMA_NO_NODE);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(disk));
+	disk->fops = &apple_pcie_host_disk_test_fops;
+	strscpy(disk->disk_name, "applepcierecheck", DISK_NAME_LEN);
+	if (device_add_disk(&fn->dev, disk, NULL)) {
+		put_disk(disk);
+		KUNIT_FAIL_AND_ABORT(test, "no test disk");
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_host_disk_test_remove, disk),
+			0);
+
+	/* Attached but not open: the deep sleep goes on. */
+	KUNIT_EXPECT_EQ(test, apple_pcie_disk_recheck(pcie->dev), 0);
+	KUNIT_EXPECT_FALSE(test, pm_suspend_fallback_s2idle());
+
+	/* Opened after the veto: refused, with the suspend-to-idle retry asked for. */
+	file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	KUNIT_EXPECT_EQ(test, apple_pcie_disk_recheck(pcie->dev), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, pm_suspend_fallback_s2idle());
+
+	/* Only PM_SUSPEND_PREPARE is answered. */
+	pm_suspend_global_flags = 0;
+	pcie->disk_check_nb.notifier_call = apple_pcie_disk_check_notify;
+	KUNIT_EXPECT_EQ(test, apple_pcie_disk_check_notify(&pcie->disk_check_nb,
+							    PM_POST_SUSPEND, NULL), NOTIFY_DONE);
+	KUNIT_EXPECT_FALSE(test, pm_suspend_fallback_s2idle());
+
+	bdev_fput(file);
+	flush_delayed_fput();
+	KUNIT_EXPECT_EQ(test, apple_pcie_disk_recheck(pcie->dev), 0);
+}
+#endif
 
 static void apple_pcie_shutdown_quiesces_sleep_works_test(struct kunit *test)
 {
@@ -618,7 +831,150 @@ static void apple_pcie_l1ss_rollback_resuspend_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cfg.writes, 0U);
 }
 
+/*
+ * After a T6050 deep sleep whose wake warm-reset the radio, only function 0
+ * answers in ROM until the endpoint driver removes the stale functions and
+ * rescans after thaw. L1SS restore skips that link cleanly (-ENODEV) instead
+ * of failing with -EIO on the retired secondary functions, while sibling ports
+ * and non-warm-reset wakes keep normal L1SS restoration.
+ */
+static void apple_pcie_l1ss_t6050_warm_reset_test(struct kunit *test)
+{
+	struct apple_pcie_test_cfg cfg = {
+		.ctl1 = PCI_L1SS_CTL1_L1SS_MASK,
+		.lnkctl = PCI_EXP_LNKCTL_ASPM_L1,
+	};
+	struct pci_host_bridge *bridge;
+	struct apple_pcie *pcie;
+	struct apple_pcie_port *port;
+	struct pci_bus *root_bus, *bus0, *bus1;
+	struct pci_dev *rp0, *fn0, *fn1, *rp1, *ep1;
+	struct apple_pcie_hib_l1ss *saved;
+	struct apple_pcie_l1ss_restore_ctx ctx = {};
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge) + sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	pcie = pci_host_bridge_priv(bridge);
+	INIT_LIST_HEAD(&pcie->ports);
+	INIT_LIST_HEAD(&pcie->hib_l1ss);
+	INIT_LIST_HEAD(&pcie->hib_l1ss_pending);
+	INIT_LIST_HEAD(&pcie->hib_l1ss_rpm);
+	mutex_init(&pcie->hib_l1ss_lock);
+	INIT_WORK(&pcie->hib_l1ss_work, apple_pcie_test_noop_work);
+
+	root_bus = kunit_kzalloc(test, sizeof(*root_bus), GFP_KERNEL);
+	bus0 = kunit_kzalloc(test, sizeof(*bus0), GFP_KERNEL);
+	bus1 = kunit_kzalloc(test, sizeof(*bus1), GFP_KERNEL);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, root_bus);
+	KUNIT_ASSERT_NOT_NULL(test, bus0);
+	KUNIT_ASSERT_NOT_NULL(test, bus1);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+
+	INIT_LIST_HEAD(&root_bus->devices);
+	INIT_LIST_HEAD(&bus0->devices);
+	INIT_LIST_HEAD(&bus1->devices);
+	root_bus->ops = &apple_pcie_test_cfg_ops;
+	bus0->ops = &apple_pcie_test_cfg_ops;
+	bus1->ops = &apple_pcie_test_cfg_ops;
+	root_bus->sysdata = &cfg;
+	bus0->sysdata = &cfg;
+	bus1->sysdata = &cfg;
+	bridge->bus = root_bus;
+
+	rp0 = apple_pcie_test_fn(test, root_bus, PCI_DEVFN(0, 0),
+				 PCI_EXP_TYPE_ROOT_PORT);
+	rp0->subordinate = bus0;
+	bus0->self = rp0;
+	fn0 = apple_pcie_test_fn(test, bus0, PCI_DEVFN(0, 0),
+				 PCI_EXP_TYPE_ENDPOINT);
+	fn1 = apple_pcie_test_fn(test, bus0, PCI_DEVFN(0, 1),
+				 PCI_EXP_TYPE_ENDPOINT);
+
+	rp1 = apple_pcie_test_fn(test, root_bus, PCI_DEVFN(1, 0),
+				 PCI_EXP_TYPE_ROOT_PORT);
+	rp1->subordinate = bus1;
+	bus1->self = rp1;
+	ep1 = apple_pcie_test_fn(test, bus1, PCI_DEVFN(0, 0),
+				 PCI_EXP_TYPE_ENDPOINT);
+
+	port->idx = 0;
+	list_add_tail(&port->entry, &pcie->ports);
+	pcie->t6050_port = port;
+	pcie->t6050_woke = true;
+	pcie->t6050_warm_done = true;
+	pcie->t6050_reset_slot = 0;
+	WRITE_ONCE(pcie->t6050_retired_fns, BIT(1) | BIT(2));
+
+	saved->pcie = pcie;
+	saved->parent = rp0;
+	saved->child = fn0;
+	saved->hw_cleared = true;
+	ctx.saved = saved;
+
+	/* Warm-reset radio link returns -ENODEV without touching hardware. */
+	KUNIT_EXPECT_EQ(test, apple_pcie_hib_restore_l1ss_link(&ctx, true), -ENODEV);
+	KUNIT_EXPECT_EQ(test, cfg.writes, 0U);
+
+	/* Even with hw_cleared == false (dark-wake re-suspend), skip core ASPM recheck. */
+	saved->hw_cleared = false;
+	KUNIT_EXPECT_EQ(test, apple_pcie_hib_restore_l1ss_link(&ctx, true), -ENODEV);
+	KUNIT_EXPECT_EQ(test, cfg.writes, 0U);
+	saved->hw_cleared = true;
+
+	/* Sibling port is unaffected by the radio port's warm reset. */
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_link_warm_reset(pcie, rp1, ep1));
+
+	/* Keep-alive sleep does not skip restore; a silent function still reports -EIO. */
+	pcie->t6050_keep_alive = true;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_link_warm_reset(pcie, rp0, fn0));
+	KUNIT_EXPECT_EQ(test, apple_pcie_hib_restore_l1ss_link(&ctx, true), -EIO);
+	pcie->t6050_keep_alive = false;
+
+	/* Removing retired functions and function 0 clears t6050_retired_fns. */
+	apple_pcie_hib_l1ss_pci_notify(&pcie->hib_l1ss_pci_nb,
+				       BUS_NOTIFY_DEL_DEVICE, &fn1->dev);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pcie->t6050_retired_fns), (u8)BIT(2));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_link_warm_reset(pcie, rp0, fn0));
+	apple_pcie_hib_l1ss_pci_notify(&pcie->hib_l1ss_pci_nb,
+				       BUS_NOTIFY_DEL_DEVICE, &fn0->dev);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pcie->t6050_retired_fns), (u8)0);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_link_warm_reset(pcie, rp0, fn0));
+}
+
+static void apple_pcie_t6050_cold_timings_test(struct kunit *test)
+{
+	u32 off_ms, on_ms;
+
+	/* Absent DT properties preserve the warm-N1 defaults (250 ms / 150 ms). */
+	apple_pcie_t6050_resolve_timings(false, 0, false, 0, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 250U);
+	KUNIT_EXPECT_EQ(test, on_ms, 150U);
+
+	/* Explicit zero off-time and standard PCIe CEM Tpvperl (100 ms) on-time. */
+	apple_pcie_t6050_resolve_timings(true, 0, true, 100, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 0U);
+	KUNIT_EXPECT_EQ(test, on_ms, (u32)PCIE_T_PVPERL_MS);
+
+	/* Power-on timing below PCIe CEM Tpvperl is clamped to 100 ms. */
+	apple_pcie_t6050_resolve_timings(true, 10, true, 25, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 10U);
+	KUNIT_EXPECT_EQ(test, on_ms, (u32)PCIE_T_PVPERL_MS);
+
+	/* Longer explicit timings are honored verbatim. */
+	apple_pcie_t6050_resolve_timings(true, 300, true, 200, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 300U);
+	KUNIT_EXPECT_EQ(test, on_ms, 200U);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
+	KUNIT_CASE(apple_pcie_disk_veto_hosts_test),
+#ifdef CONFIG_BLOCK
+	KUNIT_CASE(apple_pcie_disk_in_use_test),
+	KUNIT_CASE(apple_pcie_disk_recheck_test),
+#endif
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
 	KUNIT_CASE(apple_pcie_shutdown_quiesces_sleep_works_test),
@@ -634,6 +990,8 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),
 	KUNIT_CASE(apple_pcie_s2r_rc_setup_match_test),
 	KUNIT_CASE(apple_pcie_l1ss_rollback_resuspend_test),
+	KUNIT_CASE(apple_pcie_l1ss_t6050_warm_reset_test),
+	KUNIT_CASE(apple_pcie_t6050_cold_timings_test),
 	{}
 };
 

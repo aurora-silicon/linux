@@ -10,6 +10,7 @@
  */
 #include "vma_internal.h"
 #include "vma.h"
+#include "user-subpage-vma.h"
 
 struct mmap_state {
 	struct mm_struct *mm;
@@ -60,12 +61,6 @@ struct mmap_state {
 		.vm_file = file_,					\
 		.page_prot = vma_flags_to_page_prot(vma_flags_),	\
 	}
-
-#ifdef CONFIG_MM_SUBPAGE
-#define VMG_MMAP_SUBPAGE_STATE(map_) .subpage_offset = (map_)->offset.offset,
-#else
-#define VMG_MMAP_SUBPAGE_STATE(map_)
-#endif
 
 #define VMG_MMAP_STATE(name, map_, vma_)				\
 	struct vma_merge_struct name = {				\
@@ -259,8 +254,7 @@ static bool can_vma_merge_before(struct vma_merge_struct *vmg)
 		return false;
 	if (vmg_end_pgoff(vmg) != vma_start_pgoff(vmg->next))
 		return false;
-	/* A smaller user granule can start within a native page. */
-	if (vmg_end_page_offset(vmg).offset != vma_subpage_offset(vmg->next))
+	if (!vmg_end_subpage_matches(vmg, vmg->next))
 		return false;
 	if (needs_adjacent_anon_pgoff(vmg) &&
 	    vmg_end_anon_pgoff(vmg) != vma_start_anon_pgoff(vmg->next))
@@ -777,11 +771,10 @@ static void vmg_adjust_set_range(struct vma_merge_struct *vmg)
 		 *        middle->vm_start
 		 */
 		struct vm_area_struct *middle = vmg->middle;
-		const struct vm_page_offset pos = vma_page_offset_at(middle, vmg->end);
+		const unsigned long delta = vmg->end - middle->vm_start;
 
 		__vma_set_range(middle, vmg->end, middle->vm_end);
-		vma_add_pgoff(middle, pos.index - vma_start_pgoff(middle));
-		vma_set_subpage_offset(middle, pos.offset);
+		vma_add_byte_pgoff(middle, delta);
 	} else if (vmg->__adjust_next_start) {
 		/*
 		 *                Originally:
@@ -808,12 +801,9 @@ static void vmg_adjust_set_range(struct vma_merge_struct *vmg)
 		 */
 		struct vm_area_struct *next = vmg->next;
 		const unsigned long delta = next->vm_start - vmg->end;
-		const struct vm_page_offset pos = vm_page_offset_sub(
-			vma_page_offset_at(next, next->vm_start), delta);
 
 		__vma_set_range(next, vmg->end, next->vm_end);
-		vma_sub_pgoff(next, vma_start_pgoff(next) - pos.index);
-		vma_set_subpage_offset(next, pos.offset);
+		vma_sub_byte_pgoff(next, delta);
 	}
 }
 
@@ -1090,13 +1080,8 @@ static __must_check struct vm_area_struct *vma_merge_existing_range(
 		VM_WARN_ON_VMG(vmg->start > middle->vm_start && prev && middle != prev, vmg);
 
 		if (vmg->__remove_middle) {
+			vmg_set_pgoff_before(vmg, next, len);
 			vmg->end = next->vm_end;
-			const struct vm_page_offset pos = vm_page_offset_sub(
-				vma_page_offset_at(next, next->vm_start), len);
-
-			vmg->anon_pgoff = vma_start_anon_pgoff(next) -
-				(vma_start_pgoff(next) - pos.index);
-			vmg_set_page_offset(vmg, pos);
 		} else {
 			/* We shrink middle and expand next. */
 			vmg->__adjust_next_start = true;
@@ -2035,10 +2020,7 @@ struct vm_area_struct *copy_vma(struct vm_area_struct **vmap,
 		anon_pgoff = addr >> PAGE_SHIFT;
 
 		if (vma_is_anonymous(vma)) {
-			pos = (struct vm_page_offset) {
-				.index = addr >> PAGE_SHIFT,
-				.offset = addr & ~PAGE_MASK,
-			};
+			pos = vm_page_offset_from_addr(addr);
 			can_self_merge = true;
 		}
 	}
@@ -2600,9 +2582,7 @@ static void set_desc_from_map(struct vm_area_desc *desc,
 	desc->end = map->end;
 
 	desc->pgoff = map->offset.index;
-#ifdef CONFIG_MM_SUBPAGE
-	desc->subpage_offset = map->offset.offset;
-#endif
+	desc_set_subpage_offset(desc, map->offset.offset);
 	desc->vm_file = map->vm_file;
 	desc->vma_flags = map->vma_flags;
 	desc->page_prot = map->page_prot;
@@ -2756,10 +2736,7 @@ static void map_set_anon(struct mmap_state *map)
 {
 	map->vm_file = NULL;
 	map->vm_ops = NULL;
-	map->offset.index = map->addr >> PAGE_SHIFT;
-#ifdef CONFIG_MM_SUBPAGE
-	map->offset.offset = map->addr & ~PAGE_MASK;
-#endif
+	map->offset = vm_page_offset_from_addr(map->addr);
 }
 
 static bool map_is_private(const struct mmap_state *map)
@@ -3039,21 +3016,15 @@ static int call_mmap_prepare(struct mmap_state *map,
 		return err;
 
 	/* Update fields permitted to be changed. */
-	map->offset.index = desc->pgoff;
-#ifdef CONFIG_MM_SUBPAGE
-	map->offset.offset = desc->subpage_offset;
-#endif
+	map->offset = desc_page_offset(desc);
 	map->vma_flags = desc->vma_flags;
 	map->page_prot = desc->page_prot;
 	/* User-defined fields. */
 	map->vm_ops = desc->vm_ops;
 	map->vm_private_data = desc->private_data;
 
-#ifdef CONFIG_MM_SUBPAGE
-	if (map->offset.offset >= PAGE_SIZE ||
-	    !IS_ALIGNED(map->offset.offset, mm_page_size(map->mm)))
+	if (!mm_subpage_offset_valid(map->mm, map->offset.offset))
 		return -EINVAL;
-#endif
 
 	/*
 	 * MAP_PRIVATE-/dev/zero mappings are an ancient way of getting
@@ -3223,7 +3194,7 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
 	bool writable_file_mapping = false;
 
 	mmap_assert_write_locked(current->mm);
-	if (pos.offset >= PAGE_SIZE || !IS_ALIGNED(pos.offset, mm_page_size(current->mm)))
+	if (!mm_subpage_offset_valid(current->mm, pos.offset))
 		return -EINVAL;
 
 	/* Check to see if MDWE is applicable. */
@@ -3298,9 +3269,7 @@ int do_brk_flags(struct vma_iterator *vmi, struct vm_area_struct *vma,
 	if (vma && vma->vm_end == addr) {
 		VMG_STATE(vmg, mm, vmi, addr, addr + len, vma_flags, pgoff, pgoff);
 
-		vmg_set_page_offset(&vmg, (struct vm_page_offset) {
-			.index = addr >> PAGE_SHIFT, .offset = addr & ~PAGE_MASK,
-		});
+		vmg_set_page_offset(&vmg, vm_page_offset_from_addr(addr));
 
 		vmg.prev = vma;
 		/* vmi is positioned at prev, which this mode expects. */
@@ -3639,12 +3608,11 @@ int expand_downwards(struct vm_area_struct *vma, unsigned long address)
 	/* Somebody else might have raced and expanded it already */
 	if (address < vma->vm_start) {
 		const unsigned long size = vma->vm_end - address;
-		const unsigned long grow = (vma->vm_start - address) >> mm_page_shift(mm);
-		const struct vm_page_offset pos = vm_page_offset_sub(
-			vma_page_offset_at(vma, vma->vm_start), vma->vm_start - address);
+		const unsigned long delta = vma->vm_start - address;
+		const unsigned long grow = delta >> mm_page_shift(mm);
 
 		error = -ENOMEM;
-		if (pos.index <= vma_start_pgoff(vma)) {
+		if (vma_can_sub_byte_pgoff(vma, delta)) {
 			error = acct_stack_growth(vma, size, grow);
 			if (!error) {
 				if (vma_test(vma, VMA_LOCKED_BIT))
@@ -3652,8 +3620,7 @@ int expand_downwards(struct vm_area_struct *vma, unsigned long address)
 				vm_stat_account(mm, vma->vm_flags, grow);
 				anon_rmap_tree_pre_update_vma(vma, false);
 				vma->vm_start = address;
-				vma_sub_pgoff(vma, vma_start_pgoff(vma) - pos.index);
-				vma_set_subpage_offset(vma, pos.offset);
+				vma_sub_byte_pgoff(vma, delta);
 				/* Overwrite old entry in mtree. */
 				vma_iter_store_overwrite(&vmi, vma);
 				anon_rmap_tree_post_update_vma(vma, false);

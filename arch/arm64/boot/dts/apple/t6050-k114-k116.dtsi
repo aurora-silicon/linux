@@ -238,6 +238,9 @@
 		bus-range = <2 2>;
 		/* Down at boot: the kernel trains it, powering the reader first */
 		apple,link-trained-by-bootloader;
+		/* GL9755 needs no warm-firmware power-off hold and uses PCIe CEM Tpvperl */
+		apple,pwren-off-ms = <0>;
+		apple,pwren-on-ms = <100>;
 		/* ADT pcie-sdreader function-sd_pwr_en: SMC pcIO output 3 below */
 		pwren-gpios = <&smc_pcio 3 GPIO_ACTIVE_HIGH>;
 		/* PERST#: ADT pci-bridge1 function-perst, GPIO 81 */
@@ -400,7 +403,7 @@
 		 * functions, muxed by the transport node's pinctrl-0. The ADT also
 		 * names an SMC power reference (pKW4('rCIO', 0x20000)) and the TSRC
 		 * clock source. A board enables the interface once its settings have
-		 * been tested (the K114c so far).
+		 * been tested.
 		 */
 		kiwi: kiwi {
 			status = "disabled";
@@ -476,6 +479,7 @@
 &clpc {
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
+	apple,power-key-id = "PHPC";
 };
 
 &aop_accel {

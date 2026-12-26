@@ -103,6 +103,8 @@ struct apple_wdt {
 	unsigned long clk_rate;
 	bool wd1_hib_backstop;
 	bool hib_backstop;
+	/* the backstop is a live SMC deadline that probe found, see apple_wdt_ping() */
+	bool deadline_adopted;
 };
 
 static unsigned int hibernation_restore_timeout =
@@ -300,6 +302,9 @@ static int apple_wdt_stop(struct watchdog_device *wdd)
 			apple_wdt_deadline_disarm(wdt);
 		if (wdt->reconfig && !wdt->hib_backstop)
 			apple_wdt_write_ap_config(wdt, 0);
+		/* No deadline is left: a later start must run WD1 again. */
+		wdt->hib_backstop = false;
+		wdt->deadline_adopted = false;
 		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 		return 0;
 	}
@@ -309,22 +314,57 @@ static int apple_wdt_stop(struct watchdog_device *wdd)
 	return 0;
 }
 
+/*
+ * An SMC deadline that was live at probe covers the restore this boot may be
+ * for. Left alone it would reset a healthy system, so WD1 takes over once no
+ * resume is pending.
+ *
+ * Until then the deadline stays. The restore freezes user space before it
+ * reads the image and arms the deadline again only after that, and WD1 would
+ * not last through a slow read. If user space has opened the watchdog, its
+ * pings push the deadline out, by no less than the timeout it asked for: a
+ * resume whose device never appears stays pending for good.
+ */
+static void apple_wdt_ping_adopted_deadline(struct apple_wdt *wdt)
+{
+	if (!wdt->deadline_adopted || apple_wdt_sleep_owned(wdt->wdd.parent))
+		return;
+
+	if (pm_hibernate_resume_pending()) {
+		if (watchdog_active(&wdt->wdd))
+			apple_wdt_deadline_arm(wdt, max(hibernation_restore_timeout,
+							wdt->wdd.timeout));
+		return;
+	}
+
+	wdt->deadline_adopted = false;
+	wdt->hib_backstop = false;
+	apple_wdt_start_hw(wdt);
+	apple_wdt_deadline_disarm(wdt);
+	dev_info(wdt->wdd.parent, "no hibernation restore: SMC AP deadline disarmed, WD1 running\n");
+}
+
 static int apple_wdt_ping(struct watchdog_device *wdd)
 {
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 	u32 cur_off;
 
-	if (apple_wdt_sleep_owned(wdd->parent))
-		return 0;
-
-	if (wdt->hib_backstop && apple_wdt_use_smc_deadline(wdt))
-		return 0;
-
+	/*
+	 * Next to an SMC deadline the everyday watchdog is WD1 and a sleep's
+	 * safety net is WD2: a sleep does not own WD1, so keep feeding it until
+	 * apple_wdt_suspend() stops it.
+	 */
 	if (apple_wdt_use_smc_deadline(wdt)) {
-		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
-		(void)readl(wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+		apple_wdt_ping_adopted_deadline(wdt);
+		if (!wdt->hib_backstop) {
+			writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+			(void)readl(wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+		}
 		return 0;
 	}
+
+	if (apple_wdt_sleep_owned(wdd->parent))
+		return 0;
 
 	if (wdt->reconfig) {
 		u32 ctrl = readl(wdt->regs + APPLE_WDT_WD2_CTRL);
@@ -555,6 +595,7 @@ static int apple_wdt_hib_arm(void)
 		s = hibernation_restore_timeout;
 		if (!s)
 			return 0;
+		wdt->deadline_adopted = false;
 		dl = apple_wdt_deadline_arm(wdt, s);
 		wdt->hib_backstop = true;
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
@@ -613,6 +654,7 @@ static void apple_wdt_hib_disarm(void)
 	else
 		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 	wdt->hib_backstop = false;
+	wdt->deadline_adopted = false;
 	if (watchdog_active(&wdt->wdd))
 		apple_wdt_start(&wdt->wdd);
 	else
@@ -717,12 +759,13 @@ static int apple_wdt_probe(struct platform_device *pdev)
 
 		if (apple_wdt_use_smc_deadline(wdt)) {
 			/*
-			 * Leftover WD1/WD2 from firmware or an older kernel
-			 * is not the v2 runtime route: stop it. Adopt a
-			 * live SMC deadline (and only that) as the backstop.
+			 * Leftover WD2 from firmware or an older kernel is not
+			 * the v2 runtime route: stop it. Adopt a live SMC
+			 * deadline as the hibernation backstop; otherwise adopt
+			 * a running WD1 watchdog (e.g. an Aura trial boot) on
+			 * the runtime WD1 route so watchdog.open_timeout still
+			 * enforces a reset if startup hangs.
 			 */
-			if (wd1_ctrl)
-				writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 			if (wd2_ctrl) {
 				writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);
 				dev_info(dev, "stopped leftover WD2; v2 runtime reset is the SMC deadline\n");
@@ -733,11 +776,19 @@ static int apple_wdt_probe(struct platform_device *pdev)
 						 wdt->wdd.timeout;
 
 				wdt->hib_backstop = true;
+				wdt->deadline_adopted = true;
 				set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 				deadline = apple_wdt_deadline_arm(wdt, s);
 				dev_info(dev, "adopted SMC AP deadline, refreshed to 0x%x\n",
 					 deadline);
+			} else if ((wd1_ctrl & APPLE_WDT_CTRL_RESET_EN) && !is_kdump_kernel()) {
+				set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+				apple_wdt_start_hw(wdt);
+				dev_info(dev, "adopted running WD1 watchdog, refreshing to %u s\n",
+					 wdt->wdd.timeout);
 			} else {
+				if (wd1_ctrl)
+					writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 				apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
 			}
 		} else {
@@ -854,8 +905,19 @@ static int apple_wdt_suspend(struct device *dev)
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
 	/* The sleep's safety net: a hang in a later .suspend still resets. */
-	if (apple_wdt_sleep_owned(dev))
+	if (apple_wdt_sleep_owned(dev)) {
+		/*
+		 * Next to an SMC deadline that net is WD2, and nothing feeds a
+		 * running WD1 through the sleep. Stop WD1 alone: apple_wdt_stop()
+		 * does nothing during a sleep, and it clears the reconfig word
+		 * that routes WD2. apple_wdt_sleep_restore() starts WD1 again.
+		 */
+		if (apple_wdt_use_smc_deadline(wdt)) {
+			writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
+			(void)readl(wdt->regs + APPLE_WDT_WD1_CTRL);
+		}
 		return 0;
+	}
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		apple_wdt_stop(&wdt->wdd);
@@ -904,6 +966,7 @@ static int apple_wdt_restore(struct device *dev)
 	    (had_backstop || apple_wdt_hw_armed(wdt))) {
 		apple_wdt_deadline_disarm(wdt);
 		wdt->hib_backstop = false;
+		wdt->deadline_adopted = false;
 		if (watchdog_active(&wdt->wdd)) {
 			apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
 			apple_wdt_start(&wdt->wdd);

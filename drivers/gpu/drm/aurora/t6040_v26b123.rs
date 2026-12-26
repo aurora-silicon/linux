@@ -4,7 +4,7 @@
 //! Write directly into firmware buffers to keep large objects off the stack.
 
 use crate::abi::{put_u16, put_u32, put_u64};
-use crate::chip::{PAGE_MASK, PAGE_SHIFT, PAGE_SIZE};
+use crate::chip::{M5_PERF_TABLES, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE};
 use kernel::error::code::EINVAL;
 use kernel::error::Result;
 
@@ -379,8 +379,6 @@ pub(crate) struct V26b123Calibration {
     pub(crate) active_mcc_mask: Option<u32>,
     pub(crate) aon_table: Option<[u32; 15]>,
     pub(crate) clusters: usize,
-    pub(crate) core_mask: u64,
-    pub(crate) base_pstate: usize,
 }
 
 pub(crate) type T6040Calibration = V26b123Calibration;
@@ -409,52 +407,61 @@ pub(crate) fn v26b123_relative_valid(values: &[u32; V26B123_PERF_STATES]) -> boo
     values[0] == 0 && values[V26B123_PERF_STATES - 1] == 100 && values.is_sorted()
 }
 
+/// Checks that `core_mask`, ten bits per cluster, names the cores in `masks`.
+pub(crate) fn v26b123_check_cores(core_mask: u64, masks: &[u64]) -> Result {
+    for (c, &cm) in masks.iter().enumerate() {
+        if cm != ((core_mask >> (c * 10)) & 0x3ff) {
+            return Err(EINVAL);
+        }
+    }
+    Ok(())
+}
+
+/// Checks the operating points that a performance map selects: the frequency rises from state to
+/// state, and the voltage of every cluster is in range.
+pub(crate) fn v26b123_check_states(
+    map: &[u8; V26B123_PERF_STATES],
+    hz: &[u64; V26B123_RAW_OPPS],
+    core_uv: &[[u32; M5_PERF_TABLES]; V26B123_RAW_OPPS],
+    clusters: usize,
+) -> Result {
+    let mut prev = 0u64;
+    for &idx in &map[1..] {
+        let i = usize::from(idx);
+        let mhz = hz[i] / 1_000_000;
+        if mhz <= prev
+            || core_uv[i][..clusters]
+                .iter()
+                .any(|uv| !(400_000..=1_300_000).contains(uv))
+        {
+            return Err(EINVAL);
+        }
+        prev = mhz;
+    }
+    Ok(())
+}
+
+/// Checks that `relative` places each state of `map` between the base state (0) and the top state
+/// (100) by its frequency.
+pub(crate) fn v26b123_check_relative(
+    map: &[u8; V26B123_PERF_STATES],
+    relative: &[u32; V26B123_PERF_STATES],
+    freq_mhz: &[u32; V26B123_RAW_OPPS],
+) -> Result {
+    let freq = |idx: u8| u64::from(freq_mhz[usize::from(idx)]);
+    let (base, top) = (freq(map[1]), freq(map[10]));
+    if top <= base {
+        return Err(EINVAL);
+    }
+    for (&idx, &relative) in map[1..].iter().zip(&relative[1..]) {
+        if u64::from(relative) != 100 * (freq(idx) - base) / (top - base) {
+            return Err(EINVAL);
+        }
+    }
+    Ok(())
+}
+
 impl V26b123Calibration {
-    pub(crate) fn check_cores(&self, masks: &[u32]) -> Result {
-        require(masks.len() == self.clusters && masks.len() <= u64::BITS.div_ceil(10) as usize)?;
-        for (i, &mask) in masks.iter().enumerate() {
-            require(mask == ((self.core_mask >> (10 * i)) & 0x3ff) as u32)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_opps(&self, opps: &[V26b123Opp]) -> Result {
-        require(opps.len() == V26B123_RAW_OPPS && opps[0].freq_hz == 0)?;
-        require((1..=V26B123_PERF_LANES).contains(&self.clusters))?;
-        require(self.base_pstate < V26B123_PERF_STATES)?;
-        require(opps.iter().all(|opp| opp.cells == self.clusters))?;
-        for map in [&self.states_a, &self.states_b] {
-            let mut previous = 0u64;
-            for &index in &map[1..] {
-                let opp = opps.get(usize::from(index)).ok_or(EINVAL)?;
-                let mhz = opp.freq_hz / 1_000_000;
-                require(mhz > previous)?;
-                for &uv in &opp.volt_uv[..self.clusters] {
-                    require((400_000..=1_300_000).contains(&uv))?;
-                }
-                previous = mhz;
-            }
-        }
-        let freq = |i: u8| {
-            opps.get(usize::from(i))
-                .map(|o| o.freq_hz / 1_000_000)
-                .ok_or(EINVAL)
-        };
-        let base = freq(self.states_a[self.base_pstate])?;
-        let top = freq(self.states_a[V26B123_PERF_STATES - 1])?;
-        require(top > base)?;
-        for (i, &index) in self.states_a.iter().enumerate() {
-            let mhz = freq(index)?;
-            let expected = if i < self.base_pstate {
-                0
-            } else {
-                100 * mhz.checked_sub(base).ok_or(EINVAL)? / (top - base)
-            };
-            require(u64::from(self.relative_b[i]) == expected)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn apply_mcc(&self, windows: &mut [V26b123Window], sgx_phys: u64) -> Result {
         let Some(mask) = self.active_mcc_mask else {
             return Ok(());

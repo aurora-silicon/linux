@@ -330,6 +330,18 @@ static inline void afk_service_abort_waiters_locked(struct apple_epic_service *s
 	}
 }
 
+/*
+ * A successor has taken @service's place: retire it and wake its waiters, so
+ * that its slot is reclaimed once its last user lets go. The caller holds
+ * @service->lock.
+ */
+static inline void afk_service_replaced_locked(struct apple_epic_service *service)
+{
+	service->enabled = false;
+	service->torndown = true;
+	afk_service_abort_waiters_locked(service);
+}
+
 static inline void afk_service_abort_waiters(struct apple_epic_service *service)
 {
 	unsigned long flags;
@@ -363,11 +375,8 @@ static inline bool afk_service_supersede(struct apple_epic_service *service,
 	spin_lock_irqsave(&service->lock, flags);
 	superseded = service->ops == ops && !service->torndown &&
 		     service->channel != channel;
-	if (superseded) {
-		service->enabled = false;
-		service->torndown = true;
-		afk_service_abort_waiters_locked(service);
-	}
+	if (superseded)
+		afk_service_replaced_locked(service);
 	spin_unlock_irqrestore(&service->lock, flags);
 	return superseded;
 }

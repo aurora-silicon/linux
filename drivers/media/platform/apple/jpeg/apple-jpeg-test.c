@@ -2320,6 +2320,28 @@ static void apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test(struct
 	KUNIT_EXPECT_FALSE(test, cap_restart);
 }
 
+/*
+ * The decoder reads from the picture it writes, so its CAPTURE buffers are mapped
+ * for both directions. The JPEGs it reads and both queues of the encoder keep the
+ * direction of the queue.
+ */
+static void apple_jpeg_queue_dma_dir_test(struct kunit *test)
+{
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx = aj_test_setup_dec_m2m(test, "aj-queue-dir", &m2m_ctx);
+	struct vb2_queue *q;
+
+	/* two queues each for the encoder and the decoder */
+	q = kunit_kcalloc(test, 4, sizeof(*q), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, q);
+	KUNIT_ASSERT_EQ(test, aj_kunit_queue_init(ctx, false, &q[0], &q[1]), 0);
+	KUNIT_EXPECT_EQ(test, q[0].dma_dir, DMA_TO_DEVICE);
+	KUNIT_EXPECT_EQ(test, q[1].dma_dir, DMA_FROM_DEVICE);
+	KUNIT_ASSERT_EQ(test, aj_kunit_queue_init(ctx, true, &q[2], &q[3]), 0);
+	KUNIT_EXPECT_EQ(test, q[2].dma_dir, DMA_TO_DEVICE);
+	KUNIT_EXPECT_EQ(test, q[3].dma_dir, DMA_BIDIRECTIONAL);
+}
+
 /* 4:2:0 decodes whole 16x16 blocks: the buffer is larger than the picture. */
 static void apple_jpeg_dec_selection_test(struct kunit *test)
 {
@@ -2485,6 +2507,34 @@ static void apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test(st
 #endif
 }
 
+/* A size above the maximum gets the maximum, up to the largest value. */
+static void apple_jpeg_oversized_format_test(struct kunit *test)
+{
+	static const u32 sizes[] = { 16384, 16385, U32_MAX - 1, U32_MAX };
+	struct device *dev = kunit_device_register(test, "apple-jpeg-fmt-test");
+	struct apple_jpeg *jpeg;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	jpeg = aj_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg),
+			0);
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6000);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
+		struct v4l2_pix_format_mplane pix = {
+			.width = sizes[i],
+			.height = sizes[i],
+			.pixelformat = V4L2_PIX_FMT_NV12,
+		};
+
+		aj_fill_raw(jpeg, &pix);
+		KUNIT_EXPECT_EQ(test, pix.width, 16384U);
+		KUNIT_EXPECT_EQ(test, pix.height, 16384U);
+	}
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -2520,7 +2570,9 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_reverse_streamoff_clears_drain_after_drc_test),
 	KUNIT_CASE(apple_jpeg_output_seek_clears_empty_drc_wedge_test),
 	KUNIT_CASE(apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test),
+	KUNIT_CASE(apple_jpeg_queue_dma_dir_test),
 	KUNIT_CASE(apple_jpeg_dec_selection_test),
+	KUNIT_CASE(apple_jpeg_oversized_format_test),
 	KUNIT_CASE(apple_jpeg_low_quality_quant_job_test),
 	KUNIT_CASE(apple_jpeg_decode_chroma_stride_tile_bound_test),
 	KUNIT_CASE(apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test),

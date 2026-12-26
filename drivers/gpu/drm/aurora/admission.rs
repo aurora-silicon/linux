@@ -11,7 +11,9 @@
 //!   first client refused goes next.
 //! - A compute command waits while another client's such command is admitted and unfinished.
 //!   The first that waited keeps other clients' further ones out until it has finished, which
-//!   bounds its wait.
+//!   bounds its wait. That client's own exclusive commands may go on meanwhile, before the
+//!   client that is next: its queue may offer them first. The next turn starts only after the
+//!   client that was next has gone.
 //!
 //! Other renders never wait. Only arrivals are ordered: a command already on its way to the GPU
 //! is not recalled. [`Admission`] is stock's state over job handles (its `traversal` is
@@ -38,6 +40,8 @@ pub(crate) struct Admission<H> {
     /// The first compute command that had to wait, and its client: it runs before another
     /// client's exclusive command is admitted again.
     turn: Option<(u64, H)>,
+    /// A turn ended while `next` waited: no new turn before `next` has gone.
+    owed: bool,
 }
 
 impl<H: Clone + PartialEq> Admission<H> {
@@ -47,6 +51,7 @@ impl<H: Clone + PartialEq> Admission<H> {
             held: [const { None }; HELD],
             next: None,
             turn: None,
+            owed: false,
         }
     }
 
@@ -67,7 +72,9 @@ impl<H: Clone + PartialEq> Admission<H> {
         }
         if self.turn.as_ref().is_some_and(|(_, job)| done(job)) {
             self.turn = None;
+            self.owed = true;
         }
+        self.owed &= self.next.is_some();
     }
 
     fn running(&self) -> Option<&H> {
@@ -95,7 +102,9 @@ impl<H: Clone + PartialEq> Admission<H> {
         }
         let foreign = self.running().filter(|_| self.client != client).cloned();
         if let Some((owner, command)) = &self.next {
-            if *owner != client {
+            // The client whose compute command has the turn goes on: `next` waits for it.
+            let my_turn = self.turn.as_ref().is_some_and(|(owner, _)| *owner == client);
+            if *owner != client && (foreign.is_some() || !my_turn) {
                 // Another client is next: behind the running work, then behind its command.
                 return Some(foreign.unwrap_or_else(|| command.clone()));
             }
@@ -110,8 +119,10 @@ impl<H: Clone + PartialEq> Admission<H> {
             Some(slot) => {
                 *slot = Some(mine.clone());
                 self.client = client;
-                // Only this client's own refused command can be in line here.
-                self.next = None;
+                // Another client's refused command keeps its place.
+                if self.next.as_ref().is_some_and(|(owner, _)| *owner == client) {
+                    self.next = None;
+                }
                 None
             }
             // HELD commands of this client are in flight already: behind one of them.
@@ -129,7 +140,7 @@ impl<H: Clone + PartialEq> Admission<H> {
     ) -> Option<H> {
         self.sweep(&done);
         let running = self.running().filter(|_| self.client != client).cloned()?;
-        if self.turn.is_none() {
+        if self.turn.is_none() && !self.owed {
             self.turn = Some((client, mine.clone()));
         }
         Some(running)

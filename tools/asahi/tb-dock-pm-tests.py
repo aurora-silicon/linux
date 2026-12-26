@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def function(source, name):
-    match = re.search(r'^static (?:int|void) ' + name + r'\([^;]*?\)\n\{', source,
+    match = re.search(r'^(?:static )?(?:int|void) ' + name + r'\([^;]*?\)\n\{', source,
                       re.M | re.S)
     if not match:
         raise ValueError(name)

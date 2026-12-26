@@ -421,6 +421,7 @@ config PM_HIBERNATE_KUNIT_TEST
 	  Enable KUnit tests for hibernation restore-state lifetime across
 	  PM notifier transitions.  This verifies that pm_hibernate_is_restored()
 	  and pm_hibernate_restored_cold() are cleared before new suspend,
-	  hibernation, or restore transitions begin.
+	  hibernation, or restore transitions begin.  It also checks that a
+	  platform's registered check refuses images until it is lifted.
 
 	  If unsure, say N.

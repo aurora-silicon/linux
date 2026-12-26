@@ -166,4 +166,19 @@
 		apple,key-id = "TAOL";
 		label = "Ambient (TAOL)";
 	};
+
+	voltage-bc1v {
+		apple,key-id = "BC1V";
+		label = "Battery Cell 1 Voltage";
+	};
+
+	voltage-bc2v {
+		apple,key-id = "BC2V";
+		label = "Battery Cell 2 Voltage";
+	};
+
+	voltage-bc3v {
+		apple,key-id = "BC3V";
+		label = "Battery Cell 3 Voltage";
+	};
 };

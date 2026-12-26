@@ -212,10 +212,11 @@
 	};
 };
 
-&ps_atc3_common {
-	apple,always-on;
-};
-
+/*
+ * All ATC3 consumers (atcphy3, atcphy3_mbox, atcphy3_xbar) manage runtime PM;
+ * ps_atc3_usb_aon stays always-on for wake, matching ps_atc0..2_common /
+ * ps_atc0..2_usb_aon in t604x-pmgr.dtsi.
+ */
 &ps_atc3_usb_aon {
 	apple,always-on;
 };

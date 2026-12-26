@@ -169,6 +169,7 @@
 };
 
 #include "t6050-pro-pmp-tunables.dtsi"
+#include "t6050-pro-dram.dtsi"
 
 /* This board's own PMP properties, from the K114sAP 27.2 ADT */
 &pmp0 {

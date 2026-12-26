@@ -305,11 +305,6 @@ int dcp_modes_withdraw(struct apple_dcp *dcp, u64 generation);
 
 int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count);
 
-/* Caller serializes readers against replacement. */
-int replace_modes(struct dcp_parse_ctx *handle,
-		  struct dcp_display_mode **modes, unsigned int *count,
-		  int width_mm, int height_mm, unsigned int notch_height,
-		  bool internal);
 int parse_panel_metadata(struct dcp_parse_ctx *handle, struct dcp_display_metadata *out);
 int parse_panel_product_metadata(struct dcp_parse_ctx *handle,
 				 struct dcp_display_metadata *out);

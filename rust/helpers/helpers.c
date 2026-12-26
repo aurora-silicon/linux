@@ -58,7 +58,6 @@
 #include "cred.c"
 #include "device.c"
 #include "dma.c"
-#include "dma-fence.c"
 #ifdef CONFIG_DMA_SHARED_BUFFER
 #include "dma_fence.c"
 #include "dma-resv.c"

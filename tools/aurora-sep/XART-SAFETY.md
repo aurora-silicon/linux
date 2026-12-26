@@ -99,6 +99,14 @@ another finger into an existing keybag does not create one.
 Whether the enclave writes xART records while enrolling a finger has not
 been measured on a guarded Mac; a refused write fails the enrolment closed.
 
+The 13.5 key store (M1, M1 Pro/Max, M2 Pro/Max before system firmware 26.3)
+is first asked for a keybag the enclave keeps. It can refuse with status -1
+before it changes any record, as a J316s did after `--reset-touchid`, which
+cannot remove the earlier keybag from the enclave. The driver then sends one
+more create in the same window, for a keybag Linux stores
+(`identity_create.rs`). It sends none if the enclave changed a record during
+the refused create, if an xART request failed, or if no answer came.
+
 ### Recovery when the guard refuses
 
 A refusal fails closed: the enclave's request fails, no record changes, and

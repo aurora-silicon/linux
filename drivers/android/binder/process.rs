@@ -1172,12 +1172,10 @@ impl Process {
 
     fn create_mapping(&self, vma: &mm::virt::VmaNew) -> Result {
         use kernel::page::PAGE_SIZE;
-        let size = usize::min(vma.end() - vma.start(), bindings::SZ_4M as usize);
-        let mapping = Mapping::new(vma.start(), size);
+        // A process with smaller pages than the kernel can map a partial page at the end. Only the
+        // whole pages are used for buffers.
         let page_count = self.pages.register_with_vma(vma)?;
-        if page_count * PAGE_SIZE != size {
-            return Err(EINVAL);
-        }
+        let mapping = Mapping::new(vma.start(), page_count * PAGE_SIZE);
 
         // Save range allocator for later.
         self.inner.lock().mapping = Some(mapping);

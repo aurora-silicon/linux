@@ -41,6 +41,7 @@ on:
       - 'drivers/watchdog/apple_wdt*'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
+      - 'drivers/memory/apple/**'
       - 'drivers/mfd/**'
       - 'drivers/net/wireless/apple/**'
       - 'drivers/net/wireless/broadcom/brcm80211/**'
@@ -83,6 +84,7 @@ on:
       - 'arch/arm64/kernel/process.c'
       - 'arch/arm64/kernel/tpidrro*'
       - 'arch/arm64/mm/user4k*'
+      - 'drivers/base/power/wakeup*'
       - 'drivers/bus/simple-pm-bus.c'
       - 'drivers/iio/common/aop_sensors/**'
       - 'drivers/md/dm-inlinecrypt*'
@@ -149,6 +151,7 @@ on:
       - 'drivers/watchdog/apple_wdt*'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
+      - 'drivers/memory/apple/**'
       - 'drivers/mfd/**'
       - 'drivers/net/wireless/apple/**'
       - 'drivers/net/wireless/broadcom/brcm80211/**'
@@ -284,6 +287,7 @@ jobs:
             drivers/input/misc/macsmc-input.o drivers/input/touchscreen/apple_z2.o \
             drivers/iommu/ \
             drivers/media/platform/apple/ \
+            drivers/memory/apple/ \
             drivers/mfd/ \
             drivers/net/wireless/apple/ \
             drivers/net/wireless/broadcom/brcm80211/ \

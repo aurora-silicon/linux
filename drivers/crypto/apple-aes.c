@@ -29,6 +29,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
@@ -244,10 +245,17 @@ static int apple_sio_aes_run(struct apple_sio_aes *aes,
 	case AES_KEYSIZE_192:
 		keylen = AES_KEY_LEN_192;
 		break;
-	default:
+	case AES_KEYSIZE_256:
 		keylen = AES_KEY_LEN_256;
 		break;
+	default:
+		return -EINVAL;
 	}
+
+	if (rctx->mode != AES_MODE_ECB && !iv)
+		return -EINVAL;
+	if (!len || len > AES_BOUNCE_SIZE || !IS_ALIGNED(len, AES_BLOCK_SIZE))
+		return -EINVAL;
 
 	reinit_completion(&aes->done);
 	aes->irq_status = 0;
@@ -347,8 +355,23 @@ static int apple_sio_aes_do_one(struct crypto_engine *engine, void *areq)
 	u8 iv[AES_BLOCK_SIZE] = { }, next[AES_BLOCK_SIZE];
 	int ret;
 
-	if (rctx->mode != AES_MODE_ECB)
+	if (aes_check_keylen(ctx->keylen)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (rctx->mode != AES_MODE_ECB) {
+		if (!req->iv) {
+			ret = -EINVAL;
+			goto out;
+		}
 		memcpy(iv, req->iv, AES_BLOCK_SIZE);
+	}
+
+	if (!total) {
+		ret = 0;
+		goto out;
+	}
 
 	src_nents = sg_nents_for_len(req->src, total);
 	dst_nents = sg_nents_for_len(req->dst, total);
@@ -407,6 +430,7 @@ out:
 	aes->requests++;
 	if (ret)
 		aes->errors++;
+	memzero_explicit(iv, sizeof(iv));
 	memzero_explicit(next, sizeof(next));
 
 	/*
@@ -430,6 +454,8 @@ static int apple_sio_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
 		return ret;
 
 	memcpy(ctx->key, key, keylen);
+	if (keylen < sizeof(ctx->key))
+		memzero_explicit(ctx->key + keylen, sizeof(ctx->key) - keylen);
 	ctx->keylen = keylen;
 	return 0;
 }
@@ -449,6 +475,8 @@ static int apple_sio_aes_queue_on(struct apple_sio_aes *aes,
 	struct apple_sio_aes_reqctx *rctx = skcipher_request_ctx(req);
 
 	if (mode != AES_MODE_CTR && !IS_ALIGNED(req->cryptlen, AES_BLOCK_SIZE))
+		return -EINVAL;
+	if (mode != AES_MODE_ECB && !req->iv)
 		return -EINVAL;
 	if (!aes)
 		return -ENODEV;
@@ -549,6 +577,16 @@ static void apple_sio_aes_alg_destroy(struct crypto_alg *alg)
 	kfree(inst);
 }
 
+static void apple_sio_aes_clear_dev(struct apple_sio_aes *aes)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
+	if (apple_sio_aes_dev == aes)
+		apple_sio_aes_dev = NULL;
+	spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);
+}
+
 static void apple_sio_aes_unregister_algs(struct apple_sio_aes *aes)
 {
 	int i;
@@ -599,6 +637,7 @@ static int apple_sio_aes_register_algs(struct apple_sio_aes *aes)
 	return 0;
 
 err_unregister:
+	apple_sio_aes_clear_dev(aes);
 	apple_sio_aes_unregister_algs(aes);
 	return ret;
 }
@@ -626,16 +665,27 @@ static void apple_sio_aes_free_bounce(void *data)
 }
 
 /*
- * Build the upper address word for an in-place operation on @addr. The
- * engine drops address bits above its DMA width, so refuse such an
- * address instead of letting it alias a lower one.
+ * Build the upper address word for an in-place operation on [@addr, @addr + @len).
+ * The engine drops address bits above its DMA width, packs each upper half into
+ * 16 bits, and carries only one upper address word per command, so refuse any
+ * range that overflows, crosses a 4 GiB boundary, or exceeds the DMA width.
  */
 static int apple_sio_aes_addr_hi(const struct apple_sio_aes_data *data,
-				 dma_addr_t addr, u32 *hi)
+				 dma_addr_t addr, size_t len, u32 *hi)
 {
-	u32 upper = upper_32_bits(addr);
+	u64 start = addr;
+	u64 end;
+	u32 upper;
 
-	if (data->dma_bits < 64 && (u64)addr >> data->dma_bits)
+	if (!data || !data->dma_bits || !len)
+		return -EINVAL;
+	if (check_add_overflow(start, (u64)(len - 1), &end))
+		return -ERANGE;
+	if (data->dma_bits < 64 && (end >> data->dma_bits))
+		return -ERANGE;
+
+	upper = upper_32_bits(start);
+	if (upper != upper_32_bits(end) || upper > U16_MAX)
 		return -ERANGE;
 
 	*hi = (upper << AES_ADDR_HI_SRC_SHIFT) | upper;
@@ -684,7 +734,8 @@ static int apple_sio_aes_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, apple_sio_aes_free_bounce, aes);
 	if (ret)
 		return ret;
-	ret = apple_sio_aes_addr_hi(aes->data, aes->bounce_dma, &aes->bounce_hi);
+	ret = apple_sio_aes_addr_hi(aes->data, aes->bounce_dma, AES_BOUNCE_SIZE,
+				    &aes->bounce_hi);
 	if (ret)
 		return dev_err_probe(dev, ret, "bounce buffer at %pad is out of reach\n",
 				     &aes->bounce_dma);
@@ -721,15 +772,15 @@ static int apple_sio_aes_probe(struct platform_device *pdev)
 		ret = dev_err_probe(dev, -EBUSY, "another AES engine is registered\n");
 		goto err_engine;
 	}
+	/*
+	 * Publish the active device before registering algorithms so immediate
+	 * crypto self-tests can dispatch to this engine; on failure
+	 * apple_sio_aes_register_algs() clears it before unregistering.
+	 */
 	spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
 	apple_sio_aes_dev = aes;
 	spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);
 	ret = apple_sio_aes_register_algs(aes);
-	if (ret) {
-		spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
-		apple_sio_aes_dev = NULL;
-		spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);
-	}
 	mutex_unlock(&apple_sio_aes_lock);
 	if (ret) {
 		dev_err_probe(dev, ret, "failed to register algorithms\n");
@@ -753,14 +804,11 @@ err_engine:
 static void apple_sio_aes_remove(struct platform_device *pdev)
 {
 	struct apple_sio_aes *aes = platform_get_drvdata(pdev);
-	unsigned long flags;
 
 	debugfs_remove_recursive(aes->debugfs);
 	mutex_lock(&apple_sio_aes_lock);
+	apple_sio_aes_clear_dev(aes);
 	apple_sio_aes_unregister_algs(aes);
-	spin_lock_irqsave(&apple_sio_aes_dev_lock, flags);
-	apple_sio_aes_dev = NULL;
-	spin_unlock_irqrestore(&apple_sio_aes_dev_lock, flags);
 	mutex_unlock(&apple_sio_aes_lock);
 	crypto_engine_exit(aes->engine);
 }

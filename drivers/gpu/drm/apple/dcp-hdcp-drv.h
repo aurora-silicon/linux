@@ -9,6 +9,7 @@
 struct apple_connector;
 struct apple_dcp;
 struct apple_dcp_afkep;
+struct apple_epic_service;
 struct apple_epic_service_ops;
 struct dcp_iboot;
 struct drm_atomic_commit;
@@ -31,6 +32,8 @@ void dcp_hdcp_fini(struct apple_dcp *dcp);
 void dcp_hdcp_start_endpoints(struct apple_dcp *dcp);
 /* Routes the endpoints this file started. */
 struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, u32 endpoint);
+/* The sink's DP device service, pinned; NULL without one. Put with afk_service_put(). */
+struct apple_epic_service *dcp_hdcp_dp_device_get(struct apple_dcp *dcp);
 /* Flushes the workqueues of endpoints this file started before firmware idle. */
 void dcp_hdcp_flush_endpoints(struct apple_dcp *dcp);
 /* The HDCP services, matched by name ahead of a catch-all. */
@@ -60,6 +63,11 @@ static inline void dcp_hdcp_fini(struct apple_dcp *dcp) { }
 static inline void dcp_hdcp_start_endpoints(struct apple_dcp *dcp) { }
 static inline struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp,
 						     u32 endpoint)
+{
+	return NULL;
+}
+
+static inline struct apple_epic_service *dcp_hdcp_dp_device_get(struct apple_dcp *dcp)
 {
 	return NULL;
 }

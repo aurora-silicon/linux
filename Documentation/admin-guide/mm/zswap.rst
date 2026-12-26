@@ -87,6 +87,11 @@ attribute, e.g.::
 
 	echo lzo > /sys/module/zswap/parameters/compressor
 
+On Apple CPUs with 16K pages, the ``wkdm`` compressor
+(``CONFIG_CRYPTO_WKDM_APPLE``) uses the page compression instructions of the
+CPU. It takes much less CPU time than any other compressor but the pool holds
+fewer pages, so it suits a system with a fast swap device behind zswap.
+
 When the compressor parameter is changed at runtime, any existing compressed
 pages are not modified; they are left in their own pool.  When a request is
 made for a page in an old pool, it is uncompressed using its original

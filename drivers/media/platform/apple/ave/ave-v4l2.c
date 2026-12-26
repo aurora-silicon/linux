@@ -131,8 +131,8 @@ static void ave_clamp_size(u32 coded, u32 *w, u32 *h)
 						       AVE_H264_MAX_SAMPLES;
 	u32 cw;
 
-	*w = clamp_t(u32, ALIGN(*w, 2), AVE_MIN_W, AVE_MAX_W);
-	*h = clamp_t(u32, ALIGN(*h, 2), AVE_MIN_H, AVE_MAX_H);
+	*w = ALIGN(clamp_t(u32, *w, AVE_MIN_W, AVE_MAX_W), 2);
+	*h = ALIGN(clamp_t(u32, *h, AVE_MIN_H, AVE_MAX_H), 2);
 	cw = ALIGN(*w, 16);
 	if ((u64)cw * ALIGN(*h, 16) > max_samples)
 		*h = rounddown(max_samples / cw, 16);
@@ -882,6 +882,61 @@ static unsigned int ave_session_count(struct ave_dev *ave)
 	return n;
 }
 
+/* With B-frames the firmware holds frames, so in-flight time does not mean busy. */
+static bool ave_perf_busy_valid(struct ave_dev *ave)
+{
+	for (unsigned int i = 0; i < AVE_MAX_SESSIONS; i++)
+		if (ave->sessions[i] && ave->sessions[i]->sess &&
+		    ave->sessions[i]->sess->p.bframes)
+			return false;
+	return true;
+}
+
+/*
+ * Request the performance floor for AVE_PERF_WINDOW_MS when load or backlog
+ * warrants it; autosuspend drops the vote once load subsides.
+ * Caller holds hw_lock.
+ */
+void ave_perf_frame(struct ave_ctx *ctx, unsigned int passes)
+{
+	struct ave_dev *ave = ctx->ave;
+	u32 pixels = ctx->src_fmt.width * ctx->src_fmt.height * passes;
+	u64 now_ns, busy_ns;
+	int ret;
+
+	lockdep_assert_held(&ave->hw_lock);
+	if (!ave->perf_dev)
+		return;
+	now_ns = ktime_get_ns();
+	busy_ns = ave_usage_busy_ns_at(&ave->usage, now_ns);
+	if (!ave_perf_rate_high(&ave->perf_rate, now_ns, busy_ns,
+				ave_perf_busy_valid(ave), pixels,
+				v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx)))
+		return;
+	ret = pm_runtime_resume_and_get(ave->perf_dev);
+	if (ret) {
+		dev_warn_once(ave->dev, "perf domain resume failed (%d); encoding may be slower\n",
+			      ret);
+		return;
+	}
+	pm_runtime_put_autosuspend(ave->perf_dev);
+}
+
+/*
+ * Drop the performance vote after halting: on SoCs where the perf domain
+ * is a child of the encoder's, holding it blocks the power cycle needed to
+ * restart a halted coprocessor. During system sleep the PM core holds a
+ * usage reference and genpd powers the domain off in noirq instead.
+ */
+static void ave_perf_stop(struct ave_dev *ave)
+{
+	lockdep_assert_held(&ave->hw_lock);
+	if (!ave->perf_dev)
+		return;
+	pm_runtime_suspend(ave->perf_dev);
+	ave->perf_rate = (struct ave_perf_rate){};
+}
+
 /*
  * Drain normally, or Flush an aborted 6070 stream, then Stop and Close. The
  * last session to go halts the firmware. Caller holds hw_lock.
@@ -927,8 +982,10 @@ static void ave_session_close(struct ave_ctx *ctx, bool drain)
 	}
 	ave->sessions[idx] = NULL;
 	ave_usage_session_end(&ave->usage, sess->busy);
-	if (!ave_session_count(ave))
+	if (!ave_session_count(ave)) {
 		ave_fw_halt(ave);
+		ave_perf_stop(ave);
+	}
 }
 
 /*
@@ -1371,6 +1428,7 @@ static int ave_encode_one(struct ave_ctx *ctx)
 		return 0;
 	last = src == ctx->drain_src;
 	src->sequence = ctx->src_sequence++;
+	ave_perf_frame(ctx, 1);
 
 	ret = ave_sess_input(ctx, slot, src, &input_y, &input_uv);
 	if (!ret)
@@ -2438,6 +2496,26 @@ static void ave_fmt_capture_size_test(struct kunit *test)
 	}
 }
 
+/* A size above the maximum gets the maximum, up to the largest value. */
+static void ave_fmt_oversized_test(struct kunit *test)
+{
+	static const u32 sizes[] = { AVE_MAX_W, AVE_MAX_W + 1, U32_MAX - 1, U32_MAX };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
+		u32 w = sizes[i], h = AVE_MIN_H;
+
+		ave_clamp_size(V4L2_PIX_FMT_H264, &w, &h);
+		KUNIT_EXPECT_EQ(test, w, AVE_MAX_W);
+		KUNIT_EXPECT_EQ(test, h, AVE_MIN_H);
+
+		w = AVE_MIN_W;
+		h = sizes[i];
+		ave_clamp_size(V4L2_PIX_FMT_H264, &w, &h);
+		KUNIT_EXPECT_EQ(test, w, AVE_MIN_W);
+		KUNIT_EXPECT_EQ(test, h, AVE_MAX_H);
+	}
+}
+
 static void ave_fmt_codec_limit_test(struct kunit *test)
 {
 	struct ave_fmt_test *t = test->priv;
@@ -2553,6 +2631,7 @@ static struct kunit_case ave_fmt_cases[] = {
 	KUNIT_CASE(ave_fmt_busy_h264_test),
 	KUNIT_CASE(ave_fmt_compatible_test),
 	KUNIT_CASE(ave_fmt_capture_size_test),
+	KUNIT_CASE(ave_fmt_oversized_test),
 	KUNIT_CASE(ave_fmt_codec_limit_test),
 	KUNIT_CASE(ave_fmt_colorimetry_test),
 	{}
