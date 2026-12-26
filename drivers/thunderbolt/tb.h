@@ -319,6 +319,8 @@ struct tb_port {
  * @can_offline: Does the port have necessary platform support to move
  *		 it into offline mode and back
  * @offline: The port is currently in offline mode
+ * @remove_retimers: Stale offline retimers pending deferred removal after
+ *		     a failed resume
  * @component_added: The port was added to the component framework
  * @margining: Pointer to margining structure if enabled
  */
@@ -327,6 +329,7 @@ struct usb4_port {
 	struct tb_port *port;
 	bool can_offline;
 	bool offline;
+	bool remove_retimers;
 	bool component_added;
 #ifdef CONFIG_USB4_DEBUGFS_MARGINING
 	struct tb_margining *margining;
@@ -1608,11 +1611,12 @@ static inline struct usb4_port *tb_to_usb4_port_device(struct device *dev)
 struct usb4_port *usb4_port_device_add(struct tb_port *port);
 void usb4_port_device_remove(struct usb4_port *usb4);
 int usb4_port_device_resume(struct usb4_port *usb4);
+void usb4_port_device_remove_retimers(struct usb4_port *usb4);
 int usb4_port_index(const struct tb_switch *sw, const struct tb_port *port);
 
 static inline bool usb4_port_device_is_offline(const struct usb4_port *usb4)
 {
-	return usb4->offline;
+	return READ_ONCE(usb4->offline);
 }
 
 void tb_check_quirks(struct tb_switch *sw);

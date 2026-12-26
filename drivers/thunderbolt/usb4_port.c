@@ -142,6 +142,8 @@ static int usb4_port_offline(struct usb4_port *usb4)
 		WRITE_ONCE(usb4->offline, false);
 		usb4_port_sw_online(port);
 		usb4_port_acpi_power_off(port);
+	} else {
+		usb4->remove_retimers = false;
 	}
 
 	return ret;
@@ -415,6 +417,8 @@ struct usb4_port *usb4_port_device_add(struct tb_port *port)
 			usb4->component_added = true;
 	}
 
+	pm_request_autosuspend(&usb4->dev);
+
 	return usb4;
 }
 
@@ -450,10 +454,44 @@ int usb4_port_device_resume(struct usb4_port *usb4)
 	ret = usb4_port_offline(usb4);
 	if (ret) {
 		WRITE_ONCE(usb4->offline, false);
-		usb4_port_retimer_remove_all(usb4->port);
+		/*
+		 * Defer retimer removal out of resume context: runtime
+		 * resume may be triggered from a retimer sysfs handler
+		 * holding a kernfs active reference, where synchronous
+		 * device_unregister() would self-deadlock under tb->lock.
+		 */
+		usb4->remove_retimers = true;
 	}
 
 	return ret;
+}
+
+/**
+ * usb4_port_device_remove_retimers() - Remove stale offline retimers
+ * @usb4: USB4 port device
+ *
+ * Removes retimers left behind when usb4_port_device_resume() failed to
+ * restore offline mode. Called under domain lock outside runtime resume
+ * context (from tb_remove_work() or tb_resume_cleanup()).
+ */
+void usb4_port_device_remove_retimers(struct usb4_port *usb4)
+{
+	struct tb_port *port = usb4->port;
+
+	if (!usb4->remove_retimers)
+		return;
+
+	usb4->remove_retimers = false;
+
+	/*
+	 * If offline mode was successfully re-entered or a peer connected
+	 * before deferred cleanup ran, keep the live retimers intact.
+	 */
+	if (READ_ONCE(usb4->offline) || tb_port_has_remote(port) ||
+	    port->xdomain)
+		return;
+
+	usb4_port_retimer_remove_all(port);
 }
 
 #if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
@@ -704,8 +742,9 @@ static void tb_usb4_port_resume_rollback_test(struct kunit *test)
 	struct tb_switch *sw;
 	struct tb_port *port;
 	struct usb4_port *usb4;
+	ssize_t ret;
 
-	tb_usb4_port_test_setup(test, &tb, &sw, &port, &usb4, 0, false);
+	tb_usb4_port_test_setup(test, &tb, &sw, &port, &usb4, 0, true);
 	tb_usb4_port_test_cur = &ctx;
 
 	kunit_activate_static_stub(test, usb4_port_acpi_power_on,
@@ -719,24 +758,185 @@ static void tb_usb4_port_resume_rollback_test(struct kunit *test)
 	kunit_activate_static_stub(test, usb4_port_retimer_remove_all,
 				   stub_retimer_remove_all);
 
-	/* Failure in router_offline during resume clears offline & retimers. */
+	/*
+	 * Failure in ACPI retimer power-on during resume clears offline and
+	 * defers retimer removal (never synchronous inside resume).
+	 */
 	WRITE_ONCE(usb4->offline, true);
-	ctx.sw_offline_ret = -ETIMEDOUT;
-	KUNIT_EXPECT_EQ(test, usb4_port_device_resume(usb4), -ETIMEDOUT);
+	ctx.acpi_on_ret = -EBUSY;
+	KUNIT_EXPECT_EQ(test, usb4_port_device_resume(usb4), -EBUSY);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(usb4->offline));
+	KUNIT_EXPECT_TRUE(test, usb4->remove_retimers);
+	KUNIT_EXPECT_EQ(test, ctx.remove_all_calls, 0U);
+
+	usb4_port_device_remove_retimers(usb4);
+	KUNIT_EXPECT_FALSE(test, usb4->remove_retimers);
 	KUNIT_EXPECT_EQ(test, ctx.remove_all_calls, 1U);
 
-	/* Failure in tb_retimer_scan during resume also clears offline. */
+	/* Repeated deferred cleanup is a no-op. */
+	usb4_port_device_remove_retimers(usb4);
+	KUNIT_EXPECT_EQ(test, ctx.remove_all_calls, 1U);
+
+	/* Failure in router_offline during resume also defers removal. */
+	ctx.acpi_on_ret = 0;
+	ctx.sw_offline_ret = -ETIMEDOUT;
+	WRITE_ONCE(usb4->offline, true);
+	KUNIT_EXPECT_EQ(test, usb4_port_device_resume(usb4), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(usb4->offline));
+	KUNIT_EXPECT_TRUE(test, usb4->remove_retimers);
+	KUNIT_EXPECT_EQ(test, ctx.remove_all_calls, 1U);
+
+	usb4_port_device_remove_retimers(usb4);
+	KUNIT_EXPECT_FALSE(test, usb4->remove_retimers);
+	KUNIT_EXPECT_EQ(test, ctx.remove_all_calls, 2U);
+
+	/* Failure in tb_retimer_scan during resume also defers removal. */
 	ctx.sw_offline_ret = 0;
 	ctx.scan_ret = -EIO;
 	WRITE_ONCE(usb4->offline, true);
 	KUNIT_EXPECT_EQ(test, usb4_port_device_resume(usb4), -EIO);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(usb4->offline));
+	KUNIT_EXPECT_TRUE(test, usb4->remove_retimers);
 	KUNIT_EXPECT_EQ(test, ctx.remove_all_calls, 2U);
+
+	usb4_port_device_remove_retimers(usb4);
+	KUNIT_EXPECT_FALSE(test, usb4->remove_retimers);
+	KUNIT_EXPECT_EQ(test, ctx.remove_all_calls, 3U);
+
+	/*
+	 * Re-entering offline mode successfully before deferred cleanup runs
+	 * clears the pending removal so live offline retimers stay intact.
+	 */
+	WRITE_ONCE(usb4->offline, true);
+	ctx.scan_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, usb4_port_device_resume(usb4), -EIO);
+	KUNIT_EXPECT_TRUE(test, usb4->remove_retimers);
+	ctx.scan_ret = 0;
+	ret = offline_store(&usb4->dev, &dev_attr_offline, "1\n", 2);
+	KUNIT_EXPECT_EQ(test, ret, 2);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(usb4->offline));
+	KUNIT_EXPECT_FALSE(test, usb4->remove_retimers);
+	usb4_port_device_remove_retimers(usb4);
+	KUNIT_EXPECT_EQ(test, ctx.remove_all_calls, 3U);
+
+	/*
+	 * If a remote router connects before deferred cleanup runs, clear the
+	 * pending flag without removing the connected link's retimers.
+	 */
+	ctx.acpi_on_ret = -EBUSY;
+	KUNIT_EXPECT_EQ(test, usb4_port_device_resume(usb4), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, usb4->remove_retimers);
+	port->remote = &sw->ports[2];
+	usb4_port_device_remove_retimers(usb4);
+	KUNIT_EXPECT_FALSE(test, usb4->remove_retimers);
+	KUNIT_EXPECT_EQ(test, ctx.remove_all_calls, 3U);
+	port->remote = NULL;
 
 	/* Online ports skip offline work on resume. */
 	KUNIT_EXPECT_EQ(test, usb4_port_device_resume(usb4), 0);
+	KUNIT_EXPECT_FALSE(test, usb4->remove_retimers);
+
+	pm_runtime_disable(&usb4->dev);
 	tb_usb4_port_test_cur = NULL;
+}
+
+static void tb_usb4_port_test_sw_release(struct device *dev)
+{
+	struct tb_switch *sw = container_of(dev, struct tb_switch, dev);
+
+	kfree(sw);
+}
+
+static void tb_usb4_port_test_sw_unreg(void *ptr)
+{
+	device_unregister(ptr);
+}
+
+static void tb_usb4_port_test_usb4_remove(void *ptr)
+{
+	usb4_port_device_remove(ptr);
+}
+
+static void tb_usb4_port_add_autosuspend_test(struct kunit *test)
+{
+	struct tb *tb;
+	struct tb_switch *sw;
+	struct tb_port *ports;
+	struct usb4_port *usb4;
+	int ret;
+
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tb);
+	mutex_init(&tb->lock);
+
+	sw = kzalloc_obj(*sw);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	ports = kunit_kcalloc(test, 3, sizeof(*ports), GFP_KERNEL);
+	if (!ports) {
+		kfree(sw);
+		KUNIT_FAIL_AND_ABORT(test, "failed to allocate test ports");
+	}
+
+	sw->tb = tb;
+	sw->config.route_lo = 1;
+	sw->config.max_port_number = 2;
+	sw->config.upstream_port_number = 1;
+	sw->ports = ports;
+	ports[1].sw = sw;
+	ports[1].port = 1;
+	ports[1].config.type = TB_TYPE_PORT;
+
+	device_initialize(&sw->dev);
+	sw->dev.release = tb_usb4_port_test_sw_release;
+	ret = dev_set_name(&sw->dev, "tb_usb4_port_kunit_sw");
+	if (ret) {
+		put_device(&sw->dev);
+		KUNIT_FAIL_AND_ABORT(test, "dev_set_name failed: %d", ret);
+	}
+	ret = device_add(&sw->dev);
+	if (ret) {
+		put_device(&sw->dev);
+		KUNIT_FAIL_AND_ABORT(test, "device_add failed: %d", ret);
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  tb_usb4_port_test_sw_unreg,
+						  &sw->dev),
+			0);
+
+	/*
+	 * Simulate adding a dock's upstream USB4 port (which tb_scan_port()
+	 * skips): usb4_port_device_add() must request autosuspend so the new
+	 * port can go idle instead of pinning its parent router active.
+	 */
+	usb4 = usb4_port_device_add(&ports[1]);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(usb4));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  tb_usb4_port_test_usb4_remove,
+						  usb4),
+			0);
+
+	KUNIT_EXPECT_FALSE(test, usb4->component_added);
+#ifdef CONFIG_PM
+	KUNIT_EXPECT_TRUE(test, pm_runtime_enabled(&usb4->dev));
+	{
+		unsigned long flags;
+		bool scheduled;
+
+		spin_lock_irqsave(&usb4->dev.power.lock, flags);
+		scheduled = usb4->dev.power.runtime_status == RPM_SUSPENDED ||
+			(usb4->dev.power.timer_expires != 0 &&
+			 usb4->dev.power.timer_autosuspends);
+		spin_unlock_irqrestore(&usb4->dev.power.lock, flags);
+		KUNIT_EXPECT_TRUE(test, scheduled);
+	}
+#endif
+
+	kunit_release_action(test, tb_usb4_port_test_usb4_remove, usb4);
+#ifdef CONFIG_PM
+	KUNIT_EXPECT_EQ(test, atomic_read(&sw->dev.power.child_count), 0);
+#endif
 }
 
 static void tb_usb4_port_rpm_error_test(struct kunit *test)
@@ -762,6 +962,7 @@ static struct kunit_case tb_usb4_port_test_cases[] = {
 	KUNIT_CASE(tb_usb4_port_match_host_only_test),
 	KUNIT_CASE(tb_usb4_port_offline_flag_and_rollback_test),
 	KUNIT_CASE(tb_usb4_port_resume_rollback_test),
+	KUNIT_CASE(tb_usb4_port_add_autosuspend_test),
 	KUNIT_CASE(tb_usb4_port_rpm_error_test),
 	{}
 };
