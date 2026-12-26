@@ -88,3 +88,41 @@ const struct cpumask *rust_helper_topology_cluster_cpumask(int cpu)
 {
 	return topology_cluster_cpumask(cpu);
 }
+
+__rust_helper
+void rust_helper_cpumask_clear(struct cpumask *dstp)
+{
+	cpumask_clear(dstp);
+}
+
+__rust_helper
+bool rust_helper_cpumask_equal(const struct cpumask *src1p,
+			       const struct cpumask *src2p)
+{
+	return cpumask_equal(src1p, src2p);
+}
+
+__rust_helper
+bool rust_helper_cpumask_intersects(const struct cpumask *src1p,
+				    const struct cpumask *src2p)
+{
+	return cpumask_intersects(src1p, src2p);
+}
+
+__rust_helper
+unsigned int rust_helper_cpumask_next(int n, const struct cpumask *srcp)
+{
+	return cpumask_next(n, srcp);
+}
+
+__rust_helper
+const struct cpumask *rust_helper_cpu_possible_mask(void)
+{
+	return cpu_possible_mask;
+}
+
+__rust_helper
+const struct cpumask *rust_helper_cpu_online_mask(void)
+{
+	return cpu_online_mask;
+}
