@@ -10,14 +10,15 @@ import tempfile
 
 # python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 from sleep_test_utils import function  # noqa: E402
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
-src = (root / "drivers/pci/controller/pcie-apple.c").read_text()
+src = pcie_source()
 
 table = re.search(
-    r"^static const struct apple_pcie_reset_reg apple_pcie_t8132_port_regs.*?^\};",
+    r"^const struct apple_pcie_reset_reg apple_pcie_t8132_port_regs.*?^\};",
     src,
     re.M | re.S,
 )
