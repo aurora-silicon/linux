@@ -498,7 +498,12 @@ static void cp_event(struct work_struct *work)
 		if (cp_mode_now() != CP_MODE_OFF) {
 			revoked = cp_sm_uncovered(&panel->sm);
 			spin_unlock_irqrestore(&panel->lock, flags);
-			cp_revoke(panel, revoked);
+			if (revoked) {
+				panel->rearming = false;
+				cp_revoke(panel, revoked);
+				if (panel->provider)
+					cp_show(panel, NULL);
+			}
 			wake_up_all(&panel->wq);
 			spin_lock_irqsave(&panel->lock, flags);
 		}
@@ -822,7 +827,7 @@ capture_privacy_acquire(struct device *dev, struct fwnode_handle *fwnode,
 	struct capture_privacy_provider *p;
 	struct cp_panel *panel;
 	enum cp_mode mode;
-	unsigned long flags;
+	unsigned long flags, deadline;
 	long waited;
 	int ret;
 
@@ -886,9 +891,29 @@ capture_privacy_acquire(struct device *dev, struct fwnode_handle *fwnode,
 	mutex_unlock(&panel->ctl);
 
 	/* Presents, releases and provider events must be able to run meanwhile. */
-	waited = wait_event_killable_timeout(panel->wq, cp_admission_settled(panel),
-					     cp_timeout);
-	mutex_lock(&panel->ctl);
+	deadline = jiffies + cp_timeout;
+	for (;;) {
+		unsigned long now = jiffies;
+		unsigned long rem = time_before(now, deadline) ? deadline - now : 0;
+
+		waited = wait_event_killable_timeout(panel->wq,
+						     cp_admission_settled(panel),
+						     rem);
+		mutex_lock(&panel->ctl);
+		if (waited <= 0 || !panel->provider)
+			break;
+		spin_lock_irqsave(&panel->lock, flags);
+		if (panel->sm.state != CP_SM_PENDING) {
+			spin_unlock_irqrestore(&panel->lock, flags);
+			break;
+		}
+		spin_unlock_irqrestore(&panel->lock, flags);
+		if (!time_before(jiffies, deadline)) {
+			waited = 0;
+			break;
+		}
+		mutex_unlock(&panel->ctl);
+	}
 	/* cp_sm_finish() admits only the confirmed presentation of this kind. */
 	ret = cp_finish(panel, h, waited > 0, CAPTURE_PRIVACY_COVER_KERNEL,
 			waited < 0 ? waited : -ETIMEDOUT);
@@ -1054,6 +1079,35 @@ static const char * const cp_style_names[] = {
 };
 
 /*
+ * cp_lock held. Reject effective outline+placement conflicts and validate
+ * @candidate against every indicator-capable provider before committing a
+ * style, position, or theme update.
+ */
+static int cp_validate_look_locked(const struct capture_privacy_look *candidate)
+{
+	struct cp_panel *panel;
+	int ret;
+
+	lockdep_assert_held(&cp_lock);
+	if (candidate->theme &&
+	    candidate->theme->placement != CAPTURE_PRIVACY_PLACE_DEFAULT &&
+	    candidate->style == CAPTURE_PRIVACY_STYLE_OUTLINE)
+		return -EINVAL;
+
+	list_for_each_entry(panel, &cp_panels, node) {
+		guard(mutex)(&panel->ctl);
+		if (!panel->provider || cp_no_indicator(panel->provider) ||
+		    !panel->provider->ops->validate_look)
+			continue;
+		ret = panel->provider->ops->validate_look(panel->provider,
+							  candidate);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/*
  * Redraw what the panel shows in the new style. The request and its
  * generation stay: the gate state is untouched, and the provider replaces the
  * old image with the new one in a single present, so no frame lacks it.
@@ -1069,7 +1123,7 @@ static int cp_restyle(struct cp_panel *panel)
 
 	guard(mutex)(&panel->ctl);
 	p = panel->provider;
-	if (!p || cp_mode_now() == CP_MODE_OFF)
+	if (!p || cp_no_indicator(p) || cp_mode_now() == CP_MODE_OFF)
 		return 0;
 	spin_lock_irqsave(&panel->lock, flags);
 	mask = panel->sm.shown;
@@ -1093,8 +1147,9 @@ static int cp_restyle(struct cp_panel *panel)
 static int cp_style_set(const char *val, const struct kernel_param *kp)
 {
 	int want = sysfs_match_string(cp_style_names, val);
+	struct capture_privacy_look candidate;
 	struct cp_panel *panel;
-	int ret, err;
+	int old, ret;
 
 	if (want < 0)
 		return -EINVAL;
@@ -1103,16 +1158,29 @@ static int cp_style_set(const char *val, const struct kernel_param *kp)
 		return 0;
 	}
 	guard(mutex)(&cp_lock);
-	if (want == cp_style)
+	old = cp_style;
+	if (want == old)
 		return 0;
+	candidate = (struct capture_privacy_look){
+		.style = cp_effective_style(cp_theme, want),
+		.dx_pt = cp_dx_pt,
+		.dy_pt = cp_dy_pt,
+		.theme = cp_theme,
+	};
+	ret = cp_validate_look_locked(&candidate);
+	if (ret)
+		return ret;
 	WRITE_ONCE(cp_style, want);
-	ret = 0;
 	list_for_each_entry(panel, &cp_panels, node) {
-		err = cp_restyle(panel);
-		if (err && !ret)
-			ret = err;
+		ret = cp_restyle(panel);
+		if (ret) {
+			WRITE_ONCE(cp_style, old);
+			list_for_each_entry_continue_reverse(panel, &cp_panels, node)
+				cp_restyle(panel);
+			return ret;
+		}
 	}
-	return ret;
+	return 0;
 }
 
 static int cp_style_get(char *buf, const struct kernel_param *kp)
@@ -1162,8 +1230,9 @@ static int cp_parse_position(const char *val, int *dxp, int *dyp)
  */
 static int cp_position_set(const char *val, const struct kernel_param *kp)
 {
+	struct capture_privacy_look candidate;
 	struct cp_panel *panel;
-	int dx, dy, ret, err;
+	int dx, dy, old_dx, old_dy, ret;
 
 	if (cp_parse_position(val, &dx, &dy))
 		return -EINVAL;
@@ -1173,17 +1242,32 @@ static int cp_position_set(const char *val, const struct kernel_param *kp)
 		return 0;
 	}
 	guard(mutex)(&cp_lock);
-	if (dx == cp_dx_pt && dy == cp_dy_pt)
+	old_dx = cp_dx_pt;
+	old_dy = cp_dy_pt;
+	if (dx == old_dx && dy == old_dy)
 		return 0;
+	candidate = (struct capture_privacy_look){
+		.style = cp_effective_style(cp_theme, cp_style),
+		.dx_pt = dx,
+		.dy_pt = dy,
+		.theme = cp_theme,
+	};
+	ret = cp_validate_look_locked(&candidate);
+	if (ret)
+		return ret;
 	WRITE_ONCE(cp_dx_pt, dx);
 	WRITE_ONCE(cp_dy_pt, dy);
-	ret = 0;
 	list_for_each_entry(panel, &cp_panels, node) {
-		err = cp_restyle(panel);
-		if (err && !ret)
-			ret = err;
+		ret = cp_restyle(panel);
+		if (ret) {
+			WRITE_ONCE(cp_dx_pt, old_dx);
+			WRITE_ONCE(cp_dy_pt, old_dy);
+			list_for_each_entry_continue_reverse(panel, &cp_panels, node)
+				cp_restyle(panel);
+			return ret;
+		}
 	}
-	return ret;
+	return 0;
 }
 
 static int cp_position_get(char *buf, const struct kernel_param *kp)
@@ -1343,44 +1427,47 @@ cp_theme_clone_locked(const struct capture_privacy_theme *cur)
  */
 static int cp_theme_commit_locked(struct capture_privacy_theme *next)
 {
-	struct capture_privacy_theme *old;
+	struct capture_privacy_theme *old, *target = next;
 	struct capture_privacy_look candidate;
 	struct cp_panel *panel;
 	unsigned long flags;
 	int ret;
 
 	lockdep_assert_held(&cp_lock);
-	if (next && cp_theme_is_default(next)) {
-		capture_privacy_theme_put(next);
-		next = NULL;
-	}
+	if (target && cp_theme_is_default(target))
+		target = NULL;
 
-	if (next) {
+	if (target) {
 		candidate = (struct capture_privacy_look){
-			.style = cp_effective_style(next, READ_ONCE(cp_style)),
+			.style = cp_effective_style(target, READ_ONCE(cp_style)),
 			.dx_pt = READ_ONCE(cp_dx_pt),
 			.dy_pt = READ_ONCE(cp_dy_pt),
-			.theme = next,
+			.theme = target,
 		};
-		list_for_each_entry(panel, &cp_panels, node) {
-			guard(mutex)(&panel->ctl);
-			if (!panel->provider || !panel->provider->ops->validate_look)
-				continue;
-			ret = panel->provider->ops->validate_look(panel->provider,
-								  &candidate);
-			if (ret)
-				return ret;
-		}
-		next->seq = ++cp_theme_seq;
+		ret = cp_validate_look_locked(&candidate);
+		if (ret)
+			return ret;
+		target->seq = ++cp_theme_seq;
 	}
 
 	spin_lock_irqsave(&cp_theme_lock, flags);
 	old = cp_theme;
-	cp_theme = next;
+	cp_theme = target;
 	spin_unlock_irqrestore(&cp_theme_lock, flags);
 
-	list_for_each_entry(panel, &cp_panels, node)
-		cp_restyle(panel);
+	list_for_each_entry(panel, &cp_panels, node) {
+		ret = cp_restyle(panel);
+		if (ret) {
+			spin_lock_irqsave(&cp_theme_lock, flags);
+			cp_theme = old;
+			spin_unlock_irqrestore(&cp_theme_lock, flags);
+			list_for_each_entry_continue_reverse(panel, &cp_panels, node)
+				cp_restyle(panel);
+			return ret;
+		}
+	}
+	if (next && !target)
+		capture_privacy_theme_put(next);
 	capture_privacy_theme_put(old);
 	return 0;
 }
