@@ -654,6 +654,41 @@ static void hwmon_test_electrical(struct kunit *test, struct hwmon_test_bus *bus
 	}
 }
 
+static void macsmc_hwmon_test_unlisted_gpu(struct kunit *test)
+{
+	struct hwmon_test_bus *bus = hwmon_test_bus_init(test);
+	struct apple_smc_key_info info;
+	struct macsmc_hwmon *hwmon;
+	char buf[64] = {};
+	struct seq_file m = { .buf = buf, .size = sizeof(buf) };
+
+	/* The inventory can read a key even if probe skipped the channel. */
+	hwmon = kunit_kzalloc(test, sizeof(*hwmon), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hwmon);
+	m.private = hwmon;
+	KUNIT_ASSERT_EQ(test, hwmon_test_info(&bus->smc, SMC_KEY(Tg0D), &info), 0);
+	bus->sample = 0xc0365605;
+	macsmc_hwmon_seq_value(&m, &bus->smc, SMC_KEY(Tg0D), &info);
+	KUNIT_EXPECT_STREQ(test, buf, " -2849");
+
+	hwmon->t8122 = true;
+	memset(buf, 0, sizeof(buf));
+	m.count = 0;
+	macsmc_hwmon_seq_value(&m, &bus->smc, SMC_KEY(Tg0D), &info);
+	KUNIT_EXPECT_STREQ(test, buf, " unavailable");
+
+	memset(buf, 0, sizeof(buf));
+	m.count = 0;
+	macsmc_hwmon_seq_value(&m, &bus->smc, SMC_KEY(Tg1D), &info);
+	KUNIT_EXPECT_STREQ(test, buf, " -2849");
+
+	memset(buf, 0, sizeof(buf));
+	m.count = 0;
+	bus->sample = 0x41200000;
+	macsmc_hwmon_seq_value(&m, &bus->smc, SMC_KEY(Tg0D), &info);
+	KUNIT_EXPECT_STREQ(test, buf, " 10000");
+}
+
 static void macsmc_hwmon_test_electrical_scaling(struct kunit *test)
 {
 	struct hwmon_test_bus *bus = hwmon_test_bus_init(test);
@@ -725,6 +760,7 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_die_trend_limits),
 #endif
 #ifdef MACSMC_TEST_OF
+	KUNIT_CASE(macsmc_hwmon_test_unlisted_gpu),
 	KUNIT_CASE(macsmc_hwmon_test_electrical_scaling),
 	KUNIT_CASE(macsmc_hwmon_test_groups_of),
 #endif
