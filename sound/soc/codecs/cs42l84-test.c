@@ -499,10 +499,11 @@ static void cs42l84_test_hp_adc_ev_settle(struct kunit *test)
 
 		if (!strcmp(w->name, "DAC")) {
 			saw_dac = true;
-			KUNIT_EXPECT_PTR_EQ(test, w->event, &cs42l84_hp_adc_ev);
+			KUNIT_EXPECT_PTR_EQ(test, w->event, &cs42l84_dac_ev);
 			KUNIT_EXPECT_EQ(test, w->event_flags,
 					(unsigned short)(SND_SOC_DAPM_PRE_PMU |
-							 SND_SOC_DAPM_POST_PMU));
+							 SND_SOC_DAPM_POST_PMU |
+							 SND_SOC_DAPM_POST_PMD));
 		} else if (!strcmp(w->name, "ADC")) {
 			saw_adc = true;
 			KUNIT_EXPECT_PTR_EQ(test, w->event, &cs42l84_hp_adc_ev);
@@ -553,6 +554,8 @@ static int cs42l84_test_case_init(struct kunit *test)
 	/* Construct the minimal set of driver structs */
 	priv->cs42l84.dev = dev;
 	priv->cs42l84.regmap = regmap;
+	mutex_init(&priv->cs42l84.irq_lock);
+	mutex_init(&priv->cs42l84.mode_lock);
 
 	priv->component.dev = dev;
 	priv->component.card = &priv->soc_card;
@@ -1587,6 +1590,7 @@ static int cs42l84_dcid_test_init(struct kunit *test)
 	priv->cs42l84.regmap = regmap;
 	priv->cs42l84.hs_gnd_sel = CS42L84_DCID_GND_HS3;
 	mutex_init(&priv->cs42l84.irq_lock);
+	mutex_init(&priv->cs42l84.mode_lock);
 	INIT_DELAYED_WORK(&priv->cs42l84.remote_poll_work, cs42l84_remote_poll);
 	priv->component.dev = dev;
 	snd_soc_component_set_drvdata(&priv->component, &priv->cs42l84);
@@ -2194,6 +2198,515 @@ static void cs42l84_test_resume_tip_sense_paths(struct kunit *test)
 			CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
 }
 
+static void cs42l84_test_dcid_classify_mode(struct kunit *test)
+{
+	struct cs42l84_dcid_result res = {
+		.status = CS42L84_DCID_OK,
+		.delta = 20,
+	};
+
+	res.r_headphone_ohms = 32;
+	KUNIT_EXPECT_EQ(test, cs42l84_dcid_classify_mode(&res), CS42L84_HP_MODE_LOW_Z);
+
+	res.r_headphone_ohms = 149;
+	KUNIT_EXPECT_EQ(test, cs42l84_dcid_classify_mode(&res), CS42L84_HP_MODE_LOW_Z);
+
+	res.r_headphone_ohms = 150;
+	KUNIT_EXPECT_EQ(test, cs42l84_dcid_classify_mode(&res), CS42L84_HP_MODE_LOW_Z);
+
+	res.r_headphone_ohms = 1000;
+	KUNIT_EXPECT_EQ(test, cs42l84_dcid_classify_mode(&res), CS42L84_HP_MODE_LOW_Z);
+
+	res.r_headphone_ohms = 1001;
+	KUNIT_EXPECT_EQ(test, cs42l84_dcid_classify_mode(&res), CS42L84_HP_MODE_HICAP);
+
+	res.r_headphone_ohms = 64;
+	res.delta = 140;
+	KUNIT_EXPECT_EQ(test, cs42l84_dcid_classify_mode(&res), CS42L84_HP_MODE_LOW_Z);
+
+	res.delta = 141;
+	KUNIT_EXPECT_EQ(test, cs42l84_dcid_classify_mode(&res), CS42L84_HP_MODE_HICAP);
+
+	res.status = CS42L84_DCID_INVALID;
+	KUNIT_EXPECT_EQ(test, cs42l84_dcid_classify_mode(&res), CS42L84_HP_MODE_1VRMS);
+}
+
+static void cs42l84_test_output_mode_apply_and_revert(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct snd_kcontrol kctl = { .private_data = &priv->component };
+	struct snd_ctl_elem_value uval = {};
+	int ret;
+
+	priv->regs[CS42L84_CP_LDO_VREF_TRIM] = 0x20;
+	priv->regs[CS42L84_HPOUT_SR_TRIM] = CS42L84_HPOUT_SR_TRIM_COMMON;
+	priv->cs42l84.cp_ldo_trim_base = 0x20;
+	priv->cs42l84.cp_ldo_trim_valid = true;
+
+	/* High Capacitance: DAC_CTL1=0x70, FULLSC=0, HiCap slew trims, boost=0 */
+	mutex_lock(&priv->cs42l84.mode_lock);
+	ret = cs42l84_apply_output_mode_locked(&priv->cs42l84, CS42L84_HP_MODE_HICAP);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL1] & CS42L84_DAC_CTL1_HP_MODE_MASK,
+			CS42L84_DAC_CTL1_HP_MODE_HICAP);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_FULLSC_COMP], 0x00);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_SR_MODE1], CS42L84_HPOUT_SR_MODE_HICAP);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_SR_MODE2], CS42L84_HPOUT_SR_MODE_HICAP);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_SR_CTL1], CS42L84_HPOUT_SR_CTL1_HICAP);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_SR_TRIM],
+			CS42L84_HPOUT_SR_TRIM_COMMON | CS42L84_HPOUT_SR_TRIM_HICAP);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hp_vol_boost, 0U);
+	KUNIT_EXPECT_EQ(test, cs42l84_hp_mode_get(&kctl, &uval), 0);
+	KUNIT_EXPECT_EQ(test, uval.value.enumerated.item[0], CS42L84_HP_MODE_HICAP);
+
+	/* Charge-pump trim clamps at 0xff rather than wrapping */
+	priv->cs42l84.cp_ldo_trim_base = 0xfc;
+	mutex_lock(&priv->cs42l84.mode_lock);
+	ret = cs42l84_apply_output_mode_locked(&priv->cs42l84, CS42L84_HP_MODE_LOW_Z);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CP_LDO_VREF_TRIM], 0xff);
+
+	/* Low Impedance (1.25 Vrms): DAC_CTL1=0x24, FULLSC=0, CP=+8, boost=+4 */
+	priv->cs42l84.cp_ldo_trim_base = 0x20;
+	mutex_lock(&priv->cs42l84.mode_lock);
+	ret = cs42l84_apply_output_mode_locked(&priv->cs42l84, CS42L84_HP_MODE_LOW_Z);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL1] & CS42L84_DAC_CTL1_HP_MODE_MASK,
+			CS42L84_DAC_CTL1_HP_MODE_LOW_Z);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_FULLSC_COMP], 0x00);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CP_LDO_VREF_TRIM], 0x28);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_SR_MODE1], CS42L84_HPOUT_SR_MODE_DEFAULT);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_SR_CTL1], CS42L84_HPOUT_SR_CTL1_DEFAULT);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_SR_TRIM], CS42L84_HPOUT_SR_TRIM_COMMON);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hp_vol_boost, CS42L84_DAC_VOL_BOOST_LOW_Z);
+	KUNIT_EXPECT_EQ(test, cs42l84_hp_mode_get(&kctl, &uval), 0);
+	KUNIT_EXPECT_EQ(test, uval.value.enumerated.item[0], CS42L84_HP_MODE_LOW_Z);
+
+	/* Boosting is refused while DAC power-up is in progress (dac_powered) */
+	priv->cs42l84.dac_powered = true;
+	mutex_lock(&priv->cs42l84.mode_lock);
+	KUNIT_EXPECT_EQ(test,
+			cs42l84_apply_output_mode_locked(&priv->cs42l84, CS42L84_HP_MODE_HICAP),
+			-EBUSY);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+	priv->cs42l84.dac_powered = false;
+
+	/* Boosting is refused while the DAC is running; reverting from LOW_Z still drops rails */
+	priv->regs[CS42L84_MSM_BLOCK_EN2] = CS42L84_MSM_BLOCK_EN2_DAC;
+	mutex_lock(&priv->cs42l84.mode_lock);
+	KUNIT_EXPECT_EQ(test,
+			cs42l84_apply_output_mode_locked(&priv->cs42l84, CS42L84_HP_MODE_HICAP),
+			-EBUSY);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_revert_hs(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hp_mode, CS42L84_HP_MODE_1VRMS);
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.hp_mode_dirty);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hp_vol_boost, 0U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL1] & CS42L84_DAC_CTL1_HP_MODE_MASK,
+			CS42L84_DAC_CTL1_HP_MODE_1VRMS);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_FULLSC_COMP], 0x00);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CP_LDO_VREF_TRIM], 0x20);
+}
+
+static void cs42l84_test_detect_hs_dac_busy_preserves_mode(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] =
+		CS42L84_TS_PLUG | CS42L84_TS_UNPLUG |
+		CS42L84_RS_PLUG | CS42L84_RS_UNPLUG;
+	priv->regs[CS42L84_CP_LDO_VREF_TRIM] = 0x20;
+	priv->cs42l84.cp_ldo_trim_base = 0x20;
+	priv->cs42l84.cp_ldo_trim_valid = true;
+	priv->cs42l84.tip_state = CS42L84_PLUG;
+	priv->cs42l84.ring_state = CS42L84_PLUG;
+
+	/* Establish LOW_Z while idle */
+	mutex_lock(&priv->cs42l84.mode_lock);
+	KUNIT_ASSERT_EQ(test,
+			cs42l84_apply_output_mode_locked(&priv->cs42l84, CS42L84_HP_MODE_LOW_Z),
+			0);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+
+	/*
+	 * Simulate a tip-sense ring re-detection while playback is running:
+	 * DCID returns DAC_BUSY and must leave the active LOW_Z mode intact.
+	 */
+	priv->regs[CS42L84_MSM_BLOCK_EN2] = CS42L84_MSM_BLOCK_EN2_DAC;
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_detect_hs(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_DAC_BUSY);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hp_mode, CS42L84_HP_MODE_LOW_Z);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hp_vol_boost, CS42L84_DAC_VOL_BOOST_LOW_Z);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL1] & CS42L84_DAC_CTL1_HP_MODE_MASK,
+			CS42L84_DAC_CTL1_HP_MODE_LOW_Z);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CP_LDO_VREF_TRIM], 0x28);
+}
+
+static void cs42l84_test_detect_hs_dac_busy_retries_dirty_revert(struct kunit *test)
+{
+	const struct regmap_config cached_config = {
+		.reg_bits = 16,
+		.val_bits = 8,
+		.max_register = CS42L84_TEST_NUM_REGS - 1,
+		.volatile_reg = cs42l84_volatile_register,
+		.reg_read = cs42l84_dcid_test_reg_read,
+		.reg_write = cs42l84_dcid_test_reg_write,
+		.cache_type = REGCACHE_MAPLE,
+		.use_single_read = true,
+		.use_single_write = true,
+	};
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct soc_mixer_control mc = {
+		.min = CS42L84_DAC_VOL_MIN,
+		.max = CS42L84_DAC_VOL_MAX,
+		.platform_max = 256,
+	};
+	struct snd_kcontrol kctl = {
+		.private_data = &priv->component,
+		.private_value = (unsigned long)&mc,
+	};
+	struct snd_ctl_elem_value uval = {};
+	struct regmap *regmap;
+	int hw_a, hw_b;
+
+	regmap = devm_regmap_init(priv->cs42l84.dev, NULL, priv, &cached_config);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, regmap);
+	priv->cs42l84.regmap = regmap;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] =
+		CS42L84_TS_PLUG | CS42L84_TS_UNPLUG |
+		CS42L84_RS_PLUG | CS42L84_RS_UNPLUG;
+	priv->regs[CS42L84_CP_LDO_VREF_TRIM] = 0x20;
+	priv->cs42l84.cp_ldo_trim_base = 0x20;
+	priv->cs42l84.cp_ldo_trim_valid = true;
+	priv->cs42l84.tip_state = CS42L84_PLUG;
+	priv->cs42l84.ring_state = CS42L84_PLUG;
+
+	/* Set -0.5 dB (-1) and enter LOW_Z (+3 in hardware) */
+	uval.value.integer.value[0] = 255;
+	uval.value.integer.value[1] = 255;
+	KUNIT_ASSERT_GE(test, cs42l84_put_dac_vol(&kctl, &uval), 0);
+	mutex_lock(&priv->cs42l84.mode_lock);
+	KUNIT_ASSERT_EQ(test,
+			cs42l84_apply_output_mode_locked(&priv->cs42l84, CS42L84_HP_MODE_LOW_Z),
+			0);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+
+	/* Fail DAC_CHA_VOL_MSB during unplug revert, leaving 0x0ff on channel A and dirty set */
+	priv->fail_write_reg = CS42L84_DAC_CHA_VOL_MSB;
+	priv->fail_write_once = true;
+	priv->fail_write_fired = false;
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_revert_hs(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+
+	KUNIT_EXPECT_TRUE(test, priv->cs42l84.hp_mode_dirty);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hp_mode, CS42L84_HP_MODE_1VRMS);
+	KUNIT_ASSERT_EQ(test, cs42l84_read_hw_dac_vol(&priv->cs42l84, &hw_a, &hw_b), 0);
+	KUNIT_EXPECT_EQ(test, hw_a, 0x0ff);
+
+	/*
+	 * Replug while DAC playback is running: DCID returns DAC_BUSY, and
+	 * detect_hs must still retry the dirty revert back to 1 Vrms / -0.5 dB.
+	 */
+	KUNIT_ASSERT_EQ(test,
+			regmap_write(regmap, CS42L84_MSM_BLOCK_EN2,
+				     CS42L84_MSM_BLOCK_EN2_DAC),
+			0);
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_detect_hs(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_DAC_BUSY);
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.hp_mode_dirty);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hp_mode, CS42L84_HP_MODE_1VRMS);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL1] & CS42L84_DAC_CTL1_HP_MODE_MASK,
+			CS42L84_DAC_CTL1_HP_MODE_1VRMS);
+	KUNIT_ASSERT_EQ(test, cs42l84_read_hw_dac_vol(&priv->cs42l84, &hw_a, &hw_b), 0);
+	KUNIT_EXPECT_EQ(test, hw_a, -1);
+	KUNIT_EXPECT_EQ(test, hw_b, -1);
+}
+
+static void cs42l84_test_output_mode_io_error_unwind(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	int ret;
+
+	priv->regs[CS42L84_CP_LDO_VREF_TRIM] = 0x20;
+	priv->cs42l84.cp_ldo_trim_base = 0x20;
+	priv->cs42l84.cp_ldo_trim_valid = true;
+
+	/* A write failure on DAC_CTL1 mid-boost unwinds CP_LDO_VREF_TRIM back to base */
+	priv->fail_write_reg = CS42L84_DAC_CTL1;
+	priv->fail_write_once = true;
+	mutex_lock(&priv->cs42l84.mode_lock);
+	ret = cs42l84_apply_output_mode_locked(&priv->cs42l84, CS42L84_HP_MODE_LOW_Z);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hp_mode, CS42L84_HP_MODE_1VRMS);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hp_vol_boost, 0U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CP_LDO_VREF_TRIM], 0x20);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL1] & CS42L84_DAC_CTL1_HP_MODE_MASK,
+			CS42L84_DAC_CTL1_HP_MODE_1VRMS);
+
+	/* Enter LOW_Z cleanly, then fail an early write during revert */
+	priv->fail_write_reg = 0;
+	priv->fail_write_once = false;
+	priv->fail_write_fired = false;
+	mutex_lock(&priv->cs42l84.mode_lock);
+	KUNIT_ASSERT_EQ(test,
+			cs42l84_apply_output_mode_locked(&priv->cs42l84, CS42L84_HP_MODE_LOW_Z),
+			0);
+	priv->regs[CS42L84_HPOUT_FULLSC_COMP] = CS42L84_HPOUT_FULLSC_COMP_EN;
+	priv->fail_write_reg = CS42L84_HPOUT_FULLSC_COMP;
+	priv->fail_write_once = true;
+	priv->fail_write_fired = false;
+	ret = cs42l84_revert_output_mode_locked(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+
+	/* Best-effort revert still drops DAC_CTL1, CP trim, and boost, leaving dirty set */
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_TRUE(test, priv->cs42l84.hp_mode_dirty);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hp_vol_boost, 0U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL1] & CS42L84_DAC_CTL1_HP_MODE_MASK,
+			CS42L84_DAC_CTL1_HP_MODE_1VRMS);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CP_LDO_VREF_TRIM], 0x20);
+}
+
+static void cs42l84_test_output_mode_cached_retry(struct kunit *test)
+{
+	const struct regmap_config cached_config = {
+		.reg_bits = 16,
+		.val_bits = 8,
+		.max_register = CS42L84_TEST_NUM_REGS - 1,
+		.volatile_reg = cs42l84_volatile_register,
+		.reg_read = cs42l84_dcid_test_reg_read,
+		.reg_write = cs42l84_dcid_test_reg_write,
+		.cache_type = REGCACHE_MAPLE,
+		.use_single_read = true,
+		.use_single_write = true,
+	};
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct soc_mixer_control mc = {
+		.min = CS42L84_DAC_VOL_MIN,
+		.max = CS42L84_DAC_VOL_MAX,
+		.platform_max = 256,
+	};
+	struct snd_kcontrol kctl = {
+		.private_data = &priv->component,
+		.private_value = (unsigned long)&mc,
+	};
+	struct snd_ctl_elem_value uval = {};
+	struct regmap *regmap;
+	int hw_a, hw_b, ret;
+
+	regmap = devm_regmap_init(priv->cs42l84.dev, NULL, priv, &cached_config);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, regmap);
+	priv->cs42l84.regmap = regmap;
+
+	priv->regs[CS42L84_CP_LDO_VREF_TRIM] = 0x20;
+	priv->regs[CS42L84_HPOUT_SR_TRIM] = CS42L84_HPOUT_SR_TRIM_COMMON;
+	priv->cs42l84.cp_ldo_trim_base = 0x20;
+	priv->cs42l84.cp_ldo_trim_valid = true;
+
+	/*
+	 * 1) Failed write to cached DAC_CTL1 during revert: regmap caches the
+	 * target value before the bus write, so the failure must drop the
+	 * register from cache and the retry must actually write DAC_CTL1 back
+	 * to 1 Vrms on the codec.
+	 */
+	mutex_lock(&priv->cs42l84.mode_lock);
+	KUNIT_ASSERT_EQ(test,
+			cs42l84_apply_output_mode_locked(&priv->cs42l84,
+							 CS42L84_HP_MODE_LOW_Z),
+			0);
+	KUNIT_ASSERT_TRUE(test, regcache_reg_cached(regmap, CS42L84_DAC_CTL1));
+
+	priv->fail_write_reg = CS42L84_DAC_CTL1;
+	priv->fail_write_once = true;
+	priv->fail_write_fired = false;
+	ret = cs42l84_revert_output_mode_locked(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_TRUE(test, priv->cs42l84.hp_mode_dirty);
+	KUNIT_EXPECT_FALSE(test, regcache_reg_cached(regmap, CS42L84_DAC_CTL1));
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL1] & CS42L84_DAC_CTL1_HP_MODE_MASK,
+			CS42L84_DAC_CTL1_HP_MODE_LOW_Z);
+
+	priv->num_writes = 0;
+	mutex_lock(&priv->cs42l84.mode_lock);
+	ret = cs42l84_revert_output_mode_locked(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.hp_mode_dirty);
+	KUNIT_EXPECT_GE(test, cs42l84_dcid_test_find_write(priv, CS42L84_DAC_CTL1, 0), 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL1] & CS42L84_DAC_CTL1_HP_MODE_MASK,
+			CS42L84_DAC_CTL1_HP_MODE_1VRMS);
+
+	/*
+	 * 2) Failed write to cached DAC_CHA_VOL_MSB at -0.5 dB (-1): in LOW_Z
+	 * hardware holds +3 (0x003); reverting writes LSB=0xff then fails MSB=1,
+	 * leaving the codec temporarily at positive 0x0ff. Retry must reach the
+	 * codec and restore -1 (0x1ff) on both channels.
+	 */
+	priv->fail_write_reg = 0;
+	priv->fail_write_once = false;
+	priv->fail_write_fired = false;
+	priv->num_writes = 0;
+	uval.value.integer.value[0] = 255;
+	uval.value.integer.value[1] = 255;
+	KUNIT_ASSERT_GE(test, cs42l84_put_dac_vol(&kctl, &uval), 0);
+	mutex_lock(&priv->cs42l84.mode_lock);
+	KUNIT_ASSERT_EQ(test,
+			cs42l84_apply_output_mode_locked(&priv->cs42l84,
+							 CS42L84_HP_MODE_LOW_Z),
+			0);
+	KUNIT_ASSERT_EQ(test, priv->regs[CS42L84_DAC_CHA_VOL_LSB], 0x03);
+	KUNIT_ASSERT_EQ(test, priv->regs[CS42L84_DAC_CHA_VOL_MSB], 0x00);
+	KUNIT_ASSERT_TRUE(test, regcache_reg_cached(regmap, CS42L84_DAC_CHA_VOL_MSB));
+
+	priv->fail_write_reg = CS42L84_DAC_CHA_VOL_MSB;
+	priv->fail_write_once = true;
+	priv->fail_write_fired = false;
+	ret = cs42l84_revert_output_mode_locked(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_TRUE(test, priv->cs42l84.hp_mode_dirty);
+	KUNIT_EXPECT_FALSE(test, regcache_reg_cached(regmap, CS42L84_DAC_CHA_VOL_MSB));
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CHA_VOL_LSB], 0xff);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CHA_VOL_MSB], 0x00);
+
+	priv->num_writes = 0;
+	mutex_lock(&priv->cs42l84.mode_lock);
+	ret = cs42l84_revert_output_mode_locked(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.hp_mode_dirty);
+	KUNIT_EXPECT_GE(test,
+			cs42l84_dcid_test_find_write(priv, CS42L84_DAC_CHA_VOL_MSB, 0), 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CHA_VOL_LSB], 0xff);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CHA_VOL_MSB], 0x01);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CHB_VOL_LSB], 0xff);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CHB_VOL_MSB], 0x01);
+	KUNIT_ASSERT_EQ(test, cs42l84_read_hw_dac_vol(&priv->cs42l84, &hw_a, &hw_b), 0);
+	KUNIT_EXPECT_EQ(test, hw_a, -1);
+	KUNIT_EXPECT_EQ(test, hw_b, -1);
+
+	/*
+	 * 3) Failed write to cached HPOUT_SR_TRIM when reverting from High
+	 * Capacitance: retry must clear HPOUT_SR_TRIM_HICAP on hardware.
+	 */
+	priv->fail_write_reg = 0;
+	priv->fail_write_once = false;
+	priv->fail_write_fired = false;
+	priv->num_writes = 0;
+	mutex_lock(&priv->cs42l84.mode_lock);
+	KUNIT_ASSERT_EQ(test,
+			cs42l84_apply_output_mode_locked(&priv->cs42l84,
+							 CS42L84_HP_MODE_HICAP),
+			0);
+	priv->fail_write_reg = CS42L84_HPOUT_SR_TRIM;
+	priv->fail_write_once = true;
+	priv->fail_write_fired = false;
+	ret = cs42l84_revert_output_mode_locked(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_TRUE(test, priv->cs42l84.hp_mode_dirty);
+	KUNIT_EXPECT_FALSE(test, regcache_reg_cached(regmap, CS42L84_HPOUT_SR_TRIM));
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_SR_TRIM],
+			CS42L84_HPOUT_SR_TRIM_COMMON | CS42L84_HPOUT_SR_TRIM_HICAP);
+
+	priv->num_writes = 0;
+	mutex_lock(&priv->cs42l84.mode_lock);
+	ret = cs42l84_revert_output_mode_locked(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.hp_mode_dirty);
+	KUNIT_EXPECT_GE(test,
+			cs42l84_dcid_test_find_write(priv, CS42L84_HPOUT_SR_TRIM, 0), 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_SR_TRIM],
+			CS42L84_HPOUT_SR_TRIM_COMMON);
+}
+
+static void cs42l84_test_dac_vol_boost(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct soc_mixer_control mc = {
+		.min = CS42L84_DAC_VOL_MIN,
+		.max = CS42L84_DAC_VOL_MAX,
+		.platform_max = 256,
+	};
+	struct snd_kcontrol kctl = {
+		.private_data = &priv->component,
+		.private_value = (unsigned long)&mc,
+	};
+	struct snd_ctl_elem_value uval = {};
+	int hw_a, hw_b;
+
+	/* 0 dB user volume (uval=256) in 1 Vrms writes 0 to hardware */
+	uval.value.integer.value[0] = 256;
+	uval.value.integer.value[1] = 256;
+	KUNIT_ASSERT_GE(test, cs42l84_put_dac_vol(&kctl, &uval), 0);
+	KUNIT_ASSERT_EQ(test, cs42l84_read_hw_dac_vol(&priv->cs42l84, &hw_a, &hw_b), 0);
+	KUNIT_EXPECT_EQ(test, hw_a, 0);
+	KUNIT_EXPECT_EQ(test, hw_b, 0);
+
+	/* Switching to Low Impedance immediately boosts hardware DAC to +2.0 dB (+4) */
+	mutex_lock(&priv->cs42l84.mode_lock);
+	KUNIT_ASSERT_EQ(test,
+			cs42l84_apply_output_mode_locked(&priv->cs42l84, CS42L84_HP_MODE_LOW_Z),
+			0);
+	mutex_unlock(&priv->cs42l84.mode_lock);
+	KUNIT_ASSERT_EQ(test, cs42l84_read_hw_dac_vol(&priv->cs42l84, &hw_a, &hw_b), 0);
+	KUNIT_EXPECT_EQ(test, hw_a, CS42L84_DAC_VOL_BOOST_LOW_Z);
+	KUNIT_EXPECT_EQ(test, hw_b, CS42L84_DAC_VOL_BOOST_LOW_Z);
+
+	/* User-facing getter still reports unboosted 0 dB (uval=256) */
+	memset(&uval, 0, sizeof(uval));
+	KUNIT_ASSERT_EQ(test, cs42l84_get_dac_vol(&kctl, &uval), 0);
+	KUNIT_EXPECT_EQ(test, uval.value.integer.value[0], 256L);
+	KUNIT_EXPECT_EQ(test, uval.value.integer.value[1], 256L);
+
+	/* Hardware mute (uval=0 -> -128 dB) stays muted even with boost active */
+	uval.value.integer.value[0] = 0;
+	uval.value.integer.value[1] = 0;
+	KUNIT_ASSERT_GE(test, cs42l84_put_dac_vol(&kctl, &uval), 0);
+	KUNIT_ASSERT_EQ(test, cs42l84_read_hw_dac_vol(&priv->cs42l84, &hw_a, &hw_b), 0);
+	KUNIT_EXPECT_EQ(test, hw_a, CS42L84_DAC_VOL_MIN);
+	KUNIT_EXPECT_EQ(test, hw_b, CS42L84_DAC_VOL_MIN);
+}
+
+static void cs42l84_test_dac_ev_under_irq_lock(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	/*
+	 * Simulate snd_soc_jack_report() -> snd_soc_dapm_sync() ->
+	 * cs42l84_dac_ev() running on the same thread while irq_lock is held:
+	 * mode_lock is a separate leaf lock so this must not deadlock.
+	 */
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_dac_event(&priv->cs42l84, SND_SOC_DAPM_PRE_PMU);
+	KUNIT_EXPECT_TRUE(test, priv->cs42l84.dac_powered);
+	cs42l84_dac_event(&priv->cs42l84, SND_SOC_DAPM_POST_PMD);
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.dac_powered);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+}
+
 static struct kunit_case cs42l84_dcid_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_dcid_decode_raw),
 	KUNIT_CASE_PARAM(cs42l84_test_dcid_calc_ohms, cs42l84_dcid_calc_gen_params),
@@ -2214,6 +2727,14 @@ static struct kunit_case cs42l84_dcid_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_probe_tip_transient_errors),
 	KUNIT_CASE(cs42l84_test_probe_tip_read_error_then_irq),
 	KUNIT_CASE(cs42l84_test_resume_tip_sense_paths),
+	KUNIT_CASE(cs42l84_test_dcid_classify_mode),
+	KUNIT_CASE(cs42l84_test_output_mode_apply_and_revert),
+	KUNIT_CASE(cs42l84_test_detect_hs_dac_busy_preserves_mode),
+	KUNIT_CASE(cs42l84_test_detect_hs_dac_busy_retries_dirty_revert),
+	KUNIT_CASE(cs42l84_test_output_mode_io_error_unwind),
+	KUNIT_CASE(cs42l84_test_output_mode_cached_retry),
+	KUNIT_CASE(cs42l84_test_dac_vol_boost),
+	KUNIT_CASE(cs42l84_test_dac_ev_under_irq_lock),
 	{ } /* terminator */
 };
 
@@ -2315,6 +2836,7 @@ static int cs42l84_detect_test_case_init(struct kunit *test)
 	priv->cs42l84.tip_state = CS42L84_PLUG;
 	priv->cs42l84.hs_gnd_sel = CS42L84_DCID_GND_HS3;
 	mutex_init(&priv->cs42l84.irq_lock);
+	mutex_init(&priv->cs42l84.mode_lock);
 	INIT_DELAYED_WORK(&priv->cs42l84.remote_poll_work, cs42l84_remote_poll);
 
 	/* Plugged in on tip and ring sense */
