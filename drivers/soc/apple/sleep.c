@@ -1266,6 +1266,8 @@ struct apple_sleep {
 	u32 quiesce_still_on;
 	/* s2idle save/restore state for platforms with s2idle word tables */
 	bool s2idle_active;
+	unsigned int s2idle_ps_keep;
+	unsigned int s2idle_ps_extra_keep;
 	unsigned int s2idle_ps_lowered;
 	unsigned int s2idle_ps_extra_lowered;
 	unsigned int s2idle_aon_lowered;
@@ -9612,6 +9614,32 @@ static void apple_sleep_s2idle_raise_ans(struct apple_sleep *s)
 	local_irq_restore(flags);
 }
 
+/*
+ * The s2idle lists are shared across boards and bypass genpd. A word
+ * unused on one board may supply a live link or wake source on another.
+ * Cache the protected indices at probe so suspend need not walk the DT.
+ */
+static unsigned int apple_sleep_s2idle_keep(struct device_node *pmgr,
+					    const struct apple_sleep_words *words)
+{
+	struct device_node *pd;
+	unsigned int keep = 0;
+	u32 offset;
+	int i;
+
+	for_each_available_child_of_node(pmgr, pd) {
+		if (!of_property_read_bool(pd, "apple,always-on") &&
+		    !of_property_read_bool(pd, "apple,sleep-wakeup-path"))
+			continue;
+		if (of_property_read_u32(pd, "reg", &offset))
+			continue;
+		i = sleep_ps_find(words->offset, words->count, offset);
+		if (i >= 0 && i < BITS_PER_TYPE(keep))
+			keep |= BIT(i);
+	}
+	return keep;
+}
+
 static int apple_sleep_s2idle_prepare_late(void)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
@@ -9655,8 +9683,11 @@ static int apple_sleep_s2idle_prepare_late(void)
 
 	for (i = 0; i < soc->s2idle_ps_off.count && i < SLEEP_S2IDLE_PS_MAX; i++) {
 		u32 off = soc->s2idle_ps_off.offset[i];
-		u32 val = readl(s->ps + off);
+		u32 val;
 
+		if (s->s2idle_ps_keep & BIT(i))
+			continue;
+		val = readl(s->ps + off);
 		if (!FIELD_GET(PS_ACTUAL, val))
 			continue;
 		s->s2idle_ps_saved[i] = val;
@@ -9667,8 +9698,11 @@ static int apple_sleep_s2idle_prepare_late(void)
 
 	for (i = 0; i < soc->s2idle_ps_extra.count && i < SLEEP_S2IDLE_PS_EXTRA_MAX; i++) {
 		u32 off = soc->s2idle_ps_extra.offset[i];
-		u32 val = readl(s->ps + off);
+		u32 val;
 
+		if (s->s2idle_ps_extra_keep & BIT(i))
+			continue;
+		val = readl(s->ps + off);
 		if (!FIELD_GET(PS_ACTUAL, val))
 			continue;
 		s->s2idle_ps_extra_saved[i] = val;
@@ -11244,6 +11278,16 @@ static int apple_sleep_probe(struct platform_device *pdev)
 					     &s->ps_res);
 		if (ret)
 			return ret;
+		if (s->soc->s2idle_ps_off.count || s->soc->s2idle_ps_extra.count) {
+			struct device_node *pmgr __free(device_node) = apple_sleep_ps_pmgr(s);
+
+			if (pmgr) {
+				s->s2idle_ps_keep =
+					apple_sleep_s2idle_keep(pmgr, &s->soc->s2idle_ps_off);
+				s->s2idle_ps_extra_keep =
+					apple_sleep_s2idle_keep(pmgr, &s->soc->s2idle_ps_extra);
+			}
+		}
 		ret = apple_sleep_ave_pd_init(s);
 		if (ret)
 			return dev_err_probe(dev, ret, "cannot link the AVE complex\n");

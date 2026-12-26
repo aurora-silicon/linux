@@ -1958,6 +1958,51 @@ static struct device_node *apple_sleep_test_node(struct kunit *test, struct of_c
 	return np;
 }
 
+static void apple_sleep_test_s2idle_keep(struct kunit *test)
+{
+	static const u32 off[] = { 0x278, 0x2e0, 0x3c8, 0x4c0 };
+	static const u32 extra[] = { 0x370, 0x388 };
+	const struct apple_sleep_words main_words = SLEEP_WORDS(off);
+	const struct apple_sleep_words extra_words = SLEEP_WORDS(extra);
+	struct apple_sleep_test_cs *tree;
+	struct device_node *pmgr, *pd;
+	struct of_changeset *cs;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	tree = kunit_kzalloc(test, sizeof(*tree), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tree);
+	cs = &tree->cs;
+	of_changeset_init(cs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_cs_release, tree),
+			0);
+	pmgr = apple_sleep_test_node(test, cs, of_root, "kunit-s2idle-pmgr");
+
+	/* Model a fixed HDMI PHY and a wake source in separate lists. */
+	pd = apple_sleep_test_node(test, cs, pmgr, "power-controller@2e0");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, pd, "reg", 0x2e0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(cs, pd, "apple,always-on"), 0);
+	pd = apple_sleep_test_node(test, cs, pmgr, "power-controller@3c8");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, pd, "reg", 0x3c8), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(cs, pd, "apple,always-on"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, pd, "status", "okay"), 0);
+	pd = apple_sleep_test_node(test, cs, pmgr, "power-controller@4c0");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, pd, "reg", 0x4c0), 0);
+	pd = apple_sleep_test_node(test, cs, pmgr, "power-controller@370");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, pd, "reg", 0x370), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(cs, pd, "apple,always-on"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, pd, "status", "disabled"), 0);
+	pd = apple_sleep_test_node(test, cs, pmgr, "power-controller@388");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, pd, "reg", 0x388), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(cs, pd, "apple,sleep-wakeup-path"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(cs), 0);
+	tree->applied = true;
+
+	KUNIT_EXPECT_EQ(test, apple_sleep_s2idle_keep(pmgr, &main_words), BIT(1) | BIT(2));
+	KUNIT_EXPECT_EQ(test, apple_sleep_s2idle_keep(pmgr, &extra_words), BIT(1));
+}
+
 #if IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS_OF)
 struct apple_sleep_test_genpd {
 	struct generic_pm_domain pd;
@@ -4283,6 +4328,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_ave_pd_defer_no_uaf),
 #endif
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
+	KUNIT_CASE(apple_sleep_test_s2idle_keep),
 	KUNIT_CASE(apple_sleep_test_map_displays_unwind),
 	KUNIT_CASE(apple_sleep_test_map_apcie_fallback_and_unwind),
 	KUNIT_CASE(apple_sleep_test_map_pins_and_debug_port_unwind),
