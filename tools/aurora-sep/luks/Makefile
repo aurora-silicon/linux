@@ -50,6 +50,10 @@ install-initrd:
 		$(DESTDIR)$(prefix)/lib/dracut/modules.d/90aurora-sep-luks/aurora-sep-luks-open.sh
 	install -Dm644 initrd/dracut/90aurora-sep-luks/aurora-sep-luks.service \
 		$(DESTDIR)$(prefix)/lib/dracut/modules.d/90aurora-sep-luks/aurora-sep-luks.service
+	install -Dm644 initrd/64-aurora-sep-store.rules \
+		$(DESTDIR)$(prefix)/lib/dracut/modules.d/90aurora-sep-luks/64-aurora-sep-store.rules
+	install -Dm644 initrd/64-aurora-sep-store.rules \
+		$(DESTDIR)$(prefix)/lib/aurora-sep-luks/64-aurora-sep-store.rules
 	install -Dm644 initrd/mkinitcpio/install/aurora-sep-luks \
 		$(DESTDIR)$(prefix)/lib/initcpio/install/aurora-sep-luks
 	install -Dm644 initrd/mkinitcpio/hooks/aurora-sep-luks \
