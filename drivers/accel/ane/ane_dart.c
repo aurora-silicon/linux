@@ -206,6 +206,53 @@ EXPORT_SYMBOL_IF_KUNIT(ane_dart_alloc_scratch_page);
  *
  * Callers hold iommu_lock.
  */
+static void ane_dart_retain_host_iova_locked(struct ane_device *ane, u64 iova)
+{
+	int count;
+
+	lockdep_assert_held(&ane->iommu_lock);
+	if (ane->retained_scratch_overflow)
+		return;
+	if (ane->retained_scratch_pages < 0 ||
+	    ane->retained_scratch_pages > ANE_DART_SCRATCH_MAX) {
+		ane->retained_scratch_overflow = true;
+		return;
+	}
+	count = ane->retained_scratch_pages;
+	for (int i = 0; i < count; i++)
+		if (ane->retained_scratch_iova[i] == iova)
+			return;
+	if (count >= ANE_DART_SCRATCH_MAX) {
+		ane->retained_scratch_overflow = true;
+		return;
+	}
+	ane->retained_scratch_iova[ane->retained_scratch_pages++] = iova;
+}
+
+static bool ane_dart_retained_overlaps(const struct ane_device *ane,
+				       u64 start, u64 end, u64 sc_size)
+{
+	int count;
+
+	if (ane->retained_scratch_overflow)
+		return true;
+	if (ane->retained_scratch_pages == 0)
+		return false;
+	if (ane->retained_scratch_pages < 0 ||
+	    ane->retained_scratch_pages > ANE_DART_SCRATCH_MAX)
+		return true;
+	count = ane->retained_scratch_pages;
+	for (int i = 0; i < count; i++) {
+		u64 sc_start = ane->retained_scratch_iova[i];
+		u64 sc_end;
+
+		if (check_add_overflow(sc_start, sc_size, &sc_end) ||
+		    (start < sc_end && sc_start < end))
+			return true;
+	}
+	return false;
+}
+
 VISIBLE_IF_KUNIT int ane_dart_scratch_slot(struct ane_device *ane, u64 iova,
 					   u64 size, struct drm_mm_node **host)
 {
@@ -239,6 +286,8 @@ VISIBLE_IF_KUNIT int ane_dart_scratch_slot(struct ane_device *ane, u64 iova,
 		    (iova < sc_end && sc_start < end))
 			return -EBUSY;
 	}
+	if (ane_dart_retained_overlaps(ane, iova, end, sc_size))
+		return -EBUSY;
 	drm_mm_for_each_node_in_range(node, mm, iova, end) {
 		/* Past the end of the range that the allocator manages. */
 		if (node == &mm->head_node)
@@ -259,12 +308,26 @@ bool ane_dart_scratch_in(struct ane_device *ane, struct drm_mm_node *host)
 {
 	int count;
 
-	if (!host || ane->scratch_pages <= 0)
+	if (!host)
 		return false;
-	count = min(ane->scratch_pages, ANE_DART_SCRATCH_MAX);
-	for (int i = 0; i < count; i++)
-		if (ane->scratch[i].host == host)
+	if (ane->scratch_pages > 0) {
+		count = min(ane->scratch_pages, ANE_DART_SCRATCH_MAX);
+		for (int i = 0; i < count; i++)
+			if (ane->scratch[i].host == host)
+				return true;
+	}
+	if (ane->retained_scratch_overflow)
+		return true;
+	if (ane->retained_scratch_pages != 0) {
+		u64 end, sc_size;
+
+		if (!host->size || check_add_overflow(host->start, host->size, &end))
 			return true;
+		sc_size = (ane->shift && ane->shift < 64) ?
+			  BIT_ULL(ane->shift) : PAGE_SIZE;
+		if (ane_dart_retained_overlaps(ane, host->start, end, sc_size))
+			return true;
+	}
 	return false;
 }
 EXPORT_SYMBOL_IF_KUNIT(ane_dart_scratch_in);
@@ -371,7 +434,8 @@ void ane_dart_release_scratch(struct ane_device *ane,
 {
 	struct drm_mm_node *nodes_to_free[ANE_DART_SCRATCH_MAX];
 	struct page *to_free[ANE_DART_SCRATCH_MAX];
-	int i, d, nnodes = 0, nfree = 0, inv_ret = 0;
+	u64 host_iovas[ANE_DART_SCRATCH_MAX];
+	int i, d, nnodes = 0, nfree = 0, nhosts = 0, inv_ret = 0;
 	u64 page_size;
 
 	if (!scratch || pages <= 0 || !ane->shift || ane->shift > PAGE_SHIFT ||
@@ -389,12 +453,14 @@ void ane_dart_release_scratch(struct ane_device *ane,
 			/*
 			 * Retain the backing page and any dedicated scratch
 			 * drm_mm node fail-closed so a live PTE cannot DMA
-			 * into freed RAM; for host-backed entries, the host
-			 * BO owns the drm_mm node.
+			 * into freed RAM; for host-backed entries, record the
+			 * IOVA fail-closed since the host BO owns the node.
 			 */
 			dev_err(ane->dev,
 				"scratch unmap short at %#llx: %zu; retaining range\n",
 				scratch[i].iova, unmapped);
+			if (scratch[i].host)
+				ane_dart_retain_host_iova_locked(ane, scratch[i].iova);
 			scratch[i].node = NULL;
 			scratch[i].host = NULL;
 			scratch[i].page = NULL;
@@ -404,7 +470,10 @@ void ane_dart_release_scratch(struct ane_device *ane,
 			nodes_to_free[nnodes++] = scratch[i].node;
 			scratch[i].node = NULL;
 		}
-		scratch[i].host = NULL;
+		if (scratch[i].host) {
+			host_iovas[nhosts++] = scratch[i].iova;
+			scratch[i].host = NULL;
+		}
 		if (scratch[i].page) {
 			to_free[nfree++] = scratch[i].page;
 			scratch[i].page = NULL;
@@ -418,9 +487,15 @@ void ane_dart_release_scratch(struct ane_device *ane,
 			inv_ret = ret;
 	}
 	if (inv_ret) {
+		if (nhosts) {
+			mutex_lock(&ane->iommu_lock);
+			for (i = 0; i < nhosts; i++)
+				ane_dart_retain_host_iova_locked(ane, host_iovas[i]);
+			mutex_unlock(&ane->iommu_lock);
+		}
 		dev_err(ane->dev,
-			"DART TLB invalidate failed (%d) during scratch release; retaining %d node(s) and %d page(s)\n",
-			inv_ret, nnodes, nfree);
+			"DART TLB invalidate failed (%d) during scratch release; retaining %d node(s), %d host range(s) and %d page(s)\n",
+			inv_ret, nnodes, nhosts, nfree);
 		return;
 	}
 	if (nnodes) {
