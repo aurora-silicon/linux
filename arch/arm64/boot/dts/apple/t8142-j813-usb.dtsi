@@ -105,8 +105,9 @@
 
 	dwc3_0: usb@402280000 {
 		compatible = "apple,t8142-dwc3", "apple,t8103-dwc3";
-		reg = <4 0x02280000 0 0xcd00>, <4 0x0228cd00 0 0x4b00>;
-		reg-names = "dwc3-core", "dwc3-apple";
+		reg = <4 0x02280000 0 0xcd00>, <4 0x0228cd00 0 0x4b00>,
+		      <4 0x02200000 0 0x4000>;
+		reg-names = "dwc3-core", "dwc3-apple", "drd-cfg";
 		interrupts = <AIC_IRQ 1511 IRQ_TYPE_LEVEL_HIGH>;
 		dr_mode = "otg";
 		usb-role-switch;
@@ -259,8 +260,9 @@
 &{/soc} {
 	dwc3_1: usb@40a280000 {
 		compatible = "apple,t8142-dwc3", "apple,t8103-dwc3";
-		reg = <4 0x0a280000 0 0xcd00>, <4 0x0a28cd00 0 0x4b00>;
-		reg-names = "dwc3-core", "dwc3-apple";
+		reg = <4 0x0a280000 0 0xcd00>, <4 0x0a28cd00 0 0x4b00>,
+		      <4 0x0a200000 0 0x4000>;
+		reg-names = "dwc3-core", "dwc3-apple", "drd-cfg";
 		interrupts = <AIC_IRQ 1574 IRQ_TYPE_LEVEL_HIGH>;
 		dr_mode = "otg";
 		usb-role-switch;
