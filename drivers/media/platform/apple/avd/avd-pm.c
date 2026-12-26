@@ -506,8 +506,11 @@ int avd_pm_watch_power(struct avd_dev *avd)
 	ret = dev_pm_genpd_add_notifier(dev, &avd->pm.power_nb);
 	if (ret)
 		return ret;
+	ret = devm_add_action_or_reset(avd->dev, avd_pm_unwatch_power, dev);
+	if (ret)
+		return ret;
 	avd->pm.power_nb_registered = true;
-	return devm_add_action_or_reset(avd->dev, avd_pm_unwatch_power, dev);
+	return 0;
 }
 
 void avd_pm_enable(struct avd_dev *avd)
