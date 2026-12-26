@@ -41,6 +41,7 @@
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
@@ -54,6 +55,7 @@
 #include "dcp-fabric-effects.h"
 #include "dcp-hdmi.h"
 #include "dcp-internal.h"
+#include "iomfb-state.h"
 #include "dptxep.h"
 
 /* Requests are polled this long after an HBR3 link configuration ... */
@@ -94,6 +96,9 @@ struct dcp_hdmi {
 	bool announced;
 	/* Under lock. */
 	struct dcp_hdmi_blink blink;
+	/* J873G: guarded by unplug_lock. */
+	bool reassert_pending;
+	unsigned long last_reassert;
 	/* Orders a held unplug's report against the firmware's replug. */
 	struct mutex unplug_lock;
 	struct delayed_work unplug_work;
@@ -372,28 +377,62 @@ static void dcp_hdmi_unplug_work(struct work_struct *work)
 					     struct dcp_hdmi, unplug_work);
 	struct apple_dcp *dcp = hdmi->dcp;
 	enum dcp_hdmi_blink_action action;
-	struct dcp_hdmi_attachment cur;
+	struct dcp_hdmi_attachment cur, retry = {};
+	bool reassert = false;
 	int level;
 
-	guard(mutex)(&hdmi->unplug_lock);
-	dcp_hdmi_attachment(dcp, &cur);
-	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
-		action = dcp_hdmi_blink_check(&hdmi->blink, level, jiffies, &cur);
+	scoped_guard(mutex, &hdmi->unplug_lock) {
+		dcp_hdmi_attachment(dcp, &cur);
+		level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+		scoped_guard(spinlock_irqsave, &hdmi->lock) {
+			if (hdmi->reassert_pending && level < 0 && hdmi->blink.held &&
+			    time_before(jiffies, hdmi->blink.held +
+					msecs_to_jiffies(DCP_HDMI_HOLD_MS))) {
+				action = DCP_HDMI_BLINK_WAIT;
+			} else {
+				if (hdmi->reassert_pending && level > 0 &&
+				    dcp_hdmi_blink_current(&hdmi->blink, &cur) &&
+				    hdmi->blink.held &&
+				    time_before(jiffies, hdmi->blink.held +
+						msecs_to_jiffies(DCP_HDMI_HOLD_MS))) {
+					/* Keep the hold until firmware plugs back or it expires. */
+					retry = cur;
+					reassert = true;
+				}
+				hdmi->reassert_pending = false;
+				action = reassert ? DCP_HDMI_BLINK_WAIT :
+					dcp_hdmi_blink_check(&hdmi->blink, level, jiffies, &cur);
+			}
+		}
 
-	switch (action) {
-	case DCP_HDMI_BLINK_WAIT:
-		mod_delayed_work(system_freezable_wq, &hdmi->unplug_work,
-				 msecs_to_jiffies(DCP_HDMI_HPD_DEBOUNCE_MS));
-		break;
-	case DCP_HDMI_BLINK_REPORT:
-		dev_info(dcp->dev, "HDMI: reporting the held unplug (HPD %s)\n",
-			 level > 0 ? "high, no replug" : "low");
-		/* Still the attachment the unplug was held for. */
-		dcp_hdmi_report_unplug(dcp, cur.sink);
-		break;
-	case DCP_HDMI_BLINK_NONE:
-		break;
+		switch (action) {
+		case DCP_HDMI_BLINK_WAIT:
+			mod_delayed_work(system_freezable_wq, &hdmi->unplug_work,
+					 msecs_to_jiffies(DCP_HDMI_HPD_DEBOUNCE_MS));
+			break;
+		case DCP_HDMI_BLINK_REPORT:
+			dev_info(dcp->dev, "HDMI: reporting the held unplug (HPD %s)\n",
+				 level < 0 ? "read failed" : level > 0 ? "high, no replug" : "low");
+			dcp_hdmi_report_unplug(dcp, cur.sink);
+			break;
+		case DCP_HDMI_BLINK_NONE:
+			break;
+		}
+	}
+
+	/* DPTX calls may cause a firmware callback: never hold unplug_lock here. */
+	if (reassert) {
+		int ret = -ENOLINK;
+		scoped_guard(mutex, &dcp->hpd_mutex) {
+			if (!READ_ONCE(dcp->active_typec_route) &&
+			    !READ_ONCE(dcp->hdmi_yielded) &&
+			    READ_ONCE(dcp->connector) == retry.sink &&
+			    READ_ONCE(retry.sink->connected) &&
+			    gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0 &&
+			    dcp->dptxport[0].service && dcp->dptxport[0].connected)
+				ret = dptxport_set_hpd(dcp->dptxport[0].service, true);
+		}
+		dev_info(dcp->dev, "HDMI: reassert DPTX HPD after firmware unplug: %d\n", ret);
 	}
 }
 
@@ -419,9 +458,24 @@ bool dcp_hdmi_hold_unplug(struct apple_dcp *dcp)
 		again = hdmi->blink.held;
 		held = dcp_hdmi_blink_unplug(&hdmi->blink, jiffies, &cur);
 		again &= held;
+		/*
+		 * On J873G a firmware unplug can arrive without a physical
+		 * disconnect. Defer the decision to work context, where the
+		 * GPIO can sleep. Rate limit reassertion to avoid a callback loop.
+		 */
+		if (!held && cur.sink && dcp->hdmi_hpd &&
+		    of_machine_is_compatible("apple,j873g") &&
+		    (!hdmi->last_reassert ||
+		     time_after_eq(jiffies, hdmi->last_reassert + 30 * HZ))) {
+			hdmi->blink.held = dcp_hdmi_blink_stamp(jiffies);
+			hdmi->blink.attachment = cur;
+			hdmi->reassert_pending = true;
+			hdmi->last_reassert = dcp_hdmi_blink_stamp(jiffies);
+			held = true;
+		}
 	}
 	if (held && !again) {
-		dev_info(dcp->dev, "HDMI: DCP dropped the display after its converter's power-up HPD blink, holding the unplug\n");
+		dev_info(dcp->dev, "HDMI: holding firmware unplug for HPD verification\n");
 		mod_delayed_work(system_freezable_wq, &hdmi->unplug_work,
 				 msecs_to_jiffies(DCP_HDMI_HPD_DEBOUNCE_MS));
 	}
@@ -444,8 +498,11 @@ bool dcp_hdmi_replugged(struct apple_dcp *dcp)
 
 	guard(mutex)(&hdmi->unplug_lock);
 	dcp_hdmi_attachment(dcp, &cur);
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	scoped_guard(spinlock_irqsave, &hdmi->lock) {
 		held = dcp_hdmi_blink_replug(&hdmi->blink, &cur);
+		if (held)
+			hdmi->reassert_pending = false;
+	}
 	if (held) {
 		cancel_delayed_work(&hdmi->unplug_work);
 		dev_info(dcp->dev, "HDMI: DCP plugged the display again, its unplug is dropped\n");
@@ -470,8 +527,10 @@ void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why)
 		return;
 
 	guard(mutex)(&hdmi->unplug_lock);
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	scoped_guard(spinlock_irqsave, &hdmi->lock) {
 		held = dcp_hdmi_blink_drop(&hdmi->blink);
+		hdmi->reassert_pending = false;
+	}
 	cancel_delayed_work(&hdmi->unplug_work);
 	if (held)
 		dev_info(dcp->dev, "HDMI: held unplug dropped, %s\n", why);
