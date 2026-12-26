@@ -3,8 +3,10 @@
 
 /* The HDCP services' matching and the session's answers. Included from dcp-hdcp.c. */
 
+#include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <linux/unaligned.h>
 
 struct glue_fixture {
 	struct apple_dcp dcp;
@@ -480,6 +482,140 @@ static void glue_dpdev_endpoint(struct kunit *test)
 		relay |= ops->init == dcp_hdcp_relay_init;
 	}
 	KUNIT_EXPECT_TRUE(test, relay);
+}
+
+#define GLUE_RING_STRIDE	0x40
+#define GLUE_RING_SIZE		0x400
+#define GLUE_RX_READY		(0x85ULL << 48)
+
+struct glue_ring {
+	__le32 rptr;
+	__le32 wptr;
+	u8 buf[GLUE_RING_SIZE] __aligned(8);
+};
+
+/* One classic EPIC report from the firmware, taken by the endpoint's receive path. */
+static void glue_report(struct kunit *test, struct glue_fixture *g, u32 channel,
+			enum epic_subtype subtype, const void *payload, size_t size)
+{
+	struct glue_ring *ring = container_of(g->ep.rxbfr.rptr, struct glue_ring, rptr);
+	struct afk_qe *qe = (void *)ring->buf;
+	struct epic_sub_hdr *sub = (void *)(qe->data + sizeof(struct epic_hdr));
+	size_t len = sizeof(struct epic_hdr) + sizeof(*sub) + size;
+
+	KUNIT_ASSERT_LT(test, sizeof(*qe) + len + GLUE_RING_STRIDE, sizeof(ring->buf));
+	memset(ring->buf, 0, sizeof(ring->buf));
+	qe->magic = cpu_to_le32(QE_MAGIC);
+	qe->size = cpu_to_le32(len);
+	qe->channel = cpu_to_le32(channel);
+	qe->type = cpu_to_le32(EPIC_TYPE_NOTIFY);
+	sub->category = EPIC_CAT_REPORT;
+	sub->type = cpu_to_le16(subtype);
+	memcpy(sub + 1, payload, size);
+	ring->rptr = 0;
+	ring->wptr = cpu_to_le32(round_up(sizeof(*qe) + len, GLUE_RING_STRIDE));
+	KUNIT_ASSERT_EQ(test, afk_receive_message(&g->ep, GLUE_RX_READY), 0);
+	flush_workqueue(g->ep.wq);
+	KUNIT_ASSERT_EQ(test, le32_to_cpu(ring->rptr), le32_to_cpu(ring->wptr));
+}
+
+/* A tag of the serialized properties, then its string. */
+static size_t glue_put_string(u8 *props, size_t len, const char *s)
+{
+	len = round_up(len, 4);
+	put_unaligned_le32(9 << 24 | strlen(s), props + len);
+	memcpy(props + len + 4, s, strlen(s));
+	return len + 4 + strlen(s);
+}
+
+static void glue_announce(struct kunit *test, struct glue_fixture *g, u32 channel,
+			  const char *epic_name, const char *class)
+{
+	u8 payload[256] = "dispext0";
+	u8 *props = payload + 32;
+	size_t len = 8;
+
+	put_unaligned_le32(0xd3, props);
+	put_unaligned_le32(1 << 24 | 3, props + 4);
+	len = glue_put_string(props, len, "EPICName");
+	len = glue_put_string(props, len, epic_name);
+	len = glue_put_string(props, len, "EPICProviderClass");
+	len = glue_put_string(props, len, class);
+	len = round_up(glue_put_string(props, len, "EPICUnit"), 4);
+	put_unaligned_le32(4 << 24 | 64, props + len);
+	glue_report(test, g, channel, EPIC_SUBTYPE_ANNOUNCE, payload, 32 + len + 12);
+}
+
+static struct apple_epic_service *glue_find(struct glue_fixture *g, u32 channel)
+{
+	unsigned int i;
+
+	for (i = 0; i < AFK_MAX_CHANNEL; i++)
+		if (afk_service_matches(&g->ep.services[i], channel))
+			return &g->ep.services[i];
+	return NULL;
+}
+
+static void glue_no_relay_work(struct work_struct *work)
+{
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(glue_destroy_wq, destroy_workqueue, struct workqueue_struct *);
+
+/*
+ * Classic firmware announces the sink's DP device and its AV device at each
+ * link-up, on new channels and under one class, then sends reports on the AV
+ * device's channel. A channel without a service logs every report as an error.
+ */
+static void glue_classic_av_device_bound(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	struct apple_epic_service *av;
+	struct glue_ring *ring;
+	unsigned int round;
+	u8 report[64] = {};
+
+	g->dcp.dev = kunit_device_register(test, "hdcp-classic");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, g->dcp.dev);
+	g->dcp.fw_compat = DCP_FIRMWARE_V_13_5;
+	afk_ep_init_state(&g->ep);
+	g->ep.endpoint = DPDEV_ENDPOINT;
+	g->ep.ops = dcp_hdcp_dpdev_ops;
+	ring = kunit_kzalloc(test, sizeof(*ring), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring);
+	g->ep.rx_scratch = kunit_kzalloc(test, GLUE_RING_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, g->ep.rx_scratch);
+	g->ep.rxbfr = (struct afk_ringbuffer) {
+		.ready = true, .rptr = &ring->rptr, .wptr = &ring->wptr, .buf = ring->buf,
+		.bufsz = GLUE_RING_SIZE, .stride = GLUE_RING_STRIDE,
+	};
+	spin_lock_init(&g->h.svc_lock);
+	INIT_WORK(&g->h.relay_work, glue_no_relay_work);
+	g->h.wq = alloc_ordered_workqueue("hdcp-classic", 0);
+	KUNIT_ASSERT_NOT_NULL(test, g->h.wq);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, glue_destroy_wq, g->h.wq), 0);
+	g->ep.wq = alloc_ordered_workqueue("hdcp-classic-rx", 0);
+	KUNIT_ASSERT_NOT_NULL(test, g->ep.wq);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, glue_destroy_wq, g->ep.wq), 0);
+
+	for (round = 0; round < 2 * AFK_MAX_CHANNEL; round++) {
+		u32 channel = 4 * round;
+
+		glue_announce(test, g, channel, "dcpdp-device-epic", "DCPDPDevice");
+		glue_announce(test, g, channel + 1, "dcpav-device-epic", "DCPDPDevice");
+
+		/* The relay still goes by its EPIC name. */
+		KUNIT_ASSERT_NOT_NULL(test, g->h.relay);
+		KUNIT_EXPECT_EQ(test, g->h.relay->channel, channel);
+		glue_report(test, g, channel + 1, EPIC_SUBTYPE_STD_SERVICE, report,
+			    sizeof(report));
+		av = glue_find(g, channel + 1);
+		KUNIT_ASSERT_NOT_NULL_MSG(test, av, "link-up %u", round);
+		KUNIT_EXPECT_PTR_NE(test, av, g->h.relay);
+	}
+	KUNIT_EXPECT_LE(test, g->ep.num_channels, 4U);
+	/* On an AFKV2 endpoint, binding it must not send an OPEN. */
+	KUNIT_EXPECT_TRUE(test, av->ops->open_later);
 }
 
 /* The HDCP interface endpoint by firmware audio layout. */
@@ -964,6 +1100,7 @@ static void glue_commit_and_check_skip_t8132_ext(struct kunit *test)
 
 static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_dpdev_endpoint),
+	KUNIT_CASE(glue_classic_av_device_bound),
 	KUNIT_CASE(glue_if_endpoint),
 	KUNIT_CASE(glue_match_by_name),
 	KUNIT_CASE(glue_session_without_hdcp_declines),

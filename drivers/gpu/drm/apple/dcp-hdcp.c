@@ -1136,6 +1136,18 @@ static const struct apple_epic_service_ops dcp_hdcp_other_ops = {
 
 static const struct apple_epic_service_ops dcp_hdcp_dpdev_ops[] = {
 	DCP_HDCP_RELAY_OPS,
+	/*
+	 * The sink's AV device, by the class that classic EPIC is matched on.
+	 * Each link-up announces it again, and it sends reports while the link
+	 * runs. Nothing here uses it, so AFKV2 firmware gets no OPEN for it.
+	 */
+	{
+		.name = "DCPDPDevice",
+		.singleton = true,
+		.reusable = true,
+		.open_later = true,
+		.init = dcp_hdcp_other_init,
+	},
 	{ .name = "*", .init = dcp_hdcp_other_init },
 	{},
 };
