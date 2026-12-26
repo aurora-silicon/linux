@@ -85,6 +85,7 @@ int ane_dart_init(struct ane_device *ane)
 		struct resource *res;
 		struct ane_dart *dart;
 		void __iomem *regs;
+		u32 sid;
 		int irq;
 
 		if (of_parse_phandle_with_args(np, "iommus", "#iommu-cells",
@@ -99,9 +100,12 @@ int ane_dart_init(struct ane_device *ane)
 			of_node_put(args.np);
 			continue;
 		}
+		sid = args.args_count ? args.args[0] : 0;
 		res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 		irq = platform_get_irq(pdev, 0);
-		if (!res || irq < 0) {
+		if (!res ||
+		    resource_size(res) < DART_ERROR_ADDR_HI + sizeof(u32) ||
+		    irq <= 0 || sid >= 32) {
 			put_device(&pdev->dev);
 			of_node_put(args.np);
 			continue;
@@ -115,7 +119,7 @@ int ane_dart_init(struct ane_device *ane)
 		dart = &ane->darts[ane->dart_count++];
 		dart->regs = regs;
 		dart->irq = irq;
-		dart->sid = args.args_count ? args.args[0] : 0;
+		dart->sid = sid;
 		dart->masked = false;
 		dev_dbg(ane->dev, "DART containment: %pOFn sid %u irq %d\n",
 			args.np, dart->sid, irq);
@@ -293,7 +297,7 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 	int ret, i;
 
 	lockdep_assert_held(&ane->engine_lock);
-	if (ane->shift >= BITS_PER_LONG)
+	if (!ane->shift || ane->shift > PAGE_SHIFT || ane->shift >= BITS_PER_LONG)
 		return -EINVAL;
 	page_size = BIT_ULL(ane->shift);
 	page = ane_dart_alloc_scratch_page();
@@ -338,9 +342,14 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 	mutex_unlock(&ane->iommu_lock);
 	dev_dbg(ane->dev, "fault drain: page at %#llx in %s\n", iova,
 		host ? "an unmapped buffer's range" : "a hole");
-	for (i = 0; i < ane->dart_count; i++)
-		ane_dart_invalidate(ane, &ane->darts[i]);
-	return 0;
+	ret = 0;
+	for (i = 0; i < ane->dart_count; i++) {
+		int inv_ret = ane_dart_invalidate(ane, &ane->darts[i]);
+
+		if (inv_ret && !ret)
+			ret = inv_ret;
+	}
+	return ret;
 
 refuse:
 	mutex_unlock(&ane->iommu_lock);
@@ -348,15 +357,19 @@ refuse:
 	dev_dbg(ane->dev, "fault drain refused at %#llx: %d\n", iova, ret);
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(ane_dart_drain_fault);
 
 void ane_dart_release_scratch(struct ane_device *ane,
 			      struct ane_dart_scratch *scratch, int pages)
 {
+	struct page *to_free[ANE_DART_SCRATCH_MAX];
+	int i, d, nfree = 0, inv_ret = 0;
 	u64 page_size;
-	int i, d;
 
-	if (!scratch || pages <= 0 || ane->shift >= BITS_PER_LONG)
+	if (!scratch || pages <= 0 || !ane->shift || ane->shift > PAGE_SHIFT ||
+	    ane->shift >= BITS_PER_LONG)
 		return;
+	pages = min(pages, ANE_DART_SCRATCH_MAX);
 	page_size = BIT_ULL(ane->shift);
 	mutex_lock(&ane->iommu_lock);
 	for (i = 0; i < pages; i++) {
@@ -364,10 +377,20 @@ void ane_dart_release_scratch(struct ane_device *ane,
 
 		unmapped = iommu_unmap(ane->domain, scratch[i].iova,
 				       page_size);
-		if (unmapped != page_size)
+		if (unmapped != page_size) {
+			/*
+			 * Retain the drm_mm node and backing page fail-closed so
+			 * the IOVA is never reused and a live PTE cannot DMA
+			 * into freed RAM.
+			 */
 			dev_err(ane->dev,
-				"scratch unmap short at %#llx: %zu\n",
+				"scratch unmap short at %#llx: %zu; retaining range\n",
 				scratch[i].iova, unmapped);
+			scratch[i].node = NULL;
+			scratch[i].host = NULL;
+			scratch[i].page = NULL;
+			continue;
+		}
 		if (scratch[i].node) {
 			drm_mm_remove_node(scratch[i].node);
 			kfree(scratch[i].node);
@@ -375,11 +398,24 @@ void ane_dart_release_scratch(struct ane_device *ane,
 		scratch[i].node = NULL;
 		scratch[i].host = NULL;
 		if (scratch[i].page) {
-			__free_page(scratch[i].page);
+			to_free[nfree++] = scratch[i].page;
 			scratch[i].page = NULL;
 		}
 	}
 	mutex_unlock(&ane->iommu_lock);
-	for (d = 0; d < ane->dart_count; d++)
-		ane_dart_invalidate(ane, &ane->darts[d]);
+	for (d = 0; d < ane->dart_count; d++) {
+		int ret = ane_dart_invalidate(ane, &ane->darts[d]);
+
+		if (ret && !inv_ret)
+			inv_ret = ret;
+	}
+	if (inv_ret) {
+		dev_err(ane->dev,
+			"DART TLB invalidate failed (%d) during scratch release; retaining %d page(s)\n",
+			inv_ret, nfree);
+		return;
+	}
+	for (i = 0; i < nfree; i++)
+		__free_page(to_free[i]);
 }
+EXPORT_SYMBOL_IF_KUNIT(ane_dart_release_scratch);
