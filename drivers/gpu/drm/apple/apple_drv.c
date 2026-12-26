@@ -2970,12 +2970,9 @@ static int apple_connector_create(struct drm_device *drm,
 						 dcp_ext_color_props_supported(dcp));
 		if (ret)
 			goto err_cleanup;
-		if (iomfb_v27_linear_fp16(data, edr)) {
-			ret = apple_connector_attach_linear_fp16(&connector->base);
-			if (ret)
-				goto err_cleanup;
+		/* Choose the input convention after this processor is ready. */
+		if (iomfb_v27_linear_fp16(data, edr))
 			connector->fp16_panel = data;
-		}
 	}
 	if (dcp_pdev_scaling_supported(dcp)) {
 		ret = apple_connector_attach_scaling_mode(&connector->base);
@@ -3676,6 +3673,27 @@ static void apple_dcp_start_fn(struct work_struct *work)
 	w->ret = dcp_start(w->dcp);
 }
 
+/*
+ * DRM input conventions are immutable for the life of the connector.
+ * Wait for the firmware reports, then choose before drm_dev_register().
+ * The fallback retains the existing property and headroom notification.
+ */
+static int apple_panel_choose_input(struct apple_dcp *dcp, bool ready)
+{
+	struct apple_connector *panel = dcp->fixed_connector;
+
+	if (!panel || panel->fp16_panel != dcp)
+		return 0;
+
+	if (ready && dcp->connector == panel && READ_ONCE(panel->connected) &&
+	    dcp->main_display && !dcp_panel_trc_init(dcp, true) && dcp->panel_trc) {
+		panel->fp16_panel = NULL;
+		return 0;
+	}
+
+	return apple_connector_attach_linear_fp16(&panel->base);
+}
+
 static int apple_drm_init_dcp(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
@@ -3839,6 +3857,16 @@ static int apple_drm_init_dcp(struct device *dev)
 	 * modeset sees it. Later reports arrive as hotplug events.
 	 */
 	apple_drm_flush_start_reports(&apple->drm);
+
+	for (i = 0; i < num_dcp; ++i) {
+		struct apple_dcp *adcp = platform_get_drvdata(dcp[i]);
+
+		if (!adcp)
+			continue;
+		ret = apple_panel_choose_input(adcp, ready[i]);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
