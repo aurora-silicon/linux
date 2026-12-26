@@ -61,8 +61,6 @@ void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj)
 }
 
 #ifdef CONFIG_ARM64
-size_t aurora_dcache_stride_cached;
-
 static void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len)
 {
 	size_t stride = aurora_dcache_line_size();
@@ -94,7 +92,7 @@ static void aurora_shim_pages_write(struct page **pages, size_t off,
 		} else {
 			memset(va + in, 0, n);
 		}
-		aurora_shim_clean_range_nodsb(va + in, n);
+		aurora_clean_range_nodsb(va + in, n);
 		kunmap_local(va);
 		off += n;
 		cond_resched();
@@ -381,7 +379,7 @@ int aurora_shim_mem_finish(void *handle, u64 *pages_out, size_t max_pages,
 			*pages_out++ = c->dma + j * PAGE_SIZE;
 	}
 	if (m->flags & AURORA_MEM_WC)
-		aurora_shim_dsb_sy();
+		aurora_dsb_sy();
 	*cpu_out = NULL;
 	if (!(m->flags & AURORA_MEM_VMAP))
 		return 0;
@@ -478,106 +476,6 @@ void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie)
 		drm_gem_vunmap(obj, map);
 	kfree(map);
 }
-
-#ifdef CONFIG_ARM64
-void aurora_shim_clean_range_nodsb(const void *addr, size_t len)
-{
-	aurora_clean_range_nodsb(addr, len);
-}
-
-void aurora_shim_clean_range(const void *addr, size_t len)
-{
-	aurora_clean_range(addr, len);
-}
-
-void aurora_shim_flush_inval_range(const void *addr, size_t len)
-{
-	aurora_shim_flush_inval_range_nodsb(addr, len);
-	asm volatile("dsb sy" : : : "memory");
-}
-
-void aurora_shim_dsb_sy(void) { aurora_dsb_sy(); }
-void aurora_shim_dsb_ld(void) { asm volatile("dsb ld" : : : "memory"); }
-#else
-void aurora_shim_clean_range_nodsb(const void *addr, size_t len) {}
-void aurora_shim_clean_range(const void *addr, size_t len) {}
-void aurora_shim_flush_inval_range(const void *addr, size_t len) {}
-/* Non-ARM64 full barrier fallback. */
-void aurora_shim_dsb_sy(void) { smp_mb(); }
-/* Non-ARM64 read barrier fallback. */
-void aurora_shim_dsb_ld(void) { smp_rmb(); }
-#endif
-
-#ifdef CONFIG_ARM64
-void aurora_shim_tlbi_vmalle1os(void)
-{
-	asm volatile(".arch armv8.4-a\n\tdsb sy\n\ttlbi vmalle1os\n\tdsb sy" : : : "memory");
-}
-
-void aurora_shim_tlbi_aside1os(u32 asid)
-{
-	u64 val = (u64)asid << 48;
-
-	asm volatile(".arch armv8.4-a\n\tdsb sy\n\ttlbi aside1os, %0\n\tdsb sy"
-		     : : "r"(val) : "memory");
-}
-
-static void aurora_shim_tlbi_vae1os(u32 asid, u64 va)
-{
-	u64 val = ((u64)asid << 48) | ((va >> 12) & 0xffffffffffcULL);
-
-	asm volatile(".arch armv8.4-a\n\ttlbi vae1os, %0" : : "r"(val) : "memory");
-}
-
-void aurora_shim_tlbi_rvae1os_range_nodsb(u32 asid, u64 va, u64 size)
-{
-	u64 pages = size >> 14, cur_va = va;
-
-	while (pages > 0) {
-		u32 scale = 0;
-		u64 num, covered, arg;
-
-		while (scale < 3 && (pages >> (5 * (scale + 1) + 1)) > 0)
-			scale++;
-		num = min_t(u64, 31, (pages >> (5 * scale + 1)));
-		if (!num) {
-			aurora_shim_tlbi_vae1os(asid, cur_va);
-			cur_va += 16384;
-			pages--;
-			continue;
-		}
-		covered = (num + 1) << (5 * scale + 1);
-		if (covered > pages) {
-			num--;
-			covered = (num + 1) << (5 * scale + 1);
-		}
-		arg = ((u64)asid << 48) | (2ULL << 46) | ((u64)scale << 44) |
-		      (num << 39) | ((cur_va >> 14) & GENMASK_ULL(36, 0));
-		asm volatile(".arch armv8.4-a\n\ttlbi rvae1os, %0" : : "r"(arg) : "memory");
-		cur_va += covered << 14;
-		pages -= covered;
-	}
-}
-
-void aurora_shim_tlbi_pages_nodsb(u32 asid, u64 va, u64 size)
-{
-	u64 page, last;
-
-	if (!size)
-		return;
-	page = va >> 14;
-	last = (va + size - 1) >> 14;
-	for (; page <= last; page++)
-		aurora_shim_tlbi_vae1os(asid, page << 14);
-}
-#else
-/* Non-ARM64 ordering fallback for TLBI. */
-void aurora_shim_tlbi_vmalle1os(void) { smp_mb(); }
-/* Non-ARM64 ordering fallback for ASID TLBI. */
-void aurora_shim_tlbi_aside1os(u32 asid) { smp_mb(); }
-void aurora_shim_tlbi_rvae1os_range_nodsb(u32 asid, u64 va, u64 size) {}
-void aurora_shim_tlbi_pages_nodsb(u32 asid, u64 va, u64 size) {}
-#endif
 
 void aurora_shim_zero_wc(void *ptr, size_t len)
 {

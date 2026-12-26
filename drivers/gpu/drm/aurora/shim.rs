@@ -2,6 +2,13 @@
 
 //! Safe Rust wrappers around the minimal `shim.c` FFI glue.
 
+mod mem;
+
+pub(crate) use mem::{
+    clean_range, clean_range_nodsb, dsb_ld, dsb_st, dsb_sy, flush_inval_range, tlbi_aside1os,
+    tlbi_pages_nodsb, tlbi_rvae1os_range_nodsb, tlbi_vmalle1os,
+};
+
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use kernel::bindings;
 use kernel::error::{from_err_ptr, to_result, Result};
@@ -397,9 +404,6 @@ extern "C" {
 }
 
 shim_pass!(
-    fn clean_range => aurora_shim_clean_range(addr: *const u8, len: usize);
-    fn clean_range_nodsb => aurora_shim_clean_range_nodsb(addr: *const u8, len: usize);
-    fn flush_inval_range => aurora_shim_flush_inval_range(addr: *const u8, len: usize);
     fn memremap => aurora_shim_memremap(phys: u64, size: usize, is_wb: bool) -> *mut u8;
     fn save_crash_log => aurora_shim_save_crash_log(
         dev: *mut bindings::device, log: *const c_void, size: usize,
@@ -413,12 +417,6 @@ shim_pass!(
         fence: *mut bindings::dma_fence,
     ) -> bool;
     #[cfg(CONFIG_KUNIT = "y")] fn memcg_active => aurora_shim_memcg_active() -> *mut c_void;
-    fn tlbi_vmalle1os => aurora_shim_tlbi_vmalle1os();
-    fn tlbi_aside1os => aurora_shim_tlbi_aside1os(asid: u32);
-    fn tlbi_rvae1os_range_nodsb => aurora_shim_tlbi_rvae1os_range_nodsb(
-        asid: u32, va: u64, size: u64,
-    );
-    fn tlbi_pages_nodsb => aurora_shim_tlbi_pages_nodsb(asid: u32, va: u64, size: u64);
     fn uat_cont_enabled => aurora_shim_uat_cont_enabled() -> bool;
     fn uat_stat_add => aurora_shim_uat_stat_add(id: u32, delta: i64);
     #[cfg(CONFIG_KUNIT = "y")] fn uat_stat_get => aurora_shim_uat_stat_get(id: u32) -> i64;
@@ -462,62 +460,6 @@ shim_pass!(
         dev: *mut bindings::device,
     );
 );
-
-#[cfg(not(target_arch = "aarch64"))]
-extern "C" {
-    fn aurora_shim_dsb_sy();
-    fn aurora_shim_dsb_ld();
-}
-
-/// Full-system data synchronization barrier (`dsb sy` on aarch64; C shim `smp_mb()` fallback).
-/// Always full-system (never `ish`) because ASC/AGX observe Normal-NC/WC rings outside ISH.
-#[inline(always)]
-pub(crate) fn dsb_sy() {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: architectural full-system barrier; default asm options act as a compiler memory
-    // barrier (matching `asm volatile("dsb sy" ::: "memory")`).
-    unsafe {
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    // SAFETY: C shim full memory barrier fallback on non-aarch64 hosts.
-    unsafe {
-        aurora_shim_dsb_sy();
-    }
-}
-
-/// Full-system store synchronization barrier (`dsb st` on aarch64; C shim `smp_mb()` fallback).
-/// Always full-system (never `ishst`) because ASC/AGX observe Normal-NC/WC rings outside ISH.
-#[inline(always)]
-pub(crate) fn dsb_st() {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: architectural full-system store barrier; default asm options act as a compiler
-    // memory barrier.
-    unsafe {
-        core::arch::asm!("dsb st", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    // SAFETY: C shim full memory barrier fallback on non-aarch64 hosts.
-    unsafe {
-        aurora_shim_dsb_sy();
-    }
-}
-
-/// Full-system load synchronization barrier (`dsb ld` on aarch64; C shim `smp_rmb()` fallback).
-#[inline(always)]
-pub(crate) fn dsb_ld() {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: architectural full-system load barrier; default asm options act as a compiler
-    // memory barrier.
-    unsafe {
-        core::arch::asm!("dsb ld", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    // SAFETY: C shim read memory barrier fallback on non-aarch64 hosts.
-    unsafe {
-        aurora_shim_dsb_ld();
-    }
-}
 
 shim_result!(
     fn mbox_check_lifecycle => aurora_shim_mbox_check_lifecycle(

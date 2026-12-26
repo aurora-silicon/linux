@@ -99,6 +99,7 @@ static inline void aurora_clean_range(const void *addr, size_t len)
 	aurora_dsb_sy();
 }
 #else
+static inline void aurora_clean_range_nodsb(const void *addr, size_t len) {}
 static inline void aurora_clean_range(const void *addr, size_t len) {}
 /* Non-ARM64 full barrier fallback. */
 static inline void aurora_dsb_sy(void) { smp_mb(); }
@@ -149,20 +150,11 @@ long aurora_shim_mem_live(void);
 void aurora_shim_fw_free(void *handle);
 void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out);
 void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie);
-void aurora_shim_clean_range(const void *addr, size_t len);
-void aurora_shim_clean_range_nodsb(const void *addr, size_t len);
-void aurora_shim_flush_inval_range(const void *addr, size_t len);
-void aurora_shim_dsb_sy(void);
-void aurora_shim_dsb_ld(void);
 void *aurora_shim_memcg_get(void);
 void aurora_shim_memcg_put(void *memcg);
 void *aurora_shim_memcg_enter(void *memcg);
 void aurora_shim_memcg_leave(void *old);
 void *aurora_shim_memcg_active(void);
-void aurora_shim_tlbi_vmalle1os(void);
-void aurora_shim_tlbi_aside1os(u32 asid);
-void aurora_shim_tlbi_rvae1os_range_nodsb(u32 asid, u64 va, u64 size);
-void aurora_shim_tlbi_pages_nodsb(u32 asid, u64 va, u64 size);
 void aurora_shim_zero_wc(void *ptr, size_t len);
 u64 aurora_shim_sys_ram_bytes(void);
 u64 aurora_shim_available_bytes(void);
