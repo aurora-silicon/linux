@@ -118,6 +118,7 @@ typedef uint64_t u64;
 struct buffer { size_t size; unsigned char *buffer; bool iomem, is_mapped; };
 struct apple_rtkit_ops {
     bool (*syslog_is_debug)(void *, const char *, const char *);
+    void (*syslog_rx)(void *, const char *, const char *);
 };
 struct apple_rtkit {
     void *dev, *cookie;
