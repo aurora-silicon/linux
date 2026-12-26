@@ -294,3 +294,9 @@
 &aop_spmi0 {
 	status = "okay";
 };
+
+/*
+ * SMC rail voltages, currents and powers observed on K116s (in addition to
+ * t6050-hwmon-laptop.dtsi, included via t6050-k114-k116.dtsi).
+ */
+#include "t6050-k116s-hwmon-rails.dtsi"
