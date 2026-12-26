@@ -144,6 +144,7 @@ def build_harness(mutation=None):
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
         'publish_render': extract_item(rt_impl, '    fn publish_render('),
+        'charge': extract_item(rt_impl, '    fn charge('),
         'retire_slot': extract_item(rt_impl, '    fn retire_slot(&self, state: &mut State, slot: usize) {'),
         'retire_render': extract_item(rt_impl, '    fn retire_render(&self, state: &mut State) -> Result {'),
         'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
@@ -170,10 +171,7 @@ def build_harness(mutation=None):
     assert _old_ts in rt_methods['publish_render']
     rt_methods['publish_render'] = rt_methods['publish_render'].replace(
         _old_ts, '        let timestamps = packet.render_timestamp_addresses(index);\n', 1)
-    _old_pub = """            if flight.doomed.is_none() {
-                self.publish_render_stamps(state, &flight);
-            }
-"""
+    _old_pub = '                self.publish_render_stamps(state, &flight);\n'
     assert _old_pub in rt_methods['retire_render_head']
     rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(_old_pub, '', 1)
 
@@ -765,6 +763,9 @@ mod gpu {{
             self.published_mask ^= 1u64 << slot;
         }}
         pub fn retire(&self, _slot: usize) -> Result<bool> {{ Ok(true) }}
+        pub fn stage_times(&self, slot: usize) -> Result<[u64; 2]> {{
+            Ok([slot as u64 + 1, slot as u64 + 2])
+        }}
         pub fn registered(&self, slot: usize) -> Result<bool> {{
             Ok(self.registered_mask & (1u64 << slot) != 0)
         }}
@@ -888,6 +889,7 @@ mod render {{
         pub published_calls: AtomicUsize,
         pub fail_prepare: StdMutex<Option<Error>>,
         pub last_served: AtomicU64,
+        pub charged: StdMutex<Vec<(crate::Engine, [u64; 2])>>,
     }}
     impl QueueRender {{
         pub fn new() -> Arc<Self> {{
@@ -896,7 +898,11 @@ mod render {{
                 published_calls: AtomicUsize::new(0),
                 fail_prepare: StdMutex::new(None),
                 last_served: AtomicU64::new(0),
+                charged: StdMutex::new(Vec::new()),
             }})
+        }}
+        pub fn charge(&self, engine: crate::Engine, times: [u64; 2]) {{
+            self.charged.lock().unwrap().push((engine, times));
         }}
         pub fn last_served(&self) -> u64 {{
             self.last_served.load(Ordering::Relaxed)
@@ -970,6 +976,9 @@ struct GpuVa(u64);
 impl GpuVa {{
     fn get(&self) -> u64 {{ self.0 }}
 }}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Engine {{ Vertex, Fragment, Compute }}
 
 struct Packet {{
     vm: mmu::Vm,
@@ -1191,6 +1200,7 @@ struct Inflight {{
     ordinal: u64,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    stopped: bool,
     _bind: mmu::VmBind,
 }}
 
@@ -1213,6 +1223,7 @@ struct RenderFlight {{
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    ended: [bool; 2],
 }}
 
 

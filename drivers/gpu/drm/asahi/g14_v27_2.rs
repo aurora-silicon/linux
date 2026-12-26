@@ -46,6 +46,7 @@ use crate::{
     gpu::{FirmwareEvent, FRAGMENT, TILER},
     hw, mmu, queue,
     m3::m3_submit::{Command, Packet},
+    usage::Engine,
 };
 
 /// The recovery handshake is the one G16 answers: share its decisions (which phase the host may
@@ -826,6 +827,8 @@ struct Inflight {
     started: Instant<Monotonic>,
     /// Set when the firmware stopped this command: it fails its packet when it leaves the queue.
     doomed: Option<Error>,
+    /// The firmware stopped this very command, not another one of its packet.
+    stopped: bool,
     _bind: mmu::VmBind,
 }
 
@@ -848,6 +851,8 @@ struct RenderFlight {
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    /// The stages (tiler, fragment) that had ended when a recovery doomed the render.
+    ended: [bool; 2],
     publication_error: Option<Error>,
 }
 
@@ -1707,7 +1712,8 @@ impl Runtime {
         // Commit ownership before the firmware can see the new work.
         let flight = Inflight {
             packet: packet.clone(), last, stamp, slot, ordinal,
-            publication_error: None, started: Instant::now(), doomed: None, _bind: bind,
+            publication_error: None, started: Instant::now(), doomed: None, stopped: false,
+            _bind: bind,
         };
         if let Err(err) = state.inflight.push(flight, GFP_KERNEL) {
             drop(submission);
@@ -1807,7 +1813,7 @@ impl Runtime {
             fragment: fs_post.as_ref().map_or(FragmentFlight::Pending(fs_work),
                 |post| FragmentFlight::Published(post.target())),
             started: Instant::now(),
-            doomed: None, publication_error: None,
+            doomed: None, ended: [false; 2], publication_error: None,
         };
         if state.rendering.push_within_capacity(flight).is_err() {
             drop(ta_post);
@@ -1859,6 +1865,17 @@ impl Runtime {
                     g14_v27_2_abi::retired_render_stamps(requested[dm].map(|va| va != 0), written)),
                 Err(err) => dev_err!(self.dev, "GPU: render stamp read failed {:?}\n", err),
             }
+        }
+    }
+
+    /// Charges the retired command in pool slot `slot` to the DRM file that submitted it. The
+    /// file's union needs an engine's commands in the order they started, which is the order of
+    /// its one firmware queue and of their retirement.
+    fn charge(&self, state: &State, packet: &Packet, slot: usize, engine: Engine) {
+        let Some(queue) = packet.render_queue.as_ref() else { return };
+        match state.pool.stage_times(slot) {
+            Ok(times) => queue.charge(engine, times),
+            Err(err) => dev_err!(self.dev, "GPU: stage times not readable {:?}\n", err),
         }
     }
 
@@ -1940,6 +1957,15 @@ impl Runtime {
             }
             if flight.doomed.is_none() {
                 self.publish_render_stamps(state, &flight);
+            }
+            // A stage that ended before a recovery stopped the other one ran all the same.
+            if flight.doomed.is_none() || flight.ended[TILER] {
+                self.charge(state, &flight.packet, flight.slots[TILER], Engine::Vertex);
+            }
+            if flight.ended[FRAGMENT] || (flight.doomed.is_none()
+                && matches!(flight.fragment, FragmentFlight::Published(_)))
+            {
+                self.charge(state, &flight.packet, flight.slots[FRAGMENT], Engine::Fragment);
             }
             self.retire_slot(state, flight.slots[TILER]);
             if matches!(flight.fragment, FragmentFlight::Published(_)) {
@@ -2048,7 +2074,16 @@ impl Runtime {
                     let packet = state.rendering[index].packet.clone();
                     self.reserve_kept(state, &packet)?;
                 }
-                for flight in state.rendering.iter_mut() { flight.doomed.get_or_insert(error); }
+                for flight in state.rendering.iter_mut() {
+                    if flight.doomed.is_none() {
+                        // The firmware writes a stamp only when the stage ends normally. Its
+                        // retired position can follow later, before the render leaves here.
+                        let ended = |dm: usize| state.root.render_queue(dm).1 >= flight.stamps[dm];
+                        let published = matches!(flight.fragment, FragmentFlight::Published(_));
+                        flight.ended = [ended(TILER), published && ended(FRAGMENT)];
+                    }
+                    flight.doomed.get_or_insert(error);
+                }
                 let flight = state.rendering.get(render_index.ok_or(EIO)?).ok_or(EIO)?;
                 latch_guilty(&flight.packet, error);
                 Blamed { owner: flight.packet.owner,
@@ -2064,6 +2099,7 @@ impl Runtime {
                 let owned = |f: &&mut Inflight| Arc::ptr_eq(&f.packet, &packet);
                 for flight in state.inflight.iter_mut().filter(owned) {
                     flight.doomed.get_or_insert(error);
+                    flight.stopped |= flight.ordinal == stopped;
                 }
                 latch_guilty(&packet, error);
                 Blamed { owner: packet.owner, stamps: [stamp, state.queue_stamp()],
@@ -2506,6 +2542,9 @@ impl Runtime {
                     // queue order, so a backlog of slow commands is progress, not a hang.
                     if let Some(next) = state.inflight.first_mut() {
                         next.started = Instant::now();
+                    }
+                    if !done.stopped {
+                        self.charge(state, &done.packet, done.slot, Engine::Compute);
                     }
                     self.retire_slot(state, done.slot);
                     if let Some(err) = done.doomed {
@@ -3214,9 +3253,11 @@ impl gpu::Gpu for Backend {
     }
     fn new_queue(&self, vm: mmu::Vm, ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
         ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>, priority: u32,
-        usc_exec_base: u64, _usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
-        let render = Arc::new(render::QueueRender::new(self.graph.clone(), ualloc, ualloc_priv.clone())?,
-                              GFP_KERNEL)?;
+        usc_exec_base: u64, usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
+        let render = Arc::new(
+            render::QueueRender::new(self.graph.clone(), ualloc, ualloc_priv.clone(), usage)?,
+            GFP_KERNEL,
+        )?;
         // One single-runqueue scheduler per logical queue, matching G15/G16: avoids cross-queue
         // drm_sched starvation and pending_list HoL-blocking while Runtime::pick_pending handles
         // priority ordering with aging.
