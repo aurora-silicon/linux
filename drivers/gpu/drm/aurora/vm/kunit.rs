@@ -1,0 +1,1058 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! KUnit tests for VM_BIND batching and Classic SCS mappings.
+
+use super::*;
+
+#[kernel::macros::kunit_tests(aurora_vm_bind_batch)]
+mod tests {
+    use super::{
+        coalesce_va_ranges, downgrade_cached_range_spans, next_disjoint_run, reclaim_bind_batch_pt,
+        tlbi_bind_batch, BindBreaks, Mappings, TlbiSpans, VmMapping, DISJOINT_RUN_UNORDERED_CAP,
+        MAX_COALESCED_TLBI_RANGES,
+    };
+    use crate::chip::PAGE_SIZE;
+    use crate::uat::{
+        encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, L1_SHIFT, L2_SHIFT,
+        PTE_ADDR_MASK,
+    };
+    use core::sync::atomic::Ordering;
+    use kernel::prelude::*;
+    use kernel::uapi;
+
+    const PG: u64 = PAGE_SIZE as u64;
+    const VM_RO: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
+    const VM_RW: u32 = VM_RO | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+
+    fn make_op(op: u32, va: u64, size: u64) -> uapi::drm_aurora_vm_bind_op {
+        uapi::drm_aurora_vm_bind_op {
+            op,
+            prot: VM_RW,
+            va,
+            size,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_coalesce_va_ranges() {
+        let mut out = [(0u64, 0u64); MAX_COALESCED_TLBI_RANGES];
+
+        /* Empty and all-zero-size inputs produce zero spans. */
+        assert_eq!(coalesce_va_ranges([], &mut out), 0);
+        assert_eq!(
+            coalesce_va_ranges([(0x10_0000_0000, 0), (0x20_0000_0000, 0)], &mut out),
+            0
+        );
+
+        /* Single range. */
+        assert_eq!(coalesce_va_ranges([(0x1_0000_0000, 2 * PG)], &mut out), 1);
+        assert_eq!(out[0], (0x1_0000_0000, 0x1_0000_0000 + 2 * PG));
+
+        /* 16 adjacent pages coalesce into 1 span. */
+        let base = 0x10_0000_0000u64;
+        let adj: [(u64, u64); 16] = core::array::from_fn(|i| (base + (i as u64) * PG, PG));
+        assert_eq!(coalesce_va_ranges(adj, &mut out), 1);
+        assert_eq!(out[0], (base, base + 16 * PG));
+
+        /* Unsorted / reverse adjacent ranges coalesce into 1 span. */
+        let rev: [(u64, u64); 16] =
+            core::array::from_fn(|i| (base + ((15 - i) as u64) * PG, PG));
+        assert_eq!(coalesce_va_ranges(rev, &mut out), 1);
+        assert_eq!(out[0], (base, base + 16 * PG));
+
+        /* Overlapping ranges merge into one span. */
+        let ov = [
+            (base + 2 * PG, 3 * PG),
+            (base, 3 * PG),
+            (base + 4 * PG, 2 * PG),
+        ];
+        assert_eq!(coalesce_va_ranges(ov, &mut out), 1);
+        assert_eq!(out[0], (base, base + 6 * PG));
+
+        /* Nested / contained ranges (outer first, shorter-first same start, longer-first same start). */
+        let nested = [
+            (base, 8 * PG),
+            (base + 2 * PG, 2 * PG),
+            (base, 3 * PG),
+            (base, 10 * PG),
+            (base, PG),
+        ];
+        assert_eq!(coalesce_va_ranges(nested, &mut out), 1);
+        assert_eq!(out[0], (base, base + 10 * PG));
+
+        /* Duplicate ranges collapse to 1 span. */
+        let dups = [(base, 4 * PG), (base, 4 * PG), (base, 4 * PG)];
+        assert_eq!(coalesce_va_ranges(dups, &mut out), 1);
+        assert_eq!(out[0], (base, base + 4 * PG));
+
+        /* Disjoint ranges stay separate and sorted; zero-size entries are skipped. */
+        let disjoint = [
+            (base + 10 * PG, PG),
+            (base + 5 * PG, 0),
+            (base, 2 * PG),
+            (base + 4 * PG, PG),
+            (base + 5 * PG, PG),
+        ];
+        assert_eq!(coalesce_va_ranges(disjoint, &mut out), 3);
+        assert_eq!(
+            &out[..3],
+            &[
+                (base, base + 2 * PG),
+                (base + 4 * PG, base + 6 * PG),
+                (base + 10 * PG, base + 11 * PG),
+            ]
+        );
+
+        /* u64::MAX saturating boundary: saturating intervals merge cleanly; (u64::MAX, >0) is skipped. */
+        let sat = [
+            (u64::MAX, PG),
+            (u64::MAX - PG, 2 * PG),
+            (u64::MAX - 2 * PG, PG),
+        ];
+        assert_eq!(coalesce_va_ranges(sat, &mut out), 1);
+        assert_eq!(out[0], (u64::MAX - 2 * PG, u64::MAX));
+        assert_eq!(coalesce_va_ranges([(u64::MAX, PG)], &mut out), 0);
+    }
+
+    #[test]
+    fn test_bind_batch_tlbi_coalescing() -> Result {
+        let spec = crate::chip::lookup_by_id(0x6041).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), spec)?;
+        let base = 0x10_0000_0000u64;
+        let op_zero = uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO;
+
+        /* 16 adjacent sparse-bind ops coalesce into a single range TLBI under 1 barrier pair. */
+        let mut adj_ops = KVec::with_capacity(64, GFP_KERNEL)?;
+        for i in 0..16u64 {
+            adj_ops.push((make_op(op_zero, base + i * PG, PG), None), GFP_KERNEL)?;
+        }
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        tlbi_bind_batch(&uat, 2, &adj_ops, 16, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
+
+        /* 64 adjacent ops (> MAX_COALESCED_TLBI_RANGES) still coalesce online into 1 range TLBI
+         * with zero ASID flushes. */
+        for i in 16..64u64 {
+            adj_ops.push((make_op(op_zero, base + i * PG, PG), None), GFP_KERNEL)?;
+        }
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        tlbi_bind_batch(&uat, 2, &adj_ops, 64, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
+
+        /* Two disjoint runs of 8 adjacent ops issue 2 range TLBIs under ONE barrier pair. */
+        let mut split_ops = KVec::with_capacity(16, GFP_KERNEL)?;
+        for i in 0..16u64 {
+            let va = if i < 8 {
+                base + i * PG
+            } else {
+                base + 64 * PG + (i - 8) * PG
+            };
+            split_ops.push((make_op(op_zero, va, PG), None), GFP_KERNEL)?;
+        }
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        tlbi_bind_batch(&uat, 2, &split_ops, 16, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 2);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
+
+        /* 256 sparse-tile ops across 16 disjoint rows (16 adjacent 64 KiB tiles/row = 1024 pages)
+         * coalesce to 16 range TLBIs under ONE barrier pair with zero ASID flushes. */
+        let mut tiled_ops = KVec::with_capacity(256, GFP_KERNEL)?;
+        for row in 0..16u64 {
+            let row_base = base + row * 256 * PG;
+            for col in 0..16u64 {
+                let op = make_op(op_zero, row_base + col * 4 * PG, 4 * PG);
+                tiled_ops.push((op, None), GFP_KERNEL)?;
+            }
+        }
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        tlbi_bind_batch(&uat, 2, &tiled_ops, 1024, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 16);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
+
+        /* Unbound VM (asid == 0) skips TLBI completely. */
+        let before = uat.tlbi_count.load(Ordering::Relaxed);
+        tlbi_bind_batch(&uat, 0, &split_ops, 16, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 0);
+
+        /* Reclaimed L2, >2048 pages, or >MAX_COALESCED_TLBI_RANGES disjoint spans fall back to
+         * one ASID TLBI. */
+        let (c0, a0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+        );
+        tlbi_bind_batch(&uat, 2, &split_ops, 16, true);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 1);
+
+        let (c0, a0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+        );
+        tlbi_bind_batch(&uat, 2, &split_ops, 2049, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 1);
+
+        let mut many_disjoint = KVec::with_capacity(MAX_COALESCED_TLBI_RANGES + 1, GFP_KERNEL)?;
+        for i in 0..=(MAX_COALESCED_TLBI_RANGES as u64) {
+            many_disjoint.push((make_op(op_zero, base + i * 2 * PG, PG), None), GFP_KERNEL)?;
+        }
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        tlbi_bind_batch(&uat, 2, &many_disjoint, (MAX_COALESCED_TLBI_RANGES + 1) as u64, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 1);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
+
+        /* CHIP_F_PAGE_TLBI (G16S / 0x6040): 2048 combined pages across 2 spans stay range-targeted
+         * under 1 barrier pair; 2049 combined pages fall back to 1 ASID flush. */
+        let page_spec = crate::chip::lookup_by_id(0x6040).ok_or(ENODEV)?;
+        let page_uat = Uat::new(core::ptr::null_mut(), page_spec)?;
+        let (c0, a0, b0) = (
+            page_uat.tlbi_count.load(Ordering::Relaxed),
+            page_uat.tlbi_asid_count.load(Ordering::Relaxed),
+            page_uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        page_uat.tlbi_ranges(
+            2,
+            &[
+                (base, base + 1024 * PG),
+                (base + 4096 * PG, base + 5120 * PG),
+            ],
+        );
+        assert_eq!(page_uat.tlbi_count.load(Ordering::Relaxed) - c0, 2);
+        assert_eq!(page_uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(page_uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
+
+        let (c0, a0) = (
+            page_uat.tlbi_count.load(Ordering::Relaxed),
+            page_uat.tlbi_asid_count.load(Ordering::Relaxed),
+        );
+        page_uat.tlbi_ranges(
+            2,
+            &[
+                (base, base + 1024 * PG),
+                (base + 4096 * PG, base + 5121 * PG),
+            ],
+        );
+        assert_eq!(page_uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(page_uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_tlbi_spans_online_coalescing_and_overflow() {
+        let base = 0x10_0000_0000u64;
+        let mut s = TlbiSpans::new();
+        assert!(s.is_empty());
+        assert!(!s.overflowed());
+        assert!(!s.overlaps(base, PG));
+
+        /* Fill to exact capacity with disjoint 1-page spans separated by 1-page gaps. */
+        for i in 0..(MAX_COALESCED_TLBI_RANGES as u64) {
+            s.insert(base + i * 2 * PG, PG);
+        }
+        assert!(!s.overflowed());
+        assert_eq!(s.as_slice().len(), MAX_COALESCED_TLBI_RANGES);
+
+        /* Bridging two adjacent spans when already at capacity shrinks len without overflowing. */
+        s.insert(base + PG, PG);
+        assert!(!s.overflowed());
+        assert_eq!(s.as_slice().len(), MAX_COALESCED_TLBI_RANGES - 1);
+        assert_eq!(s.as_slice()[0], (base, base + 3 * PG));
+        assert!(s.overlaps(base + 2 * PG, PG));
+        assert!(!s.overlaps(base + 3 * PG, PG));
+
+        /* Adding two more disjoint spans overflows fail-closed; overlaps() returns true for any
+         * non-empty range and merge_from propagates overflow. */
+        let far = base + 0x1_0000_0000;
+        s.insert(far, PG);
+        assert!(!s.overflowed());
+        s.insert(far + 2 * PG, PG);
+        assert!(s.overflowed());
+        assert!(!s.is_empty());
+        assert!(s.overlaps(0x20_0000_0000, PG));
+        assert!(!s.overlaps(0x20_0000_0000, 0));
+
+        let mut dst = TlbiSpans::new();
+        dst.merge_from(&s);
+        assert!(dst.overflowed());
+    }
+
+    #[test]
+    fn test_next_disjoint_run_partitioning() -> Result {
+        let base = 0x10_0000_0000u64;
+        let op_map = uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO;
+        let op_unmap = uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP;
+
+        /* 128 monotone increasing ops form a single run (no unordered cap). */
+        let mut inc = KVec::with_capacity(128, GFP_KERNEL)?;
+        for i in 0..128u64 {
+            inc.push((make_op(op_map, base + i * PG, PG), None), GFP_KERNEL)?;
+        }
+        assert_eq!(next_disjoint_run(&inc, 0), 128);
+
+        /* 128 monotone decreasing ops also form a single run. */
+        let mut dec = KVec::with_capacity(128, GFP_KERNEL)?;
+        for i in 0..128u64 {
+            dec.push((make_op(op_map, base + (127 - i) * PG, PG), None), GFP_KERNEL)?;
+        }
+        assert_eq!(next_disjoint_run(&dec, 0), 128);
+
+        /* Overlapping [UNMAP A, MAP A] splits into two 1-op runs. */
+        let ov_same = [
+            (make_op(op_unmap, base, 2 * PG), None),
+            (make_op(op_map, base, 2 * PG), None),
+        ];
+        assert_eq!(next_disjoint_run(&ov_same, 0), 1);
+        assert_eq!(next_disjoint_run(&ov_same, 1), 2);
+
+        /* Partial overlap splits strictly before the colliding op. */
+        let ov_part = [
+            (make_op(op_map, base, 2 * PG), None),
+            (make_op(op_map, base + 4 * PG, 2 * PG), None),
+            (make_op(op_map, base + PG, 2 * PG), None),
+        ];
+        assert_eq!(next_disjoint_run(&ov_part, 0), 2);
+        assert_eq!(next_disjoint_run(&ov_part, 2), 3);
+
+        /* Out-of-order disjoint sequence caps at DISJOINT_RUN_UNORDERED_CAP so partitioning stays
+         * O(N) while still batching large unordered runs. */
+        let n = DISJOINT_RUN_UNORDERED_CAP + 8;
+        let mut unord = KVec::with_capacity(n, GFP_KERNEL)?;
+        unord.push((make_op(op_map, base + 1000 * PG, PG), None), GFP_KERNEL)?;
+        for i in 1..n {
+            let va = if i % 2 == 1 {
+                base + (i as u64) * 2 * PG
+            } else {
+                base + (500 - i as u64) * 2 * PG
+            };
+            unord.push((make_op(op_map, va, PG), None), GFP_KERNEL)?;
+        }
+        assert_eq!(next_disjoint_run(&unord, 0), DISJOINT_RUN_UNORDERED_CAP);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_downgrade_cached_spans_avoids_bounding_box_asid_flush() -> Result {
+        let spec = crate::chip::lookup_by_id(0x6041).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), spec)?;
+        let mut pt = PgTable::new_user(core::ptr::null_mut())?;
+        let mut maps = Mappings::new();
+        maps.reserve(4, GFP_KERNEL)?;
+
+        let cached = VM_RW | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        let va0 = 0x10_0000_0000u64;
+        /* Separated by 64 MiB (4096 pages > 2048 range-TLBI threshold). */
+        let va1 = va0 + 4096 * PG;
+        pt.prepare(va0, 4 * PG)?;
+        pt.prepare(va1, 4 * PG)?;
+        pt.write_user(va0, 4 * PG, cached, |i| 0x4000_0000 + (i as u64) * PG);
+        pt.write_user(va1, 4 * PG, cached, |i| 0x5000_0000 + (i as u64) * PG);
+        maps.insert(
+            va0,
+            VmMapping {
+                size: 4 * PG,
+                bo_offset: 0,
+                prot: cached,
+                single_page: false,
+                evicted: false,
+                _bo: None,
+            },
+        );
+        maps.insert(
+            va1,
+            VmMapping {
+                size: 4 * PG,
+                bo_offset: 0,
+                prot: cached,
+                single_page: false,
+                evicted: false,
+                _bo: None,
+            },
+        );
+
+        let mut spans = TlbiSpans::new();
+        downgrade_cached_range_spans(&mut pt, &mut maps, va0, 4 * PG, &mut spans);
+        downgrade_cached_range_spans(&mut pt, &mut maps, va1, 4 * PG, &mut spans);
+        assert!(!spans.overflowed());
+        assert_eq!(
+            spans.as_slice(),
+            &[(va0, va0 + 4 * PG), (va1, va1 + 4 * PG)]
+        );
+
+        /* Dispatching the two disjoint spans issues 2 range TLBIs under 1 barrier pair and
+         * ZERO ASID flushes (a 64 MiB bounding box would have flushed the full ASID). */
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        uat.tlbi_ranges(2, spans.as_slice());
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 2);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
+
+        let _ = pt.unmap_range(va0, 4 * PG);
+        let _ = pt.unmap_range(va1, 4 * PG);
+        PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
+        Ok(())
+    }
+
+    #[test]
+    fn test_bind_breaks_disjoint_run_and_cross_run_overlap() -> Result {
+        let mut pt = PgTable::new_user(core::ptr::null_mut())?;
+        let base = 0x10_0000_0000u64;
+
+        /* 1. 16 contiguous overwrites in one disjoint run collapse into 1 BBM span. */
+        pt.prepare(base, 16 * PG)?;
+        pt.write_user(base, 16 * PG, VM_RW, |i| 0x4000_0000 + (i as u64) * PG);
+        let mut brk = BindBreaks::default();
+        let mut make = TlbiSpans::new();
+        let mut flush = false;
+        for i in 0..16u64 {
+            brk.break_op(&mut pt, base + i * PG, PG, false, &mut make, &mut flush);
+        }
+        brk.finish_break_run(&mut make, flush);
+        assert_eq!(make.as_slice(), &[(base, base + 16 * PG)]);
+        assert!(!brk.has_pending());
+
+        /* 2. Disjoint UNMAP A + MAP B keeps A pending and flushes only B in make_breaks. */
+        pt.write_user(base, 4 * PG, VM_RW, |i| 0x5000_0000 + (i as u64) * PG);
+        let va_a = base;
+        let va_b = base + 2 * PG;
+        let mut make = TlbiSpans::new();
+        let mut flush = false;
+        brk.break_op(&mut pt, va_a, PG, true, &mut make, &mut flush);
+        brk.break_op(&mut pt, va_b, PG, false, &mut make, &mut flush);
+        brk.finish_break_run(&mut make, flush);
+        assert_eq!(make.as_slice(), &[(va_b, va_b + PG)]);
+        assert!(brk.has_pending());
+
+        /* 3. Subsequent run MAP A sees clear_range == 0 (already cleared by Run 1), but
+         * pending_unmaps.overlaps(va_a) folds A into make_breaks and clears pending_unmaps. */
+        let mut make = TlbiSpans::new();
+        let mut flush = false;
+        brk.break_op(&mut pt, va_a, PG, false, &mut make, &mut flush);
+        brk.finish_break_run(&mut make, flush);
+        assert_eq!(make.as_slice(), &[(va_a, va_a + PG)]);
+        assert!(!brk.has_pending());
+
+        /* 4. Overflowed pending_unmaps (> MAX_COALESCED_TLBI_RANGES disjoint UNMAPs) followed by
+         * any MAP fails closed into make_breaks.overflowed() and clears pending_unmaps. */
+        let unmap_base = base + 64 * PG;
+        let span_pages = (MAX_COALESCED_TLBI_RANGES as u64 + 1) * 2;
+        pt.prepare(unmap_base, span_pages * PG)?;
+        pt.write_user(unmap_base, span_pages * PG, VM_RW, |i| 0x6000_0000 + (i as u64) * PG);
+        let mut make = TlbiSpans::new();
+        let mut flush = false;
+        for i in 0..=(MAX_COALESCED_TLBI_RANGES as u64) {
+            brk.break_op(&mut pt, unmap_base + i * 2 * PG, PG, true, &mut make, &mut flush);
+        }
+        brk.finish_break_run(&mut make, flush);
+        assert!(make.is_empty());
+        assert!(brk.has_pending());
+
+        let mut make = TlbiSpans::new();
+        let mut flush = false;
+        brk.break_op(&mut pt, base + 8 * PG, PG, false, &mut make, &mut flush);
+        brk.finish_break_run(&mut make, flush);
+        assert!(make.overflowed());
+        assert!(!brk.has_pending());
+
+        let _ = pt.unmap_range(base, 16 * PG);
+        let _ = pt.unmap_range(unmap_base, span_pages * PG);
+        PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
+        Ok(())
+    }
+
+    #[test]
+    fn test_bind_batch_reclaim_policy() -> Result {
+        const SLOT: u64 = 1 << L2_SHIFT;
+        const L1_SPAN: u64 = 1 << L1_SHIFT;
+        let p = core::ptr::null_mut();
+
+        let mut pt = PgTable::new_user(p)?;
+        let base_pages = pt.pt_pages;
+
+        let va_a = L1_SPAN;
+        let va_b = L1_SPAN + SLOT;
+        let va_c = 2 * L1_SPAN;
+        let va_z = 3 * L1_SPAN;
+        let va_s = 3 * L1_SPAN + SLOT;
+
+        let zero_pte = encode_user_pte(0x4000_0000, VM_RO);
+        let scratch_pte = encode_user_pte(0x4000_4000, VM_RW);
+
+        /* 1. Successful pure-MAP batch (MAP, MAP_SINGLE_PAGE, MAP_ZERO, MAP_SCRATCH): no reclaim. */
+        pt.prepare(va_a, 2 * PG)?;
+        pt.prepare(va_b, PG)?;
+        pt.prepare(va_c, PG)?;
+        pt.prepare_const(va_z, PG, CONST_ZERO, zero_pte)?;
+        pt.prepare_const(va_s, SLOT, CONST_SCRATCH, scratch_pte)?;
+        pt.write_user(va_a, 2 * PG, VM_RW, |i| 0x5000_0000 + (i as u64) * PG);
+        pt.write_user(va_b, PG, VM_RW, |_| 0x5001_0000);
+        pt.write_user(va_c, PG, VM_RW, |_| 0x5002_0000);
+        pt.write_const(va_z, PG, CONST_ZERO);
+        pt.write_const(va_s, SLOT, CONST_SCRATCH);
+
+        let map_ops = [
+            (
+                make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP, va_a, 2 * PG),
+                None,
+            ),
+            (
+                make_op(
+                    uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE,
+                    va_b,
+                    PG,
+                ),
+                None,
+            ),
+            (
+                make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP, va_c, PG),
+                None,
+            ),
+            (
+                make_op(
+                    uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO,
+                    va_z,
+                    PG,
+                ),
+                None,
+            ),
+            (
+                make_op(
+                    uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH,
+                    va_s,
+                    SLOT,
+                ),
+                None,
+            ),
+        ];
+        assert!(!reclaim_bind_batch_pt(&mut pt, &map_ops, false));
+        assert!(pt.take_freed_pt().is_empty());
+        assert_eq!(pt.lookup(va_a) & PTE_ADDR_MASK, 0x5000_0000);
+        assert_eq!(pt.lookup(va_b) & PTE_ADDR_MASK, 0x5001_0000);
+        assert_eq!(pt.lookup(va_c) & PTE_ADDR_MASK, 0x5002_0000);
+
+        /* 2. Mixed UNMAP + MAP batch: reclaims emptied L3 (va_a) while keeping L2[1] for va_b,
+         *    and reclaims both L3 and L2[2] for va_c. */
+        assert_eq!(pt.clear_range(va_a, 2 * PG), 2);
+        assert_eq!(pt.clear_range(va_b, PG), 1);
+        pt.write_user(va_b, PG, VM_RW, |_| 0x6000_0000);
+        assert_eq!(pt.clear_range(va_c, PG), 1);
+
+        let mixed_ops = [
+            (
+                make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP, va_a, 2 * PG),
+                None,
+            ),
+            (
+                make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP, va_b, PG),
+                None,
+            ),
+            (
+                make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP, va_c, PG),
+                None,
+            ),
+        ];
+        assert!(reclaim_bind_batch_pt(&mut pt, &mixed_ops, false));
+        let freed = pt.take_freed_pt();
+        assert_eq!(freed.len(), 3);
+        assert_eq!(pt.l3_dma_of(va_a), 0);
+        assert_ne!(pt.l2_dma(1), 0);
+        assert_eq!(pt.lookup(va_b) & PTE_ADDR_MASK, 0x6000_0000);
+        assert_eq!(pt.l2_dma(2), 0);
+        PgTable::free_pt_pages(p, freed);
+
+        /* Clean up remaining mappings before rollback check. */
+        assert_eq!(pt.unmap_range(va_b, PG), 1);
+        assert_eq!(pt.unmap_range(va_z, PG), 1);
+        assert_eq!(pt.unmap_range(va_s, SLOT), 2048);
+        PgTable::free_pt_pages(p, pt.take_freed_pt());
+        /* Only L1 + the two shared constant L3 tables remain. */
+        let clean_pages = pt.pt_pages;
+        assert_eq!(clean_pages, base_pages + 2);
+
+        /* 3. Rollback on apply_batch error: prepared tables for MAP-only ops are reclaimed. */
+        let va_err = 4 * L1_SPAN;
+        pt.prepare(va_err, 2 * PG)?;
+        assert_eq!(pt.pt_pages, clean_pages + 2);
+        let err_ops = [(
+            make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP, va_err, 2 * PG),
+            None,
+        )];
+        assert!(reclaim_bind_batch_pt(&mut pt, &err_ops, true));
+        let freed = pt.take_freed_pt();
+        assert_eq!(freed.len(), 2);
+        assert_eq!(pt.pt_pages, clean_pages);
+        assert_eq!(pt.l2_dma(4), 0);
+        PgTable::free_pt_pages(p, freed);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ts_vmap_cache() -> Result {
+        use super::{TsVmapCache, TsVmapEntry, MAX_TS_VMAPS};
+
+        let mut cache: TsVmapCache<u32> = TsVmapCache::new_preallocated()?;
+        let base = 0x10_0000_0000u64;
+
+        /* Normal mapping: exact bounds, interior lookup, and BO size guard. */
+        let (chosen, ev) = cache.insert(TsVmapEntry {
+            va_start: base,
+            va_end: base + 2 * PG,
+            bo_offset: PG,
+            bo_size: 2 * PAGE_SIZE,
+            single_page: false,
+            bo_key: 100,
+            vmap: 1,
+        });
+        assert_eq!(chosen, 1);
+        assert_eq!(ev, None);
+        assert_eq!(cache.lookup(base), Some((1, PAGE_SIZE)));
+        assert_eq!(cache.lookup(base + PG - 8), Some((1, 2 * PAGE_SIZE - 8)));
+        /* Exceeds bo_size (bo_offset + PG = 2 * PAGE_SIZE). */
+        assert_eq!(cache.lookup(base + PG), None);
+        /* Exceeds va_end. */
+        assert_eq!(cache.lookup(base + 2 * PG - 4), None);
+
+        /* Single-page mapping: wraps within 16 KiB page and rejects straddling a page boundary. */
+        let sp_va = base + 16 * PG;
+        let (chosen, ev) = cache.insert(TsVmapEntry {
+            va_start: sp_va,
+            va_end: sp_va + 4 * PG,
+            bo_offset: 0,
+            bo_size: PAGE_SIZE,
+            single_page: true,
+            bo_key: 101,
+            vmap: 2,
+        });
+        assert_eq!(chosen, 2);
+        assert_eq!(ev, None);
+        assert_eq!(cache.lookup(sp_va + 2 * PG + 16), Some((2, 16)));
+        assert_eq!(cache.lookup(sp_va + PG - 8), Some((2, PAGE_SIZE - 8)));
+        assert_eq!(cache.lookup(sp_va + PG - 4), None);
+
+        /* Duplicate insert returns existing entry and yields duplicate as evicted. */
+        let (chosen, ev) = cache.insert(TsVmapEntry {
+            va_start: sp_va,
+            va_end: sp_va + 4 * PG,
+            bo_offset: 0,
+            bo_size: PAGE_SIZE,
+            single_page: true,
+            bo_key: 101,
+            vmap: 99,
+        });
+        assert_eq!(chosen, 2);
+        assert_eq!(ev, Some(99));
+
+        /* Fill to MAX_TS_VMAPS and verify LRU eviction preserves a recently hit entry. */
+        for i in 2..MAX_TS_VMAPS {
+            let va = base + ((i as u64 + 1) * 32) * PG;
+            let (_, ev) = cache.insert(TsVmapEntry {
+                va_start: va,
+                va_end: va + PG,
+                bo_offset: 0,
+                bo_size: PAGE_SIZE,
+                single_page: false,
+                bo_key: 100 + i,
+                vmap: (i + 1) as u32,
+            });
+            assert_eq!(ev, None);
+        }
+        /* Touch entry 1 (originally oldest) so entry 2 becomes LRU. */
+        assert_eq!(cache.lookup(base), Some((1, PAGE_SIZE)));
+        let overflow_va = base + 0x1000 * PG;
+        let (chosen, ev) = cache.insert(TsVmapEntry {
+            va_start: overflow_va,
+            va_end: overflow_va + PG,
+            bo_offset: 0,
+            bo_size: PAGE_SIZE,
+            single_page: false,
+            bo_key: 200,
+            vmap: 200,
+        });
+        assert_eq!(chosen, 200);
+        assert_eq!(ev, Some(2));
+        assert_eq!(cache.lookup(sp_va), None);
+        assert_eq!(cache.lookup(base), Some((1, PAGE_SIZE)));
+
+        /* VA-overlap eviction leaves disjoint entries intact and moves evicted into `out`. */
+        let mut out = [None; MAX_TS_VMAPS];
+        let evicted_n = cache.evict_matching(
+            |e| (base + PG) < e.va_end && (base + 2 * PG) > e.va_start,
+            &mut out,
+        );
+        assert_eq!(evicted_n, 1);
+        assert_eq!(out[0], Some(1));
+        assert_eq!(cache.lookup(base), None);
+        assert_eq!(cache.lookup(overflow_va), Some((200, 0)));
+
+        /* clear_into drains remaining entries without losing any. */
+        let mut drained = [None; MAX_TS_VMAPS];
+        let rem = cache.clear_into(&mut drained);
+        assert_eq!(rem, MAX_TS_VMAPS - 1);
+        assert_eq!(cache.lookup(overflow_va), None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_pt_prealloc_and_noalloc_reclaim() -> Result {
+        use super::reclaim_bind_batch_pt_noalloc;
+        use crate::uat::{PtAllocNeed, PtPrealloc, PTE_GPU_SHARED_RW};
+
+        const SLOT: u64 = 1 << L2_SHIFT;
+        const L1_SPAN: u64 = 1 << L1_SHIFT;
+        let p = core::ptr::null_mut();
+
+        let mut pt = PgTable::new_user(p)?;
+        let base_pages = pt.pt_pages;
+        let mut pre = PtPrealloc::new(p, true, true);
+
+        let va_map = L1_SPAN;
+        let va_zero = 2 * L1_SPAN;
+        let zero_pte = encode_user_pte(0x4000_0000, VM_RO);
+
+        /* 1. Preallocate for MAP + whole-slot MAP_ZERO + partial UNMAP splitting MAP_ZERO. */
+        let mut need = PtAllocNeed::default();
+        let mut seen_l1 = 0u64;
+        let mut seen_const = [false; 2];
+        pt.inspect_prepare(va_map, 2 * PG, true, &mut seen_l1, &mut need)?;
+        pt.inspect_prepare_const(
+            va_zero,
+            SLOT,
+            CONST_ZERO,
+            zero_pte,
+            &mut seen_l1,
+            &mut seen_const,
+            &mut need,
+        )?;
+        pt.inspect_prepare_clear(va_zero, PG, true, &mut seen_l1, &mut need)?;
+        need.freed_pt = need.freed_pt.saturating_add(need.pages);
+        pre.reserve(need)?;
+
+        pt.attach_freed_pt_buf(&mut pre.freed_pt);
+        pt.prepare_from(va_map, 2 * PG, &mut pre)?;
+        pt.prepare_const_from(va_zero, SLOT, CONST_ZERO, zero_pte, &mut pre)?;
+        pt.prepare_clear_from(va_zero, PG, true, &mut pre)?;
+        pt.write_user(va_map, 2 * PG, VM_RW, |i| 0x5000_0000 + (i as u64) * PG);
+        pt.write_const(va_zero, SLOT, CONST_ZERO);
+        assert_eq!(pt.clear_range(va_zero, PG), 1);
+        assert_eq!(pt.lookup(va_zero), 0);
+        assert_eq!(pt.lookup(va_zero + PG) & PTE_ADDR_MASK, 0x4000_0000);
+        assert_eq!(pt.lookup(va_map) & PTE_ADDR_MASK, 0x5000_0000);
+
+        /* 2. Full UNMAP of both ranges using zero-alloc reclaim into pre-reserved freed_pt. */
+        let mut unmap_need = PtAllocNeed::default();
+        pt.inspect_reclaim(va_map, 2 * PG, &mut unmap_need);
+        pt.inspect_reclaim(va_zero, SLOT, &mut unmap_need);
+        pre.reserve(unmap_need)?;
+        pt.attach_freed_pt_buf(&mut pre.freed_pt);
+
+        assert_eq!(pt.clear_range(va_map, 2 * PG), 2);
+        assert_eq!(pt.clear_range(va_zero + PG, SLOT - PG), 2047);
+        let unmap_ops = [
+            (
+                make_op(
+                    uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP,
+                    va_map,
+                    2 * PG,
+                ),
+                None,
+            ),
+            (
+                make_op(
+                    uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP,
+                    va_zero,
+                    SLOT,
+                ),
+                None,
+            ),
+        ];
+        assert!(reclaim_bind_batch_pt_noalloc(&mut pt, &unmap_ops, false));
+        let freed = pt.take_freed_pt();
+        assert_eq!(freed.len(), 4);
+        assert_eq!(pt.l2_dma(1), 0);
+        assert_eq!(pt.l2_dma(2), 0);
+        /* Only L1 + the constant ZERO L3 table remain. */
+        assert_eq!(pt.pt_pages, base_pages + 1);
+        PgTable::free_pt_pages(p, freed);
+
+        /* 3. map_fw_pages_from + absorb_prealloc_spare. */
+        let fw_va = 3 * L1_SPAN;
+        let fw_pages = [0x6000_0000u64, 0x6000_4000u64];
+        let mut fw_need = PtAllocNeed::default();
+        let mut fw_l1 = 0u64;
+        pt.inspect_prepare(fw_va, 2 * PG, true, &mut fw_l1, &mut fw_need)?;
+        fw_need.pages += 1; /* Extra clean page to verify spare absorption. */
+        pre.reserve(fw_need)?;
+        pt.map_fw_pages_from(fw_va, &fw_pages, PTE_GPU_SHARED_RW, &mut pre)?;
+        pt.absorb_prealloc_spare(&mut pre);
+        assert!(pt.spare_pages() >= 1);
+        assert_eq!(pt.lookup(fw_va) & PTE_ADDR_MASK, 0x6000_0000);
+        assert_eq!(pt.lookup(fw_va + PG) & PTE_ADDR_MASK, 0x6000_4000);
+        assert_eq!(pt.unmap_range(fw_va, 2 * PG), 2);
+        PgTable::free_pt_pages(p, pt.take_freed_pt());
+        let _ = pt.drain_spare();
+        drop(pre);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_mappings_displace_fast_and_overflow() -> Result {
+        use super::{Mappings, VmMapping};
+        use core::cell::Cell;
+
+        let p = core::ptr::null_mut();
+        let mut pt = PgTable::new_user(p)?;
+        let mut mappings = Mappings::with_spare_capacity(16, GFP_KERNEL)?;
+        let scratch = 0x7000_0000u64;
+        let vm_cached = VM_RW | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        let base = 1u64 << L1_SHIFT;
+
+        /* Insert 10 cached mappings (keyed by bo_offset == 0x4000 for selected, 0 for other)
+         * plus 2 fast-path mappings (bo_offset == 0x8000). */
+        mappings.reserve(13, GFP_KERNEL)?;
+        for i in 0..10u64 {
+            let va = base + i * 2 * PG;
+            pt.prepare(va, PG)?;
+            pt.write_user(va, PG, vm_cached, |_| 0x5000_0000 + i * PG);
+            mappings.insert(
+                va,
+                VmMapping {
+                    size: PG,
+                    bo_offset: 0x4000,
+                    prot: vm_cached,
+                    single_page: false,
+                    evicted: false,
+                    _bo: None,
+                },
+            );
+        }
+        for i in 0..2u64 {
+            let va = base + (20 + i * 2) * PG;
+            pt.prepare(va, PG)?;
+            pt.write_user(va, PG, VM_RW, |_| 0x5100_0000 + i * PG);
+            mappings.insert(
+                va,
+                VmMapping {
+                    size: PG,
+                    bo_offset: 0x8000,
+                    prot: VM_RW,
+                    single_page: false,
+                    evicted: false,
+                    _bo: None,
+                },
+            );
+        }
+        let untouched_va = base + 40 * PG;
+        pt.prepare(untouched_va, PG)?;
+        pt.write_user(untouched_va, PG, VM_RW, |_| 0x5200_0000);
+        mappings.insert(
+            untouched_va,
+            VmMapping {
+                size: PG,
+                bo_offset: 0,
+                prot: VM_RW,
+                single_page: false,
+                evicted: false,
+                _bo: None,
+            },
+        );
+
+        /* Fast path (<= 8 uncached aliases): 2 flushes (clear + write scratch), marks evicted. */
+        let flushes = Cell::new(0usize);
+        mappings.displace(
+            &mut pt,
+            scratch,
+            |m| m.bo_offset == 0x8000,
+            || flushes.set(flushes.get() + 1),
+        );
+        assert_eq!(flushes.get(), 2);
+        for i in 0..2u64 {
+            let va = base + (20 + i * 2) * PG;
+            assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, scratch);
+            assert!(mappings.find(va).is_some_and(|(_, m)| m.evicted));
+        }
+
+        /* Re-running displace on already-evicted aliases is a no-op (0 flushes). */
+        flushes.set(0);
+        mappings.displace(
+            &mut pt,
+            scratch,
+            |m| m.bo_offset == 0x8000,
+            || flushes.set(flushes.get() + 1),
+        );
+        assert_eq!(flushes.get(), 0);
+
+        /* Overflow path (> 8 cached aliases): 3 flushes (downgrade + clear + scratch). */
+        flushes.set(0);
+        mappings.displace(
+            &mut pt,
+            scratch,
+            |m| m.bo_offset == 0x4000,
+            || flushes.set(flushes.get() + 1),
+        );
+        assert_eq!(flushes.get(), 3);
+        for i in 0..10u64 {
+            let va = base + i * 2 * PG;
+            assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, scratch);
+            assert!(mappings.find(va).is_some_and(|(_, m)| m.evicted && m.prot == vm_cached));
+        }
+        /* Unselected mapping stays intact. */
+        assert_eq!(pt.lookup(untouched_va) & PTE_ADDR_MASK, 0x5200_0000);
+        assert!(mappings.find(untouched_va).is_some_and(|(_, m)| !m.evicted));
+
+        let _ = pt.unmap_range(base, 64 * PG);
+        PgTable::free_pt_pages(p, pt.take_freed_pt());
+        Ok(())
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_vm_scs_map)]
+mod scs_map_tests {
+    use super::{
+        classic_scs_pool_gva, classic_scs_pte, classic_scs_ranges, classic_scs_render_ranges,
+        unmap_ranges, Vm, CLASSIC_SCS_RENDER_POOL_GVA,
+    };
+    use crate::chip::PAGE_SIZE;
+    use crate::uat::{PgTable, Uat, PTE_GPU_CACHED_RW, PTE_GPU_SHARED_RW};
+    use core::sync::atomic::Ordering;
+    use kernel::prelude::*;
+
+    const PG: u64 = PAGE_SIZE as u64;
+    const SEEDS: u32 = 95 * 512;
+
+    /// Pages mapped at the start of range `i`: a few of the pool, one of everything else.
+    const fn page_count(i: usize) -> usize {
+        if i == 0 {
+            4
+        } else {
+            1
+        }
+    }
+
+    fn phys(i: usize, page: usize) -> u64 {
+        0x4000_0000 + (i * page_count(0) + page) as u64 * PG
+    }
+
+    fn map(pt: &mut PgTable, ranges: &[(u64, u64)], pte: fn(usize) -> u64) -> Result {
+        let backing: [[u64; page_count(0)]; 6] =
+            core::array::from_fn(|i| core::array::from_fn(|page| phys(i, page)));
+        let pages: [&[u64]; 6] = core::array::from_fn(|i| &backing[i][..page_count(i)]);
+        Vm::map_ranges(pt, ranges, &pages[..ranges.len()], pte)
+    }
+
+    /// Whether every page `map` mapped has the attributes `pte` of its range.
+    fn mapped_as(pt: &PgTable, ranges: &[(u64, u64)], pte: fn(usize) -> u64) -> bool {
+        ranges.iter().enumerate().all(|(i, &(va, _))| {
+            (0..page_count(i))
+                .all(|page| pt.lookup(va + page as u64 * PG) == phys(i, page) | pte(i))
+        })
+    }
+
+    #[test]
+    fn test_scs_pool_cached_records_shared() -> Result {
+        let compute = classic_scs_ranges(1, SEEDS);
+        let render = classic_scs_render_ranges(SEEDS);
+        assert_eq!(compute[0].0, classic_scs_pool_gva(1));
+        assert_eq!(render[0].0, CLASSIC_SCS_RENDER_POOL_GVA);
+        for ranges in [&compute[..], &render[..]] {
+            let mut pt = PgTable::new(core::ptr::null_mut())?;
+            map(&mut pt, ranges, classic_scs_pte)?;
+            assert!(mapped_as(&pt, ranges, |i| {
+                [
+                    PTE_GPU_CACHED_RW, /* pool */
+                    PTE_GPU_SHARED_RW, /* free list */
+                    PTE_GPU_SHARED_RW, /* page list */
+                    PTE_GPU_SHARED_RW, /* preemption buffer, or a render's auxiliary page */
+                    PTE_GPU_SHARED_RW, /* context store */
+                    PTE_GPU_SHARED_RW, /* auxiliary page */
+                ][i]
+            }));
+            for &(va, size) in ranges {
+                let _ = pt.unmap_range(va, size);
+            }
+            PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_scs_teardown_downgrades_first() -> Result {
+        let spec = crate::chip::lookup_by_id(0x8132).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), spec)?;
+        let tlbis = || uat.tlbi_count.load(Ordering::Relaxed);
+        for ranges in [
+            &classic_scs_ranges(0, SEEDS)[..],
+            &classic_scs_render_ranges(SEEDS)[..],
+        ] {
+            let mut pt = PgTable::new(core::ptr::null_mut())?;
+            map(&mut pt, ranges, classic_scs_pte)?;
+            let before = tlbis();
+            let mut steps = 0u64;
+            let freed = unmap_ranges(&uat, ranges, |step| {
+                /* One TLBI separates the steps. The second starts with every leaf still mapped
+                 * and none cached. */
+                assert_eq!(tlbis() - before, steps);
+                if steps == 1 {
+                    assert!(mapped_as(&pt, ranges, |_| PTE_GPU_SHARED_RW));
+                }
+                step(&mut pt);
+                steps += 1;
+                2
+            });
+            assert_eq!(steps, 2);
+            assert_eq!(tlbis() - before, 2);
+            for &(va, _) in ranges {
+                assert_eq!(pt.lookup(va), 0);
+            }
+            PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+
+            /* Uncached leaves need only the second TLBI, and a VM without an ASID neither. */
+            for (asid, expected) in [(2u32, 1u64), (0, 0)] {
+                map(&mut pt, ranges, |_| PTE_GPU_SHARED_RW)?;
+                let before = tlbis();
+                let freed = unmap_ranges(&uat, ranges, |step| {
+                    step(&mut pt);
+                    asid
+                });
+                assert_eq!(tlbis() - before, expected);
+                PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+            }
+        }
+        Ok(())
+    }
+}
