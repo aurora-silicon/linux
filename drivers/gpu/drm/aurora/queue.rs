@@ -7384,6 +7384,7 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
             g.last_fs_kick[0] = None;
             g.render_order[0] = 0;
             g.forget_live(0, q.spec.render_pairs());
+            g.render_log.clear_pair(0);
             /* The queue's render graph quota entry goes back with the graph: a parked queue
              * claims one again at its next render, as at its first. */
             let mut claim = g.sksm_render_claim.take();
