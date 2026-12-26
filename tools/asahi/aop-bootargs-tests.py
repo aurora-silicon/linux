@@ -85,10 +85,10 @@ fn main(){
  let d=fixture(32,&table);let mut expected=d.bytes.borrow().clone();expected[32+8..32+12].copy_from_slice(&0x12345678u32.to_le_bytes());
  let fw=0x0badf00du32;d.bytes.borrow_mut()[32+20..32+24].copy_from_slice(&fw.to_le_bytes());expected[32+20..32+24].copy_from_slice(&fw.to_le_bytes());
  assert_eq!(patch_with(&d,&[(1,Some(0x12345678)),(2,None)]),Ok(()));assert_eq!(*d.bytes.borrow(),expected,"None overwrote the firmware value");
- // Per-SoC nCal: T8112 and T6000 keep the image value, T6040/T8132 write 1, the others write 0.
+ // Per-SoC nCal: T8112, T6000 and T6020 keep the image value, T6040/T8132/T8122 write 1, the others write 0.
  let ncal=from_fourcc(b"nCal");
- for (name,cfg,want) in [("T8103",&HW_CFG_T8103,None),("T8112",&HW_CFG_T8112,Some(1u32)),("T6000",&HW_CFG_T6000,Some(1)),("T6020",&HW_CFG_T6020,None),("T6040",&HW_CFG_T6040,None),("T8132",&HW_CFG_T8132,None),("T8122",&HW_CFG_T8122,None),("T8140",&HW_CFG_T8140,None)] {
-  let expect=match name {"T8112"|"T6000"=>None,"T6040"|"T8132"|"T8122"=>Some(1u64),_=>Some(0u64)};
+ for (name,cfg,want) in [("T8103",&HW_CFG_T8103,None),("T8112",&HW_CFG_T8112,Some(1u32)),("T6000",&HW_CFG_T6000,Some(1)),("T6020",&HW_CFG_T6020,Some(1)),("T6040",&HW_CFG_T6040,None),("T8132",&HW_CFG_T8132,None),("T8122",&HW_CFG_T8122,None),("T8140",&HW_CFG_T8140,None)] {
+  let expect=match name {"T8112"|"T6000"|"T6020"=>None,"T6040"|"T8132"|"T8122"=>Some(1u64),_=>Some(0u64)};
   assert_eq!(cfg.ncal,expect,"{} nCal choice",name);
   let mut t=[0u8;12];t[0..4].copy_from_slice(&ncal.to_le_bytes());t[4..8].copy_from_slice(&4u32.to_le_bytes());t[8..12].copy_from_slice(&1u32.to_le_bytes());
   let d=fixture(32,&t);assert_eq!(patch_with(&d,&[(ncal,cfg.ncal)]),Ok(()));
@@ -243,7 +243,7 @@ def main():
         result = compile_run(rustc, p, binary, bad)
         assert result.returncode != 0 and 'absent ED0p reported present' in result.stderr, result.stderr
         print('PASS negative control: bootargs_has_ed0p unconditionally true')
-        for soc, val in (('T8112', 'Some(0)'), ('T6040', 'Some(0)'), ('T6000', 'Some(1)')):
+        for soc, val in (('T8112', 'Some(0)'), ('T6020', 'Some(0)'), ('T6040', 'Some(0)'), ('T6000', 'Some(1)')):
             start = code.index('const HW_CFG_%s: AopHwConfig' % soc)
             at = code.index('    ncal: ', start)
             line_end = code.index('\n', at)
