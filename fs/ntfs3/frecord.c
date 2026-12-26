@@ -1984,7 +1984,7 @@ int ni_read_folio_cmpr(struct ntfs_inode *ni, struct folio *folio)
 	}
 
 	ni_lock(ni);
-	err = ni_read_frame(ni, frame_vbo, pages, pages_per_frame, 0);
+	err = ni_read_frame(ni, frame_vbo, pages, pages_per_frame);
 	ni_unlock(ni);
 
 out1:
@@ -2084,7 +2084,13 @@ int ni_decompress_file(struct ntfs_inode *ni)
 			pages[i] = &f->page;
 		}
 
-		err = ni_read_frame(ni, vbo, pages, pages_per_frame, 1);
+		err = ni_read_frame(ni, vbo, pages, pages_per_frame);
+		if (!err) {
+			down_read(&ni->file.run_lock);
+			err = ntfs_bio_write_pages(sbi, &ni->file.run, pages,
+						   vbo, bytes);
+			up_read(&ni->file.run_lock);
+		}
 
 		for (i = 0; i < pages_per_frame; i++) {
 			unlock_page(pages[i]);
@@ -2096,14 +2102,6 @@ int ni_decompress_file(struct ntfs_inode *ni)
 
 		cond_resched();
 	}
-
-	/*
-	 * The unpacked data is dirty in the cache of the block device. Write it
-	 * out now, or it lands on top of what is written to the file later.
-	 */
-	err = sync_blockdev(sbi->sb->s_bdev);
-	if (err)
-		goto out;
 
 remove_wof:
 	/*
@@ -2285,7 +2283,7 @@ out2:
  * Pages - Array of locked pages.
  */
 int ni_read_frame(struct ntfs_inode *ni, u64 frame_vbo, struct page **pages,
-		  u32 pages_per_frame, int copy)
+		  u32 pages_per_frame)
 {
 	int err;
 	struct ntfs_sb_info *sbi = ni->mi.sbi;
@@ -2518,14 +2516,6 @@ out1:
 #ifdef CONFIG_NTFS3_LZX_XPRESS
 	if (run != &ni->file.run)
 		run_free(run);
-	if (!err && copy) {
-		/* We are called from 'ni_decompress_file' */
-		/* Copy decompressed LZX or XPRESS data into new place. */
-		down_read(&ni->file.run_lock);
-		err = ntfs_write_run(sbi, &ni->file.run, frame_mem, frame_vbo,
-				     frame_size);
-		up_read(&ni->file.run_lock);
-	}
 #endif
 	vunmap(frame_mem);
 out:
