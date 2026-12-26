@@ -9153,9 +9153,9 @@ bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
 	 * Firmware 27 takes a swap with no surface of its own (a plane removed
 	 * alone, every plane off) with the brightness block idle, as macOS sends
 	 * its cursor and clear swaps. A partial update also waits: a retained
-	 * PQ surface still carries the ratio for the previous headroom.
+	 * surface may still carry the ratio for the previous headroom.
 	 */
-	if (!have_surface || iomfb_v27_retains_pq(dcp, request->swap.swap_enabled)) {
+	if (!have_surface || iomfb_v27_retains_gain(dcp, request->swap.swap_enabled)) {
 		dcp->edr_present_sdr = 0;
 		return true;
 	}

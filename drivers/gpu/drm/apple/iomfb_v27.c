@@ -119,15 +119,36 @@ bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr)
 	return !dcp->panel_trc && v27_panel_pq(dcp, panel_edr);
 }
 
-static bool v27_surface_edr(const struct apple_dcp *dcp)
+/*
+ * The first SDR primary has already changed transfer function, but the
+ * backlight still carries the falling EDR gain. Keep its reciprocal on
+ * the primary until the last boosted frame has left the display.
+ */
+static bool v27_panel_boosted(const struct apple_dcp *dcp)
 {
-	return dcp->main_display && v27_panel_pq(dcp, dcp->output_edr);
+	return dcp->panel_trc && dcp->edr_sent && dcp->edr_hm > DCP_EDR_UNITY;
 }
 
-static bool v27_pq_rgb(const struct dcp_surface *p)
+static bool v27_surface_edr(const struct apple_dcp *dcp)
 {
-	if (p->xfer_func != DCP_XFER_FUNC_PQ || p->colorspace != DCP_COLORSPACE_BT2020)
+	bool active = dcp->output_edr || v27_panel_boosted(dcp);
+
+	return dcp->main_display && v27_panel_pq(dcp, active);
+}
+
+static bool v27_scaled_rgb(const struct apple_dcp *dcp, const struct dcp_surface *p,
+			   unsigned int slot)
+{
+	u32 space = p->colorspace;
+
+	if (p->xfer_func == DCP_XFER_FUNC_SRGB) {
+		/* Only slot zero has the driver's explicit SDR input program. */
+		if (slot || !v27_panel_boosted(dcp) ||
+		    (space != DCP_COLORSPACE_BT709 && space != DCP_COLORSPACE_P3_D65))
+			return false;
+	} else if (p->xfer_func != DCP_XFER_FUNC_PQ || space != DCP_COLORSPACE_BT2020) {
 		return false;
+	}
 
 	switch (p->format) {
 	case DCP_FORMAT_L10R:
@@ -146,7 +167,7 @@ static bool v27_pq_rgb(const struct dcp_surface *p)
  * reservation to the queued replay, which includes all pinned planes.
  * Avoid pulling the primary's fences into cursor-only commits.
  */
-bool iomfb_v27_retains_pq(const struct apple_dcp *dcp, u32 updated)
+bool iomfb_v27_retains_gain(const struct apple_dcp *dcp, u32 updated)
 {
 	const struct iomfb_scanout_h17p *shown;
 	unsigned int i;
@@ -160,7 +181,7 @@ bool iomfb_v27_retains_pq(const struct apple_dcp *dcp, u32 updated)
 		return false;
 	for (i = 0; i < SWAP_SURFACES; i++)
 		if (!(updated & BIT(i)) && shown->fb[i] &&
-		    v27_pq_rgb(&shown->request.surf[i].base))
+		    v27_scaled_rgb(dcp, &shown->request.surf[i].base, i))
 			return true;
 	return false;
 }
@@ -169,14 +190,14 @@ bool iomfb_v27_retains_pq(const struct apple_dcp *dcp, u32 updated)
  * The 27.2 A458 panel path can use unit gain for PQ even with the
  * reciprocal scale present on the swap. Its surface path divides the
  * input scale by a rational. For a brightness request of white * H,
- * send unit scale and H on each PQ surface. The result is 1/H whether
- * the input scale comes from the swap or is implicitly one.
+ * send unit scale and H on each scaled surface. The result is 1/H
+ * whether the input scale comes from the swap or is implicitly one.
  *
  * Work on the serialized packet only. A fresh surface needs its ratio
  * even when brightness did not change. Replays start with the original
  * descriptor and follow the current ramp step without accumulating gain.
  */
-static bool v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req, u32 hm)
+static bool v27_scale_rgb(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req, u32 hm)
 {
 	struct dcp_swap_v27 *s = &req->swap;
 	unsigned int i;
@@ -193,7 +214,7 @@ static bool v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *
 			continue;
 		if (!(s->swap_enabled & BIT(i)))
 			return false;
-		if (!v27_pq_rgb(p))
+		if (!v27_scaled_rgb(dcp, p, i))
 			continue;
 		if (p->unk_num || p->unk_denom)
 			return false;
@@ -221,7 +242,7 @@ static bool v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *
 bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req)
 {
 	return dcp->edr_sent && dcp->edr_sdr && !dcp->edr_restart &&
-	       v27_scale_pq(dcp, req, dcp->edr_hm);
+	       v27_scale_rgb(dcp, req, dcp->edr_hm);
 }
 
 /*
@@ -355,7 +376,7 @@ bool iomfb_v27_plan_panel(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 
 	}
 	v27_plan_edr(dcp, &wire->swap, wire->swap.brightness_update, dcp->edr_present_sdr, plan);
 	if (plan->sent && !plan->restart)
-		v27_scale_pq(dcp, wire, plan->hm);
+		v27_scale_rgb(dcp, wire, plan->hm);
 	return true;
 }
 

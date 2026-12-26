@@ -3673,6 +3673,73 @@ static void v27_trc_lit_panel(struct v27_panel_curve_wire *w)
 	dcp->edr_sent = true;
 }
 
+/* Leaving PQ changes the transfer immediately, but the gain falls over many swaps. */
+static void v27_trc_sdr_fade_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
+	struct dcp_surface *p = &wire->surf[0].base;
+	struct dcp_swap_v27 *s = &wire->swap;
+
+	v27_trc_lit_panel(w);
+	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, v27_edr_test_noop_tick);
+	for (int i = 0; i < 2; i++) {
+		u32 space = i ? DCP_COLORSPACE_P3_D65 : DCP_COLORSPACE_BT709;
+		u32 start = dcp->panel.edr_ceiling;
+		u32 next;
+
+		dcp->swap.h17p.surf[0].base.format = i ? DCP_FORMAT_L10R : DCP_FORMAT_AhGR;
+		dcp->edr_hm = start;
+		dcp->output_edr = true;
+		v27_trc_present(test, w, true, 0);
+		KUNIT_ASSERT_EQ(test, p->unk_num, start);
+
+		dcp->output_edr = false;
+		w->drop = true;
+		v27_trc_tagged(test, w, false, space, 0);
+		KUNIT_EXPECT_EQ(test, dcp->edr_hm, start);
+		w->drop = false;
+		v27_trc_tagged(test, w, false, space, 0);
+		cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
+		next = dcp->edr_hm;
+		KUNIT_EXPECT_GT(test, next, DCP_EDR_UNITY);
+		KUNIT_EXPECT_LT(test, next, start);
+		KUNIT_EXPECT_EQ(test, p->xfer_func, DCP_XFER_FUNC_SRGB);
+		KUNIT_EXPECT_EQ(test, p->unk_num, next);
+		KUNIT_EXPECT_EQ(test, p->unk_denom, DCP_EDR_UNITY);
+		KUNIT_EXPECT_EQ(test, s->edr_scale, dcp_binary64_ratio(1, 1));
+		KUNIT_EXPECT_EQ(test, s->edr_headroom, dcp_binary64_ratio(next, DCP_EDR_UNITY));
+		KUNIT_EXPECT_EQ(test, dcp->swap.h17p.surf[0].base.unk_num, 0U);
+	}
+}
+
+static void v27_trc_retained_sdr_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct iomfb_scanout_h17p *shown;
+	struct dcp_surface *p;
+
+	shown = kunit_kzalloc(test, sizeof(*shown), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown);
+	shown->fb[0] = kunit_kzalloc(test, sizeof(*shown->fb[0]), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shown->fb[0]);
+	p = &shown->request.surf[0].base;
+	p->format = DCP_FORMAT_AhGR;
+	p->xfer_func = DCP_XFER_FUNC_SRGB;
+	p->colorspace = DCP_COLORSPACE_BT709;
+	dcp->output_edr = false;
+	dcp->edr_hm = 2000;
+	guard(mutex)(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = shown;
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_retains_gain(dcp, BIT(1)));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_retains_gain(dcp, BIT(0)));
+	dcp->edr_hm = 0;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_retains_gain(dcp, BIT(1)));
+	dcp->iomfb.scanout = NULL;
+}
+
 static void v27_trc_displayed_gain_test(struct kunit *test)
 {
 	struct v27_panel_curve_wire *w = v27_trc_init(test);
@@ -5392,6 +5459,8 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_trc_late_start_test),
 	KUNIT_CASE(v27_trc_clear_primary_test),
 	KUNIT_CASE(v27_trc_displayed_gain_test),
+	KUNIT_CASE(v27_trc_sdr_fade_test),
+	KUNIT_CASE(v27_trc_retained_sdr_test),
 	KUNIT_CASE(v27_trc_power_cycle_test),
 	KUNIT_CASE(v27_trc_unity_retry_test),
 	KUNIT_CASE(v27_trc_scope_test),
