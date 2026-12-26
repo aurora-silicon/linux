@@ -197,7 +197,7 @@ void aurora_shim_uat_stat_add(u32 id, s64 delta);
 s64 aurora_shim_uat_stat_get(u32 id);
 void aurora_shim_huge_mnt_create(struct drm_device *ddev);
 
-/* shim_fence.c: output fences, timelines and backlogs */
+/* shim_fence.c: output fences and timelines */
 int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity);
 void *aurora_shim_out_alloc(void);
@@ -228,16 +228,6 @@ void aurora_shim_timeline_arm_syncobj(void *timeline, void *node,
 				      struct dma_fence *cb_fence, u64 point);
 struct dma_fence *aurora_shim_timeline_scope_prev(void *timeline,
 						  struct dma_fence *prev);
-void *aurora_shim_backlog_pool_alloc(void);
-void aurora_shim_backlog_pool_destroy(void *pool_ptr);
-void *aurora_shim_backlog_alloc_pooled(void *pool_ptr, void (*fn)(void *),
-				       void *ctx, u32 util_min);
-void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, u32 util_min);
-void aurora_shim_backlog_kick(void *backlog);
-int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
-bool aurora_shim_backlog_arm(void *backlog, u32 slot, struct dma_fence *fence);
-void aurora_shim_backlog_stop(void *backlog);
-void aurora_shim_backlog_free(void *backlog);
 void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n);
 
 /* shim_work.c: work items, timers and CPU selection */

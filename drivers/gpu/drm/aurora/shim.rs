@@ -9,7 +9,11 @@ use kernel::mm::{Mm, RssCounter};
 use kernel::prelude::*;
 
 mod fence;
-pub(crate) use fence::{fence_is_signaled, Progress};
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) use fence::backlog_selftest;
+pub(crate) use fence::{
+    backlog_kick_raw, fence_is_signaled, Backlog, BacklogPool, Progress,
+};
 
 macro_rules! opaque_types {
     ($($name:ident),* $(,)?) => {
@@ -211,20 +215,6 @@ extern "C" {
     fn aurora_shim_timeline_scope_prev(
         timeline: *mut c_void, prev: *mut bindings::dma_fence,
     ) -> *mut bindings::dma_fence;
-    fn aurora_shim_backlog_pool_alloc() -> *mut c_void;
-    fn aurora_shim_backlog_pool_destroy(pool: *mut c_void);
-    fn aurora_shim_backlog_alloc_pooled(
-        pool: *mut c_void, fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
-        util_min: u32,
-    ) -> *mut c_void;
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_backlog_alloc(
-        fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void, util_min: u32,
-    ) -> *mut c_void;
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_backlog_selftest(
-        cpus: *mut c_int, policy: *mut c_int, prio: *mut c_int, online: *mut c_int,
-    ) -> c_int;
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_mbox_irq_selftest(
         fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
@@ -239,12 +229,6 @@ extern "C" {
         nr: u32,
         mask_out: *mut u64,
     ) -> bool;
-    fn aurora_shim_backlog_kick(backlog: *mut c_void);
-    fn aurora_shim_backlog_arm(
-        backlog: *mut c_void, slot: u32, fence: *mut bindings::dma_fence,
-    ) -> bool;
-    fn aurora_shim_backlog_stop(backlog: *mut c_void);
-    fn aurora_shim_backlog_free(backlog: *mut c_void);
     fn aurora_shim_memcg_get() -> *mut c_void;
     fn aurora_shim_memcg_put(memcg: *mut c_void);
     fn aurora_shim_memcg_enter(memcg: *mut c_void) -> *mut c_void;
@@ -594,7 +578,7 @@ shim_nonnull!(
 );
 unsafe_send_sync!(
     PmGuard, ReservedRegion, IoRegion, PinnedPages, ProgressTimeline,
-    Backlog, MemCgroup, ClpcGuard, CoolingGuard, UserptrPin,
+    MemCgroup, ClpcGuard, CoolingGuard, UserptrPin,
 );
 
 pub(crate) fn psd_set(dev: *mut bindings::device, name: &CStr, target: u32) -> Result {
@@ -1325,47 +1309,6 @@ pub(crate) fn fence_error(fence: *mut bindings::dma_fence) -> i32 {
     unsafe { (*fence).error }
 }
 
-pub(crate) struct BacklogPool(core::ptr::NonNull<c_void>);
-
-// SAFETY: `aurora_backlog_pool` serializes all pool operations with its internal mutex.
-unsafe impl Send for BacklogPool {}
-// SAFETY: `aurora_backlog_pool` serializes all pool operations with its internal mutex.
-unsafe impl Sync for BacklogPool {}
-
-impl BacklogPool {
-    pub(crate) fn new() -> Result<Self> {
-        // SAFETY: allocates a pool object freed in `Drop`.
-        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_pool_alloc() })
-            .map(Self)
-            .ok_or(ENOMEM)
-    }
-}
-
-impl Drop for BacklogPool {
-    fn drop(&mut self) {
-        // SAFETY: every `Backlog` that borrowed this pool holds an `Arc<BacklogPool>` and has
-        // already stopped and released its worker before this runs.
-        unsafe { aurora_shim_backlog_pool_destroy(self.0.as_ptr()) }
-    }
-}
-
-pub(crate) struct Backlog {
-    raw: core::ptr::NonNull<c_void>,
-    _pool: Option<kernel::sync::Arc<BacklogPool>>,
-}
-
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn backlog_selftest() -> Result<(i32, i32, i32, i32)> {
-    let (mut cpus, mut policy, mut prio, mut online) = (0, 0, 0, 0);
-    // SAFETY: the four out-pointers are valid for the call.
-    let ret =
-        unsafe { aurora_shim_backlog_selftest(&mut cpus, &mut policy, &mut prio, &mut online) };
-    if ret < 0 {
-        return Err(Error::from_errno(ret));
-    }
-    Ok((cpus, policy, prio, online))
-}
-
 /// Runs `f`, which handles a message in the mailbox's interrupt handler, and tells lockdep that the
 /// `spinlock_t` locks it takes are valid there. Just calls `f` in a kernel without that check.
 #[inline]
@@ -1402,70 +1345,6 @@ pub(crate) fn max_cap_selftest(caps: &[core::ffi::c_ulong]) -> (bool, u64) {
     (restricted, mask)
 }
 
-impl Backlog {
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new(fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void) -> Option<Self> {
-        Self::new_with_util_min(fn_cb, ctx, 0)
-    }
-
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new_with_util_min(
-        fn_cb: unsafe extern "C" fn(*mut c_void),
-        ctx: *mut c_void,
-        util_min: u32,
-    ) -> Option<Self> {
-        // SAFETY: the caller keeps `ctx` valid until `stop` returns.
-        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx, util_min) })
-            .map(|raw| Self { raw, _pool: None })
-    }
-
-    pub(crate) fn new_pooled(
-        pool: &kernel::sync::Arc<BacklogPool>,
-        fn_cb: unsafe extern "C" fn(*mut c_void),
-        ctx: *mut c_void,
-        util_min: u32,
-    ) -> Option<Self> {
-        // SAFETY: `pool` stays alive via `_pool: Some(pool.clone())` until after
-        // `aurora_shim_backlog_stop` returns in `Drop`, and the caller keeps `ctx` valid until
-        // `Drop`.
-        core::ptr::NonNull::new(unsafe {
-            aurora_shim_backlog_alloc_pooled(pool.0.as_ptr(), fn_cb, ctx, util_min)
-        })
-        .map(|raw| Self {
-            raw,
-            _pool: Some(pool.clone()),
-        })
-    }
-
-    pub(crate) fn kick(&self) {
-        // SAFETY: a live backlog object.
-        unsafe { aurora_shim_backlog_kick(self.raw.as_ptr()) }
-    }
-
-    pub(crate) fn as_raw(&self) -> *mut c_void {
-        self.raw.as_ptr()
-    }
-
-    pub(crate) fn arm(&self, slot: u32, fence: &kernel::dma_fence::Fence) -> bool {
-        // SAFETY: a live backlog object; `fence` holds a reference.
-        unsafe {
-            aurora_shim_backlog_arm(
-                self.raw.as_ptr(),
-                slot,
-                kernel::dma_fence::RawDmaFence::raw(fence),
-            )
-        }
-    }
-}
-
-/// # Safety
-///
-/// `raw` is a live backlog object: its owner clears every copy of it before it stops it.
-pub(crate) unsafe fn backlog_kick_raw(raw: *mut c_void) {
-    // SAFETY: a live backlog object, as the caller guarantees; queueing its work takes an
-    unsafe { aurora_shim_backlog_kick(raw) }
-}
-
 pub(crate) struct MemCgroup(*mut c_void);
 
 impl MemCgroup {
@@ -1494,17 +1373,6 @@ impl Drop for MemCgroup {
         if !self.0.is_null() {
             // SAFETY: drops the reference `aurora_shim_memcg_get` took.
             unsafe { aurora_shim_memcg_put(self.0) }
-        }
-    }
-}
-
-impl Drop for Backlog {
-    fn drop(&mut self) {
-        // SAFETY: a live backlog object, stopped first so nothing runs or calls back after;
-        // `_pool` drops after this body finishes, keeping the pool alive across `stop`.
-        unsafe {
-            aurora_shim_backlog_stop(self.raw.as_ptr());
-            aurora_shim_backlog_free(self.raw.as_ptr());
         }
     }
 }
