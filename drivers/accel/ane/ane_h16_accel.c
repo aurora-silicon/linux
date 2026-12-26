@@ -1819,6 +1819,11 @@ static int ane_h16_surface_create_ioctl(struct drm_device *drm, void *data,
 }
 
 #define ANE_H16_SYNC_MAX_PREVS (1 + ANE_H16_SURFACES_MAX)
+/*
+ * Most asynchronous requests of one file that have not ended. Each holds
+ * kernel memory until it ends, which is when its input fence allows.
+ */
+#define ANE_H16_SYNC_MAX_JOBS 128
 
 struct ane_h16_sync_job;
 
@@ -2199,6 +2204,11 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 		    count != f->program->resource_count ||
 		    bank >= ane_h16_program_banks(f->program)) {
 			ret = -EINVAL;
+			goto unlock;
+		}
+		/* Only submissions raise it, and they hold f->lock. */
+		if (READ_ONCE(f->sync_inflight) >= ANE_H16_SYNC_MAX_JOBS) {
+			ret = -EAGAIN;
 			goto unlock;
 		}
 		ret = ane_h16_enter(a, nonblock, woken);

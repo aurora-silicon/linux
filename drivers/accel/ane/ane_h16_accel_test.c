@@ -875,6 +875,50 @@ static void ane_h16_exec_sync_uapi_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, args.out_fence_fd, -1);
 }
 
+/*
+ * Requests that wait for an input fence hold kernel memory for as long as
+ * that fence likes, so a file gets only so many of them.
+ */
+static void ane_h16_exec_sync_limit_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	void *in_cpu, *out_cpu;
+	struct dma_fence *in, *out;
+	unsigned int jobs;
+	int ret = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	ane_h16_test_init_surfaces(test, n, &in_cpu, &out_cpu);
+	n->a.sync_wq = alloc_ordered_workqueue("ane-h16-test-limit", 0);
+	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
+							n->a.sync_wq), 0);
+
+	in = ane_h16_test_fence_create(test, dma_fence_context_alloc(1), 1);
+	for (jobs = 0; jobs < 16 * ANE_H16_SYNC_MAX_JOBS; jobs++) {
+		ret = ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in, &out, NULL);
+		if (ret)
+			break;
+		dma_fence_put(out);
+	}
+	KUNIT_EXPECT_EQ(test, ret, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, jobs, ANE_H16_SYNC_MAX_JOBS);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(n->f.sync_inflight), jobs);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
+
+	/* Room again once they ended. */
+	n->s.quarantined = true;
+	dma_fence_signal(in);
+	/* Each one queues the next, so flushing the queue once is not enough. */
+	KUNIT_EXPECT_GT(test, wait_event_timeout(n->f.sync_done,
+						 !READ_ONCE(n->f.sync_inflight), 10 * HZ), 0L);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in, &out, NULL),
+			0);
+	flush_workqueue(n->a.sync_wq);
+	dma_fence_put(out);
+	dma_fence_put(in);
+}
+
 static void ane_h16_exec_sync_fence_test(struct kunit *test)
 {
 	struct ane_h16_load_node *n = ane_h16_load_node(test);
@@ -3842,6 +3886,7 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_dmabuf_uapi_test),
 	KUNIT_CASE(ane_h16_dmabuf_sgt_lifetime_test),
 	KUNIT_CASE(ane_h16_exec_sync_uapi_test),
+	KUNIT_CASE(ane_h16_exec_sync_limit_test),
 	KUNIT_CASE(ane_h16_exec_sync_fence_test),
 	KUNIT_CASE(ane_h16_exec_pad_tail_test),
 	KUNIT_CASE(ane_h16_exec_sync_parked_nonblock_test),

@@ -542,6 +542,8 @@ struct drm_ane_h16_export_dmabuf {
  * returns immediately with a sync_file fd in @out_fence_fd, dispatching from
  * the input dma_fence callback without waking userspace and signaling
  * @out_fence_fd on completion (carrying any error on failure or quarantine).
+ * It returns -EAGAIN while too many asynchronous requests of the file have not
+ * ended.
  */
 struct drm_ane_h16_exec_sync {
 	__u64 buffers_ptr;
@@ -581,7 +583,8 @@ struct drm_ane_h16_exec_sync {
  * waking userspace. When @signal_syncobj is 0, the ioctl waits for
  * @wait_syncobj at @wait_point (waiting for submission on a blocking file, or
  * returning -EAGAIN on O_NONBLOCK if not yet submitted or signaled) and runs
- * synchronously before returning.
+ * synchronously before returning. As with H16_EXEC_SYNC, too many asynchronous
+ * requests that have not ended give -EAGAIN.
  */
 struct drm_ane_h16_exec_timeline {
 	__u32 count;
