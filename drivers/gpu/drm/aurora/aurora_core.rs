@@ -19334,6 +19334,14 @@ mod tests {
         c.discard_unreserve(&mut reserved);
         assert!(c.pending.is_none());
         eqs!(reserved[0] => 1, reserved[1] => 1);
+
+        /* Coalesced TX flushes and doorbell retries are blocked while Classic recovery runs. */
+        checks!(
+            fw::classic_tx_flush_allowed(true, false),
+            !fw::classic_tx_flush_allowed(true, true),
+            !fw::classic_tx_flush_allowed(false, false),
+            !fw::classic_tx_flush_allowed(false, true),
+        );
     }
 
     #[test]
