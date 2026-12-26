@@ -37,6 +37,14 @@ pub(crate) const PNON_WORK_ID: u64 = 6;
 static_assert!(PNON_WORK_ID != STAC_WORK_ID && PNON_WORK_ID != LATE_ATTACH_WORK_ID);
 static_assert!(PNON_WORK_ID != VERIFY_WORK_ID && PNON_WORK_ID != ENROL_WORK_ID);
 static_assert!(PNON_WORK_ID != SETTLE_WORK_ID && PNON_WORK_ID != 0);
+/// Deferred SCRD context deletes queued while an earlier request was unanswered.
+pub(crate) const SCRD_CLEANUP_WORK_ID: u64 = 7;
+static_assert!(SCRD_CLEANUP_WORK_ID != PNON_WORK_ID && SCRD_CLEANUP_WORK_ID != STAC_WORK_ID);
+static_assert!(
+    SCRD_CLEANUP_WORK_ID != LATE_ATTACH_WORK_ID && SCRD_CLEANUP_WORK_ID != VERIFY_WORK_ID
+);
+static_assert!(SCRD_CLEANUP_WORK_ID != ENROL_WORK_ID && SCRD_CLEANUP_WORK_ID != SETTLE_WORK_ID);
+static_assert!(SCRD_CLEANUP_WORK_ID != 0);
 
 extern "C" {
     fn sep_cancel_work_sync(work: *mut c_void) -> bool;
@@ -111,6 +119,17 @@ impl WorkItem for SepData {
         if this.drain() > 0 {
             SepData::arm_settle(&this);
         }
+    }
+}
+
+impl WorkItem<SCRD_CLEANUP_WORK_ID> for SepData {
+    type Pointer = Arc<SepData>;
+
+    fn run(this: Arc<SepData>) {
+        if this.shutting_down.load(Relaxed) {
+            return;
+        }
+        this.scrd_drain_pending_deletes();
     }
 }
 
