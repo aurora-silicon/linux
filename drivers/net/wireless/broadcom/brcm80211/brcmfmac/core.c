@@ -1168,6 +1168,7 @@ static int brcmf_net_p2p_attach(struct brcmf_if *ifp)
 		goto fail;
 	}
 
+	ndev->priv_destructor = brcmf_cfg80211_free_vif;
 	brcmf_dbg(INFO, "%s: Broadcom Dongle Host Driver\n", ndev->name);
 
 	return 0;
@@ -1562,12 +1563,106 @@ static const struct file_operations bus_reset_fops = {
 	.write	= bus_reset_write,
 };
 
+static void brcmf_bus_started_cleanup(struct brcmf_pub *drvr,
+				      struct brcmf_if *ifp,
+				      struct brcmf_if *p2p_ifp,
+				      bool proto_added)
+{
+	struct brcmf_cfg80211_info *cfg = drvr->config;
+	bool was_listed;
+	s32 ifidx, bssidx;
+
+	if (cfg) {
+		brcmf_cfg80211_awdl_stop(cfg);
+		brcmf_cfg80211_join_watchdog_stop(cfg);
+		brcmf_cfg80211_escan_stop(cfg);
+		brcmf_btcoex_stop(cfg);
+
+		/*
+		 * If brcmf_net_p2p_attach() failed, it already cleared
+		 * drvr->iflist[bsscfgidx] and drvr->if2bss[ifidx] while
+		 * leaving p2p_ifp->ndev allocated and p2p's device vif
+		 * pointer set. Detach that unlisted p2p_ifp here so
+		 * brcmf_p2p_detach() neither hits WARN_ON(iflist != ifp)
+		 * nor leaks p2p_ifp->ndev.
+		 */
+		if (p2p_ifp && drvr->iflist[p2p_ifp->bsscfgidx] != p2p_ifp) {
+			if (cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif ==
+			    p2p_ifp->vif)
+				cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif =
+					NULL;
+			ifidx = p2p_ifp->ifidx;
+			bssidx = p2p_ifp->bsscfgidx;
+			if (p2p_ifp->vif)
+				brcmf_btcoex_vif_removed(cfg, p2p_ifp->vif);
+			if (drvr->proto)
+				brcmf_proto_del_if(drvr, p2p_ifp);
+			if (p2p_ifp->ndev)
+				brcmf_net_detach(p2p_ifp->ndev, false);
+			else
+				kfree(p2p_ifp);
+			if (drvr->if2bss[ifidx] == bssidx)
+				drvr->if2bss[ifidx] = BRCMF_BSSIDX_INVALID;
+			p2p_ifp = NULL;
+		}
+
+		/*
+		 * Detach P2P while primary ifp (p2p.bss_idx[PRIMARY].vif) and
+		 * cfg are still alive: brcmf_p2p_deinit_discovery() reads
+		 * PRIMARY.vif and brcmf_p2p_detach() removes DEVICE.vif
+		 * (drvr->iflist[1]) before cfg->vif_list is freed.
+		 */
+		brcmf_p2p_detach(&cfg->p2p);
+
+		if (drvr->iflist[1])
+			brcmf_remove_interface(drvr->iflist[1], false);
+	} else if (p2p_ifp) {
+		ifidx = p2p_ifp->ifidx;
+		bssidx = p2p_ifp->bsscfgidx;
+		was_listed = drvr->iflist[bssidx] == p2p_ifp;
+		if (drvr->proto)
+			brcmf_proto_del_if(drvr, p2p_ifp);
+		if (p2p_ifp->ndev)
+			brcmf_net_detach(p2p_ifp->ndev, false);
+		else
+			kfree(p2p_ifp);
+		if (was_listed)
+			drvr->iflist[bssidx] = NULL;
+		if (drvr->if2bss[ifidx] == bssidx)
+			drvr->if2bss[ifidx] = BRCMF_BSSIDX_INVALID;
+	}
+
+	if (ifp) {
+		ifidx = ifp->ifidx;
+		bssidx = ifp->bsscfgidx;
+		was_listed = drvr->iflist[bssidx] == ifp;
+		if (cfg && ifp->vif)
+			brcmf_btcoex_vif_removed(cfg, ifp->vif);
+		if (proto_added && drvr->proto)
+			brcmf_proto_del_if(drvr, ifp);
+		if (ifp->ndev)
+			brcmf_net_detach(ifp->ndev, false);
+		else
+			kfree(ifp);
+		if (was_listed)
+			drvr->iflist[bssidx] = NULL;
+		if (drvr->if2bss[ifidx] == bssidx)
+			drvr->if2bss[ifidx] = BRCMF_BSSIDX_INVALID;
+	}
+
+	if (cfg) {
+		brcmf_cfg80211_detach(cfg);
+		drvr->config = NULL;
+	}
+}
+
 static int brcmf_bus_started(struct brcmf_pub *drvr, struct cfg80211_ops *ops)
 {
 	int ret = -1;
 	struct brcmf_bus *bus_if = drvr->bus_if;
 	struct brcmf_if *ifp;
 	struct brcmf_if *p2p_ifp;
+	bool proto_added = false;
 
 	brcmf_dbg(TRACE, "\n");
 
@@ -1606,6 +1701,7 @@ static int brcmf_bus_started(struct brcmf_pub *drvr, struct cfg80211_ops *ops)
 		goto fail;
 
 	brcmf_proto_add_if(drvr, ifp);
+	proto_added = true;
 
 	drvr->config = brcmf_cfg80211_attach(drvr, ops,
 					     drvr->settings->p2p_enable);
@@ -1655,15 +1751,7 @@ static int brcmf_bus_started(struct brcmf_pub *drvr, struct cfg80211_ops *ops)
 
 fail:
 	bphy_err(drvr, "failed: %d\n", ret);
-	if (drvr->config) {
-		brcmf_cfg80211_detach(drvr->config);
-		drvr->config = NULL;
-	}
-	brcmf_net_detach(ifp->ndev, false);
-	if (p2p_ifp)
-		brcmf_net_detach(p2p_ifp->ndev, false);
-	drvr->iflist[0] = NULL;
-	drvr->iflist[1] = NULL;
+	brcmf_bus_started_cleanup(drvr, ifp, p2p_ifp, proto_added);
 	if (drvr->settings->ignore_probe_fail)
 		ret = 0;
 
@@ -2609,10 +2697,248 @@ static void brcmf_net_attach_fail_clears_if2bss_test(struct kunit *test)
 	free_netdev(ndev);
 }
 
+static const struct cfg80211_ops brcmf_test_bus_started_cfg_ops = {};
+static const struct brcmf_bus_ops brcmf_test_bus_started_bus_ops = {};
+static struct ieee80211_rate brcmf_test_bus_started_rates[] = {
+	{ .bitrate = 10, .hw_value = 0 },
+	{ .bitrate = 20, .hw_value = 1 },
+	{ .bitrate = 55, .hw_value = 2 },
+	{ .bitrate = 110, .hw_value = 3 },
+};
+
+static unsigned int brcmf_test_proto_del_if_calls;
+
+static void brcmf_test_proto_del_if(struct brcmf_if *ifp)
+{
+	brcmf_test_proto_del_if_calls++;
+}
+
+static int brcmf_test_proto_dcmd_noop(struct brcmf_pub *drvr, int ifidx,
+				      uint cmd, void *buf, uint len,
+				      int *fwerr)
+{
+	if (fwerr)
+		*fwerr = 0;
+	return 0;
+}
+
+static void brcmf_test_noop_wiphy_work(struct wiphy *wiphy,
+				       struct wiphy_work *work)
+{
+}
+
+static void brcmf_test_noop_timer(struct timer_list *t)
+{
+}
+
+static void brcmf_test_wiphy_free(void *data)
+{
+	wiphy_free(data);
+}
+
+static struct brcmf_cfg80211_info *
+brcmf_test_init_live_cfg(struct kunit *test, struct brcmf_pub **drvr_out,
+			 struct brcmf_bus *bus, struct brcmf_proto *proto)
+{
+	struct wiphy *wiphy;
+	struct ieee80211_supported_band *sband;
+	struct ieee80211_channel *ch;
+	struct brcmf_pub *drvr;
+	struct brcmf_cfg80211_info *cfg;
+	int i;
+
+	wiphy = wiphy_new_nm(&brcmf_test_bus_started_cfg_ops, sizeof(*drvr),
+			     "brcmf-bus-test");
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, brcmf_test_wiphy_free,
+						  wiphy),
+			0);
+
+	sband = kzalloc_obj(*sband);
+	ch = kzalloc_obj(*ch);
+	KUNIT_ASSERT_NOT_NULL(test, sband);
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	ch->band = NL80211_BAND_2GHZ;
+	ch->center_freq = 2412;
+	ch->hw_value = 1;
+	sband->channels = ch;
+	sband->n_channels = 1;
+	sband->bitrates = brcmf_test_bus_started_rates;
+	sband->n_bitrates = ARRAY_SIZE(brcmf_test_bus_started_rates);
+	wiphy->bands[NL80211_BAND_2GHZ] = sband;
+	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+	KUNIT_ASSERT_EQ(test, wiphy_register(wiphy), 0);
+
+	drvr = wiphy_priv(wiphy);
+	for (i = 0; i < ARRAY_SIZE(drvr->if2bss); i++)
+		drvr->if2bss[i] = BRCMF_BSSIDX_INVALID;
+	mutex_init(&drvr->proto_block);
+	bus->ops = &brcmf_test_bus_started_bus_ops;
+	bus->drvr = drvr;
+	proto->del_if = brcmf_test_proto_del_if;
+	proto->set_dcmd = brcmf_test_proto_dcmd_noop;
+	proto->query_dcmd = brcmf_test_proto_dcmd_noop;
+	drvr->wiphy = wiphy;
+	drvr->bus_if = bus;
+	drvr->proto = proto;
+
+	/* Real heap cfg so KASAN/SLUB_DEBUG trap any post-detach vif_list UAF. */
+	cfg = kzalloc_obj(*cfg);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	cfg->wiphy = wiphy;
+	cfg->pub = drvr;
+	INIT_LIST_HEAD(&cfg->vif_list);
+	init_waitqueue_head(&cfg->vif_event.vif_wq);
+	spin_lock_init(&cfg->vif_event.vif_event_lock);
+	mutex_init(&cfg->usr_sync);
+	mutex_init(&cfg->ps_nap.lock);
+	wiphy_delayed_work_init(&cfg->awdl_timeout, brcmf_test_noop_wiphy_work);
+	wiphy_work_init(&cfg->awdl_cleanup, brcmf_test_noop_wiphy_work);
+	wiphy_delayed_work_init(&cfg->join_watchdog,
+				brcmf_test_noop_wiphy_work);
+	INIT_DEFERRABLE_WORK(&cfg->ps_nap.work, brcmf_test_noop_work);
+	timer_setup(&cfg->escan_timeout, brcmf_test_noop_timer, 0);
+	INIT_WORK(&cfg->escan_timeout_work, brcmf_test_noop_work);
+	cfg->p2p.cfg = cfg;
+	INIT_WORK(&cfg->p2p.afx_hdl.afx_work, brcmf_test_noop_work);
+	init_completion(&cfg->p2p.afx_hdl.act_frm_scan);
+	init_completion(&cfg->p2p.wait_next_af);
+	init_completion(&cfg->p2p.send_af_done);
+
+	drvr->config = cfg;
+	*drvr_out = drvr;
+	return cfg;
+}
+
+static struct brcmf_if *
+brcmf_test_alloc_vif_ifp(struct kunit *test, struct brcmf_pub *drvr,
+			 struct brcmf_cfg80211_info *cfg, const char *name,
+			 s32 bsscfgidx, s32 ifidx, enum nl80211_iftype iftype)
+{
+	struct net_device *ndev;
+	struct brcmf_if *ifp;
+	struct brcmf_cfg80211_vif *vif;
+
+	ndev = alloc_netdev(sizeof(*ifp), name, NET_NAME_UNKNOWN, ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	ndev->needs_free_netdev = true;
+
+	ifp = netdev_priv(ndev);
+	ifp->ndev = ndev;
+	ifp->drvr = drvr;
+	ifp->bsscfgidx = bsscfgidx;
+	ifp->ifidx = ifidx;
+	eth_random_addr(ifp->mac_addr);
+
+	if (cfg) {
+		vif = kzalloc_obj(*vif);
+		KUNIT_ASSERT_NOT_NULL(test, vif);
+		vif->ifp = ifp;
+		vif->wdev.wiphy = cfg->wiphy;
+		vif->wdev.netdev = ndev;
+		vif->wdev.iftype = iftype;
+		ndev->ieee80211_ptr = &vif->wdev;
+		list_add_tail(&vif->list, &cfg->vif_list);
+		ifp->vif = vif;
+	}
+
+	drvr->iflist[bsscfgidx] = ifp;
+	drvr->if2bss[ifidx] = bsscfgidx;
+	return ifp;
+}
+
+static void brcmf_bus_started_cleanup_order_and_p2p_test(struct kunit *test)
+{
+	struct brcmf_bus *bus;
+	struct brcmf_proto *proto;
+	struct brcmf_pub *drvr;
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp, *p2p_ifp;
+	int i;
+
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+
+	/*
+	 * Scenario A: brcmf_net_attach(ifp) failed while p2p_enable created
+	 * drvr->iflist[1], leaving p2p_ifp local NULL and ifp->vif on
+	 * cfg->vif_list. Cleanup must detach p2p + ifp before kfree(cfg).
+	 */
+	brcmf_test_proto_del_if_calls = 0;
+	cfg = brcmf_test_init_live_cfg(test, &drvr, bus, proto);
+	ifp = brcmf_test_alloc_vif_ifp(test, drvr, cfg, "bad/pri", 0, 0,
+				       NL80211_IFTYPE_STATION);
+	p2p_ifp = brcmf_test_alloc_vif_ifp(test, drvr, cfg, "p2p%d", 1, 1,
+					   NL80211_IFTYPE_P2P_DEVICE);
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif = ifp->vif;
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = p2p_ifp->vif;
+
+	KUNIT_ASSERT_EQ(test, brcmf_net_attach(ifp, false), -EBADE);
+	KUNIT_ASSERT_NULL(test, drvr->iflist[0]);
+	KUNIT_ASSERT_NOT_NULL(test, drvr->iflist[1]);
+
+	brcmf_bus_started_cleanup(drvr, ifp, NULL, true);
+	KUNIT_EXPECT_NULL(test, drvr->config);
+	KUNIT_EXPECT_NULL(test, drvr->iflist[0]);
+	KUNIT_EXPECT_NULL(test, drvr->iflist[1]);
+	KUNIT_EXPECT_EQ(test, drvr->if2bss[0], BRCMF_BSSIDX_INVALID);
+	KUNIT_EXPECT_EQ(test, drvr->if2bss[1], BRCMF_BSSIDX_INVALID);
+	KUNIT_EXPECT_EQ(test, brcmf_test_proto_del_if_calls, 2U);
+
+	/*
+	 * Scenario B: brcmf_net_attach(ifp) succeeded (registered netdev),
+	 * then brcmf_net_p2p_attach(p2p_ifp) failed and cleared iflist[1]
+	 * while leaving p2p_ifp->ndev allocated and DEVICE.vif populated.
+	 */
+	brcmf_test_proto_del_if_calls = 0;
+	cfg = brcmf_test_init_live_cfg(test, &drvr, bus, proto);
+	ifp = brcmf_test_alloc_vif_ifp(test, drvr, cfg, "brcmfk%d", 0, 0,
+				       NL80211_IFTYPE_STATION);
+	p2p_ifp = brcmf_test_alloc_vif_ifp(test, drvr, cfg, "bad/p2p", 1, 1,
+					   NL80211_IFTYPE_P2P_DEVICE);
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif = ifp->vif;
+	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = p2p_ifp->vif;
+
+	KUNIT_ASSERT_EQ(test, brcmf_net_attach(ifp, false), 0);
+	KUNIT_ASSERT_EQ(test, brcmf_net_p2p_attach(p2p_ifp), -EBADE);
+	KUNIT_ASSERT_NULL(test, drvr->iflist[1]);
+
+	brcmf_bus_started_cleanup(drvr, ifp, p2p_ifp, true);
+	KUNIT_EXPECT_NULL(test, drvr->config);
+	KUNIT_EXPECT_NULL(test, drvr->iflist[0]);
+	KUNIT_EXPECT_NULL(test, drvr->iflist[1]);
+	KUNIT_EXPECT_EQ(test, drvr->if2bss[0], BRCMF_BSSIDX_INVALID);
+	KUNIT_EXPECT_EQ(test, drvr->if2bss[1], BRCMF_BSSIDX_INVALID);
+	KUNIT_EXPECT_EQ(test, brcmf_test_proto_del_if_calls, 2U);
+
+	/*
+	 * Scenario C: failure after brcmf_proto_add_if() before cfg80211
+	 * attaches must still call proto del_if and clear iflist/if2bss.
+	 */
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	for (i = 0; i < ARRAY_SIZE(drvr->if2bss); i++)
+		drvr->if2bss[i] = BRCMF_BSSIDX_INVALID;
+	drvr->bus_if = bus;
+	drvr->proto = proto;
+	brcmf_test_proto_del_if_calls = 0;
+
+	ifp = brcmf_test_alloc_vif_ifp(test, drvr, NULL, "brcmfk%d", 0, 0,
+				       NL80211_IFTYPE_STATION);
+	brcmf_bus_started_cleanup(drvr, ifp, NULL, true);
+	KUNIT_EXPECT_NULL(test, drvr->iflist[0]);
+	KUNIT_EXPECT_EQ(test, drvr->if2bss[0], BRCMF_BSSIDX_INVALID);
+	KUNIT_EXPECT_EQ(test, brcmf_test_proto_del_if_calls, 1U);
+}
+
 static struct kunit_case brcmf_mon_rx_attach_cases[] = {
 	KUNIT_CASE(brcmf_mon_rx_hw_hdr_bounds_test),
 	KUNIT_CASE(brcmf_mon_rx_default_headroom_and_trim_test),
 	KUNIT_CASE(brcmf_net_attach_fail_clears_if2bss_test),
+	KUNIT_CASE(brcmf_bus_started_cleanup_order_and_p2p_test),
 	{}
 };
 
