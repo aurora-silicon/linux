@@ -21914,6 +21914,65 @@ mod tests {
         }
     }
 
+    /// `SignalBatch` defers `dma_fence_signal` and `SksmQos::complete` until `flush()`,
+    /// and cleanly splits bursts larger than `SIGNAL_BATCH_SIZE` across multiple passes.
+    #[test]
+    fn test_signal_batch_defers_signaling_and_qos() {
+        use fence::{FwTimes, SignalBatch, SIGNAL_BATCH_SIZE};
+        use kernel::dma_fence::RawDmaFence;
+        use qos::{QosOwner, SksmQos};
+
+        let qos = ok!(kernel::sync::Arc::pin_init(SksmQos::new(), GFP_KERNEL));
+        let mut table = kbuf!(0x1000);
+        qos.set_table(table.as_mut_ptr());
+        let slot = stamp_slot!(44);
+        let owner = [QosOwner { qid: 44, qos: 44, dm: 2 }];
+
+        let ticks = [100u64, 250, 0, 0];
+        let mut prep = ok!(slot.prepare(true));
+        let (f1, s1) = ok!(slot.push_full(&mut prep, None, FwTimes::M5Compute([100, 250])));
+        checks!(qos.publish(&owner, 0x1234_0000, 3, 0x2000), slot.set_qos(s1, &qos, &owner));
+        let mut prep2 = ok!(slot.prepare(true));
+        let (f2, s2) = ok!(slot.push_full(&mut prep2, None, FwTimes::M5Render(ticks.as_ptr())));
+        checks!(qos.publish(&owner, 0x1234_0000, 3, 0x2000), slot.set_qos(s2, &qos, &owner));
+
+        let mut batch = SignalBatch::new();
+        let mut passes = 0u32;
+        let (retired, more) = slot.retire_hardirq_into(s2, 1, &mut batch, |_, _, _| {
+            passes += 1;
+        });
+        /* Slot ring retired and fw_times consumed, but neither fences nor QoS flushed yet. */
+        eqs!(
+            retired => 2, more => false, passes => 2, slot.in_flight() => 0,
+            batch.len() => 2, batch.qos_len() => 2,
+            qos_row(&table, 44) => [44, 3],
+        );
+        checks!(!shim::fence_is_signaled(f1.raw()), !shim::fence_is_signaled(f2.raw()));
+
+        /* Flushing strictly outside slot locks completes QoS and signals all fences. */
+        batch.flush();
+        eqs!(batch.len() => 0, batch.qos_len() => 0, qos_row(&table, 44) => [0xff, 0]);
+        checks!(shim::fence_is_signaled(f1.raw()), shim::fence_is_signaled(f2.raw()));
+
+        /* Burst exceeding SIGNAL_BATCH_SIZE splits cleanly across two flushes. */
+        let total = SIGNAL_BATCH_SIZE + 8;
+        let mut fences = ok!(KVec::with_capacity(total, GFP_KERNEL));
+        let mut last_s = 0u64;
+        for _ in 0..total {
+            let (f, s) = ok!(slot.push(true));
+            ok!(fences.push(f, GFP_KERNEL));
+            last_s = s;
+        }
+        let (r1, more1) = slot.retire_hardirq_into(last_s, 2, &mut batch, |_, _, _| {});
+        eqs!(r1 as usize => SIGNAL_BATCH_SIZE, more1 => true, batch.len() => SIGNAL_BATCH_SIZE);
+        checks!(batch.is_full());
+        batch.flush();
+        let (r2, more2) = slot.retire_hardirq_into(last_s, 2, &mut batch, |_, _, _| {});
+        eqs!(r2 as usize => 8, more2 => false, batch.len() => 8, slot.in_flight() => 0);
+        batch.flush();
+        checks!(fences.iter().all(|f| shim::fence_is_signaled(f.raw())));
+    }
+
     #[test]
     fn test_debugfs_power_offsets_and_buffer_helpers() {
         eqs!(

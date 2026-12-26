@@ -3824,6 +3824,14 @@ impl ActiveSlotSnap {
             word_idx: 0,
         }
     }
+
+    #[inline]
+    pub(crate) fn to_u128(self) -> u128 {
+        const_assert!(MAX_QIDS <= u128::BITS);
+        let lo = if ACTIVE_SLOT_WORDS > 0 { u128::from(self.words[0]) } else { 0 };
+        let hi = if ACTIVE_SLOT_WORDS > 1 { u128::from(self.words[1]) << 64 } else { 0 };
+        lo | hi
+    }
 }
 
 impl Iterator for ActiveSlotIter {
@@ -8355,6 +8363,7 @@ impl Firmware {
         let queued = self.idle_fl.lock().queue_armed_if(|q| !self.active_slots.is_set(q));
         queued
     }
+    #[inline(never)]
     fn retire_ready_sksm_slots_locked(&self, skip_mask: u128) {
         const_assert!(MAX_QIDS <= u128::BITS);
         let active = self.active_slots.snapshot_without_u128(skip_mask);
@@ -8380,35 +8389,62 @@ impl Firmware {
         self.fold_compute_records(&[0; 4]);
         let gpu_ts = shim::timer_counter();
         let now_ns = crate::fence::now_ns();
-        let slots = self.slots.lock();
+        let mut remaining = self.active_slots.snapshot_without_u128(skip_mask).to_u128();
         let mut render_retired = false;
         let mut retired = 0u32;
-        for idx in self.active_slots.snapshot_without_u128(skip_mask).iter() {
-            let Some(ent) = slots[idx].as_ref() else {
-                self.active_slots.clear(idx as u32);
-                continue;
-            };
-            if ent.slot.in_flight() == 0 {
-                self.clear_slot_if_idle(idx as u32, &ent.slot);
-                continue;
+        let mut drained = false;
+        let mut queue_idle_fl = false;
+        let mut batch = crate::fence::SignalBatch::new();
+        while remaining != 0 {
+            {
+                let slots = self.slots.lock();
+                let mut iter_bits = remaining;
+                while iter_bits != 0 {
+                    let ev = iter_bits.trailing_zeros();
+                    iter_bits &= iter_bits - 1;
+                    let idx = ev as usize;
+                    let Some(ent) = slots[idx].as_ref() else {
+                        self.active_slots.clear(ev);
+                        remaining &= !(1u128 << ev);
+                        continue;
+                    };
+                    if ent.slot.in_flight() == 0 {
+                        self.clear_slot_if_idle(ev, &ent.slot);
+                        remaining &= !(1u128 << ev);
+                        continue;
+                    }
+                    let hw_stamp = Self::completion_stamp(ent);
+                    let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
+                        & 0x00ff_ffff;
+                    if delta == 0 || delta >= 0x0080_0000 {
+                        remaining &= !(1u128 << ev);
+                        continue;
+                    }
+                    let asid = ent.asid;
+                    let (r, more) = ent.slot.retire_hardirq_into(
+                        hw_stamp, gpu_ts, &mut batch, |start, end, measured| {
+                            self.feed.note_pass(asid, start, end, now_ns, measured);
+                        },
+                    );
+                    retired = retired.saturating_add(r);
+                    if r != 0 && is_sksm_render_qid(ev) { render_retired = true; }
+                    if !more {
+                        if ent.slot.in_flight() == 0 {
+                            self.clear_slot_if_idle(ev, &ent.slot);
+                        }
+                        remaining &= !(1u128 << ev);
+                    }
+                    if batch.is_full() {
+                        break;
+                    }
+                }
+                if remaining == 0 {
+                    drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
+                    queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
+                }
             }
-            let hw_stamp = Self::completion_stamp(ent);
-            let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
-                & 0x00ff_ffff;
-            if delta == 0 || delta >= 0x0080_0000 { continue; }
-            let asid = ent.asid;
-            let r = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end, measured| {
-                self.feed.note_pass(asid, start, end, now_ns, measured);
-            });
-            retired += r;
-            if r != 0 && is_sksm_render_qid(idx as u32) { render_retired = true; }
-            if ent.slot.in_flight() == 0 {
-                self.clear_slot_if_idle(idx as u32, &ent.slot);
-            }
+            batch.flush();
         }
-        let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
-        let queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
-        drop(slots);
         if drained {
             self.maybe_clear_pmp_gpu_busy();
             self.sksm_clpc_busy_drained();
@@ -8441,6 +8477,7 @@ impl Firmware {
         if st.is_null() || ring.is_null() { return 0; }
         let classic = self.spec.is_classic();
         let mut retired_mask = 0u128;
+        let mut saw_stamp_event = false;
         // SAFETY: `st` and `ring` are valid device-lifetime 256-slot event rings.
         unsafe {
             let mut cons = u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer));
@@ -8463,15 +8500,10 @@ impl Firmware {
                         let [w0, w1, w2, w3, ..] = words;
                         let events = [w0, w1, w2, w3];
                         self.fold_compute_records(&events);
-                        for (w, &mask) in events.iter().enumerate() {
-                            let mut bits = mask;
-                            while bits != 0 {
-                                let b = bits.trailing_zeros();
-                                bits &= bits - 1;
-                                let ev = (w as u32) * 32 + b;
-                                let retired = self.retire_qid_hardirq(ev, gpu_ts);
-                                if retired != 0 && ev < MAX_QIDS { retired_mask |= 1u128 << ev; }
-                            }
+                        let mask = Self::event_mask_to_u128(events);
+                        if mask != 0 {
+                            saw_stamp_event = true;
+                            retired_mask |= self.retire_events_hardirq(mask, gpu_ts);
                         }
                     } else if !classic && tag == abi::EVENT_TAG_TVB_GROW {
                         queue_work(&self.sksm_event_work);
@@ -8563,6 +8595,9 @@ impl Firmware {
                 shim::dsb_ld();
                 gpu_ts = shim::timer_counter();
             }
+        }
+        if saw_stamp_event {
+            self.note_m5_busy();
         }
         retired_mask
     }
@@ -9550,42 +9585,79 @@ impl Firmware {
         }
     }
 
+    #[inline]
+    fn event_mask_to_u128(events: [u32; 4]) -> u128 {
+        const_assert!(MAX_QIDS <= u128::BITS);
+        let raw = u128::from(events[0])
+            | (u128::from(events[1]) << 32)
+            | (u128::from(events[2]) << 64)
+            | (u128::from(events[3]) << 96);
+        if MAX_QIDS >= u128::BITS {
+            raw
+        } else {
+            raw & ((1u128 << MAX_QIDS) - 1)
+        }
+    }
+
+    #[inline(never)]
     fn retire_tier3_slots_values(
         &self,
         cs: [u64; crate::v27_2_rt::COMP_QUEUES],
         rs: u64,
     ) -> u32 {
+        const SLOTS: usize = crate::v27_2_rt::COMP_QUEUES + 1;
+        const_assert!(SLOTS <= u8::BITS as usize);
         let gpu_ts = shim::timer_counter();
-        let mut total = 0u32;
-        let slots = self.slots.lock();
         let now_ns = crate::fence::now_ns();
-        let mut retire_one = |ev: u32, hw_stamp: u64| {
-            if ev >= MAX_QIDS {
-                return;
-            }
-            if let Some(ent) = slots[ev as usize].as_ref() {
-                if ent.slot.in_flight() == 0 {
-                    self.clear_slot_if_idle(ev, &ent.slot);
-                    return;
+        let mut total = 0u32;
+        let mut drained = false;
+        let mut remaining: u8 = (1u8 << SLOTS) - 1;
+        let mut batch = crate::fence::SignalBatch::new();
+        while remaining != 0 {
+            {
+                let slots = self.slots.lock();
+                let mut iter_bits = remaining;
+                while iter_bits != 0 {
+                    let k = iter_bits.trailing_zeros() as usize;
+                    iter_bits &= iter_bits - 1;
+                    let (ev, hw_stamp) = if k < crate::v27_2_rt::COMP_QUEUES {
+                        (crate::v27_2_rt::COMP_EVENT_SLOTS[k], cs[k])
+                    } else {
+                        (crate::v27_2_rt::FS_EVENT_SLOT, rs)
+                    };
+                    let mut more = false;
+                    if ev < MAX_QIDS {
+                        if let Some(ent) = slots[ev as usize].as_ref() {
+                            if ent.slot.in_flight() == 0 {
+                                self.clear_slot_if_idle(ev, &ent.slot);
+                            } else {
+                                let asid = ent.asid;
+                                let (retired, slot_more) = ent.slot.retire_hardirq_into(
+                                    hw_stamp, gpu_ts, &mut batch, |start, end, measured| {
+                                        self.feed.note_pass(asid, start, end, now_ns, measured);
+                                    },
+                                );
+                                more = slot_more;
+                                total = total.saturating_add(retired);
+                                if !more && ent.slot.in_flight() == 0 {
+                                    self.clear_slot_if_idle(ev, &ent.slot);
+                                }
+                            }
+                        }
+                    }
+                    if !more {
+                        remaining &= !(1u8 << k);
+                    }
+                    if batch.is_full() {
+                        break;
+                    }
                 }
-                let asid = ent.asid;
-                let retired = ent.slot.retire_hardirq_with_feed(
-                    hw_stamp, gpu_ts, |start, end, measured| {
-                        self.feed.note_pass(asid, start, end, now_ns, measured);
-                    },
-                );
-                if ent.slot.in_flight() == 0 {
-                    self.clear_slot_if_idle(ev, &ent.slot);
+                if remaining == 0 {
+                    drained = total != 0 && !self.any_active_in_flight_locked(&slots);
                 }
-                total = total.saturating_add(retired);
             }
-        };
-        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
-            retire_one(crate::v27_2_rt::COMP_EVENT_SLOTS[qi], cs[qi]);
+            batch.flush();
         }
-        retire_one(crate::v27_2_rt::FS_EVENT_SLOT, rs);
-        let drained = total != 0 && !self.any_active_in_flight_locked(&slots);
-        drop(slots);
         if total != 0 {
             self.progress.notify();
             if drained {
@@ -9601,41 +9673,81 @@ impl Firmware {
         self.retire_tier3_slots_values(cs, rs)
     }
 
-    fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) -> u32 {
-        if ev >= MAX_QIDS { return 0; }
-        let slots = self.slots.lock();
-        let (retired, slot_in_flight) = slots[ev as usize].as_ref().map_or((0, usize::MAX), |ent| {
-            let hw_stamp = Self::completion_stamp(ent);
-            let now_ns = crate::fence::now_ns();
-            let asid = ent.asid;
-            let retired = ent.slot.retire_hardirq_with_feed(
-                hw_stamp, gpu_ts, |start, end, measured| {
-                    self.feed.note_pass(asid, start, end, now_ns, measured);
-                },
-            );
-            let left = ent.slot.in_flight();
-            if left == 0 {
-                self.clear_slot_if_idle(ev, &ent.slot);
+    #[inline(never)]
+    fn retire_events_hardirq(&self, mut remaining: u128, gpu_ts: u64) -> u128 {
+        let now_ns = crate::fence::now_ns();
+        let classic = self.spec.is_classic();
+        let mut retired_mask = 0u128;
+        let mut any_retired = false;
+        let mut render_retired = false;
+        let mut drained = false;
+        let mut queue_idle_fl = false;
+        let mut batch = crate::fence::SignalBatch::new();
+        while remaining != 0 {
+            let mut classic_events: [(u32, usize); 8] = [(0, 0); 8];
+            let mut classic_n = 0usize;
+            {
+                let slots = self.slots.lock();
+                let mut iter_bits = remaining;
+                while iter_bits != 0 {
+                    let ev = iter_bits.trailing_zeros();
+                    iter_bits &= iter_bits - 1;
+                    let mut more = false;
+                    if let Some(ent) = slots[ev as usize].as_ref() {
+                        let hw_stamp = Self::completion_stamp(ent);
+                        let asid = ent.asid;
+                        let (retired, slot_more) = ent.slot.retire_hardirq_into(
+                            hw_stamp, gpu_ts, &mut batch, |start, end, measured| {
+                                self.feed.note_pass(asid, start, end, now_ns, measured);
+                            },
+                        );
+                        more = slot_more;
+                        if retired != 0 {
+                            any_retired = true;
+                            retired_mask |= 1u128 << ev;
+                            if is_sksm_render_qid(ev) {
+                                render_retired = true;
+                            }
+                        }
+                        if !more {
+                            let left = ent.slot.in_flight();
+                            if left == 0 {
+                                self.clear_slot_if_idle(ev, &ent.slot);
+                            }
+                            if classic && (retired_mask & (1u128 << ev)) != 0 {
+                                classic_events[classic_n] = (ev, left);
+                                classic_n += 1;
+                            }
+                        }
+                    }
+                    if !more {
+                        remaining &= !(1u128 << ev);
+                    }
+                    if batch.is_full() || (classic && classic_n == classic_events.len()) {
+                        break;
+                    }
+                }
+                if remaining == 0 {
+                    drained = (self.spec.is_classic_or_tier3() || any_retired)
+                        && !self.any_active_in_flight_locked(&slots);
+                    queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
+                }
             }
-            (retired, left)
-        });
-        let drained = (self.spec.is_classic_or_tier3() || retired != 0)
-            && !self.any_active_in_flight_locked(&slots);
-        let queue_idle_fl =
-            retired != 0 && is_sksm_render_qid(ev) && self.maybe_queue_idle_fl_locked(&slots);
-        drop(slots);
-        if self.spec.is_classic() && retired != 0 {
-            self.flush_classic_tx_if_event(ev, slot_in_flight);
-            self.classic_wake_next_waiter();
+            batch.flush();
+            if classic && classic_n != 0 {
+                for &(ev, left) in &classic_events[..classic_n] {
+                    self.flush_classic_tx_if_event(ev, left);
+                }
+                self.classic_wake_next_waiter();
+            }
         }
         if drained {
-            if self.spec.is_classic() { self.classic_power_drained(); }
+            if classic { self.classic_power_drained(); }
             self.maybe_clear_pmp_gpu_busy();
             self.sksm_clpc_busy_drained();
         }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
-        self.note_m5_busy();
-        retired
+        retired_mask
     }
 
     fn note_m5_busy(&self) {
