@@ -5,7 +5,12 @@ import argparse
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -482,13 +487,13 @@ static unsigned long apple_sleep_t8122_failed_ports(void)
 {
     return t8122_failed_ports;
 }
-static int apple_radio_prepare(struct device *dev)
+static int apple_pcie_radio_prepare(struct device *dev)
 {
     (void)dev;
     radio_prepare_calls++;
     return 0;
 }
-static void apple_radio_complete(struct device *dev)
+static void apple_pcie_radio_complete(struct device *dev)
 {
     (void)dev;
     radio_complete_calls++;
@@ -3802,13 +3807,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', type=Path)
     args = parser.parse_args()
-    pci = (ROOT / 'drivers/pci/controller/pcie-apple.c').read_text()
+    pci = pcie_source()
     aspm = (ROOT / 'drivers/pci/pcie/aspm.c').read_text()
     pci_core = (ROOT / 'drivers/pci/pci.c').read_text()
     pci_drv = (ROOT / 'drivers/pci/pci-driver.c').read_text()
     acio = (ROOT / 'drivers/thunderbolt/apple.c').read_text()
     defines = '\n'.join(re.findall(r'^#define (?:[^\n]*\\\n)*[^\n]*$', pci, re.M))
-    info = pci[pci.index('struct hw_info {'):pci.index('static const struct of_device_id apple_pcie_of_match[];')]
+    info = re.search(r'^struct hw_info \{.*?\n\};\n', pci, re.M | re.S)[0]
+    info += pci[pci.index('static const struct hw_info t8103_hw = {'):
+                pci.index('static const struct of_device_id apple_pcie_of_match[];')]
     matches = re.search(r'static const struct of_device_id apple_pcie_of_match\[\] = \{.*?\n\};', pci, re.S)[0]
     production = '\n'.join((defines, info, matches,
                             function(pci, 'apple_pcie_tunnel_needs_cold_init'),
