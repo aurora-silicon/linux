@@ -125,6 +125,19 @@ pub(crate) const fn classic_gpu_only_pte(g15_abi: bool) -> u64 {
         PTE_GPU_SHARED_RW
     }
 }
+
+/// Leaf attributes for a Classic render pass slot's Tile Pointer Cache (`tpc`, 2 MiB/slot).
+/// When `tpc_fw == 0` (generation 15 ABI), only the client UAT maps `tpc`, so TA writes and FS
+/// reads can hit L2 + SLC (matching `drm/asahi` `g15/slots.rs`, `Client::cached`); recovery scrubs
+/// downgrade + TLBI before CPU zeroing and remap afterward. When `tpc_fw != 0` (generation 16
+/// ABI), firmware aliases `tpc` uncached in the kernel UAT, so it stays `PTE_GPU_SHARED_RW`.
+pub(crate) const fn classic_tpc_pte(tpc_fw: u64) -> u64 {
+    if tpc_fw == 0 {
+        PTE_GPU_CACHED_RW
+    } else {
+        PTE_GPU_SHARED_RW
+    }
+}
 const R_POOL_GVA: u64 = 0x70_1000_0000;
 const R_STATE_GVA: u64 = 0x70_1200_0000;
 const R_LIST_GVA: u64 = 0x70_1202_0000;
@@ -4821,10 +4834,17 @@ impl Vm {
                 st.pipe.render_template.invalidate_all();
             }
         }
+        let mapped_here =
+            self.classic_render_mapped_pair.load(Ordering::Acquire) == st.pipe.pair_id;
         let mut rec_scrubbed = false;
         if let Some(rp) = st.pipe.pool.as_deref() {
             if rp.recovery_scrub_pending() {
-                if let Err(e) = Self::scrub_classic_render_slots(rp, false) {
+                let res = if mapped_here {
+                    self.scrub_classic_render_mapped(rp)
+                } else {
+                    Self::scrub_classic_render_slots(rp, false)
+                };
+                if let Err(e) = res {
                     return (Some(st), Err(e));
                 }
                 rec_scrubbed = true;
@@ -4847,15 +4867,20 @@ impl Vm {
             (sl.pre_gva[1], sl.pre1.pages()),
             (sl.pre_gva[2], sl.pre2.pages()),
             (sl.heap_gva, sl.heap_meta.pages()),
+            (sl.scene_list_gva, sl.scene_list.pages()),
             (sl.tilemap_gva, sl.tilemap.range(0, CLASSIC_TILEMAP_BYTES)?),
         ] {
             Self::map_within_attr(pt, span, base_va, pages, gpu_only)?;
         }
-        /* The CPU zeroes the TPC buffer after a GPU recovery, while it is mapped. */
+        Self::map_within_attr(
+            pt,
+            span,
+            sl.tpc_gva,
+            sl.tpc.range(0, CLASSIC_TPC_BYTES)?,
+            classic_tpc_pte(sl.tpc_fw),
+        )?;
         for (base_va, pages) in [
             (sl.aux_gva, sl.aux.pages()),
-            (sl.scene_list_gva, sl.scene_list.pages()),
-            (sl.tpc_gva, sl.tpc.range(0, CLASSIC_TPC_BYTES)?),
             (sl.scene_user_gva, sl.scene_user_fw.pages.as_slice()),
         ] {
             Self::map_within(pt, span, base_va, pages)?;
@@ -5218,7 +5243,7 @@ impl Vm {
                     || (st.pipe.registered && !Self::classic_ring_has_room(&st.pipe)));
             if !busy {
                 let need_scrub = rp.recovery_scrub_pending();
-                let prepared_rgen = Self::classic_render_prepare(rp)?;
+                let prepared_rgen = self.classic_render_prepare(rp)?;
                 if need_scrub {
                     if let Some(st_mut) = (*guard).as_mut() {
                         st_mut.pipe.render_template.invalidate_all();
@@ -5402,10 +5427,67 @@ impl Vm {
         Ok(())
     }
 
-    fn classic_render_prepare(rp: &ClassicRenderPool) -> Result<u64> {
+    /// Scrubs a mapped Classic render pool after GPU recovery. Any slot whose `tpc` is mapped
+    /// GPU-cached (`classic_tpc_pte(sl.tpc_fw) == PTE_GPU_CACHED_RW`) is downgraded to uncached
+    /// and TLB-invalidated before CPU zeroing, then restored to GPU-cached afterward.
+    #[inline(never)]
+    fn scrub_classic_render_mapped(&self, rp: &ClassicRenderPool) -> Result {
+        let has_cached_tpc = rp
+            .slots
+            .iter()
+            .any(|sl| classic_tpc_pte(sl.tpc_fw) == PTE_GPU_CACHED_RW);
+        if !has_cached_tpc {
+            return Self::scrub_classic_render_slots(rp, false);
+        }
+        let (downgraded, asid) = {
+            let mut g = self.inner.lock();
+            let mut n = 0u64;
+            for sl in rp.slots.iter() {
+                if classic_tpc_pte(sl.tpc_fw) == PTE_GPU_CACHED_RW {
+                    n += g
+                        .pt
+                        .downgrade_cached_range(sl.tpc_gva, CLASSIC_TPC_BYTES as u64);
+                }
+            }
+            (n, g.binding.asid())
+        };
+        if downgraded != 0 {
+            shim::dsb_sy();
+            self.tlbi_bound(asid);
+        }
+        let scrub_res = Self::scrub_classic_render_slots(rp, false);
+        if downgraded == 0 {
+            return scrub_res;
+        }
+        let ranges = classic_render_client_ranges(rp.uma_seeds);
+        let remap_res: Result<u32> = (|| {
+            let mut g = self.inner.lock();
+            for (sl, &span) in rp.slots.iter().zip(ranges[6..].iter()) {
+                let pte = classic_tpc_pte(sl.tpc_fw);
+                if pte == PTE_GPU_CACHED_RW {
+                    Self::map_within_attr(
+                        &mut g.pt,
+                        span,
+                        sl.tpc_gva,
+                        sl.tpc.range(0, CLASSIC_TPC_BYTES)?,
+                        pte,
+                    )?;
+                }
+            }
+            Ok(g.binding.asid())
+        })();
+        if let Ok(asid) = remap_res {
+            self.tlbi_bound(asid);
+        }
+        scrub_res?;
+        remap_res.map(|_| ())
+    }
+
+    #[inline(never)]
+    fn classic_render_prepare(&self, rp: &ClassicRenderPool) -> Result<u64> {
         let cur_rgen = rp.fw.reset_generation();
         if rp.recovery_scrub_pending() {
-            Self::scrub_classic_render_slots(rp, false)?;
+            self.scrub_classic_render_mapped(rp)?;
         }
         Ok(cur_rgen)
     }
