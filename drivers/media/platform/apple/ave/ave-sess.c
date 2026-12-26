@@ -67,24 +67,31 @@ static const struct ave_level ave_h264_levels[] = {
 	{ 36864, 2073600, 240000 },
 };
 
-/* HEVC Table A-8 (Main tier), in V4L2 menu order (1, 2, 2.1 ... 5.1); samples. */
+/* HEVC Table A-8 (Main tier), in V4L2 menu order (1, 2, 2.1 ... 5.1, 5.2 ... 6.2); samples. */
 static const struct ave_level ave_hevc_levels[] = {
-	{ 36864, 552960, 128 },	       { 122880, 3686400, 1500 },
-	{ 245760, 7372800, 3000 },     { 552960, 16588800, 6000 },
-	{ 983040, 33177600, 10000 },   { 2228224, 66846720, 12000 },
-	{ 2228224, 133693440, 20000 }, { 8912896, 267386880, 25000 },
+	{ 36864, 552960, 128 },		  { 122880, 3686400, 1500 },
+	{ 245760, 7372800, 3000 },	  { 552960, 16588800, 6000 },
+	{ 983040, 33177600, 10000 },	  { 2228224, 66846720, 12000 },
+	{ 2228224, 133693440, 20000 },	  { 8912896, 267386880, 25000 },
 	{ 8912896, 534773760, 40000 },
+	/* Levels 5.2 to 6.2: only on variants with hevc_8k. */
+	{ 8912896, 1069547520, 60000 },	  { 35651584, 1069547520, 60000 },
+	{ 35651584, 2139095040, 120000 }, { 35651584, 4278190080ULL, 240000 },
 };
+
+#define AVE_HEVC_DEFAULT_LEVELS 9
 
 /*
  * The lowest level that fits the picture, rate and bit rate, or the
  * requested one if that is higher. Returned as the firmware's 1-based enum.
  */
-static int ave_pick_level(const struct ave_params *p, u32 requested)
+static int ave_pick_level(const struct ave_params *p, u32 requested, bool hevc_8k)
 {
 	bool hevc = p->codec == AVE_CODEC_HEVC;
 	const struct ave_level *t = hevc ? ave_hevc_levels : ave_h264_levels;
-	unsigned int n = hevc ? ARRAY_SIZE(ave_hevc_levels) : ARRAY_SIZE(ave_h264_levels);
+	unsigned int n = hevc ? (hevc_8k ? ARRAY_SIZE(ave_hevc_levels) :
+					   AVE_HEVC_DEFAULT_LEVELS) :
+				ARRAY_SIZE(ave_h264_levels);
 	u64 size = hevc ? (u64)p->cw * p->ch : p->mbs;
 	u64 side = hevc ? max(p->cw, p->ch) : max(p->cw, p->ch) / 16;
 	u32 kbps = DIV_ROUND_UP_ULL(p->bitrate, 1000);
@@ -357,8 +364,13 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	    p->rc_mode != AVE_RC_CQ)
 		return -EOPNOTSUPP;
 
+	if (p->codec == AVE_CODEC_H264 &&
+	    (p->width > AVE_H264_MAX_DIM || p->height > AVE_H264_MAX_DIM))
+		return -EINVAL;
+
 	level = ave_pick_level(p, p->codec == AVE_CODEC_H264 ? ctx->h264_level :
-							       ctx->hevc_level);
+							       ctx->hevc_level,
+			       ave_hevc_8k_supported(ctx->ave));
 	if (level < 0)
 		return level;
 	p->level = level;
