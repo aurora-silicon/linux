@@ -1210,7 +1210,8 @@ pub(crate) fn may_defer_doorbell(
 }
 
 /// Whether `next` rings the same SKSM doorbell as this kick where render (`dm = 0`) and
-/// compute (`dm = 2`) are separate messages (G17P, J813 compute): only same-engine runs merge.
+/// compute (`dm = 2`) are separate messages (G17P, non-HAL400 J813/J704): only same-engine runs
+/// merge.
 pub(crate) fn next_shares_split_doorbell(compute: bool, next: Option<&DecodedCmd>) -> bool {
     let kind = if compute {
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
@@ -1218,6 +1219,34 @@ pub(crate) fn next_shares_split_doorbell(compute: bool, next: Option<&DecodedCmd
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
     };
     next.is_some_and(|cmd| cmd.pkt_type == kind as u16)
+}
+
+/// Whether a SKSM render kick may defer its mailbox doorbell into `next`.
+/// When render rings its own pipe (`dm != 2`: G17P and non-HAL400 J813/J704),
+/// only a following render command shares that doorbell; shared-pipe chips
+/// (`dm == 2`: HAL400 and M5 Pro/Max/Ultra) may defer across a following compute.
+pub(crate) fn sksm_render_may_defer_doorbell(
+    dm: u32, rend_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
+) -> bool {
+    let busy = rend_busy && (dm == 2 || next_shares_split_doorbell(false, next));
+    may_defer_doorbell(true, busy, next, ends_run)
+}
+
+/// Complete a claimed asynchronous idle `DEVCTL_FREELIST_RELEASE` after waiting
+/// for firmware consumption: advances `fl_gen`, requests a `QueueConfig` identity
+/// reload, and clears `plan_pool_used`. Returns `Err(EIO)` without mutating state
+/// when consumption was not witnessed.
+#[inline]
+pub(crate) fn finish_claimed_idle_fl_release(
+    fl_gen: &mut u64, needs_reconfig: &mut bool, plan_pool_used: &mut bool, consumed: bool,
+) -> Result {
+    if !consumed {
+        return Err(EIO);
+    }
+    *fl_gen = next_freelist_gen(*fl_gen);
+    *needs_reconfig = true;
+    *plan_pool_used = false;
+    Ok(())
 }
 
 pub(crate) fn check_classic_target(
@@ -5505,11 +5534,33 @@ impl SksmRenderGraph {
     fn release_freelist_if_needed(&self) -> bool {
         if let Some(posted_seq) = self.fw.claim_idle_fl_slot(self.slot_id) {
             let released = self.fw.wait_sksm_devctl_seq_consumed(posted_seq);
-            if !released { self.ctx.poison(); }
+            if !released {
+                self.fw.restore_posted_idle_fl_slot(self.slot_id, posted_seq);
+                self.ctx.poison();
+            }
             released
         } else {
             self.ctx.release_freelist(self.fl_gen, self.fl_slot)
         }
+    }
+    /// Wait for any asynchronous idle `DEVCTL_FREELIST_RELEASE` posted for this
+    /// graph before a new render reuses its freelist slot, then advance `fl_gen`
+    /// and request a `QueueConfig` identity reload. Must run before
+    /// `StampRollback::commit()` so an unconsumed release unwinds cleanly.
+    #[inline(never)]
+    fn await_idle_fl_release(&mut self, db: &mut KickDoorbells<'_>) -> Result {
+        if let Some(posted_seq) = self.fw.claim_idle_fl_slot(self.slot_id) {
+            db.flush();
+            let consumed = self.fw.wait_sksm_devctl_seq_consumed(posted_seq);
+            if finish_claimed_idle_fl_release(
+                &mut self.fl_gen, &mut self.needs_reconfig, &mut self.plan_pool_used, consumed,
+            ).is_err() {
+                self.fw.restore_posted_idle_fl_slot(self.slot_id, posted_seq);
+                self.ctx.poison();
+                return Err(EIO);
+            }
+        }
+        Ok(())
     }
     fn install_render_pool_unlocked(
         &mut self, vm_id: u32, asid: u32, obj: &mut Option<GrownObj>, blocks: usize,
@@ -11358,12 +11409,10 @@ impl Queue {
         }
         let rec_slot = (ordinal as usize) % SKSM_RENDER_REC_SLOTS;
         if render_power.is_some() { self.fw.sksm_render_powered()?; }
-        rollback.commit();
-        if crate::fw::sksm_idle_render_freelist_release(self.spec)
-            && self.fw.claim_idle_fl_slot(sr.slot_id).is_some()
-        {
-            sr.fl_gen = next_freelist_gen(sr.fl_gen);
+        if crate::fw::sksm_idle_render_freelist_release(self.spec) {
+            sr.await_idle_fl_release(db)?;
         }
+        rollback.commit();
         if !sr.tvb_published { sr.publish_tvb(&self.vm); sr.tvb_published = true; }
         let pub_now = shim::coarse_now_ns();
         sr.tvb_last_pub_ns = pub_now;
@@ -11879,12 +11928,11 @@ impl Queue {
             } else {
                 shim::dsb_st();
             }
+            let dm = sksm_render_doorbell_dm(false, false);
             let next = cmds.get(ci + 1);
             db.publish(
-                DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(false, false), prio },
-                may_defer_doorbell(
-                    true, rend_busy && next_shares_split_doorbell(false, next), next, false,
-                ),
+                DoorbellKey { compute: false, dm, prio },
+                sksm_render_may_defer_doorbell(dm, rend_busy, next, false),
             );
         } else if j813 {
             shim::dsb_sy();
@@ -11919,9 +11967,11 @@ impl Queue {
                 sr.ta_item_prod as u16, sr.started & ring == 0,
             );
             sr.started |= ring;
+            let dm = sksm_render_doorbell_dm(true, !is_hal400);
+            let next = cmds.get(ci + 1);
             db.publish(
-                DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(true, !is_hal400), prio },
-                may_defer_doorbell(true, rend_busy, cmds.get(ci + 1), false),
+                DoorbellKey { compute: false, dm, prio },
+                sksm_render_may_defer_doorbell(dm, rend_busy, next, false),
             );
             if let Some(mut last) = last_fragment.take() {
                 *last = (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1));

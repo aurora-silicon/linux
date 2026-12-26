@@ -10628,6 +10628,66 @@ mod tests {
         eqs!(mb.ref_st() => (1, Some((rend, EIO)), 0), mb.rang_len.get() => 1);
     }
     #[test]
+    fn test_j813_render_split_doorbell_and_hal400() {
+        let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        let mut rc_ts = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        rc_ts.has_timestamps = true;
+        let j813 = ok!(chip::select_t8142_for_opp_count(13));
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        let j813_dm = queue::sksm_render_doorbell_dm(true, !j813.is_hal400());
+        let g18_dm = queue::sksm_render_doorbell_dm(true, !g18.is_hal400());
+        let g17p_dm = queue::sksm_render_doorbell_dm(false, false);
+        eqs!(j813_dm => 0, g18_dm => 2, g17p_dm => 0);
+
+        /* Non-HAL400 J813 and G17P render (dm = 0) never defer into compute (dm = 2). */
+        for dm in [j813_dm, g17p_dm] {
+            checks!(
+                queue::sksm_render_may_defer_doorbell(dm, true, Some(&rc), false),
+                !queue::sksm_render_may_defer_doorbell(dm, true, Some(&cc), false),
+                !queue::sksm_render_may_defer_doorbell(dm, true, Some(&rc_ts), false),
+                !queue::sksm_render_may_defer_doorbell(dm, false, Some(&rc), false),
+                !queue::sksm_render_may_defer_doorbell(dm, true, None, false),
+            );
+        }
+        /* HAL400 render shares dm = 2 with compute and may coalesce across both. */
+        checks!(
+            queue::sksm_render_may_defer_doorbell(g18_dm, true, Some(&rc), false),
+            queue::sksm_render_may_defer_doorbell(g18_dm, true, Some(&cc), false),
+            !queue::sksm_render_may_defer_doorbell(g18_dm, true, Some(&rc_ts), false),
+            !queue::sksm_render_may_defer_doorbell(g18_dm, false, Some(&cc), false),
+            !queue::sksm_render_may_defer_doorbell(g18_dm, true, None, false),
+        );
+
+        let j813_rend = queue::DoorbellKey { compute: false, dm: j813_dm, prio: 1 };
+        let g18_rend = queue::DoorbellKey { compute: false, dm: g18_dm, prio: 1 };
+        let comp = doorbell(true, 1);
+
+        /* J813 mixed batch: render rings dm = 0 immediately before compute rings dm = 2. */
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            let defer = queue::sksm_render_may_defer_doorbell(j813_dm, true, Some(&cc), false);
+            db.publish(j813_rend, defer);
+            checks!(!db.is_pending());
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((j813_rend, 0)));
+            db.publish(comp, false);
+        }
+        eqs!(mb.rh() => (2, 0), mb.rang(1) => Some((comp, 0)));
+
+        /* HAL400 mixed batch: render (dm = 2) defers into compute (dm = 2) -> single ring. */
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            let defer = queue::sksm_render_may_defer_doorbell(g18_dm, true, Some(&cc), false);
+            db.publish(g18_rend, defer);
+            checks!(db.is_pending());
+            eqs!(mb.rh() => (0, 1));
+            db.publish(comp, false);
+        }
+        eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((comp, 1)));
+    }
+    #[test]
     fn test_doorbell_last_with_recovery() {
         let key = doorbell(true, 0);
         let mb = FakeMailbox::new();
@@ -20617,6 +20677,45 @@ mod tests {
         eqs!(
             tbl.claim_fast(4) => IdleFlClaim::StillActive,
             tbl.slot(4) => IdleFlSlot::Inactive,
+        );
+
+        /* Timeout while healthy restores Posted so retry/close still awaits it. */
+        tbl.restore_posted(2, 42);
+        checks!(!tbl.has_pending());
+        eqs!(
+            tbl.slot(2) => IdleFlSlot::Posted { posted_seq: 42 },
+            tbl.claim_fast(2) => IdleFlClaim::Released(42),
+            tbl.slot(2) => IdleFlSlot::Inactive,
+        );
+
+        /* restore_posted never overwrites a live Armed/Queued/Posting/Posted slot. */
+        tbl.arm(4, e4);
+        tbl.restore_posted(4, 99);
+        eqs!(tbl.slot(4) => IdleFlSlot::Armed(e4));
+        tbl.clear_slot(4);
+
+        /* finish_claimed_idle_fl_release advances fl_gen and requests QueueConfig reload. */
+        let (mut fl_gen, mut needs_reconfig, mut plan_pool_used) = (7u64, false, true);
+        eqs!(
+            queue::finish_claimed_idle_fl_release(
+                &mut fl_gen, &mut needs_reconfig, &mut plan_pool_used, false,
+            ) => Err(EIO),
+            (fl_gen, needs_reconfig, plan_pool_used) => (7, false, true),
+        );
+        checks!(!queue::sksm_render_cfg_identity_update(false, needs_reconfig));
+        eqs!(
+            queue::finish_claimed_idle_fl_release(
+                &mut fl_gen, &mut needs_reconfig, &mut plan_pool_used, true,
+            ) => Ok(()),
+            (fl_gen, needs_reconfig, plan_pool_used) => (8, true, false),
+        );
+        checks!(queue::sksm_render_cfg_identity_update(false, needs_reconfig));
+        let mut wrap_gen = u64::MAX;
+        eqs!(
+            queue::finish_claimed_idle_fl_release(
+                &mut wrap_gen, &mut needs_reconfig, &mut plan_pool_used, true,
+            ) => Ok(()),
+            wrap_gen => 1,
         );
 
         /* clear_slot and clear_all reset slots cleanly. */

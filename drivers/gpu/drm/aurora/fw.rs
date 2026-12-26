@@ -739,6 +739,13 @@ impl IdleFlTable {
         }
     }
 
+    pub(crate) fn restore_posted(&mut self, slot_id: u32, posted_seq: u64) {
+        let idx = slot_id as usize;
+        if idx < SKSM_RENDER_GRAPH_SLOTS && matches!(self.slots[idx], IdleFlSlot::Inactive) {
+            self.slots[idx] = IdleFlSlot::Posted { posted_seq };
+        }
+    }
+
     pub(crate) fn clear_slot(&mut self, slot_id: u32) {
         let idx = slot_id as usize;
         if idx < SKSM_RENDER_GRAPH_SLOTS {
@@ -12152,6 +12159,16 @@ impl Firmware {
         match claim {
             IdleFlClaim::Released(posted_seq) => Some(posted_seq),
             IdleFlClaim::StillActive | IdleFlClaim::WaitPosting => None,
+        }
+    }
+
+    pub(crate) fn restore_posted_idle_fl_slot(&self, slot_id: u32, posted_seq: u64) {
+        if !sksm_idle_render_freelist_release(self.spec) {
+            return;
+        }
+        let mut tbl = self.idle_fl.lock();
+        if self.is_healthy() && !self.sksm_parked.load(Ordering::Acquire) {
+            tbl.restore_posted(slot_id, posted_seq);
         }
     }
 
