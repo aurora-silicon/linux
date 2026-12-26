@@ -199,6 +199,11 @@ static inline bool ane_fw_surface_valid(const struct ane_fw_surface *s)
 	return s->cpu && s->size && s->size <= U64_MAX - s->dva;
 }
 
+static inline bool ane_fw_surface_has_dva(const struct ane_fw_surface *s)
+{
+	return s->dva && s->size && s->size <= U64_MAX - s->dva;
+}
+
 static inline bool
 ane_fw_surfaces_overlap(const struct ane_fw_surface *a, const struct ane_fw_surface *b)
 {
