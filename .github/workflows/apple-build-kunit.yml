@@ -27,6 +27,8 @@ on:
       - 'drivers/input/touchscreen/apple_z2*'
       - 'drivers/cpufreq/apple-soc-cpufreq*'
       - 'drivers/edac/apple_soc_edac*'
+      - 'drivers/firmware/efi/ro-vars*'
+      - 'drivers/firmware/efi/libstub/ro-vars*'
       - 'drivers/gpio/gpio-macsmc*'
       - 'drivers/hwmon/apple-aon-ptd*'
       - 'drivers/hwmon/macsmc-hwmon*'
