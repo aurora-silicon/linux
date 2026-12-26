@@ -853,6 +853,10 @@ impl PmpData {
     /// Room for what SRAM needs kept, taken first so that running out refuses a sleep cleanly.
     fn sram_alloc(&self, io: &Mmio<'_, Region<PMP_MIN_MMIO_SIZE>>) -> Result<Option<SramCopy>> {
         let Some((offset, size)) = self.sram_range(io)? else {
+            if self.cfg.sram_keep_needs_dt {
+                dev_err!(self.dev, "no apple,sram-keep in the DT: sleep refused\n");
+                return Err(ENODATA);
+            }
             return Ok(None);
         };
         let mut words = KVVec::new();
@@ -1323,6 +1327,9 @@ struct PmpHwConfig {
     /// The range kept is the firmware's data segment: its offset comes from the firmware's
     /// header ([`SRAM_DATA_START`]), and `sram_backup` gives its size.
     sram_backup_data: bool,
+    /// A system sleep loses the firmware's SRAM, and only the DT (`apple,sram-keep`, which the
+    /// boot loader copies from the ADT) says what to keep: without it every sleep is refused.
+    sram_keep_needs_dt: bool,
     /// Wait briefly for the firmware to acknowledge IOP power on by itself before sending
     /// SET_IOP_PWR_STATE.
     self_ack_start: bool,
@@ -1354,6 +1361,7 @@ const HW_CFG_DEFAULT: PmpHwConfig = PmpHwConfig {
     coreanalytics: Ep7::No,
     sram_backup: None,
     sram_backup_data: false,
+    sram_keep_needs_dt: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
     register_ack_index: true,
@@ -1427,13 +1435,12 @@ const HW_CFG_T8112: PmpHwConfig = PmpHwConfig {
     ..HW_CFG_DEFAULT
 };
 
-/// T6020 (M2 Pro): over a sleep only `__DATA` is kept, as on T8112 and T8132: the ADT's
-/// second segment on J414s (27.2), 0xa4000 bytes at offset 0x58000, its offset read from the
-/// SRAM header (word 0x234). When the boot loader supplies `apple,sram-keep`, both offset and
-/// size come from the DT instead. This firmware stops in suspend_late (pmp-export.c).
+/// T6020 (M2 Pro): over a sleep only `__DATA` is kept, as on T8112 and T8132. Its offset and
+/// size come only from the DT (`apple,sram-keep`, from the ADT's segment-ranges): under a boot
+/// loader that doesn't supply it, a sleep is refused. This firmware stops in suspend_late
+/// (pmp-export.c).
 const HW_CFG_T6020: PmpHwConfig = PmpHwConfig {
-    sram_backup: Some((0x58000, 0xa4000)),
-    sram_backup_data: true,
+    sram_keep_needs_dt: true,
     ..HW_CFG_DEFAULT
 };
 
@@ -1563,7 +1570,10 @@ impl platform::Driver for PmpDriver {
             return Err(ENODEV);
         }
         // The firmware's own header describes what a sleep keeps; refuse an image it doesn't.
-        data.sram_range(&pmp_mmio)?;
+        let sram = data.sram_range(&pmp_mmio)?;
+        if sram.is_none() && cfg.sram_keep_needs_dt {
+            dev_warn!(dev, "no apple,sram-keep in the DT: deep sleep refused\n");
+        }
         let patches = data.build_patches()?;
         data.patch_bootargs(&pmp_mmio, &patches, cfg.check_bootargs_uuid)?;
         // EP7 is a startup dependency on every T6041 PMP, and on the
