@@ -1909,6 +1909,7 @@ SUITES = [
      ['python3', '-I', '-B', 'tlbi_merge.py']),
     ('apple-afkv2-gcc', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
     ('asahi-g15-fence-drain', GPU / 'asahi-g15', ['python3', '-I', '-B', 'fence_drain_tests.py']),
+    ('asahi-g15-next-check', GPU / 'asahi-g15', ['python3', '-I', '-B', 'next_check_tests.py']),
     ('apple-afkv2-clang', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
     ('t8140-external-bw', GPU, ['python3', '-I', '-B', 'test_t8140_external_bw.py']),
     # The AVE encoder's own harnesses: the production command, session and
