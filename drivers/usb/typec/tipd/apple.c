@@ -881,6 +881,16 @@ static void cd321x_sync_partner_pd(struct cd321x *cd321x,
 	}
 }
 
+static enum usb_role cd321x_usb_role(u64 data_status)
+{
+	if (!(data_status &
+	      (TPS_DATA_STATUS_USB2_CONNECTION | TPS_DATA_STATUS_USB3_CONNECTION)))
+		return USB_ROLE_NONE;
+
+	return (data_status & TPS_DATA_STATUS_USB_DATA_ROLE) ?
+		USB_ROLE_DEVICE : USB_ROLE_HOST;
+}
+
 static void cd321x_update_work(struct work_struct *work)
 {
 	struct cd321x *cd321x = container_of(to_delayed_work(work),
@@ -921,8 +931,6 @@ static void cd321x_update_work(struct work_struct *work)
 
 	bool was_disconnected = reset;
 
-	bool usb_connection = st.data_status &
-			      (TPS_DATA_STATUS_USB2_CONNECTION | TPS_DATA_STATUS_USB3_CONNECTION);
 	bool dp_mode_changed = cd321x_dp_mode_changed(st.data_status,
 						       st.data_status_changed);
 	bool dp_connected = st.data_status & TPS_DATA_STATUS_DP_CONNECTION;
@@ -942,16 +950,9 @@ static void cd321x_update_work(struct work_struct *work)
 	bool dp_hpd;
 
 	enum usb_role old_role = usb_role_switch_get_role(tps->role_sw);
-	enum usb_role new_role = USB_ROLE_NONE;
+	enum usb_role new_role = cd321x_usb_role(st.data_status);
 	enum typec_pwr_opmode pwr_opmode = TYPEC_PWR_MODE_USB;
 	enum typec_orientation orientation = TYPEC_ORIENTATION_NONE;
-
-	if (usb_connection) {
-		if (tps->data_status & TPS_DATA_STATUS_USB_DATA_ROLE)
-			new_role = USB_ROLE_DEVICE;
-		else
-			new_role = USB_ROLE_HOST;
-	}
 
 	if (new_connected) {
 		pwr_opmode = TPS_POWER_STATUS_PWROPMODE(st.pwr_status);
@@ -1851,8 +1852,12 @@ static void cd321x_complete(struct tps6598x *tps)
 		int ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
 
 		/* After a sleep or a refused one: never waited for in silence, and never longer */
-		if (!tipd_apple_sleep_ssps_rules(tps))
-			ret = 0;
+		if (!tipd_apple_sleep_ssps_rules(tps) && ret)
+			dev_warn(tps->dev,
+				 "didn't take system power state S0: %d; set up again by its next event\n",
+				 ret);
+		else if (!tipd_apple_sleep_ssps_rules(tps))
+			dev_dbg(tps->dev, "system power state S0\n");
 		else if (ret)
 			dev_warn(tps->dev, "didn't take system power state S0: %d after %lld ms; set up again by its next event\n",
 				 ret, ktime_ms_delta(ktime_get(), start));
@@ -3157,6 +3162,24 @@ bool tipd_replug_supported(struct tps6598x *tps)
 	return con && !tipd_lock_key(tps, key);
 }
 
+static bool tipd_replug_dbma_held(struct tps6598x *tps)
+{
+	return tps->dbma_at_probe || tipd_debugfs_dbma_held(tps);
+}
+
+static bool tipd_replug_pm_blocked(struct tps6598x *tps)
+{
+	struct cd321x *cd321x;
+	enum cd321x_pm_phase phase;
+
+	if (!tps->data || tps->data->tps_struct_size < sizeof(*cd321x))
+		return false;
+
+	cd321x = container_of(tps, struct cd321x, tps);
+	phase = READ_ONCE(cd321x->pm.phase);
+	return phase == CD321X_PM_PREPARED || phase == CD321X_PM_REMOVED;
+}
+
 /*
  * As tipd_apple_reset_inherited_connection() does it: unlocked, "DISC", the app mode back, locked
  * again. The port lock is held only for the commands: meanwhile the interrupt handler sees the
@@ -3172,20 +3195,27 @@ static void tipd_replug_work(struct work_struct *work)
 	static const u8 locked[4];
 	u8 seconds = READ_ONCE(tps->replug_seconds), result = 0;
 	unsigned long timeout;
-	int ret, lock_ret, mode = -1;
-	unsigned int tries;
+	bool unlocked = false, aborted = false;
+	int ret, lock_ret = 0, mode = -1;
+	unsigned int tries = 0;
 	u8 key[4];
 
 	mutex_lock(&tps->lock);
+	if (tipd_replug_dbma_held(tps) || tipd_replug_pm_blocked(tps)) {
+		mutex_unlock(&tps->lock);
+		dev_dbg(tps->dev, "port replug skipped: controller in debug mode or inactive\n");
+		return;
+	}
 	ret = tipd_lock_key(tps, key);
 	if (!ret)
 		ret = tps6598x_exec_cmd_gap(tps, "LOCK", sizeof(key), key, sizeof(result), &result,
 					    1000, 0, CD321X_SSPS_READ_GAP_US);
 	if (!ret && result)
 		ret = -EIO;
-	if (!ret)
-		ret = tps6598x_exec_cmd_gap(tps, "DISC", sizeof(seconds), &seconds, 0, NULL, 5000, 0,
-					    CD321X_SSPS_READ_GAP_US);
+	unlocked = !ret;
+	if (unlocked)
+		ret = tps6598x_exec_cmd_gap(tps, "DISC", sizeof(seconds), &seconds, 0, NULL, 5000,
+					    0, CD321X_SSPS_READ_GAP_US);
 	mutex_unlock(&tps->lock);
 
 	if (!ret) {
@@ -3193,31 +3223,52 @@ static void tipd_replug_work(struct work_struct *work)
 		timeout = jiffies + msecs_to_jiffies(2000);
 		do {
 			mutex_lock(&tps->lock);
+			if (tipd_replug_dbma_held(tps) || tipd_replug_pm_blocked(tps)) {
+				mutex_unlock(&tps->lock);
+				ret = -EBUSY;
+				lock_ret = -EBUSY;
+				aborted = true;
+				break;
+			}
 			mode = tps6598x_check_mode(tps);
 			mutex_unlock(&tps->lock);
 			if (mode == TPS_MODE_APP || mode == TPS_MODE_APP1)
 				break;
 			msleep(20);
 		} while (time_before(jiffies, timeout));
-		if (mode != TPS_MODE_APP && mode != TPS_MODE_APP1)
+		if (!aborted && mode != TPS_MODE_APP && mode != TPS_MODE_APP1)
 			ret = mode < 0 ? mode : -ETIMEDOUT;
 	}
 
-	for (tries = 1; ; tries++) {
-		mutex_lock(&tps->lock);
-		lock_ret = tps6598x_exec_cmd_gap(tps, "LOCK", sizeof(locked), locked, 0, NULL, 5000, 0,
-						 CD321X_SSPS_READ_GAP_US);
-		mutex_unlock(&tps->lock);
-		if (!lock_ret || tries >= TIPD_REPLUG_RELOCK_TRIES)
-			break;
-		msleep(500);
+	if (unlocked && !aborted) {
+		for (tries = 1; ; tries++) {
+			mutex_lock(&tps->lock);
+			if (tipd_replug_dbma_held(tps) || tipd_replug_pm_blocked(tps)) {
+				mutex_unlock(&tps->lock);
+				lock_ret = -EBUSY;
+				break;
+			}
+			lock_ret = tps6598x_exec_cmd_gap(tps, "LOCK", sizeof(locked), locked,
+							 0, NULL, 5000, 0,
+							 CD321X_SSPS_READ_GAP_US);
+			mutex_unlock(&tps->lock);
+			if (!lock_ret || tries >= TIPD_REPLUG_RELOCK_TRIES)
+				break;
+			msleep(500);
+		}
 	}
 
-	if (ret || lock_ret)
-		dev_warn(tps->dev, "port replug for its partner failed: %d (unlock result %u), locked again: %d (try %u)\n",
+	if (!unlocked)
+		dev_warn(tps->dev,
+			 "port replug for its partner failed: %d (unlock result %u), relock skipped\n",
+			 ret, result);
+	else if (ret || lock_ret)
+		dev_warn(tps->dev,
+			 "port replug for its partner failed: %d (unlock result %u), locked again: %d (try %u)\n",
 			 ret, result, lock_ret, tries);
 	else
-		dev_info(tps->dev, "port replugged for its partner (%u s disconnected), locked again (try %u)\n",
+		dev_info(tps->dev,
+			 "port replugged for its partner (%u s disconnected), locked again (try %u)\n",
 			 seconds, tries);
 }
 
@@ -3227,6 +3278,8 @@ static int tipd_replug_enqueue_locked(struct tps6598x *tps, u8 seconds)
 	lockdep_assert_held(&tipd_ports_lock);
 	if (!tps->port_node.next || list_empty(&tps->port_node))
 		return -ENODEV;
+	if (tipd_replug_dbma_held(tps) || tipd_replug_pm_blocked(tps))
+		return -EBUSY;
 	if (work_busy(&tps->replug_work))
 		return -EBUSY;
 	WRITE_ONCE(tps->replug_seconds, seconds);
@@ -3318,7 +3371,7 @@ static void cd321x_replug_kept_attach(struct tps6598x *tps)
 	int ret;
 
 	if (!device_is_compatible(tps->dev, "apple,cd321x") || !tps->role_sw ||
-	    !tipd_replug_supported(tps))
+	    tipd_replug_dbma_held(tps) || !tipd_replug_supported(tps))
 		return;
 	scoped_guard(mutex, &tps->lock) {
 		if (!tps6598x_read_status(tps, &status) || (status & TPS_STATUS_PLUG_PRESENT))
@@ -3348,6 +3401,8 @@ int tipd_replug_request(struct tps6598x *tps, u8 seconds)
 		return -ENODEV;
 	if (!tipd_replug_supported(tps))
 		return -EOPNOTSUPP;
+	if (tipd_replug_dbma_held(tps) || tipd_replug_pm_blocked(tps))
+		return -EBUSY;
 	return tipd_replug_queue(tps, seconds);
 }
 EXPORT_SYMBOL_IF_KUNIT(tipd_replug_request);
@@ -3832,3 +3887,398 @@ const struct tipd_data tipd_apple_sn201202x_data = {
 	.complete = cd321x_complete,
 	.shutdown = cd321x_shutdown,
 };
+
+#if IS_ENABLED(CONFIG_TYPEC_TIPD_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/property.h>
+
+struct tipd_apple_test_ctrl {
+	struct cd321x cd;
+	struct tipd_debugfs debugfs;
+	struct tipd_data data;
+	u8 last_data1[4];
+	unsigned int unlock_cmds;
+	unsigned int disc_cmds;
+	unsigned int relock_cmds;
+	unsigned int read_ops;
+	int lock_cmd_write_err;
+	u8 unlock_result;
+	int ssps_s0_ret;
+	unsigned int ssps_s0_calls;
+	u64 int_mask;
+	bool set_dbma_on_mode_read;
+	bool set_pm_prepared_on_mode_read;
+};
+
+static int tipd_apple_test_reg_read(void *context, const void *reg, size_t reg_size,
+				    void *val, size_t val_size)
+{
+	struct tipd_apple_test_ctrl *tc = context;
+	u8 addr = *(const u8 *)reg;
+
+	tc->read_ops++;
+	memset(val, 0, val_size);
+
+	switch (addr) {
+	case TPS_REG_CMD1:
+		return 0;
+	case TPS_REG_DATA1:
+		if (val_size)
+			*(u8 *)val = tc->unlock_result;
+		return 0;
+	case TPS_REG_MODE:
+		if (tc->set_dbma_on_mode_read)
+			WRITE_ONCE(tc->debugfs.dbma_holders, 1);
+		if (tc->set_pm_prepared_on_mode_read)
+			WRITE_ONCE(tc->cd.pm.phase, CD321X_PM_PREPARED);
+		memcpy(val, tps6598x_modes[TPS_MODE_APP], min_t(size_t, val_size, 4));
+		return 0;
+	case TPS_REG_INT_MASK1:
+		memcpy(val, &tc->int_mask, min(val_size, sizeof(tc->int_mask)));
+		return 0;
+	default:
+		return 0;
+	}
+}
+
+static int tipd_apple_test_reg_write(void *context, const void *data, size_t count)
+{
+	struct tipd_apple_test_ctrl *tc = context;
+	const u8 *buf = data;
+
+	if (!count)
+		return 0;
+
+	switch (buf[0]) {
+	case TPS_REG_DATA1:
+		memset(tc->last_data1, 0, sizeof(tc->last_data1));
+		if (count > 1)
+			memcpy(tc->last_data1, buf + 1,
+			       min(count - 1, sizeof(tc->last_data1)));
+		return 0;
+	case TPS_REG_CMD1:
+		if (count < 5)
+			return -EINVAL;
+		if (!memcmp(buf + 1, "LOCK", 4)) {
+			static const u8 zeros[4];
+
+			if (!memcmp(tc->last_data1, zeros, sizeof(zeros))) {
+				tc->relock_cmds++;
+			} else {
+				tc->unlock_cmds++;
+				if (tc->lock_cmd_write_err)
+					return tc->lock_cmd_write_err;
+			}
+		} else if (!memcmp(buf + 1, "DISC", 4)) {
+			tc->disc_cmds++;
+		}
+		return 0;
+	default:
+		return 0;
+	}
+}
+
+static const struct regmap_bus tipd_apple_test_regmap_bus = {
+	.read = tipd_apple_test_reg_read,
+	.write = tipd_apple_test_reg_write,
+	.reg_format_endian_default = REGMAP_ENDIAN_NATIVE,
+	.val_format_endian_default = REGMAP_ENDIAN_NATIVE,
+};
+
+static const struct property_entry tipd_apple_test_replug_props[] = {
+	PROPERTY_ENTRY_STRING("compatible", "apple,cd321x"),
+	PROPERTY_ENTRY_STRING("apple,debug-lock-key", "313J"),
+	{ }
+};
+
+static const struct software_node tipd_apple_test_parent_node = {
+	.name = "tipd-apple-test-port",
+	.properties = tipd_apple_test_replug_props,
+};
+
+static const struct software_node tipd_apple_test_conn_node = {
+	.name = "connector",
+	.parent = &tipd_apple_test_parent_node,
+};
+
+static const struct software_node * const tipd_apple_test_nodes[] = {
+	&tipd_apple_test_parent_node,
+	&tipd_apple_test_conn_node,
+	NULL
+};
+
+static void tipd_apple_test_unreg_nodes(void *data)
+{
+	struct device *dev = data;
+
+	device_remove_software_node(dev);
+	software_node_unregister_node_group(tipd_apple_test_nodes);
+}
+
+static void tipd_apple_test_noop_work(struct work_struct *work)
+{
+}
+
+static void tipd_apple_test_port_cleanup(void *data)
+{
+	struct cd321x *cd = data;
+
+	scoped_guard(mutex, &cd->tps.lock)
+		cd321x_pm_remove(&cd->pm);
+	tipd_port_list_del(&cd->tps);
+	cancel_delayed_work_sync(&cd->resume_work);
+	cancel_delayed_work_sync(&cd->update_work);
+	cancel_delayed_work_sync(&cd->rearm_work);
+}
+
+static struct tipd_apple_test_ctrl *tipd_apple_test_setup_replug(struct kunit *test)
+{
+	struct tipd_apple_test_ctrl *tc;
+	struct device *dev;
+	int ret;
+
+	dev = kunit_device_register(test, "tipd-apple-replug-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	ret = software_node_register_node_group(tipd_apple_test_nodes);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = device_add_software_node(dev, &tipd_apple_test_parent_node);
+	if (ret) {
+		software_node_unregister_node_group(tipd_apple_test_nodes);
+		KUNIT_FAIL_AND_ABORT(test, "device_add_software_node failed: %d", ret);
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, tipd_apple_test_unreg_nodes, dev), 0);
+
+	tc = kunit_kzalloc(test, sizeof(*tc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tc);
+
+	tc->data = tipd_apple_cd321x_data;
+	tc->cd.tps.dev = dev;
+	tc->cd.tps.data = &tc->data;
+	tc->cd.tps.debugfs = &tc->debugfs;
+	mutex_init(&tc->cd.tps.lock);
+	tc->cd.tps.regmap = devm_regmap_init(dev, &tipd_apple_test_regmap_bus, tc,
+					     &tps6598x_regmap_config);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tc->cd.tps.regmap);
+
+	INIT_DELAYED_WORK(&tc->cd.resume_work, tipd_apple_test_noop_work);
+	INIT_DELAYED_WORK(&tc->cd.update_work, tipd_apple_test_noop_work);
+	INIT_DELAYED_WORK(&tc->cd.rearm_work, tipd_apple_test_noop_work);
+	tc->cd.pm.phase = CD321X_PM_RUNNING;
+
+	tipd_port_list_add(&tc->cd.tps);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, tipd_apple_test_port_cleanup, &tc->cd),
+			0);
+	return tc;
+}
+
+static void cd321x_usb_role_uses_snapshot_test(struct kunit *test)
+{
+	struct cd321x_status st = {
+		.data_status = TPS_DATA_STATUS_USB3_CONNECTION |
+			       TPS_DATA_STATUS_USB_DATA_ROLE,
+	};
+	struct tps6598x tps = {
+		/* Live state disagrees with the debounced snapshot. */
+		.data_status = TPS_DATA_STATUS_USB3_CONNECTION,
+	};
+
+	KUNIT_EXPECT_EQ(test, cd321x_usb_role(0), USB_ROLE_NONE);
+	KUNIT_EXPECT_EQ(test, cd321x_usb_role(TPS_DATA_STATUS_USB_DATA_ROLE),
+			USB_ROLE_NONE);
+	KUNIT_EXPECT_EQ(test, cd321x_usb_role(tps.data_status), USB_ROLE_HOST);
+	KUNIT_EXPECT_EQ(test, cd321x_usb_role(st.data_status), USB_ROLE_DEVICE);
+	KUNIT_EXPECT_EQ(test, cd321x_usb_role(TPS_DATA_STATUS_USB2_CONNECTION),
+			USB_ROLE_HOST);
+}
+
+static void tipd_replug_guards_dbma_and_pm_test(struct kunit *test)
+{
+	static const struct tipd_data plain_data = {
+		.tps_struct_size = sizeof(struct tps6598x),
+	};
+	struct tps6598x plain_tps = { };
+	struct tipd_apple_test_ctrl *tc = tipd_apple_test_setup_replug(test);
+
+	/* Plain tps6598x structs must not read beyond struct tps6598x. */
+	KUNIT_EXPECT_FALSE(test, tipd_replug_pm_blocked(&plain_tps));
+	plain_tps.data = &plain_data;
+	KUNIT_EXPECT_FALSE(test, tipd_replug_pm_blocked(&plain_tps));
+
+	INIT_WORK(&tc->cd.tps.replug_work, tipd_apple_test_noop_work);
+
+	/* dbma_at_probe blocks request and kept-attach replug without bus I/O. */
+	tc->cd.tps.dbma_at_probe = 1;
+	tc->cd.tps.role_sw = (struct usb_role_switch *)tc;
+	KUNIT_EXPECT_EQ(test, tipd_replug_request(&tc->cd.tps, 0), -EBUSY);
+	cd321x_replug_kept_attach(&tc->cd.tps);
+	KUNIT_EXPECT_EQ(test, tc->read_ops, 0U);
+	tc->cd.tps.role_sw = NULL;
+	tc->cd.tps.dbma_at_probe = 0;
+
+	/* Debugfs DBMa holder blocks request when CONFIG_DEBUG_FS is enabled. */
+	if (IS_ENABLED(CONFIG_DEBUG_FS)) {
+		WRITE_ONCE(tc->debugfs.dbma_holders, 1);
+		KUNIT_EXPECT_EQ(test, tipd_replug_request(&tc->cd.tps, 0), -EBUSY);
+		WRITE_ONCE(tc->debugfs.dbma_holders, 0);
+	}
+
+	/* PM prepared / removed phases block request cleanly. */
+	WRITE_ONCE(tc->cd.pm.phase, CD321X_PM_PREPARED);
+	KUNIT_EXPECT_EQ(test, tipd_replug_request(&tc->cd.tps, 0), -EBUSY);
+	WRITE_ONCE(tc->cd.pm.phase, CD321X_PM_REMOVED);
+	KUNIT_EXPECT_EQ(test, tipd_replug_request(&tc->cd.tps, 0), -EBUSY);
+	WRITE_ONCE(tc->cd.pm.phase, CD321X_PM_RUNNING);
+}
+
+static void tipd_replug_work_skips_relock_on_failed_unlock_test(struct kunit *test)
+{
+	struct tipd_apple_test_ctrl *tc = tipd_apple_test_setup_replug(test);
+
+	/* Non-zero unlock result byte: DISC and relock LOCK 0000 must not run. */
+	tc->unlock_result = 1;
+	tc->cd.tps.replug_seconds = 0;
+	tipd_replug_work(&tc->cd.tps.replug_work);
+	KUNIT_EXPECT_EQ(test, tc->unlock_cmds, 1U);
+	KUNIT_EXPECT_EQ(test, tc->disc_cmds, 0U);
+	KUNIT_EXPECT_EQ(test, tc->relock_cmds, 0U);
+
+	/* Transport error on unlock LOCK: DISC and relock LOCK 0000 must not run. */
+	tc->unlock_result = 0;
+	tc->lock_cmd_write_err = -EIO;
+	tipd_replug_work(&tc->cd.tps.replug_work);
+	KUNIT_EXPECT_EQ(test, tc->unlock_cmds, 2U);
+	KUNIT_EXPECT_EQ(test, tc->disc_cmds, 0U);
+	KUNIT_EXPECT_EQ(test, tc->relock_cmds, 0U);
+}
+
+static void tipd_replug_work_respects_dbma_and_pm_test(struct kunit *test)
+{
+	struct tipd_apple_test_ctrl *tc = tipd_apple_test_setup_replug(test);
+
+	tc->cd.tps.replug_seconds = 0;
+
+	/* Already in DBMa at entry: zero commands sent. */
+	tc->cd.tps.dbma_at_probe = 1;
+	tipd_replug_work(&tc->cd.tps.replug_work);
+	KUNIT_EXPECT_EQ(test, tc->unlock_cmds, 0U);
+	KUNIT_EXPECT_EQ(test, tc->disc_cmds, 0U);
+	KUNIT_EXPECT_EQ(test, tc->relock_cmds, 0U);
+	tc->cd.tps.dbma_at_probe = 0;
+
+	/* PM prepared during the unlocked sleep window aborts before relock. */
+	tc->set_pm_prepared_on_mode_read = true;
+	tipd_replug_work(&tc->cd.tps.replug_work);
+	KUNIT_EXPECT_EQ(test, tc->unlock_cmds, 1U);
+	KUNIT_EXPECT_EQ(test, tc->disc_cmds, 1U);
+	KUNIT_EXPECT_EQ(test, tc->relock_cmds, 0U);
+	tc->set_pm_prepared_on_mode_read = false;
+	WRITE_ONCE(tc->cd.pm.phase, CD321X_PM_RUNNING);
+
+	/* Debugfs DBMa acquired during the sleep window aborts before relock. */
+	if (IS_ENABLED(CONFIG_DEBUG_FS)) {
+		tc->set_dbma_on_mode_read = true;
+		tipd_replug_work(&tc->cd.tps.replug_work);
+		KUNIT_EXPECT_EQ(test, tc->unlock_cmds, 2U);
+		KUNIT_EXPECT_EQ(test, tc->disc_cmds, 2U);
+		KUNIT_EXPECT_EQ(test, tc->relock_cmds, 0U);
+		tc->set_dbma_on_mode_read = false;
+		WRITE_ONCE(tc->debugfs.dbma_holders, 0);
+	}
+
+	/* Positive control: clean replug sends unlock, DISC, and one relock. */
+	tc->unlock_cmds = 0;
+	tc->disc_cmds = 0;
+	tc->relock_cmds = 0;
+	tipd_replug_work(&tc->cd.tps.replug_work);
+	KUNIT_EXPECT_EQ(test, tc->unlock_cmds, 1U);
+	KUNIT_EXPECT_EQ(test, tc->disc_cmds, 1U);
+	KUNIT_EXPECT_EQ(test, tc->relock_cmds, 1U);
+}
+
+static int tipd_apple_test_switch_power_state(struct tps6598x *tps, u8 target_state)
+{
+	struct cd321x *cd = container_of(tps, struct cd321x, tps);
+	struct tipd_apple_test_ctrl *tc = container_of(cd, struct tipd_apple_test_ctrl, cd);
+
+	if (target_state == TPS_SYSTEM_POWER_STATE_S0)
+		tc->ssps_s0_calls++;
+	return tc->ssps_s0_ret;
+}
+
+static void cd321x_complete_preserves_ssps_s0_failure_test(struct kunit *test)
+{
+	static const struct property_entry ssps_only_props[] = {
+		PROPERTY_ENTRY_BOOL("apple,sleep-ssps"),
+		{ }
+	};
+	struct tipd_apple_test_ctrl *tc;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "tipd-apple-ssps-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test,
+			device_create_managed_software_node(dev, ssps_only_props, NULL), 0);
+
+	tc = kunit_kzalloc(test, sizeof(*tc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tc);
+
+	tc->data = tipd_apple_cd321x_data;
+	tc->data.switch_power_state = tipd_apple_test_switch_power_state;
+	tc->cd.tps.dev = dev;
+	tc->cd.tps.data = &tc->data;
+	mutex_init(&tc->cd.tps.lock);
+	tc->cd.tps.regmap = devm_regmap_init(dev, &tipd_apple_test_regmap_bus, tc,
+					     &tps6598x_regmap_config);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tc->cd.tps.regmap);
+
+	INIT_DELAYED_WORK(&tc->cd.resume_work, tipd_apple_test_noop_work);
+	INIT_DELAYED_WORK(&tc->cd.update_work, tipd_apple_test_noop_work);
+	INIT_DELAYED_WORK(&tc->cd.rearm_work, tipd_apple_test_noop_work);
+	tipd_port_list_add(&tc->cd.tps);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, tipd_apple_test_port_cleanup, &tc->cd),
+			0);
+
+	/* Controller without apple,sleep-ssps-rules (e.g. J313) with intact INT_MASK1. */
+	KUNIT_ASSERT_FALSE(test, tipd_apple_sleep_ssps_rules(&tc->cd.tps));
+	tc->int_mask = tipd_apple_irq_mask(&tc->cd.tps);
+
+	/* Failed SSPS S0 must set setup_pending even without apple,sleep-ssps-rules. */
+	tc->cd.pm.phase = CD321X_PM_PREPARED;
+	tc->cd.pm.setup_pending = false;
+	tc->cd.ssps_s3_sent = true;
+	tc->ssps_s0_ret = -ETIMEDOUT;
+	cd321x_complete(&tc->cd.tps);
+	KUNIT_EXPECT_EQ(test, tc->ssps_s0_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, tc->cd.pm.setup_pending);
+
+	/* Successful SSPS S0 with intact INT_MASK1 keeps setup_pending clear. */
+	tc->cd.pm.phase = CD321X_PM_PREPARED;
+	tc->cd.pm.setup_pending = false;
+	tc->cd.ssps_s3_sent = true;
+	tc->ssps_s0_ret = 0;
+	cd321x_complete(&tc->cd.tps);
+	KUNIT_EXPECT_EQ(test, tc->ssps_s0_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, tc->cd.pm.setup_pending);
+}
+
+static struct kunit_case tipd_apple_kunit_cases[] = {
+	KUNIT_CASE(cd321x_usb_role_uses_snapshot_test),
+	KUNIT_CASE(tipd_replug_guards_dbma_and_pm_test),
+	KUNIT_CASE(tipd_replug_work_skips_relock_on_failed_unlock_test),
+	KUNIT_CASE(tipd_replug_work_respects_dbma_and_pm_test),
+	KUNIT_CASE(cd321x_complete_preserves_ssps_s0_failure_test),
+	{}
+};
+
+static struct kunit_suite tipd_apple_kunit_suite = {
+	.name = "tipd-apple",
+	.test_cases = tipd_apple_kunit_cases,
+};
+
+kunit_test_suite(tipd_apple_kunit_suite);
+#endif /* IS_ENABLED(CONFIG_TYPEC_TIPD_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT) */
