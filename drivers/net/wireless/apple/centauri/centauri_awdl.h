@@ -40,6 +40,7 @@ struct centauri_awdl;
 #define CEN_AWDL_TLV_CAPS		0xfe09U
 #define CEN_AWDL_TLV_SYNC_PARAMS	0xff04U
 #define CEN_AWDL_TLV_ELECTION		0xff05U
+#define CEN_AWDL_TLV_PEER_VHT		0xff11U	/* PEER_ADD: the peer's VHT element */
 #define CEN_AWDL_TLV_CHANSEQ		0xff12U
 /* Raw VHT capabilities element reported in the command 8 defaults. */
 #define CEN_AWDL_TLV_VHT_IE		0x00bfU
@@ -49,6 +50,8 @@ struct centauri_awdl;
 #define CEN_AWDL_SYNC_PARAMS_MAX	72
 #define CEN_AWDL_EXTRA_TLVS_MAX		384
 #define CEN_AWDL_VHT_IE_MAX		16U
+#define CEN_AWDL_PEER_HT_LEN		26U	/* HT capabilities element body */
+#define CEN_AWDL_PEER_VHT_LEN		14U	/* VHT capabilities element */
 #define CEN_AWDL_SVC_TLVS_MAX		220U
 #define CEN_AWDL_ARPA_MAX		63U
 #define CEN_AWDL_PENDING_PEERS_MAX	8U
@@ -194,12 +197,26 @@ struct cen_awdl_chanseq {
 } __packed;
 static_assert(sizeof(struct cen_awdl_chanseq) == 40);
 
+/*
+ * PEER_ADD as traced: the peer's address, its channel sequence without the
+ * trailing reserved word, its HT capabilities element and, as a TLV, its VHT
+ * capabilities element. A peer whose capabilities are not known gets a zero
+ * HT element and no TLV.
+ */
 struct cen_awdl_peer_add_req {
 	u8 mac[ETH_ALEN];
-	struct cen_awdl_chanseq chanseq;
-	u8 flags[26];
+	u8 chanseq[sizeof(struct cen_awdl_chanseq) - sizeof(__le16)];
+	u8 ht_eid;
+	u8 ht_len;
+	u8 ht[CEN_AWDL_PEER_HT_LEN];
+	struct cen_awdl_tlv_hdr vht_hdr;
+	u8 vht[CEN_AWDL_PEER_VHT_LEN];
 } __packed;
-static_assert(sizeof(struct cen_awdl_peer_add_req) == 72);
+#define CEN_AWDL_PEER_ADD_BASE_LEN	72U
+static_assert(offsetof(struct cen_awdl_peer_add_req, ht_eid) == 44);
+static_assert(offsetof(struct cen_awdl_peer_add_req, vht_hdr) ==
+	      CEN_AWDL_PEER_ADD_BASE_LEN);
+static_assert(sizeof(struct cen_awdl_peer_add_req) == 90);
 
 /* 10-byte ACIPC clientdata appended to data TX transfer ring open messages. */
 struct cen_awdl_tx_clientdata {
@@ -249,6 +266,11 @@ struct cen_awdl_rx_peer_info {
 	/* The sender's own channel sequence (TLV 0x12, channel/opclass pairs). */
 	bool has_chanseq;
 	struct cen_awdl_chanseq chanseq;
+	/* HT capability fields and VHT capabilities element (TLVs 0x07, 0x11). */
+	bool has_ht;
+	u8 ht[CEN_AWDL_PEER_HT_LEN];
+	bool has_vht;
+	u8 vht[CEN_AWDL_PEER_VHT_LEN];
 };
 
 /* Radiotap fields of a received management frame used for AWDL. */
@@ -280,6 +302,7 @@ struct cen_awdl_parent {
 /* A peer the firmware was given lately, so it is not given again at once. */
 struct cen_awdl_recent_peer {
 	u8 mac[ETH_ALEN];
+	u8 caps;	/* how many of its capability elements it was given with */
 	unsigned long added;
 };
 

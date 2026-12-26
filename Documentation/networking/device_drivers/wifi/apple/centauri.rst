@@ -168,7 +168,12 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   sequence when none was heard yet; a peer is not given to the firmware
   again within 5 s. ``awdl_peers`` lists each advertised sequence
   (``seq`` rows) and ``awdl_status`` counts the peers added with their
-  own sequence and how many of those differ from ours. Unicast TX (or an ``add``
+  own sequence and how many of those differ from ours. The peer's HT and VHT
+  capabilities (TLVs ``0x07`` and ``0x11`` of its action frames) follow the
+  sequence in the same command (``0xff11``) when both were heard;
+  ``awdl_status`` counts these and the peers added without them, and a peer
+  heard to have them only after it was added is added again while it has no
+  TX ring. Unicast TX (or an ``add``
   written to ``awdl_peers``) opens one of four per-peer TX rings (32..35,
   also on completion ring 78). When all four are taken, the idle ring
   unused the longest goes to the new peer, and only after 5 s unused;
