@@ -78,6 +78,7 @@ struct usb_hub {
 	struct delayed_work	leds;
 	struct delayed_work	init_work;
 	struct delayed_work	post_resume_work;
+	struct delayed_work	ss_reconnect_work;
 	struct work_struct      events;
 	spinlock_t		irq_urb_lock;
 	struct timer_list	irq_urb_retry;
@@ -194,6 +195,23 @@ static inline bool usb_port_ss_reconnect_backed_off(const struct usb_port *port,
 	return time_before(now, port->ss_last_reconnect + port->ss_reconnect_backoff);
 }
 
+static inline unsigned long usb_port_ss_reconnect_delay_at(const struct usb_port *port,
+							   unsigned long now)
+{
+	unsigned long delay = 0;
+
+	if (usb_port_ss_reconnect_backed_off(port, now))
+		delay = (port->ss_last_reconnect + port->ss_reconnect_backoff) - now;
+	if (usb_port_ss_is_flapping(port->peer, now)) {
+		unsigned long flap_delay =
+			(port->peer->ss_last_disconnect + USB_SS_FLAP_WINDOW) - now;
+
+		if (flap_delay > delay)
+			delay = flap_delay;
+	}
+	return delay;
+}
+
 static inline void usb_port_ss_disconnect_event(struct usb_port *ss_port,
 						unsigned long now)
 {
@@ -264,20 +282,11 @@ static inline void usb_port_ss_reconnect_record(struct usb_port *port,
 	usb_port_ss_reconnect_advance_backoff(port, now);
 }
 
-static inline bool usb_port_may_queue_ss_reconnect_at(const struct usb_port *port,
-						      const struct usb_device *ss,
-						      unsigned long now)
-{
-	return port->child && !usb_port_ss_reconnect_done(port) &&
-	       !usb_port_ss_is_flapping(port->peer, now) &&
-	       !usb_port_ss_reconnect_backed_off(port, now) &&
-	       (port->reconnect_hs != port->child || port->reconnect_ss != ss);
-}
-
 static inline bool usb_port_may_queue_ss_reconnect(const struct usb_port *port,
 						   const struct usb_device *ss)
 {
-	return usb_port_may_queue_ss_reconnect_at(port, ss, jiffies);
+	return port->child && !usb_port_ss_reconnect_done(port) &&
+	       (port->reconnect_hs != port->child || port->reconnect_ss != ss);
 }
 
 /* Caller holds the hub lock and usb_port_peer_mutex. */
@@ -320,14 +329,11 @@ static inline void usb_port_ss_reconnect_event(struct usb_port *port, u16 status
 }
 
 /* A late SS hub may restart only the same, still-live USB3-capable USB2 hub. */
-static inline bool usb_port_needs_ss_reconnect_at(const struct usb_port *port,
+static inline bool usb_port_ss_reconnect_eligible(const struct usb_port *port,
 						  const struct usb_device *hs,
-						  const struct usb_device *ss,
-						  unsigned long now)
+						  const struct usb_device *ss)
 {
 	return hs && ss && !usb_port_ss_reconnect_done(port) && !port->is_superspeed &&
-	       !usb_port_ss_is_flapping(port->peer, now) &&
-	       !usb_port_ss_reconnect_backed_off(port, now) &&
 	       port->child == hs && port->peer &&
 	       port->peer->is_superspeed && port->connector_node &&
 	       port->peer->connector_node == port->connector_node &&
@@ -337,6 +343,15 @@ static inline bool usb_port_needs_ss_reconnect_at(const struct usb_port *port,
 	       ss->speed >= USB_SPEED_SUPER &&
 	       hs->descriptor.bDeviceClass == USB_CLASS_HUB &&
 	       ss->descriptor.bDeviceClass == USB_CLASS_HUB;
+}
+
+static inline bool usb_port_needs_ss_reconnect_at(const struct usb_port *port,
+						  const struct usb_device *hs,
+						  const struct usb_device *ss,
+						  unsigned long now)
+{
+	return usb_port_ss_reconnect_eligible(port, hs, ss) &&
+	       !usb_port_ss_reconnect_delay_at(port, now);
 }
 
 static inline bool usb_port_needs_ss_reconnect(const struct usb_port *port,
@@ -412,4 +427,5 @@ static inline int hub_port_debounce_be_stable(struct usb_hub *hub,
 
 #if IS_ENABLED(CONFIG_KUNIT)
 unsigned long usb_hub_id_quirks(struct usb_interface *intf);
+void hub_reconnect_ss_peer(struct usb_hub *hub);
 #endif
