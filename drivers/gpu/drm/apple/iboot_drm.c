@@ -399,6 +399,19 @@ void dcp_iboot_update_edid(struct dcp_iboot *ib)
 
 #define IBOOT_HDMI_REPROBE_DELAY	(2 * HZ)
 #define IBOOT_HDMI_REPROBE_MAX		5
+/* DisplayPort: HPD low for up to 2 ms is IRQ_HPD */
+#define IBOOT_IRQ_HPD_MAX_US		2000
+#define IBOOT_IRQ_HPD_CONFIRM_MIN_US	(IBOOT_IRQ_HPD_MAX_US + 500)
+#define IBOOT_IRQ_HPD_CONFIRM_MAX_US	(IBOOT_IRQ_HPD_MAX_US + 1500)
+
+static void iboot_hdmi_irq_hpd_wait(void)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_hdmi_irq_hpd_wait);
+#endif
+	usleep_range(IBOOT_IRQ_HPD_CONFIRM_MIN_US,
+		     IBOOT_IRQ_HPD_CONFIRM_MAX_US);
+}
 
 static int iboot_hpd_gpio_value(struct gpio_desc *hpd_gpio)
 {
@@ -552,8 +565,30 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		goto out;
 	}
 	if (hpd < 0) {
+		dev_warn_ratelimited(dcp->dev, "HPD read failed: %d\n", hpd);
 		status = connector_status_unknown;
 		goto out;
+	}
+	/*
+	 * DisplayPort converters pull HPD low for up to 2 ms (IRQ_HPD) for
+	 * service requests. Confirm a low level on an active HDMI link stays
+	 * low past IBOOT_IRQ_HPD_MAX_US before tearing the link down.
+	 */
+	if ((disp->hdmi || disp->on_hdmi) && disp->hpd_gpio &&
+	    !hpd && disp->hpd) {
+		iboot_hdmi_irq_hpd_wait();
+		t8152_hdmi_port_poll(disp);
+		hpd = iboot_hpd_gpio_value(disp->hpd_gpio);
+		if (hpd < 0) {
+			dev_warn_ratelimited(dcp->dev,
+					     "HPD confirm read failed: %d\n",
+					     hpd);
+			status = connector_status_unknown;
+			goto out;
+		}
+		if (hpd)
+			dev_dbg(dcp->dev,
+				"HDMI: ignoring transient HPD low (IRQ_HPD)\n");
 	}
 	if (!hpd) {
 		ib->hpd_bounce_count = 0;
@@ -2073,7 +2108,11 @@ static void iboot_test_hdcp_atomic_check(struct kunit *test)
 #endif
 
 struct iboot_hdmi_test_state {
+	unsigned int hpd_reads;
+	unsigned int irq_hpd_waits;
+	bool hpd_pulse;
 	int hpd_gpio_val;
+	int hpd_confirm_err;
 	int wait_hpd_ret;
 	int get_modes_ret;
 	int dptx_disconnect_ret;
@@ -2121,10 +2160,22 @@ static const struct t8152_phy_ops iboot_hdmi_test_phy_ops = {
 	.max_link_rate = 40,
 };
 
+static void iboot_hdmi_stub_irq_hpd_wait(void)
+{
+	struct iboot_hdmi_test_state *st = kunit_get_current_test()->priv;
+
+	st->irq_hpd_waits++;
+}
+
 static int iboot_hdmi_stub_gpio(struct gpio_desc *hpd_gpio)
 {
 	struct iboot_hdmi_test_state *st = kunit_get_current_test()->priv;
 
+	st->hpd_reads++;
+	if (st->hpd_pulse && st->hpd_reads > 1)
+		return 1;
+	if (st->hpd_confirm_err && st->hpd_reads > 1)
+		return st->hpd_confirm_err;
 	return st->hpd_gpio_val;
 }
 
@@ -2279,6 +2330,8 @@ iboot_hdmi_test_setup(struct kunit *test, const char *name,
 	ib->kms_work_ready = true;
 	WRITE_ONCE(ib->ready, true);
 
+	kunit_activate_static_stub(test, iboot_hdmi_irq_hpd_wait,
+				   iboot_hdmi_stub_irq_hpd_wait);
 	kunit_activate_static_stub(test, iboot_hpd_gpio_value,
 				   iboot_hdmi_stub_gpio);
 	kunit_activate_static_stub(test, iboot_dptx_disconnect,
@@ -2324,6 +2377,82 @@ iboot_hdmi_test_setup(struct kunit *test, const char *name,
 	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_return,
 				   iboot_hdmi_stub_rtkit_return);
 	return tctx;
+}
+
+static void iboot_test_hdmi_irq_hpd_confirm(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_hdmi_test_setup(test, "iboot-irq-hpd", &st);
+	struct dcp_iboot *ib = tctx->ib;
+
+	ib->disp.hpd = 1;
+	ib->powered = true;
+	ib->mode_set = true;
+	ib->nr_tmodes = 1;
+	ib->nr_cmodes = 1;
+
+	/* Transient low (<= 2 ms IRQ_HPD) recovers on re-read without teardown. */
+	st->hpd_gpio_val = 0;
+	st->hpd_pulse = true;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_EQ(test, st->hpd_reads, 2U);
+	KUNIT_EXPECT_EQ(test, st->irq_hpd_waits, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 0U);
+	KUNIT_EXPECT_EQ(test, st->phy_deactivates, 0U);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 1);
+
+	/* Error during confirmation read leaves the active link untouched. */
+	st->hpd_reads = 0;
+	st->irq_hpd_waits = 0;
+	st->hpd_pulse = false;
+	st->hpd_confirm_err = -EIO;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_unknown);
+	KUNIT_EXPECT_EQ(test, st->hpd_reads, 2U);
+	KUNIT_EXPECT_EQ(test, st->irq_hpd_waits, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 0U);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 1);
+
+	/* A > 2 ms bounce rising during the confirm wait still retrains. */
+	st->hpd_reads = 0;
+	st->irq_hpd_waits = 0;
+	st->hpd_confirm_err = 0;
+	st->hpd_pulse = true;
+	ib->disp.hpd_bounced = true;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_EQ(test, st->hpd_reads, 2U);
+	KUNIT_EXPECT_EQ(test, st->irq_hpd_waits, 1U);
+	KUNIT_EXPECT_FALSE(test, ib->disp.hpd_bounced);
+	KUNIT_EXPECT_EQ(test, ib->hpd_bounce_count, 1U);
+	KUNIT_EXPECT_EQ(test, st->phy_activates, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_connects, 1U);
+
+	/* Already disconnected: no confirmation sleep on steady low. */
+	ib->disp.hpd = 0;
+	st->hpd_reads = 0;
+	st->irq_hpd_waits = 0;
+	st->hpd_pulse = false;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, st->hpd_reads, 1U);
+	KUNIT_EXPECT_EQ(test, st->irq_hpd_waits, 0U);
+
+	/* Sustained low on an active link confirms and tears down cleanly. */
+	ib->disp.hpd = 1;
+	ib->powered = true;
+	ib->nr_tmodes = 1;
+	ib->nr_cmodes = 1;
+	st->hpd_reads = 0;
+	st->irq_hpd_waits = 0;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, st->hpd_reads, 2U);
+	KUNIT_EXPECT_EQ(test, st->irq_hpd_waits, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, st->phy_deactivates, 1U);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 0);
 }
 
 static void iboot_test_hdmi_boot_lit_noop(struct kunit *test)
@@ -2719,6 +2848,7 @@ static struct kunit_case iboot_drm_test_cases[] = {
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 	KUNIT_CASE(iboot_test_hdcp_atomic_check),
 #endif
+	KUNIT_CASE(iboot_test_hdmi_irq_hpd_confirm),
 	KUNIT_CASE(iboot_test_hdmi_boot_lit_noop),
 	KUNIT_CASE(iboot_test_hdmi_slow_sink_recovery),
 	KUNIT_CASE(iboot_test_hdmi_partial_disconnect_s2r),
