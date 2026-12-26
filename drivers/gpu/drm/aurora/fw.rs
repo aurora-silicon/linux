@@ -5101,6 +5101,71 @@ pub(crate) fn m5_restart_blame(
     } else if in_flight == 0 { M5Blame::Idle } else { M5Blame::Render(asid) }
 }
 
+pub(crate) const G17P_RECOVERY_RECORDS: usize = 256;
+pub(crate) const G17P_RECOVERY_VALID: u32 = 1 << 0;
+pub(crate) const G17P_RECOVERY_CANCELLED: u32 = 1 << 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum G17pRecoveryRecord {
+    End,
+    Listed { qid: u32, stamp_seq: u32, cancelled: bool },
+}
+
+pub(crate) const fn decode_g17p_recovery_record(flags: u32, stamp: u32) -> G17pRecoveryRecord {
+    if flags & G17P_RECOVERY_VALID == 0 {
+        return G17pRecoveryRecord::End;
+    }
+    G17pRecoveryRecord::Listed {
+        qid: (flags >> 4) & 0x7f,
+        stamp_seq: stamp >> 8,
+        cancelled: flags & G17P_RECOVERY_CANCELLED != 0,
+    }
+}
+
+/// Walks a packed G17P recovery table (stopping at the first record without `VALID`),
+/// matches `VALID | CANCELLED` records against `slots` registered before `before` by either
+/// primary QID (`slots[qid]`) or auxiliary QID (`aux_qid`, i.e. TA QID of a render pair),
+/// and returns `(listed, cancelled)`.
+pub(crate) fn apply_g17p_recovery_records<T>(
+    records: impl IntoIterator<Item = (u32, u32)>,
+    slots: &[Option<T>],
+    before: u64,
+    reg_gen: impl Fn(&T) -> u64,
+    aux_qid: impl Fn(&T) -> u32,
+    mut on_cancel: impl FnMut(&T, u32) -> bool,
+    mut on_record: impl FnMut(usize, u32, u32),
+) -> (usize, usize) {
+    let mut listed = 0usize;
+    let mut cancelled = 0usize;
+    for (flags, stamp) in records {
+        let G17pRecoveryRecord::Listed { qid, stamp_seq, cancelled: is_cancelled } =
+            decode_g17p_recovery_record(flags, stamp)
+        else {
+            break;
+        };
+        on_record(listed, flags, stamp);
+        listed += 1;
+        if is_cancelled {
+            let target = slots
+                .get(qid as usize)
+                .and_then(Option::as_ref)
+                .filter(|ent| reg_gen(ent) < before)
+                .or_else(|| {
+                    slots
+                        .iter()
+                        .flatten()
+                        .find(|ent| aux_qid(ent) == qid && reg_gen(ent) < before)
+                });
+            if let Some(ent) = target {
+                if on_cancel(ent, stamp_seq) {
+                    cancelled += 1;
+                }
+            }
+        }
+    }
+    (listed, cancelled)
+}
+
 struct SlotEntry {
     slot: Arc<StampSlot>,
     m5_compute: bool,
@@ -12482,33 +12547,74 @@ impl Firmware {
         }
     }
 
-    fn log_g17p_recovery_table(&self, priv_cpu: *mut u8, gen: u64) {
+    #[inline(never)]
+    fn apply_g17p_recovery_table(&self, priv_cpu: *mut u8, gen: u64, before: u64) {
+        if priv_cpu.is_null() { return; }
         let table_off = if self.spec.is_sksm_v26b123() {
             v26::STATUS_B_OFF + v26::STATUS_B_RECOVERY_INFO_OFF
         } else {
             0x340 + 0x40b8
         };
-        const RECORDS: usize = 256;
         const SHOWN: usize = 16;
-        let Some(dev) = (!priv_cpu.is_null()).then(|| self.dev()).flatten() else { return };
+        let mut shown = [(0u32, 0u32); SHOWN];
         // SAFETY: `priv_cluster` covers the status block, the table included, while firmware runs.
         let table = unsafe { priv_cpu.add(table_off) };
-        shim::flush_inval_range(table, RECORDS * 8);
-        let mut listed = 0usize;
-        for i in 0..RECORDS {
-            // SAFETY: record `i < RECORDS` lies within the table.
-            let (flags, stamp) =
-                unsafe { (rd_u32(table.add(i * 8)), rd_u32(table.add(i * 8 + 4))) };
-            if flags & 1 == 0 { break; }
-            if listed < SHOWN {
+        shim::flush_inval_range(table, G17P_RECOVERY_RECORDS * 8);
+        let (listed, cancelled) = {
+            let slots = self.slots.lock();
+            apply_g17p_recovery_records(
+                (0..G17P_RECOVERY_RECORDS).map(|i| {
+                    // SAFETY: record `i < G17P_RECOVERY_RECORDS` lies within the table.
+                    unsafe { (rd_u32(table.add(i * 8)), rd_u32(table.add(i * 8 + 4))) }
+                }),
+                &slots[..],
+                before,
+                |ent| ent.reg_gen,
+                |ent| ent.aux_qid,
+                |ent, stamp_seq| ent.slot.note_recovery_cancelled(stamp_seq),
+                |idx, flags, stamp| {
+                    if let Some(dst) = shown.get_mut(idx) {
+                        *dst = (flags, stamp);
+                    }
+                },
+            )
+        };
+        if let Some(dev) = self.dev() {
+            for (i, &(flags, stamp)) in shown[..listed.min(SHOWN)].iter().enumerate() {
                 dev_warn!(
                     dev, "G17P recovery gen {} table record {}: queue {} stamp {:#x} flags {:#x}\n",
                     gen, i, (flags >> 4) & 0x7f, stamp, flags,
                 );
             }
-            listed += 1;
+            dev_warn!(
+                dev, "G17P recovery gen {} table: {} records ({} cancelled in flight)\n",
+                gen, listed, cancelled,
+            );
         }
-        dev_warn!(dev, "G17P recovery gen {} table: {} records\n", gen, listed);
+    }
+
+    #[inline(never)]
+    pub(crate) fn note_recovery_drain(
+        &self, qid: u32, asid: u32, engine: &str, what: &str, cursors: [(u32, u32, u32); 2],
+        rings: usize,
+    ) {
+        let Some(dev) = self.dev() else { return };
+        if rings >= 2 {
+            let (ta_d, ta_r, ta_p) = cursors[0];
+            let (fs_d, fs_r, fs_p) = cursors[1];
+            dev_warn!(
+                dev,
+                "G17P queue {} (asid {}): {} recovery-cancelled {} (ta done={} read={} prod={}, fs done={} read={} prod={})\n",
+                qid, asid, engine, what, ta_d, ta_r, ta_p, fs_d, fs_r, fs_p,
+            );
+        } else if rings == 1 {
+            let (d, r, p) = cursors[0];
+            dev_warn!(
+                dev,
+                "G17P queue {} (asid {}): {} recovery-cancelled {} (done={} read={} prod={})\n",
+                qid, asid, engine, what, d, r, p,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12730,8 +12836,11 @@ impl Firmware {
                 }
                 if !drained || !self.healthy.load(Ordering::Acquire) { break 'phase1; }
                 let mut restart_counts = (0usize, 0usize);
+                let mut recov_before = 0u64;
                 if let Some(v) = verdict.as_ref() {
-                    for ent in self.slots.lock().iter().flatten() {
+                    let slots = self.slots.lock();
+                    recov_before = self.slot_reg_gen.load(Ordering::Relaxed);
+                    for ent in slots.iter().flatten() {
                         let guilty =
                             v.guilty & (1u64 << (ent.asid & 63)) != 0 && ent.reg_gen < v.before;
                         if guilty {
@@ -12763,7 +12872,9 @@ impl Firmware {
                 }
                 let recovered = cur == 3;
                 if recovered {
-                    if !is_classic && !is_m5 { self.log_g17p_recovery_table(priv_cpu, fw_gen); }
+                    if verdict.is_some() {
+                        self.apply_g17p_recovery_table(priv_cpu, fw_gen, recov_before);
+                    }
                     write_phase(0);
                     if is_classic {
                         self.classic_doorbell_retry_mask.store(0, Ordering::Release);
