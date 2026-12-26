@@ -514,6 +514,55 @@ static void cft_test_pstate_freq(struct kunit *test)
 }
 
 /*
+ * The frequency of a state is that of its table entry. Only a state without
+ * one takes that of the fast die-temperature limit, if it is the limit.
+ */
+static void cft_test_state_freq(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t6031_info, 4);
+	struct apple_cpu_priv *priv = ctx->priv;
+
+	priv->cap_pstate = 8;
+	priv->cap_freq = 2000000;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_state_freq(priv, 1), 600000);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_state_freq(priv, 15), 3000000);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_state_freq(priv, 8), 2000000);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_state_freq(priv, 9), 0);
+	/* No limit has been set yet: its frequency is not known either. */
+	priv->cap_freq = 0;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_state_freq(priv, 8), 0);
+
+	/* The table goes first, also through the alias of an inherited state. */
+	priv->cap_pstate = 7;
+	priv->cap_freq = 2000000;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_state_freq(priv, 7), 1800000);
+	ctx->table[0].driver_data = 2;
+	priv->cap_pstate = 1;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_state_freq(priv, 1), 600000);
+
+	/* An entry the core has marked invalid is no entry. */
+	ctx->table[2].frequency = CPUFREQ_ENTRY_INVALID;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_state_freq(priv, 7), 0);
+	priv->cap_pstate = 7;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_state_freq(priv, 7), 2000000);
+}
+
+/* The pending request goes before the one last written, P-state 0 included. */
+static void cft_test_requested_pstate(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t6050_info, 4);
+
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_requested_pstate(ctx->priv), 4);
+	ctx->priv->pending_pstate = 15;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_requested_pstate(ctx->priv), 15);
+	ctx->priv->pending_pstate = 0;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_requested_pstate(ctx->priv), 0);
+	ctx->priv->pending_pstate = -1;
+	ctx->priv->expected_pstate = 0;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_requested_pstate(ctx->priv), 0);
+}
+
+/*
  * Lazily verified requests
  */
 
@@ -709,6 +758,187 @@ static void cft_test_lazy_fast_switch(struct kunit *test)
 	cft_thaw(ctx, flags);
 	KUNIT_EXPECT_EQ(test, freq, 1200000);
 	KUNIT_EXPECT_EQ(test, priv->asked_pstate, 4);
+}
+
+/* ->fast_switch() with interrupts off, see cft_thaw(). */
+static unsigned int cft_fast_switch(struct cft_ctx *ctx, unsigned int target)
+{
+	unsigned long flags;
+	unsigned int freq;
+
+	local_irq_save(flags);
+	freq = apple_soc_cpufreq_fast_switch(ctx->policy, target);
+	cft_thaw(ctx, flags);
+	return freq;
+}
+
+/* Puts the cluster in @pstate, idle or busy, with no request pending. */
+static void cft_reset_state(struct cft_ctx *ctx, unsigned int pstate, bool busy)
+{
+	const struct apple_soc_cpufreq_info *info = ctx->priv->info;
+
+	ctx->priv->expected_pstate = pstate;
+	ctx->priv->pending_pstate = -1;
+	cft_set_cmd(ctx->regs, (busy ? APPLE_DVFS_CMD_BUSY : 0) |
+			       ((u64)pstate << info->ps1_shift));
+}
+
+/*
+ * ->target_index() and ->fast_switch() accept the same P-states on every SoC,
+ * those from min_pstate to max_pstate, and write nothing for the others.
+ */
+static void cft_test_target_range(struct kunit *test)
+{
+	const struct of_device_id *id;
+
+	for (id = apple_soc_cpufreq_of_match; id->compatible[0]; id++) {
+		const struct apple_soc_cpufreq_info *info = id->data;
+		struct cft_ctx *ctx = cft_setup(test, info, 4);
+		unsigned int pstate;
+
+		for (pstate = 0; pstate <= info->max_pstate + 2; pstate++) {
+			bool valid = pstate >= info->min_pstate &&
+				     pstate <= info->max_pstate;
+			u64 before, written = valid ? pstate : 4;
+			int ret;
+
+			ctx->table[4].driver_data = pstate;
+
+			cft_reset_state(ctx, 4, false);
+			before = cft_cmd(ctx->regs);
+			ret = apple_soc_cpufreq_set_target(ctx->policy, 4);
+			KUNIT_EXPECT_EQ_MSG(test, ret, valid ? 0 : -EINVAL,
+					    "%s P-state %u", id->compatible, pstate);
+			KUNIT_EXPECT_EQ_MSG(test,
+					    (cft_cmd(ctx->regs) & info->ps1_mask) >>
+					    info->ps1_shift, written,
+					    "%s P-state %u", id->compatible, pstate);
+			if (!valid)
+				KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), before);
+
+			cft_reset_state(ctx, 4, false);
+			KUNIT_EXPECT_EQ_MSG(test, cft_fast_switch(ctx, 3000000),
+					    valid ? 3000000 : 0,
+					    "%s P-state %u", id->compatible, pstate);
+			KUNIT_EXPECT_EQ_MSG(test,
+					    (cft_cmd(ctx->regs) & info->ps1_mask) >>
+					    info->ps1_shift, written,
+					    "%s P-state %u", id->compatible, pstate);
+			if (!valid)
+				KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), before);
+		}
+	}
+}
+
+/*
+ * One fast switch to @target from table entry @start: table entry @want is
+ * requested and reported, at once by an idle cluster, by the timer if busy.
+ */
+static void cft_check_target(struct kunit *test, struct cft_ctx *ctx,
+			     unsigned int target, unsigned int start,
+			     unsigned int want, bool busy)
+{
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned int from = cft_table[start].driver_data;
+	unsigned int pstate = cft_table[want].driver_data;
+	unsigned int freq;
+
+	cft_reset_state(ctx, from, busy);
+	freq = cft_fast_switch(ctx, target);
+	KUNIT_EXPECT_EQ_MSG(test, freq, cft_table[want].frequency,
+			    "target=%u min=%u max=%u cap=%u busy=%d", target,
+			    ctx->policy->min, ctx->policy->max, priv->cap_pstate, busy);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, freq);
+	if (busy) {
+		KUNIT_EXPECT_EQ(test, priv->pending_pstate, pstate);
+		KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | from);
+		cft_set_cmd(ctx->regs, from);
+		cft_verify(ctx);
+		KUNIT_EXPECT_EQ(test, ctx->policy->cur, freq);
+	}
+	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, pstate);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), pstate);
+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
+}
+
+/* Targets at and next to each state, and beyond both ends of the table. */
+static void cft_check_targets(struct kunit *test, struct cft_ctx *ctx,
+			      unsigned int lo, unsigned int hi, unsigned int cap)
+{
+	unsigned int start = (lo + cap) % CFT_NR_STATES;
+	unsigned int t, want;
+	int delta;
+
+	for (t = 0; t < CFT_NR_STATES; t++) {
+		for (delta = -1; delta <= 1; delta++) {
+			unsigned int target = cft_table[t].frequency + delta;
+
+			/* Just above a state is the next one up. */
+			want = min(clamp(t + (delta > 0), lo, hi), cap);
+			cft_check_target(test, ctx, target, start, want, false);
+			cft_check_target(test, ctx, target, start, want, true);
+		}
+	}
+	cft_check_target(test, ctx, 0, start, min(lo, cap), false);
+	cft_check_target(test, ctx, UINT_MAX, start, min(hi, cap), false);
+}
+
+/*
+ * A fast switch selects the slowest state at or above the target within the
+ * policy limits, or the fastest within them, and then at most the fast
+ * die-temperature limit, which goes before the policy minimum.
+ */
+static void cft_test_target_bounds(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t6050_info, 1);
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned int lo, hi, cap;
+
+	cft_use_long_timeout(priv);
+	for (lo = 0; lo < CFT_NR_STATES; lo++) {
+		for (hi = lo; hi < CFT_NR_STATES; hi++) {
+			ctx->policy->min = cft_table[lo].frequency;
+			ctx->policy->max = cft_table[hi].frequency;
+			for (cap = 0; cap < CFT_NR_STATES; cap++) {
+				priv->cap_pstate = cft_table[cap].driver_data;
+				priv->cap_freq = cft_table[cap].frequency;
+				cft_check_targets(test, ctx, lo, hi, cap);
+			}
+		}
+	}
+}
+
+/*
+ * A limit whose state has no table entry is requested, and reported with the
+ * frequency of the limit, or if that is not known, the frequency asked for.
+ */
+static void cft_test_target_cap_no_opp(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t6050_info, 4);
+	struct apple_cpu_priv *priv = ctx->priv;
+	int moved;
+
+	priv->cap_pstate = 8;
+	priv->cap_freq = 2000000;
+	KUNIT_EXPECT_EQ(test, cft_fast_switch(ctx, 3000000), 2000000);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), 8);
+	KUNIT_EXPECT_EQ(test, priv->asked_pstate, 15);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 2000000);
+
+	/* The same where a sample applies the limit. */
+	cft_lazy_cap(ctx, 5, 1500000, &moved);
+	KUNIT_EXPECT_EQ(test, moved, 5);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1500000);
+
+	priv->cap_pstate = 8;
+	priv->cap_freq = 0;
+	KUNIT_EXPECT_EQ(test, cft_fast_switch(ctx, 3000000), 3000000);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), 8);
+
+	/* Below the limit it plays no part. */
+	KUNIT_EXPECT_EQ(test, cft_fast_switch(ctx, 1200000), 1200000);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), 4);
 }
 
 /* A new limit moves the cluster at once, down and back up. */
@@ -3812,6 +4042,8 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_set_pstate_verified_busy),
 	KUNIT_CASE(cft_test_fast_switch),
 	KUNIT_CASE(cft_test_pstate_freq),
+	KUNIT_CASE(cft_test_state_freq),
+	KUNIT_CASE(cft_test_requested_pstate),
 	KUNIT_CASE(cft_test_lazy_idle),
 	KUNIT_CASE(cft_test_lazy_busy),
 	KUNIT_CASE(cft_test_lazy_pending_same),
@@ -3819,6 +4051,9 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_lazy_verify_fails),
 	KUNIT_CASE(cft_test_lazy_range),
 	KUNIT_CASE(cft_test_lazy_fast_switch),
+	KUNIT_CASE(cft_test_target_range),
+	KUNIT_CASE(cft_test_target_bounds),
+	KUNIT_CASE(cft_test_target_cap_no_opp),
 	KUNIT_CASE(cft_test_lazy_cap),
 	KUNIT_CASE(cft_test_lazy_cap_waited),
 	KUNIT_CASE(cft_test_drain),

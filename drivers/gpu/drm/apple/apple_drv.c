@@ -26,6 +26,7 @@
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <linux/soc/apple/dp-tunnel.h>
+#include <linux/soc/apple/pmgr-misc.h>
 #include <linux/soc/apple/display.h>
 #include <linux/soc/apple/t8132.h>
 
@@ -664,28 +665,27 @@ static void apple_connector_oob_hotplug(struct drm_connector *connector,
 			":0x%x in oob_hotplug event\n", (u32)status);
 }
 
-/* The fabric hold is optional at link time, see dcp.h. */
+/* Without the PMGR fabric control there is nothing to hold. */
 static int apple_drm_fabric_hold(void)
 {
-	typeof(&apple_pmgr_fabric_hold) hold = symbol_get(apple_pmgr_fabric_hold);
+	const struct apple_pmgr_fabric_ops *ops = apple_pmgr_fabric_get_ops();
 	int ret;
 
-	if (!hold)
+	if (!ops)
 		return 0;
-	ret = hold();
-	symbol_put(apple_pmgr_fabric_hold);
+	ret = ops->hold();
+	apple_pmgr_fabric_put_ops();
 	return ret;
 }
 
 static void apple_drm_fabric_release(void)
 {
-	typeof(&apple_pmgr_fabric_release) release =
-		symbol_get(apple_pmgr_fabric_release);
+	const struct apple_pmgr_fabric_ops *ops = apple_pmgr_fabric_get_ops();
 
-	if (!release)
+	if (!ops)
 		return;
-	release();
-	symbol_put(apple_pmgr_fabric_release);
+	ops->release();
+	apple_pmgr_fabric_put_ops();
 }
 
 static void apple_crtc_atomic_enable(struct drm_crtc *crtc,

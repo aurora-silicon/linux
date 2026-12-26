@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The H16 preload facts must equal the computed rules in ane_h16_boot_data.h.
 
-Control: every entry of drivers/accel/ane/ane-h16-preload-facts.json matches
+Control: every entry of tools/aurora-fwabi/facts/ane/ane-h16-preload-facts.json matches
 its rule (ranges, sizes, digest), and the emitted initializer parses back to
 the same fields. Mutations prove the check reads each field: a flipped digest
 byte, a TEXT range one byte short, a patchbay block one byte long and a moved
@@ -40,7 +40,7 @@ def main():
     ap.add_argument('--work')
     ap.add_argument('--mutation', choices=sorted(MUTATIONS))
     a = ap.parse_args()
-    facts = json.loads((ROOT / 'drivers/accel/ane/ane-h16-preload-facts.json').read_text())
+    facts = json.loads((ROOT / 'tools/aurora-fwabi/facts/ane/ane-h16-preload-facts.json').read_text())
     assert facts['rules'], 'no facts'
     if a.mutation:
         for e in facts['rules']:

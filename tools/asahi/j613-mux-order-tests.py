@@ -78,12 +78,13 @@ static void apply(struct typec_mux *m){for(unsigned i=0;i<m->num_mux_devs;i++)m-
 '''
 prop = (root / 'drivers/base/property.c').read_text()
 tipd = (root / 'drivers/usb/typec/tipd/core.c').read_text()
-helper = fn('cd321x_display_gate_pending', tipd)
+tipd_apple = (root / 'drivers/usb/typec/tipd/apple.c').read_text()
+helper = fn('tipd_apple_display_gate_pending', tipd_apple)
 a = tipd.index('/* Do not retain a PHY-only')
 b = tipd.index('dev_dbg(tps->dev,', a)
 guard = tipd[a:b]
 if '--negative-control' in sys.argv:
-    guard = '(void)cd321x_display_gate_pending(tps);'
+    guard = '(void)tipd_apple_display_gate_pending(tps);'
 sync = (root / 'drivers/soc/apple/j613-display.c').read_text()
 if '--ignore-external-node' in sys.argv:
     sync = sync.replace('parent == of_fwnode_handle(ext)', 'false')

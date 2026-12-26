@@ -7,10 +7,16 @@ from common import (block, source_defines, atc_mux_without_pm, atc_set_mode_prot
                     atc_function, ATC_SPLIT, ATC_T8103_LIVE, atc_restore_helpers, atc_common_state_helpers,
                     atc_cio_helpers, atc_cfg_helpers)
 
+def t8140_dp(root):
+    """The T8140 DisplayPort sequences as host C, without the kernel includes."""
+    text = (root / 'drivers/phy/apple/atc-t8140-dp.c').read_text()
+    return '\n'.join(line for line in text.splitlines() if not line.startswith('#include')) + '\n'
+
+
 def parking(root):
 
     atc = (root / 'drivers/phy/apple/atc.c').read_text()
-    dp = (root / 'drivers/phy/apple/atc-t8140-dp.h').read_text()
+    dp = t8140_dp(root)
 
 
     def function(source, name):
@@ -21,16 +27,14 @@ def parking(root):
                 r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
         if name in ATC_SPLIT + ATC_T8103_LIVE:
             return atc_function(source, name)
-        return block(source, re.search(r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
+        return block(source, re.search(r'^[a-z][^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
 
 
     # Use the production mode table and wrappers too, so SAFE mapping and fast paths
     # are tested rather than mirrored by a second implementation.
     parts = source_defines(atc)
-    t8122 = (root / 'drivers/phy/apple/atc-t8122-dp.h').read_text()
+    t8122 = (root / 'drivers/phy/apple/atc-t8122-dp.c').read_text()
     parts += source_defines(t8122)
-    tunnel = (root / 'drivers/phy/apple/atc-tunnel.h').read_text()
-    parts += source_defines(tunnel)
     for name in ('atcphy_generation', 'atcphy_lane_mode', 'atcphy_pipehandler_state', 'atcphy_mode',
                  'atcphy_dp_link_rate'):
         parts.append(block(atc, 'enum ' + name + ' {') + ';')
@@ -185,10 +189,10 @@ static void __attribute__((unused)) atcphy_lanes_down_t8152(struct apple_atcphy 
 
 
 ''')
-    for name in ('atc_t8122_dp_mask', 'atc_t8122_dp_aux_on', 'atc_t8122_dp_aux_off', 'atc_t8122_dp_aux_is_on'):
-        match = re.search(r'^static inline [^\n]*\b' + name + r'\([^;{}]*\)\s*\{', t8122, re.M)
+    for name in ('atc_t8122_dp_mask', 'atcphy_t8122_dp_aux_on', 'atcphy_t8122_dp_aux_off', 'atcphy_t8122_dp_aux_is_on'):
+        match = re.search(r'^[a-z][^\n;]*\b' + name + r'\([^;{}]*\)\s*\{', t8122, re.M)
         assert match, name
-        parts.append(block(t8122, match.start()).replace('static inline ', 'static inline __attribute__((unused)) ', 1))
+        parts.append(block(t8122, match.start()))
     for name in ('atcphy_dp_aux_on_t8122', 'atcphy_dp_stop_t8122'):
         parts.append(function(atc, name))
     for name in ('atcphy_pipehandler_lock_timeout', 'atcphy_pipehandler_lock', 'atcphy_pipehandler_lock_live', 'atcphy_pipehandler_unlock', 'atcphy_pipehandler_check',
@@ -202,7 +206,7 @@ static void __attribute__((unused)) atcphy_lanes_down_t8152(struct apple_atcphy 
                  'atcphy_park_pipehandler',
                  'atcphy_usb2_power_off', '_atcphy_dwc3_reset_assert', 'atcphy_dwc3_reset_assert'):
         parts.append(function(atc, name))
-    for name in ('core_read32', 'atcphy_get_mode_config', 'j700_field_update', 'j700_pma_idle'):
+    for name in ('core_read32', 'atcphy_get_mode_config', 'j700_field_update', 'atcphy_j700_pma_idle'):
         parts.append(function(atc, name))
     parts.append(dp)
     parts.append(atc_restore_helpers(atc))
@@ -214,7 +218,7 @@ static void __attribute__((unused)) atcphy_lanes_down_t8152(struct apple_atcphy 
                  'atcphy_usb3_route', 'atcphy_usb3_set_mode', 'atcphy_usb3_power_off'):
         parts.append(function(atc, name))
     production = '\n'.join(parts)
-    if 'static int j700_usb_capture(' in dp:
+    if 'int atcphy_j700_usb_capture(' in dp:
         production = '#define HAS_USB_CONTEXT\n' + production
     # With the fixed-hub SuperSpeed handover, dwc3 has left host mode once it
     # powers the USB3 PHY off or asserts its reset, and a fixed-hub host starts
@@ -322,7 +326,7 @@ static void initial(struct apple_atcphy *p, bool fixed, bool dirty, bool swapped
 #ifdef HAS_USB_CONTEXT
     if (fixed && hw.has_t8140_dp) {
         /* Two-PMA cleanup stress setup: capture before ownership and actual DP writes. */
-        assert(j700_usb_capture(p, APPLE_ATCPHY_MODE_DP) == 0);
+        assert(atcphy_j700_usb_capture(p, APPLE_ATCPHY_MODE_DP) == 0);
         assert(atcphy_configure_pipehandler(p, true) == 0);
         assert(j700_dp_start(p, 3, 3, false) == 0);
     } else
@@ -384,7 +388,7 @@ static void unchanged(struct apple_atcphy *p, bool dirty, bool host)
         struct phy_configure_opts_dp training = {
             .set_rate = true, .set_lanes = true, .link_rate = 8100, .lanes = 2,
         };
-        assert(j700_dp_configure(p, &training) == -EBUSY && writes == 0);
+        assert(atcphy_j700_dp_configure(p, &training) == -EBUSY && writes == 0);
     }
 }
 static void observed(const char *caller, int result)
@@ -516,7 +520,7 @@ static void power_cleanup(void)
             .set_rate = true, .set_lanes = true, .link_rate = 8100, .lanes = 2,
         };
         unsigned int before = writes;
-        assert(j700_dp_configure(&p, &training) == -EBUSY && writes == before);
+        assert(atcphy_j700_dp_configure(&p, &training) == -EBUSY && writes == before);
         recover();
         assert(full_power_off(&phy) == 0);
         assert(!p.mode_dirty && !p.host_active && !p.dp_owned_pmas && !p.aux_power_requested);
@@ -559,7 +563,7 @@ static void power_cleanup(void)
             unsigned int owned = p.dp_owned_pmas, idle = p.dp_idle_pmas;
             bool aux = p.aux_power_requested;
             unsigned int before = writes;
-            assert(j700_dp_configure(&p, &training) == -EBUSY && writes == before);
+            assert(atcphy_j700_dp_configure(&p, &training) == -EBUSY && writes == before);
             assert(p.dp_owned_pmas == owned && p.dp_idle_pmas == idle);
             assert(p.aux_power_requested == aux);
             recover();
@@ -712,13 +716,13 @@ static void orientation_faults(void)
             struct phy_configure_opts_dp rate = {
                 .set_rate = true, .set_lanes = true, .link_rate = 8100, .lanes = 2,
             };
-            assert(j700_dp_configure(&p, &rate) == 0);
+            assert(atcphy_j700_dp_configure(&p, &rate) == 0);
             assert(p.dp_owned_pmas == BIT(!first));
             orient(&p, !first);
             unsigned int before = writes;
             struct phy_configure_opts_dp training = { .set_voltages = true, .lanes = 2 };
-            assert(j700_dp_configure(&p, &training) == -EBUSY && writes == before);
-            assert(j700_dp_configure(&p, &rate) == -EBUSY && writes == before);
+            assert(atcphy_j700_dp_configure(&p, &training) == -EBUSY && writes == before);
+            assert(atcphy_j700_dp_configure(&p, &rate) == -EBUSY && writes == before);
             /* Derive all actual poll phases, then inject each in a fresh transition. */
             polls = 0;
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
@@ -747,7 +751,7 @@ static void orientation_faults(void)
                 orientation_initial(&p, fixed);
                 orient(&p, first);
                 assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
-                assert(j700_dp_configure(&p, &rate) == 0);
+                assert(atcphy_j700_dp_configure(&p, &rate) == 0);
                 unsigned int owned = p.dp_owned_pmas;
                 orient(&p, !first);
                 polls = 0;
@@ -764,8 +768,8 @@ static void orientation_faults(void)
                 assert(ret == -ETIMEDOUT);
                 if (p.mode_dirty || p.pipe_pending) {
                     before = writes;
-                    assert(j700_dp_configure(&p, &training) == -EBUSY && writes == before);
-                    assert(j700_dp_configure(&p, &rate) == -EBUSY && writes == before);
+                    assert(atcphy_j700_dp_configure(&p, &training) == -EBUSY && writes == before);
+                    assert(atcphy_j700_dp_configure(&p, &rate) == -EBUSY && writes == before);
                     if (fault == 1 && !fixed)
                         assert(p.dp_owned_pmas == owned && p.aux_power_requested);
                 } else {
@@ -775,16 +779,16 @@ static void orientation_faults(void)
                 assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
                 check_route(&p, APPLE_ATCPHY_MODE_USB3_DP, !first);
                 assert(!p.dp_owned_pmas && !p.dp_idle_pmas);
-                assert(j700_dp_configure(&p, &rate) == 0);
+                assert(atcphy_j700_dp_configure(&p, &rate) == 0);
                 assert(p.dp_owned_pmas == BIT(first));
-                assert(j700_dp_configure(&p, &training) == 0);
+                assert(atcphy_j700_dp_configure(&p, &training) == 0);
                 cases++;
             }
             /* A fatal parking check preserves the old owner and all lane words. */
             if (fixed) {
                 orientation_initial(&p, true);
                 assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
-                assert(j700_dp_configure(&p, &rate) == 0);
+                assert(atcphy_j700_dp_configure(&p, &rate) == 0);
                 orient(&p, true);
                 before = writes;
                 inject_parking(0);
@@ -798,7 +802,7 @@ static void orientation_faults(void)
             /* Reversing a pending flip cannot erase cleanup obligations. */
             orientation_initial(&p, fixed);
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
-            assert(j700_dp_configure(&p, &rate) == 0);
+            assert(atcphy_j700_dp_configure(&p, &rate) == 0);
             orient(&p, true);
             orient(&p, false);
             assert(p.mode_dirty && p.dp_owned_pmas == 2);
@@ -842,7 +846,7 @@ static void failed_flip_return(void)
             orientation_initial(&p, fixed);
             orient(&p, first);
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
-            assert(j700_dp_configure(&p, &rate) == 0);
+            assert(atcphy_j700_dp_configure(&p, &rate) == 0);
             orient(&p, !first);
             polls = 0;
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
@@ -854,7 +858,7 @@ static void failed_flip_return(void)
             orientation_initial(&p, fixed);
             orient(&p, first);
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
-            assert(j700_dp_configure(&p, &rate) == 0);
+            assert(atcphy_j700_dp_configure(&p, &rate) == 0);
             orient(&p, !first);
             polls = 0;
             fail_poll = route_fault;
@@ -865,12 +869,12 @@ static void failed_flip_return(void)
             orient(&p, first);
             assert(p.mode_dirty && p.dp_idle_pmas == BIT(first));
             unsigned int before = writes;
-            assert(j700_dp_configure(&p, &rate) == -EBUSY && writes == before);
+            assert(atcphy_j700_dp_configure(&p, &rate) == -EBUSY && writes == before);
             recover();
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
             check_route(&p, APPLE_ATCPHY_MODE_USB3_DP, first);
             assert(!p.dp_idle_pmas && !p.dp_owned_pmas);
-            assert(j700_dp_configure(&p, &rate) == 0);
+            assert(atcphy_j700_dp_configure(&p, &rate) == 0);
             assert(p.dp_owned_pmas == BIT(!first));
             cases++;
         }
@@ -935,14 +939,14 @@ static void safe_first_recovery(void)
         struct phy_configure_opts_dp rate = {
             .set_rate = true, .set_lanes = true, .link_rate = 8100, .lanes = 2,
         };
-        assert(j700_dp_configure(&p, &rate) == 0);
+        assert(atcphy_j700_dp_configure(&p, &rate) == 0);
         assert(p.dp_owned_pmas == BIT(first));
         assert(select_mode(&p, APPLE_ATCPHY_MODE_OFF) == 0);
         assert(!p.dp_owned_pmas && !p.dp_idle_pmas && !p.aux_power_requested);
         orient(&p, first);
         assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
         check_route(&p, APPLE_ATCPHY_MODE_USB3_DP, first);
-        assert(j700_dp_configure(&p, &rate) == 0);
+        assert(atcphy_j700_dp_configure(&p, &rate) == 0);
         assert(p.dp_owned_pmas == BIT(!first));
         unsigned int before = writes, before_mux = mux_writes;
         orient(&p, first);
@@ -966,7 +970,7 @@ static void live_parking_handshake(void)
             orientation_initial(&p, true);
             orient(&p, reverse);
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
-            assert(j700_dp_configure(&p, &rate) == 0);
+            assert(atcphy_j700_dp_configure(&p, &rate) == 0);
             u32 lanes = registers[0x60 / 4], route = registers[0x64 / 4];
             u32 native = pipe_regs[PIPEHANDLER_NONSELECTED_OVERRIDE / 4];
             unsigned int before = writes, owned = p.dp_owned_pmas;
@@ -990,7 +994,7 @@ static void live_parking_handshake(void)
                 if (fault != 1) assert(mux_writes == before_mux);
                 /* A failed SAFE cannot be forgotten by returning to the cached mode. */
                 assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == -ETIMEDOUT);
-                assert(j700_dp_configure(&p, &training) == -EBUSY && writes == before);
+                assert(atcphy_j700_dp_configure(&p, &training) == -EBUSY && writes == before);
                 assert(!usb2_writes && !reset_writes);
             }
             recover();
@@ -1002,7 +1006,7 @@ static void live_parking_handshake(void)
             orient(&p, !reverse);
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
             check_route(&p, APPLE_ATCPHY_MODE_USB3_DP, !reverse);
-            assert(j700_dp_configure(&p, &rate) == 0 && p.dp_owned_pmas == BIT(reverse));
+            assert(atcphy_j700_dp_configure(&p, &rate) == 0 && p.dp_owned_pmas == BIT(reverse));
             cases++;
         }
     }
@@ -1316,7 +1320,7 @@ static void post_tunable_profiles(void)
             rcal+=!strcmp(poll_caller[i],"atcphy_configure");
         bool usb3=atcphy_modes[modes[m]].pipehandler_state==ATCPHY_PIPEHANDLER_STATE_USB3;
         bool wake=gen>=1;
-        if(p.hw->dp_t8122 && !usb3) assert(p.dp_t8122.aux && atc_t8122_dp_aux_is_on(p.regs.core));
+        if(p.hw->dp_t8122 && !usb3) assert(p.dp_t8122.aux && atcphy_t8122_dp_aux_is_on(p.regs.core));
         assert(rcal==wake);
         assert(!!(registers[AUS_COMMON_SHIM_BLK_BIAS_REG/4]&AUS_COMMON_SHIM_BLK_BIAS_REG_BGBIAS_OV)==wake);
         assert(!!(registers[ACIOPHY_SLEEP_CTRL/4]&ACIOPHY_SLEEP_CTRL_TX_CLAMP_OV)==(gen==0));
@@ -1375,12 +1379,12 @@ static void off_both_pmas(void)
         assert(!memcmp(saved,p.dp_usb_context,sizeof(saved)));
         assert(!p.dp_owned_pmas && !p.dp_idle_pmas && !p.aux_power_requested);
         unsigned int w=writes,r=mmio_reads;
-        assert(j700_usb_restore(&p,APPLE_ATCPHY_MODE_OFF)==0);
+        assert(atcphy_j700_usb_restore(&p,APPLE_ATCPHY_MODE_OFF)==0);
         assert(w==writes && r==mmio_reads);
         p.pipe_pending=true;
-        assert(j700_usb_restore(&p,APPLE_ATCPHY_MODE_OFF)==-EBUSY);
+        assert(atcphy_j700_usb_restore(&p,APPLE_ATCPHY_MODE_OFF)==-EBUSY);
         p.pipe_pending=false;p.dp_owned_pmas=1;
-        assert(j700_usb_restore(&p,APPLE_ATCPHY_MODE_OFF)==-EBUSY);
+        assert(atcphy_j700_usb_restore(&p,APPLE_ATCPHY_MODE_OFF)==-EBUSY);
         p.dp_owned_pmas=0;
         u32 marker[2]={0x159a7531,0x246bc842};
         registers[0x9244/4]=marker[0];registers[0x10244/4]=marker[1];
@@ -1455,7 +1459,7 @@ static void setup(struct apple_atcphy *p, unsigned int first)
     for (unsigned int o=0x9000;o<0x15000;o+=4) registers[o/4]=0x125a7000^o;
     orient(p,first);
     assert(select_mode(p,APPLE_ATCPHY_MODE_USB3_DP)==0);
-    assert(j700_dp_configure(p,&rate)==0);
+    assert(atcphy_j700_dp_configure(p,&rate)==0);
 }
 /* A full PHY OFF request, after USB host teardown, ends the saved epoch. */
 static int epoch_power_off(struct phy *phy) {
@@ -1489,7 +1493,7 @@ static void epoch_controls(void)
         assert(atcphy_usb2_init(&phy)==0);
         assert(p.dp_usb_context_valid&BIT(lane));
         assert(p.dp_usb_context[lane][8]!=saved[8]);
-        assert(j700_dp_configure(&p,&rate)==0);
+        assert(atcphy_j700_dp_configure(&p,&rate)==0);
         assert(select_mode(&p,APPLE_ATCPHY_MODE_USB2)==0);orient(&p,!first);
         assert(select_mode(&p,APPLE_ATCPHY_MODE_USB3_DP)==0);
         u32 o,m;j700_usb_field(8,lane,&o,&m);
@@ -1513,8 +1517,8 @@ static void epoch_controls(void)
         u32 marker=0x458abcde;registers[(0x9244+0x7000*lane)/4]=marker;
         w=writes;r=mmio_reads;
         assert(atcphy_configure(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY);
-        assert(j700_usb_capture(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY);
-        assert(j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY);
+        assert(atcphy_j700_usb_capture(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY);
+        assert(atcphy_j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY);
         assert(writes==w&&mmio_reads==r);
         fail_caller=NULL;
         assert(epoch_power_off(&phy)==0);
@@ -1530,9 +1534,9 @@ static void bist_controls(void)
         assert(select_mode(&p,APPLE_ATCPHY_MODE_USB3_DP)==-ETIMEDOUT);
         assert(p.mode_dirty&&p.pipe_pending&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY);
         unsigned int w=writes,r=mmio_reads;
-        assert(j700_dp_configure(&p,&rate)==-EBUSY);
-        assert(j700_usb_capture(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY);
-        assert(j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY);
+        assert(atcphy_j700_dp_configure(&p,&rate)==-EBUSY);
+        assert(atcphy_j700_usb_capture(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY);
+        assert(atcphy_j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY);
         assert(writes==w&&mmio_reads==r);
         stuck_ack=true;
         assert(select_mode(&p,APPLE_ATCPHY_MODE_USB2)==-ETIMEDOUT);
@@ -1610,7 +1614,7 @@ static void warm_roundtrip(void)
             orient(&p, first ^ (attach & 1));
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
             assert(p.pipe_state == ATCPHY_PIPEHANDLER_STATE_USB3 && !p.mode_dirty);
-            assert(j700_dp_configure(&p, &rate) == 0);
+            assert(atcphy_j700_dp_configure(&p, &rate) == 0);
             unsigned int edges = warm_reset_edges;
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
             assert(warm_reset_edges == edges); /* cached same-mode must not reset */
@@ -1636,7 +1640,7 @@ static void warm_failure_controls(void)
     };
     warm_initial(&p);
     assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
-    assert(j700_dp_configure(&p, &rate) == 0);
+    assert(atcphy_j700_dp_configure(&p, &rate) == 0);
     unsigned int edges = warm_reset_edges, owned = p.dp_owned_pmas;
     stuck_ack = true;
     assert(select_mode(&p, APPLE_ATCPHY_MODE_USB2) == -ETIMEDOUT);
@@ -1645,7 +1649,7 @@ static void warm_failure_controls(void)
 
     warm_initial(&p);
     assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
-    assert(j700_dp_configure(&p, &rate) == 0);
+    assert(atcphy_j700_dp_configure(&p, &rate) == 0);
     edges = warm_reset_edges; owned = p.dp_owned_pmas;
     fail_caller = "j700_field_update";
     assert(select_mode(&p, APPLE_ATCPHY_MODE_USB2) == -ETIMEDOUT);
@@ -1662,7 +1666,7 @@ static void warm_failure_controls(void)
     struct phy phy = { &p };
     unsigned int before = writes;
     assert(atcphy_usb3_set_mode(&phy, PHY_MODE_USB_HOST, 0) == HOST_START_ERROR(&p, -EBUSY));
-    assert(j700_dp_configure(&p, &rate) == -EBUSY && writes == before);
+    assert(atcphy_j700_dp_configure(&p, &rate) == -EBUSY && writes == before);
     fail_caller = NULL;
     assert(select_mode(&p, APPLE_ATCPHY_MODE_USB3_DP) == 0);
     assert(!p.mode_dirty && !warm_ownership_errors);
@@ -1728,7 +1732,7 @@ static void mask_coverage(void)
         assert(j700_dp_start(&p, 1, rate, false) == 0);
         j700_dp_equalize(&p, 0, true, 0x123);
         j700_dp_equalize(&p, 0, false, 0x123);
-        assert(j700_dp_stop(&p) == 0);
+        assert(atcphy_j700_dp_stop(&p) == 0);
         track_dp_writes = false;
     }
     unsigned int entries = 0;
@@ -1768,7 +1772,7 @@ static void masked_roundtrip(void)
         }
         /* Power/receiver were saved before route idle, not at this post-route sample. */
         saved[1]=0; saved[3]=0xeU<<(4*old_dp);
-        assert(j700_dp_configure(&p,&rate)==0);
+        assert(atcphy_j700_dp_configure(&p,&rate)==0);
         unsigned int edges_before=writes;
         assert(select_mode(&p,APPLE_ATCPHY_MODE_USB3_DP)==0);
         assert(writes==edges_before); /* same mode never resets or recaptures */
@@ -1791,7 +1795,7 @@ static void masked_roundtrip(void)
                first,old_dp,mismatch,registers[0xc/4],registers[0x200/4]);
         failure |= mismatch!=0;
         assert(!usb2_writes&&!reset_writes);
-        assert(j700_dp_configure(&p,&rate)==0);
+        assert(atcphy_j700_dp_configure(&p,&rate)==0);
         assert(select_mode(&p,APPLE_ATCPHY_MODE_USB2)==0);
         orient(&p,first);
         assert(select_mode(&p,APPLE_ATCPHY_MODE_USB3_DP)==0);
@@ -1805,7 +1809,7 @@ static void restore_controls(void)
     struct apple_atcphy p;
     const struct phy_configure_opts_dp rate={.set_rate=true,.set_lanes=true,.link_rate=8100,.lanes=2};
     seed_usb(&p,1);
-    assert(j700_dp_configure(&p,&rate)==0);
+    assert(atcphy_j700_dp_configure(&p,&rate)==0);
     unsigned int valid=p.dp_usb_context_valid,dirty=p.dp_usb_context_dirty;
     u32 snapshot[2][27];memcpy(snapshot,p.dp_usb_context,sizeof(snapshot));
     stuck_ack=true;
@@ -1819,23 +1823,23 @@ static void restore_controls(void)
     assert(!memcmp(snapshot,p.dp_usb_context,sizeof(snapshot)));
     recover();assert(select_mode(&p,APPLE_ATCPHY_MODE_USB2)==0);
     orient(&p,0);
-    assert(j700_usb_capture(&p,APPLE_ATCPHY_MODE_USB3_DP)==0);
+    assert(atcphy_j700_usb_capture(&p,APPLE_ATCPHY_MODE_USB3_DP)==0);
     p.dp_owned_pmas=1;
     unsigned int before=writes;
-    assert(j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY&&writes==before);
+    assert(atcphy_j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY&&writes==before);
     p.dp_owned_pmas=0;p.dp_idle_pmas=1;
-    assert(j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY&&writes==before);
+    assert(atcphy_j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY&&writes==before);
     p.dp_idle_pmas=0;p.pipe_state=ATCPHY_PIPEHANDLER_STATE_USB3;
-    assert(j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY&&writes==before);
+    assert(atcphy_j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-EBUSY&&writes==before);
     p.pipe_state=ATCPHY_PIPEHANDLER_STATE_DUMMY;
     fail_caller="j700_usb_field_update";
-    assert(j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-ETIMEDOUT);
+    assert(atcphy_j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==-ETIMEDOUT);
     assert(p.dp_usb_context_valid&1);
     assert(p.dp_usb_context_dirty&1);
-    recover();assert(j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==0);
+    recover();assert(atcphy_j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==0);
     assert(!(p.dp_usb_context_valid&1)&&!(p.dp_usb_context_dirty&1));
     seed_usb(&p,1);
-    assert(j700_dp_configure(&p,&rate)==0);
+    assert(atcphy_j700_dp_configure(&p,&rate)==0);
     assert(select_mode(&p,APPLE_ATCPHY_MODE_USB2)==0);
     orient(&p,0);
     u32 old_context[27];memcpy(old_context,p.dp_usb_context[0],sizeof(old_context));
@@ -1845,11 +1849,11 @@ static void restore_controls(void)
     assert((p.dp_usb_context_valid&1)&&(p.dp_usb_context_dirty&1));
     assert(!memcmp(old_context,p.dp_usb_context[0],sizeof(old_context)));
     before=writes;
-    assert(j700_dp_configure(&p,&rate)==-EBUSY&&writes==before);
+    assert(atcphy_j700_dp_configure(&p,&rate)==-EBUSY&&writes==before);
     recover();assert(select_mode(&p,APPLE_ATCPHY_MODE_USB3_DP)==0);
     assert(!p.mode_dirty&&!(p.dp_usb_context_valid&1));
     seed_usb(&p,1);
-    assert(j700_dp_configure(&p,&rate)==0);
+    assert(atcphy_j700_dp_configure(&p,&rate)==0);
     assert(select_mode(&p,APPLE_ATCPHY_MODE_USB2)==0);
     orient(&p,0);
     blocked_offset=0x9244;
@@ -1857,12 +1861,12 @@ static void restore_controls(void)
     assert(p.mode_dirty&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY);
     assert((p.dp_usb_context_valid&1)&&(p.dp_usb_context_dirty&1));
     before=writes;
-    assert(j700_dp_configure(&p,&rate)==-EBUSY&&writes==before);
+    assert(atcphy_j700_dp_configure(&p,&rate)==-EBUSY&&writes==before);
     blocked_offset=0;
     assert(select_mode(&p,APPLE_ATCPHY_MODE_USB3_DP)==0&&!p.mode_dirty);
     puts("PASS: actual mux static/power restore failures keep dirty route/context, block training and retry");
     seed_usb(&p,1);
-    assert(j700_dp_configure(&p,&rate)==0);
+    assert(atcphy_j700_dp_configure(&p,&rate)==0);
     assert(select_mode(&p,APPLE_ATCPHY_MODE_USB2)==0);
     orient(&p,0);
     registers[ACIOPHY_BIST_MAC_USBPHY_STATUS2/4]=BIT(7);
@@ -1878,8 +1882,8 @@ static void restore_controls(void)
     for(unsigned int fixed=0;fixed<2;fixed++) {
         seed_usb(&p,0);p.fixed_usb2=fixed;hw.has_t8140_dp=false;
         before=writes;
-        assert(j700_usb_capture(&p,APPLE_ATCPHY_MODE_USB3_DP)==0);
-        assert(j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==0&&writes==before);
+        assert(atcphy_j700_usb_capture(&p,APPLE_ATCPHY_MODE_USB3_DP)==0);
+        assert(atcphy_j700_usb_restore(&p,APPLE_ATCPHY_MODE_USB3_DP)==0&&writes==before);
         hw.has_t8140_dp=true;
     }
     puts("PASS: park/DP-idle failure retention, immutable snapshot, live/pending-owner restore guards, power readback failure/retry, legacy exclusions");
@@ -1898,7 +1902,7 @@ static void inactive_host_gates(void)
         for (unsigned int entry = 0; entry < 3; entry++) {
             struct apple_atcphy p;
             seed_usb(&p, 1);
-            assert(j700_dp_configure(&p, &rate) == 0);
+            assert(atcphy_j700_dp_configure(&p, &rate) == 0);
             assert(select_mode(&p, APPLE_ATCPHY_MODE_USB2) == 0);
             orient(&p, 0);
             p.host_active = false;
@@ -1906,8 +1910,8 @@ static void inactive_host_gates(void)
             unsigned int before_writes = writes, before_reads = mmio_reads;
             unsigned int valid = p.dp_usb_context_valid, dirty = p.dp_usb_context_dirty;
             u32 snapshot[2][27]; memcpy(snapshot, p.dp_usb_context, sizeof(snapshot));
-            int ret = entry == 0 ? j700_usb_capture(&p, APPLE_ATCPHY_MODE_USB3_DP) :
-                      entry == 1 ? j700_usb_restore(&p, APPLE_ATCPHY_MODE_USB3_DP) :
+            int ret = entry == 0 ? atcphy_j700_usb_capture(&p, APPLE_ATCPHY_MODE_USB3_DP) :
+                      entry == 1 ? atcphy_j700_usb_restore(&p, APPLE_ATCPHY_MODE_USB3_DP) :
                                    atcphy_configure(&p, APPLE_ATCPHY_MODE_USB3_DP);
             bool blocked = ret == -EBUSY && writes == before_writes &&
                            mmio_reads == before_reads && valid == p.dp_usb_context_valid &&
@@ -1929,7 +1933,7 @@ static void failure_diagnostics(void)
     const struct phy_configure_opts_dp rate={.set_rate=true,.set_lanes=true,.link_rate=8100,.lanes=2};
     const char *stages[] = { "stage=static", "stage=power", "stage=receiver" };
     for (unsigned int stage=0; stage<3; stage++) {
-        seed_usb(&p,1); assert(j700_dp_configure(&p,&rate)==0);
+        seed_usb(&p,1); assert(atcphy_j700_dp_configure(&p,&rate)==0);
         assert(select_mode(&p,APPLE_ATCPHY_MODE_USB2)==0); orient(&p,0);
         diagnostic_records=0; last_diagnostic[0]=0;
         blocked_offset=stage==0 ? 0x9244 : stage==1 ? 0x200 : 0xc;
@@ -1977,7 +1981,7 @@ static void record_debug(const char *format, ...)
 def pipe(root):
 
     source = (root / 'drivers/phy/apple/atc.c').read_text()
-    dp = (root / 'drivers/phy/apple/atc-t8140-dp.h').read_text()
+    dp = t8140_dp(root)
 
 
     def block(marker):
@@ -1998,7 +2002,7 @@ def pipe(root):
                 r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
         if name in ATC_SPLIT + ATC_T8103_LIVE:
             return atc_function(source, name)
-        return block(re.search(r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
+        return block(re.search(r'^[a-z][^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
 
 
     parts = source_defines(source)
@@ -2093,8 +2097,8 @@ static int atcphy_configure(struct apple_atcphy *p, enum atcphy_mode mode)
 {
     int ret;
     lane_calls++; p->mode_dirty = true;
-    ret = j700_usb_capture(p, mode);
-    if (!ret) ret = j700_usb_restore(p, mode);
+    ret = atcphy_j700_usb_capture(p, mode);
+    if (!ret) ret = atcphy_j700_usb_restore(p, mode);
     if (ret) return ret;
     p->mode = mode; p->mode_dirty = false; return 0;
 }
@@ -2402,7 +2406,7 @@ int main(int argc, char **argv)
 def unwind(root):
 
     atc = (root / 'drivers/phy/apple/atc.c').read_text()
-    dp = (root / 'drivers/phy/apple/atc-t8140-dp.h').read_text()
+    dp = t8140_dp(root)
 
 
     def function(source, name):
@@ -2413,7 +2417,7 @@ def unwind(root):
                 r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
         if name in ATC_SPLIT + ATC_T8103_LIVE:
             return atc_function(source, name)
-        return block(source, re.search(r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
+        return block(source, re.search(r'^[a-z][^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
 
 
     # Use the production mode table and wrappers too, so SAFE mapping and fast paths
@@ -2541,7 +2545,7 @@ static int __attribute__((unused)) atcphy_park_live_t8103_pipehandler(struct app
 static int atcphy_configure_pipehandler(struct apple_atcphy *p, bool host)
 { (void)host; p->pipe_state = atcphy_modes[p->mode].pipehandler_state; return 0; }
 ''')
-    for name in ('core_read32', 'atcphy_get_mode_config', 'j700_field_update', 'j700_pma_idle'):
+    for name in ('core_read32', 'atcphy_get_mode_config', 'j700_field_update', 'atcphy_j700_pma_idle'):
         parts.append(function(atc, name))
     parts.append(dp)
     # The fixture hw below is the T8140 profile: only its post-tunable callback.
@@ -2686,13 +2690,13 @@ int main(void)
     struct phy_configure_opts_dp training = { .set_voltages = true, .lanes = 4 };
     unsigned int writes_before = writes, idle_before = p.dp_idle_pmas;
     unsigned int owned_before = p.dp_owned_pmas;
-    assert(j700_dp_configure(&p, &rate) == -EBUSY);
-    assert(j700_dp_configure(&p, &training) == -EBUSY);
+    assert(atcphy_j700_dp_configure(&p, &rate) == -EBUSY);
+    assert(atcphy_j700_dp_configure(&p, &training) == -EBUSY);
     assert(writes == writes_before && p.dp_idle_pmas == idle_before);
     assert(p.dp_owned_pmas == owned_before && p.aux_power_requested && p.mode_dirty);
     /* Explicit stop is allowed, but must leave the route cleanup obligation. */
     struct phy_configure_opts_dp stop = { .set_rate = true };
-    assert(j700_dp_configure(&p, &stop) == 0);
+    assert(atcphy_j700_dp_configure(&p, &stop) == 0);
     assert(p.dp_idle_pmas == idle_before && p.mode_dirty);
     fail_poll = polls = 0;
     assert(safe(&p) == 0 && !p.mode_dirty && !p.dp_idle_pmas && !p.aux_power_requested);
@@ -2705,8 +2709,8 @@ int main(void)
     assert(atcphy_configure(&p, APPLE_ATCPHY_MODE_USB3_DP) == -ETIMEDOUT);
     assert(p.mode_dirty && p.dp_owned_pmas == 3);
     writes_before = writes;
-    assert(j700_dp_configure(&p, &rate) == -EBUSY);
-    assert(j700_dp_configure(&p, &training) == -EBUSY);
+    assert(atcphy_j700_dp_configure(&p, &rate) == -EBUSY);
+    assert(atcphy_j700_dp_configure(&p, &training) == -EBUSY);
     assert(writes == writes_before && p.dp_owned_pmas == 3 && p.aux_power_requested);
     fail_poll = polls = 0;
     assert(safe(&p) == 0 && !p.mode_dirty && !p.dp_owned_pmas && !p.aux_power_requested);
@@ -2745,8 +2749,8 @@ def aux(root):
     source = root / 'drivers/phy/apple/atc.c'
     text = source.read_text()
     parts = [line for line in text.splitlines() if line.startswith(('#define J700_AUX_', '#define J700_PMA_'))]
-    for name in ('j700_field_update', 'j700_pma_idle', 'j700_aux_enable', 'j700_aux_disable'):
-        start = text.index('static int ' + name + '(')
+    for name in ('j700_field_update', 'atcphy_j700_pma_idle', 'j700_aux_enable', 'j700_aux_disable'):
+        start = re.search(r'^(?:static )?int ' + name + r'\([^;{}]*\)\s*\{', text, re.M).start()
         begin = text.index('{', start)
         depth = 1
         end = begin + 1
@@ -2841,12 +2845,12 @@ int main(void)
         assert(j700_aux_disable(&phy) == -110 && phy.aux_power_requested);
     }
     initial(&phy);
-    assert(j700_pma_idle(&phy, 2) == -EINVAL && writes == 0);
+    assert(atcphy_j700_pma_idle(&phy, 2) == -EINVAL && writes == 0);
     for (unsigned int lane = 0; lane < 2; lane++) {
         initial(&phy);
         registers[J700_PMA_POWER_CONTROL / 4] = 0x800000ee;
         registers[J700_PMA_RECEIVER_CONTROL / 4] = 0x5000;
-        assert(j700_pma_idle(&phy, lane) == 0 && writes == 6);
+        assert(atcphy_j700_pma_idle(&phy, lane) == 0 && writes == 6);
         assert(((registers[J700_PMA_POWER_CONTROL / 4] >> (4 * lane)) & 15) == 1);
         assert(((registers[J700_PMA_POWER_CONTROL / 4] >> (4 * (1 - lane))) & 15) == 14);
         assert(registers[J700_PMA_POWER_CONTROL / 4] & 0x80000000);
@@ -2855,7 +2859,7 @@ int main(void)
             initial(&phy);
             registers[J700_PMA_POWER_CONTROL / 4] = 0xee;
             reject = fault;
-            assert(j700_pma_idle(&phy, lane) == -110);
+            assert(atcphy_j700_pma_idle(&phy, lane) == -110);
         }
     }
     puts("PASS: sequencing, unrelated bits, every failed phase, retained cleanup ownership");

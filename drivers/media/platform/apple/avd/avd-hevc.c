@@ -1225,7 +1225,12 @@ avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 				size = bytes - sl->data_byte_offset;
 				next = size + sl->data_byte_offset;
 			}
-			if (size < 0 ||
+			/*
+			 * No valid segment is empty. The slice control starts
+			 * as one zeroed slice, so this is also what a client
+			 * that never sets it asks for.
+			 */
+			if (size <= 0 ||
 			    offset + seg_offset + sl->data_byte_offset + size >
 				    payload)
 				return -EINVAL;

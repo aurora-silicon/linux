@@ -334,7 +334,9 @@ impl Queue {
             ddev, self.fw.clone(), &self.vm, self.spec, &self.policy, self.owner_pid,
             self.sksm_ctx()?, &slot, 1,
         )?;
-        Ok(RenderSibling { graph, slot, claim: Some(claim), retained, replay_seen: 0 })
+        Ok(RenderSibling {
+            graph, slot, claim: Some(claim), retained, replay_seen: 0, drain_wait_since: 0,
+        })
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -859,7 +861,7 @@ impl Queue {
                 g.sksm_siblings.get_mut(ch - 1).map(|s| &mut *s.graph)
             };
             let r = match sc {
-                Some(sc) if sc.bulk.is_none() => sc.install_open_bulk(&self.vm, &mut pending_bulk),
+                Some(sc) if sc.bulk.is_none() => sc.install_open_bulk(&mut pending_bulk),
                 _ => Ok(()),
             };
             if pending_bulk.is_none() && r.is_ok() {
@@ -902,7 +904,7 @@ impl Queue {
                 g.render_sibling.as_mut().map(|s| &mut *s.graph)
             };
             let r = match sr {
-                Some(sr) if sr.bulk.is_none() => sr.install_open_bulk(&self.vm, &mut pending_bulk),
+                Some(sr) if sr.bulk.is_none() => sr.install_open_bulk(&mut pending_bulk),
                 _ => Ok(()),
             };
             if pending_bulk.is_none() && r.is_ok() {
@@ -926,14 +928,13 @@ impl Queue {
             let dir_lanes = self.fw.g18_dir_lanes();
             let geom = PoolGeometry::g18(hwm.blocks, self.num_cores, dir_lanes)?;
             let bytes = geom.backing_bytes()? as u64;
-            if SksmPoolLayout::g18_with_blocks(
+            let pool0 = SksmPoolLayout::g18_with_blocks(
                 false, 0, hwm.blocks, self.num_cores, dir_lanes,
-            )?.total as u64
-                != bytes
-            {
+            )?;
+            if pool0.total as u64 != bytes {
                 return Err(EINVAL);
             }
-            let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)?;
+            let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)?;
             let pool = match SksmPoolLayout::g18_with_blocks(
                 false, obj.gva, hwm.blocks, self.num_cores, dir_lanes,
             ) {
@@ -1004,14 +1005,13 @@ impl Queue {
         let (mut pending_obj, pool) = if need_alloc {
             let geom = PoolGeometry::g18(target_hwm.blocks, self.num_cores, dir_lanes)?;
             let bytes = geom.backing_bytes()? as u64;
-            if SksmPoolLayout::g18_with_blocks(
+            let pool0 = SksmPoolLayout::g18_with_blocks(
                 false, 0, target_hwm.blocks, self.num_cores, dir_lanes,
-            )?.total as u64
-                != bytes
-            {
+            )?;
+            if pool0.total as u64 != bytes {
                 return Err(EINVAL);
             }
-            let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)?;
+            let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)?;
             let pool = match SksmPoolLayout::g18_with_blocks(
                 false, obj.gva, target_hwm.blocks, self.num_cores, dir_lanes,
             ) {
@@ -1098,14 +1098,13 @@ impl Queue {
         if sc.pool_blocks() >= geom.blocks { return Ok(()); }
         let bytes = geom.backing_bytes()?;
         let dir_lanes = self.fw.g18_dir_lanes();
-        if SksmPoolLayout::for_spec(
+        let pool0 = SksmPoolLayout::for_spec(
             self.spec, false, 0, geom.blocks, self.num_cores, dir_lanes,
-        )?.total
-            != bytes
-        {
+        )?;
+        if pool0.total != bytes {
             return Err(EINVAL);
         }
-        let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes as u64)?;
+        let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes as u64, pool0.table_bytes)?;
         let pool = match SksmPoolLayout::for_spec(
             self.spec, false, obj.gva, geom.blocks, self.num_cores, dir_lanes,
         ) {
@@ -1160,15 +1159,15 @@ impl Queue {
                 m5_render_pool_fits(&geom)?;
                 let bytes = geom.backing_bytes()? as u64;
                 let dir_lanes = self.fw.g18_dir_lanes();
-                if SksmPoolLayout::for_spec(
+                let pool0 = SksmPoolLayout::for_spec(
                     self.spec, true, 0, geom.blocks, self.num_cores, dir_lanes,
-                )?.total
-                    as u64
-                    != bytes
-                {
+                )?;
+                if pool0.total as u64 != bytes {
                     return Err(EINVAL);
                 }
-                let obj = GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes)?;
+                let obj = GrownObj::new_render_pool(
+                    ddev, &self.fw, &self.vm, bytes, pool0.table_bytes,
+                )?;
                 let pool = match SksmPoolLayout::for_spec(
                     self.spec, true, obj.gva, geom.blocks, self.num_cores, dir_lanes,
                 ) {
@@ -1234,17 +1233,17 @@ impl Queue {
             if render { m5_render_pool_fits(&geom)?; }
             let bytes = geom.backing_bytes()? as u64;
             let dir_lanes = self.fw.g18_dir_lanes();
-            if SksmPoolLayout::for_spec(
+            let pool0 = SksmPoolLayout::for_spec(
                 self.spec, render, 0, geom.blocks, self.num_cores, dir_lanes,
-            )?.total
-                as u64
-                != bytes
-            {
+            )?;
+            if pool0.total as u64 != bytes {
                 return Err(EINVAL);
             }
             let obj = if render {
-                GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes)?
-            } else { GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)? };
+                GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)?
+            } else {
+                GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes, pool0.table_bytes)?
+            };
             let pool = match SksmPoolLayout::for_spec(
                 self.spec, render, obj.gva, geom.blocks, self.num_cores, dir_lanes,
             ) {
@@ -1261,14 +1260,16 @@ impl Queue {
             (obj, pool)
         } else {
             if blocks > crate::rt::G17P_MAX_BLOCKS { return Err(EINVAL); }
-            let bytes = SksmPoolLayout::g17p_with_blocks(render, 0, blocks).total as u64;
-            let obj = match GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes) {
+            let pool0 = SksmPoolLayout::g17p_with_blocks(render, 0, blocks);
+            let bytes = pool0.total as u64;
+            let table_bytes = pool0.table_bytes;
+            let obj = match GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes, table_bytes) {
                 Ok(obj) => obj,
                 Err(e) if e == ENOSPC => {
                     let me = Some(core::ptr::from_ref(self));
                     let mut obj = Err(e);
                     if vacate_idle_open_g17p_compute_pools(&self.fw, me, false).0 > 0 {
-                        obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes);
+                        obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes, table_bytes);
                     }
                     /* Then the render pools of other open clients, least recently used first,
                      * one at a time, until this placement fits, holding the park turn so that
@@ -1304,7 +1305,7 @@ impl Queue {
                             drop(turn.take());
                             fsleep(Delta::from_micros(500));
                         }
-                        obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes);
+                        obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes, table_bytes);
                     }
                     drop(turn);
                     obj?

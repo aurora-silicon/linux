@@ -327,13 +327,15 @@ pub(super) fn m5_dependency_class(is_m5: bool) -> u64 {
 pub(super) struct GrownPool {
     pub(super) obj: GrownObj,
     pub(super) blocks: usize,
+    /// Free-list generation this pool was installed or last used under.
+    pub(super) fl_gen: u64,
     /// When a kick last needed a pool of this size, see [`pool_needed_ns`].
     pub(super) needed_ns: u64,
 }
 
 impl GrownPool {
-    pub(super) fn new(obj: GrownObj, blocks: usize) -> Self {
-        Self { obj, blocks, needed_ns: shim::coarse_now_ns() }
+    pub(super) fn new(obj: GrownObj, blocks: usize, fl_gen: u64) -> Self {
+        Self { obj, blocks, fl_gen, needed_ns: shim::coarse_now_ns() }
     }
     pub(super) fn note_need(&mut self, blocks: usize) {
         self.needed_ns =
@@ -349,6 +351,14 @@ pub(crate) enum ClientPerm {
     Rw,
     Ro,
     FwRw,
+    PoolSplit,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum LowerMap {
+    None,
+    SharedRw,
+    PoolSplit,
 }
 
 #[derive(Copy, Clone)]
@@ -370,6 +380,16 @@ impl<O: Copy> GraphMap<O> {
     #[inline]
     pub(crate) const fn perm(&self, is_m5: bool) -> ClientPerm {
         if is_m5 { self.m5 } else { self.g17p }
+    }
+    #[inline]
+    pub(crate) const fn lower_map(&self, is_m5: bool, need_lower: bool) -> LowerMap {
+        if !need_lower {
+            LowerMap::None
+        } else if matches!(self.perm(is_m5), ClientPerm::PoolSplit) {
+            LowerMap::PoolSplit
+        } else {
+            LowerMap::SharedRw
+        }
     }
 }
 
@@ -400,32 +420,53 @@ pub(super) fn bulk_only<O: Copy, const N: usize>(
 pub(super) enum MapPages<'a> {
     None,
     Pages(&'a [u64]),
+    SplitCachedTail { pages: &'a [u64], table_bytes: usize },
     Blocks { pages: &'a [u64], n: usize, blk: usize, stride: u64 },
 }
 
 pub(super) fn map_pages_at(
-    vm: &Vm, fw: &Firmware, gva: u64, pages: &[u64], perm: ClientPerm, lower: bool,
+    vm: Option<&Vm>, fw: &Firmware, gva: u64, pages: &[u64], perm: ClientPerm, lower: LowerMap,
 ) -> Result {
     match perm {
         ClientPerm::None => {}
-        ClientPerm::Rw => vm.map_internal_pages(gva, pages)?,
-        ClientPerm::Ro => vm.map_internal_ro_pages(gva, pages)?,
-        ClientPerm::FwRw => vm.map_internal_fw_pages(gva, pages)?,
+        ClientPerm::Rw => vm.ok_or(EINVAL)?.map_internal_pages(gva, pages)?,
+        ClientPerm::Ro => vm.ok_or(EINVAL)?.map_internal_ro_pages(gva, pages)?,
+        ClientPerm::FwRw => vm.ok_or(EINVAL)?.map_internal_fw_pages(gva, pages)?,
+        ClientPerm::PoolSplit => return Err(EINVAL),
     }
-    if lower { fw.map_lower_pages(gva, pages)?; }
+    match lower {
+        LowerMap::None => {}
+        LowerMap::SharedRw => fw.map_lower_pages(gva, pages)?,
+        LowerMap::PoolSplit => return Err(EINVAL),
+    }
     Ok(())
 }
 
 pub(super) fn map_graph_range(
-    vm: &Vm, fw: &Firmware, (gva, bytes): (u64, u64), perm: ClientPerm, lower: bool,
+    vm: Option<&Vm>, fw: &Firmware, (gva, bytes): (u64, u64), perm: ClientPerm, lower: LowerMap,
     src: MapPages<'_>,
 ) -> Result {
-    if perm == ClientPerm::None && !lower { return Ok(()); }
+    if perm == ClientPerm::None && lower == LowerMap::None { return Ok(()); }
     match src {
         MapPages::None => Ok(()),
         MapPages::Pages(pages) => {
             if pages.is_empty() || pages_span(pages) > bytes { return Err(EINVAL); }
             map_pages_at(vm, fw, gva, pages, perm, lower)
+        }
+        MapPages::SplitCachedTail { pages, table_bytes } => {
+            if pages.is_empty() || pages_span(pages) > bytes { return Err(EINVAL); }
+            if !matches!(perm, ClientPerm::None | ClientPerm::PoolSplit)
+                || !matches!(lower, LowerMap::None | LowerMap::PoolSplit)
+            {
+                return Err(EINVAL);
+            }
+            if perm == ClientPerm::PoolSplit {
+                vm.ok_or(EINVAL)?.map_internal_split_pool_pages(gva, pages, table_bytes)?;
+            }
+            if lower == LowerMap::PoolSplit {
+                fw.map_lower_split_pool_pages(gva, pages, table_bytes)?;
+            }
+            Ok(())
         }
         MapPages::Blocks { pages, n, blk, stride } => {
             let span = (n as u64).checked_sub(1)
@@ -460,7 +501,7 @@ pub(crate) const SKSM_COMPUTE_MAPS: [GraphMap<CompObj>; 6] = [
     GraphMap::retained(CompObj::Preempt, ClientPerm::Rw, ClientPerm::FwRw, false),
     GraphMap::retained(CompObj::Usage, ClientPerm::Rw, ClientPerm::FwRw, false),
     GraphMap::retained(CompObj::Operand, ClientPerm::Rw, ClientPerm::FwRw, false),
-    GraphMap::bulk(CompObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::bulk(CompObj::Pool, ClientPerm::PoolSplit, ClientPerm::PoolSplit, true),
 ];
 
 #[derive(Copy, Clone)]
@@ -583,7 +624,7 @@ pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
     GraphMap::bulk(RendObj::Tvb, ClientPerm::Rw, ClientPerm::Rw, true),
     GraphMap::bulk(RendObj::TargetRec, ClientPerm::Rw, ClientPerm::Rw, false),
     GraphMap::bulk(RendObj::Tpc, ClientPerm::Rw, ClientPerm::Rw, true),
-    GraphMap::bulk(RendObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::bulk(RendObj::Pool, ClientPerm::PoolSplit, ClientPerm::PoolSplit, true),
 ];
 
 pub(crate) const SKSM_RENDER_COMPACT_BASE: u64 = 0x10_0200_0000;
@@ -1298,7 +1339,7 @@ impl SksmPoolLayout {
             }
             fl_ctrl.clean_range(0, 0x80);
             fl_state.clean_range(0, 0x40);
-            fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks);
+            fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks, self.is_render);
         }
     }
     pub(super) fn reinstall_m5(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
@@ -1329,13 +1370,6 @@ impl SksmPoolLayout {
         fl_ctrl.clean_range(0, 0x100);
         fw.sksm_install_page_pool_m5(fl_slot, &row);
     }
-    pub(super) fn reinstall_g17p(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
-        let mut completed = [0u8; 8];
-        fl_ctrl.sync_for_cpu(0x40, 64);
-        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x54 + 8` is inside its first 0x80.
-        unsafe { core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(0x54), completed.as_mut_ptr(), 8); }
-        self.reinstall_g17p_completed(fw, fl_slot, fl_ctrl, fl_state, completed);
-    }
     pub(super) fn reinstall_g17p_submitted(
         &self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj,
     ) {
@@ -1350,16 +1384,24 @@ impl SksmPoolLayout {
     pub(super) fn reinstall_g17p_completed(
         &self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj, completed: [u8; 8],
     ) {
-        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x54 + 8` is inside its first 0x80.
+        let len = if self.is_render { fl_ctrl.size } else { 0x80 };
+        // SAFETY: `fl_ctrl` is a coherent DMA page of `fl_ctrl.size >= 0x80` bytes; render
+        // reloads rewrite the complete control page (matching stock `RenderPool::repopulate()`)
+        // while preserving `completed` at `+0x54..+0x5c`.
         unsafe {
-            let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x80);
+            let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, len);
             encode_g17p_reinstall_ctrl(
                 cs, fl_slot, self.gva, fl_state.gpu_va, self.blocks as u32, self.is_render,
                 completed,
             );
         }
-        fl_ctrl.clean_range(0, 0x80);
-        fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks);
+        if self.is_render {
+            fl_ctrl.clean_all();
+            shim::dsb_sy();
+        } else {
+            fl_ctrl.clean_range(0, 0x80);
+        }
+        fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks, self.is_render);
     }
 }
 
@@ -1367,6 +1409,9 @@ pub(crate) fn encode_g17p_reinstall_ctrl(
     ctrl: &mut [u8], fl_slot: u32, page_list_gva: u64, state_gva: u64, blocks: u32,
     is_render: bool, completed: [u8; 8],
 ) {
+    if ctrl.len() > 0x80 {
+        ctrl[0x80..].fill(0);
+    }
     let mut state = [0u8; 0x40];
     cmd::encode_sksm_freelist_g17p(
         ctrl, &mut state, fl_slot, page_list_gva, page_list_gva + G17P_POOL_PAGE_LIST_BYTES as u64,
@@ -1413,16 +1458,17 @@ pub(super) fn sksm_freelist_counters_settled(
 }
 
 pub(crate) fn sksm_pool_settled(
-    is_m5: bool, pool_used: bool, counters_settled: impl FnOnce() -> bool,
+    is_m5: bool, pool_used: bool, cur_rgen: u64, fl_synced_rgen: u64,
+    counters_settled: impl FnOnce() -> bool,
 ) -> bool {
-    is_m5 || !pool_used || counters_settled()
+    is_m5 || !pool_used || cur_rgen != fl_synced_rgen || counters_settled()
 }
 
 pub(crate) fn sksm_render_pool_settled(
     is_m5: bool, pool_used: bool, cur_rgen: u64, fl_synced_rgen: u64,
     counters_settled: impl FnOnce() -> bool,
 ) -> bool {
-    is_m5 || !pool_used || cur_rgen != fl_synced_rgen || counters_settled()
+    sksm_pool_settled(is_m5, pool_used, cur_rgen, fl_synced_rgen, counters_settled)
 }
 
 pub(crate) fn sksm_render_pool_rgen_on_kick(

@@ -14,6 +14,8 @@
 struct dcpaud_link_test {
 	bool link_on;
 	bool link_live;
+	/* The channel is an SIO's, or a display ADMAC's */
+	bool sio;
 	/* The error removing the idle transfer returns */
 	int idle_remove_err;
 	u64 asked;
@@ -97,6 +99,11 @@ static enum dma_status dcpaud_link_test_status(struct dma_chan *chan,
 	return DMA_COMPLETE;
 }
 
+static bool dcpaud_link_test_is_sio(struct dma_chan *chan)
+{
+	return dcpaud_link_current->sio;
+}
+
 static bool dcpaud_link_test_on(struct device *dev, u64 gen)
 {
 	dcpaud_link_current->asked = gen;
@@ -143,6 +150,7 @@ static struct dcp_audio *dcpaud_link_setup(struct kunit *test, struct platform_d
 	mutex_init(&dcpaud->link_lock);
 	dcpaud_link_current = t;
 	t->link_live = true;
+	t->sio = true;
 	t->channel.device = &t->dma;
 	t->dma.device_terminate_all = dcpaud_link_test_terminate;
 	t->dma.device_synchronize = dcpaud_link_test_drain;
@@ -150,6 +158,7 @@ static struct dcp_audio *dcpaud_link_setup(struct kunit *test, struct platform_d
 	t->dma.device_prep_dma_cyclic = dcpaud_link_test_prep;
 	t->dma.device_issue_pending = dcpaud_link_test_issue;
 	t->dma.device_config = dcpaud_link_test_config;
+	kunit_activate_static_stub(test, dcpaud_chan_is_sio, dcpaud_link_test_is_sio);
 	kunit_activate_static_stub(test, dcp_audiosrv_link_on, dcpaud_link_test_on);
 	kunit_activate_static_stub(test, dcp_audiosrv_link_live, dcpaud_link_test_live);
 	kunit_activate_static_stub(test, dcp_audiosrv_link, dcpaud_link_test_call);
@@ -413,6 +422,66 @@ static void dcpaud_start_after_held_link_went(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, audio->link_started);
 	pm_runtime_put_noidle(audio->dev);
 	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
+}
+
+/* A prepared link and stream on a display ADMAC, which only a started link paces */
+static struct snd_pcm_substream *dcpaud_link_test_admac(struct kunit *test,
+							struct dcp_audio *audio)
+{
+	struct snd_pcm_substream *sub = dcpaud_link_test_held(test, audio);
+
+	dcpaud_link_current->sio = false;
+	audio->link_started = false;
+	audio->silence_running = false;
+	audio->idle_set = false;
+	/* No held link: the stream's PM reference only */
+	pm_runtime_put_noidle(audio->dev);
+	return sub;
+}
+
+static void dcpaud_admac_starts_link_first(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_admac(test, audio);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_start(sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "TdQ");
+	KUNIT_EXPECT_TRUE(test, audio->link_started);
+	KUNIT_EXPECT_TRUE(test, audio->stream_dma);
+	pm_runtime_put_noidle(audio->dev);
+}
+
+static void dcpaud_admac_link_start_fails(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_admac(test, audio);
+
+	/* No link to pace it: the DMA is not issued */
+	dcpaud_link_current->fail = true;
+	dcpaud_link_current->fail_op = DCP_AUDIO_LINK_START;
+	KUNIT_EXPECT_EQ(test, dcp_pcm_native_start(sub, SNDRV_PCM_TRIGGER_START), -EIO);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "T");
+	KUNIT_EXPECT_FALSE(test, audio->link_started);
+	KUNIT_EXPECT_FALSE(test, audio->stream_dma);
+	pm_runtime_put_noidle(audio->dev);
+}
+
+static void dcpaud_admac_announces_read_ahead(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct snd_pcm_hardware hw = { .period_bytes_min = 256 };
+
+	dcpaud_link_setup(test, &pdev);
+	dcpaud_refine_read_ahead(&dcpaud_link_current->channel, &hw);
+	KUNIT_EXPECT_EQ(test, hw.info & SNDRV_PCM_INFO_BATCH, 0U);
+	KUNIT_EXPECT_EQ(test, hw.period_bytes_min, (size_t)256);
+
+	dcpaud_link_current->sio = false;
+	dcpaud_refine_read_ahead(&dcpaud_link_current->channel, &hw);
+	KUNIT_EXPECT_NE(test, hw.info & SNDRV_PCM_INFO_BATCH, 0U);
+	KUNIT_EXPECT_EQ(test, hw.period_bytes_min, (size_t)SZ_8K);
 }
 
 static void dcpaud_failed_start_keeps_held_link(struct kunit *test)
@@ -1018,6 +1087,9 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_start_on_held_link),
 	KUNIT_CASE(dcpaud_start_replaces_held_link),
 	KUNIT_CASE(dcpaud_start_after_held_link_went),
+	KUNIT_CASE(dcpaud_admac_starts_link_first),
+	KUNIT_CASE(dcpaud_admac_link_start_fails),
+	KUNIT_CASE(dcpaud_admac_announces_read_ahead),
 	KUNIT_CASE(dcpaud_failed_start_keeps_held_link),
 	KUNIT_CASE(dcpaud_void_stream_runs),
 	KUNIT_CASE(dcpaud_void_stream_keeps_held_link),

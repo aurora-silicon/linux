@@ -113,7 +113,7 @@ pub(crate) const CHIP_F_ADT_OPPS: u32 = 1 << 26;
 pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
 /// Allow depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
-/// Renders participate in cross-queue firmware waits (`T6041` and M5).
+/// Renders participate in cross-queue firmware waits (`T6040`, `T6041`, and M5).
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
 pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
@@ -2735,6 +2735,7 @@ const fn tier3_39(
     variant: char,
     uat_oas_bits: u32,
     default_sgx_phys: u64,
+    extra_flags: u32,
 ) -> ChipSpec {
     ChipSpec {
         name,
@@ -2756,7 +2757,8 @@ const fn tier3_39(
             | CHIP_F_NO_VERTEX_CLUSTERING
             | CHIP_F_PPL_MAGIC_V3
             | CHIP_F_CLASSIC_PM
-            | CHIP_F_ADT_OPPS,
+            | CHIP_F_ADT_OPPS
+            | extra_flags,
         feed_floor_pct: 100,
         gpu_bound_rx_util_min: None,
         klpt_prealloc_l2: &[],
@@ -2804,14 +2806,22 @@ const CHIP_F_M5_COMMON: u32 = CHIP_F_DUAL_ASC
     | CHIP_F_NONZERO_ASID_GEN;
 
 pub(crate) static CHIPS: [ChipSpec; 24] = [
-    tier3_39("Apple G13G (M1)", 0x8103, 13, 'G', 40, 0x02_0400_0000),
-    tier3_39("Apple G13S (M1 Pro)", 0x6000, 13, 'S', 42, 0x04_0400_0000),
-    tier3_39("Apple G13C (M1 Max)", 0x6001, 13, 'C', 42, 0x04_0400_0000),
-    tier3_39("Apple G13D (M1 Ultra)", 0x6002, 13, 'D', 42, 0x04_0400_0000),
-    tier3_39("Apple G14G (M2)", 0x8112, 14, 'G', 40, 0x02_0400_0000),
-    tier3_39("Apple G14S (M2 Pro)", 0x6020, 14, 'S', 42, 0x04_0400_0000),
-    tier3_39("Apple G14C (M2 Max)", 0x6021, 14, 'C', 42, 0x04_0400_0000),
-    tier3_39("Apple G14D (M2 Ultra)", 0x6022, 14, 'D', 42, 0x04_0400_0000),
+    tier3_39("Apple G13G (M1)", 0x8103, 13, 'G', 40, 0x02_0400_0000, 0),
+    tier3_39("Apple G13S (M1 Pro)", 0x6000, 13, 'S', 42, 0x04_0400_0000, 0),
+    tier3_39("Apple G13C (M1 Max)", 0x6001, 13, 'C', 42, 0x04_0400_0000, 0),
+    tier3_39("Apple G13D (M1 Ultra)", 0x6002, 13, 'D', 42, 0x04_0400_0000, 0),
+    tier3_39(
+        "Apple G14G (M2)",
+        0x8112,
+        14,
+        'G',
+        40,
+        0x02_0400_0000,
+        CHIP_F_SOFT_FAULTS_DEFAULT,
+    ),
+    tier3_39("Apple G14S (M2 Pro)", 0x6020, 14, 'S', 42, 0x04_0400_0000, 0),
+    tier3_39("Apple G14C (M2 Max)", 0x6021, 14, 'C', 42, 0x04_0400_0000, 0),
+    tier3_39("Apple G14D (M2 Ultra)", 0x6022, 14, 'D', 42, 0x04_0400_0000, 0),
     classic_42(
         "Apple G15G (M3)",
         0x8122,
@@ -2942,7 +2952,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_NATIVE_GPU_PERMS
             | CHIP_F_SKSM_V26B123
             | CHIP_F_UAT_MERGED_ROOTS
-            | CHIP_F_T6040_CAL,
+            | CHIP_F_T6040_CAL
+            | CHIP_F_RENDER_CROSS_WAITS,
         100,
         None,
         &KLPT_PREALLOC_MERGED,

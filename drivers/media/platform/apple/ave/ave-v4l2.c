@@ -131,8 +131,8 @@ static void ave_clamp_size(u32 coded, u32 *w, u32 *h)
 						       AVE_H264_MAX_SAMPLES;
 	u32 cw;
 
-	*w = clamp_t(u32, ALIGN(*w, 2), AVE_MIN_W, AVE_MAX_W);
-	*h = clamp_t(u32, ALIGN(*h, 2), AVE_MIN_H, AVE_MAX_H);
+	*w = ALIGN(clamp_t(u32, *w, AVE_MIN_W, AVE_MAX_W), 2);
+	*h = ALIGN(clamp_t(u32, *h, AVE_MIN_H, AVE_MAX_H), 2);
 	cw = ALIGN(*w, 16);
 	if ((u64)cw * ALIGN(*h, 16) > max_samples)
 		*h = rounddown(max_samples / cw, 16);
@@ -2496,6 +2496,26 @@ static void ave_fmt_capture_size_test(struct kunit *test)
 	}
 }
 
+/* A size above the maximum gets the maximum, up to the largest value. */
+static void ave_fmt_oversized_test(struct kunit *test)
+{
+	static const u32 sizes[] = { AVE_MAX_W, AVE_MAX_W + 1, U32_MAX - 1, U32_MAX };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
+		u32 w = sizes[i], h = AVE_MIN_H;
+
+		ave_clamp_size(V4L2_PIX_FMT_H264, &w, &h);
+		KUNIT_EXPECT_EQ(test, w, AVE_MAX_W);
+		KUNIT_EXPECT_EQ(test, h, AVE_MIN_H);
+
+		w = AVE_MIN_W;
+		h = sizes[i];
+		ave_clamp_size(V4L2_PIX_FMT_H264, &w, &h);
+		KUNIT_EXPECT_EQ(test, w, AVE_MIN_W);
+		KUNIT_EXPECT_EQ(test, h, AVE_MAX_H);
+	}
+}
+
 static void ave_fmt_codec_limit_test(struct kunit *test)
 {
 	struct ave_fmt_test *t = test->priv;
@@ -2611,6 +2631,7 @@ static struct kunit_case ave_fmt_cases[] = {
 	KUNIT_CASE(ave_fmt_busy_h264_test),
 	KUNIT_CASE(ave_fmt_compatible_test),
 	KUNIT_CASE(ave_fmt_capture_size_test),
+	KUNIT_CASE(ave_fmt_oversized_test),
 	KUNIT_CASE(ave_fmt_codec_limit_test),
 	KUNIT_CASE(ave_fmt_colorimetry_test),
 	{}

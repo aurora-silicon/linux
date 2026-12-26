@@ -5,14 +5,15 @@ import subprocess, tempfile, re
 
 root = Path(__file__).resolve().parents[2]
 source = (root / "drivers/iommu/apple-dart-sleep.c").read_text()
+driver = (root / "drivers/iommu/apple-dart-core.c").read_text()
 actual = []
-for name in (
-    "apple_dart_sleep_writer_get",
-    "apple_dart_sleep_writer_put",
-    "apple_dart_sleep_close",
+for name, text in (
+    ("apple_dart_sleep_writer_get", driver),
+    ("apple_dart_sleep_writer_put", driver),
+    ("apple_dart_sleep_close", source),
 ):
     m = re.search(
-        r"^static (?:int|void) " + name + r"\([^;]+?\{.*?\n\}", source, re.M | re.S
+        r"^(?:static )?(?:int|void) " + name + r"\([^;]+?\{.*?\n\}", text, re.M | re.S
     )
     assert m, name
     actual.append(m.group())
@@ -37,23 +38,23 @@ def closed_branches_put(text):
     """Every CLOSED admission is counted: each branch taking it must put it."""
     assert "gate < 0 || gate == APPLE_DART_WRITER_CLOSED" not in text
     found = 0
-    for m in re.finditer(r"if \(gate == APPLE_DART_WRITER_CLOSED\)", text):
+    for m in re.finditer(r"if \((?:dark \|\| )?gate == APPLE_DART_WRITER_CLOSED\)", text):
         exit_ = re.search(r"\b(return|continue)\b", text[m.end():])
         assert exit_, "unterminated CLOSED branch"
         body = text[m.end():m.end() + exit_.start()]
-        if "apple_dart_sleep_writer_put(" not in body:
+        if not re.search(r"\bapple_dart_(?:sleep|flush)_writer_put\(", body):
             line = text.count("\n", 0, m.start()) + 1
-            raise AssertionError(f"apple-dart.c:{line}: CLOSED branch exits without a put")
+            raise AssertionError(f"apple-dart-core.c:{line}: CLOSED branch exits without a put")
         found += 1
     return found
 
 
-driver = (root / "drivers/iommu/apple-dart.c").read_text()
+# The put itself tells the two admissions apart: only its callers are checked.
+driver = driver.replace(actual[1], "", 1)
 branches = closed_branches_put(driver)
 assert branches == 6, branches
 # Negative control: a branch that leaks its reference is caught.
-leak = driver.replace("\t\t\tapple_dart_sleep_writer_put(stream.dart, gate);\n\t\t\tspin_lock_irqsave(&stream.dart->managed_lock, flags);",
-                      "\t\t\tspin_lock_irqsave(&stream.dart->managed_lock, flags);", 1)
+leak = driver.replace("\t\t\tapple_dart_flush_writer_put(stream.dart, gate, dark);\n", "", 1)
 assert leak != driver
 try:
     closed_branches_put(leak)

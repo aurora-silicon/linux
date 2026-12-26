@@ -34,6 +34,11 @@
 #define DIE_HI(hi)		((hi) + 0x40 * DIE_NO)
 #define DIE_ATC1_LABEL(suffix)	__stringify(__concat(DIE_ATC1, suffix))
 
+/* Die 0's bus. A board whose tree names it differently defines this first. */
+#ifndef T6050_DIE0_BUS
+#define T6050_DIE0_BUS		soc@200000000
+#endif
+
 /*
  * CPU nodes. Die d, cluster c, core n has MPIDR Aff2 4 for the two M-tier
  * (apple,sawtooth) clusters and 1 for the P-tier (apple,everest) cluster,
@@ -173,7 +178,7 @@
 	};
 
 	/* Die 0 MMIO */
-	die0: soc@200000000 {
+	die0: T6050_DIE0_BUS {
 		compatible = "simple-bus";
 		#address-cells = <2>;
 		#size-cells = <2>;

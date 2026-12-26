@@ -391,6 +391,7 @@ struct file;
 enum v4l2_buf_type;
 struct v4l2_m2m_dev;
 struct v4l2_m2m_ctx;
+struct v4l2_pix_format_mplane;
 struct v4l2_selection;
 struct v4l2_device;
 
@@ -399,6 +400,7 @@ u32 aj_read(struct apple_jpeg *jpeg, u32 reg);
 void aj_finish(struct apple_jpeg *jpeg, struct apple_jpeg_ctx *ctx, int err);
 int aj_reset(struct apple_jpeg *jpeg);
 int aj_verify_power_off(struct apple_jpeg *jpeg);
+void aj_fill_raw(const struct apple_jpeg *jpeg, struct v4l2_pix_format_mplane *pix);
 int aj_streamoff(struct file *file, void *priv, enum v4l2_buf_type type);
 struct apple_jpeg_ctx *aj_kunit_start_job(struct apple_jpeg *jpeg, struct file *file,
 					  struct v4l2_m2m_ctx *m2m_ctx);

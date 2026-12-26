@@ -5,7 +5,7 @@
 The classic asahi driver (drivers/gpu/drm/asahi/fw/) defines each firmware struct once, with
 #[ver(...)] conditions on the fields that exist only for some GPU generations (G) and firmware
 versions (V). rust/macros/versions.rs lists the order of both and the (G, V) combinations the
-driver instantiates. drivers/gpu/drm/asahi/gpu-ver-fields.json gives, for each combination and
+driver instantiates. tools/aurora-fwabi/facts/asahi/gpu-ver-fields.json gives, for each combination and
 each covered struct, the offsets and widths of every load and store made to the object by the
 macOS side of that firmware release: the AGX kext of the release's restore-image kernelcache
 (objects it builds or resets) or the ARM GPU firmware of the same restore image (objects it reads,
@@ -52,7 +52,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FACTS = 'drivers/gpu/drm/asahi/gpu-ver-fields.json'
+FACTS = 'tools/aurora-fwabi/facts/asahi/gpu-ver-fields.json'
 FW = 'drivers/gpu/drm/asahi/fw'
 MACRO = 'rust/macros/versions.rs'
 # Driver files outside fw/ that define types the firmware structs embed (EventValue).

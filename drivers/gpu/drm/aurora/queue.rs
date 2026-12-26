@@ -125,6 +125,7 @@ struct RenderSibling {
     // sibling acquires the same physical QID. Drop its history with it.
     retained: KVVec<Option<Retained>>,
     replay_seen: u64,
+    drain_wait_since: u64,
 }
 
 struct G17pCompPoolClaim<'a>(&'a AtomicU32);
@@ -132,11 +133,6 @@ struct G17pCompPoolClaim<'a>(&'a AtomicU32);
 impl Drop for G17pCompPoolClaim<'_> {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
 }
-
-/// Calls `visit` for each of `owners`, which returns whether the entry stays in the list; it takes
-/// one that goes out with `swap_remove`. Stops once `recovering`: a visit may wait 200 ms for the
-/// firmware to take a free list release, and a recovery waits only `KICK_GATE_DRAIN_MS` for the
-/// kick gate that the caller holds. The recovery runs the idle pass again when it ends.
 
 #[derive(Clone, Copy)]
 pub(crate) struct SiblingOwner(*const Queue);
@@ -217,6 +213,7 @@ struct QueueInner {
     classic_room_since: Option<u64>,
     classic_slot_since: Option<u64>,
     replay_seen: [u64; 2],
+    drain_wait_since: [u64; 2],
     destroyed: bool,
     closed: Closed,
     cmds_scratch: KVVec<DecodedCmd>,
@@ -815,7 +812,7 @@ impl Queue {
                     pending_render_ts: false, pending_comp_ts: false,
                     foreign_ts_writers: ForeignTsWriters::new(), kept_seq: 0,
                     last_sksm_reset_gen: 0, classic_room_since: None, classic_slot_since: None,
-                    replay_seen: [0; 2],
+                    replay_seen: [0; 2], drain_wait_since: [0; 2],
                     destroyed: false, closed: Closed::Open, cmds_scratch, retained,
                     replay_members, mesh_ticket: [None, None], backlog, lane_seq: [1; LANES],
                     lane_done: [0; LANES], head_box: Some(head_box), worker: None,

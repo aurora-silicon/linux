@@ -897,6 +897,10 @@ static void avd_qfw_vp_done_flag_test(struct kunit *test)
 	static const struct avd_coded_fmt_desc frame_ops_desc = {
 		.frame_ops = &frame_ops,
 	};
+	static const struct avd_coded_fmt_desc dual_ops_desc = {
+		.ops = &ops,
+		.frame_ops = &frame_ops,
+	};
 	static const struct avd_variant variant = {
 		.revision = 4,
 		.fifo_slots = 15,
@@ -970,7 +974,7 @@ static void avd_qfw_vp_done_flag_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, f->vp_retired);
 
-	/* frame_ops codecs have no legacy ops->vp_done and must not dereference ops. */
+	/* frame_ops-only codecs have no legacy ops->vp_done and must not dereference ops. */
 	ctx->coded_fmt_desc = &frame_ops_desc;
 	f->state = AVD_FRAME_DONE;
 	f->vp_done = false;
@@ -979,6 +983,29 @@ static void avd_qfw_vp_done_flag_test(struct kunit *test)
 	avd_queue_kunit_retire_vp(avd);
 	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+
+	/*
+	 * Codecs exposing both legacy ops and frame_ops still run ops->vp_done()
+	 * on non-Apple backends, and skip it only on the Apple native backend.
+	 */
+	ctx->coded_fmt_desc = &dual_ops_desc;
+	f->state = AVD_FRAME_DONE;
+	f->vp_done = false;
+	f->vp_retired = false;
+	f->status = 0;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+
+	avd->backend = &avd_apple_backend;
+	f->state = AVD_FRAME_DONE;
+	f->vp_done = false;
+	f->vp_retired = false;
+	f->status = 0;
+	avd_queue_kunit_retire_vp(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, f->vp_retired);
+	avd->backend = NULL;
 	ctx->coded_fmt_desc = &desc;
 
 	/* Pipelined 2-frame queued submit keeps AVDQ_FLAG_VP_DONE and arms hold. */

@@ -1205,7 +1205,7 @@ static int sn201202x_init(struct sn201202x *sn)
 		cancel_delayed_work_sync(&sn->ldcm_work);
 	/*
 	 * A command still running when the probe left the boot power state (tipd_init():
-	 * tipd_boot_power_on()) is no reason to give the port up: try again later.
+	 * tipd_apple_boot_power_on()) is no reason to give the port up: try again later.
 	 */
 	return ret == -EBUSY ? -EPROBE_DEFER : ret;
 }

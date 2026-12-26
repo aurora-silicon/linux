@@ -6,6 +6,7 @@
  */
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <drm/drm_kunit_helpers.h>
 
 #define DP_LINK_TEST_DPCD	0x300
 #define DP_LINK_TEST_TEXT	1024
@@ -138,12 +139,134 @@ static void dp_link_reply(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_dpcd_reply(body, sizeof(body), DP_LINK_BW_SET, data, 2), -EPROTO);
 }
 
+static void dp_link_read_arg_and_overflow_guards(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	u8 body[DCP_HDCP_REG_ARGS_LEN + 2] = {};
+	u8 value = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	kunit_deactivate_static_stub(test, dcp_dpcd_read);
+
+	KUNIT_EXPECT_EQ(test, dcp_dpcd_read(NULL, DP_LINK_BW_SET, &value, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_dpcd_read(dcp, DP_LINK_BW_SET, NULL, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_dpcd_read(dcp, DP_LINK_BW_SET, &value, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_dpcd_read(dcp, DP_LINK_BW_SET, &value,
+					    DCP_HDCP_REG_MAX + 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_dpcd_read(dcp, DP_LINK_BW_SET, &value, SIZE_MAX), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_dpcd_read(dcp, DP_LINK_BW_SET, &value,
+					    SIZE_MAX - DCP_HDCP_REG_ARGS_LEN + 1), -EINVAL);
+
+	KUNIT_EXPECT_EQ(test, dcp_dpcd_reply(NULL, sizeof(body), DP_LINK_BW_SET,
+					     &value, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_dpcd_reply(body, sizeof(body), DP_LINK_BW_SET,
+					     NULL, 1), -EINVAL);
+}
+
+static int dp_link_test_ep_start_fail(struct apple_dcp_afkep *ep)
+{
+	return -ETIMEDOUT;
+}
+
+static int dp_link_test_ep_start_ok(struct apple_dcp_afkep *ep)
+{
+	return 0;
+}
+
+static void dp_link_panel_start_failure_cleans_up(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_dcp_afkep *ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	dcp->v27_sleep_transport = true;
+	ep->dcp = dcp;
+	ep->endpoint = AV_ENDPOINT;
+	ep->ops = dcp_panel_dp_device_ops;
+	afk_ep_init_state(ep);
+	WRITE_ONCE(dcp->sleep_v27_ep[AV_ENDPOINT - 0x20], ep);
+
+	/* Failed afk_start() must clear sleep_v27_ep and quiesce the endpoint. */
+	kunit_activate_static_stub(test, dcp_panel_dp_ep_start, dp_link_test_ep_start_fail);
+	KUNIT_EXPECT_EQ(test, dcp_panel_dp_ep_activate(dcp, ep), -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, READ_ONCE(dcp->sleep_v27_ep[AV_ENDPOINT - 0x20]));
+	KUNIT_EXPECT_TRUE(test, ep->stopping);
+
+	/* Successful afk_start() keeps the endpoint installed and active. */
+	ep->stopping = false;
+	WRITE_ONCE(dcp->sleep_v27_ep[AV_ENDPOINT - 0x20], ep);
+	kunit_activate_static_stub(test, dcp_panel_dp_ep_start, dp_link_test_ep_start_ok);
+	KUNIT_EXPECT_EQ(test, dcp_panel_dp_ep_activate(dcp, ep), 0);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(dcp->sleep_v27_ep[AV_ENDPOINT - 0x20]), ep);
+	KUNIT_EXPECT_FALSE(test, ep->stopping);
+}
+
+static void dp_link_test_pdev_put(void *data)
+{
+	platform_device_put(data);
+}
+
+static void dp_link_show_guards_unplug_and_quiesce(struct kunit *test)
+{
+	struct dp_link_test *t = test->priv;
+	struct device *dev = drm_kunit_helper_alloc_device(test);
+	struct drm_device *drm;
+	struct platform_device *pdev;
+	struct apple_connector *connector;
+	struct apple_dcp *dcp;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	drm = __drm_kunit_helper_alloc_drm_device(test, dev, sizeof(*drm), 0, DRIVER_MODESET);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+
+	pdev = platform_device_alloc("apple-dcp-dp-link-test", PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dp_link_test_pdev_put, pdev), 0);
+
+	connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	connector->base.dev = drm;
+	t->m.private = connector;
+	t->dpcd[DP_LINK_BW_SET] = DP_LINK_BW_8_1;
+	t->dpcd[DP_LANE_COUNT_SET] = 2;
+
+	/* Unrouted connector returns -ENODEV. */
+	KUNIT_EXPECT_EQ(test, dp_link_show(&t->m, NULL), -ENODEV);
+
+	/* Routed connector with missing drvdata returns -ENODEV. */
+	WRITE_ONCE(connector->dcp, pdev);
+	KUNIT_EXPECT_EQ(test, dp_link_show(&t->m, NULL), -ENODEV);
+
+	/* Quiescing DCP returns -ENODEV. */
+	platform_set_drvdata(pdev, dcp);
+	WRITE_ONCE(dcp->quiescing, true);
+	KUNIT_EXPECT_EQ(test, dp_link_show(&t->m, NULL), -ENODEV);
+
+	/* Active DCP on plugged DRM device succeeds. */
+	WRITE_ONCE(dcp->quiescing, false);
+	t->m.count = 0;
+	KUNIT_EXPECT_EQ(test, dp_link_show(&t->m, NULL), 0);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(t->m.buf, "lanes: 2\n"));
+
+	/* Unplugged DRM device is rejected by drm_dev_enter(). */
+	drm_dev_unplug(drm);
+	t->m.count = 0;
+	KUNIT_EXPECT_EQ(test, dp_link_show(&t->m, NULL), -ENODEV);
+}
+
 static struct kunit_case dp_link_cases[] = {
 	KUNIT_CASE(dp_link_four_lanes),
 	KUNIT_CASE(dp_link_lane_count),
 	KUNIT_CASE(dp_link_read_fails),
 	KUNIT_CASE(dp_link_needs_service),
 	KUNIT_CASE(dp_link_reply),
+	KUNIT_CASE(dp_link_read_arg_and_overflow_guards),
+	KUNIT_CASE(dp_link_panel_start_failure_cleans_up),
+	KUNIT_CASE(dp_link_show_guards_unplug_and_quiesce),
 	{}
 };
 

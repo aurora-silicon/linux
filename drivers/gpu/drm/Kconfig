@@ -294,6 +294,15 @@ config DRM_SCHED
 	tristate
 	depends on DRM
 
+# The Rust bindings are part of the built-in kernel crate, so DRM_SCHED must be
+# built in even when the driver that selects this is a module.
+config RUST_DRM_SCHED
+	bool
+	depends on DRM
+	select DRM_SCHED
+	help
+	  Choose this if you need the DRM GPU scheduler in Rust
+
 # Separate option as not all DRM drivers use it
 config DRM_PANEL_BACKLIGHT_QUIRKS
 	tristate

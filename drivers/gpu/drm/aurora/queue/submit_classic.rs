@@ -393,6 +393,7 @@ impl Queue {
         if reset_changed {
             pipe.slot_target = [None; CLASSIC_RENDER_SLOTS];
             pipe.tilemaps = ClassicTilemaps::new();
+            pipe.tiling = TilingWaits::default();
             pipe.render_template.invalidate_all();
         }
         let ct_wait = if acq.ct_gva != 0 {

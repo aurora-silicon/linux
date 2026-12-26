@@ -567,6 +567,14 @@ static u32 apple_soc_cpufreq_timeout(const struct apple_soc_cpufreq_info *info)
 	return info->transition_timeout_us ?: APPLE_DVFS_TRANSITION_TIMEOUT;
 }
 
+/* An OPP level is a hardware ID, not the frequency-table array index. */
+static inline bool
+apple_soc_cpufreq_pstate_valid(const struct apple_soc_cpufreq_info *info,
+			       unsigned int pstate)
+{
+	return pstate >= info->min_pstate && pstate <= info->max_pstate;
+}
+
 static int apple_soc_cpufreq_drop_pending(struct apple_cpu_priv *priv);
 
 static unsigned int apple_soc_cpufreq_read_pstate(struct apple_cpu_priv *priv)
@@ -728,8 +736,7 @@ static int apple_soc_cpufreq_request(struct cpufreq_policy *policy,
 	struct apple_cpu_priv *priv = policy->driver_data;
 	unsigned int pstate = policy->freq_table[index].driver_data;
 
-	/* OPP level is a hardware ID, not the frequency-table array index. */
-	if (pstate < priv->info->min_pstate || pstate > priv->info->max_pstate)
+	if (!apple_soc_cpufreq_pstate_valid(priv->info, pstate))
 		return -EINVAL;
 
 	return apple_soc_cpufreq_set_pstate(priv, pstate);
@@ -876,6 +883,32 @@ static unsigned int apple_soc_cpufreq_pstate_freq(struct cpufreq_policy *policy,
 	return pos ? pos->frequency : 0;
 }
 
+/*
+ * Returns the frequency to report for a cluster in @pstate, or 0: that of its
+ * frequency-table entry, or, for a state without one, that of the fast
+ * die-temperature limit if @pstate is the limit. Called with priv->lock held.
+ */
+static unsigned int apple_soc_cpufreq_state_freq(struct apple_cpu_priv *priv,
+						 unsigned int pstate)
+{
+	unsigned int freq = apple_soc_cpufreq_pstate_freq(priv->policy, pstate);
+
+	if (!freq && pstate == priv->cap_pstate)
+		freq = priv->cap_freq;
+	return freq;
+}
+
+/*
+ * Returns the P-state last requested: the pending one, else the one last
+ * written. Called with priv->lock held.
+ */
+static inline unsigned int
+apple_soc_cpufreq_requested_pstate(const struct apple_cpu_priv *priv)
+{
+	return priv->pending_pstate >= 0 ? priv->pending_pstate :
+					   priv->expected_pstate;
+}
+
 static void apple_soc_cpufreq_record_cur(struct cpufreq_policy *policy,
 					 unsigned int cur, bool record_stats)
 {
@@ -902,9 +935,7 @@ static void apple_soc_cpufreq_publish_cur(struct apple_cpu_priv *priv,
 	if (!policy || !policy->freq_table)
 		return;
 
-	cur = apple_soc_cpufreq_pstate_freq(policy, pstate);
-	if (!cur && pstate == priv->cap_pstate)
-		cur = priv->cap_freq;
+	cur = apple_soc_cpufreq_state_freq(priv, pstate);
 	if (cur)
 		apple_soc_cpufreq_record_cur(policy, cur, record_stats);
 }
@@ -1205,21 +1236,15 @@ static unsigned int apple_soc_cpufreq_lazy_request(struct cpufreq_policy *policy
 	bool accepted;
 	int ret;
 
-	if (pstate < priv->info->min_pstate || pstate > priv->info->max_pstate)
+	if (!apple_soc_cpufreq_pstate_valid(priv->info, pstate))
 		return 0;
 
 	raw_spin_lock_irqsave(&priv->lock, flags);
 	priv->waited = false;
 	priv->asked_pstate = pstate;
 	pstate = apple_soc_cpufreq_clamp_pstate_freq(priv, pstate, freq);
-	if (pstate != priv->asked_pstate) {
-		unsigned int clamped_freq = apple_soc_cpufreq_pstate_freq(policy, pstate);
-
-		if (clamped_freq)
-			freq = clamped_freq;
-		else if (pstate == priv->cap_pstate && priv->cap_freq)
-			freq = priv->cap_freq;
-	}
+	if (pstate != priv->asked_pstate)
+		freq = apple_soc_cpufreq_state_freq(priv, pstate) ?: freq;
 	/*
 	 * A request supersedes parking, see "Idle parking": the restore
 	 * writes it, and records it as accepted then.
@@ -1264,8 +1289,7 @@ static int apple_soc_cpufreq_lazy_reconcile(struct apple_cpu_priv *priv,
 	    (priv->policy && !READ_ONCE(priv->policy->fast_switch_enabled)))
 		return -1;
 
-	requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
-						priv->expected_pstate;
+	requested = apple_soc_cpufreq_requested_pstate(priv);
 	pstate = apple_soc_cpufreq_clamp_pstate(priv, target);
 	if (priv->parked && !apple_soc_cpufreq_park_allowed(priv)) {
 		if (pstate != requested)
@@ -1637,8 +1661,8 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
 		apple_soc_cpufreq_park_fail(priv, reg);
 
 	/* The limits may have changed since the request was clamped. */
-	pstate = apple_soc_cpufreq_clamp_pstate(priv, priv->pending_pstate >= 0 ?
-						priv->pending_pstate : expected);
+	pstate = apple_soc_cpufreq_clamp_pstate(priv,
+						apple_soc_cpufreq_requested_pstate(priv));
 	if (FIELD_GET(APPLE_DVFS_CMD_PS1, reg) == pstate) {
 		priv->expected_pstate = pstate;
 	} else {
@@ -1876,7 +1900,6 @@ static int apple_soc_cpufreq_verify_policy(struct cpufreq_policy_data *data)
 	priv = policy->driver_data;
 	if (priv && priv->info->verify_transition) {
 		unsigned long flags;
-		unsigned int requested;
 
 		raw_spin_lock_irqsave(&priv->lock, flags);
 		priv->policy_min_freq = data->min;
@@ -1887,9 +1910,8 @@ static int apple_soc_cpufreq_verify_policy(struct cpufreq_policy_data *data)
 		 * fast_switch_enabled is set, so reconcile the active or
 		 * pending P-state immediately if new bounds clamp it.
 		 */
-		requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
-							priv->expected_pstate;
-		apple_soc_cpufreq_lazy_reconcile(priv, requested);
+		apple_soc_cpufreq_lazy_reconcile(priv,
+						 apple_soc_cpufreq_requested_pstate(priv));
 		raw_spin_unlock_irqrestore(&priv->lock, flags);
 	}
 	return 0;
@@ -1955,10 +1977,7 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 		if (pstate < 0)
 			pstate = priv->expected_pstate;
 		pstate = apple_soc_cpufreq_clamp_pstate(priv, pstate);
-		old_freq = apple_soc_cpufreq_pstate_freq(policy,
-							 priv->expected_pstate);
-		if (!old_freq && priv->expected_pstate == priv->cap_pstate)
-			old_freq = priv->cap_freq;
+		old_freq = apple_soc_cpufreq_state_freq(priv, priv->expected_pstate);
 		raw_spin_unlock_irqrestore(&priv->lock, flags);
 
 		ret = apple_soc_cpufreq_set_pstate(priv, pstate);
@@ -2786,8 +2805,7 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 		}
 		freq_table[i].driver_data = dev_pm_opp_get_level(opp);
 		dev_pm_opp_put(opp);
-		if (freq_table[i].driver_data < info->min_pstate ||
-		    freq_table[i].driver_data > info->max_pstate) {
+		if (!apple_soc_cpufreq_pstate_valid(info, freq_table[i].driver_data)) {
 			dev_err(cpu_dev, "OPP level %u is not a valid P-state\n",
 				freq_table[i].driver_data);
 			ret = -EINVAL;

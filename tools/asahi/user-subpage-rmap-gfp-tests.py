@@ -5,7 +5,7 @@
 Builds the production owner_kcalloc(), mm_subpage_bind_rmap(),
 mm_subpage_prepare_anon_rmap(), mm_subpage_move_prepare() from
 mm/user-subpage.c and __mm_subpage_add_anon_rmap()/mm_subpage_add_anon_rmap()
-from mm/rmap.c and checks that:
+from mm/user-subpage-rmap.c and checks that:
 
 - mm_subpage_prepare_anon_rmap() (called before taking any PTL) passes
   blocking GFP_KERNEL | __GFP_ACCOUNT so memcg at memory.max runs reclaim
@@ -53,7 +53,7 @@ args = parser.parse_args()
 
 root = Path(__file__).resolve().parents[2]
 subpage_c = (root / 'mm/user-subpage.c').read_text()
-rmap_c = (root / 'mm/rmap.c').read_text()
+rmap_c = (root / 'mm/user-subpage-rmap.c').read_text()
 
 
 def extract_function(source, marker):
@@ -336,17 +336,17 @@ static void mm_subpage_hold_anon_root(struct mm_subpage *s, struct anon_vma *r, 
 	s->owner->anon_root = r;
 	s->owner->droppable = d;
 }
-static void __folio_set_anon(struct folio *f, struct vm_area_struct *vma,
-			     unsigned long addr, bool excl)
+static void rmap_set_anon(struct folio *f, struct vm_area_struct *vma,
+			  unsigned long addr, bool excl)
 {
 	(void)excl;
 	f->anon = true;
 	f->index = vma_page_offset_at(vma, addr).index;
 }
-static void __folio_add_rmap(struct folio *f, struct page *p, int nr,
-			     struct vm_area_struct *vma, int level)
+static void rmap_add_subpage_pte(struct folio *f, struct page *p,
+				 struct vm_area_struct *vma)
 {
-	(void)p; (void)nr; (void)vma; (void)level;
+	(void)p; (void)vma;
 	f->mapped = true;
 }
 static void mlock_vma_folio(struct folio *f, struct vm_area_struct *vma)

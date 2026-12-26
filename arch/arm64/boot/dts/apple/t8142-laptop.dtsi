@@ -149,8 +149,9 @@
 		flash@0 {
 			compatible = "jedec,spi-nor";
 			reg = <0>;
-			/* Conservative until the input clock is confirmed. */
-			spi-max-frequency = <10000000>;
+			spi-max-frequency = <25000000>;
+			spi-rx-bus-width = <2>;
+			spi-tx-bus-width = <1>;
 
 			partitions {
 				compatible = "fixed-partitions";

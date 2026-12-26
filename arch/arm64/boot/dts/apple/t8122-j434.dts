@@ -10,6 +10,7 @@
 /dts-v1/;
 
 #include "t8122.dtsi"
+#include "t8122-aurora.dtsi"
 #include "t8122-j433-j434.dtsi"
 
 / {

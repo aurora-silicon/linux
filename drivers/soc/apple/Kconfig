@@ -133,36 +133,10 @@ config APPLE_MAILBOX
 
 	  Say Y here if you have an Apple SoC.
 
-config APPLE_MCC_BOOT_DMA
-	bool
-
-config APPLE_MCC
-	tristate "Apple T8140, T6040 and T6050 system level cache"
-	select APPLE_MCC_BOOT_DMA
-	depends on ARCH_APPLE || COMPILE_TEST
-	depends on OF
-	default ARCH_APPLE
-	help
-	  The boot firmware of the Apple T8140, T6040 and T6050 SoCs enables
-	  the system level cache without letting it allocate. This driver
-	  allows allocation once the devices that took over DMA from the
-	  bootloader are bound.
-
-	  Say 'y' or 'm' here if you have an Apple T8140, T6040 or T6050 SoC.
-
-config APPLE_MCC_KUNIT_TEST
-	bool "KUnit tests for Apple MCC allocation and unwind" if !KUNIT_ALL_TESTS
-	depends on APPLE_MCC=y && KUNIT=y
-	default KUNIT_ALL_TESTS
-	help
-	  Test allocation failure after a plane has been enabled, and cache
-	  handoff on shutdown, using simulated registers. Verify that failure
-	  also cleans up the plane whose state is uncertain. These tests do not
-	  access physical hardware and are only useful for kernel developers.
-
 config APPLE_PMGR_MISC
 	tristate "Apple SoC PMGR miscellaneous support"
 	depends on PM
+	select APPLE_DISPLAY_OPS
 	select INTERCONNECT
 	help
 	  The PMGR block in Apple SoCs provides high-level power state
@@ -192,16 +166,6 @@ config APPLE_PMGR_FABRIC_KUNIT_TEST
 	  tree lookup of the governor's bandwidth voters, on simulated
 	  registers and a test device tree fragment. No hardware is accessed;
 	  only useful for kernel developers.
-
-config APPLE_CLUSTER_PWRGATE
-	bool "Apple SoC CPU cluster power gates"
-	depends on OF
-	default ARCH_APPLE
-	help
-	  Sets the power-gate enable of each CPU cluster the device tree
-	  lists, early in boot. Without it, a core that the boot loader
-	  started and PMGR never powered on, such as the boot CPU, only
-	  clock-gates in WFI.
 
 config APPLE_SOC_SLEEP
 	bool "Apple SoC system sleep at EL2"
@@ -328,6 +292,23 @@ config APPLE_SART_KUNIT_TEST
 	  not whole pages and of the bootloader's entries, and what a
 	  firmware-driven sleep saves, restores and refuses. The tests touch
 	  no hardware.
+
+	  If unsure, say N.
+
+config APPLE_DISPLAY_OPS
+	tristate
+
+config APPLE_DISPLAY_OPS_KUNIT_TEST
+	bool "KUnit tests for the Apple display provider operations" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y
+	depends on APPLE_DISPLAY_OPS=y
+	default KUNIT_ALL_TESTS
+	help
+	  Test how the Apple display driver finds the operations of the
+	  display crossbar, the DP PHYs and the PMGR fabric control: without
+	  a provider, with one, and while a provider's module unloads during
+	  a call. Also check that the built-in providers registered. The
+	  tests touch no hardware.
 
 	  If unsure, say N.
 
@@ -460,6 +441,22 @@ config APPLE_SEP
 	  command line or in modprobe.d is ignored.
 
 	  Say Y here if you have an Apple silicon Mac.
+
+config APPLE_SEP_XART_APFS
+	bool "In-kernel APFS extent resolution for Apple SEP"
+	depends on APPLE_SEP
+	default y
+	help
+	  Locate the xART gigalocker (.gl) extent and factory Touch ID sensor
+	  records directly from the iBoot System Container using the driver's
+	  narrow, read-only APFS metadata parser.
+
+	  When disabled, in-kernel APFS parsing is omitted and opening the xART
+	  store fails closed with -EOPNOTSUPP. Because the driver has no
+	  external xART extent source yet, disabling this option causes
+	  apple_sep probe to fail (disabling Touch ID, hwrng, and trusted keys).
+
+	  Say Y here on Apple silicon Macs.
 
 config APPLE_SEP_KUNIT_TEST
 	bool "KUnit tests for the Apple SEP driver" if !KUNIT_ALL_TESTS

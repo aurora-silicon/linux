@@ -21,6 +21,7 @@
 #define HUB_QUIRK_CHECK_PORT_AUTOSUSPEND	BIT(0)
 #define HUB_QUIRK_DISABLE_AUTOSUSPEND		BIT(1)
 #define HUB_QUIRK_REDUCE_FRAME_INTR_BINTERVAL	BIT(2)
+#define HUB_QUIRK_SLOW_WAKEUP			BIT(3)
 
 struct usb_hub {
 	struct device		*intfdev;	/* the "interface" device */
@@ -70,12 +71,15 @@ struct usb_hub {
 	unsigned		quirk_disable_autosuspend:1;
 
 	unsigned		quirk_check_port_auto_suspend:1;
+	unsigned		quirk_slow_wakeup:1;
 
 	unsigned		has_indicators:1;
 	u8			indicator[USB_MAXCHILDREN];
 	struct delayed_work	leds;
 	struct delayed_work	init_work;
 	struct delayed_work	post_resume_work;
+	struct delayed_work	prime_work;
+	bool			wakeup_primed;	/* next suspend wakes at once */
 	struct work_struct      events;
 	spinlock_t		irq_urb_lock;
 	struct timer_list	irq_urb_retry;

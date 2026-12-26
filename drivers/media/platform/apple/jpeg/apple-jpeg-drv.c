@@ -635,10 +635,11 @@ static void aj_fill_colorimetry(struct v4l2_pix_format_mplane *pix)
 }
 
 /* Raw input: Y rows then interleaved CbCr rows in one buffer. */
-static void aj_fill_raw(const struct apple_jpeg *jpeg, struct v4l2_pix_format_mplane *pix)
+VISIBLE_IF_KUNIT void aj_fill_raw(const struct apple_jpeg *jpeg,
+				  struct v4l2_pix_format_mplane *pix)
 {
 	enum apple_jpeg_subsampling ss = aj_subsampling(jpeg, pix->pixelformat);
-	u32 w = clamp_t(u32, ALIGN(pix->width, 2), AJ_MIN_SIZE, AJ_MAX_SIZE);
+	u32 w = ALIGN(clamp_t(u32, pix->width, AJ_MIN_SIZE, AJ_MAX_SIZE), 2);
 	u32 h = clamp_t(u32, pix->height, AJ_MIN_SIZE, AJ_MAX_SIZE);
 	struct apple_jpeg_layout layout;
 
@@ -656,6 +657,7 @@ static void aj_fill_raw(const struct apple_jpeg *jpeg, struct v4l2_pix_format_mp
 	pix->plane_fmt[0].sizeimage = layout.sizeimage;
 	aj_fill_colorimetry(pix);
 }
+EXPORT_SYMBOL_IF_KUNIT(aj_fill_raw);
 
 /*
  * The coded format follows the raw one. @keep is a JPEG buffer size already

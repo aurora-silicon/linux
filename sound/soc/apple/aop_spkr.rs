@@ -109,8 +109,12 @@ const MCA_CONFIG_LEN: usize = 109;
 const MCA_MCLK_FREQ: usize = 0x0c;
 const MCA_CLKGEN_DIV: usize = 0x1c;
 const MCA_SYNC_COUNT: usize = 0x2f;
-/// The jack's rates: the codec and the bit clock (64 per frame) take both.
-const JACK_RATES: u32 = bindings::SNDRV_PCM_RATE_48000 | bindings::SNDRV_PCM_RATE_96000;
+/// The jack's rates: the codec and the bit clock (64 per frame) take all four.
+const JACK_RATES: u32 = bindings::SNDRV_PCM_RATE_44100
+    | bindings::SNDRV_PCM_RATE_48000
+    | bindings::SNDRV_PCM_RATE_88200
+    | bindings::SNDRV_PCM_RATE_96000;
+const JACK_RATE_MIN: u32 = 44100;
 const JACK_RATE_MAX: u32 = 96000;
 
 /// Packed property-701 write: `MCA_CONFIG_LEN` (109) is not 4-byte aligned, so embedding it
@@ -135,6 +139,14 @@ impl AudioSetMcaConfig {
 
 fn le32_at(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn mca_mclk_freq(div: u32, sync_count: u32, rate: u32) -> Option<u32> {
+    sync_count
+        .checked_add(1)?
+        .checked_mul(div)?
+        .checked_mul(rate)
+        .filter(|&f| f != 0)
 }
 
 /// Property read (0xc3000004): the same header as the property write, with a trailing 1.
@@ -649,12 +661,7 @@ impl Service {
         let mut cfg = read()?;
         let div = u32::from(cfg[MCA_CLKGEN_DIV]);
         let count = le32_at(&cfg, MCA_SYNC_COUNT).ok_or(EIO)?;
-        let freq = count
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(div))
-            .and_then(|n| n.checked_mul(rate))
-            .filter(|&f| f != 0)
-            .ok_or(EINVAL)?;
+        let freq = mca_mclk_freq(div, count, rate).ok_or(EINVAL)?;
         if le32_at(&cfg, MCA_MCLK_FREQ) == Some(freq) {
             return Ok(());
         }
@@ -2014,10 +2021,11 @@ impl DaiOps {
     }
 }
 
-/// A jack playback stream: 48 or 96 kHz (`Service::set_clock_rate`).
+/// A jack playback stream: 44.1, 48, 88.2 or 96 kHz (`Service::set_clock_rate`).
 fn jack_out_stream(name: &'static CStr) -> bindings::snd_soc_pcm_stream {
     bindings::snd_soc_pcm_stream {
         rates: JACK_RATES,
+        rate_min: JACK_RATE_MIN,
         rate_max: JACK_RATE_MAX,
         ..stream(name, PLAYBACK_FORMATS, JACK_CHANNELS)
     }
@@ -2569,5 +2577,25 @@ mod tests {
         assert!(!st.running);
         assert!(!started);
         assert!(st.stop_state == StopState::RequestTimedOut);
+    }
+
+    #[test]
+    fn jack_stream_rates_and_mclk_frequencies() {
+        let s = jack_out_stream(c_str!("JACK TX"));
+        assert_eq!(s.rate_min, 44100);
+        assert_eq!(s.rate_max, 96000);
+        assert_eq!(
+            s.rates,
+            bindings::SNDRV_PCM_RATE_44100
+                | bindings::SNDRV_PCM_RATE_48000
+                | bindings::SNDRV_PCM_RATE_88200
+                | bindings::SNDRV_PCM_RATE_96000
+        );
+        assert_eq!(mca_mclk_freq(1, 63, 44100), Some(2_822_400));
+        assert_eq!(mca_mclk_freq(1, 63, 48000), Some(3_072_000));
+        assert_eq!(mca_mclk_freq(1, 63, 88200), Some(5_644_800));
+        assert_eq!(mca_mclk_freq(1, 63, 96000), Some(6_144_000));
+        assert_eq!(mca_mclk_freq(0, 63, 44100), None);
+        assert_eq!(mca_mclk_freq(1, u32::MAX, 48000), None);
     }
 }

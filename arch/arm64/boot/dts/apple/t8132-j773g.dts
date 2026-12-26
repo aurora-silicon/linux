@@ -13,6 +13,7 @@
 /dts-v1/;
 
 #include "t8132.dtsi"
+#include "t8132-aurora.dtsi"
 #include "t8132-desktop.dtsi"
 #include "t8132-atc23.dtsi"
 #include "t8132-hdmi-pcon.dtsi"

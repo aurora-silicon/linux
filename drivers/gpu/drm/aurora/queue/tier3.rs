@@ -512,6 +512,7 @@ impl Queue {
             waits,
             inputs: KVec::new(),
             gate,
+            gate_fails: false,
             failed: false,
             no_query_access: kick_no_query_access,
             cmds: rem_cmds,

@@ -126,8 +126,8 @@ static bool centauri_keep(void **saved, u32 *saved_len, const void *src, u32 len
 /*
  * A restart frees the secondary memory and the Alpha DRAM log, and with them
  * the crash region and the log of the firmware that stopped. Keep copies,
- * read through "firmware_crash_saved" and "firmware_log_saved". Called with
- * boot_lock held, before the restart frees anything.
+ * read through "firmware_crash_saved" and "firmware_log_saved" in debugfs.
+ * Called with boot_lock held, before the restart frees anything.
  */
 void centauri_save_crash(struct centauri *c)
 {
@@ -135,7 +135,8 @@ void centauri_save_crash(struct centauri *c)
 	u32 offset, length;
 
 	lockdep_assert_held(&c->boot_lock);
-	if (!c->ipc)
+	/* Nothing can read the copies without debugfs. */
+	if (!IS_ENABLED(CONFIG_DEBUG_FS) || !c->ipc)
 		return;
 	secondary = c->ipc->secondary;
 	if (secondary &&
@@ -634,7 +635,7 @@ int centauri_start_ipc(struct centauri *c)
 	if (ret)
 		goto failed;
 	dev_info(&c->pdev->dev, "Alpha Wi-Fi firmware running; IPC handshake complete\n");
-	return centauri_wifi_register(c);
+	return centauri_wifi_register(c, c->board ? c->board->proto : NULL);
 failed:
 	dev_err(&c->pdev->dev, "IPC bootstrap failed: %d (Control stage=%#x)\n",
 		ret, readl(c->bar + 0x8000));

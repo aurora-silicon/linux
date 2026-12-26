@@ -33,7 +33,6 @@
 #include <linux/ktime.h>
 #include <linux/security.h>
 #include <linux/secretmem.h>
-#include <linux/of.h>
 #include <trace/events/power.h>
 
 #include "power.h"
@@ -277,6 +276,9 @@ static const char *hibernation_platform_blocked_reason;
  * (hibernation_available() is false) and @reason is logged at the end of the
  * boot.  Only one check can be registered.
  *
+ * Without a check hibernation is allowed, so register it before user space can
+ * run (rootfs_initcall()) if images are unsafe until later in the boot.
+ *
  * pm_test dry runs are allowed (see hibernate()): every pm_test level stops
  * before create_image() takes a snapshot, so no image is written or restored.
  * They exercise the freezer and the device freeze/thaw callbacks that a real
@@ -324,14 +326,7 @@ void hibernation_backstop_disarm(void)
 
 static bool hibernation_platform_blocked(void)
 {
-	if (hibernation_platform_blocked_fn)
-		return hibernation_platform_blocked_fn();
-	/*
-	 * Apple silicon Macs run firmware on their coprocessors, which a
-	 * restore restarts; without platform code that says it is handled,
-	 * images stay refused there.
-	 */
-	return of_machine_is_compatible("apple,arm-platform");
+	return hibernation_platform_blocked_fn && hibernation_platform_blocked_fn();
 }
 
 __weak bool arch_hibernation_available(void)
@@ -357,8 +352,7 @@ static int __init hibernation_platform_report(void)
 {
 	if (hibernation_platform_blocked())
 		pr_info("disabled on this platform: %s\n",
-			hibernation_platform_blocked_reason ?:
-			"coprocessor firmware state is not restored from an image");
+			hibernation_platform_blocked_reason);
 	return 0;
 }
 late_initcall_sync(hibernation_platform_report);

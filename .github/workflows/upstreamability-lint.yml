@@ -1,0 +1,55 @@
+name: Upstreamability lint
+
+# Fails a pull request that adds code upstream would not take: a check for one
+# Mac's board name, symbol_get(), a .c or .inc file pulled in by #include, or a
+# .json or .bin.gz file under drivers/. Only added lines count, so code that is
+# already here never fails. It also reports, without failing, the lines changed
+# in core kernel code and the device tree style of the added lines.
+# scripts/ci/upstreamability-lint.py has the rules; host-tests.yml tests it.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'arch/arm64/**'
+      - 'Documentation/devicetree/bindings/**'
+      - 'drivers/**'
+      - 'fs/**'
+      - 'include/linux/**'
+      - 'kernel/**'
+      - 'mm/**'
+      - 'sound/**'
+      - 'scripts/ci/upstreamability-lint.py'
+      - '.github/workflows/upstreamability-lint.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstreamability-lint-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  upstreamability-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # The merge commit and its parents. git gets the contents of the changed files itself.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: |
+            scripts/ci
+            scripts/dtc
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the YAML parser of dt-check-style
+        run: pip install --quiet ruamel.yaml || echo "::warning::no ruamel.yaml, so no device tree style report"
+
+      # HEAD^1 is the current tip of the base branch; pull_request.base.sha can be older.
+      - name: Check what the change adds
+        run: python3 -I scripts/ci/upstreamability-lint.py HEAD^1..HEAD

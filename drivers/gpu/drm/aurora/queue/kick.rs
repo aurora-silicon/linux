@@ -1275,6 +1275,36 @@ impl Queue {
                             g.forget_live(0, pairs);
                             g.forget_live(1, pairs);
                         }
+                        if !self.spec.is_m5_family() {
+                            if let Some(dep) =
+                                self.g17p_missing_kick_wait(&g, cmd, is_compute, rend_pair)
+                            {
+                                if !shim::fence_is_signaled(dep.raw()) {
+                                    blocked = Some((ci, tmp_cons, Some(dep), KeepReason::Replay));
+                                    continue 'cmds;
+                                }
+                                if shim::fence_error(dep.raw()) < 0 {
+                                    return Err(ECANCELED);
+                                }
+                            }
+                            if replay.is_none() {
+                                let target_slot = if is_compute { &comp_slot } else { &rend_slot };
+                                if target_slot.has_recovery_cancelled() {
+                                    if let Some(dep) = target_slot.latest_recovery_cancelled_fence()
+                                    {
+                                        if !shim::fence_is_signaled(dep.raw()) {
+                                            blocked = Some((
+                                                ci,
+                                                tmp_cons,
+                                                Some(dep),
+                                                KeepReason::BehindEngine,
+                                            ));
+                                            continue 'cmds;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if is_compute {
                             let need = self.compute_pool_need(cmd)?;
                             let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
@@ -1283,6 +1313,10 @@ impl Queue {
                             }
                             if sc.last_reset_gen != prep_rgen {
                                 sc.last_reset_gen = prep_rgen;
+                                sc.fl_synced_rgen = sksm_render_pool_rgen_on_kick(
+                                    sc.is_m5, sc.pool_used, sc.fl_synced_rgen, prep_rgen,
+                                    || sc.freelist_counters_settled(),
+                                );
                                 sc.needs_reconfig = true;
                                 sc.registered = None;
                                 sc.kick_parent.clear();
@@ -1671,6 +1705,7 @@ impl Queue {
                     requeued = Some(blocked_next(
                         blocker.as_ref(), reason, other || advanced_replay,
                     ));
+                    h.gate_fails = blocker.is_some() && reason == KeepReason::Replay;
                     h.gate = blocker;
                     Self::requeue_boxed(&mut g, h);
                 }

@@ -216,6 +216,7 @@ pub(super) struct Deferred {
     pub(super) waits: KVec<Fence>,
     pub(super) inputs: KVec<Fence>,
     pub(super) gate: Option<Fence>,
+    pub(super) gate_fails: bool,
     pub(super) failed: bool,
     pub(super) no_query_access: bool,
     pub(super) cmds: KVVec<DecodedCmd>,
@@ -350,7 +351,7 @@ impl Deferred {
     }
 
     pub(super) fn pending_wait(&mut self) -> Option<Fence> {
-        let own = next_wait(&mut self.gate, &mut self.waits, &mut self.failed);
+        let own = next_wait_gated(&mut self.gate, self.gate_fails, &mut self.waits, &mut self.failed);
         if own.is_some() || !self.shared_waits { return own; }
         self.parts.as_ref()?.next_wait(&mut self.failed)
     }
@@ -377,7 +378,7 @@ pub(crate) fn drain_classic_for_test(part: PlannedPart) -> Result<(usize, usize)
     let budget = QueueBudget::new()?;
     let units = deferred_budget_units(part.cmds.len(), 0, 0);
     let d = Deferred {
-        waits: KVec::new(), inputs: KVec::new(), gate: part.gate, failed: false,
+        waits: KVec::new(), inputs: KVec::new(), gate: part.gate, gate_fails: false, failed: false,
         no_query_access: false, cmds: part.cmds, next: 0, out: None, replay: KVec::new(),
         parked_at: 0, lane: part.lane, seq: 0, after: None, nowait_retries: 0,
         ts_writes: KVec::new(), parts: None, shared_waits: false, _charge: budget.charge(units),
@@ -413,7 +414,7 @@ pub(crate) struct PartForTest(pub(super) Deferred);
 impl PartForTest {
     pub(crate) fn new(parts: &Arc<KickParts>, budget: &Arc<QueueBudget>) -> Self {
         Self(Deferred {
-            waits: KVec::new(), inputs: KVec::new(), gate: None, failed: false,
+            waits: KVec::new(), inputs: KVec::new(), gate: None, gate_fails: false, failed: false,
             no_query_access: false, cmds: KVVec::new(), next: 0, out: None, replay: KVec::new(),
             parked_at: 0, lane: 0, seq: 0, after: None, nowait_retries: 0, ts_writes: KVec::new(),
             parts: Some(parts.clone()), shared_waits: true, _charge: budget.charge(0),
@@ -946,7 +947,8 @@ impl Queue {
             } else { p.cmds.len() };
             let units = deferred_budget_units(retained, w.len(), i.len());
             let d = Deferred {
-                waits: w, inputs: i, gate: p.gate, failed: false, no_query_access, cmds: p.cmds,
+                waits: w, inputs: i, gate_fails: p.gate.is_some() && p.why.0 == KeepReason::Replay,
+                gate: p.gate, failed: false, no_query_access, cmds: p.cmds,
                 next: 0, out: Some(fence.clone()), replay: KVec::new(), parked_at: 0, lane: p.lane,
                 seq, after, nowait_retries: 0, ts_writes, parts: shared.clone(),
                 shared_waits: shared.is_some(),
@@ -1088,23 +1090,64 @@ impl Queue {
             .is_some_and(|s| core::ptr::eq(&*s.slot, &**slot)) {
             return None;
         }
+        let (ring_drained, cursors, ring_count) = match engine {
+            RETAINED_COMPUTE => match g.sksm_compute.as_ref() {
+                Some(c) => {
+                    let cur = c.item_cursors();
+                    (cur.0 == cur.2 && cur.1 == cur.2, [cur, (0, 0, 0)], 1)
+                }
+                None => (false, [(0, 0, 0); 2], 0),
+            },
+            RETAINED_RENDER => match g.sksm_render.as_ref() {
+                Some(r) => {
+                    let cur = r.item_cursors();
+                    (
+                        cur[0].0 == cur[0].2 && cur[0].1 == cur[0].2
+                            && cur[1].0 == cur[1].2 && cur[1].1 == cur[1].2,
+                        cur,
+                        2,
+                    )
+                }
+                None => (false, [(0, 0, 0); 2], 0),
+            },
+            RETAINED_SIBLING => match g.render_sibling.as_ref() {
+                Some(s) => {
+                    let cur = s.graph.item_cursors();
+                    (
+                        cur[0].0 == cur[0].2 && cur[0].1 == cur[0].2
+                            && cur[1].0 == cur[1].2 && cur[1].1 == cur[1].2,
+                        cur,
+                        2,
+                    )
+                }
+                None => (false, [(0, 0, 0); 2], 0),
+            },
+            _ => (false, [(0, 0, 0); 2], 0),
+        };
+        let what = if engine == RETAINED_COMPUTE { "compute" } else { "render" };
         let mut members = core::mem::take(&mut g.replay_members);
         members.clear();
-        slot.restart_set(&mut members);
+        slot.restart_set(&mut members, ring_drained);
         let set = || members.iter().filter(|m| !m.released);
         if let Some(ran) = set().take_while(|m| m.group.innocent && m.group.ran).last() {
             let through = ran.published;
+            if engine == RETAINED_SIBLING {
+                if let Some(s) = g.render_sibling.as_mut() { s.drain_wait_since = 0; }
+            } else if let Some(d) = g.drain_wait_since.get_mut(engine) {
+                *d = 0;
+            }
             g.replay_members = members;
             drop(g);
-            slot.release_kept(through);
+            slot.release_kept(through, ring_drained);
             return Some(Next::Later);
         }
-        let seen = if engine == RETAINED_SIBLING {
-            g.render_sibling.as_mut().map(|s| &mut s.replay_seen)
+        let timers = if engine == RETAINED_SIBLING {
+            g.render_sibling.as_mut().map(|s| (&mut s.replay_seen, &mut s.drain_wait_since))
         } else {
-            g.replay_seen.get_mut(engine)
+            let QueueInner { replay_seen, drain_wait_since, .. } = &mut *g;
+            replay_seen.get_mut(engine).zip(drain_wait_since.get_mut(engine))
         };
-        let Some(seen) = seen else {
+        let Some((seen, drain_since)) = timers else {
             g.replay_members = members;
             return None;
         };
@@ -1113,28 +1156,58 @@ impl Queue {
         match decision {
             ReplayDecision::Wait => {
                 *seen = 0;
-                if !set().any(|m| m.kept_compute) {
-                    g.replay_members = members;
-                    slot.watch_restart(true);
-                    return None;
+                let waiting_drain = set().any(|m| m.waiting_ring_drain);
+                let live_uncovered = set().any(|m| m.live_uncovered);
+                let kept_compute = set().any(|m| m.kept_compute);
+                match g17p_wait_action(
+                    waiting_drain, live_uncovered, kept_compute, now, kept_at, drain_since,
+                ) {
+                    G17pWaitAction::Watch => {
+                        g.replay_members = members;
+                        slot.watch_restart(true);
+                        return None;
+                    }
+                    G17pWaitAction::PollLater => {
+                        g.replay_members = members;
+                        return Some(Next::Later);
+                    }
+                    G17pWaitAction::FailKeptCompute => {
+                        g.replay_members = members;
+                        drop(g);
+                        if waiting_drain {
+                            self.fw.note_recovery_drain(
+                                self.qid(), self.vm.asid(), what,
+                                "timed out waiting for ring drain", cursors, ring_count,
+                            );
+                        }
+                        slot.fail_kept_compute(ECANCELED);
+                        self.fw.maybe_clear_pmp_gpu_busy();
+                        return Some(Next::Later);
+                    }
+                    G17pWaitAction::FailCancelledDrain => {
+                        g.replay_members = members;
+                        drop(g);
+                        self.fw.note_recovery_drain(
+                            self.qid(), self.vm.asid(), what,
+                            "timed out waiting for ring drain", cursors, ring_count,
+                        );
+                        slot.fail_kept_recovery_cancelled(ECANCELED);
+                        self.fw.maybe_clear_pmp_gpu_busy();
+                        return Some(Next::Later);
+                    }
                 }
-                if now.saturating_sub(kept_at) < KEPT_COMPUTE_NS {
-                    g.replay_members = members;
-                    return Some(Next::Later);
-                }
-                g.replay_members = members;
-                drop(g);
-                slot.fail_kept_compute(ECANCELED);
-                return Some(Next::Later);
             }
             ReplayDecision::Refuse => {
                 *seen = 0;
+                *drain_since = 0;
                 g.replay_members = members;
                 drop(g);
-                slot.release_kept(u64::MAX);
+                slot.release_kept(u64::MAX, ring_drained);
                 return None;
             }
-            ReplayDecision::Replay | ReplayDecision::Fail => {}
+            ReplayDecision::Replay | ReplayDecision::Fail => {
+                *drain_since = 0;
+            }
         }
         if *seen == 0 || now.saturating_sub(*seen) < ABANDON_GRACE_NS {
             if *seen == 0 {
@@ -1148,6 +1221,7 @@ impl Queue {
             return Some(Next::Later);
         }
         *seen = 0;
+        let had_recov_cancelled = slot.has_recovery_cancelled();
         let mut cmds: KVVec<DecodedCmd> = KVVec::new();
         let mut replay: KVec<Replayed> = KVec::new();
         let mut parked: KVec<Parked> = KVec::new();
@@ -1158,15 +1232,17 @@ impl Queue {
             && replay.reserve(members.len(), GFP_KERNEL).is_ok()
             && parked.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL).is_ok() && g.backlog
                 .get_mut(lane).is_some_and(|b| b.reserve().is_ok());
-        let what = if engine == RETAINED_COMPUTE { "compute" } else {
-            "render"
-        };
         if !ready {
             let mut list = RestartList::new();
             for m in members.iter() { list.push(m, g.retained(engine, m.stamp).is_some()); }
             let count = members.len();
             g.replay_members = members;
             drop(g);
+            if had_recov_cancelled {
+                self.fw.note_recovery_drain(
+                    self.qid(), self.vm.asid(), what, "settled to fail", cursors, ring_count,
+                );
+            }
             slot.abort_all(ENODATA);
             self.fw.maybe_clear_pmp_gpu_busy();
             let how = if exhausted { "were published again too often and fail" } else {
@@ -1204,7 +1280,7 @@ impl Queue {
         let n = cmds.len();
         let seq = g.lane_done.get(lane).copied().unwrap_or(0);
         let d = Deferred {
-            waits: KVec::new(), inputs: KVec::new(), gate: None, failed: false,
+            waits: KVec::new(), inputs: KVec::new(), gate: None, gate_fails: false, failed: false,
             no_query_access: false, cmds, next: 0, out: None, replay, parked_at: now, lane, seq,
             after: None, nowait_retries: 0, ts_writes: KVec::new(), parts: None,
             shared_waits: false,
@@ -1226,6 +1302,11 @@ impl Queue {
             order_render_replays(&mut g.backlog[lane]);
         }
         drop(g);
+        if had_recov_cancelled {
+            self.fw.note_recovery_drain(
+                self.qid(), self.vm.asid(), what, "drained for replay", cursors, ring_count,
+            );
+        }
         self.fw.note_restart_replay(
             self.qid(), self.vm.asid(), n, what, "are published again", "", words,
         );
@@ -1252,7 +1333,7 @@ impl Queue {
     pub(super) fn close_backlog(&self) {
         for slot in [&self.stamp_slot, &self.render_stamp_slot] {
             slot.set_replay_worker(core::ptr::null_mut());
-            slot.release_kept(u64::MAX);
+            slot.release_kept(u64::MAX, false);
         }
         let (worker, sibling) = {
             let mut g = self.inner.lock();
@@ -1262,7 +1343,7 @@ impl Queue {
         };
         if let Some(slot) = sibling {
             slot.set_replay_worker(core::ptr::null_mut());
-            slot.release_kept(u64::MAX);
+            slot.release_kept(u64::MAX, false);
         }
         drop(worker);
         // Replay slots are released and the worker is joined. An empty

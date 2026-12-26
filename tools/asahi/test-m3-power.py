@@ -144,10 +144,12 @@ def main():
     hw = (M3 / "hw.rs").read_text()
     init = (M3 / "initdata.rs").read_text()
     code = shim
-    # Keep the production soft-float prefix verbatim. Its unrelated existing
-    # print-only TODO test lacks an import and is not part of this harness.
+    # Keep the production soft-float prefix verbatim, excluding the in-kernel
+    # KUnit test module that depends on the kernel #[kunit_tests(...)] macro.
     soft_float = (ROOT / "drivers/gpu/drm/asahi/float.rs").read_text()
-    code += "mod float {\n" + soft_float.split("// TODO: Make this an actual test", 1)[0] + "\n}\n"
+    kunit_marker = "#[kunit_tests(asahi_float)]"
+    soft_float_prod = soft_float[:soft_float.index(kunit_marker)]
+    code += "mod float {\n" + soft_float_prod + "\n}\n"
     code += "mod hw { use crate::{KVec,float::F32};\n"
     for name in ["PState", "PowerZone", "CsAfrPwrConfig", "PwrConfig"]:
         code += "#[derive(Default)]\n" + item(hw, "pub(crate) struct " + name + " {") + "\n"

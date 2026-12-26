@@ -81,7 +81,7 @@ struct apple_pmgr_voter_spec {
 /*
  * Bandwidth users that keep the fabric up whenever their power domain is
  * active. External display and ANE system domains stay on even when idle,
- * so external displays vote through apple_pmgr_fabric_hold() instead, and
+ * so external displays vote through the fabric hold instead, and
  * the ANE is not covered. venc_dma (the encoder's own domain, rather than
  * parent venc_sys which stays on for attached AVE DARTs when unbound) is
  * optional so platforms whose DT omits it keep voters_ok intact.
@@ -1268,7 +1268,7 @@ static bool apple_pmgr_gpu_can_raise(const struct apple_pmgr_misc *misc)
  * Return: 0 once the fabric is confirmed up (or PMP owns the fabric), or
  * a negative errno if raising the fabric, DCS, or display rails timed out.
  */
-int apple_pmgr_fabric_hold(void)
+static int apple_pmgr_fabric_hold(void)
 {
 	guard(rwsem_read)(&apple_pmgr_inst_sem);
 	struct apple_pmgr_misc *misc = smp_load_acquire(&apple_pmgr_misc_inst);
@@ -1284,9 +1284,8 @@ int apple_pmgr_fabric_hold(void)
 					  ktime_get_ns());
 	return ret;
 }
-EXPORT_SYMBOL_GPL(apple_pmgr_fabric_hold);
 
-void apple_pmgr_fabric_release(void)
+static void apple_pmgr_fabric_release(void)
 {
 	guard(rwsem_read)(&apple_pmgr_inst_sem);
 	struct apple_pmgr_misc *misc = smp_load_acquire(&apple_pmgr_misc_inst);
@@ -1307,7 +1306,6 @@ void apple_pmgr_fabric_release(void)
 		}
 	}
 }
-EXPORT_SYMBOL_GPL(apple_pmgr_fabric_release);
 
 void apple_pmgr_gpu_tracking_start(void)
 {
@@ -2615,7 +2613,31 @@ MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_DESCRIPTION("PMGR misc driver for Apple SoCs");
 MODULE_LICENSE("GPL");
 
-module_platform_driver(apple_pmgr_misc_driver);
+static const struct apple_pmgr_fabric_ops apple_pmgr_fabric_ops = {
+	.hold = apple_pmgr_fabric_hold,
+	.release = apple_pmgr_fabric_release,
+};
+
+static int __init apple_pmgr_misc_init(void)
+{
+	int ret;
+
+	ret = apple_pmgr_fabric_register_ops(&apple_pmgr_fabric_ops);
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&apple_pmgr_misc_driver);
+	if (ret)
+		apple_pmgr_fabric_unregister_ops(&apple_pmgr_fabric_ops);
+	return ret;
+}
+module_init(apple_pmgr_misc_init);
+
+static void __exit apple_pmgr_misc_exit(void)
+{
+	apple_pmgr_fabric_unregister_ops(&apple_pmgr_fabric_ops);
+	platform_driver_unregister(&apple_pmgr_misc_driver);
+}
+module_exit(apple_pmgr_misc_exit);
 
 #if IS_ENABLED(CONFIG_APPLE_PMGR_DCS_KUNIT_TEST)
 #include "apple-pmgr-dcs-test.c"

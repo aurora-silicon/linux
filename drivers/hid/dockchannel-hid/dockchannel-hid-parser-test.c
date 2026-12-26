@@ -689,6 +689,58 @@ static void dchid_report_ts_short_packet_test(struct kunit *test)
 	dchid_packet_work(&work->work);
 }
 
+/* Frames the boot loader kept: all of them in order, or none. */
+static void dchid_scm_replay_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct frame {
+		struct dchid_hdr hdr;
+		struct dchid_subhdr sub;
+		u8 id;
+		u8 pad[3];
+		__le32 checksum;
+	} __packed;
+	struct {
+		u32 len, unused;
+		struct frame frames[2];
+	} *area;
+	int i;
+
+	area = kunit_kzalloc(test, sizeof(*area), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, area);
+	for (i = 0; i < 2; i++) {
+		struct frame *f = &area->frames[i];
+
+		/* Only the last one acknowledges the pending command. */
+		f->hdr = (struct dchid_hdr){ .hdr_len = sizeof(f->hdr),
+			.channel = DCHID_CHANNEL_CMD, .length = sizeof(f->sub) + 4,
+			.seq = 6 + i, .iface = 1 };
+		f->sub = (struct dchid_subhdr){ .flags = 0x80, .length = 1 };
+		f->id = 0x10;
+		f->checksum = cpu_to_le32(U32_MAX - dchid_checksum(f, sizeof(*f) - 4));
+	}
+
+	/* Nothing kept, more than fits, and a cut frame. */
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), -EPROTO);
+	area->len = sizeof(area->frames) + 4;
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), -EPROTO);
+	area->len = U32_MAX;
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), -EPROTO);
+	area->len = sizeof(area->frames) - 4;
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), -EPROTO);
+
+	/* A damaged first frame keeps the good second one from being used. */
+	area->len = sizeof(area->frames);
+	area->frames[0].id ^= 1;
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), -EPROTO);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->out_complete));
+	area->frames[0].id ^= 1;
+
+	KUNIT_EXPECT_EQ(test, dchid_scm_replay(dchid, area, sizeof(*area)), 0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+}
+
 static void dchid_scm_ring_write_wrap_test(struct kunit *test)
 {
 	const size_t ring_size = DCHID_RING_HEADER_SIZE + 16;
@@ -857,6 +909,7 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_stm_id_error_test),
 	KUNIT_CASE(dchid_report_ts_wake_test),
 	KUNIT_CASE(dchid_report_ts_short_packet_test),
+	KUNIT_CASE(dchid_scm_replay_test),
 	KUNIT_CASE(dchid_scm_ring_write_wrap_test),
 	KUNIT_CASE(dchid_handle_packet_restore_resync_test),
 	{}

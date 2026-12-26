@@ -146,6 +146,9 @@ struct tb_nhi_ring_layout {
  * @init_interrupts: NHI specific interrupt initialization hook
  * @router_sleep: Enter host-router sleep with the control channel running
  * @router_wake: Start the host router's links again after its controller restarted
+ * @router_sleep_save: Save opaque host-router state after entering sleep
+ * @router_sleep_restore: Restore opaque host-router state after waking
+ * @router_sleep_discard: Discard saved host-router state on abort or fallback
  * @reset_interface: Resets the host interface
  */
 struct tb_nhi_ops {
@@ -185,6 +188,9 @@ struct tb_nhi_ops {
 	void (*reset_interface)(struct tb_nhi *nhi);
 	int (*router_sleep)(struct tb_nhi *nhi);
 	int (*router_wake)(struct tb_nhi *nhi);
+	int (*router_sleep_save)(struct tb_nhi *nhi);
+	int (*router_sleep_restore)(struct tb_nhi *nhi);
+	void (*router_sleep_discard)(struct tb_nhi *nhi);
 };
 
 /*

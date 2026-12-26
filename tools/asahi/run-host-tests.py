@@ -741,7 +741,9 @@ ASAHI_TESTS = {
     'hibernate-layout-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('hash-zero-rel', 'rel-nomap-not-kept',
                                    'mbox-nomap-not-kept', 'no-t8103-exclude',
-                                   'reject-identity-dma-ranges'), out()),
+                                   'reject-identity-dma-ranges',
+                                   'layout-not-required', 'sep-handoff-ignored',
+                                   'blocks-other-machines'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
         + mutations('--mutation', ('m1-layout', 'cycles-fixed-only',
                                    'pmc7-anywhere', 'expose-8-9',
@@ -922,7 +924,7 @@ ASAHI_TESTS = {
     'centauri-awdl-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-awdl-suspend-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('awdl-before-refusal', 'no-recheck', 'no-restart-on-failure',
-                                   'ignore-disconnect-pending'), out()),
+                                   'no-ps-restart-on-failure', 'ignore-disconnect-pending'), out()),
     # dea0e6bc0f89 waits under tb->lock for PCI probe and removal (rtnl_mutex vs thunderbolt_net).
     # d6dae114164e stops a deauthorized router's PCIe-C after its tunnel paths are down.
     # 26bbc67098bf removes PCI functions inside the authorized store's active protection.
@@ -970,7 +972,7 @@ ASAHI_TESTS = {
                                    'host-reset-reused', 'host-reset-not-recorded',
                                    'sleep-keeps-reset-used', 'unordered-pm-notifier'), out()),
     # A DP audio PCM open reads a replaced service's successor; a gone service opens unplugged.
-    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all', 'drop-put-dma', 'void-lib-free', 'void-alloc-lib-free', 'managed-in-init-dma', 'void-free-runtime-dmab', 'stale-managed-on-unplug', 'no-rearm-managed-on-plug', 'no-void-limit'), []),
+    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all', 'drop-put-dma', 'void-lib-free', 'void-alloc-lib-free', 'managed-in-init-dma', 'void-free-runtime-dmab', 'stale-managed-on-unplug', 'no-rearm-managed-on-plug', 'no-void-limit', 'no-read-ahead', 'read-ahead-on-sio'), []),
     # a7638d51880c, the parent of the fix, ran pm_runtime_force_suspend in the late
     # slot, so the dp-audio domain dropped under a running DCP.
     'dcpaud-sleep-hold-tests.py': [(out(), PASS)]

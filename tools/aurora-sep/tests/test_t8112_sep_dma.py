@@ -15,7 +15,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 DTS = ROOT / "arch/arm64/boot/dts/apple"
 DTC = os.environ.get("DTC", "dtc")
-DART = (ROOT / "drivers/iommu/apple-dart.c").read_text()
+DART = (ROOT / "drivers/iommu/apple-dart-core.c").read_text()
 
 
 def function(source, name):

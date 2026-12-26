@@ -1310,11 +1310,143 @@ impl Mappings {
     }
 }
 
-/// Maximum batch size for per-range TLB invalidation before falling back to an ASID flush.
-const MAX_COALESCED_TLBI_RANGES: usize = 16;
+/// Maximum disjoint spans tracked for range TLB invalidation before falling back to an ASID flush.
+const MAX_COALESCED_TLBI_RANGES: usize = 32;
+
+/// Maximum op count scanned when a batch contains out-of-order (non-monotone) VAs, bounding the
+/// pairwise overlap check in `next_disjoint_run` to O(1) work per op.
+const DISJOINT_RUN_UNORDERED_CAP: usize = 64;
+
+/// Fixed-capacity sorted set of disjoint half-open `[start, end)` VA spans with online coalescing.
+///
+/// Adjacent or overlapping ranges merge immediately on insertion, so multi-op sparse binds with
+/// hundreds of contiguous tiles collapse into a handful of spans without prematurely falling back
+/// to an ASID flush. If inserting a disjoint span would exceed capacity, `overflowed` latches
+/// fail-closed so callers fall back to `tlbi_asid`.
+#[derive(Clone, Copy)]
+pub(crate) struct TlbiSpans {
+    spans: [(u64, u64); MAX_COALESCED_TLBI_RANGES],
+    len: usize,
+    overflowed: bool,
+}
+
+impl Default for TlbiSpans {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TlbiSpans {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            spans: [(0, 0); MAX_COALESCED_TLBI_RANGES],
+            len: 0,
+            overflowed: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.overflowed = false;
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0 && !self.overflowed
+    }
+
+    #[inline]
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[(u64, u64)] {
+        &self.spans[..self.len]
+    }
+
+    /// Insert `[va, va + size)`, merging immediately with any overlapping or adjacent spans.
+    pub(crate) fn insert(&mut self, va: u64, size: u64) {
+        if size == 0 || self.overflowed {
+            return;
+        }
+        let end = va.saturating_add(size);
+        if end <= va {
+            return;
+        }
+        let mut lo = 0usize;
+        while lo < self.len && self.spans[lo].1 < va {
+            lo += 1;
+        }
+        let mut hi = lo;
+        while hi < self.len && self.spans[hi].0 <= end {
+            hi += 1;
+        }
+        if lo < hi {
+            let merged_start = va.min(self.spans[lo].0);
+            let merged_end = end.max(self.spans[hi - 1].1);
+            self.spans[lo] = (merged_start, merged_end);
+            let drop = hi - lo - 1;
+            if drop != 0 {
+                self.spans.copy_within(hi..self.len, lo + 1);
+                self.len -= drop;
+            }
+            return;
+        }
+        if self.len == MAX_COALESCED_TLBI_RANGES {
+            self.overflowed = true;
+            return;
+        }
+        if lo < self.len {
+            self.spans.copy_within(lo..self.len, lo + 1);
+        }
+        self.spans[lo] = (va, end);
+        self.len += 1;
+    }
+
+    /// Whether `[va, va + size)` overlaps any tracked span (fail-closed `true` on overflow).
+    pub(crate) fn overlaps(&self, va: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        if self.overflowed {
+            return true;
+        }
+        let end = va.saturating_add(size);
+        if end <= va {
+            return false;
+        }
+        for &(s, e) in self.as_slice() {
+            if s >= end {
+                break;
+            }
+            if e > va {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Merge all spans (or overflow state) from `other` into `self`.
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        if other.overflowed {
+            self.overflowed = true;
+            return;
+        }
+        for &(s, e) in other.as_slice() {
+            self.insert(s, e - s);
+            if self.overflowed {
+                return;
+            }
+        }
+    }
+}
 
 /// Sort and merge overlapping or adjacent `(va, size)` ranges into disjoint half-open `[start, end)`
 /// spans in `out`, skipping empty ranges. Returns the number of merged spans written to `out`.
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn coalesce_va_ranges(
     ranges: impl IntoIterator<Item = (u64, u64)>,
     out: &mut [(u64, u64)],
@@ -1324,37 +1456,96 @@ pub(crate) fn coalesce_va_ranges(
         if size == 0 {
             continue;
         }
-        if len == out.len() {
-            break;
-        }
         let end = va.saturating_add(size);
         if end <= va {
             continue;
         }
-        let mut i = len;
-        while i > 0 && out[i - 1].0 > va {
-            out[i] = out[i - 1];
-            i -= 1;
+        let mut lo = 0usize;
+        while lo < len && out[lo].1 < va {
+            lo += 1;
         }
-        out[i] = (va, end);
-        len += 1;
-    }
-    if len <= 1 {
-        return len;
-    }
-    let mut w = 0usize;
-    for r in 1..len {
-        let (start, end) = out[r];
-        if start <= out[w].1 {
-            if end > out[w].1 {
-                out[w].1 = end;
+        let mut hi = lo;
+        while hi < len && out[hi].0 <= end {
+            hi += 1;
+        }
+        if lo < hi {
+            out[lo] = (va.min(out[lo].0), end.max(out[hi - 1].1));
+            let drop = hi - lo - 1;
+            if drop != 0 {
+                out.copy_within(hi..len, lo + 1);
+                len -= drop;
             }
-        } else {
-            w += 1;
-            out[w] = (start, end);
+        } else if len < out.len() {
+            if lo < len {
+                out.copy_within(lo..len, lo + 1);
+            }
+            out[lo] = (va, end);
+            len += 1;
         }
     }
-    w + 1
+    len
+}
+
+/// Return `run_end > start` such that every pair of ops in `ops[start..run_end]` covers strictly
+/// disjoint VA ranges. Monotone increasing or decreasing VA sequences are verified in O(1) per op;
+/// out-of-order sequences scan up to `DISJOINT_RUN_UNORDERED_CAP` ops so partitioning stays O(N).
+fn next_disjoint_run(
+    ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+    start: usize,
+) -> usize {
+    if start >= ops.len() {
+        return start;
+    }
+    let mut min_va = u64::MAX;
+    let mut max_end = 0u64;
+    let first = &ops[start].0;
+    if first.size != 0 {
+        let first_end = first.va.saturating_add(first.size);
+        if first_end > first.va {
+            min_va = first.va;
+            max_end = first_end;
+        }
+    }
+    let mut end = start + 1;
+    while end < ops.len() {
+        let op = &ops[end].0;
+        let op_va = op.va;
+        let op_end = op_va.saturating_add(op.size);
+        if op.size == 0 || op_end <= op_va {
+            end += 1;
+            continue;
+        }
+        if min_va > max_end {
+            min_va = op_va;
+            max_end = op_end;
+            end += 1;
+            continue;
+        }
+        if op_va >= max_end {
+            max_end = op_end;
+            end += 1;
+            continue;
+        }
+        if op_end <= min_va {
+            min_va = op_va;
+            end += 1;
+            continue;
+        }
+        if end - start >= DISJOINT_RUN_UNORDERED_CAP {
+            break;
+        }
+        let overlaps = ops[start..end].iter().any(|(prev, _)| {
+            let prev_end = prev.va.saturating_add(prev.size);
+            prev.size != 0 && prev_end > prev.va && op_va < prev_end && op_end > prev.va
+        });
+        if overlaps {
+            break;
+        }
+        min_va = min_va.min(op_va);
+        max_end = max_end.max(op_end);
+        end += 1;
+    }
+    end
 }
 
 /// Reclaim emptied L3/L2 tables after `apply_batch`. On success, non-`UNMAP` ops always leave
@@ -1397,7 +1588,8 @@ fn reclaim_bind_batch_pt_inner(
 }
 
 /// Issue post-batch TLB invalidations for `asid`, coalescing overlapping or adjacent VA ranges
-/// into disjoint spans so multi-op sparse binds issue one range TLBI per contiguous span.
+/// online into disjoint spans so multi-op sparse binds issue range TLBIs under one `dsb sy`
+/// barrier pair instead of falling back to an ASID flush based on raw op count.
 #[inline(never)]
 fn tlbi_bind_batch(
     uat: &Uat,
@@ -1409,15 +1601,19 @@ fn tlbi_bind_batch(
     if asid == 0 {
         return;
     }
-    if reclaimed_l2 || ops.len() > MAX_COALESCED_TLBI_RANGES || total_pages > 2048 {
+    if reclaimed_l2 || total_pages > 2048 {
         uat.tlbi_asid(asid);
         return;
     }
-    let mut spans = [(0u64, 0u64); MAX_COALESCED_TLBI_RANGES];
-    let n = coalesce_va_ranges(ops.iter().map(|(op, _)| (op.va, op.size)), &mut spans);
-    for &(start, end) in &spans[..n] {
-        uat.tlbi_range(asid, start, end - start);
+    let mut spans = TlbiSpans::new();
+    for (op, _) in ops {
+        spans.insert(op.va, op.size);
+        if spans.overflowed() {
+            uat.tlbi_asid(asid);
+            return;
+        }
     }
+    uat.tlbi_ranges(asid, spans.as_slice());
 }
 
 /// Unmap `ranges` in two steps: rewrite GPU-cached leaves uncached and invalidate the TLB, so that
@@ -1464,41 +1660,70 @@ fn unmap_ranges(
 
 #[derive(Default)]
 pub(crate) struct BindBreaks {
-    pending: Option<(u64, u64)>,
+    pending_unmaps: TlbiSpans,
 }
 
 impl BindBreaks {
     #[inline]
     pub(crate) fn has_pending(&self) -> bool {
-        self.pending.is_some()
+        !self.pending_unmaps.is_empty()
     }
 
-    pub(crate) fn clear(
-        &mut self, pt: &mut PgTable, va: u64, size: u64, unmap: bool,
-    ) -> Option<(u64, u64)> {
-        let end = va + size;
-        if pt.clear_range(va, size) != 0 {
-            self.pending = Some(match self.pending {
-                Some((lo, hi)) => (lo.min(va), hi.max(end)),
-                None => (va, end),
-            });
+    #[inline]
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending_unmaps.clear();
+    }
+
+    /// Pass 1 (Break) for one op inside a pairwise-disjoint run: clears any live PTEs in
+    /// `[va, va + size)`, deferring `UNMAP` breaks into `pending_unmaps` while recording `MAP*`
+    /// overwrites (and flagging any overlap with prior `pending_unmaps`) in `make_breaks`.
+    pub(crate) fn break_op(
+        &mut self,
+        pt: &mut PgTable,
+        va: u64,
+        size: u64,
+        unmap: bool,
+        make_breaks: &mut TlbiSpans,
+        flush_pending_unmaps: &mut bool,
+    ) {
+        let cleared = pt.clear_range(va, size) != 0;
+        if unmap {
+            if cleared {
+                self.pending_unmaps.insert(va, size);
+            }
+        } else {
+            if cleared {
+                make_breaks.insert(va, size);
+            }
+            if !*flush_pending_unmaps && self.pending_unmaps.overlaps(va, size) {
+                *flush_pending_unmaps = true;
+            }
         }
-        let (lo, hi) = self.pending?;
-        if unmap || end <= lo || va >= hi {
-            return None;
+    }
+
+    /// Finalize Pass 1 of a pairwise-disjoint run by folding any overlapped `pending_unmaps` into
+    /// `make_breaks` before the caller issues the coalesced Break-Before-Make TLBI.
+    pub(crate) fn finish_break_run(
+        &mut self,
+        make_breaks: &mut TlbiSpans,
+        flush_pending_unmaps: bool,
+    ) {
+        if flush_pending_unmaps {
+            make_breaks.merge_from(&self.pending_unmaps);
+            self.pending_unmaps.clear();
         }
-        self.pending = None;
-        Some((lo, hi - lo))
     }
 }
 
-pub(crate) fn downgrade_cached_range(
-    pt: &mut PgTable, mappings: &mut Mappings, va: u64, size: u64,
-) -> Option<(u64, u64)> {
+pub(crate) fn downgrade_cached_range_spans(
+    pt: &mut PgTable,
+    mappings: &mut Mappings,
+    va: u64,
+    size: u64,
+    spans: &mut TlbiSpans,
+) {
     let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
     let end = va.saturating_add(size);
-    let mut lo = u64::MAX;
-    let mut hi = 0u64;
     mappings.for_each_overlapping(va, size, |m_va, m| {
         if m.prot & cached == 0 {
             return;
@@ -1507,11 +1732,23 @@ pub(crate) fn downgrade_cached_range(
         let ov_hi = end.min(m_va.saturating_add(m.size));
         if ov_lo < ov_hi {
             pt.reprot_user(ov_lo, ov_hi - ov_lo, m.prot & !cached);
-            lo = lo.min(ov_lo);
-            hi = hi.max(ov_hi);
+            spans.insert(ov_lo, ov_hi - ov_lo);
         }
     });
-    (lo < hi).then_some((lo, hi))
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn downgrade_cached_range(
+    pt: &mut PgTable, mappings: &mut Mappings, va: u64, size: u64,
+) -> Option<(u64, u64)> {
+    let mut spans = TlbiSpans::new();
+    downgrade_cached_range_spans(pt, mappings, va, size, &mut spans);
+    let s = spans.as_slice();
+    if s.is_empty() {
+        None
+    } else {
+        Some((s[0].0, s[s.len() - 1].1))
+    }
 }
 
 struct RenderPairClaim {
@@ -3431,11 +3668,11 @@ impl Vm {
                             let asid = g.binding.asid();
                             let need_full = reclaimed_l2 || g.pt.take_need_full_tlbi();
                             let freed = g.pt.take_freed_pt();
-                            /* Pure-MAP / overwrite-only batches already ran break-before-make
-                             * TLBIs inside `BindBreaks::clear` and unlinked no page tables.
-                             * Publish PTEs with `dsb_sy`, drop `Vm::inner`, and run the final
-                             * post-MAP TLBI outside `Vm::inner` so concurrent binds and kicks
-                             * never wait behind TLBI. */
+                            /* Pure-MAP / overwrite-only batches already ran coalesced
+                             * break-before-make TLBIs inside `apply_disjoint_run` and unlinked no
+                             * page tables. Publish PTEs with `dsb_sy`, drop `Vm::inner`, and run
+                             * the final post-MAP TLBI outside `Vm::inner` so concurrent binds and
+                             * kicks never wait behind TLBI. */
                             let defer_tlbi = res.is_ok()
                                 && !has_unmap
                                 && !has_pending_unmap_tlbi
@@ -3488,6 +3725,167 @@ impl Vm {
     }
 
     #[inline(never)]
+    fn tlbi_spans_or_dsb(&self, asid: u32, spans: &TlbiSpans) {
+        if spans.is_empty() {
+            return;
+        }
+        if asid == 0 {
+            shim::dsb_sy();
+            return;
+        }
+        if spans.overflowed() {
+            self.uat.tlbi_asid(asid);
+        } else {
+            self.uat.tlbi_ranges(asid, spans.as_slice());
+        }
+    }
+
+    #[inline(never)]
+    fn downgrade_cached_ops(
+        &self,
+        g: &mut VmInner,
+        ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+        asid: u32,
+        filter: Option<(u64, u64)>,
+    ) -> bool {
+        let mut dg_spans = TlbiSpans::new();
+        for (op, _) in ops {
+            if let Some((f_lo, f_hi)) = filter {
+                let op_end = op.va.saturating_add(op.size);
+                if op.va >= f_hi || op_end <= f_lo {
+                    continue;
+                }
+            }
+            downgrade_cached_range_spans(
+                &mut g.pt,
+                &mut g.mappings,
+                op.va,
+                op.size,
+                &mut dg_spans,
+            );
+        }
+        if !dg_spans.is_empty() {
+            if g.pt.take_need_full_tlbi() || dg_spans.overflowed() {
+                if asid != 0 {
+                    self.uat.tlbi_asid(asid);
+                } else {
+                    shim::dsb_sy();
+                }
+                return true;
+            }
+            self.tlbi_spans_or_dsb(asid, &dg_spans);
+        }
+        false
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_disjoint_run(
+        &self,
+        g: &mut VmInner,
+        ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+        pages: &[Option<gem::BoPages<'_>>],
+        asid: u32,
+        cached_bit: u32,
+        batch_cached: &mut Option<(u64, u64)>,
+        breaks: &mut BindBreaks,
+        dropped: &mut KVVec<ARef<AuroraBo>>,
+        prep_nodes: &mut KVec<MapNode>,
+    ) {
+        if let Some(bc) = *batch_cached {
+            if self.downgrade_cached_ops(g, ops, asid, Some(bc)) {
+                breaks.clear_pending();
+            }
+        }
+
+        /* Pass 1 (Break): clear existing PTEs across all pairwise-disjoint ops in this run and
+         * issue one coalesced TLBI pass before writing any replacement PTEs. */
+        let mut make_breaks = TlbiSpans::new();
+        let mut flush_pending_unmaps = false;
+        for (op, _) in ops {
+            let unmap = op.op == uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP;
+            breaks.break_op(
+                &mut g.pt,
+                op.va,
+                op.size,
+                unmap,
+                &mut make_breaks,
+                &mut flush_pending_unmaps,
+            );
+        }
+        breaks.finish_break_run(&mut make_breaks, flush_pending_unmaps);
+        if !make_breaks.is_empty() {
+            if g.pt.take_need_full_tlbi() || make_breaks.overflowed() {
+                if asid != 0 {
+                    self.uat.tlbi_asid(asid);
+                } else {
+                    shim::dsb_sy();
+                }
+                breaks.clear_pending();
+            } else {
+                self.tlbi_spans_or_dsb(asid, &make_breaks);
+            }
+        }
+
+        /* Pass 2 (Make): install replacement PTEs and update the mapping tree. */
+        for ((op, bo_opt), pages) in ops.iter().zip(pages) {
+            let mapped_bo = match op.op {
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
+                    let prot = bo_opt
+                        .as_ref()
+                        .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
+                    if let Some(pages) = pages {
+                        let mut stream = pages.stream();
+                        g.pt.write_user(op.va, op.size, prot, |i| stream.page(i));
+                    }
+                    Some((prot, false))
+                }
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
+                    let prot = bo_opt
+                        .as_ref()
+                        .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
+                    if let Some(pages) = pages {
+                        let page = pages.stream().page(0);
+                        g.pt.write_user(op.va, op.size, prot, |_| page);
+                    }
+                    Some((prot, true))
+                }
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
+                    g.pt.write_const(op.va, op.size, CONST_ZERO);
+                    None
+                }
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
+                    g.pt.write_const(op.va, op.size, CONST_SCRATCH);
+                    None
+                }
+                _ => None,
+            };
+            g.mappings.clear_with(op.va, op.size, dropped, prep_nodes);
+            if let Some((prot, single_page)) = mapped_bo {
+                if prot & cached_bit != 0 {
+                    let op_end = op.va.saturating_add(op.size);
+                    *batch_cached = Some(match *batch_cached {
+                        Some((lo, hi)) => (lo.min(op.va), hi.max(op_end)),
+                        None => (op.va, op_end),
+                    });
+                }
+                g.mappings.insert_from(
+                    op.va,
+                    VmMapping {
+                        size: op.size,
+                        bo_offset: op.bo_offset,
+                        prot,
+                        single_page,
+                        evicted: false,
+                        _bo: bo_opt.clone(),
+                    },
+                    prep_nodes,
+                );
+            }
+        }
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn apply_batch(
         &self,
@@ -3529,103 +3927,26 @@ impl Vm {
         let cached_bit = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
         let asid = g.binding.asid();
         if any_cached {
-            let mut dg_lo = u64::MAX;
-            let mut dg_hi = 0u64;
-            for (op, _) in ops {
-                if let Some((lo, hi)) =
-                    downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
-                {
-                    dg_lo = dg_lo.min(lo);
-                    dg_hi = dg_hi.max(hi);
-                }
-            }
-            if dg_lo < dg_hi {
-                if g.pt.take_need_full_tlbi() {
-                    self.tlbi_bound(asid);
-                } else {
-                    self.tlbi_range_or_dsb(asid, dg_lo, dg_hi - dg_lo);
-                }
-            }
+            let _ = self.downgrade_cached_ops(g, ops, asid, None);
         }
 
         let mut batch_cached: Option<(u64, u64)> = None;
         let mut breaks = BindBreaks::default();
-        for ((op, bo_opt), pages) in ops.iter().zip(pages) {
-            if let Some((bc_lo, bc_hi)) = batch_cached {
-                let op_end = op.va + op.size;
-                if op.va < bc_hi && op_end > bc_lo {
-                    if let Some((lo, hi)) =
-                        downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
-                    {
-                        if g.pt.take_need_full_tlbi() {
-                            self.tlbi_bound(asid);
-                        } else {
-                            self.tlbi_range_or_dsb(asid, lo, hi - lo);
-                        }
-                    }
-                }
-            }
-            let unmap = op.op == uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP;
-            if let Some((va, size)) = breaks.clear(&mut g.pt, op.va, op.size, unmap) {
-                if g.pt.take_need_full_tlbi() {
-                    self.tlbi_bound(asid);
-                } else {
-                    self.tlbi_range_or_dsb(asid, va, size);
-                }
-            }
-            let mapped_bo = match op.op {
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
-                    let prot = bo_opt
-                        .as_ref()
-                        .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                    if let Some(pages) = pages {
-                        let mut stream = pages.stream();
-                        g.pt.write_user(op.va, op.size, prot, |i| stream.page(i));
-                    }
-                    Some((prot, false))
-                }
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
-                    let prot = bo_opt
-                        .as_ref()
-                        .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                    if let Some(pages) = pages {
-                        let page = pages.stream().page(0);
-                        g.pt.write_user(op.va, op.size, prot, |_| page);
-                    }
-                    Some((prot, true))
-                }
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
-                    g.pt.write_const(op.va, op.size, CONST_ZERO);
-                    None
-                }
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
-                    g.pt.write_const(op.va, op.size, CONST_SCRATCH);
-                    None
-                }
-                _ => None,
-            };
-            g.mappings.clear_with(op.va, op.size, dropped, prep_nodes);
-            if let Some((prot, single_page)) = mapped_bo {
-                if prot & cached_bit != 0 {
-                    let op_end = op.va + op.size;
-                    batch_cached = Some(match batch_cached {
-                        Some((lo, hi)) => (lo.min(op.va), hi.max(op_end)),
-                        None => (op.va, op_end),
-                    });
-                }
-                g.mappings.insert_from(
-                    op.va,
-                    VmMapping {
-                        size: op.size,
-                        bo_offset: op.bo_offset,
-                        prot,
-                        single_page,
-                        evicted: false,
-                        _bo: bo_opt.clone(),
-                    },
-                    prep_nodes,
-                );
-            }
+        let mut run_start = 0usize;
+        while run_start < ops.len() {
+            let run_end = next_disjoint_run(ops, run_start);
+            self.apply_disjoint_run(
+                g,
+                &ops[run_start..run_end],
+                &pages[run_start..run_end],
+                asid,
+                cached_bit,
+                &mut batch_cached,
+                &mut breaks,
+                dropped,
+                prep_nodes,
+            );
+            run_start = run_end;
         }
         stage(5, g.pt.clean_ticks, None);
         (Ok(()), breaks.has_pending())
@@ -5882,6 +6203,35 @@ impl Vm {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_CACHED_RW)
     }
 
+    /// Map a contiguous SKSM USC pool backing split at `table_bytes` (page-aligned):
+    /// `[0, table_bytes)` stays uncached (`PTE_GPU_SHARED_RW`, CPU-seeded tables) while
+    /// `[table_bytes, len)` maps GPU L2 + SLC write-back cached (`PTE_GPU_CACHED_RW`, GPU-only
+    /// USC scratch and RT traversal blocks), under one VM page-table lock and one ASID TLBI.
+    pub(crate) fn map_internal_split_pool_pages(
+        &self,
+        gva: u64,
+        pages: &[u64],
+        table_bytes: usize,
+    ) -> Result {
+        if table_bytes % PAGE_SIZE != 0 {
+            return Err(EINVAL);
+        }
+        let split = table_bytes / PAGE_SIZE;
+        if split > pages.len() {
+            return Err(EINVAL);
+        }
+        let (tables, blocks) = pages.split_at(split);
+        match (tables.is_empty(), blocks.is_empty()) {
+            (false, false) => self.map_internal_batch(&[
+                (gva, tables, PTE_GPU_SHARED_RW),
+                (gva + table_bytes as u64, blocks, PTE_GPU_CACHED_RW),
+            ]),
+            (false, true) => self.map_internal_pages(gva, tables),
+            (true, false) => self.map_internal_cached_pages(gva, blocks),
+            (true, true) => Ok(()),
+        }
+    }
+
     pub(crate) fn map_internal_ro_pages(&self, gva: u64, pages: &[u64]) -> Result {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_SHARED_RO)
     }
@@ -6306,7 +6656,9 @@ impl PinnedDrop for Vm {
 #[kernel::macros::kunit_tests(aurora_vm_bind_batch)]
 mod tests {
     use super::{
-        coalesce_va_ranges, reclaim_bind_batch_pt, tlbi_bind_batch, MAX_COALESCED_TLBI_RANGES,
+        coalesce_va_ranges, downgrade_cached_range_spans, next_disjoint_run, reclaim_bind_batch_pt,
+        tlbi_bind_batch, BindBreaks, Mappings, TlbiSpans, VmMapping, DISJOINT_RUN_UNORDERED_CAP,
+        MAX_COALESCED_TLBI_RANGES,
     };
     use crate::chip::PAGE_SIZE;
     use crate::uat::{
@@ -6417,73 +6769,376 @@ mod tests {
         let spec = crate::chip::lookup_by_id(0x6041).ok_or(ENODEV)?;
         let uat = Uat::new(core::ptr::null_mut(), spec)?;
         let base = 0x10_0000_0000u64;
+        let op_zero = uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO;
 
-        /* 16 adjacent sparse-bind ops coalesce into a single range TLBI. */
-        let adj_ops: [(uapi::drm_aurora_vm_bind_op, Option<kernel::sync::aref::ARef<crate::gem::AuroraBo>>); 16] =
-            core::array::from_fn(|i| {
-                (
-                    make_op(
-                        uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO,
-                        base + (i as u64) * PG,
-                        PG,
-                    ),
-                    None,
-                )
-            });
-        let before = uat.tlbi_count.load(Ordering::Relaxed);
+        /* 16 adjacent sparse-bind ops coalesce into a single range TLBI under 1 barrier pair. */
+        let mut adj_ops = KVec::with_capacity(64, GFP_KERNEL)?;
+        for i in 0..16u64 {
+            adj_ops.push((make_op(op_zero, base + i * PG, PG), None), GFP_KERNEL)?;
+        }
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
         tlbi_bind_batch(&uat, 2, &adj_ops, 16, false);
-        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 1);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
 
-        /* Two disjoint runs of 8 adjacent ops issue exactly 2 range TLBIs. */
-        let split_ops: [(uapi::drm_aurora_vm_bind_op, Option<kernel::sync::aref::ARef<crate::gem::AuroraBo>>); 16] =
-            core::array::from_fn(|i| {
-                let va = if i < 8 {
-                    base + (i as u64) * PG
-                } else {
-                    base + 64 * PG + ((i - 8) as u64) * PG
-                };
-                (
-                    make_op(
-                        uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO,
-                        va,
-                        PG,
-                    ),
-                    None,
-                )
-            });
-        let before = uat.tlbi_count.load(Ordering::Relaxed);
+        /* 64 adjacent ops (> MAX_COALESCED_TLBI_RANGES) still coalesce online into 1 range TLBI
+         * with zero ASID flushes. */
+        for i in 16..64u64 {
+            adj_ops.push((make_op(op_zero, base + i * PG, PG), None), GFP_KERNEL)?;
+        }
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        tlbi_bind_batch(&uat, 2, &adj_ops, 64, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
+
+        /* Two disjoint runs of 8 adjacent ops issue 2 range TLBIs under ONE barrier pair. */
+        let mut split_ops = KVec::with_capacity(16, GFP_KERNEL)?;
+        for i in 0..16u64 {
+            let va = if i < 8 {
+                base + i * PG
+            } else {
+                base + 64 * PG + (i - 8) * PG
+            };
+            split_ops.push((make_op(op_zero, va, PG), None), GFP_KERNEL)?;
+        }
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
         tlbi_bind_batch(&uat, 2, &split_ops, 16, false);
-        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 2);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 2);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
+
+        /* 256 sparse-tile ops across 16 disjoint rows (16 adjacent 64 KiB tiles/row = 1024 pages)
+         * coalesce to 16 range TLBIs under ONE barrier pair with zero ASID flushes. */
+        let mut tiled_ops = KVec::with_capacity(256, GFP_KERNEL)?;
+        for row in 0..16u64 {
+            let row_base = base + row * 256 * PG;
+            for col in 0..16u64 {
+                let op = make_op(op_zero, row_base + col * 4 * PG, 4 * PG);
+                tiled_ops.push((op, None), GFP_KERNEL)?;
+            }
+        }
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        tlbi_bind_batch(&uat, 2, &tiled_ops, 1024, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 16);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
 
         /* Unbound VM (asid == 0) skips TLBI completely. */
         let before = uat.tlbi_count.load(Ordering::Relaxed);
         tlbi_bind_batch(&uat, 0, &split_ops, 16, false);
         assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 0);
 
-        /* Reclaimed L2, >2048 pages, or >16 ops each issue one ASID TLBI. */
-        let before = uat.tlbi_count.load(Ordering::Relaxed);
+        /* Reclaimed L2, >2048 pages, or >MAX_COALESCED_TLBI_RANGES disjoint spans fall back to
+         * one ASID TLBI. */
+        let (c0, a0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+        );
         tlbi_bind_batch(&uat, 2, &split_ops, 16, true);
-        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 1);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 1);
 
-        let before = uat.tlbi_count.load(Ordering::Relaxed);
+        let (c0, a0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+        );
         tlbi_bind_batch(&uat, 2, &split_ops, 2049, false);
-        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 1);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 1);
 
-        let many_ops: [(uapi::drm_aurora_vm_bind_op, Option<kernel::sync::aref::ARef<crate::gem::AuroraBo>>); 17] =
-            core::array::from_fn(|i| {
-                (
-                    make_op(
-                        uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO,
-                        base + (i as u64) * 2 * PG,
-                        PG,
-                    ),
-                    None,
-                )
-            });
-        let before = uat.tlbi_count.load(Ordering::Relaxed);
-        tlbi_bind_batch(&uat, 2, &many_ops, 17, false);
-        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - before, 1);
+        let mut many_disjoint = KVec::with_capacity(MAX_COALESCED_TLBI_RANGES + 1, GFP_KERNEL)?;
+        for i in 0..=(MAX_COALESCED_TLBI_RANGES as u64) {
+            many_disjoint.push((make_op(op_zero, base + i * 2 * PG, PG), None), GFP_KERNEL)?;
+        }
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        tlbi_bind_batch(&uat, 2, &many_disjoint, (MAX_COALESCED_TLBI_RANGES + 1) as u64, false);
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 1);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
 
+        /* CHIP_F_PAGE_TLBI (G16S / 0x6040): 2048 combined pages across 2 spans stay range-targeted
+         * under 1 barrier pair; 2049 combined pages fall back to 1 ASID flush. */
+        let page_spec = crate::chip::lookup_by_id(0x6040).ok_or(ENODEV)?;
+        let page_uat = Uat::new(core::ptr::null_mut(), page_spec)?;
+        let (c0, a0, b0) = (
+            page_uat.tlbi_count.load(Ordering::Relaxed),
+            page_uat.tlbi_asid_count.load(Ordering::Relaxed),
+            page_uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        page_uat.tlbi_ranges(
+            2,
+            &[
+                (base, base + 1024 * PG),
+                (base + 4096 * PG, base + 5120 * PG),
+            ],
+        );
+        assert_eq!(page_uat.tlbi_count.load(Ordering::Relaxed) - c0, 2);
+        assert_eq!(page_uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(page_uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
+
+        let (c0, a0) = (
+            page_uat.tlbi_count.load(Ordering::Relaxed),
+            page_uat.tlbi_asid_count.load(Ordering::Relaxed),
+        );
+        page_uat.tlbi_ranges(
+            2,
+            &[
+                (base, base + 1024 * PG),
+                (base + 4096 * PG, base + 5121 * PG),
+            ],
+        );
+        assert_eq!(page_uat.tlbi_count.load(Ordering::Relaxed) - c0, 1);
+        assert_eq!(page_uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_tlbi_spans_online_coalescing_and_overflow() {
+        let base = 0x10_0000_0000u64;
+        let mut s = TlbiSpans::new();
+        assert!(s.is_empty());
+        assert!(!s.overflowed());
+        assert!(!s.overlaps(base, PG));
+
+        /* Fill to exact capacity with disjoint 1-page spans separated by 1-page gaps. */
+        for i in 0..(MAX_COALESCED_TLBI_RANGES as u64) {
+            s.insert(base + i * 2 * PG, PG);
+        }
+        assert!(!s.overflowed());
+        assert_eq!(s.as_slice().len(), MAX_COALESCED_TLBI_RANGES);
+
+        /* Bridging two adjacent spans when already at capacity shrinks len without overflowing. */
+        s.insert(base + PG, PG);
+        assert!(!s.overflowed());
+        assert_eq!(s.as_slice().len(), MAX_COALESCED_TLBI_RANGES - 1);
+        assert_eq!(s.as_slice()[0], (base, base + 3 * PG));
+        assert!(s.overlaps(base + 2 * PG, PG));
+        assert!(!s.overlaps(base + 3 * PG, PG));
+
+        /* Adding two more disjoint spans overflows fail-closed; overlaps() returns true for any
+         * non-empty range and merge_from propagates overflow. */
+        let far = base + 0x1_0000_0000;
+        s.insert(far, PG);
+        assert!(!s.overflowed());
+        s.insert(far + 2 * PG, PG);
+        assert!(s.overflowed());
+        assert!(!s.is_empty());
+        assert!(s.overlaps(0x20_0000_0000, PG));
+        assert!(!s.overlaps(0x20_0000_0000, 0));
+
+        let mut dst = TlbiSpans::new();
+        dst.merge_from(&s);
+        assert!(dst.overflowed());
+    }
+
+    #[test]
+    fn test_next_disjoint_run_partitioning() -> Result {
+        let base = 0x10_0000_0000u64;
+        let op_map = uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO;
+        let op_unmap = uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP;
+
+        /* 128 monotone increasing ops form a single run (no unordered cap). */
+        let mut inc = KVec::with_capacity(128, GFP_KERNEL)?;
+        for i in 0..128u64 {
+            inc.push((make_op(op_map, base + i * PG, PG), None), GFP_KERNEL)?;
+        }
+        assert_eq!(next_disjoint_run(&inc, 0), 128);
+
+        /* 128 monotone decreasing ops also form a single run. */
+        let mut dec = KVec::with_capacity(128, GFP_KERNEL)?;
+        for i in 0..128u64 {
+            dec.push((make_op(op_map, base + (127 - i) * PG, PG), None), GFP_KERNEL)?;
+        }
+        assert_eq!(next_disjoint_run(&dec, 0), 128);
+
+        /* Overlapping [UNMAP A, MAP A] splits into two 1-op runs. */
+        let ov_same = [
+            (make_op(op_unmap, base, 2 * PG), None),
+            (make_op(op_map, base, 2 * PG), None),
+        ];
+        assert_eq!(next_disjoint_run(&ov_same, 0), 1);
+        assert_eq!(next_disjoint_run(&ov_same, 1), 2);
+
+        /* Partial overlap splits strictly before the colliding op. */
+        let ov_part = [
+            (make_op(op_map, base, 2 * PG), None),
+            (make_op(op_map, base + 4 * PG, 2 * PG), None),
+            (make_op(op_map, base + PG, 2 * PG), None),
+        ];
+        assert_eq!(next_disjoint_run(&ov_part, 0), 2);
+        assert_eq!(next_disjoint_run(&ov_part, 2), 3);
+
+        /* Out-of-order disjoint sequence caps at DISJOINT_RUN_UNORDERED_CAP so partitioning stays
+         * O(N) while still batching large unordered runs. */
+        let n = DISJOINT_RUN_UNORDERED_CAP + 8;
+        let mut unord = KVec::with_capacity(n, GFP_KERNEL)?;
+        unord.push((make_op(op_map, base + 1000 * PG, PG), None), GFP_KERNEL)?;
+        for i in 1..n {
+            let va = if i % 2 == 1 {
+                base + (i as u64) * 2 * PG
+            } else {
+                base + (500 - i as u64) * 2 * PG
+            };
+            unord.push((make_op(op_map, va, PG), None), GFP_KERNEL)?;
+        }
+        assert_eq!(next_disjoint_run(&unord, 0), DISJOINT_RUN_UNORDERED_CAP);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_downgrade_cached_spans_avoids_bounding_box_asid_flush() -> Result {
+        let spec = crate::chip::lookup_by_id(0x6041).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), spec)?;
+        let mut pt = PgTable::new_user(core::ptr::null_mut())?;
+        let mut maps = Mappings::new();
+        maps.reserve(4, GFP_KERNEL)?;
+
+        let cached = VM_RW | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        let va0 = 0x10_0000_0000u64;
+        /* Separated by 64 MiB (4096 pages > 2048 range-TLBI threshold). */
+        let va1 = va0 + 4096 * PG;
+        pt.prepare(va0, 4 * PG)?;
+        pt.prepare(va1, 4 * PG)?;
+        pt.write_user(va0, 4 * PG, cached, |i| 0x4000_0000 + (i as u64) * PG);
+        pt.write_user(va1, 4 * PG, cached, |i| 0x5000_0000 + (i as u64) * PG);
+        maps.insert(
+            va0,
+            VmMapping {
+                size: 4 * PG,
+                bo_offset: 0,
+                prot: cached,
+                single_page: false,
+                evicted: false,
+                _bo: None,
+            },
+        );
+        maps.insert(
+            va1,
+            VmMapping {
+                size: 4 * PG,
+                bo_offset: 0,
+                prot: cached,
+                single_page: false,
+                evicted: false,
+                _bo: None,
+            },
+        );
+
+        let mut spans = TlbiSpans::new();
+        downgrade_cached_range_spans(&mut pt, &mut maps, va0, 4 * PG, &mut spans);
+        downgrade_cached_range_spans(&mut pt, &mut maps, va1, 4 * PG, &mut spans);
+        assert!(!spans.overflowed());
+        assert_eq!(
+            spans.as_slice(),
+            &[(va0, va0 + 4 * PG), (va1, va1 + 4 * PG)]
+        );
+
+        /* Dispatching the two disjoint spans issues 2 range TLBIs under 1 barrier pair and
+         * ZERO ASID flushes (a 64 MiB bounding box would have flushed the full ASID). */
+        let (c0, a0, b0) = (
+            uat.tlbi_count.load(Ordering::Relaxed),
+            uat.tlbi_asid_count.load(Ordering::Relaxed),
+            uat.tlbi_barrier_count.load(Ordering::Relaxed),
+        );
+        uat.tlbi_ranges(2, spans.as_slice());
+        assert_eq!(uat.tlbi_count.load(Ordering::Relaxed) - c0, 2);
+        assert_eq!(uat.tlbi_asid_count.load(Ordering::Relaxed) - a0, 0);
+        assert_eq!(uat.tlbi_barrier_count.load(Ordering::Relaxed) - b0, 1);
+
+        let _ = pt.unmap_range(va0, 4 * PG);
+        let _ = pt.unmap_range(va1, 4 * PG);
+        PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
+        Ok(())
+    }
+
+    #[test]
+    fn test_bind_breaks_disjoint_run_and_cross_run_overlap() -> Result {
+        let mut pt = PgTable::new_user(core::ptr::null_mut())?;
+        let base = 0x10_0000_0000u64;
+
+        /* 1. 16 contiguous overwrites in one disjoint run collapse into 1 BBM span. */
+        pt.prepare(base, 16 * PG)?;
+        pt.write_user(base, 16 * PG, VM_RW, |i| 0x4000_0000 + (i as u64) * PG);
+        let mut brk = BindBreaks::default();
+        let mut make = TlbiSpans::new();
+        let mut flush = false;
+        for i in 0..16u64 {
+            brk.break_op(&mut pt, base + i * PG, PG, false, &mut make, &mut flush);
+        }
+        brk.finish_break_run(&mut make, flush);
+        assert_eq!(make.as_slice(), &[(base, base + 16 * PG)]);
+        assert!(!brk.has_pending());
+
+        /* 2. Disjoint UNMAP A + MAP B keeps A pending and flushes only B in make_breaks. */
+        pt.write_user(base, 4 * PG, VM_RW, |i| 0x5000_0000 + (i as u64) * PG);
+        let va_a = base;
+        let va_b = base + 2 * PG;
+        let mut make = TlbiSpans::new();
+        let mut flush = false;
+        brk.break_op(&mut pt, va_a, PG, true, &mut make, &mut flush);
+        brk.break_op(&mut pt, va_b, PG, false, &mut make, &mut flush);
+        brk.finish_break_run(&mut make, flush);
+        assert_eq!(make.as_slice(), &[(va_b, va_b + PG)]);
+        assert!(brk.has_pending());
+
+        /* 3. Subsequent run MAP A sees clear_range == 0 (already cleared by Run 1), but
+         * pending_unmaps.overlaps(va_a) folds A into make_breaks and clears pending_unmaps. */
+        let mut make = TlbiSpans::new();
+        let mut flush = false;
+        brk.break_op(&mut pt, va_a, PG, false, &mut make, &mut flush);
+        brk.finish_break_run(&mut make, flush);
+        assert_eq!(make.as_slice(), &[(va_a, va_a + PG)]);
+        assert!(!brk.has_pending());
+
+        /* 4. Overflowed pending_unmaps (> MAX_COALESCED_TLBI_RANGES disjoint UNMAPs) followed by
+         * any MAP fails closed into make_breaks.overflowed() and clears pending_unmaps. */
+        let unmap_base = base + 64 * PG;
+        let span_pages = (MAX_COALESCED_TLBI_RANGES as u64 + 1) * 2;
+        pt.prepare(unmap_base, span_pages * PG)?;
+        pt.write_user(unmap_base, span_pages * PG, VM_RW, |i| 0x6000_0000 + (i as u64) * PG);
+        let mut make = TlbiSpans::new();
+        let mut flush = false;
+        for i in 0..=(MAX_COALESCED_TLBI_RANGES as u64) {
+            brk.break_op(&mut pt, unmap_base + i * 2 * PG, PG, true, &mut make, &mut flush);
+        }
+        brk.finish_break_run(&mut make, flush);
+        assert!(make.is_empty());
+        assert!(brk.has_pending());
+
+        let mut make = TlbiSpans::new();
+        let mut flush = false;
+        brk.break_op(&mut pt, base + 8 * PG, PG, false, &mut make, &mut flush);
+        brk.finish_break_run(&mut make, flush);
+        assert!(make.overflowed());
+        assert!(!brk.has_pending());
+
+        let _ = pt.unmap_range(base, 16 * PG);
+        let _ = pt.unmap_range(unmap_base, span_pages * PG);
+        PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
         Ok(())
     }
 

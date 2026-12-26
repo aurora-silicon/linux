@@ -153,7 +153,8 @@ u64 tb_dp_tunnel_alloc_generation(void)
 
 static inline unsigned int tb_usable_credits(const struct tb_port *port)
 {
-	return port->total_credits - port->ctl_credits;
+	return port->total_credits > port->ctl_credits ?
+		port->total_credits - port->ctl_credits : 0;
 }
 
 /*
@@ -2081,7 +2082,7 @@ static void tb_dp_init_aux_path(struct tb_path *path, bool pm_support)
 	}
 }
 
-static int tb_dp_init_video_credits(struct tb_path_hop *hop)
+static int tb_dp_init_video_credits(struct tb_path_hop *hop, bool discovered)
 {
 	struct tb_port *port = hop->in_port;
 	struct tb_switch *sw = port->sw;
@@ -2095,10 +2096,12 @@ static int tb_dp_init_video_credits(struct tb_path_hop *hop)
 	}
 
 	if (tb_port_use_credit_allocation(port)) {
-		unsigned int nfc_credits;
+		unsigned int nfc_credits, active_streams;
 		size_t max_dp_streams;
 
 		tb_available_credits(port, &max_dp_streams);
+		if (!sw->min_dp_main_credits || !max_dp_streams)
+			return -ENOSPC;
 		/*
 		 * Read the number of currently allocated NFC credits
 		 * from the lane adapter. Since we only use them for DP
@@ -2107,18 +2110,25 @@ static int tb_dp_init_video_credits(struct tb_path_hop *hop)
 		 */
 		nfc_credits = port->config.nfc_credits &
 				ADP_CS_4_NFC_BUFFERS_MASK;
-		if (nfc_credits / sw->min_dp_main_credits > max_dp_streams)
+		active_streams = nfc_credits / sw->min_dp_main_credits;
+		if (discovered ? active_streams > max_dp_streams :
+		    active_streams >= max_dp_streams)
 			return -ENOSPC;
 
 		hop->nfc_credits = sw->min_dp_main_credits;
+	} else if (!port->total_credits) {
+		/* Adapters without reported total_credits use the 12-credit default. */
+		hop->nfc_credits = 12U;
 	} else {
-		hop->nfc_credits = min(port->total_credits - 2, 12U);
+		hop->nfc_credits = port->total_credits > 2 ?
+			min(port->total_credits - 2, 12U) : 0;
 	}
 
 	return 0;
 }
 
-static int tb_dp_init_video_path(struct tb_path *path, bool pm_support)
+static int tb_dp_init_video_path(struct tb_path *path, bool pm_support,
+				 bool discovered)
 {
 	struct tb_path_hop *hop;
 
@@ -2132,7 +2142,7 @@ static int tb_dp_init_video_path(struct tb_path *path, bool pm_support)
 	tb_path_for_each_hop(path, hop) {
 		int ret;
 
-		ret = tb_dp_init_video_credits(hop);
+		ret = tb_dp_init_video_credits(hop, discovered);
 		if (ret)
 			return ret;
 		if (pm_support)
@@ -2296,7 +2306,7 @@ struct tb_tunnel *tb_tunnel_discover_dp(struct tb *tb, struct tb_port *in,
 		goto err_free;
 	}
 	tunnel->paths[TB_DP_VIDEO_PATH_OUT] = path;
-	if (tb_dp_init_video_path(tunnel->paths[TB_DP_VIDEO_PATH_OUT], false))
+	if (tb_dp_init_video_path(tunnel->paths[TB_DP_VIDEO_PATH_OUT], false, true))
 		goto err_free;
 
 	path = tb_path_discover(in, TB_DP_AUX_TX_HOPID, NULL, -1, NULL, "AUX TX",
@@ -2407,8 +2417,9 @@ struct tb_tunnel *tb_tunnel_alloc_dp(struct tb *tb, struct tb_port *in,
 			     link_nr, "Video");
 	if (!path)
 		goto err_free;
-	tb_dp_init_video_path(path, pm_support);
 	paths[TB_DP_VIDEO_PATH_OUT] = path;
+	if (tb_dp_init_video_path(path, pm_support, false))
+		goto err_free;
 
 	path = tb_path_alloc(tb, in, TB_DP_AUX_TX_HOPID, out,
 			     TB_DP_AUX_TX_HOPID, link_nr, "AUX TX");
@@ -2497,7 +2508,8 @@ static int tb_dma_init_rx_path(struct tb_path *path, unsigned int credits)
 	hop = &path->hops[0];
 	tmp = min(tb_usable_credits(hop->in_port), credits);
 	hop->initial_credits = tmp;
-	hop->in_port->dma_credits += tmp;
+	if (tb_port_use_credit_allocation(hop->in_port))
+		hop->in_port->dma_credits += tmp;
 
 	for (i = 1; i < path->path_length; i++) {
 		int ret;
@@ -3147,6 +3159,7 @@ err_free:
 	return NULL;
 }
 
+#if IS_ENABLED(CONFIG_USB4_APPLE_SOC)
 /*
  * No host callbacks: the PCIe and USB owners stay bound. Display tunnels
  * were released before this and are paired again after the sleep.
@@ -3224,6 +3237,7 @@ void tb_tunnel_sleep_complete(struct tb_tunnel *tunnel)
 		tb_path_sleep_complete(tunnel->paths[i]);
 	tunnel->sleep_paused = false;
 }
+#endif
 
 /**
  * tb_tunnel_is_invalid - check whether an activated path is still valid
@@ -3275,8 +3289,12 @@ int tb_tunnel_activate(struct tb_tunnel *tunnel)
 
 	if (tunnel->pre_activate) {
 		res = tunnel->pre_activate(tunnel);
-		if (res)
+		if (res) {
+			if (tunnel->post_deactivate)
+				tunnel->post_deactivate(tunnel);
+			tunnel->state = TB_TUNNEL_INACTIVE;
 			return res;
+		}
 	}
 
 	for (i = 0; i < tunnel->npaths; i++) {
@@ -3533,3 +3551,259 @@ const char *tb_tunnel_type_name(const struct tb_tunnel *tunnel)
 {
 	return tb_tunnel_names[tunnel->type];
 }
+
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+static void tb_tunnel_test_destroy_ida(void *data)
+{
+	ida_destroy(data);
+}
+
+static void tb_tunnel_test_sw_release(struct device *dev)
+{
+	/* Memory is owned by KUnit. */
+}
+
+static void tb_tunnel_test_sw_put(void *data)
+{
+	struct tb_switch *sw = data;
+
+	put_device(&sw->dev);
+}
+
+static struct tb_switch *tb_tunnel_test_alloc_sw(struct kunit *test,
+						 struct tb *tb, u64 route)
+{
+	struct tb_switch *sw;
+	int i, ret;
+
+	sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	device_initialize(&sw->dev);
+	sw->dev.release = tb_tunnel_test_sw_release;
+	ret = kunit_add_action_or_reset(test, tb_tunnel_test_sw_put, sw);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	sw->tb = tb;
+	sw->generation = 4;
+	sw->config.route_lo = lower_32_bits(route);
+	sw->config.route_hi = upper_32_bits(route);
+	sw->config.max_port_number = 4;
+	sw->ports = kunit_kcalloc(test, 5, sizeof(*sw->ports), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sw->ports);
+
+	for (i = 0; i <= 4; i++) {
+		sw->ports[i].sw = sw;
+		sw->ports[i].port = i;
+		sw->ports[i].config.max_in_hop_id = 19;
+		sw->ports[i].config.max_out_hop_id = 19;
+		sw->ports[i].total_credits = 120;
+		sw->ports[i].ctl_credits = 2;
+		ida_init(&sw->ports[i].in_hopids);
+		ret = kunit_add_action_or_reset(test,
+						tb_tunnel_test_destroy_ida,
+						&sw->ports[i].in_hopids);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		ida_init(&sw->ports[i].out_hopids);
+		ret = kunit_add_action_or_reset(test,
+						tb_tunnel_test_destroy_ida,
+						&sw->ports[i].out_hopids);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+	}
+
+	sw->ports[1].config.type = TB_TYPE_PORT;
+	sw->ports[2].config.type = TB_TYPE_DP_HDMI_IN;
+	sw->ports[2].cap_adap = 1;
+	sw->ports[3].config.type = TB_TYPE_DP_HDMI_OUT;
+	sw->ports[3].cap_adap = 1;
+	sw->ports[4].config.type = TB_TYPE_NHI;
+	return sw;
+}
+
+static void tb_tunnel_test_dp_cb(struct tb_tunnel *tunnel, void *data)
+{
+}
+
+static void tb_tunnel_test_usable_credits_underflow(struct kunit *test)
+{
+	struct tb_port port = {
+		.total_credits = 1,
+		.ctl_credits = 4,
+	};
+
+	KUNIT_EXPECT_EQ(test, tb_usable_credits(&port), 0U);
+	port.total_credits = 4;
+	KUNIT_EXPECT_EQ(test, tb_usable_credits(&port), 0U);
+	port.total_credits = 10;
+	KUNIT_EXPECT_EQ(test, tb_usable_credits(&port), 6U);
+}
+
+static void tb_tunnel_test_dp_video_credits_and_alloc(struct kunit *test)
+{
+	struct tb_switch *host = tb_tunnel_test_alloc_sw(test, NULL, 0);
+	struct tb_switch *dev = tb_tunnel_test_alloc_sw(test, NULL, 1);
+	struct tb_port *lane = &dev->ports[1];
+	struct tb_path_hop hop = { .in_port = lane };
+	struct tb_tunnel *tunnel;
+	int hopid;
+
+	/* Connect host port 1 <-> dev port 1 for alloc_dp tests. */
+	host->ports[1].remote = &dev->ports[1];
+	dev->ports[1].remote = &host->ports[1];
+
+	/* 1. credit_allocation=true with min_dp_main_credits==0 must not divide by 0. */
+	dev->credit_allocation = true;
+	dev->min_dp_aux_credits = 1;
+	dev->min_dp_main_credits = 0;
+	KUNIT_EXPECT_EQ(test, tb_dp_init_video_credits(&hop, false), -ENOSPC);
+
+	/* tb_tunnel_alloc_dp() must propagate video path error and release HopIDs. */
+	tunnel = tb_tunnel_alloc_dp(NULL, &host->ports[2], &dev->ports[3], 0,
+				    0, 0, tb_tunnel_test_dp_cb, NULL);
+	KUNIT_EXPECT_NULL(test, tunnel);
+	hopid = tb_port_alloc_in_hopid(&host->ports[2], TB_DP_VIDEO_HOPID,
+				       TB_DP_VIDEO_HOPID);
+	KUNIT_EXPECT_EQ(test, hopid, TB_DP_VIDEO_HOPID);
+	if (hopid >= 0)
+		tb_port_release_in_hopid(&host->ports[2], hopid);
+
+	/* 2. Stream cap off-by-one: 1 active stream out of max_dp_streams==1. */
+	dev->min_dp_main_credits = 18;
+	dev->max_usb3_credits = 14;
+	dev->max_pcie_credits = 32;
+	dev->max_dma_credits = 14;
+	/* usable=80 - (14+32+15) = 19 => ndp = 19 / (1+18) = 1 stream. */
+	lane->total_credits = 82;
+	lane->ctl_credits = 2;
+	lane->config.nfc_credits = 0;
+	KUNIT_EXPECT_EQ(test, tb_dp_init_video_credits(&hop, false), 0);
+	KUNIT_EXPECT_EQ(test, hop.nfc_credits, 18U);
+
+	/* One active stream already uses the single slot: reject alloc, allow discover. */
+	lane->config.nfc_credits = 18;
+	KUNIT_EXPECT_EQ(test, tb_dp_init_video_credits(&hop, false), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, tb_dp_init_video_credits(&hop, true), 0);
+
+	/* Zero max_dp_streams must reject even when nfc_credits == 0. */
+	lane->total_credits = 20;
+	lane->config.nfc_credits = 0;
+	KUNIT_EXPECT_EQ(test, tb_dp_init_video_credits(&hop, false), -ENOSPC);
+
+	/* 3. Legacy !credit_allocation: small non-zero total_credits clamps to 0. */
+	dev->credit_allocation = false;
+	lane->total_credits = 1;
+	hop.nfc_credits = 99;
+	KUNIT_EXPECT_EQ(test, tb_dp_init_video_credits(&hop, false), 0);
+	KUNIT_EXPECT_EQ(test, hop.nfc_credits, 0U);
+	lane->total_credits = 0;
+	KUNIT_EXPECT_EQ(test, tb_dp_init_video_credits(&hop, false), 0);
+	KUNIT_EXPECT_EQ(test, hop.nfc_credits, 12U);
+}
+
+static void tb_tunnel_test_dma_rx_credits_balanced(struct kunit *test)
+{
+	struct tb_switch *sw = tb_tunnel_test_alloc_sw(test, NULL, 0);
+	struct tb_port *lane = &sw->ports[1];
+	struct tb_path *path;
+
+	path = kunit_kzalloc(test, struct_size(path, hops, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, path);
+	path->path_length = 1;
+	path->hops[0].in_port = lane;
+	path->hops[0].out_port = &sw->ports[4];
+
+	/* Without credit_allocation: dma_credits must not leak. */
+	sw->credit_allocation = false;
+	lane->dma_credits = 0;
+	KUNIT_ASSERT_EQ(test, tb_dma_init_rx_path(path, 14), 0);
+	KUNIT_EXPECT_EQ(test, lane->dma_credits, 0U);
+	tb_dma_destroy_path(path);
+	KUNIT_EXPECT_EQ(test, lane->dma_credits, 0U);
+
+	/* With credit_allocation: increment and release must balance to zero. */
+	sw->credit_allocation = true;
+	lane->dma_credits = 0;
+	KUNIT_ASSERT_EQ(test, tb_dma_init_rx_path(path, 14), 0);
+	KUNIT_EXPECT_EQ(test, lane->dma_credits, 14U);
+	tb_dma_destroy_path(path);
+	KUNIT_EXPECT_EQ(test, lane->dma_credits, 0U);
+}
+
+struct tb_tunnel_test_act_state {
+	unsigned int pre_calls;
+	unsigned int act_calls;
+	unsigned int post_calls;
+};
+
+static struct tb_tunnel_test_act_state *tb_tunnel_test_act_ctx;
+
+static int tb_tunnel_test_fail_pre_activate(struct tb_tunnel *tunnel)
+{
+	tb_tunnel_test_act_ctx->pre_calls++;
+	return -EIO;
+}
+
+static int tb_tunnel_test_activate_cb(struct tb_tunnel *tunnel, bool active)
+{
+	tb_tunnel_test_act_ctx->act_calls++;
+	return 0;
+}
+
+static void tb_tunnel_test_post_deactivate_cb(struct tb_tunnel *tunnel)
+{
+	tb_tunnel_test_act_ctx->post_calls++;
+}
+
+static void tb_tunnel_test_pre_activate_failure_unwinds(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "tb_tunnel_act_test");
+	struct tb_tunnel_test_act_state st = {};
+	struct tb_nhi *nhi;
+	struct tb *tb;
+	struct tb_switch *sw;
+	struct tb_tunnel *tunnel;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	nhi->dev = dev;
+	tb->nhi = nhi;
+
+	sw = tb_tunnel_test_alloc_sw(test, tb, 0);
+	tunnel = kunit_kzalloc(test, struct_size(tunnel, paths, 0), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tunnel);
+	tunnel->tb = tb;
+	tunnel->type = TB_TUNNEL_DP;
+	tunnel->src_port = &sw->ports[2];
+	tunnel->dst_port = &sw->ports[3];
+	tunnel->pre_activate = tb_tunnel_test_fail_pre_activate;
+	tunnel->activate = tb_tunnel_test_activate_cb;
+	tunnel->post_deactivate = tb_tunnel_test_post_deactivate_cb;
+
+	tb_tunnel_test_act_ctx = &st;
+	KUNIT_EXPECT_EQ(test, tb_tunnel_activate(tunnel), -EIO);
+	KUNIT_EXPECT_EQ(test, tunnel->state, TB_TUNNEL_INACTIVE);
+	KUNIT_EXPECT_EQ(test, st.pre_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.post_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.act_calls, 0U);
+	tb_tunnel_test_act_ctx = NULL;
+}
+
+static struct kunit_case tb_tunnel_test_cases[] = {
+	KUNIT_CASE(tb_tunnel_test_usable_credits_underflow),
+	KUNIT_CASE(tb_tunnel_test_dp_video_credits_and_alloc),
+	KUNIT_CASE(tb_tunnel_test_dma_rx_credits_balanced),
+	KUNIT_CASE(tb_tunnel_test_pre_activate_failure_unwinds),
+	{ }
+};
+
+static struct kunit_suite tb_tunnel_test_suite = {
+	.name = "thunderbolt_tunnel",
+	.test_cases = tb_tunnel_test_cases,
+};
+
+kunit_test_suite(tb_tunnel_test_suite);
+#endif

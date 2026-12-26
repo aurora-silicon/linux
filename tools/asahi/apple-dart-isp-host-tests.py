@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise production T6050 ISP host DART runtime restore and managed links.
 
-Verifies two properties against the actual functions in drivers/iommu/apple-dart.c:
+Verifies two properties against the actual functions in drivers/iommu/apple-dart-core.c:
 1. Runtime power-off restore (apple_dart_isp_host_reset / _restore / _retained)
    restores host SIDs (0, 1, 6, 7, 10, 11, 12), their TCR/TTBRs, and error masks
    while preserving non-host / secure core SIDs (4, 5, 8, 9) in ENABLE_STREAMS,
@@ -23,6 +23,10 @@ import resource
 import subprocess
 import sys
 import tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apple_dart_source import dart_source  # noqa: E402
 
 
 def extract_define(source, name):
@@ -576,7 +580,7 @@ def build_and_run(tmp, name, code):
 def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     root = Path(__file__).resolve().parents[2]
-    dart_src = (root / "drivers/iommu/apple-dart.c").read_text()
+    dart_src = dart_source(root=root)
 
     defines = "\n".join(extract_define(dart_src, name) for name in CONSTANTS)
     bodies = "\n".join(extract_function(dart_src, name) for name in FUNCTIONS)

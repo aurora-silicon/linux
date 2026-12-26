@@ -72,10 +72,15 @@ impl Queue {
         let mut through = [Through::Nothing; RENDER_PAIRS_MAX];
         if let Some(target) = ring::render_target(cmd) {
             let dep_class = m5_dependency_class(self.spec.is_m5_family());
+            let retired_pairs = self.render_retired(g);
             for (pair, (dep, at)) in comp_prior_render.iter_mut()
                 .zip(through.iter_mut()).enumerate() {
                 if self.render_busy(g, pair) {
-                    *at = g.render_log.through(target, pair);
+                    let found = g.render_log.through(target, pair);
+                    if let Through::At(m) = found {
+                        if m.stamp <= retired_pairs[pair] { continue; }
+                    }
+                    *at = found;
                     *dep = fs_kick_through(g.last_fs_kick[pair], *at)
                         .map(|(fqid, fts)| (fqid, fts, dep_class));
                 }
@@ -127,6 +132,7 @@ impl Queue {
         let parent_pipelined = parent_ts == 0 || parent_retired;
         sc.submitted = sc.submitted.wrapping_add(1);
         sc.pool_used = true;
+        if let Some(p) = sc.grown_pool.as_mut() { p.fl_gen = sc.fl_gen; }
         let pub_now = shim::coarse_now_ns();
         sc.comp_last_pub_ns = pub_now;
         self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
@@ -670,6 +676,7 @@ impl Queue {
         let pass_seq = (kick_ts & 0xff) as u8;
         sr.submitted = sr.submitted.wrapping_add(1);
         sr.plan_pool_used = true;
+        if let Some(p) = sr.plan_pool.as_mut() { p.fl_gen = sr.fl_gen; }
         sr.plan_pool_last_pub_ns = pub_now;
         let wn_off = 0x4000 + wn_idx * 0x100;
         let kick_record_va = sr.ctx.va() + wn_off as u64;
@@ -700,7 +707,7 @@ impl Queue {
             m5_same_pair_order(
                 ordinal, prev_ts, fragment_busy, cmd.render.ta_prior_render,
                 cmd.render.frag_prior_render, hazards[rend_pair].is_some(), ta_log_through,
-                frag_log_through,
+                frag_log_through, rend_slot.retired_lockless(),
             )
         } else {
             M5SamePairOrder {
@@ -779,13 +786,16 @@ impl Queue {
                 SKSM_PB_FIRST_SCENE + ((ordinal as usize) % (SKSM_PB_SCENES - SKSM_PB_FIRST_SCENE))
             } else { SKSM_PB_FIRST_SCENE + rslot };
             let scene_table_off: usize = if is_m5 { 0x400 } else { 0x38000 };
-            let scene_off = scene_table_off + scene_idx * 0x80;
-            // SAFETY: `scene_off + 0x80` and `0x0c` lie inside `pb_graph`.
+            let scene_off = scene_table_off + scene_idx * cmd::SKSM_PB_SCENE_BYTES;
+            // SAFETY: `scene_off + SKSM_PB_SCENE_BYTES` and `0x0c` lie inside `pb_graph`,
+            // and `scene_idx` is retired and exclusively owned until ring publication.
             unsafe {
-                core::ptr::write_volatile(sr.pb_graph.cpu.add(scene_off + 0x48).cast::<u32>(), 0);
-                core::ptr::copy_nonoverlapping(
-                    1u64.to_le_bytes().as_ptr(), sr.pb_graph.cpu.add(scene_off + 0x4c), 8,
-                );
+                let scene = &mut *sr
+                    .pb_graph
+                    .cpu
+                    .add(scene_off)
+                    .cast::<[u8; cmd::SKSM_PB_SCENE_BYTES]>();
+                cmd::reset_sksm_pb_scene(scene, 1);
                 core::ptr::write_volatile(sr.pb_graph.cpu.add(0x0c).cast::<u32>(), sr.pb_slot.to_le());
             }
             let scene_va = pb_va + (scene_off as u64);
@@ -1405,6 +1415,70 @@ impl Queue {
             self.render_stamp_slot.retired_lockless(),
             g.render_sibling.as_ref().map_or(u64::MAX, |sib| sib.slot.retired_lockless()),
         ]
+    }
+    #[inline(never)]
+    pub(super) fn g17p_missing_kick_wait(
+        &self, g: &QueueInner, cmd: &DecodedCmd, is_compute: bool, rend_pair: usize,
+    ) -> Option<Fence> {
+        if is_compute {
+            let target = ring::render_target(cmd)?;
+            for pair in 0..self.render_pairs {
+                let slot = match pair {
+                    0 => &self.render_stamp_slot,
+                    _ => match g.render_sibling.as_ref() {
+                        Some(sib) => &sib.slot,
+                        None => continue,
+                    },
+                };
+                if g.last_fs_kick[pair].is_some() && !slot.has_recovery_cancelled() {
+                    continue;
+                }
+                if !self.render_busy(g, pair) {
+                    continue;
+                }
+                let through = g.render_log.through(target, pair);
+                if let Some(f) = g17p_uncovered_render_fence(slot, g.last_fs_kick[pair], through) {
+                    return Some(f);
+                }
+            }
+            return None;
+        }
+        let (ta, frag) = ring::render_compute_targets(cmd);
+        if let Some(target) = ta.max(frag) {
+            if (g.last_comp_kick[0].is_none() || self.stamp_slot.has_recovery_cancelled())
+                && self.stamp_slot.in_flight() > 0
+            {
+                let through = g.comp_log.through(target, 0);
+                if let Some(f) =
+                    g17p_uncovered_compute_fence(&self.stamp_slot, g.last_comp_kick[0], through)
+                {
+                    return Some(f);
+                }
+            }
+        }
+        if self.render_pairs > 1 {
+            let other_pair = 1 - rend_pair;
+            let prefix = render_prefix_target(cmd);
+            if prefix != 0 {
+                let slot = match other_pair {
+                    0 => Some(&self.render_stamp_slot),
+                    _ => g.render_sibling.as_ref().map(|sib| &sib.slot),
+                };
+                if let Some(slot) = slot {
+                    if (g.last_fs_kick[other_pair].is_none() || slot.has_recovery_cancelled())
+                        && self.render_busy(g, other_pair)
+                    {
+                        let through = g.render_log.through(prefix, other_pair);
+                        if let Some(f) =
+                            g17p_uncovered_render_fence(slot, g.last_fs_kick[other_pair], through)
+                        {
+                            return Some(f);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
     pub(super) fn keep_surviving_kicks(&self, g: &mut QueueInner) {
         let QueueInner { last_comp_kick, last_fs_kick, sksm_siblings, render_sibling, .. } = g;

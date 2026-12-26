@@ -264,6 +264,71 @@ fn ct817_rearms_if_active_across_sleep_and_backoff_expires() {
     assert_eq!(s.check_backoff(0), None);
     assert!(s.failed_until.is_none());
 }
+
+#[test]
+fn parked_stream_never_arms_stop_retry() {
+    let mut s = Stream::<u64>::new();
+    s.parked = true;
+    s.run_state = RunState::Unknown;
+    assert!(!s.arm_stop_retry(5_000));
+    assert_eq!(s.direct_until, None);
+
+    s.run_state = RunState::Running;
+    assert!(!s.arm_stop_retry(5_000));
+    assert_eq!(s.direct_until, None);
+
+    s.parked = false;
+    assert!(s.arm_stop_retry(5_000));
+    assert_eq!(s.direct_until, Some(5_000));
+}
+
+#[test]
+fn calibration_retry_window_and_post_probe_load_transitions() {
+    let io = MockAlsIo::new();
+    let mut s = Stream::<u64>::new();
+    assert_eq!(s.probe_with(&io), Ok(()));
+    io.take_ops();
+
+    // First lookup window is admitted immediately and records the deadline.
+    assert!(s.take_cal_retry(0, 5_000));
+    assert_eq!(s.cal_retry_after, Some(5_000));
+    // Subsequent checks within the window are rate-limited.
+    assert!(!s.take_cal_retry(2_500, 7_500));
+    assert_eq!(s.cal_retry_after, Some(5_000));
+    // Expiry admits the next lookup and advances the deadline.
+    assert!(s.take_cal_retry(0, 10_000));
+    assert_eq!(s.cal_retry_after, Some(10_000));
+
+    // Loading calibration while stopped marks calibrated=false without an extra Stop.
+    s.calibration_loaded_with(&io);
+    assert!(!s.calibrated);
+    assert!(io.take_ops().is_empty());
+    assert_eq!(s.run_state, RunState::Stopped);
+
+    // Loading calibration while running stops reports first so sync_with sends
+    // Calibrate before Start.
+    s.direct_readers = 1;
+    assert_eq!(s.sync_with(&io, || {}), Ok(()));
+    assert_eq!(io.take_ops(), vec![Op::Calibrate, Op::Start]);
+    assert_eq!(s.run_state, RunState::Running);
+
+    s.calibration_loaded_with(&io);
+    assert!(!s.calibrated);
+    assert_eq!(s.run_state, RunState::Stopped);
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+    assert_eq!(s.sync_with(&io, || {}), Ok(()));
+    assert_eq!(io.take_ops(), vec![Op::Calibrate, Op::Start]);
+
+    // A failed stop during calibration_loaded_with leaves Unknown so sync_with
+    // still sends Calibrate before reasserting Start.
+    io.stop_results.borrow_mut().push_back(Err(ETIMEDOUT));
+    s.calibration_loaded_with(&io);
+    assert!(!s.calibrated);
+    assert_eq!(s.run_state, RunState::Unknown);
+    assert_eq!(io.take_ops(), vec![Op::Stop]);
+    assert_eq!(s.sync_with(&io, || {}), Ok(()));
+    assert_eq!(io.take_ops(), vec![Op::Calibrate, Op::Start]);
+}
 ''',
     ]
     with tempfile.TemporaryDirectory(prefix="aop-als-") as tmp:

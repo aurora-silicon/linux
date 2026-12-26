@@ -10,8 +10,11 @@
 /dts-v1/;
 
 #include "t8122.dtsi"
+#include "t8122-aurora.dtsi"
 #include "t8122-usbpd-i2c.dtsi"
+#include "t8122-usbpd-i2c-aurora.dtsi"
 #include "t8122-jxxx.dtsi"
+#include "t8122-jxxx-aurora.dtsi"
 #include "t8122-j613-qspi.dtsi"
 #include <dt-bindings/leds/common.h>
 

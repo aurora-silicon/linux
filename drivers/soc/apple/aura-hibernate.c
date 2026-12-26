@@ -564,6 +564,32 @@ static bool __init aura_reservation_is_ram(const struct device_node *np, phys_ad
 		memblock_is_map_memory(PAGE_ALIGN(start));
 }
 
+/*
+ * Refuses images from before user space can run. aura_hibernate_init() lifts the refusal later in
+ * the boot, once it has found a fixed layout and listed the ranges to keep out of the image.
+ */
+static int __init aura_hibernate_block_init(void)
+{
+	struct device_node *handoff;
+
+	if (!of_machine_is_compatible("apple,arm-platform"))
+		return 0;
+
+	/*
+	 * A restored image cannot adopt the new boot's live SEP session.
+	 * Rebinding from the saved tree would register a second time. Keep
+	 * both image creation and restore closed even with a fixed layout.
+	 */
+	handoff = of_find_node_by_path("/chosen/aurora,sep-handoff");
+	aura_sep_handoff = !!handoff;
+	of_node_put(handoff);
+	hibernation_set_platform_check(aura_hibernate_blocked, aura_sep_handoff ?
+			"the boot loader has already registered the SEP session" :
+			"coprocessor firmware state is not restored from an image");
+	return 0;
+}
+early_initcall(aura_hibernate_block_init);
+
 static int __init aura_hibernate_init(void)
 {
 	unsigned long kstart = PFN_DOWN(__pa_symbol(_text)), kend = PFN_UP(__pa_symbol(_end));
@@ -576,17 +602,6 @@ static int __init aura_hibernate_init(void)
 	if (!of_machine_is_compatible("apple,arm-platform"))
 		return 0;
 
-	/*
-	 * A restored image cannot adopt the new boot's live SEP session.
-	 * Rebinding from the saved tree would register a second time. Keep
-	 * both image creation and restore closed even with a fixed layout.
-	 */
-	child = of_find_node_by_path("/chosen/aurora,sep-handoff");
-	aura_sep_handoff = !!child;
-	of_node_put(child);
-	hibernation_set_platform_check(aura_hibernate_blocked, aura_sep_handoff ?
-			"the boot loader has already registered the SEP session" :
-			"coprocessor firmware state is not restored from an image");
 	arm64_hibernate_set_platform(&aura_hibernate_platform);
 
 	/* Only a boot loader that keeps the layout fixed publishes it. */

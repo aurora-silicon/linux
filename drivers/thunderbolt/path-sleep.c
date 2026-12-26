@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Included by path.c. Preserve reservations while the routers lose power. */
+/* Preserve path reservations while the routers lose power. */
+#include <linux/slab.h>
+
+#include "nhi.h"
+#include "tb.h"
+
 int tb_path_sleep_prepare(struct tb_path *path)
 {
 	if (!path->activated || path->sleep_hops || path->path_length <= 0 ||

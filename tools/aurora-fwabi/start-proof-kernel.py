@@ -925,7 +925,7 @@ class Proof:
         (ASAHI + "g15/hw/t6031.rs", "t6034"): "asahi has no agx-t6034 match; aurora drives it",
         (ASAHI + "m3/m3_thermal_policy.rs", "t6031"):
             "other chips need no thermal zone before the GPU starts: nothing is refused",
-        ("drivers/iommu/apple-dart.c", "t6022"):
+        ("drivers/iommu/apple-dart-core.c", "t6022"):
             "for older trees without apple,dma-offset; every T6022 PCIe-C DART has it",
         ("drivers/pmdomain/apple/pmp-report.c", "t6002"):
             "the GPU activity request, called by asahi only: a power hint, not a start condition",

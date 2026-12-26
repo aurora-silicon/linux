@@ -36,8 +36,9 @@ pub(crate) fn compute_channel(
     fans_out: bool, chans: &[(usize, u64)], can_add: bool,
 ) -> Option<usize> {
     if !fans_out || chans.first().is_none_or(|c| c.0 == 0) { return Some(0); }
-    if chans.iter().map(|c| c.0).sum::<usize>() < SIBLING_MIN_IN_FLIGHT { return Some(0); }
-    if can_add && chans.iter().all(|c| c.0 > 0) { return None; }
+    if can_add && chans.iter().all(|c| c.0 > 0) {
+        return (chans.iter().map(|c| c.0).sum::<usize>() < SIBLING_MIN_IN_FLIGHT).then_some(0);
+    }
     chans.iter().enumerate().min_by_key(|&(i, c)| (c.0, c.1, i)).map(|(i, _)| i)
 }
 
@@ -212,7 +213,7 @@ pub(crate) fn hal200_ta_fs_wait(
 // M5 TA-over-3D hazard: dependent passes must gate TA on prior 3D (class 2) even on same pair.
 pub(crate) fn m5_same_pair_order(
     ordinal: u64, prev_ts: u64, prev_in_flight: bool, ta_prior_render: u64, frag_prior_render: u64,
-    same_pair_hazard: bool, ta_log_through: Through, frag_log_through: Through,
+    same_pair_hazard: bool, ta_log_through: Through, frag_log_through: Through, retired: u64,
 ) -> M5SamePairOrder {
     if ordinal == 0 || prev_ts == 0 {
         return M5SamePairOrder {
@@ -224,7 +225,9 @@ pub(crate) fn m5_same_pair_order(
         0 => None,
         1 => Some(prev_ts),
         _ => match ta_log_through {
-            Through::Nothing => None, Through::At(m) => Some(prev_ts.min(m.kick)),
+            Through::Nothing => None,
+            Through::At(m) if m.stamp <= retired => None,
+            Through::At(m) => Some(prev_ts.min(m.kick)),
             Through::Newest => Some(prev_ts),
         },
     };
@@ -232,7 +235,9 @@ pub(crate) fn m5_same_pair_order(
             0 => false,
             1 => true,
             _ => match frag_log_through {
-                Through::Nothing => false, Through::Newest => true,
+                Through::Nothing => false,
+                Through::Newest => true,
+                Through::At(m) if m.stamp <= retired => false,
                 Through::At(m) => m.kick >= prev_ts || prev_in_flight,
             },
         };
@@ -758,11 +763,94 @@ pub(crate) fn surviving_kick(last: Option<(u32, u64)>, kept: Option<u64>) -> Opt
     last.zip(kept).map(|((qid, _), ts)| (qid, ts))
 }
 
-pub(crate) fn next_wait(
-    gate: &mut Option<Fence>, waits: &mut KVec<Fence>, failed: &mut bool,
+pub(crate) fn g17p_uncovered_render_fence(
+    slot: &StampSlot, last_kick: Option<(u32, u64)>, through: Through,
+) -> Option<Fence> {
+    match through {
+        Through::Nothing => None,
+        Through::At(m) => {
+            if last_kick.is_some_and(|(_, ts)| ts >= m.kick)
+                && !slot.has_recovery_cancelled_through(m.stamp)
+            {
+                return None;
+            }
+            slot.pending_fence(m.stamp)
+        }
+        Through::Newest => {
+            if last_kick.is_some() && !slot.has_recovery_cancelled() {
+                return None;
+            }
+            slot.latest_pending()
+        }
+    }
+}
+
+pub(crate) fn g17p_uncovered_compute_fence(
+    slot: &StampSlot, last_kick: Option<(u32, u64)>, through: CompThrough,
+) -> Option<Fence> {
+    match through {
+        CompThrough::Nothing => None,
+        CompThrough::At(m) => {
+            if last_kick.is_some_and(|(_, ts)| ts >= m.kick)
+                && !slot.has_recovery_cancelled_through(m.stamp)
+            {
+                return None;
+            }
+            slot.pending_fence(m.stamp)
+        }
+        CompThrough::Newest => {
+            if last_kick.is_some() && !slot.has_recovery_cancelled() {
+                return None;
+            }
+            slot.latest_pending()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum G17pWaitAction {
+    Watch,
+    PollLater,
+    FailKeptCompute,
+    FailCancelledDrain,
+}
+
+pub(crate) fn g17p_wait_action(
+    waiting_drain: bool, live_uncovered: bool, kept_compute: bool, now: u64, kept_at: u64,
+    drain_since: &mut u64,
+) -> G17pWaitAction {
+    if kept_compute {
+        *drain_since = 0;
+        return if now.saturating_sub(kept_at) < KEPT_COMPUTE_NS {
+            G17pWaitAction::PollLater
+        } else {
+            G17pWaitAction::FailKeptCompute
+        };
+    }
+    if !waiting_drain || live_uncovered {
+        *drain_since = 0;
+        return G17pWaitAction::Watch;
+    }
+    if *drain_since == 0 || *drain_since < kept_at {
+        *drain_since = now;
+        return G17pWaitAction::PollLater;
+    }
+    if now.saturating_sub(*drain_since) < KEPT_COMPUTE_NS {
+        G17pWaitAction::PollLater
+    } else {
+        *drain_since = 0;
+        G17pWaitAction::FailCancelledDrain
+    }
+}
+
+pub(crate) fn next_wait_gated(
+    gate: &mut Option<Fence>, gate_fails: bool, waits: &mut KVec<Fence>, failed: &mut bool,
 ) -> Option<Fence> {
     if let Some(f) = gate.as_ref() {
         if !shim::fence_is_signaled(f.raw()) { return Some(f.clone()); }
+        if gate_fails {
+            *failed |= shim::fence_error(f.raw()) < 0;
+        }
         *gate = None;
     }
     while let Some(f) = waits.last() {
@@ -771,4 +859,10 @@ pub(crate) fn next_wait(
         waits.pop();
     }
     None
+}
+
+pub(crate) fn next_wait(
+    gate: &mut Option<Fence>, waits: &mut KVec<Fence>, failed: &mut bool,
+) -> Option<Fence> {
+    next_wait_gated(gate, false, waits, failed)
 }

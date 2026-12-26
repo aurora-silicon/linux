@@ -827,7 +827,8 @@ static void apple_sleep_test_t6040_gp_port_stop(struct kunit *test)
 						 SLEEP_PCIE_PORT_LINKSTS_L2;
 	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
 	port[APCIE_PORT_PERST / sizeof(u32)] = 1;
-	*phy = APCIE_PORT_PHY_REFCLKCGEN | APCIE_PORT_PHY_EN0 | APCIE_PORT_PHY_EN1;
+	*phy = APCIE_PHY_CTRL_CLK0REQ | APCIE_PORT_PHY_REFCLKCGEN |
+	       APCIE_PORT_PHY_EN0 | APCIE_PORT_PHY_EN1;
 	gp_pins[4] = orig_pin;
 	pins_saved[4] = orig_pin;
 
@@ -841,15 +842,18 @@ static void apple_sleep_test_t6040_gp_port_stop(struct kunit *test)
 	/* 2. Active link without L2 status triggers the L2 poll timeout. */
 	ts->poll_timeouts = 0;
 	port[APCIE_PORT_LINKSTS / sizeof(u32)] = APCIE_PORT_LINKSTS_UP;
+	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
 	gp_pins[4] = orig_pin;
 	pins_saved[4] = orig_pin;
-	*phy = APCIE_PORT_PHY_REFCLKCGEN;
+	*phy = APCIE_PHY_CTRL_CLK0REQ | APCIE_PORT_PHY_REFCLKCGEN;
 	t6040_gp_port_stop(ts, 0);
 	KUNIT_EXPECT_EQ(test, ts->poll_timeouts, 2U);
 
 	/* 3. Non-AP pinctrl or skipped pin must not overwrite core->pins_saved. */
 	ts->gp_perst_on_ap = false;
 	port[APCIE_PORT_LINKSTS / sizeof(u32)] = 0;
+	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
+	*phy = APCIE_PHY_CTRL_CLK0REQ;
 	gp_pins[4] = orig_pin;
 	pins_saved[4] = orig_pin;
 	t6040_gp_port_stop(ts, 0);
@@ -858,6 +862,8 @@ static void apple_sleep_test_t6040_gp_port_stop(struct kunit *test)
 
 	ts->gp_perst_on_ap = true;
 	set_bit(4, pins_skip);
+	port[APCIE_PORT_APPCLK / sizeof(u32)] = APCIE_PORT_APPCLK_EN;
+	*phy = APCIE_PHY_CTRL_CLK0REQ;
 	gp_pins[4] = orig_pin;
 	pins_saved[4] = orig_pin;
 	t6040_gp_port_stop(ts, 0);
@@ -4253,6 +4259,119 @@ static void apple_sleep_test_panel_late_handoff(struct kunit *test)
 }
 #endif
 
+static void apple_sleep_test_t6040_gp_port_active(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, t6040_gp_port_active(APCIE_PHY_CTRL_CLK0REQ,
+						     APCIE_PORT_APPCLK_EN));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(0, 0));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(APCIE_PHY_CTRL_RESET, 0));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(0, APCIE_PORT_APPCLK_EN));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(APCIE_PHY_CTRL_CLK0REQ, 0));
+	KUNIT_EXPECT_TRUE(test, t6040_gp_port_expect_ready(APCIE_PORT_PERST_OFF));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_expect_ready(0));
+	KUNIT_EXPECT_FALSE(test, t6040_gp_port_expect_ready(BIT(16)));
+}
+
+struct apple_sleep_test_t8112_acc_state {
+	void __iomem *acc[2];
+	u64 acc_saved[2][ARRAY_SIZE(t8112_acc_regs)];
+	bool acc_saved_valid;
+};
+
+static void apple_sleep_test_t8112_acc_cleanup(void *data)
+{
+	struct apple_sleep_test_t8112_acc_state *st = data;
+
+	memcpy(t8112.acc, st->acc, sizeof(t8112.acc));
+	memcpy(t8112.acc_saved, st->acc_saved, sizeof(t8112.acc_saved));
+	t8112.acc_saved_valid = st->acc_saved_valid;
+}
+
+/*
+ * T8112 deep sleep loses bootloader-programmed E/P CPU complex ACC registers
+ * (notably P-cluster APSC snooze at +0x000f8 BIT(40), whose loss stalls
+ * ps_ane_base at 0x30f while P-CPM power-gates). Verify save/restore skips
+ * P-only offsets on E, restores all saved registers on wake, skips any cluster
+ * whose wake poll failed, and clears acc_saved_valid after one restore.
+ */
+static void apple_sleep_test_t8112_acc_restore(struct kunit *test)
+{
+	struct apple_sleep_test_t8112_acc_state *st;
+	struct apple_sleep *s;
+	u8 *fake_acc[2];
+	unsigned int c, i;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+
+	memcpy(st->acc, t8112.acc, sizeof(t8112.acc));
+	memcpy(st->acc_saved, t8112.acc_saved, sizeof(t8112.acc_saved));
+	st->acc_saved_valid = t8112.acc_saved_valid;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_t8112_acc_cleanup, st), 0);
+
+	for (c = 0; c < 2; c++) {
+		fake_acc[c] = kunit_kzalloc(test, T8112_ACC_LEN, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, fake_acc[c]);
+		t8112.acc[c] = (void __iomem *)fake_acc[c];
+	}
+
+	/* Seed distinct boot values (including sentinel in E's p_only slots). */
+	for (c = 0; c < 2; c++) {
+		for (i = 0; i < ARRAY_SIZE(t8112_acc_regs); i++) {
+			u64 val = (t8112_acc_regs[i].p_only && !c) ?
+				  0xdeadbeefcafebabeULL :
+				  (BIT_ULL(40) | ((u64)(c + 1) << 32) | t8112_acc_regs[i].off);
+
+			*(u64 *)(fake_acc[c] + t8112_acc_regs[i].off) = val;
+		}
+	}
+
+	t8112_acc_save();
+	KUNIT_EXPECT_TRUE(test, t8112.acc_saved_valid);
+
+	/* Simulate hardware reset wiping cluster registers across deep sleep. */
+	for (c = 0; c < 2; c++) {
+		for (i = 0; i < ARRAY_SIZE(t8112_acc_regs); i++) {
+			if (t8112_acc_regs[i].p_only && !c)
+				continue;
+			*(u64 *)(fake_acc[c] + t8112_acc_regs[i].off) = 0;
+		}
+	}
+
+	t8112_acc_restore(s);
+	KUNIT_EXPECT_FALSE(test, t8112.acc_saved_valid);
+
+	for (c = 0; c < 2; c++) {
+		for (i = 0; i < ARRAY_SIZE(t8112_acc_regs); i++) {
+			u64 expected = (t8112_acc_regs[i].p_only && !c) ?
+				       0xdeadbeefcafebabeULL :
+				       (BIT_ULL(40) | ((u64)(c + 1) << 32) |
+					t8112_acc_regs[i].off);
+
+			KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[c] + t8112_acc_regs[i].off),
+					expected);
+		}
+	}
+
+	/* Second restore without a new save must be a no-op. */
+	*(u64 *)(fake_acc[1] + 0x000f8) = 0x1234ULL;
+	t8112_acc_restore(s);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + 0x000f8), 0x1234ULL);
+
+	/* If P-cluster failed to come back on, skip P-cluster writes completely. */
+	t8112_acc_save();
+	*(u64 *)(fake_acc[0] + 0x000f8) = 0;
+	*(u64 *)(fake_acc[1] + 0x000f8) = 0x5678ULL;
+	s->cluster_p_ret = -ETIMEDOUT;
+	t8112_acc_restore(s);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[0] + 0x000f8),
+			BIT_ULL(40) | BIT_ULL(32) | 0x000f8ULL);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + 0x000f8), 0x5678ULL);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -4275,6 +4394,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_panel_late_handoff),
 #endif
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
+	KUNIT_CASE(apple_sleep_test_t8112_acc_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
 	KUNIT_CASE(apple_sleep_test_t6020_ans),
 	KUNIT_CASE(apple_sleep_test_t8103_pmp_stopped),
@@ -4324,6 +4444,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_driver_veto),
 	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
 	KUNIT_CASE(apple_sleep_test_t8142_alarm),
+	KUNIT_CASE(apple_sleep_test_t6040_gp_port_active),
 	{}
 };
 

@@ -124,16 +124,19 @@ static int brcmf_fweh_call_event_handler(struct brcmf_pub *drvr,
  * brcmf_fweh_handle_if_event() - handle IF event.
  *
  * @drvr: driver information object.
+ * @fwcode: raw firmware event code.
  * @emsg: event message object.
  * @data: event object.
  */
 static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
+				       u32 fwcode,
 				       struct brcmf_event_msg *emsg,
 				       void *data)
 {
 	struct brcmf_if_event *ifevent = data;
 	struct brcmf_if *ifp;
 	bool is_p2pdev;
+	bool armed = false;
 
 	if (emsg->datalen < sizeof(*ifevent)) {
 		bphy_err(drvr, "short IF event: %u\n", emsg->datalen);
@@ -178,17 +181,28 @@ static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
 			return;
 		if (!is_p2pdev)
 			brcmf_proto_add_if(drvr, ifp);
-		if (drvr->fweh->num_event_codes <= BRCMF_E_IF ||
-		    !drvr->fweh->evt_handler[BRCMF_E_IF])
-			if (brcmf_net_attach(ifp, false) < 0)
+		if (ifp->ndev &&
+		    (drvr->fweh->num_event_codes <= fwcode ||
+		     !drvr->fweh->evt_handler[fwcode])) {
+			if (brcmf_net_attach(ifp, false) < 0) {
+				if (!is_p2pdev)
+					brcmf_proto_del_if(drvr, ifp);
+				free_netdev(ifp->ndev);
 				return;
+			}
+		}
 	}
 
 	if (ifp && ifevent->action == BRCMF_E_IF_CHANGE)
 		brcmf_proto_reset_if(drvr, ifp);
 
-	brcmf_fweh_call_event_handler(drvr, ifp, emsg->event_code, emsg,
-				      data);
+	/* Snapshot whether a waiter owns IF_DEL teardown before the handler
+	 * wakes it and lets it disarm the event and free @ifp.
+	 */
+	if (ifp && ifevent->action == BRCMF_E_IF_DEL && drvr->config)
+		armed = brcmf_cfg80211_vif_event_armed(drvr->config);
+
+	brcmf_fweh_call_event_handler(drvr, ifp, fwcode, emsg, data);
 
 	/* The handler above establishes the vif <-> ifp linkage. Only then can
 	 * the AWDL netdev be registered, and only from here: this worker holds
@@ -197,12 +211,10 @@ static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
 	if (ifp && ifevent->action == BRCMF_E_IF_ADD)
 		brcmf_cfg80211_awdl_attach_pending(ifp);
 
-	if (ifp && ifevent->action == BRCMF_E_IF_DEL) {
-		bool armed = brcmf_cfg80211_vif_event_armed(drvr->config);
-
+	if (ifp && ifevent->action == BRCMF_E_IF_DEL && !armed &&
+	    drvr->iflist[ifevent->bsscfgidx] == ifp) {
 		/* Default handling in case no-one waits for this event */
-		if (!armed)
-			brcmf_remove_interface(ifp, false);
+		brcmf_remove_interface(ifp, false);
 	}
 }
 
@@ -327,6 +339,7 @@ static void brcmf_fweh_event_worker(struct work_struct *work)
 		emsg.datalen = be32_to_cpu(emsg_be->datalen);
 		memcpy(emsg.addr, emsg_be->addr, ETH_ALEN);
 		memcpy(emsg.ifname, emsg_be->ifname, sizeof(emsg.ifname));
+		emsg.ifname[sizeof(emsg.ifname) - 1] = '\0';
 		emsg.ifidx = emsg_be->ifidx;
 		emsg.bsscfgidx = emsg_be->bsscfgidx;
 
@@ -337,12 +350,13 @@ static void brcmf_fweh_event_worker(struct work_struct *work)
 				   "event payload, len=%d\n", emsg.datalen);
 
 		/* special handling of interface event */
-		if (event->code == BRCMF_E_IF) {
-			brcmf_fweh_handle_if_event(drvr, &emsg, event->data);
+		if (code == BRCMF_E_IF) {
+			brcmf_fweh_handle_if_event(drvr, event->code, &emsg,
+						   event->data);
 			goto event_free;
 		}
 
-		if (event->code == BRCMF_E_TDLS_PEER_EVENT)
+		if (code == BRCMF_E_TDLS_PEER_EVENT)
 			ifp = drvr->iflist[0];
 		else
 			ifp = drvr->iflist[emsg.bsscfgidx];
@@ -388,8 +402,11 @@ int brcmf_fweh_attach(struct brcmf_pub *drvr)
 
 	fweh->event_mask_len = DIV_ROUND_UP(fweh->num_event_codes, 8);
 	fweh->event_mask = kzalloc(fweh->event_mask_len, GFP_KERNEL);
-	if (!fweh->event_mask)
+	if (!fweh->event_mask) {
+		drvr->fweh = NULL;
+		kfree(fweh);
 		return -ENOMEM;
+	}
 
 	INIT_WORK(&fweh->event_work, brcmf_fweh_event_worker);
 	spin_lock_init(&fweh->evt_q_lock);
@@ -488,6 +505,7 @@ int brcmf_fweh_init_events(struct brcmf_if *ifp)
 	struct brcmf_eventmsgs_ext_le *eventmsgs = NULL;
 	size_t size = sizeof(*eventmsgs) + fweh->event_mask_len;
 	bool ext = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_EVENT_MSGS_EXT);
+	u32 if_fwcode;
 	u8 *mask;
 	int err;
 
@@ -521,9 +539,10 @@ int brcmf_fweh_init_events(struct brcmf_if *ifp)
 		  ext ? eventmsgs->len : fweh->event_mask_len);
 
 	/* want to handle IF event as well */
-	if (fweh->num_event_codes > BRCMF_E_IF) {
+	brcmf_fweh_map_event_code(fweh, BRCMF_E_IF, &if_fwcode);
+	if (fweh->num_event_codes > if_fwcode) {
 		brcmf_dbg(EVENT, "enable event IF\n");
-		setbit(mask, BRCMF_E_IF);
+		setbit(mask, if_fwcode);
 	}
 
 	if (ext) {
@@ -556,6 +575,7 @@ int brcmf_fweh_activate_events(struct brcmf_if *ifp)
 	struct brcmf_fweh_info *fweh = drvr->fweh;
 	struct brcmf_eventmsgs_ext_le *eventmsgs;
 	size_t size = sizeof(*eventmsgs) + fweh->event_mask_len;
+	u32 if_fwcode;
 	int i, err;
 
 	memset(fweh->event_mask, 0, fweh->event_mask_len);
@@ -571,9 +591,10 @@ int brcmf_fweh_activate_events(struct brcmf_if *ifp)
 	}
 
 	/* want to handle IF event as well */
-	if (fweh->num_event_codes > BRCMF_E_IF) {
+	brcmf_fweh_map_event_code(fweh, BRCMF_E_IF, &if_fwcode);
+	if (fweh->num_event_codes > if_fwcode) {
 		brcmf_dbg(EVENT, "enable event IF\n");
-		setbit(fweh->event_mask, BRCMF_E_IF);
+		setbit(fweh->event_mask, if_fwcode);
 	}
 
 	/* allow per-vendor method to activate firmware events */
@@ -621,6 +642,7 @@ void brcmf_fweh_process_event(struct brcmf_pub *drvr,
 			      u32 packet_len, gfp_t gfp)
 {
 	u32 fwevt_idx;
+	enum brcmf_fweh_event_code code;
 	struct brcmf_fweh_info *fweh = drvr->fweh;
 	struct brcmf_fweh_queue_item *event;
 	void *data;
@@ -637,14 +659,15 @@ void brcmf_fweh_process_event(struct brcmf_pub *drvr,
 	if (fwevt_idx >= fweh->num_event_codes)
 		return;
 
-	if (fwevt_idx != BRCMF_E_IF && !fweh->evt_handler[fwevt_idx])
+	brcmf_fweh_map_fwevt_code(fweh, fwevt_idx, &code);
+	if (code != BRCMF_E_IF && !fweh->evt_handler[fwevt_idx])
 		return;
 
 	if (datalen > BRCMF_DCMD_MAXLEN ||
 	    datalen > packet_len - sizeof(*event_packet))
 		return;
 
-	if (fwevt_idx == BRCMF_E_IF && datalen < sizeof(struct brcmf_if_event))
+	if (code == BRCMF_E_IF && datalen < sizeof(struct brcmf_if_event))
 		return;
 
 	event = kzalloc_flex(*event, data, datalen, gfp);
@@ -667,6 +690,7 @@ void brcmf_fweh_process_event(struct brcmf_pub *drvr,
 	!defined(MODULE)
 #include <kunit/test.h>
 #include <net/cfg80211.h>
+#include "common.h"
 
 #define BRCMF_FWEH_TEST_NUM_CODES	128
 
@@ -678,9 +702,19 @@ struct brcmf_fweh_test_ctx {
 	unsigned int handler_calls;
 	unsigned int sentinel_calls;
 	unsigned int activate_calls;
+	unsigned int add_if_calls;
+	unsigned int del_if_calls;
+	unsigned int reset_if_calls;
+	u32 last_event_code;
+	struct brcmf_if *last_ifp;
+	char last_ifname[IFNAMSIZ];
 	bool saw_link_bit;
 	bool saw_if_bit;
 	bool saw_auth_bit;
+	bool saw_mapped_if_bit;
+	u32 mapped_if_bit_idx;
+	bool disarm_and_free_on_event;
+	bool disarm_only_on_event;
 };
 
 static struct brcmf_fweh_test_ctx *brcmf_fweh_test_cur;
@@ -689,12 +723,55 @@ static void brcmf_fweh_test_noop_work(struct work_struct *work)
 {
 }
 
+static void brcmf_fweh_test_proto_add_if(struct brcmf_if *ifp)
+{
+	if (brcmf_fweh_test_cur)
+		brcmf_fweh_test_cur->add_if_calls++;
+}
+
+static void brcmf_fweh_test_proto_del_if(struct brcmf_if *ifp)
+{
+	if (brcmf_fweh_test_cur)
+		brcmf_fweh_test_cur->del_if_calls++;
+}
+
+static void brcmf_fweh_test_proto_reset_if(struct brcmf_if *ifp)
+{
+	if (brcmf_fweh_test_cur)
+		brcmf_fweh_test_cur->reset_if_calls++;
+}
+
 static int brcmf_fweh_test_handler(struct brcmf_if *ifp,
 				   const struct brcmf_event_msg *evtmsg,
 				   void *data)
 {
-	if (brcmf_fweh_test_cur)
+	if (brcmf_fweh_test_cur) {
 		brcmf_fweh_test_cur->handler_calls++;
+		brcmf_fweh_test_cur->last_event_code = evtmsg->event_code;
+		brcmf_fweh_test_cur->last_ifp = ifp;
+		memcpy(brcmf_fweh_test_cur->last_ifname, evtmsg->ifname,
+		       sizeof(brcmf_fweh_test_cur->last_ifname));
+	}
+	return 0;
+}
+
+static int brcmf_fweh_test_if_del_race_handler(struct brcmf_if *ifp,
+					       const struct brcmf_event_msg *evtmsg,
+					       void *data)
+{
+	struct brcmf_fweh_test_ctx *ctx = brcmf_fweh_test_cur;
+
+	if (!ctx)
+		return 0;
+
+	ctx->handler_calls++;
+	if (ctx->disarm_and_free_on_event) {
+		brcmf_cfg80211_arm_vif_event(ctx->drvr.config, NULL);
+		ctx->drvr.iflist[ifp->bsscfgidx] = NULL;
+		kfree(ifp);
+	} else if (ctx->disarm_only_on_event) {
+		brcmf_cfg80211_arm_vif_event(ctx->drvr.config, NULL);
+	}
 	return 0;
 }
 
@@ -719,6 +796,11 @@ static int brcmf_fweh_test_activate_events(struct brcmf_if *ifp)
 			isset(fweh->event_mask, BRCMF_E_IF);
 		brcmf_fweh_test_cur->saw_auth_bit =
 			isset(fweh->event_mask, BRCMF_E_AUTH);
+		if (brcmf_fweh_test_cur->mapped_if_bit_idx <
+		    fweh->num_event_codes)
+			brcmf_fweh_test_cur->saw_mapped_if_bit =
+				isset(fweh->event_mask,
+				      brcmf_fweh_test_cur->mapped_if_bit_idx);
 	}
 	return 0;
 }
@@ -822,7 +904,7 @@ static void brcmf_fweh_short_if_event_rejected_test(struct kunit *test)
 			0);
 	emsg.event_code = BRCMF_E_IF;
 	emsg.datalen = sizeof(struct brcmf_if_event) - 1;
-	brcmf_fweh_handle_if_event(&ctx->drvr, &emsg, &pkt.ifev);
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &pkt.ifev);
 	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 0U);
 }
 
@@ -918,12 +1000,270 @@ static void brcmf_fweh_short_packet_guard_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->fweh->event_q));
 }
 
+static void brcmf_fweh_if_del_armed_race_and_null_cfg_test(struct kunit *test)
+{
+	static const struct brcmf_bus_ops empty_bus_ops = {};
+	struct brcmf_fweh_test_ctx *ctx =
+		brcmf_fweh_test_setup(test, BRCMF_FWEH_TEST_NUM_CODES, 0);
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_cfg80211_vif *vif;
+	struct brcmf_proto *proto;
+	struct brcmf_bus *bus;
+	struct brcmf_if *ifp;
+	struct net_device *ndev;
+	struct brcmf_event_msg emsg = {
+		.event_code = BRCMF_E_IF,
+		.datalen = sizeof(struct brcmf_if_event),
+	};
+	struct brcmf_if_event ifev = {
+		.ifidx = 1,
+		.bsscfgidx = 1,
+		.action = BRCMF_E_IF_DEL,
+	};
+
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	vif = kunit_kzalloc(test, sizeof(*vif), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, vif);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+
+	spin_lock_init(&cfg->vif_event.vif_event_lock);
+	proto->del_if = brcmf_fweh_test_proto_del_if;
+	bus->ops = &empty_bus_ops;
+	ctx->drvr.config = cfg;
+	ctx->drvr.proto = proto;
+	ctx->drvr.bus_if = bus;
+
+	KUNIT_ASSERT_EQ(test,
+			brcmf_fweh_register(&ctx->drvr, BRCMF_E_IF,
+					    brcmf_fweh_test_if_del_race_handler),
+			0);
+
+	/*
+	 * Simulate a waiting del_vif caller that wakes inside the IF handler,
+	 * disarms vif_event, clears iflist[], and frees ifp before
+	 * brcmf_fweh_handle_if_event() resumes: must not UAF or call del_if.
+	 */
+	ifp = kzalloc_obj(*ifp);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+	ifp->drvr = &ctx->drvr;
+	ifp->bsscfgidx = 1;
+	ifp->ifidx = 1;
+	ctx->drvr.iflist[1] = ifp;
+	brcmf_cfg80211_arm_vif_event(cfg, vif);
+	ctx->disarm_and_free_on_event = true;
+
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 0U);
+	KUNIT_EXPECT_NULL(test, ctx->drvr.iflist[1]);
+
+	/*
+	 * Even if iflist[] still points at ifp when the waiter disarms,
+	 * snapshotting armed before the handler must prevent duplicate remove.
+	 */
+	ifp = kzalloc_obj(*ifp);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+	ifp->drvr = &ctx->drvr;
+	ifp->bsscfgidx = 1;
+	ifp->ifidx = 1;
+	ctx->drvr.iflist[1] = ifp;
+	brcmf_cfg80211_arm_vif_event(cfg, vif);
+	ctx->disarm_and_free_on_event = false;
+	ctx->disarm_only_on_event = true;
+
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->drvr.iflist[1], ifp);
+	ctx->drvr.iflist[1] = NULL;
+	kfree(ifp);
+
+	/*
+	 * NULL drvr->config on unsolicited IF_DEL must not dereference config
+	 * and must cleanly remove the netdev-backed interface.
+	 */
+	brcmf_fweh_unregister(&ctx->drvr, BRCMF_E_IF);
+	ctx->drvr.config = NULL;
+	ndev = alloc_netdev(sizeof(*ifp), "wlan%d", NET_NAME_UNKNOWN,
+			    ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	ifp = netdev_priv(ndev);
+	ifp->ndev = ndev;
+	ifp->drvr = &ctx->drvr;
+	ifp->bsscfgidx = 1;
+	ifp->ifidx = 1;
+	ctx->drvr.iflist[1] = ifp;
+	ctx->drvr.if2bss[1] = 1;
+
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
+	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 1U);
+	KUNIT_EXPECT_NULL(test, ctx->drvr.iflist[1]);
+	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[1], -1);
+}
+
+static void brcmf_fweh_ifname_nul_terminated_test(struct kunit *test)
+{
+	struct brcmf_fweh_test_ctx *ctx =
+		brcmf_fweh_test_setup(test, BRCMF_FWEH_TEST_NUM_CODES, 0);
+	struct brcmf_fweh_queue_item *ev;
+
+	KUNIT_ASSERT_EQ(test,
+			brcmf_fweh_register(&ctx->drvr, BRCMF_E_LINK,
+					    brcmf_fweh_test_handler),
+			0);
+
+	ev = kzalloc_flex(*ev, data, 0, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ev);
+	ev->code = BRCMF_E_LINK;
+	memset(ev->emsg.ifname, 'A', sizeof(ev->emsg.ifname));
+	list_add_tail(&ev->q, &ctx->fweh->event_q);
+
+	brcmf_fweh_event_worker(&ctx->fweh->event_work);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_ifname[IFNAMSIZ - 1], '\0');
+	KUNIT_EXPECT_EQ(test, strnlen(ctx->last_ifname, IFNAMSIZ),
+			(size_t)(IFNAMSIZ - 1));
+}
+
+static void brcmf_fweh_if_add_net_attach_fail_cleanup_test(struct kunit *test)
+{
+	struct brcmf_fweh_test_ctx *ctx =
+		brcmf_fweh_test_setup(test, BRCMF_FWEH_TEST_NUM_CODES, 0);
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_mp_device *settings;
+	struct brcmf_proto *proto;
+	struct brcmf_event_msg emsg = {
+		.event_code = BRCMF_E_IF,
+		.datalen = sizeof(struct brcmf_if_event),
+		.ifname = "bad/name",
+	};
+	struct brcmf_if_event ifev = {
+		.ifidx = 1,
+		.bsscfgidx = 2,
+		.action = BRCMF_E_IF_ADD,
+	};
+
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	settings = kunit_kzalloc(test, sizeof(*settings), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, settings);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+
+	wiphy_net_set(&ctx->wiphy, &init_net);
+	cfg->wiphy = &ctx->wiphy;
+	proto->add_if = brcmf_fweh_test_proto_add_if;
+	proto->del_if = brcmf_fweh_test_proto_del_if;
+	ctx->drvr.config = cfg;
+	ctx->drvr.settings = settings;
+	ctx->drvr.proto = proto;
+	ctx->drvr.if2bss[1] = -1;
+	eth_random_addr(emsg.addr);
+
+	brcmf_fweh_handle_if_event(&ctx->drvr, BRCMF_E_IF, &emsg, &ifev);
+	KUNIT_EXPECT_EQ(test, ctx->add_if_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->del_if_calls, 1U);
+	KUNIT_EXPECT_NULL(test, ctx->drvr.iflist[2]);
+	KUNIT_EXPECT_EQ(test, ctx->drvr.if2bss[1], -1);
+}
+
+static void brcmf_fweh_mapped_if_and_tdls_dispatch_test(struct kunit *test)
+{
+	struct brcmf_fweh_test_ctx *ctx =
+		brcmf_fweh_test_setup(test, BRCMF_FWEH_TEST_NUM_CODES, 0);
+	struct brcmf_fweh_event_map *map;
+	struct brcmf_proto *proto;
+	struct {
+		struct brcmf_event ev;
+		struct brcmf_if_event ifev;
+	} __packed pkt = {};
+	const u32 mapped_if = 77;
+	const u32 mapped_tdls = 78;
+
+	map = kunit_kzalloc(test, struct_size(map, items, 2), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, map);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+
+	map->n_items = 2;
+	*((struct brcmf_fweh_event_map_item *)&map->items[0]) =
+		(struct brcmf_fweh_event_map_item){
+			.code = BRCMF_E_IF,
+			.fwevt_code = mapped_if,
+		};
+	*((struct brcmf_fweh_event_map_item *)&map->items[1]) =
+		(struct brcmf_fweh_event_map_item){
+			.code = BRCMF_E_TDLS_PEER_EVENT,
+			.fwevt_code = mapped_tdls,
+		};
+	ctx->fweh->event_map = map;
+	proto->reset_if = brcmf_fweh_test_proto_reset_if;
+	ctx->drvr.proto = proto;
+	ctx->drvr.vops = &brcmf_fweh_test_vops;
+	ctx->mapped_if_bit_idx = mapped_if;
+
+	/* Truncated mapped IF event must be rejected; full-size queued. */
+	pkt.ev.msg.event_type = cpu_to_be32(mapped_if);
+	pkt.ev.msg.datalen = cpu_to_be32(sizeof(pkt.ifev) - 1);
+	brcmf_fweh_process_event(&ctx->drvr, &pkt.ev,
+				 sizeof(pkt.ev) + sizeof(pkt.ifev) - 1,
+				 GFP_KERNEL);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->fweh->event_q));
+
+	KUNIT_ASSERT_EQ(test,
+			brcmf_fweh_register(&ctx->drvr, BRCMF_E_IF,
+					    brcmf_fweh_test_handler),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			brcmf_fweh_register(&ctx->drvr, BRCMF_E_TDLS_PEER_EVENT,
+					    brcmf_fweh_test_handler),
+			0);
+
+	/* Mapped IF event must dispatch via handle_if_event with raw fwcode. */
+	pkt.ev.msg.datalen = cpu_to_be32(sizeof(pkt.ifev));
+	pkt.ifev.action = BRCMF_E_IF_CHANGE;
+	pkt.ifev.bsscfgidx = 0;
+	pkt.ifev.ifidx = 0;
+	brcmf_fweh_process_event(&ctx->drvr, &pkt.ev, sizeof(pkt), GFP_KERNEL);
+	cancel_work_sync(&ctx->fweh->event_work);
+	brcmf_fweh_event_worker(&ctx->fweh->event_work);
+	KUNIT_EXPECT_EQ(test, ctx->reset_if_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_event_code, (u32)BRCMF_E_IF);
+
+	/* Mapped TDLS event must route to primary iflist[0] regardless of bss. */
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.ev.msg.event_type = cpu_to_be32(mapped_tdls);
+	pkt.ev.msg.bsscfgidx = 3;
+	brcmf_fweh_process_event(&ctx->drvr, &pkt.ev, sizeof(pkt.ev),
+				 GFP_KERNEL);
+	cancel_work_sync(&ctx->fweh->event_work);
+	brcmf_fweh_event_worker(&ctx->fweh->event_work);
+	KUNIT_EXPECT_EQ(test, ctx->handler_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->last_event_code,
+			(u32)BRCMF_E_TDLS_PEER_EVENT);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->last_ifp, &ctx->ifp);
+
+	/* activate_events must enable mapped IF bit, not unmapped BRCMF_E_IF. */
+	KUNIT_EXPECT_EQ(test, brcmf_fweh_activate_events(&ctx->ifp), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->saw_mapped_if_bit);
+	KUNIT_EXPECT_FALSE(test, ctx->saw_if_bit);
+}
+
 static struct kunit_case brcmf_fweh_test_cases[] = {
 	KUNIT_CASE(brcmf_fweh_short_if_event_rejected_test),
 	KUNIT_CASE(brcmf_fweh_register_oob_test),
 	KUNIT_CASE(brcmf_fweh_call_handler_oob_test),
 	KUNIT_CASE(brcmf_fweh_activate_events_mask_test),
 	KUNIT_CASE(brcmf_fweh_short_packet_guard_test),
+	KUNIT_CASE(brcmf_fweh_if_del_armed_race_and_null_cfg_test),
+	KUNIT_CASE(brcmf_fweh_ifname_nul_terminated_test),
+	KUNIT_CASE(brcmf_fweh_if_add_net_attach_fail_cleanup_test),
+	KUNIT_CASE(brcmf_fweh_mapped_if_and_tdls_dispatch_test),
 	{}
 };
 

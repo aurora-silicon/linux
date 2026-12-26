@@ -106,13 +106,14 @@ brcmf_fil_cmd_data(struct brcmf_if *ifp, u32 cmd, void *data, u32 len, bool set,
 	if (len && !data)
 		return -EINVAL;
 
+	if (len > BRCMF_DCMD_MAXLEN)
+		return -EINVAL;
+
 	if (drvr->bus_if->state != BRCMF_BUS_UP) {
 		bphy_err(drvr, "bus is down. we have nothing to do.\n");
 		return -EIO;
 	}
 
-	if (data != NULL)
-		len = min_t(uint, len, BRCMF_DCMD_MAXLEN);
 	if (set)
 		err = brcmf_proto_set_dcmd(drvr, ifp->ifidx, cmd,
 					   data, len, &fwerr);
@@ -128,13 +129,15 @@ brcmf_fil_cmd_data(struct brcmf_if *ifp, u32 cmd, void *data, u32 len, bool set,
 	if (fwerr_out)
 		*fwerr_out = fwerr;
 
-	if (fwerr < 0) {
+	if (fwerr) {
 		brcmf_dbg(FIL, "Firmware error: %s (%d)\n",
-			  brcmf_fil_get_errstr(-(u32)fwerr), fwerr);
+			  fwerr < 0 ? brcmf_fil_get_errstr(-(u32)fwerr) :
+				      "(unknown)",
+			  fwerr);
 		err = -EBADE;
 	}
 	if (ifp->fwil_fwerr)
-		return fwerr;
+		return fwerr < 0 ? fwerr : err;
 
 	return err;
 }
@@ -147,8 +150,10 @@ brcmf_fil_cmd_data_set(struct brcmf_if *ifp, u32 cmd, void *data, u32 len)
 	mutex_lock(&ifp->drvr->proto_block);
 
 	brcmf_dbg(FIL, "ifidx=%d, cmd=%d, len=%d\n", ifp->ifidx, cmd, len);
-	brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
-			   min_t(uint, len, MAX_HEX_DUMP_LEN), "data\n");
+	if (data && len && len <= BRCMF_DCMD_MAXLEN)
+		brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
+				   min_t(uint, len, MAX_HEX_DUMP_LEN),
+				   "data\n");
 
 	err = brcmf_fil_cmd_data(ifp, cmd, data, len, true, NULL);
 	mutex_unlock(&ifp->drvr->proto_block);
@@ -167,8 +172,10 @@ brcmf_fil_cmd_data_get(struct brcmf_if *ifp, u32 cmd, void *data, u32 len)
 
 	brcmf_dbg(FIL, "ifidx=%d, cmd=%d, len=%d, err=%d\n", ifp->ifidx, cmd,
 		  len, err);
-	brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
-			   min_t(uint, len, MAX_HEX_DUMP_LEN), "data\n");
+	if (!err && data && len)
+		brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
+				   min_t(uint, len, MAX_HEX_DUMP_LEN),
+				   "data\n");
 
 	mutex_unlock(&ifp->drvr->proto_block);
 
@@ -182,7 +189,7 @@ brcmf_create_iovar(const char *name, const char *data, u32 datalen,
 {
 	size_t len;
 
-	if (datalen && !data)
+	if (!name || !buf || (datalen && !data))
 		return 0;
 
 	len = strlen(name) + 1;
@@ -213,13 +220,16 @@ brcmf_fil_iovar_data_set_fwerr(struct brcmf_if *ifp, const char *name,
 
 	mutex_lock(&drvr->proto_block);
 
-	brcmf_dbg(FIL, "ifidx=%d, name=%s, len=%d\n", ifp->ifidx, name, len);
-	brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
-			   min_t(uint, len, MAX_HEX_DUMP_LEN), "data\n");
+	brcmf_dbg(FIL, "ifidx=%d, name=%s, len=%d\n", ifp->ifidx,
+		  name ? name : "(null)", len);
 
 	buflen = brcmf_create_iovar(name, data, len, drvr->proto_buf,
 				    sizeof(drvr->proto_buf));
 	if (buflen) {
+		if (data && len)
+			brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
+					   min_t(uint, len, MAX_HEX_DUMP_LEN),
+					   "data\n");
 		err = brcmf_fil_cmd_data(ifp, BRCMF_C_SET_VAR, drvr->proto_buf,
 					 buflen, true, fwerr);
 	} else {
@@ -252,19 +262,67 @@ brcmf_fil_iovar_data_get(struct brcmf_if *ifp, const char *name, void *data,
 	buflen = brcmf_create_iovar(name, data, len, drvr->proto_buf,
 				    sizeof(drvr->proto_buf));
 	if (buflen) {
-		err = brcmf_fil_cmd_data(ifp, BRCMF_C_GET_VAR, drvr->proto_buf,
-					 buflen, false, NULL);
-		if (err == 0 && len)
-			memcpy(data, drvr->proto_buf, len);
+		if (drvr->proto && drvr->proto->query_dcmd_len) {
+			s32 fwerr = 0;
+			u32 received = 0;
+
+			if (drvr->bus_if->state != BRCMF_BUS_UP) {
+				bphy_err(drvr,
+					 "bus is down. we have nothing to do.\n");
+				err = -EIO;
+			} else if (buflen > BRCMF_DCMD_MAXLEN) {
+				err = -EINVAL;
+			} else {
+				err = brcmf_proto_query_dcmd_len(drvr,
+								 ifp->ifidx,
+								 BRCMF_C_GET_VAR,
+								 drvr->proto_buf,
+								 buflen, &fwerr,
+								 &received);
+				if (err) {
+					brcmf_dbg(FIL, "Failed: error=%d\n",
+						  err);
+				} else {
+					if (fwerr) {
+						brcmf_dbg(FIL,
+							  "Firmware error: %s (%d)\n",
+							  fwerr < 0 ?
+							  brcmf_fil_get_errstr(-(u32)fwerr) :
+							  "(unknown)",
+							  fwerr);
+						err = -EBADE;
+					}
+					if (ifp->fwil_fwerr)
+						err = fwerr < 0 ? fwerr : err;
+				}
+			}
+			if (err == 0 && len) {
+				u32 copy = min_t(u32, len, received);
+
+				if (copy)
+					memcpy(data, drvr->proto_buf, copy);
+				if (copy < len)
+					memset((u8 *)data + copy, 0,
+					       len - copy);
+			}
+		} else {
+			err = brcmf_fil_cmd_data(ifp, BRCMF_C_GET_VAR,
+						 drvr->proto_buf, buflen,
+						 false, NULL);
+			if (err == 0 && len)
+				memcpy(data, drvr->proto_buf, len);
+		}
 	} else {
 		err = -EPERM;
 		bphy_err(drvr, "Creating iovar failed\n");
 	}
 
-	brcmf_dbg(FIL, "ifidx=%d, name=%s, len=%d, err=%d\n", ifp->ifidx, name,
-		  len, err);
-	brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
-			   min_t(uint, len, MAX_HEX_DUMP_LEN), "data\n");
+	brcmf_dbg(FIL, "ifidx=%d, name=%s, len=%d, err=%d\n", ifp->ifidx,
+		  name ? name : "(null)", len, err);
+	if (!err && data && len)
+		brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
+				   min_t(uint, len, MAX_HEX_DUMP_LEN),
+				   "data\n");
 
 	mutex_unlock(&drvr->proto_block);
 	return err;
@@ -282,7 +340,7 @@ s32 brcmf_fil_iovar_data_get_len(struct brcmf_if *ifp, const char *name,
 		return -EINVAL;
 
 	*ret_len = 0;
-	if (len && !data)
+	if (!name || (len && !data))
 		return -EINVAL;
 
 	mutex_lock(&drvr->proto_block);
@@ -304,8 +362,8 @@ s32 brcmf_fil_iovar_data_get_len(struct brcmf_if *ifp, const char *name,
 	err = brcmf_proto_query_dcmd_len(drvr, ifp->ifidx, BRCMF_C_GET_VAR,
 				       drvr->proto_buf, buflen, &fwerr,
 				       &received);
-	if (!err && fwerr < 0)
-		err = -EBADE;
+	if (!err && fwerr)
+		err = (ifp->fwil_fwerr && fwerr < 0) ? fwerr : -EBADE;
 	if (!err) {
 		*ret_len = min_t(u32, len, received);
 		if (*ret_len)
@@ -313,6 +371,59 @@ s32 brcmf_fil_iovar_data_get_len(struct brcmf_if *ifp, const char *name,
 	}
 done:
 	mutex_unlock(&drvr->proto_block);
+	return err;
+}
+
+static s32
+brcmf_fil_var_data_get(struct brcmf_if *ifp, u32 buflen, void *data, u32 len)
+{
+	struct brcmf_pub *drvr = ifp->drvr;
+	s32 err;
+
+	if (drvr->proto && drvr->proto->query_dcmd_len) {
+		s32 fwerr = 0;
+		u32 received = 0;
+
+		if (drvr->bus_if->state != BRCMF_BUS_UP) {
+			bphy_err(drvr, "bus is down. we have nothing to do.\n");
+			return -EIO;
+		}
+		if (buflen > BRCMF_DCMD_MAXLEN)
+			return -EINVAL;
+
+		err = brcmf_proto_query_dcmd_len(drvr, ifp->ifidx,
+						 BRCMF_C_GET_VAR,
+						 drvr->proto_buf, buflen,
+						 &fwerr, &received);
+		if (err) {
+			brcmf_dbg(FIL, "Failed: error=%d\n", err);
+			return err;
+		}
+		if (fwerr) {
+			brcmf_dbg(FIL, "Firmware error: %s (%d)\n",
+				  fwerr < 0 ?
+				  brcmf_fil_get_errstr(-(u32)fwerr) :
+				  "(unknown)",
+				  fwerr);
+			err = -EBADE;
+		}
+		if (ifp->fwil_fwerr)
+			err = fwerr < 0 ? fwerr : err;
+		if (err == 0 && len) {
+			u32 copy = min_t(u32, len, received);
+
+			if (copy)
+				memcpy(data, drvr->proto_buf, copy);
+			if (copy < len)
+				memset((u8 *)data + copy, 0, len - copy);
+		}
+		return err;
+	}
+
+	err = brcmf_fil_cmd_data(ifp, BRCMF_C_GET_VAR, drvr->proto_buf, buflen,
+				 false, NULL);
+	if (err == 0 && len)
+		memcpy(data, drvr->proto_buf, len);
 	return err;
 }
 
@@ -326,6 +437,9 @@ brcmf_create_bsscfg(s32 bsscfgidx, const char *name, char *data, u32 datalen,
 	size_t namelen;
 	size_t hdrlen;
 	__le32 bsscfgidx_le;
+
+	if (bsscfgidx < 0 || !name || !buf)
+		return 0;
 
 	if (bsscfgidx == 0)
 		return brcmf_create_iovar(name, data, datalen, buf, buflen);
@@ -379,13 +493,15 @@ brcmf_fil_bsscfg_data_set(struct brcmf_if *ifp, const char *name,
 	mutex_lock(&drvr->proto_block);
 
 	brcmf_dbg(FIL, "ifidx=%d, bsscfgidx=%d, name=%s, len=%d\n", ifp->ifidx,
-		  ifp->bsscfgidx, name, len);
-	brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
-			   min_t(uint, len, MAX_HEX_DUMP_LEN), "data\n");
+		  ifp->bsscfgidx, name ? name : "(null)", len);
 
 	buflen = brcmf_create_bsscfg(ifp->bsscfgidx, name, data, len,
 				     drvr->proto_buf, sizeof(drvr->proto_buf));
 	if (buflen) {
+		if (data && len)
+			brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
+					   min_t(uint, len, MAX_HEX_DUMP_LEN),
+					   "data\n");
 		err = brcmf_fil_cmd_data(ifp, BRCMF_C_SET_VAR, drvr->proto_buf,
 					 buflen, true, NULL);
 	} else {
@@ -411,18 +527,17 @@ brcmf_fil_bsscfg_data_get(struct brcmf_if *ifp, const char *name,
 	buflen = brcmf_create_bsscfg(ifp->bsscfgidx, name, data, len,
 				     drvr->proto_buf, sizeof(drvr->proto_buf));
 	if (buflen) {
-		err = brcmf_fil_cmd_data(ifp, BRCMF_C_GET_VAR, drvr->proto_buf,
-					 buflen, false, NULL);
-		if (err == 0 && len)
-			memcpy(data, drvr->proto_buf, len);
+		err = brcmf_fil_var_data_get(ifp, buflen, data, len);
 	} else {
 		err = -EPERM;
 		bphy_err(drvr, "Creating bsscfg failed\n");
 	}
 	brcmf_dbg(FIL, "ifidx=%d, bsscfgidx=%d, name=%s, len=%d, err=%d\n",
-		  ifp->ifidx, ifp->bsscfgidx, name, len, err);
-	brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
-			   min_t(uint, len, MAX_HEX_DUMP_LEN), "data\n");
+		  ifp->ifidx, ifp->bsscfgidx, name ? name : "(null)", len, err);
+	if (!err && data && len)
+		brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
+				   min_t(uint, len, MAX_HEX_DUMP_LEN),
+				   "data\n");
 
 	mutex_unlock(&drvr->proto_block);
 	return err;
@@ -435,7 +550,7 @@ static u32 brcmf_create_xtlv(const char *name, u16 id, char *data, u32 len,
 	size_t nmlen;
 	size_t xtlvlen;
 
-	if (len > U16_MAX || (len && !data))
+	if (!name || !buf || len > U16_MAX || (len && !data))
 		return 0;
 
 	nmlen = strlen(name) + 1;
@@ -462,14 +577,16 @@ s32 brcmf_fil_xtlv_data_set(struct brcmf_if *ifp, const char *name, u16 id,
 
 	mutex_lock(&drvr->proto_block);
 
-	brcmf_dbg(FIL, "ifidx=%d, name=%s, id=%u, len=%u\n", ifp->ifidx, name,
-		  id, len);
-	brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
-			   min_t(uint, len, MAX_HEX_DUMP_LEN), "data\n");
+	brcmf_dbg(FIL, "ifidx=%d, name=%s, id=%u, len=%u\n", ifp->ifidx,
+		  name ? name : "(null)", id, len);
 
 	buflen = brcmf_create_xtlv(name, id, data, len,
 				   drvr->proto_buf, sizeof(drvr->proto_buf));
 	if (buflen) {
+		if (data && len)
+			brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
+					   min_t(uint, len, MAX_HEX_DUMP_LEN),
+					   "data\n");
 		err = brcmf_fil_cmd_data(ifp, BRCMF_C_SET_VAR, drvr->proto_buf,
 					 buflen, true, NULL);
 	} else {
@@ -494,18 +611,17 @@ s32 brcmf_fil_xtlv_data_get(struct brcmf_if *ifp, const char *name, u16 id,
 	buflen = brcmf_create_xtlv(name, id, data, len,
 				   drvr->proto_buf, sizeof(drvr->proto_buf));
 	if (buflen) {
-		err = brcmf_fil_cmd_data(ifp, BRCMF_C_GET_VAR, drvr->proto_buf,
-					 buflen, false, NULL);
-		if (err == 0 && len)
-			memcpy(data, drvr->proto_buf, len);
+		err = brcmf_fil_var_data_get(ifp, buflen, data, len);
 	} else {
 		err = -EPERM;
-		bphy_err(drvr, "Creating bsscfg failed\n");
+		bphy_err(drvr, "Creating xtlv failed\n");
 	}
 	brcmf_dbg(FIL, "ifidx=%d, name=%s, id=%u, len=%u, err=%d\n",
-		  ifp->ifidx, name, id, len, err);
-	brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
-			   min_t(uint, len, MAX_HEX_DUMP_LEN), "data\n");
+		  ifp->ifidx, name ? name : "(null)", id, len, err);
+	if (!err && data && len)
+		brcmf_dbg_hex_dump(BRCMF_FIL_ON(), data,
+				   min_t(uint, len, MAX_HEX_DUMP_LEN),
+				   "data\n");
 
 	mutex_unlock(&drvr->proto_block);
 	return err;
@@ -515,12 +631,34 @@ BRCMF_EXPORT_SYMBOL_GPL(brcmf_fil_xtlv_data_get);
 #if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
 	!defined(MODULE)
 #include <kunit/test.h>
+#include <net/cfg80211.h>
+
+static struct brcmf_pub *
+brcmf_fwil_test_alloc_drvr(struct kunit *test, struct brcmf_bus *bus_if,
+			   struct brcmf_proto *proto)
+{
+	struct brcmf_pub *drvr;
+	struct wiphy *wiphy;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	wiphy->dev.init_name = "brcmf-fwil-kunit";
+	mutex_init(&drvr->proto_block);
+	drvr->bus_if = bus_if;
+	drvr->wiphy = wiphy;
+	drvr->proto = proto;
+	return drvr;
+}
 
 struct brcmf_fwil_test_state {
 	int ret;
 	int fwerr;
 	bool write_fwerr;
 	u32 received;
+	u8 reply[16];
+	u32 reply_len;
 	unsigned int calls;
 };
 
@@ -545,6 +683,12 @@ static int brcmf_fwil_test_query_dcmd_len(struct brcmf_pub *drvr, int ifidx,
 	st->calls++;
 	if (st->write_fwerr)
 		*fwerr = st->fwerr;
+	if (!st->ret && st->received && st->reply_len) {
+		u32 copy = min_t(u32, min_t(u32, len, st->received),
+				 st->reply_len);
+
+		memcpy(buf, st->reply, copy);
+	}
 	*ret_len = st->received;
 	return st->ret;
 }
@@ -565,11 +709,7 @@ static void brcmf_fwil_test_transport_error_with_fwerr(struct kunit *test)
 	u8 out[8];
 	s32 err;
 
-	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, drvr);
-	mutex_init(&drvr->proto_block);
-	drvr->bus_if = &bus_if;
-	drvr->proto = &proto;
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
 	proto.pd = &st;
 	memset(drvr->proto_buf, 0x5a, sizeof(drvr->proto_buf));
 
@@ -642,11 +782,7 @@ static void brcmf_fwil_test_get_len_null_data(struct kunit *test)
 	u32 ret_len = 99;
 	s32 err;
 
-	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, drvr);
-	mutex_init(&drvr->proto_block);
-	drvr->bus_if = &bus_if;
-	drvr->proto = &proto;
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
 	proto.pd = &st;
 	ifp.drvr = drvr;
 
@@ -694,11 +830,7 @@ static void brcmf_fwil_test_bsscfg_and_nonnull_overflows(struct kunit *test)
 					  sizeof(buf)),
 			0U);
 
-	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, drvr);
-	mutex_init(&drvr->proto_block);
-	drvr->bus_if = &bus_if;
-	drvr->proto = &proto;
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
 	proto.pd = &st;
 	ifp.drvr = drvr;
 
@@ -720,12 +852,240 @@ static void brcmf_fwil_test_bsscfg_and_nonnull_overflows(struct kunit *test)
 			-EINVAL);
 }
 
+static void brcmf_fwil_test_short_reply_zeroes_tail(struct kunit *test)
+{
+	struct brcmf_fwil_test_state st = {
+		.ret = 0,
+		.fwerr = 0,
+		.write_fwerr = true,
+		.received = 0,
+	};
+	struct brcmf_proto proto = {
+		.query_dcmd = brcmf_fwil_test_query_dcmd,
+		.query_dcmd_len = brcmf_fwil_test_query_dcmd_len,
+	};
+	struct brcmf_bus bus_if = { .state = BRCMF_BUS_UP };
+	struct brcmf_pub *drvr;
+	struct brcmf_if ifp = {};
+	u8 out[8];
+	u8 expected[8] = { 0x11, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	u8 zero[8] = {};
+
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
+	proto.pd = &st;
+	ifp.drvr = drvr;
+	ifp.bsscfgidx = 1;
+
+	/* 0-byte reply must zero data instead of leaking request prefix ("he\0"). */
+	memset(out, 0xaa, sizeof(out));
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_iovar_data_get(&ifp, "he", out, sizeof(out)),
+			0);
+	KUNIT_EXPECT_MEMEQ(test, out, zero, sizeof(zero));
+
+	memset(out, 0xaa, sizeof(out));
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_bsscfg_data_get(&ifp, "he", out, sizeof(out)),
+			0);
+	KUNIT_EXPECT_MEMEQ(test, out, zero, sizeof(zero));
+
+	memset(out, 0xaa, sizeof(out));
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_xtlv_data_get(&ifp, "he", 1, out, sizeof(out)),
+			0);
+	KUNIT_EXPECT_MEMEQ(test, out, zero, sizeof(zero));
+
+	/* Short 2-byte reply must copy 2 bytes and zero the remaining tail. */
+	st.received = 2;
+	st.reply[0] = 0x11;
+	st.reply[1] = 0x22;
+	st.reply_len = 2;
+	memset(out, 0xaa, sizeof(out));
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_iovar_data_get(&ifp, "he", out, sizeof(out)),
+			0);
+	KUNIT_EXPECT_MEMEQ(test, out, expected, sizeof(expected));
+
+	memset(out, 0xaa, sizeof(out));
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_bsscfg_data_get(&ifp, "he", out, sizeof(out)),
+			0);
+	KUNIT_EXPECT_MEMEQ(test, out, expected, sizeof(expected));
+
+	memset(out, 0xaa, sizeof(out));
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_xtlv_data_get(&ifp, "he", 1, out, sizeof(out)),
+			0);
+	KUNIT_EXPECT_MEMEQ(test, out, expected, sizeof(expected));
+}
+
+static void brcmf_fwil_test_positive_fwerr_and_oversize_dcmd(struct kunit *test)
+{
+	struct brcmf_fwil_test_state st = {
+		.ret = 0,
+		.fwerr = 5,
+		.write_fwerr = true,
+		.received = 4,
+	};
+	struct brcmf_proto proto = {
+		.query_dcmd = brcmf_fwil_test_query_dcmd,
+		.query_dcmd_len = brcmf_fwil_test_query_dcmd_len,
+	};
+	struct brcmf_bus bus_if = { .state = BRCMF_BUS_UP };
+	struct brcmf_pub *drvr;
+	struct brcmf_if ifp = {};
+	u8 buf[MAX_HEX_DUMP_LEN] = {};
+	u32 ret_len = 99;
+
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
+	proto.pd = &st;
+	ifp.drvr = drvr;
+
+	/* Positive fwerr must fail with -EBADE whether fwil_fwerr is set or not. */
+	ifp.fwil_fwerr = false;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_cmd_data_get(&ifp, BRCMF_C_GET_VAR, buf,
+					       sizeof(buf)),
+			-EBADE);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_iovar_data_get(&ifp, "ver", buf, sizeof(buf)),
+			-EBADE);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_iovar_data_get_len(&ifp, "ver", buf,
+						     sizeof(buf), &ret_len),
+			-EBADE);
+	KUNIT_EXPECT_EQ(test, ret_len, 0U);
+
+	ifp.fwil_fwerr = true;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_cmd_data_get(&ifp, BRCMF_C_GET_VAR, buf,
+					       sizeof(buf)),
+			-EBADE);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_iovar_data_get(&ifp, "ver", buf, sizeof(buf)),
+			-EBADE);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_iovar_data_get_len(&ifp, "ver", buf,
+						     sizeof(buf), &ret_len),
+			-EBADE);
+
+	/* Negative fwerr propagates in _get_len when fwil_fwerr is true. */
+	st.fwerr = -BRCMF_FW_UNSUPPORTED;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_iovar_data_get_len(&ifp, "ver", buf,
+						     sizeof(buf), &ret_len),
+			-BRCMF_FW_UNSUPPORTED);
+
+	/* Oversized dcmd lengths must return -EINVAL without invoking transport. */
+	st.calls = 0;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_cmd_data_get(&ifp, BRCMF_C_GET_VAR, buf,
+					       BRCMF_DCMD_MAXLEN + 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_cmd_data_set(&ifp, BRCMF_C_SET_VAR, buf,
+					       BRCMF_DCMD_MAXLEN + 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_iovar_data_set(&ifp, "ver", buf,
+						 BRCMF_DCMD_MAXLEN + 1),
+			-EPERM);
+	ifp.bsscfgidx = 1;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_bsscfg_data_set(&ifp, "ver", buf,
+						  BRCMF_DCMD_MAXLEN + 1),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_xtlv_data_set(&ifp, "ver", 1, buf,
+						BRCMF_DCMD_MAXLEN + 1),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, st.calls, 0U);
+}
+
+static void brcmf_fwil_test_invalid_names_bsscfg_and_null_data(struct kunit *test)
+{
+	struct brcmf_fwil_test_state st = {
+		.ret = 0,
+		.fwerr = 0,
+		.write_fwerr = true,
+	};
+	struct brcmf_proto proto = {
+		.query_dcmd = brcmf_fwil_test_query_dcmd,
+		.query_dcmd_len = brcmf_fwil_test_query_dcmd_len,
+	};
+	struct brcmf_bus bus_if = { .state = BRCMF_BUS_UP };
+	struct brcmf_pub *drvr;
+	struct brcmf_if ifp = {};
+	char buf[64];
+	u8 payload[4] = { 1, 2, 3, 4 };
+	u32 ret_len = 7;
+
+	KUNIT_EXPECT_EQ(test, brcmf_create_iovar(NULL, payload, 4, buf, sizeof(buf)),
+			0U);
+	KUNIT_EXPECT_EQ(test, brcmf_create_bsscfg(-1, "ver", payload, 4, buf,
+						  sizeof(buf)),
+			0U);
+	KUNIT_EXPECT_EQ(test, brcmf_create_bsscfg(1, NULL, payload, 4, buf,
+						  sizeof(buf)),
+			0U);
+	KUNIT_EXPECT_EQ(test, brcmf_create_xtlv(NULL, 1, payload, 4, buf,
+						sizeof(buf)),
+			0U);
+
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
+	proto.pd = &st;
+	ifp.drvr = drvr;
+
+	/* NULL name and negative bsscfgidx must fail safely without transport calls. */
+	KUNIT_EXPECT_EQ(test, brcmf_fil_iovar_data_set(&ifp, NULL, payload, 4),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, brcmf_fil_iovar_data_get(&ifp, NULL, payload, 4),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_fil_iovar_data_get_len(&ifp, NULL, payload, 4,
+						     &ret_len),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, ret_len, 0U);
+	ifp.bsscfgidx = -1;
+	KUNIT_EXPECT_EQ(test, brcmf_fil_bsscfg_data_set(&ifp, "ver", payload, 4),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, brcmf_fil_bsscfg_data_get(&ifp, "ver", payload, 4),
+			-EPERM);
+	ifp.bsscfgidx = 0;
+	KUNIT_EXPECT_EQ(test, brcmf_fil_xtlv_data_set(&ifp, NULL, 1, payload, 4),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, brcmf_fil_xtlv_data_get(&ifp, NULL, 1, payload, 4),
+			-EPERM);
+
+	/* NULL data with non-zero length must fail without hex-dump NULL deref. */
+	KUNIT_EXPECT_EQ(test, brcmf_fil_cmd_data_set(&ifp, BRCMF_C_SET_VAR, NULL, 4),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, brcmf_fil_cmd_data_get(&ifp, BRCMF_C_GET_VAR, NULL, 4),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, brcmf_fil_iovar_data_set(&ifp, "ver", NULL, 4),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, brcmf_fil_iovar_data_get(&ifp, "ver", NULL, 4),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, brcmf_fil_bsscfg_data_set(&ifp, "ver", NULL, 4),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, brcmf_fil_bsscfg_data_get(&ifp, "ver", NULL, 4),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, brcmf_fil_xtlv_data_set(&ifp, "ver", 1, NULL, 4),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, brcmf_fil_xtlv_data_get(&ifp, "ver", 1, NULL, 4),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, st.calls, 0U);
+}
+
 static struct kunit_case brcmf_fwil_test_cases[] = {
 	KUNIT_CASE(brcmf_fwil_test_transport_error_with_fwerr),
 	KUNIT_CASE(brcmf_fwil_test_iovar_overflow_and_null),
 	KUNIT_CASE(brcmf_fwil_test_xtlv_overflow_and_padding),
 	KUNIT_CASE(brcmf_fwil_test_get_len_null_data),
 	KUNIT_CASE(brcmf_fwil_test_bsscfg_and_nonnull_overflows),
+	KUNIT_CASE(brcmf_fwil_test_short_reply_zeroes_tail),
+	KUNIT_CASE(brcmf_fwil_test_positive_fwerr_and_oversize_dcmd),
+	KUNIT_CASE(brcmf_fwil_test_invalid_names_bsscfg_and_null_data),
 	{}
 };
 

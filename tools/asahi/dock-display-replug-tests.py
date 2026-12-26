@@ -48,6 +48,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DCP = (ROOT / 'drivers/gpu/drm/apple/dcp.c').read_text()
+INTERNAL = (ROOT / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
 IOMFB = (ROOT / 'drivers/gpu/drm/apple/iomfb.c').read_text()
 H17P = (ROOT / 'drivers/gpu/drm/apple/iomfb_h17p.h').read_text()
 FABRIC = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
@@ -612,7 +613,7 @@ int main(void)
 
 
 def build(tmp, name, sources):
-    unit = PRE + define(sources['dcp'], 'DCP_SWAP_WATCHDOG_MS')
+    unit = PRE + define(INTERNAL, 'DCP_SWAP_WATCHDOG_MS')
     unit += define(sources['dcp'], 'DCP_SWAP_WATCHDOG_RETRAINS')
     for src, fn in FUNCTIONS:
         unit += function(sources[src], fn)
