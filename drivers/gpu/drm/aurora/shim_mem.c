@@ -9,11 +9,8 @@
 #include <linux/memcontrol.h>
 #include <linux/mm.h>
 #include <linux/mm_subpage.h>
-#include <linux/module.h>
-#include <linux/moduleparam.h>
 #include <linux/overflow.h>
 #include <linux/percpu.h>
-#include <linux/platform_device.h>
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
@@ -21,43 +18,24 @@
 #include <linux/shmem_fs.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
-#include <linux/spinlock.h>
 #include <linux/vmalloc.h>
-#include <drm/drm_device.h>
-#include <drm/drm_gem.h>
-#include <drm/drm_gem_shmem_helper.h>
 
 #include "shim_internal.h"
 
-static int aurora_ro_gem_mmap(struct drm_gem_object *obj,
-			      struct vm_area_struct *vma)
+/* Minimal arch/config C-macro bridges for shim/mem.rs */
+void *aurora_page_address(struct page *page)
 {
-	if (vma->vm_flags & VM_WRITE)
-		return -EACCES;
-	vm_flags_clear(vma, VM_MAYWRITE);
-	return drm_gem_shmem_object_mmap(obj, vma);
+	return page_address(page);
 }
 
-static struct drm_gem_object_funcs aurora_ro_shmem_funcs;
-static bool aurora_ro_funcs_ready;
-static DEFINE_SPINLOCK(aurora_ro_funcs_lock);
-
-void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj)
+struct page *aurora_virt_to_page(const void *cpu)
 {
-	if (!obj || !obj->funcs)
-		return;
-	if (!smp_load_acquire(&aurora_ro_funcs_ready)) {
-		unsigned long flags;
+	return virt_to_page(cpu);
+}
 
-		spin_lock_irqsave(&aurora_ro_funcs_lock, flags);
-		if (!aurora_ro_funcs_ready) {
-			aurora_ro_shmem_funcs = *obj->funcs;
-			aurora_ro_shmem_funcs.mmap = aurora_ro_gem_mmap;
-			smp_store_release(&aurora_ro_funcs_ready, true);
-		}
-		spin_unlock_irqrestore(&aurora_ro_funcs_lock, flags);
-	}
-	obj->funcs = &aurora_ro_shmem_funcs;
+u64 aurora_virt_to_phys(const void *cpu)
+{
+	return (u64)virt_to_phys(cpu);
 }
 
 #ifdef CONFIG_ARM64
@@ -102,75 +80,6 @@ static void aurora_shim_pages_write(struct page **pages, size_t off,
 #endif
 }
 
-int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file)
-{
-	if (!obj || !file)
-		return -EINVAL;
-	return drm_vma_node_allow(&obj->vma_node, file);
-}
-
-void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file)
-{
-	if (obj && file)
-		drm_vma_node_revoke(&obj->vma_node, file);
-}
-
-void *aurora_shim_memremap(u64 phys, size_t size, bool is_wb)
-{
-	unsigned long flags = is_wb ? MEMREMAP_WB : MEMREMAP_WC;
-
-	if (!is_wb &&
-	    region_intersects(phys, size, IORESOURCE_SYSTEM_RAM,
-			      IORES_DESC_NONE) == REGION_INTERSECTS)
-		flags = MEMREMAP_WB;
-	return memremap(phys, size, flags);
-}
-
-void aurora_shim_mem_unmap(void *cpu, bool is_wb)
-{
-	(void)is_wb;
-	if (cpu)
-		memunmap(cpu);
-}
-
-void *aurora_shim_ioremap_res(struct platform_device *pdev, int idx,
-			      const char *name, u64 *phys_out, u64 *size_out)
-{
-	struct resource *res = NULL;
-	void __iomem *base;
-	resource_size_t sz;
-
-	if (name)
-		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
-	if (!res && idx >= 0)
-		res = platform_get_resource(pdev, IORESOURCE_MEM, idx);
-	if (!res)
-		return NULL;
-
-	sz = resource_size(res);
-	/* Clamp ASC mapping to 0x4000 so it never overlaps adjacent mbox at +0x8000 */
-	if (name && !strcmp(name, "asc") && sz > 0x4000)
-		sz = 0x4000;
-
-	if (res->flags & IORESOURCE_MEM_NONPOSTED)
-		base = ioremap_np(res->start, sz);
-	else
-		base = ioremap(res->start, sz);
-	if (!base)
-		return NULL;
-	if (phys_out)
-		*phys_out = res->start;
-	if (size_out)
-		*size_out = sz;
-	return (void __force *)base;
-}
-
-void aurora_shim_iounmap(void *base)
-{
-	if (base)
-		iounmap((void __iomem __force *)base);
-}
-
 static void *aurora_alloc_mapped_page(struct device *dev, gfp_t gfp, u64 *dma_out)
 {
 	struct page *page = alloc_page(gfp);
@@ -191,51 +100,9 @@ static void *aurora_alloc_mapped_page(struct device *dev, gfp_t gfp, u64 *dma_ou
 	return page_address(page);
 }
 
-void *aurora_shim_dma_alloc(struct device *dev, size_t size, u64 *dma_out)
-{
-	dma_addr_t dma = 0;
-	void *cpu;
-
-#ifdef CONFIG_ARM64
-	BUILD_BUG_ON(PAGE_SIZE != 16384);
-#endif
-
-	if (size <= PAGE_SIZE)
-		return aurora_alloc_mapped_page(dev, GFP_KERNEL | __GFP_ZERO, dma_out);
-
-	if (dev) {
-		cpu = dma_alloc_coherent(dev, size, &dma, GFP_KERNEL | __GFP_ZERO);
-		if (cpu)
-			*dma_out = (u64)dma;
-		return cpu;
-	}
-	cpu = kzalloc(size, GFP_KERNEL);
-	if (cpu)
-		*dma_out = (u64)virt_to_phys(cpu);
-	return cpu;
-}
-
 void *aurora_shim_pt_alloc(struct device *dev, u64 *dma_out)
 {
 	return aurora_alloc_mapped_page(dev, GFP_KERNEL_ACCOUNT | __GFP_ZERO, dma_out);
-}
-
-void aurora_shim_dma_free(struct device *dev, size_t size, void *cpu, u64 dma)
-{
-	if (!cpu)
-		return;
-	if (size <= PAGE_SIZE) {
-		struct page *page = virt_to_page(cpu);
-
-		if (dev)
-			dma_unmap_page(dev, (dma_addr_t)dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-		__free_page(page);
-		return;
-	}
-	if (dev)
-		dma_free_coherent(dev, size, cpu, (dma_addr_t)dma);
-	else
-		kfree(cpu);
 }
 
 #define AURORA_MEM_WC		BIT(0)
@@ -443,56 +310,6 @@ void aurora_shim_fw_free(void *handle)
 	kvfree(m->pages);
 	kfree(m);
 	atomic_long_dec(&aurora_mem_live);
-}
-
-void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out)
-{
-	struct iosys_map *map;
-	int ret;
-
-	if (!obj || !cookie_out)
-		return NULL;
-	map = kzalloc(sizeof(*map), GFP_KERNEL);
-	if (!map)
-		return NULL;
-	ret = drm_gem_vmap(obj, map);
-	if (ret || map->is_iomem || !map->vaddr) {
-		if (!ret)
-			drm_gem_vunmap(obj, map);
-		kfree(map);
-		return NULL;
-	}
-	*cookie_out = map;
-	return map->vaddr;
-}
-
-void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie)
-{
-	struct iosys_map *map = cookie;
-
-	if (!map)
-		return;
-	if (obj)
-		drm_gem_vunmap(obj, map);
-	kfree(map);
-}
-
-void aurora_shim_zero_wc(void *ptr, size_t len)
-{
-	memset_io((void __iomem __force *)ptr, 0, len);
-}
-
-u64 aurora_shim_available_bytes(void)
-{
-	return (u64)max_t(long, 0, si_mem_available()) << PAGE_SHIFT;
-}
-
-u64 aurora_shim_sys_ram_bytes(void)
-{
-	struct sysinfo si;
-
-	si_meminfo(&si);
-	return (u64)si.totalram * si.mem_unit;
 }
 
 /*
@@ -1351,122 +1168,28 @@ out:
 	return ret;
 }
 
-void *aurora_shim_memcg_get(void)
-{
-	return get_mem_cgroup_from_mm(current->mm);
-}
-
-void aurora_shim_memcg_put(void *memcg)
+void aurora_memcg_put(void *memcg)
 {
 	mem_cgroup_put(memcg);
 }
 
 /* Makes @memcg the one new pages are charged to; returns the previous one. */
-void *aurora_shim_memcg_enter(void *memcg)
+void *aurora_memcg_enter(void *memcg)
 {
 	return set_active_memcg(memcg);
 }
 
-void aurora_shim_memcg_leave(void *old)
+void aurora_memcg_leave(void *old)
 {
 	set_active_memcg(old);
 }
 
 /* The memory cgroup the current task charges to instead of its own, if any. */
-void *aurora_shim_memcg_active(void)
+void *aurora_memcg_active(void)
 {
 #ifdef CONFIG_MEMCG
 	return in_task() ? current->active_memcg : this_cpu_read(int_active_memcg);
 #else
 	return NULL;
 #endif
-}
-
-static unsigned int uat_cont_pte;
-module_param(uat_cont_pte, uint, 0644);
-MODULE_PARM_DESC(uat_cont_pte,
-		 "Enable 2 MiB ARM64 contiguous L3 PTE (PTE_CONT) user UAT mappings (0=off, 1=on)");
-
-static unsigned int uat_huge_shmem;
-module_param(uat_huge_shmem, uint, 0444);
-MODULE_PARM_DESC(uat_huge_shmem,
-		 "Enable huge=within_size shmem tmpfs mount for GEM BOs at probe (0=off, 1=on; also enabled when uat_cont_pte=1 at probe)");
-
-static atomic64_t uat_stats[6];
-
-static int uat_stat_get(char *buf, const struct kernel_param *kp)
-{
-	size_t idx = (size_t)(uintptr_t)kp->arg;
-
-	return sysfs_emit(buf, "%lld\n", (long long)atomic64_read(&uat_stats[idx]));
-}
-
-static const struct kernel_param_ops uat_stat_ops = {
-	.get = uat_stat_get,
-};
-
-#define UAT_STAT_PARAM(name, idx, desc)				\
-	module_param_cb(name, &uat_stat_ops, (void *)(uintptr_t)(idx), 0444); \
-	MODULE_PARM_DESC(name, desc)
-
-UAT_STAT_PARAM(uat_cont_blocks, 0, "Live 2 MiB PTE_CONT groups mapped");
-UAT_STAT_PARAM(uat_cont_splits, 1, "Total 2 MiB PTE_CONT BBM splits");
-UAT_STAT_PARAM(uat_bbm_tlbi, 2, "Total BBM ASID TLBIs issued for large mappings");
-UAT_STAT_PARAM(uat_large_miss_align, 3, "Large user writes skipped for VA misalignment");
-UAT_STAT_PARAM(uat_large_miss_pa_align, 4, "Aligned VA groups skipped for PA misalignment");
-UAT_STAT_PARAM(uat_large_miss_contig, 5, "Aligned VA+PA groups skipped for non-contiguity");
-
-bool aurora_shim_uat_cont_enabled(void)
-{
-	return READ_ONCE(uat_cont_pte) != 0;
-}
-
-void aurora_shim_uat_stat_add(u32 id, s64 delta)
-{
-	if (id < ARRAY_SIZE(uat_stats))
-		atomic64_add(delta, &uat_stats[id]);
-}
-
-#ifdef CONFIG_KUNIT
-s64 aurora_shim_uat_stat_get(u32 id)
-{
-	if (id < ARRAY_SIZE(uat_stats))
-		return atomic64_read(&uat_stats[id]);
-	return 0;
-}
-#endif
-
-/*
- * Must be called single-threaded during device probe before drm_dev_register().
- * Creates a huge=within_size shmem tmpfs mount only when opted in via either
- * uat_huge_shmem=1 or uat_cont_pte=1 at probe time.
- */
-void aurora_shim_huge_mnt_create(struct drm_device *ddev)
-{
-	struct vfsmount *mnt;
-	int ret;
-
-	if (!ddev || (!READ_ONCE(uat_huge_shmem) && !READ_ONCE(uat_cont_pte)))
-		return;
-	if (drm_gem_get_huge_mnt(ddev))
-		return;
-	ret = drm_gem_huge_mnt_create(ddev, "within_size");
-	mnt = drm_gem_get_huge_mnt(ddev);
-	if (ret || IS_ERR(mnt)) {
-		if (IS_ERR(mnt))
-			ret = PTR_ERR(mnt);
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
-		ddev->huge_mnt = NULL;
-#endif
-		mnt = NULL;
-	}
-	if (ret)
-		dev_warn(ddev->dev,
-			 "drm_aurora: huge shmem mount failed (%d)\n", ret);
-	else if (mnt) {
-		drm_gem_huge_mnt_set_compact_order(ddev, get_order(SZ_2M));
-		dev_info(ddev->dev,
-			 "drm_aurora: huge shmem mount active (within_size, compact_order=%u)\n",
-			 drm_gem_get_huge_compact_order(ddev));
-	}
 }
