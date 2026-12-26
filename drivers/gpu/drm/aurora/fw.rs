@@ -3824,6 +3824,14 @@ impl ActiveSlotSnap {
             word_idx: 0,
         }
     }
+
+    #[inline]
+    pub(crate) fn to_u128(self) -> u128 {
+        const_assert!(MAX_QIDS <= u128::BITS);
+        let lo = if ACTIVE_SLOT_WORDS > 0 { u128::from(self.words[0]) } else { 0 };
+        let hi = if ACTIVE_SLOT_WORDS > 1 { u128::from(self.words[1]) << 64 } else { 0 };
+        lo | hi
+    }
 }
 
 impl Iterator for ActiveSlotIter {
@@ -4215,6 +4223,11 @@ impl M5ThermalState {
         self.converged_mw
     }
 
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    pub(crate) const fn ceiling_mw(&self) -> i64 {
+        self.ceiling_mw
+    }
+
     /// The integral to engage with when none has converged yet.
     ///
     /// Starting at the draw overshoots where cooling is weak, and a fixed cut stalls the GPU where
@@ -4253,15 +4266,20 @@ impl M5ThermalState {
             let fan_req = self.fans_active.then_some(M5FanRequest { permille: 0, immediate: true });
             return (pub_budget, fan_req);
         };
-        if profile.cooling_rank() > self.last_profile.cooling_rank() {
+        let profile_upgraded = profile.cooling_rank() > self.last_profile.cooling_rank();
+        let warm_upgrade = profile_upgraded && self.prev_temp_mc.is_some();
+        if profile_upgraded {
             self.converged_mw = 0;
             self.active = false;
+            self.recent_power_mw = [0; Self::POWER_SAMPLES];
         }
         self.last_profile = profile;
         self.note_live_budget(live_budget_mw, fallback_max_mw);
-        let sample_mw = if self.max_mw != 0 && power_mw > self.max_mw { 0 } else { power_mw };
-        self.recent_power_mw[self.power_index] = sample_mw;
-        self.power_index = (self.power_index + 1) % Self::POWER_SAMPLES;
+        if !warm_upgrade {
+            let sample_mw = if self.max_mw != 0 && power_mw > self.max_mw { 0 } else { power_mw };
+            self.recent_power_mw[self.power_index] = sample_mw;
+            self.power_index = (self.power_index + 1) % Self::POWER_SAMPLES;
+        }
         let dt_ms = if self.last_step_ns == 0 {
             1000
         } else { (now_ns.saturating_sub(self.last_step_ns) / 1_000_000).clamp(100, 5000) as i64 };
@@ -4314,15 +4332,32 @@ impl M5ThermalState {
                 let rise_mc_per_s = slope_mc_per_s.max(0);
                 let prop = Self::KP * error_mc / 1000;
                 let ff = Self::KF * rise_mc_per_s / 1000;
+                let mut just_engaged = false;
                 if !self.active && temp >= target - Self::ENGAGE_BELOW_MC {
-                    self.active = true;
-                    let draw_mw = self.recent_power_mw.iter().copied().max().map_or(0, i64::from);
-                    self.ceiling_mw = draw_mw.max(Self::CEILING_MIN_MW)
-                        .clamp(Self::FLOOR_MW, maximum);
-                    let cold_mw = self.cold_integral_mw(draw_mw);
-                    self.integral_mw = if self.converged_mw != 0 {
-                        self.converged_mw.min(cold_mw)
-                    } else { cold_mw };
+                    if !warm_upgrade || temp >= target {
+                        self.active = true;
+                        just_engaged = true;
+                        if warm_upgrade {
+                            self.ceiling_mw = maximum;
+                            self.integral_mw = i64::from(self.budget_mw)
+                                .max(Self::CEILING_MIN_MW)
+                                .clamp(Self::FLOOR_MW, maximum);
+                        } else {
+                            let draw_mw = self
+                                .recent_power_mw
+                                .iter()
+                                .copied()
+                                .max()
+                                .map_or(0, i64::from);
+                            self.ceiling_mw = draw_mw
+                                .max(Self::CEILING_MIN_MW)
+                                .clamp(Self::FLOOR_MW, maximum);
+                            let cold_mw = self.cold_integral_mw(draw_mw);
+                            self.integral_mw = if self.converged_mw != 0 {
+                                self.converged_mw.min(cold_mw)
+                            } else { cold_mw };
+                        }
+                    }
                 }
                 if self.active && clamped {
                     i64::from(self.budget_mw)
@@ -4330,22 +4365,34 @@ impl M5ThermalState {
                     let floor = Self::FLOOR_MW.min(self.ceiling_mw);
                     let cand = self.integral_mw + Self::KI * error_mc * dt_ms / 1_000_000;
                     let out = prop + cand - ff;
-                    let out = if out > self.ceiling_mw {
-                        self.integral_mw = self.ceiling_mw - prop + ff;
-                        self.ceiling_mw
-                    } else if out < floor {
-                        self.integral_mw = floor - prop + ff;
-                        floor
-                    } else {
-                        self.integral_mw = cand;
-                        self.converged_mw = cand;
-                        out
-                    };
                     if out >= self.ceiling_mw
                         && temp < target - Self::ENGAGE_BELOW_MC - Self::RELEASE_HYST_MC {
                         self.active = false;
                         maximum
-                    } else { out }
+                    } else {
+                        if !just_engaged
+                            && out > self.ceiling_mw
+                            && self.ceiling_mw < maximum
+                            && error_mc > 0
+                        {
+                            let cap_step =
+                                (Self::KP * error_mc * dt_ms / 1_000_000).max(Self::STEP_MW);
+                            self.ceiling_mw = (self.ceiling_mw
+                                + (out - self.ceiling_mw).min(cap_step))
+                                .min(maximum);
+                        }
+                        if out > self.ceiling_mw {
+                            self.integral_mw = self.ceiling_mw - prop + ff;
+                            self.ceiling_mw
+                        } else if out < floor {
+                            self.integral_mw = floor - prop + ff;
+                            floor
+                        } else {
+                            self.integral_mw = cand;
+                            self.converged_mw = cand;
+                            out
+                        }
+                    }
                 } else { maximum }
             }
         };
@@ -6014,6 +6061,7 @@ pub(crate) struct Firmware {
     clpc_set_lock: Mutex<()>,
     #[pin]
     m5_effort: SpinLockIrq<power::M5Effort>,
+    m5_effort_fast: power::M5EffortFastpath,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
@@ -6788,6 +6836,7 @@ impl Firmware {
                 clpc_ctx <- new_spinlock_irq!(None),
                 clpc_set_lock <- new_mutex!(()),
                 m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
+                m5_effort_fast: power::M5EffortFastpath::new(),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
@@ -8355,6 +8404,7 @@ impl Firmware {
         let queued = self.idle_fl.lock().queue_armed_if(|q| !self.active_slots.is_set(q));
         queued
     }
+    #[inline(never)]
     fn retire_ready_sksm_slots_locked(&self, skip_mask: u128) {
         const_assert!(MAX_QIDS <= u128::BITS);
         let active = self.active_slots.snapshot_without_u128(skip_mask);
@@ -8380,35 +8430,62 @@ impl Firmware {
         self.fold_compute_records(&[0; 4]);
         let gpu_ts = shim::timer_counter();
         let now_ns = crate::fence::now_ns();
-        let slots = self.slots.lock();
+        let mut remaining = self.active_slots.snapshot_without_u128(skip_mask).to_u128();
         let mut render_retired = false;
         let mut retired = 0u32;
-        for idx in self.active_slots.snapshot_without_u128(skip_mask).iter() {
-            let Some(ent) = slots[idx].as_ref() else {
-                self.active_slots.clear(idx as u32);
-                continue;
-            };
-            if ent.slot.in_flight() == 0 {
-                self.clear_slot_if_idle(idx as u32, &ent.slot);
-                continue;
+        let mut drained = false;
+        let mut queue_idle_fl = false;
+        let mut batch = crate::fence::SignalBatch::new();
+        while remaining != 0 {
+            {
+                let slots = self.slots.lock();
+                let mut iter_bits = remaining;
+                while iter_bits != 0 {
+                    let ev = iter_bits.trailing_zeros();
+                    iter_bits &= iter_bits - 1;
+                    let idx = ev as usize;
+                    let Some(ent) = slots[idx].as_ref() else {
+                        self.active_slots.clear(ev);
+                        remaining &= !(1u128 << ev);
+                        continue;
+                    };
+                    if ent.slot.in_flight() == 0 {
+                        self.clear_slot_if_idle(ev, &ent.slot);
+                        remaining &= !(1u128 << ev);
+                        continue;
+                    }
+                    let hw_stamp = Self::completion_stamp(ent);
+                    let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
+                        & 0x00ff_ffff;
+                    if delta == 0 || delta >= 0x0080_0000 {
+                        remaining &= !(1u128 << ev);
+                        continue;
+                    }
+                    let asid = ent.asid;
+                    let (r, more) = ent.slot.retire_hardirq_into(
+                        hw_stamp, gpu_ts, &mut batch, |start, end, measured| {
+                            self.feed.note_pass(asid, start, end, now_ns, measured);
+                        },
+                    );
+                    retired = retired.saturating_add(r);
+                    if r != 0 && is_sksm_render_qid(ev) { render_retired = true; }
+                    if !more {
+                        if ent.slot.in_flight() == 0 {
+                            self.clear_slot_if_idle(ev, &ent.slot);
+                        }
+                        remaining &= !(1u128 << ev);
+                    }
+                    if batch.is_full() {
+                        break;
+                    }
+                }
+                if remaining == 0 {
+                    drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
+                    queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
+                }
             }
-            let hw_stamp = Self::completion_stamp(ent);
-            let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
-                & 0x00ff_ffff;
-            if delta == 0 || delta >= 0x0080_0000 { continue; }
-            let asid = ent.asid;
-            let r = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end, measured| {
-                self.feed.note_pass(asid, start, end, now_ns, measured);
-            });
-            retired += r;
-            if r != 0 && is_sksm_render_qid(idx as u32) { render_retired = true; }
-            if ent.slot.in_flight() == 0 {
-                self.clear_slot_if_idle(idx as u32, &ent.slot);
-            }
+            batch.flush();
         }
-        let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
-        let queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
-        drop(slots);
         if drained {
             self.maybe_clear_pmp_gpu_busy();
             self.sksm_clpc_busy_drained();
@@ -8441,6 +8518,7 @@ impl Firmware {
         if st.is_null() || ring.is_null() { return 0; }
         let classic = self.spec.is_classic();
         let mut retired_mask = 0u128;
+        let mut saw_stamp_event = false;
         // SAFETY: `st` and `ring` are valid device-lifetime 256-slot event rings.
         unsafe {
             let mut cons = u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer));
@@ -8463,15 +8541,10 @@ impl Firmware {
                         let [w0, w1, w2, w3, ..] = words;
                         let events = [w0, w1, w2, w3];
                         self.fold_compute_records(&events);
-                        for (w, &mask) in events.iter().enumerate() {
-                            let mut bits = mask;
-                            while bits != 0 {
-                                let b = bits.trailing_zeros();
-                                bits &= bits - 1;
-                                let ev = (w as u32) * 32 + b;
-                                let retired = self.retire_qid_hardirq(ev, gpu_ts);
-                                if retired != 0 && ev < MAX_QIDS { retired_mask |= 1u128 << ev; }
-                            }
+                        let mask = Self::event_mask_to_u128(events);
+                        if mask != 0 {
+                            saw_stamp_event = true;
+                            retired_mask |= self.retire_events_hardirq(mask, gpu_ts);
                         }
                     } else if !classic && tag == abi::EVENT_TAG_TVB_GROW {
                         queue_work(&self.sksm_event_work);
@@ -8563,6 +8636,9 @@ impl Firmware {
                 shim::dsb_ld();
                 gpu_ts = shim::timer_counter();
             }
+        }
+        if saw_stamp_event {
+            self.note_m5_busy();
         }
         retired_mask
     }
@@ -9550,42 +9626,79 @@ impl Firmware {
         }
     }
 
+    #[inline]
+    fn event_mask_to_u128(events: [u32; 4]) -> u128 {
+        const_assert!(MAX_QIDS <= u128::BITS);
+        let raw = u128::from(events[0])
+            | (u128::from(events[1]) << 32)
+            | (u128::from(events[2]) << 64)
+            | (u128::from(events[3]) << 96);
+        if MAX_QIDS >= u128::BITS {
+            raw
+        } else {
+            raw & ((1u128 << MAX_QIDS) - 1)
+        }
+    }
+
+    #[inline(never)]
     fn retire_tier3_slots_values(
         &self,
         cs: [u64; crate::v27_2_rt::COMP_QUEUES],
         rs: u64,
     ) -> u32 {
+        const SLOTS: usize = crate::v27_2_rt::COMP_QUEUES + 1;
+        const_assert!(SLOTS <= u8::BITS as usize);
         let gpu_ts = shim::timer_counter();
-        let mut total = 0u32;
-        let slots = self.slots.lock();
         let now_ns = crate::fence::now_ns();
-        let mut retire_one = |ev: u32, hw_stamp: u64| {
-            if ev >= MAX_QIDS {
-                return;
-            }
-            if let Some(ent) = slots[ev as usize].as_ref() {
-                if ent.slot.in_flight() == 0 {
-                    self.clear_slot_if_idle(ev, &ent.slot);
-                    return;
+        let mut total = 0u32;
+        let mut drained = false;
+        let mut remaining: u8 = (1u8 << SLOTS) - 1;
+        let mut batch = crate::fence::SignalBatch::new();
+        while remaining != 0 {
+            {
+                let slots = self.slots.lock();
+                let mut iter_bits = remaining;
+                while iter_bits != 0 {
+                    let k = iter_bits.trailing_zeros() as usize;
+                    iter_bits &= iter_bits - 1;
+                    let (ev, hw_stamp) = if k < crate::v27_2_rt::COMP_QUEUES {
+                        (crate::v27_2_rt::COMP_EVENT_SLOTS[k], cs[k])
+                    } else {
+                        (crate::v27_2_rt::FS_EVENT_SLOT, rs)
+                    };
+                    let mut more = false;
+                    if ev < MAX_QIDS {
+                        if let Some(ent) = slots[ev as usize].as_ref() {
+                            if ent.slot.in_flight() == 0 {
+                                self.clear_slot_if_idle(ev, &ent.slot);
+                            } else {
+                                let asid = ent.asid;
+                                let (retired, slot_more) = ent.slot.retire_hardirq_into(
+                                    hw_stamp, gpu_ts, &mut batch, |start, end, measured| {
+                                        self.feed.note_pass(asid, start, end, now_ns, measured);
+                                    },
+                                );
+                                more = slot_more;
+                                total = total.saturating_add(retired);
+                                if !more && ent.slot.in_flight() == 0 {
+                                    self.clear_slot_if_idle(ev, &ent.slot);
+                                }
+                            }
+                        }
+                    }
+                    if !more {
+                        remaining &= !(1u8 << k);
+                    }
+                    if batch.is_full() {
+                        break;
+                    }
                 }
-                let asid = ent.asid;
-                let retired = ent.slot.retire_hardirq_with_feed(
-                    hw_stamp, gpu_ts, |start, end, measured| {
-                        self.feed.note_pass(asid, start, end, now_ns, measured);
-                    },
-                );
-                if ent.slot.in_flight() == 0 {
-                    self.clear_slot_if_idle(ev, &ent.slot);
+                if remaining == 0 {
+                    drained = total != 0 && !self.any_active_in_flight_locked(&slots);
                 }
-                total = total.saturating_add(retired);
             }
-        };
-        for qi in 0..crate::v27_2_rt::COMP_QUEUES {
-            retire_one(crate::v27_2_rt::COMP_EVENT_SLOTS[qi], cs[qi]);
+            batch.flush();
         }
-        retire_one(crate::v27_2_rt::FS_EVENT_SLOT, rs);
-        let drained = total != 0 && !self.any_active_in_flight_locked(&slots);
-        drop(slots);
         if total != 0 {
             self.progress.notify();
             if drained {
@@ -9601,41 +9714,81 @@ impl Firmware {
         self.retire_tier3_slots_values(cs, rs)
     }
 
-    fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) -> u32 {
-        if ev >= MAX_QIDS { return 0; }
-        let slots = self.slots.lock();
-        let (retired, slot_in_flight) = slots[ev as usize].as_ref().map_or((0, usize::MAX), |ent| {
-            let hw_stamp = Self::completion_stamp(ent);
-            let now_ns = crate::fence::now_ns();
-            let asid = ent.asid;
-            let retired = ent.slot.retire_hardirq_with_feed(
-                hw_stamp, gpu_ts, |start, end, measured| {
-                    self.feed.note_pass(asid, start, end, now_ns, measured);
-                },
-            );
-            let left = ent.slot.in_flight();
-            if left == 0 {
-                self.clear_slot_if_idle(ev, &ent.slot);
+    #[inline(never)]
+    fn retire_events_hardirq(&self, mut remaining: u128, gpu_ts: u64) -> u128 {
+        let now_ns = crate::fence::now_ns();
+        let classic = self.spec.is_classic();
+        let mut retired_mask = 0u128;
+        let mut any_retired = false;
+        let mut render_retired = false;
+        let mut drained = false;
+        let mut queue_idle_fl = false;
+        let mut batch = crate::fence::SignalBatch::new();
+        while remaining != 0 {
+            let mut classic_events: [(u32, usize); 8] = [(0, 0); 8];
+            let mut classic_n = 0usize;
+            {
+                let slots = self.slots.lock();
+                let mut iter_bits = remaining;
+                while iter_bits != 0 {
+                    let ev = iter_bits.trailing_zeros();
+                    iter_bits &= iter_bits - 1;
+                    let mut more = false;
+                    if let Some(ent) = slots[ev as usize].as_ref() {
+                        let hw_stamp = Self::completion_stamp(ent);
+                        let asid = ent.asid;
+                        let (retired, slot_more) = ent.slot.retire_hardirq_into(
+                            hw_stamp, gpu_ts, &mut batch, |start, end, measured| {
+                                self.feed.note_pass(asid, start, end, now_ns, measured);
+                            },
+                        );
+                        more = slot_more;
+                        if retired != 0 {
+                            any_retired = true;
+                            retired_mask |= 1u128 << ev;
+                            if is_sksm_render_qid(ev) {
+                                render_retired = true;
+                            }
+                        }
+                        if !more {
+                            let left = ent.slot.in_flight();
+                            if left == 0 {
+                                self.clear_slot_if_idle(ev, &ent.slot);
+                            }
+                            if classic && (retired_mask & (1u128 << ev)) != 0 {
+                                classic_events[classic_n] = (ev, left);
+                                classic_n += 1;
+                            }
+                        }
+                    }
+                    if !more {
+                        remaining &= !(1u128 << ev);
+                    }
+                    if batch.is_full() || (classic && classic_n == classic_events.len()) {
+                        break;
+                    }
+                }
+                if remaining == 0 {
+                    drained = (self.spec.is_classic_or_tier3() || any_retired)
+                        && !self.any_active_in_flight_locked(&slots);
+                    queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
+                }
             }
-            (retired, left)
-        });
-        let drained = (self.spec.is_classic_or_tier3() || retired != 0)
-            && !self.any_active_in_flight_locked(&slots);
-        let queue_idle_fl =
-            retired != 0 && is_sksm_render_qid(ev) && self.maybe_queue_idle_fl_locked(&slots);
-        drop(slots);
-        if self.spec.is_classic() && retired != 0 {
-            self.flush_classic_tx_if_event(ev, slot_in_flight);
-            self.classic_wake_next_waiter();
+            batch.flush();
+            if classic && classic_n != 0 {
+                for &(ev, left) in &classic_events[..classic_n] {
+                    self.flush_classic_tx_if_event(ev, left);
+                }
+                self.classic_wake_next_waiter();
+            }
         }
         if drained {
-            if self.spec.is_classic() { self.classic_power_drained(); }
+            if classic { self.classic_power_drained(); }
             self.maybe_clear_pmp_gpu_busy();
             self.sksm_clpc_busy_drained();
         }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
-        self.note_m5_busy();
-        retired
+        retired_mask
     }
 
     fn note_m5_busy(&self) {
@@ -9649,8 +9802,13 @@ impl Firmware {
     #[inline]
     fn note_m5_thermal_activity(&self) {
         if !self.spec.has_m5_thermal_governor() || !self.is_healthy() { return; }
-        self.m5_thermal_active.store(true, Ordering::Relaxed);
-        if !self.m5_thermal_armed.swap(true, Ordering::AcqRel) {
+        if !self.m5_thermal_active.load(Ordering::Relaxed) {
+            self.m5_thermal_active.store(true, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+        }
+        if !self.m5_thermal_armed.load(Ordering::Acquire)
+            && !self.m5_thermal_armed.swap(true, Ordering::AcqRel)
+        {
             shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
         }
     }
@@ -11137,7 +11295,11 @@ impl Firmware {
             shim::clpc_set_effort(prev.raw(), core::ptr::null_mut(), false);
             shim::clpc_quiesce(prev.raw());
         }
-        self.m5_effort.lock().reset();
+        {
+            let mut st = self.m5_effort.lock();
+            st.reset();
+            self.m5_effort_fast.invalidate();
+        }
         self.restore_clpc_effort();
         if next_raw != 0 { self.clpc_raw.store(next_raw, Ordering::Release); }
     }
@@ -11339,6 +11501,11 @@ impl Firmware {
         let bound = self.feed.sustained(now);
         let waiters = shim::out_waiters();
         let compute_waiters = shim::out_compute_waiters();
+        if !keepalive {
+            if let Some(hit) = self.m5_effort_fast.try_fast(now, bound, waiters, compute_waiters) {
+                return hit;
+            }
+        }
         let mut st = self.m5_effort.lock();
         st.note_bound(bound);
         st.note_waiters(now, waiters);
@@ -11348,6 +11515,8 @@ impl Firmware {
         } else {
             let eff = power::m5_submission_effort(true, &st);
             st.note_published(eff);
+            let valid_until = st.fastpath_valid_until(now, eff, waiters, compute_waiters);
+            self.m5_effort_fast.publish(eff, valid_until, waiters.1, compute_waiters.1, bound);
             eff
         };
         (effort, waiters.1)
@@ -11378,6 +11547,19 @@ impl Firmware {
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
         self.note_m5_thermal_activity();
+    }
+
+    #[inline]
+    pub(crate) fn note_clpc_submissions(&self, count: u32) {
+        if count == 0 || self.clpc_raw.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+        if !raw.is_null() {
+            shim::clpc_note_submissions(raw, count);
+        }
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
     }
 
     pub(crate) fn note_m5_submission_history(&self, submissions: u8) {
@@ -15350,7 +15532,11 @@ impl Firmware {
             self.release_m5_gating_hold();
         }
         self.stop_m5_thermal();
-        self.m5_effort.lock().reset();
+        {
+            let mut st = self.m5_effort.lock();
+            st.reset();
+            self.m5_effort_fast.invalidate();
+        }
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false);
