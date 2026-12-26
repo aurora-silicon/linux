@@ -2623,6 +2623,22 @@ int brcmf_p2p_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev)
 	return err;
 }
 
+void brcmf_p2p_vif_removed(struct brcmf_cfg80211_info *cfg,
+			   struct brcmf_cfg80211_vif *vif)
+{
+	struct brcmf_p2p_info *p2p = &cfg->p2p;
+	bool was_device = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif == vif;
+	int i;
+
+	for (i = 0; i < P2PAPI_BSSCFG_MAX; i++) {
+		if (p2p->bss_idx[i].vif == vif)
+			p2p->bss_idx[i].vif = NULL;
+	}
+
+	if (was_device)
+		brcmf_p2p_stop_afx(p2p);
+}
+
 void brcmf_p2p_ifp_removed(struct brcmf_if *ifp, bool locked)
 {
 	struct brcmf_cfg80211_info *cfg;
@@ -2734,9 +2750,14 @@ void brcmf_p2p_detach(struct brcmf_p2p_info *p2p)
 	brcmf_p2p_stop_afx(p2p);
 	vif = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif;
 	if (vif != NULL) {
-		brcmf_p2p_cancel_remain_on_channel(vif->ifp);
+		struct brcmf_if *ifp = vif->ifp;
+
+		brcmf_p2p_cancel_remain_on_channel(ifp);
 		brcmf_p2p_deinit_discovery(p2p);
-		brcmf_remove_interface(vif->ifp, false);
+		if (ifp && ifp->drvr &&
+		    ifp->bsscfgidx >= 0 && ifp->bsscfgidx < BRCMF_MAX_IFS &&
+		    ifp->drvr->iflist[ifp->bsscfgidx] == ifp)
+			brcmf_remove_interface(ifp, false);
 	}
 	brcmf_p2p_stop_afx(p2p);
 	/* just set it all to zero */
