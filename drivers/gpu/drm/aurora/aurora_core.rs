@@ -22867,4 +22867,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_hal200_mesh_ticket_cancel_and_prune() {
+        use crate::admission::{Admission, Job, Ticket};
+
+        /* 1. Aborting an uncommitted Admitted ticket must cancel its Job immediately. */
+        let mut adm = Admission::new();
+        let j1 = ok!(Job::new());
+        let t1 = Ticket::new(j1.clone());
+        checks!(adm.exclusive(1, &j1, Job::ended).is_none());
+        drop(t1);
+        let j2 = ok!(Job::new());
+        checks!(adm.compute(2, &j2, Job::ended).is_none());
+        checks!(adm.exclusive(2, &j2, Job::ended).is_none());
+
+        /* 2. Multi-lane parked Behind tickets: matching requeued head preserves fairness on
+         * retryable errors, while cancellation, replay preemption, or failed keep_suffix drops
+         * only the stale lane and unblocks other VMs. */
+        let mut adm = Admission::new();
+        let slot = stamp_slot!(13, 0);
+        let (f1, s1) = ok!(slot.push(true));
+        let j_owner = ok!(Job::new());
+        let t_owner = Ticket::new(j_owner.clone());
+        checks!(adm.exclusive(1, &j_owner, Job::ended).is_none());
+        t_owner.commit(&f1);
+
+        let j_next = ok!(Job::new());
+        let t_next = Ticket::new(j_next.clone());
+        checks!(adm.exclusive(2, &j_next, Job::ended).is_some());
+
+        let j_turn = ok!(Job::new());
+        let t_turn = Ticket::new(j_turn.clone());
+        checks!(adm.compute(3, &j_turn, Job::ended).is_some());
+
+        let mut tickets = [Some((0x200u32, t_turn)), Some((0x100u32, t_next))];
+        /* Both lanes requeued at their active head (e.g. d.next == 1 with end_cons 0x200/0x100):
+         * tickets stay intact and VM 2 keeps its `next` place ahead of VM 4. */
+        queue::prune_mesh_ticket_slot(&mut tickets[0], Some(0x200));
+        queue::prune_mesh_ticket_slot(&mut tickets[1], Some(0x100));
+        checks!(tickets[0].is_some(), tickets[1].is_some());
+
+        eqs!(slot.retire_hardirq(s1, 1) => 1);
+        /* VM 4 tries exclusive while VM 3's turn and VM 2's next are still live -> blocked. */
+        let j4 = ok!(Job::new());
+        checks!(adm.exclusive(4, &j4, Job::ended).is_some());
+
+        /* Lane 0 (compute turn) is preempted by a replay (head end_cons changes to 0x180);
+         * lane 1 (exclusive next) stays at head 0x100. */
+        queue::prune_mesh_ticket_slot(&mut tickets[0], Some(0x180));
+        queue::prune_mesh_ticket_slot(&mut tickets[1], Some(0x100));
+        checks!(tickets[0].is_none(), tickets[1].is_some(), j_turn.ended(), !j_next.ended());
+        /* VM 2 still beats VM 4 because lane 1's ticket survived. */
+        checks!(adm.exclusive(4, &j4, Job::ended).is_some());
+
+        /* Now lane 1 is cancelled/dropped (backlog head becomes None): VM 4 is unblocked. */
+        queue::prune_mesh_ticket_slot(&mut tickets[1], None);
+        checks!(tickets[1].is_none(), j_next.ended());
+        checks!(adm.exclusive(4, &j4, Job::ended).is_none());
+    }
 }
