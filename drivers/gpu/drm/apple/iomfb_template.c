@@ -503,9 +503,12 @@ static void dcp_flip_clock_start(struct apple_dcp *dcp, u32 id)
 	clock->period_ns = READ_ONCE(dcp->flip_period_ns);
 	clock->gen = READ_ONCE(dcp->flip_gen);
 }
+
 #endif
 
 #if DCP_FW_H17(DCP_FW_VER)
+static void dcp_swapped(struct apple_dcp *dcp, void *data, void *cookie);
+
 static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 			    struct dcp_swap_submit_req_h17p *request,
 			    dcp_callback_t cb, void *cookie)
@@ -534,6 +537,8 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 
 		if (!iomfb_apply_backlight_v27(dcp, request, &brightness_update,
 					       &brightness_nits)) {
+			if (cb == dcp_swapped)
+				dcp_panel_trc_unsubmitted(dcp, request->swap.swap_id);
 			if (cb)
 				cb(dcp, NULL, cookie);
 			return;
@@ -562,16 +567,22 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 		dcp_external_stamp_submit(dcp, &dcp->present_v27.swap);
 		if (dcp_has_panel(dcp) && iomfb_present_has_surface_h17p(request)) {
 			struct dcp_swap_submit_req_v27 *wire = &dcp->present_v27;
-			bool scaled;
 
-			/* A partial update keeps the standing frame's headroom. */
-			if (dcp->edr_present_sdr)
-				dcp_edr_prepare_v27(dcp, &wire->swap, brightness_update,
-						    dcp->edr_present_sdr);
-			scaled = iomfb_v27_scale_pq(dcp, wire);
-			apple_panel_publish_headroom(dcp, scaled);
+			if (dcp->panel_trc && cb == dcp_swapped) {
+				dcp_panel_trc_plan(dcp, wire);
+			} else {
+				/* A partial update keeps the standing frame's headroom. */
+				if (dcp->edr_present_sdr)
+					dcp_edr_prepare_v27(dcp, &wire->swap, brightness_update,
+							    dcp->edr_present_sdr);
+				apple_panel_publish_headroom(dcp, iomfb_v27_scale_pq(dcp, wire));
+			}
 		}
 		dcp_flip_clock_start(dcp, request->swap.swap_id);
+		if (dcp->panel_trc && cb == dcp_swapped) {
+			dcp_panel_trc_send_swap(dcp, &dcp->present_v27, cb, cookie);
+			return;
+		}
 		data = &dcp->present_v27;
 #else
 		iomfb_serialize_present_h17p(&dcp->present_h17p, request);
@@ -3673,7 +3684,7 @@ void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp)
 	}
 	/* The firmware comes back from sleep in its own CM mode. */
 	WRITE_ONCE(dcp->pq_cm_mode0, false);
-	WRITE_ONCE(dcp->panel_curve_checked, false);
+	dcp_panel_curve_reset(dcp);
 #endif
 
 #if DCP_FW_H17(DCP_FW_VER)
@@ -4200,7 +4211,7 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 {
 	struct DCP_FW_NAME(dcp_swap_start_resp) *resp = data;
 
-	if (!resp || resp->ret || (dcp_is_ext26(dcp) && !resp->swap_id)) {
+	if (!resp || resp->ret || ((dcp_is_ext26(dcp) || dcp->panel_trc) && !resp->swap_id)) {
 		dcp_present_rejected(dcp);
 		if (!dcp_indicator_scanout_held(dcp))
 			dcp_indicator_swap_abort(dcp);
@@ -4210,7 +4221,11 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 		return;
 	}
 	/* The attachment its SwapStart carries (do_swap()). */
-	if (!dcp_present_begin(dcp, resp->swap_id, (unsigned long)cookie)) {
+	/* SwapStart can return after a mode change or firmware restart. */
+	if ((dcp->panel_trc && !dcp_panel_trc_can_submit(dcp)) ||
+	    !dcp_present_begin(dcp, resp->swap_id, (unsigned long)cookie)) {
+		if (dcp->panel_trc)
+			dcp_panel_trc_unsubmitted(dcp, resp->swap_id);
 		dcp_present_rejected(dcp);
 		if (!dcp_indicator_scanout_held(dcp))
 			dcp_indicator_swap_abort(dcp);
@@ -4267,6 +4282,30 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 	dcp_swap_submit(dcp, false, &DCP_FW_SWAP(dcp), dcp_swapped, NULL);
 }
 
+#if DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+VISIBLE_IF_KUNIT void dcp_panel_trc_ready(struct apple_dcp *dcp, int error, u32 swap_id)
+{
+	struct dcp_swap_start_resp_h17p resp = { .swap_id = swap_id };
+
+	if (error || !READ_ONCE(dcp->mode_state.valid) || !dcp->connector ||
+	    !READ_ONCE(dcp->connector->connected)) {
+		dcp_panel_trc_unsubmitted(dcp, swap_id);
+		if (!dcp_indicator_scanout_held(dcp))
+			dcp_indicator_swap_abort(dcp);
+		if (dcp_present_retires(dcp))
+			dcp_drm_crtc_vblank(dcp->crtc);
+		return;
+	}
+	if (swap_id) {
+		/* The colour transaction already owns this SwapStart. */
+		dcp_swap_started(dcp, &resp, (void *)(unsigned long)dcp_present_attachment(dcp));
+		return;
+	}
+	dcp_panel_trc_send_swap(dcp, NULL, dcp_swap_started,
+				(void *)(unsigned long)dcp_present_attachment(dcp));
+}
+#endif
+
 /* Helpers to modeset and swap, used to flush */
 static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 {
@@ -4314,6 +4353,10 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 			}
 		}
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		if (dcp->panel_trc) {
+			dcp_panel_trc_chain(dcp, dcp_panel_trc_ready);
+			return;
+		}
 		if (dcp_external_swap_stamps(dcp)) {
 			bool surface = false;
 
@@ -6295,7 +6338,7 @@ static bool dcp_start_prc_cal_begin(struct apple_dcp *dcp)
 /* These sessions program the catalogue's colour ID and tag PQ surfaces. */
 static void iomfb_template_start(struct apple_dcp *dcp)
 {
-	WRITE_ONCE(dcp->panel_curve_checked, false);
+	dcp_panel_curve_restart(dcp);
 	WRITE_ONCE(dcp->prc_cal_uploaded, false);
 	WRITE_ONCE(dcp->prc_disabled_in_fw, false);
 #if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)

@@ -231,6 +231,7 @@ enum dcpep_method {
 	 */
 	dcpep_v27_set_block_a119,
 	dcpep_v27_get_block_a120,
+	dcpep_v27_swap_cancel,
 	dcpep_num_methods
 };
 

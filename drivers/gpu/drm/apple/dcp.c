@@ -6993,7 +6993,7 @@ static bool _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 		break;
 	}
 	WRITE_ONCE(dcp->hdmi_link_settled, false);
-	WRITE_ONCE(dcp->panel_curve_checked, false);
+	dcp_panel_curve_reset(dcp);
 	/* The link set up again starts without HDR10 metadata. */
 	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
 		dcp->active_color.score = -1;
@@ -14779,7 +14779,7 @@ static int dcp_s2r_warm_restart(struct apple_dcp *dcp)
 	iomfb_opaque_x_restarted(dcp);
 	iomfb_v27_prc_restarted(dcp);
 	iomfb_edr_poweroff_v27(dcp);
-	WRITE_ONCE(dcp->panel_curve_checked, false);
+	dcp_panel_curve_restart(dcp);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	if (dcp->s2r_test_ops) {
@@ -20561,7 +20561,7 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp, bool cold)
 	iomfb_opaque_x_restarted(dcp);
 	iomfb_v27_prc_restarted(dcp);
 	iomfb_edr_poweroff_v27(dcp);
-	WRITE_ONCE(dcp->panel_curve_checked, false);
+	dcp_panel_curve_restart(dcp);
 	if (cold) {
 		WRITE_ONCE(dcp_t6041_internal_down, false);
 		dcp_t6041_hib_handshake(dcp);

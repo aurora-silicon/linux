@@ -100,7 +100,7 @@ static_assert(offsetof(struct dcp_surface, unk_num) == 0x1f5);
 static_assert(offsetof(struct dcp_surface, unk_denom) == 0x1f9);
 
 /* Capability discovery is independent of the first active PQ commit. */
-bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr)
+static bool v27_panel_pq(const struct apple_dcp *dcp, bool panel_edr)
 {
 	const struct dcp_method_entry *methods = dcp->v27_methods;
 
@@ -114,9 +114,14 @@ bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr)
 	       !memcmp(methods[dcpep_swap_submit].tag, "A458", 4);
 }
 
+bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr)
+{
+	return !dcp->panel_trc && v27_panel_pq(dcp, panel_edr);
+}
+
 static bool v27_surface_edr(const struct apple_dcp *dcp)
 {
-	return dcp->main_display && iomfb_v27_linear_fp16(dcp, dcp->output_edr);
+	return dcp->main_display && v27_panel_pq(dcp, dcp->output_edr);
 }
 
 static bool v27_pq_rgb(const struct dcp_surface *p)
@@ -171,15 +176,14 @@ bool iomfb_v27_retains_pq(const struct apple_dcp *dcp, u32 updated)
  * even when brightness did not change. Replays start with the original
  * descriptor and follow the current ramp step without accumulating gain.
  */
-bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req)
+static bool v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req, u32 hm)
 {
 	struct dcp_swap_v27 *s = &req->swap;
-	u32 hm = dcp->edr_hm, slots = 0;
 	unsigned int i;
+	u32 slots = 0;
 
-	if (!v27_surface_edr(dcp) || req->swap_null || !dcp->edr_sent ||
-	    !dcp->edr_sdr || hm <= DCP_EDR_UNITY || hm > dcp->panel.edr_ceiling ||
-	    hm > S32_MAX || dcp->edr_restart || READ_ONCE(dcp->edr_bl_off))
+	if (!v27_surface_edr(dcp) || req->swap_null || hm <= DCP_EDR_UNITY ||
+	    hm > dcp->panel.edr_ceiling || hm > S32_MAX || READ_ONCE(dcp->edr_bl_off))
 		return false;
 
 	for (i = 0; i < SWAP_SURFACES; i++) {
@@ -212,6 +216,12 @@ bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *r
 		req->surf[i].base.unk_denom = DCP_EDR_UNITY;
 	}
 	return true;
+}
+
+bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req)
+{
+	return dcp->edr_sent && dcp->edr_sdr && !dcp->edr_restart &&
+	       v27_scale_pq(dcp, req, dcp->edr_hm);
 }
 
 /*
@@ -333,6 +343,20 @@ void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap, bool 
 
 	v27_plan_edr(dcp, swap, carries, sdr, &plan);
 	iomfb_v27_commit_edr(dcp, &plan);
+}
+
+bool iomfb_v27_plan_panel(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *wire,
+			  struct iomfb_edr_plan_v27 *plan)
+{
+	/* Partial updates must not consume a ramp step. */
+	if (!dcp->edr_present_sdr) {
+		iomfb_v27_scale_pq(dcp, wire);
+		return false;
+	}
+	v27_plan_edr(dcp, &wire->swap, wire->swap.brightness_update, dcp->edr_present_sdr, plan);
+	if (plan->sent && !plan->restart)
+		v27_scale_pq(dcp, wire, plan->hm);
+	return true;
 }
 
 struct dcp_h17p_hotplug_request {
@@ -505,6 +529,7 @@ static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 	/* Block set/get: dcp_panel_clear_layer0_curve(). */
 	IOMFB_METHOD("A119", dcpep_v27_set_block_a119),
 	IOMFB_METHOD("A120", dcpep_v27_get_block_a120),
+	IOMFB_METHOD("A485", dcpep_v27_swap_cancel),
 };
 
 /*
@@ -579,6 +604,7 @@ static const struct dcp_method_entry dcp_methods_27_2_h17p[dcpep_num_methods] = 
 	IOMFB_METHOD("A007", dcpep_v27_cm_mode_a007),
 	IOMFB_METHOD("A119", dcpep_v27_set_block_a119),
 	IOMFB_METHOD("A120", dcpep_v27_get_block_a120),
+	IOMFB_METHOD("A485", dcpep_v27_swap_cancel),
 };
 
 /*

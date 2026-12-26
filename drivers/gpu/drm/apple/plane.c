@@ -551,6 +551,12 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	target = pdev ? platform_get_drvdata(pdev) : NULL;
 	fb = new_plane_state->fb;
 
+	/* The explicit input curve belongs to the RGB primary alone. */
+	if (target && target->panel_trc && fb &&
+	    ((!to_apple_plane(plane)->iomfb_surf && fb->format->is_yuv) ||
+	     (to_apple_plane(plane)->iomfb_surf && fb->format->format == DRM_FORMAT_ABGR16161616F)))
+		return -EINVAL;
+
 	if (target && dcp_is_ext26(target) && fb && !iomfb_ext26_backing_fresh(target, fb))
 		return -EINVAL;
 	if (target && dcp_is_ext26(target) && fb &&
