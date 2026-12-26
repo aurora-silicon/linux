@@ -95,6 +95,7 @@ struct usb_hub {
  * @connector_node: firmware identity of the physical connector
  * @reconnect_hs: USB2 hub observed before its SuperSpeed connection
  * @reconnect_ss: SuperSpeed hub requesting that USB2 connection restart
+ * @reconnect_delayed: reconnect_ss waited for backoff or flap quiet time
  * @ss_reconnected: the current USB2 attachment already had its late-SS handover
  * @ss_reconnect_pending: consume the connection event from our own power cycle
  * @ss_handover_seen: peer has received at least one explicit PHY lane handover
@@ -150,6 +151,7 @@ struct usb_port {
 	unsigned int usb3_lpm_u2_permit:1;
 	bool disabled;
 	bool held_off;
+	bool reconnect_delayed;
 	bool ss_reconnected;
 	bool ss_reconnect_pending;
 	bool ss_handover_seen;
