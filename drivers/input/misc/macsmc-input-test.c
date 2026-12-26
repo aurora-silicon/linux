@@ -883,10 +883,96 @@ static void macsmc_input_test_lid_settle_dt(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(750, NULL), 750U);
 }
 
+static enum system_states macsmc_test_sys_state;
+static unsigned int macsmc_test_power_held_queued;
+static unsigned int macsmc_test_emergency_shutdowns;
+
+static enum system_states macsmc_input_test_system_state(void)
+{
+	return macsmc_test_sys_state;
+}
+
+static bool macsmc_input_test_schedule_power_held(void)
+{
+	macsmc_test_power_held_queued++;
+	return true;
+}
+
+static void macsmc_input_test_do_emergency_shutdown(void)
+{
+	macsmc_test_emergency_shutdowns++;
+}
+
+static void macsmc_input_test_reset_power_held(void *data)
+{
+	atomic_set(&macsmc_power_held_triggered, 0);
+}
+
+static void macsmc_input_test_power_held_long_offload(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+
+	atomic_set(&macsmc_power_held_triggered, 0);
+	macsmc_test_sys_state = SYSTEM_RUNNING;
+	macsmc_test_power_held_queued = 0;
+	macsmc_test_emergency_shutdowns = 0;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, macsmc_input_test_reset_power_held, NULL),
+			0);
+
+	kunit_activate_static_stub(test, macsmc_input_system_state,
+				   macsmc_input_test_system_state);
+	kunit_activate_static_stub(test, macsmc_input_schedule_power_held,
+				   macsmc_input_test_schedule_power_held);
+	kunit_activate_static_stub(test, macsmc_input_do_emergency_shutdown,
+				   macsmc_input_test_do_emergency_shutdown);
+
+	/* Release (state == 0) never triggers emergency shutdown. */
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_POWER_HELD_LONG, 0)),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, macsmc_test_power_held_queued, 0U);
+	KUNIT_EXPECT_EQ(test, macsmc_test_emergency_shutdowns, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&macsmc_power_held_triggered), 0);
+
+	/* Ignore emergency shutdown once shutdown/reboot is already under way. */
+	macsmc_test_sys_state = SYSTEM_POWER_OFF;
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_POWER_HELD_LONG, 1)),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, macsmc_test_power_held_queued, 0U);
+	KUNIT_EXPECT_EQ(test, macsmc_test_emergency_shutdowns, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&macsmc_power_held_triggered), 0);
+
+	/* Press while running offloads asynchronously instead of blocking the notifier. */
+	macsmc_test_sys_state = SYSTEM_RUNNING;
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_POWER_HELD_LONG, 1)),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, macsmc_test_power_held_queued, 1U);
+	KUNIT_EXPECT_EQ(test, macsmc_test_emergency_shutdowns, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&macsmc_power_held_triggered), 1);
+
+	/* Duplicate long-hold presses are deduplicated by the one-shot guard. */
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_POWER_HELD_LONG, 1)),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, macsmc_test_power_held_queued, 1U);
+	KUNIT_EXPECT_EQ(test, macsmc_test_emergency_shutdowns, 0U);
+
+	/* The work item skips shutdown if system_state already moved past RUNNING. */
+	KUNIT_EXPECT_PTR_EQ(test, macsmc_power_held_work.func, &macsmc_input_power_held_work);
+	macsmc_test_sys_state = SYSTEM_RESTART;
+	macsmc_input_power_held_work(&macsmc_power_held_work);
+	KUNIT_EXPECT_EQ(test, macsmc_test_emergency_shutdowns, 0U);
+
+	/* When still running, the work item executes the emergency shutdown. */
+	macsmc_test_sys_state = SYSTEM_RUNNING;
+	macsmc_input_power_held_work(&macsmc_power_held_work);
+	KUNIT_EXPECT_EQ(test, macsmc_test_emergency_shutdowns, 1U);
+}
+
 static struct kunit_case macsmc_input_test_cases[] = {
 	KUNIT_CASE(macsmc_input_test_dispatch),
 	KUNIT_CASE(macsmc_input_test_power_button),
 	KUNIT_CASE(macsmc_input_test_other_buttons),
+	KUNIT_CASE(macsmc_input_test_power_held_long_offload),
 	KUNIT_CASE(macsmc_input_test_button_in_sleep),
 	KUNIT_CASE(macsmc_input_test_lid_awake),
 	KUNIT_CASE(macsmc_input_test_lid_close_in_sleep),
