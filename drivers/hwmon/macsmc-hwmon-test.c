@@ -117,6 +117,7 @@ static int die_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 	u32 value;
 
 	switch (key) {
+	case __SMC_KEY('T', 'g', '0', 'D'):
 	case __SMC_KEY('T', 'g', '0', 'f'):
 		value = die_test_gpu;
 		break;
@@ -283,6 +284,56 @@ static int die_test_sample(struct macsmc_hwmon *hwmon, int *temp)
 {
 	hwmon->die_cache_jiffies -= msecs_to_jiffies(MACSMC_DIE_CACHE_MS);
 	return macsmc_hwmon_die_hottest(hwmon, temp);
+}
+
+static void macsmc_hwmon_test_t8122_gpu_floor(struct kunit *test)
+{
+	struct {
+		struct apple_smc smc;
+		struct macsmc_hwmon_sensor sensors[3];
+		struct macsmc_hwmon hwmon;
+	} *ctx;
+	struct macsmc_hwmon *hwmon;
+	int temp;
+	long val;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hwmon = &ctx->hwmon;
+	hwmon->dev = kunit_device_register(test, "macsmc-t8122");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hwmon->dev);
+	dev_set_drvdata(hwmon->dev, hwmon);
+	hwmon->smc = &ctx->smc;
+	hwmon->temp.sensors = ctx->sensors;
+	hwmon->temp.count = ARRAY_SIZE(ctx->sensors);
+	mutex_init(&hwmon->die_lock);
+	mutex_init(&hwmon->fan.lock);
+	die_test_sensor(&ctx->sensors[0], SMC_KEY(Tg0D));
+	die_test_sensor(&ctx->sensors[1], SMC_KEY(Te05));
+	die_test_sensor(&ctx->sensors[2], SMC_KEY(Tg0P));
+	ctx->sensors[2].has_no_data_below = true;
+	ctx->sensors[2].no_data_below = 12000;
+	macsmc_hwmon_t8122_gpu_floor(hwmon);
+	KUNIT_EXPECT_FALSE(test, ctx->sensors[1].has_no_data_below);
+	KUNIT_EXPECT_EQ(test, ctx->sensors[2].no_data_below, 12000);
+
+	/* A discovered GPU channel without a DT threshold, and no CPU fallback. */
+	hwmon->temp.count = 1;
+	ctx->sensors[0].guard = true;
+	hwmon->fan.guard_count = 1;
+	hwmon->fan.guard_limit = 95000;
+	hwmon->fan.guard_hyst = 5000;
+	kunit_activate_static_stub(test, apple_smc_read, die_test_read);
+	die_test_gpu = 0xc0365604; /* -2.849f */
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), -ENODATA);
+	KUNIT_EXPECT_EQ(test, die_test_sample(hwmon, &temp), -ENODATA);
+	guard(mutex)(&hwmon->fan.lock);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_hottest(hwmon, &val), -ENODATA);
+
+	die_test_gpu = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_guard_hottest(hwmon, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 50000L);
 }
 
 /* A GPU key below its no-data threshold is left out of the SoC die zone. */
@@ -800,6 +851,7 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
 	KUNIT_CASE(macsmc_hwmon_test_group_members),
 	KUNIT_CASE(macsmc_hwmon_test_group_read),
+	KUNIT_CASE(macsmc_hwmon_test_t8122_gpu_floor),
 	KUNIT_CASE(macsmc_hwmon_test_die_skips_no_data),
 	KUNIT_CASE(macsmc_hwmon_test_die_never_valid_and_recovery),
 #endif
@@ -896,10 +948,10 @@ static int fan_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 	}
 	if (key == t->fail_read_key)
 		return -EIO;
-	if (key == SMC_KEY(TCMb) || key == SMC_KEY(TVD0)) {
+	if (key == t->temps[0].macsmc_key || key == t->temps[1].macsmc_key) {
 		if (t->temp_fails)
 			return -EIO;
-		value = t->temp[key == SMC_KEY(TVD0)];
+		value = t->temp[key == t->temps[1].macsmc_key];
 		memcpy(buf, &value, size);
 		return size;
 	}
@@ -2278,6 +2330,63 @@ static void macsmc_fan_test_posted_auto_reheat(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
 }
 
+/* A placeholder cannot authorize manual control or end an active guard hold. */
+static void macsmc_fan_test_t8122_guard_loss(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	const u32 off = 0xc0365604; /* -2.849f */
+
+	fan_test_guard(t);
+	t->temps[0].macsmc_key = SMC_KEY(Tg0D);
+	t->temps[1].macsmc_key = SMC_KEY(Tg0v);
+	macsmc_hwmon_t8122_gpu_floor(&t->hwmon);
+	t->temp[0] = t->temp[1] = off;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -ENODATA);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
+	fan_test_released(test, t);
+
+	t->temp[1] = FAN_TEST_T60;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	t->temp[1] = off;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp[0] = FAN_TEST_T95;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp[0] = FAN_TEST_T79;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+}
+
+/* A missing GPU does not mask a valid CPU guard or a later GPU trip. */
+static void macsmc_fan_test_t8122_guard_mixed(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+
+	fan_test_guard(t);
+	t->temps[0].macsmc_key = SMC_KEY(Tg0X);
+	t->temps[1].macsmc_key = SMC_KEY(Te05);
+	macsmc_hwmon_t8122_gpu_floor(&t->hwmon);
+	t->temp[0] = 0xc0365604;
+	t->temp[1] = FAN_TEST_T95;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	fan_test_held(test, t);
+	t->temp[1] = FAN_TEST_T79;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	t->temp[0] = FAN_TEST_T95;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp[0] = FAN_TEST_T60;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+}
+
 /* Hot at the request: the target is refused with -EAGAIN and every fan runs at its maximum. */
 static void macsmc_fan_test_guard_hot_refuses(struct kunit *test)
 {
@@ -3573,6 +3682,8 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_manual_only_request),
 	KUNIT_CASE(macsmc_fan_test_no_limit_refuses),
 	KUNIT_CASE(macsmc_fan_test_guard_cool),
+	KUNIT_CASE(macsmc_fan_test_t8122_guard_loss),
+	KUNIT_CASE(macsmc_fan_test_t8122_guard_mixed),
 	KUNIT_CASE(macsmc_fan_test_guard_hot_refuses),
 	KUNIT_CASE(macsmc_fan_test_guard_boundary),
 	KUNIT_CASE(macsmc_fan_test_guard_trips),

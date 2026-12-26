@@ -80,3 +80,42 @@
 		status = "disabled";
 	};
 };
+
+&smc_hwmon {
+	/* Tg0 keys can return placeholders even under GPU load. */
+	temperature-Tg0D {
+		apple,key-id = "Tg0D";
+		label = "GPU Tg0D";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0P {
+		apple,key-id = "Tg0P";
+		label = "GPU Tg0P";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0X {
+		apple,key-id = "Tg0X";
+		label = "GPU Tg0X";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0b {
+		apple,key-id = "Tg0b";
+		label = "GPU Tg0b";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0j {
+		apple,key-id = "Tg0j";
+		label = "GPU Tg0j";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0v {
+		apple,key-id = "Tg0v";
+		label = "GPU Tg0v";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+};

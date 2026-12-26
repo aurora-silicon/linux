@@ -2191,6 +2191,27 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 }
 
 /*
+ * T8122 GPU keys can return a placeholder even under load. Apply the
+ * floor to the final channel list, including implicit die keys on older
+ * trees, explicitly described keys and discovered temperatures.
+ */
+static void macsmc_hwmon_t8122_gpu_floor(struct macsmc_hwmon *hwmon)
+{
+	u32 i;
+
+	for (i = 0; i < hwmon->temp.count; i++) {
+		struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[i];
+
+		if ((sensor->macsmc_key & 0xffffff00) != __SMC_KEY('T', 'g', '0', 0))
+			continue;
+		if (!sensor->has_no_data_below || sensor->no_data_below < 10000) {
+			sensor->has_no_data_below = true;
+			sensor->no_data_below = 10000;
+		}
+	}
+}
+
+/*
  * apple,fan-guard-keys: temperature channels (discovered or described) watched
  * while a fan is in manual mode. Keys this SMC lacks are skipped; if the
  * property is there and none is left, manual control is refused (fail closed).
@@ -3629,6 +3650,9 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	ret = macsmc_hwmon_discover_temperatures(hwmon);
 	if (ret)
 		return dev_err_probe(hwmon->dev, ret, "Temperature discovery failed\n");
+
+	if (of_machine_is_compatible("apple,t8122"))
+		macsmc_hwmon_t8122_gpu_floor(hwmon);
 
 	if (hwmon->die_listed == 1 && hwmon->die_count == 1 &&
 	    macsmc_hwmon_parse_fan_assist(hwmon->dev->of_node, &hwmon->fan_assist))
