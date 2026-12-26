@@ -617,6 +617,7 @@ static const struct ave_fw_build ave_t8152_builds[] = {
 static const struct ave_variant ave_t8152 = {
 	.regs = &ave_coproc_v40,
 	.builds = ave_t8152_builds,
+	.max_sessions = 3,
 	.build_count = ARRAY_SIZE(ave_t8152_builds),
 	.boot_device_id = 30,
 	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
