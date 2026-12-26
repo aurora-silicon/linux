@@ -9912,12 +9912,20 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 			dcp_rtkit_live_unmap(&live_rtkit);
 		goto err_piodma;
 	}
+	bool adopt_running = !live &&
+			     of_device_is_compatible(dev->of_node, "apple,t8152-dcp") &&
+			     dcp->fixed_phy && dcp->hw.afk_adopt_endpoints;
+
 	/* External H17P supplies shared-buffer addresses during RTKit startup. */
 	if (live)
 		dcp->rtk = apple_rtkit_init_adopted_with_session(
 			dev, dcp, "mbox", 0,
 			dcp->hw.link_report ? &link_report_rtkit_ops : &dcp_rtkit_ops,
 			&live_rtkit.session);
+	else if (adopt_running)
+		dcp->rtk = apple_rtkit_init_adopted(
+			dev, dcp, "mbox", 0,
+			dcp->hw.link_report ? &link_report_rtkit_ops : &dcp_rtkit_ops);
 	else if (dcp->hw.iomfb_method_profile ==
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
 		dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0,
@@ -9936,7 +9944,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 	ret = devm_add_action_or_reset(dev, dcp_release_rtkit, dcp);
 	if (ret)
 		goto err_piodma;
-	dcp->rtkit_adopted = live;
+	dcp->rtkit_adopted = live || adopt_running;
 	dcp_s2r_check_dt(dcp);
 	/* The host has mapped the DT power chains before component bind. */
 	dcp->t6041_ext_idle = t6041_ext_idle && dcp_t6041_ext_idle_supported(dcp);
@@ -9953,6 +9961,8 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 	/* Announce host readiness before awaiting external IOP readiness. */
 	if (live)
 		ret = 0;	/* HELLO and EPMAP happened before the handoff */
+	else if (adopt_running)
+		ret = apple_rtkit_adopt_running(dcp->rtk);
 	else if (dcp->hw.iomfb_method_profile ==
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
 		ret = apple_rtkit_wake_early_ap(dcp->rtk);
@@ -11331,6 +11341,24 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
 		dcp->hw = apple_dcp_hw_t8132_v27;
+	/*
+	 * T8152 desktop HDMI (J873g): main DCP driving the dedicated lpdptx PHY
+	 * through the PS190 converter. Stage 1 already negotiated RTKit when
+	 * lighting HDMI and stopped the AFK endpoints at handoff, so adopt the
+	 * running RTKit session and open the DPTX controller (0x24) and ports
+	 * (0x2a) where the 27.2 firmware serves them.
+	 */
+	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
+	    of_device_is_compatible(dev->of_node, "apple,t8152-dcp") &&
+	    of_property_match_string(dev->of_node, "apple,connector-type", "HDMI-A") >= 0) {
+		dcp->hw.num_dptx_ports = 2;
+		dcp->hw.only_120hz_modes = false;
+		dcp->hw.sink_metadata_edid = true;
+		dcp->hw.link_report = true;
+		dcp->hw.dptx_endpoint = DPTX_ENDPOINT;
+		dcp->hw.dptx_controller = true;
+		dcp->hw.afk_adopt_endpoints = true;
+	}
 	dcp_set_xrgb_alpha(dcp, fw_compat);
 	/* Without a static layout the stop needs a device tree power layout. */
 	if (dcp->hw.s2r && !dcp->hw.s2r_layout &&
@@ -17018,6 +17046,199 @@ static void dcp_sleep_dp2hdmi_off(struct apple_dcp *dcp)
 	dcp->dp2hdmi_sleep_off = true;
 }
 
+/*
+ * T8152 desktop HDMI (J873g): main DCP driving the dedicated lpdptx PHY
+ * through the PS190 converter. Unlike T6000/T8142, DISP_CPU is firmware-owned
+ * behind PSD (no apple,display-power words): stopping the firmware through
+ * RTKit lets it drop its PSD votes before deep sleep, and sleep_return
+ * warm-restarts it on wake.
+ */
+static bool dcp_t8152_hdmi_sleep(const struct apple_dcp *dcp)
+{
+	return of_device_is_compatible(dcp->dev->of_node, "apple,t8152-dcp") &&
+	       dcp->fixed_phy && dcp->hdmi_hpd &&
+	       dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	       dcp->v27_methods &&
+	       dcp->v27_methods[dcpep_unnamed_500].tag[0];
+}
+
+static int dcp_t8152_hdmi_suspend(struct apple_dcp *dcp)
+{
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	void __iomem *status = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS;
+	ktime_t settle;
+	int ret;
+
+	if (IS_ERR_OR_NULL(dcp->rtk) || IS_ERR_OR_NULL(dcp->coproc_reg))
+		return 0;
+	if (dcp->t8152_s2r_stopped)
+		return 0;
+	if (READ_ONCE(dcp->crashed))
+		return -EBUSY;
+
+	dcp_hdcp_quiesce(dcp);
+	dcp_disable_typec_work(dcp, false);
+	dcp_s2r_hdmi_irq_disable(dcp);
+
+	settle = ktime_add_ms(ktime_get(), DCP_V27_EXT_WITHDRAW_MS);
+	dcp_s2r_ext_dptx_settle(dcp, settle, "before the withdrawal");
+	ret = dcp_s2r_ext_disconnect(dcp);
+	if (ret) {
+		dcp_enable_typec_work(dcp);
+		dcp_fabric_hdmi_converter_idle(dcp);
+		dcp_s2r_hdmi_irq_enable(dcp);
+		return ret;
+	}
+	dcp_s2r_ext_dptx_settle(dcp, settle, "after the withdrawal");
+
+	dcp_drain_for_sleep(dcp);
+	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+	iomfb_pause_presentation(dcp, true);
+	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
+		iomfb_pause_presentation(dcp, false);
+		dcp_enable_typec_work(dcp);
+		dcp_fixed_hdmi_reconnect(dcp, false);
+		dcp_fabric_hdmi_converter_idle(dcp);
+		dcp_s2r_hdmi_irq_enable(dcp);
+		dev_err(dcp->dev, "T8152 HDMI S2R: display updates still pending, refusing sleep\n");
+		return -EBUSY;
+	}
+
+	dcp_s2r_ext_quiesce_endpoints(dcp);
+	dcp_edr_tick_stop(dcp);
+
+	ret = dcp_s2r_500(dcp);
+	if (ret) {
+		dev_err(dcp->dev, "T8152 HDMI S2R: no reply to A500: %d\n", ret);
+		WRITE_ONCE(dcp->crashed, true);
+		return ret == -ETIMEDOUT ? -EBUSY : ret;
+	}
+
+	usleep_range(5000, 6000);
+	if (iomfb_wait_channels_idle(dcp, 100))
+		dev_warn(dcp->dev, "T8152 HDMI S2R: firmware calls still in flight before idle\n");
+	apple_rtkit_poll(dcp->rtk);
+	apple_rtkit_flush_rx(dcp->rtk);
+
+	dcp_s2r_find_darts(dcp);
+	if (dcp->s2r_disp_dart) {
+		ret = dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, true);
+		if (ret) {
+			dcp_s2r_put_darts(dcp);
+			goto err_unwind_running;
+		}
+	}
+	if (dcp->s2r_dcp_dart) {
+		ret = dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, true);
+		if (ret) {
+			if (dcp->s2r_disp_dart)
+				dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false);
+			dcp_s2r_put_darts(dcp);
+			goto err_unwind_running;
+		}
+	}
+
+	ret = apple_rtkit_sleep_stop(dcp->rtk, control);
+	if (ret) {
+		u32 ctrl = readl(control);
+		u32 stat = readl(status);
+		bool running = !READ_ONCE(dcp->crashed) &&
+			       (ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+
+		if (dcp->s2r_dcp_dart)
+			dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, false);
+		if (dcp->s2r_disp_dart)
+			dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false);
+		dcp_s2r_put_darts(dcp);
+		dev_err(dcp->dev, "T8152 HDMI S2R: firmware did not go idle: %d, control %#x status %#x\n",
+			ret, ctrl, stat);
+		if (running) {
+			dcp_s2r_idle_undo(dcp);
+			goto err_unwind_running;
+		}
+		WRITE_ONCE(dcp->crashed, true);
+		return (ret == -ETIMEDOUT || ret == -ETIME) ? -EBUSY : ret;
+	}
+
+	dcp_s2r_put_darts(dcp);
+	dcp->t8152_s2r_stopped = true;
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	dcp_pmc_forget(dcp);
+	dev_info(dcp->dev, "T8152 HDMI S2R: firmware stopped (control %#x status %#x)\n",
+		 readl(control), readl(status));
+	return 0;
+
+err_unwind_running:
+	iomfb_pause_presentation(dcp, false);
+	dcp_enable_typec_work(dcp);
+	dcp_fixed_hdmi_reconnect(dcp, false);
+	dcp_fabric_hdmi_converter_idle(dcp);
+	dcp_s2r_hdmi_irq_enable(dcp);
+	return (ret == -ETIMEDOUT || ret == -ETIME) ? -EBUSY : ret;
+}
+
+static int dcp_t8152_hdmi_resume(struct apple_dcp *dcp)
+{
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	int ret;
+
+	if (!dcp->t8152_s2r_stopped)
+		return 0;
+	if (IS_ERR_OR_NULL(dcp->rtk) || IS_ERR_OR_NULL(dcp->coproc_reg))
+		return 0;
+	/*
+	 * After a refused sleep the firmware has idled with its power kept and
+	 * cannot warm-restart without a real power loss. Leave it stopped (and
+	 * its DARTs dark) so the next real sleep restarts it cleanly on wake.
+	 */
+	if (!pm_resume_via_firmware()) {
+		dev_info(dcp->dev, "T8152 HDMI S2R: sleep refused, keeping firmware stopped until next sleep\n");
+		return 0;
+	}
+
+	dcp_s2r_find_darts(dcp);
+	if (dcp->s2r_dcp_dart)
+		dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, false);
+	if (dcp->s2r_disp_dart)
+		dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false);
+	dcp_s2r_put_darts(dcp);
+
+	iomfb_opaque_x_restarted(dcp);
+	iomfb_v27_prc_restarted(dcp);
+	iomfb_edr_poweroff_v27(dcp);
+	iomfb_v27_idle_cache_reset(dcp);
+
+	ret = apple_rtkit_sleep_return(dcp->rtk, control);
+	dev_info(dcp->dev, "T8152 HDMI S2R: resume ret=%d\n", ret);
+	if (ret) {
+		dcp_s2r_find_darts(dcp);
+		if (dcp->s2r_disp_dart)
+			dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, true);
+		if (dcp->s2r_dcp_dart)
+			dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, true);
+		dcp_s2r_put_darts(dcp);
+		WRITE_ONCE(dcp->crashed, true);
+		dev_warn(dcp->dev, "T8152 HDMI S2R: firmware did not restart (%d); display stays off until next sleep or reboot\n",
+			 ret);
+		return 0;
+	}
+
+	dcp->t8152_s2r_stopped = false;
+	WRITE_ONCE(dcp->crashed, false);
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	iomfb_pause_presentation(dcp, false);
+	dcp_enable_typec_work(dcp);
+	dcp_fabric_hdmi_reinit(dcp, "after deep sleep");
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		dcp->dptxport[0].connected = false;
+		dcp->dptxport[1].connected = false;
+	}
+	dcp_fixed_hdmi_reconnect(dcp, false);
+	dcp_fabric_hdmi_converter_idle(dcp);
+	dcp_s2r_hdmi_irq_enable(dcp);
+	return 0;
+}
+
 static int dcp_platform_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -17057,6 +17278,9 @@ static int dcp_platform_suspend(struct device *dev)
 	dcp->s2r_prewarmed = false;
 
 	iomfb_v27_idle_cache_cancel(dcp);
+
+	if (pm_suspend_via_firmware() && dcp_t8152_hdmi_sleep(dcp))
+		return dcp_t8152_hdmi_suspend(dcp);
 
 	if (pm_suspend_via_firmware() && dcp_v27_sleep_selected(dcp))
 		return dcp_v27_sleep_suspend(dcp);
@@ -17497,6 +17721,8 @@ static int dcp_platform_resume(struct device *dev)
 		return dcp_iboot_resume(dcp);
 	if (dcp->ext272)
 		return dcp_ext272_resume(dcp);
+	if (dcp->t8152_s2r_stopped)
+		return dcp_t8152_hdmi_resume(dcp);
 
 	if (dcp_v27_sleep_selected(dcp) && dcp_v27_sleep_active(dcp))
 		return dcp_v27_sleep_resume(dcp);

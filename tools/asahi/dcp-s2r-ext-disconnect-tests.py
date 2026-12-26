@@ -34,7 +34,13 @@ MUTATIONS = {
     ),
     # Old bug: route every s2r_ext pipe through dcp_external_disconnect().
     "always-external": (
+        "\t/* The connects are drained above: what they left unanswered goes first. */\n"
+        "\tsettle = ktime_add_ms(ktime_get(), DCP_V27_EXT_WITHDRAW_MS);\n"
+        "\tdcp_s2r_ext_dptx_settle(dcp, settle, \"before the withdrawal\");\n"
         "\tret = dcp_s2r_ext_disconnect(dcp);\n",
+        "\t/* The connects are drained above: what they left unanswered goes first. */\n"
+        "\tsettle = ktime_add_ms(ktime_get(), DCP_V27_EXT_WITHDRAW_MS);\n"
+        "\tdcp_s2r_ext_dptx_settle(dcp, settle, \"before the withdrawal\");\n"
         "\tret = dcp_external_disconnect(dcp, false);\n",
     ),
     # Cap firmware-27 HPD-low wait at 1 s instead of DCP_V27_EXT_WITHDRAW_MS.

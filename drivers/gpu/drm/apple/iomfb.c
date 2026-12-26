@@ -10678,6 +10678,8 @@ int iomfb_start_rtkit(struct apple_dcp *dcp)
 	}
 	/* Desktop 26.x started the transport with its auxiliary endpoints. */
 	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP) {
+		if (dcp->hw.afk_adopt_endpoints)
+			apple_rtkit_adopt_ep(dcp->rtk, IOMFB_ENDPOINT);
 		ret = apple_rtkit_start_ep(dcp->rtk, IOMFB_ENDPOINT);
 		if (ret)
 			return ret;

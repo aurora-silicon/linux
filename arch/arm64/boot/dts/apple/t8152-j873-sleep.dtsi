@@ -17,6 +17,6 @@
 	 * AOP.CPUWakeupAP (5), AOP.OutboxNotEmpty (35).
 	 */
 	apple,wake-enable = <165 89 91 93 95 181 237 5 35>;
-	apple,display-coprocessors = <&dcp_iboot>, <&dcpext_iboot>, <&dcpext1_iboot>;
+	apple,display-coprocessors = <&dcp>, <&dcpext_iboot>, <&dcpext1_iboot>;
 	apple,sleep-tested;
 };

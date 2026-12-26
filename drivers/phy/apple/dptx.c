@@ -18,6 +18,7 @@
 #include <dt-bindings/phy/phy.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
+#include <linux/iopoll.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/phy/phy.h>
@@ -25,6 +26,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/types.h>
 #if IS_ENABLED(CONFIG_PHY_APPLE_DPTX_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 #include <kunit/static_stub.h>
@@ -39,6 +41,7 @@ enum apple_dptx_type {
 	DPTX_PHY_T8112,
 	DPTX_PHY_T6020,
 	DPTX_PHY_T6050,
+	DPTX_PHY_T8152,
 };
 
 /* The PLL core calibration the board describes, in t6050_pll_core_cfg() order. */
@@ -71,11 +74,15 @@ struct apple_dptx_phy {
 	struct {
 		void __iomem *core;
 		void __iomem *dptx;
+		void __iomem *ps;
+		void __iomem *psd;
 	} regs;
 
-	/* T6050 */
+	/* T6050 / T8152 */
 	u32 cal[T6050_NR_CAL];
 	bool cal_set[T6050_NR_CAL];
+	const __be32 *tunable;
+	int tunable_len;
 	u32 source_select;
 	bool pclkdrv_select;
 	bool active;
@@ -947,9 +954,285 @@ static int t6050_probe(struct apple_dptx_phy *phy)
 	return 0;
 }
 
+/*
+ * T8152 (J873g/J804) dedicated lpdptx PHY behind the display crossbar.
+ * Lanes start at dptx+0x4500 with stride 0x2800; core is the APB block
+ * (source select +0x10, block power +0x48, shadow latch +0xa0).
+ */
+#define T8152_LANE0_OFFSET	0x4500
+#define T8152_LANE_STRIDE	0x2800
+#define T8152_PS_TARGET		GENMASK(3, 0)
+#define T8152_PS_ACTUAL		GENMASK(7, 4)
+#define T8152_PS_FLAGS		GENMASK(9, 8)
+#define T8152_PSD_STATE		0x80
+#define T8152_PSD_TARGET	0x90
+#define T8152_POWER_TIMEOUT_US	100000
+
+static const struct {
+	u32 rate;	/* Mbit/s */
+	u32 w[22];
+} t8152_pll_cfgs[] = {
+	{ 1620,
+	  { 1, 0x21c, 0, 0, 1, 0x13, 1, 0, 0, 0x1a, 1, 0x3c, 2, 1, 0, 0, 1, 0,
+	    0, 0, 1, 3 } },
+	{ 2700,
+	  { 1, 0x1c2, 0x1fff, 0x3ffe, 1, 0x13, 1, 0, 0, 0x1a, 1, 0x32, 2, 1, 0,
+	    0, 1, 0, 0, 0, 1, 3 } },
+	{ 5400,
+	  { 0, 0x1c2, 0x1fff, 0x3ffe, 1, 9, 1, 0, 0, 0x1a, 1, 0x32, 1, 0, 0, 1,
+	    0, 0, 0, 1, 1, 3 } },
+	{ 8100,
+	  { 0, 0x2a3, 0x2ffd, 0x3ffc, 1, 9, 1, 0, 0, 0x1a, 1, 0x5a, 1, 0, 0, 1,
+	    0, 0, 0, 1, 1, 3 } },
+};
+
+static const u32 *t8152_find_pll_cfg(u32 rate)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(t8152_pll_cfgs); i++)
+		if (t8152_pll_cfgs[i].rate == rate)
+			return t8152_pll_cfgs[i].w;
+	return NULL;
+}
+
+static int t8152_pll_command(struct apple_dptx_phy *phy, u32 command)
+{
+	int i;
+
+	T6050_D(phy, 0x408, 6, 0x40, 1);
+	T6050_D(phy, 0x408, 0, 0x7, command);
+	T6050_D(phy, 0x408, 3, 0x8, 1);
+	for (i = 0; i < 10; i++) {
+		usleep_range(16, 32);
+		if (readl(phy->regs.dptx + 0x408) & BIT(19))
+			break;
+	}
+	T6050_D(phy, 0x408, 3, 0x8, 0);
+	T6050_D(phy, 0x408, 6, 0x40, 0);
+	if (i == 10) {
+		dev_err(phy->dev, "T8152 DPTX PHY: no ACK to PLL command %u\n", command);
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+static void t8152_set_lanes(struct apple_dptx_phy *phy, u32 lanes)
+{
+	static const u32 offsets[] = { 0x64, 0x24, 0x24, 0x48, 0x48, 0x5c, 0x5c, 0x48 };
+	static const u32 shifts[] = { 4, 4, 1, 0, 1, 2, 3, 4 };
+	static const u32 masks[] = { 0x10, 0x10, 0x2, 0x1, 0x2, 0x4, 0x8, 0x10 };
+
+	/* The T8152 PHY does not accept a zero lane count. */
+	if (!lanes)
+		return;
+
+	T6050_D(phy, 0x2400, 0, 0x1, 0);
+	for (u32 lane = 0; lane < DPTX_MAX_LANES; lane++) {
+		u32 base = T8152_LANE0_OFFSET + lane * T8152_LANE_STRIDE;
+
+		for (size_t i = 0; i < ARRAY_SIZE(offsets); i++)
+			T6050_D(phy, base + offsets[i], shifts[i], masks[i], lane >= lanes);
+	}
+	T6050_D(phy, 0x2420, 0, 0xf, 0xf & ~((1U << lanes) - 1));
+	T6050_D(phy, 0x2400, 0, 0x1, 1);
+	phy->active_lanes = lanes;
+}
+
+static int t8152_set_link_rate(struct apple_dptx_phy *phy, u32 rate)
+{
+	const u32 *w = t8152_find_pll_cfg(rate);
+	bool half;
+	int ret;
+
+	if (!w)
+		return -EINVAL;
+
+	dev_dbg(phy->dev, "T8152 DPTX PHY: link rate %u Mbit/s\n", rate);
+	T6050_D(phy, 0x2400, 0, 0x1, 0);
+	ret = t8152_pll_command(phy, 0);
+	if (ret)
+		return ret;
+
+	/* PLL frequency, downspread off */
+	T6050_D(phy, 0x6c0, 0, 0x7ff, w[1]);
+	T6050_D(phy, 0x6c0, 11, 0x800, w[6]);
+	T6050_D(phy, 0x6c0, 13, 0x2000, w[10]);
+	T6050_D(phy, 0x6c0, 18, 0x3c0000, w[21]);
+	T6050_D(phy, 0x6c4, 14, 0xfffc000, w[2]);
+	T6050_D(phy, 0x6c4, 0, 0x3fff,
+		(!(w[7] & 1) && w[2] < 2) ? 0 : w[3]);
+	T6050_D(phy, 0x6c8, 14, 0xc000, w[0]);
+	T6050_D(phy, 0x6c8, 8, 0x100, 0);
+	T6050_D(phy, 0x6c8, 0, 0xff, w[8]);
+	T6050_D(phy, 0x6c8, 9, 0x3e00, w[5]);
+	T6050_D(phy, 0x6c8, 16, 0x10000, w[17]);
+	T6050_D(phy, 0x6c8, 26, 0xfc000000, w[9]);
+	T6050_D(phy, 0x6cc, 0, 0x7f, w[11]);
+	T6050_D(phy, 0x6cc, 9, 0x600, w[13]);
+	T6050_D(phy, 0x6cc, 11, 0x7800, w[14]);
+	T6050_D(phy, 0x6cc, 15, 0x38000, w[15]);
+	T6050_D(phy, 0x6cc, 20, 0x100000, w[16]);
+	T6050_D(phy, 0x6cc, 21, 0x200000, w[18]);
+	T6050_D(phy, 0x6cc, 22, 0xc00000, w[19]);
+	T6050_D(phy, 0x6cc, 24, 0x3000000, w[4]);
+	T6050_D(phy, 0x6cc, 26, 0xc000000, w[20]);
+
+	t6050_shadow_update(phy);
+
+	/* Half link rate from HBR (2700 Mbit/s) up */
+	half = rate >= 2700;
+	T6050_D(phy, 0x2400, 2, 0x4, 0);
+	T6050_D(phy, 0x2400, 3, 0x8, !half);
+	T6050_D(phy, 0x0000, 17, 0x20000, !half);
+
+	ret = t8152_pll_command(phy, 7);
+	if (ret)
+		return ret;
+	if (!(readl(phy->regs.dptx + 0x438) & BIT(30))) {
+		dev_err(phy->dev, "T8152 DPTX PHY: PLL failed to lock at %u Mbit/s\n", rate);
+		return -EIO;
+	}
+	phy->rate = rate;
+	return 0;
+}
+
+static int t8152_power_up(struct apple_dptx_phy *phy)
+{
+	u32 val;
+	int ret;
+
+	if (phy->regs.ps && (readl(phy->regs.ps) & T8152_PS_ACTUAL) != T8152_PS_ACTUAL) {
+		val = readl(phy->regs.ps) & ~(T8152_PS_TARGET | T8152_PS_FLAGS);
+		writel(val | T8152_PS_TARGET, phy->regs.ps);
+		ret = readl_poll_timeout(phy->regs.ps, val,
+					 (val & T8152_PS_ACTUAL) == T8152_PS_ACTUAL,
+					 10, T8152_POWER_TIMEOUT_US);
+		if (ret) {
+			dev_err(phy->dev, "T8152 DPTX PHY: power state stays %#x\n", val);
+			return ret;
+		}
+	}
+	if (phy->regs.psd && (readl(phy->regs.psd + T8152_PSD_STATE) & 7)) {
+		writel(0, phy->regs.psd + T8152_PSD_TARGET);
+		ret = readl_poll_timeout(phy->regs.psd + T8152_PSD_STATE, val, !(val & 7),
+					 10, T8152_POWER_TIMEOUT_US);
+		if (ret) {
+			dev_err(phy->dev, "T8152 DPTX PHY: PSD state stays %#x\n", val);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static int t8152_activate(struct apple_dptx_phy *phy, u32 source)
+{
+	u32 val;
+	int ret;
+
+	if (phy->active)
+		return 0;
+
+	ret = t8152_power_up(phy);
+	if (ret)
+		return ret;
+
+	mask32(phy->regs.core + 0x10, 0xf, source & 0xf);
+
+	/* PLL, AUX and PHY power enables */
+	set32(phy->regs.core + 0x48, 0x010);
+	usleep_range(1000, 2000);
+	set32(phy->regs.core + 0x48, 0x020);
+	clear32(phy->regs.core + 0x48, 0x040);
+	set32(phy->regs.core + 0x48, 0x100);
+	usleep_range(1000, 2000);
+	set32(phy->regs.core + 0x48, 0x200);
+	clear32(phy->regs.core + 0x48, 0x400);
+	set32(phy->regs.core + 0x48, 0x001);
+	usleep_range(1000, 2000);
+	set32(phy->regs.core + 0x48, 0x002);
+	clear32(phy->regs.core + 0x48, 0x004);
+
+	for (int i = 0; i + 3 <= phy->tunable_len; i += 3) {
+		void __iomem *reg = phy->regs.dptx + be32_to_cpu(phy->tunable[i]);
+
+		mask32(reg, be32_to_cpu(phy->tunable[i + 1]),
+		       be32_to_cpu(phy->tunable[i + 2]));
+	}
+
+	T6050_D(phy, 0x08d0, 4, 0x10, 1);	/* single-ended PLL clock */
+	T6050_D(phy, 0x0000, 1, 0x02, 1);	/* PLL on */
+	T6050_D(phy, 0x1400, 0, 0x01, 0);	/* AUX common control */
+	T6050_D(phy, 0x1c00, 4, 0x3f0, 0x3c);	/* PHY on */
+	T6050_D(phy, 0x0000, 0, 0x01, 1);
+	usleep_range(1000, 2000);
+	t8152_set_lanes(phy, DPTX_MAX_LANES);
+
+	if (readl_poll_timeout(phy->regs.dptx + 0x1c04, val, val & 1, 10, 1000000))
+		dev_warn(phy->dev, "T8152 DPTX PHY: impedance calibration timed out\n");
+	T6050_D(phy, 0x1c00, 4, 0x3f0, 0x3f);
+	val = readl(phy->regs.dptx + 0x1c24);
+	T6050_D(phy, 0x1c18, 15, 0x3f8000, (val >> 6) & 0x7f);
+	T6050_D(phy, 0x1c18, 14, 0x4000, 1);
+
+	phy->active = true;
+	dev_info(phy->dev, "T8152 DPTX PHY: up from cold, source %u\n", source);
+	return 0;
+}
+
+static void __iomem *dptx_phy_ioremap_byname(struct platform_device *pdev,
+					     const char *name);
+
+static int t8152_probe(struct platform_device *pdev, struct apple_dptx_phy *phy)
+{
+	struct device_node *np = phy->dev->of_node;
+	u32 v = 0;
+
+	phy->regs.ps = dptx_phy_ioremap_byname(pdev, "phy-ps");
+	if (IS_ERR(phy->regs.ps))
+		return PTR_ERR(phy->regs.ps);
+	phy->regs.psd = dptx_phy_ioremap_byname(pdev, "phy-psd");
+	if (IS_ERR(phy->regs.psd))
+		return PTR_ERR(phy->regs.psd);
+
+	of_property_read_u32(np, "apple,ufp-endpoint", &v);
+	phy->source_select = v & 0xf;
+	phy->tunable = of_get_property(np, "apple,tunable-phy", &phy->tunable_len);
+	phy->tunable_len /= sizeof(__be32);
+
+	/*
+	 * Do not touch the PHY aperture if its PMGR/PSD state is gated (cold or
+	 * USB-C-only boot); if already powered and PLL-locked for our source,
+	 * inherit the live boot link without resetting it on the first activate.
+	 */
+	if ((readl(phy->regs.ps) & GENMASK(7, 0)) == GENMASK(7, 0) &&
+	    !(readl(phy->regs.psd + T8152_PSD_STATE) & 7) &&
+	    (readl(phy->regs.dptx + 0x438) & BIT(30)) &&
+	    (readl(phy->regs.core + 0x10) & 0xf) == phy->source_select) {
+		phy->active = true;
+		phy->active_lanes = DPTX_MAX_LANES;
+		dev_info(phy->dev, "T8152 DPTX PHY: inherited active link (source %u)\n",
+			 phy->source_select);
+	}
+	return 0;
+}
+
 static int dptx_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct apple_dptx_phy *dptx_phy = phy_get_drvdata(phy);
+
+	if (dptx_phy->hw.type == DPTX_PHY_T8152) {
+		int ret = -EINVAL;
+
+		if (mode != PHY_MODE_DP && mode != PHY_MODE_INVALID)
+			return -EINVAL;
+		mutex_lock(&dptx_phy->lock);
+		if (mode == PHY_MODE_DP)
+			ret = t8152_activate(dptx_phy, dptx_phy->source_select);
+		else
+			/* Keep the link powered across deactivate/reconnect cycles. */
+			ret = 0;
+		mutex_unlock(&dptx_phy->lock);
+		return ret;
+	}
 
 	if (dptx_phy->hw.type == DPTX_PHY_T6050) {
 		struct device *dev = dptx_phy->dev;
@@ -1086,6 +1369,38 @@ static int dptx_phy_configure(struct phy *phy, union phy_configure_opts *opts_)
 	enum dptx_phy_link_rate link_rate = DPTX_PHY_LINK_RATE_RBR;
 	int ret = 0;
 
+	if (dptx_phy->hw.type == DPTX_PHY_T8152) {
+		if (!opts->set_lanes && !opts->set_rate)
+			return 0;
+		if (opts->set_lanes && !dptx_phy_lanes_valid(opts->lanes))
+			return -EINVAL;
+		if (opts->set_rate && opts->link_rate &&
+		    !t8152_find_pll_cfg(opts->link_rate)) {
+			dev_err(dptx_phy->dev, "Unsupported link rate: %u\n",
+				opts->link_rate);
+			return -EINVAL;
+		}
+		mutex_lock(&dptx_phy->lock);
+		if (!dptx_phy->active) {
+			ret = t8152_activate(dptx_phy, dptx_phy->source_select);
+			if (ret) {
+				mutex_unlock(&dptx_phy->lock);
+				return ret;
+			}
+		}
+		if (opts->set_rate && opts->link_rate) {
+			ret = t8152_set_link_rate(dptx_phy, opts->link_rate);
+			if (ret) {
+				mutex_unlock(&dptx_phy->lock);
+				return ret;
+			}
+		}
+		if (opts->set_lanes && opts->lanes)
+			t8152_set_lanes(dptx_phy, opts->lanes);
+		mutex_unlock(&dptx_phy->lock);
+		return 0;
+	}
+
 	if (dptx_phy->hw.type == DPTX_PHY_T6050) {
 		if (!opts->set_lanes && !opts->set_rate)
 			return 0;
@@ -1198,6 +1513,12 @@ static int dptx_phy_probe(struct platform_device *pdev)
 	if (IS_ERR(dptx_phy->regs.dptx))
 		return PTR_ERR(dptx_phy->regs.dptx);
 
+	if (dptx_phy->hw.type == DPTX_PHY_T8152) {
+		ret = t8152_probe(pdev, dptx_phy);
+		if (ret)
+			return ret;
+	}
+
 	/*
 	 * Parse T6050 DT properties before enabling runtime PM or publishing
 	 * the PHY provider so consumers never activate the PHY before
@@ -1262,18 +1583,60 @@ static const struct apple_dptx_phy_hw apple_dptx_hw_t6050 = {
 	.type = DPTX_PHY_T6050,
 };
 
+static const struct apple_dptx_phy_hw apple_dptx_hw_t8152 = {
+	.type = DPTX_PHY_T8152,
+};
+
 static const struct of_device_id dptx_phy_match[] = {
 	{ .compatible = "apple,t6020-dptx-phy", .data = &apple_dptx_hw_t6020 },
 	{ .compatible = "apple,t8112-dptx-phy", .data = &apple_dptx_hw_t8112 },
 	{ .compatible = "apple,t6050-dptx-phy", .data = &apple_dptx_hw_t6050 },
+	{ .compatible = "apple,t8152-dptx-phy", .data = &apple_dptx_hw_t8152 },
 	{},
 };
 MODULE_DEVICE_TABLE(of, dptx_phy_match);
+
+static int dptx_phy_suspend(struct device *dev)
+{
+	struct apple_dptx_phy *phy = dev_get_drvdata(dev);
+
+	/*
+	 * Deep sleep powers down the T8152 lpdptx PHY and clears its tunables,
+	 * PLL, and impedance calibration. Clear ->active and ->rate so the
+	 * first post-wake activate runs the full cold bring-up sequence.
+	 */
+	if (phy->hw.type == DPTX_PHY_T8152 && pm_suspend_via_firmware()) {
+		mutex_lock(&phy->lock);
+		phy->active = false;
+		phy->rate = 0;
+		mutex_unlock(&phy->lock);
+	}
+
+	return 0;
+}
+
+static int dptx_phy_resume(struct device *dev)
+{
+	struct apple_dptx_phy *phy = dev_get_drvdata(dev);
+
+	if (phy->hw.type == DPTX_PHY_T8152 && pm_resume_via_firmware()) {
+		mutex_lock(&phy->lock);
+		phy->active = false;
+		phy->rate = 0;
+		mutex_unlock(&phy->lock);
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dptx_phy_pm_ops, dptx_phy_suspend,
+				dptx_phy_resume);
 
 static struct platform_driver dptx_phy_driver = {
 	.driver = {
 		.name = "phy-apple-dptx",
 		.of_match_table = dptx_phy_match,
+		.pm = pm_sleep_ptr(&dptx_phy_pm_ops),
 	},
 	.probe = dptx_phy_probe,
 };
