@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Preboot -> boot port cycle, transcribed from the J813 measured proxy
  * alpha_wifi_scan.py pcie_cycle/apple_teardown/apple_bringup sequence.
- * Apertures and the PERST pad come from the per-machine table in centauri.h; those were
- * verified from the live ADT. The J873 row reuses the J813 sequence with T8152 addresses and
+ * Apertures and the PERST pad come from the wiring descriptors below; those were
+ * verified from the live ADT. The T8152 one reuses the J813 sequence with T8152 addresses and
  * config +0x130 = 0x208: the reset table and the lane window bits equal the T8152 bring-up that
  * links port 0 in m1n1, but the cycle itself (link down, retrain with firmware running) has not
  * been run on a J873. This temporary board helper belongs in the host-controller driver.
@@ -16,6 +16,74 @@
 #include <linux/pci.h>
 #include <linux/platform_device.h>
 #include "centauri.h"
+
+static const struct centauri_wiring t8142_wiring = {
+	.port = 0x488028000ULL,
+	.phy = 0x48f010000ULL,
+	.pad = 0x39a000300ULL,
+	.tune_130 = 0x03020000,
+	.bridge_id = 0x100c,
+};
+
+static const struct centauri_wiring t8152_wiring = {
+	.port = 0x388028000ULL,
+	.phy = 0x38f010000ULL,
+	.pad = 0x31a00000cULL,
+	.tune_130 = 0x208,
+	.keep_port_tables = true,
+};
+
+static const struct centauri_proto_caps j813_proto = {
+	.link_tlv = 385,
+	.scan_tlvs = true,
+	.join_mode = 0,
+};
+
+static const struct centauri_proto_caps j815_proto = {
+	.link_tlv = 386,
+	.scan_tlvs = true,
+	.join_mode = 5,
+};
+
+/*
+ * The N1's device-tree node describes neither the wiring nor the protocol on
+ * these machines, so the machine's compatible selects both, here only.
+ */
+const struct centauri_board centauri_boards[] = {
+	{ "apple,j813", "apple/centauri/j813-ftab.bin", 0x00248142,
+	  &t8142_wiring, &j813_proto },
+	{ "apple,j815", "apple/centauri/j815-ftab.bin", 0x00268142,
+	  &t8142_wiring, &j815_proto },
+	{ "apple,j873g", "apple/centauri/j873-ftab.bin", 0x00248152,
+	  &t8152_wiring, &j815_proto },
+	{ "apple,j804", "apple/centauri/j804-ftab.bin", 0x00228152,
+	  &t8152_wiring, &j815_proto },
+	{ "apple,j833ct", "apple/centauri/j833ct-ftab.bin", 0x00268152,
+	  &t8152_wiring, &j815_proto },
+	{ }
+};
+
+const struct centauri_board *centauri_board_lookup(void)
+{
+	const struct centauri_board *board;
+
+	for (board = centauri_boards; board->compatible; board++)
+		if (of_machine_is_compatible(board->compatible))
+			return board;
+	return NULL;
+}
+
+/* The wiring of the root port above function 0, or NULL if it is not the one described. */
+static const struct centauri_wiring *port_wiring(struct centauri *c)
+{
+	const struct centauri_wiring *wiring = c->board ? c->board->wiring : NULL;
+	struct pci_dev *bridge = c->pdev->bus->self;
+
+	if (!wiring || !bridge || bridge->vendor != PCI_VENDOR_ID_APPLE ||
+	    (wiring->bridge_id && bridge->device != wiring->bridge_id))
+		return NULL;
+	return wiring;
+}
 
 static void update(void __iomem *base, u32 offset, u32 clear, u32 set)
 {
@@ -48,16 +116,13 @@ static int warm_reset_parse(struct pci_dev *pdev, struct apple_smc_warm_reset *w
  * then does the driver restart a stopped N1, so a restart never tears the functions down on a
  * board whose port cycle would refuse.
  */
-bool centauri_warm_reset_described(struct pci_dev *pdev)
+bool centauri_warm_reset_described(struct centauri *c)
 {
-	const struct centauri_board *board = centauri_board();
-	struct pci_dev *bridge = pdev->bus->self;
 	struct apple_smc_warm_reset wr;
 
-	if (!board || !board->port || !bridge || bridge->vendor != PCI_VENDOR_ID_APPLE ||
-	    (board->bridge_id && bridge->device != board->bridge_id))
+	if (!port_wiring(c))
 		return false;
-	if (warm_reset_parse(pdev, &wr))
+	if (warm_reset_parse(c->pdev, &wr))
 		return false;
 	apple_smc_warm_reset_put(&wr);
 	return true;
@@ -86,7 +151,7 @@ static int warm_reset(struct pci_dev *pdev)
  * the port is down and the reset's result is stored there; the link comes up either way.
  * Returns the link's result.
  */
-int centauri_port_cycle(struct pci_dev *pdev, int *reset_ret)
+int centauri_port_cycle(struct centauri *c, int *reset_ret)
 {
 	static const u32 reset[][2] = {
 		{0x88, 0x110}, {0x100, ~0U}, {0x148, ~0U}, {0x210, ~0U},
@@ -98,7 +163,8 @@ int centauri_port_cycle(struct pci_dev *pdev, int *reset_ret)
 		{0x130, 0}, {0x140, 0x10}, {0x144, 0x00253770},
 		{0x21c, 0}, {0x834, 0}, {0x83c, 0},
 	};
-	const struct centauri_board *board = centauri_board();
+	const struct centauri_wiring *wiring = port_wiring(c);
+	struct pci_dev *pdev = c->pdev;
 	struct pci_dev *bridge = pdev->bus->self;
 	void __iomem *port, *phy, *pad;
 	u32 value, gpio, identity;
@@ -109,13 +175,12 @@ int centauri_port_cycle(struct pci_dev *pdev, int *reset_ret)
 	u32 rid2sid[16], msimap[256], msicfg = 0, msiaddr = 0, valid = 0;
 	bool saved = false;
 
-	if (!board || !board->port || !bridge || bridge->vendor != PCI_VENDOR_ID_APPLE ||
-	    (board->bridge_id && bridge->device != board->bridge_id))
+	if (!wiring)
 		return -ENODEV;
-	tune[0][1] = board->tune_130;
-	port = ioremap(board->port, 0x4000);
-	phy = ioremap(board->phy, 0x1000);
-	pad = ioremap(board->pad, sizeof(u32));
+	tune[0][1] = wiring->tune_130;
+	port = ioremap(wiring->port, 0x4000);
+	phy = ioremap(wiring->phy, 0x1000);
+	pad = ioremap(wiring->pad, sizeof(u32));
 	if (!port || !phy || !pad) {
 		ret = -ENOMEM;
 		goto out;
@@ -131,7 +196,7 @@ int centauri_port_cycle(struct pci_dev *pdev, int *reset_ret)
 	ret = pci_save_state(pdev);
 	if (ret)
 		goto out;
-	if (board->keep_port_tables)
+	if (wiring->keep_port_tables)
 		for (i = 0; i < ARRAY_SIZE(rid2sid); i++)
 			rid2sid[i] = readl(port + 0x3000 + 4 * i);
 	/* The reset below also clears an MSI controller's setup (pcie-apple, pcie-apple-msi). */
@@ -260,7 +325,7 @@ timed_out:
 	ret = -ETIMEDOUT;
 out:
 	if (saved) {
-		if (board->keep_port_tables)
+		if (wiring->keep_port_tables)
 			for (i = 0; i < ARRAY_SIZE(rid2sid); i++) {
 				writel(rid2sid[i], port + 0x3000 + 4 * i);
 				valid += !!(rid2sid[i] & BIT(31));

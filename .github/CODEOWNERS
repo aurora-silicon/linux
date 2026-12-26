@@ -19,7 +19,8 @@
 /arch/arm64/boot/dts/apple/t8122*               @aurora-silicon/core @aurora-silicon/maintainers
 /arch/arm64/boot/dts/apple/t603*                @aurora-silicon/core @aurora-silicon/maintainers
 /drivers/soc/apple/                             @aurora-silicon/core @aurora-silicon/maintainers
-/drivers/iommu/apple-dart.c                     @aurora-silicon/core @aurora-silicon/maintainers
+/drivers/memory/apple/                          @aurora-silicon/core @aurora-silicon/maintainers
+/drivers/iommu/apple-dart-core.c                @aurora-silicon/core @aurora-silicon/maintainers
 /drivers/nvme/host/apple.c                      @aurora-silicon/core @aurora-silicon/maintainers
 /drivers/spmi/                                  @aurora-silicon/core @aurora-silicon/maintainers
 /drivers/watchdog/apple_wdt.c                   @aurora-silicon/core @aurora-silicon/maintainers

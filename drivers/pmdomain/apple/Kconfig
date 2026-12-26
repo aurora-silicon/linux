@@ -28,6 +28,18 @@ config APPLE_PMGR_PWRSTATE_KUNIT_TEST
 	  and that the read-only boot CLKGATE census classifies without
 	  touching a register.
 
+config APPLE_CLUSTER_PWRGATE
+	bool "Apple SoC CPU cluster power gates"
+	depends on OF
+	depends on PM
+	select PM_GENERIC_DOMAINS
+	default ARCH_APPLE
+	help
+	  Sets the power-gate enable of each CPU cluster the device tree
+	  lists, early in boot. Without it, a core that the boot loader
+	  started and PMGR never powered on, such as the boot CPU, only
+	  clock-gates in WFI.
+
 config APPLE_PMGR_PSD
 	bool "Apple T8152 PMGR service power domains"
 	depends on ARCH_APPLE || COMPILE_TEST

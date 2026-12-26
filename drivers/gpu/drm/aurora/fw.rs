@@ -88,6 +88,120 @@ pub(crate) const fn ksm_slot_descriptor_matches(expected: u64, readback: u64) ->
     (readback & !KSM_SLOT_STATE_MASK) == expected
 }
 
+/// Encodes a 0x20-byte G17P `page_pool_desc` row.
+///
+/// For render pools (`preserve_word3 = true`), writes only words 0..2 so firmware-owned word 3
+/// (`+0x18`) survives every reload across all G17P chips (T8140, T6040, T6041; matching stock
+/// `asahi/g17/runtime/render/pools.rs` and `sksm_install_page_pool_m5()` on G17P silicon).
+/// For compute pools (`preserve_word3 = false`), zeroes word 3 as stock compute pool init does.
+#[inline]
+pub(crate) fn encode_g17p_page_pool_desc(
+    row: &mut [u8], page_list_gva: u64, blocks: usize, preserve_word3: bool,
+) {
+    let pages = (blocks as u64) * 0x100;
+    put_u64(row, 0x00, (0x4_0000u64 << 41) | (page_list_gva >> 7));
+    put_u64(row, 0x08, pages << 33);
+    put_u64(row, 0x10, pages);
+    if !preserve_word3 {
+        put_u64(row, 0x18, 0);
+    }
+}
+
+/// Whether a valid GPU fault address (`finfo & 1 != 0`) lies in the shared G17P wide pool window
+/// (render pools, grown compute pools, and second-graph pools on non-M5 SKSM silicon).
+#[inline]
+pub(crate) fn fault_va_in_g17p_wide_pool(is_m5: bool, fault_va: u64) -> bool {
+    !is_m5 && crate::target::G17P_WIDE_POOL_WINDOW.iter().any(|r| r.contains(&fault_va))
+}
+
+pub(crate) const VACATED_POOL_HISTORY: usize = 12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum VacatedPoolKind {
+    #[default]
+    RenderIdleVacate = 0,
+    RenderPressureVacate = 1,
+    RenderBulkReclaim = 2,
+    RenderReplace = 3,
+    RenderUnbind = 4,
+    ComputeVacate = 5,
+    ComputeBulkReclaim = 6,
+    ComputeReplace = 7,
+    ComputeUnbind = 8,
+}
+
+impl VacatedPoolKind {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::RenderIdleVacate => "rend_idle_vacate",
+            Self::RenderPressureVacate => "rend_press_vacate",
+            Self::RenderBulkReclaim => "rend_bulk_reclaim",
+            Self::RenderReplace => "rend_replace",
+            Self::RenderUnbind => "rend_unbind",
+            Self::ComputeVacate => "comp_vacate",
+            Self::ComputeBulkReclaim => "comp_bulk_reclaim",
+            Self::ComputeReplace => "comp_replace",
+            Self::ComputeUnbind => "comp_unbind",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VacatedPoolRecord {
+    pub(crate) gva: u64,
+    pub(crate) bytes: u64,
+    pub(crate) fl_gen: u64,
+    pub(crate) at_ns: u64,
+    pub(crate) asid: u32,
+    pub(crate) fl_slot: u16,
+    pub(crate) kind: VacatedPoolKind,
+}
+
+impl VacatedPoolRecord {
+    #[inline]
+    pub(crate) const fn contains(&self, va: u64) -> bool {
+        va >= self.gva && va < self.gva.saturating_add(self.bytes)
+    }
+}
+
+pub(crate) struct VacatedPoolHistory {
+    entries: [VacatedPoolRecord; VACATED_POOL_HISTORY],
+    head: usize,
+    len: usize,
+}
+
+impl VacatedPoolHistory {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: [VacatedPoolRecord {
+                gva: 0, bytes: 0, fl_gen: 0, at_ns: 0, asid: 0, fl_slot: 0,
+                kind: VacatedPoolKind::RenderIdleVacate,
+            }; VACATED_POOL_HISTORY],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, rec: VacatedPoolRecord) {
+        self.entries[self.head] = rec;
+        self.head = (self.head + 1) % VACATED_POOL_HISTORY;
+        if self.len < VACATED_POOL_HISTORY {
+            self.len += 1;
+        }
+    }
+
+    /// Copies up to `out.len()` recorded entries, newest first.
+    pub(crate) fn snapshot_newest(&self, out: &mut [VacatedPoolRecord]) -> usize {
+        let n = self.len.min(out.len());
+        for (i, dst) in out.iter_mut().take(n).enumerate() {
+            let idx = (self.head + VACATED_POOL_HISTORY - 1 - i) % VACATED_POOL_HISTORY;
+            *dst = self.entries[idx];
+        }
+        n
+    }
+}
+
 /// Programs a KSM queue slot descriptor through the mailbox with direct fallback.
 /// Returns `Ok(())` once `KSM_SLOT_DESCRIPTOR` matches on `[63:5]`, or
 /// `Err(readback)` if neither path accepted the descriptor.
@@ -826,9 +940,14 @@ impl QuarantineWaiting {
     }
 
     /// A graph in quarantine stays there until firmware stops for good.
-    pub(crate) fn hold(&self, held_until_stop: &mut bool) {
-        self.left(*held_until_stop);
+    /// Returns `true` when this call newly transitioned the graph into the held state.
+    pub(crate) fn hold(&self, held_until_stop: &mut bool) -> bool {
+        if *held_until_stop {
+            return false;
+        }
+        self.left(false);
         *held_until_stop = true;
+        true
     }
 
     pub(crate) fn sweep_due(&self) -> bool { self.0.load(Ordering::Relaxed) != 0 }
@@ -3032,6 +3151,8 @@ impl kernel::debugfs::Writer for CachedPoolView {
             ("queue_parked_qid", s.queue_parked_qid),
             ("queue_park_timeout", s.queue_park_timeout),
             ("render_pool_pressure_timeout", s.render_pool_pressure_timeout),
+            ("quarantine_held_comp", u64::from(self.0.quarantine_held_comp.load(Ordering::Relaxed))),
+            ("quarantine_held_render", u64::from(self.0.quarantine_held_render.load(Ordering::Relaxed))),
         ] {
             writeln!(f, "{}={}", k, v)?;
         }
@@ -3362,6 +3483,8 @@ pub(crate) struct FwPool {
     dev: *mut bindings::device,
     spec: &'static ChipSpec,
     uat: Arc<Uat>,
+    quarantine_held_comp: AtomicU32,
+    quarantine_held_render: AtomicU32,
     #[pin]
     inner: Mutex<FwPoolInner>,
 }
@@ -3384,12 +3507,29 @@ impl FwPool {
         Arc::pin_init(
             pin_init!(Self {
                 dev, spec, uat,
+                quarantine_held_comp: AtomicU32::new(0),
+                quarantine_held_render: AtomicU32::new(0),
                 inner <- new_mutex!(FwPoolInner {
                     cursor_va: start, ..Default::default()
                 }),
             }),
             GFP_KERNEL,
         )
+    }
+
+    fn note_quarantine_held(&self, render: bool) {
+        let slot = if render { &self.quarantine_held_render } else { &self.quarantine_held_comp };
+        slot.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_quarantine_unheld(&self, render: bool) {
+        let slot = if render { &self.quarantine_held_render } else { &self.quarantine_held_comp };
+        let _ = slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
+
+    fn clear_quarantine_held(&self) {
+        self.quarantine_held_comp.store(0, Ordering::Relaxed);
+        self.quarantine_held_render.store(0, Ordering::Relaxed);
     }
 
     fn recycle(&self, gpu_va: u64, size: usize) {
@@ -3988,6 +4128,9 @@ pub(crate) struct M5ThermalState {
     integral_mw: i64,
     converged_mw: i64,
     prev_temp_mc: Option<i32>,
+    rise_avg_mc_per_s: i64,
+    recent_power_mw: [u32; Self::POWER_SAMPLES],
+    power_index: usize,
     last_step_ns: u64,
     target_offset_mc: i32,
     target_offset_ns: u64,
@@ -4001,9 +4144,19 @@ impl M5ThermalState {
     const FLOOR_MW: i64 = 10_000;
     const CEILING_MIN_MW: i64 = 40_000;
     const STEP_MW: i64 = 250;
+    // KP / KI is the integral time. 15 s matches the die's main thermal time constant (10-16 s).
     const KP: i64 = 1500;
-    const KI: i64 = 50;
+    const KI: i64 = 100;
     const KF: i64 = 2000;
+    // GPU power that heats the die by 1 C/s (mW per C/s), fitted on J716c: at engage, the draw
+    // less this times the rise is the budget that holds the die where it is (bounded below by 3/5
+    // of the draw and above by the draw itself).
+    const HEAT_CAPACITY: i64 = 18_000;
+    // The rise assumed before there is a history to average: fast enough for the lowest start.
+    const RISE_UNKNOWN_MC_PER_S: i64 = 4_000;
+    // The power word is an instantaneous reading that often catches a busy GPU between passes, so
+    // the draw is the largest of this many consecutive busy ticks.
+    const POWER_SAMPLES: usize = 16;
     const ENGAGE_BELOW_MC: i32 = 4_000;
     const RELEASE_HYST_MC: i32 = 3_000;
     const CLAMP_STEP_MC: i32 = 1_000;
@@ -4026,7 +4179,9 @@ impl M5ThermalState {
     pub(crate) const fn new() -> Self {
         Self {
             max_mw: 0, budget_mw: 0, unpublished: false, active: false, ceiling_mw: 0,
-            integral_mw: 0, converged_mw: 0, prev_temp_mc: None, last_step_ns: 0,
+            integral_mw: 0, converged_mw: 0, prev_temp_mc: None,
+            rise_avg_mc_per_s: Self::RISE_UNKNOWN_MC_PER_S,
+            recent_power_mw: [0; Self::POWER_SAMPLES], power_index: 0, last_step_ns: 0,
             target_offset_mc: 0, target_offset_ns: 0, was_clamped: false, fans_active: false,
             fans_profile: None, last_profile: M5PowerProfile::Balanced,
         }
@@ -4080,6 +4235,20 @@ impl M5ThermalState {
         self.converged_mw
     }
 
+    /// The integral to engage with when none has converged yet.
+    ///
+    /// Starting at the draw overshoots where cooling is weak, and a fixed cut stalls the GPU where
+    /// it is strong. The rise tells them apart, so take off only the power that is heating the die,
+    /// but never start below 3/5 of the draw. Without a power reading, start there.
+    fn cold_integral_mw(&self, draw_mw: i64) -> i64 {
+        let lowest = self.ceiling_mw * 3 / 5;
+        if draw_mw == 0 {
+            return lowest;
+        }
+        let heating = Self::HEAT_CAPACITY * self.rise_avg_mc_per_s.max(0) / 1000;
+        (self.ceiling_mw - heating).max(lowest)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self, target_mc: Option<i32>, live_budget_mw: u32, fallback_max_mw: u32, power_mw: u32,
@@ -4091,6 +4260,7 @@ impl M5ThermalState {
             self.was_clamped = false;
             self.active = false;
             self.prev_temp_mc = None;
+            self.recent_power_mw = [0; Self::POWER_SAMPLES];
             // Without a passive trip there is no temperature to regulate, but the low-power
             // profile's cap still applies while the GPU is busy.
             let cap_mw = if idle { 0 } else { cap_mw };
@@ -4109,6 +4279,9 @@ impl M5ThermalState {
         }
         self.last_profile = profile;
         self.note_live_budget(live_budget_mw, fallback_max_mw);
+        let sample_mw = if self.max_mw != 0 && power_mw > self.max_mw { 0 } else { power_mw };
+        self.recent_power_mw[self.power_index] = sample_mw;
+        self.power_index = (self.power_index + 1) % Self::POWER_SAMPLES;
         let dt_ms = if self.last_step_ns == 0 {
             1000
         } else { (now_ns.saturating_sub(self.last_step_ns) / 1_000_000).clamp(100, 5000) as i64 };
@@ -4152,18 +4325,24 @@ impl M5ThermalState {
                 maximum
             }
             Some(temp) => {
-                let prev = self.prev_temp_mc.replace(temp).unwrap_or(temp);
+                let prev = self.prev_temp_mc.replace(temp);
+                let slope_mc_per_s = i64::from(temp - prev.unwrap_or(temp)) * 1000 / dt_ms;
+                self.rise_avg_mc_per_s = if prev.is_some() {
+                    self.rise_avg_mc_per_s + (slope_mc_per_s - self.rise_avg_mc_per_s) / 4
+                } else { Self::RISE_UNKNOWN_MC_PER_S };
                 let error_mc = i64::from(target - temp);
-                let rise_mc_per_s = i64::from((temp - prev).max(0)) * 1000 / dt_ms;
+                let rise_mc_per_s = slope_mc_per_s.max(0);
                 let prop = Self::KP * error_mc / 1000;
                 let ff = Self::KF * rise_mc_per_s / 1000;
                 if !self.active && temp >= target - Self::ENGAGE_BELOW_MC {
                     self.active = true;
-                    self.ceiling_mw = i64::from(power_mw).max(Self::CEILING_MIN_MW)
+                    let draw_mw = self.recent_power_mw.iter().copied().max().map_or(0, i64::from);
+                    self.ceiling_mw = draw_mw.max(Self::CEILING_MIN_MW)
                         .clamp(Self::FLOOR_MW, maximum);
+                    let cold_mw = self.cold_integral_mw(draw_mw);
                     self.integral_mw = if self.converged_mw != 0 {
-                        self.converged_mw.min(self.ceiling_mw)
-                    } else { self.ceiling_mw * 3 / 5 };
+                        self.converged_mw.min(cold_mw)
+                    } else { cold_mw };
                 }
                 if self.active && clamped {
                     i64::from(self.budget_mw)
@@ -5060,6 +5239,71 @@ pub(crate) fn m5_restart_blame(
     if aux == u32::MAX {
         M5Blame::Compute
     } else if in_flight == 0 { M5Blame::Idle } else { M5Blame::Render(asid) }
+}
+
+pub(crate) const G17P_RECOVERY_RECORDS: usize = 256;
+pub(crate) const G17P_RECOVERY_VALID: u32 = 1 << 0;
+pub(crate) const G17P_RECOVERY_CANCELLED: u32 = 1 << 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum G17pRecoveryRecord {
+    End,
+    Listed { qid: u32, stamp_seq: u32, cancelled: bool },
+}
+
+pub(crate) const fn decode_g17p_recovery_record(flags: u32, stamp: u32) -> G17pRecoveryRecord {
+    if flags & G17P_RECOVERY_VALID == 0 {
+        return G17pRecoveryRecord::End;
+    }
+    G17pRecoveryRecord::Listed {
+        qid: (flags >> 4) & 0x7f,
+        stamp_seq: stamp >> 8,
+        cancelled: flags & G17P_RECOVERY_CANCELLED != 0,
+    }
+}
+
+/// Walks a packed G17P recovery table (stopping at the first record without `VALID`),
+/// matches `VALID | CANCELLED` records against `slots` registered before `before` by either
+/// primary QID (`slots[qid]`) or auxiliary QID (`aux_qid`, i.e. TA QID of a render pair),
+/// and returns `(listed, cancelled)`.
+pub(crate) fn apply_g17p_recovery_records<T>(
+    records: impl IntoIterator<Item = (u32, u32)>,
+    slots: &[Option<T>],
+    before: u64,
+    reg_gen: impl Fn(&T) -> u64,
+    aux_qid: impl Fn(&T) -> u32,
+    mut on_cancel: impl FnMut(&T, u32) -> bool,
+    mut on_record: impl FnMut(usize, u32, u32),
+) -> (usize, usize) {
+    let mut listed = 0usize;
+    let mut cancelled = 0usize;
+    for (flags, stamp) in records {
+        let G17pRecoveryRecord::Listed { qid, stamp_seq, cancelled: is_cancelled } =
+            decode_g17p_recovery_record(flags, stamp)
+        else {
+            break;
+        };
+        on_record(listed, flags, stamp);
+        listed += 1;
+        if is_cancelled {
+            let target = slots
+                .get(qid as usize)
+                .and_then(Option::as_ref)
+                .filter(|ent| reg_gen(ent) < before)
+                .or_else(|| {
+                    slots
+                        .iter()
+                        .flatten()
+                        .find(|ent| aux_qid(ent) == qid && reg_gen(ent) < before)
+                });
+            if let Some(ent) = target {
+                if on_cancel(ent, stamp_seq) {
+                    cancelled += 1;
+                }
+            }
+        }
+    }
+    (listed, cancelled)
 }
 
 struct SlotEntry {
@@ -5965,6 +6209,8 @@ pub(crate) struct Firmware {
     #[pin]
     sksm_tvb_queue: SpinLockIrq<KBox<TvbGrowQueue>>,
     #[pin]
+    vacated_pools: SpinLockIrq<KBox<VacatedPoolHistory>>,
+    #[pin]
     classic_tx: SpinLockIrq<KBox<ClassicTxState>>,
     #[pin]
     classic_devctl_prod: Mutex<u32>,
@@ -6466,6 +6712,7 @@ impl Firmware {
             GFP_KERNEL,
         )?;
         let slots_init = KBox::init(pin_init::init_array_from_fn(|_| None), GFP_KERNEL)?;
+        let vacated_pools_init = KBox::new(VacatedPoolHistory::new(), GFP_KERNEL)?;
         let stage_a_init = KBox::new(crate::sleep::StageAController::new(), GFP_KERNEL)?;
         let m5_thermal_init = KBox::new(M5ThermalState::new(), GFP_KERNEL)?;
         let agx_stats_init = KBox::new(
@@ -6671,6 +6918,7 @@ impl Firmware {
                     render_pool_start, render_pool_end,
                 )),
                 sksm_tvb_queue <- new_spinlock_irq!(sksm_tvb_queue_init),
+                vacated_pools <- new_spinlock_irq!(vacated_pools_init),
                 classic_tx <- new_spinlock_irq!(classic_tx_init),
                 classic_devctl_prod <- new_mutex!(1u32),
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
@@ -9737,6 +9985,7 @@ impl Firmware {
         let mut st = self.m5_thermal.lock();
         st.active = false;
         st.prev_temp_mc = None;
+        st.recent_power_mw = [0; M5ThermalState::POWER_SAMPLES];
         if st.max_mw != 0 && (st.budget_mw != st.max_mw || st.unpublished) {
             self.publish_m5_power_budget(st.max_mw);
             st.budget_mw = st.max_mw;
@@ -10620,21 +10869,53 @@ impl Firmware {
         let _ = self.sksm_compute_active.swap(true, Ordering::AcqRel);
     }
 
-    pub(crate) fn sksm_install_page_pool_g17p(&self, slot: u32, page_list_gva: u64, blocks: usize) {
+    pub(crate) fn sksm_install_page_pool_g17p(
+        &self, slot: u32, page_list_gva: u64, blocks: usize, preserve_word3: bool,
+    ) {
         let pp_cpu = load_ptr::<u8>(&self.sksm_pp_cpu);
         let off = (slot as usize) * 0x20;
         if pp_cpu.is_null() || off + 0x20 > PAGE_SIZE { return; }
-        let pages = (blocks as u64) * 0x100;
         // SAFETY: `off + 0x20 <= PAGE_SIZE` inside `page_pool_desc`.
         unsafe {
             let p = core::slice::from_raw_parts_mut(pp_cpu.add(off), 0x20);
-            put_u64(p, 0x00, (0x4_0000u64 << 41) | (page_list_gva >> 7));
-            put_u64(p, 0x08, pages << 33);
-            put_u64(p, 0x10, pages);
-            put_u64(p, 0x18, 0);
+            encode_g17p_page_pool_desc(p, page_list_gva, blocks, preserve_word3);
         }
         // SAFETY: aligned cache clean.
         unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
+    }
+
+    pub(crate) fn read_g17p_page_pool_desc(&self, slot: u32) -> Option<[u64; 4]> {
+        let pp_cpu = load_ptr::<u8>(&self.sksm_pp_cpu);
+        let off = (slot as usize) * 0x20;
+        if pp_cpu.is_null() || off + 0x20 > PAGE_SIZE { return None; }
+        // SAFETY: `off + 0x20 <= PAGE_SIZE` inside `page_pool_desc`; aligned 64-byte invalidate.
+        unsafe {
+            shim::flush_inval_range(pp_cpu.add(off & !63), 64);
+            let p = pp_cpu.add(off);
+            Some([
+                rd_u64(p), rd_u64(p.add(0x08)), rd_u64(p.add(0x10)), rd_u64(p.add(0x18)),
+            ])
+        }
+    }
+
+    pub(crate) fn note_vacated_pool(
+        &self, asid: u32, fl_slot: u32, fl_gen: u64, gva: u64, bytes: u64, kind: VacatedPoolKind,
+    ) {
+        if self.spec.is_m5_family() || bytes == 0 { return; }
+        let rec = VacatedPoolRecord {
+            gva,
+            bytes,
+            fl_gen,
+            at_ns: shim::timer_ns(),
+            asid,
+            fl_slot: fl_slot.min(u32::from(u16::MAX)) as u16,
+            kind,
+        };
+        self.vacated_pools.lock().push(rec);
+    }
+
+    pub(crate) fn copy_vacated_pools(&self, out: &mut [VacatedPoolRecord]) -> usize {
+        self.vacated_pools.lock().snapshot_newest(out)
     }
 
     pub(crate) fn sksm_install_page_pool_m5(&self, slot: u32, row: &[u8; 0x40]) {
@@ -12442,33 +12723,74 @@ impl Firmware {
         }
     }
 
-    fn log_g17p_recovery_table(&self, priv_cpu: *mut u8, gen: u64) {
+    #[inline(never)]
+    fn apply_g17p_recovery_table(&self, priv_cpu: *mut u8, gen: u64, before: u64) {
+        if priv_cpu.is_null() { return; }
         let table_off = if self.spec.is_sksm_v26b123() {
             v26::STATUS_B_OFF + v26::STATUS_B_RECOVERY_INFO_OFF
         } else {
             0x340 + 0x40b8
         };
-        const RECORDS: usize = 256;
         const SHOWN: usize = 16;
-        let Some(dev) = (!priv_cpu.is_null()).then(|| self.dev()).flatten() else { return };
+        let mut shown = [(0u32, 0u32); SHOWN];
         // SAFETY: `priv_cluster` covers the status block, the table included, while firmware runs.
         let table = unsafe { priv_cpu.add(table_off) };
-        shim::flush_inval_range(table, RECORDS * 8);
-        let mut listed = 0usize;
-        for i in 0..RECORDS {
-            // SAFETY: record `i < RECORDS` lies within the table.
-            let (flags, stamp) =
-                unsafe { (rd_u32(table.add(i * 8)), rd_u32(table.add(i * 8 + 4))) };
-            if flags & 1 == 0 { break; }
-            if listed < SHOWN {
+        shim::flush_inval_range(table, G17P_RECOVERY_RECORDS * 8);
+        let (listed, cancelled) = {
+            let slots = self.slots.lock();
+            apply_g17p_recovery_records(
+                (0..G17P_RECOVERY_RECORDS).map(|i| {
+                    // SAFETY: record `i < G17P_RECOVERY_RECORDS` lies within the table.
+                    unsafe { (rd_u32(table.add(i * 8)), rd_u32(table.add(i * 8 + 4))) }
+                }),
+                &slots[..],
+                before,
+                |ent| ent.reg_gen,
+                |ent| ent.aux_qid,
+                |ent, stamp_seq| ent.slot.note_recovery_cancelled(stamp_seq),
+                |idx, flags, stamp| {
+                    if let Some(dst) = shown.get_mut(idx) {
+                        *dst = (flags, stamp);
+                    }
+                },
+            )
+        };
+        if let Some(dev) = self.dev() {
+            for (i, &(flags, stamp)) in shown[..listed.min(SHOWN)].iter().enumerate() {
                 dev_warn!(
                     dev, "G17P recovery gen {} table record {}: queue {} stamp {:#x} flags {:#x}\n",
                     gen, i, (flags >> 4) & 0x7f, stamp, flags,
                 );
             }
-            listed += 1;
+            dev_warn!(
+                dev, "G17P recovery gen {} table: {} records ({} cancelled in flight)\n",
+                gen, listed, cancelled,
+            );
         }
-        dev_warn!(dev, "G17P recovery gen {} table: {} records\n", gen, listed);
+    }
+
+    #[inline(never)]
+    pub(crate) fn note_recovery_drain(
+        &self, qid: u32, asid: u32, engine: &str, what: &str, cursors: [(u32, u32, u32); 2],
+        rings: usize,
+    ) {
+        let Some(dev) = self.dev() else { return };
+        if rings >= 2 {
+            let (ta_d, ta_r, ta_p) = cursors[0];
+            let (fs_d, fs_r, fs_p) = cursors[1];
+            dev_warn!(
+                dev,
+                "G17P queue {} (asid {}): {} recovery-cancelled {} (ta done={} read={} prod={}, fs done={} read={} prod={})\n",
+                qid, asid, engine, what, ta_d, ta_r, ta_p, fs_d, fs_r, fs_p,
+            );
+        } else if rings == 1 {
+            let (d, r, p) = cursors[0];
+            dev_warn!(
+                dev,
+                "G17P queue {} (asid {}): {} recovery-cancelled {} (done={} read={} prod={})\n",
+                qid, asid, engine, what, d, r, p,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12545,6 +12867,21 @@ impl Firmware {
             dev_warn!(dev,
                 "quarantining SKSM {} qid={} asid={} drained={} submitted={} prod={} done={}\n",
                 kind, qid, asid, drained, submitted, prod, done,
+            );
+        }
+    }
+
+    pub(crate) fn note_quarantine_held(&self, render: bool) {
+        self.pool.note_quarantine_held(render);
+    }
+
+    fn log_sksm_quarantine_hold(
+        &self, kind: &str, qid: u32, asid: u32, submitted: u64, prod: u32, done: u32,
+    ) {
+        if let Some(dev) = self.dev() {
+            dev_warn!(dev,
+                "holding quarantined v26b123 SKSM {} qid={} asid={} submitted={} prod={} done={} until final firmware stop\n",
+                kind, qid, asid, submitted, prod, done,
             );
         }
     }
@@ -12670,6 +13007,9 @@ impl Firmware {
                     if finfo & 1 != 0 && heaps.contains(&fault_va) {
                         self.report_heaps(dev, fault_asid);
                     }
+                    if finfo & 1 != 0 && fault_va_in_g17p_wide_pool(is_m5, fault_va) {
+                        crate::queue::report_g17p_pools(self, dev, fault_asid, fault_va);
+                    }
                 }
                 let verdict = (!is_classic && !is_m5).then(|| {
                     self.g17p_restart_verdict(fw_gen, blamed_qid, blamed_gen, fault_asid, fault_gen)
@@ -12690,8 +13030,11 @@ impl Firmware {
                 }
                 if !drained || !self.healthy.load(Ordering::Acquire) { break 'phase1; }
                 let mut restart_counts = (0usize, 0usize);
+                let mut recov_before = 0u64;
                 if let Some(v) = verdict.as_ref() {
-                    for ent in self.slots.lock().iter().flatten() {
+                    let slots = self.slots.lock();
+                    recov_before = self.slot_reg_gen.load(Ordering::Relaxed);
+                    for ent in slots.iter().flatten() {
                         let guilty =
                             v.guilty & (1u64 << (ent.asid & 63)) != 0 && ent.reg_gen < v.before;
                         if guilty {
@@ -12723,7 +13066,9 @@ impl Firmware {
                 }
                 let recovered = cur == 3;
                 if recovered {
-                    if !is_classic && !is_m5 { self.log_g17p_recovery_table(priv_cpu, fw_gen); }
+                    if verdict.is_some() {
+                        self.apply_g17p_recovery_table(priv_cpu, fw_gen, recov_before);
+                    }
                     write_phase(0);
                     if is_classic {
                         self.classic_doorbell_retry_mask.store(0, Ordering::Release);
@@ -13479,12 +13824,89 @@ impl Firmware {
         }
     }
 
+    #[inline(never)]
+    fn escalate_unkilled_v26b123_quarantine(&self, cur_rgen: u64) {
+        let mut next_comp = 0usize;
+        loop {
+            let picked = {
+                let mut q = self.quarantined_sksm_comp.lock();
+                let mut found = None;
+                for (i, slot) in q.iter_mut().enumerate().skip(next_comp) {
+                    if let Some(g) = slot.as_mut() {
+                        if let Some((ctx, seed)) = g.begin_v26b123_kill_escalation(cur_rgen) {
+                            found = Some((i, ctx, seed));
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            let Some((i, ctx, seed)) = picked else { break; };
+            next_comp = i + 1;
+            let actual = ctx.kill(seed, true, false);
+            if actual != seed {
+                let mut q = self.quarantined_sksm_comp.lock();
+                if let Some(g) = q[i].as_mut() {
+                    g.finish_v26b123_kill_escalation(&ctx, seed, actual);
+                }
+            }
+        }
+        let mut next_rend = 0usize;
+        loop {
+            let picked = {
+                let mut q = self.quarantined_sksm_render.lock();
+                let mut found = None;
+                for (i, slot) in q.iter_mut().enumerate().skip(next_rend) {
+                    if let Some(g) = slot.as_mut() {
+                        if let Some((ctx, seed)) = g.begin_v26b123_kill_escalation(cur_rgen) {
+                            found = Some((i, ctx, seed));
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            let Some((i, ctx, seed)) = picked else { break; };
+            next_rend = i + 1;
+            let actual = ctx.kill(seed, true, false);
+            if actual != seed {
+                let mut q = self.quarantined_sksm_render.lock();
+                if let Some(g) = q[i].as_mut() {
+                    g.finish_v26b123_kill_escalation(&ctx, seed, actual);
+                }
+            }
+        }
+    }
+
     pub(crate) fn reclaim_quarantined_sksm(&self) {
         self.post_held_kills();
         let cur_rgen = self.reset_generation();
         let stopped = self.stopped();
         if !self.is_healthy() && !self.stopped() { return; }
         if !stopped && self.is_classic_recovering() { return; }
+        if !stopped && self.spec.is_sksm_v26b123() {
+            self.escalate_unkilled_v26b123_quarantine(cur_rgen);
+            for g in self.quarantined_sksm_comp.lock().iter_mut().flatten() {
+                let pending = self.channel_ack_pending(&[g.qid], false);
+                if g.should_hold_until_stop(pending, |c| self.was_cookie_killed(c))
+                    && self.sksm_quarantine_waiting.hold(&mut g.held_until_stop)
+                {
+                    self.note_quarantine_held(false);
+                    let (qid, asid, submitted, prod, done) = g.hold_log_info();
+                    self.log_sksm_quarantine_hold("compute", qid, asid, submitted, prod, done);
+                }
+            }
+            for g in self.quarantined_sksm_render.lock().iter_mut().flatten() {
+                let pending = self.channel_ack_pending(&g.qids(), false);
+                if g.should_hold_until_stop(pending, |c| self.was_cookie_killed(c))
+                    && self.sksm_quarantine_waiting.hold(&mut g.held_until_stop)
+                {
+                    self.note_quarantine_held(true);
+                    let (qid, asid, submitted, prod, done) = g.hold_log_info();
+                    self.log_sksm_quarantine_hold("render", qid, asid, submitted, prod, done);
+                }
+            }
+        }
         reclaim_ready(
             &self.quarantined_sksm_comp,
             |g| {
@@ -13492,6 +13914,7 @@ impl Firmware {
                     && !self.channel_ack_pending(&[g.qid], false)
             },
             |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(false); }
                 self.sksm_quarantine_waiting.left(g.held_until_stop);
                 crate::queue::SksmComputeGraph::leave_quarantine(g, self, stopped)
             },
@@ -13503,6 +13926,7 @@ impl Firmware {
                     && !self.channel_ack_pending(&g.qids(), false)
             },
             |g| {
+                if g.held_until_stop { self.pool.note_quarantine_unheld(true); }
                 self.sksm_quarantine_waiting.left(g.held_until_stop);
                 crate::queue::SksmRenderGraph::leave_quarantine(g, self, stopped)
             },
@@ -13548,6 +13972,18 @@ impl Firmware {
 
     pub(crate) fn sksm_park_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
         &self.sksm_park_owners
+    }
+
+    pub(crate) fn quarantined_sksm_comp(
+        &self,
+    ) -> &Mutex<KBox<[Option<KBox<crate::queue::SksmComputeGraph>>; SKSM_COMP_GRAPH_SLOTS]>> {
+        &self.quarantined_sksm_comp
+    }
+
+    pub(crate) fn quarantined_sksm_render(
+        &self,
+    ) -> &Mutex<KBox<[Option<KBox<crate::queue::SksmRenderGraph>>; SKSM_RENDER_GRAPH_SLOTS]>> {
+        &self.quarantined_sksm_render
     }
 
     pub(crate) fn sksm_park_turn(&self) -> &Mutex<()> { &self.sksm_park_turn }
@@ -14647,10 +15083,14 @@ impl Firmware {
     fn stage_a_hold_quarantine(&self) {
         let waiting = &self.sksm_quarantine_waiting;
         for g in self.quarantined_sksm_comp.lock().iter_mut().flatten() {
-            waiting.hold(&mut g.held_until_stop);
+            if waiting.hold(&mut g.held_until_stop) {
+                self.note_quarantine_held(false);
+            }
         }
         for g in self.quarantined_sksm_render.lock().iter_mut().flatten() {
-            waiting.hold(&mut g.held_until_stop);
+            if waiting.hold(&mut g.held_until_stop) {
+                self.note_quarantine_held(true);
+            }
         }
     }
 
@@ -15638,6 +16078,7 @@ impl Firmware {
             if next.is_none() { break; }
         }
         self.sksm_quarantine_waiting.clear();
+        self.pool.clear_quarantine_held();
         drop(core::mem::take(&mut *self.held_kills.lock()));
         loop {
             let next = self.quarantined_classic_comp.lock().iter_mut().find_map(Option::take);
