@@ -6120,9 +6120,9 @@ pub(crate) struct Firmware {
     #[pin]
     classic_boot_graph: Mutex<Option<FwObj>>,
     #[pin]
-    classic_base_bound: Mutex<ScsBinding>,
-    classic_base_bound_ptr: AtomicU64,
-    classic_base_has_replaced: AtomicBool,
+    classic_base_bound: Mutex<KBox<[ScsBinding; crate::chip::CLASSIC_VM_COMPUTE_PIPES]>>,
+    classic_base_bound_ptr: [AtomicU64; crate::chip::CLASSIC_VM_COMPUTE_PIPES],
+    classic_base_has_replaced: [AtomicBool; crate::chip::CLASSIC_VM_COMPUTE_PIPES],
     #[pin]
     classic_comp_pipes: Mutex<KBox<[Option<KBox<ClassicCompPipe>>; CLASSIC_COMP_MAX_PIPES]>>,
     #[pin]
@@ -6615,6 +6615,10 @@ impl Firmware {
             }),
             GFP_KERNEL,
         )?;
+        let classic_base_bound_init = KBox::init(
+            pin_init::init_array_from_fn(|_| ScsBinding::NONE),
+            GFP_KERNEL,
+        )?;
         let classic_scs_bound_init = KBox::init(
             pin_init::init_array_from_fn(|_| ScsBinding::NONE),
             GFP_KERNEL,
@@ -6862,9 +6866,11 @@ impl Firmware {
                 sksm_queue_va: sksm_queue_va_init,
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
-                classic_base_bound <- new_mutex!(ScsBinding::NONE),
-                classic_base_bound_ptr: AtomicU64::new(0),
-                classic_base_has_replaced: AtomicBool::new(false),
+                classic_base_bound <- new_mutex!(classic_base_bound_init),
+                classic_base_bound_ptr:
+                    [const { AtomicU64::new(0) }; crate::chip::CLASSIC_VM_COMPUTE_PIPES],
+                classic_base_has_replaced:
+                    [const { AtomicBool::new(false) }; crate::chip::CLASSIC_VM_COMPUTE_PIPES],
                 classic_comp_pipes <- new_mutex!(classic_comp_pipes_init),
                 classic_producers <- new_spinlock_irq!(classic_producers_init),
                 classic_render_pipes <- new_mutex!(classic_render_pipes_init),
@@ -12700,18 +12706,22 @@ impl Firmware {
 
 
     pub(crate) fn classic_base_bind(
-        &self, page: &Arc<crate::vm::ClassicScsFw>, fence: &Fence,
+        &self, slot: usize, page: &Arc<crate::vm::ClassicScsFw>, fence: &Fence,
     ) -> Option<Arc<crate::vm::ClassicScsFw>> {
+        if slot >= crate::chip::CLASSIC_VM_COMPUTE_PIPES {
+            return None;
+        }
         let ptr = Arc::as_ptr(page) as usize as u64;
-        if self.classic_base_bound_ptr.load(Ordering::Acquire) == ptr
-            && !self.classic_base_has_replaced.load(Ordering::Acquire)
+        if self.classic_base_bound_ptr[slot].load(Ordering::Acquire) == ptr
+            && !self.classic_base_has_replaced[slot].load(Ordering::Acquire)
         {
             return None;
         }
         let mut guard = self.classic_base_bound.lock();
-        let freed = guard.bind(page, fence);
-        self.classic_base_bound_ptr.store(guard.bound_ptr(), Ordering::Release);
-        self.classic_base_has_replaced.store(guard.has_replaced(), Ordering::Release);
+        let binding = guard.get_mut(slot)?;
+        let freed = binding.bind(page, fence);
+        self.classic_base_bound_ptr[slot].store(binding.bound_ptr(), Ordering::Release);
+        self.classic_base_has_replaced[slot].store(binding.has_replaced(), Ordering::Release);
         freed
     }
 
@@ -15892,9 +15902,13 @@ impl Firmware {
         let rtk = guard.ptr;
         {
             let mut guard = self.classic_base_bound.lock();
-            *guard = ScsBinding::NONE;
-            self.classic_base_bound_ptr.store(0, Ordering::Release);
-            self.classic_base_has_replaced.store(false, Ordering::Release);
+            **guard = [const { ScsBinding::NONE }; crate::chip::CLASSIC_VM_COMPUTE_PIPES];
+            for p in &self.classic_base_bound_ptr {
+                p.store(0, Ordering::Release);
+            }
+            for r in &self.classic_base_has_replaced {
+                r.store(false, Ordering::Release);
+            }
         }
         **self.classic_scs_bound.lock() =
             [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS];
@@ -16167,9 +16181,16 @@ impl Firmware {
         self.classic_wake_all_waiters();
         {
             let mut guard = self.classic_base_bound.lock();
-            let _ = core::mem::replace(&mut *guard, ScsBinding::NONE);
-            self.classic_base_bound_ptr.store(0, Ordering::Release);
-            self.classic_base_has_replaced.store(false, Ordering::Release);
+            let _ = core::mem::replace(
+                &mut **guard,
+                [const { ScsBinding::NONE }; crate::chip::CLASSIC_VM_COMPUTE_PIPES],
+            );
+            for p in &self.classic_base_bound_ptr {
+                p.store(0, Ordering::Release);
+            }
+            for r in &self.classic_base_has_replaced {
+                r.store(false, Ordering::Release);
+            }
         }
         let _ = core::mem::replace(
             &mut **self.classic_scs_bound.lock(),

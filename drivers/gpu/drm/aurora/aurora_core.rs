@@ -7498,7 +7498,7 @@ mod tests {
             matches!(blk(&act, &[3], 3, ctx(&fb), 1), Some(None)),
             blk(&act, &[3], 3, ctx(&fb), 2).is_none());
         for s in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
-            let expected = if s.is_classic_g15() && s.is_multicluster_host_block() { 1 } else { 2 };
+            let expected = if matches!(s.chip_id, 0x6031 | 0x6032 | 0x6034) { 1 } else { 2 };
             eqs!(s.vm_compute_pipes => expected);
         }
     }
@@ -7507,11 +7507,11 @@ mod tests {
     #[test]
     fn test_classic_shares_vm_compute_pipe() {
         for s in chip::CHIPS.iter() {
-            let one = s.is_classic() && s.is_classic_g15() && s.is_multicluster_host_block();
+            let one = matches!(s.chip_id, 0x6031 | 0x6032 | 0x6034);
             eqs!(s.shares_vm_compute_pipe() => one);
         }
         for (id, shared) in [
-            (0x6030, true), (0x6031, true), (0x6032, true), (0x6034, true),
+            (0x6030, false), (0x6031, true), (0x6032, true), (0x6034, true),
             (0x8122, false), (0x8132, false), (0x6040, false), (0x8140, false), (0x6050, false),
         ] {
             eqs!(ok!(chip::lookup_by_id(id)).shares_vm_compute_pipe() => shared);
@@ -18868,7 +18868,7 @@ mod tests {
 
     #[test]
     fn test_classic_compute_scratch_slots_and_scs_uma_base() {
-        /* Concurrent same-VM compute pipes get distinct scratch slots; same-pipe FIFO reuses. */
+        /* Concurrent same-VM compute pipes get distinct UMA/scratch slots; FIFO reuses. */
         eqs!(
             vm::pick_classic_compute_scratch(&[(0, false), (0, false)], 10) => Some(0),
             vm::pick_classic_compute_scratch(&[(10, true), (0, false)], 10) => Some(0),
@@ -18877,11 +18877,51 @@ mod tests {
             vm::pick_classic_compute_scratch(&[(10, true), (12, true)], 14) => None,
             vm::pick_classic_compute_scratch(&[(10, true), (12, false)], 14) => Some(1),
         );
-        let s0 = vm::classic_compute_scratch_ranges(8192, 0x4000, 0x4_0000, 0);
-        let s1 = vm::classic_compute_scratch_ranges(8192, 0x4000, 0x4_0000, 1);
+        for (seeds, preempt, ctx) in [
+            (8192u32, 0x4000usize, 0x4_0000usize),
+            (32768, 0x8000, 0x10_0000),
+        ] {
+            let s0 = vm::classic_compute_slot_ranges(seeds, preempt, ctx, 0);
+            let s1 = vm::classic_compute_slot_ranges(seeds, preempt, ctx, 1);
+            let render = vm::classic_render_client_ranges(seeds);
+            let scs0 = vm::classic_scs_ranges_with_sizes(0, seeds, preempt, ctx);
+            let scs1 = vm::classic_scs_ranges_with_sizes(1, seeds, preempt, ctx);
+            /* Slot 0 stays below render; slot 1 sits between CT and SCS records; all disjoint. */
+            checks!(
+                s0[4].0 + s0[4].1 <= render[1].0,
+                s1[0].0 >= 0x70_8000_0000 + vm::CLASSIC_CT_BYTES as u64,
+                s1[4].0 + s1[4].1 <= scs0[2].0,
+                s1[0].0 % 0x20_0000 == 0,
+            );
+            for (a_base, a_len) in s0 {
+                for (b_base, b_len) in s1 {
+                    checks!(a_base + a_len <= b_base || b_base + b_len <= a_base);
+                }
+                for (r_base, r_len) in render {
+                    checks!(a_base + a_len <= r_base || r_base + r_len <= a_base);
+                }
+            }
+            for (b_base, b_len) in s1 {
+                for (r_base, r_len) in render {
+                    checks!(b_base + b_len <= r_base || r_base + r_len <= b_base);
+                }
+                for scs in [scs0, scs1] {
+                    for (u_base, u_len) in scs {
+                        checks!(b_base + b_len <= u_base || u_base + u_len <= b_base);
+                    }
+                }
+            }
+            eqs!(
+                vm::classic_compute_vm_bytes(seeds, preempt, ctx, 2)
+                    => 2 * vm::classic_compute_vm_bytes(seeds, preempt, ctx, 1),
+            );
+        }
+        eqs!(
+            vm::CLASSIC_COMPUTE_UMA_BASE => 1,
+            vm::CLASSIC_SCS_UMA_BASE
+                => vm::CLASSIC_COMPUTE_UMA_BASE + chip::CLASSIC_VM_COMPUTE_PIPES as u32,
+        );
         checks!(
-            s0[1].0 + s0[1].1 <= s1[0].0,
-            vm::CLASSIC_SCS_UMA_BASE >= 2,
             vm::CLASSIC_SCS_UMA_BASE + vm::CLASSIC_SCS_UNITS as u32 <= 32,
         );
     }

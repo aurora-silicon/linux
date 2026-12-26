@@ -10190,12 +10190,12 @@ impl Queue {
         let rollback = StampRollback::new(&self.fw, self.event_id, &self.stamp_slot, stamp_val);
         if room.is_none() { return Err(ENODEV); }
         let cur_rgen = self.fw.reset_generation();
-        let (pool, unit, manager) = if scs.needed != 0 {
+        let (pool, scs_unit, base_slot, manager) = if scs.needed != 0 {
             let (refs, _seeds, k, page) = self.vm.commit_classic_scs()?;
-            (refs, Some(k), page)
+            (refs, Some(k), 0usize, page)
         } else {
-            let (refs, page) = self.vm.commit_classic_compute_pool(&fence, cur_rgen)?;
-            (refs, None, page)
+            let (refs, slot, page) = self.vm.commit_classic_compute_pool(&fence, cur_rgen)?;
+            (refs, None, slot, page)
         };
         self.stamp_slot.set_ray(stamp_val, long, false);
         rollback.commit();
@@ -10347,9 +10347,9 @@ impl Queue {
         }
         let comp_event_id = pipe.event_id;
         pipe.registered = true;
-        *manager_freed = match unit {
+        *manager_freed = match scs_unit {
             Some(k) => self.fw.classic_scs_bind(k, &manager, &fence),
-            None => self.fw.classic_base_bind(&manager, &fence),
+            None => self.fw.classic_base_bind(base_slot, &manager, &fence),
         };
         if let Some(guard) = classic_guard {
             guard.finish_compute(fence.clone(), &self.stamp_slot, &compute.owner);

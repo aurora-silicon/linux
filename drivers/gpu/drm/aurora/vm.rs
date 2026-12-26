@@ -192,9 +192,9 @@ pub(crate) const fn classic_render_target_slots(current: usize, demand: usize) -
     target
 }
 
-/// Shmem bytes of one VM's Classic compute pool for a given seed count, preemption buffer,
-/// context-store size, and per-pipe scratch slot count.
-const fn classic_compute_vm_bytes(
+/// Shmem bytes of one VM's Classic compute pools for a given seed count, preemption buffer,
+/// context-store size, and per-pipe slot count.
+pub(crate) const fn classic_compute_vm_bytes(
     seeds: u32,
     preempt_bytes: usize,
     ctx_bytes: usize,
@@ -202,7 +202,7 @@ const fn classic_compute_vm_bytes(
 ) -> usize {
     let pool_bytes = (seeds as u64 * crate::rt::classic::SEED_BYTES) as usize;
     let state_bytes = crate::rt::classic::freelist_bytes(seeds) as usize;
-    pool_bytes + state_bytes + COMPUTE_LIST_BYTES + slots * (preempt_bytes + ctx_bytes)
+    slots * (pool_bytes + state_bytes + COMPUTE_LIST_BYTES + preempt_bytes + ctx_bytes)
 }
 
 const R_PASS_TPC_OFF: u64 = 0x8_0000;
@@ -255,24 +255,36 @@ const _: () = {
     assert!(CLASSIC_RENDER_SLOTS * (CLASSIC_MAX_FS_RING_ENTRIES as usize) < 0x100);
 };
 
-/// Every client-VM range of a VM's private Classic compute pool (`ensure_classic_compute_mapped`),
+const C_EXTRA_SLOT_BASE_GVA: u64 = 0x70_8400_0000;
+const C_EXTRA_SLOT_STRIDE_GVA: u64 = crate::rt::classic::POOL_WINDOW;
+
+/// Every client-VM range of Classic compute pipe slot `slot` (`0..CLASSIC_VM_COMPUTE_PIPES`),
 /// parameterized by the family's base UMA pool seeds (8192 = 32 MiB on 1/2 clusters; 32768 =
 /// 128 MiB on G15C/G15D), preemption buffer size (16 KiB on <=4 clusters; 32 KiB on 8 clusters),
 /// and context-store size (256 KiB on 1/2 clusters; 512 KiB on 4 clusters; 1 MiB on 8 clusters).
-pub(crate) const fn classic_compute_client_ranges(
+/// Slot 0 keeps the legacy `C_POOL_GVA`..`C_CTX_STORE_GVA` layout; additional slots live above
+/// [`CLASSIC_CT_GVA`] and below [`classic_scs_records_gva`] so each concurrent compute pipe owns
+/// a disjoint UMA pool, freelist, page list, and scratch reservation.
+pub(crate) const fn classic_compute_slot_ranges(
     seeds: u32,
     preempt_bytes: usize,
     ctx_bytes: usize,
+    slot: usize,
 ) -> [(u64, u64); 6] {
+    let pool_gva = if slot == 0 {
+        C_POOL_GVA
+    } else {
+        C_EXTRA_SLOT_BASE_GVA + ((slot - 1) as u64) * C_EXTRA_SLOT_STRIDE_GVA
+    };
     let pool_bytes = seeds as u64 * crate::rt::classic::SEED_BYTES;
-    let state_gva = C_POOL_GVA + pool_bytes;
+    let state_gva = pool_gva + pool_bytes;
     let state_bytes = crate::rt::classic::freelist_bytes(seeds);
     let list_gva = state_gva + state_bytes;
     let preempt_gva = list_gva + 0x1_0000;
     let aux_gva = list_gva + 0x2_0000;
     let ctx_gva = list_gva + 0x6_0000;
     [
-        (C_POOL_GVA, pool_bytes),
+        (pool_gva, pool_bytes),
         (state_gva, state_bytes),
         (list_gva, COMPUTE_LIST_BYTES as u64),
         (preempt_gva, preempt_bytes as u64),
@@ -281,29 +293,17 @@ pub(crate) const fn classic_compute_client_ranges(
     ]
 }
 
-const CLASSIC_COMPUTE_SCRATCH_STRIDE: u64 = 0x20_0000;
-
-/// Client-VM `(preempt, context_store, aux)` ranges for Classic compute scratch slot `slot`
-/// (`0..CLASSIC_VM_COMPUTE_PIPES`). Slot 0 sits at the legacy `C_PREEMPT_GVA`/`C_CTX_STORE_GVA`/
-/// `C_AUX_GVA` offsets; additional slots step by `CLASSIC_COMPUTE_SCRATCH_STRIDE` (2 MiB) so
-/// concurrent same-VM compute pipes never share preemption/context-store scratch.
-pub(crate) const fn classic_compute_scratch_ranges(
+/// Slot 0 client-VM ranges of a VM's private Classic compute pool.
+pub(crate) const fn classic_compute_client_ranges(
     seeds: u32,
     preempt_bytes: usize,
     ctx_bytes: usize,
-    slot: usize,
-) -> [(u64, u64); 3] {
-    let base = classic_compute_client_ranges(seeds, preempt_bytes, ctx_bytes);
-    let off = (slot as u64) * CLASSIC_COMPUTE_SCRATCH_STRIDE;
-    [
-        (base[3].0 + off, base[3].1),
-        (base[4].0 + off, base[4].1),
-        (base[5].0 + off, base[5].1),
-    ]
+) -> [(u64, u64); 6] {
+    classic_compute_slot_ranges(seeds, preempt_bytes, ctx_bytes, 0)
 }
 
-/// Choose a Classic compute scratch slot for `pipe`. Reuses any slot already bound to `pipe`
-/// (same-pipe commands run FIFO in hardware), otherwise claims the first idle slot.
+/// Choose a Classic compute slot for `pipe`. Reuses any slot already bound to `pipe` (same-pipe
+/// commands run FIFO in hardware), otherwise claims the first idle slot.
 pub(crate) fn pick_classic_compute_scratch(slots: &[(u64, bool)], pipe: u64) -> Option<usize> {
     if pipe != 0 {
         if let Some(idx) = slots.iter().position(|&(last_pipe, _)| last_pipe == pipe) {
@@ -327,39 +327,37 @@ const _: () = {
             && base[4].0 == C_CTX_STORE_GVA
             && base[5].0 == C_AUX_GVA
     );
-    let s0 = classic_compute_scratch_ranges(
-        UMA_SEEDS as u32,
-        COMPUTE_PREEMPT_BYTES,
-        COMPUTE_CTX_STORE_BYTES,
-        0,
-    );
-    assert!(s0[0].0 == base[3].0 && s0[1].0 == base[4].0 && s0[2].0 == base[5].0);
-    let g15d = classic_compute_client_ranges(
-        32768,
-        MAX_COMPUTE_PREEMPT_BYTES,
-        MAX_COMPUTE_CTX_STORE_BYTES,
-    );
-    assert!(g15d[3].0 + g15d[3].1 <= g15d[5].0);
+    assert!(C_EXTRA_SLOT_BASE_GVA >= CLASSIC_CT_GVA + CLASSIC_CT_BYTES as u64);
+    assert!(C_EXTRA_SLOT_BASE_GVA % 0x20_0000 == 0);
+    assert!(C_EXTRA_SLOT_STRIDE_GVA % 0x20_0000 == 0);
     let mut s = 0;
     while s < crate::chip::CLASSIC_VM_COMPUTE_PIPES {
-        let cur = classic_compute_scratch_ranges(
+        let cur = classic_compute_slot_ranges(
             32768,
             MAX_COMPUTE_PREEMPT_BYTES,
             MAX_COMPUTE_CTX_STORE_BYTES,
             s,
         );
-        assert!(cur[0].0 + cur[0].1 <= cur[2].0);
-        assert!(cur[2].0 + cur[2].1 <= cur[1].0);
-        if s + 1 < crate::chip::CLASSIC_VM_COMPUTE_PIPES {
-            let next = classic_compute_scratch_ranges(
-                32768,
-                MAX_COMPUTE_PREEMPT_BYTES,
-                MAX_COMPUTE_CTX_STORE_BYTES,
-                s + 1,
-            );
-            assert!(cur[1].0 + cur[1].1 <= next[0].0);
+        assert!(cur[0].0 + cur[0].1 <= cur[1].0);
+        assert!(cur[1].0 + cur[1].1 <= cur[2].0);
+        assert!(cur[2].0 + cur[2].1 <= cur[3].0);
+        assert!(cur[3].0 + cur[3].1 <= cur[5].0);
+        assert!(cur[5].0 + cur[5].1 <= cur[4].0);
+        if s == 0 {
+            assert!(cur[4].0 + cur[4].1 <= R_POOL_GVA);
         } else {
-            assert!(cur[1].0 + cur[1].1 <= R_POOL_GVA);
+            assert!(cur[0].0 >= CLASSIC_CT_GVA + CLASSIC_CT_BYTES as u64);
+            if s + 1 < crate::chip::CLASSIC_VM_COMPUTE_PIPES {
+                let next = classic_compute_slot_ranges(
+                    32768,
+                    MAX_COMPUTE_PREEMPT_BYTES,
+                    MAX_COMPUTE_CTX_STORE_BYTES,
+                    s + 1,
+                );
+                assert!(cur[4].0 + cur[4].1 <= next[0].0);
+            } else {
+                assert!(cur[4].0 + cur[4].1 <= classic_scs_records_gva(0));
+            }
         }
         s += 1;
     }
@@ -736,7 +734,12 @@ pub(crate) struct ClassicComputePoolRefs {
     pub(crate) uma_slot: u32,
 }
 
-struct ClassicComputeScratch {
+struct ClassicComputeSlot {
+    manager: Arc<ClassicScsFw>,
+    submitted: u64,
+    pool: PinnedPages,
+    pool_state: PinnedPages,
+    page_list: PinnedPages,
     preempt: PinnedPages,
     context_store: PinnedPages,
     aux_fw: FwObj,
@@ -746,19 +749,18 @@ struct ClassicComputeScratch {
 }
 
 struct VmClassicComputeState {
-    manager: Arc<ClassicScsFw>,
-    submitted: u64,
     last_rgen: u64,
     _charge: gem::MemReservation,
-    pool: PinnedPages,
-    pool_state: PinnedPages,
-    page_list: PinnedPages,
-    scratch: KVec<ClassicComputeScratch>,
+    slots: KVec<ClassicComputeSlot>,
 }
 
+/// Hardware UMA slot base for per-pipe base compute (`1..=CLASSIC_VM_COMPUTE_PIPES`).
+pub(crate) const CLASSIC_COMPUTE_UMA_BASE: u32 = 1;
 pub(crate) const CLASSIC_SCS_UNITS: usize = 2;
-/// Base compute uses hardware UMA slot 1; SCS units start at slot 2 so they never collide.
-pub(crate) const CLASSIC_SCS_UMA_BASE: u32 = 2;
+/// SCS compute units start immediately after the per-pipe base compute UMA slots.
+pub(crate) const CLASSIC_SCS_UMA_BASE: u32 =
+    CLASSIC_COMPUTE_UMA_BASE + crate::chip::CLASSIC_VM_COMPUTE_PIPES as u32;
+const _: () = assert!(CLASSIC_COMPUTE_UMA_BASE >= 1);
 const _: () = assert!(CLASSIC_SCS_UMA_BASE + CLASSIC_SCS_UNITS as u32 <= 32);
 
 pub(crate) const fn classic_scs_pool_gva(k: usize) -> u64 {
@@ -4153,31 +4155,34 @@ impl Vm {
         let ctx_bytes = self.spec.classic_compute_ctx_bytes();
         let slot_count = usize::from(self.spec.vm_compute_pipes)
             .clamp(1, crate::chip::CLASSIC_VM_COMPUTE_PIPES);
-        let base_ranges = classic_compute_client_ranges(seeds, preempt_bytes, ctx_bytes);
-        let pool_bytes = usize::try_from(base_ranges[0].1)?;
-        let state_bytes = usize::try_from(base_ranges[1].1)?;
+        let pool_bytes = usize::try_from(u64::from(seeds) * crate::rt::classic::SEED_BYTES)?;
+        let state_bytes = usize::try_from(crate::rt::classic::freelist_bytes(seeds))?;
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         let charge = self.charge_grown(
             classic_compute_vm_bytes(seeds, preempt_bytes, ctx_bytes, slot_count) as u64,
         )?;
         let dev = bound_dev.as_raw();
-        let pool = PinnedPages::new(dev, pool_bytes)?;
-        let pool_state = PinnedPages::new(dev, state_bytes)?;
-        let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
-
-        /* Seed this VM's private pool_state (`seeds` x 4 KiB freelist entries) & page_list. */
-        Self::seed_uma_pool(&pool_state, &page_list, base_ranges[0].0, seeds)?;
-
-        let desc = fw.alloc_fw_obj_wb_fw_cached_nosync(PAGE_SIZE)?;
-        let counter = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let mut scratch = KVec::with_capacity(slot_count, GFP_KERNEL)?;
-        for _ in 0..slot_count {
+        let mut slots = KVec::with_capacity(slot_count, GFP_KERNEL)?;
+        for s in 0..slot_count {
+            let sr = classic_compute_slot_ranges(seeds, preempt_bytes, ctx_bytes, s);
+            let pool = PinnedPages::new(dev, pool_bytes)?;
+            let pool_state = PinnedPages::new(dev, state_bytes)?;
+            let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
+            /* Seed this slot's private pool_state (`seeds` x 4 KiB freelist) & page_list. */
+            Self::seed_uma_pool(&pool_state, &page_list, sr[0].0, seeds)?;
             let preempt = PinnedPages::new(dev, preempt_bytes)?;
             let context_store = PinnedPages::new(dev, ctx_bytes)?;
+            let desc = fw.alloc_fw_obj_wb_fw_cached_nosync(PAGE_SIZE)?;
+            let counter = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
             let aux_fw = fw.alloc_fw_obj_wc_nosync(COMPUTE_AUX_BYTES, true)?;
             let its_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-            scratch.push(
-                ClassicComputeScratch {
+            slots.push(
+                ClassicComputeSlot {
+                    manager: Arc::new(ClassicScsFw { desc, counter }, GFP_KERNEL)?,
+                    submitted: 0,
+                    pool,
+                    pool_state,
+                    page_list,
                     preempt,
                     context_store,
                     aux_fw,
@@ -4189,21 +4194,22 @@ impl Vm {
             )?;
         }
         fw.sync_and_tlbi_fw();
-        // SAFETY: these fresh DMA pages are private until the first submission.
-        unsafe {
-            encode_classic_compute_uma_manager(
-                core::slice::from_raw_parts_mut(desc.cpu, 0xa0),
-                desc.gpu_va,
-                1,
-                base_ranges[1].0,
-                base_ranges[2].0,
-                counter.gpu_va,
-                seeds,
-                crate::rt::classic::freelist_records(seeds),
-            );
-        }
-        desc.clean_range(0, 0x200);
-        for sl in scratch.iter() {
+        for (s, sl) in slots.iter().enumerate() {
+            let sr = classic_compute_slot_ranges(seeds, preempt_bytes, ctx_bytes, s);
+            // SAFETY: these fresh DMA pages are private until the first submission.
+            unsafe {
+                encode_classic_compute_uma_manager(
+                    core::slice::from_raw_parts_mut(sl.manager.desc.cpu, 0xa0),
+                    sl.manager.desc.gpu_va,
+                    CLASSIC_COMPUTE_UMA_BASE + s as u32,
+                    sr[1].0,
+                    sr[2].0,
+                    sl.manager.counter.gpu_va,
+                    seeds,
+                    crate::rt::classic::freelist_records(seeds),
+                );
+            }
+            sl.manager.desc.clean_range(0, 0x200);
             sl.its_fw.clean_all();
             sl.aux_fw.clean_all();
         }
@@ -4211,38 +4217,28 @@ impl Vm {
 
         let state = KBox::new(
             VmClassicComputeState {
-                manager: Arc::new(ClassicScsFw { desc, counter }, GFP_KERNEL)?,
-                submitted: 0,
                 last_rgen: fw.reset_generation(),
                 _charge: charge,
-                pool,
-                pool_state,
-                page_list,
-                scratch,
+                slots,
             },
             GFP_KERNEL,
         )?;
 
-        const MAX_RANGES: usize = 3 + 3 * crate::chip::CLASSIC_VM_COMPUTE_PIPES;
+        const MAX_RANGES: usize = 6 * crate::chip::CLASSIC_VM_COMPUTE_PIPES;
         let mut ranges = [(0u64, 0u64); MAX_RANGES];
         let mut pages: [&[u64]; MAX_RANGES] = [&[]; MAX_RANGES];
-        ranges[0] = base_ranges[0];
-        ranges[1] = base_ranges[1];
-        ranges[2] = base_ranges[2];
-        pages[0] = state.pool.pages();
-        pages[1] = state.pool_state.pages();
-        pages[2] = state.page_list.pages();
-        for (s, sl) in state.scratch.iter().enumerate() {
-            let sr = classic_compute_scratch_ranges(seeds, preempt_bytes, ctx_bytes, s);
-            let off = 3 + 3 * s;
-            ranges[off] = sr[0];
-            ranges[off + 1] = sr[1];
-            ranges[off + 2] = sr[2];
-            pages[off] = sl.preempt.pages();
-            pages[off + 1] = sl.context_store.pages();
-            pages[off + 2] = sl.aux_fw.pages.as_slice();
+        for (s, sl) in state.slots.iter().enumerate() {
+            let sr = classic_compute_slot_ranges(seeds, preempt_bytes, ctx_bytes, s);
+            let off = 6 * s;
+            ranges[off..off + 6].copy_from_slice(&sr);
+            pages[off] = sl.pool.pages();
+            pages[off + 1] = sl.pool_state.pages();
+            pages[off + 2] = sl.page_list.pages();
+            pages[off + 3] = sl.preempt.pages();
+            pages[off + 4] = sl.context_store.pages();
+            pages[off + 5] = sl.aux_fw.pages.as_slice();
         }
-        let n = 3 + 3 * slot_count;
+        let n = 6 * slot_count;
         self.map_internal_ranges(&ranges[..n], &pages[..n], |_| PTE_GPU_SHARED_RW)?;
         *self.classic_compute_state.lock() = Some(state);
         self.classic_compute_mapped.store(true, Ordering::Release);
@@ -4257,7 +4253,7 @@ impl Vm {
         &self,
         fence: &Fence,
         rgen: u64,
-    ) -> Result<(ClassicComputePoolRefs, Arc<ClassicScsFw>)> {
+    ) -> Result<(ClassicComputePoolRefs, usize, Arc<ClassicScsFw>)> {
         let (pipe, _) = shim::fence_context_seqno(fence.raw());
         let seeds = self.spec.classic_compute_seeds();
         let preempt_bytes = self.spec.classic_compute_preempt_bytes();
@@ -4265,7 +4261,7 @@ impl Vm {
         let mut guard = self.classic_compute_state.lock();
         let p = (*guard).as_mut().ok_or(ENODEV)?;
         if p.last_rgen != rgen {
-            for sl in p.scratch.iter_mut() {
+            for sl in p.slots.iter_mut() {
                 sl.last_pipe = 0;
                 sl.fence = None;
                 let _ = Self::zero_internal(&sl.preempt, preempt_bytes);
@@ -4283,8 +4279,8 @@ impl Vm {
             p.last_rgen = rgen;
         }
         let mut slot_states = [(0u64, false); crate::chip::CLASSIC_VM_COMPUTE_PIPES];
-        let nslots = p.scratch.len().min(slot_states.len());
-        for (dst, sl) in slot_states[..nslots].iter_mut().zip(p.scratch.iter()) {
+        let nslots = p.slots.len().min(slot_states.len());
+        for (dst, sl) in slot_states[..nslots].iter_mut().zip(p.slots.iter()) {
             let busy = sl
                 .fence
                 .as_ref()
@@ -4293,7 +4289,7 @@ impl Vm {
         }
         let slot_idx = pick_classic_compute_scratch(&slot_states[..nslots], pipe).ok_or(EBUSY)?;
         let was_busy = slot_states[slot_idx].1;
-        let sl = p.scratch.get_mut(slot_idx).ok_or(ENODEV)?;
+        let sl = p.slots.get_mut(slot_idx).ok_or(ENODEV)?;
         if !was_busy {
             // SAFETY: no GPU command is active on this slot; clear the 16-byte ITS pair.
             unsafe {
@@ -4304,28 +4300,28 @@ impl Vm {
         sl.fence = Some(fence.clone());
         let aux_fw = sl.aux_fw.gpu_va;
         let its_fw = sl.its_fw.gpu_va;
-        p.submitted = p.submitted.wrapping_add(1);
-        let counter = &p.manager.counter;
+        sl.submitted = sl.submitted.wrapping_add(1);
+        let counter = &sl.manager.counter;
         // SAFETY: `counter.cpu` is a dedicated uncached WC page, serialized by this lock.
         unsafe {
-            core::ptr::write_volatile(counter.cpu.cast::<u64>(), p.submitted.to_le());
+            core::ptr::write_volatile(counter.cpu.cast::<u64>(), sl.submitted.to_le());
         }
-        let base_ranges = classic_compute_client_ranges(seeds, preempt_bytes, ctx_bytes);
-        let sr = classic_compute_scratch_ranges(seeds, preempt_bytes, ctx_bytes, slot_idx);
+        let sr = classic_compute_slot_ranges(seeds, preempt_bytes, ctx_bytes, slot_idx);
         Ok((
             ClassicComputePoolRefs {
-                pool_state_gva: base_ranges[1].0,
-                page_list_gva: base_ranges[2].0,
-                preempt_gva: sr[0].0,
-                aux_gva: sr[2].0,
-                context_store_gva: sr[1].0,
+                pool_state_gva: sr[1].0,
+                page_list_gva: sr[2].0,
+                preempt_gva: sr[3].0,
+                aux_gva: sr[5].0,
+                context_store_gva: sr[4].0,
                 aux_fw,
-                descriptor_fw: p.manager.desc.gpu_va,
+                descriptor_fw: sl.manager.desc.gpu_va,
                 counter_fw: counter.gpu_va,
                 its_fw,
-                uma_slot: 1,
+                uma_slot: CLASSIC_COMPUTE_UMA_BASE + slot_idx as u32,
             },
-            p.manager.clone(),
+            slot_idx,
+            sl.manager.clone(),
         ))
     }
 
@@ -6572,21 +6568,15 @@ impl PinnedDrop for Vm {
             let seeds = self.spec.classic_compute_seeds();
             let preempt_bytes = self.spec.classic_compute_preempt_bytes();
             let ctx_bytes = self.spec.classic_compute_ctx_bytes();
-            let base = classic_compute_client_ranges(seeds, preempt_bytes, ctx_bytes);
-            const MAX_RANGES: usize = 3 + 3 * crate::chip::CLASSIC_VM_COMPUTE_PIPES;
+            const MAX_RANGES: usize = 6 * crate::chip::CLASSIC_VM_COMPUTE_PIPES;
             let mut ranges = [(0u64, 0u64); MAX_RANGES];
-            ranges[0] = base[0];
-            ranges[1] = base[1];
-            ranges[2] = base[2];
-            let nslots = comp.scratch.len().min(crate::chip::CLASSIC_VM_COMPUTE_PIPES);
+            let nslots = comp.slots.len().min(crate::chip::CLASSIC_VM_COMPUTE_PIPES);
             for s in 0..nslots {
-                let sr = classic_compute_scratch_ranges(seeds, preempt_bytes, ctx_bytes, s);
-                let off = 3 + 3 * s;
-                ranges[off] = sr[0];
-                ranges[off + 1] = sr[1];
-                ranges[off + 2] = sr[2];
+                let sr = classic_compute_slot_ranges(seeds, preempt_bytes, ctx_bytes, s);
+                let off = 6 * s;
+                ranges[off..off + 6].copy_from_slice(&sr);
             }
-            self.unmap_internal_ranges(&ranges[..3 + 3 * nslots]);
+            self.unmap_internal_ranges(&ranges[..6 * nslots]);
         }
         let tier3_render_scratch = self.tier3_render_scratch.lock().take();
         if let Some(sc) = tier3_render_scratch {
