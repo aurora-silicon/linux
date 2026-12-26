@@ -2646,10 +2646,10 @@ int ni_write_frame(struct ntfs_inode *ni, struct page **pages,
 		goto out2;
 
 	down_read(&ni->file.run_lock);
-	err = ntfs_write_run(sbi, &ni->file.run,
-			     ondisk_size < frame_size ? frame_ondisk :
-							frame_mem,
-			     frame_vbo, ondisk_size);
+	err = ntfs_sb_write_run(sbi, &ni->file.run, frame_vbo,
+				ondisk_size < frame_size ? frame_ondisk :
+							   frame_mem,
+				ondisk_size, 0);
 	up_read(&ni->file.run_lock);
 
 out2:
