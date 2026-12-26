@@ -71,6 +71,12 @@ struct prog_fw {
 	struct ane_h16_request_key exec_keys[32];
 	wait_queue_head_t pipeline_wake;
 	unsigned int execs;
+	wait_queue_head_t pause_wq;
+	atomic_t pause_seq;
+	atomic_t pause_sleepers;
+	atomic_t pause_wakes;
+	atomic_t pause_timeouts;
+	atomic_t service_unlocked;
 	u8 load[ANE_H16_LOAD_SIZE];
 	unsigned int maps, writable_maps;
 	/* busy(true) and busy(false) calls, and the deepest nesting seen. */
@@ -413,6 +419,57 @@ static void fw_refused(void *ctx, u64 w0, u64 w1, u64 w2, int error)
 {
 }
 
+static void fw_irq_service(void *ctx)
+{
+	struct prog_fw *f = ctx;
+
+	if (f->s.lock && !mutex_is_locked(f->s.lock))
+		atomic_inc(&f->service_unlocked);
+}
+
+static void fw_irq_pause(void *ctx, u64 waited_ns, const bool *active)
+{
+	struct prog_fw *f = ctx;
+	int seq;
+	long ret;
+
+	if (!ane_fw_request_active(active))
+		return;
+	seq = atomic_read(&f->pause_seq);
+	atomic_inc(&f->pause_sleepers);
+	ret = wait_event_timeout(f->pause_wq,
+				 atomic_read(&f->pause_seq) != seq ||
+				 !ane_fw_request_active(active),
+				 msecs_to_jiffies(200));
+	atomic_dec(&f->pause_sleepers);
+	if (!ret)
+		atomic_inc(&f->pause_timeouts);
+}
+
+static void fw_irq_wake(void *ctx)
+{
+	struct prog_fw *f = ctx;
+
+	atomic_inc(&f->pause_wakes);
+	wake_up_all(&f->pause_wq);
+}
+
+static const struct ane_fw_transport_ops fw_irq_ops = {
+	.load64 = fw_load,
+	.store64 = fw_store,
+	.read_barrier = fw_barrier,
+	.write_barrier = fw_barrier,
+	.read32 = fw_read32,
+	.write32 = fw_write32,
+	.now_ns = fw_now,
+	.relax = fw_relax,
+	.service = fw_irq_service,
+	.pause = fw_irq_pause,
+	.wake = fw_irq_wake,
+	.alloc = fw_alloc,
+	.refused = fw_refused,
+};
+
 static const struct ane_fw_transport_ops fw_ops = {
 	.load64 = fw_load,
 	.store64 = fw_store,
@@ -569,6 +626,7 @@ static struct prog_fw *fw_create_family(struct kunit *test, unsigned int family)
 		return NULL;
 	f->test = test;
 	init_waitqueue_head(&f->pipeline_wake);
+	init_waitqueue_head(&f->pause_wq);
 	f->soc.chip_family = family;
 	f->soc.hwx_subtype = family == 17 ? ANE_HWX_SUBTYPE_H17 :
 			     family == 14 ? ANE_HWX_SUBTYPE_H14 : ANE_HWX_SUBTYPE_H16;
@@ -4152,6 +4210,8 @@ static void pipeline_thread_stop(void *arg)
 	}
 	s->asleep = false;
 	wake_up_all(&s->wake);
+	if (s->transport && s->transport->ops && s->transport->ops->wake)
+		s->transport->ops->wake(s->transport->ctx);
 	mutex_unlock(s->lock);
 	kthread_stop(t->task);
 	cancel_delayed_work_sync(&s->gate_work);
@@ -4188,6 +4248,7 @@ static void pipeline_release_programs(void *data)
 
 	/* Let UNLOAD settle on the fake clock once reports are no longer driven. */
 	f->mode = FW_OK;
+	f->t.ops = &fw_ops;
 	if (s->quarantined || s->parked) {
 		/* Model a verified power cycle. All open handles are now lost. */
 		ane_h16_session_sleep(s, true);
@@ -4365,6 +4426,111 @@ static void program_pipeline_out_of_order_test(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, f->s.gate_held);
 		/* Completion order invalidates the speculative direct BAR context. */
 		KUNIT_EXPECT_FALSE(test, f->t.bar_known);
+	}
+}
+
+static bool pipeline_wait_sleepers(struct prog_fw *f, int count)
+{
+	unsigned long deadline = jiffies + HZ;
+
+	while (time_before(jiffies, deadline)) {
+		/* Test synchronization only: verify waiters entered pause_wq. */
+		if (waitqueue_active(&f->pause_wq) &&
+		    atomic_read(&f->pause_sleepers) >= count)
+			return true;
+		usleep_range(50, 100);
+	}
+	return false;
+}
+
+/*
+ * A waiter sleeping in ops->pause() must wake immediately when another thread
+ * or ane_h16_session_service_peer() retires its pending request or quarantines
+ * the session, instead of waiting out the fallback hrtimeout.
+ */
+static void program_pipeline_peer_completion_wake_test(struct kunit *test)
+{
+	unsigned int family;
+
+	for (family = 16; family <= 17; family++) {
+		struct ane_h16_program *a, *b;
+		struct prog_fw *f = pipeline_create(test, family, &a, &b);
+		struct pipeline_thread *ta, *tb;
+		int wakes_before;
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test, pipeline_release_programs, f), 0);
+		f->t.ops = &fw_irq_ops;
+
+		/* 1. Peer waiter consumes A's completion while A sleeps in pause(). */
+		ta = pipeline_start(test, f, a);
+		KUNIT_ASSERT_NOT_NULL(test, ta);
+		KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 1));
+		KUNIT_ASSERT_TRUE(test, pipeline_wait_sleepers(f, 1));
+
+		/* Post A's completion without bumping pause_seq (no new IRQ). */
+		pipeline_complete(f, 0, 1);
+		wakes_before = atomic_read(&f->pause_wakes);
+
+		/* B enters h16_wait_report(), consumes A's report, and wakes A. */
+		tb = pipeline_start(test, f, b);
+		KUNIT_ASSERT_NOT_NULL(test, tb);
+		KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 2));
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, HZ), 0UL);
+		KUNIT_EXPECT_EQ(test, ta->result, 0);
+		KUNIT_EXPECT_GT(test, atomic_read(&f->pause_wakes), wakes_before);
+		KUNIT_EXPECT_EQ(test, atomic_read(&f->pause_timeouts), 0);
+		KUNIT_EXPECT_EQ(test, atomic_read(&f->service_unlocked), 0);
+
+		/* Now complete B via the simulated IRQ path. */
+		pipeline_complete(f, 1, 1);
+		atomic_inc(&f->pause_seq);
+		wake_up_all(&f->pause_wq);
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&tb->done, HZ), 0UL);
+		KUNIT_EXPECT_EQ(test, tb->result, 0);
+
+		/* 2. ane_h16_session_service_peer() wakes a sleeping waiter immediately. */
+		ta = pipeline_start(test, f, a);
+		KUNIT_ASSERT_NOT_NULL(test, ta);
+		KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 3));
+		KUNIT_ASSERT_TRUE(test, pipeline_wait_sleepers(f, 1));
+
+		wakes_before = atomic_read(&f->pause_wakes);
+		mutex_lock(f->s.lock);
+		fw_report(f, f->exec_keys[2].uuid, f->exec_keys[2].program,
+			  f->exec_keys[2].process, 1);
+		KUNIT_EXPECT_EQ(test, ane_h16_session_service_peer(&f->s, NULL, NULL), 0);
+		mutex_unlock(f->s.lock);
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, HZ), 0UL);
+		KUNIT_EXPECT_EQ(test, ta->result, 0);
+		KUNIT_EXPECT_GT(test, atomic_read(&f->pause_wakes), wakes_before);
+		KUNIT_EXPECT_EQ(test, atomic_read(&f->pause_timeouts), 0);
+
+		/* 3. Quarantine via a failed report wakes all sleeping waiters immediately. */
+		ta = pipeline_start(test, f, a);
+		KUNIT_ASSERT_NOT_NULL(test, ta);
+		KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 4));
+		tb = pipeline_start(test, f, b);
+		KUNIT_ASSERT_NOT_NULL(test, tb);
+		KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 5));
+		KUNIT_ASSERT_TRUE(test, pipeline_wait_sleepers(f, 2));
+
+		wakes_before = atomic_read(&f->pause_wakes);
+		mutex_lock(f->s.lock);
+		fw_report(f, f->exec_keys[4].uuid, f->exec_keys[4].program,
+			  f->exec_keys[4].process, 2);
+		KUNIT_EXPECT_EQ(test, ane_h16_session_service_peer(&f->s, NULL, NULL), 0);
+		mutex_unlock(f->s.lock);
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, HZ), 0UL);
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&tb->done, HZ), 0UL);
+		KUNIT_EXPECT_EQ(test, ta->result, -EIO);
+		KUNIT_EXPECT_EQ(test, tb->result, -EIO);
+		KUNIT_EXPECT_GT(test, atomic_read(&f->pause_wakes), wakes_before);
+		KUNIT_EXPECT_EQ(test, atomic_read(&f->pause_timeouts), 0);
+		KUNIT_EXPECT_EQ(test, atomic_read(&f->service_unlocked), 0);
+
+		f->t.ops = &fw_ops;
 	}
 }
 
@@ -6898,6 +7064,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_unmap_quarantined_export_test),
 	KUNIT_CASE(program_hung_recovery_test),
 	KUNIT_CASE(program_pipeline_out_of_order_test),
+	KUNIT_CASE(program_pipeline_peer_completion_wake_test),
 	KUNIT_CASE(program_pipeline_same_program_test),
 	KUNIT_CASE(program_pipeline_bound_test),
 	KUNIT_CASE(program_pipeline_depth_test),
