@@ -236,6 +236,7 @@ struct macsmc_hwmon {
 	struct macsmc_hwmon_fans fan;
 	struct macsmc_hwmon_sensor pressure;
 	bool register_thermal_zones;
+	bool t8122;
 	/* Serialises SoC die sampling, its TTL cache, and die_seen/die_warned state. */
 	struct mutex die_lock;
 	/* Cached hottest SoC die temperature (mC) and timestamp (MACSMC_DIE_CACHE_MS). */
@@ -3235,6 +3236,7 @@ static void macsmc_hwmon_seq_fourcc(struct seq_file *m, u32 code)
 static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, smc_key key,
 				   const struct apple_smc_key_info *info)
 {
+	const struct macsmc_hwmon *hwmon = m->private;
 	long value;
 	int ret;
 
@@ -3299,8 +3301,13 @@ static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, sm
 		return;
 	}
 
+	/* T8122 GPU keys can be readable here even if probe skipped them. */
 	if (ret < 0)
 		seq_printf(m, " read error %d", ret);
+	else if (hwmon->t8122 &&
+		 info->type_code == __SMC_KEY('f', 'l', 't', ' ') &&
+		 (key & 0xffffff00) == __SMC_KEY('T', 'g', '0', 0) && value < 10000)
+		seq_puts(m, " unavailable");
 	else
 		seq_printf(m, " %ld", value);
 }
@@ -3351,6 +3358,7 @@ static void macsmc_hwmon_debugfs_init(struct macsmc_hwmon *hwmon)
 {
 	struct dentry *dir;
 
+	hwmon->t8122 = of_machine_is_compatible("apple,t8122");
 	dir = debugfs_create_dir(dev_name(hwmon->dev), NULL);
 	if (IS_ERR(dir))
 		return;
