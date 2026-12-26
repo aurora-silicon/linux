@@ -7,13 +7,7 @@ from common import block, source_defines, apple_function, internal_inline, firmw
 def rebind(root):
     base = root / 'drivers/gpu/drm/apple'
     def function(file,signature):
-        text=(base/file).read_text();start=text.index(signature);opening=text.index('{',start)
-        while ';' in text[start:opening]:
-            start=text.index(signature,start+1);opening=text.index('{',start)
-        end,depth=opening+1,1
-        while depth:
-            depth+=(text[end]=='{')-(text[end]=='}');end+=1
-        return text[start:end]
+        return block((base/file).read_text(), signature)
     prefix=r'''
 #undef NDEBUG
 #include <assert.h>
@@ -661,17 +655,7 @@ def admission(root):
     base = root / 'drivers/gpu/drm/apple'
 
     def function(file, signature):
-        source = (base / file).read_text()
-        start = source.index(signature)
-        opening = source.index('{', start)
-        while ';' in source[start:opening]:
-            start = source.index(signature, start + 1)
-            opening = source.index('{', start)
-        end, depth = opening + 1, 1
-        while depth:
-            depth += (source[end] == '{') - (source[end] == '}')
-            end += 1
-        return source[start:end]
+        return block((base / file).read_text(), signature)
 
     av = (base / 'epic/dpavservep.c').read_text()
     # The whole function: a fixed-size window stops short whenever the function grows.

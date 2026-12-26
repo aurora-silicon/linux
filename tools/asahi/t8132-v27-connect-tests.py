@@ -79,7 +79,7 @@ FABRIC = ((ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text() + '\n' +
 EFFECTS = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-effects.h').read_text()
 SESSION = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-session.h').read_text()
 TICKET = re.sub(r'^#include.*\n', '', (ROOT / 'drivers/gpu/drm/apple/afk-ticket.h').read_text(), flags=re.M)
-AFK = (ROOT / 'drivers/gpu/drm/apple/afk.c').read_text()
+AFK = (ROOT / 'drivers/gpu/drm/apple/afk-compact.c').read_text()
 SOURCES = {'dcp': DCP, 'internal': INTERNAL, 'fabric': FABRIC, 'session': SESSION, 'effects': EFFECTS,
            'afk': AFK}
 FUNCTIONS = [

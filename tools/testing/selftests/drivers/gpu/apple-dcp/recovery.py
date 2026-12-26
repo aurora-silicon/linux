@@ -13,6 +13,17 @@ def check(root, output):
     import edid
     out = output / 'service-recovery-controls'
     def extract(text,signature):
+        if signature.startswith('static ') and signature not in text:
+            for prefix in ('\nVISIBLE_IF_KUNIT ', '\n'):
+                at = text.find(prefix + signature[len('static '):])
+                if at >= 0:
+                    start = at + len(prefix)
+                    opening = text.index('{', start)
+                    end, depth = opening + 1, 1
+                    while depth:
+                        depth += (text[end] == '{') - (text[end] == '}')
+                        end += 1
+                    return text[start:end]
         start=text.index(signature);opening=text.index('{',start)
         while ';' in text[start:opening]:
             start=text.index(signature,start+1);opening=text.index('{',start)
@@ -49,7 +60,7 @@ def check(root, output):
                 '/* No tunnel connect here: every command is queued at once. */\n'
                 'static int dcp_dptx_send_gated(struct apple_dcp_afkep *ep,int (*enqueue)(void *),void *arg)\n'
                 '{ (void)ep;return enqueue(arg); }\n'+sender)
-    if 'static int afk_tx_admit_locked(' in afk:
+    if 'int afk_tx_admit_locked(' in afk:
         sender=(extract(afk,'static int afk_tx_failed_under_tx_lock(')+'\n'+
                 extract(afk,'static int afk_tx_admit_locked(')+'\n'+sender)
     unit=unit[:unit.index('int main(void)')]
@@ -403,7 +414,7 @@ def check(root, output):
         queued=queued.replace(anchor,'typedef int atomic_t;\n'
                               '#define atomic_inc(p) ((void)++*(p))\n'
                               '#define atomic_dec_return_release(p) (--*(p))\n'+anchor+'atomic_t sleep_jobs;',1)
-    if 'static bool afk_compact_capable(' in af:
+    if 'bool afk_compact_capable(' in af:
         # The desktop 26.x ring messages and compact state; the actual
         # capability check keeps this H17P endpoint on the classic path.
         import re
