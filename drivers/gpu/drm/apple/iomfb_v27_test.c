@@ -1569,9 +1569,11 @@ static void v27_opaque_x_refusal_not_fatal_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
 
 	/*
-	 * H17P 27.2 (T8140) sends 0x4f with an alpha-only primary: refusal is
-	 * non-fatal and leaves the pipe running on alpha formats only.
+	 * H17P 27.2 (T8140) sends 0x4f while keeping XRGB offered: refusal is
+	 * non-fatal and leaves the pipe running as before.
 	 */
+	dcp->xrgb_alpha_only = false;
+	dcp->xrgb_x_alpha = true;
 	dcp->v27_methods = iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_H17P);
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
@@ -1635,13 +1637,25 @@ static void v27_opaque_x_verified_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
 
 	/*
-	 * H17P 27.2 (T8140): 0x4f is sent so its acceptance/refusal is logged,
-	 * but until verified the alpha-only primary falls back to alpha formats.
+	 * H17P 27.2 (T8140): 0x4f is sent, and the table is not yet marked
+	 * verified, so an alpha-only primary would omit XRGB; T8140 itself
+	 * sets fw27_xrgb_x_alpha (xrgb_alpha_only = false) and keeps offering
+	 * XRGB8888 so boot splash / passphrase prompts stay visible.
 	 */
-	dcp->xrgb_alpha_only = true;
+	dcp->xrgb_alpha_only = false;
+	dcp->xrgb_x_alpha = true;
 	dcp->v27_methods = h17p;
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	fmts = apple_plane_primary_formats(true, true, dcp->xrgb_alpha_only,
+					   iomfb_v27_opaque_x_offers_xrgb(dcp),
+					   false, &n);
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ARGB8888));
+
+	/* An alpha-only primary on an unverified H17P 27.2 table omits XRGB. */
+	dcp->xrgb_alpha_only = true;
 	fmts = apple_plane_primary_formats(true, true, dcp->xrgb_alpha_only,
 					   iomfb_v27_opaque_x_offers_xrgb(dcp),
 					   false, &n);
