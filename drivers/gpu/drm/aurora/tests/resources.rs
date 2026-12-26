@@ -63,6 +63,77 @@ mod suite {
     }
 
     #[test]
+    fn test_sksm_pool_split_cache_attributes() {
+        const GVA: u64 = 0x70_0410_0000;
+        const PG: usize = chip::PAGE_SIZE;
+        let check_layout = |l: queue::SksmPoolLayout| {
+            checks!(l.table_bytes > 0, l.table_bytes % PG == 0,
+                l.total > l.table_bytes, l.total % PG == 0);
+            for (off, len) in l.table_spans() {
+                checks!(off.saturating_add(len) <= l.table_bytes);
+            }
+        };
+        for board in [
+            &chip::M5_J714, &chip::M5_J716C, &chip::M5_J775D, &chip::M5_J700_26B123,
+            &chip::M5_J813, &chip::M5_J704, &chip::M5_J873,
+        ] {
+            for is_render in [false, true] {
+                for blocks in [resources::DEFAULT_POOL_BLOCKS, 24] {
+                    check_layout(queue::SksmPoolLayout::m5_with_blocks(
+                        board, is_render, GVA, blocks,
+                    ));
+                }
+            }
+        }
+        for is_render in [false, true] {
+            check_layout(queue::SksmPoolLayout::new(false, is_render, GVA));
+            check_layout(queue::SksmPoolLayout::g17p_with_blocks(is_render, GVA, 32));
+        }
+        for (uscs, dir_lanes) in [(12, 12), (20, 26)] {
+            for is_render in [false, true] {
+                let l = ok!(queue::SksmPoolLayout::g18_with_blocks(
+                    is_render, GVA, hal400::DEFAULT_COMPUTE_BLOCKS, uscs, dir_lanes,
+                ));
+                let plan = ok!(hal400::UmaPlan::for_topology(uscs, dir_lanes));
+                checks!(l.table_bytes > 0, l.table_bytes % PG == 0,
+                    l.total > l.table_bytes, l.total % PG == 0,
+                    plan.block_list_off + 0x4000 <= l.table_bytes);
+            }
+        }
+        /* Verify split page-table attributes across boundary: [0, split) uncached shared,
+         * [split, len) GPU-cached, with both standard and native_gpu (T8132/G16+) PTE bits. */
+        let mut pages = [0u64; 6];
+        for (i, pa) in pages.iter_mut().enumerate() {
+            *pa = 0x9_0000_0000 + (i as u64) * (PG as u64);
+        }
+        let split = 2usize;
+        for native_gpu in [false, true] {
+            let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+            pt.native_gpu = native_gpu;
+            let xlat = |pte: u64| if native_gpu { uat::to_native_gpu_pte(pte) } else { pte };
+            ok!(pt.map_fw_pages_with(GVA, &pages, |i| {
+                if i < split { uat::PTE_GPU_SHARED_RW } else { uat::PTE_GPU_CACHED_RW }
+            }));
+            for (i, &pa) in pages.iter().enumerate() {
+                let want = if i < split {
+                    uat::PTE_GPU_SHARED_RW
+                } else {
+                    uat::PTE_GPU_CACHED_RW
+                };
+                eqs!(pt.lookup(GVA + (i as u64) * (PG as u64)) => pa | xlat(want));
+            }
+            eqs!(pt.downgrade_cached_range(GVA, (pages.len() * PG) as u64)
+                => (pages.len() - split) as u64);
+            for (i, &pa) in pages.iter().enumerate() {
+                eqs!(pt.lookup(GVA + (i as u64) * (PG as u64))
+                    => pa | xlat(uat::PTE_GPU_SHARED_RW));
+            }
+            let _ = pt.unmap_range(GVA, (pages.len() * PG) as u64);
+            uat::PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
+        }
+    }
+
+    #[test]
     fn test_m5_tvb_chunks() {
         let (mut chunks, mut i) = ([0; 3], 0);
         ok!(queue::tvb_chunks(145, true, |n| { chunks[i] = n; i += 1; Ok(()) }));
@@ -695,5 +766,286 @@ mod suite {
         eqs!(tbl.slot(1) => IdleFlSlot::Inactive);
         tbl.clear_all();
         eqs!(tbl.slot(5) => IdleFlSlot::Inactive);
+    }
+
+    #[test]
+    fn test_sksm_v26b123_killed_undrained_and_queue_rebind() {
+        use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use queue::{
+            graph_release, quarantine_exit, sksm_finish_kill_escalation, sksm_graph_can_reclaim,
+            sksm_owner_published, sksm_quarantine_releases_bound_ctx, sksm_rebind_queues_action,
+            sksm_render_rebinds_fresh_queues, sksm_replace_queues_slot,
+            sksm_take_retired_previous_queues, sksm_undrained_quarantine_reclaim,
+            sksm_v26b123_hold_until_stop, sksm_v26b123_needs_kill_escalation, GraphRelease,
+            QuarantineExit, RebindQueuesAction,
+        };
+
+        /*
+         * 1. Killed-undrained v26b123 lifecycle through the shared `sksm_graph_can_reclaim()`
+         *    entry point: quarantine -> late stamp arrives -> unrelated recovery restart ->
+         *    stays quarantined -> kill acked -> transitions once to `held_until_stop` (dropping
+         *    `sweep_due`) -> stays held until final stop -> frees.
+         */
+        let waiting = fw::QuarantineWaiting::new();
+        let route = graph_release(true, false, false, false, false, true, false);
+        eqs!(route => GraphRelease::Quarantine { kill: true });
+        let mut held_until_stop = false;
+        let kill_acked = AtomicBool::new(false);
+        let kill_ack_rgen = AtomicU64::new(0);
+        let cookie = 0x101u64;
+        waiting.entered(held_until_stop);
+        checks!(
+            waiting.sweep_due(),
+            !sksm_graph_can_reclaim(
+                false, true, true, held_until_stop, true, cookie, true, &kill_acked,
+                &kill_ack_rgen, 1, 1, false, true, true, || false, || false, || false, |_| false,
+            ),
+        );
+        /* Late stamp + settled counters + kill ack + unrelated recovery gen 2 still must hold. */
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, true, held_until_stop, true, cookie, true, &kill_acked,
+                &kill_ack_rgen, 1, 1, false, true, true, || true, || true, || true,
+                |c| c == cookie,
+            ),
+            !sksm_graph_can_reclaim(
+                false, true, true, held_until_stop, true, cookie, true, &kill_acked,
+                &kill_ack_rgen, 1, 2, false, true, true, || true, || true, || true,
+                |c| c == cookie,
+            ),
+            kill_acked.load(Ordering::Acquire),
+            !sksm_v26b123_hold_until_stop(true, false, true, false, true, true),
+            sksm_v26b123_hold_until_stop(true, false, true, false, true, false),
+        );
+        checks!(waiting.hold(&mut held_until_stop));
+        checks!(held_until_stop, !waiting.sweep_due(), !waiting.hold(&mut held_until_stop));
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, true, held_until_stop, true, cookie, true, &kill_acked,
+                &kill_ack_rgen, 1, 3, false, true, true, || true, || true, || true,
+                |c| c == cookie,
+            ),
+            sksm_graph_can_reclaim(
+                false, true, true, held_until_stop, true, cookie, true, &kill_acked,
+                &kill_ack_rgen, 1, 3, true, true, true, || false, || false, || false, |_| false,
+            ),
+        );
+        eqs!(quarantine_exit(true, || false) => QuarantineExit::Free);
+
+        /*
+         * 2. Unkilled-undrained v26b123 lifecycle (compute ray traversal active on close):
+         *    must NEVER recycle on an unrelated restart alone while still undrained; escalates
+         *    via post-restart ContextKill, then holds until final stop. If it naturally drains
+         *    with settled counters while still unkilled, it reclaims cleanly.
+         */
+        eqs!(
+            graph_release(true, false, false, false, false, false, true)
+                => GraphRelease::Quarantine { kill: false },
+        );
+        let unkilled_acked = AtomicBool::new(false);
+        let unkilled_rgen = AtomicU64::new(0);
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, false, &unkilled_acked, &unkilled_rgen, 4, 4,
+                false, true, false, || false, || false, || false, |_| false,
+            ),
+            /* Unrelated recovery gen 5 must NOT recycle an undrained unkilled graph. */
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, false, &unkilled_acked, &unkilled_rgen, 4, 5,
+                false, true, false, || false, || true, || false, |_| false,
+            ),
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, false, &unkilled_acked, &unkilled_rgen, 4, 5,
+                false, true, false, || true, || true, || false, |_| false,
+            ),
+            sksm_v26b123_needs_kill_escalation(true, false, false, false, false, false, 5, 4),
+            sksm_v26b123_needs_kill_escalation(true, false, false, false, true, false, 5, 4),
+            !sksm_v26b123_needs_kill_escalation(true, false, false, false, false, false, 4, 4),
+            !sksm_v26b123_needs_kill_escalation(true, false, false, false, true, true, 5, 4),
+            /* Natural drain with settled counters while still unkilled reclaims cleanly. */
+            sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, false, &unkilled_acked, &unkilled_rgen, 4, 4,
+                false, true, false, || true, || true, || true, |_| false,
+            ),
+        );
+        /*
+         * 3. Sibling-killed shared SksmContext + pick-time reservation race:
+         *    An unkilled undrained graph (`kill_cookie == 0`) whose shared `SksmContext` was
+         *    killed by a sibling (`ctx_killed == true`) must NEVER recycle on a late stamp or
+         *    restart while firmware is live. Escalation picks it immediately at any reset gen
+         *    and attaches the sibling cookie; once acked it holds until final stop. A graph that
+         *    entered drained (`quarantined_undrained == false`) blocks while `kill_cookie == 0`
+         *    and reclaims cleanly once the sibling cookie is attached and acked.
+         */
+        let sib_acked = AtomicBool::new(false);
+        let sib_rgen = AtomicU64::new(0);
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, true, &sib_acked, &sib_rgen, 4, 4, false,
+                true, false, || true, || true, || true, |_| false,
+            ),
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, true, &sib_acked, &sib_rgen, 4, 5, false,
+                true, false, || true, || true, || true, |_| false,
+            ),
+            sksm_graph_can_reclaim(
+                false, true, false, false, true, 0, true, &sib_acked, &sib_rgen, 4, 4, true,
+                true, false, || false, || false, || false, |_| false,
+            ),
+            sksm_v26b123_needs_kill_escalation(true, false, false, true, true, true, 4, 4),
+            !sksm_v26b123_needs_kill_escalation(true, false, true, true, true, true, 4, 4),
+        );
+        /* Pick-time seed blocks concurrent reclaim; reconciling to sibling cookie or 0 works. */
+        let mut graph_cookie = 0x202u64;
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, graph_cookie, false, &sib_acked, &sib_rgen, 4, 5,
+                false, true, false, || true, || true, || true, |c| c == 0x303,
+            ),
+        );
+        sib_acked.store(true, Ordering::Release);
+        sib_rgen.store(9, Ordering::Release);
+        /* Mismatched seed is ignored; matching seed updates to sibling cookie & resets ack/rgen. */
+        sksm_finish_kill_escalation(&mut graph_cookie, &sib_acked, &sib_rgen, 0x999, 0x303);
+        eqs!(graph_cookie => 0x202);
+        sksm_finish_kill_escalation(&mut graph_cookie, &sib_acked, &sib_rgen, 0x202, 0x303);
+        eqs!(
+            graph_cookie => 0x303,
+            sib_acked.load(Ordering::Acquire) => false,
+            sib_rgen.load(Ordering::Acquire) => 0,
+        );
+        /* Once escalated to sibling cookie and acked, undrained graph still holds until stop. */
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, false, false, true, graph_cookie, true, &sib_acked, &sib_rgen, 4, 6,
+                false, true, false, || true, || true, || true, |c| c == 0x303,
+            ),
+            sksm_graph_can_reclaim(
+                false, true, false, false, true, graph_cookie, true, &sib_acked, &sib_rgen, 4, 6,
+                true, true, false, || false, || false, || false, |_| false,
+            ),
+        );
+        /* Returning actual == 0 clears the tentative seed cleanly. */
+        sksm_finish_kill_escalation(&mut graph_cookie, &sib_acked, &sib_rgen, 0x303, 0);
+        eqs!(graph_cookie => 0);
+        /* Drained graph whose context was sibling-killed waits for cookie + ack, then reclaims. */
+        let drained_sib_acked = AtomicBool::new(false);
+        let drained_sib_rgen = AtomicU64::new(0);
+        checks!(
+            !sksm_graph_can_reclaim(
+                false, true, false, false, false, 0, true, &drained_sib_acked, &drained_sib_rgen,
+                4, 4, false, true, false, || true, || true, || true, |_| false,
+            ),
+            sksm_graph_can_reclaim(
+                false, true, false, false, false, 0x303, true, &drained_sib_acked,
+                &drained_sib_rgen, 4, 4, false, true, false, || true, || true, || true,
+                |c| c == 0x303,
+            ),
+        );
+
+        /*
+         * 4. Render post-recovery unsettled counters: `v26_settled` uses real freelist counters
+         *    rather than `pool_settled()` (`cur_rgen != fl_synced_rgen` bypass), while M5/M6
+         *    keeps its acked+restarted reclaim and non-v26b123 G17P falls through.
+         */
+        let m5_acked = AtomicBool::new(false);
+        let m5_rgen = AtomicU64::new(0);
+        checks!(
+            !sksm_graph_can_reclaim(
+                true, false, true, false, true, 0x404, true, &m5_acked, &m5_rgen, 1, 1, false,
+                true, true, || false, || false, || false, |c| c == 0x404,
+            ),
+            sksm_graph_can_reclaim(
+                true, false, true, false, true, 0x404, true, &m5_acked, &m5_rgen, 1, 2, false,
+                true, true, || false, || false, || false, |c| c == 0x404,
+            ),
+        );
+        let m5_unacked = AtomicBool::new(false);
+        let m5_unacked_rgen = AtomicU64::new(0);
+        checks!(sksm_graph_can_reclaim(
+            true, false, true, false, true, 0x404, true, &m5_unacked, &m5_unacked_rgen, 1, 1, true,
+            true, true, || false, || false, || false, |_| false,
+        ));
+        eqs!(
+            sksm_undrained_quarantine_reclaim(
+                false, true, true, true, false, false, true, true, false,
+            ) => Some(false),
+            sksm_undrained_quarantine_reclaim(
+                false, false, true, false, true, false, true, true, false,
+            ) => None,
+        );
+
+        /*
+         * 5. All non-M5 SKSM chips (including T6040/T6041 v26b123 and T8140 HAL200) rebind render
+         *    graphs with fresh seeded queue objects; only M5/M6 rebinds in place.
+         */
+        for id in [0x6040u32, 0x6041, 0x8140] {
+            let spec = ok!(chip::lookup_by_id(id));
+            checks!(sksm_render_rebinds_fresh_queues(spec));
+        }
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            checks!(!sksm_render_rebinds_fresh_queues(spec));
+        }
+
+        /*
+         * 6. Rebind state machine driven through the shared `sksm_rebind_queues_action()`,
+         *    `sksm_replace_queues_slot()`, and `sksm_take_retired_previous_queues()` helpers:
+         *    owner A publishes -> releases -> owner A re-checks out and closes unpublished ->
+         *    owner B checks out (foreign rebind) -> owner C replaces unpublished owner B ->
+         *    owner C publishes -> releases. Keeping `binding_start` intact on the same-owner
+         *    early return guarantees Q1 stays retained in `previous_queues` until owner C
+         *    publishes on Q3.
+         */
+        let mut submitted = 0u64;
+        let mut binding_start = 0u64;
+        let mut current_q = 1u32;
+        let mut prev_q: Option<u32> = None;
+        let mut retired_qs = [0u32; 4];
+        let mut retired_n = 0usize;
+        /* Owner A publishes 5 kicks on Q1 and closes cleanly. */
+        submitted += 5;
+        checks!(sksm_owner_published(submitted, binding_start, false));
+        /* Owner A re-checks out same binding: KeepCurrent preserves binding_start and Q1. */
+        let a_same = sksm_rebind_queues_action(true, submitted, binding_start);
+        eqs!(a_same => RebindQueuesAction::KeepCurrent);
+        eqs!(sksm_replace_queues_slot(a_same, &mut prev_q, current_q) => None);
+        checks!(sksm_owner_published(submitted, binding_start, false));
+        /* Owner B checks out (foreign rebind): RetainOld keeps Q1 in previous_queues. */
+        let a_b = sksm_rebind_queues_action(false, submitted, binding_start);
+        eqs!(a_b => RebindQueuesAction::RetainOld);
+        eqs!(sksm_replace_queues_slot(a_b, &mut prev_q, current_q) => None);
+        current_q = 2;
+        binding_start = submitted;
+        checks!(
+            !sksm_owner_published(submitted, binding_start, false),
+            !sksm_quarantine_releases_bound_ctx(false, prev_q.is_none()),
+        );
+        eqs!(sksm_take_retired_previous_queues(submitted != binding_start, &mut prev_q) => None);
+        /* Owner C replaces owner B before Q2 publishes: RetireOld retires unused Q2, keeps Q1! */
+        let a_c = sksm_rebind_queues_action(false, submitted, binding_start);
+        eqs!(a_c => RebindQueuesAction::RetireOld);
+        if let Some(r) = sksm_replace_queues_slot(a_c, &mut prev_q, current_q) {
+            retired_qs[retired_n] = r;
+            retired_n += 1;
+        }
+        current_q = 3;
+        binding_start = submitted;
+        eqs!(prev_q => Some(1), retired_n => 1, retired_qs[0] => 2);
+        /* Owner C publishes its first kick on Q3; closing cleanly now retires Q1. */
+        submitted += 1;
+        checks!(sksm_owner_published(submitted, binding_start, false));
+        if let Some(old) = sksm_take_retired_previous_queues(
+            submitted != binding_start, &mut prev_q,
+        ) {
+            retired_qs[retired_n] = old;
+            retired_n += 1;
+        }
+        eqs!(
+            prev_q => None,
+            current_q => 3,
+            retired_n => 2,
+            retired_qs[1] => 1,
+        );
+        checks!(sksm_quarantine_releases_bound_ctx(true, prev_q.is_none()));
     }
 }

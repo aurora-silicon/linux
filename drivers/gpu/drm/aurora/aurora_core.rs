@@ -56,7 +56,7 @@ kernel::module_platform_driver! {
     params: {
         soft_faults: u8 {
             default: 2,
-            description: "Soft faults (0=off, 1=on, 2=auto: on for M3, M3 Pro and M4 or later)",
+            description: "Soft faults (0=off, 1=on, 2=auto: on for M2, M3, M3 Pro and M4 or later)",
         },
         hang_timeout_ms: u32 {
             default: 5000,

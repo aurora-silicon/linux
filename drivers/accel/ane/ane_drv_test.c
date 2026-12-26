@@ -4,8 +4,10 @@
  * DRM_IOCTL_ANE_BO_INIT, and the fault-drain scratch page.
  */
 
+#include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/anon_inodes.h>
+#include <linux/iommu.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/gfp.h>
@@ -759,6 +761,251 @@ static void ane_gem_mmap_success_and_munmap_test(struct kunit *test)
 	__free_page(page0);
 }
 
+#define ANE_TEST_DART_STREAM_CMD	0x20
+#define ANE_TEST_DART_CMD_INV		BIT(20)
+#define ANE_TEST_DART_STREAM_SEL	0x34
+
+struct ane_test_iommu_domain {
+	struct iommu_domain domain;
+	unsigned int map_calls;
+	unsigned int unmap_calls;
+	int map_err;
+	bool fail_unmap;
+};
+
+static int ane_test_iommu_map_pages(struct iommu_domain *domain,
+				    unsigned long iova, phys_addr_t paddr,
+				    size_t pgsize, size_t pgcount, int prot,
+				    gfp_t gfp, size_t *mapped)
+{
+	struct ane_test_iommu_domain *td =
+		container_of(domain, struct ane_test_iommu_domain, domain);
+
+	td->map_calls++;
+	if (td->map_err)
+		return td->map_err;
+	*mapped = pgsize * pgcount;
+	return 0;
+}
+
+static size_t ane_test_iommu_unmap_pages(struct iommu_domain *domain,
+					 unsigned long iova, size_t pgsize,
+					 size_t pgcount,
+					 struct iommu_iotlb_gather *gather)
+{
+	struct ane_test_iommu_domain *td =
+		container_of(domain, struct ane_test_iommu_domain, domain);
+
+	td->unmap_calls++;
+	if (td->fail_unmap)
+		return 0;
+	return pgsize * pgcount;
+}
+
+static const struct iommu_domain_ops ane_test_iommu_ops = {
+	.map_pages = ane_test_iommu_map_pages,
+	.unmap_pages = ane_test_iommu_unmap_pages,
+};
+
+static struct ane_device *ane_test_alloc_dart_dev(struct kunit *test,
+						  struct ane_test_iommu_domain **td_out,
+						  u32 **regs_out)
+{
+	struct ane_test_iommu_domain *td;
+	struct ane_device *ane;
+	struct device *dev;
+	u32 *regs;
+
+	dev = kunit_device_register(test, "ane-dart-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+	td = kunit_kzalloc(test, sizeof(*td), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, td);
+	regs = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	td->domain.type = IOMMU_DOMAIN_UNMANAGED;
+	td->domain.pgsize_bitmap = PAGE_SIZE;
+	td->domain.ops = &ane_test_iommu_ops;
+
+	ane->dev = dev;
+	ane->domain = &td->domain;
+	ane->shift = PAGE_SHIFT;
+	ane->dart_count = 1;
+	ane->darts[0].regs = (__force void __iomem *)regs;
+	ane->darts[0].sid = 3;
+	mutex_init(&ane->iommu_lock);
+	mutex_init(&ane->engine_lock);
+	drm_mm_init(&ane->mm, PAGE_SIZE, 64 * PAGE_SIZE);
+
+	*td_out = td;
+	*regs_out = regs;
+	return ane;
+}
+
+static void ane_dart_release_scratch_tlb_and_fail_closed_test(struct kunit *test)
+{
+	struct ane_test_iommu_domain *td;
+	struct ane_device *ane;
+	struct drm_mm_node *node;
+	struct page *page;
+	u32 *regs;
+
+	ane = ane_test_alloc_dart_dev(test, &td, &regs);
+
+	/* 1. Normal unmap + successful TLB invalidate removes node and frees page. */
+	node = kzalloc_obj(*node);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	node->start = 4 * PAGE_SIZE;
+	node->size = PAGE_SIZE;
+	node->color = ANE_MM_SCRATCH;
+	KUNIT_ASSERT_EQ(test, drm_mm_reserve_node(&ane->mm, node), 0);
+
+	page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	get_page(page);
+
+	ane->scratch[0].iova = node->start;
+	ane->scratch[0].node = node;
+	ane->scratch[0].page = page;
+	ane_dart_release_scratch(ane, ane->scratch, 1);
+
+	KUNIT_EXPECT_EQ(test, td->unmap_calls, 1U);
+	KUNIT_EXPECT_EQ(test, regs[ANE_TEST_DART_STREAM_SEL / 4], BIT(3));
+	KUNIT_EXPECT_EQ(test, regs[ANE_TEST_DART_STREAM_CMD / 4],
+			(u32)ANE_TEST_DART_CMD_INV);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page)), 1);
+	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
+	__free_page(page);
+
+	/* 2. Failed TLB invalidate must retain both the drm_mm node and backing page. */
+	node = kzalloc_obj(*node);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	node->start = 5 * PAGE_SIZE;
+	node->size = PAGE_SIZE;
+	node->color = ANE_MM_SCRATCH;
+	KUNIT_ASSERT_EQ(test, drm_mm_reserve_node(&ane->mm, node), 0);
+
+	page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	get_page(page);
+
+	regs[ANE_TEST_DART_STREAM_CMD / 4] = 0;
+	ane->dart_count = 2;
+	ane->darts[1].regs = (__force void __iomem *)regs;
+	ane->darts[1].sid = 32;
+	ane->scratch[0].iova = node->start;
+	ane->scratch[0].node = node;
+	ane->scratch[0].page = page;
+	ane_dart_release_scratch(ane, ane->scratch, 1);
+
+	KUNIT_EXPECT_EQ(test, regs[ANE_TEST_DART_STREAM_CMD / 4],
+			(u32)ANE_TEST_DART_CMD_INV);
+	KUNIT_EXPECT_TRUE(test, drm_mm_node_allocated(node));
+	KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page)), 2);
+	ane->dart_count = 1;
+	drm_mm_remove_node(node);
+	kfree(node);
+	put_page(page);
+	__free_page(page);
+
+	/* 3. Short unmap must retain both the drm_mm node and backing page fail-closed. */
+	node = kzalloc_obj(*node);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	node->start = 6 * PAGE_SIZE;
+	node->size = PAGE_SIZE;
+	node->color = ANE_MM_SCRATCH;
+	KUNIT_ASSERT_EQ(test, drm_mm_reserve_node(&ane->mm, node), 0);
+
+	page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	get_page(page);
+
+	regs[ANE_TEST_DART_STREAM_CMD / 4] = 0;
+	td->fail_unmap = true;
+	ane->scratch[0].iova = node->start;
+	ane->scratch[0].node = node;
+	ane->scratch[0].page = page;
+	ane_dart_release_scratch(ane, ane->scratch, 1);
+
+	KUNIT_EXPECT_TRUE(test, drm_mm_node_allocated(node));
+	KUNIT_EXPECT_EQ(test, folio_ref_count(page_folio(page)), 2);
+	drm_mm_remove_node(node);
+	kfree(node);
+	put_page(page);
+	__free_page(page);
+
+	/* 4. pages > ANE_DART_SCRATCH_MAX must be clamped cleanly without OOB. */
+	td->fail_unmap = false;
+	td->unmap_calls = 0;
+	for (int i = 0; i < ANE_DART_SCRATCH_MAX; i++) {
+		ane->scratch[i].iova = (10 + i) * PAGE_SIZE;
+		ane->scratch[i].node = NULL;
+		ane->scratch[i].host = NULL;
+		ane->scratch[i].page = NULL;
+	}
+	ane_dart_release_scratch(ane, ane->scratch, ANE_DART_SCRATCH_MAX + 5);
+	KUNIT_EXPECT_EQ(test, td->unmap_calls, (unsigned int)ANE_DART_SCRATCH_MAX);
+
+	drm_mm_takedown(&ane->mm);
+}
+
+static void ane_dart_drain_fault_shift_and_tlb_err_test(struct kunit *test)
+{
+	struct ane_test_iommu_domain *td;
+	struct ane_device *ane;
+	u32 *regs;
+
+	ane = ane_test_alloc_dart_dev(test, &td, &regs);
+
+	mutex_lock(&ane->engine_lock);
+
+	/* Invalid shift (0 or > PAGE_SHIFT) must fail before allocating or mapping. */
+	ane->shift = 0;
+	KUNIT_EXPECT_EQ(test, ane_dart_drain_fault(ane, 4 * PAGE_SIZE), -EINVAL);
+	ane->shift = PAGE_SHIFT + 1;
+	KUNIT_EXPECT_EQ(test, ane_dart_drain_fault(ane, 4 * PAGE_SIZE), -EINVAL);
+	KUNIT_EXPECT_EQ(test, td->map_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ane->scratch_pages, 0);
+
+	/* Successful drain maps scratch page and invalidates DART TLB. */
+	ane->shift = PAGE_SHIFT;
+	regs[ANE_TEST_DART_STREAM_CMD / 4] = 0;
+	KUNIT_EXPECT_EQ(test, ane_dart_drain_fault(ane, 4 * PAGE_SIZE), 0);
+	KUNIT_EXPECT_EQ(test, ane->scratch_pages, 1);
+	KUNIT_EXPECT_EQ(test, regs[ANE_TEST_DART_STREAM_SEL / 4], BIT(3));
+	KUNIT_EXPECT_EQ(test, regs[ANE_TEST_DART_STREAM_CMD / 4],
+			(u32)ANE_TEST_DART_CMD_INV);
+	ane_dart_release_scratch(ane, ane->scratch, ane->scratch_pages);
+	ane->scratch_pages = 0;
+	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
+
+	/*
+	 * TLB invalidation failure on any DART must fail with -EIO (never 0
+	 * and never -ETIMEDOUT, which ane_tm_execute() reserves for hung jobs).
+	 */
+	ane->dart_count = 2;
+	ane->darts[1].regs = (__force void __iomem *)regs;
+	ane->darts[1].sid = 32;
+	KUNIT_EXPECT_EQ(test, ane_dart_drain_fault(ane, 5 * PAGE_SIZE), -EIO);
+	KUNIT_EXPECT_EQ(test, ane->scratch_pages, 1);
+	ane->dart_count = 1;
+	ane_dart_release_scratch(ane, ane->scratch, ane->scratch_pages);
+	ane->scratch_pages = 0;
+	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
+
+	/* iommu_map() -ETIMEDOUT must also map to -EIO and roll back cleanly. */
+	td->map_err = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, ane_dart_drain_fault(ane, 6 * PAGE_SIZE), -EIO);
+	td->map_err = 0;
+	KUNIT_EXPECT_EQ(test, ane->scratch_pages, 0);
+	KUNIT_EXPECT_TRUE(test, drm_mm_clean(&ane->mm));
+
+	mutex_unlock(&ane->engine_lock);
+	drm_mm_takedown(&ane->mm);
+}
+
 static struct kunit_case ane_bo_test_cases[] = {
 	KUNIT_CASE(ane_bo_stays_mapped_test),
 	KUNIT_CASE(ane_bo_iova_size_test),
@@ -768,6 +1015,8 @@ static struct kunit_case ane_bo_test_cases[] = {
 	KUNIT_CASE(ane_dart_scratch_in_test),
 	KUNIT_CASE(ane_dart_scratch_slot_bounds_test),
 	KUNIT_CASE(ane_dart_scratch_in_bounds_test),
+	KUNIT_CASE(ane_dart_release_scratch_tlb_and_fail_closed_test),
+	KUNIT_CASE(ane_dart_drain_fault_shift_and_tlb_err_test),
 	KUNIT_CASE(ane_release_preserved_pages_test),
 	KUNIT_CASE(ane_gem_mmap_wiring_test),
 	KUNIT_CASE(ane_gem_mmap_subpage_enxio_refcount_test),

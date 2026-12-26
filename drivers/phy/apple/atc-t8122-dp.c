@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
+// SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
 /*
  * DisplayPort AUX and main-link sequences for the T8122 generation of the
  * Apple Type-C PHY (M3 family: t8122, t6030, t6031).
@@ -9,9 +9,6 @@
  * register window. The caller holds the PHY lock, has the PHY powered with its
  * reset released and the common block calibrated, and owns the AUSPLL.
  */
-#ifndef _APPLE_ATC_T8122_DP_H
-#define _APPLE_ATC_T8122_DP_H
-
 #include <linux/array_size.h>
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
@@ -21,10 +18,10 @@
 #include <linux/io.h>
 #include <linux/types.h>
 
+#include "atc-internal.h"
+
 /* AUX channel block */
-#define ATC_T8122_AUX_CTRL 0x16000
 #define ATC_T8122_AUX_PWRDN BIT(0)
-#define ATC_T8122_AUX_PWR 0x16400
 #define ATC_T8122_AUX_SLEEP_SMALL_OV BIT(0)
 #define ATC_T8122_AUX_SLEEP_SMALL BIT(1)
 #define ATC_T8122_AUX_SLEEP_BIG_OV BIT(2)
@@ -164,31 +161,19 @@
 #define ATC_T8122_TX_EQ17_INIT 0x00001
 #define ATC_T8122_RX_EQ17_INIT 0x01f81
 
-/**
- * struct atc_t8122_dp_rate - AUSPLL descriptor for one DisplayPort link rate
- * @link_rate: Link rate in Mb/s per lane
- * @freq_desc: AUSPLL_FREQ_DESC_A, _B and _C
- * @div2: The lane transmitters run their clock dividers (RBR only)
- */
-struct atc_t8122_dp_rate {
-	unsigned int link_rate;
-	u32 freq_desc[3];
-	bool div2;
-};
-
 /*
  * Descriptor fields: A holds the frequency counter target and the loop
  * coefficients (KI 8/3, KP 8/7), B the fractional feedback divider, C the
  * PCLK divider, LFSDM/LFCLK and the VCLK dividers.
  */
-static const struct atc_t8122_dp_rate atc_t8122_dp_rates[] = {
+static const struct atcphy_t8122_dp_rate atc_t8122_dp_rates[] = {
 	{ 1620, { 0x1e0e021c, 0x00000000, 0x00156600 }, true },
 	{ 2700, { 0x1e0e01c2, 0x07fffffe, 0x00155200 }, false },
 	{ 5400, { 0x1e0e01c2, 0x07fffffe, 0x00554800 }, false },
 	{ 8100, { 0x1e0e02a3, 0x0bff7ffc, 0x00564800 }, false },
 };
 
-static inline const struct atc_t8122_dp_rate *atc_t8122_dp_rate(unsigned int link_rate)
+const struct atcphy_t8122_dp_rate *atcphy_t8122_dp_rate(unsigned int link_rate)
 {
 	for (unsigned int i = 0; i < ARRAY_SIZE(atc_t8122_dp_rates); i++)
 		if (atc_t8122_dp_rates[i].link_rate == link_rate)
@@ -209,7 +194,7 @@ static const u32 atc_t8122_dp_presets[4][4] = {
 	{ 0x03f004, 0, 0, 0 },
 };
 
-static inline int atc_t8122_dp_preset(unsigned int voltage, unsigned int pre, u32 *preset)
+int atcphy_t8122_dp_preset(unsigned int voltage, unsigned int pre, u32 *preset)
 {
 	if (voltage > 3 || pre > 3 || voltage + pre > 3)
 		return -EINVAL;
@@ -218,14 +203,14 @@ static inline int atc_t8122_dp_preset(unsigned int voltage, unsigned int pre, u3
 }
 
 /* EQ1 swing fields for a packed preset */
-static inline u32 atc_t8122_dp_preset_swing(u32 preset)
+static u32 atc_t8122_dp_preset_swing(u32 preset)
 {
 	return FIELD_PREP(ATC_T8122_EQ1_SWING_LSB, preset & 0x3) |
 	       FIELD_PREP(ATC_T8122_EQ1_SWING, (preset >> 2) & 0xf);
 }
 
 /* EQ17 de-emphasis field for a packed preset; bit 0 enables the code */
-static inline u32 atc_t8122_dp_preset_deemph(u32 preset)
+static u32 atc_t8122_dp_preset_deemph(u32 preset)
 {
 	return FIELD_PREP(ATC_T8122_EQ17_DEEMPH, ((preset >> 6) << 1) | 1);
 }
@@ -235,8 +220,8 @@ static inline u32 atc_t8122_dp_preset_deemph(u32 preset)
  * mask) to a lane pair and block. Lanes fill the pairs in ascending order;
  * within a pair the receiver block carries the lower lane.
  */
-static inline int atc_t8122_dp_lane_map(u8 pairs, unsigned int lane, unsigned int *pair,
-					bool *tx)
+int atcphy_t8122_dp_lane_map(u8 pairs, unsigned int lane, unsigned int *pair,
+			     bool *tx)
 {
 	unsigned int n = lane / 2;
 
@@ -247,17 +232,17 @@ static inline int atc_t8122_dp_lane_map(u8 pairs, unsigned int lane, unsigned in
 	return 0;
 }
 
-static inline void atc_t8122_dp_mask(void __iomem *reg, u32 mask, u32 set)
+static void atc_t8122_dp_mask(void __iomem *reg, u32 mask, u32 set)
 {
 	writel((readl(reg) & ~mask) | set, reg);
 }
 
-static inline void __iomem *atc_t8122_dp_lane(void __iomem *core, unsigned int pair, u32 block)
+static void __iomem *atc_t8122_dp_lane(void __iomem *core, unsigned int pair, u32 block)
 {
 	return core + block + pair * ATC_T8122_LANE_STRIDE;
 }
 
-static inline void atc_t8122_dp_aux_on(void __iomem *core)
+void atcphy_t8122_dp_aux_on(void __iomem *core)
 {
 	atc_t8122_dp_mask(core + ATC_T8122_AUX_PWR, 0,
 			  ATC_T8122_AUX_SLEEP_SMALL_OV | ATC_T8122_AUX_SLEEP_SMALL);
@@ -272,7 +257,7 @@ static inline void atc_t8122_dp_aux_on(void __iomem *core)
 	udelay(1);
 }
 
-static inline void atc_t8122_dp_aux_off(void __iomem *core)
+void atcphy_t8122_dp_aux_off(void __iomem *core)
 {
 	atc_t8122_dp_mask(core + ATC_T8122_AUX_CTRL, 0, ATC_T8122_AUX_PWRDN);
 	udelay(1);
@@ -284,14 +269,14 @@ static inline void atc_t8122_dp_aux_off(void __iomem *core)
 	udelay(1);
 }
 
-static inline bool atc_t8122_dp_aux_is_on(void __iomem *core)
+bool atcphy_t8122_dp_aux_is_on(void __iomem *core)
 {
 	return (readl(core + ATC_T8122_AUX_PWR) & ATC_T8122_AUX_PWR_ON_MASK) ==
 		       ATC_T8122_AUX_PWR_ON &&
 	       !(readl(core + ATC_T8122_AUX_CTRL) & ATC_T8122_AUX_PWRDN);
 }
 
-static inline void atc_t8122_dp_tx_power(void __iomem *core, unsigned int pair, bool on)
+static void atc_t8122_dp_tx_power(void __iomem *core, unsigned int pair, bool on)
 {
 	void __iomem *reg = core + ATC_T8122_TX_PWR;
 
@@ -315,7 +300,7 @@ static inline void atc_t8122_dp_tx_power(void __iomem *core, unsigned int pair, 
 }
 
 /* Power for the receiver block, which transmits in DisplayPort mode */
-static inline void atc_t8122_dp_rxtx_power(void __iomem *core, unsigned int pair, bool on)
+static void atc_t8122_dp_rxtx_power(void __iomem *core, unsigned int pair, bool on)
 {
 	void __iomem *rxtx = core + ATC_T8122_RXTX_PWR;
 	void __iomem *rx = core + ATC_T8122_RX_PWR;
@@ -349,24 +334,16 @@ static inline void atc_t8122_dp_rxtx_power(void __iomem *core, unsigned int pair
 	}
 }
 
-/*
- * How the T8132 lane start differs from the T8122 one; 0 is the T8122
- * sequence.
- */
-#define ATC_T8132_DP_START_EQ BIT(0)	/* both blocks start at swing 0 / pre-emphasis 0 */
-#define ATC_T8132_DP_VREF BIT(1)	/* RX VREF filter 3, held over both DTVREG enables */
-#define ATC_T8132_DP_NO_LDOCLK_BYPASS BIT(2)	/* HBR3: no LDOCLK1 bypass in the TX start */
-
 /* Override the receiver feedback path before the PMA lane reset is released */
-static inline void atc_t8122_dp_lane_pre_reset(void __iomem *core, unsigned int pair)
+void atcphy_t8122_dp_lane_pre_reset(void __iomem *core, unsigned int pair)
 {
 	atc_t8122_dp_mask(atc_t8122_dp_lane(core, pair, ATC_T8122_RX_SHM) + ATC_T8122_RX_DFE10,
 			  ATC_T8122_DFE10_DFEH1FB_EN | ATC_T8122_DFE10_DFEH1FB_EN_OV,
 			  ATC_T8122_DFE10_DFEH1FB_EN_OV);
 }
 
-static inline void atc_t8122_dp_tx_start(void __iomem *core, unsigned int pair, bool div2,
-					 unsigned int flags)
+static void atc_t8122_dp_tx_start(void __iomem *core, unsigned int pair, bool div2,
+				  unsigned int flags)
 {
 	void __iomem *top = atc_t8122_dp_lane(core, pair, ATC_T8122_TX_TOP);
 	void __iomem *shm = atc_t8122_dp_lane(core, pair, ATC_T8122_TX_SHM);
@@ -414,8 +391,8 @@ static inline void atc_t8122_dp_tx_start(void __iomem *core, unsigned int pair, 
 			  ATC_T8122_CLKMON1_HIZ_OV);
 }
 
-static inline void atc_t8122_dp_rxtx_start(void __iomem *core, unsigned int pair, bool div2,
-					   unsigned int flags)
+static void atc_t8122_dp_rxtx_start(void __iomem *core, unsigned int pair, bool div2,
+				    unsigned int flags)
 {
 	void __iomem *top = atc_t8122_dp_lane(core, pair, ATC_T8122_RX_TOP);
 	void __iomem *shm = atc_t8122_dp_lane(core, pair, ATC_T8122_RX_SHM);
@@ -517,21 +494,18 @@ static inline void atc_t8122_dp_rxtx_start(void __iomem *core, unsigned int pair
 	ndelay(100);
 }
 
-static inline void atc_t8122_dp_lane_drive(void __iomem *core, unsigned int pair, bool tx,
-					   u32 preset);
-
-static inline void atc_t8122_dp_lane_start(void __iomem *core, unsigned int pair, bool div2,
-					   unsigned int flags)
+void atcphy_t8122_dp_lane_start(void __iomem *core, unsigned int pair, bool div2,
+				unsigned int flags)
 {
 	atc_t8122_dp_tx_start(core, pair, div2, flags);
 	atc_t8122_dp_rxtx_start(core, pair, div2, flags);
 	if (flags & ATC_T8132_DP_START_EQ) {
-		atc_t8122_dp_lane_drive(core, pair, true, atc_t8122_dp_presets[0][0]);
-		atc_t8122_dp_lane_drive(core, pair, false, atc_t8122_dp_presets[0][0]);
+		atcphy_t8122_dp_lane_drive(core, pair, true, atc_t8122_dp_presets[0][0]);
+		atcphy_t8122_dp_lane_drive(core, pair, false, atc_t8122_dp_presets[0][0]);
 	}
 }
 
-static inline void atc_t8122_dp_lane_stop(void __iomem *core, unsigned int pair)
+void atcphy_t8122_dp_lane_stop(void __iomem *core, unsigned int pair)
 {
 	void __iomem *tx = atc_t8122_dp_lane(core, pair, ATC_T8122_TX_SHM);
 	void __iomem *top = atc_t8122_dp_lane(core, pair, ATC_T8122_RX_TOP);
@@ -587,8 +561,8 @@ static inline void atc_t8122_dp_lane_stop(void __iomem *core, unsigned int pair)
 }
 
 /* Program one block's equalizer to a packed drive preset */
-static inline void atc_t8122_dp_lane_drive(void __iomem *core, unsigned int pair, bool tx,
-					   u32 preset)
+void atcphy_t8122_dp_lane_drive(void __iomem *core, unsigned int pair, bool tx,
+				u32 preset)
 {
 	void __iomem *eq1, *eq17, *eq18;
 
@@ -612,4 +586,6 @@ static inline void atc_t8122_dp_lane_drive(void __iomem *core, unsigned int pair
 	atc_t8122_dp_mask(eq17, ATC_T8122_EQ17_DEEMPH, atc_t8122_dp_preset_deemph(preset));
 }
 
+#if IS_ENABLED(CONFIG_PHY_APPLE_ATC_KUNIT_TEST)
+#include "atc-t8122-dp-test.c"
 #endif

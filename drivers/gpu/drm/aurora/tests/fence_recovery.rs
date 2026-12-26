@@ -35,7 +35,15 @@ mod suite {
         s: &fence::StampSlot, out: &mut KVec<fence::SetMember>,
     ) -> fence::ReplayDecision {
         out.clear();
-        s.restart_set(out);
+        s.restart_set(out, true);
+        fence::decide_replay(out.iter().map(|m| m.group))
+    }
+
+    fn g17p_decide_undrained(
+        s: &fence::StampSlot, out: &mut KVec<fence::SetMember>,
+    ) -> fence::ReplayDecision {
+        out.clear();
+        s.restart_set(out, false);
         fence::decide_replay(out.iter().map(|m| m.group))
     }
 
@@ -522,7 +530,7 @@ mod suite {
         checks!(ok!(members.first()).group.lost); rend.abort_all(ENODATA);
         eqs!(sksm_fence_err(&r1) => ENODATA.to_errno(),
             g17p_decide(&comp, &mut members) => D::Wait);
-        checks!(ok!(members.first()).group.ran); comp.release_kept(ok!(members.first()).published);
+        checks!(ok!(members.first()).group.ran); comp.release_kept(ok!(members.first()).published, false);
         checks!(shim::fence_is_signaled(c1.raw()));
         eqs!(sksm_fence_err(&c1) => ECANCELED.to_errno());
         let (rend, comp) = (worker_slot!(3, worker), worker_slot!(34, worker));
@@ -534,12 +542,12 @@ mod suite {
         c2_words = [30, 40]; core::hint::black_box(&c2_words);
         comp.note_compute_record(0x302, 30, 40); eqs!(comp.retire_hardirq(cs2, 1) => 0);
         let mut joint = g17p_vec(2 * fence::STAMP_RING_SIZE);
-        rend.restart_set(&mut joint); comp.restart_set(&mut joint);
+        rend.restart_set(&mut joint, false); comp.restart_set(&mut joint, false);
         joint.sort_unstable_by_key(|m| m.published);
         eqs!(decide_replay(joint.iter().map(|m| m.group)) => D::Fail,
             g17p_decide(&rend, &mut members) => D::Replay,
             g17p_decide(&comp, &mut members) => D::Wait);
-        comp.release_kept(ok!(members.first()).published); eqs!(sksm_fence_err(&c2) => 0);
+        comp.release_kept(ok!(members.first()).published, false); eqs!(sksm_fence_err(&c2) => 0);
         checks!(!shim::fence_is_signaled(r2.raw()) && !shim::fence_is_signaled(r3.raw()));
         rend.abort_all(ENODATA);
     }
@@ -593,7 +601,7 @@ mod suite {
         eqs!(slot.mark_g17p_restart(false) => (0, 1));
         later = [100, 200]; core::hint::black_box(&later);
         eqs!(slot.retire_hardirq(s5, 1) => 0, g17p_decide(&slot, &mut members) => D::Wait);
-        slot.release_kept(ok!(members.first()).published);
+        slot.release_kept(ok!(members.first()).published, false);
         checks!(sig(&f5)); eqs!(sksm_fence_err(&f5) => 0);
 
         let mut ran = [0u64; 2];
@@ -612,6 +620,521 @@ mod suite {
         comp.fail_kept_compute(ECANCELED); eqs!(sksm_fence_err(&c2) => ECANCELED.to_errno());
         slot.set_replay_worker(core::ptr::null_mut());
         comp.set_replay_worker(core::ptr::null_mut()); drop(worker);
+    }
+
+    #[test] fn test_g17p_recovery_table_cancel_parse() {
+        use kernel::sync::Arc;
+        use fw::{
+            apply_g17p_recovery_records, decode_g17p_recovery_record, G17pRecoveryRecord as Rec,
+            G17P_RECOVERY_CANCELLED, G17P_RECOVERY_VALID,
+        };
+        /* Real T6041 26B123 recovery-table encodings: guilty+cancelled, cancelled, TA-qid cancelled. */
+        eqs!(
+            decode_g17p_recovery_record(0x157, 0x6565_6600)
+                => Rec::Listed { qid: 21, stamp_seq: 0x65_6566, cancelled: true },
+            decode_g17p_recovery_record(0x155, 0x6565_6700)
+                => Rec::Listed { qid: 21, stamp_seq: 0x65_6567, cancelled: true },
+            decode_g17p_recovery_record(0x1cd, 0x780e_3800)
+                => Rec::Listed { qid: 28, stamp_seq: 0x78_0e38, cancelled: true },
+            decode_g17p_recovery_record(G17P_RECOVERY_VALID | (28 << 4), 0x780e_3900)
+                => Rec::Listed { qid: 28, stamp_seq: 0x78_0e39, cancelled: false },
+            decode_g17p_recovery_record(0, 0x780e_3a00) => Rec::End
+        );
+
+        struct MockSlot {
+            slot: Arc<fence::StampSlot>,
+            aux_qid: u32,
+            reg_gen: u64,
+        }
+        let unrun = [0u64; 2];
+        let s29 = stamp_slot!(29);
+        let s25 = stamp_slot!(25);
+        let s27 = stamp_slot!(27);
+        let s28_new = stamp_slot!(28);
+        let s31 = stamp_slot!(31);
+        let (_, r29_a) = ok!(g17p_push_r(&s29, &unrun));
+        let (_, r29_b) = ok!(g17p_push_r(&s29, &unrun));
+        let (_, r29_c) = ok!(g17p_push_r(&s29, &unrun));
+        let (_, r25_a) = ok!(g17p_push_r(&s25, &unrun));
+        let (_, r27_a) = ok!(g17p_push_r(&s27, &unrun));
+        let (_, r28_new) = ok!(g17p_push_r(&s28_new, &unrun));
+        let (_, r31_a) = ok!(g17p_push_r(&s31, &unrun));
+        let mut slots: [Option<MockSlot>; 32] = [const { None }; 32];
+        /* fault_gen = 3, recov_before (sampled after kick-gate drain) = 5. */
+        slots[29] = Some(MockSlot { slot: s29.clone(), aux_qid: 28, reg_gen: 1 });
+        slots[25] = Some(MockSlot { slot: s25.clone(), aux_qid: 24, reg_gen: 1 });
+        /* Registered after fault_gen (3) but before recov_before (5): MUST match. */
+        slots[27] = Some(MockSlot { slot: s27.clone(), aux_qid: 26, reg_gen: 4 });
+        /* Newer slot reusing primary qid 28 at reg_gen >= recov_before: must be skipped so
+         * TA qid 28 falls back to older slots[29] (aux_qid = 28, reg_gen = 1). */
+        slots[28] = Some(MockSlot { slot: s28_new.clone(), aux_qid: u32::MAX, reg_gen: 6 });
+        /* Registered at reg_gen == recov_before (5): must not match records from before recovery. */
+        slots[31] = Some(MockSlot { slot: s31.clone(), aux_qid: 30, reg_gen: 5 });
+
+        let mk = |qid: u32, cancelled: bool| {
+            G17P_RECOVERY_VALID | (if cancelled { G17P_RECOVERY_CANCELLED } else { 0 }) | (qid << 4)
+        };
+        let records = [
+            /* TA qid 28 skips newer slots[28] (reg_gen = 6) and matches slots[29] (aux_qid = 28). */
+            (mk(28, true) | 0x8, (r29_a as u32) << 8),
+            /* Duplicate record on FS qid 29 for the same stamp is idempotent (not double-counted). */
+            (mk(29, true), (r29_a as u32) << 8),
+            /* FS qid 29 matches slots[29] directly. */
+            (mk(29, true), (r29_b as u32) << 8),
+            /* VALID without CANCELLED must not mark r29_c cancelled. */
+            (mk(28, false), (r29_c as u32) << 8),
+            /* TA qid 24 matches slots[25] (aux_qid = 24). */
+            (mk(24, true), (r25_a as u32) << 8),
+            /* Slot registered between fault_gen and recov_before matches via TA qid 26. */
+            (mk(26, true), (r27_a as u32) << 8),
+            /* Reused slot with reg_gen >= recov_before must be ignored. */
+            (mk(31, true), (r31_a as u32) << 8),
+            /* First invalid record terminates the G17P packed walk. */
+            (0, 0),
+            /* Leftover entry past the first invalid record must not be parsed. */
+            (mk(28, true), (r29_c as u32) << 8),
+        ];
+        let mut seen = 0usize;
+        let (listed, cancelled) = apply_g17p_recovery_records(
+            records,
+            &slots,
+            5,
+            |e| e.reg_gen,
+            |e| e.aux_qid,
+            |e, seq| e.slot.note_recovery_cancelled(seq),
+            |_, _, _| seen += 1,
+        );
+        eqs!(listed => 7, seen => 7, cancelled => 4);
+
+        /* Verify exact cancellation states on all five slots without advancing user_stamp. */
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        for sl in [&s29, &s25, &s27, &s28_new, &s31] { sl.set_replay_worker(worker.as_raw()); }
+        eqs!(s29.mark_g17p_restart(false) => (0, 3), s25.mark_g17p_restart(false) => (0, 1),
+            s27.mark_g17p_restart(false) => (0, 1), s28_new.mark_g17p_restart(false) => (0, 1),
+            s31.mark_g17p_restart(false) => (0, 1));
+        let mut members = g17p_vec(fence::STAMP_RING_SIZE);
+        /* s29 has [cancelled, cancelled, NOT cancelled] -> Wait (r29_c still live). */
+        eqs!(g17p_decide(&s29, &mut members) => fence::ReplayDecision::Wait);
+        checks!(members[0].group.abandoned, members[1].group.abandoned, !members[2].group.abandoned);
+        /* s25 and s27 have [cancelled] -> Replay without any user_stamp advance. */
+        eqs!(g17p_decide(&s25, &mut members) => fence::ReplayDecision::Replay,
+            g17p_decide(&s27, &mut members) => fence::ReplayDecision::Replay);
+        /* s28_new (reg_gen 6) and s31 (reg_gen 5) had reg_gen >= recov_before -> still Wait. */
+        eqs!(g17p_decide(&s28_new, &mut members) => fence::ReplayDecision::Wait,
+            g17p_decide(&s31, &mut members) => fence::ReplayDecision::Wait);
+        checks!(!s28_new.has_recovery_cancelled(), !s31.has_recovery_cancelled(), r28_new != 0);
+
+        for sl in [&s29, &s25, &s27, &s28_new, &s31] {
+            sl.set_replay_worker(core::ptr::null_mut());
+            sl.abort_all(ECANCELED);
+        }
+        drop(worker);
+    }
+
+    #[test] fn test_g17p_recovery_stampless_cancel_settles() {
+        use fence::{FwTimes, Parked, ReplayDecision as D};
+        use kernel::dma_fence::RawDmaFence;
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        let slot = worker_slot!(29, worker);
+        let sig = |f: &kernel::dma_fence::Fence| shim::fence_is_signaled(f.raw());
+        let mut members = g17p_vec(fence::STAMP_RING_SIZE);
+        let mut parked = g17p_vec::<Parked>(fence::STAMP_RING_SIZE);
+        let unrun = [0u64; 2];
+
+        /* (1) Stampless cancelled kept renders settle to Replay without user_stamp advancing. */
+        let (f1, s1) = ok!(g17p_push_r(&slot, &unrun));
+        slot.set_kick(s1, 0x200_0000_0010);
+        let (f2, s2) = ok!(g17p_push_r(&slot, &unrun));
+        slot.set_kick(s2, 0x200_0000_0011);
+        eqs!(slot.mark_g17p_restart(false) => (0, 2), slot.surviving_kick() => Some(0x200_0000_0011),
+            g17p_decide(&slot, &mut members) => D::Wait);
+        checks!(slot.note_recovery_cancelled(s1 as u32), !slot.note_recovery_cancelled(s1 as u32));
+        /* Only s1 cancelled so far -> s2 still live -> Wait. */
+        eqs!(g17p_decide(&slot, &mut members) => D::Wait,
+            slot.surviving_kick() => Some(0x200_0000_0011));
+        checks!(slot.note_recovery_cancelled(s2 as u32));
+        /* Before firmware drains the item ring (done != prod), must stay Wait + waiting_ring_drain. */
+        eqs!(g17p_decide_undrained(&slot, &mut members) => D::Wait);
+        checks!(ok!(members.first()).waiting_ring_drain, !ok!(members.first()).group.abandoned);
+        /* Once item ring is drained -> Replay without user_stamp advancing; surviving_kick/front cleared. */
+        eqs!(g17p_decide(&slot, &mut members) => D::Replay, slot.surviving_kick() => None,
+            slot.running_start() => None, slot.g17p_front() => None);
+        /* retire_hardirq with stale user_stamp holds kept entries for settle_engine, not failing. */
+        eqs!(slot.retire_hardirq(0, 1) => 0);
+        checks!(!sig(&f1) && !sig(&f2));
+        slot.take_set(&mut parked);
+        eqs!(slot.in_flight() => 0, parked.len() => 2);
+        checks!(slot.settled_unfinished(s2));
+        /* Replayed command starts fresh (recovery_cancelled cleared) and completes normally. */
+        let mut done = [100u64, 200];
+        let p1 = ok!(parked.first());
+        let mut pr = slot.prepare_replay(&p1.fence, false, p1.replays + 1, p1.watch);
+        let (again, s3) = ok!(slot.push_full(&mut pr, None, FwTimes::G17pRender(done.as_ptr())));
+        eqs!(again.raw() => f1.raw(), slot.retire_hardirq(s3, 1) => 1, sksm_fence_err(&f1) => 0);
+        checks!(sig(&f1));
+        ok!(parked.get(1)).fence.set_error(ECANCELED);
+        ok!(parked.get(1)).fence.signal();
+        done = [0, 0]; core::hint::black_box(&done);
+
+        /* (2) Late ticks becoming visible on a recovery-cancelled entry must Fail (never ran/replay). */
+        let mut late = [0u64; 2];
+        let (f_late, s_late) = ok!(g17p_push_r(&slot, &late));
+        eqs!(slot.mark_g17p_restart(false) => (0, 1));
+        checks!(slot.note_recovery_cancelled(s_late as u32));
+        late = [500, 600]; core::hint::black_box(&late);
+        eqs!(g17p_decide(&slot, &mut members) => D::Fail);
+        checks!(ok!(members.first()).group.lost, !ok!(members.first()).group.ran);
+        slot.abort_all(ENODATA);
+        eqs!(sksm_fence_err(&f_late) => ENODATA.to_errno());
+
+        /* (3) Firmware consumer on a recovery-cancelled render forces Fail (never Replay). */
+        let (f_cons, s_cons) = ok!(g17p_push_r(&slot, &unrun));
+        slot.note_firmware_consumer(&f_cons);
+        eqs!(slot.mark_g17p_restart(false) => (0, 1));
+        checks!(slot.note_recovery_cancelled(s_cons as u32));
+        eqs!(g17p_decide(&slot, &mut members) => D::Fail);
+        slot.abort_all(ENODATA);
+        eqs!(sksm_fence_err(&f_cons) => ENODATA.to_errno());
+
+        /* (4) Refuse (cancelled entry ahead of a failed entry) settles via release_kept without hanging. */
+        let started = [700u64, 0];
+        let ((f_ref1, s_ref1), (f_ref2, _)) =
+            (ok!(g17p_push_r(&slot, &unrun)), ok!(g17p_push_r(&slot, &started)));
+        eqs!(slot.mark_g17p_restart(false) => (1, 1));
+        checks!(slot.note_recovery_cancelled(s_ref1 as u32));
+        eqs!(g17p_decide(&slot, &mut members) => D::Refuse);
+        slot.release_kept(u64::MAX, true);
+        eqs!(slot.in_flight() => 0, sksm_fence_err(&f_ref1) => ECANCELED.to_errno(),
+            sksm_fence_err(&f_ref2) => ECANCELED.to_errno());
+        checks!(slot.settled_unfinished(s_ref1));
+
+        /* (5) Non-kept entry ([start, end] already set) listed cancelled retires immediately as ECANCELED,
+         * without prematurely advancing settled_unfinished before ring drain is confirmed. */
+        let finished = [800u64, 900];
+        let (f_fin, s_fin) = ok!(g17p_push_r(&slot, &finished));
+        eqs!(slot.mark_g17p_restart(false) => (0, 0));
+        checks!(slot.note_recovery_cancelled(s_fin as u32));
+        eqs!(slot.retire_hardirq(0, 1) => 1, sksm_fence_err(&f_fin) => ECANCELED.to_errno());
+        checks!(!slot.settled_unfinished(s_fin));
+
+        /* (6) Closed worker (null) retires a stampless cancelled entry immediately as ECANCELED. */
+        let (f_cls, s_cls) = ok!(g17p_push_r(&slot, &unrun));
+        eqs!(slot.mark_g17p_restart(false) => (0, 1));
+        checks!(slot.note_recovery_cancelled(s_cls as u32));
+        slot.set_replay_worker(core::ptr::null_mut());
+        eqs!(slot.retire_hardirq(0, 1) => 1, sksm_fence_err(&f_cls) => ECANCELED.to_errno());
+        checks!(!slot.settled_unfinished(s_cls));
+        drop(worker);
+    }
+
+    #[test] fn test_g17p_recovery_non_cancelled_waits_and_preserves_order() {
+        use fence::ReplayDecision as D;
+        use kernel::dma_fence::RawDmaFence;
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        let slot = worker_slot!(25, worker);
+        let sig = |f: &kernel::dma_fence::Fence| shim::fence_is_signaled(f.raw());
+        let mut members = g17p_vec(fence::STAMP_RING_SIZE);
+        let unrun = [0u64; 2];
+
+        /* (1) Non-cancelled kept render waits until user_stamp covers it, then retires OK if it ran. */
+        let mut live = [0u64; 2];
+        let (f1, s1) = ok!(g17p_push_r(&slot, &live));
+        eqs!(slot.mark_g17p_restart(false) => (0, 1), g17p_decide(&slot, &mut members) => D::Wait);
+        checks!(!sig(&f1));
+        live = [100, 200]; core::hint::black_box(&live);
+        eqs!(slot.retire_hardirq(s1, 1) => 0, g17p_decide(&slot, &mut members) => D::Wait);
+        checks!(ok!(members.first()).group.ran);
+        slot.release_kept(ok!(members.first()).published, false);
+        checks!(sig(&f1)); eqs!(sksm_fence_err(&f1) => 0);
+
+        /* (2) Cancelled predecessor + non-cancelled successor that later runs: must Fail (OkIsRight). */
+        let mut succ = [0u64; 2];
+        let ((f2, s2), (f3, s3)) =
+            (ok!(g17p_push_r(&slot, &unrun)), ok!(g17p_push_r(&slot, &succ)));
+        eqs!(slot.mark_g17p_restart(false) => (0, 2));
+        checks!(slot.note_recovery_cancelled(s2 as u32));
+        /* Before s3's user_stamp advances: s2 is abandoned, s3 is still live -> Wait. */
+        eqs!(g17p_decide(&slot, &mut members) => D::Wait);
+        /* s3 runs and advances user_stamp -> [abandoned, ran] -> Fail so s3 never reports OK. */
+        succ = [300, 400]; core::hint::black_box(&succ);
+        eqs!(slot.retire_hardirq(s3, 1) => 0, g17p_decide(&slot, &mut members) => D::Fail);
+        slot.abort_all(ENODATA);
+        eqs!(sksm_fence_err(&f2) => ENODATA.to_errno(), sksm_fence_err(&f3) => ENODATA.to_errno());
+
+        slot.set_replay_worker(core::ptr::null_mut());
+        drop(worker);
+    }
+
+    #[test] fn test_g17p_recovery_compute_wrap_and_multi_restart() {
+        use fence::{FwTimes, Parked, ReplayDecision as D};
+        use kernel::dma_fence::RawDmaFence;
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        let sig = |f: &kernel::dma_fence::Fence| shim::fence_is_signaled(f.raw());
+        let mut members = g17p_vec(fence::STAMP_RING_SIZE);
+        let mut parked = g17p_vec::<Parked>(fence::STAMP_RING_SIZE);
+        let unrun = [0u64; 2];
+
+        /* (1) Cancelled compute: drained settles to Replay; undrained exposes both waiting_ring_drain
+         * and kept_compute, and fail_kept_recovery_cancelled fails it without bumping settled_unfinished. */
+        let comp = worker_slot!(44, worker);
+        let (fc1, sc1) = ok!(g17p_push_c(&comp, &unrun));
+        eqs!(comp.mark_g17p_restart(false) => (0, 1));
+        checks!(comp.note_recovery_cancelled(sc1 as u32), comp.has_recovery_cancelled());
+        eqs!(g17p_decide_undrained(&comp, &mut members) => D::Wait);
+        checks!(ok!(members.first()).waiting_ring_drain, ok!(members.first()).kept_compute);
+        eqs!(g17p_decide(&comp, &mut members) => D::Replay);
+        comp.take_set(&mut parked);
+        checks!(!comp.has_recovery_cancelled(), comp.settled_unfinished(sc1));
+        let p_c1 = ok!(parked.first());
+        let mut pr = comp.prepare_replay(&p_c1.fence, true, p_c1.replays + 1, p_c1.watch);
+        let (again_c, sc1_rep) = ok!(comp.push_full(&mut pr, None, FwTimes::G17pCompute([0; 2])));
+        comp.set_ticks(sc1_rep, unrun.as_ptr());
+        eqs!(again_c.raw() => fc1.raw());
+        /* Second restart on the replayed compute, undrained: timeout fallback fails it cleanly. */
+        eqs!(comp.mark_g17p_restart(false) => (0, 1));
+        checks!(comp.note_recovery_cancelled(sc1_rep as u32), comp.has_recovery_cancelled());
+        eqs!(g17p_decide_undrained(&comp, &mut members) => D::Wait);
+        comp.fail_kept_recovery_cancelled(ECANCELED);
+        eqs!(comp.in_flight() => 0, sksm_fence_err(&fc1) => ECANCELED.to_errno());
+        checks!(sig(&fc1), !comp.has_recovery_cancelled(), !comp.settled_unfinished(sc1_rep));
+        parked.clear();
+
+        /* (2) 24-bit stamp wraparound across 0x00ff_ffff -> 0x0100_0000 (masked seq == 0). */
+        let wrap = worker_slot!(21, worker);
+        wrap.set_base(0x00ff_fffe);
+        let ((fw1, sw1), (fw2, sw2)) =
+            (ok!(g17p_push_r(&wrap, &unrun)), ok!(g17p_push_r(&wrap, &unrun)));
+        eqs!(sw1 => 0x00ff_ffff, sw2 => 0x0100_0000, wrap.mark_g17p_restart(false) => (0, 2));
+        let rec1 = fw::decode_g17p_recovery_record(
+            fw::G17P_RECOVERY_VALID | fw::G17P_RECOVERY_CANCELLED | (21 << 4),
+            0xffff_ff00,
+        );
+        let rec2 = fw::decode_g17p_recovery_record(
+            fw::G17P_RECOVERY_VALID | fw::G17P_RECOVERY_CANCELLED | (21 << 4),
+            0x0000_0000,
+        );
+        eqs!(
+            rec1 => fw::G17pRecoveryRecord::Listed { qid: 21, stamp_seq: 0x00ff_ffff, cancelled: true },
+            rec2 => fw::G17pRecoveryRecord::Listed { qid: 21, stamp_seq: 0x0000_0000, cancelled: true }
+        );
+        checks!(wrap.note_recovery_cancelled(0x00ff_ffff), wrap.note_recovery_cancelled(0x0000_0000));
+        eqs!(g17p_decide(&wrap, &mut members) => D::Replay);
+        wrap.abort_all(ECANCELED);
+        checks!(sig(&fw1), sig(&fw2), !wrap.has_recovery_cancelled());
+
+        /* (3) Two consecutive restarts with recovery-table records before settling: first restart
+         * cancels r1 (r2 still live), second restart cancels r2 -> both settle to Replay cleanly. */
+        let multi = worker_slot!(23, worker);
+        let ((fm1, sm1), (fm2, sm2)) =
+            (ok!(g17p_push_r(&multi, &unrun)), ok!(g17p_push_r(&multi, &unrun)));
+        eqs!(multi.mark_g17p_restart(false) => (0, 2));
+        checks!(multi.note_recovery_cancelled(sm1 as u32), multi.has_recovery_cancelled());
+        eqs!(g17p_decide(&multi, &mut members) => D::Wait);
+        /* Second restart while still kept: sm1 remains marked cancelled; sm2 now cancelled too. */
+        eqs!(multi.mark_g17p_restart(false) => (0, 2));
+        checks!(!multi.note_recovery_cancelled(sm1 as u32), multi.note_recovery_cancelled(sm2 as u32));
+        eqs!(g17p_decide(&multi, &mut members) => D::Replay);
+        multi.abort_all(ECANCELED);
+        checks!(sig(&fm1), sig(&fm2), !multi.has_recovery_cancelled());
+
+        for sl in [&comp, &wrap, &multi] { sl.set_replay_worker(core::ptr::null_mut()); }
+        drop(worker);
+    }
+
+    #[test] fn test_g17p_recovery_cancelled_producer_waits() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{
+            g17p_uncovered_compute_fence, g17p_uncovered_render_fence, next_wait_gated,
+            CompThrough, ComputeMark, RenderMark, Through,
+        };
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        let rend = worker_slot!(29, worker);
+        let comp = worker_slot!(44, worker);
+        let unrun = [0u64; 2];
+
+        /* (1) Mixed [R1 live (k1), R2 recovery-cancelled (k2)] on render slot:
+         * surviving_kick() drops to k1, so a compute targeting R2 (k2 > k1) MUST get host wait
+         * on f_r2, while a compute targeting R1 (k1 <= k1) still uses the firmware wait (None). */
+        let (k1, k2) = (0x200_0000_0010u64, 0x200_0000_0011u64);
+        let (f_r1, s_r1) = ok!(g17p_push_r(&rend, &unrun));
+        rend.set_kick(s_r1, k1);
+        let (f_r2, s_r2) = ok!(g17p_push_r(&rend, &unrun));
+        rend.set_kick(s_r2, k2);
+        eqs!(rend.mark_g17p_restart(false) => (0, 2));
+        checks!(rend.note_recovery_cancelled(s_r2 as u32), rend.has_recovery_cancelled());
+        let last_fs = queue::surviving_kick(Some((29, k2)), rend.surviving_kick());
+        eqs!(last_fs => Some((29, k1)));
+        let m1 = RenderMark { seq: 1, kick: k1, stamp: s_r1, pair: 0, initbm: false };
+        let m2 = RenderMark { seq: 2, kick: k2, stamp: s_r2, pair: 0, initbm: false };
+        eqs!(
+            g17p_uncovered_render_fence(&rend, last_fs, Through::At(m1)).map(|f| f.raw()) => None,
+            g17p_uncovered_render_fence(&rend, last_fs, Through::At(m2)).map(|f| f.raw())
+                => Some(f_r2.raw()),
+            g17p_uncovered_render_fence(&rend, last_fs, Through::Newest).map(|f| f.raw())
+                => Some(f_r2.raw()),
+            rend.latest_recovery_cancelled_fence().map(|f| f.raw()) => Some(f_r2.raw())
+        );
+
+        /* (2) All-cancelled render slot: surviving_kick() is None; Through::At(m1) also blocks. */
+        checks!(rend.note_recovery_cancelled(s_r1 as u32));
+        let last_fs_none = queue::surviving_kick(last_fs, rend.surviving_kick());
+        eqs!(
+            last_fs_none => None,
+            g17p_uncovered_render_fence(&rend, last_fs_none, Through::At(m1)).map(|f| f.raw())
+                => Some(f_r1.raw()),
+            g17p_uncovered_render_fence(&rend, last_fs_none, Through::Nothing).map(|f| f.raw())
+                => None
+        );
+
+        /* (3) Cancelled compute slot: surviving_kick() is None; render targeting C1 gets host wait. */
+        let (f_c1, s_c1) = ok!(g17p_push_c(&comp, &unrun));
+        let kc1 = 0x300_0000_0001u64;
+        comp.set_kick(s_c1, kc1);
+        eqs!(comp.mark_g17p_restart(false) => (0, 1));
+        checks!(comp.note_recovery_cancelled(s_c1 as u32), comp.has_recovery_cancelled());
+        let last_comp = queue::surviving_kick(Some((44, kc1)), comp.surviving_kick());
+        let cm1 = ComputeMark { seq: 1, kick: kc1, stamp: s_c1, ch: 0 };
+        eqs!(
+            last_comp => None,
+            g17p_uncovered_compute_fence(&comp, last_comp, CompThrough::At(cm1)).map(|f| f.raw())
+                => Some(f_c1.raw()),
+            g17p_uncovered_compute_fence(&comp, last_comp, CompThrough::Newest).map(|f| f.raw())
+                => Some(f_c1.raw()),
+            comp.latest_recovery_cancelled_fence().map(|f| f.raw()) => Some(f_c1.raw())
+        );
+
+        /* (4) Mixed [R1 cancelled (k1), R2 live (k2)] on BOTH render and compute slots:
+         * surviving_kick() stays at k2, but barriers are prefixes so targeting EITHER R1/C1 OR
+         * R2/C2 MUST still return a host wait because an earlier entry (stamp <= m.stamp) is
+         * recovery-cancelled. */
+        let rend_mix = worker_slot!(31, worker);
+        let (f_rm1, s_rm1) = ok!(g17p_push_r(&rend_mix, &unrun));
+        rend_mix.set_kick(s_rm1, k1);
+        let (f_rm2, s_rm2) = ok!(g17p_push_r(&rend_mix, &unrun));
+        rend_mix.set_kick(s_rm2, k2);
+        eqs!(rend_mix.mark_g17p_restart(false) => (0, 2));
+        checks!(rend_mix.note_recovery_cancelled(s_rm1 as u32));
+        let last_rm = queue::surviving_kick(Some((31, k2)), rend_mix.surviving_kick());
+        let rm1 = RenderMark { seq: 1, kick: k1, stamp: s_rm1, pair: 0, initbm: false };
+        let rm2 = RenderMark { seq: 2, kick: k2, stamp: s_rm2, pair: 0, initbm: false };
+        eqs!(
+            last_rm => Some((31, k2)),
+            g17p_uncovered_render_fence(&rend_mix, last_rm, Through::At(rm1)).map(|f| f.raw())
+                => Some(f_rm1.raw()),
+            g17p_uncovered_render_fence(&rend_mix, last_rm, Through::At(rm2)).map(|f| f.raw())
+                => Some(f_rm2.raw())
+        );
+
+        let comp_mix = worker_slot!(45, worker);
+        let (kc2, kc3) = (0x300_0000_0002u64, 0x300_0000_0003u64);
+        let (f_cm1, s_cm1) = ok!(g17p_push_c(&comp_mix, &unrun));
+        comp_mix.set_kick(s_cm1, kc2);
+        let (f_cm2, s_cm2) = ok!(g17p_push_c(&comp_mix, &unrun));
+        comp_mix.set_kick(s_cm2, kc3);
+        eqs!(comp_mix.mark_g17p_restart(false) => (0, 2));
+        checks!(comp_mix.note_recovery_cancelled(s_cm1 as u32));
+        let last_cm = queue::surviving_kick(Some((45, kc3)), comp_mix.surviving_kick());
+        let cm_a = ComputeMark { seq: 1, kick: kc2, stamp: s_cm1, ch: 0 };
+        let cm_b = ComputeMark { seq: 2, kick: kc3, stamp: s_cm2, ch: 0 };
+        eqs!(
+            last_cm => Some((45, kc3)),
+            g17p_uncovered_compute_fence(&comp_mix, last_cm, CompThrough::At(cm_a)).map(|f| f.raw())
+                => Some(f_cm1.raw()),
+            g17p_uncovered_compute_fence(&comp_mix, last_cm, CompThrough::At(cm_b)).map(|f| f.raw())
+                => Some(f_cm2.raw())
+        );
+
+        /* (5) g17p_wait_action deadline gating for mixed vs all-cancelled rings:
+         * - Mixed render ([live, cancelled] or [cancelled, live]) MUST Watch (never fire the
+         *   300 ms drain deadline while live_uncovered is true).
+         * - Once live_uncovered clears (e.g. R1 retired after 500 ms), drain_since starts fresh
+         *   at now and only times out 300 ms later.
+         * - Stale drain_since (< kept_at) resets cleanly on a new restart.
+         * - Compute (kept_compute = true) keeps its 300 ms KEPT_COMPUTE_NS deadline from kept_at. */
+        use queue::{g17p_wait_action, G17pWaitAction as W};
+        const MS: u64 = 1_000_000;
+        let mut drain_since = 0u64;
+        let kept_at = 1_000 * MS;
+        /* Mixed render past 300 ms from kept_at: stays Watch, drain_since stays 0. */
+        eqs!(
+            g17p_wait_action(true, true, false, kept_at + 500 * MS, kept_at, &mut drain_since)
+                => W::Watch,
+            drain_since => 0
+        );
+        /* Live render finishes at kept_at + 500 ms -> drain_since starts fresh at 1500 ms. */
+        eqs!(
+            g17p_wait_action(true, false, false, kept_at + 500 * MS, kept_at, &mut drain_since)
+                => W::PollLater,
+            drain_since => kept_at + 500 * MS
+        );
+        /* 299 ms later: still PollLater; at 300 ms: FailCancelledDrain and resets drain_since. */
+        eqs!(
+            g17p_wait_action(true, false, false, kept_at + 799 * MS, kept_at, &mut drain_since)
+                => W::PollLater,
+            g17p_wait_action(true, false, false, kept_at + 800 * MS, kept_at, &mut drain_since)
+                => W::FailCancelledDrain,
+            drain_since => 0
+        );
+        /* Stale drain_since from an earlier recovery (< new kept_at) resets rather than firing early. */
+        drain_since = 500 * MS;
+        eqs!(
+            g17p_wait_action(true, false, false, kept_at + 10 * MS, kept_at, &mut drain_since)
+                => W::PollLater,
+            drain_since => kept_at + 10 * MS
+        );
+        /* Undrained cancelled compute: PollLater before 300 ms, FailKeptCompute at 300 ms. */
+        eqs!(
+            g17p_wait_action(true, false, true, kept_at + 299 * MS, kept_at, &mut drain_since)
+                => W::PollLater,
+            g17p_wait_action(true, false, true, kept_at + 300 * MS, kept_at, &mut drain_since)
+                => W::FailKeptCompute,
+            drain_since => 0
+        );
+        /* Verify restart_set sets live_uncovered properly on BOTH mixed render orders. */
+        let mut members = g17p_vec(fence::STAMP_RING_SIZE);
+        eqs!(g17p_decide_undrained(&rend_mix, &mut members) => fence::ReplayDecision::Wait);
+        checks!(
+            members[0].waiting_ring_drain, !members[0].live_uncovered,
+            !members[1].waiting_ring_drain, members[1].live_uncovered
+        );
+        /* [live, cancelled] order: live_uncovered on entry 0, waiting_ring_drain on entry 1. */
+        let rend_mix2 = worker_slot!(33, worker);
+        let ((_, s_lc1), (_, s_lc2)) =
+            (ok!(g17p_push_r(&rend_mix2, &unrun)), ok!(g17p_push_r(&rend_mix2, &unrun)));
+        eqs!(rend_mix2.mark_g17p_restart(false) => (0, 2));
+        checks!(rend_mix2.note_recovery_cancelled(s_lc2 as u32));
+        eqs!(g17p_decide_undrained(&rend_mix2, &mut members) => fence::ReplayDecision::Wait);
+        checks!(
+            !members[0].waiting_ring_drain, members[0].live_uncovered,
+            members[1].waiting_ring_drain, !members[1].live_uncovered, s_lc1 != 0
+        );
+
+        /* (6) next_wait_gated propagates producer fence error when gate_fails = true (KeepReason::Replay),
+         * while preserving non-failing gate semantics when gate_fails = false. */
+        let mut waits = KVec::new();
+        let mut gate_fail = Some(f_c1.clone());
+        let mut gate_nofail = Some(f_c1.clone());
+        let (mut failed_yes, mut failed_no) = (false, false);
+        eqs!(
+            next_wait_gated(&mut gate_fail, true, &mut waits, &mut failed_yes).map(|f| f.raw())
+                => Some(f_c1.raw()),
+            next_wait_gated(&mut gate_nofail, false, &mut waits, &mut failed_no).map(|f| f.raw())
+                => Some(f_c1.raw())
+        );
+        for sl in [&comp, &rend, &rend_mix, &comp_mix, &rend_mix2] {
+            sl.abort_all(ECANCELED);
+            sl.set_replay_worker(core::ptr::null_mut());
+        }
+        eqs!(
+            next_wait_gated(&mut gate_fail, true, &mut waits, &mut failed_yes).map(|f| f.raw()) => None,
+            next_wait_gated(&mut gate_nofail, false, &mut waits, &mut failed_no).map(|f| f.raw()) => None
+        );
+        checks!(failed_yes, !failed_no, gate_fail.is_none(), gate_nofail.is_none(),
+            !rend.has_recovery_cancelled(), !comp.has_recovery_cancelled(),
+            !rend_mix.has_recovery_cancelled(), !comp_mix.has_recovery_cancelled(),
+            !rend_mix2.has_recovery_cancelled());
+
+        drop(worker);
     }
 
     #[test] fn test_compute_fault_pending() {

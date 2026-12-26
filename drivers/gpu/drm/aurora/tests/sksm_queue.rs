@@ -220,6 +220,8 @@ mod suite {
             pick(true, &[(0, 3), (2, 1)], true) => Some(0),
             pick(true, &[(1, 3)], true) => Some(0), pick(true, &[(2, 3)], true) => None,
             pick(true, &[(1, 3), (1, 2)], true) => None,
+            pick(true, &[(1, 3), (0, 1)], true) => Some(1),
+            pick(true, &[(1, 3), (0, 1)], false) => Some(1),
             pick(true, &[(2, 3), (0, 1)], true) => Some(1),
             pick(true, &[(1, 3), (1, 2), (1, 4)], false) => Some(1),
             pick(true, &[(2, 3)], false) => Some(0));
@@ -1279,26 +1281,31 @@ mod suite {
             }
         };
         let (no, nw, at) = (Through::Nothing, Through::Newest, Through::At(older));
-        for ((ps, pt, busy, ta, frag, haz, tt, ft), want) in [
+        for ((ps, pt, busy, ta, frag, haz, tt, ft, ret), want) in [
             /* First render on a pair: no same-pair wait, default class 3 + 0x0a741=3. */
-            ((0, 0, false, 0, 1, false, no, nw), ord(None, false, 3, 3)),
+            ((0, 0, false, 0, 1, false, no, nw, 0), ord(None, false, 3, 3)),
             /* Independent render: TA free, 3D keeps class 3 + 0x0a741=3 pipelining. */
-            ((10, 105, true, 0, 0, false, no, no), ord(None, true, 3, 3)),
+            ((10, 105, true, 0, 0, false, no, no, 0), ord(None, true, 3, 3)),
             /* Fragment-only barrier (ta=0, frag=1): TA free, 3D class 1 + 0x0a741=0. */
-            ((10, 105, true, 0, 1, false, no, nw), ord(None, true, 1, 0)),
+            ((10, 105, true, 0, 1, false, no, nw, 0), ord(None, true, 1, 0)),
             /* Exact older TA render (ta=3 -> kick 100 < prev_ts 105, frag=1):
              * TA waits on older kick 100 (overlaps prev_ts 105), 3D uses class 1 + 0x0a741=0. */
-            ((10, 105, true, 3, 1, false, at, nw), ord(Some(100), true, 1, 0)),
+            ((10, 105, true, 3, 1, false, at, nw, 7), ord(Some(100), true, 1, 0)),
             /* Evicted TA render (Through::Newest): conservatively waits on prev_ts. */
-            ((10, 105, true, 80, 1, false, nw, nw), ord(Some(105), true, 1, 0)),
+            ((10, 105, true, 80, 1, false, nw, nw, 8), ord(Some(105), true, 1, 0)),
             /* Unbarriered same-pair attachment hazard: TA free, 3D class 1 + 0x0a741=0. */
-            ((10, 105, true, 0, 0, true, no, no), ord(None, true, 1, 0)),
+            ((10, 105, true, 0, 0, true, no, no, 8), ord(None, true, 1, 0)),
             /* Exact disjoint frag suffix (ta=3, frag=3 -> kick 100 < prev_ts 105):
-             * when prev is retired, 3D keeps class 3; when prev is in flight, conservatively class 1. */
-            ((10, 105, false, 3, 3, false, at, at), ord(Some(100), true, 3, 3)),
-            ((10, 105, true, 3, 3, false, at, at), ord(Some(100), true, 1, 0)),
+             * live older prior keeps class 1 while prev is in flight; retired older prior
+             * (stamp <= retired) drops both TA wait and strict class-1 drain. */
+            ((10, 105, false, 3, 3, false, at, at, 7), ord(Some(100), true, 3, 3)),
+            ((10, 105, true, 3, 3, false, at, at, 7), ord(Some(100), true, 1, 0)),
+            ((10, 105, true, 3, 3, false, at, at, 8), ord(None, true, 3, 3)),
+            ((10, 105, true, 0, 3, false, no, at, 8), ord(None, true, 3, 3)),
+            /* Same-pair attachment hazard still forces class 1 even when older prior retired. */
+            ((10, 105, true, 3, 3, true, at, at, 8), ord(None, true, 1, 0)),
         ] {
-            eqs!(m5_same_pair_order(ps, pt, busy, ta, frag, haz, tt, ft) => want);
+            eqs!(m5_same_pair_order(ps, pt, busy, ta, frag, haz, tt, ft, ret) => want);
         }
         /* Exact log lookup glue: counts at or past queue start keep full wait (`Newest`);
          * valid in-range counts resolve the newest render on the same pair up to `rseq - prior`. */

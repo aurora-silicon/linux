@@ -912,6 +912,46 @@ mod suite {
     }
 
     #[test]
+    fn test_sksm_pb_scene_reset_clears_partial_state_and_keeps_pointers() {
+        let blks = [0x10_02e0_0000u64, 0x10_02e2_8000u64];
+        for (is_m5, table_off) in [(false, 0x38000usize), (true, 0x400usize)] {
+            let lay = cmd::PbLayout::new(is_m5, 24 << 30);
+            let mut pb = wire_buf(lay.bytes());
+            pb_graph_enc(&mut pb, lay, 0x10_0202_0000, &blks);
+            let sc_off = table_off + cmd::SKSM_PB_FIRST_SCENE * cmd::SKSM_PB_SCENE_BYTES;
+            let mut before = [0u8; cmd::SKSM_PB_SCENE_BYTES];
+            before.copy_from_slice(&pb[sc_off..sc_off + cmd::SKSM_PB_SCENE_BYTES]);
+
+            let scene: &mut [u8; cmd::SKSM_PB_SCENE_BYTES] =
+                ok!((&mut pb[sc_off..sc_off + cmd::SKSM_PB_SCENE_BYTES]).try_into());
+            // Simulate firmware partial-render mutations observed on T6041 (v26b123):
+            // +0x10 scene page count, +0x48 used pages, +0x54 bit 3 (0x08) partial flag,
+            // plus non-zero bytes across all firmware-mutable ranges.
+            scene[0x10..0x28].fill(0xa5);
+            scene[0x10..0x14].copy_from_slice(&0x1e8u32.to_le_bytes());
+            scene[0x30..0x40].fill(0x5a);
+            scene[0x48..0x4c].copy_from_slice(&0x208u32.to_le_bytes());
+            scene[0x4c..0x54].copy_from_slice(&99u64.to_le_bytes());
+            scene[0x54..0x80].fill(0xcc);
+            scene[0x54..0x58].copy_from_slice(&0x08u32.to_le_bytes());
+
+            cmd::reset_sksm_pb_scene(scene, 7);
+
+            // Static host-initialized pointers must remain bit-identical.
+            checks!(
+                &scene[0x00..0x10] == &before[0x00..0x10],
+                &scene[0x28..0x30] == &before[0x28..0x30],
+                &scene[0x40..0x48] == &before[0x40..0x48],
+                scene[0x10..0x28].iter().all(|&b| b == 0),
+                scene[0x30..0x40].iter().all(|&b| b == 0),
+                &scene[0x48..0x4c] == &0u32.to_le_bytes(),
+                &scene[0x4c..0x54] == &7u64.to_le_bytes(),
+                scene[0x54..0x80].iter().all(|&b| b == 0),
+            );
+        }
+    }
+
+    #[test]
     fn test_freelist_reencode_matches_fresh() {
         for is_r in [false, true] {
             let (mut f, mut u) = (([0u8; 0x80], [0u8; 0x40]), ([0xeeu8; 0x80], [0xeeu8; 0x40]));
@@ -1315,8 +1355,9 @@ mod suite {
             !freelist_counters_match(submitted, lag_le, s_le),
             !freelist_counters_match(submitted, s_le, hi_le),
             /* Short-circuit paths must not invoke the DMA counter readback closure. */
-            sksm_pool_settled(false, false, count_false),
-            sksm_pool_settled(true, true, count_false),
+            sksm_pool_settled(false, false, 3, 3, count_false),
+            sksm_pool_settled(true, true, 3, 3, count_false),
+            sksm_pool_settled(false, true, 4, 3, count_false),
             sksm_render_pool_settled(false, false, 3, 3, count_false),
             sksm_render_pool_settled(true, true, 3, 3, count_false),
             sksm_render_pool_settled(false, true, 4, 3, count_false)
@@ -1324,11 +1365,11 @@ mod suite {
         eqs!(calls.get() => 0);
 
         checks!(
-            sksm_pool_settled(false, true, || true),
-            !sksm_pool_settled(false, true, || false),
+            sksm_pool_settled(false, true, 3, 3, || true),
+            !sksm_pool_settled(false, true, 3, 3, || false),
             /* Same reset generation enforces freelist counter settlement; a GPU recovery
-             * (cur_rgen != fl_synced_rgen) must not wedge surviving render graphs whose
-             * interrupted kick never advanced fl_ctrl + 0x54. */
+             * (cur_rgen != fl_synced_rgen) must not wedge surviving compute or render graphs
+             * whose interrupted kick never advanced fl_ctrl + 0x54. */
             !sksm_render_pool_settled(false, true, 3, 3, || false),
             sksm_render_pool_settled(false, true, 3, 3, || true),
             /* Surviving idle graphs resync fl_synced_rgen on their first post-recovery kick
@@ -1359,6 +1400,132 @@ mod suite {
         eqs!(g17p_open_compute_pool_vacate_due(vacate, 0, 0, false) => OpenPoolVacate::Skip);
         vacate.pool_settled = true;
         eqs!(g17p_open_compute_pool_vacate_due(vacate, 0, 0, false) => OpenPoolVacate::VacateNow);
+    }
+
+    #[test]
+    fn test_sksm_wide_pool_reinstall_and_diagnostics() {
+        /*
+         * 1. G17P render pool reinstall rewrites the complete 16 KiB `fl_ctrl` control page
+         *    (zeroing stale firmware state beyond 0x80) while preserving the monotonic submitted
+         *    counter at +0x54..+0x5c, and preserves firmware-owned `page_pool_desc` word 3
+         *    (+0x18). Compute pools zero word 3.
+         */
+        let va_old = 0x70_9a00_0000u64;
+        let va_new = 0x70_a600_0000u64;
+        let state_va = 0xffff_8000_0020_0000u64;
+        let fw_word3 = 0xdead_beef_cafe_1234u64;
+        let pages = 96u64 * 0x100;
+        let submitted = 2u64 * 42;
+
+        let mut fl_ctrl = ok!(KVVec::from_elem(0xa5u8, 0x4000, GFP_KERNEL));
+        let mut rrow = [0u8; 0x20];
+        abi::put_u64(&mut rrow, 0x18, fw_word3);
+
+        /* Initial install on VA_OLD, then vacate -> reinstall on VA_NEW. */
+        queue::encode_g17p_reinstall_ctrl(
+            &mut fl_ctrl, 129, va_old, state_va, 96, true, [0; 8],
+        );
+        fw::encode_g17p_page_pool_desc(&mut rrow, va_old, 96, true);
+        /* Simulate firmware dirtying tail bytes beyond 0x80 while active. */
+        fl_ctrl[0x80] = 0x5a;
+        fl_ctrl[0x100] = 0x7e;
+        fl_ctrl[0x2000] = 0xee;
+        fl_ctrl[0x3ff8] = 0xcc;
+        queue::encode_g17p_reinstall_ctrl(
+            &mut fl_ctrl, 129, va_new, state_va, 96, true, submitted.to_le_bytes(),
+        );
+        fw::encode_g17p_page_pool_desc(&mut rrow, va_new, 96, true);
+
+        let mut expected_hdr = [0u8; 0x80];
+        let mut expected_state = [0u8; 0x40];
+        cmd::encode_sksm_freelist_g17p(
+            &mut expected_hdr, &mut expected_state, 129, va_new,
+            va_new + queue::G17P_POOL_PAGE_LIST_BYTES as u64, state_va, 96, true,
+        );
+        expected_hdr[0x54..0x5c].copy_from_slice(&submitted.to_le_bytes());
+        eqs!(&fl_ctrl[..0x80] => &expected_hdr[..]);
+        checks!(fl_ctrl[0x80..].iter().all(|&b| b == 0));
+        check_words!(
+            rd64, &rrow;
+            0x00 => (0x4_0000u64 << 41) | (va_new >> 7),
+            0x08 => pages << 33,
+            0x10 => pages,
+            0x18 => fw_word3,
+        );
+
+        let mut crow = [0u8; 0x20];
+        abi::put_u64(&mut crow, 0x18, fw_word3);
+        fw::encode_g17p_page_pool_desc(&mut crow, va_new, 96, false);
+        check_words!(
+            rd64, &crow;
+            0x00 => (0x4_0000u64 << 41) | (va_new >> 7),
+            0x08 => pages << 33,
+            0x10 => pages,
+            0x18 => 0,
+        );
+
+        /*
+         * 2. Wide pool window fault detection + vacated-pool history ring buffer (wrap-around,
+         *    newest-first ordering, and fault-VA hit matching).
+         */
+        checks!(
+            fw::fault_va_in_g17p_wide_pool(false, 0x70_5ac7_9b40),
+            fw::fault_va_in_g17p_wide_pool(false, 0x70_9a08_9c40),
+            fw::fault_va_in_g17p_wide_pool(false, 0x70_a667_a100),
+            !fw::fault_va_in_g17p_wide_pool(false, cmd::COMPACT_USER_BASE),
+            !fw::fault_va_in_g17p_wide_pool(false, 0x70_6000_0000),
+            !fw::fault_va_in_g17p_wide_pool(false, 0x1000),
+            !fw::fault_va_in_g17p_wide_pool(true, 0x70_9a08_9c40),
+        );
+        let mut hist = fw::VacatedPoolHistory::new();
+        for i in 0u64..(fw::VACATED_POOL_HISTORY as u64 + 3) {
+            hist.push(fw::VacatedPoolRecord {
+                gva: 0x70_9a00_0000 + i * 0x0620_0000,
+                bytes: 0x0620_0000,
+                fl_gen: 10 + i,
+                at_ns: 1_000_000 * (i + 1),
+                asid: (i as u32) + 1,
+                fl_slot: 129,
+                kind: fw::VacatedPoolKind::RenderIdleVacate,
+            });
+        }
+        let mut snap = [fw::VacatedPoolRecord::default(); fw::VACATED_POOL_HISTORY];
+        let n = hist.snapshot_newest(&mut snap);
+        eqs!(
+            n => fw::VACATED_POOL_HISTORY,
+            snap[0].fl_gen => 10 + fw::VACATED_POOL_HISTORY as u64 + 2,
+            snap[n - 1].fl_gen => 13,
+        );
+        hist.push(fw::VacatedPoolRecord {
+            gva: va_old,
+            bytes: 0x0620_0000,
+            fl_gen: 99,
+            at_ns: 50_000_000,
+            asid: 7,
+            fl_slot: 129,
+            kind: fw::VacatedPoolKind::RenderBulkReclaim,
+        });
+        let n = hist.snapshot_newest(&mut snap);
+        checks!(
+            n == fw::VACATED_POOL_HISTORY,
+            snap[0].contains(0x70_9a08_9c40),
+            !snap[0].contains(va_new),
+            snap[0].kind == fw::VacatedPoolKind::RenderBulkReclaim,
+        );
+
+        /*
+         * 3. Sibling vacate requires items_consumed, drained, AND pool_settled.
+         */
+        for consumed in [false, true] {
+            for drained in [false, true] {
+                for settled in [false, true] {
+                    eqs!(
+                        queue::render_sibling_vacatable(consumed, drained, settled)
+                            => consumed && drained && settled,
+                    );
+                }
+            }
+        }
     }
 
     #[test]

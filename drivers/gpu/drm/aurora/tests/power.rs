@@ -2475,6 +2475,140 @@ mod suite {
         checks!(!st.fans_active);
     }
 
+    /// The first engage takes off the power that is heating the die, never more than 2/5 of the
+    /// draw, and a power reading between passes does not lower the draw.
+    #[test]
+    fn test_m5_thermal_cold_engage() {
+        use fw::{M5PowerProfile::Performance, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const MAX_MW: u32 = 196_098;
+
+        /* Approach 96 C at `rise` mC/s for 30 s and return the first budget. Every eighth power
+         * reading is the 80 W draw, the others are `low`. */
+        let engage = |rise: i32, low: u32, peak: u32| {
+            let mut st = M5ThermalState::new();
+            let mut first = None;
+            for i in 0..=30i32 {
+                let power = if i % 8 == 0 { peak } else { low };
+                first = st.step(
+                    Some(100_000), MAX_MW, MAX_MW, power, false, 0, Performance,
+                    Some(96_000 - (30 - i) * rise), false, (i as u64 + 1) * T,
+                ).0;
+                checks!(i == 30 || first.is_none());
+            }
+            first
+        };
+        eqs!(
+            /* Barely rising: the budget starts at the draw. */
+            engage(100, 2_000, 80_000) => Some(80_000),
+            /* 1 C/s: 80 W - 18 W, + 6 W proportional, + 0.4 W integral, - 2 W for the rise. */
+            engage(1_000, 2_000, 80_000) => Some(66_250),
+            /* 3 C/s: the lowest start, 48 W + 6 W + 0.4 W - 6 W. */
+            engage(3_000, 2_000, 80_000) => Some(48_250),
+            /* No power reading: the lowest start of the 40 W minimum ceiling. */
+            engage(100, 0, 0) => Some(30_000),
+        );
+
+        /* Engaging without a temperature history uses the lowest start too. */
+        let mut st = M5ThermalState::new();
+        eqs!(
+            st.step(
+                Some(100_000), MAX_MW, MAX_MW, 80_000, false, 0, Performance, Some(96_000), false,
+                T,
+            ).0 => Some(54_250),
+        );
+    }
+
+    /// Closed loop on a one-pole die (0.56 C/W, 10 s) with the budget followed one tick late:
+    /// strong cooling keeps most of the draw, and weak cooling still settles at the target.
+    #[test]
+    fn test_m5_thermal_closed_loop() {
+        use fw::{M5PowerProfile::Performance, M5ThermalState};
+
+        const MAX_MW: u32 = 196_098;
+        const DRAW_MW: i64 = 80_000;
+
+        /* (ambient mC, lowest budget allowed while the die settles, highest temperature). */
+        for (ambient_mc, min_mw, peak_mc) in [
+            (57_000i64, 66_000, 101_000),
+            (75_000, 40_000, 102_000),
+        ] {
+            let mut st = M5ThermalState::new();
+            let mut temp_mc = 60_000i64.max(ambient_mc);
+            let (mut budget, mut power, mut lowest) = (i64::from(MAX_MW), DRAW_MW, DRAW_MW);
+            for i in 1..=180u64 {
+                let word = if i % 5 == 0 { power } else { power / 10 };
+                let live = budget as u32;
+                if let Some(mw) = st.step(
+                    Some(100_000), live, MAX_MW, word as u32, false, 0, Performance,
+                    Some(temp_mc as i32), false, i * 1_000_000_000,
+                ).0 { budget = i64::from(mw); }
+                temp_mc += (ambient_mc + power * 56 / 100 - temp_mc) / 10;
+                power = budget.min(DRAW_MW);
+                lowest = lowest.min(power);
+                checks!(temp_mc <= peak_mc);
+            }
+            checks!(lowest >= min_mw, (99_000..=100_500).contains(&temp_mc));
+        }
+    }
+
+    /// Re-engaging after learning a high budget under strong cooling must still respect the heat
+    /// balance if cooling later weakens, and out-of-range power glitches must not poison the draw.
+    #[test]
+    fn test_m5_thermal_warm_reengage_weak_cooling() {
+        use fw::{M5PowerProfile::{Balanced, Performance}, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const MAX_MW: u32 = 196_098;
+        let mut st = M5ThermalState::new();
+        let mut now = 0u64;
+
+        /* 1. Learn a high steady-state budget (~70 W) under strong cooling (Performance). */
+        let mut temp_mc = 70_000i32;
+        let mut budget_mw = 80_000i64;
+        for _ in 0..90 {
+            now += 1;
+            let draw = budget_mw.min(80_000);
+            let eq = 60_000 + (draw * 560 / 1000) as i32;
+            temp_mc += (eq - temp_mc) / 10;
+            if let Some(b) = st.step(
+                Some(100_000), MAX_MW, MAX_MW, draw as u32, false, 0, Performance, Some(temp_mc),
+                false, now * T,
+            ).0 {
+                budget_mw = i64::from(b);
+            }
+        }
+        checks!(st.converged_mw() >= 65_000);
+
+        /* 2. Go idle so the die cools and recent_power_mw clears. */
+        now += 1;
+        let _ = st.step(
+            Some(100_000), MAX_MW, MAX_MW, 0, false, 0, Balanced, Some(75_000), true, now * T,
+        );
+
+        /* 3. Re-engage under much weaker cooling (75 C ambient, Balanced) with a bogus u32::MAX
+         *    power glitch mixed in: heat-balance cap must prevent > 103 C overshoot. */
+        temp_mc = 75_000;
+        budget_mw = 80_000;
+        let mut peak_mc = temp_mc;
+        for i in 0..90 {
+            now += 1;
+            let draw = budget_mw.min(80_000);
+            let eq = 75_000 + (draw * 560 / 1000) as i32;
+            temp_mc += (eq - temp_mc) / 10;
+            peak_mc = peak_mc.max(temp_mc);
+            let reported = if i == 4 { u32::MAX } else { draw as u32 };
+            if let Some(b) = st.step(
+                Some(100_000), MAX_MW, MAX_MW, reported, false, 0, Balanced, Some(temp_mc), false,
+                now * T,
+            ).0 {
+                budget_mw = i64::from(b);
+            }
+        }
+        checks!(peak_mc <= 103_000, (99_000..=101_000).contains(&temp_mc));
+    }
+
     /// J704 describes a low-power cap but no passive trip: the cap applies while the GPU is
     /// busy, no temperature engages the PI controller, and idle restores the maximum.
     #[test]
