@@ -54,6 +54,8 @@ struct dcp_v27_sleep {
 	bool ext_watch_ready, ext_torn;
 	/* The released display was the fixed HDMI output's: its watch reads that connector. */
 	bool ext_hdmi;
+	/* External: fixed HDMI HPD IRQ was disabled for this sleep and must be re-enabled. */
+	bool ext_hdmi_irq_disabled;
 	unsigned int ext_polls;
 	ktime_t ext_resumed;
 	/* The sleep step's calls, each with its result and time, for one line. */
