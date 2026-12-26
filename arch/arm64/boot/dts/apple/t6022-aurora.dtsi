@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Aurora companion device tree overlay for the Apple T6022 "M2 Ultra" SoC
+ *
+ * Included immediately after upstream t6022.dtsi by T6022 board files.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+#ifndef GPU_REPEAT
+# define GPU_REPEAT(x) <x x x x x x x x>
+#endif
+#ifndef GPU_DIE_REPEAT
+# define GPU_DIE_REPEAT(x) <x x>
+#endif
+
+#include "t602x-common-aurora.dtsi"
+
+&cpu_e10 {
+	#cooling-cells = <2>;
+};
+
+&cpu_e11 {
+	#cooling-cells = <2>;
+};
+
+&cpu_e12 {
+	#cooling-cells = <2>;
+};
+
+&cpu_e13 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p20 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p21 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p22 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p23 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p30 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p31 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p32 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p33 {
+	#cooling-cells = <2>;
+};
+
+#define DIE
+#define DIE_NO 0
+#define SOC_NODE die0
+
+#include "t602x-die0-aurora.dtsi"
+
+/*
+ * Upstream t602x-die0.dtsi defines pcie0 and its DARTs on die 0. T6022 boards
+ * that use the four-port PCIe controller (Mac Studio) include t602x-pcie.dtsi
+ * explicitly; Mac Pro uses PCIe-GE instead.
+ */
+/delete-node/ &pcie0;
+/delete-node/ &pcie0_dart_0;
+/delete-node/ &pcie0_dart_1;
+/delete-node/ &pcie0_dart_2;
+/delete-node/ &pcie0_dart_3;
+
+#include "t602x-dieX-aurora.dtsi"
+#include "t602x-pmgr-aurora.dtsi"
+
+#undef DIE
+#undef DIE_NO
+#undef SOC_NODE
+
+#define DIE _die1
+#define DIE_NO 1
+#define SOC_NODE die1
+
+#include "t602x-dieX-aurora.dtsi"
+
+&sart_die1 {
+	reg = <0x3 0x4bc50000 0x0 0xc000>;
+};
+
+#include "t602x-pmgr-aurora.dtsi"
+
+#undef DIE
+#undef DIE_NO
+#undef SOC_NODE
+
+&ane {
+	compatible = "apple,t6022-ane";
+};
+
+/* The T6022 ADT names its CLPC clpc,t6022 (T6020 and T6021: clpc,t6020). */
+&clpc {
+	compatible = "apple,t6022-clpc", "apple,clpc";
+};
+
+&dcpext0_die1 {
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1240>;
+};
+
+&dcpext1_die1 {
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1248>;
+};
+
+&pmp_report {
+	pmp_report_dispext0_die1: report@1f {
+		compatible = "apple,t6020-pmp-v2-report-entry",
+			"apple,t6000-pmp-v2-report-entry";
+		reg = <0x1f>;
+		label = "pmp-dispext0_die1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext0_cpu0_die1>;
+	};
+
+	pmp_report_dispext1_die1: report@20 {
+		compatible = "apple,t6020-pmp-v2-report-entry",
+			"apple,t6000-pmp-v2-report-entry";
+		reg = <0x20>;
+		label = "pmp-dispext1_die1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext1_cpu0_die1>;
+	};
+};
+
+&gpu {
+	compatible = "apple,agx-t6022", "apple,agx-g14x", "apple,agx-g14d", "apple,agx-g14s";
+
+	apple,avg-power-filter-tc-ms = <302>;
+	apple,avg-power-ki-only = <1.0125>;
+	apple,avg-power-kp = <0.15>;
+	apple,fast-die0-integral-gain = <9.6>;
+	apple,fast-die0-proportional-gain = <24.0>;
+	apple,idleoff-standby-timer = <3000>;
+	apple,perf-base-pstate = <5>;
+	apple,perf-boost-ce-step = <100>;
+	apple,perf-boost-min-util = <75>;
+	apple,perf-tgt-utilization = <70>;
+	apple,ppm-ki = <11.0>;
+	apple,ppm-kp = <0.15>;
+};
+
+&pinctrl_ap_die1 {
+	pcie_ge_pins_die1: pcie-ge1-pins {
+		pinmux = <APPLE_PINMUX(8, 1)>;
+	};
+};

@@ -10,6 +10,7 @@
 /dts-v1/;
 
 #include "t6020.dtsi"
+#include "t6020-aurora.dtsi"
 
 /*
  * This model is very similar to M1 and M2 Mac Studio models so base it on those.
@@ -17,6 +18,7 @@
  */
 
 #include "t602x-j474-j475.dtsi"
+#include "t602x-j474-j475-aurora.dtsi"
 
 / {
 	compatible = "apple,j474s", "apple,t6020", "apple,arm-platform";

@@ -173,8 +173,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc1_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afc): power-controller@1d0 {
@@ -192,8 +192,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc0_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afnc1_ls): power-controller@1f0 {
@@ -202,8 +202,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc1_ls);
-		power-domains = <&DIE_NODE(ps_afnc1_ioa)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc1_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc0_ls): power-controller@1f8 {
@@ -212,8 +212,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc0_ls);
-		power-domains = <&DIE_NODE(ps_afnc0_ioa)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc0_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc1_lw0): power-controller@200 {
@@ -222,8 +222,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc1_lw0);
-		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 	};
 
 	DIE_NODE(ps_afnc1_lw1): power-controller@208 {
@@ -232,8 +232,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc1_lw1);
-		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 	};
 
 	DIE_NODE(ps_afnc1_lw2): power-controller@210 {
@@ -242,8 +242,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc1_lw2);
-		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc1_ls)>;
 	};
 
 	DIE_NODE(ps_afnc0_lw0): power-controller@218 {
@@ -252,8 +252,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc0_lw0);
-		power-domains = <&DIE_NODE(ps_afnc0_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc0_ls)>;
 	};
 
 	DIE_NODE(ps_scodec): power-controller@220 {
@@ -316,8 +316,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(pms_bridge);
-		power-domains = <&DIE_NODE(ps_afnc0_lw0)>;
 		apple,always-on; /* Core device */
+		power-domains = <&DIE_NODE(ps_afnc0_lw0)>;
 	};
 
 	DIE_NODE(ps_dispext0_sys): power-controller@258 {
@@ -362,9 +362,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc0_pcie);
-#ifdef APPLE_T602X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc0_common)>;
 	};
 
@@ -383,9 +380,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc1_pcie);
-#ifdef APPLE_T602X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc1_common)>;
 	};
 
@@ -404,9 +398,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc2_pcie);
-#ifdef APPLE_T602X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc2_common)>;
 	};
 
@@ -425,9 +416,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc3_pcie);
-#ifdef APPLE_T602X_NON_ULTRA
-		apple,always-on;
-#endif
 		power-domains = <&DIE_NODE(ps_atc3_common)>;
 	};
 
@@ -459,14 +447,12 @@
 		power-domains = <&DIE_NODE(ps_dispext0_sys)>;
 	};
 
-	/* PMP is only present on die 0 of the M2 Ultra */
 	DIE_NODE(ps_pmp): power-controller@2c8 {
 		compatible = "apple,t6020-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x2c8 4>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(pmp);
-		apple,always-on;
 	};
 
 	DIE_NODE(ps_pms_sram): power-controller@2d0 {
@@ -475,7 +461,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(pms_sram);
-		apple,always-on;
 	};
 
 	DIE_NODE(ps_dispext0_cpu0): power-controller@2d8 {
@@ -828,8 +813,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc4_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afnc4_ls): power-controller@1a8 {
@@ -838,8 +823,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc4_ls);
-		power-domains = <&DIE_NODE(ps_afnc4_ioa)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc4_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc4_lw0): power-controller@1b0 {
@@ -848,8 +833,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc4_lw0);
-		power-domains = <&DIE_NODE(ps_afnc4_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc4_ls)>;
 	};
 
 	DIE_NODE(ps_afnc5_ioa): power-controller@1b8 {
@@ -858,8 +843,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc5_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afnc5_ls): power-controller@1c0 {
@@ -868,8 +853,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc5_ls);
-		power-domains = <&DIE_NODE(ps_afnc5_ioa)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc5_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc5_lw0): power-controller@1c8 {
@@ -878,8 +863,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc5_lw0);
-		power-domains = <&DIE_NODE(ps_afnc5_ls)>;
 		apple,always-on; /* Apple Fabric */
+		power-domains = <&DIE_NODE(ps_afnc5_ls)>;
 	};
 
 	DIE_NODE(ps_dispext2_sys): power-controller@1d0 {
@@ -1091,8 +1076,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc6_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on;
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afnc6_ls): power-controller@150 {
@@ -1101,8 +1086,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc6_ls);
-		power-domains = <&DIE_NODE(ps_afnc6_ioa)>;
 		apple,always-on;
+		power-domains = <&DIE_NODE(ps_afnc6_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc6_lw0): power-controller@158 {
@@ -1111,8 +1096,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc6_lw0);
-		power-domains = <&DIE_NODE(ps_afnc6_ls)>;
 		apple,always-on;
+		power-domains = <&DIE_NODE(ps_afnc6_ls)>;
 	};
 
 	DIE_NODE(ps_afnc2_ioa): power-controller@160 {
@@ -1121,8 +1106,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc2_ioa);
-		power-domains = <&DIE_NODE(ps_dcs_10)>;
 		apple,always-on;
+		power-domains = <&DIE_NODE(ps_dcs_10)>;
 	};
 
 	DIE_NODE(ps_afnc2_ls): power-controller@168 {
@@ -1131,8 +1116,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc2_ls);
-		power-domains = <&DIE_NODE(ps_afnc2_ioa)>;
 		apple,always-on;
+		power-domains = <&DIE_NODE(ps_afnc2_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc2_lw0): power-controller@170 {
@@ -1141,8 +1126,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc2_lw0);
-		power-domains = <&DIE_NODE(ps_afnc2_ls)>;
 		apple,always-on;
+		power-domains = <&DIE_NODE(ps_afnc2_ls)>;
 	};
 
 	DIE_NODE(ps_afnc2_lw1): power-controller@178 {
@@ -1151,8 +1136,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc2_lw1);
-		power-domains = <&DIE_NODE(ps_afnc2_ls)>;
 		apple,always-on;
+		power-domains = <&DIE_NODE(ps_afnc2_ls)>;
 	};
 
 	DIE_NODE(ps_afnc3_ioa): power-controller@180 {
@@ -1161,8 +1146,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc3_ioa);
-		power-domains = <&DIE_NODE(ps_afi)>;
 		apple,always-on;
+		power-domains = <&DIE_NODE(ps_afi)>;
 	};
 
 	DIE_NODE(ps_afnc3_ls): power-controller@188 {
@@ -1171,8 +1156,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc3_ls);
-		power-domains = <&DIE_NODE(ps_afnc3_ioa)>;
 		apple,always-on;
+		power-domains = <&DIE_NODE(ps_afnc3_ioa)>;
 	};
 
 	DIE_NODE(ps_afnc3_lw0): power-controller@190 {
@@ -1181,8 +1166,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(afnc3_lw0);
-		power-domains = <&DIE_NODE(ps_afnc3_ls)>;
 		apple,always-on;
+		power-domains = <&DIE_NODE(ps_afnc3_ls)>;
 	};
 
 	DIE_NODE(ps_apcie_gp): power-controller@198 {
@@ -1274,7 +1259,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(sio_cpu);
-		power-domains = <&DIE_NODE(ps_sio) &DIE_NODE(ps_uart_p) &DIE_NODE(ps_spi_p) &DIE_NODE(ps_audio_p)>;
+		power-domains = <&DIE_NODE(ps_sio)>;
 	};
 
 	DIE_NODE(ps_fpwm0): power-controller@1e8 {
@@ -1454,6 +1439,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(aes);
+		apple,always-on;
 		power-domains = <&DIE_NODE(ps_sio)>;
 	};
 
@@ -1689,7 +1675,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca0);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_mca1): power-controller@3a0 {
@@ -1699,7 +1684,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca1);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_mca2): power-controller@3a8 {
@@ -1709,7 +1693,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca2);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_mca3): power-controller@3b0 {
@@ -1719,7 +1702,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(mca3);
 		power-domains = <&DIE_NODE(ps_audio_p)>, <&DIE_NODE(ps_sio_adma)>;
-		apple,externally-clocked;
 	};
 
 	DIE_NODE(ps_dpa0): power-controller@3b8 {
@@ -1871,7 +1853,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(isp_cpu);
 		/* power-domains = <&DIE_NODE(ps_isp_sys)>; */
-		apple,force-disable;
 	};
 
 	DIE_NODE(ps_isp_fe): power-controller@4008 {
@@ -2065,7 +2046,6 @@
 		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
 
-#if DIE_NO == 0 || defined(APPLE_T6022_DIE1_ATC23)
 	DIE_NODE(ps_atc2_usb_aon): power-controller@a0 {
 		compatible = "apple,t6020-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0xa0 4>;
@@ -2083,7 +2063,6 @@
 		label = DIE_LABEL(atc3_usb_aon);
 		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
-#endif
 
 	DIE_NODE(ps_mtp_fabric): power-controller@b0 {
 		compatible = "apple,t6020-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -2091,8 +2070,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(mtp_fabric);
-		power-domains = <&DIE_NODE(ps_nub_fabric)>;
 		apple,always-on;
+		power-domains = <&DIE_NODE(ps_nub_fabric)>;
 		status = "disabled";
 	};
 
@@ -2132,7 +2111,6 @@
 		power-domains = <&DIE_NODE(ps_atc1_common)>;
 	};
 
-#if DIE_NO == 0 || defined(APPLE_T6022_DIE1_ATC23)
 	DIE_NODE(ps_atc2_usb): power-controller@d8 {
 		compatible = "apple,t6020-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0xd8 4>;
@@ -2150,7 +2128,6 @@
 		label = DIE_LABEL(atc3_usb);
 		power-domains = <&DIE_NODE(ps_atc3_common)>;
 	};
-#endif
 
 #if 0
 	/* MTP stuff is self-managed */
@@ -2160,8 +2137,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(mtp_gpio);
-		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 		apple,always-on; /* MTP always stays on */
+		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 	};
 
 	DIE_NODE(ps_mtp_base): power-controller@f0 {
@@ -2170,8 +2147,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(mtp_base);
-		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 		apple,always-on; /* MTP always stays on */
+		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 	};
 
 	DIE_NODE(ps_mtp_periph): power-controller@f8 {
@@ -2180,8 +2157,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(mtp_periph);
-		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 		apple,always-on; /* MTP always stays on */
+		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 	};
 
 	DIE_NODE(ps_mtp_spi0): power-controller@100 {
@@ -2190,8 +2167,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(mtp_spi0);
-		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 		apple,always-on; /* MTP always stays on */
+		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 	};
 
 	DIE_NODE(ps_mtp_i2cm0): power-controller@108 {
@@ -2200,8 +2177,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(mtp_i2cm0);
-		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 		apple,always-on; /* MTP always stays on */
+		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 	};
 
 	DIE_NODE(ps_mtp_uart0): power-controller@110 {
@@ -2210,8 +2187,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(mtp_uart0);
-		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 		apple,always-on; /* MTP always stays on */
+		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 	};
 
 	DIE_NODE(ps_mtp_cpu): power-controller@118 {
@@ -2220,8 +2197,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(mtp_cpu);
-		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 		apple,always-on; /* MTP always stays on */
+		power-domains = <&DIE_NODE(ps_mtp_fabric)>;
 	};
 
 	DIE_NODE(ps_mtp_scm_fabric): power-controller@120 {
@@ -2230,8 +2207,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(mtp_scm_fabric);
-		power-domains = <&DIE_NODE(ps_mtp_periph)>;
 		apple,always-on; /* MTP always stays on */
+		power-domains = <&DIE_NODE(ps_mtp_periph)>;
 	};
 
 	DIE_NODE(ps_mtp_sram): power-controller@128 {
@@ -2240,8 +2217,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(mtp_sram);
-		power-domains = <&DIE_NODE(ps_mtp_scm_fabric)>, <&DIE_NODE(ps_mtp_cpu)>;
 		apple,always-on; /* MTP always stays on */
+		power-domains = <&DIE_NODE(ps_mtp_scm_fabric)>, <&DIE_NODE(ps_mtp_cpu)>;
 	};
 
 	DIE_NODE(ps_mtp_dma): power-controller@130 {
@@ -2250,8 +2227,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(mtp_dma);
-		power-domains = <&DIE_NODE(ps_mtp_sram)>;
 		apple,always-on; /* MTP always stays on */
+		power-domains = <&DIE_NODE(ps_mtp_sram)>;
 	};
 #endif
 };
