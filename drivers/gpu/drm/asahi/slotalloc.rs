@@ -318,6 +318,14 @@ impl<T: SlotItem> SlotAllocator<T> {
                 }
                 first = false;
                 if self.0.cond.wait_interruptible(&mut inner) {
+                    if inner
+                        .slots
+                        .iter()
+                        .take(inner.slot_limit)
+                        .any(Option::is_some)
+                    {
+                        self.0.cond.notify_one();
+                    }
                     return Err(ERESTARTSYS);
                 }
             } else {
@@ -566,6 +574,128 @@ mod tests {
         assert_eq!(got_slot.load(Ordering::Acquire), 1);
 
         drop(held);
+        Ok(())
+    }
+
+    #[test]
+    fn test_signal_exit_relays_wakeup_when_slot_available_within_limit() -> Result {
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use kernel::time::{delay::fsleep, Delta};
+        use kernel::workqueue;
+
+        let alloc = make_allocator(2);
+        alloc.set_limit(NonZeroUsize::new(1));
+
+        // Hold slot 0: slot 1 is free, but outside slot_limit == 1 -> no relay.
+        let held = alloc.get(None)?;
+        assert_eq!(held.slot(), 0);
+        {
+            let inner = alloc.0.inner.lock();
+            assert!(!inner
+                .slots
+                .iter()
+                .take(inner.slot_limit)
+                .any(Option::is_some));
+        }
+
+        // Raise slot_limit to 2: slot 1 is now free within limit -> relay applies.
+        alloc.set_limit(None);
+        {
+            let inner = alloc.0.inner.lock();
+            assert!(inner
+                .slots
+                .iter()
+                .take(inner.slot_limit)
+                .any(Option::is_some));
+        }
+
+        // Hold both slots so no slot is available.
+        let held2 = alloc.get(None)?;
+        assert_eq!(held2.slot(), 1);
+        {
+            let inner = alloc.0.inner.lock();
+            assert!(!inner
+                .slots
+                .iter()
+                .take(inner.slot_limit)
+                .any(Option::is_some));
+        }
+
+        // Exclusive-wakeup handoff: park waiter A first, then waiter B in `get()`.
+        // Dropping `held` emits a single `notify_one()` that wakes waiter A;
+        // waiter A declines the slot (as on ERESTARTSYS) and relays `notify_one()`
+        // because a slot is available within `slot_limit`, waking waiter B.
+        let a_started = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let a_relayed = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let b_started = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let b_acquired = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let b_slot = Arc::new(AtomicU32::new(u32::MAX), GFP_KERNEL)?;
+
+        let alloc_a = alloc.clone();
+        let a_started_w = a_started.clone();
+        let a_relayed_w = a_relayed.clone();
+        workqueue::system_dfl()
+            .try_spawn(GFP_KERNEL, move || {
+                let mut inner = alloc_a.0.inner.lock();
+                a_started_w.store(true, Ordering::Release);
+                let _ = alloc_a.0.cond.wait_interruptible(&mut inner);
+                if inner
+                    .slots
+                    .iter()
+                    .take(inner.slot_limit)
+                    .any(Option::is_some)
+                {
+                    a_relayed_w.store(true, Ordering::Release);
+                    alloc_a.0.cond.notify_one();
+                }
+            })
+            .map_err(|_| ENOMEM)?;
+
+        let mut waited_ms = 0u32;
+        while !a_started.load(Ordering::Acquire) && waited_ms < 500 {
+            fsleep(Delta::from_millis(1));
+            waited_ms += 1;
+        }
+        assert!(a_started.load(Ordering::Acquire));
+        fsleep(Delta::from_millis(20));
+
+        let alloc_b = alloc.clone();
+        let b_started_w = b_started.clone();
+        let b_acquired_w = b_acquired.clone();
+        let b_slot_w = b_slot.clone();
+        workqueue::system_dfl()
+            .try_spawn(GFP_KERNEL, move || {
+                b_started_w.store(true, Ordering::Release);
+                if let Ok(guard) = alloc_b.get(None) {
+                    b_slot_w.store(guard.slot(), Ordering::Release);
+                    drop(guard);
+                    b_acquired_w.store(true, Ordering::Release);
+                }
+            })
+            .map_err(|_| ENOMEM)?;
+
+        waited_ms = 0;
+        while !b_started.load(Ordering::Acquire) && waited_ms < 500 {
+            fsleep(Delta::from_millis(1));
+            waited_ms += 1;
+        }
+        assert!(b_started.load(Ordering::Acquire));
+        fsleep(Delta::from_millis(20));
+        assert!(!b_acquired.load(Ordering::Acquire));
+
+        // Release slot 0: wakes waiter A, whose relay wakes waiter B.
+        drop(held);
+
+        waited_ms = 0;
+        while !b_acquired.load(Ordering::Acquire) && waited_ms < 1000 {
+            fsleep(Delta::from_millis(1));
+            waited_ms += 1;
+        }
+        assert!(b_acquired.load(Ordering::Acquire));
+        assert_eq!(b_slot.load(Ordering::Acquire), 0);
+        assert!(a_relayed.load(Ordering::Acquire));
+
+        drop(held2);
         Ok(())
     }
 }
