@@ -72,6 +72,7 @@ struct Mock {
     failures: usize,
     serial_timeout: bool,
     cancel_on_lift: bool,
+    unreadable_on_lift: bool,
     cancel_on_scope_close: bool,
     finished: usize,
 }
@@ -156,7 +157,7 @@ struct Driver {
     suspending: AtomicBool, bringup: AtomicU32,
     serial_unfinished: AtomicBool, key_touch_active: AtomicBool, match_scope_gen: AtomicU64, bio_open_gen: AtomicU64,
     match_context: Lock<Option<u8>>, bio_session: Lock<()>, capture_epoch: AtomicU64,
-    enrol_frames_accepted: AtomicU32,
+    enrol_frames_accepted: AtomicU32, paused_at_ns: AtomicU64,
 }
 impl Driver {
     fn new(nonce: bool) -> Self {
@@ -166,17 +167,26 @@ impl Driver {
             shutting_down: false.into(), suspending: false.into(), bringup: BRINGUP_ESTABLISHED.into(),
             serial_unfinished: false.into(), key_touch_active: false.into(), match_scope_gen: 1.into(), bio_open_gen: 1.into(),
             match_context: Lock(RefCell::new(None)), bio_session: Lock(RefCell::new(())),
-            capture_epoch: 1.into(), enrol_frames_accepted: 0.into() }
+            capture_epoch: 1.into(), enrol_frames_accepted: 0.into(), paused_at_ns: 1.into() }
     }
     fn capture_live(&self) -> bool { live() }
-    fn await_finger_lift(&self, _: &CStr) -> bool {
+    fn await_finger_lift(&self, _: &CStr) -> LiftWait {
+        if self.paused_at_ns.load(Relaxed) == 0 {
+            return LiftWait::Ready;
+        }
         MOCK.with(|m| {
             let mut m = m.borrow_mut();
             if m.cancel_on_lift { m.cancel_after = Some(m.attempts); }
-        });
-        true
+            if m.unreadable_on_lift {
+                self.forget_finger_lift();
+                LiftWait::Unreadable
+            } else {
+                LiftWait::Ready
+            }
+        })
     }
     fn end_match_scope(&self, _: &CStr) {
+        self.match_scope_gen.store(0, Relaxed);
         self.match_context.lock().take();
         MOCK.with(|m| {
             let mut m = m.borrow_mut();
@@ -189,7 +199,9 @@ impl Driver {
     fn finish_enrolment(&self, _: Result<[u8; 16], u32>) {
         MOCK.with(|m| m.borrow_mut().finished += 1);
     }
-    fn forget_finger_lift(&self) {}
+    fn forget_finger_lift(&self) {
+        self.paused_at_ns.store(0, Relaxed);
+    }
     fn refresh_match_credential(&self) { MOCK.with(|m| m.borrow_mut().credentials += 1); }
     fn sensor_trace(&self, _: &CStr) {}
     fn sensor_step_failed(&self, _: &CStr) {}
@@ -298,6 +310,53 @@ fn main() {
     reset(&[], None);
     assert!(kept.prepare_verify_sensor([0; bio::TOKEN_LEN]));
     MOCK.with(|m| assert_eq!((m.borrow().attempts, m.borrow().off), (0, 0)));
+    // An unreadable/silent sensor during lift wait drops the kept sensor and
+    // triggers a fresh bring-up instead of arming a silent sensor.
+    reset(&[], None);
+    MOCK.with(|m| m.borrow_mut().unreadable_on_lift = true);
+    assert!(kept.prepare_verify_sensor([0; bio::TOKEN_LEN]));
+    assert!(kept.sensor_kept.load(Relaxed) && kept.match_context.lock().is_none());
+    MOCK.with(|m| assert_eq!((m.borrow().attempts, m.borrow().off, m.borrow().finished), (1, 1, 0)));
+    kept.match_scope_gen.store(1, Relaxed);
+    kept.paused_at_ns.store(1, Relaxed);
+    *kept.match_context.lock() = Some(1);
+    reset(&[0x27], None);
+    MOCK.with(|m| m.borrow_mut().unreadable_on_lift = true);
+    assert!(!kept.prepare_verify_sensor([0; bio::TOKEN_LEN]));
+    assert!(!kept.sensor_kept.load(Relaxed) && kept.match_context.lock().is_none());
+    MOCK.with(|m| assert_eq!((m.borrow().attempts, m.borrow().off, m.borrow().finished), (1, 2, 1)));
+    // Unreadable lift wait combined with a cancel while /dev/sep-bio stays open:
+    // tear down the dead sensor and its match scope unconditionally without
+    // starting bring-up or finishing verify, so a subsequent verify on the same
+    // open does a fresh bring-up instead of arming the unreadable sensor.
+    kept.sensor_kept.store(true, Relaxed);
+    kept.match_scope_gen.store(1, Relaxed);
+    kept.paused_at_ns.store(1, Relaxed);
+    *kept.match_context.lock() = Some(1);
+    reset(&[], None);
+    MOCK.with(|m| {
+        let mut m = m.borrow_mut();
+        m.unreadable_on_lift = true;
+        m.cancel_on_lift = true;
+    });
+    assert!(!kept.prepare_verify_sensor([0; bio::TOKEN_LEN]));
+    assert!(
+        !kept.sensor_kept.load(Relaxed)
+            && kept.match_context.lock().is_none()
+            && kept.match_scope_gen.load(Relaxed) == 0
+            && kept.paused_at_ns.load(Relaxed) == 0
+    );
+    MOCK.with(|m| assert_eq!((m.borrow().attempts, m.borrow().off, m.borrow().finished), (0, 1, 0)));
+    reset(&[], None);
+    MOCK.with(|m| m.borrow_mut().unreadable_on_lift = true);
+    assert!(kept.prepare_verify_sensor([0; bio::TOKEN_LEN]));
+    assert!(kept.sensor_kept.load(Relaxed));
+    MOCK.with(|m| assert_eq!((m.borrow().attempts, m.borrow().off, m.borrow().finished), (1, 0, 0)));
+    kept.sensor_kept.store(true, Relaxed);
+    kept.match_scope_gen.store(1, Relaxed);
+    kept.paused_at_ns.store(1, Relaxed);
+    *kept.match_context.lock() = Some(1);
+    reset(&[], None);
     MOCK.with(|m| m.borrow_mut().cancel_on_scope_close = true);
     assert!(!kept.prepare_enrolment_sensor());
     assert!(!kept.sensor_kept.load(Relaxed) && kept.match_context.lock().is_none());
@@ -355,7 +414,8 @@ class VerifyBringupTest(unittest.TestCase):
             'bring_sensor_online_retrying', 'attach_bring_sensor_online',
             'attach_complete', 'bringup_may_continue', 'verify_wanted')]
         self.assertTrue(all(methods))
-        adapters = (item(source, '#[derive(Clone, Copy, PartialEq, Eq)]\nenum Bringup {')
+        adapters = (item(source, '#[derive(Clone, Copy, PartialEq, Eq, Debug)]\nenum LiftWait {')
+                    + '\n' + item(source, '#[derive(Clone, Copy, PartialEq, Eq)]\nenum Bringup {')
                     + '\n' + item(source, 'struct BringupAttempts<')
                     + '\n' + item(source, 'impl<W: Fn() -> bool> registration::Attempts')
                     + '\n' + item(source, 'struct SensorAuthentication<')
@@ -376,6 +436,10 @@ class VerifyBringupTest(unittest.TestCase):
         self.assertTrue(all(methods))
         post_enum = item(source, '#[derive(Clone, Copy, PartialEq, Eq, Debug)]\nenum PostCaptureSensor {')
         post_fn = item(source, 'fn post_capture_sensor(')
+        lift_wait_enum = item(source, '#[derive(Clone, Copy, PartialEq, Eq, Debug)]\nenum LiftWait {')
+        lift_poll_enum = item(source, '#[derive(Clone, Copy, PartialEq, Eq, Debug)]\nenum LiftPoll {')
+        lift_classify = item(source, 'fn classify_lift_status(')
+        silent_const = re.search(r'^const LIFT_SILENT_WAIT_MS: .*;', source, re.M).group(0)
         prelude = r'''
 #![allow(dead_code, unused_variables, unused_imports)]
 use std::cell::RefCell;
@@ -388,7 +452,7 @@ macro_rules! dev_info_ratelimited { ($($args:tt)*) => {} }
 macro_rules! dev_dbg { ($($args:tt)*) => {} }
 
 const LIFT_WAIT_MS: u32 = 60_000;
-const LIFT_IRQ_WAIT_MS: u32 = 250;
+const LIFT_IRQ_WAIT_MS: u32 = 20;
 const PATCH_POLL_MS: u32 = 20;
 const PATCH_POLL_ATTEMPTS: u32 = 250;
 
@@ -439,8 +503,16 @@ mod sensor {
     #[derive(Clone, Copy)]
     pub struct Status { pub state: u8, pub raw: [u8; STATUS_LEN] }
     impl Status {
-        pub fn new(state: u8) -> Self { Self { state, raw: [state; STATUS_LEN] } }
-        pub fn finger_off(&self) -> bool { matches!(self.state, STATE_IDLE | STATE_ARMED) }
+        pub fn new(state: u8) -> Self {
+            let mut raw = [state; STATUS_LEN];
+            raw[1] = 0x0c;
+            Self { state, raw }
+        }
+        pub fn silent() -> Self { Self { state: STATE_IDLE, raw: [0; STATUS_LEN] } }
+        pub fn is_silent(&self) -> bool { self.raw.iter().all(|&b| b == 0) }
+        pub fn finger_off(&self) -> bool {
+            !self.is_silent() && matches!(self.state, STATE_IDLE | STATE_ARMED)
+        }
         pub fn available(&self) -> Option<u32> { None }
     }
     pub fn irq_available() -> bool { true }
@@ -525,7 +597,7 @@ fn main() {
         ..State::default()
     });
     let held = Driver::new(1);
-    assert!(held.await_finger_lift(c"verify"));
+    assert_eq!(held.await_finger_lift(c"verify"), LiftWait::Ready);
     assert_eq!(held.paused_at_ns.load(Relaxed), 0);
     STATE.with(|s| {
         let s = s.borrow();
@@ -547,9 +619,72 @@ fn main() {
         assert_eq!(s.idles, 1);
         assert_eq!(s.clock_ms, u64::from(PATCH_POLL_ATTEMPTS) * u64::from(PATCH_POLL_MS));
     });
+
+    // A single silent (all-zero) status read is retried without emitting
+    // Guidance::Lift, and a genuine lift that follows succeeds normally.
+    STATE.with(|s| *s.borrow_mut() = State {
+        statuses: VecDeque::from([
+            Ok(Status::silent()),
+            Ok(Status::new(STATE_IDLE)),
+        ]),
+        ..State::default()
+    });
+    let glitch = Driver::new(1);
+    assert_eq!(glitch.await_finger_lift(c"verify"), LiftWait::Ready);
+    assert_eq!(glitch.paused_at_ns.load(Relaxed), 0);
+    STATE.with(|s| {
+        let s = s.borrow();
+        assert_eq!(s.guided, 0);
+        assert_eq!(s.idles, 0);
+        assert_eq!(s.clock_ms, u64::from(LIFT_IRQ_WAIT_MS));
+    });
+
+    // A persistently silent sensor exits await_finger_lift() after
+    // LIFT_SILENT_WAIT_MS (~100 ms) as LiftWait::Unreadable instead of
+    // holding Guidance::Lift for 60 s or arming capture.
+    STATE.with(|s| *s.borrow_mut() = State {
+        statuses: VecDeque::from(vec![Ok(Status::silent()); 32]),
+        ..State::default()
+    });
+    let dead = Driver::new(1);
+    assert_eq!(dead.await_finger_lift(c"verify"), LiftWait::Unreadable);
+    assert_eq!(dead.paused_at_ns.load(Relaxed), 0);
+    STATE.with(|s| {
+        let s = s.borrow();
+        assert_eq!(s.guided, 0);
+        assert_eq!(s.idles, 0);
+        assert_eq!(s.clock_ms, u64::from(LIFT_SILENT_WAIT_MS));
+    });
+
+    // await_sensor_state(STATE_IDLE) ignores silent (all-zero) status reads
+    // rather than mistaking state == 0 for a genuinely idle sensor.
+    STATE.with(|s| *s.borrow_mut() = State {
+        statuses: VecDeque::from([
+            Ok(Status::silent()),
+            Ok(Status::silent()),
+            Ok(Status::new(STATE_IDLE)),
+        ]),
+        ..State::default()
+    });
+    assert!(dead.await_sensor_state(STATE_IDLE, c"idle"));
+    STATE.with(|s| assert_eq!(s.borrow().clock_ms, 2 * u64::from(PATCH_POLL_MS)));
+
+    STATE.with(|s| *s.borrow_mut() = State {
+        statuses: VecDeque::from(vec![Ok(Status::silent()); PATCH_POLL_ATTEMPTS as usize]),
+        ..State::default()
+    });
+    assert!(!dead.await_sensor_state(STATE_IDLE, c"idle"));
+    STATE.with(|s| {
+        assert_eq!(s.borrow().clock_ms, u64::from(PATCH_POLL_ATTEMPTS) * u64::from(PATCH_POLL_MS));
+    });
 }
 '''
-        program = prelude + '\n'.join(methods) + main + '\n' + post_enum + '\n' + post_fn + '\n'
+        program = (
+            prelude + '\n'.join(methods) + main + '\n'
+            + post_enum + '\n' + post_fn + '\n'
+            + lift_wait_enum + '\n' + silent_const + '\n'
+            + lift_poll_enum + '\n' + lift_classify + '\n'
+        )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'test.rs').write_text(program)
