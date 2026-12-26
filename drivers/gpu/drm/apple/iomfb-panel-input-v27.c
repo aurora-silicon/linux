@@ -263,6 +263,8 @@ void dcp_panel_trc_retire(struct apple_dcp *dcp, bool shown)
 		if (t->sent_primary) {
 			t->shown_space = t->sent_space;
 			t->shown_epoch = t->epoch;
+			if (t->shown_space && READ_ONCE(dcp->panel_input_blocked))
+				WRITE_ONCE(dcp->panel_input_blocked, false);
 			if (!t->recheck && t->shown_space == t->target)
 				t->wait_primary = false;
 		}
@@ -712,6 +714,24 @@ int dcp_panel_trc_init(struct apple_dcp *dcp, bool edr)
 	return 0;
 }
 
+/*
+ * The connector's input convention is immutable. Do not overwrite a
+ * foreign program or silently reinterpret PQ. Request one modeset, then
+ * wait for a primary to reach the panel before reporting another loss.
+ */
+static void panel_trc_conflict(struct apple_dcp *dcp)
+{
+	struct apple_connector *panel = dcp->fixed_connector;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (panel && panel == dcp->connector && dcp_panel_trc_can_submit(dcp) &&
+	    !READ_ONCE(dcp->panel_input_blocked)) {
+		WRITE_ONCE(dcp->panel_input_blocked, true);
+		dcp_route_failure_notify(panel);
+	}
+	panel_trc_finish(dcp, -EBUSY);
+}
+
 static void panel_trc_read_done(struct apple_dcp *dcp, void *out, void *cookie)
 {
 	const struct dcp_iomfb_get_block_resp *resp = out;
@@ -725,7 +745,7 @@ static void panel_trc_read_done(struct apple_dcp *dcp, void *out, void *cookie)
 	}
 	if (panel_trc_checking_peers(t)) {
 		if (!panel_peer_neutral(t, resp->data)) {
-			panel_trc_finish(dcp, -EBUSY);
+			panel_trc_conflict(dcp);
 			return;
 		}
 		t->checked++;
@@ -755,7 +775,7 @@ static void panel_trc_read_done(struct apple_dcp *dcp, void *out, void *cookie)
 	} else if (panel_slot_matches(t, t->attempted[slot], resp->data)) {
 		t->applied[slot] = t->attempted[slot];
 	} else if (!panel_slot_matches(t, t->applied[slot], resp->data)) {
-		panel_trc_finish(dcp, -EBUSY);
+		panel_trc_conflict(dcp);
 		return;
 	}
 	t->attempted[slot] = 0;

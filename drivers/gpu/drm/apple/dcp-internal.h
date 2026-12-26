@@ -1486,6 +1486,8 @@ struct apple_dcp {
 	atomic_t panel_curve_epoch;
 	atomic_t panel_curve_session;
 	struct dcp_panel_trc *panel_trc;
+	/* A foreign colour program prevented the fixed panel from accepting a primary. */
+	bool panel_input_blocked;
 	/*
 	 * dcp_set_pq_curves() wrote output curves that the next mode set has
 	 * to clear.  Kept over power off, sleep and firmware restarts:
@@ -2275,6 +2277,13 @@ static inline void dcp_panel_curve_reset(struct apple_dcp *dcp)
 {
 	WRITE_ONCE(dcp->panel_curve_checked, false);
 	atomic_inc(&dcp->panel_curve_epoch);
+}
+
+/* A successful modeset gives a blocked input program a new ownership check. */
+static inline void dcp_panel_input_modeset(struct apple_dcp *dcp)
+{
+	if (READ_ONCE(dcp->panel_input_blocked) && dcp->connector == dcp->fixed_connector)
+		dcp_panel_curve_reset(dcp);
 }
 
 /* A fresh firmware session has no host-owned layer curves. */

@@ -3061,6 +3061,42 @@ static void v27_trc_contrast_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
 }
 
+static void v27_trc_busy_notify_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_trc_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct apple_connector *con = dcp->connector;
+
+	dcp->fixed_connector = con;
+	INIT_WORK(&con->hotplug_wq, v27_edr_test_noop_tick);
+	w->active_contrast = true;
+	v27_trc_present(test, w, true, -EBUSY);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_TRUE(test, dcp->panel_input_blocked);
+	KUNIT_EXPECT_NE(test, atomic_xchg(&con->hotplug_reasons, 0), 0);
+
+	/* A modeset can recheck ownership, but must not trigger another modeset. */
+	dcp_panel_input_modeset(dcp);
+	v27_trc_present(test, w, true, -EBUSY);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&con->hotplug_reasons), 0);
+	KUNIT_EXPECT_EQ(test, w->contrast_reads, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_calls + w->matrix_writes + w->starts, 0U);
+
+	/* Only a displayed primary ends this incident. */
+	w->active_contrast = false;
+	dcp_panel_input_modeset(dcp);
+	v27_trc_present(test, w, true, 0);
+	KUNIT_EXPECT_TRUE(test, dcp->panel_input_blocked);
+	v27_trc_complete(w, 1, 1, true);
+	KUNIT_EXPECT_FALSE(test, dcp->panel_input_blocked);
+	dcp_panel_curve_reset(dcp);
+	w->occupied_peer = 1;
+	v27_trc_present(test, w, true, -EBUSY);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_NE(test, atomic_read(&con->hotplug_reasons), 0);
+}
+
 static void v27_trc_peer_test(struct kunit *test)
 {
 	struct v27_panel_curve_wire *w = v27_trc_init(test);
@@ -5606,6 +5642,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_trc_probe_test),
 	KUNIT_CASE(v27_trc_probe_timeout_test),
 	KUNIT_CASE(v27_trc_contrast_test),
+	KUNIT_CASE(v27_trc_busy_notify_test),
 	KUNIT_CASE(v27_trc_peer_test),
 	KUNIT_CASE(v27_trc_peer_matrix_test),
 	KUNIT_CASE(v27_trc_peer_identity_test),

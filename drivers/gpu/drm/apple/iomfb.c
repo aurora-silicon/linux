@@ -4195,6 +4195,27 @@ static bool dcp_hotplug_mark_bad(struct apple_dcp *dcp, struct apple_connector *
 	return retrain;
 }
 
+/*
+ * A valid timing can still lose the panel input path after atomic check.
+ * The commit which recovers it or detaches the CRTC may have run while
+ * this work waited for the connection lock.
+ */
+static void dcp_panel_check_link(struct apple_dcp *dcp, struct apple_connector *panel)
+{
+	struct drm_connector *conn = &panel->base;
+	struct drm_modeset_lock *lock = &conn->dev->mode_config.connection_mutex;
+
+	if (panel != dcp->fixed_connector || dcp->fixed_connector_type != DRM_MODE_CONNECTOR_eDP)
+		return;
+
+	drm_modeset_lock(lock, NULL);
+	if (conn->state && conn->state->crtc && READ_ONCE(dcp->connector) == panel &&
+	    READ_ONCE(dcp->mode_state.valid) && !READ_ONCE(dcp->mode_state.changing) &&
+	    READ_ONCE(panel->connected) && READ_ONCE(dcp->panel_input_blocked))
+		conn->state->link_status = DRM_LINK_STATUS_BAD;
+	drm_modeset_unlock(lock);
+}
+
 void dcp_hotplug(struct work_struct *work)
 {
 	struct apple_connector *connector;
@@ -4279,6 +4300,9 @@ void dcp_hotplug(struct work_struct *work)
 	} else {
 		connected = READ_ONCE(connector->connected);
 	}
+
+	if ((reasons & DCP_HOTPLUG_ROUTE_FAILURE) && connected)
+		dcp_panel_check_link(dcp, connector);
 
 	/*
 	 * DCP defers link training until we set a display mode. But we set
@@ -8009,6 +8033,7 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 		WRITE_ONCE(dcp->hdmi_link_settled, true);
 		WRITE_ONCE(dcp->hdmi_hpd_dropped, false);
 		WRITE_ONCE(dcp->hdmi_hpd_retrain, false);
+		dcp_panel_input_modeset(dcp);
 		if (dcp->output_edr)
 			dcp_panel_clear_layer0_curve(dcp);
 	}

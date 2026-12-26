@@ -142,6 +142,12 @@ swap ID. A return to SDR selects sRGB decoding and the new primaries.
 A failed or dropped frame cannot replace the previous displayed state.
 A change of display generation requires inspection before reuse.
 
+If another colour program prevents a primary from being displayed after
+registration, the driver leaves that program intact. It reports a bad
+link and sends a hotplug event for the active panel. A successful modeset
+allows a fresh check of the colour stages. To avoid a modeset loop, the
+driver reports the conflict only once until a primary is displayed.
+
 Read-only verification
 ----------------------
 
