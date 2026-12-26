@@ -478,19 +478,32 @@ int radeon_gem_set_domain_ioctl(struct drm_device *dev, void *data,
 	return r;
 }
 
-int radeon_mode_dumb_mmap(struct drm_file *filp,
-			  struct drm_device *dev,
-			  uint32_t handle, uint64_t *offset_p)
+static int radeon_gem_mmap_offset(struct drm_file *filp,
+				  struct drm_device *dev,
+				  u32 handle, u64 *offset_p,
+				  bool dumb)
 {
+	struct radeon_device *rdev = dev->dev_private;
 	struct drm_gem_object *gobj;
 	struct radeon_bo *robj;
 
 	gobj = drm_gem_object_lookup(filp, handle);
-	if (gobj == NULL) {
+	if (!gobj)
 		return -ENOENT;
-	}
 	robj = gem_to_radeon_bo(gobj);
 	if (radeon_ttm_tt_has_userptr(robj->rdev, robj->tbo.ttm)) {
+		drm_gem_object_put(gobj);
+		return -EPERM;
+	}
+	/*
+	 * Behind a non-posted VRAM BAR, a CPU fault on a VRAM-pinned scanout
+	 * BO fails with VM_FAULT_SIGBUS. Because radeon always pins CRTC
+	 * scanout framebuffers in VRAM, refuse userspace dumb-buffer mmaps so
+	 * clients like plymouth skip this card cleanly instead of crashing
+	 * with SIGBUS.
+	 */
+	if (dumb &&
+	    (pci_resource_flags(rdev->pdev, 0) & IORESOURCE_MEM_NONPOSTED)) {
 		drm_gem_object_put(gobj);
 		return -EPERM;
 	}
@@ -499,12 +512,20 @@ int radeon_mode_dumb_mmap(struct drm_file *filp,
 	return 0;
 }
 
+int radeon_mode_dumb_mmap(struct drm_file *filp,
+			  struct drm_device *dev,
+			  uint32_t handle, uint64_t *offset_p)
+{
+	return radeon_gem_mmap_offset(filp, dev, handle, offset_p, true);
+}
+
 int radeon_gem_mmap_ioctl(struct drm_device *dev, void *data,
 			  struct drm_file *filp)
 {
 	struct drm_radeon_gem_mmap *args = data;
 
-	return radeon_mode_dumb_mmap(filp, dev, args->handle, &args->addr_ptr);
+	return radeon_gem_mmap_offset(filp, dev, args->handle,
+				      &args->addr_ptr, false);
 }
 
 int radeon_gem_busy_ioctl(struct drm_device *dev, void *data,

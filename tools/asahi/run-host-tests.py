@@ -140,6 +140,10 @@ ASAHI_TESTS = {
     'amdgpu-vm-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-subpage-offset', 'drop-spanned-contiguity',
                                    'drop-rom-nonposted'), out()),
+    'radeon-nonposted-dumb-mmap-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-nonposted-dumb-refusal',
+                                   'refuse-all-gem-mmaps',
+                                   'leak-gobj-ref'), out()),
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'g16-restart-budget-tests.py': [(out(), PASS)] + mutations(
