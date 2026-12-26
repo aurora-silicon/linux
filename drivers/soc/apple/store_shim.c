@@ -80,12 +80,13 @@ void *sep_store_open_trunc(const char *path)
 	return open_as_kernel(path, O_RDWR | O_CREAT | O_TRUNC | O_LARGEFILE, 0600);
 }
 
-/* Admission check only: never create or truncate an existing record. */
+/*
+ * Opens an existing file for writing in place, returning an error pointer on
+ * failure: never creates or truncates a record.
+ */
 void *sep_store_open_writable_existing(const char *path)
 {
-	struct file *f = open_as_kernel(path, O_WRONLY | O_LARGEFILE, 0);
-
-	return IS_ERR(f) ? NULL : f;
+	return open_as_kernel(path, O_WRONLY | O_LARGEFILE, 0);
 }
 
 /*

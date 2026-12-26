@@ -80,11 +80,12 @@ impl StoreFile {
     }
 
     pub(crate) fn open_writable_existing(path: &CStr) -> Result<StoreFile> {
-        // SAFETY: `path` is NUL-terminated; this open cannot create or truncate.
-        let handle = unsafe { sep_store_open_writable_existing(path.as_char_ptr()) };
-        if handle.is_null() {
-            return Err(EROFS);
-        }
+        // SAFETY: `path` is NUL-terminated; this open cannot create or
+        // truncate. The shim returns a live file or an error pointer, as
+        // required by `from_err_ptr`.
+        let handle = unsafe {
+            kernel::error::from_err_ptr(sep_store_open_writable_existing(path.as_char_ptr()))?
+        };
         Ok(StoreFile { handle })
     }
 

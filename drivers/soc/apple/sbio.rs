@@ -597,6 +597,432 @@ fn admissible_orphan_target(
     Ok(())
 }
 
+/// What to tell the user when the stored identity keybag did not recover.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RecoverAdvice {
+    /// The record names `recorded`, a store this boot does not speak though
+    /// the SoC has a profile for it, and the probe hit a read error on the
+    /// record: a boot whose probe reads it selects that store.
+    Reboot { recorded: u32 },
+    /// As [`Self::Reboot`], but the probe found no record file: most likely
+    /// the store was not mounted when the driver probed. If it recurs, the
+    /// load order must change.
+    ProbeBeforeStore { recorded: u32 },
+    /// As [`Self::Reboot`], but the probe ran in the key-store-only initrd,
+    /// whose copy of the record (if it has one) did not name that store. The
+    /// initrd must be rebuilt.
+    StaleInitrdCopy { recorded: u32 },
+    /// As [`Self::Reboot`], but the probe read a record that did not name
+    /// that store: most likely the record changed since probe (or probe read
+    /// a different file at the same path).
+    RecordChangedSinceProbe { recorded: u32 },
+    /// The record names `recorded`, a key store the SoC has no profile for.
+    NoProfile { recorded: u32 },
+    /// Nothing usable came back from the enclave: nothing is known about the
+    /// bag yet. Not failed, so the advice says when to stop rebooting.
+    NoAnswer,
+    /// The key-store-only initrd's copy of the bag was refused, or could not
+    /// be sent: the copy may be older than the root's, so it is suspect
+    /// first. Not failed; the advice says what to do if a rebuilt initrd
+    /// does the same.
+    InitrdCopyRefused,
+    /// The stored record cannot be turned into a request: a defect of the
+    /// record, not a missing answer.
+    BadRecord,
+    /// The record chose this boot's profile over the detected one, and the
+    /// enclave refused the bag with it.
+    RecordedStoreRefused,
+    /// An unrecorded bag the 13.5 store made, refused by the variant-5 store:
+    /// an M2 Pro/Max enrolled on 26.2 or earlier, then updated.
+    MadeBySepos13,
+    /// The 13.5 store on a warm-registration Mac refused a bag whose UUID was
+    /// read back (the #7798 fallback, or the variant-5 store): worth a report.
+    ReportFallback,
+    /// The enclave refused the bag, and there is nothing more specific to
+    /// say: a failed keybag.
+    NoSpecificAdvice,
+}
+
+impl RecoverAdvice {
+    /// Whether the keybag is reported failed, which lets `--reset-touchid`
+    /// run without `--force`: only when the enclave refused the bag, or no
+    /// profile can speak to it; not when the bag is intact and the cause is
+    /// elsewhere, when nothing is known yet, or when the key-store-only
+    /// initrd's copy is suspect first.
+    pub(crate) fn keybag_failed(self) -> bool {
+        match self {
+            Self::Reboot { .. }
+            | Self::ProbeBeforeStore { .. }
+            | Self::StaleInitrdCopy { .. }
+            | Self::RecordChangedSinceProbe { .. }
+            | Self::NoAnswer
+            | Self::InitrdCopyRefused => false,
+            Self::NoProfile { .. }
+            | Self::BadRecord
+            | Self::RecordedStoreRefused
+            | Self::MadeBySepos13
+            | Self::ReportFallback
+            | Self::NoSpecificAdvice => true,
+        }
+    }
+}
+
+/// What probe and this boot know when the stored identity keybag did not
+/// recover; built by `SepData::recover_context`.
+pub(crate) struct RecoverContext {
+    pub(crate) profile: &'static profile::PlatformProfile,
+    pub(crate) key_store_from_record: bool,
+    pub(crate) at_probe: profile::RecordAtProbe,
+    pub(crate) probed_keystore_only: bool,
+    /// This load read the key-store-only initrd's copy of the record: until
+    /// attach, not probe (`probed_keystore_only` stays set after attach).
+    pub(crate) loading_initrd_copy: bool,
+}
+
+pub(crate) fn recover_failure_advice(
+    cx: &RecoverContext,
+    failure: crate::sks::RecoverFailure,
+    provenance: keybag::UuidProvenance,
+) -> RecoverAdvice {
+    use crate::sks::RecoverFailure;
+    let profile = cx.profile;
+    match failure {
+        RecoverFailure::OtherKeyStore { recorded } => {
+            if profile::for_key_store_variant(profile, recorded).is_none() {
+                RecoverAdvice::NoProfile { recorded }
+            } else if cx.probed_keystore_only {
+                RecoverAdvice::StaleInitrdCopy { recorded }
+            } else {
+                match cx.at_probe {
+                    profile::RecordAtProbe::Unreadable => RecoverAdvice::Reboot { recorded },
+                    profile::RecordAtProbe::Absent => RecoverAdvice::ProbeBeforeStore { recorded },
+                    profile::RecordAtProbe::Unrecorded | profile::RecordAtProbe::Recorded(_) => {
+                        RecoverAdvice::RecordChangedSinceProbe { recorded }
+                    }
+                }
+            }
+        }
+        RecoverFailure::Inconclusive => RecoverAdvice::NoAnswer,
+        // The key-store-only initrd loads its own copy, which may predate a
+        // reset and new enrolment on the root.
+        RecoverFailure::Refused | RecoverFailure::BadRecord if cx.loading_initrd_copy => {
+            RecoverAdvice::InitrdCopyRefused
+        }
+        RecoverFailure::BadRecord => RecoverAdvice::BadRecord,
+        RecoverFailure::Refused if cx.key_store_from_record => RecoverAdvice::RecordedStoreRefused,
+        // Only the 13.5 key store records the UUID it generated.
+        RecoverFailure::Refused
+            if profile.key_store == profile::KeyStore::Variant5
+                && provenance == keybag::UuidProvenance::AsGenerated =>
+        {
+            RecoverAdvice::MadeBySepos13
+        }
+        // On a warm-registration Mac the UUID read back from the bag is
+        // recorded by the variant-5 key store, and by the 13.5 one only after
+        // it refused to keep a bag (see crate::identity_create).
+        RecoverFailure::Refused
+            if matches!(profile.key_store, profile::KeyStore::Sepos13 { .. })
+                && profile.bootstrap == profile::Bootstrap::WarmRegister
+                && provenance == keybag::UuidProvenance::ReadBackFromBag =>
+        {
+            RecoverAdvice::ReportFallback
+        }
+        RecoverFailure::Refused => RecoverAdvice::NoSpecificAdvice,
+    }
+}
+
+/// What to tell the user when key-store endpoint init failed. "The record
+/// chose the store" means the record chose a sibling profile over the
+/// detected one (`key_store_from_record`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EndpointInitAdvice {
+    /// The record chose the store, and the enclave refused its init: most
+    /// likely the system firmware changed since the bag's key store was
+    /// recorded, so the keybag is beyond this Mac. Reported failed.
+    StartOver,
+    /// The record chose the store, but probe read it in the key-store-only
+    /// initrd, whose copy may be older than the root's: whether init was
+    /// refused or silent, the copy, not the enclave, is suspect first, so
+    /// rebuild the initrd. Not failed; the advice says what to do if a
+    /// rebuilt initrd does the same.
+    RebuildInitrd,
+    /// The record chose the store, and nothing usable came back: reboot
+    /// first. Not failed; the advice says what to do if it recurs.
+    RebootFirst,
+    /// The detected profile's store: nothing is said about the keybag.
+    NoExtraAdvice,
+}
+
+impl EndpointInitAdvice {
+    /// Whether the keybag is reported failed, as [`RecoverAdvice::keybag_failed`].
+    pub(crate) fn keybag_failed(self) -> bool {
+        match self {
+            Self::StartOver => true,
+            Self::RebuildInitrd | Self::RebootFirst | Self::NoExtraAdvice => false,
+        }
+    }
+}
+
+/// Picks the advice for a failed endpoint init: nothing about the keybag
+/// unless the record chose the store; then rebuild the initrd if probe ran in
+/// it, else start over on a refusal and reboot first on silence.
+pub(crate) fn endpoint_init_advice(
+    cx: &RecoverContext,
+    failure: crate::sks::EndpointInitFailure,
+) -> EndpointInitAdvice {
+    use crate::sks::EndpointInitFailure;
+    if !cx.key_store_from_record {
+        return EndpointInitAdvice::NoExtraAdvice;
+    }
+    if cx.probed_keystore_only {
+        return EndpointInitAdvice::RebuildInitrd;
+    }
+    match failure {
+        EndpointInitFailure::Refused => EndpointInitAdvice::StartOver,
+        EndpointInitFailure::Inconclusive => EndpointInitAdvice::RebootFirst,
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_recover_failure_advice)]
+mod recover_advice_tests {
+    use super::RecoverAdvice::*;
+    use super::*;
+    use crate::keybag::UuidProvenance::{AsGenerated, ReadBackFromBag};
+    use crate::profile::RecordAtProbe::{self, Absent, Recorded, Unreadable, Unrecorded};
+    use crate::profile::{T6000, T6020, T6020_SEPOS13, T8103};
+    use crate::sks::EndpointInitFailure;
+    use crate::sks::RecoverFailure::{self, BadRecord as Unsendable, Inconclusive, Refused};
+
+    fn cx(
+        profile: &'static profile::PlatformProfile,
+        from_record: bool,
+        at_probe: RecordAtProbe,
+        keystore_only: bool,
+    ) -> RecoverContext {
+        RecoverContext {
+            profile,
+            key_store_from_record: from_record,
+            at_probe,
+            probed_keystore_only: keystore_only,
+            loading_initrd_copy: keystore_only,
+        }
+    }
+
+    fn other(recorded: u32) -> RecoverFailure {
+        RecoverFailure::OtherKeyStore { recorded }
+    }
+
+    #[test]
+    fn a_good_record_the_probe_missed_names_the_cause() {
+        // A 13.5 bag on an updated M2 Pro/Max, whose record the probe missed.
+        let advice = |at_probe, ko| {
+            recover_failure_advice(&cx(&T6020, false, at_probe, ko), other(2), AsGenerated)
+        };
+        assert_eq!(advice(Unreadable, false), Reboot { recorded: 2 });
+        assert_eq!(advice(Absent, false), ProbeBeforeStore { recorded: 2 });
+        assert_eq!(advice(Unrecorded, false), RecordChangedSinceProbe { recorded: 2 });
+        assert_eq!(advice(Recorded(5), false), RecordChangedSinceProbe { recorded: 2 });
+        // The initrd's copy predates the record, whatever probe saw of it.
+        for at_probe in [Unrecorded, Absent, Unreadable, Recorded(5)] {
+            assert_eq!(advice(at_probe, true), StaleInitrdCopy { recorded: 2 });
+        }
+        // None of these is a failed keybag: the bag is intact.
+        for at_probe in [Unreadable, Absent, Unrecorded, Recorded(5)] {
+            for ko in [false, true] {
+                assert!(!advice(at_probe, ko).keybag_failed());
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_without_a_profile_says_start_over() {
+        for p in [&T8103, &T6000] {
+            // Even in the key-store-only initrd: no profile speaks it anywhere.
+            for ko in [false, true] {
+                let advice = recover_failure_advice(
+                    &cx(p, false, Recorded(5), ko),
+                    other(5),
+                    ReadBackFromBag,
+                );
+                assert_eq!(advice, NoProfile { recorded: 5 });
+                assert!(advice.keybag_failed());
+            }
+        }
+    }
+
+    #[test]
+    fn a_switched_profile_refused_says_start_over() {
+        // The record moved an updated M2 Pro/Max back to the 13.5 store, and
+        // the enclave refused the bag with it.
+        let refused = recover_failure_advice(
+            &cx(&T6020_SEPOS13, true, Recorded(2), false),
+            Refused,
+            AsGenerated,
+        );
+        assert_eq!(refused, RecordedStoreRefused);
+        assert!(refused.keybag_failed());
+        // Either direction of firmware change.
+        assert_eq!(
+            recover_failure_advice(
+                &cx(&T6020, true, Recorded(5), false),
+                Refused,
+                ReadBackFromBag
+            ),
+            RecordedStoreRefused
+        );
+    }
+
+    #[test]
+    fn no_answer_is_never_a_failed_keybag() {
+        for (p, from_record, at_probe) in [
+            (&T6020_SEPOS13, true, Recorded(2)),
+            (&T6020, false, Unrecorded),
+            (&T6020_SEPOS13, false, Unrecorded),
+            (&T8103, false, Recorded(2)),
+        ] {
+            for provenance in [AsGenerated, ReadBackFromBag] {
+                let advice = recover_failure_advice(
+                    &cx(p, from_record, at_probe, false),
+                    Inconclusive,
+                    provenance,
+                );
+                assert_eq!(advice, NoAnswer);
+                assert!(!advice.keybag_failed());
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_unrecorded_bag_keeps_the_earlier_advice() {
+        let advice = |p, provenance| {
+            recover_failure_advice(&cx(p, false, Unrecorded, false), Refused, provenance)
+        };
+        assert_eq!(advice(&T6020, AsGenerated), MadeBySepos13);
+        assert_eq!(advice(&T6020_SEPOS13, ReadBackFromBag), ReportFallback);
+        // A cold-booting M1 Pro/Max has no such report.
+        assert_eq!(advice(&T6000, ReadBackFromBag), NoSpecificAdvice);
+        assert_eq!(advice(&T8103, AsGenerated), NoSpecificAdvice);
+        for a in [MadeBySepos13, ReportFallback, NoSpecificAdvice] {
+            assert!(a.keybag_failed());
+        }
+    }
+
+    #[test]
+    fn a_mismatch_outranks_a_record_chosen_profile() {
+        // These inputs cannot occur together; the order of the checks is the
+        // contract.
+        assert_eq!(
+            recover_failure_advice(&cx(&T6020, true, Unreadable, false), other(2), AsGenerated),
+            Reboot { recorded: 2 }
+        );
+    }
+
+    #[test]
+    fn an_unsendable_record_is_a_failed_keybag() {
+        for (p, from_record, at_probe) in [
+            (&T6020_SEPOS13, true, Recorded(2)),
+            (&T6020, false, Unrecorded),
+            (&T8103, false, Unrecorded),
+        ] {
+            for provenance in [AsGenerated, ReadBackFromBag] {
+                let advice = recover_failure_advice(
+                    &cx(p, from_record, at_probe, false),
+                    Unsendable,
+                    provenance,
+                );
+                assert_eq!(advice, BadRecord);
+                assert!(advice.keybag_failed());
+            }
+        }
+    }
+
+    #[test]
+    fn after_attach_the_roots_bag_is_not_the_initrd_copy() {
+        // Probe ran in the initrd, but attach since switched to the root's
+        // record: a refusal is about the root's bag again.
+        let after_attach = RecoverContext {
+            loading_initrd_copy: false,
+            ..cx(&T6020_SEPOS13, true, Recorded(2), true)
+        };
+        assert_eq!(
+            recover_failure_advice(&after_attach, Refused, AsGenerated),
+            RecordedStoreRefused
+        );
+        let after_attach = RecoverContext {
+            loading_initrd_copy: false,
+            ..cx(&T6020, false, Unrecorded, true)
+        };
+        let advice = recover_failure_advice(&after_attach, Unsendable, AsGenerated);
+        assert_eq!(advice, BadRecord);
+        assert!(advice.keybag_failed());
+    }
+
+    #[test]
+    fn the_initrd_copy_is_suspect_before_the_bag() {
+        // A refused or unsendable copy in the key-store-only initrd may predate
+        // a reset and new enrolment on the root: never a failed keybag.
+        for (p, from_record, at_probe) in [
+            (&T6020_SEPOS13, true, Recorded(2)),
+            (&T6020, false, Unrecorded),
+            (&T6020_SEPOS13, false, Unrecorded),
+            (&T8103, false, Absent),
+        ] {
+            for failure in [Refused, Unsendable] {
+                for provenance in [AsGenerated, ReadBackFromBag] {
+                    let advice = recover_failure_advice(
+                        &cx(p, from_record, at_probe, true),
+                        failure,
+                        provenance,
+                    );
+                    assert_eq!(advice, InitrdCopyRefused);
+                    assert!(!advice.keybag_failed());
+                }
+            }
+        }
+        // No answer stays no answer there too.
+        assert_eq!(
+            recover_failure_advice(
+                &cx(&T6020, false, Unrecorded, true),
+                Inconclusive,
+                AsGenerated
+            ),
+            NoAnswer
+        );
+        // A store no profile speaks outranks it: rebuilding cannot help.
+        assert_eq!(
+            recover_failure_advice(&cx(&T8103, false, Recorded(5), true), other(5), AsGenerated),
+            NoProfile { recorded: 5 }
+        );
+    }
+
+    #[test]
+    fn endpoint_init_failures_follow_the_record() {
+        use EndpointInitAdvice::*;
+        let refused = EndpointInitFailure::Refused;
+        let silent = EndpointInitFailure::Inconclusive;
+        let advice = |from_record, ko, f| {
+            let at_probe = if from_record { Recorded(2) } else { Unrecorded };
+            endpoint_init_advice(&cx(&T6020_SEPOS13, from_record, at_probe, ko), f)
+        };
+        // The detected profile's store: nothing about the keybag.
+        for ko in [false, true] {
+            for f in [refused, silent] {
+                assert_eq!(advice(false, ko, f), NoExtraAdvice);
+            }
+        }
+        assert_eq!(advice(true, false, refused), StartOver);
+        assert_eq!(advice(true, false, silent), RebootFirst);
+        // The initrd's copy may be older than the root's record.
+        assert_eq!(advice(true, true, refused), RebuildInitrd);
+        assert_eq!(advice(true, true, silent), RebuildInitrd);
+        assert!(StartOver.keybag_failed());
+        for a in [RebuildInitrd, RebootFirst, NoExtraAdvice] {
+            assert!(!a.keybag_failed());
+        }
+    }
+}
+
 /// What to tell the user when the enclave refuses the stored enrolment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RefusedAdvice {
@@ -2708,11 +3134,36 @@ impl SepData {
             dev_warn_ratelimited!(self.dev, "bringup: could not enable the key store ({:?}); keybag and ref-key operations are unavailable\n", e);
             return false;
         }
-        if !self.sks_init_endpoint() {
+        if let Err(failure) = self.sks_init_endpoint() {
             dev_err_ratelimited!(
                 self.dev,
                 "bringup: key-store endpoint init failed; the key store stays closed\n"
             );
+            let advice = endpoint_init_advice(&self.recover_context(), failure);
+            match advice {
+                EndpointInitAdvice::StartOver => dev_err_ratelimited!(
+                    self.dev,
+                    "bringup: the identity keybag was made by the key store of {}, which this firmware refused to open, most likely because the system firmware changed since the bag's key store was recorded; start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n",
+                    self.profile.name
+                ),
+                EndpointInitAdvice::RebuildInitrd => dev_err_ratelimited!(
+                    self.dev,
+                    "bringup: the initrd's copy of {} chose the key store of {}, which did not open (refused or silent); the keybag on the root may name another: rebuild the initrd so it carries the current keybag, and do not reset Touch ID; if it recurs after rebuilding the initrd, the system firmware most likely changed: start Touch ID over (install-aurora-sep.sh --reset-touchid --force) and enrol again\n",
+                    keybag::KEYBAG_PATH,
+                    self.profile.name
+                ),
+                EndpointInitAdvice::RebootFirst => dev_err_ratelimited!(
+                    self.dev,
+                    "bringup: the key store of {}, which the identity keybag was made by, gave no usable reply; reboot and try again; if it recurs after a reboot, start Touch ID over (install-aurora-sep.sh --reset-touchid --force) and enrol again\n",
+                    self.profile.name
+                ),
+                EndpointInitAdvice::NoExtraAdvice => {}
+            }
+            // Once a reset removes the record, the next boot uses the
+            // detected store.
+            if advice.keybag_failed() {
+                diag::keybag(diag::Keybag::Failed);
+            }
             return false;
         }
         if self.keystore_user_bags {
@@ -2846,36 +3297,18 @@ impl SepData {
             );
             return Err(ENODEV);
         }
-        let (handle, uuid) = self.sks_recover(&stored).ok_or_else(|| {
+        let (handle, uuid) = self.sks_recover_detailed(&stored).map_err(|failure| {
             dev_err_ratelimited!(
                 self.dev,
                 "Touch ID: the persisted identity keybag did not recover\n"
             );
-            // Only the 13.5 key store records the UUID it generated. An M2
-            // Pro/Max uses it before system firmware 26.3 and variant 5 after.
-            if self.profile.key_store == profile::KeyStore::Variant5
-                && stored.uuid_provenance() == crate::keybag::UuidProvenance::AsGenerated
-            {
-                dev_err_ratelimited!(
-                    self.dev,
-                    "Touch ID: the keybag was made by the 13.5 key store, but this enclave speaks variant 5; if macOS was updated past 26.2, start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n"
-                );
-            }
-            // On a warm-registration Mac the UUID read back from the bag is
-            // recorded by the variant-5 key store, and by the 13.5 one only
-            // after it refused to keep a bag (see crate::identity_create).
-            // Firmware that selects the 13.5 key store for a bag variant 5
-            // made is worth a report.
-            if matches!(self.profile.key_store, profile::KeyStore::Sepos13 { .. })
-                && self.profile.bootstrap == profile::Bootstrap::WarmRegister
-                && stored.uuid_provenance() == crate::keybag::UuidProvenance::ReadBackFromBag
-            {
-                dev_err_ratelimited!(
-                    self.dev,
-                    "Touch ID: failed to load the host-stored keybag (created either by the 13.5 fallback or by the variant-5 key store; if on M2 Pro/Max, please report this with the \"M2 Pro/Max on system firmware\" line)\n"
-                );
-            }
-            diag::keybag(diag::Keybag::Failed);
+            let advice = self.recover_advice(failure, &stored);
+            self.log_recover_failure_advice(advice);
+            diag::keybag(if advice.keybag_failed() {
+                diag::Keybag::Failed
+            } else {
+                diag::Keybag::Unloaded
+            });
             EIO
         })?;
         diag::keybag(diag::Keybag::Present);
@@ -2902,6 +3335,89 @@ impl SepData {
         self.touchid_started.store(true, Relaxed);
         diag::touchid(true);
         Ok(())
+    }
+
+    /// What probe and this boot know, for [`recover_failure_advice`].
+    pub(crate) fn recover_context(&self) -> RecoverContext {
+        // Only a record probe read can choose the profile.
+        debug_assert!(
+            !self.key_store_from_record
+                || matches!(self.keybag_at_probe, profile::RecordAtProbe::Recorded(_))
+        );
+        RecoverContext {
+            profile: self.profile,
+            key_store_from_record: self.key_store_from_record,
+            at_probe: self.keybag_at_probe,
+            probed_keystore_only: self.probed_keystore_only,
+            loading_initrd_copy: self.keystore_only.load(Relaxed),
+        }
+    }
+
+    pub(crate) fn recover_advice(
+        &self,
+        failure: crate::sks::RecoverFailure,
+        stored: &keybag::StoredKeyBag,
+    ) -> RecoverAdvice {
+        recover_failure_advice(&self.recover_context(), failure, stored.uuid_provenance())
+    }
+
+    pub(crate) fn log_recover_failure_advice(&self, advice: RecoverAdvice) {
+        match advice {
+            RecoverAdvice::Reboot { recorded } => dev_err_ratelimited!(
+                self.dev,
+                "identity keybag: it records key-store variant {}, which this boot did not select because the record could not be read when the driver probed; the keybag is intact: reboot, and do not reset Touch ID (if it recurs, find out why the record cannot be read at probe)\n",
+                recorded
+            ),
+            RecoverAdvice::ProbeBeforeStore { recorded } => dev_err_ratelimited!(
+                self.dev,
+                "identity keybag: it records key-store variant {}, but {} was not there when the driver probed, so this boot did not select that store; the keybag is intact: do not reset Touch ID. Most likely /var was not mounted yet: if it recurs, load apple_sep after /var is mounted (the packaged load order does)\n",
+                recorded,
+                keybag::KEYBAG_PATH
+            ),
+            RecoverAdvice::StaleInitrdCopy { recorded } => dev_err_ratelimited!(
+                self.dev,
+                "identity keybag: it records key-store variant {}, but the initrd's copy of {} (if it has one) did not name it, so this boot did not select that store; the keybag is intact: rebuild the initrd so it carries the current keybag, and do not reset Touch ID\n",
+                recorded,
+                keybag::KEYBAG_PATH
+            ),
+            RecoverAdvice::RecordChangedSinceProbe { recorded } => dev_err_ratelimited!(
+                self.dev,
+                "identity keybag: it records key-store variant {}, but the record the driver read at probe did not name it, so most likely the record changed since probe; the keybag is intact: reboot, and do not reset Touch ID\n",
+                recorded
+            ),
+            RecoverAdvice::NoProfile { recorded } => dev_err_ratelimited!(
+                self.dev,
+                "identity keybag: it records key-store variant {}, which {} has no profile for; start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n",
+                recorded,
+                self.profile.name
+            ),
+            RecoverAdvice::NoAnswer => dev_err_ratelimited!(
+                self.dev,
+                "identity keybag: nothing usable came back from the enclave; reboot and try again; if it recurs after a reboot, start Touch ID over (install-aurora-sep.sh --reset-touchid --force) and enrol again\n"
+            ),
+            RecoverAdvice::InitrdCopyRefused => dev_err_ratelimited!(
+                self.dev,
+                "identity keybag: the initrd's copy of the keybag was refused by the enclave, or could not be sent; rebuild the initrd so it carries the current keybag, and do not reset Touch ID; if it recurs after rebuilding, start Touch ID over (install-aurora-sep.sh --reset-touchid --force) and enrol again\n"
+            ),
+            RecoverAdvice::BadRecord => dev_err_ratelimited!(
+                self.dev,
+                "identity keybag: the stored keybag record cannot be sent to the enclave; start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n"
+            ),
+            RecoverAdvice::RecordedStoreRefused => dev_err_ratelimited!(
+                self.dev,
+                "identity keybag: the keybag was made by the key store of {}, which this boot spoke, but the enclave refused it, most likely because the system firmware changed since the bag's key store was recorded; start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n",
+                self.profile.name
+            ),
+            RecoverAdvice::MadeBySepos13 => dev_err_ratelimited!(
+                self.dev,
+                "identity keybag: the keybag was made by the 13.5 key store, but this enclave speaks variant 5; if macOS was updated past 26.2, start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n"
+            ),
+            RecoverAdvice::ReportFallback => dev_err_ratelimited!(
+                self.dev,
+                "identity keybag: failed to load the host-stored keybag (created either by the 13.5 fallback or by the variant-5 key store; if on M2 Pro/Max, please report this with the \"M2 Pro/Max on system firmware\" line)\n"
+            ),
+            RecoverAdvice::NoSpecificAdvice => {}
+        }
     }
 
     // The SCRD credential set up before the Catacomb restore does not survive

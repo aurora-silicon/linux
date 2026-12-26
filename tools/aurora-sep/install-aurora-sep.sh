@@ -4813,7 +4813,11 @@ reset_touchid() {
     timeout --foreground 20 $sudo fprintd-list root >/dev/null 2>&1 || true
     keybag=$(sep_diag keybag)
   fi
-  if [[ $keybag != failed ]]; then
+  if [[ $keybag == unloaded ]]; then
+    ((force)) || die "the Touch ID keybag did not load this boot, but nothing says it is broken (driver reports keybag=unloaded).
+    Follow the identity keybag advice in the kernel log first (reboot, or rebuild the initrd). If it recurs and you mean it, run again with --reset-touchid --force."
+    warn "resetting although the driver reports keybag=unloaded (--force)"
+  elif [[ $keybag != failed ]]; then
     ((force)) || die "the Touch ID keybag is not broken (driver reports keybag=$keybag, touchid=$(sep_diag touchid)).
     A reset would throw away a working keybag. If Touch ID still fails and you mean it, run again with --reset-touchid --force."
     warn "resetting although the driver reports keybag=$keybag (--force)"

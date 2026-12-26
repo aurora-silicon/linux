@@ -67,6 +67,9 @@ const OFF_VERSION: usize = 0x10;
 const OFF_STATE: usize = 0x14;
 const OFF_LEN: usize = 0x18;
 const OFF_CRC: usize = 0x1c;
+/// The key store a committed bag was made by (see [`decode_key_store`]), in
+/// the two bytes after the 16-bit CRC.
+const OFF_KEY_STORE: usize = 0x1e;
 const OFF_UUID: usize = 0x20;
 const OFF_SECRET_LEN: usize = 0x30;
 const HEADER: usize = 0x34;
@@ -75,13 +78,38 @@ static_assert!(OFF_VERSION == MAGIC.len());
 static_assert!(OFF_STATE == OFF_VERSION + 4);
 static_assert!(OFF_LEN == OFF_STATE + 4);
 static_assert!(OFF_CRC == OFF_LEN + 4);
-static_assert!(OFF_UUID == OFF_CRC + 4);
+static_assert!(OFF_KEY_STORE == OFF_CRC + 2);
+static_assert!(OFF_UUID == OFF_KEY_STORE + 2);
 static_assert!(OFF_SECRET_LEN == OFF_UUID + UUID_LEN);
 static_assert!(HEADER == OFF_SECRET_LEN + 4);
 
 pub(crate) const UUID_LEN: usize = 16;
 
 const MAX_WRAPPED: usize = crate::store::MAX_VALUE;
+
+/// The key-store field: the first word of the CREATE_KEYBAG of the profile
+/// whose key store made the bag (2 for 13.5, 5 for variant 5), whatever form
+/// the create that succeeded took, then its bitwise complement; two zero
+/// bytes when it was not recorded (records from earlier drivers). It is
+/// outside the CRC, so earlier drivers, which never read these bytes in a
+/// committed record, still accept it. A pair that is neither is refused.
+fn decode_key_store(field: [u8; 2]) -> Result<Option<u32>> {
+    match field {
+        [0, 0] => Ok(None),
+        [variant, check] if variant != 0 && check == !variant => Ok(Some(u32::from(variant))),
+        _ => Err(EINVAL),
+    }
+}
+
+fn encode_key_store(variant: Option<u32>) -> Result<[u8; 2]> {
+    match variant {
+        None => Ok([0, 0]),
+        Some(variant) => match u8::try_from(variant) {
+            Ok(v) if v != 0 => Ok([v, !v]),
+            _ => Err(EINVAL),
+        },
+    }
+}
 
 /// Proof the host holds no bag; create takes one by value, so it is unreachable
 /// without it and unrepeatable with it.
@@ -107,9 +135,18 @@ pub(crate) struct StoredKeyBag {
     uuid: [u8; UUID_LEN],
     secret: crate::Secret,
     provenance: UuidProvenance,
+    key_store_variant: Option<u32>,
 }
 
 impl StoredKeyBag {
+    /// The key store that made the bag, as the first word of that store's own
+    /// CREATE_KEYBAG (not the form the create took; see
+    /// [`crate::identity_create::recorded_key_store`]), always in 1..=255;
+    /// `None` for a record written before the field was kept.
+    pub(crate) fn key_store_variant(&self) -> Option<u32> {
+        self.key_store_variant
+    }
+
     pub(crate) fn wrapped(&self) -> &[u8] {
         &self.wrapped
     }
@@ -215,6 +252,7 @@ pub(crate) fn read(slot: Slot) -> Result<State> {
         return Err(EINVAL);
     }
     let crc = u16::from_le_bytes([head[OFF_CRC], head[OFF_CRC + 1]]);
+    let key_store_variant = decode_key_store([head[OFF_KEY_STORE], head[OFF_KEY_STORE + 1]])?;
 
     let mut uuid = [0u8; UUID_LEN];
     uuid.copy_from_slice(&head[OFF_UUID..OFF_UUID + UUID_LEN]);
@@ -253,7 +291,22 @@ pub(crate) fn read(slot: Slot) -> Result<State> {
         uuid,
         secret,
         provenance,
+        key_store_variant,
     }))
+}
+
+/// What a probe-time [`read`] of the record says, for fixing the profile (see
+/// [`crate::profile::for_record_at_probe`]).
+pub(crate) fn record_at_probe(read: &Result<State>) -> crate::profile::RecordAtProbe {
+    use crate::profile::RecordAtProbe;
+    match read {
+        Ok(State::Present(stored)) => match stored.key_store_variant {
+            Some(variant) => RecordAtProbe::Recorded(variant),
+            None => RecordAtProbe::Unrecorded,
+        },
+        Ok(State::Absent(_)) => RecordAtProbe::Absent,
+        Err(_) => RecordAtProbe::Unreadable,
+    }
 }
 
 /// An intent's UUID field records Linux's list ([`Unfinished`]): `AXGI`, 1 if
@@ -293,7 +346,7 @@ fn decode_mark(uuid: &[u8; UUID_LEN]) -> Option<Unfinished> {
 
 /// Records the intent, with Linux's list as it is now.
 pub(crate) fn write_intent(slot: Slot, unfinished: Unfinished) -> Result<()> {
-    write_record(slot, STATE_INTENT, &[], &encode_mark(unfinished), &[])
+    write_record(slot, STATE_INTENT, &[], &encode_mark(unfinished), &[], None)
 }
 
 /// Decodes an intent header; an error for anything but one intact intent.
@@ -341,14 +394,17 @@ pub(crate) fn retry_unfinished(slot: Slot, seen: Unfinished) -> Result<NoStoredK
 }
 
 pub(crate) fn mark_refused(slot: Slot) -> Result<()> {
-    write_record(slot, STATE_REFUSED, &[], &[0; UUID_LEN], &[])
+    write_record(slot, STATE_REFUSED, &[], &[0; UUID_LEN], &[], None)
 }
 
+/// Commits a new bag named by the UUID read back from it. `key_store_variant`
+/// names the key store that made it (see [`decode_key_store`]).
 pub(crate) fn write_bag_uuid(
     slot: Slot,
     wrapped: &[u8],
     uuid: &[u8; UUID_LEN],
     secret: &[u8],
+    key_store_variant: u32,
 ) -> Result<()> {
     if wrapped.is_empty() || wrapped.len() > MAX_WRAPPED || secret.len() > MAX_WRAPPED {
         return Err(EINVAL);
@@ -359,16 +415,19 @@ pub(crate) fn write_bag_uuid(
         wrapped,
         uuid,
         secret,
+        Some(key_store_variant),
     )
 }
 
 /// Commits a bag named by the host-generated UUID it was created with: the
 /// 13.5 enclave keeps an identity bag itself and loads it by that UUID.
+/// `key_store_variant` names the key store that made it.
 pub(crate) fn write_generated_uuid(
     slot: Slot,
     wrapped: &[u8],
     uuid: &[u8; UUID_LEN],
     secret: &[u8],
+    key_store_variant: u32,
 ) -> Result<()> {
     if wrapped.is_empty() || wrapped.len() > MAX_WRAPPED || secret.len() > MAX_WRAPPED {
         return Err(EINVAL);
@@ -379,6 +438,7 @@ pub(crate) fn write_generated_uuid(
         wrapped,
         uuid,
         secret,
+        Some(key_store_variant),
     )
 }
 
@@ -403,13 +463,76 @@ pub(crate) fn replace_wrapped(
         // Sepos13 lookup UUID is not the UUID returned by COPY_KEYBAG_UUID.
         return Err(EPERM);
     }
-    write_record(
+    write_with_header(
         slot,
+        &replaced_header(&stored, fresh)?,
+        fresh,
+        stored.secret(),
+    )
+}
+
+/// The header for `stored` with its wrapped bag replaced by `fresh`: same
+/// state, UUID, secret and key-store field.
+fn replaced_header(stored: &StoredKeyBag, fresh: &[u8]) -> Result<[u8; HEADER]> {
+    header(
         stored.uuid_provenance().state(),
         fresh,
         stored.uuid(),
         stored.secret(),
+        stored.key_store_variant(),
     )
+}
+
+/// Records `variant` as the key store of `loaded`, a committed bag written
+/// before the field was kept, once a load with that store has proven it: a
+/// bag made by the 13.5 store on an M2 Pro/Max then stays on it after a
+/// firmware update moves new bags to variant 5.
+///
+/// Only the two field bytes are written, in place. They are outside the CRC,
+/// so the rest of the record stays as it is. This assumes the 512-byte block
+/// that holds both is written whole (a sector on a filesystem that writes in
+/// place, a transaction on a copy-on-write one): an interrupted write then
+/// leaves the old zeros, and the bag loads as before. Were the field torn, it
+/// would decode as damaged and the record would be refused. The record is
+/// checked just before the write: one that is no longer `loaded`, or that
+/// already names a store, is left alone, and the outcome says which. An
+/// error is only ever a real failure to read or write the record (an
+/// intent record reads as `EEXIST`), never one of those outcomes.
+pub(crate) fn record_key_store(
+    slot: Slot,
+    loaded: &StoredKeyBag,
+    variant: u32,
+) -> Result<RecordOutcome> {
+    let field = encode_key_store(Some(variant))?;
+    let current = match read(slot)? {
+        State::Present(current) => current,
+        State::Absent(_) => return Ok(RecordOutcome::Absent),
+    };
+    if current.uuid != loaded.uuid || current.wrapped[..] != loaded.wrapped[..] {
+        return Ok(RecordOutcome::Changed);
+    }
+    if current.key_store_variant.is_some() {
+        return Ok(RecordOutcome::AlreadyRecorded);
+    }
+    static_assert!(OFF_KEY_STORE / 512 == (OFF_KEY_STORE + 1) / 512);
+    let file = shim::StoreFile::open_writable_existing(slot.path())?;
+    file.write_all(OFF_KEY_STORE as u64, &field)?;
+    file.sync()?;
+    Ok(RecordOutcome::Recorded)
+}
+
+/// What [`record_key_store`] did, when it could read and write the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordOutcome {
+    /// The field now names the store.
+    Recorded,
+    /// The record already named a store; it was left alone.
+    AlreadyRecorded,
+    /// The record no longer holds the loaded bag or its UUID; it was left
+    /// alone.
+    Changed,
+    /// There is no record; nothing was created.
+    Absent,
 }
 
 fn write_record(
@@ -418,9 +541,13 @@ fn write_record(
     wrapped: &[u8],
     uuid: &[u8; UUID_LEN],
     secret: &[u8],
+    key_store_variant: Option<u32>,
 ) -> Result<()> {
-    let head = header(state, wrapped, uuid, secret)?;
+    let head = header(state, wrapped, uuid, secret, key_store_variant)?;
+    write_with_header(slot, &head, wrapped, secret)
+}
 
+fn write_with_header(slot: Slot, head: &[u8; HEADER], wrapped: &[u8], secret: &[u8]) -> Result<()> {
     let file = shim::StoreFile::open_trunc(slot.path())?;
     // Body first, then the header that vouches for it: a crash between leaves a
     // bad checksum, which `read` refuses — the safe side.
@@ -430,7 +557,7 @@ fn write_record(
     if !secret.is_empty() {
         file.write_all((HEADER + wrapped.len()) as u64, secret)?;
     }
-    file.write_all(0, &head)?;
+    file.write_all(0, head)?;
     file.sync()
 }
 
@@ -439,6 +566,7 @@ fn header(
     wrapped: &[u8],
     uuid: &[u8; UUID_LEN],
     secret: &[u8],
+    key_store_variant: Option<u32>,
 ) -> Result<[u8; HEADER]> {
     let crc = crc16_ccitt_false(&checksum_input(state, wrapped, uuid, secret)?);
 
@@ -448,6 +576,7 @@ fn header(
     head[OFF_STATE..OFF_STATE + 4].copy_from_slice(&state.to_le_bytes());
     head[OFF_LEN..OFF_LEN + 4].copy_from_slice(&(wrapped.len() as u32).to_le_bytes());
     head[OFF_CRC..OFF_CRC + 2].copy_from_slice(&crc.to_le_bytes());
+    head[OFF_KEY_STORE..OFF_KEY_STORE + 2].copy_from_slice(&encode_key_store(key_store_variant)?);
     head[OFF_UUID..OFF_UUID + UUID_LEN].copy_from_slice(uuid);
     head[OFF_SECRET_LEN..OFF_SECRET_LEN + 4].copy_from_slice(&(secret.len() as u32).to_le_bytes());
     Ok(head)
@@ -459,7 +588,7 @@ mod tests {
     use super::*;
 
     fn intent(unfinished: Unfinished) -> Result<[u8; HEADER]> {
-        header(STATE_INTENT, &[], &encode_mark(unfinished), &[])
+        header(STATE_INTENT, &[], &encode_mark(unfinished), &[], None)
     }
 
     #[test]
@@ -479,7 +608,7 @@ mod tests {
     #[test]
     fn an_earlier_drivers_intent_is_unmarked() -> Result<()> {
         // What drivers before the mark wrote: a zero UUID.
-        let head = header(STATE_INTENT, &[], &[0; UUID_LEN], &[])?;
+        let head = header(STATE_INTENT, &[], &[0; UUID_LEN], &[], None)?;
         assert_eq!(decode_intent(&head), Ok(Unfinished::Unmarked));
         Ok(())
     }
@@ -495,20 +624,20 @@ mod tests {
         let mut other = [0u8; UUID_LEN];
         other[0] = 1;
         assert_eq!(
-            decode_intent(&header(STATE_INTENT, &[], &other, &[])?),
+            decode_intent(&header(STATE_INTENT, &[], &other, &[], None)?),
             Err(EEXIST)
         );
         // An unguarded mark with a length is not one this driver writes.
         let mut odd = encode_mark(Unfinished::Unguarded);
         odd[8] = 1;
         assert_eq!(
-            decode_intent(&header(STATE_INTENT, &[], &odd, &[])?),
+            decode_intent(&header(STATE_INTENT, &[], &odd, &[], None)?),
             Err(EEXIST)
         );
         // Committed and refused records are not intents.
-        let committed = header(STATE_COMMITTED, &[1], &[2; UUID_LEN], &[3])?;
+        let committed = header(STATE_COMMITTED, &[1], &[2; UUID_LEN], &[3], None)?;
         assert_eq!(decode_intent(&committed), Err(EEXIST));
-        let refused = header(STATE_REFUSED, &[], &[0; UUID_LEN], &[])?;
+        let refused = header(STATE_REFUSED, &[], &[0; UUID_LEN], &[], None)?;
         assert_eq!(decode_intent(&refused), Err(EEXIST));
         // Another format.
         let mut magic = good;
@@ -518,5 +647,116 @@ mod tests {
         version[OFF_VERSION] = 1;
         assert_eq!(decode_intent(&version), Err(ENOTSYNC));
         Ok(())
+    }
+
+    fn field(head: &[u8; HEADER]) -> [u8; 2] {
+        [head[OFF_KEY_STORE], head[OFF_KEY_STORE + 1]]
+    }
+
+    #[test]
+    fn key_store_variants_round_trip() -> Result<()> {
+        for variant in [None, Some(2), Some(5), Some(0xff)] {
+            let head = header(
+                STATE_COMMITTED_BAG_UUID,
+                &[1],
+                &[2; UUID_LEN],
+                &[3],
+                variant,
+            )?;
+            assert_eq!(decode_key_store(field(&head)), Ok(variant));
+        }
+        // Not representable in the field.
+        assert_eq!(encode_key_store(Some(0)), Err(EINVAL));
+        assert_eq!(encode_key_store(Some(0x100)), Err(EINVAL));
+        Ok(())
+    }
+
+    #[test]
+    fn an_earlier_drivers_record_has_no_key_store() -> Result<()> {
+        // Earlier drivers left the two bytes after the CRC zero.
+        let head = header(STATE_COMMITTED, &[1], &[2; UUID_LEN], &[3], None)?;
+        assert_eq!(field(&head), [0, 0]);
+        assert_eq!(decode_key_store(field(&head)), Ok(None));
+        Ok(())
+    }
+
+    #[test]
+    fn the_key_store_field_leaves_the_crc_unchanged() -> Result<()> {
+        // Earlier drivers check this CRC and skip the field, so they still
+        // read a record that carries it.
+        let without = header(STATE_COMMITTED, &[1], &[2; UUID_LEN], &[3], None)?;
+        let with = header(STATE_COMMITTED, &[1], &[2; UUID_LEN], &[3], Some(5))?;
+        assert_eq!(without[OFF_CRC..OFF_CRC + 2], with[OFF_CRC..OFF_CRC + 2]);
+        let mut only_field = without;
+        only_field[OFF_KEY_STORE..OFF_KEY_STORE + 2].copy_from_slice(&field(&with));
+        assert_eq!(only_field, with);
+        Ok(())
+    }
+
+    fn stored(key_store_variant: Option<u32>) -> Result<StoredKeyBag> {
+        let mut wrapped = KVec::new();
+        wrapped.extend_from_slice(&[1, 2, 3], GFP_KERNEL)?;
+        let mut secret = KVec::new();
+        secret.extend_from_slice(&[4, 5], GFP_KERNEL)?;
+        Ok(StoredKeyBag {
+            wrapped,
+            uuid: [6; UUID_LEN],
+            secret: crate::Secret(secret),
+            provenance: UuidProvenance::ReadBackFromBag,
+            key_store_variant,
+        })
+    }
+
+    #[test]
+    fn probe_reads_the_record_as_it_stands() -> Result<()> {
+        use crate::profile::RecordAtProbe;
+        let seen = |read: Result<State>| record_at_probe(&read);
+        assert_eq!(
+            seen(Ok(State::Present(stored(Some(2))?))),
+            RecordAtProbe::Recorded(2)
+        );
+        assert_eq!(
+            seen(Ok(State::Present(stored(None)?))),
+            RecordAtProbe::Unrecorded
+        );
+        assert_eq!(
+            seen(Ok(State::Absent(NoStoredKeyBag::for_test()))),
+            RecordAtProbe::Absent
+        );
+        // An error is never read as no record.
+        for e in [EIO, EINVAL, ENOTSYNC, EEXIST] {
+            assert_eq!(seen(Err(e)), RecordAtProbe::Unreadable);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_the_wrapped_bag_keeps_the_key_store() -> Result<()> {
+        let fresh = [7, 8, 9, 10];
+        for variant in [None, Some(2), Some(5)] {
+            let old = stored(variant)?;
+            let head = replaced_header(&old, &fresh)?;
+            assert_eq!(decode_key_store(field(&head)), Ok(variant));
+            // The rest is the record of the fresh bag under the same name.
+            let expected = header(
+                STATE_COMMITTED_BAG_UUID,
+                &fresh,
+                &[6; UUID_LEN],
+                &[4, 5],
+                variant,
+            )?;
+            assert_eq!(head, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_key_store_field_is_refused() {
+        // A flipped bit in either byte breaks the complement.
+        assert_eq!(decode_key_store([5, !5 ^ 1]), Err(EINVAL));
+        assert_eq!(decode_key_store([4, !5]), Err(EINVAL));
+        // Half of the field cleared is neither recorded nor unrecorded.
+        assert_eq!(decode_key_store([5, 0]), Err(EINVAL));
+        assert_eq!(decode_key_store([0, 0xff]), Err(EINVAL));
     }
 }

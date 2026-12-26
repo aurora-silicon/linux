@@ -3,10 +3,11 @@ Date:		October 2026
 KernelVersion:	7.1
 Contact:	Chris Kearney <chris@kearneymail.com>
 Description:
-		(RO) Version of the diag interface: "3" for the attributes
+		(RO) Version of the diag interface: "4" for the attributes
 		and values described in this file. Version 2 added
 		sensor_attach and restore; version 1 had neither. Version 3
-		adds the policy snapshot.
+		adds the policy snapshot. Version 4 adds keybag's
+		"unloaded".
 
 		Within a version, attributes are only added, and an existing
 		attribute keeps its values and their meaning. A reader tests
@@ -171,15 +172,22 @@ Contact:	Chris Kearney <chris@kearneymail.com>
 Description:
 		(RO) The identity keybag that Touch ID uses.
 
-		=======	==============================================
-		unknown	Not determined yet.
-		present	An identity keybag exists: one was already
-			persisted, or the bring-up created one. This does
-			not say that it loads; Touch ID activation loads
-			it, and changes this to "failed" if that fails.
-		missing	None is persisted and none was provisioned.
-		failed	Provisioning, reading or loading it failed.
-		=======	==============================================
+		========	==============================================
+		unknown		Not determined yet.
+		present		An identity keybag exists: one was already
+				persisted, or the bring-up created one. This does
+				not say that it loads; Touch ID activation loads
+				it, and changes this to "failed" or "unloaded"
+				if that fails.
+		missing		None is persisted and none was provisioned.
+		failed		Provisioning, reading or loading it failed.
+		unloaded	(ABI 4) Touch ID activation did not load it
+				this boot, but nothing says it is broken: the
+				enclave gave no usable reply, or the record was
+				not seen at probe (not mounted yet, changed
+				since, or an initrd copy). The kernel log says
+				what to do; a reset still needs --force.
+		========	==============================================
 
 		The boot-time bring-up decides it once the key store is
 		open, and it stays "unknown" if the key store never opens.

@@ -203,6 +203,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_KEYBAG_PRESENT		1
 #define SEP_DIAG_KEYBAG_MISSING		2
 #define SEP_DIAG_KEYBAG_FAILED		3
+#define SEP_DIAG_KEYBAG_UNLOADED	4
 
 /* Mirrored by registration.rs (AttachState). */
 #define SEP_DIAG_SENSOR_ATTACH_UNKNOWN	0
