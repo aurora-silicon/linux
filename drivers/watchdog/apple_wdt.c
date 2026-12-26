@@ -103,6 +103,8 @@ struct apple_wdt {
 	unsigned long clk_rate;
 	bool wd1_hib_backstop;
 	bool hib_backstop;
+	/* the backstop is a live SMC deadline that probe found, see apple_wdt_ping() */
+	bool deadline_adopted;
 };
 
 static unsigned int hibernation_restore_timeout =
@@ -300,6 +302,9 @@ static int apple_wdt_stop(struct watchdog_device *wdd)
 			apple_wdt_deadline_disarm(wdt);
 		if (wdt->reconfig && !wdt->hib_backstop)
 			apple_wdt_write_ap_config(wdt, 0);
+		/* No deadline is left: a later start must run WD1 again. */
+		wdt->hib_backstop = false;
+		wdt->deadline_adopted = false;
 		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 		return 0;
 	}
@@ -307,6 +312,36 @@ static int apple_wdt_stop(struct watchdog_device *wdd)
 	writel_relaxed(0, wdt->regs + ctrl_off);
 
 	return 0;
+}
+
+/*
+ * An SMC deadline that was live at probe covers the restore this boot may be
+ * for. Left alone it would reset a healthy system, so WD1 takes over once no
+ * resume is pending.
+ *
+ * Until then the deadline stays. The restore freezes user space before it
+ * reads the image and arms the deadline again only after that, and WD1 would
+ * not last through a slow read. If user space has opened the watchdog, its
+ * pings push the deadline out, by no less than the timeout it asked for: a
+ * resume whose device never appears stays pending for good.
+ */
+static void apple_wdt_ping_adopted_deadline(struct apple_wdt *wdt)
+{
+	if (!wdt->deadline_adopted || apple_wdt_sleep_owned(wdt->wdd.parent))
+		return;
+
+	if (pm_hibernate_resume_pending()) {
+		if (watchdog_active(&wdt->wdd))
+			apple_wdt_deadline_arm(wdt, max(hibernation_restore_timeout,
+							wdt->wdd.timeout));
+		return;
+	}
+
+	wdt->deadline_adopted = false;
+	wdt->hib_backstop = false;
+	apple_wdt_start_hw(wdt);
+	apple_wdt_deadline_disarm(wdt);
+	dev_info(wdt->wdd.parent, "no hibernation restore: SMC AP deadline disarmed, WD1 running\n");
 }
 
 static int apple_wdt_ping(struct watchdog_device *wdd)
@@ -320,6 +355,7 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 	 * apple_wdt_suspend() stops it.
 	 */
 	if (apple_wdt_use_smc_deadline(wdt)) {
+		apple_wdt_ping_adopted_deadline(wdt);
 		if (!wdt->hib_backstop) {
 			writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
 			(void)readl(wdt->regs + APPLE_WDT_WD1_CUR_TIME);
@@ -559,6 +595,7 @@ static int apple_wdt_hib_arm(void)
 		s = hibernation_restore_timeout;
 		if (!s)
 			return 0;
+		wdt->deadline_adopted = false;
 		dl = apple_wdt_deadline_arm(wdt, s);
 		wdt->hib_backstop = true;
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
@@ -617,6 +654,7 @@ static void apple_wdt_hib_disarm(void)
 	else
 		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 	wdt->hib_backstop = false;
+	wdt->deadline_adopted = false;
 	if (watchdog_active(&wdt->wdd))
 		apple_wdt_start(&wdt->wdd);
 	else
@@ -738,6 +776,7 @@ static int apple_wdt_probe(struct platform_device *pdev)
 						 wdt->wdd.timeout;
 
 				wdt->hib_backstop = true;
+				wdt->deadline_adopted = true;
 				set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 				deadline = apple_wdt_deadline_arm(wdt, s);
 				dev_info(dev, "adopted SMC AP deadline, refreshed to 0x%x\n",
@@ -927,6 +966,7 @@ static int apple_wdt_restore(struct device *dev)
 	    (had_backstop || apple_wdt_hw_armed(wdt))) {
 		apple_wdt_deadline_disarm(wdt);
 		wdt->hib_backstop = false;
+		wdt->deadline_adopted = false;
 		if (watchdog_active(&wdt->wdd)) {
 			apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
 			apple_wdt_start(&wdt->wdd);

@@ -411,8 +411,10 @@ def main():
                         default=Path(__file__).resolve().parents[2])
     parser.add_argument('--negative-controls', action='store_true')
     args = parser.parse_args()
-    paths = ['drivers/usb/typec/mux.c', 'drivers/pci/controller/pcie-apple.c',
-             'drivers/thunderbolt/apple.c']
+    pcie = 'drivers/pci/controller/pcie-apple-core.c'
+    if not (args.source / pcie).exists():  # --source: a tree from before the driver was split
+        pcie = 'drivers/pci/controller/pcie-apple.c'
+    paths = ['drivers/usb/typec/mux.c', pcie, 'drivers/thunderbolt/apple.c']
     mux, pci, cio = [(args.source / p).read_text() for p in paths]
     switch = COMMON + SWITCH + '\n'.join(function(mux, n) for n in
         ['typec_thunderbolt_switch_set', 'typec_thunderbolt_switch_unregister',

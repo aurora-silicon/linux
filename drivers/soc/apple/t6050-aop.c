@@ -920,6 +920,7 @@ static struct platform_driver t6050_aop_driver = {
 		.name = "t6050-aop",
 		.of_match_table = t6050_aop_of_match,
 		.pm = pm_sleep_ptr(&t6050_aop_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.suppress_bind_attrs = true,
 	},
 	.probe = t6050_aop_probe,

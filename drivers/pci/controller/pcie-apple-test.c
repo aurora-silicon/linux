@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * KUnit tests for Apple PCIe host bridge sleep-recovery teardown and
- * quiesce ordering. Included by pcie-apple.c when CONFIG_PCIE_APPLE_KUNIT_TEST
+ * quiesce ordering. Included by pcie-apple-core.c when CONFIG_PCIE_APPLE_KUNIT_TEST
  * is enabled.
  */
 
@@ -944,6 +944,31 @@ static void apple_pcie_l1ss_t6050_warm_reset_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_link_warm_reset(pcie, rp0, fn0));
 }
 
+static void apple_pcie_t6050_cold_timings_test(struct kunit *test)
+{
+	u32 off_ms, on_ms;
+
+	/* Absent DT properties preserve the warm-N1 defaults (250 ms / 150 ms). */
+	apple_pcie_t6050_resolve_timings(false, 0, false, 0, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 250U);
+	KUNIT_EXPECT_EQ(test, on_ms, 150U);
+
+	/* Explicit zero off-time and standard PCIe CEM Tpvperl (100 ms) on-time. */
+	apple_pcie_t6050_resolve_timings(true, 0, true, 100, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 0U);
+	KUNIT_EXPECT_EQ(test, on_ms, (u32)PCIE_T_PVPERL_MS);
+
+	/* Power-on timing below PCIe CEM Tpvperl is clamped to 100 ms. */
+	apple_pcie_t6050_resolve_timings(true, 10, true, 25, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 10U);
+	KUNIT_EXPECT_EQ(test, on_ms, (u32)PCIE_T_PVPERL_MS);
+
+	/* Longer explicit timings are honored verbatim. */
+	apple_pcie_t6050_resolve_timings(true, 300, true, 200, &off_ms, &on_ms);
+	KUNIT_EXPECT_EQ(test, off_ms, 300U);
+	KUNIT_EXPECT_EQ(test, on_ms, 200U);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_disk_veto_hosts_test),
 #ifdef CONFIG_BLOCK
@@ -966,6 +991,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_s2r_rc_setup_match_test),
 	KUNIT_CASE(apple_pcie_l1ss_rollback_resuspend_test),
 	KUNIT_CASE(apple_pcie_l1ss_t6050_warm_reset_test),
+	KUNIT_CASE(apple_pcie_t6050_cold_timings_test),
 	{}
 };
 

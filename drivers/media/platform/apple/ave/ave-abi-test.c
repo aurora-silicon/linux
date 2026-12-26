@@ -1657,12 +1657,6 @@ static void ave_26b123_process_dyn_rc(struct kunit *test)
 	}
 }
 
-/*
- * The M2 with the 27.2 stub: the reserved segment sizes select the 27.2
- * build's own start (device 12, handshake type 12) and the 26B123 layout;
- * the 13.5 build keeps the M2's 6070 start. Other sizes fall back to
- * ave_t8112, whose size check in ave_fw_probe() then refuses them.
- */
 static void ave_t6020_26b123_build(struct kunit *test)
 {
 	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
@@ -1705,6 +1699,12 @@ static void ave_t6020_26b123_build(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_fw_check_build(ave), 0);
 }
 
+/*
+ * The M2 with the 27.2 stub: the reserved segment sizes select the 27.2
+ * build's own start (device 12, handshake type 12) and the 26B123 layout;
+ * the 13.5 build keeps the M2's 6070 start. Other sizes fall back to
+ * ave_t8112, whose size check in ave_fw_probe() then refuses them.
+ */
 static void ave_t8112_26b123_build(struct kunit *test)
 {
 	const struct ave_variant *n = ave_t8112.next_build;

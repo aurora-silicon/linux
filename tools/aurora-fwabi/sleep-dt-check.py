@@ -36,7 +36,7 @@ DTS = 'arch/arm64/boot/dts/apple'
 BINDINGS = [
     ('sleep-t8112.h', 't8112_ps_all', 't8112-pmgr.dtsi', 'pmgr'),
     ('sleep-t8112.h', 't8112_ps_aon_all', 't8112-pmgr.dtsi', 'pmgr_mini'),
-    ('sleep-t8122.h', 't8122_ps_all', 't8122-pmgr.dtsi', 'pmgr'),
+    ('sleep-t8122.h', 't8122_ps_all', ('t8122-pmgr.dtsi', 't8122-pmgr-aurora.dtsi'), 'pmgr'),
 ]
 
 # (header under drivers/soc/apple, define prefix, pmgr dtsi, PMGR instance label in it, complete)
@@ -49,8 +49,8 @@ NAMED = [
     ('sleep-t6020.h', 'T6020_PSA_', 't602x-pmgr.dtsi', 'pmgr_mini', False),
     ('sleep-t6020.h', 'T6020_PSG_', 't602x-pmgr.dtsi', 'pmgr_gfx', True),
     ('sleep-t6020.h', 'T6021_PSS_', 't602x-pmgr.dtsi', 'pmgr_south', True),
-    ('sleep-t8122.h', 'T8122_PS_', 't8122-pmgr.dtsi', 'pmgr', True),
-    ('sleep-t8122.h', 'T8122_AON_', 't8122-pmgr.dtsi', 'pmgr_mini', True),
+    ('sleep-t8122.h', 'T8122_PS_', ('t8122-pmgr.dtsi', 't8122-pmgr-aurora.dtsi'), 'pmgr', True),
+    ('sleep-t8122.h', 'T8122_AON_', ('t8122-pmgr.dtsi', 't8122-pmgr-aurora.dtsi'), 'pmgr_mini', True),
     ('sleep-t6030.h', 'T6030_PS_', 't6030-pmgr.dtsi', 'pmgr', False),
     ('sleep-t6030.h', 'T6030_AON_', 't6030-pmgr.dtsi', 'pmgr_mini', False),
 ]
@@ -161,12 +161,20 @@ def defines(text, prefix):
             re.finditer(rf'^#define ({re.escape(prefix)}[A-Z0-9_]+)[ \t]+(0x[0-9a-fA-F]+)[ \t]*$', text, re.M)}
 
 
+def dtsi_files(dtsi):
+    return (dtsi,) if isinstance(dtsi, str) else dtsi
+
+
+def read_dtsi(root, dtsi):
+    return '\n'.join((root / DTS / f).read_text() for f in dtsi_files(dtsi))
+
+
 def named(root):
     """(errors, bound (header, define) pairs, unbound (header, define) pairs) of the NAMED bindings."""
     errors, bound, unbound = [], set(), set()
     for header, prefix, dtsi, inst, complete in NAMED:
         try:
-            nodes = labels((root / DTS / dtsi).read_text())
+            nodes = labels(read_dtsi(root, dtsi))
         except ValueError as e:
             errors.append(f'{dtsi}: {e}')
             continue
@@ -354,7 +362,7 @@ def check(root):
             errors.append(f'{header}: {name} not found')
             continue
         try:
-            want = instances((root / DTS / dtsi).read_text()).get(inst)
+            want = instances(read_dtsi(root, dtsi)).get(inst)
         except ValueError as e:
             errors.append(f'{dtsi}: {e}')
             continue
