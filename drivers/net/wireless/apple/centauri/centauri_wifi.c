@@ -25,6 +25,7 @@
 #include "centauri.h"
 #include "centauri_awdl.h"
 #include "centauri_eht.h"
+#include "centauri_ps.h"
 
 #define CR_BASE 0x100000
 #define TR_BASE 0x400000
@@ -130,15 +131,6 @@ MODULE_PARM_DESC(data_tx_native_prepare, "Use native packet preparation value 4;
 static bool station_link_addresses;
 module_param(station_link_addresses, bool, 0400);
 MODULE_PARM_DESC(station_link_addresses, "Diagnostic: use the netdev address for each firmware link in this single-link WPA2 client");
-
-/*
- * One data direction's frames since start, for the power save guard. A window
- * counted under another ps_gen (gen) starts over.
- */
-struct centauri_wifi_ps_window {
-	unsigned long start;
-	unsigned int frames, gen;
-};
 
 enum centauri_wowlan_trigger {
 	CEN_WOWLAN_NONE,
@@ -296,11 +288,11 @@ struct centauri_wifi {
 	struct debugfs_blob_wrapper hw_channels_blob, system_caps_blob;
 	/*
 	 * Power save as cfg80211 last set it (command 7), and whether ps_work
-	 * holds it off for a burst of traffic. Written under wifi->lock.
+	 * holds it off for active traffic. Written under wifi->lock.
 	 */
 	bool ps_user, ps_suppressed;
-	/* ps_note() saw a burst of traffic; ps_worker() takes it. */
-	atomic_t ps_burst_requested;
+	/* Activity flags published by ps_note() for ps_worker(). */
+	atomic_t ps_pending;
 	/*
 	 * Changes, under wifi->lock, whenever cfg80211 changes power save or a
 	 * connect ends: a hold ps_work started (ps_hold_gen), or frames a
@@ -311,8 +303,8 @@ struct centauri_wifi {
 	spinlock_t ps_tx_lock;
 	/* Frames seen in the current window: ps_rx under lock, ps_tx under ps_tx_lock. */
 	struct centauri_wifi_ps_window ps_rx, ps_tx;
-	/* The last sample of ps_work and the last time it found traffic. */
-	unsigned long ps_frames, ps_sampled_at, ps_busy_at;
+	/* Last traffic sample and current hold deadline, under wifi->lock. */
+	struct centauri_wifi_ps_hold ps_hold;
 	struct delayed_work ps_work;
 	struct centauri_awdl *awdl;
 };
@@ -578,61 +570,46 @@ static int rx_poll(struct napi_struct *napi, int budget)
 	return done;
 }
 
-/*
- * Power save costs throughput and latency while frames flow: hold it off
- * (ps_worker()) as soon as one direction carries PS_BUSY_FRAMES in a
- * PS_WINDOW, and give it back after PS_IDLE_TIME below PS_IDLE_FRAMES a
- * second. Nothing is held off while cfg80211 has power save off.
- *
- * A desktop with a few open connections has some 40 to 70 frames a second at
- * rest, both directions together. PS_IDLE_FRAMES is above that, or one burst
- * could keep power save off for long after it, and at half of the rate that
- * starts a hold, so that the two don't alternate.
- */
-#define PS_WINDOW (HZ / 4)
-#define PS_BUSY_FRAMES 64
-#define PS_IDLE_FRAMES 128
-#define PS_IDLE_TIME (2 * HZ)
-#define PS_SAMPLE (HZ / 2)
-
 /* Count frames of one direction. Caller holds that direction's lock. */
 static void ps_note(struct centauri_wifi *wifi,
-		    struct centauri_wifi_ps_window *window, unsigned int frames)
+		    struct centauri_wifi_ps_window *window, unsigned int frames,
+		    bool unicast)
 {
-	unsigned int gen = READ_ONCE(wifi->ps_gen);
+	struct centauri_wifi_ps_window *other =
+		window == &wifi->ps_tx ? &wifi->ps_rx : &wifi->ps_tx;
+	bool tx_pair = window == &wifi->ps_tx;
+	int activity;
 
 	/* Nothing to hold off while cfg80211 has power save off or at teardown. */
 	if (!READ_ONCE(wifi->ps_user) || READ_ONCE(wifi->stopping))
 		return;
-	if (window->gen != gen ||
-	    time_after(jiffies, window->start + PS_WINDOW)) {
-		window->start = jiffies;
-		window->frames = 0;
-		window->gen = gen;
-	}
-	window->frames += frames;
-	if (window->frames >= PS_BUSY_FRAMES && !READ_ONCE(wifi->ps_suppressed)) {
-		window->frames = 0;
-		atomic_set(&wifi->ps_burst_requested, 1);
-		/* Now, ahead of a stale sample still waiting. */
+	activity = centauri_ps_activity(window, other, READ_ONCE(wifi->ps_gen),
+					jiffies, frames, unicast, tx_pair);
+	if (!activity || (atomic_read(&wifi->ps_pending) & activity))
+		return;
+	/* Publish before checking the hold, paired with ps_end_hold(). */
+	if (atomic_fetch_or(activity, &wifi->ps_pending))
+		return;
+	if (!READ_ONCE(wifi->ps_suppressed))
 		mod_delayed_work(system_percpu_wq, &wifi->ps_work, 0);
-	}
 }
 
 /*
- * Power save changed in cfg80211, or a connect ended: a burst seen, frames
- * counted toward one or a hold started before no longer count. Caller holds
- * wifi->lock (which also serializes ps_rx).
+ * Power save changed in cfg80211, or a connect ended: pending activity,
+ * frames counted toward one or a hold started before no longer count.
+ * Caller holds wifi->lock (which also serializes ps_rx).
  */
 static void ps_invalidate(struct centauri_wifi *wifi)
 {
 	lockdep_assert_held(&wifi->lock);
 	WRITE_ONCE(wifi->ps_gen, wifi->ps_gen + 1);
 	wifi->ps_rx.frames = 0;
+	WRITE_ONCE(wifi->ps_rx.last_unicast, 0);
 	spin_lock_bh(&wifi->ps_tx_lock);
 	wifi->ps_tx.frames = 0;
+	WRITE_ONCE(wifi->ps_tx.last_unicast, 0);
 	spin_unlock_bh(&wifi->ps_tx_lock);
-	atomic_set(&wifi->ps_burst_requested, 0);
+	atomic_set(&wifi->ps_pending, 0);
 }
 
 /*
@@ -861,8 +838,17 @@ static void drain_data_rx(struct centauri_wifi *wifi)
 	if (processed >= DATA_RX_BUDGET)
 		centauri_wifi_kick(wifi->control);
 	if (!skb_queue_empty(&frames)) {
+		struct sk_buff *skb;
+		bool unicast = false;
+
+		skb_queue_walk(&frames, skb) {
+			if (skb->pkt_type == PACKET_HOST) {
+				unicast = true;
+				break;
+			}
+		}
 		/* Station frames only: power save here is interface 0's. */
-		ps_note(wifi, &wifi->ps_rx, skb_queue_len(&frames));
+		ps_note(wifi, &wifi->ps_rx, skb_queue_len(&frames), unicast);
 		spin_lock_bh(&wifi->rx_gro_queue.lock);
 		skb_queue_splice_tail_init(&frames, &wifi->rx_gro_queue);
 		spin_unlock_bh(&wifi->rx_gro_queue.lock);
@@ -3904,81 +3890,84 @@ static int wifi_deauth(struct wiphy *wiphy, struct net_device *netdev,
 	return wifi_disconnect(wiphy, netdev, request->reason_code);
 }
 
+static void ps_end_hold(struct centauri_wifi *wifi)
+{
+	WRITE_ONCE(wifi->ps_suppressed, false);
+	/*
+	 * Pair with atomic_fetch_or() in ps_note(). Either it sees the hold
+	 * end or we see activity that arrived during the restore.
+	 */
+	smp_mb();
+	if (atomic_read(&wifi->ps_pending) && !READ_ONCE(wifi->stopping))
+		mod_delayed_work(system_percpu_wq, &wifi->ps_work, 0);
+}
+
 /*
- * Hold power save off when ps_note() reports a burst, and give it back once
- * the link has been idle for PS_IDLE_TIME, is gone, or the hold went stale
- * (ps_invalidate()). Runs every PS_SAMPLE while it holds power save off, and
- * otherwise only for a burst; a run without one is a sample, which never
- * starts a hold. A refused restore keeps the hold and is tried again at the
- * next sample while the link lasts, or at the next association once it is
- * gone. Suspend stops it; resume, or a suspend that fails, starts it again
- * (ps_restart()).
+ * Sample active holds until expiry. Retry a refused restore at the next
+ * sample or association. Suspend cancels the worker and ps_restart() picks
+ * up pending activity and active holds on resume or a failed suspend.
  */
 static void ps_worker(struct work_struct *work)
 {
 	struct centauri_wifi *wifi =
 		container_of(to_delayed_work(work), struct centauri_wifi,
 			     ps_work);
-	unsigned long frames, now, elapsed;
-	bool burst, rearm = false;
-	int ret;
+	unsigned long frames, now, delay = 0;
+	int activity, ret;
 	u8 mode;
 
-	now = jiffies;
 	mutex_lock(&wifi->lock);
-	burst = atomic_xchg(&wifi->ps_burst_requested, 0);
+	activity = atomic_xchg(&wifi->ps_pending, 0);
 	/* First: the netdev goes away once stopping is set. */
 	if (READ_ONCE(wifi->stopping))
 		goto out;
 	frames = wifi->netdev->stats.rx_packets +
 		 wifi->netdev->stats.tx_packets;
+	now = jiffies;
 	if (!wifi->configured ||
 	    READ_ONCE(wifi->transport_paused) || wifi->host_sleep_sent ||
 	    READ_ONCE(wifi->pm_failed))
 		goto out;
+	if (wifi->ps_user && wifi->connected &&
+	    (!wifi->ps_suppressed || wifi->ps_hold_gen == wifi->ps_gen))
+		delay = centauri_ps_delay(&wifi->ps_hold, wifi->ps_suppressed,
+					  &wifi->ps_rx, &wifi->ps_tx, now,
+					  frames, activity);
 	if (!wifi->ps_suppressed) {
 		mode = 3;
-		if (!burst || !wifi->ps_user || !wifi->connected ||
-		    command(wifi, 7, &mode, sizeof(mode)))
+		if (!delay || command(wifi, 7, &mode, sizeof(mode)))
 			goto out;
 		WRITE_ONCE(wifi->ps_suppressed, true);
 		wifi->ps_hold_gen = wifi->ps_gen;
-		wifi->ps_busy_at = now;
-		rearm = true;
-	} else {
-		elapsed = now - wifi->ps_sampled_at;
-		/* A run within the same tick has no rate to judge yet. */
-		if (elapsed &&
-		    (frames - wifi->ps_frames) * HZ >= PS_IDLE_FRAMES * elapsed)
-			wifi->ps_busy_at = now;
-		rearm = wifi->ps_user && wifi->connected &&
-			wifi->ps_hold_gen == wifi->ps_gen &&
-			time_before(now, wifi->ps_busy_at + PS_IDLE_TIME);
-		if (!rearm) {
-			mode = 0;
-			ret = wifi->ps_user ?
-				command(wifi, 7, &mode, sizeof(mode)) : 0;
-			/*
-			 * A refused restore keeps the hold: the next sample
-			 * tries again, or the next association without a link.
-			 */
-			if (!ret || READ_ONCE(wifi->stopping))
-				WRITE_ONCE(wifi->ps_suppressed, false);
-			else
-				rearm = wifi->connected;
-		}
+	} else if (!delay) {
+		mode = 0;
+		ret = wifi->ps_user ?
+			command(wifi, 7, &mode, sizeof(mode)) : 0;
+		/*
+		 * A refused restore keeps the hold: the next sample
+		 * tries again, or the next association without a link.
+		 */
+		if (!ret || READ_ONCE(wifi->stopping))
+			ps_end_hold(wifi);
+		else if (wifi->connected)
+			delay = PS_SAMPLE;
 	}
-	wifi->ps_frames = frames;
-	wifi->ps_sampled_at = now;
+	wifi->ps_hold.frames = frames;
+	wifi->ps_hold.sampled_at = now;
+	if (delay) {
+		unsigned long spent = jiffies - now;
+
+		schedule_delayed_work(&wifi->ps_work, delay - min(delay, spent));
+	}
 out:
 	mutex_unlock(&wifi->lock);
-	if (rearm)
-		schedule_delayed_work(&wifi->ps_work, PS_SAMPLE);
 }
 
 static void ps_restart(struct centauri_wifi *wifi)
 {
-	if (READ_ONCE(wifi->ps_suppressed) && !READ_ONCE(wifi->stopping))
+	/* An aborted suspend can cancel the worker before it takes pending activity. */
+	if ((READ_ONCE(wifi->ps_suppressed) || atomic_read(&wifi->ps_pending)) &&
+	    !READ_ONCE(wifi->stopping))
 		schedule_delayed_work(&wifi->ps_work, 0);
 }
 
@@ -4788,12 +4777,16 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 		return NETDEV_TX_BUSY;
 	}
 	sk_pacing_shift_update(skb->sk, DATA_TX_PACING_SHIFT);
-	skb_queue_tail(&wifi->data_tx_queue, skb);
-	/* Keep the lock off the transmit path while power save is off. */
-	if (READ_ONCE(wifi->ps_user)) {
-		spin_lock(&wifi->ps_tx_lock);
-		ps_note(wifi, &wifi->ps_tx, 1);
-		spin_unlock(&wifi->ps_tx_lock);
+	{
+		bool unicast = !is_multicast_ether_addr(skb->data);
+
+		skb_queue_tail(&wifi->data_tx_queue, skb);
+		/* Keep the lock off the transmit path while power save is off. */
+		if (READ_ONCE(wifi->ps_user)) {
+			spin_lock(&wifi->ps_tx_lock);
+			ps_note(wifi, &wifi->ps_tx, 1, unicast);
+			spin_unlock(&wifi->ps_tx_lock);
+		}
 	}
 	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT)
 		netif_stop_queue(netdev);
@@ -6493,7 +6486,7 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	cancel_work_sync(&wifi->connect_work);
 	cancel_delayed_work_sync(&wifi->link_work);
 	cancel_delayed_work_sync(&wifi->ps_work);
-	atomic_set(&wifi->ps_burst_requested, 0);
+	atomic_set(&wifi->ps_pending, 0);
 
 	mutex_lock(&wifi->lock);
 	ret = alpha_host_power(wifi, true, &host_posted);
@@ -6510,7 +6503,11 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 		if (!ret || transport_posted)
 			wifi->transport_sleep_sent = true;
 	}
-	if (ret) {
+	if (!ret) {
+		/* Data paths are quiesced; jiffies do not count time asleep. */
+		WRITE_ONCE(wifi->ps_rx.last_unicast, 0);
+		WRITE_ONCE(wifi->ps_tx.last_unicast, 0);
+	} else {
 		wifi->wowlan_armed = false;
 		wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
 		wifi->wowlan_sleep = false;
@@ -6671,7 +6668,7 @@ void centauri_wifi_unregister(struct centauri *c)
 	cancel_work_sync(&wifi->connect_work);
 	cancel_delayed_work_sync(&wifi->link_work);
 	cancel_delayed_work_sync(&wifi->ps_work);
-	atomic_set(&wifi->ps_burst_requested, 0);
+	atomic_set(&wifi->ps_pending, 0);
 	mutex_lock(&wifi->lock);
 	cancel_connect_locked(wifi);
 	mutex_unlock(&wifi->lock);
