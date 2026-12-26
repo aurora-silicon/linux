@@ -15,3 +15,46 @@
 		reg = <0x8>;
 	};
 };
+
+/*
+ * The four SSM3515 speaker amps (ADT /arm-io/i2c1/audio-speaker and its
+ * speaker1..3).
+ *
+ * Off: the speakers have no protection profile on these Macs, and wrong
+ * limits destroy them. No sound card uses the amps.
+ */
+&i2c1 {
+	speaker_left_tweet: codec@14 {
+		compatible = "adi,ssm3515";
+		reg = <0x14>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Tweeter";
+		status = "disabled";
+	};
+
+	speaker_left_woof: codec@15 {
+		compatible = "adi,ssm3515";
+		reg = <0x15>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer";
+		status = "disabled";
+	};
+};
+
+&i2c3 {
+	speaker_right_tweet: codec@14 {
+		compatible = "adi,ssm3515";
+		reg = <0x14>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Tweeter";
+		status = "disabled";
+	};
+
+	speaker_right_woof: codec@15 {
+		compatible = "adi,ssm3515";
+		reg = <0x15>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer";
+		status = "disabled";
+	};
+};
