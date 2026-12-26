@@ -633,6 +633,82 @@ static void trusted_source_load_rejects_empty_and_odd_hex(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake->unseals, 1);
 }
 
+/*
+ * Opt_load must accept a valid even-length hex blob followed by a single
+ * trailing newline (e.g. saved with `keyctl print`), while still refusing
+ * empty, odd-length, double-newline, CRLF, or embedded-newline payloads.
+ */
+static void trusted_source_load_trailing_newline(struct kunit *test)
+{
+	struct trusted_key_payload *p;
+	unsigned char *plain;
+	unsigned int len, blob_len;
+	struct key *key;
+	char *load;
+	char *end;
+
+	plain = kunit_kzalloc(test, MAX_KEY_SIZE, GFP_KERNEL);
+	load = kunit_kzalloc(test, sizeof("load ") + 2 * MAX_BLOB_SIZE + 4,
+			     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, plain);
+	KUNIT_ASSERT_NOT_NULL(test, load);
+
+	fake_register(test);
+
+	key = fake_key(test, "new 32");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(key));
+
+	down_read(&key->sem);
+	p = dereference_key_locked(key);
+	len = min_t(unsigned int, p->key_len, MAX_KEY_SIZE);
+	memcpy(plain, p->key, len);
+	blob_len = min_t(unsigned int, p->blob_len, MAX_BLOB_SIZE);
+	memcpy(load, "load ", 5);
+	end = bin2hex(load + 5, p->blob, blob_len);
+	up_read(&key->sem);
+	KUNIT_EXPECT_EQ(test, len, 32U);
+
+	/* Single trailing newline must load and recover the exact key. */
+	end[0] = '\n';
+	end[1] = '\0';
+	key = fake_key(test, load);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(key));
+	KUNIT_EXPECT_EQ(test, fake->unseals, 1);
+
+	down_read(&key->sem);
+	p = dereference_key_locked(key);
+	KUNIT_EXPECT_EQ(test, p->key_len, len);
+	KUNIT_EXPECT_MEMEQ(test, p->key, plain, len);
+	up_read(&key->sem);
+
+	/* Odd blobs with trailing newline stay refused. */
+	KUNIT_EXPECT_EQ(test, PTR_ERR(fake_key(test, "load 0\n")), -EINVAL);
+	KUNIT_EXPECT_EQ(test, PTR_ERR(fake_key(test, "load abc\n")), -EINVAL);
+
+	/* Double newline, CRLF, and trailing data after newline stay refused. */
+	end[0] = '\n';
+	end[1] = '\n';
+	end[2] = '\0';
+	KUNIT_EXPECT_EQ(test, PTR_ERR(fake_key(test, load)), -EINVAL);
+
+	end[0] = '\r';
+	end[1] = '\n';
+	end[2] = '\0';
+	KUNIT_EXPECT_EQ(test, PTR_ERR(fake_key(test, load)), -EINVAL);
+
+	end[0] = '\n';
+	end[1] = 'a';
+	end[2] = '\0';
+	KUNIT_EXPECT_EQ(test, PTR_ERR(fake_key(test, load)), -EINVAL);
+
+	/* Empty blob with only a trailing newline stays refused. */
+	load[5] = '\n';
+	load[6] = '\0';
+	KUNIT_EXPECT_EQ(test, PTR_ERR(fake_key(test, load)), -EINVAL);
+
+	KUNIT_EXPECT_EQ(test, fake->unseals, 1);
+}
+
 static int trusted_source_init(struct kunit *test)
 {
 	fake = kunit_kzalloc(test, sizeof(*fake), GFP_KERNEL);
@@ -671,6 +747,7 @@ static struct kunit_case trusted_source_cases[] = {
 	KUNIT_CASE(trusted_source_dispatch_during_init),
 	KUNIT_CASE(trusted_source_unregister_drains_inflight),
 	KUNIT_CASE(trusted_source_load_rejects_empty_and_odd_hex),
+	KUNIT_CASE(trusted_source_load_trailing_newline),
 	/* Last, as a core without the check would leave the fake in the slot. */
 	KUNIT_CASE(trusted_source_builtin_after_core_init),
 	{}

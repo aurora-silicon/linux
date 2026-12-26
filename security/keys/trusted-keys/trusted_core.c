@@ -241,6 +241,7 @@ static int datablob_parse(char **datablob, struct trusted_key_payload *p)
 {
 	substring_t args[MAX_OPT_ARGS];
 	long keylen;
+	size_t len;
 	int ret = -EINVAL;
 	int key_cmd;
 	char *c;
@@ -289,9 +290,14 @@ static int datablob_parse(char **datablob, struct trusted_key_payload *p)
 	case Opt_load:
 		/* first argument is sealed blob */
 		c = strsep(datablob, " \t");
-		if (!c || !*c || strlen(c) % 2)
+		if (!c)
 			return -EINVAL;
-		p->blob_len = strlen(c) / 2;
+		len = strlen(c);
+		if (len && c[len - 1] == '\n')
+			len--;
+		if (!len || len % 2)
+			return -EINVAL;
+		p->blob_len = len / 2;
 		if (p->blob_len > MAX_BLOB_SIZE)
 			return -EINVAL;
 		ret = hex2bin(p->blob, c, p->blob_len);
