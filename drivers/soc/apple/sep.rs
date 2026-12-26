@@ -1910,6 +1910,14 @@ impl platform::Driver for SepDriver {
         pdev: &'bound platform::Device<device::Core<'_>>,
         _info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        // The session the boot loader hands over, or the one registration it
+        // leaves to Linux, is the restored kernel's: do not use it up in the
+        // kernel that only loads the image. An initrd that needs the key store
+        // to reach the image cannot wait for it.
+        // SAFETY: only reads a global hibernation state flag.
+        if !attach::requested() && unsafe { bindings::pm_hibernate_resume_pending() } {
+            return Err(EPROBE_DEFER);
+        }
         let dev: &device::Device<device::Core<'_>> = pdev.as_ref();
         let sep_node = dt::DtNode::of_device(dev).ok_or(ENODEV)?;
 

@@ -9,6 +9,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/sysfs.h>
 #include <linux/unaligned.h>
+#include <linux/soc/apple/aura-hibernate.h>
 
 #include "shim.h"
 
@@ -27,6 +28,12 @@ static bool sep_reserved(u64 pa, size_t size, bool require_nomap)
 			return true;
 	}
 	return false;
+}
+
+/* A property of the session the running boot handed over; see aura_hibernate_boot_node_prop(). */
+int sep_boot_handoff_prop(const char *name, u8 *buf, int size)
+{
+	return aura_hibernate_boot_node_prop("/chosen/aurora,sep-handoff", name, buf, size);
 }
 
 int sep_copy_mbl(u64 pa, u8 *out, size_t size)
@@ -162,6 +169,13 @@ static const struct attribute_group handoff_group = {
 	.attrs = handoff_attrs,
 	.bin_attrs = handoff_bins,
 };
+
+/* Whether this kernel took over the session the boot loader handed over. */
+bool sep_handoff_taken(void)
+{
+	guard(mutex)(&handoff_lock);
+	return !!mbl;
+}
 
 static void sep_handoff_clear(void)
 {

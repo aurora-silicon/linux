@@ -16,6 +16,7 @@
 #include <linux/sched/signal.h>
 #include <linux/timekeeping.h>
 #include <linux/vmalloc.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/display.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/rtkit.h>
@@ -63,12 +64,34 @@ bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox)
 {
 	return mbox && apple_mbox_ascwrap_v6_stop_cpu(mbox) == 0;
 }
+
+/* The boot that resumed the image left the ASC CPU halted: drop the started mark, no MMIO. */
+void aurora_shim_mbox_forget_cpu(struct apple_mbox *mbox)
+{
+	if (mbox)
+		apple_mbox_ascwrap_v6_cpu_stopped(mbox);
+}
 #else
 struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx) { return NULL; }
 int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx) { return -ENODEV; }
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox) { return 0; }
 bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox) { return false; }
+void aurora_shim_mbox_forget_cpu(struct apple_mbox *mbox) {}
 #endif
+
+int aurora_shim_rtkit_reinit_cold(struct apple_rtkit *rtk)
+{
+	if (!rtk)
+		return -ENODEV;
+	return apple_rtkit_reinit_cold_retaining_buffers(rtk);
+}
+
+int aurora_shim_hib_reprobe(struct device *dev)
+{
+	if (!IS_ENABLED(CONFIG_APPLE_AURA_HIBERNATE))
+		return -EOPNOTSUPP;
+	return aura_hibernate_reprobe_after_thaw(dev);
+}
 
 int aurora_shim_psd_set(struct device *dev, const char *name, u32 target)
 {

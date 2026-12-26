@@ -13151,32 +13151,43 @@ mod tests {
     #[test]
     fn test_hibernation_lifecycle_and_fail_safe_containment() {
         use sleep::{
-            hib_freeze_action, hib_holds_genpd_noirq, hib_restore_action, hib_thaw_action,
-            HibFreezeAction as FA, HibRestoreAction as RA, HibState as HS,
+            hib_freeze_action, hib_holds_genpd_noirq, hib_restore_action, hib_restore_action_for,
+            hib_thaw_action, HibFreezeAction as FA, HibRestoreAction as RA, HibState as HS,
         };
+        let enodata = -(kernel::bindings::ENODATA as i32);
         eqs!(
             HS::from_u8(0) => HS::Running,
             HS::from_u8(1) => HS::Frozen,
             HS::from_u8(2) => HS::Contained,
+            HS::from_u8(3) => HS::ColdPending,
             HS::from_u8(99) => HS::Running,
             hib_freeze_action(HS::Running, true) => FA::Quiesce,
             hib_freeze_action(HS::Running, false) => FA::Noop,
             hib_freeze_action(HS::Frozen, true) => FA::Noop,
             hib_freeze_action(HS::Contained, true) => FA::Noop,
             hib_freeze_action(HS::Contained, false) => FA::Noop,
+            hib_freeze_action(HS::ColdPending, true) => FA::Noop,
             hib_thaw_action(HS::Frozen, true) => RA::ThawInPlace,
             hib_thaw_action(HS::Frozen, false) => RA::Noop,
             hib_thaw_action(HS::Contained, true) => RA::Noop,
             hib_thaw_action(HS::Running, true) => RA::Noop,
+            hib_thaw_action(HS::ColdPending, true) => RA::Noop,
             /* Only restored_cold == 0 thaws in-place; >0 and -ENODATA fail safe as cold. */
             hib_restore_action(HS::Frozen, 0, true) => RA::ThawInPlace,
             hib_restore_action(HS::Frozen, 0, false) => RA::Noop,
             hib_restore_action(HS::Frozen, 1, true) => RA::ContainCold,
-            hib_restore_action(HS::Frozen, -(kernel::bindings::ENODATA as i32), true)
-                => RA::ContainCold,
+            hib_restore_action(HS::Frozen, enodata, true) => RA::ContainCold,
             hib_restore_action(HS::Running, 1, true) => RA::ContainCold,
             hib_restore_action(HS::Contained, 0, true) => RA::ContainCold,
             hib_restore_action(HS::Contained, 1, false) => RA::ContainCold,
+            /* In-place cold restart runs only on confirmed cold (> 0) from Frozen/ColdPending. */
+            hib_restore_action_for(HS::Frozen, 1, true, true) => RA::ColdRestoreInPlace,
+            hib_restore_action_for(HS::ColdPending, 1, true, true) => RA::ColdRestoreInPlace,
+            hib_restore_action_for(HS::Frozen, 1, false, true) => RA::ContainCold,
+            hib_restore_action_for(HS::Frozen, enodata, true, true) => RA::ContainCold,
+            hib_restore_action_for(HS::Frozen, 0, true, true) => RA::ThawInPlace,
+            hib_restore_action_for(HS::Running, 1, true, true) => RA::ContainCold,
+            hib_restore_action_for(HS::Contained, 1, true, true) => RA::ContainCold,
         );
         checks!(
             hib_holds_genpd_noirq(HS::Frozen, true),
@@ -13184,6 +13195,7 @@ mod tests {
             !hib_holds_genpd_noirq(HS::Running, true),
             !hib_holds_genpd_noirq(HS::Contained, true),
             !hib_holds_genpd_noirq(HS::Contained, false),
+            !hib_holds_genpd_noirq(HS::ColdPending, true),
         );
     }
 

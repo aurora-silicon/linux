@@ -83,13 +83,34 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
+		/*
+		 * With keystore_only set, the next boot's initrd takes the SEP
+		 * session before resume runs, so PM_RESTORE_PREPARE would fail
+		 * after swsusp_check() erases the swap signature. Refuse before
+		 * writing an image that cannot be restored.
+		 */
+		if (sep_keystore_only()) {
+			pr_err("apple_sep: keystore_only is set; refusing hibernation before writing an unresumable image\n");
+			return notifier_from_errno(-EBUSY);
+		}
 		sep_diag_sleep(true);
 		event(true);
 		if (hib)
 			hib(0);
 		return NOTIFY_OK;
-	case PM_SUSPEND_PREPARE:
 	case PM_RESTORE_PREPARE:
+		/*
+		 * The restored kernel takes over the session the boot loader handed to this
+		 * boot, as the boot loader left it. Probing waits for the resume, so this is
+		 * only the kernel that needed the enclave to reach the image, or a resume
+		 * asked for later.
+		 */
+		if (sep_handoff_taken()) {
+			pr_err("apple_sep: this kernel uses the boot's SEP session, an image cannot take it over\n");
+			return notifier_from_errno(-EBUSY);
+		}
+		fallthrough;
+	case PM_SUSPEND_PREPARE:
 		sep_diag_sleep(true);
 		event(true);
 		return NOTIFY_OK;

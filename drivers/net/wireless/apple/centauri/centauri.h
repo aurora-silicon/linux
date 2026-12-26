@@ -103,6 +103,7 @@ struct centauri {
 	bool restart_failed;	/* the last restart failed with the link up: try again */
 	bool warm_reset;	/* the root port describes the N1's warm reset: restart on a stop */
 	bool inject_stall;	/* debugfs test: the next check finds the firmware stopped */
+	bool hib_restore;	/* cold hibernation restore: restart N1 from ROM */
 	bool beta_fault;	/* Beta transport reported firmware stop; confirm as stall */
 	bool wowlan_irq_wake;	/* Alpha MSI wake enabled across s2idle WoWLAN */
 };
@@ -126,6 +127,8 @@ int centauri_alpha_log_buffer(struct centauri *c, void **cpu, dma_addr_t *dma, s
 int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps *proto);
 void centauri_wifi_unregister(struct centauri *c);
 int centauri_wifi_suspend(struct centauri *c);
+int centauri_wifi_freeze(struct centauri *c);
+void centauri_wifi_hib_quiesce_cold(struct centauri *c);
 int centauri_wifi_resume(struct centauri *c);
 bool centauri_wifi_wowlan_sleeping(struct centauri *c);
 bool centauri_wifi_wowlan_event_pending(struct centauri *c);

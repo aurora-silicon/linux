@@ -28,9 +28,9 @@ owner's spares, and what a queue gives back returns to its owner:
   owner's backing, return it only once its client views are gone, free an idle or
   unknown owner's and pages whose tables cannot be reset, and free every spare
   exactly once.
-- compiled: the production retire_for_cold_boot() (the firmware reboot after a hibernation
-  restore) keeps the SUBMIT-prepared shared aperture, scheduler and owner reserves, and
-  install_compute_shared() installs the aperture afterwards.
+- compiled: the production retire_for_cold_boot() clears render occupancy and keeps room
+  for new bindings after a hibernation restore. The SUBMIT-prepared shared aperture,
+  scheduler and owner reserves survive, and install_compute_shared() installs the aperture.
 
 --mutation allocating-bind / allocating-graph / publication-allocates /
 claim-after-provision / provision-in-enqueue / m5-reset-allocates / reset-fail-silent / closed-provision-ok / cold-boot-drops-prepared / free-returned / bind-other-owner / kit-needs-qid /
@@ -614,6 +614,7 @@ fn main() {
 def cold_boot(files):
     """Runs the production retire_for_cold_boot() (hibernation restore) and install_compute_shared()."""
     retire = item(files['runtime/render.rs'], '    pub(in crate::g17) fn retire_for_cold_boot(')
+    take_entry = item(files['runtime/render.rs'], '    fn take_entry(')
     install = item(files['initdata.rs'], '    pub(super) fn install_compute_shared(')
     source = r"""
 #![allow(dead_code)]
@@ -635,8 +636,11 @@ struct Reservation { ids: [kick::Id; 2], buffer: (u8, u64) }
 struct Entry { reservation: Reservation, pair: Option<KBox<Pair>>, parked: Option<Parked> }
 struct Abandon;
 impl Abandon { fn abandon_for_cold_boot(&mut self) {} }
-struct Render { entries: Vec<Option<Entry>>, kept_pairs: KVec<Parked>, kept_graphs: KVec<()>, retired: KVec<()>,
-    pools: Abandon, grow: Abandon, next_pm_generation: u64 }
+struct Render { entries: Vec<Option<Entry>>, populated_mask: u64, kept_pairs: KVec<Parked>,
+    kept_graphs: KVec<()>, retired: KVec<u8>, pools: Abandon, grow: Abandon, next_pm_generation: u64 }
+impl Render {
+""" + take_entry + r"""
+}
 struct Queue { outlived: bool }
 impl Queue { fn retire_for_cold_boot(&mut self) { self.outlived = true; } }
 struct Slot(Option<KBox<Queue>>);
@@ -668,9 +672,10 @@ impl InitData {
 }
 fn main() {
     let mut registry = Registry {
-        render: Render { entries: vec![Some(Entry { reservation: Reservation { ids: [1, 2], buffer: (7, 0) },
-            pair: Some(Box::new(Pair)), parked: Some(Parked) }), None], kept_pairs: vec![Parked], kept_graphs: vec![()],
-            retired: vec![()], pools: Abandon, grow: Abandon, next_pm_generation: 9 },
+        render: Render { entries: vec![None, Some(Entry { reservation: Reservation { ids: [1, 2], buffer: (7, 0) },
+            pair: Some(Box::new(Pair)), parked: Some(Parked) })], populated_mask: 1 << 1,
+            kept_pairs: vec![Parked], kept_graphs: vec![()], retired: vec![7],
+            pools: Abandon, grow: Abandon, next_pm_generation: 9 },
         qids: Ids(Vec::new()), buffers: Buffers,
         compute: vec![Some(ComputeEntry { reservation: ComputeReservation { id: 5 }, queue: Slot(Some(Box::new(Queue { outlived: false }))) })],
         admission: Admission, teardown: Abandon, observations: vec![1], completion_cursor: 3, completion_seen: [1; 4],
@@ -678,7 +683,13 @@ fn main() {
         prepared_shared: Some(ComputeShared(1)), prepared_scheduler: Some(ComputeScheduler(2)),
         reserves: vec![Box::new(OwnerReserve { owner: 11, spares: 3 })],
     };
+    // A zero-sized element would mask the loss of the preallocated slots.
+    let capacity = registry.render.retired.capacity();
     registry.retire_for_cold_boot();
+    assert!(registry.render.entries.iter().all(Option::is_none));
+    assert_eq!(registry.render.populated_mask, 0, "retired render slots must leave the occupancy mask");
+    assert!(registry.render.retired.is_empty(), "the old bindings must be released");
+    assert_eq!(registry.render.retired.capacity(), capacity, "render rebinds need the preallocated slots");
     assert!(registry.compute.iter().all(Option::is_none), "the cold boot retires every compute queue");
     assert!(registry.qids.0.contains(&5), "a retired compute queue's QID is released");
     assert_eq!(registry.prepared_shared, Some(ComputeShared(1)), "the SUBMIT-prepared shared aperture survives a cold boot");

@@ -430,6 +430,9 @@ shim_pass!(
     fn huge_mnt_create => aurora_shim_huge_mnt_create(ddev: *mut bindings::drm_device);
     fn mbox_get => aurora_shim_mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox;
     fn mbox_stop_cpu => aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
+    fn mbox_forget_cpu => aurora_shim_mbox_forget_cpu(mbox: *mut AppleMbox);
+    fn rtkit_reinit_cold => aurora_shim_rtkit_reinit_cold(rtk: *mut bindings::apple_rtkit) -> i32;
+    fn hib_reprobe => aurora_shim_hib_reprobe(dev: *mut bindings::device) -> i32;
     fn available_bytes => aurora_shim_available_bytes() -> u64;
     fn sys_ram_bytes => aurora_shim_sys_ram_bytes() -> u64;
     fn timer_freq => aurora_shim_timer_freq() -> u64;

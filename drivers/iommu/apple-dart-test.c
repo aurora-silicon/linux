@@ -804,6 +804,10 @@ static void apple_dart_test_restore_deferred(struct kunit *test)
 	struct apple_dart *pending, *other;
 	struct io_pgtable *iop;
 	u64 ours[] = { 0x3001, 0, 0, 0 };
+	/* The loader's root: slot 0 is taken, its first page is unmapped. */
+	u64 live[] = { 0x5001 }, entry[] = { 0x5001 }, hole[] = { 0 };
+	u64 *leaf[] = { hole };
+	struct apple_dart_fw_root fw = { .entry = entry, .leaf = leaf };
 	u32 sentinel = 0x40;
 
 	if (!IS_ENABLED(CONFIG_HIBERNATION))
@@ -832,16 +836,26 @@ static void apple_dart_test_restore_deferred(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(pending->regs + DART_T8110_TLB_CMD), sentinel);
 	KUNIT_EXPECT_NE(test, readl(other->regs + DART_T8110_TLB_CMD), sentinel);
 
-	/* A map that would need the loader's live roots fails without a read. */
+	/*
+	 * A map in a slot of the loader's root is accepted meanwhile, without a
+	 * read: the restore re-reads the roots and settles who keeps the slot.
+	 */
 	pending->fw_mirror = true;
+	pending->locked_fw[0][0] = &fw;
+	pending->locked_ttbr[0][0] = live;
+	KUNIT_EXPECT_EQ(test, apple_dart_check_fw_map(domain, 0, 0x80000000ULL,
+						      SZ_16K, IOMMU_READ),
+			0);
+	KUNIT_EXPECT_EQ(test, readl(pending->regs + DART_T8110_TLB_CMD), sentinel);
+
+	/* Once it is restored, the slot is the firmware's again. */
+	pending->restore_pending = false;
 	KUNIT_EXPECT_EQ(test, apple_dart_check_fw_map(domain, 0, 0x80000000ULL,
 						      SZ_16K, IOMMU_READ),
 			-EBUSY);
-	KUNIT_EXPECT_EQ(test, readl(pending->regs + DART_T8110_TLB_CMD), sentinel);
 
 	KUNIT_EXPECT_EQ(test, atomic_read(&pending->dev->power.usage_count), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&other->dev->power.usage_count), 0);
-	pending->restore_pending = false;
 	pm_runtime_disable(pending->dev);
 	pm_runtime_disable(other->dev);
 }

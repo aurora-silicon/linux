@@ -20,6 +20,8 @@
 
 struct device;
 
+int sep_boot_handoff_prop(const char *name, u8 *buf, int size);
+bool sep_handoff_taken(void);
 int sep_copy_mbl(u64 pa, u8 *out, size_t size);
 int sep_check_dma(struct device *dev, u64 pa, u64 iova, size_t size);
 u8 *sep_map_ool(struct device *dev, u64 pa, size_t size);

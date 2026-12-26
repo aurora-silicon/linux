@@ -21,6 +21,7 @@
 #include <linux/rculist.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
@@ -132,7 +133,7 @@ struct cen_bt {
 	u8 hrb_last_link_type;
 	u32 scan_dup_rewritten, accept_list_hidden;
 	bool dup_filter_fallback;
-	bool transport_paused, transport_sleep_sent;
+	bool transport_paused, transport_sleep_sent, cold_restored;
 	/* MSI backed by a DMA buffer, outside the PCI core's IRQ allocation. */
 	struct {
 		u32 lo, hi;
@@ -1156,7 +1157,7 @@ static int cen_hci_open(struct hci_dev *hdev)
 	struct cen_bt *bt = hci_get_drvdata(hdev);
 
 	mutex_lock(&bt->lock);
-	if (bt->removing || bt->faulted) {
+	if (bt->removing || bt->faulted || READ_ONCE(bt->cold_restored)) {
 		mutex_unlock(&bt->lock);
 		return -ENETDOWN;
 	}
@@ -1501,6 +1502,10 @@ out:
 static void cen_stop(struct cen_bt *bt)
 {
 	cancel_delayed_work_sync(&bt->poll);
+	if (READ_ONCE(bt->cold_restored)) {
+		dma_free_coherent(&bt->pdev->dev, CEN_ARENA_SIZE, bt->arena, bt->dma);
+		return;
+	}
 	pci_clear_master(bt->pdev);
 	/* Retain any published arena after detaching until a fresh firmware boot. */
 	if (bt->ipc_requested || !pci_wait_for_pending_transaction(bt->pdev))
@@ -1728,6 +1733,14 @@ static int cen_suspend(struct device *dev)
 	mutex_unlock(&bt->lock);
 	cancel_delayed_work_sync(&bt->poll);
 	/*
+	 * Another sleep before the N1 was booted again: function 2 still does not
+	 * exist. Leave its BAR alone and the transport paused, for the unbind.
+	 */
+	if (bt->cold_restored) {
+		device_set_awake_path(dev);
+		return pci_save_state(pdev);
+	}
+	/*
 	 * Tell Beta's firmware the host is going to sleep on every N1 board, as
 	 * Alpha does. Only a running firmware can take the request; one that
 	 * isn't running has nothing to quiesce.
@@ -1768,6 +1781,8 @@ static int cen_resume_noirq(struct device *dev)
 	struct pci_dev *pdev = bt->pdev;
 	int cap = bt->sleep_msi.cap;
 
+	if (bt->cold_restored)
+		return 0;
 	dev_dbg(dev, "Beta noirq exec=%x ipc=%x fallback MSI saved=%d\n",
 		readl(bt->bar + 0x18), readl(bt->bar), bt->sleep_msi.saved);
 	/*
@@ -1791,6 +1806,8 @@ static int cen_resume(struct device *dev)
 	struct cen_bt *bt = pci_get_drvdata(to_pci_dev(dev));
 	int ret;
 
+	if (bt->cold_restored)
+		return 0;
 	if (bt->transport_sleep_sent) {
 		bt->transport_sleep_sent = false;
 		ret = cen_transport_state(bt, false);
@@ -1819,9 +1836,56 @@ static int cen_resume(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * After a cold hibernation restore, the boot loader reset the N1 chip into its
+ * single-function ROM personality, so function 2 does not exist yet until the
+ * Control driver's recovery re-boots the chip and rescans it. Avoid touching
+ * the stale BAR or MSI capability; keep transport paused until function 0
+ * unbinds this instance and re-attaches Beta after IPC startup. Until then
+ * nothing answers a command: refuse them, or the HCI core's resume waits for
+ * its 2 s command timeout and holds up the end of the restore and the unbind.
+ */
+static int cen_restore_noirq(struct device *dev)
+{
+	if (pm_hibernate_restored_cold())
+		return 0;
+	return cen_resume_noirq(dev);
+}
+
+static int cen_restore(struct device *dev)
+{
+	struct cen_bt *bt = pci_get_drvdata(to_pci_dev(dev));
+
+	if (!pm_hibernate_restored_cold())
+		return cen_resume(dev);
+
+	mutex_lock(&bt->lock);
+	WRITE_ONCE(bt->cold_restored, true);
+	WRITE_ONCE(bt->transport_paused, true);
+	bt->transport_sleep_sent = false;
+	bt->running = false;
+	mutex_unlock(&bt->lock);
+	dev_dbg(dev, "hibernation restore: awaiting N1 Control re-boot of Beta\n");
+	return 0;
+}
+#endif
+
 static const struct dev_pm_ops cen_pm_ops = {
-	SYSTEM_SLEEP_PM_OPS(cen_suspend, cen_resume)
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, cen_resume_noirq)
+	.suspend = pm_sleep_ptr(cen_suspend),
+	.resume = pm_sleep_ptr(cen_resume),
+	.freeze = pm_sleep_ptr(cen_suspend),
+	.thaw = pm_sleep_ptr(cen_resume),
+	.poweroff = pm_sleep_ptr(cen_suspend),
+#ifdef CONFIG_HIBERNATION
+	.restore = cen_restore,
+	.restore_noirq = cen_restore_noirq,
+#else
+	.restore = pm_sleep_ptr(cen_resume),
+	.restore_noirq = pm_sleep_ptr(cen_resume_noirq),
+#endif
+	.resume_noirq = pm_sleep_ptr(cen_resume_noirq),
+	.thaw_noirq = pm_sleep_ptr(cen_resume_noirq),
 };
 
 static const struct pci_device_id cen_ids[] = {

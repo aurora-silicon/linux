@@ -1477,7 +1477,7 @@ impl crate::g17::Firmware {
 impl Registry {
     pub(in crate::g17) fn retire_for_cold_boot(&mut self) {
         for slot in 0..self.render.entries.len() {
-            let Some(mut entry) = self.render.entries[slot].take() else {
+            let Some(mut entry) = self.render.take_entry(slot) else {
                 continue;
             };
             if let Some(mut pair) = entry.pair.take() {
@@ -1516,7 +1516,6 @@ impl Registry {
             drop(parked);
         }
         let _kept_graphs = core::mem::replace(&mut self.render.kept_graphs, KVec::new());
-        let _retired = core::mem::replace(&mut self.render.retired, KVec::new());
         self.render.pools.abandon_for_cold_boot();
         self.render.grow.abandon_for_cold_boot();
         for slot in 0..self.compute.len() {
@@ -1549,6 +1548,8 @@ impl Registry {
         self.replay_consumer_wait = None;
         self.sync_render_holds();
         self.note_build_room();
+        // Rebinding a render pair needs a free slot in the buffer allocated at probe.
+        self.render.retired.clear();
     }
 
 

@@ -6043,10 +6043,18 @@ static int alpha_transport_state(struct centauri_wifi *wifi, bool asleep,
 	dma_rmb();
 	if (readl(wifi->a.bar + 8) != 2)
 		ret = -EIO;
-	dev_dbg(&wifi->control->pdev->dev,
-		"Alpha ACIPC host %s: ret=%d status=%u exec=%u ipc=%u\n",
-		asleep ? "sleep" : "wake", ret, status,
-		readl(wifi->a.bar + 8), readl(wifi->a.bar + 0xc));
+	if (ret)
+		/* KUnit's fixture has no PCI device behind the control function. */
+		dev_warn(wifi->control && wifi->control->pdev ?
+			 &wifi->control->pdev->dev : NULL,
+			 "Alpha ACIPC host %s failed: ret=%d status=%u exec=%u ipc=%u\n",
+			 asleep ? "sleep" : "wake", ret, status,
+			 readl(wifi->a.bar + 8), readl(wifi->a.bar + 0xc));
+	else
+		dev_dbg(&wifi->control->pdev->dev,
+			"Alpha ACIPC host %s: status=%u exec=%u ipc=%u\n",
+			asleep ? "sleep" : "wake", status,
+			readl(wifi->a.bar + 8), readl(wifi->a.bar + 0xc));
 	return ret;
 }
 
@@ -6423,7 +6431,7 @@ void centauri_wifi_index_write(struct centauri_wifi *wifi, unsigned int array,
 	index_write(wifi, array, index, value);
 }
 
-static int centauri_wifi_suspend_alpha(struct centauri *c)
+static int centauri_wifi_quiesce(struct centauri *c, bool allow_connected)
 {
 	struct centauri_wifi *wifi = c->wifi;
 	bool request_recovery = false;
@@ -6433,9 +6441,12 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	bool busy;
 	int ret, restore;
 
+	if (!wifi)
+		return 0;
 	/* Refuse before AWDL is stopped, so a refused sleep keeps its session. */
 	mutex_lock(&wifi->lock);
-	busy = alpha_suspend_busy(wifi, wifi->wowlan_armed);
+	/* Associated only when freezing for hibernation or cfg80211 armed WoWLAN. */
+	busy = alpha_suspend_busy(wifi, allow_connected || wifi->wowlan_armed);
 	if (busy) {
 		wifi->wowlan_armed = false;
 		wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
@@ -6446,7 +6457,7 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	centauri_awdl_suspend(wifi->awdl);
 	mutex_lock(&wifi->lock);
 	/* The lock was dropped while AWDL stopped: check again. */
-	if (alpha_suspend_busy(wifi, wifi->wowlan_armed)) {
+	if (alpha_suspend_busy(wifi, allow_connected || wifi->wowlan_armed)) {
 		wifi->wowlan_armed = false;
 		wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
 		mutex_unlock(&wifi->lock);
@@ -6462,7 +6473,8 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 		mutex_unlock(&wifi->lock);
 		cancel_scan(wifi);
 		mutex_lock(&wifi->lock);
-		if (wifi->scan_request || alpha_suspend_busy(wifi, wifi->wowlan_armed)) {
+		if (wifi->scan_request ||
+		    alpha_suspend_busy(wifi, allow_connected || wifi->wowlan_armed)) {
 			wifi->wowlan_armed = false;
 			wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
 			mutex_unlock(&wifi->lock);
@@ -6481,9 +6493,9 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 			centauri_recovery_request(c, "suspend: Alpha stage");
 		return -EIO;
 	}
-	wifi->wowlan_sleep = wifi->connected;
-	wifi->wowlan_sleep_trigger = wifi->connected ? wifi->wowlan_armed_trigger :
-						       CEN_WOWLAN_NONE;
+	wifi->wowlan_sleep = !allow_connected && wifi->wowlan_armed && wifi->connected;
+	wifi->wowlan_sleep_trigger = wifi->wowlan_sleep ? wifi->wowlan_armed_trigger :
+							  CEN_WOWLAN_NONE;
 	mutex_lock(&wifi->fwlog_lock);
 	WRITE_ONCE(wifi->transport_paused, true);
 	mutex_unlock(&wifi->fwlog_lock);
@@ -6505,7 +6517,7 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	 * prevents Alpha from raising wake MSIs and stalls ACIPC wake if a
 	 * firmware wake event arrives while sleeping.
 	 */
-	if (!ret && pm_suspend_via_firmware()) {
+	if (!ret && (allow_connected || pm_suspend_via_firmware())) {
 		ret = alpha_transport_state(wifi, true, &transport_posted);
 		if (!ret || transport_posted)
 			wifi->transport_sleep_sent = true;
@@ -6537,6 +6549,11 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	if (ret)
 		ps_restart(wifi);
 	return ret;
+}
+
+static int centauri_wifi_suspend_alpha(struct centauri *c)
+{
+	return centauri_wifi_quiesce(c, false);
 }
 
 bool centauri_wifi_wowlan_sleeping(struct centauri *c)
@@ -6614,6 +6631,32 @@ int centauri_wifi_suspend(struct centauri *c)
 			apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, true);
 		return ret;
 	}
+}
+
+int centauri_wifi_freeze(struct centauri *c)
+{
+	return centauri_wifi_quiesce(c, true);
+}
+
+/*
+ * After a cold hibernation restore, the boot loader reset the N1 chip into its
+ * ROM personality. Keep the Wi-Fi transport paused without touching the stale
+ * DMA rings until centauri_recover() frees them and re-boots the chip.
+ */
+void centauri_wifi_hib_quiesce_cold(struct centauri *c)
+{
+	struct centauri_wifi *wifi = c->wifi;
+
+	if (!wifi)
+		return;
+	mutex_lock(&wifi->lock);
+	mutex_lock(&wifi->fwlog_lock);
+	WRITE_ONCE(wifi->transport_paused, true);
+	mutex_unlock(&wifi->fwlog_lock);
+	wifi->host_sleep_sent = false;
+	wifi->transport_sleep_sent = false;
+	mutex_unlock(&wifi->lock);
+	netif_tx_disable(wifi->netdev);
 }
 
 void centauri_wifi_unregister(struct centauri *c)
