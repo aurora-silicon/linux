@@ -10,13 +10,16 @@
  *	fail-OP		"ERRNO COUNT SKIP": COUNT requests of kind OP fail, after
  *			SKIP more that do not
  *	plain-disk	if there, disks take no enclave keys
+ *	busy-disk	if there, exclusive disk opens (O_EXCL) fail with EBUSY
  *	whole-disk	if there, disks are no partitions
  *	part-type	the type of every partition, unreadable if empty; without
  *			this file, that of a Linux file system
  *	map-NAME	a mapping: struct map_file
+ *	sep-unseal-locked  if there, one-way policy unseal latch is engaged
  */
 #include <endian.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <glob.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -247,6 +250,23 @@ int ans_load(const struct apple_sep_ans_load *load)
 	if (ret)
 		return ret;
 	return each_map(load_into, (void *)load) ? 0 : -ENXIO;
+}
+
+int disk_open(const char *path, int mode, bool exclusive, struct disk *disk)
+{
+	int fd, ret;
+
+	if (exclusive && !access(at("busy-disk"), F_OK))
+		return -EBUSY;
+	fd = open(path, mode | (exclusive ? O_EXCL : 0) | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	ret = disk_get(fd, disk);
+	if (ret) {
+		close(fd);
+		return ret;
+	}
+	return fd;
 }
 
 int disk_get(int fd, struct disk *disk)
@@ -907,6 +927,10 @@ int sep_policy_unseal(struct sep_attest_policy_unseal *req)
 		ret = -EINVAL;
 		goto out;
 	}
+	if (!access(at("sep-unseal-locked"), F_OK)) {
+		ret = -EKEYREVOKED;
+		goto out;
+	}
 	ret = mock_load_mbl(mbl, sizeof(mbl), &mbl_len, csr, &locked);
 	if (ret)
 		goto out;
@@ -1017,6 +1041,26 @@ out:
 	OPENSSL_cleanse(pin_auth, sizeof(pin_auth));
 	OPENSSL_cleanse(expected_tag, sizeof(expected_tag));
 	return ret;
+}
+
+int sep_policy_lock_unseal(void)
+{
+	int ret = called("policy-lock-unseal");
+
+	if (ret)
+		return ret;
+	write_file("sep-unseal-locked", "wb", "1\n", 2);
+	return 0;
+}
+
+int sep_policy_unseal_locked(bool *locked)
+{
+	int ret = called("policy-unseal-state");
+
+	if (ret)
+		return ret;
+	*locked = access(at("sep-unseal-locked"), F_OK) == 0;
+	return 0;
 }
 
 int sw_map_activate(struct crypt_device *cd, const char *name,

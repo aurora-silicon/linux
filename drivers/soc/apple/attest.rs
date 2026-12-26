@@ -5,7 +5,7 @@
 use crate::{pnon, policy_seal, refkey, shim, Secret, SepData};
 use kernel::{
     ffi::{c_int, c_long, c_uint, c_ulong, c_void},
-    ioctl::{_IOR, _IOWR},
+    ioctl::{_IO, _IOR, _IOWR},
     prelude::*,
     sync::atomic::{Acquire, Relaxed},
     uaccess::{UserPtr, UserSlice},
@@ -21,6 +21,8 @@ const ATTEST_POLICY_SEAL_CMD: u32 =
     _IOWR::<[u8; policy_seal::POLICY_SEAL_SIZE]>(b'A' as u32, 5);
 const ATTEST_POLICY_UNSEAL_CMD: u32 =
     _IOWR::<[u8; policy_seal::POLICY_UNSEAL_SIZE]>(b'A' as u32, 6);
+const ATTEST_POLICY_LOCK_UNSEAL_CMD: u32 = _IO(b'A' as u32, 7);
+const ATTEST_POLICY_UNSEAL_STATE_CMD: u32 = _IOR::<u32>(b'A' as u32, 8);
 
 fn argument_size(cmd: u32) -> Result<usize> {
     match cmd {
@@ -30,6 +32,8 @@ fn argument_size(cmd: u32) -> Result<usize> {
         ATTEST_POLICY_INFO_CMD => Ok(policy_seal::POLICY_INFO_SIZE),
         ATTEST_POLICY_SEAL_CMD => Ok(policy_seal::POLICY_SEAL_SIZE),
         ATTEST_POLICY_UNSEAL_CMD => Ok(policy_seal::POLICY_UNSEAL_SIZE),
+        ATTEST_POLICY_LOCK_UNSEAL_CMD => Ok(0),
+        ATTEST_POLICY_UNSEAL_STATE_CMD => Ok(4),
         _ => Err(ENOTTY),
     }
 }
@@ -126,6 +130,16 @@ impl SepData {
             return UserSlice::new(UserPtr::from_addr(arg), size)
                 .writer()
                 .write_slice(&self.attest_policy_info());
+        }
+        if cmd == ATTEST_POLICY_LOCK_UNSEAL_CMD {
+            self.attest_policy_lock_unseal();
+            return Ok(());
+        }
+        if cmd == ATTEST_POLICY_UNSEAL_STATE_CMD {
+            let locked = u32::from(self.attest_policy_unseal_locked()).to_le_bytes();
+            return UserSlice::new(UserPtr::from_addr(arg), size)
+                .writer()
+                .write_slice(&locked);
         }
         if cmd == ATTEST_POLICY_SEAL_CMD || cmd == ATTEST_POLICY_UNSEAL_CMD {
             let mut req = Secret(KVec::from_elem(0u8, size, GFP_KERNEL)?);
@@ -237,7 +251,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_seven_commands_and_three_policy_reads() {
+    fn only_nine_commands_and_three_policy_reads() {
         assert_eq!(argument_size(0x8060_4100), Ok(96));
         assert_eq!(argument_size(0xc040_4101), Ok(64));
         assert_eq!(argument_size(0xc010_4102), Ok(16));
@@ -245,12 +259,17 @@ mod tests {
         assert_eq!(argument_size(0x8090_4104), Ok(144));
         assert_eq!(argument_size(0xc220_4105), Ok(544));
         assert_eq!(argument_size(0xc228_4106), Ok(552));
+        assert_eq!(argument_size(0x0000_4107), Ok(0));
+        assert_eq!(argument_size(0x8004_4108), Ok(4));
         for cmd in [
             0,
             0xc060_4100,
             0xc010_4101,
             0xc010_4104,
             0xc220_4107,
+            0x4004_4107,
+            0xc004_4108,
+            0x0000_4109,
             0xc020_5001,
             u32::MAX,
         ] {

@@ -24,7 +24,7 @@ use crate::{handoff, image, shim, Secret, SepData};
 use kernel::{
     ffi::{c_int, c_void},
     prelude::*,
-    sync::atomic::{Acquire, Relaxed},
+    sync::atomic::{Acquire, Atomic, Relaxed, Release},
 };
 
 pub(crate) const POLICY_ABI_VERSION: u32 = 1;
@@ -61,6 +61,46 @@ const PAYLOAD_HEADER_LEN: usize = 136;
 
 const POLICY_DIGEST_DOMAIN: &[u8] = b"AURORA-SEP-POLICY-V1\0";
 const PIN_TAG_DOMAIN: &[u8] = b"AURORA-SEP-PIN-V1\0";
+
+/// One-way per-boot latch disabling `ATTEST_POLICY_UNSEAL_CMD`.
+///
+/// Once engaged (typically by initramfs immediately after early-boot root
+/// unlock or before any emergency shell / failing exit), no caller can unseal
+/// policy envelopes again until the kernel restarts. There is intentionally no
+/// unlock or reset method.
+pub(crate) struct UnsealLatch {
+    locked: Atomic<bool>,
+}
+
+impl UnsealLatch {
+    pub(crate) const fn new() -> Self {
+        Self {
+            locked: Atomic::new(false),
+        }
+    }
+
+    pub(crate) fn lock(&self) {
+        self.locked.store(true, Release);
+    }
+
+    pub(crate) fn is_locked(&self) -> bool {
+        self.locked.load(Acquire)
+    }
+
+    pub(crate) fn check_allowed(&self) -> Result<()> {
+        if self.is_locked() {
+            return Err(EKEYREVOKED);
+        }
+        Ok(())
+    }
+}
+
+static POLICY_UNSEAL_LATCH: UnsealLatch = UnsealLatch::new();
+
+fn gated_unseal<T>(latch: &UnsealLatch, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    latch.check_allowed()?;
+    f()
+}
 
 extern "C" {
     fn sep_boot_security_enforcing() -> bool;
@@ -611,6 +651,14 @@ impl SepData {
         res
     }
 
+    pub(crate) fn attest_policy_lock_unseal(&self) {
+        POLICY_UNSEAL_LATCH.lock();
+    }
+
+    pub(crate) fn attest_policy_unseal_locked(&self) -> bool {
+        POLICY_UNSEAL_LATCH.is_locked()
+    }
+
     pub(crate) fn attest_policy_unseal(&self, buf: &mut [u8]) -> Result<()> {
         if buf.len() != POLICY_UNSEAL_SIZE {
             return Err(EINVAL);
@@ -634,22 +682,25 @@ impl SepData {
             {
                 return Err(EINVAL);
             }
-            if self.suspending.load(Relaxed) || self.sep_unusable.load(Relaxed) {
-                return Err(EBUSY);
-            }
+            let (h, plaintext) = gated_unseal(&POLICY_UNSEAL_LATCH, || {
+                if self.suspending.load(Relaxed) || self.sep_unusable.load(Relaxed) {
+                    return Err(EBUSY);
+                }
 
-            let h = self.handoff.as_ref().ok_or(ENODATA)?;
-            if !h.csr_locked() {
-                return Err(EACCES);
-            }
+                let h = self.handoff.as_ref().ok_or(ENODATA)?;
+                if !h.csr_locked() {
+                    return Err(EACCES);
+                }
 
-            self.wait_for_trusted_ready()?;
+                self.wait_for_trusted_ready()?;
 
-            let sealed = &buf[168..168 + sealed_len];
-            let plaintext = Secret(
-                self.refkey_unseal_trusted(sealed)
-                    .map_err(|_| EKEYREJECTED)?,
-            );
+                let sealed = &buf[168..168 + sealed_len];
+                let plaintext = Secret(
+                    self.refkey_unseal_trusted(sealed)
+                        .map_err(|_| EKEYREJECTED)?,
+                );
+                Ok((h, plaintext))
+            })?;
 
             let pnon = self.cached_pnon_digest();
             let os_uuid = self.xarm.lock().os_uuid;
@@ -1030,5 +1081,53 @@ mod tests {
         assert_eq!(&raw[32..48], &uuid);
         assert_eq!(&raw[48..96], &pnon);
         assert_eq!(&raw[96..144], &csr);
+    }
+
+    #[test]
+    fn unseal_latch_is_one_way_and_blocks_subsequent_unseals() -> Result {
+        let events = full_events();
+        let (log, csr) = build_mbl(&events)?;
+        let pnon = [0xaa; 48];
+        let uuid = [0x42; 16];
+        let secret = [0x5a; 32];
+        let mask = BANK_ALL;
+        let digest = compute_policy_digest(mask, &csr, &log, Some(&pnon), Some(&uuid))?;
+        let payload = encode_payload(0, mask, &digest, &uuid, &[0; 16], None, &secret)?;
+        let live = LivePolicyState {
+            handoff_present: true,
+            handoff_locked: true,
+            enforcing_chain: true,
+            csr_digest: &csr,
+            mbl: &log,
+            pnon_digest: Some(&pnon),
+            os_uuid: Some(&uuid),
+        };
+
+        let latch = UnsealLatch::new();
+        assert!(!latch.is_locked());
+        assert_eq!(latch.check_allowed(), Ok(()));
+
+        let opened = gated_unseal(&latch, || {
+            verify_and_extract_payload(&payload, &live, 0, None)
+        })?;
+        assert_eq!(&*opened.secret, &secret);
+
+        latch.lock();
+        assert!(latch.is_locked());
+        assert_eq!(latch.check_allowed(), Err(EKEYREVOKED));
+
+        // Locking again is idempotent and cannot unset the latch.
+        latch.lock();
+        assert!(latch.is_locked());
+
+        // Once locked, the SEP decryption callback must not even be invoked.
+        let mut invoked = false;
+        let blocked = gated_unseal(&latch, || {
+            invoked = true;
+            verify_and_extract_payload(&payload, &live, 0, None)
+        });
+        assert_eq!(blocked.err(), Some(EKEYREVOKED));
+        assert!(!invoked);
+        Ok(())
     }
 }

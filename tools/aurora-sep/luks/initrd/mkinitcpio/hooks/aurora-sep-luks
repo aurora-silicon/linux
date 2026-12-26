@@ -22,8 +22,13 @@ _aurora_sep_unlock() {
 	fi
 }
 
+_aurora_lock_unseal() {
+	aurora-sep-luks lock-unseal || true
+}
+
 _aurora_stage_failed() {
 	# mkinitcpio ignores run_hook's return value. Replace init with the shell.
+	_aurora_lock_unseal
 	echo "aurora-sep-luks: staged root conversion failed. Refusing to mount root." >&2
 	launch_interactive_shell --exec
 	exit 1
@@ -38,6 +43,7 @@ _aurora_execute_stage() {
 	aurora-sep-luks stage-exec --boot-dir "$boot" --no-initramfs || _aurora_stage_failed
 	if [ "$decrypt" = yes ]; then
 		ans_uuid=""
+		luks_uuid=""
 	fi
 }
 
@@ -89,9 +95,16 @@ run_hook() {
 	rmdir "$mnt" 2>/dev/null || true
 
 	if [ -n "$ans_uuid" ]; then
-		_aurora_sep_unlock "$ans_uuid" "$ans_name" "$allow_discards" || return 1
+		if ! _aurora_sep_unlock "$ans_uuid" "$ans_name" "$allow_discards"; then
+			_aurora_lock_unseal
+			return 1
+		fi
 	fi
 	if [ -n "$luks_uuid" ]; then
-		_aurora_sep_unlock "$luks_uuid" "$luks_name" "$allow_discards" || return 1
+		if ! _aurora_sep_unlock "$luks_uuid" "$luks_name" "$allow_discards"; then
+			_aurora_lock_unseal
+			return 1
+		fi
 	fi
+	_aurora_lock_unseal
 }

@@ -646,6 +646,8 @@ static bool update_kernel_cmdline_file(const char *path, const char *name,
 
 		if (!strncmp(p, "aurora.sep.ans.uuid=", 20) ||
 		    !strncmp(p, "aurora.sep.ans.name=", 20) ||
+		    !strncmp(p, "aurora.sep.luks.uuid=", 21) ||
+		    !strncmp(p, "aurora.sep.luks.name=", 21) ||
 		    (btrfs_uuid && *btrfs_uuid && !strncmp(p, "root=", 5)))
 			drop = true;
 		if (luks_uuid && luks_uuid[0]) {
@@ -844,7 +846,7 @@ static bool update_boot(const struct root_options *options, const char *name,
 			const char *luks_uuid, const char *btrfs_uuid,
 			enum root_mode mode, bool enable)
 {
-	char args[320], option[448];
+	char args[320], option[640];
 	char *argv[4] = { "grubby", "--update-kernel=ALL", option, NULL };
 
 	if (options->no_initramfs)
@@ -867,6 +869,10 @@ static bool update_boot(const struct root_options *options, const char *name,
 	unlock_args(args, name, luks_uuid, mode);
 	if (enable)
 		snprintf(option, sizeof(option), "--args=%s root=UUID=%s", args, btrfs_uuid);
+	else if (mode == ROOT_MODE_SW)
+		snprintf(option, sizeof(option),
+			 "--remove-args=%s aurora.sep.luks.uuid=%s aurora.sep.luks.name=%s",
+			 args, luks_uuid, name);
 	else
 		snprintf(option, sizeof(option), "--remove-args=%s", args);
 	if (run_program(argv)) {

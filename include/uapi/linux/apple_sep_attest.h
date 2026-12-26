@@ -141,5 +141,11 @@ struct sep_attest_policy_unseal {
 #define ATTEST_POLICY_INFO_CMD		_IOR('A', 4, struct sep_attest_policy_info)
 #define ATTEST_POLICY_SEAL_CMD		_IOWR('A', 5, struct sep_attest_policy_seal)
 #define ATTEST_POLICY_UNSEAL_CMD	_IOWR('A', 6, struct sep_attest_policy_unseal)
+/*
+ * One-way per-boot latch disabling ATTEST_POLICY_UNSEAL_CMD (-EKEYREVOKED)
+ * until restart. Sealing remains available; state reports 0 (open) or 1 (locked).
+ */
+#define ATTEST_POLICY_LOCK_UNSEAL_CMD	_IO('A', 7)
+#define ATTEST_POLICY_UNSEAL_STATE_CMD	_IOR('A', 8, __u32)
 
 #endif
