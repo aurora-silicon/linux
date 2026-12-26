@@ -155,6 +155,15 @@ properties:
     maxItems: 1
     description: Loader-filled SRAM voltage floor for the CS and AFR domains.
 
+  apple,active-mcc-bit-vector:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 0xff
+    description:
+      Loader-filled mask of the memory controllers this part has, bit 0 for
+      the first. Parts with fewer GPU cores can lack some of them. On G17C
+      it is optional and all eight are assumed without it.
+
   apple,aon-ptd:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     oneOf:
@@ -410,6 +419,17 @@ allOf:
     else:
       properties:
         apple,aon-ptd: false
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              enum:
+                - apple,agx-g17c
+                - apple,agx-t6041
+    then:
+      properties:
+        apple,active-mcc-bit-vector: false
   - if:
       properties:
         compatible:

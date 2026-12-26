@@ -7365,8 +7365,8 @@ impl Firmware {
             if let (Some(cal), Some(extra)) = (cal, owned_ref._v26.as_deref()) {
                 self.populate_sksm_v26b123(topo, cal, extra, &mut owned_ref.data)?;
             } else {
-                initdata::populate_mmio_regmap(
-                    self.spec, self.sgx_phys, Some(&self.uat),
+                initdata::populate_mmio_regmap_mcc(
+                    self.spec, self.sgx_phys, Some(&self.uat), opp.m5_mcc_mask,
                     // SAFETY: the unpublished bundle has no other live slice.
                     unsafe { owned_ref.data.bundle.as_mut_slice() },
                 );

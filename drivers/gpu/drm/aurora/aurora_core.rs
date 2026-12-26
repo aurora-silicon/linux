@@ -2657,6 +2657,49 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_max_memory_controllers() {
+        let (max, ultra) = (&chip::M5_J716C, &chip::M5_J775D);
+        for mask in [0xffu32, 0x3f, 0xb7, 0x80, 1] {
+            eqs!(max.loader_mcc_mask(mask) => Some(u64::from(mask)));
+        }
+        for word in [0u32, 0x100, 0x1ff, u32::MAX, 0x3f00_0000] {
+            eqs!(max.loader_mcc_mask(word) => None);
+        }
+        eqs!(ultra.loader_mcc_mask(0x3f) => None, chip::M5_J714.loader_mcc_mask(0xf) => None);
+
+        let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
+        checks!(spec.m5.is_some_and(|b| core::ptr::eq(b, max)));
+        let (esz, phys) = (core::mem::size_of::<abi::FwRegmapEntry>(), spec.default_sgx_phys);
+        let (mut full, mut hw) = (kbuf!(0x2000), kbuf!(0x2000));
+        initdata::populate_mmio_regmap(spec, phys, None, &mut full);
+        let s3 = 0x640 + 3 * esz;
+        check_words!(rd64, &full; s3 => 0x22_2010_4000);
+        check_words!(rd32, &full; s3 + 0x10 => 8 * 0x18000, s3 + 0x14 => 0x18000);
+        // All eight, no mask, and masks without windows: byte for byte the full map.
+        for mask in [None, Some(0xff), Some(0), Some(0x1ff)] {
+            hw.fill(0);
+            initdata::populate_mmio_regmap_mcc(spec, phys, None, mask, &mut hw);
+            checks!(hw[..] == full[..]);
+        }
+        // Fewer: their windows only. Later slots move down, and nothing else changes.
+        for (mask, first) in [(0x3fu64, 0u64), (0xfc, 2), (0xb7, 0)] {
+            hw.fill(0);
+            initdata::populate_mmio_regmap_mcc(spec, phys, None, Some(mask), &mut hw);
+            check_words!(rd64, &hw; s3 => 0x22_2010_4000 + first * 0x200_0000,
+                s3 + 8 => rd64(&full, s3 + 8));
+            check_words!(rd32, &hw; s3 + 0x10 => mask.count_ones() * 0x18000,
+                s3 + 0x14 => 0x18000);
+            let gone = u64::from(8 - mask.count_ones()) * 0x18000;
+            for w in spec.mmio.windows.iter().filter(|w| w.slot > 3) {
+                let o = 0x640 + usize::from(w.slot) * esz;
+                eqs!(rd64(&hw, o + 8) => rd64(&full, o + 8) - gone,
+                    hw[o..o + 8] == full[o..o + 8] => true,
+                    hw[o + 16..o + esz] == full[o + 16..o + esz] => true);
+            }
+        }
+    }
+
+    #[test]
     fn test_classic_governor_as_stock() {
         use power::{
             demand, smooth, top_of, utilization, Governor, FLOOR, PSTATE_MAX as PMAX,
@@ -9699,7 +9742,7 @@ mod tests {
         use core::ptr::null_mut as nul;
         let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         let topo = chip::Topology::discover(spec, nul(), 0, false);
-        let opp = chip::OppTable::load(nul(), false, 720);
+        let mut opp = chip::OppTable::load(nul(), false, 720);
         let mk = |v: &mut KVVec<u8>, gpu_va: u64| initdata::FwBuf {
             cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va, size: v.len(),
         };
@@ -9709,7 +9752,7 @@ mod tests {
             0xffff_fc20_0013_4000u64, 0xffff_fc20_0020_0000u64,
             0xffff_fc20_0011_0000u64, 0xffff_fc20_0050_0000u64,
         );
-        let run = |prof: &'static abi::AbiProfile| {
+        let run = |prof: &'static abi::AbiProfile, opp: &chip::OppTable| {
             let (mut root, mut reg_a, mut bundle, mut priv_c, mut policy) = (
                 wire_buf(0xc000), wire_buf(0x4000), wire_buf(0x34000),
                 wire_buf(0x180000), wire_buf(0x4000),
@@ -9727,10 +9770,10 @@ mod tests {
                 sec_event_state: nul(), sec_event_ring: nul(), work_states: [nul(); 12],
                 work_rings: [nul(); 12], ready_ctrl_word: nul(), pri_devctl_prod: 0,
             };
-            initdata::populate_sksm_bundle(spec, &topo, None, &opp, &mut data);
+            initdata::populate_sksm_bundle(spec, &topo, None, opp, &mut data);
             (root, bundle, priv_c)
         };
-        let (root0, b0, p0) = run(&abi::PROFILE_HAL300_27_0);
+        let (root0, b0, p0) = run(&abi::PROFILE_HAL300_27_0, &opp);
         check_words!(rd64, &root0;
             0x00 => abi::ROOT_VER_HAL300_27_0, 0x18 => bva + 0x2a380, 0xa8 => pva + 0x00f200,
             0x8018 => bva + 0x2e840, 0x80a8 => pva + 0x0c34c0, 0x80c0 => pva + 0x1777c0,
@@ -9742,7 +9785,7 @@ mod tests {
         check_words!(rd64, &p0;
             0x00ea80 + 0x778 => pva + 0x340 + 0xe71c, 0x340 + 0xe720 => pva + 0x00ea80 + 0x774,
         );
-        let (root2, b2, p2) = run(&abi::PROFILE_HAL300_27_2);
+        let (root2, b2, p2) = run(&abi::PROFILE_HAL300_27_2, &opp);
         check_words!(rd64, &root2;
             0x00 => abi::ROOT_VER_HAL300_27_2, 0x18 => bva + 0x2a400, 0xa8 => pva + 0x00f240,
             0x8018 => bva + 0x2e8c0, 0x80a8 => pva + 0x0c3500, 0x80c0 => pva + 0x177800,
@@ -9768,12 +9811,21 @@ mod tests {
             initdata::m5_submission_history_offs(abi::FwAbiId::V27_0) => (0x73c, 0x74c, 0x750),
             initdata::m5_submission_history_offs(abi::FwAbiId::V27_2) => (0x74c, 0x75c, 0x760),
         );
-        let (root3, b3, _) = run(&abi::PROFILE_HAL300_27_3);
+        let (root3, b3, _) = run(&abi::PROFILE_HAL300_27_3, &opp);
         check_words!(rd64, &root3; 0x00 => abi::ROOT_VER_HAL300_27_2);
         check_words!(rd64, &b3;
             0x5380 + 0x8284 => pva + 0x1778c0, 0x5380 + 0x11a4c => ra_va + 0x2000, 0x27e0 => ks_va,
         );
         check_words!(rd32, &b3; 0x2720 => 5000, 0x2846 => 1, 0x284a => 1);
+        // The part's own memory controllers: that one word. All eight is what no mask gives.
+        check_words!(rd64, &b2; 0x10a8 => 0xff);
+        for mask in [0xffu64, 0x3f] {
+            opp.m5_mcc_mask = Some(mask);
+            let (root, mut b, p) = run(&abi::PROFILE_HAL300_27_2, &opp);
+            check_words!(rd64, &b; 0x10a8 => mask);
+            b[0x10a8] = 0xff;
+            checks!(root[..] == root2[..], b[..] == b2[..], p[..] == p2[..]);
+        }
     }
     #[test]
     fn test_other_pair_render_prior() {

@@ -775,6 +775,16 @@ const fn relative_frequency(mhz: &[u32; 14], floor: usize) -> [u32; 16] {
 }
 
 impl M5Board {
+    /// The memory controllers this part has, from the word the boot loader copied out of the
+    /// Mac's ADT (`active-mcc-bit-vector`): one or more of the board's own, or `None`. Smaller
+    /// parts of a board can lack some. The two-die windows are listed one by one and not
+    /// indexed by controller, so that board keeps its own mask.
+    pub(crate) fn loader_mcc_mask(&self, word: u32) -> Option<u64> {
+        let all = self.mcc_mask.filter(|_| self.num_dies == 1)?;
+        let mask = u64::from(word);
+        (mask != 0 && mask & !all == 0).then_some(mask)
+    }
+
     /// Render block size, bytes.
     #[inline]
     pub(crate) const fn block_bytes(&self) -> usize {
@@ -3589,6 +3599,9 @@ pub(crate) struct OppTable {
     pub(crate) avg_power_filter_tc_ms: u32,
     /// The HW data's main-domain rows on a board with its own table (`OppTable::load_m5_rows`).
     pub(crate) m5_rows: Option<KBox<M5PerfRows>>,
+    /// This part's memory controllers where the loader gave them (`M5Board::loader_mcc_mask`);
+    /// `None` is the board's own `mcc_mask`.
+    pub(crate) m5_mcc_mask: Option<u64>,
     /// Validated v2 loader calibration for single-ASC T6040 (26B123) GPUs.
     pub(crate) t6040_cal: Option<KBox<T6040Calibration>>,
 }
@@ -4268,6 +4281,7 @@ impl OppTable {
                 power_sample_clks: 0,
                 avg_power_filter_tc_ms: 0,
                 m5_rows: None,
+                m5_mcc_mask: None,
                 t6040_cal: None,
             }),
             GFP_KERNEL,
@@ -4355,6 +4369,7 @@ impl OppTable {
             power_sample_clks: 0,
             avg_power_filter_tc_ms: 0,
             m5_rows: None,
+            m5_mcc_mask: None,
             t6040_cal: None,
         };
         opp.populate(dev, is_classic, sram_floor_mv, required_lanes);

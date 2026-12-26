@@ -795,6 +795,26 @@ impl platform::Driver for AuroraPlatformDriver {
                         }
                         None => {}
                     }
+                    let mut mcc = [0u32; 1];
+                    if crate::shim::of_read_u32_array_exact(
+                        raw_dev,
+                        c"apple,active-mcc-bit-vector",
+                        &mut mcc,
+                    ) == 0
+                    {
+                        opp.m5_mcc_mask = board.loader_mcc_mask(mcc[0]);
+                        match opp.m5_mcc_mask {
+                            Some(mask) => {
+                                dev_info!(dev, "Aurora GPU: memory controllers {:#x}\n", mask)
+                            }
+                            None => dev_warn!(
+                                dev,
+                                "Aurora GPU: memory controllers {:#x} not used, board {}'s instead\n",
+                                mcc[0],
+                                board.board,
+                            ),
+                        }
+                    }
                 } else if spec.has_flag(chip::CHIP_F_T6040_CAL) {
                     opp.load_t6040_calibration(raw_dev, topo).inspect_err(|e| {
                         dev_err!(
