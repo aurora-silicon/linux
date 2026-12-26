@@ -1714,6 +1714,8 @@ struct apple_dcp {
 	bool s2r_13_5_stopped;
 	/* hw.sleep_13_5 on an external processor: its link was released and its route parked. */
 	bool sleep_13_5_ext_released;
+	/* A direct Type-C display's link released and its route parked for an s2idle. */
+	bool s2idle_typec_released;
 	/* The 13.5 link sleep's answer; outlives a timed-out wait (a late ACK). */
 	struct completion s2r_13_5_a500_done;
 	/* The sleep engine stops it after its last refusal, see dcp_commit_stop_arm(). */
