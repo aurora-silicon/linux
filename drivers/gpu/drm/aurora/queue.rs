@@ -603,6 +603,25 @@ pub(crate) fn compute_channel(
     chans.iter().enumerate().min_by_key(|&(i, c)| (c.0, c.1, i)).map(|(i, _)| i)
 }
 
+/// The channel for a compute command that names an exact prefix of its queue's compute, given each
+/// channel's commands in flight and when it last took one (`chans`), and whether its newest
+/// command is one the prefix leaves out (`leaves_newest`, `None` where the log no longer says).
+///
+/// A firmware queue runs its kicks in order, each behind the completion of the one before it. On
+/// the primary the command would also wait for a newer kick it does not name, and for everything
+/// that kick is held for. It moves only then, and only to a channel that adds no such wait: one
+/// with nothing in flight, or whose newest command the prefix covers.
+pub(crate) fn prefix_channel(chans: &[(usize, u64)], leaves_newest: &[Option<bool>]) -> usize {
+    let busy = chans.first().is_some_and(|c| c.0 != 0);
+    if !busy || leaves_newest.first() != Some(&Some(true))
+        || chans.iter().map(|c| c.0).sum::<usize>() < SIBLING_MIN_IN_FLIGHT {
+        return 0;
+    }
+    chans.iter().zip(leaves_newest).enumerate().skip(1)
+        .filter(|&(_, (c, leaves))| c.0 == 0 || *leaves == Some(false))
+        .min_by_key(|&(i, (c, _))| (c.0, c.1, i)).map_or(0, |(i, _)| i)
+}
+
 pub(crate) fn render_cluster_affinity(pair: usize, clusters: u32) -> u32 {
     (pair as u32) % clusters.max(1)
 }
@@ -8435,6 +8454,16 @@ impl ComputeLog {
             None => CompThrough::Nothing,
         }
     }
+    /// Whether the prefix `back` names from command `seq` leaves out the newest command of
+    /// channel `ch`. `None` when that command is no longer in the log.
+    pub(crate) fn leaves_newest(&self, seq: u64, back: u64, ch: usize) -> Option<bool> {
+        let CompThrough::At(newest) = self.through(u64::MAX, ch) else { return None; };
+        Some(match self.compute_prior(seq, back, ch) {
+            CompThrough::Nothing => true,
+            CompThrough::At(m) => m.kick < newest.kick,
+            CompThrough::Newest => false,
+        })
+    }
     pub(crate) fn through(&self, target: u64, ch: usize) -> CompThrough {
         let floor = self.newest.saturating_sub(COMPUTE_LOG as u64);
         let at = self.marks
@@ -10391,12 +10420,13 @@ impl Queue {
         let mut chan_deps_len = 0;
         let back = cmd.compute.prior_compute;
         if back != 0 {
-            for (i, sib) in g.sksm_siblings.iter().enumerate() {
-                if sib.slot.in_flight() == 0 { continue; }
-                let ch = i + 1;
+            // The implicit parent orders the command behind its own channel.
+            for ch in (0..=g.sksm_siblings.len()).filter(|&ch| ch != comp_ch) {
+                let Some(slot) = self.compute_slot(g, ch) else { continue; };
+                if slot.in_flight() == 0 { continue; }
                 let through = g.comp_log.compute_prior(cmd.cseq, back, ch);
                 if let CompThrough::At(m) = through {
-                    if m.stamp <= sib.slot.retired_lockless() { continue; }
+                    if m.stamp <= slot.retired_lockless() { continue; }
                 }
                 if let Some((q, ts)) = comp_kick_through(g.last_comp_kick[ch], through) {
                     chan_deps[chan_deps_len] = (q, ts, DEP_COMPLETION);
@@ -13349,16 +13379,9 @@ impl Queue {
                                 continue 'cmds;
                             }
                         }
-                        let bound = 1 + g.sksm_siblings.len();
-                        let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
-                        chans[0] = (self.stamp_slot.in_flight(), g.comp_order[0]);
-                        for (i, sib) in g.sksm_siblings.iter().enumerate() {
-                            chans[i + 1] = (sib.slot.in_flight(), g.comp_order[i + 1]);
-                        }
-                        comp_ch = pick_compute_channel(
-                            cmd, fw_waits.primary_pending(prep_rgen), self.stamp_slot.sustained(),
-                            &chans[..bound], ring_prod.is_some(), false,
-                        ).unwrap_or(0);
+                        comp_ch = self.place_compute(
+                            &g, cmd, fw_waits.primary_pending(prep_rgen), ring_prod.is_some(),
+                        );
                     }
                     let (comp_slot, comp_qid) = match comp_ch {
                         0 => (
@@ -14948,6 +14971,48 @@ impl Queue {
             };
             *last = surviving_kick(*last, slot.and_then(StampSlot::surviving_kick));
         }
+    }
+    fn compute_slot<'a>(&'a self, g: &'a QueueInner, ch: usize) -> Option<&'a StampSlot> {
+        match ch {
+            0 => Some(&*self.stamp_slot),
+            _ => g.sksm_siblings.get(ch - 1).map(|sib| &*sib.slot),
+        }
+    }
+    // Keep the channel tables off the submission loop's stack frame.
+    #[inline(never)]
+    fn place_compute(
+        &self, g: &QueueInner, cmd: &DecodedCmd, primary_pending: bool, from_kick: bool,
+    ) -> usize {
+        let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
+        let mut bound = 0;
+        for (ch, c) in chans.iter_mut().enumerate() {
+            let Some(slot) = self.compute_slot(g, ch) else { break; };
+            *c = (slot.in_flight(), g.comp_order[ch]);
+            bound = ch + 1;
+        }
+        let chans = &chans[..bound];
+        let sustained = self.stamp_slot.sustained();
+        let back = cmd.compute.prior_compute;
+        if back <= 1 {
+            return pick_compute_channel(cmd, primary_pending, sustained, chans, from_kick, false)
+                .unwrap_or(0);
+        }
+        // Another channel may wait in firmware only for compute that ends with the flush: this
+        // command, which later ones may wait for, and those it leaves on the primary. Ray
+        // traversal stays, as each channel it runs on holds its own traversal scratch.
+        let flags = cmd.compute.compute_flags;
+        let visible = flags
+            & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION != 0
+            && g.comp_visibility[0].pending(&self.stamp_slot).is_none();
+        if primary_pending || !visible || cmd.compute_ray.traces()
+            || !compute_spread(flags & ring::COST_MASK, sustained) {
+            return 0;
+        }
+        let mut leaves = [None; COMPUTE_CHANNELS_MAX];
+        for (ch, l) in leaves.iter_mut().enumerate().take(bound) {
+            *l = g.comp_log.leaves_newest(cmd.cseq, back, ch);
+        }
+        prefix_channel(chans, &leaves[..bound])
     }
     fn render_busy(&self, g: &QueueInner, pair: usize) -> bool {
         match pair {

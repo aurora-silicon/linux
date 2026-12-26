@@ -4890,6 +4890,40 @@ mod tests {
         eqs!(log.compute_prior(131, 130, 1) => C::Newest);
     }
 
+    #[test] fn test_compute_prefix_placement() {
+        use queue::{prefix_channel as p, ComputeLog, ComputeMark};
+        let mut log = ok!(ComputeLog::new());
+        let mk = |seq, ch| ComputeMark { seq, ch, kick: 10 + seq, stamp: seq };
+        eqs!(log.leaves_newest(1, 2, 0) => None);
+        for (seq, ch) in [(1, 0), (2, 1), (3, 0)] { log.note(mk(seq, ch)); }
+        for (back, ch, exp) in [
+            /* Everything earlier, and the prefix that ends at the newest command. */
+            (1, 0, Some(false)), (1, 1, Some(false)),
+            /* Through command 2: the primary's newest is left out, the sibling's is not. */
+            (2, 0, Some(true)), (2, 1, Some(false)),
+            /* Through command 1: both are left out. */
+            (3, 0, Some(true)), (3, 1, Some(true)), (3, 2, None),
+        ] { eqs!(log.leaves_newest(4, back, ch) => exp); }
+        /* Evicted: the sibling's newest is unknown, a prefix before the log is the full wait. */
+        log.note(mk(140, 0));
+        eqs!(log.leaves_newest(141, 2, 1) => None, log.leaves_newest(141, 139, 0) => Some(false));
+        let (out, named) = (Some(true), Some(false));
+        let busy = [(2, 3), (1, 2), (1, 1)];
+        eqs!(
+            /* The primary adds no wait: idle, named or unknown. */
+            p(&[(0, 1), (2, 2)], &[out, named]) => 0, p(&busy, &[named, named, named]) => 0,
+            p(&busy, &[None, named, named]) => 0,
+            /* One command in flight keeps to one channel, as independent compute does. */
+            p(&[(1, 1), (0, 0)], &[out, None]) => 0,
+            /* An idle channel, else one whose newest is named, the least recent first. */
+            p(&[(2, 3), (1, 2), (0, 0)], &[out, named, None]) => 2,
+            p(&busy, &[out, named, named]) => 2, p(&busy, &[out, named, out]) => 1,
+            /* Every other channel would add such a wait too. */
+            p(&busy, &[out, out, out]) => 0, p(&busy, &[out, out, None]) => 0,
+            p(&[(4, 1)], &[out]) => 0,
+        );
+    }
+
     #[test] fn test_m5_sibling_visibility() {
         let (slot, mut ch) = (stamp_slot!(32), queue::ComputeVisibility::default());
         let ((_, a), (_, b)) = (ok!(slot.push(true)), ok!(slot.push(true)));
