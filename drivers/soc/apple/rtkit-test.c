@@ -11,11 +11,16 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/kmsg_dump.h>
+#include <linux/pm_runtime.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 
 #define RTK_TEST_MAX_SENT 32
 #define RTK_TEST_IOVA_BASE 0x10000000
 #define RTK_TEST_MAX_I2A 40
+#define RTK_TEST_LOG FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE, APPLE_RTKIT_SYSLOG_LOG)
 
 struct rtk_test_msg {
 	u8 ep;
@@ -76,6 +81,18 @@ struct rtk_test_ctx {
 	unsigned int n_polls, n_ready, n_ready_unlocked;
 	struct apple_mbox_msg tx[RTK_TEST_MAX_SENT];
 	unsigned int n_tx;
+	/*
+	 * What it sends after the IOP IDLE's acknowledgment: n_logs logs, one every log_every
+	 * polls, and IDLE_NOTIFY after last_msg_after polls, 0 for none.
+	 */
+	unsigned int n_logs, log_every, last_msg_after;
+	/* Its CPU's control and status words */
+	u32 cpu[2];
+	/* Idled from process context instead, see rtk_test_idle_on_send() */
+	struct work_struct last_msg, busy;
+	bool notifies, notified, armed, busy_after_stop, run_at_off;
+	/* Where rtk_test_logged() starts */
+	struct kmsg_dump_iter log;
 
 	/* The saved lane's firmware, see rtk_test_saved_post(). */
 	unsigned int saved_state, saved_delay;
@@ -1824,6 +1841,7 @@ static int rtk_test_polled_tx(struct apple_rtkit *rtk, struct apple_mbox_msg msg
 	struct rtk_test_ctx *ctx = rtk->cookie;
 	u8 type = FIELD_GET(APPLE_RTKIT_MGMT_TYPE, msg.msg0);
 	unsigned int state = FIELD_GET(APPLE_RTKIT_MGMT_PWR_STATE, msg.msg0);
+	unsigned int i;
 
 	/* Only ever sent into room: a full FIFO would have the provider spin. */
 	KUNIT_EXPECT_NE(ctx->test, ctx->tx_room, 0);
@@ -1841,6 +1859,15 @@ static int rtk_test_polled_tx(struct apple_rtkit *rtk, struct apple_mbox_msg msg
 		rtk_test_i2a(ctx, ctx->n_polls + 1, APPLE_RTKIT_EP_MGMT,
 			     rtk_test_mgmt(APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK,
 					   FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, state)));
+
+	if (msg.msg1 != APPLE_RTKIT_EP_MGMT || type != APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE)
+		return 0;
+	for (i = 1; i <= ctx->n_logs; i++)
+		rtk_test_i2a(ctx, ctx->n_polls + 1 + i * ctx->log_every, APPLE_RTKIT_EP_SYSLOG,
+			     RTK_TEST_LOG);
+	if (ctx->last_msg_after)
+		rtk_test_i2a(ctx, ctx->n_polls + 1 + ctx->last_msg_after, APPLE_RTKIT_EP_MGMT,
+			     rtk_test_mgmt(APPLE_RTKIT_MGMT_IDLE_NOTIFY, 0));
 	return 0;
 }
 
@@ -2965,6 +2992,470 @@ static void rtk_test_saved_idle_timeout(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, rtk->m5_saved.ap_pending);
 }
 
+static void rtk_test_log_mark(struct rtk_test_ctx *ctx)
+{
+	kmsg_dump_rewind(&ctx->log);
+	ctx->log.cur_seq = ctx->log.next_seq;
+}
+
+/* Whether the kernel log has had @what since rtk_test_log_mark() */
+static bool rtk_test_logged(struct rtk_test_ctx *ctx, const char *what)
+{
+	struct kmsg_dump_iter iter = ctx->log;
+	char line[200];
+	size_t len;
+
+	while (kmsg_dump_get_line(&iter, false, line, sizeof(line) - 1, &len)) {
+		line[min(len, sizeof(line) - 1)] = '\0';
+		if (strstr(line, what))
+			return true;
+	}
+	return false;
+}
+
+/* Only one without an argument, with both sides idle, is the last message, however it is read. */
+static void rtk_test_idle_notify_states(struct kunit *test)
+{
+	static const struct {
+		unsigned int iop, ap;
+		u64 arg;
+		bool last;
+	} notes[] = {
+		{ APPLE_RTKIT_PWR_STATE_IDLE, APPLE_RTKIT_PWR_STATE_IDLE, 0, true },
+		{ APPLE_RTKIT_PWR_STATE_IDLE, APPLE_RTKIT_PWR_STATE_IDLE, 1, false },
+		{ APPLE_RTKIT_PWR_STATE_ON, APPLE_RTKIT_PWR_STATE_IDLE, 0, false },
+		{ APPLE_RTKIT_PWR_STATE_IDLE, APPLE_RTKIT_PWR_STATE_ON, 0, false },
+	};
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	int i;
+
+	rtk_test_polled_setup(test, -1);
+	ctx->mbox.rx = apple_rtkit_polled_rx;
+	rtk->strict_idle_waiting = true;
+	for (i = 0; i < ARRAY_SIZE(notes); i++) {
+		u64 msg = rtk_test_mgmt(APPLE_RTKIT_MGMT_IDLE_NOTIFY, notes[i].arg);
+
+		rtk->iop_power_state = notes[i].iop;
+		rtk->ap_power_state = notes[i].ap;
+		rtk->polled_idle_done = false;
+		reinit_completion(&rtk->strict_idle_done);
+		rtk_test_deliver(ctx, APPLE_RTKIT_EP_MGMT, msg);
+		KUNIT_EXPECT_EQ_MSG(test, rtk->polled_idle_done, notes[i].last, "polled, %d", i);
+		apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_MGMT, msg, false, 0);
+		KUNIT_EXPECT_EQ_MSG(test, completion_done(&rtk->strict_idle_done), notes[i].last,
+				    "received, %d", i);
+	}
+}
+
+static bool rtk_test_counted_fifo(struct apple_rtkit *rtk)
+{
+	return true;
+}
+
+static bool rtk_test_receive_enable(struct apple_rtkit *rtk)
+{
+	return false;
+}
+
+static struct rtk_test_ctx *rtk_test_counted_setup(struct kunit *test)
+{
+	rtk_test_polled_setup(test, -1);
+	kunit_activate_static_stub(test, apple_rtkit_counted_fifo, rtk_test_counted_fifo);
+	return test->priv;
+}
+
+/* The idle of a firmware whose CPU reads @status from the start, at a sleep's commit */
+static int rtk_test_sleep_idle(struct rtk_test_ctx *ctx, u32 status, unsigned int *us)
+{
+	unsigned long flags;
+	int ret;
+
+	ctx->cpu[0] = APPLE_ASC_CPU_CONTROL_RUN;
+	ctx->cpu[1] = status;
+	local_irq_save(flags);
+	ret = apple_rtkit_sleep_idle_polled(ctx->rtk, (__force void __iomem *)ctx->cpu, us);
+	local_irq_restore(flags);
+	return ret;
+}
+
+/* A CPU that reads stopped is not enough: the message sent after the acknowledgment is read. */
+static void rtk_test_polled_down_last_message(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = rtk_test_counted_setup(test);
+	unsigned int us;
+
+	ctx->last_msg_after = APPLE_RTKIT_QUIET_LOOPS / 2;
+	KUNIT_EXPECT_EQ(test, rtk_test_sleep_idle(ctx, 0xe, &us), 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_i2a, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->i2a_next, 3U);
+	/* And ends the wait. The run bit is the caller's. */
+	KUNIT_EXPECT_LT(test, ctx->n_polls, (unsigned int)APPLE_RTKIT_QUIET_LOOPS);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->cpu[0], (u32)APPLE_ASC_CPU_CONTROL_RUN);
+}
+
+/*
+ * One left from before does not end the wait, or the idle's own would stay unread. The second
+ * time both states read IDLE all along, as the first has left them.
+ */
+static void rtk_test_polled_down_stale_last_message(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = rtk_test_counted_setup(test);
+	unsigned int i, us;
+
+	ctx->last_msg_after = APPLE_RTKIT_QUIET_LOOPS / 2;
+	for (i = 1; i <= 2; i++) {
+		rtk_test_i2a(ctx, ctx->n_polls + 1, APPLE_RTKIT_EP_MGMT,
+			     rtk_test_mgmt(APPLE_RTKIT_MGMT_IDLE_NOTIFY, 0));
+		KUNIT_EXPECT_EQ(test, rtk_test_sleep_idle(ctx, 0xe, &us), 0);
+		KUNIT_ASSERT_EQ(test, ctx->n_i2a, 4 * i);
+		KUNIT_ASSERT_EQ(test, ctx->i2a_next, 4 * i);
+	}
+}
+
+/* A log in between is echoed, and the time to send the last message starts again. */
+static void rtk_test_polled_down_log_first(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = rtk_test_counted_setup(test);
+	unsigned int us;
+
+	ctx->n_logs = 1;
+	ctx->log_every = APPLE_RTKIT_QUIET_LOOPS - 10;
+	ctx->last_msg_after = 2 * ctx->log_every;
+	KUNIT_EXPECT_EQ(test, rtk_test_sleep_idle(ctx, 0xe, &us), 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_i2a, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->i2a_next, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->tx[2].msg1, (u32)APPLE_RTKIT_EP_SYSLOG);
+}
+
+/* Firmware without such a message only gets the time to send one. */
+static void rtk_test_polled_down_no_last_message(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = rtk_test_counted_setup(test);
+	unsigned int us;
+
+	KUNIT_EXPECT_EQ(test, rtk_test_sleep_idle(ctx, 0xe, &us), 0);
+	KUNIT_EXPECT_GE(test, ctx->n_polls, (unsigned int)APPLE_RTKIT_QUIET_LOOPS);
+	KUNIT_EXPECT_LT(test, ctx->n_polls, (unsigned int)APPLE_RTKIT_DOWN_LOOPS);
+}
+
+/* A CPU that never stops is reported, its mailbox read all the same, and stopped. */
+static void rtk_test_polled_down_running(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = rtk_test_counted_setup(test);
+	unsigned int us;
+
+	ctx->last_msg_after = APPLE_RTKIT_QUIET_LOOPS;
+	rtk_test_log_mark(ctx);
+	KUNIT_EXPECT_EQ(test, rtk_test_sleep_idle(ctx, 0xd, &us), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->i2a_next, 3U);
+	KUNIT_EXPECT_GE(test, us, 5000U);
+	KUNIT_EXPECT_TRUE(test, rtk_test_logged(ctx, "idle, but not stopped: status 0xd"));
+	KUNIT_EXPECT_EQ(test, ctx->cpu[0], 0U);
+}
+
+/* So is one that does not even answer: it can't add to what is read after this. */
+static void rtk_test_polled_idle_unanswered(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = rtk_test_counted_setup(test);
+	unsigned int us;
+
+	ctx->tx_room = 0;
+	KUNIT_EXPECT_EQ(test, rtk_test_sleep_idle(ctx, 0xd, &us), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->cpu[0], 0U);
+}
+
+/* A receive enable keeps such messages out: the run bit is left to the caller. */
+static void rtk_test_polled_idle_receive_enable(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	unsigned int us;
+
+	rtk_test_polled_setup(test, -1);
+	kunit_activate_static_stub(test, apple_rtkit_counted_fifo, rtk_test_receive_enable);
+	ctx->mbox.dev = ctx->rtk->dev;
+	KUNIT_EXPECT_EQ(test, rtk_test_sleep_idle(ctx, 0x2e, &us), 0);
+	KUNIT_EXPECT_EQ(test, rtk_test_sleep_idle(ctx, 0xe, &us), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->cpu[0], (u32)APPLE_ASC_CPU_CONTROL_RUN);
+}
+
+/* One that stops, but whose messages never end, is reported as that. */
+static void rtk_test_polled_down_not_quiet(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = rtk_test_counted_setup(test);
+	unsigned int us;
+
+	ctx->log_every = APPLE_RTKIT_QUIET_LOOPS / 2;
+	ctx->n_logs = (APPLE_RTKIT_DOWN_LOOPS + APPLE_RTKIT_QUIET_LOOPS) / ctx->log_every;
+	rtk_test_log_mark(ctx);
+	KUNIT_EXPECT_EQ(test, rtk_test_sleep_idle(ctx, 0xe, &us), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, rtk_test_logged(ctx, "idle, but not quiet: status 0xe"));
+	KUNIT_EXPECT_FALSE(test, rtk_test_logged(ctx, "not stopped"));
+}
+
+/* It is only for interrupts off: a live receive interrupt would read along. */
+static void rtk_test_polled_down_irqs_on(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = rtk_test_counted_setup(test);
+	void __iomem *cpu = (__force void __iomem *)ctx->cpu;
+	unsigned int us;
+
+	ctx->cpu[1] = 0xe;
+	kunit_warning_suppress(test) {
+		KUNIT_EXPECT_EQ(test, apple_rtkit_sleep_idle_polled(ctx->rtk, cpu, &us), 0);
+		KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 1);
+	}
+}
+
+/* Receive off on a counted FIFO: nothing stays in it, is answered, or waits for the wake. */
+static void rtk_test_recv_off_counted_fifo(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = rtk_test_counted_setup(test);
+	struct apple_rtkit *rtk = ctx->rtk;
+
+	ctx->mbox.rx = apple_rtkit_rx;
+	rtk_test_i2a(ctx, 1, APPLE_RTKIT_EP_SYSLOG, RTK_TEST_LOG);
+	rtk_test_i2a(ctx, 1, APPLE_RTKIT_EP_MGMT, rtk_test_mgmt(APPLE_RTKIT_MGMT_IDLE_NOTIFY, 0));
+
+	rtk_test_log_mark(ctx);
+	apple_rtkit_mailbox_recv_off(rtk);
+	KUNIT_EXPECT_EQ(test, ctx->i2a_next, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx + ctx->n_sent, 0U);
+	KUNIT_EXPECT_TRUE(test, kfifo_is_empty(&rtk->sync_ack_fifo));
+	KUNIT_EXPECT_TRUE(test, ctx->mbox.rx == apple_rtkit_rx);
+	KUNIT_EXPECT_TRUE(test, rtk_test_logged(ctx, "2 unread messages dropped at the stop"));
+	KUNIT_EXPECT_TRUE(test, rtk_test_logged(ctx, "last ep 0x0 0xc0000000000000"));
+}
+
+/* IDLE_NOTIFY, 1 ms after the IOP IDLE's acknowledgment, as the receive interrupt takes it */
+static void rtk_test_idle_last_msg(struct work_struct *work)
+{
+	struct rtk_test_ctx *ctx = container_of(work, struct rtk_test_ctx, last_msg);
+
+	usleep_range(1000, 1100);
+	apple_rtkit_rx_dispatch(ctx->rtk, APPLE_RTKIT_EP_MGMT,
+				rtk_test_mgmt(APPLE_RTKIT_MGMT_IDLE_NOTIFY, 0), false, 0);
+	WRITE_ONCE(ctx->notified, true);
+}
+
+static void rtk_test_idle_on_send(struct rtk_test_ctx *ctx, u8 ep, u64 message)
+{
+	u8 type = FIELD_GET(APPLE_RTKIT_MGMT_TYPE, message);
+	bool iop = type == APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE;
+
+	if (!iop && type != APPLE_RTKIT_MGMT_SET_AP_PWR_STATE)
+		return;
+	ctx->armed = READ_ONCE(ctx->rtk->strict_idle_waiting);
+	apple_rtkit_rx_dispatch(ctx->rtk, ep,
+				rtk_test_mgmt(iop ? APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK :
+						    APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK,
+					      message & APPLE_RTKIT_MGMT_PWR_STATE), false, 0);
+	if (iop && ctx->notifies)
+		queue_work(system_dfl_wq, &ctx->last_msg);
+}
+
+/*
+ * One idle of firmware whose CPU then reads @status. Returns how long it took and, in @read,
+ * whether the last message had been read by its end: from there on nothing reads it any more.
+ */
+static s64 rtk_test_process_idle(struct kunit *test, u32 status, bool notifies, bool *read)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	ktime_t start;
+	s64 us;
+	int ret;
+
+	INIT_WORK(&ctx->last_msg, rtk_test_idle_last_msg);
+	ctx->notifies = notifies;
+	ctx->notified = false;
+	ctx->on_send = rtk_test_idle_on_send;
+	ctx->cpu[1] = status;
+	start = ktime_get();
+	ret = apple_rtkit_sleep_idle(ctx->rtk, (__force void __iomem *)ctx->cpu);
+	us = ktime_us_delta(ktime_get(), start);
+	*read = READ_ONCE(ctx->notified);
+	flush_work(&ctx->last_msg);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, ctx->rtk->strict_idle_waiting);
+	return us;
+}
+
+/*
+ * In process context the receive interrupt reads the last message, so the idle lasts until then,
+ * and no longer: 0xe has all the bits it can get. A busy machine gets a few tries.
+ */
+static void rtk_test_sleep_idle_last_message(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	bool read = false;
+	s64 us = S64_MAX;
+	int i;
+
+	kunit_activate_static_stub(test, apple_rtkit_counted_fifo, rtk_test_counted_fifo);
+	for (i = 0; i < 10 && (!read || us >= APPLE_RTKIT_DOWN_US); i++)
+		us = rtk_test_process_idle(test, 0xe, true, &read);
+	KUNIT_EXPECT_TRUE(test, read);
+	KUNIT_EXPECT_LT(test, us, (s64)APPLE_RTKIT_DOWN_US);
+	KUNIT_EXPECT_TRUE(test, ctx->armed);
+
+	/* Firmware without one gets as long as its CPU has to stop. */
+	us = rtk_test_process_idle(test, 0xe, false, &read);
+	KUNIT_EXPECT_GE(test, us, (s64)APPLE_RTKIT_DOWN_US);
+}
+
+/* A mailbox with a receive enable: both status bits, and no wait for a message after them. */
+static void rtk_test_sleep_idle_receive_enable(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	s64 us = S64_MAX;
+	bool read;
+	int i;
+
+	kunit_activate_static_stub(test, apple_rtkit_counted_fifo, rtk_test_receive_enable);
+	for (i = 0; i < 10 && us >= APPLE_RTKIT_DOWN_US; i++)
+		us = rtk_test_process_idle(test, 0x2e, false, &read);
+	KUNIT_EXPECT_LT(test, us, (s64)APPLE_RTKIT_DOWN_US);
+	KUNIT_EXPECT_FALSE(test, ctx->armed);
+	us = rtk_test_process_idle(test, 0xe, false, &read);
+	KUNIT_EXPECT_GE(test, us, (s64)APPLE_RTKIT_DOWN_US);
+}
+
+static irqreturn_t rtk_test_recv_irq(int irq, void *data)
+{
+	return IRQ_HANDLED;
+}
+
+static bool rtk_test_recv_irq_on(struct rtk_test_ctx *ctx)
+{
+	return !irqd_irq_disabled(irq_get_irq_data(ctx->mbox.irq_recv_not_empty));
+}
+
+static void rtk_test_free_recv_irq(void *data)
+{
+	struct rtk_test_ctx *ctx = data;
+
+	free_irq(ctx->mbox.irq_recv_not_empty, ctx);
+	irq_free_desc(ctx->mbox.irq_recv_not_empty);
+}
+
+/* As apple_mbox_start() leaves it: a reference to its power, and the receive interrupt enabled */
+static void rtk_test_mbox_started(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_mbox *mbox = &ctx->mbox;
+	int irq, ret;
+
+	irq = irq_alloc_desc(NUMA_NO_NODE);
+	KUNIT_ASSERT_GT(test, irq, 0);
+	irq_set_chip_and_handler(irq, &dummy_irq_chip, handle_simple_irq);
+	irq_clear_status_flags(irq, IRQ_NOREQUEST);
+	ret = request_irq(irq, rtk_test_recv_irq, 0, "apple-rtkit-test", ctx);
+	if (ret)
+		irq_free_desc(irq);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	mbox->irq_recv_not_empty = irq;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtk_test_free_recv_irq, ctx), 0);
+	mbox->dev = ctx->rtk->dev;
+	pm_runtime_get_noresume(mbox->dev);
+	mbox->active = true;
+	mbox->rx = apple_rtkit_rx;
+}
+
+/* All of apple_rtkit_mailbox_off() but the receive enable, for which there are no registers here */
+static void rtk_test_mailbox_off(struct apple_rtkit *rtk)
+{
+	struct rtk_test_ctx *ctx = rtk->cookie;
+
+	ctx->run_at_off = ctx->cpu[0] & APPLE_ASC_CPU_CONTROL_RUN;
+	apple_rtkit_quiesce_rx(rtk);
+}
+
+/*
+ * The FIFO of a CPU that has not stopped: each time it has been read, there is another log, until
+ * the run bit is off. Once the mailbox is stopped it may have no power.
+ */
+static void rtk_test_stop_poll(struct apple_rtkit *rtk)
+{
+	struct rtk_test_ctx *ctx = rtk->cookie;
+
+	KUNIT_EXPECT_TRUE(ctx->test, ctx->mbox.active);
+	KUNIT_EXPECT_FALSE(ctx->test, rtk_test_recv_irq_on(ctx));
+	rtk_test_polled_poll(rtk);
+	if (ctx->cpu[0] & APPLE_ASC_CPU_CONTROL_RUN)
+		rtk_test_i2a(ctx, ctx->n_polls + 1, APPLE_RTKIT_EP_SYSLOG, RTK_TEST_LOG);
+}
+
+/* A message whose handling, with an answer at its end, outlasts all waits of the stop */
+static void rtk_test_busy_msg(struct work_struct *work)
+{
+	struct rtk_test_ctx *ctx = container_of(work, struct rtk_test_ctx, busy);
+
+	msleep(4 * APPLE_RTKIT_DOWN_US / USEC_PER_MSEC);
+	ctx->busy_after_stop = !(READ_ONCE(ctx->cpu[0]) & APPLE_ASC_CPU_CONTROL_RUN);
+}
+
+/* The stop of a firmware that acknowledges both idles, but whose CPU goes on */
+static void rtk_test_sleep_stop(struct kunit *test, bool counted)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+
+	rtk_test_polled_setup(test, -1);
+	rtk_test_mbox_started(test);
+	kunit_activate_static_stub(test, apple_rtkit_counted_fifo,
+				   counted ? rtk_test_counted_fifo : rtk_test_receive_enable);
+	kunit_activate_static_stub(test, apple_rtkit_mailbox_off, rtk_test_mailbox_off);
+	kunit_activate_static_stub(test, apple_rtkit_polled_poll, rtk_test_stop_poll);
+	ctx->on_send = rtk_test_idle_on_send;
+	ctx->cpu[0] = APPLE_ASC_CPU_CONTROL_RUN;
+	ctx->cpu[1] = 0xd;
+	rtk_test_i2a(ctx, 1, APPLE_RTKIT_EP_SYSLOG, RTK_TEST_LOG);
+	INIT_WORK(&ctx->busy, rtk_test_busy_msg);
+	queue_work(rtk->wq, &ctx->busy);
+	/* Behind it waits one for the client. */
+	set_bit(APPLE_RTKIT_APP_ENDPOINT_START, rtk->endpoints);
+	rtk_test_deliver(ctx, APPLE_RTKIT_APP_ENDPOINT_START, 0);
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_sleep_stop(rtk, (__force void __iomem *)ctx->cpu), 0);
+	KUNIT_EXPECT_EQ(test, ctx->cpu[0], 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->mbox.active);
+	KUNIT_EXPECT_NULL(test, ctx->mbox.rx);
+
+	/* The stop waits for the handler that runs, and nothing else is handled or answered. */
+	flush_workqueue(rtk->wq);
+	KUNIT_EXPECT_FALSE(test, ctx->busy_after_stop);
+	KUNIT_EXPECT_EQ(test, ctx->n_recv, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 2U);
+
+	/* The mailbox's next start enables the interrupt, and does so once. */
+	KUNIT_EXPECT_FALSE(test, rtk_test_recv_irq_on(ctx));
+	enable_irq(ctx->mbox.irq_recv_not_empty);
+	KUNIT_EXPECT_TRUE(test, rtk_test_recv_irq_on(ctx));
+}
+
+/* A counted FIFO is read when the CPU can't add to it any more, and before the mailbox stops. */
+static void rtk_test_sleep_stop_counted_fifo(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+
+	rtk_test_sleep_stop(test, true);
+	KUNIT_EXPECT_EQ(test, ctx->n_i2a, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->i2a_next, ctx->n_i2a);
+}
+
+/* A receive enable goes off before the run bit, and what waits behind it is left there. */
+static void rtk_test_sleep_stop_receive_enable(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+
+	rtk_test_sleep_stop(test, false);
+	KUNIT_EXPECT_TRUE(test, ctx->run_at_off);
+	KUNIT_EXPECT_EQ(test, ctx->n_polls, 0U);
+}
+
 static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_ans_managed_idle_pair),
 	KUNIT_CASE(rtk_test_ans_managed_stale),
@@ -3031,6 +3522,21 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_polled_end_hands_off),
 	KUNIT_CASE(rtk_test_polled_app_ack),
 	KUNIT_CASE(rtk_test_polled_app_ack_handoff),
+	KUNIT_CASE(rtk_test_idle_notify_states),
+	KUNIT_CASE(rtk_test_polled_down_last_message),
+	KUNIT_CASE(rtk_test_polled_down_stale_last_message),
+	KUNIT_CASE(rtk_test_polled_down_log_first),
+	KUNIT_CASE(rtk_test_polled_down_no_last_message),
+	KUNIT_CASE(rtk_test_polled_down_running),
+	KUNIT_CASE(rtk_test_polled_down_not_quiet),
+	KUNIT_CASE(rtk_test_polled_down_irqs_on),
+	KUNIT_CASE(rtk_test_polled_idle_unanswered),
+	KUNIT_CASE(rtk_test_polled_idle_receive_enable),
+	KUNIT_CASE(rtk_test_recv_off_counted_fifo),
+	KUNIT_CASE(rtk_test_sleep_idle_last_message),
+	KUNIT_CASE(rtk_test_sleep_idle_receive_enable),
+	KUNIT_CASE(rtk_test_sleep_stop_counted_fifo),
+	KUNIT_CASE(rtk_test_sleep_stop_receive_enable),
 	KUNIT_CASE(rtk_test_hold_rx_flushes_sync_ack_without_sync_syslog_ack),
 	KUNIT_CASE(rtk_test_readopt_balances_saved_jobs_on_cancel),
 	KUNIT_CASE(rtk_test_saved_queue_duplicate_tracked),

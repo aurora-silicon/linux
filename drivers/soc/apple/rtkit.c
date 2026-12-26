@@ -39,6 +39,10 @@
 
 #define APPLE_RTKIT_POLLED_STEP_US 10
 #define APPLE_RTKIT_POLLED_LOOPS   20000
+/* An idled CPU stops within 5 ms. Nothing for 1 ms then: the firmware has no last message. */
+#define APPLE_RTKIT_DOWN_US	   5000
+#define APPLE_RTKIT_DOWN_LOOPS	   (APPLE_RTKIT_DOWN_US / APPLE_RTKIT_POLLED_STEP_US)
+#define APPLE_RTKIT_QUIET_LOOPS	   100
 
 #define APPLE_RTKIT_CRASHLOG_CRASH 1
 
@@ -97,7 +101,10 @@ enum {
 
 #define APPLE_ASC_CPU_CONTROL_RUN BIT(4)
 
-/* From the CPU control register. Both bits wait for the firmware's last message to be read. */
+/*
+ * From the CPU control register. Both bits wait for the firmware's last message to be read.
+ * ASCWrap v8 has no IDLE bit: each idled co-processor of the T8152 reads 0xe.
+ */
 #define APPLE_ASC_CPU_STATUS 4
 #define APPLE_ASC_CPU_STATUS_STOPPED BIT(1)
 #define APPLE_ASC_CPU_STATUS_IDLE BIT(5)
@@ -529,6 +536,14 @@ static void apple_rtkit_management_rx_ap_pwr_ack(struct apple_rtkit *rtk,
 	complete_all(&rtk->ap_pwr_ack_completion);
 }
 
+/* Whether an IDLE_NOTIFY is about the idle just acknowledged, not one from before it. */
+static bool apple_rtkit_idle_notified(struct apple_rtkit *rtk, u64 msg)
+{
+	return !(msg & GENMASK_ULL(51, 0)) &&
+	       rtk->iop_power_state == APPLE_RTKIT_PWR_STATE_IDLE &&
+	       rtk->ap_power_state == APPLE_RTKIT_PWR_STATE_IDLE;
+}
+
 static void apple_rtkit_management_rx(struct apple_rtkit *rtk, u64 msg)
 {
 	u8 type = FIELD_GET(APPLE_RTKIT_MGMT_TYPE, msg);
@@ -547,9 +562,7 @@ static void apple_rtkit_management_rx(struct apple_rtkit *rtk, u64 msg)
 		apple_rtkit_management_rx_ap_pwr_ack(rtk, msg);
 		break;
 	case APPLE_RTKIT_MGMT_IDLE_NOTIFY:
-		if (READ_ONCE(rtk->strict_idle_waiting) && !(msg & GENMASK_ULL(51, 0)) &&
-		    rtk->iop_power_state == APPLE_RTKIT_PWR_STATE_IDLE &&
-		    rtk->ap_power_state == APPLE_RTKIT_PWR_STATE_IDLE)
+		if (READ_ONCE(rtk->strict_idle_waiting) && apple_rtkit_idle_notified(rtk, msg))
 			complete(&rtk->strict_idle_done);
 		dev_dbg(rtk->dev, "RTKit: co-processor idle: 0x%llx\n", msg);
 		break;
@@ -3601,6 +3614,9 @@ EXPORT_SYMBOL_GPL(apple_rtkit_warm_restart_stopped);
 
 void apple_rtkit_mailbox_off(struct apple_rtkit *rtk)
 {
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_mailbox_off, rtk);
+#endif
 	apple_mbox_set_recv_enabled(rtk->mbox, false);
 	apple_rtkit_quiesce_rx(rtk);
 }
@@ -3926,23 +3942,59 @@ int apple_rtkit_restart_started_eps(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_restart_started_eps);
 
+/* ASCWrap v8: a mailbox without a receive enable, whose CPU_STATUS has no IDLE bit. */
+static bool apple_rtkit_counted_fifo(struct apple_rtkit *rtk)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_counted_fifo, rtk);
+#endif
+	return apple_mbox_is_counted_fifo(rtk->mbox);
+}
+
+/* What CPU_STATUS reads once an idled CPU has stopped */
+static u32 apple_rtkit_cpu_down(bool counted)
+{
+	return counted ? APPLE_ASC_CPU_STATUS_STOPPED : APPLE_ASC_CPU_STATUS_DOWN;
+}
+
+/* Twice, each time from what it reads back */
+static void apple_rtkit_run_off(void __iomem *cpu_control)
+{
+	writel(readl(cpu_control) & ~APPLE_ASC_CPU_CONTROL_RUN, cpu_control);
+	writel(readl(cpu_control) & ~APPLE_ASC_CPU_CONTROL_RUN, cpu_control);
+}
+
 static int apple_rtkit_sleep_idle(struct apple_rtkit *rtk, void __iomem *cpu_control)
 {
+	bool counted = apple_rtkit_counted_fifo(rtk);
+	u32 down = apple_rtkit_cpu_down(counted);
+	bool notified;
 	u32 status;
 	int ret;
 
+	/* apple_rtkit_management_rx() tells when the firmware has sent IDLE_NOTIFY. */
+	if (counted) {
+		reinit_completion(&rtk->strict_idle_done);
+		WRITE_ONCE(rtk->strict_idle_waiting, true);
+	}
 	ret = apple_rtkit_idle(rtk);
 	if (ret)
-		return ret;
+		goto out;
 
-	ret = readl_poll_timeout(cpu_control + APPLE_ASC_CPU_STATUS, status,
-				 (status & APPLE_ASC_CPU_STATUS_DOWN) == APPLE_ASC_CPU_STATUS_DOWN,
-				 100, 5000);
 	/* Both idles took, so it doesn't run on: stop it as if the status had shown it. */
-	if (ret)
+	if (readl_poll_timeout(cpu_control + APPLE_ASC_CPU_STATUS, status,
+			       (status & down) == down, 100, APPLE_RTKIT_DOWN_US))
 		dev_warn(rtk->dev, "RTKit: idle, but not stopped: status %#x\n", status);
-
-	return 0;
+	/*
+	 * As in apple_rtkit_polled_down(): give firmware that sends a last message the time
+	 * to do so, as long as the interrupt still reads it. The caller turns that off next.
+	 */
+	if (counted)
+		read_poll_timeout(completion_done, notified, notified, 100, APPLE_RTKIT_DOWN_US,
+				  false, &rtk->strict_idle_done);
+out:
+	WRITE_ONCE(rtk->strict_idle_waiting, false);
+	return ret;
 }
 
 /* The polled idle's mailbox access, which the tests replace with a model. */
@@ -4095,6 +4147,9 @@ static void apple_rtkit_polled_rx(struct apple_mbox *mbox, struct apple_mbox_msg
 			rtk->iop_power_state = state;
 		else if (type == APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK)
 			rtk->ap_power_state = state;
+		else if (type == APPLE_RTKIT_MGMT_IDLE_NOTIFY &&
+			 apple_rtkit_idle_notified(rtk, msg.msg0))
+			rtk->polled_idle_done = true;
 	} else if (apple_rtkit_notification_msg(ep, msg.msg0)) {
 		apple_rtkit_polled_echo(rtk, msg);
 	} else if (ep >= APPLE_RTKIT_APP_ENDPOINT_START &&
@@ -4187,6 +4242,8 @@ void apple_rtkit_polled_begin(struct apple_rtkit *rtk)
 
 	/* Then what's already waiting is answered, or the firmware may not go idle. */
 	apple_rtkit_polled_poll(rtk);
+	/* An IDLE_NOTIFY among it is not of the idle that comes now. */
+	rtk->polled_idle_done = false;
 	rtk->polled_seen = 0;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_begin);
@@ -4294,9 +4351,65 @@ int apple_rtkit_polled_iop_idle(struct apple_rtkit *rtk, unsigned int *us)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_iop_idle);
 
+/*
+ * apple_rtkit_polled_down() - Wait for an idled co-processor's CPU to stop
+ * @rtk: RTKit reference
+ * @cpu_control: its ASC's CPU control register
+ * @us: the microseconds spent waiting are added to it
+ *
+ * Between apple_rtkit_polled_begin() and apple_rtkit_polled_end(), after the IOP
+ * IDLE was acknowledged, and before the caller clears the run bit. Some firmware
+ * sends one more message then, IDLE_NOTIFY. It has to be read: a counted FIFO has
+ * no receive enable to turn off instead, and a message left in the T8152's post
+ * office keeps the whole SoC from powering down, until the watchdog resets it. So
+ * this reads the mailbox until the CPU has stopped and either IDLE_NOTIFY was
+ * among the messages or none has come for a while.
+ *
+ * Context: Interrupts off, one CPU, as for apple_rtkit_polled_begin(). Does not
+ * sleep; busy-waits up to 6 ms.
+ * Return: 0 once the CPU has stopped with the mailbox empty, -ETIMEDOUT if it did
+ * not, or the error that lost an owed echo.
+ */
+static int apple_rtkit_polled_down(struct apple_rtkit *rtk, void __iomem *cpu_control,
+				   unsigned int *us)
+{
+	u32 mask = apple_rtkit_cpu_down(apple_rtkit_counted_fifo(rtk));
+	unsigned int seen, quiet = 0;
+	bool down = false;
+	u32 status = 0;
+	int i, ret;
+
+	/* As in apple_rtkit_polled_iop_idle() */
+	WARN_ON_ONCE(!irqs_disabled());
+	for (i = 0; i < APPLE_RTKIT_DOWN_LOOPS + APPLE_RTKIT_QUIET_LOOPS; i++) {
+		seen = rtk->polled_seen;
+		ret = apple_rtkit_polled_step(rtk);
+		if (ret && ret != -EBUSY)
+			return ret;
+		/* Only a mailbox found empty after the CPU had stopped stays empty. */
+		if (ret || !down || rtk->polled_seen != seen)
+			quiet = 0;
+		else if (rtk->polled_idle_done || ++quiet == APPLE_RTKIT_QUIET_LOOPS)
+			goto down;
+		status = readl(cpu_control + APPLE_ASC_CPU_STATUS);
+		down = (status & mask) == mask;
+		udelay(APPLE_RTKIT_POLLED_STEP_US);
+		*us += APPLE_RTKIT_POLLED_STEP_US;
+	}
+	dev_err(rtk->dev, "RTKit: idle, but not %s: status %#x, last ep %#x %#llx\n",
+		down ? "quiet" : "stopped", status, rtk->polled_last.msg1, rtk->polled_last.msg0);
+	return -ETIMEDOUT;
+
+down:
+	dev_dbg(rtk->dev, "RTKit: idle and stopped after %u us: status %#x, last ep %#x %#llx\n",
+		*us, status, rtk->polled_last.msg1, rtk->polled_last.msg0);
+	return 0;
+}
+
 int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_control,
 				  unsigned int *us)
 {
+	bool counted = cpu_control && apple_rtkit_counted_fifo(rtk);
 	u32 status;
 	int ret;
 
@@ -4331,6 +4444,8 @@ int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_con
 		}
 		if (!ret && status != 0x6e)
 			ret = -ETIMEDOUT;
+	} else if (!ret && counted) {
+		ret = apple_rtkit_polled_down(rtk, cpu_control, us);
 	} else if (!ret && !apple_mbox_ans_idle_status(rtk->mbox, &status)) {
 		int i;
 
@@ -4354,6 +4469,13 @@ int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_con
 	}
 
 	apple_rtkit_polled_end(rtk);
+
+	/*
+	 * The caller stops the CPU whatever this returns, after apple_rtkit_mailbox_recv_off().
+	 * One that still runs could add to a counted FIFO in between, so it stops here.
+	 */
+	if (ret && counted)
+		apple_rtkit_run_off(cpu_control);
 
 	return ret;
 }
@@ -4393,9 +4515,47 @@ int apple_rtkit_ap_idle_polled(struct apple_rtkit *rtk, unsigned int *us)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_ap_idle_polled);
 
+/* Not answered, nor left for after the wake: the firmware that sent it is being stopped. */
+static void apple_rtkit_late_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie)
+{
+	struct apple_rtkit *rtk = cookie;
+
+	rtk->polled_seen++;
+	rtk->polled_last = msg;
+}
+
 void apple_rtkit_mailbox_recv_off(struct apple_rtkit *rtk)
 {
-	apple_mbox_set_recv_enabled(rtk->mbox, false);
+	void (*rx)(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie);
+	struct apple_mbox_msg last;
+	unsigned long flags;
+	unsigned int seen;
+
+	if (!apple_rtkit_counted_fifo(rtk)) {
+		apple_mbox_set_recv_enabled(rtk->mbox, false);
+		return;
+	}
+
+	/*
+	 * No receive enable. What a firmware that did not go idle has left in the FIFO
+	 * would keep the SoC from powering down, see apple_rtkit_polled_down().
+	 */
+	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
+	rx = rtk->mbox->rx;
+	apple_rtkit_set_rx_locked(rtk, apple_rtkit_late_rx);
+	rtk->polled_seen = 0;
+	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
+
+	apple_rtkit_polled_poll(rtk);
+
+	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
+	apple_rtkit_set_rx_locked(rtk, rx);
+	seen = rtk->polled_seen;
+	last = rtk->polled_last;
+	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
+	if (seen)
+		dev_warn(rtk->dev, "RTKit: %u unread messages dropped at the stop, last ep %#x %#llx\n",
+			 seen, last.msg1, last.msg0);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_mailbox_recv_off);
 
@@ -4407,17 +4567,33 @@ EXPORT_SYMBOL_GPL(apple_rtkit_mailbox_status);
 
 int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void __iomem *cpu_control)
 {
+	bool counted = apple_rtkit_counted_fifo(rtk);
 	int ret;
 
 	ret = apple_rtkit_sleep_idle(rtk, cpu_control);
 	if (ret)
 		return ret;
 
-	apple_rtkit_mailbox_off(rtk);
+	/*
+	 * A counted FIFO can get a message until the run bit is off. Nothing is handled or
+	 * answered any more, but its mailbox stays on, to be read once none can come.
+	 */
+	if (counted) {
+		WRITE_ONCE(rtk->shutting_down, true);
+		apple_rtkit_hold_rx(rtk);
+		apple_rtkit_flush_rx(rtk);
+	} else {
+		apple_rtkit_mailbox_off(rtk);
+	}
 
-	/* Twice, each time from what it reads back. */
-	writel(readl(cpu_control) & ~APPLE_ASC_CPU_CONTROL_RUN, cpu_control);
-	writel(readl(cpu_control) & ~APPLE_ASC_CPU_CONTROL_RUN, cpu_control);
+	apple_rtkit_run_off(cpu_control);
+
+	if (counted) {
+		apple_rtkit_mailbox_recv_off(rtk);
+		apple_rtkit_mailbox_off(rtk);
+		/* Only the hold: the interrupt stays off until the mailbox starts again. */
+		apple_rtkit_resume_rx(rtk);
+	}
 
 	return 0;
 }
