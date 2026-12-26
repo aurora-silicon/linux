@@ -10392,24 +10392,32 @@ static bool dcp_fixed_phy_disabled(struct device *dev)
 	return disabled;
 }
 
+/* A processor that also has Type-C routes can go on without its fixed output. */
+static bool dcp_fixed_output_optional(struct apple_dcp *dcp)
+{
+	return dcp->external_native || dcp_has_available_typec_routes(dcp->dev->of_node);
+}
+
 /*
  * A T6030 external processor's fixed (HDMI) output is optional. Its Type-C
  * routes must register whatever happens to that output: every USB-C port
  * lists them and waits for them, as the panel's DRM device waits for this
  * processor. Keep deferring while the HDMI parts may still appear, then go
- * on as a Type-C-only pipe. Elsewhere the error ends the probe, as before.
+ * on as a Type-C-only pipe. Elsewhere the error ends the probe, as before,
+ * unless the fixed output's PHY is disabled (dcp_fixed_phy_get()).
  */
 static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *what)
 {
-	if (!dcp->external_native)
+	if (!dcp_fixed_output_optional(dcp))
 		return err;
 	if (err == -EPROBE_DEFER) {
 		err = driver_deferred_probe_check_state(dcp->dev);
 		if (err == -EPROBE_DEFER)
 			return err;
 	}
-	dev_err(dcp->dev, "HDMI output unusable (%s: %d); USB-C displays are not affected\n",
-		what, err);
+	/* -ENODEV: the boot loader left the output off, which is no fault. */
+	dev_printk(err == -ENODEV ? KERN_INFO : KERN_ERR, dcp->dev,
+		   "HDMI output unusable (%s: %d); USB-C displays are not affected\n", what, err);
 	if (dcp->fixed_route_selected)
 		mux_control_deselect(dcp->fixed_xbar);
 	dcp->fixed_route_selected = false;
@@ -10428,6 +10436,26 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
 	dcp->fixed_phy = NULL;
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 	dcp->connector_type = DRM_MODE_CONNECTOR_USB;
+	return 0;
+}
+
+static int dcp_fixed_phy_get(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (dcp_fixed_output_optional(dcp) && dcp_fixed_phy_disabled(dcp->dev))
+		return dcp_fixed_output_error(dcp, -ENODEV, "dp-phy");
+
+	dcp->phy = devm_phy_optional_get(dcp->dev, "dp-phy");
+	if (IS_ERR(dcp->phy) && dcp->external_native) {
+		ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->phy), "dp-phy");
+		if (ret)
+			return ret;
+	}
+	if (IS_ERR(dcp->phy)) {
+		dev_err(dcp->dev, "Failed to get dp-phy: %ld\n", PTR_ERR(dcp->phy));
+		return PTR_ERR(dcp->phy);
+	}
 	return 0;
 }
 
@@ -11527,19 +11555,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (dcp->external && fw_compat == DCP_FIRMWARE_V_27_0)
 		return dcp_ext272_probe(dcp);
 
-	if (dcp->external_native && dcp_fixed_phy_disabled(dev))
-		dcp->phy = ERR_PTR(-ENODEV);
-	else
-		dcp->phy = devm_phy_optional_get(dev, "dp-phy");
-	if (IS_ERR(dcp->phy) && dcp->external_native) {
-		ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->phy), "dp-phy");
-		if (ret)
-			return ret;
-	}
-	if (IS_ERR(dcp->phy)) {
-		dev_err(dev, "Failed to get dp-phy: %ld\n", PTR_ERR(dcp->phy));
-		return PTR_ERR(dcp->phy);
-	}
+	ret = dcp_fixed_phy_get(dcp);
+	if (ret)
+		return ret;
 	dcp->fixed_phy = dcp->phy;
 
 	if (fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||

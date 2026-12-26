@@ -269,10 +269,13 @@
 /*
  * The SMC pcIO outputs this board drives, as pKW8('pcIO', lo, hi) templates written
  * (hi << 32) | lo with the level in the low bits. The AFE reset above uses gp1c.
- *   0 sd_pwr_en (0x0, 0x190000): ADT pcie-sdreader function-sd_pwr_en
+ *   0 sd_pwr_en      (0x0, 0x190000):      ADT pcie-sdreader function-sd_pwr_en
+ *   1 dp2hdmi_pwr_en (0x0, 0x1a0000):      ADT dp2hdmi-gpio0, the HDMI converter's power
+ *   2 hdmi_pwr_en    (0x800000, 0xf0000):  enables (t6050-atc3-hdmi.dtsi)
  */
 &smc_pcio {
-	apple,output-commands = /bits/ 64 <0x0019000000000000>;
+	apple,output-commands = /bits/ 64 <0x0019000000000000 0x001a000000000000
+					   0x000f000000800000>;
 };
 
 / {
@@ -432,9 +435,12 @@
 #include "t6050-atc0-enable.dtsi"
 #include "t6050-macbook-pro-14-rx-top.dtsi"
 
-/* The routers' LSTX pins: 77 (acio0), 79 (acio1) and 81 (acio2) */
+/*
+ * Free for their owners: 14 is the HDMI converter's hotplug (15, its force-dpfu, stays reserved),
+ * and 77 (acio0), 79 (acio1) and 81 (acio2) are the routers' LSTX pins.
+ */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>;
 };
 
 /*
@@ -630,21 +636,32 @@
 #include "t6050-j714s-gpu-panel.dtsi"
 
 /*
+ * The HDMI port (ATC3, dcpext0's fixed output). Its converter's power enables are pcIO outputs
+ * 2 (hdmi_pwr_en) and 1 (dp2hdmi_pwr_en) above. dcpext0 also drives this board's Type-C routes,
+ * so the node below lists the fixed PHY and crossbar output first and the routes' after them
+ * (a hybrid pipeline).
+ */
+#define T6050_HDMI_PWREN_LINE		2
+#define T6050_DP2HDMI_PWREN_LINE	1
+#include "t6050-atc3-hdmi.dtsi"
+
+/*
  * dcpext0's Type-C routes, on all three ports. Before the other engines' (below), whose PD
  * controller endpoints follow these.
  */
 &dcpext0 {
-	apple,connector-type = "USB-C";
 	apple,dptx-die = <0>;
 	apple,typec-dptx-phys = <2 1 0>;
 	apple,typec-mux-indices = <0 0 0>;
-	phys = <&atc2_phy 6>, <&atc1_phy 6>, <&atc0_phy 6>;
-	phy-names = "typec0", "typec1", "typec2";
-	mux-controls = <&atc2_xbar 0>, <&atc2_xbar 1>, <&atc2_xbar 2>, <&atc2_xbar 3>,
+	phys = <&atc3_phy>, <&atc2_phy 6>, <&atc1_phy 6>, <&atc0_phy 6>;
+	phy-names = "dp-phy", "typec0", "typec1", "typec2";
+	mux-controls = <&atc3_dpxbar 0>,
+		       <&atc2_xbar 0>, <&atc2_xbar 1>, <&atc2_xbar 2>, <&atc2_xbar 3>,
 		       <&atc2_xbar 4>, <&atc1_dpxbar 0>, <&atc1_dpxbar 1>, <&atc1_dpxbar 2>,
 		       <&atc1_dpxbar 3>, <&atc1_dpxbar 4>, <&atc0_dpxbar 0>, <&atc0_dpxbar 1>,
 		       <&atc0_dpxbar 2>, <&atc0_dpxbar 3>, <&atc0_dpxbar 4>;
-	mux-control-names = "typec0", "typec0-dpin0", "typec0-dpin1", "typec0-dpin2",
+	mux-control-names = "dp-xbar",
+			    "typec0", "typec0-dpin0", "typec0-dpin1", "typec0-dpin2",
 			    "typec0-dpin3", "typec1", "typec1-dpin0", "typec1-dpin1",
 			    "typec1-dpin2", "typec1-dpin3", "typec2", "typec2-dpin0",
 			    "typec2-dpin1", "typec2-dpin2", "typec2-dpin3";

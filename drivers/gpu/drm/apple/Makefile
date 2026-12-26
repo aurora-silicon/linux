@@ -82,4 +82,5 @@ appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += v14-plane-test.o
 appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += audio-no-sio-test.dtbo.o
 appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += dcp-audio-idle-test.dtbo.o
 appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += dcp-h17p-ext-route-test.dtbo.o
+appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += dcp-fixed-phy-test.dtbo.o
 appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += dcp-south-pmgr-test.dtbo.o
