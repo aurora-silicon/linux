@@ -11,6 +11,7 @@ config DRM_AURORA
 	depends on DRM_APPLE || !DRM_APPLE
 	depends on APPLE_PMGR_MISC || !APPLE_PMGR_MISC
 	depends on APPLE_PMP || !APPLE_PMP
+	depends on !ARM64_APPLE_GL2_PTMON # lacks GL2 GPU UAT mediation; use DRM_ASAHI
 	select DRM_GEM_SHMEM_HELPER
 	select RUST_DRM_GEM_SHMEM_HELPER
 	select APPLE_PMP_REPORT if OF && PM

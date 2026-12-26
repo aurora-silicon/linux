@@ -2664,6 +2664,8 @@ config ARM64_APPLE_GL2_PTMON
 	depends on ARM64_VMSA_OPS
 	depends on !KVM || KVM_ARM_HYP_MEDIATION
 	depends on !ARM_SDE_INTERFACE # SDEI directly switches VBAR_EL1 in NMI context
+	depends on !UNMAP_KERNEL_AT_EL0 # KPTI directly switches VBAR_EL1 on EL0 exit
+	depends on !MITIGATE_SPECTRE_BRANCH_HISTORY # Spectre-BHB directly writes VBAR_EL1
 	help
 	  Connect the arm64 VMSA register ops, pre-established secondary CPU
 	  start, KVM VHE EL2 mediation, and (when booted in full mode with
