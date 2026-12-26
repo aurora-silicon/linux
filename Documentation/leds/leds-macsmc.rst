@@ -31,3 +31,7 @@ turns it off.
 The firmware also gets the LED back while the system sleeps, at shutdown and
 when the driver is removed. After sleep the driver restores the state that user
 space last set.
+
+If the SMC does not take the write that hands the LED back, the driver logs a
+warning, ``macsmc-auto`` stays active, and the next sleep or shutdown tries
+again. Until then the LED may keep its old state.

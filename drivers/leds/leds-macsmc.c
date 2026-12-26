@@ -111,10 +111,13 @@ static int macsmc_led_trigger_activate(struct led_classdev *cdev)
 	guard(mutex)(&led->lock);
 	led->automatic = true;
 	ret = macsmc_led_sync(led);
-	/* The LED core drops the trigger then, without a call to deactivate() */
+	/*
+	 * Not returned: the LED core would drop the trigger and turn the LED
+	 * off. The next suspend, resume or shutdown writes the key again.
+	 */
 	if (ret)
-		led->automatic = false;
-	return ret;
+		dev_warn(led->dev, "failed to hand back the LED: %d\n", ret);
+	return 0;
 }
 
 /* Writes nothing: the LED core sets the brightness next */
