@@ -1929,6 +1929,55 @@ static void atcphy_test_cio_sleep_s2idle_keep_phy(struct kunit *test)
 
 	pm_suspend_target_state = target;
 }
+
+/*
+ * A deep sleep in CIO mode takes the PIPE handler's state with the PHY's power.
+ * apple_atcphy_cio_on() has to park the PIPE again with the dummy PHY enabled, or
+ * the port refuses the PIPE lock of a USB3 device plugged in after the sleep.
+ */
+static void atcphy_test_cio_sleep_deep_restores_pipe(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+	suspend_state_t target = pm_suspend_target_state;
+	u32 *core_regs, *pipe_regs;
+	struct phy *cio;
+
+	atcphy_test_fake_regs(test, atcphy);
+	pipe_regs = kunit_kzalloc(test, PIPEHANDLER_T8132_USB2_CONFIG + 4, GFP_KERNEL);
+	cio = kunit_kzalloc(test, sizeof(*cio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pipe_regs);
+	KUNIT_ASSERT_NOT_NULL(test, cio);
+	atcphy->regs.pipehandler = (__force void __iomem *)pipe_regs;
+	cio->ops = &apple_atc_usb3_phy_ops;
+	phy_set_drvdata(cio, atcphy);
+	atcphy->hw = &atcphy_hw_t8132;
+	atcphy->t8132_ss = true;
+	atcphy->t8132_common_owned = true;
+	atcphy->cio_tunables = true;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+	core_regs = (__force u32 *)atcphy->regs.core;
+	core_regs[ATCPHY_MISC / sizeof(u32)] = ATCPHY_MISC_RESET_N;
+
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_prepare(cio), 0);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_off(cio), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->cio_sleep.off);
+
+	/* The sleep: the PIPE handler is back at reset values, the PHY powers up. */
+	memset(pipe_regs, 0, PIPEHANDLER_T8132_USB2_CONFIG + 4);
+	core_regs[ATCPHY_POWER_STAT / sizeof(u32)] = ATCPHY_POWER_SLEEP_BIG |
+						     ATCPHY_POWER_SLEEP_SMALL;
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_on(cio), 0);
+	KUNIT_EXPECT_TRUE(test, pipe_regs[PIPEHANDLER_NONSELECTED_OVERRIDE / sizeof(u32)] &
+				PIPEHANDLER_DUMMY_PHY_EN);
+	KUNIT_EXPECT_TRUE(test, pipe_regs[PIPEHANDLER_T8132_USB2_CONFIG / sizeof(u32)] &
+				PIPEHANDLER_T8132_USB2_CONFIG_EN);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_finish(cio), 0);
+
+	pm_suspend_target_state = target;
+}
 #endif
 
 /* The hold follows the busy state, with one reference at most. */
@@ -2515,6 +2564,7 @@ static struct kunit_case atcphy_t8132_pm_test_cases[] = {
 	KUNIT_CASE(atcphy_test_usb4_cio_pd_hold_suspend),
 	KUNIT_CASE(atcphy_test_cio_sleep_s2idle_plan),
 	KUNIT_CASE(atcphy_test_cio_sleep_s2idle_keep_phy),
+	KUNIT_CASE(atcphy_test_cio_sleep_deep_restores_pipe),
 #endif
 	{}
 };

@@ -10168,6 +10168,13 @@ int apple_atcphy_cio_on(struct phy *phy)
 	writel(s->lane_mode, atcphy->regs.core + ACIOPHY_LANE_MODE_T8122);
 	writel(s->crossbar, atcphy->regs.core + ACIOPHY_CROSSBAR_T8122);
 	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+	/*
+	 * The PIPE handler went down with the PHY. Park it again as
+	 * atcphy_restore_after_pd_off() does, which this restore stands in for:
+	 * without the dummy PHY enable, the next USB3 host's PIPE lock is not
+	 * acknowledged, and that fails the port until a reboot.
+	 */
+	atcphy_setup_pipehandler(atcphy);
 	/* The clock block was reset with the PHY: see atc_t8122_tunnel_start(). */
 	atcphy->tunnel_ack_stale = true;
 	ret = atcphy_cio_restart_clocks(atcphy, s);
