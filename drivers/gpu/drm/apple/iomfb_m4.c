@@ -2682,9 +2682,12 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 		dcp_m4_swap_set_intent(input, intent, surface_id);
 	/*
 	 * A present on a 120 Hz panel carries the deadline, or the DCP completes
-	 * it only at the second vblank. Not on a retargeted (registering) swap.
+	 * it only at the second vblank. Also stamp IDLE_CACHE (intent 8) swaps
+	 * so the 26.6.2 firmware does not see a zero presentation timing word
+	 * and clamp ProMotion idle refresh to 60 Hz instead of walking down to
+	 * 24 Hz.
 	 */
-	if (!ret && !ext && !intent) {
+	if (!ret && dcp_m4_swap_needs_deadline(ext, intent)) {
 		bool promo = dcp_refresh_is_promotion(r->timing.refresh_16_16);
 		bool shown = (primary && frame) || upper;
 		u64 deadline = dcp_desktop_present_deadline(shown, promo);
