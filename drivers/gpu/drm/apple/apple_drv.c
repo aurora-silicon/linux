@@ -2908,13 +2908,15 @@ static int apple_connector_attach_underscan(struct drm_connector *connector)
 
 static int apple_connector_attach_scaling_mode(struct drm_connector *connector)
 {
-	u32 mask = dcp_scaling_mode_mask(connector->connector_type);
 	u8 def = dcp_default_scaling_mode(connector->connector_type);
 	int ret;
 
-	ret = drm_connector_attach_scaling_mode_property(connector, mask);
-	if (ret)
-		return ret;
+	if (dcp_has_scaling_mode_property(connector->connector_type)) {
+		ret = drm_connector_attach_scaling_mode_property(connector,
+								 dcp_scaling_mode_mask());
+		if (ret)
+			return ret;
+	}
 	WRITE_ONCE(to_apple_connector(connector)->scaling_mode, def);
 	if (connector->state)
 		connector->state->scaling_mode = def;

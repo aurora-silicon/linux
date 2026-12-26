@@ -2980,22 +2980,28 @@ static inline u8 dcp_default_scaling_mode(int connector_type)
 }
 
 /*
- * External outputs have a built-in scaler and must support "None" (default)
- * per drm_connector_attach_scaling_mode_property(). Internal eDP panels have
- * no panel scaler and rely on DCP hardware scaling for non-native and
- * synthesized HiDPI modes, so omitting "None" matches i915 and prevents
- * compositors like KWin from resetting scaling_mode to None when selecting
- * kernel-advertised HiDPI modes.
+ * Only built-in panels get the "scaling mode" property.  Mutter takes it as a
+ * promise that the output can scale, whatever its value, and offers modes of
+ * its own next to the display's.  An external display only takes the modes on
+ * the firmware's list, so choosing one of those fails the whole commit and
+ * leaves the other displays without a mode as well.  Its own scaler shows
+ * smaller modes.
  */
-static inline u32 dcp_scaling_mode_mask(int connector_type)
+static inline bool dcp_has_scaling_mode_property(int connector_type)
 {
-	u32 mask = BIT(DRM_MODE_SCALE_FULLSCREEN) |
-		   BIT(DRM_MODE_SCALE_CENTER) |
-		   BIT(DRM_MODE_SCALE_ASPECT);
+	return connector_type == DRM_MODE_CONNECTOR_eDP;
+}
 
-	if (connector_type != DRM_MODE_CONNECTOR_eDP)
-		mask |= BIT(DRM_MODE_SCALE_NONE);
-	return mask;
+/*
+ * Internal eDP panels have no panel scaler and rely on DCP hardware scaling
+ * for non-native and synthesized HiDPI modes, so omitting "None" matches i915
+ * and prevents compositors like KWin from resetting scaling_mode to None when
+ * selecting kernel-advertised HiDPI modes.
+ */
+static inline u32 dcp_scaling_mode_mask(void)
+{
+	return BIT(DRM_MODE_SCALE_FULLSCREEN) | BIT(DRM_MODE_SCALE_CENTER) |
+	       BIT(DRM_MODE_SCALE_ASPECT);
 }
 
 /*
