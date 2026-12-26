@@ -29,7 +29,11 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FABRIC = 'drivers/gpu/drm/apple/dcp-fabric.c'
+FABRIC_UNITS = (
+    'drivers/gpu/drm/apple/dcp-fabric.c',
+    'drivers/gpu/drm/apple/dcp-fabric-route.c',
+    'drivers/gpu/drm/apple/dcp-fabric-tunnel.c',
+)
 EFFECTS = 'drivers/gpu/drm/apple/dcp-fabric-effects.h'
 SESSION = 'drivers/gpu/drm/apple/dcp-fabric-session.h'
 
@@ -1252,7 +1256,7 @@ def main():
     parser.add_argument('--mutation', choices=sorted(MUTATIONS))
     args = parser.parse_args()
 
-    fabric = (ROOT / FABRIC).read_text()
+    fabric = '\n'.join((ROOT / path).read_text() for path in FABRIC_UNITS)
     effects = (ROOT / EFFECTS).read_text()
     session = (ROOT / SESSION).read_text()
 
