@@ -1,7 +1,6 @@
-/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Firmware 27 panel input programming. Included by iomfb.c for access to
- * its private command queue, block calls and common curve descriptors.
+ * Firmware 27 panel input programming.
  *
  * Inspect the pipeline before registering the connector. A change of input
  * space is a queue transaction: read the slots, reserve the swap, write and
@@ -9,6 +8,15 @@
  * replace the displayed restore point. A failed write can need repair even
  * if the reservation is cancelled.
  */
+
+#include <linux/jiffies.h>
+#include <linux/slab.h>
+#include <linux/unaligned.h>
+
+#include "connector.h"
+#include "dcp-edr.h"
+#include "iomfb-block.h"
+#include "iomfb-panel-input-v27.h"
 
 /*
  * A119 replaces channels and cannot free a curve slot. An incomplete
@@ -126,7 +134,6 @@ static void panel_trc_build(struct dcp_panel_trc *t, u32 space)
 {
 	struct dcp_iomfb_set_block_req *req = &t->req;
 	unsigned int i;
-	u32 type;
 
 	memset(req, 0, sizeof(*req));
 	if (t->slot != PANEL_TRC) {
@@ -141,15 +148,7 @@ static void panel_trc_build(struct dcp_panel_trc *t, u32 space)
 		return;
 	}
 
-	type = space == DCP_COLORSPACE_BT2020 ?
-	       DCP_COLOR_CURVE_PQ_DECODE : DCP_COLOR_CURVE_PARAMETRIC;
-	dcp_color_curve_args(&req->args, DCP_COLOR_STAGE_LAYER, 7);
-	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
-	put_unaligned_le32(DCP_IOMFB_COLOR_CURVE_VERSION, req->data);
-	put_unaligned_le32(type, req->data + 8);
-	if (type == DCP_COLOR_CURVE_PARAMETRIC)
-		for (i = 0; i < ARRAY_SIZE(dcp_srgb_decode); i++)
-			put_unaligned_le32(dcp_srgb_decode[i], req->data + 12 + 4 * i);
+	iomfb_v27_build_layer_curve(req, space == DCP_COLORSPACE_BT2020);
 }
 
 static bool panel_trc_stale(struct apple_dcp *dcp)
@@ -159,7 +158,7 @@ static bool panel_trc_stale(struct apple_dcp *dcp)
 	       READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) || dcp->iomfb.stopped;
 }
 
-static bool panel_trc_blocks_replay(struct apple_dcp *dcp)
+bool dcp_panel_trc_blocks_replay(struct apple_dcp *dcp)
 {
 	struct dcp_panel_trc *t = dcp->panel_trc;
 
@@ -205,10 +204,9 @@ static void panel_trc_cancel(struct apple_dcp *dcp)
 	/* A485 cancels a single unsubmitted swap. It does not undo A119. */
 	if (id && t->session == (u32)atomic_read(&dcp->panel_curve_session) &&
 	    !READ_ONCE(dcp->crashed) && !READ_ONCE(dcp->quiescing) && !dcp->iomfb.stopped) {
-		ret = dcp_push_context(dcp, DCP_CONTEXT_CMD,
-				       &dcp->v27_methods[dcpep_v27_swap_cancel],
-				       sizeof(cancel), sizeof(__le32), &cancel,
-				       panel_trc_cancelled, NULL, true);
+		ret = iomfb_v27_push_cmd(dcp, dcpep_v27_swap_cancel,
+					 sizeof(cancel), sizeof(__le32), &cancel,
+					 panel_trc_cancelled, NULL);
 		if (ret)
 			panel_trc_cancelled(dcp, NULL, NULL);
 		return;
@@ -228,6 +226,18 @@ bool dcp_panel_trc_can_submit(struct apple_dcp *dcp)
 	return !panel_trc_stale(dcp) && panel_trc_link_valid(dcp);
 }
 
+void dcp_panel_trc_sent(struct apple_dcp *dcp, const struct dcp_swap_submit_req_h17p *request)
+{
+	struct dcp_panel_trc *t = dcp->panel_trc;
+	const struct dcp_surface *p = &request->surf[0].base;
+
+	/* A cleared primary replaces the restore point. A cursor does not. */
+	t->edr_pending = false;
+	t->sent_primary = request->swap.swap_enabled & BIT(0);
+	t->sent_space = t->sent_primary && !request->surf_null[0] ?
+			panel_surface_space(p) : DCP_COLORSPACE_UNSPECIFIED;
+}
+
 void dcp_panel_trc_plan(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *wire)
 {
 	struct dcp_panel_trc *t = dcp->panel_trc;
@@ -240,7 +250,7 @@ void dcp_panel_trc_plan(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *w
 }
 
 /* Invoked on rejection or on completion of this swap, never on acceptance. */
-static void panel_trc_retire(struct apple_dcp *dcp, bool shown)
+void dcp_panel_trc_retire(struct apple_dcp *dcp, bool shown)
 {
 	struct dcp_panel_trc *t = dcp->panel_trc;
 
@@ -316,7 +326,7 @@ static void panel_trc_retry_ramp(struct apple_dcp *dcp, bool new_white)
 }
 
 /* The completion callback and the command channel must both be idle. */
-static bool panel_trc_recover(struct apple_dcp *dcp)
+bool dcp_panel_trc_recover(struct apple_dcp *dcp, bool backlight)
 {
 	struct dcp_panel_trc *t = dcp->panel_trc;
 	struct iomfb_transaction *tx = dcp->iomfb.active;
@@ -326,7 +336,7 @@ static bool panel_trc_recover(struct apple_dcp *dcp)
 	/* A completed backlight request can change white even if its gain was dropped. */
 	new_white = tx->completed && !tx->shown && dcp->edr_sent &&
 		    dcp->edr_present_sdr && dcp->edr_present_sdr != dcp->edr_sdr;
-	tick = tx->start == iomfb_backlight_start && !tx->shown && READ_ONCE(dcp->edr_ramping);
+	tick = backlight && !tx->shown && READ_ONCE(dcp->edr_ramping);
 	if (!restore && !tick && !new_white)
 		return false;
 	t->restore_pending = false;
@@ -419,15 +429,13 @@ void dcp_panel_trc_send_swap(struct apple_dcp *dcp, struct dcp_swap_submit_req_v
 
 	lockdep_assert_held(&dcp->iomfb.lock);
 	if (frame)
-		ret = dcp_push_context(dcp, DCP_CONTEXT_CMD,
-				       &dcp->v27_methods[dcpep_swap_submit],
-				       sizeof(*frame), sizeof(struct dcp_swap_submit_resp_v27),
-				       frame, cb, cookie, true);
+		ret = iomfb_v27_push_cmd(dcp, dcpep_swap_submit,
+					 sizeof(*frame), sizeof(struct dcp_swap_submit_resp_v27),
+					 frame, cb, cookie);
 	else
-		ret = dcp_push_context(dcp, DCP_CONTEXT_CMD,
-				       &dcp->v27_methods[dcpep_swap_start],
-				       sizeof(start), sizeof(struct dcp_swap_start_resp_h17p),
-				       &start, cb, cookie, true);
+		ret = iomfb_v27_push_cmd(dcp, dcpep_swap_start,
+					 sizeof(start), sizeof(struct dcp_swap_start_resp_h17p),
+					 &start, cb, cookie);
 	if (ret) {
 		if (frame)
 			dcp_panel_trc_unsubmitted(dcp, frame->swap.swap_id);
@@ -518,10 +526,9 @@ static void panel_trc_apply(struct apple_dcp *dcp)
 			panel_trc_finish(dcp, -EAGAIN);
 			return;
 		}
-		ret = dcp_push_context(dcp, DCP_CONTEXT_CMD,
-				       &dcp->v27_methods[dcpep_swap_start],
-				       sizeof(start), sizeof(struct dcp_swap_start_resp_h17p),
-				       &start, panel_trc_started, NULL, true);
+		ret = iomfb_v27_push_cmd(dcp, dcpep_swap_start,
+					 sizeof(start), sizeof(struct dcp_swap_start_resp_h17p),
+					 &start, panel_trc_started, NULL);
 		if (ret)
 			panel_trc_finish(dcp, ret);
 		return;
@@ -533,10 +540,9 @@ static void panel_trc_apply(struct apple_dcp *dcp)
 	t->wait_primary = true;
 	t->sent_primary = false;
 	t->attempted[t->slot] = t->target;
-	ret = dcp_push_context(dcp, DCP_CONTEXT_CMD,
-			       &dcp->v27_methods[dcpep_v27_set_block_a119],
-			       sizeof(t->req), sizeof(__le32), &t->req,
-			       panel_trc_written, NULL, true);
+	ret = iomfb_v27_push_cmd(dcp, dcpep_v27_set_block_a119,
+				 sizeof(t->req), sizeof(__le32), &t->req,
+				 panel_trc_written, NULL);
 	if (ret) {
 		/* Never claim a matching foreign slot for a write that did not leave. */
 		t->attempted[t->slot] = 0;
@@ -659,12 +665,9 @@ static int panel_trc_probe(struct apple_dcp *dcp, struct dcp_panel_trc *t)
 			req.args = t->req.args;
 			req.data_size = t->req.data_size;
 		}
-		ret = dcp_block_call_timeout(dcp, dcpep_v27_get_block_a120, &req,
-					     sizeof(req), resp, sizeof(*resp), false, end - now);
+		ret = iomfb_v27_get_block(dcp, &req, resp, end - now);
 		if (ret)
 			return ret;
-		if (resp->status)
-			return -EREMOTEIO;
 		if (epoch != atomic_read(&dcp->panel_curve_epoch) || READ_ONCE(dcp->crashed) ||
 		    READ_ONCE(dcp->quiescing))
 			return -ESTALE;
@@ -785,10 +788,9 @@ static void panel_trc_read(struct apple_dcp *dcp, bool verify)
 		req.args.params[0] = 0;
 		req.data_size = t->req.data_size;
 	}
-	ret = dcp_push_context(dcp, DCP_CONTEXT_CMD,
-			       &dcp->v27_methods[dcpep_v27_get_block_a120],
-			       sizeof(req), sizeof(struct dcp_iomfb_get_block_resp),
-			       &req, panel_trc_read_done, verify ? t : NULL, true);
+	ret = iomfb_v27_push_cmd(dcp, dcpep_v27_get_block_a120,
+				 sizeof(req), sizeof(struct dcp_iomfb_get_block_resp),
+				 &req, panel_trc_read_done, verify ? t : NULL);
 	if (ret)
 		panel_trc_finish(dcp, ret);
 }
@@ -820,7 +822,7 @@ void dcp_panel_trc_chain(struct apple_dcp *dcp, dcp_panel_ready_t done)
 	}
 	if (req->surf_null[0] || !(req->swap.swap_enabled & BIT(0))) {
 		/* A cursor-only swap can retain pixels from the previous space. */
-		if (panel_trc_blocks_replay(dcp))
+		if (dcp_panel_trc_blocks_replay(dcp))
 			done(dcp, -EAGAIN, 0);
 		else
 			done(dcp, 0, 0);

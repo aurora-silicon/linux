@@ -58,6 +58,8 @@
 #include "epic/dpavserv-edid.h"
 #include "iomfb.h"
 #include "iomfb_internal.h"
+#include "iomfb-block.h"
+#include "iomfb-panel-input-v27.h"
 #include "iomfb_m4.h"
 #include "iomfb_v27.h"
 #include "dcpext26-lifecycle.h"
@@ -585,7 +587,6 @@ static void iomfb_discard_pending(struct apple_dcp *dcp)
 
 static void iomfb_backlight_start(struct apple_dcp *dcp,
 				  struct iomfb_transaction *transaction);
-static bool panel_trc_recover(struct apple_dcp *dcp);
 
 static void iomfb_queue_advance(struct apple_dcp *dcp)
 {
@@ -604,7 +605,8 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 
 	if (transaction) {
 		/* Finish a failed colour handoff after ACK, before releasing its owner. */
-		if (dcp->panel_trc && panel_trc_recover(dcp))
+		if (dcp->panel_trc &&
+		    dcp_panel_trc_recover(dcp, transaction->start == iomfb_backlight_start))
 			return;
 		dcp->iomfb.active = NULL;
 		cancel_delayed_work(&dcp->iomfb.timeout);
@@ -2585,8 +2587,6 @@ static void iomfb_v27_idle_method_done(struct apple_dcp *dcp, void *out, void *c
 	tx->requeue = true;
 }
 
-static bool panel_trc_blocks_replay(struct apple_dcp *dcp);
-
 static void iomfb_v27_idle_tx_start(struct apple_dcp *dcp,
 				    struct iomfb_transaction *transaction)
 {
@@ -2601,7 +2601,7 @@ static void iomfb_v27_idle_tx_start(struct apple_dcp *dcp,
 	bool valid;
 
 	/* An old replay must not consume a half-programmed primary. */
-	if (panel_trc_blocks_replay(dcp))
+	if (dcp_panel_trc_blocks_replay(dcp))
 		return;
 
 	if (tx->blm_settle) {
@@ -3351,6 +3351,15 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 		WRITE_ONCE(dcp->ext26_power_sent, sent);
 	}
 	return ret;
+}
+
+/* Continue a reserved v27 transaction on the command channel. */
+int iomfb_v27_push_cmd(struct apple_dcp *dcp, enum dcpep_method method,
+		       u32 in_len, u32 out_len, void *data, dcp_callback_t cb, void *cookie)
+{
+	lockdep_assert_held(&dcp->iomfb.lock);
+	return dcp_push_context(dcp, DCP_CONTEXT_CMD, &dcp->v27_methods[method],
+				in_len, out_len, data, cb, cookie, true);
 }
 
 int dcp_push_try(struct apple_dcp *dcp, bool oob,
@@ -6132,34 +6141,6 @@ bool dcp_edr_live(struct platform_device *pdev)
 	return dcp_panel_edr_supported(platform_get_drvdata(pdev));
 }
 
-/* Share the existing block timeout between all registration queries. */
-#define DCP_IOMFB_BLOCK_TIMEOUT_MS	500U
-#define DCP_IOMFB_BLOCK_COLOR_CURVE	0x34U
-#define DCP_IOMFB_COLOR_CURVE_SIZE	0x290U
-#define DCP_IOMFB_COLOR_CURVE_VERSION	1U
-#define DCP_COLOR_CURVE_NONE		0U
-#define DCP_COLOR_CURVE_PARAMETRIC	4U
-#define DCP_COLOR_CURVE_PQ_ENCODE	6U
-#define DCP_COLOR_CURVE_PQ_DECODE	7U
-#define DCP_COLOR_CURVE_PARAMS		5U
-/* Curve slots. */
-#define DCP_COLOR_STAGE_LAYER		0U
-#define DCP_COLOR_STAGE_BLEND		0xcU
-#define DCP_COLOR_STAGE_OUTPUT		0xfU
-
-struct dcp_iomfb_get_block_req {
-	struct dcp_iomfb_block_args args;
-	__le64 data_size;
-} __packed;
-
-struct dcp_iomfb_get_block_resp {
-	u8 data[DCP_IOMFB_BLOCK_MAX_DATA];
-	__le32 status;
-} __packed;
-
-static_assert(sizeof(struct dcp_iomfb_get_block_req) == 0x5c);
-static_assert(sizeof(struct dcp_iomfb_get_block_resp) == 0x1004);
-
 /*
  * One block call on its own IOMFB transaction, with the references of
  * dcp_v27_set_cm_mode(): the transaction's release owns one and the caller
@@ -6251,6 +6232,18 @@ static int dcp_block_call_timeout(struct apple_dcp *dcp, enum dcpep_method metho
 		memcpy(out, rpc->buf + in_len, out_len);
 	kref_put(&rpc->ref, dcp_block_rpc_free);
 	return ret;
+}
+
+int iomfb_v27_get_block(struct apple_dcp *dcp, const struct dcp_iomfb_get_block_req *req,
+			struct dcp_iomfb_get_block_resp *resp, unsigned long timeout)
+{
+	int ret;
+
+	ret = dcp_block_call_timeout(dcp, dcpep_v27_get_block_a120, req, sizeof(*req),
+				     resp, sizeof(*resp), false, timeout);
+	if (ret)
+		return ret;
+	return resp->status ? -EREMOTEIO : 0;
 }
 
 static int dcp_block_call_flags(struct apple_dcp *dcp, enum dcpep_method method,
@@ -6480,17 +6473,18 @@ int dcp_v27_upload_prc_cal(struct apple_dcp *dcp)
 	return dcp_v27_upload_prc_cal_locked(dcp, false);
 }
 
-/* Slot @stage of the colour curve block, on layer 0, for the channels in @mask. */
-static void dcp_color_curve_args(struct dcp_iomfb_block_args *args, u32 stage,
-				 u64 mask)
+/* @params: DCP_COLOR_CURVE_PARAMS words, or NULL for a curve without any. */
+static void dcp_build_color_curve(struct dcp_iomfb_set_block_req *req, u32 stage, u64 mask,
+				  u32 type, const u32 *params)
 {
-	args->block_type = cpu_to_le32(DCP_IOMFB_BLOCK_COLOR_CURVE);
-	args->params[1] = cpu_to_le64(stage);
-	args->params[2] = cpu_to_le64(mask);
-	args->param_count = cpu_to_le32(4);
+	dcp_color_curve_args(&req->args, stage, mask);
+	put_unaligned_le32(DCP_IOMFB_COLOR_CURVE_VERSION, req->data);
+	put_unaligned_le32(type, req->data + 8);
+	for (u32 i = 0; params && i < DCP_COLOR_CURVE_PARAMS; i++)
+		put_unaligned_le32(params[i], req->data + 0xc + i * sizeof(u32));
+	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
 }
 
-/* @params: DCP_COLOR_CURVE_PARAMS words, or NULL for a curve without any. */
 static int dcp_set_color_curve(struct apple_dcp *dcp, u32 stage, u64 mask,
 			       u32 type, const u32 *params)
 {
@@ -6500,12 +6494,7 @@ static int dcp_set_color_curve(struct apple_dcp *dcp, u32 stage, u64 mask,
 
 	if (!req)
 		return -ENOMEM;
-	dcp_color_curve_args(&req->args, stage, mask);
-	put_unaligned_le32(DCP_IOMFB_COLOR_CURVE_VERSION, req->data);
-	put_unaligned_le32(type, req->data + 8);
-	for (u32 i = 0; params && i < DCP_COLOR_CURVE_PARAMS; i++)
-		put_unaligned_le32(params[i], req->data + 0xc + i * sizeof(u32));
-	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
+	dcp_build_color_curve(req, stage, mask, type, params);
 	ret = dcp_block_call(dcp, dcpep_v27_set_block_a119, req, sizeof(*req),
 			     &status, sizeof(status));
 	if (ret)
@@ -6536,7 +6525,12 @@ static const u32 dcp_srgb_decode[DCP_COLOR_CURVE_PARAMS] = {
 	0x3d25aee6,	/* 0.04045 */
 };
 
-#include "iomfb-panel-input-v27.inc"
+void iomfb_v27_build_layer_curve(struct dcp_iomfb_set_block_req *req, bool pq)
+{
+	dcp_build_color_curve(req, DCP_COLOR_STAGE_LAYER, 7,
+			      pq ? DCP_COLOR_CURVE_PQ_DECODE : DCP_COLOR_CURVE_PARAMETRIC,
+			      pq ? NULL : dcp_srgb_decode);
+}
 
 /* Remove what dcp_set_pq_curves() wrote. */
 int dcp_clear_pq_curves(struct apple_dcp *dcp)
@@ -6618,10 +6612,7 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 		return -ENOMEM;
 	dcp_color_curve_args(&req->args, DCP_COLOR_STAGE_LAYER, 7);
 	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
-	ret = dcp_block_call(dcp, dcpep_v27_get_block_a120, req, sizeof(*req),
-			     resp, sizeof(*resp));
-	if (!ret && resp->status)
-		ret = -EREMOTEIO;
+	ret = iomfb_v27_get_block(dcp, req, resp, msecs_to_jiffies(DCP_IOMFB_BLOCK_TIMEOUT_MS));
 	if (ret)
 		goto fail;
 
@@ -9187,7 +9178,7 @@ void iomfb_present_failed_h17p(struct apple_dcp *dcp)
 	struct iomfb_transaction *transaction = dcp->iomfb.active;
 
 	if (dcp->panel_trc)
-		panel_trc_retire(dcp, false);
+		dcp_panel_trc_retire(dcp, false);
 
 	if (transaction && transaction->backlight_reserved) {
 		dcp_backlight_complete(dcp, transaction->backlight.sequence, false);
@@ -9207,16 +9198,8 @@ void iomfb_present_sent_h17p(struct apple_dcp *dcp,
 			     const struct apple_dcp *peer)
 {
 	lockdep_assert_held(&dcp->iomfb.lock);
-	if (dcp->panel_trc) {
-		struct dcp_panel_trc *t = dcp->panel_trc;
-		const struct dcp_surface *p = &request->surf[0].base;
-
-		/* A cleared primary replaces the restore point. A cursor does not. */
-		t->edr_pending = false;
-		t->sent_primary = request->swap.swap_enabled & BIT(0);
-		t->sent_space = t->sent_primary && !request->surf_null[0] ?
-				panel_surface_space(p) : DCP_COLORSPACE_UNSPECIFIED;
-	}
+	if (dcp->panel_trc)
+		dcp_panel_trc_sent(dcp, request);
 	dcp->iomfb.sent_swap_id = request->swap.swap_id;
 	dcp->iomfb.sent_slots = request->swap.swap_enabled & GENMASK(SWAP_SURFACES - 1, 0);
 	dcp->iomfb.sent_peer = iomfb_peer_bit_h17p(peer);
@@ -9319,7 +9302,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 	if (dcp_is_ext26(dcp))
 		shown = true;
 	if (dcp->panel_trc && dcp->iomfb.sent_swap_id == swap_id)
-		panel_trc_retire(dcp, shown);
+		dcp_panel_trc_retire(dcp, shown);
 	slots = shown ? iomfb_present_slots_h17p(dcp, swap_id) : 0;
 	/* Displayed on both engines of a pair (dcp_peer_frame_complete_v27()) */
 	peer = dcp->iomfb.sent_swap_id == swap_id ? dcp->iomfb.sent_peer : 0;
