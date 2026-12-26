@@ -3400,6 +3400,7 @@ pub(crate) struct SksmComputeGraph {
     kick_ring: FwObj,
     kick_gva: u64,
     descriptors: FwObj,
+    template: Option<KVBox<template::ComputeTemplateSlot>>,
     desc_gva: u64,
     graph: FwObj,
     support: FwObj,
@@ -4500,11 +4501,12 @@ impl SksmComputeGraph {
             was_killed,
         )
     }
-    fn scrub_client_state(&self) {
+    fn scrub_client_state(&mut self) {
         zero_fw_obj(&self.preempt);
         zero_fw_obj(&self.usage);
         zero_fw_obj(&self.operand);
         if !self.is_m5 { zero_fw_obj(&self.kick_ring); zero_fw_obj(&self.descriptors); }
+        if let Some(t) = self.template.as_deref_mut() { t.forget_slots(); }
     }
     fn bind_vm(&mut self, vm: &Vm) -> Result {
         if self.mapped_vm_id == vm.id { return Ok(()); }
@@ -4596,6 +4598,18 @@ impl SksmComputeGraph {
         &mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, policy: &SksmPolicy,
         owner_pid: u32, work_head_va: u64, scheduler_va: u64,
     ) -> Result {
+        let variant = if self.is_hal400 {
+            template::ComputeVariant::Hal400 {
+                cores_per_cluster: self.fw.g18_cores_per_cluster(),
+            }
+        } else if self.is_m5 {
+            template::ComputeVariant::M5
+        } else if self.is_v26b123 {
+            template::ComputeVariant::V25f84
+        } else {
+            template::ComputeVariant::G17p
+        };
+        self.template = Some(template::ComputeTemplateSlot::new_for_variant(variant)?);
         self.bulk = Some(SksmComputeBulk::new(ddev, &self.lay)?);
         self._retained_charge = charge_retained(
             ddev,
@@ -4655,6 +4669,7 @@ impl SksmComputeGraph {
                     let (gva, bytes) = lay.range(CompObj::Descriptors);
                     fw.alloc_fw_obj_with_lower_wc_fw_cached_nosync(bytes as usize, gva, !is_m5)?
                 },
+                template: None,
                 graph: fw.alloc_fw_obj_wc_nosync(0xc000, false)?,
                 support: fw.alloc_fw_obj_wc_nosync(if is_m5 { PAGE_SIZE } else { 0xc000 }, false)?,
                 records: fw.alloc_fw_obj_wc_nosync(
@@ -4934,6 +4949,7 @@ impl SksmComputeGraph {
         self.pool_used = false;
         self.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
         self.desc_item_end = [None; SKSM_COMP_DESC_SLOTS];
+        if let Some(t) = self.template.as_deref_mut() { t.forget_slots(); }
         self.last_target_stamp = None;
         self.m5_cfg_published = false;
         if self.m5_install_end.take().is_some_and(|(_, at, _)| at == self.fw.reset_generation()) {
@@ -10564,11 +10580,30 @@ impl Queue {
         let is_hal400 = sc.is_hal400;
         // SAFETY: `desc_off + 0x1020 <= descriptors.size` (`SKSM_COMP_DESC_STRIDE = 0x4000`).
         let (mcache_count, g18_ckpt) = unsafe {
+            let desc_cpu = sc.descriptors.cpu.add(desc_off);
             let dst = core::slice::from_raw_parts_mut(
-                sc.descriptors.cpu.add(desc_off),
+                desc_cpu,
                 if is_hal400 { hal400::COMPUTE_CMD_BYTES } else { 0x1000 },
             );
-            if is_m5 {
+            if let Some(tpl) = sc.template.as_deref_mut() {
+                let (ckpt, _) = template::encode_compute(dst, dslot, &cargs, tpl);
+                let mc = if !is_m5 && !is_v26b123 {
+                    let mc = if cmd.attachments.count != 0 {
+                        cmd::write_sksm_compute_mcache_g17p(
+                            dst, self.vm.asid(), &cmd.attachments.ranges[..cmd.attachments.count],
+                        )
+                    } else {
+                        None
+                    };
+                    tpl.finish_g17p_mcache(
+                        dst, dslot, mc.unwrap_or(0), cmd.attachments.count != 0 && mc.is_none(),
+                    );
+                    mc
+                } else {
+                    None
+                };
+                (mc, is_hal400.then_some(ckpt))
+            } else if is_m5 {
                 let ckpt = cmd::encode_sksm_compute_m5_for(
                     dst, &cargs, is_hal400, self.fw.g18_cores_per_cluster(),
                 );
@@ -10622,16 +10657,16 @@ impl Queue {
                     qos_slot, asid, scs,
                 );
             } else {
-                cmd::encode_sksm_kick_entry_for(
+                let header = cmd::encode_sksm_kick_entry_for(
                     ke, comp_qid, prio, kick_ts, parent_ts, parent_pipelined, deps, desc_fw_va,
                     desc_low_va, queue_va, qos_slot, asid, is_m5,
                     is_m5 && crate::chip::m5_board().g17d_forms, j813, g17p_regs, matrix_ops, scs,
                 );
-            }
-            if let Some(count) = mcache_count {
-                cmd::set_sksm_kick_entry_mcache(
-                    ke, desc_low_va + cmd::G17P_MCACHE_OFFSET as u64, count,
-                );
+                if let Some(count) = mcache_count {
+                    cmd::put_sksm_kick_entry_mcache(
+                        ke, header, desc_low_va + cmd::G17P_MCACHE_OFFSET as u64, count,
+                    );
+                }
             }
         }
         // SAFETY: `rec_off + 0x840 <= records.size`; `ticks_cpu` has 0x10
@@ -13655,6 +13690,7 @@ impl Queue {
                                 sc.needs_reconfig = true;
                                 sc.registered = None;
                                 sc.kick_parent.clear();
+                                if let Some(t) = sc.template.as_deref_mut() { t.forget_slots(); }
                             }
                             match self.install_m5_compute(
                                 sc, &comp_slot, prep_rgen, wait_ms, ring_prod.is_some(), &mut db,

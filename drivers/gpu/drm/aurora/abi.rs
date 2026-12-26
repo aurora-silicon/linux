@@ -576,23 +576,39 @@ const _: () = {
 };
 
 /* Unaligned little-endian buffer helpers */
-#[inline]
-pub(crate) fn put_u16(buf: &mut [u8], off: usize, val: u16) {
-    buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
-}
-
 // The arm64 Rust target uses strict alignment. A byte slice alone can turn
 // each register pair into twelve byte stores to write-combined memory.
 // Check the actual destination, since encoders also take subslices. Keep
 // the aligned stores word-sized with volatile. Publication still belongs
 // to the caller.
 #[inline]
+pub(crate) fn put_u16(buf: &mut [u8], off: usize, val: u16) {
+    let dst = &mut buf[off..off + 2];
+    let half = dst.as_mut_ptr().cast::<u16>();
+    if half.is_aligned() {
+        // SAFETY: The checked slice covers one aligned, writable halfword.
+        unsafe { half.write_volatile(val.to_le()) };
+    } else {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+#[inline]
 pub(crate) fn put_u32(buf: &mut [u8], off: usize, val: u32) {
     let dst = &mut buf[off..off + 4];
     let word = dst.as_mut_ptr().cast::<u32>();
+    let half = word.cast::<u16>();
     if word.is_aligned() {
         // SAFETY: The checked slice covers one aligned, writable word.
         unsafe { word.write_volatile(val.to_le()) };
+    } else if half.is_aligned() {
+        // Packed command tails carry two-byte-aligned 32-bit fields.
+        //
+        // SAFETY: The checked slice covers two aligned, writable halfwords.
+        unsafe {
+            half.write_volatile((val as u16).to_le());
+            half.add(1).write_volatile(((val >> 16) as u16).to_le());
+        }
     } else {
         dst.copy_from_slice(&val.to_le_bytes());
     }
@@ -603,6 +619,7 @@ pub(crate) fn put_u64(buf: &mut [u8], off: usize, val: u64) {
     let dst = &mut buf[off..off + 8];
     let wide = dst.as_mut_ptr().cast::<u64>();
     let word = wide.cast::<u32>();
+    let half = wide.cast::<u16>();
     if wide.is_aligned() {
         // SAFETY: The checked slice covers one aligned, writable u64.
         unsafe { wide.write_volatile(val.to_le()) };
@@ -615,8 +632,51 @@ pub(crate) fn put_u64(buf: &mut [u8], off: usize, val: u64) {
             word.write_volatile((val as u32).to_le());
             word.add(1).write_volatile(((val >> 32) as u32).to_le());
         }
+    } else if half.is_aligned() {
+        // Packed command tails carry two-byte-aligned 64-bit fields.
+        //
+        // SAFETY: The checked slice covers four aligned, writable halfwords.
+        unsafe {
+            half.write_volatile((val as u16).to_le());
+            half.add(1).write_volatile(((val >> 16) as u16).to_le());
+            half.add(2).write_volatile(((val >> 32) as u16).to_le());
+            half.add(3).write_volatile(((val >> 48) as u16).to_le());
+        }
     } else {
         dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+#[inline]
+pub(crate) fn get_u32(buf: &[u8], off: usize) -> u32 {
+    let src = &buf[off..off + 4];
+    let word = src.as_ptr().cast::<u32>();
+    if word.is_aligned() {
+        // SAFETY: The checked slice covers one aligned, readable word.
+        u32::from_le(unsafe { word.read_volatile() })
+    } else {
+        u32::from_le_bytes([src[0], src[1], src[2], src[3]])
+    }
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+#[inline]
+pub(crate) fn get_u64(buf: &[u8], off: usize) -> u64 {
+    let src = &buf[off..off + 8];
+    let wide = src.as_ptr().cast::<u64>();
+    let word = wide.cast::<u32>();
+    if wide.is_aligned() {
+        // SAFETY: The checked slice covers one aligned, readable u64.
+        u64::from_le(unsafe { wide.read_volatile() })
+    } else if word.is_aligned() {
+        // SAFETY: The checked slice covers two aligned, readable words.
+        let lo = u32::from_le(unsafe { word.read_volatile() });
+        let hi = u32::from_le(unsafe { word.add(1).read_volatile() });
+        u64::from(lo) | (u64::from(hi) << 32)
+    } else {
+        u64::from_le_bytes([
+            src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+        ])
     }
 }
 
@@ -631,6 +691,7 @@ pub(crate) fn fill_words(buf: &mut [u8], words: &[(usize, u32, usize)]) {
 
 #[kernel::macros::kunit_tests(aurora_abi_stores)]
 mod store_tests {
+    use super::{get_u32, get_u64, put_u16, put_u32, put_u64};
     use crate::cmd::RegWriter;
 
     #[test]
@@ -653,6 +714,34 @@ mod store_tests {
                 }
                 assert_eq!(buf, expected);
             }
+        }
+    }
+
+    #[test]
+    fn scalar_helpers_at_every_alignment() {
+        let v16 = 0xbeefu16;
+        let v32 = 0x1234_5678u32;
+        let v64 = 0xfedc_ba98_7654_3210u64;
+        for off in 0..8 {
+            let mut buf = [0xa5u8; 24];
+            let mut exp = [0xa5u8; 24];
+            put_u16(&mut buf, off, v16);
+            exp[off..off + 2].copy_from_slice(&v16.to_le_bytes());
+            assert_eq!(buf, exp);
+
+            buf.fill(0xa5);
+            exp.fill(0xa5);
+            put_u32(&mut buf, off, v32);
+            exp[off..off + 4].copy_from_slice(&v32.to_le_bytes());
+            assert_eq!(buf, exp);
+            assert_eq!(get_u32(&buf, off), v32);
+
+            buf.fill(0xa5);
+            exp.fill(0xa5);
+            put_u64(&mut buf, off, v64);
+            exp[off..off + 8].copy_from_slice(&v64.to_le_bytes());
+            assert_eq!(buf, exp);
+            assert_eq!(get_u64(&buf, off), v64);
         }
     }
 }

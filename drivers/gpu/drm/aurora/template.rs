@@ -5,6 +5,7 @@
 use kernel::prelude::*;
 use kernel::uapi;
 
+use crate::abi::{put_u32, put_u64};
 use crate::cmd::{self, KickSlots, SksmRenderArgs};
 
 pub(crate) const TA_BYTES: usize = 0x9a0;
@@ -305,19 +306,9 @@ impl FragOffsets {
 }
 
 #[inline(always)]
-fn put32(out: &mut [u8], at: usize, value: u32) {
-    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline(always)]
-fn put64(out: &mut [u8], at: usize, value: u64) {
-    out[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline(always)]
-fn put64_all(out: &mut [u8], offs: &[u16], value: u64) {
+fn put_u64_all(out: &mut [u8], offs: &[u16], value: u64) {
     for &o in offs {
-        put64(out, usize::from(o), value);
+        put_u64(out, usize::from(o), value);
     }
 }
 
@@ -336,153 +327,153 @@ fn patch_pair(
     let p = a.pkt;
     let at = usize::from;
 
-    put64(ta, 0x04, v.ta_sequence);
-    put64(ta, 0x10, a.kick_record_va);
-    put64(ta, 0x28, a.scene_va);
+    put_u64(ta, 0x04, v.ta_sequence);
+    put_u64(ta, 0x10, a.kick_record_va);
+    put_u64(ta, 0x28, a.scene_va);
     if !is_m5 {
-        put32(ta, 0x48, v.ta_ordinal_term);
+        put_u32(ta, 0x48, v.ta_ordinal_term);
     }
-    put64(ta, TA_PROGRAM + PROGRAM_AREA, a.ta_desc_low_va + TA_PROGRAM as u64);
-    put64_all(ta, &ta_off.tilemap, v.tilemap);
-    put64_all(ta, &ta_off.heapmeta, v.heapmeta);
-    put64_all(ta, &ta_off.deflake_stream, v.deflake_stream);
-    put64_all(ta, &ta_off.deflake_aux, v.deflake_aux);
-    put64(ta, at(ta_off.deflake), v.deflake);
-    put64(ta, at(ta_off.vdm), v.vdm);
+    put_u64(ta, TA_PROGRAM + PROGRAM_AREA, a.ta_desc_low_va + TA_PROGRAM as u64);
+    put_u64_all(ta, &ta_off.tilemap, v.tilemap);
+    put_u64_all(ta, &ta_off.heapmeta, v.heapmeta);
+    put_u64_all(ta, &ta_off.deflake_stream, v.deflake_stream);
+    put_u64_all(ta, &ta_off.deflake_aux, v.deflake_aux);
+    put_u64(ta, at(ta_off.deflake), v.deflake);
+    put_u64(ta, at(ta_off.vdm), v.vdm);
     if is_v26b123 {
-        put64(ta, at(ta_off.gtp4), cmd::compact_va(a.gtp_va[4]));
-        put64(ta, at(ta_off.gtp5), cmd::compact_va(a.gtp_va[5]));
-        put64_all(ta, &ta_off.gtp6, cmd::compact_va(a.gtp_va[6]) & !127);
-        put64(ta, at(ta_off.gtp7), cmd::compact_va(a.gtp_va[7]));
+        put_u64(ta, at(ta_off.gtp4), cmd::compact_va(a.gtp_va[4]));
+        put_u64(ta, at(ta_off.gtp5), cmd::compact_va(a.gtp_va[5]));
+        put_u64_all(ta, &ta_off.gtp6, cmd::compact_va(a.gtp_va[6]) & !127);
+        put_u64(ta, at(ta_off.gtp7), cmd::compact_va(a.gtp_va[7]));
     }
-    put64_all(ta, &ta_off.layermeta, v.ta_layermeta);
-    put64_all(ta, &ta_off.pm_scratch, a.pm_scratch);
-    put64(ta, at(ta_off.pm_metric), a.pm_metric);
-    put64_all(ta, &ta_off.ids, a.ta_ids);
-    put64_all(ta, &ta_off.key, v.key);
-    put64(ta, at(ta_off.ta_status), a.ta_status_va | 1);
-    put32(ta, 0x7a0, a.stamp_val);
-    put32(ta, 0x7a4, u32::from(!is_v26b123 && a.fragment_busy));
-    put64(ta, 0x7a8, a.fs_kick_ts & 0x00ff_ffff_ffff);
+    put_u64_all(ta, &ta_off.layermeta, v.ta_layermeta);
+    put_u64_all(ta, &ta_off.pm_scratch, a.pm_scratch);
+    put_u64(ta, at(ta_off.pm_metric), a.pm_metric);
+    put_u64_all(ta, &ta_off.ids, a.ta_ids);
+    put_u64_all(ta, &ta_off.key, v.key);
+    put_u64(ta, at(ta_off.ta_status), a.ta_status_va | 1);
+    put_u32(ta, 0x7a0, a.stamp_val);
+    put_u32(ta, 0x7a4, u32::from(!is_v26b123 && a.fragment_busy));
+    put_u64(ta, 0x7a8, a.fs_kick_ts & 0x00ff_ffff_ffff);
     ta[0x7b0] = a.pass_seq;
     ta[0x7b1] = a.pass_seq;
     if is_m5 {
-        put64(ta, 0x7d6, v.deflake_stream);
+        put_u64(ta, 0x7d6, v.deflake_stream);
     } else {
-        put32(ta, 0x7d6, v.deflake_stream as u32);
+        put_u32(ta, 0x7d6, v.deflake_stream as u32);
     }
-    put32(ta, 0x86e, (a.ta_ids >> 32) as u32);
+    put_u32(ta, 0x86e, (a.ta_ids >> 32) as u32);
     if !is_m5 {
-        put64(ta, 0x87a, p.sampler_heap);
-        put32(ta, 0x882, p.sampler_count);
-        put32(ta, 0x886, v.sampler_max);
+        put_u64(ta, 0x87a, p.sampler_heap);
+        put_u32(ta, 0x882, p.sampler_count);
+        put_u32(ta, 0x886, v.sampler_max);
     }
-    put32(ta, 0x8b6, a.stamp_val);
+    put_u32(ta, 0x8b6, a.stamp_val);
     if is_m5 {
-        put32(ta, 0x8be, a.render_channel);
-        put32(ta, 0x8c2, 0);
+        put_u32(ta, 0x8be, a.render_channel);
+        put_u32(ta, 0x8c2, 0);
     } else {
-        put32(ta, 0x8c2, u32::from(a.ta_notify));
+        put_u32(ta, 0x8c2, u32::from(a.ta_notify));
     }
-    put64(ta, 0x8c6, v.ta_completion);
-    put64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
+    put_u64(ta, 0x8c6, v.ta_completion);
+    put_u64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
     if !is_m5 {
-        put32(ta, 0x8d6, a.ordinal as u32);
+        put_u32(ta, 0x8d6, a.ordinal as u32);
     }
-    put64(ta, 0x8fe, a.timestamp_va);
+    put_u64(ta, 0x8fe, a.timestamp_va);
     let tail_shift = if a.j813 { 6 } else { 0 };
     if is_m5 {
-        put64(ta, 0x906, a.timestamp_va + 8);
-        put64(ta, 0x937 + tail_shift, v.tail_descriptor);
-        put64(ta, 0x93f + tail_shift, a.ta_usage_fw_va);
+        put_u64(ta, 0x906, a.timestamp_va + 8);
+        put_u64(ta, 0x937 + tail_shift, v.tail_descriptor);
+        put_u64(ta, 0x93f + tail_shift, a.ta_usage_fw_va);
     } else {
         let (b0, b1) = if a.ordinal == 0 { (0xd0, 0x91) } else { (0, 0) };
         ta[0x93e] = b0;
         ta[0x93f] = b1;
-        put64(ta, 0x945, a.ta_status_va);
+        put_u64(ta, 0x945, a.ta_status_va);
     }
 
-    put64(fs, 0x04, v.fs_sequence);
-    put64(fs, 0x20, a.kick_record_va);
-    put64(fs, 0x30, a.scene_va);
-    put64(fs, 0x40, a.tilemap_va);
+    put_u64(fs, 0x04, v.fs_sequence);
+    put_u64(fs, 0x20, a.kick_record_va);
+    put_u64(fs, 0x30, a.scene_va);
+    put_u64(fs, 0x40, a.tilemap_va);
     fs[0x90] = a.pass_seq;
     for base in FRAGMENT_PROGRAMS {
-        put64(fs, base + PROGRAM_AREA, a.fs_desc_low_va + base as u64);
+        put_u64(fs, base + PROGRAM_AREA, a.fs_desc_low_va + base as u64);
     }
-    put64(fs, at(fs_off.eot_va), v.eot_va);
+    put_u64(fs, at(fs_off.eot_va), v.eot_va);
     if fs_off.store_pipeline_2 != 0 {
-        put64(fs, at(fs_off.store_pipeline_2), v.eot_va);
+        put_u64(fs, at(fs_off.store_pipeline_2), v.eot_va);
     }
-    put64(fs, at(fs_off.bg_va), v.bg_va);
-    put64(fs, at(fs_off.heapmeta), a.heapmeta_va);
+    put_u64(fs, at(fs_off.bg_va), v.bg_va);
+    put_u64(fs, at(fs_off.heapmeta), a.heapmeta_va);
     if fs_off.scissor != 0 {
-        put64(fs, at(fs_off.scissor), p.isp_scissor_base);
+        put_u64(fs, at(fs_off.scissor), p.isp_scissor_base);
     }
     if fs_off.dbias != 0 {
-        put64(fs, at(fs_off.dbias), p.isp_dbias_base);
+        put_u64(fs, at(fs_off.dbias), p.isp_dbias_base);
     }
-    put64(fs, at(fs_off.depth_clear), u64::from(p.depth_clear_value));
-    put64(fs, at(fs_off.stencil_clear), v.stencil_word);
-    put64(fs, at(fs_off.occlusion), p.isp_oclqry_base);
-    put64(fs, at(fs_off.tilemap), a.tilemap_va);
-    put64(fs, at(fs_off.layermeta), v.fs_layermeta);
-    put64_all(fs, &fs_off.aux_fb, a.aux_fb_va);
-    put64_all(fs, &fs_off.ids, a.fs_ids);
-    put64(fs, at(fs_off.pm_scratch), a.pm_scratch);
+    put_u64(fs, at(fs_off.depth_clear), u64::from(p.depth_clear_value));
+    put_u64(fs, at(fs_off.stencil_clear), v.stencil_word);
+    put_u64(fs, at(fs_off.occlusion), p.isp_oclqry_base);
+    put_u64(fs, at(fs_off.tilemap), a.tilemap_va);
+    put_u64(fs, at(fs_off.layermeta), v.fs_layermeta);
+    put_u64_all(fs, &fs_off.aux_fb, a.aux_fb_va);
+    put_u64_all(fs, &fs_off.ids, a.fs_ids);
+    put_u64(fs, at(fs_off.pm_scratch), a.pm_scratch);
     if fs_off.aux_control != 0 {
-        put64(fs, at(fs_off.aux_control), if a.j813 { 0 } else { a.fs_aux_control });
+        put_u64(fs, at(fs_off.aux_control), if a.j813 { 0 } else { a.fs_aux_control });
     }
-    put64_all(fs, &fs_off.key, v.key);
-    put64(fs, at(fs_off.frag_status), a.fs_status_va | 1);
+    put_u64_all(fs, &fs_off.key, v.key);
+    put_u64(fs, at(fs_off.frag_status), a.fs_status_va | 1);
     let po = &fs_off.partial;
-    put64(fs, at(po.store_eot_va), v.peot_va);
-    put64(fs, at(po.resume_eot_va), v.peot_va);
-    put64(fs, at(po.resume_bg_va), v.pbg_va);
-    put64(fs, at(po.resume_stencil), v.stencil_word);
-    put64(fs, at(po.load_bg_va), v.pbg_va);
-    put64(fs, at(po.load_stencil), v.stencil_word);
+    put_u64(fs, at(po.store_eot_va), v.peot_va);
+    put_u64(fs, at(po.resume_eot_va), v.peot_va);
+    put_u64(fs, at(po.resume_bg_va), v.pbg_va);
+    put_u64(fs, at(po.resume_stencil), v.stencil_word);
+    put_u64(fs, at(po.load_bg_va), v.pbg_va);
+    put_u64(fs, at(po.load_stencil), v.stencil_word);
     if po.store_pipeline_2 != 0 {
-        put64(fs, at(po.store_pipeline_2), v.peot_va);
+        put_u64(fs, at(po.store_pipeline_2), v.peot_va);
     }
     if po.resume_pipeline_2 != 0 {
-        put64(fs, at(po.resume_pipeline_2), v.peot_va);
+        put_u64(fs, at(po.resume_pipeline_2), v.peot_va);
     }
     if po.load_pipeline_2 != 0 {
-        put64(fs, at(po.load_pipeline_2), v.eot_va);
+        put_u64(fs, at(po.load_pipeline_2), v.eot_va);
     }
-    put64(fs, 0x1d20, p.isp_dbias_base);
-    put64(fs, 0x1d30, p.isp_scissor_base);
-    put64(fs, 0x1d40, p.isp_oclqry_base);
-    put64(fs, 0x1e80, v.bg_va);
-    put64(fs, 0x1eb0, v.pbg_va);
-    put64(fs, 0x1f7c, v.eot_va);
-    put64(fs, 0x1f9c, v.peot_va);
+    put_u64(fs, 0x1d20, p.isp_dbias_base);
+    put_u64(fs, 0x1d30, p.isp_scissor_base);
+    put_u64(fs, 0x1d40, p.isp_oclqry_base);
+    put_u64(fs, 0x1e80, v.bg_va);
+    put_u64(fs, 0x1eb0, v.pbg_va);
+    put_u64(fs, 0x1f7c, v.eot_va);
+    put_u64(fs, 0x1f9c, v.peot_va);
     if is_m5 {
-        put64(fs, 0x1fa8, v.zs_clear);
+        put_u64(fs, 0x1fa8, v.zs_clear);
     } else {
-        put32(fs, 0x1fa8, p.depth_clear_value);
+        put_u32(fs, 0x1fa8, p.depth_clear_value);
     }
-    put32(fs, 0x2108, (a.fs_ids >> 32) as u32);
-    put32(fs, 0x2150, a.stamp_val);
+    put_u32(fs, 0x2108, (a.fs_ids >> 32) as u32);
+    put_u32(fs, 0x2150, a.stamp_val);
     if is_m5 {
-        put32(fs, 0x2158, a.render_channel);
-        put32(fs, 0x215c, 0);
+        put_u32(fs, 0x2158, a.render_channel);
+        put_u32(fs, 0x215c, 0);
     } else if is_v26b123 {
-        put32(fs, 0x215c, u32::from(a.ordinal == 0));
+        put_u32(fs, 0x215c, u32::from(a.ordinal == 0));
     }
-    put64(fs, 0x2160, v.fs_completion);
-    put64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
+    put_u64(fs, 0x2160, v.fs_completion);
+    put_u64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
     if is_m5 {
-        put64(fs, 0x2198, a.timestamp_va + 16);
-        put64(fs, 0x21a0, a.timestamp_va + 24);
-        put64(fs, 0x21d9 + tail_shift, a.fs_usage_fw_va);
+        put_u64(fs, 0x2198, a.timestamp_va + 16);
+        put_u64(fs, 0x21a0, a.timestamp_va + 24);
+        put_u64(fs, 0x21d9 + tail_shift, a.fs_usage_fw_va);
     } else {
-        put32(fs, 0x2170, a.ordinal as u32);
-        put64(fs, 0x2198, a.timestamp_va);
-        put64(fs, 0x21a0, a.timestamp_va + 8);
-        put64(fs, 0x21d7, a.fs_status_va);
-        put64(fs, 0x21df, a.fs_status_fw_va);
+        put_u32(fs, 0x2170, a.ordinal as u32);
+        put_u64(fs, 0x2198, a.timestamp_va);
+        put_u64(fs, 0x21a0, a.timestamp_va + 8);
+        put_u64(fs, 0x21d7, a.fs_status_va);
+        put_u64(fs, 0x21df, a.fs_status_fw_va);
     }
 }
 
@@ -733,6 +724,449 @@ fn encode_slice(
     }
 }
 
+pub(crate) const COMPUTE_CMD_BYTES: usize = 0x1000;
+pub(crate) const COMPUTE_CMD_MAX_BYTES: usize = crate::hal400::COMPUTE_CMD_BYTES;
+const COMPUTE_CACHE_ENTRIES: usize = 32;
+const COMPUTE_PROGRAM: usize = 0x040;
+const COMPUTE_ALT_PROGRAM: usize = 0x760;
+
+const _: () = assert!(COMPUTE_CMD_MAX_BYTES >= COMPUTE_CMD_BYTES);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComputeVariant {
+    M5,
+    Hal400 { cores_per_cluster: u32 },
+    G17p,
+    V25f84,
+}
+
+impl ComputeVariant {
+    #[inline]
+    const fn is_m5(self) -> bool {
+        matches!(self, Self::M5 | Self::Hal400 { .. })
+    }
+
+    #[inline]
+    const fn is_hal400(self) -> bool {
+        matches!(self, Self::Hal400 { .. })
+    }
+
+    #[inline]
+    const fn cmd_bytes(self) -> usize {
+        if self.is_hal400() {
+            COMPUTE_CMD_MAX_BYTES
+        } else {
+            COMPUTE_CMD_BYTES
+        }
+    }
+}
+
+/// Non-per-dispatch inputs; exhaustive destructuring enforces every new field is keyed or patched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ComputeKey {
+    preempt_gva: u64,
+    operand_gva: u64,
+    usage_gva: u64,
+    usage_fw_va: u64,
+    usc_exec_base: u64,
+    free_list_slot: u32,
+    free_list_control_va: u64,
+    stamp_va: u64,
+    aux_stamp_va: u64,
+    status_va: [u64; 2],
+    qid: u32,
+    channel_index: u32,
+    context_id: u32,
+    context_generation: u8,
+    num_clusters: u32,
+    matrix_ops: bool,
+    has_sampler_heap: bool,
+    resource_control: u64,
+    resource_policy: u64,
+    g18_resource_word: u64,
+    g18_sma_units: u64,
+    g17d: bool,
+    j813: bool,
+    g17p_regs: bool,
+    ray: crate::rt::ComputeRay,
+}
+
+impl ComputeKey {
+    #[inline(never)]
+    fn new(a: &cmd::SksmComputeArgs, variant: ComputeVariant) -> Self {
+        let cmd::SksmComputeArgs {
+            desc_low_va: _, preempt_gva, operand_gva, usage_gva, usage_fw_va,
+            cdm_base_va: _, cdm_end_va: _, sampler_heap_va, sampler_count: _,
+            usc_exec_base, work_state_va: _, work_state_word: _, free_list_slot,
+            free_list_control_va, stamp_va, aux_stamp_va, status_va, ts_start_va: _,
+            ts_end_va: _, qid, channel_index, context_id, context_generation, kick_ts: _,
+            kick_count: _, parent_pipelined: _, stamp_val: _, num_clusters, matrix_ops,
+            resource_control, resource_policy, g18_resource_word, g18_sma_units, g17d,
+            j813, g17p_regs, ray,
+        } = *a;
+        Self {
+            preempt_gva, operand_gva, usage_gva, usage_fw_va, usc_exec_base, free_list_slot,
+            free_list_control_va, stamp_va, aux_stamp_va, status_va, qid, channel_index,
+            context_id, context_generation, num_clusters, matrix_ops,
+            has_sampler_heap: variant.is_hal400() && !g17p_regs && sampler_heap_va != 0,
+            resource_control, resource_policy, g18_resource_word, g18_sma_units, g17d,
+            j813, g17p_regs, ray,
+        }
+    }
+
+    fn tag(&self) -> u64 {
+        const MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut h = u64::from(self.context_id)
+            | (u64::from(self.context_generation) << 32)
+            | (u64::from(self.matrix_ops) << 40)
+            | (u64::from(self.has_sampler_heap) << 41)
+            | (u64::from(self.g17d) << 42)
+            | (u64::from(self.j813) << 43)
+            | (u64::from(self.g17p_regs) << 44);
+        for v in [
+            self.resource_control,
+            self.resource_policy,
+            self.g18_resource_word,
+            self.g18_sma_units,
+            self.preempt_gva,
+            self.usc_exec_base,
+            self.ray.gen2.size_word() ^ self.ray.gen1.size_word().rotate_left(32),
+            u64::from(self.ray.auxiliary) ^ self.ray.tables.m5_words()[0],
+        ] {
+            h = (h ^ v).wrapping_mul(MUL);
+        }
+        h ^ (h >> 33)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ComputeOffsets {
+    cdm_base: u16,
+    key: [u16; 2],
+    obj_ids: [u16; 3],
+    aux_control: u16,
+    sampler_heap: u16,
+}
+
+impl ComputeOffsets {
+    /// Discovers dynamic register offsets in the main compute register program.
+    /// `0x0a731` appears twice on M5; `find` selects the first (dynamic `aux_control`) write.
+    fn discover(cmd: &[u8], variant: ComputeVariant, key: &ComputeKey) -> Option<Self> {
+        let is_m5 = variant.is_m5();
+        let [cdm_base, k0, k1] =
+            find(cmd, COMPUTE_PROGRAM, is_m5, [0x1a420, 0x10201, 0x10428])?;
+        let (obj_ids, aux_control) =
+            if is_m5 && !variant.is_hal400() && !key.g17d && !key.j813 && !key.g17p_regs {
+                let [o0, o1, o2, aux] =
+                    find(cmd, COMPUTE_PROGRAM, true, [0x1a540, 0x014a9, 0x0a351, 0x0a731])?;
+                ([o0, o1, o2], aux)
+            } else {
+                ([0; 3], 0)
+            };
+        let sampler_heap = if key.has_sampler_heap {
+            find(cmd, COMPUTE_PROGRAM, true, [0xa0f1])?[0]
+        } else {
+            0
+        };
+        Some(Self {
+            cdm_base,
+            key: [k0, k1],
+            obj_ids,
+            aux_control,
+            sampler_heap,
+        })
+    }
+}
+
+/// Write per-dispatch fields of `a` into a compute descriptor with stores only (WC-safe).
+#[inline(never)]
+fn patch_compute_sksm(
+    variant: ComputeVariant,
+    off: &ComputeOffsets,
+    d: &mut [u8],
+    a: &cmd::SksmComputeArgs,
+) {
+    let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
+    let at = usize::from;
+
+    put_u64(d, 0x010, a.work_state_va);
+    put_u64(d, COMPUTE_PROGRAM + PROGRAM_AREA, a.desc_low_va + COMPUTE_PROGRAM as u64);
+    put_u64(d, COMPUTE_ALT_PROGRAM + PROGRAM_AREA, a.desc_low_va + COMPUTE_ALT_PROGRAM as u64);
+    put_u64(d, at(off.cdm_base), a.cdm_base_va);
+    put_u64_all(d, &off.key, key);
+    put_u64(d, 0xee0, a.cdm_end_va);
+    put_u32(d, 0xf50, a.stamp_val);
+    put_u64(d, 0xf60, a.kick_ts);
+    put_u64(d, 0xf8c, a.ts_start_va);
+    put_u64(d, 0xf94, a.ts_end_va);
+
+    if variant.is_m5() {
+        let hal400 = variant.is_hal400();
+        if off.sampler_heap != 0 {
+            put_u64(d, at(off.sampler_heap), a.sampler_heap_va & !0xfff);
+        }
+        if a.g17d || a.g17p_regs {
+            put_u32(d, 0xf70, a.kick_count);
+        } else if hal400 || a.j813 {
+            put_u64(d, 0x004, u64::from(a.kick_count) + 1);
+            put_u32(d, 0xf70, a.kick_count);
+        } else {
+            let m5_ordinal = a.kick_count.wrapping_add(1);
+            let pred_id = if a.kick_count == 0 { 1u32 } else { a.kick_count };
+            let curr_id = if m5_ordinal == 0 { 1u32 } else { m5_ordinal };
+            let obj_ids = (u64::from(pred_id) << 32) | u64::from(curr_id);
+            put_u64(d, 0x004, u64::from(m5_ordinal));
+            put_u64_all(d, &off.obj_ids, obj_ids);
+            put_u64(d, at(off.aux_control), u64::from(a.parent_pipelined));
+            put_u32(d, 0xf20, pred_id);
+            put_u64(d, 0xf68, u64::from(curr_id));
+            put_u32(d, 0xf70, m5_ordinal);
+        }
+    } else {
+        let sampler_max = if a.sampler_count == 0 {
+            0
+        } else {
+            a.sampler_count.saturating_add(1)
+        };
+        put_u64(d, 0xf2c, a.sampler_heap_va);
+        put_u32(d, 0xf34, a.sampler_count);
+        put_u32(d, 0xf38, sampler_max);
+        put_u32(d, 0xf70, a.kick_count);
+    }
+}
+
+struct ComputeTemplateEntry {
+    state: State,
+    generation: u64,
+    last_used: u64,
+    key: ComputeKey,
+    off: ComputeOffsets,
+    ckpt: u16,
+    cmd: [u8; COMPUTE_CMD_MAX_BYTES],
+}
+
+/// Self-verifying compute command template cache for SKSM (M5, HAL400, G17P, V25F84).
+pub(crate) struct ComputeTemplateSlot {
+    variant: ComputeVariant,
+    next_generation: u64,
+    use_clock: u64,
+    last_hit: usize,
+    tags: [u64; COMPUTE_CACHE_ENTRIES],
+    occupied: u32,
+    slot_gen: [u64; RING_SLOTS_MAX],
+    slot_mcache: [u8; RING_SLOTS_MAX],
+    work: [u8; COMPUTE_CMD_MAX_BYTES],
+    verify: [u8; COMPUTE_CMD_MAX_BYTES],
+    entries: [Option<KVBox<ComputeTemplateEntry>>; COMPUTE_CACHE_ENTRIES],
+}
+
+impl ComputeTemplateSlot {
+    pub(crate) fn new_for_variant(variant: ComputeVariant) -> Result<KVBox<Self>> {
+        let t = KVBox::<Self>::new_uninit(GFP_KERNEL)?;
+        let p = t.as_ptr().cast_mut();
+        // SAFETY: all fields except `variant`/`entries` are valid zeroed; both written next.
+        unsafe {
+            core::ptr::write_bytes(p, 0, 1);
+            core::ptr::addr_of_mut!((*p).variant).write(variant);
+            core::ptr::addr_of_mut!((*p).entries).write([const { None }; COMPUTE_CACHE_ENTRIES]);
+            Ok(t.assume_init())
+        }
+    }
+
+    pub(crate) fn forget_slots(&mut self) {
+        self.slot_gen = [0; RING_SLOTS_MAX];
+        self.slot_mcache = [0; RING_SLOTS_MAX];
+    }
+
+    /// Updates the G17P mcache range count for `slot`, scrubbing any trailing ranges left in
+    /// `dst[G17P_MCACHE_OFFSET..]` by a prior dispatch on the same slot.
+    pub(crate) fn finish_g17p_mcache(
+        &mut self,
+        dst: &mut [u8],
+        slot: usize,
+        new_count: u8,
+        invalidate: bool,
+    ) {
+        if slot >= RING_SLOTS_MAX {
+            return;
+        }
+        if invalidate {
+            self.slot_gen[slot] = 0;
+            self.slot_mcache[slot] = 0;
+            return;
+        }
+        let prev = self.slot_mcache[slot];
+        if prev > new_count {
+            let start = cmd::G17P_MCACHE_OFFSET + usize::from(new_count) * 0x10;
+            let end = cmd::G17P_MCACHE_OFFSET + usize::from(prev) * 0x10;
+            dst[start..end].fill(0);
+        }
+        self.slot_mcache[slot] = new_count;
+    }
+
+    fn lookup(&self, tag: u64, key: &ComputeKey) -> Option<usize> {
+        let hit = |i: usize| {
+            self.occupied & (1u32 << i) != 0
+                && self.tags[i] == tag
+                && self.entries[i].as_ref().is_some_and(|e| e.key == *key)
+        };
+        if hit(self.last_hit) {
+            return Some(self.last_hit);
+        }
+        (0..COMPUTE_CACHE_ENTRIES).find(|&i| hit(i))
+    }
+
+    fn victim(&mut self) -> Option<usize> {
+        if let Some(i) = (0..COMPUTE_CACHE_ENTRIES).find(|&i| self.occupied & (1u32 << i) == 0) {
+            if self.entries[i].is_none() {
+                // The backlog worker encodes too, so this must not reclaim. Without an entry the
+                // command is only encoded in full.
+                let e = KVBox::<ComputeTemplateEntry>::new_uninit(GFP_NOWAIT).ok()?;
+                let p = e.as_ptr().cast_mut();
+                // SAFETY: all fields except `state` are valid zeroed; `state` is written next.
+                let e = unsafe {
+                    core::ptr::write_bytes(p, 0, 1);
+                    core::ptr::addr_of_mut!((*p).state).write(State::Empty);
+                    e.assume_init()
+                };
+                self.entries[i] = Some(e);
+            }
+            return Some(i);
+        }
+        (0..COMPUTE_CACHE_ENTRIES)
+            .filter_map(|i| Some((self.entries[i].as_ref()?.last_used, i)))
+            .min()
+            .map(|(_, i)| i)
+    }
+
+    fn clear(&mut self, i: usize) {
+        if let Some(e) = self.entries[i].as_deref_mut() {
+            e.state = State::Empty;
+        }
+        self.occupied &= !(1u32 << i);
+        self.tags[i] = 0;
+    }
+
+    #[inline(never)]
+    fn capture(&mut self, slot: usize, key: ComputeKey, tag: u64, ckpt: u16) -> Path {
+        let Some(v) = self.victim() else { return Path::Full };
+        let cmd_len = self.variant.cmd_bytes();
+        let offsets = ComputeOffsets::discover(&self.work[..cmd_len], self.variant, &key);
+        let (Some(off), Some(e)) = (offsets, self.entries[v].as_deref_mut()) else {
+            self.clear(v);
+            return Path::Unmapped;
+        };
+        e.cmd[..cmd_len].copy_from_slice(&self.work[..cmd_len]);
+        e.key = key;
+        e.off = off;
+        e.ckpt = ckpt;
+        e.generation = TemplateSlot::bump(&mut self.next_generation);
+        e.last_used = TemplateSlot::bump(&mut self.use_clock);
+        e.state = State::Pending;
+        self.slot_gen[slot] = e.generation;
+        self.slot_mcache[slot] = 0;
+        self.tags[v] = tag;
+        self.occupied |= 1u32 << v;
+        self.last_hit = v;
+        Path::Full
+    }
+
+    #[inline(never)]
+    fn encode_full(&mut self, a: &cmd::SksmComputeArgs) -> u16 {
+        match self.variant {
+            ComputeVariant::M5 => {
+                cmd::encode_sksm_compute_m5_for(&mut self.work[..COMPUTE_CMD_BYTES], a, false, 0)
+            }
+            ComputeVariant::Hal400 { cores_per_cluster } => cmd::encode_sksm_compute_m5_for(
+                &mut self.work[..COMPUTE_CMD_MAX_BYTES],
+                a,
+                true,
+                cores_per_cluster,
+            ),
+            ComputeVariant::G17p => {
+                cmd::encode_sksm_compute_g17p(&mut self.work[..COMPUTE_CMD_BYTES], a);
+                0
+            }
+            ComputeVariant::V25f84 => {
+                cmd::encode_sksm_compute_v25f84(&mut self.work[..COMPUTE_CMD_BYTES], a);
+                0
+            }
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn encode_compute(
+    dst: &mut [u8],
+    slot: usize,
+    a: &cmd::SksmComputeArgs,
+    tpl: &mut ComputeTemplateSlot,
+) -> (u16, Path) {
+    let variant = tpl.variant;
+    let cmd_len = variant.cmd_bytes();
+    let key = ComputeKey::new(a, variant);
+    let tag = key.tag();
+    let Some((i, slot)) = tpl.lookup(tag, &key).zip((slot < RING_SLOTS_MAX).then_some(slot)) else {
+        let ckpt = tpl.encode_full(a);
+        dst[..cmd_len].copy_from_slice(&tpl.work[..cmd_len]);
+        if slot >= RING_SLOTS_MAX {
+            return (ckpt, Path::Full);
+        }
+        tpl.slot_gen[slot] = 0;
+        tpl.slot_mcache[slot] = 0;
+        return (ckpt, tpl.capture(slot, key, tag, ckpt));
+    };
+    tpl.last_hit = i;
+    let now = TemplateSlot::bump(&mut tpl.use_clock);
+    let Some(e) = tpl.entries[i].as_deref_mut() else {
+        let ckpt = tpl.encode_full(a);
+        dst[..cmd_len].copy_from_slice(&tpl.work[..cmd_len]);
+        tpl.slot_gen[slot] = 0;
+        tpl.slot_mcache[slot] = 0;
+        return (ckpt, Path::Full);
+    };
+    e.last_used = now;
+    match e.state {
+        State::Admitted if tpl.slot_gen[slot] == e.generation => {
+            patch_compute_sksm(variant, &e.off, &mut dst[..cmd_len], a);
+            (e.ckpt, Path::Patched)
+        }
+        State::Admitted => {
+            patch_compute_sksm(variant, &e.off, &mut e.cmd[..cmd_len], a);
+            dst[..cmd_len].copy_from_slice(&e.cmd[..cmd_len]);
+            tpl.slot_gen[slot] = e.generation;
+            tpl.slot_mcache[slot] = 0;
+            (e.ckpt, Path::Patched)
+        }
+        State::Pending => {
+            tpl.verify[..cmd_len].copy_from_slice(&e.cmd[..cmd_len]);
+            let (off, generation, seen_ckpt) = (e.off, e.generation, e.ckpt);
+            patch_compute_sksm(variant, &off, &mut tpl.verify[..cmd_len], a);
+            let ckpt = tpl.encode_full(a);
+            dst[..cmd_len].copy_from_slice(&tpl.work[..cmd_len]);
+            let same = tpl.verify[..cmd_len] == tpl.work[..cmd_len] && seen_ckpt == ckpt;
+            let (state, slot_gen, path) = if same {
+                (State::Admitted, generation, Path::Verified)
+            } else {
+                (State::Rejected, 0, Path::Mismatch)
+            };
+            if let Some(e) = tpl.entries[i].as_deref_mut() {
+                e.state = state;
+            }
+            tpl.slot_gen[slot] = slot_gen;
+            tpl.slot_mcache[slot] = 0;
+            (ckpt, path)
+        }
+        State::Rejected | State::Empty => {
+            let ckpt = tpl.encode_full(a);
+            dst[..cmd_len].copy_from_slice(&tpl.work[..cmd_len]);
+            tpl.slot_gen[slot] = 0;
+            tpl.slot_mcache[slot] = 0;
+            (ckpt, Path::Full)
+        }
+    }
+}
+
 pub(crate) const CL_COMP_SLOTS: usize = 64;
 pub(crate) const CL_COMP_WORK_BYTES: usize = 0xc00;
 pub(crate) const CL_COMP_SEQ_BYTES: usize = 0x300;
@@ -853,25 +1287,25 @@ impl ClassicComputeTemplate {
     fn patch_compute(w: &mut [u8], s: &mut [u8], cdm_off: usize, p: &cmd::ComputeEncodeParams) {
         let cmd_id = (u64::from(p.compute_index) << 32) | 1;
         let sampler_n1 = if p.sampler_count == 0 { 0 } else { p.sampler_count.saturating_add(1) };
-        put64(w, cdm_off, p.cdm_base_va);
+        put_u64(w, cdm_off, p.cdm_base_va);
         // Zero full firmware-writable spans inside the already-dirty ranges.
         w[0x76c..0x798].fill(0);
         w[0x7dc..0x7e8].fill(0);
-        put64(w, 0x7ec, p.sampler_heap_va);
-        put32(w, 0x7f4, p.sampler_count);
-        put32(w, 0x7f8, sampler_n1);
-        put64(w, 0x7a0, p.cdm_end_va.saturating_sub(4));
-        put32(w, 0x810, p.stamp_val);
-        put64(w, 0x820, cmd_id);
+        put_u64(w, 0x7ec, p.sampler_heap_va);
+        put_u32(w, 0x7f4, p.sampler_count);
+        put_u32(w, 0x7f8, sampler_n1);
+        put_u64(w, 0x7a0, p.cdm_end_va.saturating_sub(4));
+        put_u32(w, 0x810, p.stamp_val);
+        put_u64(w, 0x820, cmd_id);
         w[0x82c..0x834].fill(0);
-        put64(w, 0x834, p.its_fw_va);
-        put64(w, 0x83c, p.its_fw_va + 8);
-        put64(w, 0x88b, u64::from(p.binding_generation));
+        put_u64(w, 0x834, p.its_fw_va);
+        put_u64(w, 0x83c, p.its_fw_va + 8);
+        put_u64(w, 0x88b, u64::from(p.binding_generation));
         w[0x893..0x8c0].fill(0);
-        put32(w, 0x900 + 0x038, p.compute_index);
-        put32(w, 0x900 + 0x28c, p.stamp_val);
-        put32(s, 0x038, p.compute_index);
-        put32(s, 0x28c, p.stamp_val);
+        put_u32(w, 0x900 + 0x038, p.compute_index);
+        put_u32(w, 0x900 + 0x28c, p.stamp_val);
+        put_u32(s, 0x038, p.compute_index);
+        put_u32(s, 0x28c, p.stamp_val);
     }
 
     #[inline(never)]
@@ -1160,62 +1594,62 @@ impl ClassicRenderTemplate {
         cmd::encode_classic_barrier(
             &mut sc[0x340..0x380], r.fw_stamp[0], target, r.event[0], target, false,
         );
-        put64(sc, 0x500, r.uma_submitted);
+        put_u64(sc, 0x500, r.uma_submitted);
         sc[0x600..0x640].fill(0);
 
-        put64(ta_w, 0x04, r.counter[0]);
-        put64(ta_w, o.ta_vdm as usize, cmd::compact_va(pkt.vdm_ctrl_stream_base) & !3);
+        put_u64(ta_w, 0x04, r.counter[0]);
+        put_u64(ta_w, o.ta_vdm as usize, cmd::compact_va(pkt.vdm_ctrl_stream_base) & !3);
         for &at in &o.ta_uuid {
-            put64(ta_w, at as usize, uuid64);
+            put_u64(ta_w, at as usize, uuid64);
         }
-        put32(ta_w, 0x780, target);
+        put_u32(ta_w, 0x780, target);
         ta_w[0x784..0x7a8].fill(0);
         ta_w[0x7b0..0x878].fill(0);
-        put32(ta_w, 0x878 + 0x10, target);
-        put32(ta_w, 0x878 + 0x20, r.uuid);
+        put_u32(ta_w, 0x878 + 0x10, target);
+        put_u32(ta_w, 0x878 + 0x20, r.uuid);
         ta_w[0x8a8..0x8c8].fill(0);
-        put64(ta_w, 0x8c8, prefs.scene + 0x600);
-        put64(ta_w, 0x8d0, prefs.scene + 0x608);
-        put64(ta_w, 0x917, u64::from(r.binding_generation));
+        put_u64(ta_w, 0x8c8, prefs.scene + 0x600);
+        put_u64(ta_w, 0x8d0, prefs.scene + 0x608);
+        put_u64(ta_w, 0x917, u64::from(r.binding_generation));
         ta_w[0x91f..0x940].fill(0);
 
-        put32(ta_s, 0x07c, r.uuid);
-        put64(ta_s, 0x190 + 0x28, r.counter[0]);
-        put64(ta_s, 0x1cc + 0x44, uuid64);
-        put64(ta_s, 0x1cc + 0x50 + 0x44, uuid64);
-        put32(ta_s, 0x268 + 0x40, r.uuid);
-        put32(ta_s, 0x268 + 0x50, target);
+        put_u32(ta_s, 0x07c, r.uuid);
+        put_u64(ta_s, 0x190 + 0x28, r.counter[0]);
+        put_u64(ta_s, 0x1cc + 0x44, uuid64);
+        put_u64(ta_s, 0x1cc + 0x50 + 0x44, uuid64);
+        put_u32(ta_s, 0x268 + 0x40, r.uuid);
+        put_u32(ta_s, 0x268 + 0x50, target);
 
-        put64(fs_w, 0x04, r.counter[1]);
-        put64(fs_w, o.fs_sc as usize, pkt.isp_scissor_base & !3);
-        put64(fs_w, o.fs_db as usize, pkt.isp_dbias_base & !3);
-        put64(fs_w, o.fs_dclear as usize, u64::from(pkt.depth_clear_value));
-        put64(fs_w, o.fs_bgobj as usize, bgobjvals);
-        put64(fs_w, o.fs_oc as usize, pkt.isp_oclqry_base & !15);
+        put_u64(fs_w, 0x04, r.counter[1]);
+        put_u64(fs_w, o.fs_sc as usize, pkt.isp_scissor_base & !3);
+        put_u64(fs_w, o.fs_db as usize, pkt.isp_dbias_base & !3);
+        put_u64(fs_w, o.fs_dclear as usize, u64::from(pkt.depth_clear_value));
+        put_u64(fs_w, o.fs_bgobj as usize, bgobjvals);
+        put_u64(fs_w, o.fs_oc as usize, pkt.isp_oclqry_base & !15);
         for &at in &o.fs_uuid {
-            put64(fs_w, at as usize, uuid64);
+            put_u64(fs_w, at as usize, uuid64);
         }
-        put64(fs_w, 0x7a0, pkt.isp_dbias_base);
-        put64(fs_w, 0x7b0, pkt.isp_scissor_base);
-        put64(fs_w, 0x7c0, pkt.isp_oclqry_base);
-        put64(fs_w, 0xa28, (bgobjvals << 32) | u64::from(pkt.depth_clear_value));
+        put_u64(fs_w, 0x7a0, pkt.isp_dbias_base);
+        put_u64(fs_w, 0x7b0, pkt.isp_scissor_base);
+        put_u64(fs_w, 0x7c0, pkt.isp_oclqry_base);
+        put_u64(fs_w, 0xa28, (bgobjvals << 32) | u64::from(pkt.depth_clear_value));
         fs_w[0xa58..0xbc0].fill(0);
         cmd::classic_put_segment_empty_tiles(fs_w, pkt);
-        put32(fs_w, 0xbc0 + 0x10, target);
-        put32(fs_w, 0xbc0 + 0x20, r.uuid);
+        put_u32(fs_w, 0xbc0 + 0x10, target);
+        put_u32(fs_w, 0xbc0 + 0x20, r.uuid);
         fs_w[0xbf0..0xc10].fill(0);
-        put64(fs_w, 0xc10, prefs.scene + 0x620);
-        put64(fs_w, 0xc18, prefs.scene + 0x628);
-        put64(fs_w, 0xc5f, u64::from(r.binding_generation));
+        put_u64(fs_w, 0xc10, prefs.scene + 0x620);
+        put_u64(fs_w, 0xc18, prefs.scene + 0x628);
+        put_u64(fs_w, 0xc5f, u64::from(r.binding_generation));
         fs_w[0xc67..0xc8b].fill(0);
         fs_w[0xc8c..0xca0].fill(0);
 
-        put32(fs_s, 0x0a0, r.uuid);
-        put64(fs_s, 0x1b0 + 0x28, r.counter[1]);
-        put64(fs_s, ts_start + 0x44, uuid64);
-        put64(fs_s, ts_start + 0x50 + 0x44, uuid64);
-        put32(fs_s, f + 0x04, r.uuid);
-        put32(fs_s, f + 0x14, target);
+        put_u32(fs_s, 0x0a0, r.uuid);
+        put_u64(fs_s, 0x1b0 + 0x28, r.counter[1]);
+        put_u64(fs_s, ts_start + 0x44, uuid64);
+        put_u64(fs_s, ts_start + 0x50 + 0x44, uuid64);
+        put_u32(fs_s, f + 0x04, r.uuid);
+        put_u32(fs_s, f + 0x14, target);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2512,6 +2946,382 @@ mod tests {
                 Path::Full
             );
         }
+        Ok(())
+    }
+
+    fn base_sksm_compute_args() -> cmd::SksmComputeArgs {
+        cmd::SksmComputeArgs {
+            desc_low_va: 0x70_0500_0000,
+            preempt_gva: 0x70_0100_0000,
+            operand_gva: 0x70_0200_0000,
+            usage_gva: 0x70_0300_0000,
+            usage_fw_va: 0xffff_fe00_0300_0000,
+            cdm_base_va: 0x10_1000_0000,
+            cdm_end_va: 0x10_1000_0400,
+            sampler_heap_va: 0,
+            sampler_count: 0,
+            usc_exec_base: 0x10_0000_0000,
+            work_state_va: 0xffff_fe00_0400_4000,
+            work_state_word: 0x12,
+            free_list_slot: 1,
+            free_list_control_va: 0xffff_fe00_0500_0000,
+            stamp_va: 0xffff_fe00_0600_0000,
+            aux_stamp_va: 0xffff_fe00_0600_0008,
+            status_va: [0xffff_fe00_0600_0310, 0xffff_fe00_0600_0318],
+            ts_start_va: 0xffff_fe00_0700_0000,
+            ts_end_va: 0xffff_fe00_0700_0008,
+            qid: 3,
+            channel_index: 0,
+            context_id: 5,
+            context_generation: 2,
+            kick_ts: 0x100,
+            kick_count: 0,
+            parent_pipelined: true,
+            stamp_val: 0x100,
+            num_clusters: 8,
+            matrix_ops: false,
+            resource_control: crate::resources::DEFAULT_RESOURCE_CONTROL,
+            resource_policy: crate::resources::DEFAULT_RESOURCE_POLICY,
+            g18_resource_word: 0,
+            g18_sma_units: 0,
+            g17d: false,
+            j813: false,
+            g17p_regs: false,
+            ray: crate::rt::ComputeRay::default(),
+        }
+    }
+
+    fn cold_sksm_compute(variant: ComputeVariant, out: &mut [u8], a: &cmd::SksmComputeArgs) -> u16 {
+        match variant {
+            ComputeVariant::M5 => cmd::encode_sksm_compute_m5_for(out, a, false, 0),
+            ComputeVariant::Hal400 { cores_per_cluster } => {
+                cmd::encode_sksm_compute_m5_for(out, a, true, cores_per_cluster)
+            }
+            ComputeVariant::G17p => {
+                cmd::encode_sksm_compute_g17p(out, a);
+                0
+            }
+            ComputeVariant::V25f84 => {
+                cmd::encode_sksm_compute_v25f84(out, a);
+                0
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn check_sksm_compute_case(
+        variant: ComputeVariant,
+        base: cmd::SksmComputeArgs,
+        check_patch_mask: bool,
+    ) -> Result {
+        let len = variant.cmd_bytes();
+        let mut tpl = ComputeTemplateSlot::new_for_variant(variant)?;
+        let mut s0 = alloc_buf(len, 0xa5)?;
+        let mut s1 = alloc_buf(len, 0x5a)?;
+        let mut s2 = alloc_buf(len, 0x3c)?;
+        let mut cold = alloc_buf(len, 0xee)?;
+
+        let a0 = cmd::SksmComputeArgs { ..base };
+        let a1 = cmd::SksmComputeArgs {
+            desc_low_va: base.desc_low_va + 0x4000,
+            cdm_base_va: 0x10_1001_0000,
+            cdm_end_va: 0x10_1001_0800,
+            sampler_heap_va: if variant.is_hal400() {
+                base.sampler_heap_va
+            } else {
+                0x10_2000_0000
+            },
+            sampler_count: 4,
+            work_state_va: 0xffff_fe00_0400_4100,
+            work_state_word: 0x25,
+            ts_start_va: 0xffff_fe00_0700_0010,
+            ts_end_va: 0xffff_fe00_0700_0018,
+            kick_ts: 0x201,
+            kick_count: 1,
+            parent_pipelined: false,
+            stamp_val: 0x200,
+            ..base
+        };
+        // Exercise u32::MAX wraparound on kick_count, plus flipping parent_pipelined back.
+        let a2 = cmd::SksmComputeArgs {
+            desc_low_va: base.desc_low_va,
+            cdm_base_va: 0x10_1002_0000,
+            cdm_end_va: 0x10_1002_0c00,
+            sampler_heap_va: if variant.is_hal400() && base.sampler_heap_va != 0 {
+                0x10_2222_3000
+            } else if variant.is_hal400() {
+                0
+            } else {
+                0x10_3000_0000
+            },
+            sampler_count: 11,
+            work_state_va: 0xffff_fe00_0400_4200,
+            work_state_word: 0x3f,
+            ts_start_va: 0xffff_fe00_0700_0020,
+            ts_end_va: 0xffff_fe00_0700_0028,
+            kick_ts: 0x302,
+            kick_count: u32::MAX,
+            parent_pipelined: true,
+            stamp_val: 0x300,
+            ..base
+        };
+        let a3 = cmd::SksmComputeArgs {
+            desc_low_va: base.desc_low_va + 0x8000,
+            cdm_base_va: 0x10_1003_0000,
+            cdm_end_va: 0x10_1003_1000,
+            sampler_heap_va: if variant.is_hal400() { base.sampler_heap_va } else { 0 },
+            sampler_count: 0,
+            work_state_va: 0xffff_fe00_0400_4300,
+            work_state_word: 0x07,
+            ts_start_va: 0xffff_fe00_0700_0030,
+            ts_end_va: 0xffff_fe00_0700_0038,
+            kick_ts: 0x403,
+            kick_count: 42,
+            parent_pipelined: false,
+            stamp_val: 0x400,
+            ..base
+        };
+
+        let (c0, p0) = encode_compute(&mut s0, 0, &a0, &mut tpl);
+        assert_eq!(p0, Path::Full);
+        assert_eq!(c0, cold_sksm_compute(variant, &mut cold, &a0));
+        assert_eq!(s0.as_slice(), cold.as_slice());
+
+        let (c1, p1) = encode_compute(&mut s1, 1, &a1, &mut tpl);
+        assert_eq!(p1, Path::Verified);
+        assert_eq!(c1, cold_sksm_compute(variant, &mut cold, &a1));
+        assert_eq!(s1.as_slice(), cold.as_slice());
+
+        // Reuse slot 0 (already at admitted template generation): in-place WC patch path.
+        let (c2, p2) = encode_compute(&mut s0, 0, &a2, &mut tpl);
+        assert_eq!(p2, Path::Patched);
+        assert_eq!(c2, cold_sksm_compute(variant, &mut cold, &a2));
+        assert_eq!(s0.as_slice(), cold.as_slice());
+
+        if check_patch_mask {
+            // Confirm in-place patch writes every dynamic byte and touches zero static bytes.
+            let mut z = alloc_buf(len, 0x00)?;
+            let mut f = alloc_buf(len, 0xff)?;
+            let mut mask = alloc_buf(len, 0x00)?;
+            assert_eq!(encode_compute(&mut z, 0, &a2, &mut tpl).1, Path::Patched);
+            assert_eq!(encode_compute(&mut f, 0, &a2, &mut tpl).1, Path::Patched);
+            let mut mark = |at: usize, n: usize| {
+                for b in mask.iter_mut().skip(at).take(n) {
+                    *b = 1;
+                }
+            };
+            for (at, n) in [
+                (0x004, 8), (0x010, 8), (0x740, 8), (0xe60, 8), (0xee0, 8), (0xf20, 4),
+                (0xf50, 4), (0xf60, 8), (0xf68, 8), (0xf70, 4), (0xf8c, 8), (0xf94, 8),
+            ] {
+                mark(at, n);
+            }
+            let want_regs: [u32; 7] =
+                [0x1a420, 0x1a540, 0x014a9, 0x0a351, 0x0a731, 0x10201, 0x10428];
+            let mut seen = [false; 7];
+            let count = u32::from_le_bytes(cold[0x748..0x74c].try_into().map_err(|_| EINVAL)?)
+                as usize;
+            for i in 0..count {
+                let at = COMPUTE_PROGRAM + i * REGISTER_BYTES;
+                let reg = u32::from_le_bytes(cold[at..at + 4].try_into().map_err(|_| EINVAL)?);
+                if let Some((_, s)) =
+                    want_regs.iter().zip(seen.iter_mut()).find(|(r, s)| **r == reg && !**s)
+                {
+                    *s = true;
+                    mark(at + 4, 8);
+                }
+            }
+            assert!(seen.iter().all(|&s| s));
+            assert!(z.iter().zip(f.iter()).map(|(a, b)| u8::from(a == b)).eq(mask.iter().copied()));
+        }
+
+        // Cold slot 2 (template copy + patch path).
+        let (c3, p3) = encode_compute(&mut s2, 2, &a3, &mut tpl);
+        assert_eq!(p3, Path::Patched);
+        assert_eq!(c3, cold_sksm_compute(variant, &mut cold, &a3));
+        assert_eq!(s2.as_slice(), cold.as_slice());
+
+        // After forget_slots() (VM/pool switch or reset), garbage in slot 0 must be overwritten.
+        tpl.forget_slots();
+        s0.fill(0xee);
+        let (c4, p4) = encode_compute(&mut s0, 0, &a2, &mut tpl);
+        assert_eq!(p4, Path::Patched);
+        assert_eq!(c4, cold_sksm_compute(variant, &mut cold, &a2));
+        assert_eq!(s0.as_slice(), cold.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn sksm_compute_m5_template_verifies_and_patches() -> Result {
+        let base = base_sksm_compute_args();
+        let scs_layout = (16u64 << 32) | (1u64 << 24) | (1u64 << 16) | 8;
+        let rq_m5 = crate::rt::ComputeRay::new(
+            &uapi::drm_aurora_ray_query {
+                scs_layout,
+                auxiliary: 8,
+                intersection_pool: 0x10_4000_0000,
+                intersection_pool_bytes: 0x4000,
+                intersection_count: 8,
+                ..Default::default()
+            },
+            crate::rt::Tier::M5,
+        )?;
+        let rq_gen1 = crate::rt::ComputeRay::new(
+            &uapi::drm_aurora_ray_query {
+                scs_layout,
+                intersection_pool: 0x10_4000_0000,
+                intersection_pool_bytes: 0x4000,
+                intersection_count: 8,
+                ..Default::default()
+            },
+            crate::rt::Tier::Gen1Resources,
+        )?;
+
+        // Standard M5 (8 clusters with patch-mask verification, plus 4 clusters, matrix_ops, RT).
+        check_sksm_compute_case(ComputeVariant::M5, cmd::SksmComputeArgs { ..base }, true)?;
+        check_sksm_compute_case(
+            ComputeVariant::M5,
+            cmd::SksmComputeArgs { num_clusters: 4, matrix_ops: true, ray: rq_m5, ..base },
+            false,
+        )?;
+        // M5 J813, G17D, and G17P-regs (non-RT and RT).
+        check_sksm_compute_case(
+            ComputeVariant::M5,
+            cmd::SksmComputeArgs { j813: true, num_clusters: 2, ..base },
+            false,
+        )?;
+        check_sksm_compute_case(
+            ComputeVariant::M5,
+            cmd::SksmComputeArgs { g17d: true, num_clusters: 4, ..base },
+            false,
+        )?;
+        check_sksm_compute_case(
+            ComputeVariant::M5,
+            cmd::SksmComputeArgs { g17p_regs: true, num_clusters: 2, ray: rq_gen1, ..base },
+            false,
+        )?;
+        // HAL400 (without and with sampler_heap_va, plus custom g18 resource/SMA words).
+        let hal400 = ComputeVariant::Hal400 { cores_per_cluster: 6 };
+        check_sksm_compute_case(
+            hal400,
+            cmd::SksmComputeArgs { j813: true, num_clusters: 2, ..base },
+            false,
+        )?;
+        check_sksm_compute_case(
+            hal400,
+            cmd::SksmComputeArgs {
+                j813: true,
+                num_clusters: 2,
+                sampler_heap_va: 0x10_1111_2000,
+                g18_resource_word: 0x0012_3456,
+                g18_sma_units: 4,
+                matrix_ops: true,
+                ray: rq_m5,
+                ..base
+            },
+            false,
+        )?;
+
+        // Key-miss checks: changing any static/resource/ray/pool/VM field must miss (Path::Full).
+        let mut tpl = ComputeTemplateSlot::new_for_variant(ComputeVariant::M5)?;
+        let mut buf = alloc_buf(COMPUTE_CMD_BYTES, 0)?;
+        let mut cold = alloc_buf(COMPUTE_CMD_BYTES, 0)?;
+        assert_eq!(encode_compute(&mut buf, 0, &base, &mut tpl).1, Path::Full);
+        assert_eq!(encode_compute(&mut buf, 1, &base, &mut tpl).1, Path::Verified);
+        for mutated in [
+            cmd::SksmComputeArgs { matrix_ops: true, ..base },
+            cmd::SksmComputeArgs { ray: rq_m5, ..base },
+            cmd::SksmComputeArgs { resource_control: base.resource_control ^ 1, ..base },
+            cmd::SksmComputeArgs { resource_policy: base.resource_policy ^ 1, ..base },
+            cmd::SksmComputeArgs { context_id: base.context_id + 1, ..base },
+            cmd::SksmComputeArgs { free_list_slot: base.free_list_slot + 1, ..base },
+            cmd::SksmComputeArgs { preempt_gva: base.preempt_gva + 0x4000, ..base },
+            cmd::SksmComputeArgs { operand_gva: base.operand_gva + 0x4000, ..base },
+            cmd::SksmComputeArgs { qid: base.qid + 1, ..base },
+            cmd::SksmComputeArgs { channel_index: 1, ..base },
+        ] {
+            let (ckpt, path) = encode_compute(&mut buf, 0, &mutated, &mut tpl);
+            assert_eq!(path, Path::Full);
+            assert_eq!(ckpt, cmd::encode_sksm_compute_m5_for(&mut cold, &mutated, false, 0));
+            assert_eq!(buf.as_slice(), cold.as_slice());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sksm_compute_hal200_template_verifies_and_scrubs_mcache() -> Result {
+        let base = base_sksm_compute_args();
+        let rq_g17p = crate::rt::ComputeRay::new(
+            &uapi::drm_aurora_ray_query {
+                scs_layout: (16u64 << 32) | (1u64 << 24) | (1u64 << 16) | 8,
+                intersection_pool: 0x10_4000_0000,
+                intersection_pool_bytes: 0x4000,
+                intersection_count: 8,
+                ..Default::default()
+            },
+            crate::rt::Tier::G17p,
+        )?;
+        check_sksm_compute_case(
+            ComputeVariant::G17p,
+            cmd::SksmComputeArgs { num_clusters: 2, ..base },
+            false,
+        )?;
+        check_sksm_compute_case(
+            ComputeVariant::G17p,
+            cmd::SksmComputeArgs { num_clusters: 2, ray: rq_g17p, ..base },
+            false,
+        )?;
+        check_sksm_compute_case(
+            ComputeVariant::V25f84,
+            cmd::SksmComputeArgs { num_clusters: 4, ray: rq_g17p, ..base },
+            false,
+        )?;
+
+        // Verify G17P mcache tail scrubbing across steady-state in-place slot reuse.
+        let mut tpl = ComputeTemplateSlot::new_for_variant(ComputeVariant::G17p)?;
+        let mut s0 = alloc_buf(COMPUTE_CMD_BYTES, 0)?;
+        let mut s1 = alloc_buf(COMPUTE_CMD_BYTES, 0)?;
+        let mut cold = alloc_buf(COMPUTE_CMD_BYTES, 0)?;
+        let ranges3 = [
+            (0x10_0000_0000u64, 0x10_0010_0000u64),
+            (0x10_0020_0000, 0x10_0030_0000),
+            (0x10_0040_0000, 0x10_0050_0000),
+        ];
+        let a0 = cmd::SksmComputeArgs { num_clusters: 2, ..base };
+        let a1 = cmd::SksmComputeArgs { kick_count: 1, stamp_val: 0x200, ..a0 };
+        let a2 = cmd::SksmComputeArgs { kick_count: 2, stamp_val: 0x300, ..a0 };
+        let a3 = cmd::SksmComputeArgs { kick_count: 3, stamp_val: 0x400, ..a0 };
+
+        assert_eq!(encode_compute(&mut s0, 0, &a0, &mut tpl).1, Path::Full);
+        let mc0 = cmd::write_sksm_compute_mcache_g17p(&mut s0, a0.context_id, &ranges3)
+            .ok_or(EINVAL)?;
+        tpl.finish_g17p_mcache(&mut s0, 0, mc0, false);
+
+        assert_eq!(encode_compute(&mut s1, 1, &a1, &mut tpl).1, Path::Verified);
+
+        // Reuse slot 0 with 1 mcache range: ranges [1..3] must be scrubbed to zero.
+        assert_eq!(encode_compute(&mut s0, 0, &a2, &mut tpl).1, Path::Patched);
+        let mc2 = cmd::write_sksm_compute_mcache_g17p(&mut s0, a2.context_id, &ranges3[..1])
+            .ok_or(EINVAL)?;
+        tpl.finish_g17p_mcache(&mut s0, 0, mc2, false);
+        cmd::encode_sksm_compute_g17p(&mut cold, &a2);
+        assert_eq!(
+            cmd::write_sksm_compute_mcache_g17p(&mut cold, a2.context_id, &ranges3[..1]),
+            Some(1)
+        );
+        assert_eq!(s0.as_slice(), cold.as_slice());
+
+        // Reuse slot 0 with 0 mcache ranges: remaining range [0..1] must be scrubbed to zero.
+        assert_eq!(encode_compute(&mut s0, 0, &a3, &mut tpl).1, Path::Patched);
+        tpl.finish_g17p_mcache(&mut s0, 0, 0, false);
+        cmd::encode_sksm_compute_g17p(&mut cold, &a3);
+        assert_eq!(s0.as_slice(), cold.as_slice());
+
+        // Invalidate on failed mcache write forces a clean full copy on next reuse.
+        s0[cmd::G17P_MCACHE_OFFSET..cmd::G17P_MCACHE_OFFSET + 0x10].fill(0xaa);
+        tpl.finish_g17p_mcache(&mut s0, 0, 0, true);
+        assert_eq!(encode_compute(&mut s0, 0, &a3, &mut tpl).1, Path::Patched);
+        assert_eq!(s0.as_slice(), cold.as_slice());
         Ok(())
     }
 }

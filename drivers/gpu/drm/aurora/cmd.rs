@@ -3,7 +3,9 @@
 //! Wire-exact firmware command encoders for SKSM (HAL200/HAL300) and
 //! Classic 27.2 (M3/M4) compute and render (TA + Fragment) submissions.
 
-use crate::abi::{put_u16, put_u32, put_u64};
+#[cfg(CONFIG_KUNIT = "y")]
+use crate::abi::get_u64;
+use crate::abi::{get_u32, put_u16, put_u32, put_u64};
 use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::error::{
     code::{EINVAL, ENOSPC},
@@ -194,6 +196,7 @@ const SKSM_COMP_PRED_ID: u32 = 0x0100_01d7;
 const SKSM_COMP_CURR_ID: u32 = 0x0200_01dc;
 const SKSM_COMP_OBJ_IDS: u64 = ((SKSM_COMP_PRED_ID as u64) << 32) | (SKSM_COMP_CURR_ID as u64);
 
+#[derive(Clone, Copy)]
 pub(crate) struct SksmComputeArgs {
     pub(crate) desc_low_va: u64,
     pub(crate) preempt_gva: u64,
@@ -378,17 +381,23 @@ pub(crate) fn write_sksm_compute_mcache_g17p(
     u8::try_from(written).ok()
 }
 
-pub(crate) fn set_sksm_kick_entry_mcache(dst: &mut [u8], mcache_va: u64, count: u8) {
+pub(crate) fn put_sksm_kick_entry_mcache(dst: &mut [u8], header: u64, mcache_va: u64, count: u8) {
     if count == 0 || usize::from(count) > G17P_MCACHE_MAX_RANGES || (mcache_va & 0x1f) != 0 {
         return;
     }
-    let header = u64::from_le_bytes([
-        dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7],
-    ]);
     wr!(dst;
         q 0x000 => header | (1u64 << 58),
         q 0x008 => ((mcache_va >> 5) << 6) | (u64::from(count - 1) << 54),
     );
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn set_sksm_kick_entry_mcache(dst: &mut [u8], mcache_va: u64, count: u8) {
+    if count == 0 || usize::from(count) > G17P_MCACHE_MAX_RANGES || (mcache_va & 0x1f) != 0 {
+        return;
+    }
+    let header = get_u64(dst, 0);
+    put_sksm_kick_entry_mcache(dst, header, mcache_va, count);
 }
 
 struct HalComputeRegs {
@@ -670,11 +679,11 @@ pub(crate) fn encode_sksm_kick_entry_for(
     extra_deps: &[(u32, u64, u64)], desc_fw_va: u64, desc_low_va: u64, queue_va: u64,
     qos_slot: u32, context_id: u32, is_m5: bool, g17d: bool, j813: bool, g17p_regs: bool,
     matrix_ops: bool, scs: bool,
-) {
+) -> u64 {
     encode_sksm_compute_kick::<false>(
         dst, qid, prio, ts, parent_ts, parent_pipelined, extra_deps, desc_fw_va, desc_low_va,
         queue_va, qos_slot, context_id, is_m5, g17d, j813, g17p_regs, matrix_ops, scs, None,
-    );
+    )
 }
 
 #[inline(never)]
@@ -684,7 +693,7 @@ pub(crate) fn encode_sksm_kick_entry_g18(
     extra_deps: &[(u32, u64, u64)], desc_fw_va: u64, desc_low_va: u64, queue_va: u64,
     qos_slot: u32, context_id: u32, matrix_ops: bool, scs: bool, main_count: u16,
 ) {
-    encode_sksm_compute_kick::<false>(
+    let _ = encode_sksm_compute_kick::<false>(
         dst, qid, prio, ts, parent_ts, false, extra_deps, desc_fw_va, desc_low_va,
         queue_va, qos_slot, context_id, true, false, true, false, matrix_ops, scs,
         Some(main_count),
@@ -697,7 +706,7 @@ pub(crate) fn encode_sksm_kick_entry_v25f84(
     dst: &mut [u8], qid: u32, prio: u8, ts: u64, parent_ts: u64, extra_deps: &[(u32, u64, u64)],
     desc_fw_va: u64, desc_low_va: u64, queue_va: u64, qos_slot: u32, context_id: u32, scs: bool,
 ) {
-    encode_sksm_compute_kick::<true>(
+    let _ = encode_sksm_compute_kick::<true>(
         dst, qid, prio, ts, parent_ts, false, extra_deps, desc_fw_va, desc_low_va, queue_va,
         qos_slot, context_id, false, false, false, false, false, scs, None,
     );
@@ -710,7 +719,7 @@ fn encode_sksm_compute_kick<const V25F84: bool>(
     extra_deps: &[(u32, u64, u64)], desc_fw_va: u64, desc_low_va: u64, queue_va: u64,
     qos_slot: u32, context_id: u32, is_m5: bool, g17d: bool, j813: bool, g17p_regs: bool,
     matrix_ops: bool, scs: bool, hal400_ckpt: Option<u16>,
-) {
+) -> u64 {
     dst[..0x200].fill(0);
     let mut header = (ts << 2) | (u64::from(qid) << 42) | ((u64::from(prio)) << 59);
     if scs {
@@ -773,6 +782,7 @@ fn encode_sksm_compute_kick<const V25F84: bool>(
     if is_m5 {
         put_u64(dst, 0x180, dep_types);
     }
+    header
 }
 
 #[inline]
@@ -877,18 +887,18 @@ pub(crate) fn put_sksm_queue_record_owner(dst: &mut [u8], is_m5: bool, owner_pid
 }
 
 pub(crate) fn put_sksm_queue_record_policy(dst: &mut [u8], is_m5: bool, policy: &SksmPolicy) {
-    let mut held = [0u8; 4];
-    held.copy_from_slice(&dst[0x28..0x2c]);
-    let class_changed = u32::from_le_bytes(held) != u32::from(policy.prio);
+    let class_changed = get_u32(dst, 0x28) != u32::from(policy.prio);
     wr!(dst; d 0x28 => u32::from(policy.prio), d 0x2c => u32::from(policy.prio));
     if is_m5 {
-        let (words, sentinel): ([u8; 6], u16) = match (policy.prio, policy.policy) {
-            (1, 0) => ([0, 0, 0, 0, 0xff, 0xff], u16::MAX),
-            (2, 2) => ([0; 6], u16::MAX),
-            _ => ([0; 6], 0),
+        let (words_hi, sentinel): (u16, u16) = match (policy.prio, policy.policy) {
+            (1, 0) => (u16::MAX, u16::MAX),
+            (2, 2) => (0, u16::MAX),
+            _ => (0, 0),
         };
-        dst[0x30..0x36].copy_from_slice(&words);
-        wr!(dst; w 0x36 => sentinel, d 0x38 => 0, d 0x3c => u32::from(policy.policy));
+        wr!(dst;
+            d 0x30 => 0, w 0x34 => words_hi, w 0x36 => sentinel, d 0x38 => 0,
+            d 0x3c => u32::from(policy.policy),
+        );
         if class_changed {
             put_u32(dst, 0x40, u32::MAX);
         }
@@ -2240,11 +2250,6 @@ pub(crate) const G17P_PB_BLOCK_TABLE: usize = 0x40000;
 pub(crate) const G17P_PB_MAX_PAGES_OFF: usize = G17P_PB_CONTROL + 0x40;
 pub(crate) const G17P_PB_BLOCK_PAGES: usize = 4;
 
-#[inline]
-fn get_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
 impl PbLayout {
     pub(crate) fn m5_idle_target(self, peak: u32, blocks: usize) -> Option<usize> {
         let pages = peak as usize;
@@ -2574,8 +2579,8 @@ pub(crate) const SKSM_PB_SCENE_BYTES: usize = 0x80;
 pub(crate) fn reset_sksm_pb_scene(scene: &mut [u8; SKSM_PB_SCENE_BYTES], generation: u64) {
     scene[0x10..0x28].fill(0);
     scene[0x30..0x40].fill(0);
-    scene[0x48..0x4c].fill(0);
-    scene[0x4c..0x54].copy_from_slice(&generation.to_le_bytes());
+    put_u32(scene, 0x48, 0);
+    put_u64(scene, 0x4c, generation);
     scene[0x54..0x80].fill(0);
 }
 
