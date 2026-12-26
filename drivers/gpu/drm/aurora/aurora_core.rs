@@ -9976,6 +9976,47 @@ mod tests {
             file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8103))) => 0,
         );
     }
+
+    #[test]
+    fn test_sksm_pb_scene_reset_clears_partial_state_and_keeps_pointers() {
+        let blks = [0x10_02e0_0000u64, 0x10_02e2_8000u64];
+        for (is_m5, table_off) in [(false, 0x38000usize), (true, 0x400usize)] {
+            let lay = cmd::PbLayout::new(is_m5, 24 << 30);
+            let mut pb = wire_buf(lay.bytes());
+            pb_graph_enc(&mut pb, lay, 0x10_0202_0000, &blks);
+            let sc_off = table_off + cmd::SKSM_PB_FIRST_SCENE * cmd::SKSM_PB_SCENE_BYTES;
+            let mut before = [0u8; cmd::SKSM_PB_SCENE_BYTES];
+            before.copy_from_slice(&pb[sc_off..sc_off + cmd::SKSM_PB_SCENE_BYTES]);
+
+            let scene: &mut [u8; cmd::SKSM_PB_SCENE_BYTES] =
+                ok!((&mut pb[sc_off..sc_off + cmd::SKSM_PB_SCENE_BYTES]).try_into());
+            // Simulate firmware partial-render mutations observed on T6041 (v26b123):
+            // +0x10 scene page count, +0x48 used pages, +0x54 bit 3 (0x08) partial flag,
+            // plus non-zero bytes across all firmware-mutable ranges.
+            scene[0x10..0x28].fill(0xa5);
+            scene[0x10..0x14].copy_from_slice(&0x1e8u32.to_le_bytes());
+            scene[0x30..0x40].fill(0x5a);
+            scene[0x48..0x4c].copy_from_slice(&0x208u32.to_le_bytes());
+            scene[0x4c..0x54].copy_from_slice(&99u64.to_le_bytes());
+            scene[0x54..0x80].fill(0xcc);
+            scene[0x54..0x58].copy_from_slice(&0x08u32.to_le_bytes());
+
+            cmd::reset_sksm_pb_scene(scene, 7);
+
+            // Static host-initialized pointers must remain bit-identical.
+            checks!(
+                &scene[0x00..0x10] == &before[0x00..0x10],
+                &scene[0x28..0x30] == &before[0x28..0x30],
+                &scene[0x40..0x48] == &before[0x40..0x48],
+                scene[0x10..0x28].iter().all(|&b| b == 0),
+                scene[0x30..0x40].iter().all(|&b| b == 0),
+                &scene[0x48..0x4c] == &0u32.to_le_bytes(),
+                &scene[0x4c..0x54] == &7u64.to_le_bytes(),
+                scene[0x54..0x80].iter().all(|&b| b == 0),
+            );
+        }
+    }
+
     /// A fragment wait stands in for the tilemap owner's tiling only at or past its render.
     #[test]
     fn test_classic_ct_wait() {
