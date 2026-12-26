@@ -928,9 +928,11 @@ impl Status {
     /// No finger is on the sensor: it is idle or armed for a finger, and its
     /// finger detector is clear. After PAUSE_CAPTURE this is the lift. A
     /// sensor that needs its patch counts too, so the capture reports it.
+    /// Silent (all-zero) status reads are never treated as finger-off.
     pub(crate) fn finger_off(&self) -> bool {
-        self.state == STATE_NEEDS_PATCH
-            || (matches!(self.state, STATE_IDLE | STATE_ARMED) && !self.finger_present())
+        !self.is_silent()
+            && (self.state == STATE_NEEDS_PATCH
+                || (matches!(self.state, STATE_IDLE | STATE_ARMED) && !self.finger_present()))
     }
 }
 
@@ -1108,6 +1110,40 @@ mod status_tests {
             ] {
                 assert_eq!(Status::parse(&bytes).finger_off(), off);
             }
+        }
+    }
+
+    #[test]
+    fn rejects_silent_and_all_ones_bus_reads() {
+        // An all-zero transfer (powered-off sensor or MISO held low) decodes
+        // to STATE_IDLE with no finger flag, but must never report finger_off().
+        let zero = Status::parse(&[0u8; STATUS_XFER_LEN]);
+        assert!(zero.is_silent());
+        assert!(!zero.finger_present());
+        assert!(!zero.finger_off());
+
+        // Nonzero command-phase bytes before an all-zero 16-byte status payload
+        // are still silent and must not report finger_off().
+        let mut silent_payload = [0u8; STATUS_XFER_LEN];
+        silent_payload[..STATUS_AT].fill(0xff);
+        let silent = Status::parse(&silent_payload);
+        assert!(silent.is_silent());
+        assert!(!silent.finger_off());
+
+        // All-0xff floating MISO bus read must also report finger_off() == false.
+        let ones = Status::parse(&[0xffu8; STATUS_XFER_LEN]);
+        assert!(!ones.is_silent());
+        assert!(!ones.finger_off());
+
+        // Genuine live statuses remain non-silent and keep their lift verdict.
+        for bytes in [
+            IDLE_LIFTED,
+            ARMED_EMPTY,
+            rx(STATE_NEEDS_PATCH, 0x00, 0x0c, [0, 0, 0, 0]),
+        ] {
+            let st = Status::parse(&bytes);
+            assert!(!st.is_silent());
+            assert!(st.finger_off());
         }
     }
 }
