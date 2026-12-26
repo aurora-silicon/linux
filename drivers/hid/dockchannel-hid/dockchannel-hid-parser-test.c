@@ -22,6 +22,11 @@ static int dchid_parser_test_init(struct kunit *test)
 	iface->tx_seq = 7;
 	init_completion(&iface->out_complete);
 	spin_lock_init(&iface->resp_lock);
+	mutex_init(&dchid->ring_mutex);
+	mutex_init(&dchid->rx_ring_lock);
+	INIT_WORK(&dchid->ring_recover_work, dchid_ring_recover_work);
+	dchid_ring_rec_init(&dchid->ring_rec);
+	dchid_ring_rec_init(&dchid->scm_opp_rec);
 	dchid->ifaces[1] = iface;
 	test->priv = iface;
 	return 0;
@@ -728,6 +733,510 @@ static void dchid_handle_packet_restore_resync_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
 }
 
+struct dchid_test_ack_frame {
+	struct dchid_hdr hdr;
+	struct dchid_subhdr sub;
+	u8 id;
+	u8 pad[3];
+	__le32 checksum;
+} __packed;
+
+static void dchid_test_fill_ack(struct dchid_test_ack_frame *frame, u8 seq)
+{
+	memset(frame, 0, sizeof(*frame));
+	frame->hdr.hdr_len = sizeof(struct dchid_hdr);
+	frame->hdr.channel = DCHID_CHANNEL_CMD;
+	frame->hdr.length = sizeof(struct dchid_subhdr) + 4;
+	frame->hdr.seq = seq;
+	frame->hdr.iface = 1;
+	frame->sub.flags = 0x80;
+	frame->sub.length = 1;
+	frame->id = 0x10;
+	frame->checksum = cpu_to_le32(U32_MAX -
+				      dchid_checksum(frame, sizeof(*frame) - 4));
+}
+
+static void dchid_test_ring_write(void *ring, size_t ring_size, u32 offset,
+				  const void *src, size_t length)
+{
+	const u32 capacity = ring_size - DCHID_RING_HEADER_SIZE;
+	size_t first = min_t(size_t, length, capacity - offset);
+	u8 *data = ring + DCHID_RING_HEADER_SIZE;
+
+	memcpy(data + offset, src, first);
+	if (length > first)
+		memcpy(data, src + first, length - first);
+}
+
+static void dchid_test_destroy_wq(void *data)
+{
+	destroy_workqueue(data);
+}
+
+static struct {
+	unsigned int queued;
+	unsigned int calls;
+	int ret;
+} dchid_recover_stub;
+
+static bool dchid_stub_queue_ring_recover(struct dockchannel_hid *dchid)
+{
+	dchid_recover_stub.queued++;
+	return true;
+}
+
+static int dchid_stub_ring_recover_send(struct dockchannel_hid *dchid)
+{
+	dchid_recover_stub.calls++;
+	return dchid_recover_stub.ret;
+}
+
+static void dchid_ring_resync_preserves_first_key_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct dchid_test_ack_frame frame;
+	const u32 drop_len = 48;
+	u32 producer = drop_len + sizeof(frame);
+
+	/*
+	 * Simulate a wake frame dropped while MTP DART was in pass-through:
+	 * [0..drop_len) stays zeroed, followed by a valid trailing frame
+	 * (the wake keypress / HOST_STATE_AWAKE ACK) ending at producer.
+	 */
+	dchid_test_fill_ack(&frame, 7);
+	dchid_test_ring(test, 0, producer);
+	dchid_test_ring_write(dchid->ring, dchid->ring_size, drop_len,
+			      &frame, sizeof(frame));
+	dchid->ring_resync = true;
+
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, producer);
+	KUNIT_EXPECT_EQ(test, ((u32 *)dchid->ring)[1], producer);
+	KUNIT_EXPECT_EQ(test, dchid->ring_rec.consec_fails, 0U);
+	KUNIT_EXPECT_TRUE(test, dchid->ring_resynced);
+	KUNIT_EXPECT_FALSE(test, dchid->ring_resync);
+}
+
+static void dchid_ring_resync_wrap_multi_frame_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	const u32 capacity = DCHID_RING_SIZE - DCHID_RING_HEADER_SIZE;
+	const u32 consumer = capacity - 40;
+	struct dchid_test_ack_frame frame1, frame2;
+	u32 pos1 = capacity - 20;
+	u32 pos2 = (pos1 + sizeof(frame1)) % capacity;
+	u32 producer = (pos2 + sizeof(frame2)) % capacity;
+
+	/* Corrupt prefix before wrap, then two valid frames straddling wrap. */
+	dchid_test_fill_ack(&frame1, 6);
+	dchid_test_fill_ack(&frame2, 7);
+	dchid_test_ring(test, consumer, producer);
+	dchid_test_ring_write(dchid->ring, dchid->ring_size, pos1,
+			      &frame1, sizeof(frame1));
+	dchid_test_ring_write(dchid->ring, dchid->ring_size, pos2,
+			      &frame2, sizeof(frame2));
+
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, producer);
+	KUNIT_EXPECT_EQ(test, ((u32 *)dchid->ring)[1], producer);
+	KUNIT_EXPECT_EQ(test, dchid->ring_rec.consec_fails, 0U);
+}
+
+static void dchid_ring_resync_second_bad_header_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct dchid_test_ack_frame frame;
+	u32 *indices;
+	u8 *data;
+
+	/* First bad header consumes the one-shot sleep ring_resync flag. */
+	data = dchid_test_ring(test, 0, 32);
+	indices = dchid->ring;
+	data[0] = 0xff;
+	dchid->ring_resync = true;
+
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			0);
+	KUNIT_EXPECT_FALSE(test, dchid->ring_resync);
+	KUNIT_EXPECT_TRUE(test, dchid->ring_resynced);
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, 32U);
+
+	/* Second bad header after the same wake still recovers and keeps the key. */
+	data[32] = 0;
+	dchid_test_fill_ack(&frame, 7);
+	dchid_test_ring_write(dchid->ring, dchid->ring_size, 64,
+			      &frame, sizeof(frame));
+	indices[0] = 64 + sizeof(frame);
+
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, 64U + sizeof(frame));
+	KUNIT_EXPECT_EQ(test, dchid->ring_rec.consec_fails, 0U);
+}
+
+static void dchid_ring_resync_consumer_mismatch_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct dchid_test_ack_frame frame;
+	u32 *indices;
+
+	/* Case A: firmware reset ring indices to 0 and wrote the first key there. */
+	dchid_test_fill_ack(&frame, 7);
+	dchid_test_ring(test, 0, sizeof(frame));
+	indices = dchid->ring;
+	dchid_test_ring_write(dchid->ring, dchid->ring_size, 0,
+			      &frame, sizeof(frame));
+	dchid->ring_read = 0x1000;
+	dchid->ring_resync = false;
+
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, (u32)sizeof(frame));
+	KUNIT_EXPECT_EQ(test, indices[1], (u32)sizeof(frame));
+
+	/* Case B: indices[1] corrupted out-of-range while host ring_read is intact. */
+	reinit_completion(&iface->out_complete);
+	iface->out_report = 0x10;
+	dchid_test_ring_write(dchid->ring, dchid->ring_size, 0x100,
+			      &frame, sizeof(frame));
+	dchid->ring_read = 0x100;
+	indices[0] = 0x100 + sizeof(frame);
+	indices[1] = 0xdeadbeef;
+
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, 0x100U + sizeof(frame));
+	KUNIT_EXPECT_EQ(test, indices[1], 0x100U + sizeof(frame));
+}
+
+static void dchid_ring_bad_checksum_resync_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct dchid_test_ack_frame bad_frame, good_frame;
+	u32 producer = sizeof(bad_frame) + sizeof(good_frame);
+
+	/*
+	 * Stale/corrupt slot with valid hdr_len=8 and aligned length, but bad
+	 * checksum, followed by a valid frame. Raw drain must return -EPROTO
+	 * without advancing ring_read or clearing ring_resync; recovery must
+	 * skip the corrupt frame and deliver the good one.
+	 */
+	dchid_test_fill_ack(&bad_frame, 6);
+	bad_frame.id ^= 0x55;
+	dchid_test_fill_ack(&good_frame, 7);
+	dchid_test_ring(test, 0, producer);
+	dchid_test_ring_write(dchid->ring, dchid->ring_size, 0,
+			      &bad_frame, sizeof(bad_frame));
+	dchid_test_ring_write(dchid->ring, dchid->ring_size, sizeof(bad_frame),
+			      &good_frame, sizeof(good_frame));
+	dchid->ring_resync = true;
+
+	KUNIT_EXPECT_EQ(test, dchid_drain_ring(dchid), -EPROTO);
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, 0U);
+	KUNIT_EXPECT_TRUE(test, dchid->ring_resync);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->out_complete));
+
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, producer);
+	KUNIT_EXPECT_EQ(test, ((u32 *)dchid->ring)[1], producer);
+}
+
+static void dchid_ring_oversize_frame_eproto_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	const size_t ring_size = DCHID_SCM_OPP_RING_SIZE;
+	struct dchid_hdr hdr = {
+		.hdr_len = sizeof(struct dchid_hdr),
+		.length = DCHID_SCM_OPP_RING_SIZE,
+	};
+	u32 *indices;
+	u32 read_ptr = 0;
+
+	dchid->scm_opp_ring = kunit_kzalloc(test, ring_size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dchid->scm_opp_ring);
+	dchid->ring_registered = true;
+	indices = dchid->scm_opp_ring;
+	indices[0] = 32;
+	indices[1] = 0;
+	dchid_test_ring_write(dchid->scm_opp_ring, ring_size, 0,
+			      &hdr, sizeof(hdr));
+
+	/* Frame size >= capacity must return -EPROTO rather than stalling with 0. */
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_buf(dchid, dchid->scm_opp_ring,
+					     ring_size, &read_ptr,
+					     &dchid->scm_opp_rec),
+			-EPROTO);
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->scm_opp_ring,
+						 ring_size, &read_ptr,
+						 &dchid->scm_opp_rec, false),
+			0);
+	KUNIT_EXPECT_EQ(test, read_ptr, 32U);
+	KUNIT_EXPECT_EQ(test, indices[1], 32U);
+}
+
+static void dchid_ring_invalid_producer_escalates_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	const u32 capacity = DCHID_RING_SIZE - DCHID_RING_HEADER_SIZE;
+	struct dchid_test_ack_frame frame;
+	u32 *indices;
+	unsigned int i;
+
+	dchid->new_iface_wq = alloc_ordered_workqueue("dchid-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, dchid->new_iface_wq);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dchid_test_destroy_wq,
+						  dchid->new_iface_wq),
+			0);
+	memset(&dchid_recover_stub, 0, sizeof(dchid_recover_stub));
+	kunit_activate_static_stub(test, dchid_queue_ring_recover,
+				   dchid_stub_queue_ring_recover);
+	kunit_activate_static_stub(test, dchid_ring_recover_send,
+				   dchid_stub_ring_recover_send);
+
+	dchid_test_ring(test, 0x40, U32_MAX);
+	indices = dchid->ring;
+
+	/* Misaligned and out-of-range producer fail until threshold schedules recovery. */
+	indices[0] = 2;
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			-EPROTO);
+	indices[0] = capacity;
+	for (i = 1; i < DCHID_RING_RECOVER_THRESHOLD - 1; i++) {
+		KUNIT_EXPECT_EQ(test,
+				dchid_drain_ring_recover(dchid, dchid->ring,
+							 dchid->ring_size,
+							 &dchid->ring_read,
+							 &dchid->ring_rec, true),
+				-EPROTO);
+		KUNIT_EXPECT_EQ(test, dchid->ring_rec.recover_attempts, 0U);
+		KUNIT_EXPECT_EQ(test, dchid_recover_stub.queued, 0U);
+	}
+
+	indices[0] = U32_MAX;
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			-EPROTO);
+	KUNIT_EXPECT_EQ(test, dchid_recover_stub.queued, 1U);
+	dchid_ring_recover_work(&dchid->ring_recover_work);
+
+	KUNIT_EXPECT_EQ(test, dchid_recover_stub.calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid->ring_rec.recover_attempts, 1U);
+	KUNIT_EXPECT_FALSE(test, dchid->ring_recover_queued);
+	KUNIT_EXPECT_EQ(test, indices[0], 0U);
+	KUNIT_EXPECT_EQ(test, indices[1], 0U);
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, 0U);
+	KUNIT_EXPECT_EQ(test, dchid->ring_rec.consec_fails, 0U);
+	KUNIT_EXPECT_TRUE(test, dchid->ring_resync);
+
+	/* Subsequent valid frame at offset 0 drains cleanly and clears attempts. */
+	dchid_test_fill_ack(&frame, 7);
+	dchid_test_ring_write(dchid->ring, dchid->ring_size, 0,
+			      &frame, sizeof(frame));
+	indices[0] = sizeof(frame);
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_EQ(test, dchid->ring_rec.recover_attempts, 0U);
+
+	/* Also verify real async workqueue execution resets ring cleanly. */
+	kunit_deactivate_static_stub(test, dchid_queue_ring_recover);
+	kunit_deactivate_static_stub(test, dchid_ring_recover_send);
+	indices[0] = U32_MAX;
+	for (i = 0; i < DCHID_RING_RECOVER_THRESHOLD; i++)
+		KUNIT_EXPECT_EQ(test,
+				dchid_drain_ring_recover(dchid, dchid->ring,
+							 dchid->ring_size,
+							 &dchid->ring_read,
+							 &dchid->ring_rec, true),
+				-EPROTO);
+	flush_workqueue(dchid->new_iface_wq);
+	KUNIT_EXPECT_EQ(test, indices[0], 0U);
+	KUNIT_EXPECT_EQ(test, indices[1], 0U);
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, 0U);
+	KUNIT_EXPECT_FALSE(test, dchid->ring_recover_queued);
+}
+
+static void dchid_ring_ratelimit_and_exhaustion_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct dchid_test_ack_frame frame;
+	u32 *indices;
+	u32 pos = 0;
+	unsigned int i, attempt;
+
+	dchid->new_iface_wq = alloc_ordered_workqueue("dchid-test-rl", 0);
+	KUNIT_ASSERT_NOT_NULL(test, dchid->new_iface_wq);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dchid_test_destroy_wq,
+						  dchid->new_iface_wq),
+			0);
+	memset(&dchid_recover_stub, 0, sizeof(dchid_recover_stub));
+	dchid_recover_stub.ret = -ETIMEDOUT;
+	kunit_activate_static_stub(test, dchid_queue_ring_recover,
+				   dchid_stub_queue_ring_recover);
+	kunit_activate_static_stub(test, dchid_ring_recover_send,
+				   dchid_stub_ring_recover_send);
+
+	dchid_test_ring(test, 0, 0);
+	indices = dchid->ring;
+	dchid_test_fill_ack(&frame, 7);
+
+	/*
+	 * Pure rate-limit check: repeated runtime resyncs that recover valid
+	 * frames reset consec_fails, so only resync_rl caps burst rate.
+	 */
+	for (i = 0; i < DCHID_RING_RESYNC_BURST; i++) {
+		reinit_completion(&iface->out_complete);
+		iface->out_report = 0x10;
+		((u8 *)dchid->ring + DCHID_RING_HEADER_SIZE)[pos] = 0;
+		dchid_test_ring_write(dchid->ring, dchid->ring_size, pos + 16,
+				      &frame, sizeof(frame));
+		pos += 16 + sizeof(frame);
+		indices[0] = pos;
+		KUNIT_EXPECT_EQ(test,
+				dchid_drain_ring_recover(dchid, dchid->ring,
+							 dchid->ring_size,
+							 &dchid->ring_read,
+							 &dchid->ring_rec, true),
+				0);
+	}
+	/* Next resync in the same interval is rate-limited and returns -EPROTO. */
+	((u8 *)dchid->ring + DCHID_RING_HEADER_SIZE)[pos] = 0;
+	indices[0] = pos + 16;
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			-EPROTO);
+
+	/*
+	 * Consecutive bad headers with valid producer and no valid trailing
+	 * frames escalate once consec_fails exceeds DCHID_RING_RECOVER_THRESHOLD.
+	 */
+	memset(&dchid->ring_rec, 0, sizeof(dchid->ring_rec));
+	dchid_ring_rec_init(&dchid->ring_rec);
+	dchid->ring_read = 0;
+	indices[0] = 0;
+	indices[1] = 0;
+	pos = 0;
+	for (i = 0; i < DCHID_RING_RECOVER_THRESHOLD; i++) {
+		((u8 *)dchid->ring + DCHID_RING_HEADER_SIZE)[pos] = 0;
+		pos += 16;
+		indices[0] = pos;
+		KUNIT_EXPECT_EQ(test,
+				dchid_drain_ring_recover(dchid, dchid->ring,
+							 dchid->ring_size,
+							 &dchid->ring_read,
+							 &dchid->ring_rec, true),
+				0);
+		KUNIT_EXPECT_EQ(test, dchid->ring_rec.recover_attempts, 0U);
+	}
+	((u8 *)dchid->ring + DCHID_RING_HEADER_SIZE)[pos] = 0;
+	indices[0] = pos + 16;
+	KUNIT_EXPECT_EQ(test,
+			dchid_drain_ring_recover(dchid, dchid->ring,
+						 dchid->ring_size,
+						 &dchid->ring_read,
+						 &dchid->ring_rec, true),
+			-EPROTO);
+	KUNIT_EXPECT_EQ(test, dchid_recover_stub.queued, 1U);
+	dchid_ring_recover_work(&dchid->ring_recover_work);
+	KUNIT_EXPECT_EQ(test, dchid_recover_stub.calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid->ring_rec.recover_attempts, 1U);
+
+	/*
+	 * Recovery exhaustion check: persistent invalid producer triggers at
+	 * most DCHID_RING_RECOVER_MAX recovery attempts, never looping forever.
+	 */
+	dchid_recover_stub.queued = 0;
+	dchid_recover_stub.calls = 0;
+	memset(&dchid->ring_rec, 0, sizeof(dchid->ring_rec));
+	dchid_ring_rec_init(&dchid->ring_rec);
+	for (attempt = 0; attempt < DCHID_RING_RECOVER_MAX + 2; attempt++) {
+		indices[0] = U32_MAX;
+		for (i = 0; i < DCHID_RING_RECOVER_THRESHOLD; i++)
+			KUNIT_EXPECT_EQ(test,
+					dchid_drain_ring_recover(dchid,
+								 dchid->ring,
+								 dchid->ring_size,
+								 &dchid->ring_read,
+								 &dchid->ring_rec,
+								 true),
+					-EPROTO);
+		if (dchid->ring_recover_queued)
+			dchid_ring_recover_work(&dchid->ring_recover_work);
+	}
+	KUNIT_EXPECT_EQ(test, dchid_recover_stub.queued,
+			(unsigned int)DCHID_RING_RECOVER_MAX);
+	KUNIT_EXPECT_EQ(test, dchid_recover_stub.calls,
+			(unsigned int)DCHID_RING_RECOVER_MAX);
+	KUNIT_EXPECT_TRUE(test, dchid->ring_rec.recover_exhausted);
+	/* Error-log rate limiter stops flooding after burst. */
+	for (i = 0; i < DCHID_RING_ERR_BURST + 4; i++)
+		__ratelimit(&dchid->ring_rec.err_rl);
+	KUNIT_EXPECT_FALSE(test, __ratelimit(&dchid->ring_rec.err_rl));
+}
+
 static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_unaligned_checksum_test),
 	KUNIT_CASE(dchid_short_ack_test),
@@ -751,6 +1260,14 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_report_ts_short_packet_test),
 	KUNIT_CASE(dchid_scm_ring_write_wrap_test),
 	KUNIT_CASE(dchid_handle_packet_restore_resync_test),
+	KUNIT_CASE(dchid_ring_resync_preserves_first_key_test),
+	KUNIT_CASE(dchid_ring_resync_wrap_multi_frame_test),
+	KUNIT_CASE(dchid_ring_resync_second_bad_header_test),
+	KUNIT_CASE(dchid_ring_resync_consumer_mismatch_test),
+	KUNIT_CASE(dchid_ring_bad_checksum_resync_test),
+	KUNIT_CASE(dchid_ring_oversize_frame_eproto_test),
+	KUNIT_CASE(dchid_ring_invalid_producer_escalates_test),
+	KUNIT_CASE(dchid_ring_ratelimit_and_exhaustion_test),
 	{}
 };
 
