@@ -6,7 +6,26 @@
 #include "t8142-hwmon.dtsi"
 #include "hwmon-fan.dtsi"
 
+/*
+ * Guard the fan with the CPU cluster and GPU keys of the SoC zone. The CPU keys
+ * peak near 95 C under a sustained load, so the limit is not reached in normal
+ * use. TCMb runs 6 to 8 C above them and is left out.
+ */
 &smc_hwmon {
+	apple,fan-guard-keys = "Te04", "Te08", "Te0C", "Te0R",
+			       "Tp00", "Tp04", "Tp0C", "Tp0G", "Tp0O",
+			       "Tp0R", "Tp0X", "Tp0a", "Tp0p", "Tp0u",
+			       "Tp0y", "Tp12", "Tp16", "Tp1E",
+			       "Tg0U", "Tg0X", "Tg0d", "Tg0g", "Tg0j",
+			       "Tg1Y", "Tg1c", "Tg1g";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	temperature-tcmb {
+		apple,key-id = "TCMb";
+		label = "CPU TCMb";
+	};
+
 	fan-f0ac {
 		/* This SMC names the fan mode key in lower case. */
 		apple,fan-mode = "F0md";
