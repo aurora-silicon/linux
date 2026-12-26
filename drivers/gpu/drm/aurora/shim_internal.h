@@ -58,6 +58,7 @@ static inline void aurora_clpc_boost_for_waiter(void)
 	__aurora_clpc_boost_for_waiter();
 }
 
+/* Implemented in shim/work.rs for shim_fence.c. */
 bool aurora_max_capacity_cpus(struct cpumask *mask);
 
 #ifdef CONFIG_ARM64
@@ -248,31 +249,6 @@ int aurora_shim_progress_wait(void *progress, u64 observed, u64 slice_ns,
 void aurora_shim_progress_notify(void *progress);
 void aurora_shim_progress_free(void *progress);
 void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n);
-
-/* shim_work.c: work items, timers and CPU selection */
-void *aurora_shim_rt_worker_alloc(void);
-void aurora_shim_rt_worker_destroy(void *rt_worker);
-void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx);
-void *aurora_shim_work_alloc_rt(void *rt_worker, void (*fn)(void *), void *ctx);
-bool aurora_shim_work_queue(void *work_ctx);
-void aurora_shim_work_disable(void *work_ctx);
-void aurora_shim_work_destroy(void *work_ctx);
-void *aurora_shim_delayed_work_alloc(void (*fn)(void *), void *ctx);
-bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms);
-bool aurora_shim_delayed_work_mod(void *dwork_ctx, unsigned int delay_ms);
-void aurora_shim_delayed_work_cancel(void *dwork_ctx);
-void aurora_shim_delayed_work_destroy(void *dwork_ctx);
-void *aurora_shim_hrtimer_alloc(u64 (*fn)(void *), void *ctx);
-bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns);
-void aurora_shim_hrtimer_cancel(void *timer_ctx);
-void aurora_shim_hrtimer_disable(void *timer_ctx);
-void aurora_shim_hrtimer_destroy(void *timer_ctx);
-void aurora_shim_recv_early_enter(void);
-void aurora_shim_recv_early_exit(void);
-int aurora_shim_mbox_irq_selftest(void (*fn)(void *), void *ctx);
-bool aurora_shim_max_cap_selftest(const unsigned long *caps, unsigned int nr,
-				  u64 *mask_out);
-void aurora_shim_cpu_capacity_bounds(u32 *max_non_top_out, u32 *top_out);
 
 /* shim_of.c: device tree and ADT properties */
 int aurora_shim_of_mem_region(struct device *dev, const char *name,

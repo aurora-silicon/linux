@@ -2,6 +2,20 @@
 
 //! Safe Rust wrappers around the minimal `shim.c` FFI glue.
 
+mod work;
+
+pub(crate) use work::{
+    allow_spinlocks, cpu_capacity_bounds, delayed_work_alloc, delayed_work_arm,
+    delayed_work_cancel, delayed_work_destroy, delayed_work_mod, hrtimer_alloc, hrtimer_arm,
+    hrtimer_cancel, hrtimer_destroy, hrtimer_disable, rt_worker_alloc, rt_worker_destroy,
+    work_alloc, work_alloc_rt, work_destroy, work_disable, work_enable, work_flush, work_queue,
+    DelayedWorkCtx, HrtimerCtx, WorkCtx,
+};
+#[allow(unused_imports)]
+pub(crate) use work::RtWorkerCtx;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) use work::{max_cap_selftest, mbox_irq_selftest};
+
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use kernel::bindings;
 use kernel::error::{from_err_ptr, to_result, Result};
@@ -95,7 +109,7 @@ macro_rules! shim_nonnull {
 
 opaque_types!(
     PmCtx, AppleMbox, ClpcCtx, CoolingCtx, FeedQosCtx, FwMemHandle,
-    RtWorkerCtx, WorkCtx, DelayedWorkCtx, HrtimerCtx, GemVmapCookie,
+    GemVmapCookie,
 );
 
 #[allow(improper_ctypes)]
@@ -157,18 +171,6 @@ extern "C" {
     fn aurora_shim_mem_write(
         handle: *mut FwMemHandle, off: usize, src: *const c_void, len: usize,
     ) -> c_int;
-    fn aurora_shim_work_alloc(
-        fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
-    ) -> *mut WorkCtx;
-    fn aurora_shim_work_alloc_rt(
-        rt_worker: *mut RtWorkerCtx, fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
-    ) -> *mut WorkCtx;
-    fn aurora_shim_delayed_work_alloc(
-        fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
-    ) -> *mut DelayedWorkCtx;
-    fn aurora_shim_hrtimer_alloc(
-        fn_cb: unsafe extern "C" fn(*mut c_void) -> u64, ctx: *mut c_void,
-    ) -> *mut HrtimerCtx;
     fn aurora_shim_gem_vmap(
         obj: *mut bindings::drm_gem_object, cookie_out: *mut *mut GemVmapCookie,
     ) -> *mut c_void;
@@ -222,20 +224,6 @@ extern "C" {
     fn aurora_shim_backlog_selftest(
         cpus: *mut c_int, policy: *mut c_int, prio: *mut c_int, online: *mut c_int,
     ) -> c_int;
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_mbox_irq_selftest(
-        fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
-    ) -> c_int;
-    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
-    fn aurora_shim_recv_early_enter();
-    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
-    fn aurora_shim_recv_early_exit();
-    #[cfg(CONFIG_KUNIT = "y")]
-    fn aurora_shim_max_cap_selftest(
-        caps: *const core::ffi::c_ulong,
-        nr: u32,
-        mask_out: *mut u64,
-    ) -> bool;
     fn aurora_shim_backlog_kick(backlog: *mut c_void);
     fn aurora_shim_backlog_arm(
         backlog: *mut c_void, slot: u32, fence: *mut bindings::dma_fence,
@@ -343,7 +331,6 @@ extern "C" {
     fn aurora_shim_rtkit_set_rx_util_min(
         rtk: *mut bindings::apple_rtkit, util_min: c_int,
     ) -> c_int;
-    fn aurora_shim_cpu_capacity_bounds(max_non_top_out: *mut u32, top_out: *mut u32);
     fn aurora_shim_module_try_get() -> bool;
     fn aurora_shim_userptr_pin(
         dev: *mut bindings::device, userptr: u64, size: u64, readonly: bool,
@@ -411,9 +398,6 @@ shim_pass!(
     );
     fn cond_resched_or_fatal => aurora_shim_cond_resched_or_fatal() -> bool;
     #[cfg(CONFIG_KUNIT = "y")] fn mem_live => aurora_shim_mem_live() -> core::ffi::c_long;
-    fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
-    fn work_flush => aurora_shim_work_flush(work_ctx: *mut WorkCtx);
-    fn work_enable => aurora_shim_work_enable(work_ctx: *mut WorkCtx);
     fn fence_is_signaled => aurora_shim_fence_is_signaled(
         fence: *mut bindings::dma_fence,
     ) -> bool;
@@ -578,31 +562,13 @@ shim_nonnull!(
         ctx: *mut ClpcCtx, effort_ptr: *mut u8, demand_effort: bool,
     );
     fn fw_free => aurora_shim_fw_free(handle: *mut FwMemHandle);
-    fn rt_worker_destroy => aurora_shim_rt_worker_destroy(rt_worker: *mut RtWorkerCtx);
-    fn work_disable => aurora_shim_work_disable(work_ctx: *mut WorkCtx);
-    fn work_destroy => aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
-    fn delayed_work_cancel => aurora_shim_delayed_work_cancel(dwork_ctx: *mut DelayedWorkCtx);
-    fn delayed_work_destroy => aurora_shim_delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx);
-    fn hrtimer_cancel => aurora_shim_hrtimer_cancel(timer_ctx: *mut HrtimerCtx);
-    fn hrtimer_disable => aurora_shim_hrtimer_disable(timer_ctx: *mut HrtimerCtx);
-    fn hrtimer_destroy => aurora_shim_hrtimer_destroy(timer_ctx: *mut HrtimerCtx);
     fn clpc_poke_effort => aurora_shim_clpc_poke_effort(
         ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
     );
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
 shim_nonnull!(
-    fn work_queue => aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
     fn dma_resv_trylock => aurora_shim_dma_resv_trylock(resv: *mut bindings::dma_resv) -> bool;
-    fn delayed_work_arm => aurora_shim_delayed_work_arm(
-        dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32,
-    ) -> bool;
-    fn delayed_work_mod => aurora_shim_delayed_work_mod(
-        dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32,
-    ) -> bool;
-    fn hrtimer_arm => aurora_shim_hrtimer_arm(
-        timer_ctx: *mut HrtimerCtx, delay_ns: u64,
-    ) -> bool;
 );
 unsafe_send_sync!(
     PmGuard, ReservedRegion, IoRegion, PinnedPages, ProgressTimeline,
@@ -987,43 +953,6 @@ pub(crate) fn mem_chunk_gfp(order: u32, account: bool) -> [bool; 5] {
 }
 
 #[inline]
-pub(crate) fn work_alloc(
-    fn_cb: unsafe extern "C" fn(*mut c_void),
-    ctx: *mut c_void,
-) -> *mut WorkCtx {
-    // SAFETY: caller ensures `ctx` remains valid until `work_destroy` completes.
-    unsafe { aurora_shim_work_alloc(fn_cb, ctx) }
-}
-
-#[inline]
-pub(crate) fn work_alloc_rt(
-    rt_worker: *mut RtWorkerCtx,
-    fn_cb: unsafe extern "C" fn(*mut c_void),
-    ctx: *mut c_void,
-) -> *mut WorkCtx {
-    // SAFETY: `rt_worker` and `ctx` remain valid until `work_destroy` completes.
-    unsafe { aurora_shim_work_alloc_rt(rt_worker, fn_cb, ctx) }
-}
-
-#[inline]
-pub(crate) fn delayed_work_alloc(
-    fn_cb: unsafe extern "C" fn(*mut c_void),
-    ctx: *mut c_void,
-) -> *mut DelayedWorkCtx {
-    // SAFETY: caller ensures `ctx` remains valid until `delayed_work_destroy` completes.
-    unsafe { aurora_shim_delayed_work_alloc(fn_cb, ctx) }
-}
-
-#[inline]
-pub(crate) fn hrtimer_alloc(
-    fn_cb: unsafe extern "C" fn(*mut c_void) -> u64,
-    ctx: *mut c_void,
-) -> *mut HrtimerCtx {
-    // SAFETY: caller ensures `ctx` remains valid until `hrtimer_destroy` completes.
-    unsafe { aurora_shim_hrtimer_alloc(fn_cb, ctx) }
-}
-
-#[inline]
 pub(crate) fn gem_vmap(
     obj: *mut bindings::drm_gem_object,
 ) -> Option<(*mut u8, *mut GemVmapCookie)> {
@@ -1376,42 +1305,6 @@ pub(crate) fn backlog_selftest() -> Result<(i32, i32, i32, i32)> {
         return Err(Error::from_errno(ret));
     }
     Ok((cpus, policy, prio, online))
-}
-
-/// Runs `f`, which handles a message in the mailbox's interrupt handler, and tells lockdep that the
-/// `spinlock_t` locks it takes are valid there. Just calls `f` in a kernel without that check.
-#[inline]
-pub(crate) fn allow_spinlocks<R>(f: impl FnOnce() -> R) -> R {
-    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
-    // SAFETY: no preconditions; the exit below pairs with it.
-    unsafe { aurora_shim_recv_early_enter() };
-    let r = f();
-    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
-    // SAFETY: pairs with the enter above, in the same context.
-    unsafe { aurora_shim_recv_early_exit() };
-    r
-}
-
-/// Calls `fn_cb` as the mailbox calls its client: in hard interrupt context, with a
-/// `raw_spinlock_t` held. Fails if lockdep reported a fault meanwhile.
-///
-/// # Safety
-/// `fn_cb` may be called with `ctx`, and neither sleeps.
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) unsafe fn mbox_irq_selftest(
-    fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
-) -> Result {
-    // SAFETY: as this function's. The callback has returned when the call does.
-    to_result(unsafe { aurora_shim_mbox_irq_selftest(fn_cb, ctx) })
-}
-
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn max_cap_selftest(caps: &[core::ffi::c_ulong]) -> (bool, u64) {
-    let mut mask = 0u64;
-    // SAFETY: `caps` pointer is valid for `caps.len()` elements and `mask` is valid for writes.
-    let restricted =
-        unsafe { aurora_shim_max_cap_selftest(caps.as_ptr(), caps.len() as u32, &mut mask) };
-    (restricted, mask)
 }
 
 impl Backlog {
@@ -2045,13 +1938,6 @@ pub(crate) fn fans_request(dev: *mut bindings::device, permille: u32, min_step_r
 pub(crate) fn rtkit_set_rx_util_min(rtk: *mut bindings::apple_rtkit, util_min: i32) -> i32 {
     // SAFETY: NULL is ignored; valid RTKit handle is live while caller holds it.
     unsafe { aurora_shim_rtkit_set_rx_util_min(rtk, util_min) }
-}
-
-pub(crate) fn cpu_capacity_bounds() -> (u32, u32) {
-    let (mut max_non_top, mut top) = (0u32, 0u32);
-    // SAFETY: both out-pointers are valid for the duration of the call.
-    unsafe { aurora_shim_cpu_capacity_bounds(&mut max_non_top, &mut top) };
-    (max_non_top, top)
 }
 
 /// The pages of a `GEM_USERPTR` object, pinned long-term in the creating process and DMA-mapped.

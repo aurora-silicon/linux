@@ -75,6 +75,7 @@
 #include "io.c"
 #include "irq.c"
 #include "jump_label.c"
+#include "kthread.c"
 #include "kunit.c"
 #include "list.c"
 #include "maple_tree.c"
