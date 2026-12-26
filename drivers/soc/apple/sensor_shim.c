@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/limits.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -56,10 +57,18 @@ struct sep_sensor_lifetime {
 	 * it, so remove must not free @sensor while a caller is unlocking.
 	 */
 	refcount_t refs;
+	/* Signaled by the threaded DRDY ISR or by sleep/remove wakeup. */
+	struct completion drdy_done;
+	/* Active waiters that dropped @lock to wait on @drdy_done. */
+	unsigned int irq_waiters;
+	/* Incremented on each sleep transition to detect sleep+resume races. */
+	u64 sleep_seq;
 	/* The power last written; a failed write counts as on. */
 	bool powered;
 	/* Set across a system sleep: bus and power requests are refused. */
 	bool asleep;
+	/* Set by sep_sensor_remove() before teardown so callers bail promptly. */
+	bool removed;
 };
 
 /* The power line or rails and the bus, with no settling delays. */
@@ -88,11 +97,19 @@ static struct sep_sensor_lifetime *sep_lock_sensor(void)
 
 	mutex_lock(&sep_sensor_registry_lock);
 	sensor = sep_active_sensor;
-	if (sensor) {
+	if (sensor)
 		refcount_inc(&sensor->refs);
-		mutex_lock(&sensor->lock);
-	}
 	mutex_unlock(&sep_sensor_registry_lock);
+
+	if (!sensor)
+		return NULL;
+
+	mutex_lock(&sensor->lock);
+	if (READ_ONCE(sensor->removed)) {
+		mutex_unlock(&sensor->lock);
+		sep_sensor_put(sensor);
+		return NULL;
+	}
 	return sensor;
 }
 
@@ -102,7 +119,15 @@ static void sep_unlock_sensor(struct sep_sensor_lifetime *sensor)
 	sep_sensor_put(sensor);
 }
 
-static void sep_sensor_irq_teardown_locked(void);
+static void sep_sensor_wake_waiters_locked(struct sep_sensor_lifetime *sensor)
+{
+	unsigned int i;
+
+	for (i = 0; i < sensor->irq_waiters; i++)
+		complete(&sensor->drdy_done);
+}
+
+static void sep_sensor_irq_teardown_locked(struct sep_sensor_lifetime *sensor);
 static int sep_sensor_xfer_tx_locked(const void *tx, size_t len);
 
 static struct spi_device *sep_spi;
@@ -119,10 +144,7 @@ static int sep_power_source;
 /* J700's Mesa power rails are selected by the pcLD SMC pKW8 operation.
  * The DT gives the key and selectors; each write is { u32 on/off, u32 rail }.
  */
-#define SEP_SMC_MAX_RAILS	4
 static struct apple_smc *sep_smc;
-static smc_key sep_smc_key;
-static u32 sep_smc_rails[SEP_SMC_MAX_RAILS];
 static int sep_smc_nrails;
 
 /*
@@ -130,9 +152,11 @@ static int sep_smc_nrails;
  * the SPI core resolves into spi->irq.
  */
 static int sep_drdy_irq = -1;
-static DECLARE_COMPLETION(sep_drdy_done);
 
 #if IS_ENABLED(CONFIG_MFD_MACSMC)
+#define SEP_SMC_MAX_RAILS	4
+static smc_key sep_smc_key;
+static u32 sep_smc_rails[SEP_SMC_MAX_RAILS];
 static int sep_smc_write_rail(u32 rail, u16 value)
 {
 	u8 payload[8];
@@ -342,6 +366,8 @@ static int sep_sensor_sleep_locked(struct sep_sensor_lifetime *sensor,
 				   const struct sep_sensor_hw *hw)
 {
 	WRITE_ONCE(sensor->asleep, true);
+	sensor->sleep_seq++;
+	sep_sensor_wake_waiters_locked(sensor);
 	if (!sensor->powered)
 		return 0;
 	/* Best effort: only the power-off matters. */
@@ -458,6 +484,7 @@ static int sep_sensor_probe(struct spi_device *spi)
 	if (!sensor)
 		return -ENOMEM;
 	mutex_init(&sensor->lock);
+	init_completion(&sensor->drdy_done);
 	refcount_set(&sensor->refs, 1);
 	mutex_lock(&sep_sensor_registry_lock);
 	if (sep_active_sensor) {
@@ -481,16 +508,27 @@ static void sep_sensor_remove(struct spi_device *spi)
 {
 	struct sep_sensor_lifetime *sensor = spi_get_drvdata(spi);
 
-	mutex_lock(&sep_sensor_registry_lock);
+	/* Mark removed before taking sensor->lock so new callers bail out. */
+	WRITE_ONCE(sensor->removed, true);
+
 	mutex_lock(&sensor->lock);
-	sep_active_sensor = NULL;
-	sep_sensor_irq_teardown_locked();
+	sep_sensor_wake_waiters_locked(sensor);
+	sep_sensor_irq_teardown_locked(sensor);
 	sep_release_power();
 	sep_spi = NULL;
 	sep_diag_set_sensor_bound(false);
 	spi_set_drvdata(spi, NULL);
 	mutex_unlock(&sensor->lock);
+
+	/*
+	 * Clear sep_active_sensor only after global hardware state is torn down
+	 * so a racing probe observes -EBUSY until cleanup finishes.
+	 */
+	mutex_lock(&sep_sensor_registry_lock);
+	if (sep_active_sensor == sensor)
+		sep_active_sensor = NULL;
 	mutex_unlock(&sep_sensor_registry_lock);
+
 	sep_sensor_put(sensor);
 }
 
@@ -512,7 +550,7 @@ static int sep_sensor_suspend(struct device *dev)
 	return 0;
 }
 
-/* No lock: a capture still waiting on the data-ready line may hold it. */
+/* Clear sleep state atomically after resume; next bring-up powers the sensor. */
 static int sep_sensor_resume(struct device *dev)
 {
 	struct sep_sensor_lifetime *sensor = dev_get_drvdata(dev);
@@ -657,8 +695,20 @@ static int sep_sensor_power_locked(struct sep_sensor_lifetime *sensor, int on)
  */
 static irqreturn_t sep_drdy_isr(int irq, void *dev_id)
 {
-	complete(&sep_drdy_done);
+	struct sep_sensor_lifetime *sensor = dev_id;
+
+	complete(&sensor->drdy_done);
 	return IRQ_HANDLED;
+}
+
+/*
+ * Drain any pending DRDY completions without reinitializing the completion
+ * in-place, which would race a concurrent threaded ISR calling complete().
+ */
+static void sep_sensor_drdy_drain_locked(struct sep_sensor_lifetime *sensor)
+{
+	while (try_wait_for_completion(&sensor->drdy_done))
+		;
 }
 
 /*
@@ -668,7 +718,7 @@ static irqreturn_t sep_drdy_isr(int irq, void *dev_id)
  * firmware patch. Returns 0 when an interrupt is available, -errno otherwise
  * (the sensor then cannot capture).
  */
-static int sep_sensor_irq_setup_locked(void)
+static int sep_sensor_irq_setup_locked(struct sep_sensor_lifetime *sensor)
 {
 	int irq, rc;
 
@@ -682,7 +732,7 @@ static int sep_sensor_irq_setup_locked(void)
 		return -ENODEV;
 	irq = sep_spi->irq;
 
-	init_completion(&sep_drdy_done);
+	sep_sensor_drdy_drain_locked(sensor);
 	/*
 	 * Edge-triggered on the rising edge only. The line idles low, so a level
 	 * trigger storms and both-edges fires again on the deassert -- a spurious
@@ -692,7 +742,7 @@ static int sep_sensor_irq_setup_locked(void)
 	 */
 	rc = request_threaded_irq(irq, NULL, sep_drdy_isr,
 				  IRQF_ONESHOT | IRQF_TRIGGER_RISING,
-				  "apple-mesa-drdy", sep_spi);
+				  "apple-mesa-drdy", sensor);
 	if (rc)
 		return rc;
 	sep_drdy_irq = irq;
@@ -702,10 +752,10 @@ static int sep_sensor_irq_setup_locked(void)
 	return 0;
 }
 
-static void sep_sensor_irq_teardown_locked(void)
+static void sep_sensor_irq_teardown_locked(struct sep_sensor_lifetime *sensor)
 {
 	if (sep_drdy_irq >= 0) {
-		free_irq(sep_drdy_irq, sep_spi);
+		free_irq(sep_drdy_irq, sensor);
 		sep_drdy_irq = -1;
 	}
 }
@@ -717,23 +767,46 @@ static int sep_sensor_irq_available_locked(void)
 
 /* Clear any stale signal before a capture so the next wait reflects a fresh
  * data-ready edge, not a leftover from the previous frame. */
-static void sep_sensor_irq_arm_locked(void)
+static void sep_sensor_irq_arm_locked(struct sep_sensor_lifetime *sensor)
 {
 	if (sep_drdy_irq >= 0)
-		reinit_completion(&sep_drdy_done);
+		sep_sensor_drdy_drain_locked(sensor);
 }
 
 /*
- * Wait for the data-ready line to assert, up to timeout_ms. 0 = fired,
- * -ETIMEDOUT = no signal (the caller reads status over SPI regardless, so a
- * missed interrupt only costs one wait), -ENODEV = no interrupt.
+ * Wait for the data-ready line to assert, up to timeout_ms, dropping
+ * @sensor->lock across the wait (while @sensor->refs keeps @sensor alive)
+ * so suspend and remove never stall on the wait. Returns 0 when fired,
+ * -ETIMEDOUT on timeout, -ESHUTDOWN on sleep, or -ENODEV if unbound/removed.
  */
-static int sep_sensor_irq_wait_locked(unsigned int timeout_ms)
+static int sep_sensor_irq_wait_sensor(struct sep_sensor_lifetime *sensor,
+				      bool irq_ready, unsigned int timeout_ms)
 {
-	if (sep_drdy_irq < 0)
+	unsigned long rem;
+	u64 sleep_seq;
+	int rc;
+
+	rc = sep_sensor_awake_locked(sensor);
+	if (rc)
+		return rc;
+	if (!irq_ready)
 		return -ENODEV;
-	if (wait_for_completion_timeout(&sep_drdy_done,
-					msecs_to_jiffies(timeout_ms)) == 0)
+
+	sleep_seq = sensor->sleep_seq;
+	sensor->irq_waiters++;
+	mutex_unlock(&sensor->lock);
+
+	rem = wait_for_completion_timeout(&sensor->drdy_done,
+					  msecs_to_jiffies(timeout_ms));
+
+	mutex_lock(&sensor->lock);
+	sensor->irq_waiters--;
+
+	if (READ_ONCE(sensor->removed))
+		return -ENODEV;
+	if (READ_ONCE(sensor->asleep) || sensor->sleep_seq != sleep_seq)
+		return -ESHUTDOWN;
+	if (rem == 0)
 		return -ETIMEDOUT;
 	return 0;
 }
@@ -745,18 +818,20 @@ static int sep_sensor_irq_wait_locked(unsigned int timeout_ms)
  */
 static int sep_sensor_xfer_locked(const void *tx, void *rx, size_t len)
 {
-	struct spi_transfer xfer = {
+	struct spi_transfer xfer;
+
+	if (!sep_spi)
+		return -ENODEV;
+	if (!len || len > U32_MAX)
+		return -EINVAL;
+
+	xfer = (struct spi_transfer){
 		.tx_buf = tx,
 		.rx_buf = rx,
 		.len = len,
 		.speed_hz = SEP_SENSOR_HZ,
 		.bits_per_word = SEP_SENSOR_BITS,
 	};
-
-	if (!sep_spi)
-		return -ENODEV;
-	if (!len)
-		return -EINVAL;
 
 	return spi_sync_transfer(sep_spi, &xfer, 1);
 }
@@ -768,18 +843,20 @@ static int sep_sensor_xfer_locked(const void *tx, void *rx, size_t len)
  */
 static int sep_sensor_xfer_tx_locked(const void *tx, size_t len)
 {
-	struct spi_transfer xfer = {
+	struct spi_transfer xfer;
+
+	if (!sep_spi)
+		return -ENODEV;
+	if (!len || len > U32_MAX)
+		return -EINVAL;
+
+	xfer = (struct spi_transfer){
 		.tx_buf = tx,
 		.rx_buf = NULL,
 		.len = len,
 		.speed_hz = SEP_SENSOR_HZ,
 		.bits_per_word = SEP_SENSOR_BITS,
 	};
-
-	if (!sep_spi)
-		return -ENODEV;
-	if (!len)
-		return -EINVAL;
 
 	return spi_sync_transfer(sep_spi, &xfer, 1);
 }
@@ -790,25 +867,25 @@ static int sep_sensor_xfer_tx_locked(const void *tx, size_t len)
  */
 static int sep_sensor_xfer2_locked(const void *tx, size_t tx_len, void *rx, size_t rx_len)
 {
-	struct spi_transfer xfers[2] = {
-		{
-			.tx_buf = tx,
-			.len = tx_len,
-			.speed_hz = SEP_SENSOR_HZ,
-			.bits_per_word = SEP_SENSOR_BITS,
-		},
-		{
-			.rx_buf = rx,
-			.len = rx_len,
-			.speed_hz = SEP_SENSOR_HZ,
-			.bits_per_word = SEP_SENSOR_BITS,
-		},
-	};
+	struct spi_transfer xfers[2];
 
 	if (!sep_spi)
 		return -ENODEV;
-	if (!tx_len || !rx_len)
+	if (!tx_len || !rx_len || tx_len > U32_MAX || rx_len > U32_MAX)
 		return -EINVAL;
+
+	xfers[0] = (struct spi_transfer){
+		.tx_buf = tx,
+		.len = tx_len,
+		.speed_hz = SEP_SENSOR_HZ,
+		.bits_per_word = SEP_SENSOR_BITS,
+	};
+	xfers[1] = (struct spi_transfer){
+		.rx_buf = rx,
+		.len = rx_len,
+		.speed_hz = SEP_SENSOR_HZ,
+		.bits_per_word = SEP_SENSOR_BITS,
+	};
 
 	return spi_sync_transfer(sep_spi, xfers, 2);
 }
@@ -904,7 +981,7 @@ int sep_sensor_irq_setup(void)
 
 	if (!sensor)
 		return -ENODEV;
-	result = sep_sensor_irq_setup_locked();
+	result = sep_sensor_awake_locked(sensor) ?: sep_sensor_irq_setup_locked(sensor);
 	sep_unlock_sensor(sensor);
 	return result;
 }
@@ -927,7 +1004,7 @@ void sep_sensor_irq_arm(void)
 
 	if (!sensor)
 		return;
-	sep_sensor_irq_arm_locked();
+	sep_sensor_irq_arm_locked(sensor);
 	sep_unlock_sensor(sensor);
 }
 
@@ -938,7 +1015,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms)
 
 	if (!sensor)
 		return -ENODEV;
-	result = sep_sensor_irq_wait_locked(timeout_ms);
+	result = sep_sensor_irq_wait_sensor(sensor, sep_drdy_irq >= 0, timeout_ms);
 	sep_unlock_sensor(sensor);
 	return result;
 }
