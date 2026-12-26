@@ -110,6 +110,7 @@
 		interrupts = <AIC_IRQ 1511 IRQ_TYPE_LEVEL_HIGH>;
 		dr_mode = "otg";
 		usb-role-switch;
+		snps,usb3_lpm_capable;
 		role-switch-default-mode = "host";
 		iommus = <&dwc3_0_dart_0 0>, <&dwc3_0_dart_1 1>;
 		power-domains = <&ps_atc0_usb>;
@@ -263,6 +264,7 @@
 		interrupts = <AIC_IRQ 1574 IRQ_TYPE_LEVEL_HIGH>;
 		dr_mode = "otg";
 		usb-role-switch;
+		snps,usb3_lpm_capable;
 		role-switch-default-mode = "host";
 		iommus = <&dwc3_1_dart_0 0>, <&dwc3_1_dart_1 1>;
 		power-domains = <&ps_atc1_usb>;
