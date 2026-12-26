@@ -118,6 +118,9 @@ void dcp_link(struct platform_device *pdev, struct apple_crtc *apple,
 	      struct apple_connector *connector);
 void dcp_unlink(struct drm_device *drm);
 
+/* Caller holds tb_lock. Run fn under provider admission for the current binding. */
+int dcp_tb_binding_call(struct apple_dcp *dcp, int (*fn)(void *arg), void *arg);
+
 /* Thunderbolt DP tunnels, called from the DPTX endpoint */
 int dcp_tunnel_crossbar_up(struct apple_dcp *dcp, u32 unit);
 int dcp_tunnel_crossbar_down(struct apple_dcp *dcp, u32 unit);

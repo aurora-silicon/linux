@@ -788,19 +788,8 @@ static int dcp_t8132_link_admitted(void *arg)
  */
 static int dcp_t8132_tunnel_route_xbar(struct apple_dcp *dcp, bool link)
 {
-	typeof(apple_dp_tunnel_binding_call) *call;
-	int ret;
-
-	lockdep_assert_held(&dcp->tb_lock);
-	if (!dcp->tb_dpin_ctx)
-		return -ESTALE;
-	call = symbol_get(apple_dp_tunnel_binding_call);
-	if (!call)
-		return -ESTALE;
-	ret = call(dcp->tb_dpin_ctx, link ? dcp_t8132_link_admitted :
-					    dcp_t8132_select_admitted, dcp);
-	symbol_put(apple_dp_tunnel_binding_call);
-	return ret;
+	return dcp_tb_binding_call(dcp, link ? dcp_t8132_link_admitted :
+					      dcp_t8132_select_admitted, dcp);
 }
 
 /* Thunderbolt DP IN: DCP Activate/Deactivate */

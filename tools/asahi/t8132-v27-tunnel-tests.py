@@ -22,6 +22,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 FABRIC = ((ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text() + '\n' +
           (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-tunnel.c').read_text())
+DCP = (ROOT / 'drivers/gpu/drm/apple/dcp.c').read_text()
 SESSION = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-session.h').read_text()
 NAMES = ['dcp_t8132_ext_m4_node', 'dcp_is_t8132_ext', 'dcp_t8132_ext_hw',
          'dcp_tunnel_dpin_locked', 'dcp_t8132_select_admitted', 'dcp_t8132_link_admitted',
@@ -280,6 +281,8 @@ int main(void)
 
 def build(tmp, name, fabric):
     unit = PRE + function(SESSION, 'dcp_fabric_callback_valid')
+    if 'dcp_tb_binding_call(' in fabric:
+        unit += function(DCP, 'dcp_tb_binding_call')
     unit += struct(fabric, 'dcp_tb_attach_context')
     for n in NAMES:
         # Also replay the parent, before the admission callbacks existed.
