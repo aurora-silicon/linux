@@ -68,16 +68,18 @@ assert 'prior.is_some_and(|(_, _, _, initbm)| initbm)' in prefix_render_fn
 assert prefix_render_fn.count('render_bar,') == 5, prefix_render_fn
 assert 'p.prev_barrier.write(0, &prev)?;' in prefix_render_fn
 # Behind a render on this pair, the TA->TA and FS->FS barriers are posted exactly when the
-# plan asks for them and the ring's order does not already imply them, decided after every
-# InitBM producer is known. Behind a render on another pair the stage-order waits are posted.
-assert '(plan.ta_prev_wait && !ta_ordered)' in pair_slice, pair_slice
+# plan (or clustered TA serialization on shared CT) asks for them and the ring's order does not
+# already imply them, decided after every InitBM producer is known. Behind a render on another
+# pair the stage-order waits are posted.
+assert 'same_pair_ta_barrier(' in pair_slice, pair_slice
 assert '.filter(|_| !fs_ordered)' in pair_slice, pair_slice
 assert (
     prefix_render_fn.index('let producer_initbm = pf.initbm')
-    < prefix_render_fn.index('let ta_ordered = ta_ring_orders_prev(producer_initbm);')
+    < prefix_render_fn.index('let prev_clustered_ta = prev_clustered_ta_target(')
     < prefix_render_fn.index('let (ta_prev, fs_prev) = match prior')
+    < prefix_render_fn.index('same_pair_ta_barrier(')
     < prefix_render_fn.index('p.prev_barrier.write(0, &prev)?;')
-), 'prev_barrier must follow the ring-order decision'
+), 'prev_barrier must follow the ring-order and clustered-TA decision'
 # Barrier stats are staged on `Prefix` and committed only on TA producer publication.
 assert 'stats.ta_prev' not in prefix_render_fn and 'stats.ta_order' not in prefix_render_fn
 assert 'pf.ta_order += 1;' in prefix_render_fn and 'pf.ta_prev += 1;' in prefix_render_fn
@@ -1133,6 +1135,8 @@ mod queue_behind_scope {
     __RENDER_BARRIER_PLAN__
     __PLAN_RENDER_BARRIERS__
     __TA_RING_ORDERS_PREV__
+    __PREV_CLUSTERED_TA_TARGET__
+    __SAME_PAIR_TA_BARRIER__
     __SENDS_LONG_COMPUTE__
     __LONG_COMPUTE_INFLIGHT__
     __SCS_COMPUTE_CONFLICT__
@@ -2384,6 +2388,39 @@ mod queue_behind_scope {
         assert!(ta_ring_orders_prev(false));
         // An InitBM producer or consumer keeps prev_barrier.
         assert!(!ta_ring_orders_prev(true));
+        // Non-clustered renders omit prev_barrier unless InitBM is active.
+        assert_eq!(same_pair_ta_barrier(true, false, 0x200, false, Some(0x100), None), None);
+        assert_eq!(same_pair_ta_barrier(true, true, 0x200, false, Some(0x100), None), Some(0x200));
+        // First clustered render in flight needs no CT barrier.
+        assert_eq!(same_pair_ta_barrier(true, false, 0x100, true, None, None), None);
+        // Back-to-back clustered renders serialize on the prior clustered TA stamp.
+        assert_eq!(same_pair_ta_barrier(true, false, 0x100, true, Some(0x100), None), Some(0x100));
+        // Already waiting on the exact clustered render's FS covers its TA.
+        assert_eq!(same_pair_ta_barrier(false, false, 0x100, true, Some(0x100), Some(0x100)), None);
+        // Clustered(0x100) -> Unclustered(0x200) -> Clustered: wait on 0x100 even when ta_fs_wait
+        // only waits on the intervening unclustered pass's FS (0x200).
+        assert_eq!(same_pair_ta_barrier(true, false, 0x200, true, Some(0x100), None), Some(0x100));
+        assert_eq!(same_pair_ta_barrier(false, false, 0x200, true, Some(0x100), Some(0x200)), Some(0x100));
+        // Stamp 0 is valid after wrap (pair draw 2^24: 0xffffff00 -> 0 -> 0x100).
+        // Within a batch: prefix_last = Some(0) must win over an older flight's stamp.
+        let batch_wrap = prev_clustered_ta_target(Some(0), 0, [(0, Some(0xffff_ff00))]);
+        assert_eq!(batch_wrap, Some(0));
+        assert_eq!(same_pair_ta_barrier(true, false, 0, true, batch_wrap, None), Some(0));
+        // Across flights: newest flight on pair 0 with Some(0) must not be treated as absent
+        // or fall through to an older flight's stale stamp.
+        let flight_wrap = prev_clustered_ta_target(None, 0, [(0, Some(0)), (0, Some(0xffff_ff00))]);
+        assert_eq!(flight_wrap, Some(0));
+        assert_eq!(same_pair_ta_barrier(true, false, 0, true, flight_wrap, None), Some(0));
+        // Across flights: Clustered(Some(0)) -> Unclustered(None) -> Clustered, ignoring pair 1.
+        let across_unclustered = prev_clustered_ta_target(
+            None,
+            0,
+            [(1, Some(0x300)), (0, None), (0, Some(0)), (0, Some(0xffff_ff00))],
+        );
+        assert_eq!(across_unclustered, Some(0));
+        assert_eq!(same_pair_ta_barrier(true, false, 0x100, true, across_unclustered, None), Some(0));
+        // No clustered TA in flight on pair 0 returns None.
+        assert_eq!(prev_clustered_ta_target(None, 0, [(1, Some(0x300)), (0, None)]), None);
     }
     #[test]fn two_pipe_concurrent_compute_dispatch_and_fw_timestamp_safety(){
         let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1});
@@ -4165,6 +4202,8 @@ for token, declaration in {
     '__RENDER_BARRIER_PLAN__': 'struct RenderBarrierPlan {',
     '__PLAN_RENDER_BARRIERS__': 'fn plan_render_barriers(',
     '__TA_RING_ORDERS_PREV__': 'fn ta_ring_orders_prev(',
+    '__PREV_CLUSTERED_TA_TARGET__': 'fn prev_clustered_ta_target(',
+    '__SAME_PAIR_TA_BARRIER__': 'fn same_pair_ta_barrier(',
     '__FS_RING_ORDERS_PREV__': 'fn fs_ring_orders_prev(',
 }.items():
     text = item(declaration)

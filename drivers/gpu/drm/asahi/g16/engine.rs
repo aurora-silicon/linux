@@ -338,6 +338,53 @@ fn ta_ring_orders_prev(producer_initbm: bool) -> bool {
     !producer_initbm
 }
 
+/// Returns the newest in-flight clustered TA stamp on `pair`, preferring earlier members of the
+/// current batch (`prefix_last`) over previously published flights (`flights`, newest first).
+/// Uses `Option<u32>` rather than a zero sentinel because wrapped stamps include `0`.
+fn prev_clustered_ta_target(
+    prefix_last: Option<u32>,
+    pair: usize,
+    flights: impl IntoIterator<Item = (usize, Option<u32>)>,
+) -> Option<u32> {
+    prefix_last.or_else(|| {
+        flights
+            .into_iter()
+            .find_map(|(fl_pair, stamp)| (fl_pair == pair).then_some(stamp).flatten())
+    })
+}
+
+/// Returns the pair-local TA stamp that a render must wait on via `prev_barrier`, or `None` when
+/// no explicit same-pair TA->TA barrier is needed.
+///
+/// Non-clustered renders keep `prev_barrier` only when `plan_ta_prev_wait` is true and the TA
+/// ring's order does not already cover them (`ta_ring_orders_prev(producer_initbm)` is false,
+/// i.e. InitBM is active). Clustered renders share the per-VM 64-segment tilemap buffer (`CT`)
+/// and must serialize behind the newest in-flight clustered TA on this pair (`prev_clustered_ta`)
+/// unless `ta_fs_wait` already waits on that clustered render's FS (which waits on its own TA).
+/// Tracking `prev_clustered_ta` covers `Clustered -> Unclustered -> Clustered` sequences across
+/// flights and within multi-render batches (`member > 0`), while still letting TA(N) overlap
+/// FS(N-1).
+fn same_pair_ta_barrier(
+    plan_ta_prev_wait: bool,
+    producer_initbm: bool,
+    prev_ta: u32,
+    clustered: bool,
+    prev_clustered_ta: Option<u32>,
+    ta_fs_wait: Option<u32>,
+) -> Option<u32> {
+    if plan_ta_prev_wait && !ta_ring_orders_prev(producer_initbm) {
+        return Some(prev_ta);
+    }
+    if clustered {
+        if let Some(ct_stamp) = prev_clustered_ta {
+            if ta_fs_wait != Some(ct_stamp) {
+                return Some(ct_stamp);
+            }
+        }
+    }
+    None
+}
+
 /// Whether the FS ring's own order already holds FS(N) behind FS(N-1), so that the FS->FS
 /// `fs_dep` barrier of [`plan_render_barriers`] would only re-check a stamp the ring implies.
 ///
@@ -379,8 +426,9 @@ pub(crate) struct Flight {
     pub(crate) target: u32,
     pub(crate) head: u32,
     pub(crate) c_start: u32,
-    /// Render: final TA/FS stamps, ring ends and ring positions.
+    /// Render: final TA/FS stamps, newest clustered TA stamp (`None` if none), ring ends/positions.
     pub(crate) ta_target: u32,
+    pub(crate) clustered_ta_target: Option<u32>,
     pub(crate) fs_target: u32,
     pub(crate) ta_head: u32,
     pub(crate) fs_head: u32,
@@ -454,6 +502,7 @@ impl Flight {
             head: 0,
             c_start: 0,
             ta_target: 0,
+            clustered_ta_target: None,
             fs_target: 0,
             ta_head: 0,
             fs_head: 0,
@@ -513,6 +562,7 @@ struct Prefix {
     pair_draw: u64,
     last_ct: u32,
     last_ta: u32,
+    last_clustered_ta: Option<u32>,
     last_fs: u32,
     /// Compute commands staged onto the VM's shared compute UMA descriptor in this prefix.
     uma_delta: u64,
@@ -3837,6 +3887,11 @@ impl Firmware {
         };
         f.target = prefix.last_ct;
         f.ta_target = if render { prefix.last_ta } else { 0 };
+        f.clustered_ta_target = if render {
+            prefix.last_clustered_ta
+        } else {
+            None
+        };
         f.fs_target = prefix.last_fs;
         f.head = prefix.c_head;
         f.ta_head = prefix.ta_head;
@@ -4499,7 +4554,8 @@ impl Firmware {
         let heap_bytes = if cmd.cmd.layers > 1 { 0x1000 } else { 0x200 };
         geometry.layer_metadata = pass.heap_gva + if cmd.cmd.layers > 1 { 0x200 } else { 0 };
         geometry.validate_capacity(p.tpc.size as u64, p.tilemap.size as u64)?;
-        // Pair 0 has a single serialized TA ring, so consecutive clustered TAs on the same VM
+        // Clustered TAs run on pair 0 and serialize against the newest in-flight clustered TA via
+        // `prev_barrier` on `fw_stamp[0]` (`same_pair_ta_barrier`) so consecutive clustered TAs
         // never overlap on the shared per-VM 64-segment tilemap buffer (`CT`), while each pass
         // owns its own zeroed clustering metadata (`CT_META`).
         let cl = if pair == 0
@@ -4677,13 +4733,22 @@ impl Firmware {
         let render_bar = cross_engine_barrier_type(producer_initbm, init_buffer);
         // Pipelined renders of one VM share its pair's TA/FS pipes. The plan asks for the
         // TA(N-1)->TA(N) `prev_barrier` (matching G15) whenever `plan.ta_fs_wait` does not
-        // already serialize behind `prev_fs`; behind a render on this pair it is posted unless
-        // the TA ring's own order already holds TA(N) behind TA(N-1) (`ta_ring_orders_prev`),
-        // and `fs_dep` likewise unless the FS ring's order covers it (`fs_ring_orders_prev`).
+        // already serialize behind `prev_fs`; behind a render on this pair `same_pair_ta_barrier`
+        // posts it when `ta_ring_orders_prev` cannot elide it (InitBM) or when this clustered TA
+        // must serialize behind an in-flight clustered TA (`prev_clustered_ta`) on the shared
+        // per-VM `CT` buffer. `fs_dep` is likewise posted unless `fs_ring_orders_prev` covers it.
         // Behind a render on another pair the stage-order waits above stand in for both and
         // are always posted: ring order holds only within one pair. Emit `ta_fs_barrier` only
         // when `plan.ta_fs_wait` names an in-flight FS stamp.
-        let ta_ordered = ta_ring_orders_prev(producer_initbm);
+        let prev_clustered_ta = prev_clustered_ta_target(
+            pf.last_clustered_ta,
+            pair,
+            self.engine
+                .flights
+                .iter()
+                .rev()
+                .map(|fl| (fl.render_pair as usize, fl.clustered_ta_target)),
+        );
         let fs_ordered = fs_ring_orders_prev(producer_initbm, init_buffer);
         let (ta_prev, fs_prev) = match prior {
             Some((q, ta, fs, _)) => {
@@ -4695,15 +4760,22 @@ impl Firmware {
                 )
             }
             None => {
-                if plan.ta_prev_wait && ta_ordered {
+                let ta_wait = same_pair_ta_barrier(
+                    plan.ta_prev_wait,
+                    producer_initbm,
+                    prev_ta,
+                    cl.is_some(),
+                    prev_clustered_ta,
+                    plan.ta_fs_wait,
+                );
+                if plan.ta_prev_wait && ta_wait.is_none() {
                     pf.ta_order += 1;
                 }
                 if plan.fs_render_wait.is_some() && fs_ordered {
                     pf.fs_order += 1;
                 }
                 (
-                    (plan.ta_prev_wait && !ta_ordered)
-                        .then_some((r.fw_stamp[0].va, prev_ta, events[0])),
+                    ta_wait.map(|wait_ta| (r.fw_stamp[0].va, wait_ta, events[0])),
                     plan.fs_render_wait
                         .filter(|_| !fs_ordered)
                         .map(|wait_fs| (r.fw_stamp[1].va, wait_fs, events[1])),
@@ -4815,6 +4887,9 @@ impl Firmware {
         pf.draw = draw;
         pf.pair_draw = pair_draw;
         pf.last_ta = target;
+        if cl.is_some() {
+            pf.last_clustered_ta = Some(target);
+        }
         pf.last_fs = target;
         pf.prev = Prev::Render;
         Ok(())
