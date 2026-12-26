@@ -323,6 +323,8 @@ pub(crate) struct PgTable {
     last_clean_addr: usize,
     #[cfg(CONFIG_KUNIT = "y")]
     last_clean_len: usize,
+    #[cfg(CONFIG_KUNIT = "y")]
+    drop_seq: *const AtomicU32,
 }
 
 /// An L3 table every entry of which is one user leaf, `MAP_ZERO`'s or `MAP_SCRATCH`'s. A sparse
@@ -548,6 +550,8 @@ impl PgTable {
             last_clean_addr: 0,
             #[cfg(CONFIG_KUNIT = "y")]
             last_clean_len: 0,
+            #[cfg(CONFIG_KUNIT = "y")]
+            drop_seq: core::ptr::null(),
         })
     }
 
@@ -797,21 +801,75 @@ impl PgTable {
         self.l1_is_wb = is_wb;
     }
 
+    fn ensure_l1_points_to(&self, idx: usize, dma: u64) {
+        if self.l1_cpu.is_null() {
+            return;
+        }
+        // SAFETY: `idx < self.l1_count` and `l1_cpu` is a valid L1 table.
+        let cur = unsafe { core::ptr::read_volatile(self.l1_cpu.add(idx)) };
+        let addr = dma & PTE_ADDR_MASK;
+        if (cur & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)
+            || (cur & PTE_ADDR_MASK) != addr
+        {
+            let pte = addr | PTE_VALID | PTE_TABLE;
+            // SAFETY: `idx < self.l1_count` and `l1_cpu` is a valid L1 table.
+            unsafe { core::ptr::write_volatile(self.l1_cpu.add(idx), pte) };
+            if self.clean_tables {
+                // SAFETY: `l1_cpu.add(idx)` is inside the L1 page.
+                shim::clean_range(unsafe { self.l1_cpu.add(idx).cast::<u8>() }, 8);
+            }
+        }
+    }
+
+    pub(crate) fn pin_l2(&mut self, idx: usize) {
+        if let Some(Some(entry)) = self.l2.get_mut(idx) {
+            entry.pinned = true;
+        }
+    }
+
+    pub(crate) fn has_l2(&self, idx: usize) -> bool {
+        self.l2.get(idx).is_some_and(Option::is_some)
+    }
+
+    /// Adopt an externally-owned L2 table `(cpu, dma)` at `l1[idx]`.
+    ///
+    /// Returns `Ok(true)` if `(cpu, dma)` was installed as the new L2 mapping, or
+    /// `Ok(false)` if `l2[idx]` already tracks the same physical `dma` page (in which
+    /// case the existing canonical mapping and ownership are retained and pinned so a
+    /// live L2 page is never self-freed or leaked).
+    ///
+    /// When replacing a previously host-owned L2 page with a different physical `dma`,
+    /// the retired L2 page is queued onto `self.freed_pt` so the caller can free it
+    /// strictly after L1 mirroring and TLBI complete.
     pub(crate) fn adopt_l2(
         &mut self,
         idx: usize,
         cpu: *mut u64,
         dma: u64,
         migrate: bool,
-    ) -> Result {
-        if idx >= self.l1_count {
+    ) -> Result<bool> {
+        if idx >= self.l1_count || cpu.is_null() {
             return Err(EINVAL);
         }
-        let (mut l3_cpu, mut l3_mapped) = self.alloc_l3_index()?;
-        let mut active_l3 = 0u16;
+        if let Some(ref mut old) = self.l2[idx] {
+            if old.dma == dma {
+                old.pinned = true;
+                if !old.cpu.is_null() {
+                    shim::clean_range(old.cpu.cast::<u8>(), PAGE_SIZE);
+                }
+                self.ensure_l1_points_to(idx, dma);
+                return Ok(false);
+            }
+        }
 
-        if let Some(old) = self.l2[idx].take() {
-            if migrate && !old.cpu.is_null() && old.cpu != cpu {
+        let gfp = self.gfp();
+        let (l3_cpu, l3_mapped, active_l3, retired) = if let Some(old) = self.l2[idx].as_ref() {
+            let needs_free = !old.borrowed && !old.cpu.is_null();
+            if needs_free {
+                self.freed_pt.reserve(1, gfp)?;
+            }
+            let old = self.l2[idx].take().ok_or(EINVAL)?;
+            if migrate && !old.cpu.is_null() {
                 for j in 0..PT_ENTRIES {
                     // SAFETY: both `old.cpu` and `cpu` are 16 KiB L2 tables.
                     let e = unsafe { core::ptr::read_volatile(old.cpu.add(j)) };
@@ -821,15 +879,15 @@ impl PgTable {
                     }
                 }
             }
-            l3_cpu = old.l3_cpu;
-            l3_mapped = old.l3_mapped;
-            active_l3 = old.active_l3;
-            if !old.borrowed && !old.cpu.is_null() && old.cpu != cpu {
-                shim::dma_free(self.dev, PAGE_SIZE, old.cpu.cast::<u8>(), old.dma);
-                self.pt_pages = self.pt_pages.saturating_sub(1);
-            }
-        }
+            let retired = needs_free.then_some((old.cpu.cast::<u8>(), old.dma));
+            (old.l3_cpu, old.l3_mapped, old.active_l3, retired)
+        } else {
+            let (l3_cpu, l3_mapped) = self.alloc_l3_index()?;
+            (l3_cpu, l3_mapped, 0u16, None)
+        };
 
+        shim::clean_range(cpu.cast::<u8>(), PAGE_SIZE);
+        self.ensure_l1_points_to(idx, dma);
         self.l2[idx] = Some(L2Entry {
             cpu,
             dma,
@@ -839,8 +897,11 @@ impl PgTable {
             l3_cpu,
             l3_mapped,
         });
-        shim::clean_range(cpu.cast::<u8>(), PAGE_SIZE);
-        Ok(())
+        if let Some(page) = retired {
+            let _ = self.freed_pt.push_within_capacity(page);
+            self.pt_pages = self.pt_pages.saturating_sub(1);
+        }
+        Ok(true)
     }
 
     fn ensure_l2_with(&mut self, idx: usize, pinned: bool, src: &mut PtSource<'_>) -> Result<u64> {
@@ -2300,6 +2361,12 @@ impl Drop for PgTable {
         if !self.borrowed_l1 && !self.l1_cpu.is_null() {
             shim::dma_free(self.dev, PAGE_SIZE, self.l1_cpu.cast::<u8>(), self.l1_dma);
         }
+        #[cfg(CONFIG_KUNIT = "y")]
+        if !self.drop_seq.is_null() {
+            let seq = UAT_DROP_ORDER_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            // SAFETY: test-only pointer to a live stack `AtomicU32` outliving `PgTable`.
+            unsafe { (*self.drop_seq).store(seq, Ordering::Release) };
+        }
     }
 }
 
@@ -2400,15 +2467,97 @@ struct AsidState {
     owners: [u64; MAX_ASIDS],
 }
 
+#[cfg(CONFIG_KUNIT = "y")]
+static UAT_DROP_ORDER_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// RAII guard for an optional `memremap`ped firmware L2 page table from
+/// `post_wake_adopt_published_roots()`. Declared after `kernel_pt` in `Uat` so
+/// Rust's deterministic drop order completes `PgTable::drop` (which reads
+/// borrowed L2 entries via `L2Entry::l3_dma`) before unmapping.
+struct AdoptedL2Remap {
+    ptr: AtomicU64,
+    is_wb: bool,
+    #[cfg(CONFIG_KUNIT = "y")]
+    drop_seq: AtomicU64,
+}
+
+impl AdoptedL2Remap {
+    fn new(is_wb: bool) -> Self {
+        Self {
+            ptr: AtomicU64::new(0),
+            is_wb,
+            #[cfg(CONFIG_KUNIT = "y")]
+            drop_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn replace(&self, new_ptr: *mut u8) -> *mut u8 {
+        self.ptr.swap(new_ptr as usize as u64, Ordering::AcqRel) as usize as *mut u8
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn current(&self) -> *mut u8 {
+        self.ptr.load(Ordering::Acquire) as usize as *mut u8
+    }
+}
+
+impl Drop for AdoptedL2Remap {
+    fn drop(&mut self) {
+        #[cfg(CONFIG_KUNIT = "y")]
+        {
+            let p = *self.drop_seq.get_mut() as usize as *const AtomicU32;
+            if !p.is_null() {
+                let seq = UAT_DROP_ORDER_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+                // SAFETY: test-only pointer to a live stack `AtomicU32` outliving `Uat`.
+                unsafe { (*p).store(seq, Ordering::Release) };
+            }
+        }
+        let remap = *self.ptr.get_mut() as usize as *mut u8;
+        if !remap.is_null() {
+            shim::mem_unmap(remap, self.is_wb);
+        }
+    }
+}
+
+fn range_touches_l1(va_rel: u64, size: u64, l1_count: usize, target_l1: usize) -> bool {
+    if size == 0 || target_l1 >= l1_count {
+        return false;
+    }
+    let Some(last) = va_rel.checked_add(size - 1) else {
+        return false;
+    };
+    let first_l1 = (va_rel >> L1_SHIFT) as usize;
+    let last_l1 = (last >> L1_SHIFT) as usize;
+    let mask = l1_count - 1;
+    if last_l1.saturating_sub(first_l1) >= l1_count {
+        return true;
+    }
+    for l1 in first_l1..=last_l1 {
+        if (l1 & mask) == target_l1 {
+            return true;
+        }
+    }
+    false
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct Uat {
     dev: *mut bindings::device,
     spec: &'static ChipSpec,
+    /// Declared before `_mem_*` and `adopted_l2_remap` so Rust's declaration-order
+    /// drop completes `PgTable::drop` while every borrowed L1/L2 mapping is live.
+    #[pin]
+    pub(crate) kernel_pt: Mutex<KBox<PgTable>>,
+    #[pin]
+    pub(crate) kernel_lower_pt: Mutex<KBox<PgTable>>,
     _mem_ttbs: Option<ReservedRegion>,
     _mem_handoff: Option<ReservedRegion>,
     _mem_pagetables: Option<ReservedRegion>,
     _mem_l2_pagetables: Option<ReservedRegion>,
     _mem_shared_l2: Option<ReservedRegion>,
+    /// Optional `memremap` pointer from `post_wake_adopt_published_roots()`, unmapped on drop
+    /// after `kernel_pt` has finished dropping.
+    adopted_l2_remap: AdoptedL2Remap,
     pub(crate) dt_uat: [u8; 4],
     ttbat_cpu: *mut TtbatEntry,
     ttbat_dma: u64,
@@ -2431,8 +2580,6 @@ pub(crate) struct Uat {
     pub(crate) zero_page_dma: u64,
     pub(crate) scratch_page_cpu: *mut u8,
     pub(crate) scratch_page_dma: u64,
-    /// Optional `memremap` pointer from `post_wake_adopt_published_roots()`, unmapped on drop.
-    adopted_l2_remap: AtomicU64,
     /// AP-side IRQ-disabling spinlock serializing Dekker `ppl_lock`..`ppl_unlock` across CPUs
     /// and hard-IRQ `while_gpu_powered()` callers.
     #[pin]
@@ -2444,10 +2591,6 @@ pub(crate) struct Uat {
     empty_ttb1_dma: u64,
     #[pin]
     asids: SpinLockIrq<AsidState>,
-    #[pin]
-    pub(crate) kernel_pt: Mutex<KBox<PgTable>>,
-    #[pin]
-    pub(crate) kernel_lower_pt: Mutex<KBox<PgTable>>,
     pub(crate) tlbi_count: AtomicU64,
     pub(crate) tlbi_asid_count: AtomicU64,
     pub(crate) tlbi_barrier_count: AtomicU64,
@@ -2731,13 +2874,7 @@ impl Uat {
         if let Some(ref sl2) = mem_shared_l2 {
             if kpt.l1_count > 2 {
                 shim::zero_region(sl2.cpu, PAGE_SIZE, sl2.is_wb);
-                kpt.adopt_l2(2, sl2.cpu.cast::<u64>(), sl2.phys, false)?;
-                let pte = (sl2.phys & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
-                // SAFETY: `l1_count > 2`.
-                unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(2), pte) };
-                shim::clean_range(sl2.cpu, PAGE_SIZE);
-                // SAFETY: inside L1 page.
-                shim::clean_range(unsafe { kpt.l1_cpu.add(2).cast::<u8>() }, 8);
+                let _ = kpt.adopt_l2(2, sl2.cpu.cast::<u64>(), sl2.phys, false)?;
             }
         } else if spec.uat_mode != UatMode::PublishedRoots && kpt.l1_count > 2 {
             kpt.prealloc_l2(2)?;
@@ -2805,11 +2942,14 @@ impl Uat {
             pin_init!(Self {
                 dev,
                 spec,
+                kernel_pt <- new_mutex!(kpt),
+                kernel_lower_pt <- new_mutex!(klpt),
                 _mem_ttbs: mem_ttbs,
                 _mem_handoff: mem_handoff,
                 _mem_pagetables: mem_pagetables,
                 _mem_l2_pagetables: mem_l2_pagetables,
                 _mem_shared_l2: mem_shared_l2,
+                adopted_l2_remap: AdoptedL2Remap::new(pt_wb),
                 dt_uat,
                 ttbat_cpu,
                 ttbat_dma,
@@ -2832,7 +2972,6 @@ impl Uat {
                 zero_page_dma,
                 scratch_page_cpu,
                 scratch_page_dma,
-                adopted_l2_remap: AtomicU64::new(0),
                 ppl_ap_lock <- new_spinlock_irq!(()),
                 empty_ttb1_cpu,
                 empty_ttb1_dma,
@@ -2845,8 +2984,6 @@ impl Uat {
                     incarnations: [0; MAX_ASIDS],
                     owners: [0; MAX_ASIDS],
                 }),
-                kernel_pt <- new_mutex!(kpt),
-                kernel_lower_pt <- new_mutex!(klpt),
                 tlbi_count: AtomicU64::new(0),
                 tlbi_asid_count: AtomicU64::new(0),
                 tlbi_barrier_count: AtomicU64::new(0),
@@ -2871,9 +3008,23 @@ impl Uat {
         size: u64,
         attrs: u64,
     ) -> Result {
-        self.kernel_pt
-            .lock()
-            .map_fw_range(va_rel, phys, size, attrs)
+        let (res, stale_remap) = {
+            let mut kpt = self.kernel_pt.lock();
+            let mut stale_remap = core::ptr::null_mut();
+            if self.spec.uat_mode == UatMode::PublishedRoots
+                && kpt.l1_count > 2
+                && !kpt.has_l2(2)
+                && range_touches_l1(va_rel, size, kpt.l1_count, 2)
+            {
+                let (_, remap) = self.adopt_published_l2_locked(&mut kpt)?;
+                stale_remap = remap;
+            }
+            (kpt.map_fw_range(va_rel, phys, size, attrs), stale_remap)
+        };
+        if !stale_remap.is_null() {
+            shim::mem_unmap(stale_remap, self.pagetables_wb);
+        }
+        res
     }
 
     pub(crate) fn map_kernel_fw_pages(&self, va_rel: u64, pages: &[u64], attrs: u64) -> Result {
@@ -3169,9 +3320,7 @@ impl Uat {
         Err(ETIMEDOUT)
     }
 
-    /// PublishedRoots post-wake adoption of firmware's L1[2] L2 table + dual-ASC mirror.
-    pub(crate) fn post_wake_adopt_published_roots(&self) -> Result<([u64; 3], u64)> {
-        let mut kpt = self.kernel_pt.lock();
+    fn adopt_published_l2_locked(&self, kpt: &mut PgTable) -> Result<([u64; 3], *mut u8)> {
         if !self.pagetables_cpu.is_null() && self.pagetables_wb {
             shim::flush_inval_range(self.pagetables_cpu, self.pagetables_size as usize);
         } else if kpt.l1_is_wb {
@@ -3190,52 +3339,80 @@ impl Uat {
             ]
         };
 
+        let mut stale_remap: *mut u8 = core::ptr::null_mut();
         if kpt.l1_count > 2 && (roots[2] & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE) {
             let fw_l2_pa = roots[2] & PTE_ADDR_MASK;
-            let mut new_remap: *mut u8 = core::ptr::null_mut();
-            let offset = |base: u64, size: u64| {
-                (base != 0 && fw_l2_pa >= base && fw_l2_pa + PAGE_SIZE as u64 <= base + size)
-                    .then(|| (fw_l2_pa - base) as usize)
-            };
-            let fw_l2_cpu = if let Some(off) = offset(self.pagetables_phys, self.pagetables_size) {
-                self.pagetables_cpu.wrapping_add(off).cast::<u64>()
-            } else if let Some(off) = offset(self.l2_pagetables_phys, self.l2_pagetables_size) {
-                self.l2_pagetables_cpu.wrapping_add(off).cast::<u64>()
-            } else {
-                let mapped = shim::memremap(fw_l2_pa, PAGE_SIZE, self.pagetables_wb);
-                if mapped.is_null() {
-                    return Err(ENOMEM);
-                }
-                new_remap = mapped;
-                mapped.cast::<u64>()
-            };
-            if let Err(e) = kpt.adopt_l2(2, fw_l2_cpu, fw_l2_pa, true) {
-                if !new_remap.is_null() {
-                    shim::mem_unmap(new_remap, self.pagetables_wb);
-                }
-                return Err(e);
-            }
-            if !new_remap.is_null() {
-                let prev = self
-                    .adopted_l2_remap
-                    .swap(new_remap as usize as u64, Ordering::AcqRel)
-                    as usize as *mut u8;
-                if !prev.is_null() {
-                    shim::mem_unmap(prev, self.pagetables_wb);
+            if fw_l2_pa != 0 {
+                if kpt.l2_dma(2) == fw_l2_pa {
+                    kpt.pin_l2(2);
+                } else {
+                    let mut new_remap: *mut u8 = core::ptr::null_mut();
+                    let offset = |base: u64, size: u64| {
+                        (base != 0
+                            && fw_l2_pa >= base
+                            && fw_l2_pa + PAGE_SIZE as u64 <= base + size)
+                            .then(|| (fw_l2_pa - base) as usize)
+                    };
+                    let fw_l2_cpu = if let Some(off) =
+                        offset(self.pagetables_phys, self.pagetables_size)
+                    {
+                        self.pagetables_cpu.wrapping_add(off).cast::<u64>()
+                    } else if let Some(off) =
+                        offset(self.l2_pagetables_phys, self.l2_pagetables_size)
+                    {
+                        self.l2_pagetables_cpu.wrapping_add(off).cast::<u64>()
+                    } else {
+                        let mapped = shim::memremap(fw_l2_pa, PAGE_SIZE, self.pagetables_wb);
+                        if mapped.is_null() {
+                            return Err(ENOMEM);
+                        }
+                        new_remap = mapped;
+                        mapped.cast::<u64>()
+                    };
+                    match kpt.adopt_l2(2, fw_l2_cpu, fw_l2_pa, true) {
+                        Ok(true) => {
+                            stale_remap = self.adopted_l2_remap.replace(new_remap);
+                        }
+                        Ok(false) => {
+                            if !new_remap.is_null() {
+                                shim::mem_unmap(new_remap, self.pagetables_wb);
+                            }
+                        }
+                        Err(e) => {
+                            if !new_remap.is_null() {
+                                shim::mem_unmap(new_remap, self.pagetables_wb);
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }
+        Ok((roots, stale_remap))
+    }
 
-        if !self.spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS) {
-            for i in 3..kpt.l1_count {
-                // SAFETY: inside L1 page.
-                unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
+    /// PublishedRoots post-wake adoption of firmware's L1[2] L2 table + dual-ASC mirror.
+    pub(crate) fn post_wake_adopt_published_roots(&self) -> Result<([u64; 3], u64)> {
+        let (roots, fw_l2, freed, stale_remap) = {
+            let mut kpt = self.kernel_pt.lock();
+            let (roots, stale_remap) = self.adopt_published_l2_locked(&mut kpt)?;
+
+            if !self.spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS) {
+                for i in 3..kpt.l1_count {
+                    // SAFETY: inside L1 page.
+                    unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
+                }
+                shim::clean_range(kpt.l1_cpu.cast::<u8>(), PAGE_SIZE);
             }
-            shim::clean_range(kpt.l1_cpu.cast::<u8>(), PAGE_SIZE);
-        }
-        let fw_l2 = kpt.l2_dma(2);
-        drop(kpt);
+            let fw_l2 = kpt.l2_dma(2);
+            let freed = kpt.take_freed_pt();
+            (roots, fw_l2, freed, stale_remap)
+        };
         self.sync_and_mirror();
+        if !stale_remap.is_null() {
+            shim::mem_unmap(stale_remap, self.pagetables_wb);
+        }
+        PgTable::free_pt_pages(self.dev, freed);
         Ok((roots, fw_l2))
     }
 
@@ -3498,10 +3675,6 @@ pub(crate) fn user_ttb1_entry(
 #[pinned_drop]
 impl PinnedDrop for Uat {
     fn drop(self: Pin<&mut Self>) {
-        let remap = self.adopted_l2_remap.swap(0, Ordering::AcqRel) as usize as *mut u8;
-        if !remap.is_null() {
-            shim::mem_unmap(remap, self.pagetables_wb);
-        }
         shim::dma_free(
             self.dev,
             PAGE_SIZE,
@@ -4112,5 +4285,273 @@ mod tests {
             PgTable::free_pt_pages(core::ptr::null_mut(), freed);
             free_pt(&mut *pt.borrow_mut());
         }
+    }
+
+    #[test]
+    fn test_adopt_l2_same_dma_alias_no_self_free() {
+        use super::{L1_SHIFT, PTE_FW_SHARED_RW};
+
+        let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+        let va = 2u64 << L1_SHIFT;
+        let phys = 0x4000_0000u64;
+        assert!(pt.map_fw_range(va, phys, PG, PTE_FW_SHARED_RW).is_ok());
+
+        let orig_cpu = pt.l2[2].as_ref().unwrap().cpu;
+        let orig_dma = pt.l2_dma(2);
+        let orig_pt_pages = pt.pt_pages;
+        assert!(!orig_cpu.is_null());
+        assert_ne!(orig_dma, 0);
+        assert!(!pt.l2[2].as_ref().unwrap().borrowed);
+        assert!(!pt.l2[2].as_ref().unwrap().pinned);
+
+        /* Pass a distinct CPU virtual pointer aliasing the same physical L2 DMA address. */
+        let (alias_cpu, alias_dma) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("alias scratch page");
+        assert_ne!(alias_cpu.cast::<u64>(), orig_cpu);
+
+        let adopted = pt
+            .adopt_l2(2, alias_cpu.cast::<u64>(), orig_dma, true)
+            .unwrap();
+        assert!(!adopted);
+        assert!(pt.take_freed_pt().is_empty());
+        assert_eq!(pt.pt_pages, orig_pt_pages);
+        assert_eq!(pt.l2_dma(2), orig_dma);
+        {
+            let e = pt.l2[2].as_ref().unwrap();
+            assert_eq!(e.cpu, orig_cpu);
+            assert!(!e.borrowed);
+            assert!(e.pinned);
+        }
+        assert_eq!(pt.lookup(va), encode_fw_pte(phys, PTE_FW_SHARED_RW));
+
+        /* Unmapping the leaf must keep the now-pinned L2 linked. */
+        assert_eq!(pt.clear_range(va, PG), 1);
+        assert!(!pt.reclaim_empty(va, PG));
+        assert_eq!(pt.l2_dma(2), orig_dma);
+        free_pt(&mut pt);
+        drop(pt);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, alias_cpu, alias_dma);
+    }
+
+    #[test]
+    fn test_adopt_l2_replace_defers_free_after_l1_update() {
+        use super::{L1_SHIFT, PTE_FW_SHARED_RW, PTE_TABLE};
+
+        let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+        let va = (2u64 << L1_SHIFT) + 3 * PG;
+        let phys = 0x5000_0000u64;
+        assert!(pt.map_fw_range(va, phys, PG, PTE_FW_SHARED_RW).is_ok());
+
+        let old_cpu = pt.l2[2].as_ref().unwrap().cpu;
+        let old_dma = pt.l2_dma(2);
+        let l3_dma = pt.l3_dma_of(va);
+        let orig_pt_pages = pt.pt_pages;
+        assert_ne!(l3_dma, 0);
+
+        let (fw_cpu, fw_dma) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("simulated firmware L2 page");
+        assert_ne!(fw_dma, old_dma);
+
+        /* Pre-populate an unrelated firmware L2 entry to verify migration preserves it. */
+        let fw_sentinel = 0x8_0000_0000u64 | PTE_VALID | PTE_TABLE;
+        // SAFETY: slot 7 is within the 16 KiB simulated L2 page.
+        unsafe { core::ptr::write_volatile(fw_cpu.cast::<u64>().add(7), fw_sentinel) };
+
+        let adopted = pt
+            .adopt_l2(2, fw_cpu.cast::<u64>(), fw_dma, true)
+            .unwrap();
+        assert!(adopted);
+        assert_eq!(pt.l2_dma(2), fw_dma);
+        assert_eq!(pt.pt_pages, orig_pt_pages - 1);
+        {
+            let e = pt.l2[2].as_ref().unwrap();
+            assert_eq!(e.cpu, fw_cpu.cast::<u64>());
+            assert!(e.borrowed);
+            assert!(e.pinned);
+        }
+
+        /* L1[2] must now point to the adopted L2 table before the old L2 is reclaimed. */
+        // SAFETY: `l1_cpu` has at least 4 entries.
+        let l1_desc = unsafe { core::ptr::read_volatile(pt.l1_cpu.add(2)) };
+        assert_eq!(l1_desc, (fw_dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE);
+
+        /* Host L3 entry was migrated and existing firmware slot 7 was preserved. */
+        assert_eq!(pt.l3_dma_of(va), l3_dma);
+        assert_eq!(pt.lookup(va), encode_fw_pte(phys, PTE_FW_SHARED_RW));
+        // SAFETY: slot 7 is within the 16 KiB simulated L2 page.
+        assert_eq!(
+            unsafe { core::ptr::read_volatile(fw_cpu.cast::<u64>().add(7)) },
+            fw_sentinel
+        );
+
+        /* Replaced host L2 page must be deferred on `freed_pt` (never freed inline before TLBI). */
+        let freed = pt.take_freed_pt();
+        assert_eq!(freed.len(), 1);
+        assert_eq!(freed[0], (old_cpu.cast::<u8>(), old_dma));
+
+        /* Re-adopting the same physical `fw_dma` via another CPU alias is a safe no-op. */
+        let (alias_cpu, alias_dma) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("second alias page");
+        assert!(!pt
+            .adopt_l2(2, alias_cpu.cast::<u64>(), fw_dma, true)
+            .unwrap());
+        assert!(pt.take_freed_pt().is_empty());
+        assert_eq!(pt.l2[2].as_ref().unwrap().cpu, fw_cpu.cast::<u64>());
+
+        /* Simulate post-TLBI free of the retired host L2, then clean up borrowed L2 after drop. */
+        PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+        drop(pt);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, alias_cpu, alias_dma);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, fw_cpu, fw_dma);
+    }
+
+    #[test]
+    fn test_post_wake_adopt_published_roots_same_dma_and_replace() {
+        use super::{Uat, L1_SHIFT, PTE_FW_SHARED_RW, PTE_TABLE};
+
+        let spec = crate::chip::lookup_by_id(0x6050).expect("M5 Max PublishedRoots spec");
+        let uat = Uat::new(core::ptr::null_mut(), spec).expect("Uat::new");
+        let va = 2u64 << L1_SHIFT;
+        let phys = 0x6000_0000u64;
+
+        /* Case A: host maps into L1[2] before firmware publishes a separate root. */
+        assert!(uat
+            .map_kernel_fw_range(va, phys, PG, PTE_FW_SHARED_RW)
+            .is_ok());
+        let (host_cpu, host_dma) = {
+            let kpt = uat.kernel_pt.lock();
+            (kpt.l2[2].as_ref().unwrap().cpu, kpt.l2_dma(2))
+        };
+        assert_ne!(host_dma, 0);
+
+        let (roots, fw_l2) = uat.post_wake_adopt_published_roots().unwrap();
+        assert_eq!(fw_l2, host_dma);
+        assert_eq!(roots[2] & PTE_ADDR_MASK, host_dma);
+        assert!(uat.adopted_l2_remap.current().is_null());
+        {
+            let kpt = uat.kernel_pt.lock();
+            let e = kpt.l2[2].as_ref().unwrap();
+            assert_eq!(e.cpu, host_cpu);
+            assert!(!e.borrowed);
+            assert!(e.pinned);
+            assert_eq!(kpt.lookup(va), encode_fw_pte(phys, PTE_FW_SHARED_RW));
+        }
+
+        /* Case B: firmware overwrites L1[2] with a distinct L2 root; post-wake adopts it,
+         * migrates host entries, mirrors/TLBIs, and drains the retired host L2. */
+        let (fw_cpu, fw_dma) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("simulated firmware L2");
+        assert_ne!(fw_dma, host_dma);
+        {
+            let kpt = uat.kernel_pt.lock();
+            // SAFETY: `l1_cpu` has at least 3 entries.
+            unsafe {
+                core::ptr::write_volatile(
+                    kpt.l1_cpu.add(2),
+                    (fw_dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE,
+                );
+            }
+        }
+
+        let (roots2, fw_l2_2) = uat.post_wake_adopt_published_roots().unwrap();
+        assert_eq!(fw_l2_2, fw_dma);
+        assert_eq!(roots2[2] & PTE_ADDR_MASK, fw_dma);
+        let first_remap = uat.adopted_l2_remap.current();
+        assert!(!first_remap.is_null());
+        {
+            let mut kpt = uat.kernel_pt.lock();
+            assert!(kpt.take_freed_pt().is_empty());
+            assert!(kpt.l2[2].as_ref().unwrap().borrowed);
+            assert!(kpt.l2[2].as_ref().unwrap().pinned);
+            assert_eq!(kpt.lookup(va), encode_fw_pte(phys, PTE_FW_SHARED_RW));
+        }
+
+        /* Calling post-wake adoption again for the same fw_dma keeps the existing remap intact. */
+        let (_, fw_l2_3) = uat.post_wake_adopt_published_roots().unwrap();
+        assert_eq!(fw_l2_3, fw_dma);
+        assert_eq!(uat.adopted_l2_remap.current(), first_remap);
+
+        drop(uat);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, fw_cpu, fw_dma);
+
+        /* Case C: firmware published L1[2] before an early RTKit map_kernel_fw_range;
+         * map_kernel_fw_range adopts firmware's root instead of overwriting l1_cpu[2]. */
+        let uat2 = Uat::new(core::ptr::null_mut(), spec).expect("Uat::new 2");
+        let (fw_cpu2, fw_dma2) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("simulated firmware L2 2");
+        {
+            let kpt = uat2.kernel_pt.lock();
+            assert!(!kpt.has_l2(2));
+            // SAFETY: `l1_cpu` has at least 3 entries.
+            unsafe {
+                core::ptr::write_volatile(
+                    kpt.l1_cpu.add(2),
+                    (fw_dma2 & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE,
+                );
+            }
+        }
+        assert!(uat2
+            .map_kernel_fw_range(va, 0x7000_0000, PG, PTE_FW_SHARED_RW)
+            .is_ok());
+        {
+            let kpt = uat2.kernel_pt.lock();
+            assert_eq!(kpt.l2_dma(2), fw_dma2);
+            // SAFETY: `l1_cpu` has at least 3 entries.
+            let l1_desc = unsafe { core::ptr::read_volatile(kpt.l1_cpu.add(2)) };
+            assert_eq!(l1_desc & PTE_ADDR_MASK, fw_dma2);
+            assert_eq!(kpt.lookup(va), encode_fw_pte(0x7000_0000, PTE_FW_SHARED_RW));
+        }
+        drop(uat2);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, fw_cpu2, fw_dma2);
+    }
+
+    #[test]
+    fn test_uat_drop_order_pgtable_before_remaps() {
+        use super::{Uat, L1_SHIFT, PTE_FW_SHARED_RW, PTE_TABLE};
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        let spec = crate::chip::lookup_by_id(0x6050).expect("M5 Max PublishedRoots spec");
+        let uat = Uat::new(core::ptr::null_mut(), spec).expect("Uat::new");
+        let (fw_cpu, fw_dma) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("simulated firmware L2");
+        {
+            let kpt = uat.kernel_pt.lock();
+            // SAFETY: `l1_cpu` has at least 3 entries.
+            unsafe {
+                core::ptr::write_volatile(
+                    kpt.l1_cpu.add(2),
+                    (fw_dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE,
+                );
+            }
+        }
+        let (_, fw_l2) = uat.post_wake_adopt_published_roots().unwrap();
+        assert_eq!(fw_l2, fw_dma);
+        assert!(!uat.adopted_l2_remap.current().is_null());
+
+        /* Populate a live L3 table under borrowed L1[2] so PgTable::drop reads entry.l3_dma(). */
+        let va = 2u64 << L1_SHIFT;
+        assert!(uat
+            .map_kernel_fw_range(va, 0x4000_0000, PG, PTE_FW_SHARED_RW)
+            .is_ok());
+
+        let kpt_seq = AtomicU32::new(0);
+        let klpt_seq = AtomicU32::new(0);
+        let remap_seq = AtomicU32::new(0);
+        uat.kernel_pt.lock().drop_seq = &raw const kpt_seq;
+        uat.kernel_lower_pt.lock().drop_seq = &raw const klpt_seq;
+        uat.adopted_l2_remap
+            .drop_seq
+            .store(&raw const remap_seq as usize as u64, Ordering::Release);
+
+        drop(uat);
+
+        let k = kpt_seq.load(Ordering::Acquire);
+        let kl = klpt_seq.load(Ordering::Acquire);
+        let r = remap_seq.load(Ordering::Acquire);
+        assert!(k > 0);
+        assert!(kl > k);
+        assert!(r > kl);
+
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, fw_cpu, fw_dma);
     }
 }
